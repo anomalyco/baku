@@ -1,0 +1,1451 @@
+// Unit tests for shape modification, model entry points, boolean/modifier stacks,
+// bevel/placement/rulers builders, SMOOTH/WELD modifiers and cap-free validation.
+namespace ba_shape.tests
+
+priv fn st_near(actual: f32, expected: f32, tol: f32) {
+    assert std.f32.abs(actual - expected) < tol
+}
+
+priv fn st_cube(size: f32) -> ba_shape.Geometry {
+    let s = size * 0.5f32
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    positions.push([0.0f32 - s, 0.0f32 - s, 0.0f32 - s])
+    positions.push([s, 0.0f32 - s, 0.0f32 - s])
+    positions.push([s, s, 0.0f32 - s])
+    positions.push([0.0f32 - s, s, 0.0f32 - s])
+    positions.push([0.0f32 - s, 0.0f32 - s, s])
+    positions.push([s, 0.0f32 - s, s])
+    positions.push([s, s, s])
+    positions.push([0.0f32 - s, s, s])
+    let indices = Vec.with_capacity<[u32; 3]>(12u64)
+    indices.push([0u32, 2u32, 1u32])
+    indices.push([0u32, 3u32, 2u32])
+    indices.push([0u32, 4u32, 7u32])
+    indices.push([0u32, 7u32, 3u32])
+    indices.push([1u32, 2u32, 6u32])
+    indices.push([1u32, 6u32, 5u32])
+    indices.push([3u32, 7u32, 6u32])
+    indices.push([3u32, 6u32, 2u32])
+    indices.push([4u32, 5u32, 6u32])
+    indices.push([4u32, 6u32, 7u32])
+    indices.push([0u32, 1u32, 5u32])
+    indices.push([0u32, 5u32, 4u32])
+    ba_shape.Geometry { positions: positions, indices: indices }
+}
+
+priv fn st_edge_box(sx: f32, sy: f32, sz: f32) -> ba_shape.Geometry {
+    let hx = sx * 0.5f32
+    let hy = sy * 0.5f32
+    let hz = sz * 0.5f32
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    positions.push([0.0f32 - hx, 0.0f32 - hy, 0.0f32 - hz])
+    positions.push([hx, 0.0f32 - hy, 0.0f32 - hz])
+    positions.push([hx, hy, 0.0f32 - hz])
+    positions.push([0.0f32 - hx, hy, 0.0f32 - hz])
+    positions.push([0.0f32 - hx, 0.0f32 - hy, hz])
+    positions.push([hx, 0.0f32 - hy, hz])
+    positions.push([hx, hy, hz])
+    positions.push([0.0f32 - hx, hy, hz])
+    let indices = Vec.with_capacity<[u32; 3]>(12u64)
+    indices.push([0u32, 2u32, 1u32])
+    indices.push([0u32, 3u32, 2u32])
+    indices.push([4u32, 5u32, 6u32])
+    indices.push([4u32, 6u32, 7u32])
+    indices.push([0u32, 1u32, 5u32])
+    indices.push([0u32, 5u32, 4u32])
+    indices.push([1u32, 2u32, 6u32])
+    indices.push([1u32, 6u32, 5u32])
+    indices.push([2u32, 3u32, 7u32])
+    indices.push([2u32, 7u32, 6u32])
+    indices.push([3u32, 0u32, 4u32])
+    indices.push([3u32, 4u32, 7u32])
+    ba_shape.Geometry { positions: positions, indices: indices }
+}
+
+priv fn st_translated(g: ba_shape.Geometry, offset: [f32; 3]) -> ba_shape.Geometry {
+    let out = g.clone()
+    for i in 0u64..out.positions.len() {
+        let p = out.positions[i]
+        out.positions[i] = [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]]
+    }
+    out
+}
+
+priv fn st_doc(name: str, transform: ba_shape.Transform, geometry: ba_shape.Geometry) -> ba_shape.Document {
+    let doc = ba_shape.Document.new()
+    doc.meshes.push(ba_shape.Object {
+        name: name.clone(),
+        transform: transform,
+        geometry: geometry.clone(),
+        material: .None,
+    })
+    doc
+}
+
+priv fn st_bounds(g: ba_shape.Geometry) -> ([f32; 3], [f32; 3]) {
+    let (lo, hi) = ba_shape.shape.bounds(g)
+    (ba_shape.v3_to_arr(lo), ba_shape.v3_to_arr(hi))
+}
+
+priv fn st_volume(g: ba_shape.Geometry) -> f64 {
+    let total = 0.0f64
+    for ti in 0u64..g.indices.len() {
+        let tri = g.indices[ti]
+        let pa = g.positions[tri[0].to_u64()]
+        let pb = g.positions[tri[1].to_u64()]
+        let pc = g.positions[tri[2].to_u64()]
+        let a: [f64; 3] = [pa[0].to_f64(), pa[1].to_f64(), pa[2].to_f64()]
+        let b: [f64; 3] = [pb[0].to_f64(), pb[1].to_f64(), pb[2].to_f64()]
+        let c: [f64; 3] = [pc[0].to_f64(), pc[1].to_f64(), pc[2].to_f64()]
+        total += (
+            a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
+        ) / 6.0f64
+    }
+    total
+}
+
+priv fn st_assert_same_geometry(a: ba_shape.Geometry, b: ba_shape.Geometry) {
+    assert a.positions.len() == b.positions.len()
+    assert a.indices.len() == b.indices.len()
+    for i in 0u64..a.positions.len() {
+        assert a.positions[i] == b.positions[i]
+    }
+    for i in 0u64..a.indices.len() {
+        assert a.indices[i] == b.indices[i]
+    }
+}
+
+priv fn st_mod(kind: str) -> ba_shape.Value {
+    let p = ba_shape.Value.obj()
+    p.set("type", ba_shape.Value.str(kind))
+    p
+}
+
+priv fn st_solid_box(size: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let args = Vec.with_capacity<ba_shape.Value>(1u64)
+    args.push(ba_shape.Value.f32(size))
+    let opts = ba_shape.Value.obj()
+    ba_shape.solids.build("box", args.view_of(), opts)?
+}
+
+priv fn st_box_prim(size: f32) -> ba_shape.Value {
+    let p = ba_shape.Value.obj()
+    p.set("type", ba_shape.Value.str("box"))
+    p.set("size", ba_shape.Value.vec3([size, size, size]))
+    p
+}
+
+priv fn st_expect_fallback(result: Result<(), ba_shape.ShapeError>) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(e) => ba_shape.ShapeError.is_fallback(e),
+    }
+}
+
+priv fn st_expect_invalid(result: Result<ba_shape.Geometry, ba_shape.ShapeError>) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+}
+
+priv fn st_assert_valid_mesh(g: ba_shape.Geometry) -> (math.Vec3, math.Vec3) {
+    assert !(g.positions.len() == 0u64)
+    assert !(g.indices.len() == 0u64)
+    let n = g.positions.len()
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+    for i in 0u64..g.indices.len() {
+        let tri = g.indices[i]
+        assert tri[0].to_u64() < n && tri[1].to_u64() < n && tri[2].to_u64() < n
+        let a = ba_shape.v3_from_arr(g.positions[tri[0].to_u64()])
+        let b = ba_shape.v3_from_arr(g.positions[tri[1].to_u64()])
+        let c = ba_shape.v3_from_arr(g.positions[tri[2].to_u64()])
+        let area2 = math.Vec3.length(math.Vec3.cross(math.Vec3.sub(b, a), math.Vec3.sub(c, a)))
+        assert area2 > 0.0f32
+    }
+    ba_shape.shape.bounds(g)
+}
+
+test "nearest ranks transpositions and typos" {
+    let r0 = ba_shape.diag.nearest("brazz", ["brass", "brushed_brass", "bronze", "walnut", "chrome"], 3u64)
+    assert r0[0] == "brass"
+    let r1 = ba_shape.diag.nearest("brushedbrass", ["brass", "brushed_brass", "bronze", "walnut", "chrome"], 3u64)
+    assert r1[0] == "brushed_brass"
+    let r2 = ba_shape.diag.nearest("chorme", ["brass", "brushed_brass", "bronze", "walnut", "chrome"], 3u64)
+    assert r2[0] == "chrome"
+}
+
+test "bevel_overflow_reports_requested_and_usable_max_safe_width" {
+    let slab = st_edge_box(2.0f32, 2.0f32, 0.2f32)
+    let msg = match try ba_shape.edges.apply(slab, "all", 0.25f32, 2u64) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => ba_shape.ShapeError.message(e),
+    }
+    assert std.text.contains(msg, "the bevel is so wide that it crosses a neighbouring edge")
+    assert std.text.contains(msg, "requested width 0.25")
+    let marker = "max safe width "
+    let idx = match try std.text.find(msg, marker) {
+        .Ok(i) => i
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+    let start = idx + marker.len()
+    let rest = msg[start..msg.len()].clone()
+    let parts = std.text.split(rest, ")")
+    let numstr = if parts.len() > 0u64 { parts[0].clone() } else { "" }
+    let safe = match try std.num.parse_f32(numstr) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0.0f32
+        }
+    }
+    assert safe > 0.09f32 && safe < 0.1f32
+    match try ba_shape.edges.apply(slab, "all", safe, 2u64) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+}
+
+test "touching faces do not leave an internal partition" {
+    let g = st_solid_box(1.0f32)?
+    let at_list = Vec.with_capacity<ba_shape.Value>(3u64)
+    at_list.push(ba_shape.Value.vec3([0.0f32, 0.0f32, 0.0f32]))
+    at_list.push(ba_shape.Value.vec3([1.0f32, 0.0f32, 0.0f32]))
+    at_list.push(ba_shape.Value.vec3([4.0f32, 0.0f32, 0.0f32]))
+    let opts = ba_shape.Value.obj()
+    opts.set("at", ba_shape.Value.arr(move at_list))
+    let geometry = ba_shape.placement.place(g, opts)?
+    let report = ba_shape.topology.inspect_geometry(geometry)?
+    assert report.connected_components == 2u64
+    assert report.watertight
+}
+
+test "large_disjoint_column_and_overlap_groups_have_no_cap" {
+    let g = st_solid_box(1.0f32)?
+    let at_list = Vec.with_capacity<ba_shape.Value>(8192u64)
+    for i in 0u64..8192u64 {
+        let y = (i * 2u64).to_f32()
+        at_list.push(ba_shape.Value.vec3([0.0f32, y, 0.0f32]))
+    }
+    let opts = ba_shape.Value.obj()
+    opts.set("at", ba_shape.Value.arr(move at_list))
+    let column = ba_shape.placement.place(g, opts)?
+    assert column.indices.len() == 8192u64 * g.indices.len()
+    let transforms = Vec.with_capacity<math.Mat4>(8192u64)
+    for i in 0u64..8192u64 {
+        transforms.push(math.Mat4.IDENTITY)
+    }
+    let grps = ba_shape.boolean.copy_groups(g, transforms.view_of())?
+    assert !grps.disjoint
+    let grouped = ba_shape.boolean.Groups.groups(grps)
+    assert grouped.len() == 1u64
+    assert grouped[0].len() == 8192u64
+}
+
+test "build_ortho_rulers_front_side_top_back_left_planes_and_bounds" {
+    let cases: [([f32; 3], [f32; 3]); 2] = [
+        ([-0.14f32, -0.10f32, 0.0f32], [0.16f32, 0.12f32, 0.42f32]),
+        ([1.15f32, 2.05f32, 0.10f32], [1.65f32, 2.55f32, 0.85f32]),
+    ]
+    for pair in cases {
+        let min_arr = pair.0
+        let max_arr = pair.1
+        let min_v = ba_shape.v3_from_arr(min_arr)
+        let max_v = ba_shape.v3_from_arr(max_arr)
+        let of = ba_shape.Value.obj()
+        of.set("min", ba_shape.Value.vec3(min_arr))
+        of.set("max", ba_shape.Value.vec3(max_arr))
+        of.set("view", ba_shape.Value.str("front"))
+        let front = ba_shape.rulers.build_ortho_rulers(of)?
+        let ax_f = front.0
+        let gr_f = front.1
+        let (ax_f_lo, ax_f_hi) = st_assert_valid_mesh(ax_f)
+        let (_gr_f_lo, gr_f_hi) = st_assert_valid_mesh(gr_f)
+        assert ax_f_hi.y < min_v.y && gr_f_hi.y < min_v.y
+        assert ax_f_lo.x < min_v.x && ax_f_hi.x >= max_v.x
+        assert ax_f_hi.z > max_v.z
+
+        let os = ba_shape.Value.obj()
+        os.set("min", ba_shape.Value.vec3(min_arr))
+        os.set("max", ba_shape.Value.vec3(max_arr))
+        os.set("view", ba_shape.Value.str("side"))
+        let side = ba_shape.rulers.build_ortho_rulers(os)?
+        let ax_s = side.0
+        let gr_s = side.1
+        let (ax_s_lo, ax_s_hi) = st_assert_valid_mesh(ax_s)
+        let (gr_s_lo, _gr_s_hi) = st_assert_valid_mesh(gr_s)
+        assert ax_s_lo.x > max_v.x && gr_s_lo.x > max_v.x
+        assert ax_s_lo.y < min_v.y && ax_s_hi.y >= max_v.y
+        assert ax_s_hi.z > max_v.z
+
+        let ot = ba_shape.Value.obj()
+        ot.set("min", ba_shape.Value.vec3(min_arr))
+        ot.set("max", ba_shape.Value.vec3(max_arr))
+        ot.set("view", ba_shape.Value.str("top"))
+        let top = ba_shape.rulers.build_ortho_rulers(ot)?
+        let ax_t = top.0
+        let gr_t = top.1
+        let (ax_t_lo, ax_t_hi) = st_assert_valid_mesh(ax_t)
+        let (gr_t_lo, _gr_t_hi) = st_assert_valid_mesh(gr_t)
+        assert ax_t_lo.z > max_v.z && gr_t_lo.z > max_v.z
+        assert ax_t_lo.x < min_v.x && ax_t_hi.x >= max_v.x
+        assert ax_t_lo.y <= min_v.y && ax_t_hi.y > max_v.y
+
+        let ob = ba_shape.Value.obj()
+        ob.set("min", ba_shape.Value.vec3(min_arr))
+        ob.set("max", ba_shape.Value.vec3(max_arr))
+        ob.set("view", ba_shape.Value.str("back"))
+        let back = ba_shape.rulers.build_ortho_rulers(ob)?
+        let ax_b = back.0
+        let gr_b = back.1
+        let (ax_b_lo, _) = st_assert_valid_mesh(ax_b)
+        let (gr_b_lo, _) = st_assert_valid_mesh(gr_b)
+        assert ax_b_lo.y > max_v.y && gr_b_lo.y > max_v.y
+
+        let ol = ba_shape.Value.obj()
+        ol.set("min", ba_shape.Value.vec3(min_arr))
+        ol.set("max", ba_shape.Value.vec3(max_arr))
+        ol.set("view", ba_shape.Value.str("left"))
+        let left = ba_shape.rulers.build_ortho_rulers(ol)?
+        let ax_l = left.0
+        let gr_l = left.1
+        let (_, ax_l_hi) = st_assert_valid_mesh(ax_l)
+        let (_, gr_l_hi) = st_assert_valid_mesh(gr_l)
+        assert ax_l_hi.x < min_v.x && gr_l_hi.x < min_v.x
+    }
+}
+
+test "build_ortho_rulers_scale_tiers_flat_bounds_and_validation" {
+    let spans: [f32; 5] = [0.05f32, 0.30f32, 0.90f32, 2.20f32, 6.00f32]
+    for span in spans {
+        let o = ba_shape.Value.obj()
+        o.set("min", ba_shape.Value.vec3([0.0f32 - span * 0.5f32, 0.0f32 - span * 0.5f32, 0.0f32]))
+        o.set("max", ba_shape.Value.vec3([span * 0.5f32, span * 0.5f32, span]))
+        o.set("view", ba_shape.Value.str("front"))
+        let pair = ba_shape.rulers.build_ortho_rulers(o)?
+        let _ = st_assert_valid_mesh(pair.0)
+        let _ = st_assert_valid_mesh(pair.1)
+    }
+    let oflat = ba_shape.Value.obj()
+    oflat.set("min", ba_shape.Value.vec3([-0.2f32, -0.2f32, 0.0f32]))
+    oflat.set("max", ba_shape.Value.vec3([0.2f32, 0.2f32, 0.0f32]))
+    oflat.set("view", ba_shape.Value.str("front"))
+    let flat = ba_shape.rulers.build_ortho_rulers(oflat)?
+    let _ = st_assert_valid_mesh(flat.0)
+    let _ = st_assert_valid_mesh(flat.1)
+    let oinv = ba_shape.Value.obj()
+    oinv.set("min", ba_shape.Value.vec3([1.0f32, 0.0f32, 0.0f32]))
+    oinv.set("max", ba_shape.Value.vec3([-1.0f32, 1.0f32, 1.0f32]))
+    oinv.set("view", ba_shape.Value.str("front"))
+    match try ba_shape.rulers.build_ortho_rulers(oinv) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    assert ba_shape.rulers.format_coord(0.0f32, 2u64) == "0"
+    assert ba_shape.rulers.format_coord(-0.000_001f32, 2u64) == "0"
+    assert ba_shape.rulers.format_coord(0.25f32, 2u64) == "0.25"
+    assert ba_shape.rulers.format_coord(-0.10f32, 2u64) == "-0.1"
+}
+
+test "ruler_ticks_scale_beyond_previous_cap" {
+    let o = ba_shape.Value.obj()
+    o.set("min", ba_shape.Value.vec3([0.0f32, 0.0f32, 0.0f32]))
+    o.set("max", ba_shape.Value.vec3([60.0f32, 60.0f32, 60.0f32]))
+    o.set("view", ba_shape.Value.str("front"))
+    let pair = ba_shape.rulers.build_ortho_rulers(o)?
+    let _ = st_assert_valid_mesh(pair.0)
+    let _ = st_assert_valid_mesh(pair.1)
+    assert pair.1.positions.len() > 1500u64
+    let ohuge = ba_shape.Value.obj()
+    ohuge.set("min", ba_shape.Value.vec3([-1.0e38f32, 0.0f32, 0.0f32]))
+    ohuge.set("max", ba_shape.Value.vec3([1.0e38f32, 0.0f32, 0.0f32]))
+    ohuge.set("view", ba_shape.Value.str("front"))
+    match try ba_shape.rulers.build_ortho_rulers(ohuge) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+}
+
+test "repeated outline points make the same mesh" {
+    let profile_a: [[f32; 2]; 3] = [[0.1f32, 0.0f32], [0.2f32, 0.1f32], [0.1f32, 0.4f32]]
+    let profile_a2: [[f32; 2]; 4] = [[0.1f32, 0.0f32], [0.2f32, 0.1f32], [0.2f32, 0.1f32], [0.1f32, 0.4f32]]
+    let turned = ba_shape.model.lathe(profile_a, 24u64, false)?
+    let repeated = ba_shape.model.lathe(profile_a2, 24u64, false)?
+    st_assert_same_geometry(turned, repeated)
+    let path: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.1f32, 0.5f32]]
+    let prof: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.05f32, 0.0f32], [0.05f32, 0.05f32]]
+    let prof2: [[f32; 2]; 5] = [[0.0f32, 0.0f32], [0.05f32, 0.0f32], [0.05f32, 0.0f32], [0.05f32, 0.05f32], [0.0f32, 0.0f32]]
+    let swept = ba_shape.model.sweep(prof, path)?
+    let repeated_sweep = ba_shape.model.sweep(prof2, path)?
+    st_assert_same_geometry(swept, repeated_sweep)
+}
+
+test "boolean_handles_transforms_primitives_and_fallback" {
+    let unit_box = st_box_prim(2.0f32)
+    let moved_geometry = ba_shape.boolean.primitive(unit_box)?
+    st_near(st_volume(moved_geometry).to_f32(), 8.0f32, 1e-4f32)
+    let doc = ba_shape.Document.new()
+    doc.meshes.push(ba_shape.Object {
+        name: "Moved",
+        transform: ba_shape.Transform {
+            location: [1.0f32, 0.0f32, 0.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32],
+            scale: [1.0f32, 1.0f32, 1.0f32],
+        },
+        geometry: moved_geometry.clone(),
+        material: .None,
+    })
+    let p_overlap = ba_shape.Value.obj()
+    p_overlap.set("operation", ba_shape.Value.str("intersect"))
+    p_overlap.set("base", ba_shape.Value.str("Moved"))
+    p_overlap.set("cutters", unit_box)
+    let overlap = match ba_shape.boolean.boolean(doc, p_overlap)? {
+        .Some(g) => g
+        .None => {
+            assert false
+            ba_shape.Geometry.new()
+        }
+    }
+    st_near(st_volume(overlap).to_f32(), 4.0f32, 1e-4f32)
+    let p_cut = ba_shape.Value.obj()
+    p_cut.set("operation", ba_shape.Value.str("difference"))
+    p_cut.set("base", st_box_prim(2.0f32))
+    let cutter_box = ba_shape.Value.obj()
+    cutter_box.set("type", ba_shape.Value.str("box"))
+    cutter_box.set("size", ba_shape.Value.vec3([1.0f32, 3.0f32, 3.0f32]))
+    cutter_box.set("center", ba_shape.Value.vec3([0.5f32, 0.0f32, 0.0f32]))
+    p_cut.set("cutters", cutter_box)
+    let cut = match ba_shape.boolean.boolean(doc, p_cut)? {
+        .Some(g) => g
+        .None => {
+            assert false
+            ba_shape.Geometry.new()
+        }
+    }
+    st_near(st_volume(cut).to_f32(), 4.0f32, 1e-4f32)
+    let psphere = ba_shape.Value.obj()
+    psphere.set("type", ba_shape.Value.str("sphere"))
+    psphere.set("radius", ba_shape.Value.float(1.0f64))
+    psphere.set("segments", ba_shape.Value.uint(16u64))
+    psphere.set("rings", ba_shape.Value.uint(8u64))
+    let sphere = ba_shape.boolean.primitive(psphere)?
+    let sv = st_volume(sphere)
+    assert sv > 3.8f64 && sv < 4.2f64
+    let p_fallback = ba_shape.Value.obj()
+    p_fallback.set("a", ba_shape.Value.str("Moved"))
+    p_fallback.set("b", ba_shape.Value.str("Moved"))
+    p_fallback.set("op", ba_shape.Value.str("union"))
+    match try ba_shape.boolean.boolean(doc, p_fallback) {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.is_fallback(e),
+    }
+}
+
+test "primitives_accept_resolution_above_previous_caps" {
+    let psphere = ba_shape.Value.obj()
+    psphere.set("type", ba_shape.Value.str("sphere"))
+    psphere.set("radius", ba_shape.Value.float(1.0f64))
+    psphere.set("segments", ba_shape.Value.uint(2050u64))
+    psphere.set("rings", ba_shape.Value.uint(2u64))
+    let sphere = ba_shape.boolean.primitive(psphere)?
+    assert sphere.positions.len() == 2052u64
+    assert sphere.indices.len() == 4100u64
+    let ptall = ba_shape.Value.obj()
+    ptall.set("type", ba_shape.Value.str("sphere"))
+    ptall.set("radius", ba_shape.Value.float(1.0f64))
+    ptall.set("segments", ba_shape.Value.uint(4u64))
+    ptall.set("rings", ba_shape.Value.uint(1100u64))
+    let tall = ba_shape.boolean.primitive(ptall)?
+    assert tall.positions.len() == 4u64 * 1099u64 + 2u64
+    assert tall.indices.len() == 2u64 * 4u64 * 1099u64
+    let pcyl = ba_shape.Value.obj()
+    pcyl.set("type", ba_shape.Value.str("cylinder"))
+    pcyl.set("radius", ba_shape.Value.float(1.0f64))
+    pcyl.set("height", ba_shape.Value.float(2.0f64))
+    pcyl.set("segments", ba_shape.Value.uint(2050u64))
+    let cylinder = ba_shape.boolean.primitive(pcyl)?
+    assert cylinder.indices.len() == 4u64 * 2050u64 - 4u64
+    let pbad = ba_shape.Value.obj()
+    pbad.set("type", ba_shape.Value.str("sphere"))
+    pbad.set("radius", ba_shape.Value.float(1.0f64))
+    pbad.set("segments", ba_shape.Value.uint(std.u64.MAX))
+    match try ba_shape.boolean.primitive(pbad) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    let pbad2 = ba_shape.Value.obj()
+    pbad2.set("type", ba_shape.Value.str("cylinder"))
+    pbad2.set("radius", ba_shape.Value.float(1.0f64))
+    pbad2.set("height", ba_shape.Value.float(2.0f64))
+    pbad2.set("segments", ba_shape.Value.uint(std.u64.MAX))
+    match try ba_shape.boolean.primitive(pbad2) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+}
+
+test "boolean_uses_target_local_basis_and_preserves_operands" {
+    let doc = ba_shape.Document.new()
+    doc.meshes.push(ba_shape.Object {
+        name: "Base",
+        transform: ba_shape.Transform {
+            location: [10.0f32, 0.0f32, 0.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32],
+            scale: [2.0f32, 1.0f32, 1.0f32],
+        },
+        geometry: st_cube(2.0f32),
+        material: .None,
+    })
+    doc.meshes.push(ba_shape.Object {
+        name: "Tool",
+        transform: ba_shape.Transform {
+            location: [11.0f32, 0.0f32, 0.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32],
+            scale: [2.0f32, 1.0f32, 1.0f32],
+        },
+        geometry: st_cube(2.0f32),
+        material: .None,
+    })
+    let tool_before = doc.meshes[1].geometry.clone()
+    let p = st_mod("BOOLEAN")
+    p.set("name", ba_shape.Value.str("Cut"))
+    p.set("object", ba_shape.Value.str("Tool"))
+    p.set("operation", ba_shape.Value.str("DIFFERENCE"))
+    ba_shape.modifiers.apply(mut doc, "Base", p)?
+    let result = doc.meshes[0].geometry.clone()
+    st_near(st_volume(result).to_f32(), 2.0f32, 1e-4f32)
+    let bounds = st_bounds(result)
+    st_near(bounds.0[0], -1.0f32, 1e-4f32)
+    st_near(bounds.1[0], -0.5f32, 1e-4f32)
+    st_near(bounds.0[1], -1.0f32, 1e-4f32)
+    st_near(bounds.1[2], 1.0f32, 1e-4f32)
+    assert doc.meshes[0].transform.location == [10.0f32, 0.0f32, 0.0f32]
+    assert doc.meshes[0].transform.scale == [2.0f32, 1.0f32, 1.0f32]
+    st_assert_same_geometry(doc.meshes[1].geometry, tool_before)
+}
+
+test "boolean_union_and_fallback_options" {
+    let doc = ba_shape.Document.new()
+    doc.meshes.push(ba_shape.Object {
+        name: "Base",
+        transform: ba_shape.Transform.default(),
+        geometry: st_cube(2.0f32),
+        material: .None,
+    })
+    doc.meshes.push(ba_shape.Object {
+        name: "Tool",
+        transform: ba_shape.Transform {
+            location: [1.0f32, 0.0f32, 0.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32],
+            scale: [1.0f32, 1.0f32, 1.0f32],
+        },
+        geometry: st_cube(2.0f32),
+        material: .None,
+    })
+    let p = st_mod("BOOLEAN")
+    p.set("object", ba_shape.Value.str("Tool"))
+    p.set("operation", ba_shape.Value.str("UNION"))
+    ba_shape.modifiers.apply(mut doc, "Base", p)?
+    st_near(st_volume(doc.meshes[0].geometry).to_f32(), 12.0f32, 1e-3f32)
+    let pself = st_mod("BOOLEAN")
+    pself.set("object", ba_shape.Value.str("Tool"))
+    pself.set("use_self", ba_shape.Value.bool(true))
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Base", pself))
+    let pcoll = st_mod("BOOLEAN")
+    pcoll.set("object", ba_shape.Value.str("Tool"))
+    pcoll.set("operand_type", ba_shape.Value.str("COLLECTION"))
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Base", pcoll))
+}
+
+test "boolean_cutter_validation_has_no_arbitrary_cap" {
+    let cutters = Vec.with_capacity<ba_shape.Value>(4097u64)
+    for i in 0u64..4097u64 {
+        let b = ba_shape.Value.obj()
+        b.set("type", ba_shape.Value.str("box"))
+        b.set("size", ba_shape.Value.vec3([1.0f32, 1.0f32, 1.0f32]))
+        let x = 1000.0f32 + i.to_f32() * 2.0f32
+        b.set("center", ba_shape.Value.vec3([x, 0.0f32, 0.0f32]))
+        cutters.push(b)
+    }
+    let p = ba_shape.Value.obj()
+    p.set("operation", ba_shape.Value.str("difference"))
+    p.set("base", st_box_prim(2.0f32))
+    p.set("cutters", ba_shape.Value.arr(move cutters))
+    let doc = ba_shape.Document.new()
+    let result = match ba_shape.boolean.boolean(doc, p)? {
+        .Some(g) => g
+        .None => {
+            assert false
+            ba_shape.Geometry.new()
+        }
+    }
+    st_near(st_volume(result).to_f32(), 8.0f32, 1e-3f32)
+}
+
+test "subsurf_doubles_topology_and_preflights_levels" {
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(2.0f32))
+    let p = st_mod("SUBSURF")
+    p.set("levels", ba_shape.Value.uint(1u64))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    let geometry = doc.meshes[0].geometry.clone()
+    assert geometry.positions.len() == 38u64
+    assert geometry.indices.len() == 72u64
+    let bounds = st_bounds(geometry)
+    assert bounds.0[0] >= -1.0001f32 && bounds.1[0] <= 1.0001f32
+    let before = geometry.clone()
+    let p2 = st_mod("SUBSURF")
+    p2.set("levels", ba_shape.Value.uint(20u64))
+    match try ba_shape.modifiers.apply(mut doc, "Cube", p2) {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+    st_assert_same_geometry(doc.meshes[0].geometry, before)
+}
+
+test "subsurf_has_no_arbitrary_level_cap" {
+    let empty = ba_shape.Geometry.new()
+    let args = Vec.with_capacity<ba_shape.Value>(1u64)
+    args.push(ba_shape.Value.uint(17u64))
+    let opts = ba_shape.Value.obj()
+    let out = ba_shape.modify.apply(empty, "subsurf", args.view_of(), opts)?
+    assert out.positions.len() == 0u64
+    let model_out = ba_shape.model.subsurf(empty, 17u32)?
+    assert model_out.positions.len() == 0u64
+    let args_bad = Vec.with_capacity<ba_shape.Value>(1u64)
+    args_bad.push(ba_shape.Value.uint(4294967296u64))
+    match try ba_shape.modify.apply(empty, "subsurf", args_bad.view_of(), opts) {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(ba_shape.ShapeError.message(e), "levels must be an integer"),
+    }
+}
+
+test "mirror_copies_axes_and_merges_on_cpu_planner" {
+    let doc = st_doc("Part", ba_shape.Transform.default(), st_translated(st_cube(1.0f32), [1.0f32, 0.0f32, 0.0f32]))
+    let p = st_mod("MIRROR")
+    p.set("use_axis", ba_shape.Value.bool_list([true, false, false]))
+    p.set("use_mirror_merge", ba_shape.Value.bool(true))
+    p.set("merge_threshold", ba_shape.Value.float(0.001f64))
+    ba_shape.modifiers.apply(mut doc, "Part", p)?
+    let geometry = doc.meshes[0].geometry.clone()
+    assert geometry.positions.len() == 16u64
+    assert geometry.indices.len() == 24u64
+    let bounds = st_bounds(geometry)
+    st_near(bounds.0[0], -1.5f32, 1e-5f32)
+    st_near(bounds.1[0], 1.5f32, 1e-5f32)
+    let p2 = st_mod("MIRROR")
+    p2.set("use_axis", ba_shape.Value.bool_list([true, false, false]))
+    p2.set("use_bisect_flip_axis", ba_shape.Value.bool_list([true, false, false]))
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Part", p2))
+}
+
+test "array_copies_and_preflights_large_counts" {
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(1.0f32))
+    let p = st_mod("ARRAY")
+    p.set("count", ba_shape.Value.uint(3u64))
+    p.set("use_relative_offset", ba_shape.Value.bool(true))
+    p.set("relative_offset_displace", ba_shape.Value.vec3([1.0f32, 0.0f32, 0.0f32]))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    let geometry = doc.meshes[0].geometry.clone()
+    assert geometry.positions.len() == 24u64
+    assert geometry.indices.len() == 36u64
+    let bounds = st_bounds(geometry)
+    st_near(bounds.0[0], -0.5f32, 1e-5f32)
+    st_near(bounds.1[0], 2.5f32, 1e-5f32)
+    let before = geometry.clone()
+    let p2 = st_mod("ARRAY")
+    p2.set("count", ba_shape.Value.uint(std.u32.MAX.to_u64()))
+    match try ba_shape.modifiers.apply(mut doc, "Cube", p2) {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+    st_assert_same_geometry(doc.meshes[0].geometry, before)
+}
+
+test "solidify_builds_closed_shell_and_rims" {
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(2.0f32))
+    let p = st_mod("SOLIDIFY")
+    p.set("thickness", ba_shape.Value.float(0.1f64))
+    p.set("offset", ba_shape.Value.float(-1.0f64))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    let geometry = doc.meshes[0].geometry.clone()
+    assert geometry.positions.len() == 16u64
+    assert geometry.indices.len() == 24u64
+    let bounds = st_bounds(geometry)
+    assert bounds.0[0] >= -1.0001f32 && bounds.1[0] <= 1.0001f32
+    let open_doc = ba_shape.Document.new()
+    let plane_pos = Vec.with_capacity<[f32; 3]>(4u64)
+    plane_pos.push([-1.0f32, -1.0f32, 0.0f32])
+    plane_pos.push([1.0f32, -1.0f32, 0.0f32])
+    plane_pos.push([1.0f32, 1.0f32, 0.0f32])
+    plane_pos.push([-1.0f32, 1.0f32, 0.0f32])
+    let plane_idx = Vec.with_capacity<[u32; 3]>(2u64)
+    plane_idx.push([0u32, 1u32, 2u32])
+    plane_idx.push([0u32, 2u32, 3u32])
+    open_doc.meshes.push(ba_shape.Object {
+        name: "Plane",
+        transform: ba_shape.Transform.default(),
+        geometry: ba_shape.Geometry { positions: plane_pos, indices: plane_idx },
+        material: .None,
+    })
+    let p2 = st_mod("SOLIDIFY")
+    p2.set("thickness", ba_shape.Value.float(0.1f64))
+    p2.set("use_rim", ba_shape.Value.bool(true))
+    ba_shape.modifiers.apply(mut open_doc, "Plane", p2)?
+    let open_geometry = open_doc.meshes[0].geometry.clone()
+    assert open_geometry.positions.len() == 8u64
+    assert open_geometry.indices.len() == 12u64
+}
+
+test "bevel_rounds_edges_and_exposes_vertices" {
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(2.0f32))
+    let p = st_mod("BEVEL")
+    p.set("width", ba_shape.Value.float(0.1f64))
+    p.set("segments", ba_shape.Value.uint(1u64))
+    p.set("limit_method", ba_shape.Value.str("NONE"))
+    p.set("affect", ba_shape.Value.str("EDGES"))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    let geometry = doc.meshes[0].geometry.clone()
+    assert geometry.indices.len() > 12u64
+    assert geometry.positions.len() > 8u64
+    assert std.f64.abs(st_volume(geometry)) > 1.0f64
+    let bounds = st_bounds(geometry)
+    assert bounds.0[0] >= -1.5f32 && bounds.1[0] <= 1.5f32
+}
+
+test "displace_applies_local_texture_and_direction" {
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(1.25f32))
+    let before = doc.meshes[0].geometry.positions.clone()
+    let tex = ba_shape.Value.obj()
+    tex.set("type", ba_shape.Value.str("CLOUDS"))
+    tex.set("noise_scale", ba_shape.Value.float(1.0f64))
+    tex.set("noise_depth", ba_shape.Value.uint(2u64))
+    tex.set("roughness", ba_shape.Value.float(0.5f64))
+    let p = st_mod("DISPLACE")
+    p.set("strength", ba_shape.Value.float(0.25f64))
+    p.set("mid_level", ba_shape.Value.float(0.5f64))
+    p.set("direction", ba_shape.Value.str("X"))
+    p.set("texture", tex)
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    let after = doc.meshes[0].geometry.positions.clone()
+    assert after.len() == before.len()
+    assert doc.meshes[0].geometry.indices.len() == 12u64
+    let changed = false
+    for i in 0u64..before.len() {
+        let old = before[i]
+        let new = after[i]
+        assert std.f32.abs(old[1] - new[1]) < 1e-6f32
+        assert std.f32.abs(old[2] - new[2]) < 1e-6f32
+        if std.f32.abs(old[0] - new[0]) > 1e-5f32 {
+            changed = true
+        }
+    }
+    assert changed
+    let p2 = st_mod("DISPLACE")
+    p2.set("texture_type", ba_shape.Value.str("MUSGRAVE"))
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Cube", p2))
+}
+
+test "triangulate_keeps_triangles_and_unknown_types_fall_back" {
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(2.0f32))
+    let before = doc.meshes[0].geometry.clone()
+    let p = st_mod("TRIANGULATE")
+    p.set("quad_method", ba_shape.Value.str("BEAUTY"))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    let after = doc.meshes[0].geometry.clone()
+    assert after.positions.len() == before.positions.len()
+    assert after.indices.len() == before.indices.len()
+    let pskin = st_mod("SKIN")
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Cube", pskin))
+    let punknown = st_mod("SUBSURF")
+    punknown.set("unknown_prop", ba_shape.Value.bool(true))
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Cube", punknown))
+}
+
+test "bevel_segments_and_triangulate_min_vertices_accept_high_values" {
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(2.0f32))
+    let p = st_mod("BEVEL")
+    p.set("width", ba_shape.Value.float(0.05f64))
+    p.set("segments", ba_shape.Value.uint(65u64))
+    p.set("limit_method", ba_shape.Value.str("NONE"))
+    p.set("affect", ba_shape.Value.str("EDGES"))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    assert doc.meshes[0].geometry.indices.len() > 12u64
+    let tri = st_doc("TriCube", ba_shape.Transform.default(), st_cube(2.0f32))
+    let p2 = st_mod("TRIANGULATE")
+    p2.set("min_vertices", ba_shape.Value.uint(5000u64))
+    ba_shape.modifiers.apply(mut tri, "TriCube", p2)?
+    assert tri.meshes[0].geometry.indices.len() == 12u64
+}
+
+test "smooth_modifier_relaxes_selected_axes" {
+    let g = st_cube(2.0f32)
+    let doc = st_doc("Cube", ba_shape.Transform.default(), g)
+    let p = st_mod("SMOOTH")
+    p.set("factor", ba_shape.Value.float(0.5f64))
+    p.set("iterations", ba_shape.Value.uint(1u64))
+    p.set("use_x", ba_shape.Value.bool(true))
+    p.set("use_y", ba_shape.Value.bool(false))
+    p.set("use_z", ba_shape.Value.bool(false))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    let out = doc.meshes[0].geometry.clone()
+    assert out.positions.len() == 8u64
+    assert out.indices.len() == 12u64
+    let changed = false
+    for i in 0u64..g.positions.len() {
+        let before = g.positions[i]
+        let after = out.positions[i]
+        assert std.f32.abs(before[1] - after[1]) < 1e-6f32
+        assert std.f32.abs(before[2] - after[2]) < 1e-6f32
+        if std.f32.abs(before[0] - after[0]) > 1e-5f32 {
+            changed = true
+        }
+    }
+    assert changed
+    let bounds = st_bounds(out)
+    assert bounds.0[0] >= -1.0f32 && bounds.1[0] <= 1.0f32
+    let none = ba_shape.modifiers.smooth(g, 0.5f32, 1u32, [false, false, false])?
+    st_assert_same_geometry(none, g)
+    let bad = st_mod("SMOOTH")
+    bad.set("bogus", ba_shape.Value.bool(true))
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Cube", bad))
+}
+
+test "weld_modifier_merges_duplicate_vertices_and_validates" {
+    let base = st_cube(2.0f32)
+    let g = ba_shape.Geometry.new()
+    for i in 0u64..base.positions.len() {
+        g.positions.push(base.positions[i])
+    }
+    g.positions.push(base.positions[1])
+    let dup = g.positions.len().to_u32() - 1u32
+    for i in 0u64..base.indices.len() {
+        let t = base.indices[i]
+        let a = if t[0] == 1u32 { dup } else { t[0] }
+        let b = if t[1] == 1u32 { dup } else { t[1] }
+        let c = if t[2] == 1u32 { dup } else { t[2] }
+        g.indices.push([a, b, c])
+    }
+    let welded = ba_shape.modifiers.weld(g, 0.001f32)?
+    assert welded.positions.len() == 8u64
+    assert welded.indices.len() == 12u64
+    assert ba_shape.topology.inspect_geometry(welded)?.watertight
+    let exact = ba_shape.modifiers.weld(g, 0.0f32)?
+    assert exact.positions.len() == 8u64
+    assert exact.indices.len() == 12u64
+    let doc = st_doc("Cube", ba_shape.Transform.default(), g)
+    let p = st_mod("WELD")
+    p.set("merge_threshold", ba_shape.Value.float(0.001f64))
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    assert doc.meshes[0].geometry.positions.len() == 8u64
+    assert doc.meshes[0].geometry.indices.len() == 12u64
+    match try ba_shape.modifiers.weld(g, -1.0f32) {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(ba_shape.ShapeError.message(e), "merge_threshold"),
+    }
+    let bad = st_mod("WELD")
+    bad.set("mode", ba_shape.Value.str("BOGUS"))
+    assert st_expect_fallback(try ba_shape.modifiers.apply(mut doc, "Cube", bad))
+}
+
+test "modify_deform_bend_twist_taper" {
+    let cube = st_cube(2.0f32)
+    let ab = Vec.with_capacity<ba_shape.Value>(1u64)
+    ab.push(ba_shape.Value.str("bend"))
+    let ob = ba_shape.Value.obj()
+    ob.set("axis", ba_shape.Value.str("x"))
+    ob.set("angle", ba_shape.Value.float(25.0f64))
+    let bent = ba_shape.modify.deform(cube, ab.view_of(), ob)?
+    assert bent.positions.len() > 8u64
+    assert ba_shape.topology.inspect_geometry(bent)?.watertight
+    let at = Vec.with_capacity<ba_shape.Value>(1u64)
+    at.push(ba_shape.Value.str("twist"))
+    let ot = ba_shape.Value.obj()
+    ot.set("axis", ba_shape.Value.str("x"))
+    ot.set("angle", ba_shape.Value.float(45.0f64))
+    let twisted = ba_shape.modify.deform(cube, at.view_of(), ot)?
+    assert twisted.positions.len() > 8u64
+    assert ba_shape.topology.inspect_geometry(twisted)?.watertight
+    let ap = Vec.with_capacity<ba_shape.Value>(1u64)
+    ap.push(ba_shape.Value.str("taper"))
+    let op = ba_shape.Value.obj()
+    op.set("axis", ba_shape.Value.str("x"))
+    op.set("factor", ba_shape.Value.float(0.5f64))
+    let tapered = ba_shape.modify.deform(cube, ap.view_of(), op)?
+    let tv = st_volume(tapered)
+    assert tv > 4.0f64 && tv < 6.0f64
+    assert ba_shape.topology.inspect_geometry(tapered)?.watertight
+    let opbad = ba_shape.Value.obj()
+    opbad.set("factor", ba_shape.Value.float(0.0f64))
+    match try ba_shape.modify.deform(cube, ap.view_of(), opbad) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    let au = Vec.with_capacity<ba_shape.Value>(1u64)
+    au.push(ba_shape.Value.str("bogus"))
+    match try ba_shape.modify.deform(cube, au.view_of(), ba_shape.Value.obj()) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+}
+
+test "modify_cleave_flip_and_mirror_pair" {
+    let cube = st_cube(2.0f32)
+    let args = Vec.with_capacity<ba_shape.Value>(2u64)
+    args.push(ba_shape.Value.str("x"))
+    args.push(ba_shape.Value.float(0.0f64))
+    let oplus = ba_shape.Value.obj()
+    oplus.set("keep", ba_shape.Value.str("+"))
+    let half = ba_shape.modify.cleave(cube, args.view_of(), oplus)?
+    let hb = st_bounds(half)
+    assert hb.0[0] >= -1e-5f32 && hb.1[0] <= 1.00001f32
+    st_near(st_volume(half).to_f32(), 4.0f32, 0.02f32)
+    let ominus = ba_shape.Value.obj()
+    ominus.set("keep", ba_shape.Value.str("-"))
+    let half2 = ba_shape.modify.cleave(cube, args.view_of(), ominus)?
+    let hb2 = st_bounds(half2)
+    assert hb2.0[0] >= -1.00001f32 && hb2.1[0] <= 1e-5f32
+    st_near(st_volume(half2).to_f32(), 4.0f32, 0.02f32)
+    let fargs = Vec.with_capacity<ba_shape.Value>(1u64)
+    fargs.push(ba_shape.Value.str("x"))
+    let fopts = ba_shape.Value.obj()
+    fopts.set("about", ba_shape.Value.float(0.0f64))
+    let shifted = st_translated(st_cube(2.0f32), [2.0f32, 0.0f32, 0.0f32])
+    let flipped = ba_shape.modify.flip(shifted, fargs.view_of(), fopts)?
+    let fb = st_bounds(flipped)
+    st_near(fb.0[0], -3.0f32, 1e-5f32)
+    st_near(fb.1[0], -1.0f32, 1e-5f32)
+    assert st_volume(flipped) > 0.0f64
+    let mp = ba_shape.modify.mirror_pair(cube, fargs.view_of(), fopts)?
+    st_near(st_volume(mp).to_f32(), 8.0f32, 0.02f32)
+    let single = st_translated(st_cube(1.0f32), [1.0f32, 0.0f32, 0.0f32])
+    let disjoint = ba_shape.modify.mirror_pair(single, fargs.view_of(), fopts)?
+    assert disjoint.positions.len() == 16u64
+    assert disjoint.indices.len() == 24u64
+    let db = st_bounds(disjoint)
+    st_near(db.0[0], -1.5f32, 1e-5f32)
+    st_near(db.1[0], 1.5f32, 1e-5f32)
+}
+
+test "modify_grid_and_shell" {
+    let cube = st_cube(1.0f32)
+    let gargs = Vec.with_capacity<ba_shape.Value>(4u64)
+    gargs.push(ba_shape.Value.uint(2u64))
+    gargs.push(ba_shape.Value.uint(1u64))
+    gargs.push(ba_shape.Value.float(2.0f64))
+    gargs.push(ba_shape.Value.float(0.0f64))
+    let spaced = ba_shape.modify.grid(cube, gargs.view_of())?
+    assert spaced.positions.len() == 16u64
+    assert spaced.indices.len() == 24u64
+    let gb = st_bounds(spaced)
+    st_near(gb.0[0], -1.5f32, 1e-5f32)
+    st_near(gb.1[0], 1.5f32, 1e-5f32)
+    let sargs = Vec.with_capacity<ba_shape.Value>(1u64)
+    sargs.push(ba_shape.Value.float(0.1f64))
+    let shell = ba_shape.modify.apply(st_cube(2.0f32), "solidify", sargs.view_of(), ba_shape.Value.obj())?
+    assert shell.positions.len() == 16u64
+    assert shell.indices.len() == 24u64
+    let sv = st_volume(shell)
+    assert sv > 2.0f64 && sv < 2.4f64
+    assert ba_shape.topology.inspect_geometry(shell)?.watertight
+}
+
+test "modify_detail_recess_hole_louver" {
+    let args = Vec.with_capacity<ba_shape.Value>(3u64)
+    args.push(ba_shape.Value.float(4.0f64))
+    args.push(ba_shape.Value.float(4.0f64))
+    args.push(ba_shape.Value.float(0.5f64))
+    let box = ba_shape.solids.build("box", args.view_of(), ba_shape.Value.obj())?
+    let face = Vec.with_capacity<ba_shape.Value>(1u64)
+    face.push(ba_shape.Value.str("top"))
+    let op_r = ba_shape.Value.obj()
+    op_r.set("w", ba_shape.Value.float(1.0f64))
+    op_r.set("h", ba_shape.Value.float(1.0f64))
+    op_r.set("depth", ba_shape.Value.float(0.2f64))
+    let recessed = ba_shape.modify.detail(box, "recess", face.view_of(), op_r)?
+    st_near(st_volume(recessed).to_f32(), 7.8f32, 0.05f32)
+    assert ba_shape.topology.inspect_geometry(recessed)?.watertight
+    let op_h = ba_shape.Value.obj()
+    op_h.set("r", ba_shape.Value.float(0.1f64))
+    let holed = ba_shape.modify.detail(box, "hole", face.view_of(), op_h)?
+    let hv = st_volume(holed)
+    assert hv < 8.0f64 && hv > 7.9f64
+    assert ba_shape.topology.inspect_geometry(holed)?.watertight
+    let op_l = ba_shape.Value.obj()
+    op_l.set("count", ba_shape.Value.uint(3u64))
+    op_l.set("w", ba_shape.Value.float(0.5f64))
+    op_l.set("h", ba_shape.Value.float(0.1f64))
+    op_l.set("depth", ba_shape.Value.float(0.05f64))
+    op_l.set("gap", ba_shape.Value.float(0.2f64))
+    let louvered = ba_shape.modify.detail(box, "louver", face.view_of(), op_l)?
+    let lv = st_volume(louvered)
+    assert lv < 8.0f64 && lv > 7.0f64
+    assert ba_shape.topology.inspect_geometry(louvered)?.watertight
+    match try ba_shape.modify.detail(box, "bogus", face.view_of(), ba_shape.Value.obj()) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+}
+
+test "model_entry_points_bevel_mirror_boolean_displace_and_clearance" {
+    let cube = st_cube(2.0f32)
+    let bev = ba_shape.model.bevel(cube, 0.1f32, 2u64)?
+    assert bev.positions.len() > 8u64
+    assert ba_shape.topology.inspect_geometry(bev)?.watertight
+    let single = st_translated(st_cube(1.0f32), [1.0f32, 0.0f32, 0.0f32])
+    let mirrored = ba_shape.model.mirror(single, "x", 0.0f32)?
+    assert mirrored.positions.len() == 16u64
+    assert mirrored.indices.len() == 24u64
+    let shifted = st_translated(st_cube(2.0f32), [1.0f32, 0.0f32, 0.0f32])
+    let cut = ba_shape.model.boolean(cube, shifted, "difference")?
+    st_near(st_volume(cut).to_f32(), 4.0f32, 1e-3f32)
+    let unioned = ba_shape.model.boolean(cube, shifted, "union")?
+    st_near(st_volume(unioned).to_f32(), 12.0f32, 1e-3f32)
+    match try ba_shape.model.boolean(cube, shifted, "bogus") {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    let displaced = ba_shape.model.displace(st_cube(1.25f32), 0.25f32, 1.0f32, 2u32)?
+    assert displaced.positions.len() == 8u64
+    assert displaced.indices.len() == 12u64
+    let far = st_translated(st_cube(2.0f32), [4.0f32, 0.0f32, 0.0f32])
+    st_near(ba_shape.model.clearance(cube, far), 2.0f32, 1e-5f32)
+    assert ba_shape.model.clearance(cube, cube) < 0.0f32
+    match try ba_shape.model.bevel(cube, 0.0f32, 1u64) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    match try ba_shape.model.displace(cube, 0.1f32, 0.0f32, 2u32) {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+}
+
+test "sdf explicit thin bounds keep an interior sample layer" {
+    let opts = ba_shape.Value.obj()
+    opts.set("bounds", ba_shape.Value.vec3_list([
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.2f32],
+    ]))
+    opts.set("res", ba_shape.Value.uint(8u64))
+    let sphere = ba_shape.Value.obj()
+    sphere.set("type", ba_shape.Value.str("sphere"))
+    sphere.set("r", ba_shape.Value.float(4.0f64))
+    let ops = ba_shape.Value.arr([sphere])
+    let g = ba_shape.sdf.build([ops], opts)?
+    assert g.positions.len() > 0u64 && g.indices.len() > 0u64
+    let report = ba_shape.topology.inspect_geometry(g)?
+    assert report.watertight
+    let vol = report.signed_volume ?? 0.0f64
+    assert vol > 0.1f64 && vol < 0.25f64
+    let thin_opts = ba_shape.Value.obj()
+    thin_opts.set("bounds", ba_shape.Value.vec3_list([
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.05f32],
+    ]))
+    thin_opts.set("res", ba_shape.Value.uint(8u64))
+    let sphere2 = ba_shape.Value.obj()
+    sphere2.set("type", ba_shape.Value.str("sphere"))
+    sphere2.set("r", ba_shape.Value.float(4.0f64))
+    let ops2 = ba_shape.Value.arr([sphere2])
+    match try ba_shape.sdf.build([ops2], thin_opts) {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+}
+
+test "solid builders reject impossible sizes before allocating" {
+    let mark = try ba_shape.csg.make_sphere(ba_shape.csg.Vec3.ZERO, 1.0f64, 65536u32, 65537u32)
+    match mark {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    let huge_opts = ba_shape.Value.obj()
+    huge_opts.set("segs", ba_shape.Value.uint(std.u64.MAX))
+    huge_opts.set("rings", ba_shape.Value.uint(std.u64.MAX))
+    st_expect_invalid(try ba_shape.solids.build("sphere", [ba_shape.Value.uint(1)], huge_opts))
+    st_expect_invalid(try ba_shape.solids.build("dome", [ba_shape.Value.uint(1)], huge_opts))
+    st_expect_invalid(try ba_shape.solids.build("capsule", [ba_shape.Value.uint(1), ba_shape.Value.uint(2)], huge_opts))
+    st_expect_invalid(try ba_shape.solids.build("torus", [ba_shape.Value.uint(2), ba_shape.Value.uint(1)], huge_opts))
+    let gear_opts = ba_shape.Value.obj()
+    st_expect_invalid(try ba_shape.solids.build("gear", [ba_shape.Value.uint(1073741824u64)], gear_opts))
+    let arc_opts = ba_shape.Value.obj()
+    arc_opts.set("segs", ba_shape.Value.uint(4294967296u64))
+    arc_opts.set("rings", ba_shape.Value.uint(3u64))
+    st_expect_invalid(try ba_shape.sweep.build("arcTube", [
+        ba_shape.Value.vec3([0.0f32, 0.0f32, 0.0f32]),
+        ba_shape.Value.uint(1),
+        ba_shape.Value.uint(1),
+        ba_shape.Value.float(0.0),
+        ba_shape.Value.float(360.0),
+        ba_shape.Value.float(1.0),
+    ], arc_opts))
+}
+
+test "gn mesh validate rejects desynchronized index and offset buffers" {
+    let m = ba_shape.gn.Mesh.from_triangles(
+        [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y],
+        [[0u32, 1u32, 2u32]],
+    )?
+    let normals = m.face_normals()?
+    assert normals.len() == 1u64
+    m.indices[0] = 3u32
+    match try m.validate() {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.len() > 0u64,
+    }
+    let m2 = ba_shape.gn.Mesh.from_triangles(
+        [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y],
+        [[0u32, 1u32, 2u32]],
+    )?
+    m2.face_offsets[0] = 1u32
+    match try m2.validate() {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.len() > 0u64,
+    }
+}
+
+test "gn topology face rejects out-of-range index without overflow" {
+    let topo = ba_shape.gn.Topology.default()
+    assert topo.face(std.u64.MAX).len() == 0u64
+    assert topo.face(0u64).len() == 0u64
+}
+
+test "height texture samples endpoint pixels without out-of-range indexing" {
+    let pix = Vec.filled<f32>(16777220u64, 0.0f32)
+    pix[0] = 3.0f32
+    pix[16777219] = 7.0f32
+    let t = ba_shape.gn.Texture.Height { size: [16777220u32, 1u32], pixels: move pix }
+    assert t.sample(math.Vec3.ZERO, math.Vec2.new(0.0f32, 0.0f32)) == 3.0f32
+    assert t.sample(math.Vec3.ZERO, math.Vec2.ONE) == 7.0f32
+}
+
+test "smooth modifier matches half-neighbor-delta and zero-target rules" {
+    let tri_pos: Vec<[f32; 3]> = [[0.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32], [0.0f32, 2.0f32, 0.0f32]]
+    let tri_idx: Vec<[u32; 3]> = [[0u32, 1u32, 2u32]]
+    let tri = ba_shape.Geometry { positions: tri_pos, indices: tri_idx }
+    let out = ba_shape.modifiers.smooth(tri.clone(), 1.0f32, 1u32, [true, true, true])?
+    st_near(out.positions[0][0], 0.5f32, 1e-6f32)
+    st_near(out.positions[0][1], 0.5f32, 1e-6f32)
+    st_near(out.positions[0][2], 0.0f32, 1e-6f32)
+    st_near(out.positions[1][0], 1.0f32, 1e-6f32)
+    st_near(out.positions[1][1], 0.5f32, 1e-6f32)
+    st_near(out.positions[1][2], 0.0f32, 1e-6f32)
+    st_near(out.positions[2][0], 0.5f32, 1e-6f32)
+    st_near(out.positions[2][1], 1.0f32, 1e-6f32)
+    let masked = ba_shape.modifiers.smooth(tri.clone(), 1.0f32, 1u32, [true, false, true])?
+    st_near(masked.positions[0][0], 0.5f32, 1e-6f32)
+    st_near(masked.positions[0][1], 0.0f32, 1e-6f32)
+    let loose_pos: Vec<[f32; 3]> = [[0.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32], [0.0f32, 2.0f32, 0.0f32], [4.0f32, 0.0f32, 0.0f32]]
+    let loose = ba_shape.Geometry {
+        positions: loose_pos,
+        indices: [[0u32, 1u32, 2u32]],
+    }
+    let out2 = ba_shape.modifiers.smooth(loose, 0.5f32, 1u32, [true, true, true])?
+    st_near(out2.positions[3][0], 2.0f32, 1e-6f32)
+    st_near(out2.positions[3][1], 0.0f32, 1e-6f32)
+    st_near(out2.positions[3][2], 0.0f32, 1e-6f32)
+}
+
+test "weld all groups survivors by threshold and averages each group" {
+    let g1 = ba_shape.Geometry {
+        positions: [[0.0f32, 0.0f32, 0.0f32], [0.125f32, 0.0f32, 0.0f32], [0.25f32, 0.0f32, 0.0f32]],
+        indices: [],
+    }
+    let w1 = ba_shape.modifiers.weld(g1, 0.125f32)?
+    assert w1.positions.len() == 2u64
+    st_near(w1.positions[0][0], 0.0625f32, 1e-7f32)
+    st_near(w1.positions[1][0], 0.25f32, 1e-7f32)
+    let g2 = ba_shape.Geometry {
+        positions: [[0.0f32, 0.0f32, 0.0f32], [0.125f32, 0.0f32, 0.0f32], [0.5f32, 0.0f32, 0.0f32]],
+        indices: [],
+    }
+    let w2 = ba_shape.modifiers.weld(g2, 0.125f32)?
+    assert w2.positions.len() == 2u64
+    st_near(w2.positions[0][0], 0.0625f32, 1e-7f32)
+    st_near(w2.positions[1][0], 0.5f32, 1e-7f32)
+}
+
+test "weld deduplicates coincident faces after remapping" {
+    let g = ba_shape.Geometry {
+        positions: [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+        indices: [[0u32, 1u32, 2u32], [3u32, 1u32, 2u32]],
+    }
+    let w = ba_shape.modifiers.weld(g, 0.0f32)?
+    assert w.positions.len() == 3u64
+    assert w.indices.len() == 1u64
+    assert w.indices[0] == [0u32, 1u32, 2u32]
+    let g2 = ba_shape.Geometry {
+        positions: [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+        indices: [[0u32, 1u32, 2u32], [3u32, 2u32, 1u32]],
+    }
+    let w2 = ba_shape.modifiers.weld(g2, 0.0f32)?
+    assert w2.indices.len() == 1u64
+    assert w2.indices[0] == [0u32, 1u32, 2u32]
+}
+
+test "array accepts bounded rotated object copies beyond 4096" {
+    let doc = ba_shape.Document.new()
+    doc.meshes.push(ba_shape.Object {
+        name: "a",
+        transform: ba_shape.Transform.default(),
+        geometry: st_cube(1.0f32),
+        material: .None,
+    })
+    let xf = ba_shape.Transform.default()
+    xf.rotation = [0.0f32, 0.0f32, 0.7853981634f32]
+    doc.meshes.push(ba_shape.Object {
+        name: "b",
+        transform: xf,
+        geometry: st_cube(1.0f32),
+        material: .None,
+    })
+    let m = st_mod("ARRAY")
+    m.set("use_relative_offset", ba_shape.Value.bool(false))
+    m.set("use_object_offset", ba_shape.Value.bool(true))
+    m.set("offset_object", ba_shape.Value.str("b"))
+    m.set("count", ba_shape.Value.uint(4097u64))
+    ba_shape.modifiers.apply(mut doc, "a", m)?
+    let g = doc.meshes[0].geometry.clone()
+    assert g.positions.len() == 4097u64 * 8u64
+    assert g.indices.len() == 4097u64 * 12u64
+    for p in g.positions {
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+}
+
+test "subsurf accepts levels quality and render_levels above 64 on empty geometry" {
+    for key in ["levels", "render_levels", "quality"] {
+        let doc = st_doc("Empty", ba_shape.Transform.default(), ba_shape.Geometry.new())
+        let p = st_mod("SUBSURF")
+        p.set(key, ba_shape.Value.uint(65u64))
+        ba_shape.modifiers.apply(mut doc, "Empty", p)?
+        assert doc.meshes[0].geometry.positions.len() == 0u64
+    }
+}
+
+test "modifier validation accepts finite extreme f32 coordinates" {
+    let g = ba_shape.Geometry {
+        positions: [[1.0e31f32, 0.0f32, 0.0f32]],
+        indices: [],
+    }
+    let out = ba_shape.modifiers.smooth(g, 0.0f32, 0u32, [true, true, true])?
+    assert out.positions.len() == 1u64
+    assert out.positions[0][0] == 1.0e31f32
+}
+
+test "displace accepts noise depths above 15 within gn validation" {
+    let g16 = ba_shape.model.displace(st_cube(1.25f32), 0.1f32, 1.0f32, 16u32)?
+    assert g16.positions.len() == 8u64
+    assert g16.indices.len() == 12u64
+    let g30 = ba_shape.model.displace(st_cube(1.25f32), 0.1f32, 1.0f32, 30u32)?
+    assert g30.positions.len() == 8u64
+    let doc = st_doc("Cube", ba_shape.Transform.default(), st_cube(1.25f32))
+    let p = st_mod("DISPLACE")
+    let tex = ba_shape.Value.obj()
+    tex.set("type", ba_shape.Value.str("CLOUDS"))
+    tex.set("noise_scale", ba_shape.Value.float(1.0f64))
+    tex.set("noise_depth", ba_shape.Value.uint(16u64))
+    tex.set("roughness", ba_shape.Value.float(0.5f64))
+    p.set("strength", ba_shape.Value.float(0.1f64))
+    p.set("mid_level", ba_shape.Value.float(0.5f64))
+    p.set("direction", ba_shape.Value.str("Z"))
+    p.set("texture", tex)
+    ba_shape.modifiers.apply(mut doc, "Cube", p)?
+    assert doc.meshes[0].geometry.positions.len() == 8u64
+    match try ba_shape.model.displace(st_cube(1.25f32), 0.1f32, 1.0f32, 31u32) {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+}
+
+test "gn subsurf helpers preflight impossible index counts" {
+    let mesh = ba_shape.gn.Mesh.from_triangles(
+        [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y],
+        [[0u32, 1u32, 2u32]],
+    )?
+    let op = ba_shape.gn.Subsurf { levels: 16u32, simple: false }
+    let .Err(e1) = try op.face_owner(mesh) else {
+        assert false
+        return
+    }
+    assert e1.message.len() > 0u64
+    let values: Vec<f32> = [1.0f32, 2.0f32, 3.0f32]
+    let .Err(e2) = try op.interpolate_points(mesh, values.view_of()) else {
+        assert false
+        return
+    }
+    assert e2.message.len() > 0u64
+}
+
+test "shape builders reject missing required positional arguments" {
+    let empty: [ba_shape.Value] = []
+    let obj = ba_shape.Value.obj()
+    st_expect_invalid(try ba_shape.solids.build("box", empty, obj))
+    st_expect_invalid(try ba_shape.solids.build("rbox", empty, obj))
+    st_expect_invalid(try ba_shape.extrude.build(empty, obj))
+    let profile = ba_shape.Value.vec2_list([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]])
+    let one: [ba_shape.Value] = [profile]
+    st_expect_invalid(try ba_shape.extrude.build(one, obj))
+    let cube = st_cube(1.0f32)
+    st_expect_invalid(try ba_shape.placement.apply(cube, "array", [ba_shape.Value.uint(2)], .None, obj))
+    st_expect_invalid(try ba_shape.placement.apply(cube, "move", [ba_shape.Value.float(0.0), ba_shape.Value.float(0.0)], .None, obj))
+    st_expect_invalid(try ba_shape.placement.apply(cube, "rot", empty, .None, obj))
+    st_expect_invalid(try ba_shape.modify.apply(cube, "shell", empty, obj))
+    st_expect_invalid(try ba_shape.sweep.build("sweep", empty, obj))
+    st_expect_invalid(try ba_shape.sweep.build("tube", empty, obj))
+}
+
+test "bevel and edge bevel reject out-of-range triangle indices" {
+    let bad = ba_shape.Geometry {
+        positions: [[0.0f32, 0.0f32, 0.0f32]],
+        indices: [[0u32, 1u32, 2u32]],
+    }
+    st_expect_invalid(try ba_shape.model.bevel(bad.clone(), 0.1f32, 1u64))
+    st_expect_invalid(try ba_shape.edges.apply(bad, "all", 0.1f32, 1u64))
+}
+
+test "union_copies rejects out-of-range group transform indices" {
+    let transforms: [math.Mat4] = [math.Mat4.IDENTITY]
+    st_expect_invalid(try ba_shape.boolean.union_copies(ba_shape.unit_cube(), transforms, [1u64]))
+    let valid = ba_shape.boolean.union_copies(ba_shape.unit_cube(), transforms, [0u64])?
+    assert valid.positions.len() == 8u64
+    assert valid.indices.len() == 12u64
+}
+
+test "rounded rbox and edge bevel reject segment count overflow" {
+    st_expect_invalid(try ba_shape.round.rounded(ba_shape.unit_cube(), 0.05f32, 4294967296u64))
+    let opts = ba_shape.Value.obj()
+    opts.set("segs", ba_shape.Value.uint(4611686018427387904u64))
+    let r = ba_shape.Value.obj()
+    r.set("xy", ba_shape.Value.float(0.1f64))
+    r.set("top", ba_shape.Value.float(0.0f64))
+    r.set("bottom", ba_shape.Value.float(0.0f64))
+    st_expect_invalid(try ba_shape.solids.build("rbox", [
+        ba_shape.Value.uint(1),
+        ba_shape.Value.uint(1),
+        ba_shape.Value.uint(1),
+        r,
+    ], opts))
+    st_expect_invalid(try ba_shape.edges.apply(ba_shape.unit_cube(), "all", 0.1f32, 9223372036854775808u64))
+}
+
+test "rounded rejects zero segments instead of emitting nonfinite geometry" {
+    st_expect_invalid(try ba_shape.round.rounded(ba_shape.unit_cube(), 0.05f32, 0u64))
+    let ok = ba_shape.round.rounded(ba_shape.unit_cube(), 0.05f32, 1u64)?
+    assert ok.positions.len() > 0u64
+    for p in ok.positions {
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+}
+
+test "cushion rejects huge segment counts instead of returning empty geometry" {
+    let opts = ba_shape.Value.obj()
+    opts.set("segs", ba_shape.Value.uint(2147483648u64))
+    st_expect_invalid(try ba_shape.solids.build("cushion", [
+        ba_shape.Value.uint(1),
+        ba_shape.Value.uint(1),
+        ba_shape.Value.uint(1),
+    ], opts))
+}
+
+test "rulers handle translated large absolute bounds without overflow" {
+    let o1 = ba_shape.Value.obj()
+    o1.set("min", ba_shape.Value.vec3([1.0e9f32, 0.0f32, 0.0f32]))
+    o1.set("max", ba_shape.Value.vec3([1.0e9f32, 1.0f32, 1.0f32]))
+    let pair1 = ba_shape.rulers.build_ortho_rulers(o1)?
+    assert pair1.0.positions.len() > 0u64
+    for p in pair1.0.positions {
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+    let o2 = ba_shape.Value.obj()
+    o2.set("min", ba_shape.Value.vec3([0.0f32, 0.0f32, 1.0e9f32]))
+    o2.set("max", ba_shape.Value.vec3([1.0f32, 1.0f32, 1.0e9f32]))
+    let pair2 = ba_shape.rulers.build_ortho_rulers(o2)?
+    assert pair2.0.positions.len() > 0u64
+    for p in pair2.0.positions {
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+}
+
+test "count preserves exact integer values and rejects negative ints" {
+    let exact = ba_shape.shape.count(ba_shape.Value.uint(9007199254740993u64), 1u64, 1u64, std.u64.MAX, "n")?
+    assert exact == 9007199254740993u64
+    let integral = ba_shape.shape.count(ba_shape.Value.int(7i64), 0u64, 0u64, 10u64, "n")?
+    assert integral == 7u64
+    let big_float = ba_shape.shape.count(ba_shape.Value.float(9007199254740992.0f64), 1u64, 1u64, std.u64.MAX, "n")?
+    assert big_float == 9007199254740992u64
+    match try ba_shape.shape.count(ba_shape.Value.uint(9007199254740993u64), 1u64, 1u64, 9007199254740992u64, "n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+    match try ba_shape.shape.count(ba_shape.Value.int(-1i64), 0u64, 0u64, 10u64, "n") {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    match try ba_shape.shape.count(ba_shape.Value.float(1.5f64), 0u64, 0u64, 10u64, "n") {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+}
+
+test "icosphere_counts matches level 14 and rejects level 15" {
+    let c1 = ba_shape.primitives.icosphere_counts(1u64)?
+    assert c1.0 == 12u64
+    assert c1.1 == 20u64
+    let c14 = ba_shape.primitives.icosphere_counts(14u64)?
+    assert c14.0 == 671088642u64
+    assert c14.1 == 1342177280u64
+    match try ba_shape.primitives.icosphere_counts(15u64) {
+        .Ok(_) => assert false,
+        .Err(e) => assert ba_shape.ShapeError.message(e).len() > 0u64,
+    }
+}
+
+test "nearest uses utf8 byte length for substring threshold" {
+    let r = ba_shape.diag.nearest("猫", ["cat猫"], 1u64)
+    assert r.len() == 1u64
+    assert r[0] == "cat猫"
+}
+
+test "spline produces 258 samples with exact endpoints at 257 segments" {
+    let pts = ba_shape.Value.vec2_list([[0.0f32, 0.0f32], [1.0f32, 1.0f32]])
+    let val = ba_shape.sweep.spline([pts, ba_shape.Value.uint(257u64)])?
+    assert ba_shape.Value.len(val) == 258u64
+    let first = ba_shape.Value.at_or_null(val, 0u64)
+    let last = ba_shape.Value.at_or_null(val, 257u64)
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(first, 0u64)) ?? -1.0f64) == 0.0f64
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(first, 1u64)) ?? -1.0f64) == 0.0f64
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(last, 0u64)) ?? -1.0f64) == 1.0f64
+    assert (ba_shape.Value.as_f64(ba_shape.Value.at_or_null(last, 1u64)) ?? -1.0f64) == 1.0f64
+}
+
+test "placement merges 8192 coincident copies into one watertight solid" {
+    let g = st_solid_box(1.0f32)?
+    let opts = ba_shape.Value.obj()
+    let copies = Vec.with_capacity<ba_shape.Value>(8192u64)
+    for i in 0u64..8192u64 {
+        copies.push(ba_shape.Value.vec3([0.0f32, 0.0f32, 0.0f32]))
+    }
+    opts.set("at", ba_shape.Value.arr(move copies))
+    let placed = ba_shape.placement.place(g, opts)?
+    let report = ba_shape.topology.inspect_geometry(placed.clone())?
+    assert report.watertight
+    assert report.connected_components == 1u64
+    assert report.boundary_edges == 0u64
+    assert report.non_manifold_edges == 0u64
+    let vol = report.signed_volume ?? 0.0f64
+    assert std.f64.abs(vol - 1.0f64) < 1e-6f64
+    assert placed.positions.len() == 8u64
+    assert placed.indices.len() == 12u64
+}

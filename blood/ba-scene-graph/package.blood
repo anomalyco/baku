@@ -1,0 +1,22 @@
+Package {
+    name: "ba_scene_graph"
+    version: "0.7.5"
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env, .Stdio, .Process]
+    ffi: Ffi {
+        symbols: ["ba_bsg_*"]
+        common: Link {
+            c_sources: ["bsg_os.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+        linux: Link {
+            c_flags: ["-fPIC"]
+        }
+        macos: Link {
+            c_flags: ["-fPIC"]
+        }
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

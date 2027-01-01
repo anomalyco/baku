@@ -1,0 +1,702 @@
+namespace ba_blend
+
+// Native implicit metaball tessellation for standalone ball primitives.
+//
+// The density field follows Blender's Metaball formula
+// `(1 - r^2 / R^2)^3 * s` with the stored threshold, radius, stiffness and
+// negative flags. The polygonizer uses Blender's cubical edge tables on a
+// uniform lattice derived from the stored render resolution.
+// Vertices are shared by edge identity, so the result is watertight.
+
+priv const MB_BALL: i64 = 0i64
+priv const MB_NEGATIVE: i64 = 2i64
+priv const MB_HIDE: i64 = 8i64
+
+priv const MB_L: u64 = 0u64
+priv const MB_R: u64 = 1u64
+priv const MB_B: u64 = 2u64
+priv const MB_T: u64 = 3u64
+priv const MB_N: u64 = 4u64
+priv const MB_F: u64 = 5u64
+
+priv const MB_LB: u64 = 0u64
+priv const MB_LT: u64 = 1u64
+priv const MB_LN: u64 = 2u64
+priv const MB_LF: u64 = 3u64
+priv const MB_RB: u64 = 4u64
+priv const MB_RT: u64 = 5u64
+priv const MB_RN: u64 = 6u64
+priv const MB_RF: u64 = 7u64
+priv const MB_BN: u64 = 8u64
+priv const MB_BF: u64 = 9u64
+priv const MB_TN: u64 = 10u64
+priv const MB_TF: u64 = 11u64
+
+priv const MB_CORNER1: [u64; 12] = [0u64, 2u64, 0u64, 1u64, 4u64, 6u64, 4u64, 5u64, 0u64, 1u64, 2u64, 3u64]
+priv const MB_CORNER2: [u64; 12] = [1u64, 3u64, 2u64, 3u64, 5u64, 7u64, 6u64, 7u64, 4u64, 5u64, 6u64, 7u64]
+priv const MB_LEFTFACE: [u64; 12] = [2u64, 0u64, 0u64, 5u64, 1u64, 3u64, 4u64, 1u64, 4u64, 2u64, 3u64, 5u64]
+priv const MB_RIGHTFACE: [u64; 12] = [0u64, 3u64, 4u64, 0u64, 2u64, 1u64, 1u64, 5u64, 2u64, 5u64, 4u64, 3u64]
+
+/// One metaball element reduced to its implicit sphere parameters.
+@derive(Copy, Show)
+pub struct mb_Ball {
+    pub center: [f32; 3],
+    pub rad2: f32,
+    pub s: f32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct mb_CornerKey {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct mb_EdgeKey {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub e: i64,
+    pub f: i64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct mb_PairKey {
+    pub a: i32,
+    pub b: i32,
+}
+
+@derive(Copy)
+pub struct mb_Face {
+    pub v: [u64; 4],
+    pub n: u8,
+}
+
+priv fn mb_next_cwedge(edge: u64, face: u64) -> u64 {
+    if edge == MB_LB {
+        if face == MB_L {
+            return MB_LF
+        }
+        return MB_BN
+    }
+    if edge == MB_LT {
+        if face == MB_L {
+            return MB_LN
+        }
+        return MB_TF
+    }
+    if edge == MB_LN {
+        if face == MB_L {
+            return MB_LB
+        }
+        return MB_TN
+    }
+    if edge == MB_LF {
+        if face == MB_L {
+            return MB_LT
+        }
+        return MB_BF
+    }
+    if edge == MB_RB {
+        if face == MB_R {
+            return MB_RN
+        }
+        return MB_BF
+    }
+    if edge == MB_RT {
+        if face == MB_R {
+            return MB_RF
+        }
+        return MB_TN
+    }
+    if edge == MB_RN {
+        if face == MB_R {
+            return MB_RT
+        }
+        return MB_BN
+    }
+    if edge == MB_RF {
+        if face == MB_R {
+            return MB_RB
+        }
+        return MB_TF
+    }
+    if edge == MB_BN {
+        if face == MB_B {
+            return MB_RB
+        }
+        return MB_LN
+    }
+    if edge == MB_BF {
+        if face == MB_B {
+            return MB_LB
+        }
+        return MB_RF
+    }
+    if edge == MB_TN {
+        if face == MB_T {
+            return MB_LT
+        }
+        return MB_RN
+    }
+    if edge == MB_TF {
+        if face == MB_T {
+            return MB_RT
+        }
+        return MB_LF
+    }
+    return 0u64
+}
+
+priv fn mb_other_face(edge: u64, face: u64) -> u64 {
+    let other = MB_LEFTFACE[edge]
+    if face == other {
+        return MB_RIGHTFACE[edge]
+    }
+    return other
+}
+
+priv fn mb_reverse_u64(v: Vec<u64>) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(v.len())
+    let i = v.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(v[i])
+    }
+    return out
+}
+
+priv fn mb_reverse_loops(v: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let out = Vec.with_capacity<Vec<u64>>(v.len())
+    let i = v.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(v[i].clone())
+    }
+    return out
+}
+
+priv fn mb_build_cube_table() -> Vec<Vec<Vec<u64>>> {
+    let loops = Vec.with_capacity<Vec<Vec<u64>>>(256u64)
+    let case = 0u64
+    while case < 256u64 {
+        let pos: [bool; 8] = [false, false, false, false, false, false, false, false]
+        for c in 0u64..8u64 {
+            pos[c] = ((case >> c) & 1u64) != 0u64
+        }
+        let done: [bool; 12] = [false, false, false, false, false, false, false, false, false, false, false, false]
+        let case_loops = Vec.new<Vec<u64>>()
+        for e in 0u64..12u64 {
+            if done[e] || pos[MB_CORNER1[e]] == pos[MB_CORNER2[e]] {
+                continue
+            }
+            let start = e
+            let edge = e
+            let face = if pos[MB_CORNER1[e]] {
+                MB_RIGHTFACE[e]
+            } else {
+                MB_LEFTFACE[e]
+            }
+            let cur_face = face
+            let ints = Vec.new<u64>()
+            while true {
+                edge = mb_next_cwedge(edge, cur_face)
+                done[edge] = true
+                if pos[MB_CORNER1[edge]] != pos[MB_CORNER2[edge]] {
+                    ints.push(edge)
+                    if edge == start {
+                        break
+                    }
+                    cur_face = mb_other_face(edge, cur_face)
+                }
+            }
+            case_loops.push(mb_reverse_u64(ints))
+        }
+        loops.push(mb_reverse_loops(case_loops))
+        case += 1u64
+    }
+    return loops
+}
+
+priv fn mb_field(balls: [mb_Ball], thresh: f32, x: f32, y: f32, z: f32) -> f32 {
+    let dens: f32 = 0.0f32
+    for b in balls {
+        let dx = x - b.center[0]
+        let dy = y - b.center[1]
+        let dz = z - b.center[2]
+        let d2 = 1.0f32 - (dx * dx + dy * dy + dz * dz) * b.rad2
+        if d2 > 0.0f32 {
+            dens += b.s * d2 * d2 * d2
+        }
+    }
+    return thresh - dens
+}
+
+priv fn mb_converge(
+    balls: [mb_Ball],
+    thresh: f32,
+    res: u32,
+    a_co: [f32; 3],
+    b_co: [f32; 3],
+    a_val: f32,
+    b_val: f32,
+) -> [f32; 3] {
+    let c1v: f32 = a_val
+    let c1c: [f32; 3] = a_co
+    let c2v: f32 = b_val
+    let c2c: [f32; 3] = b_co
+    if a_val < b_val {
+        c1v = b_val
+        c1c = b_co
+        c2v = a_val
+        c2c = a_co
+    }
+    for _i in 0u32..res {
+        let mid: [f32; 3] = [
+            (c1c[0] + c2c[0]) * 0.5f32,
+            (c1c[1] + c2c[1]) * 0.5f32,
+            (c1c[2] + c2c[2]) * 0.5f32,
+        ]
+        let d = mb_field(balls, thresh, mid[0], mid[1], mid[2])
+        if d > 0.0f32 {
+            c1v = d
+            c1c = mid
+        } else {
+            c2v = d
+            c2c = mid
+        }
+    }
+    let denom = c2v - c1v
+    let t: f32 = 0.5f32
+    if denom != 0.0f32 && std.f32.is_finite(denom) {
+        t = std.f32.clamp(-c1v / denom, 0.0f32, 1.0f32)
+    }
+    let p: [f32; 3] = [
+        c1c[0] + (c2c[0] - c1c[0]) * t,
+        c1c[1] + (c2c[1] - c1c[1]) * t,
+        c1c[2] + (c2c[2] - c1c[2]) * t,
+    ]
+    if std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]) {
+        return p
+    }
+    if std.f32.is_finite(c1c[0]) && std.f32.is_finite(c1c[1]) && std.f32.is_finite(c1c[2]) {
+        return c1c
+    }
+    return a_co
+}
+
+priv fn mb_range(center: f64, r: f64, step: f64) -> Option<(i64, i64)> {
+    let lo = std.f64.floor((center - r) / step - 0.5f64)
+    let hi = std.f64.ceil((center + r) / step + 0.5f64)
+    if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) {
+        return .None
+    }
+    if std.f64.abs(lo) > 9.0e15f64 || std.f64.abs(hi) > 9.0e15f64 {
+        return .None
+    }
+    return .Some((lo.to_i64() - 1i64, hi.to_i64() + 1i64))
+}
+
+priv fn mb_corner_cmp(a: mb_CornerKey, b: mb_CornerKey) -> std.Ordering {
+    if a.a < b.a {
+        return std.Ordering.Less
+    }
+    if a.a > b.a {
+        return std.Ordering.Greater
+    }
+    if a.b < b.b {
+        return std.Ordering.Less
+    }
+    if a.b > b.b {
+        return std.Ordering.Greater
+    }
+    if a.c < b.c {
+        return std.Ordering.Less
+    }
+    if a.c > b.c {
+        return std.Ordering.Greater
+    }
+    return std.Ordering.Equal
+}
+
+priv fn mb_corner_le(a: mb_CornerKey, b: mb_CornerKey) -> bool {
+    if a.a != b.a {
+        return a.a < b.a
+    }
+    if a.b != b.b {
+        return a.b < b.b
+    }
+    return a.c <= b.c
+}
+
+priv fn mb_edge_key(pa: mb_CornerKey, pb: mb_CornerKey) -> mb_EdgeKey {
+    if mb_corner_le(pa, pb) {
+        return mb_EdgeKey { a: pa.a, b: pa.b, c: pa.c, d: pb.a, e: pb.b, f: pb.c }
+    }
+    return mb_EdgeKey { a: pb.a, b: pb.b, c: pb.c, d: pa.a, e: pa.b, f: pa.c }
+}
+
+priv fn mb_collect_cubes(balls: [mb_Ball], step: f64) -> Option<Vec<mb_CornerKey>> {
+    let set = Set.new<mb_CornerKey>()
+    for b in balls {
+        if b.s <= 0.0f32 {
+            continue
+        }
+        let cx = b.center[0].to_f64()
+        let cy = b.center[1].to_f64()
+        let cz = b.center[2].to_f64()
+        let r = std.f64.sqrt(1.0f64 / b.rad2.to_f64())
+        let .Some(xr) = mb_range(cx, r, step) else {
+            return .None
+        }
+        let .Some(yr) = mb_range(cy, r, step) else {
+            return .None
+        }
+        let .Some(zr) = mb_range(cz, r, step) else {
+            return .None
+        }
+        let (x0, x1) = xr
+        let (y0, y1) = yr
+        let (z0, z1) = zr
+        let nx = (x1 - x0 + 1i64).to_u64()
+        let ny = (y1 - y0 + 1i64).to_u64()
+        let nz = (z1 - z0 + 1i64).to_u64()
+        let .Some(nxy) = bl_checked_mul(nx, ny) else {
+            return .None
+        }
+        let .Some(cells) = bl_checked_mul(nxy, nz) else {
+            return .None
+        }
+        if cells > 384307168202282325u64 {
+            return .None
+        }
+        for i in x0..=x1 {
+            for j in y0..=y1 {
+                for k in z0..=z1 {
+                    let _ = set.insert(mb_CornerKey { a: i, b: j, c: k })
+                }
+            }
+        }
+    }
+    let cubes = Vec.with_capacity<mb_CornerKey>(set.items_view().len())
+    for key in set.items_view() {
+        cubes.push(key)
+    }
+    cubes.sort_by({ a, b => mb_corner_cmp(a, b) })
+    return .Some(cubes)
+}
+
+priv fn mb_push_quad(mut faces: Vec<mb_Face>, a: u64, b: u64, c: u64, d: u64) {
+    faces.push(mb_Face { v: [a, b, c, d], n: 4u8 })
+}
+
+priv fn mb_push_tri(mut faces: Vec<mb_Face>, a: u64, b: u64, c: u64) {
+    faces.push(mb_Face { v: [a, b, c, 0u64], n: 3u8 })
+}
+
+priv fn mb_read_ball(elem: Value) -> Option<mb_Ball> {
+    if elem.ty != "MetaElem" {
+        return .None
+    }
+    let flag = elem.int("flag")
+    if (flag & MB_HIDE) != 0i64 || elem.int("type") != MB_BALL {
+        return .None
+    }
+    let center: [f32; 3] = [elem.float("x"), elem.float("y"), elem.float("z")]
+    let rad = elem.float("rad")
+    let s = elem.float("s")
+    if s > 10.0f32 {
+        s = 10.0f32
+    }
+    if (flag & MB_NEGATIVE) != 0i64 {
+        s = -s
+    }
+    if !std.f32.is_finite(center[0]) || !std.f32.is_finite(center[1]) || !std.f32.is_finite(center[2]) {
+        return .None
+    }
+    if !std.f32.is_finite(rad) || rad <= 0.0f32 || !std.f32.is_finite(s) || s == 0.0f32 {
+        return .None
+    }
+    return .Some(mb_Ball { center: center, rad2: 1.0f32 / (rad * rad), s: s })
+}
+
+priv fn mb_build_mesh(old: u64, name: str, move positions: Vec<[f32; 3]>, faces: [mb_Face]) -> Option<Mesh> {
+    if positions.is_empty() || faces.is_empty() {
+        return .None
+    }
+    let face_count = faces.len()
+    let corner_verts = Vec.new<i32>()
+    let corner_edges = Vec.new<i32>()
+    let face_offsets = Vec.with_capacity<i32>(face_count + 1u64)
+    face_offsets.push(0i32)
+    let edge_lookup = Map.new<mb_PairKey, i32>()
+    let edges = Vec.new<[i32; 2]>()
+    for face in faces {
+        let n = face.n.to_u64()
+        for k in 0u64..n {
+            let va = face.v[k]
+            let vb = face.v[(k + 1u64) % n]
+            if va > 2147483647u64 || vb > 2147483647u64 {
+                return .None
+            }
+            let a = va.to_i32()
+            let b = vb.to_i32()
+            corner_verts.push(a)
+            let key: mb_PairKey = if a < b {
+                mb_PairKey { a: a, b: b }
+            } else {
+                mb_PairKey { a: b, b: a }
+            }
+            let edge_opt = edge_lookup.lookup(key)
+            let edge: i32 = 0i32
+            if edge_opt is .Some(idx) {
+                edge = idx
+            } else {
+                if edges.len() > 2147483647u64 {
+                    return .None
+                }
+                edge = edges.len().to_i32()
+                edges.push([key.a, key.b])
+                edge_lookup.insert(key, edge)
+            }
+            corner_edges.push(edge)
+        }
+        if corner_verts.len() > 2147483647u64 {
+            return .None
+        }
+        face_offsets.push(corner_verts.len().to_i32())
+    }
+
+    let acc = Vec.with_capacity<[f64; 3]>(positions.len())
+    for _i in 0u64..positions.len() {
+        acc.push([0.0f64, 0.0f64, 0.0f64])
+    }
+    for face in faces {
+        let n = face.n.to_u64()
+        let base = positions[face.v[0]]
+        let normal: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+        if n > 2u64 {
+            for i in 1u64..(n - 1u64) {
+                let a = positions[face.v[i]]
+                let b = positions[face.v[i + 1u64]]
+                let ax = a[0].to_f64() - base[0].to_f64()
+                let ay = a[1].to_f64() - base[1].to_f64()
+                let az = a[2].to_f64() - base[2].to_f64()
+                let bx = b[0].to_f64() - base[0].to_f64()
+                let by = b[1].to_f64() - base[1].to_f64()
+                let bz = b[2].to_f64() - base[2].to_f64()
+                normal[0] += ay * bz - az * by
+                normal[1] += az * bx - ax * bz
+                normal[2] += ax * by - ay * bx
+            }
+        }
+        for k in 0u64..n {
+            let v = face.v[k]
+            acc[v][0] = acc[v][0] + normal[0]
+            acc[v][1] = acc[v][1] + normal[1]
+            acc[v][2] = acc[v][2] + normal[2]
+        }
+    }
+    let normals = Vec.with_capacity<[f32; 3]>(positions.len())
+    for v in acc {
+        let len = std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if len > 0.0f64 && std.f64.is_finite(len) {
+            normals.push([
+                (v[0] / len).to_f32(),
+                (v[1] / len).to_f32(),
+                (v[2] / len).to_f32(),
+            ])
+        } else {
+            normals.push([0.0f32, 0.0f32, 1.0f32])
+        }
+    }
+    let edge_count = edges.len()
+    let material_indices = Vec.filled<i32>(face_count, 0i32)
+    let sharp_face = Vec.filled<bool>(face_count, false)
+    let sharp_edge = Vec.filled<bool>(edge_count, false)
+    let mesh = Mesh {
+        old: old,
+        name: name.clone(),
+        positions: positions,
+        edges: edges,
+        corner_verts: corner_verts,
+        corner_edges: corner_edges,
+        face_offsets: face_offsets,
+        material_indices: material_indices,
+        sharp_face: sharp_face,
+        sharp_edge: sharp_edge,
+        normals: normals,
+    }
+    return .Some(mesh)
+}
+
+/// Tessellate a set of implicit balls into a polygon mesh.
+pub fn mb_tessellate_balls(old: u64, name: str, balls: [mb_Ball], thresh: f32, resolution: f32) -> Option<Mesh> {
+    if balls.is_empty() || !std.f32.is_finite(thresh) || thresh <= 0.0f32 {
+        return .None
+    }
+    let base: f64 = 0.2f64
+    if std.f32.is_finite(resolution) && resolution > 0.0f32 {
+        base = resolution.to_f64()
+    }
+    let step = base
+    let .Some(cubes) = mb_collect_cubes(balls, step) else {
+        return .None
+    }
+    if cubes.is_empty() {
+        return .None
+    }
+
+    let converge_res: u32 = 2u32
+    if thresh < 0.001f32 {
+        converge_res = 16u32
+    } else if thresh < 0.01f32 {
+        converge_res = 8u32
+    } else if thresh < 0.1f32 {
+        converge_res = 4u32
+    }
+    let table = mb_build_cube_table()
+    let step_f32 = step.to_f32()
+    let positions = Vec.new<[f32; 3]>()
+    let vert_edges = Map.new<mb_EdgeKey, u64>()
+    let corner_values = Map.new<mb_CornerKey, f32>()
+    let faces = Vec.new<mb_Face>()
+
+    for cube in cubes {
+        let idx: [[i64; 3]; 8] = [
+            [0i64, 0i64, 0i64], [0i64, 0i64, 0i64], [0i64, 0i64, 0i64], [0i64, 0i64, 0i64],
+            [0i64, 0i64, 0i64], [0i64, 0i64, 0i64], [0i64, 0i64, 0i64], [0i64, 0i64, 0i64]
+        ]
+        let co: [[f32; 3]; 8] = [
+            [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]
+        ]
+        let val: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let case: u64 = 0u64
+        for n in 0u64..8u64 {
+            let ii = cube.a + ((n >> 2u64) & 1u64).to_i64()
+            let jj = cube.b + ((n >> 1u64) & 1u64).to_i64()
+            let kk = cube.c + (n & 1u64).to_i64()
+            let c: [f32; 3] = [
+                (ii.to_f32() - 0.5f32) * step_f32,
+                (jj.to_f32() - 0.5f32) * step_f32,
+                (kk.to_f32() - 0.5f32) * step_f32,
+            ]
+            let ck = mb_CornerKey { a: ii, b: jj, c: kk }
+            let v: f32 = 0.0f32
+            let existing = corner_values.lookup(ck)
+            if existing is .Some(ev) {
+                v = ev
+            } else {
+                v = mb_field(balls, thresh, c[0], c[1], c[2])
+                corner_values.insert(ck, v)
+            }
+            idx[n] = [ii, jj, kk]
+            co[n] = c
+            val[n] = v
+            if v > 0.0f32 {
+                case |= 1u64 << n
+            }
+        }
+        if case == 0u64 || case == 255u64 {
+            continue
+        }
+        for poly in table[case] {
+            let ids = Vec.with_capacity<u64>(poly.len())
+            for e in poly {
+                let ca = MB_CORNER1[e]
+                let cb = MB_CORNER2[e]
+                let pa = mb_CornerKey { a: idx[ca][0], b: idx[ca][1], c: idx[ca][2] }
+                let pb = mb_CornerKey { a: idx[cb][0], b: idx[cb][1], c: idx[cb][2] }
+                let key = mb_edge_key(pa, pb)
+                let vid_opt = vert_edges.lookup(key)
+                let vid: u64 = 0u64
+                if vid_opt is .Some(existing) {
+                    vid = existing
+                } else {
+                    let p = mb_converge(
+                        balls,
+                        thresh,
+                        converge_res,
+                        co[ca],
+                        co[cb],
+                        val[ca],
+                        val[cb],
+                    )
+                    vid = positions.len()
+                    positions.push(p)
+                    vert_edges.insert(key, vid)
+                }
+                ids.push(vid)
+            }
+            match ids.len() {
+                3u64 => mb_push_tri(mut faces, ids[2], ids[1], ids[0]),
+                4u64 => mb_push_quad(mut faces, ids[3], ids[2], ids[1], ids[0]),
+                5u64 => {
+                    mb_push_quad(mut faces, ids[3], ids[2], ids[1], ids[0])
+                    mb_push_tri(mut faces, ids[4], ids[3], ids[0])
+                }
+                6u64 => {
+                    mb_push_quad(mut faces, ids[3], ids[2], ids[1], ids[0])
+                    mb_push_quad(mut faces, ids[5], ids[4], ids[3], ids[0])
+                }
+                7u64 => {
+                    mb_push_quad(mut faces, ids[3], ids[2], ids[1], ids[0])
+                    mb_push_quad(mut faces, ids[5], ids[4], ids[3], ids[0])
+                    mb_push_tri(mut faces, ids[6], ids[5], ids[0])
+                }
+                _ => {}
+            }
+        }
+    }
+    return mb_build_mesh(old, name, move positions, faces)
+}
+
+/// Tessellate a standalone metaball datablock into a polygon mesh.
+///
+/// `old` may be a `MetaBall` ID block or an object whose data is a `MetaBall`.
+/// Only ball elements are emitted; hidden and non-ball elements are skipped.
+pub fn metaballs_tessellate(file: Blend, old: u64) -> Option<Mesh> {
+    let .Some(value) = file.get(old) else {
+        return .None
+    }
+    let mb: Value = value
+    if value.ty != "MetaBall" {
+        if value.ty == "Object" && value.int("type").to_i16() == 5i16 {
+            let data = value.ptr("data")
+            let .Some(target) = file.get(data) else {
+                return .None
+            }
+            if target.ty != "MetaBall" {
+                return .None
+            }
+            mb = target
+        } else {
+            return .None
+        }
+    }
+    let thresh: f32 = 0.6f32
+    if mb.field("thresh").is_some() {
+        thresh = mb.float("thresh")
+    }
+    let resolution: f32 = 0.2f32
+    if mb.field("rendersize").is_some() {
+        resolution = mb.float("rendersize")
+    } else if mb.field("wiresize").is_some() {
+        resolution = mb.float("wiresize")
+    }
+    let balls = Vec.new<mb_Ball>()
+    let elems = mb.list("elems")
+    for elem in elems {
+        let b_opt = mb_read_ball(elem)
+        if b_opt is .Some(b) {
+            balls.push(b)
+        }
+    }
+    let name = mb.id_name()
+    return mb_tessellate_balls(old, name, balls, thresh, resolution)
+}

@@ -1,0 +1,793 @@
+/// OpenEXR PIZ codec: occupancy LUT, reversible 2D Haar wavelet, and canonical
+/// 16-bit Huffman coding.
+namespace ba_core.exr
+
+priv const PIZ_BITMAP_BYTES: u64 = 8192
+priv const PIZ_USHORT_RANGE: u64 = 65536
+priv const HUF_ENCSIZE: u64 = 65537
+priv const HUF_SHORT_ZEROCODE_RUN: u64 = 59
+priv const HUF_LONG_ZEROCODE_RUN: u64 = 63
+priv const HUF_SHORTEST_LONG_RUN: u64 = 6
+priv const HUF_LONGEST_LONG_RUN: u64 = 261
+priv const PIZ_MAX_RAW_BYTES: u64 = 268_435_456
+
+priv fn wenc14(a: u16, b: u16) -> (u16, u16) {
+    let as_ = a.to_i16().to_i32()
+    let bs = b.to_i16().to_i32()
+    let ms = (as_ + bs) >> 1
+    let ds = as_ - bs
+    (ms.to_i16().to_u16(), ds.to_i16().to_u16())
+}
+
+priv fn wdec14(l: u16, h: u16) -> (u16, u16) {
+    let ls = l.to_i16().to_i32()
+    let hs = h.to_i16().to_i32()
+    let ai = ls + (hs & 1) + (hs >> 1)
+    let a = ai.to_i16().to_u16()
+    let b = (ai - hs).to_i16().to_u16()
+    (a, b)
+}
+
+priv fn wenc16(a: u16, b: u16) -> (u16, u16) {
+    let ao = (a.to_i32() + 32768) & 65535
+    let m0 = (ao + b.to_i32()) >> 1
+    let d = ao - b.to_i32()
+    let m = if d < 0 { (m0 + 32768) & 65535 } else { m0 }
+    (m.to_u16(), (d & 65535).to_u16())
+}
+
+priv fn wdec16(l: u16, h: u16) -> (u16, u16) {
+    let m = l.to_i32()
+    let d = h.to_i32()
+    let bb = (m - (d >> 1)) & 65535
+    let aa = (d + bb - 32768) & 65535
+    (aa.to_u16(), bb.to_u16())
+}
+
+/// Reversible 2D Haar wavelet encoding over a strided word grid.
+priv fn wavelet_encode(mut words: Vec<u16>, nx: u64, ox: u64, ny: u64, oy: u64, mx: u16) {
+    let w14 = mx < 16384u16
+    let n = if nx > ny { ny } else { nx }
+    let p = 1u64
+    let p2 = 2u64
+    while p2 <= n {
+        let ox1 = ox * p
+        let oy1 = oy * p
+        let ex_limit = nx - p2
+        let ey_limit = ny - p2
+        let y = 0u64
+        while y <= ey_limit {
+            let x = 0u64
+            while x <= ex_limit {
+                let p00 = x * ox + y * oy
+                let p01 = p00 + ox1
+                let p10 = p00 + oy1
+                let p11 = p10 + ox1
+                let i00 = 0u16
+                let i01 = 0u16
+                let i10 = 0u16
+                let i11 = 0u16
+                if w14 {
+                    let (a, b) = wenc14(words[p00], words[p01])
+                    let (c, d) = wenc14(words[p10], words[p11])
+                    let (e, f) = wenc14(a, c)
+                    let (g, h) = wenc14(b, d)
+                    i00 = e
+                    i01 = g
+                    i10 = f
+                    i11 = h
+                } else {
+                    let (a, b) = wenc16(words[p00], words[p01])
+                    let (c, d) = wenc16(words[p10], words[p11])
+                    let (e, f) = wenc16(a, c)
+                    let (g, h) = wenc16(b, d)
+                    i00 = e
+                    i01 = g
+                    i10 = f
+                    i11 = h
+                }
+                words[p00] = i00
+                words[p01] = i01
+                words[p10] = i10
+                words[p11] = i11
+                x += p2
+            }
+            if (nx & p) != 0u64 {
+                let p0 = x * ox + y * oy
+                let p1 = p0 + oy1
+                if w14 {
+                    let (l, h) = wenc14(words[p0], words[p1])
+                    words[p0] = l
+                    words[p1] = h
+                } else {
+                    let (l, h) = wenc16(words[p0], words[p1])
+                    words[p0] = l
+                    words[p1] = h
+                }
+            }
+            y += p2
+        }
+        if (ny & p) != 0u64 {
+            let x = 0u64
+            while x <= ex_limit {
+                let p0 = x * ox + y * oy
+                let p1 = p0 + ox1
+                if w14 {
+                    let (l, h) = wenc14(words[p0], words[p1])
+                    words[p0] = l
+                    words[p1] = h
+                } else {
+                    let (l, h) = wenc16(words[p0], words[p1])
+                    words[p0] = l
+                    words[p1] = h
+                }
+                x += p2
+            }
+        }
+        p = p2
+        p2 = p2 << 1
+    }
+}
+
+/// Inverse of wavelet_encode; mx chooses the same 14-bit or modulo-16 basis.
+priv fn wavelet_decode(mut words: Vec<u16>, nx: u64, ox: u64, ny: u64, oy: u64, mx: u16) {
+    let w14 = mx < 16384u16
+    let n = if nx > ny { ny } else { nx }
+    let p = 1u64
+    while p <= n {
+        p = p << 1
+    }
+    let p2 = p >> 1
+    let p = p2 >> 1
+    while p >= 1u64 {
+        let ox1 = ox * p
+        let oy1 = oy * p
+        let ex_limit = nx - p2
+        let ey_limit = ny - p2
+        if (ny & p) != 0u64 {
+            let y_odd = (ny / p2) * p2
+            let x = 0u64
+            while x <= ex_limit {
+                let p0 = x * ox + y_odd * oy
+                let p1 = p0 + ox1
+                if w14 {
+                    let (a, b) = wdec14(words[p0], words[p1])
+                    words[p0] = a
+                    words[p1] = b
+                } else {
+                    let (a, b) = wdec16(words[p0], words[p1])
+                    words[p0] = a
+                    words[p1] = b
+                }
+                x += p2
+            }
+        }
+        if (nx & p) != 0u64 {
+            let x_odd = (nx / p2) * p2
+            let y = 0u64
+            while y <= ey_limit {
+                let p0 = x_odd * ox + y * oy
+                let p1 = p0 + oy1
+                if w14 {
+                    let (a, b) = wdec14(words[p0], words[p1])
+                    words[p0] = a
+                    words[p1] = b
+                } else {
+                    let (a, b) = wdec16(words[p0], words[p1])
+                    words[p0] = a
+                    words[p1] = b
+                }
+                y += p2
+            }
+        }
+        let y = 0u64
+        while y <= ey_limit {
+            let x = 0u64
+            while x <= ex_limit {
+                let p00 = x * ox + y * oy
+                let p01 = p00 + ox1
+                let p10 = p00 + oy1
+                let p11 = p10 + ox1
+                let i01 = 0u16
+                let i11 = 0u16
+                let i00 = 0u16
+                let i10 = 0u16
+                if w14 {
+                    let (a, b) = wdec14(words[p01], words[p11])
+                    i01 = a
+                    i11 = b
+                    let (c, d) = wdec14(words[p00], words[p10])
+                    i00 = c
+                    i10 = d
+                    let (e, f) = wdec14(i00, i01)
+                    words[p00] = e
+                    words[p01] = f
+                    let (g, h) = wdec14(i10, i11)
+                    words[p10] = g
+                    words[p11] = h
+                } else {
+                    let (a, b) = wdec16(words[p01], words[p11])
+                    i01 = a
+                    i11 = b
+                    let (c, d) = wdec16(words[p00], words[p10])
+                    i00 = c
+                    i10 = d
+                    let (e, f) = wdec16(i00, i01)
+                    words[p00] = e
+                    words[p01] = f
+                    let (g, h) = wdec16(i10, i11)
+                    words[p10] = g
+                    words[p11] = h
+                }
+                x += p2
+            }
+            y += p2
+        }
+        p2 = p
+        p = p >> 1
+    }
+}
+
+priv fn bit_put(mut out: Vec<u8>, mut acc: u64, mut bits: u32, count: u32, value: u64) {
+    let rem = count
+    while rem > 0u32 {
+        let take = if rem > 24u32 { 24u32 } else { rem }
+        let shift = rem - take
+        let mask = (1u64 << take) - 1u64
+        let chunk = (value >> shift) & mask
+        acc = (acc << take) | chunk
+        bits += take
+        rem -= take
+        while bits >= 8u32 {
+            bits -= 8u32
+            out.push((acc >> bits).to_u8())
+        }
+        if bits == 0u32 {
+            acc = 0u64
+        } else {
+            acc &= (1u64 << bits) - 1u64
+        }
+    }
+}
+
+priv fn bits_take(data: [u8], mut pos: u64, count: u32, limit: u64) -> u64 fails { Error } {
+    if count == 0u32 { return 0u64 }
+    if pos > limit || count.to_u64() > limit - pos { fail Error.Truncated }
+    let value = 0u64
+    let i = 0u32
+    while i < count {
+        let byte = data[(pos >> 3u64)].to_u64()
+        let bit = (byte >> (7u32 - (pos & 7u64).to_u32())) & 1u64
+        value = (value << 1u64) | bit
+        pos += 1u64
+        i += 1u32
+    }
+    value
+}
+
+priv struct HufTable {
+    priv codes: Vec<u64>
+    priv min_symbol: u32
+    priv max_symbol: u32
+}
+
+priv fn heap_less(freq: [u64], a: u32, b: u32) -> bool {
+    let fa = freq[a.to_u64()]
+    let fb = freq[b.to_u64()]
+    fa < fb || (fa == fb && a < b)
+}
+
+priv fn heap_push(mut heap: Vec<u32>, freq: [u64], value: u32) {
+    heap.push(value)
+    let i = heap.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) >> 1u64
+        if heap_less(freq, heap[i], heap[parent]) {
+            let tmp = heap[i]
+            heap[i] = heap[parent]
+            heap[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<u32>, freq: [u64]) -> u32 {
+    let top = heap[0]
+    let last_idx = heap.len() - 1u64
+    if last_idx == 0u64 {
+        let _ = heap.pop() ?? top
+        return top
+    }
+    heap[0] = heap[last_idx]
+    let _ = heap.pop() ?? top
+    let len = heap.len()
+    let i = 0u64
+    while true {
+        let left = i * 2u64 + 1u64
+        if left >= len { break }
+        let right = left + 1u64
+        let smallest = left
+        if right < len && heap_less(freq, heap[right], heap[left]) {
+            smallest = right
+        }
+        if heap_less(freq, heap[smallest], heap[i]) {
+            let tmp = heap[i]
+            heap[i] = heap[smallest]
+            heap[smallest] = tmp
+            i = smallest
+        } else {
+            break
+        }
+    }
+    top
+}
+
+priv fn huf_build_table(words: [u16]) -> HufTable fails { Error } {
+    let freq = Vec.filled(HUF_ENCSIZE, 0u64)
+    for w in words {
+        let idx = w.to_u64()
+        freq[idx] = freq[idx] + 1u64
+    }
+    let im = 0u64
+    while im < HUF_ENCSIZE && freq[im] == 0u64 { im += 1u64 }
+    if im >= HUF_ENCSIZE { fail Error.Malformed }
+    let actual_max = HUF_ENCSIZE - 1u64
+    while freq[actual_max] == 0u64 { actual_max -= 1u64 }
+    let max_symbol = actual_max + 1u64
+    freq[max_symbol] = 1u64
+
+    let heap: Vec<u32> = []
+    let sym = im
+    while sym <= max_symbol {
+        if freq[sym] > 0u64 { heap_push(mut heap, freq, sym.to_u32()) }
+        sym += 1u64
+    }
+
+    let hlink = Vec.filled(HUF_ENCSIZE, 0u32)
+    let scode = Vec.filled(HUF_ENCSIZE, 0u8)
+    for i in 0..HUF_ENCSIZE {
+        hlink[i] = i.to_u32()
+    }
+
+    while heap.len() > 1u64 {
+        let mm = heap_pop(mut heap, freq)
+        let m = heap_pop(mut heap, freq)
+        let mm_i = mm.to_u64()
+        let m_i = m.to_u64()
+        freq[m_i] = freq[m_i] + freq[mm_i]
+
+        let j = m_i
+        while true {
+            if scode[j] >= 58u8 { fail Error.Overflow }
+            scode[j] = scode[j] + 1u8
+            if hlink[j].to_u64() == j {
+                hlink[j] = mm
+                break
+            }
+            j = hlink[j].to_u64()
+        }
+        let j2 = mm_i
+        while true {
+            if scode[j2] >= 58u8 { fail Error.Overflow }
+            scode[j2] = scode[j2] + 1u8
+            if hlink[j2].to_u64() == j2 { break }
+            j2 = hlink[j2].to_u64()
+        }
+        heap_push(mut heap, freq, m)
+    }
+
+    let counts: [u64; 59] = [0; 59]
+    for i in 0..HUF_ENCSIZE {
+        let l = scode[i].to_u64()
+        if l > 0u64 { counts[l] = counts[l] + 1u64 }
+    }
+    let next: [u64; 59] = [0; 59]
+    let c = 0u64
+    for k in 0..58u64 {
+        let l = 58u64 - k
+        let nc = (c + counts[l]) >> 1u64
+        next[l] = c
+        c = nc
+    }
+    let codes = Vec.filled(HUF_ENCSIZE, 0u64)
+    for i in 0..HUF_ENCSIZE {
+        let l = scode[i].to_u64()
+        if l > 0u64 {
+            codes[i] = l | (next[l] << 6u64)
+            next[l] = next[l] + 1u64
+        }
+    }
+    HufTable { codes, min_symbol: im.to_u32(), max_symbol: max_symbol.to_u32() }
+}
+
+priv fn huf_pack_table(codes: [u64], im: u32, iM: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc = 0u64
+    let bits = 0u32
+    let i = im.to_u64()
+    let max_i = iM.to_u64()
+    while i <= max_i {
+        let l = codes[i] & 63u64
+        if l == 0u64 {
+            let zerun = 1u64
+            while i < max_i && zerun < HUF_LONGEST_LONG_RUN && (codes[i + 1u64] & 63u64) == 0u64 {
+                i += 1u64
+                zerun += 1u64
+            }
+            if zerun >= 2u64 {
+                if zerun >= HUF_SHORTEST_LONG_RUN {
+                    bit_put(mut out, mut acc, mut bits, 6u32, HUF_LONG_ZEROCODE_RUN)
+                    bit_put(mut out, mut acc, mut bits, 8u32, zerun - HUF_SHORTEST_LONG_RUN)
+                } else {
+                    bit_put(mut out, mut acc, mut bits, 6u32, HUF_SHORT_ZEROCODE_RUN + zerun - 2u64)
+                }
+                i += 1u64
+                continue
+            }
+        }
+        bit_put(mut out, mut acc, mut bits, 6u32, l)
+        i += 1u64
+    }
+    if bits > 0u32 {
+        let pad = 8u32 - bits
+        out.push(((acc << pad) & 0xffu64).to_u8())
+    }
+    out
+}
+
+priv fn huf_send_code(
+    mut out: Vec<u8>,
+    mut acc: u64,
+    mut bits: u32,
+    symbol_code: u64,
+    run_count: u32,
+    run_code: u64,
+) {
+    let sym_len = symbol_code & 63u64
+    let run_len = run_code & 63u64
+    if sym_len + run_len + 8u64 < sym_len * run_count.to_u64() {
+        bit_put(mut out, mut acc, mut bits, sym_len.to_u32(), symbol_code >> 6u64)
+        bit_put(mut out, mut acc, mut bits, run_len.to_u32(), run_code >> 6u64)
+        bit_put(mut out, mut acc, mut bits, 8u32, run_count.to_u64())
+    } else {
+        let count = run_count.to_u64() + 1u64
+        let k = 0u64
+        while k < count {
+            bit_put(mut out, mut acc, mut bits, sym_len.to_u32(), symbol_code >> 6u64)
+            k += 1u64
+        }
+    }
+}
+
+priv fn huf_encode_payload(codes: [u64], words: [u16], rlc: u32) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let acc = 0u64
+    let bits = 0u32
+    let run_code = codes[rlc.to_u64()]
+    let current = words[0].to_u64()
+    let run_count = 0u64
+    let idx = 1u64
+    while idx < words.len() {
+        let next_sym = words[idx].to_u64()
+        if next_sym == current && run_count < 255u64 {
+            run_count += 1u64
+        } else {
+            huf_send_code(mut out, mut acc, mut bits, codes[current], run_count.to_u32(), run_code)
+            run_count = 0u64
+        }
+        current = next_sym
+        idx += 1u64
+    }
+    huf_send_code(mut out, mut acc, mut bits, codes[current], run_count.to_u32(), run_code)
+    let nbits = out.len() * 8u64 + bits.to_u64()
+    if bits > 0u32 {
+        let pad = 8u32 - bits
+        out.push(((acc << pad) & 0xffu64).to_u8())
+    }
+    (out, nbits)
+}
+
+priv fn huf_compress(words: [u16]) -> Vec<u8> fails { Error } {
+    if words.len() == 0u64 { return [] }
+    let table = huf_build_table(words)?
+    let table_bytes = huf_pack_table(table.codes.view_of(), table.min_symbol, table.max_symbol)
+    let (data, nbits) = huf_encode_payload(table.codes.view_of(), words, table.max_symbol)
+    if table_bytes.len() > 4294967295u64 || data.len() > 4294967295u64 || nbits > 4294967295u64 {
+        fail Error.Overflow
+    }
+    let out: Vec<u8> = []
+    write_u32_le(mut out, table.min_symbol)
+    write_u32_le(mut out, table.max_symbol)
+    write_u32_le(mut out, table_bytes.len().to_u32())
+    write_u32_le(mut out, nbits.to_u32())
+    write_u32_le(mut out, 0u32)
+    write_bytes(mut out, table_bytes.view_of())
+    write_bytes(mut out, data.view_of())
+    out
+}
+
+priv fn huf_unpack_lengths(table: [u8], im: u64, iM: u64) -> Vec<u8> fails { Error } {
+    let lens = Vec.filled(HUF_ENCSIZE, 0u8)
+    let pos = 0u64
+    let limit = table.len() * 8u64
+    let idx = im
+    while idx <= iM {
+        let l = bits_take(table, mut pos, 6u32, limit)?
+        if l == HUF_LONG_ZEROCODE_RUN {
+            let extra = bits_take(table, mut pos, 8u32, limit)?
+            let zerun = extra + HUF_SHORTEST_LONG_RUN
+            if zerun > iM - idx + 1u64 { fail Error.Malformed }
+            idx += zerun
+        } else if l >= HUF_SHORT_ZEROCODE_RUN {
+            let zerun = l - HUF_SHORT_ZEROCODE_RUN + 2u64
+            if zerun > iM - idx + 1u64 { fail Error.Malformed }
+            idx += zerun
+        } else {
+            if l > 58u64 { fail Error.Malformed }
+            lens[idx] = l.to_u8()
+            idx += 1u64
+        }
+    }
+    if limit - pos >= 8u64 { fail Error.Malformed }
+    lens
+}
+
+priv fn huf_decode_symbols(
+    lens: [u8], im: u64, iM: u64, data: [u8], nbits: u64, expected: u64,
+) -> Vec<u16> fails { Error } {
+    if expected == 0u64 {
+        if nbits != 0u64 { fail Error.Malformed }
+        return []
+    }
+    let counts: [u64; 59] = [0; 59]
+    let idx = im
+    while idx <= iM {
+        let l = lens[idx].to_u64()
+        if l > 0u64 {
+            if l > 58u64 { fail Error.Malformed }
+            counts[l] = counts[l] + 1u64
+        }
+        idx += 1u64
+    }
+    let first: [u64; 59] = [0; 59]
+    let c = 0u64
+    for k in 0..58u64 {
+        let l = 58u64 - k
+        let nc = (c + counts[l]) >> 1u64
+        first[l] = c
+        c = nc
+    }
+    let starts: [u64; 59] = [0; 59]
+    let total = 0u64
+    for k in 0..58u64 {
+        let l = k + 1u64
+        starts[l] = total
+        total += counts[l]
+    }
+    if total == 0u64 { fail Error.Malformed }
+    let syms = Vec.filled(total, 0u32)
+    let cursor: [u64; 59] = starts
+    idx = im
+    while idx <= iM {
+        let l = lens[idx].to_u64()
+        if l > 0u64 {
+            syms[cursor[l]] = idx.to_u32()
+            cursor[l] = cursor[l] + 1u64
+        }
+        idx += 1u64
+    }
+
+    let out: Vec<u16> = []
+    let bit_pos = 0u64
+    while out.len() < expected {
+        let code = 0u64
+        let code_len = 0u32
+        let found_sym = 0u32
+        let found = false
+        while code_len < 58u32 {
+            if bit_pos >= nbits { fail Error.Truncated }
+            let byte = data[(bit_pos >> 3u64)].to_u64()
+            let bit = (byte >> (7u32 - (bit_pos & 7u64).to_u32())) & 1u64
+            bit_pos += 1u64
+            code_len += 1u32
+            code = (code << 1u64) | bit
+            let l64 = code_len.to_u64()
+            let cnt = counts[l64]
+            if cnt > 0u64 && code >= first[l64] && code - first[l64] < cnt {
+                found_sym = syms[starts[l64] + (code - first[l64])]
+                found = true
+                break
+            }
+        }
+        if !found { fail Error.Malformed }
+        if found_sym.to_u64() == iM {
+            let cs = bits_take(data, mut bit_pos, 8u32, nbits)?
+            if out.len() == 0u64 { fail Error.Malformed }
+            if cs > expected - out.len() { fail Error.CompressedSize }
+            let prev = out[out.len() - 1u64]
+            let k = 0u64
+            while k < cs {
+                out.push(prev)
+                k += 1u64
+            }
+        } else {
+            if out.len() >= expected { fail Error.CompressedSize }
+            out.push(found_sym.to_u16())
+        }
+    }
+    if bit_pos != nbits { fail Error.Malformed }
+    out
+}
+
+priv fn huf_decompress(input: [u8], expected: u64) -> Vec<u16> fails { Error } {
+    if input.len() == 0u64 {
+        if expected != 0u64 { fail Error.Truncated }
+        return []
+    }
+    if input.len() < 20u64 { fail Error.Truncated }
+    let im = std.bytes.load_u32_le(input, 0u64).to_u64()
+    let iM = std.bytes.load_u32_le(input, 4u64).to_u64()
+    let table_len = std.bytes.load_u32_le(input, 8u64).to_u64()
+    let nbits = std.bytes.load_u32_le(input, 12u64).to_u64()
+    let reserved = std.bytes.load_u32_le(input, 16u64)
+    if reserved != 0u32 { fail Error.Malformed }
+    if im > iM || iM >= HUF_ENCSIZE { fail Error.Malformed }
+    if table_len > input.len() - 20u64 { fail Error.Truncated }
+    let data_off = 20u64 + table_len
+    let data_bytes = (nbits + 7u64) >> 3u64
+    if data_bytes > input.len() - data_off { fail Error.Truncated }
+    if data_off + data_bytes != input.len() { fail Error.Malformed }
+    let table = input[20u64..data_off]
+    let lens = huf_unpack_lengths(table, im, iM)?
+    let data = input[data_off..data_off + data_bytes]
+    huf_decode_symbols(lens.view_of(), im, iM, data, nbits, expected)?
+}
+
+/// Chooses a deterministic near-square 2D word grid for a flat word sequence.
+priv fn piz_word_shape(n: u64) -> (u64, u64) {
+    if n == 0u64 { return (0u64, 0u64) }
+    if n < 4u64 { return (2u64, 2u64) }
+    let best = 0u64
+    for cand in 2..=32u64 {
+        if n % cand == 0u64 && n / cand >= 2u64 { best = cand }
+    }
+    if best >= 2u64 { return (n / best, best) }
+    if n % 2u64 == 0u64 { return (n / 2u64, 2u64) }
+    ((n + 1u64) / 2u64, 2u64)
+}
+
+priv fn piz_compress(input: [u8]) -> Vec<u8> fails { Error } {
+    if input.len() % 2u64 != 0u64 { fail Error.Malformed }
+    let n = input.len() / 2u64
+    if n == 0u64 {
+        let out: Vec<u8> = []
+        write_u16_le(mut out, 8191u16)
+        write_u16_le(mut out, 0u16)
+        write_u32_le(mut out, 0u32)
+        return out
+    }
+    let (nx, ny) = piz_word_shape(n)
+    let padded = nx * ny
+    let words = Vec.filled(padded, 0u16)
+    for i in 0..n {
+        let lo = input[i * 2u64].to_u16()
+        let hi = input[i * 2u64 + 1u64].to_u16()
+        words[i] = lo | (hi << 8u16)
+    }
+
+    let bitmap = Vec.filled(PIZ_BITMAP_BYTES, 0u8)
+    for i in 0..padded {
+        let w = words[i].to_u64()
+        let bi = w >> 3u64
+        let bit = (w & 7u64).to_u8()
+        bitmap[bi] = bitmap[bi] | (1u8 << bit)
+    }
+    bitmap[0] = bitmap[0] & 0xfeu8
+
+    let min_nz = PIZ_BITMAP_BYTES - 1u64
+    let max_nz = 0u64
+    for i in 0..PIZ_BITMAP_BYTES {
+        if bitmap[i] != 0u8 {
+            if i < min_nz { min_nz = i }
+            if i > max_nz { max_nz = i }
+        }
+    }
+
+    let lut = Vec.filled(PIZ_USHORT_RANGE, 0u16)
+    let k = 0u64
+    for i in 0..PIZ_USHORT_RANGE {
+        let present = i == 0u64 || ((bitmap[i >> 3u64].to_u64() >> (i & 7u64).to_u32()) & 1u64) != 0u64
+        if present {
+            lut[i] = k.to_u16()
+            k += 1u64
+        } else {
+            lut[i] = 0u16
+        }
+    }
+    let max_value = (k - 1u64).to_u16()
+    for i in 0..padded {
+        words[i] = lut[words[i].to_u64()]
+    }
+    wavelet_encode(mut words, nx, 1u64, ny, nx, max_value)
+    let huf = huf_compress(words.view_of())?
+
+    let out: Vec<u8> = []
+    write_u16_le(mut out, min_nz.to_u16())
+    write_u16_le(mut out, max_nz.to_u16())
+    if min_nz <= max_nz {
+        let i = min_nz
+        while i <= max_nz {
+            out.push(bitmap[i])
+            i += 1u64
+        }
+    }
+    if huf.len() > 4294967295u64 { fail Error.Overflow }
+    write_u32_le(mut out, huf.len().to_u32())
+    out.push_bytes(huf.view_of())
+    out
+}
+
+priv fn piz_decompress(input: [u8], raw_size: u64) -> Vec<u8> fails { Error } {
+    if raw_size == 0u64 {
+        if input.len() == 0u64 { return [] }
+        if input.len() != 8u64 { fail Error.Malformed }
+        let min_nz = std.bytes.load_u16_le(input, 0u64)
+        let max_nz = std.bytes.load_u16_le(input, 2u64)
+        let huf_len = std.bytes.load_u32_le(input, 4u64)
+        if min_nz != 8191u16 || max_nz != 0u16 || huf_len != 0u32 { fail Error.Malformed }
+        return []
+    }
+    if raw_size > PIZ_MAX_RAW_BYTES { fail Error.CompressedSize }
+    if raw_size % 2u64 != 0u64 { fail Error.Malformed }
+    if input.len() < 4u64 { fail Error.Truncated }
+    let min_nz = std.bytes.load_u16_le(input, 0u64).to_u64()
+    let max_nz = std.bytes.load_u16_le(input, 2u64).to_u64()
+    if min_nz >= PIZ_BITMAP_BYTES || max_nz >= PIZ_BITMAP_BYTES { fail Error.Malformed }
+    let bitmap = Vec.filled(PIZ_BITMAP_BYTES, 0u8)
+    let pos = 4u64
+    if min_nz <= max_nz {
+        let run_len = max_nz - min_nz + 1u64
+        if run_len > input.len() - pos { fail Error.Truncated }
+        let i = 0u64
+        while i < run_len {
+            bitmap[min_nz + i] = input[pos + i]
+            i += 1u64
+        }
+        pos += run_len
+    }
+    if input.len() - pos < 4u64 { fail Error.Truncated }
+    let huf_len = std.bytes.load_u32_le(input, pos).to_u64()
+    pos += 4u64
+    if huf_len > input.len() - pos { fail Error.Truncated }
+    if pos + huf_len != input.len() { fail Error.Malformed }
+
+    let rlut = Vec.filled(PIZ_USHORT_RANGE, 0u16)
+    let k = 0u64
+    for i in 0..PIZ_USHORT_RANGE {
+        let present = i == 0u64 || ((bitmap[i >> 3u64].to_u64() >> (i & 7u64).to_u32()) & 1u64) != 0u64
+        if present {
+            rlut[k] = i.to_u16()
+            k += 1u64
+        }
+    }
+    let max_value = (k - 1u64).to_u16()
+    let n = raw_size / 2u64
+    let (nx, ny) = piz_word_shape(n)
+    let padded = nx * ny
+    let words = huf_decompress(input[pos..pos + huf_len], padded)?
+    wavelet_decode(mut words, nx, 1u64, ny, nx, max_value)
+    for i in 0..padded {
+        let idx = words[i].to_u64()
+        if idx > max_value.to_u64() { fail Error.Malformed }
+        words[i] = rlut[idx]
+    }
+    let out = Vec.with_capacity<u8>(raw_size)
+    for i in 0..n {
+        let w = words[i]
+        out.push((w & 0xffu16).to_u8())
+        out.push((w >> 8u16).to_u8())
+    }
+    out
+}

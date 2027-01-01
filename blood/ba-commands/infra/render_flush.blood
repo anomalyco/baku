@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_flush
+
+/// Blender `eObjectMode` bitmask values (`DNA_object_enums.h`).
+priv const OB_MODE_OBJECT: u32 = 0u32
+priv const OB_MODE_EDIT: u32 = 1u32
+priv const OB_MODE_SCULPT: u32 = 2u32
+priv const OB_MODE_VERTEX_PAINT: u32 = 4u32
+priv const OB_MODE_WEIGHT_PAINT: u32 = 8u32
+priv const OB_MODE_TEXTURE_PAINT: u32 = 16u32
+priv const OB_MODE_PARTICLE_EDIT: u32 = 32u32
+priv const OB_MODE_POSE: u32 = 64u32
+priv const OB_MODE_EDIT_GPENCIL: u32 = 128u32
+priv const OB_MODE_PAINT_GPENCIL: u32 = 256u32
+priv const OB_MODE_SCULPT_GPENCIL: u32 = 512u32
+priv const OB_MODE_WEIGHT_GPENCIL: u32 = 1024u32
+priv const OB_MODE_VERTEX_GPENCIL: u32 = 2048u32
+priv const OB_MODE_SCULPT_CURVES: u32 = 4096u32
+priv const OB_MODE_PAINT_GREASE_PENCIL: u32 = 8192u32
+
+priv fn mode_name(bits: u32) -> str {
+    if bits == OB_MODE_OBJECT {
+        return "OBJECT"
+    }
+    if bits == OB_MODE_EDIT {
+        return "EDIT"
+    }
+    if bits == OB_MODE_POSE {
+        return "POSE"
+    }
+    if bits == OB_MODE_WEIGHT_PAINT {
+        return "WEIGHT_PAINT"
+    }
+    if bits == OB_MODE_SCULPT {
+        return "SCULPT"
+    }
+    if bits == OB_MODE_VERTEX_PAINT {
+        return "VERTEX_PAINT"
+    }
+    if bits == OB_MODE_TEXTURE_PAINT {
+        return "TEXTURE_PAINT"
+    }
+    if bits == OB_MODE_PARTICLE_EDIT {
+        return "PARTICLE_EDIT"
+    }
+    if bits == OB_MODE_EDIT_GPENCIL {
+        return "EDIT_GPENCIL"
+    }
+    if bits == OB_MODE_PAINT_GPENCIL {
+        return "PAINT_GPENCIL"
+    }
+    if bits == OB_MODE_SCULPT_GPENCIL {
+        return "SCULPT_GPENCIL"
+    }
+    if bits == OB_MODE_WEIGHT_GPENCIL {
+        return "WEIGHT_GPENCIL"
+    }
+    if bits == OB_MODE_VERTEX_GPENCIL {
+        return "VERTEX_GPENCIL"
+    }
+    if bits == OB_MODE_SCULPT_CURVES {
+        return "SCULPT_CURVES"
+    }
+    if bits == OB_MODE_PAINT_GREASE_PENCIL {
+        return "PAINT_GREASE_PENCIL"
+    }
+    return "UNKNOWN"
+}
+
+/// Prepare the native scene document before copying or hashing it for a render.
+///
+/// `NativeEngine` commits every edit straight to the SDNA document with no
+/// separate unsaved Edit Mode geometry buffer; this check rejects any object
+/// left in an unsupported interactive paint/sculpt mode before staging.
+pub fn prepare(e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> {
+    for obj in e.doc.objects {
+        let bits: u32 = obj.mode
+        let mode: str = mode_name(bits)
+        if bits == OB_MODE_OBJECT || bits == OB_MODE_POSE || bits == OB_MODE_EDIT || bits == OB_MODE_WEIGHT_PAINT {
+            continue
+        }
+        let details: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "object", ba_commands.jv.str_v(obj.name))
+        ba_commands.jv.set(mut details, "mode", ba_commands.jv.str_v(mode))
+        let msg: str = "Cannot prepare render scene: '${obj.name}' has $mode buffers not verified for isolated rendering"
+        let hint: str = "Switch to Object mode before rendering."
+        let err: ba_protocol.CommandError = ba_commands.jv.err_state_hint(msg, hint).with_details(details)
+        return .Err(err)
+    }
+    return .Ok(())
+}

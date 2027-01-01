@@ -1,0 +1,933 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Clean Blood wrappers over the portable C11 OS shim in chaos_os.c.
+// All operations are thread-safe. Byte payloads cross the FFI as [u8] slices;
+// TLS results are retrieved with os_take_tls().
+
+pub const IO_NULL: i32 = 0
+pub const IO_PIPE: i32 = 1
+pub const IO_TEMPFILE: i32 = 2
+pub const IO_FILE_TRUNC: i32 = 3
+pub const IO_FILE_APPEND: i32 = 4
+pub const IO_INHERIT: i32 = 5
+pub const IO_SAME_OUT: i32 = 6
+
+pub const SIG_PROBE: i32 = 0
+pub const SIG_TERM: i32 = 1
+pub const SIG_KILL: i32 = 2
+pub const SIG_STOP: i32 = 3
+pub const SIG_CONT: i32 = 4
+
+pub shareable extern service ChaosOs {
+    fn last_errno() -> i32 = "ba_chos_last_errno"
+    fn last_raw_errno() -> i32 = "ba_chos_last_raw_errno"
+    fn err_msg(mut out: [u8]) -> u64 = "ba_chos_err_msg"
+    fn tls_len() -> u64 = "ba_chos_tls_len"
+    fn tls_copy(mut dst: [u8]) -> u64 = "ba_chos_tls_copy"
+    fn getpid() -> u32 = "ba_chos_getpid"
+    fn mono_ns() -> u64 = "ba_chos_mono_ns"
+    fn unix_ns() -> u64 = "ba_chos_unix_ns"
+    fn sleep_us(us: u64) = "ba_chos_sleep_us"
+    fn random(mut out: [u8]) -> i32 = "ba_chos_random"
+    fn install_ctrlc() -> i32 = "ba_chos_install_ctrlc"
+    fn interrupt() = "ba_chos_interrupt"
+    fn is_interrupted() -> i32 = "ba_chos_is_interrupted"
+    fn reset_interrupt() = "ba_chos_reset_interrupt"
+    fn ignore_sigpipe() = "ba_chos_ignore_sigpipe"
+    fn chmod(path: [u8], mode: u32) -> i32 = "ba_chos_chmod"
+    fn write_private(path: [u8], data: [u8], mode: u32, do_fsync: i32) -> i32 = "ba_chos_write_private"
+    fn mkdir_mode(path: [u8], mode: u32) -> i32 = "ba_chos_mkdir_mode"
+    fn try_flock_ex(path: [u8]) -> i32 = "ba_chos_try_flock_ex"
+    fn flock_acquire(path: [u8]) -> i64 = "ba_chos_flock_acquire"
+    fn flock_release(h: i64) = "ba_chos_flock_release"
+    fn is_executable(path: [u8]) -> i32 = "ba_chos_is_executable"
+    fn cpu_count() -> u32 = "ba_chos_cpu_count"
+    fn host_arch() -> i32 = "ba_chos_host_arch"
+
+    fn spawn(prog: [u8], argv_bsl: [u8], cwd: [u8], env_clear: i32, env_set_bsl: [u8], env_unset_bsl: [u8], stdin_mode: i32, stdout_mode: i32, stderr_mode: i32, stdout_path: [u8], stderr_path: [u8], new_pgrp: i32, mut out_pid: u32) -> i64 = "ba_chos_spawn"
+    fn child_try_wait(h: i64, mut out_code: i32) -> i32 = "ba_chos_child_try_wait"
+    fn child_wait(h: i64, mut out_code: i32) -> i32 = "ba_chos_child_wait"
+    fn child_kill(h: i64, kill_group: i32) -> i32 = "ba_chos_child_kill"
+    fn child_stdin_write(h: i64, data: [u8]) -> i64 = "ba_chos_child_stdin_write"
+    fn child_stdin_close(h: i64) -> i32 = "ba_chos_child_stdin_close"
+    fn child_read_pipe(h: i64, which: i32, mut out: [u8], timeout_ms: i32) -> i64 = "ba_chos_child_read_pipe"
+    fn child_read_file_all(h: i64, which: i32) -> i32 = "ba_chos_child_read_file_all"
+    fn child_read_file_head(h: i64, which: i32, max_bytes: u64) -> i32 = "ba_chos_child_read_file_head"
+    fn child_close(h: i64, kill_if_running: i32) = "ba_chos_child_close"
+    fn child_detach(h: i64) = "ba_chos_child_detach"
+    fn child_take_stdout(h: i64) -> i64 = "ba_chos_child_take_stdout"
+    fn child_stdout_fd(h: i64) -> i64 = "ba_chos_child_stdout_fd"
+    fn signal_pid(pid: u32, sig_kind: i32) -> i32 = "ba_chos_signal_pid"
+    fn signal_pgrp(pgid: u32, sig_kind: i32) -> i32 = "ba_chos_signal_pgrp"
+    fn signal_name(sig: i32, mut out: [u8]) -> u64 = "ba_chos_signal_name"
+    fn proc_alive(pid: u32) -> i32 = "ba_chos_proc_alive"
+    fn proc_fd_count(pid: u32) -> i64 = "ba_chos_proc_fd_count"
+    fn proc_list() -> i32 = "ba_chos_proc_list"
+
+    fn uds_connect(path: [u8]) -> i64 = "ba_chos_uds_connect"
+    fn uds_set_timeouts(fd: i64, read_ms: u64, write_ms: u64) -> i32 = "ba_chos_uds_set_timeouts"
+    fn fd_read(fd: i64, mut out: [u8]) -> i64 = "ba_chos_fd_read"
+    fn fd_poll_read(fd: i64, timeout_ms: i32) -> i32 = "ba_chos_fd_poll_read"
+    fn fd_write_all(fd: i64, data: [u8]) -> i32 = "ba_chos_fd_write_all"
+    fn fd_shutdown(fd: i64) -> i32 = "ba_chos_fd_shutdown"
+    fn fd_close(fd: i64) = "ba_chos_fd_close"
+    fn fd_dup(fd: i64) -> i64 = "ba_chos_fd_dup"
+
+    fn udp_bind(ip: [u8], port: u16, nonblocking: i32, buf_bytes: i32, mut out_port: u16) -> i64 = "ba_chos_udp_bind"
+    fn udp_send_to(fd: i64, data: [u8], ip_be: u32, port: u16) -> i64 = "ba_chos_udp_send_to"
+    fn udp_recv_from(fd: i64, mut out: [u8], mut out_ip_be: u32, mut out_port: u16) -> i64 = "ba_chos_udp_recv_from"
+    fn udp_set_read_timeout(fd: i64, ms: u64) -> i32 = "ba_chos_udp_set_read_timeout"
+    fn udp_close(fd: i64) = "ba_chos_udp_close"
+
+    fn udp_proxy_start(target_ip_be: u32, target_port: u16, one_way_us: u64, uplink_bps: u64, mut out_port: u16, mut out_up_ports: [u16]) -> i64 = "ba_chos_udp_proxy_start"
+    fn udp_proxy_set_loss(h: i64, permille: u64) = "ba_chos_udp_proxy_set_loss"
+    fn udp_proxy_set_jitter(h: i64, us: u64) = "ba_chos_udp_proxy_set_jitter"
+    fn udp_proxy_set_cut(h: i64, cut: i32) = "ba_chos_udp_proxy_set_cut"
+    fn udp_proxy_stats(h: i64, mut out: [u64]) = "ba_chos_udp_proxy_stats"
+    fn udp_proxy_stop(h: i64) = "ba_chos_udp_proxy_stop"
+
+    fn tcp_connect(ip: [u8], port: u16, timeout_ms: u64) -> i64 = "ba_chos_tcp_connect"
+    fn http_srv_start(route: [u8], body: [u8], gets_file: [u8], mut out_port: u16) -> i64 = "ba_chos_http_srv_start"
+    fn http_srv_gets(h: i64) -> u64 = "ba_chos_http_srv_gets"
+    fn http_srv_stop(h: i64) = "ba_chos_http_srv_stop"
+
+    fn env_all() -> i32 = "ba_chos_env_all"
+}
+
+pub struct CmdSpec {
+    pub prog: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env_clear: bool
+    pub env_set: Vec<(str, str)>
+    pub env_unset: Vec<str>
+    pub stdin_mode: i32
+    pub stdout_mode: i32
+    pub stderr_mode: i32
+    pub stdout_path: str
+    pub stderr_path: str
+    pub new_pgrp: i32
+}
+
+pub fn CmdSpec.new(prog: str) -> CmdSpec {
+    CmdSpec {
+        prog: prog.clone(),
+        args: Vec.new<str>(),
+        cwd: "",
+        env_clear: false,
+        env_set: Vec.new<(str, str)>(),
+        env_unset: Vec.new<str>(),
+        stdin_mode: IO_NULL,
+        stdout_mode: IO_PIPE,
+        stderr_mode: IO_PIPE,
+        stdout_path: "",
+        stderr_path: "",
+        new_pgrp: 0i32,
+    }
+}
+
+pub fn CmdSpec.arg(move s: CmdSpec, arg: str) -> CmdSpec {
+    s.args.push(arg.clone())
+    s
+}
+
+pub fn CmdSpec.args(move s: CmdSpec, args: Vec<str>) -> CmdSpec {
+    for arg in args {
+        s.args.push(arg.clone())
+    }
+    s
+}
+
+pub fn CmdSpec.cwd(move s: CmdSpec, cwd: str) -> CmdSpec {
+    s.cwd = cwd.clone()
+    s
+}
+
+priv fn cosw_env_key_eq(a: str, b: str, ci: bool) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    if !ci {
+        return a == b
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn CmdSpec.env(move s: CmdSpec, key: str, value: str) -> CmdSpec {
+    let ci = std.os.windows()
+    let keep_set = Vec.new<(str, str)>()
+    for kv in s.env_set {
+        if !cosw_env_key_eq(kv.0, key, ci) {
+            keep_set.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    s.env_set = keep_set
+    let keep_unset = Vec.new<str>()
+    for k in s.env_unset {
+        if !cosw_env_key_eq(k, key, ci) {
+            keep_unset.push(k.clone())
+        }
+    }
+    s.env_unset = keep_unset
+    s.env_set.push((key.clone(), value.clone()))
+    s
+}
+
+pub fn CmdSpec.env_remove(move s: CmdSpec, key: str) -> CmdSpec {
+    let ci = std.os.windows()
+    let keep_set = Vec.new<(str, str)>()
+    for kv in s.env_set {
+        if !cosw_env_key_eq(kv.0, key, ci) {
+            keep_set.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    s.env_set = keep_set
+    let found = false
+    for k in s.env_unset {
+        if cosw_env_key_eq(k, key, ci) {
+            found = true
+        }
+    }
+    if !found {
+        s.env_unset.push(key.clone())
+    }
+    s
+}
+
+pub fn CmdSpec.clear_env(move s: CmdSpec) -> CmdSpec {
+    s.env_clear = true
+    s
+}
+
+pub fn CmdSpec.stdin(move s: CmdSpec, mode: i32) -> CmdSpec {
+    s.stdin_mode = mode
+    s
+}
+
+pub fn CmdSpec.stdin_mode(move s: CmdSpec, mode: i32) -> CmdSpec {
+    s.stdin_mode = mode
+    s
+}
+
+pub fn CmdSpec.stdout(move s: CmdSpec, mode: i32) -> CmdSpec {
+    s.stdout_mode = mode
+    s
+}
+
+pub fn CmdSpec.stdout_mode(move s: CmdSpec, mode: i32) -> CmdSpec {
+    s.stdout_mode = mode
+    s
+}
+
+pub fn CmdSpec.stderr(move s: CmdSpec, mode: i32) -> CmdSpec {
+    s.stderr_mode = mode
+    s
+}
+
+pub fn CmdSpec.stderr_mode(move s: CmdSpec, mode: i32) -> CmdSpec {
+    s.stderr_mode = mode
+    s
+}
+
+pub fn CmdSpec.stdout_path(move s: CmdSpec, path: str) -> CmdSpec {
+    s.stdout_path = path.clone()
+    s
+}
+
+pub fn CmdSpec.stderr_path(move s: CmdSpec, path: str) -> CmdSpec {
+    s.stderr_path = path.clone()
+    s
+}
+
+pub fn CmdSpec.new_pgrp(move s: CmdSpec, mode: i32) -> CmdSpec {
+    s.new_pgrp = mode
+    s
+}
+
+@derive(Copy)
+pub struct ChildProc {
+    pub handle: i64
+    pub pid: u32
+    pub exited: bool
+    pub exit_code: i32
+    pub kill_group: bool
+}
+
+priv fn cosw_err_msg() -> str needs { ChaosOs } {
+    let cap: u64 = 512u64
+    let buf = Vec.filled(cap, 0u8)
+    let n = ChaosOs.err_msg(mut buf)
+    if n == 0u64 {
+        return "os error"
+    }
+    std.text.from_utf8_lossy(buf[0u64..n])
+}
+
+pub fn os_take_tls() -> Vec<u8> needs { ChaosOs } {
+    let n = ChaosOs.tls_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = ChaosOs.tls_copy(mut buf)
+    buf
+}
+
+pub fn os_last_err(prefix: str) -> ChaosError needs { ChaosOs } {
+    let code = ChaosOs.last_errno()
+    let msg = cosw_err_msg()
+    let message = if prefix.len() > 0u64 { "${prefix}: ${msg}" } else { msg }
+    ChaosError { message: message, io_kind: io_kind_from_errno(code) }
+}
+
+pub fn os_getpid() -> u32 needs { ChaosOs } {
+    ChaosOs.getpid()
+}
+
+pub fn os_cpu_count() -> u32 needs { ChaosOs } {
+    ChaosOs.cpu_count()
+}
+
+pub fn os_install_ctrlc() needs { ChaosOs } fails { ChaosError } {
+    if ChaosOs.install_ctrlc() != 0i32 {
+        fail os_last_err("install ctrl-c handler")
+    }
+}
+
+pub fn os_ignore_sigpipe() needs { ChaosOs } {
+    ChaosOs.ignore_sigpipe()
+}
+
+pub fn os_is_interrupted() -> bool needs { ChaosOs } {
+    ChaosOs.is_interrupted() != 0i32
+}
+
+pub fn interrupt() needs { ChaosOs } {
+    ChaosOs.interrupt()
+}
+
+pub fn os_reset_interrupt() needs { ChaosOs } {
+    ChaosOs.reset_interrupt()
+}
+
+pub fn os_host_arch_str() -> str needs { ChaosOs } {
+    let a = ChaosOs.host_arch()
+    if a == 0i32 { "x86_64" }
+    else if a == 1i32 { "aarch64" }
+    else { "unknown" }
+}
+
+pub fn os_host_os_str() -> str {
+    if std.os.windows() { "windows" }
+    else if std.os.macos() { "macos" }
+    else if std.os.linux() { "linux" }
+    else { "unknown" }
+}
+
+pub fn os_is_executable(path: str) -> bool needs { ChaosOs } {
+    let pb = std.bytes.of_str(path)
+    ChaosOs.is_executable(pb) == 1i32
+}
+
+pub fn os_try_flock_locked(path: str) -> Option<bool> needs { ChaosOs } {
+    let pb = std.bytes.of_str(path)
+    let rc = ChaosOs.try_flock_ex(pb)
+    if rc == 0i32 {
+        return .Some(false)
+    }
+    if rc == 1i32 {
+        return .Some(true)
+    }
+    if rc == 2i32 {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn os_try_flock_check(path: str) -> bool needs { ChaosOs } fails { ChaosError } {
+    let pb = std.bytes.of_str(path)
+    let rc = ChaosOs.try_flock_ex(pb)
+    if rc == 0i32 {
+        return false
+    }
+    if rc == 1i32 {
+        return true
+    }
+    if rc == 2i32 {
+        return false
+    }
+    fail os_last_err("inspect lock ${path}")
+}
+
+pub fn os_random_bytes(n: u64) -> Vec<u8> needs { ChaosOs } fails { ChaosError } {
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    if ChaosOs.random(mut buf) != 0i32 {
+        fail os_last_err("read random bytes")
+    }
+    buf
+}
+
+pub fn os_random_hex(n_bytes: u64) -> str needs { ChaosOs } fails { ChaosError } {
+    let raw = os_random_bytes(n_bytes)?
+    std.enc.hex_str(raw.view_of())
+}
+
+pub fn os_spawn(spec: CmdSpec) -> ChildProc needs { ChaosOs } fails { ChaosError } {
+    let argv_b = encode_bsl(spec.args)
+    let env_set_items = Vec.with_capacity<str>(spec.env_set.len() * 2u64)
+    for kv in spec.env_set {
+        env_set_items.push(kv.0.clone())
+        env_set_items.push(kv.1.clone())
+    }
+    let env_set_b = if env_set_items.len() > 0u64 { encode_bsl(env_set_items) } else { Vec.new<u8>() }
+    let env_unset_items = Vec.with_capacity<str>(spec.env_unset.len())
+    for u in spec.env_unset {
+        env_unset_items.push(u.clone())
+    }
+    let env_unset_b = if env_unset_items.len() > 0u64 { encode_bsl(env_unset_items) } else { Vec.new<u8>() }
+    let cwd_b = if spec.cwd.len() > 0u64 { std.bytes.of_str(spec.cwd) } else { Vec.new<u8>() }
+    let out_b = if spec.stdout_path.len() > 0u64 { std.bytes.of_str(spec.stdout_path) } else { Vec.new<u8>() }
+    let err_b = if spec.stderr_path.len() > 0u64 { std.bytes.of_str(spec.stderr_path) } else { Vec.new<u8>() }
+    let prog_b = std.bytes.of_str(spec.prog)
+    let pid: u32 = 0u32
+    let clear_i = if spec.env_clear { 1i32 } else { 0i32 }
+    let h = ChaosOs.spawn(prog_b, argv_b, cwd_b, clear_i, env_set_b, env_unset_b, spec.stdin_mode, spec.stdout_mode, spec.stderr_mode, out_b, err_b, spec.new_pgrp, mut pid)
+    if h < 0i64 {
+        fail os_last_err("spawn ${spec.prog}")
+    }
+    ChildProc { handle: h, pid: pid, exited: false, exit_code: 0i32, kill_group: spec.new_pgrp != 0i32 }
+}
+
+pub fn os_run_output_timeout(spec: CmdSpec, stdin_data: Option<Vec<u8>>, timeout_ms: u64, respect_stop: bool) -> (i32, Vec<u8>, Vec<u8>, bool) needs { ChaosOs } fails { ChaosError } {
+    let s = spec.clone()
+    s.stdout_mode = IO_TEMPFILE
+    s.stderr_mode = IO_TEMPFILE
+    s.stdout_path = ""
+    s.stderr_path = ""
+    let has_stdin = stdin_data is .Some(_)
+    if has_stdin {
+        s.stdin_mode = IO_PIPE
+    } else if s.stdin_mode == IO_PIPE {
+        s.stdin_mode = IO_NULL
+    }
+    let child = os_spawn(s)?
+    if has_stdin {
+        if stdin_data is .Some(data) {
+            let n = ChaosOs.child_stdin_write(child.handle, data.view_of())
+            let _ = ChaosOs.child_stdin_close(child.handle)
+            if n < 0i64 {
+                let err = os_last_err("write child stdin")
+                ChaosOs.child_close(child.handle, 1i32)
+                fail err
+            }
+        }
+    } else {
+        let _ = ChaosOs.child_stdin_close(child.handle)
+    }
+    let code: i32 = 0i32
+    let timed_out = false
+    if timeout_ms == 0u64 {
+        let rc = ChaosOs.child_wait(child.handle, mut code)
+        if rc != 1i32 {
+            let err = os_last_err("wait for child process")
+            ChaosOs.child_close(child.handle, 1i32)
+            fail err
+        }
+    } else {
+        let add_ns = if timeout_ms > std.u64.MAX / 1000000u64 { std.u64.MAX } else { timeout_ms * 1000000u64 }
+        let start_ns = ChaosOs.mono_ns()
+        let deadline = if start_ns > std.u64.MAX - add_ns { std.u64.MAX } else { start_ns + add_ns }
+        loop {
+            let got_code: i32 = 0i32
+            let rc = ChaosOs.child_try_wait(child.handle, mut got_code)
+            if rc < 0i32 {
+                let err = os_last_err("wait for child process")
+                ChaosOs.child_close(child.handle, 1i32)
+                fail err
+            }
+            if rc == 1i32 {
+                code = got_code
+                break
+            }
+            let stopped = respect_stop && ChaosOs.is_interrupted() != 0i32
+            if stopped || ChaosOs.mono_ns() >= deadline {
+                timed_out = true
+                let kg = if child.kill_group { 1i32 } else { 0i32 }
+                let _ = ChaosOs.child_kill(child.handle, kg)
+                let wrc = ChaosOs.child_wait(child.handle, mut got_code)
+                if wrc == 1i32 {
+                    code = got_code
+                }
+                break
+            }
+            ChaosOs.sleep_us(5000u64)
+        }
+    }
+    let rc_out = ChaosOs.child_read_file_all(child.handle, 1i32)
+    if rc_out != 0i32 {
+        let err = os_last_err("read child stdout")
+        ChaosOs.child_close(child.handle, 0i32)
+        fail err
+    }
+    let out = os_take_tls()
+    let rc_err = ChaosOs.child_read_file_all(child.handle, 2i32)
+    if rc_err != 0i32 {
+        let err = os_last_err("read child stderr")
+        ChaosOs.child_close(child.handle, 0i32)
+        fail err
+    }
+    let err_bytes = os_take_tls()
+    ChaosOs.child_close(child.handle, 0i32)
+    (code, out, err_bytes, timed_out)
+}
+
+pub fn os_run_output(spec: CmdSpec, stdin_data: Option<Vec<u8>>) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
+    let r = os_run_output_timeout(spec, stdin_data, 0u64, false)?
+    (r.0, r.1, r.2)
+}
+
+pub fn ChildProc.try_wait(mut c: ChildProc) -> Option<i32> needs { ChaosOs } fails { ChaosError } {
+    if c.exited {
+        return .Some(c.exit_code)
+    }
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let code: i32 = 0i32
+    let rc = ChaosOs.child_try_wait(c.handle, mut code)
+    if rc == 0i32 {
+        return .None
+    }
+    if rc == 1i32 {
+        c.exited = true
+        c.exit_code = code
+        return .Some(code)
+    }
+    fail os_last_err("wait for child process")
+}
+
+pub fn ChildProc.wait(mut c: ChildProc) -> i32 needs { ChaosOs } fails { ChaosError } {
+    if c.exited {
+        return c.exit_code
+    }
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let code: i32 = 0i32
+    let rc = ChaosOs.child_wait(c.handle, mut code)
+    if rc != 1i32 {
+        fail os_last_err("wait for child process")
+    }
+    c.exited = true
+    c.exit_code = code
+    code
+}
+
+pub fn ChildProc.kill(mut c: ChildProc) needs { ChaosOs } {
+    if c.handle >= 0i64 {
+        let kg = if c.kill_group { 1i32 } else { 0i32 }
+        let _ = ChaosOs.child_kill(c.handle, kg)
+    }
+}
+
+pub fn ChildProc.write_stdin(c: ChildProc, data: [u8]) needs { ChaosOs } fails { ChaosError } {
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let n = ChaosOs.child_stdin_write(c.handle, data)
+    if n < 0i64 {
+        fail os_last_err("write child stdin")
+    }
+    if n != data.len().to_i64() {
+        fail cerr("short write to child stdin")
+    }
+}
+
+pub fn ChildProc.close_stdin(c: ChildProc) needs { ChaosOs } {
+    if c.handle >= 0i64 {
+        let _ = ChaosOs.child_stdin_close(c.handle)
+    }
+}
+
+pub fn ChildProc.read_pipe(c: ChildProc, which: i32, mut buf: [u8], timeout_ms: i32) -> i64 needs { ChaosOs } fails { ChaosError } {
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let n = ChaosOs.child_read_pipe(c.handle, which, mut buf, timeout_ms)
+    if n < 0i64 {
+        fail os_last_err("read child pipe")
+    }
+    n
+}
+
+pub fn ChildProc.read_stdout_all(c: ChildProc) -> Vec<u8> needs { ChaosOs } fails { ChaosError } {
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let rc = ChaosOs.child_read_file_all(c.handle, 1i32)
+    if rc != 0i32 {
+        fail os_last_err("read child stdout")
+    }
+    os_take_tls()
+}
+
+pub fn ChildProc.read_stderr_all(c: ChildProc) -> Vec<u8> needs { ChaosOs } fails { ChaosError } {
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let rc = ChaosOs.child_read_file_all(c.handle, 2i32)
+    if rc != 0i32 {
+        fail os_last_err("read child stderr")
+    }
+    os_take_tls()
+}
+
+pub fn ChildProc.read_stderr_head(c: ChildProc, max_bytes: u64) -> Vec<u8> needs { ChaosOs } fails { ChaosError } {
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let rc = ChaosOs.child_read_file_head(c.handle, 2i32, max_bytes)
+    if rc != 0i32 {
+        fail os_last_err("read child stderr")
+    }
+    os_take_tls()
+}
+
+pub fn ChildProc.take_stdout(c: ChildProc) -> i64 needs { ChaosOs } fails { ChaosError } {
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let fd = ChaosOs.child_take_stdout(c.handle)
+    if fd < 0i64 {
+        fail os_last_err("take child stdout")
+    }
+    fd
+}
+
+pub fn ChildProc.stdout_fd(c: ChildProc) -> i64 needs { ChaosOs } fails { ChaosError } {
+    if c.handle < 0i64 {
+        fail cerr("child already closed")
+    }
+    let fd = ChaosOs.child_stdout_fd(c.handle)
+    if fd < 0i64 {
+        fail os_last_err("take child stdout")
+    }
+    fd
+}
+
+pub fn ChildProc.close(mut c: ChildProc) needs { ChaosOs } {
+    if c.handle >= 0i64 {
+        let kill_i = if c.exited { 0i32 } else { 1i32 }
+        ChaosOs.child_close(c.handle, kill_i)
+        c.handle = -1i64
+        c.exited = true
+    }
+}
+
+pub fn ChildProc.detach(mut c: ChildProc) needs { ChaosOs } {
+    if c.handle >= 0i64 {
+        ChaosOs.child_detach(c.handle)
+        c.handle = -1i64
+    }
+}
+
+pub fn os_signal_pid(pid: u32, sig: i32, missing_ok: bool = false) needs { ChaosOs } fails { ChaosError } {
+    let rc = ChaosOs.signal_pid(pid, sig)
+    if rc == 0i32 {
+        return
+    }
+    if rc == 1i32 {
+        if missing_ok {
+            return
+        }
+        fail cerr_io(.NotFound, "process ${pid} not found")
+    }
+    fail os_last_err("signal process ${pid}")
+}
+
+pub fn os_signal_pgrp(pgid: u32, sig: i32) needs { ChaosOs } {
+    let _ = ChaosOs.signal_pgrp(pgid, sig)
+}
+
+pub fn os_proc_alive(pid: u32) -> bool needs { ChaosOs } {
+    ChaosOs.proc_alive(pid) == 1i32
+}
+
+pub fn os_proc_fd_count(pid: u32) -> Option<u64> needs { ChaosOs } {
+    let n = ChaosOs.proc_fd_count(pid)
+    if n < 0i64 {
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+pub struct ProcInfo {
+    pub pid: u32
+    pub ppid: u32
+    pub state: str
+    pub cmdline: str
+}
+
+pub fn os_proc_list() -> Option<Vec<ProcInfo>> needs { ChaosOs } {
+    let rc = ChaosOs.proc_list()
+    if rc != 0i32 {
+        return .None
+    }
+    let raw = os_take_tls()
+    let items = decode_bsl(raw)
+    let out = Vec.new<ProcInfo>()
+    let i: u64 = 0u64
+    while i + 3u64 < items.len() {
+        let pid = parse_u32_opt(items[i]) ?? 0u32
+        let ppid = parse_u32_opt(items[i + 1u64]) ?? 0u32
+        out.push(ProcInfo { pid: pid, ppid: ppid, state: items[i + 2u64].clone(), cmdline: items[i + 3u64].clone() })
+        i = i + 4u64
+    }
+    .Some(move out)
+}
+
+pub fn os_env_all() -> Vec<(str, str)> needs { ChaosOs } fails { ChaosError } {
+    if ChaosOs.env_all() != 0i32 {
+        fail os_last_err("read environment")
+    }
+    let raw = os_take_tls()
+    let items = decode_bsl(raw)
+    let out = Vec.new<(str, str)>()
+    let i: u64 = 0u64
+    while i + 1u64 < items.len() {
+        out.push((items[i].clone(), items[i + 1u64].clone()))
+        i = i + 2u64
+    }
+    out
+}
+
+pub fn os_uds_connect(path: str) -> i64 needs { ChaosOs } fails { ChaosError } {
+    let pb = std.bytes.of_str(path)
+    let h = ChaosOs.uds_connect(pb)
+    if h < 0i64 {
+        fail os_last_err("connect unix socket ${path}")
+    }
+    h
+}
+
+pub fn os_uds_set_timeouts(fd: i64, read_ms: u64, write_ms: u64) needs { ChaosOs } fails { ChaosError } {
+    if ChaosOs.uds_set_timeouts(fd, read_ms, write_ms) != 0i32 {
+        fail os_last_err("set socket timeouts")
+    }
+}
+
+pub fn os_fd_read(fd: i64, mut buf: [u8]) -> u64 needs { ChaosOs } fails { ChaosError } {
+    let n = ChaosOs.fd_read(fd, mut buf)
+    if n < 0i64 {
+        fail os_last_err("read socket")
+    }
+    n.to_u64()
+}
+
+pub fn os_fd_read_exact(fd: i64, n: u64) -> Vec<u8> needs { ChaosOs } fails { ChaosError } {
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let off: u64 = 0u64
+    while off < n {
+        let rc = ChaosOs.fd_read(fd, mut buf[off..n])
+        if rc < 0i64 {
+            let err = os_last_err("read socket")
+            if !(err.io_kind is .Interrupted) {
+                fail err
+            }
+        } else if rc == 0i64 {
+            fail cerr_io(.UnexpectedEof, "read socket: unexpected end of stream")
+        } else {
+            off = off + rc.to_u64()
+        }
+    }
+    buf
+}
+
+pub fn os_fd_poll_read(fd: i64, timeout_ms: i32) -> bool needs { ChaosOs } fails { ChaosError } {
+    let rc = ChaosOs.fd_poll_read(fd, timeout_ms)
+    if rc < 0i32 {
+        fail os_last_err("poll descriptor for read readiness")
+    }
+    rc == 1i32
+}
+
+pub fn os_fd_write_all(fd: i64, data: [u8]) needs { ChaosOs } fails { ChaosError } {
+    if ChaosOs.fd_write_all(fd, data) != 0i32 {
+        fail os_last_err("write socket")
+    }
+}
+
+pub fn os_fd_shutdown(fd: i64) needs { ChaosOs } {
+    let _ = ChaosOs.fd_shutdown(fd)
+}
+
+pub fn os_fd_close(fd: i64) needs { ChaosOs } {
+    if fd >= 0i64 {
+        ChaosOs.fd_close(fd)
+    }
+}
+
+pub fn os_fd_dup(fd: i64) -> i64 needs { ChaosOs } fails { ChaosError } {
+    let h = ChaosOs.fd_dup(fd)
+    if h < 0i64 {
+        fail os_last_err("duplicate socket handle")
+    }
+    h
+}
+
+priv fn os_udp_bind(ip: str, port: u16, nonblocking: bool, buf_bytes: i32) -> (i64, u16) needs { ChaosOs } fails { ChaosError } {
+    let ipb = std.bytes.of_str(ip)
+    let nb = if nonblocking { 1i32 } else { 0i32 }
+    let out_port: u16 = 0u16
+    let h = ChaosOs.udp_bind(ipb, port, nb, buf_bytes, mut out_port)
+    if h < 0i64 {
+        fail os_last_err("bind udp socket ${ip}:${port}")
+    }
+    (h, out_port)
+}
+
+priv fn os_udp_send_to(fd: i64, data: [u8], ip_be: u32, port: u16) -> i64 needs { ChaosOs } fails { ChaosError } {
+    let n = ChaosOs.udp_send_to(fd, data, ip_be, port)
+    if n < 0i64 {
+        fail os_last_err("send udp datagram")
+    }
+    n
+}
+
+priv fn os_udp_recv_from(fd: i64, mut out: [u8]) -> (i64, u32, u16) needs { ChaosOs } fails { ChaosError } {
+    let out_ip: u32 = 0u32
+    let out_port: u16 = 0u16
+    let n = ChaosOs.udp_recv_from(fd, mut out, mut out_ip, mut out_port)
+    if n < 0i64 {
+        fail os_last_err("receive udp datagram")
+    }
+    (n, out_ip, out_port)
+}
+
+priv fn os_udp_set_read_timeout(fd: i64, ms: u64) needs { ChaosOs } fails { ChaosError } {
+    if ChaosOs.udp_set_read_timeout(fd, ms) != 0i32 {
+        fail os_last_err("set udp read timeout")
+    }
+}
+
+priv fn os_udp_close(fd: i64) needs { ChaosOs } {
+    if fd >= 0i64 {
+        ChaosOs.udp_close(fd)
+    }
+}
+
+pub fn os_udp_proxy_start(target_ip_be: u32, target_port: u16, one_way_us: u64, uplink_bps: u64) -> (i64, u16, Vec<u16>) needs { ChaosOs } fails { ChaosError } {
+    let out_port: u16 = 0u16
+    let out_ports = Vec.filled(4u64, 0u16)
+    let h = ChaosOs.udp_proxy_start(target_ip_be, target_port, one_way_us, uplink_bps, mut out_port, mut out_ports)
+    if h < 0i64 {
+        fail os_last_err("start udp delay proxy")
+    }
+    let ports = Vec.new<u16>()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        ports.push(out_ports[i])
+        i = i + 1u64
+    }
+    (h, out_port, ports)
+}
+
+pub fn os_udp_proxy_set_loss(h: i64, permille: u32) needs { ChaosOs } {
+    ChaosOs.udp_proxy_set_loss(h, permille.to_u64())
+}
+
+pub fn os_udp_proxy_set_jitter(h: i64, us: u64) needs { ChaosOs } {
+    ChaosOs.udp_proxy_set_jitter(h, us)
+}
+
+pub fn os_udp_proxy_set_cut(h: i64, cut: bool) needs { ChaosOs } {
+    let v: i32 = if cut { 1i32 } else { 0i32 }
+    ChaosOs.udp_proxy_set_cut(h, v)
+}
+
+pub fn os_udp_proxy_stats(h: i64) -> (u64, u64, u64, u64, u64) needs { ChaosOs } {
+    let out = Vec.filled(5u64, 0u64)
+    ChaosOs.udp_proxy_stats(h, mut out)
+    (out[0], out[1], out[2], out[3], out[4])
+}
+
+pub fn os_udp_proxy_stop(h: i64) needs { ChaosOs } {
+    if h >= 0i64 {
+        ChaosOs.udp_proxy_stop(h)
+    }
+}
+
+pub fn os_tcp_connect(ip: str, port: u16, timeout_ms: u64) -> i64 needs { ChaosOs } fails { ChaosError } {
+    let pb = std.bytes.of_str(ip)
+    let h = ChaosOs.tcp_connect(pb, port, timeout_ms)
+    if h < 0i64 {
+        fail os_last_err("connect tcp ${ip}:${port}")
+    }
+    h
+}
+
+pub fn os_http_srv_start(route: str, body: [u8], gets_file: str) -> (i64, u16) needs { ChaosOs } fails { ChaosError } {
+    let route_b = std.bytes.of_str(route)
+    let gets_b = if gets_file.len() > 0u64 { std.bytes.of_str(gets_file) } else { Vec.new<u8>() }
+    let port: u16 = 0u16
+    let h = ChaosOs.http_srv_start(route_b, body, gets_b, mut port)
+    if h < 0i64 {
+        fail os_last_err("start loopback http server")
+    }
+    (h, port)
+}
+
+pub fn os_http_srv_gets(h: i64) -> u64 needs { ChaosOs } {
+    ChaosOs.http_srv_gets(h)
+}
+
+pub fn os_http_srv_stop(h: i64) needs { ChaosOs } {
+    if h >= 0i64 {
+        ChaosOs.http_srv_stop(h)
+    }
+}
+
+pub fn os_flock_acquire(path: str) -> i64 needs { ChaosOs } fails { ChaosError } {
+    let pb = std.bytes.of_str(path)
+    let h = ChaosOs.flock_acquire(pb)
+    if h < 0i64 {
+        fail os_last_err("acquire lock ${path}")
+    }
+    h
+}
+
+pub fn os_flock_release(h: i64) needs { ChaosOs } {
+    ChaosOs.flock_release(h)
+}
+
+pub fn os_signal_name(sig: i32) -> Option<str> needs { ChaosOs } {
+    let probe = Vec.new<u8>()
+    let n = ChaosOs.signal_name(sig, mut probe)
+    if n == 0u64 {
+        return .None
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = ChaosOs.signal_name(sig, mut buf)
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+
+

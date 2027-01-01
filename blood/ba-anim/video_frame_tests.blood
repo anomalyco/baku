@@ -1,0 +1,614 @@
+namespace ba_anim.video_frame
+
+// Unit tests for image-user frame resolution, sequence path expansion and
+// resolution, RGBA8/linear frame validation and sRGB conversion, PNG/JPEG
+// decoding, sequence discovery/loading, and decoded-video frame resolution.
+
+priv fn vft_validate_fails(u: ImageUser) -> bool {
+    let res = try ImageUser.validate(u)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_expand_ok(pattern: str, frame: i32) -> str {
+    let res = try expand_sequence_path(pattern, frame)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn vft_expand_fails(pattern: str, frame: i32) -> bool {
+    let res = try expand_sequence_path(pattern, frame)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_resolve_path_ok(path: str, blend_dir: Option<str>) -> str {
+    let res = try resolve_blend_path(path, blend_dir)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn vft_resolve_path_fails(path: str, blend_dir: Option<str>) -> bool {
+    let res = try resolve_blend_path(path, blend_dir)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_seq_info_eq(path: str, frame: i32, digits: u64) -> bool {
+    match sequence_frame_info(path) {
+        .Some(info) => info.0 == frame && info.1 == digits
+        .None => false
+    }
+}
+
+priv fn vft_rgba8_new_ok(
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+    color_space: FrameColorSpace,
+) -> Rgba8Frame {
+    let res = try Rgba8Frame.new(width, height, move pixels, color_space)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            let fb: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+            Rgba8Frame { width: 1u32, height: 1u32, pixels: fb, color_space: FrameColorSpace.Srgb }
+        }
+    }
+}
+
+priv fn vft_rgba8_new_fails(
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+    color_space: FrameColorSpace,
+) -> bool {
+    let res = try Rgba8Frame.new(width, height, move pixels, color_space)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_linear_new_ok(width: u32, height: u32, move pixels: Vec<f32>) -> LinearRgbaFrame {
+    let res = try LinearRgbaFrame.new(width, height, move pixels)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            let fb: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            LinearRgbaFrame { width: 1u32, height: 1u32, pixels: fb }
+        }
+    }
+}
+
+priv fn vft_linear_new_fails(width: u32, height: u32, move pixels: Vec<f32>) -> bool {
+    let res = try LinearRgbaFrame.new(width, height, move pixels)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_decoded_linear_fails(width: u32, height: u32, move pixels: Vec<f32>) -> bool {
+    let res = try DecodedFrame.new_linear(width, height, move pixels)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_solid(red: u8) -> DecodedFrame {
+    let pixels: Vec<u8> = [red, 0u8, 0u8, 255u8]
+    let res = try DecodedFrame.new_rgba8(1u32, 1u32, move pixels, FrameColorSpace.Srgb)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            let fb: Vec<u8> = [0u8, 0u8, 0u8, 255u8]
+            DecodedFrame.Rgba8(Rgba8Frame { width: 1u32, height: 1u32, pixels: fb, color_space: FrameColorSpace.Srgb })
+        }
+    }
+}
+
+priv fn vft_frame_eq(a: DecodedFrame, b: DecodedFrame) -> bool {
+    a == b
+}
+
+priv fn vft_decode_fails(bytes: [u8], color_space: FrameColorSpace) -> bool {
+    let res = try DecodedFrame.decode_encoded(bytes, color_space)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_video_new_fails(move frames: Vec<DecodedFrame>) -> bool {
+    let res = try DecodedVideo.new(move frames)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn vft_png_bytes(width: u32, height: u32, move pixels: Vec<u8>) -> Vec<u8> {
+    assert pixels.len() == width.to_u64() * height.to_u64() * 4u64
+    let img = image.Image { w: width, h: height, pixels: move pixels }
+    let res = try image.png_encode(img)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn vft_jpeg_bytes(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let total = width.to_u64() * height.to_u64()
+    let pixels = Vec.with_capacity<u8>(total * 4u64)
+    let i: u64 = 0u64
+    while i < total {
+        pixels.push(rgb[0])
+        pixels.push(rgb[1])
+        pixels.push(rgb[2])
+        pixels.push(255u8)
+        i += 1u64
+    }
+    let img = image.Image { w: width, h: height, pixels: pixels }
+    let res = try image.jpeg_encode(img, 95u32)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn vft_png_1x1(pixel: [u8; 4]) -> Vec<u8> {
+    let pixels: Vec<u8> = [pixel[0], pixel[1], pixel[2], pixel[3]]
+    vft_png_bytes(1u32, 1u32, move pixels)
+}
+
+priv fn vft_png16_1x1(color: image.ColorType, move samples: Vec<u16>) -> Vec<u8> {
+    let img = image.Image16 {
+        width: 1u32,
+        height: 1u32,
+        color: color,
+        samples: move samples,
+    }
+    let res = try image.png_encode_16(img)
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+/// Replace the pixel literal array below with a concrete 2x1 RGBA buffer.
+priv fn vft_png_2x1(r0: [u8; 4], r1: [u8; 4]) -> Vec<u8> {
+    let pixels: Vec<u8> = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3]]
+    vft_png_bytes(2u32, 1u32, move pixels)
+}
+
+test "resolves_frames_like_blender" {
+    // Non-cyclic with the default start frame.
+    let user = ImageUser { start_frame: 1i32, offset: 0i32, cyclic: false, duration: 5i32 }
+    assert user.resolve(-2i32) == FrameResolution { frame: 0i32, in_range: false }
+    // One frame before start maps to frame 0 but is still flagged in range.
+    assert user.resolve(0i32) == FrameResolution { frame: 0i32, in_range: true }
+    assert user.resolve(1i32) == FrameResolution { frame: 1i32, in_range: true }
+    assert user.resolve(5i32) == FrameResolution { frame: 5i32, in_range: true }
+    assert user.resolve(6i32) == FrameResolution { frame: 5i32, in_range: false }
+
+    // Non-default start frame and offset applied after clamping.
+    let user = ImageUser { start_frame: 10i32, offset: 9i32, cyclic: false, duration: 5i32 }
+    assert user.resolve(10i32) == FrameResolution { frame: 10i32, in_range: true }
+    assert user.resolve(20i32) == FrameResolution { frame: 14i32, in_range: false }
+    assert user.resolve(9i32) == FrameResolution { frame: 9i32, in_range: true }
+    assert user.resolve(8i32) == FrameResolution { frame: 9i32, in_range: false }
+
+    // Cyclic wraps into 1..=duration before offset.
+    let user = ImageUser { start_frame: 1i32, offset: 10i32, cyclic: true, duration: 5i32 }
+    assert user.resolve(1i32) == FrameResolution { frame: 11i32, in_range: true }
+    assert user.resolve(5i32) == FrameResolution { frame: 15i32, in_range: true }
+    assert user.resolve(6i32) == FrameResolution { frame: 11i32, in_range: true }
+    assert user.resolve(0i32) == FrameResolution { frame: 15i32, in_range: true }
+    assert user.resolve(-4i32) == FrameResolution { frame: 11i32, in_range: true }
+
+    let user = ImageUser { start_frame: 10i32, offset: 0i32, cyclic: true, duration: 4i32 }
+    assert user.resolve(10i32) == FrameResolution { frame: 1i32, in_range: true }
+    assert user.resolve(9i32) == FrameResolution { frame: 4i32, in_range: true }
+    assert user.resolve(13i32) == FrameResolution { frame: 4i32, in_range: true }
+    assert user.resolve(14i32) == FrameResolution { frame: 1i32, in_range: true }
+
+    // Duration zero returns frame zero before offset is applied.
+    let user = ImageUser { start_frame: 3i32, offset: 7i32, cyclic: true, duration: 0i32 }
+    assert user.resolve(3i32) == FrameResolution { frame: 0i32, in_range: false }
+
+    // Static wrapper and image mode.
+    assert resolve_frame(6i32, 1i32, 10i32, true, 5i32) == FrameResolution { frame: 11i32, in_range: true }
+    let still = ImageUser { start_frame: 10i32, offset: 4i32, cyclic: true, duration: 5i32 }
+    assert still.resolve_image(false, 3i32) == FrameResolution { frame: 0i32, in_range: true }
+    assert still.resolve_image(true, 10i32) == FrameResolution { frame: 5i32, in_range: true }
+
+    // Extreme inputs saturate instead of overflowing.
+    let extreme = ImageUser {
+        start_frame: 2147483647i32,
+        offset: 2147483647i32,
+        cyclic: false,
+        duration: 2147483647i32,
+    }
+    let resolved = extreme.resolve(-2147483648i32)
+    assert resolved.frame == 2147483647i32
+    assert !resolved.in_range
+    let bad = ImageUser { start_frame: 1i32, offset: 0i32, cyclic: false, duration: -1i32 }
+    assert vft_validate_fails(bad)
+}
+
+test "expands_sequence_paths_like_blender" {
+    assert sequence_frame_info("//frame_%04d.png") is .None
+    assert sequence_frame_info("//shot02_####.png") is .None
+    assert vft_expand_ok("frame_0001.png", 12i32) == "frame_0012.png"
+    assert vft_expand_ok("frame_0001.png", 12345i32) == "frame_12345.png"
+    assert vft_expand_ok("frame_0001.png", -3i32) == "frame_0000.png"
+    // Only the last digit run in the stem changes.
+    assert vft_expand_ok("shot_2_frame_0003.png", 7i32) == "shot_2_frame_0007.png"
+    // Directories and extension digits are not frame numbers.
+    assert vft_expand_ok("/shot_0099/frame_0001.v2.png", 4i32) == "/shot_0099/frame_0001.v4.png"
+    assert vft_expand_ok("clip.0001.mp4", 3i32) == "clip.0003.mp4"
+    // Hash runs are precision-padded and accept signed frames.
+    assert vft_expand_ok("frame_####.png", 12i32) == "frame_0012.png"
+    assert vft_expand_ok("frame_###.png", -2i32) == "frame_-002.png"
+    assert vft_expand_ok("a_##_b_##.png", 7i32) == "a_##_b_07.png"
+    // printf-style placeholders.
+    assert vft_expand_fails("frame_%099999999999999999999999999999d.png", 12i32)
+    assert vft_expand_fails("frame_%09999999999999d.png", 12i32)
+    assert vft_expand_ok("frame_%04d.png", 12i32) == "frame_0012.png"
+    assert vft_expand_ok("frame_%d.png", 12i32) == "frame_12.png"
+    assert vft_expand_ok("frame_%03d.png", -2i32) == "frame_-02.png"
+    // No placeholder: append the frame before the extension.
+    assert vft_expand_ok("frame.png", 5i32) == "frame5.png"
+    assert vft_expand_ok("frame", 5i32) == "frame5"
+    assert vft_expand_fails("", 1i32)
+
+    assert vft_seq_info_eq("shot_2_frame_0003.png", 3i32, 4u64)
+    assert sequence_frame_info("frame.png") is .None
+    assert sequence_frame_info("frame_99999999999999999999.png") is .None
+}
+
+test "resolves_blend_relative_and_sequence_paths" {
+    let dir = "/project/blend"
+    let flavor = std.path.host_flavor()
+    assert vft_resolve_path_ok("//tex/frame_0001.png", .Some(dir.clone())) == std.path.join_in(flavor, dir, "tex/frame_0001.png")
+    assert vft_resolve_path_ok("//tex/frame_0001.png", .None) == "tex/frame_0001.png"
+    assert vft_resolve_path_ok("//tex\\sub\\frame_0001.png", .Some(dir.clone())) == std.path.join_in(flavor, dir, "tex/sub/frame_0001.png")
+    assert vft_resolve_path_ok("/abs/frame_0001.png", .Some(dir.clone())) == "/abs/frame_0001.png"
+    assert vft_resolve_path_fails("//", .Some(dir.clone()))
+    assert vft_resolve_path_fails("", .None)
+
+    let sequence = ImageSequence.sequence("//tex/shot_0001.png")
+        .with_blend_dir(dir)
+        .with_user(ImageUser { start_frame: 10i32, offset: 0i32, cyclic: false, duration: 4i32 })
+    let resolved = sequence.resolve(11i32)?
+    assert resolved.path == std.path.join_in(flavor, dir, "tex/shot_0002.png")
+    assert resolved.frame == FrameResolution { frame: 2i32, in_range: true }
+    let resolved = sequence.resolve(20i32)?
+    assert resolved.path == std.path.join_in(flavor, dir, "tex/shot_0004.png")
+    assert resolved.frame == FrameResolution { frame: 4i32, in_range: false }
+
+    let cyclic = ImageSequence.sequence("//shot_####.png")
+        .with_blend_dir(dir)
+        .with_user(ImageUser { start_frame: 1i32, offset: 1i32, cyclic: true, duration: 4i32 })
+    let resolved = cyclic.resolve(5i32)?
+    assert resolved.path == std.path.join_in(flavor, dir, "shot_0002.png")
+
+    // Still paths are not expanded even when they contain digits.
+    let still = ImageSequence.still("//tex/plate_0042.png")
+        .with_blend_dir(dir)
+        .with_user(ImageUser { start_frame: 10i32, offset: 3i32, cyclic: true, duration: 4i32 })
+    let resolved = still.resolve(7i32)?
+    assert resolved.path == std.path.join_in(flavor, dir, "tex/plate_0042.png")
+    assert resolved.frame == FrameResolution { frame: 0i32, in_range: true }
+}
+
+test "resolves_blend_relative_paths_for_both_flavors" {
+    let dir = "/project/blend"
+    let posix = resolve_blend_path_in(std.path.PathFlavor.Posix, "//tex/frame_0001.png", .Some(dir.clone()))?
+    assert posix == std.path.join_in(std.path.PathFlavor.Posix, dir, "tex/frame_0001.png")
+    let windows = resolve_blend_path_in(std.path.PathFlavor.Windows, "//tex\\sub\\frame_0001.png", .Some(dir.clone()))?
+    assert windows == std.path.join_in(std.path.PathFlavor.Windows, dir, "tex/sub/frame_0001.png")
+    assert resolve_blend_path_in(std.path.PathFlavor.Posix, "//a/b.png", .None)? == "a/b.png"
+    assert resolve_blend_path_in(std.path.PathFlavor.Windows, "//a\\b.png", .None)? == "a/b.png"
+    assert resolve_blend_path_in(std.path.PathFlavor.Windows, "a\\b.png", .Some(dir.clone()))? == "a/b.png"
+}
+
+test "validates_rgba8_and_linear_buffers" {
+    assert vft_rgba8_new_fails(0u32, 1u32, Vec.new<u8>(), FrameColorSpace.Srgb)
+    let three: Vec<u8> = [0u8, 0u8, 0u8]
+    assert vft_rgba8_new_fails(1u32, 1u32, move three, FrameColorSpace.Srgb)
+    let five: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8]
+    assert vft_rgba8_new_fails(1u32, 1u32, move five, FrameColorSpace.Srgb)
+    assert vft_rgba8_new_fails(4294967295u32, 4294967295u32, Vec.new<u8>(), FrameColorSpace.Srgb)
+
+    let pixels: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 128u8, 0u8, 128u8]
+    let frame = vft_rgba8_new_ok(2u32, 1u32, move pixels, FrameColorSpace.Srgb)
+    assert frame.pixel(0u32, 0u32) == .Some([255u8, 0u8, 0u8, 255u8])
+    assert frame.pixel(1u32, 0u32) == .Some([0u8, 128u8, 0u8, 128u8])
+    assert frame.pixel(2u32, 0u32) is .None
+    let linear = frame.to_linear()?
+    assert linear.pixels[0] == 1.0f32
+    assert linear.pixels[1] == 0.0f32
+    assert linear.pixels[2] == 0.0f32
+    assert linear.pixels[3] == 1.0f32
+    let mid = srgb_to_linear(128.0f32 / 255.0f32)
+    assert std.f32.abs(linear.pixels[5] - mid) < 1e-6f32
+    // Straight alpha: RGB is not premultiplied before or after conversion.
+    assert std.f32.abs(linear.pixels[7] - 128.0f32 / 255.0f32) < 1e-6f32
+    assert std.f32.abs(linear.pixels[4] - 0.0f32) < 1e-6f32
+    assert linear.pixels[6] == 0.0f32
+
+    // Linear-tagged bytes bypass the sRGB curve.
+    let lp: Vec<u8> = [255u8, 0u8, 128u8, 64u8]
+    let linear8 = vft_rgba8_new_ok(1u32, 1u32, move lp, FrameColorSpace.Linear)
+    let converted = linear8.to_linear()?
+    assert converted.pixels[0] == 1.0f32
+    assert converted.pixels[1] == 0.0f32
+    assert std.f32.abs(converted.pixels[2] - 128.0f32 / 255.0f32) < 1e-6f32
+    assert std.f32.abs(converted.pixels[3] - 64.0f32 / 255.0f32) < 1e-6f32
+
+    // Float buffers reject wrong lengths and non-finite values but allow HDR/negatives.
+    let l3: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    assert vft_linear_new_fails(1u32, 1u32, move l3)
+    let lnan: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, std.f32.NAN]
+    assert vft_linear_new_fails(1u32, 1u32, move lnan)
+    let linf: Vec<f32> = [0.0f32, 0.0f32, std.f32.INFINITY, 1.0f32]
+    assert vft_linear_new_fails(1u32, 1u32, move linf)
+    let hdr_px: Vec<f32> = [4.0f32, -1.0f32, 0.5f32, 0.25f32]
+    let hdr = vft_linear_new_ok(1u32, 1u32, move hdr_px)
+    let encoded = hdr.to_rgba8_srgb()?
+    assert encoded.color_space == FrameColorSpace.Srgb
+    assert encoded.pixel(0u32, 0u32) == .Some([255u8, 0u8, 188u8, 64u8])
+
+    // Round-trip through linear is stable to the byte.
+    let round = encoded.to_linear()?
+    assert std.f32.abs(round.pixels[0] - 1.0f32) < 1e-6f32
+    assert std.f32.abs(round.pixels[1]) < 1e-6f32
+    assert std.f32.abs(round.pixels[2] - 0.5f32) < 0.005f32
+    assert std.f32.abs(round.pixels[3] - 0.25f32) < 0.005f32
+    let dpx: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let ded = DecodedFrame.new_linear(1u32, 1u32, move dpx)?
+    let denc = ded.to_rgba8_srgb()?
+    let expected: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    assert denc.pixels == expected
+    let nan_px: Vec<f32> = [std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN]
+    assert vft_decoded_linear_fails(1u32, 1u32, move nan_px)
+}
+
+test "decodes_png_and_jpeg_and_loads_sequence_frames" {
+    // PNG keeps straight alpha exactly.
+    let png = vft_png_2x1([255u8, 0u8, 0u8, 255u8], [0u8, 255u8, 0u8, 128u8])
+    let decoded = DecodedFrame.decode_encoded(png.view_of(), FrameColorSpace.Srgb)?
+    assert decoded.width() == 2u32
+    assert decoded.height() == 1u32
+    match decoded {
+        .Rgba8(rgba) => {
+            let expected: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 128u8]
+            assert rgba.pixels == expected
+        }
+        .Linear(_) => assert false
+    }
+
+    // JPEG decodes to opaque RGBA8.
+    let jpeg = vft_jpeg_bytes(3u32, 2u32, [255u8, 0u8, 0u8])
+    let decoded = DecodedFrame.decode_encoded(jpeg.view_of(), FrameColorSpace.Linear)?
+    assert decoded.width() == 3u32
+    assert decoded.height() == 2u32
+    assert decoded.color_space() == FrameColorSpace.Linear
+    let linear = decoded.to_linear()?
+    assert linear.pixels.len() == 24u64
+    assert linear.pixels[3] == 1.0f32
+    assert linear.pixels[0] > 0.9f32
+
+    // Unsupported/corrupt bytes are rejected.
+    let empty: [u8] = []
+    assert vft_decode_fails(empty, FrameColorSpace.Srgb)
+    let junk = std.bytes.of_str("not an image")
+    assert vft_decode_fails(junk.view_of(), FrameColorSpace.Srgb)
+
+    // Disk load and sequence resolution across scene frames.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    let td = std.r#test.TempDir.with_prefix("vf-load")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir = std.r#test.TempDir.path(td)
+    let p1 = std.path.join_in(std.path.host_flavor(), dir, "frame_0001.png")
+    let p2 = std.path.join_in(std.path.host_flavor(), dir, "frame_0002.png")
+    let p3 = std.path.join_in(std.path.host_flavor(), dir, "frame_0003.png")
+    let p5 = std.path.join_in(std.path.host_flavor(), dir, "frame_0005.png")
+    std.sys.Fs.write(p1, vft_png_1x1([255u8, 0u8, 0u8, 255u8]))?
+    std.sys.Fs.write(p2, vft_png_1x1([0u8, 255u8, 0u8, 255u8]))?
+    std.sys.Fs.write(p3, vft_png_1x1([0u8, 0u8, 255u8, 255u8]))?
+    // A gap at frame 4 must stop contiguous discovery.
+    std.sys.Fs.write(p5, vft_png_1x1([255u8, 255u8, 255u8, 255u8]))?
+    let pattern = std.path.join_in(std.path.host_flavor(), dir, "frame_0001.png")
+    let sequence = ImageSequence.sequence(pattern)
+        .with_user(ImageUser { start_frame: 10i32, offset: 0i32, cyclic: true, duration: 3i32 })
+    assert sequence.discover_duration()? == 3i32
+
+    let first = sequence.load(10i32)?
+    assert first.frame == FrameResolution { frame: 1i32, in_range: true }
+    match first.image {
+        .Rgba8(px) => assert px.pixel(0u32, 0u32) == .Some([255u8, 0u8, 0u8, 255u8])
+        .Linear(_) => assert false
+    }
+
+    let wrapped = sequence.load(13i32)?
+    assert wrapped.frame == FrameResolution { frame: 1i32, in_range: true }
+    assert std.text.ends_with(wrapped.path, "frame_0001.png")
+
+    let third = sequence.load(12i32)?
+    match third.image {
+        .Rgba8(px) => assert px.pixel(0u32, 0u32) == .Some([0u8, 0u8, 255u8, 255u8])
+        .Linear(_) => assert false
+    }
+
+    // Out-of-range non-cyclic clamps to the last frame and still decodes.
+    let p1b = std.path.join_in(std.path.host_flavor(), dir, "frame_0001.png")
+    let clamped = ImageSequence.sequence(p1b)
+        .with_user(ImageUser { start_frame: 1i32, offset: 0i32, cyclic: false, duration: 3i32 })
+    let last = clamped.load(99i32)?
+    assert !last.frame.in_range
+    assert std.text.ends_with(last.path, "frame_0003.png")
+
+    // Missing files fail with context; non-sequence discovery is 1.
+    let missing_path = std.path.join_in(std.path.host_flavor(), dir, "missing_0001.png")
+    let missing = ImageSequence.sequence(missing_path)
+    let miss_load = try missing.load(1i32)
+    assert miss_load is .Err(_)
+    let miss_dur = try missing.discover_duration()
+    assert miss_dur is .Err(_)
+    assert ImageSequence.still("anything.png").discover_duration()? == 1i32
+    let movie = ImageSequence { animated: true, expand_frame: false, ..ImageSequence.still("clip.mp4") }
+    let movie_dur = try movie.discover_duration()
+    assert movie_dur is .Err(_)
+    }
+}
+
+test "decodes_16_bit_png_with_rounded_channels" {
+    let rgba_samples: Vec<u16> = [255u16, 0u16, 0u16, 65535u16]
+    let png = vft_png16_1x1(image.ColorType.Rgba, move rgba_samples)
+    let decoded = DecodedFrame.decode_encoded(png.view_of(), FrameColorSpace.Linear)?
+    match decoded {
+        .Rgba8(rgba) => {
+            let expected: Vec<u8> = [1u8, 0u8, 0u8, 255u8]
+            assert rgba.pixels == expected
+        }
+        .Linear(_) => assert false
+    }
+
+    let rgb_samples: Vec<u16> = [257u16, 514u16, 65535u16]
+    let png_rgb = vft_png16_1x1(image.ColorType.Rgb, move rgb_samples)
+    let decoded_rgb = DecodedFrame.decode_encoded(png_rgb.view_of(), FrameColorSpace.Linear)?
+    match decoded_rgb {
+        .Rgba8(rgba) => {
+            let expected: Vec<u8> = [1u8, 2u8, 255u8, 255u8]
+            assert rgba.pixels == expected
+        }
+        .Linear(_) => assert false
+    }
+
+    let gray_samples: Vec<u16> = [255u16]
+    let png_gray = vft_png16_1x1(image.ColorType.Gray, move gray_samples)
+    let decoded_gray = DecodedFrame.decode_encoded(png_gray.view_of(), FrameColorSpace.Linear)?
+    match decoded_gray {
+        .Rgba8(rgba) => {
+            let expected: Vec<u8> = [1u8, 1u8, 1u8, 255u8]
+            assert rgba.pixels == expected
+        }
+        .Linear(_) => assert false
+    }
+
+    let ga_samples: Vec<u16> = [257u16, 32768u16]
+    let png_ga = vft_png16_1x1(image.ColorType.GrayAlpha, move ga_samples)
+    let decoded_ga = DecodedFrame.decode_encoded(png_ga.view_of(), FrameColorSpace.Linear)?
+    match decoded_ga {
+        .Rgba8(rgba) => {
+            let expected: Vec<u8> = [1u8, 1u8, 1u8, 128u8]
+            assert rgba.pixels == expected
+        }
+        .Linear(_) => assert false
+    }
+}
+
+test "resolves_decoded_video_frames_like_blender_movies" {
+    let frames = Vec.with_capacity<DecodedFrame>(5u64)
+    let n: u8 = 1u8
+    while n <= 5u8 {
+        frames.push(vft_solid(n))
+        n += 1u8
+    }
+    let video = DecodedVideo.new(move frames)?
+    assert video.duration() == 5i32
+    assert video.width() == 1u32
+    assert video.height() == 1u32
+    assert video.frame(0i32) is .None
+    assert video.frame(5i32) is .Some(_)
+    assert video.frame(6i32) is .None
+
+    // Start frame and offset.
+    let user = ImageUser { start_frame: 10i32, offset: 2i32, cyclic: false, duration: 5i32 }
+    let resolved = video.resolve(user, 10i32)?
+    assert resolved.frame_number == 3i32
+    assert resolved.requested_frame == 3i32
+    assert resolved.in_range
+    assert !resolved.was_clamped()
+    assert vft_frame_eq(resolved.frame, vft_solid(3u8))
+
+    // Mapping clamps to the configured duration, then the movie clamps to
+    // the available decoded frames.
+    let wide = ImageUser { start_frame: 1i32, offset: 0i32, cyclic: false, duration: 10i32 }
+    let resolved = video.resolve(wide, 12i32)?
+    assert resolved.requested_frame == 10i32
+    assert resolved.frame_number == 5i32
+    assert !resolved.in_range
+    assert resolved.was_clamped()
+    assert vft_frame_eq(resolved.frame, vft_solid(5u8))
+
+    // Frame zero/negative maps to movie frame 1 (clamp of frame - 1 to 0).
+    let no_off = ImageUser { start_frame: 10i32, offset: 0i32, cyclic: false, duration: 5i32 }
+    let resolved = video.resolve(no_off, 1i32)?
+    assert resolved.requested_frame == 0i32
+    assert resolved.frame_number == 1i32
+    assert !resolved.in_range
+    assert vft_frame_eq(resolved.frame, vft_solid(1u8))
+
+    // Cyclic wraps within the configured duration before offset.
+    let cyclic = ImageUser { start_frame: 1i32, offset: 0i32, cyclic: true, duration: 3i32 }
+    let resolved = video.resolve(cyclic, 4i32)?
+    assert resolved.frame_number == 1i32
+    assert resolved.in_range
+    assert vft_frame_eq(resolved.frame, vft_solid(1u8))
+    let resolved = video.resolve(cyclic, 6i32)?
+    assert resolved.frame_number == 3i32
+    assert vft_frame_eq(resolved.frame, vft_solid(3u8))
+
+    // A zero duration adopts the decoded frame count.
+    let auto = ImageUser { start_frame: 1i32, offset: 0i32, cyclic: false, duration: 0i32 }
+    assert video.resolve(auto, 3i32)?.frame_number == 3i32
+    assert video.resolve(auto, 3i32)?.requested_frame == 3i32
+    let auto_cyclic = ImageUser { start_frame: 1i32, offset: 0i32, cyclic: true, duration: 0i32 }
+    assert video.resolve(auto_cyclic, 7i32)?.frame_number == 2i32
+    assert video.resolve(auto_cyclic, 0i32)?.frame_number == 5i32
+
+    // Validation of the video and user.
+    assert vft_video_new_fails(Vec.new<DecodedFrame>())
+    let mixed = Vec.with_capacity<DecodedFrame>(2u64)
+    let px1: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    mixed.push(DecodedFrame.new_rgba8(1u32, 1u32, move px1, FrameColorSpace.Srgb)?)
+    let px2: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    mixed.push(DecodedFrame.new_rgba8(2u32, 1u32, move px2, FrameColorSpace.Srgb)?)
+    assert vft_video_new_fails(move mixed)
+    let bad = ImageUser { start_frame: 1i32, offset: 0i32, cyclic: false, duration: -1i32 }
+    let bad_res = try video.resolve(bad, 1i32)
+    assert bad_res is .Err(_)
+}

@@ -1,0 +1,2211 @@
+
+namespace ba_edit
+
+// One portable, revision-checked project: the catalog, immutable history
+// pages, crash-safe journal and undo/redo/snapshot revision authority.
+// The single replacement of project.json is the commit point.
+
+pub const PROJECT_SCHEMA: str = "baku.project/1"
+
+pub struct Project {
+    pub root: str
+    pub media_root: Option<str>
+    pub state: str
+    pub store: ba_edit.frames.Store
+    pub read_limit: u64
+    pub meter_budget: Option<u64>
+    pub gpu: bool
+    pub root_dir: u64 = 0u64
+    pub media_root_dir: u64 = 0u64
+    pub meter_budget_id: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct Revision {
+    pub revision: u64
+    pub root: str
+    pub op_id: str
+}
+
+pub struct Delta {
+    pub committed: Revision
+    pub previous: Option<str>
+    pub action: str
+    pub target: Option<u64>
+    pub ops: Vec<Op>
+}
+
+pub struct Summary {
+    pub schema: str
+    pub revision: u64
+    pub root: str
+    pub catalog: Catalog
+    pub undo: Option<u64>
+    pub redo: Option<u64>
+    pub snapshots: Map<str, u64>
+}
+
+pub struct SnapshotDiff {
+    pub from: u64
+    pub to: u64
+    pub active: [str; 2]
+    pub scenes: Vec<str>
+    pub media: Vec<str>
+    pub shots: Vec<str>
+    pub timelines: Vec<str>
+}
+
+pub enum Op {
+    Scene {
+        id: str,
+        path: str,
+        scene: str,
+        camera: str,
+        available: [i32; 2],
+        settings: RenderSettings,
+        dependencies: Vec<str>
+    },
+    Media {
+        id: str,
+        kind: MediaKind,
+        path: str
+    },
+    TimelineAdd {
+        id: str,
+        copy_from: Option<str>
+    },
+    Select { id: str },
+    RemoveTimeline { id: str },
+    Add {
+        shot: str,
+        take: str,
+        media: Take
+    },
+    Pick { shot: str, take: str },
+    Clip { clip: Clip },
+    Overlay(Overlay),
+    RemoveOverlay { id: str },
+    Remove { clip: str },
+    Slip { clip: str, delta: i32 },
+    Roll { right: str, delta: i32 },
+    BeatCut { right: str, beat: str },
+    Beats { beats: Vec<ba_edit.time.Beat> },
+    Grid {
+        start: i64,
+        bpm: [u32; 2],
+        beats_per_bar: u32,
+        count: u32
+    },
+    Chapters { chapters: Vec<Chapter> },
+    Stem { stem: ba_edit.mix.Stem },
+    RemoveStem { stem: str },
+    Gain { stem: str, gain_ratio: [u32; 2] },
+    Grade { grade: Grade },
+    Mastering { mastering: Mastering },
+    Retake { shot: str, flagged: bool },
+    Note {
+        id: str,
+        record_frame: u32,
+        text: str
+    },
+    Profiles { profiles: Vec<Profile> },
+    Path(PathOp)
+}
+
+priv struct PrjRecord {
+    before: Option<str>,
+    request: str,
+    head: Summary,
+    delta: Delta
+}
+
+priv enum PrjAction {
+    Apply(Vec<Op>),
+    Conform(Catalog),
+    Undo,
+    Redo,
+    Save(str),
+    Restore(str)
+}
+
+// ---- Pure JSON helpers / small utilities ----
+
+priv fn prj_val_pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let r = try j_as_obj(v)
+    match move r {
+        .Ok(pairs) => pairs,
+        .Err(_) => Vec.new<(str, std.json.Value)>()
+    }
+}
+
+priv fn prj_val_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let r = try j_as_arr(v)
+    match move r {
+        .Ok(items) => items,
+        .Err(_) => Vec.new<std.json.Value>()
+    }
+}
+
+priv fn prj_strs_json(xs: Vec<str>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(j_str(xs[i].clone()))
+        i += 1u64
+    }
+    j_arr(move items)
+}
+
+priv fn prj_cmp_u32(a: u32, b: u32) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn prj_add_i32(a: i32, b: i32, message: str) -> i32 fails { Error } {
+    let v: i64 = a.to_i64() + b.to_i64()
+    if v < -2147483648i64 || v > 2147483647i64 {
+        fail err(message)
+    }
+    v.to_i32()
+}
+
+priv fn prj_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn prj_has_str(xs: Vec<str>, s: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn prj_sort_unique(xs: Vec<str>) -> Vec<str> {
+    let sorted = xs.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let out = Vec.with_capacity<str>(sorted.len())
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if i == 0u64 || sorted[i] != sorted[i - 1u64] {
+            out.push(sorted[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+// serde_json::Value maps are sorted (BTreeMap); this matches to_vec_pretty.
+priv fn prj_sort_json(v: std.json.Value) -> std.json.Value {
+    if v.is_object() {
+        let pairs = prj_val_pairs(v.clone())
+        let sorted = Vec.with_capacity<(str, std.json.Value)>(pairs.len())
+        let i: u64 = 0u64
+        while i < pairs.len() {
+            let k = pairs[i].0.clone()
+            let child = prj_sort_json(pairs[i].1.clone())
+            sorted.push((k, child))
+            i += 1u64
+        }
+        sorted.sort_by { a, b => std.text.cmp(a.0.clone(), b.0.clone()) }
+        return j_obj(move sorted)
+    }
+    if v.is_array() {
+        let items = prj_val_items(v.clone())
+        let out = Vec.with_capacity<std.json.Value>(items.len())
+        let i: u64 = 0u64
+        while i < items.len() {
+            out.push(prj_sort_json(items[i].clone()))
+            i += 1u64
+        }
+        return j_arr(move out)
+    }
+    v.clone()
+}
+
+// ---- Summary / Revision / Delta / SnapshotDiff JSON ----
+
+pub fn Revision.to_json(r: Revision) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("revision", j_u64(r.revision)))
+    pairs.push(("root", j_str(r.root.clone())))
+    pairs.push(("op_id", j_str(r.op_id.clone())))
+    j_obj(move pairs)
+}
+
+pub fn Revision.from_json(v: std.json.Value) -> Revision fails { Error } {
+    let revision = j_req_u64(v, "revision")?
+    let root = j_req_str(v, "root")?
+    let op_id = j_req_str(v, "op_id")?
+    Revision { revision: revision, root: root, op_id: op_id }
+}
+
+pub fn Summary.to_json(s: Summary) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("schema", j_str(s.schema.clone())))
+    pairs.push(("revision", j_u64(s.revision)))
+    pairs.push(("root", j_str(s.root.clone())))
+    pairs.push(("catalog", Catalog.to_json(s.catalog)))
+    match s.undo {
+        .Some(u) => pairs.push(("undo", j_u64(u))),
+        .None => pairs.push(("undo", j_null()))
+    }
+    match s.redo {
+        .Some(r) => pairs.push(("redo", j_u64(r))),
+        .None => pairs.push(("redo", j_null()))
+    }
+    let keys = Vec.new<str>()
+    let kv = s.snapshots.keys_view()
+    let ki: u64 = 0u64
+    while ki < kv.len() {
+        keys.push(kv[ki].clone())
+        ki += 1u64
+    }
+    keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let snap_pairs = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        let val: u64 = s.snapshots.lookup_str(k.clone()) ?? 0u64
+        snap_pairs.push((k, j_u64(val)))
+        i += 1u64
+    }
+    pairs.push(("snapshots", j_obj(move snap_pairs)))
+    j_obj(move pairs)
+}
+
+pub fn Summary.from_json(v: std.json.Value) -> Summary fails { Error } {
+    j_deny_unknown(
+        v,
+        ["schema", "revision", "root", "catalog", "undo", "redo", "snapshots"],
+        "summary"
+    )?
+    let schema = j_req_str(v, "schema")?
+    let revision = j_req_u64(v, "revision")?
+    let root = j_req_str(v, "root")?
+    let catalog = Catalog.from_json(j_req(v, "catalog")?)?
+    let undo = j_opt_u64(v, "undo")?
+    let redo = j_opt_u64(v, "redo")?
+    let snap_v = j_req(v, "snapshots")?
+    let pairs = j_as_obj(snap_v)?
+    let snapshots = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let k = pairs[i].0.clone()
+        let val = j_as_u64(pairs[i].1.clone())?
+        snapshots.insert(k, val)
+        i += 1u64
+    }
+    Summary {
+        schema: schema,
+        revision: revision,
+        root: root,
+        catalog: catalog,
+        undo: undo,
+        redo: redo,
+        snapshots: snapshots
+    }
+}
+
+pub fn Delta.to_json(d: Delta) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("revision", j_u64(d.committed.revision)))
+    pairs.push(("root", j_str(d.committed.root.clone())))
+    pairs.push(("op_id", j_str(d.committed.op_id.clone())))
+    match d.previous.clone() {
+        .Some(p) => pairs.push(("previous", j_str(p))),
+        .None => pairs.push(("previous", j_null()))
+    }
+    pairs.push(("action", j_str(d.action.clone())))
+    match d.target {
+        .Some(t) => pairs.push(("target", j_u64(t))),
+        .None => pairs.push(("target", j_null()))
+    }
+    let op_items = Vec.with_capacity<std.json.Value>(d.ops.len())
+    let i: u64 = 0u64
+    while i < d.ops.len() {
+        op_items.push(Op.to_json(d.ops[i].clone()))
+        i += 1u64
+    }
+    pairs.push(("ops", j_arr(move op_items)))
+    j_obj(move pairs)
+}
+
+pub fn Delta.from_json(v: std.json.Value) -> Delta fails { Error } {
+    let revision = j_req_u64(v, "revision")?
+    let root = j_req_str(v, "root")?
+    let op_id = j_req_str(v, "op_id")?
+    let previous = j_opt_str(v, "previous")?
+    let action = j_req_str(v, "action")?
+    let target = j_opt_u64(v, "target")?
+    let op_items = j_as_arr(j_req(v, "ops")?)?
+    let ops = Vec.with_capacity<Op>(op_items.len())
+    let i: u64 = 0u64
+    while i < op_items.len() {
+        ops.push(Op.from_json(op_items[i].clone())?)
+        i += 1u64
+    }
+    Delta {
+        committed: Revision { revision: revision, root: root, op_id: op_id },
+        previous: previous,
+        action: action,
+        target: target,
+        ops: ops
+    }
+}
+
+pub fn SnapshotDiff.to_json(d: SnapshotDiff) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("from", j_u64(d.from)))
+    pairs.push(("to", j_u64(d.to)))
+    let active = Vec.with_capacity<std.json.Value>(2u64)
+    active.push(j_str(d.active[0].clone()))
+    active.push(j_str(d.active[1].clone()))
+    pairs.push(("active", j_arr(move active)))
+    pairs.push(("scenes", prj_strs_json(d.scenes)))
+    pairs.push(("media", prj_strs_json(d.media)))
+    pairs.push(("shots", prj_strs_json(d.shots)))
+    pairs.push(("timelines", prj_strs_json(d.timelines)))
+    j_obj(move pairs)
+}
+
+pub fn SnapshotDiff.from_json(v: std.json.Value) -> SnapshotDiff fails { Error } {
+    let from = j_req_u64(v, "from")?
+    let to = j_req_u64(v, "to")?
+    let act_items = j_as_arr(j_req(v, "active")?)?
+    if act_items.len() != 2u64 {
+        fail err("active must hold two timeline names")
+    }
+    let a0 = j_as_str(act_items[0].clone())?
+    let a1 = j_as_str(act_items[1].clone())?
+    let scenes = j_as_str_arr(j_req(v, "scenes")?)?
+    let media = j_as_str_arr(j_req(v, "media")?)?
+    let shots = j_as_str_arr(j_req(v, "shots")?)?
+    let timelines = j_as_str_arr(j_req(v, "timelines")?)?
+    SnapshotDiff {
+        from: from,
+        to: to,
+        active: [a0, a1],
+        scenes: scenes,
+        media: media,
+        shots: shots,
+        timelines: timelines
+    }
+}
+
+// ---- Op JSON ----
+
+pub fn Op.to_json(op: Op) -> std.json.Value {
+    match op {
+        .Scene { id, path, scene, camera, available, settings, dependencies } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+            pairs.push(("op", j_str("scene.set")))
+            pairs.push(("id", j_str(id.clone())))
+            pairs.push(("path", j_str(path.clone())))
+            pairs.push(("scene", j_str(scene.clone())))
+            pairs.push(("camera", j_str(camera.clone())))
+            pairs.push(("available", j_i32_pair(available)))
+            pairs.push(("settings", RenderSettings.to_json(settings.clone())))
+            pairs.push(("dependencies", prj_strs_json(dependencies.clone())))
+            j_obj(move pairs)
+        },
+        .Media { id, kind, path } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("op", j_str("media.set")))
+            pairs.push(("id", j_str(id.clone())))
+            pairs.push(("kind", MediaKind.to_json(kind)))
+            pairs.push(("path", j_str(path.clone())))
+            j_obj(move pairs)
+        },
+        .TimelineAdd { id, copy_from } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", j_str("timeline.add")))
+            pairs.push(("id", j_str(id.clone())))
+            match copy_from {
+                .Some(v) => pairs.push(("copy_from", j_str(v))),
+                .None => pairs.push(("copy_from", j_null()))
+            }
+            j_obj(move pairs)
+        },
+        .Select { id } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("timeline.select")))
+            pairs.push(("id", j_str(id.clone())))
+            j_obj(move pairs)
+        },
+        .RemoveTimeline { id } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("timeline.remove")))
+            pairs.push(("id", j_str(id.clone())))
+            j_obj(move pairs)
+        },
+        .Add { shot, take, media } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("op", j_str("take.add")))
+            pairs.push(("shot", j_str(shot.clone())))
+            pairs.push(("take", j_str(take.clone())))
+            pairs.push(("media", Take.to_json(media.clone())))
+            j_obj(move pairs)
+        },
+        .Pick { shot, take } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", j_str("take.pick")))
+            pairs.push(("shot", j_str(shot.clone())))
+            pairs.push(("take", j_str(take.clone())))
+            j_obj(move pairs)
+        },
+        .Clip { clip } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("clip.set")))
+            pairs.push(("clip", Clip.to_json(clip.clone())))
+            j_obj(move pairs)
+        },
+        .Overlay(layer) => {
+            let ov = Overlay.to_json(layer.clone())
+            let opairs = prj_val_pairs(ov)
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(opairs.len() + 1u64)
+            pairs.push(("op", j_str("overlay.set")))
+            let i: u64 = 0u64
+            while i < opairs.len() {
+                pairs.push((opairs[i].0.clone(), opairs[i].1.clone()))
+                i += 1u64
+            }
+            j_obj(move pairs)
+        },
+        .RemoveOverlay { id } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("overlay.remove")))
+            pairs.push(("id", j_str(id.clone())))
+            j_obj(move pairs)
+        },
+        .Remove { clip } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("clip.remove")))
+            pairs.push(("clip", j_str(clip.clone())))
+            j_obj(move pairs)
+        },
+        .Slip { clip, delta } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", j_str("slip")))
+            pairs.push(("clip", j_str(clip.clone())))
+            pairs.push(("delta", j_i32(delta)))
+            j_obj(move pairs)
+        },
+        .Roll { right, delta } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", j_str("roll")))
+            pairs.push(("right", j_str(right.clone())))
+            pairs.push(("delta", j_i32(delta)))
+            j_obj(move pairs)
+        },
+        .BeatCut { right, beat } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", j_str("beatcut")))
+            pairs.push(("right", j_str(right.clone())))
+            pairs.push(("beat", j_str(beat.clone())))
+            j_obj(move pairs)
+        },
+        .Beats { beats } => {
+            let items = Vec.with_capacity<std.json.Value>(beats.len())
+            let i: u64 = 0u64
+            while i < beats.len() {
+                items.push(ba_edit.time.Beat.to_json(beats[i].clone()))
+                i += 1u64
+            }
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("beat.set")))
+            pairs.push(("beats", j_arr(move items)))
+            j_obj(move pairs)
+        },
+        .Grid { start, bpm, beats_per_bar, count } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+            pairs.push(("op", j_str("beat_grid")))
+            pairs.push(("start", j_i64(start)))
+            pairs.push(("bpm", j_u32_pair(bpm)))
+            pairs.push(("beats_per_bar", j_u32(beats_per_bar)))
+            pairs.push(("count", j_u32(count)))
+            j_obj(move pairs)
+        },
+        .Chapters { chapters } => {
+            let items = Vec.with_capacity<std.json.Value>(chapters.len())
+            let i: u64 = 0u64
+            while i < chapters.len() {
+                items.push(Chapter.to_json(chapters[i].clone()))
+                i += 1u64
+            }
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("chapter.set")))
+            pairs.push(("chapters", j_arr(move items)))
+            j_obj(move pairs)
+        },
+        .Stem { stem } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("stem.set")))
+            pairs.push(("stem", ba_edit.mix.Stem.to_json(stem.clone())))
+            j_obj(move pairs)
+        },
+        .RemoveStem { stem } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("stem.remove")))
+            pairs.push(("stem", j_str(stem.clone())))
+            j_obj(move pairs)
+        },
+        .Gain { stem, gain_ratio } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", j_str("audio.set")))
+            pairs.push(("stem", j_str(stem.clone())))
+            pairs.push(("gain_ratio", j_u32_pair(gain_ratio)))
+            j_obj(move pairs)
+        },
+        .Grade { grade } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("grade.set")))
+            pairs.push(("grade", Grade.to_json(grade)))
+            j_obj(move pairs)
+        },
+        .Mastering { mastering } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("mastering.set")))
+            pairs.push(("mastering", Mastering.to_json(mastering.clone())))
+            j_obj(move pairs)
+        },
+        .Retake { shot, flagged } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", j_str("retake")))
+            pairs.push(("shot", j_str(shot.clone())))
+            pairs.push(("flagged", j_bool(flagged)))
+            j_obj(move pairs)
+        },
+        .Note { id, record_frame, text } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("op", j_str("note.add")))
+            pairs.push(("id", j_str(id.clone())))
+            pairs.push(("record_frame", j_u32(record_frame)))
+            pairs.push(("text", j_str(text.clone())))
+            j_obj(move pairs)
+        },
+        .Profiles { profiles } => {
+            let items = Vec.with_capacity<std.json.Value>(profiles.len())
+            let i: u64 = 0u64
+            while i < profiles.len() {
+                items.push(Profile.to_json(profiles[i]))
+                i += 1u64
+            }
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("op", j_str("profiles.set")))
+            pairs.push(("profiles", j_arr(move items)))
+            j_obj(move pairs)
+        },
+        .Path(p) => PathOp.to_json(p.clone())
+    }
+}
+
+priv fn prj_parse_beat_list(v: std.json.Value) -> Vec<ba_edit.time.Beat> fails { Error } {
+    let items = j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.time.Beat>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(ba_edit.time.Beat.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn prj_parse_chapters(v: std.json.Value) -> Vec<Chapter> fails { Error } {
+    let items = j_as_arr(v)?
+    let out = Vec.with_capacity<Chapter>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(Chapter.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn prj_parse_profiles(v: std.json.Value) -> Vec<Profile> fails { Error } {
+    let items = j_as_arr(v)?
+    let out = Vec.with_capacity<Profile>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(Profile.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn Op.from_json(v: std.json.Value) -> Op fails { Error } {
+    let tag = j_req_str(v, "op")?
+    if tag == "scene.set" {
+        j_deny_unknown(
+            v,
+            ["op", "id", "path", "scene", "camera", "available", "settings", "dependencies"],
+            "scene.set"
+        )?
+        let id = j_req_str(v, "id")?
+        let path = j_req_str(v, "path")?
+        let scene = j_req_str(v, "scene")?
+        let camera = j_req_str(v, "camera")?
+        let available = j_as_i32_pair(j_req(v, "available")?)?
+        let settings = if j_get(v, "settings") is .Some(s) {
+            RenderSettings.from_json(s)?
+        } else {
+            RenderSettings.default()
+        }
+        let dependencies = if j_get(v, "dependencies") is .Some(d) {
+            j_as_str_arr(d)?
+        } else {
+            Vec.new<str>()
+        }
+        return Op.Scene {
+            id: id,
+            path: path,
+            scene: scene,
+            camera: camera,
+            available: available,
+            settings: settings,
+            dependencies: dependencies
+        }
+    }
+    if tag == "media.set" {
+        let looks_media = j_has(v, "kind") || j_has(v, "id")
+        if !looks_media {
+            return Op.Path(PathOp.from_json(v)?)
+        }
+        j_deny_unknown(v, ["op", "id", "kind", "path"], "media.set")?
+        let id = j_req_str(v, "id")?
+        let kind = MediaKind.from_json(j_req(v, "kind")?)?
+        let path = j_req_str(v, "path")?
+        return Op.Media { id: id, kind: kind, path: path }
+    }
+    if tag == "timeline.add" {
+        j_deny_unknown(v, ["op", "id", "copy_from"], "timeline.add")?
+        let id = j_req_str(v, "id")?
+        let copy_from = j_opt_str(v, "copy_from")?
+        return Op.TimelineAdd { id: id, copy_from: copy_from }
+    }
+    if tag == "timeline.select" {
+        j_deny_unknown(v, ["op", "id"], "timeline.select")?
+        return Op.Select { id: j_req_str(v, "id")? }
+    }
+    if tag == "timeline.remove" {
+        j_deny_unknown(v, ["op", "id"], "timeline.remove")?
+        return Op.RemoveTimeline { id: j_req_str(v, "id")? }
+    }
+    if tag == "take.add" {
+        if !j_has(v, "media") {
+            return Op.Path(PathOp.from_json(v)?)
+        }
+        j_deny_unknown(v, ["op", "shot", "take", "media"], "take.add")?
+        let shot = j_req_str(v, "shot")?
+        let take = j_req_str(v, "take")?
+        let media = Take.from_json(j_req(v, "media")?)?
+        return Op.Add { shot: shot, take: take, media: media }
+    }
+    if tag == "take.pick" {
+        if j_has(v, "path") {
+            return Op.Path(PathOp.from_json(v)?)
+        }
+        j_deny_unknown(v, ["op", "shot", "take"], "take.pick")?
+        let shot = j_req_str(v, "shot")?
+        let take = j_req_str(v, "take")?
+        return Op.Pick { shot: shot, take: take }
+    }
+    if tag == "clip.set" {
+        j_deny_unknown(v, ["op", "clip"], "clip.set")?
+        let clip = Clip.from_json(j_req(v, "clip")?)?
+        return Op.Clip { clip: clip }
+    }
+    if tag == "overlay.set" {
+        let rest = v.clone()
+        let _ = j_remove(mut rest, "op")
+        return Op.Overlay(Overlay.from_json(rest)?)
+    }
+    if tag == "overlay.remove" {
+        j_deny_unknown(v, ["op", "id"], "overlay.remove")?
+        return Op.RemoveOverlay { id: j_req_str(v, "id")? }
+    }
+    if tag == "clip.remove" {
+        j_deny_unknown(v, ["op", "clip"], "clip.remove")?
+        return Op.Remove { clip: j_req_str(v, "clip")? }
+    }
+    if tag == "slip" {
+        j_deny_unknown(v, ["op", "clip", "delta"], "slip")?
+        let clip = j_req_str(v, "clip")?
+        let delta = j_req_i32(v, "delta")?
+        return Op.Slip { clip: clip, delta: delta }
+    }
+    if tag == "roll" {
+        j_deny_unknown(v, ["op", "right", "delta"], "roll")?
+        let right = j_req_str(v, "right")?
+        let delta = j_req_i32(v, "delta")?
+        return Op.Roll { right: right, delta: delta }
+    }
+    if tag == "beatcut" {
+        j_deny_unknown(v, ["op", "right", "beat"], "beatcut")?
+        let right = j_req_str(v, "right")?
+        let beat = j_req_str(v, "beat")?
+        return Op.BeatCut { right: right, beat: beat }
+    }
+    if tag == "beat.set" {
+        j_deny_unknown(v, ["op", "beats"], "beat.set")?
+        let beats = prj_parse_beat_list(j_req(v, "beats")?)?
+        return Op.Beats { beats: beats }
+    }
+    if tag == "beat_grid" {
+        j_deny_unknown(v, ["op", "start", "bpm", "beats_per_bar", "count"], "beat_grid")?
+        let start = j_req_i64(v, "start")?
+        let bpm = j_as_u32_pair(j_req(v, "bpm")?)?
+        let beats_per_bar = j_req_u32(v, "beats_per_bar")?
+        let count = j_req_u32(v, "count")?
+        return Op.Grid {
+            start: start,
+            bpm: bpm,
+            beats_per_bar: beats_per_bar,
+            count: count
+        }
+    }
+    if tag == "chapter.set" {
+        j_deny_unknown(v, ["op", "chapters"], "chapter.set")?
+        let chapters = prj_parse_chapters(j_req(v, "chapters")?)?
+        return Op.Chapters { chapters: chapters }
+    }
+    if tag == "stem.set" {
+        j_deny_unknown(v, ["op", "stem"], "stem.set")?
+        let stem = ba_edit.mix.Stem.from_json(j_req(v, "stem")?)?
+        return Op.Stem { stem: stem }
+    }
+    if tag == "stem.remove" {
+        j_deny_unknown(v, ["op", "stem"], "stem.remove")?
+        return Op.RemoveStem { stem: j_req_str(v, "stem")? }
+    }
+    if tag == "audio.set" {
+        j_deny_unknown(v, ["op", "stem", "gain_ratio"], "audio.set")?
+        let stem = j_req_str(v, "stem")?
+        let gain_ratio = j_as_u32_pair(j_req(v, "gain_ratio")?)?
+        return Op.Gain { stem: stem, gain_ratio: gain_ratio }
+    }
+    if tag == "grade.set" {
+        j_deny_unknown(v, ["op", "grade"], "grade.set")?
+        let grade = Grade.from_json(j_req(v, "grade")?)?
+        return Op.Grade { grade: grade }
+    }
+    if tag == "mastering.set" {
+        j_deny_unknown(v, ["op", "mastering"], "mastering.set")?
+        let mastering = Mastering.from_json(j_req(v, "mastering")?)?
+        return Op.Mastering { mastering: mastering }
+    }
+    if tag == "retake" {
+        j_deny_unknown(v, ["op", "shot", "flagged"], "retake")?
+        let shot = j_req_str(v, "shot")?
+        let flagged = j_req_bool(v, "flagged")?
+        return Op.Retake { shot: shot, flagged: flagged }
+    }
+    if tag == "note.add" {
+        j_deny_unknown(v, ["op", "id", "record_frame", "text"], "note.add")?
+        let id = j_req_str(v, "id")?
+        let record_frame = j_req_u32(v, "record_frame")?
+        let text = j_req_str(v, "text")?
+        return Op.Note { id: id, record_frame: record_frame, text: text }
+    }
+    if tag == "profiles.set" {
+        j_deny_unknown(v, ["op", "profiles"], "profiles.set")?
+        let profiles = prj_parse_profiles(j_req(v, "profiles")?)?
+        return Op.Profiles { profiles: profiles }
+    }
+    fail err("unknown edit operation ${tag}")
+}
+
+// ---- Timeline change application ----
+
+priv fn prj_position(t: Timeline, id: str) -> u64 fails { Error } {
+    let i: u64 = 0u64
+    while i < t.clips.len() {
+        if t.clips[i].id == id {
+            return i
+        }
+        i += 1u64
+    }
+    fail err("unknown clip ${id}")
+}
+
+priv fn prj_roll(mut t: Timeline, i: u64, delta: i32) fails { Error } {
+    if !(i > 0u64 && t.clips[i].ramp.is_empty() && t.clips[i - 1u64].ramp.is_empty()) {
+        fail err("roll needs two adjacent unretimed clips")
+    }
+    let cut64: i64 = t.clips[i].at[0].to_i64() + delta.to_i64()
+    if cut64 < 0i64 || cut64 > 4294967295i64 {
+        fail err("roll overflow")
+    }
+    let cut: u32 = cut64.to_u32()
+    let prev_at = t.clips[i - 1u64].at
+    t.clips[i - 1u64].at = [prev_at[0], cut]
+    let cur_at = t.clips[i].at
+    t.clips[i].at = [cut, cur_at[1]]
+    let old_in = t.clips[i].source_in
+    t.clips[i].source_in = prj_add_i32(old_in, delta, "roll overflow")?
+}
+
+pub fn change(mut t: Timeline, op: Op) -> () fails { Error } {
+    let owned = op.clone()
+    match move owned {
+        .Overlay(layer) => {
+            let kept = Vec.with_capacity<Overlay>(t.overlays.len() + 1u64)
+            let i: u64 = 0u64
+            while i < t.overlays.len() {
+                if t.overlays[i].id != layer.id {
+                    kept.push(t.overlays[i].clone())
+                }
+                i += 1u64
+            }
+            kept.push(layer)
+            t.overlays = kept
+        },
+        .RemoveOverlay { id } => {
+            let found: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < t.overlays.len() {
+                if t.overlays[i].id == id {
+                    found = .Some(i)
+                }
+                i += 1u64
+            }
+            let idx: u64 = match found {
+                .Some(v) => v,
+                .None => fail err("unknown overlay")
+            }
+            let kept = Vec.with_capacity<Overlay>(t.overlays.len() - 1u64)
+            let j: u64 = 0u64
+            while j < t.overlays.len() {
+                if j != idx {
+                    kept.push(t.overlays[j].clone())
+                }
+                j += 1u64
+            }
+            t.overlays = kept
+        },
+        .Grade { grade } => {
+            t.grade = grade
+        },
+        .Mastering { mastering } => {
+            t.mastering = mastering
+        },
+        .Grid { start, bpm, beats_per_bar, count } => {
+            t.beats = ba_edit.time.beat_grid(start, bpm, beats_per_bar, count)?
+        },
+        .Clip { clip } => {
+            let kept = Vec.with_capacity<Clip>(t.clips.len() + 1u64)
+            let i: u64 = 0u64
+            while i < t.clips.len() {
+                if t.clips[i].id != clip.id {
+                    kept.push(t.clips[i].clone())
+                }
+                i += 1u64
+            }
+            kept.push(clip)
+            kept.sort_by { a, b => prj_cmp_u32(a.at[0], b.at[0]) }
+            t.clips = kept
+        },
+        .Remove { clip } => {
+            let idx = prj_position(t, clip)?
+            let kept = Vec.with_capacity<Clip>(t.clips.len() - 1u64)
+            let i: u64 = 0u64
+            while i < t.clips.len() {
+                if i != idx {
+                    kept.push(t.clips[i].clone())
+                }
+                i += 1u64
+            }
+            t.clips = kept
+        },
+        .Slip { clip, delta } => {
+            let idx = prj_position(t, clip)?
+            let old_in = t.clips[idx].source_in
+            t.clips[idx].source_in = prj_add_i32(old_in, delta, "slip overflow")?
+            let ki: u64 = 0u64
+            while ki < t.clips[idx].ramp.len() {
+                let knot = t.clips[idx].ramp[ki]
+                let next_y = prj_add_i32(knot[1], delta, "slip overflow")?
+                t.clips[idx].ramp[ki] = [knot[0], next_y]
+                ki += 1u64
+            }
+        },
+        .Roll { right, delta } => {
+            let idx = prj_position(t, right)?
+            prj_roll(mut t, idx, delta)?
+        },
+        .BeatCut { right, beat } => {
+            let idx = prj_position(t, right)?
+            let found: Option<u64> = .None
+            let bi: u64 = 0u64
+            while bi < t.beats.len() {
+                if t.beats[bi].id == beat {
+                    found = .Some(bi)
+                }
+                bi += 1u64
+            }
+            let bidx: u64 = match found {
+                .Some(v) => v,
+                .None => fail err("unknown beat")
+            }
+            let sample = t.beats[bidx].sample
+            let frame = ba_edit.time.Rate.nearest_frame(t.rate, sample)?
+            let delta64 = ba_edit.checked_sub_i64(frame, t.clips[idx].at[0].to_i64()) catch {
+                _ => fail err("beat out of range")
+            }
+            if delta64 < -2147483648i64 || delta64 > 2147483647i64 {
+                fail err("beat out of range")
+            }
+            prj_roll(mut t, idx, delta64.to_i32())?
+            t.clips[idx].beat = .Some(beat)
+        },
+        .Beats { beats } => {
+            t.beats = beats
+        },
+        .Chapters { chapters } => {
+            t.chapters = chapters
+        },
+        .Stem { stem } => {
+            let kept = Vec.with_capacity<ba_edit.mix.Stem>(t.stems.len() + 1u64)
+            let i: u64 = 0u64
+            while i < t.stems.len() {
+                if t.stems[i].id != stem.id {
+                    kept.push(t.stems[i].clone())
+                }
+                i += 1u64
+            }
+            kept.push(stem)
+            kept.sort_by { a, b => std.text.cmp(a.id, b.id) }
+            t.stems = kept
+        },
+        .RemoveStem { stem } => {
+            let found: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < t.stems.len() {
+                if t.stems[i].id == stem {
+                    found = .Some(i)
+                }
+                i += 1u64
+            }
+            let idx: u64 = match found {
+                .Some(v) => v,
+                .None => fail err("unknown stem")
+            }
+            let kept = Vec.with_capacity<ba_edit.mix.Stem>(t.stems.len() - 1u64)
+            let j: u64 = 0u64
+            while j < t.stems.len() {
+                if j != idx {
+                    kept.push(t.stems[j].clone())
+                }
+                j += 1u64
+            }
+            t.stems = kept
+        },
+        .Gain { stem, gain_ratio } => {
+            let found: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < t.stems.len() {
+                if t.stems[i].id == stem {
+                    found = .Some(i)
+                }
+                i += 1u64
+            }
+            let idx: u64 = match found {
+                .Some(v) => v,
+                .None => fail err("unknown stem")
+            }
+            t.stems[idx].gain_ratio = gain_ratio
+        },
+        .Profiles { profiles } => {
+            t.profiles = profiles
+        },
+        _ => fail err("not a timeline operation")
+    }
+}
+
+// ---- Record / Action JSON ----
+
+priv fn prj_action_to_json(action: PrjAction) -> std.json.Value {
+    let owned = action.clone()
+    match move owned {
+        .Apply(ops) => {
+            let items = Vec.with_capacity<std.json.Value>(ops.len())
+            let i: u64 = 0u64
+            while i < ops.len() {
+                items.push(Op.to_json(ops[i].clone()))
+                i += 1u64
+            }
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+            pairs.push(("Apply", j_arr(move items)))
+            j_obj(move pairs)
+        },
+        .Conform(catalog) => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+            pairs.push(("Conform", Catalog.to_json(catalog)))
+            j_obj(move pairs)
+        },
+        .Undo => j_str("Undo"),
+        .Redo => j_str("Redo"),
+        .Save(label) => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+            pairs.push(("Save", j_str(label.clone())))
+            j_obj(move pairs)
+        },
+        .Restore(label) => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+            pairs.push(("Restore", j_str(label.clone())))
+            j_obj(move pairs)
+        }
+    }
+}
+
+priv fn prj_record_to_json(r: PrjRecord) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    match r.before.clone() {
+        .Some(b) => pairs.push(("before", j_str(b))),
+        .None => pairs.push(("before", j_null()))
+    }
+    pairs.push(("request", j_str(r.request.clone())))
+    pairs.push(("head", Summary.to_json(r.head)))
+    pairs.push(("delta", Delta.to_json(r.delta)))
+    j_obj(move pairs)
+}
+
+priv fn prj_record_from_json(v: std.json.Value) -> PrjRecord fails { Error } {
+    let before = j_opt_str(v, "before")?
+    let request = j_req_str(v, "request")?
+    let head = Summary.from_json(j_req(v, "head")?)?
+    let delta = Delta.from_json(j_req(v, "delta")?)?
+    PrjRecord { before: before, request: request, head: head, delta: delta }
+}
+
+// ---- Project accessors / paths ----
+
+priv fn prj_is_dir(path: str) -> bool needs { EditOs } {
+    let r = try os_stat(path)
+    match move r {
+        .Ok(fid) => fid.is_dir,
+        .Err(_) => false
+    }
+}
+
+priv fn prj_opt_val_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    match move (x, y) {
+        (.Some(l), .Some(r)) => l == r,
+        (.None, .None) => true,
+        _ => false
+    }
+}
+
+priv fn prj_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+}
+
+priv fn prj_remove_file(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch { e => fail io_err(e) }
+}
+
+priv fn prj_document(p: Project) -> str {
+    path_join(p.root.clone(), "project.json")
+}
+
+priv fn prj_pending(p: Project) -> str {
+    path_join(p.root.clone(), "history/prepared.json")
+}
+
+priv fn prj_revision_file(p: Project, r: u64) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    let rel = "history/revisions/${r}.json"
+    Project.local(p, path_join(p.root.clone(), rel))?
+}
+
+priv fn prj_replay_path(p: Project, id: str) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    let id_bytes = std.bytes.of_str(id)
+    let hash = blake3_hex(id_bytes.view_of())
+    let base = path_join(p.root.clone(), "history/operations")
+    Project.local(p, path_join(base, hash))?
+}
+
+priv fn prj_load_value(p: Project, path: str, limit: u64) -> std.json.Value needs { std.sys.Fs, EditOs } fails { Error } {
+    let data = Project.read_local(p, path, limit)?
+    j_parse_bytes(data.view_of())?
+}
+
+pub fn Project.open(dir: str) -> Project needs { std.sys.Fs, EditOs, std.sys.Env } fails { Error } {
+    let path = dir.clone()
+    let root: str = if path_file_name(path.clone()) is .Some(name) && name == "project.json" && !prj_is_dir(path.clone()) {
+        let parent_opt = path_parent(path)
+        let parent: str = match parent_opt {
+            .Some(par) => {
+                if par.is_empty() {
+                    "."
+                } else {
+                    par
+                }
+            },
+            .None => "."
+        }
+        os_canonicalize(parent)?
+    } else {
+        os_canonicalize(path)?
+    }
+    let rid = os_stat(root.clone())?
+    if !rid.is_dir {
+        fail err("expected project directory")
+    }
+    let state = path_join(root.clone(), ".baku-edit")
+    let env_store = ba_edit.frames.Store.from_env()
+    let store: ba_edit.frames.Store = match move env_store {
+        .Some(s) => s,
+        .None => ba_edit.frames.Store.new(path_join(state.clone(), "source"))
+    }
+    let opened = os_dir_open(root.clone())?
+    let p = Project {
+        root: root,
+        media_root: .None,
+        state: state,
+        store: store,
+        read_limit: std.u64.MAX,
+        meter_budget: .None,
+        gpu: true,
+        root_dir: opened.0,
+        media_root_dir: 0u64,
+        meter_budget_id: 0u64
+    }
+    prj_check_layout(p)?
+    p
+}
+
+pub fn Project.for_remote(p: Project) -> Project needs { std.sys.Fs, EditOs } fails { Error } {
+    let source = Project.local(p, path_join(p.state.clone(), "source"))?
+    let store = ba_edit.frames.Store.new(source)
+    Project {
+        root: p.root.clone(),
+        media_root: p.media_root.clone(),
+        state: p.state.clone(),
+        store: store,
+        read_limit: std.u64.MAX,
+        meter_budget: p.meter_budget,
+        gpu: p.gpu,
+        root_dir: p.root_dir,
+        media_root_dir: p.media_root_dir,
+        meter_budget_id: p.meter_budget_id
+    }
+}
+
+pub fn Project.with_gpu(p: Project, enabled: bool) -> Project {
+    Project {
+        root: p.root.clone(),
+        media_root: p.media_root.clone(),
+        state: p.state.clone(),
+        store: p.store.clone(),
+        read_limit: p.read_limit,
+        meter_budget: p.meter_budget,
+        gpu: enabled,
+        root_dir: p.root_dir,
+        media_root_dir: p.media_root_dir,
+        meter_budget_id: p.meter_budget_id
+    }
+}
+
+pub fn Project.metering(p: Project) -> Project needs { EditOs } {
+    let id_result: Result<u64, Error> = try os_budget_new(std.u64.MAX)
+    let budget_id: u64 = match id_result {
+        .Ok(v) => v,
+        .Err(ba_edit.Error { .. }) => 0u64
+    }
+    Project {
+        root: p.root.clone(),
+        media_root: p.media_root.clone(),
+        state: p.state.clone(),
+        store: p.store.clone(),
+        read_limit: std.u64.MAX,
+        meter_budget: .Some(std.u64.MAX),
+        gpu: p.gpu,
+        root_dir: p.root_dir,
+        media_root_dir: p.media_root_dir,
+        meter_budget_id: budget_id
+    }
+}
+
+pub fn Project.with_store(p: Project, store: ba_edit.frames.Store) -> Project {
+    Project {
+        root: p.root.clone(),
+        media_root: p.media_root.clone(),
+        state: p.state.clone(),
+        store: store.clone(),
+        read_limit: p.read_limit,
+        meter_budget: p.meter_budget,
+        gpu: p.gpu,
+        root_dir: p.root_dir,
+        media_root_dir: p.media_root_dir,
+        meter_budget_id: p.meter_budget_id
+    }
+}
+
+pub fn Project.with_state(p: Project, state: str) -> Project {
+    Project {
+        root: p.root.clone(),
+        media_root: p.media_root.clone(),
+        state: state.clone(),
+        store: p.store.clone(),
+        read_limit: p.read_limit,
+        meter_budget: p.meter_budget,
+        gpu: p.gpu,
+        root_dir: p.root_dir,
+        media_root_dir: p.media_root_dir,
+        meter_budget_id: p.meter_budget_id
+    }
+}
+
+pub fn Project.with_meter_budget(p: Project, budget: Option<u64>) -> Project needs { EditOs } fails { Error } {
+    let budget_id: u64 = match budget {
+        .Some(n) => os_budget_new(n)?,
+        .None => 0u64
+    }
+    Project {
+        root: p.root.clone(),
+        media_root: p.media_root.clone(),
+        state: p.state.clone(),
+        store: p.store.clone(),
+        read_limit: p.read_limit,
+        meter_budget: budget,
+        gpu: p.gpu,
+        root_dir: p.root_dir,
+        media_root_dir: p.media_root_dir,
+        meter_budget_id: budget_id
+    }
+}
+
+pub fn Project.is_metered(p: Project) -> bool {
+    p.meter_budget.is_some()
+}
+
+pub fn Project.charge_meter(p: Project, frames: u64) needs { EditOs } fails { Error } {
+    if p.meter_budget.is_none() {
+        return
+    }
+    if p.meter_budget_id == 0u64 {
+        fail err("meter decode budget exceeded")
+    }
+    if !os_budget_charge(p.meter_budget_id, frames) {
+        fail err("meter decode budget exceeded")
+    }
+}
+
+pub fn Project.meter_remaining(p: Project) -> Option<u64> needs { EditOs } {
+    if p.meter_budget.is_none() {
+        return .None
+    }
+    if p.meter_budget_id == 0u64 {
+        return .Some(0u64)
+    }
+    .Some(os_budget_remaining(p.meter_budget_id))
+}
+
+pub fn Project.with_media_root(p: Project, dir: str) -> Project needs { std.sys.Fs, EditOs } fails { Error } {
+    let canon = os_canonicalize(dir)?
+    let mid = os_stat(canon.clone())?
+    if !mid.is_dir {
+        fail err("expected media root directory")
+    }
+    let different: bool = canon != p.root
+    let media_dir: u64 = if different {
+        let opened = os_dir_open(canon.clone())?
+        opened.0
+    } else {
+        p.media_root_dir
+    }
+    let chosen: Option<str> = if different {
+        .Some(canon)
+    } else {
+        p.media_root.clone()
+    }
+    Project {
+        root: p.root.clone(),
+        media_root: chosen,
+        state: p.state.clone(),
+        store: p.store.clone(),
+        read_limit: p.read_limit,
+        meter_budget: p.meter_budget,
+        gpu: p.gpu,
+        root_dir: p.root_dir,
+        media_root_dir: media_dir,
+        meter_budget_id: p.meter_budget_id
+    }
+}
+
+pub fn Project.directory(p: Project) -> str {
+    p.root.clone()
+}
+
+priv fn prj_check_layout(p: Project) needs { std.sys.Fs, EditOs } fails { Error } {
+    let names = [
+        ".baku-edit/lock",
+        "masters",
+        "media",
+        "project.json",
+        "history/prepared.json",
+        "history/revisions",
+        "history/operations",
+        "history/timelines",
+        "history/shots",
+        "history/scenes",
+        "history/media",
+        "history/reels",
+        "history/rasters"
+    ]
+    let i: u64 = 0u64
+    while i < names.len() {
+        let full = path_join(p.root, names[i].clone())
+        let _ = Project.local(p, full)?
+        i += 1u64
+    }
+}
+
+// ---- Stored head / record / finish / lease ----
+
+priv fn prj_stored_head(p: Project) -> Summary needs { std.sys.Fs, EditOs } fails { Error } {
+    let data = Project.read_local(p, prj_document(p), std.u64.MAX)?
+    let direct: Option<Summary> = try {
+        let v = j_parse_bytes(data.view_of())?
+        let h = Summary.from_json(v)?
+        .Some(h)
+    } catch {
+        ba_edit.Error { .. } => .None
+    }
+    match move direct {
+        .Some(head) => return head,
+        .None => {}
+    }
+    let doc = j_parse_bytes(data.view_of())?
+    if j_remove(mut doc, "canonical_lock") is .Some(policy) {
+        if policy.as_bool() is .None {
+            fail err("canonical_lock must be boolean")
+        }
+    }
+    Summary.from_json(doc)?
+}
+
+priv fn prj_record(p: Project, revision: u64) -> PrjRecord needs { std.sys.Fs, EditOs } fails { Error } {
+    let file = prj_revision_file(p, revision)?
+    let rec = prj_record_from_json(prj_load_value(p, file, std.u64.MAX)?)?
+    let root_calc = ba_edit.content_id(Catalog.to_json(rec.head.catalog))
+    let ok = rec.head.revision == revision
+        && rec.head.schema == PROJECT_SCHEMA
+        && rec.delta.committed.revision == revision
+        && rec.delta.committed.root == rec.head.root
+        && rec.head.root == root_calc
+    if !ok {
+        fail err("damaged history record ${revision}")
+    }
+    rec
+}
+
+priv fn prj_finish(p: Project, record: PrjRecord) needs { std.sys.Fs, EditOs } fails { Error } {
+    let rev = record.delta.committed.clone()
+    let file = prj_revision_file(p, rev.revision)?
+    let parent: str = match path_parent(file.clone()) {
+        .Some(par) => par,
+        .None => fail err("missing parent")
+    }
+    os_create_dir_all(parent.clone())?
+    let pend = prj_pending(p)
+    let linked = os_hard_link(pend.clone(), file.clone())?
+    if !linked {
+        let existing = Project.read_local(p, file.clone(), std.u64.MAX)?
+        let pending_bytes = Project.read_local(p, pend.clone(), std.u64.MAX)?
+        if !prj_bytes_eq(existing.view_of(), pending_bytes.view_of()) {
+            fail err("committed revision collision")
+        }
+    }
+    os_sync_dir(parent)?
+    if rev.revision > 0u64 {
+        let replay = prj_replay_path(p, rev.op_id.clone())?
+        if prj_exists(replay.clone())? {
+            let data = Project.read_local(p, replay, 32u64)?
+            let parsed = j_parse_bytes(data.view_of())?
+            let existing = j_as_u64(parsed)?
+            if existing != rev.revision {
+                fail err("operation index collision")
+            }
+        } else {
+            let bytes = j_encode_pretty_bytes(j_u64(rev.revision))
+            os_atomic_write(replay, bytes.view_of(), true)?
+        }
+    }
+    prj_remove_file(pend)?
+    os_sync_dir(path_join(p.root.clone(), "history"))?
+}
+
+priv fn prj_lease(p: Project) -> OsLock needs { std.sys.Fs, EditOs } fails { Error } {
+    Project.verify_root(p)?
+    let lock_path = Project.local(p, path_join(p.state.clone(), "lock"))?
+    let lk = os_lock_exclusive(lock_path, true)?
+    let res: Result<(), Error> = try {
+        prj_check_layout(p)?
+        let pend = prj_pending(p)
+        if prj_exists(pend.clone())? {
+            let record = prj_record_from_json(prj_load_value(p, pend.clone(), std.u64.MAX)?)?
+            let head_opt: Option<Summary> = if prj_exists(prj_document(p))? {
+                .Some(prj_stored_head(p)?)
+            } else {
+                .None
+            }
+            let same_head = false
+            let head_id: Option<str> = .None
+            match move head_opt {
+                .Some(head) => {
+                    same_head = prj_summary_eq(head, record.head)
+                    head_id = .Some(ba_edit.content_id(Summary.to_json(head)))
+                },
+                .None => {}
+            }
+            if same_head {
+                prj_finish(p, record)?
+            } else if head_id == record.before {
+                prj_remove_file(pend)?
+            } else {
+                fail err("project changed during interrupted commit")
+            }
+        }
+        ()
+    }
+    match move res {
+        .Ok(_) => lk,
+        .Err(e) => {
+            ba_edit.os_lock_release(mut lk)
+            fail e
+        }
+    }
+}
+
+priv fn prj_summary_eq(a: Summary, b: Summary) -> bool {
+    j_encode(Summary.to_json(a)) == j_encode(Summary.to_json(b))
+}
+
+priv fn prj_read_locked(p: Project) -> Summary needs { std.sys.Fs, EditOs } fails { Error } {
+    let head = prj_stored_head(p)?
+    let rec0 = prj_record(p, head.revision)?
+    if !prj_summary_eq(head, rec0.head) {
+        fail err("project modified outside revision authority")
+    }
+    let saved = head.revision
+    while true {
+        if head.revision == std.u64.MAX {
+            break
+        }
+        let next = head.revision + 1u64
+        let next_file = prj_revision_file(p, next)?
+        if !prj_exists(next_file)? {
+            break
+        }
+        let step = prj_record(p, next)?
+        let head_id = ba_edit.content_id(Summary.to_json(head))
+        let prev_root = head.root.clone()
+        let before_ok = match step.before.clone() {
+            .Some(b) => b == head_id,
+            .None => false
+        }
+        let prev_ok = match step.delta.previous.clone() {
+            .Some(prev) => prev == prev_root,
+            .None => false
+        }
+        if !(before_ok && prev_ok) {
+            fail err("disconnected project history at ${next}")
+        }
+        head = step.head.clone()
+    }
+    if saved != head.revision && p.meter_budget.is_none() {
+        let bytes = prj_encode_head(p, head)?
+        os_atomic_write(prj_document(p), bytes.view_of(), true)?
+    }
+    head
+}
+
+priv fn prj_encode_head(p: Project, head: Summary) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    let data = j_encode_pretty_bytes(Summary.to_json(head))
+    let doc_path = prj_document(p)
+    if prj_exists(doc_path.clone())? {
+        let doc_val = prj_load_value(p, doc_path, std.u64.MAX)?
+        let cl = j_get(doc_val, "canonical_lock")
+        if cl is .Some(policy) {
+            if !j_is_null(policy) {
+                if policy.as_bool() is .None {
+                    fail err("canonical_lock must be boolean")
+                }
+                let flag: bool = policy.as_bool() ?? false
+                let sorted_head = prj_sort_json(Summary.to_json(head))
+                let pairs = prj_val_pairs(sorted_head)
+                pairs.push(("canonical_lock", j_bool(flag)))
+                let new_doc = j_obj_sorted(move pairs)
+                data = j_encode_pretty_bytes(new_doc)
+            }
+        }
+    }
+    data
+}
+
+// ---- Public project API ----
+
+pub fn Project.summary(p: Project) -> Summary needs { std.sys.Fs, EditOs } fails { Error } {
+    if p.meter_budget.is_some() {
+        return prj_read_locked(p)?
+    }
+    let lk = prj_lease(p)?
+    let res: Result<Summary, Error> = try prj_read_locked(p)
+    ba_edit.os_lock_release(mut lk)
+    res?
+}
+
+pub fn Project.catalog(p: Project) -> Catalog needs { std.sys.Fs, EditOs } fails { Error } {
+    let h = Project.summary(p)?
+    h.catalog.clone()
+}
+
+pub fn Project.inspect(p: Project) -> Timeline needs { std.sys.Fs, EditOs } fails { Error } {
+    let head = prj_stored_head(p)?
+    if head.schema != PROJECT_SCHEMA {
+        fail err("invalid project head")
+    }
+    let root_calc = ba_edit.content_id(Catalog.to_json(head.catalog))
+    if head.root != root_calc {
+        fail err("invalid project head")
+    }
+    let active = j_req_str(Catalog.to_json(head.catalog), "active")?
+    Project.resolve(p, head.catalog, active, head.revision)?
+}
+
+pub fn Project.snapshot(p: Project) -> Timeline needs { std.sys.Fs, EditOs } fails { Error } {
+    let h = Project.summary(p)?
+    let active = j_req_str(Catalog.to_json(h.catalog), "active")?
+    Project.resolve(p, h.catalog, active, h.revision)?
+}
+
+pub fn Project.timeline(p: Project, id: str) -> Timeline needs { std.sys.Fs, EditOs } fails { Error } {
+    let h = Project.summary(p)?
+    Project.resolve(p, h.catalog, id, h.revision)?
+}
+
+pub fn Project.at_revision(p: Project, revision: u64) -> Summary needs { std.sys.Fs, EditOs } fails { Error } {
+    let lk = prj_lease(p)?
+    let res: Result<Summary, Error> = try {
+        let head = prj_read_locked(p)?
+        if revision > head.revision {
+            fail err("future revision")
+        }
+        let rec = prj_record(p, revision)?
+        rec.head
+    }
+    ba_edit.os_lock_release(mut lk)
+    res?
+}
+
+priv fn prj_validate_id(id: str) fails { Error } {
+    ba_edit.valid_id(id)?
+}
+
+pub fn Project.init(p: Project, t: Timeline) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    prj_initialize(p, t, "init")?
+}
+
+pub fn Project.conform(
+    p: Project,
+    t: Timeline,
+    expected: Option<u64>
+) -> u64 needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let doc = prj_document(p)
+    if !prj_exists(doc)? {
+        if expected is .Some(_) {
+            fail err("new conform takes no revision")
+        }
+        return prj_initialize(p, t, "conform")?.revision
+    }
+    let head = Project.summary(p)?
+    if expected is .Some(rev) {
+        if rev != head.revision {
+            fail err("REV_CONFLICT: current ${head.revision}")
+        }
+    }
+    let catalog = prj_initial_copy(p, t)?
+    let same = j_encode(Catalog.to_json(catalog)) == j_encode(Catalog.to_json(head.catalog))
+    if same {
+        return head.revision
+    }
+    let rec = prj_record(p, head.revision)?
+    if rec.delta.action != "conform" {
+        fail err("use apply for edited projects or conform into a new project")
+    }
+    if expected is .None {
+        fail err("changed conform: pass --rev ${head.revision} to replace the cut")
+    }
+    let cat_id = ba_edit.content_id(Catalog.to_json(catalog))
+    let id = "conform:${head.revision}:${cat_id}"
+    let out = prj_transact(p, head.revision, id, PrjAction.Conform(catalog))?
+    out.revision
+}
+
+priv fn prj_initial_copy(p: Project, t: Timeline) -> Catalog needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let tl = t.clone()
+    Project.initial(p, mut tl)?
+}
+
+priv fn prj_initialize(
+    p: Project,
+    t: Timeline,
+    action: str
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let lk = prj_lease(p)?
+    let res: Result<Revision, Error> = try {
+        let doc = prj_document(p)
+        let r0 = prj_revision_file(p, 0u64)?
+        if prj_exists(doc)? || prj_exists(r0)? {
+            fail err("project already initialized")
+        }
+        if t.revision != 0u64 {
+            fail err("new project revision must be 0")
+        }
+        let catalog = prj_initial_copy(p, t)?
+        let root = ba_edit.content_id(Catalog.to_json(catalog))
+        let head = Summary {
+            schema: PROJECT_SCHEMA,
+            revision: 0u64,
+            root: root.clone(),
+            catalog: catalog,
+            undo: .None,
+            redo: .None,
+            snapshots: Map.new<str, u64>()
+        }
+        let committed = Revision {
+            revision: 0u64,
+            root: root.clone(),
+            op_id: ""
+        }
+        prj_commit(p, PrjRecord {
+            before: .None,
+            request: "",
+            head: head,
+            delta: Delta {
+                committed: committed,
+                previous: .None,
+                action: action.clone(),
+                target: .None,
+                ops: Vec.new<Op>()
+            }
+        })?
+    }
+    ba_edit.os_lock_release(mut lk)
+    res?
+}
+
+priv fn prj_commit(p: Project, record: PrjRecord) -> Revision needs { std.sys.Fs, EditOs } fails { Error } {
+    let rev_file = prj_revision_file(p, record.head.revision)?
+    if prj_exists(rev_file)? {
+        fail err("revision already committed")
+    }
+    let head_bytes = prj_encode_head(p, record.head)?
+    let prepared_val = prj_record_to_json(record)
+    let prepared_bytes = j_encode_pretty_bytes(prepared_val)
+    os_atomic_write(prj_pending(p), prepared_bytes.view_of(), true)?
+    os_atomic_write(prj_document(p), head_bytes.view_of(), true)?
+    prj_finish(p, record)?
+    let committed = record.delta.committed.clone()
+    Revision {
+        revision: committed.revision,
+        root: committed.root.clone(),
+        op_id: committed.op_id.clone()
+    }
+}
+
+pub fn Project.apply(
+    p: Project,
+    expected_revision: u64,
+    op_id: str,
+    ops: Vec<Op>
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    Project.apply_while(p, expected_revision, op_id, ops, { => true })?
+}
+
+pub fn Project.apply_while(
+    p: Project,
+    expected_revision: u64,
+    op_id: str,
+    ops: Vec<Op>,
+    allowed: () -> bool
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    if ops.is_empty() {
+        fail err("empty batch")
+    }
+    prj_transact_while(p, expected_revision, op_id, PrjAction.Apply(ops.clone()), .None, allowed)?
+}
+
+pub fn Project.apply_resolved(
+    p: Project,
+    expected_revision: u64,
+    op_id: str,
+    request: [u8],
+    ops: Vec<Op>,
+    allowed: () -> bool
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    if ops.is_empty() {
+        fail err("empty batch")
+    }
+    prj_transact_while(
+        p,
+        expected_revision,
+        op_id,
+        PrjAction.Apply(ops.clone()),
+        .Some(request.to_vec()),
+        allowed
+    )?
+}
+
+pub fn Project.undo(
+    p: Project,
+    expected_revision: u64,
+    op_id: str
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    prj_transact(p, expected_revision, op_id, PrjAction.Undo)?
+}
+
+pub fn Project.redo(
+    p: Project,
+    expected_revision: u64,
+    op_id: str
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    prj_transact(p, expected_revision, op_id, PrjAction.Redo)?
+}
+
+pub fn Project.snapshot_save(
+    p: Project,
+    expected_revision: u64,
+    op_id: str,
+    name: str
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    prj_transact(p, expected_revision, op_id, PrjAction.Save(name.clone()))?
+}
+
+pub fn Project.snapshot_restore(
+    p: Project,
+    expected_revision: u64,
+    op_id: str,
+    name: str
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    prj_transact(p, expected_revision, op_id, PrjAction.Restore(name.clone()))?
+}
+
+priv fn prj_replayed(
+    p: Project,
+    id: str,
+    request: str,
+    tip: u64
+) -> Option<Revision> needs { std.sys.Fs, EditOs } fails { Error } {
+    let replay = prj_replay_path(p, id)?
+    if !prj_exists(replay.clone())? {
+        return .None
+    }
+    let data = Project.read_local(p, replay, 32u64)?
+    let parsed = j_parse_bytes(data.view_of())?
+    let revision = j_as_u64(parsed)?
+    if revision > tip {
+        fail err("operation beyond committed history")
+    }
+    let old = prj_record(p, revision)?
+    if old.delta.committed.op_id != id || old.request != request {
+        fail err("idempotency key reused with different request")
+    }
+    .Some(Revision {
+        revision: old.delta.committed.revision,
+        root: old.delta.committed.root.clone(),
+        op_id: old.delta.committed.op_id.clone()
+    })
+}
+
+priv fn prj_request_hash(
+    expected: u64,
+    id: str,
+    move action_json: std.json.Value,
+    wire: Option<Vec<u8>>
+) -> str {
+    match wire {
+        .Some(bytes) => {
+            let arr = Vec.with_capacity<std.json.Value>(4u64)
+            arr.push(j_str("baku.edit/apply-resolved/1"))
+            arr.push(j_u64(expected))
+            arr.push(j_str(id))
+            let byte_items = Vec.with_capacity<std.json.Value>(bytes.len())
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                byte_items.push(j_u64(bytes[i].to_u64()))
+                i += 1u64
+            }
+            arr.push(j_arr(move byte_items))
+            ba_edit.content_id(j_arr(move arr))
+        },
+        .None => {
+            let arr = Vec.with_capacity<std.json.Value>(3u64)
+            arr.push(j_u64(expected))
+            arr.push(j_str(id))
+            arr.push(action_json)
+            ba_edit.content_id(j_arr(move arr))
+        }
+    }
+}
+
+priv fn prj_transact(
+    p: Project,
+    expected: u64,
+    id: str,
+    action: PrjAction
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    prj_transact_while(p, expected, id, action, .None, { => true })?
+}
+
+priv fn prj_transact_while(
+    p: Project,
+    expected: u64,
+    id: str,
+    action: PrjAction,
+    wire: Option<Vec<u8>>,
+    allowed: () -> bool
+) -> Revision needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    if !allowed() {
+        fail err("project access revoked")
+    }
+    prj_validate_id(id)?
+    let action_json = prj_action_to_json(action.clone())
+    let request = prj_request_hash(expected, id, move action_json, wire.clone())
+    let local_imports = wire.is_none()
+    let lk = prj_lease(p)?
+    let out: Result<Revision, Error> = try {
+        let base = prj_read_locked(p)?
+        let early = prj_replayed(p, id, request.clone(), base.revision)?
+        match move early {
+            .Some(receipt) => receipt,
+            .None => {
+                if base.revision != expected {
+                    fail err("REV_CONFLICT: expected ${expected}, current ${base.revision}")
+                }
+                if expected == std.u64.MAX {
+                    fail err("revision overflow")
+                }
+                let head = Summary {
+                    schema: base.schema.clone(),
+                    revision: expected + 1u64,
+                    root: base.root.clone(),
+                    catalog: base.catalog.clone(),
+                    undo: base.undo,
+                    redo: base.redo,
+                    snapshots: base.snapshots.clone()
+                }
+                let target: Option<u64> = .None
+                let ops: Vec<Op> = Vec.new<Op>()
+                let name: str = ""
+                let owned_action = action.clone()
+                let early_after: Option<Revision> = match move owned_action {
+                    .Apply(batch) => {
+                        ba_edit.os_lock_release(mut lk)
+                        let batch_ops = batch.clone()
+                        let new_catalog = Project.edit(
+                            p,
+                            base.catalog,
+                            head.revision,
+                            mut batch_ops,
+                            local_imports
+                        )?
+                        lk = prj_lease(p)?
+                        let now = prj_read_locked(p)?
+                        let again = prj_replayed(p, id, request.clone(), now.revision)?
+                        match move again {
+                            .Some(receipt) => .Some(receipt),
+                            .None => {
+                                if !prj_summary_eq(base, now) {
+                                    fail err("REV_CONFLICT: expected ${expected}, current ${now.revision}")
+                                }
+                                head.catalog = new_catalog
+                                head.undo = .Some(expected)
+                                head.redo = .None
+                                ops = batch_ops
+                                name = "apply"
+                                .None
+                            }
+                        }
+                    },
+                    .Conform(catalog) => {
+                        head.catalog = catalog
+                        head.undo = .Some(expected)
+                        head.redo = .None
+                        name = "conform"
+                        .None
+                    },
+                    .Undo => {
+                        let dest_rev: u64 = match base.undo {
+                            .Some(v) => v,
+                            .None => fail err("nothing to undo")
+                        }
+                        let dest = prj_record(p, dest_rev)?.head.clone()
+                        target = .Some(dest.revision)
+                        head.catalog = dest.catalog.clone()
+                        head.undo = dest.undo
+                        head.redo = .Some(expected)
+                        name = "undo"
+                        .None
+                    },
+                    .Redo => {
+                        let dest_rev: u64 = match base.redo {
+                            .Some(v) => v,
+                            .None => fail err("nothing to redo")
+                        }
+                        let dest = prj_record(p, dest_rev)?.head.clone()
+                        target = .Some(dest.revision)
+                        head.catalog = dest.catalog.clone()
+                        head.redo = dest.redo
+                        head.undo = .Some(expected)
+                        name = "redo"
+                        .None
+                    },
+                    .Save(label) => {
+                        ba_edit.valid_id(label)?
+                        if head.snapshots.contains(label.clone()) {
+                            fail err("snapshot already exists")
+                        }
+                        head.snapshots.insert(label, expected)
+                        target = .Some(expected)
+                        name = "snapshot.save"
+                        .None
+                    },
+                    .Restore(label) => {
+                        let saved: u64 = match base.snapshots.lookup_str(label.clone()) {
+                            .Some(v) => v,
+                            .None => fail err("unknown snapshot")
+                        }
+                        target = .Some(saved)
+                        let rec = prj_record(p, saved)?
+                        head.catalog = rec.head.catalog.clone()
+                        head.undo = .Some(expected)
+                        head.redo = .None
+                        name = "snapshot.restore"
+                        .None
+                    }
+                }
+                match move early_after {
+                    .Some(receipt) => receipt,
+                    .None => {
+                        let new_root = ba_edit.content_id(Catalog.to_json(head.catalog))
+                        head.root = new_root.clone()
+                        let delta = Delta {
+                            committed: Revision {
+                                revision: head.revision,
+                                root: new_root,
+                                op_id: id.clone()
+                            },
+                            previous: .Some(base.root.clone()),
+                            action: name.clone(),
+                            target: target,
+                            ops: ops
+                        }
+                        if !allowed() {
+                            fail err("project access revoked")
+                        }
+                        let before_id = ba_edit.content_id(Summary.to_json(base))
+                        prj_commit(p, PrjRecord {
+                            before: .Some(before_id),
+                            request: request.clone(),
+                            head: head,
+                            delta: delta
+                        })?
+                    }
+                }
+            }
+        }
+    }
+    ba_edit.os_lock_release(mut lk)
+    out?
+}
+
+pub fn Project.snapshot_diff(
+    p: Project,
+    name: str,
+    other: Option<str>
+) -> SnapshotDiff needs { std.sys.Fs, EditOs } fails { Error } {
+    let current = Project.summary(p)?
+    let a = prj_snapshot_head(p, current.clone(), name)?
+    let b: Summary = match other {
+        .Some(o) => prj_snapshot_head(p, current.clone(), o)?,
+        .None => current
+    }
+    let x = Catalog.to_json(a.catalog)
+    let y = Catalog.to_json(b.catalog)
+    let x_active = j_req_str(x, "active")?
+    let y_active = j_req_str(y, "active")?
+    let x_timelines = j_req(x, "timelines")?
+    let y_timelines = j_req(y, "timelines")?
+    let x_scenes = j_req(x, "scenes")?
+    let y_scenes = j_req(y, "scenes")?
+    let x_media = j_req(x, "media")?
+    let y_media = j_req(y, "media")?
+    let x_shots = j_req(x, "shots")?
+    let y_shots = j_req(y, "shots")?
+    let timelines = prj_changed_keys(x_timelines, y_timelines)?
+    let scenes = prj_changed_keys(x_scenes, y_scenes)?
+    let media = prj_changed_keys(x_media, y_media)?
+    let shots = prj_changed_keys(x_shots, y_shots)?
+    let ti: u64 = 0u64
+    while ti < timelines.len() {
+        let tname = timelines[ti].clone()
+        let left = j_get(x_timelines, tname.clone())
+        let right = j_get(y_timelines, tname)
+        if left is .Some(lv) {
+            if right is .Some(rv) {
+                if lv.as_str() is .Some(lh) {
+                    if rv.as_str() is .Some(rh) {
+                        let before = prj_page_picks(p, lh.clone())?
+                        let after = prj_page_picks(p, rh.clone())?
+                        let extra = prj_changed_keys(before, after)?
+                        let ei: u64 = 0u64
+                        while ei < extra.len() {
+                            shots.push(extra[ei].clone())
+                            ei += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        ti += 1u64
+    }
+    let shots_sorted = prj_sort_unique(shots)
+    SnapshotDiff {
+        from: a.revision,
+        to: b.revision,
+        active: [x_active, y_active],
+        scenes: scenes,
+        media: media,
+        shots: shots_sorted,
+        timelines: timelines
+    }
+}
+
+priv fn prj_snapshot_head(p: Project, current: Summary, id: str) -> Summary needs { std.sys.Fs, EditOs } fails { Error } {
+    let saved: u64 = match current.snapshots.lookup_str(id.clone()) {
+        .Some(v) => v,
+        .None => fail err("unknown snapshot")
+    }
+    let rec = prj_record(p, saved)?
+    rec.head
+}
+
+priv fn prj_changed_keys(a: std.json.Value, b: std.json.Value) -> Vec<str> fails { Error } {
+    let ap = j_as_obj(a.clone())?
+    let bp = j_as_obj(b.clone())?
+    let keys = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < ap.len() {
+        let k = ap[i].0.clone()
+        if !prj_has_str(keys, k.clone()) {
+            keys.push(k)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < bp.len() {
+        let k = bp[j].0.clone()
+        if !prj_has_str(keys, k.clone()) {
+            keys.push(k)
+        }
+        j += 1u64
+    }
+    let out = Vec.new<str>()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        let av = j_get(a, k.clone())
+        let bv = j_get(b, k.clone())
+        if !prj_opt_val_eq(av, bv) {
+            out.push(k)
+        }
+        ki += 1u64
+    }
+    out.sort_by { x, y => std.text.cmp(x.clone(), y.clone()) }
+    out
+}
+
+priv fn prj_page_picks(p: Project, id: str) -> std.json.Value needs { std.sys.Fs, EditOs } fails { Error } {
+    if !ba_edit.is_hex64(id) {
+        fail err("invalid page digest")
+    }
+    let dir = path_join(path_join(p.root.clone(), "history"), "timelines")
+    let file = path_join(path_join(dir, id.clone()), "timeline.json")
+    let path = Project.local(p, file)?
+    let bytes = Project.read_local(p, path, std.u64.MAX)?
+    if blake3_hex(bytes.view_of()) != id {
+        fail err("damaged timelines page ${id}")
+    }
+    let val = j_parse_bytes(bytes.view_of())?
+    let _timeline = Timeline.from_json(val.clone())?
+    if j_get(val, "picks") is .Some(sel) {
+        return sel.clone()
+    }
+    let empty_pairs = Vec.new<(str, std.json.Value)>()
+    j_obj(move empty_pairs)
+}
+
+pub fn Project.promote(
+    p: Project,
+    t: Timeline,
+    f: () -> Result<(), Error>
+) -> () needs { std.sys.Fs, EditOs } fails { Error } {
+    let lk = prj_lease(p)?
+    let out: Result<(), Error> = try {
+        let head = prj_read_locked(p)?
+        if head.revision != t.revision {
+            fail err("REV_CONFLICT: superseded build")
+        }
+        f()?
+        ()
+    }
+    ba_edit.os_lock_release(mut lk)
+    out?
+}
+
+pub fn Project.deltas(
+    p: Project,
+    after: u64,
+    limit: u64
+) -> Vec<Delta> needs { std.sys.Fs, EditOs } fails { Error } {
+    let last = Project.summary(p)?.revision
+    if !(after <= last && limit >= 1u64) {
+        fail err("invalid delta cursor or limit")
+    }
+    let available = last - after
+    let count: u64 = if limit < available {
+        limit
+    } else {
+        available
+    }
+    let out = Vec.with_capacity<Delta>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let rec = prj_record(p, after + i + 1u64)?
+        out.push(rec.delta.clone())
+        i += 1u64
+    }
+    out
+}

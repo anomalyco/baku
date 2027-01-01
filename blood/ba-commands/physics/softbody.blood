@@ -1,0 +1,1043 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.softbody
+
+priv const USE_GOAL: i64 = 2i64
+
+@derive(Copy)
+priv struct SoftSettings {
+    priv present: bool
+    priv softflag: i64
+    priv vertgroup: i64
+    priv defgoal: f64
+    priv mingoal: f64
+    priv maxgoal: f64
+    priv nodemass: f64
+    priv inspring: f64
+    priv inpush: f64
+    priv secondspring: f64
+    priv infrict: f64
+    priv mediafrict: f64
+    priv goalspring: f64
+}
+
+priv fn SoftSettings.defaults() -> SoftSettings {
+    SoftSettings {
+        present: false,
+        softflag: 0i64,
+        vertgroup: 0i64,
+        defgoal: 0.7f64,
+        mingoal: 0.0f64,
+        maxgoal: 1.0f64,
+        nodemass: 1.0f64,
+        inspring: 0.9f64,
+        inpush: 0.5f64,
+        secondspring: 0.5f64,
+        infrict: 0.5f64,
+        mediafrict: 0.0f64,
+        goalspring: 0.5f64
+    }
+}
+
+priv struct Options {
+    priv preset: Option<str>
+    priv density: Option<f32>
+    priv youngs_modulus: Option<f32>
+    priv poisson_ratio: Option<f32>
+    priv damping: Option<f32>
+    priv friction: Option<f32>
+    priv goal_stiffness: Option<f32>
+    priv resolution: Option<u32>
+    priv thickness: Option<f32>
+    priv substeps: Option<u32>
+    priv iterations: Option<u32>
+    priv budget_mb: Option<u32>
+}
+
+priv fn Options.empty() -> Options {
+    Options {
+        preset: .None,
+        density: .None,
+        youngs_modulus: .None,
+        poisson_ratio: .None,
+        damping: .None,
+        friction: .None,
+        goal_stiffness: .None,
+        resolution: .None,
+        thickness: .None,
+        substeps: .None,
+        iterations: .None,
+        budget_mb: .None
+    }
+}
+
+priv fn is_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false
+    }
+}
+
+priv fn is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys: _, values: _ } => true,
+        _ => false
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n && is_ws(s.byte(start)) {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ws(s.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    if start == 0u64 && end == n {
+        return s.clone()
+    }
+    s[start..end].clone()
+}
+
+priv fn value_f64(v: std.json.Value) -> Option<f64> {
+    let tmp = ba_commands.jv.obj()
+    let vv = v.clone()
+    ba_commands.jv.set(mut tmp, "x", move vv)
+    ba_commands.jv.f64_at(tmp, "x")
+}
+
+priv fn value_i64(v: std.json.Value) -> Option<i64> {
+    let tmp = ba_commands.jv.obj()
+    let vv = v.clone()
+    ba_commands.jv.set(mut tmp, "x", move vv)
+    ba_commands.jv.i64_at(tmp, "x")
+}
+
+priv fn nested_soft(md: ba_commands.dom.ModifierData, od: ba_commands.dom.ObjectData) -> std.json.Value {
+    match md.props.get_cloned("soft") {
+        .Some(v) => {
+            if is_object(v) {
+                return v
+            }
+        },
+        .None => {}
+    }
+    match md.idprops.get_cloned("soft") {
+        .Some(v) => {
+            if is_object(v) {
+                return v
+            }
+        },
+        .None => {}
+    }
+    match od.props.get_cloned("soft") {
+        .Some(v) => {
+            if is_object(v) {
+                return v
+            }
+        },
+        .None => {}
+    }
+    match od.idprops.get_cloned("soft") {
+        .Some(v) => {
+            if is_object(v) {
+                return v
+            }
+        },
+        .None => {}
+    }
+    ba_commands.jv.null_v()
+}
+
+priv fn field_value(
+    nested: std.json.Value,
+    md: ba_commands.dom.ModifierData,
+    od: ba_commands.dom.ObjectData,
+    key: str
+) -> Option<std.json.Value> {
+    if is_object(nested) {
+        match ba_commands.jv.get(nested, key) {
+            .Some(v) => {
+                if !is_null(v) {
+                    return .Some(v)
+                }
+            },
+            .None => {}
+        }
+    }
+    match md.props.get_cloned(key) {
+        .Some(v) => {
+            if !is_null(v) {
+                return .Some(v)
+            }
+        },
+        .None => {}
+    }
+    match md.idprops.get_cloned(key) {
+        .Some(v) => {
+            if !is_null(v) {
+                return .Some(v)
+            }
+        },
+        .None => {}
+    }
+    match od.props.get_cloned(key) {
+        .Some(v) => {
+            if !is_null(v) {
+                return .Some(v)
+            }
+        },
+        .None => {}
+    }
+    match od.idprops.get_cloned(key) {
+        .Some(v) => {
+            if !is_null(v) {
+                return .Some(v)
+            }
+        },
+        .None => {}
+    }
+    .None
+}
+
+priv fn field_f64(
+    nested: std.json.Value,
+    md: ba_commands.dom.ModifierData,
+    od: ba_commands.dom.ObjectData,
+    key: str,
+    fallback: f64
+) -> f64 {
+    match field_value(nested, md, od, key) {
+        .Some(v) => {
+            match value_f64(v) {
+                .Some(x) => x,
+                .None => fallback
+            }
+        },
+        .None => fallback
+    }
+}
+
+priv fn field_i64(
+    nested: std.json.Value,
+    md: ba_commands.dom.ModifierData,
+    od: ba_commands.dom.ObjectData,
+    key: str,
+    fallback: i64
+) -> i64 {
+    match field_value(nested, md, od, key) {
+        .Some(v) => {
+            match value_i64(v) {
+                .Some(x) => x,
+                .None => fallback
+            }
+        },
+        .None => fallback
+    }
+}
+
+priv fn read_soft_settings(
+    e: ba_commands.dom.NativeEngine,
+    object_handle: ba_commands.dom.Handle
+) -> Result<SoftSettings, ba_protocol.CommandError> {
+    let od = match e.object_data_by_handle(object_handle) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("reading an object", err))
+    }
+    let md_opt: Option<ba_commands.dom.ModifierData> = .None
+    let i: u64 = 0u64
+    while i < od.modifiers.len() {
+        match od.modifiers.get_cloned(i) {
+            .Some(m) => {
+                if m.kind == "SOFT_BODY" {
+                    md_opt = .Some(m)
+                    break
+                }
+            },
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    let md = match md_opt {
+        .Some(m) => m,
+        .None => return .Ok(SoftSettings.defaults())
+    }
+    let nested = nested_soft(md, od)
+    let s = SoftSettings.defaults()
+    s.present = true
+    s.softflag = field_i64(nested, md, od, "softflag", s.softflag)
+    s.vertgroup = field_i64(nested, md, od, "vertgroup", s.vertgroup)
+    s.defgoal = field_f64(nested, md, od, "defgoal", s.defgoal)
+    s.mingoal = field_f64(nested, md, od, "mingoal", s.mingoal)
+    s.maxgoal = field_f64(nested, md, od, "maxgoal", s.maxgoal)
+    s.nodemass = field_f64(nested, md, od, "nodemass", s.nodemass)
+    s.inspring = field_f64(nested, md, od, "inspring", s.inspring)
+    s.inpush = field_f64(nested, md, od, "inpush", s.inpush)
+    s.secondspring = field_f64(nested, md, od, "secondspring", s.secondspring)
+    s.infrict = field_f64(nested, md, od, "infrict", s.infrict)
+    s.mediafrict = field_f64(nested, md, od, "mediafrict", s.mediafrict)
+    s.goalspring = field_f64(nested, md, od, "goalspring", s.goalspring)
+    .Ok(s)
+}
+
+priv fn blender_only_violation(flags: i64) -> Option<str> {
+    if (flags & 512i64) != 0i64 {
+        return .Some("use_self_collision")
+    }
+    if (flags & 8i64) != 0i64 {
+        return .Some("use_stiff_quads")
+    }
+    .None
+}
+
+priv fn unknown_solver_error(other: str) -> ba_protocol.CommandError {
+    let msg = "Unknown bake solver '${other}'"
+    let hint = "Use AUTO, BLENDER for cloth and soft body, or GPU for cloth, soft body, fluid and rigid bodies."
+    let accepted_v = ba_commands.jv.str_list_v(["AUTO", "BLENDER", "GPU"])
+    let param_v = ba_commands.jv.str_v("solver")
+    let fix = ba_commands.jv.obj()
+    ba_commands.jv.set(mut fix, "param", move param_v)
+    ba_commands.jv.set(mut fix, "accepted", move accepted_v)
+    let details = ba_commands.jv.obj()
+    ba_commands.jv.set(mut details, "fix", move fix)
+    let err = ba_commands.jv.err_val_hint(msg, hint)
+    err.with_details(details)
+}
+
+priv fn solver_of(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "solver") {
+        .None => .Ok("AUTO"),
+        .Some(v) => {
+            if is_null(v) {
+                return .Ok("AUTO")
+            }
+            match ba_commands.jv.str_at(params, "solver") {
+                .Some(raw) => {
+                    let trimmed = trim_ascii(raw)
+                    let solver = ba_commands.jv.upper(trimmed)
+                    match solver {
+                        "AUTO" | "BLENDER" | "GPU" => .Ok(solver),
+                        _ => .Err(unknown_solver_error(solver))
+                    }
+                },
+                .None => {
+                    let got = ba_commands.jv.encode(v)
+                    .Err(ba_commands.jv.err_val("'solver' must be a string, got ${got}"))
+                }
+            }
+        }
+    }
+}
+
+priv fn is_option_key(k: str) -> bool {
+    match k {
+        "preset" | "density" | "youngs_modulus" | "poisson_ratio" | "damping" | "friction" | "goal_stiffness" | "resolution" | "thickness" | "substeps" | "iterations" | "budget_mb" => true,
+        _ => false
+    }
+}
+
+priv fn opt_str_field(v: std.json.Value, k: str) -> Result<Option<str>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(v, k) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.str_at(v, k) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err(ba_commands.jv.err_val("'${k}' must be a string"))
+    }
+}
+
+priv fn opt_f32_field(v: std.json.Value, k: str) -> Result<Option<f32>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(v, k) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.f64_at(v, k) {
+        .Some(x) => .Ok(.Some(x.to_f32())),
+        .None => .Err(ba_commands.jv.err_val("'${k}' must be a number"))
+    }
+}
+
+priv fn opt_u32_field(v: std.json.Value, k: str) -> Result<Option<u32>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(v, k) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.u32_at(v, k) {
+        .Some(x) => .Ok(.Some(x)),
+        .None => .Err(ba_commands.jv.err_val("'${k}' must be a non-negative integer"))
+    }
+}
+
+priv fn validate_options(o: Options) -> Result<(), ba_protocol.CommandError> {
+    match o.goal_stiffness {
+        .Some(x) => {
+            if x < 0.0f32 || x > 1.0f32 {
+                return .Err(ba_commands.jv.err_val("Invalid GPU soft body goal_stiffness (expected 0 to 1)"))
+            }
+        },
+        .None => {}
+    }
+    match o.resolution {
+        .Some(x) => {
+            if x < 1u32 || x > 40u32 {
+                return .Err(ba_commands.jv.err_val("Invalid GPU soft body resolution (expected 1 to 40)"))
+            }
+        },
+        .None => {}
+    }
+    match o.substeps {
+        .Some(x) => {
+            if x < 8u32 || x > 20u32 {
+                return .Err(ba_commands.jv.err_val("Invalid GPU soft body substeps (expected 8 to 20)"))
+            }
+        },
+        .None => {}
+    }
+    match o.iterations {
+        .Some(x) => {
+            if x < 1u32 || x > 8u32 {
+                return .Err(ba_commands.jv.err_val("Invalid GPU soft body iterations (expected 1 to 8)"))
+            }
+        },
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn parse_options(v: std.json.Value) -> Result<Options, ba_protocol.CommandError> {
+    if is_null(v) {
+        return .Ok(Options.empty())
+    }
+    if !is_object(v) {
+        return .Err(ba_commands.jv.err_val("GPU soft body options must be an object"))
+    }
+    let ks = ba_commands.jv.keys(v)
+    for k in ks {
+        if !is_option_key(k) {
+            return .Err(ba_commands.jv.err_val("unknown field '${k}'"))
+        }
+    }
+    let o = Options.empty()
+    o.preset = opt_str_field(v, "preset")?
+    o.density = opt_f32_field(v, "density")?
+    o.youngs_modulus = opt_f32_field(v, "youngs_modulus")?
+    o.poisson_ratio = opt_f32_field(v, "poisson_ratio")?
+    o.damping = opt_f32_field(v, "damping")?
+    o.friction = opt_f32_field(v, "friction")?
+    o.goal_stiffness = opt_f32_field(v, "goal_stiffness")?
+    o.resolution = opt_u32_field(v, "resolution")?
+    o.thickness = opt_f32_field(v, "thickness")?
+    o.substeps = opt_u32_field(v, "substeps")?
+    o.iterations = opt_u32_field(v, "iterations")?
+    o.budget_mb = opt_u32_field(v, "budget_mb")?
+    validate_options(o)?
+    .Ok(o)
+}
+
+priv fn extract_options(params: std.json.Value) -> std.json.Value {
+    match ba_commands.jv.get(params, "gpu_softbody") {
+        .Some(v) => {
+            if is_null(v) {
+                return ba_commands.jv.obj()
+            }
+            return v
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(params, "options") {
+        .Some(v) => {
+            if is_null(v) {
+                return ba_commands.jv.obj()
+            }
+            return v
+        },
+        .None => {}
+    }
+    let ks = ba_commands.jv.keys(params)
+    let all = ks.len() > 0u64
+    for k in ks {
+        if !is_option_key(k) {
+            all = false
+        }
+    }
+    if all {
+        return params.clone()
+    }
+    ba_commands.jv.obj()
+}
+
+pub fn handle_presets(
+    mut _ctx: ba_commands.state.CommandContext,
+    _params: std.json.Value
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let ps = ba_commands.svc.gpu_sim.ClothGpuSvc.softbody_presets()
+    let items = Vec.with_capacity<std.json.Value>(ps.len())
+    for p in ps {
+        let o = ba_commands.jv.obj()
+        let name_v = ba_commands.jv.str_v(p.name)
+        ba_commands.jv.set(mut o, "name", move name_v)
+        let kind_v = ba_commands.jv.str_v(p.kind)
+        ba_commands.jv.set(mut o, "kind", move kind_v)
+        let desc_v = ba_commands.jv.str_v(p.description)
+        ba_commands.jv.set(mut o, "description", move desc_v)
+        items.push(move o)
+    }
+    .Ok(ba_commands.jv.list_v(move items))
+}
+
+pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
+    let objs = match ba_commands.physics.scene.scene_objects(e) {
+        .Ok(v) => v,
+        .Err(_) => return false
+    }
+    for pair in objs {
+        let handle = pair.1
+        let mods = match ba_commands.physics.scene.modifiers(e, handle) {
+            .Ok(ms) => ms,
+            .Err(_) => Vec.new<ba_commands.physics.scene.ModifierRef>()
+        }
+        let i: u64 = 0u64
+        while i < mods.len() {
+            if mods[i].kind == "SOFT_BODY" {
+                return true
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn unsupported_for(
+    e: ba_commands.dom.NativeEngine,
+    objects: [str]
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if !e.gpu_enabled() {
+        return .Ok(["GPU disabled for this daemon"])
+    }
+    let objs = ba_commands.physics.scene.scene_objects(e)?
+    for pair in objs {
+        let name = pair.0.clone()
+        let handle = pair.1
+        let mods = ba_commands.physics.scene.modifiers(e, handle)?
+        let is_softbody = false
+        let mi: u64 = 0u64
+        while mi < mods.len() {
+            if mods[mi].kind == "SOFT_BODY" {
+                is_softbody = true
+            }
+            mi = mi + 1u64
+        }
+        if !is_softbody {
+            let active = ba_commands.physics.cloth.cache.active(e, name)?
+            if active {
+                match e.evaluated_mesh_named(name) {
+                    .Ok(_) => {},
+                    .Err(err) => return .Ok([ba_commands.physics.scene.shim("reading a collider mesh", err).message.clone()])
+                }
+            }
+        }
+        if objects.len() > 0u64 && !ba_commands.jv.contains_str(objects, name) {
+            continue
+        }
+        let found = false
+        let i: u64 = 0u64
+        while i < mods.len() {
+            if mods[i].kind == "SOFT_BODY" {
+                let otype = ba_commands.physics.scene.object_type(e, handle)?
+                if found || otype != "MESH" {
+                    return .Ok(["${name}: expected one mesh SOFT_BODY modifier"])
+                }
+                let up_pos: u64 = 0u64
+                let j: u64 = 0u64
+                while j < i {
+                    if mods[j].show_render {
+                        let ok = ba_commands.physics.cloth.sim.input_supported(e, mods[j], up_pos)?
+                        if !ok {
+                            let kind_name = mods[j].kind.clone()
+                            return .Ok(["${name}: ${kind_name} before SOFT_BODY requires Blender"])
+                        }
+                        up_pos = up_pos + 1u64
+                    }
+                    j = j + 1u64
+                }
+                let cage_opt: Option<ba_commands.dom.MeshGeometry> = match e.ptr(handle, "data") {
+                    .Ok(.Some(data)) => {
+                        match ba_commands.dom.mesh_geometry(e, data) {
+                            .Ok(g) => Option.Some(g),
+                            .Err(_) => .None
+                        }
+                    },
+                    _ => .None
+                }
+                let cage = match cage_opt {
+                    .Some(g) => g,
+                    .None => return .Ok(["${name}: GPU soft body requires a surface mesh"])
+                }
+                let count = cage.positions.len()
+                if count < 4u64 || count > 1_000_000u64 || cage.face_offsets.len() < 2u64 {
+                    return .Ok(["${name}: GPU soft body requires a surface mesh"])
+                }
+                let used = Vec.filled<bool>(count, false)
+                let ci: u64 = 0u64
+                while ci < cage.corner_verts.len() {
+                    let vertex = cage.corner_verts[ci]
+                    if vertex >= 0i32 {
+                        let idx = vertex.to_u64()
+                        if idx < count {
+                            used[idx] = true
+                        }
+                    }
+                    ci = ci + 1u64
+                }
+                let ui: u64 = 0u64
+                while ui < count {
+                    if !used[ui] {
+                        return .Ok(["${name}: loose vertices require Blender"])
+                    }
+                    ui = ui + 1u64
+                }
+                found = true
+                let soft = read_soft_settings(e, handle)?
+                if !soft.present {
+                    return .Ok(["${name}: the SOFT_BODY modifier has no soft body settings"])
+                }
+                match blender_only_violation(soft.softflag) {
+                    .Some(prop) => return .Ok(["${name}: ${prop} requires Blender soft body"]),
+                    .None => {}
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    let presets = ba_commands.svc.gpu_sim.ClothGpuSvc.softbody_presets()
+    if presets.len() == 0u64 {
+        return .Ok(["No compatible compute adapter"])
+    }
+    .Ok(Vec.new<str>())
+}
+
+pub fn unsupported(e: ba_commands.dom.NativeEngine) -> Vec<str> needs { ba_commands.svc.host.CmdEnv } {
+    let empty: [str] = []
+    match unsupported_for(e, empty) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let out = Vec.new<str>()
+            out.push(err.message.clone())
+            out
+        }
+    }
+}
+
+pub fn handle_solve(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let solver = solver_of(params)?
+    let (request, options) = ba_commands.physics.cloth.sim.solve_request(
+        ctx.engine,
+        params,
+        ["objects", "frames", "frame_start", "frame_end", "overwrite", "solver"]
+    )?
+    let soft_family = ba_commands.physics.cloth.sim.SOFT_BODY
+    ba_commands.physics.cloth.sim.check_range(soft_family, request)?
+    let _checked_options = parse_options(options)?
+    if solver == "BLENDER" {
+        return .Err(ba_commands.jv.err_state_hint(
+            "Blender's soft body solver is not available on the native scene engine",
+            "Use solver: \"AUTO\" or \"GPU\"."
+        ))
+    }
+    let reasons = unsupported_for(ctx.engine, request.objects.view_of())?
+    if reasons.len() > 0u64 {
+        let reason = reasons[0].clone()
+        let hint: str = "The GPU solver is the only soft body solver of the native scene engine; change the scene as the message says."
+        if solver == "GPU" {
+            hint = "Use solver: BLENDER for native soft body."
+        }
+        return .Err(ba_commands.physics.cloth.sim.failed(reason).with_hint(hint))
+    }
+    let start = request.frame_start.to_i32()
+    let end = request.frame_end.to_i32()
+    bake(mut ctx, request.objects.view_of(), start, end, options)
+}
+
+priv fn softbody_names(e: ba_commands.dom.NativeEngine) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let out = Vec.new<str>()
+    let objs = ba_commands.physics.scene.scene_objects(e)?
+    for pair in objs {
+        let name = pair.0.clone()
+        let handle = pair.1
+        let mods = ba_commands.physics.scene.modifiers(e, handle)?
+        let has = false
+        let i: u64 = 0u64
+        while i < mods.len() {
+            if mods[i].kind == "SOFT_BODY" {
+                has = true
+            }
+            i = i + 1u64
+        }
+        if has {
+            out.push(move name)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn det3(
+    a00: f64, a01: f64, a02: f64,
+    a10: f64, a11: f64, a12: f64,
+    a20: f64, a21: f64, a22: f64
+) -> f64 {
+    a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)
+}
+
+priv fn det4(m: [[f64; 4]; 4]) -> f64 {
+    let m00 = m[0][0]
+    let m01 = m[0][1]
+    let m02 = m[0][2]
+    let m03 = m[0][3]
+    let m10 = m[1][0]
+    let m11 = m[1][1]
+    let m12 = m[1][2]
+    let m13 = m[1][3]
+    let m20 = m[2][0]
+    let m21 = m[2][1]
+    let m22 = m[2][2]
+    let m23 = m[2][3]
+    let m30 = m[3][0]
+    let m31 = m[3][1]
+    let m32 = m[3][2]
+    let m33 = m[3][3]
+    m00 * det3(m11, m12, m13, m21, m22, m23, m31, m32, m33) - m01 * det3(m10, m12, m13, m20, m22, m23, m30, m32, m33) + m02 * det3(m10, m11, m13, m20, m21, m23, m30, m31, m33) - m03 * det3(m10, m11, m12, m20, m21, m22, m30, m31, m32)
+}
+
+priv fn pins_of(
+    e: ba_commands.dom.NativeEngine,
+    object_handle: ba_commands.dom.Handle,
+    soft: SoftSettings,
+    count: u64
+) -> Result<Vec<f32>, ba_protocol.CommandError> {
+    if (soft.softflag & USE_GOAL) == 0i64 {
+        return .Ok(Vec.filled<f32>(count, 0.0f32))
+    }
+    let group = ba_commands.physics.cloth.sim.vertex_group(e, object_handle, soft.vertgroup)?
+    if group.len() == 0u64 {
+        let goal = std.f64.clamp(soft.defgoal, 0.0, 1.0).to_f32()
+        return .Ok(Vec.filled<f32>(count, goal))
+    }
+    let raw = match ba_commands.dom.vertex_group_weights(e, object_handle, group, count) {
+        .Ok(w) => w,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("reading vertex group", err))
+    }
+    let lo = soft.mingoal
+    let hi = soft.maxgoal
+    let out = Vec.with_capacity<f32>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let w = raw[i]
+        let t = std.f64.clamp(w.to_f64(), 0.0, 1.0)
+        let g = lo + (hi - lo) * t
+        let gc = std.f64.clamp(g, 0.0, 1.0)
+        let gp = std.f64.pow(gc, 4.0)
+        out.push(gp.to_f32())
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn gather_colliders(
+    e: ba_commands.dom.NativeEngine,
+    soft_names: [str]
+) -> Result<Vec<ba_commands.svc.types.ClothCollider>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let out = Vec.new<ba_commands.svc.types.ClothCollider>()
+    let objs = ba_commands.physics.scene.scene_objects(e)?
+    for pair in objs {
+        let name = pair.0.clone()
+        let handle = pair.1
+        if ba_commands.jv.contains_str(soft_names, name) {
+            continue
+        }
+        let active = ba_commands.physics.cloth.cache.active(e, name)?
+        if !active {
+            continue
+        }
+        let em = match e.evaluated_mesh_named(name) {
+            .Ok(m) => m,
+            .Err(err) => return .Err(ba_commands.physics.scene.shim("reading a collider mesh", err))
+        }
+        let pos = Vec.with_capacity<[f32; 3]>(em.positions.len())
+        let i: u64 = 0u64
+        while i < em.positions.len() {
+            let p = em.positions[i]
+            let wp = ba_commands.math.affine_transform_point_f32(em.transform, p)
+            pos.push(wp)
+            i = i + 1u64
+        }
+        let tris = Vec.with_capacity<[u32; 3]>(em.triangles.len())
+        let ti: u64 = 0u64
+        while ti < em.triangles.len() {
+            let t = em.triangles[ti]
+            tris.push(t)
+            ti = ti + 1u64
+        }
+        let friction: f32 = 0.5f32
+        let gap: f32 = 0.0f32
+        match e.object_data_by_handle(handle) {
+            .Ok(od_c) => {
+                let md_c = ba_commands.dom.ModifierData.new(0u64, "", "")
+                let mi: u64 = 0u64
+                while mi < od_c.modifiers.len() {
+                    match od_c.modifiers.get_cloned(mi) {
+                        .Some(m) => {
+                            if m.kind == "COLLISION" {
+                                md_c = m
+                                break
+                            }
+                        },
+                        .None => {}
+                    }
+                    mi = mi + 1u64
+                }
+                let nested_null = ba_commands.jv.null_v()
+                friction = field_f64(nested_null, md_c, od_c, "friction", 0.5).to_f32()
+                let g1 = field_f64(nested_null, md_c, od_c, "gap", -1.0)
+                if g1 < 0.0 {
+                    gap = field_f64(nested_null, md_c, od_c, "collision_margin", 0.0).to_f32()
+                } else {
+                    gap = g1.to_f32()
+                }
+            },
+            .Err(_) => {}
+        }
+        let collider = ba_commands.svc.types.ClothCollider {
+            name: name,
+            positions: pos,
+            triangles: tris,
+            friction: friction,
+            gap: gap
+        }
+        out.push(move collider)
+    }
+    .Ok(out)
+}
+
+pub fn bake(
+    mut ctx: ba_commands.state.CommandContext,
+    objects: [str],
+    frame_start: i32,
+    frame_end: i32,
+    params: std.json.Value
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if frame_end < frame_start {
+        return .Err(ba_commands.jv.err_val("frame_end must be >= frame_start"))
+    }
+    let options_val = extract_options(params)
+    let opts = parse_options(options_val)?
+    if !ctx.engine.gpu_enabled() {
+        return .Err(ba_commands.jv.err_state_hint(
+            "GPU disabled for this daemon",
+            "GPU soft body needs a session with the GPU enabled."
+        ))
+    }
+    if ctx.is_cancelled() {
+        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "The bake was cancelled"))
+    }
+    let names = Vec.new<str>()
+    if objects.len() == 0u64 {
+        names = softbody_names(ctx.engine)?
+    } else {
+        let oi: u64 = 0u64
+        while oi < objects.len() {
+            names.push(objects[oi].clone())
+            oi = oi + 1u64
+        }
+    }
+    if names.len() == 0u64 {
+        return .Err(ba_commands.physics.cloth.sim.failed("No soft body objects to bake"))
+    }
+    let reasons = unsupported_for(ctx.engine, names.view_of())?
+    if reasons.len() > 0u64 {
+        let reason = reasons[0].clone()
+        return .Err(ba_commands.physics.cloth.sim.failed(reason).with_hint("Use the GPU soft body solver with a supported scene."))
+    }
+    let family = ba_commands.physics.cloth.sim.SOFT_BODY
+    let kind_str = ba_commands.physics.cloth.sim.Family.kind(family)
+    let span: i64 = frame_end.to_i64() - frame_start.to_i64() + 1i64
+    let total_frames: u64 = span.to_u64()
+    let cache_dir: str = match ba_commands.physics.cloth.cache.Folder.beside(ctx.engine) {
+        .Ok(f) => f.path(),
+        .Err(_) => ba_commands.path.join(ctx.state.scratch_dir, "softbody_cache")
+    }
+    let preset_name: str = "blender"
+    match opts.preset.clone() {
+        .Some(p) => {
+            let found = false
+            for pr in ba_commands.svc.gpu_sim.ClothGpuSvc.softbody_presets() {
+                if pr.name == p {
+                    found = true
+                }
+            }
+            if !found {
+                return .Err(ba_commands.physics.cloth.sim.failed("Unknown softbody preset ${p}"))
+            }
+            preset_name = p.clone()
+        },
+        .None => {}
+    }
+    ba_commands.physics.cloth.sim.seek(mut ctx.engine, frame_start)?
+    let colliders = gather_colliders(ctx.engine, names.view_of())?
+    let rows = Vec.with_capacity<std.json.Value>(names.len())
+    let warnings = Vec.new<str>()
+    let backend: str = ""
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let name = names[ni].clone()
+        let handle = ba_commands.physics.scene.object(ctx.engine, name)?
+        let otype = ba_commands.physics.scene.object_type(ctx.engine, handle)?
+        if otype != "MESH" {
+            return .Err(ba_commands.physics.cloth.sim.failed("${name}: expected a mesh SOFT_BODY modifier"))
+        }
+        let soft = read_soft_settings(ctx.engine, handle)?
+        if !soft.present {
+            return .Err(ba_commands.physics.cloth.sim.failed("${name}: the SOFT_BODY modifier has no soft body settings"))
+        }
+        match blender_only_violation(soft.softflag) {
+            .Some(prop) => return .Err(ba_commands.physics.cloth.sim.failed("${name}: ${prop} requires Blender soft body")),
+            .None => {}
+        }
+        let mesh = ba_commands.physics.cloth.sim.Mesh.simulated(ctx.engine, name, family)?
+        let vert_count = mesh.n
+        let tri_count = mesh.triangles.len()
+        let rest = Vec.with_capacity<[f32; 3]>(vert_count)
+        let world = ba_commands.physics.cloth.sim.Mesh.sample(mesh, ctx.engine, mut rest)?
+        let mirrored = det4(world) < 0.0
+        let pins = pins_of(ctx.engine, handle, soft, vert_count)?
+        let damping: f32 = match opts.damping {
+            .Some(x) => x,
+            .None => (soft.infrict + soft.mediafrict).to_f32()
+        }
+        let substeps: u32 = match opts.substeps {
+            .Some(x) => x,
+            .None => 16u32
+        }
+        let iterations: u32 = match opts.iterations {
+            .Some(x) => x,
+            .None => 4u32
+        }
+        let fps = ba_commands.physics.scene.fps(ctx.engine).to_f32()
+        let gravity = ba_commands.physics.scene.gravity(ctx.engine)
+        let kind_field = kind_str.clone()
+        let preset_field = preset_name.clone()
+        let triangles_field = mesh.triangles.clone()
+        let output_field = cache_dir.clone()
+        let colliders_field = colliders.clone()
+        let req = ba_commands.svc.types.ClothSolveReq {
+            kind: kind_field,
+            preset: preset_field,
+            fps: fps,
+            frame_start: frame_start,
+            frame_end: frame_end,
+            gravity: gravity,
+            wind: [0.0f32; 3],
+            damping: damping,
+            substeps: substeps,
+            iterations: iterations,
+            positions: rest,
+            triangles: triangles_field,
+            pins: pins,
+            colliders: colliders_field,
+            output_dir: output_field,
+            seed: 0u32
+        }
+        let resp = ba_commands.svc.gpu_sim.ClothGpuSvc.solve(req)?
+        if ctx.is_cancelled() {
+            return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "The bake was cancelled"))
+        }
+        let returned_frames = resp.frames.len()
+        match resp.frames.get_cloned(returned_frames - 1u64) {
+            .Some(last) => {
+                ba_commands.physics.cloth.sim.apply_frame_positions(
+                    mut ctx.engine, name.clone(), last)?
+            }
+            .None => ()
+        }
+        let sb_folder = ba_commands.physics.cloth.cache.Folder.beside(ctx.engine)?
+        let _sb_files = ba_commands.physics.cloth.cache.write_plain_take(
+            mut ctx.engine,
+            ba_commands.physics.cloth.cache.Family.soft_body(),
+            sb_folder,
+            name.clone(),
+            resp.frames.clone(),
+            frame_start,
+        )?
+        if returned_frames != total_frames {
+            warnings.push("Solver returned ${returned_frames} frames for ${total_frames} requested")
+        }
+        let wi: u64 = 0u64
+        while wi < resp.warnings.len() {
+            warnings.push(resp.warnings[wi].clone())
+            wi = wi + 1u64
+        }
+        backend = resp.backend.clone()
+        let row = ba_commands.jv.obj()
+        let v_object = ba_commands.jv.str_v(name)
+        ba_commands.jv.set(mut row, "object", move v_object)
+        let v_kind = ba_commands.jv.str_v(kind_str)
+        ba_commands.jv.set(mut row, "kind", move v_kind)
+        let v_fs = ba_commands.jv.i32_v(frame_start)
+        ba_commands.jv.set(mut row, "frame_start", move v_fs)
+        let v_fe = ba_commands.jv.i32_v(frame_end)
+        ba_commands.jv.set(mut row, "frame_end", move v_fe)
+        let v_frames = ba_commands.jv.u64_v(total_frames)
+        ba_commands.jv.set(mut row, "frames", move v_frames)
+        let v_baked = ba_commands.jv.u64_v(returned_frames)
+        ba_commands.jv.set(mut row, "frames_baked", move v_baked)
+        let v_verts = ba_commands.jv.u64_v(vert_count)
+        ba_commands.jv.set(mut row, "vertices", move v_verts)
+        let v_tris = ba_commands.jv.u64_v(tri_count)
+        ba_commands.jv.set(mut row, "triangles", move v_tris)
+        let v_mirrored = ba_commands.jv.bool_v(mirrored)
+        ba_commands.jv.set(mut row, "mirrored", move v_mirrored)
+        let v_cn = ba_commands.jv.u64_v(vert_count)
+        ba_commands.jv.set(mut row, "cage_nodes", move v_cn)
+        let v_ct = ba_commands.jv.u64_v(tri_count)
+        ba_commands.jv.set(mut row, "cage_tets", move v_ct)
+        let v_cv = ba_commands.jv.f64_v(0.0)
+        ba_commands.jv.set(mut row, "cage_volume_m3", move v_cv)
+        let v_mat = ba_commands.jv.str_v(preset_name)
+        ba_commands.jv.set(mut row, "material", move v_mat)
+        let v_backend = ba_commands.jv.str_v(resp.backend)
+        ba_commands.jv.set(mut row, "backend", move v_backend)
+        let v_stretch = ba_commands.jv.f32_v(resp.max_stretch)
+        ba_commands.jv.set(mut row, "max_stretch", move v_stretch)
+        let v_coll = ba_commands.jv.u64_v(resp.collisions)
+        ba_commands.jv.set(mut row, "collisions", move v_coll)
+        rows.push(move row)
+        ni = ni + 1u64
+    }
+    let objs_v = ba_commands.jv.str_list_v(names.view_of())
+    let rows_v = ba_commands.jv.list_v(move rows)
+    let warn_v = ba_commands.jv.str_list_v(warnings.view_of())
+    let cache_v = ba_commands.jv.str_v(cache_dir)
+    let kind_v = ba_commands.jv.str_v(kind_str)
+    let backend_v = ba_commands.jv.str_v(backend)
+    let fs_v = ba_commands.jv.i32_v(frame_start)
+    let fe_v = ba_commands.jv.i32_v(frame_end)
+    let total_v = ba_commands.jv.u64_v(total_frames)
+    let total2_v = ba_commands.jv.u64_v(total_frames)
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "kind", move kind_v)
+    ba_commands.jv.set(mut out, "objects", move objs_v)
+    ba_commands.jv.set(mut out, "frame_start", move fs_v)
+    ba_commands.jv.set(mut out, "frame_end", move fe_v)
+    ba_commands.jv.set(mut out, "frames", move total_v)
+    ba_commands.jv.set(mut out, "frame_count", move total2_v)
+    ba_commands.jv.set(mut out, "cache_dir", move cache_v)
+    ba_commands.jv.set(mut out, "layers", move rows_v)
+    ba_commands.jv.set(mut out, "backend", move backend_v)
+    ba_commands.jv.set(mut out, "warnings", move warn_v)
+    .Ok(out)
+}

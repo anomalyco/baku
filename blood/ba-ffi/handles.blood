@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT
+// Kind-tagged, generation-checked, poison-safe, thread-safe opaque handle tables
+// backed by `std.hot` shared boxes and atomic singleton slots in `ffi_os.c`.
+//
+// Each 64-bit handle encodes:
+//   bits 63..60: 4-bit table kind (`slot_idx + 1` for global tables, so scenes,
+//                fluids, and links can NEVER alias each other)
+//   bits 59..32: 28-bit non-zero generation (`1..=0x0FFFFFFF`; exhausted slots
+//                retire permanently so handles never alias)
+//   bits 31..0 : `slot_index + 1` (non-zero, so handle 0 is never valid)
+//
+// Trap safety & re-entrancy:
+//   - `claim_box_tracked` checks `FfiOs.claim_is_held(box_id)` so recursive
+//     acquisition on the same thread fails immediately with `BA_ENGINE` instead
+//     of deadlocking.
+//   - Active claims are pushed onto the per-thread stack in `ffi_os.c`. If a
+//     Blood trap unwinds out of `ba_ffi_dispatch_inner`, `ba_fos_guard_call`
+//     invokes `table_poison_held` on every leaked claim, marking the slot
+//     `poisoned = true` and releasing its ref so subsequent (and waiting)
+//     callers return `BA_ENGINE` ("handle poisoned") instead of hanging, while
+//     `table_remove` can still cleanly free the poisoned handle.
+namespace ba_ffi
+
+pub const HANDLE_MAX_GEN: u32 = 0x0FFFFFFFu32
+pub const HANDLE_KIND_MASK: u32 = 0xFu32
+
+@derive(Copy, Eq, Show)
+pub struct HandleSlot {
+    pub generation: u32
+    pub live: bool
+    pub box_id: u64
+    pub refs: u64
+    pub retired: bool
+    pub poisoned: bool
+    pub tag: u32
+}
+
+pub struct HandleDir {
+    pub kind: u32
+    pub slots: Vec<HandleSlot>
+    pub free_list: Vec<u32>
+    pub live_count: u64
+}
+
+pub fn HandleDir.new() -> HandleDir {
+    HandleDir {
+        kind: 0u32,
+        slots: Vec.new<HandleSlot>(),
+        free_list: Vec.new<u32>(),
+        live_count: 0u64,
+    }
+}
+
+pub fn HandleDir.with_kind(kind: u32) -> HandleDir {
+    HandleDir {
+        kind: kind & HANDLE_KIND_MASK,
+        slots: Vec.new<HandleSlot>(),
+        free_list: Vec.new<u32>(),
+        live_count: 0u64,
+    }
+}
+
+pub fn handle_pack_kind(kind: u32, index: u32, generation: u32) -> u64 {
+    let k = (kind & HANDLE_KIND_MASK).to_u64() << 60u64
+    let g = (generation & HANDLE_MAX_GEN).to_u64() << 32u64
+    let lo = index.to_u64() + 1u64
+    k | g | lo
+}
+
+pub fn handle_pack(index: u32, generation: u32) -> u64 {
+    handle_pack_kind(0u32, index, generation)
+}
+
+pub fn handle_unpack_kind(raw: u64) -> Option<(u32, u32, u32)> {
+    let lo = (raw & 0xFFFFFFFFu64).to_u32()
+    let gen = ((raw >> 32u64) & 0x0FFFFFFFu64).to_u32()
+    let kind = ((raw >> 60u64) & 0xFu64).to_u32()
+    if lo == 0u32 || gen == 0u32 {
+        return .None
+    }
+    .Some((kind, lo - 1u32, gen))
+}
+
+pub fn handle_unpack(raw: u64) -> Option<(u32, u32)> {
+    let .Some((_k, idx, gen)) = handle_unpack_kind(raw) else { return .None }
+    .Some((idx, gen))
+}
+
+pub fn HandleDir.alloc(mut d: HandleDir, box_id: u64, tag: u32) -> u64 fails { FfiError } {
+    if !d.free_list.is_empty() {
+        let idx = d.free_list.pop() ?? 0u32
+        let slot = d.slots[idx.to_u64()]
+        d.slots[idx.to_u64()] = HandleSlot {
+            generation: slot.generation,
+            live: true,
+            box_id: box_id,
+            refs: 0u64,
+            retired: false,
+            poisoned: false,
+            tag: tag,
+        }
+        d.live_count += 1u64
+        return handle_pack_kind(d.kind, idx, slot.generation)
+    }
+    if d.slots.len() >= 0xFFFFFFFFu64 {
+        fail err_engine("handle space exhausted")
+    }
+    let idx = d.slots.len().to_u32()
+    let gen = 1u32
+    d.slots.push(HandleSlot {
+        generation: gen,
+        live: true,
+        box_id: box_id,
+        refs: 0u64,
+        retired: false,
+        poisoned: false,
+        tag: tag,
+    })
+    d.live_count += 1u64
+    handle_pack_kind(d.kind, idx, gen)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AcquireOutcome {
+    Ok { idx: u32, box_id: u64, tag: u32 },
+    Poisoned,
+    Invalid,
+}
+
+pub fn HandleDir.acquire_checked(mut d: HandleDir, raw: u64) -> AcquireOutcome {
+    let .Some((kind, idx, gen)) = handle_unpack_kind(raw) else { return .Invalid }
+    if kind != d.kind { return .Invalid }
+    let i = idx.to_u64()
+    if i >= d.slots.len() { return .Invalid }
+    let s = d.slots[i]
+    if !s.live || s.retired || s.generation != gen {
+        return .Invalid
+    }
+    if s.poisoned {
+        return .Poisoned
+    }
+    if s.refs == std.u64.MAX {
+        return .Invalid
+    }
+    d.slots[i] = HandleSlot {
+        generation: s.generation,
+        live: true,
+        box_id: s.box_id,
+        refs: s.refs + 1u64,
+        retired: false,
+        poisoned: false,
+        tag: s.tag,
+    }
+    .Ok { idx: idx, box_id: s.box_id, tag: s.tag }
+}
+
+pub fn HandleDir.acquire(mut d: HandleDir, raw: u64) -> Option<(u32, u64, u32)> {
+    match d.acquire_checked(raw) {
+        .Ok { idx, box_id, tag } => .Some((idx, box_id, tag)),
+        .Poisoned | .Invalid => .None,
+    }
+}
+
+pub fn HandleDir.contains(d: HandleDir, raw: u64) -> bool {
+    let .Some((kind, idx, gen)) = handle_unpack_kind(raw) else { return false }
+    if kind != d.kind { return false }
+    let i = idx.to_u64()
+    if i >= d.slots.len() { return false }
+    let s = d.slots[i]
+    s.live && !s.retired && s.generation == gen
+}
+
+pub fn HandleDir.tag_of(d: HandleDir, raw: u64) -> Option<u32> {
+    let .Some((kind, idx, gen)) = handle_unpack_kind(raw) else { return .None }
+    if kind != d.kind { return .None }
+    let i = idx.to_u64()
+    if i >= d.slots.len() { return .None }
+    let s = d.slots[i]
+    if s.live && !s.retired && s.generation == gen { .Some(s.tag) } else { .None }
+}
+
+pub fn HandleDir.is_poisoned(d: HandleDir, idx: u32, box_id: u64) -> bool {
+    let i = idx.to_u64()
+    if i >= d.slots.len() { return true }
+    let s = d.slots[i]
+    s.box_id != box_id || s.poisoned
+}
+
+priv fn recycle_slot(mut d: HandleDir, idx: u32, old_gen: u32) {
+    let i = idx.to_u64()
+    if old_gen < HANDLE_MAX_GEN {
+        let next_gen = old_gen + 1u32
+        d.slots[i] = HandleSlot {
+            generation: next_gen,
+            live: false,
+            box_id: 0u64,
+            refs: 0u64,
+            retired: false,
+            poisoned: false,
+            tag: 0u32,
+        }
+        d.free_list.push(idx)
+    } else {
+        d.slots[i] = HandleSlot {
+            generation: 0u32,
+            live: false,
+            box_id: 0u64,
+            refs: 0u64,
+            retired: true,
+            poisoned: false,
+            tag: 0u32,
+        }
+    }
+}
+
+/// Mark a slot whose `std.hot` box was abandoned by a trap as poisoned and
+/// decrement the trapping caller's active reference.
+pub fn HandleDir.poison(mut d: HandleDir, idx: u32, box_id: u64) {
+    let i = idx.to_u64()
+    if i >= d.slots.len() { return }
+    let s = d.slots[i]
+    if s.box_id != box_id { return }
+    let next_refs = if s.refs > 0u64 { s.refs - 1u64 } else { 0u64 }
+    if s.retired && next_refs == 0u64 {
+        recycle_slot(mut d, idx, s.generation)
+        return
+    }
+    d.slots[i] = HandleSlot {
+        generation: s.generation,
+        live: s.live,
+        box_id: s.box_id,
+        refs: next_refs,
+        retired: s.retired,
+        poisoned: true,
+        tag: s.tag,
+    }
+}
+
+pub fn HandleDir.release_ref(mut d: HandleDir, idx: u32) -> Option<u64> {
+    let i = idx.to_u64()
+    if i >= d.slots.len() { return .None }
+    let s = d.slots[i]
+    let next_refs = if s.refs > 0u64 { s.refs - 1u64 } else { 0u64 }
+    if s.retired && next_refs == 0u64 {
+        let bid = if s.poisoned { 0u64 } else { s.box_id }
+        recycle_slot(mut d, idx, s.generation)
+        return if bid != 0u64 { .Some(bid) } else { .None }
+    }
+    d.slots[i] = HandleSlot {
+        generation: s.generation,
+        live: s.live,
+        box_id: s.box_id,
+        refs: next_refs,
+        retired: s.retired,
+        poisoned: s.poisoned,
+        tag: s.tag,
+    }
+    .None
+}
+
+pub fn HandleDir.remove(mut d: HandleDir, raw: u64) -> Option<u64> fails { FfiError } {
+    let .Some((kind, idx, gen)) = handle_unpack_kind(raw) else { fail err_handle() }
+    if kind != d.kind { fail err_handle() }
+    let i = idx.to_u64()
+    if i >= d.slots.len() { fail err_handle() }
+    let s = d.slots[i]
+    if !s.live || s.retired || s.generation != gen {
+        fail err_handle()
+    }
+    d.live_count -= 1u64
+    if s.refs == 0u64 {
+        let bid = if s.poisoned { 0u64 } else { s.box_id }
+        recycle_slot(mut d, idx, s.generation)
+        return if bid != 0u64 { .Some(bid) } else { .None }
+    }
+    d.slots[i] = HandleSlot {
+        generation: s.generation,
+        live: false,
+        box_id: s.box_id,
+        refs: s.refs,
+        retired: true,
+        poisoned: s.poisoned,
+        tag: s.tag,
+    }
+    .None
+}
+
+pub fn singleton_box_id<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+    init: () -> T from { init },
+) -> u64 needs { FfiOs } fails { FfiError } {
+    let cur = FfiOs.slot_get(slot_idx)
+    if cur != 0u64 { return cur }
+    let val = init()
+    let created = match std.hot.try_box_new_shared<T>(move val) {
+        .Ok(id) => id,
+        .Err(_) => fail err_engine("failed to allocate shared handle-table box"),
+    }
+    if FfiOs.slot_cas(slot_idx, 0u64, created) != 0i32 {
+        return created
+    }
+    let _ = std.hot.try_box_drop<T>(created)
+    let winner = FfiOs.slot_get(slot_idx)
+    if winner == 0u64 {
+        fail err_engine("singleton slot initialization race failed")
+    }
+    winner
+}
+
+pub fn claim_box<T: std.Portable + std.Storable>(box_id: u64) -> T needs { FfiOs } fails { FfiError } {
+    if FfiOs.claim_is_held(box_id) != 0u32 {
+        fail err_engine("re-entrant handle access on the same thread")
+    }
+    while true {
+        match std.hot.try_box_claim<T>(box_id) {
+            .Claimed { value } => return value,
+            .Busy => FfiOs.yield_now(),
+            .Invalid => fail err_handle(),
+        }
+    }
+    fail err_handle()
+}
+
+pub fn table_is_poisoned(slot_idx: u32, idx: u32, box_id: u64) -> bool needs { FfiOs } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { return true }
+    let .Ok(dir) = (try claim_box<HandleDir>(dbid)) else { return true }
+    let p = dir.is_poisoned(idx, box_id)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    p
+}
+
+pub fn table_poison_held(slot_idx: u32, idx: u32, box_id: u64) needs { FfiOs } {
+    if slot_idx == 0xFFFFFFFFu32 { return }
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { return }
+    let .Ok(dir) = (try claim_box<HandleDir>(dbid)) else { return }
+    dir.poison(idx, box_id)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+}
+
+/// Claim a handle-table entry's `std.hot` box with re-entrancy rejection,
+/// poison detection while waiting, and per-thread trap-recovery registration.
+pub fn claim_box_tracked<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+    idx: u32,
+    box_id: u64,
+) -> T needs { FfiOs } fails { FfiError } {
+    if FfiOs.claim_is_held(box_id) != 0u32 {
+        fail err_engine("re-entrant handle access on the same thread")
+    }
+    while true {
+        match std.hot.try_box_claim<T>(box_id) {
+            .Claimed { value } => {
+                if FfiOs.claim_push(slot_idx, idx, box_id) == 0i32 {
+                    let _ = std.hot.try_box_put<T>(box_id, move value)
+                    fail err_engine("out of memory tracking handle claim")
+                }
+                return value
+            },
+            .Busy => {
+                if table_is_poisoned(slot_idx, idx, box_id) {
+                    fail err_engine("handle poisoned")
+                }
+                FfiOs.yield_now()
+            },
+            .Invalid => fail err_handle(),
+        }
+    }
+    fail err_handle()
+}
+
+pub fn release_box_tracked<T: std.Portable + std.Storable>(box_id: u64, move value: T) needs { FfiOs } {
+    let _ = std.hot.try_box_put<T>(box_id, move value)
+    FfiOs.claim_pop(box_id)
+}
+
+pub fn with_singleton<T: std.Portable + std.Storable, R>(
+    slot_idx: u32,
+    init: () -> T from { init },
+    f: (mut T) -> Result<R, FfiError> from { f },
+) -> R needs { FfiOs } fails { FfiError } {
+    let bid = singleton_box_id<T>(slot_idx, init)?
+    let val = claim_box<T>(bid)?
+    let _ = FfiOs.claim_push(0xFFFFFFFFu32, 0u32, bid)
+    let res = f(mut val)
+    let _ = std.hot.try_box_put<T>(bid, move val)
+    FfiOs.claim_pop(bid)
+    match move res {
+        .Ok(r) => r,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn dir_box_id(slot_idx: u32) -> u64 needs { FfiOs } fails { FfiError } {
+    let kind = (slot_idx + 1u32) & HANDLE_KIND_MASK
+    singleton_box_id<HandleDir>(slot_idx) { HandleDir.with_kind(kind) }?
+}
+
+pub fn table_insert_tagged<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+    move value: T,
+    tag: u32,
+) -> u64 needs { FfiOs } fails { FfiError } {
+    let item_id = match std.hot.try_box_new_shared<T>(move value) {
+        .Ok(id) => id,
+        .Err(_) => fail err_engine("failed to allocate handle entry"),
+    }
+    let dbid = match (try dir_box_id(slot_idx)) {
+        .Ok(id) => id,
+        .Err(e) => {
+            let _ = std.hot.try_box_drop<T>(item_id)
+            fail e.clone()
+        },
+    }
+    let dir = match (try claim_box<HandleDir>(dbid)) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = std.hot.try_box_drop<T>(item_id)
+            fail e.clone()
+        },
+    }
+    let alloc_res = try dir.alloc(item_id, tag)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    match move alloc_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            let _ = std.hot.try_box_drop<T>(item_id)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn table_insert<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+    move value: T,
+) -> u64 needs { FfiOs } fails { FfiError } {
+    table_insert_tagged<T>(slot_idx, move value, 0u32)?
+}
+
+pub fn table_contains(slot_idx: u32, handle: u64) -> bool needs { FfiOs } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { return false }
+    let .Ok(dir) = (try claim_box<HandleDir>(dbid)) else { return false }
+    let ok = dir.contains(handle)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    ok
+}
+
+pub fn table_tag(slot_idx: u32, handle: u64) -> Option<u32> needs { FfiOs } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { return .None }
+    let .Ok(dir) = (try claim_box<HandleDir>(dbid)) else { return .None }
+    let t = dir.tag_of(handle)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    t
+}
+
+pub fn table_live_count(slot_idx: u32) -> u64 needs { FfiOs } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { return 0u64 }
+    let .Ok(dir) = (try claim_box<HandleDir>(dbid)) else { return 0u64 }
+    let n = dir.live_count
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    n
+}
+
+pub fn table_release_ref<T: std.Portable + std.Storable>(slot_idx: u32, idx: u32) needs { FfiOs } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { return }
+    let .Ok(dir) = (try claim_box<HandleDir>(dbid)) else { return }
+    let drop_id = dir.release_ref(idx)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    if drop_id is .Some(bid) {
+        let _ = std.hot.try_box_drop<T>(bid)
+    }
+}
+
+pub fn table_acquire(slot_idx: u32, handle: u64) -> (u32, u64, u32) needs { FfiOs } fails { FfiError } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { fail err_handle() }
+    let dir = claim_box<HandleDir>(dbid)?
+    let got = dir.acquire_checked(handle)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    match got {
+        .Ok { idx, box_id, tag } => (idx, box_id, tag),
+        .Poisoned => fail err_engine("handle poisoned"),
+        .Invalid => fail err_handle(),
+    }
+}
+
+pub fn table_with<T: std.Portable + std.Storable, R>(
+    slot_idx: u32,
+    handle: u64,
+    f: (mut T) -> Result<R, FfiError> from { f },
+) -> R needs { FfiOs } fails { FfiError } {
+    let (idx, bid, _tag) = table_acquire(slot_idx, handle)?
+    let item = match (try claim_box_tracked<T>(slot_idx, idx, bid)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            table_release_ref<T>(slot_idx, idx)
+            fail e.clone()
+        },
+    }
+    let res = f(mut item)
+    release_box_tracked<T>(bid, move item)
+    table_release_ref<T>(slot_idx, idx)
+    match move res {
+        .Ok(r) => r,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn table_remove<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+    handle: u64,
+) needs { FfiOs } fails { FfiError } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { fail err_handle() }
+    let dir = claim_box<HandleDir>(dbid)?
+    let rem = try dir.remove(handle)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    match move rem {
+        .Ok(.Some(bid)) => {
+            let _ = std.hot.try_box_drop<T>(bid)
+        },
+        .Ok(.None) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Atomically remove `handle` unless its tag equals `forbidden_tag`, returning
+/// the owned `T` when no other caller holds an active ref (and not poisoned).
+pub fn table_remove_unless_tag<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+    handle: u64,
+    forbidden_tag: u32,
+    forbidden_msg: str,
+) -> Option<T> needs { FfiOs } fails { FfiError } {
+    let dbid = FfiOs.slot_get(slot_idx)
+    if dbid == 0u64 { fail err_handle() }
+    let dir = claim_box<HandleDir>(dbid)?
+    if dir.tag_of(handle) is .Some(t) {
+        if t == forbidden_tag {
+            let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+            fail err_handle_msg(forbidden_msg)
+        }
+    }
+    let rem = try dir.remove(handle)
+    let _ = std.hot.try_box_put<HandleDir>(dbid, move dir)
+    match move rem {
+        .Ok(.Some(bid)) => std.hot.try_box_into_inner<T>(bid),
+        .Ok(.None) => .None,
+        .Err(e) => fail e.clone(),
+    }
+}

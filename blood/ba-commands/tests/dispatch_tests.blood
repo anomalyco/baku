@@ -1,0 +1,808 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.dispatch
+
+priv fn mk_tmp(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn obj_named(k: str, v: str) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, k, ba_commands.jv.str_v(v))
+    o
+}
+
+priv fn disp(reg: ba_commands.HandlerRegistry, cmd: str, params: std.json.Value, mut ctx: ba_commands.state.CommandContext) -> std.json.Value needs { ba_commands.svc.host.CmdEnv } {
+    let r = ba_commands.HandlerRegistry.dispatch_ctx(reg, cmd, params, mut ctx)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ba_commands.jv.obj()
+        },
+    }
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    match ba_commands.jv.split_once(hay, needle) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn add_cube(name: str, mut ctx: ba_commands.state.CommandContext) -> Result<(), ba_protocol.CommandError> {
+    let .Ok(mh) = ctx.engine.create(ba_commands.dom.Kind.Mesh, "${name}Mesh") else {
+        return .Err(ba_commands.jv.err_internal("failed to create mesh"))
+    }
+    let .Ok(_) = ctx.engine.mesh_replace(mh, ba_commands.dom.MeshGeometry.make_cube(2.0)) else {
+        return .Err(ba_commands.jv.err_internal("failed to replace mesh"))
+    }
+    let .Ok(_) = ctx.engine.create_object(name, .Some(mh)) else {
+        return .Err(ba_commands.jv.err_internal("failed to create object"))
+    }
+    ctx.engine.touch()
+    ctx.state.dirty = true
+    .Ok(())
+}
+
+priv fn commit_backup(mut ctx: ba_commands.state.CommandContext, key: Option<str>) needs { std.sys.Fs } {
+    match key {
+        .Some(k) => ctx.state.after_file_write(k),
+        .None => (),
+    }
+}
+
+test "wire_command_names_match_spec_registry_and_counts" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let wire = ba_commands.wire_command_names()
+        assert wire.len() == 76u64
+        let spec_names = ba_commands.spec_abi.SpecRegistry.all_names()
+        assert spec_names.len() == 76u64
+        let w2 = wire.clone()
+        let s2 = spec_names.clone()
+        ba_commands.jv.sort_strs(mut w2)
+        ba_commands.jv.sort_strs(mut s2)
+        assert w2.len() == s2.len()
+        for i in 0..w2.len() {
+            assert w2[i] == s2[i]
+        }
+        let h = ba_commands.HandlerRegistry.new()
+        let hn = h.names()
+        assert hn.len() == 85u64
+        for i in 0..wire.len() {
+            assert h.handles(wire[i])
+            assert ba_commands.jv.contains_str(hn.view_of(), wire[i])
+        }
+        let n = ba_commands.NativeRegistry.new()
+        let nn = n.names()
+        assert nn.len() == 32u64
+        let sf = ba_commands.script_function_names()
+        assert sf.len() > 0u64
+    }
+}
+
+test "registries_handle_ext_native_and_core_commands" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let h = ba_commands.HandlerRegistry.new()
+        let n = ba_commands.NativeRegistry.new()
+        assert h.handles("spatial.visual_diff") || n.handles("spatial.visual_diff")
+        assert h.handles("diff.visual") || n.handles("diff.visual")
+        assert h.handles("render.frame")
+        assert !h.handles("definitely.not.a.wire.command")
+        assert h.handles("session.ping") || n.handles("session.ping")
+        let core = ba_commands.core_command_names()
+        assert core.len() == 32u64
+        assert ba_commands.jv.contains_str(core.view_of(), "session.ping")
+        assert ba_commands.jv.contains_str(core.view_of(), "camera.fit")
+        for i in 0..core.len() {
+            assert n.handles(core[i]) || h.handles(core[i])
+        }
+    }
+}
+
+test "admission_coerces_engine_and_strips_job_options" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let specs = ba_commands.spec_abi.SpecRegistry.load_all()
+        let h = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "engine", ba_commands.jv.str_v("EEVEE"))
+        ba_commands.jv.set(mut p, "background", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut p, "job_name", ba_commands.jv.str_v("coerce-job"))
+        let admitted = h.admit("render.frame", p, specs)
+        let .Ok(ad) = admitted else {
+            assert false
+            return
+        }
+        assert ba_commands.jv.str_or(ad.params(), "engine", "") == "BLENDER_EEVEE"
+        assert !ba_commands.jv.has(ad.params(), "background")
+        assert !ba_commands.jv.has(ad.params(), "job_name")
+    }
+}
+
+test "unknown_command_and_invalid_params_are_rejected" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("errors")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("errs", dir, false) else {
+            assert false
+            return
+        }
+        let unk = ba_commands.HandlerRegistry.dispatch_ctx(reg, "no.such.command", ba_commands.jv.obj(), mut ctx)
+        let unk_ok = match unk {
+            .Err(e) => e.code == ba_protocol.ErrorCode.UnknownCommand,
+            .Ok(_) => false,
+        }
+        assert unk_ok
+        let bad = ba_commands.jv.obj()
+        ba_commands.jv.set(mut bad, "samples", ba_commands.jv.str_v("many"))
+        let val = ba_commands.HandlerRegistry.dispatch_ctx(reg, "render.frame", bad, mut ctx)
+        let val_ok = match val {
+            .Err(e) => e.code == ba_protocol.ErrorCode.ValidationError,
+            .Ok(_) => false,
+        }
+        assert val_ok
+        let direct = ba_commands.spec_abi.admit_params("no.such.command", ba_commands.jv.obj(), false, false)
+        let direct_ok = match direct {
+            .Err(e) => e.code == ba_protocol.ErrorCode.UnknownCommand,
+            .Ok(_) => false,
+        }
+        assert direct_ok
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "expand_path_expands_home_and_blend_relative" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("expand")
+        let blend = ba_commands.path.join(dir, "scene.blend")
+        let home = if std.os.target() == std.os.Os.Windows {
+            std.sys.Env.var("USERPROFILE") ?? ba_protocol.temp_dir()
+        } else {
+            std.sys.Env.var("HOME") ?? ba_protocol.temp_dir()
+        }
+        let hp = ba_commands.expand_path("~/proj/x.png", "")
+        let .Ok(hv) = hp else {
+            assert false
+            return
+        }
+        let expected_home = ba_commands.path.join(home, "proj/x.png")
+        assert ba_commands.path.normalize(hv) == ba_commands.path.normalize(expected_home)
+        let rp = ba_commands.expand_path("//sub/../a.png", blend)
+        let .Ok(rv) = rp else {
+            assert false
+            return
+        }
+        let expected_rel = ba_commands.path.join(dir, "a.png")
+        assert ba_commands.path.normalize(rv) == ba_commands.path.normalize(expected_rel)
+        let empty = ba_commands.expand_path("//a.png", "")
+        let empty_ok = match empty {
+            .Err(e) => e.code == ba_protocol.ErrorCode.InvalidState,
+            .Ok(_) => false,
+        }
+        assert empty_ok
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "confine_to_root_rejects_escape_and_outside_symlink" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let root = mk_tmp("confine-root")
+        let outside = mk_tmp("confine-outside")
+        let inside = ba_commands.path.join(root, "inside.png")
+        let .Ok(_) = ba_commands.path.write_text(inside, "ok") else {
+            assert false
+            return
+        }
+        let confined = ba_commands.path.confine_to_root(root, inside)
+        let .Ok(iv) = confined else {
+            assert false
+            return
+        }
+        let fname_ok = match ba_commands.path.file_name(iv) {
+            .Some(n) => n == "inside.png",
+            .None => false,
+        }
+        assert fname_ok
+        let escape = ba_commands.path.join(root, "../escape-outside.png")
+        let .Ok(_) = ba_commands.path.write_text(escape, "outside") else {
+            assert false
+            return
+        }
+        let escaped = ba_commands.path.confine_to_root(root, escape)
+        let escaped_rejected = match escaped {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert escaped_rejected
+        let outside_file = ba_commands.path.join(outside, "target.png")
+        let .Ok(_) = ba_commands.path.write_text(outside_file, "target") else {
+            assert false
+            return
+        }
+        let link = ba_commands.path.join(root, "link.png")
+        let sr: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(outside_file, link)
+        let sym_created = match sr {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if sym_created {
+            let crossed = ba_commands.path.confine_to_root(root, link)
+            let sym_rejected = match crossed {
+                .Err(_) => true,
+                .Ok(_) => false,
+            }
+            assert sym_rejected
+            ba_commands.path.remove_quiet(link)
+        } else {
+            assert std.os.target() == std.os.Os.Windows
+        }
+        ba_commands.path.remove_quiet(escape)
+        ba_commands.path.remove_tree_quiet(root)
+        ba_commands.path.remove_tree_quiet(outside)
+    }
+}
+
+test "plain_file_name_accepts_only_plain_basenames" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        assert ba_commands.path.plain_file_name("ok.png")
+        assert ba_commands.path.plain_file_name("a-b_c.1.txt")
+        assert !ba_commands.path.plain_file_name("../ok.png")
+        assert !ba_commands.path.plain_file_name("dir/ok.png")
+        assert !ba_commands.path.plain_file_name("")
+        assert !ba_commands.path.plain_file_name(".")
+        assert !ba_commands.path.plain_file_name("..")
+    }
+}
+
+test "session_ping_and_shutdown_marks_stopping" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("ping")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-ping", dir, false) else {
+            assert false
+            return
+        }
+        let pong = disp(reg, "session.ping", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.bool_or(pong, "pong", false)
+        assert ba_commands.jv.str_or(pong, "session_id", "") == "sess-ping"
+        assert !ba_commands.jv.bool_or(pong, "stopping", true)
+        let bye = disp(reg, "session.shutdown", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.bool_or(bye, "bye", false)
+        assert ba_commands.jv.str_or(bye, "session_id", "") == "sess-ping"
+        let pong2 = disp(reg, "session.ping", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.bool_or(pong2, "stopping", false)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "session_info_reports_snapshot_and_build_fields" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("info")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-info", dir, false) else {
+            assert false
+            return
+        }
+        let info = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.str_or(info, "session_id", "") == "sess-info"
+        assert ba_commands.jv.has(info, "scene")
+        assert ba_commands.jv.has(info, "build")
+        assert ba_commands.jv.has(info, "registered_commands")
+        assert ba_commands.jv.u64_or(info, "snapshots_count", 999u64) == 0u64
+        let dp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut dp, "digest", ba_commands.jv.bool_v(true))
+        let info2 = disp(reg, "session.info", dp, mut ctx)
+        assert ba_commands.jv.str_or(info2, "session_id", "") == "sess-info"
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "session_reset_applies_custom_settings_and_clears_snapshots" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("reset")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-reset", dir, false) else {
+            assert false
+            return
+        }
+        let .Ok(_) = add_cube("ResetCube", mut ctx) else {
+            assert false
+            return
+        }
+        let snap = disp(reg, "snapshot.save", obj_named("name", "snap1"), mut ctx)
+        assert ba_commands.jv.str_or(snap, "name", "") == "snap1"
+        let before = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.u64_or(before, "snapshots_count", 0u64) == 1u64
+        let rp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut rp, "width", ba_commands.jv.i32_v(320i32))
+        ba_commands.jv.set(mut rp, "height", ba_commands.jv.i32_v(240i32))
+        ba_commands.jv.set(mut rp, "fps", ba_commands.jv.i32_v(24i32))
+        ba_commands.jv.set(mut rp, "samples", ba_commands.jv.i32_v(8i32))
+        ba_commands.jv.set(mut rp, "clear_snapshots", ba_commands.jv.bool_v(true))
+        let rr = disp(reg, "session.reset", rp, mut ctx)
+        assert ba_commands.jv.i64_or(rr, "object_count", -1i64) == 0i64
+        assert ba_commands.jv.str_or(rr, "engine", "") == ba_commands.spec_abi.RESET_ENGINE
+        assert ba_commands.jv.i32_or(rr, "fps", 0i32) == 24i32
+        let after = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert !ba_commands.jv.bool_or(after, "dirty", true)
+        assert ba_commands.jv.u64_or(after, "snapshots_count", 99u64) == 0u64
+        let missing = ba_commands.HandlerRegistry.dispatch_ctx(reg, "scene.object_inspect", obj_named("name", "ResetCube"), mut ctx)
+        let removed = match missing {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert removed
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "session_save_copy_preserves_dirty_and_open_roundtrips_cube" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("save-open")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-save", dir, false) else {
+            assert false
+            return
+        }
+        let .Ok(_) = add_cube("CubeA", mut ctx) else {
+            assert false
+            return
+        }
+        let info0 = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.bool_or(info0, "dirty", false)
+        let copy_path = ba_commands.path.join(dir, "copy.blend")
+        let cp = obj_named("path", copy_path)
+        ba_commands.jv.set(mut cp, "copy", ba_commands.jv.bool_v(true))
+        let cr = disp(reg, "session.save", cp, mut ctx)
+        assert ba_commands.path.normalize(ba_commands.jv.str_or(cr, "path", "")) == ba_commands.path.normalize(copy_path)
+        assert ba_commands.jv.u64_or(cr, "bytes", 0u64) > 0u64
+        assert ba_commands.path.exists(copy_path)
+        let info1 = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.bool_or(info1, "dirty", false)
+        let main_path = ba_commands.path.join(dir, "main.blend")
+        let mp = obj_named("path", main_path)
+        ba_commands.jv.set(mut mp, "compress", ba_commands.jv.bool_v(true))
+        let mr = disp(reg, "session.save", mp, mut ctx)
+        assert ba_commands.path.normalize(ba_commands.jv.str_or(mr, "path", "")) == ba_commands.path.normalize(main_path)
+        assert ba_commands.jv.u64_or(mr, "bytes", 0u64) > 0u64
+        assert ba_commands.path.exists(main_path)
+        let info2 = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert !ba_commands.jv.bool_or(info2, "dirty", true)
+        let .Ok(ctx2) = ba_commands.make_context("sess-open", dir, false) else {
+            assert false
+            return
+        }
+        let op = obj_named("path", main_path)
+        let orr = disp(reg, "session.open", op, mut ctx2)
+        assert ba_commands.jv.i64_or(orr, "object_count", 0i64) >= 1i64
+        let .Ok(_) = ba_commands.HandlerRegistry.dispatch_ctx(reg, "scene.object_inspect", obj_named("name", "CubeA"), mut ctx2) else {
+            assert false
+            return
+        }
+        let info3 = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx2)
+        assert !ba_commands.jv.bool_or(info3, "dirty", true)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "session_open_failure_rolls_back_and_preserves_scene" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("open-fail")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-fail", dir, false) else {
+            assert false
+            return
+        }
+        let .Ok(_) = add_cube("CubeKeep", mut ctx) else {
+            assert false
+            return
+        }
+        let corrupt = ba_commands.path.join(dir, "corrupt.blend")
+        let .Ok(_) = ba_commands.path.write_text(corrupt, "not a valid blend file") else {
+            assert false
+            return
+        }
+        let cr = ba_commands.HandlerRegistry.dispatch_ctx(reg, "session.open", obj_named("path", corrupt), mut ctx)
+        let corrupt_err = match cr {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert corrupt_err
+        let .Ok(_) = ba_commands.HandlerRegistry.dispatch_ctx(reg, "scene.object_inspect", obj_named("name", "CubeKeep"), mut ctx) else {
+            assert false
+            return
+        }
+        let missing = ba_commands.path.join(dir, "does-not-exist.blend")
+        let mr = ba_commands.HandlerRegistry.dispatch_ctx(reg, "session.open", obj_named("path", missing), mut ctx)
+        let missing_err = match mr {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert missing_err
+        let .Ok(_) = ba_commands.HandlerRegistry.dispatch_ctx(reg, "scene.object_inspect", obj_named("name", "CubeKeep"), mut ctx) else {
+            assert false
+            return
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "config_get_set_updates_and_rejects_invalid_value" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("config")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-cfg", dir, false) else {
+            assert false
+            return
+        }
+        let c0 = disp(reg, "config.get", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.has(c0, "config")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "default_engine", ba_commands.jv.str_v("CYCLES"))
+        ba_commands.jv.set(mut p, "default_timeout_ms", ba_commands.jv.i64_v(12345i64))
+        ba_commands.jv.set(mut p, "persist", ba_commands.jv.bool_v(true))
+        let sr = disp(reg, "config.set", p, mut ctx)
+        let cfg = ba_commands.jv.get_or_null(sr, "config")
+        assert ba_commands.jv.str_or(cfg, "default_engine", "") == "CYCLES"
+        assert ba_commands.jv.i64_or(cfg, "default_timeout_ms", 0i64) == 12345i64
+        let c1 = disp(reg, "config.get", ba_commands.jv.obj(), mut ctx)
+        let cfg1 = ba_commands.jv.get_or_null(c1, "config")
+        assert ba_commands.jv.str_or(cfg1, "default_engine", "") == "CYCLES"
+        let bp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut bp, "log_level", ba_commands.jv.str_v("definitely-not-a-log-level"))
+        let br = ba_commands.HandlerRegistry.dispatch_ctx(reg, "config.set", bp, mut ctx)
+        let rejected = match br {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert rejected
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "schema_search_and_describe_return_schema_info" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("schema")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-schema", dir, false) else {
+            assert false
+            return
+        }
+        let sp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut sp, "query", ba_commands.jv.str_v("mesh"))
+        ba_commands.jv.set(mut sp, "limit", ba_commands.jv.u32_v(20u32))
+        let sr = disp(reg, "schema.search", sp, mut ctx)
+        assert ba_commands.jv.str_or(sr, "query", "") == "mesh"
+        let items_v = ba_commands.jv.get_or_null(sr, "items")
+        assert ba_commands.jv.items(items_v).len() > 0u64
+        let dp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut dp, "id", ba_commands.jv.str_v("mesh.decimate"))
+        let dr = disp(reg, "schema.describe", dp, mut ctx)
+        assert ba_commands.jv.str_or(dr, "id", "") == "mesh.decimate"
+        assert ba_commands.jv.has(dr, "kind")
+        let desc = ba_commands.spec_abi.SpecRegistry.find_describable("cloth.solve")
+        assert desc is .Some(_)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "job_commands_empty_list_and_missing_job_errors" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("jobs")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-jobs", dir, false) else {
+            assert false
+            return
+        }
+        let list = disp(reg, "job.list", ba_commands.jv.obj(), mut ctx)
+        assert ba_commands.jv.i64_or(list, "count", -1i64) == 0i64
+        let jobs_v = ba_commands.jv.get_or_null(list, "jobs")
+        assert ba_commands.jv.items(jobs_v).len() == 0u64
+        let st = ba_commands.HandlerRegistry.dispatch_ctx(reg, "job.status", obj_named("job_id", "missing-job"), mut ctx)
+        let st_err = match st {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert st_err
+        let cc = ba_commands.HandlerRegistry.dispatch_ctx(reg, "job.cancel", obj_named("job_id", "missing-job"), mut ctx)
+        let cc_err = match cc {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert cc_err
+        let ww = ba_commands.HandlerRegistry.dispatch_ctx(reg, "job.wait", obj_named("job_id", "missing-job"), mut ctx)
+        let ww_err = match ww {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert ww_err
+        let bad = ba_commands.HandlerRegistry.dispatch_ctx(reg, "job.status", ba_commands.jv.obj(), mut ctx)
+        let bad_code = match bad {
+            .Err(e) => e.code == ba_protocol.ErrorCode.ValidationError,
+            .Ok(_) => false,
+        }
+        assert bad_code
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "snapshot_save_diff_restore_removes_added_object" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("snap")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-snap", dir, false) else {
+            assert false
+            return
+        }
+        let .Ok(_) = add_cube("CubeA", mut ctx) else {
+            assert false
+            return
+        }
+        let sn = disp(reg, "snapshot.save", obj_named("name", "s1"), mut ctx)
+        assert ba_commands.jv.str_or(sn, "name", "") == "s1"
+        let .Ok(_) = add_cube("CubeB", mut ctx) else {
+            assert false
+            return
+        }
+        let diff = disp(reg, "snapshot.diff", obj_named("name", "s1"), mut ctx)
+        assert ba_commands.jv.str_or(diff, "snapshot", "") == "s1"
+        let enc = ba_commands.jv.encode(diff)
+        assert str_contains(enc, "CubeB")
+        let rr = disp(reg, "snapshot.restore", obj_named("name", "s1"), mut ctx)
+        assert ba_commands.jv.str_or(rr, "name", "") == "s1"
+        assert ba_commands.jv.i64_or(rr, "object_count", 0i64) >= 1i64
+        let b = ba_commands.HandlerRegistry.dispatch_ctx(reg, "scene.object_inspect", obj_named("name", "CubeB"), mut ctx)
+        let b_gone = match b {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert b_gone
+        let .Ok(_) = ba_commands.HandlerRegistry.dispatch_ctx(reg, "scene.object_inspect", obj_named("name", "CubeA"), mut ctx) else {
+            assert false
+            return
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "file_journal_restores_overwrites_removes_creates_and_detects_outside" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("filej")
+        let .Ok(ctx) = ba_commands.make_context("filej", dir, false) else {
+            assert false
+            return
+        }
+        let f0 = ba_commands.path.join(dir, "f0.txt")
+        let f1 = ba_commands.path.join(dir, "f1.txt")
+        let f2 = ba_commands.path.join(dir, "f2.txt")
+        let f3 = ba_commands.path.join(dir, "f3.txt")
+        let big = ba_commands.path.join(dir, "big.bin")
+        let .Ok(_) = ba_commands.path.write_text(f0, "base") else {
+            assert false
+            return
+        }
+        let .Ok(_) = ba_commands.path.write_text(f1, "old-bytes") else {
+            assert false
+            return
+        }
+        let p_run = ctx.state.latest_file_point() ?? 0u64
+        ctx.state.file_run = .Some(ctx.state.files.next_seq())
+        let br = ctx.state.before_file_write(f2, 1048576u64)
+        let .Ok(okr) = br else {
+            assert false
+            return
+        }
+        let .Ok(_) = ba_commands.path.write_text(f2, "created") else {
+            assert false
+            return
+        }
+        commit_backup(mut ctx, okr)
+        let restored_run = ctx.state.restore_files_to_with(p_run, false, true)
+        let .Ok(rrr) = restored_run else {
+            assert false
+            return
+        }
+        assert !ba_commands.path.exists(f2)
+        assert rrr.removed.len() == 1u64
+        assert rrr.removed[0] == f2
+        ctx.state.file_run = .Some(ctx.state.files.next_seq())
+        let b0 = ctx.state.before_file_write(f0, 1048576u64)
+        let .Ok(ok0) = b0 else {
+            assert false
+            return
+        }
+        let .Ok(_) = ba_commands.path.write_text(f0, "base2") else {
+            assert false
+            return
+        }
+        commit_backup(mut ctx, ok0)
+        let p0 = ctx.state.files.next_seq()
+        ctx.state.file_run = .Some(p0)
+        let b1 = ctx.state.before_file_write(f1, 1048576u64)
+        let .Ok(ok1) = b1 else {
+            assert false
+            return
+        }
+        let .Ok(_) = ba_commands.path.write_text(f1, "new-bytes") else {
+            assert false
+            return
+        }
+        commit_backup(mut ctx, ok1)
+        ctx.state.file_run = .Some(ctx.state.files.next_seq())
+        let b2 = ctx.state.before_file_write(f2, 1048576u64)
+        let .Ok(ok2) = b2 else {
+            assert false
+            return
+        }
+        let .Ok(_) = ba_commands.path.write_text(f2, "created") else {
+            assert false
+            return
+        }
+        commit_backup(mut ctx, ok2)
+        let restored = ctx.state.restore_files_to(p0, false)
+        let .Ok(rr) = restored else {
+            assert false
+            return
+        }
+        assert rr.changed_outside.len() == 0u64
+        let old_now = ba_commands.path.read_text(f1)
+        let .Ok(txt1) = old_now else {
+            assert false
+            return
+        }
+        assert txt1 == "old-bytes"
+        assert ba_commands.path.exists(f2)
+        assert rr.kept_new.len() == 1u64
+        assert rr.kept_new[0] == f2
+        let new_now = ba_commands.path.read_text(f2)
+        let .Ok(txt2) = new_now else {
+            assert false
+            return
+        }
+        assert txt2 == "created"
+        let base_now = ba_commands.path.read_text(f0)
+        let .Ok(txt0) = base_now else {
+            assert false
+            return
+        }
+        assert txt0 == "base2"
+        ctx.state.file_run = .Some(ctx.state.files.next_seq())
+        let .Ok(_) = ba_commands.path.write_text(big, "0123456789012345678901234567890123456789") else {
+            assert false
+            return
+        }
+        let cap_res = ctx.state.before_file_write(big, 4u64)
+        let cap_rejected = match cap_res {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert cap_rejected
+        let .Ok(_) = ba_commands.path.write_text(f3, "orig") else {
+            assert false
+            return
+        }
+        let p1 = ctx.state.files.next_seq()
+        ctx.state.file_run = .Some(p1)
+        let b3 = ctx.state.before_file_write(f3, 1048576u64)
+        let .Ok(ok3) = b3 else {
+            assert false
+            return
+        }
+        let .Ok(_) = ba_commands.path.write_text(f3, "journaled") else {
+            assert false
+            return
+        }
+        commit_backup(mut ctx, ok3)
+        let .Ok(_) = ba_commands.path.write_text(f3, "outside") else {
+            assert false
+            return
+        }
+        let restored2 = ctx.state.restore_files_to(p1, false)
+        let .Ok(rr2) = restored2 else {
+            assert false
+            return
+        }
+        assert rr2.changed_outside.len() >= 1u64
+        ctx.state.forget_files()
+        ctx.state.file_run = .None
+        let none_res = ctx.state.before_file_write(f3, 1048576u64)
+        let none_ok = match none_res {
+            .Ok(.None) => true,
+            .Ok(.Some(_)) => false,
+            .Err(_) => false,
+        }
+        assert none_ok
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "bmesh_ops_failure_rolls_back_mesh_and_dirty" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bmesh")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-bmesh", dir, false) else {
+            assert false
+            return
+        }
+        let .Ok(_) = add_cube("RollCube", mut ctx) else {
+            assert false
+            return
+        }
+        let saved = ba_commands.path.join(dir, "roll.blend")
+        let sp = obj_named("path", saved)
+        let _: std.json.Value = disp(reg, "session.save", sp, mut ctx)
+        let info0 = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert !ba_commands.jv.bool_or(info0, "dirty", true)
+        let before = disp(reg, "mesh.inspect", obj_named("object", "RollCube"), mut ctx)
+        let v0 = ba_commands.jv.u64_or(before, "vertices", 0u64)
+        assert v0 > 0u64
+        let ops = ba_commands.jv.arr()
+        let o1 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut o1, "op", ba_commands.jv.str_v("subdivide"))
+        ba_commands.jv.push(mut ops, move o1)
+        let o2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut o2, "op", ba_commands.jv.str_v("definitely_not_a_bmesh_op"))
+        ba_commands.jv.push(mut ops, move o2)
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("RollCube"))
+        ba_commands.jv.set(mut p, "ops", move ops)
+        let res = ba_commands.HandlerRegistry.dispatch_ctx(reg, "mesh.bmesh_ops", p, mut ctx)
+        let rejected = match res {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert rejected
+        let after = disp(reg, "mesh.inspect", obj_named("object", "RollCube"), mut ctx)
+        assert ba_commands.jv.u64_or(after, "vertices", 0u64) == v0
+        let info1 = disp(reg, "session.info", ba_commands.jv.obj(), mut ctx)
+        assert !ba_commands.jv.bool_or(info1, "dirty", true)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "detail_compaction_differs_between_false_and_true" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("compact")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Ok(ctx) = ba_commands.make_context("sess-compact", dir, false) else {
+            assert false
+            return
+        }
+        let .Ok(_) = add_cube("DetailCube", mut ctx) else {
+            assert false
+            return
+        }
+        assert ba_commands.spec_abi.accepts_detail("scene.inspect")
+        let pf = ba_commands.jv.obj()
+        ba_commands.jv.set(mut pf, "detail", ba_commands.jv.bool_v(true))
+        let full = disp(reg, "scene.inspect", pf, mut ctx)
+        let pc = ba_commands.jv.obj()
+        ba_commands.jv.set(mut pc, "detail", ba_commands.jv.bool_v(false))
+        let compact = disp(reg, "scene.inspect", pc, mut ctx)
+        assert ba_commands.jv.has(full, "scene_name")
+        assert !ba_commands.jv.eq_val(full, compact)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "spec_abi_writes_scene_and_describable_cloth_solve" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let empty = ba_commands.jv.obj()
+        assert !ba_commands.spec_abi.writes_scene("session.ping", empty)
+        assert ba_commands.spec_abi.writes_scene("mesh.bmesh_ops", ba_commands.jv.obj())
+        let desc = ba_commands.spec_abi.SpecRegistry.find_describable("cloth.solve")
+        assert desc is .Some(_)
+        let wire_r = ba_commands.spec_abi.admit("cloth.solve", ba_commands.jv.obj())
+        assert wire_r is .Unknown
+        let desc_r = ba_commands.spec_abi.admit_describable("cloth.solve", ba_commands.jv.obj())
+        let not_unknown = match desc_r {
+            .Unknown => false,
+            _ => true,
+        }
+        assert not_unknown
+    }
+}

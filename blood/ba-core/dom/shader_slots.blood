@@ -1,0 +1,1829 @@
+//! Material slots, per-face material assignment and embedded shader node trees.
+//!
+//! Geometry and objects keep parallel material pointer arrays (`mat`), byte
+//! per-slot link flags on objects (`matbits`), and their counts (`totcol`);
+//! face material indices live in the mesh `material_index` attribute. Each
+//! mutation rewrites those arrays at their exact size, syncs every object that
+//! shares the mesh, and leaves no index or material pointer dangling.
+
+namespace ba_core.dom
+
+priv const dss_MAX_MATERIAL_SLOTS: u64 = 32767u64
+
+priv fn dss_index_error(message: str) -> ShimError {
+    return ShimError.new(BA_ERR_INVALID_ARG, RNA_INDEX, message)
+}
+
+priv fn dss_range_error(message: str) -> ShimError {
+    return ShimError.range(message)
+}
+
+priv fn dss_write_uint(endian: ba_blend.Endian, mut dst: [u8], value: u64) -> Result<(), ShimError> {
+    let width = dst.len()
+    if width == 0u64 || width > 8u64 {
+        return .Err(ShimError.range("value does not fit field"))
+    }
+    if width < 8u64 {
+        let limit = 1u64 << (8u64 * width)
+        if value >= limit {
+            return .Err(ShimError.range("value does not fit field"))
+        }
+    }
+    let i = 0u64
+    while i < width {
+        let shift = 8u64 * i
+        let byte = ((value >> shift) & 255u64).to_u8()
+        if endian == ba_blend.Endian.Little {
+            dst[i] = byte
+        } else {
+            dst[width - 1u64 - i] = byte
+        }
+        i += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn dss_read_pointers(header: ba_blend.Header, bytes: [u8]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if header.pointer_size == 4u64 {
+        let i = 0u64
+        while i + 4u64 <= bytes.len() {
+            let chunk = header.endian.u32([bytes[i], bytes[i + 1u64], bytes[i + 2u64], bytes[i + 3u64]])
+            out.push(chunk.to_u64())
+            i += 4u64
+        }
+        return out
+    }
+    if header.pointer_size == 8u64 {
+        let i = 0u64
+        while i + 8u64 <= bytes.len() {
+            let chunk = header.endian.u64([
+                bytes[i],
+                bytes[i + 1u64],
+                bytes[i + 2u64],
+                bytes[i + 3u64],
+                bytes[i + 4u64],
+                bytes[i + 5u64],
+                bytes[i + 6u64],
+                bytes[i + 7u64],
+            ])
+            out.push(chunk)
+            i += 8u64
+        }
+        return out
+    }
+    return out
+}
+
+priv fn dss_encode_pointers(header: ba_blend.Header, values: [u64]) -> Vec<u8> {
+    let width = header.pointer_size
+    let out = Vec.with_capacity<u8>(values.len() * width)
+    let vi = 0u64
+    while vi < values.len() {
+        let value = values[vi]
+        if header.endian == ba_blend.Endian.Little {
+            let i = 0u64
+            while i < width {
+                let shift = 8u64 * i
+                out.push(((value >> shift) & 255u64).to_u8())
+                i += 1u64
+            }
+        } else {
+            let i = 0u64
+            while i < width {
+                let bi = width - 1u64 - i
+                let shift = 8u64 * bi
+                out.push(((value >> shift) & 255u64).to_u8())
+                i += 1u64
+            }
+        }
+        vi += 1u64
+    }
+    return out
+}
+
+priv fn dss_encode_i32s(endian: ba_blend.Endian, values: [i32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 4u64)
+    let vi = 0u64
+    while vi < values.len() {
+        let bits = values[vi].to_u32().to_u64()
+        if endian == ba_blend.Endian.Little {
+            let k = 0u64
+            while k < 4u64 {
+                out.push(((bits >> (8u64 * k)) & 255u64).to_u8())
+                k += 1u64
+            }
+        } else {
+            let k = 0u64
+            while k < 4u64 {
+                let bi = 3u64 - k
+                out.push(((bits >> (8u64 * bi)) & 255u64).to_u8())
+                k += 1u64
+            }
+        }
+        vi += 1u64
+    }
+    return out
+}
+
+priv fn dss_is_geometry_type(ty: str) -> bool {
+    return ty == "Mesh" || ty == "Curves" || ty == "Volume" || ty == "PointCloud"
+}
+
+priv fn dss_is_material(blend: ba_blend.Blend, old: u64) -> bool {
+    if old == 0u64 {
+        return false
+    }
+    match blend.get(old) {
+        .Some(v) => {
+            return v.ty == "Material"
+        }
+        .None => {
+            return false
+        }
+    }
+}
+
+priv fn dss_resolve_material(eng: NativeEngine, old: u64) -> Option<Handle> {
+    if old == 0u64 {
+        return .None
+    }
+    let is_mat = {
+        let blend = eng.document()
+        match blend.get(old) {
+            .Some(v) => v.ty == "Material"
+            .None => false
+        }
+    }
+    if !is_mat {
+        return .None
+    }
+    match eng.handle(Key.id(old)) {
+        .Ok(h) => {
+            return .Some(h)
+        }
+        .Err(_) => {
+            return .None
+        }
+    }
+}
+
+priv fn dss_read_pointer_field(v: ba_blend.Value, name: str) -> Vec<u64> {
+    let h = v.file.header
+    match v.data_bytes(name) {
+        .Some(raw) => {
+            return dss_read_pointers(h, raw)
+        }
+        .None => {
+            return Vec.new<u64>()
+        }
+    }
+}
+
+priv fn dss_bytes_field(v: ba_blend.Value, name: str) -> Vec<u8> {
+    match v.data_bytes(name) {
+        .Some(raw) => {
+            return raw.to_vec()
+        }
+        .None => {
+            return Vec.new<u8>()
+        }
+    }
+}
+
+priv fn dss_mesh_materials_value(_blend: ba_blend.Blend, value: ba_blend.Value) -> Vec<u64> {
+    let raw = dss_read_pointer_field(value, "mat")
+    let total = value.int("totcol")
+    let count: u64 = if total <= 0i64 {
+        0u64
+    } else {
+        std.num.min(std.num.min(total.to_u64(), raw.len()), dss_MAX_MATERIAL_SLOTS)
+    }
+    let out = Vec.with_capacity<u64>(count)
+    let i = 0u64
+    while i < count {
+        out.push(raw[i])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn dss_object_materials_value(blend: ba_blend.Blend, value: ba_blend.Value) -> Vec<u64> {
+    let object = dss_read_pointer_field(value, "mat")
+    let bits = dss_bytes_field(value, "matbits")
+    let mesh = {
+        let found = Vec.new<u64>()
+        match value.follow("data") {
+            .Some(data) => {
+                if dss_is_geometry_type(data.ty) {
+                    found = dss_mesh_materials_value(blend, data)
+                }
+            }
+            .None => {}
+        }
+        found
+    }
+    let available = std.num.max(std.num.max(object.len(), mesh.len()), bits.len())
+    let total = value.int("totcol")
+    let count_raw: u64 = if total <= 0i64 {
+        available
+    } else {
+        std.num.min(total.to_u64(), available)
+    }
+    let count = std.num.min(count_raw, dss_MAX_MATERIAL_SLOTS)
+    let out = Vec.with_capacity<u64>(count)
+    let index = 0u64
+    while index < count {
+        let bit = if index < bits.len() {
+            bits[index]
+        } else {
+            0u8
+        }
+        let linked = bit != 0u8
+        let material: u64 = if linked {
+            if index < object.len() {
+                object[index]
+            } else {
+                0u64
+            }
+        } else {
+            if index < mesh.len() {
+                mesh[index]
+            } else {
+                0u64
+            }
+        }
+        if dss_is_material(blend, material) {
+            out.push(material)
+        } else {
+            out.push(0u64)
+        }
+        index += 1u64
+    }
+    return out
+}
+
+priv fn dss_discard_block(mut edit: Edit, owner_id: u64, old: u64) {
+    if old != 0u64 {
+        let _ = edit.delete(Key.data(owner_id, old))
+    }
+}
+
+priv fn dss_write_raw_field(
+    mut edit: Edit,
+    owner_key: Key,
+    owner_id: u64,
+    field: str,
+    bytes: [u8],
+) -> Result<(), ShimError> {
+    let old = edit.value(owner_key)?.ptr(field)
+    if bytes.len() == 0u64 {
+        edit.ptr(owner_key, field, 0u64)?
+        dss_discard_block(mut edit, owner_id, old)
+        return .Ok(())
+    }
+    let existing = {
+        let value = edit.value(owner_key)?
+        match value.local_block_meta(old) {
+            .Some(block) => {
+                ba_blend.bl_code_eq(block.code, 68u8, 65u8, 84u8, 65u8) && block.sdna == 0u64 && block.len == bytes.len()
+            }
+            .None => false
+        }
+    }
+    if existing {
+        let key = Key.data(owner_id, old)
+        let same_size = {
+            let dst = edit.bytes_mut(key)?
+            if dst.len() == bytes.len() {
+                let i = 0u64
+                while i < bytes.len() {
+                    dst[i] = bytes[i]
+                    i += 1u64
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if same_size {
+            return .Ok(())
+        }
+    }
+    let key = edit.raw(owner_id, bytes)?
+    edit.ptr(owner_key, field, key.old)?
+    if old != 0u64 && old != key.old {
+        dss_discard_block(mut edit, owner_id, old)
+    }
+    return .Ok(())
+}
+
+priv fn dss_field_layout(
+    file: ba_blend.Blend,
+    ty: str,
+    field: str,
+) -> Result<(ba_blend.Endian, u64, u64, u64), ShimError> {
+    let dna = file.dna
+    let sdna = match dna.find(ty) {
+        .Some(v) => v
+        .None => {
+            return .Err(ShimError.value("missing SDNA type ${ty}"))
+        }
+    }
+    let stride = match dna.structure(sdna) {
+        .Some(st) => st.size
+        .None => {
+            return .Err(ShimError.value("missing SDNA structure ${ty}"))
+        }
+    }
+    let f = match dna.field(sdna, field) {
+        .Some(v) => v
+        .None => {
+            return .Err(ShimError.value("missing SDNA field ${ty}.${field}"))
+        }
+    }
+    return .Ok((file.header.endian, stride, f.offset, f.size))
+}
+
+priv fn dss_write_struct_uint(
+    mut edit: Edit,
+    key: Key,
+    ty: str,
+    index: u64,
+    field: str,
+    value: u64,
+) -> Result<(), ShimError> {
+    let (endian, stride, offset, size) = dss_field_layout(edit.file(), ty, field)?
+    let base = match ba_core.checked_mul_u64(index, stride) {
+        .Some(v) => match ba_core.checked_add_u64(v, offset) {
+            .Some(b) => b
+            .None => {
+                return .Err(ShimError.range("structure field offset overflow"))
+            }
+        }
+        .None => {
+            return .Err(ShimError.range("structure field offset overflow"))
+        }
+    }
+    let end = match ba_core.checked_add_u64(base, size) {
+        .Some(v) => v
+        .None => {
+            return .Err(ShimError.range("structure field offset overflow"))
+        }
+    }
+    let dst = edit.bytes_mut(key)?
+    if base > end || end > dst.len() {
+        return .Err(ShimError.range("structure field outside block"))
+    }
+    return dss_write_uint(endian, mut dst[base..end], value)
+}
+
+priv fn dss_write_struct_int(
+    mut edit: Edit,
+    key: Key,
+    ty: str,
+    index: u64,
+    field: str,
+    value: i64,
+) -> Result<(), ShimError> {
+    let (endian, stride, offset, size) = dss_field_layout(edit.file(), ty, field)?
+    let bits = size * 8u64
+    if !(bits == 8u64 || bits == 16u64 || bits == 32u64 || bits == 64u64) {
+        return .Err(ShimError.value("invalid integer field width"))
+    }
+    let mask = if bits == 64u64 {
+        std.u64.MAX
+    } else {
+        (1u64 << bits) - 1u64
+    }
+    if value >= 0i64 && value.to_u64() > mask {
+        return .Err(ShimError.range("integer outside ${ty}.${field}"))
+    }
+    let base = match ba_core.checked_mul_u64(index, stride) {
+        .Some(v) => match ba_core.checked_add_u64(v, offset) {
+            .Some(b) => b
+            .None => {
+                return .Err(ShimError.range("structure field offset overflow"))
+            }
+        }
+        .None => {
+            return .Err(ShimError.range("structure field offset overflow"))
+        }
+    }
+    let end = match ba_core.checked_add_u64(base, size) {
+        .Some(v) => v
+        .None => {
+            return .Err(ShimError.range("structure field offset overflow"))
+        }
+    }
+    let dst = edit.bytes_mut(key)?
+    if base > end || end > dst.len() {
+        return .Err(ShimError.range("structure field outside block"))
+    }
+    return dss_write_uint(endian, mut dst[base..end], value.to_u64() & mask)
+}
+
+priv fn dss_mesh_slots_edit(edit: Edit, mesh_id: u64) -> Result<Vec<u64>, ShimError> {
+    let value = edit.value(Key.id(mesh_id))?
+    if !dss_is_geometry_type(value.ty) {
+        return .Err(ShimError.value("expected a mesh, curves, volume or point cloud"))
+    }
+    let blend = value.file
+    let slots = dss_mesh_materials_value(blend, value)
+    let i = 0u64
+    while i < slots.len() {
+        if !dss_is_material(blend, slots[i]) {
+            slots[i] = 0u64
+        }
+        i += 1u64
+    }
+    return .Ok(slots)
+}
+
+priv struct dss_ObjectSlots {
+    object: Vec<u64>,
+    bits: Vec<u8>,
+    mesh_id: Option<u64>,
+}
+
+priv fn dss_object_slots_edit(edit: Edit, object_id: u64) -> Result<dss_ObjectSlots, ShimError> {
+    let key = Key.id(object_id)
+    let value = edit.value(key)?
+    if value.ty != "Object" {
+        return .Err(ShimError.value("expected an object"))
+    }
+    let blend = value.file
+    let object = dss_read_pointer_field(value, "mat")
+    let bits = dss_bytes_field(value, "matbits")
+    let mesh_id: Option<u64> = .None
+    let mesh = Vec.new<u64>()
+    match value.follow("data") {
+        .Some(data) => {
+            if dss_is_geometry_type(data.ty) {
+                mesh_id = .Some(data.old)
+                mesh = dss_mesh_materials_value(blend, data)
+            }
+        }
+        .None => {}
+    }
+    let available = std.num.max(std.num.max(object.len(), mesh.len()), bits.len())
+    let total = value.int("totcol")
+    let count_raw: u64 = if total <= 0i64 {
+        available
+    } else {
+        std.num.min(total.to_u64(), available)
+    }
+    let count = std.num.min(count_raw, dss_MAX_MATERIAL_SLOTS)
+    dss_resize_u64(mut object, count, 0u64)
+    dss_resize_u8(mut bits, count, 0u8)
+    dss_resize_u64(mut mesh, count, 0u64)
+    let i = 0u64
+    while i < object.len() {
+        if !dss_is_material(blend, object[i]) {
+            object[i] = 0u64
+        }
+        i += 1u64
+    }
+    let bi = 0u64
+    while bi < bits.len() {
+        if bits[bi] != 0u8 {
+            bits[bi] = 1u8
+        } else {
+            bits[bi] = 0u8
+        }
+        bi += 1u64
+    }
+    let mi = 0u64
+    while mi < mesh.len() {
+        if !dss_is_material(blend, mesh[mi]) {
+            mesh[mi] = 0u64
+        }
+        mi += 1u64
+    }
+    return .Ok(dss_ObjectSlots {
+        object: object,
+        bits: bits,
+        mesh_id: mesh_id,
+    })
+}
+
+priv fn dss_resize_u64(mut v: Vec<u64>, n: u64, fill: u64) {
+    if v.len() > n {
+        v.truncate(n)
+        return
+    }
+    while v.len() < n {
+        v.push(fill)
+    }
+}
+
+priv fn dss_resize_u8(mut v: Vec<u8>, n: u64, fill: u8) {
+    if v.len() > n {
+        v.truncate(n)
+        return
+    }
+    while v.len() < n {
+        v.push(fill)
+    }
+}
+
+priv fn dss_remove_u64(mut v: Vec<u64>, index: u64) {
+    let i = index
+    while i + 1u64 < v.len() {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    v.truncate(v.len() - 1u64)
+}
+
+priv fn dss_remove_u8(mut v: Vec<u8>, index: u64) {
+    let i = index
+    while i + 1u64 < v.len() {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    v.truncate(v.len() - 1u64)
+}
+
+priv fn dss_write_mesh_table(mut edit: Edit, mesh_id: u64, materials: [u64]) -> Result<(), ShimError> {
+    if materials.len() > dss_MAX_MATERIAL_SLOTS {
+        return .Err(ShimError.range("too many material slots"))
+    }
+    let key = Key.id(mesh_id)
+    let bytes = dss_encode_pointers(edit.owned.header, materials)
+    dss_write_raw_field(mut edit, key, mesh_id, "mat", bytes.view_of())?
+    edit.int(key, "totcol", materials.len().to_i64())?
+    return .Ok(())
+}
+
+priv fn dss_write_object_table(
+    mut edit: Edit,
+    object_id: u64,
+    materials: [u64],
+    bits: [u8],
+    actcol: i64,
+) -> Result<(), ShimError> {
+    if materials.len() > dss_MAX_MATERIAL_SLOTS || materials.len() != bits.len() {
+        return .Err(ShimError.value("invalid object material slot table"))
+    }
+    edit.allow_lazy_object_slots()
+    let key = Key.id(object_id)
+    let pointers = dss_encode_pointers(edit.owned.header, materials)
+    dss_write_raw_field(mut edit, key, object_id, "mat", pointers.view_of())?
+    dss_write_raw_field(mut edit, key, object_id, "matbits", bits)?
+    edit.int(key, "totcol", materials.len().to_i64())?
+    edit.int(key, "actcol", actcol)?
+    return .Ok(())
+}
+
+priv fn dss_clamp_actcol(edit: Edit, object_id: u64, count: u64) -> Result<i64, ShimError> {
+    let old = edit.value(Key.id(object_id))?.int("actcol")
+    if count == 0u64 {
+        return .Ok(0i64)
+    }
+    if old < 1i64 || old > count.to_i64() {
+        return .Ok(1i64)
+    }
+    return .Ok(old)
+}
+
+priv fn dss_sync_mesh_users(
+    mut edit: Edit,
+    mesh_id: u64,
+    new_count: u64,
+    removed: Option<u64>,
+) -> Result<(), ShimError> {
+    let users = {
+        let out = Vec.new<(u64, bool)>()
+        let ids = edit.file().ids("OB")
+        let i = 0u64
+        while i < ids.len() {
+            let object = ids[i]
+            if object.ptr("data") == mesh_id {
+                let linked = object.ty == "ID" || object.ptr("id.lib") != 0u64
+                out.push((object.old, linked))
+            }
+            i += 1u64
+        }
+        out
+    }
+    let ui = 0u64
+    while ui < users.len() {
+        let (object_id, linked) = users[ui]
+        ui += 1u64
+        if linked {
+            return .Err(ShimError.linked("linked object uses mesh: create a local override first"))
+        }
+        let state = dss_object_slots_edit(edit, object_id)?
+        let materials = state.object
+        let bits = state.bits
+        match removed {
+            .Some(index) => {
+                if index < materials.len() {
+                    dss_remove_u64(mut materials, index)
+                }
+                if index < bits.len() {
+                    dss_remove_u8(mut bits, index)
+                }
+            }
+            .None => {}
+        }
+        dss_resize_u64(mut materials, new_count, 0u64)
+        dss_resize_u8(mut bits, new_count, 0u8)
+        let index = 0u64
+        while index < bits.len() {
+            if bits[index] == 0u8 {
+                materials[index] = 0u64
+            }
+            index += 1u64
+        }
+        let actcol: i64 = {
+            let mut_val = edit.value(Key.id(object_id))?.int("actcol")
+            match removed {
+                .Some(index) => {
+                    if mut_val > index.to_i64() {
+                        mut_val -= 1i64
+                    }
+                }
+                .None => {}
+            }
+            if new_count == 0u64 {
+                0i64
+            } else if mut_val < 1i64 || mut_val > new_count.to_i64() {
+                1i64
+            } else {
+                mut_val
+            }
+        }
+        dss_write_object_table(mut edit, object_id, materials.view_of(), bits.view_of(), actcol)?
+    }
+    return .Ok(())
+}
+
+pub fn sync_object_to_mesh(mut edit: Edit, object_id: u64, mesh_id: u64) -> Result<(), ShimError> {
+    let count = dss_mesh_slots_edit(edit, mesh_id)?.len()
+    let state = dss_object_slots_edit(edit, object_id)?
+    let materials = state.object
+    let bits = state.bits
+    dss_resize_u64(mut materials, count, 0u64)
+    dss_resize_u8(mut bits, count, 0u8)
+    let i = 0u64
+    while i < materials.len() && i < bits.len() {
+        if bits[i] == 0u8 {
+            materials[i] = 0u64
+        }
+        i += 1u64
+    }
+    let actcol = dss_clamp_actcol(edit, object_id, count)?
+    return dss_write_object_table(mut edit, object_id, materials.view_of(), bits.view_of(), actcol)
+}
+
+priv fn dss_append_mesh_slot_edit(mut edit: Edit, mesh_id: u64, material: u64) -> Result<(), ShimError> {
+    let materials = dss_mesh_slots_edit(edit, mesh_id)?
+    if materials.len() >= dss_MAX_MATERIAL_SLOTS {
+        return .Err(ShimError.range("too many material slots"))
+    }
+    materials.push(material)
+    dss_write_mesh_table(mut edit, mesh_id, materials.view_of())?
+    return dss_sync_mesh_users(mut edit, mesh_id, materials.len(), .None)
+}
+
+priv fn dss_append_object_slot_edit(
+    mut edit: Edit,
+    object_id: u64,
+    material: u64,
+    object_only: bool,
+) -> Result<(), ShimError> {
+    let state = dss_object_slots_edit(edit, object_id)?
+    if !object_only {
+        if state.mesh_id is .Some(mesh_id) {
+            return dss_append_mesh_slot_edit(mut edit, mesh_id, material)
+        }
+    }
+    let materials = state.object
+    let bits = state.bits
+    if materials.len() >= dss_MAX_MATERIAL_SLOTS {
+        return .Err(ShimError.range("too many material slots"))
+    }
+    materials.push(material)
+    bits.push(1u8)
+    let count = materials.len()
+    let old = edit.value(Key.id(object_id))?.int("actcol")
+    let actcol: i64 = if old < 1i64 || old > count.to_i64() {
+        1i64
+    } else {
+        old
+    }
+    return dss_write_object_table(mut edit, object_id, materials.view_of(), bits.view_of(), actcol)
+}
+
+priv fn dss_has_material_index_attribute(edit: Edit, mesh_id: u64) -> Result<bool, ShimError> {
+    let value = edit.value(Key.id(mesh_id))?
+    if value.ty != "Mesh" {
+        return .Err(ShimError.value("expected a mesh"))
+    }
+    let attrs = value.array("attribute_storage.dna_attributes")
+    let i = 0u64
+    while i < attrs.len() {
+        let attr = attrs[i]
+        if attr.string("name") == "material_index" && attr.int("data_type") == 3i64 && attr.int("domain") == 2i64 {
+            return .Ok(true)
+        }
+        i += 1u64
+    }
+    return .Ok(false)
+}
+
+priv fn dss_attribute_array_is_typed(edit: Edit, mesh_key: Key, old: u64) -> bool {
+    let value = match edit.value(mesh_key) {
+        .Ok(v) => v
+        .Err(_) => {
+            return false
+        }
+    }
+    let blend = value.file
+    let block = match value.local_block_meta(old) {
+        .Some(b) => b
+        .None => {
+            return false
+        }
+    }
+    if block.sdna == 0u64 {
+        return false
+    }
+    match blend.dna.structure(block.sdna) {
+        .Some(structure) => {
+            return structure.name == "AttributeArray"
+        }
+        .None => {
+            return false
+        }
+    }
+}
+
+priv fn dss_any_nonzero_i32(values: [i32]) -> bool {
+    let i = 0u64
+    while i < values.len() {
+        if values[i] != 0i32 {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn dss_write_face_indices(mut edit: Edit, mesh_id: u64, indices: [i32]) -> Result<(), ShimError> {
+    let mesh_key = Key.id(mesh_id)
+    let attr_index: Option<u64> = .None
+    let old_attr_ptr: u64 = 0u64
+    let old_attr_count: u64 = 0u64
+    let attr_arr_old: u64 = 0u64
+    let attr_storage_type: i64 = 0i64
+    let old_attr_bytes = Vec.new<u8>()
+    {
+        let value = edit.value(mesh_key)?
+        if value.ty != "Mesh" {
+            return .Err(ShimError.value("expected a mesh"))
+        }
+        let attrs = value.array("attribute_storage.dna_attributes")
+        let ai = 0u64
+        while ai < attrs.len() {
+            let attr = attrs[ai]
+            if attr.string("name") == "material_index" && attr.int("data_type") == 3i64 && attr.int("domain") == 2i64 {
+                attr_index = .Some(ai)
+                break
+            }
+            ai += 1u64
+        }
+        old_attr_ptr = value.ptr("attribute_storage.dna_attributes")
+        old_attr_count = std.num.max(value.int("attribute_storage.dna_attributes_num"), 0i64).to_u64()
+        match attr_index {
+            .Some(ix) => {
+                let attr = attrs[ix]
+                attr_arr_old = attr.ptr("data")
+                attr_storage_type = attr.int("storage_type")
+            }
+            .None => {
+                old_attr_bytes = dss_bytes_field(value, "attribute_storage.dna_attributes")
+            }
+        }
+    }
+    let raw_bytes = dss_encode_i32s(edit.owned.header.endian, indices)
+    let data_old: u64 = {
+        if raw_bytes.is_empty() {
+            0u64
+        } else {
+            let raw_key = edit.raw(mesh_id, raw_bytes.view_of())?
+            raw_key.old
+        }
+    }
+    match attr_index {
+        .Some(index) => {
+            let reuse = attr_storage_type == 0i64 && attr_arr_old != 0u64
+                && dss_attribute_array_is_typed(edit, mesh_key, attr_arr_old)
+            let (arr_key, old_data) = {
+                if reuse {
+                    let key = Key.data(mesh_id, attr_arr_old)
+                    let old_data = edit.value(key)?.ptr("data")
+                    (key, old_data)
+                } else {
+                    let key = edit.add(mesh_id, "AttributeArray", 1u64)?
+                    if old_attr_ptr == 0u64 {
+                        return .Err(ShimError.removed("missing attribute storage"))
+                    }
+                    let attr_array_key = Key.data(mesh_id, old_attr_ptr)
+                    dss_write_struct_int(mut edit, attr_array_key, "Attribute", index, "storage_type", 0i64)?
+                    dss_write_struct_uint(mut edit, attr_array_key, "Attribute", index, "data", key.old)?
+                    (key, 0u64)
+                }
+            }
+            edit.ptr(arr_key, "data", data_old)?
+            edit.int(arr_key, "size", indices.len().to_i64())?
+            edit.int(arr_key, "is_single", 0i64)?
+            if old_data != 0u64 && old_data != data_old {
+                dss_discard_block(mut edit, mesh_id, old_data)
+            }
+            return .Ok(())
+        }
+        .None => {}
+    }
+
+    let arr_key = edit.add(mesh_id, "AttributeArray", 1u64)?
+    edit.ptr(arr_key, "data", data_old)?
+    edit.int(arr_key, "size", indices.len().to_i64())?
+    edit.int(arr_key, "is_single", 0i64)?
+    let name_key = edit.raw(mesh_id, [109u8, 97u8, 116u8, 101u8, 114u8, 105u8, 97u8, 108u8, 95u8, 105u8, 110u8, 100u8, 101u8, 120u8, 0u8])?
+    let picked = {
+        if old_attr_count == 0u64 || old_attr_ptr == 0u64 {
+            let key = edit.add(mesh_id, "Attribute", 1u64)?
+            (key, 0u64)
+        } else {
+            let stride = {
+                let dna = edit.owned.dna
+                match dna.find("Attribute") {
+                    .Some(sdna) => match dna.structure(sdna) {
+                        .Some(st) => st.size
+                        .None => {
+                            return .Err(ShimError.value("missing Attribute SDNA structure"))
+                        }
+                    }
+                    .None => {
+                        return .Err(ShimError.value("missing Attribute SDNA type"))
+                    }
+                }
+            }
+            let key = edit.add(mesh_id, "Attribute", old_attr_count + 1u64)?
+            let block_len: u64 = {
+                let dst = edit.bytes_mut(key)?
+                dst.len()
+            }
+            let copy = std.num.min(std.num.min(old_attr_bytes.len(), std.u64.saturating_mul(old_attr_count, stride)), block_len)
+            if copy != 0u64 {
+                let dst = edit.bytes_mut(key)?
+                let k = 0u64
+                while k < copy {
+                    dst[k] = old_attr_bytes[k]
+                    k += 1u64
+                }
+            }
+            (key, old_attr_count)
+        }
+    }
+    let (new_attr_key, record_index) = picked
+    dss_write_struct_uint(mut edit, new_attr_key, "Attribute", record_index, "name", name_key.old)?
+    dss_write_struct_int(mut edit, new_attr_key, "Attribute", record_index, "data_type", 3i64)?
+    dss_write_struct_int(mut edit, new_attr_key, "Attribute", record_index, "domain", 2i64)?
+    dss_write_struct_int(mut edit, new_attr_key, "Attribute", record_index, "storage_type", 0i64)?
+    dss_write_struct_uint(mut edit, new_attr_key, "Attribute", record_index, "data", arr_key.old)?
+    edit.ptr(mesh_key, "attribute_storage.dna_attributes", new_attr_key.old)?
+    edit.int(mesh_key, "attribute_storage.dna_attributes_num", (record_index + 1u64).to_i64())?
+    if old_attr_ptr != 0u64 && old_attr_ptr != new_attr_key.old {
+        dss_discard_block(mut edit, mesh_id, old_attr_ptr)
+    }
+    return .Ok(())
+}
+
+priv fn dss_remove_mesh_slot_edit(mut edit: Edit, mesh_id: u64, index: u64) -> Result<(), ShimError> {
+    let materials = dss_mesh_slots_edit(edit, mesh_id)?
+    if index >= materials.len() {
+        return .Err(dss_index_error("material slot index out of range"))
+    }
+    dss_remove_u64(mut materials, index)
+    let is_mesh = edit.value(Key.id(mesh_id))?.ty == "Mesh"
+    let indices = if is_mesh {
+        let mesh = lift_blend(edit.file().mesh(mesh_id))?
+        mesh.material_indices
+    } else {
+        Vec.new<i32>()
+    }
+    if !indices.is_empty() {
+        if index > std.i32.MAX.to_u64() {
+            return .Err(dss_index_error("slot index too large"))
+        }
+        let removed = index.to_i32()
+        let i = 0u64
+        while i < indices.len() {
+            let old = indices[i]
+            if old == removed {
+                indices[i] = 0i32
+            } else if old > removed {
+                indices[i] = old - 1i32
+            }
+            if materials.len() == 0u64 {
+                indices[i] = 0i32
+            } else {
+                let cur = indices[i]
+                if cur < 0i32 || cur.to_i64().to_u64() >= materials.len() {
+                    indices[i] = (materials.len() - 1u64).to_i32()
+                }
+            }
+            i += 1u64
+        }
+        if dss_has_material_index_attribute(edit, mesh_id)? || dss_any_nonzero_i32(indices.view_of()) {
+            dss_write_face_indices(mut edit, mesh_id, indices.view_of())?
+        }
+    }
+    dss_write_mesh_table(mut edit, mesh_id, materials.view_of())?
+    return dss_sync_mesh_users(mut edit, mesh_id, materials.len(), .Some(index))
+}
+
+priv fn dss_remove_object_slot_edit(mut edit: Edit, object_id: u64, index: u64) -> Result<(), ShimError> {
+    let state = dss_object_slots_edit(edit, object_id)?
+    let count = state.object.len()
+    if index >= count {
+        return .Err(dss_index_error("material slot index out of range"))
+    }
+    if state.mesh_id is .Some(mesh_id) {
+        let mesh_count = dss_mesh_slots_edit(edit, mesh_id)?.len()
+        if index < mesh_count {
+            return dss_remove_mesh_slot_edit(mut edit, mesh_id, index)
+        }
+    }
+    let materials = state.object
+    let bits = state.bits
+    dss_remove_u64(mut materials, index)
+    dss_remove_u8(mut bits, index)
+    let actcol: i64 = {
+        let mut_val = edit.value(Key.id(object_id))?.int("actcol")
+        if mut_val > index.to_i64() {
+            mut_val -= 1i64
+        }
+        mut_val
+    }
+    let new_count = materials.len()
+    let actcol_final: i64 = if new_count == 0u64 {
+        0i64
+    } else if actcol < 1i64 || actcol > new_count.to_i64() {
+        1i64
+    } else {
+        actcol
+    }
+    return dss_write_object_table(mut edit, object_id, materials.view_of(), bits.view_of(), actcol_final)
+}
+
+priv fn dss_set_mesh_slot_edit(
+    mut edit: Edit,
+    mesh_id: u64,
+    index: u64,
+    material: u64,
+) -> Result<(), ShimError> {
+    let materials = dss_mesh_slots_edit(edit, mesh_id)?
+    if index >= materials.len() {
+        return .Err(dss_index_error("material slot index out of range"))
+    }
+    materials[index] = material
+    dss_write_mesh_table(mut edit, mesh_id, materials.view_of())?
+    return dss_sync_mesh_users(mut edit, mesh_id, materials.len(), .None)
+}
+
+priv fn dss_set_object_slot_edit(
+    mut edit: Edit,
+    object_id: u64,
+    index: u64,
+    material: u64,
+    force_object: bool,
+) -> Result<(), ShimError> {
+    let state = dss_object_slots_edit(edit, object_id)?
+    if index >= state.object.len() {
+        return .Err(dss_index_error("material slot index out of range"))
+    }
+    if state.mesh_id is .Some(_) && (force_object || state.bits[index] != 0u8) {
+        let materials = state.object
+        materials[index] = material
+        let bits = state.bits
+        bits[index] = 1u8
+        let actcol = dss_clamp_actcol(edit, object_id, materials.len())?
+        return dss_write_object_table(mut edit, object_id, materials.view_of(), bits.view_of(), actcol)
+    }
+    if state.mesh_id is .Some(mesh_id) {
+        return dss_set_mesh_slot_edit(mut edit, mesh_id, index, material)
+    }
+    let materials = state.object
+    materials[index] = material
+    let bits = state.bits
+    bits[index] = 1u8
+    let actcol = dss_clamp_actcol(edit, object_id, materials.len())?
+    return dss_write_object_table(mut edit, object_id, materials.view_of(), bits.view_of(), actcol)
+}
+
+priv fn dss_check_material(eng: NativeEngine, material: Handle) -> Result<(), ShimError> {
+    let kind = eng.kind(material)?
+    if kind != Kind.Material {
+        return .Err(ShimError.value("expected a material"))
+    }
+    return .Ok(())
+}
+
+@derive(Copy)
+priv enum dss_SocketValueSpec {
+    Bool { v: bool },
+    Color { color: [f32; 4] },
+    Float { factor: bool, value: f32 },
+    Vector { vector: [f32; 3] },
+}
+
+priv struct dss_SocketSpec {
+    identifier: str,
+    name: str,
+    ty: i64,
+    flag: i64,
+    limit: i64,
+    in_out: i64,
+    idname: str,
+    value: Option<dss_SocketValueSpec>,
+    linked: bool,
+}
+
+priv fn dss_socket_input(name: str, ty: i64, idname: str) -> dss_SocketSpec {
+    return dss_SocketSpec {
+        identifier: name.clone(),
+        name: name.clone(),
+        ty: ty,
+        flag: 64i64,
+        limit: 1i64,
+        in_out: 1i64,
+        idname: idname.clone(),
+        value: .None,
+        linked: false,
+    }
+}
+
+priv fn dss_SocketSpec.set_value(mut s: dss_SocketSpec, value: dss_SocketValueSpec) {
+    s.value = .Some(value)
+}
+
+priv fn dss_SocketSpec.mark_linked(mut s: dss_SocketSpec) {
+    s.linked = true
+    s.flag = s.flag | 4i64
+}
+
+priv fn dss_spec_factor(name: str, value: f32) -> dss_SocketSpec {
+    let s = dss_socket_input(name, 0i64, "NodeSocketFloatFactor")
+    s.set_value(.Float { factor: true, value: value })
+    return s
+}
+
+priv fn dss_spec_scalar(name: str, value: f32) -> dss_SocketSpec {
+    let s = dss_socket_input(name, 0i64, "NodeSocketFloat")
+    s.set_value(.Float { factor: false, value: value })
+    return s
+}
+
+priv fn dss_spec_scalar_id(name: str, idname: str, value: f32) -> dss_SocketSpec {
+    let s = dss_socket_input(name, 0i64, idname)
+    s.set_value(.Float { factor: false, value: value })
+    return s
+}
+
+priv fn dss_spec_color(name: str, color: [f32; 4]) -> dss_SocketSpec {
+    let s = dss_socket_input(name, 2i64, "NodeSocketColor")
+    s.set_value(.Color { color: color })
+    return s
+}
+
+priv fn dss_spec_vector(name: str, vector: [f32; 3]) -> dss_SocketSpec {
+    let s = dss_socket_input(name, 1i64, "NodeSocketVector")
+    s.set_value(.Vector { vector: vector })
+    return s
+}
+
+priv fn dss_spec_bool(name: str, value: bool) -> dss_SocketSpec {
+    let s = dss_socket_input(name, 4i64, "NodeSocketBool")
+    s.set_value(.Bool { v: value })
+    return s
+}
+
+priv fn dss_add_socket(
+    mut edit: Edit,
+    material_id: u64,
+    node_key: Key,
+    list: str,
+    spec: dss_SocketSpec,
+) -> Result<Key, ShimError> {
+    let key = edit.add(material_id, "bNodeSocket", 1u64)?
+    let flag = if spec.linked {
+        spec.flag | 4i64
+    } else {
+        spec.flag
+    }
+    edit.string(key, "identifier", spec.identifier)?
+    edit.string(key, "name", spec.name)?
+    edit.int(key, "type", spec.ty)?
+    edit.int(key, "flag", flag)?
+    edit.int(key, "limit", spec.limit)?
+    edit.int(key, "in_out", spec.in_out)?
+    edit.string(key, "idname", spec.idname)?
+    match spec.value {
+        .Some(value) => {
+            let value_key = match value {
+                .Color { color } => {
+                    let vkey = edit.add(material_id, "bNodeSocketValueRGBA", 1u64)?
+                    edit.floats(vkey, "value", [color[0], color[1], color[2], color[3]])?
+                    vkey
+                }
+                .Float { factor, value } => {
+                    let vkey = edit.add(material_id, "bNodeSocketValueFloat", 1u64)?
+                    if factor {
+                        edit.int(vkey, "subtype", 15i64)?
+                    } else {
+                        edit.int(vkey, "subtype", 0i64)?
+                    }
+                    edit.floats(vkey, "value", [value])?
+                    edit.floats(vkey, "min", [0.0f32])?
+                    if factor {
+                        edit.floats(vkey, "max", [1.0f32])?
+                    } else {
+                        edit.floats(vkey, "max", [std.f32.MAX])?
+                    }
+                    vkey
+                }
+                .Bool { v } => {
+                    let vkey = edit.add(material_id, "bNodeSocketValueBoolean", 1u64)?
+                    if v {
+                        edit.int(vkey, "value", 1i64)?
+                    } else {
+                        edit.int(vkey, "value", 0i64)?
+                    }
+                    vkey
+                }
+                .Vector { vector } => {
+                    let vkey = edit.add(material_id, "bNodeSocketValueVector", 1u64)?
+                    edit.int(vkey, "subtype", 0i64)?
+                    edit.floats(vkey, "value", [vector[0], vector[1], vector[2], 0.0f32])?
+                    edit.floats(vkey, "min", [std.f32.MIN])?
+                    edit.floats(vkey, "max", [std.f32.MAX])?
+                    edit.int(vkey, "dimensions", 3i64)?
+                    vkey
+                }
+            }
+            edit.ptr(key, "default_value", value_key.old)?
+        }
+        .None => {}
+    }
+    edit.push(node_key, list, key)?
+    return .Ok(key)
+}
+
+pub fn write_shader_tree(
+    mut edit: Edit,
+    material_id: u64,
+    base_color: [f32; 4],
+    roughness: f32,
+    metallic: f32,
+) -> Result<Key, ShimError> {
+    let tree = edit.add(material_id, "bNodeTree", 1u64)?
+    edit.string(tree, "id.name", "NTShader Nodetree")?
+    edit.int(tree, "id.flag", 1024i64)?
+    edit.int(tree, "id.us", 1i64)?
+    edit.string(tree, "idname", "ShaderNodeTree")?
+    edit.int(tree, "type", 0i64)?
+    edit.int(tree, "next_node_identifier_seed", 3i64)?
+    edit.int(tree, "default_group_node_width", 140i64)?
+    edit.ptr(tree, "owner_id", material_id)?
+
+    let output = edit.add(material_id, "bNode", 1u64)?
+    edit.string(output, "name", "Material Output")?
+    edit.string(output, "idname", "ShaderNodeOutputMaterial")?
+    edit.int(output, "type", 124i64)?
+    edit.int(output, "flag", 65603i64)?
+    edit.int(output, "identifier", 1i64)?
+    edit.floats(output, "location", [200.0f32, 100.0f32])?
+    edit.floats(output, "locx", [200.0f32])?
+    edit.floats(output, "locy", [100.0f32])?
+    edit.floats(output, "width", [140.0f32])?
+    edit.floats(output, "height", [100.0f32])?
+    edit.floats(output, "color", [0.608f32, 0.608f32, 0.608f32])?
+    edit.push(tree, "nodes", output)?
+
+    let surface_spec = dss_socket_input("Surface", 3i64, "NodeSocketShader")
+    surface_spec.mark_linked()
+    let surface = dss_add_socket(mut edit, material_id, output, "inputs", surface_spec)?
+    let volume_spec = dss_socket_input("Volume", 3i64, "NodeSocketShader")
+    dss_add_socket(mut edit, material_id, output, "inputs", volume_spec)?
+    let displacement_spec = dss_spec_vector("Displacement", [0.0f32, 0.0f32, 0.0f32])
+    dss_add_socket(mut edit, material_id, output, "inputs", displacement_spec)?
+    let thickness_spec = dss_spec_scalar("Thickness", 0.0f32)
+    dss_add_socket(mut edit, material_id, output, "inputs", thickness_spec)?
+
+    let principled = edit.add(material_id, "bNode", 1u64)?
+    edit.string(principled, "name", "Principled BSDF")?
+    edit.string(principled, "idname", "ShaderNodeBsdfPrincipled")?
+    edit.int(principled, "type", 193i64)?
+    edit.int(principled, "flag", 65555i64)?
+    edit.int(principled, "identifier", 2i64)?
+    edit.int(principled, "ui_order", 0i64)?
+    edit.int(principled, "custom1", 4i64)?
+    edit.int(principled, "custom2", 6i64)?
+    edit.floats(principled, "location", [-200.0f32, 100.0f32])?
+    edit.floats(principled, "locx", [-200.0f32])?
+    edit.floats(principled, "locy", [100.0f32])?
+    edit.floats(principled, "width", [240.0f32])?
+    edit.floats(principled, "height", [100.0f32])?
+    edit.floats(principled, "color", [0.608f32, 0.608f32, 0.608f32])?
+    edit.push(tree, "nodes", principled)?
+
+    let spec = dss_spec_color("Base Color", base_color)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Metallic", metallic)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Roughness", roughness)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar("IOR", 1.5f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Alpha", 1.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_bool("Thin Wall", false)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_vector("Normal", [0.0f32, 0.0f32, 0.0f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar("Weight", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Diffuse Roughness", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Subsurface Weight", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_vector("Subsurface Radius", [1.0f32, 0.2f32, 0.1f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar_id("Subsurface Scale", "NodeSocketFloatDistance", 0.005f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Subsurface IOR", 1.4f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Subsurface Anisotropy", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Specular IOR Level", 0.5f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_color("Specular Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Anisotropic", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Anisotropic Rotation", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_vector("Tangent", [0.0f32, 0.0f32, 0.0f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Transmission Weight", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Transmission Dispersion Scale", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar_id("Transmission Dispersion Abbe Number", "NodeSocketFloat", 20.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Coat Weight", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Coat Roughness", 0.03f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar("Coat IOR", 1.5f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_color("Coat Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_vector("Coat Normal", [0.0f32, 0.0f32, 0.0f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Sheen Weight", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_factor("Sheen Roughness", 0.5f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_color("Sheen Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_color("Emission Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar("Emission Strength", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar_id("Thin Film Thickness", "NodeSocketFloatWavelength", 0.0f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+    spec = dss_spec_scalar("Thin Film IOR", 1.33f32)
+    dss_add_socket(mut edit, material_id, principled, "inputs", spec)?
+
+    let bsdf_spec = dss_SocketSpec {
+        identifier: "BSDF",
+        name: "BSDF",
+        ty: 3i64,
+        flag: 68i64,
+        limit: 4095i64,
+        in_out: 2i64,
+        idname: "NodeSocketShader",
+        value: .None,
+        linked: true,
+    }
+    let bsdf = dss_add_socket(mut edit, material_id, principled, "outputs", bsdf_spec)?
+
+    let link = edit.add(material_id, "bNodeLink", 1u64)?
+    edit.ptr(link, "fromnode", principled.old)?
+    edit.ptr(link, "tonode", output.old)?
+    edit.ptr(link, "fromsock", bsdf.old)?
+    edit.ptr(link, "tosock", surface.old)?
+    edit.int(link, "flag", 2i64)?
+    edit.int(link, "multi_input_socket_index", 0i64)?
+    edit.push(tree, "links", link)?
+    edit.ptr(surface, "link", link.old)?
+    edit.ptr(bsdf, "link", link.old)?
+    return .Ok(tree)
+}
+
+priv fn dss_object_mesh_handle(eng: NativeEngine, object: Handle) -> Result<Option<Handle>, ShimError> {
+    let value = eng.value(object)?
+    let mesh_old: Option<u64> = .None
+    match value.follow("data") {
+        .Some(data) => {
+            if dss_is_geometry_type(data.ty) {
+                mesh_old = .Some(data.old)
+            }
+        }
+        .None => {}
+    }
+    match mesh_old {
+        .Some(old) => {
+            return .Ok(.Some(eng.handle(Key.id(old))?))
+        }
+        .None => {
+            return .Ok(.None)
+        }
+    }
+}
+
+priv fn dss_id_block_is_linked(eng: NativeEngine, handle: Handle) -> Result<bool, ShimError> {
+    let value = eng.value(handle)?
+    let id_opt: Option<ba_blend.Value> = if value.ty == "ID" {
+        .Some(value)
+    } else {
+        value.field("id")
+    }
+    match id_opt {
+        .Some(id) => {
+            return .Ok(id.ptr("lib") != 0u64)
+        }
+        .None => {
+            return .Ok(false)
+        }
+    }
+}
+
+priv fn dss_is_slot_owner_kind(kind: Kind) -> bool {
+    return kind == Kind.Mesh || kind == Kind.Curves || kind == Kind.Volume
+        || kind == Kind.PointCloud || kind == Kind.Object
+}
+
+pub fn NativeEngine.material_slots(eng: NativeEngine, handle: Handle) -> Result<Vec<Option<Handle>>, ShimError> {
+    let kind = eng.kind(handle)?
+    let materials = {
+        let value = eng.value(handle)?
+        let blend = value.file
+        match kind {
+            .Mesh | .Curves | .Volume | .PointCloud => {
+                dss_mesh_materials_value(blend, value)
+            }
+            .Object => {
+                dss_object_materials_value(blend, value)
+            }
+            _ => {
+                return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+            }
+        }
+    }
+    let out = Vec.with_capacity<Option<Handle>>(materials.len())
+    let i = 0u64
+    while i < materials.len() {
+        out.push(dss_resolve_material(eng, materials[i]))
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+pub fn NativeEngine.append_material(mut eng: NativeEngine, handle: Handle, material: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    dss_check_material(eng, material)?
+    let kind = eng.kind(handle)?
+    if !dss_is_slot_owner_kind(kind) {
+        return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+    }
+    eng.writable(handle)?
+    let object_only = false
+    if kind == Kind.Object {
+        match dss_object_mesh_handle(eng, handle)? {
+            .Some(mesh) => {
+                object_only = dss_id_block_is_linked(eng, mesh)?
+                if !object_only {
+                    eng.writable(mesh)?
+                }
+            }
+            .None => {}
+        }
+    }
+    eng.check_driven(handle, "material_slots")?
+    let object_id = handle.old()
+    let material_id = material.old()
+    return eng.edit { mut edit =>
+        match kind {
+            .Mesh | .Curves | .Volume | .PointCloud => {
+                return dss_append_mesh_slot_edit(mut edit, object_id, material_id)
+            }
+            .Object => {
+                return dss_append_object_slot_edit(mut edit, object_id, material_id, object_only)
+            }
+            _ => {
+                return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+            }
+        }
+    }
+}
+
+pub fn NativeEngine.append_empty_material_slot(mut eng: NativeEngine, handle: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let kind = eng.kind(handle)?
+    if !dss_is_slot_owner_kind(kind) {
+        return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+    }
+    eng.writable(handle)?
+    let object_only = false
+    if kind == Kind.Object {
+        match dss_object_mesh_handle(eng, handle)? {
+            .Some(mesh) => {
+                object_only = dss_id_block_is_linked(eng, mesh)?
+                if !object_only {
+                    eng.writable(mesh)?
+                }
+            }
+            .None => {}
+        }
+    }
+    eng.check_driven(handle, "material_slots")?
+    let object_id = handle.old()
+    return eng.edit { mut edit =>
+        match kind {
+            .Mesh | .Curves | .Volume | .PointCloud => {
+                return dss_append_mesh_slot_edit(mut edit, object_id, 0u64)
+            }
+            .Object => {
+                return dss_append_object_slot_edit(mut edit, object_id, 0u64, object_only)
+            }
+            _ => {
+                return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+            }
+        }
+    }
+}
+
+pub fn NativeEngine.clear_materials(mut eng: NativeEngine, handle: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let count = eng.material_slots(handle)?.len()
+    let index = count
+    while index > 0u64 {
+        index -= 1u64
+        eng.remove_material_slot(handle, index)?
+    }
+    return .Ok(())
+}
+
+pub fn NativeEngine.remove_material_slot(
+    mut eng: NativeEngine,
+    handle: Handle,
+    index: u64,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let kind = eng.kind(handle)?
+    if !dss_is_slot_owner_kind(kind) {
+        return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+    }
+    eng.writable(handle)?
+    if kind == Kind.Object {
+        match dss_object_mesh_handle(eng, handle)? {
+            .Some(mesh) => {
+                let mesh_count = dss_mesh_slots_edit_from_blend(eng.document(), mesh.old()).len()
+                if index < mesh_count {
+                    eng.writable(mesh)?
+                }
+            }
+            .None => {}
+        }
+    }
+    eng.check_driven(handle, "material_slots[${index}]")?
+    let id = handle.old()
+    return eng.edit { mut edit =>
+        match kind {
+            .Mesh | .Curves | .Volume | .PointCloud => {
+                return dss_remove_mesh_slot_edit(mut edit, id, index)
+            }
+            .Object => {
+                return dss_remove_object_slot_edit(mut edit, id, index)
+            }
+            _ => {
+                return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+            }
+        }
+    }
+}
+
+pub fn NativeEngine.set_material_slot(
+    mut eng: NativeEngine,
+    handle: Handle,
+    index: u64,
+    material: Option<Handle>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    match material {
+        .Some(mat) => {
+            dss_check_material(eng, mat)?
+        }
+        .None => {}
+    }
+    let kind = eng.kind(handle)?
+    if !dss_is_slot_owner_kind(kind) {
+        return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+    }
+    eng.writable(handle)?
+    let force_object = false
+    if kind == Kind.Object {
+        match dss_object_mesh_handle(eng, handle)? {
+            .Some(mesh) => {
+                let linked_slot = {
+                    let value = eng.value(handle)?
+                    let linked = false
+                    match value.data_bytes("matbits") {
+                        .Some(bits) => {
+                            if index < bits.len() && bits[index] != 0u8 {
+                                linked = true
+                            }
+                        }
+                        .None => {}
+                    }
+                    linked
+                }
+                if linked_slot || dss_id_block_is_linked(eng, mesh)? {
+                    force_object = true
+                } else {
+                    eng.writable(mesh)?
+                }
+            }
+            .None => {}
+        }
+    }
+    eng.check_driven(handle, "material_slots[${index}].material")?
+    let id = handle.old()
+    let material_id: u64 = match material {
+        .Some(h) => h.old()
+        .None => 0u64
+    }
+    return eng.edit { mut edit =>
+        match kind {
+            .Mesh | .Curves | .Volume | .PointCloud => {
+                return dss_set_mesh_slot_edit(mut edit, id, index, material_id)
+            }
+            .Object => {
+                return dss_set_object_slot_edit(mut edit, id, index, material_id, force_object)
+            }
+            _ => {
+                return .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+            }
+        }
+    }
+}
+
+pub fn NativeEngine.material_slot_link(
+    eng: NativeEngine,
+    handle: Handle,
+    index: u64,
+) -> Result<str, ShimError> {
+    if eng.kind(handle)? != Kind.Object {
+        return .Ok("DATA")
+    }
+    let value = eng.value(handle)?
+    let linked = false
+    match value.data_bytes("matbits") {
+        .Some(bits) => {
+            if index < bits.len() && bits[index] != 0u8 {
+                linked = true
+            }
+        }
+        .None => {}
+    }
+    if linked {
+        return .Ok("OBJECT")
+    }
+    return .Ok("DATA")
+}
+
+pub fn NativeEngine.set_material_slot_link(
+    mut eng: NativeEngine,
+    handle: Handle,
+    index: u64,
+    link: str,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let to_object = match link {
+        "OBJECT" => true
+        "DATA" => false
+        _ => {
+            return .Err(ShimError.value("MaterialSlot.link expects 'DATA' or 'OBJECT', got '${link}'"))
+        }
+    }
+    if eng.kind(handle)? != Kind.Object {
+        return .Err(ShimError.read_only("MaterialSlot.link can only be set on an Object"))
+    }
+    eng.writable(handle)?
+    let count = eng.material_slots(handle)?.len()
+    if index >= count {
+        return .Err(ShimError.range("material slot index ${index} out of range (0..${count})"))
+    }
+    let object_id = handle.old()
+    return eng.edit { mut e =>
+        let ob_key = Key.id(object_id)
+        let new_totcol: u64 = 0u64
+        let old_mat_ptr: u64 = 0u64
+        let old_matbits_ptr: u64 = 0u64
+        let mats = Vec.new<u64>()
+        let bits = Vec.new<u8>()
+        {
+            let value = e.value(ob_key)?
+            let old_totcol = std.num.max(value.int("totcol"), 0i64).to_u64()
+            new_totcol = std.num.max(old_totcol, count)
+            old_mat_ptr = value.ptr("mat")
+            old_matbits_ptr = value.ptr("matbits")
+            if old_mat_ptr != 0u64 {
+                match value.data_bytes("mat") {
+                    .Some(raw) => {
+                        let chunks = raw.len() / 8u64
+                        let k = 0u64
+                        while k < chunks {
+                            mats.push(std.bytes.load_u64_le(raw, k * 8u64))
+                            k += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            dss_resize_u64(mut mats, new_totcol, 0u64)
+            if old_matbits_ptr != 0u64 {
+                match value.data_bytes("matbits") {
+                    .Some(raw) => {
+                        let k = 0u64
+                        while k < raw.len() {
+                            bits.push(raw[k])
+                            k += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            dss_resize_u8(mut bits, new_totcol, 0u8)
+            if to_object {
+                bits[index] = 1u8
+            } else {
+                bits[index] = 0u8
+            }
+        }
+        if old_mat_ptr != 0u64 {
+            let _ = e.delete(Key.data(object_id, old_mat_ptr))
+        }
+        if old_matbits_ptr != 0u64 {
+            let _ = e.delete(Key.data(object_id, old_matbits_ptr))
+        }
+        let mat_bytes = Vec.with_capacity<u8>(mats.len() * 8u64)
+        let mi = 0u64
+        while mi < mats.len() {
+            mat_bytes.push_u64_le(mats[mi])
+            mi += 1u64
+        }
+        let mat_block = e.raw(object_id, mat_bytes.view_of())?
+        let bits_block = e.raw(object_id, bits.view_of())?
+        e.ptr(ob_key, "mat", mat_block.old)?
+        e.ptr(ob_key, "matbits", bits_block.old)?
+        e.int(ob_key, "totcol", new_totcol.to_i64())?
+        return .Ok(())
+    }
+}
+
+pub fn NativeEngine.enable_nodes(mut eng: NativeEngine, handle: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.kind(handle)? != Kind.Material {
+        return .Err(ShimError.value("expected a material"))
+    }
+    eng.writable(handle)?
+    eng.check_driven(handle, "use_nodes")?
+    let has_tree = false
+    let color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let roughness: f32 = 0.0f32
+    let metallic: f32 = 0.0f32
+    {
+        let value = eng.value(handle)?
+        match value.follow("nodetree") {
+            .Some(tree) => {
+                has_tree = tree.ty == "bNodeTree"
+            }
+            .None => {}
+        }
+        color[0] = value.float("r")
+        color[1] = value.float("g")
+        color[2] = value.float("b")
+        color[3] = value.float("a")
+        roughness = value.float("roughness")
+        metallic = value.float("metallic")
+    }
+    let defaults = color[0] == 0.0f32 && color[1] == 0.0f32 && color[2] == 0.0f32 && color[3] == 0.0f32
+    if defaults {
+        color[0] = 0.8f32
+        color[1] = 0.8f32
+        color[2] = 0.8f32
+        color[3] = 1.0f32
+        if roughness == 0.0f32 {
+            roughness = 0.5f32
+        }
+    }
+    let material_id = handle.old()
+    return eng.edit { mut edit =>
+        let key = Key.id(material_id)
+        if has_tree {
+            edit.int(key, "use_nodes", 1i64)?
+            return .Ok(())
+        }
+        let tree = write_shader_tree(mut edit, material_id, color, roughness, metallic)?
+        edit.ptr(key, "nodetree", tree.old)?
+        edit.int(key, "use_nodes", 1i64)?
+        if defaults {
+            edit.floats(key, "r", [color[0]])?
+            edit.floats(key, "g", [color[1]])?
+            edit.floats(key, "b", [color[2]])?
+            edit.floats(key, "a", [color[3]])?
+            edit.floats(key, "roughness", [roughness])?
+        }
+        return .Ok(())
+    }
+}
+
+pub fn NativeEngine.material_indices(eng: NativeEngine, mesh: Handle) -> Result<Vec<u64>, ShimError> {
+    if eng.kind(mesh)? != Kind.Mesh {
+        return .Err(ShimError.value("expected a mesh"))
+    }
+    let blend = eng.document()
+    let mesh_data = lift_blend(blend.mesh(mesh.old()))?
+    let indices = mesh_data.material_indices
+    let out = Vec.with_capacity<u64>(indices.len())
+    let i = 0u64
+    while i < indices.len() {
+        out.push(std.num.max(indices[i], 0i32).to_u64())
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+pub fn NativeEngine.set_material_index(
+    mut eng: NativeEngine,
+    mesh: Handle,
+    face: u64,
+    slot: u64,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.kind(mesh)? != Kind.Mesh {
+        return .Err(ShimError.value("expected a mesh"))
+    }
+    eng.writable(mesh)?
+    eng.check_driven(mesh, "polygons[${face}].material_index")?
+    let slot_count = dss_mesh_slots_edit_from_blend(eng.document(), mesh.old()).len()
+    if (slot_count == 0u64 && slot != 0u64) || (slot_count != 0u64 && slot >= slot_count) {
+        return .Err(dss_range_error("material slot index out of range"))
+    }
+    if slot > std.i32.MAX.to_u64() {
+        return .Err(dss_range_error("material slot index out of range"))
+    }
+    let mesh_id = mesh.old()
+    return eng.edit { mut edit =>
+        let indices = {
+            let mesh_data = lift_blend(edit.file().mesh(mesh_id))?
+            mesh_data.material_indices
+        }
+        if face >= indices.len() {
+            return .Err(dss_index_error("face index out of range"))
+        }
+        indices[face] = slot.to_i32()
+        return dss_write_face_indices(mut edit, mesh_id, indices.view_of())
+    }
+}
+
+pub fn NativeEngine.set_face_material(
+    mut eng: NativeEngine,
+    mesh: Handle,
+    face: u64,
+    slot: u64,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    return eng.set_material_index(mesh, face, slot)
+}
+
+priv fn dss_mesh_slots_edit_from_blend(blend: ba_blend.Blend, mesh_id: u64) -> Vec<u64> {
+    match blend.get(mesh_id) {
+        .Some(value) => {
+            if dss_is_geometry_type(value.ty) {
+                return dss_mesh_materials_value(blend, value)
+            }
+        }
+        .None => {}
+    }
+    return Vec.new<u64>()
+}

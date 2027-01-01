@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.session.source
+
+pub struct SaveReservation {
+    pub path: str,
+    pub source_hash: str,
+    pub lease: Option<ba_commands.svc.types.EditLease>,
+}
+
+priv fn error(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(
+        "Edit source: ${msg}",
+        "Use session.open --path SHOT_ID or ba edit verify to check the project's sources.",
+    )
+}
+
+/// The file `path` names, what the edit project reports about it and the access the session
+/// gets. A path outside an edit project is opened as it is.
+pub fn check_open(
+    ctx: ba_commands.state.CommandContext,
+    path: str,
+    read_only: bool,
+) -> Result<(str, std.json.Value, ba_commands.state.SceneAccess), ba_protocol.CommandError>
+needs { ba_commands.svc.media.EditSvc } {
+    let rd = read_only || ctx.state.render_replica
+    let status = ba_commands.svc.media.EditSvc.check_lineage(path)?
+    if !status.managed {
+        let report = if rd {
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "read_only", ba_commands.jv.bool_v(true))
+            o
+        } else {
+            ba_commands.jv.null_v()
+        }
+        return .Ok((
+            path.clone(),
+            report,
+            ba_commands.state.SceneAccess {
+                lease: .None,
+                read_only: rd,
+                stale: .None,
+            },
+        ))
+    }
+
+    let eff_rd = rd || status.read_only
+    let lease_opt: Option<ba_commands.svc.types.EditLease> = status.lease.clone()
+    let owner_ok = match lease_opt.clone() {
+        .Some(l) => l.owner == ctx.state.session_id,
+        .None => false,
+    }
+    if !owner_ok {
+        lease_opt = ba_commands.svc.media.EditSvc.acquire_lease(
+            path,
+            ctx.state.session_id,
+            eff_rd,
+        )?
+    }
+
+    let stale_opt: Option<str> = status.stale_path.clone()
+
+    let rep = ba_commands.jv.obj()
+    ba_commands.jv.set(mut rep, "managed", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut rep, "read_only", ba_commands.jv.bool_v(eff_rd))
+    if !status.source_hash.is_empty() {
+        ba_commands.jv.set(
+            mut rep,
+            "blake3",
+            ba_commands.jv.str_v(status.source_hash.clone()),
+        )
+    }
+    match stale_opt.clone() {
+        .Some(canonical) => {
+            let sc = ba_commands.jv.obj()
+            ba_commands.jv.set(mut sc, "canonical", ba_commands.jv.str_v(canonical))
+            ba_commands.jv.set(mut rep, "stale_scene", move sc)
+        }
+        .None => ()
+    }
+
+    match stale_opt.clone() {
+        .Some(canonical) => {
+            let msg = "stale scene ${path}. Reopen ${canonical} with session.open --path ${path}"
+            return .Err(error(msg).with_details(rep))
+        }
+        .None => ()
+    }
+
+    let access = ba_commands.state.SceneAccess {
+        lease: lease_opt,
+        read_only: eff_rd,
+        stale: stale_opt,
+    }
+    .Ok((path.clone(), rep, access))
+}
+
+/// The project's report, beside the command's own result fields.
+pub fn attach(mut result: std.json.Value, report: std.json.Value) {
+    for (k, v) in ba_commands.jv.entries(report) {
+        ba_commands.jv.set(mut result, k, v.clone())
+    }
+}
+
+/// Remember which source the open file was read from, when the project hashed it.
+pub fn record_opened(
+    mut ctx: ba_commands.state.CommandContext,
+    report: std.json.Value,
+) {
+    let file = ctx.engine.file_path()
+    match ba_commands.jv.str_at(report, "blake3") {
+        .Some(hash) => {
+            let source_file = file.clone()
+            ctx.state.loaded_source = .Some(ba_commands.state.LoadedSource {
+                file: file,
+                source: source_file,
+                hash: hash,
+            })
+        }
+        .None => {
+            ctx.state.loaded_source = .None
+        }
+    }
+}
+
+/// `path` as the session keeps it and writes it: absolute, relative paths resolved against
+/// the working directory, with its dots folded. Nothing is looked up on disk.
+pub fn absolute(path: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    match ba_commands.path.absolutize(path) {
+        .Ok(abs) => .Ok(ba_commands.path.normalize(abs)),
+        .Err(e) => .Err(ba_commands.jv.err_val(
+            "'${path}' does not name a file: ${e}",
+        )),
+    }
+}
+
+/// Whether the session may write `path`, and for a shot of an edit project the save
+/// reservation it holds.
+pub fn check_save(
+    ctx: ba_commands.state.CommandContext,
+    path: str,
+) -> Result<Option<SaveReservation>, ba_protocol.CommandError>
+needs { ba_commands.svc.media.EditSvc } {
+    match ctx.state.access.stale.clone() {
+        .Some(canonical) => {
+            return .Err(error("stale scene: reopen ${canonical} before saving"))
+        }
+        .None => ()
+    }
+    if ctx.state.access.read_only {
+        return .Err(error("read_only session: reopen for editing before saving"))
+    }
+    if ctx.state.staging_save {
+        return .Ok(.None)
+    }
+
+    let status = ba_commands.svc.media.EditSvc.check_lineage(path)?
+    if !status.managed {
+        return .Ok(.None)
+    }
+    match status.stale_path.clone() {
+        .Some(canonical) => {
+            return .Err(error("stale scene: reopen ${canonical} before saving"))
+        }
+        .None => ()
+    }
+    if status.read_only {
+        return .Err(error("read_only project: reopen for editing before saving"))
+    }
+
+    let hash: str = if !status.source_hash.is_empty() {
+        status.source_hash.clone()
+    } else {
+        match ctx.state.loaded_source.clone() {
+            .Some(ls) => ls.hash,
+            .None => "",
+        }
+    }
+
+    .Ok(.Some(SaveReservation {
+        path: path.clone(),
+        source_hash: hash,
+        lease: status.lease.clone(),
+    }))
+}
+
+/// The session's access after the file was written, and for a shot its lineage.
+pub fn record_saved(
+    mut ctx: ba_commands.state.CommandContext,
+    save: Option<SaveReservation>,
+    copy: bool,
+    mut result: std.json.Value,
+) needs { ba_commands.svc.media.EditSvc } {
+    match save {
+        .Some(s) => {
+            if !copy {
+                ctx.state.access.lease = s.lease.clone()
+            }
+            let res = ba_commands.svc.media.EditSvc.record_save(s.path, s.source_hash)
+            match res {
+                .Ok(()) => {
+                    if !copy {
+                        let file = ctx.engine.file_path()
+                        ctx.state.loaded_source = .Some(ba_commands.state.LoadedSource {
+                            file: file,
+                            source: s.path.clone(),
+                            hash: s.source_hash.clone(),
+                        })
+                    }
+                    let rep = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut rep, "managed", ba_commands.jv.bool_v(true))
+                    if !s.source_hash.is_empty() {
+                        ba_commands.jv.set(
+                            mut rep,
+                            "blake3",
+                            ba_commands.jv.str_v(s.source_hash.clone()),
+                        )
+                    }
+                    attach(mut result, rep)
+                }
+                .Err(e) => {
+                    let w = ba_commands.jv.obj()
+                    ba_commands.jv.set(
+                        mut w,
+                        "reason",
+                        ba_commands.jv.str_v("lineage_not_recorded"),
+                    )
+                    ba_commands.jv.set(mut w, "detail", ba_commands.jv.str_v(e.message))
+                    let arr = ba_commands.jv.arr()
+                    ba_commands.jv.push(mut arr, move w)
+                    ba_commands.jv.set(mut result, "source_warnings", move arr)
+                }
+            }
+        }
+        .None => {
+            if !copy && !ctx.state.staging_save {
+                ctx.state.loaded_source = .None
+                ctx.state.access = ba_commands.state.SceneAccess.default_access()
+            }
+        }
+    }
+}
+
+/// Release the edit lease the session currently holds, if any.
+pub fn release_current(
+    mut ctx: ba_commands.state.CommandContext,
+) needs { ba_commands.svc.media.EditSvc } {
+    let lease = std.mem.take(mut ctx.state.access.lease)
+    match lease {
+        .Some(l) => {
+            ba_commands.svc.media.EditSvc.release_lease(l)
+        }
+        .None => ()
+    }
+}

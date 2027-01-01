@@ -1,0 +1,381 @@
+namespace ba_snow_gpu
+
+// Tests for the 110 portable snow GPU kernels: Slang source freshness and
+// codegen emission, deterministic revision fingerprint, and a CPU dispatch
+// smoke check for 2D ROW=65535 indirect layout plans.
+
+priv fn sht_write_text(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to write shader file '${path}'")
+            false
+        }
+    }
+    assert ok
+}
+
+priv fn sht_verify_entry(entry: ShaderSourceEntry) needs { std.sys.Stdio } {
+    if entry.expected_hash.len() != 64u64 {
+        std.sys.Stdio.eprintln("stale shader source '${entry.name}': expected hash has ${entry.expected_hash.len()} bytes")
+        assert false
+    }
+    let actual_hash = kc_blake3_hex(entry.slang)
+    if actual_hash != entry.expected_hash {
+        std.sys.Stdio.eprintln("stale shader source '${entry.name}': expected ${entry.expected_hash}, got ${actual_hash}")
+        assert false
+    }
+    let artifact = kernel_artifact(entry.name) catch {
+        e => {
+            std.sys.Stdio.eprintln("kernel_artifact('${entry.name}') failed: ${e.message()}")
+            assert false
+            ("", "", "", [1u32, 1u32, 1u32], 0u32)
+        }
+    }
+    let (artifact_hash, msl, spv_b64, workgroup, _param_words) = artifact
+    if artifact_hash != entry.expected_hash {
+        std.sys.Stdio.eprintln("stale generated artifact hash for '${entry.name}'")
+        assert false
+    }
+    if msl.is_empty() || spv_b64.is_empty() {
+        std.sys.Stdio.eprintln("empty generated shader artifact for '${entry.name}'")
+        assert false
+    }
+    let msl_ok = try {
+        graphics.shader_reflect.validate_msl(msl, "cs_main", graphics.shader_reflect.StageMask.compute())?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("invalid MSL for '${entry.name}': ${std.text.show(e)}")
+            false
+        }
+    }
+    assert msl_ok
+    let encoded = std.bytes.of_str(spv_b64)
+    let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("invalid base64 SPIR-V for '${entry.name}'")
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    let spv_ok = try {
+        let info = graphics.shader_reflect.parse_spirv(decoded.view_of())?
+        let want_stage = graphics.shader_reflect.StageMask.compute()
+        let found = false
+        for ep in info.entry_points {
+            if ep.name == "main" {
+                let size_ok = ep.has_local_size
+                    && ep.local_size[0u64] == workgroup[0u64]
+                    && ep.local_size[1u64] == workgroup[1u64]
+                    && ep.local_size[2u64] == workgroup[2u64]
+                let stage_ok = false
+                if ep.stage is .Some(stage) {
+                    stage_ok = stage.bits == want_stage.bits
+                }
+                if size_ok && stage_ok {
+                    found = true
+                } else {
+                    std.sys.Stdio.eprintln("SPIR-V 'main' entry mismatch for '${entry.name}'")
+                }
+            }
+        }
+        if !found {
+            std.sys.Stdio.eprintln("SPIR-V entry 'main' missing for '${entry.name}'")
+        }
+        found
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("invalid SPIR-V for '${entry.name}': ${std.text.show(e)}")
+            false
+        }
+    }
+    assert spv_ok
+    let sig_ok = try {
+        let sig = kernel_dispatch_signature(entry.name)?
+        if sig.escape is .Some(_) {
+            std.sys.Stdio.eprintln("kernel '${entry.name}' has a hand-written escape")
+            false
+        } else {
+            let (prog, _pw) = kernel_program(entry.name)?
+            let shared = prog.shared_bytes()
+            if shared > 32768u32 {
+                std.sys.Stdio.eprintln("kernel '${entry.name}' uses ${shared} shared bytes (limit 32768)")
+                false
+            } else {
+                true
+            }
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("kernel_dispatch_signature('${entry.name}') failed: ${e.message()}")
+            false
+        }
+    }
+    assert sig_ok
+}
+
+priv fn sht_compute_host_hash() -> Option<str> needs { std.sys.Fs } {
+    let dir = path_join("blood", "ba-snow-gpu")
+    let probe = path_join(dir.clone(), "solver.blood")
+    let present = try {
+        std.sys.Fs.exists(probe)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present {
+        return .None
+    }
+    let expected = host_source_files()
+    let known: Set<str> = Set.new<str>()
+    for name in expected {
+        known.insert(name.clone())
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return .None
+    }
+    for entry in entries {
+        let name = entry.name.clone()
+        if name.ends_with(".blood")
+            && !name.ends_with("_tests.blood")
+            && !name.starts_with("shaders_gen_")
+            && name != "revision_gen.blood"
+            && name != "package.blood"
+            && !known.contains(name)
+        {
+            return .Some("UNLISTED:${name}")
+        }
+    }
+    let h = std.hash.Blake3.new()
+    let nul = std.bytes.Bytes.new()
+    nul.push_byte(0u8)
+    for name in expected {
+        let path = path_join(dir, name)
+        let bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(bytes) = bytes_opt else {
+            return .None
+        }
+        let name_bytes = std.bytes.of_str(name)
+        h.update(name_bytes.view_of())
+        h.update(nul.view_of())
+        let len_bytes = std.bytes.Bytes.new()
+        len_bytes.push_u64_le(bytes.len())
+        h.update(len_bytes.view_of())
+        h.update(bytes.view_of())
+    }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+priv fn sht_shader_sources_test() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let emit_dir = std.sys.Env.var("BAKU_EMIT_SLANG_DIR") ?? ""
+    if !emit_dir.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(emit_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("failed to create BAKU_EMIT_SLANG_DIR '${emit_dir}'")
+                false
+            }
+        }
+        assert made
+        let host_hash = match sht_compute_host_hash() {
+            .Some(hh) => hh
+            .None => {
+                std.sys.Stdio.eprintln("EMIT_FAIL host_source_hash unavailable")
+                assert false
+                ""
+            }
+        }
+        if host_hash.len() != 64u64 {
+            std.sys.Stdio.eprintln("EMIT_FAIL invalid host_source_hash '${host_hash}'")
+            assert false
+        }
+        sht_write_text(path_join(emit_dir, "snow__host_source.hash"), host_hash)
+        let names = all_kernel_names()
+        assert names.len() == 110u64
+        let bad: u64 = 0u64
+        for name in names {
+            let res: Result<str, SnowError> = try {
+                let (prog, pw) = kernel_program(name)?
+                Result.Ok(kc_wrap_slang_ubo(prog, pw)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match res {
+                .Ok(slang) => {
+                    sht_write_text(path_join(emit_dir, "snow__${name}.slang"), slang)
+                    sht_write_text(path_join(emit_dir, "snow__${name}.hash"), kc_blake3_hex(slang))
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("EMIT_FAIL ${name}: ${e.message()}")
+                    bad += 1u64
+                }
+            }
+        }
+        if bad > 0u64 {
+            std.sys.Stdio.eprintln("EMIT_FAIL_TOTAL=${bad}/110")
+        }
+        assert bad == 0u64
+        return
+    }
+    if HOST_SOURCE_HASH.len() != 64u64 {
+        std.sys.Stdio.eprintln("stale HOST_SOURCE_HASH: expected 64 hex bytes, got ${HOST_SOURCE_HASH.len()} ('${HOST_SOURCE_HASH}')")
+        assert false
+    }
+    let host_opt = sht_compute_host_hash()
+    if host_opt is .Some(hh) {
+        if hh != HOST_SOURCE_HASH {
+            std.sys.Stdio.eprintln("stale HOST_SOURCE_HASH: revision_gen.blood has '${HOST_SOURCE_HASH}', computed '${hh}'")
+            assert false
+        }
+    }
+    let sources = all_shader_sources() catch {
+        e => {
+            std.sys.Stdio.eprintln("all_shader_sources failed: ${e.message()}")
+            assert false
+            Vec.new<ShaderSourceEntry>()
+        }
+    }
+    if sources.len() != 110u64 {
+        std.sys.Stdio.eprintln("expected 110 shader sources, got ${sources.len()}")
+    }
+    assert sources.len() == 110u64
+    for entry in sources {
+        sht_verify_entry(entry)
+    }
+}
+
+priv fn sht_frame_words(grid_capacity: u32) -> Vec<u32> {
+    let words: Vec<u32> = Vec.filled(32u64, 0u32)
+    words[19u64] = grid_capacity
+    move words
+}
+
+priv fn sht_counters_words(c0: u32, c1: u32, c2: u32, c3: u32, c11: u32) -> Vec<u32> {
+    let words: Vec<u32> = Vec.filled(16u64, 0u32)
+    words[0u64] = c0
+    words[1u64] = c1
+    words[2u64] = c2
+    words[3u64] = c3
+    words[11u64] = c11
+    move words
+}
+
+priv fn sht_check_arg(words: [u32], arg: u64, x: u32, y: u32, z: u32, w: u32) {
+    let base = arg * 4u64
+    assert words[base] == x
+    assert words[base + 1u64] == y
+    assert words[base + 2u64] == z
+    assert words[base + 3u64] == w
+}
+
+test "shader_sources freshness and codegen emitter for all 110 kernels" {
+    provide { std.sys.Host } {
+        sht_shader_sources_test()
+    }
+}
+
+test "revision is deterministic 32-byte blake3" {
+    let a = revision()
+    let b = revision()
+    let same = true
+    let nonzero = false
+    for i in 0u64..32u64 {
+        if a[i] != b[i] {
+            same = false
+        }
+        if a[i] != 0u8 {
+            nonzero = true
+        }
+    }
+    assert same
+    assert nonzero
+}
+
+test "dispatch_cpu smoke on layout_begin and layout_plan" {
+    let r = graphics.dispatch.cpu.Runner.new()
+    let begin_prog = prog_layout_begin()?
+    let begin_sig = r.set_kernel("layout_begin", move begin_prog)?
+    let plan_prog = prog_layout_plan()?
+    let plan_sig = r.set_kernel("layout_plan", move plan_prog)?
+
+    let begin_list = graphics.dispatch.List {}
+    begin_list.declare(move begin_sig)
+    let begin_counters = begin_list.push_resource("counters", 64u64, .Persistent)
+    let begin_words = sht_frame_words(20000000u32)
+    begin_list.compute(graphics.dispatch.Dispatch {
+        kernel: "layout_begin",
+        extent: .Groups { x: 1u32 },
+        bindings: [graphics.dispatch.Binding.read_write(3u32, 24u32, begin_counters)],
+        params: .Some(.Inline { words: move begin_words }),
+    })
+    let before_begin = sht_counters_words(111u32, 222u32, 4194241u32, 4194240u32, 7u32)
+    r.write("counters", before_begin.view_of())
+    r.run(begin_list)?
+    let after_begin = r.read("counters")?
+    assert after_begin[2u64] == 0u32
+    assert after_begin[3u64] == 0u32
+    assert after_begin[0u64] == 111u32
+    assert after_begin[1u64] == 222u32
+    assert after_begin[11u64] == 7u32
+
+    let plan_list = graphics.dispatch.List {}
+    plan_list.declare(move plan_sig)
+    let plan_counters = plan_list.push_resource("counters", 64u64, .Persistent)
+    let plan_args = plan_list.push_resource("args", 256u64, .Persistent)
+    let plan_words = sht_frame_words(20000000u32)
+    plan_list.compute(graphics.dispatch.Dispatch {
+        kernel: "layout_plan",
+        extent: .Groups { x: 1u32 },
+        bindings: [
+            graphics.dispatch.Binding.read_write(3u32, 23u32, plan_args),
+            graphics.dispatch.Binding.read_write(3u32, 24u32, plan_counters),
+        ],
+        params: .Some(.Inline { words: move plan_words }),
+    })
+
+    let c0 = 16777216u32
+    let c1 = 16776960u32
+    let c2 = 4194241u32
+    let c3 = 4194240u32
+    let setup = sht_counters_words(c0, c1, c2, c3, 0u32)
+    r.write("counters", setup.view_of())
+    r.run(plan_list)?
+    let args_large = r.read("args")?
+    assert args_large.len() == 64u64
+    sht_check_arg(args_large.view_of(), 0u64, 65535u32, 2u32, 1u32, 0u32)
+    sht_check_arg(args_large.view_of(), 1u64, 65535u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_large.view_of(), 2u64, 65535u32, 65u32, 1u32, 0u32)
+    sht_check_arg(args_large.view_of(), 3u64, 65535u32, 64u32, 1u32, 0u32)
+    sht_check_arg(args_large.view_of(), 4u64, 65535u32, 2u32, 1u32, 0u32)
+    sht_check_arg(args_large.view_of(), 5u64, 65535u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_large.view_of(), 6u64, 16384u32, 1u32, 1u32, 0u32)
+    let after_plan = r.read("counters")?
+    assert after_plan[11u64] == 4194240u32
+
+    let small = sht_counters_words(256u32, 1u32, 100u32, 10u32, 0u32)
+    r.write("counters", small.view_of())
+    r.run(plan_list)?
+    let args_small = r.read("args")?
+    assert args_small.len() == 64u64
+    sht_check_arg(args_small.view_of(), 0u64, 1u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_small.view_of(), 1u64, 1u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_small.view_of(), 2u64, 100u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_small.view_of(), 3u64, 10u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_small.view_of(), 4u64, 2u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_small.view_of(), 5u64, 1u32, 1u32, 1u32, 0u32)
+    sht_check_arg(args_small.view_of(), 6u64, 1u32, 1u32, 1u32, 0u32)
+}

@@ -1,0 +1,2819 @@
+namespace ba_anim.retarget
+
+// Retarget options, output QA diagnostics, hinge/hand anatomical calibration,
+// biomechanical projections, analytical two-bone leg IK, source resampling and
+// the full 5-pass .bmot -> MHR retargeting pipeline.
+
+@derive(Copy, Show)
+pub struct RetargetOptions {
+    /// Target frame rate (None keeps source fps).
+    pub target_fps: Option<f32> = .None
+    /// Apply SG5 + bidirectional One-Euro SO(3) smoothing before biomechanical projection.
+    pub smooth: bool = true
+    /// Pin stance feet to floor_z via 2-bone analytical leg IK and prevent floor penetration.
+    pub pin_contacts: bool = true
+    /// World/armature-space Z height of the floor plane in meters.
+    pub floor_z: f32 = 0.0f32
+    /// Explicit root trajectory scale override (None auto-scales by target/source leg length).
+    pub scale_override: Option<f32> = .None
+}
+
+// Quantitative floor-contact diagnostics on the retargeted MHR motion.
+@derive(Copy, Show)
+pub struct ContactQa {
+    pub floor_z: f32 = 0.0f32
+    pub stance_frames: u64 = 0u64
+    pub min_foot_z: f32 = 0.0f32
+    pub max_penetration_mm: f32 = 0.0f32
+    pub mean_stance_slip_mm: f32 = 0.0f32
+    pub max_stance_slip_mm: f32 = 0.0f32
+    pub pass: bool = false
+}
+
+// Quantitative biomechanical joint-limit diagnostics on the retargeted MHR motion.
+@derive(Show)
+pub struct AnatomyQa {
+    pub checked_frames: u64 = 0u64
+    pub backward_elbow_frames: u64 = 0u64
+    pub backward_knee_frames: u64 = 0u64
+    pub wrist_violation_frames: u64 = 0u64
+    pub min_elbow_flex_deg: f32 = 0.0f32
+    pub max_elbow_flex_deg: f32 = 0.0f32
+    pub min_knee_flex_deg: f32 = 0.0f32
+    pub max_knee_flex_deg: f32 = 0.0f32
+    pub max_wrist_flex_deg: f32 = 0.0f32
+    pub max_wrist_dev_deg: f32 = 0.0f32
+    pub max_forearm_twist_deg: f32 = 0.0f32
+    pub forearm_twist_bones_driven: u64 = 0u64
+    pub pass: bool = false
+}
+
+// Output of retarget_bmot_to_mhr.
+pub struct RetargetResult {
+    /// Retargeted .bmot v1 clip (RigKind::Mhr) storing exact pose-bone local
+    /// quaternions [x, y, z, w] for every bone of target plus metric Z-up root_pos.
+    pub mhr_clip: ba_anim.bmot.BmotClip
+    /// Name of the root translation bone on target ("root" on MHR 127/133, "pelvis" on Studio).
+    pub root_bone_name: str
+    /// Per-frame local translation L_root^T * (root_pos[f] - root_rest_head).
+    pub root_local_translations: Vec<[f32; 3]>
+    pub root_scale: f32
+    pub global_shift_z: f32
+    pub contact_qa: ContactQa
+    pub anatomy_qa: AnatomyQa
+}
+
+@derive(Copy)
+priv struct HingeCalibration {
+    priv u_upper: math.Vec3
+    priv u_lower: math.Vec3
+    /// Unit flexion axis in armature rest space (+angle = anatomical flexion).
+    priv axis: math.Vec3
+    priv rest_flex_rad: f32
+}
+
+@derive(Copy)
+priv struct HandCalibration {
+    priv u_distal: math.Vec3
+    /// Unit radio-ulnar flexion axis (+angle = palmar flexion).
+    priv flex_axis: math.Vec3
+    /// Unit dorso-palmar deviation axis (+angle = radial/ulnar deviation).
+    priv dev_axis: math.Vec3
+}
+
+priv struct rtv_FootGeom {
+    priv t_root: u64
+    priv hip_l_off: math.Vec3
+    priv hip_r_off: math.Vec3
+    priv u_th_l: math.Vec3
+    priv u_sh_l: math.Vec3
+    priv u_th_r: math.Vec3
+    priv u_sh_r: math.Vec3
+    priv t_l_upleg: Option<u64>
+    priv t_l_lowleg: Option<u64>
+    priv t_l_foot: Option<u64>
+    priv t_r_upleg: Option<u64>
+    priv t_r_lowleg: Option<u64>
+    priv t_r_foot: Option<u64>
+    priv heel_l_off: math.Vec3
+    priv ball_l_off: math.Vec3
+    priv heel_r_off: math.Vec3
+    priv ball_r_off: math.Vec3
+    priv sole_pad_l: f32
+    priv sole_pad_r: f32
+}
+
+priv fn rtv_check_byte_product(count: u64, item_bytes: u64, what: str) -> () fails { ba_anim.AnimError } {
+    let total = match try std.u64.checked_mul(count, item_bytes) {
+        .Ok(v) => v
+        .Err(_) => fail ba_anim.err("${what} byte size overflow")
+    }
+    if total > std.i64.MAX.to_u64() {
+        fail ba_anim.err("${what} byte size ${total} exceeds addressable range")
+    }
+}
+
+priv fn rtv_source_topo(parent_indices: [i16], joint_count: u64) -> Vec<u64> fails { ba_anim.AnimError } {
+    let n = joint_count
+    let state = Vec.filled<u8>(n, 0u8)
+    let order = Vec.with_capacity<u64>(n)
+    for start in 0u64..n {
+        if state[start] != 0u8 {
+            continue
+        }
+        let chain = Vec.with_capacity<u64>(n)
+        let cur = start
+        while state[cur] == 0u8 {
+            state[cur] = 1u8
+            chain.push(cur)
+            let p = parent_indices[cur]
+            if p.to_i64() < 0i64 {
+                break
+            }
+            let pi = p.to_u64()
+            if pi >= n {
+                fail ba_anim.err("source clip parent ${p} out of range at joint ${cur}")
+            }
+            if state[pi] == 1u8 {
+                fail ba_anim.err("source clip parent hierarchy contains a cycle at joint ${pi}")
+            }
+            if state[pi] == 2u8 {
+                break
+            }
+            cur = pi
+        }
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            let node = chain[k]
+            state[node] = 2u8
+            order.push(node)
+        }
+    }
+    order
+}
+
+priv fn rtv_f64_to_u64_sat(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0f64 {
+        return 0u64
+    }
+    if x >= 18446744073709551616.0f64 {
+        return std.u64.MAX
+    }
+    std.f64.to_u64(x)
+}
+
+priv fn rtv_normalize_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    match math.Vec3.try_normalize(v) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn rtv_try_norm_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    match math.Vec3.try_normalize(v) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn rtv_opt_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn rtv_mat3_eq(a: math.Mat3, b: math.Mat3) -> bool {
+    a.x_axis.x == b.x_axis.x && a.x_axis.y == b.x_axis.y && a.x_axis.z == b.x_axis.z
+        && a.y_axis.x == b.y_axis.x && a.y_axis.y == b.y_axis.y && a.y_axis.z == b.y_axis.z
+        && a.z_axis.x == b.z_axis.x && a.z_axis.y == b.z_axis.y && a.z_axis.z == b.z_axis.z
+}
+
+priv fn rtv_calibrate_elbow(
+    shoulder: math.Vec3,
+    elbow: math.Vec3,
+    wrist: math.Vec3,
+    is_left: bool,
+) -> HingeCalibration {
+    let s = if is_left { 1.0f32 } else { -1.0f32 }
+    let fb_upper = rtv_normalize_or(math.Vec3.new(s * 0.7f32, 0.0f32, -0.7f32), math.Vec3.NEG_Z)
+    let u_upper = rtv_try_norm_or(math.Vec3.sub(elbow, shoulder), fb_upper)
+    let fb_lower = rtv_normalize_or(math.Vec3.new(s * 0.8f32, -0.4f32, -0.4f32), math.Vec3.NEG_Y)
+    let u_lower = rtv_try_norm_or(math.Vec3.sub(wrist, elbow), fb_lower)
+    let dot = std.f32.clamp(math.Vec3.dot(u_upper, u_lower), -1.0f32, 1.0f32)
+    let rest_flex_rad = std.f32.acos(dot)
+    let cross = math.Vec3.cross(u_upper, u_lower)
+    let axis: math.Vec3 = math.Vec3.ZERO
+    if math.Vec3.length(cross) > 1.0e-4f32 {
+        let cand = rtv_normalize_or(cross, math.Vec3.X)
+        if math.Vec3.cross(cand, u_upper).y <= 0.0f32 {
+            axis = cand
+        } else {
+            axis = math.Vec3.neg(cand)
+        }
+    } else {
+        let fallback = math.Vec3.cross(u_upper, math.Vec3.NEG_Y)
+        axis = rtv_try_norm_or(fallback, math.Vec3.new(0.0f32, 0.0f32, -s))
+    }
+    HingeCalibration {
+        u_upper: u_upper,
+        u_lower: u_lower,
+        axis: axis,
+        rest_flex_rad: rest_flex_rad,
+    }
+}
+
+priv fn rtv_calibrate_knee(hip: math.Vec3, knee: math.Vec3, ankle: math.Vec3) -> HingeCalibration {
+    let u_upper = rtv_try_norm_or(math.Vec3.sub(knee, hip), math.Vec3.NEG_Z)
+    let u_lower = rtv_try_norm_or(math.Vec3.sub(ankle, knee), math.Vec3.NEG_Z)
+    let axis_raw = math.Vec3.sub(
+        math.Vec3.X,
+        math.Vec3.scale(u_upper, math.Vec3.dot(math.Vec3.X, u_upper)),
+    )
+    let axis = rtv_try_norm_or(axis_raw, math.Vec3.X)
+    let perp = rtv_normalize_or(math.Vec3.cross(axis, u_upper), math.Vec3.Y)
+    let rest_flex_rad = std.f32.max(
+        std.f32.atan2(math.Vec3.dot(u_lower, perp), math.Vec3.dot(u_lower, u_upper)),
+        0.0f32,
+    )
+    HingeCalibration {
+        u_upper: u_upper,
+        u_lower: u_lower,
+        axis: axis,
+        rest_flex_rad: rest_flex_rad,
+    }
+}
+
+priv fn rtv_calibrate_hand(
+    elbow: math.Vec3,
+    wrist: math.Vec3,
+    index_knuckle: Option<math.Vec3>,
+    pinky_knuckle: Option<math.Vec3>,
+    middle_knuckle: Option<math.Vec3>,
+    is_left: bool,
+) -> HandCalibration {
+    let u_distal = math.Vec3.new(if is_left { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+    let have_u = false
+    if middle_knuckle is .Some(m) {
+        if math.Vec3.try_normalize(math.Vec3.sub(m, wrist)) is .Some(v) {
+            u_distal = v
+            have_u = true
+        }
+    }
+    if !have_u {
+        if index_knuckle is .Some(i) {
+            if pinky_knuckle is .Some(p) {
+                let mid = math.Vec3.scale(math.Vec3.add(i, p), 0.5f32)
+                if math.Vec3.try_normalize(math.Vec3.sub(mid, wrist)) is .Some(v) {
+                    u_distal = v
+                    have_u = true
+                }
+            }
+        }
+    }
+    if !have_u {
+        if math.Vec3.try_normalize(math.Vec3.sub(wrist, elbow)) is .Some(v) {
+            u_distal = v
+        }
+    }
+
+    let flex_axis = math.Vec3.Y
+    let have_fa = false
+    if index_knuckle is .Some(i) {
+        if pinky_knuckle is .Some(p) {
+            let across = if is_left {
+                math.Vec3.sub(p, i)
+            } else {
+                math.Vec3.sub(i, p)
+            }
+            let across_perp = math.Vec3.sub(
+                across,
+                math.Vec3.scale(u_distal, math.Vec3.dot(across, u_distal)),
+            )
+            if math.Vec3.try_normalize(across_perp) is .Some(v) {
+                flex_axis = v
+                have_fa = true
+            }
+        }
+    }
+    if !have_fa {
+        let cand = math.Vec3.sub(
+            math.Vec3.NEG_Y,
+            math.Vec3.scale(u_distal, math.Vec3.dot(math.Vec3.NEG_Y, u_distal)),
+        )
+        flex_axis = rtv_try_norm_or(cand, math.Vec3.Y)
+    }
+    let dev_axis = rtv_normalize_or(math.Vec3.cross(u_distal, flex_axis), math.Vec3.Z)
+    HandCalibration {
+        u_distal: u_distal,
+        flex_axis: flex_axis,
+        dev_axis: dev_axis,
+    }
+}
+
+// Project relative forearm rotation onto a 1-DOF elbow hinge within
+// [min_deg, max_deg] and forearm pronation/supination twist within [-85, +85] deg.
+priv fn rtv_project_elbow_hinge_and_twist(
+    r_rel: math.Mat3,
+    cal: HingeCalibration,
+    min_deg: f32,
+    max_deg: f32,
+) -> (math.Mat3, f32, f32) {
+    let moved = math.Mat3.mul_vec3(r_rel, cal.u_lower)
+    let base_raw = math.Vec3.sub(
+        cal.u_upper,
+        math.Vec3.scale(cal.axis, math.Vec3.dot(cal.u_upper, cal.axis)),
+    )
+    let base_dir = rtv_try_norm_or(base_raw, cal.u_upper)
+    let flex_dir = rtv_normalize_or(math.Vec3.cross(cal.axis, base_dir), math.Vec3.X)
+    let total_raw = std.f32.atan2(math.Vec3.dot(moved, flex_dir), math.Vec3.dot(moved, base_dir))
+    let total_clamped = std.f32.clamp(total_raw, min_deg * DEG_TO_RAD, max_deg * DEG_TO_RAD)
+    let delta_phi = total_clamped - cal.rest_flex_rad
+    let r_hinge = math.Mat3.from_axis_angle(cal.axis, delta_phi)
+
+    let r_rem = math.Mat3.mul(math.Mat3.transpose(r_hinge), r_rel)
+    let q_rem = quat_from_mat3_clean(r_rem)
+    let proj_v = math.Vec3.dot(
+        math.Vec3.new(q_rem.x, q_rem.y, q_rem.z),
+        cal.u_lower,
+    )
+    let twist_raw = wrap_pi(2.0f32 * std.f32.atan2(proj_v, q_rem.w))
+    let twist_clamped = std.f32.clamp(twist_raw, -85.0f32 * DEG_TO_RAD, 85.0f32 * DEG_TO_RAD)
+    (r_hinge, total_clamped * RAD_TO_DEG, twist_clamped)
+}
+
+// Project relative shin rotation onto a 1-DOF knee hinge within
+// [min_deg, max_deg] and tibial rotation within [-18, +18] deg.
+priv fn rtv_project_knee_hinge_and_twist(
+    r_rel: math.Mat3,
+    cal: HingeCalibration,
+    min_deg: f32,
+    max_deg: f32,
+) -> (math.Mat3, f32, f32) {
+    let moved = math.Mat3.mul_vec3(r_rel, cal.u_lower)
+    let base_raw = math.Vec3.sub(
+        cal.u_upper,
+        math.Vec3.scale(cal.axis, math.Vec3.dot(cal.u_upper, cal.axis)),
+    )
+    let base_dir = rtv_try_norm_or(base_raw, cal.u_upper)
+    let flex_dir = rtv_normalize_or(math.Vec3.cross(cal.axis, base_dir), math.Vec3.X)
+    let total_raw = std.f32.atan2(math.Vec3.dot(moved, flex_dir), math.Vec3.dot(moved, base_dir))
+    let total_clamped = std.f32.clamp(total_raw, min_deg * DEG_TO_RAD, max_deg * DEG_TO_RAD)
+    let delta_phi = total_clamped - cal.rest_flex_rad
+    let r_hinge = math.Mat3.from_axis_angle(cal.axis, delta_phi)
+
+    let r_rem = math.Mat3.mul(math.Mat3.transpose(r_hinge), r_rel)
+    let q_rem = quat_from_mat3_clean(r_rem)
+    let proj_v = math.Vec3.dot(
+        math.Vec3.new(q_rem.x, q_rem.y, q_rem.z),
+        cal.u_lower,
+    )
+    let twist_raw = wrap_pi(2.0f32 * std.f32.atan2(proj_v, q_rem.w))
+    let twist_clamped = std.f32.clamp(twist_raw, -18.0f32 * DEG_TO_RAD, 18.0f32 * DEG_TO_RAD)
+    (r_hinge, total_clamped * RAD_TO_DEG, twist_clamped)
+}
+
+// Project relative wrist rotation onto a pure 2-DOF flexion/deviation cone
+// with ZERO axial twist around cal.u_distal.
+priv fn rtv_project_wrist_2dof(
+    r_rel: math.Mat3,
+    cal: HandCalibration,
+    max_flex_deg: f32,
+    max_dev_deg: f32,
+    max_cone_deg: f32,
+) -> (math.Mat3, f32, f32) {
+    let moved = rtv_normalize_or(math.Mat3.mul_vec3(r_rel, cal.u_distal), cal.u_distal)
+    let forward = std.f32.max(math.Vec3.dot(moved, cal.u_distal), 1.0e-4f32)
+    let flex_dir = rtv_normalize_or(
+        math.Vec3.cross(cal.flex_axis, cal.u_distal),
+        cal.flex_axis,
+    )
+    let dev_dir = rtv_normalize_or(
+        math.Vec3.cross(cal.dev_axis, cal.u_distal),
+        cal.dev_axis,
+    )
+
+    let flex_rad = std.f32.clamp(
+        std.f32.atan2(math.Vec3.dot(moved, flex_dir), forward),
+        -max_flex_deg * DEG_TO_RAD,
+        max_flex_deg * DEG_TO_RAD,
+    )
+    let dev_rad = std.f32.clamp(
+        std.f32.atan2(math.Vec3.dot(moved, dev_dir), forward),
+        -max_dev_deg * DEG_TO_RAD,
+        max_dev_deg * DEG_TO_RAD,
+    )
+
+    let mag = std.f32.hypot(flex_rad, dev_rad)
+    let cap = max_cone_deg * DEG_TO_RAD
+    if mag > cap && mag > 1.0e-6f32 {
+        let s = cap / mag
+        flex_rad = flex_rad * s
+        dev_rad = dev_rad * s
+    }
+
+    let goal_raw = math.Vec3.add(
+        math.Vec3.add(
+            cal.u_distal,
+            math.Vec3.scale(flex_dir, std.f32.tan(flex_rad)),
+        ),
+        math.Vec3.scale(dev_dir, std.f32.tan(dev_rad)),
+    )
+    let goal_dir = rtv_normalize_or(goal_raw, cal.u_distal)
+    let r_pure = swing_mat3(cal.u_distal, goal_dir)
+    (
+        r_pure,
+        std.f32.abs(flex_rad) * RAD_TO_DEG,
+        std.f32.abs(dev_rad) * RAD_TO_DEG,
+    )
+}
+
+// Clamp axial twist of a ball-and-socket limb (uparm / upleg) around its rest
+// bone vector u_limb while preserving its swing aim direction identically.
+priv fn rtv_clamp_limb_axial_twist(
+    r_rel: math.Mat3,
+    u_limb: math.Vec3,
+    min_deg: f32,
+    max_deg: f32,
+) -> (math.Mat3, f32) {
+    let aimed = rtv_normalize_or(math.Mat3.mul_vec3(r_rel, u_limb), u_limb)
+    let r_swing = swing_mat3(u_limb, aimed)
+    let r_rem = math.Mat3.mul(math.Mat3.transpose(r_swing), r_rel)
+    let q_rem = quat_from_mat3_clean(r_rem)
+    let proj_v = math.Vec3.dot(
+        math.Vec3.new(q_rem.x, q_rem.y, q_rem.z),
+        u_limb,
+    )
+    let twist_raw = wrap_pi(2.0f32 * std.f32.atan2(proj_v, q_rem.w))
+    let twist_clamped = std.f32.clamp(twist_raw, min_deg * DEG_TO_RAD, max_deg * DEG_TO_RAD)
+    let r_out = math.Mat3.mul(
+        r_swing,
+        math.Mat3.from_axis_angle(u_limb, twist_clamped),
+    )
+    (r_out, twist_clamped)
+}
+
+priv fn rtv_build_frame(dir: math.Vec3, lat: math.Vec3) -> math.Mat3 {
+    let y = rtv_normalize_or(dir, math.Vec3.Y)
+    let x_raw = math.Vec3.sub(lat, math.Vec3.scale(y, math.Vec3.dot(lat, y)))
+    let x = rtv_try_norm_or(x_raw, math.Vec3.X)
+    let z = rtv_normalize_or(math.Vec3.cross(x, y), math.Vec3.Z)
+    math.Mat3.from_cols(x, y, z)
+}
+
+// Analytical 2-bone leg IK in Z-up space with guaranteed forward knee pole (0.5..=150.0 deg).
+priv fn rtv_solve_two_bone_leg_ik(
+    hip_pos: math.Vec3,
+    ankle_target: math.Vec3,
+    d_pelvis: math.Mat3,
+    d_foot_ref: math.Mat3,
+    upper_rest_vec: math.Vec3,
+    lower_rest_vec: math.Vec3,
+    knee_cal: HingeCalibration,
+    tibial_twist: f32,
+) -> (math.Mat3, math.Mat3) {
+    let l1 = std.f32.max(math.Vec3.length(upper_rest_vec), 1.0e-4f32)
+    let l2 = std.f32.max(math.Vec3.length(lower_rest_vec), 1.0e-4f32)
+    let reach = l1 + l2
+    let min_d = std.f32.min(
+        std.f32.abs(l1 - l2) * 1.002f32 + 1.0e-4f32,
+        reach * 0.95f32,
+    )
+    let max_d = std.f32.min(
+        std.f32.sqrt(
+            l1 * l1 + l2 * l2 + 2.0f32 * l1 * l2 * std.f32.cos(0.5f32 * DEG_TO_RAD),
+        ),
+        reach * 0.9995f32,
+    )
+
+    let v = math.Vec3.sub(ankle_target, hip_pos)
+    let d_raw = std.f32.max(math.Vec3.length(v), 1.0e-5f32)
+    let a_hat = math.Vec3.div(v, math.Vec3.splat(d_raw))
+    let d_eff = ba_anim.safe_clamp_f32(d_raw, min_d, max_d)
+
+    let u_pel = rtv_try_norm_or(math.Mat3.mul_vec3(d_pelvis, math.Vec3.Z), math.Vec3.Z)
+    let f_pel = rtv_try_norm_or(math.Mat3.mul_vec3(d_pelvis, math.Vec3.NEG_Y), math.Vec3.NEG_Y)
+    let f_foot = rtv_try_norm_or(
+        math.Mat3.mul_vec3(d_foot_ref, math.Vec3.NEG_Y),
+        f_pel,
+    )
+    let f_hor_raw = math.Vec3.sub(
+        f_foot,
+        math.Vec3.scale(u_pel, math.Vec3.dot(f_foot, u_pel)),
+    )
+    let f_hor = rtv_try_norm_or(f_hor_raw, f_pel)
+    let tau = std.f32.clamp(
+        std.f32.atan2(
+            math.Vec3.dot(u_pel, math.Vec3.cross(f_pel, f_hor)),
+            std.f32.clamp(math.Vec3.dot(f_pel, f_hor), -1.0f32, 1.0f32),
+        ),
+        -48.0f32 * DEG_TO_RAD,
+        48.0f32 * DEG_TO_RAD,
+    )
+    let f_leg_raw = math.Vec3.add(
+        math.Vec3.scale(f_pel, std.f32.cos(tau)),
+        math.Vec3.scale(math.Vec3.cross(u_pel, f_pel), std.f32.sin(tau)),
+    )
+    let f_leg = rtv_try_norm_or(f_leg_raw, f_pel)
+
+    let pole0 = math.Vec3.sub(
+        f_leg,
+        math.Vec3.scale(a_hat, math.Vec3.dot(a_hat, f_leg)),
+    )
+    let pole1 = pole0
+    if math.Vec3.length(pole0) < 1.0e-4f32 {
+        let h_lat = rtv_try_norm_or(math.Vec3.cross(u_pel, f_leg), math.Vec3.X)
+        pole1 = math.Vec3.cross(a_hat, h_lat)
+    }
+    let pole = rtv_try_norm_or(pole1, math.Vec3.NEG_Y)
+
+    let cos_alpha = std.f32.clamp(
+        (l1 * l1 + d_eff * d_eff - l2 * l2) / (2.0f32 * l1 * d_eff),
+        -1.0f32,
+        1.0f32,
+    )
+    let sin_alpha = std.f32.sqrt(std.f32.max(1.0f32 - cos_alpha * cos_alpha, 0.0f32))
+    let u1_goal_raw = math.Vec3.add(
+        math.Vec3.scale(a_hat, cos_alpha),
+        math.Vec3.scale(pole, sin_alpha),
+    )
+    let u1_goal = rtv_normalize_or(u1_goal_raw, a_hat)
+    let knee_pos = math.Vec3.add(hip_pos, math.Vec3.scale(u1_goal, l1))
+    let end_pos = math.Vec3.add(hip_pos, math.Vec3.scale(a_hat, d_eff))
+    let u2_goal = rtv_try_norm_or(math.Vec3.sub(end_pos, knee_pos), a_hat)
+
+    let plane_axis0 = math.Vec3.cross(u1_goal, u2_goal)
+    let pole_cross = rtv_try_norm_or(math.Vec3.cross(pole, a_hat), math.Vec3.X)
+    let plane_axis1 = rtv_try_norm_or(plane_axis0, pole_cross)
+    let plane_axis = if math.Vec3.dot(
+        plane_axis1,
+        math.Mat3.mul_vec3(d_pelvis, knee_cal.axis),
+    ) >= 0.0f32 {
+        plane_axis1
+    } else {
+        math.Vec3.neg(plane_axis1)
+    }
+
+    let f_thigh_rest = rtv_build_frame(knee_cal.u_upper, knee_cal.axis)
+    let f_thigh_pose = rtv_build_frame(u1_goal, plane_axis)
+    let d_thigh = ortho_mat3(
+        math.Mat3.mul(f_thigh_pose, math.Mat3.transpose(f_thigh_rest)),
+    )
+
+    let f_shin_rest = rtv_build_frame(knee_cal.u_lower, knee_cal.axis)
+    let f_shin_pose = rtv_build_frame(u2_goal, plane_axis)
+    let d_shin_raw = ortho_mat3(
+        math.Mat3.mul(f_shin_pose, math.Mat3.transpose(f_shin_rest)),
+    )
+
+    let proj = rtv_project_knee_hinge_and_twist(
+        math.Mat3.mul(math.Mat3.transpose(d_thigh), d_shin_raw),
+        knee_cal,
+        0.5f32,
+        150.0f32,
+    )
+    let d_shin = ortho_mat3(
+        math.Mat3.mul(
+            math.Mat3.mul(d_thigh, proj.0),
+            math.Mat3.from_axis_angle(knee_cal.u_lower, tibial_twist),
+        ),
+    )
+    (d_thigh, d_shin)
+}
+priv fn rtv_resample_source_clip(
+    clip: ba_anim.bmot.BmotClip,
+    target_fps: f32,
+) -> (
+    f32,
+    Vec<[f32; 3]>,
+    Vec<[f32; 4]>,
+    Vec<[f32; 4]>,
+    Vec<ba_anim.bmot.KeyProvenance>,
+) fails { ba_anim.AnimError } {
+    let src_n = clip.frame_count()
+    let j_n = clip.joint_count()
+    let contacts_src = Vec.with_capacity<[f32; 4]>(src_n)
+    if clip.foot_contacts is .Some(src_c) {
+        for i in 0u64..src_n {
+            contacts_src.push(src_c[i])
+        }
+    } else {
+        for _ in 0u64..src_n {
+            contacts_src.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+    }
+    let authors_src = Vec.with_capacity<ba_anim.bmot.KeyProvenance>(src_n)
+    if clip.key_author is .Some(src_a) {
+        for i in 0u64..src_n {
+            authors_src.push(src_a[i])
+        }
+    } else {
+        for _ in 0u64..src_n {
+            authors_src.push(ba_anim.bmot.KeyProvenance.Agent)
+        }
+    }
+
+    if src_n <= 1u64 || std.f32.abs(target_fps - clip.fps) < 1.0e-3f32 {
+        let root_copy = Vec.with_capacity<[f32; 3]>(clip.root_pos.len())
+        for p in clip.root_pos {
+            root_copy.push(p)
+        }
+        let rot_copy = Vec.with_capacity<[f32; 4]>(clip.joint_rot.len())
+        for q in clip.joint_rot {
+            rot_copy.push(q)
+        }
+        return (clip.fps, root_copy, rot_copy, contacts_src, authors_src)
+    }
+
+    let duration_s = (src_n - 1u64).to_f64() / std.f32.to_f64(clip.fps)
+    let interval_f = std.f64.round(duration_s * std.f32.to_f64(target_fps))
+    if !std.f64.is_finite(interval_f) {
+        fail ba_anim.err("resampled frame count is not finite for fps ${target_fps}")
+    }
+    let max_intervals = (std.u32.MAX - 1u32).to_f64()
+    if interval_f < 0.0f64 || interval_f > max_intervals {
+        fail ba_anim.err("resampled frame count ${interval_f} exceeds BMOT frame limit")
+    }
+    let out_n_round = std.f64.to_u64(interval_f)
+    let out_n0 = out_n_round + 1u64
+    let out_n = if out_n0 < 2u64 { 2u64 } else { out_n0 }
+    let joint_slots = match try std.u64.checked_mul(out_n, j_n) {
+        .Ok(v) => v
+        .Err(_) => fail ba_anim.err("resampled frame * joint count overflow")
+    }
+    rtv_check_byte_product(out_n, 12u64, "resampled root_pos")?
+    rtv_check_byte_product(joint_slots, 16u64, "resampled joint_rot")?
+    rtv_check_byte_product(out_n, 16u64, "resampled foot_contacts")?
+    rtv_check_byte_product(out_n, 1u64, "resampled key_author")?
+    let root_out = Vec.with_capacity<[f32; 3]>(out_n)
+    let rot_out = Vec.with_capacity<[f32; 4]>(joint_slots)
+    let contacts_out = Vec.with_capacity<[f32; 4]>(out_n)
+    let authors_out = Vec.with_capacity<ba_anim.bmot.KeyProvenance>(out_n)
+
+    for fi in 0u64..out_n {
+        let u = (fi.to_f32() / (out_n - 1u64).to_f32()) * (src_n - 1u64).to_f32()
+        let i0_raw = rtv_f64_to_u64_sat(std.f32.to_f64(std.f32.floor(u)))
+        let i0 = if i0_raw < src_n { i0_raw } else { src_n - 1u64 }
+        let i1 = if i0 + 1u64 < src_n { i0 + 1u64 } else { src_n - 1u64 }
+        let alpha = std.f32.clamp(u - i0.to_f32(), 0.0f32, 1.0f32)
+
+        let rp0 = clip.root_pos[i0]
+        let rp1 = clip.root_pos[i1]
+        let p0 = ba_anim.v3_from_arr(rp0)
+        let p1 = ba_anim.v3_from_arr(rp1)
+        root_out.push(ba_anim.v3_to_arr(math.Vec3.lerp(p0, p1, alpha)))
+
+        for j in 0u64..j_n {
+            let arr0 = clip.joint_rot[i0 * j_n + j]
+            let q0 = ba_anim.q_normalize(
+                math.Quat.from_xyzw(arr0[0], arr0[1], arr0[2], arr0[3]),
+            )
+            let arr1 = clip.joint_rot[i1 * j_n + j]
+            let q1_raw = ba_anim.q_normalize(
+                math.Quat.from_xyzw(arr1[0], arr1[1], arr1[2], arr1[3]),
+            )
+            let q1 = quat_align(q1_raw, q0)
+            let qs = ba_anim.q_normalize(math.Quat.slerp(q0, q1, alpha))
+            rot_out.push(ba_anim.q_to_xyzw_arr(qs))
+        }
+
+        let c0 = contacts_src[i0]
+        let c1 = contacts_src[i1]
+        contacts_out.push([
+            c0[0] + (c1[0] - c0[0]) * alpha,
+            c0[1] + (c1[1] - c0[1]) * alpha,
+            c0[2] + (c1[2] - c0[2]) * alpha,
+            c0[3] + (c1[3] - c0[3]) * alpha,
+        ])
+        let nearest_raw = rtv_f64_to_u64_sat(std.f32.to_f64(std.f32.round(u)))
+        let nearest = if nearest_raw < src_n { nearest_raw } else { src_n - 1u64 }
+        authors_out.push(authors_src[nearest])
+    }
+    (target_fps, root_out, rot_out, contacts_out, authors_out)
+}
+
+priv fn rtv_cal_elbow_for(
+    target: TargetSkeleton,
+    t_ua: Option<u64>,
+    t_fa: Option<u64>,
+    t_wr: Option<u64>,
+    is_left: bool,
+) -> HingeCalibration {
+    let s = if is_left { 1.0f32 } else { -1.0f32 }
+    if t_ua is .Some(ua) {
+        if t_fa is .Some(fa) {
+            if t_wr is .Some(wr) {
+                return rtv_calibrate_elbow(
+                    target.bones[ua].arm_head,
+                    target.bones[fa].arm_head,
+                    target.bones[wr].arm_head,
+                    is_left,
+                )
+            }
+        }
+    }
+    rtv_calibrate_elbow(
+        math.Vec3.new(s * 0.18f32, 0.0f32, 1.42f32),
+        math.Vec3.new(s * 0.35f32, 0.0f32, 1.23f32),
+        math.Vec3.new(s * 0.54f32, -0.13f32, 1.11f32),
+        is_left,
+    )
+}
+
+priv fn rtv_cal_knee_for(
+    target: TargetSkeleton,
+    t_th: Option<u64>,
+    t_sh: Option<u64>,
+    t_an: Option<u64>,
+    is_left: bool,
+) -> HingeCalibration {
+    let s = if is_left { 1.0f32 } else { -1.0f32 }
+    if t_th is .Some(th) {
+        if t_sh is .Some(sh) {
+            if t_an is .Some(an) {
+                return rtv_calibrate_knee(
+                    target.bones[th].arm_head,
+                    target.bones[sh].arm_head,
+                    target.bones[an].arm_head,
+                )
+            }
+        }
+    }
+    rtv_calibrate_knee(
+        math.Vec3.new(s * 0.082f32, -0.005f32, 0.906f32),
+        math.Vec3.new(s * 0.132f32, 0.019f32, 0.490f32),
+        math.Vec3.new(s * 0.180f32, 0.062f32, 0.074f32),
+    )
+}
+
+priv fn rtv_cal_hand_for(
+    target: TargetSkeleton,
+    t_lowarm: Option<u64>,
+    t_wrist: Option<u64>,
+    t_index: Option<u64>,
+    t_pinky: Option<u64>,
+    t_middle: Option<u64>,
+    is_left: bool,
+) -> HandCalibration {
+    let s = if is_left { 1.0f32 } else { -1.0f32 }
+    let elbow = math.Vec3.new(s * 0.35f32, 0.0f32, 1.23f32)
+    if t_lowarm is .Some(i) {
+        elbow = target.bones[i].arm_head
+    }
+    let wrist = math.Vec3.new(s * 0.54f32, -0.13f32, 1.11f32)
+    if t_wrist is .Some(i) {
+        wrist = target.bones[i].arm_head
+    }
+    let index_k: Option<math.Vec3> = .None
+    if t_index is .Some(i) {
+        index_k = .Some(target.bones[i].arm_head)
+    }
+    let pinky_k: Option<math.Vec3> = .None
+    if t_pinky is .Some(i) {
+        pinky_k = .Some(target.bones[i].arm_head)
+    }
+    let middle_k: Option<math.Vec3> = .None
+    if t_middle is .Some(i) {
+        middle_k = .Some(target.bones[i].arm_head)
+    }
+    rtv_calibrate_hand(elbow, wrist, index_k, pinky_k, middle_k, is_left)
+}
+
+priv fn rtv_twist_list(
+    target: TargetSkeleton,
+    names: [str],
+    weights: [f32],
+) -> Vec<(u64, f32)> {
+    let out = Vec.with_capacity<(u64, f32)>(names.len())
+    for i in 0u64..names.len() {
+        if target.by_name.lookup(names[i]) is .Some(idx) {
+            out.push((idx, weights[i]))
+        }
+    }
+    out
+}
+
+priv fn rtv_mapped_role(
+    src_roles: Map<LimbRole, u64>,
+    c_align: Map<LimbRole, math.Mat3>,
+    src_world: Vec<math.Mat3>,
+    role: LimbRole,
+) -> Option<math.Mat3> {
+    if src_roles.lookup(role) is .Some(sj) {
+        let g = src_world[sj]
+        if c_align.lookup(role) is .Some(cb) {
+            return .Some(ortho_mat3(math.Mat3.mul(g, cb)))
+        }
+        return .Some(ortho_mat3(g))
+    }
+    .None
+}
+
+priv fn rtv_link_src_dir(
+    mut src_dir: Vec<math.Vec3>,
+    src_roles: Map<LimbRole, u64>,
+    src_rest_pos: Vec<math.Vec3>,
+    a: LimbRole,
+    b: LimbRole,
+) {
+    if src_roles.lookup(a) is .Some(ia) {
+        if src_roles.lookup(b) is .Some(ib) {
+            if math.Vec3.try_normalize(
+                math.Vec3.sub(src_rest_pos[ib], src_rest_pos[ia]),
+            ) is .Some(d) {
+                src_dir[ia] = d
+            }
+        }
+    }
+}
+
+priv fn rtv_leaf_fallback(
+    mut src_dir: Vec<math.Vec3>,
+    src_roles: Map<LimbRole, u64>,
+    src_rest_pos: Vec<math.Vec3>,
+    src_children: Vec<Vec<u64>>,
+    leaf: LimbRole,
+    parent: LimbRole,
+    fallback: math.Vec3,
+) {
+    if src_roles.lookup(leaf) is .Some(il) {
+        if src_children[il].len() == 0u64 {
+            let d = fallback
+            if src_roles.lookup(parent) is .Some(ip) {
+                if math.Vec3.try_normalize(
+                    math.Vec3.sub(src_rest_pos[il], src_rest_pos[ip]),
+                ) is .Some(v) {
+                    d = v
+                }
+            }
+            src_dir[il] = d
+        }
+    }
+}
+
+priv fn rtv_tgt_limb_dir(
+    target: TargetSkeleton,
+    from: Option<u64>,
+    to: Option<u64>,
+    fallback: math.Vec3,
+) -> math.Vec3 {
+    if from is .Some(a) {
+        if to is .Some(b) {
+            if math.Vec3.try_normalize(
+                math.Vec3.sub(target.bones[b].arm_head, target.bones[a].arm_head),
+            ) is .Some(v) {
+                return v
+            }
+        }
+    }
+    fallback
+}
+
+priv fn rtv_align_role(
+    mut c_align: Map<LimbRole, math.Mat3>,
+    src_roles: Map<LimbRole, u64>,
+    src_dir: Vec<math.Vec3>,
+    role: LimbRole,
+    d_tgt: math.Vec3,
+) {
+    if src_roles.lookup(role) is .Some(sj) {
+        c_align.insert(role, swing_mat3(d_tgt, src_dir[sj]))
+    }
+}
+
+priv fn rtv_eval_leg_fk(
+    root_p: math.Vec3,
+    wd: Vec<math.Mat3>,
+    base: u64,
+    g: rtv_FootGeom,
+) -> (math.Vec3, math.Vec3, math.Vec3, math.Vec3, f32, f32) {
+    let d_pel = wd[base + g.t_root]
+    let hip_l = math.Vec3.add(root_p, math.Mat3.mul_vec3(d_pel, g.hip_l_off))
+    let hip_r = math.Vec3.add(root_p, math.Mat3.mul_vec3(d_pel, g.hip_r_off))
+    let d_th_l = if g.t_l_upleg is .Some(i) { wd[base + i] } else { d_pel }
+    let d_sh_l = if g.t_l_lowleg is .Some(i) { wd[base + i] } else { d_th_l }
+    let d_an_l = if g.t_l_foot is .Some(i) { wd[base + i] } else { d_sh_l }
+    let d_th_r = if g.t_r_upleg is .Some(i) { wd[base + i] } else { d_pel }
+    let d_sh_r = if g.t_r_lowleg is .Some(i) { wd[base + i] } else { d_th_r }
+    let d_an_r = if g.t_r_foot is .Some(i) { wd[base + i] } else { d_sh_r }
+
+    let ank_l = math.Vec3.add(
+        math.Vec3.add(hip_l, math.Mat3.mul_vec3(d_th_l, g.u_th_l)),
+        math.Mat3.mul_vec3(d_sh_l, g.u_sh_l),
+    )
+    let ank_r = math.Vec3.add(
+        math.Vec3.add(hip_r, math.Mat3.mul_vec3(d_th_r, g.u_th_r)),
+        math.Mat3.mul_vec3(d_sh_r, g.u_sh_r),
+    )
+    let heel_z_l = ank_l.z + math.Mat3.mul_vec3(d_an_l, g.heel_l_off).z - g.sole_pad_l
+    let ball_z_l = ank_l.z + math.Mat3.mul_vec3(d_an_l, g.ball_l_off).z - g.sole_pad_l
+    let sole_l = std.f32.min(std.f32.min(heel_z_l, ball_z_l), ank_l.z - g.sole_pad_l)
+    let heel_z_r = ank_r.z + math.Mat3.mul_vec3(d_an_r, g.heel_r_off).z - g.sole_pad_r
+    let ball_z_r = ank_r.z + math.Mat3.mul_vec3(d_an_r, g.ball_r_off).z - g.sole_pad_r
+    let sole_r = std.f32.min(std.f32.min(heel_z_r, ball_z_r), ank_r.z - g.sole_pad_r)
+    (hip_l, hip_r, ank_l, ank_r, sole_l, sole_r)
+}
+
+priv fn rtv_pull_leg_target(
+    hp: math.Vec3,
+    tg_in: math.Vec3,
+    r_max: f32,
+) -> (math.Vec3, bool, f32) {
+    let dx = tg_in.x - hp.x
+    let dy = tg_in.y - hp.y
+    let r_xy = math.Vec3.length(math.Vec3.new(dx, dy, 0.0f32))
+    let tg = tg_in
+    if r_xy > r_max * 0.88f32 {
+        let pull = (r_max * 0.88f32) / std.f32.max(r_xy, 1.0e-5f32)
+        tg = math.Vec3.new(hp.x + dx * pull, hp.y + dy * pull, tg_in.z)
+    }
+    let ddx = tg.x - hp.x
+    let ddy = tg.y - hp.y
+    let dxy2 = ddx * ddx + ddy * ddy
+    let max_dz = std.f32.sqrt(std.f32.max(r_max * r_max - dxy2, 0.01f32))
+    let cur_dz = hp.z - tg.z
+    if cur_dz > max_dz {
+        return (tg, true, max_dz - cur_dz)
+    }
+    (tg, false, 0.0f32)
+}
+
+priv fn rtv_hinge_flex_deg(cal: HingeCalibration, r_rel: math.Mat3) -> f32 {
+    let moved = math.Mat3.mul_vec3(r_rel, cal.u_lower)
+    let base_raw = math.Vec3.sub(
+        cal.u_upper,
+        math.Vec3.scale(cal.axis, math.Vec3.dot(cal.u_upper, cal.axis)),
+    )
+    let base_dir = rtv_try_norm_or(base_raw, cal.u_upper)
+    let flex_dir = rtv_normalize_or(math.Vec3.cross(cal.axis, base_dir), math.Vec3.X)
+    std.f32.atan2(math.Vec3.dot(moved, flex_dir), math.Vec3.dot(moved, base_dir)) * RAD_TO_DEG
+}
+
+priv fn rtv_pass1_arm(
+    mut world_deltas: Vec<math.Mat3>,
+    base: u64,
+    target: TargetSkeleton,
+    src_roles: Map<LimbRole, u64>,
+    c_align: Map<LimbRole, math.Mat3>,
+    src_world: Vec<math.Mat3>,
+    d_chest: math.Mat3,
+    is_left: bool,
+    r_clav: LimbRole,
+    r_ua: LimbRole,
+    r_fa: LimbRole,
+    r_wr: LimbRole,
+    t_cl: Option<u64>,
+    t_ua: Option<u64>,
+    t_fa: Option<u64>,
+    t_wr: Option<u64>,
+) {
+    let d_ua = match rtv_mapped_role(src_roles, c_align, src_world, r_ua) {
+        .Some(v) => v,
+        .None => d_chest,
+    }
+    let d_clav = d_chest
+    if rtv_mapped_role(src_roles, c_align, src_world, r_clav) is .Some(explicit_clav) {
+        d_clav = explicit_clav
+    } else {
+        if t_cl is .Some(cl_i) {
+            if t_ua is .Some(ua_i) {
+                let s = if is_left { 1.0f32 } else { -1.0f32 }
+                let u_ua_fb = rtv_normalize_or(
+                    math.Vec3.new(s, 0.0f32, -1.0f32),
+                    math.Vec3.NEG_Z,
+                )
+                let u_ua_rest = rtv_try_norm_or(
+                    math.Vec3.sub(target.bones[ua_i].arm_tail, target.bones[ua_i].arm_head),
+                    u_ua_fb,
+                )
+                let u_cl_fb = math.Vec3.new(s, 0.0f32, 0.0f32)
+                let u_cl_rest = rtv_try_norm_or(
+                    math.Vec3.sub(target.bones[ua_i].arm_head, target.bones[cl_i].arm_head),
+                    u_cl_fb,
+                )
+                let ua_in_chest = math.Mat3.mul_vec3(
+                    math.Mat3.transpose(d_chest),
+                    math.Mat3.mul_vec3(d_ua, u_ua_rest),
+                )
+                let dz = std.f32.clamp(ua_in_chest.z - u_ua_rest.z, -0.15f32, 0.65f32)
+                let goal_raw = math.Vec3.add(
+                    u_cl_rest,
+                    math.Vec3.scale(math.Vec3.Z, 0.25f32 * dz),
+                )
+                let goal_cl = rtv_normalize_or(goal_raw, u_cl_rest)
+                d_clav = ortho_mat3(math.Mat3.mul(d_chest, swing_mat3(u_cl_rest, goal_cl)))
+            }
+        }
+    }
+    if t_cl is .Some(cl_i) {
+        world_deltas[base + cl_i] = d_clav
+    }
+    if t_ua is .Some(ua_i) {
+        world_deltas[base + ua_i] = d_ua
+    }
+    let d_fa = match rtv_mapped_role(src_roles, c_align, src_world, r_fa) {
+        .Some(v) => v,
+        .None => d_ua,
+    }
+    if t_fa is .Some(fa_i) {
+        world_deltas[base + fa_i] = d_fa
+    }
+    let d_wr = match rtv_mapped_role(src_roles, c_align, src_world, r_wr) {
+        .Some(v) => v,
+        .None => d_fa,
+    }
+    if t_wr is .Some(wr_i) {
+        world_deltas[base + wr_i] = d_wr
+    }
+}
+
+priv fn rtv_pass1_leg(
+    mut world_deltas: Vec<math.Mat3>,
+    base: u64,
+    target: TargetSkeleton,
+    src_roles: Map<LimbRole, u64>,
+    c_align: Map<LimbRole, math.Mat3>,
+    src_world: Vec<math.Mat3>,
+    d_pelvis: math.Mat3,
+    r_th: LimbRole,
+    r_sh: LimbRole,
+    r_an: LimbRole,
+    r_bl: LimbRole,
+    t_th: Option<u64>,
+    t_sh: Option<u64>,
+    t_an: Option<u64>,
+    t_tl: Option<u64>,
+    t_sb: Option<u64>,
+    t_bl: Option<u64>,
+    trans_name: str,
+) {
+    let d_th = match rtv_mapped_role(src_roles, c_align, src_world, r_th) {
+        .Some(v) => v,
+        .None => d_pelvis,
+    }
+    if t_th is .Some(ti) {
+        world_deltas[base + ti] = d_th
+    }
+    let d_sh = match rtv_mapped_role(src_roles, c_align, src_world, r_sh) {
+        .Some(v) => v,
+        .None => d_th,
+    }
+    if t_sh is .Some(ti) {
+        world_deltas[base + ti] = d_sh
+    }
+    let d_an = match rtv_mapped_role(src_roles, c_align, src_world, r_an) {
+        .Some(v) => v,
+        .None => d_sh,
+    }
+    if t_an is .Some(ti) {
+        world_deltas[base + ti] = d_an
+    }
+    if t_tl is .Some(ti) {
+        world_deltas[base + ti] = d_an
+    }
+    if t_sb is .Some(ti) {
+        world_deltas[base + ti] = d_an
+    }
+    if target.by_name.lookup(trans_name) is .Some(tr_idx) {
+        world_deltas[base + tr_idx] = d_an
+    }
+    let d_bl = match rtv_mapped_role(src_roles, c_align, src_world, r_bl) {
+        .Some(v) => v,
+        .None => d_an,
+    }
+    if t_bl is .Some(ti) {
+        world_deltas[base + ti] = d_bl
+    }
+}
+
+priv fn rtv_pass3_arm(
+    mut world_deltas: Vec<math.Mat3>,
+    target: TargetSkeleton,
+    base: u64,
+    topo: Vec<u64>,
+    cal_elb: HingeCalibration,
+    cal_hnd: HandCalibration,
+    t_ua: Option<u64>,
+    t_fa: Option<u64>,
+    t_wt: Option<u64>,
+    t_wr: Option<u64>,
+    ua_tw: Vec<(u64, f32)>,
+    fa_tw: Vec<(u64, f32)>,
+    prev_max_twist_deg: f32,
+) -> f32 {
+    let .Some(ua_i) = t_ua else { return prev_max_twist_deg }
+    let .Some(fa_i) = t_fa else { return prev_max_twist_deg }
+    let d_ua_parent = if target.bones[ua_i].parent is .Some(p) {
+        world_deltas[base + p]
+    } else {
+        math.Mat3.IDENTITY
+    }
+    let ua_cl = rtv_clamp_limb_axial_twist(
+        math.Mat3.mul(math.Mat3.transpose(d_ua_parent), world_deltas[base + ua_i]),
+        cal_elb.u_upper,
+        -80.0f32,
+        90.0f32,
+    )
+    let r_ua_clamped = ua_cl.0
+    let ua_twist = ua_cl.1
+    let d_ua = ortho_mat3(math.Mat3.mul(d_ua_parent, r_ua_clamped))
+    world_deltas[base + ua_i] = d_ua
+
+    let ua_aim = math.Mat3.mul_vec3(
+        math.Mat3.transpose(d_ua_parent),
+        math.Mat3.mul_vec3(d_ua, cal_elb.u_upper),
+    )
+    let d_ua_swing = ortho_mat3(
+        math.Mat3.mul(d_ua_parent, swing_mat3(cal_elb.u_upper, ua_aim)),
+    )
+    for tw in ua_tw {
+        let tw_i = tw.0
+        let w = tw.1
+        world_deltas[base + tw_i] = ortho_mat3(
+            math.Mat3.mul(
+                d_ua_swing,
+                math.Mat3.from_axis_angle(cal_elb.u_upper, ua_twist * w),
+            ),
+        )
+    }
+
+    let d_fa_raw = world_deltas[base + fa_i]
+    let d_wr_raw = if t_wr is .Some(wi) { world_deltas[base + wi] } else { d_fa_raw }
+    let elb = rtv_project_elbow_hinge_and_twist(
+        math.Mat3.mul(math.Mat3.transpose(d_ua), d_fa_raw),
+        cal_elb,
+        0.5f32,
+        145.0f32,
+    )
+    let r_elb_hinge = elb.0
+    let fa_twist = elb.2
+    let max_twist_deg = std.f32.max(
+        prev_max_twist_deg,
+        std.f32.abs(fa_twist) * RAD_TO_DEG,
+    )
+
+    let d_fa_hinge = ortho_mat3(math.Mat3.mul(d_ua, r_elb_hinge))
+    let d_fa_full = ortho_mat3(
+        math.Mat3.mul(
+            d_fa_hinge,
+            math.Mat3.from_axis_angle(cal_elb.u_lower, fa_twist),
+        ),
+    )
+    if t_wt is .Some(wt_i) {
+        world_deltas[base + fa_i] = d_fa_hinge
+        for tw in fa_tw {
+            let tw_i = tw.0
+            let w = tw.1
+            world_deltas[base + tw_i] = ortho_mat3(
+                math.Mat3.mul(
+                    d_fa_hinge,
+                    math.Mat3.from_axis_angle(cal_elb.u_lower, fa_twist * w),
+                ),
+            )
+        }
+        world_deltas[base + wt_i] = d_fa_full
+    } else {
+        world_deltas[base + fa_i] = d_fa_full
+    }
+
+    if t_wr is .Some(wr_i) {
+        let wr = rtv_project_wrist_2dof(
+            math.Mat3.mul(math.Mat3.transpose(d_fa_full), d_wr_raw),
+            cal_hnd,
+            55.0f32,
+            25.0f32,
+            55.0f32,
+        )
+        let d_wr_clean = ortho_mat3(math.Mat3.mul(d_fa_full, wr.0))
+        let wr_adjust = ortho_mat3(
+            math.Mat3.mul(d_wr_clean, math.Mat3.transpose(d_wr_raw)),
+        )
+        world_deltas[base + wr_i] = d_wr_clean
+        for ti in topo {
+            let p = target.bones[ti].parent
+            let under_wrist = false
+            while p is .Some(pi) {
+                if pi == wr_i {
+                    under_wrist = true
+                    break
+                }
+                p = target.bones[pi].parent
+            }
+            if under_wrist {
+                world_deltas[base + ti] = ortho_mat3(
+                    math.Mat3.mul(wr_adjust, world_deltas[base + ti]),
+                )
+            }
+        }
+    }
+    max_twist_deg
+}
+
+priv fn rtv_pass3_leg(
+    mut world_deltas: Vec<math.Mat3>,
+    target: TargetSkeleton,
+    base: u64,
+    t_root: u64,
+    cal_kn: HingeCalibration,
+    is_left: bool,
+    t_th: Option<u64>,
+    t_sh: Option<u64>,
+    t_an: Option<u64>,
+    t_tl: Option<u64>,
+    t_sb: Option<u64>,
+    t_bl: Option<u64>,
+    th_tw: Vec<(u64, f32)>,
+    sh_tw: Vec<(u64, f32)>,
+) -> f32 {
+    let .Some(th_i) = t_th else { return 0.0f32 }
+    let .Some(sh_i) = t_sh else { return 0.0f32 }
+    let d_pelvis = world_deltas[base + t_root]
+    let th_cl = rtv_clamp_limb_axial_twist(
+        math.Mat3.mul(math.Mat3.transpose(d_pelvis), world_deltas[base + th_i]),
+        cal_kn.u_upper,
+        -45.0f32,
+        45.0f32,
+    )
+    let r_th_clamped = th_cl.0
+    let th_twist = th_cl.1
+    let d_th = ortho_mat3(math.Mat3.mul(d_pelvis, r_th_clamped))
+    world_deltas[base + th_i] = d_th
+
+    let th_aim = math.Mat3.mul_vec3(
+        math.Mat3.transpose(d_pelvis),
+        math.Mat3.mul_vec3(d_th, cal_kn.u_upper),
+    )
+    let d_th_swing = ortho_mat3(
+        math.Mat3.mul(d_pelvis, swing_mat3(cal_kn.u_upper, th_aim)),
+    )
+    for tw in th_tw {
+        let tw_i = tw.0
+        let w = tw.1
+        world_deltas[base + tw_i] = ortho_mat3(
+            math.Mat3.mul(
+                d_th_swing,
+                math.Mat3.from_axis_angle(cal_kn.u_upper, th_twist * w),
+            ),
+        )
+    }
+
+    let d_sh_raw = world_deltas[base + sh_i]
+    let d_an_raw = if t_an is .Some(ai) { world_deltas[base + ai] } else { d_sh_raw }
+    let kn = rtv_project_knee_hinge_and_twist(
+        math.Mat3.mul(math.Mat3.transpose(d_th), d_sh_raw),
+        cal_kn,
+        0.5f32,
+        150.0f32,
+    )
+    let r_kn_hinge = kn.0
+    let sh_twist = kn.2
+    let d_sh_hinge = ortho_mat3(math.Mat3.mul(d_th, r_kn_hinge))
+    let d_sh_full = ortho_mat3(
+        math.Mat3.mul(
+            d_sh_hinge,
+            math.Mat3.from_axis_angle(cal_kn.u_lower, sh_twist),
+        ),
+    )
+    world_deltas[base + sh_i] = d_sh_full
+    for tw in sh_tw {
+        let tw_i = tw.0
+        let w = tw.1
+        world_deltas[base + tw_i] = ortho_mat3(
+            math.Mat3.mul(
+                d_sh_hinge,
+                math.Mat3.from_axis_angle(cal_kn.u_lower, sh_twist * w),
+            ),
+        )
+    }
+
+    let an_cl = rtv_clamp_limb_axial_twist(
+        math.Mat3.mul(math.Mat3.transpose(d_sh_full), d_an_raw),
+        math.Vec3.NEG_Y,
+        -25.0f32,
+        25.0f32,
+    )
+    let d_an = ortho_mat3(math.Mat3.mul(d_sh_full, an_cl.0))
+    if t_an is .Some(ti) {
+        world_deltas[base + ti] = d_an
+    }
+    if t_tl is .Some(ti) {
+        world_deltas[base + ti] = d_an
+    }
+    if t_sb is .Some(ti) {
+        world_deltas[base + ti] = d_an
+    }
+    let trans_name = if is_left { "l_transversetarsal" } else { "r_transversetarsal" }
+    if target.by_name.lookup(trans_name) is .Some(tr_idx) {
+        world_deltas[base + tr_idx] = d_an
+    }
+    if t_bl is .Some(bl_i) {
+        if !rtv_opt_eq(t_bl, t_an) {
+            let d_bl_raw = world_deltas[base + bl_i]
+            let bl_cl = rtv_clamp_limb_axial_twist(
+                math.Mat3.mul(math.Mat3.transpose(d_an), d_bl_raw),
+                math.Vec3.NEG_Y,
+                -20.0f32,
+                20.0f32,
+            )
+            world_deltas[base + bl_i] = ortho_mat3(math.Mat3.mul(d_an, bl_cl.0))
+        }
+    }
+    sh_twist
+}
+
+priv fn rtv_pin_contacts_pass(
+    mut world_deltas: Vec<math.Mat3>,
+    mut scaled_roots: Vec<math.Vec3>,
+    target: TargetSkeleton,
+    geo: rtv_FootGeom,
+    opts: RetargetOptions,
+    foot_contacts: Vec<[f32; 4]>,
+    frames: u64,
+    tgt_j: u64,
+    t_root: u64,
+    t_l_upleg: Option<u64>,
+    t_l_lowleg: Option<u64>,
+    t_l_foot: Option<u64>,
+    t_r_upleg: Option<u64>,
+    t_r_lowleg: Option<u64>,
+    t_r_foot: Option<u64>,
+    t_l_talo: Option<u64>,
+    t_r_talo: Option<u64>,
+    t_l_sub: Option<u64>,
+    t_r_sub: Option<u64>,
+    t_l_ball: Option<u64>,
+    t_r_ball: Option<u64>,
+    cal_l_knee: HingeCalibration,
+    cal_r_knee: HingeCalibration,
+    tibial_twist_l: Vec<f32>,
+    tibial_twist_r: Vec<f32>,
+    t_l_sh_twists: Vec<(u64, f32)>,
+    t_r_sh_twists: Vec<(u64, f32)>,
+) {
+    let .Some(th_l_i) = t_l_upleg else { return }
+    let .Some(sh_l_i) = t_l_lowleg else { return }
+    let .Some(an_l_i) = t_l_foot else { return }
+    let .Some(th_r_i) = t_r_upleg else { return }
+    let .Some(sh_r_i) = t_r_lowleg else { return }
+    let .Some(an_r_i) = t_r_foot else { return }
+    let reach_l = (math.Vec3.length(geo.u_th_l) + math.Vec3.length(geo.u_sh_l)) * 0.975f32
+    let reach_r = (math.Vec3.length(geo.u_th_r) + math.Vec3.length(geo.u_sh_r)) * 0.975f32
+    let anchor_l: Option<math.Vec3> = .None
+    let anchor_r: Option<math.Vec3> = .None
+
+    for f in 0u64..frames {
+        let c = foot_contacts[f]
+        let w_l = std.f32.max(c[0], c[1])
+        let w_r = std.f32.max(c[2], c[3])
+        let pin_l = w_l >= 0.5f32
+        let pin_r = w_r >= 0.5f32
+
+        let base = f * tgt_j
+        let fk0 = rtv_eval_leg_fk(scaled_roots[f], world_deltas, base, geo)
+        let hip_l0 = fk0.0
+        let hip_r0 = fk0.1
+        let ank_l0 = fk0.2
+        let ank_r0 = fk0.3
+        let sole_l0 = fk0.4
+        let sole_r0 = fk0.5
+
+        if pin_l {
+            let target_z = ank_l0.z + (opts.floor_z - sole_l0)
+            if anchor_l is .Some(prev) {
+                anchor_l = .Some(math.Vec3.new(prev.x, prev.y, target_z))
+            } else {
+                anchor_l = .Some(math.Vec3.new(ank_l0.x, ank_l0.y, target_z))
+            }
+        } else {
+            anchor_l = .None
+        }
+        if pin_r {
+            let target_z = ank_r0.z + (opts.floor_z - sole_r0)
+            if anchor_r is .Some(prev) {
+                anchor_r = .Some(math.Vec3.new(prev.x, prev.y, target_z))
+            } else {
+                anchor_r = .Some(math.Vec3.new(ank_r0.x, ank_r0.y, target_z))
+            }
+        } else {
+            anchor_r = .None
+        }
+
+        if !pin_l && !pin_r && sole_l0 >= opts.floor_z && sole_r0 >= opts.floor_z {
+            continue
+        }
+
+        let tgt_l = ank_l0
+        if anchor_l is .Some(v) {
+            tgt_l = v
+        } else if sole_l0 < opts.floor_z {
+            tgt_l = math.Vec3.new(ank_l0.x, ank_l0.y, ank_l0.z + (opts.floor_z - sole_l0))
+        }
+        let tgt_r = ank_r0
+        if anchor_r is .Some(v) {
+            tgt_r = v
+        } else if sole_r0 < opts.floor_z {
+            tgt_r = math.Vec3.new(ank_r0.x, ank_r0.y, ank_r0.z + (opts.floor_z - sole_r0))
+        }
+
+        let drop_z = 0.0f32
+        if pin_l || sole_l0 < opts.floor_z {
+            let adj = rtv_pull_leg_target(hip_l0, tgt_l, reach_l)
+            tgt_l = adj.0
+            if adj.1 {
+                drop_z = std.f32.min(drop_z, adj.2)
+            }
+        }
+        if pin_r || sole_r0 < opts.floor_z {
+            let adj = rtv_pull_leg_target(hip_r0, tgt_r, reach_r)
+            tgt_r = adj.0
+            if adj.1 {
+                drop_z = std.f32.min(drop_z, adj.2)
+            }
+        }
+        if drop_z < 0.0f32 {
+            let rp = scaled_roots[f]
+            scaled_roots[f] = math.Vec3.new(rp.x, rp.y, rp.z + drop_z)
+        }
+
+        let d_pel = world_deltas[base + t_root]
+        let hip_l = math.Vec3.add(scaled_roots[f], math.Mat3.mul_vec3(d_pel, geo.hip_l_off))
+        let hip_r = math.Vec3.add(scaled_roots[f], math.Mat3.mul_vec3(d_pel, geo.hip_r_off))
+
+        if pin_l || sole_l0 < opts.floor_z {
+            let d_foot_l = world_deltas[base + an_l_i]
+            let ik = rtv_solve_two_bone_leg_ik(
+                hip_l,
+                tgt_l,
+                d_pel,
+                d_foot_l,
+                geo.u_th_l,
+                geo.u_sh_l,
+                cal_l_knee,
+                tibial_twist_l[f],
+            )
+            let d_th = ik.0
+            let d_sh = ik.1
+            world_deltas[base + th_l_i] = d_th
+            world_deltas[base + sh_l_i] = d_sh
+            for tw in t_l_sh_twists {
+                let tw_i = tw.0
+                let w = tw.1
+                world_deltas[base + tw_i] = ortho_mat3(
+                    math.Mat3.mul(
+                        d_sh,
+                        math.Mat3.from_axis_angle(
+                            cal_l_knee.u_lower,
+                            tibial_twist_l[f] * (w - 1.0f32),
+                        ),
+                    ),
+                )
+            }
+            if pin_l {
+                let swing_level = swing_mat3(
+                    math.Mat3.mul_vec3(d_foot_l, math.Vec3.Z),
+                    math.Vec3.Z,
+                )
+                let level = ortho_mat3(math.Mat3.mul(swing_level, d_foot_l))
+                let q_foot = quat_from_mat3_clean(d_foot_l)
+                let q_level = quat_align(quat_from_mat3_clean(level), q_foot)
+                let blended = ba_anim.q_normalize(
+                    math.Quat.slerp(q_foot, q_level, w_l * 0.75f32),
+                )
+                let d_an_clean = math.Mat3.from_quat(blended)
+                world_deltas[base + an_l_i] = d_an_clean
+                if t_l_talo is .Some(ti) {
+                    world_deltas[base + ti] = d_an_clean
+                }
+                if t_l_sub is .Some(ti) {
+                    world_deltas[base + ti] = d_an_clean
+                }
+                if t_l_ball is .Some(ti) {
+                    world_deltas[base + ti] = d_an_clean
+                }
+                if target.by_name.lookup("l_transversetarsal") is .Some(tr_idx) {
+                    world_deltas[base + tr_idx] = d_an_clean
+                }
+            }
+        }
+
+        if pin_r || sole_r0 < opts.floor_z {
+            let d_foot_r = world_deltas[base + an_r_i]
+            let ik = rtv_solve_two_bone_leg_ik(
+                hip_r,
+                tgt_r,
+                d_pel,
+                d_foot_r,
+                geo.u_th_r,
+                geo.u_sh_r,
+                cal_r_knee,
+                tibial_twist_r[f],
+            )
+            let d_th = ik.0
+            let d_sh = ik.1
+            world_deltas[base + th_r_i] = d_th
+            world_deltas[base + sh_r_i] = d_sh
+            for tw in t_r_sh_twists {
+                let tw_i = tw.0
+                let w = tw.1
+                world_deltas[base + tw_i] = ortho_mat3(
+                    math.Mat3.mul(
+                        d_sh,
+                        math.Mat3.from_axis_angle(
+                            cal_r_knee.u_lower,
+                            tibial_twist_r[f] * (w - 1.0f32),
+                        ),
+                    ),
+                )
+            }
+            if pin_r {
+                let swing_level = swing_mat3(
+                    math.Mat3.mul_vec3(d_foot_r, math.Vec3.Z),
+                    math.Vec3.Z,
+                )
+                let level = ortho_mat3(math.Mat3.mul(swing_level, d_foot_r))
+                let q_foot = quat_from_mat3_clean(d_foot_r)
+                let q_level = quat_align(quat_from_mat3_clean(level), q_foot)
+                let blended = ba_anim.q_normalize(
+                    math.Quat.slerp(q_foot, q_level, w_r * 0.75f32),
+                )
+                let d_an_clean = math.Mat3.from_quat(blended)
+                world_deltas[base + an_r_i] = d_an_clean
+                if t_r_talo is .Some(ti) {
+                    world_deltas[base + ti] = d_an_clean
+                }
+                if t_r_sub is .Some(ti) {
+                    world_deltas[base + ti] = d_an_clean
+                }
+                if t_r_ball is .Some(ti) {
+                    world_deltas[base + ti] = d_an_clean
+                }
+                if target.by_name.lookup("r_transversetarsal") is .Some(tr_idx) {
+                    world_deltas[base + tr_idx] = d_an_clean
+                }
+            }
+        }
+
+        let fka = rtv_eval_leg_fk(scaled_roots[f], world_deltas, base, geo)
+        let sl_after = fka.4
+        let sr_after = fka.5
+        let lowest = std.f32.min(sl_after, sr_after)
+        if lowest < opts.floor_z {
+            let rp = scaled_roots[f]
+            scaled_roots[f] = math.Vec3.new(rp.x, rp.y, rp.z + (opts.floor_z - lowest))
+        } else if (pin_l || pin_r) && lowest > opts.floor_z {
+            let stance_low = lowest
+            if pin_l && pin_r {
+                stance_low = std.f32.min(sl_after, sr_after)
+            } else if pin_l {
+                stance_low = sl_after
+            } else if pin_r {
+                stance_low = sr_after
+            }
+            if stance_low > opts.floor_z && (stance_low - opts.floor_z) < 0.04f32 {
+                let shift = opts.floor_z - stance_low
+                if (lowest + shift) >= opts.floor_z - 1.0e-5f32 {
+                    let rp = scaled_roots[f]
+                    scaled_roots[f] = math.Vec3.new(rp.x, rp.y, rp.z + shift)
+                }
+            }
+        }
+    }
+}
+
+/// Retarget any .bmot v1 motion clip (Canonical, Mhr, Smpl, Mixamo, Bvh) onto a
+/// MHR target skeleton (127, 127+6 = 133, or custom MHR armature).
+pub fn retarget_bmot_to_mhr(
+    clip: ba_anim.bmot.BmotClip,
+    target: TargetSkeleton,
+    opts: RetargetOptions,
+) -> RetargetResult fails { ba_anim.AnimError } {
+    clip.validate()?
+    if !std.f32.is_finite(opts.floor_z) {
+        fail ba_anim.err("floor_z must be finite")
+    }
+    let topo = target.validate_topo_order()?
+
+    let desired_fps = match opts.target_fps {
+        .Some(v) => v,
+        .None => clip.fps,
+    }
+    if !(std.f32.is_finite(desired_fps) && desired_fps > 0.0f32) {
+        fail ba_anim.err("target fps ${desired_fps} must be finite and positive")
+    }
+    let (fps, src_roots, src_rots, foot_contacts, key_author) =
+        rtv_resample_source_clip(clip, desired_fps)?
+    let frames = src_roots.len()
+    let src_j = clip.joint_count()
+    let tgt_j = target.bones.len()
+
+    let t_root = match target.index_of(["root", "pelvis", "hips"]) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let t_spines = Vec.with_capacity<u64>(4u64)
+    if target.index_of(["c_spine0", "spine"]) is .Some(v) {
+        t_spines.push(v)
+    }
+    if target.index_of(["c_spine1"]) is .Some(v) {
+        t_spines.push(v)
+    }
+    if target.index_of(["c_spine2"]) is .Some(v) {
+        t_spines.push(v)
+    }
+    if target.index_of(["c_spine3", "chest"]) is .Some(v) {
+        t_spines.push(v)
+    }
+    let t_neck = target.index_of(["c_neck", "neck"])
+    let t_head = target.index_of(["c_head", "head"])
+    let t_jaw = target.index_of(["c_jaw", "jaw"])
+    let t_leye = target.index_of(["l_eye", "leye"])
+    let t_reye = target.index_of(["r_eye", "reye"])
+
+    let t_l_clav = target.index_of(["l_clavicle"])
+    let t_r_clav = target.index_of(["r_clavicle"])
+    let t_l_uparm = target.index_of(["l_uparm", "l_shoulder"])
+    let t_r_uparm = target.index_of(["r_uparm", "r_shoulder"])
+    let t_l_lowarm = target.index_of(["l_lowarm", "l_elbow"])
+    let t_r_lowarm = target.index_of(["r_lowarm", "r_elbow"])
+    let t_l_wtwist = target.index_of(["l_wrist_twist"])
+    let t_r_wtwist = target.index_of(["r_wrist_twist"])
+    let t_l_wrist = target.index_of(["l_wrist"])
+    let t_r_wrist = target.index_of(["r_wrist"])
+
+    let t_l_upleg = target.index_of(["l_upleg", "l_hip"])
+    let t_r_upleg = target.index_of(["r_upleg", "r_hip"])
+    let t_l_lowleg = target.index_of(["l_lowleg", "l_knee"])
+    let t_r_lowleg = target.index_of(["r_lowleg", "r_knee"])
+    let t_l_foot = target.index_of(["l_foot", "l_ankle"])
+    let t_r_foot = target.index_of(["r_foot", "r_ankle"])
+    let t_l_talo = target.index_of(["l_talocrural"])
+    let t_r_talo = target.index_of(["r_talocrural"])
+    let t_l_sub = target.index_of(["l_subtalar"])
+    let t_r_sub = target.index_of(["r_subtalar"])
+    let t_l_ball = target.index_of(["l_ball", "l_toe"])
+    let t_r_ball = target.index_of(["r_ball", "r_toe"])
+
+    let t_l_fa_twists = rtv_twist_list(
+        target,
+        [
+            "l_lowarm_twist1_proc",
+            "l_lowarm_twist2_proc",
+            "l_lowarm_twist3_proc",
+            "l_lowarm_twist4_proc",
+        ],
+        [0.20f32, 0.40f32, 0.60f32, 0.80f32],
+    )
+    let t_r_fa_twists = rtv_twist_list(
+        target,
+        [
+            "r_lowarm_twist1_proc",
+            "r_lowarm_twist2_proc",
+            "r_lowarm_twist3_proc",
+            "r_lowarm_twist4_proc",
+        ],
+        [0.20f32, 0.40f32, 0.60f32, 0.80f32],
+    )
+    let t_l_ua_twists = rtv_twist_list(
+        target,
+        [
+            "l_uparm_twist0_proc",
+            "l_uparm_twist1_proc",
+            "l_uparm_twist2_proc",
+            "l_uparm_twist3_proc",
+            "l_uparm_twist4_proc",
+        ],
+        [0.00f32, 0.25f32, 0.50f32, 0.75f32, 1.00f32],
+    )
+    let t_r_ua_twists = rtv_twist_list(
+        target,
+        [
+            "r_uparm_twist0_proc",
+            "r_uparm_twist1_proc",
+            "r_uparm_twist2_proc",
+            "r_uparm_twist3_proc",
+            "r_uparm_twist4_proc",
+        ],
+        [0.00f32, 0.25f32, 0.50f32, 0.75f32, 1.00f32],
+    )
+    let t_l_th_twists = rtv_twist_list(
+        target,
+        [
+            "l_upleg_twist0_proc",
+            "l_upleg_twist1_proc",
+            "l_upleg_twist2_proc",
+            "l_upleg_twist3_proc",
+            "l_upleg_twist4_proc",
+        ],
+        [0.00f32, 0.25f32, 0.50f32, 0.75f32, 1.00f32],
+    )
+    let t_r_th_twists = rtv_twist_list(
+        target,
+        [
+            "r_upleg_twist0_proc",
+            "r_upleg_twist1_proc",
+            "r_upleg_twist2_proc",
+            "r_upleg_twist3_proc",
+            "r_upleg_twist4_proc",
+        ],
+        [0.00f32, 0.25f32, 0.50f32, 0.75f32, 1.00f32],
+    )
+    let t_l_sh_twists = rtv_twist_list(
+        target,
+        [
+            "l_lowleg_twist1_proc",
+            "l_lowleg_twist2_proc",
+            "l_lowleg_twist3_proc",
+            "l_lowleg_twist4_proc",
+        ],
+        [0.20f32, 0.40f32, 0.60f32, 0.80f32],
+    )
+    let t_r_sh_twists = rtv_twist_list(
+        target,
+        [
+            "r_lowleg_twist1_proc",
+            "r_lowleg_twist2_proc",
+            "r_lowleg_twist3_proc",
+            "r_lowleg_twist4_proc",
+        ],
+        [0.20f32, 0.40f32, 0.60f32, 0.80f32],
+    )
+
+    let tgt_leg_len = 0.835f32
+    if t_l_upleg is .Some(th) {
+        if t_l_lowleg is .Some(sh) {
+            if t_l_foot is .Some(an) {
+                let l1 = math.Vec3.length(
+                    math.Vec3.sub(target.bones[sh].arm_head, target.bones[th].arm_head),
+                )
+                let l2 = math.Vec3.length(
+                    math.Vec3.sub(target.bones[an].arm_head, target.bones[sh].arm_head),
+                )
+                tgt_leg_len = std.f32.max(l1 + l2, 0.25f32)
+            }
+        }
+    }
+
+    let cal_l_elbow = rtv_cal_elbow_for(target, t_l_uparm, t_l_lowarm, t_l_wrist, true)
+    let cal_r_elbow = rtv_cal_elbow_for(target, t_r_uparm, t_r_lowarm, t_r_wrist, false)
+    let cal_l_knee = rtv_cal_knee_for(target, t_l_upleg, t_l_lowleg, t_l_foot, true)
+    let cal_r_knee = rtv_cal_knee_for(target, t_r_upleg, t_r_lowleg, t_r_foot, false)
+    let cal_l_hand = rtv_cal_hand_for(
+        target,
+        t_l_lowarm,
+        t_l_wrist,
+        target.index_of(["l_index1", "l_index"]),
+        target.index_of(["l_pinky1"]),
+        target.index_of(["l_middle1"]),
+        true,
+    )
+    let cal_r_hand = rtv_cal_hand_for(
+        target,
+        t_r_lowarm,
+        t_r_wrist,
+        target.index_of(["r_index1", "r_index"]),
+        target.index_of(["r_pinky1"]),
+        target.index_of(["r_middle1"]),
+        false,
+    )
+
+    let src_rest_pos = Vec.filled<math.Vec3>(src_j, math.Vec3.ZERO)
+    let src_roles = Map.new<LimbRole, u64>()
+    let src_spines = Vec.with_capacity<u64>(src_j)
+    let src_fingers = Vec.with_capacity<(u64, u64)>(src_j)
+    let src_children = Vec.with_capacity<Vec<u64>>(src_j)
+    for _ in 0u64..src_j {
+        src_children.push(Vec.new<u64>())
+    }
+
+    let src_topo = rtv_source_topo(clip.parent_indices.view_of(), src_j)?
+    for oi in 0u64..src_topo.len() {
+        let j = src_topo[oi]
+        let p = clip.parent_indices[j]
+        let off = ba_anim.v3_from_arr(clip.rest_offsets[j])
+        if p >= 0i16 {
+            let pi = p.to_u64()
+            src_rest_pos[j] = math.Vec3.add(src_rest_pos[pi], off)
+        } else {
+            src_rest_pos[j] = off
+        }
+    }
+    for j in 0u64..src_j {
+        let p = clip.parent_indices[j]
+        if p >= 0i16 {
+            src_children[p.to_u64()].push(j)
+        }
+        let name = clip.joint_names[j]
+        if classify_joint_role(name) is .Some(role) {
+            if !src_roles.contains(role) {
+                src_roles.insert(role, j)
+            }
+        } else if is_spine_joint_name(name) {
+            src_spines.push(j)
+        } else {
+            if classify_mhr_finger(name) is .Some(mhr_finger) {
+                if target.by_name.lookup(mhr_finger) is .Some(t_idx) {
+                    src_fingers.push((j, t_idx))
+                }
+            }
+        }
+    }
+
+    let src_depths = Vec.with_capacity<u64>(src_spines.len())
+    for sj in src_spines {
+        let idx = sj
+        let d = 0u64
+        while clip.parent_indices[idx] >= 0i16 {
+            idx = clip.parent_indices[idx].to_u64()
+            d += 1u64
+        }
+        src_depths.push(d)
+    }
+    if src_spines.len() > 1u64 {
+        for i in 1u64..src_spines.len() {
+            let key_j = src_spines[i]
+            let key_d = src_depths[i]
+            let k = i
+            while k > 0u64 && src_depths[k - 1u64] > key_d {
+                src_spines[k] = src_spines[k - 1u64]
+                src_depths[k] = src_depths[k - 1u64]
+                k -= 1u64
+            }
+            src_spines[k] = key_j
+            src_depths[k] = key_d
+        }
+    }
+
+    let src_leg_len = tgt_leg_len
+    if src_roles.lookup(LimbRole.LeftThigh) is .Some(th) {
+        if src_roles.lookup(LimbRole.LeftShin) is .Some(sh) {
+            if src_roles.lookup(LimbRole.LeftAnkle) is .Some(an) {
+                let l1 = math.Vec3.length(
+                    math.Vec3.sub(src_rest_pos[sh], src_rest_pos[th]),
+                )
+                let l2 = math.Vec3.length(
+                    math.Vec3.sub(src_rest_pos[an], src_rest_pos[sh]),
+                )
+                src_leg_len = std.f32.max(l1 + l2, 0.25f32)
+            }
+        }
+    }
+    let root_scale = match opts.scale_override {
+        .Some(v) => v,
+        .None => tgt_leg_len / src_leg_len,
+    }
+    if !(std.f32.is_finite(root_scale) && root_scale > 0.0f32) {
+        fail ba_anim.err("root scale ${root_scale} must be finite and positive")
+    }
+
+    let src_dir = Vec.filled<math.Vec3>(src_j, math.Vec3.Z)
+    for j in 0u64..src_j {
+        let dir: Option<math.Vec3> = .None
+        if src_children[j].len() > 0u64 {
+            let c0 = src_children[j][0]
+            dir = math.Vec3.try_normalize(
+                math.Vec3.sub(src_rest_pos[c0], src_rest_pos[j]),
+            )
+        } else if clip.parent_indices[j] >= 0i16 {
+            let pj = clip.parent_indices[j].to_u64()
+            dir = math.Vec3.try_normalize(
+                math.Vec3.sub(src_rest_pos[j], src_rest_pos[pj]),
+            )
+        }
+        if dir is .Some(d) {
+            src_dir[j] = d
+        } else {
+            src_dir[j] = math.Vec3.Z
+        }
+    }
+
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.LeftClavicle, LimbRole.LeftUpperArm)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.RightClavicle, LimbRole.RightUpperArm)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.LeftUpperArm, LimbRole.LeftForearm)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.RightUpperArm, LimbRole.RightForearm)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.LeftForearm, LimbRole.LeftWrist)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.RightForearm, LimbRole.RightWrist)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.LeftThigh, LimbRole.LeftShin)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.RightThigh, LimbRole.RightShin)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.LeftShin, LimbRole.LeftAnkle)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.RightShin, LimbRole.RightAnkle)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.LeftAnkle, LimbRole.LeftBall)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.RightAnkle, LimbRole.RightBall)
+    rtv_link_src_dir(mut src_dir, src_roles, src_rest_pos, LimbRole.Neck, LimbRole.Head)
+
+    rtv_leaf_fallback(mut src_dir, src_roles, src_rest_pos, src_children, LimbRole.LeftWrist, LimbRole.LeftForearm, math.Vec3.X)
+    rtv_leaf_fallback(mut src_dir, src_roles, src_rest_pos, src_children, LimbRole.RightWrist, LimbRole.RightForearm, math.Vec3.NEG_X)
+    rtv_leaf_fallback(mut src_dir, src_roles, src_rest_pos, src_children, LimbRole.LeftBall, LimbRole.LeftAnkle, math.Vec3.NEG_Y)
+    rtv_leaf_fallback(mut src_dir, src_roles, src_rest_pos, src_children, LimbRole.RightBall, LimbRole.RightAnkle, math.Vec3.NEG_Y)
+    rtv_leaf_fallback(mut src_dir, src_roles, src_rest_pos, src_children, LimbRole.Head, LimbRole.Neck, math.Vec3.Z)
+
+    let c_align = Map.new<LimbRole, math.Mat3>()
+    if clip.rig_kind != ba_anim.bmot.RigKind.Mhr {
+        let foot_fallback = rtv_normalize_or(
+            math.Vec3.new(0.0f32, -0.9f32, -0.38f32),
+            math.Vec3.NEG_Y,
+        )
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.LeftClavicle, rtv_tgt_limb_dir(target, t_l_clav, t_l_uparm, math.Vec3.X))
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.RightClavicle, rtv_tgt_limb_dir(target, t_r_clav, t_r_uparm, math.Vec3.NEG_X))
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.LeftUpperArm, cal_l_elbow.u_upper)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.RightUpperArm, cal_r_elbow.u_upper)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.LeftForearm, cal_l_elbow.u_lower)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.RightForearm, cal_r_elbow.u_lower)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.LeftWrist, cal_l_hand.u_distal)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.RightWrist, cal_r_hand.u_distal)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.LeftThigh, cal_l_knee.u_upper)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.RightThigh, cal_r_knee.u_upper)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.LeftShin, cal_l_knee.u_lower)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.RightShin, cal_r_knee.u_lower)
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.LeftAnkle, rtv_tgt_limb_dir(target, t_l_foot, t_l_ball, foot_fallback))
+        rtv_align_role(mut c_align, src_roles, src_dir, LimbRole.RightAnkle, rtv_tgt_limb_dir(target, t_r_foot, t_r_ball, foot_fallback))
+    }
+
+    let matched_mhr = 0u64
+    for n in clip.joint_names {
+        if target.by_name.contains(n) {
+            matched_mhr += 1u64
+        }
+    }
+    let is_direct_mhr = clip.rig_kind == ba_anim.bmot.RigKind.Mhr && matched_mhr >= 15u64
+
+    let world_deltas = Vec.filled<math.Mat3>(frames * tgt_j, math.Mat3.IDENTITY)
+    let src_world = Vec.filled<math.Mat3>(src_j, math.Mat3.IDENTITY)
+
+    let l_trans_name = "l_transversetarsal"
+    let r_trans_name = if rtv_opt_eq(t_r_foot, t_l_foot) {
+        "l_transversetarsal"
+    } else {
+        "r_transversetarsal"
+    }
+
+    for f in 0u64..frames {
+        let base = f * tgt_j
+        if is_direct_mhr {
+            let local_by_tgt = Vec.filled<math.Quat>(tgt_j, math.Quat.IDENTITY)
+            for j in 0u64..src_j {
+                if target.by_name.lookup(clip.joint_names[j]) is .Some(ti) {
+                    let arr = src_rots[f * src_j + j]
+                    local_by_tgt[ti] = ba_anim.q_normalize(
+                        math.Quat.from_xyzw(arr[0], arr[1], arr[2], arr[3]),
+                    )
+                }
+            }
+            for ti in topo {
+                let dp = if target.bones[ti].parent is .Some(p) {
+                    world_deltas[base + p]
+                } else {
+                    math.Mat3.IDENTITY
+                }
+                let lb = target.bones[ti].rest_rot
+                let rot = math.Mat3.mul(
+                    math.Mat3.mul(
+                        math.Mat3.mul(dp, lb),
+                        math.Mat3.from_quat(local_by_tgt[ti]),
+                    ),
+                    math.Mat3.transpose(lb),
+                )
+                world_deltas[base + ti] = ortho_mat3(rot)
+            }
+            continue
+        }
+
+        for oi in 0u64..src_topo.len() {
+            let j = src_topo[oi]
+            let arr = src_rots[f * src_j + j]
+            let q = ba_anim.q_normalize(
+                math.Quat.from_xyzw(arr[0], arr[1], arr[2], arr[3]),
+            )
+            let rel = math.Mat3.from_quat(q)
+            let p = clip.parent_indices[j]
+            if p >= 0i16 {
+                src_world[j] = math.Mat3.mul(src_world[p.to_u64()], rel)
+            } else {
+                src_world[j] = rel
+            }
+        }
+        let d_pelvis = match rtv_mapped_role(src_roles, c_align, src_world, LimbRole.Pelvis) {
+            .Some(v) => v,
+            .None => ortho_mat3(src_world[0]),
+        }
+        world_deltas[base + t_root] = d_pelvis
+
+        let d_chest = d_pelvis
+        if t_spines.len() > 0u64 {
+            let chain = Vec.with_capacity<math.Mat3>(1u64 + src_spines.len())
+            chain.push(d_pelvis)
+            for sj in src_spines {
+                chain.push(ortho_mat3(src_world[sj]))
+            }
+            let n_sp = t_spines.len()
+            for k in 0u64..n_sp {
+                let s_at = (k + 1u64).to_f32() / n_sp.to_f32()
+                let dm = ortho_mat3(resample_chain_mat3(chain.view_of(), s_at))
+                world_deltas[base + t_spines[k]] = dm
+                d_chest = dm
+            }
+        }
+
+        let d_neck = match rtv_mapped_role(src_roles, c_align, src_world, LimbRole.Neck) {
+            .Some(v) => v,
+            .None => d_chest,
+        }
+        if t_neck is .Some(ti) {
+            world_deltas[base + ti] = d_neck
+            if target.by_name.lookup("c_neck_twist0_proc") is .Some(nt0) {
+                let c0 = Vec.with_capacity<math.Mat3>(2u64)
+                c0.push(d_chest)
+                c0.push(d_neck)
+                world_deltas[base + nt0] = ortho_mat3(
+                    resample_chain_mat3(c0.view_of(), 0.35f32),
+                )
+            }
+            if target.by_name.lookup("c_neck_twist1_proc") is .Some(nt1) {
+                let c1 = Vec.with_capacity<math.Mat3>(2u64)
+                c1.push(d_chest)
+                c1.push(d_neck)
+                world_deltas[base + nt1] = ortho_mat3(
+                    resample_chain_mat3(c1.view_of(), 0.75f32),
+                )
+            }
+        }
+        let d_head = match rtv_mapped_role(src_roles, c_align, src_world, LimbRole.Head) {
+            .Some(v) => v,
+            .None => d_neck,
+        }
+        if t_head is .Some(ti) {
+            world_deltas[base + ti] = d_head
+        }
+        if t_jaw is .Some(ti) {
+            world_deltas[base + ti] = match rtv_mapped_role(src_roles, c_align, src_world, LimbRole.Jaw) {
+                .Some(v) => v,
+                .None => d_head,
+            }
+        }
+        if t_leye is .Some(ti) {
+            world_deltas[base + ti] = match rtv_mapped_role(src_roles, c_align, src_world, LimbRole.LeftEye) {
+                .Some(v) => v,
+                .None => d_head,
+            }
+        }
+        if t_reye is .Some(ti) {
+            world_deltas[base + ti] = match rtv_mapped_role(src_roles, c_align, src_world, LimbRole.RightEye) {
+                .Some(v) => v,
+                .None => d_head,
+            }
+        }
+
+        rtv_pass1_arm(
+            mut world_deltas,
+            base,
+            target,
+            src_roles,
+            c_align,
+            src_world,
+            d_chest,
+            true,
+            LimbRole.LeftClavicle,
+            LimbRole.LeftUpperArm,
+            LimbRole.LeftForearm,
+            LimbRole.LeftWrist,
+            t_l_clav,
+            t_l_uparm,
+            t_l_lowarm,
+            t_l_wrist,
+        )
+        rtv_pass1_arm(
+            mut world_deltas,
+            base,
+            target,
+            src_roles,
+            c_align,
+            src_world,
+            d_chest,
+            false,
+            LimbRole.RightClavicle,
+            LimbRole.RightUpperArm,
+            LimbRole.RightForearm,
+            LimbRole.RightWrist,
+            t_r_clav,
+            t_r_uparm,
+            t_r_lowarm,
+            t_r_wrist,
+        )
+
+        rtv_pass1_leg(
+            mut world_deltas,
+            base,
+            target,
+            src_roles,
+            c_align,
+            src_world,
+            d_pelvis,
+            LimbRole.LeftThigh,
+            LimbRole.LeftShin,
+            LimbRole.LeftAnkle,
+            LimbRole.LeftBall,
+            t_l_upleg,
+            t_l_lowleg,
+            t_l_foot,
+            t_l_talo,
+            t_l_sub,
+            t_l_ball,
+            l_trans_name,
+        )
+        rtv_pass1_leg(
+            mut world_deltas,
+            base,
+            target,
+            src_roles,
+            c_align,
+            src_world,
+            d_pelvis,
+            LimbRole.RightThigh,
+            LimbRole.RightShin,
+            LimbRole.RightAnkle,
+            LimbRole.RightBall,
+            t_r_upleg,
+            t_r_lowleg,
+            t_r_foot,
+            t_r_talo,
+            t_r_sub,
+            t_r_ball,
+            r_trans_name,
+        )
+
+        for pair in src_fingers {
+            let sj = pair.0
+            let ti = pair.1
+            world_deltas[base + ti] = ortho_mat3(src_world[sj])
+        }
+
+        for ti in topo {
+            if ti != t_root && rtv_mat3_eq(world_deltas[base + ti], math.Mat3.IDENTITY) {
+                if target.bones[ti].parent is .Some(p) {
+                    world_deltas[base + ti] = world_deltas[base + p]
+                }
+            }
+        }
+    }
+
+    // Pass 2: Savitzky-Golay (SG5) + One-Euro SO(3) temporal smoothing.
+    if opts.smooth && frames >= 5u64 {
+        let rel_quats = Vec.filled<math.Quat>(frames * tgt_j, math.Quat.IDENTITY)
+        for f in 0u64..frames {
+            let base = f * tgt_j
+            for ti in topo {
+                let dp = if target.bones[ti].parent is .Some(p) {
+                    world_deltas[base + p]
+                } else {
+                    math.Mat3.IDENTITY
+                }
+                rel_quats[base + ti] = quat_from_mat3_clean(
+                    math.Mat3.mul(math.Mat3.transpose(dp), world_deltas[base + ti]),
+                )
+            }
+        }
+        for ti in topo {
+            let bname = target.bones[ti].name
+            let f_min = 1.4f32
+            let beta = 0.55f32
+            if std.text.contains(bname, "spine") || bname == "root" || bname == "pelvis" {
+                f_min = 1.2f32
+                beta = 0.38f32
+            } else if std.text.contains(bname, "lowarm")
+                || std.text.contains(bname, "wrist")
+                || std.text.contains(bname, "elbow")
+            {
+                f_min = 1.8f32
+                beta = 0.95f32
+            } else if std.text.contains(bname, "lowleg")
+                || std.text.contains(bname, "foot")
+                || std.text.contains(bname, "ankle")
+            {
+                f_min = 1.6f32
+                beta = 0.65f32
+            }
+            let series = Vec.with_capacity<math.Quat>(frames)
+            for f in 0u64..frames {
+                series.push(rel_quats[f * tgt_j + ti])
+            }
+            let polished = polish_quat_series(series.view_of(), fps, f_min, beta)
+            for f in 0u64..frames {
+                rel_quats[f * tgt_j + ti] = polished[f]
+            }
+        }
+        for f in 0u64..frames {
+            let base = f * tgt_j
+            for ti in topo {
+                let dp = if target.bones[ti].parent is .Some(p) {
+                    world_deltas[base + p]
+                } else {
+                    math.Mat3.IDENTITY
+                }
+                world_deltas[base + ti] = ortho_mat3(
+                    math.Mat3.mul(dp, math.Mat3.from_quat(rel_quats[base + ti])),
+                )
+            }
+        }
+    }
+
+    // Pass 3: Post-filter biomechanical hinge, wrist and 4-bone twist projection.
+    let tibial_twist_l = Vec.filled<f32>(frames, 0.0f32)
+    let tibial_twist_r = Vec.filled<f32>(frames, 0.0f32)
+    let max_forearm_twist_deg = 0.0f32
+
+    for f in 0u64..frames {
+        let base = f * tgt_j
+        max_forearm_twist_deg = rtv_pass3_arm(
+            mut world_deltas,
+            target,
+            base,
+            topo,
+            cal_l_elbow,
+            cal_l_hand,
+            t_l_uparm,
+            t_l_lowarm,
+            t_l_wtwist,
+            t_l_wrist,
+            t_l_ua_twists,
+            t_l_fa_twists,
+            max_forearm_twist_deg,
+        )
+        max_forearm_twist_deg = rtv_pass3_arm(
+            mut world_deltas,
+            target,
+            base,
+            topo,
+            cal_r_elbow,
+            cal_r_hand,
+            t_r_uparm,
+            t_r_lowarm,
+            t_r_wtwist,
+            t_r_wrist,
+            t_r_ua_twists,
+            t_r_fa_twists,
+            max_forearm_twist_deg,
+        )
+        tibial_twist_l[f] = rtv_pass3_leg(
+            mut world_deltas,
+            target,
+            base,
+            t_root,
+            cal_l_knee,
+            true,
+            t_l_upleg,
+            t_l_lowleg,
+            t_l_foot,
+            t_l_talo,
+            t_l_sub,
+            t_l_ball,
+            t_l_th_twists,
+            t_l_sh_twists,
+        )
+        tibial_twist_r[f] = rtv_pass3_leg(
+            mut world_deltas,
+            target,
+            base,
+            t_root,
+            cal_r_knee,
+            false,
+            t_r_upleg,
+            t_r_lowleg,
+            t_r_foot,
+            t_r_talo,
+            t_r_sub,
+            t_r_ball,
+            t_r_th_twists,
+            t_r_sh_twists,
+        )
+    }
+
+    // Pass 4: Metric root scaling + optional floor-plane foot contact pinning.
+    let root_rest_head = target.bones[t_root].arm_head
+    let src_root0 = ba_anim.v3_from_arr(src_roots[0])
+    let scaled_roots = Vec.with_capacity<math.Vec3>(frames)
+    for p in src_roots {
+        let sp = math.Vec3.add(
+            root_rest_head,
+            math.Vec3.scale(
+                math.Vec3.sub(ba_anim.v3_from_arr(p), src_root0),
+                root_scale,
+            ),
+        )
+        scaled_roots.push(sp)
+    }
+
+    let hip_l_off = math.Vec3.new(0.082f32, -0.005f32, -0.018f32)
+    if t_l_upleg is .Some(i) {
+        hip_l_off = math.Vec3.sub(target.bones[i].arm_head, root_rest_head)
+    }
+    let hip_r_off = math.Vec3.new(-0.082f32, -0.005f32, -0.018f32)
+    if t_r_upleg is .Some(i) {
+        hip_r_off = math.Vec3.sub(target.bones[i].arm_head, root_rest_head)
+    }
+    let u_th_l = math.Vec3.new(0.05f32, 0.024f32, -0.416f32)
+    if t_l_upleg is .Some(a) {
+        if t_l_lowleg is .Some(b) {
+            u_th_l = math.Vec3.sub(target.bones[b].arm_head, target.bones[a].arm_head)
+        }
+    }
+    let u_sh_l = math.Vec3.new(0.048f32, 0.043f32, -0.416f32)
+    if t_l_lowleg is .Some(a) {
+        if t_l_foot is .Some(b) {
+            u_sh_l = math.Vec3.sub(target.bones[b].arm_head, target.bones[a].arm_head)
+        }
+    }
+    let u_th_r = math.Vec3.new(-0.05f32, 0.024f32, -0.416f32)
+    if t_r_upleg is .Some(a) {
+        if t_r_lowleg is .Some(b) {
+            u_th_r = math.Vec3.sub(target.bones[b].arm_head, target.bones[a].arm_head)
+        }
+    }
+    let u_sh_r = math.Vec3.new(-0.048f32, 0.043f32, -0.416f32)
+    if t_r_lowleg is .Some(a) {
+        if t_r_foot is .Some(b) {
+            u_sh_r = math.Vec3.sub(target.bones[b].arm_head, target.bones[a].arm_head)
+        }
+    }
+
+    let ank_l_rest = math.Vec3.new(0.18f32, 0.062f32, 0.074f32)
+    if t_l_foot is .Some(i) {
+        ank_l_rest = target.bones[i].arm_head
+    }
+    let ank_r_rest = math.Vec3.new(-0.18f32, 0.062f32, 0.074f32)
+    if t_r_foot is .Some(i) {
+        ank_r_rest = target.bones[i].arm_head
+    }
+    let heel_l_off = math.Vec3.new(0.0f32, 0.02f32, -ank_l_rest.z * 0.55f32)
+    if t_l_sub is .Some(i) {
+        heel_l_off = math.Vec3.sub(target.bones[i].arm_head, ank_l_rest)
+    }
+    let ball_l_off = math.Vec3.new(0.0f32, -0.13f32, -ank_l_rest.z * 0.72f32)
+    if t_l_ball is .Some(i) {
+        ball_l_off = math.Vec3.sub(target.bones[i].arm_head, ank_l_rest)
+    }
+    let heel_r_off = math.Vec3.new(0.0f32, 0.02f32, -ank_r_rest.z * 0.55f32)
+    if t_r_sub is .Some(i) {
+        heel_r_off = math.Vec3.sub(target.bones[i].arm_head, ank_r_rest)
+    }
+    let ball_r_off = math.Vec3.new(0.0f32, -0.13f32, -ank_r_rest.z * 0.72f32)
+    if t_r_ball is .Some(i) {
+        ball_r_off = math.Vec3.sub(target.bones[i].arm_head, ank_r_rest)
+    }
+    let sole_pad_l_raw = if t_l_ball is .Some(i) {
+        target.bones[i].arm_head.z
+    } else {
+        ank_l_rest.z
+    }
+    let sole_pad_l = std.f32.clamp(sole_pad_l_raw, 0.0f32, 0.08f32)
+    let sole_pad_r_raw = if t_r_ball is .Some(i) {
+        target.bones[i].arm_head.z
+    } else {
+        ank_r_rest.z
+    }
+    let sole_pad_r = std.f32.clamp(sole_pad_r_raw, 0.0f32, 0.08f32)
+
+    let geo = rtv_FootGeom {
+        t_root: t_root,
+        hip_l_off: hip_l_off,
+        hip_r_off: hip_r_off,
+        u_th_l: u_th_l,
+        u_sh_l: u_sh_l,
+        u_th_r: u_th_r,
+        u_sh_r: u_sh_r,
+        t_l_upleg: t_l_upleg,
+        t_l_lowleg: t_l_lowleg,
+        t_l_foot: t_l_foot,
+        t_r_upleg: t_r_upleg,
+        t_r_lowleg: t_r_lowleg,
+        t_r_foot: t_r_foot,
+        heel_l_off: heel_l_off,
+        ball_l_off: ball_l_off,
+        heel_r_off: heel_r_off,
+        ball_r_off: ball_r_off,
+        sole_pad_l: sole_pad_l,
+        sole_pad_r: sole_pad_r,
+    }
+
+    let min_raw_sole = std.f32.INFINITY
+    for f in 0u64..frames {
+        let fk = rtv_eval_leg_fk(scaled_roots[f], world_deltas, f * tgt_j, geo)
+        min_raw_sole = std.f32.min(std.f32.min(min_raw_sole, fk.4), fk.5)
+    }
+    let global_shift_z = if opts.pin_contacts && std.f32.is_finite(min_raw_sole) {
+        opts.floor_z - min_raw_sole
+    } else {
+        0.0f32
+    }
+    if global_shift_z != 0.0f32 {
+        for f in 0u64..frames {
+            let rp = scaled_roots[f]
+            scaled_roots[f] = math.Vec3.new(rp.x, rp.y, rp.z + global_shift_z)
+        }
+    }
+
+    if opts.pin_contacts {
+        rtv_pin_contacts_pass(
+            mut world_deltas,
+            mut scaled_roots,
+            target,
+            geo,
+            opts,
+            foot_contacts,
+            frames,
+            tgt_j,
+            t_root,
+            t_l_upleg,
+            t_l_lowleg,
+            t_l_foot,
+            t_r_upleg,
+            t_r_lowleg,
+            t_r_foot,
+            t_l_talo,
+            t_r_talo,
+            t_l_sub,
+            t_r_sub,
+            t_l_ball,
+            t_r_ball,
+            cal_l_knee,
+            cal_r_knee,
+            tibial_twist_l,
+            tibial_twist_r,
+            t_l_sh_twists,
+            t_r_sh_twists,
+        )
+    }
+
+    // Pass 5: Convert world deltas -> local pose-bone quaternions + QA audit.
+    let out_joint_rot = Vec.filled<[f32; 4]>(
+        frames * tgt_j,
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    let prev_q = Vec.filled<math.Quat>(tgt_j, math.Quat.IDENTITY)
+
+    for f in 0u64..frames {
+        let base = f * tgt_j
+        for ti in topo {
+            let dp = if target.bones[ti].parent is .Some(p) {
+                world_deltas[base + p]
+            } else {
+                math.Mat3.IDENTITY
+            }
+            let lb = target.bones[ti].rest_rot
+            let r_local = math.Mat3.mul(
+                math.Mat3.mul(
+                    math.Mat3.mul(math.Mat3.transpose(lb), math.Mat3.transpose(dp)),
+                    world_deltas[base + ti],
+                ),
+                lb,
+            )
+            let q0 = quat_from_mat3_clean(r_local)
+            let q = if f > 0u64 { quat_align(q0, prev_q[ti]) } else { q0 }
+            prev_q[ti] = q
+            out_joint_rot[base + ti] = ba_anim.q_to_xyzw_arr(q)
+        }
+    }
+
+    let root_rest_rot_t = math.Mat3.transpose(target.bones[t_root].rest_rot)
+    let root_local_translations = Vec.with_capacity<[f32; 3]>(frames)
+    let out_root_pos = Vec.with_capacity<[f32; 3]>(frames)
+    for rp in scaled_roots {
+        root_local_translations.push(
+            ba_anim.v3_to_arr(
+                math.Mat3.mul_vec3(root_rest_rot_t, math.Vec3.sub(rp, root_rest_head)),
+            ),
+        )
+        out_root_pos.push(ba_anim.v3_to_arr(rp))
+    }
+
+    // Independent forward-kinematics verification for AnatomyQa and ContactQa.
+    let min_elbow_deg = std.f32.INFINITY
+    let max_elbow_deg = 0.0f32
+    let min_knee_deg = std.f32.INFINITY
+    let max_knee_deg = 0.0f32
+    let max_wrist_flex_deg = 0.0f32
+    let max_wrist_dev_deg = 0.0f32
+    let backward_elbow_frames = 0u64
+    let backward_knee_frames = 0u64
+    let wrist_violation_frames = 0u64
+
+    let min_foot_z = std.f32.INFINITY
+    let max_penetration_mm = 0.0f32
+    let stance_frames = 0u64
+    let slip_sum_mm = 0.0f32
+    let slip_count = 0u64
+    let max_stance_slip_mm = 0.0f32
+    let prev_ank_l: Option<math.Vec3> = .None
+    let prev_ank_r: Option<math.Vec3> = .None
+
+    for f in 0u64..frames {
+        let base = f * tgt_j
+        let fk_delta = Vec.filled<math.Mat3>(tgt_j, math.Mat3.IDENTITY)
+        for ti in topo {
+            let dp = if target.bones[ti].parent is .Some(p) {
+                fk_delta[p]
+            } else {
+                math.Mat3.IDENTITY
+            }
+            let lb = target.bones[ti].rest_rot
+            let qarr = out_joint_rot[base + ti]
+            let q = math.Quat.from_xyzw(qarr[0], qarr[1], qarr[2], qarr[3])
+            fk_delta[ti] = math.Mat3.mul(
+                math.Mat3.mul(
+                    math.Mat3.mul(dp, lb),
+                    math.Mat3.from_quat(q),
+                ),
+                math.Mat3.transpose(lb),
+            )
+        }
+
+        let frame_bad_elbow = false
+        if t_l_uparm is .Some(ua_i) {
+            if t_l_lowarm is .Some(fa_i) {
+                let r_rel = math.Mat3.mul(
+                    math.Mat3.transpose(fk_delta[ua_i]),
+                    fk_delta[fa_i],
+                )
+                let deg = rtv_hinge_flex_deg(cal_l_elbow, r_rel)
+                min_elbow_deg = std.f32.min(min_elbow_deg, deg)
+                max_elbow_deg = std.f32.max(max_elbow_deg, deg)
+                if !(deg >= -0.25f32 && deg <= 145.5f32) {
+                    frame_bad_elbow = true
+                }
+            }
+        }
+        if t_r_uparm is .Some(ua_i) {
+            if t_r_lowarm is .Some(fa_i) {
+                let r_rel = math.Mat3.mul(
+                    math.Mat3.transpose(fk_delta[ua_i]),
+                    fk_delta[fa_i],
+                )
+                let deg = rtv_hinge_flex_deg(cal_r_elbow, r_rel)
+                min_elbow_deg = std.f32.min(min_elbow_deg, deg)
+                max_elbow_deg = std.f32.max(max_elbow_deg, deg)
+                if !(deg >= -0.25f32 && deg <= 145.5f32) {
+                    frame_bad_elbow = true
+                }
+            }
+        }
+        if frame_bad_elbow {
+            backward_elbow_frames += 1u64
+        }
+
+        let frame_bad_knee = false
+        if t_l_upleg is .Some(th_i) {
+            if t_l_lowleg is .Some(sh_i) {
+                let r_rel = math.Mat3.mul(
+                    math.Mat3.transpose(fk_delta[th_i]),
+                    fk_delta[sh_i],
+                )
+                let deg = rtv_hinge_flex_deg(cal_l_knee, r_rel)
+                min_knee_deg = std.f32.min(min_knee_deg, deg)
+                max_knee_deg = std.f32.max(max_knee_deg, deg)
+                if !(deg >= -0.25f32 && deg <= 150.5f32) {
+                    frame_bad_knee = true
+                }
+            }
+        }
+        if t_r_upleg is .Some(th_i) {
+            if t_r_lowleg is .Some(sh_i) {
+                let r_rel = math.Mat3.mul(
+                    math.Mat3.transpose(fk_delta[th_i]),
+                    fk_delta[sh_i],
+                )
+                let deg = rtv_hinge_flex_deg(cal_r_knee, r_rel)
+                min_knee_deg = std.f32.min(min_knee_deg, deg)
+                max_knee_deg = std.f32.max(max_knee_deg, deg)
+                if !(deg >= -0.25f32 && deg <= 150.5f32) {
+                    frame_bad_knee = true
+                }
+            }
+        }
+        if frame_bad_knee {
+            backward_knee_frames += 1u64
+        }
+
+        let frame_bad_wrist = false
+        let parent_l: Option<u64> = if t_l_wtwist is .Some(v) { .Some(v) } else { t_l_lowarm }
+        if parent_l is .Some(pi) {
+            if t_l_wrist is .Some(wi) {
+                let r_rel = math.Mat3.mul(
+                    math.Mat3.transpose(fk_delta[pi]),
+                    fk_delta[wi],
+                )
+                let moved = rtv_normalize_or(
+                    math.Mat3.mul_vec3(r_rel, cal_l_hand.u_distal),
+                    cal_l_hand.u_distal,
+                )
+                let forward = math.Vec3.dot(moved, cal_l_hand.u_distal)
+                let flex_dir = rtv_normalize_or(
+                    math.Vec3.cross(cal_l_hand.flex_axis, cal_l_hand.u_distal),
+                    cal_l_hand.flex_axis,
+                )
+                let dev_dir = rtv_normalize_or(
+                    math.Vec3.cross(cal_l_hand.dev_axis, cal_l_hand.u_distal),
+                    cal_l_hand.dev_axis,
+                )
+                let fwd = std.f32.max(forward, 1.0e-4f32)
+                let flex_deg = std.f32.abs(
+                    std.f32.atan2(math.Vec3.dot(moved, flex_dir), fwd),
+                ) * RAD_TO_DEG
+                let dev_deg = std.f32.abs(
+                    std.f32.atan2(math.Vec3.dot(moved, dev_dir), fwd),
+                ) * RAD_TO_DEG
+                max_wrist_flex_deg = std.f32.max(max_wrist_flex_deg, flex_deg)
+                max_wrist_dev_deg = std.f32.max(max_wrist_dev_deg, dev_deg)
+                if forward <= 0.0f32 || flex_deg > 60.0f32 || dev_deg > 30.0f32 {
+                    frame_bad_wrist = true
+                }
+            }
+        }
+        let parent_r: Option<u64> = if t_r_wtwist is .Some(v) { .Some(v) } else { t_r_lowarm }
+        if parent_r is .Some(pi) {
+            if t_r_wrist is .Some(wi) {
+                let r_rel = math.Mat3.mul(
+                    math.Mat3.transpose(fk_delta[pi]),
+                    fk_delta[wi],
+                )
+                let moved = rtv_normalize_or(
+                    math.Mat3.mul_vec3(r_rel, cal_r_hand.u_distal),
+                    cal_r_hand.u_distal,
+                )
+                let forward = math.Vec3.dot(moved, cal_r_hand.u_distal)
+                let flex_dir = rtv_normalize_or(
+                    math.Vec3.cross(cal_r_hand.flex_axis, cal_r_hand.u_distal),
+                    cal_r_hand.flex_axis,
+                )
+                let dev_dir = rtv_normalize_or(
+                    math.Vec3.cross(cal_r_hand.dev_axis, cal_r_hand.u_distal),
+                    cal_r_hand.dev_axis,
+                )
+                let fwd = std.f32.max(forward, 1.0e-4f32)
+                let flex_deg = std.f32.abs(
+                    std.f32.atan2(math.Vec3.dot(moved, flex_dir), fwd),
+                ) * RAD_TO_DEG
+                let dev_deg = std.f32.abs(
+                    std.f32.atan2(math.Vec3.dot(moved, dev_dir), fwd),
+                ) * RAD_TO_DEG
+                max_wrist_flex_deg = std.f32.max(max_wrist_flex_deg, flex_deg)
+                max_wrist_dev_deg = std.f32.max(max_wrist_dev_deg, dev_deg)
+                if forward <= 0.0f32 || flex_deg > 60.0f32 || dev_deg > 30.0f32 {
+                    frame_bad_wrist = true
+                }
+            }
+        }
+        if frame_bad_wrist {
+            wrist_violation_frames += 1u64
+        }
+
+        let fkc = rtv_eval_leg_fk(scaled_roots[f], fk_delta, 0u64, geo)
+        let ank_l = fkc.2
+        let ank_r = fkc.3
+        let sole_l = fkc.4
+        let sole_r = fkc.5
+        let low = std.f32.min(sole_l, sole_r)
+        min_foot_z = std.f32.min(min_foot_z, low)
+        if low < opts.floor_z {
+            max_penetration_mm = std.f32.max(
+                max_penetration_mm,
+                (opts.floor_z - low) * 1000.0f32,
+            )
+        }
+        let c = foot_contacts[f]
+        let st_l = std.f32.max(c[0], c[1]) >= 0.5f32
+        let st_r = std.f32.max(c[2], c[3]) >= 0.5f32
+        if st_l || st_r {
+            stance_frames += 1u64
+        }
+        if st_l {
+            if prev_ank_l is .Some(prev) {
+                let slip = std.f32.hypot(ank_l.x - prev.x, ank_l.y - prev.y) * 1000.0f32
+                slip_sum_mm += slip
+                slip_count += 1u64
+                max_stance_slip_mm = std.f32.max(max_stance_slip_mm, slip)
+            }
+            prev_ank_l = .Some(ank_l)
+        } else {
+            prev_ank_l = .None
+        }
+        if st_r {
+            if prev_ank_r is .Some(prev) {
+                let slip = std.f32.hypot(ank_r.x - prev.x, ank_r.y - prev.y) * 1000.0f32
+                slip_sum_mm += slip
+                slip_count += 1u64
+                max_stance_slip_mm = std.f32.max(max_stance_slip_mm, slip)
+            }
+            prev_ank_r = .Some(ank_r)
+        } else {
+            prev_ank_r = .None
+        }
+    }
+
+    if !std.f32.is_finite(min_elbow_deg) {
+        min_elbow_deg = 0.0f32
+    }
+    if !std.f32.is_finite(min_knee_deg) {
+        min_knee_deg = 0.0f32
+    }
+    if !std.f32.is_finite(min_foot_z) {
+        min_foot_z = opts.floor_z
+    }
+    let mean_stance_slip_mm = if slip_count > 0u64 {
+        slip_sum_mm / slip_count.to_f32()
+    } else {
+        0.0f32
+    }
+
+    let anatomy_qa = AnatomyQa {
+        checked_frames: frames,
+        backward_elbow_frames: backward_elbow_frames,
+        backward_knee_frames: backward_knee_frames,
+        wrist_violation_frames: wrist_violation_frames,
+        min_elbow_flex_deg: std.f32.max(min_elbow_deg, 0.0f32),
+        max_elbow_flex_deg: max_elbow_deg,
+        min_knee_flex_deg: std.f32.max(min_knee_deg, 0.0f32),
+        max_knee_flex_deg: max_knee_deg,
+        max_wrist_flex_deg: max_wrist_flex_deg,
+        max_wrist_dev_deg: max_wrist_dev_deg,
+        max_forearm_twist_deg: max_forearm_twist_deg,
+        forearm_twist_bones_driven: t_l_fa_twists.len() + t_r_fa_twists.len(),
+        pass: backward_elbow_frames == 0u64
+            && backward_knee_frames == 0u64
+            && wrist_violation_frames == 0u64,
+    }
+    let contact_qa = ContactQa {
+        floor_z: opts.floor_z,
+        stance_frames: stance_frames,
+        min_foot_z: min_foot_z,
+        max_penetration_mm: max_penetration_mm,
+        mean_stance_slip_mm: mean_stance_slip_mm,
+        max_stance_slip_mm: max_stance_slip_mm,
+        pass: !opts.pin_contacts || max_penetration_mm <= 0.5f32,
+    }
+
+    let joint_names = Vec.with_capacity<str>(tgt_j)
+    let parent_indices = Vec.with_capacity<i16>(tgt_j)
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(tgt_j)
+    for b in target.bones {
+        joint_names.push(b.name.clone())
+        if b.parent is .Some(p) {
+            parent_indices.push(p.to_i16())
+            rest_offsets.push(
+                ba_anim.v3_to_arr(
+                    math.Vec3.sub(b.arm_head, target.bones[p].arm_head),
+                ),
+            )
+        } else {
+            parent_indices.push(-1i16)
+            rest_offsets.push(ba_anim.v3_to_arr(b.arm_head))
+        }
+    }
+    let blendshape_names = Vec.with_capacity<str>(clip.blendshape_names.len())
+    for n in clip.blendshape_names {
+        blendshape_names.push(n.clone())
+    }
+    let blendshapes = Vec.with_capacity<f32>(
+        frames * clip.blendshape_names.len(),
+    )
+    if clip.blendshape_names.len() == 0u64 {
+    } else if clip.frame_count() == frames {
+        for w in clip.blendshapes {
+            blendshapes.push(w)
+        }
+    } else {
+        for _ in 0u64..(frames * clip.blendshape_names.len()) {
+            blendshapes.push(0.0f32)
+        }
+    }
+
+    let mhr_clip = ba_anim.bmot.BmotClip {
+        fps: fps,
+        rig_kind: ba_anim.bmot.RigKind.Mhr,
+        looping: clip.looping,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: blendshape_names,
+        root_pos: out_root_pos,
+        joint_rot: out_joint_rot,
+        foot_contacts: .Some(foot_contacts),
+        key_author: .Some(key_author),
+        blendshapes: blendshapes,
+    }
+    mhr_clip.validate()?
+
+    RetargetResult {
+        mhr_clip: mhr_clip,
+        root_bone_name: target.bones[t_root].name.clone(),
+        root_local_translations: root_local_translations,
+        root_scale: root_scale,
+        global_shift_z: global_shift_z,
+        contact_qa: contact_qa,
+        anatomy_qa: anatomy_qa,
+    }
+}

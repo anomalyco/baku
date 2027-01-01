@@ -1,0 +1,396 @@
+namespace ba_core.blend_bridge.skin_geometry
+
+// Skin on a single open chain. The root fixes the initial roll, and
+// each edge transports the frame by the shortest rotation. Branch hulls
+// and disconnected islands must not be treated as independent tubes.
+
+priv fn skin_charge(mut remaining: u64, cost: u64) -> bool {
+    match ba_core.blend_bridge.eval.charge(mut remaining, cost) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn skin_adjacent(links: Vec<Vec<u64>>, coarse: Vec<math.Vec3>, a: u64, b: u64) -> math.Vec3 {
+    let list = links[a]
+    for k in 0u64..list.len() {
+        if list[k] != b {
+            return coarse[list[k]]
+        }
+    }
+    math.Vec3.sub(coarse[a].scale(2.0f32), coarse[b])
+}
+
+priv fn skin_interpolate(
+    links: Vec<Vec<u64>>,
+    coarse: Vec<math.Vec3>,
+    simple: bool,
+    div: u64,
+    a: u64,
+    b: u64,
+    t: f32
+) -> math.Vec3 {
+    if simple || div == 1u64 {
+        return math.Vec3.lerp(coarse[a], coarse[b], t)
+    }
+    let s = 1.0f32 - t
+    let t3 = ba_core.powi_f32(t, 3i32)
+    let s3 = ba_core.powi_f32(s, 3i32)
+    let term1 = skin_adjacent(links, coarse, a, b).scale(s3)
+    let term2 = coarse[a].scale(4.0f32 - 6.0f32 * t * t + 3.0f32 * t3)
+    let term3 = coarse[b].scale(4.0f32 - 6.0f32 * s * s + 3.0f32 * s3)
+    let term4 = skin_adjacent(links, coarse, b, a).scale(t3)
+    math.Vec3.add(math.Vec3.add(math.Vec3.add(term1, term2), term3), term4).scale(1.0f32 / 6.0f32)
+}
+
+priv fn skin_emit_quad(mut out: ba_blend.Mesh, quad: [u64; 4], sharp: bool) {
+    for k in 0u64..4u64 {
+        out.corner_verts.push(quad[k].to_i32())
+    }
+    out.face_offsets.push(out.corner_verts.len().to_i32())
+    out.material_indices.push(0i32)
+    out.sharp_face.push(sharp)
+}
+
+pub fn apply(
+    file: ba_blend.Blend,
+    raw: ba_blend.Value,
+    src: ba_blend.Mesh,
+    loose_levels: u32,
+    simple: bool,
+    mut remaining: u64
+) -> Option<ba_blend.Mesh> {
+    let n = src.positions.len()
+    if n < 2u64
+        || !src.corner_verts.is_empty()
+        || src.edges.len() != n - 1u64
+        || loose_levels > 11u32
+        || raw.ty != "SkinModifierData"
+    {
+        return .None
+    }
+    let .Some(source) = file.get(src.old) else {
+        return .None
+    }
+    let layer_opt: Option<ba_blend.Value> = .None
+    let l1 = source.array("vert_data.layers")
+    for li in 0u64..l1.len() {
+        if l1[li].int("type") == 36i64 {
+            layer_opt = .Some(l1[li])
+            break
+        }
+    }
+    if layer_opt is .None {
+        let l2 = source.array("vdata.layers")
+        for li in 0u64..l2.len() {
+            if l2[li].int("type") == 36i64 {
+                layer_opt = .Some(l2[li])
+                break
+            }
+        }
+    }
+    let .Some(layer) = layer_opt else {
+        return .None
+    }
+    let radius: Vec<math.Vec2> = Vec.with_capacity<math.Vec2>(n)
+    let root: Option<u64> = .None
+    let layer_data = layer.array("data")
+    let take_n = if layer_data.len() < n + 1u64 { layer_data.len() } else { n + 1u64 }
+    for i in 0u64..take_n {
+        let node = layer_data[i]
+        if node.ty != "MVertSkin" {
+            return .None
+        }
+        if (node.int("flag") & 1i64) != 0i64 {
+            if root is .Some(_) {
+                return .None
+            }
+            root = .Some(i)
+        }
+        let r3 = node.floats3("radius")
+        let x = r3[0u64]
+        let y = r3[1u64]
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || x <= 0.0f32 || y <= 0.0f32 {
+            return .None
+        }
+        radius.push(math.Vec2.new(x, y))
+    }
+    if radius.len() != n {
+        return .None
+    }
+    let .Some(root_index) = root else {
+        return .None
+    }
+    let points: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
+    for i in 0u64..n {
+        points.push(ba_core.v3_arr(src.positions[i]))
+    }
+    let edges: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let div = 1u64 << loose_levels.to_u64()
+    let .Some(charge_cost) = ba_core.checked_mul_u64(div, src.edges.len()) else {
+        return .None
+    }
+    if !skin_charge(mut remaining, charge_cost) {
+        return .None
+    }
+    let links: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0u64..n {
+        links.push(Vec.new<u64>())
+    }
+    for e in 0u64..src.edges.len() {
+        let a_raw = src.edges[e][0u64]
+        let b_raw = src.edges[e][1u64]
+        if a_raw < 0i32 || b_raw < 0i32 {
+            return .None
+        }
+        let ai = a_raw.to_u64()
+        let bi = b_raw.to_u64()
+        if ai >= n || bi >= n {
+            return .None
+        }
+        links[ai].push(bi)
+        links[bi].push(ai)
+    }
+    for li in 0u64..links.len() {
+        let l = links[li].len()
+        if l < 1u64 || l > 2u64 {
+            return .None
+        }
+    }
+    let coarse = points.clone()
+    for e in 0u64..src.edges.len() {
+        let a_raw = src.edges[e][0u64]
+        let b_raw = src.edges[e][1u64]
+        if a_raw < 0i32 || b_raw < 0i32 {
+            return .None
+        }
+        let a = a_raw.to_u64()
+        let b = b_raw.to_u64()
+        if a >= n || b >= n || a == b {
+            return .None
+        }
+        points[a] = skin_interpolate(links, coarse, simple, div, a, b, 0.0f32)
+        points[b] = skin_interpolate(links, coarse, simple, div, a, b, 1.0f32)
+        let u = a
+        for j in 1u64..div {
+            let t = j.to_f32() / div.to_f32()
+            let v = points.len()
+            let pnew = skin_interpolate(links, coarse, simple, div, a, b, t)
+            points.push(pnew)
+            let rnew = math.Vec2.lerp(radius[a], radius[b], t)
+            radius.push(rnew)
+            edges.push((u, v))
+            u = v
+        }
+        edges.push((u, b))
+    }
+    let segments: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for ei in 0u64..edges.len() {
+        let pair = edges[ei]
+        let a = pair.0
+        let b = pair.1
+        let r = (radius[a].x + radius[a].y) * 0.5f32
+        let s = (radius[b].x + radius[b].y) * 0.5f32
+        let ratio = points[a].distance(points[b]) / (r + s)
+        let cuts_raw = ratio.to_u64()
+        let cuts = if cuts_raw > 128u64 { 128u64 } else { cuts_raw }
+        let .Some(cost) = ba_core.checked_mul_u64(16u64, cuts + 1u64) else {
+            return .None
+        }
+        if !skin_charge(mut remaining, cost) {
+            return .None
+        }
+        let u = a
+        for j in 1u64..=cuts {
+            let t = std.f32.pow(j.to_f32() / (cuts + 1u64).to_f32(), (s / r + 1.0f32) * 0.5f32)
+            let v = points.len()
+            let pnew = math.Vec3.add(points[a].scale(1.0f32 - t), points[b].scale(t))
+            points.push(pnew)
+            let rnew = math.Vec2.add(radius[a].scale(1.0f32 - t), radius[b].scale(t))
+            radius.push(rnew)
+            segments.push((u, v))
+            u = v
+        }
+        segments.push((u, b))
+    }
+    let neighbors: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(points.len())
+    for i in 0u64..points.len() {
+        neighbors.push(Vec.new<u64>())
+    }
+    for si in 0u64..segments.len() {
+        let pair = segments[si]
+        neighbors[pair.0].push(pair.1)
+        neighbors[pair.1].push(pair.0)
+    }
+    if neighbors[root_index].len() != 1u64 {
+        return .None
+    }
+    for ni in 0u64..neighbors.len() {
+        let l = neighbors[ni].len()
+        if l < 1u64 || l > 2u64 {
+            return .None
+        }
+    }
+    let out = ba_blend.Mesh.empty()
+    out.positions = Vec.filled<[f32; 3]>(points.len() * 4u64, [0.0f32, 0.0f32, 0.0f32])
+    let fo: Vec<i32> = Vec.new<i32>()
+    fo.push(0i32)
+    out.face_offsets = fo
+
+    let prev = std.u64.MAX
+    let at = root_index
+    let .Some(tangent_raw) = points[neighbors[root_index][0u64]].sub(points[root_index]).try_normalize() else {
+        return .None
+    }
+    let tangent = tangent_raw
+    // Blender uses the same X/Y fallback at both Z poles; -Z
+    // therefore carries a left-handed frame through the entire chain.
+    let y = math.Vec3.X
+    let z = math.Vec3.Y
+    if !(std.f32.abs(tangent.z) >= 1.0f32 - std.f32.EPSILON) {
+        let .Some(y_raw) = math.Vec3.cross(math.Vec3.Z, tangent).try_normalize() else {
+            return .None
+        }
+        let .Some(z_raw) = math.Vec3.cross(tangent, y_raw).try_normalize() else {
+            return .None
+        }
+        y = y_raw
+        z = z_raw
+    }
+    let reversed = math.Vec3.dot(math.Vec3.cross(y, z), tangent) < 0.0f32
+    let rank: Vec<u64> = Vec.filled<u64>(points.len(), std.u64.MAX)
+    for step in 0u64..points.len() {
+        if rank[at] != std.u64.MAX {
+            return .None
+        }
+        rank[at] = step
+        let next_opt: Option<u64> = .None
+        for k in 0u64..neighbors[at].len() {
+            let cand = neighbors[at][k]
+            if cand != prev {
+                next_opt = .Some(cand)
+                break
+            }
+        }
+        let direction = if next_opt is .Some(nxt) {
+            let .Some(d) = points[nxt].sub(points[at]).try_normalize() else {
+                return .None
+            }
+            d
+        } else {
+            tangent
+        }
+        if math.Vec3.dot(direction, tangent) < -0.9999f32 {
+            return .None
+        }
+        let rotation = math.Quat.from_rotation_arc(tangent, direction)
+        let half = math.Quat.slerp(math.Quat.IDENTITY, rotation, 0.5f32)
+        let u = math.Quat.mul_vec3(half, y).scale(radius[at].x)
+        let v = math.Quat.mul_vec3(half, z).scale(radius[at].y)
+        let p = points[at]
+        let q0 = p.add(u).sub(v)
+        let q1 = p.sub(u).sub(v)
+        let q2 = p.sub(u).add(v)
+        let q3 = p.add(u).add(v)
+        let qs: [[f32; 3]; 4] = [
+            [q0.x, q0.y, q0.z],
+            [q1.x, q1.y, q1.z],
+            [q2.x, q2.y, q2.z],
+            [q3.x, q3.y, q3.z]
+        ]
+        for k in 0u64..4u64 {
+            let qa = qs[k]
+            if !std.f32.is_finite(qa[0u64]) || !std.f32.is_finite(qa[1u64]) || !std.f32.is_finite(qa[2u64]) {
+                return .None
+            }
+            out.positions[4u64 * at + k] = qa
+        }
+        if next_opt is .None {
+            if step + 1u64 != points.len() {
+                return .None
+            }
+            break
+        }
+        let .Some(nxt) = next_opt else {
+            return .None
+        }
+        y = math.Quat.mul_vec3(rotation, y)
+        z = math.Quat.mul_vec3(rotation, z)
+        tangent = direction
+        prev = at
+        at = nxt
+    }
+    let sharp = (raw.int("flag") & 1i64) == 0i64
+    for i in 0u64..neighbors.len() {
+        if neighbors[i].len() == 1u64 {
+            let cap0: [u64; 4] = [4u64 * i, 4u64 * i + 1u64, 4u64 * i + 2u64, 4u64 * i + 3u64]
+            let cap = if (i != root_index) != reversed {
+                [cap0[3u64], cap0[2u64], cap0[1u64], cap0[0u64]]
+            } else {
+                cap0
+            }
+            skin_emit_quad(mut out, cap, sharp)
+        }
+    }
+    for si in 0u64..segments.len() {
+        let pair = segments[si]
+        let a = pair.0
+        let b = pair.1
+        for j in 0u64..4u64 {
+            let k = (j + 1u64) % 4u64
+            let side0: [u64; 4] = [4u64 * b + j, 4u64 * b + k, 4u64 * a + k, 4u64 * a + j]
+            let side = if (rank[b] < rank[a]) != reversed {
+                [side0[3u64], side0[2u64], side0[1u64], side0[0u64]]
+            } else {
+                side0
+            }
+            skin_emit_quad(mut out, side, sharp)
+        }
+    }
+    // BMesh creates the closing edge first. Preserve that encounter
+    // order for a subsequent Subsurf, but restore polygon loop zero.
+    let cv_n = out.corner_verts.len()
+    let base = 0u64
+    while base + 4u64 <= cv_n {
+        let a = out.corner_verts[base]
+        let b = out.corner_verts[base + 1u64]
+        let c = out.corner_verts[base + 2u64]
+        let d = out.corner_verts[base + 3u64]
+        out.corner_verts[base] = d
+        out.corner_verts[base + 1u64] = a
+        out.corner_verts[base + 2u64] = b
+        out.corner_verts[base + 3u64] = c
+        base += 4u64
+    }
+    match ba_core.blend_bridge.stack_geometry.edges(mut out) {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let cv_n2 = out.corner_verts.len()
+    let base2 = 0u64
+    while base2 + 4u64 <= cv_n2 {
+        let a = out.corner_verts[base2]
+        let b = out.corner_verts[base2 + 1u64]
+        let c = out.corner_verts[base2 + 2u64]
+        let d = out.corner_verts[base2 + 3u64]
+        out.corner_verts[base2] = b
+        out.corner_verts[base2 + 1u64] = c
+        out.corner_verts[base2 + 2u64] = d
+        out.corner_verts[base2 + 3u64] = a
+        base2 += 4u64
+    }
+    let ce_n = out.corner_edges.len()
+    let base3 = 0u64
+    while base3 + 4u64 <= ce_n {
+        let a = out.corner_edges[base3]
+        let b = out.corner_edges[base3 + 1u64]
+        let c = out.corner_edges[base3 + 2u64]
+        let d = out.corner_edges[base3 + 3u64]
+        out.corner_edges[base3] = b
+        out.corner_edges[base3 + 1u64] = c
+        out.corner_edges[base3 + 2u64] = d
+        out.corner_edges[base3 + 3u64] = a
+        base3 += 4u64
+    }
+    .Some(out)
+}

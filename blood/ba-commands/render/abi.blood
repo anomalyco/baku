@@ -1,0 +1,909 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.abi
+
+pub const ALLOWED_FORMATS: [str; 5] = ["PNG", "OPEN_EXR", "OPEN_EXR_MULTILAYER", "TIFF", "TGA"]
+pub const SUPPORTED_EXR_PASSES: str = "beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout"
+
+pub struct RenderOverrides {
+    pub preset: str
+    pub engine: str
+    pub device: str
+    pub width: u32
+    pub height: u32
+    pub percentage: i32
+    pub samples: u32
+    pub frame: i32
+    pub subframe: f32
+    pub camera: Option<str>
+    pub file_format: str
+    pub film_transparent: Option<bool>
+    pub denoise: Option<bool>
+    pub denoiser: Option<str>
+    pub passes: Vec<str>
+    pub border: Option<[f32; 4]>
+    pub crop_to_border: bool
+    pub bloom: Option<std.json.Value>
+    pub tile_size: Option<i32>
+    pub view_matrix: Option<[f32; 16]>
+    pub proj_matrix: Option<[f32; 16]>
+}
+
+pub struct RenderedFrame {
+    pub output: ba_commands.dom.RenderOutput
+    pub encoded: Vec<u8>
+    pub file_format: str
+    pub width: u32
+    pub height: u32
+    pub camera: str
+    pub camera_source: str
+    pub auto_camera: bool
+    pub warnings: Vec<str>
+    pub compositor_files: Vec<str>
+}
+
+pub fn parse_passes(params: std.json.Value, fmt: str) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let raw_opt = ba_commands.jv.opt_str_list(params, "passes")?
+    match raw_opt {
+        .None => .Ok(Vec.new<str>()),
+        .Some(names) => {
+            let supported = SUPPORTED_EXR_PASSES
+            if names.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val_hint("'passes' must not be empty", "Omit 'passes' or pass one of: ${supported}."))
+            }
+            if !is_exr_format(fmt) {
+                return .Err(ba_commands.jv.err_val_hint("AOV 'passes' are only supported for OPEN_EXR or OPEN_EXR_MULTILAYER", "Omit 'passes' or set file_format to OPEN_EXR or OPEN_EXR_MULTILAYER."))
+            }
+            let out = Vec.new<str>()
+            for i in 0..names.len() {
+                let s = match names.get_cloned(i) {
+                    .Some(x) => x,
+                    .None => return .Err(ba_commands.jv.err_internal("passes index out of range")),
+                }
+                match canonical_pass(s) {
+                    .None => return .Err(ba_commands.jv.err_val_hint("Unsupported EXR pass '${s}'", "Use one of: ${supported}.")),
+                    .Some(canon) => {
+                        let seen = false
+                        for j in 0..out.len() {
+                            if out[j] == canon {
+                                seen = true
+                            }
+                        }
+                        if !seen {
+                            out.push(move canon)
+                        }
+                    }
+                }
+            }
+            .Ok(out)
+        }
+    }
+}
+
+pub fn resolve_camera(e: ba_commands.dom.NativeEngine, requested: Option<str>) -> Result<(Option<str>, str, bool), ba_protocol.CommandError> {
+    match requested {
+        .Some(req) => {
+            match e.find(ba_commands.dom.Kind.Object, req) {
+                .Ok(h) => {
+                    match e.object_data_by_handle(h) {
+                        .Ok(od) => {
+                            if od.obj_type == "CAMERA" {
+                                return .Ok((.Some(req.clone()), "explicit", false))
+                            }
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "Object '${req}' is a ${od.obj_type}, not a camera",
+                                "Pass a camera object name (scene.inspect lists objects), or omit 'camera'.",
+                            ))
+                        }
+                        .Err(se) => return .Err(ba_commands.dom.ShimError.to_command_error(se, "camera")),
+                    }
+                }
+                .Err(_) => {
+                    return .Err(ba_commands.jv.err_not_found_hint(
+                        "Camera '${req}' not found",
+                        "Pass a camera object name (scene.inspect lists objects), or omit 'camera' to render through the scene camera.",
+                    ))
+                }
+            }
+        }
+        .None => ()
+    }
+    match scene_camera(e) {
+        .Some(cam) => .Ok((.Some(cam), "scene", false)),
+        .None => {
+            match first_scene_camera(e) {
+                .Some(cam) => .Ok((.Some(cam), "first", true)),
+                .None => .Ok((.None, "auto", true)),
+            }
+        }
+    }
+}
+
+pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides) -> Result<(), ba_protocol.CommandError> {
+    let eng_name = if ov.engine == "EEVEE" {
+        "BLENDER_EEVEE"
+    } else {
+        ov.engine
+    }
+    if eng_name != "" {
+        shim_res(move e.rna_set_str("scene.render.engine", eng_name), "scene.render.engine")?
+    }
+    if ov.width > 0u32 {
+        rna_set_num_text(mut e, "scene.render.resolution_x", "${ov.width}")?
+    }
+    if ov.height > 0u32 {
+        rna_set_num_text(mut e, "scene.render.resolution_y", "${ov.height}")?
+    }
+    if ov.percentage > 0i32 {
+        rna_set_num_text(mut e, "scene.render.resolution_percentage", "${ov.percentage}")?
+    }
+    if ov.samples > 0u32 {
+        if eng_name == "BLENDER_EEVEE" {
+            rna_set_num_text(mut e, "scene.eevee.taa_render_samples", "${ov.samples}")?
+        } else {
+            rna_set_num_text(mut e, "scene.cycles.samples", "${ov.samples}")?
+        }
+    }
+    if ov.file_format != "" {
+        if !is_allowed_format(ov.file_format) && !is_delegated_format(ov.file_format) {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Unsupported file_format '${ov.file_format}'",
+                "Use one of: PNG, JPEG, JPG, WEBP, OPEN_EXR, OPEN_EXR_MULTILAYER, TIFF, TGA.",
+            ))
+        }
+        shim_res(
+            move e.rna_set_str("scene.render.image_settings.file_format", ov.file_format),
+            "file_format",
+        )?
+    }
+    if ov.film_transparent is .Some(ft) {
+        shim_res(move e.rna_set_bool("scene.render.film_transparent", ft), "film_transparent")?
+    }
+    if ov.denoise is .Some(d) {
+        shim_res(move e.rna_set_bool("scene.cycles.use_denoising", d), "use_denoising")?
+    }
+    if ov.denoiser is .Some(dn) {
+        if dn != "" {
+            shim_res(move e.rna_set_str("scene.cycles.denoiser", dn), "denoiser")?
+        }
+    }
+    let dev_up = ba_commands.jv.upper(ov.device)
+    if dev_up != "" && dev_up != "AUTO" {
+        if !(dev_up == "CPU" || dev_up == "GPU" || dev_up == "OPTIX" || dev_up == "METAL") {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Unknown device '${ov.device}'",
+                "Use AUTO (the scene's device), CPU, GPU, OPTIX, or METAL.",
+            ))
+        }
+        if eng_name == "CYCLES" || eng_name == "BLENDER_EEVEE" {
+            if dev_up == "CPU" {
+                shim_res(move e.rna_set_str("scene.cycles.device", "CPU"), "scene.cycles.device")?
+            } else {
+                e.set_gpu_enabled(true)
+                shim_res(move e.rna_set_str("scene.cycles.device", "GPU"), "scene.cycles.device")?
+            }
+        }
+    }
+    if ov.tile_size is .Some(ts) {
+        rna_set_num_text(mut e, "scene.cycles.tile_size", "${ts}")?
+    }
+    match ov.border {
+        .Some(b) => {
+            shim_res(move e.rna_set_bool("scene.render.use_border", true), "use_border")?
+            shim_res(move e.rna_set_f64("scene.render.border_min_x", b[0].to_f64()), "border_min_x")?
+            shim_res(move e.rna_set_f64("scene.render.border_min_y", b[1].to_f64()), "border_min_y")?
+            shim_res(move e.rna_set_f64("scene.render.border_max_x", b[2].to_f64()), "border_max_x")?
+            shim_res(move e.rna_set_f64("scene.render.border_max_y", b[3].to_f64()), "border_max_y")?
+            shim_res(move e.rna_set_bool("scene.render.use_crop_to_border", ov.crop_to_border), "use_crop_to_border")?
+        }
+        .None => ()
+    }
+    if ov.camera is .Some(cam) {
+        let _cam_ok = resolve_camera(e, .Some(cam.clone()))?
+        let scene = shim_res(move e.active_scene(), "active_scene")?
+        let cam_h = shim_res(move e.find(ba_commands.dom.Kind.Object, cam), "camera")?
+        shim_res(move e.set_ptr(scene, "camera", .Some(cam_h)), "camera pointer")?
+    }
+    .Ok(())
+}
+
+pub fn native_render_one(mut ctx: ba_commands.state.CommandContext, ov: RenderOverrides, out_dir_for_comp: str) -> Result<RenderedFrame, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.render.denoise.cancelled_render())
+    }
+    let cp = ctx.engine.checkpoint()
+    match apply_overrides(mut ctx.engine, ov) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _r = ctx.engine.restore(cp)
+            return .Err(e)
+        }
+    }
+    let cam_tuple = match resolve_camera(ctx.engine, ov.camera) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _r = ctx.engine.restore(cp)
+            return .Err(e)
+        }
+    }
+    let (cam_opt, cam_source, auto_camera) = cam_tuple
+    let engine_gpu = ctx.engine.gpu_enabled()
+    let gs = ba_commands.handlers.gpu.settings(ctx.config, ctx.state, engine_gpu)
+    let dev_up = ba_commands.jv.upper(ov.device)
+    let is_cpu = dev_up == "CPU" || (dev_up == "AUTO" && !engine_gpu)
+    let adm = match ba_commands.handlers.gpu.acquire_slot(mut ctx.state, gs, is_cpu, "render") {
+        .Ok(a) => a,
+        .Err(e) => {
+            let _r = ctx.engine.restore(cp)
+            return .Err(e)
+        }
+    }
+    let body_res = render_body(mut ctx, ov, out_dir_for_comp, cam_opt, cam_source, auto_camera)
+    ba_commands.handlers.gpu.release_slot(mut ctx.state, mut adm)
+    let frame = match body_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            let _r = ctx.engine.restore(cp)
+            return .Err(e)
+        }
+    }
+    let _r = ctx.engine.restore(cp)
+    .Ok(frame)
+}
+
+pub fn encode_render_output(
+    out: ba_commands.dom.RenderOutput,
+    fmt: str,
+    passes: [str],
+    color: ba_commands.dom.SceneColorSettings,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc } {
+    let is_exr = is_exr_format(fmt)
+    if passes.len > 0u64 && !is_exr {
+        return .Err(ba_commands.jv.err_val_hint(
+            "AOV 'passes' require OPEN_EXR or OPEN_EXR_MULTILAYER",
+            "Omit 'passes' or set file_format to OPEN_EXR or OPEN_EXR_MULTILAYER.",
+        ))
+    }
+    match fmt {
+        "PNG" => {
+            let img = rgba8_from_output(out)?
+            match ba_commands.svc.media.ImagingSvc.encode_png(img, 6u8) {
+                .Ok(bytes) => .Ok(bytes),
+                .Err(msg) => .Err(ba_commands.jv.err_internal("PNG encode: ${msg}")),
+            }
+        }
+        "TIFF" | "TGA" | "JPEG" | "JPG" | "WEBP" => {
+            let img = rgba8_from_output(out)?
+            match ba_commands.svc.media.ImagingSvc.encode_format(img, fmt) {
+                .Ok(bytes) => .Ok(bytes),
+                .Err(msg) => .Err(ba_commands.jv.err_internal("${fmt} encode: ${msg}")),
+            }
+        }
+        "OPEN_EXR" | "OPEN_EXR_MULTILAYER" => {
+            if fmt == "OPEN_EXR_MULTILAYER" || passes.len > 0u64 {
+                let exr = exr_multilayer_from_output(out, passes)?
+                match ba_commands.svc.media.ImagingSvc.encode_exr_multilayer(exr, true) {
+                    .Ok(bytes) => .Ok(bytes),
+                    .Err(msg) => .Err(ba_commands.jv.err_internal("EXR encode: ${msg}")),
+                }
+            } else {
+                let img = rgba_f32_from_output(out)?
+                match ba_commands.svc.media.ImagingSvc.encode_exr(img, true, true) {
+                    .Ok(bytes) => .Ok(bytes),
+                    .Err(msg) => .Err(ba_commands.jv.err_internal("EXR encode: ${msg}")),
+                }
+            }
+        }
+        _ => .Err(ba_commands.jv.err_val_hint(
+            "Unsupported file_format '${fmt}'",
+            "Use one of: PNG, JPEG, JPG, WEBP, OPEN_EXR, OPEN_EXR_MULTILAYER, TIFF, TGA (display '${color.display_device}').",
+        )),
+    }
+}
+
+priv fn is_exr_format(fmt: str) -> bool {
+    fmt == "OPEN_EXR" || fmt == "OPEN_EXR_MULTILAYER"
+}
+
+priv fn is_allowed_format(fmt: str) -> bool {
+    for i in 0..ALLOWED_FORMATS.len {
+        if ALLOWED_FORMATS[i] == fmt {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_delegated_format(fmt: str) -> bool {
+    fmt == "JPEG" || fmt == "JPG" || fmt == "WEBP"
+}
+
+priv fn canon_aov_name(raw: str) -> str {
+    if raw == "Depth" || raw == "depth" || raw == "DEPTH" || raw == "Z" || raw == "z" || raw == "ZDepth" || raw == "zdepth" || raw == "ZDEPTH" {
+        "Depth"
+    } else if raw == "Normal" || raw == "normal" || raw == "NORMAL" {
+        "Normal"
+    } else if raw == "DiffCol" || raw == "diffcol" || raw == "DIFFCOL" || raw == "Albedo" || raw == "albedo" || raw == "ALBEDO" {
+        "DiffCol"
+    } else if raw == "Emit" || raw == "emit" || raw == "EMIT" || raw == "Emission" || raw == "emission" || raw == "EMISSION" {
+        "Emit"
+    } else if raw == "IndexOB" || raw == "indexob" || raw == "INDEXOB" || raw == "IndexOb" {
+        "IndexOB"
+    } else if raw == "Mist" || raw == "mist" || raw == "MIST" {
+        "Mist"
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045f32 {
+        c / 12.92f32
+    } else {
+        std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+priv fn exr_pixel_count(out: ba_commands.dom.RenderOutput) -> u64 {
+    if out.linear.len() > 0u64 {
+        out.linear.len()
+    } else {
+        out.rgba.len() / 4u64
+    }
+}
+
+priv fn exr_linear_rgba(out: ba_commands.dom.RenderOutput) -> Vec<f32> {
+    let px = exr_pixel_count(out)
+    let lin: Vec<f32> = Vec.new()
+    if px > 0u64 && out.linear.len() >= px {
+        for p in 0..px {
+            match out.linear.get_cloned(p) {
+                .Some(c) => {
+                    lin.push(c[0])
+                    lin.push(c[1])
+                    lin.push(c[2])
+                    lin.push(c[3])
+                }
+                .None => (),
+            }
+        }
+        return lin
+    }
+    for p in 0..(out.rgba.len() / 4u64) {
+        let i = p * 4u64
+        lin.push(srgb_to_linear(out.rgba[i].to_f32() / 255.0f32))
+        lin.push(srgb_to_linear(out.rgba[i + 1u64].to_f32() / 255.0f32))
+        lin.push(srgb_to_linear(out.rgba[i + 2u64].to_f32() / 255.0f32))
+        lin.push(out.rgba[i + 3u64].to_f32() / 255.0f32)
+    }
+    lin
+}
+
+priv fn exr_plane(data: [f32], px: u64, nch: u64, off: u64) -> Vec<f32> {
+    let plane: Vec<f32> = Vec.new()
+    for p in 0..px {
+        plane.push(data[p * nch + off])
+    }
+    plane
+}
+
+priv fn exr_emit_aov_channels(
+    mut exr: ba_commands.codec.img.ExrImage,
+    pass: str,
+    data: [f32],
+    px64: u64,
+) {
+    if px64 == 0u64 || data.len == 0u64 {
+        return
+    }
+    let nch = data.len / px64
+    if nch == 0u64 {
+        return
+    }
+    if nch == 1u64 {
+        let suffix = if pass == "Depth" || pass == "Normal" { "Z" } else { "V" }
+        exr.channels.push(ba_commands.codec.img.ExrChannel {
+            name: "ViewLayer.${pass}.${suffix}",
+            values: exr_plane(data, px64, 1u64, 0u64),
+            half: false,
+        })
+    } else if nch == 2u64 {
+        for c in 0..2u64 {
+            let suffix = if c == 0u64 { "X" } else { "Y" }
+            exr.channels.push(ba_commands.codec.img.ExrChannel {
+                name: "ViewLayer.${pass}.${suffix}",
+                values: exr_plane(data, px64, 2u64, c),
+                half: false,
+            })
+        }
+    } else if nch == 3u64 {
+        let is_vec = pass == "Normal"
+        for c in 0..3u64 {
+            let suffix = if is_vec {
+                if c == 0u64 { "X" } else if c == 1u64 { "Y" } else { "Z" }
+            } else {
+                if c == 0u64 { "R" } else if c == 1u64 { "G" } else { "B" }
+            }
+            exr.channels.push(ba_commands.codec.img.ExrChannel {
+                name: "ViewLayer.${pass}.${suffix}",
+                values: exr_plane(data, px64, 3u64, c),
+                half: false,
+            })
+        }
+    } else {
+        for c in 0..4u64 {
+            let suffix = if c == 0u64 {
+                "R"
+            } else if c == 1u64 {
+                "G"
+            } else if c == 2u64 {
+                "B"
+            } else {
+                "A"
+            }
+            exr.channels.push(ba_commands.codec.img.ExrChannel {
+                name: "ViewLayer.${pass}.${suffix}",
+                values: exr_plane(data, px64, 4u64, c),
+                half: false,
+            })
+        }
+    }
+}
+
+priv fn exr_multilayer_from_output(
+    out: ba_commands.dom.RenderOutput,
+    passes: [str],
+) -> Result<ba_commands.codec.img.ExrImage, ba_protocol.CommandError> {
+    let px64 = exr_pixel_count(out)
+    if px64 == 0u64 {
+        return .Err(ba_commands.jv.err_internal("EXR encode: empty image"))
+    }
+    let lin = exr_linear_rgba(out)
+    let lin_len = lin.len()
+    if lin_len < px64 * 4u64 {
+        return .Err(ba_commands.jv.err_internal(
+            "EXR encode: ${lin_len} linear samples for ${px64} pixels",
+        ))
+    }
+    let exr = ba_commands.codec.img.ExrImage {
+        width: out.width,
+        height: out.height,
+        channels: Vec.new<ba_commands.codec.img.ExrChannel>(),
+        attrs: Vec.new<(str, str)>(),
+    }
+    exr.channels.push(ba_commands.codec.img.ExrChannel {
+        name: "ViewLayer.Combined.R",
+        values: exr_plane(lin, px64, 4u64, 0u64),
+        half: false,
+    })
+    exr.channels.push(ba_commands.codec.img.ExrChannel {
+        name: "ViewLayer.Combined.G",
+        values: exr_plane(lin, px64, 4u64, 1u64),
+        half: false,
+    })
+    exr.channels.push(ba_commands.codec.img.ExrChannel {
+        name: "ViewLayer.Combined.B",
+        values: exr_plane(lin, px64, 4u64, 2u64),
+        half: false,
+    })
+    exr.channels.push(ba_commands.codec.img.ExrChannel {
+        name: "ViewLayer.Combined.A",
+        values: exr_plane(lin, px64, 4u64, 3u64),
+        half: false,
+    })
+    let depth_done = false
+    for pi in 0..passes.len {
+        let canon = canon_aov_name(passes[pi])
+        let found = false
+        for ai in 0..out.aovs.len() {
+            if canon_aov_name(out.aovs[ai].0) == canon {
+                exr_emit_aov_channels(mut exr, canon, out.aovs[ai].1, px64)
+                found = true
+                if canon == "Depth" {
+                    depth_done = true
+                }
+            }
+        }
+        if !found && canon == "Depth" && !depth_done && out.depth.len() == px64 {
+            exr.channels.push(ba_commands.codec.img.ExrChannel {
+                name: "ViewLayer.Depth.Z",
+                values: out.depth.clone(),
+                half: false,
+            })
+            depth_done = true
+            found = true
+        }
+        let low = ba_commands.jv.lower(canon)
+        let in_combined = low == "combined" || low == "beauty" || low == "alpha"
+        if !found && !in_combined && !(canon == "Depth" && depth_done) {
+            return .Err(ba_commands.jv.err_state_hint(
+                "Requested render pass '${passes[pi]}' was not produced by the active render backend",
+                "Omit '${passes[pi]}' or provide a live render backend that emits that AOV.",
+            ))
+        }
+    }
+    .Ok(exr)
+}
+
+priv fn normalize_engine(raw: str) -> str {
+    if raw == "EEVEE" {
+        "BLENDER_EEVEE"
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn canonical_pass(raw: str) -> Option<str> {
+    let norm = ba_commands.jv.lower(raw)
+    match norm {
+        "beauty" | "combined" => .Some("beauty"),
+        "alpha" => .Some("alpha"),
+        "depth" | "z" => .Some("depth"),
+        "normal" => .Some("normal"),
+        "albedo" | "diffcol" | "diffuse_color" => .Some("albedo"),
+        "emission" | "emit" => .Some("emission"),
+        "diffuse_direct" | "diffdir" => .Some("diffuse_direct"),
+        "glossy_direct" | "glossdir" => .Some("glossy_direct"),
+        "transmittance" => .Some("transmittance"),
+        "holdout" | "matte" => .Some("holdout"),
+        _ => .None,
+    }
+}
+
+priv fn scene_camera(e: ba_commands.dom.NativeEngine) -> Option<str> {
+    match e.rna_get_value("scene.camera") {
+        .Ok(v) => {
+            match v {
+                .Str { value } => {
+                    if value != "" {
+                        .Some(value)
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn first_scene_camera(e: ba_commands.dom.NativeEngine) -> Option<str> {
+    let names = Vec.new<str>()
+    for h in e.items(ba_commands.dom.Kind.Object) {
+        match e.object_data_by_handle(h) {
+            .Ok(od) => {
+                if od.obj_type == "CAMERA" {
+                    names.push(od.name.clone())
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+    if names.len() == 0u64 {
+        return .None
+    }
+    ba_commands.jv.sort_strs(mut names)
+    match names.get_cloned(0u64) {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+}
+
+priv fn scene_display_view(cs: ba_commands.dom.SceneColorSettings) -> Result<ba_commands.svc.types.DisplayView, ba_protocol.CommandError> {
+    let exp = cs.exposure.to_f64()
+    let gam = cs.gamma.to_f64()
+    let vt = if cs.view_transform != "" { cs.view_transform.clone() } else { "AgX" }
+    let lk = if cs.look != "" { cs.look.clone() } else { "None" }
+    let disp = if cs.display_device != "" { cs.display_device.clone() } else { "sRGB" }
+    .Ok(ba_commands.svc.types.DisplayView {
+        display: disp,
+        view_transform: vt,
+        look: lk,
+        exposure: exp,
+        gamma: gam,
+    })
+}
+
+priv fn shim_res<T: ?Discard>(move r: Result<T, ba_commands.dom.ShimError>, what: str) -> Result<T, ba_protocol.CommandError> {
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_commands.dom.ShimError.to_command_error(e, what)),
+    }
+}
+
+priv fn rna_set_num_text(mut e: ba_commands.dom.NativeEngine, path: str, text: str) -> Result<(), ba_protocol.CommandError> {
+    match e.rna_set_any_json(path, text) {
+        .Ok(_) => .Ok(()),
+        .Err(se) => .Err(ba_commands.dom.ShimError.to_command_error(se, path)),
+    }
+}
+
+priv fn scale_dim(raw: u32, percentage: i32) -> u32 {
+    let raw64 = raw.to_u64()
+    let pct64 = if percentage > 0i32 { percentage.to_u64() } else { 100u64 }
+    let scaled = (raw64 * pct64) / 100u64
+    if scaled < 1u64 {
+        return 1u32
+    }
+    if scaled > 4294967295u64 {
+        return 4294967295u32
+    }
+    scaled.to_u32()
+}
+
+priv fn rgba8_from_output(out: ba_commands.dom.RenderOutput) -> Result<ba_commands.codec.img.Rgba8, ba_protocol.CommandError> {
+    let w = out.width
+    let h = out.height
+    if w == 0u32 || h == 0u32 {
+        return .Err(ba_commands.jv.err_internal("Render output has zero dimensions"))
+    }
+    let count = w.to_u64() * h.to_u64()
+    let expected = count * 4u64
+    if out.rgba.len() != expected {
+        return .Err(ba_commands.jv.err_internal("Render RGBA buffer length does not match ${w}x${h}"))
+    }
+    let w64 = w.to_u64()
+    let img = ba_commands.codec.img.Rgba8.new(w, h)
+    for i in 0..count {
+        let x = (i % w64).to_u32()
+        let y = (i / w64).to_u32()
+        let b = i * 4u64
+        let px: [u8; 4] = [out.rgba[b], out.rgba[b + 1u64], out.rgba[b + 2u64], out.rgba[b + 3u64]]
+        img.set_px(x, y, px)
+    }
+    .Ok(img)
+}
+
+priv fn rgba_f32_from_output(out: ba_commands.dom.RenderOutput) -> Result<ba_commands.codec.img.RgbaF32, ba_protocol.CommandError> {
+    let w = out.width
+    let h = out.height
+    if w == 0u32 || h == 0u32 {
+        return .Err(ba_commands.jv.err_internal("Render output has zero dimensions"))
+    }
+    let count = w.to_u64() * h.to_u64()
+    let has_linear = out.linear.len() == count
+    if !has_linear && out.rgba.len() != count * 4u64 {
+        return .Err(ba_commands.jv.err_internal("Render RGBA buffer length does not match ${w}x${h}"))
+    }
+    let w64 = w.to_u64()
+    let img = ba_commands.codec.img.RgbaF32.new(w, h)
+    for i in 0..count {
+        let x = (i % w64).to_u32()
+        let y = (i / w64).to_u32()
+        let px: [f32; 4] = if has_linear {
+            match out.linear.get_cloned(i) {
+                .Some(v) => v,
+                .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            }
+        } else {
+            let b = i * 4u64
+            let r = ba_commands.math.srgb_u8_to_linear(out.rgba[b])
+            let g = ba_commands.math.srgb_u8_to_linear(out.rgba[b + 1u64])
+            let bl = ba_commands.math.srgb_u8_to_linear(out.rgba[b + 2u64])
+            let a = out.rgba[b + 3u64].to_f32() / 255.0f32
+            [r, g, bl, a]
+        }
+        img.set_px(x, y, px)
+    }
+    .Ok(img)
+}
+
+priv fn render_body(
+    mut ctx: ba_commands.state.CommandContext,
+    ov: RenderOverrides,
+    out_dir_for_comp: str,
+    cam_opt: Option<str>,
+    cam_source: str,
+    auto_camera: bool,
+) -> Result<RenderedFrame, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    shim_res(move ctx.engine.frame_set_subframe(ov.frame, ov.subframe), "frame")?
+    let raw_w = if ov.width > 0u32 { ov.width } else { 1920u32 }
+    let raw_h = if ov.height > 0u32 { ov.height } else { 1080u32 }
+    let w = scale_dim(raw_w, ov.percentage)
+    let h = scale_dim(raw_h, ov.percentage)
+    let color = ctx.engine.scene_color_settings()
+    let effective = if ov.engine != "" { normalize_engine(ov.engine) } else { "CYCLES" }
+    let preset_up = ba_commands.jv.upper(ov.preset)
+    let dev_up = ba_commands.jv.upper(ov.device)
+    let is_preview = effective == "BLENDER_WORKBENCH"
+        || preset_up == "WIREFRAME"
+        || preset_up == "WORKBENCH"
+        || preset_up == "SOLID"
+        || preset_up == "MATERIAL"
+    let warnings = Vec.new<str>()
+    let compositor_files = Vec.new<str>()
+    let out_res: Result<ba_commands.dom.RenderOutput, ba_protocol.CommandError> = if is_preview {
+        let pp = if preset_up == "WIREFRAME" {
+            ba_commands.dom.PreviewPreset.Wireframe
+        } else if preset_up == "SOLID" {
+            ba_commands.dom.PreviewPreset.Solid
+        } else if preset_up == "MATERIAL" {
+            ba_commands.dom.PreviewPreset.Material
+        } else {
+            ba_commands.dom.PreviewPreset.Workbench
+        }
+        let pdev = if dev_up == "CPU" {
+            ba_commands.dom.PreviewDevice.Cpu
+        } else if dev_up == "GPU" || dev_up == "OPTIX" || dev_up == "METAL" {
+            ba_commands.dom.PreviewDevice.Gpu
+        } else if ctx.engine.gpu_enabled() {
+            ba_commands.dom.PreviewDevice.Auto
+        } else {
+            ba_commands.dom.PreviewDevice.Cpu
+        }
+        let ps = ba_commands.dom.PreviewSettings.new(w, h, pp)
+        ps.samples = if ov.samples > 0u32 { ov.samples } else { 16u32 }
+        ps.film_transparent = match ov.film_transparent {
+            .Some(v) => v,
+            .None => false,
+        }
+        ps.camera = cam_opt.clone()
+        ps.view_matrix = ov.view_matrix
+        ps.proj_matrix = ov.proj_matrix
+        let need_depth = is_exr_format(ov.file_format)
+        match ba_commands.svc.core.CoreSvc.render_preview(ctx.engine, ps, pdev, need_depth) {
+            .Ok(o) => .Ok(o),
+            .Err(se) => .Err(ba_commands.dom.ShimError.to_command_error(se, "render_preview")),
+        }
+    } else {
+        match ba_commands.svc.core.CoreSvc.discover_cycles_worker() {
+            .None => {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "No Cycles worker available",
+                    "Install the Cycles worker or render with WORKBENCH preview.",
+                ))
+            }
+            .Some(worker) => {
+                let spp = if ov.samples > 0u32 {
+                    ov.samples
+                } else if effective == "BLENDER_EEVEE" {
+                    16u32
+                } else {
+                    64u32
+                }
+                let backend: str = if dev_up == "" || dev_up == "AUTO" {
+                    if ctx.engine.gpu_enabled() {
+                        "GPU"
+                    } else {
+                        "CPU"
+                    }
+                } else if dev_up == "CPU" {
+                    "CPU"
+                } else if dev_up == "OPTIX" {
+                    "OPTIX"
+                } else if dev_up == "METAL" {
+                    "METAL"
+                } else if dev_up == "GPU" {
+                    "GPU"
+                } else {
+                    "CPU"
+                }
+                let denoise = match ov.denoise {
+                    .Some(v) => v,
+                    .None => true,
+                }
+                let denoiser_name = match ov.denoiser.clone() {
+                    .Some(d) => d,
+                    .None => "",
+                }
+                let lc = ba_commands.dom.LiveConfig.new(worker, w, h, spp)
+                lc.device = backend
+                lc.denoise = denoise
+                lc.film_transparent = match ov.film_transparent {
+                    .Some(v) => v,
+                    .None => false,
+                }
+                lc.tile_size = match ov.tile_size {
+                    .Some(v) => v,
+                    .None => match ctx.state.metal_tile_cap {
+                        .Some(c) => c,
+                        .None => 0i32,
+                    },
+                }
+                lc.engine = effective
+                lc.color = color.clone()
+                lc.border = ov.border
+                lc.crop_to_border = ov.crop_to_border
+                lc.camera = cam_opt.clone()
+                lc.view_matrix = ov.view_matrix
+                lc.proj_matrix = ov.proj_matrix
+                lc.passes = ov.passes.clone()
+                lc.denoiser = denoiser_name
+                match ba_commands.svc.core.CoreSvc.render_cycles(ctx.engine, lc) {
+                    .Ok(o) => .Ok(o),
+                    .Err(se) => {
+                        let ce = ba_commands.dom.ShimError.to_command_error(se, "render_cycles")
+                        if ba_commands.render.console.is_metal_watchdog_error(ce) {
+                            ctx.state.metal_tile_cap = ba_commands.render.metal_watchdog.retry_tile_cap(
+                                ctx.state.metal_tile_cap,
+                                0u64,
+                            )
+                        }
+                        .Err(ce)
+                    }
+                }
+            }
+        }
+    }
+    let out = match out_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let shader_warnings = ctx.engine.take_shader_limit_warnings()
+    for i in 0..shader_warnings.len() {
+        match shader_warnings.get_cloned(i) {
+            .Some(sw) => {
+                if sw != "" {
+                    warnings.push(move sw)
+                }
+            }
+            .None => (),
+        }
+    }
+    let bloom_val = ov.bloom.clone()
+    match bloom_val {
+        .Some(bv) => {
+            let p = ba_commands.jv.obj()
+            ba_commands.jv.set(mut p, "bloom", move bv)
+            let bs_opt = ba_commands.render.bloom.BloomSettings.from_params(p)?
+            match bs_opt {
+                .Some(bs) => {
+                    let dv = scene_display_view(color)?
+                    ba_commands.render.bloom.process_with_settings(mut out, bs, dv)
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    if ctx.engine.has_active_compositor() {
+        let comp = ba_commands.svc.core.CoreSvc.eval_compositor(ctx.engine, out, out_dir_for_comp)?
+        for i in 0..comp.files.len() {
+            match comp.files.get_cloned(i) {
+                .Some(f) => {
+                    let path = f.path.clone()
+                    compositor_files.push(move path)
+                }
+                .None => (),
+            }
+        }
+        for i in 0..comp.warnings.len() {
+            match comp.warnings.get_cloned(i) {
+                .Some(wmsg) => {
+                    if wmsg != "" {
+                        warnings.push(move wmsg)
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    for i in 0..out.warnings.len() {
+        match out.warnings.get_cloned(i) {
+            .Some(wmsg) => {
+                if wmsg != "" {
+                    warnings.push(move wmsg)
+                }
+            }
+            .None => (),
+        }
+    }
+    let passes_vec = ov.passes.clone()
+    let encoded = encode_render_output(out, ov.file_format, passes_vec.view_of(), color)?
+    let camera_name: str = match cam_opt {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    .Ok(RenderedFrame {
+        output: out,
+        encoded: encoded,
+        file_format: ov.file_format.clone(),
+        width: w,
+        height: h,
+        camera: camera_name,
+        camera_source: cam_source.clone(),
+        auto_camera: auto_camera,
+        warnings: warnings,
+        compositor_files: compositor_files,
+    })
+}

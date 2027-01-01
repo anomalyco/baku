@@ -1,0 +1,192 @@
+namespace ba_edit.ranges
+
+// Isolated 48 kHz slices, each with its own BS.1770 grid and FIR drain.
+
+pub const MAX_WINDOWS: u64 = 4096u64
+pub const MAX_WORK: u64 = 64000000u64
+
+priv const rng_samples_per_ms: u64 = 48u64
+priv const rng_sample_rate_f64: f64 = 48000.0f64
+
+pub enum Ranges {
+    Step(u64),
+    Explicit(Vec<(u64, u64)>)
+}
+
+/// Parse window arguments in place, removing the consumed keys from args.
+pub fn Ranges.parse(mut args: std.json.Value, timeline: Option<ba_edit.time.Rate>) -> Ranges fails { ba_edit.Error } {
+    if !args.is_object() {
+        fail ba_edit.err("expected window arguments")
+    }
+    let step = ba_edit.j_remove(mut args, "step_ms")
+    match step {
+        .Some(step_val) => {
+            let ms: u64 = step_val.as_u64() ?? 0u64
+            if ms == 0u64 {
+                fail ba_edit.err("expected positive integer step_ms")
+            }
+            let samples = ba_edit.checked_mul_u64(ms, rng_samples_per_ms) catch {
+                _ => fail ba_edit.err("step_ms overflow")
+            }
+            return Ranges.Step(samples)
+        },
+        .None => {}
+    }
+    let windows_val: std.json.Value = match ba_edit.j_remove(mut args, "windows") {
+        .Some(v) => v,
+        .None => fail ba_edit.err("expected windows or step_ms")
+    }
+    if !windows_val.is_array() {
+        fail ba_edit.err("windows must be an array")
+    }
+    let rows = ba_edit.j_as_arr(windows_val)?
+    if rows.len() < 1u64 || rows.len() > MAX_WINDOWS {
+        fail ba_edit.err("expected 1..=${MAX_WINDOWS} windows")
+    }
+    let unit_val: std.json.Value = match ba_edit.j_remove(mut args, "unit") {
+        .Some(u) => u,
+        .None => ba_edit.j_str("samples")
+    }
+    let is_seconds: bool = false
+    let is_frames: bool = false
+    let unit_ok: bool = false
+    match unit_val.as_str() {
+        .Some(u) => {
+            if u == "samples" {
+                unit_ok = true
+            } else if u == "seconds" {
+                unit_ok = true
+                is_seconds = true
+            } else if u == "frames" {
+                unit_ok = true
+                is_frames = true
+            }
+        },
+        .None => {}
+    }
+    if !unit_ok {
+        fail ba_edit.err("unit must be samples, seconds or frames")
+    }
+    let rate: Option<ba_edit.time.Rate> = .None
+    if is_frames {
+        if timeline is .Some(r) {
+            rate = .Some(r)
+        } else {
+            let rate_val: std.json.Value = match ba_edit.j_remove(mut args, "rate") {
+                .Some(v) => v,
+                .None => fail ba_edit.err("file frames need rate [num,den]")
+            }
+            rate = .Some(ba_edit.time.Rate.from_json(rate_val)?)
+        }
+    }
+    let out = Vec.with_capacity<(u64, u64)>(rows.len())
+    let work: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        let row = rows[ri].clone()
+        if !row.is_array() {
+            fail ba_edit.err("expected [start,end] window")
+        }
+        let pair = ba_edit.j_as_arr(row)?
+        if pair.len() != 2u64 {
+            fail ba_edit.err("expected [start,end] window")
+        }
+        let start = rng_sample(pair[0].clone(), is_seconds, rate)?
+        let end = rng_sample(pair[1].clone(), is_seconds, rate)?
+        if start >= end {
+            fail ba_edit.err("empty, reversed or excessive window")
+        }
+        let len: u64 = end - start
+        if len > MAX_WORK - work {
+            fail ba_edit.err("empty, reversed or excessive window")
+        }
+        work += len
+        out.push((start, end))
+        ri += 1u64
+    }
+    Ranges.Explicit(out)
+}
+
+/// Measure each slice independently with its own BS.1770 grid and FIR drain.
+pub fn Ranges.measure(r: Ranges, pcm: [f32], channels: u64) -> Vec<std.json.Value> fails { ba_edit.Error } {
+    let n: u64 = pcm.len() / 2u64
+    let out = Vec.new<std.json.Value>()
+    match r {
+        .Step(step) => {
+            if step == 0u64 || n == 0u64 || n > MAX_WORK {
+                fail ba_edit.err("empty track or more than ${MAX_WINDOWS} windows / ${MAX_WORK} samples")
+            }
+            let count: u64 = n / step + (if n % step != 0u64 { 1u64 } else { 0u64 })
+            if count > MAX_WINDOWS {
+                fail ba_edit.err("empty track or more than ${MAX_WINDOWS} windows / ${MAX_WORK} samples")
+            }
+            let a: u64 = 0u64
+            while a < n {
+                let raw: u64 = if a > std.u64.MAX - step { std.u64.MAX } else { a + step }
+                let end: u64 = std.num.min(raw, n)
+                out.push(rng_measure_one(pcm, channels, a, end)?)
+                if end >= n {
+                    break
+                }
+                a += step
+            }
+        },
+        .Explicit(ranges) => {
+            let i: u64 = 0u64
+            while i < ranges.len() {
+                if ranges[i].1 > n {
+                    fail ba_edit.err("window outside track (0..${n})")
+                }
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < ranges.len() {
+                out.push(rng_measure_one(pcm, channels, ranges[j].0, ranges[j].1)?)
+                j += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn rng_sample(value: std.json.Value, is_seconds: bool, rate: Option<ba_edit.time.Rate>) -> u64 fails { ba_edit.Error } {
+    if rate is .Some(r) {
+        let frame: u64 = match value.as_u64() {
+            .Some(n) => n,
+            .None => fail ba_edit.err("expected nonnegative integer frame")
+        }
+        if frame > std.i64.MAX.to_u64() {
+            fail ba_edit.err("out of range integral type conversion attempted")
+        }
+        let at: i64 = r.sample(frame.to_i64())?
+        if at < 0i64 {
+            fail ba_edit.err("out of range integral type conversion attempted")
+        }
+        return at.to_u64()
+    }
+    if is_seconds {
+        let seconds: f64 = match value.as_f64() {
+            .Some(s) => s,
+            .None => fail ba_edit.err("expected nonnegative seconds")
+        }
+        if !(seconds >= 0.0f64) {
+            fail ba_edit.err("expected nonnegative seconds")
+        }
+        return std.f64.round(seconds * rng_sample_rate_f64).to_u64()
+    }
+    match value.as_u64() {
+        .Some(n) => n,
+        .None => fail ba_edit.err("expected nonnegative integer sample")
+    }
+}
+
+priv fn rng_measure_one(pcm: [f32], channels: u64, start: u64, end: u64) -> std.json.Value fails { ba_edit.Error } {
+    let len: u64 = end - start
+    let levels = ba_edit.meter.Levels.new(len)?
+    levels.push(pcm[2u64 * start .. 2u64 * end], 0u64, channels)?
+    let clipped: u64 = levels.clipped
+    let m = levels.finish(len)?
+    let row = m.report(start, end, clipped)
+    ba_edit.j_set(mut row, "timeline_peak_sample", ba_edit.j_u64(start + m.peak_sample))
+    row
+}

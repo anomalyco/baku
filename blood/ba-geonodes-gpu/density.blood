@@ -1,0 +1,246 @@
+// Blender Random mode: round per triangle, then use the same local random
+// stream for barycentric coordinates. Unlike a fixed-count CDF scatter, the
+// number generated varies with surface area.
+
+namespace ba_geonodes_gpu
+
+@derive(Eq, Show)
+pub struct DensityBatch {
+    /// Capacity-sized point buffer. Only the generated prefix is valid.
+    pub points: Mesh
+    priv generated: Buf
+}
+
+/// Check a fixed-count consumer's assumption at the output boundary.
+pub fn DensityBatch.check_count(b: DensityBatch, mut e: Engine) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    let words = e.download_u32(b.generated)?
+    let capacity = b.points.vertex_count()
+    if words.len() < 2u64 {
+        fail err("density generated count buffer is truncated")
+    }
+    if words[1u64] != 0u32 {
+        fail err("density scatter overflowed capacity ${capacity}")
+    }
+    let actual = words[0u64].to_u64()
+    if actual != capacity {
+        fail err("generated ${actual} points for capacity ${capacity}")
+    }
+    ()
+}
+
+priv fn den_lcg_next(state: u64) -> (u64, f32) {
+    let next = state.wrapping_mul(0x5deece66du64).wrapping_add(11u64) & 0x0000ffffffffffffu64
+    let value = (next >> 17u64).to_f32() / 2147483648.0f32
+    (next, value)
+}
+
+priv fn den_point_mesh(
+    mut e: Engine,
+    move positions: Buf,
+    move normals: Buf,
+    move uvs: Buf,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let topology = Topology.empty()
+    let indices = e.upload_u32(topology.indices.view_of())?
+    let face_offsets = e.upload_u32(topology.face_offsets.view_of())?
+    let materials = e.alloc(0u64, 1u32)?
+    let smooth = e.alloc(0u64, 1u32)?
+    Mesh {
+        positions: move positions
+        normals: move normals
+        uvs: move uvs
+        topology: move topology
+        indices: move indices
+        face_offsets: move face_offsets
+        materials: move materials
+        smooth: move smooth
+    }
+}
+
+/// Evaluate a density on triangles or convex polygons with a fixed budget.
+/// The count is retained on device. Check it after the last fixed-count node.
+pub fn scatter_density(
+    mut e: Engine,
+    m: Mesh,
+    density: f32,
+    seed: u32,
+    capacity: u32,
+) -> DensityBatch needs { graphics.gpu.Gpu } fails { Error } {
+    m.validate()?
+    if !std.f32.is_finite(density) || density < 0.0f32 {
+        fail err("invalid density")
+    }
+    let n = capacity.to_u64()
+    let _ = check_size(n)?
+    let seed_scaled = seed.wrapping_mul(5383843u32)
+    let tris: Vec<u32> = Vec.new<u32>()
+    let tri_count = 0u64
+    let face_count = m.topology.face_count()
+    let fi = 0u64
+    while fi < face_count {
+        let face = m.topology.face(fi)
+        let j = 1u64
+        while j + 1u64 < face.len() {
+            let init = 0xdeadbf04u32
+            let hash = noise_finalize(
+                init.wrapping_add(tri_count.to_u32()),
+                init.wrapping_add(seed_scaled),
+                init
+            )
+            tris.push(face[0u64])
+            tris.push(face[j])
+            tris.push(face[j + 1u64])
+            tris.push(hash)
+            tri_count = tri_count + 1u64
+            j = j + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let _ = check_size(tri_count)?
+    if !(n > 0u64 && tri_count > 0u64) {
+        fail err("density scatter requires faces and a positive capacity")
+    }
+    let bufs: (Buf, Buf, Buf) = if e.is_gpu() {
+        let tri_buf = e.upload_u32(tris.view_of())?
+        let offsets = e.alloc(tri_count + 1u64, 1u32)?
+        let count = e.alloc(2u64, 1u32)?
+        let pos_buf = e.alloc_zero(n, 4u32)?
+        let normal_buf = e.alloc_zero(n, 4u32)?
+        let tri_count_u32 = check_size(tri_count)?
+        let count_bindings: Vec<BufBind> = Vec.with_capacity(4u64)
+        count_bindings.push(BufBind.ro_f32(0u32, m.positions.clone()))
+        count_bindings.push(BufBind.ro_u32(0u32, tri_buf.clone()))
+        count_bindings.push(BufBind.rw_u32(0u32, offsets.clone()))
+        count_bindings.push(BufBind.rw_u32(1u32, count.clone()))
+        let count_outcome: Result<(), Error> = try {
+            e.dispatch(
+                KernelId.DensityCounts,
+                1u64,
+                count_bindings.view_of(),
+                [tri_count_u32, 0u32, std.f32.to_bits(density), capacity],
+            )?
+            .Ok(())
+        } catch {
+            Error { message } => .Err(err(message))
+        }
+        match count_outcome {
+            .Err(e2) => {
+                e.release(tri_buf)
+                e.release(offsets)
+                e.release(count)
+                e.release(pos_buf)
+                e.release(normal_buf)
+                fail e2
+            },
+            .Ok => ()
+        }
+        let sample_bindings: Vec<BufBind> = Vec.with_capacity(6u64)
+        sample_bindings.push(BufBind.ro_f32(0u32, m.positions.clone()))
+        sample_bindings.push(BufBind.ro_f32(1u32, m.normals.clone()))
+        sample_bindings.push(BufBind.ro_u32(0u32, tri_buf.clone()))
+        sample_bindings.push(BufBind.ro_u32(1u32, offsets.clone()))
+        sample_bindings.push(BufBind.rw_f32_upd(0u32, pos_buf.clone()))
+        sample_bindings.push(BufBind.rw_f32_upd(1u32, normal_buf.clone()))
+        let sample_outcome: Result<(), Error> = try {
+            e.dispatch(
+                KernelId.DensitySamples,
+                tri_count,
+                sample_bindings.view_of(),
+                [tri_count_u32, 0u32, 0u32, 0u32],
+            )?
+            .Ok(())
+        } catch {
+            Error { message } => .Err(err(message))
+        }
+        match sample_outcome {
+            .Err(e2) => {
+                e.release(tri_buf)
+                e.release(offsets)
+                e.release(count)
+                e.release(pos_buf)
+                e.release(normal_buf)
+                fail e2
+            },
+            .Ok => ()
+        }
+        e.release(tri_buf)
+        e.release(offsets)
+        (move pos_buf, move normal_buf, move count)
+    } else {
+        let src = m.positions.cpu_vec4()?
+        let normals_src = m.normals.cpu_vec4()?
+        let p: Vec<Vec4> = Vec.filled(n, Vec4.ZERO)
+        let normal_out: Vec<Vec4> = Vec.filled(n, Vec4.ZERO)
+        let total = 0u64
+        let overflow = 0u32
+        let ti = 0u64
+        while ti < tri_count {
+            let base = ti * 4u64
+            let a = tris[base].to_u64()
+            let b = tris[base + 1u64].to_u64()
+            let c = tris[base + 2u64].to_u64()
+            let hash = tris[base + 3u64]
+            let state = (hash.to_u64() << 16u64) | 0x330eu64
+            let area = src[a].sub(src[b]).truncate().cross(src[b].sub(src[c]).truncate()).length() * 0.5f32
+            let expected = area * density
+            let frac = expected - std.f32.trunc(expected)
+            let (s1, rounding_draw) = den_lcg_next(state)
+            state = s1
+            let more = if frac > rounding_draw { 1u64 } else { 0u64 }
+            let start = total
+            if overflow == 0u32 {
+                if !std.f32.is_finite(expected) || expected >= 4294967296.0f32 {
+                    overflow = 1u32
+                    total = n
+                } else {
+                    let whole = expected.to_u64()
+                    let rem = n - total
+                    if whole <= rem && more <= rem - whole {
+                        total = total + whole + more
+                    } else {
+                        overflow = 1u32
+                        total = n
+                    }
+                }
+            }
+            let stop = total
+            let i = start
+            while i < stop {
+                let (s2, x0) = den_lcg_next(state)
+                state = s2
+                let (s3, y0) = den_lcg_next(state)
+                state = s3
+                let x = x0
+                let y = y0
+                if x + y > 1.0f32 {
+                    x = 1.0f32 - x
+                    y = 1.0f32 - y
+                }
+                let z = 1.0f32 - x - y
+                p[i] = src[a].scale(x).add(src[b].scale(y)).add(src[c].scale(z)).truncate().extend(1.0f32)
+                normal_out[i] = normals_src[a].scale(x).add(normals_src[b].scale(y)).add(normals_src[c].scale(z)).normalize_or_zero()
+                i = i + 1u64
+            }
+            ti = ti + 1u64
+        }
+        let up_pos = e.upload_vec4(p.view_of())?
+        let up_norm = e.upload_vec4(normal_out.view_of())?
+        let total_words: Vec<u32> = Vec.with_capacity(2u64)
+        total_words.push(total.to_u32())
+        total_words.push(overflow)
+        let up_gen = e.upload_u32(total_words.view_of())?
+        (move up_pos, move up_norm, move up_gen)
+    }
+    let (pos, normal, generated) = bufs
+    let uv: Buf = if e.is_gpu() {
+        e.alloc_zero(n, 2u32)?
+    } else {
+        let uv_zeros: Vec<Vec2> = Vec.filled(n, Vec2.ZERO)
+        e.upload_vec2(uv_zeros.view_of())?
+    }
+    let points = den_point_mesh(mut e, move pos, move normal, move uv)?
+    DensityBatch {
+        points: move points
+        generated: move generated
+    }
+}

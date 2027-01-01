@@ -1,0 +1,804 @@
+namespace ba_cloth_gpu.garment
+
+// Air held by closed parts of the cloth: balloons, cushions, quilted pockets.
+//
+// Each chamber is built once on the CPU: its triangles are wound outward and
+// checked to be closed, pockets are split into workgroups of at most PART
+// walls/nodes, and skins deduplicate which pockets touch each vertex. Per
+// substep the five chamber kernels measure wall areas, gather vertex slopes,
+// sum pockets, balance sealed pressure and inflate the cloth.
+
+/// Items that one invocation adds up.
+priv const chm_PART: u64 = 64u64
+/// How far the pressure may throw the bare cloth in one substep, in edges of its
+/// mesh. The threads then find their tension to about 3 % of strain.
+priv const chm_THROW: f32 = 0.05f32
+
+/// Pocket layout (5 words): amount f32 bits, sealed u32, anchor u32, first_part
+/// u32, parts u32. Matches chamber.wgsl Pocket.
+@derive(Copy)
+priv struct chm_Pocket {
+    priv amount: f32
+    priv sealed: u32
+    priv anchor: u32
+    priv first_part: u32
+    priv parts: u32
+}
+
+/// One side of an edge in the outward orientation graph.
+@derive(Copy)
+priv struct chm_Side {
+    priv lo: u32
+    priv hi: u32
+    priv tri: u64
+    priv up: bool
+}
+
+priv fn chm_side_cmp(a: chm_Side, b: chm_Side) -> std.Ordering {
+    if a.lo < b.lo {
+        return std.Ordering.Less
+    }
+    if a.lo > b.lo {
+        return std.Ordering.Greater
+    }
+    if a.hi < b.hi {
+        return std.Ordering.Less
+    }
+    if a.hi > b.hi {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn chm_v2_perp_dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0u64] * b[1u64] - a[1u64] * b[0u64]
+}
+
+priv fn chm_d3(p: [f32; 3]) -> [f64; 3] {
+    [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]
+}
+
+/// Volume and surface at the start, relative to the first corner for precision.
+priv fn chm_extent(cloth: Assembly, faces: [[u32; 3]]) -> (f64, f64) {
+    let first = faces[0u64]
+    let anchor = chm_d3(cloth.positions[first[0u64].to_u64()])
+    let volume = 0.0f64
+    let area = 0.0f64
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        let pa = cloth.positions[f[0u64].to_u64()]
+        let pb = cloth.positions[f[1u64].to_u64()]
+        let pc = cloth.positions[f[2u64].to_u64()]
+        let a = ba_cloth_gpu.d3_sub(chm_d3(pa), anchor)
+        let b = ba_cloth_gpu.d3_sub(chm_d3(pb), anchor)
+        let c = ba_cloth_gpu.d3_sub(chm_d3(pc), anchor)
+        let triple = ba_cloth_gpu.d3_dot(a, ba_cloth_gpu.d3_cross(b, c))
+        volume = volume + triple / 6.0f64
+        let ab = ba_cloth_gpu.d3_sub(b, a)
+        let ac = ba_cloth_gpu.d3_sub(c, a)
+        area = area + 0.5f64 * ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_cross(ab, ac))
+    }
+    (volume, area)
+}
+
+/// Triangles around every vertex: where its list starts, then the lists.
+priv fn chm_around(faces: [[u32; 3]], vertices: u64) -> (Vec<u32>, Vec<u32>) {
+    let start = Vec.filled<u32>(vertices + 1u64, 0u32)
+    for t in 0u64..faces.len() {
+        let f = faces[t]
+        for k in 0u64..3u64 {
+            let i = f[k].to_u64()
+            start[i + 1u64] = start[i + 1u64] + 1u32
+        }
+    }
+    for i in 0u64..vertices {
+        start[i + 1u64] = start[i + 1u64] + start[i]
+    }
+    let next = start.clone()
+    let list = Vec.filled<u32>(3u64 * faces.len(), 0u32)
+    for t in 0u64..faces.len() {
+        let f = faces[t]
+        for k in 0u64..3u64 {
+            let i = f[k].to_u64()
+            let at = next[i].to_u64()
+            list[at] = t.to_u32()
+            next[i] = next[i] + 1u32
+        }
+    }
+    (start, list)
+}
+
+/// Index of target in a sorted unique array.
+priv fn chm_lookup(values: [u32], target: u32) -> u64 {
+    let lo = 0u64
+    let hi = values.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if values[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn chm_side_lower(sides: [chm_Side], lo_v: u32, hi_v: u32) -> u64 {
+    let lo = 0u64
+    let hi = sides.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let s = sides[mid]
+        let less = s.lo < lo_v || (s.lo == lo_v && s.hi < hi_v)
+        if less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn chm_side_range(sides: [chm_Side], lo_v: u32, hi_v: u32) -> (u64, u64) {
+    let first = chm_side_lower(sides, lo_v, hi_v)
+    let last = first
+    while last < sides.len() && sides[last].lo == lo_v && sides[last].hi == hi_v {
+        last = last + 1u64
+    }
+    (first, last)
+}
+
+/// The triangles of chamber k, all wound outwards. row_of numbers vertices that a
+/// seam joins, now or later, alike; given is the vertex as originally supplied.
+priv fn chm_outward(
+    cloth: Assembly,
+    k: u64,
+    row_of: [u32],
+    given: [u32],
+) -> Vec<[u32; 3]> fails { ba_cloth_gpu.Error } {
+    let chamber = cloth.chambers[k]
+    let faces = Vec.with_capacity<[u32; 3]>(chamber.triangles.len())
+    for i in 0u64..chamber.triangles.len() {
+        let t = chamber.triangles[i]
+        faces.push(cloth.triangles[t.to_u64()])
+    }
+    let sides = Vec.with_capacity<chm_Side>(3u64 * faces.len())
+    for t in 0u64..faces.len() {
+        let f = faces[t]
+        for e in 0u64..3u64 {
+            let ea = f[e]
+            let eb = f[(e + 1u64) % 3u64]
+            let ra = row_of[ea.to_u64()]
+            let rb = row_of[eb.to_u64()]
+            let lo = if ra < rb { ra } else { rb }
+            let hi = if ra < rb { rb } else { ra }
+            sides.push(chm_Side { lo: lo, hi: hi, tri: t, up: ra < rb })
+        }
+    }
+    sides.sort_by { a, b => chm_side_cmp(a, b) }
+    let turned = Vec.filled<Option<bool>>(faces.len(), Option.None)
+    let first = 0u64
+    while first < faces.len() {
+        if turned[first].is_none() {
+            turned[first] = Option.Some(false)
+            let shell = Vec.new<u64>()
+            shell.push(first)
+            let next = 0u64
+            while next < shell.len() {
+                let t = shell[next]
+                next = next + 1u64
+                let f = faces[t]
+                for e in 0u64..3u64 {
+                    let ea = f[e]
+                    let eb = f[(e + 1u64) % 3u64]
+                    let ra = row_of[ea.to_u64()]
+                    let rb = row_of[eb.to_u64()]
+                    let lo = if ra < rb { ra } else { rb }
+                    let hi = if ra < rb { rb } else { ra }
+                    let up = ra < rb
+                    let a = given[ea.to_u64()]
+                    let b = given[eb.to_u64()]
+                    let range = chm_side_range(sides.view_of(), lo, hi)
+                    let count = range.1 - range.0
+                    if count != 2u64 {
+                        if count == 1u64 {
+                            fail ba_cloth_gpu.err("air chamber ${k} is open at edge ${a}-${b}")
+                        }
+                        fail ba_cloth_gpu.err("edge ${a}-${b} joins ${count} triangles of air chamber ${k}")
+                    }
+                    let one = sides[range.0]
+                    let two = sides[range.0 + 1u64]
+                    let other = if one.tri == t && one.up == up { two } else { one }
+                    let other_tri = other.tri
+                    let other_up = other.up
+                    let current = match turned[t] {
+                        .Some(v) => v
+                        .None => false
+                    }
+                    let turn = current != (up == other_up)
+                    match turned[other_tri] {
+                        .None => {
+                            turned[other_tri] = Option.Some(turn)
+                            shell.push(other_tri)
+                        }
+                        .Some(known) => {
+                            if known != turn {
+                                fail ba_cloth_gpu.err("air chamber ${k} has no inside at edge ${a}-${b}")
+                            }
+                        }
+                    }
+                }
+            }
+            for si in 0u64..shell.len() {
+                let t = shell[si]
+                if turned[t] is .Some(true) {
+                    let f = faces[t]
+                    let mid = f[1u64]
+                    f[1u64] = f[2u64]
+                    f[2u64] = mid
+                    faces[t] = f
+                }
+            }
+            // An empty pocket has no inside yet; there the first triangle faces out.
+            let own_faces = Vec.with_capacity<[u32; 3]>(shell.len())
+            for si in 0u64..shell.len() {
+                own_faces.push(faces[shell[si]])
+            }
+            let ext = chm_extent(cloth, own_faces.view_of())
+            if ext.0 < -1e-4f64 * std.f64.pow(ext.1, 1.5f64) {
+                for si in 0u64..shell.len() {
+                    let t = shell[si]
+                    let f = faces[t]
+                    let mid = f[1u64]
+                    f[1u64] = f[2u64]
+                    f[2u64] = mid
+                    faces[t] = f
+                }
+            }
+        }
+        first = first + 1u64
+    }
+    faces
+}
+
+priv fn chm_ensure_measure(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.chamber.measure"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_chamber_measure(),
+        ba_cloth_gpu.garment.PW_CHAMBER_MEASURE,
+        ba_cloth_gpu.MSL_CHAMBER_MEASURE,
+        ba_cloth_gpu.SPV_CHAMBER_MEASURE_B64,
+    )?
+}
+
+priv fn chm_ensure_gather(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.chamber.gather"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_chamber_gather(),
+        ba_cloth_gpu.garment.PW_CHAMBER_GATHER,
+        ba_cloth_gpu.MSL_CHAMBER_GATHER,
+        ba_cloth_gpu.SPV_CHAMBER_GATHER_B64,
+    )?
+}
+
+priv fn chm_ensure_add(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.chamber.add"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_chamber_add(),
+        ba_cloth_gpu.garment.PW_CHAMBER_ADD,
+        ba_cloth_gpu.MSL_CHAMBER_ADD,
+        ba_cloth_gpu.SPV_CHAMBER_ADD_B64,
+    )?
+}
+
+priv fn chm_ensure_balance(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.chamber.balance"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_chamber_balance(),
+        ba_cloth_gpu.garment.PW_CHAMBER_BALANCE,
+        ba_cloth_gpu.MSL_CHAMBER_BALANCE,
+        ba_cloth_gpu.SPV_CHAMBER_BALANCE_B64,
+    )?
+}
+
+priv fn chm_ensure_inflate(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.chamber.inflate"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_chamber_inflate(),
+        ba_cloth_gpu.garment.PW_CHAMBER_INFLATE,
+        ba_cloth_gpu.MSL_CHAMBER_INFLATE,
+        ba_cloth_gpu.SPV_CHAMBER_INFLATE_B64,
+    )?
+}
+
+/// Air chambers of the cloth: pockets, pressure and the five chamber kernels.
+pub struct Chambers {
+    priv measure: graphics.dispatch.Kernel
+    priv gather: graphics.dispatch.Kernel
+    priv add: graphics.dispatch.Kernel
+    priv balance: graphics.dispatch.Kernel
+    priv inflate: graphics.dispatch.Kernel
+    priv bound: bool
+    priv pockets: Vec<chm_Pocket>
+    /// Largest acceleration by the pressure alone, in edges of the mesh, 1/s².
+    priv urge: f32
+    priv pocket_buffer: GpuBuf
+    priv walls_buf: GpuBuf
+    priv nodes_buf: GpuBuf
+    priv corners_buf: GpuBuf
+    priv parts_buf: GpuBuf
+    priv skins_buf: GpuBuf
+    priv order_buf: GpuBuf
+    priv sizes_buf: GpuBuf
+    priv slopes_buf: GpuBuf
+    priv sums_buf: GpuBuf
+    priv pressure_buf: GpuBuf
+    priv walls: u64
+    priv nodes: u64
+    priv parts: u64
+    priv skins: u64
+}
+
+priv fn chm_pocket_words(pockets: [chm_Pocket]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(5u64 * pockets.len())
+    for i in 0u64..pockets.len() {
+        let p = pockets[i]
+        out.push(std.f32.to_bits(p.amount))
+        out.push(p.sealed)
+        out.push(p.anchor)
+        out.push(p.first_part)
+        out.push(p.parts)
+    }
+    out
+}
+
+/// Builds the chamber stage from the assembled cloth.
+priv fn chm_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    _config: Config,
+    cloth: Assembly,
+) -> Chambers needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let n = core.vertices
+    let pairs = Vec.with_capacity<[u32; 2]>(cloth.seams.len())
+    for si in 0u64..cloth.seams.len() {
+        let ids = cloth.seams[si].ids
+        pairs.push([ids[0u64], ids[1u64]])
+    }
+    let (row_of, _row_count) = assembly_join(n, pairs.view_of())
+    let given = Vec.filled<u32>(n, 0u32)
+    let vi = cloth.vertex_of.len()
+    while vi > 0u64 {
+        vi = vi - 1u64
+        let k = cloth.vertex_of[vi]
+        given[k.to_u64()] = vi.to_u32()
+    }
+    let pockets = Vec.with_capacity<chm_Pocket>(cloth.chambers.len())
+    let walls_words = Vec.with_capacity<u32>(0u64)
+    let nodes_words = Vec.with_capacity<u32>(0u64)
+    let corners_words = Vec.with_capacity<u32>(0u64)
+    let parts_words = Vec.with_capacity<u32>(0u64)
+    let urge = 0.0f32
+    let walls = 0u64
+    let nodes = 0u64
+    let parts = 0u64
+    for k in 0u64..cloth.chambers.len() {
+        let chamber = cloth.chambers[k]
+        if chamber.triangles.len() == 0u64 {
+            fail ba_cloth_gpu.err("air chamber ${k} has no triangles")
+        }
+        let faces = chm_outward(cloth, k, row_of.view_of(), given.view_of())?
+        let surface = 0.0f32
+        let weight = 0.0f32
+        for ti in 0u64..chamber.triangles.len() {
+            let t = chamber.triangles[ti]
+            let c = cloth.corners[t.to_u64()]
+            let a = c[0u64]
+            let b = c[1u64]
+            let cc = c[2u64]
+            let area = 0.5f32
+                * std.f32.abs(chm_v2_perp_dot(
+                    ba_cloth_gpu.v2_sub(b, a),
+                    ba_cloth_gpu.v2_sub(cc, a),
+                ))
+            surface = surface + area
+            let mat = cloth.triangle_material[t.to_u64()]
+            weight = weight + area * cloth.materials[mat.to_u64()].kg_m2
+        }
+        let edge = std.f32.sqrt(2.0f32 * surface / chamber.triangles.len().to_f32())
+        urge = std.f32.max(
+            urge,
+            std.f32.abs(chamber.pressure) * surface / (weight * edge),
+        )
+        let amount = chamber.pressure
+        if chamber.sealed {
+            let seam_a = 0u32
+            let seam_b = 0u32
+            let has_seam = false
+            for si in 0u64..cloth.seams.len() {
+                if !has_seam {
+                    let ids = cloth.seams[si].ids
+                    let used = false
+                    for fi in 0u64..faces.len() {
+                        let f = faces[fi]
+                        for ck in 0u64..3u64 {
+                            let v = f[ck]
+                            if v == ids[0u64] || v == ids[1u64] {
+                                used = true
+                            }
+                        }
+                    }
+                    if used {
+                        has_seam = true
+                        seam_a = given[ids[0u64].to_u64()]
+                        seam_b = given[ids[1u64].to_u64()]
+                    }
+                }
+            }
+            if has_seam {
+                fail ba_cloth_gpu.err("sealed air chamber ${k} has an open seam ${seam_a}-${seam_b}")
+            }
+            let ext = chm_extent(cloth, faces.view_of())
+            let volume = ext.0
+            let area = ext.1
+            if volume < 1e-4f64 * std.f64.pow(area, 1.5f64) || !(chamber.pressure > 0.0f32) {
+                fail ba_cloth_gpu.err("sealed air chamber ${k} starts without air")
+            }
+            amount = (chamber.pressure.to_f64() * volume).to_f32()
+        }
+        let raw = Vec.with_capacity<u32>(3u64 * faces.len())
+        for fi in 0u64..faces.len() {
+            let f = faces[fi]
+            raw.push(f[0u64])
+            raw.push(f[1u64])
+            raw.push(f[2u64])
+        }
+        raw.sort()
+        let own = Vec.with_capacity<u32>(raw.len())
+        for ri in 0u64..raw.len() {
+            if own.len() == 0u64 || own[own.len() - 1u64] != raw[ri] {
+                own.push(raw[ri])
+            }
+        }
+        let local_faces = Vec.with_capacity<[u32; 3]>(faces.len())
+        for fi in 0u64..faces.len() {
+            let f = faces[fi]
+            local_faces.push([
+                chm_lookup(own.view_of(), f[0u64]).to_u32(),
+                chm_lookup(own.view_of(), f[1u64]).to_u32(),
+                chm_lookup(own.view_of(), f[2u64]).to_u32(),
+            ])
+        }
+        let (start, list) = chm_around(local_faces.view_of(), own.len())
+        let first_wall = walls
+        let first_node = nodes
+        let first_corner = corners_words.len().to_u32()
+        for li in 0u64..list.len() {
+            corners_words.push(first_wall.to_u32() + list[li])
+        }
+        for i in 0u64..own.len() {
+            nodes_words.push(own[i])
+            nodes_words.push(k.to_u32())
+            nodes_words.push(first_corner + start[i])
+            nodes_words.push(first_corner + start[i + 1u64])
+        }
+        nodes = nodes + own.len()
+        for fi in 0u64..faces.len() {
+            let f = faces[fi]
+            walls_words.push(f[0u64])
+            walls_words.push(f[1u64])
+            walls_words.push(f[2u64])
+            walls_words.push(k.to_u32())
+        }
+        walls = walls + faces.len()
+        let first_part = parts
+        let largest = if faces.len() > own.len() { faces.len() } else { own.len() }
+        let count = ba_cloth_gpu.div_ceil_u64(largest, chm_PART)
+        for p in 0u64..count {
+            let w0 = p * chm_PART
+            let w1 = (p + 1u64) * chm_PART
+            let cut_w0 = if w0 < faces.len() { w0 } else { faces.len() }
+            let cut_w1 = if w1 < faces.len() { w1 } else { faces.len() }
+            let cut_n0 = if w0 < own.len() { w0 } else { own.len() }
+            let cut_n1 = if w1 < own.len() { w1 } else { own.len() }
+            parts_words.push(first_wall.to_u32() + cut_w0.to_u32())
+            parts_words.push(first_wall.to_u32() + cut_w1.to_u32())
+            parts_words.push(first_node.to_u32() + cut_n0.to_u32())
+            parts_words.push(first_node.to_u32() + cut_n1.to_u32())
+        }
+        parts = parts + count
+        pockets.push(chm_Pocket {
+            amount: amount
+            sealed: if chamber.sealed { 1u32 } else { 0u32 }
+            anchor: faces[0u64][0u64]
+            first_part: first_part.to_u32()
+            parts: count.to_u32()
+        })
+    }
+    // Vertices with air behind them, and their nodes. A quilting line borders
+    // two pockets.
+    let by_vertex = Vec.with_capacity<u64>(nodes)
+    for i in 0u64..nodes {
+        let vertex = nodes_words[4u64 * i]
+        by_vertex.push((vertex.to_u64() << 32u64) | i)
+    }
+    by_vertex.sort()
+    let order_words = Vec.with_capacity<u32>(nodes)
+    for i in 0u64..by_vertex.len() {
+        order_words.push((by_vertex[i] & 4294967295u64).to_u32())
+    }
+    let skins_words = Vec.with_capacity<u32>(0u64)
+    let skins = 0u64
+    let sk = 0u64
+    while sk < by_vertex.len() {
+        let vertex = (by_vertex[sk] >> 32u64).to_u32()
+        let start_idx = sk
+        let e = sk + 1u64
+        while e < by_vertex.len() && (by_vertex[e] >> 32u64).to_u32() == vertex {
+            e = e + 1u64
+        }
+        skins_words.push(vertex)
+        skins_words.push(start_idx.to_u32())
+        skins_words.push(e.to_u32())
+        skins = skins + 1u64
+        sk = e
+    }
+    let any_sealed = false
+    for i in 0u64..pockets.len() {
+        if pockets[i].sealed == 1u32 {
+            any_sealed = true
+        }
+    }
+    if !any_sealed {
+        parts_words.clear()
+        parts = 0u64
+    }
+    let pocket_words = chm_pocket_words(pockets.view_of())
+    let still_words = Vec.with_capacity<u32>(pockets.len())
+    for i in 0u64..pockets.len() {
+        still_words.push(std.f32.to_bits(pockets[i].amount))
+    }
+    let measure = chm_ensure_measure(mut cache, mut runner)?
+    let gather = chm_ensure_gather(mut cache, mut runner)?
+    let add = chm_ensure_add(mut cache, mut runner)?
+    let balance = chm_ensure_balance(mut cache, mut runner)?
+    let inflate = chm_ensure_inflate(mut cache, mut runner)?
+    let pocket_buffer = gb_upload(mut runner, core.scope, "chamber.pockets", pocket_words.view_of())
+    let walls_buf = gb_upload(mut runner, core.scope, "chamber.walls", walls_words.view_of())
+    let nodes_buf = gb_upload(mut runner, core.scope, "chamber.nodes", nodes_words.view_of())
+    let corners_buf = gb_upload(mut runner, core.scope, "chamber.corners", corners_words.view_of())
+    let parts_buf = gb_upload(mut runner, core.scope, "chamber.parts", parts_words.view_of())
+    let skins_buf = gb_upload(mut runner, core.scope, "chamber.skins", skins_words.view_of())
+    let order_buf = gb_upload(mut runner, core.scope, "chamber.skin_nodes", order_words.view_of())
+    let sizes_buf = gb_zero(
+        mut runner,
+        core.scope,
+        "chamber.wall_areas",
+        2u64 * walls * 16u64,
+    )
+    let slopes_buf = gb_zero(
+        mut runner,
+        core.scope,
+        "chamber.wall_pushes",
+        nodes * 16u64,
+    )
+    let sums_buf = gb_zero(
+        mut runner,
+        core.scope,
+        "chamber.pocket_sums",
+        parts * 16u64,
+    )
+    let pressure_buf = gb_upload(mut runner, core.scope, "chamber.pressure", still_words.view_of())
+    Chambers {
+        measure: measure
+        gather: gather
+        add: add
+        balance: balance
+        inflate: inflate
+        bound: pockets.len() != 0u64
+        pockets: pockets
+        urge: urge
+        pocket_buffer: pocket_buffer
+        walls_buf: walls_buf
+        nodes_buf: nodes_buf
+        corners_buf: corners_buf
+        parts_buf: parts_buf
+        skins_buf: skins_buf
+        order_buf: order_buf
+        sizes_buf: sizes_buf
+        slopes_buf: slopes_buf
+        sums_buf: sums_buf
+        pressure_buf: pressure_buf
+        walls: walls
+        nodes: nodes
+        parts: parts
+        skins: skins
+    }
+}
+
+priv fn chm_begin_frame(
+    mut s: Chambers,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    _frame: Frame,
+    _dt: f32,
+    _seconds: f32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    return
+}
+
+/// Binds the core buffers and the chamber stage buffers in exact slot_map slots.
+priv fn chm_slots(
+    s: Chambers,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let pockets_id = gb_id(mut list, s.pocket_buffer)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, pockets_id))
+    let walls_id = gb_id(mut list, s.walls_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, walls_id))
+    let nodes_id = gb_id(mut list, s.nodes_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, nodes_id))
+    let corners_id = gb_id(mut list, s.corners_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, corners_id))
+    let parts_id = gb_id(mut list, s.parts_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(4u32, parts_id))
+    let skins_id = gb_id(mut list, s.skins_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(5u32, skins_id))
+    let order_id = gb_id(mut list, s.order_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(6u32, order_id))
+    let sizes_id = gb_id(mut list, s.sizes_buf)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, sizes_id))
+    let slopes_id = gb_id(mut list, s.slopes_buf)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, slopes_id))
+    let sums_id = gb_id(mut list, s.sums_buf)
+    slots.push(ba_cloth_gpu.sb_rw_f(6u32, sums_id))
+    let pressure_id = gb_id(mut list, s.pressure_buf)
+    slots.push(ba_cloth_gpu.sb_rw_f(7u32, pressure_id))
+    slots
+}
+
+priv fn chm_encode(
+    s: Chambers,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    if !s.bound {
+        return
+    }
+    let slots = chm_slots(s, mut list, core)
+    let sealed = if s.parts > 0u64 { s.pockets.len() } else { 0u64 }
+    let extra: Vec<u32> = [
+        s.walls.to_u32(),
+        s.nodes.to_u32(),
+        s.parts.to_u32(),
+        s.pockets.len().to_u32(),
+        s.skins.to_u32(),
+        0u32,
+        0u32,
+        0u32,
+    ]
+    let params = tick_params(tick, extra.view_of())
+    if s.walls > 0u64 {
+        g_dispatch(
+            mut list,
+            s.measure,
+            s.walls,
+            64u32,
+            params.view_of(),
+            slots.view_of(),
+        )?
+    }
+    if s.nodes > 0u64 {
+        g_dispatch(
+            mut list,
+            s.gather,
+            s.nodes,
+            64u32,
+            params.view_of(),
+            slots.view_of(),
+        )?
+    }
+    if s.parts > 0u64 {
+        g_dispatch(
+            mut list,
+            s.add,
+            s.parts,
+            64u32,
+            params.view_of(),
+            slots.view_of(),
+        )?
+    }
+    if sealed > 0u64 {
+        g_dispatch(
+            mut list,
+            s.balance,
+            sealed,
+            64u32,
+            params.view_of(),
+            slots.view_of(),
+        )?
+    }
+    if s.skins > 0u64 {
+        g_dispatch(
+            mut list,
+            s.inflate,
+            s.skins,
+            64u32,
+            params.view_of(),
+            slots.view_of(),
+        )?
+    }
+}
+
+priv fn chm_substeps(s: Chambers, seconds: f32) -> u32 {
+    let rate = std.f32.sqrt(s.urge / chm_THROW)
+    std.f32.to_u32_sat(std.f32.ceil(seconds * rate))
+}
+
+/// Takes over the pocket amounts of the stage before a seam closed.
+priv fn chm_resume(
+    mut s: Chambers,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    old_s: Chambers,
+    _old_cloth: Assembly,
+    _new_cloth: Assembly,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let i = 0u64
+    while i < s.pockets.len() && i < old_s.pockets.len() {
+        let old = old_s.pockets[i]
+        s.pockets[i].amount = old.amount
+        i = i + 1u64
+    }
+    let words = chm_pocket_words(s.pockets.view_of())
+    gb_write(mut runner, s.pocket_buffer, words.view_of())
+}

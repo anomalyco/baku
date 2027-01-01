@@ -1,0 +1,765 @@
+// Fused shape-key and armature deformation plans.
+// Faithful to crates/ba-geonodes-gpu/src/modifiers/armature/deform.rs and
+// ba-anim/src/armature.rs (ArmatureMask).
+
+namespace ba_geonodes_gpu
+
+// Blender Armature modifier vertex-group mask.
+// weights[i] is the raw weight of vertex i in the selected vertex group
+// (0.0 when absent). invert selects 1 - weight.
+@derive(Eq, Show)
+pub struct ArmatureMask {
+    pub weights: Vec<f32>
+    pub invert: bool
+}
+
+pub fn ArmatureMask.influence(m: ArmatureMask, vertex: u64) -> f32 {
+    let raw = m.weights[vertex]
+    if m.invert { 1.0f32 - raw } else { raw }
+}
+
+@derive(Eq, Show)
+priv struct mdf_RestPair {
+    base: Mat4
+    inverse: Mat4
+}
+
+priv struct mdf_CpuProgram {
+    mesh: Mesh
+    basis: Vec<Vec4>
+    deltas: Vec<Vec4>
+    indices: Vec<u32>
+    weights: Vec<f32>
+    counts: Vec<u32>
+    mask: Vec<f32>
+    stride: u64
+}
+
+priv struct mdf_GpuProgram {
+    bones: Buf
+    coefficients: Buf
+    program: Program
+    output: Mesh
+}
+
+priv enum mdf_Backend {
+    Cpu(mdf_CpuProgram)
+    Gpu(mdf_GpuProgram)
+}
+
+priv struct mdf_ArmatureWeights {
+    indices: Buf
+    weights: Buf
+    counts: Buf
+    stride: u64
+    vertex_count: u64
+    required_bones: u64
+}
+
+// Reusable fused shape-key and armature deformation plan.
+//
+// The plan owns its resident basis, shape deltas, skin weights, intermediate
+// positions and output mesh buffers. Each call to DeformProgram.run refreshes
+// only the small bone and shape-coefficient buffers and submits the recorded
+// graph in one batch, with no host readback.
+pub struct DeformProgram {
+    priv backend: mdf_Backend
+    priv output: Option<Mesh>
+    priv packed: Vec<Mat4>
+    priv rest: Vec<mdf_RestPair>
+    priv vertex_count: u64
+    priv bone_count: u64
+    priv required_bones: u64
+    priv shape_count: u64
+    priv dual_quaternion: bool
+}
+
+// ---------------------------------------------------------------------------
+// Quaternion and transform helpers matching armature.rs
+// ---------------------------------------------------------------------------
+
+priv fn mdf_row3(m: Mat4) -> Vec4 {
+    Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+}
+
+priv fn mdf_safe_normalize(v: Vec3) -> Vec3 {
+    let l2 = v.length_squared()
+    if l2 > 1e-16f32 {
+        v.scale(1.0f32 / std.f32.sqrt(l2))
+    } else {
+        Vec3.ZERO
+    }
+}
+
+priv fn mdf_qmul(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.new(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    )
+}
+
+priv fn mdf_qconj(q: Vec4) -> Vec4 {
+    Vec4.new(-q.x, -q.y, -q.z, q.w)
+}
+
+priv fn mdf_qrot(q: Vec4, v: Vec3) -> Vec3 {
+    let u = Vec3.new(q.x, q.y, q.z)
+    v.add(u.cross(u.cross(v).add(v.scale(q.w))).scale(2.0f32))
+}
+
+priv fn mdf_quat_from_mat(m: Mat4) -> Vec4 {
+    let raw_x = Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let raw_y = Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let raw_z = Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let x = mdf_safe_normalize(raw_x)
+    if x.length_squared() < 0.5f32 {
+        return Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let y = mdf_safe_normalize(raw_y.sub(x.scale(x.dot(raw_y))))
+    if y.length_squared() < 0.5f32 {
+        return Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let z = mdf_safe_normalize(raw_z.sub(x.scale(x.dot(raw_z))).sub(y.scale(y.dot(raw_z))))
+    if z.length_squared() < 0.5f32 {
+        return Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    if x.cross(y).dot(z) < 0.0f32 {
+        z = z.neg()
+    }
+
+    let tr = x.x + y.y + z.z
+    let q = Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    if tr > 0.0f32 {
+        let s = std.f32.sqrt(std.f32.max(tr + 1.0f32, 1e-8f32)) * 2.0f32
+        q = Vec4.new((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25f32 * s)
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + x.x - y.y - z.z, 1e-8f32)) * 2.0f32
+        q = Vec4.new(0.25f32 * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s)
+    } else if y.y > z.z {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + y.y - x.x - z.z, 1e-8f32)) * 2.0f32
+        q = Vec4.new((y.x + x.y) / s, 0.25f32 * s, (z.y + y.z) / s, (z.x - x.z) / s)
+    } else {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + z.z - x.x - y.y, 1e-8f32)) * 2.0f32
+        q = Vec4.new((z.x + x.z) / s, (z.y + y.z) / s, 0.25f32 * s, (x.y - y.x) / s)
+    }
+    let l = q.length()
+    if l > 1e-8f32 {
+        return q.div_scalar(l)
+    }
+    Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+// math::transform_point: the columns are added in order, then the origin.
+priv fn mdf_transform_point(m: Mat4, p: Vec3) -> Vec3 {
+    let linear = Vec3.ZERO.add(m.x_axis.truncate().scale(p.x)).add(m.y_axis.truncate().scale(p.y))
+    let linear = linear.add(m.z_axis.truncate().scale(p.z))
+    linear.add(m.w_axis.truncate())
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers matching armature.rs
+// ---------------------------------------------------------------------------
+
+priv fn mdf_validate_bones(bones: [Mat4], required_bones: u64) fails { Error } {
+    if bones.len() < required_bones {
+        fail err("armature: ${bones.len()} bone matrices supplied but ${required_bones} required")
+    }
+    let i = 0u64
+    while i < bones.len() {
+        if !bones[i].is_finite() {
+            fail err("armature: bone ${i} matrix is not finite")
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn mdf_validate_palette(bones: [Mat4], required: u64) fails { Error } {
+    mdf_validate_bones(bones, required)?
+    let i = 0u64
+    while i < bones.len() {
+        let row = mdf_row3(bones[i])
+        if row.sub(Vec4.W).abs().max_element() > 1e-5f32 {
+            fail err("armature requires affine transforms")
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn mdf_prepare_weights(arr: Armature, mut e: Engine, vertex_count: u64) -> mdf_ArmatureWeights needs { graphics.gpu.Gpu } fails { Error } {
+    if arr.weights.len() != vertex_count {
+        fail err("armature: weights length ${arr.weights.len()} does not match vertex count ${vertex_count}")
+    }
+    let _ = check_size(vertex_count)?
+
+    let stride = 0u64
+    let required_bones = 0u64
+    let vi = 0u64
+    while vi < arr.weights.len() {
+        let influences = arr.weights[vi]
+        let positive = 0u64
+        let sum = 0.0f32
+        let ii = 0u64
+        while ii < influences.len() {
+            let pair = influences[ii]
+            let bone = pair.0
+            let weight = pair.1
+            if !(std.f32.is_finite(weight) && weight >= 0.0f32) {
+                fail err("armature: weight at vertex ${vi} must be finite and non-negative")
+            }
+            let bi = bone.to_u64()
+            if bi >= arr.bones.len() {
+                fail err("armature: bone index ${bone} at vertex ${vi} out of range (${arr.bones.len()} bones)")
+            }
+            if weight > 0.0f32 {
+                positive = positive + 1u64
+                sum = sum + weight
+                if bi + 1u64 > required_bones {
+                    required_bones = bi + 1u64
+                }
+            }
+            ii = ii + 1u64
+        }
+        if !std.f32.is_finite(sum) {
+            fail err("armature: weight sum overflow")
+        }
+        if sum > 1e-4f32 && positive > 0u64 {
+            if positive > stride {
+                stride = positive
+            }
+        }
+        vi = vi + 1u64
+    }
+
+    if vertex_count != 0u64 && stride > 0xffffffffffffffffu64 / vertex_count {
+        fail err("armature: weight buffer size overflow")
+    }
+    let flat = vertex_count * stride
+    if flat > 0u64 {
+        let _ = check_size(flat)?
+    }
+
+    let indices: Vec<u32> = Vec.filled(flat, 0u32)
+    let flat_weights: Vec<f32> = Vec.filled(flat, 0.0f32)
+    let counts: Vec<u32> = Vec.filled(vertex_count, 0u32)
+    let vi2 = 0u64
+    while vi2 < arr.weights.len() {
+        let influences = arr.weights[vi2]
+        let sum = 0.0f32
+        let jj = 0u64
+        while jj < influences.len() {
+            let w = influences[jj].1
+            if w > 0.0f32 {
+                sum = sum + w
+            }
+            jj = jj + 1u64
+        }
+        if sum > 1e-4f32 {
+            let inv_sum = 1.0f32 / sum
+            let base = vi2 * stride
+            let slot = 0u64
+            jj = 0u64
+            while jj < influences.len() {
+                let pair = influences[jj]
+                let bone = pair.0
+                let weight = pair.1
+                if weight > 0.0f32 {
+                    indices[base + slot] = bone
+                    flat_weights[base + slot] = weight * inv_sum
+                    slot = slot + 1u64
+                }
+                jj = jj + 1u64
+            }
+            counts[vi2] = slot.to_u32()
+        }
+        vi2 = vi2 + 1u64
+    }
+
+    let indices_buf = e.upload_u32(indices.view_of())?
+    let weights_buf = e.upload_f32(flat_weights.view_of())?
+    let counts_buf = e.upload_u32(counts.view_of())?
+    mdf_ArmatureWeights {
+        indices: indices_buf
+        weights: weights_buf
+        counts: counts_buf
+        stride: stride
+        vertex_count: vertex_count
+        required_bones: required_bones
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Palette packing
+// ---------------------------------------------------------------------------
+
+// A DQ palette carries the canonical real quaternion in the unused fourth
+// row of each affine matrix. Compute this once per bone, identically on both
+// backends. The last two entries map points to/from the armature.
+priv fn mdf_pack(mut packed: Vec<Mat4>, bones: [Mat4], rest: [mdf_RestPair], pre: Mat4, post: Mat4) {
+    packed.clear()
+    let i = 0u64
+    while i < bones.len() {
+        let m = bones[i]
+        let base = Mat4.IDENTITY
+        let inverse = Mat4.IDENTITY
+        if i < rest.len() {
+            base = rest[i].base
+            inverse = rest[i].inverse
+        }
+        // Blender splits scale in the posed bone's basis, preserving the
+        // longitudinal axis.
+        let posed = m.mul(base)
+        let y = posed.y_axis.truncate().normalize_or_zero()
+        let z = posed.x_axis.truncate().cross(y).normalize_or_zero()
+        let x = y.cross(z)
+        let rigid = Mat4.from_cols(x.extend(0.0f32), y.extend(0.0f32), z.extend(0.0f32), Vec4.W).mul(inverse)
+        let q = mdf_quat_from_mat(rigid)
+        if q.w < 0.0f32 {
+            q = q.neg()
+        }
+        let b = Mat4.from_cols(
+            Vec4.new(m.x_axis.x, m.x_axis.y, m.x_axis.z, q.x),
+            Vec4.new(m.y_axis.x, m.y_axis.y, m.y_axis.z, q.y),
+            Vec4.new(m.z_axis.x, m.z_axis.y, m.z_axis.z, q.z),
+            Vec4.new(m.w_axis.x, m.w_axis.y, m.w_axis.z, q.w)
+        )
+        packed.push(b)
+        i = i + 1u64
+    }
+    packed.push(pre)
+    packed.push(post)
+}
+
+priv fn mdf_backend_is_gpu(b: mdf_Backend) -> bool {
+    match b {
+        .Cpu(_) => false
+        .Gpu(_) => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Armature preparation
+// ---------------------------------------------------------------------------
+
+pub fn Armature.prepare_deform(
+    arr: Armature,
+    mut e: Engine,
+    mesh: Mesh,
+    deltas: [Vec<Vec3>],
+) -> DeformProgram needs { graphics.gpu.Gpu } fails { Error } {
+    arr.prepare_deform_masked(mut e, mesh, deltas, .None)?
+}
+
+pub fn Armature.prepare_deform_masked(
+    arr: Armature,
+    mut e: Engine,
+    mesh: Mesh,
+    deltas: [Vec<Vec3>],
+    mask: Option<ArmatureMask>,
+) -> DeformProgram needs { graphics.gpu.Gpu } fails { Error } {
+    if e.is_recording() {
+        fail err("cannot nest prepared deformation graphs")
+    }
+    mesh.validate()?
+    let vertex_count = mesh.vertex_count()
+    let _ = check_size(vertex_count)?
+    let shape_count = deltas.len()
+    if shape_count > 0xffffffffu64 {
+        fail err("armature: too many shape keys")
+    }
+    if shape_count != 0u64 && vertex_count > 0xffffffffffffffffu64 / shape_count {
+        fail err("armature: shape key buffer size overflow")
+    }
+    let total = vertex_count * shape_count
+    if total > 0xffffffffu64 {
+        fail err("armature: shape key data exceeds GPU index range")
+    }
+    let _ = check_size(shape_count)?
+    let _ = check_size(total)?
+    mdf_validate_palette(arr.bones.view_of(), 0u64)?
+
+    let flat_deltas: Vec<Vec4> = Vec.with_capacity(total)
+    let key = 0u64
+    while key < deltas.len() {
+        let delta = deltas[key]
+        if delta.len() != vertex_count {
+            fail err("armature: shape key ${key} has ${delta.len()} deltas, expected ${vertex_count}")
+        }
+        let vertex = 0u64
+        while vertex < delta.len() {
+            let d = delta[vertex]
+            if !d.is_finite() {
+                fail err("armature: shape key ${key} delta at vertex ${vertex} is not finite")
+            }
+            flat_deltas.push(Vec4.new(d.x, d.y, d.z, 0.0f32))
+            vertex = vertex + 1u64
+        }
+        key = key + 1u64
+    }
+
+    let rmesh = mesh.resident(mut e)?
+    let weights = mdf_prepare_weights(arr, mut e, vertex_count)?
+    let mask_vec: Vec<f32> = Vec.new<f32>()
+    if mask is .Some(am) {
+        if am.weights.len() != vertex_count {
+            fail err("invalid armature mask")
+        }
+        let fi = 0u64
+        while fi < am.weights.len() {
+            if !std.f32.is_finite(am.weights[fi]) {
+                fail err("invalid armature mask")
+            }
+            fi = fi + 1u64
+        }
+        let mi = 0u64
+        while mi < vertex_count {
+            mask_vec.push(am.influence(mi))
+            mi = mi + 1u64
+        }
+    }
+    let required_bones = weights.required_bones
+    let bone_count = arr.bones.len()
+    mdf_validate_bones(arr.bones.view_of(), required_bones)?
+
+    let backend = if e.is_gpu() {
+        // Use the otherwise unused W of a synthetic final delta for the
+        // mask. Keep the fused kernel within eight storage buffers and
+        // retain the unmasked program's original allocation size.
+        let masked = !mask_vec.is_empty()
+        if masked {
+            if total > 0xffffffffffffffffu64 - vertex_count {
+                fail err("mask buffer overflow")
+            }
+            let _ = check_size(total + vertex_count)?
+        }
+        let wi = 0u64
+        while wi < mask_vec.len() {
+            flat_deltas.push(Vec4.new(0.0f32, 0.0f32, 0.0f32, mask_vec[wi]))
+            wi = wi + 1u64
+        }
+        let deltas_buf = e.upload_vec4(flat_deltas.view_of())?
+        let coeff_init: Vec<f32> = Vec.filled(shape_count, 0.0f32)
+        let coefficients = e.upload_f32(coeff_init.view_of())?
+        let extra_bones: u64 = if arr.dual_quaternion { 2u64 } else { 0u64 }
+        let bones_buf = e.alloc_zero(bone_count + extra_bones, 16u32)?
+        let use_dqs = if arr.dual_quaternion { 1u32 } else { 0u32 }
+        let masked_word = if masked { 1u32 } else { 0u32 }
+
+        e.begin_record()?
+        let rec_result: Result<Mesh, Error> = try {
+            let out_positions = e.alloc(vertex_count, 4u32)?
+            e.dispatch(
+                KernelId.ArmatureDeform,
+                vertex_count,
+                [
+                    BufBind.ro_f32(0u32, rmesh.positions.clone()),
+                    BufBind.ro_f32(1u32, deltas_buf.clone()),
+                    BufBind.ro_f32(2u32, coefficients.clone()),
+                    BufBind.ro_f32(3u32, bones_buf.clone()),
+                    BufBind.ro_f32(4u32, weights.weights.clone()),
+                    BufBind.ro_u32(0u32, weights.indices.clone()),
+                    BufBind.ro_u32(1u32, weights.counts.clone()),
+                    BufBind.rw_f32(0u32, out_positions.clone())
+                ],
+                [
+                    vertex_count.to_u32(),
+                    0u32,
+                    shape_count.to_u32(),
+                    weights.stride.to_u32(),
+                    use_dqs,
+                    masked_word,
+                    bone_count.to_u32(),
+                    0u32
+                ]
+            )?
+            let out_mesh = rmesh.with_positions(mut e, move out_positions)?
+            .Ok(out_mesh)
+        } catch {
+            Error { message } => .Err(err(message.clone())),
+        }
+        let out_mesh = match rec_result {
+            .Ok(m) => m
+            .Err(e2) => {
+                e.abort_record()
+                fail e2
+            }
+        }
+        let program = e.end_record()?
+        mdf_Backend.Gpu(mdf_GpuProgram {
+            bones: bones_buf
+            coefficients: coefficients
+            program: program
+            output: out_mesh
+        })
+    } else {
+        let basis = rmesh.positions.cpu_vec4()?
+        let indices = weights.indices.cpu_u32()?
+        let flat_weights = weights.weights.cpu_f32()?
+        let counts = weights.counts.cpu_u32()?
+        if !arr.dual_quaternion {
+            // Blender divides the blended offset by the summed weight.
+            let vi = 0u64
+            while vi < arr.weights.len() {
+                if counts[vi] != 0u32 {
+                    let influences = arr.weights[vi]
+                    let base = vi * weights.stride
+                    let slot = 0u64
+                    let ii = 0u64
+                    while ii < influences.len() {
+                        let w = influences[ii].1
+                        if w > 0.0f32 {
+                            flat_weights[base + slot] = w
+                            slot = slot + 1u64
+                        }
+                        ii = ii + 1u64
+                    }
+                }
+                vi = vi + 1u64
+            }
+        }
+        mdf_Backend.Cpu(mdf_CpuProgram {
+            mesh: rmesh
+            basis: basis
+            deltas: flat_deltas
+            indices: indices
+            weights: flat_weights
+            counts: counts
+            mask: mask_vec
+            stride: weights.stride
+        })
+    }
+
+    DeformProgram {
+        backend: backend
+        output: .None
+        packed: Vec.new<Mat4>()
+        rest: Vec.new<mdf_RestPair>()
+        vertex_count: vertex_count
+        bone_count: bone_count
+        required_bones: required_bones
+        shape_count: shape_count
+        dual_quaternion: arr.dual_quaternion
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DeformProgram methods
+// ---------------------------------------------------------------------------
+
+pub fn DeformProgram.bind_rest(mut p: DeformProgram, rest: [Mat4]) {
+    if p.dual_quaternion {
+        p.rest.clear()
+        let i = 0u64
+        while i < rest.len() {
+            let m = rest[i]
+            p.rest.push(mdf_RestPair { base: m, inverse: m.inverse() })
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn DeformProgram.output(p: DeformProgram) -> Mesh {
+    match p.backend {
+        .Gpu(gp) => gp.output.clone()
+        .Cpu(cp) => {
+            if p.output is .Some(m) {
+                m.clone()
+            } else {
+                cp.mesh.clone()
+            }
+        }
+    }
+}
+
+// Deform the resident mesh with the current bone palette and shape-key
+// coefficients. Repeated calls reuse every buffer and the recorded graph.
+pub fn DeformProgram.run(
+    mut p: DeformProgram,
+    mut e: Engine,
+    bones: [Mat4],
+    coefficients: [f32],
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    p.run_in_space(mut e, bones, coefficients, Mat4.IDENTITY, Mat4.IDENTITY)?
+}
+
+// As run, with the mesh-to-armature and armature-to-mesh transforms
+// dual-quaternion skinning needs.
+pub fn DeformProgram.run_in_space(
+    mut p: DeformProgram,
+    mut e: Engine,
+    bones: [Mat4],
+    coefficients: [f32],
+    pre: Mat4,
+    post: Mat4,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if e.is_recording() {
+        fail err("cannot submit deformation during graph recording")
+    }
+    if bones.len() != p.bone_count {
+        fail err("armature: deform program expects ${p.bone_count} bone matrices, got ${bones.len()}")
+    }
+    mdf_validate_palette(bones, p.required_bones)?
+    if !(pre.is_finite() && post.is_finite()) {
+        fail err("nonfinite armature space")
+    }
+    if p.dual_quaternion {
+        mdf_pack(mut p.packed, bones, p.rest.view_of(), pre, post)
+    } else if mdf_backend_is_gpu(p.backend) {
+        p.packed.clear()
+        let bi = 0u64
+        while bi < bones.len() {
+            p.packed.push(post.mul(bones[bi]).mul(pre))
+            bi = bi + 1u64
+        }
+    }
+    if coefficients.len() != p.shape_count {
+        fail err("armature: deform program expects ${p.shape_count} shape coefficients, got ${coefficients.len()}")
+    }
+    let ci = 0u64
+    while ci < coefficients.len() {
+        if !std.f32.is_finite(coefficients[ci]) {
+            fail err("armature: shape coefficient ${ci} is not finite")
+        }
+        ci = ci + 1u64
+    }
+
+    let is_cpu = !mdf_backend_is_gpu(p.backend)
+    let result: Mesh = match p.backend {
+        .Cpu(cp) => {
+            if e.is_gpu() {
+                fail err("armature: deform program was prepared for the CPU backend")
+            }
+            if p.dual_quaternion {
+                mdf_cpu_run(cp, mut e, p.packed.view_of(), coefficients, false, pre, post)?
+            } else {
+                mdf_cpu_run(cp, mut e, bones, coefficients, true, pre, post)?
+            }
+        }
+        .Gpu(gp) => {
+            if !e.is_gpu() {
+                fail err("armature: deform program was prepared for the GPU backend")
+            }
+            if p.vertex_count == 0u64 {
+                gp.output.clone()
+            } else {
+                e.update_mat4(gp.bones, p.packed.view_of())?
+                e.update_f32(gp.coefficients, coefficients)?
+                gp.program.run(mut e)?
+                gp.output.clone()
+            }
+        }
+    }
+    if is_cpu {
+        p.output = .Some(result.clone())
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// CPU backend run
+// ---------------------------------------------------------------------------
+
+// spaces maps to and from the armature for linear blending. A dual quaternion
+// palette carries both in its last two entries.
+priv fn mdf_cpu_run(
+    cp: mdf_CpuProgram,
+    mut e: Engine,
+    bones: [Mat4],
+    coefficients: [f32],
+    has_spaces: bool,
+    pre: Mat4,
+    post: Mat4,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let n = cp.basis.len()
+    let stride = cp.stride
+    if !(cp.mask.is_empty() || cp.mask.len() == n) {
+        fail err("armature: prepared mask length ${cp.mask.len()} does not match vertex count ${n}")
+    }
+    let out_positions: Vec<Vec4> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let pos = cp.basis[i].truncate()
+        let key = 0u64
+        while key < coefficients.len() {
+            let coefficient = coefficients[key]
+            pos = pos.add(cp.deltas[key * n + i].truncate().scale(coefficient))
+            key = key + 1u64
+        }
+        let rest_p = pos
+        let count_u64 = cp.counts[i].to_u64()
+        let cnt = if count_u64 < stride { count_u64 } else { stride }
+        let armature_weight = if cp.mask.is_empty() { 1.0f32 } else { cp.mask[i] }
+        let base = i * stride
+        if has_spaces {
+            // BKE armature_deform: every vertex makes the round trip through
+            // armature space, where the weighted offsets of its bones are
+            // summed and divided by the summed weight.
+            if armature_weight != 0.0f32 {
+                let co = mdf_transform_point(pre, pos)
+                let delta = Vec3.ZERO
+                let contrib = 0.0f32
+                let offset = base
+                while offset < base + cnt {
+                    let weight = cp.weights[offset]
+                    let bone = bones[cp.indices[offset].to_u64()]
+                    delta = delta.add(mdf_transform_point(bone, co).sub(co).scale(weight))
+                    contrib = contrib + weight
+                    offset = offset + 1u64
+                }
+                let co2 = if contrib > 1e-4f32 {
+                    co.add(delta.scale(armature_weight / contrib))
+                } else {
+                    co
+                }
+                pos = mdf_transform_point(post, co2)
+            }
+        } else if cnt > 0u64 && armature_weight != 0.0f32 {
+            let lbs_p = Vec3.ZERO
+            let dq_real = Vec4.ZERO
+            let dq_dual = Vec4.ZERO
+            pos = bones[bones.len() - 2u64].transform_point3(pos)
+
+            let k = 0u64
+            while k < cnt {
+                let offset = base + k
+                let bi = cp.indices[offset].to_u64()
+                let weight = cp.weights[offset]
+                let bone = bones[bi]
+                let transformed = bone.mul_vec4(Vec4.new(pos.x, pos.y, pos.z, 1.0f32))
+                lbs_p = lbs_p.add(transformed.truncate().scale(weight))
+
+                let q = mdf_row3(bone)
+                // At this pivot, scale/shear is exactly a translation from
+                // the rigidly rotated point to the affine point.
+                let t = transformed.truncate().sub(mdf_qrot(q, pos))
+                let d = mdf_qmul(t.scale(0.5f32).extend(0.0f32), q)
+                let signed = if dq_real.dot(q) < 0.0f32 { -weight } else { weight }
+                dq_real = dq_real.add(q.scale(signed))
+                dq_dual = dq_dual.add(d.scale(signed))
+                k = k + 1u64
+            }
+
+            let real_len2 = dq_real.length_squared()
+            if real_len2 > 1e-12f32 {
+                let inv_len = 1.0f32 / std.f32.sqrt(real_len2)
+                let real_part = dq_real.scale(inv_len)
+                let dual_orth = dq_dual.sub(dq_real.scale(dq_real.dot(dq_dual) / real_len2))
+                let dual_part = dual_orth.scale(inv_len)
+                let trans_q = mdf_qmul(dual_part, mdf_qconj(real_part))
+                pos = mdf_qrot(real_part, pos).add(trans_q.truncate().scale(2.0f32))
+            } else {
+                pos = lbs_p
+            }
+            pos = bones[bones.len() - 1u64].transform_point3(pos)
+            if armature_weight != 1.0f32 {
+                pos = rest_p.add(pos.sub(rest_p).scale(armature_weight))
+            }
+        }
+        out_positions.push(Vec4.new(pos.x, pos.y, pos.z, 1.0f32))
+        i = i + 1u64
+    }
+
+    let positions = e.upload_vec4(out_positions.view_of())?
+    cp.mesh.with_positions(mut e, move positions)?
+}

@@ -1,0 +1,1752 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.geom.capture
+
+/// The evaluated triangles of one object.
+pub struct Surface {
+    /// The object's name.
+    pub name: str
+    /// The object's evaluated world matrix.
+    pub matrix_world: ba_commands.math.Mat4
+    /// Vertex positions in world space.
+    pub positions: Vec<ba_commands.math.Vec3>
+    /// The same vertices in object space, as the evaluated mesh stores them.
+    pub local_positions: Vec<ba_commands.math.Vec3>
+    /// Vertex indices of each triangle.
+    pub triangles: Vec<[u32; 3]>
+    /// Object-space shading normals: one per triangle corner or one per vertex.
+    pub normals: Vec<ba_commands.math.Vec3>
+    /// Whether `normals` is indexed by corner rather than by vertex.
+    pub corner_normals: bool
+    /// Active UV map coordinates, one per triangle corner.
+    pub uvs: Vec<[f64; 2]>
+    /// Material slot index of each triangle.
+    pub tri_material: Vec<u32>
+}
+
+/// What the scene knows about one object.
+pub struct ObjectInfo {
+    /// The object's name.
+    pub name: str
+    /// Blender's object type.
+    pub kind: str
+    /// The name of the object's data-block, if it has one.
+    pub data: Option<str>
+    /// The parent object's name.
+    pub parent: Option<str>
+    /// The evaluated world matrix.
+    pub matrix_world: ba_commands.math.Mat4
+    /// The authored local location.
+    pub location: ba_commands.math.Vec3
+    /// The authored local Euler rotation, in radians.
+    pub rotation_euler: ba_commands.math.Vec3
+    /// The authored local scale.
+    pub scale: ba_commands.math.Vec3
+    /// The object-space bounding box of the evaluated mesh or placed prototypes.
+    pub bounds_local: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)>
+    /// The world-space bounding box when it differs from transformed local bounds.
+    pub world_bounds: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)>
+    /// Hidden in viewports.
+    pub hide_viewport: bool
+    /// Hidden in renders.
+    pub hide_render: bool
+    /// Takes part in a render.
+    pub renders: bool
+    /// Whether the active scene holds the object.
+    pub in_scene: bool
+    /// The collections that link the object directly.
+    pub collections: Vec<str>
+    /// The material of each slot; `None` for an empty slot.
+    pub materials: Vec<Option<str>>
+}
+
+/// Which side of the frame the sensor size applies to.
+@derive(Copy, Eq)
+pub enum SensorFit {
+    /// The wider side of the frame.
+    Auto
+    /// The frame's width.
+    Horizontal
+    /// The frame's height.
+    Vertical
+}
+
+// Region: math helpers
+priv const AUTHORED_HIDDEN_FLAGS: u32 = ba_commands.dom.AUTHORED_HIDDEN_VIEWPORT | ba_commands.dom.AUTHORED_HIDDEN_RENDER
+
+priv fn vec3_f32(a: [f32; 3]) -> ba_commands.math.Vec3 {
+    return ba_commands.math.Vec3.from_f32(a)
+}
+
+priv fn mat4_from_f32_16(a: [f32; 16], fallback: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    let m = ba_commands.math.Mat4.from_rows_f32(a)
+    if ba_commands.math.Mat4.is_finite(m) {
+        return m
+    }
+    return fallback
+}
+
+priv fn mat4_from_affine_f32(a: [f32; 12]) -> ba_commands.math.Mat4 {
+    let m = ba_commands.math.Mat4.from_affine(a)
+    if ba_commands.math.Mat4.is_finite(m) {
+        return m
+    }
+    return ba_commands.math.Mat4.identity()
+}
+
+priv fn zero_scale_matrix() -> ba_commands.math.Mat4 {
+    return ba_commands.math.Mat4.from_scale(ba_commands.math.Vec3.zero())
+}
+
+priv fn unit_axes(m: ba_commands.math.Mat4) -> bool {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    if r[0] != 1.0 { return false }
+    if r[1] != 0.0 { return false }
+    if r[2] != 0.0 { return false }
+    if r[4] != 0.0 { return false }
+    if r[5] != 1.0 { return false }
+    if r[6] != 0.0 { return false }
+    if r[8] != 0.0 { return false }
+    if r[9] != 0.0 { return false }
+    if r[10] != 1.0 { return false }
+    return true
+}
+
+priv fn determinant(m: ba_commands.math.Mat4) -> f64 {
+    let m3 = ba_commands.math.Mat4.upper3(m)
+    return ba_commands.math.Mat3.det(m3)
+}
+
+priv fn with_translation(m: ba_commands.math.Mat4, t: ba_commands.math.Vec3) -> ba_commands.math.Mat4 {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    let ta = ba_commands.math.Vec3.to_arr(t)
+    return ba_commands.math.Mat4.from_rows(
+        ba_commands.math.Vec4.new(r[0], r[1], r[2], ta[0]),
+        ba_commands.math.Vec4.new(r[4], r[5], r[6], ta[1]),
+        ba_commands.math.Vec4.new(r[8], r[9], r[10], ta[2]),
+        ba_commands.math.Vec4.new(r[12], r[13], r[14], r[15]),
+    )
+}
+
+priv fn normalized_axes(m: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    let (t, q, _s) = ba_commands.math.Mat4.decompose(m)
+    let ta = ba_commands.math.Vec3.to_arr(t)
+    let r3 = ba_commands.math.Quat.to_mat3(q)
+    let rr = ba_commands.math.Mat3.to_rows(r3)
+    return ba_commands.math.Mat4.from_rows(
+        ba_commands.math.Vec4.new(rr[0], rr[1], rr[2], ta[0]),
+        ba_commands.math.Vec4.new(rr[3], rr[4], rr[5], ta[1]),
+        ba_commands.math.Vec4.new(rr[6], rr[7], rr[8], ta[2]),
+        ba_commands.math.Vec4.new(0.0, 0.0, 0.0, 1.0),
+    )
+}
+
+priv fn entity_matrix(
+    transform_a: [f32; 12],
+    visibility: u32,
+    flags: u32,
+    authored: Option<ba_commands.math.Mat4>,
+    authored_fixed: bool,
+) -> ba_commands.math.Mat4 {
+    let matrix = mat4_from_affine_f32(transform_a)
+    if visibility != 0u32 {
+        return matrix
+    }
+    if (flags & AUTHORED_HIDDEN_FLAGS) != 0u32 {
+        return matrix
+    }
+    if !unit_axes(matrix) {
+        return matrix
+    }
+    let trans = ba_commands.math.Mat4.translation(matrix)
+    match authored {
+        .Some(am) => {
+            if determinant(am) == 0.0 {
+                return with_translation(am, trans)
+            }
+            if authored_fixed {
+                return matrix
+            }
+        }
+        .None => {}
+    }
+    return with_translation(zero_scale_matrix(), trans)
+}
+
+priv fn box_corners(min: ba_commands.math.Vec3, max: ba_commands.math.Vec3) -> [ba_commands.math.Vec3; 8] {
+    let a = ba_commands.math.Vec3.to_arr(min)
+    let b = ba_commands.math.Vec3.to_arr(max)
+    return [
+        ba_commands.math.Vec3.new(a[0], a[1], a[2]),
+        ba_commands.math.Vec3.new(b[0], a[1], a[2]),
+        ba_commands.math.Vec3.new(a[0], b[1], a[2]),
+        ba_commands.math.Vec3.new(b[0], b[1], a[2]),
+        ba_commands.math.Vec3.new(a[0], a[1], b[2]),
+        ba_commands.math.Vec3.new(b[0], a[1], b[2]),
+        ba_commands.math.Vec3.new(a[0], b[1], b[2]),
+        ba_commands.math.Vec3.new(b[0], b[1], b[2]),
+    ]
+}
+
+priv fn aabb_of_points(pts: [ba_commands.math.Vec3]) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    let n = pts.len()
+    if n == 0u64 {
+        return .None
+    }
+    let min = pts[0]
+    let max = pts[0]
+    let i = 1u64
+    while i < n {
+        min = ba_commands.math.Vec3.min(min, pts[i])
+        max = ba_commands.math.Vec3.max(max, pts[i])
+        i = i + 1u64
+    }
+    return .Some((min, max))
+}
+
+priv fn transform_bounds(
+    m: ba_commands.math.Mat4,
+    b: (ba_commands.math.Vec3, ba_commands.math.Vec3),
+) -> (ba_commands.math.Vec3, ba_commands.math.Vec3) {
+    let corners = box_corners(b.0, b.1)
+    let pts = Vec.new<ba_commands.math.Vec3>()
+    let i = 0u64
+    while i < 8u64 {
+        pts.push(ba_commands.math.Mat4.transform_point(m, corners[i]))
+        i = i + 1u64
+    }
+    let pv = pts.view_of()
+    match aabb_of_points(pv) {
+        .Some(out) => return out
+        .None => return b
+    }
+    return b
+}
+
+priv fn i32_nonneg_to_u64(v: i32) -> Option<u64> {
+    if v < 0 {
+        return .None
+    }
+    return .Some(v.to_u64())
+}
+
+// Region: document lookup
+priv fn find_object(doc: ba_commands.dom.MemDoc, name: str) -> Option<ba_commands.dom.ObjectData> {
+    let i = 0u64
+    while i < doc.objects.len() {
+        if doc.objects[i].name == name {
+            return .Some(doc.objects[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn find_mesh_by_id(doc: ba_commands.dom.MemDoc, id: u64) -> Option<ba_commands.dom.MeshData> {
+    let i = 0u64
+    while i < doc.meshes.len() {
+        if doc.meshes[i].id == id {
+            return .Some(doc.meshes[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn find_mesh_by_name(doc: ba_commands.dom.MemDoc, name: str) -> Option<ba_commands.dom.MeshData> {
+    let i = 0u64
+    while i < doc.meshes.len() {
+        if doc.meshes[i].name == name {
+            return .Some(doc.meshes[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn find_pointcloud(doc: ba_commands.dom.MemDoc, id: u64) -> Option<ba_commands.dom.PointCloudData> {
+    let i = 0u64
+    while i < doc.pointclouds.len() {
+        if doc.pointclouds[i].id == id {
+            return .Some(doc.pointclouds[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn find_camera(doc: ba_commands.dom.MemDoc, id: u64) -> Option<ba_commands.dom.CameraData> {
+    let i = 0u64
+    while i < doc.cameras.len() {
+        if doc.cameras[i].id == id {
+            return .Some(doc.cameras[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn find_collection(doc: ba_commands.dom.MemDoc, name: str) -> Option<ba_commands.dom.CollectionData> {
+    let i = 0u64
+    while i < doc.collections.len() {
+        if doc.collections[i].name == name {
+            return .Some(doc.collections[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn active_scene(doc: ba_commands.dom.MemDoc) -> Option<ba_commands.dom.SceneData> {
+    if doc.scenes.len() == 0u64 {
+        return .None
+    }
+    let i = 0u64
+    while i < doc.scenes.len() {
+        if doc.scenes[i].name == doc.active_scene_name {
+            return .Some(doc.scenes[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .Some(doc.scenes[0].clone())
+}
+
+priv fn contains_str_vec(xs: Vec<str>, needle: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn collection_direct_contains(col: ba_commands.dom.CollectionData, obj_name: str) -> bool {
+    let i = 0u64
+    while i < col.objects.len() {
+        if col.objects[i] == obj_name {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn collection_contains_deep(doc: ba_commands.dom.MemDoc, start_name: str, obj_name: str) -> bool {
+    let stack = Vec.new<str>()
+    stack.push(start_name.clone())
+    let visited = Vec.new<str>()
+    let cursor = 0u64
+    while cursor < stack.len() {
+        let cname = stack[cursor].clone()
+        cursor = cursor + 1u64
+        if !contains_str_vec(visited, cname) {
+            visited.push(cname.clone())
+            match find_collection(doc, cname) {
+                .Some(col) => {
+                    if collection_direct_contains(col, obj_name) {
+                        return true
+                    }
+                    let j = 0u64
+                    while j < col.children.len() {
+                        stack.push(col.children[j].clone())
+                        j = j + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    return false
+}
+
+priv fn scene_master_name(scene_opt: Option<ba_commands.dom.SceneData>) -> str {
+    match scene_opt {
+        .Some(sc) => return sc.master_collection.clone()
+        .None => return ""
+    }
+    return ""
+}
+
+priv fn object_in_scene(doc: ba_commands.dom.MemDoc, scene_opt: Option<ba_commands.dom.SceneData>, obj_name: str) -> bool {
+    let master = scene_master_name(scene_opt)
+    if master == "" {
+        return true
+    }
+    return collection_contains_deep(doc, master, obj_name)
+}
+
+priv fn collections_for_object(
+    doc: ba_commands.dom.MemDoc,
+    scene_opt: Option<ba_commands.dom.SceneData>,
+    obj_name: str,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let master = scene_master_name(scene_opt)
+    if master != "" {
+        match find_collection(doc, master) {
+            .Some(col) => {
+                if collection_direct_contains(col, obj_name) {
+                    out.push("Scene Collection")
+                }
+            }
+            .None => {}
+        }
+    }
+    let i = 0u64
+    while i < doc.collections.len() {
+        if doc.collections[i].name != master {
+            if collection_direct_contains(doc.collections[i], obj_name) {
+                out.push(doc.collections[i].name.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn renders_object(
+    doc: ba_commands.dom.MemDoc,
+    scene_opt: Option<ba_commands.dom.SceneData>,
+    o: ba_commands.dom.ObjectData,
+    in_scene: bool,
+) -> bool {
+    if !in_scene || o.hide_render {
+        return false
+    }
+    let master = scene_master_name(scene_opt)
+    if master == "" || doc.collections.len() == 0u64 {
+        return true
+    }
+    let linked = false
+    let linked_render = false
+    let i = 0u64
+    while i < doc.collections.len() {
+        if collection_direct_contains(doc.collections[i], o.name) {
+            linked = true
+            if doc.collections[i].name == master {
+                if !doc.collections[i].exclude {
+                    linked_render = true
+                }
+            } else {
+                if !doc.collections[i].exclude && !doc.collections[i].hide_render {
+                    linked_render = true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if !linked {
+        return false
+    }
+    return linked_render
+}
+
+// Region: object matrices
+priv fn rotation_of_object(o: ba_commands.dom.ObjectData) -> ba_commands.math.Quat {
+    if o.rotation_mode == "QUATERNION" {
+        return ba_commands.math.Quat.from_wxyz_f32(o.rotation_quaternion)
+    }
+    if o.rotation_mode == "AXIS_ANGLE" {
+        let aa = o.rotation_axis_angle
+        let axis = ba_commands.math.Vec3.new(aa[1].to_f64(), aa[2].to_f64(), aa[3].to_f64())
+        if ba_commands.math.Vec3.len_sq(axis) > 1e-20 {
+            let n = ba_commands.math.Vec3.norm_or(axis, ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+            return ba_commands.math.Quat.from_axis_angle(n, aa[0].to_f64())
+        }
+        return ba_commands.math.Quat.identity()
+    }
+    let e = ba_commands.math.Vec3.from_f32(o.rotation_euler)
+    let order = if o.rotation_mode == "" { "XYZ" } else { o.rotation_mode }
+    return ba_commands.math.Quat.from_euler(e, order)
+}
+
+priv fn object_local_matrix(o: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    match o.matrix_world_override {
+        .Some(a) => return mat4_from_f32_16(a, ba_commands.math.Mat4.identity())
+        .None => {}
+    }
+    let loc = ba_commands.math.Vec3.from_f32(o.location)
+    let scl = ba_commands.math.Vec3.from_f32(o.scale)
+    let rot = rotation_of_object(o)
+    return ba_commands.math.Mat4.from_trs(loc, rot, scl)
+}
+
+priv fn object_fixed(o: ba_commands.dom.ObjectData) -> bool {
+    let fixed = true
+    match o.parent {
+        .Some(_) => { fixed = false }
+        .None => {}
+    }
+    if o.constraints.len() > 0u64 {
+        fixed = false
+    }
+    match o.action {
+        .Some(_) => { fixed = false }
+        .None => {}
+    }
+    return fixed
+}
+
+priv fn authored_world(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let mats = Vec.new<ba_commands.math.Mat4>()
+    let invs = Vec.new<ba_commands.math.Mat4>()
+    mats.push(object_local_matrix(obj))
+    invs.push(mat4_from_f32_16(obj.matrix_parent_inverse, ba_commands.math.Mat4.identity()))
+    let parent_name: Option<str> = obj.parent.clone()
+    let seen = Vec.new<str>()
+    seen.push(obj.name.clone())
+    while parent_name is .Some(pn) {
+        let name_now = pn.clone()
+        if contains_str_vec(seen, name_now) {
+            break
+        }
+        seen.push(name_now.clone())
+        match find_object(doc, name_now) {
+            .Some(p) => {
+                mats.push(object_local_matrix(p))
+                invs.push(mat4_from_f32_16(p.matrix_parent_inverse, ba_commands.math.Mat4.identity()))
+                parent_name = p.parent.clone()
+            }
+            .None => {
+                parent_name = .None
+            }
+        }
+    }
+    let last = mats.len() - 1u64
+    let m = mats[last]
+    while last > 0u64 {
+        let child = last - 1u64
+        m = ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(m, invs[child]), mats[child])
+        last = child
+    }
+    return m
+}
+
+priv fn evaluated_world_matrix(e: ba_commands.dom.NativeEngine, o: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let auth = authored_world(e.doc, o)
+    let fixed = object_fixed(o)
+    let mw = auth
+    let snap_opt = e.cached_snap.clone()
+    match snap_opt {
+        .Some(snap) => {
+            let i = 0u64
+            while i < snap.entities.len() {
+                if snap.entities[i].name == o.name {
+                    mw = entity_matrix(
+                        snap.entities[i].transform,
+                        snap.entities[i].visibility,
+                        snap.entities[i].flags,
+                        .Some(auth),
+                        fixed,
+                    )
+                    break
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    return mw
+}
+
+priv fn evaluated_mesh_world(e: ba_commands.dom.NativeEngine, mesh: ba_commands.dom.EvaluatedMesh) -> ba_commands.math.Mat4 {
+    let auth_opt: Option<ba_commands.math.Mat4> = .None
+    let fixed = false
+    match find_object(e.doc, mesh.name) {
+        .Some(o) => {
+            auth_opt = .Some(authored_world(e.doc, o))
+            fixed = object_fixed(o)
+        }
+        .None => {}
+    }
+    return entity_matrix(mesh.transform, mesh.visibility, mesh.flags, auth_opt, fixed)
+}
+
+// Region: mesh triangulation
+priv struct MeshTriData {
+    priv local: Vec<ba_commands.math.Vec3>
+    priv triangles: Vec<[u32; 3]>
+    priv normals: Vec<ba_commands.math.Vec3>
+    priv corner_normals: bool
+    priv uvs: Vec<[f64; 2]>
+    priv tri_material: Vec<u32>
+}
+
+priv fn first_uv_index(mesh: ba_commands.dom.MeshData) -> Option<u64> {
+    let first: Option<u64> = .None
+    let i = 0u64
+    while i < mesh.uv_layers.len() {
+        if mesh.uv_layers[i].active {
+            return .Some(i)
+        }
+        if first is .None {
+            first = .Some(i)
+        }
+        i = i + 1u64
+    }
+    return first
+}
+
+priv fn mesh_tri_data(mesh: ba_commands.dom.MeshData) -> MeshTriData {
+    let local = Vec.new<ba_commands.math.Vec3>()
+    let pi = 0u64
+    while pi < mesh.geom.positions.len() {
+        local.push(ba_commands.math.Vec3.from_f32(mesh.geom.positions[pi]))
+        pi = pi + 1u64
+    }
+    let offsets_len = mesh.geom.face_offsets.len()
+    let corners_len = mesh.geom.corner_verts.len()
+    let face_count = 0u64
+    if offsets_len >= 2u64 {
+        face_count = offsets_len - 1u64
+    } else if offsets_len == 1u64 && corners_len > 0u64 {
+        face_count = 1u64
+    }
+    let uv_idx_opt = first_uv_index(mesh)
+    let uv_ok = false
+    let uv_idx = 0u64
+    match uv_idx_opt {
+        .Some(idx) => {
+            if mesh.uv_layers[idx].uvs.len() >= corners_len {
+                uv_ok = true
+                uv_idx = idx
+            }
+        }
+        .None => {}
+    }
+    let corner_norm_ok = corners_len > 0u64 && mesh.geom.corner_normals.len() >= corners_len
+    let triangles = Vec.new<[u32; 3]>()
+    let tri_material = Vec.new<u32>()
+    let uvs = Vec.new<[f64; 2]>()
+    let corner_normals = Vec.new<ba_commands.math.Vec3>()
+    let f = 0u64
+    while f < face_count {
+        let start_opt = i32_nonneg_to_u64(mesh.geom.face_offsets[f])
+        let end_opt: Option<u64> = if f + 1u64 < offsets_len {
+            i32_nonneg_to_u64(mesh.geom.face_offsets[f + 1u64])
+        } else {
+            .Some(corners_len)
+        }
+        match start_opt {
+            .Some(start) => {
+                match end_opt {
+                    .Some(end) => {
+                        if start < end && end <= corners_len && end >= start + 3u64 {
+                            let v0i = mesh.geom.corner_verts[start]
+                            if v0i >= 0 {
+                                let v0 = v0i.to_u32()
+                                let mat_i: u32 = 0u32
+                                if f < mesh.geom.material_indices.len() {
+                                    let mi = mesh.geom.material_indices[f]
+                                    if mi >= 0 {
+                                        mat_i = mi.to_u32()
+                                    }
+                                }
+                                let k = start + 1u64
+                                while k + 1u64 < end {
+                                    let v1i = mesh.geom.corner_verts[k]
+                                    let v2i = mesh.geom.corner_verts[k + 1u64]
+                                    if v1i >= 0 && v2i >= 0 {
+                                        triangles.push([v0, v1i.to_u32(), v2i.to_u32()])
+                                        tri_material.push(mat_i)
+                                        if uv_ok {
+                                            let u0 = mesh.uv_layers[uv_idx].uvs[start]
+                                            let u1 = mesh.uv_layers[uv_idx].uvs[k]
+                                            let u2 = mesh.uv_layers[uv_idx].uvs[k + 1u64]
+                                            uvs.push([u0[0].to_f64(), u0[1].to_f64()])
+                                            uvs.push([u1[0].to_f64(), u1[1].to_f64()])
+                                            uvs.push([u2[0].to_f64(), u2[1].to_f64()])
+                                        }
+                                        if corner_norm_ok {
+                                            let n0 = mesh.geom.corner_normals[start]
+                                            let n1 = mesh.geom.corner_normals[k]
+                                            let n2 = mesh.geom.corner_normals[k + 1u64]
+                                            corner_normals.push(ba_commands.math.Vec3.from_f32(n0))
+                                            corner_normals.push(ba_commands.math.Vec3.from_f32(n1))
+                                            corner_normals.push(ba_commands.math.Vec3.from_f32(n2))
+                                        }
+                                    }
+                                    k = k + 1u64
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        f = f + 1u64
+    }
+    let normals = Vec.new<ba_commands.math.Vec3>()
+    let corner_flag = false
+    let corner_need = std.u64.saturating_mul(triangles.len(), 3u64)
+    if corner_norm_ok && triangles.len() > 0u64 && corner_normals.len() == corner_need {
+        normals = corner_normals
+        corner_flag = true
+    } else {
+        let pn = 0u64
+        while pn < mesh.geom.point_normals.len() {
+            normals.push(ba_commands.math.Vec3.from_f32(mesh.geom.point_normals[pn]))
+            pn = pn + 1u64
+        }
+    }
+    return MeshTriData {
+        local: local,
+        triangles: triangles,
+        normals: normals,
+        corner_normals: corner_flag,
+        uvs: uvs,
+        tri_material: tri_material,
+    }
+}
+
+priv fn tri_data_from_evaluated(mesh: ba_commands.dom.EvaluatedMesh) -> MeshTriData {
+    let local = Vec.new<ba_commands.math.Vec3>()
+    let i = 0u64
+    while i < mesh.positions.len() {
+        local.push(ba_commands.math.Vec3.from_f32(mesh.positions[i]))
+        i = i + 1u64
+    }
+    let normals = Vec.new<ba_commands.math.Vec3>()
+    i = 0u64
+    while i < mesh.normals.len() {
+        normals.push(ba_commands.math.Vec3.from_f32(mesh.normals[i]))
+        i = i + 1u64
+    }
+    let uvs = Vec.new<[f64; 2]>()
+    i = 0u64
+    while i < mesh.uvs.len() {
+        let uv = mesh.uvs[i]
+        uvs.push([uv[0].to_f64(), uv[1].to_f64()])
+        i = i + 1u64
+    }
+    let corner_need = std.u64.saturating_mul(mesh.triangles.len(), 3u64)
+    let corner_flag = corner_need > 0u64 && normals.len() == corner_need
+    return MeshTriData {
+        local: local,
+        triangles: mesh.triangles.clone(),
+        normals: normals,
+        corner_normals: corner_flag,
+        uvs: uvs,
+        tri_material: mesh.material_indices.clone(),
+    }
+}
+
+priv fn mesh_base_bounds(mesh: ba_commands.dom.MeshData) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    let pts = Vec.new<ba_commands.math.Vec3>()
+    let i = 0u64
+    while i < mesh.geom.positions.len() {
+        pts.push(ba_commands.math.Vec3.from_f32(mesh.geom.positions[i]))
+        i = i + 1u64
+    }
+    let pv = pts.view_of()
+    return aabb_of_points(pv)
+}
+
+// Region: surface construction
+priv fn surface_from_tri_data(name: str, mw: ba_commands.math.Mat4, data: MeshTriData) -> Surface {
+    let world = Vec.new<ba_commands.math.Vec3>()
+    let i = 0u64
+    while i < data.local.len() {
+        world.push(ba_commands.math.Mat4.transform_point(mw, data.local[i]))
+        i = i + 1u64
+    }
+    return Surface {
+        name: name.clone(),
+        matrix_world: mw,
+        positions: world,
+        local_positions: data.local.clone(),
+        triangles: data.triangles.clone(),
+        normals: data.normals.clone(),
+        corner_normals: data.corner_normals,
+        uvs: data.uvs.clone(),
+        tri_material: data.tri_material.clone(),
+    }
+}
+
+priv fn surface_from_evaluated(e: ba_commands.dom.NativeEngine, mesh: ba_commands.dom.EvaluatedMesh) -> Surface {
+    let mw = evaluated_mesh_world(e, mesh)
+    let data = tri_data_from_evaluated(mesh)
+    return surface_from_tri_data(mesh.name, mw, data)
+}
+
+priv fn surface_from_mesh_data(
+    e: ba_commands.dom.NativeEngine,
+    o: ba_commands.dom.ObjectData,
+    mesh: ba_commands.dom.MeshData,
+) -> Surface {
+    let data = mesh_tri_data(mesh)
+    let mw = evaluated_world_matrix(e, o)
+    return surface_from_tri_data(o.name, mw, data)
+}
+
+// Region: instance cloud expansion
+priv fn proto_mesh_from_pointcloud(
+    doc: ba_commands.dom.MemDoc,
+    pc: ba_commands.dom.PointCloudData,
+) -> Option<ba_commands.dom.MeshData> {
+    match pc.instance_proto_mesh.clone() {
+        .Some(name) => {
+            if name != "" {
+                return find_mesh_by_name(doc, name)
+            }
+        }
+        .None => {}
+    }
+    match pc.instance_proto_object.clone() {
+        .Some(obj_name) => {
+            if obj_name != "" {
+                match find_object(doc, obj_name) {
+                    .Some(o) => return find_mesh_by_id(doc, o.data_id)
+                    .None => return .None
+                }
+            }
+        }
+        .None => {}
+    }
+    return .None
+}
+
+priv fn expand_instance_cloud(
+    e: ba_commands.dom.NativeEngine,
+    carrier_world: ba_commands.math.Mat4,
+    carrier_name: str,
+    mut out: Vec<Surface>,
+) {
+    match find_object(e.doc, carrier_name) {
+        .Some(o) => {
+            if o.obj_type == "POINTCLOUD" {
+                match find_pointcloud(e.doc, o.data_id) {
+                    .Some(pc) => {
+                        match proto_mesh_from_pointcloud(e.doc, pc) {
+                            .Some(mesh) => {
+                                let proto_data = mesh_tri_data(mesh)
+                                let i = 0u64
+                                while i < pc.instance_transforms.len() {
+                                    let inst = mat4_from_affine_f32(pc.instance_transforms[i])
+                                    let world = ba_commands.math.Mat4.mul(carrier_world, inst)
+                                    out.push(surface_from_tri_data(carrier_name, world, proto_data))
+                                    i = i + 1u64
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+// Region: surface reading
+pub fn Surface.is_empty(s: Surface) -> bool {
+    return s.triangles.len() == 0u64
+}
+
+pub fn Surface.tri(s: Surface, i: u64) -> [ba_commands.math.Vec3; 3] {
+    let t = s.triangles[i]
+    let pos = s.positions.view_of()
+    return [
+        pos[t[0].to_u64()],
+        pos[t[1].to_u64()],
+        pos[t[2].to_u64()],
+    ]
+}
+
+pub fn Surface.mirrored(s: Surface) -> bool {
+    return determinant(s.matrix_world) < 0.0
+}
+
+pub fn Surface.tri_normal(s: Surface, i: u64) -> ba_commands.math.Vec3 {
+    let tri = Surface.tri(s, i)
+    let a = tri[0]
+    let b = tri[1]
+    let c = tri[2]
+    let n = ba_commands.math.Vec3.norm_or(
+        ba_commands.math.Vec3.cross(
+            ba_commands.math.Vec3.sub(b, a),
+            ba_commands.math.Vec3.sub(c, a),
+        ),
+        ba_commands.math.Vec3.zero(),
+    )
+    if Surface.mirrored(s) {
+        return ba_commands.math.Vec3.scale(n, -1.0)
+    }
+    return n
+}
+
+pub fn Surface.aabb(s: Surface) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    let pv = s.positions.view_of()
+    return aabb_of_points(pv)
+}
+
+pub fn Surface.area(s: Surface) -> f64 {
+    let total = 0.0f64
+    let i = 0u64
+    let n = s.triangles.len()
+    while i < n {
+        let tri = Surface.tri(s, i)
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let cr = ba_commands.math.Vec3.cross(
+            ba_commands.math.Vec3.sub(b, a),
+            ba_commands.math.Vec3.sub(c, a),
+        )
+        total = total + 0.5 * ba_commands.math.Vec3.len(cr)
+        i = i + 1u64
+    }
+    return total
+}
+
+pub fn Surface.volume(s: Surface) -> f64 {
+    let signed = 0.0f64
+    let i = 0u64
+    let n = s.triangles.len()
+    while i < n {
+        let tri = Surface.tri(s, i)
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        signed = signed + ba_commands.math.Vec3.dot(a, ba_commands.math.Vec3.cross(b, c)) / 6.0
+        i = i + 1u64
+    }
+    if Surface.mirrored(s) {
+        return -signed
+    }
+    return signed
+}
+
+pub fn Surface.bvh(s: Surface) -> ba_commands.math.Bvh {
+    let pos = s.positions.view_of()
+    let tris = s.triangles.view_of()
+    return ba_commands.math.Bvh.build(pos, tris)
+}
+
+pub fn world_bounds(s: Surface) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    return Surface.aabb(s)
+}
+
+priv fn object_missing(name: str) -> ba_protocol.CommandError {
+    return ba_commands.jv.err_not_found_hint(
+        "Object '${name}' not found",
+        "Run scene.inspect to list object names.",
+    )
+}
+
+pub fn capture_surface(e: ba_commands.dom.NativeEngine, name: str) -> Result<Surface, ba_protocol.CommandError> {
+    match find_object(e.doc, name) {
+        .None => return .Err(object_missing(name))
+        .Some(_) => {}
+    }
+    let snap_opt = e.cached_snap.clone()
+    match snap_opt {
+        .Some(snap) => {
+            let i = 0u64
+            while i < snap.meshes.len() {
+                if snap.meshes[i].name == name {
+                    return .Ok(surface_from_evaluated(e, snap.meshes[i]))
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    match find_object(e.doc, name) {
+        .Some(o) => {
+            if o.obj_type != "MESH" {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "Object '${name}' has no mesh geometry",
+                    "Use an object with evaluated mesh geometry in the active scene.",
+                ))
+            }
+            match find_mesh_by_id(e.doc, o.data_id) {
+                .Some(mesh) => return .Ok(surface_from_mesh_data(e, o, mesh))
+                .None => return .Err(ba_commands.jv.err_val_hint(
+                    "Object '${name}' has no mesh geometry",
+                    "Use an object with evaluated mesh geometry in the active scene.",
+                ))
+            }
+        }
+        .None => return .Err(object_missing(name))
+    }
+    return .Err(object_missing(name))
+}
+
+priv fn sort_surfaces_by_name(out: Vec<Surface>) -> Vec<Surface> {
+    let n = out.len()
+    let used = Vec.filled<bool>(n, false)
+    let sorted = Vec.with_capacity<Surface>(n)
+    let count = 0u64
+    while count < n {
+        let best = n
+        let i = 0u64
+        while i < n {
+            if !used[i] {
+                if best == n {
+                    best = i
+                } else {
+                    match ba_commands.jv.cmp_str(out[i].name, out[best].name) {
+                        .Less => { best = i }
+                        _ => {}
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        if best == n {
+            break
+        }
+        used[best] = true
+        sorted.push(out[best].clone())
+        count = count + 1u64
+    }
+    return sorted
+}
+
+pub fn capture_surfaces(
+    e: ba_commands.dom.NativeEngine,
+    expand_instances: bool,
+) -> Result<Vec<Surface>, ba_protocol.CommandError> {
+    let out = Vec.new<Surface>()
+    let seen = Vec.new<str>()
+    let snap_opt = e.cached_snap.clone()
+    match snap_opt {
+        .Some(snap) => {
+            let i = 0u64
+            while i < snap.meshes.len() {
+                if snap.meshes[i].triangles.len() > 0u64 {
+                    let exists = match find_object(e.doc, snap.meshes[i].name) {
+                        .Some(_) => true
+                        .None => false
+                    }
+                    if exists && !contains_str_vec(seen, snap.meshes[i].name) {
+                        seen.push(snap.meshes[i].name.clone())
+                        if snap.meshes[i].is_instance_carrier {
+                            if expand_instances {
+                                let mw = evaluated_mesh_world(e, snap.meshes[i])
+                                expand_instance_cloud(e, mw, snap.meshes[i].name, mut out)
+                            }
+                        } else {
+                            out.push(surface_from_evaluated(e, snap.meshes[i]))
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {
+            let i = 0u64
+            while i < e.doc.objects.len() {
+                let obj = e.doc.objects[i].clone()
+                if !contains_str_vec(seen, obj.name) {
+                    seen.push(obj.name.clone())
+                    if obj.obj_type == "MESH" {
+                        match find_mesh_by_id(e.doc, obj.data_id) {
+                            .Some(mesh) => {
+                                let data = mesh_tri_data(mesh)
+                                if data.triangles.len() > 0u64 {
+                                    let mw = evaluated_world_matrix(e, obj)
+                                    out.push(surface_from_tri_data(obj.name, mw, data))
+                                }
+                            }
+                            .None => {}
+                        }
+                    } else if obj.obj_type == "POINTCLOUD" && expand_instances {
+                        let mw = evaluated_world_matrix(e, obj)
+                        expand_instance_cloud(e, mw, obj.name, mut out)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    return .Ok(sort_surfaces_by_name(out))
+}
+
+// Region: object info
+priv fn evaluated_local_bounds(
+    e: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    let snap_opt = e.cached_snap.clone()
+    match snap_opt {
+        .Some(snap) => {
+            let i = 0u64
+            while i < snap.meshes.len() {
+                if snap.meshes[i].name == name {
+                    let pts = Vec.new<ba_commands.math.Vec3>()
+                    let j = 0u64
+                    while j < snap.meshes[i].positions.len() {
+                        pts.push(ba_commands.math.Vec3.from_f32(snap.meshes[i].positions[j]))
+                        j = j + 1u64
+                    }
+                    let pv = pts.view_of()
+                    return aabb_of_points(pv)
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    return .None
+}
+
+@derive(Copy)
+priv struct CloudBounds {
+    priv has_cloud: bool
+    priv has_bounds: bool
+    priv local_min: ba_commands.math.Vec3
+    priv local_max: ba_commands.math.Vec3
+    priv world_min: ba_commands.math.Vec3
+    priv world_max: ba_commands.math.Vec3
+}
+
+priv fn cloud_none() -> CloudBounds {
+    return CloudBounds {
+        has_cloud: false,
+        has_bounds: false,
+        local_min: ba_commands.math.Vec3.zero(),
+        local_max: ba_commands.math.Vec3.zero(),
+        world_min: ba_commands.math.Vec3.zero(),
+        world_max: ba_commands.math.Vec3.zero(),
+    }
+}
+
+priv fn cloud_empty() -> CloudBounds {
+    return CloudBounds {
+        has_cloud: true,
+        has_bounds: false,
+        local_min: ba_commands.math.Vec3.zero(),
+        local_max: ba_commands.math.Vec3.zero(),
+        world_min: ba_commands.math.Vec3.zero(),
+        world_max: ba_commands.math.Vec3.zero(),
+    }
+}
+
+priv fn instance_cloud_bounds(
+    doc: ba_commands.dom.MemDoc,
+    data_old: u64,
+    proto_bounds: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)>,
+    matrix_world: ba_commands.math.Mat4,
+) -> CloudBounds {
+    let pc_opt = find_pointcloud(doc, data_old)
+    let pc = match pc_opt {
+        .Some(v) => v
+        .None => return cloud_none()
+    }
+    let has_proto = false
+    match pc.instance_proto_object.clone() {
+        .Some(n) => { if n != "" { has_proto = true } }
+        .None => {}
+    }
+    if !has_proto {
+        match pc.instance_proto_mesh.clone() {
+            .Some(n) => { if n != "" { has_proto = true } }
+            .None => {}
+        }
+    }
+    if !has_proto {
+        return cloud_none()
+    }
+    let bounds_opt: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> = .None
+    match proto_bounds {
+        .Some(b) => { bounds_opt = .Some(b) }
+        .None => {
+            match proto_mesh_from_pointcloud(doc, pc) {
+                .Some(mesh) => { bounds_opt = mesh_base_bounds(mesh) }
+                .None => {}
+            }
+        }
+    }
+    let bounds = match bounds_opt {
+        .Some(b) => b
+        .None => return cloud_empty()
+    }
+    if pc.instance_transforms.len() == 0u64 {
+        return cloud_empty()
+    }
+    let corners = box_corners(bounds.0, bounds.1)
+    let has_any = false
+    let lmin = ba_commands.math.Vec3.zero()
+    let lmax = ba_commands.math.Vec3.zero()
+    let wmin = ba_commands.math.Vec3.zero()
+    let wmax = ba_commands.math.Vec3.zero()
+    let i = 0u64
+    while i < pc.instance_transforms.len() {
+        let inst = mat4_from_affine_f32(pc.instance_transforms[i])
+        let c = 0u64
+        while c < 8u64 {
+            let local = ba_commands.math.Mat4.transform_point(inst, corners[c])
+            let world = ba_commands.math.Mat4.transform_point(matrix_world, local)
+            if !has_any {
+                lmin = local
+                lmax = local
+                wmin = world
+                wmax = world
+                has_any = true
+            } else {
+                lmin = ba_commands.math.Vec3.min(lmin, local)
+                lmax = ba_commands.math.Vec3.max(lmax, local)
+                wmin = ba_commands.math.Vec3.min(wmin, world)
+                wmax = ba_commands.math.Vec3.max(wmax, world)
+            }
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+    if !has_any {
+        return cloud_empty()
+    }
+    return CloudBounds {
+        has_cloud: true,
+        has_bounds: true,
+        local_min: lmin,
+        local_max: lmax,
+        world_min: wmin,
+        world_max: wmax,
+    }
+}
+
+priv fn data_name_of(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData) -> Option<str> {
+    if o.data_id == 0u64 {
+        return .None
+    }
+    let i = 0u64
+    while i < doc.meshes.len() {
+        if doc.meshes[i].id == o.data_id { return .Some(doc.meshes[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.cameras.len() {
+        if doc.cameras[i].id == o.data_id { return .Some(doc.cameras[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.lights.len() {
+        if doc.lights[i].id == o.data_id { return .Some(doc.lights[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.worlds.len() {
+        if doc.worlds[i].id == o.data_id { return .Some(doc.worlds[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.materials.len() {
+        if doc.materials[i].id == o.data_id { return .Some(doc.materials[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.armatures.len() {
+        if doc.armatures[i].id == o.data_id { return .Some(doc.armatures[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.images.len() {
+        if doc.images[i].id == o.data_id { return .Some(doc.images[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.volumes.len() {
+        if doc.volumes[i].id == o.data_id { return .Some(doc.volumes[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.pointclouds.len() {
+        if doc.pointclouds[i].id == o.data_id { return .Some(doc.pointclouds[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.curves.len() {
+        if doc.curves[i].id == o.data_id { return .Some(doc.curves[i].name.clone()) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < doc.texts.len() {
+        if doc.texts[i].id == o.data_id { return .Some(doc.texts[i].name.clone()) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn build_object_info(
+    e: ba_commands.dom.NativeEngine,
+    o: ba_commands.dom.ObjectData,
+    scene_opt: Option<ba_commands.dom.SceneData>,
+) -> ObjectInfo {
+    let in_scene = object_in_scene(e.doc, scene_opt, o.name)
+    let mw = evaluated_world_matrix(e, o)
+    let eval_bounds: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> = .None
+    if in_scene {
+        eval_bounds = evaluated_local_bounds(e, o.name)
+    }
+    let bounds_local: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> = .None
+    let world_bounds: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> = .None
+    if o.obj_type == "POINTCLOUD" {
+        let cloud = instance_cloud_bounds(e.doc, o.data_id, eval_bounds, mw)
+        if cloud.has_cloud {
+            if cloud.has_bounds {
+                bounds_local = .Some((cloud.local_min, cloud.local_max))
+                world_bounds = .Some((cloud.world_min, cloud.world_max))
+            }
+        } else {
+            if eval_bounds is .Some(_) {
+                bounds_local = eval_bounds
+            }
+        }
+    } else {
+        if eval_bounds is .Some(_) {
+            bounds_local = eval_bounds
+        } else if o.obj_type == "MESH" {
+            match find_mesh_by_id(e.doc, o.data_id) {
+                .Some(mesh) => { bounds_local = mesh_base_bounds(mesh) }
+                .None => {}
+            }
+        }
+    }
+    let mats = Vec.new<Option<str>>()
+    let mi = 0u64
+    while mi < o.material_slots.len() {
+        if o.material_slots[mi] == "" {
+            mats.push(.None)
+        } else {
+            mats.push(.Some(o.material_slots[mi].clone()))
+        }
+        mi = mi + 1u64
+    }
+    let colls = collections_for_object(e.doc, scene_opt, o.name)
+    let renders = renders_object(e.doc, scene_opt, o, in_scene)
+    return ObjectInfo {
+        name: o.name.clone(),
+        kind: o.obj_type.clone(),
+        data: data_name_of(e.doc, o),
+        parent: o.parent.clone(),
+        matrix_world: mw,
+        location: ba_commands.math.Vec3.from_f32(o.location),
+        rotation_euler: ba_commands.math.Vec3.from_f32(o.rotation_euler),
+        scale: ba_commands.math.Vec3.from_f32(o.scale),
+        bounds_local: bounds_local,
+        world_bounds: world_bounds,
+        hide_viewport: o.hide_viewport,
+        hide_render: o.hide_render,
+        renders: renders,
+        in_scene: in_scene,
+        collections: colls,
+        materials: mats,
+    }
+}
+
+pub fn ObjectInfo.bounds_world(o: ObjectInfo) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    match o.world_bounds {
+        .Some(wb) => return .Some(wb)
+        .None => {}
+    }
+    match o.bounds_local {
+        .Some(b) => return .Some(transform_bounds(o.matrix_world, b))
+        .None => return .None
+    }
+    return .None
+}
+
+pub fn ObjectInfo.location_world(o: ObjectInfo) -> ba_commands.math.Vec3 {
+    return ba_commands.math.Mat4.translation(o.matrix_world)
+}
+
+pub fn object_info(e: ba_commands.dom.NativeEngine, name: str) -> Result<ObjectInfo, ba_protocol.CommandError> {
+    match find_object(e.doc, name) {
+        .Some(o) => {
+            let scene_opt = active_scene(e.doc)
+            return .Ok(build_object_info(e, o, scene_opt))
+        }
+        .None => return .Err(object_missing(name))
+    }
+    return .Err(object_missing(name))
+}
+
+pub fn objects(e: ba_commands.dom.NativeEngine) -> Result<Vec<ObjectInfo>, ba_protocol.CommandError> {
+    let out = Vec.new<ObjectInfo>()
+    let scene_opt = active_scene(e.doc)
+    let i = 0u64
+    while i < e.doc.objects.len() {
+        out.push(build_object_info(e, e.doc.objects[i].clone(), scene_opt))
+        i = i + 1u64
+    }
+    return .Ok(out)
+}
+
+pub fn shared_scene_names(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let seen = Vec.new<str>()
+    let dups = Vec.new<str>()
+    let i = 0u64
+    while i < e.doc.objects.len() {
+        if contains_str_vec(seen, e.doc.objects[i].name) {
+            if !contains_str_vec(dups, e.doc.objects[i].name) {
+                dups.push(e.doc.objects[i].name.clone())
+            }
+        } else {
+            seen.push(e.doc.objects[i].name.clone())
+        }
+        i = i + 1u64
+    }
+    return dups
+}
+
+// Region: camera
+pub fn SensorFit.as_str(f: SensorFit) -> str {
+    match f {
+        .Auto => return "AUTO"
+        .Horizontal => return "HORIZONTAL"
+        .Vertical => return "VERTICAL"
+    }
+    return "AUTO"
+}
+
+pub struct CameraView {
+    /// The camera object's name.
+    pub name: str
+    /// The evaluated world matrix.
+    pub matrix_world: ba_commands.math.Mat4
+    /// World to camera space: the inverse of `matrix_world` with unit-length axes.
+    pub view: ba_commands.math.Mat4
+    /// The camera data's type.
+    pub kind: str
+    /// False for an orthographic camera.
+    pub perspective: bool
+    /// Focal length in millimetres.
+    pub lens_mm: f64
+    /// Sensor width in millimetres.
+    pub sensor_x_mm: f64
+    /// Sensor height in millimetres; it applies only to a vertical sensor fit.
+    pub sensor_y_mm: f64
+    /// Which side of the frame the sensor size spans.
+    pub sensor_fit: SensorFit
+    /// Horizontal lens shift, in units of the fitted frame side.
+    pub shift_x: f64
+    /// Vertical lens shift, in units of the fitted frame side.
+    pub shift_y: f64
+    /// Near clipping distance.
+    pub clip_start: f64
+    /// Far clipping distance.
+    pub clip_end: f64
+    /// Size of the fitted frame side of an orthographic camera.
+    pub ortho_scale: f64
+    /// Render width and height in pixels after the resolution percentage.
+    pub resolution: [u32; 2]
+    /// Render width and height at 100 percent.
+    pub resolution_base: [u32; 2]
+    /// Pixel aspect ratio x and y.
+    pub pixel_aspect: [f64; 2]
+}
+
+pub fn CameraView.view_plane(c: CameraView) -> [f64; 4] {
+    let aspect_x = c.resolution_base[0].to_f64() * c.pixel_aspect[0]
+    let aspect_y = c.resolution_base[1].to_f64() * c.pixel_aspect[1]
+    let horizontal = false
+    match c.sensor_fit {
+        .Horizontal => { horizontal = true }
+        .Vertical => { horizontal = false }
+        .Auto => { horizontal = aspect_x >= aspect_y }
+    }
+    let sensor = match c.sensor_fit {
+        .Vertical => c.sensor_y_mm
+        .Horizontal => c.sensor_x_mm
+        .Auto => c.sensor_x_mm
+    }
+    let size = if c.perspective {
+        sensor / std.f64.max(c.lens_mm, 1e-9)
+    } else {
+        c.ortho_scale
+    }
+    let ratio_yx = ba_commands.math.safe_div(aspect_y, aspect_x, 1.0)
+    let ratio_xy = ba_commands.math.safe_div(aspect_x, aspect_y, 1.0)
+    let half_x = 0.5 * size
+    let half_y = 0.5 * size * ratio_yx
+    if !horizontal {
+        half_x = 0.5 * size * ratio_xy
+        half_y = 0.5 * size
+    }
+    let sx = c.shift_x * size
+    let sy = c.shift_y * size
+    return [sx - half_x, sx + half_x, sy - half_y, sy + half_y]
+}
+
+pub fn CameraView.to_camera(c: CameraView, p: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    return ba_commands.math.Mat4.transform_point(c.view, p)
+}
+
+pub fn CameraView.project(c: CameraView, p: ba_commands.math.Vec3) -> Option<[f64; 3]> {
+    let cam_p = CameraView.to_camera(c, p)
+    let ca = ba_commands.math.Vec3.to_arr(cam_p)
+    let depth = -ca[2]
+    let rx = ca[0]
+    let ry = ca[1]
+    if c.perspective {
+        if depth <= 1e-9 {
+            return .None
+        }
+        rx = ca[0] / depth
+        ry = ca[1] / depth
+    }
+    let vp = CameraView.view_plane(c)
+    let u = ba_commands.math.safe_div(rx - vp[0], vp[1] - vp[0], 0.0)
+    let v = ba_commands.math.safe_div(ry - vp[2], vp[3] - vp[2], 0.0)
+    return .Some([u, v, depth])
+}
+
+pub fn CameraView.forward(c: CameraView) -> ba_commands.math.Vec3 {
+    let r = ba_commands.math.Mat4.to_rows(c.matrix_world)
+    let col = ba_commands.math.Vec3.new(r[2], r[6], r[10])
+    let n = ba_commands.math.Vec3.norm_or(col, ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+    return ba_commands.math.Vec3.scale(n, -1.0)
+}
+
+pub fn CameraView.location(c: CameraView) -> ba_commands.math.Vec3 {
+    return ba_commands.math.Mat4.translation(c.matrix_world)
+}
+
+pub fn CameraView.ray(c: CameraView, u: f64, v: f64) -> (ba_commands.math.Vec3, ba_commands.math.Vec3) {
+    let vp = CameraView.view_plane(c)
+    let x = vp[0] + u * (vp[1] - vp[0])
+    let y = vp[2] + v * (vp[3] - vp[2])
+    let pose = normalized_axes(c.matrix_world)
+    if c.perspective {
+        let origin = ba_commands.math.Mat4.translation(pose)
+        let dir = ba_commands.math.Vec3.norm_or(
+            ba_commands.math.Mat4.transform_vec(pose, ba_commands.math.Vec3.new(x, y, -1.0)),
+            ba_commands.math.Vec3.new(0.0, 0.0, -1.0),
+        )
+        return (origin, dir)
+    }
+    let origin = ba_commands.math.Mat4.transform_point(pose, ba_commands.math.Vec3.new(x, y, 0.0))
+    return (origin, CameraView.forward(c))
+}
+
+pub fn CameraView.with_matrix(c: CameraView, matrix_world: ba_commands.math.Mat4) -> CameraView {
+    let pose = normalized_axes(matrix_world)
+    let inv_opt = ba_commands.math.Mat4.inv(pose)
+    let view = match inv_opt {
+        .Some(inv) => inv
+        .None => ba_commands.math.Mat4.identity()
+    }
+    return CameraView {
+        name: c.name.clone(),
+        matrix_world: matrix_world,
+        view: view,
+        kind: c.kind.clone(),
+        perspective: c.perspective,
+        lens_mm: c.lens_mm,
+        sensor_x_mm: c.sensor_x_mm,
+        sensor_y_mm: c.sensor_y_mm,
+        sensor_fit: c.sensor_fit,
+        shift_x: c.shift_x,
+        shift_y: c.shift_y,
+        clip_start: c.clip_start,
+        clip_end: c.clip_end,
+        ortho_scale: c.ortho_scale,
+        resolution: c.resolution,
+        resolution_base: c.resolution_base,
+        pixel_aspect: c.pixel_aspect,
+    }
+}
+
+pub fn CameraView.moved_to(c: CameraView, location: ba_commands.math.Vec3) -> CameraView {
+    return CameraView.with_matrix(c, with_translation(c.matrix_world, location))
+}
+
+pub fn CameraView.moved_by(c: CameraView, offset: ba_commands.math.Vec3) -> CameraView {
+    let loc = ba_commands.math.Vec3.add(CameraView.location(c), offset)
+    return CameraView.moved_to(c, loc)
+}
+
+pub fn CameraView.zoomed(c: CameraView, k: f64) -> CameraView {
+    let new_lens = c.lens_mm
+    let new_ortho = c.ortho_scale
+    if c.perspective {
+        new_lens = c.lens_mm * k
+    } else {
+        new_ortho = ba_commands.math.safe_div(c.ortho_scale, k, c.ortho_scale)
+    }
+    return CameraView {
+        name: c.name.clone(),
+        matrix_world: c.matrix_world,
+        view: c.view,
+        kind: c.kind.clone(),
+        perspective: c.perspective,
+        lens_mm: new_lens,
+        sensor_x_mm: c.sensor_x_mm,
+        sensor_y_mm: c.sensor_y_mm,
+        sensor_fit: c.sensor_fit,
+        shift_x: c.shift_x,
+        shift_y: c.shift_y,
+        clip_start: c.clip_start,
+        clip_end: c.clip_end,
+        ortho_scale: new_ortho,
+        resolution: c.resolution,
+        resolution_base: c.resolution_base,
+        pixel_aspect: c.pixel_aspect,
+    }
+}
+
+pub fn project_point(c: CameraView, p: ba_commands.math.Vec3) -> Option<[f64; 3]> {
+    return CameraView.project(c, p)
+}
+
+pub fn unproject_ray(c: CameraView, u: f64, v: f64) -> (ba_commands.math.Vec3, ba_commands.math.Vec3) {
+    return CameraView.ray(c, u, v)
+}
+
+priv fn render_side(side: u32, percent: i32) -> u32 {
+    let pct: u64 = if percent > 0 { percent.to_u64() } else { 100u64 }
+    let s: u64 = side.to_u64()
+    let prod = std.u64.saturating_mul(s, pct)
+    let pixels = prod / 100u64
+    if pixels < 1u64 {
+        return 1u32
+    }
+    if pixels > 4294967295u64 {
+        return 4294967295u32
+    }
+    return pixels.to_u32()
+}
+
+priv fn clamp_i32_to_u32(v: i32) -> u32 {
+    if v < 1 {
+        return 1u32
+    }
+    return v.to_u32()
+}
+
+priv fn aspect_of(v: f32) -> f64 {
+    let x = v.to_f64()
+    if std.f64.is_finite(x) && x > 0.0 {
+        return x
+    }
+    return 1.0f64
+}
+
+pub fn capture_camera(
+    e: ba_commands.dom.NativeEngine,
+    name: Option<str>,
+) -> Result<CameraView, ba_protocol.CommandError> {
+    let scene_opt = active_scene(e.doc)
+    let was_named = false
+    let target_name: Option<str> = .None
+    match name {
+        .Some(n) => {
+            was_named = true
+            target_name = .Some(n.clone())
+        }
+        .None => {
+            match scene_opt.clone() {
+                .Some(sc) => { target_name = sc.camera.clone() }
+                .None => {}
+            }
+        }
+    }
+    let obj_name = match target_name {
+        .Some(n) => n
+        .None => {
+            return .Err(ba_commands.jv.err_not_found_hint(
+                "Scene has no active camera",
+                "Pass 'camera', or name the camera object.",
+            ))
+        }
+    }
+    let object = match find_object(e.doc, obj_name) {
+        .Some(o) => o
+        .None => {
+            if was_named {
+                return .Err(ba_commands.jv.err_not_found_hint(
+                    "Camera '${obj_name}' not found",
+                    "Pass an existing camera object in 'camera', or omit it to use the scene camera.",
+                ))
+            }
+            return .Err(ba_commands.jv.err_not_found_hint(
+                "Scene has no active camera",
+                "Pass 'camera', or name the camera object.",
+            ))
+        }
+    }
+    if object.obj_type != "CAMERA" {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Object '${object.name}' is a ${object.obj_type} object, not a camera",
+            "Pass a camera object, or omit 'camera' to use the scene camera.",
+        ))
+    }
+    let data = match find_camera(e.doc, object.data_id) {
+        .Some(c) => c
+        .None => {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Object '${object.name}' is not a camera object",
+                "Pass a camera object, or omit 'camera' to use the scene camera.",
+            ))
+        }
+    }
+    let matrix_world = evaluated_world_matrix(e, object)
+    let pose = normalized_axes(matrix_world)
+    let inv_opt = ba_commands.math.Mat4.inv(pose)
+    let view = match inv_opt {
+        .Some(inv) => inv
+        .None => ba_commands.math.Mat4.identity()
+    }
+    let base_w = 1920u32
+    let base_h = 1080u32
+    let pct = 100i32
+    let aspect = [1.0f64, 1.0f64]
+    match scene_opt.clone() {
+        .Some(sc) => {
+            base_w = clamp_i32_to_u32(sc.render.resolution_x)
+            base_h = clamp_i32_to_u32(sc.render.resolution_y)
+            pct = sc.render.resolution_percentage
+            aspect = [aspect_of(sc.render.pixel_aspect_x), aspect_of(sc.render.pixel_aspect_y)]
+        }
+        .None => {}
+    }
+    let fit = SensorFit.Auto
+    if data.sensor_fit == "HORIZONTAL" {
+        fit = .Horizontal
+    } else if data.sensor_fit == "VERTICAL" {
+        fit = .Vertical
+    }
+    let perspective = data.cam_type != "ORTHO"
+    return .Ok(CameraView {
+        name: object.name.clone(),
+        matrix_world: matrix_world,
+        view: view,
+        kind: data.cam_type.clone(),
+        perspective: perspective,
+        lens_mm: data.lens.to_f64(),
+        sensor_x_mm: data.sensor_width.to_f64(),
+        sensor_y_mm: data.sensor_height.to_f64(),
+        sensor_fit: fit,
+        shift_x: data.shift_x.to_f64(),
+        shift_y: data.shift_y.to_f64(),
+        clip_start: data.clip_start.to_f64(),
+        clip_end: data.clip_end.to_f64(),
+        ortho_scale: data.ortho_scale.to_f64(),
+        resolution: [render_side(base_w, pct), render_side(base_h, pct)],
+        resolution_base: [base_w, base_h],
+        pixel_aspect: aspect,
+    })
+}
+
+pub fn scene_frame(e: ba_commands.dom.NativeEngine) -> i32 {
+    match active_scene(e.doc) {
+        .Some(sc) => return sc.frame_current
+        .None => return 0i32
+    }
+    return 0i32
+}
+
+pub fn frame_range(e: ba_commands.dom.NativeEngine) -> (i32, i32) {
+    match active_scene(e.doc) {
+        .Some(sc) => return (sc.frame_start, sc.frame_end)
+        .None => return (1i32, 1i32)
+    }
+    return (1i32, 1i32)
+}

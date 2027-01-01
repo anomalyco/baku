@@ -1,0 +1,944 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.mesh
+
+priv const CUBE_TRIS: [i32; 36] = [
+    0, 2, 1, 0, 3, 2,
+    4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4,
+    3, 7, 6, 3, 6, 2,
+    0, 4, 7, 0, 7, 3,
+    1, 2, 6, 1, 6, 5,
+]
+
+priv const TET_TRIS: [i32; 12] = [
+    0, 2, 1,
+    0, 1, 3,
+    0, 3, 2,
+    1, 2, 3,
+]
+
+priv const PLANE_TRIS: [i32; 6] = [
+    0, 1, 2,
+    0, 2, 3,
+]
+
+priv fn mk_tmp(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn push3(mut v: Vec<f32>, x: f32, y: f32, z: f32) {
+    v.push(x)
+    v.push(y)
+    v.push(z)
+}
+
+priv fn cube_positions_off(ox: f32, oy: f32, oz: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(24)
+    push3(mut v, ox - 1.0, oy - 1.0, oz - 1.0)
+    push3(mut v, ox + 1.0, oy - 1.0, oz - 1.0)
+    push3(mut v, ox + 1.0, oy + 1.0, oz - 1.0)
+    push3(mut v, ox - 1.0, oy + 1.0, oz - 1.0)
+    push3(mut v, ox - 1.0, oy - 1.0, oz + 1.0)
+    push3(mut v, ox + 1.0, oy - 1.0, oz + 1.0)
+    push3(mut v, ox + 1.0, oy + 1.0, oz + 1.0)
+    push3(mut v, ox - 1.0, oy + 1.0, oz + 1.0)
+    v
+}
+
+priv fn cube_indices() -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(36)
+    for i in 0u64..36u64 {
+        v.push(CUBE_TRIS[i])
+    }
+    v
+}
+
+priv fn tet_positions() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(12)
+    push3(mut v, 1.0, 0.0, 0.0)
+    push3(mut v, -1.0, 0.0, 0.0)
+    push3(mut v, 0.0, 1.0, 0.0)
+    push3(mut v, 0.0, 0.0, 1.0)
+    v
+}
+
+priv fn tet_indices() -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(12)
+    for i in 0u64..12u64 {
+        v.push(TET_TRIS[i])
+    }
+    v
+}
+
+priv fn plane_positions() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(12)
+    push3(mut v, -1.0, -1.0, 0.0)
+    push3(mut v, 1.0, -1.0, 0.0)
+    push3(mut v, 1.0, 1.0, 0.0)
+    push3(mut v, -1.0, 1.0, 0.0)
+    v
+}
+
+priv fn plane_indices() -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(6)
+    for i in 0u64..6u64 {
+        v.push(PLANE_TRIS[i])
+    }
+    v
+}
+
+priv fn duplicate_square_positions() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(18)
+    push3(mut v, -1.0, -1.0, 0.0)
+    push3(mut v, 1.0, -1.0, 0.0)
+    push3(mut v, 1.0, 1.0, 0.0)
+    push3(mut v, -1.0, -1.0, 0.0)
+    push3(mut v, 1.0, 1.0, 0.0)
+    push3(mut v, -1.0, 1.0, 0.0)
+    v
+}
+
+priv fn uv_sphere_geometry(segments: u64, rings: u64, radius: f64) -> (Vec<f32>, Vec<i32>) {
+    let pos = Vec.with_capacity<f32>(((rings - 1) * segments + 2) * 3)
+    let idx = Vec.with_capacity<i32>(rings * segments * 6)
+    push3(mut pos, 0.0, 0.0, radius.to_f32())
+    for i in 1..rings {
+        let theta = std.f64.PI * (i.to_f64() / rings.to_f64())
+        let z = radius * std.f64.cos(theta)
+        let r = radius * std.f64.sin(theta)
+        for j in 0..segments {
+            let phi = std.f64.TAU * (j.to_f64() / segments.to_f64())
+            push3(mut pos, (r * std.f64.cos(phi)).to_f32(), (r * std.f64.sin(phi)).to_f32(), z.to_f32())
+        }
+    }
+    let bottom = (rings - 1) * segments + 1
+    push3(mut pos, 0.0, 0.0, (-radius).to_f32())
+    for j in 0..segments {
+        let jn = (j + 1) % segments
+        let a = 1 + j
+        let b = 1 + jn
+        idx.push(0i32)
+        idx.push(a.to_i32())
+        idx.push(b.to_i32())
+    }
+    for r in 0..(rings - 2) {
+        let row_a = 1 + r * segments
+        let row_b = 1 + (r + 1) * segments
+        for j in 0..segments {
+            let jn = (j + 1) % segments
+            let a0 = row_a + j
+            let a1 = row_a + jn
+            let b0 = row_b + j
+            let b1 = row_b + jn
+            idx.push(a0.to_i32())
+            idx.push(b0.to_i32())
+            idx.push(a1.to_i32())
+            idx.push(a1.to_i32())
+            idx.push(b0.to_i32())
+            idx.push(b1.to_i32())
+        }
+    }
+    let last_row = 1 + (rings - 2) * segments
+    for j in 0..segments {
+        let jn = (j + 1) % segments
+        let a = last_row + j
+        let b = last_row + jn
+        idx.push(bottom.to_i32())
+        idx.push(b.to_i32())
+        idx.push(a.to_i32())
+    }
+    (pos, idx)
+}
+
+priv fn field_count(v: std.json.Value, k: str) -> u64 {
+    let x = ba_commands.jv.get_or_null(v, k)
+    let list = ba_commands.jv.items(x)
+    if list.len() > 0 {
+        return list.len()
+    }
+    ba_commands.jv.u64_or(v, k, 0)
+}
+
+priv fn dispatch(mut ctx: ba_commands.state.CommandContext, reg: ba_commands.HandlerRegistry, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.HandlerRegistry.dispatch_ctx(reg, cmd, params, mut ctx)
+}
+
+priv fn add_mesh(mut ctx: ba_commands.state.CommandContext, reg: ba_commands.HandlerRegistry, name: str, pos: Vec<f32>, idx: Vec<i32>) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "name", ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut p, "positions", ba_commands.jv.f32_list_v(pos.view_of()))
+    ba_commands.jv.set(mut p, "indices", ba_commands.jv.i32_list_v(idx.view_of()))
+    dispatch(mut ctx, reg, "mesh.from_buffers", p)
+}
+
+priv fn inspect_obj(mut ctx: ba_commands.state.CommandContext, reg: ba_commands.HandlerRegistry, object: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v(object))
+    dispatch(mut ctx, reg, "mesh.inspect", p)
+}
+
+priv fn bm_op(op_name: str) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "op", ba_commands.jv.str_v(op_name))
+    o
+}
+
+priv fn run_bmesh(mut ctx: ba_commands.state.CommandContext, reg: ba_commands.HandlerRegistry, object: str, move ops: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v(object))
+    ba_commands.jv.set(mut p, "ops", move ops)
+    dispatch(mut ctx, reg, "mesh.bmesh_ops", p)
+}
+
+priv fn sculpt_stroke(tool: str, px: f32, py: f32, pz: f32, radius: f32, strength: f32) -> std.json.Value {
+    let s = ba_commands.jv.obj()
+    ba_commands.jv.set(mut s, "op", ba_commands.jv.str_v(tool))
+    ba_commands.jv.set(mut s, "at", ba_commands.jv.f32_3_v([px, py, pz]))
+    ba_commands.jv.set(mut s, "radius", ba_commands.jv.f32_v(radius))
+    ba_commands.jv.set(mut s, "strength", ba_commands.jv.f32_v(strength))
+    s
+}
+
+priv fn run_sculpt(mut ctx: ba_commands.state.CommandContext, reg: ba_commands.HandlerRegistry, object: str, move strokes: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v(object))
+    ba_commands.jv.set(mut p, "strokes", move strokes)
+    dispatch(mut ctx, reg, "mesh.sculpt_strokes", p)
+}
+
+priv fn run_boolean(mut ctx: ba_commands.state.CommandContext, reg: ba_commands.HandlerRegistry, a: str, b: str, op: str, out_name: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "base", ba_commands.jv.str_v(a))
+    ba_commands.jv.set(mut p, "cutters", ba_commands.jv.str_v(b))
+    ba_commands.jv.set(mut p, "operation", ba_commands.jv.str_v(op))
+    ba_commands.jv.set(mut p, "name", ba_commands.jv.str_v(out_name))
+    dispatch(mut ctx, reg, "mesh.boolean", p)
+}
+
+priv fn run_compare(mut ctx: ba_commands.state.CommandContext, reg: ba_commands.HandlerRegistry, a: str, b: str, heatmap_out: Option<str>, threshold_mm: f64) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "a", ba_commands.jv.str_v(a))
+    ba_commands.jv.set(mut p, "b", ba_commands.jv.str_v(b))
+    ba_commands.jv.set(mut p, "gap_threshold_mm", ba_commands.jv.f64_v(threshold_mm))
+    if heatmap_out is .Some(h) {
+        ba_commands.jv.set(mut p, "heatmap_out", ba_commands.jv.str_v(h))
+    }
+    dispatch(mut ctx, reg, "mesh.compare", p)
+}
+
+priv fn eval_item(res: std.json.Value, name: str) -> std.json.Value {
+    let results = ba_commands.jv.get_or_null(res, "results")
+    if ba_commands.jv.has(results, name) {
+        return ba_commands.jv.get_or_null(results, name)
+    }
+    let items = ba_commands.jv.items(results)
+    for it in items {
+        if ba_commands.jv.str_or(it, "object", "") == name {
+            return it.clone()
+        }
+    }
+    if items.len() > 0 {
+        return items[0].clone()
+    }
+    ba_commands.jv.obj()
+}
+
+priv fn engine_add_cube(mut ctx: ba_commands.state.CommandContext, name: str, size: f32) -> bool {
+    let .Ok(mh) = ctx.engine.create(ba_commands.dom.Kind.Mesh, "${name}Mesh") else { return false }
+    let geom = ba_commands.dom.MeshGeometry.make_cube(size)
+    let .Ok(_) = ctx.engine.mesh_replace(mh, geom) else { return false }
+    let .Ok(_) = ctx.engine.create_object(name, .Some(mh)) else { return false }
+    true
+}
+
+priv fn object_geometry(ctx: ba_commands.state.CommandContext, name: str) -> Option<ba_commands.dom.MeshGeometry> {
+    let .Ok(h) = ctx.engine.find(ba_commands.dom.Kind.Object, name) else { return .None }
+    let .Ok(opt) = ctx.engine.evaluated_polygon_mesh(h) else { return .None }
+    opt
+}
+
+priv fn geom_bounds(g: ba_commands.dom.MeshGeometry) -> ([f32; 3], [f32; 3]) {
+    let min_x = std.f32.MAX
+    let min_y = std.f32.MAX
+    let min_z = std.f32.MAX
+    let max_x = -std.f32.MAX
+    let max_y = -std.f32.MAX
+    let max_z = -std.f32.MAX
+    let ps = g.positions.view_of()
+    for p in ps {
+        if p[0] < min_x { min_x = p[0] }
+        if p[1] < min_y { min_y = p[1] }
+        if p[2] < min_z { min_z = p[2] }
+        if p[0] > max_x { max_x = p[0] }
+        if p[1] > max_y { max_y = p[1] }
+        if p[2] > max_z { max_z = p[2] }
+    }
+    ([min_x, min_y, min_z], [max_x, max_y, max_z])
+}
+
+priv fn max_pos_diff(a: ba_commands.dom.MeshGeometry, b: ba_commands.dom.MeshGeometry) -> f64 {
+    let n = a.positions.len()
+    if b.positions.len() < n {
+        n = b.positions.len()
+    }
+    let maxd = 0.0
+    for i in 0..n {
+        let pa = a.positions[i]
+        let pb = b.positions[i]
+        let dx = std.f64.abs(pb[0].to_f64() - pa[0].to_f64())
+        let dy = std.f64.abs(pb[1].to_f64() - pa[1].to_f64())
+        let dz = std.f64.abs(pb[2].to_f64() - pa[2].to_f64())
+        if dx > maxd { maxd = dx }
+        if dy > maxd { maxd = dy }
+        if dz > maxd { maxd = dz }
+    }
+    maxd
+}
+
+priv fn top_pole_metrics(g: ba_commands.dom.MeshGeometry) -> (f32, f32) {
+    let max_z = -std.f32.MAX
+    let x_at = 0.0
+    let ps = g.positions.view_of()
+    for p in ps {
+        if p[2] > max_z {
+            max_z = p[2]
+            x_at = p[0]
+        }
+    }
+    (max_z, x_at)
+}
+
+priv fn validate_geometry(g: ba_commands.dom.MeshGeometry) -> bool {
+    let nverts = g.positions.len()
+    if nverts == 0 {
+        return false
+    }
+    let corners = g.corner_verts
+    for i in 0..corners.len() {
+        let c = corners[i]
+        if c < 0i32 {
+            return false
+        }
+        if c.to_u64() >= nverts {
+            return false
+        }
+    }
+    let offsets = g.face_offsets
+    if offsets.len() < 2 {
+        return true
+    }
+    if offsets[0] != 0i32 {
+        return false
+    }
+    let nfaces = offsets.len() - 1
+    for f in 0..nfaces {
+        let a = offsets[f]
+        let b = offsets[f + 1]
+        if a < 0i32 || b < a {
+            return false
+        }
+        let au = a.to_u64()
+        let bu = b.to_u64()
+        if bu > corners.len() {
+            return false
+        }
+        if bu - au == 3 {
+            let i0 = corners[au].to_u64()
+            let i1 = corners[au + 1].to_u64()
+            let i2 = corners[au + 2].to_u64()
+            let p0 = g.positions[i0]
+            let p1 = g.positions[i1]
+            let p2 = g.positions[i2]
+            let e1x = p1[0] - p0[0]
+            let e1y = p1[1] - p0[1]
+            let e1z = p1[2] - p0[2]
+            let e2x = p2[0] - p0[0]
+            let e2y = p2[1] - p0[1]
+            let e2z = p2[2] - p0[2]
+            let cx = e1y * e2z - e1z * e2y
+            let cy = e1z * e2x - e1x * e2z
+            let cz = e1x * e2y - e1y * e2x
+            let d2 = cx * cx + cy * cy + cz * cz
+            if d2 <= 1.0e-20 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn compare_max_mm(res: std.json.Value) -> f64 {
+    let summary = ba_commands.jv.get_or_null(res, "summary")
+    let sym = ba_commands.jv.get_or_null(summary, "symmetric_mm")
+    let s = ba_commands.jv.f64_or(sym, "max", -1.0)
+    if s >= 0.0 {
+        return s
+    }
+    let frames = ba_commands.jv.items(ba_commands.jv.get_or_null(res, "frames"))
+    for fr in frames {
+        let fsym = ba_commands.jv.get_or_null(fr, "symmetric_mm")
+        let m = ba_commands.jv.f64_or(fsym, "max", -1.0)
+        if m >= 0.0 {
+            return m
+        }
+    }
+    -1.0
+}
+
+test "mesh from buffers builds cube and tetra with exact counts" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("from-buffers")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(cube) = add_mesh(mut ctx, reg, "CubeFB", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        assert ba_commands.jv.u64_or(cube, "vertices", 0) == 8
+        assert ba_commands.jv.u64_or(cube, "triangles", 0) == 12
+        assert field_count(cube, "uv_layers") == 0
+
+        let .Ok(tet) = add_mesh(mut ctx, reg, "TetFB", tet_positions(), tet_indices()) else { assert false; return }
+        assert ba_commands.jv.u64_or(tet, "vertices", 0) == 4
+        assert ba_commands.jv.u64_or(tet, "triangles", 0) == 4
+
+        let bad_idx = cube_indices()
+        bad_idx[35] = 99i32
+        let bad_pos = cube_positions_off(0.0, 0.0, 0.0)
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "name", ba_commands.jv.str_v("BadCube"))
+        ba_commands.jv.set(mut p, "positions", ba_commands.jv.f32_list_v(bad_pos.view_of()))
+        ba_commands.jv.set(mut p, "indices", ba_commands.jv.i32_list_v(bad_idx.view_of()))
+        let rejected = match dispatch(mut ctx, reg, "mesh.from_buffers", p) {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert rejected
+    }
+}
+
+test "mesh inspect reports cube topology uv material and bounds" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("inspect-cube")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_mh) = ctx.engine.create(ba_commands.dom.Kind.Material, "MatCube") else { assert false; return }
+
+        let pos = cube_positions_off(0.0, 0.0, 0.0)
+        let idx = cube_indices()
+        let uvs = Vec.filled<f32>(72, 0.25)
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "name", ba_commands.jv.str_v("CubeInspect"))
+        ba_commands.jv.set(mut p, "positions", ba_commands.jv.f32_list_v(pos.view_of()))
+        ba_commands.jv.set(mut p, "indices", ba_commands.jv.i32_list_v(idx.view_of()))
+        ba_commands.jv.set(mut p, "uvs", ba_commands.jv.f32_list_v(uvs.view_of()))
+        ba_commands.jv.set(mut p, "material", ba_commands.jv.str_v("MatCube"))
+        let .Ok(fb) = dispatch(mut ctx, reg, "mesh.from_buffers", p) else { assert false; return }
+        assert field_count(fb, "uv_layers") >= 1
+
+        let .Ok(insp) = inspect_obj(mut ctx, reg, "CubeInspect") else { assert false; return }
+        assert ba_commands.jv.u64_or(insp, "vertices", 0) == 8
+        assert ba_commands.jv.u64_or(insp, "triangles", 0) == 12
+        assert ba_commands.jv.bool_or(insp, "watertight", false)
+        assert ba_commands.jv.u64_or(insp, "non_manifold_edges", 1) == 0
+        assert ba_commands.jv.u64_or(insp, "boundary_edges", 1) == 0
+        assert ba_commands.jv.u64_or(insp, "connected_components", 0) == 1
+        let vol = ba_commands.jv.f64_or(insp, "signed_volume", 0.0)
+        assert std.f64.abs(vol - 8.0) < 0.05
+        assert ba_commands.jv.has(insp, "bbox")
+        let .Ok(obj_h) = ctx.engine.find(ba_commands.dom.Kind.Object, "CubeInspect") else { assert false; return }
+        let .Ok(slots) = ctx.engine.material_slots(obj_h) else { assert false; return }
+        assert slots.len() >= 1
+
+        let .Some(g) = object_geometry(ctx, "CubeInspect") else { assert false; return }
+        let (mn, mx) = geom_bounds(g)
+        assert std.f64.abs(mn[0].to_f64() + 1.0) < 0.01
+        assert std.f64.abs(mn[1].to_f64() + 1.0) < 0.01
+        assert std.f64.abs(mn[2].to_f64() + 1.0) < 0.01
+        assert std.f64.abs(mx[0].to_f64() - 1.0) < 0.01
+        assert std.f64.abs(mx[1].to_f64() - 1.0) < 0.01
+        assert std.f64.abs(mx[2].to_f64() - 1.0) < 0.01
+    }
+}
+
+priv fn json_num_f64(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => ba_commands.jv.parse_f64_opt(value.text) ?? 0.0,
+        _ => 0.0,
+    }
+}
+
+priv fn json_num_u64(v: std.json.Value) -> u64 {
+    match v {
+        .Number { value } => match ba_commands.jv.parse_i64_opt(value.text) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => 0u64,
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn eval_metrics(row: std.json.Value) -> (u64, u64, u64, u64, f64, f64, bool) {
+    let p_items = ba_commands.jv.items(ba_commands.jv.get_or_null(row, "positions"))
+    let f_items = ba_commands.jv.items(ba_commands.jv.get_or_null(row, "faces"))
+    let face_count = f_items.len()
+    let points = Vec.with_capacity<[f64; 3]>(p_items.len())
+    for item in p_items {
+        let a = ba_commands.jv.items(item)
+        if a.len() >= 3u64 {
+            points.push([json_num_f64(a[0]), json_num_f64(a[1]), json_num_f64(a[2])])
+        }
+    }
+    let face_verts = Vec.new<Vec<u64>>()
+    for item in f_items {
+        let a = ba_commands.jv.items(item)
+        let row_v = Vec.new<u64>()
+        for x in a {
+            row_v.push(json_num_u64(x))
+        }
+        face_verts.push(row_v)
+    }
+    let edge_keys = Vec.new<[u64; 2]>()
+    let edge_uses = Vec.new<u64>()
+    let area = 0.0
+    let six_vol = 0.0
+    for face in face_verts {
+        let n = face.len()
+        if n < 3u64 {
+            continue
+        }
+        for j in 0..n {
+            let a = face[j]
+            let b = face[(j + 1u64) % n]
+            let key = if a < b { [a, b] } else { [b, a] }
+            let found = false
+            for k in 0..edge_keys.len() {
+                if edge_keys[k] == key {
+                    edge_uses[k] = edge_uses[k] + 1u64
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                edge_keys.push(key)
+                edge_uses.push(1u64)
+            }
+        }
+        let p0 = points[face[0]]
+        for j in 1..(n - 1u64) {
+            let p1 = points[face[j]]
+            let p2 = points[face[(j + 1u64) % n]]
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
+            let cx = e1[1] * e2[2] - e1[2] * e2[1]
+            let cy = e1[2] * e2[0] - e1[0] * e2[2]
+            let cz = e1[0] * e2[1] - e1[1] * e2[0]
+            area = area + 0.5 * std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+            let tet = p0[0] * (p1[1] * p2[2] - p1[2] * p2[1])
+                - p0[1] * (p1[0] * p2[2] - p1[2] * p2[0])
+                + p0[2] * (p1[0] * p2[1] - p1[1] * p2[0])
+            six_vol = six_vol + tet
+        }
+    }
+    let boundary = 0u64
+    for use in edge_uses {
+        if use == 1u64 {
+            boundary = boundary + 1u64
+        }
+    }
+    let watertight = edge_keys.len() > 0u64 && boundary == 0u64
+    (points.len(), edge_keys.len(), face_count, boundary, std.f64.abs(six_vol / 6.0), area, watertight)
+}
+
+test "mesh evaluate reports closed cube and open plane metrics" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("evaluate")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        assert engine_add_cube(mut ctx, "CubeEval", 2.0)
+        let .Ok(_) = add_mesh(mut ctx, reg, "PlaneEval", plane_positions(), plane_indices()) else { assert false; return }
+
+        let p = ba_commands.jv.obj()
+        let objs = ba_commands.jv.arr()
+        ba_commands.jv.push(mut objs, ba_commands.jv.str_v("CubeEval"))
+        ba_commands.jv.push(mut objs, ba_commands.jv.str_v("PlaneEval"))
+        ba_commands.jv.set(mut p, "objects", move objs)
+        let .Ok(res) = dispatch(mut ctx, reg, "mesh.evaluate", p) else { assert false; return }
+
+        let cube = eval_item(res, "CubeEval")
+        let (cube_verts, cube_edges, cube_faces, cube_boundary, cube_vol, cube_area, cube_closed) = eval_metrics(cube)
+        assert cube_verts == 8
+        assert cube_edges == 12
+        assert cube_faces == 6
+        assert std.f64.abs(cube_vol - 8.0) < 0.05
+        assert std.f64.abs(cube_area - 24.0) < 0.05
+        assert cube_closed
+        assert cube_boundary == 0
+
+        let plane = eval_item(res, "PlaneEval")
+        let (plane_verts, _, plane_faces, plane_boundary, _, _, plane_closed) = eval_metrics(plane)
+        assert plane_verts == 4
+        assert plane_faces == 2
+        assert plane_boundary > 0
+        assert !plane_closed
+    }
+}
+
+test "mesh bmesh ops subdivide triangulate normals and smooth shading" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bmesh-safe")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmSafe", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let ops = ba_commands.jv.arr()
+        let sub = bm_op("subdivide")
+        ba_commands.jv.set(mut sub, "cuts", ba_commands.jv.i32_v(1))
+        ba_commands.jv.push(mut ops, move sub)
+        ba_commands.jv.push(mut ops, bm_op("triangulate"))
+        ba_commands.jv.push(mut ops, bm_op("recalc_normals"))
+        let shade = bm_op("set_smooth_shading")
+        ba_commands.jv.set(mut shade, "smooth", ba_commands.jv.bool_v(true))
+        ba_commands.jv.push(mut ops, move shade)
+        let .Ok(res) = run_bmesh(mut ctx, reg, "BmSafe", move ops) else { assert false; return }
+        assert ba_commands.jv.u64_or(res, "vertices", 0) > 8
+        assert ba_commands.jv.u64_or(res, "edges", 0) > 18
+        assert ba_commands.jv.u64_or(res, "polygons", 0) > 12
+    }
+}
+
+test "mesh bmesh extrude bevel inset and merge geometry" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bmesh-geo")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmGeo", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let ops = ba_commands.jv.arr()
+        let ext = bm_op("extrude")
+        ba_commands.jv.set(mut ext, "offset", ba_commands.jv.f32_3_v([0.0, 0.0, 0.5]))
+        ba_commands.jv.push(mut ops, move ext)
+        let bev = bm_op("bevel")
+        ba_commands.jv.set(mut bev, "offset", ba_commands.jv.f32_v(0.05))
+        ba_commands.jv.set(mut bev, "segments", ba_commands.jv.i32_v(1))
+        ba_commands.jv.push(mut ops, move bev)
+        let ins = bm_op("inset")
+        ba_commands.jv.set(mut ins, "thickness", ba_commands.jv.f32_v(0.05))
+        ba_commands.jv.set(mut ins, "depth", ba_commands.jv.f32_v(0.0))
+        ba_commands.jv.push(mut ops, move ins)
+        let .Ok(res) = run_bmesh(mut ctx, reg, "BmGeo", move ops) else { assert false; return }
+        assert ba_commands.jv.u64_or(res, "vertices", 0) > 8
+        assert ba_commands.jv.u64_or(res, "polygons", 0) > 12
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmMerge", duplicate_square_positions(), plane_indices()) else { assert false; return }
+        let merge_ops = ba_commands.jv.arr()
+        let merge = bm_op("merge_by_distance")
+        ba_commands.jv.set(mut merge, "distance", ba_commands.jv.f32_v(0.01))
+        ba_commands.jv.push(mut merge_ops, move merge)
+        let .Ok(mres) = run_bmesh(mut ctx, reg, "BmMerge", move merge_ops) else { assert false; return }
+        assert ba_commands.jv.u64_or(mres, "vertices", 0) == 4
+    }
+}
+
+test "mesh bmesh smooth scale transform noise and gaussian deform" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bmesh-deform")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmSmooth", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Some(g_smooth0) = object_geometry(ctx, "BmSmooth") else { assert false; return }
+        let sop = ba_commands.jv.arr()
+        let smooth = bm_op("smooth")
+        ba_commands.jv.set(mut smooth, "iterations", ba_commands.jv.i32_v(2))
+        ba_commands.jv.set(mut smooth, "factor", ba_commands.jv.f32_v(0.5))
+        ba_commands.jv.push(mut sop, move smooth)
+        let .Ok(_) = run_bmesh(mut ctx, reg, "BmSmooth", move sop) else { assert false; return }
+        let .Some(g_smooth1) = object_geometry(ctx, "BmSmooth") else { assert false; return }
+        assert max_pos_diff(g_smooth0, g_smooth1) > 0.001
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmScale", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let scalep = ba_commands.jv.arr()
+        let sc = bm_op("scale_verts")
+        ba_commands.jv.set(mut sc, "scale", ba_commands.jv.f32_v(2.0))
+        ba_commands.jv.push(mut scalep, move sc)
+        let .Ok(_) = run_bmesh(mut ctx, reg, "BmScale", move scalep) else { assert false; return }
+        let .Some(g_sc) = object_geometry(ctx, "BmScale") else { assert false; return }
+        let (smn, smx) = geom_bounds(g_sc)
+        assert std.f64.abs((smx[0] - smn[0]).to_f64() - 4.0) < 0.05
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmTransform", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let top = ba_commands.jv.arr()
+        let tr = bm_op("transform")
+        ba_commands.jv.set(mut tr, "scale", ba_commands.jv.f32_3_v([2.0, 3.0, 1.0]))
+        ba_commands.jv.push(mut top, move tr)
+        let .Ok(_) = run_bmesh(mut ctx, reg, "BmTransform", move top) else { assert false; return }
+        let .Some(g_tr) = object_geometry(ctx, "BmTransform") else { assert false; return }
+        let (tmn, tmx) = geom_bounds(g_tr)
+        assert std.f64.abs((tmx[0] - tmn[0]).to_f64() - 4.0) < 0.05
+        assert std.f64.abs((tmx[1] - tmn[1]).to_f64() - 6.0) < 0.05
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmNoise", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Some(g_noise0) = object_geometry(ctx, "BmNoise") else { assert false; return }
+        let nop = ba_commands.jv.arr()
+        let noise = bm_op("noise_displace")
+        ba_commands.jv.set(mut noise, "strength", ba_commands.jv.f32_v(0.2))
+        ba_commands.jv.set(mut noise, "scale", ba_commands.jv.f32_v(1.0))
+        ba_commands.jv.set(mut noise, "seed", ba_commands.jv.u64_v(7))
+        ba_commands.jv.push(mut nop, move noise)
+        let .Ok(_) = run_bmesh(mut ctx, reg, "BmNoise", move nop) else { assert false; return }
+        let .Some(g_noise1) = object_geometry(ctx, "BmNoise") else { assert false; return }
+        assert max_pos_diff(g_noise0, g_noise1) > 0.001
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmGauss", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Some(g_g0) = object_geometry(ctx, "BmGauss") else { assert false; return }
+        let gop = ba_commands.jv.arr()
+        let gauss = bm_op("gaussian_deform")
+        ba_commands.jv.set(mut gauss, "center", ba_commands.jv.f32_3_v([0.0, 0.0, 0.0]))
+        ba_commands.jv.set(mut gauss, "radius", ba_commands.jv.f32_v(1.5))
+        ba_commands.jv.set(mut gauss, "delta", ba_commands.jv.f32_v(0.25))
+        ba_commands.jv.push(mut gop, move gauss)
+        let .Ok(_) = run_bmesh(mut ctx, reg, "BmGauss", move gop) else { assert false; return }
+        let .Some(g_g1) = object_geometry(ctx, "BmGauss") else { assert false; return }
+        assert max_pos_diff(g_g0, g_g1) > 0.001
+    }
+}
+
+test "mesh bmesh unknown op rolls back earlier step" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bmesh-rollback")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BmRollback", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Ok(before) = inspect_obj(mut ctx, reg, "BmRollback") else { assert false; return }
+        assert ba_commands.jv.u64_or(before, "vertices", 0) == 8
+
+        let ops = ba_commands.jv.arr()
+        let sub = bm_op("subdivide")
+        ba_commands.jv.set(mut sub, "cuts", ba_commands.jv.i32_v(1))
+        ba_commands.jv.push(mut ops, move sub)
+        ba_commands.jv.push(mut ops, bm_op("not_a_real_op"))
+        let rejected = match run_bmesh(mut ctx, reg, "BmRollback", move ops) {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert rejected
+
+        let .Ok(after) = inspect_obj(mut ctx, reg, "BmRollback") else { assert false; return }
+        assert ba_commands.jv.u64_or(after, "vertices", 0) == 8
+        assert ba_commands.jv.u64_or(after, "triangles", 0) == 12
+    }
+}
+
+test "mesh boolean union difference and intersect volumes" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("boolean")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BoolA", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Ok(_) = add_mesh(mut ctx, reg, "BoolB", cube_positions_off(1.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+
+        let .Ok(uni) = run_boolean(mut ctx, reg, "BoolA", "BoolB", "union", "UnionObj") else { assert false; return }
+        let union_name = ba_commands.jv.str_or(uni, "object", "UnionObj")
+        let .Ok(iu) = inspect_obj(mut ctx, reg, union_name) else { assert false; return }
+        let vu = std.f64.abs(ba_commands.jv.f64_or(iu, "signed_volume", 0.0))
+        assert std.f64.abs(vu - 12.0) < 0.5
+
+        let .Ok(dif) = run_boolean(mut ctx, reg, "BoolA", "BoolB", "difference", "DiffObj") else { assert false; return }
+        let diff_name = ba_commands.jv.str_or(dif, "object", "DiffObj")
+        let .Ok(idf) = inspect_obj(mut ctx, reg, diff_name) else { assert false; return }
+        let vd = std.f64.abs(ba_commands.jv.f64_or(idf, "signed_volume", 0.0))
+        assert std.f64.abs(vd - 4.0) < 0.5
+
+        let .Ok(inter) = run_boolean(mut ctx, reg, "BoolA", "BoolB", "intersect", "IntObj") else { assert false; return }
+        let int_name = ba_commands.jv.str_or(inter, "object", "IntObj")
+        let .Ok(iit) = inspect_obj(mut ctx, reg, int_name) else { assert false; return }
+        let vi = std.f64.abs(ba_commands.jv.f64_or(iit, "signed_volume", 0.0))
+        assert std.f64.abs(vi - 4.0) < 0.5
+    }
+}
+
+test "mesh boolean disjoint intersect is empty" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("boolean-empty")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "BoolNear", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Ok(_) = add_mesh(mut ctx, reg, "BoolFar", cube_positions_off(5.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Ok(res) = run_boolean(mut ctx, reg, "BoolNear", "BoolFar", "intersect", "EmptyBool") else { assert false; return }
+        assert ba_commands.jv.u64_or(res, "triangles", 999) == 0
+    }
+}
+
+test "mesh remesh voxel cube and rejects nonpositive voxel size" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("remesh")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "RemeshCube", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("RemeshCube"))
+        ba_commands.jv.set(mut p, "voxel_size_mm", ba_commands.jv.f64_v(500.0))
+        let .Ok(res) = dispatch(mut ctx, reg, "mesh.remesh", p) else { assert false; return }
+        assert ba_commands.jv.u64_or(res, "vertices", 0) > 0
+        assert ba_commands.jv.u64_or(res, "triangles", 0) > 0
+
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "object", ba_commands.jv.str_v("RemeshCube"))
+        ba_commands.jv.set(mut p2, "voxel_size_mm", ba_commands.jv.f64_v(0.0))
+        let rejected = match dispatch(mut ctx, reg, "mesh.remesh", p2) {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert rejected
+    }
+}
+
+test "mesh decimate sphere ratio reduces triangles with valid topology" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("decimate")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let (sp, si) = uv_sphere_geometry(12, 8, 1.4)
+        let .Ok(_) = add_mesh(mut ctx, reg, "SphereDec", sp, si) else { assert false; return }
+        let .Ok(before) = inspect_obj(mut ctx, reg, "SphereDec") else { assert false; return }
+        let before_tris = ba_commands.jv.u64_or(before, "triangles", 0)
+        assert before_tris > 0
+
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("SphereDec"))
+        ba_commands.jv.set(mut p, "ratio", ba_commands.jv.f64_v(0.5))
+        let .Ok(res) = dispatch(mut ctx, reg, "mesh.decimate", p) else { assert false; return }
+        let after_tris = ba_commands.jv.u64_or(res, "triangles", 0)
+        assert after_tris > 0
+        assert after_tris < before_tris
+
+        let .Some(g) = object_geometry(ctx, "SphereDec") else { assert false; return }
+        assert validate_geometry(g)
+    }
+}
+
+test "mesh sculpt inflate deflate and grab move sphere pole" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("sculpt-core")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let (sp1, si1) = uv_sphere_geometry(16, 12, 1.0)
+        let .Ok(_) = add_mesh(mut ctx, reg, "SculptIn", sp1, si1) else { assert false; return }
+        let .Some(g0) = object_geometry(ctx, "SculptIn") else { assert false; return }
+        let (z0, _) = top_pole_metrics(g0)
+        assert std.f64.abs(z0.to_f64() - 1.0) < 0.02
+        let in_strokes = ba_commands.jv.arr()
+        ba_commands.jv.push(mut in_strokes, sculpt_stroke("inflate", 0.0, 0.0, 1.0, 0.7, 0.5))
+        let .Ok(in_res) = run_sculpt(mut ctx, reg, "SculptIn", move in_strokes) else { assert false; return }
+        assert ba_commands.jv.u64_or(in_res, "strokes_applied", 0) == 1
+        assert ba_commands.jv.u64_or(in_res, "vertices_affected", 0) > 0
+        let .Some(g1) = object_geometry(ctx, "SculptIn") else { assert false; return }
+        let (z1, _) = top_pole_metrics(g1)
+        assert z1.to_f64() > z0.to_f64() + 0.01
+
+        let (sp2, si2) = uv_sphere_geometry(16, 12, 1.0)
+        let .Ok(_) = add_mesh(mut ctx, reg, "SculptOut", sp2, si2) else { assert false; return }
+        let .Some(go0) = object_geometry(ctx, "SculptOut") else { assert false; return }
+        let (oz0, _) = top_pole_metrics(go0)
+        let out_strokes = ba_commands.jv.arr()
+        ba_commands.jv.push(mut out_strokes, sculpt_stroke("deflate", 0.0, 0.0, 1.0, 0.7, 0.5))
+        let .Ok(out_res) = run_sculpt(mut ctx, reg, "SculptOut", move out_strokes) else { assert false; return }
+        assert ba_commands.jv.u64_or(out_res, "strokes_applied", 0) == 1
+        assert ba_commands.jv.u64_or(out_res, "vertices_affected", 0) > 0
+        let .Some(go1) = object_geometry(ctx, "SculptOut") else { assert false; return }
+        let (oz1, _) = top_pole_metrics(go1)
+        assert oz1.to_f64() < oz0.to_f64() - 0.01
+
+        let (sp3, si3) = uv_sphere_geometry(16, 12, 1.0)
+        let .Ok(_) = add_mesh(mut ctx, reg, "SculptGrab", sp3, si3) else { assert false; return }
+        let .Some(gg0) = object_geometry(ctx, "SculptGrab") else { assert false; return }
+        let (_, gx0) = top_pole_metrics(gg0)
+        let grab_strokes = ba_commands.jv.arr()
+        let gs = sculpt_stroke("grab", 0.0, 0.0, 1.0, 0.7, 1.0)
+        ba_commands.jv.set(mut gs, "delta", ba_commands.jv.f32_3_v([0.5, 0.0, 0.0]))
+        ba_commands.jv.push(mut grab_strokes, move gs)
+        let .Ok(grab_res) = run_sculpt(mut ctx, reg, "SculptGrab", move grab_strokes) else { assert false; return }
+        assert ba_commands.jv.u64_or(grab_res, "strokes_applied", 0) == 1
+        assert ba_commands.jv.u64_or(grab_res, "vertices_affected", 0) > 0
+        let .Some(gg1) = object_geometry(ctx, "SculptGrab") else { assert false; return }
+        let (_, gx1) = top_pole_metrics(gg1)
+        assert gx1.to_f64() - gx0.to_f64() > 0.05
+    }
+}
+
+test "mesh sculpt remaining brush tools apply on sphere" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("sculpt-tools")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let (sp, si) = uv_sphere_geometry(16, 12, 1.0)
+        let .Ok(_) = add_mesh(mut ctx, reg, "SculptTools", sp, si) else { assert false; return }
+        let strokes = ba_commands.jv.arr()
+        ba_commands.jv.push(mut strokes, sculpt_stroke("smooth", 0.0, 0.0, 1.0, 0.6, 0.2))
+        ba_commands.jv.push(mut strokes, sculpt_stroke("flatten", 0.0, 1.0, 0.0, 0.6, 0.2))
+        ba_commands.jv.push(mut strokes, sculpt_stroke("pinch", 1.0, 0.0, 0.0, 0.6, 0.2))
+        ba_commands.jv.push(mut strokes, sculpt_stroke("crease", -1.0, 0.0, 0.0, 0.6, 0.2))
+        ba_commands.jv.push(mut strokes, sculpt_stroke("ridge", 0.0, -1.0, 0.0, 0.6, 0.2))
+        ba_commands.jv.push(mut strokes, sculpt_stroke("clay", 0.0, 0.0, -1.0, 0.6, 0.2))
+        let .Ok(res) = run_sculpt(mut ctx, reg, "SculptTools", move strokes) else { assert false; return }
+        assert ba_commands.jv.u64_or(res, "strokes_applied", 0) == 6
+        assert ba_commands.jv.u64_or(res, "vertices_affected", 0) > 0
+        let .Some(g) = object_geometry(ctx, "SculptTools") else { assert false; return }
+        assert validate_geometry(g)
+    }
+}
+
+test "mesh compare identical shifted and writes heatmap png" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("compare")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "CmpA", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Ok(_) = add_mesh(mut ctx, reg, "CmpB", cube_positions_off(0.0, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let .Ok(same) = run_compare(mut ctx, reg, "CmpA", "CmpB", .None, 1.0) else { assert false; return }
+        let d_same = compare_max_mm(same)
+        assert d_same >= 0.0
+        assert d_same < 0.05
+
+        let .Ok(_) = add_mesh(mut ctx, reg, "CmpC", cube_positions_off(0.5, 0.0, 0.0), cube_indices()) else { assert false; return }
+        let heat_path = ba_commands.path.join(dir, "compare_heat.png")
+        let .Ok(shifted) = run_compare(mut ctx, reg, "CmpA", "CmpC", .Some(heat_path.clone()), 1.0) else { assert false; return }
+        let d_shift = compare_max_mm(shifted)
+        assert d_shift > 1.0
+        assert ba_commands.path.is_file(heat_path)
+
+        let .Ok(png_bytes) = ba_commands.path.read_bytes(heat_path) else { assert false; return }
+        assert png_bytes.len() > 8
+        let .Ok(img) = ba_commands.codec.img.decode_png_rgba8(png_bytes.view_of()) else { assert false; return }
+        assert img.width > 0
+        assert img.height > 0
+    }
+}

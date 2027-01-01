@@ -1,0 +1,2132 @@
+/// Unified pure-Blood image I/O: format detection and probing, IEC 61966-2-1 sRGB transfer,
+/// PNG/JPEG/BMP/TGA encoding, container decode via the image package with zero artificial caps,
+/// Radiance RGBE HDR decode/encode, PNM/PGM/PBM/PAM decode, and OpenEXR v2 RGBA/layer bridging.
+namespace ba_core.img_io
+
+@derive(Copy, Eq, Show)
+pub enum ImgFormat {
+    Png
+    Jpeg
+    Gif
+    Webp
+    Bmp
+    Qoi
+    Ppm
+    Tga
+    Tiff
+    Hdr
+    Exr
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImgInfo {
+    pub format: ImgFormat = .Png
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub channels: u8 = 0u8
+    pub has_alpha: bool = false
+    pub is_float: bool = false
+}
+
+pub struct Rgba8Image {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub pixels: Vec<u8> = []
+}
+
+pub struct Rgba32fImage {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub pixels: Vec<[f32; 4]> = []
+}
+
+pub struct ExrChannelF32 {
+    pub name: str = ""
+    pub samples: Vec<f32> = []
+}
+
+pub struct ExrLayerF32 {
+    pub name: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub channels: Vec<ExrChannelF32> = []
+}
+
+/// IEC 61966-2-1 sRGB encoding to scene-linear float.
+pub fn srgb_to_linear_f32(c: f32) -> f32 {
+    if c <= 0.0f32 {
+        0.0f32
+    } else if c <= 0.04045f32 {
+        c / 12.92f32
+    } else {
+        ((c + 0.055f32) / 1.055f32).pow(2.4f32)
+    }
+}
+
+/// IEC 61966-2-1 scene-linear float to sRGB encoding.
+pub fn linear_to_srgb_f32(c: f32) -> f32 {
+    if c <= 0.0f32 {
+        0.0f32
+    } else if c <= 0.0031308f32 {
+        c * 12.92f32
+    } else {
+        1.055f32 * c.pow(1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+pub fn srgb_u8_to_linear_f32(v: u8) -> f32 {
+    srgb_to_linear_f32(v.to_f32() / 255.0f32)
+}
+
+pub fn linear_f32_to_srgb_u8(c: f32) -> u8 {
+    if c.is_nan() || c <= 0.0f32 {
+        return 0u8
+    }
+    if c >= 1.0f32 {
+        return 255u8
+    }
+    let s = linear_to_srgb_f32(c) * 255.0f32
+    std.f32.round(s).to_u8()
+}
+
+pub fn encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    imgio_encode_png(width, height, 4u8, rgba, 6u8)
+}
+
+pub fn encode_png_rgb8(width: u32, height: u32, rgb: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    imgio_encode_png(width, height, 3u8, rgb, 2u8)
+}
+
+pub fn encode_png_gray8(width: u32, height: u32, gray: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    imgio_encode_png(width, height, 1u8, gray, 0u8)
+}
+
+pub fn encode_jpeg_rgba8(width: u32, height: u32, rgba: [u8], quality: u32) -> Result<Vec<u8>, ba_core.Error> {
+    let count = imgio_dims_count(width, height)?
+    let expected = imgio_mul(count, 4u64)?
+    if rgba.len() != expected {
+        return .Err(ba_core.err("JPEG RGBA buffer size does not match dimensions"))
+    }
+    let pixels: Vec<u8> = []
+    pixels.push_bytes(rgba)
+    let src = image.Image { w: width, h: height, pixels }
+    imgio_jpeg_encode(src, quality)
+}
+
+pub fn encode_bmp_rgba8(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    let count = imgio_dims_count(width, height)?
+    let image_bytes = imgio_mul(count, 4u64)?
+    if rgba.len() != image_bytes {
+        return .Err(ba_core.err("BMP RGBA buffer size does not match dimensions"))
+    }
+    if width > 0x7fff_ffffu32 || height > 0x7fff_ffffu32 {
+        return .Err(ba_core.err("BMP dimensions exceed signed 32-bit range"))
+    }
+    if image_bytes > 0xffff_ffffu64 {
+        return .Err(ba_core.err("BMP raster exceeds 32-bit file size"))
+    }
+    let offset: u64 = 122u64
+    let file_bytes = imgio_add(offset, image_bytes)?
+    if file_bytes > 0xffff_ffffu64 {
+        return .Err(ba_core.err("BMP file exceeds 32-bit file size"))
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(file_bytes)
+    {
+        let dst = out.view_of_mut()
+        dst[0] = 'B'
+        dst[1] = 'M'
+        std.bytes.store_u32_le_slice(mut dst, 2u64, file_bytes.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, 10u64, offset.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, 14u64, 108u32)
+        std.bytes.store_u32_le_slice(mut dst, 18u64, width)
+        std.bytes.store_u32_le_slice(mut dst, 22u64, height)
+        std.bytes.store_u16_le_slice(mut dst, 26u64, 1u16)
+        std.bytes.store_u16_le_slice(mut dst, 28u64, 32u16)
+        std.bytes.store_u32_le_slice(mut dst, 30u64, 3u32)
+        std.bytes.store_u32_le_slice(mut dst, 34u64, image_bytes.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, 38u64, 2835u32)
+        std.bytes.store_u32_le_slice(mut dst, 42u64, 2835u32)
+        std.bytes.store_u32_le_slice(mut dst, 54u64, 0x00ff_0000u32)
+        std.bytes.store_u32_le_slice(mut dst, 58u64, 0x0000_ff00u32)
+        std.bytes.store_u32_le_slice(mut dst, 62u64, 0x0000_00ffu32)
+        std.bytes.store_u32_le_slice(mut dst, 66u64, 0xff00_0000u32)
+        std.bytes.store_u32_le_slice(mut dst, 70u64, 0x7352_4742u32)
+        let w64 = width.to_u64()
+        let h64 = height.to_u64()
+        let row_bytes = imgio_mul(w64, 4u64)?
+        let row: u64 = 0u64
+        while row < h64 {
+            let src_row = (h64 - 1u64 - row) * row_bytes
+            let dst_row = offset + row * row_bytes
+            let x: u64 = 0u64
+            while x < w64 {
+                let si = src_row + x * 4u64
+                let di = dst_row + x * 4u64
+                dst[di] = rgba[si + 2u64]
+                dst[di + 1u64] = rgba[si + 1u64]
+                dst[di + 2u64] = rgba[si]
+                dst[di + 3u64] = rgba[si + 3u64]
+                x += 1u64
+            }
+            row += 1u64
+        }
+    }
+    .Ok(out)
+}
+
+pub fn encode_tga_rgba8(width: u32, height: u32, rgba: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    let count = imgio_dims_count(width, height)?
+    let image_bytes = imgio_mul(count, 4u64)?
+    if rgba.len() != image_bytes {
+        return .Err(ba_core.err("TGA RGBA buffer size does not match dimensions"))
+    }
+    if width > 65_535u32 || height > 65_535u32 {
+        return .Err(ba_core.err("TGA dimensions exceed 16-bit range"))
+    }
+    let out: Vec<u8> = []
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push(0u8)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    out.push(32u8)
+    out.push(8u8)
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let row: u64 = 0u64
+    while row < h64 {
+        let y = h64 - 1u64 - row
+        let x: u64 = 0u64
+        while x < w64 {
+            let si = (y * w64 + x) * 4u64
+            out.push(rgba[si + 2u64])
+            out.push(rgba[si + 1u64])
+            out.push(rgba[si])
+            out.push(rgba[si + 3u64])
+            x += 1u64
+        }
+        row += 1u64
+    }
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(b"TRUEVISION-XFILE.\x00")
+    .Ok(out)
+}
+
+pub fn guess_format(bytes: [u8]) -> Option<ImgFormat> {
+    let n = bytes.len()
+    if n >= 4u64 && std.bytes.eq(bytes[0..4], b"v/1\x01") { return .Some(.Exr) }
+    if n >= 8u64 && std.bytes.eq(bytes[0..8], b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if n >= 3u64 && bytes[0] == 0xffu8 && bytes[1] == 0xd8u8 && bytes[2] == 0xffu8 { return .Some(.Jpeg) }
+    if n >= 6u64 && (std.bytes.eq(bytes[0..6], b"GIF87a") || std.bytes.eq(bytes[0..6], b"GIF89a")) { return .Some(.Gif) }
+    if n >= 12u64 && std.bytes.eq(bytes[0..4], b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP") { return .Some(.Webp) }
+    if n >= 2u64 && bytes[0] == 'B' && bytes[1] == 'M' { return .Some(.Bmp) }
+    if n >= 4u64 && std.bytes.eq(bytes[0..4], b"qoif") { return .Some(.Qoi) }
+    if n >= 4u64 {
+        let tiff = (bytes[0] == 0x49u8 && bytes[1] == 0x49u8 && bytes[2] == 0x2au8 && bytes[3] == 0x00u8)
+            || (bytes[0] == 0x4du8 && bytes[1] == 0x4du8 && bytes[2] == 0x00u8 && bytes[3] == 0x2au8)
+        if tiff { return .Some(.Tiff) }
+    }
+    if std.bytes.starts_with(bytes, b"#?RADIANCE") || std.bytes.starts_with(bytes, b"#?RGBE") {
+        return .Some(.Hdr)
+    }
+    if n >= 3u64 && bytes[0] == 'P' && bytes[1] >= '1' && bytes[1] <= '7' {
+        let c = bytes[2]
+        if imgio_pnm_is_space(c) || c == 35u8 { return .Some(.Ppm) }
+    }
+    if imgio_is_tga(bytes) { return .Some(.Tga) }
+    .None
+}
+
+pub fn format_from_ext(ext: str) -> Option<ImgFormat> {
+    let trimmed = std.text.trim(ext)
+    let base: str = if trimmed.starts_with(".") {
+        trimmed[1..].clone()
+    } else {
+        trimmed.clone()
+    }
+    if std.text.eq_ignore_ascii_case(base, "png") { return .Some(.Png) }
+    if std.text.eq_ignore_ascii_case(base, "jpg")
+        || std.text.eq_ignore_ascii_case(base, "jpeg")
+        || std.text.eq_ignore_ascii_case(base, "jpe")
+        || std.text.eq_ignore_ascii_case(base, "jfif") { return .Some(.Jpeg) }
+    if std.text.eq_ignore_ascii_case(base, "gif") { return .Some(.Gif) }
+    if std.text.eq_ignore_ascii_case(base, "webp") { return .Some(.Webp) }
+    if std.text.eq_ignore_ascii_case(base, "bmp") || std.text.eq_ignore_ascii_case(base, "dib") {
+        return .Some(.Bmp)
+    }
+    if std.text.eq_ignore_ascii_case(base, "qoi") { return .Some(.Qoi) }
+    if std.text.eq_ignore_ascii_case(base, "ppm")
+        || std.text.eq_ignore_ascii_case(base, "pgm")
+        || std.text.eq_ignore_ascii_case(base, "pbm")
+        || std.text.eq_ignore_ascii_case(base, "pnm")
+        || std.text.eq_ignore_ascii_case(base, "pam") { return .Some(.Ppm) }
+    if std.text.eq_ignore_ascii_case(base, "tga") || std.text.eq_ignore_ascii_case(base, "targa") {
+        return .Some(.Tga)
+    }
+    if std.text.eq_ignore_ascii_case(base, "tif") || std.text.eq_ignore_ascii_case(base, "tiff") {
+        return .Some(.Tiff)
+    }
+    if std.text.eq_ignore_ascii_case(base, "hdr")
+        || std.text.eq_ignore_ascii_case(base, "rgbe")
+        || std.text.eq_ignore_ascii_case(base, "pic") { return .Some(.Hdr) }
+    if std.text.eq_ignore_ascii_case(base, "exr") { return .Some(.Exr) }
+    .None
+}
+
+pub fn probe(bytes: [u8]) -> Result<ImgInfo, ba_core.Error> {
+    let fmt = match guess_format(bytes) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("unknown image format")),
+    }
+    match fmt {
+        .Exr => imgio_probe_exr(bytes),
+        .Hdr => {
+            let hdr = imgio_hdr_parse_header(bytes)?
+            .Ok(ImgInfo {
+                format: .Hdr,
+                width: hdr.width,
+                height: hdr.height,
+                channels: 3u8,
+                has_alpha: false,
+                is_float: true,
+            })
+        },
+        .Ppm => {
+            let hdr = imgio_pnm_read_header(bytes)?
+            .Ok(ImgInfo {
+                format: .Ppm,
+                width: hdr.width,
+                height: hdr.height,
+                channels: hdr.channels,
+                has_alpha: hdr.channels == 2u8 || hdr.channels == 4u8,
+                is_float: false,
+            })
+        },
+        _ => {
+            let hdr = imgio_image_probe(bytes)?
+            .Ok(ImgInfo {
+                format: imgio_map_format(hdr.format),
+                width: hdr.w,
+                height: hdr.h,
+                channels: hdr.channels,
+                has_alpha: hdr.has_alpha,
+                is_float: false,
+            })
+        },
+    }
+}
+
+pub fn decode_rgba8(bytes: [u8]) -> Result<Rgba8Image, ba_core.Error> {
+    let fmt = match guess_format(bytes) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("unknown image format")),
+    }
+    match fmt {
+        .Exr => {
+            let img = decode_exr_rgba(bytes)?
+            imgio_rgba32f_to_rgba8(img)
+        },
+        .Hdr => {
+            let img = decode_hdr(bytes)?
+            imgio_rgba32f_to_rgba8(img)
+        },
+        .Ppm => {
+            let data = imgio_pnm_decode(bytes)?
+            imgio_pnm_to_rgba8(data)
+        },
+        _ => {
+            let img = imgio_decode_image(bytes)?
+            .Ok(Rgba8Image { width: img.w, height: img.h, pixels: move img.pixels })
+        },
+    }
+}
+
+pub fn decode_rgba32f(bytes: [u8], is_srgb: bool) -> Result<Rgba32fImage, ba_core.Error> {
+    let fmt = match guess_format(bytes) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("unknown image format")),
+    }
+    match fmt {
+        .Exr => decode_exr_rgba(bytes),
+        .Hdr => decode_hdr(bytes),
+        .Ppm => {
+            let data = imgio_pnm_decode(bytes)?
+            imgio_pnm_to_rgba32f(data, is_srgb)
+        },
+        .Png => {
+            if imgio_png_is_16bit(bytes) {
+                let wide = imgio_png_decode_16(bytes)?
+                imgio_image16_to_rgba32f(wide, is_srgb)
+            } else {
+                let img = imgio_decode_image(bytes)?
+                imgio_image8_to_rgba32f(img, is_srgb)
+            }
+        },
+        .Tiff => {
+            let wide_res: Result<image.Image16, image.Error> = try {
+                .Ok(image.tiff_decode_16(bytes, imgio_caps())?)
+            } catch {
+                e => .Err(e),
+            }
+            match wide_res {
+                .Ok(wide) => imgio_image16_to_rgba32f(wide, is_srgb),
+                .Err(.Unsupported) => {
+                    let img = imgio_decode_image(bytes)?
+                    imgio_image8_to_rgba32f(img, is_srgb)
+                },
+                .Err(e) => .Err(ba_core.from_img(e)),
+            }
+        },
+        _ => {
+            let img = imgio_decode_image(bytes)?
+            imgio_image8_to_rgba32f(img, is_srgb)
+        },
+    }
+}
+
+pub fn decode_hdr(bytes: [u8]) -> Result<Rgba32fImage, ba_core.Error> {
+    let hdr = imgio_hdr_parse_header(bytes)?
+    let count = imgio_dims_count(hdr.width, hdr.height)?
+    let w64 = hdr.width.to_u64()
+    let h64 = hdr.height.to_u64()
+    let nlines = if hdr.major_x { w64 } else { h64 }
+    let line_len = if hdr.major_x { h64 } else { w64 }
+    let line_bytes = imgio_mul(line_len, 4u64)?
+    let pixels: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, [0.0f32; 4])
+    {
+        let dst = pixels.view_of_mut()
+        let line_rgbe: Vec<u8> = Vec.zeroed_u8(line_bytes)
+        let at: u64 = hdr.data_at
+        let li: u64 = 0u64
+        while li < nlines {
+            at = imgio_hdr_decode_scanline(bytes, at, line_len, mut line_rgbe)?
+            let row_bytes = line_rgbe.view_of()
+            let j: u64 = 0u64
+            while j < line_len {
+                let bi = j * 4u64
+                let (r0, g0, b0) = imgio_rgbe_to_rgb(
+                    row_bytes[bi],
+                    row_bytes[bi + 1u64],
+                    row_bytes[bi + 2u64],
+                    row_bytes[bi + 3u64],
+                )
+                let r1 = r0 * hdr.exposure
+                let g1 = g0 * hdr.exposure
+                let b1 = b0 * hdr.exposure
+                let r: f32 = 0.0f32
+                let g: f32 = 0.0f32
+                let b: f32 = 0.0f32
+                if hdr.xyze {
+                    let (rr, gg, bb) = imgio_xyz_to_rgb(r1, g1, b1)
+                    r = rr
+                    g = gg
+                    b = bb
+                } else {
+                    r = r1
+                    g = g1
+                    b = b1
+                }
+                let x: u64 = 0u64
+                let y: u64 = 0u64
+                if hdr.major_x {
+                    x = if hdr.sx_plus { li } else { w64 - 1u64 - li }
+                    y = if hdr.sy_plus { h64 - 1u64 - j } else { j }
+                } else {
+                    y = if hdr.sy_plus { h64 - 1u64 - li } else { li }
+                    x = if hdr.sx_plus { j } else { w64 - 1u64 - j }
+                }
+                dst[y * w64 + x] = [r, g, b, 1.0f32]
+                j += 1u64
+            }
+            li += 1u64
+        }
+    }
+    .Ok(Rgba32fImage { width: hdr.width, height: hdr.height, pixels: move pixels })
+}
+
+pub fn encode_hdr(img: Rgba32fImage) -> Result<Vec<u8>, ba_core.Error> {
+    let count = imgio_dims_count(img.width, img.height)?
+    if img.pixels.len() != count {
+        return .Err(ba_core.err("HDR pixel buffer size does not match dimensions"))
+    }
+    let w64 = img.width.to_u64()
+    let h64 = img.height.to_u64()
+    let out: Vec<u8> = []
+    out.push_bytes(b"#?RADIANCE\n")
+    out.push_bytes(b"FORMAT=32-bit_rle_rgbe\n")
+    out.push_bytes(b"\n")
+    out.push_str("-Y ${img.height} +X ${img.width}\n")
+    let scan: Vec<u8> = Vec.zeroed_u8(imgio_mul(w64, 4u64)?)
+    let row: u64 = 0u64
+    while row < h64 {
+        {
+            let dst = scan.view_of_mut()
+            let x: u64 = 0u64
+            while x < w64 {
+                let p = img.pixels[row * w64 + x]
+                let rgbe = imgio_f32_to_rgbe(p[0], p[1], p[2])
+                let bi = x * 4u64
+                dst[bi] = rgbe[0]
+                dst[bi + 1u64] = rgbe[1]
+                dst[bi + 2u64] = rgbe[2]
+                dst[bi + 3u64] = rgbe[3]
+                x += 1u64
+            }
+        }
+        imgio_hdr_encode_scanline(mut out, scan, w64)
+        row += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn decode_exr_rgba(bytes: [u8]) -> Result<Rgba32fImage, ba_core.Error> {
+    let layers = decode_exr_layers(bytes)?
+    if layers.len() == 0u64 {
+        return .Err(ba_core.err("EXR image has no layers"))
+    }
+    let pick: u64 = 0u64
+    let li: u64 = 0u64
+    while li < layers.len() {
+        let lv = match layers.get_view(li) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("EXR layer index out of range")),
+        }
+        let found_color = false
+        let k: u64 = 0u64
+        while k < lv.channels.len() {
+            let c = match lv.channels.get_view(k) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("EXR channel index out of range")),
+            }
+            if imgio_exr_base_is(c.name, "R")
+                || imgio_exr_base_is(c.name, "G")
+                || imgio_exr_base_is(c.name, "B")
+                || imgio_exr_base_is(c.name, "Y") {
+                found_color = true
+                break
+            }
+            k += 1u64
+        }
+        if found_color {
+            pick = li
+            break
+        }
+        li += 1u64
+    }
+    let lyr = match layers.get_cloned(pick) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("EXR layer selection failed")),
+    }
+    let count = imgio_dims_count(lyr.width, lyr.height)?
+    let idx_r: Option<u64> = .None
+    let idx_g: Option<u64> = .None
+    let idx_b: Option<u64> = .None
+    let idx_a: Option<u64> = .None
+    let idx_y: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < lyr.channels.len() {
+        let c = match lyr.channels.get_view(k) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("EXR channel index out of range")),
+        }
+        if idx_r is .None && imgio_exr_base_is(c.name, "R") { idx_r = .Some(k) }
+        else if idx_g is .None && imgio_exr_base_is(c.name, "G") { idx_g = .Some(k) }
+        else if idx_b is .None && imgio_exr_base_is(c.name, "B") { idx_b = .Some(k) }
+        else if idx_a is .None && imgio_exr_base_is(c.name, "A") { idx_a = .Some(k) }
+        else if idx_y is .None && imgio_exr_base_is(c.name, "Y") { idx_y = .Some(k) }
+        k += 1u64
+    }
+    let has_rgb = idx_r is .Some(_) || idx_g is .Some(_) || idx_b is .Some(_)
+    let has_y = idx_y is .Some(_)
+    let has_a = idx_a is .Some(_)
+    let chs = lyr.channels.view_of()
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        if has_rgb || has_y {
+            let yv = if has_y { imgio_exr_sample(chs, idx_y, i) } else { 0.0f32 }
+            let r = if idx_r is .Some(_) { imgio_exr_sample(chs, idx_r, i) } else if has_y { yv } else { 0.0f32 }
+            let g = if idx_g is .Some(_) { imgio_exr_sample(chs, idx_g, i) } else if has_y { yv } else { 0.0f32 }
+            let b = if idx_b is .Some(_) { imgio_exr_sample(chs, idx_b, i) } else if has_y { yv } else { 0.0f32 }
+            let a = if has_a { imgio_exr_sample(chs, idx_a, i) } else { 1.0f32 }
+            out.push([r, g, b, a])
+        } else if lyr.channels.len() == 1u64 {
+            let v = imgio_exr_sample(chs, .Some(0u64), i)
+            if has_a {
+                out.push([0.0f32, 0.0f32, 0.0f32, v])
+            } else {
+                out.push([v, v, v, 1.0f32])
+            }
+        } else {
+            let v = if lyr.channels.len() > 0u64 {
+                imgio_exr_sample(chs, .Some(0u64), i)
+            } else {
+                0.0f32
+            }
+            let a = if has_a { imgio_exr_sample(chs, idx_a, i) } else { 1.0f32 }
+            out.push([v, v, v, a])
+        }
+        i += 1u64
+    }
+    .Ok(Rgba32fImage { width: lyr.width, height: lyr.height, pixels: out })
+}
+
+pub fn decode_exr_layers(bytes: [u8]) -> Result<Vec<ExrLayerF32>, ba_core.Error> {
+    let src = imgio_exr_decode(bytes)?
+    let multipart = src.parts.len() > 1u64
+    let layers: Vec<ExrLayerF32> = []
+    for part in move src.parts {
+        let part_name: str = match part.header.name.clone() {
+            .Some(n) => n,
+            .None => "",
+        }
+        let lvl_w: u32 = 0u32
+        let lvl_h: u32 = 0u32
+        let lvl_channels: Vec<ba_core.exr.ChannelData> = []
+        let have = false
+        for lv in move part.levels {
+            if !have && lv.level_x == 0u32 && lv.level_y == 0u32 {
+                lvl_w = lv.width
+                lvl_h = lv.height
+                lvl_channels = lv.channels
+                have = true
+                break
+            }
+        }
+        if !have {
+            return .Err(ba_core.err("EXR part has no base level"))
+        }
+        if lvl_channels.len() == 0u64 {
+            return .Err(ba_core.err("EXR layer has no channels"))
+        }
+        let count = imgio_dims_count(lvl_w, lvl_h)?
+        let groups: Vec<ImgioExrGroup> = []
+        for cd in move lvl_channels {
+            let (prefix, base) = imgio_split_exr_name(cd.name)
+            let gname: str = if multipart {
+                if part_name.is_empty() {
+                    prefix.clone()
+                } else if prefix.is_empty() || prefix == part_name {
+                    part_name.clone()
+                } else {
+                    "${part_name}.${prefix}"
+                }
+            } else if !prefix.is_empty() {
+                prefix.clone()
+            } else if !part_name.is_empty() {
+                part_name.clone()
+            } else {
+                ""
+            }
+            let sample_vec = imgio_exr_channel_to_f32(cd.pixel_type, cd.samples.view_of(), count)?
+            let gi: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < groups.len() {
+                if groups[j].name == gname {
+                    gi = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            let chan = ExrChannelF32 { name: base, samples: sample_vec }
+            match gi {
+                .Some(idx) => groups[idx].channels.push(chan),
+                .None => {
+                    let gchans: Vec<ExrChannelF32> = []
+                    gchans.push(chan)
+                    groups.push(ImgioExrGroup { name: gname, channels: gchans })
+                },
+            }
+        }
+        for g in move groups {
+            layers.push(ExrLayerF32 { name: g.name, width: lvl_w, height: lvl_h, channels: g.channels })
+        }
+    }
+    .Ok(layers)
+}
+
+pub fn encode_exr_rgba(
+    width: u32,
+    height: u32,
+    pixels: [[f32; 4]],
+    layer_name: str,
+    zip: bool,
+) -> Result<Vec<u8>, ba_core.Error> {
+    let count = imgio_dims_count(width, height)?
+    if pixels.len() != count {
+        return .Err(ba_core.err("EXR pixel buffer size does not match dimensions"))
+    }
+    let r_samples: Vec<f32> = Vec.with_capacity<f32>(count)
+    let g_samples: Vec<f32> = Vec.with_capacity<f32>(count)
+    let b_samples: Vec<f32> = Vec.with_capacity<f32>(count)
+    let a_samples: Vec<f32> = Vec.with_capacity<f32>(count)
+    for p in pixels {
+        r_samples.push(p[0])
+        g_samples.push(p[1])
+        b_samples.push(p[2])
+        a_samples.push(p[3])
+    }
+    let channels: Vec<ExrChannelF32> = []
+    channels.push(ExrChannelF32 { name: "R", samples: r_samples })
+    channels.push(ExrChannelF32 { name: "G", samples: g_samples })
+    channels.push(ExrChannelF32 { name: "B", samples: b_samples })
+    channels.push(ExrChannelF32 { name: "A", samples: a_samples })
+    encode_exr_channels(width, height, channels, layer_name, zip)
+}
+
+pub fn encode_exr_channels(
+    width: u32,
+    height: u32,
+    channels: [ExrChannelF32],
+    layer_name: str,
+    zip: bool,
+) -> Result<Vec<u8>, ba_core.Error> {
+    let count = imgio_dims_count(width, height)?
+    if width > 0x8000_0000u32 || height > 0x8000_0000u32 {
+        return .Err(ba_core.err("EXR dimensions exceed int32 data window range"))
+    }
+    if channels.len() == 0u64 {
+        return .Err(ba_core.err("EXR encoder requires at least one channel"))
+    }
+    let encs: Vec<ImgioEncChan> = []
+    let i: u64 = 0u64
+    while i < channels.len() {
+        let c = channels[i]
+        if c.samples.len() != count {
+            return .Err(ba_core.err("EXR channel sample count does not match dimensions"))
+        }
+        let fname = imgio_layer_chan_name(layer_name, c.name)
+        let j: u64 = 0u64
+        while j < encs.len() {
+            if encs[j].name == fname {
+                return .Err(ba_core.err("EXR channel names must be unique"))
+            }
+            j += 1u64
+        }
+        let byte_len = imgio_mul(count, 4u64)?
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+        let k: u64 = 0u64
+        while k < c.samples.len() {
+            let v = c.samples[k]
+            bytes.push_u32_le(v.to_bits())
+            k += 1u64
+        }
+        encs.push(ImgioEncChan { name: fname, bytes })
+        i += 1u64
+    }
+    encs.sort_by { a, b => a.name.cmp(b.name) }
+    let h_channels: Vec<ba_core.exr.Channel> = []
+    let l_channels: Vec<ba_core.exr.ChannelData> = []
+    for c in move encs {
+        let nm = c.name
+        h_channels.push(ba_core.exr.Channel {
+            name: nm.clone(),
+            pixel_type: .Float,
+            p_linear: false,
+            x_sampling: 1i32,
+            y_sampling: 1i32,
+        })
+        l_channels.push(ba_core.exr.ChannelData {
+            name: nm,
+            pixel_type: .Float,
+            samples: c.bytes,
+        })
+    }
+    let box = ba_core.exr.Box2i {
+        min_x: 0i32,
+        min_y: 0i32,
+        max_x: (width - 1u32).to_i32(),
+        max_y: (height - 1u32).to_i32(),
+    }
+    let comp: ba_core.exr.Compression = if zip { .Zip } else { .Uncompressed }
+    let header = ba_core.exr.Header.new()
+    header.channels = h_channels
+    header.compression = comp
+    header.data_window = box
+    header.display_window = box
+    let level = ba_core.exr.Level {
+        level_x: 0u32,
+        level_y: 0u32,
+        width,
+        height,
+        channels: l_channels,
+    }
+    let levels: Vec<ba_core.exr.Level> = []
+    levels.push(level)
+    let img = ba_core.exr.Image.new()
+    img.parts.push(ba_core.exr.Part { header, levels })
+    let opts = ba_core.exr.Options {
+        compression: .Some(comp),
+        line_order: .None,
+        dwa_compression_level: .None,
+    }
+    imgio_exr_encode(img, opts)
+}
+
+pub fn resize_rgba8(img: Rgba8Image, out_w: u32, out_h: u32) -> Result<Rgba8Image, ba_core.Error> {
+    let count = imgio_dims_count(img.width, img.height)?
+    let expected = imgio_mul(count, 4u64)?
+    if img.pixels.len() != expected {
+        return .Err(ba_core.err("RGBA buffer size does not match dimensions"))
+    }
+    let src_pixels = img.pixels.clone()
+    let src = image.Image { w: img.width, h: img.height, pixels: src_pixels }
+    let out = imgio_resize_with_cap(src, out_w, out_h)?
+    .Ok(Rgba8Image { width: out.w, height: out.h, pixels: move out.pixels })
+}
+
+pub fn save_png_rgba8(path: str, img: Rgba8Image) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let bytes = encode_png_rgba8(img.width, img.height, img.pixels)?
+    ba_core.fs_write(path, bytes)?
+    .Ok(())
+}
+
+pub fn save_exr_rgba(path: str, img: Rgba32fImage, layer_name: str, zip: bool) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let bytes = encode_exr_rgba(img.width, img.height, img.pixels, layer_name, zip)?
+    ba_core.fs_write(path, bytes)?
+    .Ok(())
+}
+
+pub fn save_exr_channels(
+    path: str,
+    width: u32,
+    height: u32,
+    channels: [ExrChannelF32],
+    layer_name: str,
+    zip: bool,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let bytes = encode_exr_channels(width, height, channels, layer_name, zip)?
+    ba_core.fs_write(path, bytes)?
+    .Ok(())
+}
+
+pub fn load_rgba8(path: str) -> Result<Rgba8Image, ba_core.Error> needs { std.sys.Fs } {
+    let bytes = ba_core.fs_read(path)?
+    decode_rgba8(bytes)
+}
+
+pub fn load_rgba32f(path: str, is_srgb: bool) -> Result<Rgba32fImage, ba_core.Error> needs { std.sys.Fs } {
+    let bytes = ba_core.fs_read(path)?
+    decode_rgba32f(bytes, is_srgb)
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv struct ImgioExrGroup {
+    priv name: str
+    priv channels: Vec<ExrChannelF32>
+}
+
+priv struct ImgioEncChan {
+    priv name: str
+    priv bytes: Vec<u8>
+}
+
+priv struct ImgioHdrHeader {
+    priv width: u32
+    priv height: u32
+    priv xyze: bool
+    priv exposure: f32
+    priv major_x: bool
+    priv sx_plus: bool
+    priv sy_plus: bool
+    priv data_at: u64
+}
+
+priv struct ImgioPnmHeader {
+    priv width: u32
+    priv height: u32
+    priv channels: u8
+    priv maxval: u32
+    priv kind: u8
+    priv ascii: bool
+    priv data_at: u64
+}
+
+priv struct ImgioPnmData {
+    priv width: u32
+    priv height: u32
+    priv channels: u8
+    priv maxval: u32
+    priv samples: Vec<u16>
+}
+
+priv fn imgio_caps() -> image.Caps {
+    image.Caps { max_pixels: std.u64.MAX, max_chunks: std.u64.MAX }
+}
+
+priv fn imgio_exr_limits() -> ba_core.exr.Limits {
+    ba_core.exr.Limits {
+        max_width: std.u32.MAX,
+        max_height: std.u32.MAX,
+        max_pixels: std.u64.MAX,
+        max_parts: std.u32.MAX,
+        max_channels: std.u32.MAX,
+        max_chunk_bytes: std.u64.MAX,
+        max_attributes: std.u32.MAX,
+        max_attribute_bytes: std.u64.MAX,
+        max_levels: std.u32.MAX,
+        max_name_bytes: std.u64.MAX,
+    }
+}
+
+priv fn imgio_mul(a: u64, b: u64) -> Result<u64, ba_core.Error> {
+    match ba_core.checked_mul_u64(a, b) {
+        .Some(v) => .Ok(v),
+        .None => .Err(ba_core.err("image size overflow")),
+    }
+}
+
+priv fn imgio_add(a: u64, b: u64) -> Result<u64, ba_core.Error> {
+    if a > std.u64.MAX - b {
+        return .Err(ba_core.err("image size overflow"))
+    }
+    .Ok(a + b)
+}
+
+priv fn imgio_dims_count(width: u32, height: u32) -> Result<u64, ba_core.Error> {
+    if width == 0u32 || height == 0u32 {
+        return .Err(ba_core.err("invalid zero image dimensions"))
+    }
+    imgio_mul(width.to_u64(), height.to_u64())
+}
+
+priv fn imgio_decode_image(bytes: [u8]) -> Result<image.Image, ba_core.Error> {
+    try {
+        .Ok(image.decode(bytes, imgio_caps())?)
+    } catch {
+        e => .Err(ba_core.from_img(e)),
+    }
+}
+
+priv fn imgio_png_decode_16(bytes: [u8]) -> Result<image.Image16, ba_core.Error> {
+    try {
+        .Ok(image.png_decode_16(bytes, imgio_caps())?)
+    } catch {
+        e => .Err(ba_core.from_img(e)),
+    }
+}
+
+priv fn imgio_image_probe(bytes: [u8]) -> Result<image.Header, ba_core.Error> {
+    match image.probe(bytes, imgio_caps()) {
+        .Some(h) => .Ok(h),
+        .None => .Err(ba_core.err("invalid or unsupported image data")),
+    }
+}
+
+priv fn imgio_jpeg_encode(src: image.Image, quality: u32) -> Result<Vec<u8>, ba_core.Error> {
+    try {
+        .Ok(image.jpeg_encode(src, quality)?)
+    } catch {
+        e => .Err(ba_core.from_img(e)),
+    }
+}
+
+priv fn imgio_exr_decode(bytes: [u8]) -> Result<ba_core.exr.Image, ba_core.Error> {
+    try {
+        .Ok(ba_core.exr.decode(bytes, imgio_exr_limits())?)
+    } catch {
+        e => .Err(ba_core.from_exr(e)),
+    }
+}
+
+priv fn imgio_exr_encode(img: ba_core.exr.Image, opts: ba_core.exr.Options) -> Result<Vec<u8>, ba_core.Error> {
+    try {
+        .Ok(ba_core.exr.encode(img, opts)?)
+    } catch {
+        e => .Err(ba_core.from_exr(e)),
+    }
+}
+
+priv fn imgio_resize_with_cap(src: image.Image, out_w: u32, out_h: u32) -> Result<image.Image, ba_core.Error> {
+    try {
+        .Ok(image.resize_with_cap(src, out_w, out_h, std.u64.MAX)?)
+    } catch {
+        e => .Err(ba_core.from_img(e)),
+    }
+}
+
+priv fn imgio_map_format(f: image.Format) -> ImgFormat {
+    match f {
+        .Png => .Png,
+        .Jpeg => .Jpeg,
+        .Gif => .Gif,
+        .Webp => .Webp,
+        .Bmp => .Bmp,
+        .Qoi => .Qoi,
+        .Ppm => .Ppm,
+        .Tga => .Tga,
+        .Tiff => .Tiff,
+    }
+}
+
+priv fn imgio_is_tga(bytes: [u8]) -> bool {
+    if bytes.len() < 18u64 { return false }
+    let id_len = bytes[0].to_u64()
+    let cmap_type = bytes[1]
+    let img_type = bytes[2]
+    if cmap_type > 1u8 { return false }
+    let is_cmap = img_type == 1u8 || img_type == 9u8
+    let is_true = img_type == 2u8 || img_type == 10u8
+    let is_gray = img_type == 3u8 || img_type == 11u8
+    if !(is_cmap || is_true || is_gray) { return false }
+    let cmap_len = std.bytes.load_u16_le(bytes, 5u64).to_u64()
+    let cmap_depth = bytes[7].to_u64()
+    let width = std.bytes.load_u16_le(bytes, 12u64)
+    let height = std.bytes.load_u16_le(bytes, 14u64)
+    let depth = bytes[16].to_u64()
+    if width == 0u16 || height == 0u16 { return false }
+    if depth != 8u64 && depth != 16u64 && depth != 24u64 && depth != 32u64 { return false }
+    let hdr = 18u64 + id_len
+    if hdr > bytes.len() { return false }
+    if cmap_type == 1u8 {
+        if cmap_depth < 8u64 || cmap_depth > 32u64 { return false }
+        let entry = (cmap_depth + 7u64) / 8u64
+        let pal = cmap_len * entry
+        hdr = hdr + pal
+        if hdr > bytes.len() { return false }
+    }
+    if is_cmap {
+        if cmap_type != 1u8 || cmap_len == 0u64 || (depth != 8u64 && depth != 16u64) { return false }
+    } else if is_true {
+        if cmap_type != 0u8 || depth < 16u64 { return false }
+    } else {
+        if cmap_type != 0u8 || (depth != 8u64 && depth != 16u64) { return false }
+    }
+    if hdr >= bytes.len() { return false }
+    true
+}
+
+priv fn imgio_png_is_16bit(bytes: [u8]) -> bool {
+    if bytes.len() < 26u64 { return false }
+    if !std.bytes.eq(bytes[0..8], b"\x89PNG\r\n\x1a\n") { return false }
+    if bytes[24] != 16u8 { return false }
+    let c = bytes[25]
+    c == 0u8 || c == 2u8 || c == 4u8 || c == 6u8
+}
+
+priv fn imgio_rgba32f_to_rgba8(src: Rgba32fImage) -> Result<Rgba8Image, ba_core.Error> {
+    let count = imgio_dims_count(src.width, src.height)?
+    if src.pixels.len() != count {
+        return .Err(ba_core.err("float pixel buffer size does not match dimensions"))
+    }
+    let byte_len = imgio_mul(count, 4u64)?
+    let out: Vec<u8> = Vec.zeroed_u8(byte_len)
+    {
+        let dst = out.view_of_mut()
+        let i: u64 = 0u64
+        while i < count {
+            let p = src.pixels[i]
+            let bi = i * 4u64
+            dst[bi] = linear_f32_to_srgb_u8(p[0])
+            dst[bi + 1u64] = linear_f32_to_srgb_u8(p[1])
+            dst[bi + 2u64] = linear_f32_to_srgb_u8(p[2])
+            dst[bi + 3u64] = imgio_unit_to_u8(p[3])
+            i += 1u64
+        }
+    }
+    .Ok(Rgba8Image { width: src.width, height: src.height, pixels: move out })
+}
+
+priv fn imgio_unit_to_u8(c: f32) -> u8 {
+    if c.is_nan() || c <= 0.0f32 { return 0u8 }
+    if c >= 1.0f32 { return 255u8 }
+    std.f32.round(c * 255.0f32).to_u8()
+}
+
+priv fn imgio_image8_to_rgba32f(src: image.Image, is_srgb: bool) -> Result<Rgba32fImage, ba_core.Error> {
+    let count = imgio_dims_count(src.w, src.h)?
+    let expected = imgio_mul(count, 4u64)?
+    if src.pixels.len() != expected {
+        return .Err(ba_core.err("decoded RGBA buffer size mismatch"))
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+    let px = src.pixels.view_of()
+    let i: u64 = 0u64
+    while i < count {
+        let bi = i * 4u64
+        let r0 = px[bi].to_f32() / 255.0f32
+        let g0 = px[bi + 1u64].to_f32() / 255.0f32
+        let b0 = px[bi + 2u64].to_f32() / 255.0f32
+        let a = px[bi + 3u64].to_f32() / 255.0f32
+        let r = if is_srgb { srgb_to_linear_f32(r0) } else { r0 }
+        let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+        let b = if is_srgb { srgb_to_linear_f32(b0) } else { b0 }
+        out.push([r, g, b, a])
+        i += 1u64
+    }
+    .Ok(Rgba32fImage { width: src.w, height: src.h, pixels: out })
+}
+
+priv fn imgio_image16_to_rgba32f(src: image.Image16, is_srgb: bool) -> Result<Rgba32fImage, ba_core.Error> {
+    let count = imgio_dims_count(src.width, src.height)?
+    let ch = image.ColorType.channels(src.color).to_u64()
+    let expected = imgio_mul(count, ch)?
+    if src.samples.len() != expected {
+        return .Err(ba_core.err("decoded 16-bit buffer size mismatch"))
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+    let samples = src.samples.view_of()
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * ch
+        match src.color {
+            .Gray => {
+                let g0 = samples[base].to_f32() / 65535.0f32
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                out.push([g, g, g, 1.0f32])
+            },
+            .GrayAlpha => {
+                let g0 = samples[base].to_f32() / 65535.0f32
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                let a = samples[base + 1u64].to_f32() / 65535.0f32
+                out.push([g, g, g, a])
+            },
+            .Rgb => {
+                let r0 = samples[base].to_f32() / 65535.0f32
+                let g0 = samples[base + 1u64].to_f32() / 65535.0f32
+                let b0 = samples[base + 2u64].to_f32() / 65535.0f32
+                let r = if is_srgb { srgb_to_linear_f32(r0) } else { r0 }
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                let b = if is_srgb { srgb_to_linear_f32(b0) } else { b0 }
+                out.push([r, g, b, 1.0f32])
+            },
+            .Rgba => {
+                let r0 = samples[base].to_f32() / 65535.0f32
+                let g0 = samples[base + 1u64].to_f32() / 65535.0f32
+                let b0 = samples[base + 2u64].to_f32() / 65535.0f32
+                let a = samples[base + 3u64].to_f32() / 65535.0f32
+                let r = if is_srgb { srgb_to_linear_f32(r0) } else { r0 }
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                let b = if is_srgb { srgb_to_linear_f32(b0) } else { b0 }
+                out.push([r, g, b, a])
+            },
+        }
+        i += 1u64
+    }
+    .Ok(Rgba32fImage { width: src.width, height: src.height, pixels: out })
+}
+
+priv fn imgio_encode_png(
+    width: u32,
+    height: u32,
+    channels: u8,
+    data: [u8],
+    color_type: u8,
+) -> Result<Vec<u8>, ba_core.Error> {
+    let count = imgio_dims_count(width, height)?
+    let expected = imgio_mul(count, channels.to_u64())?
+    if data.len() != expected {
+        return .Err(ba_core.err("PNG sample buffer size does not match dimensions"))
+    }
+    let row_bytes = imgio_mul(width.to_u64(), channels.to_u64())?
+    let stride = imgio_add(row_bytes, 1u64)?
+    let raw_len = imgio_mul(height.to_u64(), stride)?
+    let raw: Vec<u8> = Vec.zeroed_u8(raw_len)
+    {
+        let dst = raw.view_of_mut()
+        let y: u64 = 0u64
+        while y < height.to_u64() {
+            let dst_off = y * stride
+            dst[dst_off] = 0u8
+            let src_off = y * row_bytes
+            let _ = std.slice.copy_bytes(
+                mut dst[dst_off + 1u64..dst_off + 1u64 + row_bytes],
+                data[src_off..src_off + row_bytes],
+            )
+            y += 1u64
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw)
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = [0u8; 13]
+    std.bytes.store_u32_be_slice(mut ihdr, 0u64, width)
+    std.bytes.store_u32_be_slice(mut ihdr, 4u64, height)
+    ihdr[8] = 8u8
+    ihdr[9] = color_type
+    imgio_png_chunk(mut out, b"IHDR", ihdr)
+    imgio_png_chunk(mut out, b"IDAT", compressed)
+    imgio_png_chunk(mut out, b"IEND", [])
+    .Ok(out)
+}
+
+priv fn imgio_png_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+// ---------------------------------------------------------------------------
+// Radiance RGBE HDR
+// ---------------------------------------------------------------------------
+
+priv fn imgio_read_line(bytes: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    if at >= bytes.len() { return .None }
+    let nl = std.bytes.find_byte(bytes, at, bytes.len(), 10u8)
+    let end = nl
+    let next = if nl < bytes.len() { nl + 1u64 } else { nl }
+    if end > at && bytes[end - 1u64] == 13u8 { end -= 1u64 }
+    .Some((at, end, next))
+}
+
+priv fn imgio_trim_end(bytes: [u8], start: u64, end_in: u64) -> u64 {
+    let end = end_in
+    while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn imgio_parse_u64_range(bytes: [u8], start_in: u64, end: u64) -> Result<u64, ba_core.Error> {
+    let start = start_in
+    if start >= end {
+        return .Err(ba_core.err("empty integer token"))
+    }
+    let v: u64 = 0u64
+    while start < end {
+        let c = bytes[start]
+        if c < 48u8 || c > 57u8 {
+            return .Err(ba_core.err("invalid integer token"))
+        }
+        let d = (c - 48u8).to_u64()
+        if v > (std.u64.MAX - d) / 10u64 {
+            return .Err(ba_core.err("integer token overflow"))
+        }
+        v = v * 10u64 + d
+        start += 1u64
+    }
+    .Ok(v)
+}
+
+priv fn imgio_parse_f32_bytes(bytes: [u8]) -> Result<f32, ba_core.Error> {
+    try {
+        .Ok(std.num.parse_f32_bytes(bytes)?)
+    } catch {
+        std.Malformed => .Err(ba_core.err("invalid floating-point token")),
+    }
+}
+
+priv fn imgio_hdr_next_token(bytes: [u8], at_in: u64) -> Option<(u64, u64, u64)> {
+    let at = at_in
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == 32u8 || c == 9u8 || c == 13u8 { at += 1u64 } else { break }
+    }
+    if at >= bytes.len() { return .None }
+    let start = at
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == 32u8 || c == 9u8 || c == 13u8 { break }
+        at += 1u64
+    }
+    .Some((start, at, at))
+}
+
+priv fn imgio_hdr_parse_header(bytes: [u8]) -> Result<ImgioHdrHeader, ba_core.Error> {
+    let first = match imgio_read_line(bytes, 0u64) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("empty HDR file")),
+    }
+    let at = first.2
+    let fline = bytes[first.0..first.1]
+    let is_rad = std.bytes.starts_with(fline, b"#?RADIANCE")
+    let is_rgbe = std.bytes.starts_with(fline, b"#?RGBE")
+    if !is_rad && !is_rgbe {
+        return .Err(ba_core.err("invalid Radiance HDR signature"))
+    }
+    let exposure: f32 = 1.0f32
+    let xyze = false
+    while true {
+        let ln = match imgio_read_line(bytes, at) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("truncated HDR header")),
+        }
+        at = ln.2
+        let line = bytes[ln.0..ln.1]
+        if line.len() == 0u64 {
+            break
+        }
+        if std.bytes.starts_with(line, b"FORMAT=") {
+            let end = imgio_trim_end(line, 7u64, line.len())
+            let val = line[7u64..end]
+            if std.bytes.eq(val, b"32-bit_rle_rgbe") {
+                xyze = false
+            } else if std.bytes.eq(val, b"32-bit_rle_xyze") {
+                xyze = true
+            } else {
+                return .Err(ba_core.err("unsupported Radiance HDR format"))
+            }
+        } else if std.bytes.starts_with(line, b"EXPOSURE=") {
+            let end = imgio_trim_end(line, 9u64, line.len())
+            let ev = imgio_parse_f32_bytes(line[9u64..end])?
+            exposure = exposure * ev
+        }
+    }
+    if at >= bytes.len() {
+        return .Err(ba_core.err("missing HDR resolution line"))
+    }
+    let rl = match imgio_read_line(bytes, at) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing HDR resolution line")),
+    }
+    at = rl.2
+    let rline = bytes[rl.0..rl.1]
+    let t1 = match imgio_hdr_next_token(rline, 0u64) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("invalid HDR resolution line")),
+    }
+    let t2 = match imgio_hdr_next_token(rline, t1.2) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("invalid HDR resolution line")),
+    }
+    let t3 = match imgio_hdr_next_token(rline, t2.2) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("invalid HDR resolution line")),
+    }
+    let t4 = match imgio_hdr_next_token(rline, t3.2) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("invalid HDR resolution line")),
+    }
+    if t1.1 - t1.0 != 2u64 || t3.1 - t3.0 != 2u64 {
+        return .Err(ba_core.err("invalid HDR axis token"))
+    }
+    let s1 = rline[t1.0]
+    let a1 = rline[t1.0 + 1u64]
+    let s2 = rline[t3.0]
+    let a2 = rline[t3.0 + 1u64]
+    let sign1_plus = s1 == 43u8
+    let sign2_plus = s2 == 43u8
+    if !sign1_plus && s1 != 45u8 { return .Err(ba_core.err("invalid HDR axis sign")) }
+    if !sign2_plus && s2 != 45u8 { return .Err(ba_core.err("invalid HDR axis sign")) }
+    let axis1_x = a1 == 88u8 || a1 == 120u8
+    let axis1_y = a1 == 89u8 || a1 == 121u8
+    let axis2_x = a2 == 88u8 || a2 == 120u8
+    let axis2_y = a2 == 89u8 || a2 == 121u8
+    if !(axis1_x || axis1_y) || !(axis2_x || axis2_y) {
+        return .Err(ba_core.err("invalid HDR axis"))
+    }
+    if axis1_x && axis2_x { return .Err(ba_core.err("duplicate HDR axis")) }
+    if axis1_y && axis2_y { return .Err(ba_core.err("duplicate HDR axis")) }
+    let v1 = imgio_parse_u64_range(rline, t2.0, t2.1)?
+    let v2 = imgio_parse_u64_range(rline, t4.0, t4.1)?
+    let max_dim = std.u32.MAX.to_u64()
+    if v1 == 0u64 || v2 == 0u64 || v1 > max_dim || v2 > max_dim {
+        return .Err(ba_core.err("invalid HDR image dimensions"))
+    }
+    let width: u32 = if axis1_y { v2.to_u32() } else { v1.to_u32() }
+    let height: u32 = if axis1_y { v1.to_u32() } else { v2.to_u32() }
+    let major_x: bool = !axis1_y
+    let sx_plus: bool = if axis1_y { sign2_plus } else { sign1_plus }
+    let sy_plus: bool = if axis1_y { sign1_plus } else { sign2_plus }
+    .Ok(ImgioHdrHeader {
+        width,
+        height,
+        xyze,
+        exposure,
+        major_x,
+        sx_plus,
+        sy_plus,
+        data_at: at,
+    })
+}
+
+priv fn imgio_hdr_decode_scanline(
+    bytes: [u8],
+    at_in: u64,
+    line_len: u64,
+    mut out: Vec<u8>,
+) -> Result<u64, ba_core.Error> {
+    let total = imgio_mul(line_len, 4u64)?
+    if out.len() != total {
+        return .Err(ba_core.err("HDR scanline buffer size mismatch"))
+    }
+    let dst = out.view_of_mut()
+    let new_rle = line_len >= 8u64 && line_len <= 32767u64
+        && at_in + 4u64 <= bytes.len()
+        && bytes[at_in] == 2u8
+        && bytes[at_in + 1u64] == 2u8
+        && ((bytes[at_in + 2u64].to_u64() << 8u64) | bytes[at_in + 3u64].to_u64()) == line_len
+    if new_rle {
+        let pos = at_in + 4u64
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let x: u64 = 0u64
+            while x < line_len {
+                if pos >= bytes.len() {
+                    return .Err(ba_core.err("truncated HDR RLE scanline"))
+                }
+                let cnt = bytes[pos]
+                pos += 1u64
+                if cnt == 0u8 {
+                    return .Err(ba_core.err("invalid HDR RLE count"))
+                }
+                if cnt > 128u8 {
+                    let run = cnt.to_u64() - 128u64
+                    if run > line_len - x {
+                        return .Err(ba_core.err("HDR RLE run exceeds scanline"))
+                    }
+                    if pos >= bytes.len() {
+                        return .Err(ba_core.err("truncated HDR RLE run"))
+                    }
+                    let val = bytes[pos]
+                    pos += 1u64
+                    let k: u64 = 0u64
+                    while k < run {
+                        dst[(x + k) * 4u64 + c] = val
+                        k += 1u64
+                    }
+                    x += run
+                } else {
+                    let lit = cnt.to_u64()
+                    if lit > line_len - x || pos >= bytes.len() || lit > bytes.len() - pos {
+                        return .Err(ba_core.err("truncated HDR RLE literal"))
+                    }
+                    let k: u64 = 0u64
+                    while k < lit {
+                        dst[(x + k) * 4u64 + c] = bytes[pos + k]
+                        k += 1u64
+                    }
+                    pos += lit
+                    x += lit
+                }
+            }
+            c += 1u64
+        }
+        return .Ok(pos)
+    }
+    let pos = at_in
+    let px: u64 = 0u64
+    let rshift: u64 = 0u64
+    let prev = [0u8; 4]
+    let have_prev = false
+    while px < line_len {
+        if pos > bytes.len() || 4u64 > bytes.len() - pos {
+            return .Err(ba_core.err("truncated HDR scanline"))
+        }
+        let b0 = bytes[pos]
+        let b1 = bytes[pos + 1u64]
+        let b2 = bytes[pos + 2u64]
+        let b3 = bytes[pos + 3u64]
+        pos += 4u64
+        if b0 == 1u8 && b1 == 1u8 && b2 == 1u8 {
+            if !have_prev {
+                return .Err(ba_core.err("HDR old RLE run without previous pixel"))
+            }
+            if rshift >= 64u64 {
+                return .Err(ba_core.err("HDR old RLE shift overflow"))
+            }
+            let run = b3.to_u64() << rshift
+            if run > line_len - px {
+                return .Err(ba_core.err("HDR old RLE run exceeds scanline"))
+            }
+            let k: u64 = 0u64
+            while k < run {
+                let di = (px + k) * 4u64
+                dst[di] = prev[0]
+                dst[di + 1u64] = prev[1]
+                dst[di + 2u64] = prev[2]
+                dst[di + 3u64] = prev[3]
+                k += 1u64
+            }
+            px += run
+            rshift += 8u64
+            continue
+        }
+        rshift = 0u64
+        let di = px * 4u64
+        dst[di] = b0
+        dst[di + 1u64] = b1
+        dst[di + 2u64] = b2
+        dst[di + 3u64] = b3
+        prev[0] = b0
+        prev[1] = b1
+        prev[2] = b2
+        prev[3] = b3
+        have_prev = true
+        px += 1u64
+    }
+    .Ok(pos)
+}
+
+priv fn imgio_rgbe_to_rgb(r: u8, g: u8, b: u8, e: u8) -> (f32, f32, f32) {
+    if e == 0u8 {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    let scale = std.f32.exp2((e.to_i32() - 136i32).to_f32())
+    (r.to_f32() * scale, g.to_f32() * scale, b.to_f32() * scale)
+}
+
+priv fn imgio_xyz_to_rgb(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let r = x * 3.2406f32 - y * 1.5372f32 - z * 0.4986f32
+    let g = -x * 0.9689f32 + y * 1.8758f32 + z * 0.0415f32
+    let b = x * 0.0557f32 - y * 0.2040f32 + z * 1.0570f32
+    (r, g, b)
+}
+
+priv fn imgio_f32_to_rgbe(r: f32, g: f32, b: f32) -> [u8; 4] {
+    let rr = if r.is_finite() && r > 0.0f32 { r } else { 0.0f32 }
+    let gg = if g.is_finite() && g > 0.0f32 { g } else { 0.0f32 }
+    let bb = if b.is_finite() && b > 0.0f32 { b } else { 0.0f32 }
+    let maxv = std.f32.max(std.f32.max(rr, gg), bb)
+    if maxv < 1.0e-32f32 {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let bits = maxv.to_bits()
+    let raw_exp = ((bits >> 23u32) & 0xffu32).to_i32()
+    let e = raw_exp - 126i32
+    if e > 127i32 { e = 127i32 }
+    if e < -128i32 { e = -128i32 }
+    let scale = std.f32.exp2((8i32 - e).to_f32())
+    let rv = imgio_clamp_byte(rr * scale)
+    let gv = imgio_clamp_byte(gg * scale)
+    let bv = imgio_clamp_byte(bb * scale)
+    [rv, gv, bv, (e + 128i32).to_u8()]
+}
+
+priv fn imgio_clamp_byte(v: f32) -> u8 {
+    if v.is_nan() || v <= 0.0f32 { return 0u8 }
+    if v >= 255.0f32 { return 255u8 }
+    v.to_u8()
+}
+
+priv fn imgio_hdr_encode_scanline(mut out: Vec<u8>, rgbe: [u8], width: u64) {
+    if width >= 8u64 && width <= 32767u64 {
+        out.push(2u8)
+        out.push(2u8)
+        out.push((width >> 8u64).to_u8())
+        out.push((width & 0xffu64).to_u8())
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let x: u64 = 0u64
+            while x < width {
+                let cur = rgbe[x * 4u64 + c]
+                let run: u64 = 1u64
+                while x + run < width && run < 127u64 && rgbe[(x + run) * 4u64 + c] == cur {
+                    run += 1u64
+                }
+                if run >= 4u64 {
+                    out.push((run + 128u64).to_u8())
+                    out.push(cur)
+                    x += run
+                } else {
+                    let start = x
+                    let lit: u64 = 0u64
+                    while x < width && lit < 128u64 {
+                        let cv = rgbe[x * 4u64 + c]
+                        let r1: u64 = 1u64
+                        while x + r1 < width && r1 < 4u64 && rgbe[(x + r1) * 4u64 + c] == cv {
+                            r1 += 1u64
+                        }
+                        if r1 >= 4u64 && lit > 0u64 { break }
+                        lit += 1u64
+                        x += 1u64
+                    }
+                    out.push(lit.to_u8())
+                    let k: u64 = 0u64
+                    while k < lit {
+                        out.push(rgbe[(start + k) * 4u64 + c])
+                        k += 1u64
+                    }
+                }
+            }
+            c += 1u64
+        }
+    } else {
+        out.push_bytes(rgbe)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PNM / PGM / PBM / PAM
+// ---------------------------------------------------------------------------
+
+priv fn imgio_pnm_is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn imgio_pnm_skip(bytes: [u8], at_in: u64) -> u64 {
+    let at = at_in
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == 35u8 {
+            while at < bytes.len() && bytes[at] != 10u8 { at += 1u64 }
+        } else if imgio_pnm_is_space(c) {
+            at += 1u64
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn imgio_pnm_read_uint(bytes: [u8], at_in: u64) -> Result<(u64, u64), ba_core.Error> {
+    let at = imgio_pnm_skip(bytes, at_in)
+    if at >= bytes.len() {
+        return .Err(ba_core.err("truncated PNM header"))
+    }
+    let start = at
+    let v: u64 = 0u64
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c < 48u8 || c > 57u8 { break }
+        let d = (c - 48u8).to_u64()
+        if v > (std.u64.MAX - d) / 10u64 {
+            return .Err(ba_core.err("PNM integer overflow"))
+        }
+        v = v * 10u64 + d
+        at += 1u64
+    }
+    if at == start {
+        return .Err(ba_core.err("invalid PNM integer token"))
+    }
+    .Ok((v, at))
+}
+
+priv fn imgio_pnm_binary_start(bytes: [u8], at_in: u64) -> Result<u64, ba_core.Error> {
+    if at_in >= bytes.len() {
+        return .Err(ba_core.err("missing PNM raster separator"))
+    }
+    let c = bytes[at_in]
+    if c == 35u8 {
+        let p = at_in
+        while p < bytes.len() && bytes[p] != 10u8 { p += 1u64 }
+        if p < bytes.len() { p += 1u64 }
+        return .Ok(p)
+    }
+    if imgio_pnm_is_space(c) {
+        let p = at_in + 1u64
+        if c == 13u8 && p < bytes.len() && bytes[p] == 10u8 { p += 1u64 }
+        return .Ok(p)
+    }
+    .Err(ba_core.err("missing PNM raster separator"))
+}
+
+priv fn imgio_pnm_read_header(bytes: [u8]) -> Result<ImgioPnmHeader, ba_core.Error> {
+    let at0 = imgio_pnm_skip(bytes, 0u64)
+    if at0 + 1u64 >= bytes.len() || bytes[at0] != 80u8 {
+        return .Err(ba_core.err("invalid PNM magic"))
+    }
+    let kind = bytes[at0 + 1u64]
+    if kind < 49u8 || kind > 55u8 {
+        return .Err(ba_core.err("invalid PNM magic"))
+    }
+    if kind == 55u8 {
+        return imgio_pnm_read_pam_header(bytes, at0 + 2u64)
+    }
+    let p0 = at0 + 2u64
+    let (wv, p1) = imgio_pnm_read_uint(bytes, p0)?
+    let (hv, p2) = imgio_pnm_read_uint(bytes, p1)?
+    let max_dim = std.u32.MAX.to_u64()
+    if wv == 0u64 || hv == 0u64 || wv > max_dim || hv > max_dim {
+        return .Err(ba_core.err("invalid PNM dimensions"))
+    }
+    let width = wv.to_u32()
+    let height = hv.to_u32()
+    if kind == 49u8 || kind == 52u8 {
+        let data_at = if kind == 52u8 {
+            imgio_pnm_binary_start(bytes, p2)?
+        } else {
+            p2
+        }
+        return .Ok(ImgioPnmHeader {
+            width,
+            height,
+            channels: 1u8,
+            maxval: 1u32,
+            kind,
+            ascii: kind == 49u8,
+            data_at,
+        })
+    }
+    let (mv, p3) = imgio_pnm_read_uint(bytes, p2)?
+    if mv == 0u64 || mv > 65535u64 {
+        return .Err(ba_core.err("invalid PNM maxval"))
+    }
+    let binary = kind == 53u8 || kind == 54u8
+    let data_at = if binary {
+        imgio_pnm_binary_start(bytes, p3)?
+    } else {
+        p3
+    }
+    let channels: u8 = if kind == 50u8 || kind == 53u8 { 1u8 } else { 3u8 }
+    .Ok(ImgioPnmHeader {
+        width,
+        height,
+        channels,
+        maxval: mv.to_u32(),
+        kind,
+        ascii: !binary,
+        data_at,
+    })
+}
+
+priv fn imgio_pnm_read_pam_header(bytes: [u8], at_in: u64) -> Result<ImgioPnmHeader, ba_core.Error> {
+    let at = at_in
+    let wv: u64 = 0u64
+    let hv: u64 = 0u64
+    let dv: u64 = 0u64
+    let mv: u64 = 0u64
+    let have_w = false
+    let have_h = false
+    let have_d = false
+    let have_m = false
+    let done = false
+    while !done {
+        let ln = match imgio_read_line(bytes, at) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("truncated PAM header")),
+        }
+        at = ln.2
+        let line = bytes[ln.0..ln.1]
+        let start = 0u64
+        while start < line.len() && (line[start] == 32u8 || line[start] == 9u8) {
+            start += 1u64
+        }
+        let end = line.len()
+        while end > start && (line[end - 1u64] == 32u8 || line[end - 1u64] == 9u8) {
+            end -= 1u64
+        }
+        if end <= start { continue }
+        if line[start] == 35u8 { continue }
+        let k = start
+        while k < end && line[k] != 32u8 && line[k] != 9u8 { k += 1u64 }
+        let key = line[start..k]
+        let vs = k
+        while vs < end && (line[vs] == 32u8 || line[vs] == 9u8) { vs += 1u64 }
+        if std.bytes.eq(key, b"ENDHDR") {
+            done = true
+            break
+        } else if std.bytes.eq(key, b"WIDTH") {
+            wv = imgio_parse_u64_range(line, vs, end)?
+            have_w = true
+        } else if std.bytes.eq(key, b"HEIGHT") {
+            hv = imgio_parse_u64_range(line, vs, end)?
+            have_h = true
+        } else if std.bytes.eq(key, b"DEPTH") {
+            dv = imgio_parse_u64_range(line, vs, end)?
+            have_d = true
+        } else if std.bytes.eq(key, b"MAXVAL") {
+            mv = imgio_parse_u64_range(line, vs, end)?
+            have_m = true
+        }
+    }
+    if !have_w || !have_h || !have_d || !have_m {
+        return .Err(ba_core.err("incomplete PAM header"))
+    }
+    let max_dim = std.u32.MAX.to_u64()
+    if wv == 0u64 || hv == 0u64 || wv > max_dim || hv > max_dim {
+        return .Err(ba_core.err("invalid PAM dimensions"))
+    }
+    if dv < 1u64 || dv > 4u64 {
+        return .Err(ba_core.err("unsupported PAM depth"))
+    }
+    if mv == 0u64 || mv > 65535u64 {
+        return .Err(ba_core.err("invalid PAM maxval"))
+    }
+    .Ok(ImgioPnmHeader {
+        width: wv.to_u32(),
+        height: hv.to_u32(),
+        channels: dv.to_u8(),
+        maxval: mv.to_u32(),
+        kind: 55u8,
+        ascii: false,
+        data_at: at,
+    })
+}
+
+priv fn imgio_pnm_decode(bytes: [u8]) -> Result<ImgioPnmData, ba_core.Error> {
+    let hdr = imgio_pnm_read_header(bytes)?
+    let count_px = imgio_dims_count(hdr.width, hdr.height)?
+    let total = imgio_mul(count_px, hdr.channels.to_u64())?
+    let samples: Vec<u16> = Vec.with_capacity<u16>(total)
+    if hdr.kind == 49u8 {
+        let at = hdr.data_at
+        let n: u64 = 0u64
+        while n < total {
+            at = imgio_pnm_skip(bytes, at)
+            if at >= bytes.len() {
+                return .Err(ba_core.err("truncated PBM raster"))
+            }
+            let c = bytes[at]
+            at += 1u64
+            if c == 48u8 {
+                samples.push(1u16)
+            } else if c == 49u8 {
+                samples.push(0u16)
+            } else {
+                return .Err(ba_core.err("invalid PBM bit"))
+            }
+            n += 1u64
+        }
+    } else if hdr.kind == 50u8 || hdr.kind == 51u8 {
+        let at = hdr.data_at
+        let n: u64 = 0u64
+        while n < total {
+            let (v, na) = imgio_pnm_read_uint(bytes, at)?
+            at = na
+            if v > hdr.maxval.to_u64() {
+                return .Err(ba_core.err("PNM sample exceeds maxval"))
+            }
+            samples.push(v.to_u16())
+            n += 1u64
+        }
+    } else if hdr.kind == 52u8 {
+        let row_bytes = (hdr.width.to_u64() + 7u64) / 8u64
+        let raster = imgio_mul(row_bytes, hdr.height.to_u64())?
+        if hdr.data_at > bytes.len() || raster > bytes.len() - hdr.data_at {
+            return .Err(ba_core.err("truncated PBM raster"))
+        }
+        let y: u64 = 0u64
+        while y < hdr.height.to_u64() {
+            let row_off = hdr.data_at + y * row_bytes
+            let x: u64 = 0u64
+            while x < hdr.width.to_u64() {
+                let byte = bytes[row_off + (x >> 3u64)]
+                let shift = (7u64 - (x & 7u64)).to_u32()
+                let bit = (byte.to_u32() >> shift) & 1u32
+                if bit == 1u32 {
+                    samples.push(0u16)
+                } else {
+                    samples.push(1u16)
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+    } else {
+        let bps: u64 = if hdr.maxval < 256u32 { 1u64 } else { 2u64 }
+        let raster = imgio_mul(total, bps)?
+        if hdr.data_at > bytes.len() || raster > bytes.len() - hdr.data_at {
+            return .Err(ba_core.err("truncated PNM raster"))
+        }
+        let pos = hdr.data_at
+        let n: u64 = 0u64
+        while n < total {
+            let v: u16 = if bps == 1u64 {
+                bytes[pos].to_u16()
+            } else {
+                std.bytes.load_u16_be(bytes, pos)
+            }
+            pos += bps
+            if v.to_u32() > hdr.maxval {
+                return .Err(ba_core.err("PNM sample exceeds maxval"))
+            }
+            samples.push(v)
+            n += 1u64
+        }
+    }
+    .Ok(ImgioPnmData {
+        width: hdr.width,
+        height: hdr.height,
+        channels: hdr.channels,
+        maxval: hdr.maxval,
+        samples,
+    })
+}
+
+priv fn imgio_pnm_scale_u8(v: u16, maxval: u32) -> u8 {
+    let mv = maxval.to_u64()
+    if mv == 255u64 { return v.to_u8() }
+    if mv == 0u64 { return 0u8 }
+    let scaled = (v.to_u64() * 255u64 + mv / 2u64) / mv
+    scaled.to_u8()
+}
+
+priv fn imgio_pnm_to_rgba8(data: ImgioPnmData) -> Result<Rgba8Image, ba_core.Error> {
+    let count = imgio_dims_count(data.width, data.height)?
+    let byte_len = imgio_mul(count, 4u64)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+    let ch = data.channels.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * ch
+        match data.channels {
+            1u8 => {
+                let g = imgio_pnm_scale_u8(data.samples[base], data.maxval)
+                out.push(g)
+                out.push(g)
+                out.push(g)
+                out.push(255u8)
+            },
+            2u8 => {
+                let g = imgio_pnm_scale_u8(data.samples[base], data.maxval)
+                let a = imgio_pnm_scale_u8(data.samples[base + 1u64], data.maxval)
+                out.push(g)
+                out.push(g)
+                out.push(g)
+                out.push(a)
+            },
+            3u8 => {
+                out.push(imgio_pnm_scale_u8(data.samples[base], data.maxval))
+                out.push(imgio_pnm_scale_u8(data.samples[base + 1u64], data.maxval))
+                out.push(imgio_pnm_scale_u8(data.samples[base + 2u64], data.maxval))
+                out.push(255u8)
+            },
+            4u8 => {
+                out.push(imgio_pnm_scale_u8(data.samples[base], data.maxval))
+                out.push(imgio_pnm_scale_u8(data.samples[base + 1u64], data.maxval))
+                out.push(imgio_pnm_scale_u8(data.samples[base + 2u64], data.maxval))
+                out.push(imgio_pnm_scale_u8(data.samples[base + 3u64], data.maxval))
+            },
+            _ => return .Err(ba_core.err("unsupported PNM channel count")),
+        }
+        i += 1u64
+    }
+    .Ok(Rgba8Image { width: data.width, height: data.height, pixels: out })
+}
+
+priv fn imgio_pnm_to_rgba32f(data: ImgioPnmData, is_srgb: bool) -> Result<Rgba32fImage, ba_core.Error> {
+    let count = imgio_dims_count(data.width, data.height)?
+    let maxf = data.maxval.to_f32()
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+    let ch = data.channels.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * ch
+        match data.channels {
+            1u8 => {
+                let g0 = data.samples[base].to_f32() / maxf
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                out.push([g, g, g, 1.0f32])
+            },
+            2u8 => {
+                let g0 = data.samples[base].to_f32() / maxf
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                let a = data.samples[base + 1u64].to_f32() / maxf
+                out.push([g, g, g, a])
+            },
+            3u8 => {
+                let r0 = data.samples[base].to_f32() / maxf
+                let g0 = data.samples[base + 1u64].to_f32() / maxf
+                let b0 = data.samples[base + 2u64].to_f32() / maxf
+                let r = if is_srgb { srgb_to_linear_f32(r0) } else { r0 }
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                let b = if is_srgb { srgb_to_linear_f32(b0) } else { b0 }
+                out.push([r, g, b, 1.0f32])
+            },
+            4u8 => {
+                let r0 = data.samples[base].to_f32() / maxf
+                let g0 = data.samples[base + 1u64].to_f32() / maxf
+                let b0 = data.samples[base + 2u64].to_f32() / maxf
+                let a = data.samples[base + 3u64].to_f32() / maxf
+                let r = if is_srgb { srgb_to_linear_f32(r0) } else { r0 }
+                let g = if is_srgb { srgb_to_linear_f32(g0) } else { g0 }
+                let b = if is_srgb { srgb_to_linear_f32(b0) } else { b0 }
+                out.push([r, g, b, a])
+            },
+            _ => return .Err(ba_core.err("unsupported PNM channel count")),
+        }
+        i += 1u64
+    }
+    .Ok(Rgba32fImage { width: data.width, height: data.height, pixels: out })
+}
+
+// ---------------------------------------------------------------------------
+// OpenEXR bridge
+// ---------------------------------------------------------------------------
+
+priv fn imgio_probe_exr(bytes: [u8]) -> Result<ImgInfo, ba_core.Error> {
+    if bytes.len() < 8u64 {
+        return .Err(ba_core.err("truncated EXR header"))
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != 0x0131_2f76u32 {
+        return .Err(ba_core.err("invalid EXR magic"))
+    }
+    let ver = std.bytes.load_u32_le(bytes, 4u64)
+    if (ver & 0xffu32) != 2u32 {
+        return .Err(ba_core.err("unsupported EXR version"))
+    }
+    if (ver & 0x800u32) != 0u32 {
+        return .Err(ba_core.err("non-image EXR is unsupported"))
+    }
+    let at = 8u64
+    let ch_count: u64 = 0u64
+    let has_alpha = false
+    let have_chan = false
+    let have_win = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let done = false
+    while !done {
+        let (ns, ne, na) = imgio_exr_read_cstr(bytes, at)?
+        at = na
+        if ne == ns {
+            done = true
+            break
+        }
+        let name = bytes[ns..ne]
+        let (ts, te, ta) = imgio_exr_read_cstr(bytes, at)?
+        let _ = ts
+        let _ = te
+        at = ta
+        if at > bytes.len() || 4u64 > bytes.len() - at {
+            return .Err(ba_core.err("truncated EXR attribute size"))
+        }
+        let size = std.bytes.load_u32_le(bytes, at).to_u64()
+        at += 4u64
+        if size > bytes.len() - at {
+            return .Err(ba_core.err("truncated EXR attribute payload"))
+        }
+        let body = bytes[at..at + size]
+        if std.bytes.eq(name, b"channels") {
+            have_chan = true
+            let p: u64 = 0u64
+            let more = true
+            while more {
+                let (cs, ce, pa) = imgio_exr_read_cstr(body, p)?
+                if ce == cs {
+                    more = false
+                    break
+                }
+                if pa > body.len() || 16u64 > body.len() - pa {
+                    return .Err(ba_core.err("truncated EXR channel entry"))
+                }
+                p = pa + 16u64
+                ch_count += 1u64
+                if imgio_bytes_base_is_a(body[cs..ce]) {
+                    has_alpha = true
+                }
+            }
+        } else if std.bytes.eq(name, b"dataWindow") {
+            if size < 16u64 {
+                return .Err(ba_core.err("truncated EXR data window"))
+            }
+            let min_x = std.bytes.load_i32_le(body, 0u64)
+            let min_y = std.bytes.load_i32_le(body, 4u64)
+            let max_x = std.bytes.load_i32_le(body, 8u64)
+            let max_y = std.bytes.load_i32_le(body, 12u64)
+            let wi = max_x.to_i64() - min_x.to_i64() + 1i64
+            let hi = max_y.to_i64() - min_y.to_i64() + 1i64
+            if wi <= 0i64 || hi <= 0i64 || wi > std.u32.MAX.to_i64() || hi > std.u32.MAX.to_i64() {
+                return .Err(ba_core.err("invalid EXR data window"))
+            }
+            width = wi.to_u32()
+            height = hi.to_u32()
+            have_win = true
+        }
+        at += size
+    }
+    if !have_chan || !have_win || ch_count == 0u64 {
+        return .Err(ba_core.err("incomplete EXR header"))
+    }
+    let chan_u8 = if ch_count > 255u64 { 255u8 } else { ch_count.to_u8() }
+    .Ok(ImgInfo {
+        format: .Exr,
+        width,
+        height,
+        channels: chan_u8,
+        has_alpha,
+        is_float: true,
+    })
+}
+
+priv fn imgio_exr_read_cstr(bytes: [u8], at: u64) -> Result<(u64, u64, u64), ba_core.Error> {
+    if at > bytes.len() {
+        return .Err(ba_core.err("truncated EXR string"))
+    }
+    let end = std.bytes.find_byte(bytes, at, bytes.len(), 0u8)
+    if end >= bytes.len() {
+        return .Err(ba_core.err("unterminated EXR string"))
+    }
+    .Ok((at, end, end + 1u64))
+}
+
+priv fn imgio_bytes_base_is_a(name: [u8]) -> bool {
+    let start = 0u64
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name[i] == 46u8 { start = i + 1u64 }
+        i += 1u64
+    }
+    let base = name[start..name.len()]
+    base.len() == 1u64 && (base[0] == 65u8 || base[0] == 97u8)
+}
+
+priv fn imgio_split_exr_name(name: str) -> (str, str) {
+    let n = name.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            return (name[0u64..i].clone(), name[i + 1u64..n].clone())
+        }
+    }
+    ("", name.clone())
+}
+
+priv fn imgio_exr_base_is(base: str, target: str) -> bool {
+    if base.len() != 1u64 || target.len() != 1u64 {
+        return false
+    }
+    std.text.ascii_lower(base.byte(0)) == std.text.ascii_lower(target.byte(0))
+}
+
+priv fn imgio_exr_sample(chans: [ExrChannelF32], idx: Option<u64>, i: u64) -> f32 {
+    match idx {
+        .Some(k) => chans[k].samples[i],
+        .None => 0.0f32,
+    }
+}
+
+priv fn imgio_exr_channel_to_f32(
+    pixel_type: ba_core.exr.PixelType,
+    samples: [u8],
+    count: u64,
+) -> Result<Vec<f32>, ba_core.Error> {
+    let bsz = pixel_type.byte_size()
+    let need = imgio_mul(count, bsz)?
+    if samples.len() < need {
+        return .Err(ba_core.err("EXR channel buffer is truncated"))
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off = i * bsz
+        match pixel_type {
+            .Half => {
+                let bits = std.bytes.load_u16_le(samples, off)
+                out.push(ba_core.f16_to_f32(bits))
+            },
+            .Float => {
+                let bits = std.bytes.load_u32_le(samples, off)
+                out.push(std.f32.from_bits(bits))
+            },
+            .Uint => {
+                let bits = std.bytes.load_u32_le(samples, off)
+                out.push(bits.to_f32())
+            },
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn imgio_layer_chan_name(layer_name: str, base: str) -> str {
+    if layer_name.is_empty() { return base.clone() }
+    let prefix = "${layer_name}."
+    if base.starts_with(prefix) { return base.clone() }
+    let has_dot = false
+    let i: u64 = 0u64
+    while i < base.len() {
+        if base.byte(i) == 46u8 {
+            has_dot = true
+            break
+        }
+        i += 1u64
+    }
+    if has_dot { return base.clone() }
+    "${layer_name}.${base}"
+}

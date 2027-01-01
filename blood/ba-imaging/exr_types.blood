@@ -1,0 +1,233 @@
+/// Shared OpenEXR v2 types, sample/channel descriptors, and block-size helpers.
+namespace ba_imaging.exr_io
+
+/// OpenEXR sample type with its wire code and byte width.
+@derive(Copy, Eq, Show)
+pub enum SampleType {
+    Uint
+    Half
+    Float
+}
+
+/// Sample type code stored in a channel list: 0 = Uint, 1 = Half, 2 = Float.
+pub fn SampleType.code(s: SampleType) -> u32 {
+    match s {
+        .Uint => 0u32,
+        .Half => 1u32,
+        .Float => 2u32,
+    }
+}
+
+/// Decodes a channel list sample type code.
+pub fn SampleType.from_code(code: u32) -> Option<SampleType> {
+    match code {
+        0u32 => .Some(.Uint),
+        1u32 => .Some(.Half),
+        2u32 => .Some(.Float),
+        _ => .None,
+    }
+}
+
+/// Bytes per sample: 4 for Uint, 2 for Half, 4 for Float.
+pub fn SampleType.bytes(s: SampleType) -> u64 {
+    match s {
+        .Uint => 4u64,
+        .Half => 2u64,
+        .Float => 4u64,
+    }
+}
+
+/// OpenEXR compression codec 0..=9 with scanlines per compression block.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Uncompressed
+    Rle
+    Zip1
+    Zip16
+    Piz
+    Pxr24
+    B44
+    B44a
+    Dwaa
+    Dwab
+}
+
+/// Wire code 0..=9 of a compression method.
+pub fn Compression.code(c: Compression) -> u8 {
+    match c {
+        .Uncompressed => 0u8,
+        .Rle => 1u8,
+        .Zip1 => 2u8,
+        .Zip16 => 3u8,
+        .Piz => 4u8,
+        .Pxr24 => 5u8,
+        .B44 => 6u8,
+        .B44a => 7u8,
+        .Dwaa => 8u8,
+        .Dwab => 9u8,
+    }
+}
+
+/// Decodes a wire compression code.
+pub fn Compression.from_code(code: u8) -> Option<Compression> {
+    match code {
+        0u8 => .Some(.Uncompressed),
+        1u8 => .Some(.Rle),
+        2u8 => .Some(.Zip1),
+        3u8 => .Some(.Zip16),
+        4u8 => .Some(.Piz),
+        5u8 => .Some(.Pxr24),
+        6u8 => .Some(.B44),
+        7u8 => .Some(.B44a),
+        8u8 => .Some(.Dwaa),
+        9u8 => .Some(.Dwab),
+        _ => .None,
+    }
+}
+
+/// Scanlines per scanline block, or tile rows per block.
+pub fn Compression.scanlines_per_block(c: Compression) -> u32 {
+    match c {
+        .Uncompressed => 1u32,
+        .Rle => 1u32,
+        .Zip1 => 1u32,
+        .Zip16 => 16u32,
+        .Piz => 32u32,
+        .Pxr24 => 16u32,
+        .B44 => 32u32,
+        .B44a => 32u32,
+        .Dwaa => 32u32,
+        .Dwab => 256u32,
+    }
+}
+
+/// OpenEXR line order codes 0..=2.
+@derive(Copy, Eq, Show)
+pub enum LineOrder {
+    Increasing
+    Decreasing
+    Unspecified
+}
+
+/// Tiled level pyramid mode.
+@derive(Copy, Eq, Show)
+pub enum LevelMode {
+    OneLevel
+    Mipmap
+    Ripmap
+}
+
+/// Level size rounding mode.
+@derive(Copy, Eq, Show)
+pub enum RoundingMode {
+    Down
+    Up
+}
+
+/// Tile geometry and level pyramid description.
+@derive(Copy, Eq, Show)
+pub struct TileDesc {
+    pub x_size: u32
+    pub y_size: u32
+    pub level_mode: LevelMode
+    pub rounding_mode: RoundingMode
+}
+
+/// Inclusive integer pixel rectangle.
+@derive(Copy, Eq, Show)
+pub struct Box2i {
+    pub min_x: i32
+    pub min_y: i32
+    pub max_x: i32
+    pub max_y: i32
+}
+
+/// Width in pixels; zero for an empty box.
+pub fn Box2i.width(b: Box2i) -> u32 {
+    if b.max_x < b.min_x {
+        return 0u32
+    }
+    let span: i64 = b.max_x.to_i64() - b.min_x.to_i64() + 1i64
+    span.to_u32()
+}
+
+/// Height in pixels; zero for an empty box.
+pub fn Box2i.height(b: Box2i) -> u32 {
+    if b.max_y < b.min_y {
+        return 0u32
+    }
+    let span: i64 = b.max_y.to_i64() - b.min_y.to_i64() + 1i64
+    span.to_u32()
+}
+
+/// CIE xy chromaticity coordinates for primaries and white point.
+@derive(Copy, Show)
+pub struct Chromaticities {
+    pub red_x: f32
+    pub red_y: f32
+    pub green_x: f32
+    pub green_y: f32
+    pub blue_x: f32
+    pub blue_y: f32
+    pub white_x: f32
+    pub white_y: f32
+}
+
+/// One channel declaration in header order (alphabetically sorted by name).
+@derive(Eq, Show)
+pub struct ChannelDesc {
+    pub name: str
+    pub sample_type: SampleType
+    pub p_linear: bool
+    pub x_sampling: u32
+    pub y_sampling: u32
+}
+
+/// Parsed attributes and geometry of one single-part or multi-part layer.
+pub struct PartHeader {
+    pub name: Option<str>
+    pub part_type: Option<str>
+    pub channels: Vec<ChannelDesc>
+    pub compression: Compression
+    pub data_window: Box2i
+    pub display_window: Box2i
+    pub line_order: LineOrder
+    pub pixel_aspect_ratio: f32
+    pub screen_window_center: [f32; 2]
+    pub screen_window_width: f32
+    pub tiles: Option<TileDesc>
+    pub chunk_count: Option<u32>
+    pub chromaticities: Option<Chromaticities>
+    pub time_code: Option<[u32; 2]>
+    pub color_interop_id: Option<str>
+    pub dwa_compression_level: Option<f32>
+    pub view: Option<str>
+}
+
+/// Decoded uncompressed or compressed pixel block rectangle.
+pub struct RawBlock {
+    pub width: u32
+    pub height: u32
+    pub x_offset: i32
+    pub y_offset: i32
+    pub data: Vec<u8>
+}
+
+/// Constructs a ba_imaging.Error with an EXR-specific message.
+pub fn exr_err(msg: str) -> ba_imaging.Error {
+    ba_imaging.err(msg)
+}
+
+/// Canonical uncompressed block size for a scanline block or tiled block:
+/// height scanlines, each containing (for every channel in header order)
+/// width samples of that channel's sample width.
+pub fn block_uncompressed_size(channels: [ChannelDesc], width: u32, height: u32) -> u64 fails { ba_imaging.Error } {
+    let w = width.to_u64()
+    let line: u64 = 0u64
+    for c in channels {
+        let sample_bytes = SampleType.bytes(c.sample_type)
+        let channel_line = ba_imaging.checked_mul_u64(w, sample_bytes)?
+        line = ba_imaging.checked_add_u64(line, channel_line)?
+    }
+    ba_imaging.checked_mul_u64(line, height.to_u64())?
+}

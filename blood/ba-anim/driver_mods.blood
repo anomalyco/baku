@@ -1,0 +1,769 @@
+namespace ba_anim.driver
+
+// F-Curve modifier stack for driver curves: Generator, FnGenerator, Envelope,
+// Cycles, Noise (including legacy turbulence), Limits and Stepped.
+
+priv const DM_FCURVE_MOD_OFF: i64 = 64i64
+priv const DM_FCURVE_INT_VALUES: i64 = 2048i64
+
+priv const DM_FMODIFIER_TYPE_GENERATOR: i64 = 1i64
+priv const DM_FMODIFIER_TYPE_FN_GENERATOR: i64 = 2i64
+priv const DM_FMODIFIER_TYPE_ENVELOPE: i64 = 3i64
+priv const DM_FMODIFIER_TYPE_CYCLES: i64 = 4i64
+priv const DM_FMODIFIER_TYPE_NOISE: i64 = 5i64
+priv const DM_FMODIFIER_TYPE_LIMITS: i64 = 8i64
+priv const DM_FMODIFIER_TYPE_STEPPED: i64 = 9i64
+
+priv const DM_FMODIFIER_FLAG_DISABLED: i64 = 1i64
+priv const DM_FMODIFIER_FLAG_MUTED: i64 = 8i64
+priv const DM_FMODIFIER_FLAG_RANGERESTRICT: i64 = 16i64
+priv const DM_FMODIFIER_FLAG_USEINFLUENCE: i64 = 32i64
+priv const DM_FCM_GENERATOR_ADDITIVE: i64 = 1i64
+priv const DM_FCM_LIMIT_XMIN: i64 = 1i64
+priv const DM_FCM_LIMIT_XMAX: i64 = 2i64
+priv const DM_FCM_LIMIT_YMIN: i64 = 4i64
+priv const DM_FCM_LIMIT_YMAX: i64 = 8i64
+priv const DM_FCM_STEPPED_NO_BEFORE: i64 = 1i64
+priv const DM_FCM_STEPPED_NO_AFTER: i64 = 2i64
+
+@derive(Copy, Eq, Show)
+priv struct dm_EnvelopePoint {
+    priv min: f32 = 0.0f32
+    priv max: f32 = 0.0f32
+    priv time: f32 = 0.0f32
+}
+
+priv struct dm_DriverMod {
+    priv flag: i64
+    priv influence: f32
+    priv sfra: f32
+    priv efra: f32
+    priv blendin: f32
+    priv blendout: f32
+    priv kind: dm_DriverModKind
+}
+
+priv enum dm_DriverModKind {
+    Generator {
+        mode: i64,
+        poly_order: u64,
+        coefficients: Vec<f32>,
+        additive: bool
+    }
+    FnGenerator {
+        fn_type: i64,
+        amplitude: f32,
+        phase_multiplier: f32,
+        phase_offset: f32,
+        value_offset: f32,
+        additive: bool
+    }
+    Envelope {
+        points: Vec<dm_EnvelopePoint>,
+        midval: f32,
+        min: f32,
+        max: f32
+    }
+    Cycles {
+        before_mode: i64,
+        after_mode: i64,
+        before_cycles: i32,
+        after_cycles: i32
+    }
+    Noise {
+        modern: ba_anim.fmodifier.Noise,
+        legacy: bool
+    }
+    Limits {
+        flag: i64,
+        xmin: f32,
+        xmax: f32,
+        ymin: f32,
+        ymax: f32
+    }
+    Stepped {
+        step_size: f32,
+        offset: f32,
+        start_frame: f32,
+        end_frame: f32,
+        flag: i64
+    }
+}
+
+/// Blender F-Curve modifier stack for driver curves.
+pub struct DriverModifiers {
+    priv stack: Vec<dm_DriverMod>
+    priv integer: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct dm_ValueKey {
+    priv old: u64
+    priv offset: u64
+}
+
+// A simple link-list reader with cycle protection (matches the reference
+// first/first_ pointer layout).
+priv fn dm_list_first(owner: ba_anim.blend.Value, list: str) -> Option<ba_anim.blend.Value> from { owner } {
+    let first_name = "${list}.first"
+    if owner.field(first_name) is .Some(_) {
+        let old = owner.ptr(first_name)
+        if old == 0u64 { return .None }
+        let target = match owner.get(old) {
+            .Some(t) => t,
+            .None => { return .None }
+        }
+        return .Some(target)
+    }
+    let first_alt = "${list}.first_"
+    if owner.field(first_alt) is .Some(_) {
+        let old2 = owner.ptr(first_alt)
+        if old2 != 0u64 {
+            let target = match owner.get(old2) {
+                .Some(t) => t,
+                .None => { return .None }
+            }
+            return .Some(target)
+        }
+    }
+    return .None
+}
+
+priv fn dm_list_values(
+    owner: ba_anim.blend.Value,
+    list: str
+) -> Vec<ba_anim.blend.Value> from { owner } fails { ba_anim.AnimError } {
+    let out = Vec.new<ba_anim.blend.Value>()
+    let seen = Set.new<dm_ValueKey>()
+    let current = dm_list_first(owner, list)
+    while current is .Some(item) {
+        let key = dm_ValueKey { old: item.old, offset: item.offset }
+        if !seen.insert(key) {
+            fail ba_anim.err("cyclic list in ${list}")
+        }
+        let next_opt: Option<ba_anim.blend.Value> = .None
+        if item.ptr("next") != 0u64 {
+            let next_old = item.ptr("next")
+            let link = owner.get(next_old)
+            let .Some(next_item) = link else {
+                fail ba_anim.err("invalid list link")
+            }
+            next_opt = .Some(next_item)
+        }
+        out.push(item)
+        current = next_opt
+    }
+    return out
+}
+
+priv fn dm_i64_to_i32(x: i64) -> Option<i32> {
+    if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() { return .None }
+    return .Some(x.to_i32())
+}
+
+priv fn dm_i64_to_i16(x: i64) -> Option<i16> {
+    if x < std.i16.MIN.to_i64() || x > std.i16.MAX.to_i64() { return .None }
+    return .Some(x.to_i16())
+}
+
+priv fn dm_mod_in_range(m: dm_DriverMod, evaltime: f32) -> bool {
+    return m.flag & DM_FMODIFIER_FLAG_RANGERESTRICT == 0i64
+        || (m.sfra <= evaltime && m.efra >= evaltime)
+}
+
+priv fn dm_mod_is_active(m: dm_DriverMod) -> bool {
+    return m.flag & (DM_FMODIFIER_FLAG_DISABLED | DM_FMODIFIER_FLAG_MUTED) == 0i64
+}
+
+priv fn dm_mod_eval_influence(m: dm_DriverMod, evaltime: f32) -> f32 {
+    let influence = if m.flag & DM_FMODIFIER_FLAG_USEINFLUENCE != 0i64 {
+        m.influence
+    } else {
+        1.0f32
+    }
+    if m.flag & DM_FMODIFIER_FLAG_RANGERESTRICT != 0i64 {
+        if evaltime < m.sfra || evaltime > m.efra { return 0.0f32 }
+        if m.blendin != 0.0f32 && evaltime <= m.sfra + m.blendin {
+            return influence * (evaltime - m.sfra) / m.blendin
+        }
+        if m.blendout != 0.0f32 && evaltime >= m.efra - m.blendout {
+            return influence * (m.efra - evaltime) / m.blendout
+        }
+    }
+    return influence
+}
+
+pub fn DriverModifiers.read(curve: ba_anim.blend.Value) -> Option<DriverModifiers> {
+    if curve.int("flag") & DM_FCURVE_MOD_OFF != 0i64 { return .None }
+    let mods_res = try dm_list_values(curve, "modifiers")
+    let .Ok(mods) = mods_res else { return .None }
+    let stack = Vec.new<dm_DriverMod>()
+    for modifier in mods {
+        if !modifier.ty_eq("FModifier") { return .None }
+        let flag = modifier.int("flag")
+        let mtype = modifier.int("type")
+        let influence = modifier.float("influence")
+        let sfra = modifier.float("sfra")
+        let efra = modifier.float("efra")
+        let blendin = modifier.float("blendin")
+        let blendout = modifier.float("blendout")
+        let data_opt = modifier.follow("data")
+        let .Some(data) = data_opt else { continue }
+        let kind_opt: Option<dm_DriverModKind> = match mtype {
+            DM_FMODIFIER_TYPE_GENERATOR => {
+                if !data.ty_eq("FMod_Generator") { .None } else {
+                    let mode = data.int("mode")
+                    if mode != 0i64 && mode != 1i64 { .None } else {
+                        let arraysize = data.int("arraysize")
+                        if arraysize < 0i64 { .None } else {
+                            let count = arraysize.to_u64()
+                            if count > std.u64.MAX / 4u64 { .None } else {
+                                let raw_opt = data.data_bytes("coefficients")
+                                let coefficients = Vec.new<f32>()
+                                let ok = true
+                                if raw_opt is .Some(raw) {
+                                    if raw.len() < count * 4u64 {
+                                        ok = false
+                                    } else {
+                                        let endian = data.header().endian
+                                        let ci = 0u64
+                                        while ci < count {
+                                            let off = ci * 4u64
+                                            let chunk: [u8; 4] = [
+                                                raw[off],
+                                                raw[off + 1u64],
+                                                raw[off + 2u64],
+                                                raw[off + 3u64]
+                                            ]
+                                            let c = endian.f32(chunk)
+                                            if !std.f32.is_finite(c) { ok = false; break }
+                                            coefficients.push(c)
+                                            ci += 1u64
+                                        }
+                                    }
+                                } else if count != 0u64 {
+                                    ok = false
+                                }
+                                if !ok { .None } else {
+                                    let poll = data.int("poly_order")
+                                    let poly_order = if poll < 0i64 { 0u64 } else { poll.to_u64() }
+                                    .Some(dm_DriverModKind.Generator {
+                                        mode: mode,
+                                        poly_order: poly_order,
+                                        coefficients: coefficients,
+                                        additive: data.int("flag") & DM_FCM_GENERATOR_ADDITIVE != 0i64
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DM_FMODIFIER_TYPE_FN_GENERATOR => {
+                if !data.ty_eq("FMod_FunctionGenerator") { .None } else {
+                    .Some(dm_DriverModKind.FnGenerator {
+                        fn_type: data.int("type"),
+                        amplitude: data.float("amplitude"),
+                        phase_multiplier: data.float("phase_multiplier"),
+                        phase_offset: data.float("phase_offset"),
+                        value_offset: data.float("value_offset"),
+                        additive: data.int("flag") & DM_FCM_GENERATOR_ADDITIVE != 0i64
+                    })
+                }
+            }
+            DM_FMODIFIER_TYPE_ENVELOPE => {
+                if !data.ty_eq("FMod_Envelope") { .None } else {
+                    let tot_raw = data.int("totvert")
+                    let totvert = if tot_raw < 0i64 { 0u64 } else { tot_raw.to_u64() }
+                    let points = Vec.with_capacity<dm_EnvelopePoint>(totvert)
+                    if totvert > 0u64 {
+                        let items = data.array("data")
+                        let pi = 0u64
+                        while pi < items.len() && pi < totvert {
+                            let item = items[pi]
+                            points.push(dm_EnvelopePoint {
+                                min: item.float("min"),
+                                max: item.float("max"),
+                                time: item.float("time")
+                            })
+                            pi += 1u64
+                        }
+                    }
+                    .Some(dm_DriverModKind.Envelope {
+                        points: points,
+                        midval: data.float("midval"),
+                        min: data.float("min"),
+                        max: data.float("max")
+                    })
+                }
+            }
+            DM_FMODIFIER_TYPE_CYCLES => {
+                if !data.ty_eq("FMod_Cycles") { .None } else {
+                    .Some(dm_DriverModKind.Cycles {
+                        before_mode: data.int("before_mode"),
+                        after_mode: data.int("after_mode"),
+                        before_cycles: data.int("before_cycles").to_i32(),
+                        after_cycles: data.int("after_cycles").to_i32()
+                    })
+                }
+            }
+            DM_FMODIFIER_TYPE_NOISE => {
+                if !data.ty_eq("FMod_Noise") { .None } else {
+                    let flag_i32 = match dm_i64_to_i32(flag) {
+                        .Some(v) => v,
+                        .None => { return .None }
+                    }
+                    let depth = match dm_i64_to_i16(data.int("depth")) {
+                        .Some(v) => v,
+                        .None => { return .None }
+                    }
+                    let modification = match dm_i64_to_i16(data.int("modification")) {
+                        .Some(v) => v,
+                        .None => { return .None }
+                    }
+                    .Some(dm_DriverModKind.Noise {
+                        modern: ba_anim.fmodifier.Noise {
+                            flag: flag_i32,
+                            influence: influence,
+                            sfra: sfra,
+                            efra: efra,
+                            blendin: blendin,
+                            blendout: blendout,
+                            size: data.float("size"),
+                            strength: data.float("strength"),
+                            phase: data.float("phase"),
+                            offset: data.float("offset"),
+                            roughness: data.float("roughness"),
+                            lacunarity: data.float("lacunarity"),
+                            depth: depth,
+                            modification: modification
+                        },
+                        legacy: data.int("legacy_noise") != 0i64
+                    })
+                }
+            }
+            DM_FMODIFIER_TYPE_LIMITS => {
+                if !data.ty_eq("FMod_Limits") { .None } else {
+                    .Some(dm_DriverModKind.Limits {
+                        flag: data.int("flag"),
+                        xmin: data.float("rect.xmin"),
+                        xmax: data.float("rect.xmax"),
+                        ymin: data.float("rect.ymin"),
+                        ymax: data.float("rect.ymax")
+                    })
+                }
+            }
+            DM_FMODIFIER_TYPE_STEPPED => {
+                if !data.ty_eq("FMod_Stepped") { .None } else {
+                    .Some(dm_DriverModKind.Stepped {
+                        step_size: data.float("step_size"),
+                        offset: data.float("offset"),
+                        start_frame: data.float("start_frame"),
+                        end_frame: data.float("end_frame"),
+                        flag: data.int("flag")
+                    })
+                }
+            }
+            _ => .None
+        }
+        let kind = match kind_opt {
+            .Some(k) => k,
+            .None => { return .None }
+        }
+        if flag & DM_FMODIFIER_FLAG_USEINFLUENCE != 0i64 && !std.f32.is_finite(influence) {
+            return .None
+        }
+        stack.push(dm_DriverMod {
+            flag: flag,
+            influence: influence,
+            sfra: sfra,
+            efra: efra,
+            blendin: blendin,
+            blendout: blendout,
+            kind: kind
+        })
+    }
+    if stack.len() == 0u64 { return .None }
+    return .Some(DriverModifiers {
+        stack: stack,
+        integer: curve.int("flag") & DM_FCURVE_INT_VALUES != 0i64
+    })
+}
+
+/// Build a single-generator modifier stack (used for standalone evaluation and regression tests).
+pub fn DriverModifiers.from_generator(
+    mode: i64,
+    poly_order: u64,
+    coefficients: [f32],
+    additive: bool
+) -> DriverModifiers {
+    let coeffs = Vec.with_capacity<f32>(coefficients.len())
+    for c in coefficients {
+        coeffs.push(c)
+    }
+    let stack = Vec.with_capacity<dm_DriverMod>(1u64)
+    stack.push(dm_DriverMod {
+        flag: 0i64,
+        influence: 1.0f32,
+        sfra: 0.0f32,
+        efra: 0.0f32,
+        blendin: 0.0f32,
+        blendout: 0.0f32,
+        kind: dm_DriverModKind.Generator {
+            mode: mode,
+            poly_order: poly_order,
+            coefficients: coeffs,
+            additive: additive
+        }
+    })
+    DriverModifiers { stack: stack, integer: false }
+}
+
+/// Build a modifier stack from non-legacy Noise modifiers.
+pub fn DriverModifiers.from_noise(noise: Vec<ba_anim.fmodifier.Noise>) -> DriverModifiers {
+    let stack = Vec.new<dm_DriverMod>()
+    for n in noise {
+        stack.push(dm_DriverMod {
+            flag: n.flag.to_i64(),
+            influence: n.influence,
+            sfra: n.sfra,
+            efra: n.efra,
+            blendin: n.blendin,
+            blendout: n.blendout,
+            kind: dm_DriverModKind.Noise {
+                modern: n,
+                legacy: false
+            }
+        })
+    }
+    return DriverModifiers { stack: stack, integer: false }
+}
+
+/// Extract the Noise list when every modifier is a non-legacy Noise.
+pub fn DriverModifiers.as_noise(s: DriverModifiers) -> Option<Vec<ba_anim.fmodifier.Noise>> {
+    let out = Vec.with_capacity<ba_anim.fmodifier.Noise>(s.stack.len())
+    for m in s.stack {
+        match m.kind {
+            .Noise { modern, legacy } => {
+                if legacy { return .None }
+                out.push(modern)
+            }
+            _ => { return .None }
+        }
+    }
+    if out.len() == 0u64 { return .None }
+    return .Some(out)
+}
+
+pub fn DriverModifiers.evaluate_fcurve(
+    s: DriverModifiers,
+    curve: ba_anim.blend.FCurve,
+    frame: f32
+) -> f32 fails { ba_anim.AnimError } {
+    if curve.cycles is .Some(_) {
+        let bare = curve.clone()
+        bare.cycles = .None
+        return DriverModifiers.evaluate_driver_curve(s, frame, .Some(bare))?
+    }
+    return DriverModifiers.evaluate_driver_curve(s, frame, .Some(curve.clone()))?
+}
+
+pub fn DriverModifiers.evaluate_driver_curve(
+    s: DriverModifiers,
+    evaltime: f32,
+    remap: Option<ba_anim.blend.FCurve>
+) -> f32 fails { ba_anim.AnimError } {
+    let cvalue = 0.0f32
+    if remap is .None {
+        let do_linear = true
+        for m in s.stack {
+            if !dm_mod_in_range(m, evaltime) {
+                do_linear = false
+                break
+            }
+        }
+        if do_linear { cvalue = evaltime }
+    }
+    let len = s.stack.len()
+    let devaltime_local = evaltime
+    let cycyofs = Vec.filled<f32>(len, 0.0f32)
+    let idx = len
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let m = s.stack[idx]
+        if !dm_mod_in_range(m, devaltime_local) || !dm_mod_is_active(m) {
+            continue
+        }
+        let ntime = devaltime_local
+        match m.kind {
+            .Limits { flag, xmin, xmax, ymin: _, ymax: _ } => {
+                if flag & DM_FCM_LIMIT_XMIN != 0i64 && devaltime_local < xmin {
+                    ntime = xmin
+                } else if flag & DM_FCM_LIMIT_XMAX != 0i64 && devaltime_local > xmax {
+                    ntime = xmax
+                }
+            }
+            .Stepped { step_size, offset, start_frame, end_frame, flag } => {
+                if step_size == 0.0f32
+                    || (flag & DM_FCM_STEPPED_NO_BEFORE != 0i64 && devaltime_local < start_frame)
+                    || (flag & DM_FCM_STEPPED_NO_AFTER != 0i64 && devaltime_local > end_frame)
+                {
+                    ntime = devaltime_local
+                } else {
+                    let snap = std.f32.to_i32_sat((devaltime_local - offset) / step_size)
+                    ntime = snap.to_f32() * step_size + offset
+                }
+            }
+            .Cycles { before_mode, after_mode, before_cycles, after_cycles } => {
+                if idx != 0u64 { continue }
+                let pair = dm_eval_cycles_time(
+                    remap,
+                    devaltime_local,
+                    before_mode,
+                    after_mode,
+                    before_cycles,
+                    after_cycles
+                )
+                cycyofs[idx] = pair.1
+                ntime = pair.0
+            }
+            _ => { continue }
+        }
+        let inf = dm_mod_eval_influence(m, devaltime_local)
+        devaltime_local = inf * ntime + (1.0f32 - inf) * devaltime_local
+    }
+
+    if remap is .Some(curve) {
+        cvalue = ba_anim.fcurve.evaluate(curve, devaltime_local)?
+    }
+
+    let vi = 0u64
+    while vi < len {
+        let m = s.stack[vi]
+        if !dm_mod_in_range(m, devaltime_local) || !dm_mod_is_active(m) {
+            vi += 1u64
+            continue
+        }
+        let nval = cvalue
+        match m.kind {
+            .Generator { mode, poly_order, coefficients, additive } => {
+                if poly_order == 0u64 { vi += 1u64; continue }
+                let val = if mode == 0i64 {
+                    let power = 1.0f32
+                    let sum = 0.0f32
+                    let ci = 0u64
+                    while ci < coefficients.len() {
+                        if ci != 0u64 { power = power * devaltime_local }
+                        sum = sum + coefficients[ci] * power
+                        ci += 1u64
+                    }
+                    sum
+                } else {
+                    let prod = 1.0f32
+                    let pi = 0u64
+                    let pairs = coefficients.len() / 2u64
+                    let limit = if poly_order < pairs { poly_order } else { pairs }
+                    while pi < limit {
+                        let ia = 2u64 * pi
+                        let ib = ia + 1u64
+                        prod = prod * (coefficients[ia] * devaltime_local + coefficients[ib])
+                        pi += 1u64
+                    }
+                    prod
+                }
+                if additive {
+                    nval = cvalue + val
+                } else {
+                    nval = val
+                }
+            }
+            .FnGenerator {
+                fn_type,
+                amplitude,
+                phase_multiplier,
+                phase_offset,
+                value_offset,
+                additive
+            } => {
+                let arg = (phase_multiplier * devaltime_local + phase_offset).to_f64()
+                let fval: Option<f64> = match fn_type {
+                    0i64 => .Some(std.f64.sin(arg)),
+                    1i64 => .Some(std.f64.cos(arg)),
+                    2i64 => {
+                        let rem = ba_anim.f64_rem(arg - std.f64.PI / 2.0f64, std.f64.PI)
+                        if std.f64.abs(rem) < 1e-6f64 { .None } else { .Some(std.f64.tan(arg)) }
+                    }
+                    3i64 => if arg > 0.0f64 { .Some(std.f64.sqrt(arg)) } else { .None },
+                    4i64 => if arg > 1.0f64 { .Some(std.f64.ln(arg)) } else { .None },
+                    5i64 => {
+                        if std.f64.abs(arg) < 1e-4f64 {
+                            .Some(1.0f64)
+                        } else {
+                            .Some(std.f64.sin(arg) / arg)
+                        }
+                    }
+                    _ => { vi += 1u64; continue }
+                }
+                match fval {
+                    .Some(y) => {
+                        let val = amplitude * y.to_f32() + value_offset
+                        if additive {
+                            nval = cvalue + val
+                        } else {
+                            nval = val
+                        }
+                    }
+                    .None => {
+                        if !additive { nval = 0.0f32 }
+                    }
+                }
+            }
+            .Envelope { points, midval, min: ref_min, max: ref_max } => {
+                if points.len() == 0u64 { vi += 1u64; continue }
+                let first = points[0]
+                let last = points[points.len() - 1u64]
+                let emin = 0.0f32
+                let emax = 0.0f32
+                if first.time >= devaltime_local {
+                    emin = first.min
+                    emax = first.max
+                } else if last.time <= devaltime_local {
+                    emin = last.min
+                    emax = last.max
+                } else {
+                    let ei = 0u64
+                    while ei + 1u64 < points.len() {
+                        let p0 = points[ei]
+                        let p1 = points[ei + 1u64]
+                        if p0.time <= devaltime_local && p1.time >= devaltime_local {
+                            let diff = p1.time - p0.time
+                            if diff != 0.0f32 {
+                                let afac = (devaltime_local - p0.time) / diff
+                                let bfac = (p1.time - devaltime_local) / diff
+                                emin = bfac * p0.min + afac * p1.min
+                                emax = bfac * p0.max + afac * p1.max
+                            } else {
+                                emin = p0.min
+                                emax = p0.max
+                            }
+                            break
+                        }
+                        ei += 1u64
+                    }
+                }
+                let span = ref_max - ref_min
+                if span != 0.0f32 {
+                    let fac = (cvalue - (midval + ref_min)) / span
+                    nval = emin + fac * (emax - emin)
+                }
+            }
+            .Cycles { before_mode: _, after_mode: _, before_cycles: _, after_cycles: _ } => {
+                nval = cvalue + cycyofs[vi]
+            }
+            .Noise { modern, legacy } => {
+                if legacy {
+                    let noise = ba_anim.driver_noise.legacy_fmod_turbulence(
+                        modern.size,
+                        devaltime_local - modern.offset,
+                        modern.phase,
+                        0.0f32,
+                        modern.depth.to_i32()
+                    )
+                    match modern.modification {
+                        1i16 => { nval = cvalue + noise * modern.strength }
+                        2i16 => { nval = cvalue - noise * modern.strength }
+                        3i16 => { nval = cvalue * noise * modern.strength }
+                        _ => { nval = cvalue + (noise - 0.5f32) * modern.strength }
+                    }
+                } else {
+                    nval = ba_anim.fmodifier.Noise.value(modern, cvalue, devaltime_local)
+                }
+            }
+            .Limits { flag, xmin: _, xmax: _, ymin, ymax } => {
+                if flag & DM_FCM_LIMIT_YMIN != 0i64 && nval < ymin { nval = ymin }
+                if flag & DM_FCM_LIMIT_YMAX != 0i64 && nval > ymax { nval = ymax }
+            }
+            .Stepped { step_size: _, offset: _, start_frame: _, end_frame: _, flag: _ } => {
+                vi += 1u64
+                continue
+            }
+        }
+        let inf = dm_mod_eval_influence(m, devaltime_local)
+        cvalue = inf * nval + (1.0f32 - inf) * cvalue
+        vi += 1u64
+    }
+    if s.integer {
+        cvalue = std.f32.floor(cvalue + 0.5f32)
+    }
+    return cvalue
+}
+
+priv fn dm_eval_cycles_time(
+    remap: Option<ba_anim.blend.FCurve>,
+    evaltime_in: f32,
+    before_mode: i64,
+    after_mode: i64,
+    before_cycles: i32,
+    after_cycles: i32
+) -> (f32, f32) {
+    let evaltime = evaltime_in
+    let .Some(curve) = remap else { return (evaltime, 0.0f32) }
+    let kf_len = curve.keyframes.len()
+    if kf_len == 0u64 { return (evaltime, 0.0f32) }
+    let .Some(first) = curve.keyframes.get_cloned(0u64) else {
+        return (evaltime, 0.0f32)
+    }
+    let .Some(last) = curve.keyframes.get_cloned(kf_len - 1u64) else {
+        return (evaltime, 0.0f32)
+    }
+    let firstkey = first.co[0]
+    let lastkey = last.co[0]
+    let side = 0i32
+    let mode = 0i64
+    let cycles = 0i32
+    let ofs = 0.0f32
+    if evaltime < firstkey && before_mode != 0i64 {
+        side = -1i32
+        mode = before_mode
+        cycles = before_cycles
+        ofs = firstkey
+    } else if evaltime > lastkey && after_mode != 0i64 {
+        side = 1i32
+        mode = after_mode
+        cycles = after_cycles
+        ofs = lastkey
+    } else {
+        return (evaltime, 0.0f32)
+    }
+    let cycdx = last.co[0] - first.co[0]
+    let cycdy = last.co[1] - first.co[1]
+    if cycdx == 0.0f32 { return (evaltime, 0.0f32) }
+    let cycle = side.to_f64() * (evaltime.to_f64() - ofs.to_f64()) / cycdx.to_f64()
+    let cyct = ba_anim.f32_rem(evaltime - ofs, cycdx)
+    if cycles != 0i32 && cycle > cycles.to_f64() { return (evaltime, 0.0f32) }
+    let cycyofs = 0.0f32
+    if mode == 2i64 {
+        let raw = if side < 0i32 {
+            std.f32.floor((evaltime - ofs) / cycdx)
+        } else {
+            std.f32.ceil((evaltime - ofs) / cycdx)
+        }
+        cycyofs = raw * cycdy
+    }
+    if cyct == 0.0f32 {
+        evaltime = if side == 1i32 { lastkey } else { firstkey }
+        if mode == 3i64 && std.f64.to_i32_sat(cycle) % 2i32 != 0i32 {
+            evaltime = if side == 1i32 { firstkey } else { lastkey }
+        }
+    } else if mode == 3i64 && std.f64.to_i32_sat(cycle + 1.0f64) % 2i32 != 0i32 {
+        evaltime = if side < 0i32 {
+            firstkey - cyct
+        } else {
+            lastkey - cyct
+        }
+    } else {
+        evaltime = firstkey + cyct
+    }
+    if evaltime < firstkey { evaltime = evaltime + cycdx }
+    return (evaltime, cycyofs)
+}

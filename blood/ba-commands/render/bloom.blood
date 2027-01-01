@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.bloom
+
+@derive(Copy, Eq)
+pub enum GlareType {
+    Bloom,
+    FogGlow,
+}
+
+@derive(Copy, Eq)
+pub enum Quality {
+    Low,
+    Medium,
+    High,
+}
+
+@derive(Copy)
+pub struct BloomSettings {
+    pub glare_type: GlareType,
+    pub quality: Quality,
+    pub threshold: f32,
+    pub strength: f32,
+    pub size: f32,
+}
+
+priv struct MipLevel {
+    priv data: Vec<[f32; 3]>,
+    priv w: u64,
+    priv h: u64,
+}
+
+priv fn MipLevel.new(move data: Vec<[f32; 3]>, w: u64, h: u64) -> MipLevel {
+    MipLevel { data: data, w: w, h: h }
+}
+
+pub fn BloomSettings.default_settings() -> BloomSettings {
+    BloomSettings {
+        glare_type: GlareType.Bloom,
+        quality: Quality.High,
+        threshold: 1.0f32,
+        strength: 0.35f32,
+        size: 7.0f32,
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) {
+        b
+    } else if std.f32.is_nan(b) {
+        a
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn is_null_val(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn is_object_val(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys: _, values: _ } => true,
+        _ => false,
+    }
+}
+
+priv fn bool_val(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value: b } => .Some(b),
+        _ => .None,
+    }
+}
+
+priv fn glare_type_name_ok(s: str) -> Option<GlareType> {
+    match s {
+        "BLOOM" | "Bloom" => .Some(GlareType.Bloom),
+        "FOG_GLOW" | "Fog Glow" => .Some(GlareType.FogGlow),
+        _ => .None,
+    }
+}
+
+priv fn quality_name_ok(s: str) -> Option<Quality> {
+    match s {
+        "HIGH" | "High" => .Some(Quality.High),
+        "MEDIUM" | "Medium" => .Some(Quality.Medium),
+        "LOW" | "Low" => .Some(Quality.Low),
+        _ => .None,
+    }
+}
+
+priv fn opt_finite_f32(obj: std.json.Value, key: str, fallback: f32) -> Result<f32, ba_protocol.CommandError> {
+    match ba_commands.jv.get(obj, key) {
+        .None => .Ok(fallback),
+        .Some(v) => {
+            if is_null_val(v) {
+                .Ok(fallback)
+            } else {
+                match ba_commands.jv.f64_at(obj, key) {
+                    .Some(n) => {
+                        if std.f64.is_finite(n) {
+                            .Ok(n.to_f32())
+                        } else {
+                            .Err(ba_commands.jv.err(
+                                ba_protocol.ErrorCode.ValidationError,
+                                "bloom.${key} must be a finite number"
+                            ))
+                        }
+                    }
+                    .None => .Err(ba_commands.jv.err(
+                        ba_protocol.ErrorCode.ValidationError,
+                        "bloom.${key} must be a finite number"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_glare_type(obj: std.json.Value) -> Result<GlareType, ba_protocol.CommandError> {
+    match ba_commands.jv.get(obj, "glare_type") {
+        .None => .Ok(GlareType.Bloom),
+        .Some(v) => {
+            if is_null_val(v) {
+                .Ok(GlareType.Bloom)
+            } else {
+                match ba_commands.jv.str_at(obj, "glare_type") {
+                    .Some(s) => match glare_type_name_ok(s) {
+                        .Some(gt) => .Ok(gt),
+                        .None => .Err(ba_commands.jv.err(
+                            ba_protocol.ErrorCode.ValidationError,
+                            "bloom.glare_type '${s}' must be one of: BLOOM, FOG_GLOW"
+                        )),
+                    },
+                    .None => .Err(ba_commands.jv.err(
+                        ba_protocol.ErrorCode.ValidationError,
+                        "bloom.glare_type must be a string (BLOOM or FOG_GLOW)"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_quality(obj: std.json.Value) -> Result<Quality, ba_protocol.CommandError> {
+    match ba_commands.jv.get(obj, "quality") {
+        .None => .Ok(Quality.High),
+        .Some(v) => {
+            if is_null_val(v) {
+                .Ok(Quality.High)
+            } else {
+                match ba_commands.jv.str_at(obj, "quality") {
+                    .Some(s) => match quality_name_ok(s) {
+                        .Some(q) => .Ok(q),
+                        .None => .Err(ba_commands.jv.err(
+                            ba_protocol.ErrorCode.ValidationError,
+                            "bloom.quality '${s}' must be one of: LOW, MEDIUM, HIGH"
+                        )),
+                    },
+                    .None => .Err(ba_commands.jv.err(
+                        ba_protocol.ErrorCode.ValidationError,
+                        "bloom.quality must be a string (LOW, MEDIUM, or HIGH)"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_object(obj: std.json.Value) -> Result<Option<BloomSettings>, ba_protocol.CommandError> {
+    let glare_type = parse_glare_type(obj)?
+    let quality = parse_quality(obj)?
+    let threshold_raw = opt_finite_f32(obj, "threshold", 1.0f32)?
+    let strength_raw = opt_finite_f32(obj, "strength", 0.35f32)?
+    let size_raw = opt_finite_f32(obj, "size", 7.0f32)?
+    let threshold = if threshold_raw < 0.0f32 { 0.0f32 } else { threshold_raw }
+    let strength = ba_commands.math.clamp_f32(strength_raw, 0.0f32, 10.0f32)
+    let size = ba_commands.math.clamp_f32(size_raw, 1.0f32, 9.0f32)
+    .Ok(.Some(BloomSettings {
+        glare_type: glare_type,
+        quality: quality,
+        threshold: threshold,
+        strength: strength,
+        size: size,
+    }))
+}
+
+pub fn BloomSettings.from_params(params: std.json.Value) -> Result<Option<BloomSettings>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "bloom") {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if is_null_val(v) {
+                .Ok(.None)
+            } else if is_object_val(v) {
+                parse_object(v)
+            } else {
+                match bool_val(v) {
+                    .Some(false) => .Ok(.None),
+                    .Some(true) => .Ok(.Some(BloomSettings.default_settings())),
+                    .None => .Err(ba_commands.jv.err(
+                        ba_protocol.ErrorCode.ValidationError,
+                        "bloom must be a boolean or an options object"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+pub fn is_active(settings: Option<BloomSettings>) -> bool {
+    match settings {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn srgb_to_linear(u: u8) -> f32 {
+    let s = u.to_f32() / 255.0f32
+    if s <= 0.04045f32 {
+        s / 12.92f32
+    } else {
+        std.f32.pow((s + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+priv fn f32_to_u8(v: f32) -> u8 {
+    if std.f32.is_nan(v) {
+        0u8
+    } else {
+        let clamped = ba_commands.math.clamp_f32(v, 0.0f32, 1.0f32)
+        let scaled = clamped * 255.0f32
+        std.f32.round(scaled).to_u8()
+    }
+}
+
+priv fn sample_bilinear(buf: [[f32; 3]], w: u64, h: u64, u: f32, v: f32) -> [f32; 3] {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let fx = ba_commands.math.clamp_f32(u * wf - 0.5f32, 0.0f32, (w - 1u64).to_f32())
+    let fy = ba_commands.math.clamp_f32(v * hf - 0.5f32, 0.0f32, (h - 1u64).to_f32())
+    let x0 = std.f32.floor(fx).to_u64()
+    let y0 = std.f32.floor(fy).to_u64()
+    let x1 = min_u64(x0 + 1u64, w - 1u64)
+    let y1 = min_u64(y0 + 1u64, h - 1u64)
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let p00: [f32; 3] = buf[y0 * w + x0]
+    let p10: [f32; 3] = buf[y0 * w + x1]
+    let p01: [f32; 3] = buf[y1 * w + x0]
+    let p11: [f32; 3] = buf[y1 * w + x1]
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty)
+    let w10 = tx * (1.0f32 - ty)
+    let w01 = (1.0f32 - tx) * ty
+    let w11 = tx * ty
+    [
+        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+    ]
+}
+
+priv fn downsample_2x(src: [[f32; 3]], sw: u64, sh: u64) -> (Vec<[f32; 3]>, u64, u64) {
+    let dw = max_u64(sw / 2u64, 1u64)
+    let dh = max_u64(sh / 2u64, 1u64)
+    let dst: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(std.u64.saturating_mul(dw, dh), [0.0f32; 3])
+    let inv_w = 1.0f32 / sw.to_f32()
+    let inv_h = 1.0f32 / sh.to_f32()
+    for y in 0..dh {
+        let v = (y.to_f32() + 0.5f32) / dh.to_f32()
+        for x in 0..dw {
+            let u = (x.to_f32() + 0.5f32) / dw.to_f32()
+            let a = sample_bilinear(src, sw, sh, u - 2.0f32 * inv_w, v - 2.0f32 * inv_h)
+            let b = sample_bilinear(src, sw, sh, u, v - 2.0f32 * inv_h)
+            let c = sample_bilinear(src, sw, sh, u + 2.0f32 * inv_w, v - 2.0f32 * inv_h)
+            let d = sample_bilinear(src, sw, sh, u - 2.0f32 * inv_w, v)
+            let e = sample_bilinear(src, sw, sh, u, v)
+            let f = sample_bilinear(src, sw, sh, u + 2.0f32 * inv_w, v)
+            let g = sample_bilinear(src, sw, sh, u - 2.0f32 * inv_w, v + 2.0f32 * inv_h)
+            let h = sample_bilinear(src, sw, sh, u, v + 2.0f32 * inv_h)
+            let i = sample_bilinear(src, sw, sh, u + 2.0f32 * inv_w, v + 2.0f32 * inv_h)
+            let j = sample_bilinear(src, sw, sh, u - inv_w, v - inv_h)
+            let k = sample_bilinear(src, sw, sh, u + inv_w, v - inv_h)
+            let l = sample_bilinear(src, sw, sh, u - inv_w, v + inv_h)
+            let m = sample_bilinear(src, sw, sh, u + inv_w, v + inv_h)
+            let acc = [0.0f32; 3]
+            for ch in 0u64..3u64 {
+                acc[ch] = e[ch] * 0.125f32
+                    + (a[ch] + c[ch] + g[ch] + i[ch]) * 0.03125f32
+                    + (b[ch] + d[ch] + f[ch] + h[ch]) * 0.0625f32
+                    + (j[ch] + k[ch] + l[ch] + m[ch]) * 0.125f32
+            }
+            dst[y * dw + x] = acc
+        }
+    }
+    (dst, dw, dh)
+}
+
+priv fn upsample_tent(src: [[f32; 3]], sw: u64, sh: u64, dw: u64, dh: u64, radius: f32) -> Vec<[f32; 3]> {
+    let dst: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(std.u64.saturating_mul(dw, dh), [0.0f32; 3])
+    let dx = radius / sw.to_f32()
+    let dy = radius / sh.to_f32()
+    for y in 0..dh {
+        let v = (y.to_f32() + 0.5f32) / dh.to_f32()
+        for x in 0..dw {
+            let u = (x.to_f32() + 0.5f32) / dw.to_f32()
+            let s00 = sample_bilinear(src, sw, sh, u - dx, v - dy)
+            let s10 = sample_bilinear(src, sw, sh, u, v - dy)
+            let s20 = sample_bilinear(src, sw, sh, u + dx, v - dy)
+            let s01 = sample_bilinear(src, sw, sh, u - dx, v)
+            let s11 = sample_bilinear(src, sw, sh, u, v)
+            let s21 = sample_bilinear(src, sw, sh, u + dx, v)
+            let s02 = sample_bilinear(src, sw, sh, u - dx, v + dy)
+            let s12 = sample_bilinear(src, sw, sh, u, v + dy)
+            let s22 = sample_bilinear(src, sw, sh, u + dx, v + dy)
+            let acc = [0.0f32; 3]
+            for ch in 0u64..3u64 {
+                acc[ch] = (s00[ch]
+                    + s20[ch]
+                    + s02[ch]
+                    + s22[ch]
+                    + (s10[ch] + s01[ch] + s21[ch] + s12[ch]) * 2.0f32
+                    + s11[ch] * 4.0f32) / 16.0f32
+            }
+            dst[y * dw + x] = acc
+        }
+    }
+    dst
+}
+
+priv fn resample(src: [[f32; 3]], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<[f32; 3]> {
+    if sw == dw && sh == dh {
+        let copy: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(src.len())
+        for i in 0..src.len() {
+            let p: [f32; 3] = src[i]
+            copy.push(p)
+        }
+        return copy
+    }
+    let dst: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(std.u64.saturating_mul(dw, dh), [0.0f32; 3])
+    for y in 0..dh {
+        let v = (y.to_f32() + 0.5f32) / dh.to_f32()
+        for x in 0..dw {
+            let u = (x.to_f32() + 0.5f32) / dw.to_f32()
+            dst[y * dw + x] = sample_bilinear(src, sw, sh, u, v)
+        }
+    }
+    dst
+}
+
+priv fn is_srgb_name(s: str) -> bool {
+    match s {
+        "sRGB" | "srgb" | "SRGB" | "linear-srgb" | "standard" => true,
+        _ => false,
+    }
+}
+
+priv fn linear_to_srgb_f32(x: f32) -> f32 {
+    let c = ba_commands.math.clamp_f32(x, 0.0f32, 1.0f32)
+    if c <= 0.0031308f32 {
+        c * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+priv fn apply_rgba(view: ba_commands.svc.types.DisplayView, mut linear: Vec<f32>, has_linear: bool) {
+    let exp_val = view.exposure.to_f32()
+    let gain = if exp_val > 0.0f32 { exp_val } else { 1.0f32 }
+    let gamma = view.gamma.to_f32()
+    let srgb = is_srgb_name(view.display) || is_srgb_name(view.view_transform)
+    let use_srgb = if has_linear { srgb } else { srgb }
+    let pixel_count = linear.len() / 4u64
+    let i = 0u64
+    while i < pixel_count {
+        let base = i * 4u64
+        let ch = 0u64
+        while ch < 3u64 {
+            let idx = base + ch
+            let v = ba_commands.math.clamp_f32(linear[idx] * gain, 0.0f32, 1.0f32)
+            if use_srgb {
+                linear[idx] = linear_to_srgb_f32(v)
+            } else if gamma > 0.0f32 && gamma != 1.0f32 {
+                linear[idx] = std.f32.pow(v, 1.0f32 / gamma)
+            } else {
+                linear[idx] = v
+            }
+            ch = ch + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn process_with_settings(mut out: ba_commands.dom.RenderOutput, settings: BloomSettings, display_view: ba_commands.svc.types.DisplayView) {
+    if settings.strength <= 0.0f32 || out.width == 0u32 || out.height == 0u32 {
+        return
+    }
+    let w = out.width.to_u64()
+    let h = out.height.to_u64()
+    let count = std.u64.saturating_mul(w, h)
+    if out.rgba.len() != std.u64.saturating_mul(count, 4u64) {
+        return
+    }
+    let has_linear = out.linear.len() == count
+    let base_rgb: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
+    let bright: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
+    let soft_knee = match settings.glare_type {
+        .Bloom => settings.threshold * 0.1f32,
+        .FogGlow => settings.threshold * 0.25f32,
+    }
+    for i in 0..count {
+        let rgb: [f32; 3] = if has_linear {
+            let p: [f32; 4] = out.linear[i]
+            [max_f32(p[0], 0.0f32), max_f32(p[1], 0.0f32), max_f32(p[2], 0.0f32)]
+        } else {
+            let base = i * 4u64
+            let r = out.rgba[base]
+            let g = out.rgba[base + 1u64]
+            let b = out.rgba[base + 2u64]
+            [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b)]
+        }
+        base_rgb.push(rgb)
+        let peak = max_f32(max_f32(rgb[0], rgb[1]), rgb[2])
+        if peak <= 0.000001f32 {
+            bright.push([0.0f32; 3])
+        } else {
+            let excess = if soft_knee > 0.000001f32 {
+                let rq = ba_commands.math.clamp_f32(peak - settings.threshold + soft_knee, 0.0f32, 2.0f32 * soft_knee)
+                let soft = (rq * rq) / (4.0f32 * soft_knee)
+                max_f32(soft, peak - settings.threshold)
+            } else {
+                max_f32(peak - settings.threshold, 0.0f32)
+            }
+            if excess > 0.0f32 {
+                let scale = excess / peak
+                bright.push([rgb[0] * scale, rgb[1] * scale, rgb[2] * scale])
+            } else {
+                bright.push([0.0f32; 3])
+            }
+        }
+    }
+
+    let quality_div: u64 = match settings.quality {
+        .High => 1u64,
+        .Medium => 2u64,
+        .Low => 4u64,
+    }
+    let work_data: Vec<[f32; 3]> = bright
+    let ww: u64 = w
+    let wh: u64 = h
+    if quality_div != 1u64 && w >= quality_div && h >= quality_div {
+        let steps: u64 = if quality_div == 2u64 { 1u64 } else { 2u64 }
+        let step_idx = 0u64
+        while step_idx < steps {
+            let (next, nw, nh) = downsample_2x(work_data.view_of(), ww, wh)
+            work_data = next
+            ww = nw
+            wh = nh
+            step_idx = step_idx + 1u64
+        }
+    }
+
+    let max_dim = max_u64(max_u64(ww, wh), 2u64)
+    let max_levels_f = max_f32(std.f32.floor(std.f32.log2(max_dim.to_f32())), 1.0f32)
+    let max_levels = max_levels_f.to_u64()
+    let size_fraction = if settings.size >= 6.0f32 {
+        ba_commands.math.clamp_f32((settings.size - 5.0f32) / 4.0f32, 0.25f32, 1.0f32)
+    } else {
+        ba_commands.math.clamp_f32(0.05f32 + (settings.size - 1.0f32) * 0.04f32, 0.05f32, 0.25f32)
+    }
+    let extra_fog: u64 = match settings.glare_type {
+        .FogGlow => 1u64,
+        .Bloom => 0u64,
+    }
+    let raw_target = std.f32.round(max_levels.to_f32() * size_fraction).to_u64() + extra_fog
+    let target_levels = clamp_u64(raw_target, 1u64, max_levels)
+
+    let pyramid: Vec<MipLevel> = Vec.with_capacity<MipLevel>(target_levels + 1u64)
+    pyramid.push(MipLevel.new(move work_data, ww, wh))
+    let lvl_idx = 0u64
+    while lvl_idx < target_levels {
+        let last_idx = pyramid.len() - 1u64
+        let pw = pyramid[last_idx].w
+        let ph = pyramid[last_idx].h
+        if pw <= 1u64 && ph <= 1u64 {
+            break
+        }
+        let (next_data, nw, nh) = downsample_2x(pyramid[last_idx].data.view_of(), pw, ph)
+        pyramid.push(MipLevel.new(move next_data, nw, nh))
+        lvl_idx = lvl_idx + 1u64
+    }
+
+    let (tent_radius, coarse_bias, base_mix) = match settings.glare_type {
+        .Bloom => (1.0f32, 0.85f32, 0.35f32),
+        .FogGlow => (1.6f32, 1.25f32, 0.15f32),
+    }
+    let depth = pyramid.len()
+    let last_mip = depth - 1u64
+    let accum: Vec<[f32; 3]> = pyramid[last_mip].data.clone()
+    let aw: u64 = pyramid[last_mip].w
+    let ah: u64 = pyramid[last_mip].h
+    let level_rem = depth - 1u64
+    while level_rem > 0u64 {
+        level_rem = level_rem - 1u64
+        let level = level_rem
+        let tw = pyramid[level].w
+        let th = pyramid[level].h
+        let up: Vec<[f32; 3]> = upsample_tent(accum.view_of(), aw, ah, tw, th, tent_radius)
+        let fine_weight = if level == 0u64 { base_mix } else { 1.0f32 }
+        let cell_count = std.u64.saturating_mul(tw, th)
+        let merged: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(cell_count)
+        let i = 0u64
+        while i < cell_count {
+            let t: [f32; 3] = pyramid[level].data[i]
+            let u_val: [f32; 3] = up[i]
+            merged.push([
+                t[0] * fine_weight + u_val[0] * coarse_bias,
+                t[1] * fine_weight + u_val[1] * coarse_bias,
+                t[2] * fine_weight + u_val[2] * coarse_bias,
+            ])
+            i = i + 1u64
+        }
+        accum = merged
+        aw = tw
+        ah = th
+    }
+
+    let norm = 1.0f32 / (1.0f32 + (depth - 1u64).to_f32() * 0.55f32)
+    let glare: Vec<[f32; 3]> = resample(accum.view_of(), aw, ah, w, h)
+
+    let linear_flat: Vec<f32> = Vec.with_capacity<f32>(std.u64.saturating_mul(count, 4u64))
+    for i in 0..count {
+        let alpha = if has_linear {
+            let p: [f32; 4] = out.linear[i]
+            p[3]
+        } else {
+            out.rgba[i * 4u64 + 3u64].to_f32() / 255.0f32
+        }
+        let b: [f32; 3] = base_rgb[i]
+        let g: [f32; 3] = glare[i]
+        let added = [
+            b[0] + g[0] * settings.strength * norm,
+            b[1] + g[1] * settings.strength * norm,
+            b[2] + g[2] * settings.strength * norm,
+        ]
+        if has_linear {
+            let p: [f32; 4] = out.linear[i]
+            p[0] = added[0]
+            p[1] = added[1]
+            p[2] = added[2]
+            out.linear[i] = p
+        }
+        linear_flat.push(added[0])
+        linear_flat.push(added[1])
+        linear_flat.push(added[2])
+        linear_flat.push(alpha)
+    }
+
+    apply_rgba(display_view, mut linear_flat, has_linear)
+    let i = 0u64
+    while i < count {
+        let base = std.u64.saturating_mul(i, 4u64)
+        out.rgba[base] = f32_to_u8(linear_flat[base])
+        out.rgba[base + 1u64] = f32_to_u8(linear_flat[base + 1u64])
+        out.rgba[base + 2u64] = f32_to_u8(linear_flat[base + 2u64])
+        out.rgba[base + 3u64] = f32_to_u8(linear_flat[base + 3u64])
+        i = i + 1u64
+    }
+}
+
+pub fn process(mut out: ba_commands.dom.RenderOutput, settings: BloomSettings, display_view: ba_commands.svc.types.DisplayView) {
+    process_with_settings(mut out, settings, display_view)
+}
+
+pub fn process_opt(mut out: ba_commands.dom.RenderOutput, settings_opt: Option<BloomSettings>, display_view: ba_commands.svc.types.DisplayView) {
+    if settings_opt is .Some(s) {
+        process_with_settings(mut out, s, display_view)
+    }
+}

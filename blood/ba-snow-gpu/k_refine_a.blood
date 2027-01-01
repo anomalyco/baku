@@ -1,0 +1,611 @@
+namespace ba_snow_gpu
+
+// Snow mesh refinement kernels 1-12, ported bit for bit from
+// crates/ba-snow-gpu/shaders/mesh_refine.wgsl lines 1-504.
+//
+// UBO D (REFINE_UBO_WORDS = 12):
+//   0 verts(u), 1 quads(u), 2 tris(u), 3 with_stain(u),
+//   4 cell(f), 5 inv_2s2(f), 6 inv_sh2(f), 7 max_step(f),
+//   8 max_total(f), 9 scan_chunks(u), 10 scan_tops(u), 11 blocks(u)
+//
+// Binding map (only the subset each kernel uses is opened):
+//   RO: 1=pos_in, 2=nrm_in, 3=surf_r, 4=stain_in, 5=wg_in, 6=adj_w_r,
+//       7=w_total_r, 8=raw_verts, 9=tris_r, 10=v_off_r, 11=adj_cnt_r,
+//       12=v2t_r, 13=adj_nb_r
+//   RW: 16=pos_out, 17=nrm_out, 18=surf_out, 19=stain_out, 20=wg_out,
+//       21=v2t (fill_v2t / build_adj_and_normals), 22=adj_nb (build_adj_and_normals)
+//   AT: 24=v_off(U), 25=v_cur(U), 26=flags(U), 27=tris_rw(U),
+//       28=scan_mid(U), 29=scan_top_buf(U), 30=ind_args(U)
+
+// ---------------------------------------------------------------------------
+// Plain IR helpers (evaluated while recording the active entry)
+// ---------------------------------------------------------------------------
+
+priv fn kra_norm3(v: graphics.shaders.Vec3, fb: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let l2 = v.dot(v)
+    let ok = k_is_finite(l2).and(l2.gt(kf(1.0e-18f32)))
+    let inv_len = kf(1.0f32).div(l2.sqrt())
+    k_sel_v3(ok, v.times(inv_len), fb)
+}
+
+priv fn kra_decode_u8x4(bits: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let c = kf(255.0f32)
+    let r = bits.bit_and(ku(255u32)).to_f32().div(c)
+    let g = bits.shr(ku(8u32)).bit_and(ku(255u32)).to_f32().div(c)
+    let b = bits.shr(ku(16u32)).bit_and(ku(255u32)).to_f32().div(c)
+    let a = bits.shr(ku(24u32)).bit_and(ku(255u32)).to_f32().div(c)
+    kv4(r, g, b, a)
+}
+
+priv fn kra_intact_of(surface_bits: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let c = kf(255.0f32)
+    let one = kf(1.0f32)
+    let comp = surface_bits.bit_and(ku(255u32)).to_f32().div(c)
+    let dmg = surface_bits.shr(ku(8u32)).bit_and(ku(255u32)).to_f32().div(c)
+    one.sub(k_smoothstep(kf(0.02f32), kf(0.10f32), dmg)).mul(
+        one.sub(k_smoothstep(kf(0.06f32), kf(0.25f32), comp))
+    )
+}
+
+priv fn kra_dop(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar, c: graphics.shaders.Scalar, d: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let cd = c.mul(d).precise()
+    let err = c.neg().fma(d, cd).precise()
+    let dop = a.fma(b, cd.neg()).precise()
+    dop.add(err).precise()
+}
+
+priv fn kra_raw_word(raw: RoBuf, i: graphics.shaders.Uint, word: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    raw.u(i.mul(ku(8u32)).add(ku(word)))
+}
+
+priv fn kra_raw_f32(raw: RoBuf, i: graphics.shaders.Uint, word: u32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    kra_raw_word(raw, i, word).as_f32()
+}
+
+priv fn kra_atom_store_u4(b: graphics.shaders.RWBufferU32, base: graphics.shaders.Uint, v: graphics.shaders.UVec4) needs { graphics.shaders.ComputeBuild } {
+    b.store(base, v.x)
+    b.store(base.add(ku(1u32)), v.y)
+    b.store(base.add(ku(2u32)), v.z)
+    b.store(base.add(ku(3u32)), v.w)
+}
+
+// ---------------------------------------------------------------------------
+// Workgroup inclusive scan over 256 shared u32 lanes (unrolled 8 steps)
+// ---------------------------------------------------------------------------
+
+priv fn kra_scan_lane_step(lane: graphics.shaders.SharedU32, li: graphics.shaders.Uint, s: u32, mask: u32) needs { graphics.shaders.ComputeBuild } {
+    let bit = ku(s)
+    let src_mask = ku(mask).bit_not()
+    let src_add = ku(s - 1u32)
+    graphics.shaders.begin_if(li.bit_and(bit).eq(ku(0u32)).not())
+        let src = li.bit_and(src_mask).add(src_add)
+        let acc = lane.load(li).add(lane.load(src))
+        lane.store(li, acc)
+    graphics.shaders.end_if()
+    graphics.shaders.workgroup_barrier()
+}
+
+priv fn kra_shared_scan(lane: graphics.shaders.SharedU32, li: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.workgroup_barrier()
+    kra_scan_lane_step(lane, li, 1u32, 1u32)
+    kra_scan_lane_step(lane, li, 2u32, 3u32)
+    kra_scan_lane_step(lane, li, 4u32, 7u32)
+    kra_scan_lane_step(lane, li, 8u32, 15u32)
+    kra_scan_lane_step(lane, li, 16u32, 31u32)
+    kra_scan_lane_step(lane, li, 32u32, 63u32)
+    kra_scan_lane_step(lane, li, 64u32, 127u32)
+    kra_scan_lane_step(lane, li, 128u32, 255u32)
+}
+
+// ---------------------------------------------------------------------------
+// tri_has_area helper (ComputeFn: scalar args, returns bool)
+// ---------------------------------------------------------------------------
+
+priv fn kra_rec_tri_has_area() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kra_tri_has_area", [
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.out_bool(),
+    ], .Default)
+    let i0 = b.arg_u32(0u32)
+    let i1 = b.arg_u32(1u32)
+    let i2 = b.arg_u32(2u32)
+    let res = graphics.shaders.local_bool(kb(false))
+    let zero = kf(0.0f32)
+    let verts = u_param(0u32)
+    let dup = i0.eq(i1).or(i1.eq(i2)).or(i2.eq(i0))
+    let oob = i0.ge(verts).or(i1.ge(verts)).or(i2.ge(verts))
+    let valid = dup.not().and(oob.not())
+    let pos = ro_buf(1u32)
+    graphics.shaders.begin_if(valid)
+        let pa = pos.f4_at(i0)
+        let pb = pos.f4_at(i1)
+        let pc = pos.f4_at(i2)
+        let a_v = kv3(pa.x, pa.y, pa.z)
+        let b_v = kv3(pb.x, pb.y, pb.z)
+        let c_v = kv3(pc.x, pc.y, pc.z)
+        let ab = LVec3.new(b_v.sub(a_v))
+        let ac = LVec3.new(c_v.sub(a_v))
+        let ab0 = ab.get()
+        let ac0 = ac.get()
+        let m = ab0.x.abs().max(ab0.y.abs().max(ab0.z.abs())).max(
+            ac0.x.abs().max(ac0.y.abs().max(ac0.z.abs()))
+        )
+        let m_ok = k_is_finite(m).and(m.eq(zero).not())
+        graphics.shaders.begin_if(m_ok)
+            graphics.shaders.begin_if(m.lt(kf(1.0e-15f32)))
+                let s_lo = k_ldexp_f(kf(1.0f32), 64i32)
+                ab.set(ab.get().times(s_lo))
+                ac.set(ac.get().times(s_lo))
+            graphics.shaders.begin_else()
+                graphics.shaders.begin_if(m.gt(kf(1.0e15f32)))
+                    let s_hi = k_ldexp_f(kf(1.0f32), -64i32)
+                    ab.set(ab.get().times(s_hi))
+                    ac.set(ac.get().times(s_hi))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            let abv = ab.get()
+            let acv = ac.get()
+            let cx = kra_dop(abv.y, acv.z, abv.z, acv.y)
+            let cy = kra_dop(abv.z, acv.x, abv.x, acv.z)
+            let cz = kra_dop(abv.x, acv.y, abv.y, acv.x)
+            let fin = k_is_finite(cx).and(k_is_finite(cy)).and(k_is_finite(cz))
+            let nz = cx.eq(zero).not().or(cy.eq(zero).not()).or(cz.eq(zero).not())
+            res.set(fin.and(nz))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_fn([graphics.shaders.arg_bool(res.get())])
+}
+
+priv fn kra_call_tri_has_area(h: graphics.shaders.ComputeFn, i0: graphics.shaders.Uint, i1: graphics.shaders.Uint, i2: graphics.shaders.Uint) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_u32(i0),
+        graphics.shaders.arg_u32(i1),
+        graphics.shaders.arg_u32(i2),
+    ])
+    r.bool(0u32)
+}
+
+// ---------------------------------------------------------------------------
+// 0. Unpack initial positions (and coupled stain/wet/glaze + non-zero flags)
+// ---------------------------------------------------------------------------
+
+pub fn prog_refine_init_verts() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let raw = ro_buf(8u32)
+        let pos_out = rw_buf(16u32)
+        let verts = u_param(0u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(verts))
+        let p = kv4(
+            kra_raw_f32(raw, i, 0u32),
+            kra_raw_f32(raw, i, 1u32),
+            kra_raw_f32(raw, i, 2u32),
+            kf(0.0f32)
+        )
+        pos_out.set_f4_at(i, p)
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_refine_init_verts_stain() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let raw = ro_buf(8u32)
+        let pos_out = rw_buf(16u32)
+        let stain_out = rw_buf(19u32)
+        let wg_out = rw_buf(20u32)
+        let flags = rw_atom_u(26u32)
+        let verts = u_param(0u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(verts))
+        let p = kv4(
+            kra_raw_f32(raw, i, 0u32),
+            kra_raw_f32(raw, i, 1u32),
+            kra_raw_f32(raw, i, 2u32),
+            kf(0.0f32)
+        )
+        pos_out.set_f4_at(i, p)
+        let st = kra_decode_u8x4(kra_raw_word(raw, i, 7u32))
+        let zero = kf(0.0f32)
+        let one = kf(1.0f32)
+        let a = st.w.clamp(zero, one)
+        let surface = kra_raw_word(raw, i, 4u32)
+        let wet = surface.shr(ku(16u32)).bit_and(ku(255u32)).to_f32().div(kf(255.0f32))
+        let vel1 = kra_raw_word(raw, i, 6u32)
+        let g_raw = graphics.shaders.unpack2x16float(vel1).y
+        let glaze = k_sel_f(k_is_finite(g_raw), g_raw.clamp(zero, one), zero)
+        stain_out.set_f4_at(i, kv4(st.x.mul(a), st.y.mul(a), st.z.mul(a), a))
+        wg_out.set_f2_at(i, kv2(wet, glaze))
+        let any_sw = a.gt(zero).or(wet.gt(zero)).or(glaze.gt(zero))
+        graphics.shaders.begin_if(any_sw)
+            graphics.shaders.begin_if(flags.atomic_load(ku(0u32)).eq(ku(0u32)))
+                flags.atomic_store(ku(0u32), ku(1u32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(a.gt(zero))
+            graphics.shaders.begin_if(flags.atomic_load(ku(1u32)).eq(ku(0u32)))
+                flags.atomic_store(ku(1u32), ku(1u32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_refine_plan_stain() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let flags = rw_atom_u(26u32)
+        let ind_args = rw_atom_u(30u32)
+        let verts = u_param(0u32)
+        let wg = ku(256u32)
+        let row = ku(65535u32)
+        let g = verts.add(wg.sub(ku(1u32))).div(wg)
+        let run = ku4(
+            g.min(row),
+            g.add(row.sub(ku(1u32))).div(row),
+            ku(1u32),
+            ku(0u32)
+        )
+        let skip = ku4(ku(0u32), ku(0u32), ku(0u32), ku(0u32))
+        let verts_pos = verts.gt(ku(0u32))
+        let any_sw = flags.atomic_load(ku(0u32)).eq(ku(0u32)).not().and(verts_pos)
+        let any_s = flags.atomic_load(ku(1u32)).eq(ku(0u32)).not().and(verts_pos)
+        let arg0 = k_sel_u4(any_sw, run, skip)
+        let arg1 = k_sel_u4(any_s, run, skip)
+        kra_atom_store_u4(ind_args, ku(0u32), arg0)
+        kra_atom_store_u4(ind_args, ku(4u32), arg1)
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Degenerate Surface Nets quad diagonal flip
+// ---------------------------------------------------------------------------
+
+pub fn prog_refine_flip_quads() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let h_area = kra_rec_tri_has_area()
+        let tris_rw = rw_atom_u(27u32)
+        let quads = u_param(1u32)
+        let q = k_flat_id(256u32)
+        graphics.shaders.return_if(q.ge(quads))
+        let base = q.mul(ku(6u32))
+        let q0 = tris_rw.load(base)
+        let q1 = tris_rw.load(base.add(ku(1u32)))
+        let q2 = tris_rw.load(base.add(ku(2u32)))
+        let r0 = tris_rw.load(base.add(ku(3u32)))
+        let r2 = tris_rw.load(base.add(ku(4u32)))
+        let q3 = tris_rw.load(base.add(ku(5u32)))
+        graphics.shaders.return_if(r0.eq(q0).not().or(r2.eq(q2).not()))
+        let keep_a = kra_call_tri_has_area(h_area, q0, q1, q2)
+        let keep_b = kra_call_tri_has_area(h_area, q0, q2, q3)
+        let keep = keep_a.and(keep_b)
+        let alt_a = kra_call_tri_has_area(h_area, q1, q2, q3)
+        let alt_b = kra_call_tri_has_area(h_area, q1, q3, q0)
+        let pred = keep.not().and(alt_a.and(alt_b))
+        graphics.shaders.begin_if(pred)
+            tris_rw.store(base, q1)
+            tris_rw.store(base.add(ku(1u32)), q2)
+            tris_rw.store(base.add(ku(2u32)), q3)
+            tris_rw.store(base.add(ku(3u32)), q1)
+            tris_rw.store(base.add(ku(4u32)), q3)
+            tris_rw.store(base.add(ku(5u32)), q0)
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic vertex-to-triangle CSR (count + 3-level scan + fill)
+// ---------------------------------------------------------------------------
+
+pub fn prog_refine_count_v2t() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let tris_r = ro_buf(9u32)
+        let v_off = rw_atom_u(24u32)
+        let verts = u_param(0u32)
+        let tris = u_param(2u32)
+        let t = k_flat_id(256u32)
+        graphics.shaders.return_if(t.ge(tris))
+        let base = t.mul(ku(3u32))
+        let a = tris_r.u(base)
+        let b = tris_r.u(base.add(ku(1u32)))
+        let c = tris_r.u(base.add(ku(2u32)))
+        let ok = a.lt(verts).and(b.lt(verts)).and(c.lt(verts))
+        graphics.shaders.begin_if(ok)
+            let _ = v_off.atomic_add(a, ku(1u32))
+            let _ = v_off.atomic_add(b, ku(1u32))
+            let _ = v_off.atomic_add(c, ku(1u32))
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_refine_scan_v2t_chunk() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let scan_lane = graphics.shaders.shared_u32(256u32)
+        let v_off = rw_atom_u(24u32)
+        let scan_mid = rw_atom_u(28u32)
+        let verts = u_param(0u32)
+        let scan_chunks = u_param(9u32)
+        let li = graphics.shaders.local_index()
+        let g = k_group_idx()
+        graphics.shaders.uniform_return_if(g.ge(scan_chunks))
+        let i = g.mul(ku(256u32)).add(li)
+        let live = i.lt(verts)
+        let own = graphics.shaders.local_u32(ku(0u32))
+        graphics.shaders.begin_if(live)
+            own.set(v_off.atomic_load(i))
+        graphics.shaders.end_if()
+        scan_lane.store(li, own.get())
+        kra_shared_scan(scan_lane, li)
+        graphics.shaders.begin_if(live)
+            v_off.atomic_store(i, scan_lane.load(li).sub(own.get()))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(li.eq(ku(255u32)))
+            scan_mid.store(g, scan_lane.load(ku(255u32)))
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_refine_scan_v2t_mid() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let scan_lane = graphics.shaders.shared_u32(256u32)
+        let scan_mid = rw_atom_u(28u32)
+        let scan_top_buf = rw_atom_u(29u32)
+        let scan_chunks = u_param(9u32)
+        let scan_tops = u_param(10u32)
+        let li = graphics.shaders.local_index()
+        let g = k_group_idx()
+        graphics.shaders.uniform_return_if(g.ge(scan_tops))
+        let i = g.mul(ku(256u32)).add(li)
+        let live = i.lt(scan_chunks)
+        let own = graphics.shaders.local_u32(ku(0u32))
+        graphics.shaders.begin_if(live)
+            own.set(scan_mid.load(i))
+        graphics.shaders.end_if()
+        scan_lane.store(li, own.get())
+        kra_shared_scan(scan_lane, li)
+        graphics.shaders.begin_if(live)
+            scan_mid.store(i, scan_lane.load(li).sub(own.get()))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(li.eq(ku(255u32)))
+            scan_top_buf.store(g, scan_lane.load(ku(255u32)))
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_refine_scan_v2t_top() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let scan_top_buf = rw_atom_u(29u32)
+        let v_off = rw_atom_u(24u32)
+        let verts = u_param(0u32)
+        let scan_tops = u_param(10u32)
+        let sum = graphics.shaders.local_u32(ku(0u32))
+        let c = graphics.shaders.begin_for(ku(0u32), scan_tops, K_UNBOUNDED_ITERS)
+            let own = scan_top_buf.load(c)
+            scan_top_buf.store(c, sum.get())
+            sum.set(sum.get().add(own))
+        graphics.shaders.end_for()
+        v_off.atomic_store(verts, sum.get())
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_refine_scan_v2t_finish() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let v_off = rw_atom_u(24u32)
+        let v_cur = rw_atom_u(25u32)
+        let scan_mid = rw_atom_u(28u32)
+        let scan_top_buf = rw_atom_u(29u32)
+        let verts = u_param(0u32)
+        let scan_chunks = u_param(9u32)
+        let li = graphics.shaders.local_index()
+        let g = k_group_idx()
+        graphics.shaders.return_if(g.ge(scan_chunks))
+        let i = g.mul(ku(256u32)).add(li)
+        graphics.shaders.return_if(i.ge(verts))
+        let off = v_off.atomic_load(i).add(scan_mid.load(g)).add(
+            scan_top_buf.load(g.div(ku(256u32)))
+        )
+        v_off.atomic_store(i, off)
+        v_cur.atomic_store(i, off)
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_refine_fill_v2t() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let tris_r = ro_buf(9u32)
+        let v2t = rw_buf(21u32)
+        let v_cur = rw_atom_u(25u32)
+        let verts = u_param(0u32)
+        let tris = u_param(2u32)
+        let t = k_flat_id(256u32)
+        graphics.shaders.return_if(t.ge(tris))
+        let base = t.mul(ku(3u32))
+        let a = tris_r.u(base)
+        let b = tris_r.u(base.add(ku(1u32)))
+        let c = tris_r.u(base.add(ku(2u32)))
+        let ok = a.lt(verts).and(b.lt(verts)).and(c.lt(verts))
+        graphics.shaders.begin_if(ok)
+            let ia = v_cur.atomic_add(a, ku(1u32))
+            v2t.set_u(ia, t)
+            let ib = v_cur.atomic_add(b, ku(1u32))
+            v2t.set_u(ib, t)
+            let ic = v_cur.atomic_add(c, ku(1u32))
+            v2t.set_u(ic, t)
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sort v2t, compute deterministic area-weighted normals, build sorted 1-ring
+// ---------------------------------------------------------------------------
+
+pub fn prog_refine_build_adj_and_normals() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let pos = ro_buf(1u32)
+        let raw = ro_buf(8u32)
+        let tris_r = ro_buf(9u32)
+        let v_off_r = ro_buf(10u32)
+        let nrm_out = rw_buf(17u32)
+        let v2t = rw_buf(21u32)
+        let adj_nb = rw_buf(22u32)
+        let v_cur = rw_atom_u(25u32)
+        let verts = u_param(0u32)
+        let vi = k_flat_id(256u32)
+        graphics.shaders.return_if(vi.ge(verts))
+        let start = v_off_r.u(vi)
+        let end = v_off_r.u(vi.add(ku(1u32)))
+
+        let key_u = graphics.shaders.local_u32(ku(0u32))
+        let j = graphics.shaders.local_u32(ku(0u32))
+        let k0 = graphics.shaders.begin_for(start.add(ku(1u32)), end, K_UNBOUNDED_ITERS)
+            key_u.set(v2t.u(k0))
+            j.set(k0)
+            graphics.shaders.begin_while(|| { j.get().gt(start) }, K_UNBOUNDED_ITERS)
+                let prev_v = v2t.u(j.get().sub(ku(1u32)))
+                graphics.shaders.begin_if(prev_v.gt(key_u.get()))
+                    v2t.set_u(j.get(), prev_v)
+                    j.set(j.get().sub(ku(1u32)))
+                graphics.shaders.begin_else()
+                    graphics.shaders.break_loop()
+                graphics.shaders.end_if()
+            graphics.shaders.end_while()
+            v2t.set_u(j.get(), key_u.get())
+        graphics.shaders.end_for()
+
+        let acc = LVec3.new(kv3s(kf(0.0f32)))
+        let area = graphics.shaders.local_f32(kf(0.0f32))
+        let nb_base = start.mul(ku(2u32))
+        let nb_end = graphics.shaders.local_u32(nb_base)
+        let zero_f = kf(0.0f32)
+        let k1 = graphics.shaders.begin_for(start, end, K_UNBOUNDED_ITERS)
+            let tb = v2t.u(k1).mul(ku(3u32))
+            let i0 = tris_r.u(tb)
+            let i1 = tris_r.u(tb.add(ku(1u32)))
+            let i2 = tris_r.u(tb.add(ku(2u32)))
+            let pa4 = pos.f4_at(i0)
+            let pb4 = pos.f4_at(i1)
+            let pc4 = pos.f4_at(i2)
+            let pa = kv3(pa4.x, pa4.y, pa4.z)
+            let pb = kv3(pb4.x, pb4.y, pb4.z)
+            let pc = kv3(pc4.x, pc4.y, pc4.z)
+            let cr = pb.sub(pa).cross(pc.sub(pa))
+            let l = cr.dot(cr).sqrt()
+            graphics.shaders.begin_if(k_is_finite(l).and(l.gt(zero_f)))
+                acc.set(acc.get().add(cr))
+                area.set(area.get().add(l))
+            graphics.shaders.end_if()
+            let ne = nb_end.get()
+            graphics.shaders.begin_if(vi.eq(i0))
+                adj_nb.set_u(ne, i1)
+                adj_nb.set_u(ne.add(ku(1u32)), i2)
+                nb_end.set(ne.add(ku(2u32)))
+            graphics.shaders.begin_else()
+                graphics.shaders.begin_if(vi.eq(i1))
+                    adj_nb.set_u(ne, i0)
+                    adj_nb.set_u(ne.add(ku(1u32)), i2)
+                    nb_end.set(ne.add(ku(2u32)))
+                graphics.shaders.begin_else()
+                    adj_nb.set_u(ne, i0)
+                    adj_nb.set_u(ne.add(ku(1u32)), i1)
+                    nb_end.set(ne.add(ku(2u32)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+
+        let k2 = graphics.shaders.begin_for(nb_base.add(ku(1u32)), nb_end.get(), K_UNBOUNDED_ITERS)
+            key_u.set(adj_nb.u(k2))
+            j.set(k2)
+            graphics.shaders.begin_while(|| { j.get().gt(nb_base) }, K_UNBOUNDED_ITERS)
+                let prev_v = adj_nb.u(j.get().sub(ku(1u32)))
+                graphics.shaders.begin_if(prev_v.gt(key_u.get()))
+                    adj_nb.set_u(j.get(), prev_v)
+                    j.set(j.get().sub(ku(1u32)))
+                graphics.shaders.begin_else()
+                    graphics.shaders.break_loop()
+                graphics.shaders.end_if()
+            graphics.shaders.end_while()
+            adj_nb.set_u(j.get(), key_u.get())
+        graphics.shaders.end_for()
+
+        let write = graphics.shaders.local_u32(nb_base)
+        let prev = graphics.shaders.local_u32(ku(0xffffffffu32))
+        let k3 = graphics.shaders.begin_for(nb_base, nb_end.get(), K_UNBOUNDED_ITERS)
+            let nb = adj_nb.u(k3)
+            let keep = nb.eq(prev.get()).not().and(nb.eq(vi).not())
+            graphics.shaders.begin_if(keep)
+                adj_nb.set_u(write.get(), nb)
+                write.set(write.get().add(ku(1u32)))
+                prev.set(nb)
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        v_cur.atomic_store(vi, write.get().sub(nb_base))
+
+        let fb = k_decode_octahedral(kra_raw_word(raw, vi, 3u32))
+        let gvec = kra_norm3(acc.get(), fb)
+        let chosen = k_sel_v3(gvec.dot(fb).lt(zero_f), fb, gvec)
+        nrm_out.set_f4_at(vi, kv4(chosen.x, chosen.y, chosen.z, area.get()))
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Bilateral normal filtering (Jacobi pass)
+// ---------------------------------------------------------------------------
+
+pub fn prog_refine_filter_normals() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let pos = ro_buf(1u32)
+        let nrm_in = ro_buf(2u32)
+        let raw = ro_buf(8u32)
+        let v_off_r = ro_buf(10u32)
+        let adj_cnt_r = ro_buf(11u32)
+        let adj_nb_r = ro_buf(13u32)
+        let nrm_out = rw_buf(17u32)
+        let verts = u_param(0u32)
+        let inv_2s2 = f_param(5u32)
+        let vi = k_flat_id(256u32)
+        graphics.shaders.return_if(vi.ge(verts))
+        let ni_a = nrm_in.f4_at(vi)
+        let ni = kv3(ni_a.x, ni_a.y, ni_a.z)
+        let area_i = ni_a.w
+        let surface = kra_raw_word(raw, vi, 4u32)
+        let g = kra_intact_of(surface)
+        let zero_f = kf(0.0f32)
+        let one_f = kf(1.0f32)
+        graphics.shaders.begin_if(g.le(kf(0.01f32)))
+            nrm_out.set_f4_at(vi, ni_a)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let pi4 = pos.f4_at(vi)
+        let pi = kv3(pi4.x, pi4.y, pi4.z)
+        let w_self = kf(0.25f32).mul(area_i).max(kf(1.0e-12f32))
+        let svec = LVec3.new(ni.times(w_self))
+        let nb_base = v_off_r.u(vi).mul(ku(2u32))
+        let nb_end = nb_base.add(adj_cnt_r.u(vi))
+        let kf0 = graphics.shaders.begin_for(nb_base, nb_end, K_UNBOUNDED_ITERS)
+            let jj = adj_nb_r.u(kf0)
+            let nj_a = nrm_in.f4_at(jj)
+            let nj = kv3(nj_a.x, nj_a.y, nj_a.z)
+            let dn = one_f.sub(ni.dot(nj)).max(zero_f)
+            graphics.shaders.continue_if(dn.gt(kf(0.08f32)))
+            let pj4 = pos.f4_at(jj)
+            let dp = kv3(pj4.x.sub(pi.x), pj4.y.sub(pi.y), pj4.z.sub(pi.z))
+            let d2 = dp.dot(dp)
+            let exponent = dn.mul(dn).mul(kf(1600.0f32)).neg().sub(d2.mul(inv_2s2))
+            let w = nj_a.w.mul(exponent.exp())
+            svec.set(svec.get().add(nj.times(w)))
+        graphics.shaders.end_for()
+        let avg = kra_norm3(svec.get(), ni)
+        let blend = kra_norm3(ni.add(avg.sub(ni).times(g)), ni)
+        let final_n = k_sel_v3(g.ge(kf(0.999f32)), avg, blend)
+        nrm_out.set_f4_at(vi, kv4(final_n.x, final_n.y, final_n.z, area_i))
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}

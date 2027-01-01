@@ -1,0 +1,2503 @@
+namespace ba_blend
+
+// Native Blood tests for linked-library resolution and library linking:
+// lexical path normalization, cycle/depth/file limits, packed and virtual
+// libraries, override parsing and validation, FileLibraryProvider
+// confinement, linker inspect/catalogs/merge/reload, datablock sharing,
+// duplicate names, nested and sibling fixtures, and override preservation.
+
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn tbl_header_503() -> Header {
+    Header {
+        endian: Endian.Little
+        pointer_size: 8u64
+        version: 503u16
+        large: true
+    }
+}
+
+priv fn tbl_code(s: str) -> [u8; 4] {
+    let key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..s.len() {
+        if i < 4u64 {
+            key[i] = s.byte(i)
+        }
+    }
+    return key
+}
+
+priv fn tbl_join(a: str, b: str) -> str {
+    return std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn tbl_put_uint(mut buf: Vec<u8>, at: u64, size: u64, value: u64) {
+    assert at + size <= buf.len()
+    let i: u64 = 0u64
+    while i < size {
+        let shift = i * 8u64
+        let byte = if shift < 64u64 { ((value >> shift) & 0xffu64).to_u8() } else { 0u8 }
+        buf[at + i] = byte
+        i += 1u64
+    }
+}
+
+priv fn tbl_f32x3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn tbl_bad_blend_bytes() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(3u64)
+    v.push(1u8)
+    v.push(2u8)
+    v.push(3u8)
+    return v
+}
+
+priv fn tbl_find_id_old(f: Blend, code: str, name: str) -> Option<u64> {
+    let ids = Blend.ids(f, code)
+    for i in 0u64..ids.len() {
+        if ids[i].id_name() == name {
+            return .Some(ids[i].old)
+        }
+    }
+    return .None
+}
+
+priv fn tbl_find_id_old_state(f: Blend, code: str, name: str, want_local: bool) -> Option<u64> {
+    let ids = Blend.ids(f, code)
+    for i in 0u64..ids.len() {
+        let is_local = ids[i].ptr("id.lib") == 0u64
+        if ids[i].id_name() == name && is_local == want_local {
+            return .Some(ids[i].old)
+        }
+    }
+    return .None
+}
+
+priv fn tbl_any_id_old(f: Blend, code: str, want_local: bool) -> Option<u64> {
+    let ids = Blend.ids(f, code)
+    for i in 0u64..ids.len() {
+        let is_local = ids[i].ptr("id.lib") == 0u64
+        if is_local == want_local {
+            return .Some(ids[i].old)
+        }
+    }
+    return .None
+}
+
+priv fn tbl_any_linked_prefix(f: Blend, code: str, prefix: str) -> bool {
+    let ids = Blend.ids(f, code)
+    for i in 0u64..ids.len() {
+        if ids[i].id_name().starts_with(prefix) && ids[i].ptr("id.lib") != 0u64 {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn tbl_any_local_name(f: Blend, code: str, name: str) -> bool {
+    let ids = Blend.ids(f, code)
+    for i in 0u64..ids.len() {
+        if ids[i].id_name() == name && ids[i].ptr("id.lib") == 0u64 {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn tbl_prov_load(mut prov: FileLibraryProvider, req: LibraryRequest) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    return match prov.load(req) {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+priv fn tbl_req(raw_path: str, resolved_path: str) -> LibraryRequest {
+    return LibraryRequest {
+        from_file: 0u64
+        from_path: .None
+        raw_path: raw_path.clone()
+        resolved_path: resolved_path.clone()
+        depth: 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// synthetic blend builder for linked-library tests
+// ---------------------------------------------------------------------------
+
+priv struct tbl_FieldLoc {
+    offset: u64
+    size: u64
+}
+
+priv struct tbl_Rec {
+    sdna: u64
+    bytes: Vec<u8>
+}
+
+priv struct tbl_BlockRec {
+    block: Block
+    bytes: Vec<u8>
+}
+
+priv struct tbl_Builder {
+    header: Header
+    dna: Dna
+    blocks: Vec<tbl_BlockRec>
+    next: u64
+}
+
+priv struct tbl_OpSpec {
+    operation: i16 = 0i16
+    flag: i16 = 0i16
+    tag: i16 = 0i16
+    reference_name: Option<str> = .None
+    local_name: Option<str> = .None
+    reference_index: i32 = 0i32
+    local_index: i32 = 0i32
+    reference_id: u64 = 0u64
+    local_id: u64 = 0u64
+    label: Option<str> = .None
+    tooltip: Option<str> = .None
+}
+
+priv struct tbl_PropSpec {
+    path: str = ""
+    rna_prop_type: i32 = 0i32
+    tag: i16 = 0i16
+    operations: Vec<tbl_OpSpec> = []
+}
+
+priv struct tbl_ReqRec {
+    from_file: u64
+    raw_path: str
+    from_path: Option<str>
+    resolved_path: str
+    depth: u64
+}
+
+priv fn tbl_builder_new() -> Result<tbl_Builder, BlendError> {
+    let dna = Dna.embed_decode()?
+    return .Ok(tbl_Builder {
+        header: tbl_header_503()
+        dna: dna
+        blocks: Vec.new<tbl_BlockRec>()
+        next: 0x1000u64
+    })
+}
+
+priv fn tbl_b_alloc(mut b: tbl_Builder) -> u64 {
+    b.next += 16u64
+    return b.next
+}
+
+priv fn tbl_b_rec(b: tbl_Builder, ty: str) -> Result<tbl_Rec, BlendError> {
+    let .Some(sdna) = b.dna.find(ty) else {
+        return .Err(err_invalid("missing DNA type"))
+    }
+    let .Some(st) = b.dna.structure(sdna) else {
+        return .Err(err_invalid("missing DNA struct"))
+    }
+    return .Ok(tbl_Rec {
+        sdna: sdna
+        bytes: Vec.filled<u8>(st.size, 0u8)
+    })
+}
+
+priv fn tbl_field_range(dna: Dna, sdna: u64, path: str) -> Result<tbl_FieldLoc, BlendError> {
+    let parts = path.split(".")
+    if parts.len() == 0u64 {
+        return .Err(err_invalid("empty field path"))
+    }
+    let index = sdna
+    let offset = 0u64
+    for i in 0u64..parts.len() {
+        let .Some(field) = dna.field(index, parts[i]) else {
+            return .Err(err_invalid("missing field"))
+        }
+        offset += field.offset
+        if i + 1u64 == parts.len() {
+            return .Ok(tbl_FieldLoc {
+                offset: offset
+                size: field.size
+            })
+        }
+        let .Some(next) = dna.find(dna.type_name(field.ty)) else {
+            return .Err(err_invalid("missing nested type"))
+        }
+        index = next
+    }
+    return .Err(err_invalid("empty field path"))
+}
+
+priv fn tbl_set_ptr(mut rec: tbl_Rec, dna: Dna, path: str, value: u64) -> Result<(), BlendError> {
+    let loc = tbl_field_range(dna, rec.sdna, path)?
+    if loc.size != 8u64 {
+        return .Err(err_invalid("pointer field width"))
+    }
+    tbl_put_uint(mut rec.bytes, loc.offset, 8u64, value)
+    return .Ok(())
+}
+
+priv fn tbl_set_int(mut rec: tbl_Rec, dna: Dna, path: str, value: i64) -> Result<(), BlendError> {
+    let loc = tbl_field_range(dna, rec.sdna, path)?
+    if loc.size < 1u64 || loc.size > 8u64 {
+        return .Err(err_invalid("integer field width"))
+    }
+    tbl_put_uint(mut rec.bytes, loc.offset, loc.size, value.to_u64())
+    return .Ok(())
+}
+
+priv fn tbl_set_text(mut rec: tbl_Rec, dna: Dna, path: str, value: str) -> Result<(), BlendError> {
+    let loc = tbl_field_range(dna, rec.sdna, path)?
+    if value.len() >= loc.size {
+        return .Err(err_invalid("text too long for field"))
+    }
+    let zeros: u64 = 0u64
+    while zeros < loc.size {
+        rec.bytes[loc.offset + zeros] = 0u8
+        zeros += 1u64
+    }
+    let bytes = std.bytes.of_str(value)
+    for i in 0u64..bytes.len() {
+        rec.bytes[loc.offset + i] = bytes[i]
+    }
+    return .Ok(())
+}
+
+priv fn tbl_b_push_block(mut b: tbl_Builder, code: [u8; 4], old: u64, sdna: u64, count: u64, move bytes: Vec<u8>) {
+    let block = Block {
+        code: code
+        old: old
+        sdna: sdna
+        count: count
+        len: bytes.len()
+        start: 0u64
+    }
+    b.blocks.push(tbl_BlockRec {
+        block: block
+        bytes: bytes
+    })
+}
+
+priv fn tbl_b_emit(mut b: tbl_Builder, code: [u8; 4], old: u64, move rec: tbl_Rec) {
+    tbl_b_push_block(mut b, code, old, rec.sdna, 1u64, move rec.bytes)
+}
+
+priv fn tbl_b_data(mut b: tbl_Builder, old: u64, move rec: tbl_Rec) {
+    tbl_b_emit(mut b, tbl_code("DATA"), old, move rec)
+}
+
+priv fn tbl_b_raw_at(mut b: tbl_Builder, old: u64, move bytes: Vec<u8>) {
+    tbl_b_push_block(mut b, tbl_code("DATA"), old, 0u64, 1u64, move bytes)
+}
+
+priv fn tbl_b_raw(mut b: tbl_Builder, move bytes: Vec<u8>) -> u64 {
+    let old = tbl_b_alloc(mut b)
+    tbl_b_raw_at(mut b, old, move bytes)
+    return old
+}
+
+priv fn tbl_b_string(mut b: tbl_Builder, value: str) -> u64 {
+    let bytes = std.bytes.of_str(value)
+    bytes.push_byte(0u8)
+    return tbl_b_raw(mut b, move bytes)
+}
+
+priv fn tbl_b_id(mut b: tbl_Builder, old: u64, full_name: str, library: u64, override_ptr: u64) -> Result<(), BlendError> {
+    let rec = tbl_b_rec(b, "ID")?
+    tbl_set_text(mut rec, b.dna, "name", full_name)?
+    tbl_set_ptr(mut rec, b.dna, "lib", library)?
+    if override_ptr != 0u64 {
+        tbl_set_ptr(mut rec, b.dna, "override_library", override_ptr)?
+    }
+    tbl_b_emit(mut b, tbl_code("ID"), old, move rec)
+    return .Ok(())
+}
+
+priv fn tbl_b_library(mut b: tbl_Builder, old: u64, name: str, path: str, flag: u16) -> Result<(), BlendError> {
+    let rec = tbl_b_rec(b, "Library")?
+    tbl_set_text(mut rec, b.dna, "id.name", "LI${name}")?
+    tbl_set_text(mut rec, b.dna, "name", path)?
+    tbl_set_int(mut rec, b.dna, "flag", flag.to_i64())?
+    tbl_b_emit(mut b, tbl_code("LI"), old, move rec)
+    return .Ok(())
+}
+
+priv fn tbl_b_library_packed(mut b: tbl_Builder, old: u64, name: str, path: str, payload: [u8], declared_size: i64) -> Result<(), BlendError> {
+    let packed_old = tbl_b_alloc(mut b)
+    let data_old = tbl_b_alloc(mut b)
+    let rec = tbl_b_rec(b, "Library")?
+    tbl_set_text(mut rec, b.dna, "id.name", "LI${name}")?
+    tbl_set_text(mut rec, b.dna, "name", path)?
+    tbl_set_ptr(mut rec, b.dna, "packedfile", packed_old)?
+    tbl_b_emit(mut b, tbl_code("LI"), old, move rec)
+    let packed = tbl_b_rec(b, "PackedFile")?
+    tbl_set_int(mut packed, b.dna, "size", declared_size)?
+    tbl_set_int(mut packed, b.dna, "seek", 0i64)?
+    tbl_set_ptr(mut packed, b.dna, "data", data_old)?
+    tbl_b_data(mut b, packed_old, move packed)
+    let payload_vec = Vec.with_capacity<u8>(payload.len())
+    payload_vec.push_bytes(payload)
+    tbl_b_raw_at(mut b, data_old, move payload_vec)
+    return .Ok(())
+}
+
+priv fn tbl_b_override_data(mut b: tbl_Builder, override_old: u64, reference: u64, hierarchy_root: u64, flag: i32, props: [tbl_PropSpec]) -> Result<(Vec<u64>, Vec<Vec<u64>>), BlendError> {
+    let prop_olds = Vec.with_capacity<u64>(props.len())
+    for pi in 0u64..props.len() {
+        prop_olds.push(tbl_b_alloc(mut b))
+    }
+    let all_op_olds = Vec.with_capacity<Vec<u64>>(props.len())
+    for pi in 0u64..props.len() {
+        let nops = props[pi].operations.len()
+        let op_olds = Vec.with_capacity<u64>(nops)
+        for oi in 0u64..nops {
+            op_olds.push(tbl_b_alloc(mut b))
+        }
+        for oi in 0u64..nops {
+            let rec = tbl_b_rec(b, "IDOverrideLibraryPropertyOperation")?
+            let next = if oi + 1u64 < nops { op_olds[oi + 1u64] } else { 0u64 }
+            let prev = if oi == 0u64 { 0u64 } else { op_olds[oi - 1u64] }
+            tbl_set_ptr(mut rec, b.dna, "next", next)?
+            tbl_set_ptr(mut rec, b.dna, "prev", prev)?
+            tbl_set_int(mut rec, b.dna, "operation", props[pi].operations[oi].operation.to_i64())?
+            tbl_set_int(mut rec, b.dna, "flag", props[pi].operations[oi].flag.to_i64())?
+            tbl_set_int(mut rec, b.dna, "tag", props[pi].operations[oi].tag.to_i64())?
+            if props[pi].operations[oi].reference_name is .Some(name) {
+                let ptr = tbl_b_string(mut b, name.clone())
+                tbl_set_ptr(mut rec, b.dna, "subitem_reference_name", ptr)?
+            }
+            if props[pi].operations[oi].local_name is .Some(name) {
+                let ptr = tbl_b_string(mut b, name.clone())
+                tbl_set_ptr(mut rec, b.dna, "subitem_local_name", ptr)?
+            }
+            tbl_set_int(mut rec, b.dna, "subitem_reference_index", props[pi].operations[oi].reference_index.to_i64())?
+            tbl_set_int(mut rec, b.dna, "subitem_local_index", props[pi].operations[oi].local_index.to_i64())?
+            tbl_set_ptr(mut rec, b.dna, "subitem_reference_id", props[pi].operations[oi].reference_id)?
+            tbl_set_ptr(mut rec, b.dna, "subitem_local_id", props[pi].operations[oi].local_id)?
+            if props[pi].operations[oi].label is .Some(label) {
+                let ptr = tbl_b_string(mut b, label.clone())
+                tbl_set_ptr(mut rec, b.dna, "label", ptr)?
+            }
+            if props[pi].operations[oi].tooltip is .Some(tip) {
+                let ptr = tbl_b_string(mut b, tip.clone())
+                tbl_set_ptr(mut rec, b.dna, "tooltip", ptr)?
+            }
+            tbl_b_data(mut b, op_olds[oi], move rec)
+        }
+        let rec = tbl_b_rec(b, "IDOverrideLibraryProperty")?
+        let pnext = if pi + 1u64 < props.len() { prop_olds[pi + 1u64] } else { 0u64 }
+        let pprev = if pi == 0u64 { 0u64 } else { prop_olds[pi - 1u64] }
+        tbl_set_ptr(mut rec, b.dna, "next", pnext)?
+        tbl_set_ptr(mut rec, b.dna, "prev", pprev)?
+        let path_ptr = tbl_b_string(mut b, props[pi].path.clone())
+        tbl_set_ptr(mut rec, b.dna, "rna_path", path_ptr)?
+        tbl_set_int(mut rec, b.dna, "rna_prop_type", props[pi].rna_prop_type.to_i64())?
+        tbl_set_int(mut rec, b.dna, "tag", props[pi].tag.to_i64())?
+        let first_op = if nops > 0u64 { op_olds[0u64] } else { 0u64 }
+        let last_op = if nops > 0u64 { op_olds[nops - 1u64] } else { 0u64 }
+        tbl_set_ptr(mut rec, b.dna, "operations.first", first_op)?
+        tbl_set_ptr(mut rec, b.dna, "operations.last", last_op)?
+        tbl_b_data(mut b, prop_olds[pi], move rec)
+        all_op_olds.push(op_olds)
+    }
+    let rec = tbl_b_rec(b, "IDOverrideLibrary")?
+    tbl_set_ptr(mut rec, b.dna, "reference", reference)?
+    tbl_set_ptr(mut rec, b.dna, "hierarchy_root", hierarchy_root)?
+    let first_prop = if props.len() > 0u64 { prop_olds[0u64] } else { 0u64 }
+    let last_prop = if props.len() > 0u64 { prop_olds[props.len() - 1u64] } else { 0u64 }
+    tbl_set_ptr(mut rec, b.dna, "properties.first", first_prop)?
+    tbl_set_ptr(mut rec, b.dna, "properties.last", last_prop)?
+    tbl_set_int(mut rec, b.dna, "flag", flag.to_i64())?
+    tbl_b_data(mut b, override_old, move rec)
+    return .Ok((prop_olds, all_op_olds))
+}
+
+priv fn tbl_b_patch_ptr(mut b: tbl_Builder, old: u64, path: str, value: u64) -> Result<(), BlendError> {
+    let data_code = tbl_code("DATA")
+    let index = std.u64.MAX
+    for i in 0u64..b.blocks.len() {
+        if b.blocks[i].block.old == old && b.blocks[i].block.code == data_code {
+            index = i
+        }
+    }
+    if index == std.u64.MAX {
+        return .Err(err_invalid("missing DATA block"))
+    }
+    let sdna = b.blocks[index].block.sdna
+    let loc = tbl_field_range(b.dna, sdna, path)?
+    if loc.size != 8u64 {
+        return .Err(err_invalid("pointer field width"))
+    }
+    let buf = b.blocks[index].bytes.clone()
+    tbl_put_uint(mut buf, loc.offset, 8u64, value)
+    b.blocks[index].bytes = buf
+    return .Ok(())
+}
+
+priv fn tbl_b_finish(mut b: tbl_Builder) -> Result<Vec<u8>, BlendError> {
+    let dna_bytes = Dna.encode(b.dna)?
+    let dna_old = tbl_b_alloc(mut b)
+    tbl_b_push_block(mut b, tbl_code("DNA1"), dna_old, 0u64, 1u64, move dna_bytes)
+    tbl_b_push_block(mut b, tbl_code("ENDB"), 0u64, 0u64, 0u64, Vec.new<u8>())
+    let out = Header.encode(b.header)?
+    for i in 0u64..b.blocks.len() {
+        let hdr = Block.encode(b.blocks[i].block, b.header)?
+        out.push_bytes(hdr.view_of())
+        out.push_bytes(b.blocks[i].bytes.view_of())
+    }
+    return .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// linked.blood tests
+// ---------------------------------------------------------------------------
+
+test "tbl paths resolve lexically" {
+    assert resolve_library_path(.Some("/work/root.blend"), "//lib/rig.blend") == "/work/lib/rig.blend"
+    assert resolve_library_path(.Some("/work/root.blend"), "//lib/../rig.blend") == "/work/rig.blend"
+    assert resolve_library_path(.Some("/work/root.blend"), "sub/./a.blend") == "/work/sub/a.blend"
+    assert resolve_library_path(.None, "//lib/../rig.blend") == "//rig.blend"
+    assert resolve_library_path(.Some("/work/root.blend"), "/other/../x.blend") == "/x.blend"
+    assert resolve_library_path(.Some("C:\\work\\root.blend"), "..\\lib\\rig.blend") == "C:/lib/rig.blend"
+    assert resolve_library_path(.Some("C:\\work\\root.blend"), "C:\\other\\..\\rig.blend") == "C:/rig.blend"
+    assert normalize_library_path("\\\\server\\share\\x.blend") == "//server/share/x.blend"
+    assert normalize_library_path("/a/../../b") == "/b"
+    assert normalize_library_path("//../b") == "//../b"
+    assert normalize_library_path("a/../../b") == "../b"
+    assert normalize_library_path("") == ""
+    assert resolve_library_path(.None, "") == ""
+}
+
+test "tbl resolves nested libraries and local overrides" {
+    let c = tbl_builder_new()?
+    let c_ob = tbl_b_alloc(mut c)
+    tbl_b_id(mut c, c_ob, "OBCharacter", 0u64, 0u64)?
+    let c_ar = tbl_b_alloc(mut c)
+    tbl_b_id(mut c, c_ar, "ARRig", 0u64, 0u64)?
+    let c_bytes = tbl_b_finish(mut c)?
+
+    let b = tbl_builder_new()?
+    let b_lib_c = tbl_b_alloc(mut b)
+    tbl_b_library(mut b, b_lib_c, "LibC", "//c.blend", 0u16)?
+    let b_ob = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, b_ob, "OBCharacter", b_lib_c, 0u64)?
+    let b_ar = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, b_ar, "ARRig", b_lib_c, 0u64)?
+    let b_bytes = tbl_b_finish(mut b)?
+
+    let root = tbl_builder_new()?
+    let root_lib_b = tbl_b_alloc(mut root)
+    tbl_b_library(mut root, root_lib_b, "LibB", "//libs/b.blend", 0u16)?
+    let root_linked_ob = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, root_linked_ob, "OBCharacter", root_lib_b, 0u64)?
+    let root_linked_ar = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, root_linked_ar, "ARRig", root_lib_b, 0u64)?
+    let root_local_ar = tbl_b_alloc(mut root)
+    let override_old = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, root_local_ar, "ARRig", 0u64, override_old)?
+    let op_replace = tbl_OpSpec {}
+    op_replace.operation = OVERRIDE_OPERATION_REPLACE
+    op_replace.flag = 3i16
+    op_replace.tag = 4i16
+    op_replace.reference_name = .Some("Hip")
+    op_replace.local_name = .Some("Hip")
+    op_replace.reference_index = 7i32
+    op_replace.local_index = -1i32
+    op_replace.reference_id = root_linked_ob
+    op_replace.local_id = root_local_ar
+    op_replace.label = .Some("Rotate")
+    op_replace.tooltip = .Some("Hip rotation")
+    let op_remove = tbl_OpSpec {}
+    op_remove.operation = OVERRIDE_OPERATION_REMOVE
+    let props = Vec.with_capacity<tbl_PropSpec>(1u64)
+    let prop = tbl_PropSpec {}
+    prop.path = "pose.bones[\"Hip\"].rotation_quaternion"
+    prop.rna_prop_type = 5i32
+    prop.tag = 2i16
+    prop.operations.push(op_replace)
+    prop.operations.push(op_remove)
+    props.push(prop)
+    let (prop_olds, op_olds) = tbl_b_override_data(mut root, override_old, root_linked_ob, root_local_ar, 9i32, props.view_of())?
+    assert prop_olds.len() == 1u64
+    assert op_olds[0].len() == 2u64
+    let root_bytes = tbl_b_finish(mut root)?
+
+    let root_owned = BlendOwned.parse(root_bytes.view_of())?
+    let root_view = BlendOwned.as_view(root_owned)
+    let entries = Map.new<str, Vec<u8>>()
+    entries.insert("/project/libs/b.blend", b_bytes.clone())
+    entries.insert("/project/libs/c.blend", c_bytes.clone())
+    let requests = Vec.new<tbl_ReqRec>()
+    let graph = LinkedGraph.resolve(root_view, ResolveOptions.with_root("/project/root.blend"), { request =>
+        requests.push(tbl_ReqRec {
+            from_file: request.from_file
+            raw_path: request.raw_path.clone()
+            from_path: request.from_path.clone()
+            resolved_path: request.resolved_path.clone()
+            depth: request.depth
+        })
+        if entries.lookup(request.resolved_path.clone()) is .Some(bytes) {
+            .Ok(.Some(bytes))
+        } else {
+            .Ok(.None)
+        }
+    })?
+    assert graph.warnings.is_empty()
+    assert graph.files.len() == 3u64
+    assert requests.len() == 2u64
+    assert requests[0].from_file == 0u64
+    assert requests[0].raw_path == "//libs/b.blend"
+    assert requests[0].from_path is .Some(p0) && p0 == "/project/root.blend"
+    assert requests[0].resolved_path == "/project/libs/b.blend"
+    assert requests[0].depth == 1u64
+    assert requests[1].from_file == 1u64
+    assert requests[1].raw_path == "//c.blend"
+    assert requests[1].from_path is .Some(p1) && p1 == "/project/libs/b.blend"
+    assert requests[1].resolved_path == "/project/libs/c.blend"
+    assert requests[1].depth == 2u64
+
+    let .Some(b_file) = graph.root().libraries[0].target() else {
+        assert false
+        return
+    }
+    assert b_file == 1u64
+    let .Some(b_file_rec) = graph.file(b_file) else {
+        assert false
+        return
+    }
+    assert b_file_rec.path == "/project/libs/b.blend"
+    assert b_file_rec.parent is .Some(bp) && bp == 0u64
+    assert b_file_rec.depth == 1u64
+    let .Some(c_file) = b_file_rec.libraries[0].target() else {
+        assert false
+        return
+    }
+    assert c_file == 2u64
+    let .Some(c_file_rec) = graph.file(c_file) else {
+        assert false
+        return
+    }
+    assert c_file_rec.path == "/project/libs/c.blend"
+    assert c_file_rec.parent is .Some(cp) && cp == 1u64
+    assert c_file_rec.depth == 2u64
+
+    let .Some(linked_ob) = graph.id(0u64, root_linked_ob) else {
+        assert false
+        return
+    }
+    assert !linked_ob.local
+    assert linked_ob.library == root_lib_b
+    assert linked_ob.resolution == IdResolution.Resolved
+    let .Some(orig_loc) = linked_ob.original else {
+        assert false
+        return
+    }
+    assert orig_loc.file == c_file && orig_loc.old == c_ob && orig_loc.key == IdKey.new("OB", "Character")
+    let .Some(at_loc) = graph.id_at(orig_loc) else {
+        assert false
+        return
+    }
+    assert at_loc.old == c_ob
+
+    let .Some(local_ar) = graph.id(0u64, root_local_ar) else {
+        assert false
+        return
+    }
+    assert local_ar.local
+    assert local_ar.is_local_override()
+    assert local_ar.resolution == IdResolution.Local
+    assert local_ar.original is .Some(loc2) && loc2.old == root_local_ar
+    let .Some(over) = local_ar.override_library else {
+        assert false
+        return
+    }
+    assert over.flag == 9i32
+    assert !over.properties_truncated
+    assert over.reference.pointer == root_linked_ob
+    assert over.reference.id is .Some(rloc) && rloc.old == root_linked_ob
+    assert over.reference.original is .Some(roloc) && roloc.file == c_file && roloc.old == c_ob
+    assert over.hierarchy_root.id is .Some(hloc) && hloc.old == root_local_ar
+    assert over.properties.len() == 1u64
+    let .Some(prop_view) = over.properties.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert prop_view.rna_path == "pose.bones[\"Hip\"].rotation_quaternion"
+    assert prop_view.rna_prop_type == 5i32
+    assert prop_view.tag == 2i16
+    assert !prop_view.operations_truncated
+    assert prop_view.operations.len() == 2u64
+    let .Some(op) = prop_view.operations.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert op.operation == OVERRIDE_OPERATION_REPLACE
+    assert op.flag == 3i16
+    assert op.tag == 4i16
+    assert op.subitem_reference_name is .Some(sref) && sref == "Hip"
+    assert op.subitem_local_name is .Some(sloc) && sloc == "Hip"
+    assert op.subitem_reference_index == 7i32
+    assert op.subitem_local_index == -1i32
+    assert op.subitem_reference_id.pointer == root_linked_ob
+    assert op.subitem_reference_id.original is .Some(oloc) && oloc.file == c_file
+    assert op.subitem_local_id.original is .Some(lloc) && lloc.old == root_local_ar
+    assert op.label is .Some(lbl) && lbl == "Rotate"
+    assert op.tooltip is .Some(tip) && tip == "Hip rotation"
+    let .Some(op2) = prop_view.operations.get_view(1u64) else {
+        assert false
+        return
+    }
+    assert op2.is_remove()
+    assert !op2.is_insert()
+
+    let ar_key = IdKey.new("AR", "Rig")
+    let .Some(found_key) = graph.find_id(0u64, ar_key.clone()) else {
+        assert false
+        return
+    }
+    assert found_key.local
+    assert graph.ids_for_key(0u64, ar_key.clone()).len() == 2u64
+    let .Some(c_rig) = graph.find_id_by_name(c_file, "AR", "Rig") else {
+        assert false
+        return
+    }
+    assert c_rig.resolution == IdResolution.Local
+    assert graph.local_overrides(0u64).len() == 1u64
+}
+
+test "tbl handles library cycles and id cycles" {
+    let (root_bytes, b_bytes, c_bytes, root_lib_b, b_lib_root, b_lib_c, root_local, c_thing) = tbl_cycle_files()?
+    let root_owned = BlendOwned.parse(root_bytes.view_of())?
+    let root = BlendOwned.as_view(root_owned)
+    let entries = Map.new<str, Vec<u8>>()
+    entries.insert("/proj/lib/b.blend", b_bytes)
+    entries.insert("/proj/lib/c.blend", c_bytes)
+    let calls = 0u64
+    let graph = LinkedGraph.resolve(root, ResolveOptions.with_root("/proj/root.blend"), { request =>
+        calls += 1u64
+        if entries.lookup(request.resolved_path.clone()) is .Some(bytes) {
+            .Ok(.Some(bytes))
+        } else {
+            .Ok(.None)
+        }
+    })?
+    assert calls == 2u64
+    assert graph.files.len() == 3u64
+    assert graph.root().libraries[0].old == root_lib_b
+    assert graph.root().libraries[0].status == LibraryStatus.Loaded(1u64)
+    assert graph.root().libraries[1].status == LibraryStatus.Loaded(2u64)
+    let b_file = 1u64
+    let c_file = 2u64
+    let .Some(b_rec) = graph.file(b_file) else {
+        assert false
+        return
+    }
+    assert b_rec.libraries[0].old == b_lib_root
+    assert b_rec.libraries[0].status == LibraryStatus.Cycle(0u64)
+    assert b_rec.libraries[1].status == LibraryStatus.Loaded(c_file)
+    let .Some(c_rec) = graph.file(c_file) else {
+        assert false
+        return
+    }
+    assert c_rec.libraries[0].status == LibraryStatus.Cycle(b_file)
+    let cycle_warnings = 0u64
+    for wi in 0u64..graph.warnings.len() {
+        match graph.warnings[wi].kind.clone() {
+            .Cycle { .. } => cycle_warnings += 1u64,
+            _ => {}
+        }
+    }
+    assert cycle_warnings == 2u64
+
+    let .Some(root_thing) = graph.find_id_by_name(0u64, "OB", "Thing") else {
+        assert false
+        return
+    }
+    assert root_thing.resolution == IdResolution.Resolved
+    assert root_thing.original is .Some(loc) && loc.file == c_file && loc.old == c_thing
+    let .Some(root_thing_ref) = graph.find_id_by_name(b_file, "OB", "RootThing") else {
+        assert false
+        return
+    }
+    assert root_thing_ref.resolution == IdResolution.Resolved
+    assert root_thing_ref.original is .Some(loc2) && loc2.file == 0u64 && loc2.old == root_local
+
+    let .Some(loop_id) = graph.find_id_by_name(0u64, "OB", "Loop") else {
+        assert false
+        return
+    }
+    assert loop_id.resolution == IdResolution.Unresolved(UnresolvedReason.Cycle)
+    assert loop_id.original is .None
+    let has_cycle_warning = false
+    for wi in 0u64..graph.warnings.len() {
+        match graph.warnings[wi].kind.clone() {
+            .UnresolvedId { reason, .. } => {
+                if reason == UnresolvedReason.Cycle {
+                    has_cycle_warning = true
+                }
+            },
+            _ => {}
+        }
+    }
+    assert has_cycle_warning
+}
+
+priv fn tbl_cycle_files() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, u64, u64, u64, u64, u64), BlendError> {
+    let c = tbl_builder_new()?
+    let c_lib_b = tbl_b_alloc(mut c)
+    tbl_b_library(mut c, c_lib_b, "LibB", "//b.blend", 0u16)?
+    let c_thing = tbl_b_alloc(mut c)
+    tbl_b_id(mut c, c_thing, "OBThing", 0u64, 0u64)?
+    let c_loop = tbl_b_alloc(mut c)
+    tbl_b_id(mut c, c_loop, "OBLoop", c_lib_b, 0u64)?
+    let c_bytes = tbl_b_finish(mut c)?
+
+    let b = tbl_builder_new()?
+    let b_lib_root = tbl_b_alloc(mut b)
+    tbl_b_library(mut b, b_lib_root, "LibRoot", "//../root.blend", 0u16)?
+    let b_lib_c = tbl_b_alloc(mut b)
+    tbl_b_library(mut b, b_lib_c, "LibC", "//c.blend", 0u16)?
+    let b_root_thing = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, b_root_thing, "OBRootThing", b_lib_root, 0u64)?
+    let b_thing = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, b_thing, "OBThing", b_lib_c, 0u64)?
+    let b_loop = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, b_loop, "OBLoop", b_lib_c, 0u64)?
+    let b_bytes = tbl_b_finish(mut b)?
+
+    let root = tbl_builder_new()?
+    let root_lib_b = tbl_b_alloc(mut root)
+    tbl_b_library(mut root, root_lib_b, "LibB", "//lib/b.blend", 0u16)?
+    let root_lib_c_alias = tbl_b_alloc(mut root)
+    tbl_b_library(mut root, root_lib_c_alias, "LibCAlias", "//lib/c.blend", 0u16)?
+    let root_local = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, root_local, "OBRootThing", 0u64, 0u64)?
+    let root_thing = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, root_thing, "OBThing", root_lib_b, 0u64)?
+    let root_loop = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, root_loop, "OBLoop", root_lib_b, 0u64)?
+    let root_bytes = tbl_b_finish(mut root)?
+    return .Ok((root_bytes, b_bytes, c_bytes, root_lib_b, b_lib_root, b_lib_c, root_local, c_thing))
+}
+
+priv fn tbl_single_library_root(raw_path: str, flag: u16, payload: Option<Vec<u8>>, declared_size: i64, include_id: bool) -> Result<(Vec<u8>, u64), BlendError> {
+    let b = tbl_builder_new()?
+    let lib = tbl_b_alloc(mut b)
+    if payload is .Some(data) {
+        tbl_b_library_packed(mut b, lib, "Lib", raw_path, data.view_of(), declared_size)?
+    } else {
+        tbl_b_library(mut b, lib, "Lib", raw_path, flag)?
+    }
+    if include_id {
+        let id = tbl_b_alloc(mut b)
+        tbl_b_id(mut b, id, "OBThing", lib, 0u64)?
+    }
+    let bytes = tbl_b_finish(mut b)?
+    return .Ok((bytes, lib))
+}
+
+priv fn tbl_chain_root() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), BlendError> {
+    let b = tbl_builder_new()?
+    let b_ob = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, b_ob, "OBThing", 0u64, 0u64)?
+    let b_bytes = tbl_b_finish(mut b)?
+
+    let a = tbl_builder_new()?
+    let a_lib_b = tbl_b_alloc(mut a)
+    tbl_b_library(mut a, a_lib_b, "LibB", "//b.blend", 0u16)?
+    let a_ob = tbl_b_alloc(mut a)
+    tbl_b_id(mut a, a_ob, "OBThing", a_lib_b, 0u64)?
+    let a_bytes = tbl_b_finish(mut a)?
+
+    let root = tbl_builder_new()?
+    let root_lib_a = tbl_b_alloc(mut root)
+    tbl_b_library(mut root, root_lib_a, "LibA", "//a.blend", 0u16)?
+    let root_ob = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, root_ob, "OBThing", root_lib_a, 0u64)?
+    let root_bytes = tbl_b_finish(mut root)?
+    return .Ok((root_bytes, a_bytes, b_bytes))
+}
+
+test "tbl deep library chain ends at the actual cycle" {
+    let (bytes, _lib) = tbl_single_library_root("//1.blend", 0u16, .None, 0i64, false)?
+    let root_owned = BlendOwned.parse(bytes.view_of())?
+    let root = BlendOwned.as_view(root_owned)
+    let graph = LinkedGraph.resolve(root, ResolveOptions {
+        root_path: .Some("/p/0.blend")
+        max_depth: std.u64.MAX
+        max_files: std.u64.MAX
+    }, { request =>
+        let next = if request.depth == 65u64 { 0u64 } else { request.depth + 1u64 }
+        let path = "//${next}.blend"
+        match tbl_single_library_root(path, 0u16, .None, 0i64, false) {
+            .Ok(pair) => .Ok(.Some(pair.0)),
+            .Err(_) => .Err("build failed"),
+        }
+    })?
+    assert graph.files.len() == 66u64
+    assert graph.files[65u64].libraries[0].status == LibraryStatus.Cycle(0u64)
+}
+
+test "tbl enforces depth and file limits" {
+    let (root_bytes, a_bytes, b_bytes) = tbl_chain_root()?
+    let root_owned = BlendOwned.parse(root_bytes.view_of())?
+    let root = BlendOwned.as_view(root_owned)
+    let entries = Map.new<str, Vec<u8>>()
+    entries.insert("/p/a.blend", a_bytes.clone())
+    entries.insert("/p/b.blend", b_bytes.clone())
+    let calls = 0u64
+    let graph = LinkedGraph.resolve(root, ResolveOptions {
+        root_path: .Some("/p/root.blend")
+        max_depth: 1u64
+        max_files: 16u64
+    }, { request =>
+        calls += 1u64
+        if entries.lookup(request.resolved_path.clone()) is .Some(bytes) {
+            .Ok(.Some(bytes))
+        } else {
+            .Ok(.None)
+        }
+    })?
+    assert calls == 1u64
+    assert graph.files.len() == 2u64
+    assert graph.files[1u64].libraries[0].status == LibraryStatus.DepthLimited
+    let saw_depth_limit = false
+    for wi in 0u64..graph.warnings.len() {
+        match graph.warnings[wi].kind.clone() {
+            .DepthLimit { limit, .. } => {
+                if limit == 1u64 {
+                    saw_depth_limit = true
+                }
+            },
+            _ => {}
+        }
+    }
+    assert saw_depth_limit
+    let .Some(thing) = graph.find_id_by_name(0u64, "OB", "Thing") else {
+        assert false
+        return
+    }
+    assert thing.resolution == IdResolution.Unresolved(UnresolvedReason.LimitedLibrary)
+
+    let graph_root_only = LinkedGraph.resolve(root, ResolveOptions {
+        root_path: .Some("/p/root.blend")
+        max_depth: 0u64
+        max_files: 0u64
+    }, { _request =>
+        .Ok(.None)
+    })?
+    assert graph_root_only.files.len() == 1u64
+    assert graph_root_only.files[0u64].libraries[0].status == LibraryStatus.DepthLimited
+
+    let libs = Map.new<str, Vec<u8>>()
+    libs.insert("/p/a.blend", a_bytes)
+    let graph_limited = LinkedGraph.resolve(root, ResolveOptions {
+        root_path: .Some("/p/root.blend")
+        max_depth: 8u64
+        max_files: 2u64
+    }, { request =>
+        if libs.lookup(request.resolved_path.clone()) is .Some(bytes) {
+            .Ok(.Some(bytes))
+        } else {
+            .Ok(.None)
+        }
+    })?
+    assert graph_limited.files.len() == 2u64
+    assert graph_limited.files[1u64].libraries[0].status == LibraryStatus.FileLimit
+    let saw_file_limit = false
+    for wi in 0u64..graph_limited.warnings.len() {
+        match graph_limited.warnings[wi].kind.clone() {
+            .FileLimit { limit, .. } => {
+                if limit == 2u64 {
+                    saw_file_limit = true
+                }
+            },
+            _ => {}
+        }
+    }
+    assert saw_file_limit
+}
+
+test "tbl missing provider error virtual and packed libraries" {
+    let (root_bytes, _root_lib) = tbl_single_library_root("//missing.blend", 0u16, .None, 0i64, true)?
+    let d = tbl_builder_new()?
+    let lib1 = tbl_b_alloc(mut d)
+    tbl_b_library(mut d, lib1, "Lib", "//missing.blend", 0u16)?
+    let lib2 = tbl_b_alloc(mut d)
+    tbl_b_library(mut d, lib2, "Lib2", "//missing.blend", 0u16)?
+    let id = tbl_b_alloc(mut d)
+    tbl_b_id(mut d, id, "OBThing", lib1, 0u64)?
+    let dup_root_bytes = tbl_b_finish(mut d)?
+    let dup_owned = BlendOwned.parse(dup_root_bytes.view_of())?
+    let dup_root = BlendOwned.as_view(dup_owned)
+    let calls = 0u64
+    let graph = LinkedGraph.resolve(dup_root, ResolveOptions.with_root("/p/root.blend"), { _request =>
+        calls += 1u64
+        .Ok(.None)
+    })?
+    assert calls == 1u64
+    assert graph.files.len() == 1u64
+    assert graph.files[0u64].libraries[0].status == LibraryStatus.Missing
+    assert graph.files[0u64].libraries[1].status == LibraryStatus.Missing
+    let .Some(thing) = graph.find_id_by_name(0u64, "OB", "Thing") else {
+        assert false
+        return
+    }
+    assert thing.resolution == IdResolution.Unresolved(UnresolvedReason.MissingLibrary)
+    let missing_warnings = 0u64
+    for wi in 0u64..graph.warnings.len() {
+        match graph.warnings[wi].kind.clone() {
+            .MissingLibrary { .. } => missing_warnings += 1u64,
+            _ => {}
+        }
+    }
+    assert missing_warnings == 1u64
+
+    let root_owned = BlendOwned.parse(root_bytes.view_of())?
+    let root = BlendOwned.as_view(root_owned)
+    let fail_res = LinkedGraph.resolve(root, ResolveOptions.with_root("/p/root.blend"), { _request =>
+        .Err("boom")
+    })
+    let .Err(error) = fail_res else {
+        assert false
+        return
+    }
+    match error {
+        .Provider { path, message } => {
+            assert path == "/p/missing.blend"
+            assert message == "boom"
+        },
+        _ => { assert false },
+    }
+
+    let bad_res = LinkedGraph.resolve(root, ResolveOptions.with_root("/p/root.blend"), { _request =>
+        .Ok(.Some(tbl_bad_blend_bytes()))
+    })
+    let .Err(bad_error) = bad_res else {
+        assert false
+        return
+    }
+    match bad_error {
+        .Blend { path, .. } => { assert path == "/p/missing.blend" },
+        _ => { assert false },
+    }
+
+    let (archive_bytes, _archive_lib) = tbl_single_library_root("//archive.blend", LIBRARY_FLAG_IS_ARCHIVE, .None, 0i64, true)?
+    let archive_owned = BlendOwned.parse(archive_bytes.view_of())?
+    let archive_view = BlendOwned.as_view(archive_owned)
+    let archive_graph = LinkedGraph.resolve(archive_view, ResolveOptions.with_root("/p/root.blend"), { _request =>
+        assert false
+        .Ok(.None)
+    })?
+    assert archive_graph.files.len() == 1u64
+    assert archive_graph.files[0u64].libraries[0].status == LibraryStatus.Virtual
+    assert archive_graph.files[0u64].libraries[0].is_archive()
+    let .Some(archive_thing) = archive_graph.find_id_by_name(0u64, "OB", "Thing") else {
+        assert false
+        return
+    }
+    assert archive_thing.resolution == IdResolution.Embedded
+    assert archive_thing.original is .Some(aloc) && aloc.file == 0u64
+
+    let child = tbl_builder_new()?
+    let child_ob = tbl_b_alloc(mut child)
+    tbl_b_id(mut child, child_ob, "OBThing", 0u64, 0u64)?
+    let child_bytes = tbl_b_finish(mut child)?
+    let (packed_root_bytes, _packed_lib) = tbl_single_library_root("//packed.blend", 0u16, .Some(child_bytes.clone()), child_bytes.len().to_i64(), true)?
+    let packed_owned = BlendOwned.parse(packed_root_bytes.view_of())?
+    let packed_root = BlendOwned.as_view(packed_owned)
+    let packed_graph = LinkedGraph.resolve(packed_root, ResolveOptions.with_root("/p/root.blend"), { _request =>
+        assert false
+        .Ok(.None)
+    })?
+    assert packed_graph.files.len() == 2u64
+    assert packed_graph.files[0u64].libraries[0].packed
+    assert packed_graph.files[0u64].libraries[0].status == LibraryStatus.Loaded(1u64)
+    let .Some(packed_thing) = packed_graph.find_id_by_name(0u64, "OB", "Thing") else {
+        assert false
+        return
+    }
+    assert packed_thing.resolution == IdResolution.Resolved
+    assert packed_thing.original is .Some(ploc) && ploc.file == 1u64 && ploc.old == child_ob
+
+    let (bad_packed_bytes, _bad_packed_lib) = tbl_single_library_root("//packed.blend", 0u16, .Some(child_bytes.clone()), 999999i64, true)?
+    let bad_packed_owned = BlendOwned.parse(bad_packed_bytes.view_of())?
+    let bad_packed_root = BlendOwned.as_view(bad_packed_owned)
+    let bad_packed_graph = LinkedGraph.resolve(bad_packed_root, ResolveOptions.with_root("/p/root.blend"), { _request =>
+        assert false
+        .Ok(.None)
+    })?
+    assert bad_packed_graph.files[0u64].libraries[0].status == LibraryStatus.InvalidPacked
+    let .Some(bad_packed_thing) = bad_packed_graph.find_id_by_name(0u64, "OB", "Thing") else {
+        assert false
+        return
+    }
+    assert bad_packed_thing.resolution == IdResolution.Unresolved(UnresolvedReason.UnavailableLibrary)
+    let saw_invalid_packed = false
+    for wi in 0u64..bad_packed_graph.warnings.len() {
+        match bad_packed_graph.warnings[wi].kind.clone() {
+            .InvalidPackedLibrary { .. } => { saw_invalid_packed = true },
+            _ => {}
+        }
+    }
+    assert saw_invalid_packed
+
+    let (empty_root_bytes, _empty_lib) = tbl_single_library_root("", 0u16, .None, 0i64, true)?
+    let empty_owned = BlendOwned.parse(empty_root_bytes.view_of())?
+    let empty_root = BlendOwned.as_view(empty_owned)
+    let empty_graph = LinkedGraph.resolve(empty_root, ResolveOptions.with_root("/p/root.blend"), { _request =>
+        assert false
+        .Ok(.None)
+    })?
+    assert empty_graph.files[0u64].libraries[0].status == LibraryStatus.EmptyPath
+    let saw_empty_path = false
+    for wi in 0u64..empty_graph.warnings.len() {
+        match empty_graph.warnings[wi].kind.clone() {
+            .EmptyLibraryPath => { saw_empty_path = true },
+            _ => {}
+        }
+    }
+    assert saw_empty_path
+}
+
+test "tbl shared override operations are not expanded twice" {
+    let b = tbl_builder_new()?
+    let obj = tbl_b_alloc(mut b)
+    let data = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, obj, "OBShared", 0u64, data)?
+    let props = Vec.with_capacity<tbl_PropSpec>(2u64)
+    let pa = tbl_PropSpec {}
+    pa.path = "a"
+    let opa = tbl_OpSpec {}
+    pa.operations.push(opa)
+    props.push(pa)
+    let pb = tbl_PropSpec {}
+    pb.path = "b"
+    props.push(pb)
+    let (prop_olds, op_olds) = tbl_b_override_data(mut b, data, 0u64, obj, 0i32, props.view_of())?
+    tbl_b_patch_ptr(mut b, prop_olds[1u64], "operations.first", op_olds[0u64][0u64])?
+    tbl_b_patch_ptr(mut b, prop_olds[1u64], "operations.last", op_olds[0u64][0u64])?
+    let bytes = tbl_b_finish(mut b)?
+    let owned = BlendOwned.parse(bytes.view_of())?
+    let file = BlendOwned.as_view(owned)
+    let graph = LinkedGraph.resolve(file, ResolveOptions {}, { _request =>
+        .Ok(.None)
+    })?
+    let .Some(info) = graph.id(0u64, obj) else {
+        assert false
+        return
+    }
+    let .Some(over) = info.override_library else {
+        assert false
+        return
+    }
+    assert over.properties.len() == 2u64
+    let .Some(p0) = over.properties.get_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(p1) = over.properties.get_view(1u64) else {
+        assert false
+        return
+    }
+    assert p0.operations.len() == 1u64
+    assert p1.operations.is_empty()
+    assert p1.operations_truncated
+}
+
+test "tbl malformed overrides and ids are bounded and reported" {
+    let b = tbl_builder_new()?
+    let ov_id = tbl_b_alloc(mut b)
+    let ov_data = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, ov_id, "OBOverride", 0u64, ov_data)?
+    let props = Vec.with_capacity<tbl_PropSpec>(2u64)
+    let pa = tbl_PropSpec {}
+    pa.path = "alpha"
+    pa.rna_prop_type = 1i32
+    pa.tag = 1i16
+    let op_rep = tbl_OpSpec {}
+    op_rep.operation = OVERRIDE_OPERATION_REPLACE
+    let op_add = tbl_OpSpec {}
+    op_add.operation = OVERRIDE_OPERATION_ADD
+    pa.operations.push(op_rep)
+    pa.operations.push(op_add)
+    props.push(pa)
+    let pb = tbl_PropSpec {}
+    pb.path = "beta"
+    props.push(pb)
+    let (prop_olds, op_olds) = tbl_b_override_data(mut b, ov_data, 0u64, ov_id, 0i32, props.view_of())?
+    tbl_b_patch_ptr(mut b, prop_olds[1u64], "next", prop_olds[0u64])?
+    tbl_b_patch_ptr(mut b, op_olds[0u64][1u64], "next", op_olds[0u64][0u64])?
+
+    let dangling_list_id = tbl_b_alloc(mut b)
+    let dangling_list_ov = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, dangling_list_id, "OBDanglingList", 0u64, dangling_list_ov)?
+    let dprops = Vec.with_capacity<tbl_PropSpec>(1u64)
+    let dp = tbl_PropSpec {}
+    dp.path = "delta"
+    let dop = tbl_OpSpec {}
+    dp.operations.push(dop)
+    dprops.push(dp)
+    let (_dprop_olds, dop_olds) = tbl_b_override_data(mut b, dangling_list_ov, dangling_list_id, dangling_list_id, 0i32, dprops.view_of())?
+    tbl_b_patch_ptr(mut b, dop_olds[0u64][0u64], "next", 0xbad0_bad0u64)?
+
+    let wrong_id = tbl_b_alloc(mut b)
+    let wrong_ov = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, wrong_id, "OBWrongList", 0u64, wrong_ov)?
+    let wprops = Vec.with_capacity<tbl_PropSpec>(1u64)
+    let wp = tbl_PropSpec {}
+    wp.path = "gamma"
+    let wop = tbl_OpSpec {}
+    wp.operations.push(wop)
+    wprops.push(wp)
+    let (_wprop_olds, wop_olds) = tbl_b_override_data(mut b, wrong_ov, wrong_id, wrong_id, 0i32, wprops.view_of())?
+    tbl_b_patch_ptr(mut b, wrong_ov, "properties.first", wop_olds[0u64][0u64])?
+
+    let dangling_ref_id = tbl_b_alloc(mut b)
+    let dangling_ref_ov = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, dangling_ref_id, "OBDanglingRef", 0u64, dangling_ref_ov)?
+    let empty_props = Vec.new<tbl_PropSpec>()
+    let _ = tbl_b_override_data(mut b, dangling_ref_ov, 0xdead_beefu64, dangling_ref_id, 0i32, empty_props.view_of())?
+
+    let bad_override_id = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, bad_override_id, "OBBadOverridePtr", 0u64, 0xfeed_faceu64)?
+    let short_name = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, short_name, "X", 0u64, 0u64)?
+    let code_only = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, code_only, "OB", 0u64, 0u64)?
+    let dup_a = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, dup_a, "OBDup", 0u64, 0u64)?
+    let dup_b = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, dup_b, "OBDup", 0u64, 0u64)?
+
+    let bytes = tbl_b_finish(mut b)?
+    let root_owned = BlendOwned.parse(bytes.view_of())?
+    let root = BlendOwned.as_view(root_owned)
+    let graph = LinkedGraph.resolve(root, ResolveOptions {}, { _request =>
+        assert false
+        .Ok(.None)
+    })?
+
+    let .Some(over_id_info) = graph.find_id_by_name(0u64, "OB", "Override") else {
+        assert false
+        return
+    }
+    let .Some(over) = over_id_info.override_library else {
+        assert false
+        return
+    }
+    assert over.properties_truncated
+    assert over.properties.len() == 2u64
+    let .Some(p0) = over.properties.get_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(p1) = over.properties.get_view(1u64) else {
+        assert false
+        return
+    }
+    assert p0.rna_path == "alpha"
+    assert p0.operations.len() == 2u64
+    assert p0.operations_truncated
+    assert p1.rna_path == "beta"
+    assert p1.operations.len() == 0u64
+    assert !p1.operations_truncated
+    let cyclic_props = 0u64
+    let cyclic_ops = 0u64
+    let invalid_entries = 0u64
+    let dangling_ptrs = 0u64
+    let invalid_override_ptrs = 0u64
+    let invalid_names = 0u64
+    let duplicates = 0u64
+    let dangling_links = 0u64
+    for wi in 0u64..graph.warnings.len() {
+        match graph.warnings[wi].kind.clone() {
+            .CyclicList { list } => {
+                if list == "override properties" { cyclic_props += 1u64 }
+                if list == "override operations" { cyclic_ops += 1u64 }
+            },
+            .InvalidListEntry { expected, found } => {
+                if expected == "IDOverrideLibraryProperty" && found == "IDOverrideLibraryPropertyOperation" {
+                    invalid_entries += 1u64
+                }
+            },
+            .DanglingIdPointer { pointer, context } => {
+                if pointer == 0xdead_beefu64 && context == "override_library.reference" {
+                    dangling_ptrs += 1u64
+                }
+            },
+            .InvalidOverridePointer { pointer } => {
+                if pointer == 0xfeed_faceu64 { invalid_override_ptrs += 1u64 }
+            },
+            .InvalidIdName { .. } => invalid_names += 1u64,
+            .DuplicateId { .. } => duplicates += 1u64,
+            .DanglingListLink { pointer } => {
+                if pointer == 0xbad0_bad0u64 { dangling_links += 1u64 }
+            },
+            _ => {}
+        }
+    }
+    assert cyclic_props == 1u64
+    assert cyclic_ops == 1u64
+    assert invalid_entries == 1u64
+    assert dangling_ptrs == 1u64
+    assert invalid_override_ptrs == 1u64
+    assert invalid_names == 2u64
+    assert duplicates == 1u64
+    assert dangling_links == 1u64
+
+    let .Some(wrong_info) = graph.find_id_by_name(0u64, "OB", "WrongList") else {
+        assert false
+        return
+    }
+    let .Some(wrong) = wrong_info.override_library else {
+        assert false
+        return
+    }
+    assert wrong.properties_truncated
+    assert wrong.properties.is_empty()
+
+    let .Some(dangling_info) = graph.find_id_by_name(0u64, "OB", "DanglingRef") else {
+        assert false
+        return
+    }
+    let .Some(dangling) = dangling_info.override_library else {
+        assert false
+        return
+    }
+    assert dangling.reference.pointer == 0xdead_beefu64
+    assert dangling.reference.id is .None
+    assert dangling.reference.original is .None
+
+    let .Some(bad_ptr_info) = graph.find_id_by_name(0u64, "OB", "BadOverridePtr") else {
+        assert false
+        return
+    }
+    assert bad_ptr_info.override_library is .None
+    assert graph.find_id_by_name(0u64, "X", "S") is .None
+    assert graph.find_id_by_name(0u64, "OB", "") is .None
+    let dup_key = IdKey.new("OB", "Dup")
+    assert graph.ids_for_key(0u64, dup_key.clone()).len() == 1u64
+
+    let .Some(dlist_info) = graph.find_id_by_name(0u64, "OB", "DanglingList") else {
+        assert false
+        return
+    }
+    let .Some(dlist) = dlist_info.override_library else {
+        assert false
+        return
+    }
+    assert dlist.properties.len() == 1u64
+    let .Some(dlp) = dlist.properties.get_view(0u64) else {
+        assert false
+        return
+    }
+    assert dlp.operations.len() == 1u64
+    assert dlp.operations_truncated
+    assert graph.local_overrides(0u64).len() == 4u64
+}
+
+test "tbl duplicate normalized library paths share one provider read" {
+    let child = tbl_builder_new()?
+    let child_ob = tbl_b_alloc(mut child)
+    tbl_b_id(mut child, child_ob, "OBThing", 0u64, 0u64)?
+    let child_bytes = tbl_b_finish(mut child)?
+
+    let root = tbl_builder_new()?
+    let lib1 = tbl_b_alloc(mut root)
+    tbl_b_library(mut root, lib1, "A", "//libs/a.blend", 0u16)?
+    let lib2 = tbl_b_alloc(mut root)
+    tbl_b_library(mut root, lib2, "B", "//libs/sub/../a.blend", 0u16)?
+    let thing = tbl_b_alloc(mut root)
+    tbl_b_id(mut root, thing, "OBThing", lib2, 0u64)?
+    let root_bytes = tbl_b_finish(mut root)?
+    let root_owned = BlendOwned.parse(root_bytes.view_of())?
+    let root_blend = BlendOwned.as_view(root_owned)
+
+    let calls = 0u64
+    let graph = LinkedGraph.resolve(root_blend, ResolveOptions.with_root("/p/root.blend"), { request =>
+        assert request.resolved_path == "/p/libs/a.blend"
+        calls += 1u64
+        .Ok(.Some(child_bytes.clone()))
+    })?
+    assert calls == 1u64
+    assert graph.files.len() == 2u64
+    assert graph.files[0u64].libraries[0].status == LibraryStatus.Loaded(1u64)
+    assert graph.files[0u64].libraries[1].status == LibraryStatus.Loaded(1u64)
+    assert graph.files[1u64].path == "/p/libs/a.blend"
+    assert graph.files[1u64].parent is .Some(par) && par == 0u64
+    let .Some(info) = graph.find_id_by_name(0u64, "OB", "Thing") else {
+        assert false
+        return
+    }
+    assert info.resolution == IdResolution.Resolved
+    assert info.original is .Some(loc) && loc.file == 1u64
+}
+
+test "tbl file backed resolution preserves cycles and file views" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tbl-file-resolution")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let child = tbl_builder_new()?
+        let root_ref = tbl_b_alloc(mut child)
+        tbl_b_library(mut child, root_ref, "Root", "//shot.blend", 0u16)?
+        let child_local = tbl_b_alloc(mut child)
+        tbl_b_id(mut child, child_local, "OBThing", 0u64, 0u64)?
+        let child_link = tbl_b_alloc(mut child)
+        tbl_b_id(mut child, child_link, "OBLoop", root_ref, 0u64)?
+        let child_bytes = tbl_b_finish(mut child)?
+
+        let root = tbl_builder_new()?
+        let lib = tbl_b_alloc(mut root)
+        tbl_b_library(mut root, lib, "Lib", "//root.blend", 0u16)?
+        let link = tbl_b_alloc(mut root)
+        tbl_b_id(mut root, link, "OBThing", lib, 0u64)?
+        let root_loop = tbl_b_alloc(mut root)
+        tbl_b_id(mut root, root_loop, "OBLoop", lib, 0u64)?
+        let root_bytes = tbl_b_finish(mut root)?
+
+        std.sys.Fs.write(tbl_join(base.clone(), "shot.blend"), root_bytes.clone())?
+        std.sys.Fs.write(tbl_join(base.clone(), "root.blend"), child_bytes.clone())?
+        let root_owned = BlendOwned.parse(root_bytes.view_of())?
+        let root_blend = BlendOwned.as_view(root_owned)
+        root_blend.evaluation = InstanceMode.Viewport
+        let first = resolve_file_libraries(root_blend, tbl_join(base.clone(), "shot.blend"))
+        let .Some(pair) = first else {
+            assert false
+            return
+        }
+        let (named, views) = pair
+        assert named.files[1u64].libraries[0].status == LibraryStatus.Cycle(0u64)
+        assert named.files.len() == 2u64
+        let all_viewport = true
+        for vi in 0u64..views.len() {
+            if views[vi].evaluation != InstanceMode.Viewport {
+                all_viewport = false
+            }
+        }
+        assert all_viewport
+
+        let second = resolve_file_libraries(root_blend, base.clone())
+        let .Some(pair2) = second else {
+            assert false
+            return
+        }
+        let (graph, files) = pair2
+        assert files.len() == 2u64
+        assert graph.files.len() == 2u64
+        assert graph.files[0u64].libraries[0].status == LibraryStatus.Loaded(1u64)
+        assert graph.files[1u64].libraries[0].status == LibraryStatus.Cycle(0u64)
+        let .Some(info) = graph.find_id_by_name(0u64, "OB", "Thing") else {
+            assert false
+            return
+        }
+        assert info.resolution == IdResolution.Resolved
+        assert info.original is .Some(loc) && loc.file == 1u64
+        let f1_view = BlendOwned.as_view(files[1u64].clone())
+        assert Blend.get(f1_view, child_local).is_some()
+        assert Blend.get(f1_view, child_link).is_some()
+        let .Some(loop_id) = graph.find_id_by_name(1u64, "OB", "Loop") else {
+            assert false
+            return
+        }
+        assert loop_id.resolution == IdResolution.Unresolved(UnresolvedReason.Cycle)
+    }
+}
+
+test "tbl file provider deduplicates canonical alias reads" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tbl-provider-alias")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let child = tbl_builder_new()?
+        let ob = tbl_b_alloc(mut child)
+        tbl_b_id(mut child, ob, "OBThing", 0u64, 0u64)?
+        let bytes = tbl_b_finish(mut child)?
+        std.sys.Fs.write(tbl_join(base.clone(), "lib.blend"), bytes.clone())?
+        std.sys.Fs.symlink("lib.blend", tbl_join(base.clone(), "alias.blend"))?
+        let .Some(prov) = FileLibraryProvider.new(base.clone()) else {
+            assert false
+            return
+        }
+        let a_opt = tbl_prov_load(mut prov, tbl_req("//lib.blend", "lib.blend"))
+        let .Some(a) = a_opt else {
+            assert false
+            return
+        }
+        let b_opt = tbl_prov_load(mut prov, tbl_req("//alias.blend", "alias.blend"))
+        let .Some(b) = b_opt else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(a.view_of(), bytes.view_of())
+        assert std.bytes.eq(b.view_of(), bytes.view_of())
+        assert prov.cache.len() == 1u64
+        let up = tbl_prov_load(mut prov, tbl_req("//lib.blend", "../lib.blend"))
+        assert up.is_none()
+        let raw = tbl_prov_load(mut prov, tbl_req("lib.blend", "lib.blend"))
+        assert raw.is_none()
+        let missing = tbl_prov_load(mut prov, tbl_req("//missing.blend", "missing.blend"))
+        assert missing.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// linker.blood tests
+// ---------------------------------------------------------------------------
+
+priv fn tbl_triangle_scaled(ax: f32, ay: f32) -> WriterGeometry {
+    let g = WriterGeometry.default()
+    g.positions.push([0.0f32, 0.0f32, 0.0f32])
+    g.positions.push([ax, 0.0f32, 0.0f32])
+    g.positions.push([0.0f32, ay, 0.0f32])
+    g.edges.push([0i32, 1i32])
+    g.edges.push([1i32, 2i32])
+    g.edges.push([2i32, 0i32])
+    g.face_offsets.push(0i32)
+    g.face_offsets.push(3i32)
+    g.corner_verts.push(0i32)
+    g.corner_verts.push(1i32)
+    g.corner_verts.push(2i32)
+    g.material_indices.push(0i32)
+    return g
+}
+
+priv fn tbl_triangle() -> WriterGeometry {
+    return tbl_triangle_scaled(1.0f32, 1.0f32)
+}
+
+priv fn tbl_triangle_mat(mat_index: i32) -> WriterGeometry {
+    let g = tbl_triangle()
+    g.material_indices.clear()
+    g.material_indices.push(mat_index)
+    return g
+}
+
+priv fn tbl_material_scene() -> WriterScene {
+    let s = WriterScene.default()
+    s.materials.push(WriterShader.default())
+    return s
+}
+
+priv fn tbl_mesh_scene(name: str) -> WriterScene {
+    let s = WriterScene.default()
+    s.materials.push(WriterShader.default())
+    let obj = WriterMeshObject.default()
+    obj.name = name.clone()
+    obj.geometry = tbl_triangle()
+    s.meshes.push(obj)
+    return s
+}
+
+priv fn tbl_default_bytes() -> Result<Vec<u8>, BlendError> {
+    return WriterScene.encode(WriterScene.default(), Compression.Raw)
+}
+
+priv fn tbl_parented_child_master() -> Result<Vec<u8>, BlendError> {
+    let scene = WriterScene.default()
+    scene.materials.push(WriterShader.default())
+    let root_obj = WriterMeshObject.default()
+    root_obj.name = "Root"
+    root_obj.geometry = tbl_triangle()
+    scene.meshes.push(root_obj)
+    let child_obj = WriterMeshObject.default()
+    child_obj.name = "ChildB"
+    child_obj.geometry = tbl_triangle()
+    scene.meshes.push(child_obj)
+    let bytes = WriterScene.encode(scene, Compression.Raw)?
+    let parsed_owned = BlendOwned.parse(bytes.view_of())?
+    let parsed = BlendOwned.as_view(parsed_owned)
+    let .Some(root_old) = tbl_find_id_old(parsed, "OB", "Root") else {
+        return .Err(err_invalid("missing Root object"))
+    }
+    let .Some(child_old) = tbl_find_id_old(parsed, "OB", "ChildB") else {
+        return .Err(err_invalid("missing ChildB object"))
+    }
+    let blocks = Blend.blocks_vec(parsed)
+    let child_sdna = 0u64
+    let child_start = 0u64
+    let found_child = false
+    for bi in 0u64..blocks.len() {
+        if blocks[bi].old == child_old {
+            child_sdna = blocks[bi].sdna
+            child_start = blocks[bi].start
+            found_child = true
+        }
+    }
+    if !found_child {
+        return .Err(err_invalid("missing ChildB block"))
+    }
+    let .Some(parent_field) = parsed.dna.field(child_sdna, "parent") else {
+        return .Err(err_invalid("missing parent field"))
+    }
+    let ptr_size = parsed.header.pointer_size
+    tbl_put_uint(mut bytes, child_start + parent_field.offset, ptr_size, root_old)
+    return .Ok(move bytes)
+}
+
+priv fn tbl_pine_name(i: u64) -> str {
+    if i < 10u64 {
+        return "Pine.00${i}"
+    }
+    return "Pine.0${i}"
+}
+
+priv fn tbl_load_nested(path: str, master_bytes: [u8], mid_bytes: [u8]) -> Result<Option<Vec<u8>>, BlendError> {
+    if path == "/proj/assets/a/master.blend" {
+        let out = Vec.with_capacity<u8>(master_bytes.len())
+        out.push_bytes(master_bytes)
+        return .Ok(.Some(move out))
+    }
+    if path == "/proj/sets/b/mid.blend" {
+        let out = Vec.with_capacity<u8>(mid_bytes.len())
+        out.push_bytes(mid_bytes)
+        return .Ok(.Some(move out))
+    }
+    return .Err(err_invalid("unexpected library path"))
+}
+
+test "tbl linked closure is reusable and local copies are distinct" {
+    let source_bytes = tbl_default_bytes()?
+    let doc_owned = BlendOwned.parse(source_bytes.view_of())?
+    let doc = BlendOwned.as_view(doc_owned)
+    let .Some(camera) = tbl_find_id_old(doc, "OB", "Camera") else {
+        assert false
+        return
+    }
+    let path = "//rig.blend"
+    let copied = linker_merge(doc, doc, path, [camera, camera], LinkMode.Append)?
+    assert copied.roots[0] == copied.roots[1]
+    let local_owned = BlendOwned.parse(copied.bytes.view_of())?
+    let local = BlendOwned.as_view(local_owned)
+    let .Some(ob) = Blend.get(local, copied.roots[0]) else {
+        assert false
+        return
+    }
+    assert ob.id_name() == "Camera.001"
+    let .Some(ob_data) = ob.follow("data") else {
+        assert false
+        return
+    }
+    assert ob_data.id_name() == "Camera.001"
+    assert local.ids("LA").len() == 1u64
+    let linked = linker_merge(doc, doc, path, [camera], LinkMode.Link)?
+    let file_owned = BlendOwned.parse(linked.bytes.view_of())?
+    let file = BlendOwned.as_view(file_owned)
+    let libs = file.libraries()
+    assert libs.len() > 0u64
+    let lib_old = libs[0].old
+    assert libs[0].path == path
+    assert file.linked_ids_from(lib_old).len() == 2u64
+    let again = linker_merge(file, doc, path, [camera], LinkMode.Link)?
+    assert std.bytes.eq(again.bytes.view_of(), linked.bytes.view_of())
+    assert again.roots.len() == linked.roots.len()
+    for ri in 0u64..again.roots.len() {
+        assert again.roots[ri] == linked.roots[ri]
+    }
+    let overrides = linker_merge(file, doc, path, [camera], LinkMode.Override)?
+    let over_owned = BlendOwned.parse(overrides.bytes.view_of())?
+    let over_file = BlendOwned.as_view(over_owned)
+    let .Some(local_ob) = Blend.get(over_file, overrides.roots[0]) else {
+        assert false
+        return
+    }
+    assert local_ob.ptr("id.lib") == 0u64
+    let .Some(ov) = local_ob.follow("id.override_library") else {
+        assert false
+        return
+    }
+    assert ov.ptr("reference") == linked.roots[0]
+    assert ov.ptr("hierarchy_root") == local_ob.old
+    let bad_res = linker_merge(over_file, doc, path, [std.u64.MAX], LinkMode.Append)
+    assert bad_res is .Err(_)
+}
+
+test "tbl catalogs preserve paths and names" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tbl-catalogs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let cats_path = tbl_join(base.clone(), "blender_assets.cats.txt")
+        std.sys.Fs.write(cats_path, std.bytes.of_str("# library\nVERSION 1\n11111111-2222-3333-4444-555555555555:Materials/Stone:Tiles\n"))?
+        let entries = linker_catalogs(tbl_join(base.clone(), "sample.blend"))?
+        assert entries.len() > 0u64
+        assert entries[0].path == "Materials/Stone"
+        assert entries[0].simple_name == "Tiles"
+        assert entries[0].id == "11111111-2222-3333-4444-555555555555"
+    }
+}
+
+test "tbl override shares plain mesh and keeps object overrides" {
+    let target_bytes = tbl_default_bytes()?
+    let target_owned = BlendOwned.parse(target_bytes.view_of())?
+    let target = BlendOwned.as_view(target_owned)
+    let source_bytes = WriterScene.encode(tbl_mesh_scene("Prop"), Compression.Raw)?
+    let source_owned = BlendOwned.parse(source_bytes.view_of())?
+    let source = BlendOwned.as_view(source_owned)
+    let .Some(object) = tbl_find_id_old(source, "OB", "Prop") else {
+        assert false
+        return
+    }
+    let base_me = target.ids("ME").len()
+    let base_ma = target.ids("MA").len()
+    let bytes = target_bytes.clone()
+    for _iter in 0u64..2u64 {
+        let cur_owned = BlendOwned.parse(bytes.view_of())?
+        let cur = BlendOwned.as_view(cur_owned)
+        let merged = linker_merge_with(cur, source, "/libs/props.blend", "/libs/props.blend", [object], LinkMode.Override, { _p =>
+            .Err(err_invalid("unexpected library path"))
+        })?
+        bytes = merged.bytes
+    }
+    let doc_owned = BlendOwned.parse(bytes.view_of())?
+    let doc = BlendOwned.as_view(doc_owned)
+    assert doc.ids("ME").len() == base_me + 1u64
+    assert doc.ids("MA").len() == base_ma + 1u64
+    let obs = doc.ids("OB")
+    let linked_obs = 0u64
+    let local_obs = 0u64
+    for oi in 0u64..obs.len() {
+        if obs[oi].id_name().starts_with("Prop") {
+            if obs[oi].ptr("id.lib") != 0u64 {
+                linked_obs += 1u64
+            } else {
+                local_obs += 1u64
+            }
+        }
+    }
+    assert linked_obs == 1u64
+    assert local_obs == 2u64
+    let meshes = doc.ids("ME")
+    let linked_mesh_old = 0u64
+    let found_mesh = false
+    for mi in 0u64..meshes.len() {
+        if meshes[mi].ptr("id.lib") != 0u64 {
+            linked_mesh_old = meshes[mi].old
+            found_mesh = true
+        }
+    }
+    assert found_mesh
+    for oi in 0u64..obs.len() {
+        if obs[oi].id_name().starts_with("Prop") && obs[oi].ptr("id.lib") == 0u64 {
+            let .Some(mesh) = obs[oi].follow("data") else {
+                assert false
+                return
+            }
+            assert mesh.old == linked_mesh_old
+            assert mesh.ptr("id.lib") != 0u64
+        }
+    }
+}
+
+test "tbl nested relative library paths stay relative" {
+    let master_bytes = WriterScene.encode(tbl_mesh_scene("Root"), Compression.Raw)?
+    let master_owned = BlendOwned.parse(master_bytes.view_of())?
+    let master = BlendOwned.as_view(master_owned)
+    let .Some(root) = tbl_find_id_old(master, "OB", "Root") else {
+        assert false
+        return
+    }
+    let base_bytes = tbl_default_bytes()?
+    let base_owned = BlendOwned.parse(base_bytes.view_of())?
+    let base = BlendOwned.as_view(base_owned)
+    let mid_merge = linker_merge_with(base, master, "/proj/assets/a/master.blend", "//../../assets/a/master.blend", [root], LinkMode.Override, { _p =>
+        .Err(err_invalid("unexpected library path"))
+    })?
+    let mid_owned = BlendOwned.parse(mid_merge.bytes.view_of())?
+    let mid = BlendOwned.as_view(mid_owned)
+    let .Some(mid_root) = tbl_find_id_old_state(mid, "OB", "Root", true) else {
+        assert false
+        return
+    }
+    let shot_merge = linker_merge_with(base, mid, "/proj/sets/b/mid.blend", "//../../sets/b/mid.blend", [mid_root], LinkMode.Override, { path =>
+        if path == "/proj/assets/a/master.blend" {
+            .Ok(master_bytes.clone())
+        } else {
+            .Err(err_invalid("unexpected library path"))
+        }
+    })?
+    let shot_owned = BlendOwned.parse(shot_merge.bytes.view_of())?
+    let shot = BlendOwned.as_view(shot_owned)
+    let libs = shot.libraries()
+    let all_relative = true
+    let saw_master = false
+    let saw_mid = false
+    let master_path = ""
+    for li in 0u64..libs.len() {
+        if !libs[li].path.starts_with("//") {
+            all_relative = false
+        }
+        if libs[li].path == "//../../assets/a/master.blend" {
+            saw_master = true
+            master_path = libs[li].path.clone()
+        }
+        if libs[li].path == "//../../sets/b/mid.blend" {
+            saw_mid = true
+        }
+    }
+    assert all_relative
+    assert saw_master
+    assert saw_mid
+    assert resolve_library_path(.Some("/proj/shots/d/shot.blend"), master_path) == "/proj/assets/a/master.blend"
+}
+
+test "tbl reload nested override keeps distinct addresses and is deterministic" {
+    let master_bytes = WriterScene.encode(tbl_mesh_scene("Root"), Compression.Raw)?
+    let master_owned = BlendOwned.parse(master_bytes.view_of())?
+    let master = BlendOwned.as_view(master_owned)
+    let .Some(root) = tbl_find_id_old(master, "OB", "Root") else {
+        assert false
+        return
+    }
+    let base_bytes = tbl_default_bytes()?
+    let base_owned = BlendOwned.parse(base_bytes.view_of())?
+    let base = BlendOwned.as_view(base_owned)
+    let mid_merge = linker_merge_with(base, master, "/proj/assets/a/master.blend", "/proj/assets/a/master.blend", [root], LinkMode.Override, { _p =>
+        .Err(err_invalid("unexpected library path"))
+    })?
+    let mid_bytes = mid_merge.bytes.clone()
+    let mid_owned = BlendOwned.parse(mid_bytes.view_of())?
+    let mid = BlendOwned.as_view(mid_owned)
+    let .Some(mid_root) = tbl_find_id_old_state(mid, "OB", "Root", true) else {
+        assert false
+        return
+    }
+    let shot_merge = linker_merge_with(base, mid, "/proj/sets/b/mid.blend", "/proj/sets/b/mid.blend", [mid_root], LinkMode.Override, { path =>
+        if path == "/proj/assets/a/master.blend" {
+            .Ok(master_bytes.clone())
+        } else {
+            .Err(err_invalid("unexpected library path"))
+        }
+    })?
+    let shot_bytes = shot_merge.bytes.clone()
+    let shot_owned = BlendOwned.parse(shot_bytes.view_of())?
+    let shot = BlendOwned.as_view(shot_owned)
+    assert shot.libraries().len() == 2u64
+    let doc_path: Option<str> = .Some("/proj/shots/c/shot.blend")
+    let first_res = linker_reload_libraries_with(shot, doc_path.clone(), { path =>
+        tbl_load_nested(path, master_bytes.view_of(), mid_bytes.view_of())
+    })?
+    let .Some(first_bytes) = first_res else {
+        assert false
+        return
+    }
+    let again_res = linker_reload_libraries_with(shot, doc_path.clone(), { path =>
+        tbl_load_nested(path, master_bytes.view_of(), mid_bytes.view_of())
+    })?
+    let .Some(again_bytes) = again_res else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(first_bytes.view_of(), again_bytes.view_of())
+    let reloaded_owned = BlendOwned.parse(first_bytes.view_of())?
+    let reloaded = BlendOwned.as_view(reloaded_owned)
+    assert reloaded.libraries().len() == 2u64
+    let seen = Set.new<u64>()
+    let data_code = tbl_code("DATA")
+    let blocks = reloaded.blocks_vec()
+    for bi in 0u64..blocks.len() {
+        if blocks[bi].code != data_code && blocks[bi].old != 0u64 {
+            assert seen.insert(blocks[bi].old)
+        }
+    }
+    let second_res = linker_reload_libraries_with(reloaded, doc_path.clone(), { path =>
+        tbl_load_nested(path, master_bytes.view_of(), mid_bytes.view_of())
+    })?
+    let .Some(second_bytes) = second_res else {
+        assert false
+        return
+    }
+    let reparsed_owned = BlendOwned.parse(second_bytes.view_of())?
+    let reparsed = BlendOwned.as_view(reparsed_owned)
+    assert reparsed.blocks_vec().len() == blocks.len()
+}
+
+test "tbl reload adds new master child override and removes deleted child" {
+    let v1_bytes = WriterScene.encode(tbl_mesh_scene("Root"), Compression.Raw)?
+    let v1_owned = BlendOwned.parse(v1_bytes.view_of())?
+    let v1 = BlendOwned.as_view(v1_owned)
+    let .Some(v1_root) = tbl_find_id_old(v1, "OB", "Root") else {
+        assert false
+        return
+    }
+    let base_bytes = tbl_default_bytes()?
+    let base_owned = BlendOwned.parse(base_bytes.view_of())?
+    let base = BlendOwned.as_view(base_owned)
+    let shot_merge = linker_merge(base, v1, "/proj/master.blend", [v1_root], LinkMode.Override)?
+    let shot_owned = BlendOwned.parse(shot_merge.bytes.view_of())?
+    let shot = BlendOwned.as_view(shot_owned)
+    let v2_bytes = tbl_parented_child_master()?
+    let v2_owned = BlendOwned.parse(v2_bytes.view_of())?
+    let v2 = BlendOwned.as_view(v2_owned)
+    let .Some(v2_root) = tbl_find_id_old_state(v2, "OB", "Root", true) else {
+        assert false
+        return
+    }
+    let .Some(v2_child) = tbl_find_id_old(v2, "OB", "ChildB") else {
+        assert false
+        return
+    }
+    let reloaded_res = linker_reload_libraries_with(shot, .None, { _p =>
+        .Ok(.Some(v2_bytes.clone()))
+    })?
+    let .Some(reloaded_bytes) = reloaded_res else {
+        assert false
+        return
+    }
+    let reloaded_owned = BlendOwned.parse(reloaded_bytes.view_of())?
+    let reloaded = BlendOwned.as_view(reloaded_owned)
+    let .Some(root_ov_old) = tbl_find_id_old_state(reloaded, "OB", "Root", true) else {
+        assert false
+        return
+    }
+    let .Some(child_ov_old) = tbl_find_id_old_state(reloaded, "OB", "ChildB", true) else {
+        assert false
+        return
+    }
+    let .Some(child_linked_old) = tbl_find_id_old_state(reloaded, "OB", "ChildB", false) else {
+        assert false
+        return
+    }
+    let .Some(root_linked_old) = tbl_find_id_old_state(reloaded, "OB", "Root", false) else {
+        assert false
+        return
+    }
+    let .Some(child_ov) = Blend.get(reloaded, child_ov_old) else {
+        assert false
+        return
+    }
+    let .Some(child_linked) = Blend.get(reloaded, child_linked_old) else {
+        assert false
+        return
+    }
+    let .Some(root_linked) = Blend.get(reloaded, root_linked_old) else {
+        assert false
+        return
+    }
+    assert child_ov.ptr("parent") == root_ov_old
+    assert child_linked.ptr("parent") == root_linked.old
+    let .Some(ov) = child_ov.follow("id.override_library") else {
+        assert false
+        return
+    }
+    assert ov.ptr("reference") == child_linked_old
+    assert ov.ptr("hierarchy_root") == root_ov_old
+    assert tbl_any_linked_prefix(reloaded, "ME", "ChildB")
+    let det_res = linker_reload_libraries_with(shot, .None, { _p =>
+        .Ok(.Some(v2_bytes.clone()))
+    })?
+    let .Some(deterministic) = det_res else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(reloaded_bytes.view_of(), deterministic.view_of())
+
+    let shot_v2_merge = linker_merge(base, v2, "/proj/master.blend", [v2_root, v2_child], LinkMode.Override)?
+    let shot_v2_owned = BlendOwned.parse(shot_v2_merge.bytes.view_of())?
+    let shot_v2 = BlendOwned.as_view(shot_v2_owned)
+    let removed_res = linker_reload_libraries_with(shot_v2, .None, { _p =>
+        .Ok(.Some(v1_bytes.clone()))
+    })?
+    let .Some(removed_bytes) = removed_res else {
+        assert false
+        return
+    }
+    let removed_owned = BlendOwned.parse(removed_bytes.view_of())?
+    let removed = BlendOwned.as_view(removed_owned)
+    let removed_obs = removed.ids("OB")
+    for oi in 0u64..removed_obs.len() {
+        assert !removed_obs[oi].id_name().starts_with("ChildB")
+    }
+    assert tbl_any_local_name(removed, "OB", "Root")
+    let missing_res = linker_reload_libraries_with(shot_v2, .None, { _p =>
+        .Ok(.None)
+    })?
+    assert missing_res.is_none()
+    let corrupt_res = linker_reload_libraries_with(shot_v2, .None, { _p =>
+        .Ok(.Some(Vec.filled<u8>(8u64, 0u8)))
+    })
+    assert corrupt_res is .Err(_)
+}
+
+test "tbl override emits local overrides before linked references" {
+    let target_bytes = tbl_default_bytes()?
+    let target_owned = BlendOwned.parse(target_bytes.view_of())?
+    let target = BlendOwned.as_view(target_owned)
+    let source_bytes = WriterScene.encode(tbl_mesh_scene("Prop"), Compression.Raw)?
+    let source_owned = BlendOwned.parse(source_bytes.view_of())?
+    let source = BlendOwned.as_view(source_owned)
+    let .Some(object) = tbl_find_id_old(source, "OB", "Prop") else {
+        assert false
+        return
+    }
+    let merged = linker_merge(target, source, "/libs/props.blend", [object], LinkMode.Override)?
+    let doc_owned = BlendOwned.parse(merged.bytes.view_of())?
+    let doc = BlendOwned.as_view(doc_owned)
+    let .Some(local_old) = tbl_find_id_old_state(doc, "OB", "Prop", true) else {
+        assert false
+        return
+    }
+    let .Some(linked_old) = tbl_find_id_old_state(doc, "OB", "Prop", false) else {
+        assert false
+        return
+    }
+    let blocks = doc.blocks_vec()
+    let local_pos = std.u64.MAX
+    let linked_pos = std.u64.MAX
+    for bi in 0u64..blocks.len() {
+        if blocks[bi].old == local_old {
+            local_pos = bi
+        }
+        if blocks[bi].old == linked_old {
+            linked_pos = bi
+        }
+    }
+    assert local_pos < linked_pos
+    let .Some(local) = Blend.get(doc, local_old) else {
+        assert false
+        return
+    }
+    let .Some(ov) = local.follow("id.override_library") else {
+        assert false
+        return
+    }
+    assert ov.ptr("reference") == linked_old
+    assert ov.ptr("hierarchy_root") == local_old
+}
+
+test "tbl id codes map to blender collection plurals" {
+    let b = tbl_builder_new()?
+    let codes: [str; 12] = ["PL", "VO", "PT", "CV", "LT", "SP", "MS", "GP", "SN", "SR", "HA", "VS"]
+    let expected: [str; 12] = ["palettes", "volumes", "pointclouds", "hair_curves", "lattices", "speakers", "masks", "grease_pencils", "screens", "screens", "", ""]
+    for i in 0u64..12u64 {
+        let old = tbl_b_alloc(mut b)
+        let full = "${codes[i]}Foo"
+        tbl_b_id(mut b, old, full, 0u64, 0u64)?
+    }
+    let bytes = tbl_b_finish(mut b)?
+    let owned = BlendOwned.parse(bytes.view_of())?
+    let file = BlendOwned.as_view(owned)
+    let entries = linker_inspect(file, false)
+    for i in 0u64..12u64 {
+        let found = false
+        for ei in 0u64..entries.len() {
+            if entries[ei].code == codes[i] && entries[ei].name == "Foo" {
+                assert entries[ei].plural == expected[i]
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "tbl linker inspect lists local and linked entries" {
+    let scene_bytes = WriterScene.encode(tbl_mesh_scene("Prop"), Compression.Raw)?
+    let scene_owned = BlendOwned.parse(scene_bytes.view_of())?
+    let scene = BlendOwned.as_view(scene_owned)
+    let entries = linker_inspect(scene, false)
+    let found_prop = false
+    for ei in 0u64..entries.len() {
+        if entries[ei].code == "OB" && entries[ei].name == "Prop" {
+            assert entries[ei].plural == "objects"
+            assert !entries[ei].linked
+            assert !entries[ei].asset
+            assert !entries[ei].is_asset
+            assert entries[ei].library == 0u64
+            assert entries[ei].lib == 0u64
+            found_prop = true
+        }
+    }
+    assert found_prop
+    let assets_only = linker_inspect(scene, true)
+    assert assets_only.len() <= entries.len()
+    for ai in 0u64..assets_only.len() {
+        assert assets_only[ai].is_asset
+    }
+    let b = tbl_builder_new()?
+    let lib = tbl_b_alloc(mut b)
+    tbl_b_library(mut b, lib, "Lib", "//lib.blend", 0u16)?
+    let linked_id = tbl_b_alloc(mut b)
+    tbl_b_id(mut b, linked_id, "OBLinked", lib, 0u64)?
+    let bytes = tbl_b_finish(mut b)?
+    let owned = BlendOwned.parse(bytes.view_of())?
+    let file = BlendOwned.as_view(owned)
+    let entries2 = linker_inspect(file, false)
+    let found_linked = false
+    for ei in 0u64..entries2.len() {
+        if entries2[ei].code == "OB" && entries2[ei].name == "Linked" {
+            assert entries2[ei].old == linked_id
+            assert entries2[ei].plural == "objects"
+            assert entries2[ei].linked
+            assert entries2[ei].library == lib
+            assert entries2[ei].lib == lib
+            found_linked = true
+        }
+    }
+    assert found_linked
+}
+
+test "tbl nested link resolves two hop linked ids" {
+    let c_bytes = WriterScene.encode(tbl_material_scene(), Compression.Raw)?
+    let c_owned = BlendOwned.parse(c_bytes.view_of())?
+    let c = BlendOwned.as_view(c_owned)
+    let .Some(c_mat) = tbl_any_id_old(c, "MA", true) else {
+        assert false
+        return
+    }
+    let base_bytes = tbl_default_bytes()?
+    let base_owned = BlendOwned.parse(base_bytes.view_of())?
+    let base = BlendOwned.as_view(base_owned)
+    let b_merge = linker_merge(base, c, "/libs/C.blend", [c_mat], LinkMode.Link)?
+    let b_bytes = b_merge.bytes.clone()
+    let b_owned = BlendOwned.parse(b_bytes.view_of())?
+    let b = BlendOwned.as_view(b_owned)
+    assert tbl_any_id_old(b, "MA", false).is_some()
+    let a_merge = linker_merge(base, c, "/libs/B.blend", [c_mat], LinkMode.Link)?
+    let a_bytes = a_merge.bytes.clone()
+    let a_owned = BlendOwned.parse(a_bytes.view_of())?
+    let a = BlendOwned.as_view(a_owned)
+    let .Some(a_mat) = tbl_any_id_old(a, "MA", false) else {
+        assert false
+        return
+    }
+    let merged = linker_merge_with(base, a, "/libs/A.blend", "/libs/A.blend", [a_mat], LinkMode.Link, { path =>
+        if path == "/libs/B.blend" {
+            .Ok(b_bytes.clone())
+        } else if path == "/libs/C.blend" {
+            .Ok(c_bytes.clone())
+        } else {
+            .Err(err_invalid("unexpected library path"))
+        }
+    })?
+    let doc_owned = BlendOwned.parse(merged.bytes.view_of())?
+    let doc = BlendOwned.as_view(doc_owned)
+    let .Some(mat) = Blend.get(doc, merged.roots[0]) else {
+        assert false
+        return
+    }
+    assert mat.id_name() == "Material"
+    let lib_ptr = mat.ptr("id.lib")
+    let libs = doc.libraries()
+    let found_lib = false
+    for li in 0u64..libs.len() {
+        if libs[li].old == lib_ptr {
+            assert libs[li].path == "/libs/C.blend"
+            found_lib = true
+        }
+    }
+    assert found_lib
+}
+
+test "tbl diamond import reuses library and linked ids" {
+    let c_bytes = WriterScene.encode(tbl_mesh_scene("SourceMesh"), Compression.Raw)?
+    let c_owned = BlendOwned.parse(c_bytes.view_of())?
+    let c = BlendOwned.as_view(c_owned)
+    let .Some(c_mat) = tbl_any_id_old(c, "MA", true) else {
+        assert false
+        return
+    }
+    let .Some(c_object) = tbl_find_id_old(c, "OB", "SourceMesh") else {
+        assert false
+        return
+    }
+    let base_bytes = tbl_default_bytes()?
+    let base_owned = BlendOwned.parse(base_bytes.view_of())?
+    let base = BlendOwned.as_view(base_owned)
+    let b0_bytes = WriterScene.encode(tbl_mesh_scene("BridgeMesh"), Compression.Raw)?
+    let b0_owned = BlendOwned.parse(b0_bytes.view_of())?
+    let b0 = BlendOwned.as_view(b0_owned)
+    let b1_merge = linker_merge(b0, c, "/libs/C.blend", [c_mat], LinkMode.Link)?
+    let b1_owned = BlendOwned.parse(b1_merge.bytes.view_of())?
+    let b1 = BlendOwned.as_view(b1_owned)
+    let .Some(linked_mat) = tbl_any_id_old(b1, "MA", false) else {
+        assert false
+        return
+    }
+    let .Some(bridge_old) = tbl_find_id_old(b1, "OB", "BridgeMesh") else {
+        assert false
+        return
+    }
+    let .Some(bridge) = Blend.get(b1, bridge_old) else {
+        assert false
+        return
+    }
+    let .Some(bridge_mesh) = bridge.follow("data") else {
+        assert false
+        return
+    }
+    let bridge_mesh_old = bridge_mesh.old
+    let mat_array = bridge_mesh.ptr("mat")
+    let patch = Vec.with_capacity<u8>(8u64)
+    patch.push_u64_le(linked_mat)
+    BlendOwned.patch_bytes_in(mut b1_owned, bridge_mesh_old, mat_array, 0u64, patch.view_of())?
+    let b_bytes = Blend.to_raw_bytes(BlendOwned.as_view(b1_owned))?
+    let b_owned = BlendOwned.parse(b_bytes.view_of())?
+    let b = BlendOwned.as_view(b_owned)
+    let a1_merge = linker_merge_with(base, b, "/libs/B.blend", "/libs/B.blend", [bridge_old], LinkMode.Link, { path =>
+        if path == "/libs/C.blend" {
+            .Ok(c_bytes.clone())
+        } else {
+            .Err(err_invalid("unexpected library path"))
+        }
+    })?
+    let a1_owned = BlendOwned.parse(a1_merge.bytes.view_of())?
+    let a1 = BlendOwned.as_view(a1_owned)
+    let a2_merge = linker_merge_with(a1, c, "/libs/C.blend", "/libs/C.blend", [c_object], LinkMode.Link, { _p =>
+        .Err(err_invalid("unexpected library path"))
+    })?
+    let a2_bytes = a2_merge.bytes.clone()
+    let a_owned = BlendOwned.parse(a2_bytes.view_of())?
+    let a = BlendOwned.as_view(a_owned)
+    let roots = Vec.new<u64>()
+    let a_obs = a.ids("OB")
+    for oi in 0u64..a_obs.len() {
+        if a_obs[oi].ptr("id.lib") != 0u64 {
+            let name = a_obs[oi].id_name()
+            if name == "BridgeMesh" || name == "SourceMesh" {
+                roots.push(a_obs[oi].old)
+            }
+        }
+    }
+    assert roots.len() == 2u64
+    let merged = linker_merge_with(base, a, "/libs/A.blend", "/libs/A.blend", roots.view_of(), LinkMode.Link, { path =>
+        if path == "/libs/B.blend" {
+            .Ok(b_bytes.clone())
+        } else if path == "/libs/C.blend" {
+            .Ok(c_bytes.clone())
+        } else {
+            .Err(err_invalid("unexpected library path"))
+        }
+    })?
+    let doc_owned = BlendOwned.parse(merged.bytes.view_of())?
+    let doc = BlendOwned.as_view(doc_owned)
+    let libs = doc.libraries()
+    let c_lib_count = 0u64
+    let c_lib_old = 0u64
+    for li in 0u64..libs.len() {
+        if libs[li].path == "/libs/C.blend" {
+            c_lib_count += 1u64
+            c_lib_old = libs[li].old
+        }
+    }
+    assert c_lib_count == 1u64
+    let linked_from_c = doc.linked_ids_from(c_lib_old)
+    let ma_count = 0u64
+    for li in 0u64..linked_from_c.len() {
+        if linked_from_c[li].code == "MA" {
+            ma_count += 1u64
+        }
+    }
+    assert ma_count == 1u64
+    assert doc.ids("MA").len() == 1u64
+}
+
+test "tbl reload libraries propagates mesh and material while keeping ob override" {
+    let master_v1 = WriterScene.default()
+    master_v1.materials.push(WriterShader {
+        name: "HeroMat"
+        base_color: [0.05f32, 0.15f32, 0.92f32, 1.0f32]
+        ..WriterShader.default()
+    })
+    let hero_v1 = WriterMeshObject.default()
+    hero_v1.name = "Hero"
+    hero_v1.geometry = tbl_triangle()
+    master_v1.meshes.push(hero_v1)
+    let v1_bytes = WriterScene.encode(master_v1, Compression.Raw)?
+    let v1_owned = BlendOwned.parse(v1_bytes.view_of())?
+    let v1 = BlendOwned.as_view(v1_owned)
+    let .Some(v1_hero) = tbl_find_id_old(v1, "OB", "Hero") else {
+        assert false
+        return
+    }
+    let base_bytes = tbl_default_bytes()?
+    let base_owned = BlendOwned.parse(base_bytes.view_of())?
+    let base = BlendOwned.as_view(base_owned)
+    let merged = linker_merge(base, v1, "//assets/hero.blend", [v1_hero], LinkMode.Override)?
+    let merged_bytes = merged.bytes.clone()
+    let ov_hero_old = merged.roots[0]
+    let shot_owned = BlendOwned.parse(merged_bytes.view_of())?
+    let shot = BlendOwned.as_view(shot_owned)
+    let loc_off = 0u64
+    let ob_start = 0u64
+    let blocks = shot.blocks_vec()
+    for bi in 0u64..blocks.len() {
+        if blocks[bi].old == ov_hero_old {
+            ob_start = blocks[bi].start
+            let .Some(field) = shot.dna.field(blocks[bi].sdna, "loc") else {
+                assert false
+                return
+            }
+            loc_off = field.offset
+        }
+    }
+    let shot_bytes = merged_bytes.clone()
+    let loc_vals: [f32; 3] = [3.0f32, 4.0f32, 5.0f32]
+    for k in 0u64..3u64 {
+        let bits = std.f32.to_bits(loc_vals[k]).to_u64()
+        tbl_put_uint(mut shot_bytes, ob_start + loc_off + k * 4u64, 4u64, bits)
+    }
+    let shot2_owned = BlendOwned.parse(shot_bytes.view_of())?
+    let shot2 = BlendOwned.as_view(shot2_owned)
+
+    let master_v2 = WriterScene.default()
+    master_v2.materials.push(WriterShader {
+        name: "HeroRed"
+        base_color: [0.95f32, 0.05f32, 0.05f32, 1.0f32]
+        ..WriterShader.default()
+    })
+    let hero_v2 = WriterMeshObject.default()
+    hero_v2.name = "Hero"
+    hero_v2.geometry = tbl_triangle_scaled(5.0f32, 6.0f32)
+    master_v2.meshes.push(hero_v2)
+    let v2_bytes = WriterScene.encode(master_v2, Compression.Raw)?
+    let reloaded_res = linker_reload_libraries_with(shot2, .Some("/proj/shot.blend"), { path =>
+        assert path == "/proj/assets/hero.blend"
+        .Ok(.Some(v2_bytes.clone()))
+    })?
+    let .Some(reloaded_bytes) = reloaded_res else {
+        assert false
+        return
+    }
+    let reloaded_owned = BlendOwned.parse(reloaded_bytes.view_of())?
+    let reloaded = BlendOwned.as_view(reloaded_owned)
+    let .Some(ob) = Blend.get(reloaded, ov_hero_old) else {
+        assert false
+        return
+    }
+    assert tbl_f32x3_eq(ob.floats3("loc"), [3.0f32, 4.0f32, 5.0f32])
+    let .Some(mesh) = ob.follow("data") else {
+        assert false
+        return
+    }
+    let mat_ptrs = mesh.pointers("mat")
+    assert mat_ptrs.len() > 0u64
+    let .Some(mat) = Blend.get(reloaded, mat_ptrs[0]) else {
+        assert false
+        return
+    }
+    assert mat.id_name() == "HeroRed"
+}
+
+test "tbl reload libraries gives the same bytes every time" {
+    let master = WriterScene.default()
+    for i in 0u64..12u64 {
+        let name = tbl_pine_name(i)
+        let mat = WriterShader {
+            name: name.clone()
+            ..WriterShader.default()
+        }
+        master.materials.push(mat)
+        let obj = WriterMeshObject.default()
+        obj.name = name.clone()
+        obj.geometry = tbl_triangle_mat(i.to_i32())
+        master.meshes.push(obj)
+    }
+    let master_bytes = WriterScene.encode(master, Compression.Raw)?
+    let source_owned = BlendOwned.parse(master_bytes.view_of())?
+    let source = BlendOwned.as_view(source_owned)
+    let roots = Vec.new<u64>()
+    let source_obs = source.ids("OB")
+    for oi in 0u64..source_obs.len() {
+        if source_obs[oi].id_name().starts_with("Pine.") {
+            roots.push(source_obs[oi].old)
+        }
+    }
+    assert roots.len() == 12u64
+    let base_bytes = tbl_default_bytes()?
+    let base_owned = BlendOwned.parse(base_bytes.view_of())?
+    let base = BlendOwned.as_view(base_owned)
+    let merged = linker_merge(base, source, "/proj/pines.blend", roots.view_of(), LinkMode.Override)?
+    let shot_owned = BlendOwned.parse(merged.bytes.view_of())?
+    let shot = BlendOwned.as_view(shot_owned)
+    let first_res = linker_reload_libraries_with(shot, .None, { _p =>
+        .Ok(.Some(master_bytes.clone()))
+    })?
+    let .Some(first) = first_res else {
+        assert false
+        return
+    }
+    for _iter in 0u64..8u64 {
+        let next_res = linker_reload_libraries_with(shot, .None, { _p =>
+            .Ok(.Some(master_bytes.clone()))
+        })?
+        let .Some(next) = next_res else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(next.view_of(), first.view_of())
+    }
+}
+
+test "tbl material table is relocated but opaque bytes are not" {
+    let scene = WriterScene.default()
+    let mesh_obj = WriterMeshObject.default()
+    mesh_obj.name = "Tri"
+    mesh_obj.geometry = tbl_triangle()
+    scene.meshes.push(mesh_obj)
+    scene.materials.push(WriterShader.default())
+    let bytes = WriterScene.encode(scene, Compression.Raw)?
+    let source_owned = BlendOwned.parse(bytes.view_of())?
+    let source = BlendOwned.as_view(source_owned)
+    let .Some(object) = tbl_find_id_old(source, "OB", "Tri") else {
+        assert false
+        return
+    }
+    let .Some(address) = tbl_any_id_old(source, "LA", true) else {
+        assert false
+        return
+    }
+    let .Some(mesh) = Blend.get(source, object) else {
+        assert false
+        return
+    }
+    let .Some(mesh_data) = mesh.follow("data") else {
+        assert false
+        return
+    }
+    let mesh_owner = mesh_data.old
+    let opaque = mesh_data.ptr("poly_offset_indices")
+    let collision = Vec.with_capacity<u8>(8u64)
+    collision.push_u64_le(address)
+    BlendOwned.patch_bytes_in(mut source_owned, mesh_owner, opaque, 0u64, collision.view_of())?
+    let patched_bytes = Blend.to_raw_bytes(BlendOwned.as_view(source_owned))?
+    let patched_owned = BlendOwned.parse(patched_bytes.view_of())?
+    let patched = BlendOwned.as_view(patched_owned)
+    let target_bytes = tbl_default_bytes()?
+    let target_owned = BlendOwned.parse(target_bytes.view_of())?
+    let target = BlendOwned.as_view(target_owned)
+    let result = linker_merge(target, patched, "//library.blend", [object], LinkMode.Append)?
+    let merged_owned = BlendOwned.parse(result.bytes.view_of())?
+    let merged = BlendOwned.as_view(merged_owned)
+    assert merged.ids("LA").len() == 1u64
+    let .Some(merged_ob) = Blend.get(merged, result.roots[0]) else {
+        assert false
+        return
+    }
+    let .Some(merged_mesh) = merged_ob.follow("data") else {
+        assert false
+        return
+    }
+    let opaque_data = merged_mesh.data_bytes("poly_offset_indices")
+    assert opaque_data is .Some(d) && std.bytes.eq(d, collision.view_of())
+    let mat_ptrs = merged_mesh.pointers("mat")
+    assert mat_ptrs.len() > 0u64
+    let .Some(material) = Blend.get(merged, mat_ptrs[0]) else {
+        assert false
+        return
+    }
+    assert material.id_name() == "Material"
+    let .Some(nodetree) = material.follow("nodetree") else {
+        assert false
+        return
+    }
+    let nodes = nodetree.list("nodes")
+    assert nodes.len() == 5u64
+}
+
+test "tbl follows a linked mesh into a sibling library" {
+    provide { std.sys.Host } {
+        let track_bytes = std.sys.Fs.read("crates/ba-core/tests/fixtures/eval/track4.blend")?
+        let nested_bytes = std.sys.Fs.read("crates/ba-core/tests/fixtures/eval/eval.blend")?
+        let track_owned = BlendOwned.parse(track_bytes.view_of())?
+        let track = BlendOwned.as_view(track_owned)
+        let track_obs = track.ids("OB")
+        let skin_old = 0u64
+        let found_skin = false
+        for oi in 0u64..track_obs.len() {
+            if track_obs[oi].id_name() == "Skin" {
+                skin_old = track_obs[oi].old
+                found_skin = true
+            }
+        }
+        assert found_skin
+        let modes: [LinkMode; 3] = [LinkMode.Append, LinkMode.Link, LinkMode.Override]
+        for mi in 0u64..3u64 {
+            let mode = modes[mi]
+            let merged = linker_merge_with(track, track, "/fixtures/track4.blend", "//track4.blend", [skin_old], mode, { path =>
+                assert path == "/fixtures/eval.blend"
+                .Ok(nested_bytes.clone())
+            })?
+            let result_owned = BlendOwned.parse(merged.bytes.view_of())?
+            let result = BlendOwned.as_view(result_owned)
+            let .Some(object) = Blend.get(result, merged.roots[0]) else {
+                assert false
+                return
+            }
+            let .Some(mesh) = object.follow("data") else {
+                assert false
+                return
+            }
+            assert mesh.ty == "Mesh"
+            let loaded_mesh = Blend.mesh(result, mesh.old)?
+            assert !loaded_mesh.positions.is_empty()
+            assert (mesh.ptr("id.lib") == 0u64) == (mode == LinkMode.Append)
+        }
+    }
+}
+test "tbl override over structural overlay keeps local names distinct" {
+    let target_bytes = tbl_default_bytes()?
+    let target_owned = BlendOwned.parse(target_bytes.view_of())?
+    let target = BlendOwned.as_view(target_owned)
+    let target_blocks = Blend.blocks_vec(target)
+    let early_old: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < target_blocks.len() {
+        let eb = target_blocks[ei]
+        ei += 1u64
+        if bl_code_eq(eb.code, 'D', 'N', 'A', '1') || bl_code_eq(eb.code, 'E', 'N', 'D', 'B') || bl_code_eq(eb.code, 'D', 'A', 'T', 'A') {
+            continue
+        }
+        early_old = eb.old
+        break
+    }
+    assert early_old != 0u64
+    let source_bytes = WriterScene.encode(tbl_mesh_scene("Prop"), Compression.Raw)?
+    let source_owned = BlendOwned.parse(source_bytes.view_of())?
+    let source = BlendOwned.as_view(source_owned)
+    let .Some(object) = tbl_find_id_old(source, "OB", "Prop") else {
+        assert false
+        return
+    }
+    let first = linker_merge(target, source, "/libs/props.blend", [object], LinkMode.Override)?
+    let doc1_owned = BlendOwned.parse(first.bytes.view_of())?
+    let added = Vec.with_capacity<AddedBlockSpec>(1u64)
+    added.push(AddedBlockSpec {
+        owner: .Some(early_old)
+        code: [68u8, 65u8, 84u8, 65u8]
+        old: 0x7777_0000u64
+        sdna: 0u64
+        count: 1u64
+        payload: Vec.filled<u8>(8u64, 0x41u8)
+    })
+    let delta = BlockDelta {
+        added: added
+        deleted_ids: []
+        deleted_data: []
+        changed_ids: []
+        changed_data: []
+    }
+    BlendOwned.apply_delta(mut doc1_owned, move delta)?
+    let edited = BlendOwned.as_view(doc1_owned)
+    assert Blend.is_structural(edited)
+    let second = linker_merge(edited, source, "/libs/props.blend", [object], LinkMode.Override)?
+    let doc2_owned = BlendOwned.parse(second.bytes.view_of())?
+    let doc2 = BlendOwned.as_view(doc2_owned)
+    let .Some(first_ob) = Blend.get(edited, first.roots[0]) else {
+        assert false
+        return
+    }
+    let .Some(second_ob) = Blend.get(doc2, second.roots[0]) else {
+        assert false
+        return
+    }
+    assert first_ob.id_name() == "Prop"
+    assert second_ob.ptr("id.lib") == 0u64
+    assert second_ob.id_name() == "Prop.001"
+}

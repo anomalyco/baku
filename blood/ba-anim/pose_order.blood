@@ -1,0 +1,575 @@
+namespace ba_anim.pose_order
+
+// Evaluation order for poses whose constraints form a dependency cycle.
+//
+// Each bone stage becomes one scheduling operation; the relation that closes a
+// cycle is flagged and the remaining relations are ordered. A cyclic pose is
+// only accepted when every bone on a cycle keeps its saved matrix through all
+// of its evaluation stages. A pose with an IK solver is not ordered here.
+
+priv const po_IK: i32 = 3i32
+priv const po_FOLLOW_PATH: i32 = 4i32
+priv const po_CLAMP_TO: i32 = 18i32
+priv const po_SPLINE_IK: i32 = 22i32
+priv const po_FOLLOW_TRACK: i32 = 26i32
+priv const po_TRANSFORM_CACHE: i32 = 29i32
+priv const po_ARMATURE: i32 = 30i32
+priv const po_CONSTRAINT_DISABLE: i32 = 4i32
+priv const po_CONSTRAINT_BBONE_SHAPE: i32 = 1024i32
+priv const po_CUSTOM_SPACE: i32 = 5i32
+priv const po_INIT: u64 = 0u64
+priv const po_INIT_IK: u64 = 1u64
+priv const po_CLEANUP: u64 = 2u64
+priv const po_DONE: u64 = 3u64
+priv const po_CYCLIC: str = "cyclic pose constraints"
+
+/// Target of one constraint as the relation builder sees it. Muted and
+/// disabled constraints are included: nothing removes a target relation.
+pub struct Link {
+    /// Bone of the same armature named by the target, if any.
+    pub bone: Option<str> = .None
+}
+
+pub fn Link.default() -> Link {
+    return Link {}
+}
+
+/// Saved pose state, per channel in bPose.chanbase order.
+pub struct Saved {
+    /// bPoseChannel.pose_mat.
+    pub matrices: Vec<math.Mat4> = []
+    /// One entry per constraint of the channel.
+    pub links: Vec<Vec<Link>> = []
+}
+
+pub fn Saved.default() -> Saved {
+    return Saved {}
+}
+
+priv fn po_err(msg: str) -> ba_anim.AnimError {
+    return ba_anim.err(msg)
+}
+
+pub fn Saved.read(owner: ba_anim.blend.Value, pose: ba_anim.blend.Pose, own: (u64) -> bool) -> Saved fails { ba_anim.AnimError } {
+    let .Some(raw) = owner.follow("pose") else {
+        fail po_err("missing pose block")
+    }
+    let channels = raw.list("chanbase")
+    if channels.len() != pose.channels.len() {
+        fail po_err("pose channel list mismatch")
+    }
+    let saved = Saved {}
+    let ci = 0u64
+    while ci < channels.len() {
+        let raw_channel = channels[ci]
+        let .Some(channel) = pose.channels.get_view(ci) else {
+            fail po_err("pose channel list mismatch")
+        }
+        if raw_channel.string("name") != channel.name {
+            fail po_err("pose channel order mismatch")
+        }
+        let matrix = ba_anim.m4_from_cols_arr(raw_channel.floats16("pose_mat"))
+        if !math.Mat4.is_finite(matrix) {
+            fail po_err("non-finite saved pose channel ${channel.name}")
+        }
+        saved.matrices.push(matrix)
+        let constraints = raw_channel.list("constraints")
+        if constraints.len() != channel.constraints.len() {
+            fail po_err("constraint list mismatch for ${channel.name}")
+        }
+        let row = Vec.with_capacity<Link>(constraints.len())
+        let ji = 0u64
+        while ji < constraints.len() {
+            let raw_constraint = constraints[ji]
+            let bone_opt: Option<str> = .None
+            if raw_constraint.follow("data") is .Some(data) {
+                let name = data.string("subtarget")
+                if own(data.ptr("tar")) && !name.is_empty() {
+                    bone_opt = .Some(name.clone())
+                }
+            }
+            row.push(Link { bone: bone_opt })
+            ji += 1u64
+        }
+        saved.links.push(row)
+        ci += 1u64
+    }
+    return saved
+}
+
+@derive(Copy)
+priv struct po_Relation {
+    to: u64,
+    godmode: bool,
+    cyclic: bool,
+}
+
+@derive(Copy, Eq)
+priv enum po_State {
+    New,
+    Stacked,
+    Done,
+}
+
+priv struct po_Graph {
+    relations: Vec<po_Relation> = [],
+    /// Relation indices per source operation, in creation order.
+    out: Vec<Vec<u64>> = []
+}
+
+priv fn po_local(b: u64) -> u64 {
+    return 4u64 + 5u64 * b
+}
+
+priv fn po_parent(b: u64) -> u64 {
+    return 5u64 + 5u64 * b
+}
+
+priv fn po_constraints(b: u64) -> u64 {
+    return 6u64 + 5u64 * b
+}
+
+priv fn po_ready(b: u64) -> u64 {
+    return 7u64 + 5u64 * b
+}
+
+priv fn po_done(b: u64) -> u64 {
+    return 8u64 + 5u64 * b
+}
+
+priv fn po_Graph.add(mut g: po_Graph, from: u64, to: u64, godmode: bool) {
+    let idx = g.relations.len()
+    g.out[from].push(idx)
+    g.relations.push(po_Relation { to: to, godmode: godmode, cyclic: false })
+}
+
+// The cycle walk entered through the pose's first operation: what it leaves
+// has an order.
+priv fn po_Graph.break_cycles(mut g: po_Graph, entry: u64) {
+    let count = g.out.len()
+    let state = Vec.filled<po_State>(count, po_State.New)
+    let visited = Vec.filled<u64>(count, 0u64)
+    let stack = Vec.new<(u64, u64)>()
+    stack.push((entry, std.u64.MAX))
+    state[entry] = po_State.Stacked
+    while stack.len() > 0u64 {
+        let top_idx = stack.len() - 1u64
+        let node = stack[top_idx].0
+        let descended = false
+        let i = visited[node]
+        let limit = g.out[node].len()
+        while i < limit {
+            let relation = g.out[node][i]
+            let to = g.relations[relation].to
+            match state[to] {
+                .Stacked => {
+                    let victim = relation
+                    if g.relations[relation].godmode {
+                        let si = stack.len()
+                        let stop = false
+                        while si > 0u64 && !stop {
+                            si -= 1u64
+                            let cur = stack[si]
+                            if cur.0 == to {
+                                break
+                            }
+                            if cur.1 != std.u64.MAX && !g.relations[cur.1].godmode {
+                                victim = cur.1
+                                stop = true
+                            }
+                        }
+                    }
+                    g.relations[victim].cyclic = true
+                }
+                .New => {
+                    stack.push((to, relation))
+                    state[to] = po_State.Stacked
+                    visited[node] = i
+                    descended = true
+                    break
+                }
+                .Done => {}
+            }
+            i += 1u64
+        }
+        if !descended {
+            state[node] = po_State.Done
+            let _ = stack.pop() ?? (0u64, 0u64)
+        }
+    }
+}
+
+// Operations that reach themselves: strongly connected components with more
+// than one operation, and self relations.
+priv fn po_Graph.cycle_members(g: po_Graph) -> Vec<u64> {
+    let none: u64 = std.u64.MAX
+    let count = g.out.len()
+    let index = Vec.filled<u64>(count, none)
+    let low = Vec.filled<u64>(count, 0u64)
+    let on_stack = Vec.filled<bool>(count, false)
+    let stack = Vec.new<u64>()
+    let members = Vec.new<u64>()
+    let next: u64 = 0u64
+    let walk = Vec.new<(u64, u64)>()
+    for start in 0u64..count {
+        if index[start] != none {
+            continue
+        }
+        walk.push((start, 0u64))
+        while walk.len() > 0u64 {
+            let wi = walk.len() - 1u64
+            let node = walk[wi].0
+            let at = walk[wi].1
+            if at == 0u64 {
+                index[node] = next
+                low[node] = next
+                next += 1u64
+                stack.push(node)
+                on_stack[node] = true
+            }
+            if at < g.out[node].len() {
+                let relation = g.out[node][at]
+                walk[wi] = (node, at + 1u64)
+                let to = g.relations[relation].to
+                if index[to] == none {
+                    walk.push((to, 0u64))
+                } else if on_stack[to] {
+                    if index[to] < low[node] {
+                        low[node] = index[to]
+                    }
+                }
+                continue
+            }
+            let _ = walk.pop() ?? (0u64, 0u64)
+            if walk.len() > 0u64 {
+                let parent = walk[walk.len() - 1u64].0
+                if low[node] < low[parent] {
+                    low[parent] = low[node]
+                }
+            }
+            if low[node] != index[node] {
+                continue
+            }
+            let first = members.len()
+            while stack.len() > 0u64 {
+                let member = stack.pop() ?? 0u64
+                on_stack[member] = false
+                members.push(member)
+                if member == node {
+                    break
+                }
+            }
+            let own = false
+            let ri = 0u64
+            while ri < g.out[node].len() {
+                let relation = g.out[node][ri]
+                if g.relations[relation].to == node {
+                    own = true
+                }
+                ri += 1u64
+            }
+            if members.len() - first == 1u64 && !own {
+                members.truncate(first)
+            }
+        }
+    }
+    return members
+}
+
+pub struct Order {
+    /// Bone evaluations in an order that keeps every unflagged relation.
+    pub steps: Vec<u64> = []
+    /// (bone, constraint) pairs that read a target the scheduler may run on
+    /// either side of the read. Their result is not defined.
+    pub racy: Vec<(u64, u64)> = []
+    /// Per bone: one of its operations lies on a dependency cycle, so any
+    /// relation around it may be the flagged one.
+    pub settled: Vec<bool> = []
+}
+
+priv fn po_reach(g: po_Graph, from: u64, to: u64) -> bool {
+    let count = g.out.len()
+    let seen = Vec.filled<bool>(count, false)
+    let walk = Vec.new<u64>()
+    walk.push(from)
+    seen[from] = true
+    while walk.len() > 0u64 {
+        let node = walk.pop() ?? 0u64
+        if node == to {
+            return true
+        }
+        let ri = 0u64
+        while ri < g.out[node].len() {
+            let rel = g.out[node][ri]
+            let nxt = g.relations[rel].to
+            if !g.relations[rel].cyclic && !seen[nxt] {
+                seen[nxt] = true
+                walk.push(nxt)
+            }
+            ri += 1u64
+        }
+    }
+    return false
+}
+
+priv fn po_ordered(g: po_Graph, has_constraints: [bool], reader: u64, bone: u64) -> bool {
+    let writer: u64 = if has_constraints[bone] {
+        po_constraints(bone)
+    } else {
+        po_parent(bone)
+    }
+    return writer == reader || po_reach(g, writer, reader) || po_reach(g, reader, writer)
+}
+
+/// The relations of a pose: an order of its bones, and the bones that lie on a
+/// dependency cycle.
+pub fn schedule(armature: ba_anim.blend.Armature, pose: ba_anim.blend.Pose, names: Map<str, u64>, saved: Saved) -> Order fails { ba_anim.AnimError } {
+    let n = armature.bones.len()
+    if !(pose.channels.len() == n && saved.links.len() == n) {
+        fail po_err(po_CYCLIC)
+    }
+    let bone_of = Vec.with_capacity<u64>(pose.channels.len())
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        let .Some(ch) = pose.channels.get_view(ci) else {
+            fail po_err(po_CYCLIC)
+        }
+        let .Some(bi) = names.lookup(ch.name) else {
+            fail po_err(po_CYCLIC)
+        }
+        bone_of.push(bi)
+        ci += 1u64
+    }
+    let graph = po_Graph {}
+    let op_count = 4u64 + 5u64 * n
+    let oi = 0u64
+    while oi < op_count {
+        graph.out.push(Vec.new<u64>())
+        oi += 1u64
+    }
+    graph.add(po_INIT, po_INIT_IK, false)
+    graph.add(po_INIT_IK, po_DONE, false)
+    graph.add(po_INIT_IK, po_CLEANUP, false)
+    let ch_i = 0u64
+    while ch_i < pose.channels.len() {
+        let .Some(pchan) = pose.channels.get_view(ch_i) else {
+            fail po_err(po_CYCLIC)
+        }
+        let b = bone_of[ch_i]
+        let check_i = 0u64
+        while check_i < pchan.constraints.len() {
+            let .Some(c) = pchan.constraints.get_view(check_i) else {
+                fail po_err(po_CYCLIC)
+            }
+            // Only CONSTRAINT_DISABLE keeps an IK constraint from adding its
+            // solver; muted or not.
+            if c.kind == po_SPLINE_IK ||
+                c.kind == po_ARMATURE ||
+                (c.kind == po_IK && (c.flags & po_CONSTRAINT_DISABLE) == 0i32) ||
+                (c.flags & po_CONSTRAINT_BBONE_SHAPE) != 0i32 ||
+                c.owner_space == po_CUSTOM_SPACE ||
+                c.target_space == po_CUSTOM_SPACE {
+                fail po_err(po_CYCLIC)
+            }
+            check_i += 1u64
+        }
+        graph.add(po_INIT, po_local(b), true)
+        graph.add(po_local(b), po_parent(b), false)
+        if armature.bones[b].parent is .Some(p) {
+            graph.add(po_done(p), po_parent(b), false)
+        }
+        if pchan.constraints.len() == 0u64 {
+            graph.add(po_parent(b), po_ready(b), false)
+        } else {
+            let .Some(links) = saved.links.get_view(ch_i) else {
+                fail po_err(po_CYCLIC)
+            }
+            let slot = 0u64
+            while slot < pchan.constraints.len() {
+                let .Some(c) = pchan.constraints.get_view(slot) else {
+                    fail po_err(po_CYCLIC)
+                }
+                if !(c.kind == po_IK ||
+                    c.kind == po_FOLLOW_PATH ||
+                    c.kind == po_CLAMP_TO ||
+                    (c.kind >= po_FOLLOW_TRACK && c.kind <= po_TRANSFORM_CACHE)) {
+                    let .Some(link) = links.get_view(slot) else {
+                        fail po_err(po_CYCLIC)
+                    }
+                    match link.bone {
+                        .Some(name) => {
+                            let .Some(target_bone) = names.lookup(name) else {
+                                fail po_err(po_CYCLIC)
+                            }
+                            graph.add(po_done(target_bone), po_constraints(b), false)
+                        }
+                        .None => {}
+                    }
+                }
+                slot += 1u64
+            }
+            graph.add(po_parent(b), po_constraints(b), false)
+            graph.add(po_local(b), po_constraints(b), false)
+            graph.add(po_constraints(b), po_ready(b), false)
+        }
+        graph.add(po_ready(b), po_done(b), false)
+        graph.add(po_done(b), po_DONE, false)
+        graph.add(po_done(b), po_CLEANUP, false)
+        graph.add(po_ready(b), po_CLEANUP, false)
+        ch_i += 1u64
+    }
+    graph.break_cycles(po_INIT)
+
+    // The scheduler runs an operation once every kept relation into it is
+    // done. Kahn's order over those relations is one such run.
+    let count = graph.out.len()
+    let pending = Vec.filled<u64>(count, 0u64)
+    let r_i = 0u64
+    while r_i < graph.relations.len() {
+        if !graph.relations[r_i].cyclic {
+            let to = graph.relations[r_i].to
+            pending[to] += 1u64
+        }
+        r_i += 1u64
+    }
+    let queue = Vec.new<u64>()
+    let qi = 0u64
+    while qi < count {
+        if pending[qi] == 0u64 {
+            queue.push(qi)
+        }
+        qi += 1u64
+    }
+    let order = Vec.with_capacity<u64>(count)
+    let head = 0u64
+    while head < queue.len() {
+        let node = queue[head]
+        head += 1u64
+        order.push(node)
+        let ri = 0u64
+        while ri < graph.out[node].len() {
+            let rel_idx = graph.out[node][ri]
+            if !graph.relations[rel_idx].cyclic {
+                let to = graph.relations[rel_idx].to
+                pending[to] -= 1u64
+                if pending[to] == 0u64 {
+                    queue.push(to)
+                }
+            }
+            ri += 1u64
+        }
+    }
+    if order.len() != count {
+        fail po_err(po_CYCLIC)
+    }
+    let has_constraints = Vec.filled<bool>(n, false)
+    let hc = 0u64
+    while hc < pose.channels.len() {
+        if pose.channels[hc].constraints.len() > 0u64 {
+            has_constraints[bone_of[hc]] = true
+        }
+        hc += 1u64
+    }
+    let channel_of = Map.new<u64, u64>()
+    let mi = 0u64
+    while mi < bone_of.len() {
+        channel_of.insert(bone_of[mi], mi)
+        mi += 1u64
+    }
+    // A dropped relation leaves a read without an order. Accept it when the
+    // kept relations still put the writer of the value on one side.
+    let racy = Vec.new<(u64, u64)>()
+    let from = 0u64
+    while from < graph.out.len() {
+        let ri = 0u64
+        while ri < graph.out[from].len() {
+            let rel_idx = graph.out[from][ri]
+            let rel = graph.relations[rel_idx]
+            if rel.cyclic {
+                if !(from >= 4u64 && rel.to >= 4u64) {
+                    fail po_err(po_CYCLIC)
+                }
+                // The bone whose evaluation loses its order, and the one it reads.
+                let read = (from - 4u64) / 5u64
+                let bone = (rel.to - 4u64) / 5u64
+                if !(from >= po_ready(read) &&
+                    (rel.to == po_parent(bone) || rel.to == po_constraints(bone))) {
+                    fail po_err(po_CYCLIC)
+                }
+                let reader = rel.to
+                if armature.bones[bone].parent is .Some(parent_bone) {
+                    if parent_bone == read {
+                        if !(rel.to != po_parent(bone) &&
+                            po_ordered(graph, has_constraints, reader, read)) {
+                            fail po_err(po_CYCLIC)
+                        }
+                    }
+                }
+                let .Some(channel) = channel_of.lookup(bone) else {
+                    fail po_err(po_CYCLIC)
+                }
+                let .Some(links) = saved.links.get_view(channel) else {
+                    fail po_err(po_CYCLIC)
+                }
+                let slot = 0u64
+                while slot < links.len() {
+                    let is_ik = false
+                    if pose.channels[channel].constraints.get_view(slot) is .Some(c) {
+                        if c.kind == po_IK {
+                            is_ik = true
+                        }
+                    }
+                    if !is_ik {
+                        if links.get_view(slot) is .Some(link) {
+                            if link.bone is .Some(name) {
+                                if names.lookup(name) is .Some(target) {
+                                    if target == read &&
+                                        !po_ordered(graph, has_constraints, reader, read) {
+                                        racy.push((bone, slot))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    slot += 1u64
+                }
+            }
+            ri += 1u64
+        }
+        from += 1u64
+    }
+
+    let steps = Vec.new<u64>()
+    let oi2 = 0u64
+    while oi2 < order.len() {
+        let node = order[oi2]
+        if node >= 4u64 {
+            let bone = (node - 4u64) / 5u64
+            let stage = (node - 4u64) % 5u64
+            let evaluates = if has_constraints[bone] {
+                stage == 2u64
+            } else {
+                stage == 1u64
+            }
+            if evaluates {
+                steps.push(bone)
+            }
+        }
+        oi2 += 1u64
+    }
+    let settled = Vec.filled<bool>(n, false)
+    let members = graph.cycle_members()
+    let cmi = 0u64
+    while cmi < members.len() {
+        let node = members[cmi]
+        if node >= 4u64 {
+            settled[(node - 4u64) / 5u64] = true
+        }
+        cmi += 1u64
+    }
+    let result = Order {}
+    result.steps = steps
+    result.racy = racy
+    result.settled = settled
+    return result
+}

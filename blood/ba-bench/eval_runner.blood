@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Hermetic per-trial process runner for ba-bench eval.
+//
+// - Isolates each trial in a workspace with zero .git / parent-repo leakage,
+//   a separate runtime directory, and an isolated TMPDIR.
+// - Scrubs the environment to an explicit allowlist that preserves provider
+//   auth while stripping nested-session, engine-session, and git/cargo leakage.
+// - Uses POSIX setsid process-group isolation and killpg teardown.
+
+pub struct AgentRunOutcome {
+    pub exit_code: Option<i32>
+    pub timed_out: bool
+    pub transcript: str
+    pub telemetry: Option<AgentTelemetry>
+    pub opencode_jsonl_path: Option<str>
+    // Process group ID spawned for the agent (when still needing post-leak-check reap).
+    pub pgid: Option<u32>
+    // Spawned child handle kept alive until kill_process_group(pgid) runs.
+    pub child: Option<ChildProc>
+}
+
+priv fn rn_env_allowlist() -> Vec<str> {
+    let keys = Vec.new<str>()
+    keys.push("HOME")
+    keys.push("USER")
+    keys.push("LOGNAME")
+    keys.push("SHELL")
+    keys.push("TERM")
+    keys.push("LANG")
+    keys.push("LC_ALL")
+    keys.push("LC_CTYPE")
+    keys.push("XDG_DATA_HOME")
+    keys.push("XDG_CONFIG_HOME")
+    keys.push("XDG_STATE_HOME")
+    keys.push("XDG_CACHE_HOME")
+    keys.push("SSL_CERT_FILE")
+    keys.push("SSL_CERT_DIR")
+    keys.push("HTTP_PROXY")
+    keys.push("HTTPS_PROXY")
+    keys.push("NO_PROXY")
+    keys.push("http_proxy")
+    keys.push("https_proxy")
+    keys.push("no_proxy")
+    keys.push("DBUS_SESSION_BUS_ADDRESS")
+    keys.push("BLOOD")
+    keys.push("BA_BLOOD_BIN")
+    keys.push("BA_CYCLES_WORKER")
+    keys.push("OPENCODE_API_KEY")
+    keys.push("OPENCODE_CONFIG")
+    keys.push("OPENCODE_CONFIG_DIR")
+    keys.push("CUDA_VISIBLE_DEVICES")
+    keys.push("NVIDIA_VISIBLE_DEVICES")
+    keys.push("SystemRoot")
+    keys.push("WINDIR")
+    keys.push("PATHEXT")
+    keys.push("COMSPEC")
+    keys.push("USERPROFILE")
+    keys.push("APPDATA")
+    keys.push("LOCALAPPDATA")
+    keys
+}
+
+priv fn rn_passthrough_env_keys() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    if env_var_non_empty("BA_EVAL_ENV_PASSTHROUGH") is .Some(raw) {
+        for part in std.text.split(raw, ",") {
+            let key = std.text.trim(part)
+            if key.len() == 0u64 {
+                continue
+            }
+            if key.starts_with("BAKU_") || key.starts_with("BA_") || key.starts_with("GIT_")
+                || key.starts_with("CARGO_") {
+                continue
+            }
+            let bad = false
+            let i: u64 = 0u64
+            while i < key.len() {
+                let b = key.byte(i)
+                if b == 61u8 || b == 0u8 {
+                    bad = true
+                }
+                i = i + 1u64
+            }
+            if bad {
+                continue
+            }
+            out.push(key.clone())
+        }
+    }
+    out
+}
+
+priv fn rn_abs_exe_path(p: str) -> str needs { std.sys.Fs, BenchOs } {
+    if path_is_abs(p) {
+        return p.clone()
+    }
+    let canon = try {
+        path_canonical(p)?
+    } catch {
+        BenchError { .. } => path_join(fs_cwd(), p)
+    }
+    canon
+}
+
+priv fn rn_env_has(c: CmdSpec, k: str) -> bool {
+    for kv in c.env_set {
+        if kv.0 == k {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rn_env_set(mut c: CmdSpec, k: str, v: str) {
+    let i: u64 = 0u64
+    while i < c.env_set.len() {
+        if c.env_set[i].0 == k {
+            c.env_set[i].1 = v.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    c.env_set.push((k.clone(), v.clone()))
+}
+
+priv fn rn_env_remove(mut c: CmdSpec, k: str) {
+    let kept = Vec.with_capacity<(str, str)>(c.env_set.len())
+    for kv in c.env_set {
+        if kv.0 != k {
+            kept.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    c.env_set = kept
+    c.env_unset.push(k.clone())
+}
+
+priv fn rn_str_vec_has(xs: [str], s: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// Return the first .git entry found at dir or any of its ancestors.
+pub fn find_git_ancestor(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let canon = try {
+        path_canonical(dir)?
+    } catch {
+        BenchError { .. } => dir.clone()
+    }
+    let cur: Option<str> = .Some(canon)
+    while cur.is_some() {
+        if cur is .Some(p) {
+            let dot_git = path_join(p, ".git")
+            if fs_exists(dot_git) || fs_is_symlink(dot_git) {
+                return .Some(dot_git)
+            }
+            cur = path_parent(p)
+        }
+    }
+    .None
+}
+
+// Verify that work_dir has no .git inside it or in any ancestor directory.
+pub fn verify_no_git_leakage(work_dir: str) -> () needs { std.sys.Fs } fails { BenchError } {
+    if find_git_ancestor(work_dir) is .Some(git) {
+        fail berr("workspace ${work_dir} is inside a git repository (${git}); parent-repo leakage is forbidden")
+    }
+}
+
+// Recursively copy src directory contents into dst.
+pub fn copy_dir_recursive(src: str, dst: str) -> () needs { std.sys.Fs } fails { BenchError } {
+    try {
+        fs_mkdir_all(dst)?
+    } catch {
+        BenchError { message, .. } => fail berr("mkdir ${dst}: ${message}")
+    }
+    let entries = try {
+        fs_list(src)?
+    } catch {
+        BenchError { message, .. } => fail berr("readdir ${src}: ${message}")
+    }
+    for entry in entries {
+        let p = path_join(src, entry.name)
+        let target = path_join(dst, entry.name)
+        if fs_is_symlink(p) {
+            continue
+        }
+        if fs_is_dir(p) {
+            copy_dir_recursive(p, target)?
+        } else if fs_is_file(p) {
+            let _ = try {
+                fs_copy(p, target)?
+                true
+            } catch {
+                BenchError { .. } => false
+            }
+        }
+    }
+}
+
+priv fn rn_read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(fs_read_text(p)?)
+    } catch {
+        BenchError { .. } => .None,
+    }
+}
+
+// Build the sanitized PATH with ba_bin's directory (and optional extra bin
+// directory) prepended.
+priv fn rn_build_path(ba_bin: str, extra_bin: Option<str>) -> str needs { std.sys.Env } {
+    let dirs = Vec.new<str>()
+    if path_parent(ba_bin) is .Some(d) {
+        if d.len() > 0u64 {
+            dirs.push(d)
+        }
+    }
+    if extra_bin is .Some(eb) {
+        if path_parent(eb) is .Some(d) {
+            if d.len() > 0u64 && !rn_str_vec_has(dirs.view_of(), d) {
+                dirs.push(d)
+            }
+        }
+    }
+    if env_var("PATH") is .Some(existing) {
+        for d in path_split_list(existing) {
+            if !rn_str_vec_has(dirs.view_of(), d) {
+                dirs.push(d.clone())
+            }
+        }
+    }
+    let sep: str = if std.os.windows() { ";" } else { ":" }
+    let out = ""
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(dirs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+// Apply the hermetic environment to cmd.
+pub fn apply_isolated_env(mut cmd: CmdSpec, ctx: TaskContext, task_id: str, model_id: str, trial: u64, prompt_file: str, extra_bin: Option<str>) needs { std.sys.Env } {
+    cmd.env_clear = true
+    cmd.env_set = Vec.new<(str, str)>()
+    cmd.env_unset = Vec.new<str>()
+    for key in rn_env_allowlist() {
+        if env_var_non_empty(key) is .Some(val) {
+            cmd.env_set.push((key.clone(), val))
+        }
+    }
+    for key in rn_passthrough_env_keys() {
+        if rn_env_has(cmd, key) {
+            continue
+        }
+        if env_var_non_empty(key) is .Some(val) {
+            cmd.env_set.push((key.clone(), val))
+        }
+    }
+    rn_env_set(mut cmd, "PATH", rn_build_path(ctx.ba_bin, extra_bin))
+    rn_env_set(mut cmd, "BAKU_RUNTIME_DIR", ctx.runtime_dir)
+    rn_env_set(mut cmd, "BAKU_STATE_DIR", path_join(ctx.tmp_dir, "baku-state"))
+    rn_env_set(mut cmd, "XDG_CONFIG_HOME", path_join(ctx.tmp_dir, "xdg-config"))
+    rn_env_set(mut cmd, "BAKU_BIN", ctx.ba_bin)
+    rn_env_set(mut cmd, "BAKU_DAEMON_BIN", ctx.daemon_bin)
+    rn_env_set(mut cmd, "BA_OFFLINE", "1")
+    if task_id == "farm-url-ext-single-upload" {
+        rn_env_set(mut cmd, "BAKU_EXT_ALLOW_LOOPBACK", "1")
+    }
+    if ctx.device == "CPU" {
+        rn_env_set(mut cmd, "BAKU_GPU", "0")
+    }
+    rn_env_set(mut cmd, "TMPDIR", ctx.tmp_dir)
+    rn_env_set(mut cmd, "TMP", ctx.tmp_dir)
+    rn_env_set(mut cmd, "TEMP", ctx.tmp_dir)
+    rn_env_set(mut cmd, "BA_EVAL_TASK", task_id)
+    rn_env_set(mut cmd, "BA_EVAL_MODEL", model_id)
+    rn_env_set(mut cmd, "BA_EVAL_TRIAL", "${trial}")
+    rn_env_set(mut cmd, "BA_EVAL_PROMPT_FILE", prompt_file)
+    rn_env_set(mut cmd, "BA_EVAL_WORK_DIR", ctx.work_dir)
+    rn_env_set(mut cmd, "BA_EVAL_DEVICE", ctx.device)
+}
+
+// Terminate an entire POSIX process group (SIGTERM, brief grace, SIGKILL).
+pub fn kill_process_group(pgid: u32) needs { BenchOs } {
+    if pgid == 0u32 {
+        return
+    }
+    os_signal_pgrp(pgid, SIG_TERM)
+    sleep_ms(200u64)
+    os_signal_pgrp(pgid, SIG_KILL)
+}
+
+priv fn rn_wait_with_timeout(mut child: ChildProc, pgid: u32, timeout_ms: u64) -> (Option<i32>, bool) needs { BenchOs } {
+    let deadline = now_mono_ns() + timeout_ms * 1000000u64
+    let done = false
+    let exit_code: Option<i32> = .None
+    let timed_out = false
+    while !done {
+        try {
+            let got = child.try_wait()?
+            if got is .Some(code) {
+                exit_code = .Some(code)
+                done = true
+            } else if now_mono_ns() >= deadline {
+                kill_process_group(pgid)
+                let ch = child
+                ch.kill()
+                let _ = try {
+                    ch.wait()?
+                    true
+                } catch {
+                    BenchError { .. } => false
+                }
+                timed_out = true
+                done = true
+            } else {
+                sleep_ms(100u64)
+            }
+        } catch {
+            BenchError { .. } => {
+                kill_process_group(pgid)
+                let ch = child
+                ch.kill()
+                let _ = try {
+                    ch.wait()?
+                    true
+                } catch {
+                    BenchError { .. } => false
+                }
+                timed_out = false
+                done = true
+            }
+        }
+    }
+    (exit_code, timed_out)
+}
+
+// Minimal isolated configuration written into each trial's isolated
+// XDG_CONFIG_HOME/opencode/opencode.json so blind agents cannot read,
+// search, or edit paths outside their trial work directory.
+pub const ISOLATED_OPENCODE_CONFIG: str = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    { "action": "external_directory", "resource": "*", "effect": "deny" }
+  ]
+}
+"#
+
+// Write the hermetic opencode/opencode.json inside xdg_config_home.
+pub fn write_isolated_opencode_config(xdg_config_home: str) -> str needs { std.sys.Fs } fails { BenchError } {
+    let dir = path_join(xdg_config_home, "opencode")
+    try {
+        fs_mkdir_all(dir)?
+    } catch {
+        BenchError { message, .. } => fail berr("mkdir ${dir}: ${message}")
+    }
+    let path = path_join(dir, "opencode.json")
+    try {
+        fs_write_text(path, ISOLATED_OPENCODE_CONFIG)?
+    } catch {
+        BenchError { message, .. } => fail berr("write ${path}: ${message}")
+    }
+    path
+}
+
+// Run a headless opencode trial.
+pub fn run_opencode(opencode_bin: str, model: ModelSpec, task_id: str, trial: u64, ctx: TaskContext, prompt_file: str, prompt_text: str, timeout_ms: u64) -> AgentRunOutcome needs { BenchOs, std.sys.Env, std.sys.Fs } {
+    let jsonl_path = path_join(ctx.task_dir, "opencode.jsonl")
+    let stderr_path = path_join(ctx.task_dir, "agent_stderr.log")
+    let created_jsonl = try {
+        fs_write_text(jsonl_path, "")?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+    let created_err = try {
+        fs_write_text(stderr_path, "")?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+    if !created_jsonl || !created_err {
+        return AgentRunOutcome {
+            exit_code: .None,
+            timed_out: false,
+            transcript: "failed to create opencode.jsonl / agent_stderr.log\n",
+            telemetry: .None,
+            opencode_jsonl_path: .None,
+            pgid: .None,
+            child: .None,
+        }
+    }
+    let model_label = model.display_label()
+    let spec = CmdSpec.new(opencode_bin)
+    spec.args.push("run")
+    spec.args.push("--format")
+    spec.args.push("json")
+    spec.args.push("--archived")
+    spec.args.push("--standalone")
+    spec.args.push("--auto")
+    spec.args.push("--model")
+    spec.args.push(model.id.clone())
+    spec.args.push("--title")
+    spec.args.push("ba-eval:${task_id}:${model_label}:t${trial}")
+    if model.agent is .Some(agent) {
+        if agent.trim().len() > 0u64 {
+            spec.args.push("--agent")
+            spec.args.push(agent.clone())
+        }
+    }
+    for extra in model.extra_args {
+        spec.args.push(extra.clone())
+    }
+    spec.args.push(prompt_text.clone())
+    spec.cwd = ctx.work_dir.clone()
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_FILE_TRUNC
+    spec.stdout_path = jsonl_path.clone()
+    spec.stderr_mode = IO_FILE_TRUNC
+    spec.stderr_path = stderr_path.clone()
+    let xdg_config_home = path_join(ctx.tmp_dir, "xdg-config")
+    let cfg_ok = try {
+        let _ = write_isolated_opencode_config(xdg_config_home)?
+        true
+    } catch {
+        BenchError { message, .. } => {
+            return AgentRunOutcome {
+                exit_code: .None,
+                timed_out: false,
+                transcript: "failed to write isolated opencode config: ${message}\n",
+                telemetry: .None,
+                opencode_jsonl_path: .None,
+                pgid: .None,
+                child: .None,
+            }
+        }
+    }
+    let _ = cfg_ok
+    apply_isolated_env(mut spec, ctx, task_id, model.id, trial, prompt_file, .Some(opencode_bin.clone()))
+    rn_env_set(mut spec, "XDG_CONFIG_HOME", xdg_config_home)
+    rn_env_remove(mut spec, "OPENCODE_CONFIG")
+    rn_env_remove(mut spec, "OPENCODE_CONFIG_DIR")
+    spec.new_pgrp = 2i32
+    let spawn_res: Result<ChildProc, str> = try {
+        .Ok(os_spawn(spec)?)
+    } catch {
+        BenchError { message, .. } => .Err(message)
+    }
+    let child = match spawn_res {
+        .Ok(c) => c,
+        .Err(message) => return AgentRunOutcome {
+            exit_code: .None,
+            timed_out: false,
+            transcript: "spawn ${opencode_bin} failed: ${message}\n",
+            telemetry: .None,
+            opencode_jsonl_path: .None,
+            pgid: .None,
+            child: .None,
+        },
+    }
+    let pgid = child.pid
+    let waited = rn_wait_with_timeout(mut child, pgid, timeout_ms)
+    let exit_code = waited.0
+    let timed_out = waited.1
+    let raw_jsonl = match rn_read_text_opt(jsonl_path) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let raw_stderr = match rn_read_text_opt(stderr_path) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let tel = parse_opencode_jsonl(raw_jsonl)
+    let transcript = format_opencode_transcript(tel, raw_stderr)
+    if timed_out {
+        transcript.push("\n[timeout after ${timeout_ms / 1000u64}s]\n")
+    }
+    AgentRunOutcome {
+        exit_code: exit_code,
+        timed_out: timed_out,
+        transcript: transcript,
+        telemetry: .Some(tel),
+        opencode_jsonl_path: .Some(jsonl_path),
+        pgid: if timed_out { .None } else { .Some(pgid) },
+        child: .Some(child),
+    }
+}
+
+// Run a custom --agent-cmd shell template inside the hermetic workspace.
+pub fn run_agent_cmd(template: str, model_id: str, task_id: str, trial: u64, ctx: TaskContext, prompt_file: str, prompt_text: str, timeout_ms: u64) -> AgentRunOutcome needs { BenchOs, std.sys.Env, std.sys.Fs } {
+    let expanded = template
+        .replace("{prompt_file}", prompt_file)
+        .replace("{work_dir}", ctx.work_dir)
+        .replace("{task}", task_id)
+        .replace("{model}", model_id)
+        .replace("{trial}", "${trial}")
+    let out_file_path = path_join(ctx.task_dir, "agent_stdio.tmp")
+    let created = try {
+        fs_write_text(out_file_path, "")?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+    if !created {
+        return AgentRunOutcome {
+            exit_code: .None,
+            timed_out: false,
+            transcript: "failed to create agent_stdio.tmp\n",
+            telemetry: .None,
+            opencode_jsonl_path: .None,
+            pgid: .None,
+            child: .None,
+        }
+    }
+    let spec: CmdSpec = if std.os.windows() {
+        CmdSpec.new("cmd").arg("/C").arg(expanded)
+    } else {
+        CmdSpec.new("sh").arg("-c").arg(expanded)
+    }
+    spec.cwd = ctx.work_dir.clone()
+    spec.stdin_mode = IO_PIPE
+    spec.stdout_mode = IO_FILE_TRUNC
+    spec.stdout_path = out_file_path.clone()
+    spec.stderr_mode = IO_SAME_OUT
+    apply_isolated_env(mut spec, ctx, task_id, model_id, trial, prompt_file, .None)
+    spec.new_pgrp = 2i32
+    let spawn_res: Result<ChildProc, str> = try {
+        .Ok(os_spawn(spec)?)
+    } catch {
+        BenchError { message, .. } => .Err(message)
+    }
+    let child = match spawn_res {
+        .Ok(c) => c,
+        .Err(message) => return AgentRunOutcome {
+            exit_code: .None,
+            timed_out: false,
+            transcript: "spawn agent command failed: ${message}\n",
+            telemetry: .None,
+            opencode_jsonl_path: .None,
+            pgid: .None,
+            child: .None,
+        },
+    }
+    let prompt_bytes = std.bytes.of_str(prompt_text)
+    let _ = try {
+        child.write_stdin(prompt_bytes.view_of())?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+    child.close_stdin()
+    let pgid = child.pid
+    let waited = rn_wait_with_timeout(mut child, pgid, timeout_ms)
+    let exit_code = waited.0
+    let timed_out = waited.1
+    let transcript = match rn_read_text_opt(out_file_path) {
+        .Some(s) => s,
+        .None => "",
+    }
+    fs_remove_file(out_file_path)
+    if timed_out {
+        transcript.push("\n[timeout after ${timeout_ms / 1000u64}s]\n")
+    }
+    AgentRunOutcome {
+        exit_code: exit_code,
+        timed_out: timed_out,
+        transcript: transcript,
+        telemetry: .None,
+        opencode_jsonl_path: .None,
+        pgid: if timed_out { .None } else { .Some(pgid) },
+        child: .Some(child),
+    }
+}
+
+// Resolve the opencode binary from --opencode, OPENCODE_BIN, PATH, or
+// ~/.opencode/bin/opencode.
+pub fn resolve_opencode_bin(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, BenchOs } fails { BenchError } {
+    let opencode_name = "opencode${exe_suffix()}"
+    if explicit is .Some(p) {
+        if fs_is_file(p) {
+            return rn_abs_exe_path(p)
+        }
+        fail berr("--opencode binary not found: ${p}")
+    }
+    if env_var("OPENCODE_BIN") is .Some(env_p) {
+        if env_p.len() > 0u64 && fs_is_file(env_p) {
+            return rn_abs_exe_path(env_p)
+        }
+    }
+    if env_var("PATH") is .Some(path_var) {
+        for dir in path_split_list(path_var) {
+            let cand = path_join(dir, opencode_name)
+            if fs_is_file(cand) {
+                return rn_abs_exe_path(cand)
+            }
+        }
+    }
+    if env_var("HOME") is .Some(home) {
+        let cand = path_join3(home, ".opencode", "bin", opencode_name)
+        if fs_is_file(cand) {
+            return rn_abs_exe_path(cand)
+        }
+    }
+    fail berr("could not find `${opencode_name}` on PATH or ~/.opencode/bin/${opencode_name} (pass --opencode PATH)")
+}
+
+// Sanitize a model ID or label into a safe filesystem directory slug.
+pub fn slugify(s: str) -> str {
+    let out = Vec.new<u8>()
+    let prev_dash = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if is_alnum || b == 46u8 || b == 95u8 {
+            let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lower)
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0u64 {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        i = i + 1u64
+    }
+    let raw = std.Vec.into_str_lossy(out)
+    let trimmed = std.text.trim_matches(raw, "-")
+    if trimmed.len() == 0u64 {
+        "model"
+    } else {
+        trimmed
+    }
+}

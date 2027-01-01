@@ -1,0 +1,304 @@
+namespace ba_links
+
+// Symmetric positive-definite banded f64 Cholesky (A = L L^T).
+// Lower-triangular band storage (column-major): for 0 <= j <= i <= min(n - 1, j + bw),
+// entry A[i, j] lives at data[j * stride + (i - j)] where stride = bw + 1.
+
+pub struct BandMatrix {
+    priv n: u64
+    priv bw: u64
+    priv stride: u64
+    priv data: Vec<f64>
+}
+
+pub fn BandMatrix.new() -> BandMatrix {
+    BandMatrix {
+        n: 0u64,
+        bw: 0u64,
+        stride: 0u64,
+        data: Vec.new<f64>(),
+    }
+}
+
+pub fn BandMatrix.reset(mut m: BandMatrix, n: u64, bw: u64) -> bool {
+    let reduced = n.saturating_sub(1u64)
+    let new_bw = if bw < reduced { bw } else { reduced }
+    let stride = new_bw + 1u64
+    let len_res = try n.checked_mul(stride)
+    let len = match len_res {
+        .Ok(v) => v,
+        .Err(_) => { return false },
+    }
+    let bytes_res = try len.checked_mul(8u64)
+    let bytes = match bytes_res {
+        .Ok(v) => v,
+        .Err(_) => { return false },
+    }
+    if bytes > std.i64.MAX.to_u64() {
+        return false
+    }
+    m.n = n
+    m.bw = new_bw
+    m.stride = stride
+    if m.data.len() == len {
+        let i = 0u64
+        while i < len {
+            m.data[i] = 0.0f64
+            i += 1u64
+        }
+    } else {
+        m.data.clear()
+        if m.data.cap() < len {
+            m.data.reserve(len - m.data.len())
+        }
+        let i = 0u64
+        while i < len {
+            m.data.push(0.0f64)
+            i += 1u64
+        }
+    }
+    true
+}
+
+pub fn BandMatrix.add(mut m: BandMatrix, i: u64, j: u64, val: f64) {
+    if i >= j && j < m.n && i < m.n {
+        let d = i - j
+        if d <= m.bw {
+            m.data[j * m.stride + d] += val
+        }
+    }
+}
+
+// Add a 3x3 block at (row, col) (only entries in the lower triangle are stored).
+// mat is column-major (math.DMat3).
+pub fn BandMatrix.add_block3(mut m: BandMatrix, row: u64, col: u64, mat: math.DMat3) {
+    if m.n == 0u64 {
+        return
+    }
+    if row == col {
+        if col >= m.n || m.n - col < 3u64 {
+            return
+        }
+        for c in 0u64..3u64 {
+            let d = 0u64
+            while d < 3u64 - c {
+                if d <= m.bw {
+                    let base = (col + c) * m.stride
+                    m.data[base + d] += lt_dmat3_at(mat, c + d, c)
+                }
+                d += 1u64
+            }
+        }
+        return
+    }
+    if row > col {
+        if row >= m.n || col >= m.n || m.n - row < 3u64 || m.n - col < 3u64 {
+            return
+        }
+        if m.bw < 2u64 {
+            return
+        }
+        let diff = row - col
+        if diff < 2u64 || diff > m.bw - 2u64 {
+            return
+        }
+        for c in 0u64..3u64 {
+            let base = (col + c) * m.stride + diff - c
+            for r in 0u64..3u64 {
+                m.data[base + r] += lt_dmat3_at(mat, r, c)
+            }
+        }
+    }
+}
+
+// Add a symmetric 3x3 diagonal block at idx.
+pub fn BandMatrix.add_diag3(mut m: BandMatrix, idx: u64, mat: math.DMat3) {
+    BandMatrix.add_block3(mut m, idx, idx, mat)
+}
+
+// Add a symmetric pair: mat at (a, b) and mat^T at (b, a) (with a != b).
+pub fn BandMatrix.add_sym_block3(mut m: BandMatrix, a: u64, b: u64, mat: math.DMat3) {
+    if a > b {
+        BandMatrix.add_block3(mut m, a, b, mat)
+    } else if b > a {
+        BandMatrix.add_block3(mut m, b, a, math.DMat3.transpose(mat))
+    } else {
+        BandMatrix.add_block3(mut m, a, a, lt_dmat3_add(mat, math.DMat3.transpose(mat)))
+    }
+}
+
+// Factor A = L L^T in place and solve A x = b (overwriting rhs with x).
+// Returns false if a pivot is non-positive so the caller can re-assemble with
+// a diagonal shift.
+pub fn BandMatrix.factor_and_solve(mut m: BandMatrix, mut rhs: [f64]) -> bool {
+    let n = m.n
+    if n == 0u64 {
+        return true
+    }
+    if rhs.len() != n {
+        return false
+    }
+    let bw = m.bw
+    if bw == 5u64 {
+        return bnd_factor_solve_fixed(mut m, mut rhs, 5u64)
+    }
+    if bw == 8u64 {
+        return bnd_factor_solve_fixed(mut m, mut rhs, 8u64)
+    }
+    if bw == 11u64 {
+        return bnd_factor_solve_fixed(mut m, mut rhs, 11u64)
+    }
+    if bw == 14u64 {
+        return bnd_factor_solve_fixed(mut m, mut rhs, 14u64)
+    }
+
+    if !bnd_factor_in_place(mut m) {
+        return false
+    }
+    let stride = m.stride
+    // Forward substitution: L y = b
+    for j in 0u64..n {
+        let base = j * stride
+        let yj = rhs[j] * m.data[base]
+        rhs[j] = yj
+        let rem = n - 1u64 - j
+        let end = if rem < bw { rem } else { bw }
+        for d in 1u64..end + 1u64 {
+            rhs[j + d] -= m.data[base + d] * yj
+        }
+    }
+    // Back substitution: L^T x = y
+    let jj = n
+    while jj > 0u64 {
+        jj -= 1u64
+        let base = jj * stride
+        let sum = rhs[jj]
+        let rem = n - 1u64 - jj
+        let end = if rem < bw { rem } else { bw }
+        for d in 1u64..end + 1u64 {
+            sum -= m.data[base + d] * rhs[jj + d]
+        }
+        rhs[jj] = sum * m.data[base]
+    }
+    true
+}
+
+pub fn BandMatrix.add_diag_shift(mut m: BandMatrix, shift: f64) {
+    let stride = m.stride
+    for j in 0u64..m.n {
+        m.data[j * stride] += shift
+    }
+}
+
+pub fn BandMatrix.max_diag(m: BandMatrix) -> f64 {
+    let stride = m.stride
+    let best = 0.0f64
+    for j in 0u64..m.n {
+        let d = m.data[j * stride]
+        if d > best {
+            best = d
+        }
+    }
+    best
+}
+
+priv fn bnd_factor_solve_fixed(mut m: BandMatrix, mut rhs: [f64], bw: u64) -> bool {
+    let n = m.n
+    let stride = m.stride
+    for j in 0u64..n {
+        let j_base = j * stride
+        let diag = m.data[j_base]
+        if !std.f64.is_finite(diag) || diag <= 1e-30 {
+            return false
+        }
+        let inv = 1.0 / std.f64.sqrt(diag)
+        m.data[j_base] = inv
+        let rem = n - 1u64 - j
+        let mcol = if rem < bw { rem } else { bw }
+        let k = 1u64
+        while k <= mcol {
+            m.data[j_base + k] = m.data[j_base + k] * inv
+            k += 1u64
+        }
+        k = 1u64
+        while k <= mcol {
+            let l_kj = m.data[j_base + k]
+            let len = mcol - k + 1u64
+            let k_col = (j + k) * stride
+            let r = 0u64
+            while r < len {
+                m.data[k_col + r] = m.data[k_col + r] - l_kj * m.data[j_base + k + r]
+                r += 1u64
+            }
+            k += 1u64
+        }
+    }
+    // Forward substitution
+    for j in 0u64..n {
+        let base = j * stride
+        let yj = rhs[j] * m.data[base]
+        rhs[j] = yj
+        let rem = n - 1u64 - j
+        let end = if rem < bw { rem } else { bw }
+        let d = 1u64
+        while d <= end {
+            rhs[j + d] = rhs[j + d] - m.data[base + d] * yj
+            d += 1u64
+        }
+    }
+    // Back substitution
+    let jj = n
+    while jj > 0u64 {
+        jj -= 1u64
+        let base = jj * stride
+        let sum = rhs[jj]
+        let rem = n - 1u64 - jj
+        let end = if rem < bw { rem } else { bw }
+        let d = 1u64
+        while d <= end {
+            sum = sum - m.data[base + d] * rhs[jj + d]
+            d += 1u64
+        }
+        rhs[jj] = sum * m.data[base]
+    }
+    true
+}
+
+// Right-looking (outer-product) banded Cholesky in column-major lower storage.
+// Stores 1 / L_jj on the diagonal to replace divisions with multiplies during solve.
+priv fn bnd_factor_in_place(mut m: BandMatrix) -> bool {
+    let n = m.n
+    let bw = m.bw
+    let stride = m.stride
+    for j in 0u64..n {
+        let j_base = j * stride
+        let diag = m.data[j_base]
+        if !std.f64.is_finite(diag) || diag <= 1e-30 {
+            return false
+        }
+        let inv = 1.0 / std.f64.sqrt(diag)
+        m.data[j_base] = inv
+        let rem = n - 1u64 - j
+        let mcol = if rem < bw { rem } else { bw }
+        let k = 1u64
+        while k <= mcol {
+            m.data[j_base + k] = m.data[j_base + k] * inv
+            k += 1u64
+        }
+        k = 1u64
+        while k <= mcol {
+            let l_kj = m.data[j_base + k]
+            if l_kj != 0.0 {
+                let len = mcol - k + 1u64
+                let k_col = (j + k) * stride
+                let r = 0u64
+                while r < len {
+                    m.data[k_col + r] = m.data[k_col + r] - l_kj * m.data[j_base + k + r]
+                    r += 1u64
+                }
+            }
+            k += 1u64
+        }
+    }
+    true
+}

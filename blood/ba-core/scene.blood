@@ -1,0 +1,497 @@
+namespace ba_core.scene
+
+// Lossless BSG1 snapshot rebuilding.
+//
+// rebuild reconstructs a Scene from a valid Snapshot and shares immutable
+// out-of-line resource slabs (names, attributes, motions, raw streams,
+// assets and standalone material graphs) into Scene.resources. Building
+// that scene again reproduces the original root and slab set.
+
+/// Iterate the IDs of a BSG1 directory slab (for example root.geometry or
+/// root.materials). Directory rows are 48 bytes: a 16-byte ID and a hash.
+pub fn ids(s: ba_scene_graph.Snapshot, directory: [u8; 32]) -> Vec<[u8; 16]> {
+    let out = Vec.new<[u8; 16]>()
+    match s.bytes(directory) {
+        .Some(raw) => {
+            let rows = raw.len() / 48u64
+            let i: u64 = 0u64
+            while i < rows {
+                out.push(ba_core.id_from_slice(raw.view_of(), i * 48u64))
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn scene_page_ids(s: ba_scene_graph.Snapshot) -> Vec<[u8; 16]> {
+    let out = Vec.new<[u8; 16]>()
+    let pages_hash = s.root_record().pages
+    let page_bytes = match s.bytes(pages_hash) {
+        .Some(v) => v,
+        .None => Vec.new<u8>(),
+    }
+    let rows = page_bytes.len() / 32u64
+    let i: u64 = 0u64
+    while i < rows {
+        let hash = ba_core.hash_from_slice(page_bytes.view_of(), i * 32u64)
+        let page = if ba_scene_graph.h_is_null(hash) {
+            Vec.new<u8>()
+        } else {
+            match s.bytes(hash) {
+                .Some(v) => v,
+                .None => Vec.new<u8>(),
+            }
+        }
+        let page_rows = page.len() / 48u64
+        let j: u64 = 0u64
+        while j < page_rows {
+            out.push(ba_core.id_from_slice(page.view_of(), j * 48u64))
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Iterate all entities in stable ID order.
+pub fn entities(s: ba_scene_graph.Snapshot) -> Vec<ba_scene_graph.Entity> {
+    let out = Vec.new<ba_scene_graph.Entity>()
+    for id in scene_page_ids(s) {
+        match s.entity(id) {
+            .Some(entity) => out.push(move entity),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn scene_slab_of(s: ba_scene_graph.Snapshot, h: [u8; 32], kind: u16, what: str) -> Result<ba_scene_graph.Slab, ba_core.Error> {
+    if ba_scene_graph.h_is_null(h) {
+        return .Err(ba_core.err("missing ${what} slab"))
+    }
+    let slab = match s.slab(h) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing ${what} slab")),
+    }
+    if slab.entry.kind != kind {
+        return .Err(ba_core.err("${what} slab has kind ${slab.entry.kind}, expected ${kind}"))
+    }
+    .Ok(slab)
+}
+
+priv fn scene_raw_of(s: ba_scene_graph.Snapshot, h: [u8; 32], what: str) -> Result<Vec<u8>, ba_core.Error> {
+    let slab = scene_slab_of(s, h, 13u16, what)?
+    let out = slab.bytes().to_vec()
+    .Ok(out)
+}
+
+pub fn decode_string(bytes: [u8], what: str) -> Result<str, ba_core.Error> {
+    if bytes.len() < 8u64 {
+        return .Err(ba_core.err("truncated ${what}"))
+    }
+    let count = ba_core.load_u32_le(bytes, 0u64)
+    if count != 1u32 {
+        return .Err(ba_core.err("${what} is not a single string"))
+    }
+    let len = ba_core.load_u32_le(bytes, 4u64).to_u64()
+    if len != bytes.len() - 8u64 {
+        return .Err(ba_core.err("${what} length mismatch"))
+    }
+    match ba_core.str_from_utf8(bytes[8u64..]) {
+        .Ok(text) => .Ok(text),
+        .Err(_e) => .Err(ba_core.err("${what} is not UTF-8")),
+    }
+}
+
+priv fn scene_decode_provenance(bytes: [u8]) -> Result<str, ba_core.Error> {
+    if bytes.len() < 4u64 {
+        return .Err(ba_core.err("truncated provenance"))
+    }
+    let len = ba_core.load_u32_le(bytes, 0u64).to_u64()
+    if len != bytes.len() - 4u64 {
+        return .Err(ba_core.err("provenance length mismatch"))
+    }
+    match ba_core.str_from_utf8(bytes[4u64..]) {
+        .Ok(text) => .Ok(text),
+        .Err(_e) => .Err(ba_core.err("provenance is not UTF-8")),
+    }
+}
+
+priv fn scene_decode_attributes(bytes: [u8], what: str) -> Result<Vec<ba_scene_graph.Attribute>, ba_core.Error> {
+    if bytes.len() % 80u64 != 0u64 {
+        return .Err(ba_core.err("${what} table length mismatch"))
+    }
+    let rows = bytes.len() / 80u64
+    let attrs = Vec.with_capacity<ba_scene_graph.Attribute>(rows)
+    let i: u64 = 0u64
+    while i < rows {
+        let off = i * 80u64
+        attrs.push(ba_scene_graph.Attribute {
+            name: ba_core.hash_from_slice(bytes, off),
+            domain: ba_core.load_u16_le(bytes, off + 32u64),
+            format: ba_core.load_u16_le(bytes, off + 34u64),
+            semantic: ba_core.load_u16_le(bytes, off + 36u64),
+            flags: ba_core.load_u16_le(bytes, off + 38u64),
+            count: ba_core.load_u64_le(bytes, off + 40u64),
+            data: ba_core.hash_from_slice(bytes, off + 48u64),
+        })
+        i = i + 1u64
+    }
+    .Ok(attrs)
+}
+
+priv fn scene_decode_motion(bytes: [u8]) -> Result<ba_scene_graph.Motion, ba_core.Error> {
+    if bytes.len() != 80u64 {
+        return .Err(ba_core.err("motion record length mismatch"))
+    }
+    .Ok(ba_scene_graph.Motion {
+        n: ba_core.load_u32_le(bytes, 0u64),
+        mode: ba_core.load_u32_le(bytes, 4u64),
+        open: ba_core.load_f32_le(bytes, 8u64),
+        close: ba_core.load_f32_le(bytes, 12u64),
+        times: ba_core.hash_from_slice(bytes, 16u64),
+        values: ba_core.hash_from_slice(bytes, 48u64),
+    })
+}
+
+priv fn scene_decode_f32_3(row: [u8; 12]) -> [f32; 3] {
+    [ba_core.load_f32_le(row, 0u64), ba_core.load_f32_le(row, 4u64), ba_core.load_f32_le(row, 8u64)]
+}
+
+priv fn scene_decode_f32_2(row: [u8; 8]) -> [f32; 2] {
+    [ba_core.load_f32_le(row, 0u64), ba_core.load_f32_le(row, 4u64)]
+}
+
+priv fn scene_decode_u32_3(row: [u8; 12]) -> [u32; 3] {
+    [ba_core.load_u32_le(row, 0u64), ba_core.load_u32_le(row, 4u64), ba_core.load_u32_le(row, 8u64)]
+}
+
+priv fn scene_decode_mesh(s: ba_scene_graph.Snapshot, mv: ba_scene_graph.MeshView) -> Result<ba_scene_graph.Mesh, ba_core.Error> {
+    // MeshView already validated the lengths, indices and float encoding.
+    let positions = Vec.with_capacity<[f32; 3]>(mv.positions.len())
+    let pi: u64 = 0u64
+    while pi < mv.positions.len() {
+        positions.push(scene_decode_f32_3(mv.positions[pi]))
+        pi = pi + 1u64
+    }
+    let indices = Vec.with_capacity<[u32; 3]>(mv.indices.len())
+    let ii: u64 = 0u64
+    while ii < mv.indices.len() {
+        indices.push(scene_decode_u32_3(mv.indices[ii]))
+        ii = ii + 1u64
+    }
+    let normals = Vec.new<[f32; 3]>()
+    if mv.normals is .Some(rows) {
+        let ni: u64 = 0u64
+        while ni < rows.len() {
+            normals.push(scene_decode_f32_3(rows[ni]))
+            ni = ni + 1u64
+        }
+    }
+    let uv = Vec.new<[f32; 2]>()
+    if mv.uv is .Some(rows) {
+        let ui: u64 = 0u64
+        while ui < rows.len() {
+            uv.push(scene_decode_f32_2(rows[ui]))
+            ui = ui + 1u64
+        }
+    }
+    let tri_material = Vec.with_capacity<u32>(mv.tri_material.len())
+    let ti: u64 = 0u64
+    while ti < mv.tri_material.len() {
+        tri_material.push(ba_core.load_u32_le(mv.tri_material[ti], 0u64))
+        ti = ti + 1u64
+    }
+    let tri_flags = mv.tri_flags.clone()
+    let slots = mv.slots.clone()
+    let attrs = Vec.new<ba_scene_graph.Attribute>()
+    if !ba_scene_graph.h_is_null(mv.record.attrs) {
+        let attr_bytes = match s.bytes(mv.record.attrs) {
+            .Some(b) => b,
+            .None => return .Err(ba_core.err("missing mesh attributes")),
+        }
+        let decoded = scene_decode_attributes(attr_bytes.view_of(), "mesh attributes")?
+        let ai: u64 = 0u64
+        while ai < decoded.len() {
+            attrs.push(decoded[ai].clone())
+            ai = ai + 1u64
+        }
+    }
+    .Ok(ba_scene_graph.Mesh {
+        positions: positions,
+        indices: indices,
+        normals: normals,
+        corner_normals: mv.record.flags != 0u32,
+        uv: uv,
+        tri_material: tri_material,
+        tri_flags: tri_flags,
+        attrs: attrs,
+        slots: slots,
+        author_topology: mv.record.author_topology,
+        deform: mv.record.deform,
+    })
+}
+
+priv fn scene_copy_raw(s: ba_scene_graph.Snapshot, mut r: ba_scene_graph.Resources, h: [u8; 32], what: str) -> Result<(), ba_core.Error> {
+    let _slab = scene_slab_of(s, h, 13u16, what)?
+    match r.share(s, h) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(ba_core.ctx(ba_core.from_bsg(e), "cannot share ${what}")),
+    }
+}
+
+priv fn scene_copy_string(s: ba_scene_graph.Snapshot, mut r: ba_scene_graph.Resources, h: [u8; 32], what: str) -> Result<(), ba_core.Error> {
+    let slab = scene_slab_of(s, h, 14u16, what)?
+    let text = decode_string(slab.bytes(), what)?
+    let got = match r.string(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_bsg(e), "cannot copy ${what}")),
+    }
+    if !ba_scene_graph.h_eq(got, h) {
+        return .Err(ba_core.err("${what} slab hash changed while rebuilding"))
+    }
+    .Ok(())
+}
+
+priv fn scene_copy_attributes(s: ba_scene_graph.Snapshot, mut r: ba_scene_graph.Resources, h: [u8; 32], what: str) -> Result<(), ba_core.Error> {
+    if ba_scene_graph.h_is_null(h) {
+        return .Ok(())
+    }
+    let slab = scene_slab_of(s, h, 5u16, what)?
+    let attrs = scene_decode_attributes(slab.bytes(), what)?
+    let ai: u64 = 0u64
+    while ai < attrs.len() {
+        let name_h: [u8; 32] = attrs[ai].name
+        let data_h: [u8; 32] = attrs[ai].data
+        scene_copy_string(s, mut r, name_h, "attribute name")?
+        scene_copy_raw(s, mut r, data_h, "attribute data")?
+        ai = ai + 1u64
+    }
+    let got = match r.attributes(mut attrs) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_bsg(e), "cannot copy ${what}")),
+    }
+    if !ba_scene_graph.h_eq(got, h) {
+        return .Err(ba_core.err("${what} slab hash changed while rebuilding"))
+    }
+    .Ok(())
+}
+
+priv fn scene_copy_motion(s: ba_scene_graph.Snapshot, mut r: ba_scene_graph.Resources, h: [u8; 32], what: str) -> Result<(), ba_core.Error> {
+    if ba_scene_graph.h_is_null(h) {
+        return .Ok(())
+    }
+    let slab = scene_slab_of(s, h, 12u16, what)?
+    let motion = scene_decode_motion(slab.bytes())?
+    scene_copy_raw(s, mut r, motion.times, "motion times")?
+    scene_copy_raw(s, mut r, motion.values, "motion values")?
+    if motion.mode == 2u32 {
+        let values = scene_raw_of(s, motion.values, "motion values")?
+        if values.len() % 32u64 != 0u64 {
+            return .Err(ba_core.err("motion position stream list length mismatch"))
+        }
+        let n = values.len() / 32u64
+        let i: u64 = 0u64
+        while i < n {
+            let stream_hash = ba_core.hash_from_slice(values.view_of(), i * 32u64)
+            scene_copy_raw(s, mut r, stream_hash, "motion position stream")?
+            i = i + 1u64
+        }
+    }
+    let got = match r.motion(motion) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_bsg(e), "cannot copy ${what}")),
+    }
+    if !ba_scene_graph.h_eq(got, h) {
+        return .Err(ba_core.err("${what} slab hash changed while rebuilding"))
+    }
+    .Ok(())
+}
+
+pub fn copy_graph_resources(s: ba_scene_graph.Snapshot, mut r: ba_scene_graph.Resources, graph: ba_scene_graph.MaterialGraph) -> Result<(), ba_core.Error> {
+    let ni: u64 = 0u64
+    while ni < graph.nodes.len() {
+        let entries = graph.nodes[ni].1.params.entries()
+        for entry in move entries {
+            let value = entry.1
+            match value {
+                .Asset(hash) => scene_copy_raw(s, mut r, hash, "shader image asset")?
+                .Array(hash) => scene_copy_raw(s, mut r, hash, "shader ramp array")?
+                _ => {}
+            }
+        }
+        ni = ni + 1u64
+    }
+    .Ok(())
+}
+
+priv fn scene_copy_graph(s: ba_scene_graph.Snapshot, mut r: ba_scene_graph.Resources, h: [u8; 32], what: str) -> Result<(), ba_core.Error> {
+    if ba_scene_graph.h_is_null(h) {
+        return .Ok(())
+    }
+    let slab = scene_slab_of(s, h, 6u16, what)?
+    let graph_bytes = slab.bytes()
+    if graph_bytes.len() < 64u64 {
+        return .Err(ba_core.err("truncated ${what} graph"))
+    }
+    let strings_hash = ba_core.hash_from_slice(graph_bytes, 32u64)
+    let strings_slab = scene_slab_of(s, strings_hash, 14u16, what)?
+    let graph = match ba_scene_graph.MaterialGraph.decode(graph_bytes, strings_slab.bytes()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_bsg(e), "invalid ${what} graph")),
+    }
+    copy_graph_resources(s, mut r, graph)?
+    let got = match r.material(graph) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_bsg(e), "cannot copy ${what} graph")),
+    }
+    if !ba_scene_graph.h_eq(got, h) {
+        return .Err(ba_core.err("${what} graph slab hash changed while rebuilding"))
+    }
+    .Ok(())
+}
+
+/// Rebuild a builder Scene from a valid BSG1 snapshot without losing any
+/// record or resource type.
+pub fn rebuild(s: ba_scene_graph.Snapshot) -> Result<ba_scene_graph.Scene, ba_core.Error> {
+    let root = s.root_record()
+    let resources = ba_scene_graph.Resources.reusing(s)
+
+    let entities_map = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Entity>()
+    for id in scene_page_ids(s) {
+        let entity = match s.entity(id) {
+            .Some(e) => e,
+            .None => return .Err(ba_core.err("missing entity ${ba_core.id_to_hex(id)}")),
+        }
+        if !ba_scene_graph.h_is_null(entity.name) {
+            scene_copy_string(s, mut resources, entity.name, "entity name")?
+        }
+        if !ba_scene_graph.h_is_null(entity.attrs) {
+            scene_copy_attributes(s, mut resources, entity.attrs, "entity attributes")?
+        }
+        if !ba_scene_graph.h_is_null(entity.motion) {
+            scene_copy_motion(s, mut resources, entity.motion, "entity motion")?
+        }
+        if !ba_scene_graph.h_is_null(entity.override_slots) {
+            scene_copy_raw(s, mut resources, entity.override_slots, "entity override slots")?
+        }
+        let eid = entity.id
+        entities_map.insert(ba_scene_graph.id_to_key(eid), move entity)
+    }
+
+    let meshes = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Mesh>()
+    for id in ids(s, root.geometry) {
+        let mv = match s.mesh_view(id) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("missing mesh")),
+        }
+        let mesh = scene_decode_mesh(s, mv)?
+        let attrs_h: [u8; 32] = mv.record.attrs
+        let deform_h: [u8; 32] = mv.record.deform
+        if !ba_scene_graph.h_is_null(attrs_h) {
+            scene_copy_attributes(s, mut resources, attrs_h, "mesh attributes")?
+        }
+        if !ba_scene_graph.h_is_null(deform_h) {
+            scene_copy_motion(s, mut resources, deform_h, "mesh deform")?
+        }
+        meshes.insert(ba_scene_graph.id_to_key(id), move mesh)
+    }
+
+    let materials = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.MaterialGraph>()
+    for id in ids(s, root.materials) {
+        let graph = match s.material(id) {
+            .Some(g) => g,
+            .None => return .Err(ba_core.err("missing material ${ba_core.id_to_hex(id)}")),
+        }
+        copy_graph_resources(s, mut resources, graph)?
+        materials.insert(ba_scene_graph.id_to_key(id), move graph)
+    }
+
+    let cameras = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Camera>()
+    for id in ids(s, root.cameras) {
+        let camera = match s.camera(id) {
+            .Some(c) => c,
+            .None => return .Err(ba_core.err("missing camera ${ba_core.id_to_hex(id)}")),
+        }
+        cameras.insert(ba_scene_graph.id_to_key(id), move camera)
+    }
+
+    let lights = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Light>()
+    for id in ids(s, root.lights) {
+        let light = match s.light(id) {
+            .Some(l) => l,
+            .None => return .Err(ba_core.err("missing light ${ba_core.id_to_hex(id)}")),
+        }
+        scene_copy_graph(s, mut resources, light.shader, "light shader")?
+        lights.insert(ba_scene_graph.id_to_key(id), move light)
+    }
+
+    let world = s.world()
+    scene_copy_graph(s, mut resources, world.shader, "world shader")?
+
+    let render = s.render_settings()
+    let color = s.color_config()
+    scene_copy_string(s, mut resources, color.linear_space, "color linear space")?
+    scene_copy_string(s, mut resources, color.display, "color display")?
+    scene_copy_string(s, mut resources, color.view, "color view")?
+    if !ba_scene_graph.h_is_null(color.look) {
+        scene_copy_string(s, mut resources, color.look, "color look")?
+    }
+
+    let assets_map = Map.new<ba_scene_graph.IdKey16, Vec<u8>>()
+    for id in ids(s, root.assets) {
+        let data = match s.asset(id) {
+            .Some(d) => d,
+            .None => return .Err(ba_core.err("missing asset ${ba_core.id_to_hex(id)}")),
+        }
+        assets_map.insert(ba_scene_graph.id_to_key(id), move data)
+    }
+
+    let prov_slab = scene_slab_of(s, root.provenance, 15u16, "provenance")?
+    let provenance = scene_decode_provenance(prov_slab.bytes())?
+
+    .Ok(ba_scene_graph.Scene {
+        document_id: root.document_id,
+        scene_id: root.scene_id,
+        frame: root.frame,
+        subframe: root.subframe,
+        fps: [root.fps_num, root.fps_den],
+        entities: entities_map,
+        meshes: meshes,
+        materials: materials,
+        cameras: cameras,
+        lights: lights,
+        world: world,
+        render: render,
+        color: color,
+        assets: ba_scene_graph.AssetIndex { map: assets_map },
+        provenance: provenance,
+        resources: resources,
+    })
+}
+/// Construct an empty BSG1 `Scene` matching `Scene::default()`, with the three
+/// required `ColorConfig` strings (`scene_linear`, `sRGB`, `Standard`) interned.
+pub fn default_scene() -> ba_scene_graph.Scene {
+    let resources = ba_scene_graph.Resources.new()
+    let linear_space = match resources.string("scene_linear") {
+        .Ok(h) => h,
+        .Err(_) => ba_scene_graph.h_null(),
+    }
+    let display = match resources.string("sRGB") {
+        .Ok(h) => h,
+        .Err(_) => ba_scene_graph.h_null(),
+    }
+    let vw = match resources.string("Standard") {
+        .Ok(h) => h,
+        .Err(_) => ba_scene_graph.h_null(),
+    }
+    let s = ba_scene_graph.Scene { resources: move resources }
+    s.color.linear_space = linear_space
+    s.color.display = display
+    s.color.view = vw
+    s.color.exposure = 0.0f32
+    s.color.gamma = 1.0f32
+    s
+}

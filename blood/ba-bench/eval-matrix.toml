@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# Baku Agent Eval Suite — configurable multi-model matrix template.
+#
+# Copy this file outside the repo (or edit a local untracked copy), replace the
+# placeholder `provider/model-*` entries with your configured OpenCode
+# `provider/model#variant` IDs, and run on demand (never in CI):
+#   ba-bench eval --all --matrix /path/to/my-matrix.toml --trials 3 --out-dir /tmp/ba-eval-run
+#
+# You can also override or extend entries on the CLI with repeatable
+# `--model <provider/model#variant>`. Zero model IDs are hardcoded in `ba-bench`;
+# keep this tracked template free of real vendor model names or codenames.
+
+schema = "baku.eval-matrix/1"
+label = "baku-eval-matrix"
+trials = 3
+device = "CPU"
+timeout_secs = 600
+n_concurrent = 1
+
+[[models]]
+id = "provider/model-a#high"
+label = "Model A (High)"
+
+[[models]]
+id = "provider/model-b#high"
+label = "Model B (High)"

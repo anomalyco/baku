@@ -1,0 +1,1905 @@
+namespace ba_hair_gpu
+
+// Real-GPU verification suite for the pure-Blood hair/fur solver. Exercises the
+// legacy rod Solver, the variable-length CSR GroomSolver workgroup and global
+// paths, one-shot GPU settling, multi-layer child interpolation/clamping and
+// dynamic persistent collider buffer growth on Metal and Vulkan adapters.
+
+priv fn hgt_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v == "1" || v == "true" {
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn hgt_finite_points(pts: [[f32; 3]]) -> bool {
+    let i = 0u64
+    while i < pts.len() {
+        if !v3_is_finite(pts[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hgt_max_point_dist(a: [[f32; 3]], b: [[f32; 3]]) -> f32 {
+    if a.len() != b.len() {
+        return std.f32.INFINITY
+    }
+    let worst = 0.0f32
+    let i = 0u64
+    while i < a.len() {
+        worst = std.f32.max(worst, v3_distance(a[i], b[i]))
+        i += 1u64
+    }
+    worst
+}
+
+priv fn hgt_vertices_diff(a: [[f32; 4]], b: [[f32; 4]]) -> f32 {
+    if a.len() != b.len() {
+        return std.f32.INFINITY
+    }
+    let worst = 0.0f32
+    let i = 0u64
+    while i < a.len() {
+        let u = a[i]
+        let v = b[i]
+        let d = v3_distance([u[0], u[1], u[2]], [v[0], v[1], v[2]])
+        worst = std.f32.max(worst, d)
+        i += 1u64
+    }
+    worst
+}
+
+priv fn hgt_max_strain(groom: Groom, pts: [[f32; 3]]) -> f32 {
+    let worst = 0.0f32
+    let s = 0u64
+    while s < groom.strand_count() {
+        let a = groom.offsets[s].to_u64()
+        let b = groom.offsets[s + 1u64].to_u64()
+        let i = a
+        while i + 1u64 < b {
+            let l0 = v3_distance(groom.points[i + 1u64], groom.points[i])
+            let l1 = v3_distance(pts[i + 1u64], pts[i])
+            let rel = std.f32.abs(l1 / l0 - 1.0f32)
+            worst = std.f32.max(worst, rel)
+            i += 1u64
+        }
+        s += 1u64
+    }
+    worst
+}
+
+priv fn hgt_box_mesh(
+    center: [f32; 3],
+    half: [f32; 3],
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let c = center
+    let h = half
+    let p: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+    p.push([c[0u64] - h[0u64], c[1u64] - h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] - h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] + h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] - h[0u64], c[1u64] + h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] - h[0u64], c[1u64] - h[1u64], c[2u64] + h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] - h[1u64], c[2u64] + h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] + h[1u64], c[2u64] + h[2u64]])
+    p.push([c[0u64] - h[0u64], c[1u64] + h[1u64], c[2u64] + h[2u64]])
+    let f: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(12u64)
+    f.push([0u32, 2u32, 1u32])
+    f.push([0u32, 3u32, 2u32])
+    f.push([4u32, 5u32, 6u32])
+    f.push([4u32, 6u32, 7u32])
+    f.push([0u32, 1u32, 5u32])
+    f.push([0u32, 5u32, 4u32])
+    f.push([3u32, 6u32, 2u32])
+    f.push([3u32, 7u32, 6u32])
+    f.push([0u32, 4u32, 7u32])
+    f.push([0u32, 7u32, 3u32])
+    f.push([1u32, 2u32, 6u32])
+    f.push([1u32, 6u32, 5u32])
+    (p, f)
+}
+
+priv fn hgt_uv_sphere(
+    center: [f32; 3],
+    radius: f32,
+    rings: u32,
+    sectors: u32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(
+        (rings + 1u32).to_u64() * (sectors + 1u32).to_u64(),
+    )
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(rings.to_u64() * sectors.to_u64() * 2u64)
+    let tau = 2.0f32 * std.f32.PI
+    let r = 0u32
+    while r <= rings {
+        let phi = std.f32.PI * r.to_f32() / rings.to_f32()
+        let scp = std.f32.sin_cos(phi)
+        let s = 0u32
+        while s <= sectors {
+            let theta = tau * s.to_f32() / sectors.to_f32()
+            let sct = std.f32.sin_cos(theta)
+            let local = [scp.0 * sct.1, scp.0 * sct.0, scp.1]
+            verts.push(v3_add(center, v3_scale(local, radius)))
+            s += 1u32
+        }
+        r += 1u32
+    }
+    let stride = sectors + 1u32
+    r = 0u32
+    while r < rings {
+        let s = 0u32
+        while s < sectors {
+            let a = r * stride + s
+            let b = a + stride
+            let c = b + 1u32
+            let d = a + 1u32
+            if r != 0u32 {
+                tris.push([a, b, d])
+            }
+            if r + 1u32 != rings {
+                tris.push([d, b, c])
+            }
+            s += 1u32
+        }
+        r += 1u32
+    }
+    (verts, tris)
+}
+
+priv fn hgt_points_clear(colliders: Colliders, pts: [[f32; 3]], tol: f32) -> bool {
+    let i = 0u64
+    while i < pts.len() {
+        let h = query_contact(colliders, pts[i], pts[i], 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+        if h.gap < -tol {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hgt_mesh_under(colliders: Colliders, p: [f32; 3]) -> bool {
+    let h = query_contact(colliders, p, p, 0.0f32, 0.0f32, 1.0f32, 30.0f32)
+    h.gap < -1.0e-6f32
+}
+
+priv fn hgt_point_segment_dist(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let sep = closest_points_segments(p, p, a, b)
+    v3_distance(sep.2, sep.3)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy rod Solver fixtures
+// ---------------------------------------------------------------------------
+
+priv fn hgt_rods_guides() -> Vec<Guide> {
+    let out: Vec<Guide> = Vec.with_capacity<Guide>(5u64)
+    let k = 0u64
+    while k < 5u64 {
+        let kf = k.to_f32()
+        let pts: [[f32; 3]; 33] = [[0.0f32, 0.0f32, 0.0f32]; 33]
+        let roll: [f32; 32] = [0.0f32; 32]
+        let i = 0u64
+        while i < 33u64 {
+            let f = i.to_f32()
+            pts[i] = [
+                (kf - 2.0f32) * 0.012f32 + 0.004f32 * std.f32.sin(0.3f32 * f + kf),
+                0.002f32 * std.f32.sin(0.2f32 * f + kf),
+                -0.008f32 * f,
+            ]
+            i += 1u64
+        }
+        i = 0u64
+        while i < 32u64 {
+            roll[i] = 0.04f32 * ((i + k) % 3u64).to_f32() - 0.03f32
+            i += 1u64
+        }
+        out.push(Guide.new(pts, roll))
+        k += 1u64
+    }
+    out
+}
+
+priv fn hgt_rods_settings() -> Settings {
+    Settings.default()
+}
+
+priv fn hgt_rods_pose(f: u32) -> Pose {
+    let ff = f.to_f32()
+    let pose = Pose.default()
+    let sph: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(1u64)
+    sph.push([
+        0.085f32 - 0.002f32 * ff,
+        0.0005f32 * ff,
+        -0.16f32 + 0.004f32 * ff,
+        0.015f32,
+    ])
+    pose.spheres = sph
+    pose.wind = [1.0f32 + 0.1f32 * ff, 0.0f32, 0.0f32]
+    pose
+}
+
+priv fn hgt_rods_batch_res(n: u64, count: u64) -> Vec<Rod> {
+    let out: Vec<Rod> = Vec.with_capacity<Rod>(count)
+    let step = 0.256f32 / n.to_f32()
+    let k = 0u64
+    while k < count {
+        let kf = k.to_f32()
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n + 1u64)
+        let i = 0u64
+        while i <= n {
+            let f = i.to_f32()
+            pts.push([
+                (kf - 0.5f32) * 0.012f32 + 0.003f32 * std.f32.sin(0.12f32 * f + kf),
+                0.0015f32 * std.f32.sin(0.08f32 * f + kf),
+                -step * f,
+            ])
+            i += 1u64
+        }
+        let rest: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+        let roll: Vec<f32> = Vec.with_capacity<f32>(n)
+        i = 0u64
+        while i < n {
+            rest.push(v3_normalize(v3_sub(pts[i + 1u64], pts[i])))
+            roll.push(0.03f32 * ((i + k) % 3u64).to_f32() - 0.02f32)
+            i += 1u64
+        }
+        let rod = Rod.straight(move pts)
+        rod.rest = rest
+        rod.roll = roll
+        out.push(rod)
+        k += 1u64
+    }
+    out
+}
+
+priv fn hgt_check_rods_resolutions() -> bool needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let sizes: [u64; 4] = [16u64, 32u64, 64u64, 128u64]
+    let si = 0u64
+    while si < 4u64 {
+        let n = sizes[si]
+        let rods = hgt_rods_batch_res(n, 2u64)
+        let total_pts = 2u64 * (n + 1u64)
+        let pose = hgt_rods_pose(1u32)
+        let solver = Solver.new_rods(
+            mut runner,
+            mut cache,
+            rods,
+            hgt_rods_pose(0u32),
+            hgt_rods_settings(),
+            .None,
+            .None,
+        )?
+        let frame = solver.advance_with_surface(mut runner, pose, .None)?
+        if frame.segments != n
+            || frame.vertices.len() != total_pts
+            || frame.relative.len() != total_pts
+            || frame.reactions.len() != 2u64
+        {
+            fail err_gpu("rod resolution ${n} frame shape mismatch")
+        }
+        let dg = frame.diagnostics
+        if dg.substeps == 0u32
+            || dg.iterations == 0u32
+            || dg.projections == 0u64
+            || dg.penetration > 5.0e-5f32
+            || dg.peak_residual >= 1.0e-3f32
+            || dg.peak_strain >= 1.0e-3f32
+        {
+            fail err_gpu("rod resolution ${n} diagnostics out of range")
+        }
+        frame.qualify(false)?
+        if !hgt_finite_points(frame.relative) || !hgt_finite_points(frame.reactions) {
+            fail err_gpu("rod resolution ${n} non-finite output")
+        }
+        let vi = 0u64
+        while vi < frame.vertices.len() {
+            let v = frame.vertices[vi]
+            if !std.f32.is_finite(v[0u64])
+                || !std.f32.is_finite(v[1u64])
+                || !std.f32.is_finite(v[2u64])
+                || !std.f32.is_finite(v[3u64])
+            {
+                fail err_gpu("rod resolution ${n} non-finite vertex")
+            }
+            vi += 1u64
+        }
+        let gi = 0u64
+        while gi < 2u64 {
+            let rod = rods[gi]
+            let base = gi * (n + 1u64)
+            let ei = 0u64
+            while ei < n {
+                let rest_len = v3_distance(rod.points[ei], rod.points[ei + 1u64])
+                let len = v3_distance(
+                    frame.relative[base + ei],
+                    frame.relative[base + ei + 1u64],
+                )
+                let strain = std.f32.abs(len / rest_len - 1.0f32)
+                if !std.f32.is_finite(strain) || strain > 2.0e-3f32 {
+                    fail err_gpu("rod resolution ${n} segment not inextensible")
+                }
+                ei += 1u64
+            }
+            gi += 1u64
+        }
+        if pose.spheres.len() > 0u64 {
+            let sp = pose.spheres[0u64]
+            let center = [sp[0u64], sp[1u64], sp[2u64]]
+            let radius = sp[3u64]
+            let pi2 = 0u64
+            while pi2 < frame.vertices.len() {
+                let v = frame.vertices[pi2]
+                let dist = v3_distance([v[0u64], v[1u64], v[2u64]], center)
+                if !std.f32.is_finite(dist) || dist < radius - 1.0e-4f32 {
+                    fail err_gpu("rod resolution ${n} penetrated collider")
+                }
+                pi2 += 1u64
+            }
+        }
+        let first = 0u64
+        let second = n + 1u64
+        let diff = 0.0f32
+        let pi3 = 0u64
+        while pi3 <= n {
+            diff = std.f32.max(
+                diff,
+                v3_distance(frame.relative[first + pi3], frame.relative[second + pi3]),
+            )
+            pi3 += 1u64
+        }
+        if !std.f32.is_finite(diff) || !(diff > 1.0e-4f32) {
+            fail err_gpu("rod resolution ${n} outputs not distinct")
+        }
+        Solver.destroy(move solver, mut runner)
+        si += 1u64
+    }
+    true
+}
+
+priv fn hgt_check_rods() -> bool needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let guides = hgt_rods_guides()
+    let guide_count = guides.len()
+    let total_pts = guide_count * 33u64
+    if guide_count < 4u64 || guide_count * 32u64 <= 128u64 {
+        fail err_gpu("legacy rod batch must exceed 128 scatter segments")
+    }
+    let solver = Solver.new(mut runner, mut cache, guides, hgt_rods_pose(0u32), hgt_rods_settings())?
+    let guides2 = hgt_rods_guides()
+    let solver2 = Solver.new(
+        mut runner,
+        mut cache,
+        guides2,
+        hgt_rods_pose(0u32),
+        hgt_rods_settings(),
+    )?
+
+    let frame = solver.advance_with_surface(mut runner, hgt_rods_pose(1u32), .None)?
+    let frame2 = solver2.advance_with_surface(mut runner, hgt_rods_pose(1u32), .None)?
+    let max_diff = hgt_vertices_diff(frame.vertices, frame2.vertices)
+    let frames = 2u32
+    while frames <= 6u32 {
+        frame = solver.advance_with_surface(mut runner, hgt_rods_pose(frames), .None)?
+        frame2 = solver2.advance_with_surface(mut runner, hgt_rods_pose(frames), .None)?
+        let d = hgt_vertices_diff(frame.vertices, frame2.vertices)
+        max_diff = std.f32.max(max_diff, d)
+        frames += 1u32
+    }
+    if frame.vertices.len() != total_pts
+        || frame.relative.len() != total_pts
+        || frame.reactions.len() != guide_count
+        || frame.segments != 32u64 {
+        fail err_gpu("legacy rod frame shape mismatch")
+    }
+    let dg = frame.diagnostics
+    if dg.substeps == 0u32
+        || dg.iterations == 0u32
+        || dg.projections == 0u64
+        || dg.penetration > 5.0e-5f32
+        || dg.peak_residual >= 1.0e-3f32
+        || dg.peak_strain >= 1.0e-3f32 {
+        fail err_gpu("legacy rod frame diagnostics out of range")
+    }
+    if !(max_diff <= 1.0e-6f32) {
+        fail err_gpu("legacy rod replay not deterministic max_diff=${max_diff}")
+    }
+
+    let pose_final = hgt_rods_pose(6u32)
+    frame.qualify(false)?
+    let rods: Vec<Rod> = Vec.with_capacity<Rod>(guide_count)
+    let gi = 0u64
+    while gi < guide_count {
+        rods.push(Rod.from_guide(guides[gi]))
+        gi += 1u64
+    }
+    let offsets = frame.local_offsets(guides, pose_final, 1.0f32)?
+    if offsets.len() != total_pts {
+        fail err_gpu("legacy rod local_offsets length mismatch")
+    }
+    let max_off = 0.0f32
+    let oi = 0u64
+    while oi < offsets.len() {
+        let o = offsets[oi]
+        if !v3_is_finite(o) {
+            fail err_gpu("legacy rod local_offsets non-finite")
+        }
+        max_off = std.f32.max(max_off, v3_len(o))
+        oi += 1u64
+    }
+    if !(max_off > 1.0e-4f32) {
+        fail err_gpu("legacy rod local_offsets did not capture deformation")
+    }
+    let transforms = frame.transforms(rods, pose_final)?
+    if transforms.len() != guide_count * 32u64 * 3u64 {
+        fail err_gpu("legacy rod transforms length mismatch")
+    }
+    let ti = 0u64
+    while ti < transforms.len() {
+        let row = transforms[ti]
+        let len = v3_len(row)
+        if !std.f32.is_finite(len) || len < 0.99f32 || len > 1.01f32 {
+            fail err_gpu("legacy rod transform row not unit")
+        }
+        ti += 1u64
+    }
+    Solver.destroy(move solver, mut runner)
+    Solver.destroy(move solver2, mut runner)
+    let resolutions_ok = hgt_check_rods_resolutions()?
+    if !resolutions_ok {
+        fail err_gpu("rod resolution sweep failed")
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Short workgroup-path GroomSolver fixtures
+// ---------------------------------------------------------------------------
+
+priv fn hgt_short_groom() -> Groom fails { Error } {
+    let lens: [u64; 8] = [10u64, 24u64, 12u64, 20u64, 14u64, 18u64, 11u64, 22u64]
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(8u64)
+    let s = 0u64
+    while s < 8u64 {
+        let len = lens[s]
+        let k = s.to_f32()
+        let root = [
+            -0.045f32 + 0.03f32 * (s % 4u64).to_f32(),
+            -0.04f32 + 0.04f32 * (s / 4u64).to_f32(),
+            0.072f32,
+        ]
+        let ang = k * 0.55f32 - 1.3f32
+        let dx = 0.006f32 * std.f32.cos(ang)
+        let dy = 0.006f32 * std.f32.sin(ang)
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(len)
+        let i = 0u64
+        while i < len {
+            let fi = i.to_f32()
+            pts.push([
+                root[0u64] + dx * fi,
+                root[1u64] + dy * fi,
+                root[2u64] + 0.0015f32 * fi - 0.0002f32 * fi * fi,
+            ])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    Groom.from_strands(strands, 0.0005f32, 0.0001f32)?
+}
+
+priv fn hgt_colliders_head() -> Colliders fails { Error } {
+    let (hp, hf) = hgt_box_mesh([0.0f32, 0.0f32, 0.0f32], [0.06f32, 0.06f32, 0.06f32])
+    let head = MeshCollider.new(move hp, move hf, false)?
+    let spheres: Vec<SphereCollider> = Vec.new<SphereCollider>()
+    spheres.push(SphereCollider.stationary([0.12f32, 0.0f32, 0.03f32], 0.03f32))
+    let capsules: Vec<CapsuleCollider> = Vec.new<CapsuleCollider>()
+    capsules.push(CapsuleCollider.stationary(
+        [-0.14f32, 0.0f32, 0.05f32],
+        [-0.14f32, 0.0f32, 0.12f32],
+        0.025f32,
+    ))
+    Colliders { spheres: spheres, capsules: capsules, mesh: .Some(head) }
+}
+
+priv fn hgt_wg_settings() -> GroomSettings {
+    let s = GroomSettings.default()
+    s.substeps = 3u32
+    s.iterations = 4u32
+    s.wind = [1.6f32, 0.25f32, 0.0f32]
+    s.wind_turbulence = 0.5f32
+    s.wind_frequency = 2.0f32
+    s.wind_speed = 3.0f32
+    s.interaction = InteractionParams {
+        cell_size: 0.015f32
+        grid_buckets: 0u32
+        repulsion: 0.8f32
+        target_density: 1.0f32
+        friction: 0.4f32
+        clump: 0.15f32
+        cohesion: 0.03f32
+        self_contact: true
+        contact_radius: 0.001f32
+    }
+    s
+}
+
+priv fn hgt_wg_settle_settings() -> GroomSettings {
+    let s = GroomSettings.default()
+    s.substeps = 2u32
+    s.iterations = 4u32
+    s.bend_compliance = 0.02f32
+    s.root_stiffness = 0.05f32
+    s.stiffness_taper = 0.8f32
+    s.margin = 0.0012f32
+    s.air_density = 0.0f32
+    s
+}
+
+priv fn hgt_force_fields() -> Vec<ForceField> {
+    let fields: Vec<ForceField> = Vec.with_capacity<ForceField>(3u64)
+    fields.push(ForceField {
+        kind: ForceFieldKind.Directional
+        position: [0.0f32, 0.0f32, 0.0f32]
+        direction: [0.0f32, 0.0f32, 1.0f32]
+        strength: 1.5f32
+        radius: 0.5f32
+    })
+    fields.push(ForceField {
+        kind: ForceFieldKind.Vortex
+        position: [0.0f32, 0.0f32, 0.05f32]
+        direction: [0.0f32, 0.0f32, 1.0f32]
+        strength: 2.0f32
+        radius: 0.4f32
+    })
+    fields.push(ForceField {
+        kind: ForceFieldKind.Point
+        position: [0.05f32, 0.0f32, 0.10f32]
+        direction: [0.0f32, 0.0f32, 0.0f32]
+        strength: 1.0f32
+        radius: 0.3f32
+    })
+    fields
+}
+
+priv fn hgt_turn_rigid(f: u32) -> RigidFrame {
+    let angle = (f.to_f32() * 6.0f32) * (std.f32.PI / 180.0f32)
+    let half = angle * 0.5f32
+    RigidFrame {
+        origin: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, std.f32.sin(half), std.f32.cos(half)]
+    }
+}
+
+priv fn hgt_close_groom() -> Groom fails { Error } {
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    let s = 0u64
+    while s < 2u64 {
+        let y0 = 0.0005f32 * s.to_f32()
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(10u64)
+        let i = 0u64
+        while i < 10u64 {
+            let fi = i.to_f32()
+            pts.push([0.002f32 * fi, y0, 0.05f32])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    Groom.from_strands(strands, 0.0005f32, 0.0005f32)?
+}
+
+priv fn hgt_close_settings() -> GroomSettings {
+    let s = GroomSettings.default()
+    s.fps = 24.0f32
+    s.substeps = 4u32
+    s.iterations = 4u32
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    s.wind = [0.0f32, 0.0f32, 0.0f32]
+    s.air_density = 0.0f32
+    s.bend_compliance = 0.01f32
+    s.root_stiffness = 0.0f32
+    s.stiffness_taper = 1.0f32
+    s.damping = 1.0f32
+    s.angular_damping = 2.0f32
+    s.interaction = InteractionParams {
+        cell_size: 0.015f32
+        grid_buckets: 0u32
+        repulsion: 0.5f32
+        target_density: 1.0f32
+        friction: 0.0f32
+        clump: 0.0f32
+        cohesion: 0.0f32
+        self_contact: true
+        contact_radius: 0.0012f32
+    }
+    s
+}
+
+priv fn hgt_setter_groom() -> Groom fails { Error } {
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    let s = 0u64
+    while s < 2u64 {
+        let y0 = 0.02f32 * s.to_f32()
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(10u64)
+        let i = 0u64
+        while i < 10u64 {
+            let fi = i.to_f32()
+            pts.push([0.005f32 * fi, y0, 0.0f32])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    Groom.from_strands(strands, 40.0e-6f32, 15.0e-6f32)?
+}
+
+priv fn hgt_setter_settings() -> GroomSettings {
+    let s = GroomSettings.default()
+    s.fps = 24.0f32
+    s.substeps = 4u32
+    s.iterations = 6u32
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    s.wind = [0.0f32, 0.0f32, 0.0f32]
+    s.air_density = 0.0f32
+    s.damping = 0.0f32
+    s.angular_damping = 0.0f32
+    s.bend_compliance = 0.02f32
+    s.root_stiffness = 0.0f32
+    s.stiffness_taper = 1.0f32
+    s
+}
+
+priv fn hgt_settle_params(max_steps: u32, tolerance: f32) -> SettleParams {
+    SettleParams {
+        max_steps: max_steps
+        substeps: 2u32
+        iterations: 3u32
+        dt: 1.0f32 / 30.0f32
+        damping: 15.0f32
+        tolerance: tolerance
+        velocity_reset: true
+    }
+}
+
+priv fn hgt_check_short_wg() -> bool needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+
+    // Variable-length short workgroup path over moving head, wind, curl and fields.
+    let groom_gpu = hgt_short_groom()?
+    let groom_cpu = hgt_short_groom()?
+    let groom_ref = hgt_short_groom()?
+    if groom_ref.max_strand_len() <= 8u64 || groom_ref.max_strand_len() > 64u64 {
+        fail err_gpu("short workgroup fixture length out of range")
+    }
+    let gpu = GroomSolver.new(
+        mut runner,
+        mut cache,
+        groom_gpu,
+        hgt_wg_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let cpu = CpuGroomSolver.new(groom_cpu, hgt_wg_settings(), RigidFrame.default(), .None)?
+
+    let f = 1u32
+    let worst = 0.0f32
+    let first_pts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let last_pts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    while f <= 6u32 {
+        let col_gpu = hgt_colliders_head()?
+        let in_gpu = StepInput.new(move col_gpu)
+        in_gpu.rigid = hgt_turn_rigid(f)
+        in_gpu.force_fields = hgt_force_fields()
+        in_gpu.wind = .Some([1.6f32, 0.25f32, 0.0f32])
+        let col_cpu = hgt_colliders_head()?
+        let in_cpu = StepInput.new(move col_cpu)
+        in_cpu.rigid = hgt_turn_rigid(f)
+        in_cpu.force_fields = hgt_force_fields()
+        in_cpu.wind = .Some([1.6f32, 0.25f32, 0.0f32])
+        let gf = gpu.step(mut runner, in_gpu)?
+        let cf = cpu.step(in_cpu)?
+        if gf.points.len() != groom_ref.point_count()
+            || cf.points.len() != groom_ref.point_count()
+            || !hgt_finite_points(gf.points)
+            || !hgt_finite_points(cf.points) {
+            fail err_gpu("short wg step produced invalid points")
+        }
+        let d = hgt_max_point_dist(gf.points, cf.points)
+        worst = std.f32.max(worst, d)
+        if f == 1u32 {
+            let fi = 0u64
+            while fi < gf.points.len() {
+                first_pts.push(gf.points[fi])
+                fi += 1u64
+            }
+        }
+        let pi = 0u64
+        while pi < gf.points.len() {
+            if pi < last_pts.len() {
+                last_pts[pi] = gf.points[pi]
+            } else {
+                last_pts.push(gf.points[pi])
+            }
+            pi += 1u64
+        }
+        f += 1u32
+    }
+    if !(worst <= 5.0e-4f32) {
+        fail err_gpu("short wg step CPU/GPU mismatch=${worst}")
+    }
+    if !(hgt_max_point_dist(first_pts, last_pts) > 2.0e-3f32) {
+        fail err_gpu("short wg head turn did not move strands")
+    }
+    if !(hgt_max_strain(groom_ref, last_pts) < 4.0e-3f32) {
+        fail err_gpu("short wg step exceeded strain budget")
+    }
+    if !hgt_points_clear(hgt_colliders_head()?, last_pts, 2.0e-3f32) {
+        fail err_gpu("short wg step penetrated colliders")
+    }
+    GroomSolver.destroy(move gpu, mut runner)
+
+    // Close strand pair: segment contact must repel and remain finite.
+    let close_gpu = GroomSolver.new(
+        mut runner,
+        mut cache,
+        hgt_close_groom()?,
+        hgt_close_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let close_cpu = CpuGroomSolver.new(
+        hgt_close_groom()?,
+        hgt_close_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let close_init = hgt_close_groom()?
+    let init_tip = v3_distance(close_init.points[9u64], close_init.points[19u64])
+    let empty_cg = Colliders.default()
+    let cg_in = StepInput.new(move empty_cg)
+    let empty_cc = Colliders.default()
+    let cc_in = StepInput.new(move empty_cc)
+    let close_worst = 0.0f32
+    let close_end: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let cframes = 0u32
+    while cframes < 5u32 {
+        let cg = close_gpu.step(mut runner, cg_in)?
+        let cc = close_cpu.step(cc_in)?
+        if !hgt_finite_points(cg.points) || !hgt_finite_points(cc.points) {
+            fail err_gpu("close strand interaction produced non-finite points")
+        }
+        close_worst = std.f32.max(close_worst, hgt_max_point_dist(cg.points, cc.points))
+        close_end.clear()
+        let ei = 0u64
+        while ei < cg.points.len() {
+            close_end.push(cg.points[ei])
+            ei += 1u64
+        }
+        cframes += 1u32
+    }
+    if !(close_worst <= 5.0e-4f32) {
+        fail err_gpu("close strand CPU/GPU mismatch=${close_worst}")
+    }
+    let final_tip = v3_distance(close_end[9u64], close_end[19u64])
+    let final_mid = v3_distance(close_end[5u64], close_end[15u64])
+    if !(final_tip > init_tip + 4.0e-4f32) || !(final_mid > init_tip + 1.0e-4f32) {
+        fail err_gpu("close strands did not repel tip=${final_tip} mid=${final_mid}")
+    }
+    GroomSolver.destroy(move close_gpu, mut runner)
+
+    // set_positions / set_state and bad-length rejection.
+    let setter = hgt_setter_groom()?
+    let setter_ref = hgt_setter_groom()?
+    let setter_pts = setter_ref.points.clone()
+    let base = GroomSolver.new(
+        mut runner,
+        mut cache,
+        setter,
+        hgt_setter_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let empty_base = Colliders.default()
+    let base_in = StepInput.new(move empty_base)
+    let base_frame = base.step(mut runner, base_in)?
+    GroomSolver.destroy(move base, mut runner)
+
+    let ps = GroomSolver.new(
+        mut runner,
+        mut cache,
+        hgt_setter_groom()?,
+        hgt_setter_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let shifted: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(setter_pts.len())
+    let si = 0u64
+    while si < setter_pts.len() {
+        shifted.push(setter_pts[si])
+        si += 1u64
+    }
+    let s2 = 0u64
+    while s2 < 2u64 {
+        let start = s2 * 10u64
+        let k = 1u64
+        while k < 10u64 {
+            let p = shifted[start + k]
+            shifted[start + k] = [p[0], p[1], p[2] + 0.004f32 * (k.to_f32() / 9.0f32)]
+            k += 1u64
+        }
+        s2 += 1u64
+    }
+    let ps_in_col = Colliders.default()
+    let ps_in = StepInput.new(move ps_in_col)
+    ps.set_positions(mut runner, shifted)?
+    let ps_frame = ps.step(mut runner, ps_in)?
+    if !hgt_finite_points(ps_frame.points)
+        || !(hgt_max_point_dist(ps_frame.points, base_frame.points) > 1.0e-4f32) {
+        fail err_gpu("set_positions did not affect dynamics")
+    }
+    let bad_pos = try {
+        let bad_pts: Vec<[f32; 3]> = Vec.filled(3u64, [0.0f32, 0.0f32, 0.0f32])
+        ps.set_positions(mut runner, bad_pts)?
+        false
+    } catch {
+        Error.Invalid { .. } => {
+            true
+        }
+        _ => ?
+    }
+    if !bad_pos {
+        fail err_gpu("set_positions accepted wrong point count")
+    }
+    GroomSolver.destroy(move ps, mut runner)
+
+    let vs = GroomSolver.new(
+        mut runner,
+        mut cache,
+        hgt_setter_groom()?,
+        hgt_setter_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let vels: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(setter_pts.len())
+    let vi = 0u64
+    while vi < setter_pts.len() {
+        if vi % 10u64 == 0u64 {
+            vels.push([0.0f32, 0.0f32, 0.0f32])
+        } else {
+            vels.push([0.0f32, 0.0f32, 0.25f32])
+        }
+        vi += 1u64
+    }
+    let vs_in_col = Colliders.default()
+    let vs_in = StepInput.new(move vs_in_col)
+    vs.set_state(mut runner, setter_pts, .Some(vels))?
+    let vs_frame = vs.step(mut runner, vs_in)?
+    if !hgt_finite_points(vs_frame.points)
+        || !(hgt_max_point_dist(vs_frame.points, base_frame.points) > 1.0e-3f32) {
+        fail err_gpu("set_state velocities did not affect dynamics")
+    }
+    let bad_vel = try {
+        let wrong_vels: Vec<[f32; 3]> = Vec.filled(2u64, [0.0f32, 0.0f32, 0.0f32])
+        vs.set_state(mut runner, setter_pts, .Some(wrong_vels))?
+        false
+    } catch {
+        Error.Invalid { .. } => {
+            true
+        }
+        _ => ?
+    }
+    if !bad_vel {
+        fail err_gpu("set_state accepted wrong velocity count")
+    }
+    GroomSolver.destroy(move vs, mut runner)
+
+    // Short workgroup one-shot settle over closed-mesh head, sphere and capsule.
+    let params = hgt_settle_params(200u32, 2.0e-4f32)
+    let sg_col = hgt_colliders_head()?
+    let sg = StepInput.new(move sg_col)
+    sg.rigid = hgt_turn_rigid(3u32)
+    let sc_col = hgt_colliders_head()?
+    let sc = StepInput.new(move sc_col)
+    sc.rigid = hgt_turn_rigid(3u32)
+    let report = settle_gpu(
+        mut runner,
+        mut cache,
+        hgt_short_groom()?,
+        hgt_wg_settle_settings(),
+        sg,
+        params,
+    )?
+    let creport = settle_cpu(hgt_short_groom()?, hgt_wg_settle_settings(), sc, params)?
+    if !report.converged {
+        fail err_gpu("short wg settle did not converge gpu=${report.converged} cpu=${creport.converged} steps=${report.steps}")
+    }
+    if report.steps == 0u32
+        || report.steps > params.max_steps
+        || report.points.len() != groom_ref.point_count()
+        || report.orientations.len() != groom_ref.edge_count()
+        || !hgt_finite_points(report.points)
+        || !hgt_finite_points(creport.points) {
+        fail err_gpu("short wg settle returned malformed report")
+    }
+    if !(report.peak_strain < 1.0e-3f32) || !(report.max_penetration < 1.0e-3f32) {
+        fail err_gpu("short wg settle exceeded strain/penetration budget")
+    }
+    if !hgt_points_clear(hgt_colliders_head()?, report.points, 1.0e-3f32) {
+        fail err_gpu("short wg settle penetrated colliders")
+    }
+    let settle_parity = hgt_max_point_dist(report.points, creport.points)
+    if !(settle_parity <= 5.0e-4f32) {
+        fail err_gpu("short wg settle CPU/GPU mismatch=${settle_parity}")
+    }
+    if !(hgt_max_point_dist(report.points, groom_ref.points) > 1.0e-3f32) {
+        fail err_gpu("short wg settle did not move rest pose")
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Long global-path and tiny-strand global-path fixtures
+// ---------------------------------------------------------------------------
+
+priv fn hgt_long_groom() -> Groom fails { Error } {
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(66u64)
+    let s = 0u64
+    while s < 66u64 {
+        let col = s % 9u64
+        let row = s / 9u64
+        let root = [
+            -0.040f32 + 0.008f32 * col.to_f32(),
+            -0.030f32 + 0.010f32 * row.to_f32(),
+            0.063f32 + 0.0004f32 * (s % 3u64).to_f32(),
+        ]
+        let n = 70u64 + (s % 3u64)
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+        let i = 0u64
+        while i < n {
+            let fi = i.to_f32()
+            let ys = (s % 2u64).to_f32() * 2.0f32 - 1.0f32
+            pts.push([
+                root[0u64] + 0.0010f32 * fi,
+                root[1u64] + 0.0001f32 * fi * ys,
+                root[2u64] + 0.00008f32 * fi - 0.0000015f32 * fi * fi,
+            ])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    Groom.from_strands(strands, 45.0e-6f32, 10.0e-6f32)?
+}
+
+priv fn hgt_long_settings() -> GroomSettings {
+    let s = GroomSettings.default()
+    s.substeps = 2u32
+    s.iterations = 3u32
+    s.bend_compliance = 0.03f32
+    s.root_stiffness = 0.05f32
+    s.stiffness_taper = 0.8f32
+    s.margin = 0.0012f32
+    s.wind = [0.4f32, 0.1f32, 0.0f32]
+    s
+}
+
+priv fn hgt_long_colliders() -> Colliders {
+    let spheres: Vec<SphereCollider> = Vec.new<SphereCollider>()
+    spheres.push(SphereCollider.stationary([0.095f32, 0.025f32, 0.070f32], 0.014f32))
+    let capsules: Vec<CapsuleCollider> = Vec.new<CapsuleCollider>()
+    capsules.push(CapsuleCollider.stationary(
+        [0.075f32, -0.030f32, 0.075f32],
+        [0.075f32, -0.010f32, 0.075f32],
+        0.010f32,
+    ))
+    Colliders { spheres: spheres, capsules: capsules, mesh: .None }
+}
+
+priv fn hgt_short_global_groom() -> Groom fails { Error } {
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(70u64)
+    let s = 0u64
+    while s < 70u64 {
+        let col = s % 10u64
+        let row = s / 10u64
+        let root = [
+            -0.045f32 + 0.010f32 * col.to_f32(),
+            -0.030f32 + 0.010f32 * row.to_f32(),
+            0.063f32 + 0.0005f32 * (s % 4u64).to_f32(),
+        ]
+        let n = 5u64 + (s % 4u64)
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+        let i = 0u64
+        while i < n {
+            let fi = i.to_f32()
+            let ys = (s % 2u64).to_f32() * 2.0f32 - 1.0f32
+            pts.push([
+                root[0u64] + 0.0015f32 * fi,
+                root[1u64] + 0.00005f32 * fi * ys,
+                root[2u64] + 0.00003f32 * fi - 0.000001f32 * fi * fi,
+            ])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    Groom.from_strands(strands, 45.0e-6f32, 10.0e-6f32)?
+}
+
+priv fn hgt_short_global_settings() -> GroomSettings {
+    let s = GroomSettings.default()
+    s.substeps = 2u32
+    s.iterations = 3u32
+    s.bend_compliance = 0.04f32
+    s.root_stiffness = 0.05f32
+    s.stiffness_taper = 0.8f32
+    s.margin = 0.0012f32
+    s.air_density = 0.0f32
+    s
+}
+
+priv fn hgt_short_global_colliders() -> Colliders fails { Error } {
+    let col = hgt_colliders_head()?
+    col
+}
+
+priv fn hgt_check_global_settle() -> bool needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+
+    // Long strand global path: >= 70 points/strand and > 64 strands.
+    let long_ref = hgt_long_groom()?
+    if long_ref.strand_count() <= 64u64
+        || long_ref.max_strand_len() < 70u64
+        || long_ref.point_count() <= 128u64 {
+        fail err_gpu("long global fixture does not exercise multi-workgroup paths")
+    }
+    let long_gpu = GroomSolver.new(
+        mut runner,
+        mut cache,
+        hgt_long_groom()?,
+        hgt_long_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let long_cpu = CpuGroomSolver.new(
+        hgt_long_groom()?,
+        hgt_long_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let lw = 0.0f32
+    let lf = 1u32
+    let llast: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    while lf <= 3u32 {
+        let lg_col = hgt_long_colliders()
+        let lg = StepInput.new(move lg_col)
+        lg.wind = .Some([0.4f32, 0.1f32, 0.0f32])
+        lg.force_fields = hgt_force_fields()
+        let lc_col = hgt_long_colliders()
+        let lc = StepInput.new(move lc_col)
+        lc.wind = .Some([0.4f32, 0.1f32, 0.0f32])
+        lc.force_fields = hgt_force_fields()
+        let gf = long_gpu.step(mut runner, lg)?
+        let cf = long_cpu.step(lc)?
+        if gf.points.len() != long_ref.point_count() || !hgt_finite_points(gf.points) {
+            fail err_gpu("long global step produced invalid points")
+        }
+        lw = std.f32.max(lw, hgt_max_point_dist(gf.points, cf.points))
+        llast.clear()
+        let li = 0u64
+        while li < gf.points.len() {
+            llast.push(gf.points[li])
+            li += 1u64
+        }
+        lf += 1u32
+    }
+    if !(lw <= 5.0e-4f32) {
+        fail err_gpu("long global solve CPU/GPU mismatch=${lw}")
+    }
+    if !(hgt_max_strain(long_ref, llast) < 5.0e-3f32) {
+        fail err_gpu("long global solve exceeded strain budget")
+    }
+
+    let lparams = hgt_settle_params(180u32, 3.0e-4f32)
+    let lset_col = hgt_long_colliders()
+    let lset_in = StepInput.new(move lset_col)
+    let lset = long_gpu.settle(mut runner, lset_in, lparams)?
+    let lcrest_col = hgt_long_colliders()
+    let lcrest_in = StepInput.new(move lcrest_col)
+    let lcrest = long_cpu.settle(lcrest_in, lparams)?
+    GroomSolver.destroy(move long_gpu, mut runner)
+    if !lset.converged {
+        fail err_gpu("long global settle did not converge gpu=${lset.converged} cpu=${lcrest.converged} steps=${lset.steps}")
+    }
+    if lset.steps == 0u32
+        || lset.steps > lparams.max_steps
+        || lset.points.len() != long_ref.point_count()
+        || !hgt_finite_points(lset.points)
+        || !hgt_finite_points(lcrest.points) {
+        fail err_gpu("long global settle returned malformed report")
+    }
+    if !(lset.peak_strain < 1.0e-3f32) || !(lset.max_penetration < 1.0e-3f32) {
+        fail err_gpu("long global settle exceeded strain/penetration budget")
+    }
+    if !hgt_points_clear(hgt_long_colliders(), lset.points, 1.0e-3f32) {
+        fail err_gpu("long global settle penetrated colliders")
+    }
+    if !(hgt_max_point_dist(lset.points, lcrest.points) <= 7.0e-4f32) {
+        fail err_gpu("long global settle CPU/GPU mismatch")
+    }
+
+    // <= 8 point strands with > 64 strands still use the global tid_flat path.
+    let short_ref = hgt_short_global_groom()?
+    if short_ref.strand_count() <= 64u64
+        || short_ref.max_strand_len() > 8u64
+        || short_ref.point_count() <= 128u64 {
+        fail err_gpu("short global fixture does not exercise multi-workgroup global path")
+    }
+    let sgpu = GroomSolver.new(
+        mut runner,
+        mut cache,
+        hgt_short_global_groom()?,
+        hgt_short_global_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let scpu = CpuGroomSolver.new(
+        hgt_short_global_groom()?,
+        hgt_short_global_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let sgin_col = hgt_short_global_colliders()?
+    let sgin = StepInput.new(move sgin_col)
+    sgin.wind = .Some([0.2f32, 0.0f32, 0.0f32])
+    let scin_col = hgt_short_global_colliders()?
+    let scin = StepInput.new(move scin_col)
+    scin.wind = .Some([0.2f32, 0.0f32, 0.0f32])
+    let sgframe = sgpu.step(mut runner, sgin)?
+    let scframe = scpu.step(scin)?
+    if !hgt_finite_points(sgframe.points)
+        || !(hgt_max_point_dist(sgframe.points, scframe.points) <= 5.0e-4f32) {
+        fail err_gpu("short global solve CPU/GPU mismatch")
+    }
+    let sp = hgt_settle_params(100u32, 2.0e-4f32)
+    let srep_col = hgt_short_global_colliders()?
+    let srep_in = StepInput.new(move srep_col)
+    let sreport = settle_gpu(
+        mut runner,
+        mut cache,
+        hgt_short_global_groom()?,
+        hgt_short_global_settings(),
+        srep_in,
+        sp,
+    )?
+    let screp_col = hgt_short_global_colliders()?
+    let screp_in = StepInput.new(move screp_col)
+    let screport = settle_cpu(
+        hgt_short_global_groom()?,
+        hgt_short_global_settings(),
+        screp_in,
+        sp,
+    )?
+    if !sreport.converged {
+        fail err_gpu("short global settle did not converge gpu=${sreport.converged} cpu=${screport.converged} steps=${sreport.steps}")
+    }
+    if sreport.steps == 0u32
+        || sreport.steps > sp.max_steps
+        || sreport.points.len() != short_ref.point_count()
+        || !hgt_finite_points(sreport.points)
+        || !hgt_finite_points(screport.points) {
+        fail err_gpu("short global settle returned malformed report")
+    }
+    if !(sreport.peak_strain < 1.0e-3f32) || !(sreport.max_penetration < 1.0e-3f32) {
+        fail err_gpu("short global settle exceeded strain/penetration budget")
+    }
+    if !hgt_points_clear(hgt_short_global_colliders()?, sreport.points, 1.0e-3f32) {
+        fail err_gpu("short global settle penetrated colliders")
+    }
+    if !(hgt_max_point_dist(sreport.points, screport.points) <= 5.0e-4f32) {
+        fail err_gpu("short global settle CPU/GPU mismatch")
+    }
+    GroomSolver.destroy(move sgpu, mut runner)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Multi-layer child interpolation fixtures
+// ---------------------------------------------------------------------------
+
+priv fn hgt_build_interp() -> (Groom, Vec<[f32; 3]>, SkinMesh, Vec<FurLayer>, SurfaceMaps) fails { Error } {
+    let (sv, st) = hgt_uv_sphere([0.0f32, 0.0f32, 0.0f32], 0.1f32, 12u32, 16u32)
+    let skin = SkinMesh.new(move sv, move st)?
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(6u64)
+    let s = 0u64
+    while s < 6u64 {
+        let ang = s.to_f32() * std.f32.TAU / 6.0f32
+        let sc = std.f32.sin_cos(ang)
+        let outer = [0.045f32 * sc.1, 0.045f32 * sc.0, 0.08940f32]
+        let inner = [0.008f32 * sc.1, 0.008f32 * sc.0, 0.020f32]
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(7u64)
+        let i = 0u64
+        while i < 7u64 {
+            let t = i.to_f32() / 6.0f32
+            pts.push([
+                outer[0u64] * (1.0f32 - t) + inner[0u64] * t,
+                outer[1u64] * (1.0f32 - t) + inner[1u64] * t,
+                outer[2u64] * (1.0f32 - t) + inner[2u64] * t,
+            ])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    let groom = Groom.from_strands(strands, 0.0005f32, 0.0001f32)?
+    let guide_points = groom.points.clone()
+    let l0 = FurLayer.undercoat(30u32)
+    l0.clump = 0.35f32
+    l0.clump_power = 1.4f32
+    l0.curl_amplitude = 0.0006f32
+    l0.curl_frequency = 2.5f32
+    l0.kink_amplitude = 0.001f32
+    l0.kink_frequency = 4.0f32
+    l0.frizz = 0.0008f32
+    l0.max_guides = 3u32
+    l0.seed = 0x51A71111u64
+    let l1 = FurLayer.guard(30u32)
+    l1.clump = 0.5f32
+    l1.clump_power = 1.6f32
+    l1.curl_amplitude = 0.0012f32
+    l1.curl_frequency = 1.8f32
+    l1.kink_amplitude = 0.0f32
+    l1.kink_frequency = 0.0f32
+    l1.frizz = 0.0006f32
+    l1.max_guides = 2u32
+    l1.seed = 0x51A72222u64
+    let l2 = FurLayer.whisker()
+    l2.seed = 0x51A73333u64
+    let l3 = FurLayer.hair(50u32)
+    l3.clump = 0.35f32
+    l3.clump_power = 1.5f32
+    l3.frizz = 0.001f32
+    l3.max_guides = 3u32
+    l3.seed = 0x51A74444u64
+    let layers: Vec<FurLayer> = Vec.with_capacity<FurLayer>(4u64)
+    layers.push(l0)
+    layers.push(l1)
+    layers.push(l2)
+    layers.push(l3)
+    let maps = SurfaceMaps.default()
+    (groom, guide_points, skin, layers, maps)
+}
+
+priv fn hgt_skin_mesh_colliders(skin: SkinMesh) -> Colliders fails { Error } {
+    let positions = skin.positions.clone()
+    let triangles = skin.triangles.clone()
+    let mesh = MeshCollider.new(move positions, move triangles, false)?
+    mesh.max_penetration_depth = 0.2f32
+    let col = Colliders.default()
+    col.mesh = .Some(mesh)
+    col
+}
+
+priv fn hgt_deform_guides(gp: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(gp.len())
+    let i = 0u64
+    while i < gp.len() {
+        let fi = i.to_f32()
+        let p = gp[i]
+        out.push([
+            p[0] + 0.0015f32 * std.f32.sin(0.31f32 * fi),
+            p[1] + 0.0015f32 * std.f32.cos(0.23f32 * fi),
+            p[2] + 0.0010f32 * std.f32.sin(0.17f32 * fi),
+        ])
+        i += 1u64
+    }
+    out
+}
+
+priv fn hgt_curves_match(a: ChildCurves, b: ChildCurves, tol: f32) -> bool {
+    if a.strand_count() != b.strand_count()
+        || a.point_count() != b.point_count()
+        || a.offsets.len() != b.offsets.len()
+        || a.points.len() != b.points.len()
+        || a.radii.len() != b.radii.len()
+        || a.surface_uv.len() != b.surface_uv.len()
+        || a.layer_ids.len() != b.layer_ids.len()
+        || a.part_ids.len() != b.part_ids.len()
+        || a.random.len() != b.random.len()
+        || a.root_tris.len() != b.root_tris.len()
+        || a.root_bary.len() != b.root_bary.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.offsets.len() {
+        if a.offsets[i] != b.offsets[i] {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.points.len() {
+        if v3_distance(a.points[i], b.points[i]) > tol {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.radii.len() {
+        if std.f32.abs(a.radii[i] - b.radii[i]) > tol {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.surface_uv.len() {
+        let u = a.surface_uv[i]
+        let v = b.surface_uv[i]
+        if std.f32.abs(u[0] - v[0]) > tol || std.f32.abs(u[1] - v[1]) > tol {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.layer_ids.len() {
+        if a.layer_ids[i] != b.layer_ids[i] {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.part_ids.len() {
+        if a.part_ids[i] != b.part_ids[i] {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.random.len() {
+        if std.f32.abs(a.random[i] - b.random[i]) > tol {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.root_tris.len() {
+        if a.root_tris[i] != b.root_tris[i] {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.root_bary.len() {
+        let u = a.root_bary[i]
+        let v = b.root_bary[i]
+        if std.f32.abs(u[0] - v[0]) > tol || std.f32.abs(u[1] - v[1]) > tol {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hgt_check_interp() -> bool needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+
+    let (gg, gpg, skg, lg, mg) = hgt_build_interp()?
+    let curves_gpu = interpolate_children_gpu(mut runner, mut cache, gg, gpg, skg, mg, lg)?
+    let (gc, gpc, skc, lc, mc) = hgt_build_interp()?
+    let curves_cpu = interpolate_children_cpu(gc, gpc, skc, mc, lc)?
+    if curves_gpu.strand_count() <= 100u64 || curves_cpu.strand_count() <= 100u64 {
+        fail err_gpu("interp fixture must exceed 100 children for multi-workgroup dispatch")
+    }
+    if curves_gpu.strand_count() != 116u64 {
+        fail err_gpu("interp child count mismatch=${curves_gpu.strand_count()}")
+    }
+    if !hgt_curves_match(curves_gpu.clone(), curves_cpu.clone(), 1.0e-5f32) {
+        fail err_gpu("interpolate_children_gpu CPU/GPU mismatch")
+    }
+    let layer_counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let li = 0u64
+    while li < curves_gpu.layer_ids.len() {
+        let id = curves_gpu.layer_ids[li].to_u64()
+        if id < 4u64 {
+            layer_counts[id] = layer_counts[id] + 1u64
+        }
+        li += 1u64
+    }
+    if layer_counts[0u64] != 30u64
+        || layer_counts[1u64] != 30u64
+        || layer_counts[2u64] != 6u64
+        || layer_counts[3u64] != 50u64 {
+        fail err_gpu("interp layer counts mismatch")
+    }
+    let si = 0u64
+    while si < curves_gpu.strand_count() {
+        let a = curves_gpu.offsets[si].to_u64()
+        let b = curves_gpu.offsets[si + 1u64].to_u64()
+        if b <= a || b > curves_gpu.points.len() {
+            fail err_gpu("interp bad strand offsets")
+        }
+        if !(curves_gpu.radii[a] > curves_gpu.radii[b - 1u64]) {
+            fail err_gpu("interp radii did not taper")
+        }
+        si += 1u64
+    }
+    if !hgt_finite_points(curves_gpu.points) {
+        fail err_gpu("interp GPU curves non-finite")
+    }
+
+    // Resident GpuChildEvaluator vs CPU binding, including an animated guide frame.
+    let (ge, gpe, ske, le, me) = hgt_build_interp()?
+    let binding = ChildBinding.build(ge, gpe, ske, me, le)?
+    let evaluator = GpuChildEvaluator.new(mut runner, mut cache, binding)?
+    let eval_orig = evaluator.eval(mut runner, gpe.clone())?
+    if !hgt_curves_match(eval_orig.clone(), curves_cpu.clone(), 1.0e-5f32) {
+        fail err_gpu("GpuChildEvaluator original frame mismatch")
+    }
+    let deformed = hgt_deform_guides(gpe.clone())
+    let eval_anim = evaluator.eval(mut runner, deformed.clone())?
+    let (gb, gpb, skb, lb, mb) = hgt_build_interp()?
+    let binding_cpu = ChildBinding.build(gb, gpb, skb, mb, lb)?
+    let anim_cpu = binding_cpu.eval_cpu(deformed.clone())?
+    if !hgt_curves_match(eval_anim.clone(), anim_cpu.clone(), 1.0e-5f32) {
+        fail err_gpu("GpuChildEvaluator animated frame mismatch")
+    }
+    if !hgt_finite_points(eval_anim.points) {
+        fail err_gpu("GpuChildEvaluator animated frame non-finite")
+    }
+    GpuChildEvaluator.destroy(move evaluator, mut runner)
+
+    // Clamp children outside the closed skin and verify no point remains inside.
+    let (gs, gps, sks, ls, ms) = hgt_build_interp()?
+    let clamped_curves = interpolate_children_gpu(mut runner, mut cache, gs, gps, sks, ms, ls)?
+    let (gk_unused, gpk_unused, sk_check, lk_unused, mk_unused) = hgt_build_interp()?
+    let check_col = hgt_skin_mesh_colliders(sk_check)?
+    let before = 0u64
+    let pi = 0u64
+    while pi < clamped_curves.points.len() {
+        if hgt_mesh_under(check_col, clamped_curves.points[pi]) {
+            before = before + 1u64
+        }
+        pi += 1u64
+    }
+    if !(before > 0u64) {
+        fail err_gpu("clamp fixture expected under-skin points")
+    }
+    let clamped = clamped_curves.clone()
+    let lifted = clamp_children_outside_skin(mut clamped_curves, sks, 2.0e-4f32, 0.2f32)?
+    let after = 0u64
+    let pj = 0u64
+    while pj < clamped_curves.points.len() {
+        if hgt_mesh_under(check_col, clamped_curves.points[pj]) {
+            after = after + 1u64
+        }
+        pj += 1u64
+    }
+    if !(lifted > 0u64) || after != 0u64 || !hgt_finite_points(clamped_curves.points) {
+        fail err_gpu("clamp children left under-skin points lifted=${lifted} remaining=${after}")
+    }
+    if clamped.points.len() != clamped_curves.points.len() {
+        fail err_gpu("clamp children changed point count")
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic persistent buffer growth fixtures
+// ---------------------------------------------------------------------------
+
+priv fn hgt_growth_settings() -> GroomSettings {
+    let s = GroomSettings.default()
+    s.substeps = 3u32
+    s.iterations = 4u32
+    s.bend_compliance = 0.004f32
+    s.root_stiffness = 0.15f32
+    s.margin = 0.0012f32
+    s.air_density = 0.0f32
+    s
+}
+
+priv fn hgt_growth_colliders(stage: u32) -> Colliders fails { Error } {
+    if stage == 0u32 {
+        return Colliders.default()
+    }
+    if stage == 1u32 {
+        return hgt_colliders_head()?
+    }
+    let (vp, vf) = hgt_uv_sphere([0.0f32, 0.0f32, -0.03f32], 0.09f32, 16u32, 24u32)
+    let mesh = MeshCollider.new(move vp, move vf, false)?
+    let spheres: Vec<SphereCollider> = Vec.new<SphereCollider>()
+    spheres.push(SphereCollider.stationary([0.12f32, 0.0f32, 0.03f32], 0.03f32))
+    let capsules: Vec<CapsuleCollider> = Vec.new<CapsuleCollider>()
+    capsules.push(CapsuleCollider.stationary(
+        [-0.14f32, 0.0f32, 0.05f32],
+        [-0.14f32, 0.0f32, 0.12f32],
+        0.025f32,
+    ))
+    Colliders { spheres: spheres, capsules: capsules, mesh: .Some(mesh) }
+}
+
+priv fn hgt_check_growth() -> bool needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let groom_ref = hgt_short_groom()?
+    let gpu = GroomSolver.new(
+        mut runner,
+        mut cache,
+        hgt_short_groom()?,
+        hgt_growth_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let cpu = CpuGroomSolver.new(
+        hgt_short_groom()?,
+        hgt_growth_settings(),
+        RigidFrame.default(),
+        .None,
+    )?
+    let worst = 0.0f32
+    let last_pts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let last_pen = 0.0f32
+    let stage = 0u32
+    while stage < 3u32 {
+        let frames = if stage == 0u32 { 2u32 } else { 3u32 }
+        let it = 0u32
+        while it < frames {
+            let gcol = hgt_growth_colliders(stage)?
+            let ccol = hgt_growth_colliders(stage)?
+            let gf = gpu.step(mut runner, StepInput.new(move gcol))?
+            let cf = cpu.step(StepInput.new(move ccol))?
+            if gf.points.len() != groom_ref.point_count()
+                || !hgt_finite_points(gf.points)
+                || !hgt_finite_points(cf.points) {
+                fail err_gpu("dynamic growth stage ${stage} invalid points")
+            }
+            worst = std.f32.max(worst, hgt_max_point_dist(gf.points, cf.points))
+            if stage == 2u32 && it + 1u32 == frames {
+                last_pts.clear()
+                let pi = 0u64
+                while pi < gf.points.len() {
+                    last_pts.push(gf.points[pi])
+                    pi += 1u64
+                }
+                last_pen = gf.diagnostics.max_penetration
+            }
+            it += 1u32
+        }
+        stage += 1u32
+    }
+    if !(worst <= 5.0e-4f32) {
+        fail err_gpu("dynamic growth CPU/GPU mismatch=${worst}")
+    }
+    if !(last_pen < 1.0e-3f32) {
+        fail err_gpu("dynamic growth max penetration=${last_pen}")
+    }
+    if !hgt_points_clear(hgt_growth_colliders(2u32)?, last_pts, 1.0e-3f32) {
+        fail err_gpu("dynamic growth final frame penetrated grown collider set")
+    }
+    GroomSolver.destroy(move gpu, mut runner)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Suite entry points and OS wrappers
+// ---------------------------------------------------------------------------
+
+priv fn hgt_rods_suite() needs { graphics.gpu.Gpu } {
+    let ok = try { hgt_check_rods()? } catch {
+        e => {
+            let _ = dbg("HGT ERR rods: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hgt_short_wg_suite() needs { graphics.gpu.Gpu } {
+    let ok = try { hgt_check_short_wg()? } catch {
+        e => {
+            let _ = dbg("HGT ERR short_wg: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hgt_global_settle_suite() needs { graphics.gpu.Gpu } {
+    let ok = try { hgt_check_global_settle()? } catch {
+        e => {
+            let _ = dbg("HGT ERR global_settle: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hgt_interp_suite() needs { graphics.gpu.Gpu } {
+    let ok = try { hgt_check_interp()? } catch {
+        e => {
+            let _ = dbg("HGT ERR interp: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hgt_growth_suite() needs { graphics.gpu.Gpu } {
+    let ok = try { hgt_check_growth()? } catch {
+        e => {
+            let _ = dbg("HGT ERR growth: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair gpu rods legacy" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hgt_rods_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair gpu rods legacy" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_rods_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair gpu rods legacy" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_rods_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair gpu short wg settle" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hgt_short_wg_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair gpu short wg settle" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_short_wg_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair gpu short wg settle" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_short_wg_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair gpu global settle" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hgt_global_settle_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair gpu global settle" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_global_settle_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair gpu global settle" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_global_settle_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair gpu interp children" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hgt_interp_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair gpu interp children" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_interp_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair gpu interp children" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_interp_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair gpu dynamic growth" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hgt_growth_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair gpu dynamic growth" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_growth_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair gpu dynamic growth" {
+    let require_gpu = provide { std.sys.SystemEnv } { hgt_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hgt_growth_suite()
+        }
+    }
+}

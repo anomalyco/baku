@@ -1,0 +1,877 @@
+namespace ba_rigid_gpu
+
+// Pure-CPU tests for the rigid-body solver: convex hull construction and
+// validation, host packing (mass properties, keyframes, input validation),
+// budget accounting, compute program manifests and small end-to-end CPU solves.
+// Real Metal/Vulkan execution tests live in blood/ba-gpu/gpu_tests.blood.
+
+priv fn rt_approx(a: f32, b: f32, eps: f32) {
+    assert std.f32.abs(a - b) <= eps
+}
+
+priv fn rt_bits(words: [u32], i: u64) -> f32 {
+    std.f32.from_bits(words[i])
+}
+
+priv fn rt_sphere(radius: f32, pos: [f32; 3], mass: f32) -> Body {
+    let shape = Shape.Sphere { radius: radius }
+    Body.new(move shape, pos, mass)
+}
+
+priv fn rt_box(half: [f32; 3], pos: [f32; 3], mass: f32) -> Body {
+    let shape = Shape.Box { half: half }
+    Body.new(move shape, pos, mass)
+}
+
+priv fn rt_hull_body(vertices: Vec<[f32; 3]>, faces: Vec<[u32; 3]>, pos: [f32; 3], mass: f32) -> Body {
+    let shape = Shape.Hull { vertices: vertices.clone(), faces: faces.clone() }
+    Body.new(move shape, pos, mass)
+}
+
+priv fn rt_mesh_body(vertices: Vec<[f32; 3]>, faces: Vec<[u32; 3]>, pos: [f32; 3], mass: f32) -> Body {
+    let shape = Shape.Mesh { vertices: vertices.clone(), faces: faces.clone() }
+    Body.new(move shape, pos, mass)
+}
+
+priv fn rt_one(body: Body) -> Vec<Body> {
+    let v = Vec.new<Body>()
+    v.push(body.clone())
+    v
+}
+
+priv fn rt_floor() -> Body {
+    rt_box([20.0f32, 20.0f32, 0.01f32], [0.0f32, 0.0f32, -0.01f32], 0.0f32)
+}
+
+priv fn rt_settings(frames: u32, fps: f32, substeps: u32, iterations: u32, gravity: [f32; 3]) -> Settings {
+    let s = Settings.default()
+    s.frames = frames
+    s.fps = fps
+    s.substeps = substeps
+    s.iterations = iterations
+    s.gravity = gravity
+    s
+}
+
+priv fn rt_tetra_verts() -> Vec<[f32; 3]> {
+    let v = Vec.new<[f32; 3]>()
+    v.push([0.0f32, 0.0f32, 0.0f32])
+    v.push([1.0f32, 0.0f32, 0.0f32])
+    v.push([0.0f32, 1.0f32, 0.0f32])
+    v.push([0.0f32, 0.0f32, 1.0f32])
+    v
+}
+
+priv fn rt_tetra_outward() -> Vec<[u32; 3]> {
+    let f = Vec.new<[u32; 3]>()
+    f.push([0u32, 2u32, 1u32])
+    f.push([0u32, 1u32, 3u32])
+    f.push([1u32, 2u32, 3u32])
+    f.push([0u32, 3u32, 2u32])
+    f
+}
+
+priv fn rt_tetra_inward() -> Vec<[u32; 3]> {
+    let f = Vec.new<[u32; 3]>()
+    f.push([0u32, 1u32, 2u32])
+    f.push([0u32, 3u32, 1u32])
+    f.push([1u32, 3u32, 2u32])
+    f.push([0u32, 2u32, 3u32])
+    f
+}
+
+priv fn rt_hull_rejects(pts: Vec<[f32; 3]>) -> bool {
+    try {
+        let _ = Shape.convex_hull(pts.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_pack_rejects(bodies: Vec<Body>, s: Settings) -> bool {
+    try {
+        let _ = pack_bodies(bodies.view_of(), s)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_estimate_rejects(bodies: Vec<Body>, s: Settings) -> bool {
+    try {
+        let _ = estimate_bytes(bodies.view_of(), s)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_is_storage_kind(kind: graphics.shaders.BindingKind) -> bool {
+    kind == .StorageBufferRo || kind == .StorageBufferRw || kind == .AtomicBufferU32 || kind == .AtomicBufferI32
+}
+
+priv fn rt_check_program(name: str, prog: graphics.shaders.ComputeProgram) fails { graphics.dispatch.manifest.Error } {
+    let threads = prog.threads()
+    assert threads[0u64] == 64u32
+    assert threads[1u64] == 1u32
+    assert threads[2u64] == 1u32
+    assert prog.is_precise_all()
+
+    let m = prog.manifest()
+    assert m.workgroup_size.x == 64u32
+    assert m.workgroup_size.y == 1u32
+    assert m.workgroup_size.z == 1u32
+    assert m.precise
+    assert m.input_lanes * 4u64 <= 64u64
+
+    let storage = 0u32
+    for i in 0u64..m.bindings.len() {
+        if rt_is_storage_kind(m.bindings[i].kind) {
+            storage += 1u32
+        }
+    }
+    assert storage <= 8u32
+
+    let sig = graphics.dispatch.manifest.kernel("rigid.${name}", m)?
+    assert sig.workgroup[0u64] == 64u32
+    assert sig.workgroup[1u64] == 1u32
+    assert sig.workgroup[2u64] == 1u32
+    assert sig.params_size <= 64u64
+}
+
+test "hull interior duplicate points compact to tetrahedron and dents fail validation" {
+    let pts = Vec.new<[f32; 3]>()
+    pts.push([0.0f32, 0.0f32, 0.0f32])
+    pts.push([1.0f32, 0.0f32, 0.0f32])
+    pts.push([0.0f32, 1.0f32, 0.0f32])
+    pts.push([0.0f32, 0.0f32, 1.0f32])
+    pts.push([0.2f32, 0.2f32, 0.2f32])
+    pts.push([0.0f32, 0.0f32, 1.0f32])
+    let shape = Shape.convex_hull(pts.view_of())?
+    match shape {
+        .Hull { vertices, faces } => {
+            assert vertices.len() == 4u64
+            assert faces.len() == 4u64
+            let good_body = rt_hull_body(vertices, faces, [0.0f32, 0.0f32, 0.0f32], 1.0f32)
+            let good_bodies = rt_one(good_body)
+            let packed = pack_bodies(good_bodies.view_of(), Settings.default())?
+            assert packed.shape_counts[3u64] == 1u64
+            assert packed.has_poly
+            let dent_vertices = vertices.clone()
+            dent_vertices.push([2.0f32, 2.0f32, 2.0f32])
+            assert rt_pack_rejects(rt_one(rt_hull_body(dent_vertices, faces, [0.0f32, 0.0f32, 0.0f32], 1.0f32)), Settings.default())
+        },
+        _ => assert false,
+    }
+}
+
+test "hull rejects degenerate coplanar too few and inward shapes" {
+    let empty = Vec.new<[f32; 3]>()
+    assert rt_hull_rejects(empty)
+
+    let three: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    assert rt_hull_rejects(three)
+
+    let coplanar: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    assert rt_hull_rejects(coplanar)
+
+    let collinear: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+        [3.0f32, 0.0f32, 0.0f32],
+    ]
+    assert rt_hull_rejects(collinear)
+
+    let same: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    assert rt_hull_rejects(same)
+
+    let nan_pts: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, std.f32.NAN],
+    ]
+    assert rt_hull_rejects(nan_pts)
+
+    // Outward tetrahedron validates; reversing winding is rejected.
+    let verts = rt_tetra_verts()
+    let outward = rt_tetra_outward()
+    let inward = rt_tetra_inward()
+    let valid = try {
+        let _ = hull_validate(verts.view_of(), outward.view_of())?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert valid
+    let bad = try {
+        let _ = hull_validate(verts.view_of(), inward.view_of())?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert !bad
+    assert rt_pack_rejects(rt_one(rt_hull_body(verts, inward, [0.0f32, 0.0f32, 0.0f32], 1.0f32)), Settings.default())
+    let closed_body = rt_hull_body(verts, outward, [0.0f32, 0.0f32, 0.0f32], 1.0f32)
+    let closed_bodies = rt_one(closed_body)
+    let closed = pack_bodies(closed_bodies.view_of(), Settings.default())?
+    assert closed.shape_counts[3u64] == 1u64
+}
+
+test "hull builds sphere point clouds beyond 64 faces with no arbitrary face cap" {
+    let pts = Vec.new<[f32; 3]>()
+    let count: u32 = 100u32
+    let i: u32 = 0u32
+    while i < count {
+        let fi = std.u32.to_f32(i)
+        let fn_ = std.u32.to_f32(count)
+        let z = 1.0f32 - 2.0f32 * (fi + 0.5f32) / fn_
+        let r = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - z * z))
+        let theta = 2.3999632f32 * fi
+        pts.push([r * std.f32.cos(theta), r * std.f32.sin(theta), z])
+        i = i + 1u32
+    }
+    let shape = Shape.convex_hull(pts.view_of())?
+    match shape {
+        .Hull { vertices, faces } => {
+            assert faces.len() > 64u64
+            assert vertices.len() > 32u64
+            let s = Settings.default()
+            s.frames = 1u32
+            s.substeps = 1u32
+            let hull_body = rt_hull_body(vertices, faces, [0.0f32, 0.0f32, 0.0f32], 1.0f32)
+            let hull_bodies = rt_one(hull_body)
+            let packed = pack_bodies(hull_bodies.view_of(), s)?
+            assert packed.has_poly
+            assert packed.shape_counts[3u64] == 1u64
+        },
+        _ => assert false,
+    }
+}
+
+test "pack sphere box mass properties and radii" {
+    let bodies = Vec.new<Body>()
+    bodies.push(rt_sphere(2.0f32, [1.0f32, 2.0f32, 3.0f32], 5.0f32))
+    bodies.push(rt_box([1.0f32, 2.0f32, 3.0f32], [0.0f32, 0.0f32, 0.0f32], 6.0f32))
+    let p = pack_bodies(bodies.view_of(), Settings.default())?
+    assert p.info.len() == 48u64
+    assert p.states.len() == 32u64
+    assert p.shape_counts[0u64] == 1u64
+    assert p.shape_counts[1u64] == 1u64
+    assert !p.has_poly
+    assert p.info[20u64] == 0u32
+    let inv_i = 1.0f32 / (0.4f32 * 5.0f32 * 4.0f32)
+    rt_approx(rt_bits(p.info.view_of(), 8u64), inv_i, 1.0e-5f32)
+    rt_approx(rt_bits(p.info.view_of(), 13u64), inv_i, 1.0e-5f32)
+    rt_approx(rt_bits(p.info.view_of(), 18u64), inv_i, 1.0e-5f32)
+    rt_approx(p.radii[0u64], 2.0f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.states.view_of(), 0u64), 1.0f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.states.view_of(), 3u64), 0.2f32, 1.0e-6f32)
+    assert p.info[24u64 + 20u64] == 1u32
+    rt_approx(rt_bits(p.info.view_of(), 24u64 + 0u64), 1.0f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.info.view_of(), 24u64 + 1u64), 2.0f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.info.view_of(), 24u64 + 2u64), 3.0f32, 1.0e-6f32)
+    let ixx = 6.0f32 / 3.0f32 * (4.0f32 + 9.0f32)
+    rt_approx(rt_bits(p.info.view_of(), 24u64 + 8u64), 1.0f32 / ixx, 1.0e-6f32)
+}
+
+test "pack tetrahedron centroid inertia triangles and bounding" {
+    let body = rt_hull_body(rt_tetra_verts(), rt_tetra_outward(), [10.0f32, 0.0f32, 0.0f32], 1.0f32)
+    let bodies = rt_one(body)
+    let p = pack_bodies(bodies.view_of(), Settings.default())?
+    rt_approx(rt_bits(p.info.view_of(), 11u64), 0.25f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.info.view_of(), 15u64), 0.25f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.info.view_of(), 19u64), 0.25f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.states.view_of(), 0u64), 10.25f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.info.view_of(), 8u64), 14.0f32, 1.0e-4f32)
+    rt_approx(rt_bits(p.info.view_of(), 9u64), -2.0f32, 1.0e-4f32)
+    assert p.triangles.len() == 48u64
+    assert p.info[21u64] == 0u32
+    assert p.info[22u64] == 4u32
+    rt_approx(p.coms[0u64][0u64], 0.25f32, 1.0e-6f32)
+    rt_approx(p.coms[0u64][1u64], 0.25f32, 1.0e-6f32)
+    rt_approx(p.coms[0u64][2u64], 0.25f32, 1.0e-6f32)
+    assert p.radii[0u64] > 0.8f32 && p.radii[0u64] < 0.9f32
+}
+
+test "pack keyframes normalized and offsets across multiple kinematic bodies" {
+    let qz = 0.5f32
+    let pose0 = Pose {
+        position: [1.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+    let pose1 = Pose {
+        position: [2.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, std.f32.sin(qz * 0.5f32), std.f32.cos(qz * 0.5f32)],
+    }
+    let pose2 = Pose {
+        position: [3.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+    let pose3 = Pose {
+        position: [4.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+    let b0 = rt_sphere(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    b0.keyframes.push(pose0)
+    b0.keyframes.push(pose1)
+    let b1 = rt_box([1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    b1.keyframes.push(pose2)
+    b1.keyframes.push(pose3)
+    let bodies = Vec.new<Body>()
+    bodies.push(move b0)
+    bodies.push(move b1)
+    let s = Settings.default()
+    s.frames = 2u32
+    let p = pack_bodies(bodies.view_of(), s)?
+    assert p.keys.len() == 32u64
+    assert p.info[23u64] == 1u32
+    assert p.info[24u64 + 23u64] == 5u32
+    rt_approx(rt_bits(p.keys.view_of(), 0u64), 1.0f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.keys.view_of(), 8u64), 2.0f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.keys.view_of(), 14u64), std.f32.sin(qz * 0.5f32), 1.0e-5f32)
+    rt_approx(rt_bits(p.keys.view_of(), 15u64), std.f32.cos(qz * 0.5f32), 1.0e-5f32)
+    rt_approx(rt_bits(p.keys.view_of(), 16u64), 3.0f32, 1.0e-6f32)
+    rt_approx(rt_bits(p.keys.view_of(), 24u64), 4.0f32, 1.0e-6f32)
+}
+
+test "pack rejects bad shapes transforms meshes and keyframes" {
+    let base_settings = Settings.default()
+
+    assert rt_pack_rejects(rt_one(rt_sphere(0.0f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+    assert rt_pack_rejects(rt_one(rt_sphere(std.f32.NAN, [0.0f32, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+    assert rt_pack_rejects(rt_one(rt_sphere(1.0f32, [std.f32.NAN, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+    assert rt_pack_rejects(rt_one(rt_box([1.0f32, -1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+
+    let cap_shape = Shape.Capsule { radius: 1.0f32, half_segment: -1.0f32 }
+    assert rt_pack_rejects(rt_one(Body.new(move cap_shape, [0.0f32, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+
+    let zero_rot_shape = Shape.Sphere { radius: 1.0f32 }
+    let zero_rot = Body.new(move zero_rot_shape, [0.0f32, 0.0f32, 0.0f32], 1.0f32)
+    zero_rot.rotation = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert rt_pack_rejects(rt_one(zero_rot), base_settings)
+
+    assert rt_pack_rejects(rt_one(rt_hull_body(rt_tetra_verts(), rt_tetra_inward(), [0.0f32, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+
+    // Open hull faces are not a closed manifold.
+    let open_faces = Vec.new<[u32; 3]>()
+    let outward = rt_tetra_outward()
+    open_faces.push(outward[0u64])
+    open_faces.push(outward[1u64])
+    open_faces.push(outward[2u64])
+    assert rt_pack_rejects(rt_one(rt_hull_body(rt_tetra_verts(), open_faces, [0.0f32, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+
+    // Out-of-range mesh index.
+    let oob_faces = Vec.new<[u32; 3]>()
+    oob_faces.push([0u32, 1u32, 9u32])
+    assert rt_pack_rejects(rt_one(rt_mesh_body(rt_tetra_verts(), oob_faces, [0.0f32, 0.0f32, 0.0f32], 0.0f32)), base_settings)
+
+    // Dynamic triangle mesh is rejected; static mesh is accepted.
+    assert rt_pack_rejects(rt_one(rt_mesh_body(rt_tetra_verts(), rt_tetra_outward(), [0.0f32, 0.0f32, 0.0f32], 1.0f32)), base_settings)
+    let static_body = rt_mesh_body(rt_tetra_verts(), rt_tetra_outward(), [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    let static_bodies = rt_one(static_body)
+    let static_mesh = pack_bodies(static_bodies.view_of(), base_settings)?
+    assert static_mesh.shape_counts[4u64] == 1u64
+    assert static_mesh.has_poly
+
+    // Keyframe count must equal settings.frames, and keyed bodies must have mass 0.
+    let p0 = Pose { position: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let p1 = Pose { position: [1.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let keyed = rt_sphere(1.0f32, [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    keyed.keyframes.push(p0)
+    keyed.keyframes.push(p1)
+    let s3 = Settings.default()
+    s3.frames = 3u32
+    assert rt_pack_rejects(rt_one(keyed), s3)
+    let keyed_mass = rt_sphere(1.0f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32)
+    keyed_mass.keyframes.push(p0)
+    keyed_mass.keyframes.push(p1)
+    let s2 = Settings.default()
+    s2.frames = 2u32
+    assert rt_pack_rejects(rt_one(keyed_mass), s2)
+}
+
+test "estimate_bytes enforces budget and real invariants without arbitrary caps" {
+    let objects = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 3.0f32], 1.0f32))
+    let s = Settings.default()
+    let bytes = estimate_bytes(objects.view_of(), s)?
+    assert bytes > 0u64
+
+    let s_tight = s
+    s_tight.budget_bytes = bytes - 1u64
+    assert rt_estimate_rejects(objects, s_tight)
+
+    let s_exact = s
+    s_exact.budget_bytes = bytes
+    assert estimate_bytes(objects.view_of(), s_exact)? == bytes
+
+    // u32::MAX frames overflows/overruns the default budget cleanly, never traps.
+    let s_max_frames = s
+    s_max_frames.frames = std.u32.MAX
+    assert rt_estimate_rejects(objects, s_max_frames)
+
+    // Overflowing u64 products return an error cleanly instead of trapping.
+    let s_overflow = s
+    s_overflow.frames = std.u32.MAX
+    s_overflow.substeps = std.u32.MAX
+    s_overflow.budget_bytes = std.u64.MAX
+    assert rt_estimate_rejects(objects, s_overflow)
+
+    let empty = Vec.new<Body>()
+    assert rt_estimate_rejects(empty, s)
+
+    let s_frames0 = s
+    s_frames0.frames = 0u32
+    assert rt_estimate_rejects(objects, s_frames0)
+
+    let s_sub0 = s
+    s_sub0.substeps = 0u32
+    assert rt_estimate_rejects(objects, s_sub0)
+
+    let s_iter0 = s
+    s_iter0.iterations = 0u32
+    assert rt_estimate_rejects(objects, s_iter0)
+
+    let s_fps0 = s
+    s_fps0.fps = 0.0f32
+    assert rt_estimate_rejects(objects, s_fps0)
+
+    let s_fps_neg = s
+    s_fps_neg.fps = -1.0f32
+    assert rt_estimate_rejects(objects, s_fps_neg)
+
+    let s_fps_nan = s
+    s_fps_nan.fps = std.f32.NAN
+    assert rt_estimate_rejects(objects, s_fps_nan)
+
+    let s_fps_inf = s
+    s_fps_inf.fps = std.f32.INFINITY
+    assert rt_estimate_rejects(objects, s_fps_inf)
+
+    let s_grav_nan = s
+    s_grav_nan.gravity = [std.f32.NAN, 0.0f32, 0.0f32]
+    assert rt_estimate_rejects(objects, s_grav_nan)
+
+    // Counts beyond the old 65536-body and 16384-frame ceilings are allowed
+    // when the user-supplied budget covers them.
+    let many = Vec.with_capacity<Body>(65537u64)
+    let bi: u32 = 0u32
+    while bi < 65537u32 {
+        many.push(rt_sphere(0.1f32, [0.0f32, 0.0f32, 0.0f32], 0.0f32))
+        bi = bi + 1u32
+    }
+    let many_s = rt_settings(1u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+    many_s.budget_bytes = std.u64.MAX
+    let many_bytes = estimate_bytes(many.view_of(), many_s)?
+    assert many_bytes > 0u64
+
+    let long_s = rt_settings(16385u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+    long_s.budget_bytes = std.u64.MAX
+    let long_bytes = estimate_bytes(objects.view_of(), long_s)?
+    assert long_bytes > 0u64
+}
+
+test "all six compute programs emit slang and valid manifests" {
+    rt_check_program("clear", prog_clear())?
+    rt_check_program("predict", prog_predict())?
+    rt_check_program("gather_prim", prog_gather_prim())?
+    rt_check_program("gather_full", prog_gather_full())?
+    rt_check_program("project", prog_project())?
+    rt_check_program("record", prog_record())?
+
+    let sources = shader_sources()?
+    assert sources.len() == 6u64
+    let seen = Vec.new<str>()
+    for (name, slang, hash) in sources {
+        seen.push(name.clone())
+        assert slang.len() > 0u64
+        assert slang.contains("pr_params")
+        assert slang.contains("PrParams")
+        assert slang.contains("cs_main")
+        assert hash.len() == 0u64 || hash.len() == 64u64
+    }
+    for expected in ["clear", "predict", "gather_prim", "gather_full", "project", "record"] {
+        assert seen.contains(expected.clone())
+    }
+}
+
+test "solve_cpu freefall matches analytic trajectory" {
+    let bodies = Vec.new<Body>()
+    bodies.push(rt_floor())
+    let ball = rt_sphere(0.25f32, [0.0f32, 0.0f32, 10.0f32], 1.0f32)
+    bodies.push(move ball)
+    let s = rt_settings(4u32, 24.0f32, 2u32, 2u32, [0.0f32, 0.0f32, -9.81f32])
+    let result = solve_cpu(bodies.view_of(), s)?
+    assert result.frames == 4u64
+    assert result.bodies == 2u64
+    assert result.poses.len() == 8u64
+    // Frame zero records the supplied initial state.
+    let f0 = result.at(0u64, 1u64)
+    rt_approx(f0.position[0u64], 0.0f32, 1.0e-5f32)
+    rt_approx(f0.position[1u64], 0.0f32, 1.0e-5f32)
+    rt_approx(f0.position[2u64], 10.0f32, 1.0e-5f32)
+    rt_approx(f0.rotation[3u64], 1.0f32, 1.0e-5f32)
+    let floor_pose = result.at(3u64, 0u64)
+    rt_approx(floor_pose.position[2u64], -0.01f32, 1.0e-5f32)
+    let t = 3.0f32 / 24.0f32
+    let expected_z = 10.0f32 - 4.905f32 * t * t
+    let end = result.at(3u64, 1u64)
+    rt_approx(end.position[2u64], expected_z, 1.0e-3f32)
+    rt_approx(end.position[0u64], 0.0f32, 1.0e-5f32)
+    rt_approx(end.position[1u64], 0.0f32, 1.0e-5f32)
+    let prev = result.at(2u64, 1u64)
+    assert end.position[2u64] < prev.position[2u64]
+}
+
+test "solve_cpu sphere bounces off restitution floor" {
+    let bodies = Vec.new<Body>()
+    let ground = rt_floor()
+    ground.restitution = 1.0f32
+    bodies.push(move ground)
+    let ball = rt_sphere(0.25f32, [0.0f32, 0.0f32, 1.25f32], 1.0f32)
+    ball.velocity = [0.0f32, 0.0f32, -6.0f32]
+    ball.restitution = 1.0f32
+    bodies.push(move ball)
+    let s = rt_settings(10u32, 24.0f32, 4u32, 4u32, [0.0f32, 0.0f32, 0.0f32])
+    let result = solve_cpu(bodies.view_of(), s)?
+    assert result.frames == 10u64
+    let fi: u64 = 1u64
+    while fi < 10u64 {
+        let p = result.at(fi, 1u64)
+        assert p.position[2u64] >= 0.249f32
+        fi = fi + 1u64
+    }
+    let end = result.at(9u64, 1u64)
+    assert end.position[2u64] > 1.0f32
+    let prev = result.at(8u64, 1u64)
+    let vz = (end.position[2u64] - prev.position[2u64]) * 24.0f32
+    assert vz > 2.5f32
+    assert end.position[0u64] > -0.01f32 && end.position[0u64] < 0.01f32
+    assert end.position[1u64] > -0.01f32 && end.position[1u64] < 0.01f32
+}
+
+test "solve_cpu box rests on floor" {
+    let bodies = Vec.new<Body>()
+    bodies.push(rt_floor())
+    let cube = rt_box([0.25f32, 0.25f32, 0.25f32], [0.0f32, 0.0f32, 0.25f32], 1.0f32)
+    bodies.push(move cube)
+    let s = rt_settings(8u32, 24.0f32, 4u32, 4u32, [0.0f32, 0.0f32, -9.81f32])
+    let result = solve_cpu(bodies.view_of(), s)?
+    let fi: u64 = 0u64
+    while fi < 8u64 {
+        let p = result.at(fi, 1u64)
+        assert p.position[2u64] >= 0.24f32 && p.position[2u64] <= 0.26f32
+        assert std.f32.abs(p.position[0u64]) < 0.005f32
+        assert std.f32.abs(p.position[1u64]) < 0.005f32
+        rt_approx(p.rotation[3u64], 1.0f32, 1.0e-3f32)
+        fi = fi + 1u64
+    }
+    let end = result.at(7u64, 1u64)
+    rt_approx(end.position[2u64], 0.25f32, 0.005f32)
+}
+
+test "solve_cpu sphere pair conserves momentum in elastic collision" {
+    let bodies = Vec.new<Body>()
+    let left = rt_sphere(0.25f32, [-0.3f32, 0.0f32, 0.0f32], 1.0f32)
+    left.velocity = [2.0f32, 0.0f32, 0.0f32]
+    left.restitution = 1.0f32
+    let right = rt_sphere(0.25f32, [0.3f32, 0.0f32, 0.0f32], 1.0f32)
+    right.velocity = [-2.0f32, 0.0f32, 0.0f32]
+    right.restitution = 1.0f32
+    bodies.push(move left)
+    bodies.push(move right)
+    let s = rt_settings(8u32, 24.0f32, 4u32, 8u32, [0.0f32, 0.0f32, 0.0f32])
+    let result = solve_cpu(bodies.view_of(), s)?
+    let fi: u64 = 0u64
+    while fi < 8u64 {
+        let a = result.at(fi, 0u64)
+        let b = result.at(fi, 1u64)
+        rt_approx(a.position[0u64] + b.position[0u64], 0.0f32, 1.0e-3f32)
+        rt_approx(a.position[2u64], 0.0f32, 1.0e-4f32)
+        rt_approx(b.position[2u64], 0.0f32, 1.0e-4f32)
+        fi = fi + 1u64
+    }
+    let a0 = result.at(6u64, 0u64)
+    let a1 = result.at(7u64, 0u64)
+    let b0 = result.at(6u64, 1u64)
+    let b1 = result.at(7u64, 1u64)
+    let va = (a1.position[0u64] - a0.position[0u64]) * 24.0f32
+    let vb = (b1.position[0u64] - b0.position[0u64]) * 24.0f32
+    assert std.f32.abs(va + 2.0f32) < 0.1f32
+    assert std.f32.abs(vb - 2.0f32) < 0.1f32
+    assert std.f32.abs(va + vb) < 0.05f32
+}
+
+test "solve_cpu hull on floor and sphere on mesh exercise full narrowphase" {
+    // Convex hull built from cube corners resting on the floor.
+    let pts = Vec.new<[f32; 3]>()
+    let ci: u32 = 0u32
+    while ci < 8u32 {
+        let x = if (ci & 1u32) == 0u32 { -0.25f32 } else { 0.25f32 }
+        let y = if (ci & 2u32) == 0u32 { -0.25f32 } else { 0.25f32 }
+        let z = if (ci & 4u32) == 0u32 { -0.25f32 } else { 0.25f32 }
+        pts.push([x, y, z])
+        ci = ci + 1u32
+    }
+    let hull = Shape.convex_hull(pts.view_of())?
+    let hull_bodies = Vec.new<Body>()
+    hull_bodies.push(rt_floor())
+    hull_bodies.push(Body.new(move hull, [0.0f32, 0.0f32, 0.25f32], 1.0f32))
+    let hull_s = rt_settings(8u32, 24.0f32, 4u32, 4u32, [0.0f32, 0.0f32, -9.81f32])
+    let hull_result = solve_cpu(hull_bodies.view_of(), hull_s)?
+    let hf: u64 = 0u64
+    while hf < 8u64 {
+        let p = hull_result.at(hf, 1u64)
+        assert p.position[2u64] >= 0.2f32
+        hf = hf + 1u64
+    }
+    let hull_end = hull_result.at(7u64, 1u64)
+    rt_approx(hull_end.position[2u64], 0.25f32, 0.01f32)
+    assert std.f32.abs(hull_end.rotation[3u64]) > 0.999f32
+
+    // Static triangle mesh plane with a sphere falling onto it.
+    let mesh_verts = Vec.new<[f32; 3]>()
+    mesh_verts.push([-10.0f32, -10.0f32, 0.0f32])
+    mesh_verts.push([10.0f32, -10.0f32, 0.0f32])
+    mesh_verts.push([0.0f32, 10.0f32, 0.0f32])
+    let mesh_faces = Vec.new<[u32; 3]>()
+    mesh_faces.push([0u32, 1u32, 2u32])
+    let mesh_bodies = Vec.new<Body>()
+    mesh_bodies.push(rt_mesh_body(mesh_verts, mesh_faces, [0.0f32, 0.0f32, 0.0f32], 0.0f32))
+    mesh_bodies.push(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.5f32], 1.0f32))
+    let mesh_s = rt_settings(8u32, 24.0f32, 4u32, 4u32, [0.0f32, 0.0f32, -9.81f32])
+    let mesh_result = solve_cpu(mesh_bodies.view_of(), mesh_s)?
+    let mf: u64 = 0u64
+    while mf < 8u64 {
+        let p = mesh_result.at(mf, 1u64)
+        assert p.position[2u64] >= 0.2f32
+        mf = mf + 1u64
+    }
+    let mesh_end = mesh_result.at(7u64, 1u64)
+    rt_approx(mesh_end.position[2u64], 0.25f32, 0.02f32)
+    assert std.f32.abs(mesh_end.position[0u64]) < 0.05f32
+    assert std.f32.abs(mesh_end.position[1u64]) < 0.05f32
+}
+test "estimate_bytes accounts for max submission uniform buffer" {
+    let objects = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let s = rt_settings(2u32, 24.0f32, 1u32, 1000u32, [0.0f32, 0.0f32, 0.0f32])
+    s.budget_bytes = 1u64 << 30u64
+    let bytes = estimate_bytes(objects.view_of(), s)?
+    assert bytes >= 1004u64 * 256u64 + 64u64
+
+    let long_sub = rt_settings(1u32, 24.0f32, 5000000u32, 4u32, [0.0f32, 0.0f32, 0.0f32])
+    long_sub.budget_bytes = 1u64 << 20u64
+    let small = estimate_bytes(objects.view_of(), long_sub)?
+    assert small < 1000000u64
+    assert small <= long_sub.budget_bytes
+}
+
+test "estimate_accepts_long_high_rate_bakes" {
+    let bodies = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let settings = rt_settings(30000u32, 24.0f32, 128u32, 256u32, [0.0f32, 0.0f32, -9.81f32])
+    settings.budget_bytes = 4u64 << 30u64
+    let bytes = estimate_bytes(bodies.view_of(), settings)?
+    assert bytes > 0u64
+    let over = settings
+    over.budget_bytes = bytes - 1u64
+    assert rt_estimate_rejects(bodies, over)
+}
+
+test "substeps_beyond_old_batch_divisor_still_batch" {
+    let bodies = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let settings = rt_settings(30u32, 24.0f32, 512u32, 256u32, [0.0f32, 0.0f32, -9.81f32])
+    settings.budget_bytes = 4u64 << 30u64
+    let bytes = estimate_bytes(bodies.view_of(), settings)?
+    assert bytes > 0u64
+}
+
+test "large_hull_and_body_count_are_not_capped" {
+    let count: u32 = 129u32
+    let points = Vec.new<[f32; 3]>()
+    let i: u32 = 0u32
+    while i < count {
+        let fi = std.u32.to_f32(i)
+        let fn_ = std.u32.to_f32(count)
+        let y = 1.0f32 - 2.0f32 * (fi + 0.5f32) / fn_
+        let r = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - y * y))
+        let a = 2.3999632f32 * fi
+        points.push([r * std.f32.cos(a), y, r * std.f32.sin(a)])
+        i = i + 1u32
+    }
+    let shape = Shape.convex_hull(points.view_of())?
+    match shape {
+        .Hull { vertices, faces } => {
+            assert faces.len() > 64u64
+            let settings = rt_settings(1u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+            settings.budget_bytes = 2u64 << 30u64
+            let bodies = Vec.with_capacity<Body>(70000u64)
+            bodies.push(rt_hull_body(vertices, faces, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+            let bi: u32 = 1u32
+            while bi < 70000u32 {
+                bodies.push(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+                bi = bi + 1u32
+            }
+            let bytes = estimate_bytes(bodies.view_of(), settings)?
+            assert bytes > 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "contact cap growth picks affordable cap instead of failing at doubled cap" {
+    let n = 1000u64
+    let per_cap = n * 64u64
+    let base_total = 4096u64
+    let old_cap = 96u64
+    let budget = base_total + 99u64 * per_cap
+    let grown = rigid_contact_growth_cap(n, old_cap, base_total, budget, 0u64)
+    assert grown >= 97u64
+    assert grown <= 100u64
+    assert grown != 192u64
+    let tight = rigid_contact_growth_cap(n, old_cap, base_total, base_total + 96u64 * per_cap, 0u64)
+    assert tight == old_cap
+    let storage_capped = rigid_contact_growth_cap(n, old_cap, base_total, budget, 98u64 * per_cap)
+    assert storage_capped == 98u64
+}
+
+test "estimate_bytes counts history readback staging and host buffers" {
+    let bodies = Vec.with_capacity<Body>(8192u64)
+    let i: u32 = 0u32
+    while i < 8192u32 {
+        bodies.push(rt_sphere(0.1f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+        i = i + 1u32
+    }
+    let s = rt_settings(256u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+    s.budget_bytes = 256u64 << 20u64
+    assert rt_estimate_rejects(bodies, s)
+    let big = s
+    big.budget_bytes = 1u64 << 30u64
+    let bytes = estimate_bytes(bodies.view_of(), big)?
+    assert bytes > 256u64 << 20u64
+}
+
+test "substep index range follows emitted steps not frames times substeps" {
+    let bodies = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let ok = rt_settings(65536u32, 24.0f32, 65537u32, 1u32, [0.0f32, 0.0f32, 0.0f32])
+    ok.budget_bytes = 64u64 << 20u64
+    let bytes = estimate_bytes(bodies.view_of(), ok)?
+    assert bytes > 0u64
+    let bad = rt_settings(65537u32, 24.0f32, 65537u32, 1u32, [0.0f32, 0.0f32, 0.0f32])
+    bad.budget_bytes = std.u64.MAX
+    assert rt_estimate_rejects(bodies, bad)
+}
+
+test "estimate_bytes counts retained packed inputs and upload copies and allows record-only max counts" {
+    let verts: Vec<[f32; 3]> = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let faces = Vec.filled<[u32; 3]>(2048u64, [0u32, 1u32, 2u32])
+    let mesh = Body.new(Shape.Mesh { vertices: move verts, faces: move faces }, [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    let ball = rt_sphere(0.25f32, [0.0f32, 0.0f32, 2.0f32], 1.0f32)
+    let bodies: Vec<Body> = [move mesh, move ball]
+    let s = rt_settings(2u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+    s.budget_bytes = 128u64 << 10u64
+    assert rt_estimate_rejects(bodies, s)
+    let big = s
+    big.budget_bytes = 16u64 << 20u64
+    let need = estimate_bytes(bodies.view_of(), big)?
+    assert need > 2u64 * 2048u64 * 48u64
+
+    let one = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let rec_only = rt_settings(1u32, 24.0f32, std.u32.MAX, std.u32.MAX, [0.0f32, 0.0f32, 0.0f32])
+    rec_only.budget_bytes = 16u64 << 20u64
+    let rec_bytes = estimate_bytes(one.view_of(), rec_only)?
+    assert rec_bytes > 0u64
+
+    let many_iters = rt_settings(2u32, 24.0f32, 1u32, 1000u32, [0.0f32, 0.0f32, -9.81f32])
+    many_iters.budget_bytes = 512u64 << 10u64
+    assert rt_estimate_rejects(one, many_iters)
+}
+
+test "pack hull marks unique vertex corners and prism rests symmetrically" {
+    let radius = 0.25f32
+    let half_h = 0.25f32
+    let n: u32 = 25u32
+    let tau: f32 = (2.0f64 * std.f64.PI).to_f32()
+    let verts = Vec.new<[f32; 3]>()
+    let faces = Vec.new<[u32; 3]>()
+    let i: u32 = 0u32
+    while i < n {
+        let a = tau * std.u32.to_f32(i) / std.u32.to_f32(n)
+        let x = radius * std.f32.cos(a)
+        let y = radius * std.f32.sin(a)
+        verts.push([x, y, -half_h])
+        verts.push([x, y, half_h])
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < n {
+        let j = (i + 1u32) % n
+        let bi = i * 2u32
+        let bj = j * 2u32
+        let ti = bi + 1u32
+        let tj = bj + 1u32
+        faces.push([bi, bj, tj])
+        faces.push([bi, tj, ti])
+        i = i + 1u32
+    }
+    i = 1u32
+    while i < n - 1u32 {
+        faces.push([1u32, i * 2u32 + 1u32, (i + 1u32) * 2u32 + 1u32])
+        faces.push([0u32, (i + 1u32) * 2u32, i * 2u32])
+        i = i + 1u32
+    }
+    assert verts.len() == 50u64
+    assert faces.len() == 96u64
+    let bodies = rt_one(rt_hull_body(verts, faces, [0.0f32, 0.0f32, half_h], 1.0f32))
+    let p = pack_bodies(bodies.view_of(), Settings.default())?
+    let ones = 0u64
+    let zeros = 0u64
+    let ti: u64 = 0u64
+    while ti < 96u64 {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let w = rt_bits(p.triangles.view_of(), ti * 12u64 + k * 4u64 + 3u64)
+            if w == 1.0f32 {
+                ones = ones + 1u64
+            } else {
+                assert w == 0.0f32
+                zeros = zeros + 1u64
+            }
+            k = k + 1u64
+        }
+        ti = ti + 1u64
+    }
+    assert ones == 50u64
+    assert zeros == 238u64
+
+    let solve_bodies = Vec.new<Body>()
+    solve_bodies.push(rt_floor())
+    solve_bodies.push(rt_hull_body(verts, faces, [0.0f32, 0.0f32, half_h], 1.0f32))
+    let s = rt_settings(2u32, 24.0f32, 4u32, 4u32, [0.0f32, 0.0f32, -9.81f32])
+    let result = solve_cpu(solve_bodies.view_of(), s)?
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let pose = result.at(fi, 1u64)
+        assert std.f32.abs(pose.position[0u64]) < 1.0e-3f32
+        assert std.f32.abs(pose.position[1u64]) < 1.0e-3f32
+        assert std.f32.abs(pose.rotation[0u64]) < 1.0e-3f32
+        assert std.f32.abs(pose.rotation[1u64]) < 1.0e-3f32
+        fi = fi + 1u64
+    }
+}
+

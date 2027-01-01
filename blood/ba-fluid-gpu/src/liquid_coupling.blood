@@ -1,0 +1,528 @@
+namespace ba_fluid_gpu.liquid_solver
+
+// Zero-overhead GPU coupling bridge for external porous/deforming media (for
+// example live snowpack) interacting with the liquid solver.
+//
+// Ported from crates/ba-fluid-gpu/src/liquid_solver/coupling.rs. Nothing in
+// this module is allocated or dispatched unless a caller explicitly enables
+// dynamic solid coupling. All per-cell buffers are sized strictly to the
+// overlap bounding box (64 B/overlap cell).
+
+priv const DS_GROUP: str = "dynamic_solid"
+priv const DS_KERNEL_INIT: str = "init_dynamic_solid"
+priv const DS_KERNEL_MERGE: str = "merge_dynamic_solid"
+priv const DS_KERNEL_DRAG: str = "apply_porous_drag"
+priv const DS_KERNEL_ABSORB: str = "absorb_liquid_particles"
+priv const DS_PARAM_WORDS: u64 = 28u64
+priv const DS_WG_CELL: u32 = 64u32
+priv const DS_WG_PARTICLE: u32 = 128u32
+priv const DS_SDF_FAR: f32 = 1.0e6f32
+priv const DS_PARTICLE_WORDS: u64 = 20u64
+
+/// GPU view into a liquid solver's live velocity, occupancy, particle,
+/// and porous-infiltration buffers for zero-copy GPU-to-GPU coupling (zero CPU
+/// readbacks per substep).
+pub struct LiquidCouplingView {
+    /// Post-pressure divergence-free MAC velocity `(u, v, w, cell_mass)` on
+    /// `(nx + 1, ny + 1, nz + 1)`.
+    pub grid_vel: ba_fluid_gpu.GpuBuf
+    /// Pre-force / pre-clamp MAC velocity `(u0, v0, w0, valid_bits)` on
+    /// `(nx + 1, ny + 1, nz + 1)`, preserving incoming impact momentum.
+    pub grid_vel_prev: ba_fluid_gpu.GpuBuf
+    /// Merged obstacle SDF `(normal.xyz, signed_distance_m)` on `[nx, ny, nz]`.
+    pub obs_sdf: ba_fluid_gpu.GpuBuf
+    /// Primary liquid particle buffer (`array<GpuParticle>`, 80 B/particle).
+    pub particles: ba_fluid_gpu.GpuBuf
+    /// Optional substep-integrated `(momentum.xyz, occ)` per overlap cell
+    /// `[ox, oy, oz]` accumulated across every substep of the last frame.
+    pub impact_accum: Option<ba_fluid_gpu.GpuBuf>
+    /// Optional fixed-point absorbed liquid mass per overlap cell `[ox, oy, oz]`
+    /// (units of `rest_density * dx^3 * 1e-6` kg).
+    pub infil_mass: Option<ba_fluid_gpu.GpuBuf>
+    /// Optional fixed-point absorbed liquid `mass * temp_c` per overlap cell
+    /// `[ox, oy, oz]` (units of `rest_density * dx^3 * 1e-4` kg*C).
+    pub infil_heat: Option<ba_fluid_gpu.GpuBuf>
+    /// Cell grid dimensions `[nx, ny, nz]`.
+    pub dims: [u32; 3]
+    /// Staggered face grid dimensions `[nx + 1, ny + 1, nz + 1]`.
+    pub face_dims: [u32; 3]
+    /// Overlap box origin in liquid cell coordinates (zeros when uncoupled).
+    pub overlap_min: [u32; 3]
+    /// Overlap box size in liquid cells (zeros when uncoupled).
+    pub overlap_size: [u32; 3]
+    /// World-space minimum corner of the liquid domain, metres.
+    pub domain_min: [f32; 3]
+    /// World-space maximum corner of the liquid domain, metres.
+    pub domain_max: [f32; 3]
+    /// Uniform voxel size `dx`, metres.
+    pub dx: f32
+    /// Liquid rest density, kg/m^3.
+    pub rest_density: f32
+    /// Liquid reference dynamic viscosity, Pa*s.
+    pub viscosity: f32
+    /// Liquid rheology preset.
+    pub preset: ba_fluid_gpu.config.LiquidPreset
+    /// Duration of one liquid frame, seconds.
+    pub frame_dt: f32
+    /// High-water number of particle slots in `particles` (includes inactive).
+    pub particle_count: u32
+}
+
+/// GPU buffers owned by the liquid solver when dynamic solid coupling is
+/// enabled, written directly on GPU by an external solver before each liquid
+/// frame. All buffers are indexed strictly on the overlap box `[0 .. ox * oy * oz)`.
+pub struct DynamicSolidBuffers {
+    /// Cell-centered `(normal.xyz, signed_distance_m)` on `[ox, oy, oz]`.
+    /// Negative ONLY for impermeable (saturated / glazed) snow cells.
+    pub obs_sdf: ba_fluid_gpu.GpuBuf
+    /// Cell-centered `(vel.xyz, packed_wall_material)` on `[ox, oy, oz]`.
+    pub obs_vel: ba_fluid_gpu.GpuBuf
+    /// Cell-centered porous drag multiplier on `[ox, oy, oz]` for
+    /// Darcy/Forchheimer drag in porous snow.
+    pub porosity: ba_fluid_gpu.GpuBuf
+    /// Fixed-point available infiltration mass capacity (`atomic<u32>`) on
+    /// `[ox, oy, oz]`, in units of `rest_density * dx^3 * 1e-6` kg.
+    pub infil_cap: ba_fluid_gpu.GpuBuf
+    /// Fixed-point absorbed liquid mass (`atomic<u32>`) on `[ox, oy, oz]`.
+    pub infil_mass: ba_fluid_gpu.GpuBuf
+    /// Fixed-point absorbed `mass * temp_c` (`atomic<i32>`) on `[ox, oy, oz]`.
+    pub infil_heat: ba_fluid_gpu.GpuBuf
+    pub dims: [u32; 3]
+    pub domain_min: [f32; 3]
+    pub domain_max: [f32; 3]
+    pub dx: f32
+    pub rest_density: f32
+    pub viscosity: f32
+    pub preset: ba_fluid_gpu.config.LiquidPreset
+    pub overlap_min: [u32; 3]
+    pub overlap_size: [u32; 3]
+}
+
+/// Dynamic solid coupling state: overlap buffers, coupled liquid buffer
+/// handles, and cached per-frame dispatch parameters.
+pub struct DynamicSolid {
+    /// Cell-centered `(normal.xyz, signed_distance_m)` on the overlap box.
+    pub obs_sdf: ba_fluid_gpu.GpuBuf
+    /// Cell-centered `(vel.xyz, packed_wall_material)` on the overlap box.
+    pub obs_vel: ba_fluid_gpu.GpuBuf
+    /// Cell-centered porous drag multiplier on the overlap box.
+    pub porosity: ba_fluid_gpu.GpuBuf
+    /// Per-overlap-cell substep momentum/occupancy accumulator.
+    pub impact_accum: ba_fluid_gpu.GpuBuf
+    /// Atomic fixed-point infiltration capacity on the overlap box.
+    pub infil_cap: ba_fluid_gpu.GpuBuf
+    /// Atomic fixed-point absorbed mass on the overlap box.
+    pub infil_mass: ba_fluid_gpu.GpuBuf
+    /// Atomic fixed-point absorbed `mass * temp_c` on the overlap box.
+    pub infil_heat: ba_fluid_gpu.GpuBuf
+    priv scope: str
+    priv grid_obs_sdf: ba_fluid_gpu.GpuBuf
+    priv grid_obs_vel: ba_fluid_gpu.GpuBuf
+    priv grid_vel: ba_fluid_gpu.GpuBuf
+    priv grid_vel_rhs: ba_fluid_gpu.GpuBuf
+    priv grid_vel_prev: ba_fluid_gpu.GpuBuf
+    priv particles: ba_fluid_gpu.GpuBuf
+    priv domain_min: [f32; 3]
+    priv domain_max: [f32; 3]
+    priv param_words: Vec<u32>
+    pub overlap_min: [u32; 3]
+    pub overlap_size: [u32; 3]
+    pub overlap_cap: u64
+    pub porosity_drag: f32
+    pub src_temp_c: f32
+    pub allocated_bytes: u64
+}
+
+priv fn ds_cells_from_size(overlap_size: [u32; 3]) -> u64 {
+    std.u64.saturating_mul(
+        std.u64.saturating_mul(overlap_size[0].to_u64(), overlap_size[1].to_u64()),
+        overlap_size[2].to_u64(),
+    )
+}
+
+priv fn ds_overlap_cells(s: DynamicSolid) -> u64 {
+    ds_cells_from_size(s.overlap_size)
+}
+
+priv fn ds_push_vec4_u32(mut w: Vec<u32>, a: u32, b: u32, c: u32, d: u32) {
+    w.push(a)
+    w.push(b)
+    w.push(c)
+    w.push(d)
+}
+
+priv fn ds_push_vec4_f32(mut w: Vec<u32>, a: f32, b: f32, c: f32, d: f32) {
+    w.push(std.f32.to_bits(a))
+    w.push(std.f32.to_bits(b))
+    w.push(std.f32.to_bits(c))
+    w.push(std.f32.to_bits(d))
+}
+
+priv fn ds_frame_words(s: DynamicSolid) -> Vec<u32> {
+    s.param_words.clone()
+}
+
+priv fn ds_init_param_words(s: DynamicSolid) -> Vec<u32> {
+    let w = Vec.with_capacity<u32>(DS_PARAM_WORDS)
+    ds_push_vec4_u32(mut w, 0u32, 0u32, 0u32, 0u32)
+    ds_push_vec4_u32(mut w, s.overlap_min[0], s.overlap_min[1], s.overlap_min[2], 1u32)
+    ds_push_vec4_u32(mut w, s.overlap_size[0], s.overlap_size[1], s.overlap_size[2], 0u32)
+    ds_push_vec4_f32(mut w, s.porosity_drag, 0.0f32, 0.0f32, s.src_temp_c)
+    ds_push_vec4_f32(mut w, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    ds_push_vec4_f32(mut w, 0.0f32, 0.0f32, 0.0f32, DS_SDF_FAR)
+    w.push((s.obs_sdf.words() / 4u64).to_u32())
+    w.push((s.particles.words() / DS_PARTICLE_WORDS).to_u32())
+    w.push(0u32)
+    w.push(0u32)
+    move w
+}
+
+priv fn ds_encode_merge(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let total = ds_overlap_cells(s)
+    if total == 0u64 {
+        return
+    }
+    let sig = ctx.ensure_kernel(DS_GROUP, DS_KERNEL_MERGE)?
+    let groups = ba_fluid_gpu.dispatch_1d(total, DS_WG_CELL)?
+    let binds: [ba_fluid_gpu.BufBind; 4] = [
+        ba_fluid_gpu.bind_ro_f(0u32, s.obs_sdf),
+        ba_fluid_gpu.bind_ro_u(0u32, s.obs_vel),
+        ba_fluid_gpu.bind_rw_f(0u32, s.grid_obs_sdf),
+        ba_fluid_gpu.bind_rw_u(0u32, s.grid_obs_vel),
+    ]
+    let words = ds_frame_words(s)
+    batch.dispatch(mut ctx, sig, groups, binds, move words)?
+}
+
+priv fn ds_encode_drag(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let total = ds_overlap_cells(s)
+    if total == 0u64 {
+        return
+    }
+    let sig = ctx.ensure_kernel(DS_GROUP, DS_KERNEL_DRAG)?
+    let groups = ba_fluid_gpu.dispatch_1d(total, DS_WG_CELL)?
+    let binds: [ba_fluid_gpu.BufBind; 6] = [
+        ba_fluid_gpu.bind_ro_u(0u32, s.obs_vel),
+        ba_fluid_gpu.bind_ro_u(1u32, s.grid_vel_prev),
+        ba_fluid_gpu.bind_ro_f(1u32, s.porosity),
+        ba_fluid_gpu.bind_rw_f(1u32, s.grid_vel),
+        ba_fluid_gpu.bind_rw_f(2u32, s.impact_accum),
+        ba_fluid_gpu.bind_rw_u(4u32, s.grid_vel_rhs),
+    ]
+    let words = ds_frame_words(s)
+    batch.dispatch(mut ctx, sig, groups, binds, move words)?
+}
+
+priv fn ds_encode_absorb(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    active_particles: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if active_particles == 0u32 || ds_overlap_cells(s) == 0u64 {
+        return
+    }
+    let sig = ctx.ensure_kernel(DS_GROUP, DS_KERNEL_ABSORB)?
+    let groups = ba_fluid_gpu.dispatch_1d(active_particles.to_u64(), DS_WG_PARTICLE)?
+    let binds: [ba_fluid_gpu.BufBind; 5] = [
+        ba_fluid_gpu.bind_ro_f(1u32, s.porosity),
+        ba_fluid_gpu.bind_rw_u(1u32, s.particles),
+        ba_fluid_gpu.bind_rw_u(2u32, s.infil_cap),
+        ba_fluid_gpu.bind_rw_u(3u32, s.infil_mass),
+        ba_fluid_gpu.bind_rw_i(4u32, s.infil_heat),
+    ]
+    let words = ds_frame_words(s)
+    batch.dispatch(mut ctx, sig, groups, binds, move words)?
+}
+
+pub fn DynamicSolid.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    grid_obs_sdf: ba_fluid_gpu.GpuBuf,
+    grid_obs_vel: ba_fluid_gpu.GpuBuf,
+    grid_vel: ba_fluid_gpu.GpuBuf,
+    grid_vel_rhs: ba_fluid_gpu.GpuBuf,
+    grid_vel_prev: ba_fluid_gpu.GpuBuf,
+    particles: ba_fluid_gpu.GpuBuf,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    overlap_min: [u32; 3],
+    overlap_size: [u32; 3],
+    porosity_drag: f32,
+) -> DynamicSolid needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let max_buf = ctx.storage_limit()
+    let cells = ba_fluid_gpu.max_u64(ds_cells_from_size(overlap_size), 1u64)
+    let vec_bytes = std.u64.saturating_mul(cells, 16u64)
+    if vec_bytes > max_buf {
+        let hint = ba_fluid_gpu.config.format_min_cell_hint(
+            domain_min,
+            domain_max,
+            16u64,
+            max_buf,
+            false,
+        )
+        fail ba_fluid_gpu.err_config(
+            "dynamic solid overlap buffer ($vec_bytes bytes) exceeds adapter limit ($max_buf bytes); $hint",
+        )
+    }
+    let scope = ctx.alloc_scope("dynamic_solid")
+    let obs_sdf = ctx.alloc_buf(scope, "dynamic solid sdf", std.u64.saturating_mul(cells, 16u64))?
+    let obs_vel = ctx.alloc_buf(scope, "dynamic solid vel", std.u64.saturating_mul(cells, 16u64))?
+    let porosity = ctx.alloc_buf(scope, "dynamic solid porosity", std.u64.saturating_mul(cells, 4u64))?
+    let impact_accum = ctx.alloc_buf(scope, "dynamic solid impact", std.u64.saturating_mul(cells, 16u64))?
+    let infil_cap = ctx.alloc_buf(scope, "dynamic solid infil cap", std.u64.saturating_mul(cells, 4u64))?
+    let infil_mass = ctx.alloc_buf(scope, "dynamic solid infil mass", std.u64.saturating_mul(cells, 4u64))?
+    let infil_heat = ctx.alloc_buf(scope, "dynamic solid infil heat", std.u64.saturating_mul(cells, 4u64))?
+    let allocated_bytes = 0u64
+    allocated_bytes = std.u64.saturating_add(allocated_bytes, obs_sdf.bytes)
+    allocated_bytes = std.u64.saturating_add(allocated_bytes, obs_vel.bytes)
+    allocated_bytes = std.u64.saturating_add(allocated_bytes, porosity.bytes)
+    allocated_bytes = std.u64.saturating_add(allocated_bytes, impact_accum.bytes)
+    allocated_bytes = std.u64.saturating_add(allocated_bytes, infil_cap.bytes)
+    allocated_bytes = std.u64.saturating_add(allocated_bytes, infil_mass.bytes)
+    allocated_bytes = std.u64.saturating_add(allocated_bytes, infil_heat.bytes)
+    let ds = DynamicSolid {
+        obs_sdf: move obs_sdf,
+        obs_vel: move obs_vel,
+        porosity: move porosity,
+        impact_accum: move impact_accum,
+        infil_cap: move infil_cap,
+        infil_mass: move infil_mass,
+        infil_heat: move infil_heat,
+        scope: move scope,
+        grid_obs_sdf: grid_obs_sdf.clone(),
+        grid_obs_vel: grid_obs_vel.clone(),
+        grid_vel: grid_vel.clone(),
+        grid_vel_rhs: grid_vel_rhs.clone(),
+        grid_vel_prev: grid_vel_prev.clone(),
+        particles: particles.clone(),
+        domain_min: domain_min,
+        domain_max: domain_max,
+        param_words: [],
+        overlap_min: overlap_min,
+        overlap_size: overlap_size,
+        overlap_cap: cells,
+        porosity_drag: porosity_drag,
+        src_temp_c: 10.0f32,
+        allocated_bytes: allocated_bytes,
+    }
+    let reset_res: Result<(), ba_fluid_gpu.FluidError> = try ds.reset(mut ctx)
+    match reset_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            ctx.free_scope(ds.scope)
+            fail e
+        }
+    }
+    move ds
+}
+
+pub fn DynamicSolid.prepare(
+    mut s: DynamicSolid,
+    dims: [u32; 3],
+    domain_min: [f32; 3],
+    dx: f32,
+    rest_density: f32,
+    particle_count: u32,
+    has_static: bool,
+    substeps: u32,
+    dt: f32,
+    max_speed: f32,
+) {
+    let dxf = dx.to_f64()
+    let cell_mass = std.f64.max(rest_density.to_f64() * dxf * dxf * dxf, 1.0e-18f64)
+    let mass_unit = (cell_mass * 1.0e-6f64).to_f32()
+    let inv_mass_unit = (1.0e6f64 / cell_mass).to_f32()
+    let rest_pmass = (cell_mass / 8.0f64).to_f32()
+    let has_static_w = if has_static { 1u32 } else { 0u32 }
+    let w = Vec.with_capacity<u32>(DS_PARAM_WORDS)
+    ds_push_vec4_u32(mut w, dims[0], dims[1], dims[2], has_static_w)
+    ds_push_vec4_u32(
+        mut w,
+        s.overlap_min[0],
+        s.overlap_min[1],
+        s.overlap_min[2],
+        ba_fluid_gpu.max_u32(substeps, 1u32),
+    )
+    ds_push_vec4_u32(
+        mut w,
+        s.overlap_size[0],
+        s.overlap_size[1],
+        s.overlap_size[2],
+        particle_count,
+    )
+    ds_push_vec4_f32(mut w, s.porosity_drag, dt, max_speed, s.src_temp_c)
+    ds_push_vec4_f32(mut w, domain_min[0], domain_min[1], domain_min[2], dx)
+    ds_push_vec4_f32(mut w, mass_unit, inv_mass_unit, rest_pmass, DS_SDF_FAR)
+    w.push((s.grid_obs_sdf.words() / 4u64).to_u32())
+    w.push((s.particles.words() / DS_PARTICLE_WORDS).to_u32())
+    w.push(0u32)
+    w.push(0u32)
+    s.param_words = move w
+}
+
+pub fn DynamicSolid.reset(
+    mut s: DynamicSolid,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let init_words = ds_init_param_words(s)
+    s.param_words = init_words.clone()
+    let sig = ctx.ensure_kernel(DS_GROUP, DS_KERNEL_INIT)?
+    let groups = ba_fluid_gpu.dispatch_1d(s.overlap_cap, DS_WG_CELL)?
+    let binds: [ba_fluid_gpu.BufBind; 1] = [ba_fluid_gpu.bind_rw_f(0u32, s.obs_sdf)]
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.dispatch(mut ctx, sig, groups, binds, move init_words)?
+    batch.fill(mut ctx, s.obs_vel, 0u32)?
+    batch.fill(mut ctx, s.porosity, 0u32)?
+    batch.fill(mut ctx, s.impact_accum, 0u32)?
+    batch.fill(mut ctx, s.infil_cap, 0u32)?
+    batch.fill(mut ctx, s.infil_mass, 0u32)?
+    batch.fill(mut ctx, s.infil_heat, 0u32)?
+    batch.flush(mut ctx)?
+}
+
+pub fn DynamicSolid.init(
+    mut s: DynamicSolid,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    s.reset(mut ctx)?
+}
+
+pub fn DynamicSolid.encode_merge(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ds_encode_merge(s, mut batch, mut ctx)?
+}
+
+pub fn DynamicSolid.merge(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ds_encode_merge(s, mut batch, mut ctx)?
+}
+
+pub fn DynamicSolid.encode_drag(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ds_encode_drag(s, mut batch, mut ctx)?
+}
+
+pub fn DynamicSolid.apply_porous_drag(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ds_encode_drag(s, mut batch, mut ctx)?
+}
+
+pub fn DynamicSolid.encode_absorb(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    active_particles: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ds_encode_absorb(s, mut batch, mut ctx, active_particles)?
+}
+
+pub fn DynamicSolid.absorb_liquid_particles(
+    s: DynamicSolid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    active_particles: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ds_encode_absorb(s, mut batch, mut ctx, active_particles)?
+}
+
+/// Reconfigures the overlap box and drag strength, growing the overlap buffers
+/// when the requested extent exceeds the current capacity.
+pub fn DynamicSolid.resize(
+    mut s: DynamicSolid,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    overlap_min: [u32; 3],
+    overlap_size: [u32; 3],
+    porosity_drag: f32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let need_cells = ba_fluid_gpu.max_u64(ds_cells_from_size(overlap_size), 1u64)
+    if s.overlap_cap >= need_cells {
+        s.overlap_min = overlap_min
+        s.overlap_size = overlap_size
+        s.porosity_drag = porosity_drag
+        return
+    }
+    let prev_temp = s.src_temp_c
+    let new_ds = DynamicSolid.new(
+        mut ctx,
+        s.grid_obs_sdf.clone(),
+        s.grid_obs_vel.clone(),
+        s.grid_vel.clone(),
+        s.grid_vel_rhs.clone(),
+        s.grid_vel_prev.clone(),
+        s.particles.clone(),
+        s.domain_min,
+        s.domain_max,
+        overlap_min,
+        overlap_size,
+        porosity_drag,
+    )?
+    ctx.free_scope(s.scope)
+    let DynamicSolid {
+        obs_sdf: new_obs_sdf,
+        obs_vel: new_obs_vel,
+        porosity: new_porosity,
+        impact_accum: new_impact_accum,
+        infil_cap: new_infil_cap,
+        infil_mass: new_infil_mass,
+        infil_heat: new_infil_heat,
+        scope: new_scope,
+        grid_obs_sdf: _,
+        grid_obs_vel: _,
+        grid_vel: _,
+        grid_vel_rhs: _,
+        grid_vel_prev: _,
+        particles: _,
+        domain_min: _,
+        domain_max: _,
+        param_words: new_param_words,
+        overlap_min: _,
+        overlap_size: _,
+        overlap_cap: new_overlap_cap,
+        porosity_drag: _,
+        src_temp_c: _,
+        allocated_bytes: new_allocated_bytes,
+    } = move new_ds
+    s.obs_sdf = move new_obs_sdf
+    s.obs_vel = move new_obs_vel
+    s.porosity = move new_porosity
+    s.impact_accum = move new_impact_accum
+    s.infil_cap = move new_infil_cap
+    s.infil_mass = move new_infil_mass
+    s.infil_heat = move new_infil_heat
+    s.scope = move new_scope
+    s.param_words = move new_param_words
+    s.overlap_min = overlap_min
+    s.overlap_size = overlap_size
+    s.overlap_cap = new_overlap_cap
+    s.porosity_drag = porosity_drag
+    s.src_temp_c = prev_temp
+    s.allocated_bytes = new_allocated_bytes
+}
+
+/// Releases all dynamic solid overlap GPU buffers owned by this state.
+pub fn DynamicSolid.destroy(
+    s: DynamicSolid,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}

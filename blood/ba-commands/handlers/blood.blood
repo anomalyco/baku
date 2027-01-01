@@ -1,0 +1,1257 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.blood
+
+pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
+pub const BLOOD_COMPILE_ERROR_CODE: str = "BLOOD_COMPILE_ERROR"
+pub const SCRIPT_PLACEHOLDER: str = "<script>"
+
+pub struct BinaryProgramRunReq {
+    pub mode: u8
+    pub program: str
+    pub cwd: str
+    pub inputs: Vec<str>
+    pub args: Vec<(str, str)>
+    pub denoise: bool
+    pub include_qa: bool
+}
+
+pub struct BinaryProgramRunReply {
+    pub cache_hit: bool
+    pub compile_ms: f64
+    pub dlopen_exec_ms: f64
+    pub sync_ms: f64
+    pub flush_ms: f64
+    pub worker_render_ms: f64
+    pub worker_pid: u32
+    pub artifact_hash: str
+}
+
+priv enum ProgramSource {
+    Path { value: str }
+    Code { value: str }
+    Plugin { value: str }
+}
+
+priv struct ResolvedPlugin {
+    plugin_path: str
+    artifact_hash: str
+    compile_ms: f64
+    cache_hit: bool
+}
+
+priv struct ProgramRunInput {
+    source: ProgramSource
+    cwd: Option<str>
+    inputs: Vec<str>
+    args: Vec<(str, str)>
+    denoise: bool
+    include_qa: bool
+    post_render: Option<std.json.Value>
+}
+
+priv struct ProgramRunOutput {
+    resolved: ResolvedPlugin
+    dlopen_exec_ms: f64
+    sync_ms: f64
+    render_ms: f64
+    worker_render_ms: f64
+    worker_pid: Option<u32>
+    artifacts: std.json.Value
+    previews: Vec<str>
+    qa: std.json.Value
+    stdout: str
+    warnings: Vec<str>
+}
+
+pub fn set_direct_host_info(
+    mut state: ba_commands.state.SessionState,
+    enabled: bool,
+    abi_tag: str,
+) {
+    state.direct_host_enabled = enabled
+    state.direct_abi_tag = abi_tag.clone()
+}
+
+pub fn set_preloaded_plugin(
+    mut state: ba_commands.state.SessionState,
+    path: str,
+    plugin: ba_commands.state.PreloadedBloodPlugin,
+) {
+    state.preloaded_plugin = .Some((path.clone(), plugin))
+}
+
+pub fn take_preloaded_plugin(
+    mut state: ba_commands.state.SessionState,
+    path: str,
+) -> Option<ba_commands.state.PreloadedBloodPlugin> {
+    match state.preloaded_plugin {
+        .Some(pair) => {
+            let (expected, plugin) = pair
+            if expected.is_empty() || expected == path {
+                state.preloaded_plugin = .None
+                .Some(plugin)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn persist_sim_sources(
+    mut e: ba_commands.dom.NativeEngine,
+    mut state: ba_commands.state.SessionState,
+) -> Result<bool, str> {
+    match state.blood_scene {
+        .Some(bs) => {
+            if !bs.overlay.has_snow() && !bs.overlay.has_liquids() {
+                return .Ok(false)
+            }
+            let encoded = ba_commands.state.EngineOverlay.encode_basimsrc(bs.overlay)
+            let bytes = encoded.view_of()
+            let h = match e.active_scene() {
+                .Ok(v) => v,
+                .Err(_) => return .Ok(false),
+            }
+            e.idprop_set_bytes(h, "baku_sim_sources", bytes)
+            .Ok(true)
+        },
+        .None => .Ok(false),
+    }
+}
+
+pub fn persist_sim_sources_relocating(
+    mut e: ba_commands.dom.NativeEngine,
+    mut state: ba_commands.state.SessionState,
+    blend_path: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    match state.blood_scene {
+        .Some(bs) => {
+            if !bs.overlay.has_snow() && !bs.overlay.has_liquids() {
+                return .Ok(false)
+            }
+            match ba_commands.path.file_stem(blend_path) {
+                .Some(stem) => {
+                    let parent_dir = ba_commands.path.parent_or_empty(blend_path)
+                    let blendcache_root = ba_commands.path.join(parent_dir, "blendcache_$stem")
+                    let snow_root = ba_commands.path.join(blendcache_root, "snow")
+                    for src in bs.overlay.snow {
+                        if src.auto_cache && !src.cache_dir.is_empty() {
+                            let target = ba_commands.path.join(snow_root, src.name)
+                            copy_dir_missing(src.cache_dir, target)
+                        }
+                    }
+                },
+                .None => (),
+            }
+            let encoded = ba_commands.state.EngineOverlay.encode_basimsrc(bs.overlay)
+            let bytes = encoded.view_of()
+            let h = match e.active_scene() {
+                .Ok(v) => v,
+                .Err(_) => return .Ok(false),
+            }
+            e.idprop_set_bytes(h, "baku_sim_sources", bytes)
+            .Ok(true)
+        },
+        .None => .Ok(false),
+    }
+}
+
+priv fn copy_dir_missing(src: str, dst: str) needs { std.sys.Fs } {
+    if !ba_commands.path.is_dir(src) {
+        return
+    }
+    let entries = match ba_commands.path.list_dir(src) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        let src_file = ba_commands.path.join(src, name)
+        let dst_file = ba_commands.path.join(dst, name)
+        if ba_commands.path.exists(dst_file) {
+            continue
+        }
+        match ba_commands.path.ensure_parent(dst_file) {
+            .Ok(_) => (),
+            .Err(_) => continue,
+        }
+        match ba_commands.path.copy_file(src_file, dst_file) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn is_allowed_key(k: str) -> bool {
+    match k {
+        "plugin" | "code" | "path" | "cwd" | "inputs" | "args" | "denoise"
+            | "post_render" | "background" | "job_name" | "include_qa"
+            | "size" | "spp" | "views" | "device" | "root" | "render" => true,
+        _ => false,
+    }
+}
+
+priv fn is_non_empty_trimmed(s: str) -> bool {
+    let t = ba_commands.render.console.trim_ws(s)
+    !t.is_empty()
+}
+
+priv fn parse_size_wh(s: str) -> Result<(i32, i32), ba_protocol.CommandError> {
+    let pair = match ba_commands.jv.split_once(s, "x") {
+        .Some(p) => p,
+        .None => match ba_commands.jv.split_once(s, "X") {
+            .Some(p) => p,
+            .None => return .Err(ba_commands.jv.err_val("size must be 'WxH'")),
+        },
+    }
+    let (ws, hs) = pair
+    let w = match ba_commands.jv.parse_i64_opt(ws) {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("size width is not an integer")),
+    }
+    let h = match ba_commands.jv.parse_i64_opt(hs) {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("size height is not an integer")),
+    }
+    let max_side: i64 = ba_commands.render.core.MAX_SIDE.to_i64()
+    if w <= 0i64 || h <= 0i64 || w > max_side || h > max_side {
+        return .Err(ba_commands.jv.err_val("size out of range"))
+    }
+    .Ok((w.to_i32(), h.to_i32()))
+}
+
+priv fn validate_args(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "args") {
+        .None => .Ok(()),
+        .Some(v) => {
+            match v {
+                .Object { keys: _ks, values: _vs } => .Ok(()),
+                .List { items } => {
+                    for it in items.view_of().to_vec() {
+                        if it is .Str { value: _s } {
+                            continue
+                        }
+                        if it is .List { items: pair } {
+                            if pair.len() != 2u64 {
+                                return .Err(ba_commands.jv.err_val("args pair must have length 2"))
+                            }
+                        } else {
+                            return .Err(ba_commands.jv.err_val("args entries must be pairs or 'k=v' strings"))
+                        }
+                    }
+                    .Ok(())
+                },
+                _ => .Err(ba_commands.jv.err_val("args must be an array or object")),
+            }
+        },
+    }
+}
+
+priv fn validate_inputs(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "inputs") {
+        .None => .Ok(()),
+        .Some(v) => {
+            if v is .List { items } {
+                for it in items.view_of().to_vec() {
+                    if it is .Str { value: s } {
+                        if s.is_empty() {
+                            return .Err(ba_commands.jv.err_val("inputs must be non-empty strings"))
+                        }
+                    } else {
+                        return .Err(ba_commands.jv.err_val("inputs entries must be strings"))
+                    }
+                }
+                .Ok(())
+            } else {
+                .Err(ba_commands.jv.err_val("inputs must be an array of strings"))
+            }
+        },
+    }
+}
+
+priv fn validate_opt_str(
+    params: std.json.Value,
+    key: str,
+) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(()),
+        .Some(v) => {
+            if v is .Str { value: _s } {
+                .Ok(())
+            } else {
+                .Err(ba_commands.jv.err_val("'$key' must be a string"))
+            }
+        },
+    }
+}
+
+priv fn validate_opt_bool(
+    params: std.json.Value,
+    key: str,
+) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(()),
+        .Some(v) => {
+            if v is .Bool { value: _b } {
+                .Ok(())
+            } else {
+                .Err(ba_commands.jv.err_val("'$key' must be a boolean"))
+            }
+        },
+    }
+}
+
+priv fn validate_opt_obj(
+    params: std.json.Value,
+    key: str,
+) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(()),
+        .Some(v) => {
+            match v {
+                .Object { keys: _ks, values: _vs } => .Ok(()),
+                _ => .Err(ba_commands.jv.err_val("'$key' must be an object")),
+            }
+        },
+    }
+}
+
+priv fn validate_size(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "size") {
+        .None => .Ok(()),
+        .Some(v) => {
+            if v is .Str { value: s } {
+                let _dims = parse_size_wh(s)?
+                .Ok(())
+            } else {
+                .Err(ba_commands.jv.err_val("'size' must be a 'WxH' string"))
+            }
+        },
+    }
+}
+
+priv fn validate_spp(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "spp") {
+        .None => .Ok(()),
+        .Some(v) => {
+            match v.clone() {
+                .Number { value: _n } => {
+                    let txt = ba_commands.jv.encode(v)
+                    let f = std.num.parse_f64(txt) ?? -1.0f64
+                    if f < 1.0f64 {
+                        return .Err(ba_commands.jv.err_val("'spp' must be >= 1"))
+                    }
+                    .Ok(())
+                },
+                _ => .Err(ba_commands.jv.err_val("'spp' must be numeric")),
+            }
+        },
+    }
+}
+
+priv fn validate_views(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "views") {
+        .None => .Ok(()),
+        .Some(v) => {
+            if v is .Str { value: s } {
+                let known = s == "four_angles" || s == "six_angles" || s == "turntable" || s == "orbit" || s == "ortho3"
+                if known {
+                    .Ok(())
+                } else {
+                    .Err(ba_commands.jv.err_val("'views' preset must be one of four_angles, six_angles, turntable, orbit, ortho3"))
+                }
+            } else if v is .List { items } {
+                for it in items.view_of().to_vec() {
+                    if it is .Str { value: _s } {
+                        continue
+                    } else {
+                        return .Err(ba_commands.jv.err_val("'views' entries must be strings"))
+                    }
+                }
+                .Ok(())
+            } else {
+                .Err(ba_commands.jv.err_val("'views' must be a preset string or an array of strings"))
+            }
+        },
+    }
+}
+
+priv fn validate_render(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "render") {
+        .None => .Ok(()),
+        .Some(v) => {
+            if v is .Str { value: s } {
+                if is_non_empty_trimmed(s) {
+                    .Ok(())
+                } else {
+                    .Err(ba_commands.jv.err_val("'render' must be a non-empty output path string"))
+                }
+            } else if v is .Object { keys: _ks, values: _vs } {
+                .Ok(())
+            } else {
+                .Err(ba_commands.jv.err_val("'render' must be a non-empty path string or an object"))
+            }
+        },
+    }
+}
+
+pub fn validate(params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match params {
+        .Object { keys: _keys, values: _values } => (),
+        _ => return .Err(ba_commands.jv.err_val("program.run parameters must be a JSON object")),
+    }
+    let has_plugin = match ba_commands.jv.str_at(params, "plugin") {
+        .Some(s) => is_non_empty_trimmed(s),
+        .None => false,
+    }
+    let has_code = match ba_commands.jv.str_at(params, "code") {
+        .Some(s) => !s.is_empty(),
+        .None => false,
+    }
+    let has_path = match ba_commands.jv.str_at(params, "path") {
+        .Some(s) => is_non_empty_trimmed(s),
+        .None => false,
+    }
+    if has_plugin && (has_code || has_path) {
+        return .Err(ba_commands.jv.err_val("program.run accepts either 'plugin' or 'code'/'path', not both"))
+    }
+    if has_code && has_path {
+        return .Err(ba_commands.jv.err_val("program.run accepts either 'code' or 'path', not both"))
+    }
+    if !has_plugin && !has_code && !has_path {
+        return .Err(ba_commands.jv.err_val("program.run requires one of 'code', 'path', or 'plugin'"))
+    }
+    let ks = ba_commands.jv.keys(params)
+    for k in ks {
+        if !is_allowed_key(k) {
+            return .Err(ba_commands.jv.err_val("Unknown parameter '$k' for program.run"))
+        }
+    }
+    validate_args(params)?
+    validate_inputs(params)?
+    validate_size(params)?
+    validate_spp(params)?
+    validate_views(params)?
+    validate_opt_str(params, "device")?
+    validate_opt_str(params, "root")?
+    validate_opt_str(params, "cwd")?
+    validate_opt_str(params, "job_name")?
+    validate_opt_bool(params, "denoise")?
+    validate_opt_bool(params, "include_qa")?
+    validate_opt_bool(params, "background")?
+    validate_render(params)?
+    validate_opt_obj(params, "post_render")?
+    let clean = params.clone()
+    if !ba_commands.jv.has_non_null(clean, "denoise") {
+        ba_commands.jv.set(mut clean, "denoise", ba_commands.jv.bool_v(true))
+    }
+    if !ba_commands.jv.has_non_null(clean, "include_qa") {
+        ba_commands.jv.set(mut clean, "include_qa", ba_commands.jv.bool_v(true))
+    }
+    .Ok(clean)
+}
+
+priv fn is_valid_blake3_plugin_name(file_name: str) -> bool {
+    let ext = ba_commands.path.extension_lower(file_name)
+    let valid_ext = ext == "dll" || ext == "so" || ext == "dylib"
+    if !valid_ext {
+        return false
+    }
+    let stem = match ba_commands.path.file_stem(file_name) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if stem.len() != 64u64 {
+        return false
+    }
+    for i in 0..64u64 {
+        let b: u8 = stem.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_hedge = b >= 'a' && b <= 'f'
+        if !(is_digit || is_hedge) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn map_compile_err(move e: ba_protocol.CommandError) -> ba_protocol.CommandError {
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "blood_code", ba_commands.jv.str_v(BLOOD_COMPILE_ERROR_CODE))
+    e.with_details(det)
+}
+
+priv fn resolve_program_plugin(
+    source: ProgramSource,
+    cwd: Option<str>,
+    runtime_root: str,
+) -> Result<ResolvedPlugin, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match source {
+        ProgramSource.Plugin { value: raw } => {
+            let plugin_path = match ba_commands.blood_compile.is_trusted_plugin_path(raw, runtime_root) {
+                .Ok(c) => c,
+                .Err(msg) => return .Err(ba_commands.jv.err_val(msg)),
+            }
+            let artifact_hash = match ba_commands.path.file_stem(plugin_path) {
+                .Some(s) => s.clone(),
+                .None => "",
+            }
+            .Ok(ResolvedPlugin {
+                plugin_path: plugin_path,
+                artifact_hash: artifact_hash,
+                compile_ms: 0.0,
+                cache_hit: false,
+            })
+        },
+        ProgramSource.Path { value: raw } => {
+            let resolved: str = if ba_commands.path.is_abs(raw) {
+                raw.clone()
+            } else if cwd is .Some(base) {
+                ba_commands.path.join(base, raw)
+            } else {
+                raw.clone()
+            }
+            let is_dir = ba_commands.path.is_dir(resolved.clone())
+            let entry: str = if is_dir {
+                ba_commands.path.join(resolved.clone(), "main.blood")
+            } else {
+                resolved.clone()
+            }
+            let text = match ba_commands.path.read_text(entry.clone()) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(ba_commands.jv.err_not_found("cannot read Blood script '$entry': $e")),
+            }
+            let modules: Vec<(str, str)> = match ba_commands.blood_compile.collect_sibling_modules(entry.clone()) {
+                .Ok(m) => m,
+                .Err(_) => Vec.new<(str, str)>(),
+            }
+            let display_name: str = if is_dir {
+                entry.clone()
+            } else {
+                raw.clone()
+            }
+            let compiled = match ba_commands.blood_compile.compile_or_cached(
+                text,
+                display_name,
+                runtime_root,
+                modules.view_of(),
+                [],
+                "",
+            ) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(map_compile_err(e)),
+            }
+            let plugin_path = match ba_commands.blood_compile.is_trusted_plugin_path(
+                compiled.path,
+                runtime_root,
+            ) {
+                .Ok(c) => c,
+                .Err(msg) => return .Err(ba_commands.jv.err_val(msg)),
+            }
+            .Ok(ResolvedPlugin {
+                plugin_path: plugin_path,
+                artifact_hash: compiled.hash.clone(),
+                compile_ms: compiled.compile_ms,
+                cache_hit: compiled.cache_hit,
+            })
+        },
+        ProgramSource.Code { value: code } => {
+            let modules: Vec<(str, str)> = Vec.new<(str, str)>()
+            let compiled = match ba_commands.blood_compile.compile_or_cached(
+                code,
+                "<inline>",
+                runtime_root,
+                modules.view_of(),
+                [],
+                "",
+            ) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(map_compile_err(e)),
+            }
+            let plugin_path = match ba_commands.blood_compile.is_trusted_plugin_path(
+                compiled.path,
+                runtime_root,
+            ) {
+                .Ok(c) => c,
+                .Err(msg) => return .Err(ba_commands.jv.err_val(msg)),
+            }
+            .Ok(ResolvedPlugin {
+                plugin_path: plugin_path,
+                artifact_hash: compiled.hash.clone(),
+                compile_ms: compiled.compile_ms,
+                cache_hit: compiled.cache_hit,
+            })
+        },
+    }
+}
+
+priv fn collect_previews(artifacts: std.json.Value) -> Vec<str> {
+    let previews: Vec<str> = Vec.new<str>()
+    match ba_commands.jv.get(artifacts, "render") {
+        .Some(r) => match ba_commands.jv.str_at(r, "path") {
+            .Some(p) => if !p.is_empty() {
+                previews.push(p.clone())
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match ba_commands.jv.get(artifacts, "contact_sheet") {
+        .Some(cs) => match ba_commands.jv.str_at(cs, "path") {
+            .Some(p) => if !p.is_empty() && !ba_commands.jv.contains_str(previews.view_of(), p) {
+                previews.push(p.clone())
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match ba_commands.jv.get(artifacts, "sequence") {
+        .Some(seq) => match ba_commands.jv.get(seq, "files") {
+            .Some(v) => if v is .List { items } {
+                for it in items.view_of().to_vec() {
+                    if it is .Str { value: s } {
+                        if !s.is_empty() && !ba_commands.jv.contains_str(previews.view_of(), s) {
+                            previews.push(s.clone())
+                        }
+                    }
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    previews
+}
+
+priv fn extract_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if v is .List { items } {
+        for it in items.view_of().to_vec() {
+            if it is .Str { value: s } {
+                if !s.is_empty() {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_args(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    match v {
+        .Object { keys: _ks, values: _vs } => {
+            let klist = ba_commands.jv.keys(v)
+            for kk in klist {
+                match ba_commands.jv.get(v, kk) {
+                    .Some(vv) => {
+                        let s: str = match vv {
+                            .Str { value: sv } => sv.clone(),
+                            _ => ba_commands.jv.encode(vv),
+                        }
+                        out.push((kk.clone(), s))
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .List { items } => {
+            for it in items.view_of().to_vec() {
+                if it is .Str { value: s } {
+                    match ba_commands.jv.split_once(s, "=") {
+                        .Some((k, val)) => out.push((k.clone(), val.clone())),
+                        .None => (),
+                    }
+                } else if it is .List { items: pair } {
+                    if pair.len() == 2u64 {
+                        let plist = pair.view_of().to_vec()
+                        let a = plist[0].clone()
+                        let b = plist[1].clone()
+                        if a is .Str { value: ka } {
+                            if b is .Str { value: vb } {
+                                out.push((ka.clone(), vb.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn program_source_display(source: ProgramSource) -> str {
+    match source {
+        ProgramSource.Plugin { value: s } => s.clone(),
+        ProgramSource.Code { value: _ } => "<inline>",
+        ProgramSource.Path { value: s } => s.clone(),
+    }
+}
+
+priv fn split_trap_fix(msg: str) -> (str, str) {
+    match ba_commands.jv.split_once(msg, " | fix: ") {
+        .Some((w, f)) => (w.clone(), f.clone()),
+        .None => {
+            let whatever = if msg.is_empty() {
+                "the script stopped with an error that carries no message"
+            } else {
+                msg.clone()
+            }
+            (whatever, "Fix the Blood script (see error message for the exact line), then run again")
+        },
+    }
+}
+
+priv fn engine_checkpoint(e: ba_commands.dom.NativeEngine) -> ba_commands.dom.Checkpoint {
+    e.checkpoint()
+}
+
+priv fn engine_restore(mut e: ba_commands.dom.NativeEngine, cp: ba_commands.dom.Checkpoint) {
+    let _ = e.restore(cp)
+}
+
+priv fn overlay_checkpoint(ctx: ba_commands.state.CommandContext) -> Option<ba_commands.state.EngineOverlay> {
+    match ctx.state.blood_scene {
+        .Some(bs) => .Some(bs.overlay.checkpoint()),
+        .None => .None,
+    }
+}
+
+priv fn overlay_restore(mut ctx: ba_commands.state.CommandContext, cp: Option<ba_commands.state.EngineOverlay>) {
+    match cp {
+        .Some(c) => match ctx.state.blood_scene.clone() {
+            .Some(bs) => {
+                let restored = bs
+                restored.overlay.restore(c)
+                ctx.state.blood_scene = .Some(restored)
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+}
+
+priv fn rollback_all(
+    mut ctx: ba_commands.state.CommandContext,
+    engine_cp: ba_commands.dom.Checkpoint,
+    overlay_cp: Option<ba_commands.state.EngineOverlay>,
+    run_pos: u64,
+    prev_run: Option<u64>,
+    err: ba_protocol.CommandError,
+) -> ba_protocol.CommandError needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    ctx.engine.restore(engine_cp)
+    overlay_restore(mut ctx, overlay_cp)
+    ctx.state.file_run = prev_run
+    match ctx.state.restore_files_to_with(run_pos, false, true) {
+        .Ok(_) => err,
+        .Err(re) => ba_commands.jv.with_rollback_error(err.clone(), re.message),
+    }
+}
+
+priv fn import_input(
+    mut ctx: ba_commands.state.CommandContext,
+    path: str,
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let ext = ba_commands.path.extension_lower(path)
+    if ext == "blend" {
+        match ctx.engine.file_open(path) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(ba_commands.jv.err_val("failed to open blend input '$path': ${e.message}")),
+        }
+    } else {
+        let params = ba_commands.jv.obj()
+        ba_commands.jv.set(mut params, "path", ba_commands.jv.str_v(path))
+        match ba_commands.assets.import_ops.handle_import(mut ctx, params) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e),
+        }
+    }
+}
+
+priv fn parse_size_dims(txt: str) -> Option<(i64, i64)> {
+    let bs = std.bytes.of_str(txt)
+    let n = bs.len()
+    let sep: Option<u64> = .None
+    for i in 0..n {
+        if bs[i] == 120u8 || bs[i] == 88u8 {
+            sep = .Some(i)
+            break
+        }
+    }
+    let si = match sep {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if si == 0u64 || si + 1u64 >= n {
+        return .None
+    }
+    let w: i64 = 0i64
+    for i in 0..si {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_i64()
+        if w > (std.i64.MAX - d) / 10i64 { return .None }
+        w = w * 10i64 + d
+    }
+    let h: i64 = 0i64
+    for i in (si + 1u64)..n {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_i64()
+        if h > (std.i64.MAX - d) / 10i64 { return .None }
+        h = h * 10i64 + d
+    }
+    if w > 0i64 && h > 0i64 { .Some((w, h)) } else { .None }
+}
+
+priv fn apply_size_and_spp(mut dst: std.json.Value, src: std.json.Value) {
+    if !ba_commands.jv.has_non_null(dst, "samples") {
+        if ba_commands.jv.get(src, "spp") is .Some(sp) {
+            if !sp.is_null() {
+                ba_commands.jv.set(mut dst, "samples", sp)
+            }
+        }
+    }
+    if !ba_commands.jv.has_non_null(dst, "width") && !ba_commands.jv.has_non_null(dst, "height") {
+        if ba_commands.jv.get(src, "size") is .Some(sv) {
+            match sv {
+                .Str { value: s } => {
+                    if parse_size_dims(s) is .Some((w, h)) {
+                        ba_commands.jv.set(mut dst, "width", ba_commands.jv.i64_v(w))
+                        ba_commands.jv.set(mut dst, "height", ba_commands.jv.i64_v(h))
+                    }
+                },
+                .List { items: items } => {
+                    if items.len() == 2u64 {
+                        ba_commands.jv.set(mut dst, "width", items[0].clone())
+                        ba_commands.jv.set(mut dst, "height", items[1].clone())
+                    }
+                },
+                _ => {
+                    if ba_commands.jv.i64_at(src, "size") is .Some(n) {
+                        if n > 0i64 {
+                            ba_commands.jv.set(mut dst, "width", ba_commands.jv.i64_v(n))
+                            ba_commands.jv.set(mut dst, "height", ba_commands.jv.i64_v(n))
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn unwrap_post_render_obj(pr: std.json.Value, key: str) -> std.json.Value {
+    let sub = match ba_commands.jv.get(pr, key) {
+        .Some(v) => if v.is_object() { v.clone() } else { pr.clone() },
+        .None => pr.clone(),
+    }
+    let sub_copy = sub.clone()
+    apply_size_and_spp(mut sub, sub_copy)
+    apply_size_and_spp(mut sub, pr)
+    if !ba_commands.jv.has_non_null(sub, "device") {
+        if ba_commands.jv.get(pr, "device") is .Some(dv) {
+            if !dv.is_null() {
+                ba_commands.jv.set(mut sub, "device", dv)
+            }
+        }
+    }
+    if !ba_commands.jv.has_non_null(sub, "denoise") {
+        if ba_commands.jv.get(pr, "denoise") is .Some(dn) {
+            if !dn.is_null() {
+                ba_commands.jv.set(mut sub, "denoise", dn)
+            }
+        }
+    }
+    sub
+}
+
+priv fn run_post_render(
+    mut ctx: ba_commands.state.CommandContext,
+    pr: std.json.Value,
+) -> Result<(str, std.json.Value), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let kind = ba_commands.jv.str_or(pr, "kind", "")
+    let has_sequence = ba_commands.jv.has_non_null(pr, "sequence")
+    let has_views = ba_commands.jv.has_non_null(pr, "views")
+    let eff: str = if !kind.is_empty() {
+        kind.clone()
+    } else if has_sequence {
+        "sequence"
+    } else if has_views {
+        "sheet"
+    } else {
+        "frame"
+    }
+    if eff == "sheet" || eff == "contact_sheet" {
+        let req = unwrap_post_render_obj(pr, "views")
+        match ba_commands.render.sheet.handle_contact_sheet(mut ctx, req) {
+            .Ok(v) => .Ok(("contact_sheet", v)),
+            .Err(e) => .Err(e),
+        }
+    } else if eff == "sequence" {
+        let req = unwrap_post_render_obj(pr, "sequence")
+        if !ba_commands.jv.has_non_null(req, "frames") {
+            if ba_commands.jv.get(req, "frame_list") is .Some(fl) {
+                if !fl.is_null() {
+                    ba_commands.jv.set(mut req, "frames", fl)
+                }
+            }
+        }
+        match ba_commands.render.sequence.handle_sequence(mut ctx, req) {
+            .Ok(v) => .Ok(("sequence", v)),
+            .Err(e) => .Err(e),
+        }
+    } else if eff == "frame" || eff == "still" {
+        let req = unwrap_post_render_obj(pr, "still")
+        match ba_commands.render.frame.handle_frame(mut ctx, req) {
+            .Ok(v) => .Ok(("render", v)),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        .Err(ba_commands.jv.err_val("Unknown post_render kind '$eff'"))
+    }
+}
+
+priv fn run_inner(
+    mut ctx: ba_commands.state.CommandContext,
+    input: ProgramRunInput,
+    params: std.json.Value,
+) -> Result<ProgramRunOutput, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if !ctx.state.ext_discovered {
+        match ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, .None) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let runtime_root: str = match ctx.state.runtime_fs {
+        .Some(r) => r.clone(),
+        .None => ctx.state.scratch_dir.clone(),
+    }
+    let _display = program_source_display(input.source)
+    let resolved = resolve_program_plugin(input.source, input.cwd, runtime_root)?
+    let engine_cp = engine_checkpoint(ctx.engine)
+    let overlay_cp = overlay_checkpoint(ctx)
+    let prev_file_run: Option<u64> = ctx.state.file_run
+    let run_pos: u64 = ctx.state.files.next_seq()
+    ctx.state.file_run = .Some(run_pos)
+
+    for inp in input.inputs.clone() {
+        if !inp.is_empty() {
+            match import_input(mut ctx, inp) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
+                },
+            }
+        }
+    }
+
+    let preloaded = take_preloaded_plugin(mut ctx.state, resolved.plugin_path)
+    let cwd_str: str = match input.cwd.clone() {
+        .Some(c) => c,
+        .None => "",
+    }
+    let payload_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut payload_obj, "plugin_path", ba_commands.jv.str_v(resolved.plugin_path))
+    ba_commands.jv.set(mut payload_obj, "cwd", ba_commands.jv.str_v(cwd_str))
+    ba_commands.jv.set(mut payload_obj, "inputs", ba_commands.jv.str_list_v(input.inputs.view_of()))
+    let arg_flat: Vec<str> = Vec.new<str>()
+    for pair in input.args.clone() {
+        arg_flat.push("${pair.0}=${pair.1}")
+    }
+    ba_commands.jv.set(mut payload_obj, "args", ba_commands.jv.str_list_v(arg_flat.view_of()))
+    ba_commands.jv.set(mut payload_obj, "denoise", ba_commands.jv.bool_v(input.denoise))
+    ba_commands.jv.set(mut payload_obj, "include_qa", ba_commands.jv.bool_v(input.include_qa))
+    let has_preloaded = match preloaded {
+        .Some(_p) => true,
+        .None => false,
+    }
+    ba_commands.jv.set(mut payload_obj, "preloaded", ba_commands.jv.bool_v(has_preloaded))
+    let payload_b = std.bytes.Bytes.new()
+    payload_b.push_str(ba_commands.jv.encode(payload_obj))
+    let payload_bytes = payload_b.view_of().to_vec()
+    let exec_req = ba_commands.svc.types.PluginExecReq {
+        ext_id: resolved.plugin_path.clone(),
+        op: "program.run",
+        scene_handle: ctx.engine.backend_handle,
+        payload: payload_bytes,
+    }
+
+    let t0 = std.sys.Clock.now()
+    let exec_res = ba_commands.svc.host.PluginSvc.exec_plugin(mut ctx.engine, exec_req)
+    let exec_ns = std.sys.Clock.now() - t0
+    let exec_ms = ba_commands.jv.ns_to_ms_round3(exec_ns)
+
+    let exec_resp = match exec_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
+        },
+    }
+
+    let resp_val: std.json.Value = if exec_resp.payload.is_empty() {
+        ba_commands.jv.obj()
+    } else {
+        let resp_bytes = std.bytes.Bytes.new()
+        resp_bytes.push_bytes(exec_resp.payload.view_of())
+        let utf_r: Result<str, std.Malformed> = try resp_bytes.into_str()
+        let resp_text: str = match utf_r {
+            .Ok(t) => t,
+            .Err(_) => {
+                let uerr = ba_commands.jv.err_script("malformed plugin response payload: invalid UTF-8")
+                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, uerr))
+            },
+        }
+        match ba_commands.jv.parse(resp_text) {
+            .Ok(v) => v,
+            .Err(_) => {
+                let perr = ba_commands.jv.err_script("malformed plugin response payload: ${resp_text}")
+                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, perr))
+            },
+        }
+    }
+
+    if !exec_resp.ok {
+        let raw_msg: str = match ba_commands.jv.str_at(resp_val, "message") {
+            .Some(m) => m.clone(),
+            .None => "",
+        }
+        let msg = if raw_msg.is_empty() {
+            "the script stopped with an error that carries no message"
+        } else {
+            raw_msg.clone()
+        }
+        let (what, hint) = split_trap_fix(msg)
+        let trap_err = ba_commands.jv.err_script_hint(what, hint)
+        return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, trap_err))
+    }
+
+    let exec_stdout: str = match ba_commands.jv.str_at(resp_val, "stdout") {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let exec_warnings: Vec<str> = exec_resp.warnings.clone()
+    let artifacts: std.json.Value = match ba_commands.jv.get(resp_val, "artifacts") {
+        .Some(a) => a.clone(),
+        .None => ba_commands.jv.obj(),
+    }
+
+    let render_path: str = match ba_commands.jv.get(params, "render") {
+        .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
+        .None => "",
+    }
+    let views_preset: str = match ba_commands.jv.get(params, "views") {
+        .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
+        .None => "",
+    }
+    let device_txt: str = match ba_commands.jv.get(params, "device") {
+        .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
+        .None => "",
+    }
+
+    let render_started = std.sys.Clock.now()
+
+    if !views_preset.is_empty() {
+        let sheet_params = ba_commands.jv.obj()
+        ba_commands.jv.set(mut sheet_params, "views", ba_commands.jv.str_v(views_preset))
+        if !render_path.is_empty() {
+            ba_commands.jv.set(mut sheet_params, "path", ba_commands.jv.str_v(render_path))
+        }
+        apply_size_and_spp(mut sheet_params, params)
+        if !device_txt.is_empty() {
+            ba_commands.jv.set(mut sheet_params, "device", ba_commands.jv.str_v(device_txt))
+        }
+        ba_commands.jv.set(mut sheet_params, "denoise", ba_commands.jv.bool_v(input.denoise))
+        match ba_commands.render.sheet.handle_contact_sheet(mut ctx, sheet_params) {
+            .Ok(res) => {
+                ba_commands.jv.set(mut artifacts, "contact_sheet", res)
+            },
+            .Err(e) => {
+                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
+            },
+        }
+    } else if !render_path.is_empty() {
+        let frame_params = ba_commands.jv.obj()
+        ba_commands.jv.set(mut frame_params, "path", ba_commands.jv.str_v(render_path))
+        apply_size_and_spp(mut frame_params, params)
+        if !device_txt.is_empty() {
+            ba_commands.jv.set(mut frame_params, "device", ba_commands.jv.str_v(device_txt))
+        }
+        ba_commands.jv.set(mut frame_params, "denoise", ba_commands.jv.bool_v(input.denoise))
+        match ba_commands.render.frame.handle_frame(mut ctx, frame_params) {
+            .Ok(res) => {
+                ba_commands.jv.set(mut artifacts, "render", res)
+            },
+            .Err(e) => {
+                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
+            },
+        }
+    }
+
+    if input.post_render is .Some(pr) {
+        match run_post_render(mut ctx, pr) {
+            .Ok((key, res)) => {
+                ba_commands.jv.set(mut artifacts, key.clone(), res)
+            },
+            .Err(e) => {
+                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, e))
+            },
+        }
+    }
+
+    let render_ms: f64 = ba_commands.jv.ns_to_ms_round3(std.sys.Clock.now() - render_started)
+    let worker_render_ms: f64 = 0.0
+    let worker_pid: Option<u32> = .None
+
+    let qa: std.json.Value = if input.include_qa {
+        let empty = ba_commands.jv.obj()
+        match ba_commands.core.scene.validate.handle_validate(mut ctx, empty) {
+            .Ok(v) => v,
+            .Err(_) => ba_commands.jv.null_v(),
+        }
+    } else {
+        ba_commands.jv.null_v()
+    }
+
+    let previews = collect_previews(artifacts)
+    ctx.state.dirty = true
+    ctx.state.producer_generation = std.u64.wrapping_add(ctx.state.producer_generation, 1u64)
+    ctx.state.file_run = prev_file_run
+    if prev_file_run.is_none() && ctx.state.latest_file_point().is_none() {
+        ctx.state.abandon_files_since(run_pos)
+    }
+
+    .Ok(ProgramRunOutput {
+        resolved: resolved,
+        dlopen_exec_ms: exec_ms,
+        sync_ms: 0.0,
+        render_ms: render_ms,
+        worker_render_ms: worker_render_ms,
+        worker_pid: worker_pid,
+        artifacts: artifacts,
+        previews: previews,
+        qa: qa,
+        stdout: exec_stdout,
+        warnings: exec_warnings,
+    })
+}
+
+pub fn handle(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let pv = validate(params)?
+    let source: ProgramSource = match ba_commands.jv.str_at(pv, "plugin") {
+        .Some(s) => if is_non_empty_trimmed(s) {
+            ProgramSource.Plugin { value: s.clone() }
+        } else {
+            resolve_other_source(pv)?
+        },
+        .None => resolve_other_source(pv)?,
+    }
+    let cwd: Option<str> = match ba_commands.jv.str_at(pv, "cwd") {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None },
+        .None => .None,
+    }
+    let inputs: Vec<str> = match ba_commands.jv.get(pv, "inputs") {
+        .Some(v) => extract_str_list(v),
+        .None => Vec.new<str>(),
+    }
+    let args: Vec<(str, str)> = match ba_commands.jv.get(pv, "args") {
+        .Some(v) => extract_args(v),
+        .None => Vec.new<(str, str)>(),
+    }
+    let denoise = ba_commands.jv.bool_or(pv, "denoise", true)
+    let include_qa = ba_commands.jv.bool_or(pv, "include_qa", true)
+    let post_render: Option<std.json.Value> = ba_commands.jv.get(pv, "post_render")
+    let input = ProgramRunInput {
+        source: source,
+        cwd: cwd,
+        inputs: inputs,
+        args: args,
+        denoise: denoise,
+        include_qa: include_qa,
+        post_render: post_render,
+    }
+    let out = run_inner(mut ctx, input, pv)?
+    .Ok(format_output(out))
+}
+
+priv fn resolve_other_source(pv: std.json.Value) -> Result<ProgramSource, ba_protocol.CommandError> {
+    match ba_commands.jv.str_at(pv, "code") {
+        .Some(c) => if !c.is_empty() {
+            return .Ok(ProgramSource.Code { value: c.clone() })
+        },
+        .None => (),
+    }
+    match ba_commands.jv.str_at(pv, "path") {
+        .Some(p) => if is_non_empty_trimmed(p) {
+            return .Ok(ProgramSource.Path { value: p.clone() })
+        },
+        .None => (),
+    }
+    .Err(ba_commands.jv.err_val("program.run requires one of 'code', 'path', or 'plugin'"))
+}
+
+priv fn format_output(out: ProgramRunOutput) -> std.json.Value {
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut result, "cache_hit", ba_commands.jv.bool_v(out.resolved.cache_hit))
+    ba_commands.jv.set(mut result, "compile_ms", ba_commands.jv.f64_v(out.resolved.compile_ms))
+    ba_commands.jv.set(mut result, "exec_ms", ba_commands.jv.f64_v(out.dlopen_exec_ms))
+    ba_commands.jv.set(mut result, "sync_ms", ba_commands.jv.f64_v(out.sync_ms))
+    ba_commands.jv.set(mut result, "render_ms", ba_commands.jv.f64_v(out.render_ms))
+    ba_commands.jv.set(mut result, "worker_render_ms", ba_commands.jv.f64_v(out.worker_render_ms))
+    let pid: u32 = match out.worker_pid {
+        .Some(p) => p,
+        .None => 0u32,
+    }
+    ba_commands.jv.set(mut result, "worker_pid", ba_commands.jv.u32_v(pid))
+    ba_commands.jv.set(mut result, "artifact_hash", ba_commands.jv.str_v(out.resolved.artifact_hash))
+    ba_commands.jv.set(mut result, "artifacts", out.artifacts.clone())
+    let previews_slice = out.previews.view_of()
+    ba_commands.jv.set(mut result, "previews", ba_commands.jv.str_list_v(previews_slice))
+    ba_commands.jv.set(mut result, "qa", out.qa.clone())
+    ba_commands.jv.set(mut result, "stdout", ba_commands.jv.str_v(out.stdout))
+    let warnings_slice = out.warnings.view_of()
+    ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(warnings_slice))
+    result
+}
+
+pub fn program_run_binary(
+    mut ctx: ba_commands.state.CommandContext,
+    req: BinaryProgramRunReq,
+) -> Result<BinaryProgramRunReply, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let source: ProgramSource = match req.mode {
+        0u8 => ProgramSource.Path { value: req.program.clone() },
+        1u8 => ProgramSource.Code { value: req.program.clone() },
+        2u8 => ProgramSource.Plugin { value: req.program.clone() },
+        _ => return .Err(ba_commands.jv.err_val("program.run: invalid mode ${req.mode} (expected 0=path, 1=code, 2=plugin)")),
+    }
+    let cwd: Option<str> = if req.cwd.is_empty() { .None } else { .Some(req.cwd.clone()) }
+    let input = ProgramRunInput {
+        source: source,
+        cwd: cwd,
+        inputs: req.inputs.clone(),
+        args: req.args.clone(),
+        denoise: req.denoise,
+        include_qa: req.include_qa,
+        post_render: .None,
+    }
+    let out = run_inner(mut ctx, input, ba_commands.jv.obj())?
+    let pid: u32 = match out.worker_pid {
+        .Some(p) => p,
+        .None => 0u32,
+    }
+    .Ok(BinaryProgramRunReply {
+        cache_hit: out.resolved.cache_hit,
+        compile_ms: out.resolved.compile_ms,
+        dlopen_exec_ms: out.dlopen_exec_ms,
+        sync_ms: out.sync_ms,
+        flush_ms: out.sync_ms,
+        worker_render_ms: out.worker_render_ms,
+        worker_pid: pid,
+        artifact_hash: out.resolved.artifact_hash,
+    })
+}

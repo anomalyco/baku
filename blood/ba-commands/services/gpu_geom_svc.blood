@@ -1,0 +1,2861 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.svc.gpu_geom
+
+pub service BakeGpuSvc default BakeGpuSvc.Ref {
+    fn bake_maps(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_commands.svc.types.BakeMapsResp, ba_protocol.CommandError>;
+    fn available_gpu() -> bool;
+}
+
+pub service RemeshGpuSvc default RemeshGpuSvc.Ref {
+    fn remesh(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError>;
+    fn decimate(req: ba_commands.svc.types.DecimateReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError>;
+}
+
+pub service GeonodesGpuSvc default GeonodesGpuSvc.Ref {
+    fn evaluate(req: ba_commands.svc.types.GeonodesEvalReq) -> Result<ba_commands.svc.types.GeonodesEvalResp, ba_protocol.CommandError>;
+}
+
+pub service EvalGpuSvc default EvalGpuSvc.Ref {
+    fn available() -> bool;
+    fn evaluate_stack(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_commands.svc.types.EvalGpuResp, ba_protocol.CommandError>;
+}
+
+pub layer BakeGpuSvc.Ref: BakeGpuSvc {
+    fn bake_maps(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_commands.svc.types.BakeMapsResp, ba_protocol.CommandError> {
+        bake_maps_impl(req)
+    }
+    fn available_gpu() -> bool {
+        true
+    }
+}
+
+pub layer RemeshGpuSvc.Ref: RemeshGpuSvc {
+    fn remesh(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> {
+        remesh_impl(req)
+    }
+    fn decimate(req: ba_commands.svc.types.DecimateReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> {
+        decimate_impl(req)
+    }
+}
+
+pub layer GeonodesGpuSvc.Ref: GeonodesGpuSvc {
+    fn evaluate(req: ba_commands.svc.types.GeonodesEvalReq) -> Result<ba_commands.svc.types.GeonodesEvalResp, ba_protocol.CommandError> {
+        geonodes_eval_impl(req)
+    }
+}
+
+pub layer EvalGpuSvc.Ref: EvalGpuSvc {
+    fn available() -> bool {
+        false
+    }
+    fn evaluate_stack(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_commands.svc.types.EvalGpuResp, ba_protocol.CommandError> {
+        eval_stack_impl(req)
+    }
+}
+
+@derive(Copy)
+priv struct TriTangent {
+    tangent: [f32; 3]
+    bitangent: [f32; 3]
+    normal: [f32; 3]
+}
+
+priv struct HighData {
+    positions: Vec<[f32; 3]>
+    tris: Vec<[u32; 3]>
+    tri_aabbs: Vec<([f32; 3], [f32; 3])>
+    has_mesh: bool
+}
+
+priv fn v3_arr_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2])]
+}
+
+priv fn v3_arr_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1]), std.f32.max(a[2], b[2])]
+}
+
+priv fn v3_arr_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn v3_arr_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn v3_arr_norm(a: [f32; 3]) -> Option<[f32; 3]> {
+    let l = std.f32.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    if l < 1e-12f32 { return .None }
+    let inv = 1.0f32 / l
+    .Some([a[0] * inv, a[1] * inv, a[2] * inv])
+}
+
+priv fn v3_arr_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn v3_arr_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn v3_arr_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn ray_aabb_slab(o: [f32; 3], d: [f32; 3], mn: [f32; 3], mx: [f32; 3], tmax: f32) -> bool {
+    let t0: f32 = 0.0f32
+    let t1: f32 = tmax
+    let axis: u64 = 0
+    while axis < 3u64 {
+        let oo = o[axis]
+        let dd = d[axis]
+        let a = mn[axis]
+        let b = mx[axis]
+        if std.f32.abs(dd) < 1e-12f32 {
+            if oo < a || oo > b { return false }
+        } else {
+            let inv = 1.0f32 / dd
+            let ta = (a - oo) * inv
+            let tb = (b - oo) * inv
+            if ta > tb {
+                let tmp = ta
+                ta = tb
+                tb = tmp
+            }
+            if ta > t0 { t0 = ta }
+            if tb < t1 { t1 = tb }
+            if t0 > t1 { return false }
+        }
+        axis = axis + 1u64
+    }
+    true
+}
+
+priv fn build_high_data(h: ba_commands.svc.types.BakeMesh) -> HighData {
+    let n_tris = h.triangles.len()
+    let aabbs: Vec<([f32; 3], [f32; 3])> = Vec.new()
+    let p_lo: u64 = 0
+    let n_pos = h.positions.len()
+    while p_lo < n_tris {
+        let t = h.triangles[p_lo]
+        if t[0].to_u64() >= n_pos || t[1].to_u64() >= n_pos || t[2].to_u64() >= n_pos {
+            aabbs.push(([0.0f32; 3], [0.0f32; 3]))
+            p_lo = p_lo + 1u64
+            continue
+        }
+        let p0 = h.positions[t[0].to_u64()]
+        let p1 = h.positions[t[1].to_u64()]
+        let p2 = h.positions[t[2].to_u64()]
+        let mn = v3_arr_min(v3_arr_min(p0, p1), p2)
+        let mx = v3_arr_max(v3_arr_max(p0, p1), p2)
+        aabbs.push((mn, mx))
+        p_lo = p_lo + 1u64
+    }
+    let has = n_tris > 0u64
+    HighData {
+        positions: h.positions.clone(),
+        tris: h.triangles.clone(),
+        tri_aabbs: aabbs,
+        has_mesh: has,
+    }
+}
+
+priv fn raycast_high(high: HighData, origin: [f32; 3], dir: [f32; 3], tmin: f64, tmax: f64) -> Option<(f64, u32, f64, f64, f64)> {
+    if !high.has_mesh { return .None }
+    let dl = std.f32.sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+    if dl < 1e-10f32 { return .None }
+    let inv_dl = 1.0f32 / dl
+    let nd = [dir[0] * inv_dl, dir[1] * inv_dl, dir[2] * inv_dl]
+    let o_v = ba_commands.math.Vec3.from_f32(origin)
+    let d_v = ba_commands.math.Vec3.from_f32(nd)
+
+    let best_t: f64 = tmax
+    let best_tri: u32 = 0u32
+    let best_u: f64 = 0.0
+    let best_v: f64 = 0.0
+    let best_w: f64 = 0.0
+    let found: bool = false
+
+    let n_tris = high.tris.len()
+    let tmax_f = tmax.to_f32()
+    let tmin_f = tmin.to_f32()
+    let n_pos = high.positions.len()
+
+    let ti: u64 = 0
+    while ti < n_tris {
+        let aabb = high.tri_aabbs[ti]
+        let t = high.tris[ti]
+        if t[0].to_u64() >= n_pos || t[1].to_u64() >= n_pos || t[2].to_u64() >= n_pos {
+            ti = ti + 1u64
+            continue
+        }
+        if !ray_aabb_slab(origin, nd, aabb.0, aabb.1, tmax_f) {
+            ti = ti + 1u64
+            continue
+        }
+        let a = ba_commands.math.Vec3.from_f32(high.positions[t[0].to_u64()])
+        let b = ba_commands.math.Vec3.from_f32(high.positions[t[1].to_u64()])
+        let c = ba_commands.math.Vec3.from_f32(high.positions[t[2].to_u64()])
+        let hit = ba_commands.math.ray_tri(o_v, d_v, a, b, c, tmin, best_t)
+        if hit is .Some(h) {
+            let (tt, uu, vv) = h
+            if tt < best_t {
+                best_t = tt
+                best_tri = ti.to_u32()
+                best_u = uu
+                best_v = vv
+                best_w = 1.0 - uu - vv
+                found = true
+            }
+        }
+        ti = ti + 1u64
+    }
+    let _tm = tmin_f
+    if found {
+        .Some((best_t, best_tri, best_u, best_v, best_w))
+    } else {
+        .None
+    }
+}
+
+priv fn high_normal_at(high: HighData, tri_i: u32, u: f64, v: f64, w: f64) -> [f32; 3] {
+    let t = high.tris[tri_i.to_u64()]
+    let p0 = high.positions[t[0].to_u64()]
+    let p1 = high.positions[t[1].to_u64()]
+    let p2 = high.positions[t[2].to_u64()]
+    let e1 = v3_arr_sub(p1, p0)
+    let e2 = v3_arr_sub(p2, p0)
+    let n = v3_arr_cross(e1, e2)
+    let _ = (u, v, w)
+    match v3_arr_norm(n) {
+        .Some(nn) => nn,
+        .None => [0.0f32, 0.0f32, 1.0f32],
+    }
+}
+
+priv fn compute_tri_tangents(low: ba_commands.svc.types.BakeMesh) -> Vec<TriTangent> {
+    let n_tris = low.triangles.len()
+    let n_pos = low.positions.len()
+    let n_uv = low.tri_uvs.len()
+    let out: Vec<TriTangent> = Vec.new()
+    let ti: u64 = 0
+    while ti < n_tris {
+        let t = low.triangles[ti]
+        let def: TriTangent = TriTangent {
+            tangent: [1.0f32, 0.0f32, 0.0f32],
+            bitangent: [0.0f32, 1.0f32, 0.0f32],
+            normal: [0.0f32, 0.0f32, 1.0f32],
+        }
+        if ti >= n_uv || t[0].to_u64() >= n_pos || t[1].to_u64() >= n_pos || t[2].to_u64() >= n_pos {
+            out.push(def)
+            ti = ti + 1u64
+            continue
+        }
+        let p0 = low.positions[t[0].to_u64()]
+        let p1 = low.positions[t[1].to_u64()]
+        let p2 = low.positions[t[2].to_u64()]
+        let uvs = low.tri_uvs[ti]
+        let e1 = v3_arr_sub(p1, p0)
+        let e2 = v3_arr_sub(p2, p0)
+        let n_raw = v3_arr_cross(e1, e2)
+        let n = match v3_arr_norm(n_raw) {
+            .Some(nn) => nn,
+            .None => [0.0f32, 0.0f32, 1.0f32],
+        }
+        let du1 = uvs[1][0] - uvs[0][0]
+        let dv1 = uvs[1][1] - uvs[0][1]
+        let du2 = uvs[2][0] - uvs[0][0]
+        let dv2 = uvs[2][1] - uvs[0][1]
+        let det_uv = du1 * dv2 - du2 * dv1
+        let tangent = [1.0f32, 0.0f32, 0.0f32]
+        let bitangent = [0.0f32, 1.0f32, 0.0f32]
+        if std.f32.abs(det_uv) > 1e-9f32 {
+            let inv = 1.0f32 / det_uv
+            let tx: [f32; 3] = [
+                (e1[0] * dv2 - e2[0] * dv1) * inv,
+                (e1[1] * dv2 - e2[1] * dv1) * inv,
+                (e1[2] * dv2 - e2[2] * dv1) * inv,
+            ]
+            let bx: [f32; 3] = [
+                (e2[0] * du1 - e1[0] * du2) * inv,
+                (e2[1] * du1 - e1[1] * du2) * inv,
+                (e2[2] * du1 - e1[2] * du2) * inv,
+            ]
+            match v3_arr_norm(tx) {
+                .Some(tn) => tangent = tn,
+                .None => {},
+            }
+            match v3_arr_norm(bx) {
+                .Some(bn) => bitangent = bn,
+                .None => {},
+            }
+        }
+        out.push(TriTangent {
+            tangent: tangent,
+            bitangent: bitangent,
+            normal: n,
+        })
+        ti = ti + 1u64
+    }
+    out
+}
+
+priv fn rasterize_low_uv(
+    low: ba_commands.svc.types.BakeMesh,
+    w: u32, h: u32,
+    mut covered: Vec<bool>,
+    mut pos_buf: Vec<[f32; 3]>,
+    mut nrm_buf: Vec<[f32; 3]>,
+    mut tri_buf: Vec<u32>,
+    mut mat_buf: Vec<u32>,
+    mut col_buf: Vec<[f32; 4]>,
+) {
+    let n_tris = low.triangles.len()
+    let _ = n_tris
+}
+
+priv fn rasterize_tri_one(
+    low: ba_commands.svc.types.BakeMesh,
+    ti: u64,
+    tri: [u32; 3],
+    uv0: [f32; 2], uv1: [f32; 2], uv2: [f32; 2],
+    mat_id: u32,
+    w: u32, h: u32,
+    mut covered: Vec<bool>,
+    mut pos_buf: Vec<[f32; 3]>,
+    mut nrm_buf: Vec<[f32; 3]>,
+    mut tri_buf: Vec<u32>,
+    mut mat_buf: Vec<u32>,
+    mut col_buf: Vec<[f32; 4]>,
+) {
+    let n_pos = low.positions.len()
+    if tri[0].to_u64() >= n_pos || tri[1].to_u64() >= n_pos || tri[2].to_u64() >= n_pos {
+        return
+    }
+    let w_f = w.to_f32()
+    let h_f = h.to_f32()
+    let x0 = uv0[0] * w_f
+    let y0 = uv0[1] * h_f
+    let x1 = uv1[0] * w_f
+    let y1 = uv1[1] * h_f
+    let x2 = uv2[0] * w_f
+    let y2 = uv2[1] * h_f
+    let xmin = std.f32.min(std.f32.min(x0, x1), x2)
+    let xmax = std.f32.max(std.f32.max(x0, x1), x2)
+    let ymin = std.f32.min(std.f32.min(y0, y1), y2)
+    let ymax = std.f32.max(std.f32.max(y0, y1), y2)
+    let xlo = std.f32.floor(xmin).to_i32()
+    let xhi = std.f32.ceil(xmax).to_i32()
+    let ylo = std.f32.floor(ymin).to_i32()
+    let yhi = std.f32.ceil(ymax).to_i32()
+    if xlo < 0i32 { xlo = 0i32 }
+    if ylo < 0i32 { ylo = 0i32 }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    if xhi >= wi { xhi = wi - 1i32 }
+    if yhi >= hi { yhi = hi - 1i32 }
+    if xlo > xhi || ylo > yhi { return }
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if std.f32.abs(area) < 1e-9f32 { return }
+    let inv_area = 1.0f32 / area
+    let p0 = low.positions[tri[0].to_u64()]
+    let p1 = low.positions[tri[1].to_u64()]
+    let p2 = low.positions[tri[2].to_u64()]
+    let n_norm = low.normals.len()
+    let n0: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let n1: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let n2: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    if tri[0].to_u64() < n_norm { n0 = low.normals[tri[0].to_u64()] }
+    if tri[1].to_u64() < n_norm { n1 = low.normals[tri[1].to_u64()] }
+    if tri[2].to_u64() < n_norm { n2 = low.normals[tri[2].to_u64()] }
+    let n_col = low.colors.len()
+    let c0: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let c1: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let c2: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    if tri[0].to_u64() < n_col { c0 = low.colors[tri[0].to_u64()] }
+    if tri[1].to_u64() < n_col { c1 = low.colors[tri[1].to_u64()] }
+    if tri[2].to_u64() < n_col { c2 = low.colors[tri[2].to_u64()] }
+    let w_u = w.to_u64()
+    let tri_u = ti.to_u32()
+    let y = ylo
+    while y <= yhi {
+        let py = y.to_f32() + 0.5f32
+        let x = xlo
+        while x <= xhi {
+            let px = x.to_f32() + 0.5f32
+            let b0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv_area
+            let b1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv_area
+            let b2 = ((x0 - px) * (y1 - py) - (x1 - px) * (y0 - py)) * inv_area
+            if b0 >= 0.0f32 && b1 >= 0.0f32 && b2 >= 0.0f32 {
+                let idx = y.to_u64() * w_u + x.to_u64()
+                covered[idx] = true
+                pos_buf[idx] = [
+                    b0 * p0[0] + b1 * p1[0] + b2 * p2[0],
+                    b0 * p0[1] + b1 * p1[1] + b2 * p2[1],
+                    b0 * p0[2] + b1 * p1[2] + b2 * p2[2],
+                ]
+                let n_int: [f32; 3] = [
+                    b0 * n0[0] + b1 * n1[0] + b2 * n2[0],
+                    b0 * n0[1] + b1 * n1[1] + b2 * n2[1],
+                    b0 * n0[2] + b1 * n1[2] + b2 * n2[2],
+                ]
+                nrm_buf[idx] = match v3_arr_norm(n_int) {
+                    .Some(nn) => nn,
+                    .None => [0.0f32, 0.0f32, 1.0f32],
+                }
+                tri_buf[idx] = tri_u
+                mat_buf[idx] = mat_id
+                col_buf[idx] = [
+                    b0 * c0[0] + b1 * c1[0] + b2 * c2[0],
+                    b0 * c0[1] + b1 * c1[1] + b2 * c2[1],
+                    b0 * c0[2] + b1 * c1[2] + b2 * c2[2],
+                    b0 * c0[3] + b1 * c1[3] + b2 * c2[3],
+                ]
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+priv fn dilate_mask_rgb(mut buf: Vec<f32>, w: u32, h: u32, covered: Vec<bool>, margin: u32) {
+    if margin == 0u32 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let filled: Vec<bool> = Vec.new()
+    let i: u64 = 0
+    let n_px = wu * hu
+    while i < n_px { filled.push(covered[i]); i = i + 1u64 }
+    let pass: u32 = 0
+    while pass < margin {
+        let next: Vec<bool> = Vec.new()
+        i = 0
+        while i < n_px { next.push(filled[i]); i = i + 1u64 }
+        let y: u64 = 0
+        while y < hu {
+            let x: u64 = 0
+            while x < wu {
+                let idx = y * wu + x
+                if !filled[idx] {
+                    let acc: [f32; 4] = [0.0f32; 4]
+                    let cnt: u32 = 0u32
+                    let dy: i32 = -1i32
+                    while dy <= 1i32 {
+                        let dx: i32 = -1i32
+                        while dx <= 1i32 {
+                            if dx == 0i32 && dy == 0i32 {
+                                dx = dx + 1i32
+                                continue
+                            }
+                            let nx = x.to_i32() + dx
+                            let ny = y.to_i32() + dy
+                            if nx >= 0i32 && ny >= 0i32 && nx < w.to_i32() && ny < h.to_i32() {
+                                let nidx = ny.to_u64() * wu + nx.to_u64()
+                                if filled[nidx] {
+                                    let base = nidx * 4u64
+                                    acc[0] = acc[0] + buf[base]
+                                    acc[1] = acc[1] + buf[base + 1u64]
+                                    acc[2] = acc[2] + buf[base + 2u64]
+                                    acc[3] = acc[3] + buf[base + 3u64]
+                                    cnt = cnt + 1u32
+                                }
+                            }
+                            dx = dx + 1i32
+                        }
+                        dy = dy + 1i32
+                    }
+                    if cnt > 0u32 {
+                        let inv = 1.0f32 / cnt.to_f32()
+                        let base = idx * 4u64
+                        buf[base] = acc[0] * inv
+                        buf[base + 1u64] = acc[1] * inv
+                        buf[base + 2u64] = acc[2] * inv
+                        buf[base + 3u64] = acc[3] * inv
+                        next[idx] = true
+                    }
+                }
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+        filled = next
+        pass = pass + 1u32
+    }
+}
+
+priv fn swizzle_normal(n: [f32; 3], sw: str) -> [f32; 3] {
+    if sw == "xyz" || sw == "" {
+        return n
+    }
+    if sw == "yxz" { return [n[1], n[0], n[2]] }
+    if sw == "xzy" { return [n[0], n[2], n[1]] }
+    if sw == "zyx" { return [n[2], n[1], n[0]] }
+    if sw == "yzx" { return [n[1], n[2], n[0]] }
+    if sw == "zxy" { return [n[2], n[0], n[1]] }
+    n
+}
+
+priv fn normal_space_transform(n: [f32; 3], tangent: [f32; 3], bitangent: [f32; 3], lnrm: [f32; 3], space: str) -> [f32; 3] {
+    if space == "tangent" || space == "" {
+        let tx = v3_arr_dot(n, tangent)
+        let ty = v3_arr_dot(n, bitangent)
+        let tz = v3_arr_dot(n, lnrm)
+        return [tx, ty, tz]
+    }
+    n
+}
+
+priv fn encode_normal(n: [f32; 3]) -> [f32; 4] {
+    match v3_arr_norm(n) {
+        .Some(nn) => [nn[0] * 0.5f32 + 0.5f32, nn[1] * 0.5f32 + 0.5f32, nn[2] * 0.5f32 + 0.5f32, 1.0f32],
+        .None => [0.5f32, 0.5f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn compute_mesh_bounds(positions: [[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
+    let n = positions.len()
+    if n == 0u64 { return .None }
+    let mn = positions[0]
+    let mx = positions[0]
+    let i: u64 = 1u64
+    while i < n {
+        mn = v3_arr_min(mn, positions[i])
+        mx = v3_arr_max(mx, positions[i])
+        i = i + 1u64
+    }
+    .Some((mn, mx))
+}
+
+priv fn bake_one_map(
+    kind: str,
+    req: ba_commands.svc.types.BakeMapsReq,
+    w: u32, h: u32,
+    covered: Vec<bool>,
+    pos_buf: Vec<[f32; 3]>,
+    nrm_buf: Vec<[f32; 3]>,
+    tri_buf: Vec<u32>,
+    mat_buf: Vec<u32>,
+    col_buf: Vec<[f32; 4]>,
+    tangents: Vec<TriTangent>,
+    high: HighData,
+    bounds: Option<([f32; 3], [f32; 3])>,
+) -> ba_commands.svc.types.BakedMap {
+    let n_px = w.to_u64() * h.to_u64()
+    let buf: Vec<f32> = Vec.filled<f32>(n_px * 4u64, 0.0f32)
+    let covered_count: u64 = 0u64
+    let hit_count: u64 = 0u64
+
+    let extrude = req.extrusion
+    let max_dist = req.max_ray_dist
+    let is_normal = kind == "normal"
+    let is_ao = kind == "ao"
+    let is_thickness = kind == "thickness"
+    let is_height = kind == "height"
+    let is_position = kind == "position"
+    let is_color = kind == "color"
+    let is_matid = kind == "material_id"
+    let is_objid = kind == "object_id"
+    let is_curv = kind == "curvature"
+
+    let n_ao = if req.ao_samples == 0u32 { 8u32 } else { req.ao_samples }
+    let ao_dist = if req.ao_distance <= 0.0f32 { max_dist } else { req.ao_distance }
+
+    // Seed for AO hemisphere sampling
+    let rng = ba_commands.jv.Rng.new(req.seed.to_u64() | 1u64)
+
+    let idx: u64 = 0
+    while idx < n_px {
+        if !covered[idx] {
+            idx = idx + 1u64
+            continue
+        }
+        covered_count = covered_count + 1u64
+        let base = idx * 4u64
+        let pos = pos_buf[idx]
+        let lnrm = nrm_buf[idx]
+        let tri_i = tri_buf[idx]
+        let mat = mat_buf[idx]
+        let col = col_buf[idx]
+
+        if is_normal {
+            let origin = v3_arr_add(pos, v3_arr_scale(lnrm, extrude))
+            let rmax = (extrude.to_f64() * 2.0 + max_dist.to_f64())
+            let hit = raycast_high(high, origin, lnrm, 0.0, rmax)
+            let n_out: [f32; 3] = lnrm
+            let hit_ok = false
+            match hit {
+                .Some(h) => {
+                    let (tt, h_tri, uu, vv, ww) = h
+                    let _ = tt
+                    let hn = high_normal_at(high, h_tri, uu, vv, ww)
+                    let tang = tangents[tri_i.to_u64()]
+                    n_out = normal_space_transform(hn, tang.tangent, tang.bitangent, lnrm, req.normal_space)
+                    hit_ok = true
+                }
+                .None => {
+                    let tang = tangents[tri_i.to_u64()]
+                    n_out = normal_space_transform(lnrm, tang.tangent, tang.bitangent, lnrm, req.normal_space)
+                    // treat fallback as miss
+                    hit_ok = false
+                }
+            }
+            let sw_out = swizzle_normal(n_out, req.swizzle)
+            let enc = encode_normal(sw_out)
+            buf[base] = enc[0]
+            buf[base + 1u64] = enc[1]
+            buf[base + 2u64] = enc[2]
+            buf[base + 3u64] = enc[3]
+            if hit_ok { hit_count = hit_count + 1u64 }
+        } else if is_ao {
+            // Cosine-weighted hemisphere sampling
+            let (t1, t2) = ortho_basis(lnrm)
+            let occ: u32 = 0u32
+            let s: u32 = 0u32
+            let origin = v3_arr_add(pos, v3_arr_scale(lnrm, 0.0001f32))
+            while s < n_ao {
+                let u = rng.next_f64()
+                let v = rng.next_f64()
+                let r = std.f64.sqrt(u)
+                let theta = 2.0 * std.f64.PI * v
+                let x = r * std.f64.cos(theta)
+                let y = r * std.f64.sin(theta)
+                let z = std.f64.sqrt(std.f64.max(0.0, 1.0 - u))
+                let xf = x.to_f32()
+                let yf = y.to_f32()
+                let zf = z.to_f32()
+                let dir: [f32; 3] = [
+                    t1[0] * xf + t2[0] * yf + lnrm[0] * zf,
+                    t1[1] * xf + t2[1] * yf + lnrm[1] * zf,
+                    t1[2] * xf + t2[2] * yf + lnrm[2] * zf,
+                ]
+                let dn = match v3_arr_norm(dir) {
+                    .Some(nn) => nn,
+                    .None => lnrm,
+                }
+                let h_res = raycast_high(high, origin, dn, 0.0005, ao_dist.to_f64())
+                if h_res is .Some(_) {
+                    occ = occ + 1u32
+                }
+                s = s + 1u32
+            }
+            let aos = 1.0f32 - (occ.to_f32() / n_ao.to_f32())
+            buf[base] = aos
+            buf[base + 1u64] = aos
+            buf[base + 2u64] = aos
+            buf[base + 3u64] = 1.0f32
+            hit_count = hit_count + 1u64
+        } else if is_thickness {
+            let origin = v3_arr_add(pos, v3_arr_scale(lnrm, 0.001f32))
+            let inward = v3_arr_scale(lnrm, -1.0f32)
+            let hit = raycast_high(high, origin, inward, 0.0, max_dist.to_f64())
+            let tval: f32 = 1.0f32
+            match hit {
+                .Some(h) => {
+                    let (tt, _, _, _, _) = h
+                    tval = std.f32.min(1.0f32, (tt.to_f32()) / max_dist)
+                    hit_count = hit_count + 1u64
+                }
+                .None => {}
+            }
+            buf[base] = tval
+            buf[base + 1u64] = tval
+            buf[base + 2u64] = tval
+            buf[base + 3u64] = 1.0f32
+        } else if is_height {
+            match bounds {
+                .Some((mn, mx)) => {
+                    let range = std.f32.max(1e-8f32, mx[2] - mn[2])
+                    let hv = (pos[2] - mn[2]) / range
+                    buf[base] = hv
+                    buf[base + 1u64] = hv
+                    buf[base + 2u64] = hv
+                    buf[base + 3u64] = 1.0f32
+                }
+                .None => {
+                    buf[base + 3u64] = 1.0f32
+                }
+            }
+            hit_count = hit_count + 1u64
+        } else if is_position {
+            match bounds {
+                .Some((mn, mx)) => {
+                    let rx = std.f32.max(1e-8f32, mx[0] - mn[0])
+                    let ry = std.f32.max(1e-8f32, mx[1] - mn[1])
+                    let rz = std.f32.max(1e-8f32, mx[2] - mn[2])
+                    buf[base] = (pos[0] - mn[0]) / rx
+                    buf[base + 1u64] = (pos[1] - mn[1]) / ry
+                    buf[base + 2u64] = (pos[2] - mn[2]) / rz
+                    buf[base + 3u64] = 1.0f32
+                }
+                .None => {
+                    buf[base + 3u64] = 1.0f32
+                }
+            }
+            hit_count = hit_count + 1u64
+        } else if is_color {
+            buf[base] = col[0]
+            buf[base + 1u64] = col[1]
+            buf[base + 2u64] = col[2]
+            buf[base + 3u64] = col[3]
+            hit_count = hit_count + 1u64
+        } else if is_matid {
+            let mf = mat.to_f32() / 255.0f32
+            buf[base] = mf
+            buf[base + 1u64] = mf
+            buf[base + 2u64] = mf
+            buf[base + 3u64] = 1.0f32
+            hit_count = hit_count + 1u64
+        } else if is_objid {
+            buf[base] = 0.0f32
+            buf[base + 1u64] = 0.0f32
+            buf[base + 2u64] = 0.0f32
+            buf[base + 3u64] = 1.0f32
+            hit_count = hit_count + 1u64
+        } else if is_curv {
+            // Local curvature approximation via variation of vertex normals
+            let tang = tangents[tri_i.to_u64()]
+            let dots = v3_arr_dot(lnrm, tang.normal)
+            let curv = (1.0f32 - dots).max(0.0f32).min(1.0f32)
+            buf[base] = curv
+            buf[base + 1u64] = curv
+            buf[base + 2u64] = curv
+            buf[base + 3u64] = 1.0f32
+            hit_count = hit_count + 1u64
+        } else if kind == "roughness" {
+            buf[base] = 0.5f32
+            buf[base + 1u64] = 0.5f32
+            buf[base + 2u64] = 0.5f32
+            buf[base + 3u64] = 1.0f32
+            hit_count = hit_count + 1u64
+        } else if kind == "metallic" {
+            buf[base] = 0.0f32
+            buf[base + 1u64] = 0.0f32
+            buf[base + 2u64] = 0.0f32
+            buf[base + 3u64] = 1.0f32
+            hit_count = hit_count + 1u64
+        } else if kind == "emission" {
+            buf[base] = 0.0f32
+            buf[base + 1u64] = 0.0f32
+            buf[base + 2u64] = 0.0f32
+            buf[base + 3u64] = 1.0f32
+            hit_count = hit_count + 1u64
+        } else {
+            // Unknown kind: mark alpha and leave zero
+            buf[base + 3u64] = 1.0f32
+        }
+        idx = idx + 1u64
+    }
+
+    // Dilation into margin
+    dilate_mask_rgb(mut buf, w, h, covered, req.margin)
+
+    let cov_pct = if n_px > 0u64 {
+        (covered_count.to_f64() / n_px.to_f64()) * 100.0
+    } else { 0.0 }
+    let hit_pct = if covered_count > 0u64 {
+        (hit_count.to_f64() / covered_count.to_f64()) * 100.0
+    } else { 0.0 }
+
+    ba_commands.svc.types.BakedMap {
+        kind: kind.clone(),
+        width: w,
+        height: h,
+        rgba: buf,
+        coverage_pct: cov_pct,
+        hit_pct: hit_pct,
+    }
+}
+
+priv fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let up: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    if std.f32.abs(n[2]) > 0.99f32 { up = [0.0f32, 1.0f32, 0.0f32] }
+    let t_raw = v3_arr_cross(up, n)
+    let t = match v3_arr_norm(t_raw) {
+        .Some(nn) => nn,
+        .None => [1.0f32, 0.0f32, 0.0f32],
+    }
+    let b_raw = v3_arr_cross(n, t)
+    let b = match v3_arr_norm(b_raw) {
+        .Some(nn) => nn,
+        .None => [0.0f32, 1.0f32, 0.0f32],
+    }
+    (t, b)
+}
+
+priv fn bake_maps_impl(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_commands.svc.types.BakeMapsResp, ba_protocol.CommandError> {
+    let w = req.width
+    let h = req.height
+    if w == 0u32 || h == 0u32 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "bake width and height must be > 0"))
+    }
+    let n_px: u64 = w.to_u64() * h.to_u64()
+    let n_low_tris = req.low.triangles.len()
+    if n_low_tris == 0u64 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "low mesh has no triangles"))
+    }
+
+    let covered: Vec<bool> = Vec.filled<bool>(n_px, false)
+    let pos_buf: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_px, [0.0f32; 3])
+    let nrm_buf: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_px, [0.0f32, 0.0f32, 1.0f32])
+    let tri_buf: Vec<u32> = Vec.filled<u32>(n_px, 0u32)
+    let mat_buf: Vec<u32> = Vec.filled<u32>(n_px, 0u32)
+    let col_buf: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(n_px, [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+
+    let n_uv = req.low.tri_uvs.len()
+    let n_mat = req.low.material_ids.len()
+    let ti: u64 = 0
+    while ti < n_low_tris {
+        let tri = req.low.triangles[ti]
+        if ti < n_uv && ti < n_mat {
+            let uvs = req.low.tri_uvs[ti]
+            let mt = req.low.material_ids[ti]
+            rasterize_tri_one(
+                req.low, ti, tri, uvs[0], uvs[1], uvs[2], mt,
+                w, h,
+                mut covered, mut pos_buf, mut nrm_buf, mut tri_buf, mut mat_buf, mut col_buf,
+            )
+        }
+        ti = ti + 1u64
+    }
+
+    let tangents = compute_tri_tangents(req.low)
+
+    let high_data: HighData = HighData {
+        positions: Vec.new(),
+        tris: Vec.new(),
+        tri_aabbs: Vec.new(),
+        has_mesh: false,
+    }
+    match req.high {
+        .Some(h) => {
+            high_data = build_high_data(h)
+        }
+        .None => {}
+    }
+
+    let bounds_opt = compute_mesh_bounds(req.low.positions.view_of())
+
+    let maps_out: Vec<ba_commands.svc.types.BakedMap> = Vec.new()
+    let mi: u64 = 0
+    let n_maps = req.maps.len()
+    while mi < n_maps {
+        let kind = req.maps[mi]
+        let m = bake_one_map(
+            kind, req, w, h,
+            covered, pos_buf, nrm_buf, tri_buf, mat_buf, col_buf,
+            tangents, high_data, bounds_opt,
+        )
+        maps_out.push(m)
+        mi = mi + 1u64
+    }
+
+    let warnings: Vec<str> = Vec.new()
+    if !high_data.has_mesh {
+        warnings.push("no high-poly mesh supplied; maps computed from low-poly only")
+    }
+
+    .Ok(ba_commands.svc.types.BakeMapsResp {
+        maps: maps_out,
+        backend: "cpu",
+        warnings: warnings,
+    })
+}
+
+// === remesh ===
+
+priv struct VoxGrid {
+    origin: [f32; 3]
+    voxel: f32
+    nx: u32
+    ny: u32
+    nz: u32
+    values: Vec<f32>
+}
+
+priv fn voxgrid_index(g: VoxGrid, x: u32, y: u32, z: u32) -> u64 {
+    z.to_u64() * (g.nx.to_u64() * g.ny.to_u64()) + y.to_u64() * g.nx.to_u64() + x.to_u64()
+}
+
+priv fn build_voxel_sdf(mesh: ba_commands.svc.types.TriMesh, voxel_size: f32) -> Result<VoxGrid, ba_protocol.CommandError> {
+    if voxel_size <= 0.0f32 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "voxel_size must be > 0"))
+    }
+    if mesh.triangles.len() == 0u64 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "remesh: input mesh has no triangles"))
+    }
+    let bounds_opt = compute_mesh_bounds(mesh.positions.view_of())
+    if bounds_opt is .None {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "remesh: input mesh has no positions"))
+    }
+    let (bmn, bmx) = match bounds_opt {
+        .Some(b) => b,
+        .None => ([0.0f32; 3], [0.0f32; 3]),
+    }
+    let pad = voxel_size * 2.0f32
+    let origin: [f32; 3] = [bmn[0] - pad, bmn[1] - pad, bmn[2] - pad]
+    let span: [f32; 3] = [bmx[0] - bmn[0] + pad * 2.0f32, bmx[1] - bmn[1] + pad * 2.0f32, bmx[2] - bmn[2] + pad * 2.0f32]
+    let nx = std.f32.ceil(span[0] / voxel_size).to_u32() + 1u32
+    let ny = std.f32.ceil(span[1] / voxel_size).to_u32() + 1u32
+    let nz = std.f32.ceil(span[2] / voxel_size).to_u32() + 1u32
+
+    let n_total = nx.to_u64() * ny.to_u64() * nz.to_u64()
+    let values: Vec<f32> = Vec.new()
+    let vals: Vec<f32> = Vec.filled<f32>(n_total, 0.0f32)
+
+    let bvh = ba_commands.math.Bvh.build_f32(mesh.positions.view_of(), mesh.triangles.view_of())
+
+    let z: u32 = 0u32
+    while z < nz {
+        let y: u32 = 0u32
+        while y < ny {
+            let x: u32 = 0u32
+            while x < nx {
+                let p = ba_commands.math.Vec3.new(
+                    (origin[0] + x.to_f32() * voxel_size).to_f64(),
+                    (origin[1] + y.to_f32() * voxel_size).to_f64(),
+                    (origin[2] + z.to_f32() * voxel_size).to_f64(),
+                )
+                let sd = ba_commands.math.Bvh.signed_distance(bvh, p).to_f32()
+                let idx = z.to_u64() * nx.to_u64() * ny.to_u64() + y.to_u64() * nx.to_u64() + x.to_u64()
+                vals[idx] = sd
+                x = x + 1u32
+            }
+            y = y + 1u32
+        }
+        z = z + 1u32
+    }
+    values = vals
+
+    .Ok(VoxGrid {
+        origin: origin,
+        voxel: voxel_size,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        values: values,
+    })
+}
+
+priv fn cell_vert_index(g: VoxGrid, cx: u32, cy: u32, cz: u32) -> u64 {
+    let cnx = g.nx.to_u64() - 1u64
+    let cny = g.ny.to_u64() - 1u64
+    cz.to_u64() * cnx * cny + cy.to_u64() * cnx + cx.to_u64()
+}
+
+priv fn surface_nets(grid: VoxGrid, iso: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let nx = grid.nx
+    let ny = grid.ny
+    let nz = grid.nz
+    if nx < 2u32 || ny < 2u32 || nz < 2u32 { return (Vec.new(), Vec.new()) }
+    let cnx = nx - 1u32
+    let cny = ny - 1u32
+    let cnz = nz - 1u32
+    let n_cells: u64 = cnx.to_u64() * cny.to_u64() * cnz.to_u64()
+    let cell_vert: Vec<i64> = Vec.filled<i64>(n_cells, -1i64)
+    let verts: Vec<[f32; 3]> = Vec.new()
+
+    let nxu = nx.to_u64()
+    let nyu = ny.to_u64()
+    let zi: u32 = 0u32
+    while zi < cnz {
+        let yi: u32 = 0u32
+        while yi < cny {
+            let xi: u32 = 0u32
+            while xi < cnx {
+                // 8 corners
+                let d: [f32; 8] = [0.0f32; 8]
+                // (di,dj,dk) -> corner idx = dk*4 + dj*2 + di
+                // (0,0,0) at zi, yi, xi; (1,0,0) at xi+1
+                // grid idx: (zi+dk)*nx*ny + (yi+dj)*nx + (xi+di)
+                let base_corner = (zi.to_u64() * nxu * nyu) + (yi.to_u64() * nxu) + xi.to_u64()
+                let step_x: u64 = 1u64
+                let step_y: u64 = nxu
+                let step_z: u64 = nxu * nyu
+
+                d[0] = grid.values[base_corner]
+                d[1] = grid.values[base_corner + step_x]
+                d[2] = grid.values[base_corner + step_y]
+                d[3] = grid.values[base_corner + step_x + step_y]
+                d[4] = grid.values[base_corner + step_z]
+                d[5] = grid.values[base_corner + step_x + step_z]
+                d[6] = grid.values[base_corner + step_y + step_z]
+                d[7] = grid.values[base_corner + step_x + step_y + step_z]
+
+                let any = false
+                if (d[0] < iso) != (d[1] < iso) { any = true }
+                if (d[2] < iso) != (d[3] < iso) { any = true }
+                if (d[4] < iso) != (d[5] < iso) { any = true }
+                if (d[6] < iso) != (d[7] < iso) { any = true }
+                if (d[0] < iso) != (d[2] < iso) { any = true }
+                if (d[1] < iso) != (d[3] < iso) { any = true }
+                if (d[4] < iso) != (d[6] < iso) { any = true }
+                if (d[5] < iso) != (d[7] < iso) { any = true }
+                if (d[0] < iso) != (d[4] < iso) { any = true }
+                if (d[1] < iso) != (d[5] < iso) { any = true }
+                if (d[2] < iso) != (d[6] < iso) { any = true }
+                if (d[3] < iso) != (d[7] < iso) { any = true }
+                if !any {
+                    xi = xi + 1u32
+                    continue
+                }
+                let sum = [0.0f32; 3]
+                let cnt: u32 = 0u32
+                // x edges
+                if (d[0] < iso) != (d[1] < iso) {
+                    let t = (iso - d[0]) / (d[1] - d[0])
+                    sum[0] = sum[0] + t
+                    cnt = cnt + 1u32
+                }
+                if (d[2] < iso) != (d[3] < iso) {
+                    let t = (iso - d[2]) / (d[3] - d[2])
+                    sum[0] = sum[0] + t
+                    sum[1] = sum[1] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                if (d[4] < iso) != (d[5] < iso) {
+                    let t = (iso - d[4]) / (d[5] - d[4])
+                    sum[0] = sum[0] + t
+                    sum[2] = sum[2] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                if (d[6] < iso) != (d[7] < iso) {
+                    let t = (iso - d[6]) / (d[7] - d[6])
+                    sum[0] = sum[0] + t
+                    sum[1] = sum[1] + 1.0f32
+                    sum[2] = sum[2] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                // y edges
+                if (d[0] < iso) != (d[2] < iso) {
+                    let t = (iso - d[0]) / (d[2] - d[0])
+                    sum[1] = sum[1] + t
+                    cnt = cnt + 1u32
+                }
+                if (d[1] < iso) != (d[3] < iso) {
+                    let t = (iso - d[1]) / (d[3] - d[1])
+                    sum[1] = sum[1] + t
+                    sum[0] = sum[0] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                if (d[4] < iso) != (d[6] < iso) {
+                    let t = (iso - d[4]) / (d[6] - d[4])
+                    sum[1] = sum[1] + t
+                    sum[2] = sum[2] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                if (d[5] < iso) != (d[7] < iso) {
+                    let t = (iso - d[5]) / (d[7] - d[5])
+                    sum[1] = sum[1] + t
+                    sum[0] = sum[0] + 1.0f32
+                    sum[2] = sum[2] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                // z edges
+                if (d[0] < iso) != (d[4] < iso) {
+                    let t = (iso - d[0]) / (d[4] - d[0])
+                    sum[2] = sum[2] + t
+                    cnt = cnt + 1u32
+                }
+                if (d[1] < iso) != (d[5] < iso) {
+                    let t = (iso - d[1]) / (d[5] - d[1])
+                    sum[2] = sum[2] + t
+                    sum[0] = sum[0] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                if (d[2] < iso) != (d[6] < iso) {
+                    let t = (iso - d[2]) / (d[6] - d[2])
+                    sum[2] = sum[2] + t
+                    sum[1] = sum[1] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                if (d[3] < iso) != (d[7] < iso) {
+                    let t = (iso - d[3]) / (d[7] - d[3])
+                    sum[2] = sum[2] + t
+                    sum[0] = sum[0] + 1.0f32
+                    sum[1] = sum[1] + 1.0f32
+                    cnt = cnt + 1u32
+                }
+                if cnt == 0u32 {
+                    xi = xi + 1u32
+                    continue
+                }
+                let inv = 1.0f32 / cnt.to_f32()
+                let pos = [
+                    xi.to_f32() + sum[0] * inv,
+                    yi.to_f32() + sum[1] * inv,
+                    zi.to_f32() + sum[2] * inv,
+                ]
+                let cidx = cell_vert_index(grid, xi, yi, zi)
+                cell_vert[cidx] = verts.len().to_i64()
+                verts.push(pos)
+                xi = xi + 1u32
+            }
+            yi = yi + 1u32
+        }
+        zi = zi + 1u32
+    }
+
+    // Build quads from crossing edges
+    let tris: Vec<[u32; 3]> = Vec.new()
+    let _cell_lookup_a = 0u64
+    let _cell_lookup_b = 0u64
+    let _cell_lookup_c = 0u64
+    let _cell_lookup_d = 0u64
+
+    // x-edges (cells at y-1 .. y, z-1 .. z)
+    let zc: u32 = 1u32
+    while zc < nz - 1u32 {
+        let yc: u32 = 1u32
+        while yc < ny - 1u32 {
+            let xc: u32 = 0u32
+            while xc < nx - 1u32 {
+                let bidx = zc.to_u64() * nxu * nyu + yc.to_u64() * nxu + xc.to_u64()
+                let va = grid.values[bidx]
+                let vb = grid.values[bidx + 1u64]
+                if (va < iso) != (vb < iso) {
+                    let ca = cell_vert[cell_vert_index(grid, xc, yc - 1u32, zc - 1u32)]
+                    let cb = cell_vert[cell_vert_index(grid, xc, yc, zc - 1u32)]
+                    let cc = cell_vert[cell_vert_index(grid, xc, yc, zc)]
+                    let cd = cell_vert[cell_vert_index(grid, xc, yc - 1u32, zc)]
+                    if ca >= 0i64 && cb >= 0i64 && cc >= 0i64 && cd >= 0i64 {
+                        let i0 = ca.to_u32()
+                        let i1 = cb.to_u32()
+                        let i2 = cc.to_u32()
+                        let i3 = cd.to_u32()
+                        if va < iso {
+                            tris.push([i0, i1, i2])
+                            tris.push([i0, i2, i3])
+                        } else {
+                            tris.push([i0, i2, i1])
+                            tris.push([i0, i3, i2])
+                        }
+                    }
+                }
+                xc = xc + 1u32
+            }
+            yc = yc + 1u32
+        }
+        zc = zc + 1u32
+    }
+    // y-edges
+    zc = 1u32
+    while zc < nz - 1u32 {
+        let yc: u32 = 0u32
+        while yc < ny - 1u32 {
+            let xc: u32 = 1u32
+            while xc < nx - 1u32 {
+                let bidx = zc.to_u64() * nxu * nyu + yc.to_u64() * nxu + xc.to_u64()
+                let va = grid.values[bidx]
+                let vb = grid.values[bidx + nxu]
+                if (va < iso) != (vb < iso) {
+                    let ca = cell_vert[cell_vert_index(grid, xc - 1u32, yc, zc - 1u32)]
+                    let cb = cell_vert[cell_vert_index(grid, xc, yc, zc - 1u32)]
+                    let cc = cell_vert[cell_vert_index(grid, xc, yc, zc)]
+                    let cd = cell_vert[cell_vert_index(grid, xc - 1u32, yc, zc)]
+                    if ca >= 0i64 && cb >= 0i64 && cc >= 0i64 && cd >= 0i64 {
+                        let i0 = ca.to_u32()
+                        let i1 = cb.to_u32()
+                        let i2 = cc.to_u32()
+                        let i3 = cd.to_u32()
+                        if va < iso {
+                            tris.push([i0, i3, i2])
+                            tris.push([i0, i2, i1])
+                        } else {
+                            tris.push([i0, i2, i3])
+                            tris.push([i0, i1, i2])
+                        }
+                    }
+                }
+                xc = xc + 1u32
+            }
+            yc = yc + 1u32
+        }
+        zc = zc + 1u32
+    }
+    // z-edges
+    let zc2: u32 = 0u32
+    while zc2 < nz - 1u32 {
+        let yc: u32 = 1u32
+        while yc < ny - 1u32 {
+            let xc: u32 = 1u32
+            while xc < nx - 1u32 {
+                let bidx = zc2.to_u64() * nxu * nyu + yc.to_u64() * nxu + xc.to_u64()
+                let va = grid.values[bidx]
+                let vb = grid.values[bidx + nxu * nyu]
+                if (va < iso) != (vb < iso) {
+                    let ca = cell_vert[cell_vert_index(grid, xc - 1u32, yc - 1u32, zc2)]
+                    let cb = cell_vert[cell_vert_index(grid, xc, yc - 1u32, zc2)]
+                    let cc = cell_vert[cell_vert_index(grid, xc, yc, zc2)]
+                    let cd = cell_vert[cell_vert_index(grid, xc - 1u32, yc, zc2)]
+                    if ca >= 0i64 && cb >= 0i64 && cc >= 0i64 && cd >= 0i64 {
+                        let i0 = ca.to_u32()
+                        let i1 = cb.to_u32()
+                        let i2 = cc.to_u32()
+                        let i3 = cd.to_u32()
+                        if va < iso {
+                            tris.push([i0, i1, i2])
+                            tris.push([i0, i2, i3])
+                        } else {
+                            tris.push([i0, i2, i1])
+                            tris.push([i0, i3, i2])
+                        }
+                    }
+                }
+                xc = xc + 1u32
+            }
+            yc = yc + 1u32
+        }
+        zc2 = zc2 + 1u32
+    }
+
+    (verts, tris)
+}
+
+priv fn signed_volume_f32(positions: [ [f32; 3] ], tris: [[u32; 3]]) -> f32 {
+    let acc: f64 = 0.0
+    let n = tris.len()
+    let np = positions.len()
+    let i: u64 = 0
+    while i < n {
+        let t = tris[i]
+        if t[0].to_u64() < np && t[1].to_u64() < np && t[2].to_u64() < np {
+            let a = positions[t[0].to_u64()]
+            let b = positions[t[1].to_u64()]
+            let c = positions[t[2].to_u64()]
+            let ax = a[0].to_f64(); let ay = a[1].to_f64(); let az = a[2].to_f64()
+            let bx = b[0].to_f64(); let by = b[1].to_f64(); let bz = b[2].to_f64()
+            let cx = c[0].to_f64(); let cy = c[1].to_f64(); let cz = c[2].to_f64()
+            acc = acc + (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx))
+        }
+        i = i + 1u64
+    }
+    (acc / 6.0).to_f32()
+}
+
+priv fn flip_tris_winding(mut tris: Vec<[u32; 3]>) {
+    let n = tris.len()
+    let i: u64 = 0
+    while i < n {
+        let t = tris[i]
+        tris[i] = [t[0], t[2], t[1]]
+        i = i + 1u64
+    }
+}
+
+priv fn smooth_taubin(mut verts: Vec<[f32; 3]>, tris: [[u32; 3]], iters: u32) {
+    let n_v = verts.len()
+    if n_v == 0u64 { return }
+    // Build adjacency
+    let nbrs: Vec<Vec<u32>> = Vec.new()
+    let i: u64 = 0
+    while i < n_v {
+        nbrs.push(Vec.new())
+        i = i + 1u64
+    }
+    let ti: u64 = 0
+    let nt = tris.len()
+    while ti < nt {
+        let t = tris[ti]
+        if t[0].to_u64() < n_v && t[1].to_u64() < n_v && t[2].to_u64() < n_v {
+            nbrs[t[0].to_u64()].push(t[1])
+            nbrs[t[0].to_u64()].push(t[2])
+            nbrs[t[1].to_u64()].push(t[0])
+            nbrs[t[1].to_u64()].push(t[2])
+            nbrs[t[2].to_u64()].push(t[0])
+            nbrs[t[2].to_u64()].push(t[1])
+        }
+        ti = ti + 1u64
+    }
+    let n_iters = iters
+    let iter: u32 = 0u32
+    while iter < n_iters {
+        // Lambda=0.5 pass
+        let next: Vec<[f32; 3]> = Vec.new()
+        i = 0
+        while i < n_v {
+            let sum = [0.0f32; 3]
+            let cnt: u32 = 0u32
+            for nb in nbrs[i] {
+                let p = verts[nb.to_u64()]
+                sum[0] = sum[0] + p[0]
+                sum[1] = sum[1] + p[1]
+                sum[2] = sum[2] + p[2]
+                cnt = cnt + 1u32
+            }
+            let cur = verts[i]
+            if cnt > 0u32 {
+                let inv = 1.0f32 / cnt.to_f32()
+                let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                next.push([
+                    cur[0] + 0.5f32 * (avg[0] - cur[0]),
+                    cur[1] + 0.5f32 * (avg[1] - cur[1]),
+                    cur[2] + 0.5f32 * (avg[2] - cur[2]),
+                ])
+            } else {
+                next.push(cur)
+            }
+            i = i + 1u64
+        }
+        verts = next
+        // Mu=-0.53 pass (inverse shrinkage)
+        let next2: Vec<[f32; 3]> = Vec.new()
+        i = 0
+        while i < n_v {
+            let sum = [0.0f32; 3]
+            let cnt: u32 = 0u32
+            for nb in nbrs[i] {
+                let p = verts[nb.to_u64()]
+                sum[0] = sum[0] + p[0]
+                sum[1] = sum[1] + p[1]
+                sum[2] = sum[2] + p[2]
+                cnt = cnt + 1u32
+            }
+            let cur = verts[i]
+            if cnt > 0u32 {
+                let inv = 1.0f32 / cnt.to_f32()
+                let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                next2.push([
+                    cur[0] - 0.53f32 * (avg[0] - cur[0]),
+                    cur[1] - 0.53f32 * (avg[1] - cur[1]),
+                    cur[2] - 0.53f32 * (avg[2] - cur[2]),
+                ])
+            } else {
+                next2.push(cur)
+            }
+            i = i + 1u64
+        }
+        verts = next2
+        iter = iter + 1u32
+    }
+}
+
+priv fn recompute_normals(positions: [[f32; 3]], tris: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let n_v = positions.len()
+    let accum: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_v, [0.0f32; 3])
+    let nt = tris.len()
+    let i: u64 = 0
+    while i < nt {
+        let t = tris[i]
+        if t[0].to_u64() < n_v && t[1].to_u64() < n_v && t[2].to_u64() < n_v {
+            let p0 = positions[t[0].to_u64()]
+            let p1 = positions[t[1].to_u64()]
+            let p2 = positions[t[2].to_u64()]
+            let n = v3_arr_cross(v3_arr_sub(p1, p0), v3_arr_sub(p2, p0))
+            let a0 = accum[t[0].to_u64()]
+            accum[t[0].to_u64()] = [a0[0] + n[0], a0[1] + n[1], a0[2] + n[2]]
+            let a1 = accum[t[1].to_u64()]
+            accum[t[1].to_u64()] = [a1[0] + n[0], a1[1] + n[1], a1[2] + n[2]]
+            let a2 = accum[t[2].to_u64()]
+            accum[t[2].to_u64()] = [a2[0] + n[0], a2[1] + n[1], a2[2] + n[2]]
+        }
+        i = i + 1u64
+    }
+    let out: Vec<[f32; 3]> = Vec.new()
+    i = 0
+    while i < n_v {
+        let a = accum[i]
+        match v3_arr_norm(a) {
+            .Some(nn) => out.push(nn),
+            .None => out.push([0.0f32, 0.0f32, 1.0f32]),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bvh_abs_dist(bvh: ba_commands.math.Bvh, p: [f32; 3]) -> f32 {
+    let q = ba_commands.math.Vec3 { x: p[0].to_f64(), y: p[1].to_f64(), z: p[2].to_f64() }
+    match bvh.closest_point(q, std.f64.INFINITY) {
+        .Some(hit) => std.f64.sqrt(hit.dist_sq).to_f32(),
+        .None => 0.0f32,
+    }
+}
+
+priv fn closest_bary_weights(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]]
+    let d1 = ab[0] * ap[0] + ab[1] * ap[1] + ab[2] * ap[2]
+    let d2 = ac[0] * ap[0] + ac[1] * ap[1] + ac[2] * ap[2]
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return [1.0f32, 0.0f32, 0.0f32]
+    }
+    let bp = [p[0] - b[0], p[1] - b[1], p[2] - b[2]]
+    let d3 = ab[0] * bp[0] + ab[1] * bp[1] + ab[2] * bp[2]
+    let d4 = ac[0] * bp[0] + ac[1] * bp[1] + ac[2] * bp[2]
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return [0.0f32, 1.0f32, 0.0f32]
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let e0 = d1 - d3
+        if e0 > 0.0f32 {
+            let v = d1 / e0
+            return [1.0f32 - v, v, 0.0f32]
+        }
+        return [1.0f32, 0.0f32, 0.0f32]
+    }
+    let cp = [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+    let d5 = ab[0] * cp[0] + ab[1] * cp[1] + ab[2] * cp[2]
+    let d6 = ac[0] * cp[0] + ac[1] * cp[1] + ac[2] * cp[2]
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return [0.0f32, 0.0f32, 1.0f32]
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let e1 = d2 - d6
+        if e1 > 0.0f32 {
+            let w = d2 / e1
+            return [1.0f32 - w, 0.0f32, w]
+        }
+        return [1.0f32, 0.0f32, 0.0f32]
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let e2 = (d4 - d3) + (d5 - d6)
+        if e2 > 0.0f32 {
+            let w = (d4 - d3) / e2
+            return [0.0f32, 1.0f32 - w, w]
+        }
+        return [0.0f32, 1.0f32, 0.0f32]
+    }
+    let sum = va + vb + vc
+    if sum <= 0.0f32 {
+        return [1.0f32, 0.0f32, 0.0f32]
+    }
+    let v = vb / sum
+    let w = vc / sum
+    [1.0f32 - v - w, v, w]
+}
+
+priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> {
+    let mode = req.mode
+    let mode_l = ba_commands.jv.lower(mode)
+    let is_voxel = mode_l == "voxel" || mode_l == "voxel_adaptive" || mode_l == "smooth" || mode_l == "dual_contour" || mode_l == "surface_nets" || mode_l == ""
+    if !is_voxel {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "remesh: unsupported mode (use VOXEL)"))
+    }
+    let voxel_size = if req.voxel_size <= 0.0f32 { 0.1f32 } else { req.voxel_size }
+    let grid_res = build_voxel_sdf(req.mesh, voxel_size)?
+    let iso = req.isovalue
+
+    let (verts_raw, tris) = surface_nets(grid_res, iso)
+    // Convert from cell-grid-local coords to world
+    let verts: Vec<[f32; 3]> = Vec.new()
+    let gx = grid_res.origin[0]
+    let gy = grid_res.origin[1]
+    let gz = grid_res.origin[2]
+    let vs = grid_res.voxel
+    for v in verts_raw {
+        verts.push([gx + v[0] * vs, gy + v[1] * vs, gz + v[2] * vs])
+    }
+
+    // Source-mesh BVH: used for dual-contour iso projection and UV/material reprojection
+    let src_bvh = ba_commands.math.Bvh.build_f32(req.mesh.positions.view_of(), req.mesh.triangles.view_of())
+
+    // Dual contour: Newton-project dual vertices onto the SDF iso-surface, clamped to half a voxel
+    let is_dual = mode_l == "dual_contour" || mode_l == "dc"
+    if is_dual && verts.len() > 0u64 {
+        let target = iso.abs()
+        let eps = vs * 0.5f32
+        let max_off = vs * 0.5f32
+        let vi: u64 = 0u64
+        let nvc = verts.len()
+        while vi < nvc {
+            let p0 = verts[vi]
+            let cur = p0
+            let step: u32 = 0u32
+            while step < 3u32 {
+                let d0 = bvh_abs_dist(src_bvh, cur) - target
+                if d0.abs() > 1.0e-6f32 {
+                    let gxv = (bvh_abs_dist(src_bvh, [cur[0] + eps, cur[1], cur[2]]) - bvh_abs_dist(src_bvh, [cur[0] - eps, cur[1], cur[2]])) / (2.0f32 * eps)
+                    let gyv = (bvh_abs_dist(src_bvh, [cur[0], cur[1] + eps, cur[2]]) - bvh_abs_dist(src_bvh, [cur[0], cur[1] - eps, cur[2]])) / (2.0f32 * eps)
+                    let gzv = (bvh_abs_dist(src_bvh, [cur[0], cur[1], cur[2] + eps]) - bvh_abs_dist(src_bvh, [cur[0], cur[1], cur[2] - eps])) / (2.0f32 * eps)
+                    let g2 = gxv * gxv + gyv * gyv + gzv * gzv
+                    if g2 > 1.0e-12f32 {
+                        let k = d0 / g2
+                        let nx = cur[0] - k * gxv
+                        let ny = cur[1] - k * gyv
+                        let nz = cur[2] - k * gzv
+                        let ox = nx - p0[0]
+                        let oy = ny - p0[1]
+                        let oz = nz - p0[2]
+                        let olen = std.f32.sqrt(ox * ox + oy * oy + oz * oz)
+                        if olen > max_off {
+                            let sc = max_off / olen
+                            cur = [p0[0] + ox * sc, p0[1] + oy * sc, p0[2] + oz * sc]
+                        } else {
+                            cur = [nx, ny, nz]
+                        }
+                    }
+                }
+                step = step + 1u32
+            }
+            verts[vi] = cur
+            vi = vi + 1u64
+        }
+    }
+
+    // Orient outward: check signed volume, flip if negative
+    let vol = signed_volume_f32(verts.view_of(), tris.view_of())
+    if vol < 0.0f32 {
+        flip_tris_winding(mut tris)
+    }
+    let vol0 = vol.abs()
+
+    // Smoothing
+    if req.smooth_iters > 0u32 {
+        smooth_taubin(mut verts, tris.view_of(), req.smooth_iters)
+        if req.preserve_volume && vol0 > 1.0e-8f32 {
+            let vol1 = signed_volume_f32(verts.view_of(), tris.view_of()).abs()
+            if vol1 > 1.0e-8f32 {
+                let scale = std.f32.sqrt(vol0 / vol1)
+                let i: u64 = 0
+                let nv = verts.len()
+                while i < nv {
+                    let p = verts[i]
+                    verts[i] = [p[0] * scale, p[1] * scale, p[2] * scale]
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+
+    // Adaptivity: collapse-decimate the remeshed surface when requested
+    if req.adaptivity > 0.0f32 && tris.len() > 0u64 {
+        let dec_ratio = ba_commands.math.clamp_f32(1.0f32 - req.adaptivity * 0.85f32, 0.05f32, 1.0f32)
+        let dec_req = ba_commands.svc.types.DecimateReq {
+            mesh: ba_commands.svc.types.TriMesh {
+                positions: verts.clone(),
+                triangles: tris.clone(),
+                normals: Vec.new(),
+                uvs: Vec.new(),
+                material_indices: Vec.new(),
+            },
+            ratio: dec_ratio,
+            target_tris: .None,
+            max_error: req.adaptivity * req.voxel_size,
+            preserve_boundary: true,
+            mode: "COLLAPSE",
+            angle_limit: 12.0f32,
+            iterations: 1u32,
+        }
+        let dec_mesh = decimate_impl(dec_req)?.mesh
+        verts = dec_mesh.positions.clone()
+        tris = dec_mesh.triangles.clone()
+    }
+
+    // Compute normals
+    let normals = recompute_normals(verts.view_of(), tris.view_of())
+
+    // Reproject UVs and material indices from the source mesh via BVH closest-point
+    let out_uvs: Vec<[f32; 2]> = Vec.new()
+    let out_mats: Vec<u32> = Vec.new()
+    let has_corner_len = req.mesh.triangles.len() > 0u64 && req.mesh.uvs.len() == req.mesh.triangles.len() * 3u64
+    let has_vert_len = req.mesh.triangles.len() > 0u64 && req.mesh.uvs.len() == req.mesh.positions.len()
+    let src_uv_corner = has_corner_len && (req.uvs_per_corner || !has_vert_len)
+    let src_uv_vert = !src_uv_corner && has_vert_len
+    if src_uv_vert || src_uv_corner {
+        let ui: u64 = 0u64
+        let un = verts.len()
+        while ui < un {
+            let p = verts[ui]
+            let nt_src = req.mesh.triangles.len()
+            let bti: u64 = 0u64
+            let bdist: f32 = 0.0f32
+            let bwt = [1.0f32, 0.0f32, 0.0f32]
+            let tj: u64 = 0u64
+            while tj < nt_src {
+                let stri = req.mesh.triangles[tj]
+                let sv0 = req.mesh.positions[stri[0].to_u64()]
+                let sv1 = req.mesh.positions[stri[1].to_u64()]
+                let sv2 = req.mesh.positions[stri[2].to_u64()]
+                let wt = closest_bary_weights(p, sv0, sv1, sv2)
+                let qx = wt[0] * sv0[0] + wt[1] * sv1[0] + wt[2] * sv2[0]
+                let qy = wt[0] * sv0[1] + wt[1] * sv1[1] + wt[2] * sv2[1]
+                let qz = wt[0] * sv0[2] + wt[1] * sv1[2] + wt[2] * sv2[2]
+                let dx = p[0] - qx
+                let dy = p[1] - qy
+                let dz = p[2] - qz
+                let dd = dx * dx + dy * dy + dz * dz
+                if tj == 0u64 || dd < bdist {
+                    bdist = dd
+                    bti = tj
+                    bwt = wt
+                }
+                tj = tj + 1u64
+            }
+            let st = req.mesh.triangles[bti]
+            let uv0 = if src_uv_vert { req.mesh.uvs[st[0].to_u64()] } else { req.mesh.uvs[bti * 3u64] }
+            let uv1 = if src_uv_vert { req.mesh.uvs[st[1].to_u64()] } else { req.mesh.uvs[bti * 3u64 + 1u64] }
+            let uv2 = if src_uv_vert { req.mesh.uvs[st[2].to_u64()] } else { req.mesh.uvs[bti * 3u64 + 2u64] }
+            let bx = bwt[0]
+            let by = bwt[1]
+            let bz = bwt[2]
+            out_uvs.push([bx * uv0[0] + by * uv1[0] + bz * uv2[0], bx * uv0[1] + by * uv1[1] + bz * uv2[1]])
+            ui = ui + 1u64
+        }
+    }
+    let src_mat_ok = req.mesh.material_indices.len() == req.mesh.triangles.len() && req.mesh.triangles.len() > 0u64
+    if src_mat_ok {
+        let ci: u64 = 0u64
+        let cn = tris.len()
+        while ci < cn {
+            let t = tris[ci]
+            let a = verts[t[0].to_u64()]
+            let b2 = verts[t[1].to_u64()]
+            let c = verts[t[2].to_u64()]
+            let cx = (a[0] + b2[0] + c[0]) / 3.0f32
+            let cy = (a[1] + b2[1] + c[1]) / 3.0f32
+            let cz = (a[2] + b2[2] + c[2]) / 3.0f32
+            let nt_src2 = req.mesh.triangles.len()
+            let bti2: u64 = 0u64
+            let bdist2: f32 = 0.0f32
+            let tj2: u64 = 0u64
+            while tj2 < nt_src2 {
+                let stri2 = req.mesh.triangles[tj2]
+                let sv0 = req.mesh.positions[stri2[0].to_u64()]
+                let sv1 = req.mesh.positions[stri2[1].to_u64()]
+                let sv2 = req.mesh.positions[stri2[2].to_u64()]
+                let mx = (sv0[0] + sv1[0] + sv2[0]) / 3.0f32
+                let my = (sv0[1] + sv1[1] + sv2[1]) / 3.0f32
+                let mz = (sv0[2] + sv1[2] + sv2[2]) / 3.0f32
+                let dx = cx - mx
+                let dy = cy - my
+                let dz = cz - mz
+                let dd = dx * dx + dy * dy + dz * dz
+                if tj2 == 0u64 || dd < bdist2 {
+                    bdist2 = dd
+                    bti2 = tj2
+                }
+                tj2 = tj2 + 1u64
+            }
+            out_mats.push(req.mesh.material_indices[bti2])
+            ci = ci + 1u64
+        }
+    }
+
+    let warnings: Vec<str> = Vec.new()
+    if verts.len() == 0u64 {
+        warnings.push("voxel remesh produced no vertices; voxel size may be too large")
+    }
+
+    let out = ba_commands.svc.types.TriMesh {
+        positions: verts,
+        triangles: tris,
+        normals: normals,
+        uvs: out_uvs,
+        material_indices: out_mats,
+    }
+    .Ok(ba_commands.svc.types.RemeshResp {
+        mesh: out,
+        backend: "cpu",
+        warnings: warnings,
+    })
+}
+
+// === decimate ===
+
+@derive(Copy)
+priv struct Quadric {
+    m: [f64; 10]
+}
+
+priv fn quadric_zero() -> Quadric {
+    Quadric { m: [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+priv fn quadric_add(a: Quadric, b: Quadric) -> Quadric {
+    let r = a.m
+    let i: u64 = 0
+    while i < 10u64 {
+        r[i] = r[i] + b.m[i]
+        i = i + 1u64
+    }
+    Quadric { m: r }
+}
+
+priv fn quadric_from_plane(n: [f64; 3], p: [f64; 3]) -> Quadric {
+    let d = -(n[0] * p[0] + n[1] * p[1] + n[2] * p[2])
+    let a = n[0]
+    let b = n[1]
+    let c = n[2]
+    Quadric { m: [
+        a * a, a * b, a * c, a * d,
+        b * b, b * c, b * d,
+        c * c, c * d,
+        d * d,
+    ] }
+}
+
+priv fn quadric_eval(q: Quadric, p: [f64; 3]) -> f64 {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let m = q.m
+    x * x * m[0] + 2.0 * x * y * m[1] + 2.0 * x * z * m[2] + 2.0 * x * m[3]
+    + y * y * m[4] + 2.0 * y * z * m[5] + 2.0 * y * m[6]
+    + z * z * m[7] + 2.0 * z * m[8]
+    + m[9]
+}
+
+priv fn tri_normal_f64(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> Option<[f32; 3]> {
+    let e1 = v3_arr_sub(p1, p0)
+    let e2 = v3_arr_sub(p2, p0)
+    v3_arr_norm(v3_arr_cross(e1, e2))
+}
+
+priv fn map_vertex_pos(vt: u32, v0: u32, v1: u32, target: [f32; 3], positions: [ [f32; 3] ]) -> [f32; 3] {
+    if vt == v0 || vt == v1 { return target }
+    positions[vt.to_u64()]
+}
+
+priv fn eval_edge(v0p: [f32; 3], v1p: [f32; 3], q0: Quadric, q1: Quadric) -> (f64, [f32; 3]) {
+    let q = quadric_add(q0, q1)
+    let mid: [f32; 3] = [
+        (v0p[0] + v1p[0]) * 0.5f32,
+        (v0p[1] + v1p[1]) * 0.5f32,
+        (v0p[2] + v1p[2]) * 0.5f32,
+    ]
+    let cm = std.f64.abs(quadric_eval(q, [mid[0].to_f64(), mid[1].to_f64(), mid[2].to_f64()]))
+    let c0 = std.f64.abs(quadric_eval(q, [v0p[0].to_f64(), v0p[1].to_f64(), v0p[2].to_f64()]))
+    let c1 = std.f64.abs(quadric_eval(q, [v1p[0].to_f64(), v1p[1].to_f64(), v1p[2].to_f64()]))
+    if cm <= c0 && cm <= c1 {
+        (cm, mid)
+    } else if c0 <= c1 {
+        (c0, v0p)
+    } else {
+        (c1, v1p)
+    }
+}
+
+priv fn collapse_valid(
+    v0: u32, v1: u32, target: [f32; 3],
+    positions: [ [f32; 3] ],
+    tri_active: [bool],
+    tris: [[u32; 3]],
+    tris_a: [Vec<u32>],
+    tris_b: [Vec<u32>],
+    boundary_vert: [bool],
+    preserve_boundary: bool,
+) -> bool {
+    if preserve_boundary && (boundary_vert[v0.to_u64()] || boundary_vert[v1.to_u64()]) {
+        return false
+    }
+    // Collect affected faces from both vertex adjacency lists
+    let affected: Vec<u32> = Vec.new()
+    for f in tris_a[v0.to_u64()] {
+        if tri_active[f.to_u64()] { affected.push(f) }
+    }
+    for f in tris_a[v1.to_u64()] {
+        if tri_active[f.to_u64()] { affected.push(f) }
+    }
+    for f in tris_b[v0.to_u64()] {
+        if tri_active[f.to_u64()] { affected.push(f) }
+    }
+    for f in tris_b[v1.to_u64()] {
+        if tri_active[f.to_u64()] { affected.push(f) }
+    }
+    for f in affected {
+        let t = tris[f.to_u64()]
+        let old_n_opt = tri_normal_f64(positions[t[0].to_u64()], positions[t[1].to_u64()], positions[t[2].to_u64()])
+        let old_n = match old_n_opt {
+            .Some(n) => n,
+            .None => continue,
+        }
+        let np0 = map_vertex_pos(t[0], v0, v1, target, positions)
+        let np1 = map_vertex_pos(t[1], v0, v1, target, positions)
+        let np2 = map_vertex_pos(t[2], v0, v1, target, positions)
+        // Degenerate?
+        let e1 = v3_arr_sub(np1, np0)
+        let e2 = v3_arr_sub(np2, np0)
+        let cross = v3_arr_cross(e1, e2)
+        let cl = std.f32.sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+        if cl < 1e-9f32 {
+            // Triangle vanishes; that's OK (it will be dropped)
+            continue
+        }
+        let new_n = match v3_arr_norm(cross) {
+            .Some(n) => n,
+            .None => continue,
+        }
+        let dot = v3_arr_dot(old_n, new_n)
+        if dot < 0.1f32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> {
+    let mesh = req.mesh.clone()
+    let n_t = mesh.triangles.len()
+    if n_t == 0u64 {
+        return .Ok(ba_commands.svc.types.RemeshResp {
+            mesh: mesh,
+            backend: "cpu",
+            warnings: Vec.new(),
+        })
+    }
+
+    // Determine target triangle count
+    let target: u64 = match req.target_tris {
+        .Some(t) => t,
+        .None => {
+            let r = if req.ratio <= 0.0f32 || req.ratio > 1.0f32 { 1.0f32 } else { req.ratio }
+            (n_t.to_f32() * r).to_u64()
+        }
+    }
+    if target >= n_t {
+        return .Ok(ba_commands.svc.types.RemeshResp {
+            mesh: mesh,
+            backend: "cpu",
+            warnings: Vec.new(),
+        })
+    }
+
+    let mode = req.mode
+    let is_collapse = mode == "COLLAPSE" || mode == "collapse" || mode == ""
+    let is_dissolve = mode == "DISSOLVE" || mode == "PLANAR" || mode == "dissolve" || mode == "planar"
+    let is_unsubdiv = mode == "UNSUBDIV" || mode == "unsubdiv"
+    let _ = is_dissolve
+    let _ = is_unsubdiv
+    let _ = is_collapse
+
+    let n_v = mesh.positions.len()
+
+    // Build per-vertex triangle adjacency
+    let v_tris_a: Vec<Vec<u32>> = Vec.new()
+    let v_tris_b: Vec<Vec<u32>> = Vec.new()
+    let i: u64 = 0
+    while i < n_v {
+        v_tris_a.push(Vec.new())
+        v_tris_b.push(Vec.new())
+        i = i + 1u64
+    }
+
+    let tri_active: Vec<bool> = Vec.filled<bool>(n_t, true)
+    let vert_alive: Vec<bool> = Vec.filled<bool>(n_v, true)
+    let vert_pos: Vec<[f32; 3]> = Vec.new()
+    for p in mesh.positions {
+        vert_pos.push(p)
+    }
+
+    let ti: u64 = 0
+    while ti < n_t {
+        let t = mesh.triangles[ti]
+        if t[0].to_u64() < n_v && t[1].to_u64() < n_v && t[2].to_u64() < n_v {
+            v_tris_a[t[0].to_u64()].push(ti.to_u32())
+            v_tris_a[t[1].to_u64()].push(ti.to_u32())
+            v_tris_a[t[2].to_u64()].push(ti.to_u32())
+        }
+        ti = ti + 1u64
+    }
+
+    // Build edges + face counts
+    let edges: Vec<(u32, u32)> = Vec.new()
+    let edge_keys: Set<u64> = Set.new()
+    let edge_face_count: Map<u64, u32> = Map.new()
+    ti = 0
+    while ti < n_t {
+        let t = mesh.triangles[ti]
+        let pairs: [[u32; 2]; 3] = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]
+        for p in pairs {
+            let lo = if p[0] < p[1] { p[0] } else { p[1] }
+            let hi = if p[0] < p[1] { p[1] } else { p[0] }
+            let key = lo.to_u64() * n_v + hi.to_u64()
+            if !edge_keys.contains(key) {
+                edge_keys.insert(key)
+                edges.push((lo, hi))
+            }
+            let c: u32 = 1u32
+            match edge_face_count.get_cloned(key) {
+                .Some(prev) => { c = prev + 1u32 }
+                .None => {}
+            }
+            match edge_face_count.remove(key) {
+                .Some(_old) => {}
+                .None => {}
+            }
+            edge_face_count.insert(key, c)
+        }
+        ti = ti + 1u64
+    }
+
+    // Vertex boundary flag
+    let boundary_vert: Vec<bool> = Vec.filled<bool>(n_v, false)
+    for e in edges {
+        let key = e.0.to_u64() * n_v + e.1.to_u64()
+        match edge_face_count.get_cloned(key) {
+            .Some(c) => {
+                if c == 1u32 {
+                    boundary_vert[e.0.to_u64()] = true
+                    boundary_vert[e.1.to_u64()] = true
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Quadrics
+    let quadrics: Vec<Quadric> = Vec.filled<Quadric>(n_v, quadric_zero())
+    ti = 0
+    while ti < n_t {
+        let t = mesh.triangles[ti]
+        if t[0].to_u64() < n_v && t[1].to_u64() < n_v && t[2].to_u64() < n_v {
+            let p0 = vert_pos[t[0].to_u64()]
+            let p1 = vert_pos[t[1].to_u64()]
+            let p2 = vert_pos[t[2].to_u64()]
+            let n_opt = tri_normal_f64(p0, p1, p2)
+            match n_opt {
+                .Some(nn) => {
+                    let nf: [f64; 3] = [nn[0].to_f64(), nn[1].to_f64(), nn[2].to_f64()]
+                    let pf: [f64; 3] = [p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64()]
+                    let q = quadric_from_plane(nf, pf)
+                    quadrics[t[0].to_u64()] = quadric_add(quadrics[t[0].to_u64()], q)
+                    quadrics[t[1].to_u64()] = quadric_add(quadrics[t[1].to_u64()], q)
+                    quadrics[t[2].to_u64()] = quadric_add(quadrics[t[2].to_u64()], q)
+                }
+                .None => {}
+            }
+        }
+        ti = ti + 1u64
+    }
+
+    // Edge costs
+    let n_e = edges.len()
+    let edge_used: Vec<bool> = Vec.filled<bool>(n_e, false)
+    let edge_cost: Vec<f64> = Vec.new()
+    let edge_target: Vec<[f32; 3]> = Vec.new()
+    for e in edges {
+        let (c, tg) = eval_edge(vert_pos[e.0.to_u64()], vert_pos[e.1.to_u64()], quadrics[e.0.to_u64()], quadrics[e.1.to_u64()])
+        edge_cost.push(c)
+        edge_target.push(tg)
+    }
+
+    // Trim output: use per-vertex "merged into v0" mapping
+    let vert_map: Vec<u32> = Vec.new()
+    i = 0
+    while i < n_v {
+        vert_map.push(i.to_u32())
+        i = i + 1u64
+    }
+
+    // Iterative collapse
+    let current_tris = n_t
+    let max_iters: u64 = n_e * 2u64 + 64u64
+    let iter: u64 = 0u64
+    while current_tris > target && iter < max_iters {
+        iter = iter + 1u64
+        // Find cheapest alive edge
+        let best_i: i64 = -1i64
+        let best_c: f64 = 1e30f64
+        let ei: u64 = 0
+        while ei < n_e {
+            if !edge_used[ei] {
+                let e = edges[ei]
+                if vert_alive[e.0.to_u64()] && vert_alive[e.1.to_u64()] {
+                    let c = edge_cost[ei]
+                    if c < best_c {
+                        best_c = c
+                        best_i = ei.to_i64()
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+        if best_i < 0i64 { break }
+        let be_idx = best_i.to_u64()
+        edge_used[be_idx] = true
+        let e = edges[be_idx]
+        let v0 = e.0
+        let v1 = e.1
+        if !vert_alive[v0.to_u64()] || !vert_alive[v1.to_u64()] { continue }
+        let target_pos = edge_target[be_idx]
+
+        // Validity
+        let valid = collapse_valid(
+            v0, v1, target_pos,
+            vert_pos.view_of(),
+            tri_active.view_of(),
+            mesh.triangles.view_of(),
+            v_tris_a.view_of(),
+            v_tris_b.view_of(),
+            boundary_vert.view_of(),
+            req.preserve_boundary,
+        )
+        if !valid { continue }
+
+        // Perform collapse: v1 → v0, move v0 to target_pos
+        vert_pos[v0.to_u64()] = target_pos
+        vert_alive[v1.to_u64()] = false
+        vert_map[v1.to_u64()] = v0
+
+        // Update triangle vertex indices; mark degenerate triangles inactive
+        let faces_v0: Vec<u32> = v_tris_a[v0.to_u64()].clone()
+        let faces_v1: Vec<u32> = v_tris_a[v1.to_u64()].clone()
+        // Combine
+        let all_faces: Vec<u32> = Vec.new()
+        for f in faces_v0 { all_faces.push(f) }
+        for f in faces_v1 { all_faces.push(f) }
+
+        for f in all_faces {
+            let fidx = f.to_u64()
+            if !tri_active[fidx] { continue }
+            let t = mesh.triangles[fidx]
+            let nv: [u32; 3] = t
+            let changed = false
+            let j: u64 = 0
+            while j < 3u64 {
+                if nv[j] == v1 {
+                    nv[j] = v0
+                    changed = true
+                }
+                j = j + 1u64
+            }
+            if !changed { continue }
+            // Update position in mesh (we use vert_pos for reads but check degen with new positions)
+            // Check degenerate
+            let p0 = vert_pos[nv[0].to_u64()]
+            let p1 = vert_pos[nv[1].to_u64()]
+            let p2 = vert_pos[nv[2].to_u64()]
+            let e1 = v3_arr_sub(p1, p0)
+            let e2 = v3_arr_sub(p2, p0)
+            let cr = v3_arr_cross(e1, e2)
+            let cl = std.f32.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2])
+            if cl < 1e-9f32 {
+                tri_active[fidx] = false
+                current_tris = current_tris - 1u64
+            }
+            // Store updated triangle (reuse original array? mesh.triangles is const reference)
+            // We'll apply later in compaction by reading vert_map
+        }
+    }
+
+    // Compact: build new vertex array and new triangle list
+    let new_positions: Vec<[f32; 3]> = Vec.new()
+    let vert_remap: Vec<i64> = Vec.filled<i64>(n_v, -1i64)
+    i = 0
+    while i < n_v {
+        if vert_alive[i] {
+            vert_remap[i] = new_positions.len().to_i64()
+            new_positions.push(vert_pos[i])
+        }
+        i = i + 1u64
+    }
+    let new_tris: Vec<[u32; 3]> = Vec.new()
+    ti = 0
+    while ti < n_t {
+        if tri_active[ti] {
+            let t = mesh.triangles[ti]
+            // Map through vert_map (v1 → v0) then vert_remap
+            let m0 = vert_map[t[0].to_u64()]
+            let m1 = vert_map[t[1].to_u64()]
+            let m2 = vert_map[t[2].to_u64()]
+            if m0 == m1 || m1 == m2 || m0 == m2 {
+                ti = ti + 1u64
+                continue
+            }
+            let r0 = vert_remap[m0.to_u64()]
+            let r1 = vert_remap[m1.to_u64()]
+            let r2 = vert_remap[m2.to_u64()]
+            if r0 < 0i64 || r1 < 0i64 || r2 < 0i64 {
+                ti = ti + 1u64
+                continue
+            }
+            new_tris.push([r0.to_u32(), r1.to_u32(), r2.to_u32()])
+        }
+        ti = ti + 1u64
+    }
+
+    let normals = recompute_normals(new_positions.view_of(), new_tris.view_of())
+
+    let out = ba_commands.svc.types.TriMesh {
+        positions: new_positions,
+        triangles: new_tris,
+        normals: normals,
+        uvs: Vec.new(),
+        material_indices: Vec.new(),
+    }
+    .Ok(ba_commands.svc.types.RemeshResp {
+        mesh: out,
+        backend: "cpu",
+        warnings: Vec.new(),
+    })
+}
+
+// === geonodes ===
+
+@derive(Copy)
+priv struct GeoMesh {
+    // mutable geometry buffer
+    pos_head: u64  // just a placeholder for state — not used
+}
+
+priv struct GeoState {
+    positions: Vec<[f32; 3]>
+    faces: Vec<Vec<u32>>
+    shaded_smooth: bool
+    material: str
+}
+
+priv fn geo_state_default() -> GeoState {
+    GeoState {
+        positions: Vec.new(),
+        faces: Vec.new(),
+        shaded_smooth: false,
+        material: "",
+    }
+}
+
+priv fn geo_tris_from_faces(faces: [Vec<u32>]) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.new()
+    for f in faces {
+        if f.len() == 3u64 {
+            out.push([f[0], f[1], f[2]])
+        } else if f.len() >= 4u64 {
+            let j: u64 = 1u64
+            while j + 1u64 < f.len() {
+                out.push([f[0], f[j], f[j + 1u64]])
+                j = j + 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn geo_tris_v3(pos: [[f32; 3]]) -> Vec<ba_commands.math.Vec3> {
+    let out: Vec<ba_commands.math.Vec3> = Vec.new()
+    for p in pos {
+        out.push(ba_commands.math.Vec3.from_f32(p))
+    }
+    out
+}
+
+priv fn geo_apply_primitive(kind: str, size: f32, segments: u32) -> GeoState {
+    let st = geo_state_default()
+    let seg = if segments < 3u32 { 3u32 } else { segments }
+    if kind == "cube" || kind == "CUBE" || kind == "" {
+        let h = size * 0.5f32
+        let p: [[f32; 3]; 8] = [
+            [-h, -h, -h], [h, -h, -h], [h, h, -h], [-h, h, -h],
+            [-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h],
+        ]
+        let i: u64 = 0
+        while i < 8u64 {
+            st.positions.push(p[i])
+            i = i + 1u64
+        }
+        let f: [[u32; 4]; 6] = [
+            [0, 1, 2, 3],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [0, 3, 7, 4],
+            [1, 2, 6, 5],
+        ]
+        let fi: u64 = 0
+        while fi < 6u64 {
+            let q: Vec<u32> = Vec.new()
+            q.push(f[fi][0]); q.push(f[fi][1]); q.push(f[fi][2]); q.push(f[fi][3])
+            st.faces.push(q)
+            fi = fi + 1u64
+        }
+    } else if kind == "plane" || kind == "PLANE" {
+        let h = size * 0.5f32
+        st.positions.push([-h, -h, 0.0f32])
+        st.positions.push([h, -h, 0.0f32])
+        st.positions.push([h, h, 0.0f32])
+        st.positions.push([-h, h, 0.0f32])
+        let q: Vec<u32> = Vec.new()
+        q.push(0u32); q.push(1u32); q.push(2u32); q.push(3u32)
+        st.faces.push(q)
+    } else if kind == "sphere" || kind == "SPHERE" || kind == "uv_sphere" {
+        let r = size * 0.5f32
+        let rings = seg
+        let segs = seg
+        let ri: u32 = 0u32
+        while ri <= rings {
+            let theta = std.f32.PI * ri.to_f32() / rings.to_f32()
+            let sin_t = std.f32.sin(theta)
+            let cos_t = std.f32.cos(theta)
+            let si: u32 = 0u32
+            while si <= segs {
+                let phi = 2.0f32 * std.f32.PI * si.to_f32() / segs.to_f32()
+                let x = r * sin_t * std.f32.cos(phi)
+                let y = r * sin_t * std.f32.sin(phi)
+                let z = r * cos_t
+                st.positions.push([x, y, z])
+                si = si + 1u32
+            }
+            ri = ri + 1u32
+        }
+        let stride = segs + 1u32
+        let ri2: u32 = 0u32
+        while ri2 < rings {
+            let si: u32 = 0u32
+            while si < segs {
+                let a = ri2 * stride + si
+                let b = ri2 * stride + si + 1u32
+                let c = (ri2 + 1u32) * stride + si + 1u32
+                let d = (ri2 + 1u32) * stride + si
+                let q1: Vec<u32> = Vec.new()
+                q1.push(a); q1.push(b); q1.push(c)
+                st.faces.push(q1)
+                let q2: Vec<u32> = Vec.new()
+                q2.push(a); q2.push(c); q2.push(d)
+                st.faces.push(q2)
+                si = si + 1u32
+            }
+            ri2 = ri2 + 1u32
+        }
+    } else {
+        // Fallback cube
+        let h = size * 0.5f32
+        st.positions.push([-h, -h, -h])
+        st.positions.push([h, -h, -h])
+        st.positions.push([h, h, -h])
+        st.positions.push([-h, h, -h])
+        st.positions.push([-h, -h, h])
+        st.positions.push([h, -h, h])
+        st.positions.push([h, h, h])
+        st.positions.push([-h, h, h])
+        let f: [[u32; 4]; 6] = [
+            [0, 1, 2, 3],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [0, 3, 7, 4],
+            [1, 2, 6, 5],
+        ]
+        let fi: u64 = 0
+        while fi < 6u64 {
+            let q: Vec<u32> = Vec.new()
+            q.push(f[fi][0]); q.push(f[fi][1]); q.push(f[fi][2]); q.push(f[fi][3])
+            st.faces.push(q)
+            fi = fi + 1u64
+        }
+    }
+    st
+}
+
+priv fn geo_apply_transform(mut st: GeoState, translation: [f32; 3], rotation: [f32; 3], scale: [f32; 3]) {
+    // Build 4x4 rotation matrix from euler (XYZ)
+    let cx = std.f32.cos(rotation[0])
+    let sx = std.f32.sin(rotation[0])
+    let cy = std.f32.cos(rotation[1])
+    let sy = std.f32.sin(rotation[1])
+    let cz = std.f32.cos(rotation[2])
+    let sz = std.f32.sin(rotation[2])
+    // Rotation R = Rz * Ry * Rx
+    let r00 = cy * cz
+    let r01 = cx * sz + sx * sy * cz
+    let r02 = sx * sz - cx * sy * cz
+    let r10 = -cy * sz
+    let r11 = cx * cz - sx * sy * sz
+    let r12 = sx * cz + cx * sy * sz
+    let r20 = sy
+    let r21 = -sx * cy
+    let r22 = cx * cy
+
+    let i: u64 = 0
+    let n = st.positions.len()
+    while i < n {
+        let p = st.positions[i]
+        let px = p[0] * scale[0]
+        let py = p[1] * scale[1]
+        let pz = p[2] * scale[2]
+        let nx = r00 * px + r01 * py + r02 * pz + translation[0]
+        let ny = r10 * px + r11 * py + r12 * pz + translation[1]
+        let nz = r20 * px + r21 * py + r22 * pz + translation[2]
+        st.positions[i] = [nx, ny, nz]
+        i = i + 1u64
+    }
+}
+
+priv fn geo_apply_set_position(mut st: GeoState, offset: [f32; 3]) {
+    let i: u64 = 0
+    let n = st.positions.len()
+    while i < n {
+        let p = st.positions[i]
+        st.positions[i] = [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]]
+        i = i + 1u64
+    }
+}
+
+priv fn geo_apply_subdivide(mut st: GeoState, levels: u32) {
+    let lv = if levels > 4u32 { 4u32 } else { levels }
+    let l: u32 = 0u32
+    while l < lv {
+        let tris = geo_tris_from_faces(st.faces.view_of())
+        // For each triangle, create midpoints and 4 sub-triangles
+        let edge_mid: Map<u64, u32> = Map.new()
+        let new_faces: Vec<Vec<u32>> = Vec.new()
+        let n_v = st.positions.len()
+
+        for t in tris {
+            let a = t[0]
+            let b = t[1]
+            let c = t[2]
+            let m_ab = sub_edge_mid_get(mut st, mut edge_mid, a, b)
+            let m_bc = sub_edge_mid_get(mut st, mut edge_mid, b, c)
+            let m_ca = sub_edge_mid_get(mut st, mut edge_mid, c, a)
+            let f1: Vec<u32> = Vec.new()
+            f1.push(a); f1.push(m_ab); f1.push(m_ca)
+            new_faces.push(f1)
+            let f2: Vec<u32> = Vec.new()
+            f2.push(m_ab); f2.push(b); f2.push(m_bc)
+            new_faces.push(f2)
+            let f3: Vec<u32> = Vec.new()
+            f3.push(m_ca); f3.push(m_bc); f3.push(c)
+            new_faces.push(f3)
+            let f4: Vec<u32> = Vec.new()
+            f4.push(m_ab); f4.push(m_bc); f4.push(m_ca)
+            new_faces.push(f4)
+        }
+        let _ = n_v
+        st.faces = new_faces
+        l = l + 1u32
+    }
+}
+
+priv fn sub_edge_mid_get(mut st: GeoState, mut edge_mid: Map<u64, u32>, a: u32, b: u32) -> u32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    // n_v may exceed 2^32; use hash of (lo, hi)
+    let key = std.u64.wrapping_mul(lo.to_u64(), 0x9e3779b97f4a7c15u64) ^ hi.to_u64()
+    match edge_mid.get_cloned(key) {
+        .Some(v) => v,
+        .None => {
+            let pa = st.positions[a.to_u64()]
+            let pb = st.positions[b.to_u64()]
+            let mid: [f32; 3] = [
+                (pa[0] + pb[0]) * 0.5f32,
+                (pa[1] + pb[1]) * 0.5f32,
+                (pa[2] + pb[2]) * 0.5f32,
+            ]
+            let idx = st.positions.len().to_u32()
+            st.positions.push(mid)
+            edge_mid.insert(key, idx)
+            idx
+        }
+    }
+}
+
+priv fn geo_apply_extrude(mut st: GeoState, height: f32) {
+    // Simple extrude: duplicate vertices, offset by height along normal per face
+    let out_pos: Vec<[f32; 3]> = Vec.new()
+    let out_faces: Vec<Vec<u32>> = Vec.new()
+    let tris = geo_tris_from_faces(st.faces.view_of())
+    let edge_mid_note = Map.new<u64, u32>()
+    let _ = edge_mid_note
+
+    // For each triangle, create "top" and "bottom" copies, plus sides
+    for t in tris {
+        let p0 = st.positions[t[0].to_u64()]
+        let p1 = st.positions[t[1].to_u64()]
+        let p2 = st.positions[t[2].to_u64()]
+        let n_opt = tri_normal_f64(p0, p1, p2)
+        let n = match n_opt {
+            .Some(nn) => nn,
+            .None => [0.0f32, 0.0f32, 1.0f32],
+        }
+        let off = [n[0] * height, n[1] * height, n[2] * height]
+        let b0 = out_pos.len().to_u32()
+        out_pos.push(p0)
+        let b1 = out_pos.len().to_u32()
+        out_pos.push(p1)
+        let b2 = out_pos.len().to_u32()
+        out_pos.push(p2)
+        let t0 = out_pos.len().to_u32()
+        out_pos.push([p0[0] + off[0], p0[1] + off[1], p0[2] + off[2]])
+        let t1 = out_pos.len().to_u32()
+        out_pos.push([p1[0] + off[0], p1[1] + off[1], p1[2] + off[2]])
+        let t2 = out_pos.len().to_u32()
+        out_pos.push([p2[0] + off[0], p2[1] + off[1], p2[2] + off[2]])
+        // Top face
+        let f_top: Vec<u32> = Vec.new()
+        f_top.push(t0); f_top.push(t1); f_top.push(t2)
+        out_faces.push(f_top)
+        // Bottom face
+        let f_bot: Vec<u32> = Vec.new()
+        f_bot.push(b0); f_bot.push(b2); f_bot.push(b1)
+        out_faces.push(f_bot)
+        // Sides
+        let s1: Vec<u32> = Vec.new()
+        s1.push(b0); s1.push(b1); s1.push(t1); s1.push(t0)
+        out_faces.push(s1)
+        let s2: Vec<u32> = Vec.new()
+        s2.push(b1); s2.push(b2); s2.push(t2); s2.push(t1)
+        out_faces.push(s2)
+        let s3: Vec<u32> = Vec.new()
+        s3.push(b2); s3.push(b0); s3.push(t0); s3.push(t2)
+        out_faces.push(s3)
+    }
+    st.positions = out_pos
+    st.faces = out_faces
+}
+
+priv fn geo_apply_merge_by_distance(mut st: GeoState, threshold: f32) {
+    let th2 = threshold * threshold
+    let n = st.positions.len()
+    if n == 0u64 { return }
+    // Quantize positions and merge
+    let map: Map<u64, u32> = Map.new()
+    let new_pos: Vec<[f32; 3]> = Vec.new()
+    let remap: Vec<u32> = Vec.new()
+    let cellsize = if threshold <= 0.0f32 { 1e-6f32 } else { threshold }
+    let inv = 1.0f32 / cellsize
+    let i: u64 = 0
+    while i < n {
+        let p = st.positions[i]
+        let qx = std.f32.round(p[0] * inv).to_i64()
+        let qy = std.f32.round(p[1] * inv).to_i64()
+        let qz = std.f32.round(p[2] * inv).to_i64()
+        let key = hash_xyz(qx, qy, qz)
+        match map.get_cloned(key) {
+            .Some(new_idx) => {
+                // Also check actual distance
+                let qp = new_pos[new_idx.to_u64()]
+                let dx = p[0] - qp[0]
+                let dy = p[1] - qp[1]
+                let dz = p[2] - qp[2]
+                if dx * dx + dy * dy + dz * dz <= th2 {
+                    remap.push(new_idx)
+                } else {
+                    let ni = new_pos.len().to_u32()
+                    new_pos.push(p)
+                    remap.push(ni)
+                }
+            }
+            .None => {
+                let ni = new_pos.len().to_u32()
+                new_pos.push(p)
+                map.insert(key, ni)
+                remap.push(ni)
+            }
+        }
+        i = i + 1u64
+    }
+    // Apply remap to faces
+    let new_faces: Vec<Vec<u32>> = Vec.new()
+    for f in st.faces {
+        let nf: Vec<u32> = Vec.new()
+        let dupe = false
+        for v in f {
+            let nv = remap[v.to_u64()]
+            if nf.len() > 0u64 {
+                // check duplicate in face
+                let dup = false
+                for prev in nf_holder(nf.view_of()) {
+                    if prev == nv { dup = true }
+                }
+                if dup { dupe = true }
+            }
+            nf.push(nv)
+        }
+        if !dupe && nf.len() >= 3u64 {
+            new_faces.push(nf)
+        }
+    }
+    st.positions = new_pos
+    st.faces = new_faces
+}
+
+priv fn nf_holder(vf: [u32]) -> [u32] {
+    vf
+}
+
+priv fn hash_xyz(x: i64, y: i64, z: i64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+    h = h ^ x.to_u64()
+    h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+    h = h ^ y.to_u64()
+    h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+    h = h ^ z.to_u64()
+    h
+}
+
+priv fn geo_apply_join(mut st: GeoState, other: GeoState) {
+    let base = st.positions.len().to_u32()
+    for p in other.positions {
+        st.positions.push(p)
+    }
+    for f in other.faces {
+        let nf: Vec<u32> = Vec.new()
+        for v in f {
+            nf.push(v + base)
+        }
+        st.faces.push(nf)
+    }
+}
+
+priv fn geo_apply_modifier_displace(mut st: GeoState, strength: f32) {
+    let i: u64 = 0
+    let n = st.positions.len()
+    // Compute per-vertex normals
+    let tris = geo_tris_from_faces(st.faces.view_of())
+    let nrm = recompute_normals(st.positions.view_of(), tris.view_of())
+    while i < n {
+        if i < nrm.len() {
+            let p = st.positions[i]
+            let nn = nrm[i]
+            st.positions[i] = [p[0] + nn[0] * strength, p[1] + nn[1] * strength, p[2] + nn[2] * strength]
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn geo_apply_set_shade_smooth(mut st: GeoState, smooth: bool) {
+    st.shaded_smooth = smooth
+}
+
+priv fn geo_apply_set_material(mut st: GeoState, material: str) {
+    st.material = material.clone()
+}
+
+priv fn geo_apply_distribute_points(st: GeoState, density: f32, seed: u32) -> GeoState {
+    let pts: GeoState = geo_state_default()
+    let tris = geo_tris_from_faces(st.faces.view_of())
+    let rng = ba_commands.jv.Rng.new((seed.to_u64() | 1u64) * 0x9e3779b1u64)
+    for t in tris {
+        let p0 = st.positions[t[0].to_u64()]
+        let p1 = st.positions[t[1].to_u64()]
+        let p2 = st.positions[t[2].to_u64()]
+        let area_v = v3_arr_cross(v3_arr_sub(p1, p0), v3_arr_sub(p2, p0))
+        let area = 0.5f32 * std.f32.sqrt(area_v[0] * area_v[0] + area_v[1] * area_v[1] + area_v[2] * area_v[2])
+        let n_pts = std.f32.max(0.0f32, area * density).to_u32()
+        let k: u32 = 0u32
+        while k < n_pts {
+            let u = rng.next_f64().to_f32()
+            let v = rng.next_f64().to_f32()
+            let uu = u
+            let vv = v
+            if uu + vv > 1.0f32 {
+                uu = 1.0f32 - uu
+                vv = 1.0f32 - vv
+            }
+            let ww = 1.0f32 - uu - vv
+            let p = [
+                ww * p0[0] + uu * p1[0] + vv * p2[0],
+                ww * p0[1] + uu * p1[1] + vv * p2[1],
+                ww * p0[2] + uu * p1[2] + vv * p2[2],
+            ]
+            pts.positions.push(p)
+            k = k + 1u32
+        }
+    }
+    pts
+}
+
+priv fn geonodes_eval_impl(req: ba_commands.svc.types.GeonodesEvalReq) -> Result<ba_commands.svc.types.GeonodesEvalResp, ba_protocol.CommandError> {
+    // Initial mesh state from input
+    let state = GeoState {
+        positions: req.mesh.positions.clone(),
+        faces: req.mesh.faces.clone(),
+        shaded_smooth: false,
+        material: "",
+    }
+    let nodes = req.graph.nodes
+    let n_nodes = nodes.len()
+    let warnings: Vec<str> = Vec.new()
+
+    let ni: u64 = 0
+    while ni < n_nodes {
+        let node = nodes[ni]
+        // Detect variant via pattern
+        match node {
+            .InputMesh => {
+                // No-op: state is already the input mesh
+            }
+            .MeshPrimitive { kind, size, segments } => {
+                // Replace state with a generated primitive
+                state = geo_apply_primitive(kind, size[0], segments)
+            }
+            .Modifier { amount, .. } => {
+                // Displacement modifier on current state
+                if amount != 0.0f32 {
+                    geo_apply_modifier_displace(mut state, amount)
+                }
+            }
+            .TransformGeometry { matrix, .. } => {
+                let count = state.positions.len()
+                let pi: u64 = 0
+                while pi < count {
+                    let p = state.positions[pi]
+                    let x = matrix[0] * p[0] + matrix[4] * p[1] + matrix[8] * p[2] + matrix[12]
+                    let y = matrix[1] * p[0] + matrix[5] * p[1] + matrix[9] * p[2] + matrix[13]
+                    let z = matrix[2] * p[0] + matrix[6] * p[1] + matrix[10] * p[2] + matrix[14]
+                    state.positions[pi] = [x, y, z]
+                    pi = pi + 1u64
+                }
+            }
+            .SetPosition { offset, .. } => {
+                geo_apply_set_position(mut state, offset)
+            }
+            .SubdivideMesh { levels, .. } => {
+                geo_apply_subdivide(mut state, levels)
+            }
+            .ExtrudeMesh { offset, .. } => {
+                geo_apply_extrude(mut state, std.f32.sqrt(offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]))
+            }
+            .DistributePointsOnFaces { density, seed, .. } => {
+                // Replace state with distributed points
+                state = geo_apply_distribute_points(state, density, seed)
+            }
+            .InstanceOnPoints { transform, .. } => {
+                let sx = std.f32.sqrt(transform[0] * transform[0] + transform[1] * transform[1] + transform[2] * transform[2])
+                let size = if sx <= 0.0f32 { 0.1f32 } else { sx }
+                let combined = GeoState {
+                    positions: Vec.new(),
+                    faces: Vec.new(),
+                    shaded_smooth: state.shaded_smooth,
+                    material: state.material.clone(),
+                }
+                let inst = geo_apply_primitive("cube", size, 6u32)
+                let ph: u64_msg_marker = u64_msg_marker { v: 0u64 }
+                let _ = ph
+                for i in 0..state.positions.len() {
+                    let p = state.positions[i]
+                    let base_idx = combined.positions.len().to_u32()
+                    for ip in inst.positions {
+                        combined.positions.push([ip[0] + p[0], ip[1] + p[1], ip[2] + p[2]])
+                    }
+                    for f in inst.faces {
+                        let nf: Vec<u32> = Vec.new()
+                        for v in f {
+                            nf.push(v + base_idx)
+                        }
+                        combined.faces.push(nf)
+                    }
+                }
+                state = combined
+            }
+            .RealizeInstances => {
+                // No-op: instances already realized as geometry
+            }
+            .JoinGeometry => {
+                // No-op: nodes are pipelined sequentially
+            }
+            .MergeByDistance { distance, .. } => {
+                geo_apply_merge_by_distance(mut state, distance)
+            }
+            .SetShadeSmooth { smooth, .. } => {
+                geo_apply_set_shade_smooth(mut state, smooth)
+            }
+            .SetMaterial { material, .. } => {
+                geo_apply_set_material(mut state, "${material}")
+            }
+        }
+        ni = ni + 1u64
+    }
+
+    // Compute normals
+    let tris = geo_tris_from_faces(state.faces.view_of())
+    let normals = recompute_normals(state.positions.view_of(), tris.view_of())
+
+    // Flatten faces to output shape (Vec<Vec<u32>>)
+    let out_faces: Vec<Vec<u32>> = state.faces.clone()
+
+    .Ok(ba_commands.svc.types.GeonodesEvalResp {
+        positions: state.positions,
+        normals: normals,
+        faces: out_faces,
+        adapter: "cpu",
+        warnings: warnings,
+    })
+}
+
+// placeholder types for dead-statement cleanups
+@derive(Copy)
+priv struct u64_msg_marker {
+    v: u64
+}
+
+// === eval stack ===
+
+priv fn eval_stack_apply_subsurf(mut positions: Vec<[f32; 3]>, mut faces: Vec<Vec<u32>>, levels: u32) -> (Vec<[f32; 3]>, Vec<Vec<u32>>) {
+    let l: u32 = 0u32
+    let lv = if levels > 4u32 { 4u32 } else { levels }
+    // Catmull-Clark-like simple mid-point subdivision
+    let cur_pos = positions.clone()
+    let cur_faces = faces.clone()
+    while l < lv {
+        let st = GeoState {
+            positions: cur_pos.clone(),
+            faces: cur_faces.clone(),
+            shaded_smooth: false,
+            material: "",
+        }
+        geo_apply_subdivide(mut st, 1u32)
+        cur_pos = st.positions
+        cur_faces = st.faces
+        l = l + 1u32
+    }
+    (cur_pos.clone(), cur_faces.clone())
+}
+
+priv fn eval_stack_apply_smooth(mut positions: Vec<[f32; 3]>, faces: [Vec<u32>], iterations: u32, factor: f32) {
+    let tris: Vec<[u32; 3]> = Vec.new()
+    for f in faces {
+        if f.len() == 3u64 {
+            tris.push([f[0], f[1], f[2]])
+        } else if f.len() >= 4u64 {
+            let j: u64 = 1u64
+            while j + 1u64 < f.len() {
+                tris.push([f[0], f[j], f[j + 1u64]])
+                j = j + 1u64
+            }
+        }
+    }
+    let n_v = positions.len()
+    if n_v == 0u64 { return }
+    let nbrs: Vec<Vec<u32>> = Vec.new()
+    let i: u64 = 0
+    while i < n_v {
+        nbrs.push(Vec.new())
+        i = i + 1u64
+    }
+    for t in tris {
+        if t[0].to_u64() < n_v && t[1].to_u64() < n_v && t[2].to_u64() < n_v {
+            nbrs[t[0].to_u64()].push(t[1]); nbrs[t[0].to_u64()].push(t[2])
+            nbrs[t[1].to_u64()].push(t[0]); nbrs[t[1].to_u64()].push(t[2])
+            nbrs[t[2].to_u64()].push(t[0]); nbrs[t[2].to_u64()].push(t[1])
+        }
+    }
+    let it: u32 = 0u32
+    while it < iterations {
+        let next: Vec<[f32; 3]> = Vec.new()
+        i = 0
+        while i < n_v {
+            let sum = [0.0f32; 3]
+            let cnt: u32 = 0u32
+            for nb in nbrs[i] {
+                let p = positions[nb.to_u64()]
+                sum[0] = sum[0] + p[0]
+                sum[1] = sum[1] + p[1]
+                sum[2] = sum[2] + p[2]
+                cnt = cnt + 1u32
+            }
+            let cur = positions[i]
+            if cnt > 0u32 {
+                let inv = 1.0f32 / cnt.to_f32()
+                let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                next.push([
+                    cur[0] + factor * (avg[0] - cur[0]),
+                    cur[1] + factor * (avg[1] - cur[1]),
+                    cur[2] + factor * (avg[2] - cur[2]),
+                ])
+            } else {
+                next.push(cur)
+            }
+            i = i + 1u64
+        }
+        positions = next
+        it = it + 1u32
+    }
+}
+
+priv fn eval_stack_apply_displace(mut positions: Vec<[f32; 3]>, faces: [Vec<u32>], strength: f32, direction: [f32; 3]) {
+    let tris: Vec<[u32; 3]> = Vec.new()
+    for f in faces {
+        if f.len() == 3u64 {
+            tris.push([f[0], f[1], f[2]])
+        } else if f.len() >= 4u64 {
+            let j: u64 = 1u64
+            while j + 1u64 < f.len() {
+                tris.push([f[0], f[j], f[j + 1u64]])
+                j = j + 1u64
+            }
+        }
+    }
+    let n = positions.len()
+    let nrm = recompute_normals(positions.view_of(), tris.view_of())
+    let i: u64 = 0
+    while i < n {
+        if i < nrm.len() {
+            let p = positions[i]
+            let nn = nrm[i]
+            positions[i] = [p[0] + nn[0] * direction[0] * strength, p[1] + nn[1] * direction[1] * strength, p[2] + nn[2] * direction[2] * strength]
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn eval_stack_apply_shrinkwrap(mut positions: Vec<[f32; 3]>, target_offset: f32) {
+    // Simplified: pull positions toward origin scaled by offset
+    let i: u64 = 0
+    let n = positions.len()
+    while i < n {
+        let p = positions[i]
+        positions[i] = [p[0] - p[0] * target_offset, p[1] - p[1] * target_offset, p[2] - p[2] * target_offset]
+        i = i + 1u64
+    }
+}
+
+priv fn eval_stack_impl(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_commands.svc.types.EvalGpuResp, ba_protocol.CommandError> {
+    let positions: Vec<[f32; 3]> = req.mesh.positions.clone()
+    let faces: Vec<Vec<u32>> = req.mesh.faces.clone()
+    let stack = req.stack
+    let n_mod = stack.len()
+
+    let mi: u64 = 0
+    while mi < n_mod {
+        let m = stack[mi]
+        match m {
+            .Armature { .. } => {
+                // Armature skinning: no rig applied in simple case
+            }
+            .Subsurf { levels } => {
+                let (p2, f2) = eval_stack_apply_subsurf(mut positions, mut faces, levels)
+                positions = p2
+                faces = f2
+            }
+            .Displace { axis, distance } => {
+                let dir: [f32; 3] = match axis {
+                    .Some(a) => a,
+                    .None => [1.0f32, 1.0f32, 1.0f32],
+                }
+                eval_stack_apply_displace(mut positions, faces.view_of(), distance, dir)
+            }
+            .Shrinkwrap { offset, .. } => {
+                eval_stack_apply_shrinkwrap(mut positions, offset)
+            }
+            .Smooth { iterations, factor } => {
+                eval_stack_apply_smooth(mut positions, faces.view_of(), iterations, factor)
+            }
+            .WeightedNormal { .. } => {
+                // Recomputed below
+            }
+        }
+        mi = mi + 1u64
+    }
+
+    // Compute normals
+    let tris: Vec<[u32; 3]> = Vec.new()
+    for f in faces {
+        if f.len() == 3u64 {
+            tris.push([f[0], f[1], f[2]])
+        } else if f.len() >= 4u64 {
+            let j: u64 = 1u64
+            while j + 1u64 < f.len() {
+                tris.push([f[0], f[j], f[j + 1u64]])
+                j = j + 1u64
+            }
+        }
+    }
+    let normals = recompute_normals(positions.view_of(), tris.view_of())
+
+    .Ok(ba_commands.svc.types.EvalGpuResp {
+        positions: positions,
+        normals: normals,
+        faces: faces,
+        adapter: "cpu",
+        warnings: Vec.new(),
+    })
+}

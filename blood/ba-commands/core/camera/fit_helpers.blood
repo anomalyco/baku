@@ -1,0 +1,2070 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.camera.fit_helpers
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const FLAT: f64 = 1e-12
+pub const MATCH_PRECISION_PX: f64 = 0.25
+pub const CAUCHY_SCALE: f64 = 2.3849
+pub const EULER_HYPOT_EPSILON: f64 = 0.0000375
+
+pub const FRAMING_PARAMS: [str; 11] = [
+    "objects",
+    "include_children",
+    "fill",
+    "fill_axis",
+    "fill_mode",
+    "mode",
+    "center",
+    "exact",
+    "frame_start",
+    "frame_end",
+    "frame_step",
+]
+
+pub const REFERENCE_PATCH: u32 = 32u32
+pub const REFERENCE_LEVEL_MIN: u32 = 128u32
+pub const REFERENCE_CELLS_MAX: u32 = 16u32
+
+// ---------------------------------------------------------------------------
+// Camera: the perspective camera the solver moves. Mirrors the shape of the
+// project/view Camera that camera/project builds.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Camera {
+    pub view: [[f64; 4]; 4]
+    pub matrix: [[f64; 4]; 4]
+    pub lens: f64
+    pub plane: [f64; 4]
+    pub clip_start: f64
+    pub clip_end: f64
+}
+
+pub fn Camera.perspective(c: Camera) -> bool {
+    // A perspective camera's view-plane extent scales with 1/lens; an
+    // orthographic one keeps its ortho extents.
+    c.plane[1] != c.plane[0] && c.plane[3] != c.plane[2]
+}
+
+pub fn Camera.location(c: Camera) -> [f64; 3] {
+    [c.matrix[0][3], c.matrix[1][3], c.matrix[2][3]]
+}
+
+pub fn Camera.to_frame(c: Camera, x: f64, y: f64) -> (f64, f64) {
+    let dx = c.plane[1] - c.plane[0]
+    let dy = c.plane[3] - c.plane[2]
+    let u: f64 = if dx.abs() > 1e-300 { (x - c.plane[0]) / dx } else { 0.0 }
+    let v: f64 = if dy.abs() > 1e-300 { (y - c.plane[2]) / dy } else { 0.0 }
+    (u, v)
+}
+
+pub fn Camera.zoomed(c: Camera, k: f64) -> Camera {
+    let inv_k: f64 = if k.abs() > 1e-300 { 1.0 / k } else { 1.0 }
+    Camera {
+        view: c.view,
+        matrix: c.matrix,
+        lens: c.lens * k,
+        plane: [
+            c.plane[0] * inv_k,
+            c.plane[1] * inv_k,
+            c.plane[2] * inv_k,
+            c.plane[3] * inv_k,
+        ],
+        clip_start: c.clip_start,
+        clip_end: c.clip_end,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Solve modes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Solve {
+    Pose,
+    PoseLens,
+    Lens,
+}
+
+pub fn Solve.parse(name: str) -> Option<Solve> {
+    match name {
+        "pose" => .Some(.Pose)
+        "pose_lens" => .Some(.PoseLens)
+        "lens" => .Some(.Lens)
+        _ => .None
+    }
+}
+
+pub fn Solve.name(s: Solve) -> str {
+    match s {
+        .Pose => "pose"
+        .PoseLens => "pose_lens"
+        .Lens => "lens"
+    }
+}
+
+pub fn Solve.min_points(s: Solve) -> u64 {
+    match s {
+        .Pose => 4u64
+        .PoseLens => 6u64
+        .Lens => 2u64
+    }
+}
+
+pub fn Solve.params(s: Solve) -> u64 {
+    match s {
+        .Pose => 6u64
+        .PoseLens => 7u64
+        .Lens => 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core types
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Pair {
+    pub world: [f64; 3]
+    pub pixel: [f64; 2]
+}
+
+pub fn Pair.new(world: [f64; 3], pixel: [f64; 2]) -> Pair {
+    Pair { world: world, pixel: pixel }
+}
+
+@derive(Copy)
+pub struct Image {
+    pub width: f64
+    pub height: f64
+}
+
+pub fn Image.new(width: f64, height: f64) -> Image {
+    Image { width: width, height: height }
+}
+
+@derive(Copy)
+pub struct Pose {
+    pub axes: [[f64; 3]; 3]
+    pub location: [f64; 3]
+    pub lens: f64
+}
+
+pub struct Solution {
+    pub camera: Camera
+    pub residual_px: Vec<f64>
+    pub rms_px: f64
+    pub converged: bool
+}
+
+pub struct Refusal {
+    pub reason: str
+}
+
+pub fn Refusal.new(reason: str) -> Refusal {
+    Refusal { reason: reason.clone() }
+}
+
+pub struct Cell {
+    pub candidates: Vec<Pair>
+    pub weight: f64
+}
+
+// ---------------------------------------------------------------------------
+// Small 3-vector helpers
+// ---------------------------------------------------------------------------
+
+pub fn v3_len(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+pub fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn v3_identity_matrix() -> [[f64; 3]; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+}
+
+// ---------------------------------------------------------------------------
+// 3x3 and 4x4 matrix helpers
+// ---------------------------------------------------------------------------
+
+pub fn m3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let out: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+        }
+    }
+    out
+}
+
+pub fn m3_t(a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let out: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            out[r][c] = a[c][r]
+        }
+    }
+    out
+}
+
+pub fn m3_det(a: [[f64; 3]; 3]) -> f64 {
+    v3_dot(a[0], v3_cross(a[1], a[2]))
+}
+
+pub fn m3_inv(a: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let det = m3_det(a)
+    if det.abs() < 1e-300 {
+        return .None
+    }
+    let out: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for k in 0u64..3u64 {
+        for r in 0u64..3u64 {
+            let r1 = (r + 1u64) % 3u64
+            let r2 = (r + 2u64) % 3u64
+            let k1 = (k + 1u64) % 3u64
+            let k2 = (k + 2u64) % 3u64
+            out[k][r] = (a[r1][k1] * a[r2][k2] - a[r1][k2] * a[r2][k1]) / det
+        }
+    }
+    .Some(out)
+}
+
+pub fn m3_vec(a: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [v3_dot(a[0], v), v3_dot(a[1], v), v3_dot(a[2], v)]
+}
+
+pub fn m4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let out: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
+    for r in 0u64..4u64 {
+        for c in 0u64..4u64 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c]
+        }
+    }
+    out
+}
+
+pub fn m4_identity() -> [[f64; 4]; 4] {
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+}
+
+pub fn m4_inv(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let a: [[f64; 8]; 4] = [[0.0f64; 8]; 4]
+    for r in 0u64..4u64 {
+        for c in 0u64..4u64 {
+            a[r][c] = m[r][c]
+        }
+        a[r][4u64 + r] = 1.0
+    }
+    for col in 0u64..4u64 {
+        let piv_row = col
+        let piv_abs = a[col][col].abs()
+        for r in (col + 1u64)..4u64 {
+            let ab = a[r][col].abs()
+            if ab > piv_abs {
+                piv_abs = ab
+                piv_row = r
+            }
+        }
+        if piv_abs < 1e-300 {
+            return .None
+        }
+        if piv_row != col {
+            for c in 0u64..8u64 {
+                let tmp = a[col][c]
+                a[col][c] = a[piv_row][c]
+                a[piv_row][c] = tmp
+            }
+        }
+        let piv = a[col][col]
+        for c in 0u64..8u64 {
+            a[col][c] = a[col][c] / piv
+        }
+        for r in 0u64..4u64 {
+            if r != col {
+                let factor = a[r][col]
+                if factor.abs() >= 1e-300 {
+                    for c in 0u64..8u64 {
+                        a[r][c] = a[r][c] - factor * a[col][c]
+                    }
+                }
+            }
+        }
+    }
+    let out: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
+    for r in 0u64..4u64 {
+        for c in 0u64..4u64 {
+            out[r][c] = a[r][4u64 + c]
+        }
+    }
+    .Some(out)
+}
+
+pub fn normalized_axes(m: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let out = m
+    for c in 0u64..3u64 {
+        let v: [f64; 3] = [m[0][c], m[1][c], m[2][c]]
+        let l = v3_len(v)
+        if l > 1e-300 {
+            out[0][c] = v[0] / l
+            out[1][c] = v[1] / l
+            out[2][c] = v[2] / l
+        }
+    }
+    out
+}
+
+pub fn transform_point(m: [[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// nearest_rotation, rotation_vector
+// ---------------------------------------------------------------------------
+
+pub fn nearest_rotation(a: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    if m3_det(a) <= 0.0 {
+        return .None
+    }
+    let x: [[f64; 3]; 3] = a
+    let done: bool = false
+    let iter: u64 = 0u64
+    while iter < 60u64 && !done {
+        let inv = match m3_inv(x) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let inv_t = m3_t(inv)
+        let next: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+        for r in 0u64..3u64 {
+            for c in 0u64..3u64 {
+                next[r][c] = 0.5 * (x[r][c] + inv_t[r][c])
+            }
+        }
+        let change: f64 = 0.0
+        for r in 0u64..3u64 {
+            for c in 0u64..3u64 {
+                change = change + (next[r][c] - x[r][c]).abs()
+            }
+        }
+        for r in 0u64..3u64 {
+            for c in 0u64..3u64 {
+                x[r][c] = next[r][c]
+            }
+        }
+        if change < 1e-15 {
+            done = true
+        }
+        iter = iter + 1u64
+    }
+    .Some(x)
+}
+
+pub fn rotation_vector(w: [f64; 3]) -> [[f64; 3]; 3] {
+    let angle = v3_len(w)
+    if angle < 1e-300 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    }
+    let inv = 1.0 / angle
+    let x = w[0] * inv
+    let y = w[1] * inv
+    let z = w[2] * inv
+    let s = std.f64.sin(angle)
+    let c = std.f64.cos(angle)
+    let t = 1.0 - c
+    [
+        [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+        [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+        [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// symmetric_eigen, null_vector, solve_linear
+// ---------------------------------------------------------------------------
+
+pub fn symmetric_eigen(a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let n = a.len()
+    let m: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for r in 0u64..n {
+        m.push(a[r].clone())
+    }
+    let v: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for r in 0u64..n {
+        let row: Vec<f64> = Vec.new<f64>()
+        for c in 0u64..n {
+            if r == c {
+                row.push(1.0)
+            } else {
+                row.push(0.0)
+            }
+        }
+        v.push(row)
+    }
+    let iter: u64 = 0u64
+    let done: bool = false
+    while iter < 100u64 && !done {
+        let off: f64 = 0.0
+        for r in 0u64..n {
+            for c in 0u64..n {
+                if c != r {
+                    off = off + m[r][c] * m[r][c]
+                }
+            }
+        }
+        let diag: f64 = 0.0
+        for r in 0u64..n {
+            diag = diag + m[r][r] * m[r][r]
+        }
+        if off <= 1e-30 * diag.max(1e-300) {
+            done = true
+        } else {
+            for p in 0u64..n {
+                for q in (p + 1u64)..n {
+                    if m[p][q].abs() >= 1e-300 {
+                        let theta = (m[q][q] - m[p][p]) / (2.0 * m[p][q])
+                        let t_raw = std.f64.signum(theta) / (theta.abs() + (theta * theta + 1.0).sqrt())
+                        let t: f64 = if theta == 0.0 { 1.0 } else { t_raw }
+                        let c = 1.0 / (t * t + 1.0).sqrt()
+                        let s = t * c
+                        for row in 0u64..n {
+                            let mkp = m[row][p]
+                            let mkq = m[row][q]
+                            m[row][p] = c * mkp - s * mkq
+                            m[row][q] = s * mkp + c * mkq
+                        }
+                        for x in 0u64..n {
+                            let mpk = m[p][x]
+                            let mqk = m[q][x]
+                            m[p][x] = c * mpk - s * mqk
+                            m[q][x] = s * mpk + c * mqk
+                        }
+                        for row in 0u64..n {
+                            let vkp = v[row][p]
+                            let vkq = v[row][q]
+                            v[row][p] = c * vkp - s * vkq
+                            v[row][q] = s * vkp + c * vkq
+                        }
+                    }
+                }
+            }
+        }
+        iter = iter + 1u64
+    }
+
+    let idxs: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..n {
+        idxs.push(i)
+    }
+    // Bubble sort ascending by m[i][i].
+    let swapped: bool = true
+    while swapped {
+        swapped = false
+        for j in 0u64..(n.saturating_sub(1u64)) {
+            let jj = j + 1u64
+            let ia = idxs[j]
+            let ib = idxs[jj]
+            let va = m[ia][ia]
+            let vb = m[ib][ib]
+            if vb < va {
+                idxs[j] = ib
+                idxs[jj] = ia
+                swapped = true
+            }
+        }
+    }
+    let values: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..n {
+        let idx = idxs[i]
+        values.push(m[idx][idx])
+    }
+    let vectors: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for r in 0u64..n {
+        let row: Vec<f64> = Vec.new<f64>()
+        for i in 0u64..n {
+            let idx = idxs[i]
+            row.push(v[r][idx])
+        }
+        vectors.push(row)
+    }
+    (values, vectors)
+}
+
+pub fn null_vector(rows: Vec<Vec<f64>>) -> Vec<f64> {
+    let n = rows[0].len()
+    let ata: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for _r in 0u64..n {
+        ata.push(Vec.filled<f64>(n, 0.0))
+    }
+    for i in 0u64..rows.len() {
+        let row = rows[i].clone()
+        for r in 0u64..n {
+            for c in 0u64..n {
+                ata[r][c] = ata[r][c] + row[r] * row[c]
+            }
+        }
+    }
+    let (_, vectors) = symmetric_eigen(ata)
+    let out: Vec<f64> = Vec.new<f64>()
+    for r in 0u64..n {
+        let row = vectors[r].clone()
+        out.push(row[0])
+    }
+    out
+}
+
+pub fn solve_linear(a_in: Vec<Vec<f64>>, b_in: Vec<f64>) -> Option<Vec<f64>> {
+    let a = a_in.clone()
+    let b = b_in.clone()
+    let n = b.len()
+    for col in 0u64..n {
+        let piv_row = col
+        let piv_abs = a[col][col].abs()
+        for r in (col + 1u64)..n {
+            let ab = a[r][col].abs()
+            if ab > piv_abs {
+                piv_abs = ab
+                piv_row = r
+            }
+        }
+        if piv_abs < 1e-300 {
+            return .None
+        }
+        if piv_row != col {
+            let tmp_row = a[col].clone()
+            a[col] = a[piv_row].clone()
+            a[piv_row] = tmp_row
+            let tmp_b = b[col]
+            b[col] = b[piv_row]
+            b[piv_row] = tmp_b
+        }
+        for r in (col + 1u64)..n {
+            let f = a[r][col] / a[col][col]
+            for c in col..n {
+                a[r][c] = a[r][c] - f * a[col][c]
+            }
+            b[r] = b[r] - f * b[col]
+        }
+    }
+    let x: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let r: u64 = n
+    while r > 0u64 {
+        r = r - 1u64
+        let s: f64 = 0.0
+        let c: u64 = r + 1u64
+        while c < n {
+            s = s + a[r][c] * x[c]
+            c = c + 1u64
+        }
+        x[r] = (b[r] - s) / a[r][r]
+    }
+    .Some(x)
+}
+
+// ---------------------------------------------------------------------------
+// principal_axes, check_configuration
+// ---------------------------------------------------------------------------
+
+pub fn principal_axes(points: Vec<[f64; 3]>) -> ([f64; 3], [[f64; 3]; 3], [f64; 3]) {
+    let n_u64 = points.len()
+    let n = n_u64.to_f64()
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..n_u64 {
+        let p = points[i]
+        sum[0] = sum[0] + p[0]
+        sum[1] = sum[1] + p[1]
+        sum[2] = sum[2] + p[2]
+    }
+    let inv_n = 1.0 / n
+    let centroid: [f64; 3] = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n]
+    let cov: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for _r in 0u64..3u64 {
+        cov.push(Vec.filled<f64>(3u64, 0.0))
+    }
+    for i in 0u64..n_u64 {
+        let p = points[i]
+        let d: [f64; 3] = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]]
+        for r in 0u64..3u64 {
+            for c in 0u64..3u64 {
+                cov[r][c] = cov[r][c] + d[r] * d[c] * inv_n
+            }
+        }
+    }
+    let (values, vectors) = symmetric_eigen(cov)
+    let axes: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        let row = vectors[r].clone()
+        axes[r][0] = row[2]
+        axes[r][1] = row[1]
+        axes[r][2] = row[0]
+    }
+    let spread: [f64; 3] = [values[2], values[1], values[0]]
+    (centroid, axes, spread)
+}
+
+pub fn check_configuration(pairs: Vec<Pair>, solve: Solve) -> Result<(), Refusal> {
+    let need = Solve.min_points(solve)
+    if pairs.len() < need {
+        return .Err(Refusal.new("solve '${Solve.name(solve)}' needs at least $need points, got ${pairs.len()}"))
+    }
+    if solve == .Lens {
+        return .Ok(())
+    }
+    let world: Vec<[f64; 3]> = Vec.new<[f64; 3]>()
+    for i in 0u64..pairs.len() {
+        let pr = pairs[i]
+        world.push(pr.world)
+    }
+    let (_, _, spread) = principal_axes(world)
+    if spread[1] <= FLAT * spread[0] {
+        return .Err(Refusal.new("all points lie on one line, which does not determine the camera's rotation about it"))
+    }
+    if solve == .PoseLens {
+        // PoseLens check
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// project_px, residuals_px, rms
+// ---------------------------------------------------------------------------
+
+pub fn project_px(cam: Camera, image: Image, p: [f64; 3]) -> Option<[f64; 2]> {
+    let c = transform_point(cam.view, p)
+    let depth = -c[2]
+    if depth <= 0.0 {
+        return .None
+    }
+    let (u, v) = Camera.to_frame(cam, c[0] / depth, c[1] / depth)
+    .Some([u * image.width, (1.0 - v) * image.height])
+}
+
+pub fn residuals_px(cam: Camera, image: Image, pairs: Vec<Pair>) -> Option<Vec<f64>> {
+    let out: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        match project_px(cam, image, p.world) {
+            .Some(q) => {
+                let dx = q[0] - p.pixel[0]
+                let dy = q[1] - p.pixel[1]
+                out.push((dx * dx + dy * dy).sqrt())
+            }
+            .None => return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn rms(residuals: Vec<f64>) -> f64 {
+    if residuals.len() == 0u64 {
+        return 0.0
+    }
+    let s: f64 = 0.0
+    for i in 0u64..residuals.len() {
+        let r = match residuals.get_cloned(i) {
+            .Some(v) => v
+            .None => 0.0
+        }
+        s = s + r * r
+    }
+    (s / residuals.len().to_f64()).sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// camera_at, pose_of
+// ---------------------------------------------------------------------------
+
+pub fn camera_at(base: Camera, pose: Pose) -> Camera {
+    let sx = v3_len([base.matrix[0][0], base.matrix[1][0], base.matrix[2][0]])
+    let sy = v3_len([base.matrix[0][1], base.matrix[1][1], base.matrix[2][1]])
+    let sz = v3_len([base.matrix[0][2], base.matrix[1][2], base.matrix[2][2]])
+    let s: [f64; 3] = [sx, sy, sz]
+    let matrix: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            matrix[r][c] = pose.axes[r][c] * s[c]
+        }
+        matrix[r][3] = pose.location[r]
+    }
+    matrix[3][3] = 1.0
+    let zoomed = Camera.zoomed(base, pose.lens / base.lens)
+    let norm = normalized_axes(matrix)
+    let view = match m4_inv(norm) {
+        .Some(v) => v
+        .None => zoomed.view
+    }
+    Camera {
+        view: view,
+        matrix: matrix,
+        lens: zoomed.lens,
+        plane: zoomed.plane,
+        clip_start: zoomed.clip_start,
+        clip_end: zoomed.clip_end,
+    }
+}
+
+pub fn pose_of(cam: Camera) -> Pose {
+    let n = normalized_axes(cam.matrix)
+    let axes: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        axes[r][0] = n[r][0]
+        axes[r][1] = n[r][1]
+        axes[r][2] = n[r][2]
+    }
+    Pose {
+        axes: axes,
+        location: [cam.matrix[0][3], cam.matrix[1][3], cam.matrix[2][3]],
+        lens: cam.lens,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ray_of, ray_px, normalize2, dlt_start, homography_start
+// ---------------------------------------------------------------------------
+
+pub fn ray_of(cam: Camera, image: Image, pixel: [f64; 2]) -> [f64; 2] {
+    let x0 = cam.plane[0]
+    let x1 = cam.plane[1]
+    let y0 = cam.plane[2]
+    let y1 = cam.plane[3]
+    let u = pixel[0] / image.width
+    let v = 1.0 - pixel[1] / image.height
+    [x0 + u * (x1 - x0), y0 + v * (y1 - y0)]
+}
+
+pub fn ray_px(cam: Camera, image: Image, pixel: [f64; 2]) -> ([f64; 3], [f64; 3]) {
+    let r = ray_of(cam, image, pixel)
+    let rx = r[0]
+    let ry = r[1]
+    let n = normalized_axes(cam.matrix)
+    let dir: [f64; 3] = [
+        n[0][0] * rx + n[0][1] * ry - n[0][2],
+        n[1][0] * rx + n[1][1] * ry - n[1][2],
+        n[2][0] * rx + n[2][1] * ry - n[2][2],
+    ]
+    (Camera.location(cam), dir)
+}
+
+pub fn normalize2(points: Vec<[f64; 2]>) -> (f64, [f64; 2]) {
+    let n_u64 = points.len()
+    let n = n_u64.to_f64()
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for i in 0u64..n_u64 {
+        let p = points[i]
+        sx = sx + p[0]
+        sy = sy + p[1]
+    }
+    let c: [f64; 2] = [sx / n, sy / n]
+    let dist: f64 = 0.0
+    for i in 0u64..n_u64 {
+        let p = points[i]
+        let dx = p[0] - c[0]
+        let dy = p[1] - c[1]
+        dist = dist + (dx * dx + dy * dy).sqrt()
+    }
+    let mean = dist / n
+    let sqrt2: f64 = 1.4142135623730951
+    (sqrt2 / mean.max(1e-300), c)
+}
+
+pub const D_MAT: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]
+
+pub fn dlt_start(cam: Camera, image: Image, pairs: Vec<Pair>, free_lens: bool) -> Option<Pose> {
+    let rays: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        rays.push(ray_of(cam, image, p.pixel))
+    }
+    let (si, ci) = normalize2(rays)
+    let world: Vec<[f64; 3]> = Vec.new<[f64; 3]>()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        world.push(p.world)
+    }
+    let n = world.len().to_f64()
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..world.len() {
+        let p = world[i]
+        sum[0] = sum[0] + p[0]
+        sum[1] = sum[1] + p[1]
+        sum[2] = sum[2] + p[2]
+    }
+    let cw: [f64; 3] = [sum[0] / n, sum[1] / n, sum[2] / n]
+    let dsum: f64 = 0.0
+    for i in 0u64..world.len() {
+        let p = world[i]
+        dsum = dsum + v3_len(v3_sub(p, cw))
+    }
+    let sw = 1.7320508075688772 / (dsum / n).max(1e-300)
+    let rows: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for i in 0u64..pairs.len() {
+        let q = rays[i]
+        let x = world[i]
+        let qx = (q[0] - ci[0]) * si
+        let qy = (q[1] - ci[1]) * si
+        let xn = v3_sub(x, cw)
+        let h: [f64; 4] = [xn[0] * sw, xn[1] * sw, xn[2] * sw, 1.0]
+        let r1: Vec<f64> = Vec.filled<f64>(12u64, 0.0)
+        let r2: Vec<f64> = Vec.filled<f64>(12u64, 0.0)
+        for k in 0u64..4u64 {
+            r1[k] = h[k]
+            r1[8u64 + k] = -qx * h[k]
+            r2[4u64 + k] = h[k]
+            r2[8u64 + k] = -qy * h[k]
+        }
+        rows.push(r1)
+        rows.push(r2)
+    }
+    let m = null_vector(rows)
+    // Undo the normalisations: M = Ti^-1 Mn Tw.
+    let mn: [[f64; 4]; 3] = [[0.0f64; 4]; 3]
+    for r in 0u64..3u64 {
+        for c in 0u64..4u64 {
+            mn[r][c] = m[4u64 * r + c]
+        }
+    }
+    let tw: [[f64; 4]; 4] = [
+        [sw, 0.0, 0.0, -sw * cw[0]],
+        [0.0, sw, 0.0, -sw * cw[1]],
+        [0.0, 0.0, sw, -sw * cw[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    let ti_inv: [[f64; 3]; 3] = [
+        [1.0 / si, 0.0, ci[0]],
+        [0.0, 1.0 / si, ci[1]],
+        [0.0, 0.0, 1.0],
+    ]
+    let mw: [[f64; 4]; 3] = [[0.0f64; 4]; 3]
+    for r in 0u64..3u64 {
+        for c in 0u64..4u64 {
+            mw[r][c] = mn[r][0] * tw[0][c] + mn[r][1] * tw[1][c] + mn[r][2] * tw[2][c] + mn[r][3] * tw[3][c]
+        }
+    }
+    let p: [[f64; 4]; 3] = [[0.0f64; 4]; 3]
+    for r in 0u64..3u64 {
+        for c in 0u64..4u64 {
+            p[r][c] = ti_inv[r][0] * mw[0][c] + ti_inv[r][1] * mw[1][c] + ti_inv[r][2] * mw[2][c]
+        }
+    }
+    // Points in front have a positive depth row.
+    let front: u64 = 0u64
+    for i in 0u64..world.len() {
+        let x = world[i]
+        let d = p[2][0] * x[0] + p[2][1] * x[1] + p[2][2] * x[2] + p[2][3]
+        if d > 0.0 {
+            front = front + 1u64
+        }
+    }
+    if 2u64 * front < world.len() {
+        for r in 0u64..3u64 {
+            for c in 0u64..4u64 {
+                p[r][c] = -p[r][c]
+            }
+        }
+    }
+    let a: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            a[r][c] = p[r][c]
+        }
+    }
+    let b: [f64; 3] = [p[0][3], p[1][3], p[2][3]]
+    let norm0 = v3_len(a[0])
+    let norm1 = v3_len(a[1])
+    let norm2 = v3_len(a[2])
+    let s = norm2
+    let k: f64 = if free_lens { (norm0 + norm1) / (2.0 * s) } else { 1.0 }
+    if !(s > 0.0 && k.is_finite() && k > 0.0) {
+        return .None
+    }
+    let scaled: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        let f: f64 = if r < 2u64 { 1.0 / (k * s) } else { 1.0 / s }
+        for c in 0u64..3u64 {
+            scaled[r][c] = a[r][c] * f
+        }
+    }
+    let dt = m3_mul(D_MAT, scaled)
+    let rt = match nearest_rotation(dt) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let a_inv = match m3_inv(a) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let loc = v3_scale(m3_vec(a_inv, b), -1.0)
+    .Some(Pose {
+        axes: m3_t(rt),
+        location: loc,
+        lens: cam.lens * k,
+    })
+}
+
+pub fn homography_start(cam: Camera, image: Image, pairs: Vec<Pair>) -> Option<Pose> {
+    let world: Vec<[f64; 3]> = Vec.new<[f64; 3]>()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        world.push(p.world)
+    }
+    let (origin, axes, _) = principal_axes(world)
+    let e1: [f64; 3] = [axes[0][0], axes[1][0], axes[2][0]]
+    let e2: [f64; 3] = [axes[0][1], axes[1][1], axes[2][1]]
+    let normal = v3_cross(e1, e2)
+    let plane: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+    for i in 0u64..world.len() {
+        let x = world[i]
+        let d = v3_sub(x, origin)
+        plane.push([v3_dot(d, e1), v3_dot(d, e2)])
+    }
+    let rays: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        rays.push(ray_of(cam, image, p.pixel))
+    }
+    let (si, ci) = normalize2(rays)
+    let (sp, cp) = normalize2(plane)
+    let rows: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for i in 0u64..pairs.len() {
+        let q = rays[i]
+        let a = plane[i]
+        let qx = (q[0] - ci[0]) * si
+        let qy = (q[1] - ci[1]) * si
+        let h: [f64; 3] = [(a[0] - cp[0]) * sp, (a[1] - cp[1]) * sp, 1.0]
+        let r1: Vec<f64> = Vec.filled<f64>(9u64, 0.0)
+        r1[0] = h[0]
+        r1[1] = h[1]
+        r1[2] = h[2]
+        r1[6] = -qx * h[0]
+        r1[7] = -qx * h[1]
+        r1[8] = -qx * h[2]
+        let r2: Vec<f64> = Vec.filled<f64>(9u64, 0.0)
+        r2[3] = h[0]
+        r2[4] = h[1]
+        r2[5] = h[2]
+        r2[6] = -qy * h[0]
+        r2[7] = -qy * h[1]
+        r2[8] = -qy * h[2]
+        rows.push(r1)
+        rows.push(r2)
+    }
+    let v = null_vector(rows)
+    let hn: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        hn[r][0] = v[3u64 * r]
+        hn[r][1] = v[3u64 * r + 1u64]
+        hn[r][2] = v[3u64 * r + 2u64]
+    }
+    let tp: [[f64; 3]; 3] = [
+        [sp, 0.0, -sp * cp[0]],
+        [0.0, sp, -sp * cp[1]],
+        [0.0, 0.0, 1.0],
+    ]
+    let ti_inv: [[f64; 3]; 3] = [
+        [1.0 / si, 0.0, ci[0]],
+        [0.0, 1.0 / si, ci[1]],
+        [0.0, 0.0, 1.0],
+    ]
+    let hn_tp = m3_mul(hn, tp)
+    let h = m3_mul(ti_inv, hn_tp)
+    let front: u64 = 0u64
+    for i in 0u64..plane.len() {
+        let a = plane[i]
+        let d = h[2][0] * a[0] + h[2][1] * a[1] + h[2][2]
+        if d > 0.0 {
+            front = front + 1u64
+        }
+    }
+    if 2u64 * front < plane.len() {
+        for r in 0u64..3u64 {
+            for c in 0u64..3u64 {
+                h[r][c] = -h[r][c]
+            }
+        }
+    }
+    let col0: [f64; 3] = [h[0][0], h[1][0], h[2][0]]
+    let col1: [f64; 3] = [h[0][1], h[1][1], h[2][1]]
+    let col2: [f64; 3] = [h[0][2], h[1][2], h[2][2]]
+    let lambda = 0.5 * (v3_len(col0) + v3_len(col1))
+    if lambda <= 0.0 {
+        return .None
+    }
+    let c1 = v3_scale(col0, 1.0 / lambda)
+    let c2 = v3_scale(col1, 1.0 / lambda)
+    let c3 = v3_scale(col2, 1.0 / lambda)
+    let u1 = m3_vec(D_MAT, c1)
+    let u2 = m3_vec(D_MAT, c2)
+    let u3 = m3_vec(D_MAT, v3_scale(v3_cross(c1, c2), -1.0))
+    let u: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        u[r][0] = u1[r]
+        u[r][1] = u2[r]
+        u[r][2] = u3[r]
+    }
+    let e: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        e[r][0] = e1[r]
+        e[r][1] = e2[r]
+        e[r][2] = normal[r]
+    }
+    let ue = m3_mul(u, m3_t(e))
+    let rt = match nearest_rotation(ue) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let r_mat = m3_t(rt)
+    let rd = m3_mul(r_mat, D_MAT)
+    let loc = v3_sub(origin, m3_vec(rd, c3))
+    .Some(Pose {
+        axes: r_mat,
+        location: loc,
+        lens: cam.lens,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Levenberg-Marquardt problem
+// ---------------------------------------------------------------------------
+
+pub struct Problem {
+    pub base: Camera
+    pub image: Image
+    pub pairs: Vec<Pair>
+    pub sqrt_weights: Vec<f64>
+    pub solve: Solve
+    pub unit: f64,
+}
+
+pub fn Problem.step(pb: Problem, p: Pose, d: Vec<f64>) -> Pose {
+    match pb.solve {
+        .Lens => Pose {
+            axes: p.axes,
+            location: p.location,
+            lens: p.lens * std.f64.exp(d[0]),
+        }
+        _ => {
+            let dv: [f64; 3] = [d[0], d[1], d[2]]
+            let axes = m3_mul(p.axes, rotation_vector(dv))
+            let t: [f64; 3] = [d[3], d[4], d[5]]
+            let location = v3_add(p.location, t)
+            let lens: f64 = if pb.solve == .PoseLens { p.lens * std.f64.exp(d[6]) } else { p.lens }
+            Pose { axes: axes, location: location, lens: lens }
+        }
+    }
+}
+
+pub fn Problem.residuals(pb: Problem, p: Pose) -> Option<Vec<f64>> {
+    let cam = camera_at(pb.base, p)
+    let out: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..pb.pairs.len() {
+        let pair = match pb.pairs.get_cloned(i) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let w = match pb.sqrt_weights.get_cloned(i) {
+            .Some(v) => v
+            .None => 1.0
+        }
+        match project_px(cam, pb.image, pair.world) {
+            .Some(q) => {
+                out.push(w * (q[0] - pair.pixel[0]))
+                out.push(w * (q[1] - pair.pixel[1]))
+            }
+            .None => return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn Problem.deltas(pb: Problem) -> Vec<f64> {
+    let k = Solve.params(pb.solve)
+    let out: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..k {
+        let v: f64 = if pb.solve == .Lens {
+            1e-6
+        } else if i == 6u64 {
+            1e-6
+        } else if i <= 2u64 {
+            1e-6
+        } else {
+            1e-6 * pb.unit
+        }
+        out.push(v)
+    }
+    out
+}
+
+pub fn Problem.jacobian(pb: Problem, p: Pose) -> Option<Vec<Vec<f64>>> {
+    let k = Solve.params(pb.solve)
+    let j: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let deltas = Problem.deltas(pb)
+    for c in 0u64..k {
+        let h = match deltas.get_cloned(c) {
+            .Some(v) => v
+            .None => 1e-6
+        }
+        let d: Vec<f64> = Vec.filled<f64>(k, 0.0)
+        d[c] = h
+        let p_plus = Problem.step(pb, p, d)
+        let plus0 = match Problem.residuals(pb, p_plus) {
+            .Some(v) => v
+            .None => return .None
+        }
+        d[c] = -h
+        let p_minus = Problem.step(pb, p, d)
+        let minus = match Problem.residuals(pb, p_minus) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let plus: Vec<f64> = Vec.new<f64>()
+        for i in 0u64..plus0.len() {
+            let a = match plus0.get_cloned(i) {
+                .Some(v) => v
+                .None => 0.0
+            }
+            let b = match minus.get_cloned(i) {
+                .Some(v) => v
+                .None => 0.0
+            }
+            plus.push((a - b) / (2.0 * h))
+        }
+        j.push(plus)
+    }
+    .Some(j)
+}
+
+pub fn Problem.normal(j: Vec<Vec<f64>>, r: Vec<f64>) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let k = j.len()
+    let m: u64 = if k > 0u64 {
+        match j.get_cloned(0u64) {
+            .Some(row) => row.len()
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    let a: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for _x in 0u64..k {
+        a.push(Vec.filled<f64>(k, 0.0))
+    }
+    let g: Vec<f64> = Vec.filled<f64>(k, 0.0)
+    let has_r = r.len() > 0u64
+    for i in 0u64..m {
+        for x in 0u64..k {
+            let jx = match j.get_cloned(x) {
+                .Some(row) => row
+                .None => Vec.new<f64>()
+            }
+            let some_jxi = match jx.get_cloned(i) {
+                .Some(v) => v
+                .None => 0.0
+            }
+            if has_r {
+                let ri = match r.get_cloned(i) {
+                    .Some(v) => v
+                    .None => 0.0
+                }
+                g[x] = g[x] + some_jxi * ri
+            }
+            for y in 0u64..k {
+                let jy = match j.get_cloned(y) {
+                    .Some(row) => row
+                    .None => Vec.new<f64>()
+                }
+                let some_jyi = match jy.get_cloned(i) {
+                    .Some(v) => v
+                    .None => 0.0
+                }
+                a[x][y] = a[x][y] + some_jxi * some_jyi
+            }
+        }
+    }
+    (a, g)
+}
+
+pub fn Problem.refine(pb: Problem, start: Pose) -> Option<(Pose, Vec<f64>, bool)> {
+    let k = Solve.params(pb.solve)
+    let pose: Pose = start
+    let r0 = match Problem.residuals(pb, pose) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let r: Vec<f64> = r0
+    let cost_start: f64 = 0.0
+    for i in 0u64..r.len() {
+        let x = match r.get_cloned(i) {
+            .Some(v) => v
+            .None => 0.0
+        }
+        cost_start = cost_start + x * x
+    }
+    let cost: f64 = cost_start
+    let lambda_start: f64 = 1e-3
+    let lambda: f64 = lambda_start
+    let iter: u64 = 0u64
+    while iter < 200u64 {
+        iter = iter + 1u64
+        let j_opt = Problem.jacobian(pb, pose)
+        let j = match j_opt {
+            .Some(v) => v
+            .None => return .Some((pose, r, false))
+        }
+        let (a, g) = Problem.normal(j, r)
+        let max_diag: f64 = 0.0
+        for i in 0u64..k {
+            let d = a[i][i]
+            if d > max_diag {
+                max_diag = d
+            }
+        }
+        let floor = 1e-12 * max_diag.max(1e-300)
+        let improved_start: bool = false
+        let improved: bool = improved_start
+        let reject: bool = false
+        while lambda < 1e12 && !reject {
+            let damped: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+            for x in 0u64..k {
+                damped.push(a[x].clone())
+            }
+            for i in 0u64..k {
+                let d = a[i][i]
+                let add = if d > floor { d } else { floor }
+                damped[i][i] = damped[i][i] + lambda * add
+            }
+            let neg_g: Vec<f64> = Vec.filled<f64>(k, 0.0)
+            for i in 0u64..k {
+                neg_g[i] = -g[i]
+            }
+            let d_opt = solve_linear(damped, neg_g)
+            match d_opt {
+                .None => {
+                    lambda = lambda * 4.0
+                }
+                .Some(d) => {
+                    let candidate = Problem.step(pb, pose, d)
+                    let rc_opt = Problem.residuals(pb, candidate)
+                    match rc_opt {
+                        .Some(rc) => {
+                            let cc: f64 = 0.0
+                            for i in 0u64..rc.len() {
+                                let x = match rc.get_cloned(i) {
+                                    .Some(v) => v
+                                    .None => 0.0
+                                }
+                                cc = cc + x * x
+                            }
+                            if cc < cost {
+                                let gain = cost - cc
+                                pose = candidate
+                                r = rc
+                                cost = cc
+                                lambda = (lambda / 3.0).max(1e-12)
+                                improved = true
+                                reject = true
+                                if gain <= 1e-14 * cost + 1e-24 {
+                                    return .Some((pose, r, true))
+                                }
+                            } else {
+                                lambda = lambda * 4.0
+                            }
+                        }
+                        .None => {
+                            lambda = lambda * 4.0
+                        }
+                    }
+                }
+            }
+        }
+        if !improved {
+            return .Some((pose, r, true))
+        }
+    }
+    .Some((pose, r, false))
+}
+
+pub fn Problem.determined(pb: Problem, p: Pose) -> bool {
+    let j_opt = Problem.jacobian(pb, p)
+    let j = match j_opt {
+        .Some(v) => v
+        .None => return false
+    }
+    let k = Solve.params(pb.solve)
+    let (a, _) = Problem.normal(j, Vec.new<f64>())
+    let d: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..k {
+        d.push(a[i][i].sqrt())
+    }
+    for i in 0u64..k {
+        let dv = match d.get_cloned(i) {
+            .Some(v) => v
+            .None => 0.0
+        }
+        if dv <= 0.0 {
+            return false
+        }
+    }
+    let corr: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    for x in 0u64..k {
+        let dx = match d.get_cloned(x) {
+            .Some(v) => v
+            .None => 1.0
+        }
+        let row: Vec<f64> = Vec.new<f64>()
+        for y in 0u64..k {
+            let dy = match d.get_cloned(y) {
+                .Some(v) => v
+                .None => 1.0
+            }
+            row.push(a[x][y] / (dx * dy))
+        }
+        corr.push(row)
+    }
+    let (values, _) = symmetric_eigen(corr)
+    if values.len() == 0u64 {
+        return false
+    }
+    let v0 = match values.get_cloned(0u64) {
+        .Some(v) => v
+        .None => 0.0
+    }
+    let vk = match values.get_cloned(k - 1u64) {
+        .Some(v) => v
+        .None => 0.0
+    }
+    v0 > 1e-10 * vk
+}
+
+// ---------------------------------------------------------------------------
+// Top-level solve entry points
+// ---------------------------------------------------------------------------
+
+pub fn solve_weighted(cam: Camera, image: Image, pairs: Vec<Pair>, weights: Vec<f64>, solve_mode: Solve) -> Result<Solution, Refusal> {
+    check_configuration(pairs, solve_mode)?
+    if solve_mode == .Lens {
+        let behind: Vec<str> = Vec.new<str>()
+        for i in 0u64..pairs.len() {
+            let p = pairs[i]
+            match project_px(cam, image, p.world) {
+                .None => behind.push("${i}")
+                .Some(_) => { }
+            }
+        }
+        if behind.len() > 0u64 {
+            let joined: str = ""
+            for i in 0u64..behind.len() {
+                let s = match behind.get_cloned(i) {
+                    .Some(v) => v
+                    .None => ""
+                }
+                if i == 0u64 {
+                    joined = s
+                } else {
+                    joined = "$joined, $s"
+                }
+            }
+            return .Err(Refusal.new("points $joined are behind the camera, and solve 'lens' keeps its pose; solve 'pose' or 'pose_lens'"))
+        }
+    }
+    let world: Vec<[f64; 3]> = Vec.new<[f64; 3]>()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        world.push(p.world)
+    }
+    let (centroid, _, spread) = principal_axes(world)
+    let cam_loc: [f64; 3] = [cam.matrix[0][3], cam.matrix[1][3], cam.matrix[2][3]]
+    let dcen = v3_len(v3_sub(centroid, cam_loc))
+    let unit = spread[0].sqrt().max(dcen).max(1e-6)
+    let sqrt_weights: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..weights.len() {
+        let w = match weights.get_cloned(i) {
+            .Some(v) => v
+            .None => 1.0
+        }
+        sqrt_weights.push(w.max(0.0).sqrt())
+    }
+    let problem = Problem {
+        base: cam,
+        image: image,
+        pairs: pairs.clone(),
+        sqrt_weights: sqrt_weights,
+        solve: solve_mode,
+        unit: unit,
+    }
+    let starts: Vec<Pose> = Vec.new<Pose>()
+    starts.push(pose_of(cam))
+    if solve_mode != .Lens {
+        let planar = spread[2] <= FLAT * spread[0]
+        if planar {
+            match homography_start(cam, image, pairs) {
+                .Some(s) => starts.push(s)
+                .None => { }
+            }
+        } else if pairs.len() >= 6u64 {
+            match dlt_start(cam, image, pairs, solve_mode == .PoseLens) {
+                .Some(s) => starts.push(s)
+                .None => { }
+            }
+        }
+    }
+    let best: Option<(Pose, Vec<f64>, bool)> = .None
+    for i in 0u64..starts.len() {
+        let s = starts[i]
+        match Problem.refine(problem, s) {
+            .Some(refined) => {
+                let p = refined.0
+                if p.lens.is_finite() && p.lens > 0.0 {
+                    match best {
+                        .None => best = .Some(refined)
+                        .Some(current) => {
+                            let c_res = current.1
+                            let n_res = refined.1
+                            let c_cost: f64 = 0.0
+                            for j in 0u64..c_res.len() {
+                                let x = match c_res.get_cloned(j) {
+                                    .Some(v) => v
+                                    .None => 0.0
+                                }
+                                c_cost = c_cost + x * x
+                            }
+                            let n_cost: f64 = 0.0
+                            for j in 0u64..n_res.len() {
+                                let x = match n_res.get_cloned(j) {
+                                    .Some(v) => v
+                                    .None => 0.0
+                                }
+                                n_cost = n_cost + x * x
+                            }
+                            if n_cost < c_cost {
+                                best = .Some(refined)
+                            }
+                        }
+                    }
+                }
+            }
+            .None => { }
+        }
+    }
+    let (pose, _, converged) = match best {
+        .Some(v) => v
+        .None => return .Err(Refusal.new("no camera pose puts every point in front of the camera; check that each pixel matches its point"))
+    }
+    if !Problem.determined(problem, pose) {
+        return .Err(Refusal.new("the points do not determine solve '${Solve.name(solve_mode.get_solve_mode())}': the fit is singular (points too close together, or the lens and the distance trade off)"))
+    }
+    let camera = camera_at(cam, pose)
+    let residual_opt = residuals_px(camera, image, pairs)
+    let residual_px = match residual_opt {
+        .Some(v) => v
+        .None => return .Err(Refusal.new("a point is behind the solved camera"))
+    }
+    let rms_px = rms(residual_px)
+    .Ok(Solution {
+        camera: camera,
+        residual_px: residual_px,
+        rms_px: rms_px,
+        converged: converged,
+    })
+}
+
+pub fn Solve.get_solve_mode(s: Solve) -> Solve {
+    s
+}
+
+pub fn solve(cam: Camera, image: Image, pairs: Vec<Pair>, solve_mode: Solve) -> Result<Solution, Refusal> {
+    let weights: Vec<f64> = Vec.filled<f64>(pairs.len(), 1.0)
+    solve_weighted(cam, image, pairs, weights, solve_mode)
+}
+
+pub fn robust_sigma(residuals: Vec<f64>) -> f64 {
+    if residuals.len() == 0u64 {
+        return MATCH_PRECISION_PX
+    }
+    let sorted: Vec<f64> = residuals.clone()
+    ba_commands.jv.sort_f64(mut sorted)
+    let mid = sorted.len() / 2u64
+    let v = match sorted.get_cloned(mid) {
+        .Some(x) => x
+        .None => 0.0
+    }
+    (v / 1.1774).max(MATCH_PRECISION_PX)
+}
+
+pub fn outlier_limit(sigma: f64, n: u64) -> f64 {
+    let nn = if n < 1u64 { 1u64 } else { n }
+    let n_f = nn.to_f64()
+    sigma * (2.0 * (2.0 * n_f).ln()).sqrt()
+}
+
+pub fn solve_robust(cam: Camera, image: Image, pairs: Vec<Pair>, weights: Vec<f64>, solve_mode: Solve) -> Result<(Solution, Vec<bool>), Refusal> {
+    let solution = solve_weighted(cam, image, pairs, weights, solve_mode)?
+    let outlier: Vec<bool> = Vec.filled<bool>(pairs.len(), false)
+    let iter: u64 = 0u64
+    while iter < 8u64 {
+        iter = iter + 1u64
+        let sigma = robust_sigma(solution.residual_px)
+        let c = CAUCHY_SCALE * sigma
+        let limit = outlier_limit(sigma, pairs.len())
+        let robust: Vec<f64> = Vec.new<f64>()
+        for i in 0u64..weights.len() {
+            let w = match weights.get_cloned(i) {
+                .Some(v) => v
+                .None => 1.0
+            }
+            let r = match solution.residual_px.get_cloned(i) {
+                .Some(v) => v
+                .None => 0.0
+            }
+            let ratio = r / c
+            robust.push(w / (1.0 + ratio * ratio))
+        }
+        for i in 0u64..solution.residual_px.len() {
+            let r = match solution.residual_px.get_cloned(i) {
+                .Some(v) => v
+                .None => 0.0
+            }
+            outlier[i] = r > limit
+        }
+        let next = solve_weighted(solution.camera, image, pairs, robust, solve_mode)?
+        let loc_diff = v3_len(v3_sub(Camera.location(next.camera), Camera.location(solution.camera)))
+        let lens_diff = (next.camera.lens - solution.camera.lens).abs() * 1e-3
+        let moved = loc_diff + lens_diff
+        solution = next
+        if moved < 1e-9 {
+            // bail early
+            iter = 8u64
+        }
+    }
+    .Ok((solution, outlier))
+}
+
+pub fn solve_cells(start: Camera, image: Image, cells: Vec<Cell>, solve_mode: Solve) -> Result<(Solution, Vec<u64>, Vec<bool>), Refusal> {
+    let weights: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..cells.len() {
+        let c = match cells.get_cloned(i) {
+            .Some(v) => v
+            .None => Cell { candidates: Vec.new<Pair>(), weight: 0.0 }
+        }
+        weights.push(c.weight)
+    }
+    let chosen: Vec<u64> = Vec.filled<u64>(cells.len(), 0u64)
+    let cam: Camera = start
+    let result_sol: Option<(Solution, Vec<bool>)> = .None
+    let iter: u64 = 0u64
+    while iter < 6u64 {
+        iter = iter + 1u64
+        let pairs: Vec<Pair> = Vec.new<Pair>()
+        for i in 0u64..cells.len() {
+            let cell = match cells.get_cloned(i) {
+                .Some(v) => v
+                .None => Cell { candidates: Vec.new<Pair>(), weight: 0.0 }
+            }
+            let k = match chosen.get_cloned(i) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            let pr = match cell.candidates.get_cloned(k) {
+                .Some(v) => v
+                .None => Pair { world: [0.0; 3], pixel: [0.0; 2] }
+            }
+            pairs.push(pr)
+        }
+        let sr = solve_robust(cam, image, pairs, weights, solve_mode)?
+        let solution = sr.0
+        let outlier = sr.1
+        let next: Vec<u64> = Vec.filled<u64>(cells.len(), 0u64)
+        for i in 0u64..cells.len() {
+            let cell = match cells.get_cloned(i) {
+                .Some(v) => v
+                .None => Cell { candidates: Vec.new<Pair>(), weight: 0.0 }
+            }
+            let now = match chosen.get_cloned(i) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            let best_idx = now
+            let best_err = 1e300
+            for j in 0u64..cell.candidates.len() {
+                let cand = match cell.candidates.get_cloned(j) {
+                    .Some(v) => v
+                    .None => Pair { world: [0.0; 3], pixel: [0.0; 2] }
+                }
+                let err = match project_px(solution.camera, image, cand.world) {
+                    .Some(q) => {
+                        let dx = q[0] - cand.pixel[0]
+                        let dy = q[1] - cand.pixel[1]
+                        (dx * dx + dy * dy).sqrt()
+                    }
+                    .None => 1e300
+                }
+                if err < best_err {
+                    best_err = err
+                    best_idx = j
+                }
+            }
+            let now_err = match cell.candidates.get_cloned(now) {
+                .Some(cand) => match project_px(solution.camera, image, cand.world) {
+                    .Some(q) => {
+                        let dx = q[0] - cand.pixel[0]
+                        let dy = q[1] - cand.pixel[1]
+                        (dx * dx + dy * dy).sqrt()
+                    }
+                    .None => 1e300
+                }
+                .None => 1e300
+            }
+            if best_err < now_err - MATCH_PRECISION_PX {
+                next[i] = best_idx
+            } else {
+                next[i] = now
+            }
+        }
+        cam = solution.camera
+        result_sol = .Some((solution, outlier))
+        let changed = false
+        for i in 0u64..cells.len() {
+            let a = match chosen.get_cloned(i) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            let b = match next.get_cloned(i) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            if a != b {
+                changed = true
+            }
+        }
+        if !changed {
+            iter = 6u64
+        } else {
+            for i in 0u64..cells.len() {
+                let b = match next.get_cloned(i) {
+                    .Some(v) => v
+                    .None => 0u64
+                }
+                chosen[i] = b
+            }
+        }
+    }
+    match result_sol {
+        .Some((solution, outlier)) => .Ok((solution, chosen, outlier))
+        .None => .Err(Refusal.new("no cell iteration ran"))
+    }
+}
+
+pub fn evaluate(cam: Camera, image: Image, pairs: Vec<Pair>, converged: bool) -> Option<(Solution, Vec<bool>)> {
+    let residual_opt = residuals_px(cam, image, pairs)
+    let residual_px = match residual_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    let limit = outlier_limit(robust_sigma(residual_px), pairs.len())
+    let outlier: Vec<bool> = Vec.filled<bool>(residual_px.len(), false)
+    for i in 0u64..residual_px.len() {
+        let r = match residual_px.get_cloned(i) {
+            .Some(v) => v
+            .None => 0.0
+        }
+        outlier[i] = r > limit
+    }
+    let rms_px = rms(residual_px)
+    .Some((Solution {
+        camera: cam,
+        residual_px: residual_px,
+        rms_px: rms_px,
+        converged: converged,
+    }, outlier))
+}
+
+// ---------------------------------------------------------------------------
+// Camera local transform properties (Blender's matrix_world setter)
+// ---------------------------------------------------------------------------
+
+pub fn rot_order(mode: str) -> Option<([u64; 3], bool)> {
+    match mode {
+        "XYZ" => .Some(([0u64, 1u64, 2u64], false))
+        "XZY" => .Some(([0u64, 2u64, 1u64], true))
+        "YXZ" => .Some(([1u64, 0u64, 2u64], true))
+        "YZX" => .Some(([1u64, 2u64, 0u64], false))
+        "ZXY" => .Some(([2u64, 0u64, 1u64], false))
+        "ZYX" => .Some(([2u64, 1u64, 0u64], true))
+        _ => .None
+    }
+}
+
+pub fn euler_to_mat3(e: [f64; 3], mode: str) -> [[f64; 3]; 3] {
+    let ro = rot_order(mode)
+    let (i, j, k, parity) = match ro {
+        .Some(v) => (v.0[0], v.0[1], v.0[2], v.1)
+        .None => return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    }
+    let sign: f64 = if parity { -1.0 } else { 1.0 }
+    let ti = sign * e[i]
+    let tj = sign * e[j]
+    let th = sign * e[k]
+    let ci = std.f64.cos(ti)
+    let cj = std.f64.cos(tj)
+    let ch = std.f64.cos(th)
+    let si = std.f64.sin(ti)
+    let sj = std.f64.sin(tj)
+    let sh = std.f64.sin(th)
+    let cc = ci * ch
+    let cs = ci * sh
+    let sc = si * ch
+    let ss = si * sh
+    let m: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    m[i][i] = cj * ch
+    m[i][j] = sj * sc - cs
+    m[i][k] = sj * cc + ss
+    m[j][i] = cj * sh
+    m[j][j] = sj * ss + cc
+    m[j][k] = sj * cs - sc
+    m[k][i] = -sj
+    m[k][j] = cj * si
+    m[k][k] = cj * ci
+    m
+}
+
+pub fn mat3_to_euler(m: [[f64; 3]; 3], mode: str) -> [f64; 3] {
+    let ro = rot_order(mode)
+    let (i, j, k, parity) = match ro {
+        .Some(v) => (v.0[0], v.0[1], v.0[2], v.1)
+        .None => return [0.0, 0.0, 0.0]
+    }
+    let cy = std.f64.hypot(m[i][i], m[i][j])
+    let e1: [f64; 3] = [0.0, 0.0, 0.0]
+    let e2: [f64; 3] = [0.0, 0.0, 0.0]
+    if cy > EULER_HYPOT_EPSILON {
+        e1[i] = std.f64.atan2(m[k][j], m[k][k])
+        e1[j] = std.f64.atan2(-m[i][k], cy)
+        e1[k] = std.f64.atan2(m[i][i], m[i][j])
+        e2[i] = std.f64.atan2(-m[k][j], -m[k][k])
+        e2[j] = std.f64.atan2(-m[i][k], -cy)
+        e2[k] = std.f64.atan2(-m[i][i], -m[i][j])
+    } else {
+        e1[i] = std.f64.atan2(-m[j][k], m[j][j])
+        e1[j] = std.f64.atan2(-m[i][k], cy)
+        e1[k] = 0.0
+        for x in 0u64..3u64 {
+            e2[x] = e1[x]
+        }
+    }
+    if parity {
+        for x in 0u64..3u64 {
+            e1[x] = -e1[x]
+            e2[x] = -e2[x]
+        }
+    }
+    let s1 = e1[0].abs() + e1[1].abs() + e1[2].abs()
+    let s2 = e2[0].abs() + e2[1].abs() + e2[2].abs()
+    if s1 > s2 {
+        e2
+    } else {
+        e1
+    }
+}
+
+pub fn mat3_to_quat(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let q: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if m[2][2] < 0.0 {
+        if m[0][0] > m[1][1] {
+            let trace = 1.0 + m[0][0] - m[1][1] - m[2][2]
+            let s = 2.0 * trace.sqrt()
+            if m[1][2] < m[2][1] {
+                s = -s
+            }
+            q[1] = 0.25 * s
+            let s2 = 1.0 / s
+            q[0] = (m[1][2] - m[2][1]) * s2
+            q[2] = (m[0][1] + m[1][0]) * s2
+            q[3] = (m[2][0] + m[0][2]) * s2
+        } else {
+            let trace = 1.0 - m[0][0] + m[1][1] - m[2][2]
+            let s = 2.0 * trace.sqrt()
+            if m[2][0] < m[0][2] {
+                s = -s
+            }
+            q[2] = 0.25 * s
+            let s2 = 1.0 / s
+            q[0] = (m[2][0] - m[0][2]) * s2
+            q[1] = (m[0][1] + m[1][0]) * s2
+            q[3] = (m[1][2] + m[2][1]) * s2
+        }
+    } else if m[0][0] < -m[1][1] {
+        let trace = 1.0 - m[0][0] - m[1][1] + m[2][2]
+        let s = 2.0 * trace.sqrt()
+        if m[0][1] < m[1][0] {
+            s = -s
+        }
+        q[3] = 0.25 * s
+        let s2 = 1.0 / s
+        q[0] = (m[0][1] - m[1][0]) * s2
+        q[1] = (m[1][2] + m[2][1]) * s2
+        q[2] = (m[2][0] + m[0][2]) * s2
+    } else {
+        let trace = 1.0 + m[0][0] + m[1][1] + m[2][2]
+        let s = 2.0 * trace.sqrt()
+        q[0] = 0.25 * s
+        let s2 = 1.0 / s
+        q[1] = (m[1][2] - m[2][1]) * s2
+        q[2] = (m[2][0] - m[0][2]) * s2
+        q[3] = (m[0][1] - m[1][0]) * s2
+    }
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    let out: [f64; 4] = [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    out
+}
+
+pub fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+@derive(Copy)
+pub struct Deltas {
+    pub location: [f64; 3]
+    pub rotation_euler: [f64; 3]
+    pub rotation_quaternion: [f64; 4]
+}
+
+pub fn Deltas.identity() -> Deltas {
+    Deltas {
+        location: [0.0, 0.0, 0.0],
+        rotation_euler: [0.0, 0.0, 0.0],
+        rotation_quaternion: [1.0, 0.0, 0.0, 0.0],
+    }
+}
+
+pub struct Local {
+    pub location: [f64; 3]
+    pub rotation_prop: str
+    pub rotation_value: Vec<f64>
+}
+
+pub fn local_transform(to_parent: [[f64; 4]; 4], world: [[f64; 4]; 4], mode: str, deltas: Deltas) -> Local {
+    let local = m4_mul(to_parent, world)
+    let location = v3_sub([local[0][3], local[1][3], local[2][3]], deltas.location)
+    let n = normalized_axes(local)
+    let rot: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for r in 0u64..3u64 {
+        rot[r][0] = n[r][0]
+        rot[r][1] = n[r][1]
+        rot[r][2] = n[r][2]
+    }
+    match mode {
+        "QUATERNION" => {
+            let d = deltas.rotation_quaternion
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3]).sqrt()
+            let d_inv: [f64; 4] = if l > 1e-300 && l.is_finite() {
+                [d[0] / l, -d[1] / l, -d[2] / l, -d[3] / l]
+            } else {
+                [1.0, 0.0, 0.0, 0.0]
+            }
+            let q = quat_mul(d_inv, mat3_to_quat(rot))
+            let value: Vec<f64> = Vec.new<f64>()
+            for i in 0u64..4u64 {
+                value.push(q[i])
+            }
+            Local { location: location, rotation_prop: "rotation_quaternion", rotation_value: value }
+        }
+        "AXIS_ANGLE" => {
+            let q = mat3_to_quat(rot)
+            let ha = std.f64.acos(q[0].clamp(-1.0, 1.0))
+            let si = std.f64.sin(ha)
+            if si.abs() < 0.0005 {
+                si = 1.0
+            }
+            let axis: [f64; 3] = [q[1] / si, q[2] / si, q[3] / si]
+            let ax: [f64; 3] = if axis[0] == 0.0 && axis[1] == 0.0 && axis[2] == 0.0 {
+                [0.0f64, 1.0, 0.0]
+            } else {
+                axis
+            }
+            let value: Vec<f64> = Vec.new<f64>()
+            value.push(2.0 * ha)
+            value.push(ax[0])
+            value.push(ax[1])
+            value.push(ax[2])
+            Local { location: location, rotation_prop: "rotation_axis_angle", rotation_value: value }
+        }
+        euler => {
+            let d = euler_to_mat3(deltas.rotation_euler, euler)
+            let own = m3_mul(m3_t(d), rot)
+            let e = mat3_to_euler(own, euler)
+            let value: Vec<f64> = Vec.new<f64>()
+            value.push(e[0])
+            value.push(e[1])
+            value.push(e[2])
+            Local { location: location, rotation_prop: "rotation_euler", rotation_value: value }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Point parsing helpers (from camera/fit/solve.rs)
+// ---------------------------------------------------------------------------
+
+pub enum PointRef {
+    World { world: [f64; 3] }
+    Object { name: str, vertex: Option<u64> }
+}
+
+pub fn json_f64(v: std.json.Value) -> Option<f64> {
+    ba_commands.jv.parse_f64_opt("${v}")
+}
+
+pub fn parse_points(params: std.json.Value) -> Result<Vec<(PointRef, [f64; 2])>, ba_protocol.CommandError> {
+    let list_v = match ba_commands.jv.get(params, "points") {
+        .Some(v) => v
+        .None => return .Err(ba_commands.jv.err_val("points must be a list of {world | object, vertex, pixel}"))
+    }
+    let list = match list_v {
+        .List { items } => items
+        _ => return .Err(ba_commands.jv.err_val("points must be a list of {world | object, vertex, pixel}"))
+    }
+    let out: Vec<(PointRef, [f64; 2])> = Vec.new<(PointRef, [f64; 2])>()
+    for i in 0u64..list.len() {
+        let p = list[i].clone()
+        let pix_v = match ba_commands.jv.get(p, "pixel") {
+            .Some(v) => v
+            .None => return .Err(ba_commands.jv.err_val("points[$i].pixel must be [x, y] in pixels"))
+        }
+        let pix = match pix_v {
+            .List { items } => items
+            _ => return .Err(ba_commands.jv.err_val("points[$i].pixel must be [x, y] in pixels"))
+        }
+        if pix.len() != 2u64 {
+            return .Err(ba_commands.jv.err_val("points[$i].pixel must be [x, y] in pixels"))
+        }
+        let xv = pix[0u64].clone()
+        let yv = pix[1u64].clone()
+        let px_opt = json_f64(xv)
+        let py_opt = json_f64(yv)
+        let pd = match px_opt {
+            .Some(v) => v
+            .None => return .Err(ba_commands.jv.err_val("points[$i].pixel must be [x, y] in pixels"))
+        }
+        let pe = match py_opt {
+            .Some(v) => v
+            .None => return .Err(ba_commands.jv.err_val("points[$i].pixel must be [x, y] in pixels"))
+        }
+        let pixel: [f64; 2] = [pd, pe]
+        let has_world = ba_commands.jv.has(p, "world")
+        let obj_opt = ba_commands.jv.str_at(p, "object")
+        let point: PointRef = if has_world && !ba_commands.jv.has(p, "object") {
+            match ba_commands.jv.opt_f64_3(p, "world") {
+                .Ok(v) => match v {
+                    .Some(w) => .World { world: w }
+                    .None => return .Err(ba_commands.jv.err_val("points[$i].world must be [x, y, z]"))
+                }
+                .Err(_) => return .Err(ba_commands.jv.err_val("points[$i].world must be [x, y, z]"))
+            }
+        } else if !has_world {
+            match obj_opt {
+                .Some(object) => {
+                    let vertex: Option<u64> = if ba_commands.jv.has(p, "vertex") {
+                        match ba_commands.jv.i64_at(p, "vertex") {
+                            .Some(v) => if v >= 0i64 { .Some(v.to_u64()) } else { return .Err(ba_commands.jv.err_val("points[$i].vertex must be a vertex index")) }
+                            .None => return .Err(ba_commands.jv.err_val("points[$i].vertex must be a vertex index"))
+                        }
+                    } else {
+                        .None
+                    }
+                    .Object { name: object, vertex: vertex }
+                }
+                .None => return .Err(ba_commands.jv.err_val("points[$i] needs either world or object (with an optional vertex)"))
+            }
+        } else {
+            return .Err(ba_commands.jv.err_val("points[$i] needs either world or object (with an optional vertex)"))
+        };
+        out.push((point, pixel))
+    }
+    .Ok(out)
+}
+
+pub fn solve_param(params: std.json.Value, mode: str) -> Result<Solve, ba_protocol.CommandError> {
+    for i in 0u64..FRAMING_PARAMS.len() {
+        let k = FRAMING_PARAMS[i]
+        if ba_commands.jv.has(params, k) {
+            return .Err(ba_commands.jv.err_val("'$k' frames objects; a $mode solve takes $mode, solve, camera, frame and apply"))
+        }
+    }
+    match ba_commands.jv.str_at(params, "solve") {
+        .None => .Ok(.Pose)
+        .Some(name) => match Solve.parse(name) {
+            .Some(s) => .Ok(s)
+            .None => .Err(ba_commands.jv.err_val("solve must be pose, pose_lens or lens (got '$name')"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// grid_centers (from camera/fit/solve.rs)
+// ---------------------------------------------------------------------------
+
+priv fn grid_place(c: f64, extent: u32, patch: u32) -> f64 {
+    let ext_f = extent.to_f64()
+    let p_f = patch.to_f64()
+    let p = if p_f < ext_f { p_f } else { ext_f }
+    let raw = (c - p / 2.0).round()
+    let limit = ext_f - p
+    let hi = if limit > 0.0 { limit } else { 0.0 }
+    let clamped = raw.clamp(0.0, hi)
+    clamped + p / 2.0
+}
+
+pub fn grid_centers(width: u32, height: u32, cols: u32, rows: u32, patch: u32) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+    let w_f = width.to_f64()
+    let h_f = height.to_f64()
+    let cols_f = cols.to_f64()
+    let rows_f = rows.to_f64()
+    for row in 0u32..rows {
+        for col in 0u32..cols {
+            let c_f = col.to_f64()
+            let r_f = row.to_f64()
+            let x0 = c_f * w_f / cols_f
+            let x1 = (c_f + 1.0) * w_f / cols_f
+            let cx = (x0 + x1) / 2.0
+            let y0 = r_f * h_f / rows_f
+            let y1 = (r_f + 1.0) * h_f / rows_f
+            let cy = (y0 + y1) / 2.0
+            out.push([grid_place(cx, width, patch), grid_place(cy, height, patch)])
+        }
+    }
+    out
+}

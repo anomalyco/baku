@@ -1,0 +1,3621 @@
+namespace ba_blend
+
+// Native Blood tests for writer round-trip, block and mesh serialization,
+// randomized shading and GLB parity, large mesh stress, malformed input
+// handling, byte-preserving edits and the tracked Blender 5.3 fixtures.
+
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct tbw_Rng {
+    state: u32
+}
+
+priv fn tbw_rng_new(seed: u32) -> tbw_Rng {
+    if seed == 0u32 {
+        return tbw_Rng { state: 0x9e37_79b9u32 }
+    }
+    return tbw_Rng { state: seed }
+}
+
+priv fn tbw_rng_next(mut r: tbw_Rng) -> u32 {
+    let s = r.state
+    s = s ^ (s << 13u32)
+    s = s ^ (s >> 17u32)
+    s = s ^ (s << 5u32)
+    r.state = s
+    return s
+}
+
+priv fn tbw_rng_unit(mut r: tbw_Rng) -> f32 {
+    let v = tbw_rng_next(mut r) >> 8u32
+    return v.to_f32() / 16777215.0f32
+}
+
+priv fn tbw_rng_range(mut r: tbw_Rng, lo: f32, hi: f32) -> f32 {
+    let u = tbw_rng_unit(mut r)
+    return lo + (hi - lo) * u
+}
+
+priv fn tbw_rng_rgb(mut r: tbw_Rng) -> [f32; 3] {
+    let a = tbw_rng_unit(mut r)
+    let b = tbw_rng_unit(mut r)
+    let c = tbw_rng_unit(mut r)
+    return [a, b, c]
+}
+
+priv fn tbw_rng_transform(mut r: tbw_Rng) -> WriterTransform {
+    let lx = tbw_rng_range(mut r, -4.0f32, 4.0f32)
+    let ly = tbw_rng_range(mut r, -4.0f32, 4.0f32)
+    let lz = tbw_rng_range(mut r, 0.5f32, 6.0f32)
+    let rx = tbw_rng_range(mut r, -1.5f32, 1.5f32)
+    let ry = tbw_rng_range(mut r, -1.5f32, 1.5f32)
+    let rz = tbw_rng_range(mut r, -1.5f32, 1.5f32)
+    let sx = tbw_rng_range(mut r, 0.25f32, 2.0f32)
+    let sy = tbw_rng_range(mut r, 0.25f32, 2.0f32)
+    let sz = tbw_rng_range(mut r, 0.25f32, 2.0f32)
+    return WriterTransform {
+        location: [lx, ly, lz]
+        rotation: [rx, ry, rz]
+        scale: [sx, sy, sz]
+    }
+}
+
+priv fn tbw_seed() -> u32 needs { std.sys.Env } {
+    if std.sys.Env.var("BLEND_CASE") is .Some(raw) {
+        let parsed = try { std.text.parse_u64(raw)? } catch { _ => 42u64 }
+        if parsed > 4294967295u64 {
+            return 42u32
+        }
+        return parsed.to_u32()
+    }
+    return 42u32
+}
+
+priv fn tbw_bytes_eq_str(bytes: [u8], at: u64, s: str) -> bool {
+    if at > bytes.len() || s.len() > bytes.len() - at {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        if bytes[at + i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn tbw_u32_bytes(v: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let i = 0u64
+    while i < 4u64 {
+        out[i] = ((v >> (i * 8u64).to_u32()) & 0xffu32).to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn tbw_u64_bytes(v: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let i = 0u64
+    while i < 8u64 {
+        out[i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn tbw_put_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    assert at + 8u64 <= buf.len()
+    let bytes = tbw_u64_bytes(v)
+    let i = 0u64
+    while i < 8u64 {
+        buf[at + i] = bytes[i]
+        i += 1u64
+    }
+}
+
+priv fn tbw_splice(buf: Vec<u8>, start: u64, end: u64, insert: [u8]) -> Vec<u8> {
+    assert start <= end
+    assert end <= buf.len()
+    let out = Vec.with_capacity<u8>(buf.len() - (end - start) + insert.len())
+    if start > 0u64 {
+        out.push_bytes(buf.view_of()[0u64..start])
+    }
+    out.push_bytes(insert)
+    if end < buf.len() {
+        out.push_bytes(buf.view_of()[end..buf.len()])
+    }
+    return out
+}
+
+priv fn tbw_copy_vec(buf: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(buf.len())
+    out.push_bytes(buf.view_of())
+    return out
+}
+
+priv fn tbw_find_block(blocks: [Block], old: u64) -> Option<Block> {
+    for i in 0u64..blocks.len() {
+        if blocks[i].old == old {
+            return .Some(blocks[i])
+        }
+    }
+    return .None
+}
+
+priv fn tbw_find_block_code(blocks: [Block], b0: u8, b1: u8, b2: u8, b3: u8) -> Option<Block> {
+    for i in 0u64..blocks.len() {
+        if bl_code_eq(blocks[i].code, b0, b1, b2, b3) {
+            return .Some(blocks[i])
+        }
+    }
+    return .None
+}
+
+priv fn tbw_mat4_finite(m: [[f32; 4]; 4]) -> bool {
+    let r = 0u64
+    while r < 4u64 {
+        let c = 0u64
+        while c < 4u64 {
+            if !std.f32.is_finite(m[r][c]) {
+                return false
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    return true
+}
+
+priv fn tbw_vec3_finite(v: [f32; 3]) -> bool {
+    return std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+priv fn tbw_vec4_finite(v: [f32; 4]) -> bool {
+    return std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) && std.f32.is_finite(v[3])
+}
+
+priv fn tbw_vec2_finite(v: [f32; 2]) -> bool {
+    return std.f32.is_finite(v[0]) && std.f32.is_finite(v[1])
+}
+
+// ---------------------------------------------------------------------------
+// writer.blood round-trip and shared mesh user counts
+// ---------------------------------------------------------------------------
+
+test "tbw writer roundtrip header raw and zstd" {
+    let scene = WriterScene.default()
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    assert raw.len() >= 17u64
+    assert tbw_bytes_eq_str(raw.view_of(), 0u64, "BLENDER17-01v0503")
+    assert raw[0u64] == 66u8
+    assert raw[16u64] == 51u8
+    let .Ok(header) = Header.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert header.version == 503u16
+    assert header.large
+    assert header.pointer_size == 8u64
+    assert header.endian == Endian.Little
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    assert view.header.version == 503u16
+    assert view.header.large
+    assert view.header.pointer_size == 8u64
+    assert view.header.endian == Endian.Little
+    let .Ok(raw_again) = Blend.to_raw_bytes(view) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(raw_again.view_of(), raw.view_of())
+    let .Ok(raw_mode) = Blend.to_bytes(view, Compression.Raw) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(raw_mode.view_of(), raw.view_of())
+    let .Ok(zstd) = Blend.to_bytes(view, Compression.Zstd) else {
+        assert false
+        return
+    }
+    assert comp_is_compressed(zstd.view_of())
+    assert !std.bytes.eq(zstd.view_of(), raw.view_of())
+    let .Ok(zowned) = BlendOwned.parse(zstd.view_of()) else {
+        assert false
+        return
+    }
+    let zview = BlendOwned.as_view(zowned)
+    let .Ok(zraw) = Blend.to_raw_bytes(zview) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(zraw.view_of(), raw.view_of())
+    let .Ok(zdirect) = WriterScene.encode(scene, Compression.Zstd) else {
+        assert false
+        return
+    }
+    let .Ok(zdowned) = BlendOwned.parse(zdirect.view_of()) else {
+        assert false
+        return
+    }
+    let zdview = BlendOwned.as_view(zdowned)
+    let .Ok(zdraw) = Blend.to_raw_bytes(zdview) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(zdraw.view_of(), raw.view_of())
+    let .Ok(zagain) = WriterScene.encode(scene, Compression.Zstd) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(zagain.view_of(), zdirect.view_of())
+}
+
+test "tbw writer shared mesh objects emit one mesh with user count" {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let corner_verts = Vec.with_capacity<i32>(3u64)
+    corner_verts.push(0i32)
+    corner_verts.push(1i32)
+    corner_verts.push(2i32)
+    let face_offsets = Vec.with_capacity<i32>(2u64)
+    face_offsets.push(0i32)
+    face_offsets.push(3i32)
+    let geometry = WriterGeometry {
+        positions: positions
+        corner_verts: corner_verts
+        face_offsets: face_offsets
+        ..WriterGeometry.default()
+    }
+    let names: [str; 3] = ["Proto", "Inst_0", "Inst_1"]
+    let xs: [f32; 3] = [0.0f32, 2.0f32, 4.0f32]
+    let meshes = Vec.with_capacity<WriterMeshObject>(3u64)
+    for i in 0u64..3u64 {
+        meshes.push(WriterMeshObject {
+            name: names[i].clone()
+            transform: WriterTransform {
+                location: [xs[i], 0.0f32, 0.0f32]
+                ..WriterTransform.default()
+            }
+            geometry: geometry.clone()
+            ..WriterMeshObject.default()
+        })
+    }
+    let scene = WriterScene {
+        meshes: meshes
+        ..WriterScene.default()
+    }
+    let data_names = Vec.with_capacity<Option<str>>(3u64)
+    data_names.push(.Some("Proto"))
+    data_names.push(.Some("Proto"))
+    data_names.push(.Some("Proto"))
+    let .Ok(raw) = WriterScene.encode_shared(scene, Compression.Raw, data_names.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    let mesh_vals = Blend.ids(view, "ME")
+    assert mesh_vals.len() == 1u64
+    assert Value.int(mesh_vals[0], "id.us") == 3i64
+    let mesh_old = mesh_vals[0].old
+    let objects = Blend.objects(view)
+    let mesh_objects = Vec.new<Object>()
+    for i in 0u64..objects.len() {
+        if objects[i].kind == "MESH" {
+            mesh_objects.push(objects[i].clone())
+        }
+    }
+    assert mesh_objects.len() == 3u64
+    assert mesh_objects[0].data == mesh_old
+    assert mesh_objects[1].data == mesh_old
+    assert mesh_objects[2].data == mesh_old
+    assert mesh_objects[0].loc[0] == 0.0f32
+    assert mesh_objects[1].loc[0] == 2.0f32
+    assert mesh_objects[2].loc[0] == 4.0f32
+    assert mesh_objects[1].loc[1] == 0.0f32
+    assert mesh_objects[2].loc[2] == 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// blocks.rs
+// ---------------------------------------------------------------------------
+
+test "tbw scoped data addresses" {
+    let names: [str; 2] = ["Small", "Large"]
+    let meshes = Vec.with_capacity<WriterMeshObject>(2u64)
+    for ni in 0u64..2u64 {
+        let positions = Vec.with_capacity<[f32; 3]>(ni + 1u64)
+        for _ in 0u64..ni + 1u64 {
+            positions.push([1.0f32, 2.0f32, 3.0f32])
+        }
+        meshes.push(WriterMeshObject {
+            name: names[ni].clone()
+            geometry: WriterGeometry {
+                positions: positions
+                ..WriterGeometry.default()
+            }
+            ..WriterMeshObject.default()
+        })
+    }
+    let scene = WriterScene {
+        meshes: meshes
+        ..WriterScene.default()
+    }
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let field_name = "attribute_storage.dna_attributes"
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    let ids = Blend.ids(view, "ME")
+    assert ids.len() == 2u64
+    let first_old = Value.ptr(ids[0], field_name)
+    let second_old = ids[1].old
+    let .Some(second_field) = Value.field(ids[1], field_name) else {
+        assert false
+        return
+    }
+    let .Some(second_block) = Blend.block_raw(view, second_old) else {
+        assert false
+        return
+    }
+    let second_ptr = Value.ptr(ids[1], field_name)
+    let .Some(second_array_block) = Blend.block_raw(view, second_ptr) else {
+        assert false
+        return
+    }
+    let from = second_block.start + second_field.offset
+    let to = second_array_block.start - view.header.block_size() + 8u64
+    let patched = tbw_copy_vec(raw)
+    tbw_put_u64_le(mut patched, from, first_old)
+    tbw_put_u64_le(mut patched, to, first_old)
+    let .Ok(owned2) = BlendOwned.parse(patched.view_of()) else {
+        assert false
+        return
+    }
+    let view2 = BlendOwned.as_view(owned2)
+    assert Blend.block_raw(view2, first_old) is .None
+    let ids2 = Blend.ids(view2, "ME")
+    assert ids2.len() == 2u64
+    let sizes = Vec.with_capacity<i64>(2u64)
+    for mi in 0u64..ids2.len() {
+        let attrs = Value.array(ids2[mi], field_name)
+        assert attrs.len() > 0u64
+        let .Some(arr) = Value.follow(attrs[0], "data") else {
+            assert false
+            return
+        }
+        sizes.push(Value.int(arr, "size"))
+    }
+    assert sizes[0] == 1i64
+    assert sizes[1] == 2i64
+    let extracted = Blend.meshes(view2)
+    assert extracted.len() == 2u64
+    let .Ok(mesh0) = extracted[0] else {
+        assert false
+        return
+    }
+    let .Ok(mesh1) = extracted[1] else {
+        assert false
+        return
+    }
+    assert mesh0.positions.len() == 1u64
+    assert mesh1.positions.len() == 2u64
+}
+
+test "tbw streaming and seek table" {
+    let scene = WriterScene.default()
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let gzip = std.compress.gzip.compress(raw.view_of())
+    let frames = Vec.with_capacity<u8>(raw.len() + 64u64)
+    let pos = 0u64
+    while pos < raw.len() {
+        let remaining = raw.len() - pos
+        let chunk_len = if remaining > 60000u64 { 60000u64 } else { remaining }
+        let chunk = raw.view_of()[pos..pos + chunk_len]
+        let compressed = std.compress.zstd.compress(chunk)
+        frames.push_bytes(compressed.view_of())
+        pos += chunk_len
+    }
+    frames.push_bytes([0x5eu8, 0x2au8, 0x4du8, 0x18u8, 3u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8])
+
+    let inputs = Vec.with_capacity<Vec<u8>>(3u64)
+    inputs.push(tbw_copy_vec(raw))
+    inputs.push(gzip)
+    inputs.push(tbw_copy_vec(frames))
+    for ii in 0u64..inputs.len() {
+        let input = inputs[ii]
+        let .Ok(owned) = BlendOwned.parse_with_limit(input.view_of(), raw.len()) else {
+            assert false
+            return
+        }
+        let view = BlendOwned.as_view(owned)
+        let .Ok(again) = Blend.to_raw_bytes(view) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(again.view_of(), raw.view_of())
+        if ii > 0u64 {
+            assert BlendOwned.parse_with_limit(input.view_of(), raw.len() - 1u64) is .Err(_)
+        }
+        let .Ok(owned_plain) = BlendOwned.parse(input.view_of()) else {
+            assert false
+            return
+        }
+        let view_plain = BlendOwned.as_view(owned_plain)
+        let .Ok(again2) = Blend.to_raw_bytes(view_plain) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(again2.view_of(), raw.view_of())
+    }
+    let truncated = Vec.with_capacity<u8>(frames.len() - 1u64)
+    truncated.push_bytes(frames.view_of()[0u64..frames.len() - 1u64])
+    assert BlendOwned.parse(truncated.view_of()) is .Err(_)
+}
+
+test "tbw attribute single buffers and meshes agree" {
+    let materials = Vec.with_capacity<WriterShader>(2u64)
+    materials.push(WriterShader {
+        name: "M0"
+        ..WriterShader.default()
+    })
+    materials.push(WriterShader {
+        name: "M1"
+        ..WriterShader.default()
+    })
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let face_offsets = Vec.with_capacity<i32>(3u64)
+    face_offsets.push(0i32)
+    face_offsets.push(3i32)
+    face_offsets.push(6i32)
+    let corner_verts = Vec.with_capacity<i32>(6u64)
+    corner_verts.push(0i32)
+    corner_verts.push(1i32)
+    corner_verts.push(2i32)
+    corner_verts.push(0i32)
+    corner_verts.push(2i32)
+    corner_verts.push(3i32)
+    let uvs = Vec.filled<[f32; 2]>(6u64, [0.25f32, 0.75f32])
+    let mat_indices = Vec.filled<i32>(2u64, 1i32)
+    let geometry = WriterGeometry {
+        positions: positions
+        face_offsets: face_offsets
+        corner_verts: corner_verts
+        uvs: uvs
+        material_indices: mat_indices
+        ..WriterGeometry.default()
+    }
+    let meshes_in = Vec.with_capacity<WriterMeshObject>(1u64)
+    meshes_in.push(WriterMeshObject {
+        name: "Quad"
+        geometry: geometry
+        ..WriterMeshObject.default()
+    })
+    let scene = WriterScene {
+        materials: materials
+        meshes: meshes_in
+        ..WriterScene.default()
+    }
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let patched = tbw_copy_vec(raw)
+    let target_names: [str; 2] = ["UVMap", "material_index"]
+    let elem_lens: [u64; 2] = [8u64, 4u64]
+    for ti in 0u64..2u64 {
+        let target_name = target_names[ti]
+        let elem_len = elem_lens[ti]
+        let .Ok(owned) = BlendOwned.parse(patched.view_of()) else {
+            assert false
+            return
+        }
+        let view = BlendOwned.as_view(owned)
+        let me_ids = Blend.ids(view, "ME")
+        assert me_ids.len() == 1u64
+        let me = me_ids[0]
+        let attrs_old = Value.ptr(me, "attribute_storage.dna_attributes")
+        let .Some(attrs_block) = Blend.block_raw(view, attrs_old) else {
+            assert false
+            return
+        }
+        let attrs = Value.array(me, "attribute_storage.dna_attributes")
+        let attr_opt = Vec.new<Value>()
+        for ai in 0u64..attrs.len() {
+            if Value.string(attrs[ai], "name") == target_name {
+                attr_opt.push(attrs[ai])
+            }
+        }
+        assert attr_opt.len() == 1u64
+        let attr = attr_opt[0]
+        let .Some(storage_field) = Value.field(attr, "storage_type") else {
+            assert false
+            return
+        }
+        let storage_off = attrs_block.start + storage_field.offset
+        let .Some(array_val) = Value.follow(attr, "data") else {
+            assert false
+            return
+        }
+        let array_old = array_val.old
+        let data_ptr = Value.ptr(array_val, "data")
+        let .Some(data_block) = Blend.block_raw(view, data_ptr) else {
+            assert false
+            return
+        }
+        let data_start = data_block.start
+        let data_old = data_block.old
+        let header = view.header
+        patched[storage_off] = 1u8
+        let new_data_hdr = Block {
+            code: [68u8, 65u8, 84u8, 65u8]
+            old: data_old
+            sdna: 0u64
+            count: 1u64
+            len: elem_len
+            start: 0u64
+        }
+        let .Ok(new_data_bhead) = Block.encode(new_data_hdr, header) else {
+            assert false
+            return
+        }
+        new_data_bhead.push_bytes(patched.view_of()[data_start..data_start + elem_len])
+        let blocks_now = Blend.blocks_vec(view)
+        let .Some(data_b) = tbw_find_block(blocks_now.view_of(), data_old) else {
+            assert false
+            return
+        }
+        let data_hdr = data_b.start - header.block_size()
+        let next1 = tbw_splice(patched, data_hdr, data_b.start + data_b.len, new_data_bhead.view_of())
+        patched = next1
+
+        let .Ok(owned_b) = BlendOwned.parse(patched.view_of()) else {
+            assert false
+            return
+        }
+        let view_b = BlendOwned.as_view(owned_b)
+        let blocks_b = Blend.blocks_vec(view_b)
+        let .Some(arr_b) = tbw_find_block(blocks_b.view_of(), array_old) else {
+            assert false
+            return
+        }
+        let .Some(single_sdna) = Dna.find(view_b.dna, "AttributeSingle") else {
+            assert false
+            return
+        }
+        let .Some(single_struct) = Dna.structure(view_b.dna, single_sdna) else {
+            assert false
+            return
+        }
+        let single_struct_size = single_struct.size
+        let arr_hdr = arr_b.start - view_b.header.block_size()
+        let single_bytes = Vec.filled<u8>(single_struct_size, 0u8)
+        let old_bytes = tbw_u64_bytes(data_old)
+        for bi in 0u64..8u64 {
+            single_bytes[bi] = old_bytes[bi]
+        }
+        let new_single_hdr = Block {
+            code: [68u8, 65u8, 84u8, 65u8]
+            old: array_old
+            sdna: single_sdna
+            count: 1u64
+            len: single_struct_size
+            start: 0u64
+        }
+        let .Ok(new_single_block) = Block.encode(new_single_hdr, view_b.header) else {
+            assert false
+            return
+        }
+        new_single_block.push_bytes(single_bytes.view_of())
+        let next2 = tbw_splice(patched, arr_hdr, arr_b.start + arr_b.len, new_single_block.view_of())
+        patched = next2
+    }
+    let .Ok(owned_final) = BlendOwned.parse(patched.view_of()) else {
+        assert false
+        return
+    }
+    let view_final = BlendOwned.as_view(owned_final)
+    let extracted = Blend.meshes(view_final)
+    assert extracted.len() == 1u64
+    let .Ok(mesh) = extracted[0] else {
+        assert false
+        return
+    }
+    assert mesh.material_indices.len() == 2u64
+    assert mesh.material_indices[0] == 1i32
+    assert mesh.material_indices[1] == 1i32
+    assert mesh.uvs.len() == 6u64
+    for i in 0u64..6u64 {
+        assert mesh.uvs[i][0] == 0.25f32
+        assert mesh.uvs[i][1] == 0.75f32
+    }
+    let buffers = Blend.mesh_buffers(view_final)
+    assert buffers.len() == 1u64
+    let .Ok(buf) = buffers[0] else {
+        assert false
+        return
+    }
+    let .Some(mats) = buf.material_indices else {
+        assert false
+        return
+    }
+    assert mats.items.len() == 4u64
+    assert mats.count == 1u64
+    assert mats.width == 4u64
+    assert mats.len == 2u64
+    let .Some(item0) = Buffer.get(mats, 0u64) else {
+        assert false
+        return
+    }
+    let .Some(item1) = Buffer.get(mats, 1u64) else {
+        assert false
+        return
+    }
+    assert std.bytes.load_i32_le(item0, 0u64) == 1i32
+    assert std.bytes.load_i32_le(item1, 0u64) == 1i32
+    assert Buffer.get(mats, 2u64) is .None
+    let .Some(uv_buf) = buf.uvs else {
+        assert false
+        return
+    }
+    assert uv_buf.items.len() == 8u64
+    assert uv_buf.count == 1u64
+    assert uv_buf.width == 8u64
+    assert uv_buf.len == 6u64
+    let .Some(item5) = Buffer.get(uv_buf, 5u64) else {
+        assert false
+        return
+    }
+    assert bl_load_f32_le(item5, 0u64) == 0.25f32
+    assert bl_load_f32_le(item5, 4u64) == 0.75f32
+}
+
+test "tbw wrong domain attributes and empty meshes" {
+    let materials = Vec.with_capacity<WriterShader>(1u64)
+    materials.push(WriterShader.default())
+    let qpos = Vec.with_capacity<[f32; 3]>(4u64)
+    qpos.push([0.0f32, 0.0f32, 0.0f32])
+    qpos.push([1.0f32, 0.0f32, 0.0f32])
+    qpos.push([1.0f32, 1.0f32, 0.0f32])
+    qpos.push([0.0f32, 1.0f32, 0.0f32])
+    let qoff = Vec.with_capacity<i32>(3u64)
+    qoff.push(0i32)
+    qoff.push(3i32)
+    qoff.push(6i32)
+    let qcorners = Vec.with_capacity<i32>(6u64)
+    qcorners.push(0i32)
+    qcorners.push(1i32)
+    qcorners.push(2i32)
+    qcorners.push(0i32)
+    qcorners.push(2i32)
+    qcorners.push(3i32)
+    let qmat = Vec.filled<i32>(2u64, 0i32)
+    let qgeo = WriterGeometry {
+        positions: qpos
+        face_offsets: qoff
+        corner_verts: qcorners
+        material_indices: qmat
+        ..WriterGeometry.default()
+    }
+    let meshes_in = Vec.with_capacity<WriterMeshObject>(2u64)
+    meshes_in.push(WriterMeshObject {
+        name: "Quad"
+        geometry: qgeo
+        ..WriterMeshObject.default()
+    })
+    meshes_in.push(WriterMeshObject {
+        name: "Empty"
+        geometry: WriterGeometry.default()
+        ..WriterMeshObject.default()
+    })
+    let scene = WriterScene {
+        materials: materials
+        meshes: meshes_in
+        ..WriterScene.default()
+    }
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    let maybe_quad = Blend.ids(view, "ME")
+    assert maybe_quad.len() == 2u64
+    let quad = maybe_quad[0]
+    let quad_attrs_old = Value.ptr(quad, "attribute_storage.dna_attributes")
+    let .Some(quad_attrs_b) = Blend.block_raw(view, quad_attrs_old) else {
+        assert false
+        return
+    }
+    let quad_attrs = Value.array(quad, "attribute_storage.dna_attributes")
+    let domain_off = 0u64
+    let found_domain = false
+    for ai in 0u64..quad_attrs.len() {
+        if Value.string(quad_attrs[ai], "name") == "material_index" {
+            let .Some(dom) = Value.field(quad_attrs[ai], "domain") else {
+                assert false
+                return
+            }
+            domain_off = quad_attrs_b.start + dom.offset
+            found_domain = true
+        }
+    }
+    assert found_domain
+    let empty = maybe_quad[1]
+    let empty_old = empty.old
+    let empty_attrs = Value.array(empty, "attribute_storage.dna_attributes")
+    let single_off = 0u64
+    let found_single = false
+    for ai in 0u64..empty_attrs.len() {
+        if Value.string(empty_attrs[ai], "name") == "position" {
+            let .Some(arr_v) = Value.follow(empty_attrs[ai], "data") else {
+                assert false
+                return
+            }
+            let arr_old = arr_v.old
+            let .Some(arr_b) = Blend.block_raw(view, arr_old) else {
+                assert false
+                return
+            }
+            let .Some(is_single_f) = Value.field(arr_v, "is_single") else {
+                assert false
+                return
+            }
+            single_off = arr_b.start + is_single_f.offset
+            found_single = true
+        }
+    }
+    assert found_single
+    let patched = tbw_copy_vec(raw)
+    patched[domain_off] = 0u8
+    patched[single_off] = 1u8
+    let .Ok(owned2) = BlendOwned.parse(patched.view_of()) else {
+        assert false
+        return
+    }
+    let view2 = BlendOwned.as_view(owned2)
+    let extracted = Blend.meshes(view2)
+    assert extracted.len() == 2u64
+    let .Ok(mesh0) = extracted[0] else {
+        assert false
+        return
+    }
+    let .Ok(mesh1) = extracted[1] else {
+        assert false
+        return
+    }
+    assert mesh0.material_indices.len() == 2u64
+    assert mesh0.material_indices[0] == 0i32
+    assert mesh0.material_indices[1] == 0i32
+    assert mesh1.positions.is_empty()
+    let buffers = Blend.mesh_buffers(view2)
+    assert buffers.len() == 2u64
+    let .Ok(buf0) = buffers[0] else {
+        assert false
+        return
+    }
+    let .Ok(buf1) = buffers[1] else {
+        assert false
+        return
+    }
+    assert buf0.material_indices is .None
+    assert buf1.positions.len == 0u64
+    let .Ok(owned3) = BlendOwned.parse(patched.view_of()) else {
+        assert false
+        return
+    }
+    let none_pos: [[f32; 3]] = []
+    assert BlendOwned.set_positions(mut owned3, empty_old, none_pos) is .Ok(_)
+    let one_pos = Vec.with_capacity<[f32; 3]>(1u64)
+    one_pos.push([0.0f32, 0.0f32, 0.0f32])
+    assert BlendOwned.set_positions(mut owned3, empty_old, one_pos.view_of()) is .Err(_)
+}
+
+test "tbw zstd stream window and checksum" {
+    let scene = WriterScene.default()
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let framed = Vec.with_capacity<u8>(raw.len() + 32u64)
+    framed.push_byte(0x28u8)
+    framed.push_byte(0xb5u8)
+    framed.push_byte(0x2fu8)
+    framed.push_byte(0xfdu8)
+    framed.push_byte(0u8)
+    framed.push_byte(0x58u8)
+    let pos = 0u64
+    while pos < raw.len() {
+        let remaining = raw.len() - pos
+        let chunk_len = if remaining > 65536u64 { 65536u64 } else { remaining }
+        let last = pos + chunk_len == raw.len()
+        let header: u32 = (chunk_len.to_u32() << 3u32) | if last { 1u32 } else { 0u32 }
+        framed.push_byte((header & 0xffu32).to_u8())
+        framed.push_byte(((header >> 8u32) & 0xffu32).to_u8())
+        framed.push_byte(((header >> 16u32) & 0xffu32).to_u8())
+        framed.push_bytes(raw.view_of()[pos..pos + chunk_len])
+        pos += chunk_len
+    }
+    let .Ok(owned) = BlendOwned.parse_with_limit(framed.view_of(), raw.len()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    let .Ok(again) = Blend.to_raw_bytes(view) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(again.view_of(), raw.view_of())
+    assert BlendOwned.parse_with_limit(framed.view_of(), raw.len() - 1u64) is .Err(_)
+    let .Ok(zsrc) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let zsrc_view = BlendOwned.as_view(zsrc)
+    let .Ok(z) = Blend.to_bytes(zsrc_view, Compression.Zstd) else {
+        assert false
+        return
+    }
+    assert (z[4u64] & 4u8) != 0u8
+    z[z.len() - 1u64] = z[z.len() - 1u64] ^ 1u8
+    assert BlendOwned.parse(z.view_of()) is .Err(_)
+}
+
+test "tbw scoped packed payloads and global ids" {
+    let scene = WriterScene.default()
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    let header = view.header
+    let dna = view.dna
+    let blocks = Blend.blocks_vec(view)
+    let .Some(dna_block) = tbw_find_block_code(blocks.view_of(), 68u8, 78u8, 65u8, 49u8) else {
+        assert false
+        return
+    }
+    let end = dna_block.start - header.block_size()
+    let glob_ids = Blend.ids(view, "GLOB")
+    assert glob_ids.len() == 1u64
+    let global = glob_ids[0].old
+    let ob_ids = Blend.ids(view, "OB")
+    assert ob_ids.len() > 0u64
+    let object = ob_ids[0].old
+    let group = Vec.new<u8>()
+    let rend_block = Block {
+        code: [82u8, 69u8, 78u8, 68u8]
+        old: global
+        sdna: 0u64
+        count: 1u64
+        len: 4u64
+        start: 0u64
+    }
+    let .Ok(rend_hdr) = Block.encode(rend_block, header) else {
+        assert false
+        return
+    }
+    group.push_bytes(rend_hdr.view_of())
+    group.push_bytes([0u8, 0u8, 0u8, 0u8])
+    let .Some(image_sdna) = Dna.find(dna, "Image") else {
+        assert false
+        return
+    }
+    let .Some(image_st) = Dna.structure(dna, image_sdna) else {
+        assert false
+        return
+    }
+    let .Some(packed_sdna) = Dna.find(dna, "PackedFile") else {
+        assert false
+        return
+    }
+    let .Some(packed_st) = Dna.structure(dna, packed_sdna) else {
+        assert false
+        return
+    }
+    for i in 0u64..3u64 {
+        let image_bytes = Vec.filled<u8>(image_st.size, 0u8)
+        let .Some(pf_field) = Dna.field(dna, image_sdna, "packedfile") else {
+            assert false
+            return
+        }
+        let bytes_off = tbw_u64_bytes(42u64)
+        for bi in 0u64..8u64 {
+            image_bytes[pf_field.offset + bi] = bytes_off[bi]
+        }
+        let im_block = Block {
+            code: [73u8, 77u8, 0u8, 0u8]
+            old: 100u64 + i
+            sdna: image_sdna
+            count: 1u64
+            len: image_st.size
+            start: 0u64
+        }
+        let .Ok(im_hdr) = Block.encode(im_block, header) else {
+            assert false
+            return
+        }
+        group.push_bytes(im_hdr.view_of())
+        group.push_bytes(image_bytes.view_of())
+        let packed_bytes = Vec.filled<u8>(packed_st.size, 0u8)
+        let .Some(pdata_field) = Dna.field(dna, packed_sdna, "data") else {
+            assert false
+            return
+        }
+        let obj_bytes = tbw_u64_bytes(object)
+        for bi in 0u64..8u64 {
+            packed_bytes[pdata_field.offset + bi] = obj_bytes[bi]
+        }
+        let size_val: i32 = if i == 2u64 { -1i32 } else { 1i32 }
+        let size_bytes = tbw_u32_bytes(size_val.to_u32())
+        for bi in 0u64..4u64 {
+            packed_bytes[bi] = size_bytes[bi]
+        }
+        let packed_block = Block {
+            code: [68u8, 65u8, 84u8, 65u8]
+            old: 42u64
+            sdna: packed_sdna
+            count: 1u64
+            len: packed_st.size
+            start: 0u64
+        }
+        let .Ok(packed_hdr) = Block.encode(packed_block, header) else {
+            assert false
+            return
+        }
+        group.push_bytes(packed_hdr.view_of())
+        group.push_bytes(packed_bytes.view_of())
+        let data_block = Block {
+            code: [68u8, 65u8, 84u8, 65u8]
+            old: object
+            sdna: 0u64
+            count: 1u64
+            len: 1u64
+            start: 0u64
+        }
+        let .Ok(data_hdr) = Block.encode(data_block, header) else {
+            assert false
+            return
+        }
+        group.push_bytes(data_hdr.view_of())
+        group.push_byte(i.to_u8())
+    }
+    let spliced = tbw_splice(raw, end, end, group.view_of())
+    let .Ok(owned2) = BlendOwned.parse(spliced.view_of()) else {
+        assert false
+        return
+    }
+    let view2 = BlendOwned.as_view(owned2)
+    let .Some(glob_val) = Blend.get(view2, global) else {
+        assert false
+        return
+    }
+    assert Value.ty_str(glob_val) == "FileGlobal"
+    let .Some(obj_val) = Blend.get(view2, object) else {
+        assert false
+        return
+    }
+    assert Value.ty_str(obj_val) == "Object"
+    assert Blend.block_raw(view2, 42u64) is .None
+    let patch_byte: [u8; 1] = [88u8]
+    assert BlendOwned.patch_bytes_in(mut owned2, 999u64, object, 0u64, patch_byte) is .Err(_)
+    assert BlendOwned.patch_bytes_in(mut owned2, global, object, 0u64, patch_byte) is .Err(_)
+    assert BlendOwned.patch_bytes_in(mut owned2, 100u64, object, 0u64, patch_byte) is .Ok(_)
+    let view2b = BlendOwned.as_view(owned2)
+    let images = Blend.images(view2b)
+    assert images.len() == 3u64
+    let .Some(first_bytes) = Image.packed_bytes(images[0], view2b) else {
+        assert false
+        return
+    }
+    assert first_bytes.len() == 1u64
+    assert first_bytes[0] == 88u8
+    let .Some(second_bytes) = Image.packed_bytes(images[1], view2b) else {
+        assert false
+        return
+    }
+    assert second_bytes.len() == 1u64
+    assert second_bytes[0] == 1u8
+    assert images[2].packed is .None
+}
+
+test "tbw emitted shader defaults and world" {
+    let materials = Vec.with_capacity<WriterShader>(1u64)
+    materials.push(WriterShader.default())
+    let scene = WriterScene {
+        materials: materials
+        world_color: [0.5f32, 0.2f32, 0.7f32]
+        ..WriterScene.default()
+    }
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    let mats = Blend.materials(view)
+    assert mats.len() == 1u64
+    let material = mats[0]
+    let .Some(bsdf) = Material.bsdf(material) else {
+        assert false
+        return
+    }
+    assert bsdf.alpha == 1.0f32
+    assert bsdf.ior == 1.5f32
+    assert bsdf.specular_ior_level == 0.5f32
+    let .Some(tree) = material.node_tree.clone() else {
+        assert false
+        return
+    }
+    assert tree.nodes.len() == 5u64
+    let noise_node_opt = NodeTree.node(tree, "Noise Texture")
+    let .Some(noise_node) = noise_node_opt else {
+        assert false
+        return
+    }
+    let noise_owned = noise_node.to_owned()
+    let .Some(noise) = noise_owned.noise.clone() else {
+        assert false
+        return
+    }
+    assert noise.detail == 2.0f32
+    assert noise.lacunarity == 2.0f32
+    let bump_node_opt = NodeTree.node(tree, "Bump")
+    let .Some(bump_node) = bump_node_opt else {
+        assert false
+        return
+    }
+    let bump_owned = bump_node.to_owned()
+    let .Some(bump) = bump_owned.bump.clone() else {
+        assert false
+        return
+    }
+    assert bump.distance == 0.001f32
+    let world_ids = Blend.ids(view, "WO")
+    assert world_ids.len() == 1u64
+    let .Some(world_nt) = Value.follow(world_ids[0], "nodetree") else {
+        assert false
+        return
+    }
+    let tree2 = NodeTree.from_value(world_nt)
+    let .Some(bg_socket) = NodeTree.input(tree2, "Background", "Color") else {
+        assert false
+        return
+    }
+    let bg_color = Socket.color(bg_socket)
+    assert bg_color[0] == 0.5f32
+    assert bg_color[1] == 0.2f32
+    assert bg_color[2] == 0.7f32
+    assert bg_color[3] == 1.0f32
+    assert tree2.links.len() == 1u64
+}
+
+test "tbw long strings unsigned char and pointer types" {
+    let materials = Vec.with_capacity<WriterShader>(1u64)
+    materials.push(WriterShader.default())
+    let scene = WriterScene {
+        materials: materials
+        ..WriterScene.default()
+    }
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return
+    }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return
+    }
+    let view = BlendOwned.as_view(owned)
+    let ob_ids = Blend.ids(view, "OB")
+    assert ob_ids.len() > 0u64
+    let object = ob_ids[0]
+    assert Value.ptr(object, "data") != 0u64
+    assert Value.int(object, "data") == 0i64
+    assert Value.float(object, "data") == 0.0f32
+    let id = object.old
+    let .Some(flag_field) = Value.field(object, "duplicator_visibility_flag") else {
+        assert false
+        return
+    }
+    let offset = flag_field.offset
+    let flag_patch: [u8; 1] = [0x81u8]
+    assert BlendOwned.patch_bytes_in(mut owned, 0u64, id, offset, flag_patch) is .Ok(_)
+    let view1 = BlendOwned.as_view(owned)
+    let .Some(obj_after) = Blend.get(view1, id) else {
+        assert false
+        return
+    }
+    assert Value.int(obj_after, "duplicator_visibility_flag") == 129i64
+    let ma_ids = Blend.ids(view1, "MA")
+    assert ma_ids.len() == 1u64
+    let .Some(tree) = Value.follow(ma_ids[0], "nodetree") else {
+        assert false
+        return
+    }
+    let .Some(desc_field) = Value.field(tree, "description") else {
+        assert false
+        return
+    }
+    let tree_id = tree.old
+    let desc_off = desc_field.offset
+    let new_old = 12345u64
+    let old_bytes = tbw_u64_bytes(new_old)
+    assert BlendOwned.patch_bytes_in(mut owned, 0u64, tree_id, desc_off, old_bytes) is .Ok(_)
+    let view2 = BlendOwned.as_view(owned)
+    let blocks = Blend.blocks_vec(view2)
+    let .Some(dna_block) = tbw_find_block_code(blocks.view_of(), 68u8, 78u8, 65u8, 49u8) else {
+        assert false
+        return
+    }
+    let at = dna_block.start - view2.header.block_size()
+    let extra_hdr = Block {
+        code: [68u8, 65u8, 84u8, 65u8]
+        old: new_old
+        sdna: 0u64
+        count: 1u64
+        len: 8192u64
+        start: 0u64
+    }
+    let .Ok(extra) = Block.encode(extra_hdr, view2.header) else {
+        assert false
+        return
+    }
+    for _ in 0u64..8191u64 {
+        extra.push_byte(65u8)
+    }
+    extra.push_byte(0u8)
+    let .Ok(bytes) = Blend.to_bytes(view2, Compression.Raw) else {
+        assert false
+        return
+    }
+    let spliced = tbw_splice(bytes, at, at, extra.view_of())
+    let .Ok(owned3) = BlendOwned.parse(spliced.view_of()) else {
+        assert false
+        return
+    }
+    let view3 = BlendOwned.as_view(owned3)
+    let .Some(tree3) = Blend.get(view3, tree_id) else {
+        assert false
+        return
+    }
+    let .Some(desc_data) = Value.data_bytes(tree3, "description") else {
+        assert false
+        return
+    }
+    assert desc_data.len() == 8192u64
+    assert desc_data[8191u64] == 0u8
+    let desc = Value.string(tree3, "description")
+    assert desc.len() == 8191u64
+    assert desc.byte(0u64) == 65u8
+    assert desc.byte(8190u64) == 65u8
+    for i in 0u64..8191u64 {
+        assert desc_data[i] == 65u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parity_shading.rs
+// ---------------------------------------------------------------------------
+
+priv fn tbw_socket_finite(s: Socket) -> bool {
+    match s.default.clone() {
+        .Float(v) => return std.f32.is_finite(v)
+        .Vector(v) => return tbw_vec4_finite(v)
+        .Color(v) => return tbw_vec4_finite(v)
+        _ => return true
+    }
+}
+
+priv struct tbw_LinkSpec {
+    from_node: str
+    from_socket: str
+    to_node: str
+    to_socket: str
+}
+
+priv fn tbw_patch_field(mut raw: Vec<u8>, file: Blend, block_old: u64, key: str, data: [u8]) -> bool {
+    let .Some(b) = Blend.block_raw(file, block_old) else {
+        return false
+    }
+    let .Some(v) = Blend.get(file, block_old) else {
+        return false
+    }
+    let .Some(f) = Value.field(v, key) else {
+        return false
+    }
+    let field_len = f.data.len()
+    if data.len() > field_len {
+        return false
+    }
+    let start = b.start + f.offset
+    let end = start + field_len
+    if end > raw.len() {
+        return false
+    }
+    let i = 0u64
+    while i < field_len {
+        raw[start + i] = 0u8
+        i += 1u64
+    }
+    i = 0u64
+    while i < data.len() {
+        raw[start + i] = data[i]
+        i += 1u64
+    }
+    return true
+}
+
+priv fn tbw_shading_variants(file: Blend, seed: u32, factor: f32) {
+    let .Ok(base_raw) = Blend.to_raw_bytes(file) else {
+        assert false
+        return
+    }
+    let raw = tbw_copy_vec(base_raw)
+    let ca_vals = Blend.ids(file, "CA")
+    let la_vals = Blend.ids(file, "LA")
+    assert ca_vals.len() == 1u64
+    assert la_vals.len() == 1u64
+    let camera_old = ca_vals[0].old
+    let light_old = la_vals[0].old
+    let light_types: [i32; 4] = [0i32, 1i32, 2i32, 4i32]
+    let type_index = ((seed >> 1u32) & 3u32).to_u64()
+    let lt = light_types[type_index]
+    let scale = 1.0f32 + factor
+    let mats = Blend.materials(file)
+    assert mats.len() > 0u64
+    let shader = mats[0]
+    let .Some(tree) = shader.node_tree.clone() else {
+        assert false
+        return
+    }
+    let .Some(image_node_v) = NodeTree.node_by_idname(tree, "ShaderNodeTexNoise") else {
+        assert false
+        return
+    }
+    let image_node = image_node_v.to_owned()
+    let .Some(mix_node_v) = NodeTree.node_by_idname(tree, "ShaderNodeBump") else {
+        assert false
+        return
+    }
+    let mix_node = mix_node_v.to_owned()
+    let image_old = image_node.old
+    let mix_old = mix_node.old
+    assert tbw_patch_field(mut raw, file, camera_old, "type", [1u8])
+    let scale_bytes = tbw_u32_bytes(std.f32.to_bits(scale))
+    assert tbw_patch_field(mut raw, file, camera_old, "ortho_scale", scale_bytes)
+    assert tbw_patch_field(mut raw, file, light_old, "type", [lt.to_u8()])
+    let tex_name = std.bytes.of_str("ShaderNodeTexImage")
+    assert tbw_patch_field(mut raw, file, image_old, "idname", tex_name.view_of())
+    let tex_storage = tbw_u64_bytes(0x8050u64)
+    assert tbw_patch_field(mut raw, file, image_old, "storage", tex_storage)
+    let mix_name = std.bytes.of_str("ShaderNodeMix")
+    assert tbw_patch_field(mut raw, file, mix_old, "idname", mix_name.view_of())
+    let mix_storage = tbw_u64_bytes(0x8060u64)
+    assert tbw_patch_field(mut raw, file, mix_old, "storage", mix_storage)
+    let .Some(strength_sock) = Node.input(mix_node, "Strength") else {
+        assert false
+        return
+    }
+    let strength_old = strength_sock.old
+    let factor_ident = std.bytes.of_str("Factor_Float")
+    assert tbw_patch_field(mut raw, file, strength_old, "identifier", factor_ident.view_of())
+
+    let dna = file.dna
+    let header = file.header
+    let storage = Vec.new<u8>()
+    let spec_ty: [str; 2] = ["NodeTexImage", "NodeShaderMix"]
+    let spec_field: [str; 2] = ["interpolation", "blend_type"]
+    let spec_old: [u64; 2] = [0x8050u64, 0x8060u64]
+    for si in 0u64..2u64 {
+        let .Some(sdna) = Dna.find(dna, spec_ty[si]) else {
+            assert false
+            return
+        }
+        let .Some(st) = Dna.structure(dna, sdna) else {
+            assert false
+            return
+        }
+        let len = st.size
+        let blk = Block {
+            code: [68u8, 65u8, 84u8, 65u8]
+            old: spec_old[si]
+            sdna: sdna
+            count: 1u64
+            len: len
+            start: 0u64
+        }
+        let .Ok(hdr) = Block.encode(blk, header) else {
+            assert false
+            return
+        }
+        storage.push_bytes(hdr.view_of())
+        let start = storage.len()
+        for _ in 0u64..len {
+            storage.push_byte(0u8)
+        }
+        let .Some(fld) = Dna.field(dna, sdna, spec_field[si]) else {
+            assert false
+            return
+        }
+        let val: u32 = if si == 0u64 {
+            (seed >> 3u32) % 4u32
+        } else {
+            (seed >> 5u32) % 8u32
+        }
+        storage[start + fld.offset] = val.to_u8()
+    }
+    let .Some(image_block) = Blend.block_raw(file, image_old) else {
+        assert false
+        return
+    }
+    let insert = image_block.start - header.block_size()
+    let spliced = tbw_splice(raw, insert, insert, storage.view_of())
+    let .Ok(edited_owned) = BlendOwned.parse(spliced.view_of()) else {
+        assert false
+        return
+    }
+    let edited = BlendOwned.as_view(edited_owned)
+    let cameras = Blend.cameras(edited)
+    assert cameras.len() == 1u64
+    let cam = cameras[0]
+    assert Camera.is_ortho(cam)
+    assert cam.ortho_scale == scale
+    let lights = Blend.lights(edited)
+    assert lights.len() == 1u64
+    let lamp = lights[0]
+    assert LightType.raw(lamp.ty) == lt
+    let kinds: [str; 4] = ["POINT", "SUN", "SPOT", "AREA"]
+    assert lamp.kind == kinds[type_index]
+    let edited_mats = Blend.materials(edited)
+    assert edited_mats.len() > 0u64
+    let material = edited_mats[0]
+    let .Some(graph) = material.node_tree.clone() else {
+        assert false
+        return
+    }
+    assert graph.links.len() == tree.links.len()
+    let .Some(tex_node_v) = NodeTree.node_by_idname(graph, "ShaderNodeTexImage") else {
+        assert false
+        return
+    }
+    let tex_node = tex_node_v.to_owned()
+    let .Some(img_tex) = tex_node.image.clone() else {
+        assert false
+        return
+    }
+    assert img_tex.interpolation == (((seed >> 3u32) % 4u32).to_i32())
+    let .Some(mix2_node_v) = NodeTree.node_by_idname(graph, "ShaderNodeMix") else {
+        assert false
+        return
+    }
+    let mix2_node = mix2_node_v.to_owned()
+    let .Some(mix2) = mix2_node.mix.clone() else {
+        assert false
+        return
+    }
+    assert mix2.factor == factor
+    assert mix2.blend_type == (((seed >> 5u32) % 8u32).to_i32())
+}
+
+test "tbw shading parity" {
+    provide { std.sys.Host } {
+        let seed = tbw_seed()
+        let rng = tbw_rng_new(seed)
+        let material_count = 1u64 + (tbw_rng_next(mut rng) % 3u32).to_u64()
+        let names: [str; 3] = ["Glaze", "Backing", "Coat"]
+        let materials = Vec.with_capacity<WriterShader>(material_count)
+        for i in 0u64..material_count {
+            let c0 = tbw_rng_unit(mut rng)
+            let c1 = tbw_rng_unit(mut rng)
+            let c2 = tbw_rng_unit(mut rng)
+            let c3 = tbw_rng_unit(mut rng)
+            let roughness = tbw_rng_unit(mut rng)
+            let metallic = tbw_rng_unit(mut rng)
+            let bump_strength = tbw_rng_range(mut rng, 0.0f32, 2.0f32)
+            let noise_scale = tbw_rng_range(mut rng, 0.1f32, 25.0f32)
+            materials.push(WriterShader {
+                name: names[i].clone()
+                base_color: [c0, c1, c2, c3]
+                roughness: roughness
+                metallic: metallic
+                bump_strength: bump_strength
+                noise_scale: noise_scale
+                ..WriterShader.default()
+            })
+        }
+        let camera = tbw_rng_transform(mut rng)
+        let light = tbw_rng_transform(mut rng)
+        let lens = tbw_rng_range(mut rng, 18.0f32, 85.0f32)
+        let energy = tbw_rng_range(mut rng, 10.0f32, 5000.0f32)
+        let light_color = tbw_rng_rgb(mut rng)
+        let world_color = tbw_rng_rgb(mut rng)
+        let positions = Vec.with_capacity<[f32; 3]>(3u64)
+        positions.push([-1.0f32, -1.0f32, 0.0f32])
+        positions.push([1.0f32, -1.0f32, 0.0f32])
+        positions.push([1.0f32, 1.0f32, 0.0f32])
+        let face_offsets = Vec.with_capacity<i32>(2u64)
+        face_offsets.push(0i32)
+        face_offsets.push(3i32)
+        let corner_verts = Vec.with_capacity<i32>(3u64)
+        corner_verts.push(0i32)
+        corner_verts.push(1i32)
+        corner_verts.push(2i32)
+        let mat_indices = Vec.with_capacity<i32>(1u64)
+        mat_indices.push((seed.to_u64() % material_count).to_i32())
+        let geometry = WriterGeometry {
+            positions: positions
+            face_offsets: face_offsets
+            corner_verts: corner_verts
+            material_indices: mat_indices
+            ..WriterGeometry.default()
+        }
+        let meshes_in = Vec.with_capacity<WriterMeshObject>(1u64)
+        meshes_in.push(WriterMeshObject {
+            name: "Panel"
+            transform: WriterTransform.default()
+            geometry: geometry
+            ..WriterMeshObject.default()
+        })
+        let scene = WriterScene {
+            materials: materials
+            meshes: meshes_in
+            camera: camera
+            lens: lens
+            light: light
+            energy: energy
+            light_color: light_color
+            world_color: world_color
+        }
+        let compression = if (seed & 1u32) == 0u32 {
+            Compression.Raw
+        } else {
+            Compression.Zstd
+        }
+        let .Ok(bytes) = WriterScene.encode(scene, compression) else {
+            assert false
+            return
+        }
+        let .Ok(owned) = BlendOwned.parse(bytes.view_of()) else {
+            assert false
+            return
+        }
+        let view = BlendOwned.as_view(owned)
+        tbw_shading_variants(view, seed, scene.materials[0].bump_strength)
+
+        let extracted = Blend.materials(view)
+        assert extracted.len() == scene.materials.len()
+        for mi in 0u64..extracted.len() {
+            let material = extracted[mi].clone()
+            let shader = scene.materials[mi].clone()
+            assert material.name == shader.name
+            assert material.r == shader.base_color[0]
+            assert material.g == shader.base_color[1]
+            assert material.b == shader.base_color[2]
+            assert material.a == shader.base_color[3]
+            assert material.base_color == shader.base_color
+            assert material.roughness == shader.roughness
+            assert material.metallic == shader.metallic
+            assert material.use_nodes
+            assert tbw_vec4_finite(material.base_color)
+            let .Some(tree) = material.node_tree.clone() else {
+                assert false
+                return
+            }
+            let expected_names: [str; 5] = [
+                "Material Output",
+                "Principled BSDF",
+                "Noise Texture",
+                "Color Ramp",
+                "Bump",
+            ]
+            let expected_idnames: [str; 5] = [
+                "ShaderNodeOutputMaterial",
+                "ShaderNodeBsdfPrincipled",
+                "ShaderNodeTexNoise",
+                "ShaderNodeValToRGB",
+                "ShaderNodeBump",
+            ]
+            assert tree.nodes.len() == 5u64
+            for ni in 0u64..5u64 {
+                assert tree.nodes[ni].name == expected_names[ni]
+                assert tree.nodes[ni].idname == expected_idnames[ni]
+            }
+            for ni in 0u64..tree.nodes.len() {
+                let node = tree.nodes[ni].clone()
+                assert tbw_vec2_finite(node.location)
+                assert std.f32.is_finite(node.width)
+                assert std.f32.is_finite(node.height)
+                for si in 0u64..node.inputs.len() {
+                    assert tbw_socket_finite(node.inputs[si].clone())
+                }
+                for so in 0u64..node.outputs.len() {
+                    assert tbw_socket_finite(node.outputs[so].clone())
+                }
+            }
+            let .Some(bsdf) = Material.bsdf(material) else {
+                assert false
+                return
+            }
+            assert bsdf.base_color == shader.base_color
+            assert bsdf.roughness == shader.roughness
+            assert bsdf.metallic == shader.metallic
+            assert bsdf.ior == 1.5f32
+            assert bsdf.alpha == 1.0f32
+            assert bsdf.weight == 0.0f32
+            assert bsdf.specular_ior_level == 0.5f32
+            assert bsdf.subsurface_scale == 0.005f32
+            assert bsdf.subsurface_ior == 1.4f32
+            assert bsdf.transmission_dispersion_abbe_number == 20.0f32
+            assert bsdf.coat_roughness == 0.03f32
+            assert bsdf.coat_ior == 1.5f32
+            assert bsdf.sheen_roughness == 0.5f32
+            assert bsdf.thin_film_ior == 1.33f32
+            let .Some(base_in) = PrincipledBsdf.input(bsdf, "Base Color") else {
+                assert false
+                return
+            }
+            assert !Socket.is_linked(base_in)
+            let .Some(normal_in) = PrincipledBsdf.input(bsdf, "Normal") else {
+                assert false
+                return
+            }
+            assert Socket.is_linked(normal_in)
+
+            let .Some(noise_node_v) = NodeTree.node_by_idname(tree, "ShaderNodeTexNoise") else {
+                assert false
+                return
+            }
+            let noise_node = noise_node_v.to_owned()
+            let .Some(noise) = noise_node.noise.clone() else {
+                assert false
+                return
+            }
+            assert noise.name == "Noise Texture"
+            assert noise.scale == shader.noise_scale
+            assert noise.detail == 2.0f32
+            assert noise.roughness == 0.5f32
+            assert noise.lacunarity == 2.0f32
+            assert noise.gain == 1.0f32
+            assert tbw_vec3_finite(noise.vector)
+
+            let .Some(ramp_node_v) = NodeTree.node_by_idname(tree, "ShaderNodeValToRGB") else {
+                assert false
+                return
+            }
+            let ramp_node = ramp_node_v.to_owned()
+            let .Some(ramp) = ramp_node.color_ramp.clone() else {
+                assert false
+                return
+            }
+            assert ramp.name == "Color Ramp"
+            assert ColorRamp.interpolation_name(ramp.clone()) == "Linear"
+            assert ColorRamp.color_mode_name(ramp.clone()) == "RGB"
+            for si in 0u64..ramp.stops.len() {
+                let stop = ramp.stops[si]
+                assert std.f32.is_finite(stop.pos)
+                assert tbw_vec4_finite(stop.color)
+            }
+            let .Some(ramp_color_sock) = Node.output(ramp_node, "Color") else {
+                assert false
+                return
+            }
+            let rc = Socket.color(ramp_color_sock)
+            assert rc[0] == 0.8f32
+            assert rc[1] == 0.8f32
+            assert rc[2] == 0.8f32
+            assert rc[3] == 1.0f32
+            let .Some(fac_sock) = Node.input(ramp_node, "Fac") else {
+                assert false
+                return
+            }
+            assert Socket.float(fac_sock) == 0.5f32
+            assert Socket.is_linked(fac_sock)
+
+            let .Some(bump_node_v) = NodeTree.node_by_idname(tree, "ShaderNodeBump") else {
+                assert false
+                return
+            }
+            let bump_node = bump_node_v.to_owned()
+            let .Some(bump) = bump_node.bump.clone() else {
+                assert false
+                return
+            }
+            assert bump.name == "Bump"
+            assert bump.strength == shader.bump_strength
+            assert bump.distance == 0.001f32
+            assert bump.filter_width == 0.1f32
+            assert !bump.invert
+            assert tbw_vec3_finite(bump.normal)
+            let .Some(height_in) = Node.input(bump_node, "Height") else {
+                assert false
+                return
+            }
+            assert Socket.is_linked(height_in)
+
+            let expected_links = Vec.with_capacity<tbw_LinkSpec>(4u64)
+            expected_links.push(tbw_LinkSpec {
+                from_node: "Principled BSDF"
+                from_socket: "BSDF"
+                to_node: "Material Output"
+                to_socket: "Surface"
+            })
+            expected_links.push(tbw_LinkSpec {
+                from_node: "Noise Texture"
+                from_socket: "Factor"
+                to_node: "Color Ramp"
+                to_socket: "Factor"
+            })
+            expected_links.push(tbw_LinkSpec {
+                from_node: "Color Ramp"
+                from_socket: "Color"
+                to_node: "Bump"
+                to_socket: "Height"
+            })
+            expected_links.push(tbw_LinkSpec {
+                from_node: "Bump"
+                from_socket: "Normal"
+                to_node: "Principled BSDF"
+                to_socket: "Normal"
+            })
+            assert tree.links.len() == expected_links.len()
+            for li in 0u64..expected_links.len() {
+                let link = tree.links[li].clone()
+                let spec = expected_links[li].clone()
+                assert link.from_node_name == spec.from_node
+                assert link.from_socket_name == spec.from_socket
+                assert link.to_node_name == spec.to_node
+                assert link.to_socket_name == spec.to_socket
+                assert !link.muted
+                let .Some(src_node_v) = NodeTree.node(tree, spec.from_node) else {
+                    assert false
+                    return
+                }
+                let src_node = src_node_v.to_owned()
+                let .Some(src_sock) = Node.output(src_node, spec.from_socket) else {
+                    assert false
+                    return
+                }
+                let .Some(tgt_node_v) = NodeTree.node(tree, spec.to_node) else {
+                    assert false
+                    return
+                }
+                let tgt_node = tgt_node_v.to_owned()
+                let .Some(tgt_sock) = Node.input(tgt_node, spec.to_socket) else {
+                    assert false
+                    return
+                }
+                assert link.from_socket == src_sock.old
+                assert link.to_socket == tgt_sock.old
+                assert Socket.is_linked(src_sock)
+                assert Socket.is_linked(tgt_sock)
+            }
+        }
+
+        let cameras = Blend.cameras(view)
+        assert cameras.len() == 1u64
+        let cam = cameras[0]
+        assert cam.name == "Camera"
+        assert cam.kind == "PERSP"
+        assert cam.camera_type == 0i32
+        assert !Camera.is_ortho(cam)
+        assert cam.lens == lens
+        assert std.f32.is_finite(cam.lens)
+        assert std.f32.is_finite(cam.ortho_scale)
+        assert std.f32.is_finite(cam.sensor_x)
+        assert std.f32.is_finite(cam.sensor_y)
+        assert std.f32.is_finite(cam.shift_x)
+        assert std.f32.is_finite(cam.shift_y)
+        assert std.f32.is_finite(cam.clip_start)
+        assert std.f32.is_finite(cam.clip_end)
+        assert std.f32.is_finite(cam.focus_distance)
+        assert std.f32.is_finite(cam.aperture_fstop)
+        assert std.f32.is_finite(cam.aperture_rotation)
+        assert std.f32.is_finite(cam.aperture_ratio)
+
+        let lights = Blend.lights(view)
+        assert lights.len() == 1u64
+        let lamp = lights[0]
+        assert lamp.name == "Light"
+        assert lamp.kind == "POINT"
+        assert Light.is_point(lamp)
+        assert !Light.is_sun(lamp)
+        assert !Light.is_spot(lamp)
+        assert !Light.is_area(lamp)
+        assert lamp.energy == energy
+        assert lamp.color == light_color
+        assert lamp.rgb == light_color
+        assert std.f32.is_finite(lamp.energy)
+        assert std.f32.is_finite(lamp.exposure)
+        assert std.f32.is_finite(lamp.temperature)
+        assert std.f32.is_finite(lamp.r)
+        assert std.f32.is_finite(lamp.g)
+        assert std.f32.is_finite(lamp.b)
+        assert std.f32.is_finite(lamp.radius)
+        assert std.f32.is_finite(lamp.spot_size)
+        assert std.f32.is_finite(lamp.spot_blend)
+        assert std.f32.is_finite(lamp.sun_angle)
+        assert std.f32.is_finite(lamp.area_size_x)
+        assert std.f32.is_finite(lamp.area_size_y)
+        assert std.f32.is_finite(lamp.area_size_z)
+        assert std.f32.is_finite(lamp.area_spread)
+
+        let objects = Blend.objects(view)
+        let camera_object_opt: Option<Object> = .None
+        let light_object_opt: Option<Object> = .None
+        let panel_opt: Option<Object> = .None
+        for oi in 0u64..objects.len() {
+            let ob = objects[oi].clone()
+            if ob.name == "Camera" {
+                camera_object_opt = .Some(ob)
+            } else if ob.name == "Light" {
+                light_object_opt = .Some(ob)
+            } else if ob.name == "Panel" {
+                panel_opt = .Some(ob)
+            }
+        }
+        let .Some(camera_object) = camera_object_opt else {
+            assert false
+            return
+        }
+        assert camera_object.data_name is .Some("Camera")
+        assert camera_object.loc == camera.location
+        assert camera_object.rot == camera.rotation
+        assert camera_object.scale == camera.scale
+        assert tbw_mat4_finite(camera_object.matrix_world)
+
+        let .Some(light_object) = light_object_opt else {
+            assert false
+            return
+        }
+        assert light_object.data_name is .Some("Light")
+        assert light_object.loc == light.location
+        assert light_object.rot == light.rotation
+        assert light_object.scale == light.scale
+        assert tbw_mat4_finite(light_object.matrix_world)
+
+        let .Some(panel) = panel_opt else {
+            assert false
+            return
+        }
+        assert panel.material_slots.len() == scene.materials.len()
+        for si in 0u64..panel.material_slots.len() {
+            let slot = panel.material_slots[si].clone()
+            assert !MaterialSlot.is_empty(slot)
+            assert slot.name == scene.materials[si].name
+        }
+
+        let worlds = Blend.worlds(view)
+        assert worlds.len() > 0u64
+        let world = worlds[0].clone()
+        assert world.color == world_color
+        assert tbw_vec3_finite(world.color)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parity_glb.rs helpers and independent GLB parser/validator
+// ---------------------------------------------------------------------------
+
+priv const tbw_ROOT_MATRIX: [f64; 16] = [
+    1.0f64, 0.0f64, 0.0f64, 0.0f64,
+    0.0f64, 0.0f64, -1.0f64, 0.0f64,
+    0.0f64, 1.0f64, 0.0f64, 0.0f64,
+    0.0f64, 0.0f64, 0.0f64, 1.0f64,
+]
+
+priv struct tbw_Glb {
+    json: std.json.Value
+    bin: Vec<u8>
+}
+
+priv fn tbw_jget(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) {
+        return found.to_owned()
+    }
+    assert false
+    return .Null
+}
+
+priv fn tbw_jget_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    return .None
+}
+
+priv fn tbw_jat(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(found) {
+        return found.to_owned()
+    }
+    assert false
+    return .Null
+}
+
+priv fn tbw_jarr(v: std.json.Value, key: str) -> std.json.Value {
+    let x = tbw_jget(v, key)
+    assert x.is_array()
+    return x
+}
+
+priv fn tbw_jobj(v: std.json.Value, key: str) -> std.json.Value {
+    let x = tbw_jget(v, key)
+    assert x.is_object()
+    return x
+}
+
+priv fn tbw_ju64(v: std.json.Value) -> u64 {
+    if v.as_u64() is .Some(n) {
+        return n
+    }
+    assert false
+    return 0u64
+}
+
+priv fn tbw_jf64(v: std.json.Value) -> f64 {
+    if v.as_f64() is .Some(n) {
+        return n
+    }
+    assert false
+    return 0.0f64
+}
+
+priv fn tbw_jstr(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    assert false
+    return ""
+}
+
+priv fn tbw_assert_accessor(accessors: std.json.Value, id: u64, component_type: u64, ty: str) -> std.json.Value {
+    assert id < accessors.len()
+    let accessor = tbw_jat(accessors, id)
+    assert tbw_ju64(tbw_jget(accessor, "componentType")) == component_type
+    assert tbw_jstr(tbw_jget(accessor, "type")) == ty
+    return accessor
+}
+
+priv fn tbw_matrix(node: std.json.Value) -> [f64; 16] {
+    let values = tbw_jget(node, "matrix")
+    assert values.is_array()
+    assert values.len() == 16u64
+    let out: [f64; 16] = [
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+    ]
+    for i in 0u64..16u64 {
+        out[i] = tbw_jf64(tbw_jat(values, i))
+    }
+    return out
+}
+
+priv fn tbw_validate_glb(glb: tbw_Glb) {
+    let json = glb.json
+    assert tbw_jstr(tbw_jget(tbw_jobj(json, "asset"), "version")) == "2.0"
+    assert tbw_ju64(tbw_jget(json, "scene")) == 0u64
+    let scenes = tbw_jarr(json, "scenes")
+    assert scenes.len() == 1u64
+    let scene0 = tbw_jat(scenes, 0u64)
+    let scene_nodes = tbw_jarr(scene0, "nodes")
+    assert scene_nodes.len() == 1u64
+    let root = tbw_ju64(tbw_jat(scene_nodes, 0u64))
+    let nodes = tbw_jarr(json, "nodes")
+    assert root < nodes.len()
+    let root_node = tbw_jat(nodes, root)
+    let root_matrix = tbw_matrix(root_node)
+    for axis in 0u64..16u64 {
+        assert std.f64.abs(root_matrix[axis] - tbw_ROOT_MATRIX[axis]) < 1e-9f64
+    }
+
+    if glb.bin.is_empty() {
+        let buffers_opt = tbw_jget_opt(json, "buffers")
+        if buffers_opt is .Some(bv) {
+            assert bv.is_array()
+            assert bv.len() == 0u64
+        }
+    } else {
+        let buffers = tbw_jarr(json, "buffers")
+        assert buffers.len() == 1u64
+        assert tbw_ju64(tbw_jget(tbw_jat(buffers, 0u64), "byteLength")) == glb.bin.len()
+    }
+
+    let views = tbw_jarr(json, "bufferViews")
+    for vi in 0u64..views.len() {
+        let view = tbw_jat(views, vi)
+        assert tbw_ju64(tbw_jget(view, "buffer")) == 0u64
+        let offset = match tbw_jget_opt(view, "byteOffset") {
+            .Some(ov) => tbw_ju64(ov)
+            .None => 0u64
+        }
+        let length = tbw_ju64(tbw_jget(view, "byteLength"))
+        assert length > 0u64
+        assert offset % 4u64 == 0u64
+        assert offset <= glb.bin.len()
+        assert length <= glb.bin.len() - offset
+        if tbw_jget_opt(view, "target") is .Some(tv) {
+            let target = tbw_ju64(tv)
+            assert target == 34962u64 || target == 34963u64
+        }
+        if tbw_jget_opt(view, "byteStride") is .Some(sv) {
+            let stride = tbw_ju64(sv)
+            assert stride >= 4u64
+            assert stride % 4u64 == 0u64
+        }
+    }
+
+    let accessors = tbw_jarr(json, "accessors")
+    for ai in 0u64..accessors.len() {
+        let accessor = tbw_jat(accessors, ai)
+        let component_type = tbw_ju64(tbw_jget(accessor, "componentType"))
+        let count = tbw_ju64(tbw_jget(accessor, "count"))
+        assert count > 0u64
+        let ty = tbw_jstr(tbw_jget(accessor, "type"))
+        let components: u64 = if ty == "SCALAR" {
+            1u64
+        } else if ty == "VEC2" {
+            2u64
+        } else if ty == "VEC3" {
+            3u64
+        } else if ty == "VEC4" {
+            4u64
+        } else {
+            assert false
+            0u64
+        }
+        let component_size: u64 = if component_type == 5120u64 || component_type == 5121u64 {
+            1u64
+        } else if component_type == 5122u64 || component_type == 5123u64 {
+            2u64
+        } else if component_type == 5125u64 || component_type == 5126u64 {
+            4u64
+        } else {
+            assert false
+            0u64
+        }
+        let view_id = tbw_ju64(tbw_jget(accessor, "bufferView"))
+        assert view_id < views.len()
+        let view = tbw_jat(views, view_id)
+        let view_offset = match tbw_jget_opt(view, "byteOffset") {
+            .Some(ov) => tbw_ju64(ov)
+            .None => 0u64
+        }
+        let view_length = tbw_ju64(tbw_jget(view, "byteLength"))
+        let accessor_offset = match tbw_jget_opt(accessor, "byteOffset") {
+            .Some(ov) => tbw_ju64(ov)
+            .None => 0u64
+        }
+        let element_size = component_size * components
+        let stride = match tbw_jget_opt(view, "byteStride") {
+            .Some(sv) => tbw_ju64(sv)
+            .None => element_size
+        }
+        assert stride >= element_size
+        assert stride % component_size == 0u64
+        assert (view_offset + accessor_offset) % component_size == 0u64
+        let needed = accessor_offset + (count - 1u64) * stride + element_size
+        assert needed <= view_length
+        let min_opt = tbw_jget_opt(accessor, "min")
+        let max_opt = tbw_jget_opt(accessor, "max")
+        if min_opt.clone() is .Some(mnv) {
+            assert mnv.is_array()
+            assert mnv.len() == components
+            for k in 0u64..components {
+                assert std.f64.is_finite(tbw_jf64(tbw_jat(mnv, k)))
+            }
+        }
+        if max_opt.clone() is .Some(mxv) {
+            assert mxv.is_array()
+            assert mxv.len() == components
+            for k in 0u64..components {
+                assert std.f64.is_finite(tbw_jf64(tbw_jat(mxv, k)))
+            }
+        }
+        if min_opt is .Some(mnv) {
+            if max_opt is .Some(mxv) {
+                for k in 0u64..components {
+                    assert tbw_jf64(tbw_jat(mnv, k)) <= tbw_jf64(tbw_jat(mxv, k))
+                }
+            }
+        }
+    }
+
+    let materials_opt = tbw_jget_opt(json, "materials")
+    let material_count = 0u64
+    if materials_opt is .Some(mv) {
+        assert mv.is_array()
+        material_count = mv.len()
+    }
+    let meshes = tbw_jarr(json, "meshes")
+    for mi in 0u64..meshes.len() {
+        let mesh = tbw_jat(meshes, mi)
+        let primitives = tbw_jarr(mesh, "primitives")
+        assert primitives.len() > 0u64
+        let first_primitive = tbw_jat(primitives, 0u64)
+        let first_attributes = tbw_jobj(first_primitive, "attributes")
+        for pi in 0u64..primitives.len() {
+            let primitive = tbw_jat(primitives, pi)
+            assert tbw_ju64(tbw_jget(primitive, "mode")) == 4u64
+            let attributes = tbw_jobj(primitive, "attributes")
+            assert attributes == first_attributes
+            let position = tbw_ju64(tbw_jget(attributes, "POSITION"))
+            let normal = tbw_ju64(tbw_jget(attributes, "NORMAL"))
+            let uv = tbw_ju64(tbw_jget(attributes, "TEXCOORD_0"))
+            let position_accessor = tbw_assert_accessor(accessors, position, 5126u64, "VEC3")
+            let _ = tbw_assert_accessor(accessors, normal, 5126u64, "VEC3")
+            let _ = tbw_assert_accessor(accessors, uv, 5126u64, "VEC2")
+            let pmin = tbw_jget(position_accessor, "min")
+            assert pmin.is_array()
+            assert pmin.len() == 3u64
+            let pmax = tbw_jget(position_accessor, "max")
+            assert pmax.is_array()
+            assert pmax.len() == 3u64
+            let material = tbw_ju64(tbw_jget(primitive, "material"))
+            assert material < material_count
+            let indices = tbw_ju64(tbw_jget(primitive, "indices"))
+            let index_accessor = tbw_assert_accessor(accessors, indices, 5125u64, "SCALAR")
+            assert tbw_ju64(tbw_jget(index_accessor, "count")) % 3u64 == 0u64
+            let position_count = tbw_ju64(tbw_jget(position_accessor, "count"))
+            let idx_values = tbw_accessor_indices(glb, indices)
+            for ki in 0u64..idx_values.len() {
+                assert idx_values[ki].to_u64() < position_count
+            }
+        }
+    }
+
+    let stack = Vec.with_capacity<u64>(nodes.len())
+    stack.push(root)
+    let seen = Vec.filled<bool>(nodes.len(), false)
+    while stack.len() > 0u64 {
+        let node_index = stack.pop() catch { _ => 0u64 }
+        assert node_index < nodes.len()
+        assert !seen[node_index]
+        seen[node_index] = true
+        let node = tbw_jat(nodes, node_index)
+        let m = tbw_matrix(node)
+        for k in 0u64..16u64 {
+            assert std.f64.is_finite(m[k])
+        }
+        assert std.f64.abs(m[3u64]) < 1e-6f64
+        assert std.f64.abs(m[7u64]) < 1e-6f64
+        assert std.f64.abs(m[11u64]) < 1e-6f64
+        assert std.f64.abs(m[15u64] - 1.0f64) < 1e-6f64
+        if tbw_jget_opt(node, "mesh") is .Some(meshv) {
+            assert tbw_ju64(meshv) < meshes.len()
+        }
+        if tbw_jget_opt(node, "children") is .Some(children) {
+            assert children.is_array()
+            for ci in 0u64..children.len() {
+                stack.push(tbw_ju64(tbw_jat(children, ci)))
+            }
+        }
+    }
+    for si in 0u64..seen.len() {
+        assert seen[si]
+    }
+}
+
+priv fn tbw_parse_glb(bytes: [u8]) -> tbw_Glb {
+    assert bytes.len() >= 20u64
+    assert tbw_bytes_eq_str(bytes, 0u64, "glTF")
+    assert std.bytes.load_u32_le(bytes, 4u64) == 2u32
+    assert std.bytes.load_u32_le(bytes, 8u64).to_u64() == bytes.len()
+    let json_len = std.bytes.load_u32_le(bytes, 12u64).to_u64()
+    assert tbw_bytes_eq_str(bytes, 16u64, "JSON")
+    assert json_len % 4u64 == 0u64
+    let json_end = 20u64 + json_len
+    assert json_end <= bytes.len()
+    let parsed = try { std.json.Value.parse_bytes(bytes[20u64..json_end])? } catch { _ => .Null }
+    assert parsed.is_object()
+    let bin = Vec.new<u8>()
+    let consumed = json_end
+    if json_end != bytes.len() {
+        assert bytes.len() >= json_end + 8u64
+        let bin_len = std.bytes.load_u32_le(bytes, json_end).to_u64()
+        assert bytes[json_end + 4u64] == 66u8
+        assert bytes[json_end + 5u64] == 73u8
+        assert bytes[json_end + 6u64] == 78u8
+        assert bytes[json_end + 7u64] == 0u8
+        assert bin_len % 4u64 == 0u64
+        let start = json_end + 8u64
+        assert start <= bytes.len()
+        assert bin_len <= bytes.len() - start
+        for i in 0u64..bin_len {
+            bin.push_byte(bytes[start + i])
+        }
+        consumed = start + bin_len
+    }
+    assert consumed == bytes.len()
+    let glb = tbw_Glb { json: parsed, bin: bin }
+    tbw_validate_glb(glb)
+    return glb
+}
+
+priv fn tbw_accessor_floats(glb: tbw_Glb, accessor_id: u64, components: u64) -> Vec<Vec<f32>> {
+    let accessors = tbw_jarr(glb.json, "accessors")
+    assert accessor_id < accessors.len()
+    let accessor = tbw_jat(accessors, accessor_id)
+    assert tbw_ju64(tbw_jget(accessor, "componentType")) == 5126u64
+    let expected_ty: str = if components == 2u64 {
+        "VEC2"
+    } else if components == 3u64 {
+        "VEC3"
+    } else {
+        assert false
+        ""
+    }
+    assert tbw_jstr(tbw_jget(accessor, "type")) == expected_ty
+    let views = tbw_jarr(glb.json, "bufferViews")
+    let view_id = tbw_ju64(tbw_jget(accessor, "bufferView"))
+    assert view_id < views.len()
+    let view = tbw_jat(views, view_id)
+    let count = tbw_ju64(tbw_jget(accessor, "count"))
+    let element_size = components * 4u64
+    let stride = match tbw_jget_opt(view, "byteStride") {
+        .Some(sv) => tbw_ju64(sv)
+        .None => element_size
+    }
+    let view_offset = match tbw_jget_opt(view, "byteOffset") {
+        .Some(ov) => tbw_ju64(ov)
+        .None => 0u64
+    }
+    let acc_offset = match tbw_jget_opt(accessor, "byteOffset") {
+        .Some(ov) => tbw_ju64(ov)
+        .None => 0u64
+    }
+    let base = view_offset + acc_offset
+    let out = Vec.with_capacity<Vec<f32>>(count)
+    for i in 0u64..count {
+        let row = base + i * stride
+        let item = Vec.with_capacity<f32>(components)
+        for c in 0u64..components {
+            let offset = row + c * 4u64
+            assert offset <= glb.bin.len()
+            assert 4u64 <= glb.bin.len() - offset
+            let bits = std.bytes.load_u32_le(glb.bin.view_of(), offset)
+            item.push(std.f32.from_bits(bits))
+        }
+        out.push(item)
+    }
+    return out
+}
+
+priv fn tbw_accessor_indices(glb: tbw_Glb, accessor_id: u64) -> Vec<u32> {
+    let accessors = tbw_jarr(glb.json, "accessors")
+    assert accessor_id < accessors.len()
+    let accessor = tbw_jat(accessors, accessor_id)
+    let component_type = tbw_ju64(tbw_jget(accessor, "componentType"))
+    assert tbw_jstr(tbw_jget(accessor, "type")) == "SCALAR"
+    let component_size = match component_type {
+        5121u64 => 1u64
+        5123u64 => 2u64
+        5125u64 => 4u64
+        _ => {
+            assert false
+            0u64
+        }
+    }
+    let views = tbw_jarr(glb.json, "bufferViews")
+    let view_id = tbw_ju64(tbw_jget(accessor, "bufferView"))
+    assert view_id < views.len()
+    let view = tbw_jat(views, view_id)
+    let count = tbw_ju64(tbw_jget(accessor, "count"))
+    let stride = match tbw_jget_opt(view, "byteStride") {
+        .Some(sv) => tbw_ju64(sv)
+        .None => component_size
+    }
+    let view_offset = match tbw_jget_opt(view, "byteOffset") {
+        .Some(ov) => tbw_ju64(ov)
+        .None => 0u64
+    }
+    let acc_offset = match tbw_jget_opt(accessor, "byteOffset") {
+        .Some(ov) => tbw_ju64(ov)
+        .None => 0u64
+    }
+    let base = view_offset + acc_offset
+    let out = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        let offset = base + i * stride
+        let value: u32 = if component_type == 5121u64 {
+            assert offset < glb.bin.len()
+            glb.bin[offset].to_u32()
+        } else if component_type == 5123u64 {
+            assert offset <= glb.bin.len()
+            assert 2u64 <= glb.bin.len() - offset
+            std.bytes.load_u16_le(glb.bin.view_of(), offset).to_u32()
+        } else if component_type == 5125u64 {
+            assert offset <= glb.bin.len()
+            assert 4u64 <= glb.bin.len() - offset
+            std.bytes.load_u32_le(glb.bin.view_of(), offset)
+        } else {
+            assert false
+            0u32
+        }
+        out.push(value)
+    }
+    return out
+}
+
+priv fn tbw_source_bounds(positions: [[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let minv: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let maxv: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..positions.len() {
+        let point = positions[i]
+        for axis in 0u64..3u64 {
+            let value = point[axis]
+            assert std.f32.is_finite(value)
+            if value < minv[axis] {
+                minv[axis] = value
+            }
+            if value > maxv[axis] {
+                maxv[axis] = value
+            }
+        }
+    }
+    return (minv, maxv)
+}
+
+priv fn tbw_check_accessor_bounds(glb: tbw_Glb, accessor_id: u64, positions: [Vec<f32>]) -> ([f32; 3], [f32; 3]) {
+    let minv: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let maxv: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..positions.len() {
+        let position = positions[i].clone()
+        assert position.len() == 3u64
+        for axis in 0u64..3u64 {
+            let value = position[axis]
+            assert std.f32.is_finite(value)
+            if value < minv[axis] {
+                minv[axis] = value
+            }
+            if value > maxv[axis] {
+                maxv[axis] = value
+            }
+        }
+    }
+    let accessors = tbw_jarr(glb.json, "accessors")
+    let accessor = tbw_jat(accessors, accessor_id)
+    let json_min = tbw_jget(accessor, "min")
+    assert json_min.is_array()
+    assert json_min.len() == 3u64
+    let json_max = tbw_jget(accessor, "max")
+    assert json_max.is_array()
+    assert json_max.len() == 3u64
+    for axis in 0u64..3u64 {
+        let expected_min = tbw_jf64(tbw_jat(json_min, axis)).to_f32()
+        let expected_max = tbw_jf64(tbw_jat(json_max, axis)).to_f32()
+        assert expected_min == minv[axis]
+        assert expected_max == maxv[axis]
+    }
+    return (minv, maxv)
+}
+
+priv fn tbw_expected_local_matrix(transform: WriterTransform) -> [[f64; 4]; 4] {
+    let rx = transform.rotation[0].to_f64()
+    let ry = transform.rotation[1].to_f64()
+    let rz = transform.rotation[2].to_f64()
+    let sx_cx = std.f64.sin_cos(rx)
+    let sin_x = sx_cx.0
+    let cos_x = sx_cx.1
+    let sy_cy = std.f64.sin_cos(ry)
+    let sin_y = sy_cy.0
+    let cos_y = sy_cy.1
+    let sz_cz = std.f64.sin_cos(rz)
+    let sin_z = sz_cz.0
+    let cos_z = sz_cz.1
+    let cc = cos_x * cos_z
+    let cs = cos_x * sin_z
+    let sc = sin_x * cos_z
+    let ss = sin_x * sin_z
+    let rotation: [[f64; 3]; 3] = [
+        [cos_y * cos_z, cos_y * sin_z, -sin_y],
+        [sin_y * sc - cs, sin_y * ss + cc, cos_y * sin_x],
+        [sin_y * cc + ss, sin_y * cs - sc, cos_y * cos_x],
+    ]
+    let m: [[f64; 4]; 4] = [
+        [0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64, 0.0f64],
+    ]
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            m[i][j] = transform.scale[i].to_f64() * rotation[i][j]
+        }
+    }
+    for j in 0u64..3u64 {
+        m[3u64][j] = transform.location[j].to_f64()
+    }
+    m[3u64][3u64] = 1.0f64
+    return m
+}
+
+priv fn tbw_gltf_matrix(transform: WriterTransform) -> [f64; 16] {
+    let m = tbw_expected_local_matrix(transform)
+    let flat: [f64; 16] = [
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+    ]
+    for row in 0u64..4u64 {
+        for column in 0u64..4u64 {
+            flat[row * 4u64 + column] = m[row][column]
+        }
+    }
+    return flat
+}
+
+priv fn tbw_assert_node_matrix(node: std.json.Value, transform: WriterTransform) {
+    let actual = tbw_matrix(node)
+    let expected = tbw_gltf_matrix(transform)
+    for i in 0u64..16u64 {
+        assert std.f64.abs(actual[i] - expected[i]) < 1e-5f64
+    }
+}
+
+priv fn tbw_transform_row(m: [[f64; 4]; 4], point: [f64; 3]) -> [f64; 3] {
+    return [
+        point[0] * m[0][0] + point[1] * m[1][0] + point[2] * m[2][0] + m[3][0],
+        point[0] * m[0][1] + point[1] * m[1][1] + point[2] * m[2][1] + m[3][1],
+        point[0] * m[0][2] + point[1] * m[1][2] + point[2] * m[2][2] + m[3][2],
+    ]
+}
+
+priv fn tbw_to_y_up(point: [f64; 3]) -> [f64; 3] {
+    return [point[0], point[2], -point[1]]
+}
+
+priv fn tbw_expected_world(transform: WriterTransform, point: [f32; 3]) -> [f64; 3] {
+    let m = tbw_expected_local_matrix(transform)
+    let p: [f64; 3] = [point[0].to_f64(), point[1].to_f64(), point[2].to_f64()]
+    let local = tbw_transform_row(m, p)
+    return tbw_to_y_up(local)
+}
+
+priv fn tbw_apply_gltf(matrix: [f64; 16], point: [f64; 3]) -> [f64; 3] {
+    return [
+        matrix[0] * point[0] + matrix[4] * point[1] + matrix[8] * point[2] + matrix[12],
+        matrix[1] * point[0] + matrix[5] * point[1] + matrix[9] * point[2] + matrix[13],
+        matrix[2] * point[0] + matrix[6] * point[1] + matrix[10] * point[2] + matrix[14],
+    ]
+}
+
+priv fn tbw_det3(matrix: [f64; 16]) -> f64 {
+    let c0: [f64; 3] = [matrix[0], matrix[1], matrix[2]]
+    let c1: [f64; 3] = [matrix[4], matrix[5], matrix[6]]
+    let c2: [f64; 3] = [matrix[8], matrix[9], matrix[10]]
+    return c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
+        - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
+        + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
+}
+
+priv fn tbw_node_by_name(glb: tbw_Glb, name: str) -> std.json.Value {
+    let nodes = tbw_jarr(glb.json, "nodes")
+    for i in 0u64..nodes.len() {
+        let node = tbw_jat(nodes, i)
+        if tbw_jget_opt(node, "name") is .Some(nv) {
+            if tbw_jstr(nv) == name {
+                return node
+            }
+        }
+    }
+    assert false
+    return .Null
+}
+
+priv fn tbw_check_materials(glb: tbw_Glb, expected: [WriterShader]) {
+    let exported = tbw_jarr(glb.json, "materials")
+    assert exported.len() == expected.len()
+    for ei in 0u64..expected.len() {
+        let shader = expected[ei].clone()
+        let found: Option<std.json.Value> = .None
+        for mi in 0u64..exported.len() {
+            let material = tbw_jat(exported, mi)
+            if tbw_jstr(tbw_jget(material, "name")) == shader.name {
+                found = .Some(material)
+            }
+        }
+        let .Some(material) = found else {
+            assert false
+            return
+        }
+        let pbr = tbw_jobj(material, "pbrMetallicRoughness")
+        if tbw_jget_opt(pbr, "baseColorFactor") is .Some(fv) {
+            assert fv.is_array()
+            assert fv.len() == 4u64
+            let alpha = tbw_jf64(tbw_jat(fv, 3u64))
+            assert alpha == 1.0f64
+            for i in 0u64..3u64 {
+                let value = tbw_jf64(tbw_jat(fv, i)).to_f32()
+                assert value == shader.base_color[i]
+            }
+        } else {
+            assert shader.base_color[0] == 1.0f32
+            assert shader.base_color[1] == 1.0f32
+            assert shader.base_color[2] == 1.0f32
+            assert shader.base_color[3] == 1.0f32
+        }
+        let metallic: f32 = match tbw_jget_opt(pbr, "metallicFactor") {
+            .Some(mv) => tbw_jf64(mv).to_f32()
+            .None => 1.0f32
+        }
+        let roughness: f32 = match tbw_jget_opt(pbr, "roughnessFactor") {
+            .Some(rv) => tbw_jf64(rv).to_f32()
+            .None => 1.0f32
+        }
+        assert metallic == shader.metallic
+        assert roughness == shader.roughness
+    }
+}
+
+priv fn tbw_map_positions(exported: [Vec<f32>], source: [[f32; 3]]) -> Vec<u64> {
+    assert exported.len() == source.len()
+    let map = Vec.filled<u64>(exported.len(), 0u64)
+    let seen = Vec.filled<bool>(source.len(), false)
+    for i in 0u64..exported.len() {
+        let position = exported[i].clone()
+        assert position.len() == 3u64
+        let found: Option<u64> = .None
+        let j = 0u64
+        while j < source.len() {
+            let candidate = source[j]
+            if candidate[0] == position[0] && candidate[1] == position[1] && candidate[2] == position[2] {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        let .Some(source_index) = found else {
+            assert false
+            return map
+        }
+        assert !seen[source_index]
+        seen[source_index] = true
+        map[i] = source_index
+    }
+    for si in 0u64..seen.len() {
+        assert seen[si]
+    }
+    return map
+}
+
+priv fn tbw_check_uvs(uvs: [Vec<f32>], source_uvs: [[f32; 2]], map: [u64]) {
+    assert uvs.len() == map.len()
+    for i in 0u64..map.len() {
+        let source_index = map[i]
+        let uv = uvs[i].clone()
+        assert uv.len() == 2u64
+        let source = source_uvs[source_index]
+        assert uv[0] == source[0]
+        assert uv[1] == 1.0f32 - source[1]
+    }
+}
+
+priv fn tbw_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn tbw_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn tbw_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn tbw_normalize(v: [f64; 3]) -> [f64; 3] {
+    let length = std.f64.sqrt(tbw_dot(v, v))
+    if length > 0.0f64 {
+        return [v[0] / length, v[1] / length, v[2] / length]
+    }
+    return [0.0f64, 0.0f64, 1.0f64]
+}
+
+priv fn tbw_smooth_normals(geometry: WriterGeometry) -> Vec<[f64; 3]> {
+    let count = geometry.positions.len()
+    let sums = Vec.filled<[f64; 3]>(count, [0.0f64, 0.0f64, 0.0f64])
+    let faces = geometry.face_offsets.len() - 1u64
+    for face in 0u64..faces {
+        let start_i = geometry.face_offsets[face]
+        let end_i = geometry.face_offsets[face + 1u64]
+        assert start_i >= 0i32
+        assert end_i >= 0i32
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        assert end > start
+        let positions = Vec.with_capacity<[f64; 3]>(end - start)
+        for k in 0u64..end - start {
+            let vi = geometry.corner_verts[start + k]
+            assert vi >= 0i32
+            let p = geometry.positions[vi.to_u64()]
+            positions.push([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+        }
+        let origin = positions[0]
+        let normal = [0.0f64, 0.0f64, 0.0f64]
+        for i in 1u64..positions.len() - 1u64 {
+            let triangle = tbw_cross(tbw_sub(positions[i], origin), tbw_sub(positions[i + 1u64], origin))
+            normal[0] = normal[0] + triangle[0]
+            normal[1] = normal[1] + triangle[1]
+            normal[2] = normal[2] + triangle[2]
+        }
+        let unit = tbw_normalize(normal)
+        let vcount = positions.len()
+        for i in 0u64..vcount {
+            let source_raw = geometry.corner_verts[start + i]
+            assert source_raw >= 0i32
+            let source = source_raw.to_u64()
+            let position = positions[i]
+            let previous = positions[(i + vcount - 1u64) % vcount]
+            let next = positions[(i + 1u64) % vcount]
+            let d0 = tbw_dot(tbw_normalize(tbw_sub(previous, position)), tbw_normalize(tbw_sub(next, position)))
+            let d = if d0 < -1.0f64 {
+                -1.0f64
+            } else if d0 > 1.0f64 {
+                1.0f64
+            } else {
+                d0
+            }
+            let angle = std.f64.acos(d)
+            let cur = sums[source]
+            cur[0] = cur[0] + unit[0] * angle
+            cur[1] = cur[1] + unit[1] * angle
+            cur[2] = cur[2] + unit[2] * angle
+            sums[source] = cur
+        }
+    }
+    let out = Vec.with_capacity<[f64; 3]>(sums.len())
+    for i in 0u64..sums.len() {
+        out.push(tbw_normalize(sums[i]))
+    }
+    return out
+}
+
+priv fn tbw_check_normals(normals: [Vec<f32>], map: [u64], expected: [[f64; 3]]) {
+    assert normals.len() == map.len()
+    for i in 0u64..map.len() {
+        let source = map[i]
+        let normal = normals[i].clone()
+        assert normal.len() == 3u64
+        let n0 = normal[0].to_f64()
+        let n1 = normal[1].to_f64()
+        let n2 = normal[2].to_f64()
+        let length = std.f64.sqrt(n0 * n0 + n1 * n1 + n2 * n2)
+        assert std.f64.abs(length - 1.0f64) < 1e-4f64
+        let exp = expected[source]
+        assert std.f64.abs(n0 - exp[0]) < 1e-4f64
+        assert std.f64.abs(n1 - exp[1]) < 1e-4f64
+        assert std.f64.abs(n2 - exp[2]) < 1e-4f64
+    }
+}
+
+priv fn tbw_material_slot(materials: [WriterShader], name: str) -> Option<u64> {
+    for i in 0u64..materials.len() {
+        let m = materials[i].clone()
+        if m.name == name {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+priv fn tbw_check_primitive_counts(glb: tbw_Glb, primitives: std.json.Value, geometry: WriterGeometry, materials: [WriterShader]) {
+    let faces = geometry.face_offsets.len() - 1u64
+    let expected = Vec.filled<u64>(materials.len(), 0u64)
+    for face in 0u64..faces {
+        let slot_raw = geometry.material_indices[face]
+        assert slot_raw >= 0i32
+        let slot = slot_raw.to_u64()
+        assert slot < expected.len()
+        let start = geometry.face_offsets[face].to_u64()
+        let end = geometry.face_offsets[face + 1u64].to_u64()
+        assert end >= start + 2u64
+        expected[slot] = expected[slot] + (end - start - 2u64)
+    }
+    let seen = Vec.filled<bool>(materials.len(), false)
+    let exported_materials = tbw_jarr(glb.json, "materials")
+    let total_indices = 0u64
+    for pi in 0u64..primitives.len() {
+        let primitive = tbw_jat(primitives, pi)
+        let material_id = tbw_ju64(tbw_jget(primitive, "material"))
+        assert material_id < exported_materials.len()
+        let material_obj = tbw_jat(exported_materials, material_id)
+        let name = tbw_jstr(tbw_jget(material_obj, "name"))
+        let .Some(slot) = tbw_material_slot(materials, name) else {
+            assert false
+            return
+        }
+        assert !seen[slot]
+        seen[slot] = true
+        let indices = tbw_accessor_indices(glb, tbw_ju64(tbw_jget(primitive, "indices")))
+        assert indices.len() == expected[slot] * 3u64
+        total_indices = total_indices + indices.len()
+    }
+    let expected_sum = 0u64
+    for slot in 0u64..expected.len() {
+        let triangles = expected[slot]
+        assert seen[slot] == (triangles > 0u64)
+        expected_sum = expected_sum + triangles
+    }
+    assert total_indices == expected_sum * 3u64
+}
+
+priv fn tbw_material_list(mut rng: tbw_Rng, count: u64) -> Vec<WriterShader> {
+    let names: [str; 4] = ["Clay", "Glaze", "Metal", "Wax"]
+    let out = Vec.with_capacity<WriterShader>(count)
+    for i in 0u64..count {
+        let c0 = tbw_rng_unit(mut rng)
+        let c1 = tbw_rng_unit(mut rng)
+        let c2 = tbw_rng_unit(mut rng)
+        let c3 = 0.25f32 + 0.75f32 * tbw_rng_unit(mut rng)
+        let roughness = tbw_rng_unit(mut rng)
+        let metallic = tbw_rng_unit(mut rng)
+        let bump_strength = tbw_rng_range(mut rng, 0.0f32, 2.0f32)
+        let noise_scale = tbw_rng_range(mut rng, 0.1f32, 25.0f32)
+        out.push(WriterShader {
+            name: names[i].clone()
+            base_color: [c0, c1, c2, c3]
+            roughness: roughness
+            metallic: metallic
+            bump_strength: bump_strength
+            noise_scale: noise_scale
+            ..WriterShader.default()
+        })
+    }
+    return out
+}
+
+priv fn tbw_check_world_bounds(actual_min: [f64; 3], actual_max: [f64; 3], expected_min: [f64; 3], expected_max: [f64; 3], what: str) {
+    for axis in 0u64..3u64 {
+        let scale_min = std.f64.max(std.f64.abs(expected_min[axis]), 1.0f64)
+        let scale_max = std.f64.max(std.f64.abs(expected_max[axis]), 1.0f64)
+        assert std.f64.abs(actual_min[axis] - expected_min[axis]) <= 2e-4f64 * scale_min
+        assert std.f64.abs(actual_max[axis] - expected_max[axis]) <= 2e-4f64 * scale_max
+    }
+    let _ = what
+}
+
+priv fn tbw_grid(cols: u64, rows: u64, amplitude: f32) -> u64 {
+    let triangles = 2u64 * cols * rows
+    let positions = Vec.with_capacity<[f32; 3]>((rows + 1u64) * (cols + 1u64))
+    for y in 0u64..=rows {
+        for x in 0u64..=cols {
+            positions.push([
+                x.to_f32(),
+                y.to_f32(),
+                amplitude * ((x + y) % 3u64).to_f32(),
+            ])
+        }
+    }
+    let face_offsets = Vec.with_capacity<i32>(triangles + 1u64)
+    for t in 0u64..=triangles {
+        face_offsets.push((3u64 * t).to_i32())
+    }
+    let corner_verts = Vec.with_capacity<i32>(3u64 * triangles)
+    for y in 0u64..rows {
+        for x in 0u64..cols {
+            let a = (y * (cols + 1u64) + x).to_i32()
+            let c = (y * (cols + 1u64) + x + cols + 1u64).to_i32()
+            corner_verts.push(a)
+            corner_verts.push(a + 1i32)
+            corner_verts.push(c + 1i32)
+            corner_verts.push(a)
+            corner_verts.push(c + 1i32)
+            corner_verts.push(c)
+        }
+    }
+    let geometry = WriterGeometry {
+        positions: positions
+        face_offsets: face_offsets
+        corner_verts: corner_verts
+        ..WriterGeometry.default()
+    }
+    let meshes_in = Vec.with_capacity<WriterMeshObject>(1u64)
+    meshes_in.push(WriterMeshObject {
+        name: "Grid"
+        geometry: geometry
+        ..WriterMeshObject.default()
+    })
+    let scene = WriterScene {
+        meshes: meshes_in
+        ..WriterScene.default()
+    }
+    let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+        assert false
+        return 0u64
+    }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+        assert false
+        return 0u64
+    }
+    let view = BlendOwned.as_view(owned)
+    let .Ok(bytes) = glb_export_no_fs(view) else {
+        assert false
+        return 0u64
+    }
+    assert bytes.len() <= 65536u64 + triangles * 128u64
+    let len = std.bytes.load_u32_le(bytes.view_of(), 12u64).to_u64()
+    assert 20u64 + len <= bytes.len()
+    let parsed = try { std.json.Value.parse_bytes(bytes.view_of()[20u64..20u64 + len])? } catch { _ => .Null }
+    assert parsed.is_object()
+    let meshes = tbw_jarr(parsed.clone(), "meshes")
+    let mesh0 = tbw_jat(meshes, 0u64)
+    let primitives = tbw_jarr(mesh0, "primitives")
+    let prim = tbw_jat(primitives, 0u64)
+    let idx = tbw_ju64(tbw_jget(prim, "indices"))
+    let accessors = tbw_jarr(parsed, "accessors")
+    assert idx < accessors.len()
+    let accessor = tbw_jat(accessors, idx)
+    assert tbw_ju64(tbw_jget(accessor, "count")) == 3u64 * triangles
+    return bytes.len()
+}
+
+priv fn tbw_box_geometry(mut rng: tbw_Rng, material_slots: u64) -> (WriterGeometry, Vec<[f32; 2]>) {
+    let ex = tbw_rng_range(mut rng, 0.5f32, 2.0f32)
+    let ey = tbw_rng_range(mut rng, 0.5f32, 2.0f32)
+    let ez = tbw_rng_range(mut rng, 0.5f32, 2.0f32)
+    let cx = tbw_rng_range(mut rng, -1.0f32, 1.0f32)
+    let cy = tbw_rng_range(mut rng, -1.0f32, 1.0f32)
+    let cz = tbw_rng_range(mut rng, -1.0f32, 1.0f32)
+    let signs: [[f32; 3]; 8] = [
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        [-1.0f32, 1.0f32, 1.0f32],
+    ]
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    for si in 0u64..8u64 {
+        let sign = signs[si]
+        positions.push([
+            cx + sign[0] * ex,
+            cy + sign[1] * ey,
+            cz + sign[2] * ez,
+        ])
+    }
+    let faces: [[i32; 4]; 6] = [
+        [0i32, 3i32, 2i32, 1i32],
+        [4i32, 5i32, 6i32, 7i32],
+        [0i32, 1i32, 5i32, 4i32],
+        [3i32, 7i32, 6i32, 2i32],
+        [0i32, 4i32, 7i32, 3i32],
+        [1i32, 2i32, 6i32, 5i32],
+    ]
+    let vertex_uvs = Vec.with_capacity<[f32; 2]>(8u64)
+    for _ in 0u64..8u64 {
+        let u = tbw_rng_unit(mut rng)
+        let v = tbw_rng_unit(mut rng)
+        vertex_uvs.push([u, v])
+    }
+    let offset = tbw_rng_next(mut rng).to_u64() % material_slots
+    let face_offsets = Vec.with_capacity<i32>(7u64)
+    face_offsets.push(0i32)
+    let corner_verts = Vec.with_capacity<i32>(24u64)
+    let uvs = Vec.with_capacity<[f32; 2]>(24u64)
+    let material_indices = Vec.with_capacity<i32>(6u64)
+    for face in 0u64..6u64 {
+        let vertices = faces[face]
+        for corner in 0u64..4u64 {
+            let v = vertices[corner]
+            corner_verts.push(v)
+            uvs.push(vertex_uvs[v.to_u64()])
+        }
+        material_indices.push(((face + offset) % material_slots).to_i32())
+        face_offsets.push(corner_verts.len().to_i32())
+    }
+    return (WriterGeometry {
+        positions: positions
+        face_offsets: face_offsets
+        corner_verts: corner_verts
+        uvs: uvs
+        material_indices: material_indices
+        ..WriterGeometry.default()
+    }, vertex_uvs)
+}
+
+priv fn tbw_triangle_geometry(mut rng: tbw_Rng, material_slots: u64) -> (WriterGeometry, Vec<[f32; 2]>) {
+    let ox = tbw_rng_range(mut rng, -2.0f32, 2.0f32)
+    let oy = tbw_rng_range(mut rng, -2.0f32, 2.0f32)
+    let oz = tbw_rng_range(mut rng, -1.0f32, 1.0f32)
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([ox, oy, oz])
+    positions.push([ox + 1.25f32, oy + 0.1f32, oz + 0.25f32])
+    positions.push([ox + 0.2f32, oy + 1.1f32, oz + 0.5f32])
+    let vertex_uvs = Vec.with_capacity<[f32; 2]>(3u64)
+    for _ in 0u64..3u64 {
+        let u = tbw_rng_unit(mut rng)
+        let v = tbw_rng_unit(mut rng)
+        vertex_uvs.push([u, v])
+    }
+    let corners: [i32; 3] = [0i32, 1i32, 2i32]
+    let face_offsets = Vec.with_capacity<i32>(2u64)
+    face_offsets.push(0i32)
+    face_offsets.push(3i32)
+    let corner_verts = Vec.with_capacity<i32>(3u64)
+    corner_verts.push(0i32)
+    corner_verts.push(1i32)
+    corner_verts.push(2i32)
+    let uvs = Vec.with_capacity<[f32; 2]>(3u64)
+    for ci in 0u64..3u64 {
+        uvs.push(vertex_uvs[corners[ci].to_u64()])
+    }
+    let material_indices = Vec.with_capacity<i32>(1u64)
+    material_indices.push((tbw_rng_next(mut rng).to_u64() % material_slots).to_i32())
+    return (WriterGeometry {
+        positions: positions
+        face_offsets: face_offsets
+        corner_verts: corner_verts
+        uvs: uvs
+        material_indices: material_indices
+        ..WriterGeometry.default()
+    }, vertex_uvs)
+}
+
+priv fn tbw_random_transform(mut rng: tbw_Rng) -> WriterTransform {
+    let lx = tbw_rng_range(mut rng, -3.0f32, 3.0f32)
+    let ly = tbw_rng_range(mut rng, -3.0f32, 3.0f32)
+    let lz = tbw_rng_range(mut rng, -2.0f32, 2.0f32)
+    let rx = tbw_rng_range(mut rng, -std.f32.PI, std.f32.PI)
+    let ry = tbw_rng_range(mut rng, -std.f32.PI, std.f32.PI)
+    let rz = tbw_rng_range(mut rng, -std.f32.PI, std.f32.PI)
+    let sx = tbw_rng_range(mut rng, 0.5f32, 1.8f32)
+    let sy = tbw_rng_range(mut rng, 0.5f32, 1.8f32)
+    let sz = tbw_rng_range(mut rng, 0.5f32, 1.8f32)
+    return WriterTransform {
+        location: [lx, ly, lz]
+        rotation: [rx, ry, rz]
+        scale: [sx, sy, sz]
+    }
+}
+
+test "tbw glb materials parity" {
+    provide { std.sys.Host } {
+        let seed = tbw_seed()
+        let rng = tbw_rng_new(seed)
+        let slot_count = 2u64 + (tbw_rng_next(mut rng) % 3u32).to_u64()
+        let materials = tbw_material_list(mut rng, slot_count)
+
+        let positions = Vec.with_capacity<[f32; 3]>(5u64)
+        positions.push([0.0f32, 0.0f32, 0.0f32])
+        positions.push([-1.0f32, -1.0f32, 0.0f32])
+        positions.push([1.0f32, -1.0f32, 0.0f32])
+        positions.push([1.0f32, 1.0f32, 0.0f32])
+        positions.push([-1.0f32, 1.0f32, 0.0f32])
+        let vertex_uvs = Vec.with_capacity<[f32; 2]>(5u64)
+        vertex_uvs.push([0.5f32, 0.5f32])
+        vertex_uvs.push([0.0f32, 0.0f32])
+        vertex_uvs.push([1.0f32, 0.0f32])
+        vertex_uvs.push([1.0f32, 1.0f32])
+        vertex_uvs.push([0.0f32, 1.0f32])
+        let faces: [[i32; 3]; 4] = [
+            [0i32, 1i32, 2i32],
+            [0i32, 2i32, 3i32],
+            [0i32, 3i32, 4i32],
+            [0i32, 4i32, 1i32],
+        ]
+        let face_offsets = Vec.with_capacity<i32>(5u64)
+        face_offsets.push(0i32)
+        let corner_verts = Vec.with_capacity<i32>(12u64)
+        let uvs = Vec.with_capacity<[f32; 2]>(12u64)
+        let material_indices = Vec.with_capacity<i32>(4u64)
+        for face in 0u64..4u64 {
+            let vertices = faces[face]
+            for corner in 0u64..3u64 {
+                let v = vertices[corner]
+                corner_verts.push(v)
+                uvs.push(vertex_uvs[v.to_u64()])
+            }
+            material_indices.push((face % slot_count).to_i32())
+            face_offsets.push(corner_verts.len().to_i32())
+        }
+        let geometry = WriterGeometry {
+            positions: positions.clone()
+            face_offsets: face_offsets
+            corner_verts: corner_verts
+            uvs: uvs
+            material_indices: material_indices
+            ..WriterGeometry.default()
+        }
+        let lx = tbw_rng_range(mut rng, -3.0f32, 3.0f32)
+        let ly = tbw_rng_range(mut rng, -3.0f32, 3.0f32)
+        let lz = tbw_rng_range(mut rng, -1.0f32, 1.0f32)
+        let rx = tbw_rng_range(mut rng, -std.f32.PI, std.f32.PI)
+        let ry = tbw_rng_range(mut rng, -std.f32.PI, std.f32.PI)
+        let rz = tbw_rng_range(mut rng, -std.f32.PI, std.f32.PI)
+        let sx = -tbw_rng_range(mut rng, 0.5f32, 2.0f32)
+        let sy = tbw_rng_range(mut rng, 0.5f32, 2.0f32)
+        let sz = tbw_rng_range(mut rng, 0.5f32, 2.0f32)
+        let transform = WriterTransform {
+            location: [lx, ly, lz]
+            rotation: [rx, ry, rz]
+            scale: [sx, sy, sz]
+        }
+        let meshes_in = Vec.with_capacity<WriterMeshObject>(1u64)
+        meshes_in.push(WriterMeshObject {
+            name: "Mirror"
+            transform: transform
+            geometry: geometry.clone()
+            ..WriterMeshObject.default()
+        })
+        let scene = WriterScene {
+            materials: materials.clone()
+            meshes: meshes_in
+            ..WriterScene.default()
+        }
+        let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+            assert false
+            return
+        }
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+            assert false
+            return
+        }
+        let blend = BlendOwned.as_view(owned)
+        let .Ok(bytes) = glb_export_no_fs(blend) else {
+            assert false
+            return
+        }
+        let glb = tbw_parse_glb(bytes.view_of())
+        tbw_check_materials(glb, materials.view_of())
+        let node = tbw_node_by_name(glb, "Mirror")
+        tbw_assert_node_matrix(node, transform)
+        let node_matrix = tbw_matrix(node)
+        assert tbw_det3(node_matrix) < 0.0f64
+        let meshes_json = tbw_jarr(glb.json, "meshes")
+        let mesh_index = tbw_ju64(tbw_jget(node, "mesh"))
+        assert mesh_index < meshes_json.len()
+        let mesh_json = tbw_jat(meshes_json, mesh_index)
+        let primitives = tbw_jarr(mesh_json, "primitives")
+        assert primitives.len() == slot_count
+        let prim0 = tbw_jat(primitives, 0u64)
+        let attributes = tbw_jobj(prim0, "attributes")
+        let position_accessor = tbw_ju64(tbw_jget(attributes, "POSITION"))
+        let normal_accessor = tbw_ju64(tbw_jget(attributes, "NORMAL"))
+        let uv_accessor = tbw_ju64(tbw_jget(attributes, "TEXCOORD_0"))
+        let exported_positions = tbw_accessor_floats(glb, position_accessor, 3u64)
+        let exported_normals = tbw_accessor_floats(glb, normal_accessor, 3u64)
+        let exported_uvs = tbw_accessor_floats(glb, uv_accessor, 2u64)
+        let map = tbw_map_positions(exported_positions.view_of(), positions.view_of())
+        tbw_check_uvs(exported_uvs.view_of(), vertex_uvs.view_of(), map.view_of())
+        let smooth = tbw_smooth_normals(geometry.clone())
+        tbw_check_normals(exported_normals.view_of(), map.view_of(), smooth.view_of())
+        let _bounds = tbw_check_accessor_bounds(glb, position_accessor, exported_positions.view_of())
+        tbw_check_primitive_counts(glb, primitives, geometry.clone(), materials.view_of())
+        let exported_materials = tbw_jarr(glb.json, "materials")
+        for pi in 0u64..primitives.len() {
+            let primitive = tbw_jat(primitives, pi)
+            let material_id = tbw_ju64(tbw_jget(primitive, "material"))
+            assert material_id < exported_materials.len()
+            let material_obj = tbw_jat(exported_materials, material_id)
+            let name = tbw_jstr(tbw_jget(material_obj, "name"))
+            let .Some(slot) = tbw_material_slot(materials.view_of(), name) else {
+                assert false
+                return
+            }
+            let expected_faces = Vec.with_capacity<[i32; 3]>(4u64)
+            for face in 0u64..4u64 {
+                if face % slot_count == slot {
+                    expected_faces.push(faces[face])
+                }
+            }
+            let indices = tbw_accessor_indices(glb, tbw_ju64(tbw_jget(primitive, "indices")))
+            assert indices.len() == expected_faces.len() * 3u64
+            for triangle in 0u64..expected_faces.len() {
+                let expected = expected_faces[triangle]
+                let points: [[f64; 3]; 3] = [
+                    [0.0f64, 0.0f64, 0.0f64],
+                    [0.0f64, 0.0f64, 0.0f64],
+                    [0.0f64, 0.0f64, 0.0f64],
+                ]
+                for corner in 0u64..3u64 {
+                    let exported = exported_positions[indices[triangle * 3u64 + corner].to_u64()].clone()
+                    let expected_point = positions[expected[corner].to_u64()]
+                    assert exported[0] == expected_point[0]
+                    assert exported[1] == expected_point[1]
+                    assert exported[2] == expected_point[2]
+                    points[corner] = [
+                        exported[0].to_f64(),
+                        exported[1].to_f64(),
+                        exported[2].to_f64(),
+                    ]
+                }
+                let geometric = tbw_cross(
+                    tbw_sub(points[1], points[0]),
+                    tbw_sub(points[2], points[0]),
+                )
+                assert geometric[2] > 0.0f64
+            }
+        }
+    }
+}
+
+test "tbw glb roundtrip parity" {
+    provide { std.sys.Host } {
+        let seed = tbw_seed()
+        let rng = tbw_rng_new(seed)
+        let material_count = 2u64 + (tbw_rng_next(mut rng) % 2u32).to_u64()
+        let materials = tbw_material_list(mut rng, material_count)
+        let box_pair = tbw_box_geometry(mut rng, material_count)
+        let box_geo = box_pair.0
+        let box_uvs = box_pair.1
+        let tri_pair = tbw_triangle_geometry(mut rng, material_count)
+        let tri_geo = tri_pair.0
+        let tri_uvs = tri_pair.1
+        let names: [str; 2] = ["Box", "Shard"]
+        let t0 = tbw_random_transform(mut rng)
+        let t1 = tbw_random_transform(mut rng)
+        let transforms = Vec.with_capacity<WriterTransform>(2u64)
+        transforms.push(t0)
+        transforms.push(t1)
+        let geos = Vec.with_capacity<WriterGeometry>(2u64)
+        geos.push(box_geo)
+        geos.push(tri_geo)
+        let uv_sets = Vec.with_capacity<Vec<[f32; 2]>>(2u64)
+        uv_sets.push(box_uvs)
+        uv_sets.push(tri_uvs)
+        let meshes_in = Vec.with_capacity<WriterMeshObject>(2u64)
+        for i in 0u64..2u64 {
+            meshes_in.push(WriterMeshObject {
+                name: names[i].clone()
+                transform: transforms[i]
+                geometry: geos[i].clone()
+                ..WriterMeshObject.default()
+            })
+        }
+        let scene = WriterScene {
+            materials: materials.clone()
+            meshes: meshes_in
+            ..WriterScene.default()
+        }
+        let compression = if (seed & 1u32) == 0u32 {
+            Compression.Raw
+        } else {
+            Compression.Zstd
+        }
+        let .Ok(raw) = WriterScene.encode(scene, compression) else {
+            assert false
+            return
+        }
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+            assert false
+            return
+        }
+        let blend = BlendOwned.as_view(owned)
+        let .Ok(bytes) = glb_export_no_fs(blend) else {
+            assert false
+            return
+        }
+        let glb = tbw_parse_glb(bytes.view_of())
+        tbw_check_materials(glb, materials.view_of())
+        let scenes = tbw_jarr(glb.json, "scenes")
+        let scene0 = tbw_jat(scenes, 0u64)
+        let scene_nodes = tbw_jarr(scene0, "nodes")
+        let root = tbw_ju64(tbw_jat(scene_nodes, 0u64))
+        let nodes = tbw_jarr(glb.json, "nodes")
+        assert root < nodes.len()
+        let root_matrix = tbw_matrix(tbw_jat(nodes, root))
+
+        let global_actual_min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+        let global_actual_max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+        let global_expected_min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+        let global_expected_max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+        for oi in 0u64..2u64 {
+            let name = names[oi]
+            let transform = transforms[oi]
+            let geometry = geos[oi].clone()
+            let vertex_uvs = uv_sets[oi].clone()
+            let node = tbw_node_by_name(glb, name)
+            tbw_assert_node_matrix(node, transform)
+            let node_matrix = tbw_matrix(node)
+            let meshes_json = tbw_jarr(glb.json, "meshes")
+            let mesh_index = tbw_ju64(tbw_jget(node, "mesh"))
+            assert mesh_index < meshes_json.len()
+            let mesh_json = tbw_jat(meshes_json, mesh_index)
+            let primitives = tbw_jarr(mesh_json, "primitives")
+            let prim0 = tbw_jat(primitives, 0u64)
+            let attributes = tbw_jobj(prim0, "attributes")
+            let position_accessor = tbw_ju64(tbw_jget(attributes, "POSITION"))
+            let normal_accessor = tbw_ju64(tbw_jget(attributes, "NORMAL"))
+            let uv_accessor = tbw_ju64(tbw_jget(attributes, "TEXCOORD_0"))
+            let exported_positions = tbw_accessor_floats(glb, position_accessor, 3u64)
+            let exported_normals = tbw_accessor_floats(glb, normal_accessor, 3u64)
+            let exported_uvs = tbw_accessor_floats(glb, uv_accessor, 2u64)
+            let map = tbw_map_positions(exported_positions.view_of(), geometry.positions.view_of())
+            tbw_check_uvs(exported_uvs.view_of(), vertex_uvs.view_of(), map.view_of())
+            let smooth = tbw_smooth_normals(geometry.clone())
+            tbw_check_normals(exported_normals.view_of(), map.view_of(), smooth.view_of())
+            let bounds = tbw_check_accessor_bounds(glb, position_accessor, exported_positions.view_of())
+            let local_min = bounds.0
+            let local_max = bounds.1
+            let source = tbw_source_bounds(geometry.positions.view_of())
+            let source_min = source.0
+            let source_max = source.1
+            for axis in 0u64..3u64 {
+                assert local_min[axis] == source_min[axis]
+                assert local_max[axis] == source_max[axis]
+            }
+            tbw_check_primitive_counts(glb, primitives, geometry.clone(), materials.view_of())
+
+            let actual_min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+            let actual_max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+            for pi in 0u64..exported_positions.len() {
+                let position = exported_positions[pi].clone()
+                let point: [f64; 3] = [
+                    position[0].to_f64(),
+                    position[1].to_f64(),
+                    position[2].to_f64(),
+                ]
+                let local = tbw_apply_gltf(node_matrix, point)
+                let world = tbw_apply_gltf(root_matrix, local)
+                for axis in 0u64..3u64 {
+                    if world[axis] < actual_min[axis] {
+                        actual_min[axis] = world[axis]
+                    }
+                    if world[axis] > actual_max[axis] {
+                        actual_max[axis] = world[axis]
+                    }
+                }
+            }
+            let expected_min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+            let expected_max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+            for si in 0u64..geometry.positions.len() {
+                let world = tbw_expected_world(transform, geometry.positions[si])
+                for axis in 0u64..3u64 {
+                    if world[axis] < expected_min[axis] {
+                        expected_min[axis] = world[axis]
+                    }
+                    if world[axis] > expected_max[axis] {
+                        expected_max[axis] = world[axis]
+                    }
+                }
+            }
+            tbw_check_world_bounds(actual_min, actual_max, expected_min, expected_max, name)
+            for axis in 0u64..3u64 {
+                if actual_min[axis] < global_actual_min[axis] {
+                    global_actual_min[axis] = actual_min[axis]
+                }
+                if actual_max[axis] > global_actual_max[axis] {
+                    global_actual_max[axis] = actual_max[axis]
+                }
+                if expected_min[axis] < global_expected_min[axis] {
+                    global_expected_min[axis] = expected_min[axis]
+                }
+                if expected_max[axis] > global_expected_max[axis] {
+                    global_expected_max[axis] = expected_max[axis]
+                }
+            }
+        }
+        tbw_check_world_bounds(
+            global_actual_min,
+            global_actual_max,
+            global_expected_min,
+            global_expected_max,
+            "scene",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parity_stress.rs
+// ---------------------------------------------------------------------------
+
+test "tbw stress output growth" {
+    provide { std.sys.Host } {
+        let seed = tbw_seed()
+        let cols = 4u64 + (seed.to_u64() & 31u64)
+        let rows = 4u64 + ((seed >> 5u32).to_u64() & 31u64)
+        let amplitude = (seed >> 10u32).to_f32() / 4194304.0f32
+        let small = tbw_grid(cols, rows, amplitude)
+        let large = tbw_grid(cols * 2u64, rows * 2u64, amplitude)
+        assert large > small
+        assert large <= small * 5u64
+    }
+}
+
+test "tbw large mesh stress" {
+    let size = tbw_grid(256u64, 200u64, 0.375f32)
+    assert size > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// properties.rs
+// ---------------------------------------------------------------------------
+
+priv fn tbw_prop_scene(seed: u32) -> WriterScene {
+    let a = (seed & 255u32).to_f32() / 256.0f32
+    let b = ((seed >> 8u32) & 255u32).to_f32() / 256.0f32
+    let z = ((seed >> 16u32) & 255u32).to_f32() / 1024.0f32
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([-1.0f32, -1.0f32, z])
+    positions.push([1.0f32, -1.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, z])
+    positions.push([-1.0f32, 1.0f32, 0.0f32])
+    let face_offsets = Vec.with_capacity<i32>(3u64)
+    face_offsets.push(0i32)
+    face_offsets.push(3i32)
+    face_offsets.push(6i32)
+    let corner_verts = Vec.with_capacity<i32>(6u64)
+    corner_verts.push(0i32)
+    corner_verts.push(1i32)
+    corner_verts.push(2i32)
+    corner_verts.push(0i32)
+    corner_verts.push(2i32)
+    corner_verts.push(3i32)
+    let material_indices = Vec.with_capacity<i32>(2u64)
+    material_indices.push(0i32)
+    material_indices.push(1i32)
+    let uvs = Vec.with_capacity<[f32; 2]>(6u64)
+    uvs.push([a, b])
+    uvs.push([1.0f32, 0.0f32])
+    uvs.push([1.0f32, 1.0f32])
+    uvs.push([a, b])
+    uvs.push([1.0f32, 1.0f32])
+    uvs.push([0.0f32, 1.0f32])
+    let geometry = WriterGeometry {
+        positions: positions
+        face_offsets: face_offsets
+        corner_verts: corner_verts
+        material_indices: material_indices
+        uvs: uvs
+        ..WriterGeometry.default()
+    }
+    let meshes_in = Vec.with_capacity<WriterMeshObject>(1u64)
+    meshes_in.push(WriterMeshObject {
+        name: "Panel"
+        transform: WriterTransform {
+            location: [a - 0.5f32, b - 0.5f32, 0.0f32]
+            rotation: [0.0f32, 0.0f32, z]
+            scale: [1.0f32, 0.75f32, 1.0f32]
+        }
+        geometry: geometry
+        ..WriterMeshObject.default()
+    })
+    let materials = Vec.with_capacity<WriterShader>(2u64)
+    materials.push(WriterShader {
+        name: "Glaze"
+        base_color: [a, b, 0.25f32, 1.0f32]
+        ..WriterShader.default()
+    })
+    materials.push(WriterShader {
+        name: "Backing"
+        ..WriterShader.default()
+    })
+    return WriterScene {
+        materials: materials
+        meshes: meshes_in
+        lens: 40.0f32 + b
+        energy: 800.0f32 + a
+        ..WriterScene.default()
+    }
+}
+
+test "tbw properties malformed inputs" {
+    provide { std.sys.Host } {
+        let seed = tbw_seed()
+        let n = seed.to_u64()
+        let scene = tbw_prop_scene(seed)
+        let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+            assert false
+            return
+        }
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+            assert false
+            return
+        }
+        let view = BlendOwned.as_view(owned)
+        let blocks = Blend.blocks_vec(view)
+        let .Some(dna_block) = tbw_find_block_code(blocks.view_of(), 68u8, 78u8, 65u8, 49u8) else {
+            assert false
+            return
+        }
+        let schema = Vec.with_capacity<u8>(dna_block.len)
+        schema.push_bytes(Blend.payload_raw(view, dna_block))
+        let cut = n % raw.len()
+        assert BlendOwned.parse(raw.view_of()[0u64..cut]) is .Err(_)
+        let cut2 = n % (schema.len() - 4u64)
+        assert Dna.parse(schema.view_of()[0u64..cut2], view.header) is .Err(_)
+        for i in 8u64..12u64 {
+            schema[i] = 255u8
+        }
+        assert Dna.parse(schema.view_of(), view.header) is .Err(_)
+        let broken = tbw_copy_vec(raw)
+        let chosen = blocks[n % blocks.len()]
+        let offset = chosen.start - 16u64
+        for i in 0u64..8u64 {
+            broken[offset + i] = 255u8
+        }
+        assert BlendOwned.parse(broken.view_of()) is .Err(_)
+        let state = seed
+        for _ in 0u64..12u64 {
+            state = std.u32.wrapping_add(
+                std.u32.wrapping_mul(state, 1664525u32),
+                1013904223u32,
+            )
+            let pos = state.to_u64() % raw.len()
+            let mutated = tbw_copy_vec(raw)
+            mutated[pos] = mutated[pos] ^ 0xffu8
+            let _ = BlendOwned.parse(mutated.view_of())
+        }
+        let .Ok(compressed) = Blend.to_bytes(view, Compression.Zstd) else {
+            assert false
+            return
+        }
+        let ci = n % compressed.len()
+        compressed[ci] = compressed[ci] ^ 0xffu8
+        let _ = BlendOwned.parse_with_limit(compressed.view_of(), raw.len())
+        compressed[ci] = compressed[ci] ^ 0xffu8
+        assert BlendOwned.parse_with_limit(compressed.view_of(), 1024u64) is .Err(_)
+        compressed.truncate(n % compressed.len())
+        assert BlendOwned.parse(compressed.view_of()) is .Err(_)
+    }
+}
+
+test "tbw properties preservation" {
+    provide { std.sys.Host } {
+        let seed = tbw_seed()
+        let scene = tbw_prop_scene(seed)
+        let .Ok(raw) = WriterScene.encode(scene, Compression.Raw) else {
+            assert false
+            return
+        }
+        let .Ok(raw_again) = WriterScene.encode(scene.clone(), Compression.Raw) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(raw.view_of(), raw_again.view_of())
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+            assert false
+            return
+        }
+        let view = BlendOwned.as_view(owned)
+        let payload = tbw_u32_bytes(seed)
+        let opaque = Block {
+            code: [77u8, 89u8, 83u8, 84u8]
+            old: std.u64.MAX - 1u64
+            sdna: 0u64
+            count: 1u64
+            len: 4u64
+            start: 0u64
+        }
+        let .Ok(added) = Block.encode(opaque, view.header) else {
+            assert false
+            return
+        }
+        added.push_bytes(payload)
+        let blocks = Blend.blocks_vec(view)
+        assert blocks.len() > 1u64
+        let offset = blocks[1].start - view.header.block_size()
+        let raw2 = tbw_splice(raw, offset, offset, added.view_of())
+        let .Ok(owned2) = BlendOwned.parse(raw2.view_of()) else {
+            assert false
+            return
+        }
+        let view2 = BlendOwned.as_view(owned2)
+        let .Some(opaque_data) = Blend.data(view2, opaque.old) else {
+            assert false
+            return
+        }
+        assert opaque_data.len() == 4u64
+        for i in 0u64..4u64 {
+            assert opaque_data[i] == payload[i]
+        }
+        let .Ok(bytes) = Blend.to_bytes(view2, Compression.Zstd) else {
+            assert false
+            return
+        }
+        let .Ok(inflated_owned) = BlendOwned.parse(bytes.view_of()) else {
+            assert false
+            return
+        }
+        let inflated = BlendOwned.as_view(inflated_owned)
+        let .Ok(inflated_raw) = Blend.to_raw_bytes(inflated) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(inflated_raw.view_of(), raw2.view_of())
+        let .Ok(bytes_again) = Blend.to_bytes(inflated, Compression.Zstd) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(bytes_again.view_of(), bytes.view_of())
+
+        let ob_vals = Blend.ids(view2, "OB")
+        let ob_opt: Option<Value> = .None
+        for i in 0u64..ob_vals.len() {
+            if Value.id_name(ob_vals[i]) == "Panel" {
+                ob_opt = .Some(ob_vals[i])
+            }
+        }
+        let .Some(ob) = ob_opt else {
+            assert false
+            return
+        }
+        let ob_old = ob.old
+        let .Some(loc_field) = Value.field(ob, "loc") else {
+            assert false
+            return
+        }
+        let .Some(ob_block) = Blend.block_raw(view2, ob_old) else {
+            assert false
+            return
+        }
+        let start = ob_block.start + loc_field.offset
+        let .Ok(edited_owned) = BlendOwned.parse(raw2.view_of()) else {
+            assert false
+            return
+        }
+        assert BlendOwned.set_location(mut edited_owned, ob_old, [3.0f32, 2.0f32, 1.0f32]) is .Ok(_)
+        let edited = BlendOwned.as_view(edited_owned)
+        let .Some(ob_after) = Blend.get(edited, ob_old) else {
+            assert false
+            return
+        }
+        let loc_after = Value.floats3(ob_after, "loc")
+        assert loc_after[0] == 3.0f32
+        assert loc_after[1] == 2.0f32
+        assert loc_after[2] == 1.0f32
+        let .Ok(edited_raw) = Blend.to_raw_bytes(edited) else {
+            assert false
+            return
+        }
+        assert edited_raw.len() == raw2.len()
+        for i in 0u64..start {
+            assert edited_raw[i] == raw2[i]
+        }
+        for i in start + 12u64..raw2.len() {
+            assert edited_raw[i] == raw2[i]
+        }
+        let meshes = Blend.meshes(view2)
+        assert meshes.len() == 1u64
+        let .Ok(mesh) = meshes[0] else {
+            assert false
+            return
+        }
+        let expected_geo = scene.meshes[0].geometry.clone()
+        assert mesh.positions.len() == expected_geo.positions.len()
+        for i in 0u64..mesh.positions.len() {
+            assert mesh.positions[i] == expected_geo.positions[i]
+        }
+        assert mesh.corner_verts.len() == expected_geo.corner_verts.len()
+        for i in 0u64..mesh.corner_verts.len() {
+            assert mesh.corner_verts[i] == expected_geo.corner_verts[i]
+        }
+        assert mesh.edges.len() == 5u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tracked Blender 5.3 fixtures
+// ---------------------------------------------------------------------------
+
+test "tbw tracked blend fixtures parse" {
+    provide { std.sys.Host } {
+        let paths = Vec.with_capacity<str>(28u64)
+        paths.push("crates/ba-anim/tests/driver_parity.blend")
+        paths.push("blood/ba-blend/testdata/cloth.blend")
+        paths.push("blood/ba-blend/testdata/geometry.blend")
+        paths.push("blood/ba-blend/testdata/instances.blend")
+        paths.push("blood/ba-blend/testdata/surfaces.blend")
+        paths.push("crates/ba-commands/src/native_physics_bake_ops/cloth/fixtures/layers.blend")
+        paths.push("crates/ba-commands/src/native_physics_bake_ops/fixtures/cloth.blend")
+        paths.push("crates/ba-commands/src/native_physics_bake_ops/fixtures/rigid.blend")
+        paths.push("crates/ba-commands/src/native_physics_bake_ops/fixtures/soft.blend")
+        paths.push("crates/ba-core/tests/fixtures/eval/eval.blend")
+        paths.push("crates/ba-core/tests/fixtures/eval/gn_parity.blend")
+        paths.push("crates/ba-core/tests/fixtures/eval/modifier_parity.blend")
+        paths.push("crates/ba-core/tests/fixtures/eval/modifier_parity_lib.blend")
+        paths.push("crates/ba-core/tests/fixtures/eval/track4.blend")
+        paths.push("crates/ba-core/tests/fixtures/grease_pencil/gp_3d_order.blend")
+        paths.push("crates/ba-core/tests/fixtures/grease_pencil/gp_animated.blend")
+        paths.push("crates/ba-core/tests/fixtures/grease_pencil/gp_lights.blend")
+        paths.push("crates/ba-core/tests/fixtures/grease_pencil/gp_modifiers.blend")
+        paths.push("crates/ba-core/tests/fixtures/grease_pencil/gp_noise.blend")
+        paths.push("crates/ba-core/tests/fixtures/grease_pencil/gp_strokes_fills.blend")
+        paths.push("crates/ba-core/tests/fixtures/particles/emitter_modes.blend")
+        paths.push("crates/ba-core/tests/fixtures/particles/emitter_obj_coll_anim.blend")
+        paths.push("crates/ba-core/tests/fixtures/particles/emitter_ptcache_disk.blend")
+        paths.push("crates/ba-core/tests/fixtures/particles/emitter_ptcache_mem.blend")
+        paths.push("crates/ba-core/tests/fixtures/particles/hair_100k_bench.blend")
+        paths.push("crates/ba-core/tests/fixtures/particles/hair_interp_armature.blend")
+        paths.push("crates/ba-core/tests/fixtures/particles/hair_kink_modes.blend")
+        paths.push("tear/blackbox/fixtures/rigid.blend")
+        assert paths.len() == 28u64
+        let total_objects = 0u64
+        let total_meshes = 0u64
+        let total_materials = 0u64
+        for pi in 0u64..paths.len() {
+            let path = paths[pi].clone()
+            let raw = std.sys.Fs.read(path)?
+            assert raw.len() > 17u64
+            let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+                assert false
+                return
+            }
+            let view = BlendOwned.as_view(owned)
+            assert view.header.version >= 500u16
+            assert view.header.pointer_size == 8u64
+            assert view.header.large
+            assert view.header.endian == Endian.Little
+            let blocks = Blend.blocks_vec(view)
+            assert blocks.len() > 2u64
+            let .Some(_dna_block) = tbw_find_block_code(blocks.view_of(), 68u8, 78u8, 65u8, 49u8) else {
+                assert false
+                return
+            }
+            assert view.dna.structures.len() > 0u64
+            let .Some(_id_sdna) = Dna.find(view.dna, "ID") else {
+                assert false
+                return
+            }
+            let objects = Blend.objects(view)
+            assert objects.len() == Blend.id_olds(view, "OB").len()
+            total_objects += objects.len()
+            let meshes = Blend.meshes(view)
+            let mesh_count = meshes.len()
+            assert mesh_count == Blend.id_olds(view, "ME").len()
+            for r in meshes {
+                match r {
+                    .Ok(mesh) => {
+                        assert mesh.name.len() > 0u64
+                    }
+                    .Err(_) => {
+                        assert false
+                        return
+                    }
+                }
+            }
+            total_meshes += mesh_count
+            let materials = Blend.materials(view)
+            assert materials.len() == Blend.id_olds(view, "MA").len()
+            total_materials += materials.len()
+        }
+        assert total_objects > 0u64
+        assert total_meshes > 0u64
+        assert total_materials > 0u64
+    }
+}

@@ -1,0 +1,28 @@
+Package {
+    name: "ba_fluid_gpu"
+    version: "0.7.5"
+    src: "src"
+    caps: [.Fs, .Env, .Clock]
+    test_caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "graphics.gpu", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu" } }
+        Dep { name: "graphics.shader_reflect", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/shader_reflect" } }
+        Dep { name: "graphics.gpu_runtime", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu_runtime" }, allow_ffi: true }
+        Dep { name: "graphics.shaders", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/shaders" } }
+        Dep { name: "graphics.dispatch", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/dispatch" } }
+        Dep { name: "graphics.dispatch.cpu", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/dispatch/cpu" } }
+        Dep { name: "graphics.dispatch.gpu", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/dispatch/gpu" } }
+    ]
+    ffi: Ffi {
+        symbols: ["@indirect"]
+        macos: Link {
+            frameworks: ["Metal", "Foundation", "QuartzCore", "IOSurface", "CoreFoundation"]
+        }
+        linux: Link {
+            libs: ["dl"]
+        }
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

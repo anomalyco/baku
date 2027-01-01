@@ -1,0 +1,220 @@
+// Deterministic hashing and coordinate keys for host-side topology plans.
+// Plan maps are lookup tables only; their iteration order never decides
+// output order. All arithmetic is wrapping.
+
+namespace ba_geonodes_gpu
+
+priv const det_SEED: u64 = 0x9e3779b97f4a7c15u64
+priv const det_MIX_C: u64 = 0x517cc1b727220a95u64
+priv const det_FIN_C1: u64 = 0xbf58476d1ce4e5b9u64
+priv const det_FIN_C2: u64 = 0x94d049bb133111ebu64
+
+pub fn det_mix(state: u64, word: u64) -> u64 {
+    (std.u64.rotate_left(state, 5u64) ^ word).wrapping_mul(det_MIX_C)
+}
+
+pub fn det_finish(state: u64) -> u64 {
+    let x1 = (state ^ (state >> 30u64)).wrapping_mul(det_FIN_C1)
+    let x2 = (x1 ^ (x1 >> 27u64)).wrapping_mul(det_FIN_C2)
+    x2 ^ (x2 >> 31u64)
+}
+
+pub fn det_splitmix64(x: u64) -> u64 {
+    let z0 = x.wrapping_add(det_SEED)
+    let z1 = (z0 ^ (z0 >> 30u64)).wrapping_mul(det_FIN_C1)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(det_FIN_C2)
+    z2 ^ (z2 >> 31u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DetHasher {
+    pub state: u64
+}
+
+pub fn DetHasher.new() -> DetHasher {
+    DetHasher { state: det_SEED }
+}
+
+pub fn DetHasher.default() -> DetHasher {
+    DetHasher.new()
+}
+
+pub fn DetHasher.mix(h: DetHasher, word: u64) -> DetHasher {
+    DetHasher { state: det_mix(h.state, word) }
+}
+
+pub fn DetHasher.finish(h: DetHasher) -> u64 {
+    det_finish(h.state)
+}
+
+pub fn DetHasher.write_u8(h: DetHasher, value: u8) -> DetHasher {
+    DetHasher.mix(h, value.to_u64())
+}
+
+pub fn DetHasher.write_u16(h: DetHasher, value: u16) -> DetHasher {
+    DetHasher.mix(h, value.to_u64())
+}
+
+pub fn DetHasher.write_u32(h: DetHasher, value: u32) -> DetHasher {
+    DetHasher.mix(h, value.to_u64())
+}
+
+pub fn DetHasher.write_u64(h: DetHasher, value: u64) -> DetHasher {
+    DetHasher.mix(h, value)
+}
+
+pub fn DetHasher.write_usize(h: DetHasher, value: u64) -> DetHasher {
+    DetHasher.mix(h, value)
+}
+
+pub fn DetHasher.write_i8(h: DetHasher, value: i8) -> DetHasher {
+    DetHasher.mix(h, std.i64.cast_unsigned(value.to_i64()))
+}
+
+pub fn DetHasher.write_i16(h: DetHasher, value: i16) -> DetHasher {
+    DetHasher.mix(h, std.i64.cast_unsigned(value.to_i64()))
+}
+
+pub fn DetHasher.write_i32(h: DetHasher, value: i32) -> DetHasher {
+    DetHasher.mix(h, std.i64.cast_unsigned(value.to_i64()))
+}
+
+pub fn DetHasher.write_i64(h: DetHasher, value: i64) -> DetHasher {
+    DetHasher.mix(h, std.i64.cast_unsigned(value))
+}
+
+pub fn DetHasher.write_isize(h: DetHasher, value: i64) -> DetHasher {
+    DetHasher.mix(h, std.i64.cast_unsigned(value))
+}
+
+pub fn DetHasher.write_bytes(h: DetHasher, bytes: [u8]) -> DetHasher {
+    let state = h
+    let len = bytes.len()
+    let chunks = len / 8u64
+    let c = 0u64
+    while c < chunks {
+        let off = c * 8u64
+        state = DetHasher.mix(state, std.bytes.load_u64_le(bytes, off))
+        c = c + 1u64
+    }
+    let rem = len % 8u64
+    if rem != 0u64 {
+        let off = chunks * 8u64
+        let word = 0u64
+        let j = 0u64
+        while j < rem {
+            let b = bytes[off + j].to_u64()
+            word = word | (b << (j * 8u64))
+            j = j + 1u64
+        }
+        state = DetHasher.mix(state, word)
+    }
+    state
+}
+
+pub fn det_hash_bytes(bytes: [u8]) -> u64 {
+    DetHasher.new().write_bytes(bytes).finish()
+}
+
+pub fn det_hash_u64s(words: [u64]) -> u64 {
+    let h = DetHasher.new()
+    for w in words {
+        h = h.mix(w)
+    }
+    h.finish()
+}
+
+pub fn det_hash_i64x3(x: i64, y: i64, z: i64) -> u64 {
+    let h = DetHasher.new()
+    h = h.write_i64(x)
+    h = h.write_i64(y)
+    h = h.write_i64(z)
+    h.finish()
+}
+
+pub fn det_hash_u32x3(x: u32, y: u32, z: u32) -> u64 {
+    let h = DetHasher.new()
+    h = h.write_u32(x)
+    h = h.write_u32(y)
+    h = h.write_u32(z)
+    h.finish()
+}
+
+pub fn det_hash_u32x4(x: u32, y: u32, z: u32, w: u32) -> u64 {
+    let h = DetHasher.new()
+    h = h.write_u32(x)
+    h = h.write_u32(y)
+    h = h.write_u32(z)
+    h = h.write_u32(w)
+    h.finish()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DetKey3i64 {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+pub fn DetKey3i64.new(x: i64, y: i64, z: i64) -> DetKey3i64 {
+    DetKey3i64 { x, y, z }
+}
+
+pub fn DetKey3i64.hash64(k: DetKey3i64) -> u64 {
+    det_hash_i64x3(k.x, k.y, k.z)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DetKey3u32 {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+pub fn DetKey3u32.new(x: u32, y: u32, z: u32) -> DetKey3u32 {
+    DetKey3u32 { x, y, z }
+}
+
+pub fn DetKey3u32.hash64(k: DetKey3u32) -> u64 {
+    det_hash_u32x3(k.x, k.y, k.z)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DetKey4u32 {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+    pub w: u32
+}
+
+pub fn DetKey4u32.new(x: u32, y: u32, z: u32, w: u32) -> DetKey4u32 {
+    DetKey4u32 { x, y, z, w }
+}
+
+pub fn DetKey4u32.hash64(k: DetKey4u32) -> u64 {
+    det_hash_u32x4(k.x, k.y, k.z, k.w)
+}
+
+pub fn det_key3i64(x: i64, y: i64, z: i64) -> DetKey3i64 {
+    DetKey3i64.new(x, y, z)
+}
+
+pub fn det_key3u32(x: u32, y: u32, z: u32) -> DetKey3u32 {
+    DetKey3u32.new(x, y, z)
+}
+
+pub fn det_key4u32(x: u32, y: u32, z: u32, w: u32) -> DetKey4u32 {
+    DetKey4u32.new(x, y, z, w)
+}
+
+pub fn det_hash_key3i64(k: DetKey3i64) -> u64 {
+    DetKey3i64.hash64(k)
+}
+
+pub fn det_hash_key3u32(k: DetKey3u32) -> u64 {
+    DetKey3u32.hash64(k)
+}
+
+pub fn det_hash_key4u32(k: DetKey4u32) -> u64 {
+    DetKey4u32.hash64(k)
+}

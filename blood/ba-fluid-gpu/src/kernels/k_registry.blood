@@ -1,0 +1,139 @@
+namespace ba_fluid_gpu.k
+
+// Central kernel registry for `ba_fluid_gpu` (all 34 shader groups, 174 entry points + 2 substrate smoke probes).
+
+pub fn smoke_probe_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let tid = ba_fluid_gpu.kc.flat_id(64u32)
+        let lid = graphics.shaders.local_index()
+        let sh = graphics.shaders.shared_f32(4096u32)
+        let p0 = ba_fluid_gpu.kc.pu(0u32)
+        let p99 = ba_fluid_gpu.kc.pu(99u32)
+        let scale = ba_fluid_gpu.kc.pf(50u32)
+        let rwf = graphics.shaders.rw_buffer_f32(0u32)
+        let rwu = graphics.shaders.rw_buffer_u32(0u32)
+        let rwi = graphics.shaders.rw_buffer_i32(1u32)
+        let in_f = graphics.shaders.load_at(0u32, lid)
+        let in_u = graphics.shaders.load_raw_u32(0u32, lid)
+        sh.store(lid, in_f.mul(scale))
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.storage_barrier()
+        let packed = graphics.shaders.pack2x16float(graphics.shaders.vec2(sh.load(lid), ba_fluid_gpu.kc.f(2.0f32)))
+        let unpacked = graphics.shaders.unpack2x16float(packed)
+        let _ = rwu.atomic_add(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(1u32))
+        let cas = rwi.atomic_compare_exchange_weak(lid, ba_fluid_gpu.kc.i(0i32), p99.to_int())
+        let _ = cas.exchanged
+        rwf.store(tid, unpacked.x.add(unpacked.y).add(p0.to_f32()).add(in_u.to_f32()).add(cas.old.to_f32()))
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "smoke.probe")?
+    }
+}
+
+pub fn smoke_args_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let args = graphics.shaders.rw_buffer_u32(0u32)
+        let n = ba_fluid_gpu.kc.pu(0u32)
+        args.store(ba_fluid_gpu.kc.u(4u32), n)
+        args.store(ba_fluid_gpu.kc.u(5u32), ba_fluid_gpu.kc.u(1u32))
+        args.store(ba_fluid_gpu.kc.u(6u32), ba_fluid_gpu.kc.u(1u32))
+        args.store(ba_fluid_gpu.kc.u(7u32), ba_fluid_gpu.kc.u(0u32))
+        args.store(ba_fluid_gpu.kc.u(8u32), ba_fluid_gpu.kc.u(0u32))
+        args.store(ba_fluid_gpu.kc.u(9u32), ba_fluid_gpu.kc.u(1u32))
+        args.store(ba_fluid_gpu.kc.u(10u32), ba_fluid_gpu.kc.u(1u32))
+        args.store(ba_fluid_gpu.kc.u(11u32), ba_fluid_gpu.kc.u(0u32))
+        ba_fluid_gpu.kc.finish_checked(1u32, 1u32, 1u32, "smoke.args")?
+    }
+}
+
+pub fn build_kernel(group: str, name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    match group {
+        "smoke" => {
+            if name == "probe" {
+                .Some(ba_fluid_gpu.KernelSpec { group: "smoke", name: "probe", param_words: 100u32, program: smoke_probe_program()? })
+            } else if name == "args" {
+                .Some(ba_fluid_gpu.KernelSpec { group: "smoke", name: "args", param_words: 4u32, program: smoke_args_program()? })
+            } else {
+                .None
+            }
+        }
+        "atlas" => ba_fluid_gpu.k.atlas.build(name)?
+        "basin" => ba_fluid_gpu.k.basin.build(name)?
+        "capillary" => ba_fluid_gpu.k.capillary.build(name)?
+        "cellular" => ba_fluid_gpu.k.cellular.build(name)?
+        "collider_sdf" => ba_fluid_gpu.k.collider_sdf.build(name)?
+        "droplets" => ba_fluid_gpu.k.droplets.build(name)?
+        "dynamic_solid" => ba_fluid_gpu.k.dynamic_solid.build(name)?
+        "gas_advect" => ba_fluid_gpu.k.gas_advect.build(name)?
+        "gas_brick_gather" => ba_fluid_gpu.k.gas_brick_gather.build(name)?
+        "gas_frame_statistics" => ba_fluid_gpu.k.gas_frame_statistics.build(name)?
+        "liquid_g2p" => ba_fluid_gpu.k.liquid_g2p.build(name)?
+        "liquid_grid_update" => ba_fluid_gpu.k.liquid_grid_update.build(name)?
+        "liquid_p2g" => ba_fluid_gpu.k.liquid_p2g.build(name)?
+        "marching_cubes" => ba_fluid_gpu.k.marching_cubes.build(name)?
+        "mc_dispatch" => ba_fluid_gpu.k.mc_dispatch.build(name)?
+        "mc_filter" => ba_fluid_gpu.k.mc_filter.build(name)?
+        "mgpcg" => ba_fluid_gpu.k.mgpcg.build(name)?
+        "morton_sort" => ba_fluid_gpu.k.morton_sort.build(name)?
+        "narrow_band" => ba_fluid_gpu.k.narrow_band.build(name)?
+        "optical_splat" => ba_fluid_gpu.k.optical_splat.build(name)?
+        "precipitation" => ba_fluid_gpu.k.precipitation.build(name)?
+        "pressure_solve" => ba_fluid_gpu.k.pressure_solve.build(name)?
+        "separation" => ba_fluid_gpu.k.separation.build(name)?
+        "shallow_water" => ba_fluid_gpu.k.shallow_water.build(name)?
+        "sparse_bricks" => ba_fluid_gpu.k.sparse_bricks.build(name)?
+        "sparse_liquid" => ba_fluid_gpu.k.sparse_liquid.build(name)?
+        "surface_drops" => ba_fluid_gpu.k.surface_drops.build(name)?
+        "surface_mesh" => ba_fluid_gpu.k.surface_mesh.build(name)?
+        "surface_sdf" => ba_fluid_gpu.k.surface_sdf.build(name)?
+        "surface_weather" => ba_fluid_gpu.k.surface_weather.build(name)?
+        "thin_film" => ba_fluid_gpu.k.thin_film.build(name)?
+        "viscous" => ba_fluid_gpu.k.viscous.build(name)?
+        "wake" => ba_fluid_gpu.k.wake.build(name)?
+        "whitewater" => ba_fluid_gpu.k.whitewater.build(name)?
+        _ => .None
+    }
+}
+
+priv fn push_group(mut out: Vec<(str, str)>, group: str, names: Vec<str>) {
+    for n in names { out.push((group.clone(), n.clone())) }
+}
+
+pub fn all_kernel_ids() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("smoke", "probe"))
+    out.push(("smoke", "args"))
+    push_group(mut out, "atlas", ba_fluid_gpu.k.atlas.kernel_names())
+    push_group(mut out, "basin", ba_fluid_gpu.k.basin.kernel_names())
+    push_group(mut out, "capillary", ba_fluid_gpu.k.capillary.kernel_names())
+    push_group(mut out, "cellular", ba_fluid_gpu.k.cellular.kernel_names())
+    push_group(mut out, "collider_sdf", ba_fluid_gpu.k.collider_sdf.kernel_names())
+    push_group(mut out, "droplets", ba_fluid_gpu.k.droplets.kernel_names())
+    push_group(mut out, "dynamic_solid", ba_fluid_gpu.k.dynamic_solid.kernel_names())
+    push_group(mut out, "gas_advect", ba_fluid_gpu.k.gas_advect.kernel_names())
+    push_group(mut out, "gas_brick_gather", ba_fluid_gpu.k.gas_brick_gather.kernel_names())
+    push_group(mut out, "gas_frame_statistics", ba_fluid_gpu.k.gas_frame_statistics.kernel_names())
+    push_group(mut out, "liquid_g2p", ba_fluid_gpu.k.liquid_g2p.kernel_names())
+    push_group(mut out, "liquid_grid_update", ba_fluid_gpu.k.liquid_grid_update.kernel_names())
+    push_group(mut out, "liquid_p2g", ba_fluid_gpu.k.liquid_p2g.kernel_names())
+    push_group(mut out, "marching_cubes", ba_fluid_gpu.k.marching_cubes.kernel_names())
+    push_group(mut out, "mc_dispatch", ba_fluid_gpu.k.mc_dispatch.kernel_names())
+    push_group(mut out, "mc_filter", ba_fluid_gpu.k.mc_filter.kernel_names())
+    push_group(mut out, "mgpcg", ba_fluid_gpu.k.mgpcg.kernel_names())
+    push_group(mut out, "morton_sort", ba_fluid_gpu.k.morton_sort.kernel_names())
+    push_group(mut out, "narrow_band", ba_fluid_gpu.k.narrow_band.kernel_names())
+    push_group(mut out, "optical_splat", ba_fluid_gpu.k.optical_splat.kernel_names())
+    push_group(mut out, "precipitation", ba_fluid_gpu.k.precipitation.kernel_names())
+    push_group(mut out, "pressure_solve", ba_fluid_gpu.k.pressure_solve.kernel_names())
+    push_group(mut out, "separation", ba_fluid_gpu.k.separation.kernel_names())
+    push_group(mut out, "shallow_water", ba_fluid_gpu.k.shallow_water.kernel_names())
+    push_group(mut out, "sparse_bricks", ba_fluid_gpu.k.sparse_bricks.kernel_names())
+    push_group(mut out, "sparse_liquid", ba_fluid_gpu.k.sparse_liquid.kernel_names())
+    push_group(mut out, "surface_drops", ba_fluid_gpu.k.surface_drops.kernel_names())
+    push_group(mut out, "surface_mesh", ba_fluid_gpu.k.surface_mesh.kernel_names())
+    push_group(mut out, "surface_sdf", ba_fluid_gpu.k.surface_sdf.kernel_names())
+    push_group(mut out, "surface_weather", ba_fluid_gpu.k.surface_weather.kernel_names())
+    push_group(mut out, "thin_film", ba_fluid_gpu.k.thin_film.kernel_names())
+    push_group(mut out, "viscous", ba_fluid_gpu.k.viscous.kernel_names())
+    push_group(mut out, "wake", ba_fluid_gpu.k.wake.kernel_names())
+    push_group(mut out, "whitewater", ba_fluid_gpu.k.whitewater.kernel_names())
+    move out
+}

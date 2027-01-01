@@ -1,0 +1,518 @@
+namespace ba_eval_gpu
+
+priv fn smo_to_u32(value: u64, what: str) -> u32 fails { Error } {
+    if value > 0xffffffffu64 {
+        fail err("smooth: ${what} exceeds u32 range")
+    }
+    value.to_u32()
+}
+
+priv fn smo_push_slice(mut data: Vec<u32>, values: [u32]) -> u32 fails { Error } {
+    let base = smo_to_u32(data.len(), "packed data offset")?
+    let vlen = values.len()
+    if vlen > 0xffffffffffffffffu64 - data.len() {
+        fail err("smooth: packed data size overflow")
+    }
+    let end = data.len() + vlen
+    smo_to_u32(end, "packed data length")?
+    let i = 0u64
+    while i < vlen {
+        data.push(values[i])
+        i = i + 1u64
+    }
+    base
+}
+
+priv struct smo_edge_adjacency {
+    offsets: Vec<u32>
+    counts: Vec<u32>
+    neighbors: Vec<u32>
+    roles: Vec<u32>
+}
+
+priv fn smo_build_edge_adjacency(mesh: Mesh, vertex_count: u64) -> smo_edge_adjacency fails { Error } {
+    let lists = Vec.with_capacity<Vec<(u32, u32)>>(vertex_count)
+    let li = 0u64
+    while li < vertex_count {
+        lists.push(Vec.new<(u32, u32)>())
+        li = li + 1u64
+    }
+    let ei = 0u64
+    let en = mesh.edges.len()
+    while ei < en {
+        let edge = mesh.edges[ei]
+        let a = edge[0u64].to_u64()
+        let b = edge[1u64].to_u64()
+        if a >= vertex_count || b >= vertex_count {
+            fail err("smooth: edge ${ei} references a vertex out of range")
+        }
+        lists[a].push((edge[1u64], 0u32))
+        lists[b].push((edge[0u64], 1u32))
+        ei = ei + 1u64
+    }
+
+    let offsets = Vec.with_capacity<u32>(vertex_count)
+    let counts = Vec.with_capacity<u32>(vertex_count)
+    let neighbors = Vec.new<u32>()
+    let roles = Vec.new<u32>()
+    let vi = 0u64
+    while vi < vertex_count {
+        let list = lists[vi]
+        offsets.push(smo_to_u32(neighbors.len(), "neighbor offset")?)
+        counts.push(smo_to_u32(list.len(), "neighbor count")?)
+        let k = 0u64
+        let klen = list.len()
+        while k < klen {
+            let entry = list[k]
+            neighbors.push(entry.0)
+            roles.push(entry.1)
+            k = k + 1u64
+        }
+        vi = vi + 1u64
+    }
+    smo_edge_adjacency {
+        offsets: offsets
+        counts: counts
+        neighbors: neighbors
+        roles: roles
+    }
+}
+
+priv fn smo_build_smooth_pass(mesh: Mesh, factor: f32, iterations: u32, axes: [bool; 3]) -> Pass fails { Error } {
+    let vertex_count = mesh.positions.len()
+    let adjacency = smo_build_edge_adjacency(mesh, vertex_count)?
+    let data = Vec.filled<u32>(7u64, 0u32)
+    data[0u64] = std.f32.to_bits(factor)
+    data[1u64] = std.f32.to_bits(1.0f32 - factor)
+    let ax = if axes[0u64] { 1u32 } else { 0u32 }
+    let ay = if axes[1u64] { 1u32 } else { 0u32 }
+    let az = if axes[2u64] { 1u32 } else { 0u32 }
+    data[2u64] = ax | (ay << 1u32) | (az << 2u32)
+
+    let offsets_base = smo_push_slice(mut data, adjacency.offsets.view_of())?
+    let counts_base = smo_push_slice(mut data, adjacency.counts.view_of())?
+    let inv_counts = Vec.with_capacity<u32>(adjacency.counts.len())
+    let ci = 0u64
+    let cn = adjacency.counts.len()
+    while ci < cn {
+        let count = adjacency.counts[ci]
+        let inverse = if count > 0u32 {
+            1.0f32 / count.to_f32()
+        } else {
+            1.0f32
+        }
+        inv_counts.push(std.f32.to_bits(inverse))
+        ci = ci + 1u64
+    }
+    let inv_counts_base = smo_push_slice(mut data, inv_counts.view_of())?
+    let neighbors_base = smo_push_slice(mut data, adjacency.neighbors.view_of())?
+
+    data[3u64] = offsets_base
+    data[4u64] = counts_base
+    data[5u64] = inv_counts_base
+    data[6u64] = neighbors_base
+    Pass {
+        kernel: .Smooth
+        data: data
+        count: vertex_count
+        repeats: iterations.to_u64()
+    }
+}
+
+priv fn smo_corrective_divisors(vertex_count: u64, edges: Vec<[u32; 2]>, lambda: f32) -> Vec<f32> fails { Error } {
+    let ei = 0u64
+    let en = edges.len()
+    while ei < en {
+        let edge = edges[ei]
+        if edge[0u64].to_u64() >= vertex_count || edge[1u64].to_u64() >= vertex_count {
+            fail err("smooth: edge ${ei} references a vertex out of range")
+        }
+        ei = ei + 1u64
+    }
+    let counts = Vec.filled<f32>(vertex_count, 0.0f32)
+    let fi = 0u64
+    while fi < en {
+        let edge = edges[fi]
+        let a = edge[0u64].to_u64()
+        let b = edge[1u64].to_u64()
+        counts[a] = counts[a] + 1.0f32
+        counts[b] = counts[b] + 1.0f32
+        fi = fi + 1u64
+    }
+    let out = Vec.with_capacity<f32>(vertex_count)
+    let vi = 0u64
+    while vi < vertex_count {
+        let count = counts[vi]
+        let inv = if count != 0.0f32 {
+            1.0f32 / count
+        } else {
+            1.0f32
+        }
+        out.push(lambda * inv)
+        vi = vi + 1u64
+    }
+    out
+}
+
+priv fn smo_build_corrective_smooth_pass(mesh: Mesh, factor: f32, iterations: u32) -> Pass fails { Error } {
+    let vertex_count = mesh.positions.len()
+    let adjacency = smo_build_edge_adjacency(mesh, vertex_count)?
+    let divisors = smo_corrective_divisors(vertex_count, mesh.edges, factor)?
+    let divisor_bits = Vec.with_capacity<u32>(divisors.len())
+    let di = 0u64
+    let dn = divisors.len()
+    while di < dn {
+        divisor_bits.push(std.f32.to_bits(divisors[di]))
+        di = di + 1u64
+    }
+
+    let data = Vec.filled<u32>(5u64, 0u32)
+    let offsets_base = smo_push_slice(mut data, adjacency.offsets.view_of())?
+    let counts_base = smo_push_slice(mut data, adjacency.counts.view_of())?
+    let neighbors_base = smo_push_slice(mut data, adjacency.neighbors.view_of())?
+    let roles_base = smo_push_slice(mut data, adjacency.roles.view_of())?
+    let divisors_base = smo_push_slice(mut data, divisor_bits.view_of())?
+
+    data[0u64] = offsets_base
+    data[1u64] = counts_base
+    data[2u64] = neighbors_base
+    data[3u64] = roles_base
+    data[4u64] = divisors_base
+    Pass {
+        kernel: .SmoothCorrective
+        data: data
+        count: vertex_count
+        repeats: iterations.to_u64()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct smo_m3 {
+    m00: f32
+    m01: f32
+    m02: f32
+    m10: f32
+    m11: f32
+    m12: f32
+    m20: f32
+    m21: f32
+    m22: f32
+}
+
+priv fn smo_identity_m3() -> smo_m3 {
+    smo_m3 {
+        m00: 1.0f32
+        m01: 0.0f32
+        m02: 0.0f32
+        m10: 0.0f32
+        m11: 1.0f32
+        m12: 0.0f32
+        m20: 0.0f32
+        m21: 0.0f32
+        m22: 1.0f32
+    }
+}
+
+priv fn smo_m3_from_cols(r0: Vec3, r1: Vec3, r2: Vec3) -> smo_m3 {
+    smo_m3 {
+        m00: r0.x
+        m01: r0.y
+        m02: r0.z
+        m10: r1.x
+        m11: r1.y
+        m12: r1.z
+        m20: r2.x
+        m21: r2.y
+        m22: r2.z
+    }
+}
+
+priv fn smo_add3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn smo_sub3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn smo_dot3(a: Vec3, b: Vec3) -> f32 {
+    ((a.x * b.x + a.y * b.y) + a.z * b.z)
+}
+
+priv fn smo_cross3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x
+    )
+}
+
+priv fn smo_normalize3(v: Vec3) -> Vec3 {
+    let d = smo_dot3(v, v)
+    if d > 1.0e-35f32 {
+        let inv = 1.0f32 / std.f32.sqrt(d)
+        Vec3.new(v.x * inv, v.y * inv, v.z * inv)
+    } else {
+        Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+priv fn smo_compare_v3v3(a: Vec3, b: Vec3, limit: f32) -> bool {
+    std.f32.abs(a.x - b.x) <= limit && std.f32.abs(a.y - b.y) <= limit && std.f32.abs(a.z - b.z) <= limit
+}
+
+priv fn smo_calc_tangent_loop(prev: Vec3, next: Vec3) -> (smo_m3, bool) {
+    if smo_compare_v3v3(prev, next, std.f32.EPSILON * 10.0f32) {
+        return (smo_identity_m3(), false)
+    }
+    let r2 = smo_normalize3(smo_cross3(prev, next))
+    let r0 = smo_normalize3(smo_add3(prev, next))
+    let r1 = smo_cross3(r2, r0)
+    (smo_m3_from_cols(r0, r1, r2), true)
+}
+
+priv fn smo_transpose_m3(m: smo_m3) -> smo_m3 {
+    smo_m3 {
+        m00: m.m00
+        m01: m.m10
+        m02: m.m20
+        m10: m.m01
+        m11: m.m11
+        m12: m.m21
+        m20: m.m02
+        m21: m.m12
+        m22: m.m22
+    }
+}
+
+priv fn smo_invert_m3_m3(m: smo_m3) -> Option<smo_m3> {
+    let m00 = m.m00
+    let m01 = m.m01
+    let m02 = m.m02
+    let m10 = m.m10
+    let m11 = m.m11
+    let m12 = m.m12
+    let m20 = m.m20
+    let m21 = m.m21
+    let m22 = m.m22
+
+    let i00 = m11 * m22 - m12 * m21
+    let i01 = (-m01) * m22 + m02 * m21
+    let i02 = m01 * m12 - m02 * m11
+    let i10 = (-m10) * m22 + m12 * m20
+    let i11 = m00 * m22 - m02 * m20
+    let i12 = (-m00) * m12 + m02 * m10
+    let i20 = m10 * m21 - m11 * m20
+    let i21 = (-m00) * m21 + m01 * m20
+    let i22 = m00 * m11 - m01 * m10
+
+    let det = m00 * (m11 * m22 - m12 * m21) - m10 * (m01 * m22 - m02 * m21) + m20 * (m01 * m12 - m02 * m11)
+    if det != 0.0f32 {
+        let inv_det = 1.0f32 / det
+        let out = smo_m3 {
+            m00: i00 * inv_det
+            m01: i01 * inv_det
+            m02: i02 * inv_det
+            m10: i10 * inv_det
+            m11: i11 * inv_det
+            m12: i12 * inv_det
+            m20: i20 * inv_det
+            m21: i21 * inv_det
+            m22: i22 * inv_det
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+priv fn smo_mul_v3_m3v3(m: smo_m3, a: Vec3) -> Vec3 {
+    Vec3.new(
+        (m.m00 * a.x + m.m10 * a.y) + m.m20 * a.z,
+        (m.m01 * a.x + m.m11 * a.y) + m.m21 * a.z,
+        (m.m02 * a.x + m.m12 * a.y) + m.m22 * a.z
+    )
+}
+
+priv fn smo_smooth_corrective_positions(mesh: Mesh, lambda: f32, iterations: u32) -> Vec<Vec3> fails { Error } {
+    let vertex_count = mesh.positions.len()
+    let divisors = smo_corrective_divisors(vertex_count, mesh.edges, lambda)?
+    let coordinates = Vec.with_capacity<Vec3>(vertex_count)
+    let pi = 0u64
+    while pi < vertex_count {
+        coordinates.push(Vec3.from_array(mesh.positions[pi]))
+        pi = pi + 1u64
+    }
+    let it = 0u32
+    while it < iterations {
+        let deltas = Vec.filled<Vec3>(vertex_count, Vec3.new(0.0f32, 0.0f32, 0.0f32))
+        let ei = 0u64
+        let en = mesh.edges.len()
+        while ei < en {
+            let edge = mesh.edges[ei]
+            let a = edge[0u64].to_u64()
+            let b = edge[1u64].to_u64()
+            let edge_dir = smo_sub3(coordinates[b], coordinates[a])
+            deltas[a] = smo_add3(deltas[a], edge_dir)
+            deltas[b] = smo_sub3(deltas[b], edge_dir)
+            ei = ei + 1u64
+        }
+        let vi = 0u64
+        while vi < vertex_count {
+            let d = deltas[vi]
+            let div = divisors[vi]
+            coordinates[vi] = smo_add3(coordinates[vi], Vec3.new(d.x * div, d.y * div, d.z * div))
+            vi = vi + 1u64
+        }
+        it = it + 1u32
+    }
+    coordinates
+}
+
+@derive(Copy, Eq, Show)
+priv struct smo_corner {
+    prev: u32
+    next: u32
+    delta: Vec3
+}
+
+priv fn smo_build_corrective_reconstruct_pass(mesh: Mesh, factor: f32, iterations: u32) -> Pass fails { Error } {
+    let vertex_count = mesh.positions.len()
+    let smooth_rest = smo_smooth_corrective_positions(mesh, factor, iterations)?
+
+    let per_vertex = Vec.with_capacity<Vec<smo_corner>>(vertex_count)
+    let pv = 0u64
+    while pv < vertex_count {
+        per_vertex.push(Vec.new<smo_corner>())
+        pv = pv + 1u64
+    }
+    let fi = 0u64
+    let fn_ = mesh.faces.len()
+    while fi < fn_ {
+        let face = mesh.faces[fi]
+        let corners = face.len()
+        if corners < 3u64 {
+            fail err("smooth: face ${fi} has fewer than three corners")
+        }
+        let vi = 0u64
+        while vi < corners {
+            if face[vi].to_u64() >= vertex_count {
+                fail err("smooth: face ${fi} references a vertex out of range")
+            }
+            vi = vi + 1u64
+        }
+        let corner = 0u64
+        while corner < corners {
+            let current_u32 = face[corner]
+            let previous_u32 = face[(corner + corners - 1u64) % corners]
+            let next_u32 = face[(corner + 1u64) % corners]
+            let current = current_u32.to_u64()
+            let previous = previous_u32.to_u64()
+            let next = next_u32.to_u64()
+
+            let prev_dir = smo_normalize3(smo_sub3(smooth_rest[previous], smooth_rest[current]))
+            let next_dir = smo_normalize3(smo_sub3(smooth_rest[current], smooth_rest[next]))
+            let tangent_pair = smo_calc_tangent_loop(prev_dir, next_dir)
+            let tangent = tangent_pair.0
+            let inverse = match smo_invert_m3_m3(tangent) {
+                .Some(inv) => inv
+                .None => smo_transpose_m3(tangent)
+            }
+            let rest_delta = smo_sub3(Vec3.from_array(mesh.positions[current]), smooth_rest[current])
+            let delta = smo_mul_v3_m3v3(inverse, rest_delta)
+            per_vertex[current].push(smo_corner {
+                prev: previous_u32
+                next: next_u32
+                delta: delta
+            })
+            corner = corner + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    let offsets = Vec.with_capacity<u32>(vertex_count)
+    let counts = Vec.with_capacity<u32>(vertex_count)
+    let prevs = Vec.new<u32>()
+    let nexts = Vec.new<u32>()
+    let deltas = Vec.new<u32>()
+    let vi = 0u64
+    while vi < vertex_count {
+        let entries = per_vertex[vi]
+        offsets.push(smo_to_u32(prevs.len(), "corner offset")?)
+        counts.push(smo_to_u32(entries.len(), "corner count")?)
+        let ei = 0u64
+        let en = entries.len()
+        while ei < en {
+            let entry = entries[ei]
+            prevs.push(entry.prev)
+            nexts.push(entry.next)
+            deltas.push(std.f32.to_bits(entry.delta.x))
+            deltas.push(std.f32.to_bits(entry.delta.y))
+            deltas.push(std.f32.to_bits(entry.delta.z))
+            ei = ei + 1u64
+        }
+        vi = vi + 1u64
+    }
+
+    let data = Vec.filled<u32>(6u64, 0u32)
+    let offsets_base = smo_push_slice(mut data, offsets.view_of())?
+    let counts_base = smo_push_slice(mut data, counts.view_of())?
+    let prev_base = smo_push_slice(mut data, prevs.view_of())?
+    let next_base = smo_push_slice(mut data, nexts.view_of())?
+    let delta_base = smo_push_slice(mut data, deltas.view_of())?
+    data[0u64] = offsets_base
+    data[1u64] = counts_base
+    data[2u64] = prev_base
+    data[3u64] = next_base
+    data[4u64] = delta_base
+    data[5u64] = std.f32.to_bits(1.0f32)
+
+    Pass {
+        kernel: .SmoothReconstruct
+        data: data
+        count: vertex_count
+        repeats: 1u64
+    }
+}
+
+priv fn smooth_build(mesh: Mesh, factor: f32, iterations: u32, axes: [bool; 3], corrective: bool, only_smooth: bool) -> Vec<Pass> fails { Error } {
+    if !std.f32.is_finite(factor) {
+        fail err("smooth: factor must be finite")
+    }
+    if corrective {
+        if !axes[0u64] || !axes[1u64] || !axes[2u64] {
+            fail err("smooth: corrective smooth has no Blender axis mask")
+        }
+    } else if only_smooth {
+        fail err("smooth: only_smooth is only supported by corrective smooth")
+    }
+
+    if iterations == 0u32 {
+        return Vec.new<Pass>()
+    }
+    if !corrective && (factor == 0.0f32 || (!axes[0u64] && !axes[1u64] && !axes[2u64])) {
+        return Vec.new<Pass>()
+    }
+    if mesh.positions.len() == 0u64 {
+        return Vec.new<Pass>()
+    }
+
+    if corrective {
+        let smooth_pass = smo_build_corrective_smooth_pass(mesh, factor, iterations)?
+        if only_smooth {
+            let passes = Vec.with_capacity<Pass>(1u64)
+            passes.push(smooth_pass)
+            passes
+        } else {
+            let reconstruct_pass = smo_build_corrective_reconstruct_pass(mesh, factor, iterations)?
+            let passes = Vec.with_capacity<Pass>(2u64)
+            passes.push(smooth_pass)
+            passes.push(reconstruct_pass)
+            passes
+        }
+    } else {
+        let smooth_pass = smo_build_smooth_pass(mesh, factor, iterations, axes)?
+        let passes = Vec.with_capacity<Pass>(1u64)
+        passes.push(smooth_pass)
+        passes
+    }
+}

@@ -1,0 +1,234 @@
+namespace ba_core.blend_bridge.gn_zones
+
+//! Control-flow zone helpers and persistent per-frame Simulation Zone cache
+//! for the Geometry Nodes interpreter.
+
+/// Scene timing metadata read from Blender's active Scene datablock.
+@derive(Copy)
+pub struct SceneTiming {
+    pub start_frame: i32
+    pub current_frame: f32
+    pub fps: f32
+}
+
+pub fn SceneTiming.default() -> SceneTiming {
+    return SceneTiming {
+        start_frame: 1i32
+        current_frame: 1.0f32
+        fps: 24.0f32
+    }
+}
+
+priv fn scene_timing_of(scene: ba_blend.Value) -> SceneTiming {
+    let start_frame = scene.int("r.sfra").to_i32()
+    let current_frame = scene.int("r.cfra").to_i32().to_f32() + scene.float("r.subframe")
+    let frs_sec = scene.int("r.frs_sec").to_f32()
+    let frs_base = scene.float("r.frs_sec_base")
+    let fps = if frs_sec > 0.0f32 && frs_base > 0.0f32 {
+        frs_sec / frs_base
+    } else if frs_sec > 0.0f32 {
+        frs_sec
+    } else {
+        24.0f32
+    }
+    return SceneTiming {
+        start_frame: start_frame
+        current_frame: current_frame
+        fps: fps
+    }
+}
+
+pub fn SceneTiming.from_blend(file: ba_blend.Blend) -> SceneTiming {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        if globs[0u64].follow("curscene") is .Some(cur) {
+            if cur.ty_eq("Scene") {
+                return scene_timing_of(cur)
+            }
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        return scene_timing_of(scenes[0u64])
+    }
+    return SceneTiming.default()
+}
+
+pub fn SceneTiming.delta_time(t: SceneTiming) -> f32 {
+    if t.fps > 0.0f32 {
+        return 1.0f32 / t.fps
+    }
+    return 1.0f32 / 24.0f32
+}
+
+/// A materialized, self-contained simulation state item (no dangling Field DAGs).
+pub enum SimItem {
+    Geo(Option<ba_core.blend_bridge.mesh_nodes.Geo>)
+    Scalar(ba_core.blend_bridge.nodes_mesh.Scalar)
+    Rotation(math.Quat)
+    Matrix(math.Mat4)
+    Material(u64)
+    Object(u64)
+    Text(str)
+    Menu(i32)
+    Grid(Option<ba_core.blend_bridge.gn_volume.FloatGrid>)
+}
+
+/// Stored per-frame items for one Simulation Zone instance keyed by
+/// `(self_object, tree_old, output_old)`.
+pub struct SimZoneEntry {
+    pub frames: std.BTreeMap<i32, Vec<SimItem>>
+    pub last_frame: Option<i32>
+}
+
+pub fn SimZoneEntry.default() -> SimZoneEntry {
+    return SimZoneEntry {
+        frames: std.BTreeMap.new<i32, Vec<SimItem>>()
+        last_frame: .None
+    }
+}
+
+/// Per-frame cache for Simulation Zones across frame steps.
+pub struct SimulationCache {
+    priv zones: Map<(u64, u64, u64), SimZoneEntry>
+}
+
+pub fn SimulationCache.default() -> SimulationCache {
+    return SimulationCache {
+        zones: Map.new<(u64, u64, u64), SimZoneEntry>()
+    }
+}
+
+/// Prepare the cache for evaluating key at target_frame given start_frame.
+pub fn SimulationCache.prepare(
+    mut s: SimulationCache,
+    key: (u64, u64, u64),
+    start_frame: i32,
+    target_frame: i32,
+) -> Option<(i32, Vec<SimItem>)> {
+    let entry = match s.zones.remove(key) {
+        .Some(e) => e
+        .None => SimZoneEntry.default()
+    }
+    if target_frame <= start_frame {
+        entry.frames.clear()
+        entry.last_frame = .None
+        s.zones.insert(key, move entry)
+        return .None
+    }
+    if entry.last_frame is .Some(last) {
+        if target_frame < last {
+            let removed = entry.frames.range_cloned(
+                std.Bound<i32>.Included { value: target_frame + 1i32 },
+                std.Bound<i32>.Unbounded,
+            )
+            for pair in removed {
+                let _ = entry.frames.remove(pair.0)
+            }
+            let keys = entry.frames.keys_cloned()
+            if keys.len() > 0u64 {
+                entry.last_frame = .Some(keys[keys.len() - 1u64])
+            } else {
+                entry.last_frame = .None
+            }
+        }
+    }
+    let rows = entry.frames.range_cloned(
+        std.Bound<i32>.Unbounded,
+        std.Bound<i32>.Included { value: target_frame },
+    )
+    let result: Option<(i32, Vec<SimItem>)> = .None
+    for pair in move rows {
+        result = .Some(pair)
+    }
+    s.zones.insert(key, move entry)
+    return result
+}
+
+pub fn SimulationCache.store(
+    mut s: SimulationCache,
+    key: (u64, u64, u64),
+    frame: i32,
+    move state: Vec<SimItem>,
+) {
+    let entry = match s.zones.remove(key) {
+        .Some(e) => e
+        .None => SimZoneEntry.default()
+    }
+    entry.frames.insert(frame, move state)
+    entry.last_frame = .Some(frame)
+    s.zones.insert(key, move entry)
+}
+
+pub fn SimulationCache.reset(mut s: SimulationCache) {
+    s.zones.clear()
+}
+
+/// Compute the set of node indices strictly inside a zone delimited by
+/// input_node and output_node.
+pub fn zone_interior_nodes(
+    node_count: u64,
+    input_node: u64,
+    output_node: u64,
+    edges: [(u64, u64)],
+    extra_seeds: [u64],
+) -> Set<u64> {
+    let fwd_adj = Vec.filled<Vec<u64>>(node_count, Vec.new<u64>())
+    let bwd_adj = Vec.filled<Vec<u64>>(node_count, Vec.new<u64>())
+    for edge in edges {
+        let u = edge.0
+        let v = edge.1
+        fwd_adj[u].push(v)
+        bwd_adj[v].push(u)
+    }
+    let from_in = Vec.filled<bool>(node_count, false)
+    let stack = Vec.new<u64>()
+    stack.push(input_node)
+    from_in[input_node] = true
+    for s in extra_seeds {
+        if s < node_count && !from_in[s] {
+            from_in[s] = true
+            stack.push(s)
+        }
+    }
+    while !stack.is_empty() {
+        let u = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        if u != output_node {
+            for v in fwd_adj[u] {
+                if !from_in[v] {
+                    from_in[v] = true
+                    stack.push(v)
+                }
+            }
+        }
+    }
+    let to_out = Vec.filled<bool>(node_count, false)
+    stack.push(output_node)
+    to_out[output_node] = true
+    while !stack.is_empty() {
+        let v = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        if v != input_node {
+            for u in bwd_adj[v] {
+                if !to_out[u] {
+                    to_out[u] = true
+                    stack.push(u)
+                }
+            }
+        }
+    }
+    let inside = Set.new<u64>()
+    for i in 0u64..node_count {
+        if i != input_node && i != output_node && from_in[i] && to_out[i] {
+            let _ = inside.insert(i)
+        }
+    }
+    return inside
+}

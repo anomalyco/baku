@@ -1,0 +1,2499 @@
+namespace ba_hair_gpu
+
+// Deterministic CPU reference implementation of the variable-length CSR
+// coupled Cosserat hair & fur solver and one-shot equilibrium settler.
+// Mirrors shaders/groom.wgsl operation-for-operation for CPU-vs-GPU parity.
+
+/// Deterministic CPU reference coupled Cosserat solver for variable-length hair & fur grooms.
+pub struct CpuGroomSolver {
+    priv bindings: Vec<RootBinding>
+    priv strands: Vec<GpuStrand>
+    priv rest: Vec<GpuRest>
+    priv state: Vec<GpuParticle>
+    priv point_masses: Vec<f64>
+    priv prev_roots: Vec<([f32; 3], [f32; 4])>
+    priv settings: GroomSettings
+    priv grid_buckets: u32
+    priv clump_count: u32
+    priv grid: Vec<i32>
+    priv seg_head: Vec<i32>
+    priv seg_next: Vec<i32>
+    priv seg_acc: Vec<i32>
+    priv scratch: hcpu_StrandScratch
+    priv max_strand_len: u64
+    priv center: [f32; 3]
+    priv max_edge_len: f32
+    priv max_radius: f32
+    priv time: f32
+}
+
+priv struct hcpu_AbaJoint {
+    priv d: [f32; 9]
+    priv i_mat: [f32; 9]
+    priv s_mat: [f32; 9]
+    priv b: [f32; 3]
+    priv w: [f32; 3]
+}
+
+@derive(Copy)
+priv struct hcpu_CachedSegPlane {
+    priv active: bool
+    priv s: f32
+    priv plane_d: f32
+    priv normal: [f32; 3]
+    priv velocity: [f32; 3]
+}
+
+priv struct hcpu_StrandScratch {
+    priv aba: Vec<hcpu_AbaJoint>
+    priv x_cur: Vec<[f32; 3]>
+    priv cert_gap: Vec<f32>
+    priv seg_planes: Vec<[hcpu_CachedSegPlane; 2]>
+    priv before: Vec<[f32; 3]>
+}
+
+priv struct hcpu_SubstepCtx {
+    priv settings: GroomSettings
+    priv wind: [f32; 3]
+    priv center: [f32; 3]
+    priv h: f32
+    priv inv_frame_dt: f32
+    priv grid_buckets: u32
+    priv clump_count: u32
+    priv clump_off: u64
+    priv mesh_max_depth: f32
+    priv has_colliders: bool
+}
+
+priv fn hcpu_aba_joint_default() -> hcpu_AbaJoint {
+    hcpu_AbaJoint {
+        d: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        i_mat: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        s_mat: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        b: [0.0f32, 0.0f32, 0.0f32]
+        w: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn hcpu_cached_seg_plane_default() -> hcpu_CachedSegPlane {
+    hcpu_CachedSegPlane {
+        active: false
+        s: 0.0f32
+        plane_d: 0.0f32
+        normal: [0.0f32, 0.0f32, 0.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn hcpu_strand_scratch_new(max_len: u64) -> hcpu_StrandScratch {
+    let aba: Vec<hcpu_AbaJoint> = Vec.with_capacity<hcpu_AbaJoint>(max_len)
+    for _ in 0u64..max_len {
+        aba.push(hcpu_aba_joint_default())
+    }
+    let seg_planes: Vec<[hcpu_CachedSegPlane; 2]> = Vec.with_capacity<[hcpu_CachedSegPlane; 2]>(max_len)
+    for _ in 0u64..max_len {
+        seg_planes.push([hcpu_cached_seg_plane_default(), hcpu_cached_seg_plane_default()])
+    }
+    hcpu_StrandScratch {
+        aba: aba
+        x_cur: Vec.filled<[f32; 3]>(max_len, v3_zero())
+        cert_gap: Vec.filled<f32>(max_len, 0.0f32)
+        seg_planes: seg_planes
+        before: Vec.filled<[f32; 3]>(max_len, v3_zero())
+    }
+}
+
+priv fn hcpu_merge_diag(mut a: GroomDiagnostics, b: GroomDiagnostics) {
+    a.peak_strain = std.f32.max(a.peak_strain, b.peak_strain)
+    a.max_penetration = std.f32.max(a.max_penetration, b.max_penetration)
+    a.max_disp = std.f32.max(a.max_disp, b.max_disp)
+    a.max_speed = std.f32.max(a.max_speed, b.max_speed)
+    a.contacts = a.contacts.saturating_add(b.contacts)
+}
+
+priv fn hcpu_slip_delta(u: [f32; 3], beta: f32, h: f32) -> [f32; 3] {
+    let len = v3_len(u)
+    if len <= 1.0e-12f32 || beta <= 0.0f32 {
+        return v3_zero()
+    }
+    v3_scale(u, 1.0f32 - 2.0f32 / (1.0f32 + std.f32.sqrt(1.0f32 + 4.0f32 * h * beta * len)))
+}
+
+priv fn hcpu_qmul_raw(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let av = [a[0], a[1], a[2]]
+    let bv = [b[0], b[1], b[2]]
+    let v = v3_add(v3_add(v3_scale(av, b[3]), v3_scale(bv, a[3])), v3_cross(av, bv))
+    [v[0], v[1], v[2], a[3] * b[3] - v3_dot(av, bv)]
+}
+
+priv fn hcpu_qconj_raw(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+priv fn hcpu_qnorm_raw(q: [f32; 4]) -> [f32; 4] {
+    let l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if l2 > 1.0e-20f32 {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+priv fn hcpu_qrot(q: [f32; 4], x: [f32; 3]) -> [f32; 3] {
+    let qv = [q[0], q[1], q[2]]
+    let inner = v3_add(v3_cross(qv, x), v3_scale(x, q[3]))
+    v3_add(x, v3_scale(v3_cross(qv, inner), 2.0f32))
+}
+
+priv fn hcpu_qrot_z(q: [f32; 4]) -> [f32; 3] {
+    hcpu_qrot(q, [0.0f32, 0.0f32, 1.0f32])
+}
+
+priv fn hcpu_qlog(q_in: [f32; 4]) -> [f32; 3] {
+    let q = q_in
+    if q[3] < 0.0f32 {
+        q = [-q[0], -q[1], -q[2], -q[3]]
+    }
+    let v = [q[0], q[1], q[2]]
+    let sn = v3_len(v)
+    if sn < 1.0e-7f32 {
+        v3_scale(v, 2.0f32)
+    } else {
+        v3_scale(v, 2.0f32 * std.f32.atan2(sn, q[3]) / sn)
+    }
+}
+
+priv fn hcpu_qexp(v: [f32; 3]) -> [f32; 4] {
+    let ang = v3_len(v)
+    if ang < 1.0e-7f32 {
+        hcpu_qnorm_raw([0.5f32 * v[0], 0.5f32 * v[1], 0.5f32 * v[2], 1.0f32])
+    } else {
+        let half = 0.5f32 * ang
+        let sc = std.f32.sin_cos(half)
+        let sa = sc.0
+        let ca = sc.1
+        let s = sa / ang
+        [v[0] * s, v[1] * s, v[2] * s, ca]
+    }
+}
+
+priv fn hcpu_qswing_z(q: [f32; 4], dir: [f32; 3]) -> [f32; 4] {
+    let v = hcpu_qrot_z(q)
+    let c = v3_cross(v, dir)
+    let sn = v3_len(c)
+    let d = v3_dot(v, dir)
+    if sn < 1.0e-7f32 {
+        if d >= 0.0f32 {
+            return q
+        }
+        return hcpu_qnorm_raw(hcpu_qmul_raw(q, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    }
+    let a = 0.5f32 * std.f32.atan2(sn, d)
+    let sc = std.f32.sin_cos(a)
+    let sa = sc.0
+    let ca = sc.1
+    let r = [c[0] * (sa / sn), c[1] * (sa / sn), c[2] * (sa / sn), ca]
+    hcpu_qnorm_raw(hcpu_qmul_raw(r, q))
+}
+
+priv fn hcpu_ortho_tangent(n: [f32; 3]) -> [f32; 3] {
+    let alt = if std.f32.abs(n[0]) < 0.9f32 { [1.0f32, 0.0f32, 0.0f32] } else { [0.0f32, 1.0f32, 0.0f32] }
+    safe_unit(v3_cross(n, alt), [1.0f32, 0.0f32, 0.0f32])
+}
+
+priv fn hcpu_skew(r: [f32; 3]) -> [f32; 9] {
+    m3_from_cols(
+        [0.0f32, r[2], -r[1]],
+        [-r[2], 0.0f32, r[0]],
+        [r[1], -r[0], 0.0f32],
+    )
+}
+
+priv fn hcpu_m3_zero() -> [f32; 9] {
+    [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn hcpu_outer(a: [f32; 3], b: [f32; 3]) -> [f32; 9] {
+    m3_outer(a, b)
+}
+
+priv fn hcpu_sym3(m: [f32; 9]) -> [f32; 9] {
+    m3_scale(m3_add(m, m3_transpose(m)), 0.5f32)
+}
+
+priv fn hcpu_inv_spd3(a: [f32; 9]) -> [f32; 9] {
+    let d0 = std.f32.max(a[0], 1.0e-20f32)
+    let d1 = std.f32.max(a[4], 1.0e-20f32)
+    let d2 = std.f32.max(a[8], 1.0e-20f32)
+    let s0 = 1.0f32 / std.f32.sqrt(d0)
+    let s1 = 1.0f32 / std.f32.sqrt(d1)
+    let s2 = 1.0f32 / std.f32.sqrt(d2)
+    let b00 = 1.0f32
+    let b11 = 1.0f32
+    let b22 = 1.0f32
+    let b01 = a[3] * s0 * s1
+    let b02 = a[6] * s0 * s2
+    let b12 = a[7] * s1 * s2
+
+    let c00 = b11 * b22 - b12 * b12
+    let c01 = b02 * b12 - b01 * b22
+    let c02 = b01 * b12 - b02 * b11
+    let c11 = b00 * b22 - b02 * b02
+    let c12 = b01 * b02 - b00 * b12
+    let c22 = b00 * b11 - b01 * b01
+    let det = b00 * c00 + b01 * c01 + b02 * c02
+    if !std.f32.is_finite(det) || det <= 1.0e-12f32 {
+        let reg = 1.0f32 + 1.0e-4f32
+        let rc00 = reg * reg - b12 * b12
+        let rc01 = b02 * b12 - b01 * reg
+        let rc02 = b01 * b12 - b02 * reg
+        let rc11 = reg * reg - b02 * b02
+        let rc12 = b01 * b02 - reg * b12
+        let rc22 = reg * reg - b01 * b01
+        let rdet = reg * rc00 + b01 * rc01 + b02 * rc02
+        if !std.f32.is_finite(rdet) || rdet <= 1.0e-12f32 {
+            return m3_from_diag([s0 * s0, s1 * s1, s2 * s2])
+        }
+        let inv = 1.0f32 / rdet
+        return m3_from_cols(
+            [rc00 * s0 * s0 * inv, rc01 * s0 * s1 * inv, rc02 * s0 * s2 * inv],
+            [rc01 * s0 * s1 * inv, rc11 * s1 * s1 * inv, rc12 * s1 * s2 * inv],
+            [rc02 * s0 * s2 * inv, rc12 * s1 * s2 * inv, rc22 * s2 * s2 * inv],
+        )
+    }
+    let inv = 1.0f32 / det
+    m3_from_cols(
+        [c00 * s0 * s0 * inv, c01 * s0 * s1 * inv, c02 * s0 * s2 * inv],
+        [c01 * s0 * s1 * inv, c11 * s1 * s1 * inv, c12 * s1 * s2 * inv],
+        [c02 * s0 * s2 * inv, c12 * s1 * s2 * inv, c22 * s2 * s2 * inv],
+    )
+}
+
+priv fn hcpu_project_sphere_plane(
+    a: [f32; 3],
+    p_ftl: [f32; 3],
+    prev_p: [f32; 3],
+    l: f32,
+    n: [f32; 3],
+    pen: f32,
+    cv: [f32; 3],
+    h: f32,
+    mu_s: f32,
+    mu_k: f32,
+) -> [f32; 3] {
+    let c = v3_add(p_ftl, v3_scale(n, pen))
+    let d_a = v3_dot(v3_sub(a, c), n)
+    if std.f32.abs(d_a) < l {
+        let p_on = apply_coulomb(c, prev_p, cv, n, pen, h, mu_s, mu_k)
+        let diff = v3_sub(p_on, a)
+        let tang = v3_sub(diff, v3_scale(n, v3_dot(diff, n)))
+        let r_t = std.f32.sqrt(std.f32.max(l * l - d_a * d_a, 0.0f32))
+        v3_add(
+            v3_sub(a, v3_scale(n, d_a)),
+            v3_scale(safe_unit(tang, hcpu_ortho_tangent(n)), r_t),
+        )
+    } else if d_a <= -l {
+        v3_add(a, v3_scale(n, l))
+    } else {
+        p_ftl
+    }
+}
+
+priv fn hcpu_eff_inv_mass(r: GpuRest, h2: f32, m_scale: f32) -> f32 {
+    if r.inv_mass == 0.0f32 {
+        return 0.0f32
+    }
+    let m_eff = std.f32.max(r.stiff[2] * m_scale, 1.0e-20f32) * (1.0f32 + h2 * r.omega0[3])
+    1.0f32 / m_eff
+}
+
+priv fn hcpu_project_edge_slice(mut state: [GpuParticle], rest: [GpuRest], i0: u64) {
+    let i1 = i0 + 1u64
+    let l = rest[i1].rest_len
+    let w0 = rest[i0].inv_mass
+    let w1 = rest[i1].inv_mass
+    let wsum = w0 + w1
+    if wsum <= 0.0f32 {
+        return
+    }
+    let x0 = [state[i0].pos[0], state[i0].pos[1], state[i0].pos[2]]
+    let x1 = [state[i1].pos[0], state[i1].pos[1], state[i1].pos[2]]
+    let d = v3_sub(x1, x0)
+    let dist = v3_len(d)
+    if dist <= 1.0e-12f32 {
+        return
+    }
+    let corr = v3_scale(d, (dist - l) / (dist * wsum))
+    let nx0 = v3_add(x0, v3_scale(corr, w0))
+    let nx1 = v3_sub(x1, v3_scale(corr, w1))
+    state[i0].pos[0] = nx0[0]
+    state[i0].pos[1] = nx0[1]
+    state[i0].pos[2] = nx0[2]
+    state[i1].pos[0] = nx1[0]
+    state[i1].pos[1] = nx1[1]
+    state[i1].pos[2] = nx1[2]
+}
+
+priv fn hcpu_solve_aba_slice(
+    mut state: [GpuParticle],
+    rest: [GpuRest],
+    mut scratch: hcpu_StrandScratch,
+    l_ref: f32,
+    pin: [f32; 3],
+    q_root: [f32; 4],
+    h2: f32,
+) {
+    let len = state.len()
+    let n_edges = len - 1u64
+    let inv_l = 1.0f32 / std.f32.max(l_ref, 1.0e-9f32)
+
+    scratch.x_cur[0] = pin
+    for e in 0u64..n_edges {
+        let q = state[e].prev_quat
+        state[e].quat = q
+        let l = rest[e + 1u64].rest_len
+        scratch.x_cur[e + 1u64] = v3_add(scratch.x_cur[e], v3_scale(hcpu_qrot_z(q), l))
+    }
+
+    for _ in 0u64..2u64 {
+        let i_plus = hcpu_m3_zero()
+        let s_plus = hcpu_m3_zero()
+        let m_plus = hcpu_m3_zero()
+        let pw_plus = v3_zero()
+        let pu_plus = v3_zero()
+        let f_cum = v3_zero()
+
+        let er = n_edges
+        while er > 0u64 {
+            er = er - 1u64
+            let e = er
+            let re = rest[e]
+            let rn = rest[e + 1u64]
+            let alpha = rn.stiff[2]
+            let x_star = [state[e + 1u64].pos[0], state[e + 1u64].pos[1], state[e + 1u64].pos[2]]
+            let d_i = v3_scale(v3_sub(x_star, scratch.x_cur[e + 1u64]), inv_l)
+
+            m_plus = m3_add(m_plus, m3_from_diag([alpha, alpha, alpha]))
+            let fd = v3_scale(d_i, alpha)
+            pu_plus = v3_add(pu_plus, fd)
+            f_cum = v3_add(f_cum, fd)
+
+            let r = v3_scale(v3_sub(scratch.x_cur[e + 1u64], scratch.x_cur[e]), inv_l)
+            let r_mat = hcpu_skew(r)
+            let s_e = m3_add(s_plus, m3_mul(r_mat, m_plus))
+            let tmp_i = m3_add(i_plus, m3_mul(r_mat, m3_transpose(s_plus)))
+            tmp_i = m3_sub(tmp_i, m3_mul(s_plus, r_mat))
+            tmp_i = m3_sub(tmp_i, m3_mul(m3_mul(r_mat, m_plus), r_mat))
+            let i_e = hcpu_sym3(tmp_i)
+            let pw_e = v3_add(pw_plus, v3_cross(r, pu_plus))
+            let pu_e = pu_plus
+
+            let i_rot = std.f32.max(re.stiff[3], 1.0e-6f32)
+            i_e = m3_add(i_e, m3_from_diag([i_rot, i_rot, i_rot]))
+
+            let g_stiff = v3_dot(r, f_cum)
+            if g_stiff > 0.0f32 {
+                let t_e = safe_unit(r, [0.0f32, 0.0f32, 1.0f32])
+                let proj = m3_sub(m3_identity(), hcpu_outer(t_e, t_e))
+                i_e = m3_add(i_e, m3_scale(proj, g_stiff))
+            }
+
+            let q_prev = if e == 0u64 { q_root } else { state[e - 1u64].quat }
+            let q_cur = state[e].quat
+            let theta = hcpu_qlog(hcpu_qmul_raw(hcpu_qconj_raw(q_prev), q_cur))
+            let theta0 = [re.omega0[0], re.omega0[1], re.omega0[2]]
+            let dth = v3_sub(theta, theta0)
+            let kb = re.stiff[0] * h2
+            let kt = re.stiff[1] * h2
+            let tau_loc = [kb * dth[0], kb * dth[1], kt * dth[2]]
+            let tau = hcpu_qrot(q_prev, tau_loc)
+            let axis = hcpu_qrot_z(q_prev)
+            let k_mat = m3_add(
+                m3_from_diag([kb, kb, kb]),
+                m3_scale(hcpu_outer(axis, axis), kt - kb),
+            )
+
+            let d_mat = hcpu_inv_spd3(m3_add(i_e, k_mat))
+            let bv = v3_sub(pw_e, tau)
+            scratch.aba[e] = hcpu_AbaJoint {
+                d: d_mat
+                i_mat: i_e
+                s_mat: s_e
+                b: bv
+                w: v3_zero()
+            }
+
+            let kd = m3_mul(k_mat, d_mat)
+            let id = m3_mul(i_e, d_mat)
+            i_plus = hcpu_sym3(m3_mul(kd, i_e))
+            s_plus = m3_mul(kd, s_e)
+            let st = m3_transpose(s_e)
+            let m_next = hcpu_sym3(m3_sub(m_plus, m3_mul(st, m3_mul(d_mat, s_e))))
+            m_next[0] = std.f32.max(m_next[0], 0.0f32)
+            m_next[4] = std.f32.max(m_next[4], 0.0f32)
+            m_next[8] = std.f32.max(m_next[8], 0.0f32)
+            m_plus = m_next
+            pw_plus = v3_add(m3_mul_v3(kd, pw_e), m3_mul_v3(id, tau))
+            pu_plus = v3_sub(pu_e, m3_mul_v3(st, m3_mul_v3(d_mat, bv)))
+        }
+
+        let w_prev = v3_zero()
+        let u_cur = v3_zero()
+        let max_w = 0.0f32
+        for e in 0u64..n_edges {
+            let d_mat = scratch.aba[e].d
+            let i_mat = scratch.aba[e].i_mat
+            let s_mat = scratch.aba[e].s_mat
+            let bv = scratch.aba[e].b
+            let rhs = v3_sub(v3_sub(bv, m3_mul_v3(i_mat, w_prev)), m3_mul_v3(s_mat, u_cur))
+            let dtheta = m3_mul_v3(d_mat, rhs)
+            let w = v3_add(w_prev, dtheta)
+            let r = v3_scale(v3_sub(scratch.x_cur[e + 1u64], scratch.x_cur[e]), inv_l)
+            u_cur = v3_add(u_cur, v3_cross(w, r))
+            w_prev = w
+            scratch.aba[e].w = w
+            max_w = std.f32.max(max_w, v3_len(w))
+        }
+
+        if !std.f32.is_finite(max_w) {
+            break
+        }
+        let step_scale = if max_w > 0.75f32 { 0.75f32 / max_w } else { 1.0f32 }
+        for e in 0u64..n_edges {
+            let w = v3_scale(scratch.aba[e].w, step_scale)
+            let q = hcpu_qnorm_raw(hcpu_qmul_raw(hcpu_qexp(w), state[e].quat))
+            state[e].quat = q
+            let l = rest[e + 1u64].rest_len
+            scratch.x_cur[e + 1u64] = v3_add(scratch.x_cur[e], v3_scale(hcpu_qrot_z(q), l))
+        }
+        if max_w < 1.0e-6f32 {
+            break
+        }
+    }
+
+    for i in 1u64..len {
+        let p = scratch.x_cur[i]
+        state[i].pos[0] = p[0]
+        state[i].pos[1] = p[1]
+        state[i].pos[2] = p[2]
+    }
+}
+
+priv fn hcpu_apply_seg_plane(
+    mut state: [GpuParticle],
+    rest: [GpuRest],
+    e: u64,
+    a: [f32; 3],
+    b: [f32; 3],
+    seg_s: f32,
+    normal: [f32; 3],
+    velocity: [f32; 3],
+    pen: f32,
+) -> bool {
+    let i0 = e
+    let i1 = e + 1u64
+    let w0 = rest[i0].inv_mass
+    let w1 = rest[i1].inv_mass
+    let c1 = if w0 == 0.0f32 { std.f32.max(seg_s, 0.05f32) } else { seg_s }
+    let c0 = 1.0f32 - c1
+    let denom = w0 * c0 * c0 + w1 * c1 * c1
+    if denom <= 1.0e-12f32 {
+        return false
+    }
+    let delta = v3_scale(normal, pen / denom)
+    if w0 > 0.0f32 {
+        let na = v3_add(a, v3_scale(delta, w0 * c0))
+        state[i0].pos[0] = na[0]
+        state[i0].pos[1] = na[1]
+        state[i0].pos[2] = na[2]
+        state[i0].prev_pos[3] = state[i0].prev_pos[3] + pen * c0
+        if state[i0].ang_vel[3] < 0.5f32 {
+            state[i0].vel = [normal[0], normal[1], normal[2], v3_dot(na, normal)]
+            state[i0].ang_vel = [velocity[0], velocity[1], velocity[2], 2.0f32]
+        } else if c0 > 0.1f32 {
+            state[i0].ang_vel[3] = 2.0f32
+        }
+    }
+    if w1 > 0.0f32 {
+        let nb = v3_add(b, v3_scale(delta, w1 * c1))
+        state[i1].pos[0] = nb[0]
+        state[i1].pos[1] = nb[1]
+        state[i1].pos[2] = nb[2]
+        state[i1].prev_pos[3] = state[i1].prev_pos[3] + pen * c1
+        if state[i1].ang_vel[3] < 0.5f32 {
+            state[i1].vel = [normal[0], normal[1], normal[2], v3_dot(nb, normal)]
+            state[i1].ang_vel = [velocity[0], velocity[1], velocity[2], 2.0f32]
+        } else if c1 > 0.1f32 {
+            state[i1].ang_vel[3] = 2.0f32
+        }
+    }
+    true
+}
+
+priv fn hcpu_solve_one_strand_substep(
+    st: GpuStrand,
+    rt: GpuRoot,
+    rest: [GpuRest],
+    mut state: [GpuParticle],
+    ctx: hcpu_SubstepCtx,
+    colliders: Colliders,
+    fields: [ForceField],
+    grid: [i32],
+    mut scratch: hcpu_StrandScratch,
+    sim_time: f32,
+    t0: f32,
+    t1: f32,
+    vel_reset: bool,
+    exact_pen: bool,
+) -> GroomDiagnostics {
+    let s = ctx.settings.clone()
+    let h = ctx.h
+    let h2 = h * h
+    let inv_frame_dt = ctx.inv_frame_dt
+    let gravity = s.gravity
+    let lin_damp = std.f32.exp(-h * s.damping)
+    let drag_base = s.air_density / (s.density * std.f32.PI)
+    let drag_n = drag_base * s.normal_drag
+    let drag_t = drag_base * s.tangent_drag
+    let eulerian = s.interaction.has_eulerian()
+    let cell_size = s.interaction.cell_size
+    let inv_cell = 1.0f32 / cell_size
+    let mask = ctx.grid_buckets - 1u32
+    let fric_blend = 1.0f32 - std.f32.exp(-s.interaction.friction * h)
+    let has_colliders = ctx.has_colliders
+
+    let len = state.len()
+    let n_edges = len - 1u64
+    let p0 = [rt.prev_pos[0], rt.prev_pos[1], rt.prev_pos[2]]
+    let p1 = [rt.curr_pos[0], rt.curr_pos[1], rt.curr_pos[2]]
+    let pin = v3_lerp(p0, p1, t1)
+    let q_root = hcpu_qnorm_raw([
+        rt.prev_q[0] + (rt.curr_q[0] - rt.prev_q[0]) * t1,
+        rt.prev_q[1] + (rt.curr_q[1] - rt.prev_q[1]) * t1,
+        rt.prev_q[2] + (rt.curr_q[2] - rt.prev_q[2]) * t1,
+        rt.prev_q[3] + (rt.curr_q[3] - rt.prev_q[3]) * t1,
+    ])
+
+    // 1. Save root & predict unconstrained positions x_star.
+    let pos0 = state[0].pos
+    state[0].prev_pos = pos0
+    state[0].pos[0] = pin[0]
+    state[0].pos[1] = pin[1]
+    state[0].pos[2] = pin[2]
+
+    for i in 1u64..len {
+        let r = rest[i]
+        let old_pos = [state[i].pos[0], state[i].pos[1], state[i].pos[2]]
+        let pp = [state[i - 1u64].prev_pos[0], state[i - 1u64].prev_pos[1], state[i - 1u64].prev_pos[2]]
+        let prev_parent = pp
+        state[i].prev_pos = [old_pos[0], old_pos[1], old_pos[2], 0.0f32]
+
+        let v = if vel_reset {
+            v3_zero()
+        } else {
+            [state[i].vel[0], state[i].vel[1], state[i].vel[2]]
+        }
+        let acc = gravity
+        for fi in 0u64..fields.len() {
+            let f = fields[fi]
+            acc = v3_add(acc, ForceField.eval(f, old_pos))
+        }
+
+        if eulerian {
+            let ix = std.f32.floor(old_pos[0] * inv_cell).to_i32()
+            let iy = std.f32.floor(old_pos[1] * inv_cell).to_i32()
+            let iz = std.f32.floor(old_pos[2] * inv_cell).to_i32()
+            let base = hash_cell(ix, iy, iz, mask) * 8u64
+            let rho = grid[base].to_f32() / GRID_MASS_SCALE
+            if rho > 1.0e-4f32 {
+                let cell_center = [
+                    (ix.to_f32() + 0.5f32) * cell_size,
+                    (iy.to_f32() + 0.5f32) * cell_size,
+                    (iz.to_f32() + 0.5f32) * cell_size,
+                ]
+                let com_rel = [
+                    grid[base + 4u64].to_f32(),
+                    grid[base + 5u64].to_f32(),
+                    grid[base + 6u64].to_f32(),
+                ]
+                let com = v3_add(cell_center, v3_div(com_rel, v3_splat(rho * GRID_POS_SCALE)))
+                if s.interaction.friction > 0.0f32 {
+                    let v_mean = v3_div(
+                        [
+                            grid[base + 1u64].to_f32(),
+                            grid[base + 2u64].to_f32(),
+                            grid[base + 3u64].to_f32(),
+                        ],
+                        v3_splat(rho * GRID_VEL_SCALE),
+                    )
+                    v = v3_add(v, v3_scale(v3_sub(v_mean, v), fric_blend))
+                }
+                if s.interaction.repulsion > 0.0f32 && rho > s.interaction.target_density {
+                    let rxp = grid[hash_cell(ix + 1i32, iy, iz, mask) * 8u64].to_f32() / GRID_MASS_SCALE
+                    let rxm = grid[hash_cell(ix - 1i32, iy, iz, mask) * 8u64].to_f32() / GRID_MASS_SCALE
+                    let ryp = grid[hash_cell(ix, iy + 1i32, iz, mask) * 8u64].to_f32() / GRID_MASS_SCALE
+                    let rym = grid[hash_cell(ix, iy - 1i32, iz, mask) * 8u64].to_f32() / GRID_MASS_SCALE
+                    let rzp = grid[hash_cell(ix, iy, iz + 1i32, mask) * 8u64].to_f32() / GRID_MASS_SCALE
+                    let rzm = grid[hash_cell(ix, iy, iz - 1i32, mask) * 8u64].to_f32() / GRID_MASS_SCALE
+                    let grad = v3_scale([rxp - rxm, ryp - rym, rzp - rzm], 0.5f32)
+                    let away = safe_unit(v3_sub(old_pos, com), v3_zero())
+                    let push = v3_add(v3_neg(grad), v3_scale(away, 0.5f32))
+                    let plen = v3_len(push)
+                    if plen > 4.0f32 {
+                        push = v3_scale(push, 4.0f32 / plen)
+                    }
+                    let excess = rho - s.interaction.target_density
+                    acc = v3_add(acc, v3_scale(push, s.interaction.repulsion * excess))
+                }
+                if s.interaction.cohesion > 0.0f32 && rho > 1.0f32 {
+                    acc = v3_add(acc, v3_scale(v3_sub(com, old_pos), s.interaction.cohesion))
+                }
+            }
+            if s.interaction.clump > 0.0f32 && st.clump_id < ctx.clump_count {
+                let bin = std.num.min((r.u * CLUMP_BINS.to_f32()).to_u64(), CLUMP_BINS - 1u64)
+                let cb = ctx.clump_off + (st.clump_id.to_u64() * CLUMP_BINS + bin) * 4u64
+                let cm = grid[cb].to_f32() / GRID_MASS_SCALE
+                if cm > 1.0e-4f32 {
+                    let cpos = v3_add(
+                        ctx.center,
+                        v3_div(
+                            [
+                                grid[cb + 1u64].to_f32(),
+                                grid[cb + 2u64].to_f32(),
+                                grid[cb + 3u64].to_f32(),
+                            ],
+                            v3_splat(cm * GRID_POS_SCALE),
+                        ),
+                    )
+                    acc = v3_add(acc, v3_scale(v3_sub(cpos, old_pos), s.interaction.clump * r.u))
+                }
+            }
+        }
+
+        // Anisotropic aerodynamic drag + 3D curl-noise wind.
+        if s.air_density > 0.0f32 {
+            let air = ctx.wind
+            if s.wind_turbulence > 0.0f32 {
+                air = v3_add(
+                    air,
+                    v3_scale(
+                        curl_noise_3d(v3_scale(old_pos, s.wind_frequency), sim_time * s.wind_speed),
+                        s.wind_turbulence,
+                    ),
+                )
+            }
+            let tang = safe_unit(v3_sub(old_pos, prev_parent), [0.0f32, 0.0f32, -1.0f32])
+            let rel = v3_sub(air, v)
+            let rel_t = v3_scale(tang, v3_dot(rel, tang))
+            let rel_n = v3_sub(rel, rel_t)
+            let rad = std.f32.max(r.radius, 1.0e-5f32)
+            let dv = v3_add(
+                hcpu_slip_delta(rel_t, drag_t / rad, h),
+                hcpu_slip_delta(rel_n, drag_n / rad, h),
+            )
+            v = v3_add(v, dv)
+        }
+        v = v3_add(v3_scale(v, lin_damp), v3_scale(acc, h))
+
+        let pred = v3_add(old_pos, v3_scale(v, h))
+        state[i].pos[0] = pred[0]
+        state[i].pos[1] = pred[1]
+        state[i].pos[2] = pred[2]
+        state[i].vel = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        state[i].ang_vel = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    for e in 0u64..n_edges {
+        let q = state[e].quat
+        state[e].prev_quat = q
+    }
+    state[0].ang_vel = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    // 2. Exact O(N) coupled Implicit ABA Cosserat-rod solve.
+    hcpu_solve_aba_slice(mut state, rest, mut scratch, st.l_ref, pin, q_root, h2)
+
+    // 3. Vertex + continuous segment-vs-triangle/edge collision + inextensible polish.
+    let touched_any = false
+    if has_colliders {
+        let has_mesh = if colliders.mesh is .Some(m) { !m.is_empty() } else { false }
+        scratch.cert_gap[0] = 0.0f32
+        for i in 1u64..len {
+            let clearance = rest[i].radius + s.margin
+            let prev_p = [state[i].prev_pos[0], state[i].prev_pos[1], state[i].prev_pos[2]]
+            let cur_p = [state[i].pos[0], state[i].pos[1], state[i].pos[2]]
+            let hit = query_contact(colliders, prev_p, cur_p, clearance, t0, t1, inv_frame_dt)
+            let cap = if has_mesh {
+                std.f32.max(std.f32.max(clearance, ctx.mesh_max_depth) - clearance, 0.0f32)
+            } else {
+                std.f32.INFINITY
+            }
+            scratch.cert_gap[i] = std.f32.min(hit.gap, cap)
+            if hit.gap < 0.025f32 {
+                let plane_d = v3_dot(cur_p, hit.normal) - hit.gap
+                state[i].vel = [hit.normal[0], hit.normal[1], hit.normal[2], plane_d]
+                state[i].ang_vel = [hit.velocity[0], hit.velocity[1], hit.velocity[2], 1.0f32]
+            }
+        }
+        for e in 0u64..n_edges {
+            let sp = scratch.seg_planes[e]
+            sp[0].active = false
+            sp[1].active = false
+            scratch.seg_planes[e] = sp
+        }
+
+        let iterations = s.iterations.to_u64()
+        for it in 0u64..iterations {
+            let iter_hit = false
+
+            // a) Cached vertex contact planes.
+            for i in 1u64..len {
+                if state[i].ang_vel[3] > 0.5f32 {
+                    let cn = [state[i].vel[0], state[i].vel[1], state[i].vel[2]]
+                    let plane_d = state[i].vel[3]
+                    let p = [state[i].pos[0], state[i].pos[1], state[i].pos[2]]
+                    let gap = v3_dot(p, cn) - plane_d
+                    if gap < 0.0f32 {
+                        let pen = -gap
+                        p = v3_add(p, v3_scale(cn, pen))
+                        state[i].pos[0] = p[0]
+                        state[i].pos[1] = p[1]
+                        state[i].pos[2] = p[2]
+                        state[i].prev_pos[3] = state[i].prev_pos[3] + pen
+                        state[i].ang_vel[3] = 2.0f32
+                        iter_hit = true
+                    }
+                }
+            }
+
+            // b) Continuous segment-vs-triangle/edge collision (red-black, barycentric (1-s, s)).
+            for parity in 0u64..2u64 {
+                let e = parity
+                while e < n_edges {
+                    let a = [state[e].pos[0], state[e].pos[1], state[e].pos[2]]
+                    let b = [state[e + 1u64].pos[0], state[e + 1u64].pos[1], state[e + 1u64].pos[2]]
+                    if it == 0u64 {
+                        let l = rest[e + 1u64].rest_len
+                        let prev_a = [state[e].prev_pos[0], state[e].prev_pos[1], state[e].prev_pos[2]]
+                        let prev_b = [state[e + 1u64].prev_pos[0], state[e + 1u64].prev_pos[1], state[e + 1u64].prev_pos[2]]
+                        let half_l = 0.5f32 * l + 1.0e-3f32
+                        let moved = std.f32.max(v3_distance(a, prev_a), v3_distance(b, prev_b))
+                        let cert_clear = if e > 0u64 {
+                            scratch.cert_gap[e] > half_l + moved
+                                && scratch.cert_gap[e + 1u64] > half_l + moved
+                        } else {
+                            scratch.cert_gap[1] > l + 1.0e-3f32 + moved
+                        }
+                        if !cert_clear {
+                            let ca = rest[e].radius + s.margin
+                            let cb = rest[e + 1u64].radius + s.margin
+                            let sh = query_segment_contact(
+                                colliders,
+                                prev_a,
+                                prev_b,
+                                a,
+                                b,
+                                ca,
+                                cb,
+                                t0,
+                                t1,
+                                inv_frame_dt,
+                            )
+                            if sh.gap < 0.0f32 {
+                                let cp = v3_lerp(a, b, sh.s)
+                                scratch.seg_planes[e][0] = hcpu_CachedSegPlane {
+                                    active: true
+                                    s: sh.s
+                                    plane_d: v3_dot(cp, sh.normal) - sh.gap
+                                    normal: sh.normal
+                                    velocity: sh.velocity
+                                }
+                                if hcpu_apply_seg_plane(
+                                    mut state,
+                                    rest,
+                                    e,
+                                    a,
+                                    b,
+                                    sh.s,
+                                    sh.normal,
+                                    sh.velocity,
+                                    -sh.gap,
+                                ) {
+                                    iter_hit = true
+                                }
+                            }
+                        }
+                    } else {
+                        let ca_p = a
+                        let cb_p = b
+                        if it == 1u64 && scratch.seg_planes[e][0].active {
+                            let prev_a = [state[e].prev_pos[0], state[e].prev_pos[1], state[e].prev_pos[2]]
+                            let prev_b = [state[e + 1u64].prev_pos[0], state[e + 1u64].prev_pos[1], state[e + 1u64].prev_pos[2]]
+                            let ca = rest[e].radius + s.margin
+                            let cb = rest[e + 1u64].radius + s.margin
+                            let sh = query_segment_contact(
+                                colliders,
+                                prev_a,
+                                prev_b,
+                                ca_p,
+                                cb_p,
+                                ca,
+                                cb,
+                                t0,
+                                t1,
+                                inv_frame_dt,
+                            )
+                            if sh.gap < 0.0f32 {
+                                let cp = v3_lerp(ca_p, cb_p, sh.s)
+                                scratch.seg_planes[e][1] = hcpu_CachedSegPlane {
+                                    active: true
+                                    s: sh.s
+                                    plane_d: v3_dot(cp, sh.normal) - sh.gap
+                                    normal: sh.normal
+                                    velocity: sh.velocity
+                                }
+                            }
+                        }
+                        for si in 0u64..2u64 {
+                            let sp = scratch.seg_planes[e][si]
+                            if sp.active {
+                                let cp = v3_lerp(ca_p, cb_p, sp.s)
+                                let gap = v3_dot(cp, sp.normal) - sp.plane_d
+                                if gap < 0.0f32
+                                    && hcpu_apply_seg_plane(
+                                        mut state,
+                                        rest,
+                                        e,
+                                        ca_p,
+                                        cb_p,
+                                        sp.s,
+                                        sp.normal,
+                                        sp.velocity,
+                                        -gap,
+                                    )
+                                {
+                                    iter_hit = true
+                                    ca_p = [state[e].pos[0], state[e].pos[1], state[e].pos[2]]
+                                    cb_p = [state[e + 1u64].pos[0], state[e + 1u64].pos[1], state[e + 1u64].pos[2]]
+                                }
+                            }
+                        }
+                    }
+                    e = e + 2u64
+                }
+            }
+
+            if !iter_hit {
+                break
+            }
+            touched_any = true
+
+            // c) Red-black inextensible distance projection (2 sweeps).
+            for _ in 0u64..2u64 {
+                let e = 0u64
+                while e < n_edges {
+                    hcpu_project_edge_slice(mut state, rest, e)
+                    e = e + 2u64
+                }
+                let e = 1u64
+                while e < n_edges {
+                    hcpu_project_edge_slice(mut state, rest, e)
+                    e = e + 2u64
+                }
+            }
+        }
+
+        // d) Apply Coulomb friction using the accumulated normal impulse,
+        //    then exact closed-form sphere-plane FTL polish (vertex + segment).
+        if touched_any {
+            for i in 1u64..len {
+                let pen_acc = state[i].prev_pos[3]
+                if pen_acc > 0.0f32 && state[i].ang_vel[3] > 0.5f32 {
+                    let cn = [state[i].vel[0], state[i].vel[1], state[i].vel[2]]
+                    let cv = [state[i].ang_vel[0], state[i].ang_vel[1], state[i].ang_vel[2]]
+                    let prev_p = [state[i].prev_pos[0], state[i].prev_pos[1], state[i].prev_pos[2]]
+                    let p = [state[i].pos[0], state[i].pos[1], state[i].pos[2]]
+                    let pf = apply_coulomb(
+                        p,
+                        prev_p,
+                        cv,
+                        cn,
+                        pen_acc,
+                        h,
+                        s.static_friction,
+                        s.kinetic_friction,
+                    )
+                    state[i].pos[0] = pf[0]
+                    state[i].pos[1] = pf[1]
+                    state[i].pos[2] = pf[2]
+                }
+            }
+            for i in 1u64..len {
+                let l = rest[i].rest_len
+                let a = [state[i - 1u64].pos[0], state[i - 1u64].pos[1], state[i - 1u64].pos[2]]
+                let prev_a = [state[i - 1u64].prev_pos[0], state[i - 1u64].prev_pos[1], state[i - 1u64].prev_pos[2]]
+                let p = [state[i].pos[0], state[i].pos[1], state[i].pos[2]]
+                let prev_p = [state[i].prev_pos[0], state[i].prev_pos[1], state[i].prev_pos[2]]
+                let fallback = hcpu_qrot_z(state[i - 1u64].quat)
+                let p_ftl = v3_add(a, v3_scale(safe_unit(v3_sub(p, a), fallback), l))
+
+                let clear_a = rest[i - 1u64].radius + s.margin
+                let clear_b = rest[i].radius + s.margin
+                let moved = std.f32.max(v3_distance(p_ftl, prev_p), v3_distance(a, prev_a))
+                let half_l = 0.5f32 * l + 1.0e-3f32
+                let cert_clear = if i > 1u64 {
+                    scratch.cert_gap[i - 1u64] > half_l + moved
+                        && scratch.cert_gap[i] > half_l + moved
+                } else {
+                    scratch.cert_gap[1] > l + 1.0e-3f32 + moved
+                }
+                let near = !cert_clear
+                    || state[i].ang_vel[3] > 0.5f32
+                    || state[i - 1u64].ang_vel[3] > 0.5f32
+                let n_pol = if near { 3u64 } else { 0u64 }
+                for _ in 0u64..n_pol {
+                    let moved_pol = false
+                    let hit = query_contact(colliders, prev_p, p_ftl, clear_b, t0, t1, inv_frame_dt)
+                    if hit.gap < 0.0f32 {
+                        p_ftl = hcpu_project_sphere_plane(
+                            a,
+                            p_ftl,
+                            prev_p,
+                            l,
+                            hit.normal,
+                            -hit.gap,
+                            hit.velocity,
+                            h,
+                            s.static_friction,
+                            s.kinetic_friction,
+                        )
+                        state[i].vel = [
+                            hit.normal[0],
+                            hit.normal[1],
+                            hit.normal[2],
+                            v3_dot(p_ftl, hit.normal),
+                        ]
+                        state[i].ang_vel = [hit.velocity[0], hit.velocity[1], hit.velocity[2], 2.0f32]
+                        moved_pol = true
+                    }
+                    let sh = query_segment_contact(
+                        colliders,
+                        prev_a,
+                        prev_p,
+                        a,
+                        p_ftl,
+                        clear_a,
+                        clear_b,
+                        t0,
+                        t1,
+                        inv_frame_dt,
+                    )
+                    if sh.gap < -1.0e-6f32 && sh.s > 0.1f32 {
+                        let req_pen = std.f32.min((-sh.gap) / sh.s, l * 0.5f32)
+                        p_ftl = hcpu_project_sphere_plane(
+                            a,
+                            p_ftl,
+                            prev_p,
+                            l,
+                            sh.normal,
+                            req_pen,
+                            sh.velocity,
+                            h,
+                            s.static_friction,
+                            s.kinetic_friction,
+                        )
+                        state[i].vel = [
+                            sh.normal[0],
+                            sh.normal[1],
+                            sh.normal[2],
+                            v3_dot(p_ftl, sh.normal),
+                        ]
+                        state[i].ang_vel = [sh.velocity[0], sh.velocity[1], sh.velocity[2], 2.0f32]
+                        moved_pol = true
+                    }
+                    if !moved_pol {
+                        break
+                    }
+                }
+                state[i].pos[0] = p_ftl[0]
+                state[i].pos[1] = p_ftl[1]
+                state[i].pos[2] = p_ftl[2]
+            }
+        }
+    }
+
+    // 4. Velocity update (strictly inelastic e = 0 normal projection on active contacts),
+    //    twist-preserving swing alignment, & honest diagnostics.
+    let diag = GroomDiagnostics.default()
+    let r_prev = [state[0].prev_pos[0], state[0].prev_pos[1], state[0].prev_pos[2]]
+    let rv = v3_div(v3_sub(pin, r_prev), v3_splat(h))
+    state[0].vel = [rv[0], rv[1], rv[2], 0.0f32]
+
+    for i in 1u64..len {
+        let prev_p = [state[i].prev_pos[0], state[i].prev_pos[1], state[i].prev_pos[2]]
+        let p = [state[i].pos[0], state[i].pos[1], state[i].pos[2]]
+        let parent = [state[i - 1u64].pos[0], state[i - 1u64].pos[1], state[i - 1u64].pos[2]]
+        let prev_parent = [state[i - 1u64].prev_pos[0], state[i - 1u64].prev_pos[1], state[i - 1u64].prev_pos[2]]
+        let new_v = v3_div(v3_sub(p, prev_p), v3_splat(h))
+        let cflag = state[i].ang_vel[3]
+        if cflag > 1.5f32 {
+            let cn = [state[i].vel[0], state[i].vel[1], state[i].vel[2]]
+            let cv = [state[i].ang_vel[0], state[i].ang_vel[1], state[i].ang_vel[2]]
+            let un = v3_dot(v3_sub(new_v, cv), cn)
+            new_v = v3_sub(new_v, v3_scale(cn, un))
+            diag.contacts = diag.contacts + 1u32
+        }
+        state[i].vel = [new_v[0], new_v[1], new_v[2], 0.0f32]
+
+        let l = rest[i].rest_len
+        let strain = std.f32.abs(v3_distance(p, parent) / l - 1.0f32)
+        let disp = v3_distance(p, prev_p)
+        diag.peak_strain = std.f32.max(diag.peak_strain, strain)
+        diag.max_disp = std.f32.max(diag.max_disp, disp)
+        diag.max_speed = std.f32.max(diag.max_speed, v3_len(new_v))
+
+        if exact_pen && has_colliders {
+            let clear_a = rest[i - 1u64].radius + s.margin
+            let clear_b = rest[i].radius + s.margin
+            let hit = query_contact(colliders, prev_p, p, clear_b, t0, t1, inv_frame_dt)
+            if hit.gap < 0.0f32 {
+                diag.max_penetration = std.f32.max(diag.max_penetration, -hit.gap)
+            }
+            let sh = query_segment_contact(
+                colliders,
+                prev_parent,
+                prev_p,
+                parent,
+                p,
+                clear_a,
+                clear_b,
+                t0,
+                t1,
+                inv_frame_dt,
+            )
+            if sh.gap < 0.0f32 {
+                diag.max_penetration = std.f32.max(diag.max_penetration, -sh.gap)
+            }
+        }
+    }
+
+    if touched_any {
+        for e in 0u64..n_edges {
+            let a = [state[e].pos[0], state[e].pos[1], state[e].pos[2]]
+            let b = [state[e + 1u64].pos[0], state[e + 1u64].pos[1], state[e + 1u64].pos[2]]
+            let q_raw = state[e].quat
+            state[e].quat = hcpu_qswing_z(q_raw, safe_unit(v3_sub(b, a), hcpu_qrot_z(q_raw)))
+        }
+    }
+    for e in 0u64..n_edges {
+        let q = state[e].quat
+        let pq = state[e].prev_quat
+        let w = v3_div(hcpu_qlog(hcpu_qmul_raw(hcpu_qconj_raw(pq), q)), v3_splat(h))
+        state[e].ang_vel = [w[0], w[1], w[2], 0.0f32]
+    }
+
+    diag
+}
+
+pub fn CpuGroomSolver.new(
+    groom: Groom,
+    settings: GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<SkinMesh>,
+) -> CpuGroomSolver fails { Error } {
+    let (compiled, roots) = compile_groom(groom, settings, initial_rigid, initial_skin)?
+    let CompiledGroom {
+        strands,
+        rest,
+        particles,
+        clump_count,
+        center,
+        point_masses,
+        max_edge_len,
+        max_radius,
+    } = move compiled
+    let np = particles.len()
+    let grid_buckets = if settings.interaction.is_active() {
+        settings.interaction.resolved_buckets(np)?
+    } else {
+        64u32
+    }
+    let grid_off = checked_mul_u32(grid_buckets, 8u32) ?? fail err_invalid("grid size overflow")
+    let clump_words = if settings.interaction.clump > 0.0f32 {
+        clump_count.to_u64() * CLUMP_BINS * 4u64
+    } else {
+        4u64
+    }
+    let grid: Vec<i32> = Vec.filled<i32>(grid_off.to_u64() + clump_words, 0i32)
+    let seg_head: Vec<i32> = if settings.interaction.self_contact {
+        Vec.filled<i32>(grid_buckets.to_u64(), 0i32)
+    } else {
+        Vec.new<i32>()
+    }
+    let seg_next: Vec<i32> = if settings.interaction.self_contact {
+        Vec.filled<i32>(np, 0i32)
+    } else {
+        Vec.new<i32>()
+    }
+    let seg_acc: Vec<i32> = if settings.interaction.self_contact {
+        Vec.filled<i32>(np * 4u64, 0i32)
+    } else {
+        Vec.new<i32>()
+    }
+    let max_len = groom.max_strand_len()
+    CpuGroomSolver {
+        bindings: groom.bindings.clone()
+        strands: strands
+        rest: rest
+        state: particles
+        point_masses: point_masses
+        prev_roots: roots
+        settings: settings.clone()
+        grid_buckets: grid_buckets
+        clump_count: clump_count
+        grid: grid
+        seg_head: seg_head
+        seg_next: seg_next
+        seg_acc: seg_acc
+        scratch: hcpu_strand_scratch_new(max_len)
+        max_strand_len: max_len
+        center: center
+        max_edge_len: max_edge_len
+        max_radius: max_radius
+        time: 0.0f32
+    }
+}
+
+pub fn CpuGroomSolver.settings(slv: CpuGroomSolver) -> GroomSettings {
+    slv.settings.clone()
+}
+
+pub fn CpuGroomSolver.set_settings(mut slv: CpuGroomSolver, settings: GroomSettings) -> () fails { Error } {
+    settings.validate()?
+    let np = slv.state.len()
+    if settings.interaction.is_active() {
+        let buckets = settings.interaction.resolved_buckets(np)?
+        let grid_off = checked_mul_u32(buckets, 8u32) ?? fail err_invalid("grid size overflow")
+        let clump_words = if settings.interaction.clump > 0.0f32 {
+            slv.clump_count.to_u64() * CLUMP_BINS * 4u64
+        } else {
+            4u64
+        }
+        let need = grid_off.to_u64() + clump_words
+        if slv.grid.len() < need || buckets != slv.grid_buckets {
+            slv.grid_buckets = buckets
+            let old_len = slv.grid.len()
+            if need < old_len {
+                let nv: Vec<i32> = Vec.with_capacity<i32>(need)
+                for i in 0u64..need {
+                    nv.push(slv.grid[i])
+                }
+                slv.grid = nv
+            } else if need > old_len {
+                for _ in old_len..need {
+                    slv.grid.push(0i32)
+                }
+            }
+        }
+        if settings.interaction.self_contact {
+            if slv.seg_head.len() != slv.grid_buckets.to_u64() {
+                let want = slv.grid_buckets.to_u64()
+                let old_len = slv.seg_head.len()
+                if want < old_len {
+                    let nv: Vec<i32> = Vec.with_capacity<i32>(want)
+                    for i in 0u64..want {
+                        nv.push(slv.seg_head[i])
+                    }
+                    slv.seg_head = nv
+                } else if want > old_len {
+                    for _ in old_len..want {
+                        slv.seg_head.push(0i32)
+                    }
+                }
+            }
+            if slv.seg_next.len() != np {
+                let old_len = slv.seg_next.len()
+                if np < old_len {
+                    let nv: Vec<i32> = Vec.with_capacity<i32>(np)
+                    for i in 0u64..np {
+                        nv.push(slv.seg_next[i])
+                    }
+                    slv.seg_next = nv
+                } else if np > old_len {
+                    for _ in old_len..np {
+                        slv.seg_next.push(0i32)
+                    }
+                }
+                let acc_want = np * 4u64
+                let old_acc = slv.seg_acc.len()
+                if acc_want < old_acc {
+                    let nv: Vec<i32> = Vec.with_capacity<i32>(acc_want)
+                    for i in 0u64..acc_want {
+                        nv.push(slv.seg_acc[i])
+                    }
+                    slv.seg_acc = nv
+                } else if acc_want > old_acc {
+                    for _ in old_acc..acc_want {
+                        slv.seg_acc.push(0i32)
+                    }
+                }
+            }
+        }
+    }
+    let stiff_changed = settings.young_modulus != slv.settings.young_modulus
+        || settings.poisson != slv.settings.poisson
+        || settings.bend_compliance != slv.settings.bend_compliance
+        || settings.twist_compliance != slv.settings.twist_compliance
+        || settings.root_stiffness != slv.settings.root_stiffness
+        || settings.stiffness_taper != slv.settings.stiffness_taper
+        || settings.density != slv.settings.density
+    slv.settings = settings.clone()
+    if stiff_changed {
+        recompute_rest_stiff(slv.strands, mut slv.rest, slv.settings)
+    }
+}
+
+/// Overwrite current particle positions (e.g. warm-starting from a previous
+/// frame's settled pose or testing curl spring-back) and zero velocities.
+pub fn CpuGroomSolver.set_positions(mut slv: CpuGroomSolver, points: [[f32; 3]]) -> () fails { Error } {
+    slv.set_state(points, .None)?
+}
+
+/// Overwrite current particle positions and optional world-space velocities.
+pub fn CpuGroomSolver.set_state(
+    mut slv: CpuGroomSolver,
+    points: [[f32; 3]],
+    velocities: Option<Vec<[f32; 3]>>,
+) -> () fails { Error } {
+    slv.set_state_with_orientations(points, velocities, .None)?
+}
+
+/// Overwrite current particle positions, optional world-space velocities, and
+/// optional per-edge material-frame orientations ([qx, qy, qz, qw], length
+/// edge_count) so axial twist is preserved drift-free across restarts and
+/// frame-by-frame raw calls.
+pub fn CpuGroomSolver.set_state_with_orientations(
+    mut slv: CpuGroomSolver,
+    points: [[f32; 3]],
+    velocities: Option<Vec<[f32; 3]>>,
+    orientations: Option<Vec<[f32; 4]>>,
+) -> () fails { Error } {
+    if points.len() != slv.state.len() {
+        fail err_invalid("invalid solver position override")
+    }
+    for i in 0u64..points.len() {
+        if !v3_is_finite(points[i]) {
+            fail err_invalid("invalid solver position override")
+        }
+    }
+    if velocities is .Some(vels) {
+        if vels.len() != slv.state.len() {
+            fail err_invalid("invalid solver velocity override")
+        }
+        for i in 0u64..vels.len() {
+            if !v3_is_finite(vels[i]) {
+                fail err_invalid("invalid solver velocity override")
+            }
+        }
+    }
+    let edge_count = if slv.state.len() >= slv.strands.len() {
+        slv.state.len() - slv.strands.len()
+    } else {
+        0u64
+    }
+    if orientations is .Some(qs) {
+        if qs.len() != edge_count {
+            fail err_invalid("invalid solver orientation override")
+        }
+        for i in 0u64..qs.len() {
+            let q = qs[i]
+            if !q_is_finite(q) || q_len2(q) <= 1.0e-12f32 {
+                fail err_invalid("invalid solver orientation override")
+            }
+        }
+    }
+    for i in 0u64..slv.state.len() {
+        let xyz = points[i]
+        slv.state[i].pos[0] = xyz[0]
+        slv.state[i].pos[1] = xyz[1]
+        slv.state[i].pos[2] = xyz[2]
+        let p4 = slv.state[i].pos
+        slv.state[i].prev_pos = p4
+        slv.state[i].ang_vel = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    if velocities is .Some(vs) {
+        for i in 0u64..slv.state.len() {
+            slv.state[i].vel = [vs[i][0], vs[i][1], vs[i][2], 0.0f32]
+        }
+    } else {
+        for i in 0u64..slv.state.len() {
+            slv.state[i].vel = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+    if orientations is .Some(qs) {
+        let e_cursor = 0u64
+        for s in 0u64..slv.strands.len() {
+            let st = slv.strands[s]
+            let start = st.offset.to_u64()
+            let len = st.len.to_u64()
+            let prev_q = slv.prev_roots[s].1
+            for e in 0u64..len - 1u64 {
+                let raw = qs[e_cursor + e]
+                let l2 = q_len2(raw)
+                let q = if std.f32.abs(l2 - 1.0f32) > 1.0e-6f32 {
+                    q_norm(raw)
+                } else {
+                    raw
+                }
+                slv.state[start + e].quat = q
+                slv.state[start + e].prev_quat = q
+                prev_q = q
+            }
+            let last = start + len - 1u64
+            slv.state[last].quat = prev_q
+            slv.state[last].prev_quat = prev_q
+            e_cursor = e_cursor + len - 1u64
+        }
+    } else {
+        for s in 0u64..slv.strands.len() {
+            let st = slv.strands[s]
+            let start = st.offset.to_u64()
+            let len = st.len.to_u64()
+            let prev_q = slv.prev_roots[s].1
+            for e in 0u64..len - 1u64 {
+                let a = [slv.state[start + e].pos[0], slv.state[start + e].pos[1], slv.state[start + e].pos[2]]
+                let b = [slv.state[start + e + 1u64].pos[0], slv.state[start + e + 1u64].pos[1], slv.state[start + e + 1u64].pos[2]]
+                let t = safe_unit(v3_sub(b, a), q_mul_v3(prev_q, [0.0f32, 0.0f32, 1.0f32]))
+                let q = transport(prev_q, t)
+                slv.state[start + e].quat = q
+                slv.state[start + e].prev_quat = q
+                prev_q = q
+            }
+            let last = start + len - 1u64
+            slv.state[last].quat = prev_q
+            slv.state[last].prev_quat = prev_q
+        }
+    }
+}
+
+pub fn CpuGroomSolver.points(slv: CpuGroomSolver) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(slv.state.len())
+    for i in 0u64..slv.state.len() {
+        let p = slv.state[i]
+        out.push([p.pos[0], p.pos[1], p.pos[2]])
+    }
+    out
+}
+
+pub fn CpuGroomSolver.positions(slv: CpuGroomSolver) -> Vec<[f32; 3]> {
+    slv.points()
+}
+
+pub fn CpuGroomSolver.velocities(slv: CpuGroomSolver) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(slv.state.len())
+    for i in 0u64..slv.state.len() {
+        let p = slv.state[i]
+        out.push([p.vel[0], p.vel[1], p.vel[2]])
+    }
+    out
+}
+
+pub fn CpuGroomSolver.orientations(slv: CpuGroomSolver) -> Vec<[f32; 4]> {
+    let cap = if slv.state.len() >= slv.strands.len() {
+        slv.state.len() - slv.strands.len()
+    } else {
+        0u64
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(cap)
+    for s in 0u64..slv.strands.len() {
+        let st = slv.strands[s]
+        let start = st.offset.to_u64()
+        let len = st.len.to_u64()
+        for e in 0u64..len - 1u64 {
+            out.push(slv.state[start + e].quat)
+        }
+    }
+    out
+}
+
+/// Gravitational potential energy sum(-m_i * g . x_i).
+pub fn CpuGroomSolver.potential_energy(slv: CpuGroomSolver) -> f64 {
+    let g = slv.settings.gravity
+    let gx = g[0].to_f64()
+    let gy = g[1].to_f64()
+    let gz = g[2].to_f64()
+    let e = 0.0f64
+    for i in 0u64..slv.state.len() {
+        let p = slv.state[i]
+        let m = slv.point_masses[i]
+        e = e - m * (gx * p.pos[0].to_f64() + gy * p.pos[1].to_f64() + gz * p.pos[2].to_f64())
+    }
+    e
+}
+
+/// Advance the simulation by one frame (1 / settings.fps).
+pub fn CpuGroomSolver.step(mut slv: CpuGroomSolver, input: StepInput) -> GroomFrame fails { Error } {
+    let diag = slv.hcpu_step_internal(input, false)?
+    let pts = slv.points()
+    let vels = slv.velocities()
+    let oris = slv.orientations()
+    GroomFrame {
+        points: pts
+        velocities: vels
+        orientations: oris
+        diagnostics: diag
+    }
+}
+
+priv fn CpuGroomSolver.hcpu_contact_cell_size(slv: CpuGroomSolver) -> f32 {
+    let max_r = std.f32.max(slv.max_radius, slv.settings.interaction.contact_radius)
+    std.f32.max(slv.settings.interaction.cell_size, slv.max_edge_len + 2.0f32 * max_r + 1.0e-4f32)
+}
+
+priv fn CpuGroomSolver.hcpu_step_internal(
+    mut slv: CpuGroomSolver,
+    input: StepInput,
+    velocity_reset: bool,
+) -> GroomDiagnostics fails { Error } {
+    let t_start_ns = std.perf.now_ns()
+    input.colliders.validate()?
+    for i in 0u64..input.force_fields.len() {
+        input.force_fields[i].validate()?
+    }
+    if input.skin is .Some(skin) {
+        skin.validate()?
+    }
+    let wind: [f32; 3] = match input.wind {
+        .Some(w) => w,
+        .None => slv.settings.wind,
+    }
+    if !v3_is_finite(wind) {
+        fail err_invalid("non-finite wind")
+    }
+    let (roots, next_roots) = eval_roots(
+        slv.bindings.view_of(),
+        input.rigid,
+        input.skin,
+        input.root_frames.view_of(),
+        slv.prev_roots.view_of(),
+    )?
+
+    let s = slv.settings.clone()
+    let frame_dt = 1.0f32 / s.fps
+    let inv_frame_dt = s.fps
+    let h = frame_dt / s.substeps.to_f32()
+    let eulerian = s.interaction.has_eulerian()
+    let self_contact = s.interaction.self_contact
+    let clump_off = slv.grid_buckets.to_u64() * 8u64
+    let substeps = s.substeps.to_u64()
+
+    let diag = GroomDiagnostics.default()
+    for k in 0u64..substeps {
+        let t0 = k.to_f32() / s.substeps.to_f32()
+        let t1 = (k + 1u64).to_f32() / s.substeps.to_f32()
+        let is_last = k + 1u64 == substeps
+        let reset_now = velocity_reset && k == 0u64
+        if eulerian {
+            slv.hcpu_scatter_grid(clump_off)
+        }
+        let sub_diag = slv.hcpu_solve_substep(
+            roots.view_of(),
+            input.colliders,
+            input.force_fields.view_of(),
+            wind,
+            h,
+            inv_frame_dt,
+            t0,
+            t1,
+            clump_off,
+            reset_now,
+            is_last,
+        )
+        if self_contact {
+            let sc_contacts = slv.hcpu_solve_self_contact(
+                input.colliders,
+                h,
+                inv_frame_dt,
+                t0,
+                t1,
+                is_last,
+                mut sub_diag,
+            )
+            sub_diag.contacts = sub_diag.contacts.saturating_add(sc_contacts)
+        }
+        diag.peak_strain = std.f32.max(diag.peak_strain, sub_diag.peak_strain)
+        if is_last {
+            diag.max_penetration = sub_diag.max_penetration
+        }
+        diag.max_disp = std.f32.max(diag.max_disp, sub_diag.max_disp)
+        diag.max_speed = std.f32.max(diag.max_speed, sub_diag.max_speed)
+        diag.contacts = diag.contacts.saturating_add(sub_diag.contacts)
+        slv.time = slv.time + h
+    }
+
+    if s.interaction.clump > 0.0f32 && !slv.state.is_empty() {
+        let sum = v3_zero()
+        for i in 0u64..slv.state.len() {
+            sum = v3_add(sum, [slv.state[i].pos[0], slv.state[i].pos[1], slv.state[i].pos[2]])
+        }
+        slv.center = v3_div(sum, v3_splat(slv.state.len().to_f32()))
+    }
+
+    slv.prev_roots = next_roots
+    diag.elapsed_ms = (std.perf.now_ns() - t_start_ns).to_f64() / 1000000.0f64
+    diag
+}
+
+priv fn CpuGroomSolver.hcpu_scatter_grid(mut slv: CpuGroomSolver, clump_off: u64) {
+    for i in 0u64..slv.grid.len() {
+        slv.grid[i] = 0i32
+    }
+    let cell_size = slv.settings.interaction.cell_size
+    let inv_cell = 1.0f32 / cell_size
+    let mask = slv.grid_buckets - 1u32
+    let do_clump = slv.settings.interaction.clump > 0.0f32
+
+    for idx in 0u64..slv.state.len() {
+        let r = slv.rest[idx]
+        if r.inv_mass == 0.0f32 {
+            continue
+        }
+        let sid = std.f32.to_bits(slv.state[idx].pos[3]).to_u64()
+        let st = slv.strands[sid]
+        let pop = std.f32.clamp(st.population, 0.01f32, 1000.0f32)
+        let pos = [slv.state[idx].pos[0], slv.state[idx].pos[1], slv.state[idx].pos[2]]
+        let raw_vel = [slv.state[idx].vel[0], slv.state[idx].vel[1], slv.state[idx].vel[2]]
+        let vel = [
+            std.f32.clamp(raw_vel[0], -64.0f32, 64.0f32),
+            std.f32.clamp(raw_vel[1], -64.0f32, 64.0f32),
+            std.f32.clamp(raw_vel[2], -64.0f32, 64.0f32),
+        ]
+
+        let ix = std.f32.floor(pos[0] * inv_cell).to_i32()
+        let iy = std.f32.floor(pos[1] * inv_cell).to_i32()
+        let iz = std.f32.floor(pos[2] * inv_cell).to_i32()
+        let cell_center = [
+            (ix.to_f32() + 0.5f32) * cell_size,
+            (iy.to_f32() + 0.5f32) * cell_size,
+            (iz.to_f32() + 0.5f32) * cell_size,
+        ]
+        let rel = v3_sub(pos, cell_center)
+        let base = hash_cell(ix, iy, iz, mask) * 8u64
+        let m = std.f32.round(pop * GRID_MASS_SCALE).to_i32()
+        if m > 0i32 {
+            let old0 = slv.grid[base]
+            slv.grid[base] = old0.saturating_add(m)
+            let old1 = slv.grid[base + 1u64]
+            slv.grid[base + 1u64] = old1.saturating_add(std.f32.round(vel[0] * pop * GRID_VEL_SCALE).to_i32())
+            let old2 = slv.grid[base + 2u64]
+            slv.grid[base + 2u64] = old2.saturating_add(std.f32.round(vel[1] * pop * GRID_VEL_SCALE).to_i32())
+            let old3 = slv.grid[base + 3u64]
+            slv.grid[base + 3u64] = old3.saturating_add(std.f32.round(vel[2] * pop * GRID_VEL_SCALE).to_i32())
+            let old4 = slv.grid[base + 4u64]
+            slv.grid[base + 4u64] = old4.saturating_add(std.f32.round(rel[0] * pop * GRID_POS_SCALE).to_i32())
+            let old5 = slv.grid[base + 5u64]
+            slv.grid[base + 5u64] = old5.saturating_add(std.f32.round(rel[1] * pop * GRID_POS_SCALE).to_i32())
+            let old6 = slv.grid[base + 6u64]
+            slv.grid[base + 6u64] = old6.saturating_add(std.f32.round(rel[2] * pop * GRID_POS_SCALE).to_i32())
+        }
+        if do_clump && st.clump_id < slv.clump_count {
+            let bin = std.num.min((r.u * CLUMP_BINS.to_f32()).to_u64(), CLUMP_BINS - 1u64)
+            let cb = clump_off + (st.clump_id.to_u64() * CLUMP_BINS + bin) * 4u64
+            let cp = v3_clamp(v3_sub(pos, slv.center), v3_splat(-64.0f32), v3_splat(64.0f32))
+            let old0 = slv.grid[cb]
+            slv.grid[cb] = old0.saturating_add(m)
+            let old1 = slv.grid[cb + 1u64]
+            slv.grid[cb + 1u64] = old1.saturating_add(std.f32.round(cp[0] * pop * GRID_POS_SCALE).to_i32())
+            let old2 = slv.grid[cb + 2u64]
+            slv.grid[cb + 2u64] = old2.saturating_add(std.f32.round(cp[1] * pop * GRID_POS_SCALE).to_i32())
+            let old3 = slv.grid[cb + 3u64]
+            slv.grid[cb + 3u64] = old3.saturating_add(std.f32.round(cp[2] * pop * GRID_POS_SCALE).to_i32())
+        }
+    }
+}
+
+priv fn CpuGroomSolver.hcpu_solve_substep(
+    mut slv: CpuGroomSolver,
+    roots: [GpuRoot],
+    colliders: Colliders,
+    fields: [ForceField],
+    wind: [f32; 3],
+    h: f32,
+    inv_frame_dt: f32,
+    t0: f32,
+    t1: f32,
+    clump_off: u64,
+    vel_reset: bool,
+    exact_pen: bool,
+) -> GroomDiagnostics {
+    let mesh_max_depth = if colliders.mesh is .Some(m) {
+        m.max_penetration_depth
+    } else {
+        0.025f32
+    }
+    let ctx = hcpu_SubstepCtx {
+        settings: slv.settings.clone()
+        wind: wind
+        center: slv.center
+        h: h
+        inv_frame_dt: inv_frame_dt
+        grid_buckets: slv.grid_buckets
+        clump_count: slv.clump_count
+        clump_off: clump_off
+        mesh_max_depth: mesh_max_depth
+        has_colliders: !colliders.is_empty()
+    }
+    let sim_time = slv.time
+    let ns = slv.strands.len()
+    let diag = GroomDiagnostics.default()
+    for sid in 0u64..ns {
+        let st = slv.strands[sid]
+        let start = st.offset.to_u64()
+        let end = start + st.len.to_u64()
+        let rt = roots[sid]
+        let d = hcpu_solve_one_strand_substep(
+            st,
+            rt,
+            slv.rest[start..end],
+            mut slv.state[start..end],
+            ctx,
+            colliders,
+            fields,
+            slv.grid.view_of(),
+            mut slv.scratch,
+            sim_time,
+            t0,
+            t1,
+            vel_reset,
+            exact_pen,
+        )
+        hcpu_merge_diag(mut diag, d)
+    }
+    diag
+}
+
+priv fn CpuGroomSolver.hcpu_add_contact_acc(mut slv: CpuGroomSolver, v: u64, dv: [f32; 3], weight: f32) {
+    let wi = std.f32.max(std.f32.round(weight * CONTACT_WEIGHT_SCALE), 1.0f32).to_i32()
+    let wf = wi.to_f32() / CONTACT_WEIGHT_SCALE
+    let base = v * 4u64
+    let c = v3_clamp(v3_scale(dv, wf), v3_splat(-1.0f32), v3_splat(1.0f32))
+    let old0 = slv.seg_acc[base]
+    slv.seg_acc[base] = old0.saturating_add(std.f32.round(c[0] * CONTACT_DELTA_SCALE).to_i32())
+    let old1 = slv.seg_acc[base + 1u64]
+    slv.seg_acc[base + 1u64] = old1.saturating_add(std.f32.round(c[1] * CONTACT_DELTA_SCALE).to_i32())
+    let old2 = slv.seg_acc[base + 2u64]
+    slv.seg_acc[base + 2u64] = old2.saturating_add(std.f32.round(c[2] * CONTACT_DELTA_SCALE).to_i32())
+    let old3 = slv.seg_acc[base + 3u64]
+    slv.seg_acc[base + 3u64] = old3.saturating_add(wi)
+}
+
+/// Deterministic spatial-hash Jacobi capsule-capsule strand-strand contact
+/// with implicit-step effective-mass weighting, swept skew/parallel crossing CCD,
+/// barycentric-weighted Jacobi averaging, Coulomb friction, and collider re-clamping.
+priv fn CpuGroomSolver.hcpu_solve_self_contact(
+    mut slv: CpuGroomSolver,
+    colliders: Colliders,
+    h: f32,
+    inv_frame_dt: f32,
+    t0: f32,
+    t1: f32,
+    is_last: bool,
+    mut diag: GroomDiagnostics,
+) -> u32 {
+    let s = slv.settings.clone()
+    let cell = slv.hcpu_contact_cell_size()
+    let inv_cell = 1.0f32 / cell
+    let mask = slv.grid_buckets - 1u32
+    let cr = s.interaction.contact_radius
+    let mu_s = s.static_friction
+    let mu_k = s.kinetic_friction
+    let has_colliders = !colliders.is_empty()
+    let np = slv.state.len()
+    let h2 = h * h
+    let total_contacts = 0u32
+
+    for _ci in 0u32..CONTACT_ITERS {
+        for i in 0u64..slv.seg_head.len() {
+            slv.seg_head[i] = 0i32
+        }
+        for i in 0u64..slv.seg_acc.len() {
+            slv.seg_acc[i] = 0i32
+        }
+
+        // 1. Insert each edge's swept midpoint into the intrusive linked-list spatial hash.
+        for idx in 0u64..np {
+            let sid = std.f32.to_bits(slv.state[idx].pos[3]).to_u64()
+            let st = slv.strands[sid]
+            if idx + 1u64 >= st.offset.to_u64() + st.len.to_u64() {
+                slv.seg_next[idx] = 0i32
+                continue
+            }
+            let a = [slv.state[idx].pos[0], slv.state[idx].pos[1], slv.state[idx].pos[2]]
+            let b = [slv.state[idx + 1u64].pos[0], slv.state[idx + 1u64].pos[1], slv.state[idx + 1u64].pos[2]]
+            let pa = [slv.state[idx].prev_pos[0], slv.state[idx].prev_pos[1], slv.state[idx].prev_pos[2]]
+            let pb = [slv.state[idx + 1u64].prev_pos[0], slv.state[idx + 1u64].prev_pos[1], slv.state[idx + 1u64].prev_pos[2]]
+            let mid = v3_scale(v3_add(v3_add(v3_add(a, b), pa), pb), 0.25f32)
+            let ix = std.f32.floor(mid[0] * inv_cell).to_i32()
+            let iy = std.f32.floor(mid[1] * inv_cell).to_i32()
+            let iz = std.f32.floor(mid[2] * inv_cell).to_i32()
+            let bucket = hash_cell(ix, iy, iz, mask)
+            let head = slv.seg_head[bucket]
+            slv.seg_next[idx] = head
+            slv.seg_head[bucket] = (idx + 1u64).to_i32()
+        }
+
+        // 2. Accumulate fixed-point barycentric-weighted Jacobi XPBD corrections.
+        let pass_hits = 0u32
+        for ia in 0u64..np {
+            let sid_a = std.f32.to_bits(slv.state[ia].pos[3]).to_u64()
+            let st_a = slv.strands[sid_a]
+            if ia + 1u64 >= st_a.offset.to_u64() + st_a.len.to_u64() {
+                continue
+            }
+            let a0 = [slv.state[ia].pos[0], slv.state[ia].pos[1], slv.state[ia].pos[2]]
+            let a1 = [slv.state[ia + 1u64].pos[0], slv.state[ia + 1u64].pos[1], slv.state[ia + 1u64].pos[2]]
+            let pa0 = [slv.state[ia].prev_pos[0], slv.state[ia].prev_pos[1], slv.state[ia].prev_pos[2]]
+            let pa1 = [slv.state[ia + 1u64].prev_pos[0], slv.state[ia + 1u64].prev_pos[1], slv.state[ia + 1u64].prev_pos[2]]
+            let ra0 = std.f32.max(slv.rest[ia].radius, cr)
+            let ra1 = std.f32.max(slv.rest[ia + 1u64].radius, cr)
+            let max_ra = std.f32.max(ra0, ra1)
+            let a_lo = v3_sub(v3_min(v3_min(a0, a1), v3_min(pa0, pa1)), v3_splat(max_ra + 1.0e-5f32))
+            let a_hi = v3_add(v3_max(v3_max(a0, a1), v3_max(pa0, pa1)), v3_splat(max_ra + 1.0e-5f32))
+            let wa0_raw = hcpu_eff_inv_mass(slv.rest[ia], h2, st_a.pad1)
+            let wa1_raw = hcpu_eff_inv_mass(slv.rest[ia + 1u64], h2, st_a.pad1)
+
+            let mid = v3_scale(v3_add(v3_add(v3_add(a0, a1), pa0), pa1), 0.25f32)
+            let ix = std.f32.floor(mid[0] * inv_cell).to_i32()
+            let iy = std.f32.floor(mid[1] * inv_cell).to_i32()
+            let iz = std.f32.floor(mid[2] * inv_cell).to_i32()
+
+            for dzo in 0u64..3u64 {
+                let dz = dzo.to_i32() - 1i32
+                for dyo in 0u64..3u64 {
+                    let dy = dyo.to_i32() - 1i32
+                    for dxo in 0u64..3u64 {
+                        let dx = dxo.to_i32() - 1i32
+                        let bucket = hash_cell(ix + dx, iy + dy, iz + dz, mask)
+                        let cur = slv.seg_head[bucket]
+                        while cur > 0i32 {
+                            let ib = (cur - 1i32).to_u64()
+                            cur = slv.seg_next[ib]
+                            if ib <= ia {
+                                continue
+                            }
+                            let sid_b = std.f32.to_bits(slv.state[ib].pos[3]).to_u64()
+                            if sid_a == sid_b && ib - ia <= 2u64 {
+                                continue
+                            }
+                            let b0 = [slv.state[ib].pos[0], slv.state[ib].pos[1], slv.state[ib].pos[2]]
+                            let b1 = [slv.state[ib + 1u64].pos[0], slv.state[ib + 1u64].pos[1], slv.state[ib + 1u64].pos[2]]
+                            let pb0 = [slv.state[ib].prev_pos[0], slv.state[ib].prev_pos[1], slv.state[ib].prev_pos[2]]
+                            let pb1 = [slv.state[ib + 1u64].prev_pos[0], slv.state[ib + 1u64].prev_pos[1], slv.state[ib + 1u64].prev_pos[2]]
+                            let mid_b = v3_scale(v3_add(v3_add(v3_add(b0, b1), pb0), pb1), 0.25f32)
+                            if std.f32.floor(mid_b[0] * inv_cell).to_i32() != ix + dx
+                                || std.f32.floor(mid_b[1] * inv_cell).to_i32() != iy + dy
+                                || std.f32.floor(mid_b[2] * inv_cell).to_i32() != iz + dz
+                            {
+                                continue
+                            }
+                            let rb0 = std.f32.max(slv.rest[ib].radius, cr)
+                            let rb1 = std.f32.max(slv.rest[ib + 1u64].radius, cr)
+                            let max_rb = std.f32.max(rb0, rb1)
+                            let b_lo = v3_sub(v3_min(v3_min(b0, b1), v3_min(pb0, pb1)), v3_splat(max_rb))
+                            let b_hi = v3_add(v3_max(v3_max(b0, b1), v3_max(pb0, pb1)), v3_splat(max_rb))
+                            if a_hi[0] < b_lo[0]
+                                || a_lo[0] > b_hi[0]
+                                || a_hi[1] < b_lo[1]
+                                || a_lo[1] > b_hi[1]
+                                || a_hi[2] < b_lo[2]
+                                || a_lo[2] > b_hi[2]
+                            {
+                                continue
+                            }
+
+                            let cp = closest_points_segments(a0, a1, b0, b1)
+                            let sa = cp.0
+                            let tb = cp.1
+                            let ca = cp.2
+                            let cb = cp.3
+                            let cp0 = closest_points_segments(pa0, pa1, pb0, pb1)
+                            let pca0 = cp0.2
+                            let pcb0 = cp0.3
+                            let min_d = (ra0 + (ra1 - ra0) * sa) + (rb0 + (rb1 - rb0) * tb)
+                            let d_curr = v3_sub(ca, cb)
+                            let d_prev0 = v3_sub(pca0, pcb0)
+
+                            // Swept skew/parallel segment-segment crossing CCD.
+                            let pen = 0.0f32
+                            let n = [0.0f32, 0.0f32, 1.0f32]
+                            let hit = false
+                            let da0 = v3_sub(pa1, pa0)
+                            let db0 = v3_sub(pb1, pb0)
+                            let da1 = v3_sub(a1, a0)
+                            let db1 = v3_sub(b1, b0)
+                            let m0 = v3_cross(da0, db0)
+                            let m1 = v3_cross(da1, db1)
+                            let lp0 = v3_len_sq(da0) * v3_len_sq(db0)
+                            let lp1 = v3_len_sq(da1) * v3_len_sq(db1)
+                            if v3_len_sq(m0) > 1.0e-8f32 * lp0
+                                && v3_len_sq(m1) > 1.0e-8f32 * lp1
+                            {
+                                let u0 = v3_normalize(m0)
+                                let u1 = v3_normalize(m1)
+                                if v3_dot(u0, u1) < 0.0f32 {
+                                    u1 = v3_neg(u1)
+                                }
+                                let h0 = v3_dot(d_prev0, u0)
+                                if h0 < 0.0f32 {
+                                    u0 = v3_neg(u0)
+                                    u1 = v3_neg(u1)
+                                    h0 = -h0
+                                }
+                                let h1 = v3_dot(d_curr, u1)
+                                if h0 > 1.0e-9f32 && h1 < 0.0f32 {
+                                    let tau = std.f32.clamp(h0 / (h0 - h1), 0.0f32, 1.0f32)
+                                    let cm = closest_points_segments(
+                                        v3_lerp(pa0, a0, tau),
+                                        v3_lerp(pa1, a1, tau),
+                                        v3_lerp(pb0, b0, tau),
+                                        v3_lerp(pb1, b1, tau),
+                                    )
+                                    let sm = cm.0
+                                    let tm = cm.1
+                                    let cpm = cm.2
+                                    let cqm = cm.3
+                                    let pad_m = (ra0 + (ra1 - ra0) * sm)
+                                        + (rb0 + (rb1 - rb0) * tm)
+                                        + 1.0e-5f32
+                                    let crossed = v3_len_sq(v3_sub(cpm, cqm)) <= pad_m * pad_m
+                                    if !crossed {
+                                        let um = safe_unit(v3_lerp(u0, u1, tau), u1)
+                                        let hm = v3_dot(v3_sub(cpm, cqm), um)
+                                        let tau2 = if hm > 0.0f32 {
+                                            tau + (1.0f32 - tau) * hm / std.f32.max(hm - h1, 1.0e-12f32)
+                                        } else {
+                                            tau * h0 / std.f32.max(h0 - hm, 1.0e-12f32)
+                                        }
+                                        let tau2c = std.f32.clamp(tau2, 0.0f32, 1.0f32)
+                                        let cm2 = closest_points_segments(
+                                            v3_lerp(pa0, a0, tau2c),
+                                            v3_lerp(pa1, a1, tau2c),
+                                            v3_lerp(pb0, b0, tau2c),
+                                            v3_lerp(pb1, b1, tau2c),
+                                        )
+                                        let sm2 = cm2.0
+                                        let tm2 = cm2.1
+                                        let cpm2 = cm2.2
+                                        let cqm2 = cm2.3
+                                        let pad_m2 = (ra0 + (ra1 - ra0) * sm2)
+                                            + (rb0 + (rb1 - rb0) * tm2)
+                                            + 1.0e-5f32
+                                        crossed = v3_len_sq(v3_sub(cpm2, cqm2)) <= pad_m2 * pad_m2
+                                    }
+                                    if crossed {
+                                        n = u1
+                                        pen = min_d - h1
+                                        hit = pen > 0.0f32
+                                    }
+                                }
+                            } else if v3_dot(d_prev0, d_curr) < 0.0f32 {
+                                let np_dir = safe_unit(d_prev0, [0.0f32, 0.0f32, 1.0f32])
+                                let h0 = v3_dot(d_prev0, np_dir)
+                                let h1 = v3_dot(d_curr, np_dir)
+                                if h0 > 1.0e-9f32 && h1 < 0.0f32 {
+                                    let tau = std.f32.clamp(h0 / (h0 - h1), 0.0f32, 1.0f32)
+                                    let cm = closest_points_segments(
+                                        v3_lerp(pa0, a0, tau),
+                                        v3_lerp(pa1, a1, tau),
+                                        v3_lerp(pb0, b0, tau),
+                                        v3_lerp(pb1, b1, tau),
+                                    )
+                                    let sm = cm.0
+                                    let tm = cm.1
+                                    let cpm = cm.2
+                                    let cqm = cm.3
+                                    let pad_m = (ra0 + (ra1 - ra0) * sm)
+                                        + (rb0 + (rb1 - rb0) * tm)
+                                        + 1.0e-5f32
+                                    if v3_len_sq(v3_sub(cpm, cqm)) <= pad_m * pad_m {
+                                        n = np_dir
+                                        pen = min_d - h1
+                                        hit = pen > 0.0f32
+                                    }
+                                }
+                            }
+                            if !hit {
+                                let dist2 = v3_len_sq(d_curr)
+                                if dist2 < min_d * min_d {
+                                    if v3_len_sq(d_prev0) > 1.0e-16f32
+                                        && v3_dot(d_prev0, d_curr) < 0.0f32
+                                    {
+                                        n = safe_unit(d_prev0, [0.0f32, 0.0f32, 1.0f32])
+                                        pen = min_d - v3_dot(d_curr, n)
+                                    } else {
+                                        let dist = std.f32.sqrt(dist2)
+                                        if dist > 1.0e-8f32 {
+                                            n = v3_div(d_curr, v3_splat(dist))
+                                        } else {
+                                            n = safe_unit(d_prev0, [0.0f32, 0.0f32, 1.0f32])
+                                        }
+                                        pen = min_d - dist
+                                    }
+                                    hit = pen > 0.0f32
+                                }
+                            }
+                            if !hit {
+                                continue
+                            }
+
+                            let st_b = slv.strands[sid_b]
+                            let wb0_raw = hcpu_eff_inv_mass(slv.rest[ib], h2, st_b.pad1)
+                            let wb1_raw = hcpu_eff_inv_mass(slv.rest[ib + 1u64], h2, st_b.pad1)
+                            let w_max = std.f32.max(std.f32.max(std.f32.max(wa0_raw, wa1_raw), wb0_raw), wb1_raw)
+                            if w_max <= 0.0f32 {
+                                continue
+                            }
+                            let inv_wm = 1.0f32 / w_max
+                            let wa0 = wa0_raw * inv_wm
+                            let wa1 = wa1_raw * inv_wm
+                            let wb0 = wb0_raw * inv_wm
+                            let wb1 = wb1_raw * inv_wm
+                            let ca0 = 1.0f32 - sa
+                            let ca1 = sa
+                            let cb0 = 1.0f32 - tb
+                            let cb1 = tb
+                            let denom = wa0 * ca0 * ca0
+                                + wa1 * ca1 * ca1
+                                + wb0 * cb0 * cb0
+                                + wb1 * cb1 * cb1
+                            if denom <= 1.0e-12f32 {
+                                continue
+                            }
+                            let d_prev = v3_sub(v3_lerp(pa0, pa1, sa), v3_lerp(pb0, pb1, tb))
+                            let rel = v3_sub(d_curr, d_prev)
+                            let rel_t = v3_sub(rel, v3_scale(n, v3_dot(rel, n)))
+                            let rt_len = v3_len(rel_t)
+                            let fric = if rt_len <= 1.0e-12f32 {
+                                v3_zero()
+                            } else if rt_len <= mu_s * pen {
+                                v3_neg(rel_t)
+                            } else {
+                                v3_scale(v3_neg(rel_t), std.f32.min(mu_k * pen / rt_len, 1.0f32))
+                            }
+                            let dp = v3_div(v3_add(v3_scale(n, pen), fric), v3_splat(denom))
+                            if wa0 > 0.0f32 && ca0 > 1.0e-5f32 {
+                                slv.hcpu_add_contact_acc(ia, v3_scale(dp, wa0 * ca0), ca0)
+                            }
+                            if wa1 > 0.0f32 && ca1 > 1.0e-5f32 {
+                                slv.hcpu_add_contact_acc(ia + 1u64, v3_scale(dp, wa1 * ca1), ca1)
+                            }
+                            if wb0 > 0.0f32 && cb0 > 1.0e-5f32 {
+                                slv.hcpu_add_contact_acc(ib, v3_scale(v3_neg(dp), wb0 * cb0), cb0)
+                            }
+                            if wb1 > 0.0f32 && cb1 > 1.0e-5f32 {
+                                slv.hcpu_add_contact_acc(ib + 1u64, v3_scale(v3_neg(dp), wb1 * cb1), cb1)
+                            }
+                            pass_hits = pass_hits + 1u32
+                        }
+                    }
+                }
+            }
+        }
+
+        if pass_hits == 0u32 {
+            break
+        }
+        total_contacts = total_contacts.saturating_add(pass_hits)
+
+        // 3. Apply barycentric-weighted Jacobi deltas and re-clamp against scene colliders.
+        for idx in 0u64..np {
+            let base = idx * 4u64
+            let wsum = slv.seg_acc[base + 3u64]
+            if wsum <= 0i32 || slv.rest[idx].inv_mass == 0.0f32 {
+                continue
+            }
+            let inv = CONTACT_WEIGHT_SCALE / (CONTACT_DELTA_SCALE * wsum.to_f32())
+            let delta = [
+                slv.seg_acc[base].to_f32() * inv,
+                slv.seg_acc[base + 1u64].to_f32() * inv,
+                slv.seg_acc[base + 2u64].to_f32() * inv,
+            ]
+            let p = v3_add(
+                [slv.state[idx].pos[0], slv.state[idx].pos[1], slv.state[idx].pos[2]],
+                delta,
+            )
+            let prev_p = [slv.state[idx].prev_pos[0], slv.state[idx].prev_pos[1], slv.state[idx].prev_pos[2]]
+            let hit_n = v3_zero()
+            let hit_v = v3_zero()
+            let clamped = false
+            if has_colliders {
+                let clear = slv.rest[idx].radius + s.margin
+                let hit = query_contact(colliders, prev_p, p, clear, t0, t1, inv_frame_dt)
+                if hit.gap < 0.0f32 {
+                    p = v3_add(p, v3_scale(hit.normal, -hit.gap))
+                    hit_n = hit.normal
+                    hit_v = hit.velocity
+                    clamped = true
+                }
+            }
+            slv.state[idx].pos[0] = p[0]
+            slv.state[idx].pos[1] = p[1]
+            slv.state[idx].pos[2] = p[2]
+            let nv = v3_div(v3_sub(p, prev_p), v3_splat(h))
+            if clamped {
+                let un = v3_dot(v3_sub(nv, hit_v), hit_n)
+                nv = v3_sub(nv, v3_scale(hit_n, un))
+            }
+            slv.state[idx].vel = [nv[0], nv[1], nv[2], 0.0f32]
+        }
+
+        // 4. Interleave inextensible FTL projection so strand-strand contact
+        //    cannot stretch a segment and trigger ABA snap-back on the next substep.
+        //    Leave the final pass as pure contact so clearance holds strictly.
+        if _ci + 1u32 < CONTACT_ITERS {
+            for si in 0u64..slv.strands.len() {
+                let st = slv.strands[si]
+                let start = st.offset.to_u64()
+                let len = st.len.to_u64()
+                let touched = false
+                for i in 1u64..len {
+                    if slv.seg_acc[(start + i) * 4u64 + 3u64] > 0i32 {
+                        touched = true
+                        break
+                    }
+                }
+                if !touched {
+                    continue
+                }
+                for i in 1u64..len {
+                    let idx = start + i
+                    let l = slv.rest[idx].rest_len
+                    let a = [slv.state[idx - 1u64].pos[0], slv.state[idx - 1u64].pos[1], slv.state[idx - 1u64].pos[2]]
+                    let p = [slv.state[idx].pos[0], slv.state[idx].pos[1], slv.state[idx].pos[2]]
+                    let fb = hcpu_qrot_z(slv.state[idx - 1u64].quat)
+                    let pf = v3_add(a, v3_scale(safe_unit(v3_sub(p, a), fb), l))
+                    let prev_p = [slv.state[idx].prev_pos[0], slv.state[idx].prev_pos[1], slv.state[idx].prev_pos[2]]
+                    let hit_n = v3_zero()
+                    let hit_v = v3_zero()
+                    let clamped = false
+                    if has_colliders {
+                        let clear = slv.rest[idx].radius + s.margin
+                        let hit = query_contact(colliders, prev_p, pf, clear, t0, t1, inv_frame_dt)
+                        if hit.gap < 0.0f32 {
+                            pf = v3_add(pf, v3_scale(hit.normal, -hit.gap))
+                            hit_n = hit.normal
+                            hit_v = hit.velocity
+                            clamped = true
+                        }
+                    }
+                    slv.state[idx].pos[0] = pf[0]
+                    slv.state[idx].pos[1] = pf[1]
+                    slv.state[idx].pos[2] = pf[2]
+                    let nv = v3_div(v3_sub(pf, prev_p), v3_splat(h))
+                    if clamped {
+                        nv = v3_sub(nv, v3_scale(hit_n, v3_dot(v3_sub(nv, hit_v), hit_n)))
+                    }
+                    slv.state[idx].vel = [nv[0], nv[1], nv[2], 0.0f32]
+                }
+            }
+        }
+    }
+
+    if total_contacts > 0u32 {
+        let max_disp = 0.0f32
+        let max_speed = 0.0f32
+        let max_pen = diag.max_penetration
+        for si in 0u64..slv.strands.len() {
+            let st = slv.strands[si]
+            let start = st.offset.to_u64()
+            let len = st.len.to_u64()
+            for e in 0u64..len - 1u64 {
+                let idx = start + e
+                let a = [slv.state[idx].pos[0], slv.state[idx].pos[1], slv.state[idx].pos[2]]
+                let b = [slv.state[idx + 1u64].pos[0], slv.state[idx + 1u64].pos[1], slv.state[idx + 1u64].pos[2]]
+                let q_raw = slv.state[idx].quat
+                slv.state[idx].quat = hcpu_qswing_z(q_raw, safe_unit(v3_sub(b, a), hcpu_qrot_z(q_raw)))
+                let prev_b = [slv.state[idx + 1u64].prev_pos[0], slv.state[idx + 1u64].prev_pos[1], slv.state[idx + 1u64].prev_pos[2]]
+                let disp = v3_distance(b, prev_b)
+                let spd = v3_len([slv.state[idx + 1u64].vel[0], slv.state[idx + 1u64].vel[1], slv.state[idx + 1u64].vel[2]])
+                max_disp = std.f32.max(max_disp, disp)
+                max_speed = std.f32.max(max_speed, spd)
+                if is_last && has_colliders {
+                    let clear_b = slv.rest[idx + 1u64].radius + s.margin
+                    let hit = query_contact(colliders, prev_b, b, clear_b, t0, t1, inv_frame_dt)
+                    if hit.gap < 0.0f32 {
+                        max_pen = std.f32.max(max_pen, -hit.gap)
+                    }
+                }
+            }
+        }
+        diag.max_disp = max_disp
+        diag.max_speed = max_speed
+        diag.max_penetration = max_pen
+    }
+
+    total_contacts
+}
+
+priv fn hcpu_restore_solver(mut solver: CpuGroomSolver, saved: GroomSettings) {
+    for i in 0u64..solver.state.len() {
+        solver.state[i].vel = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        solver.state[i].ang_vel = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    solver.settings = saved.clone()
+}
+
+priv fn hcpu_settle_body(
+    mut solver: CpuGroomSolver,
+    input: StepInput,
+    params: SettleParams,
+    settle_cfg: GroomSettings,
+    eff_wind: [f32; 3],
+    t_start_ns: u64,
+) -> SettleReport fails { Error } {
+    let steps = 0u32
+    let converged = false
+    let last_disp = 0.0f32
+    let last_strain = 0.0f32
+    let last_pen = 0.0f32
+    let energy_history: Vec<f64> = Vec.with_capacity<f64>(
+        std.num.min(params.max_steps.to_u64(), 1024u64) + 1u64,
+    )
+    energy_history.push(solver.potential_energy())
+
+    if !settle_cfg.interaction.is_active() {
+        let (roots_first, next_roots) = eval_roots(
+            solver.bindings.view_of(),
+            input.rigid,
+            input.skin,
+            input.root_frames.view_of(),
+            solver.prev_roots.view_of(),
+        )?
+        let roots_static: Vec<GpuRoot> = Vec.with_capacity<GpuRoot>(next_roots.len())
+        for i in 0u64..next_roots.len() {
+            let pair = next_roots[i]
+            let p = pair.0
+            let q = pair.1
+            roots_static.push(GpuRoot {
+                prev_pos: [p[0], p[1], p[2], 0.0f32]
+                curr_pos: [p[0], p[1], p[2], 0.0f32]
+                prev_q: q
+                curr_q: q
+            })
+        }
+
+        let ns = solver.strands.len()
+        let h = params.dt / params.substeps.to_f32()
+        let inv_frame_dt = settle_cfg.fps
+        let mesh_max_depth = if input.colliders.mesh is .Some(m) {
+            m.max_penetration_depth
+        } else {
+            0.025f32
+        }
+        let has_colliders = !input.colliders.is_empty()
+        let ctx = hcpu_SubstepCtx {
+            settings: settle_cfg.clone()
+            wind: eff_wind
+            center: solver.center
+            h: h
+            inv_frame_dt: inv_frame_dt
+            grid_buckets: solver.grid_buckets
+            clump_count: solver.clump_count
+            clump_off: solver.grid_buckets.to_u64() * 8u64
+            mesh_max_depth: mesh_max_depth
+            has_colliders: has_colliders
+        }
+        let g = settle_cfg.gravity
+        let gx = g[0].to_f64()
+        let gy = g[1].to_f64()
+        let gz = g[2].to_f64()
+        let tol = params.tolerance
+        let dt = params.dt
+        let substeps = params.substeps
+        let vel_reset = params.velocity_reset
+
+        let quiet: Vec<u32> = Vec.filled<u32>(ns, 0u32)
+        let done: Vec<bool> = Vec.filled<bool>(ns, false)
+        let strand_pe: Vec<f64> = Vec.with_capacity<f64>(ns)
+        for si in 0u64..ns {
+            let st = solver.strands[si]
+            let s0 = st.offset.to_u64()
+            let s1 = s0 + st.len.to_u64()
+            let e = 0.0f64
+            for idx in s0..s1 {
+                let p = solver.state[idx]
+                let m = solver.point_masses[idx]
+                e = e - m
+                    * (gx * p.pos[0].to_f64()
+                        + gy * p.pos[1].to_f64()
+                        + gz * p.pos[2].to_f64())
+            }
+            strand_pe.push(e)
+        }
+
+        let sim_t = solver.time
+        for step_idx in 0u32..params.max_steps {
+            let use_first = step_idx == 0u32
+            let md = 0.0f32
+            let ms = 0.0f32
+            let ad = true
+            for sid in 0u64..ns {
+                if done[sid] {
+                    continue
+                }
+                let st = solver.strands[sid]
+                let s0 = st.offset.to_u64()
+                let len = st.len.to_u64()
+                for j in 0u64..len {
+                    let p = solver.state[s0 + j]
+                    solver.scratch.before[j] = [p.pos[0], p.pos[1], p.pos[2]]
+                }
+                let rt = if use_first {
+                    roots_first[sid]
+                } else {
+                    roots_static[sid]
+                }
+                let step_strain = 0.0f32
+                let step_speed = 0.0f32
+                for k in 0u32..substeps {
+                    let kf = k.to_f32()
+                    let sf = substeps.to_f32()
+                    let t0 = kf / sf
+                    let t1 = (k + 1u32).to_f32() / sf
+                    let d = hcpu_solve_one_strand_substep(
+                        st,
+                        rt,
+                        solver.rest[s0..s0 + len],
+                        mut solver.state[s0..s0 + len],
+                        ctx,
+                        input.colliders,
+                        input.force_fields.view_of(),
+                        solver.grid.view_of(),
+                        mut solver.scratch,
+                        sim_t + kf * h,
+                        t0,
+                        t1,
+                        vel_reset && k == 0u32,
+                        false,
+                    )
+                    step_strain = std.f32.max(step_strain, d.peak_strain)
+                    step_speed = std.f32.max(step_speed, d.max_speed)
+                }
+                let disp = 0.0f32
+                let e = 0.0f64
+                for j in 0u64..len {
+                    let cur_p = [
+                        solver.state[s0 + j].pos[0],
+                        solver.state[s0 + j].pos[1],
+                        solver.state[s0 + j].pos[2],
+                    ]
+                    let b = solver.scratch.before[j]
+                    disp = std.f32.max(disp, v3_distance(b, cur_p))
+                    let m = solver.point_masses[s0 + j]
+                    e = e - m
+                        * (gx * cur_p[0].to_f64()
+                            + gy * cur_p[1].to_f64()
+                            + gz * cur_p[2].to_f64())
+                }
+                strand_pe[sid] = e
+                let speed_ok = vel_reset || step_speed * dt < tol * 6.0f32
+                if disp < tol && speed_ok {
+                    let qc = quiet[sid] + 1u32
+                    quiet[sid] = qc
+                    if step_idx + 1u32 >= 8u32 && qc >= 3u32 {
+                        done[sid] = true
+                    }
+                } else {
+                    quiet[sid] = 0u32
+                }
+                md = std.f32.max(md, disp)
+                ms = std.f32.max(ms, step_strain)
+                ad = ad && done[sid]
+            }
+            steps = step_idx + 1u32
+            sim_t = sim_t + dt
+            last_disp = md
+            last_strain = ms
+            let total_e = 0.0f64
+            for si in 0u64..ns {
+                total_e = total_e + strand_pe[si]
+            }
+            energy_history.push(total_e)
+            if ad {
+                converged = true
+                break
+            }
+        }
+
+        // Final honest vertex + segment penetration and strain measurement (once).
+        let final_sr = 0.0f32
+        let final_pen = 0.0f32
+        for sid in 0u64..ns {
+            let st = solver.strands[sid]
+            let s0 = st.offset.to_u64()
+            let len = st.len.to_u64()
+            for i in 1u64..len {
+                let p = [
+                    solver.state[s0 + i].pos[0],
+                    solver.state[s0 + i].pos[1],
+                    solver.state[s0 + i].pos[2],
+                ]
+                let parent = [
+                    solver.state[s0 + i - 1u64].pos[0],
+                    solver.state[s0 + i - 1u64].pos[1],
+                    solver.state[s0 + i - 1u64].pos[2],
+                ]
+                let l = solver.rest[s0 + i].rest_len
+                final_sr = std.f32.max(final_sr, std.f32.abs(v3_distance(p, parent) / l - 1.0f32))
+                if has_colliders {
+                    let ca = solver.rest[s0 + i - 1u64].radius + settle_cfg.margin
+                    let cb = solver.rest[s0 + i].radius + settle_cfg.margin
+                    let hit = query_contact(
+                        input.colliders,
+                        p,
+                        p,
+                        cb,
+                        1.0f32,
+                        1.0f32,
+                        inv_frame_dt,
+                    )
+                    if hit.gap < 0.0f32 {
+                        final_pen = std.f32.max(final_pen, -hit.gap)
+                    }
+                    let sh = query_segment_contact(
+                        input.colliders,
+                        parent,
+                        p,
+                        parent,
+                        p,
+                        ca,
+                        cb,
+                        1.0f32,
+                        1.0f32,
+                        inv_frame_dt,
+                    )
+                    if sh.gap < 0.0f32 {
+                        final_pen = std.f32.max(final_pen, -sh.gap)
+                    }
+                }
+            }
+        }
+        last_strain = std.f32.max(last_strain, final_sr)
+        last_pen = final_pen
+        solver.time = sim_t
+        solver.prev_roots = next_roots
+    } else {
+        let quiet = 0u32
+        let before: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(solver.state.len(), v3_zero())
+        for _step in 0u32..params.max_steps {
+            for i in 0u64..solver.state.len() {
+                let p = solver.state[i]
+                before[i] = [p.pos[0], p.pos[1], p.pos[2]]
+            }
+            let d = solver.hcpu_step_internal(input, params.velocity_reset)?
+            steps = steps + 1u32
+            let step_disp = 0.0f32
+            for i in 0u64..solver.state.len() {
+                let a = before[i]
+                let b = [solver.state[i].pos[0], solver.state[i].pos[1], solver.state[i].pos[2]]
+                step_disp = std.f32.max(step_disp, v3_distance(a, b))
+            }
+            last_disp = step_disp
+            last_strain = d.peak_strain
+            last_pen = d.max_penetration
+            energy_history.push(solver.potential_energy())
+            let speed_ok = params.velocity_reset
+                || d.max_speed * params.dt < params.tolerance * 6.0f32
+            if step_disp < params.tolerance && speed_ok {
+                quiet = quiet + 1u32
+                if steps >= 8u32 && quiet >= 3u32 {
+                    converged = true
+                    break
+                }
+            } else {
+                quiet = 0u32
+            }
+        }
+    }
+
+    let pts = solver.points()
+    let oris = solver.orientations()
+    let elapsed = (std.perf.now_ns() - t_start_ns).to_f64() / 1000000.0f64
+    SettleReport {
+        points: pts
+        orientations: oris
+        steps: steps
+        converged: converged
+        max_disp: last_disp
+        peak_strain: last_strain
+        max_penetration: last_pen
+        energy_history: energy_history
+        elapsed_ms: elapsed
+    }
+}
+
+/// One-shot heavily-damped quasi-static equilibrium settle with convergence detection.
+pub fn CpuGroomSolver.settle(
+    mut slv: CpuGroomSolver,
+    input: StepInput,
+    params: SettleParams,
+) -> SettleReport fails { Error } {
+    params.validate()?
+    input.colliders.validate()?
+    for i in 0u64..input.force_fields.len() {
+        input.force_fields[i].validate()?
+    }
+    if input.skin is .Some(skin) {
+        skin.validate()?
+    }
+    let t_start_ns = std.perf.now_ns()
+    let saved = slv.settings.clone()
+    let settle_cfg = saved.clone()
+    settle_cfg.fps = 1.0f32 / params.dt
+    settle_cfg.substeps = params.substeps
+    settle_cfg.iterations = params.iterations
+    settle_cfg.damping = params.damping
+    settle_cfg.angular_damping = std.f32.max(params.damping, 200.0f32)
+    settle_cfg.wind_turbulence = 0.0f32
+    let eff_wind: [f32; 3] = match input.wind {
+        .Some(w) => w,
+        .None => saved.wind
+    }
+    if !v3_is_finite(eff_wind) {
+        fail err_invalid("non-finite wind")
+    }
+    if eff_wind[0] == 0.0f32 && eff_wind[1] == 0.0f32 && eff_wind[2] == 0.0f32 {
+        settle_cfg.air_density = 0.0f32
+    }
+    slv.set_settings(settle_cfg.clone())?
+
+    let report = try {
+        let r = hcpu_settle_body(
+            mut slv,
+            input,
+            params,
+            settle_cfg,
+            eff_wind,
+            t_start_ns,
+        )?
+        hcpu_restore_solver(mut slv, saved.clone())
+        r
+    } catch {
+        e => {
+            hcpu_restore_solver(mut slv, saved.clone())
+            fail e
+        }
+    }
+    report.elapsed_ms = (std.perf.now_ns() - t_start_ns).to_f64() / 1000000.0f64
+    report
+}
+
+/// Convenience one-shot CPU equilibrium settler.
+pub fn settle_cpu(
+    groom: Groom,
+    settings: GroomSettings,
+    input: StepInput,
+    params: SettleParams,
+) -> SettleReport fails { Error } {
+    let solver = CpuGroomSolver.new(groom, settings, input.rigid, input.skin)?
+    solver.settle(input, params)?
+}

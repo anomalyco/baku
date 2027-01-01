@@ -1,0 +1,428 @@
+namespace ba_rigid_gpu
+
+// Vector, quaternion, comparison, and checked-integer helpers shared by the
+// pure-Blood rigid body solver and convex hull builder.
+
+@derive(Copy, Eq, Show)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn V3.new(x: f32, y: f32, z: f32) -> V3 {
+    V3 { x: x, y: y, z: z }
+}
+
+pub fn V3.zero() -> V3 {
+    V3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+pub fn V3.splat(s: f32) -> V3 {
+    V3 { x: s, y: s, z: s }
+}
+
+pub fn V3.from_array(v: [f32; 3]) -> V3 {
+    V3 { x: v[0], y: v[1], z: v[2] }
+}
+
+pub fn V3.to_array(v: V3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn V3.at(v: V3, i: u64) -> f32 {
+    if i == 0u64 {
+        v.x
+    } else if i == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+pub fn V3.is_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+pub fn V3.add(a: V3, b: V3) -> V3 {
+    V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn V3.sub(a: V3, b: V3) -> V3 {
+    V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn V3.neg(a: V3) -> V3 {
+    V3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn V3.scale(a: V3, s: f32) -> V3 {
+    V3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn V3.div(a: V3, s: f32) -> V3 {
+    let inv = 1.0f32 / s
+    V3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+}
+
+pub fn V3.mul(a: V3, b: V3) -> V3 {
+    V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn V3.abs(a: V3) -> V3 {
+    V3 { x: std.f32.abs(a.x), y: std.f32.abs(a.y), z: std.f32.abs(a.z) }
+}
+
+pub fn V3.dot(a: V3, b: V3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn V3.len_sq(a: V3) -> f32 {
+    V3.dot(a, a)
+}
+
+pub fn V3.length_sq(a: V3) -> f32 {
+    V3.dot(a, a)
+}
+
+pub fn V3.len(a: V3) -> f32 {
+    std.f32.sqrt(V3.len_sq(a))
+}
+
+pub fn V3.length(a: V3) -> f32 {
+    std.f32.sqrt(V3.len_sq(a))
+}
+
+pub fn V3.distance_sq(a: V3, b: V3) -> f32 {
+    V3.len_sq(V3.sub(a, b))
+}
+
+pub fn V3.distance(a: V3, b: V3) -> f32 {
+    std.f32.sqrt(V3.distance_sq(a, b))
+}
+
+pub fn V3.normalize(a: V3) -> V3 {
+    let n = V3.len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return V3.zero()
+    }
+    V3.scale(a, 1.0f32 / n)
+}
+
+pub fn V3.normalize_or_zero(a: V3) -> V3 {
+    let n = V3.len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return V3.zero()
+    }
+    V3.scale(a, 1.0f32 / n)
+}
+
+pub fn V3.min(a: V3, b: V3) -> V3 {
+    V3 {
+        x: std.f32.min(a.x, b.x),
+        y: std.f32.min(a.y, b.y),
+        z: std.f32.min(a.z, b.z),
+    }
+}
+
+pub fn V3.max(a: V3, b: V3) -> V3 {
+    V3 {
+        x: std.f32.max(a.x, b.x),
+        y: std.f32.max(a.y, b.y),
+        z: std.f32.max(a.z, b.z),
+    }
+}
+
+pub fn V3.to_v3d(a: V3) -> V3d {
+    V3d { x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct V3d {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn V3d.new(x: f64, y: f64, z: f64) -> V3d {
+    V3d { x: x, y: y, z: z }
+}
+
+pub fn V3d.zero() -> V3d {
+    V3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+pub fn V3d.splat(s: f64) -> V3d {
+    V3d { x: s, y: s, z: s }
+}
+
+pub fn V3d.from_array(v: [f64; 3]) -> V3d {
+    V3d { x: v[0], y: v[1], z: v[2] }
+}
+
+pub fn V3d.to_array(v: V3d) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn V3d.from_v3(v: V3) -> V3d {
+    V3d { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() }
+}
+
+pub fn V3d.to_v3(v: V3d) -> V3 {
+    V3 { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32() }
+}
+
+pub fn V3d.at(v: V3d, i: u64) -> f64 {
+    if i == 0u64 {
+        v.x
+    } else if i == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+pub fn V3d.is_finite(v: V3d) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+pub fn V3d.add(a: V3d, b: V3d) -> V3d {
+    V3d { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn V3d.sub(a: V3d, b: V3d) -> V3d {
+    V3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn V3d.neg(a: V3d) -> V3d {
+    V3d { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn V3d.scale(a: V3d, s: f64) -> V3d {
+    V3d { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn V3d.div(a: V3d, s: f64) -> V3d {
+    let inv = 1.0f64 / s
+    V3d { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+}
+
+pub fn V3d.mul(a: V3d, b: V3d) -> V3d {
+    V3d { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn V3d.abs(a: V3d) -> V3d {
+    V3d { x: std.f64.abs(a.x), y: std.f64.abs(a.y), z: std.f64.abs(a.z) }
+}
+
+pub fn V3d.dot(a: V3d, b: V3d) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn V3d.cross(a: V3d, b: V3d) -> V3d {
+    V3d {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn V3d.len_sq(a: V3d) -> f64 {
+    V3d.dot(a, a)
+}
+
+pub fn V3d.length_sq(a: V3d) -> f64 {
+    V3d.dot(a, a)
+}
+
+pub fn V3d.len(a: V3d) -> f64 {
+    std.f64.sqrt(V3d.len_sq(a))
+}
+
+pub fn V3d.length(a: V3d) -> f64 {
+    std.f64.sqrt(V3d.len_sq(a))
+}
+
+pub fn V3d.distance_sq(a: V3d, b: V3d) -> f64 {
+    V3d.len_sq(V3d.sub(a, b))
+}
+
+pub fn V3d.distance(a: V3d, b: V3d) -> f64 {
+    std.f64.sqrt(V3d.distance_sq(a, b))
+}
+
+pub fn V3d.normalize(a: V3d) -> V3d {
+    let n = V3d.len(a)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return V3d.zero()
+    }
+    V3d.scale(a, 1.0f64 / n)
+}
+
+pub fn V3d.normalize_or_zero(a: V3d) -> V3d {
+    let n = V3d.len(a)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return V3d.zero()
+    }
+    V3d.scale(a, 1.0f64 / n)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Q4 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub fn Q4.identity() -> Q4 {
+    Q4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+pub fn Q4.from_array(q: [f32; 4]) -> Q4 {
+    Q4 { x: q[0], y: q[1], z: q[2], w: q[3] }
+}
+
+pub fn Q4.to_array(q: Q4) -> [f32; 4] {
+    [q.x, q.y, q.z, q.w]
+}
+
+pub fn Q4.len_sq(q: Q4) -> f32 {
+    q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+}
+
+pub fn Q4.is_finite(q: Q4) -> bool {
+    std.f32.is_finite(q.x) && std.f32.is_finite(q.y) && std.f32.is_finite(q.z) && std.f32.is_finite(q.w)
+}
+
+pub fn Q4.normalize(q: Q4) -> Q4 {
+    let n = std.f32.sqrt(Q4.len_sq(q))
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return Q4.identity()
+    }
+    let inv = 1.0f32 / n
+    Q4 { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+pub fn Q4.conjugate(q: Q4) -> Q4 {
+    Q4 { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+pub fn Q4.mul(a: Q4, b: Q4) -> Q4 {
+    Q4 {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn Q4.rotate(q: Q4, v: V3) -> V3 {
+    let qv = V3 { x: q.x, y: q.y, z: q.z }
+    let t = V3.scale(V3.cross(qv, v), 2.0f32)
+    V3.add(V3.add(v, V3.scale(t, q.w)), V3.cross(qv, t))
+}
+
+pub fn Q4.from_axis_angle(axis: V3, angle: f32) -> Q4 {
+    let n = V3.len(axis)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return Q4.identity()
+    }
+    let u = V3.scale(axis, 1.0f32 / n)
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    Q4 { x: u.x * s, y: u.y * s, z: u.z * s, w: std.f32.cos(half) }
+}
+
+pub fn f32_total_cmp(a: f32, b: f32) -> std.Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let at = if (ab & 2147483648u32) != 0u32 { ab ^ 2147483647u32 } else { ab }
+    let bt = if (bb & 2147483648u32) != 0u32 { bb ^ 2147483647u32 } else { bb }
+    let ai = std.u32.cast_signed(at)
+    let bi = std.u32.cast_signed(bt)
+    if ai < bi {
+        return std.Ordering.Less
+    }
+    if ai > bi {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn f64_total_cmp(a: f64, b: f64) -> std.Ordering {
+    let ab = std.f64.to_bits(a)
+    let bb = std.f64.to_bits(b)
+    let at = if (ab & 9223372036854775808u64) != 0u64 { ab ^ 9223372036854775807u64 } else { ab }
+    let bt = if (bb & 9223372036854775808u64) != 0u64 { bb ^ 9223372036854775807u64 } else { bb }
+    let ai = std.u64.cast_signed(at)
+    let bi = std.u64.cast_signed(bt)
+    if ai < bi {
+        return std.Ordering.Less
+    }
+    if ai > bi {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn next_pow2_u64(n: u64) -> u64 fails { Error } {
+    if n <= 1u64 {
+        return 1u64
+    }
+    if n > 9223372036854775808u64 {
+        fail err("next power of two overflows u64")
+    }
+    let p = 1u64
+    while p < n {
+        p = p * 2u64
+    }
+    p
+}
+
+pub fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    let q = a / b
+    if a % b != 0u32 {
+        q + 1u32
+    } else {
+        q
+    }
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    let q = a / b
+    if a % b != 0u64 {
+        q + 1u64
+    } else {
+        q
+    }
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a > std.u64.MAX - b {
+        fail err("u64 addition overflow")
+    }
+    a + b
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail err("u64 multiplication overflow")
+    }
+    a * b
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}

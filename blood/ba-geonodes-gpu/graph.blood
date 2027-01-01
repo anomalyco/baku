@@ -1,0 +1,604 @@
+// Typed geometry DAG. Node ids index the node array; forward references are
+// legal. Compilation validates all links before allocating device resources.
+// Faithful port of crates/ba-geonodes-gpu/src/geonodes/mod.rs.
+
+namespace ba_geonodes_gpu
+
+pub enum Node {
+    Input(Mesh)
+    MeshPrimitive(MeshPrimitive)
+    Modifier {
+        input: u64
+        modifier: Modifier
+    }
+    TransformGeometry {
+        input: u64
+        transform: Mat4
+    }
+    SetPosition {
+        input: u64
+        position: FieldExpr
+        offset: FieldExpr
+        selection: FieldExpr
+    }
+    SubdivideMesh {
+        input: u64
+        levels: u32
+    }
+    ExtrudeMesh {
+        input: u64
+        offset: Vec3
+    }
+    DistributePointsOnFaces {
+        input: u64
+        settings: DistributePoints
+    }
+    InstanceOnPoints {
+        points: u64
+        prototype: u64
+        transform: Mat4
+    }
+    RealizeInstances {
+        input: u64
+    }
+    JoinGeometry(Vec<u64>)
+    MergeByDistance {
+        input: u64
+        distance: f32
+    }
+    SetShadeSmooth {
+        input: u64
+        smooth: bool
+    }
+    SetMaterial {
+        input: u64
+        material: u32
+    }
+}
+
+pub enum SocketValue {
+    Mesh(Mesh)
+    Instances(Instances)
+}
+
+pub fn SocketValue.mesh(v: SocketValue) -> Mesh fails { Error } {
+    let sv = v.clone()
+    match move sv {
+        .Mesh(m) => m,
+        _ => fail err("mesh socket required"),
+    }
+}
+
+pub struct NodeGraph {
+    pub nodes: Vec<Node>
+    pub output: u64
+}
+
+pub struct Plan {
+    priv graph: NodeGraph
+    priv order: Vec<u64>
+    priv host: Vec<bool>
+    priv users: Vec<u64>
+}
+
+priv fn grp_one(id: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(1u64)
+    out.push(id)
+    out
+}
+
+priv fn grp_is_empty_join(node: Node) -> bool {
+    let n = node.clone()
+    match move n {
+        .JoinGeometry(ids) => ids.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn grp_is_realize(node: Node) -> bool {
+    let n = node.clone()
+    match move n {
+        .RealizeInstances { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn grp_is_instance_on_points(node: Node) -> bool {
+    let n = node.clone()
+    match move n {
+        .InstanceOnPoints { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn grp_inputs(node: Node) -> Vec<u64> {
+    let n = node.clone()
+    match move n {
+        .Input(_) => Vec.new<u64>(),
+        .MeshPrimitive(_) => Vec.new<u64>(),
+        .InstanceOnPoints { points, prototype, .. } => {
+            let out: Vec<u64> = Vec.with_capacity(2u64)
+            out.push(points)
+            out.push(prototype)
+            out
+        },
+        .JoinGeometry(ids) => ids,
+        .Modifier { input, .. } => grp_one(input),
+        .TransformGeometry { input, .. } => grp_one(input),
+        .SetPosition { input, .. } => grp_one(input),
+        .SubdivideMesh { input, .. } => grp_one(input),
+        .ExtrudeMesh { input, .. } => grp_one(input),
+        .DistributePointsOnFaces { input, .. } => grp_one(input),
+        .RealizeInstances { input } => grp_one(input),
+        .MergeByDistance { input, .. } => grp_one(input),
+        .SetShadeSmooth { input, .. } => grp_one(input),
+        .SetMaterial { input, .. } => grp_one(input),
+    }
+}
+
+priv fn grp_needs_host(node: Node, terminal: bool) -> bool {
+    let n = node.clone()
+    match move n {
+        .Modifier { modifier, .. } => modifier.needs_host(),
+        .DistributePointsOnFaces { settings, .. } => !terminal && settings.min_distance > 0.0f32,
+        .MergeByDistance { .. } => !terminal,
+        _ => false,
+    }
+}
+
+pub fn NodeGraph.compile(g: NodeGraph) -> Plan fails { Error } {
+    let n = g.nodes.len()
+    if !(g.output < n) {
+        fail err("invalid output")
+    }
+    let children: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let pending: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        children.push(Vec.new<u64>())
+        pending.push(0u64)
+        i = i + 1u64
+    }
+    let ready: Vec<u64> = Vec.with_capacity(n)
+    let id = 0u64
+    while id < n {
+        let node = g.nodes[id].clone()
+        if grp_is_empty_join(node) {
+            fail err("no join inputs")
+        }
+        let node_is_realize = grp_is_realize(node)
+        let srcs = grp_inputs(node)
+        let si = 0u64
+        while si < srcs.len() {
+            let src = srcs[si]
+            if !(src < n) {
+                fail err("invalid link ${src} -> ${id}")
+            }
+            let snode = g.nodes[src].clone()
+            let src_is_iop = grp_is_instance_on_points(snode)
+            if node_is_realize != src_is_iop {
+                fail err("socket type mismatch ${src} -> ${id}")
+            }
+            children[src].push(id)
+            pending[id] = pending[id] + 1u64
+            si = si + 1u64
+        }
+        if pending[id] == 0u64 {
+            ready.push(id)
+        }
+        id = id + 1u64
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let head = 0u64
+    while head < ready.len() {
+        let id2 = ready[head]
+        order.push(id2)
+        let kids = children[id2].clone()
+        let ki = 0u64
+        while ki < kids.len() {
+            let child = kids[ki]
+            pending[child] = pending[child] - 1u64
+            if pending[child] == 0u64 {
+                ready.push(child)
+            }
+            ki = ki + 1u64
+        }
+        head = head + 1u64
+    }
+    if order.len() != n {
+        fail err("cyclic node graph")
+    }
+    let users: Vec<u64> = Vec.filled(n, 0u64)
+    let host: Vec<bool> = Vec.filled(n, false)
+    users[g.output] = 1u64
+    let rp = order.len()
+    while rp > 0u64 {
+        rp = rp - 1u64
+        let rid = order[rp]
+        if users[rid] == 0u64 {
+            continue
+        }
+        let rnode = g.nodes[rid].clone()
+        let terminal = rid == g.output
+        if grp_needs_host(rnode, terminal) {
+            host[rid] = true
+        }
+        let rsrcs = grp_inputs(rnode)
+        let ri = 0u64
+        while ri < rsrcs.len() {
+            let src = rsrcs[ri]
+            users[src] = users[src] + 1u64
+            if host[rid] {
+                host[src] = true
+            }
+            ri = ri + 1u64
+        }
+    }
+    let kept: Vec<u64> = Vec.with_capacity(order.len())
+    let oi = 0u64
+    while oi < order.len() {
+        let oid = order[oi]
+        if users[oid] > 0u64 {
+            kept.push(oid)
+        }
+        oi = oi + 1u64
+    }
+    Plan {
+        graph: g.clone()
+        order: move kept
+        host: move host
+        users: move users
+    }
+}
+
+pub fn Plan.host_nodes(p: Plan) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(p.order.len())
+    let i = 0u64
+    while i < p.order.len() {
+        let id = p.order[i]
+        if p.host[id] {
+            out.push(id)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn grp_get(values: Vec<Option<SocketValue>>, id: u64) -> SocketValue fails { Error } {
+    if id >= values.len() {
+        fail err("missing socket ${id}")
+    }
+    let slot = values[id].clone()
+    match move slot {
+        .Some(v) => v,
+        .None => fail err("missing socket ${id}"),
+    }
+}
+
+priv fn grp_mesh_at(
+    values: Vec<Option<SocketValue>>,
+    id: u64,
+    mut e: Engine,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let sv = grp_get(values, id)?
+    let m = sv.mesh()?
+    m.resident(mut e)?
+}
+
+priv fn grp_apply_transform(
+    mut e: Engine,
+    m: Mesh,
+    matrix: Mat4,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    transform(mut e, m, matrix)?
+}
+
+priv fn grp_run_node(
+    node: Node,
+    mut e: Engine,
+    values: Vec<Option<SocketValue>>,
+) -> SocketValue needs { graphics.gpu.Gpu } fails { Error } {
+    let n = node.clone()
+    match move n {
+        .Input(m) => {
+            let out = m.resident(mut e)?
+            SocketValue.Mesh(move out)
+        },
+        .MeshPrimitive(p) => {
+            let out = p.build(mut e)?
+            SocketValue.Mesh(move out)
+        },
+        .Modifier { input, modifier } => {
+            let src = grp_mesh_at(values, input, mut e)?
+            let out = modifier.apply(mut e, src)?
+            SocketValue.Mesh(move out)
+        },
+        .TransformGeometry { input, transform } => {
+            let src = grp_mesh_at(values, input, mut e)?
+            let out = grp_apply_transform(mut e, src, transform)?
+            SocketValue.Mesh(move out)
+        },
+        .SetPosition { input, position, offset, selection } => {
+            let src = grp_mesh_at(values, input, mut e)?
+            let out = set_position(mut e, src, position, offset, selection)?
+            SocketValue.Mesh(move out)
+        },
+        .SubdivideMesh { input, levels } => {
+            let src = grp_mesh_at(values, input, mut e)?
+            let op = Subsurf { levels: levels, simple: true }
+            let out = op.apply(mut e, src)?
+            SocketValue.Mesh(move out)
+        },
+        .ExtrudeMesh { input, offset } => {
+            let src = grp_mesh_at(values, input, mut e)?
+            let out = Solidify.extrude(mut e, src, offset)?
+            SocketValue.Mesh(move out)
+        },
+        .DistributePointsOnFaces { input, settings } => {
+            let src = grp_mesh_at(values, input, mut e)?
+            let out = settings.apply(mut e, src)?
+            SocketValue.Mesh(move out)
+        },
+        .InstanceOnPoints { points, prototype, transform } => {
+            let pts = grp_mesh_at(values, points, mut e)?
+            let proto = grp_mesh_at(values, prototype, mut e)?
+            let inst = instance_on_points(mut e, pts, proto, transform)?
+            SocketValue.Instances(move inst)
+        },
+        .RealizeInstances { input } => {
+            let sv = grp_get(values, input)?
+            match move sv {
+                .Instances(instances) => {
+                    let out = realize(mut e, instances)?
+                    SocketValue.Mesh(move out)
+                },
+                _ => fail err("expected instance socket"),
+            }
+        },
+        .JoinGeometry(inputs) => {
+            let meshes: Vec<Mesh> = Vec.with_capacity(inputs.len())
+            let i = 0u64
+            while i < inputs.len() {
+                let m = grp_mesh_at(values, inputs[i], mut e)?
+                meshes.push(move m)
+                i = i + 1u64
+            }
+            let out = join(mut e, meshes.view_of())?
+            SocketValue.Mesh(move out)
+        },
+        .MergeByDistance { input, distance } => {
+            let src = grp_mesh_at(values, input, mut e)?
+            let out = merge_by_distance(mut e, src, distance)?
+            SocketValue.Mesh(move out)
+        },
+        .SetShadeSmooth { input, smooth } => {
+            let m = grp_mesh_at(values, input, mut e)?
+            let fc = m.topology.face_count()
+            let v = if smooth { 1u32 } else { 0u32 }
+            let buf = e.filled(fc, v)?
+            m.smooth = move buf
+            SocketValue.Mesh(move m)
+        },
+        .SetMaterial { input, material } => {
+            let m = grp_mesh_at(values, input, mut e)?
+            let fc = m.topology.face_count()
+            let buf = e.filled(fc, material)?
+            m.materials = move buf
+            SocketValue.Mesh(move m)
+        },
+    }
+}
+
+priv fn grp_name_in(name: str, names: Vec<str>) -> bool {
+    let i = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn grp_push_buf_name(mut out: Vec<str>, b: Buf) {
+    let name_opt = b.buffer_name()
+    match name_opt {
+        .Some(name) => out.push(move name),
+        .None => ()
+    }
+}
+
+priv fn grp_collect_mesh_names(m: Mesh, mut out: Vec<str>) {
+    grp_push_buf_name(mut out, m.positions)
+    grp_push_buf_name(mut out, m.normals)
+    grp_push_buf_name(mut out, m.uvs)
+    grp_push_buf_name(mut out, m.indices)
+    grp_push_buf_name(mut out, m.face_offsets)
+    grp_push_buf_name(mut out, m.materials)
+    grp_push_buf_name(mut out, m.smooth)
+}
+
+priv fn grp_collect_socket_names(sv: SocketValue, mut out: Vec<str>) {
+    let s = sv.clone()
+    match move s {
+        .Mesh(m) => grp_collect_mesh_names(m, mut out),
+        .Instances(inst) => {
+            let Instances {
+                transforms
+                prototype
+                count: _
+                normal_matrix: _
+            } = move inst
+            grp_push_buf_name(mut out, transforms)
+            grp_collect_mesh_names(prototype, mut out)
+        }
+    }
+}
+
+priv fn grp_release_buf(
+    mut e: Engine,
+    move b: Buf,
+    input_names: Vec<str>,
+    live_names: Vec<str>,
+) needs { graphics.gpu.Gpu } {
+    if !b.is_gpu() {
+        return ()
+    }
+    let name_opt = b.buffer_name()
+    match name_opt {
+        .Some(name) => {
+            if grp_name_in(name, input_names) || grp_name_in(name, live_names) {
+                ()
+            } else {
+                e.release(b)
+            }
+        },
+        .None => ()
+    }
+}
+
+priv fn grp_release_mesh(
+    mut e: Engine,
+    move m: Mesh,
+    input_names: Vec<str>,
+    live_names: Vec<str>,
+) needs { graphics.gpu.Gpu } {
+    let Mesh {
+        positions
+        normals
+        uvs
+        topology: _
+        indices
+        face_offsets
+        materials
+        smooth
+    } = move m
+    grp_release_buf(mut e, move positions, input_names, live_names)
+    grp_release_buf(mut e, move normals, input_names, live_names)
+    grp_release_buf(mut e, move uvs, input_names, live_names)
+    grp_release_buf(mut e, move indices, input_names, live_names)
+    grp_release_buf(mut e, move face_offsets, input_names, live_names)
+    grp_release_buf(mut e, move materials, input_names, live_names)
+    grp_release_buf(mut e, move smooth, input_names, live_names)
+}
+
+priv fn grp_release_socket(
+    mut e: Engine,
+    move sv: SocketValue,
+    input_names: Vec<str>,
+    values: Vec<Option<SocketValue>>,
+) needs { graphics.gpu.Gpu } {
+    if !e.is_gpu() {
+        return ()
+    }
+    let live_names: Vec<str> = Vec.new<str>()
+    let vi = 0u64
+    while vi < values.len() {
+        let slot = values[vi].clone()
+        match slot {
+            .Some(v) => grp_collect_socket_names(v, mut live_names),
+            .None => ()
+        }
+        vi = vi + 1u64
+    }
+    match move sv {
+        .Mesh(m) => grp_release_mesh(mut e, move m, input_names, live_names),
+        .Instances(inst) => {
+            let Instances {
+                transforms
+                prototype
+                count: _
+                normal_matrix: _
+            } = move inst
+            grp_release_buf(mut e, move transforms, input_names, live_names)
+            grp_release_mesh(mut e, move prototype, input_names, live_names)
+        }
+    }
+}
+
+pub fn Plan.evaluate(p: Plan, mut e: Engine) -> SocketValue needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { Engine.destroy(move cpu) }
+    let n = p.graph.nodes.len()
+    let values: Vec<Option<SocketValue>> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        values.push(.None)
+        i = i + 1u64
+    }
+    let input_names: Vec<str> = Vec.new<str>()
+    if e.is_gpu() {
+        let ni = 0u64
+        while ni < n {
+            let node = p.graph.nodes[ni].clone()
+            match node {
+                .Input(m) => grp_collect_mesh_names(m, mut input_names),
+                _ => ()
+            }
+            ni = ni + 1u64
+        }
+    }
+    let users = p.users.clone()
+    let oi = 0u64
+    while oi < p.order.len() {
+        let id = p.order[oi]
+        let node = p.graph.nodes[id].clone()
+        let value: SocketValue = if p.host[id] {
+            grp_run_node(node, mut cpu, values)?
+        } else {
+            grp_run_node(node, mut e, values)?
+        }
+        values[id] = .Some(move value)
+        let srcs = grp_inputs(node)
+        let si = 0u64
+        while si < srcs.len() {
+            let src = srcs[si]
+            users[src] = users[src] - 1u64
+            if users[src] == 0u64 {
+                let dropped = std.mem.replace<Option<SocketValue>>(mut values[src], .None)
+                match move dropped {
+                    .Some(sv) => grp_release_socket(mut e, move sv, input_names, values),
+                    .None => ()
+                }
+            }
+            si = si + 1u64
+        }
+        oi = oi + 1u64
+    }
+    let oid = p.graph.output
+    let output_value: Option<SocketValue> = std.mem.replace<Option<SocketValue>>(mut values[oid], .None)
+    let v = match move output_value {
+        .Some(x) => x,
+        .None => fail err("missing output"),
+    }
+    match move v {
+        .Mesh(m) => {
+            let out = m.resident(mut e)?
+            SocketValue.Mesh(move out)
+        },
+        .Instances(inst) => SocketValue.Instances(move inst),
+    }
+}
+
+pub fn NodeGraph.evaluate(g: NodeGraph, mut e: Engine) -> SocketValue needs { graphics.gpu.Gpu } fails { Error } {
+    let plan = g.compile()?
+    plan.evaluate(mut e)?
+}
+
+pub fn NodeGraph.evaluate_cpu(g: NodeGraph) -> SocketValue fails { Error } {
+    let outcome: Result<SocketValue, Error> = provide { graphics.gpu.Gpu.Sim } {
+        let cpu = Engine.cpu()
+        defer { cpu.destroy() }
+        try {
+            let plan = g.compile()?
+            let out = plan.evaluate(mut cpu)?
+            Result.Ok(out)
+        } catch {
+            Error { message } => .Err(err(message.clone())),
+        }
+    }
+    match outcome {
+        .Ok(out) => out,
+        .Err(e2) => fail e2
+    }
+}

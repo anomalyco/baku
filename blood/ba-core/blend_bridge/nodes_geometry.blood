@@ -1,0 +1,1977 @@
+/// Connected GeometryNode SDNA evaluation through the ba-geonodes-gpu graph.
+///
+/// This is a fail-closed decoder for constant geometry chains: it follows the
+/// actual linked sockets from NodeGroupOutput to NodeGroupInput/primitives and
+/// builds a typed NodeGraph. Unsupported nodes, fields, or layouts return
+/// None so the caller can fall through to the other native paths.
+namespace ba_core.blend_bridge.nodes_geometry
+
+priv const SOCK_FLOAT: i32 = 0i32
+priv const SOCK_VECTOR: i32 = 1i32
+priv const SOCK_RGBA: i32 = 2i32
+priv const SOCK_BOOLEAN: i32 = 4i32
+priv const SOCK_INT: i32 = 6i32
+priv const SOCK_GEOMETRY: i32 = 10i32
+
+priv fn ng_is_geometry_socket(socket: ba_blend.Socket) -> bool {
+    socket.type_code == SOCK_GEOMETRY || socket.idname == "NodeSocketGeometry"
+}
+
+priv fn ng_output_is(socket: ba_blend.Socket, name: str) -> bool {
+    socket.identifier == name || socket.name == name
+}
+
+priv fn ng_find_input(node: ba_blend.Node, ids: [str]) -> Option<ba_blend.Socket> {
+    for id in ids {
+        let i = 0u64
+        while i < node.inputs.len() {
+            if node.inputs[i].identifier == id || node.inputs[i].name == id {
+                return .Some(node.inputs[i].clone())
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn ng_find_geometry_input(node: ba_blend.Node, ids: [str]) -> Option<ba_blend.Socket> {
+    let found = ng_find_input(node, ids)
+    if found is .Some(socket) {
+        return .Some(socket)
+    }
+    let i = 0u64
+    while i < node.inputs.len() {
+        if ng_is_geometry_socket(node.inputs[i]) {
+            return .Some(node.inputs[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ng_default_field(socket: ba_blend.Socket) -> Option<ba_core.geonodes.Field> {
+    match socket.default.clone() {
+        .Float(v) => .Some(ba_core.geonodes.Field.Float(v))
+        .Int(v) => .Some(ba_core.geonodes.Field.Float(v.to_f32()))
+        .Bool(v) => .Some(ba_core.geonodes.Field.Bool(v))
+        .Vector(v) => .Some(ba_core.geonodes.Field.Vector(math.Vec3.new(v[0], v[1], v[2])))
+        .Color(v) => .Some(ba_core.geonodes.Field.Vector(math.Vec3.new(v[0], v[1], v[2])))
+        .Menu(v) => .Some(ba_core.geonodes.Field.Float(v.to_f32()))
+        _ => .None
+    }
+}
+
+priv fn ng_is_constant(expr: ba_core.geonodes.Field) -> bool {
+    match expr {
+        .Position | .Normal | .Index => false
+        .Float(_) | .Vector(_) | .Bool(_) | .ColorRamp { .. } | .Noise3D { .. } | .Voronoi3D { .. } => true
+        .Add(a, b) | .Subtract(a, b) | .Multiply(a, b) | .Divide(a, b) | .Min(a, b) | .Max(a, b) | .Dot(a, b) | .Cross(a, b) | .Compare { a, b, .. } => ng_is_constant(a) && ng_is_constant(b)
+        .Clamp(a, b, c) | .CombineXYZ(a, b, c) => ng_is_constant(a) && ng_is_constant(b) && ng_is_constant(c)
+        .SeparateXYZ(v, _) | .Normalize(v) | .Length(v) | .Absolute(v) | .Sine(v) | .Cosine(v) => ng_is_constant(v)
+        .MapRange { value, from_min, from_max, to_min, to_max, .. } | .MapRangeSmooth { value, from_min, from_max, to_min, to_max, .. } => ng_is_constant(value) && ng_is_constant(from_min) && ng_is_constant(from_max) && ng_is_constant(to_min) && ng_is_constant(to_max)
+        .Select { condition, if_true, if_false } => ng_is_constant(condition) && ng_is_constant(if_true) && ng_is_constant(if_false)
+    }
+}
+
+priv fn ng_div_guard(a: f32, b: f32) -> f32 {
+    if std.f32.abs(b) > 1.0e-12f32 { a / b } else { 0.0f32 }
+}
+
+priv fn ng_eval_constant(expr: ba_core.geonodes.Field) -> Option<math.Vec3> {
+    let value: math.Vec3 = match expr {
+        .Float(v) => math.Vec3.splat(v)
+        .Vector(v) => v
+        .Bool(b) => math.Vec3.splat(if b { 1.0f32 } else { 0.0f32 })
+        .Add(a, b) => math.Vec3.add(ng_eval_constant(a)?, ng_eval_constant(b)?)
+        .Subtract(a, b) => math.Vec3.sub(ng_eval_constant(a)?, ng_eval_constant(b)?)
+        .Multiply(a, b) => math.Vec3.mul(ng_eval_constant(a)?, ng_eval_constant(b)?)
+        .Divide(a, b) => {
+            let av = ng_eval_constant(a)?
+            let bv = ng_eval_constant(b)?
+            math.Vec3.new(
+                ng_div_guard(av.x, bv.x),
+                ng_div_guard(av.y, bv.y),
+                ng_div_guard(av.z, bv.z)
+            )
+        }
+        .Min(a, b) => math.Vec3.min(ng_eval_constant(a)?, ng_eval_constant(b)?)
+        .Max(a, b) => math.Vec3.max(ng_eval_constant(a)?, ng_eval_constant(b)?)
+        .Clamp(a, b, c) => math.Vec3.min(math.Vec3.max(ng_eval_constant(a)?, ng_eval_constant(b)?), ng_eval_constant(c)?)
+        .CombineXYZ(x, y, z) => math.Vec3.new(
+            ng_eval_constant(x)?.x,
+            ng_eval_constant(y)?.x,
+            ng_eval_constant(z)?.x
+        )
+        .SeparateXYZ(v, axis) => {
+            let av = ng_eval_constant(v)?
+            let comp = match axis {
+                .X => av.x
+                .Y => av.y
+                .Z => av.z
+            }
+            math.Vec3.splat(comp)
+        }
+        .Dot(a, b) => math.Vec3.splat(math.Vec3.dot(ng_eval_constant(a)?, ng_eval_constant(b)?))
+        .Cross(a, b) => math.Vec3.cross(ng_eval_constant(a)?, ng_eval_constant(b)?)
+        .Normalize(v) => math.Vec3.normalize_or_zero(ng_eval_constant(v)?)
+        .Length(v) => math.Vec3.splat(math.Vec3.length(ng_eval_constant(v)?))
+        .Absolute(v) => {
+            let av = ng_eval_constant(v)?
+            math.Vec3.new(std.f32.abs(av.x), std.f32.abs(av.y), std.f32.abs(av.z))
+        }
+        .Sine(v) => {
+            let av = ng_eval_constant(v)?
+            math.Vec3.new(std.f32.sin(av.x), std.f32.sin(av.y), std.f32.sin(av.z))
+        }
+        .Cosine(v) => {
+            let av = ng_eval_constant(v)?
+            math.Vec3.new(std.f32.cos(av.x), std.f32.cos(av.y), std.f32.cos(av.z))
+        }
+        .MapRange { value, from_min, from_max, to_min, to_max, clamp } => {
+            let v = ng_eval_constant(value)?.x
+            let fmin = ng_eval_constant(from_min)?.x
+            let fmax = ng_eval_constant(from_max)?.x
+            let tmin = ng_eval_constant(to_min)?.x
+            let tmax = ng_eval_constant(to_max)?.x
+            let denom = fmax - fmin
+            let raw = if std.f32.abs(denom) > 1.0e-12f32 {
+                (v - fmin) / denom
+            } else {
+                0.0f32
+            }
+            let t = if clamp { std.f32.clamp(raw, 0.0f32, 1.0f32) } else { raw }
+            math.Vec3.splat(tmin + t * (tmax - tmin))
+        }
+        .MapRangeSmooth { value, from_min, from_max, to_min, to_max, smoother } => {
+            let v = ng_eval_constant(value)?.x
+            let fmin = ng_eval_constant(from_min)?.x
+            let fmax = ng_eval_constant(from_max)?.x
+            let tmin = ng_eval_constant(to_min)?.x
+            let tmax = ng_eval_constant(to_max)?.x
+            let denom = fmax - fmin
+            let raw = if std.f32.abs(denom) > 1.0e-12f32 {
+                (v - fmin) / denom
+            } else {
+                0.0f32
+            }
+            let t = std.f32.clamp(raw, 0.0f32, 1.0f32)
+            let factor = if smoother {
+                t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+            } else {
+                (3.0f32 - 2.0f32 * t) * (t * t)
+            }
+            math.Vec3.splat(tmin + factor * (tmax - tmin))
+        }
+        .Compare { a, b, op } => {
+            let av = ng_eval_constant(a)?.x
+            let bv = ng_eval_constant(b)?.x
+            let cond = match op {
+                .Eq => av == bv
+                .Ne => av != bv
+                .Lt => av < bv
+                .Le => av <= bv
+                .Gt => av > bv
+                .Ge => av >= bv
+            }
+            math.Vec3.splat(if cond { 1.0f32 } else { 0.0f32 })
+        }
+        .Select { condition, if_true, if_false } => {
+            if ng_eval_constant(condition)?.x != 0.0f32 {
+                ng_eval_constant(if_true)?
+            } else {
+                ng_eval_constant(if_false)?
+            }
+        }
+        .Position | .Normal | .Index | .ColorRamp { .. } | .Noise3D { .. } | .Voronoi3D { .. } => return .None
+    }
+    if math.Vec3.is_finite(value) { .Some(value) } else { .None }
+}
+
+struct Decoded {
+    graph: ba_core.geonodes.NodeGraph
+    materials: Vec<u64>
+}
+
+enum Built {
+    New(ba_core.geonodes.Node)
+    Existing(u64)
+}
+
+struct Decoder {
+    file: ba_blend.Blend
+    tree: ba_blend.NodeTree
+    nodes: Map<u64, u64>
+    links_to: Map<u64, Vec<u64>>
+    memo: Map<u64, u64>
+    visiting: Set<u64>
+    graph: ba_core.geonodes.NodeGraph
+    materials: Vec<u64>
+    field_visiting: Set<ba_core.U64Pair>
+}
+
+priv fn Decoder.new(file: ba_blend.Blend, move tree: ba_blend.NodeTree) -> Option<Decoder> {
+    if tree.tree_type != 3i32 {
+        return .None
+    }
+    let nodes = Map.new<u64, u64>()
+    let i = 0u64
+    while i < tree.nodes.len() {
+        nodes.insert(tree.nodes[i].old, i)
+        i += 1u64
+    }
+    if nodes.len() != tree.nodes.len() {
+        return .None
+    }
+    let links_to = Map.new<u64, Vec<u64>>()
+    let li = 0u64
+    while li < tree.links.len() {
+        let link = tree.links[li].clone()
+        if !link.muted {
+            match links_to.get_cloned(link.to_socket) {
+                .Some(list) => {
+                    list.push(li)
+                    links_to.insert(link.to_socket, move list)
+                }
+                .None => {
+                    let list = Vec.with_capacity<u64>(1u64)
+                    list.push(li)
+                    links_to.insert(link.to_socket, move list)
+                }
+            }
+        }
+        li += 1u64
+    }
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        let node = tree.nodes[ni].clone()
+        if node.idname == "NodeGroupInput" {
+            let count = 0u64
+            let oi = 0u64
+            while oi < node.outputs.len() {
+                if ng_is_geometry_socket(node.outputs[oi]) {
+                    count += 1u64
+                }
+                oi += 1u64
+            }
+            if count > 1u64 {
+                return .None
+            }
+        }
+        ni += 1u64
+    }
+    let engine = ba_core.geonodes.Engine.cpu()
+    let empty_topo = ba_core.geonodes.Topology.default()
+    let empty_positions = Vec.new<math.Vec3>()
+    let empty_uvs = Vec.new<math.Vec2>()
+    let empty_opt = ba_core.geonodes.Mesh.new(engine, empty_positions.view_of(), empty_topo, empty_uvs.view_of())
+    let empty = match empty_opt {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    let node_list = Vec.with_capacity<ba_core.geonodes.Node>(1u64)
+    node_list.push(ba_core.geonodes.Node.Input(empty))
+    let graph = ba_core.geonodes.NodeGraph { nodes: node_list, output: 0u64 }
+    .Some(Decoder {
+        file: file
+        tree: tree
+        nodes: nodes
+        links_to: links_to
+        memo: Map.new<u64, u64>()
+        visiting: Set.new<u64>()
+        graph: graph
+        materials: Vec.new<u64>()
+        field_visiting: Set.new<ba_core.U64Pair>()
+    })
+}
+
+priv fn Decoder.links_for(d: Decoder, socket_old: u64) -> Vec<u64> {
+    match d.links_to.get_cloned(socket_old) {
+        .Some(v) => v
+        .None => Vec.new<u64>()
+    }
+}
+
+priv fn Decoder.link_sort_id(d: Decoder, link_index: u64) -> i32 {
+    let link = d.tree.links[link_index].clone()
+    let value_opt = d.file.get(link.old)
+    match value_opt {
+        .Some(value) => {
+            if value.field("multi_input_sort_id").is_some() {
+                value.int("multi_input_sort_id").to_i32()
+            } else {
+                link.multi_input_index
+            }
+        }
+        .None => link.multi_input_index
+    }
+}
+
+priv fn Decoder.decode_input_link(mut d: Decoder, link_index: u64, to: ba_blend.Socket, depth: u64) -> Option<ba_core.geonodes.Field> {
+    let link = d.tree.links[link_index].clone()
+    let .Some(from_idx) = d.nodes.get_cloned(link.from_node) else {
+        return .None
+    }
+    let from = d.tree.nodes[from_idx].clone()
+    if from.flag & 512i32 != 0 {
+        return .None
+    }
+    let from_socket_opt: Option<ba_blend.Socket> = .None
+    let i = 0u64
+    while i < from.outputs.len() {
+        if from.outputs[i].old == link.from_socket {
+            from_socket_opt = .Some(from.outputs[i].clone())
+            break
+        }
+        i += 1u64
+    }
+    let .Some(from_socket) = from_socket_opt else {
+        return .None
+    }
+    let .Some(value) = d.decode_field(from_idx, from_socket, depth) else {
+        return .None
+    }
+    // Fields carry scalars as a splat. A vector entering a float
+    // socket becomes the mean of its components, and a number entering
+    // a boolean socket is true when positive, as Blender converts
+    // them. Colors and vectors into integers or booleans decline.
+    let from_ty = from_socket.type_code
+    let to_ty = to.type_code
+    let from_scalar = from_ty == SOCK_FLOAT || from_ty == SOCK_INT
+    let from_is_vec = from_ty == SOCK_VECTOR
+    let from_is_rgba = from_ty == SOCK_RGBA
+    let to_is_bool = to_ty == SOCK_BOOLEAN
+    let to_is_int = to_ty == SOCK_INT
+    let to_is_float = to_ty == SOCK_FLOAT
+    if from_scalar && to_is_bool {
+        return .Some(ba_core.geonodes.Field.Compare {
+            a: value
+            b: ba_core.geonodes.Field.Float(0.0f32)
+            op: ba_core.geonodes.CompareOp.Gt
+        })
+    }
+    if from_is_vec && to_is_float {
+        // One dot product, so a chain of such links stays linear.
+        let dot = ba_core.geonodes.Field.Dot(value, ba_core.geonodes.Field.Vector(math.Vec3.ONE))
+        return .Some(ba_core.geonodes.Field.Divide(dot, ba_core.geonodes.Field.Float(3.0f32)))
+    }
+    if ((from_is_vec || from_is_rgba) && (to_is_bool || to_is_int)) || (from_is_rgba && to_is_float) {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn Decoder.input_field(mut d: Decoder, node_idx: u64, ids: [str], depth: u64) -> Option<ba_core.geonodes.Field> {
+    let node = d.tree.nodes[node_idx].clone()
+    let .Some(socket) = ng_find_input(node, ids) else {
+        return .None
+    }
+    let links = d.links_for(socket.old)
+    if links.is_empty() {
+        return ng_default_field(socket)
+    }
+    if links.len() != 1u64 {
+        return .None
+    }
+    let link = d.tree.links[links[0]].clone()
+    if link.to_node != node.old || link.to_socket != socket.old {
+        return .None
+    }
+    d.decode_input_link(links[0], socket, depth + 1u64)
+}
+
+priv fn Decoder.constant_vector_input(mut d: Decoder, node_idx: u64, ids: [str], fallback: math.Vec3) -> Option<math.Vec3> {
+    let node = d.tree.nodes[node_idx].clone()
+    let .Some(socket) = ng_find_input(node, ids) else {
+        return .None
+    }
+    let links = d.links_for(socket.old)
+    if links.is_empty() {
+        let def_field = ng_default_field(socket)
+        if def_field is .Some(field) {
+            return d.constant_field_vector(field)
+        }
+        let default_opt: Option<ba_blend.Value> = match d.file.get(socket.old) {
+            .Some(value) => value.follow("default_value")
+            .None => .None
+        }
+        if default_opt is .Some(default) {
+            if default.ty_eq("bNodeSocketValueRotation") {
+                let values = default.floats3("value_euler")
+                let all_finite = std.f32.is_finite(values[0]) && std.f32.is_finite(values[1]) && std.f32.is_finite(values[2])
+                if all_finite {
+                    return .Some(math.Vec3.new(values[0], values[1], values[2]))
+                }
+                return .None
+            }
+        }
+        return .Some(fallback)
+    }
+    if links.len() != 1u64 {
+        return .None
+    }
+    let link = d.tree.links[links[0]].clone()
+    if link.to_node != node.old || link.to_socket != socket.old {
+        return .None
+    }
+    let .Some(field) = d.decode_input_link(links[0], socket, 1u64) else {
+        return .None
+    }
+    d.constant_field_vector(field)
+}
+
+priv fn Decoder.constant_field_vector(d: Decoder, field: ba_core.geonodes.Field) -> Option<math.Vec3> {
+    if !ng_is_constant(field) {
+        return .None
+    }
+    ng_eval_constant(field)
+}
+
+priv fn Decoder.constant_scalar_input(mut d: Decoder, node_idx: u64, ids: [str]) -> Option<f32> {
+    let .Some(field) = d.input_field(node_idx, ids, 0u64) else {
+        return .None
+    }
+    let v = d.constant_field_vector(field)?
+    .Some(v.x)
+}
+
+priv fn Decoder.constant_int_input(mut d: Decoder, node_idx: u64, ids: [str]) -> Option<i64> {
+    let value = d.constant_scalar_input(node_idx, ids)?
+    if value.is_finite() && std.f32.abs(value) <= 16_777_216.0f32 {
+        .Some(std.f32.trunc(value).to_i64())
+    } else {
+        .None
+    }
+}
+
+priv fn Decoder.constant_int_or(mut d: Decoder, node_idx: u64, ids: [str], fallback: i64) -> Option<i64> {
+    let node = d.tree.nodes[node_idx].clone()
+    let socket_opt = ng_find_input(node, ids)
+    let .Some(socket) = socket_opt else {
+        return .Some(fallback)
+    }
+    let links = d.links_for(socket.old)
+    let is_none_value = match socket.default.clone() {
+        .None => true
+        _ => false
+    }
+    if links.is_empty() && is_none_value {
+        return .Some(fallback)
+    }
+    d.constant_int_input(node_idx, ids)
+}
+
+priv fn Decoder.constant_bool_input(mut d: Decoder, node_idx: u64, ids: [str]) -> Option<bool> {
+    let .Some(field) = d.input_field(node_idx, ids, 0u64) else {
+        return .None
+    }
+    let v = d.constant_field_vector(field)?
+    .Some(v.x != 0.0f32)
+}
+
+priv fn Decoder.constant_bool_or(mut d: Decoder, node_idx: u64, ids: [str], fallback: bool) -> Option<bool> {
+    let node = d.tree.nodes[node_idx].clone()
+    let socket_opt = ng_find_input(node, ids)
+    let .Some(socket) = socket_opt else {
+        return .Some(fallback)
+    }
+    let links = d.links_for(socket.old)
+    let is_none_value = match socket.default.clone() {
+        .None => true
+        _ => false
+    }
+    if links.is_empty() && is_none_value {
+        return .Some(fallback)
+    }
+    d.constant_bool_input(node_idx, ids)
+}
+
+priv fn Decoder.decode_field(mut d: Decoder, node_idx: u64, socket: ba_blend.Socket, depth: u64) -> Option<ba_core.geonodes.Field> {
+    if d.tree.nodes[node_idx].flag & 512i32 != 0 {
+        return .None
+    }
+    let node_old = d.tree.nodes[node_idx].old
+    let key = ba_core.U64Pair { a: node_old, b: socket.old }
+    if !d.field_visiting.insert(key) {
+        return .None
+    }
+    let result = d.decode_field_inner(node_idx, socket, depth)
+    d.field_visiting.remove(ba_core.U64Pair { a: node_old, b: socket.old })
+    result
+}
+
+priv fn ng_not_field(move value: ba_core.geonodes.Field) -> ba_core.geonodes.Field {
+    ba_core.geonodes.Field.Compare {
+        a: value
+        b: ba_core.geonodes.Field.Bool(false)
+        op: ba_core.geonodes.CompareOp.Eq
+    }
+}
+
+priv fn Decoder.decode_field_inner(mut d: Decoder, node_idx: u64, socket: ba_blend.Socket, depth: u64) -> Option<ba_core.geonodes.Field> {
+    let node = d.tree.nodes[node_idx].clone()
+    match node.idname.clone() {
+        "GeometryNodeInputPosition" => {
+            if !ng_output_is(socket, "Position") {
+                return .None
+            }
+            .Some(ba_core.geonodes.Field.Position)
+        }
+        "GeometryNodeInputNormal" => {
+            if !ng_output_is(socket, "Normal") {
+                return .None
+            }
+            .Some(ba_core.geonodes.Field.Normal)
+        }
+        "GeometryNodeInputIndex" => {
+            if !ng_output_is(socket, "Index") {
+                return .None
+            }
+            .Some(ba_core.geonodes.Field.Index)
+        }
+        "ShaderNodeMath" => {
+            if !ng_output_is(socket, "Value") {
+                return .None
+            }
+            let .Some(a) = d.input_field(node_idx, ["Value"], depth) else {
+                return .None
+            }
+            let value: ba_core.geonodes.Field = match node.custom1 {
+                0 | 1 | 2 | 3 | 12 | 13 | 15 | 16 => {
+                    let .Some(b) = d.input_field(node_idx, ["Value_001"], depth) else {
+                        return .None
+                    }
+                    match node.custom1 {
+                        0 => ba_core.geonodes.Field.Add(a, b)
+                        1 => ba_core.geonodes.Field.Subtract(a, b)
+                        2 => ba_core.geonodes.Field.Multiply(a, b)
+                        3 => ba_core.geonodes.Field.Divide(a, b)
+                        12 => ba_core.geonodes.Field.Min(a, b)
+                        13 => ba_core.geonodes.Field.Max(a, b)
+                        15 => ba_core.geonodes.Field.Compare {
+                            a: a
+                            b: b
+                            op: ba_core.geonodes.CompareOp.Lt
+                        }
+                        16 => ba_core.geonodes.Field.Compare {
+                            a: a
+                            b: b
+                            op: ba_core.geonodes.CompareOp.Gt
+                        }
+                        _ => return .None
+                    }
+                }
+                4 => ba_core.geonodes.Field.Sine(a)
+                5 => ba_core.geonodes.Field.Cosine(a)
+                18 => ba_core.geonodes.Field.Absolute(a)
+                _ => return .None
+            }
+            if node.custom2 != 0 {
+                .Some(ba_core.geonodes.Field.Clamp(
+                    value,
+                    ba_core.geonodes.Field.Float(0.0f32),
+                    ba_core.geonodes.Field.Float(1.0f32)
+                ))
+            } else {
+                .Some(value)
+            }
+        }
+        "ShaderNodeVectorMath" => {
+            // Dot, Distance and Length expose only the scalar output;
+            // every other operation only the vector one.
+            let scalar = node.custom1 >= 7 && node.custom1 <= 9
+            let out_name: str = if scalar { "Value" } else { "Vector" }
+            if !ng_output_is(socket, out_name) {
+                return .None
+            }
+            let .Some(a) = d.input_field(node_idx, ["Vector"], depth) else {
+                return .None
+            }
+            match node.custom1 {
+                0 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Add(a, b))
+                }
+                1 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Subtract(a, b))
+                }
+                2 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Multiply(a, b))
+                }
+                3 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Divide(a, b))
+                }
+                4 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Cross(a, b))
+                }
+                7 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Dot(a, b))
+                }
+                8 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Length(ba_core.geonodes.Field.Subtract(a, b)))
+                }
+                9 => .Some(ba_core.geonodes.Field.Length(a))
+                10 => {
+                    let .Some(scale) = d.input_field(node_idx, ["Scale"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Multiply(a, scale))
+                }
+                11 => .Some(ba_core.geonodes.Field.Normalize(a))
+                17 => .Some(ba_core.geonodes.Field.Absolute(a))
+                21 => .Some(ba_core.geonodes.Field.Sine(a))
+                22 => .Some(ba_core.geonodes.Field.Cosine(a))
+                18 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Min(a, b))
+                }
+                19 => {
+                    let .Some(b) = d.input_field(node_idx, ["Vector_001"], depth) else {
+                        return .None
+                    }
+                    .Some(ba_core.geonodes.Field.Max(a, b))
+                }
+                _ => .None
+            }
+        }
+        "ShaderNodeCombineXYZ" => {
+            if !ng_output_is(socket, "Vector") {
+                return .None
+            }
+            let .Some(x) = d.input_field(node_idx, ["X"], depth) else { return .None }
+            let .Some(y) = d.input_field(node_idx, ["Y"], depth) else { return .None }
+            let .Some(z) = d.input_field(node_idx, ["Z"], depth) else { return .None }
+            .Some(ba_core.geonodes.Field.CombineXYZ(x, y, z))
+        }
+        "ShaderNodeSeparateXYZ" => {
+            let axis: Option<ba_core.geonodes.Axis> = if ng_output_is(socket, "X") {
+                .Some(ba_core.geonodes.Axis.X)
+            } else if ng_output_is(socket, "Y") {
+                .Some(ba_core.geonodes.Axis.Y)
+            } else if ng_output_is(socket, "Z") {
+                .Some(ba_core.geonodes.Axis.Z)
+            } else {
+                .None
+            }
+            let .Some(ax) = axis else {
+                return .None
+            }
+            let .Some(vector) = d.input_field(node_idx, ["Vector"], depth) else {
+                return .None
+            }
+            .Some(ba_core.geonodes.Field.SeparateXYZ(vector, ax))
+        }
+        "ShaderNodeClamp" => {
+            if !ng_output_is(socket, "Result") || node.custom1 != 0 {
+                return .None
+            }
+            let .Some(value) = d.input_field(node_idx, ["Value"], depth) else { return .None }
+            let .Some(minv) = d.input_field(node_idx, ["Min"], depth) else { return .None }
+            let .Some(maxv) = d.input_field(node_idx, ["Max"], depth) else { return .None }
+            .Some(ba_core.geonodes.Field.Clamp(value, minv, maxv))
+        }
+        "ShaderNodeMapRange" => {
+            if !ng_output_is(socket, "Result") {
+                return .None
+            }
+            let .Some(node_val) = d.file.get(node.old) else {
+                return .None
+            }
+            let .Some(storage) = node_val.follow("storage") else {
+                return .None
+            }
+            // The storage holds an eCustomDataType: 10 is CD_PROP_FLOAT.
+            if !storage.ty_eq("NodeMapRange") || storage.int("data_type") != 10 {
+                return .None
+            }
+            let interpolation = storage.int("interpolation_type")
+            if !(interpolation == 0 || interpolation == 2 || interpolation == 3) {
+                return .None
+            }
+            let clamp = storage.int("clamp") != 0
+            let .Some(value) = d.input_field(node_idx, ["Value"], depth) else { return .None }
+            let .Some(from_min) = d.input_field(node_idx, ["From Min", "From_Min"], depth) else { return .None }
+            let .Some(from_max) = d.input_field(node_idx, ["From Max", "From_Max"], depth) else { return .None }
+            let .Some(to_min) = d.input_field(node_idx, ["To Min", "To_Min"], depth) else { return .None }
+            let .Some(to_max) = d.input_field(node_idx, ["To Max", "To_Max"], depth) else { return .None }
+            if interpolation == 0 {
+                .Some(ba_core.geonodes.Field.MapRange {
+                    value: value
+                    from_min: from_min
+                    from_max: from_max
+                    to_min: to_min
+                    to_max: to_max
+                    clamp: clamp
+                })
+            } else {
+                .Some(ba_core.geonodes.Field.MapRangeSmooth {
+                    value: value
+                    from_min: from_min
+                    from_max: from_max
+                    to_min: to_min
+                    to_max: to_max
+                    smoother: interpolation == 3
+                })
+            }
+        }
+        "FunctionNodeCompare" => {
+            if !ng_output_is(socket, "Result") {
+                return .None
+            }
+            let .Some(node_val) = d.file.get(node.old) else {
+                return .None
+            }
+            let .Some(storage) = node_val.follow("storage") else {
+                return .None
+            }
+            if !storage.ty_eq("NodeFunctionCompare") || storage.int("data_type") != 0 || storage.int("mode") != 0 {
+                return .None
+            }
+            let op_opt: Option<ba_core.geonodes.CompareOp> = match storage.int("operation") {
+                0 => .Some(ba_core.geonodes.CompareOp.Lt)
+                1 => .Some(ba_core.geonodes.CompareOp.Le)
+                2 => .Some(ba_core.geonodes.CompareOp.Gt)
+                3 => .Some(ba_core.geonodes.CompareOp.Ge)
+                4 => .Some(ba_core.geonodes.CompareOp.Eq)
+                5 => .Some(ba_core.geonodes.CompareOp.Ne)
+                _ => .None
+            }
+            let .Some(op) = op_opt else {
+                return .None
+            }
+            let .Some(a) = d.input_field(node_idx, ["A"], depth) else { return .None }
+            let .Some(b) = d.input_field(node_idx, ["B"], depth) else { return .None }
+            .Some(ba_core.geonodes.Field.Compare { a: a, b: b, op: op })
+        }
+        "FunctionNodeBooleanMath" => {
+            if !ng_output_is(socket, "Boolean") {
+                return .None
+            }
+            let .Some(a) = d.input_field(node_idx, ["Boolean"], depth) else {
+                return .None
+            }
+            let b: Option<ba_core.geonodes.Field> = if node.custom1 == 2 {
+                .None
+            } else {
+                let .Some(bv) = d.input_field(node_idx, ["Boolean_001"], depth) else {
+                    return .None
+                }
+                .Some(bv)
+            }
+            match node.custom1 {
+                0 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ba_core.geonodes.Field.Select {
+                        condition: a
+                        if_true: bv
+                        if_false: ba_core.geonodes.Field.Bool(false)
+                    })
+                }
+                1 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ba_core.geonodes.Field.Select {
+                        condition: a
+                        if_true: ba_core.geonodes.Field.Bool(true)
+                        if_false: bv
+                    })
+                }
+                2 => .Some(ng_not_field(move a))
+                3 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ng_not_field(move ba_core.geonodes.Field.Select {
+                        condition: a
+                        if_true: bv
+                        if_false: ba_core.geonodes.Field.Bool(false)
+                    }))
+                }
+                4 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ng_not_field(move ba_core.geonodes.Field.Select {
+                        condition: a
+                        if_true: ba_core.geonodes.Field.Bool(true)
+                        if_false: bv
+                    }))
+                }
+                5 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ng_not_field(move ba_core.geonodes.Field.Compare {
+                        a: a
+                        b: bv
+                        op: ba_core.geonodes.CompareOp.Ne
+                    }))
+                }
+                6 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ba_core.geonodes.Field.Compare {
+                        a: a
+                        b: bv
+                        op: ba_core.geonodes.CompareOp.Ne
+                    })
+                }
+                7 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ba_core.geonodes.Field.Select {
+                        condition: a
+                        if_true: bv
+                        if_false: ba_core.geonodes.Field.Bool(true)
+                    })
+                }
+                8 => {
+                    let .Some(bv) = b else { return .None }
+                    .Some(ba_core.geonodes.Field.Select {
+                        condition: a
+                        if_true: ng_not_field(move bv)
+                        if_false: ba_core.geonodes.Field.Bool(false)
+                    })
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn Decoder.geometry_input(mut d: Decoder, node_idx: u64, ids: [str]) -> Option<u64> {
+    let node = d.tree.nodes[node_idx].clone()
+    let socket_opt = ng_find_geometry_input(node, ids)
+    let .Some(socket) = socket_opt else {
+        return .None
+    }
+    let links = d.links_for(socket.old)
+    if links.len() != 1u64 {
+        return .None
+    }
+    let link = d.tree.links[links[0]].clone()
+    if link.to_node != node.old || link.to_socket != socket.old {
+        return .None
+    }
+    d.decode_geometry_link(links[0])
+}
+
+priv fn Decoder.decode_geometry_link(mut d: Decoder, link_index: u64) -> Option<u64> {
+    let link = d.tree.links[link_index].clone()
+    let .Some(from_idx) = d.nodes.get_cloned(link.from_node) else {
+        return .None
+    }
+    let from = d.tree.nodes[from_idx].clone()
+    if from.flag & 512i32 != 0 {
+        return .None
+    }
+    let socket_opt: Option<ba_blend.Socket> = .None
+    let i = 0u64
+    while i < from.outputs.len() {
+        if from.outputs[i].old == link.from_socket {
+            socket_opt = .Some(from.outputs[i].clone())
+            break
+        }
+        i += 1u64
+    }
+    let .Some(socket) = socket_opt else {
+        return .None
+    }
+    if !ng_is_geometry_socket(socket) {
+        return .None
+    }
+    d.decode_geometry_node(from_idx, socket)
+}
+
+priv fn Decoder.decode_geometry_node(mut d: Decoder, node_idx: u64, socket: ba_blend.Socket) -> Option<u64> {
+    let node = d.tree.nodes[node_idx].clone()
+    if node.idname == "NodeGroupInput" {
+        if node.outputs.is_empty() || node.outputs[0].old != socket.old {
+            return .None
+        }
+        let count = 0u64
+        let oi = 0u64
+        while oi < node.outputs.len() {
+            if ng_is_geometry_socket(node.outputs[oi]) {
+                count += 1u64
+            }
+            oi += 1u64
+        }
+        if count != 1u64 {
+            return .None
+        }
+        return .Some(0u64)
+    }
+    if d.visiting.contains(node.old) {
+        return .None
+    }
+    let memo_opt = d.memo.get_cloned(node.old)
+    if memo_opt is .Some(id) {
+        return .Some(id)
+    }
+    d.visiting.insert(node.old)
+    let built_opt = d.build_geometry_node(node_idx, socket)
+    d.visiting.remove(node.old)
+    let built = match built_opt {
+        .Some(b) => b
+        .None => return .None
+    }
+    match built {
+        .Existing(id) => {
+            d.memo.insert(node.old, id)
+            .Some(id)
+        }
+        .New(built_node) => {
+            let id = d.graph.nodes.len()
+            d.graph.nodes.push(built_node)
+            d.memo.insert(node.old, id)
+            .Some(id)
+        }
+    }
+}
+
+priv fn Decoder.material_index(mut d: Decoder, node_idx: u64) -> Option<u32> {
+    let node = d.tree.nodes[node_idx].clone()
+    let socket_opt = ng_find_input(node, ["Material"])
+    let .Some(socket) = socket_opt else {
+        return .None
+    }
+    let links = d.links_for(socket.old)
+    if !links.is_empty() {
+        return .None
+    }
+    let id = match socket.default.clone() {
+        .Material(v) => {
+            if v != 0u64 { v } else { return .None }
+        }
+        _ => return .None
+    }
+    let pos_opt: Option<u64> = .None
+    let i = 0u64
+    while i < d.materials.len() {
+        if d.materials[i] == id {
+            pos_opt = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let index = match pos_opt {
+        .Some(p) => p
+        .None => {
+            d.materials.push(id)
+            d.materials.len() - 1u64
+        }
+    }
+    if index > std.u32.MAX.to_u64() {
+        .None
+    } else {
+        .Some(index.to_u32())
+    }
+}
+
+priv fn Decoder.build_geometry_node(mut d: Decoder, node_idx: u64, socket: ba_blend.Socket) -> Option<Built> {
+    let node = d.tree.nodes[node_idx].clone()
+    match node.idname.clone() {
+        "GeometryNodeSetPosition" => {
+            if !ng_is_geometry_socket(socket) && !ng_output_is(socket, "Geometry") {
+                return .None
+            }
+            let input = d.geometry_input(node_idx, ["Geometry"])?
+            let selection = d.input_field(node_idx, ["Selection"], 0u64)?
+            let .Some(position_socket) = ng_find_input(node, ["Position"]) else {
+                return .None
+            }
+            let position_links = d.links_for(position_socket.old)
+            let position = if position_links.is_empty() {
+                ba_core.geonodes.Field.Position
+            } else {
+                d.input_field(node_idx, ["Position"], 0u64)?
+            }
+            let offset = d.input_field(node_idx, ["Offset"], 0u64)?
+            .Some(Built.New(ba_core.geonodes.Node.SetPosition {
+                input: input
+                position: position
+                offset: offset
+                selection: selection
+            }))
+        }
+        "GeometryNodeJoinGeometry" => {
+            let .Some(dest) = ng_find_geometry_input(node, ["Geometry"]) else {
+                return .None
+            }
+            let links = d.links_for(dest.old)
+            if links.is_empty() {
+                return .None
+            }
+            let keyed = Vec.with_capacity<(i32, u64)>(links.len())
+            let i = 0u64
+            while i < links.len() {
+                let li = links[i]
+                let link = d.tree.links[li].clone()
+                if link.to_node != node.old || link.to_socket != dest.old {
+                    return .None
+                }
+                keyed.push((d.link_sort_id(li), li))
+                i += 1u64
+            }
+            keyed.sort_by { a, b => b.0.cmp(a.0) }
+            let inputs = Vec.with_capacity<u64>(keyed.len())
+            let k = 0u64
+            while k < keyed.len() {
+                let li = keyed[k].1
+                let .Some(inp) = d.decode_geometry_link(li) else {
+                    return .None
+                }
+                inputs.push(inp)
+                k += 1u64
+            }
+            .Some(Built.New(ba_core.geonodes.Node.JoinGeometry(inputs)))
+        }
+        "GeometryNodeTransform" | "GeometryNodeTransformGeometry" => {
+            let input = d.geometry_input(node_idx, ["Geometry"])?
+            let mode_socket_opt = ng_find_input(node, ["Mode"])
+            let mode: i32 = if mode_socket_opt is .Some(mode_socket) {
+                let mode_links = d.links_for(mode_socket.old)
+                if !mode_links.is_empty() {
+                    return .None
+                }
+                match mode_socket.default.clone() {
+                    .Menu(v) => v
+                    .Int(v) => v
+                    .String(s) => {
+                        if std.text.eq_ignore_ascii_case(s, "Matrix") {
+                            1i32
+                        } else if std.text.eq_ignore_ascii_case(s, "Components") {
+                            0i32
+                        } else {
+                            return .None
+                        }
+                    }
+                    .None => 0i32
+                    _ => return .None
+                }
+            } else {
+                0i32
+            }
+            if mode != 0i32 {
+                return .None
+            }
+            let translation = d.constant_vector_input(node_idx, ["Translation"], math.Vec3.ZERO)?
+            let rotation = d.constant_vector_input(node_idx, ["Rotation"], math.Vec3.ZERO)?
+            let scale = d.constant_vector_input(node_idx, ["Scale"], math.Vec3.ONE)?
+            let quat = math.Quat.from_euler(math.EulerRot.Zyx, rotation.z, rotation.y, rotation.x)
+            let transform = math.Mat4.mul(
+                math.Mat4.mul(math.Mat4.from_translation(translation), math.Mat4.from_quat(quat)),
+                math.Mat4.from_scale(scale)
+            )
+            .Some(Built.New(ba_core.geonodes.Node.TransformGeometry {
+                input: input
+                transform: transform
+            }))
+        }
+        "GeometryNodeMeshCube" => {
+            let size = d.constant_vector_input(node_idx, ["Size"], math.Vec3.ONE)?
+            let vx = d.constant_int_or(node_idx, ["Vertices X", "Vertices_X"], 2i64)?
+            if vx != 2i64 { return .None }
+            let vy = d.constant_int_or(node_idx, ["Vertices Y", "Vertices_Y"], 2i64)?
+            if vy != 2i64 { return .None }
+            let vz = d.constant_int_or(node_idx, ["Vertices Z", "Vertices_Z"], 2i64)?
+            if vz != 2i64 { return .None }
+            .Some(Built.New(ba_core.geonodes.Node.MeshPrimitive(
+                ba_core.geonodes.MeshPrimitive.Cube { size: size }
+            )))
+        }
+        "GeometryNodeMeshGrid" => {
+            let sx = d.constant_scalar_input(node_idx, ["Size X", "Size_X"])?
+            let sy = d.constant_scalar_input(node_idx, ["Size Y", "Size_Y"])?
+            let nx = d.constant_int_input(node_idx, ["Vertices X", "Vertices_X"])?
+            let ny = d.constant_int_input(node_idx, ["Vertices Y", "Vertices_Y"])?
+            if !(nx >= 2i64 && nx <= 1000i64) || !(ny >= 2i64 && ny <= 1000i64) {
+                return .None
+            }
+            .Some(Built.New(ba_core.geonodes.Node.MeshPrimitive(
+                ba_core.geonodes.MeshPrimitive.Grid {
+                    vertices: [nx.to_u32(), ny.to_u32()]
+                    size: math.Vec2.new(sx, sy)
+                }
+            )))
+        }
+        "GeometryNodeMeshUVSphere" => {
+            let segments = d.constant_int_input(node_idx, ["Segments"])?
+            let rings = d.constant_int_input(node_idx, ["Rings"])?
+            let radius = d.constant_scalar_input(node_idx, ["Radius"])?
+            if !(segments >= 3i64 && segments <= 1024i64) || !(rings >= 2i64 && rings <= 1024i64) {
+                return .None
+            }
+            .Some(Built.New(ba_core.geonodes.Node.MeshPrimitive(
+                ba_core.geonodes.MeshPrimitive.UVSphere {
+                    segments: segments.to_u32()
+                    rings: rings.to_u32()
+                    radius: radius
+                }
+            )))
+        }
+        "GeometryNodeMeshIcoSphere" => {
+            let radius = d.constant_scalar_input(node_idx, ["Radius"])?
+            let subdivisions = d.constant_int_input(node_idx, ["Subdivisions"])?
+            if !(subdivisions >= 1i64 && subdivisions <= 7i64) {
+                return .None
+            }
+            .Some(Built.New(ba_core.geonodes.Node.MeshPrimitive(
+                ba_core.geonodes.MeshPrimitive.IcoSphere {
+                    subdivisions: subdivisions.to_u32()
+                    radius: radius
+                }
+            )))
+        }
+        "GeometryNodeMeshCylinder" => {
+            let vertices = d.constant_int_input(node_idx, ["Vertices"])?
+            let side = d.constant_int_or(node_idx, ["Side Segments", "Side_Segments"], 1i64)?
+            let fill = d.constant_int_or(node_idx, ["Fill Segments", "Fill_Segments"], 1i64)?
+            let radius = d.constant_scalar_input(node_idx, ["Radius"])?
+            let depth = d.constant_scalar_input(node_idx, ["Depth"])?
+            let fill_type: i64 = match d.file.get(node.old) {
+                .Some(v) => match v.follow("storage") {
+                    .Some(s) => s.int("fill_type")
+                    .None => 1i64
+                }
+                .None => 1i64
+            }
+            if !(vertices >= 3i64 && vertices <= 512i64) || side != 1i64 || fill != 1i64 || fill_type != 1i64 {
+                return .None
+            }
+            .Some(Built.New(ba_core.geonodes.Node.MeshPrimitive(
+                ba_core.geonodes.MeshPrimitive.Cylinder {
+                    vertices: vertices.to_u32()
+                    radius: radius
+                    depth: depth
+                }
+            )))
+        }
+        "GeometryNodeMeshCone" => {
+            let vertices = d.constant_int_input(node_idx, ["Vertices"])?
+            let side = d.constant_int_or(node_idx, ["Side Segments", "Side_Segments"], 1i64)?
+            let fill = d.constant_int_or(node_idx, ["Fill Segments", "Fill_Segments"], 1i64)?
+            let radius_top = d.constant_scalar_input(node_idx, ["Radius Top", "Radius_Top"])?
+            let radius_bottom = d.constant_scalar_input(node_idx, ["Radius Bottom", "Radius_Bottom"])?
+            let depth = d.constant_scalar_input(node_idx, ["Depth"])?
+            let fill_type: i64 = match d.file.get(node.old) {
+                .Some(v) => match v.follow("storage") {
+                    .Some(s) => s.int("fill_type")
+                    .None => 1i64
+                }
+                .None => 1i64
+            }
+            if !(vertices >= 3i64 && vertices <= 512i64) || side != 1i64 || fill != 1i64 || fill_type != 1i64 {
+                return .None
+            }
+            .Some(Built.New(ba_core.geonodes.Node.MeshPrimitive(
+                ba_core.geonodes.MeshPrimitive.Cone {
+                    vertices: vertices.to_u32()
+                    radius_bottom: radius_bottom
+                    radius_top: radius_top
+                    depth: depth
+                }
+            )))
+        }
+        "GeometryNodeMeshTorus" => {
+            let major_segments = d.constant_int_input(node_idx, ["Major Segments", "Major_Segments"])?
+            let minor_segments = d.constant_int_input(node_idx, ["Minor Segments", "Minor_Segments"])?
+            let major_radius = d.constant_scalar_input(node_idx, ["Major Radius", "Major_Radius"])?
+            let minor_radius = d.constant_scalar_input(node_idx, ["Minor Radius", "Minor_Radius"])?
+            if !(major_segments >= 3i64 && major_segments <= 1024i64) || !(minor_segments >= 3i64 && minor_segments <= 1024i64) {
+                return .None
+            }
+            .Some(Built.New(ba_core.geonodes.Node.MeshPrimitive(
+                ba_core.geonodes.MeshPrimitive.Torus {
+                    major_segments: major_segments.to_u32()
+                    minor_segments: minor_segments.to_u32()
+                    major_radius: major_radius
+                    minor_radius: minor_radius
+                }
+            )))
+        }
+        "GeometryNodeSubdivideMesh" => {
+            let input = d.geometry_input(node_idx, ["Mesh", "Geometry"])?
+            let level = d.constant_int_input(node_idx, ["Level"])?
+            if !(level >= 0i64 && level <= 15i64) {
+                return .None
+            }
+            .Some(Built.New(ba_core.geonodes.Node.SubdivideMesh {
+                input: input
+                levels: level.to_u32()
+            }))
+        }
+        "GeometryNodeSetMaterial" => {
+            let input = d.geometry_input(node_idx, ["Geometry"])?
+            let selection = d.constant_bool_input(node_idx, ["Selection"])?
+            if !selection {
+                return .Some(Built.Existing(input))
+            }
+            let material = d.material_index(node_idx)?
+            .Some(Built.New(ba_core.geonodes.Node.SetMaterial {
+                input: input
+                material: material
+            }))
+        }
+        "GeometryNodeSetShadeSmooth" => {
+            if node.custom1 != 2 {
+                return .None
+            }
+            let input = d.geometry_input(node_idx, ["Geometry", "Mesh"])?
+            let selection = d.constant_bool_input(node_idx, ["Selection"])?
+            if !selection {
+                return .Some(Built.Existing(input))
+            }
+            let smooth = d.constant_bool_input(node_idx, ["Shade Smooth", "Shade_Smooth"])?
+            .Some(Built.New(ba_core.geonodes.Node.SetShadeSmooth {
+                input: input
+                smooth: smooth
+            }))
+        }
+        "GeometryNodeInstanceOnPoints" => {
+            if !ng_output_is(socket, "Instances") && !ng_is_geometry_socket(socket) {
+                return .None
+            }
+            let points = d.geometry_input(node_idx, ["Points"])?
+            let prototype = d.geometry_input(node_idx, ["Instance"])?
+            let selection = d.constant_bool_input(node_idx, ["Selection"])?
+            if !selection {
+                return .None
+            }
+            let pick = d.constant_bool_input(node_idx, ["Pick Instance", "Pick_Instance"])?
+            if pick {
+                return .None
+            }
+            let rotation = d.constant_vector_input(node_idx, ["Rotation"], math.Vec3.ZERO)?
+            let scale = d.constant_vector_input(node_idx, ["Scale"], math.Vec3.ONE)?
+            let quat = math.Quat.from_euler(math.EulerRot.Zyx, rotation.z, rotation.y, rotation.x)
+            let transform = math.Mat4.mul(math.Mat4.from_quat(quat), math.Mat4.from_scale(scale))
+            .Some(Built.New(ba_core.geonodes.Node.InstanceOnPoints {
+                points: points
+                prototype: prototype
+                transform: transform
+            }))
+        }
+        "GeometryNodeRealizeInstances" => {
+            let input = d.geometry_input(node_idx, ["Geometry"])?
+            let selection = d.constant_bool_input(node_idx, ["Selection"])?
+            if !selection {
+                return .None
+            }
+            let realize_all = d.constant_bool_or(node_idx, ["Realize All", "Realize_All"], true)?
+            let depth = d.constant_int_or(node_idx, ["Depth"], 0i64)?
+            if !realize_all && depth < 1i64 {
+                return .None
+            }
+            let is_inst = match d.graph.nodes[input].clone() {
+                .InstanceOnPoints { .. } => true
+                _ => false
+            }
+            if !is_inst {
+                return .Some(Built.Existing(input))
+            }
+            .Some(Built.New(ba_core.geonodes.Node.RealizeInstances { input: input }))
+        }
+        _ => .None
+    }
+}
+
+priv fn Decoder.finish(move d: Decoder, output_node_idx: u64) -> Option<Decoded> {
+    let output_node = d.tree.nodes[output_node_idx].clone()
+    let .Some(socket) = ng_find_geometry_input(output_node, ["Geometry"]) else {
+        return .None
+    }
+    if output_node.inputs.is_empty() || output_node.inputs[0].old != socket.old {
+        return .None
+    }
+    let links = d.links_for(socket.old)
+    if links.len() != 1u64 {
+        return .None
+    }
+    let link = d.tree.links[links[0]].clone()
+    if link.to_node != output_node.old || link.to_socket != socket.old {
+        return .None
+    }
+    let .Some(output) = d.decode_geometry_link(links[0]) else {
+        return .None
+    }
+    d.graph.output = output
+    .Some(Decoded {
+        graph: d.graph
+        materials: d.materials
+    })
+}
+
+priv fn ng_decode_tree(file: ba_blend.Blend, move tree: ba_blend.NodeTree) -> Option<Decoded> {
+    let output_opt: Option<u64> = .None
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].idname == "NodeGroupOutput" {
+            if output_opt.is_some() {
+                return .None
+            }
+            output_opt = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(output_idx) = output_opt else {
+        return .None
+    }
+    let decoder = match Decoder.new(file, move tree) {
+        .Some(d) => d
+        .None => return .None
+    }
+    decoder.finish(output_idx)
+}
+
+priv fn ng_decode_modifier(file: ba_blend.Blend, modifier: u64) -> Option<Decoded> {
+    let .Some(raw) = file.get(modifier) else {
+        return .None
+    }
+    let group_pointer = raw.ptr("node_group")
+    if group_pointer == 0u64 {
+        return .None
+    }
+    let group_opt: Option<ba_blend.Value> = match file.get(group_pointer) {
+        .Some(value) => {
+            if value.ty_eq("bNodeTree") {
+                .Some(value)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let .Some(group) = group_opt else {
+        return .None
+    }
+    if group.ptr("adt") != 0u64 {
+        return .None
+    }
+    let tree = ba_blend.NodeTree.from_value(group)
+    ng_decode_tree(file, move tree)
+}
+
+priv fn ng_build_input(engine: ba_core.geonodes.Engine, mesh: ba_blend.Mesh, slot_count: u64) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let all_finite = true
+    for p in mesh.positions {
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            all_finite = false
+        }
+    }
+    ba_core.ensure(all_finite, "non-finite geometry-nodes input position")?
+    let corner_count = mesh.corner_verts.len()
+    if corner_count == 0u64 && mesh.face_offsets.len() > 1u64 {
+        return ba_core.bail("geometry-nodes input has faces without corners")
+    }
+    let face_count: u64 = if corner_count == 0u64 {
+        0u64
+    } else {
+        ba_core.ensure(mesh.face_offsets.len() >= 2u64 && mesh.face_offsets[0] == 0i32, "invalid geometry-nodes input face offsets")?
+        mesh.face_offsets.len() - 1u64
+    }
+    if corner_count > 0u64 {
+        let last_off = mesh.face_offsets[mesh.face_offsets.len() - 1u64]
+        ba_core.ensure(last_off == corner_count.to_i32(), "invalid geometry-nodes input face offsets")?
+    }
+    let face = 0u64
+    while face < face_count {
+        let start = mesh.face_offsets[face]
+        let end = mesh.face_offsets[face + 1u64]
+        ba_core.ensure(start >= 0i32 && end >= start && end.to_u64() <= corner_count, "invalid geometry-nodes input face range")?
+        ba_core.ensure(end - start >= 3i32, "geometry-nodes input face has fewer than three vertices")?
+        let verts = mesh.corner_verts.view_of()[start.to_u64()..end.to_u64()]
+        for vertex in verts {
+            ba_core.ensure(vertex >= 0i32 && vertex.to_u64() < mesh.positions.len(), "geometry-nodes input index out of range")?
+        }
+        face += 1u64
+    }
+    // Fields consume the physical point domain. Never split a point
+    // because its loops happen to lie in different UV islands.
+    let positions = Vec.with_capacity<math.Vec4>(mesh.positions.len())
+    for p in mesh.positions {
+        positions.push(math.Vec3.new(p[0], p[1], p[2]).extend(1.0f32))
+    }
+    let uvs = Vec.new<math.Vec2>()
+    let indices = Vec.with_capacity<u32>(mesh.corner_verts.len())
+    for v in mesh.corner_verts {
+        indices.push(v.to_u32())
+    }
+    let face_offsets = Vec.new<u32>()
+    if corner_count == 0u64 {
+        face_offsets.push(0u32)
+    } else {
+        for fo in mesh.face_offsets {
+            face_offsets.push(fo.to_u32())
+        }
+    }
+    let max_slot = if slot_count > 1u64 { slot_count } else { 1u64 }
+    let last_slot = std.u64.saturating_sub(max_slot, 1u64).to_i32()
+    let materials = Vec.with_capacity<u32>(face_count)
+    let smooth = Vec.with_capacity<u32>(face_count)
+    let fi = 0u64
+    while fi < face_count {
+        let raw_mat: i32 = match mesh.material_indices.get_cloned(fi) {
+            .Some(v) => v
+            .None => 0i32
+        }
+        let v0 = if raw_mat < 0i32 { 0i32 } else { raw_mat }
+        let v1 = if v0 > last_slot { last_slot } else { v0 }
+        materials.push(v1.to_u32())
+        let sharp: bool = match mesh.sharp_face.get_cloned(fi) {
+            .Some(b) => b
+            .None => false
+        }
+        smooth.push(if !sharp { 1u32 } else { 0u32 })
+        fi += 1u64
+    }
+    let topology = ba_core.geonodes.Topology {
+        indices: indices
+        face_offsets: face_offsets
+    }
+    let positions_buf = engine.upload(positions.view_of())?
+    let uvs_buf = engine.upload(uvs.view_of())?
+    let materials_buf = engine.upload(materials.view_of())?
+    let smooth_buf = engine.upload(smooth.view_of())?
+    ba_core.geonodes.Mesh.from_parts(
+        engine,
+        positions_buf,
+        uvs_buf,
+        topology,
+        materials_buf,
+        smooth_buf
+    )
+}
+
+priv fn ng_graph_uses_input(graph: ba_core.geonodes.NodeGraph) -> bool {
+    if graph.output == 0u64 {
+        return true
+    }
+    let i = 1u64
+    while i < graph.nodes.len() {
+        let hit = match graph.nodes[i].clone() {
+            .Input(_) | .MeshPrimitive(_) => false
+            .Modifier { input, .. } | .TransformGeometry { input, .. } | .SetPosition { input, .. } | .SubdivideMesh { input, .. } | .ExtrudeMesh { input, .. } | .DistributePointsOnFaces { input, .. } | .RealizeInstances { input } | .MergeByDistance { input, .. } | .SetShadeSmooth { input, .. } | .SetMaterial { input, .. } => input == 0u64
+            .InstanceOnPoints { points, prototype, .. } => points == 0u64 || prototype == 0u64
+            .JoinGeometry(inputs) => inputs.contains(0u64)
+        }
+        if hit {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ng_graph_preserves(graph: ba_core.geonodes.NodeGraph) -> bool {
+    let i = 1u64
+    while i < graph.nodes.len() {
+        let ok = match graph.nodes[i].clone() {
+            .SetPosition { .. } | .TransformGeometry { .. } | .SetShadeSmooth { .. } | .SetMaterial { .. } => true
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ng_graph_point_source(graph: ba_core.geonodes.NodeGraph) -> bool {
+    let i = 1u64
+    while i < graph.nodes.len() {
+        let ok = match graph.nodes[i].clone() {
+            .InstanceOnPoints { prototype, .. } => prototype != 0u64
+            .JoinGeometry(inputs) => !inputs.contains(0u64)
+            .MeshPrimitive(_) => true
+            .SetPosition { input, .. } | .TransformGeometry { input, .. } | .SetShadeSmooth { input, .. } | .SetMaterial { input, .. } | .SubdivideMesh { input, .. } => input != 0u64
+            .RealizeInstances { input } => input != 0u64
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ng_lower_output(engine: ba_core.geonodes.Engine, mesh: ba_core.geonodes.Mesh) -> Result<ba_blend.Mesh, ba_core.Error> {
+    mesh.validate()?
+    let positions = engine.download(mesh.positions)?
+    let uvs = engine.download(mesh.uvs)?
+    let materials = engine.download(mesh.materials)?
+    let smooth = engine.download(mesh.smooth)?
+    let face_count = mesh.topology.face_count()
+    ba_core.ensure(materials.len() == face_count && smooth.len() == face_count, "evaluated face attribute length mismatch")?
+    let has_uvs = false
+    for uv in uvs {
+        if uv.x != 0.0f32 || uv.y != 0.0f32 {
+            has_uvs = true
+        }
+    }
+    let corner_uvs = Vec.new<[f32; 2]>()
+    if has_uvs {
+        for index in mesh.topology.indices {
+            let uv = uvs[index.to_u64()]
+            corner_uvs.push([uv.x, uv.y])
+        }
+    }
+    let out_positions = Vec.with_capacity<[f32; 3]>(positions.len())
+    for p in positions {
+        out_positions.push([p.x, p.y, p.z])
+    }
+    let corner_verts = Vec.with_capacity<i32>(mesh.topology.indices.len())
+    for i in mesh.topology.indices {
+        corner_verts.push(i.to_i32())
+    }
+    let face_offsets = Vec.with_capacity<i32>(mesh.topology.face_offsets.len())
+    for i in mesh.topology.face_offsets {
+        face_offsets.push(i.to_i32())
+    }
+    let material_indices = Vec.with_capacity<i32>(materials.len())
+    for m in materials {
+        material_indices.push(m.to_i32())
+    }
+    let sharp_face = Vec.with_capacity<bool>(smooth.len())
+    for s in smooth {
+        sharp_face.push(s == 0u32)
+    }
+    .Ok(ba_blend.Mesh {
+        positions: out_positions
+        corner_verts: corner_verts
+        face_offsets: face_offsets
+        material_indices: material_indices
+        sharp_face: sharp_face
+        uvs: corner_uvs
+    })
+}
+
+priv fn ng_checked_pow(base: u64, exp: u32) -> Option<u64> {
+    let result = 1u64
+    let i = 0u32
+    while i < exp {
+        let .Some(next) = ba_core.checked_mul_u64(result, base) else {
+            return .None
+        }
+        result = next
+        i += 1u32
+    }
+    .Some(result)
+}
+
+// The decoder emits post-order IDs. Reserve all intermediate meshes before
+// evaluation; small inputs can expand exponentially through joins, repeated
+// subdivisions or instance products. Bounds include both corners and points.
+priv fn ng_reserve(graph: ba_core.geonodes.NodeGraph, mut remaining: u64) -> Result<(), ba_core.Error> {
+    let sizes = Vec.with_capacity<u64>(graph.nodes.len())
+    let i = 0u64
+    while i < graph.nodes.len() {
+        let node = graph.nodes[i].clone()
+        let cost: u64 = match node {
+            .Input(m) => {
+                let vc = m.vertex_count()
+                let ic = m.topology.indices.len()
+                if vc > ic { vc } else { ic }
+            }
+            .MeshPrimitive(p) => match p {
+                .Cube { .. } => 24u64
+                .Grid { vertices, .. } => {
+                    let .Some(t1) = ba_core.checked_mul_u64(4u64, vertices[0].to_u64()) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    let .Some(t2) = ba_core.checked_mul_u64(t1, vertices[1].to_u64()) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    t2
+                }
+                .UVSphere { segments, rings, .. } => {
+                    let .Some(t1) = ba_core.checked_mul_u64(6u64, segments.to_u64()) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    let .Some(t2) = ba_core.checked_mul_u64(t1, rings.to_u64()) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    t2
+                }
+                .IcoSphere { subdivisions, .. } => {
+                    let sub = if subdivisions > 0u32 { subdivisions - 1u32 } else { 0u32 }
+                    let .Some(steps) = ng_checked_pow(4u64, sub) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    let .Some(t) = ba_core.checked_mul_u64(60u64, steps) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    t
+                }
+                .Cylinder { vertices, .. } | .Cone { vertices, .. } => {
+                    let .Some(t) = ba_core.checked_mul_u64(10u64, vertices.to_u64()) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    t
+                }
+                .Torus { major_segments, minor_segments, .. } => {
+                    let .Some(t1) = ba_core.checked_mul_u64(4u64, major_segments.to_u64()) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    let .Some(t2) = ba_core.checked_mul_u64(t1, minor_segments.to_u64()) else {
+                        return ba_core.bail("geometry node size overflow")
+                    }
+                    t2
+                }
+            }
+            .SubdivideMesh { input, levels } => {
+                let .Some(factor) = ng_checked_pow(4u64, levels) else {
+                    return ba_core.bail("geometry node size overflow")
+                }
+                let .Some(t) = ba_core.checked_mul_u64(sizes[input], factor) else {
+                    return ba_core.bail("geometry node size overflow")
+                }
+                t
+            }
+            .JoinGeometry(inputs) => {
+                let total = 0u64
+                for inp in inputs {
+                    total = std.u64.saturating_add(total, sizes[inp])
+                }
+                total
+            }
+            .InstanceOnPoints { points, prototype, .. } => {
+                let ps = sizes[prototype]
+                let factor = if ps > 1u64 { ps } else { 1u64 }
+                std.u64.saturating_mul(sizes[points], factor)
+            }
+            .SetPosition { input, .. } | .SetMaterial { input, .. } | .SetShadeSmooth { input, .. } | .TransformGeometry { input, .. } | .RealizeInstances { input } => sizes[input]
+            _ => return ba_core.bail("unbounded geometry node")
+        }
+        ba_core.blend_bridge.eval.charge(mut remaining, cost)?
+        sizes.push(cost)
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn ng_ico_midpoint(
+    mut positions: Vec<math.Vec3>,
+    mut edges: Map<ba_core.U64Pair, u32>,
+    a: u32,
+    b: u32,
+    radius: f32
+) -> u32 {
+    let lo = if a <= b { a.to_u64() } else { b.to_u64() }
+    let hi = if a <= b { b.to_u64() } else { a.to_u64() }
+    let key = ba_core.U64Pair { a: lo, b: hi }
+    match edges.get_cloned(key) {
+        .Some(id) => id
+        .None => {
+            let id = positions.len().to_u32()
+            let va = positions[a.to_u64()]
+            let vb = positions[b.to_u64()]
+            let sum = math.Vec3.add(va, vb)
+            let unit = math.Vec3.scale(sum, 1.0f32 / math.Vec3.length(sum))
+            positions.push(math.Vec3.scale(unit, radius))
+            edges.insert(key, id)
+            id
+        }
+    }
+}
+
+// Blender's GN primitives yield flat faces and an unbound UV output is
+// anonymous. The engine's standalone primitives instead supply smooth
+// shading and procedural UVs. Adapt those defaults at the graph boundary.
+priv fn ng_primitive(engine: ba_core.geonodes.Engine, kind: ba_core.geonodes.MeshPrimitive) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let mesh = match kind {
+        .IcoSphere { radius, subdivisions } => {
+            ba_core.ensure(std.f32.is_finite(radius) && radius > 0.0f32, "invalid ico radius")?
+            let positions = Vec.with_capacity<math.Vec3>(12u64)
+            for p in ba_core.blend_bridge.surface_geometry.ICO {
+                positions.push(math.Vec3.scale(math.Vec3.new(p[0], p[1], p[2]), radius / 200.0f32))
+            }
+            let tris = Vec.with_capacity<[u32; 3]>(20u64)
+            for tri in ba_core.blend_bridge.surface_geometry.FACES {
+                tris.push([tri[0].to_u32(), tri[1].to_u32(), tri[2].to_u32()])
+            }
+            let level = 1u32
+            while level < subdivisions {
+                let edges = Map.new<ba_core.U64Pair, u32>()
+                let children = Vec.with_capacity<[u32; 3]>(tris.len() * 4u64)
+                let ti = 0u64
+                while ti < tris.len() {
+                    let tri = tris[ti]
+                    let a = tri[0]
+                    let b = tri[1]
+                    let c = tri[2]
+                    let d = ng_ico_midpoint(mut positions, mut edges, a, b, radius)
+                    let e = ng_ico_midpoint(mut positions, mut edges, b, c, radius)
+                    let f = ng_ico_midpoint(mut positions, mut edges, c, a, radius)
+                    children.push([a, d, f])
+                    children.push([d, b, e])
+                    children.push([f, e, c])
+                    children.push([d, e, f])
+                    ti += 1u64
+                }
+                tris = children
+                level += 1u32
+            }
+            let topology = ba_core.geonodes.Topology.default()
+            let ti = 0u64
+            while ti < tris.len() {
+                topology.push(tris[ti])
+                ti += 1u64
+            }
+            let no_uvs = Vec.new<math.Vec2>()
+            ba_core.geonodes.Mesh.new(engine, positions.view_of(), topology, no_uvs.view_of())?
+        }
+        _ => kind.build(engine)?
+    }
+    match kind {
+        .Cone { depth, .. } => {
+            let cpu_positions = mesh.download_positions(engine)?
+            let shifted = Vec.with_capacity<math.Vec4>(cpu_positions.len())
+            for p in cpu_positions {
+                shifted.push(math.Vec4.add(p, math.Vec4.scale(math.Vec4.scale(math.Vec4.Z, depth), 0.5f32)))
+            }
+            let uploaded = engine.upload_owned(move shifted)?
+            mesh = mesh.with_positions(engine, uploaded.view_of())?
+        }
+        _ => {}
+    }
+    let face_count = mesh.topology.face_count()
+    let smooth_vec = Vec.filled<u32>(face_count, 0u32)
+    mesh.smooth = engine.upload_owned(move smooth_vec)?
+    let vc = mesh.vertex_count()
+    let uv_vec = Vec.filled<math.Vec2>(vc, math.Vec2.ZERO)
+    mesh.uvs = engine.upload_owned(move uv_vec)?
+    .Ok(mesh)
+}
+
+priv fn ng_evaluate_decoded(
+    slots: [u64],
+    move decoded: Decoded,
+    mesh: ba_blend.Mesh,
+    mut remaining: u64
+) -> Result<ba_blend.Mesh, ba_core.Error> {
+    let engine = ba_core.geonodes.Engine.cpu()
+    let uses_input = ng_graph_uses_input(decoded.graph)
+    let preserves = uses_input && ng_graph_preserves(decoded.graph)
+    if uses_input {
+        let point_source = ng_graph_point_source(decoded.graph)
+        ba_core.ensure(
+            preserves || point_source || (mesh.uvs.is_empty() && !mesh.sharp_edge.contains(true)),
+            "unsupported corner attribute propagation"
+        )?
+        let input = ng_build_input(engine, mesh, slots.len())?
+        decoded.graph.nodes[0] = ba_core.geonodes.Node.Input(input)
+    }
+    let ni = 0u64
+    while ni < decoded.graph.nodes.len() {
+        let n = decoded.graph.nodes[ni].clone()
+        match n {
+            .SetMaterial { input, material } => {
+                let id = match decoded.materials.get_cloned(material.to_u64()) {
+                    .Some(v) => v
+                    .None => return ba_core.bail("invalid geometry-nodes material reference")
+                }
+                let slot_opt: Option<u64> = .None
+                let si = 0u64
+                while si < slots.len() {
+                    if slots[si] == id {
+                        slot_opt = .Some(si)
+                        break
+                    }
+                    si += 1u64
+                }
+                let slot = match slot_opt {
+                    .Some(s) => s
+                    .None => return ba_core.bail("geometry-nodes material slot is not bound")
+                }
+                if slot > std.u32.MAX.to_u64() {
+                    return ba_core.bail("material slot overflow")
+                }
+                decoded.graph.nodes[ni] = ba_core.geonodes.Node.SetMaterial {
+                    input: input
+                    material: slot.to_u32()
+                }
+            }
+            _ => {}
+        }
+        ni += 1u64
+    }
+    ng_reserve(decoded.graph, mut remaining)?
+    let pi = 0u64
+    while pi < decoded.graph.nodes.len() {
+        let n = decoded.graph.nodes[pi].clone()
+        match n {
+            .MeshPrimitive(kind) => {
+                let prim = ng_primitive(engine, kind)?
+                decoded.graph.nodes[pi] = ba_core.geonodes.Node.Input(prim)
+            }
+            _ => {}
+        }
+        pi += 1u64
+    }
+    let value = decoded.graph.evaluate(engine)?
+    let output_mesh = match value {
+        .Mesh(m) => m
+        .Instances(_) => return ba_core.bail("unrealized geometry-nodes instances are not a mesh result")
+    }
+    let result = ng_lower_output(engine, output_mesh)?
+    if preserves {
+        ba_core.ensure(
+            std.slice.eq(result.corner_verts.view_of(), mesh.corner_verts.view_of()) && result.positions.len() == mesh.positions.len(),
+            "geometry nodes changed point domain"
+        )?
+        result.uvs = mesh.uvs.clone()
+        result.edges = mesh.edges.clone()
+        result.corner_edges = mesh.corner_edges.clone()
+        result.sharp_edge = mesh.sharp_edge.clone()
+        result.vertex_groups = mesh.vertex_groups.clone()
+        result.weights = mesh.weights.clone()
+    }
+    .Ok(result)
+}
+
+/// Decode and evaluate a connected constant geometry-nodes chain on the mesh of
+/// the object at the saved frame. None means the graph is outside this local
+/// evaluator and the caller should try the next native path.
+pub fn evaluate(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    modifier: u64,
+    mesh: ba_blend.Mesh,
+    mut remaining: u64
+) -> Option<Result<ba_blend.Mesh, ba_core.Error>> {
+    let .Some(decoded) = ng_decode_modifier(file, modifier) else {
+        return .None
+    }
+    let slots = Vec.with_capacity<u64>(object.material_slots.len())
+    let i = 0u64
+    while i < object.material_slots.len() {
+        slots.push(object.material_slots[i].material)
+        i += 1u64
+    }
+    .Some(ng_evaluate_decoded(slots.view_of(), move decoded, mesh, mut remaining))
+}
+
+/// Expose material IDs referenced by supported GeometryNodeSetMaterial nodes
+/// to the object slot table before the mesh lowering binds its material IDs.
+priv fn ng_bind_one(file: ba_blend.Blend, object: ba_blend.Object) -> ba_blend.Object {
+    let out = object.clone()
+    let required = Vec.new<u64>()
+    let mi = 0u64
+    while mi < out.modifiers.len() {
+        let modifier = out.modifiers[mi].clone()
+        if modifier.show_render && modifier.kind == "NODES" {
+            let decoded_opt = ng_decode_modifier(file, modifier.old)
+            if decoded_opt is .Some(decoded) {
+                let k = 0u64
+                while k < decoded.materials.len() {
+                    required.push(decoded.materials[k])
+                    k += 1u64
+                }
+            } else {
+                let mats_opt = ba_core.blend_bridge.nodes_mesh.materials(file, modifier.old)
+                if mats_opt is .Some(mats) {
+                    let k = 0u64
+                    while k < mats.len() {
+                        required.push(mats[k])
+                        k += 1u64
+                    }
+                }
+            }
+        }
+        mi += 1u64
+    }
+    if required.is_empty() {
+        return out
+    }
+    // Mesh extraction already clamps stale indices to Mesh.totcol.
+    // Never bind extra materials onto an incomplete object slot
+    // table: they could otherwise alias a missing authored slot.
+    let data_opt: Option<ba_blend.Value> = match file.get(out.data) {
+        .Some(v) => {
+            if v.ty_eq("Mesh") && v.field("totcol").is_some() {
+                .Some(v)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let .Some(data) = data_opt else {
+        return out
+    }
+    if data.int("totcol") > out.material_slots.len().to_i64() {
+        return out
+    }
+    // Slot zero belongs to the untagged input and new primitives.
+    // A failed graph must not recolor the authored fallback.
+    if out.material_slots.is_empty() {
+        out.material_slots.push(ba_blend.MaterialSlot {
+            index: 0u64
+            material: 0u64
+            name: ""
+            linked_to_object: false
+        })
+    }
+    let ri = 0u64
+    while ri < required.len() {
+        let id = required[ri]
+        let already = false
+        let si = 0u64
+        while si < out.material_slots.len() {
+            if out.material_slots[si].material == id {
+                already = true
+                break
+            }
+            si += 1u64
+        }
+        if !already {
+            let skip = false
+            if id != 0u64 {
+                let is_mat = match file.get(id) {
+                    .Some(v) => v.ty_eq("Material")
+                    .None => false
+                }
+                if !is_mat {
+                    skip = true
+                }
+            }
+            if !skip {
+                let idx = out.material_slots.len()
+                out.material_slots.push(ba_blend.MaterialSlot {
+                    index: idx
+                    material: id
+                    name: ""
+                    linked_to_object: false
+                })
+            }
+        }
+        ri += 1u64
+    }
+    out
+}
+
+pub fn bind(file: ba_blend.Blend, mut objects: [ba_blend.Object]) {
+    let oi = 0u64
+    while oi < objects.len() {
+        let current = objects[oi].clone()
+        objects[oi] = ng_bind_one(file, current)
+        oi += 1u64
+    }
+}

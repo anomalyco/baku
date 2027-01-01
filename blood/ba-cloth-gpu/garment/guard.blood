@@ -1,0 +1,747 @@
+namespace ba_cloth_gpu.garment
+
+// The promise that cloth never passes through cloth.
+//
+// Every substep starts without crossings and every vertex moves on a straight
+// line, so two features stay apart if one plane parts them at both ends of the
+// way. Pairs without such a plane are cut back across the plane that is
+// nearest to being one, with equal and opposite momentum. Where cuts keep
+// undoing each other, the features and all that is tied to them move as one.
+//
+// Cuts and zones are rare. They are only recorded for frames that need them.
+
+/// Rounds of cuts before zones.
+priv const grd_CUTS: u64 = 2u64
+/// Rounds of zones after which bodies may push back.
+priv const grd_FENCED: u64 = 16u64
+/// Steps by which zones find together in one round. Each doubles the reach.
+priv const grd_TIES: u64 = 4u64
+/// Frames without cuts or zones before what is recorded is dropped.
+priv const grd_PATIENCE: u32 = 12u32
+
+/// Offsets in the cloth_contact_plan sizes buffer (cloth_contact.rs size::*).
+priv const grd_CUTS_AT: u64 = 32u64
+priv const grd_MOVED_AT: u64 = 48u64
+priv const grd_AGAIN_AT: u64 = 64u64
+priv const grd_FIRST_AT: u64 = 80u64
+priv const grd_NEAR_AT: u64 = 96u64
+priv const grd_MEETS_AT: u64 = 112u64
+priv const grd_FENCE_AT: u64 = 160u64
+priv const grd_FIND_AT: u64 = 176u64
+priv const grd_TREE_AT: u64 = 192u64
+/// Indirect dispatch offset of the heavy body-fence reduction in its groups buffer.
+priv const grd_HEAVY_AT: u64 = 48u64
+
+/// Shared cloth-contact buffers the guard reads and writes, by role. Each
+/// buffer matches the slot map of the guard and plan kernels.
+pub struct grd_Share {
+    pub faces: GpuBuf
+    pub traits: GpuBuf
+    pub close: GpuBuf
+    pub nodes: GpuBuf
+    pub part_meta: GpuBuf
+    pub slack: GpuBuf
+    pub moved: GpuBuf
+    pub lifted: GpuBuf
+    pub searched: GpuBuf
+    pub sums: GpuBuf
+    pub counts: GpuBuf
+    pub pairs: GpuBuf
+    pub pushes: GpuBuf
+    pub cuts: GpuBuf
+    pub zones: GpuBuf
+    pub near: GpuBuf
+    pub sizes: GpuBuf
+}
+
+/// Late-search kernels and tree, matching cloth_contact.rs LateSearch.
+pub struct grd_Late {
+    pub check: graphics.dispatch.Kernel
+    pub plan: graphics.dispatch.Kernel
+    pub find: graphics.dispatch.Kernel
+    pub plan_compare: graphics.dispatch.Kernel
+    pub compare: graphics.dispatch.Kernel
+    pub tree: Bvh
+}
+
+/// Body-fence kernels and buffers, matching body.rs Fence. The guard runs the
+/// fence on the MOVED indirect slot and the heavy reduction at its groups
+/// offset, between the rounds of cuts and of zones.
+pub struct grd_Fence {
+    pub fence: graphics.dispatch.Kernel
+    pub heavy: graphics.dispatch.Kernel
+    pub groups: GpuBuf
+    pub watch: GpuBuf
+    pub planes: GpuBuf
+    pub cover: GpuBuf
+    pub carry: GpuBuf
+    pub cc_counts: GpuBuf
+    pub used: GpuBuf
+    pub heads: GpuBuf
+}
+
+pub struct Guard {
+    priv plan_watch: graphics.dispatch.Kernel
+    priv plan_check: graphics.dispatch.Kernel
+    priv watch: graphics.dispatch.Kernel
+    priv keep_in_path: graphics.dispatch.Kernel
+    priv check: graphics.dispatch.Kernel
+    priv cut: graphics.dispatch.Kernel
+    priv yield_way: graphics.dispatch.Kernel
+    priv cut_held: graphics.dispatch.Kernel
+    priv yield_held: graphics.dispatch.Kernel
+    priv plan_zones: graphics.dispatch.Kernel
+    priv untie: graphics.dispatch.Kernel
+    priv tie: graphics.dispatch.Kernel
+    priv shorten: graphics.dispatch.Kernel
+    priv clear_totals: graphics.dispatch.Kernel
+    priv gather: graphics.dispatch.Kernel
+    priv carry: graphics.dispatch.Kernel
+    priv plan_finish: graphics.dispatch.Kernel
+    priv finish: graphics.dispatch.Kernel
+    /// Rounds of cuts and of zones that are recorded.
+    priv rounds: [u64; 2]
+    /// Frames since each was last needed.
+    priv unused: [u32; 2]
+}
+
+priv fn grd_params_tune(tick: Tick, tune: [u32; 24]) -> Vec<u32> {
+    let extra = Vec.with_capacity<u32>(24u64)
+    for i in 0u64..24u64 {
+        extra.push(tune[i])
+    }
+    tick_params(tick, extra.view_of())
+}
+
+priv fn grd_params_room(tick: Tick, room: [u32; 4]) -> Vec<u32> {
+    let extra = Vec.with_capacity<u32>(4u64)
+    for i in 0u64..4u64 {
+        extra.push(room[i])
+    }
+    tick_params(tick, extra.view_of())
+}
+
+priv fn grd_params_tune_room(tick: Tick, tune: [u32; 24], room: [u32; 4]) -> Vec<u32> {
+    let extra = Vec.with_capacity<u32>(28u64)
+    for i in 0u64..24u64 {
+        extra.push(tune[i])
+    }
+    for i in 0u64..4u64 {
+        extra.push(room[i])
+    }
+    tick_params(tick, extra.view_of())
+}
+
+/// Shared contact/guard buffer slots. The overlaid RW_F32(2) slot is pushes
+/// or core.pushed; the overlaid RW_WORD(3) slot is pairs or core.repair. The
+/// active buffer for each overlay is selected per kernel from the slot map.
+priv fn grd_slots_ops(
+    share: grd_Share,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    pairs: bool,
+    pushes: bool,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let faces_id = gb_id(mut list, share.faces)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, faces_id))
+    let close_id = gb_id(mut list, share.close)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, close_id))
+    let nodes_id = gb_id(mut list, share.nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, nodes_id))
+    let part_id = gb_id(mut list, share.part_meta)
+    slots.push(ba_cloth_gpu.sb_ro_u(4u32, part_id))
+    let traits_id = gb_id(mut list, share.traits)
+    slots.push(ba_cloth_gpu.sb_ro_u(5u32, traits_id))
+    let x_id = gb_id(mut list, core.position)
+    slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+    let origin_id = gb_id(mut list, core.origin)
+    slots.push(ba_cloth_gpu.sb_rw_f(1u32, origin_id))
+    if pushes {
+        let pushes_id = gb_id(mut list, share.pushes)
+        slots.push(ba_cloth_gpu.sb_rw_f(2u32, pushes_id))
+    } else {
+        let pushed_id = gb_id(mut list, core.pushed)
+        slots.push(ba_cloth_gpu.sb_rw_f(2u32, pushed_id))
+    }
+    if pairs {
+        let pairs_id = gb_id(mut list, share.pairs)
+        slots.push(ba_cloth_gpu.sb_rw_w(3u32, pairs_id))
+    } else {
+        let repair_id = gb_id(mut list, core.repair)
+        slots.push(ba_cloth_gpu.sb_rw_f(3u32, repair_id))
+    }
+    let slack_id = gb_id(mut list, share.slack)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, slack_id))
+    let moved_id = gb_id(mut list, share.moved)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, moved_id))
+    let lifted_id = gb_id(mut list, share.lifted)
+    slots.push(ba_cloth_gpu.sb_rw_f(6u32, lifted_id))
+    let searched_id = gb_id(mut list, share.searched)
+    slots.push(ba_cloth_gpu.sb_rw_f(7u32, searched_id))
+    let status_id = gb_id(mut list, core.status)
+    slots.push(ba_cloth_gpu.sb_rw_u(0u32, status_id))
+    let sums_id = gb_id(mut list, share.sums)
+    slots.push(ba_cloth_gpu.sb_rw_i(1u32, sums_id))
+    let counts_id = gb_id(mut list, share.counts)
+    slots.push(ba_cloth_gpu.sb_rw_u(2u32, counts_id))
+    let zones_id = gb_id(mut list, share.zones)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, zones_id))
+    let cuts_id = gb_id(mut list, share.cuts)
+    slots.push(ba_cloth_gpu.sb_rw_u(5u32, cuts_id))
+    let near_id = gb_id(mut list, share.near)
+    slots.push(ba_cloth_gpu.sb_rw_u(6u32, near_id))
+    slots
+}
+
+/// cloth_contact_plan buffer slots: status, counts and sizes.
+priv fn grd_slots_plan(
+    share: grd_Share,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let status_id = gb_id(mut list, core.status)
+    slots.push(ba_cloth_gpu.sb_rw_u(0u32, status_id))
+    let counts_id = gb_id(mut list, share.counts)
+    slots.push(ba_cloth_gpu.sb_rw_u(2u32, counts_id))
+    let sizes_id = gb_id(mut list, share.sizes)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, sizes_id))
+    slots
+}
+
+/// body_fence slots: fence and its heavy reduction share the cloth moved and
+/// lifted buffers, at the body_fence family RW_F32(4) and RW_F32(5) slots.
+priv fn grd_slots_fence(
+    fence: grd_Fence,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    share: grd_Share,
+    heavy: bool,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let origin_id = gb_id(mut list, core.origin)
+    slots.push(ba_cloth_gpu.sb_rw_f(1u32, origin_id))
+    let watch_id = gb_id(mut list, fence.watch)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, watch_id))
+    let heads_id = gb_id(mut list, fence.heads)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, heads_id))
+    let planes_id = gb_id(mut list, fence.planes)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, planes_id))
+    let moved_id = gb_id(mut list, share.moved)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, moved_id))
+    let lifted_id = gb_id(mut list, share.lifted)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, lifted_id))
+    let cover_id = gb_id(mut list, fence.cover)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, cover_id))
+    let carry_id = gb_id(mut list, fence.carry)
+    slots.push(ba_cloth_gpu.sb_ro_f(2u32, carry_id))
+    if heavy {
+        let cc_id = gb_id(mut list, fence.cc_counts)
+        slots.push(ba_cloth_gpu.sb_ro_u(1u32, cc_id))
+        let used_id = gb_id(mut list, fence.used)
+        slots.push(ba_cloth_gpu.sb_ro_u(2u32, used_id))
+    }
+    slots
+}
+
+priv fn grd_plan(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    params: [u32],
+    share: grd_Share,
+    core: Core,
+) fails { ba_cloth_gpu.Error } {
+    let slots = grd_slots_plan(share, mut list, core)
+    g_dispatch_groups(mut list, sig, 1u64, params, slots.view_of())?
+}
+
+priv fn grd_sized(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    share: grd_Share,
+    core: Core,
+    at: u64,
+    params: [u32],
+    pairs: bool,
+    pushes: bool,
+) fails { ba_cloth_gpu.Error } {
+    let slots = grd_slots_ops(share, mut list, core, pairs, pushes)
+    let sizes_id = gb_id(mut list, share.sizes)
+    g_dispatch_indirect(mut list, sig, sizes_id, at, params, slots.view_of())?
+}
+
+priv fn grd_vertices(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    share: grd_Share,
+    core: Core,
+    params: [u32],
+) fails { ba_cloth_gpu.Error } {
+    let slots = grd_slots_ops(share, mut list, core, false, false)
+    g_dispatch(mut list, sig, core.vertices, 256u32, params, slots.view_of())?
+}
+
+/// Body fence on the MOVED slot, then its heavy reduction at groups offset 48.
+priv fn grd_emit_fence(
+    mut list: graphics.dispatch.List,
+    fence: grd_Fence,
+    share: grd_Share,
+    core: Core,
+    params: [u32],
+) fails { ba_cloth_gpu.Error } {
+    let slots = grd_slots_fence(fence, mut list, core, share, false)
+    let sizes_id = gb_id(mut list, share.sizes)
+    g_dispatch_indirect(mut list, fence.fence, sizes_id, grd_MOVED_AT, params, slots.view_of())?
+    let heavy_slots = grd_slots_fence(fence, mut list, core, share, true)
+    let groups_id = gb_id(mut list, fence.groups)
+    g_dispatch_indirect(mut list, fence.heavy, groups_id, grd_HEAVY_AT, params, heavy_slots.view_of())?
+}
+
+/// Expands pairs in-substep if any vertex moved outside its searched ball
+/// (0 workgroups otherwise; preserves exact momentum and avoids retries).
+priv fn grd_expand_late(
+    mut list: graphics.dispatch.List,
+    late: grd_Late,
+    share: grd_Share,
+    core: Core,
+    tick: Tick,
+    p_tune: [u32],
+    p_only: [u32],
+    p_room: [u32],
+    at: u64,
+) fails { ba_cloth_gpu.Error } {
+    grd_sized(mut list, late.check, share, core, at, p_tune, false, false)?
+    grd_plan(mut list, late.plan, p_only, share, core)?
+    let sizes_id = gb_id(mut list, share.sizes)
+    bvh_encode_indirect(late.tree, mut list, core, tick, sizes_id, grd_TREE_AT)?
+    grd_sized(mut list, late.find, share, core, grd_FIND_AT, p_tune, false, false)?
+    grd_plan(mut list, late.plan_compare, p_room, share, core)?
+    grd_sized(mut list, late.compare, share, core, grd_MEETS_AT, p_tune, true, true)?
+}
+
+priv fn grd_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    _core: Core,
+) -> Guard needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let plan_watch = if cache.get("garment.contact.plan.plan_watch") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.plan.plan_watch",
+            ba_cloth_gpu.garment.prog_ccplan_plan_watch(),
+            ba_cloth_gpu.garment.PW_CCPLAN_PLAN_WATCH,
+            ba_cloth_gpu.MSL_CCPLAN_PLAN_WATCH,
+            ba_cloth_gpu.SPV_CCPLAN_PLAN_WATCH_B64,
+        )?
+    }
+    let plan_check = if cache.get("garment.contact.plan.plan_check") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.plan.plan_check",
+            ba_cloth_gpu.garment.prog_ccplan_plan_check(),
+            ba_cloth_gpu.garment.PW_CCPLAN_PLAN_CHECK,
+            ba_cloth_gpu.MSL_CCPLAN_PLAN_CHECK,
+            ba_cloth_gpu.SPV_CCPLAN_PLAN_CHECK_B64,
+        )?
+    }
+    let watch = if cache.get("garment.contact.guard.watch") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.watch",
+            ba_cloth_gpu.garment.prog_guard_watch(),
+            ba_cloth_gpu.garment.PW_GUARD_WATCH,
+            ba_cloth_gpu.MSL_GUARD_WATCH,
+            ba_cloth_gpu.SPV_GUARD_WATCH_B64,
+        )?
+    }
+    let keep_in_path = if cache.get("garment.contact.guard.keep_in_path") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.keep_in_path",
+            ba_cloth_gpu.garment.prog_guard_keep_in_path(),
+            ba_cloth_gpu.garment.PW_GUARD_KEEP_IN_PATH,
+            ba_cloth_gpu.MSL_GUARD_KEEP_IN_PATH,
+            ba_cloth_gpu.SPV_GUARD_KEEP_IN_PATH_B64,
+        )?
+    }
+    let check = if cache.get("garment.contact.guard.check") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.check",
+            ba_cloth_gpu.garment.prog_guard_check(),
+            ba_cloth_gpu.garment.PW_GUARD_CHECK,
+            ba_cloth_gpu.MSL_GUARD_CHECK,
+            ba_cloth_gpu.SPV_GUARD_CHECK_B64,
+        )?
+    }
+    let cut = if cache.get("garment.contact.guard.cut") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.cut",
+            ba_cloth_gpu.garment.prog_guard_cut(),
+            ba_cloth_gpu.garment.PW_GUARD_CUT,
+            ba_cloth_gpu.MSL_GUARD_CUT,
+            ba_cloth_gpu.SPV_GUARD_CUT_B64,
+        )?
+    }
+    let yield_way = if cache.get("garment.contact.guard.yield_way") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.yield_way",
+            ba_cloth_gpu.garment.prog_guard_yield_way(),
+            ba_cloth_gpu.garment.PW_GUARD_YIELD_WAY,
+            ba_cloth_gpu.MSL_GUARD_YIELD_WAY,
+            ba_cloth_gpu.SPV_GUARD_YIELD_WAY_B64,
+        )?
+    }
+    let cut_held = if cache.get("garment.contact.guard.cut_held") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.cut_held",
+            ba_cloth_gpu.garment.prog_guard_cut_held(),
+            ba_cloth_gpu.garment.PW_GUARD_CUT_HELD,
+            ba_cloth_gpu.MSL_GUARD_CUT_HELD,
+            ba_cloth_gpu.SPV_GUARD_CUT_HELD_B64,
+        )?
+    }
+    let yield_held = if cache.get("garment.contact.guard.yield_held") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.yield_held",
+            ba_cloth_gpu.garment.prog_guard_yield_held(),
+            ba_cloth_gpu.garment.PW_GUARD_YIELD_HELD,
+            ba_cloth_gpu.MSL_GUARD_YIELD_HELD,
+            ba_cloth_gpu.SPV_GUARD_YIELD_HELD_B64,
+        )?
+    }
+    let plan_zones = if cache.get("garment.contact.plan.plan_zones") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.plan.plan_zones",
+            ba_cloth_gpu.garment.prog_ccplan_plan_zones(),
+            ba_cloth_gpu.garment.PW_CCPLAN_PLAN_ZONES,
+            ba_cloth_gpu.MSL_CCPLAN_PLAN_ZONES,
+            ba_cloth_gpu.SPV_CCPLAN_PLAN_ZONES_B64,
+        )?
+    }
+    let untie = if cache.get("garment.contact.guard.untie") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.untie",
+            ba_cloth_gpu.garment.prog_guard_untie(),
+            ba_cloth_gpu.garment.PW_GUARD_UNTIE,
+            ba_cloth_gpu.MSL_GUARD_UNTIE,
+            ba_cloth_gpu.SPV_GUARD_UNTIE_B64,
+        )?
+    }
+    let tie = if cache.get("garment.contact.guard.tie") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.tie",
+            ba_cloth_gpu.garment.prog_guard_tie(),
+            ba_cloth_gpu.garment.PW_GUARD_TIE,
+            ba_cloth_gpu.MSL_GUARD_TIE,
+            ba_cloth_gpu.SPV_GUARD_TIE_B64,
+        )?
+    }
+    let shorten = if cache.get("garment.contact.guard.shorten") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.shorten",
+            ba_cloth_gpu.garment.prog_guard_shorten(),
+            ba_cloth_gpu.garment.PW_GUARD_SHORTEN,
+            ba_cloth_gpu.MSL_GUARD_SHORTEN,
+            ba_cloth_gpu.SPV_GUARD_SHORTEN_B64,
+        )?
+    }
+    let clear_totals = if cache.get("garment.contact.guard.clear_totals") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.clear_totals",
+            ba_cloth_gpu.garment.prog_guard_clear_totals(),
+            ba_cloth_gpu.garment.PW_GUARD_CLEAR_TOTALS,
+            ba_cloth_gpu.MSL_GUARD_CLEAR_TOTALS,
+            ba_cloth_gpu.SPV_GUARD_CLEAR_TOTALS_B64,
+        )?
+    }
+    let gather = if cache.get("garment.contact.guard.gather") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.gather",
+            ba_cloth_gpu.garment.prog_guard_gather(),
+            ba_cloth_gpu.garment.PW_GUARD_GATHER,
+            ba_cloth_gpu.MSL_GUARD_GATHER,
+            ba_cloth_gpu.SPV_GUARD_GATHER_B64,
+        )?
+    }
+    let carry = if cache.get("garment.contact.guard.carry") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.carry",
+            ba_cloth_gpu.garment.prog_guard_carry(),
+            ba_cloth_gpu.garment.PW_GUARD_CARRY,
+            ba_cloth_gpu.MSL_GUARD_CARRY,
+            ba_cloth_gpu.SPV_GUARD_CARRY_B64,
+        )?
+    }
+    let plan_finish = if cache.get("garment.contact.plan.plan_finish") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.plan.plan_finish",
+            ba_cloth_gpu.garment.prog_ccplan_plan_finish(),
+            ba_cloth_gpu.garment.PW_CCPLAN_PLAN_FINISH,
+            ba_cloth_gpu.MSL_CCPLAN_PLAN_FINISH,
+            ba_cloth_gpu.SPV_CCPLAN_PLAN_FINISH_B64,
+        )?
+    }
+    let finish = if cache.get("garment.contact.guard.finish") is .Some(s) {
+        s
+    } else {
+        g_ensure(
+            mut cache,
+            mut runner,
+            "garment.contact.guard.finish",
+            ba_cloth_gpu.garment.prog_guard_finish(),
+            ba_cloth_gpu.garment.PW_GUARD_FINISH,
+            ba_cloth_gpu.MSL_GUARD_FINISH,
+            ba_cloth_gpu.SPV_GUARD_FINISH_B64,
+        )?
+    }
+    Guard {
+        plan_watch: plan_watch
+        plan_check: plan_check
+        watch: watch
+        keep_in_path: keep_in_path
+        check: check
+        cut: cut
+        yield_way: yield_way
+        cut_held: cut_held
+        yield_held: yield_held
+        plan_zones: plan_zones
+        untie: untie
+        tie: tie
+        shorten: shorten
+        clear_totals: clear_totals
+        gather: gather
+        carry: carry
+        plan_finish: plan_finish
+        finish: finish
+        rounds: [0u64, 0u64]
+        unused: [0u32, 0u32]
+    }
+}
+
+/// After a frame that needed cuts, and this many rounds of zones.
+priv fn grd_settle(mut s: Guard, cut: bool, zones: u64) {
+    let used = [cut, zones > 0u64]
+    for k in 0u64..2u64 {
+        if used[k] {
+            s.unused[k] = 0u32
+        } else {
+            s.unused[k] = s.unused[k] + 1u32
+        }
+        if s.unused[k] >= grd_PATIENCE {
+            s.rounds[k] = 0u64
+        }
+    }
+    if cut {
+        if s.rounds[0u64] < grd_CUTS {
+            s.rounds[0u64] = grd_CUTS
+        }
+    }
+    if zones > 0u64 {
+        // One in reserve.
+        let z = zones + 1u64
+        if s.rounds[1u64] > z {
+            s.rounds[1u64] = z
+        }
+    }
+}
+
+/// Ensures cut rounds are recorded (0-workgroup indirect when no cuts occur)
+/// so body-fence pushes and new crossings during untangling are resolved
+/// in-substep without a whole-frame retry.
+priv fn grd_ensure_cuts(mut s: Guard) {
+    if s.rounds[0u64] < grd_CUTS {
+        s.rounds[0u64] = grd_CUTS
+    }
+}
+
+/// More rounds after pairs still crossed at the end of the last run. False
+/// when that did not help before.
+priv fn grd_insist(mut s: Guard) -> bool {
+    s.unused[0u64] = 0u32
+    s.unused[1u64] = 0u32
+    let zones = s.rounds[1u64]
+    if s.rounds[0u64] == 0u64 {
+        s.rounds[0u64] = grd_CUTS
+        let doubled = 2u64 * zones
+        s.rounds[1u64] = if doubled > 4u64 { doubled } else { 4u64 }
+        return true
+    }
+    if zones < 32u64 {
+        let doubled = 2u64 * zones
+        s.rounds[1u64] = if doubled > 4u64 { doubled } else { 4u64 }
+        return true
+    }
+    false
+}
+
+/// Ends a substep in which nothing was near.
+priv fn grd_watch(
+    s: Guard,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+    tune: [u32; 24],
+    room: [u32; 4],
+    share: grd_Share,
+) fails { ba_cloth_gpu.Error } {
+    let p_tune_room = grd_params_tune_room(tick, tune, room)
+    grd_plan(mut list, s.plan_watch, p_tune_room.view_of(), share, core)?
+    let p_tune = grd_params_tune(tick, tune)
+    grd_vertices(mut list, s.watch, share, core, p_tune.view_of())?
+}
+
+priv fn grd_encode(
+    s: Guard,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+    tune: [u32; 24],
+    room: [u32; 4],
+    share: grd_Share,
+    plan: graphics.dispatch.Kernel,
+    fence: Option<grd_Fence>,
+    late: grd_Late,
+) fails { ba_cloth_gpu.Error } {
+    let p_tune = grd_params_tune(tick, tune)
+    let p_tune_room = grd_params_tune_room(tick, tune, room)
+    let p_room = grd_params_room(tick, room)
+    let p_only = tick_params_only(tick)
+    let p_none: Vec<u32> = []
+    grd_sized(mut list, s.keep_in_path, share, core, grd_FENCE_AT, p_tune.view_of(), false, false)?
+    grd_plan(mut list, s.plan_check, p_room.view_of(), share, core)?
+    grd_sized(mut list, s.check, share, core, grd_NEAR_AT, p_tune.view_of(), true, false)?
+    let r = 0u64
+    while r < s.rounds[0u64] {
+        grd_plan(mut list, plan, p_tune_room.view_of(), share, core)?
+        grd_sized(mut list, s.cut, share, core, grd_CUTS_AT, p_none.view_of(), false, false)?
+        grd_sized(mut list, s.yield_way, share, core, grd_MOVED_AT, p_only.view_of(), false, false)?
+        if fence is .Some(f) {
+            grd_emit_fence(mut list, f, share, core, p_only.view_of())?
+        }
+        grd_expand_late(
+            mut list,
+            late,
+            share,
+            core,
+            tick,
+            p_tune.view_of(),
+            p_only.view_of(),
+            p_room.view_of(),
+            grd_MOVED_AT,
+        )?
+        grd_sized(mut list, s.keep_in_path, share, core, grd_MOVED_AT, p_tune.view_of(), false, false)?
+        grd_plan(mut list, s.plan_check, p_room.view_of(), share, core)?
+        grd_sized(mut list, s.check, share, core, grd_AGAIN_AT, p_tune.view_of(), true, false)?
+        r = r + 1u64
+    }
+    let round = 0u64
+    while round < s.rounds[1u64] {
+        grd_plan(mut list, s.plan_zones, p_room.view_of(), share, core)?
+        if round == 0u64 {
+            grd_sized(mut list, s.untie, share, core, grd_FIRST_AT, p_only.view_of(), false, false)?
+        }
+        let t = 0u64
+        while t < grd_TIES {
+            grd_sized(mut list, s.tie, share, core, grd_CUTS_AT, p_none.view_of(), false, false)?
+            grd_sized(mut list, s.shorten, share, core, grd_MOVED_AT, p_only.view_of(), false, false)?
+            t = t + 1u64
+        }
+        grd_sized(mut list, s.clear_totals, share, core, grd_MOVED_AT, p_only.view_of(), false, false)?
+        grd_sized(mut list, s.gather, share, core, grd_MOVED_AT, p_tune.view_of(), false, false)?
+        grd_sized(mut list, s.carry, share, core, grd_MOVED_AT, p_tune.view_of(), false, false)?
+        if round > 0u64 {
+            grd_sized(mut list, s.cut_held, share, core, grd_CUTS_AT, p_none.view_of(), false, false)?
+            grd_sized(mut list, s.yield_held, share, core, grd_MOVED_AT, p_tune.view_of(), false, false)?
+        }
+        // apply_fence marks body-backed vertices 1000x heavier so the next
+        // gather/carry lifts the whole rigid zone clear of the body; after
+        // FENCED rounds zones settle opposing-body pinches.
+        if round < grd_FENCED {
+            if fence is .Some(f) {
+                grd_emit_fence(mut list, f, share, core, p_only.view_of())?
+            }
+        }
+        grd_expand_late(
+            mut list,
+            late,
+            share,
+            core,
+            tick,
+            p_tune.view_of(),
+            p_only.view_of(),
+            p_room.view_of(),
+            grd_MOVED_AT,
+        )?
+        grd_sized(mut list, s.keep_in_path, share, core, grd_MOVED_AT, p_tune.view_of(), false, false)?
+        grd_plan(mut list, s.plan_check, p_room.view_of(), share, core)?
+        grd_sized(mut list, s.check, share, core, grd_AGAIN_AT, p_tune.view_of(), true, false)?
+        round = round + 1u64
+    }
+    grd_plan(mut list, s.plan_finish, p_tune_room.view_of(), share, core)?
+    grd_vertices(mut list, s.finish, share, core, p_tune.view_of())?
+}

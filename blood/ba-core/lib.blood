@@ -1,0 +1,371 @@
+namespace ba_core
+
+pub const VERSION: str = "0.7.5"
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U32Pair {
+    pub a: u32
+    pub b: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U64Pair {
+    pub a: u64
+    pub b: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct I32Pair {
+    pub a: i32
+    pub b: i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct I64Pair {
+    pub a: i64
+    pub b: i64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U32Triple {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct I32Triple {
+    pub a: i32
+    pub b: i32
+    pub c: i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct I64Triple {
+    pub a: i64
+    pub b: i64
+    pub c: i64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U64Triple {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OrdId16 {
+    pub w0: u64
+    pub w1: u64
+}
+
+pub fn U32Pair.ordered(a: u32, b: u32) -> U32Pair {
+    if a <= b {
+        return U32Pair { a: a, b: b }
+    }
+    U32Pair { a: b, b: a }
+}
+
+pub fn U64Pair.ordered(a: u64, b: u64) -> U64Pair {
+    if a <= b {
+        return U64Pair { a: a, b: b }
+    }
+    U64Pair { a: b, b: a }
+}
+
+impl Ord for U32Pair {
+    fn cmp(a: U32Pair, b: U32Pair) -> Ordering {
+        if a.a < b.a { return Ordering.Less }
+        if a.a > b.a { return Ordering.Greater }
+        if a.b < b.b { return Ordering.Less }
+        if a.b > b.b { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    fn unordered(_v: U32Pair) -> bool { false }
+}
+
+impl Ord for U64Pair {
+    fn cmp(a: U64Pair, b: U64Pair) -> Ordering {
+        if a.a < b.a { return Ordering.Less }
+        if a.a > b.a { return Ordering.Greater }
+        if a.b < b.b { return Ordering.Less }
+        if a.b > b.b { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    fn unordered(_v: U64Pair) -> bool { false }
+}
+
+impl Ord for I32Pair {
+    fn cmp(a: I32Pair, b: I32Pair) -> Ordering {
+        if a.a < b.a { return Ordering.Less }
+        if a.a > b.a { return Ordering.Greater }
+        if a.b < b.b { return Ordering.Less }
+        if a.b > b.b { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    fn unordered(_v: I32Pair) -> bool { false }
+}
+
+impl Ord for I32Triple {
+    fn cmp(a: I32Triple, b: I32Triple) -> Ordering {
+        if a.a < b.a { return Ordering.Less }
+        if a.a > b.a { return Ordering.Greater }
+        if a.b < b.b { return Ordering.Less }
+        if a.b > b.b { return Ordering.Greater }
+        if a.c < b.c { return Ordering.Less }
+        if a.c > b.c { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    fn unordered(_v: I32Triple) -> bool { false }
+}
+
+impl Ord for I64Triple {
+    fn cmp(a: I64Triple, b: I64Triple) -> Ordering {
+        if a.a < b.a { return Ordering.Less }
+        if a.a > b.a { return Ordering.Greater }
+        if a.b < b.b { return Ordering.Less }
+        if a.b > b.b { return Ordering.Greater }
+        if a.c < b.c { return Ordering.Less }
+        if a.c > b.c { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    fn unordered(_v: I64Triple) -> bool { false }
+}
+
+impl Ord for OrdId16 {
+    fn cmp(a: OrdId16, b: OrdId16) -> Ordering {
+        let aw0: u64 = std.u64.swap_bytes(a.w0)
+        let bw0: u64 = std.u64.swap_bytes(b.w0)
+        if aw0 < bw0 { return Ordering.Less }
+        if aw0 > bw0 { return Ordering.Greater }
+        let aw1: u64 = std.u64.swap_bytes(a.w1)
+        let bw1: u64 = std.u64.swap_bytes(b.w1)
+        if aw1 < bw1 { return Ordering.Less }
+        if aw1 > bw1 { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    fn unordered(_v: OrdId16) -> bool { false }
+}
+
+pub fn next_id() -> u64 {
+    std.sync.next_unique_id()
+}
+
+pub fn id_key(id: [u8; 16]) -> ba_scene_graph.IdKey16 {
+    ba_scene_graph.id_to_key(id)
+}
+
+pub fn key_id(k: ba_scene_graph.IdKey16) -> [u8; 16] {
+    ba_scene_graph.key_to_id(k)
+}
+
+pub fn hash_key(h: [u8; 32]) -> ba_scene_graph.HashKey32 {
+    ba_scene_graph.h_to_key(h)
+}
+
+pub fn key_hash(k: ba_scene_graph.HashKey32) -> [u8; 32] {
+    ba_scene_graph.key_to_h(k)
+}
+
+pub fn OrdId16.from_id(id: [u8; 16]) -> OrdId16 {
+    OrdId16 {
+        w0: std.bytes.load_u64_le(id, 0u64),
+        w1: std.bytes.load_u64_le(id, 8u64),
+    }
+}
+
+pub fn OrdId16.to_id(k: OrdId16) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let sh: u64 = i * 8u64
+        out[i] = ((k.w0 >> sh) & 0xffu64).to_u8()
+        out[8u64 + i] = ((k.w1 >> sh) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn str_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !std.text.starts_with(s, prefix) {
+        return .None
+    }
+    let rest: str = s[prefix.len()..].clone()
+    .Some(rest)
+}
+
+pub fn str_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) {
+        let end = s.len() - suffix.len()
+        .Some(s[0u64..end].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn str_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn str_ascii_upper(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+pub fn str_eq_ignore_case(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+pub fn str_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn str_from_utf8_lossy(bs: [u8]) -> str {
+    std.text.from_utf8_lossy(bs)
+}
+
+pub fn str_from_utf8(bs: [u8]) -> Result<str, Error> {
+    try {
+        .Ok(std.text.from_utf8_slice(bs)?)
+    } catch {
+        e => .Err(from_malformed(e))
+    }
+}
+
+pub fn str_rfind(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.rfind(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn str_find(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn str_split_once(s: str, sep: str) -> Option<(str, str)> {
+    if sep.len() == 0u64 {
+        let a: str = ""
+        return .Some((a, s.clone()))
+    }
+    let idx: u64 = match str_find(s, sep) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let left: str = s[0u64..idx].clone()
+    let right: str = s[idx + sep.len()..].clone()
+    .Some((left, right))
+}
+
+pub fn str_rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    if sep.len() == 0u64 {
+        let b: str = ""
+        return .Some((s.clone(), b))
+    }
+    let idx: u64 = match str_rfind(s, sep) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let left: str = s[0u64..idx].clone()
+    let right: str = s[idx + sep.len()..].clone()
+    .Some((left, right))
+}
+
+pub fn str_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn str_is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+pub fn parse_u64(s: str) -> Result<u64, Error> {
+    try {
+        .Ok(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(err("invalid u64: ${s}"))
+        std.Overflow { .. } => .Err(err("u64 overflow: ${s}"))
+    }
+}
+
+pub fn parse_i64(s: str) -> Result<i64, Error> {
+    try {
+        .Ok(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(err("invalid i64: ${s}"))
+        std.Overflow { .. } => .Err(err("i64 overflow: ${s}"))
+    }
+}
+
+pub fn parse_i32(s: str) -> Result<i32, Error> {
+    try {
+        .Ok(std.num.parse_i32(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(err("invalid i32: ${s}"))
+        std.Overflow { .. } => .Err(err("i32 overflow: ${s}"))
+    }
+}
+
+pub fn parse_u32(s: str) -> Result<u32, Error> {
+    try {
+        .Ok(std.num.parse_u32(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(err("invalid u32: ${s}"))
+        std.Overflow { .. } => .Err(err("u32 overflow: ${s}"))
+    }
+}
+
+pub fn parse_f64(s: str) -> Result<f64, Error> {
+    try {
+        .Ok(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(err("invalid f64: ${s}"))
+    }
+}
+
+pub fn parse_f32(s: str) -> Result<f32, Error> {
+    try {
+        .Ok(std.num.parse_f32(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(err("invalid f32: ${s}"))
+    }
+}
+
+pub fn sort_strs(mut v: Vec<str>) {
+    v.sort()
+}
+
+pub fn sort_u32(mut v: Vec<u32>) {
+    v.sort()
+}
+
+pub fn sort_u64(mut v: Vec<u64>) {
+    v.sort()
+}
+
+pub fn dedup_u32(mut v: Vec<u32>) {
+    v.sort()
+    v.dedup()
+}
+
+pub fn dedup_u64(mut v: Vec<u64>) {
+    v.sort()
+    v.dedup()
+}
+
+pub fn dedup_strs(mut v: Vec<str>) {
+    v.sort()
+    v.dedup()
+}

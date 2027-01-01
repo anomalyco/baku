@@ -1,0 +1,750 @@
+namespace ba_edit.compositor
+
+// Portable graphics.shaders compute kernels for the ba_edit compositor.
+// The word layout mirrors compositor.Params (44 u32 words = 176 bytes) and
+// compositor/compose.wgsl: scene-linear Rec.709, premultiplied RGBA.
+
+pub const COMPOSITOR_PARAM_WORDS: u32 = 44u32
+pub const COMPOSITOR_PARAM_BYTES: u32 = 176u32
+pub const COMPOSITOR_WORKGROUP_X: u32 = 16u32
+pub const COMPOSITOR_WORKGROUP_Y: u32 = 8u32
+pub const COMPOSITOR_KERNEL_HORIZONTAL: str = "compose.horizontal"
+pub const COMPOSITOR_KERNEL_VERTICAL: str = "compose.vertical"
+pub const COMPOSITOR_KERNEL_DOWN: str = "compose.down"
+pub const COMPOSITOR_KERNEL_UP: str = "compose.up"
+pub const COMPOSITOR_KERNEL_FINISH: str = "compose.finish"
+
+priv struct ck_GradeParams {
+    dst_w: graphics.shaders.Scalar
+    dst_h: graphics.shaders.Scalar
+    balance: graphics.shaders.Vec3
+    saturation: graphics.shaders.Scalar
+    slope: graphics.shaders.Vec3
+    vignette: graphics.shaders.Scalar
+    offset: graphics.shaders.Vec3
+    power: graphics.shaders.Vec3
+    active: graphics.shaders.Scalar
+    lift: graphics.shaders.Vec3
+    gain: graphics.shaders.Vec3
+    gamma: graphics.shaders.Vec3
+}
+
+priv fn ck_join(
+    src_i: graphics.shaders.Uint,
+    x_raw: graphics.shaders.Uint,
+    blend_x: graphics.shaders.Scalar,
+    blend_y: graphics.shaders.Scalar,
+    blend_cut: graphics.shaders.Scalar,
+    blend_w: graphics.shaders.Scalar,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let u1 = graphics.shaders.u(1u32)
+    let u2 = graphics.shaders.u(2u32)
+    let u3 = graphics.shaders.u(3u32)
+    let f0 = graphics.shaders.f(0.0f32)
+    let f1 = graphics.shaders.f(1.0f32)
+    let base = src_i.mul(graphics.shaders.u(4u32))
+    let a = graphics.shaders.vec(
+        graphics.shaders.load_at(0u32, base),
+        graphics.shaders.load_at(0u32, base.add(u1)),
+        graphics.shaders.load_at(0u32, base.add(u2)),
+    )
+    let b = graphics.shaders.vec(
+        graphics.shaders.load_at(1u32, base),
+        graphics.shaders.load_at(1u32, base.add(u1)),
+        graphics.shaders.load_at(1u32, base.add(u2)),
+    )
+    let bw = graphics.shaders.load_at(1u32, base.add(u3))
+    let xf = x_raw.to_f32()
+    let simple = blend_y.eq(f0).and(blend_w.eq(f0)).and(xf.ge(blend_cut))
+    let over = a.times(f1.sub(bw)).add(b)
+    let mixv = a.times(blend_x).add(b.times(blend_y))
+    let c_over = blend_w.gt(f0)
+    let c_wipe = xf.lt(blend_cut)
+    let fallback = c_wipe.select_vec3(b, mixv)
+    let non_simple = c_over.select_vec3(over, fallback)
+    let simple_v = a.times(blend_x)
+    simple.select_vec3(simple_v, non_simple)
+}
+
+priv fn ck_positive_pow(
+    v: graphics.shaders.Vec3,
+    e: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let f1 = graphics.shaders.f(1.0f32)
+    let all_one = e.x.eq(f1).and(e.y.eq(f1)).and(e.z.eq(f1))
+    let p = graphics.shaders.vec(v.x.pow(e.x), v.y.pow(e.y), v.z.pow(e.z))
+    all_one.select_vec3(v, p)
+}
+
+priv fn ck_grade(
+    color: graphics.shaders.Vec3,
+    xy: graphics.shaders.UVec2,
+    gp: ck_GradeParams,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let f0 = graphics.shaders.f(0.0f32)
+    let f1 = graphics.shaders.f(1.0f32)
+    let f2 = graphics.shaders.f(2.0f32)
+    let fhalf = graphics.shaders.f(0.5f32)
+    let hi = graphics.shaders.f(65504.0f32)
+    let zero3 = graphics.shaders.splat(f0)
+    let hi3 = graphics.shaders.splat(hi)
+    let v0 = color.mul(gp.balance).max(zero3)
+    let lx = graphics.shaders.local_f32(v0.x)
+    let ly = graphics.shaders.local_f32(v0.y)
+    let lz = graphics.shaders.local_f32(v0.z)
+    graphics.shaders.begin_if(gp.active.eq(f0).not())
+    let a = graphics.shaders.vec(lx.get(), ly.get(), lz.get())
+    let c1 = a.mul(gp.slope).add(gp.offset).clamp(zero3, hi3)
+    let p1 = ck_positive_pow(c1, gp.power)
+    let gl = gp.gain.sub(gp.lift)
+    let c2 = p1.mul(gl).add(gp.lift).clamp(zero3, hi3)
+    let inv_g = graphics.shaders.vec(
+        gp.gamma.x.inverse(),
+        gp.gamma.y.inverse(),
+        gp.gamma.z.inverse(),
+    )
+    let p2 = ck_positive_pow(c2, inv_g)
+    let c = p2.clamp(zero3, hi3)
+    let l = c.dot(graphics.shaders.vec(
+        graphics.shaders.f(0.2126f32),
+        graphics.shaders.f(0.7152f32),
+        graphics.shaders.f(0.0722f32),
+    ))
+    let sat = graphics.shaders.splat(l).times(f1.sub(gp.saturation)).add(c.times(gp.saturation))
+    let du = xy.x.to_f32().add(fhalf).div(gp.dst_w).sub(fhalf)
+    let dv = xy.y.to_f32().add(fhalf).div(gp.dst_h).sub(fhalf)
+    let d2 = du.mul(du).add(dv.mul(dv))
+    let factor = f1.sub(f2.mul(d2).mul(gp.vignette))
+    let fin = sat.times(factor)
+    lx.set(fin.x)
+    ly.set(fin.y)
+    lz.set(fin.z)
+    graphics.shaders.end_if()
+    graphics.shaders.vec(lx.get(), ly.get(), lz.get()).clamp(zero3, hi3)
+}
+
+priv fn ck_bright(
+    qx: graphics.shaders.Uint,
+    qy: graphics.shaders.Uint,
+    size_x: graphics.shaders.Uint,
+    size_y: graphics.shaders.Uint,
+    threshold: graphics.shaders.Scalar,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let u1 = graphics.shaders.u(1u32)
+    let u2 = graphics.shaders.u(2u32)
+    let f0 = graphics.shaders.f(0.0f32)
+    let cx = qx.min(size_x.sub(u1))
+    let cy = qy.min(size_y.sub(u1))
+    let base = cy.mul(size_x).add(cx).mul(graphics.shaders.u(4u32))
+    let v = graphics.shaders.vec(
+        graphics.shaders.load_at(0u32, base),
+        graphics.shaders.load_at(0u32, base.add(u1)),
+        graphics.shaders.load_at(0u32, base.add(u2)),
+    )
+    let m = v.x.max(v.y).max(v.z.max(graphics.shaders.f(1.0e-8f32)))
+    let scale = m.sub(threshold).max(f0).div(m)
+    let b = v.times(scale)
+    threshold.eq(f0).select_vec3(v, b)
+}
+
+priv fn ck_footprint(
+    i: graphics.shaders.Uint,
+    n: graphics.shaders.Uint,
+) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    let u1 = graphics.shaders.u(1u32)
+    let u2 = graphics.shaders.u(2u32)
+    let i0 = graphics.shaders.i(0)
+    let i1 = graphics.shaders.i(1)
+    let i2 = graphics.shaders.i(2)
+    let in1 = graphics.shaders.i(-1)
+    let odd = i.rem(u2).eq(u1)
+    let step = odd.select_int(i1, in1)
+    let j = i.div(u2).to_int()
+    let hi = n.to_int().sub(i1)
+    let c0 = j.add(in1.mul(step)).max(i0).min(hi).to_uint()
+    let c1 = j.add(i0.mul(step)).max(i0).min(hi).to_uint()
+    let c2 = j.add(i1.mul(step)).max(i0).min(hi).to_uint()
+    let c3 = j.add(i2.mul(step)).max(i0).min(hi).to_uint()
+    graphics.shaders.uvec4(c0, c1, c2, c3)
+}
+
+priv fn ck_aux_rgb(pixel: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let u1 = graphics.shaders.u(1u32)
+    let u2 = graphics.shaders.u(2u32)
+    let base = pixel.mul(graphics.shaders.u(4u32))
+    graphics.shaders.vec(
+        graphics.shaders.load_at(1u32, base),
+        graphics.shaders.load_at(1u32, base.add(u1)),
+        graphics.shaders.load_at(1u32, base.add(u2)),
+    )
+}
+
+priv fn ck_upsample(
+    xy: graphics.shaders.UVec2,
+    size_x: graphics.shaders.Uint,
+    size_y: graphics.shaders.Uint,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let f2 = graphics.shaders.f(2.0f32)
+    let f3 = graphics.shaders.f(3.0f32)
+    let f9 = graphics.shaders.f(9.0f32)
+    let f17 = graphics.shaders.f(17.0f32)
+    let f24 = graphics.shaders.f(24.0f32)
+    let f34 = graphics.shaders.f(34.0f32)
+    let f38 = graphics.shaders.f(38.0f32)
+    let inv192 = graphics.shaders.f(0.0052083335f32)
+    let x = ck_footprint(xy.x, size_x)
+    let yf = ck_footprint(xy.y, size_y)
+    let y0 = yf.x.mul(size_x)
+    let y1 = yf.y.mul(size_x)
+    let y2 = yf.z.mul(size_x)
+    let y3 = yf.w.mul(size_x)
+    let c00 = ck_aux_rgb(y0.add(x.x))
+    let c01 = ck_aux_rgb(y0.add(x.y))
+    let c02 = ck_aux_rgb(y0.add(x.z))
+    let c10 = ck_aux_rgb(y1.add(x.x))
+    let c11 = ck_aux_rgb(y1.add(x.y))
+    let c12 = ck_aux_rgb(y1.add(x.z))
+    let c13 = ck_aux_rgb(y1.add(x.w))
+    let c20 = ck_aux_rgb(y2.add(x.x))
+    let c21 = ck_aux_rgb(y2.add(x.y))
+    let c22 = ck_aux_rgb(y2.add(x.z))
+    let c23 = ck_aux_rgb(y2.add(x.w))
+    let c31 = ck_aux_rgb(y3.add(x.y))
+    let c32 = ck_aux_rgb(y3.add(x.z))
+    let r0 = c00.times(f2).add(c01.times(f17)).add(c02.times(f9))
+    let r1 = c10.times(f17).add(c11.times(f38)).add(c12.times(f34)).add(c13.times(f3))
+    let r2 = c20.times(f9).add(c21.times(f34)).add(c22.times(f24)).add(c23)
+    let r3 = c31.times(f3).add(c32)
+    r0.add(r1).add(r2).add(r3).times(inv192)
+}
+
+priv fn ck_noise(seed: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let s16 = graphics.shaders.u(16u32)
+    let s15 = graphics.shaders.u(15u32)
+    let x0 = seed.bit_xor(seed.shr(s16))
+    let x1 = x0.mul(graphics.shaders.u(0x7feb352du32))
+    let x2 = x1.bit_xor(x1.shr(s15)).mul(graphics.shaders.u(0x846ca68bu32))
+    let x3 = x2.bit_xor(x2.shr(s16))
+    let lo = x3.bit_and(graphics.shaders.u(65535u32))
+    lo.to_f32().div(graphics.shaders.f(65536.0f32))
+}
+
+priv fn ck_guard_f32(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let f0 = graphics.shaders.f(0.0f32)
+    let hi = graphics.shaders.f(65504.0f32)
+    let inrange = x.ge(f0).and(x.le(hi))
+    let high = x.gt(hi)
+    inrange.select(x, high.select(hi, f0))
+}
+
+priv fn ck_guard_alpha(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let f0 = graphics.shaders.f(0.0f32)
+    let hi = graphics.shaders.f(1.0f32)
+    let inrange = x.ge(f0).and(x.le(hi))
+    let high = x.gt(hi)
+    inrange.select(x, high.select(hi, f0))
+}
+
+priv fn ck_sample_layer(
+    which: graphics.shaders.Uint,
+    cx: graphics.shaders.Scalar,
+    cy: graphics.shaders.Scalar,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let u0 = graphics.shaders.u(0u32)
+    let u1 = graphics.shaders.u(1u32)
+    let u2 = graphics.shaders.u(2u32)
+    let u3 = graphics.shaders.u(3u32)
+    let u4 = graphics.shaders.u(4u32)
+    let i0 = graphics.shaders.i(0)
+    let f0 = graphics.shaders.f(0.0f32)
+    let f1 = graphics.shaders.f(1.0f32)
+    let fn1 = graphics.shaders.f(-1.0f32)
+    let fhalf = graphics.shaders.f(0.5f32)
+    let elem0 = u1.add(which.mul(u2))
+    let w0 = elem0.mul(u4)
+    let d0x = graphics.shaders.load_raw_u32(0u32, w0)
+    let d0y = graphics.shaders.load_raw_u32(0u32, w0.add(u1))
+    let d0z = graphics.shaders.load_raw_u32(0u32, w0.add(u2))
+    let elem1 = elem0.add(u1)
+    let w1 = elem1.mul(u4)
+    let d1x = graphics.shaders.load_raw_u32(0u32, w1)
+    let d1y = graphics.shaders.load_raw_u32(0u32, w1.add(u1))
+    let d1z = graphics.shaders.load_raw_u32(0u32, w1.add(u2))
+    let scale = d0z.as_f32()
+    let lx = cx.sub(d0x.to_int().to_f32()).div(scale).sub(fhalf)
+    let ly = cy.sub(d0y.to_int().to_f32()).div(scale).sub(fhalf)
+    let lw = d1x.to_int()
+    let lh = d1y.to_int()
+    let inside = lx.gt(fn1).and(lx.lt(lw.to_f32())).and(ly.gt(fn1)).and(ly.lt(lh.to_f32()))
+    let ax = graphics.shaders.local_f32(f0)
+    let ay = graphics.shaders.local_f32(f0)
+    let az = graphics.shaders.local_f32(f0)
+    let aa = graphics.shaders.local_f32(f0)
+    graphics.shaders.begin_if(inside)
+    let ix = lx.floor().to_int()
+    let iy = ly.floor().to_int()
+    let fx = lx.sub(ix.to_f32())
+    let fy = ly.sub(iy.to_f32())
+    let off = d1z
+    let dy = graphics.shaders.begin_for(u0, u2, 2u32)
+    let y = iy.add(dy.to_int())
+    graphics.shaders.begin_if(y.ge(i0).and(y.lt(lh)))
+    let wy = dy.eq(u0).select(f1.sub(fy), fy)
+    let dx = graphics.shaders.begin_for(u0, u2, 2u32)
+    let x = ix.add(dx.to_int())
+    graphics.shaders.begin_if(x.ge(i0).and(x.lt(lw)))
+    let wx = dx.eq(u0).select(f1.sub(fx), fx)
+    let idx = off.add(y.to_uint().mul(d1x)).add(x.to_uint())
+    let raw_off = idx.mul(u4)
+    let raw_w = graphics.shaders.load_raw_u32(0u32, raw_off.add(u3))
+    let alpha = raw_w.as_f32()
+    graphics.shaders.begin_if(alpha.le(f0).not())
+    let rx = graphics.shaders.load_raw_u32(0u32, raw_off).as_f32()
+    let ry = graphics.shaders.load_raw_u32(0u32, raw_off.add(u1)).as_f32()
+    let rz = graphics.shaders.load_raw_u32(0u32, raw_off.add(u2)).as_f32()
+    let wt = wx.mul(wy)
+    ax.set(ax.get().add(ck_guard_f32(rx).mul(wt)))
+    ay.set(ay.get().add(ck_guard_f32(ry).mul(wt)))
+    az.set(az.get().add(ck_guard_f32(rz).mul(wt)))
+    aa.set(aa.get().add(ck_guard_alpha(alpha).mul(wt)))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    graphics.shaders.vec4(
+        ck_guard_f32(ax.get()),
+        ck_guard_f32(ay.get()),
+        ck_guard_f32(az.get()),
+        ck_guard_alpha(aa.get()),
+    )
+}
+
+priv fn ck_lut_rgb(index: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let u1 = graphics.shaders.u(1u32)
+    let u2 = graphics.shaders.u(2u32)
+    let base = index.mul(graphics.shaders.u(4u32))
+    graphics.shaders.vec(
+        graphics.shaders.load_at(2u32, base),
+        graphics.shaders.load_at(2u32, base.add(u1)),
+        graphics.shaders.load_at(2u32, base.add(u2)),
+    )
+}
+
+priv fn ck_srgb_lane(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let e = graphics.shaders.f(0.41666666f32)
+    let c1055 = graphics.shaders.f(1.055f32)
+    let c0055 = graphics.shaders.f(0.055f32)
+    let c1292 = graphics.shaders.f(12.92f32)
+    let thresh = graphics.shaders.f(0.0031308f32)
+    let lo = x.mul(c1292)
+    let hi = c1055.mul(x.pow(e)).sub(c0055)
+    x.le(thresh).select(lo, hi)
+}
+
+priv fn ck_display(
+    v: graphics.shaders.Vec3,
+    look_on: graphics.shaders.Scalar,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let f0 = graphics.shaders.f(0.0f32)
+    let f1 = graphics.shaders.f(1.0f32)
+    let f12 = graphics.shaders.f(12.0f32)
+    let f63 = graphics.shaders.f(63.0f32)
+    let f64 = graphics.shaders.f(64.0f32)
+    let f65 = graphics.shaders.f(65.0f32)
+    let f4225 = graphics.shaders.f(4225.0f32)
+    let inv4096 = graphics.shaders.f(0.000244140625f32)
+    let shaper = graphics.shaders.f(2.6666667f32)
+    let rx = graphics.shaders.local_f32(f0)
+    let ry = graphics.shaders.local_f32(f0)
+    let rz = graphics.shaders.local_f32(f0)
+    graphics.shaders.begin_if(look_on.eq(f0))
+    let xs = v.saturate()
+    rx.set(ck_srgb_lane(xs.x))
+    ry.set(ck_srgb_lane(xs.y))
+    rz.set(ck_srgb_lane(xs.z))
+    graphics.shaders.begin_else()
+    let px = v.x.max(f0).add(inv4096).log2().add(f12).mul(shaper).clamp(f0, f64)
+    let py = v.y.max(f0).add(inv4096).log2().add(f12).mul(shaper).clamp(f0, f64)
+    let pz = v.z.max(f0).add(inv4096).log2().add(f12).mul(shaper).clamp(f0, f64)
+    let bx = px.floor().min(f63)
+    let by = py.floor().min(f63)
+    let bz = pz.floor().min(f63)
+    let fx = px.sub(bx)
+    let fy = py.sub(by)
+    let fz = pz.sub(bz)
+    let base_i = bx.mul(f1).add(by.mul(f65)).add(bz.mul(f4225)).to_uint()
+    let aval = graphics.shaders.local_f32(fx)
+    let aj = graphics.shaders.local_f32(f1)
+    let bval = graphics.shaders.local_f32(fy)
+    let bj = graphics.shaders.local_f32(f65)
+    let cval = graphics.shaders.local_f32(fz)
+    let cj = graphics.shaders.local_f32(f4225)
+    graphics.shaders.begin_if(bval.get().gt(aval.get()))
+    let ta = aval.get()
+    let tja = aj.get()
+    aval.set(bval.get())
+    aj.set(bj.get())
+    bval.set(ta)
+    bj.set(tja)
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(cval.get().gt(bval.get()))
+    let tb = bval.get()
+    let tjb = bj.get()
+    bval.set(cval.get())
+    bj.set(cj.get())
+    cval.set(tb)
+    cj.set(tjb)
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(bval.get().gt(aval.get()))
+    let tc = aval.get()
+    let tjc = aj.get()
+    aval.set(bval.get())
+    aj.set(bj.get())
+    bval.set(tc)
+    bj.set(tjc)
+    graphics.shaders.end_if()
+    let w0 = f1.sub(aval.get())
+    let w1 = aval.get().sub(bval.get())
+    let w2 = bval.get().sub(cval.get())
+    let w3 = cval.get()
+    let idx0 = base_i
+    let idx1 = base_i.add(aj.get().to_uint())
+    let idx2 = base_i.add(aj.get().add(bj.get()).to_uint())
+    let idx3 = base_i.add(graphics.shaders.u(4291u32))
+    let t0 = ck_lut_rgb(idx0).times(w0)
+    let t1 = ck_lut_rgb(idx1).times(w1)
+    let t2 = ck_lut_rgb(idx2).times(w2)
+    let t3 = ck_lut_rgb(idx3).times(w3)
+    let res = t0.add(t1).add(t2).add(t3)
+    rx.set(res.x)
+    ry.set(res.y)
+    rz.set(res.z)
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+pub fn prog_horizontal() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let id = graphics.shaders.dispatch_id()
+        let src_w = graphics.shaders.u_input(0u32)
+        let src_h = graphics.shaders.u_input(1u32)
+        let dst_w = graphics.shaders.u_input(2u32)
+        let blend_x = graphics.shaders.u_input(4u32).as_f32()
+        let blend_y = graphics.shaders.u_input(5u32).as_f32()
+        let blend_cut = graphics.shaders.u_input(6u32).as_f32()
+        let blend_w = graphics.shaders.u_input(7u32).as_f32()
+        let u1 = graphics.shaders.u(1u32)
+        let u2 = graphics.shaders.u(2u32)
+        let u4 = graphics.shaders.u(4u32)
+        let f0 = graphics.shaders.f(0.0f32)
+        let f1 = graphics.shaders.f(1.0f32)
+        graphics.shaders.return_if(id.x.ge(dst_w).or(id.y.ge(src_h)))
+        let head = id.x.mul(u2)
+        let span_start = graphics.shaders.load_raw_u32(0u32, head)
+        let span_end = graphics.shaders.load_raw_u32(0u32, head.add(u1))
+        let vx = graphics.shaders.local_f32(f0)
+        let vy = graphics.shaders.local_f32(f0)
+        let vz = graphics.shaders.local_f32(f0)
+        let j = graphics.shaders.begin_for(span_start, span_end, 0xffffffffu32)
+        let tap_word = j.mul(u2)
+        let tap_x = graphics.shaders.load_raw_u32(0u32, tap_word)
+        let weight = graphics.shaders.load_raw_u32(0u32, tap_word.add(u1)).as_f32()
+        let src_i = id.y.mul(src_w).add(tap_x)
+        let px = ck_join(src_i, tap_x, blend_x, blend_y, blend_cut, blend_w)
+        vx.set(vx.get().add(px.x.mul(weight)))
+        vy.set(vy.get().add(px.y.mul(weight)))
+        vz.set(vz.get().add(px.z.mul(weight)))
+        graphics.shaders.end_for()
+        let dst = graphics.shaders.rw_buffer_f32(0u32)
+        let out_base = id.y.mul(dst_w).add(id.x).mul(u4)
+        dst.store(out_base, vx.get())
+        dst.store(out_base.add(u1), vy.get())
+        dst.store(out_base.add(u2), vz.get())
+        dst.store(out_base.add(graphics.shaders.u(3u32)), f1)
+        graphics.shaders.finish_compute(16u32, 8u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn prog_vertical() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let u1 = graphics.shaders.u(1u32)
+        let u2 = graphics.shaders.u(2u32)
+        let u4 = graphics.shaders.u(4u32)
+        let id = graphics.shaders.dispatch_id()
+        let dst_w_u = graphics.shaders.u_input(2u32)
+        let dst_h_u = graphics.shaders.u_input(3u32)
+        let gp = ck_GradeParams {
+            dst_w: dst_w_u.to_f32()
+            dst_h: dst_h_u.to_f32()
+            balance: graphics.shaders.vec(
+                graphics.shaders.u_input(8u32).as_f32(),
+                graphics.shaders.u_input(9u32).as_f32(),
+                graphics.shaders.u_input(10u32).as_f32(),
+            )
+            saturation: graphics.shaders.u_input(11u32).as_f32()
+            slope: graphics.shaders.vec(
+                graphics.shaders.u_input(12u32).as_f32(),
+                graphics.shaders.u_input(13u32).as_f32(),
+                graphics.shaders.u_input(14u32).as_f32(),
+            )
+            vignette: graphics.shaders.u_input(15u32).as_f32()
+            offset: graphics.shaders.vec(
+                graphics.shaders.u_input(16u32).as_f32(),
+                graphics.shaders.u_input(17u32).as_f32(),
+                graphics.shaders.u_input(18u32).as_f32(),
+            )
+            power: graphics.shaders.vec(
+                graphics.shaders.u_input(20u32).as_f32(),
+                graphics.shaders.u_input(21u32).as_f32(),
+                graphics.shaders.u_input(22u32).as_f32(),
+            )
+            active: graphics.shaders.u_input(23u32).as_f32()
+            lift: graphics.shaders.vec(
+                graphics.shaders.u_input(24u32).as_f32(),
+                graphics.shaders.u_input(25u32).as_f32(),
+                graphics.shaders.u_input(26u32).as_f32(),
+            )
+            gain: graphics.shaders.vec(
+                graphics.shaders.u_input(28u32).as_f32(),
+                graphics.shaders.u_input(29u32).as_f32(),
+                graphics.shaders.u_input(30u32).as_f32(),
+            )
+            gamma: graphics.shaders.vec(
+                graphics.shaders.u_input(32u32).as_f32(),
+                graphics.shaders.u_input(33u32).as_f32(),
+                graphics.shaders.u_input(34u32).as_f32(),
+            )
+        }
+        let f0 = graphics.shaders.f(0.0f32)
+        let f1 = graphics.shaders.f(1.0f32)
+        graphics.shaders.return_if(id.x.ge(dst_w_u).or(id.y.ge(dst_h_u)))
+        let head = id.y.mul(u2)
+        let span_start = graphics.shaders.load_raw_u32(0u32, head)
+        let span_end = graphics.shaders.load_raw_u32(0u32, head.add(u1))
+        let vx = graphics.shaders.local_f32(f0)
+        let vy = graphics.shaders.local_f32(f0)
+        let vz = graphics.shaders.local_f32(f0)
+        let j = graphics.shaders.begin_for(span_start, span_end, 0xffffffffu32)
+        let tap_word = j.mul(u2)
+        let tap_x = graphics.shaders.load_raw_u32(0u32, tap_word)
+        let weight = graphics.shaders.load_raw_u32(0u32, tap_word.add(u1)).as_f32()
+        let src_i = tap_x.mul(dst_w_u).add(id.x)
+        let base = src_i.mul(u4)
+        let sx = graphics.shaders.load_at(0u32, base)
+        let sy = graphics.shaders.load_at(0u32, base.add(u1))
+        let sz = graphics.shaders.load_at(0u32, base.add(u2))
+        vx.set(vx.get().add(sx.mul(weight)))
+        vy.set(vy.get().add(sy.mul(weight)))
+        vz.set(vz.get().add(sz.mul(weight)))
+        graphics.shaders.end_for()
+        let graded = ck_grade(graphics.shaders.vec(vx.get(), vy.get(), vz.get()), id.xy(), gp)
+        let dst = graphics.shaders.rw_buffer_f32(0u32)
+        let out_base = id.y.mul(dst_w_u).add(id.x).mul(u4)
+        dst.store(out_base, graded.x)
+        dst.store(out_base.add(u1), graded.y)
+        dst.store(out_base.add(u2), graded.z)
+        dst.store(out_base.add(graphics.shaders.u(3u32)), f1)
+        graphics.shaders.finish_compute(16u32, 8u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn prog_down() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let u1 = graphics.shaders.u(1u32)
+        let u2 = graphics.shaders.u(2u32)
+        let u4 = graphics.shaders.u(4u32)
+        let f1 = graphics.shaders.f(1.0f32)
+        let f025 = graphics.shaders.f(0.25f32)
+        let id = graphics.shaders.dispatch_id()
+        let size_x = graphics.shaders.u_input(0u32)
+        let size_y = graphics.shaders.u_input(1u32)
+        let size_z = graphics.shaders.u_input(2u32)
+        let size_w = graphics.shaders.u_input(3u32)
+        let threshold = graphics.shaders.u_input(27u32).as_f32()
+        graphics.shaders.return_if(id.x.ge(size_z).or(id.y.ge(size_w)))
+        let qx = id.x.mul(u2)
+        let qy = id.y.mul(u2)
+        let qx1 = qx.add(u1)
+        let qy1 = qy.add(u1)
+        let b0 = ck_bright(qx, qy, size_x, size_y, threshold)
+        let b1 = ck_bright(qx1, qy, size_x, size_y, threshold)
+        let b2 = ck_bright(qx, qy1, size_x, size_y, threshold)
+        let b3 = ck_bright(qx1, qy1, size_x, size_y, threshold)
+        let sum = b0.add(b1).add(b2).add(b3).times(f025)
+        let dst = graphics.shaders.rw_buffer_f32(0u32)
+        let out_base = id.y.mul(size_z).add(id.x).mul(u4)
+        dst.store(out_base, sum.x)
+        dst.store(out_base.add(u1), sum.y)
+        dst.store(out_base.add(u2), sum.z)
+        dst.store(out_base.add(graphics.shaders.u(3u32)), f1)
+        graphics.shaders.finish_compute(16u32, 8u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn prog_up() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let u1 = graphics.shaders.u(1u32)
+        let u2 = graphics.shaders.u(2u32)
+        let u4 = graphics.shaders.u(4u32)
+        let f1 = graphics.shaders.f(1.0f32)
+        let fhalf = graphics.shaders.f(0.5f32)
+        let id = graphics.shaders.dispatch_id()
+        let size_x = graphics.shaders.u_input(0u32)
+        let size_y = graphics.shaders.u_input(1u32)
+        let size_z = graphics.shaders.u_input(2u32)
+        let size_w = graphics.shaders.u_input(3u32)
+        graphics.shaders.return_if(id.x.ge(size_z).or(id.y.ge(size_w)))
+        let i = id.y.mul(size_z).add(id.x)
+        let base = i.mul(u4)
+        let sx = graphics.shaders.load_at(0u32, base)
+        let sy = graphics.shaders.load_at(0u32, base.add(u1))
+        let sz = graphics.shaders.load_at(0u32, base.add(u2))
+        let up = ck_upsample(id.xy(), size_x, size_y)
+        let sum = graphics.shaders.vec(
+            sx.add(up.x).mul(fhalf),
+            sy.add(up.y).mul(fhalf),
+            sz.add(up.z).mul(fhalf),
+        )
+        let dst = graphics.shaders.rw_buffer_f32(0u32)
+        dst.store(base, sum.x)
+        dst.store(base.add(u1), sum.y)
+        dst.store(base.add(u2), sum.z)
+        dst.store(base.add(graphics.shaders.u(3u32)), f1)
+        graphics.shaders.finish_compute(16u32, 8u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn prog_finish() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let id = graphics.shaders.dispatch_id()
+        let size_x = graphics.shaders.u_input(0u32)
+        let size_y = graphics.shaders.u_input(1u32)
+        let size_z = graphics.shaders.u_input(2u32)
+        let size_w = graphics.shaders.u_input(3u32)
+        let dither = graphics.shaders.u_input(19u32).as_f32()
+        let look_on = graphics.shaders.u_input(31u32).as_f32()
+        let glow_r = graphics.shaders.u_input(36u32).as_f32()
+        let glow_g = graphics.shaders.u_input(37u32).as_f32()
+        let glow_b = graphics.shaders.u_input(38u32).as_f32()
+        let glow_w = graphics.shaders.u_input(39u32).as_f32()
+        let canvas_x = graphics.shaders.u_input(40u32)
+        let canvas_y = graphics.shaders.u_input(41u32)
+        let u0 = graphics.shaders.u(0u32)
+        let u1 = graphics.shaders.u(1u32)
+        let u2 = graphics.shaders.u(2u32)
+        let u3 = graphics.shaders.u(3u32)
+        let u4 = graphics.shaders.u(4u32)
+        let f0 = graphics.shaders.f(0.0f32)
+        let f1 = graphics.shaders.f(1.0f32)
+        let fhalf = graphics.shaders.f(0.5f32)
+        let f255 = graphics.shaders.f(255.0f32)
+        graphics.shaders.return_if(id.x.ge(size_z).or(id.y.ge(size_w)))
+        let i = id.y.mul(size_z).add(id.x)
+        let src_base = i.mul(u4)
+        let vx = graphics.shaders.local_f32(graphics.shaders.load_at(0u32, src_base))
+        let vy = graphics.shaders.local_f32(graphics.shaders.load_at(0u32, src_base.add(u1)))
+        let vz = graphics.shaders.local_f32(graphics.shaders.load_at(0u32, src_base.add(u2)))
+        graphics.shaders.begin_if(glow_w.gt(f0))
+        let up = ck_upsample(id.xy(), size_x, size_y)
+        let tint_x = glow_r.mul(glow_w)
+        let tint_y = glow_g.mul(glow_w)
+        let tint_z = glow_b.mul(glow_w)
+        vx.set(vx.get().add(up.x.mul(tint_x)))
+        vy.set(vy.get().add(up.y.mul(tint_y)))
+        vz.set(vz.get().add(up.z.mul(tint_z)))
+        graphics.shaders.end_if()
+        let count = graphics.shaders.load_raw_u32(0u32, u0)
+        graphics.shaders.begin_if(count.gt(u0))
+        let cx = id.x.to_f32().add(fhalf).mul(canvas_x.to_f32()).div(size_z.to_f32())
+        let cy = id.y.to_f32().add(fhalf).mul(canvas_y.to_f32()).div(size_w.to_f32())
+        let which = graphics.shaders.begin_for(u0, count, 0xffffffffu32)
+        let desc_word = u1.add(which.mul(u2)).mul(u4)
+        let op = graphics.shaders.load_raw_u32(0u32, desc_word.add(u3)).as_f32()
+        let s = ck_sample_layer(which, cx, cy)
+        let a = s.w.mul(op)
+        let keep = f1.sub(a)
+        vx.set(s.x.mul(op).add(vx.get().mul(keep)))
+        vy.set(s.y.mul(op).add(vy.get().mul(keep)))
+        vz.set(s.z.mul(op).add(vz.get().mul(keep)))
+        graphics.shaders.end_for()
+        graphics.shaders.end_if()
+        let noise_mask = graphics.shaders.u(0xa511e9b3u32)
+        let n = ck_noise(i).sub(ck_noise(i.bit_xor(noise_mask))).mul(dither)
+        let disp = ck_display(graphics.shaders.vec(vx.get(), vy.get(), vz.get()), look_on)
+        let off = fhalf.add(n)
+        let cr = disp.x.mul(f255).add(off).clamp(f0, f255).to_uint()
+        let cg = disp.y.mul(f255).add(off).clamp(f0, f255).to_uint()
+        let cb = disp.z.mul(f255).add(off).clamp(f0, f255).to_uint()
+        let packed = cr.bit_or(cg.shl(graphics.shaders.u(8u32))).bit_or(cb.shl(graphics.shaders.u(16u32))).bit_or(graphics.shaders.u(0xff000000u32))
+        let out = graphics.shaders.rw_buffer_u32(0u32)
+        out.store(i, packed)
+        graphics.shaders.finish_compute(16u32, 8u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn kernel_manifest(prog: graphics.shaders.ComputeProgram) -> graphics.shaders.BindingManifest fails { ba_edit.Error } {
+    let m = prog.manifest()
+    try {
+        m.add_uniform(
+            "pr_params",
+            0u32,
+            0u32,
+            0u32,
+            COMPOSITOR_PARAM_BYTES,
+            graphics.shaders.StageMask.compute(),
+        )?
+    } catch {
+        _ => fail ba_edit.err("invalid compositor kernel manifest")
+    }
+    move m
+}
+
+pub fn wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, param_words: u32) -> str fails { ba_edit.Error } {
+    let args: Vec<str> = []
+    let k: u32 = 0u32
+    while k < param_words {
+        args.push("pr_params.p${k}")
+        k += 1u32
+    }
+    let cs = try {
+        prog.slang("cs_main", args)?
+    } catch {
+        _ => fail ba_edit.err("compositor shader is missing a uniform input")
+    }
+    if param_words == 0u32 {
+        return cs.source.clone()
+    }
+    let out = ""
+    out.push("struct PrParams {\n")
+    let j: u32 = 0u32
+    while j < param_words {
+        out.push("    uint p${j};\n")
+        j += 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(cs.source)
+    out
+}
+
+pub fn shader_sources() -> Vec<(str, str, str)> fails { ba_edit.Error } {
+    let h = wrap_slang_ubo(prog_horizontal(), COMPOSITOR_PARAM_WORDS)?
+    let v = wrap_slang_ubo(prog_vertical(), COMPOSITOR_PARAM_WORDS)?
+    let d = wrap_slang_ubo(prog_down(), COMPOSITOR_PARAM_WORDS)?
+    let u = wrap_slang_ubo(prog_up(), COMPOSITOR_PARAM_WORDS)?
+    let f = wrap_slang_ubo(prog_finish(), COMPOSITOR_PARAM_WORDS)?
+    let out: Vec<(str, str, str)> = []
+    out.push(("horizontal", h.clone(), ba_edit.blake3_hex(std.bytes.of_str(h).view_of())))
+    out.push(("vertical", v.clone(), ba_edit.blake3_hex(std.bytes.of_str(v).view_of())))
+    out.push(("down", d.clone(), ba_edit.blake3_hex(std.bytes.of_str(d).view_of())))
+    out.push(("up", u.clone(), ba_edit.blake3_hex(std.bytes.of_str(u).view_of())))
+    out.push(("finish", f.clone(), ba_edit.blake3_hex(std.bytes.of_str(f).view_of())))
+    move out
+}

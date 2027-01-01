@@ -1,0 +1,178 @@
+namespace ba_core.bmesh
+
+priv fn bmd_comp(v: math.Vec3, axis: u32) -> f32 {
+    if axis == 0u32 {
+        return v.x
+    }
+    if axis == 1u32 {
+        return v.y
+    }
+    return v.z
+}
+
+@overflow(wrap)
+pub fn noise(p: math.Vec3, seed: u32) -> f32 {
+    let cell: math.Vec3 = math.Vec3.floor(p)
+    let t0: math.Vec3 = p.sub(cell)
+    let t: math.Vec3 = t0.mul(t0).mul(math.Vec3.splat(3.0f32).sub(t0.scale(2.0f32)))
+    let total: f32 = 0.0f32
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let h: u32 = seed
+        let weight: f32 = 1.0f32
+        let axis: u32 = 0u32
+        while axis < 3u32 {
+            let high: u32 = (i >> axis) & 1u32
+            let tc: f32 = bmd_comp(t, axis)
+            if high == 1u32 {
+                weight = weight * tc
+            } else {
+                weight = weight * (1.0f32 - tc)
+            }
+            let cc: f32 = bmd_comp(cell, axis)
+            let cell_u: u32 = cc.to_i32().to_u32()
+            h = ba_core.wrap_mul_u32(h ^ ba_core.wrap_add_u32(cell_u, high), 0x9e3779b1u32)
+            h = h ^ (h >> 16u32)
+            axis = axis + 1u32
+        }
+        h = ba_core.wrap_mul_u32(h ^ 0x85ebca6bu32, 0xc2b2ae35u32)
+        let signed: i32 = h.to_i32()
+        let hv: f32 = signed.to_f32() / 2147483648.0f32
+        total = total + weight * hv
+        i = i + 1u32
+    }
+    return total
+}
+
+pub fn Mesh.relax(mut mesh: Mesh, ids: std.BTreeSet<u64>, factor: f32, iterations: u64) {
+    let n: u64 = mesh.positions.len()
+    let neighbors: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        neighbors.push(Vec.new<u64>())
+        k = k + 1u64
+    }
+    for e in mesh.edges {
+        let a: u64 = e[0u64]
+        let b: u64 = e[1u64]
+        neighbors[a].push(b)
+        neighbors[b].push(a)
+    }
+    let id_list: Vec<u64> = ids.to_vec_cloned()
+    let it: u64 = 0u64
+    while it < iterations {
+        let old: Vec<math.Vec3> = mesh.positions.clone()
+        for i in id_list {
+            let adj = neighbors[i]
+            if adj.len() > 0u64 {
+                let sum: math.Vec3 = math.Vec3.ZERO
+                for j in adj {
+                    let p: math.Vec3 = old[j]
+                    sum = sum.add(p)
+                }
+                let mean: math.Vec3 = math.Vec3.div(sum, math.Vec3.splat(adj.len().to_f32()))
+                let oi: math.Vec3 = old[i]
+                mesh.positions[i] = math.Vec3.lerp(oi, mean, factor)
+            }
+        }
+        it = it + 1u64
+    }
+}
+
+pub fn Mesh.deform(mut mesh: Mesh, name: str, op: std.json.Value, ids: std.BTreeSet<u64>) -> Result<(), ba_core.Error> {
+    let center: math.Vec3 = vector(op, "center", math.Vec3.ZERO)?
+    match name {
+        "smooth" => {
+            let factor: f32 = number(op, "factor", 0.5f32)
+            let iterations: u64 = positive_count(op, "iterations", 1u64)?
+            mesh.relax(ids, factor, iterations)
+        }
+        "transform" | "scale_verts" => {
+            let scale0: math.Vec3 = vector(op, "scale", math.Vec3.ONE)?
+            let mask: str = match ba_core.j_get_str(op, "axis_mask") {
+                .Some(v) => v,
+                .None => "xyz",
+            }
+            let scale: math.Vec3 = scale0
+            if !mask.contains("x") {
+                scale = math.Vec3.new(1.0f32, scale.y, scale.z)
+            }
+            if !mask.contains("y") {
+                scale = math.Vec3.new(scale.x, 1.0f32, scale.z)
+            }
+            if !mask.contains("z") {
+                scale = math.Vec3.new(scale.x, scale.y, 1.0f32)
+            }
+            let r0: math.Vec3 = vector(op, "rotate_degrees", math.Vec3.ZERO)?
+            let r: math.Vec3 = math.Vec3.div(math.Vec3.scale(r0, ba_core.PI_F32), math.Vec3.splat(180.0f32))
+            let rotation: math.Quat = math.Quat.from_euler(math.EulerRot.Zyx, r.z, r.y, r.x)
+            let translate: math.Vec3 = vector(op, "translate", math.Vec3.ZERO)?
+            let id_list: Vec<u64> = ids.to_vec_cloned()
+            for i in id_list {
+                let local: math.Vec3 = mesh.positions[i].sub(center).mul(scale)
+                let rotated: math.Vec3 = math.Quat.mul_vec3(rotation, local)
+                mesh.positions[i] = center.add(translate).add(rotated)
+            }
+            mesh.attrs.transform_linear(ids, rotation, scale)
+        }
+        "gaussian_deform" => {
+            let radius: f32 = number(op, "radius", 0.5f32)
+            if !(std.f32.is_finite(radius) && radius > 0.0f32) {
+                return .Err(ba_core.err("invalid radius"))
+            }
+            let normals: Vec<math.Vec3> = mesh.normals()
+            let offset: math.Vec3 = vector(op, "offset", math.Vec3.ZERO)?
+            let offset_present: bool = match ba_core.j_get(op, "offset") {
+                .Some(_) => true,
+                .None => false,
+            }
+            let along: bool = flag(op, "along_normal", !offset_present)
+            let delta_amt: f32 = number(op, "delta", 0.0f32)
+            let id_list: Vec<u64> = ids.to_vec_cloned()
+            for i in id_list {
+                let diff: math.Vec3 = mesh.positions[i].sub(center)
+                let q: math.Vec3 = math.Vec3.div(diff, math.Vec3.splat(radius))
+                let weight: f32 = std.f32.exp(0.0f32 - math.Vec3.length_sq(q))
+                let delta: math.Vec3 = if along {
+                    normals[i].scale(delta_amt)
+                } else {
+                    offset
+                }
+                mesh.positions[i] = mesh.positions[i].add(delta.scale(weight))
+            }
+        }
+        "noise_displace" => {
+            let normals: Vec<math.Vec3> = mesh.normals()
+            let seed_v: u32 = seed(op)?
+            let freq: f32 = number(op, "scale", 1.0f32)
+            let dir: math.Vec3 = math.Vec3.normalize_or_zero(vector(op, "direction", math.Vec3.Z)?)
+            let octaves: u64 = count(op, "octaves", 4u64, 12u64)?
+            let along: bool = flag(op, "along_normal", true)
+            let strength: f32 = number(op, "strength", 0.1f32)
+            let id_list: Vec<u64> = ids.to_vec_cloned()
+            for i in id_list {
+                let p: math.Vec3 = mesh.positions[i].scale(freq)
+                let amp: f32 = 1.0f32
+                let sum: f32 = 0.0f32
+                let norm: f32 = 0.0f32
+                let o: u64 = 0u64
+                while o < octaves {
+                    norm = norm + amp
+                    sum = sum + noise(p, seed_v) * amp
+                    p = p.scale(2.0f32)
+                    amp = amp * 0.5f32
+                    o = o + 1u64
+                }
+                let axis: math.Vec3 = if along {
+                    normals[i]
+                } else {
+                    dir
+                }
+                let disp: f32 = sum / norm * strength
+                mesh.positions[i] = mesh.positions[i].add(axis.scale(disp))
+            }
+        }
+        _ => return .Err(ba_core.err("unknown deform op ${name}")),
+    }
+    return .Ok(())
+}

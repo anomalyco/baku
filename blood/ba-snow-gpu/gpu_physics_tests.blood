@@ -1,0 +1,1600 @@
+namespace ba_snow_gpu
+
+// GPU physics validation tests, ported from crates/ba-snow-gpu/tests/physics.rs
+// with identical assertions and tolerances.
+
+priv linear struct gpt_Press {
+    priv solver: SnowSolver,
+    priv half: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv fn gpt_block(
+    min: [f32; 3],
+    max: [f32; 3],
+    spacing: f32,
+    v: [f32; 3],
+) -> Vec<SnowParticle> {
+    let n: [u32; 3] = [
+        std.f32.round((max[0] - min[0]) / spacing).to_u32(),
+        std.f32.round((max[1] - min[1]) / spacing).to_u32(),
+        std.f32.round((max[2] - min[2]) / spacing).to_u32(),
+    ]
+    let out: Vec<SnowParticle> = Vec.new<SnowParticle>()
+    let z = 0u32
+    while z < n[2] {
+        let y = 0u32
+        while y < n[1] {
+            let x = 0u32
+            while x < n[0] {
+                let i: [u32; 3] = [x, y, z]
+                let p: SnowParticle = SnowParticle.default()
+                p.position = [
+                    min[0] + (i[0].to_f32() + 0.5f32) * spacing,
+                    min[1] + (i[1].to_f32() + 0.5f32) * spacing,
+                    min[2] + (i[2].to_f32() + 0.5f32) * spacing,
+                ]
+                p.fill = 1.0f32
+                p.velocity = v
+                p.overburden = (n[2] - z).to_f32() * spacing
+                out.push(move p)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    out
+}
+
+priv fn gpt_ball(
+    center: [f32; 3],
+    radius: f32,
+    spacing: f32,
+    v: [f32; 3],
+    material: u32,
+) -> Vec<SnowParticle> {
+    let n: i32 = std.f32.ceil(2.0f32 * radius / spacing).to_i32()
+    let out: Vec<SnowParticle> = Vec.new<SnowParticle>()
+    let half_n: f32 = 0.5f32 * n.to_f32()
+    let zi = 0i32
+    while zi < n {
+        let yi = 0i32
+        while yi < n {
+            let xi = 0i32
+            while xi < n {
+                let pos: [f32; 3] = [
+                    center[0] + (xi.to_f32() + 0.5f32 - half_n) * spacing,
+                    center[1] + (yi.to_f32() + 0.5f32 - half_n) * spacing,
+                    center[2] + (zi.to_f32() + 0.5f32 - half_n) * spacing,
+                ]
+                if v3_dist(pos, center) < radius {
+                    let p: SnowParticle = SnowParticle.default()
+                    p.position = pos
+                    p.fill = 1.0f32
+                    p.velocity = v
+                    p.material = material
+                    out.push(move p)
+                }
+                xi += 1i32
+            }
+            yi += 1i32
+        }
+        zi += 1i32
+    }
+    out
+}
+
+priv fn gpt_ground() -> SnowCollider {
+    let shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        offset: 0.0f32,
+    }
+    SnowCollider.new("ground", move shape)
+}
+
+priv fn gpt_key(frame: i32, translation: [f32; 3], rotation: [f32; 4]) -> ColliderKeyframe {
+    ColliderKeyframe {
+        frame: frame,
+        translation: translation,
+        rotation: rotation,
+    }
+}
+
+priv fn gpt_mean_pos_axis(p: [SnowParticle], axis: u64) -> f32 {
+    let sum: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < p.len() {
+        sum += p[i].position[axis].to_f64()
+        i += 1u64
+    }
+    sum.to_f32() / p.len().to_f32()
+}
+
+priv fn gpt_mean_pos_dot(p: [SnowParticle], axis: [f32; 3]) -> f32 {
+    let sum: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < p.len() {
+        let pos: [f32; 3] = p[i].position
+        let d: f32 = pos[0] * axis[0] + pos[1] * axis[1] + pos[2] * axis[2]
+        sum += d.to_f64()
+        i += 1u64
+    }
+    sum.to_f32() / p.len().to_f32()
+}
+
+priv fn gpt_particle_cmp(a: SnowParticle, b: SnowParticle) -> std.Ordering {
+    let ka: [u32; 12] = [
+        std.f32.to_bits(a.position[0]),
+        std.f32.to_bits(a.position[1]),
+        std.f32.to_bits(a.position[2]),
+        std.f32.to_bits(a.fill),
+        std.f32.to_bits(a.velocity[0]),
+        std.f32.to_bits(a.velocity[1]),
+        std.f32.to_bits(a.velocity[2]),
+        a.material,
+        std.f32.to_bits(a.compaction),
+        std.f32.to_bits(a.damage),
+        std.f32.to_bits(a.overburden),
+        a.reserved,
+    ]
+    let kb: [u32; 12] = [
+        std.f32.to_bits(b.position[0]),
+        std.f32.to_bits(b.position[1]),
+        std.f32.to_bits(b.position[2]),
+        std.f32.to_bits(b.fill),
+        std.f32.to_bits(b.velocity[0]),
+        std.f32.to_bits(b.velocity[1]),
+        std.f32.to_bits(b.velocity[2]),
+        b.material,
+        std.f32.to_bits(b.compaction),
+        std.f32.to_bits(b.damage),
+        std.f32.to_bits(b.overburden),
+        b.reserved,
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let c: std.Ordering = u32_cmp(ka[i], kb[i])
+        if c != std.Ordering.Equal {
+            return c
+        }
+        i += 1u64
+    }
+    std.Ordering.Equal
+}
+
+priv fn gpt_canonical(move p: Vec<SnowParticle>) -> Vec<SnowParticle> {
+    let out: Vec<SnowParticle> = p
+    out.sort_by { a, b => gpt_particle_cmp(a, b) }
+    out
+}
+
+priv fn gpt_sorted_equal(a: [SnowParticle], b: [SnowParticle]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if gpt_particle_cmp(a[i], b[i]) != std.Ordering.Equal {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gpt_total_mass(s: SnowSolver, p: [SnowParticle]) -> f64 {
+    let m: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < p.len() {
+        m += s.particle_mass(p[i]).to_f64()
+        i += 1u64
+    }
+    m
+}
+
+priv fn gpt_momentum(s: SnowSolver, p: [SnowParticle]) -> ([f64; 3], [f64; 3]) {
+    let m: f64 = 0.0f64
+    let c: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let i: u64 = 0u64
+    while i < p.len() {
+        let w: f64 = s.particle_mass(p[i]).to_f64()
+        m += w
+        let pos: [f32; 3] = p[i].position
+        c[0] += w * pos[0].to_f64()
+        c[1] += w * pos[1].to_f64()
+        c[2] += w * pos[2].to_f64()
+        i += 1u64
+    }
+    c[0] = c[0] / m
+    c[1] = c[1] / m
+    c[2] = c[2] / m
+    let pcm: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let l: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let j: u64 = 0u64
+    while j < p.len() {
+        let w: f64 = s.particle_mass(p[j]).to_f64()
+        let pos: [f32; 3] = p[j].position
+        let vel: [f32; 3] = p[j].velocity
+        let r0: f64 = pos[0].to_f64() - c[0]
+        let r1: f64 = pos[1].to_f64() - c[1]
+        let r2: f64 = pos[2].to_f64() - c[2]
+        let v0: f64 = vel[0].to_f64()
+        let v1: f64 = vel[1].to_f64()
+        let v2: f64 = vel[2].to_f64()
+        pcm[0] += w * v0
+        pcm[1] += w * v1
+        pcm[2] += w * v2
+        l[0] += w * (r1 * v2 - r2 * v1)
+        l[1] += w * (r2 * v0 - r0 * v2)
+        l[2] += w * (r0 * v1 - r1 * v0)
+        j += 1u64
+    }
+    ([pcm[0], pcm[1], pcm[2]], [l[0], l[1], l[2]])
+}
+
+priv fn gpt_norm(v: [f64; 3]) -> f64 {
+    std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+priv fn gpt_relative_err(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let den: f64 = std.f64.max(gpt_norm(b), 1.0e-3f64)
+    gpt_norm([a[0] - b[0], a[1] - b[1], a[2] - b[2]]) / den
+}
+
+priv fn gpt_press(
+    move material: SnowMaterial,
+    depth: f32,
+    frames_down: i32,
+    hold: i32,
+    half: f32,
+) -> gpt_Press needs { graphics.gpu.Gpu } fails { SnowError } {
+    let top: f32 = 0.2f32
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(4u64)
+    keys.push(gpt_key(0i32, [0.0f32, 0.0f32, top + 0.04f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    keys.push(gpt_key(frames_down, [0.0f32, 0.0f32, top - depth], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    keys.push(gpt_key(frames_down + hold, [0.0f32, 0.0f32, top - depth], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    keys.push(gpt_key(frames_down + hold + 4i32, [0.0f32, 0.0f32, top + 0.06f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    let foot_shape: ColliderShape = ColliderShape.Box {
+        center: [0.0f32, 0.0f32, 0.05f32],
+        half_extents: [half, half, 0.05f32],
+    }
+    let foot0 = SnowCollider.new("foot", move foot_shape)
+    let foot = foot0.keys(move keys)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gpt_ground())
+    cols.push(move foot)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.colliders = move cols
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(move material)
+    cfg.materials = move mats
+    cfg.measure_contact = true
+    let solver = SnowSolver.new(move cfg)?
+    errdefer solver.destroy()
+    let points: Vec<SnowParticle> = gpt_block(
+        [-0.2f32, -0.2f32, 0.0f32],
+        [0.2f32, 0.2f32, top],
+        0.0125f32,
+        [0.0f32, 0.0f32, 0.0f32],
+    )
+    solver.add(points.view_of(), true)?
+    gpt_Press {
+        solver: move solver,
+        half: half,
+    }
+}
+
+priv fn gpt_press_steps(s: SnowSolver) -> i32 {
+    s.config.colliders[1].solid.keyframes[2].frame
+}
+
+priv fn gpt_footprint_top(
+    s: SnowSolver,
+    half: f32,
+) -> f32 needs { graphics.gpu.Gpu } fails { SnowError } {
+    let out: Vec<SnowParticle> = s.read_particles()?
+    let top: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < out.len() {
+        let pos: [f32; 3] = out[i].position
+        if std.f32.abs(pos[0]) < half * 0.5f32 && std.f32.abs(pos[1]) < half * 0.5f32 {
+            top = std.f32.max(top, pos[2])
+        }
+        i += 1u64
+    }
+    top
+}
+
+priv fn gpt_mean_compaction_inside(p: [SnowParticle], half: f32) -> f32 {
+    let sum: f64 = 0.0f64
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < p.len() {
+        let pos: [f32; 3] = p[i].position
+        if std.f32.abs(pos[0]) < half * 0.5f32 && std.f32.abs(pos[1]) < half * 0.5f32 {
+            sum += p[i].compaction.to_f64()
+            count += 1u64
+        }
+        i += 1u64
+    }
+    sum.to_f32() / count.to_f32()
+}
+
+priv fn gpt_footprint_compaction(
+    s: SnowSolver,
+    half: f32,
+) -> f32 needs { graphics.gpu.Gpu } fails { SnowError } {
+    let out: Vec<SnowParticle> = s.read_particles()?
+    gpt_mean_compaction_inside(out.view_of(), half)
+}
+
+priv fn gpt_run_to(
+    mut s: SnowSolver,
+    frames: i32,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let i: i32 = 0i32
+    while i < frames {
+        let _st: SnowStats = s.step_frame()?
+        i += 1i32
+    }
+}
+
+priv fn gpt_slab(
+    n: [f32; 3],
+    t: [f32; 3],
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+    w0: f32,
+    w1: f32,
+    spacing: f32,
+) -> Vec<SnowParticle> {
+    let side: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let out: Vec<SnowParticle> = Vec.new<SnowParticle>()
+    let nz: i32 = std.f32.floor((w1 - w0) / spacing).to_i32()
+    let nv: i32 = std.f32.floor((v1 - v0) / spacing).to_i32()
+    let nu: i32 = std.f32.floor((u1 - u0) / spacing).to_i32()
+    let iz = 0i32
+    while iz <= nz {
+        let iv = 0i32
+        while iv <= nv {
+            let iu = 0i32
+            while iu <= nu {
+                let pu: f32 = u0 + (iu.to_f32() + 0.5f32) * spacing
+                let pv: f32 = v0 + (iv.to_f32() + 0.5f32) * spacing
+                let pw: f32 = w0 + (iz.to_f32() + 0.5f32) * spacing
+                let p: SnowParticle = SnowParticle.default()
+                p.position = [
+                    (t[0] * pu + side[0] * pv) + n[0] * pw,
+                    (t[1] * pu + side[1] * pv) + n[1] * pw,
+                    (t[2] * pu + side[2] * pv) + n[2] * pw,
+                ]
+                p.fill = 1.0f32
+                p.velocity = [0.0f32, 0.0f32, 0.0f32]
+                out.push(move p)
+                iu += 1i32
+            }
+            iv += 1i32
+        }
+        iz += 1i32
+    }
+    out
+}
+
+priv fn gpt_accel_keys_fn(a: f32, ramp: u32, frames: u32, fps: f32) -> Vec<ColliderKeyframe> {
+    let z: f32 = 0.0f32
+    let v: f32 = 0.0f32
+    let keys: Vec<ColliderKeyframe> = Vec.new<ColliderKeyframe>()
+    let fine: u32 = 32u32
+    let frame = 0u32
+    while frame <= frames {
+        keys.push(gpt_key(frame.to_i32(), [0.0f32, 0.0f32, z], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let k = 0u32
+        while k < fine {
+            let raw_t: f32 = (frame.to_f32() + k.to_f32() / fine.to_f32()) / ramp.to_f32()
+            let t: f32 = std.f32.min(raw_t, 1.0f32)
+            let dt: f32 = 1.0f32 / (fps * fine.to_f32())
+            v += a * t * t * (3.0f32 - 2.0f32 * t) * dt
+            z += v * dt
+            k += 1u32
+        }
+        frame += 1u32
+    }
+    keys
+}
+
+priv fn gpt_shake(
+    a: f32,
+) -> (f32, f32, u32) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let h: f32 = 0.1f32
+    let s: f32 = 1200.0f32
+    let fps: f32 = 120.0f32
+    let frames: u32 = 44u32
+    let keys: Vec<ColliderKeyframe> = gpt_accel_keys_fn(a, 26u32, frames, fps)
+    let plate_z: f32 = keys[frames.to_u64()].translation[2]
+    let shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, -1.0f32],
+        offset: 0.0f32,
+    }
+    let plate0 = SnowCollider.new("plate", move shape)
+    let plate1 = plate0.keys(move keys)
+    let plate = plate1.grip(1.0f32, s)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.fps = fps
+    cfg.min = [-0.5f32, -0.5f32, -1.0f32]
+    cfg.max = [0.5f32, 0.5f32, 4.0f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(move plate)
+    cfg.colliders = move cols
+    let mat: SnowMaterial = SnowMaterial.packed()
+    mat.tensile = 2.0e4f32
+    mat.cohesion = 2.0e4f32
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(move mat)
+    cfg.materials = move mats
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let points: Vec<SnowParticle> = gpt_slab(
+        [0.0f32, 0.0f32, -1.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        -0.12f32,
+        0.12f32,
+        -0.12f32,
+        0.12f32,
+        0.0f32,
+        h,
+        0.0125f32,
+    )
+    solver.add(points.view_of(), false)?
+    let f = 0u32
+    while f < frames {
+        let _st: SnowStats = solver.step_frame()?
+        f += 1u32
+    }
+    let out: Vec<SnowParticle> = solver.read_particles()?
+    let mean_z: f32 = gpt_mean_pos_axis(out.view_of(), 2u64)
+    let gap: f32 = (plate_z - h * 0.5f32) - mean_z
+    let escaped: u32 = solver.stats.escaped
+    (gap, plate_z, escaped)
+}
+
+priv fn gpt_tilt(
+    adhesion: f32,
+) -> (f32, f32) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let theta: f32 = f32_to_radians(40.0f32)
+    let sin_t: f32 = std.f32.sin(theta)
+    let cos_t: f32 = std.f32.cos(theta)
+    let n: [f32; 3] = [sin_t, 0.0f32, cos_t]
+    let t: [f32; 3] = [cos_t, 0.0f32, -sin_t]
+    let shape: ColliderShape = ColliderShape.Plane {
+        normal: n,
+        offset: 0.0f32,
+    }
+    let plane0 = SnowCollider.new("slope", move shape)
+    let plane = plane0.grip(0.05f32, adhesion)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.min = [-1.0f32, -0.5f32, -1.6f32]
+    cfg.max = [1.6f32, 0.5f32, 1.0f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(move plane)
+    cfg.colliders = move cols
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    cfg.materials = move mats
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let points: Vec<SnowParticle> = gpt_slab(
+        n,
+        t,
+        -0.12f32,
+        0.12f32,
+        -0.12f32,
+        0.12f32,
+        0.0f32,
+        0.1f32,
+        0.0125f32,
+    )
+    let start: f32 = gpt_mean_pos_dot(points.view_of(), t)
+    solver.add(points.view_of(), false)?
+    let f = 0u32
+    while f < 14u32 {
+        let _st: SnowStats = solver.step_frame()?
+        f += 1u32
+    }
+    let out: Vec<SnowParticle> = solver.read_particles()?
+    let end: f32 = gpt_mean_pos_dot(out.view_of(), t)
+    (end - start, solver.stats.escaped.to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// 1. free_block_conserves_momentum_and_spin
+// ---------------------------------------------------------------------------
+
+priv fn gpt_free_block_conserves_momentum_and_spin() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let spacing: f32 = 0.0125f32
+    let points: Vec<SnowParticle> = gpt_block(
+        [-0.08f32, -0.08f32, -0.08f32],
+        [0.08f32, 0.08f32, 0.08f32],
+        spacing,
+        [0.0f32, 0.0f32, 0.0f32],
+    )
+    let v0: [f32; 3] = [0.35f32, 0.0f32, 0.1f32]
+    let omega: [f32; 3] = [0.0f32, 1.5f32, 2.0f32]
+    let c: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < points.len() {
+        let rel: [f32; 3] = v3_sub(points[i].position, c)
+        let w: [f32; 3] = v3_cross(omega, rel)
+        points[i].velocity = v3_add(v0, w)
+        points[i].overburden = 0.0f32
+        i += 1u64
+    }
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.min = [-0.8f32, -0.8f32, -0.8f32]
+    cfg.max = [0.8f32, 0.8f32, 0.8f32]
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    cfg.materials = move mats
+    let s = SnowSolver.new(move cfg)?
+    defer s.destroy()
+    s.add(points.view_of(), false)?
+    let m0: f64 = gpt_total_mass(s, points.view_of())
+    let _first: SnowStats = s.step_frame()?
+    let after0: Vec<SnowParticle> = s.read_particles()?
+    let (p0, l0) = gpt_momentum(s, after0.view_of())
+    let k = 0u32
+    while k < 10u32 {
+        let _st: SnowStats = s.step_frame()?
+        k += 1u32
+    }
+    let out: Vec<SnowParticle> = s.read_particles()?
+    let m1: f64 = gpt_total_mass(s, out.view_of())
+    let (p1, l1) = gpt_momentum(s, out.view_of())
+    let pe: f64 = gpt_relative_err(p1, p0)
+    let le: f64 = gpt_relative_err(l1, l0)
+    assert std.f64.to_bits(m0) == std.f64.to_bits(m1)
+    assert pe < 0.01f64
+    assert le < 0.01f64
+}
+
+@tag("gpu")
+test "free_block_conserves_momentum_and_spin" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_free_block_conserves_momentum_and_spin()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [free_block_conserves_momentum_and_spin]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("free_block_conserves_momentum_and_spin", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_free_block_conserves_momentum_and_spin()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [free_block_conserves_momentum_and_spin]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("free_block_conserves_momentum_and_spin", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 2. two_runs_are_bit_identical
+// ---------------------------------------------------------------------------
+
+priv fn gpt_two_runs_bit_run() -> Vec<SnowParticle> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(gpt_ground())
+    cfg.colliders = move cols
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    cfg.materials = move mats
+    let s = SnowSolver.new(move cfg)?
+    defer s.destroy()
+    let points: Vec<SnowParticle> = gpt_block(
+        [-0.12f32, -0.12f32, 0.35f32],
+        [0.12f32, 0.12f32, 0.59f32],
+        0.0125f32,
+        [0.0f32, 0.0f32, 0.0f32],
+    )
+    s.add(points.view_of(), false)?
+    let f = 0u32
+    while f < 8u32 {
+        let _st: SnowStats = s.step_frame()?
+        f += 1u32
+    }
+    let out: Vec<SnowParticle> = s.read_particles()?
+    gpt_canonical(move out)
+}
+
+priv fn gpt_two_runs_are_bit_identical() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let a: Vec<SnowParticle> = gpt_two_runs_bit_run()?
+    let b: Vec<SnowParticle> = gpt_two_runs_bit_run()?
+    assert a.len() == b.len()
+    assert gpt_sorted_equal(a.view_of(), b.view_of())
+}
+
+@tag("gpu")
+test "two_runs_are_bit_identical" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_two_runs_are_bit_identical()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [two_runs_are_bit_identical]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("two_runs_are_bit_identical", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_two_runs_are_bit_identical()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [two_runs_are_bit_identical]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("two_runs_are_bit_identical", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 3. compaction_is_monotone_and_hardening_raises_impulse
+// ---------------------------------------------------------------------------
+
+priv fn gpt_press_compaction_at(depth: f32) -> f32 needs { graphics.gpu.Gpu } fails { SnowError } {
+    let mat: SnowMaterial = SnowMaterial.packed()
+    let p = gpt_press(move mat, depth, 6i32, 2i32, 0.05f32)?
+    let gpt_Press { solver, half } = move p
+    defer solver.destroy()
+    let n: i32 = gpt_press_steps(solver)
+    gpt_run_to(mut solver, n)?
+    let c: f32 = gpt_footprint_compaction(solver, half)?
+    c
+}
+
+priv fn gpt_press_impulse_run(
+    move material: SnowMaterial,
+    depth: f32,
+    half: f32,
+) -> (f32, f32) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let p = gpt_press(move material, depth, 6i32, 2i32, half)?
+    let gpt_Press { solver, half: h } = move p
+    defer solver.destroy()
+    let n: i32 = gpt_press_steps(solver) + 2i32
+    let total: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    let i: i32 = 0i32
+    while i < n {
+        let _st: SnowStats = solver.step_frame()?
+        let z: f32 = std.f32.abs(solver.contact[1].impulse[2])
+        total += z
+        peak = std.f32.max(peak, z)
+        i += 1i32
+    }
+    let _c: f32 = gpt_footprint_compaction(solver, h)?
+    (total, peak)
+}
+
+priv fn gpt_compaction_is_monotone_and_hardening_raises_impulse() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let comps: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    let depths: [f32; 3] = [0.04f32, 0.09f32, 0.14f32]
+    let di = 0u64
+    while di < 3u64 {
+        let c: f32 = gpt_press_compaction_at(depths[di])?
+        comps.push(c)
+        di += 1u64
+    }
+    assert comps[0] < comps[1] && comps[1] < comps[2]
+    let soft_mat: SnowMaterial = SnowMaterial.packed()
+    let soft = gpt_press_impulse_run(move soft_mat, 0.1f32, 0.05f32)?
+    let hardened: SnowMaterial = SnowMaterial.packed()
+    hardened.crush_hardening = 8.0f32
+    hardened.strength_hardening = 8.0f32
+    let hard = gpt_press_impulse_run(move hardened, 0.1f32, 0.05f32)?
+    assert soft.0 > 0.0f32 && hard.0 > soft.0
+}
+
+@tag("gpu")
+test "compaction_is_monotone_and_hardening_raises_impulse" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_compaction_is_monotone_and_hardening_raises_impulse()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [compaction_is_monotone_and_hardening_raises_impulse]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("compaction_is_monotone_and_hardening_raises_impulse", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_compaction_is_monotone_and_hardening_raises_impulse()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [compaction_is_monotone_and_hardening_raises_impulse]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("compaction_is_monotone_and_hardening_raises_impulse", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 4. fast_and_shallow_prints_with_bounded_rim
+// ---------------------------------------------------------------------------
+
+priv fn gpt_fast_and_shallow_prints_with_bounded_rim() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let half: f32 = 0.06f32
+    let fast_mat: SnowMaterial = SnowMaterial.packed()
+    let fast_p = gpt_press(move fast_mat, 0.12f32, 3i32, 2i32, half)?
+    let gpt_Press { solver: fast_solver, half: fast_half } = move fast_p
+    defer fast_solver.destroy()
+    let nf: i32 = gpt_press_steps(fast_solver)
+    gpt_run_to(mut fast_solver, nf)?
+    let fast_top: f32 = gpt_footprint_top(fast_solver, fast_half)?
+    let fast_depth: f32 = 0.2f32 - fast_top
+    let out: Vec<SnowParticle> = fast_solver.read_particles()?
+    let spacing: f32 = 0.0125f32
+    let vol: f32 = (spacing * spacing) * spacing
+    let rim: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < out.len() {
+        let pos: [f32; 3] = out[i].position
+        if pos[2] > 0.2f32 {
+            rim += out[i].fill * vol
+        }
+        i += 1u64
+    }
+    let dhalf: f32 = 2.0f32 * half
+    let displaced: f32 = (dhalf * dhalf) * 0.12f32
+    assert std.f32.abs(fast_depth - 0.12f32) < 0.03f32
+    assert rim > 0.0f32
+    assert rim < displaced
+    let shallow_mat: SnowMaterial = SnowMaterial.packed()
+    let shallow_p = gpt_press(move shallow_mat, 0.04f32, 6i32, 2i32, half)?
+    let gpt_Press { solver: shallow_solver, half: shallow_half } = move shallow_p
+    defer shallow_solver.destroy()
+    let ns: i32 = gpt_press_steps(shallow_solver)
+    gpt_run_to(mut shallow_solver, ns)?
+    let shallow_top: f32 = gpt_footprint_top(shallow_solver, shallow_half)?
+    let shallow_depth: f32 = 0.2f32 - shallow_top
+    assert std.f32.abs(shallow_depth - 0.04f32) < 0.03f32
+    assert fast_depth > shallow_depth
+}
+
+@tag("gpu")
+test "fast_and_shallow_prints_with_bounded_rim" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_fast_and_shallow_prints_with_bounded_rim()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [fast_and_shallow_prints_with_bounded_rim]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("fast_and_shallow_prints_with_bounded_rim", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_fast_and_shallow_prints_with_bounded_rim()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [fast_and_shallow_prints_with_bounded_rim]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("fast_and_shallow_prints_with_bounded_rim", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 5. shake_off_threshold_tracks_adhesion
+// ---------------------------------------------------------------------------
+
+priv fn gpt_shake_off_threshold_tracks_adhesion() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let rho: f32 = 260.0f32
+    let h: f32 = 0.1f32
+    let s: f32 = 1200.0f32
+    let ac: f32 = s / (rho * h) - 9.81f32
+    let low = gpt_shake(0.6f32 * ac)?
+    let high = gpt_shake(1.8f32 * ac)?
+    let gap_low: f32 = low.0
+    let gap_high: f32 = high.0
+    assert std.f32.abs(gap_low) < 0.03f32
+    assert gap_high > 0.1f32
+}
+
+@tag("gpu")
+test "shake_off_threshold_tracks_adhesion" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_shake_off_threshold_tracks_adhesion()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [shake_off_threshold_tracks_adhesion]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("shake_off_threshold_tracks_adhesion", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_shake_off_threshold_tracks_adhesion()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [shake_off_threshold_tracks_adhesion]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("shake_off_threshold_tracks_adhesion", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 6. slope_slides_low_friction_and_holds_with_adhesion
+// ---------------------------------------------------------------------------
+
+priv fn gpt_slope_slides_low_friction_and_holds_with_adhesion() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let r0 = gpt_tilt(0.0f32)?
+    let r1 = gpt_tilt(400.0f32)?
+    let slide: f32 = r0.0
+    let stuck: f32 = r1.0
+    assert slide > 0.15f32
+    assert std.f32.abs(stuck) < 0.03f32
+}
+
+@tag("gpu")
+test "slope_slides_low_friction_and_holds_with_adhesion" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_slope_slides_low_friction_and_holds_with_adhesion()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [slope_slides_low_friction_and_holds_with_adhesion]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("slope_slides_low_friction_and_holds_with_adhesion", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_slope_slides_low_friction_and_holds_with_adhesion()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [slope_slides_low_friction_and_holds_with_adhesion]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("slope_slides_low_friction_and_holds_with_adhesion", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 7. broken_powder_column_reposes_between_18_and_42_degrees
+// ---------------------------------------------------------------------------
+
+priv fn gpt_broken_powder_column_reposes_between_18_and_42_degrees() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.min = [-1.4f32, -1.4f32, -0.2f32]
+    cfg.max = [1.4f32, 1.4f32, 1.2f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(gpt_ground())
+    cfg.colliders = move cols
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.powder())
+    cfg.materials = move mats
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let points: Vec<SnowParticle> = gpt_block(
+        [-0.12f32, -0.12f32, 0.0f32],
+        [0.12f32, 0.12f32, 0.48f32],
+        0.0125f32,
+        [0.0f32, 0.0f32, 0.0f32],
+    )
+    let pi = 0u64
+    while pi < points.len() {
+        points[pi].damage = 1.0f32
+        points[pi].overburden = 0.0f32
+        pi += 1u64
+    }
+    solver.add(points.view_of(), false)?
+    let f = 0u32
+    while f < 60u32 {
+        let _st: SnowStats = solver.step_frame()?
+        f += 1u32
+    }
+    let out: Vec<SnowParticle> = solver.read_particles()?
+    let bins: Vec<(f32, f32)> = Vec.new<(f32, f32)>()
+    let dr: f32 = 0.025f32
+    let bi = 0u64
+    while bi < 64u64 {
+        let r0: f32 = bi.to_f32() * dr
+        let r1: f32 = r0 + dr
+        let h: f32 = 0.0f32
+        let count: u64 = 0u64
+        let qi = 0u64
+        while qi < out.len() {
+            let pos: [f32; 3] = out[qi].position
+            let r: f32 = std.f32.sqrt(pos[0] * pos[0] + pos[1] * pos[1])
+            if r >= r0 && r < r1 {
+                h = std.f32.max(h, pos[2])
+                count += 1u64
+            }
+            qi += 1u64
+        }
+        if count > 4u64 && h > 0.015f32 {
+            bins.push((r0 + 0.5f32 * dr, h))
+        }
+        bi += 1u64
+    }
+    let hmax: f32 = 0.0f32
+    let hi = 0u64
+    while hi < bins.len() {
+        hmax = std.f32.max(hmax, bins[hi].1)
+        hi += 1u64
+    }
+    let n: f64 = 0.0f64
+    let sx: f64 = 0.0f64
+    let sy: f64 = 0.0f64
+    let sxx: f64 = 0.0f64
+    let sxy: f64 = 0.0f64
+    let fi = 0u64
+    while fi < bins.len() {
+        let bx: f32 = bins[fi].0
+        let by: f32 = bins[fi].1
+        if by > 0.03f32 && by < 0.7f32 * hmax {
+            let x: f64 = bx.to_f64()
+            let y: f64 = by.to_f64()
+            n += 1.0f64
+            sx += x
+            sy += y
+            sxx += x * x
+            sxy += x * y
+        }
+        fi += 1u64
+    }
+    let slope: f64 = std.f64.abs((n * sxy - sx * sy) / (n * sxx - sx * sx))
+    let angle: f64 = std.f64.atan(slope) * (180.0f64 / std.f64.PI)
+    assert angle >= 18.0f64 && angle <= 42.0f64
+}
+
+@tag("gpu")
+test "broken_powder_column_reposes_between_18_and_42_degrees" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_broken_powder_column_reposes_between_18_and_42_degrees()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [broken_powder_column_reposes_between_18_and_42_degrees]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("broken_powder_column_reposes_between_18_and_42_degrees", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_broken_powder_column_reposes_between_18_and_42_degrees()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [broken_powder_column_reposes_between_18_and_42_degrees]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("broken_powder_column_reposes_between_18_and_42_degrees", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 8. shovel_lifts_swept_snow_and_keeps_out_of_plate
+// ---------------------------------------------------------------------------
+
+priv fn gpt_shovel_lifts_swept_snow_and_keeps_out_of_plate() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let theta: f32 = f32_to_radians(-65.0f32)
+    let rot: [f32; 4] = quat_from_axis_angle([0.0f32, 1.0f32, 0.0f32], theta)
+    let center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let half: [f32; 3] = [0.005f32, 0.06f32, 0.35f32]
+    let shape: ColliderShape = ColliderShape.Box {
+        center: center,
+        half_extents: half,
+    }
+    let plate0 = SnowCollider.new("shovel", move shape)
+    let plate1 = plate0.pivot(center)
+    let plate2 = plate1.grip(0.3f32, 0.0f32)
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(3u64)
+    keys.push(gpt_key(0i32, [-0.50f32, 0.0f32, 0.155f32], rot))
+    keys.push(gpt_key(8i32, [0.00f32, 0.0f32, 0.155f32], rot))
+    keys.push(gpt_key(10i32, [0.00f32, 0.0f32, 0.155f32], rot))
+    let plate = plate2.keys(move keys)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.min = [-0.7f32, -0.5f32, -0.1f32]
+    cfg.max = [0.9f32, 0.5f32, 0.9f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gpt_ground())
+    cols.push(move plate)
+    cfg.colliders = move cols
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    cfg.materials = move mats
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let points: Vec<SnowParticle> = gpt_block(
+        [-0.14f32, -0.16f32, 0.0f32],
+        [0.42f32, 0.16f32, 0.2f32],
+        0.0125f32,
+        [0.0f32, 0.0f32, 0.0f32],
+    )
+    let n0: u64 = points.len()
+    solver.add(points.view_of(), true)?
+    let f = 0u32
+    while f < 10u32 {
+        let _st: SnowStats = solver.step_frame()?
+        f += 1u32
+    }
+    let out: Vec<SnowParticle> = solver.read_particles()?
+    assert out.len() == n0
+    let vol: f32 = (0.0125f32 * 0.0125f32) * 0.0125f32
+    let lifted: f32 = 0.0f32
+    let moved: u64 = 0u64
+    let i: u64 = 0u64
+    while i < out.len() {
+        let pos: [f32; 3] = out[i].position
+        if pos[2] > 0.2f32 {
+            lifted += out[i].fill * vol
+        }
+        if pos[0] > 0.42f32 {
+            moved += 1u64
+        }
+        i += 1u64
+    }
+    let sin_neg: f32 = std.f32.sin(-theta)
+    let cos_theta: f32 = std.f32.cos(theta)
+    let lead0: f32 = -0.50f32 + half[2] * sin_neg + half[0] * cos_theta
+    let lead1: f32 = 0.00f32 + half[2] * sin_neg + half[0] * cos_theta
+    let path: f32 = std.f32.min(lead1, 0.42f32) - std.f32.max(lead0, -0.14f32)
+    let swept: f32 = 2.0f32 * half[1] * 0.2f32 * path
+    let frame: u32 = solver.frame
+    let pose = solver.config.colliders[1].solid.pose(frame.to_f64(), 1.0f32 / solver.config.fps)
+    let min_phi: f32 = std.f32.MAX
+    let j: u64 = 0u64
+    while j < out.len() {
+        let ev = pose.evaluate(solver.config.colliders[1].solid.shape, out[j].position)
+        min_phi = std.f32.min(min_phi, ev.1)
+        j += 1u64
+    }
+    assert solver.stats.escaped == 0u32
+    assert moved > 0u64
+    assert lifted > 0.0f32
+    assert lifted >= 0.25f32 * swept
+    assert min_phi >= -0.5f32 * 0.025f32
+}
+
+@tag("gpu")
+test "shovel_lifts_swept_snow_and_keeps_out_of_plate" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_shovel_lifts_swept_snow_and_keeps_out_of_plate()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [shovel_lifts_swept_snow_and_keeps_out_of_plate]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("shovel_lifts_swept_snow_and_keeps_out_of_plate", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_shovel_lifts_swept_snow_and_keeps_out_of_plate()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [shovel_lifts_swept_snow_and_keeps_out_of_plate]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("shovel_lifts_swept_snow_and_keeps_out_of_plate", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 9. fast_snowball_does_not_pass_through_resting_cover
+// ---------------------------------------------------------------------------
+
+priv fn gpt_fast_snowball_does_not_pass_through_resting_cover() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.min = [-0.5f32, -0.5f32, -0.2f32]
+    cfg.max = [0.5f32, 0.5f32, 1.2f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(gpt_ground())
+    cfg.colliders = move cols
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(2u64)
+    mats.push(SnowMaterial.packed())
+    mats.push(SnowMaterial.packed())
+    cfg.materials = move mats
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let cover: Vec<SnowParticle> = gpt_block(
+        [-0.18f32, -0.18f32, 0.0f32],
+        [0.18f32, 0.18f32, 0.2f32],
+        0.0125f32,
+        [0.0f32, 0.0f32, 0.0f32],
+    )
+    solver.add(cover.view_of(), true)?
+    let snowball: Vec<SnowParticle> = gpt_ball(
+        [0.0f32, 0.0f32, 0.45f32],
+        0.06f32,
+        0.0125f32,
+        [0.0f32, 0.0f32, -6.0f32],
+        1u32,
+    )
+    let nb: u64 = snowball.len()
+    solver.add(snowball.view_of(), false)?
+    let f = 0u32
+    while f < 10u32 {
+        let _st: SnowStats = solver.step_frame()?
+        f += 1u32
+    }
+    let out: Vec<SnowParticle> = solver.read_particles()?
+    let count: u64 = 0u64
+    let sum_z: f64 = 0.0f64
+    let minz: f32 = std.f32.MAX
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].material == 1u32 {
+            let z: f32 = out[i].position[2]
+            sum_z += z.to_f64()
+            count += 1u64
+            minz = std.f32.min(minz, z)
+        }
+        i += 1u64
+    }
+    let bz: f32 = sum_z.to_f32() / count.to_f32()
+    assert count == nb
+    assert solver.stats.escaped == 0u32
+    assert bz > 0.08f32
+    assert minz > -0.06f32
+}
+
+@tag("gpu")
+test "fast_snowball_does_not_pass_through_resting_cover" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_fast_snowball_does_not_pass_through_resting_cover()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [fast_snowball_does_not_pass_through_resting_cover]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("fast_snowball_does_not_pass_through_resting_cover", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_fast_snowball_does_not_pass_through_resting_cover()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [fast_snowball_does_not_pass_through_resting_cover]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("fast_snowball_does_not_pass_through_resting_cover", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 10. far_collider_leaves_resting_cover_asleep
+// ---------------------------------------------------------------------------
+
+priv fn gpt_far_collider_leaves_resting_cover_asleep() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let mover_shape: ColliderShape = ColliderShape.Box {
+        center: [0.7f32, 0.0f32, 0.5f32],
+        half_extents: [0.04f32, 0.04f32, 0.04f32],
+    }
+    let mover0 = SnowCollider.new("mover", move mover_shape)
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(2u64)
+    keys.push(gpt_key(0i32, [0.0f32, -0.4f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    keys.push(gpt_key(8i32, [0.0f32, 0.4f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    let mover = mover0.keys(move keys)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gpt_ground())
+    cols.push(move mover)
+    cfg.colliders = move cols
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    cfg.materials = move mats
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let cover: Vec<SnowParticle> = gpt_block(
+        [-0.62f32, -0.08f32, 0.0f32],
+        [-0.42f32, 0.12f32, 0.16f32],
+        0.0125f32,
+        [0.0f32, 0.0f32, 0.0f32],
+    )
+    let n: u64 = cover.len()
+    solver.add(cover.view_of(), true)?
+    let before_raw: Vec<SnowParticle> = solver.read_particles()?
+    let before: Vec<SnowParticle> = gpt_canonical(move before_raw)
+    let f = 0u32
+    while f < 6u32 {
+        let stats: SnowStats = solver.step_frame()?
+        assert stats.active == 0u32
+        assert stats.escaped == 0u32
+        f += 1u32
+    }
+    let after_raw: Vec<SnowParticle> = solver.read_particles()?
+    let after: Vec<SnowParticle> = gpt_canonical(move after_raw)
+    assert after.len() == n
+    assert gpt_sorted_equal(before.view_of(), after.view_of())
+}
+
+@tag("gpu")
+test "far_collider_leaves_resting_cover_asleep" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_far_collider_leaves_resting_cover_asleep()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [far_collider_leaves_resting_cover_asleep]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("far_collider_leaves_resting_cover_asleep", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_far_collider_leaves_resting_cover_asleep()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [far_collider_leaves_resting_cover_asleep]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("far_collider_leaves_resting_cover_asleep", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 11. escaped_snow_is_counted
+// ---------------------------------------------------------------------------
+
+priv fn gpt_escaped_snow_is_counted() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.min = [0.0f32, 0.0f32, 0.0f32]
+    cfg.max = [0.2f32, 0.2f32, 0.2f32]
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    cfg.materials = move mats
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let fly: Vec<SnowParticle> = gpt_block(
+        [0.14f32, 0.05f32, 0.05f32],
+        [0.17f32, 0.08f32, 0.08f32],
+        0.0125f32,
+        [30.0f32, 0.0f32, 0.0f32],
+    )
+    let nf: u64 = fly.len()
+    solver.add(fly.view_of(), false)?
+    let first: SnowStats = solver.step_frame()?
+    let _first_escaped: u32 = first.escaped
+    let _first_particles: u32 = first.particles
+    let _second: SnowStats = solver.step_frame()?
+    assert solver.stats.escaped.to_u64() == nf
+    assert solver.stats.particles == 0u32
+}
+
+@tag("gpu")
+test "escaped_snow_is_counted" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gpt_escaped_snow_is_counted()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [escaped_snow_is_counted]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("escaped_snow_is_counted", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gpt_escaped_snow_is_counted()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [escaped_snow_is_counted]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("escaped_snow_is_counted", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}

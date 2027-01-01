@@ -1,0 +1,1128 @@
+/// Exact OpenSubdiv 3.7.0 adaptive Catmull-Clark limit evaluator
+/// (RefineAdaptive + StencilTableFactory + ENDCAP_GREGORY_BASIS
+/// EvalStencils/EvalPatches) for closed manifold cages with levels <= quality.
+namespace ba_core.blend_bridge.osd_limit
+
+struct Stencil {
+    ids: Vec<u32>
+    w: Vec<f32>
+}
+
+priv fn osl_stencil_new() -> Stencil {
+    Stencil { ids: Vec.new<u32>(), w: Vec.new<f32>() }
+}
+
+priv fn osl_stencil_add_atom(mut s: Stencil, id: u32, weight: f32) {
+    let i = 0u64
+    while i < s.ids.len() {
+        if s.ids[i] == id {
+            s.w[i] = s.w[i] + weight
+            return
+        }
+        i += 1u64
+    }
+    s.ids.push(move id)
+    s.w.push(move weight)
+}
+
+priv fn osl_stencil_add(mut s: Stencil, other: Stencil, weight: f32) {
+    let i = 0u64
+    while i < other.ids.len() {
+        osl_stencil_add_atom(mut s, other.ids[i], other.w[i] * weight)
+        i += 1u64
+    }
+}
+
+priv fn osl_stencil_eval(s: Stencil, coarse: [math.Vec4]) -> [f32; 3] {
+    let x = 0.0f32
+    let y = 0.0f32
+    let z = 0.0f32
+    let i = 0u64
+    while i < s.ids.len() {
+        let p = coarse[s.ids[i].to_u64()]
+        let wi = s.w[i]
+        x = x + p.x * wi
+        y = y + p.y * wi
+        z = z + p.z * wi
+        i += 1u64
+    }
+    return [x, y, z]
+}
+
+struct Level {
+    nv: u64
+    faces: Vec<Vec<u32>>
+    edges: Vec<[u32; 2]>
+    face_edges: Vec<Vec<u32>>
+    edge_faces: Vec<Vec<u32>>
+    vert_faces: Vec<Vec<u32>>
+    vert_edges: Vec<Vec<u32>>
+    stencils: Vec<Stencil>
+    pos: Vec<[f32; 3]>
+    child_face_offsets: Vec<u64>
+}
+
+priv fn osl_vert_is_regular(lvl: Level, v: u32) -> bool {
+    let vi = v.to_u64()
+    let nf = lvl.vert_faces[vi].len()
+    let ne = lvl.vert_edges[vi].len()
+    return nf == 4u64 && ne == 4u64
+}
+
+priv fn osl_nested_u32(n: u64) -> Vec<Vec<u32>> {
+    let out = Vec.with_capacity<Vec<u32>>(n)
+    let i = 0u64
+    while i < n {
+        out.push(Vec.new<u32>())
+        i += 1u64
+    }
+    return out
+}
+
+priv fn osl_has_u32(xs: [u32], x: u32) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == x {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn osl_has_false(xs: Vec<bool>) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if !xs[i] {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn osl_position_u32(xs: [u32], target: u32) -> Option<u64> {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn osl_pair32_key(a: u32, b: u32) -> u64 {
+    let lo = a
+    let hi = b
+    if a > b {
+        lo = b
+        hi = a
+    }
+    return (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn osl_build_level0(coarse: [math.Vec4], cage: ba_core.geonodes.Mesh) -> Option<Level> {
+    let nv = coarse.len()
+    if nv == 0u64 {
+        return .None
+    }
+    let faces: Vec<Vec<u32>> = cage.topology.faces()
+    if faces.is_empty() {
+        return .None
+    }
+    let vert_faces = osl_nested_u32(nv)
+    let vert_edges = osl_nested_u32(nv)
+    let edges = Vec.new<[u32; 2]>()
+    let edge_faces = Vec.new<Vec<u32>>()
+    let face_edges = Vec.with_capacity<Vec<u32>>(faces.len())
+    let child_face_offsets = Vec.with_capacity<u64>(faces.len() + 1u64)
+    let off = 0u64
+    let f_idx = 0u64
+    while f_idx < faces.len() {
+        let fv: [u32] = faces[f_idx].view_of()
+        let m = fv.len()
+        if m < 3u64 {
+            return .None
+        }
+        child_face_offsets.push(off)
+        let off_opt = ba_core.checked_add_u64(off, m)
+        let .Some(off_next) = off_opt else {
+            return .None
+        }
+        off = off_next
+        let fe = Vec.with_capacity<u32>(m)
+        let k = 0u64
+        while k < m {
+            let a = fv[k]
+            let b = fv[(k + 1u64) % m]
+            if a == b || a.to_u64() >= nv || b.to_u64() >= nv {
+                return .None
+            }
+            let af = a.to_u64()
+            let vf: [u32] = vert_faces[af].view_of()
+            if osl_has_u32(vf, f_idx.to_u32()) {
+                return .None
+            }
+            vert_faces[af].push(f_idx.to_u32())
+            let found: Option<u32> = .None
+            let evi = 0u64
+            while evi < vert_edges[af].len() {
+                let e = vert_edges[af][evi]
+                let ev = edges[e.to_u64()]
+                if (ev[0] == a && ev[1] == b) || (ev[0] == b && ev[1] == a) {
+                    found = .Some(e)
+                    break
+                }
+                evi += 1u64
+            }
+            let ei = if found is .Some(e) {
+                e
+            } else {
+                if edges.len() > std.u32.MAX.to_u64() {
+                    return .None
+                }
+                let enew = edges.len().to_u32()
+                edges.push([a, b])
+                edge_faces.push(Vec.with_capacity<u32>(2u64))
+                vert_edges[af].push(enew)
+                vert_edges[b.to_u64()].push(enew)
+                enew
+            }
+            fe.push(ei)
+            edge_faces[ei.to_u64()].push(f_idx.to_u32())
+            k += 1u64
+        }
+        face_edges.push(fe)
+        f_idx += 1u64
+    }
+    child_face_offsets.push(off)
+
+    // Closed manifold check: every edge is shared by 2 faces, and every
+    // vertex has a single closed 1-ring.
+    let efi = 0u64
+    while efi < edge_faces.len() {
+        if edge_faces[efi].len() != 2u64 {
+            return .None
+        }
+        efi += 1u64
+    }
+    let v = 0u64
+    while v < nv {
+        let nf = vert_faces[v].len()
+        let ne = vert_edges[v].len()
+        if nf != ne || nf < 3u64 {
+            return .None
+        }
+        v += 1u64
+    }
+
+    let stencils = Vec.with_capacity<Stencil>(nv)
+    let pos = Vec.with_capacity<[f32; 3]>(nv)
+    let vi = 0u64
+    while vi < coarse.len() {
+        let p = coarse[vi]
+        let st = osl_stencil_new()
+        osl_stencil_add_atom(mut st, vi.to_u32(), 1.0f32)
+        stencils.push(st)
+        pos.push([p.x, p.y, p.z])
+        vi += 1u64
+    }
+    let lvl = Level {
+        nv: nv
+        faces: faces
+        edges: edges
+        face_edges: face_edges
+        edge_faces: edge_faces
+        vert_faces: vert_faces
+        vert_edges: vert_edges
+        stencils: stencils
+        pos: pos
+        child_face_offsets: child_face_offsets
+    }
+    // Verify every vertex has a valid single closed oriented 1-ring.
+    let rv = 0u32
+    while rv < nv.to_u32() {
+        let ring_opt = osl_order_interior_ring(lvl, rv)
+        if ring_opt is .None {
+            return .None
+        }
+        rv += 1u32
+    }
+    return .Some(lvl)
+}
+
+priv fn osl_order_interior_ring(lvl: Level, v: u32) -> Option<(Vec<u32>, Vec<u32>)> {
+    let vi = v.to_u64()
+    let nf = lvl.vert_faces[vi].len()
+    if nf != lvl.vert_edges[vi].len() || nf < 3u64 {
+        return .None
+    }
+    let ring_edges = Vec.with_capacity<u32>(nf)
+    let ring_faces = Vec.with_capacity<u32>(nf)
+    let start_f = lvl.vert_faces[vi][0]
+    let f = start_f
+    let iter = 0u64
+    while iter < nf {
+        let fv: [u32] = lvl.faces[f.to_u64()].view_of()
+        let m = fv.len()
+        let k_opt = osl_position_u32(fv, v)
+        let .Some(k) = k_opt else {
+            return .None
+        }
+        let e_out = lvl.face_edges[f.to_u64()][k]
+        let e_in = lvl.face_edges[f.to_u64()][(k + m - 1u64) % m]
+        ring_edges.push(e_out)
+        ring_faces.push(f)
+        let ef: [u32] = lvl.edge_faces[e_in.to_u64()].view_of()
+        if ef.len() != 2u64 {
+            return .None
+        }
+        let next_f = if ef[0] == f {
+            ef[1]
+        } else if ef[1] == f {
+            ef[0]
+        } else {
+            return .None
+        }
+        let nfv: [u32] = lvl.faces[next_f.to_u64()].view_of()
+        let nk_opt = osl_position_u32(nfv, v)
+        let .Some(nk) = nk_opt else {
+            return .None
+        }
+        if lvl.face_edges[next_f.to_u64()][nk] != e_in {
+            return .None
+        }
+        f = next_f
+        iter += 1u64
+    }
+    if f == start_f {
+        return .Some((ring_edges, ring_faces))
+    }
+    return .None
+}
+
+priv fn osl_subdivide_uniform(parent: Level, coarse: [math.Vec4]) -> Option<Level> {
+    let v_num = parent.nv
+    let f_num = parent.faces.len()
+    let e_num = parent.edges.len()
+    let c0_opt = ba_core.checked_add_u64(v_num, f_num)
+    let .Some(c0) = c0_opt else {
+        return .None
+    }
+    let c_nv_opt = ba_core.checked_add_u64(c0, e_num)
+    let .Some(c_nv) = c_nv_opt else {
+        return .None
+    }
+
+    let fp_st = Vec.with_capacity<Stencil>(f_num)
+    let fi = 0u64
+    while fi < parent.faces.len() {
+        let fv: [u32] = parent.faces[fi].view_of()
+        let wf = 1.0f32 / fv.len().to_f32()
+        let st = osl_stencil_new()
+        let vi = 0u64
+        while vi < fv.len() {
+            let v = fv[vi]
+            osl_stencil_add(mut st, parent.stencils[v.to_u64()], wf)
+            vi += 1u64
+        }
+        fp_st.push(st)
+        fi += 1u64
+    }
+
+    let ep_st = Vec.with_capacity<Stencil>(e_num)
+    let e = 0u64
+    while e < parent.edges.len() {
+        let ef: [u32] = parent.edge_faces[e].view_of()
+        if ef.len() != 2u64 {
+            return .None
+        }
+        let ed = parent.edges[e]
+        let a = ed[0]
+        let b = ed[1]
+        let st = osl_stencil_new()
+        osl_stencil_add(mut st, parent.stencils[a.to_u64()], 0.25f32)
+        osl_stencil_add(mut st, parent.stencils[b.to_u64()], 0.25f32)
+        osl_stencil_add(mut st, fp_st[ef[0].to_u64()], 0.25f32)
+        osl_stencil_add(mut st, fp_st[ef[1].to_u64()], 0.25f32)
+        ep_st.push(st)
+        e += 1u64
+    }
+
+    let vp_st = Vec.with_capacity<Stencil>(v_num)
+    let v = 0u64
+    while v < v_num {
+        let ring_opt = osl_order_interior_ring(parent, v.to_u32())
+        let .Some(ring) = ring_opt else {
+            return .None
+        }
+        let re = ring.0
+        let rf = ring.1
+        let n = rf.len().to_f32()
+        let inv_n2 = 1.0f32 / (n * n)
+        let st = osl_stencil_new()
+        let ri = 0u64
+        while ri < rf.len() {
+            let f = rf[ri]
+            osl_stencil_add(mut st, fp_st[f.to_u64()], inv_n2)
+            ri += 1u64
+        }
+        let ei = 0u64
+        while ei < re.len() {
+            let ee = re[ei]
+            let ed = parent.edges[ee.to_u64()]
+            let a = ed[0]
+            let b = ed[1]
+            let o = if a == v.to_u32() { b } else { a }
+            osl_stencil_add(mut st, parent.stencils[o.to_u64()], inv_n2)
+            ei += 1u64
+        }
+        osl_stencil_add(mut st, parent.stencils[v], (n - 2.0f32) / n)
+        vp_st.push(st)
+        v += 1u64
+    }
+
+    let stencils = Vec.with_capacity<Stencil>(c_nv)
+    for s in move vp_st {
+        stencils.push(s)
+    }
+    for s in move fp_st {
+        stencils.push(s)
+    }
+    for s in move ep_st {
+        stencils.push(s)
+    }
+    let pos = Vec.with_capacity<[f32; 3]>(stencils.len())
+    let pi = 0u64
+    while pi < stencils.len() {
+        pos.push(osl_stencil_eval(stencils[pi], coarse))
+        pi += 1u64
+    }
+
+    let f_off = parent.child_face_offsets
+    if f_off.is_empty() {
+        return .None
+    }
+    let total_c_faces = f_off[f_off.len() - 1u64]
+    let c_faces = Vec.with_capacity<Vec<u32>>(total_c_faces)
+    let f = 0u64
+    while f < parent.faces.len() {
+        let fv: [u32] = parent.faces[f].view_of()
+        let fe: [u32] = parent.face_edges[f].view_of()
+        let fp = (v_num + f).to_u32()
+        let m = fv.len()
+        if m == 4u64 {
+            let v0 = fv[0]
+            let v1 = fv[1]
+            let v2 = fv[2]
+            let v3 = fv[3]
+            let ep0 = (v_num + f_num + fe[0].to_u64()).to_u32()
+            let ep1 = (v_num + f_num + fe[1].to_u64()).to_u32()
+            let ep2 = (v_num + f_num + fe[2].to_u64()).to_u32()
+            let ep3 = (v_num + f_num + fe[3].to_u64()).to_u32()
+            c_faces.push([v0, ep0, fp, ep3].to_vec())
+            c_faces.push([ep0, v1, ep1, fp].to_vec())
+            c_faces.push([fp, ep1, v2, ep2].to_vec())
+            c_faces.push([ep3, fp, ep2, v3].to_vec())
+        } else {
+            let k = 0u64
+            while k < m {
+                let ep_prev = (v_num + f_num + fe[(k + m - 1u64) % m].to_u64()).to_u32()
+                let ep_cur = (v_num + f_num + fe[k].to_u64()).to_u32()
+                c_faces.push([fv[k], ep_cur, fp, ep_prev].to_vec())
+                k += 1u64
+            }
+        }
+        f += 1u64
+    }
+
+    // Child edges: first interior face edges (fp, ep_k), then split parent
+    // edges (ep, a), (ep, b).
+    let tce_opt = ba_core.checked_add_u64(total_c_faces, 2u64 * e_num)
+    let .Some(total_c_edges) = tce_opt else {
+        return .None
+    }
+    let c_edges = Vec.with_capacity<[u32; 2]>(total_c_edges)
+    let c_edge_faces = Vec.with_capacity<Vec<u32>>(total_c_edges)
+    let edge_lookup = Map.with_capacity<u64, u32>(total_c_edges)
+
+    let cf = 0u64
+    while cf < parent.face_edges.len() {
+        let fp = (v_num + cf).to_u32()
+        let fe: [u32] = parent.face_edges[cf].view_of()
+        let m = fe.len()
+        let base = f_off[cf].to_u32()
+        let k = 0u64
+        while k < m {
+            let pe = fe[k]
+            let ep = (v_num + f_num + pe.to_u64()).to_u32()
+            let ei = c_edges.len().to_u32()
+            c_edges.push([fp, ep])
+            c_edge_faces.push([base + k.to_u32(), base + ((k + 1u64) % m).to_u32()].to_vec())
+            let key = osl_pair32_key(fp, ep)
+            edge_lookup.insert(key, ei)
+            k += 1u64
+        }
+        cf += 1u64
+    }
+
+    let e = 0u64
+    while e < parent.edges.len() {
+        let ep = (v_num + f_num + e).to_u32()
+        let ed = parent.edges[e]
+        let ends = [ed[0], ed[1]]
+        let endi = 0u64
+        while endi < 2u64 {
+            let end_v = ends[endi]
+            let ei = c_edges.len().to_u32()
+            c_edges.push([ep, end_v])
+            let ef = Vec.with_capacity<u32>(2u64)
+            let pef: [u32] = parent.edge_faces[e].view_of()
+            let pfi_i = 0u64
+            while pfi_i < pef.len() {
+                let pfi = pef[pfi_i].to_u64()
+                let c = f_off[pfi]
+                let cstop = f_off[pfi + 1u64]
+                while c < cstop {
+                    let q: [u32] = c_faces[c].view_of()
+                    if osl_has_u32(q, ep) && osl_has_u32(q, end_v) {
+                        ef.push(c.to_u32())
+                        break
+                    }
+                    c += 1u64
+                }
+                pfi_i += 1u64
+            }
+            if ef.len() != 2u64 {
+                return .None
+            }
+            c_edge_faces.push(ef)
+            let key = osl_pair32_key(ep, end_v)
+            edge_lookup.insert(key, ei)
+            endi += 1u64
+        }
+        e += 1u64
+    }
+
+    let c_face_edges = Vec.with_capacity<Vec<u32>>(total_c_faces)
+    let c_vert_edges = osl_nested_u32(c_nv)
+    let qid = 0u64
+    while qid < c_faces.len() {
+        let q: [u32] = c_faces[qid].view_of()
+        let fe = Vec.with_capacity<u32>(4u64)
+        let k = 0u64
+        while k < 4u64 {
+            let a = q[k]
+            let b = q[(k + 1u64) % 4u64]
+            let key = osl_pair32_key(a, b)
+            let ei_opt = edge_lookup.lookup(key)
+            let .Some(ei) = ei_opt else {
+                return .None
+            }
+            fe.push(ei)
+            let av: [u32] = c_vert_edges[a.to_u64()].view_of()
+            if !osl_has_u32(av, ei) {
+                c_vert_edges[a.to_u64()].push(ei)
+            }
+            let bv: [u32] = c_vert_edges[b.to_u64()].view_of()
+            if !osl_has_u32(bv, ei) {
+                c_vert_edges[b.to_u64()].push(ei)
+            }
+            k += 1u64
+        }
+        c_face_edges.push(fe)
+        qid += 1u64
+    }
+
+    let seed_face = Vec.filled<u32>(c_nv, std.u32.MAX)
+    let sv = 0u64
+    while sv < v_num {
+        let pvf: [u32] = parent.vert_faces[sv].view_of()
+        if pvf.len() > 0u64 {
+            let pfi = pvf[0].to_u64()
+            let c = f_off[pfi]
+            let cstop = f_off[pfi + 1u64]
+            while c < cstop {
+                let q: [u32] = c_faces[c].view_of()
+                if osl_has_u32(q, sv.to_u32()) {
+                    seed_face[sv] = c.to_u32()
+                    break
+                }
+                c += 1u64
+            }
+        }
+        sv += 1u64
+    }
+    let sf_i = 0u64
+    while sf_i < f_num {
+        seed_face[v_num + sf_i] = f_off[sf_i].to_u32()
+        sf_i += 1u64
+    }
+    let se = 0u64
+    while se < e_num {
+        let ep = v_num + f_num + se
+        let pef: [u32] = parent.edge_faces[se].view_of()
+        if pef.len() > 0u64 {
+            let pfi = pef[0].to_u64()
+            let fp = (v_num + pfi).to_u32()
+            let c = f_off[pfi]
+            let cstop = f_off[pfi + 1u64]
+            let stop = false
+            while c < cstop && !stop {
+                let q: [u32] = c_faces[c].view_of()
+                let k = 0u64
+                while k < 4u64 {
+                    if q[k] == ep.to_u32() && q[(k + 1u64) % 4u64] != fp {
+                        seed_face[ep] = c.to_u32()
+                        stop = true
+                        break
+                    }
+                    k += 1u64
+                }
+                c += 1u64
+            }
+        }
+        se += 1u64
+    }
+
+    let c_vert_faces = osl_nested_u32(c_nv)
+    let cv = 0u64
+    while cv < c_nv {
+        let sf = seed_face[cv]
+        if sf != std.u32.MAX {
+            c_vert_faces[cv].push(sf)
+        }
+        cv += 1u64
+    }
+    let cf2 = 0u64
+    while cf2 < c_faces.len() {
+        let cfu = cf2.to_u32()
+        let q: [u32] = c_faces[cf2].view_of()
+        let qi = 0u64
+        while qi < q.len() {
+            let a = q[qi].to_u64()
+            let cvf: [u32] = c_vert_faces[a].view_of()
+            if !osl_has_u32(cvf, cfu) {
+                c_vert_faces[a].push(cfu)
+            }
+            qi += 1u64
+        }
+        cf2 += 1u64
+    }
+
+    let child_face_offsets = Vec.with_capacity<u64>(total_c_faces + 1u64)
+    let oi = 0u64
+    while oi <= total_c_faces {
+        child_face_offsets.push(oi * 4u64)
+        oi += 1u64
+    }
+    return .Some(Level {
+        nv: c_nv
+        faces: c_faces
+        edges: c_edges
+        face_edges: c_face_edges
+        edge_faces: c_edge_faces
+        vert_faces: c_vert_faces
+        vert_edges: c_vert_edges
+        stencils: stencils
+        pos: pos
+        child_face_offsets: child_face_offsets
+    })
+}
+
+priv fn osl_eval_bspline_1d(t: f32) -> [f32; 4] {
+    let one6th = 1.0f32 / 6.0f32
+    let t2 = t * t
+    let t3 = t * t2
+    let w0 = one6th * (1.0f32 - 3.0f32 * (t - t2) - t3)
+    let w1 = one6th * (4.0f32 - 6.0f32 * t2 + 3.0f32 * t3)
+    let w2 = one6th * (1.0f32 + 3.0f32 * (t + t2 - t3))
+    let w3 = one6th * t3
+    return [w0, w1, w2, w3]
+}
+
+priv fn osl_opp_quad(lvl: Level, f: u64, k: u64) -> Option<(u64, u64)> {
+    if f >= lvl.faces.len() {
+        return .None
+    }
+    if lvl.faces[f].len() != 4u64 {
+        return .None
+    }
+    if f >= lvl.face_edges.len() {
+        return .None
+    }
+    let fe: [u32] = lvl.face_edges[f].view_of()
+    if k >= fe.len() {
+        return .None
+    }
+    let e = fe[k].to_u64()
+    if e >= lvl.edge_faces.len() {
+        return .None
+    }
+    let ef: [u32] = lvl.edge_faces[e].view_of()
+    if ef.len() != 2u64 {
+        return .None
+    }
+    let af = if ef[0].to_u64() == f {
+        ef[1].to_u64()
+    } else {
+        ef[0].to_u64()
+    }
+    if af >= lvl.faces.len() {
+        return .None
+    }
+    let afv: [u32] = lvl.faces[af].view_of()
+    if afv.len() != 4u64 {
+        return .None
+    }
+    let fv: [u32] = lvl.faces[f].view_of()
+    let b = fv[(k + 1u64) % 4u64]
+    let j_opt = osl_position_u32(afv, b)
+    let .Some(j) = j_opt else {
+        return .None
+    }
+    return .Some((af, j))
+}
+
+priv fn osl_gather_regular_16(lvl: Level, qf: u64) -> Option<Vec<u64>> {
+    if qf >= lvl.faces.len() {
+        return .None
+    }
+    let fv: [u32] = lvl.faces[qf].view_of()
+    if fv.len() != 4u64 {
+        return .None
+    }
+    let cv = Vec.filled<u64>(16u64, 0u64)
+    cv[5] = fv[0].to_u64()
+    cv[6] = fv[1].to_u64()
+    cv[9] = fv[3].to_u64()
+    cv[10] = fv[2].to_u64()
+
+    let fb_opt = osl_opp_quad(lvl, qf, 0u64)
+    let .Some(fb) = fb_opt else {
+        return .None
+    }
+    let jb = fb.1
+    let fb_idx = fb.0
+    let fbv: [u32] = lvl.faces[fb_idx].view_of()
+    cv[1] = fbv[(jb + 2u64) % 4u64].to_u64()
+    cv[2] = fbv[(jb + 3u64) % 4u64].to_u64()
+
+    let fr_opt = osl_opp_quad(lvl, qf, 1u64)
+    let .Some(fr) = fr_opt else {
+        return .None
+    }
+    let jr = fr.1
+    let fr_idx = fr.0
+    let frv: [u32] = lvl.faces[fr_idx].view_of()
+    cv[7] = frv[(jr + 2u64) % 4u64].to_u64()
+    cv[11] = frv[(jr + 3u64) % 4u64].to_u64()
+
+    let ft_opt = osl_opp_quad(lvl, qf, 2u64)
+    let .Some(ft) = ft_opt else {
+        return .None
+    }
+    let jt = ft.1
+    let ft_idx = ft.0
+    let ftv: [u32] = lvl.faces[ft_idx].view_of()
+    cv[14] = ftv[(jt + 2u64) % 4u64].to_u64()
+    cv[13] = ftv[(jt + 3u64) % 4u64].to_u64()
+
+    let fl_opt = osl_opp_quad(lvl, qf, 3u64)
+    let .Some(fl) = fl_opt else {
+        return .None
+    }
+    let jl = fl.1
+    let fl_idx = fl.0
+    let flv: [u32] = lvl.faces[fl_idx].view_of()
+    cv[8] = flv[(jl + 2u64) % 4u64].to_u64()
+    cv[4] = flv[(jl + 3u64) % 4u64].to_u64()
+
+    let fbl_opt = osl_opp_quad(lvl, fb_idx, (jb + 1u64) % 4u64)
+    let .Some(fbl) = fbl_opt else {
+        return .None
+    }
+    let fblv: [u32] = lvl.faces[fbl.0].view_of()
+    cv[0] = fblv[(fbl.1 + 3u64) % 4u64].to_u64()
+
+    let fbr_opt = osl_opp_quad(lvl, fr_idx, (jr + 1u64) % 4u64)
+    let .Some(fbr) = fbr_opt else {
+        return .None
+    }
+    let fbrv: [u32] = lvl.faces[fbr.0].view_of()
+    cv[3] = fbrv[(fbr.1 + 3u64) % 4u64].to_u64()
+
+    let ftr_opt = osl_opp_quad(lvl, ft_idx, (jt + 1u64) % 4u64)
+    let .Some(ftr) = ftr_opt else {
+        return .None
+    }
+    let ftrv: [u32] = lvl.faces[ftr.0].view_of()
+    cv[15] = ftrv[(ftr.1 + 3u64) % 4u64].to_u64()
+
+    let ftl_opt = osl_opp_quad(lvl, fl_idx, (jl + 1u64) % 4u64)
+    let .Some(ftl) = ftl_opt else {
+        return .None
+    }
+    let ftlv: [u32] = lvl.faces[ftl.0].view_of()
+    cv[12] = ftlv[(ftl.1 + 3u64) % 4u64].to_u64()
+    return .Some(cv)
+}
+
+priv fn osl_eval_corner_limit(lvl: Level, qf: u64, corner: u64, coarse: [math.Vec4]) -> Option<[f32; 3]> {
+    if qf >= lvl.faces.len() {
+        return .None
+    }
+    let qfv: [u32] = lvl.faces[qf].view_of()
+    if qfv.len() != 4u64 {
+        return .None
+    }
+    if corner >= qfv.len() {
+        return .None
+    }
+    let vc = qfv[corner]
+    let vcu = vc.to_u64()
+    if vcu >= lvl.vert_faces.len() {
+        return .None
+    }
+    let nf = lvl.vert_faces[vcu].len()
+    let n = nf.to_f32()
+    let denom = n * (n + 5.0f32)
+    let wv = (n * n) / denom
+    let we = 4.0f32 / denom
+    let wd = 1.0f32 / denom
+    let st = osl_stencil_new()
+    osl_stencil_add(mut st, lvl.stencils[vcu], wv)
+    let f = qf
+    let it = 0u64
+    while it < nf {
+        if f >= lvl.faces.len() {
+            return .None
+        }
+        let fv: [u32] = lvl.faces[f].view_of()
+        if fv.len() != 4u64 {
+            return .None
+        }
+        let k_opt = osl_position_u32(fv, vc)
+        let .Some(k) = k_opt else {
+            return .None
+        }
+        let e_next = fv[(k + 1u64) % 4u64]
+        let diag = fv[(k + 2u64) % 4u64]
+        osl_stencil_add(mut st, lvl.stencils[e_next.to_u64()], we)
+        osl_stencil_add(mut st, lvl.stencils[diag.to_u64()], wd)
+        let e_in = lvl.face_edges[f][(k + 3u64) % 4u64].to_u64()
+        let ef: [u32] = lvl.edge_faces[e_in].view_of()
+        if ef[0].to_u64() == f {
+            f = ef[1].to_u64()
+        } else {
+            f = ef[0].to_u64()
+        }
+        it += 1u64
+    }
+    return .Some(osl_stencil_eval(st, coarse))
+}
+
+priv fn osl_all_regular(fv: [u32], lvl: Level) -> bool {
+    let i = 0u64
+    while i < fv.len() {
+        if !osl_vert_is_regular(lvl, fv[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn osl_eval_adaptive_point(
+    lvls: [Level],
+    quality: u64,
+    d_in: u64,
+    qf_in: u64,
+    s_in: f32,
+    t_in: f32,
+    coarse: [math.Vec4],
+) -> Option<[f32; 3]> {
+    let d = d_in
+    let qf = qf_in
+    let s = s_in
+    let t = t_in
+    while d < quality {
+        if d >= lvls.len() {
+            return .None
+        }
+        if qf >= lvls[d].faces.len() {
+            return .None
+        }
+        let fv: [u32] = lvls[d].faces[qf].view_of()
+        let reg = fv.len() == 4u64
+            && osl_all_regular(fv, lvls[d])
+            && (d > 0u64 || osl_gather_regular_16(lvls[0], qf).is_some())
+        if reg {
+            break
+        }
+        let cu = if s >= 0.5f32 { 1u64 } else { 0u64 }
+        let cv = if t >= 0.5f32 { 1u64 } else { 0u64 }
+        s = s * 2.0f32 - cu.to_f32()
+        t = t * 2.0f32 - cv.to_f32()
+        let cmi = cv * 2u64 + cu
+        let child_map = if cmi == 0u64 { 0u64 } else if cmi == 1u64 { 1u64 } else if cmi == 2u64 { 3u64 } else { 2u64 }
+        qf = lvls[d].child_face_offsets[qf] + child_map
+        d += 1u64
+    }
+    if d >= lvls.len() {
+        return .None
+    }
+    if qf >= lvls[d].faces.len() {
+        return .None
+    }
+    let fv: [u32] = lvls[d].faces[qf].view_of()
+    let regular = fv.len() == 4u64
+        && osl_all_regular(fv, lvls[d])
+        && (d > 0u64 || osl_gather_regular_16(lvls[0], qf).is_some())
+    if regular {
+        let cv16_opt = osl_gather_regular_16(lvls[d], qf)
+        let .Some(cv16) = cv16_opt else {
+            return .None
+        }
+        let ws = osl_eval_bspline_1d(s)
+        let wt = osl_eval_bspline_1d(t)
+        let p = [0.0f32, 0.0f32, 0.0f32]
+        let r = 0u64
+        while r < 4u64 {
+            let c = 0u64
+            while c < 4u64 {
+                let w = ws[c] * wt[r]
+                let pt = lvls[d].pos[cv16[r * 4u64 + c]]
+                p[0] = p[0] + pt[0] * w
+                p[1] = p[1] + pt[1] * w
+                p[2] = p[2] + pt[2] * w
+                c += 1u64
+            }
+            r += 1u64
+        }
+        return .Some(p)
+    } else if (s == 0.0f32 || s == 1.0f32) && (t == 0.0f32 || t == 1.0f32) {
+        let s1 = s == 1.0f32
+        let t1 = t == 1.0f32
+        let corner = if !s1 && !t1 {
+            0u64
+        } else if s1 && !t1 {
+            1u64
+        } else if s1 && t1 {
+            2u64
+        } else {
+            3u64
+        }
+        return osl_eval_corner_limit(lvls[d], qf, corner, coarse)
+    } else {
+        return .None
+    }
+}
+
+priv fn osl_corner_offset(corner: u32) -> (u32, u32) {
+    let c = corner & 3u32
+    if c == 0u32 {
+        return (0u32, 0u32)
+    }
+    if c == 1u32 {
+        return (1u32, 0u32)
+    }
+    if c == 2u32 {
+        return (1u32, 1u32)
+    }
+    return (0u32, 1u32)
+}
+
+priv fn osl_pow4(levels: u32) -> u64 {
+    let out = 1u64
+    let i = 0u32
+    while i < levels {
+        out = out * 4u64
+        i += 1u32
+    }
+    return out
+}
+
+pub fn try_project(
+    engine: ba_core.geonodes.Engine,
+    coarse_cage: ba_core.geonodes.Mesh,
+    mut mesh: ba_core.geonodes.Mesh,
+    levels: u32,
+    quality: u32,
+) -> Result<bool, ba_core.Error> {
+    if levels == 0u32 || levels > quality {
+        return .Ok(false)
+    }
+    let f = 1u64
+    let qd = 0u32
+    let pow_ok = true
+    while qd < quality {
+        let next_opt = ba_core.checked_mul_u64(f, 4u64)
+        let .Some(next) = next_opt else {
+            pow_ok = false
+            break
+        }
+        f = next
+        qd += 1u32
+    }
+    if !pow_ok {
+        return .Ok(false)
+    }
+    let total_opt = ba_core.checked_mul_u64(coarse_cage.topology.indices.len(), f)
+    if total_opt is .None {
+        return .Ok(false)
+    }
+    let coarse_pos: [math.Vec4] = coarse_cage.positions.view_of()
+    let l0_opt = osl_build_level0(coarse_pos, coarse_cage)
+    let .Some(l0) = l0_opt else {
+        return .Ok(false)
+    }
+    let has_non_quad = false
+    let hi = 0u64
+    while hi < l0.faces.len() {
+        if l0.faces[hi].len() != 4u64 {
+            has_non_quad = true
+            break
+        }
+        hi += 1u64
+    }
+    let q = quality.to_u64() + if has_non_quad { 1u64 } else { 0u64 }
+    let lvls = Vec.with_capacity<Level>(q + 1u64)
+    lvls.push(l0)
+    let d = 0u64
+    while d < q {
+        let next_opt = osl_subdivide_uniform(lvls[d], coarse_pos)
+        let .Some(next_lvl) = next_opt else {
+            return .Ok(false)
+        }
+        lvls.push(next_lvl)
+        d += 1u64
+    }
+
+    let vcount = mesh.vertex_count()
+    let per_corner = osl_pow4(levels - 1u32)
+    let idx_len = mesh.topology.indices.len()
+    if idx_len % 4u64 != 0u64 {
+        return .Ok(false)
+    }
+    let quad_count = idx_len / 4u64
+    let expected_opt = ba_core.checked_mul_u64(coarse_cage.topology.indices.len(), per_corner)
+    let expected = match expected_opt {
+        .Some(v) => v
+        .None => return .Ok(false),
+    }
+    if expected != quad_count {
+        return .Ok(false)
+    }
+    let max = 1u32 << levels
+    let half = max / 2u32
+    let inv_max = 1.0f32 / max.to_f32()
+    let inv_half = if half > 0u32 { 1.0f32 / half.to_f32() } else { 1.0f32 }
+
+    let seen = Vec.filled<bool>(vcount, false)
+    let out = Vec.filled<math.Vec4>(vcount, math.Vec4.ZERO)
+    let block_index = 0u64
+    let fi = 0u64
+    while fi < lvls[0].faces.len() {
+        let fv0: [u32] = lvls[0].faces[fi].view_of()
+        let is_quad = fv0.len() == 4u64
+        let loop_index = 0u64
+        while loop_index < fv0.len() {
+            if block_index >= quad_count {
+                return .Ok(false)
+            }
+            let block_start_quad = block_index * per_corner
+            block_index += 1u64
+            let ordinal = 0u64
+            while ordinal < per_corner {
+                let quad_base = (block_start_quad + ordinal) * 4u64
+                let corner = loop_index.to_u32()
+                let off0 = if is_quad {
+                    osl_corner_offset(corner)
+                } else {
+                    (0u32, 0u32)
+                }
+                let patch: u64 = if is_quad { 0u64 } else { loop_index }
+                let start: u32 = if is_quad { corner } else { 0u32 }
+                let x: u32 = off0.0
+                let y: u32 = off0.1
+                let depth_left = levels - 1u32
+                while depth_left > 0u32 {
+                    depth_left -= 1u32
+                    let depth = depth_left.to_u64()
+                    let child = ((ordinal >> (2u64 * depth)) & 3u64).to_u32()
+                    start = (start + child) & 3u32
+                    let coff = osl_corner_offset(start)
+                    x = 2u32 * x + coff.0
+                    y = 2u32 * y + coff.1
+                }
+                let pos_in_quad = 0u64
+                while pos_in_quad < 4u64 {
+                    let vid = mesh.topology.indices[quad_base + pos_in_quad]
+                    let vi = vid.to_u64()
+                    if vi >= vcount {
+                        return .Ok(false)
+                    }
+                    if !seen[vi] {
+                        let comb = (start + pos_in_quad.to_u32()) & 3u32
+                        let coff = osl_corner_offset(comb)
+                        let ix = x + coff.0
+                        let iy = y + coff.1
+                        if is_quad {
+                            let pt_opt = osl_eval_adaptive_point(
+                                lvls.view_of(),
+                                q,
+                                0u64,
+                                fi,
+                                ix.to_f32() * inv_max,
+                                iy.to_f32() * inv_max,
+                                coarse_pos,
+                            )
+                            let .Some(p) = pt_opt else {
+                                return .Ok(false)
+                            }
+                            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                                return .Ok(false)
+                            }
+                            seen[vi] = true
+                            out[vi] = math.Vec4.new(p[0], p[1], p[2], 1.0f32)
+                        } else {
+                            if levels < 1u32 {
+                                return .Ok(false)
+                            }
+                            let qf1 = lvls[0].child_face_offsets[fi] + patch
+                            let pt_opt = osl_eval_adaptive_point(
+                                lvls.view_of(),
+                                q,
+                                1u64,
+                                qf1,
+                                ix.to_f32() * inv_half,
+                                iy.to_f32() * inv_half,
+                                coarse_pos,
+                            )
+                            let .Some(p) = pt_opt else {
+                                return .Ok(false)
+                            }
+                            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                                return .Ok(false)
+                            }
+                            seen[vi] = true
+                            out[vi] = math.Vec4.new(p[0], p[1], p[2], 1.0f32)
+                        }
+                    }
+                    pos_in_quad += 1u64
+                }
+                ordinal += 1u64
+            }
+            loop_index += 1u64
+        }
+        fi += 1u64
+    }
+    if osl_has_false(seen) {
+        return .Ok(false)
+    }
+    let uploaded = engine.upload_owned(move out)?
+    mesh = mesh.with_positions(engine, uploaded)?
+    return .Ok(true)
+}

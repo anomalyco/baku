@@ -1,0 +1,209 @@
+namespace ba_hair_gpu
+
+// Inextensible guide rods for Baku. Head-local rest coordinates, world-space
+// motion and contact. No graphics adapter is acquired on the data/validation path.
+
+/// Default uniform segment count for the fixed-layout Guide helper.
+pub const SEGMENTS: u64 = 32u64
+pub const POINTS: u64 = 33u64
+
+priv fn lib_bounded3(p: [f32; 3], limit: f32) -> bool {
+    std.f32.is_finite(p[0]) && std.f32.abs(p[0]) <= limit
+        && std.f32.is_finite(p[1]) && std.f32.abs(p[1]) <= limit
+        && std.f32.is_finite(p[2]) && std.f32.abs(p[2]) <= limit
+}
+
+priv fn lib_quat_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    let c = std.f32.cos(half)
+    [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+/// Poses are sampled in metres. Quaternion order is x, y, z, w. Keep collider
+/// indexing and radius fixed for a continuous take.
+pub struct Pose {
+    pub origin: [f32; 3]
+    pub rotation: [f32; 4]
+    /// Centre xyz, radius. All components in world metres.
+    pub spheres: Vec<[f32; 4]>
+    /// World-space air velocity, m/s.
+    pub wind: [f32; 3]
+}
+
+pub fn Pose.default() -> Pose {
+    Pose {
+        origin: [0.0f32, 0.0f32, 0.0f32]
+        rotation: q_identity()
+        spheres: Vec.new<[f32; 4]>()
+        wind: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn Pose.validate(p: Pose) fails { Error } {
+    let q = p.rotation
+    if !q_is_finite(q)
+        || std.f32.abs(q_len2(q) - 1.0f32) > 1.0e-3f32
+        || !lib_bounded3(p.origin, 100.0f32)
+        || !lib_bounded3(p.wind, 150.0f32)
+    {
+        fail err_invalid("non-finite/out-of-range pose or non-unit orientation")
+    }
+    for i in 0u64..p.spheres.len() {
+        let s = p.spheres[i]
+        if !lib_bounded3([s[0], s[1], s[2]], 100.0f32) {
+            fail err_invalid("invalid sphere set")
+        }
+        if !(s[3] >= 0.002f32 && s[3] <= 3.0f32) {
+            fail err_invalid("invalid sphere set")
+        }
+    }
+}
+
+pub fn Pose.world_point(p: Pose, point: [f32; 3]) -> [f32; 3] {
+    let q = q_norm(p.rotation)
+    v3_add(q_mul_v3(q, point), p.origin)
+}
+
+pub fn Pose.local_point(p: Pose, point: [f32; 3]) -> [f32; 3] {
+    let q = q_norm(p.rotation)
+    q_mul_v3(q_conj(q), v3_sub(point, p.origin))
+}
+
+/// Head-local rest curve and the rest roll of the cross-section at each edge.
+/// Each roll is an incremental axial angle in radians, after parallel transport.
+pub struct Guide {
+    pub points: [[f32; 3]; 33]
+    pub roll: [f32; 32]
+}
+
+pub fn Guide.new(points: [[f32; 3]; 33], roll: [f32; 32]) -> Guide {
+    Guide { points, roll }
+}
+
+pub fn Guide.validate(g: Guide) fails { Error } {
+    for i in 0u64..33u64 {
+        if !lib_bounded3(g.points[i], 4.0f32) {
+            fail err_invalid("invalid rest coordinates or roll")
+        }
+    }
+    for i in 0u64..32u64 {
+        let r = g.roll[i]
+        if !std.f32.is_finite(r) || std.f32.abs(r) > std.f32.PI {
+            fail err_invalid("invalid rest coordinates or roll")
+        }
+    }
+    for i in 0u64..32u64 {
+        let d = v3_distance(g.points[i + 1u64], g.points[i])
+        if !(d >= 0.0001f32 && d <= 0.25f32) {
+            fail err_invalid("edge length must be 0.1-250 mm")
+        }
+    }
+}
+
+/// Reference relative material frames, as quaternions. Multiplying
+/// them from root to tip reconstructs every rest tangent.
+pub fn Guide.intrinsic(g: Guide) -> [[f32; 4]; 32] fails { Error } {
+    g.validate()?
+    let out: [[f32; 4]; 32] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 32]
+    let prev: [f32; 4] = q_identity()
+    for i in 0u64..32u64 {
+        let t = v3_normalize(v3_sub(g.points[i + 1u64], g.points[i]))
+        let from = q_mul_v3(prev, [0.0f32, 0.0f32, 1.0f32])
+        let axis = v3_cross(from, t)
+        let swing: [f32; 4] = if v3_len_sq(axis) > 1.0e-14f32 {
+            lib_quat_from_axis_angle(v3_normalize(axis), std.f32.atan2(v3_len(axis), v3_dot(from, t)))
+        } else if v3_dot(from, t) < 0.0f32 {
+            lib_quat_from_axis_angle(q_mul_v3(prev, [1.0f32, 0.0f32, 0.0f32]), std.f32.PI)
+        } else {
+            q_identity()
+        }
+        let next = q_norm(q_mul(q_mul(swing, prev), q_from_rot_z(g.roll[i])))
+        let delta = q_norm(q_mul(q_conj(prev), next))
+        prev = next
+        out[i] = delta
+    }
+    out
+}
+
+/// Minimum centre distance of a moving point to a moving sphere over a
+/// linear interval. This includes an interior closest approach, not just endpoints.
+pub fn swept_distance(a: [f32; 3], b: [f32; 3], c0: [f32; 3], c1: [f32; 3]) -> f32 {
+    let x = v3_sub(a, c0)
+    let v = v3_sub(v3_sub(b, c1), x)
+    let denom = std.f32.max(v3_len_sq(v), 1.0e-20f32)
+    let t = std.f32.clamp(-v3_dot(x, v) / denom, 0.0f32, 1.0f32)
+    v3_len(v3_add(x, v3_scale(v, t)))
+}
+
+/// Classification for the entire segment swept between two linear samples,
+/// with a linearly translating sphere of constant radius. A budget limit
+/// produces Unresolved, never a false certificate.
+@derive(Copy, Eq, Show)
+pub enum Contact {
+    Clear
+    Hit
+    Unresolved
+}
+
+priv fn lib_dist2(e: [[f32; 3]; 2]) -> f32 {
+    let d = v3_sub(e[1], e[0])
+    let denom = std.f32.max(v3_len_sq(d), 1.0e-20f32)
+    let t = std.f32.clamp(-v3_dot(e[0], d) / denom, 0.0f32, 1.0f32)
+    v3_len_sq(v3_add(e[0], v3_scale(d, t)))
+}
+
+priv fn lib_swept_test(a: [[f32; 3]; 2], b: [[f32; 3]; 2], da: f32, db: f32, r2: f32, remaining: u32) -> Contact {
+    if da < r2 || db < r2 {
+        return Contact.Hit
+    }
+    let travel = std.f32.max(v3_distance_sq(a[0], b[0]), v3_distance_sq(a[1], b[1]))
+    if std.f32.min(da, db) - 0.25f32 * travel >= r2 {
+        return Contact.Clear
+    }
+    if remaining == 0u32 {
+        return Contact.Unresolved
+    }
+    let half: [[f32; 3]; 2] = [
+        v3_scale(v3_add(a[0], b[0]), 0.5f32),
+        v3_scale(v3_add(a[1], b[1]), 0.5f32),
+    ]
+    let dm = lib_dist2(half)
+    let left = lib_swept_test(a, half, da, dm, r2, remaining - 1u32)
+    if left == Contact.Hit {
+        return left
+    }
+    let right = lib_swept_test(half, b, dm, db, r2, remaining - 1u32)
+    if right == Contact.Clear {
+        left
+    } else {
+        right
+    }
+}
+
+/// Test in the translating sphere frame. For any fixed point on the edge,
+/// squared distance at intermediate time is the endpoint interpolation minus
+/// t(1-t)*|displacement|^2. The larger endpoint displacement bounds every
+/// interior displacement, so most time intervals are certified in one step.
+pub fn swept_segment(
+    start: [[f32; 3]; 2],
+    end: [[f32; 3]; 2],
+    center0: [f32; 3],
+    center1: [f32; 3],
+    radius: f32,
+) -> Contact {
+    if !std.f32.is_finite(radius)
+        || radius <= 0.0f32
+        || !lib_bounded3(start[0], 1024.0f32)
+        || !lib_bounded3(start[1], 1024.0f32)
+        || !lib_bounded3(end[0], 1024.0f32)
+        || !lib_bounded3(end[1], 1024.0f32)
+        || !lib_bounded3(center0, 1024.0f32)
+        || !lib_bounded3(center1, 1024.0f32)
+    {
+        return Contact.Unresolved
+    }
+    let a: [[f32; 3]; 2] = [v3_sub(start[0], center0), v3_sub(start[1], center0)]
+    let b: [[f32; 3]; 2] = [v3_sub(end[0], center1), v3_sub(end[1], center1)]
+    lib_swept_test(a, b, lib_dist2(a), lib_dist2(b), radius * radius, 12u32)
+}

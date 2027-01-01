@@ -1,8 +1,8 @@
-# Pinned Blood compiler for pure-Blood ba and ba-daemon.
+# Pinned Blood compiler for pure-Blood Baku (ba, ba-daemon, libba_ffi, and workspace packages).
 # Keep `version` in sync with EXPECTED_BLOOD_VERSION in
-# crates/ba-commands/src/blood_compile.rs and blood/ba/blood_compile.blood.
-version = "0.0.28"
-linux_x86_64_sha256 = "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
-linux_arm64_sha256 = "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
-macos_arm64_sha256 = "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
-windows_x86_64_sha256 = "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+# blood/ba/blood_compile.blood and blood/ba-commands/infra/blood_compile.blood.
+version = "0.0.30"
+linux_x86_64_sha256 = "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+linux_arm64_sha256 = "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387"
+macos_arm64_sha256 = "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
+windows_x86_64_sha256 = "cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec"

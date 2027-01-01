@@ -1,0 +1,1048 @@
+namespace ba_core.cycles_live
+
+// First-class zero-copy GPU VRAM mesh leases for ba-cycles-worker.
+// Matches native/ba-cycles-worker external.cpp / external_metal.mm / timeline.h,
+// the live.cpp lease release line, control.cpp lease command, and
+// ba_core.os_vk_lease_* / os_metal_lease_*.
+
+@derive(Copy, Eq, Show)
+pub enum LeaseBackend {
+    VulkanOpaqueFd
+    MetalShared
+}
+
+@derive(Eq, Show)
+pub struct ExternalLeaseDesc {
+    pub backend: LeaseBackend
+    pub memory_fd: i32
+    pub semaphore_fd: i32
+    pub device_uuid: [u8; 16]
+    pub registry_id: u64
+    pub shared_event_ptr: u64
+    pub shared_event_value: u64
+    pub vertices: u32
+    pub triangles: u32
+    pub bytes: u64
+    pub value: u64
+    pub lease_id: u64 = 0u64
+}
+
+pub fn ExternalLeaseDesc.validate(d: ExternalLeaseDesc) -> Result<(), ba_core.Error> {
+    let max_vertices: u64 = std.i32.MAX.to_u64()
+    let max_triangles: u64 = (std.i32.MAX / 3i32).to_u64()
+    if d.vertices.to_u64() > max_vertices {
+        return .Err(ba_core.err("invalid lease integer"))
+    }
+    if d.triangles.to_u64() > max_triangles {
+        return .Err(ba_core.err("invalid lease integer"))
+    }
+    let pos_bytes = match ba_core.checked_mul_u64(d.vertices.to_u64(), 16u64) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("wrong lease size or topology"))
+    }
+    let tri_bytes = match ba_core.checked_mul_u64(d.triangles.to_u64(), 12u64) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("wrong lease size or topology"))
+    }
+    let needed = match ba_core.checked_add_u64(pos_bytes, tri_bytes) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("wrong lease size or topology"))
+    }
+    if d.bytes < needed {
+        return .Err(ba_core.err("wrong lease size or topology"))
+    }
+    if d.value < 1u64 {
+        return .Err(ba_core.err("invalid lease fence"))
+    }
+    if d.memory_fd < 0i32 {
+        return .Err(ba_core.err("invalid memory FD"))
+    }
+    match d.backend {
+        .VulkanOpaqueFd => {
+            if d.semaphore_fd < 0i32 {
+                return .Err(ba_core.err("invalid lease integer"))
+            }
+            .Ok(())
+        }
+        .MetalShared => {
+            if d.value != 1u64 {
+                return .Err(ba_core.err("invalid Metal release value"))
+            }
+            if d.bytes == 0u64 || (d.bytes % 16384u64) != 0u64 {
+                return .Err(ba_core.err("invalid Metal lease size or alignment"))
+            }
+            if d.registry_id == 0u64 {
+                return .Err(ba_core.err("wrong Metal device"))
+            }
+            .Ok(())
+        }
+    }
+}
+
+pub fn ExternalLeaseDesc.to_worker_value(d: ExternalLeaseDesc) -> Result<std.json.Value, ba_core.Error> {
+    d.validate()?
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("memory_fd", ba_core.j_u64(d.memory_fd.to_u64())))
+    pairs.push(("bytes", ba_core.j_u64(d.bytes)))
+    pairs.push(("vertices", ba_core.j_u64(d.vertices.to_u64())))
+    pairs.push(("triangles", ba_core.j_u64(d.triangles.to_u64())))
+    pairs.push(("value", ba_core.j_u64(d.value)))
+    match d.backend {
+        .VulkanOpaqueFd => {
+            pairs.push(("semaphore_fd", ba_core.j_u64(d.semaphore_fd.to_u64())))
+            pairs.push(("uuid", ba_core.j_str(ba_core.hex_encode_lower(d.device_uuid))))
+        }
+        .MetalShared => {
+            pairs.push(("registry_id", ba_core.j_u64(d.registry_id)))
+        }
+    }
+    .Ok(ba_core.j_obj(move pairs))
+}
+
+pub fn ExternalLeaseDesc.to_worker_json(d: ExternalLeaseDesc) -> Result<str, ba_core.Error> {
+    let value = d.to_worker_value()?
+    .Ok(ba_core.j_encode(value))
+}
+
+pub fn ExternalLeaseDesc.keep_fds(d: ExternalLeaseDesc) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(2u64)
+    out.push(d.memory_fd)
+    match d.backend {
+        .VulkanOpaqueFd => {
+            out.push(d.semaphore_fd)
+        }
+        .MetalShared => {}
+    }
+    out
+}
+
+// Packed BaExternal mesh layout verified against
+// patches/cycles-5.3-worker.patch and device/ba_external.h:
+//   vertices  * 12 bytes packed_float3 x,y,z
+//   triangles * 12 bytes uint3 indices at offset vertices * 12
+//   vertices  *  4 bytes oct16 signed normal at offset (vertices + triangles) * 12
+// Total bytes = vertices * 16 + triangles * 12, the exact external.cpp bound.
+
+pub fn lease_packed_bytes(vertices: u64, triangles: u64) -> Result<u64, ba_core.Error> {
+    let pos_bytes = match ba_core.checked_mul_u64(vertices, 16u64) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("lease packed byte count overflow"))
+    }
+    let tri_bytes = match ba_core.checked_mul_u64(triangles, 12u64) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("lease packed byte count overflow"))
+    }
+    match ba_core.checked_add_u64(pos_bytes, tri_bytes) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("lease packed byte count overflow"))
+    }
+}
+
+priv fn cll_oct_sign(mag: f32, sign_source: f32) -> f32 {
+    if sign_source < 0.0f32 {
+        return 0.0f32 - mag
+    }
+    mag
+}
+
+priv fn cll_pack_oct_component(x: f32) -> u32 {
+    std.f32.clamp(x * 32767.5f32 + 32768.0f32, 0.0f32, 65535.0f32).to_u32()
+}
+
+priv fn cll_pack_oct_normal(n: [f32; 3]) -> u32 {
+    let x = n[0]
+    let y = n[1]
+    let z = n[2]
+    let length = x * x + y * y + z * z
+    if length <= 0.0f32 || !std.f32.is_finite(length) {
+        let u_oct = cll_pack_oct_component(0.0f32)
+        let v_oct = cll_pack_oct_component(1.0f32)
+        return u_oct | (v_oct << 16u32)
+    }
+    let inv = 1.0f32 / (std.f32.abs(x) + std.f32.abs(y) + std.f32.abs(z) + 0.000001f32)
+    let ou = x * inv
+    let ov = y * inv
+    let u: f32 = if z < 0.0f32 {
+        cll_oct_sign(1.0f32 - std.f32.abs(ov), ou)
+    } else {
+        ou
+    }
+    let v: f32 = if z < 0.0f32 {
+        cll_oct_sign(1.0f32 - std.f32.abs(ou), ov)
+    } else {
+        ov
+    }
+    cll_pack_oct_component(u) | (cll_pack_oct_component(v) << 16u32)
+}
+
+priv fn cll_pack_into(
+    positions: [[f32; 3]],
+    indices: [[u32; 3]],
+    mut out: Vec<u8>,
+) -> Result<(), ba_core.Error> {
+    let nv = positions.len()
+    let nt = indices.len()
+    if nv > std.i32.MAX.to_u64() {
+        return .Err(ba_core.err("lease mesh vertex count exceeds i32 range"))
+    }
+    if nt > (std.i32.MAX / 3i32).to_u64() {
+        return .Err(ba_core.err("lease mesh triangle count exceeds i32/3 range"))
+    }
+    let pi: u64 = 0u64
+    while pi < nv {
+        let p = positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(ba_core.err("lease mesh position is not finite"))
+        }
+        pi += 1u64
+    }
+    let normals = Vec.filled<[f32; 3]>(nv, [0.0f32, 0.0f32, 0.0f32])
+    let ti: u64 = 0u64
+    while ti < nt {
+        let tri = indices[ti]
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            return .Err(ba_core.err("lease mesh index out of range"))
+        }
+        let a = positions[i0]
+        let b = positions[i1]
+        let c = positions[i2]
+        let e1x = b[0] - a[0]
+        let e1y = b[1] - a[1]
+        let e1z = b[2] - a[2]
+        let e2x = c[0] - a[0]
+        let e2y = c[1] - a[1]
+        let e2z = c[2] - a[2]
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        let na = normals[i0]
+        normals[i0] = [na[0] + nx, na[1] + ny, na[2] + nz]
+        let nb = normals[i1]
+        normals[i1] = [nb[0] + nx, nb[1] + ny, nb[2] + nz]
+        let nc = normals[i2]
+        normals[i2] = [nc[0] + nx, nc[1] + ny, nc[2] + nz]
+        ti += 1u64
+    }
+    let total = lease_packed_bytes(nv, nt)?
+    out.clear()
+    let i: u64 = 0u64
+    while i < nv {
+        let p = positions[i]
+        ba_core.push_f32_le(mut out, p[0])
+        ba_core.push_f32_le(mut out, p[1])
+        ba_core.push_f32_le(mut out, p[2])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < nt {
+        let tri = indices[j]
+        ba_core.push_u32_le(mut out, tri[0])
+        ba_core.push_u32_le(mut out, tri[1])
+        ba_core.push_u32_le(mut out, tri[2])
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < nv {
+        let word = cll_pack_oct_normal(normals[k])
+        ba_core.push_u32_le(mut out, word)
+        k += 1u64
+    }
+    if out.len() != total {
+        return .Err(ba_core.err("lease packed mesh length mismatch"))
+    }
+    .Ok(())
+}
+
+pub fn pack_lease_mesh(positions: [[f32; 3]], indices: [[u32; 3]]) -> Result<Vec<u8>, ba_core.Error> {
+    let total = lease_packed_bytes(positions.len(), indices.len())?
+    let out = Vec.with_capacity<u8>(total)
+    cll_pack_into(positions, indices, mut out)?
+    .Ok(out)
+}
+
+pub fn pack_lease_mesh_into(
+    positions: [[f32; 3]],
+    indices: [[u32; 3]],
+    mut out: Vec<u8>,
+) -> Result<(), ba_core.Error> {
+    cll_pack_into(positions, indices, mut out)
+}
+
+pub struct ExternalLease {
+    pub backend: LeaseBackend
+    pub owned: bool
+    pub handle: u64
+    pub memory_fd: i32
+    pub semaphore_fd: i32
+    pub alloc_bytes: u64
+    pub device_uuid: [u8; 16]
+    pub registry_id: u64
+    pub shared_event_ptr: u64
+    pub shared_event_value: u64
+    pub value: u64
+    pub last_vertices: u32
+    pub last_triangles: u32
+    pub destroyed: bool
+    pub lease_id: u64 = 0u64
+    pub owner_token: u64 = 0u64
+}
+
+priv fn cll_alloc_owner_token() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs } {
+    let tok = ba_core.os_flag_alloc(1u64)
+    if tok == 0u64 {
+        return .Err(ba_core.err("lease owner token allocation failed"))
+    }
+    .Ok(tok)
+}
+
+priv fn cll_lease_alive(tok: u64) -> bool needs { ba_core.CoreOs } {
+    tok != 0u64 && ba_core.os_flag_load(tok) == 1u64
+}
+
+priv fn cll_desc_from(l: ExternalLease, vertices: u32, triangles: u32, value: u64) -> ExternalLeaseDesc {
+    let uuid: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        uuid[i] = l.device_uuid[i]
+        i += 1u64
+    }
+    ExternalLeaseDesc {
+        backend: l.backend
+        memory_fd: l.memory_fd
+        semaphore_fd: l.semaphore_fd
+        device_uuid: uuid
+        registry_id: l.registry_id
+        shared_event_ptr: l.shared_event_ptr
+        shared_event_value: l.shared_event_value
+        vertices: vertices
+        triangles: triangles
+        bytes: l.alloc_bytes
+        value: value
+        lease_id: l.lease_id
+    }
+}
+
+priv fn cll_check_topology_bytes(vertices: u32, triangles: u32, alloc_bytes: u64) -> Result<u64, ba_core.Error> {
+    if vertices.to_u64() > std.i32.MAX.to_u64() {
+        return .Err(ba_core.err("invalid lease integer"))
+    }
+    if triangles.to_u64() > (std.i32.MAX / 3i32).to_u64() {
+        return .Err(ba_core.err("invalid lease integer"))
+    }
+    let needed = lease_packed_bytes(vertices.to_u64(), triangles.to_u64())?
+    if needed > alloc_bytes {
+        return .Err(ba_core.err("wrong lease size or topology"))
+    }
+    .Ok(needed)
+}
+
+pub fn ExternalLease.allocate(min_bytes: u64) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    if std.os.linux() {
+        return ExternalLease.allocate_vulkan(min_bytes)
+    }
+    if std.os.macos() {
+        return ExternalLease.allocate_metal(min_bytes)
+    }
+    .Err(ba_core.err("external leases unsupported on this platform"))
+}
+
+pub fn ExternalLease.allocate_vulkan(min_bytes: u64) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    if min_bytes == 0u64 {
+        return .Err(ba_core.err("invalid Vulkan lease size"))
+    }
+    let lease = ba_core.os_vk_lease_create(min_bytes)?
+    let uuid: [u8; 16] = [0u8; 16]
+    if lease.uuid.len() < 16u64 {
+        let _ = ba_core.os_vk_lease_destroy(lease.handle)
+        let _ = ba_core.os_fd_close(lease.mem_fd)
+        let _ = ba_core.os_fd_close(lease.sem_fd)
+        return .Err(ba_core.err("Vulkan lease device UUID length mismatch"))
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        uuid[i] = lease.uuid[i]
+        i += 1u64
+    }
+    let owner_token = match cll_alloc_owner_token() {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = ba_core.os_vk_lease_destroy(lease.handle)
+            let _ = ba_core.os_fd_close(lease.mem_fd)
+            let _ = ba_core.os_fd_close(lease.sem_fd)
+            return .Err(e)
+        }
+    }
+    .Ok(ExternalLease {
+        backend: .VulkanOpaqueFd
+        owned: true
+        handle: lease.handle
+        memory_fd: lease.mem_fd
+        semaphore_fd: lease.sem_fd
+        alloc_bytes: lease.alloc_bytes
+        device_uuid: uuid
+        registry_id: 0u64
+        shared_event_ptr: 0u64
+        shared_event_value: 0u64
+        value: 0u64
+        last_vertices: 0u32
+        last_triangles: 0u32
+        destroyed: false
+        lease_id: ba_core.next_id()
+        owner_token: owner_token
+    })
+}
+
+pub fn ExternalLease.allocate_metal(min_bytes: u64) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    if min_bytes == 0u64 {
+        return .Err(ba_core.err("invalid Metal lease size"))
+    }
+    let lease = ba_core.os_metal_lease_create(min_bytes)?
+    let owner_token = match cll_alloc_owner_token() {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = ba_core.os_metal_lease_destroy(lease.handle)
+            let _ = ba_core.os_fd_close(lease.fd)
+            return .Err(e)
+        }
+    }
+    .Ok(ExternalLease {
+        backend: .MetalShared
+        owned: true
+        handle: lease.handle
+        memory_fd: lease.fd
+        semaphore_fd: -1i32
+        alloc_bytes: lease.alloc_bytes
+        device_uuid: [0u8; 16]
+        registry_id: lease.registry_id
+        shared_event_ptr: 0u64
+        shared_event_value: 0u64
+        value: 0u64
+        last_vertices: 0u32
+        last_triangles: 0u32
+        destroyed: false
+        lease_id: ba_core.next_id()
+        owner_token: owner_token
+    })
+}
+
+pub fn ExternalLease.from_borrowed_vulkan(
+    memory_fd: i32,
+    semaphore_fd: i32,
+    device_uuid: [u8; 16],
+    alloc_bytes: u64,
+    value: u64,
+) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    if memory_fd < 0i32 || semaphore_fd < 0i32 {
+        return .Err(ba_core.err("invalid lease integer"))
+    }
+    if value < 1u64 {
+        return .Err(ba_core.err("invalid lease fence"))
+    }
+    let mdup = ba_core.os_fd_dup_cloexec(memory_fd)?
+    let sdup = match ba_core.os_fd_dup_cloexec(semaphore_fd) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            let _ = ba_core.os_fd_close(mdup)
+            return .Err(e)
+        }
+    }
+    let owner_token = match cll_alloc_owner_token() {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = ba_core.os_fd_close(mdup)
+            let _ = ba_core.os_fd_close(sdup)
+            return .Err(e)
+        }
+    }
+    .Ok(ExternalLease {
+        backend: .VulkanOpaqueFd
+        owned: false
+        handle: 0u64
+        memory_fd: mdup
+        semaphore_fd: sdup
+        alloc_bytes: alloc_bytes
+        device_uuid: device_uuid
+        registry_id: 0u64
+        shared_event_ptr: 0u64
+        shared_event_value: 0u64
+        value: value
+        last_vertices: 0u32
+        last_triangles: 0u32
+        destroyed: false
+        lease_id: ba_core.next_id()
+        owner_token: owner_token
+    })
+}
+
+pub fn ExternalLease.from_borrowed_metal(
+    memory_fd: i32,
+    registry_id: u64,
+    alloc_bytes: u64,
+    shared_event_ptr: u64,
+    shared_event_value: u64,
+) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    if memory_fd < 0i32 {
+        return .Err(ba_core.err("invalid memory FD"))
+    }
+    if registry_id == 0u64 {
+        return .Err(ba_core.err("wrong Metal device"))
+    }
+    if alloc_bytes == 0u64 || (alloc_bytes % 16384u64) != 0u64 {
+        return .Err(ba_core.err("invalid Metal lease size or alignment"))
+    }
+    let mdup = ba_core.os_fd_dup_cloexec(memory_fd)?
+    let owner_token = match cll_alloc_owner_token() {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = ba_core.os_fd_close(mdup)
+            return .Err(e)
+        }
+    }
+    .Ok(ExternalLease {
+        backend: .MetalShared
+        owned: false
+        handle: 0u64
+        memory_fd: mdup
+        semaphore_fd: -1i32
+        alloc_bytes: alloc_bytes
+        device_uuid: [0u8; 16]
+        registry_id: registry_id
+        shared_event_ptr: shared_event_ptr
+        shared_event_value: shared_event_value
+        value: 1u64
+        last_vertices: 0u32
+        last_triangles: 0u32
+        destroyed: false
+        lease_id: ba_core.next_id()
+        owner_token: owner_token
+    })
+}
+
+pub fn ExternalLease.from_borrowed_vulkan_desc(d: ExternalLeaseDesc) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    d.validate()?
+    match d.backend {
+        .VulkanOpaqueFd => {}
+        .MetalShared => return .Err(ba_core.err("lease backend is not Vulkan OPAQUE_FD"))
+    }
+    let lease = ExternalLease.from_borrowed_vulkan(d.memory_fd, d.semaphore_fd, d.device_uuid, d.bytes, d.value)?
+    .Ok(lease)
+}
+
+pub fn ExternalLease.from_borrowed_metal_desc(d: ExternalLeaseDesc) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    d.validate()?
+    match d.backend {
+        .MetalShared => {}
+        .VulkanOpaqueFd => return .Err(ba_core.err("lease backend is not Metal shared"))
+    }
+    let lease = ExternalLease.from_borrowed_metal(d.memory_fd, d.registry_id, d.bytes, d.shared_event_ptr, d.shared_event_value)?
+    .Ok(lease)
+}
+
+pub fn ExternalLease.from_desc(d: ExternalLeaseDesc) -> Result<ExternalLease, ba_core.Error> needs { ba_core.CoreOs } {
+    match d.backend {
+        .VulkanOpaqueFd => ExternalLease.from_borrowed_vulkan_desc(d)
+        .MetalShared => ExternalLease.from_borrowed_metal_desc(d)
+    }
+}
+
+pub fn ExternalLease.upload_packed(
+    mut l: ExternalLease,
+    data: [u8],
+    vertices: u32,
+    triangles: u32,
+) -> Result<ExternalLeaseDesc, ba_core.Error> needs { ba_core.CoreOs } {
+    if l.destroyed || !cll_lease_alive(l.owner_token) {
+        return .Err(ba_core.err("lease has been destroyed"))
+    }
+    if !l.owned || l.handle == 0u64 {
+        return .Err(ba_core.err("borrowed lease allocation is immutable"))
+    }
+    let needed = cll_check_topology_bytes(vertices, triangles, l.alloc_bytes)?
+    if data.len() < needed {
+        return .Err(ba_core.err("lease upload shorter than packed mesh"))
+    }
+    if data.len() > l.alloc_bytes {
+        return .Err(ba_core.err("lease upload exceeds allocation"))
+    }
+    match l.backend {
+        .VulkanOpaqueFd => {
+            let next_value = match ba_core.checked_add_u64(l.value, 1u64) {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("timeline fence overflow"))
+            }
+            ba_core.os_vk_lease_upload_and_signal(l.handle, data, 0u64, next_value)?
+            l.value = next_value
+            l.last_vertices = vertices
+            l.last_triangles = triangles
+            let desc = cll_desc_from(l, vertices, triangles, next_value)
+            desc.validate()?
+            .Ok(desc)
+        }
+        .MetalShared => {
+            ba_core.os_metal_lease_write(l.handle, data, 0u64)?
+            l.value = 1u64
+            l.last_vertices = vertices
+            l.last_triangles = triangles
+            let desc = cll_desc_from(l, vertices, triangles, 1u64)
+            desc.validate()?
+            .Ok(desc)
+        }
+    }
+}
+
+pub fn ExternalLease.upload_mesh(
+    mut l: ExternalLease,
+    positions: [[f32; 3]],
+    indices: [[u32; 3]],
+) -> Result<ExternalLeaseDesc, ba_core.Error> needs { ba_core.CoreOs } {
+    let packed = pack_lease_mesh(positions, indices)?
+    let vertices = positions.len().to_u32()
+    let triangles = indices.len().to_u32()
+    l.upload_packed(packed.view_of(), vertices, triangles)
+}
+
+pub fn ExternalLease.signal_ready(
+    mut l: ExternalLease,
+    vertices: u32,
+    triangles: u32,
+) -> Result<ExternalLeaseDesc, ba_core.Error> needs { ba_core.CoreOs } {
+    if l.destroyed || !cll_lease_alive(l.owner_token) {
+        return .Err(ba_core.err("lease has been destroyed"))
+    }
+    cll_check_topology_bytes(vertices, triangles, l.alloc_bytes)?
+    match l.backend {
+        .VulkanOpaqueFd => {
+            if !l.owned || l.handle == 0u64 {
+                if l.value < 1u64 {
+                    return .Err(ba_core.err("borrowed Vulkan lease has no signaled fence value"))
+                }
+                l.last_vertices = vertices
+                l.last_triangles = triangles
+                let desc = cll_desc_from(l, vertices, triangles, l.value)
+                desc.validate()?
+                return .Ok(desc)
+            }
+            let next_value = match ba_core.checked_add_u64(l.value, 1u64) {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("timeline fence overflow"))
+            }
+            ba_core.os_vk_lease_signal(l.handle, next_value)?
+            l.value = next_value
+            l.last_vertices = vertices
+            l.last_triangles = triangles
+            let desc = cll_desc_from(l, vertices, triangles, next_value)
+            desc.validate()?
+            .Ok(desc)
+        }
+        .MetalShared => {
+            l.value = 1u64
+            l.last_vertices = vertices
+            l.last_triangles = triangles
+            let desc = cll_desc_from(l, vertices, triangles, 1u64)
+            desc.validate()?
+            .Ok(desc)
+        }
+    }
+}
+
+pub fn ExternalLease.describe(l: ExternalLease, vertices: u32, triangles: u32) -> Result<ExternalLeaseDesc, ba_core.Error> needs { ba_core.CoreOs } {
+    if l.destroyed || !cll_lease_alive(l.owner_token) {
+        return .Err(ba_core.err("lease has been destroyed"))
+    }
+    cll_check_topology_bytes(vertices, triangles, l.alloc_bytes)?
+    let desc = cll_desc_from(l, vertices, triangles, l.value)
+    desc.validate()?
+    .Ok(desc)
+}
+
+pub fn ExternalLease.wait_producer(desc: ExternalLeaseDesc) -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    match desc.backend {
+        .VulkanOpaqueFd => .Ok(())
+        .MetalShared => {
+            if desc.shared_event_ptr != 0u64 {
+                ba_core.os_metal_shared_event_wait(desc.shared_event_ptr, desc.shared_event_value)?
+            }
+            .Ok(())
+        }
+    }
+}
+
+pub fn ExternalLease.destroy(mut l: ExternalLease) needs { ba_core.CoreOs } {
+    if l.destroyed {
+        return
+    }
+    l.destroyed = true
+    let tok = l.owner_token
+    l.owner_token = 0u64
+    if tok == 0u64 || ba_core.os_flag_fetch_add(tok, 1u64) != 1u64 {
+        l.handle = 0u64
+        l.memory_fd = -1i32
+        l.semaphore_fd = -1i32
+        return
+    }
+    if l.owned && l.handle != 0u64 {
+        match l.backend {
+            .VulkanOpaqueFd => {
+                let _ = ba_core.os_vk_lease_destroy(l.handle)
+            }
+            .MetalShared => {
+                let _ = ba_core.os_metal_lease_destroy(l.handle)
+            }
+        }
+        l.handle = 0u64
+    }
+    if l.memory_fd >= 0i32 {
+        let _ = ba_core.os_fd_close(l.memory_fd)
+        l.memory_fd = -1i32
+    }
+    if l.semaphore_fd >= 0i32 {
+        let _ = ba_core.os_fd_close(l.semaphore_fd)
+        l.semaphore_fd = -1i32
+    }
+    ba_core.os_flag_free(tok)
+}
+
+// ---------------------------------------------------------------------------
+// ba_core.ports lease descriptor conversions
+// ---------------------------------------------------------------------------
+
+pub fn ExternalLeaseDesc.to_port_lease(
+    d: ExternalLeaseDesc,
+    lease_id: u64,
+    generation: u64,
+) -> Result<ba_core.ports.ExternalLease, ba_core.Error> {
+    d.validate()?
+    let backing: ba_core.ports.LeaseBacking = match d.backend {
+        .VulkanOpaqueFd => ba_core.ports.LeaseBacking.VulkanOpaqueFd {
+            fd: d.memory_fd
+            size: d.bytes
+            memory_type_index: 0u32
+            allocation_size: d.bytes
+        }
+        .MetalShared => ba_core.ports.LeaseBacking.MetalSharedBuffer {
+            address: d.memory_fd.to_u64()
+            length: d.bytes
+            shared_event_ptr: d.shared_event_ptr
+            signal_value: d.shared_event_value
+        }
+    }
+    .Ok(ba_core.ports.ExternalLease {
+        lease_id: lease_id
+        generation: generation
+        byte_len: d.bytes
+        element_count: d.vertices.to_u64()
+        element_stride: 16u32
+        usage_flags: 0u32
+        backing: backing
+        event_value: d.value
+        status: ba_core.ports.LeaseStatus.Ready
+    })
+}
+
+pub fn ExternalLeaseDesc.from_port_lease(
+    lease: ba_core.ports.ExternalLease,
+    semaphore_fd: i32,
+    device_uuid: [u8; 16],
+    vertices: u32,
+    triangles: u32,
+    registry_id: u64,
+) -> Result<ExternalLeaseDesc, ba_core.Error> {
+    match lease.backing {
+        .VulkanOpaqueFd { fd, size, .. } => {
+            let bytes: u64 = if lease.byte_len > 0u64 { lease.byte_len } else { size }
+            let desc = ExternalLeaseDesc {
+                backend: .VulkanOpaqueFd
+                memory_fd: fd
+                semaphore_fd: semaphore_fd
+                device_uuid: device_uuid
+                registry_id: 0u64
+                shared_event_ptr: 0u64
+                shared_event_value: 0u64
+                vertices: vertices
+                triangles: triangles
+                bytes: bytes
+                value: lease.event_value
+                lease_id: 0u64
+            }
+            desc.validate()?
+            .Ok(desc)
+        }
+        .MetalSharedBuffer { address, length, shared_event_ptr, signal_value } => {
+            if address > std.i32.MAX.to_u64() {
+                return .Err(ba_core.err("Metal shared buffer lease does not carry an fd"))
+            }
+            let desc = ExternalLeaseDesc {
+                backend: .MetalShared
+                memory_fd: address.to_i32()
+                semaphore_fd: -1i32
+                device_uuid: [0u8; 16]
+                registry_id: registry_id
+                shared_event_ptr: shared_event_ptr
+                shared_event_value: signal_value
+                vertices: vertices
+                triangles: triangles
+                bytes: length
+                value: 1u64
+                lease_id: 0u64
+            }
+            desc.validate()?
+            .Ok(desc)
+        }
+        .MetalSharedEvent { .. } => .Err(ba_core.err("Metal shared event lease carries no buffer")),
+        .DmaBuf { .. } => .Err(ba_core.err("dma-buf lease cannot drive ba-cycles-worker")),
+        .DxgiSharedHandle { .. } => .Err(ba_core.err("DXGI shared handle lease cannot drive ba-cycles-worker")),
+        .HostMemory { .. } => .Err(ba_core.err("host memory lease cannot drive zero-copy ba-cycles-worker")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker response parsing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct LeaseWireStats {
+    pub host_readback_bytes: u64
+    pub vertices: u32
+    pub triangles: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeaseRelease {
+    pub released: u64
+    pub request_id: u64
+    pub stats: LeaseWireStats
+}
+
+pub struct LeaseWireRenderResult {
+    pub frame: LiveFrame
+    pub release: LeaseRelease
+    pub stats: LeaseWireStats
+}
+
+priv fn cll_last_line(text: str) -> str {
+    let lines = std.text.split(text, "\n")
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = std.text.trim(lines[i])
+        if line.len() > 0u64 {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+priv fn cll_stats_from_value(v: std.json.Value) -> Result<LeaseWireStats, ba_core.Error> {
+    let readback = match ba_core.j_get_u64(v, "host_readback_bytes") {
+        .Some(n) => n
+        .None => return .Err(ba_core.err("lease stats missing host_readback_bytes"))
+    }
+    let vertices = match ba_core.j_get_u64(v, "vertices") {
+        .Some(n) => n
+        .None => return .Err(ba_core.err("lease stats missing vertices"))
+    }
+    let triangles = match ba_core.j_get_u64(v, "triangles") {
+        .Some(n) => n
+        .None => return .Err(ba_core.err("lease stats missing triangles"))
+    }
+    if vertices > std.u32.MAX.to_u64() || triangles > std.u32.MAX.to_u64() {
+        return .Err(ba_core.err("lease stats count exceeds u32"))
+    }
+    .Ok(LeaseWireStats {
+        host_readback_bytes: readback
+        vertices: vertices.to_u32()
+        triangles: triangles.to_u32()
+    })
+}
+
+pub fn parse_lease_stats(text: str) -> Result<LeaseWireStats, ba_core.Error> {
+    let line = cll_last_line(text)
+    if line.len() == 0u64 {
+        return .Err(ba_core.err("empty lease stats response"))
+    }
+    let value = ba_core.j_parse(line)?
+    cll_stats_from_value(value)
+}
+
+pub fn parse_lease_release(text: str) -> Result<LeaseRelease, ba_core.Error> {
+    let line = cll_last_line(text)
+    if line.len() == 0u64 {
+        return .Err(ba_core.err("empty lease release response"))
+    }
+    let value = ba_core.j_parse(line)?
+    let released = match ba_core.j_get_u64(value, "released") {
+        .Some(n) => n
+        .None => return .Err(ba_core.err("lease release missing released"))
+    }
+    let request_id = match ba_core.j_get_u64(value, "request_id") {
+        .Some(n) => n
+        .None => return .Err(ba_core.err("lease release missing request_id"))
+    }
+    let stats_value = match ba_core.j_get(value, "stats") {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("lease release missing stats"))
+    }
+    let stats = cll_stats_from_value(stats_value)?
+    .Ok(LeaseRelease {
+        released: released
+        request_id: request_id
+        stats: stats
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot lease compatibility and live/one-shot rendering
+// ---------------------------------------------------------------------------
+
+priv fn cll_verify_snapshot(
+    snapshot: ba_scene_graph.Snapshot,
+    object_id: [u8; 16],
+    desc: ExternalLeaseDesc,
+) -> Result<(), ba_core.Error> {
+    let object = match snapshot.entity(object_id) {
+        .Some(e) => e
+        .None => return .Err(ba_core.err("lease object ${ba_core.id_to_hex(object_id)} not found in snapshot"))
+    }
+    let root = snapshot.root_record()
+    for entity in ba_core.scene.entities(snapshot) {
+        if !ba_scene_graph.h_is_null(entity.motion) {
+            return .Err(ba_core.err("incompatible mesh lease: scene motion blur"))
+        }
+    }
+    for mid in ba_core.scene.ids(snapshot, root.geometry) {
+        if snapshot.mesh(mid) is .Some(mesh) {
+            if !ba_scene_graph.h_is_null(mesh.deform) {
+                return .Err(ba_core.err("incompatible mesh lease: scene motion blur"))
+            }
+        }
+    }
+    if !ba_scene_graph.id_is_zero(object.geometry) {
+        if snapshot.mesh(object.geometry) is .Some(mesh) {
+            if mesh.vertices != desc.vertices || mesh.triangles != desc.triangles {
+                return .Err(ba_core.err("wrong lease size or topology"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn LiveRenderer.render_leased(
+    mut r: LiveRenderer,
+    snapshot: ba_scene_graph.Snapshot,
+    width: u32,
+    height: u32,
+    samples: u32,
+    object_id: [u8; 16],
+    desc: ExternalLeaseDesc,
+) -> Result<LeaseWireRenderResult, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    desc.validate()?
+    cll_verify_snapshot(snapshot, object_id, desc)?
+    ExternalLease.wait_producer(desc)?
+    let lease_value = desc.to_worker_value()?
+    let keep_fds = desc.keep_fds()
+    let result = r.submit_lease_with_id(snapshot, width, height, samples, ba_core.id_to_hex(object_id), lease_value, desc.lease_id, keep_fds)?
+    let readback = result.stats.host_readback_bytes
+    let nv = result.stats.vertices
+    let nt = result.stats.triangles
+    if nv > std.u32.MAX.to_u64() || nt > std.u32.MAX.to_u64() {
+        return .Err(ba_core.err("lease stats count exceeds u32"))
+    }
+    let revision = result.revision
+    let request_id = result.request_id
+    let frame = result.frame
+    let stats = LeaseWireStats {
+        host_readback_bytes: readback
+        vertices: nv.to_u32()
+        triangles: nt.to_u32()
+    }
+    .Ok(LeaseWireRenderResult {
+        frame: frame
+        release: LeaseRelease {
+            released: revision
+            request_id: request_id
+            stats: stats
+        }
+        stats: stats
+    })
+}
+
+pub fn render_leased_oneshot(
+    worker: str,
+    device: str,
+    snapshot: ba_scene_graph.Snapshot,
+    object_id: [u8; 16],
+    desc: ExternalLeaseDesc,
+    out_png: Option<str>,
+    out_exr: Option<str>,
+) -> Result<LeaseWireStats, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    desc.validate()?
+    cll_verify_snapshot(snapshot, object_id, desc)?
+    ExternalLease.wait_producer(desc)?
+    if worker.len() == 0u64 {
+        return .Err(ba_core.err("ba-cycles-worker path is empty"))
+    }
+    let png: str = match out_png {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    let exr: str = match out_exr {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    if png.len() == 0u64 && exr.len() == 0u64 {
+        return .Err(ba_core.err("lease render requires --out-png or --out-exr"))
+    }
+    if png.len() > 0u64 && png == exr {
+        return .Err(ba_core.err("lease render output paths must differ"))
+    }
+    let staged = StagedInput.create(snapshot)?
+    let argv = Vec.new<str>()
+    argv.push("--scene")
+    argv.push(staged.bsg.clone())
+    argv.push("--arena")
+    argv.push(staged.arena.clone())
+    argv.push("--device")
+    if device.len() > 0u64 {
+        argv.push(device.clone())
+    } else if std.os.linux() {
+        argv.push("OPTIX")
+    } else if std.os.macos() {
+        argv.push("METAL")
+    } else {
+        staged.cleanup()
+        return .Err(ba_core.err("external leases unsupported on this platform"))
+    }
+    argv.push("--lease-object")
+    argv.push(ba_core.id_to_hex(object_id))
+    argv.push("--lease")
+    argv.push(desc.to_worker_json()?)
+    if exr.len() > 0u64 {
+        argv.push("--out-exr")
+        argv.push(exr)
+    }
+    if png.len() > 0u64 {
+        argv.push("--out-png")
+        argv.push(png)
+    }
+    let env_delta = Vec.new<str>()
+    let keep_fds = desc.keep_fds()
+    let cap = match ba_core.os_proc_run_capture(worker, argv, env_delta, "", keep_fds) {
+        .Ok(c) => c
+        .Err(e) => {
+            staged.cleanup()
+            return .Err(e)
+        }
+    }
+    staged.cleanup()
+    if cap.code != 0i32 {
+        let err_text = std.text.trim(ba_core.str_from_utf8_lossy(cap.stderr.view_of()))
+        let out_text = std.text.trim(ba_core.str_from_utf8_lossy(cap.stdout.view_of()))
+        let detail: str = if err_text.len() > 0u64 { err_text } else { out_text }
+        return .Err(ba_core.err("ba-cycles-worker lease render failed (exit ${cap.code}): ${detail}"))
+    }
+    let stdout_text = ba_core.str_from_utf8_lossy(cap.stdout.view_of())
+    parse_lease_stats(stdout_text)
+}

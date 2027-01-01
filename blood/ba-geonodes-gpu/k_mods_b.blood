@@ -1,0 +1,478 @@
+// Modifier kernels 20..27 for ba_geonodes_gpu: bevel (edge/vertex pos/uv),
+// mirror, solidify, extrude and subsurf, plus the central kernel registry for
+// all 28 kernels. Faithful port of the reference WGSL/CPU logic with 2D linear
+// dispatch.
+
+namespace ba_geonodes_gpu
+
+// ---------------------------------------------------------------------------
+// Bevel helpers
+// ---------------------------------------------------------------------------
+
+priv fn kmb_inset_pos(prev_p: graphics.shaders.Vec3, cur_p: graphics.shaders.Vec3, next_p: graphics.shaders.Vec3, width: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let e_in = cur_p.sub(prev_p)
+    let e_out = next_p.sub(cur_p)
+    let face_n = e_in.cross(e_out)
+    let fn_len = face_n.length()
+    let l1 = e_in.length()
+    let l2 = e_out.length()
+    let unit_n = face_n.div(graphics.shaders.splat(fn_len))
+    let d1 = e_in.div(graphics.shaders.splat(l1))
+    let d2 = e_out.div(graphics.shaders.splat(l2))
+    let c1 = unit_n.cross(d1)
+    let c2 = unit_n.cross(d2)
+    let n1 = c1.div(graphics.shaders.splat(c1.length()))
+    let n2 = c2.div(graphics.shaders.splat(c2.length()))
+    let p1 = cur_p.add(n1.times(width))
+    let p2 = cur_p.add(n2.times(width))
+    let denom = d1.cross(d2).dot(unit_n)
+    let has_denom = denom.abs().gt(graphics.shaders.f(1.0e-6f32))
+    let safe_denom = has_denom.select(denom, graphics.shaders.f(1.0f32))
+    let tval = p2.sub(p1).cross(d2).dot(unit_n).div(safe_denom)
+    let out_branch = p1.add(d1.times(tval))
+    let else_branch = cur_p.add(n1.add(n2).times(width))
+    let out1 = has_denom.select_vec3(out_branch, else_branch)
+    let delta = out1.sub(cur_p)
+    let max_len = width.mul(graphics.shaders.f(4.0f32)).max(graphics.shaders.f(1.0e-6f32))
+    let dl = delta.length()
+    let safe_dl = dl.gt(graphics.shaders.f(0.0f32)).select(dl, graphics.shaders.f(1.0f32))
+    let clamped = cur_p.add(delta.times(max_len.div(safe_dl)))
+    let out2 = dl.gt(max_len).select_vec3(clamped, out1)
+    let bad_fn = fn_len.lt(graphics.shaders.f(1.0e-8f32))
+    let bad_edge = l1.lt(graphics.shaders.f(1.0e-8f32)).or(l2.lt(graphics.shaders.f(1.0e-8f32)))
+    let valid = bad_fn.or(bad_edge).not()
+    valid.select_vec3(out2, cur_p)
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 20: BevelEdgePos
+// ---------------------------------------------------------------------------
+
+pub fn prog_bevel_edge_pos() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let inst_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let idx = k_linear_id_64(inst_count, rg)
+        let base = idx.mul(graphics.shaders.u(10u32))
+        let a0 = graphics.shaders.load_raw_u32(0u32, base)
+        let a1 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(1u32)))
+        let a2 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(2u32)))
+        let b0 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(3u32)))
+        let b1 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(4u32)))
+        let b2 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(5u32)))
+        let t = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(6u32))).as_f32()
+        let w = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(7u32))).as_f32()
+        let has_b = b0.eq(graphics.shaders.u(0xffffffffu32)).not()
+        let pa = kmb_inset_pos(
+            k_load_vec3_from_vec4(0u32, a0),
+            k_load_vec3_from_vec4(0u32, a1),
+            k_load_vec3_from_vec4(0u32, a2),
+            w
+        )
+        let sb0 = has_b.select_uint(b0, a0)
+        let sb1 = has_b.select_uint(b1, a1)
+        let sb2 = has_b.select_uint(b2, a2)
+        let pb = kmb_inset_pos(
+            k_load_vec3_from_vec4(0u32, sb0),
+            k_load_vec3_from_vec4(0u32, sb1),
+            k_load_vec3_from_vec4(0u32, sb2),
+            w
+        )
+        let ctrl = k_load_vec3_from_vec4(0u32, a1)
+        let curve = pa.mix(ctrl, t).mix(ctrl.mix(pb, t), t)
+        let p = has_b.select_vec3(curve, pa)
+        k_store_vec4(graphics.shaders.rw_buffer_f32(0u32), idx, p.x, p.y, p.z, graphics.shaders.f(1.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 21: BevelVertexPos
+// ---------------------------------------------------------------------------
+
+pub fn prog_bevel_vertex_pos() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let inst_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let idx = k_linear_id_64(inst_count, rg)
+        let base = idx.mul(graphics.shaders.u(10u32))
+        let a0 = graphics.shaders.load_raw_u32(0u32, base)
+        let a1 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(1u32)))
+        let b0 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(3u32)))
+        let t = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(6u32))).as_f32()
+        let w = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(7u32))).as_f32()
+        let has_b = b0.eq(graphics.shaders.u(0xffffffffu32)).not()
+        let pa = k_load_vec3_from_vec4(0u32, a0)
+        let pb = k_load_vec3_from_vec4(0u32, a1)
+        let d = pb.sub(pa)
+        let len = d.length()
+        let len_ok = len.gt(graphics.shaders.f(1.0e-7f32))
+        let safe_len = len_ok.select(len, graphics.shaders.f(1.0f32))
+        let ratio = w.div(safe_len).clamp(graphics.shaders.f(0.0f32), graphics.shaders.f(0.45f32))
+        let f = len_ok.select(ratio, graphics.shaders.f(0.0f32))
+        let p = pa.mix(pb, f)
+        let sb0 = has_b.select_uint(b0, a0)
+        let delta = k_load_vec3_from_vec4(0u32, sb0).sub(pa)
+        let dl = delta.length()
+        let end_ratio = w.div(dl.max(graphics.shaders.f(1.0e-7f32))).min(graphics.shaders.f(0.45f32))
+        let end = pa.add(delta.times(end_ratio))
+        let curve = p.mix(pa, t).mix(pa.mix(end, t), t)
+        let out_p = has_b.select_vec3(curve, p)
+        k_store_vec4(graphics.shaders.rw_buffer_f32(0u32), idx, out_p.x, out_p.y, out_p.z, graphics.shaders.f(1.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 22: BevelEdgeUv
+// ---------------------------------------------------------------------------
+
+pub fn prog_bevel_edge_uv() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let inst_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let src_verts = graphics.shaders.u_input(2u32)
+        let idx = k_linear_id_64(inst_count, rg)
+        let base = idx.mul(graphics.shaders.u(10u32))
+        let a1 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(1u32)))
+        let b0 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(3u32)))
+        let b1 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(4u32)))
+        let t = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(6u32))).as_f32()
+        let ok = a1.lt(src_verts)
+        let has_b = b0.eq(graphics.shaders.u(0xffffffffu32)).not()
+        let safe_a1 = ok.select_uint(a1, graphics.shaders.u(0u32))
+        let safe_b1 = has_b.and(ok).and(b1.lt(src_verts)).select_uint(b1, safe_a1)
+        let uv_a = k_load_vec2(1u32, safe_a1)
+        let uv_b = k_load_vec2(1u32, safe_b1)
+        let mixed = uv_a.mix(uv_b, t)
+        let uv_sel = has_b.select_vec2(mixed, uv_a)
+        let zero2 = graphics.shaders.vec2(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32))
+        let out_uv = ok.select_vec2(uv_sel, zero2)
+        k_store_vec2(graphics.shaders.rw_buffer_f32(0u32), idx, out_uv.x, out_uv.y)
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 23: BevelVertexUv
+// ---------------------------------------------------------------------------
+
+pub fn prog_bevel_vertex_uv() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let inst_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let idx = k_linear_id_64(inst_count, rg)
+        let base = idx.mul(graphics.shaders.u(10u32))
+        let a0 = graphics.shaders.load_raw_u32(0u32, base)
+        let a1 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(1u32)))
+        let b0 = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(3u32)))
+        let t = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(6u32))).as_f32()
+        let w = graphics.shaders.load_raw_u32(0u32, base.add(graphics.shaders.u(7u32))).as_f32()
+        let has_b = b0.eq(graphics.shaders.u(0xffffffffu32)).not()
+        let a3 = k_load_vec3_from_vec4(0u32, a0)
+        let b3 = k_load_vec3_from_vec4(0u32, a1)
+        let len = b3.sub(a3).length()
+        let len_ok = len.gt(graphics.shaders.f(1.0e-7f32))
+        let safe_len = len_ok.select(len, graphics.shaders.f(1.0f32))
+        let ratio = w.div(safe_len).clamp(graphics.shaders.f(0.0f32), graphics.shaders.f(0.45f32))
+        let f = len_ok.select(ratio, graphics.shaders.f(0.0f32))
+        let uv_a = k_load_vec2(1u32, a0)
+        let uv_b = k_load_vec2(1u32, a1)
+        let start = uv_a.mix(uv_b, f)
+        let sb0 = has_b.select_uint(b0, a0)
+        let dl = k_load_vec3_from_vec4(0u32, sb0).sub(a3).length()
+        let end_ratio = w.div(dl.max(graphics.shaders.f(1.0e-7f32))).min(graphics.shaders.f(0.45f32))
+        let end = uv_a.mix(k_load_vec2(1u32, sb0), end_ratio)
+        let curve = start.mix(uv_a, t).mix(uv_a.mix(end, t), t)
+        let out_uv = has_b.select_vec2(curve, start)
+        k_store_vec2(graphics.shaders.rw_buffer_f32(0u32), idx, out_uv.x, out_uv.y)
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 24: Mirror
+// ---------------------------------------------------------------------------
+
+pub fn prog_mirror() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let total_verts = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let src_verts = graphics.shaders.u_input(2u32)
+        let i = k_linear_id_64(total_verts, rg)
+        let vc = src_verts.eq(graphics.shaders.u(0u32)).select_uint(graphics.shaders.u(1u32), src_verts)
+        let copy = i.div(vc)
+        let src_i = i.sub(copy.mul(vc))
+        let s = k_load_vec3_from_vec4(1u32, copy)
+        let p = k_load_vec4(0u32, src_i)
+        k_store_vec4(
+            graphics.shaders.rw_buffer_f32(0u32),
+            i,
+            p.x.mul(s.x),
+            p.y.mul(s.y),
+            p.z.mul(s.z),
+            p.w
+        )
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 25: Solidify
+// ---------------------------------------------------------------------------
+
+pub fn prog_solidify() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let vert_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let first_shift = graphics.shaders.u_input(2u32).as_f32()
+        let second_shift = graphics.shaders.u_input(3u32).as_f32()
+        let idx = k_linear_id_64(vert_count, rg)
+        let pos = k_load_vec3_from_vec4(0u32, idx)
+        let nrm = k_load_vec3_from_vec4(1u32, idx)
+        let dst = graphics.shaders.rw_buffer_f32(0u32)
+        let p0 = pos.add(nrm.times(first_shift))
+        k_store_vec4(dst, idx, p0.x, p0.y, p0.z, graphics.shaders.f(1.0f32))
+        let p1 = pos.add(nrm.times(second_shift))
+        k_store_vec4(dst, idx.add(vert_count), p1.x, p1.y, p1.z, graphics.shaders.f(1.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 26: Extrude
+// ---------------------------------------------------------------------------
+
+pub fn prog_extrude() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let vert_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let ox = graphics.shaders.u_input(2u32).as_f32()
+        let oy = graphics.shaders.u_input(3u32).as_f32()
+        let oz = graphics.shaders.u_input(4u32).as_f32()
+        let idx = k_linear_id_64(vert_count, rg)
+        let pos = k_load_vec3_from_vec4(0u32, idx)
+        let dst = graphics.shaders.rw_buffer_f32(0u32)
+        k_store_vec4(dst, idx, pos.x, pos.y, pos.z, graphics.shaders.f(1.0f32))
+        let offset = graphics.shaders.vec(ox, oy, oz)
+        let moved = pos.add(offset)
+        k_store_vec4(dst, idx.add(vert_count), moved.x, moved.y, moved.z, graphics.shaders.f(1.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 27: Subsurf
+// ---------------------------------------------------------------------------
+
+pub fn prog_subsurf() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let out_verts = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let i = k_linear_id_64(out_verts, rg)
+        let start = graphics.shaders.load_raw_u32(0u32, i)
+        let end = graphics.shaders.load_raw_u32(0u32, i.add(graphics.shaders.u(1u32)))
+        let px = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let py = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let pz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let ux = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let uy = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let k = graphics.shaders.begin_for(start, end, 0xffffffffu32)
+            let id = graphics.shaders.load_raw_u32(1u32, k)
+            let w = graphics.shaders.load_at(2u32, k)
+            let sp = k_load_vec3_from_vec4(0u32, id)
+            px.set(px.get().add(sp.x.mul(w)))
+            py.set(py.get().add(sp.y.mul(w)))
+            pz.set(pz.get().add(sp.z.mul(w)))
+            let uv = k_load_vec2(1u32, id)
+            ux.set(ux.get().add(uv.x.mul(w)))
+            uy.set(uy.get().add(uv.y.mul(w)))
+        graphics.shaders.end_for()
+        k_store_vec4(graphics.shaders.rw_buffer_f32(0u32), i, px.get(), py.get(), pz.get(), graphics.shaders.f(1.0f32))
+        k_store_vec2(graphics.shaders.rw_buffer_f32(1u32), i, ux.get(), uy.get())
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Central registry for all 28 kernels
+// ---------------------------------------------------------------------------
+
+pub fn kernel_program(id: KernelId) -> graphics.shaders.ComputeProgram {
+    match id {
+        .Fill => prog_fill()
+        .Gather => prog_gather()
+        .FaceNormals => prog_face_normals()
+        .VertexNormals => prog_vertex_normals()
+        .Transform => prog_transform()
+        .FieldSetPosition => prog_field_set_position()
+        .DensityCounts => prog_density_counts()
+        .DensitySamples => prog_density_samples()
+        .ScatterCdf => prog_scatter_cdf()
+        .ScatterSample => prog_scatter_sample()
+        .InstanceTransforms => prog_instance_transforms()
+        .RealizeGeometry => prog_realize_geometry()
+        .RealizeAttributes => prog_realize_attributes()
+        .WeldInsert => prog_weld_insert()
+        .WeldNeighbor => prog_weld_neighbor()
+        .ArmatureSkin => prog_armature_skin()
+        .ArmatureDeform => prog_armature_deform()
+        .Displace => prog_displace()
+        .ArrayBounds => prog_array_bounds()
+        .ArrayTransform => prog_array_transform()
+        .BevelEdgePos => prog_bevel_edge_pos()
+        .BevelVertexPos => prog_bevel_vertex_pos()
+        .BevelEdgeUv => prog_bevel_edge_uv()
+        .BevelVertexUv => prog_bevel_vertex_uv()
+        .Mirror => prog_mirror()
+        .Solidify => prog_solidify()
+        .Extrude => prog_extrude()
+        .Subsurf => prog_subsurf()
+    }
+}
+
+priv fn kmb_msl(id: KernelId) -> str {
+    match id {
+        .Fill => MSL_FILL
+        .Gather => MSL_GATHER
+        .FaceNormals => MSL_FACE_NORMALS
+        .VertexNormals => MSL_VERTEX_NORMALS
+        .Transform => MSL_TRANSFORM
+        .FieldSetPosition => MSL_FIELD_SET_POSITION
+        .DensityCounts => MSL_DENSITY_COUNTS
+        .DensitySamples => MSL_DENSITY_SAMPLES
+        .ScatterCdf => MSL_SCATTER_CDF
+        .ScatterSample => MSL_SCATTER_SAMPLE
+        .InstanceTransforms => MSL_INSTANCE_TRANSFORMS
+        .RealizeGeometry => MSL_REALIZE_GEOMETRY
+        .RealizeAttributes => MSL_REALIZE_ATTRIBUTES
+        .WeldInsert => MSL_WELD_INSERT
+        .WeldNeighbor => MSL_WELD_NEIGHBOR
+        .ArmatureSkin => MSL_ARMATURE_SKIN
+        .ArmatureDeform => MSL_ARMATURE_DEFORM
+        .Displace => MSL_DISPLACE
+        .ArrayBounds => MSL_ARRAY_BOUNDS
+        .ArrayTransform => MSL_ARRAY_TRANSFORM
+        .BevelEdgePos => MSL_BEVEL_EDGE_POS
+        .BevelVertexPos => MSL_BEVEL_VERTEX_POS
+        .BevelEdgeUv => MSL_BEVEL_EDGE_UV
+        .BevelVertexUv => MSL_BEVEL_VERTEX_UV
+        .Mirror => MSL_MIRROR
+        .Solidify => MSL_SOLIDIFY
+        .Extrude => MSL_EXTRUDE
+        .Subsurf => MSL_SUBSURF
+    }
+}
+
+priv fn kmb_spv(id: KernelId) -> str {
+    match id {
+        .Fill => SPV_FILL_B64
+        .Gather => SPV_GATHER_B64
+        .FaceNormals => SPV_FACE_NORMALS_B64
+        .VertexNormals => SPV_VERTEX_NORMALS_B64
+        .Transform => SPV_TRANSFORM_B64
+        .FieldSetPosition => SPV_FIELD_SET_POSITION_B64
+        .DensityCounts => SPV_DENSITY_COUNTS_B64
+        .DensitySamples => SPV_DENSITY_SAMPLES_B64
+        .ScatterCdf => SPV_SCATTER_CDF_B64
+        .ScatterSample => SPV_SCATTER_SAMPLE_B64
+        .InstanceTransforms => SPV_INSTANCE_TRANSFORMS_B64
+        .RealizeGeometry => SPV_REALIZE_GEOMETRY_B64
+        .RealizeAttributes => SPV_REALIZE_ATTRIBUTES_B64
+        .WeldInsert => SPV_WELD_INSERT_B64
+        .WeldNeighbor => SPV_WELD_NEIGHBOR_B64
+        .ArmatureSkin => SPV_ARMATURE_SKIN_B64
+        .ArmatureDeform => SPV_ARMATURE_DEFORM_B64
+        .Displace => SPV_DISPLACE_B64
+        .ArrayBounds => SPV_ARRAY_BOUNDS_B64
+        .ArrayTransform => SPV_ARRAY_TRANSFORM_B64
+        .BevelEdgePos => SPV_BEVEL_EDGE_POS_B64
+        .BevelVertexPos => SPV_BEVEL_VERTEX_POS_B64
+        .BevelEdgeUv => SPV_BEVEL_EDGE_UV_B64
+        .BevelVertexUv => SPV_BEVEL_VERTEX_UV_B64
+        .Mirror => SPV_MIRROR_B64
+        .Solidify => SPV_SOLIDIFY_B64
+        .Extrude => SPV_EXTRUDE_B64
+        .Subsurf => SPV_SUBSURF_B64
+    }
+}
+
+priv fn kmb_hash(id: KernelId) -> str {
+    match id {
+        .Fill => HASH_FILL
+        .Gather => HASH_GATHER
+        .FaceNormals => HASH_FACE_NORMALS
+        .VertexNormals => HASH_VERTEX_NORMALS
+        .Transform => HASH_TRANSFORM
+        .FieldSetPosition => HASH_FIELD_SET_POSITION
+        .DensityCounts => HASH_DENSITY_COUNTS
+        .DensitySamples => HASH_DENSITY_SAMPLES
+        .ScatterCdf => HASH_SCATTER_CDF
+        .ScatterSample => HASH_SCATTER_SAMPLE
+        .InstanceTransforms => HASH_INSTANCE_TRANSFORMS
+        .RealizeGeometry => HASH_REALIZE_GEOMETRY
+        .RealizeAttributes => HASH_REALIZE_ATTRIBUTES
+        .WeldInsert => HASH_WELD_INSERT
+        .WeldNeighbor => HASH_WELD_NEIGHBOR
+        .ArmatureSkin => HASH_ARMATURE_SKIN
+        .ArmatureDeform => HASH_ARMATURE_DEFORM
+        .Displace => HASH_DISPLACE
+        .ArrayBounds => HASH_ARRAY_BOUNDS
+        .ArrayTransform => HASH_ARRAY_TRANSFORM
+        .BevelEdgePos => HASH_BEVEL_EDGE_POS
+        .BevelVertexPos => HASH_BEVEL_VERTEX_POS
+        .BevelEdgeUv => HASH_BEVEL_EDGE_UV
+        .BevelVertexUv => HASH_BEVEL_VERTEX_UV
+        .Mirror => HASH_MIRROR
+        .Solidify => HASH_SOLIDIFY
+        .Extrude => HASH_EXTRUDE
+        .Subsurf => HASH_SUBSURF
+    }
+}
+
+pub fn kernel_module(id: KernelId, metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    let param_bytes = id.param_words() * 4u32
+    let params = graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+        group: 0u32
+        binding: 0u32
+        metal_slot: 0u32
+        bytes: param_bytes
+    }
+    if metal {
+        return graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(kmb_msl(id))
+            params: .Some(params)
+        }
+    }
+    let encoded = std.bytes.of_str(kmb_spv(id))
+    let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+        _ => fail err("${id.name()} SPIR-V base64 is invalid")
+    }
+    graphics.dispatch.gpu.KernelModule {
+        format: .Spirv
+        entry: "main"
+        bytes: move decoded
+        params: .Some(params)
+    }
+}
+
+pub fn shader_sources() -> Vec<(str, str, str)> fails { Error } {
+    let out = Vec.new<(str, str, str)>()
+    let all = KernelId.all()
+    for id in all {
+        let words = id.param_words()
+        let wrapped = wrap_slang_ubo(kernel_program(id), words)?
+        out.push((id.name().clone(), wrapped.clone(), kmb_hash(id).clone()))
+    }
+    out
+}

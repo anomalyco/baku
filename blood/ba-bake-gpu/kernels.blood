@@ -1,0 +1,698 @@
+namespace ba_bake_gpu
+
+// Portable graphics.shaders compute kernels for the texture baker:
+//   bake: rasterises UV tiles, projects low to high, samples maps.
+//   pad:  exact bounded Euclidean margin padding around covered texels.
+// Word layouts mirror crates/ba-bake-gpu/src/geometry.rs and gpu.rs.
+
+priv fn k_unit(v: graphics.shaders.Vec3, fallback: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let eps = graphics.shaders.f(1.0e-20f32)
+    let d2 = v.dot(v)
+    let ok = d2.gt(eps)
+    let denom = d2.max(eps).sqrt()
+    ok.select_vec3(v.div(graphics.shaders.splat(denom)), fallback)
+}
+
+priv fn k_normalize(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    v.div(graphics.shaders.splat(v.dot(v).sqrt()))
+}
+
+priv fn k_random(id: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let x = id.mul(graphics.shaders.u(747796405u32)).add(graphics.shaders.u(2891336453u32))
+    let sh = x.shr(graphics.shaders.u(28u32)).add(graphics.shaders.u(4u32))
+    let y = x.shr(sh).bit_xor(x).mul(graphics.shaders.u(277803737u32))
+    y.shr(graphics.shaders.u(22u32)).bit_xor(y).to_f32().mul(graphics.shaders.f(2.3283064365386963e-10f32))
+}
+
+priv fn k_edge(a: graphics.shaders.Vec2, b: graphics.shaders.Vec2) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    a.x.mul(b.y).sub(a.y.mul(b.x))
+}
+
+priv fn k_load_vec3(slot: u32, base: graphics.shaders.Uint, off: u32) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        graphics.shaders.load_raw_u32(slot, base.add(graphics.shaders.u(off))).as_f32(),
+        graphics.shaders.load_raw_u32(slot, base.add(graphics.shaders.u(off + 1u32))).as_f32(),
+        graphics.shaders.load_raw_u32(slot, base.add(graphics.shaders.u(off + 2u32))).as_f32(),
+    )
+}
+
+priv fn k_pad_distance(
+    px: graphics.shaders.Int,
+    py: graphics.shaders.Int,
+    seed: graphics.shaders.Uint,
+    size: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let idx = seed.sub(graphics.shaders.u(1u32))
+    let sx = idx.rem(size).to_int()
+    let sy = idx.div(size).to_int()
+    let dx = px.sub(sx)
+    let dy = py.sub(sy)
+    let d2 = dx.mul(dx).add(dy.mul(dy)).to_uint()
+    seed.eq(graphics.shaders.u(0u32)).select_uint(graphics.shaders.u(0xffffffffu32), d2)
+}
+
+pub fn prog_bake() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        // BVH ray test shared by projection, AO/bent and thickness queries.
+        let b_trace = graphics.shaders.begin_fn("bake_trace", [
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_bool(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.out_u32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+        ], graphics.shaders.InlineHint.Default)
+        let t_ox = b_trace.arg_f32(0u32)
+        let t_oy = b_trace.arg_f32(1u32)
+        let t_oz = b_trace.arg_f32(2u32)
+        let t_dx = b_trace.arg_f32(3u32)
+        let t_dy = b_trace.arg_f32(4u32)
+        let t_dz = b_trace.arg_f32(5u32)
+        let t_limit = b_trace.arg_f32(6u32)
+        let t_skip = b_trace.arg_u32(7u32)
+        let t_any = b_trace.arg_bool(8u32)
+        let t_bias = b_trace.arg_f32(9u32)
+        let t_nodes = b_trace.arg_u32(10u32)
+        let t_o = graphics.shaders.vec(t_ox, t_oy, t_oz)
+        let t_d = graphics.shaders.vec(t_dx, t_dy, t_dz)
+        let t_thresh = graphics.shaders.f(1.0e-30f32)
+        let t_one = graphics.shaders.f(1.0f32)
+        let t_absd = t_d.abs()
+        let t_den = graphics.shaders.vec(
+            t_absd.x.lt(t_thresh).select(t_thresh, t_d.x),
+            t_absd.y.lt(t_thresh).select(t_thresh, t_d.y),
+            t_absd.z.lt(t_thresh).select(t_thresh, t_d.z),
+        )
+        let t_inv = graphics.shaders.vec(
+            t_one.div(t_den.x),
+            t_one.div(t_den.y),
+            t_one.div(t_den.z),
+        )
+        let t_bias_v = graphics.shaders.splat(t_bias)
+        let t_face = graphics.shaders.local_u32(graphics.shaders.u(0xffffffffu32))
+        let t_dist = graphics.shaders.local_f32(t_limit)
+        let t_bx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let t_by = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let t_bz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let t_done = graphics.shaders.local_bool(graphics.shaders.b(false))
+        let t_j = graphics.shaders.local_u32(graphics.shaders.u(0u32))
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+            graphics.shaders.break_if(t_j.get().ge(t_nodes).or(t_done.get()))
+            let t_nb = t_j.get().mul(graphics.shaders.u(8u32))
+            let t_lo = graphics.shaders.vec(
+                graphics.shaders.load_raw_u32(2u32, t_nb).as_f32(),
+                graphics.shaders.load_raw_u32(2u32, t_nb.add(graphics.shaders.u(1u32))).as_f32(),
+                graphics.shaders.load_raw_u32(2u32, t_nb.add(graphics.shaders.u(2u32))).as_f32(),
+            )
+            let t_index = graphics.shaders.load_raw_u32(2u32, t_nb.add(graphics.shaders.u(3u32)))
+            let t_hi = graphics.shaders.vec(
+                graphics.shaders.load_raw_u32(2u32, t_nb.add(graphics.shaders.u(4u32))).as_f32(),
+                graphics.shaders.load_raw_u32(2u32, t_nb.add(graphics.shaders.u(5u32))).as_f32(),
+                graphics.shaders.load_raw_u32(2u32, t_nb.add(graphics.shaders.u(6u32))).as_f32(),
+            )
+            let t_count = graphics.shaders.load_raw_u32(2u32, t_nb.add(graphics.shaders.u(7u32)))
+            let t_x = t_lo.sub(t_o).sub(t_bias_v).mul(t_inv)
+            let t_y = t_hi.sub(t_o).add(t_bias_v).mul(t_inv)
+            let t_l = t_x.min(t_y)
+            let t_h = t_x.max(t_y)
+            let t_left = t_l.x.max(t_l.y).max(t_l.z.max(graphics.shaders.f(0.0f32)))
+            let t_right = t_h.x.min(t_h.y).min(t_h.z.min(t_dist.get()))
+            let t_intersects = t_left.le(t_right)
+            t_j.set(t_j.get().add(graphics.shaders.u(1u32)))
+            graphics.shaders.begin_if(t_intersects.not())
+                graphics.shaders.begin_if(t_count.eq(graphics.shaders.u(0u32)))
+                    t_j.set(t_index)
+                graphics.shaders.end_if()
+                graphics.shaders.continue_loop()
+            graphics.shaders.end_if()
+            let t_i = graphics.shaders.begin_for(t_index, t_index.add(t_count), 0xffffffffu32)
+            graphics.shaders.break_if(t_done.get())
+            graphics.shaders.continue_if(t_i.eq(t_skip))
+            let t_i3 = t_i.mul(graphics.shaders.u(3u32))
+            let t_ab = t_i3.mul(graphics.shaders.u(12u32))
+            let t_bb = t_i3.add(graphics.shaders.u(1u32)).mul(graphics.shaders.u(12u32))
+            let t_cb = t_i3.add(graphics.shaders.u(2u32)).mul(graphics.shaders.u(12u32))
+            let t_a = k_load_vec3(1u32, t_ab, 0u32)
+            let t_b = k_load_vec3(1u32, t_bb, 0u32)
+            let t_c = k_load_vec3(1u32, t_cb, 0u32)
+            let t_e = t_b.sub(t_a)
+            let t_f = t_c.sub(t_a)
+            let t_p = t_d.cross(t_f)
+            let t_det = t_e.dot(t_p)
+            graphics.shaders.continue_if(t_det.abs().lt(t_thresh))
+            let t_r = t_o.sub(t_a)
+            let t_u = t_r.dot(t_p).div(t_det)
+            let t_q = t_r.cross(t_e)
+            let t_v = t_d.dot(t_q).div(t_det)
+            let t_bary_min = t_u.min(t_v).min(t_one.sub(t_u).sub(t_v))
+            graphics.shaders.continue_if(t_bary_min.lt(graphics.shaders.f(-0.000002f32)))
+            let t_t = t_f.dot(t_q).div(t_det)
+            let t_in = t_t.ge(graphics.shaders.f(0.0f32)).and(t_t.le(t_dist.get()))
+            graphics.shaders.begin_if(t_in)
+                let t_nbase = t_ab.add(graphics.shaders.u(4u32))
+                let t_n = graphics.shaders.vec(
+                    graphics.shaders.load_raw_u32(1u32, t_nbase).as_f32(),
+                    graphics.shaders.load_raw_u32(1u32, t_nbase.add(graphics.shaders.u(1u32))).as_f32(),
+                    graphics.shaders.load_raw_u32(1u32, t_nbase.add(graphics.shaders.u(2u32))).as_f32(),
+                )
+                let t_front = t_d.dot(t_n).gt(graphics.shaders.f(0.0f32))
+                let t_same = t_dist.get().sub(t_t).le(t_bias)
+                let t_skip_back = t_face.get().eq(graphics.shaders.u(0xffffffffu32)).not().and(t_same).and(t_front)
+                graphics.shaders.begin_if(t_skip_back.not())
+                    t_face.set(t_i)
+                    t_dist.set(t_t)
+                    t_bx.set(t_one.sub(t_u).sub(t_v))
+                    t_by.set(t_u)
+                    t_bz.set(t_v)
+                    graphics.shaders.begin_if(t_any)
+                        t_done.set(graphics.shaders.b(true))
+                        graphics.shaders.break_loop()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_compute_loop()
+        let trace_fn = graphics.shaders.end_fn([
+            graphics.shaders.arg_u32(t_face.get()),
+            graphics.shaders.arg_f32(t_dist.get()),
+            graphics.shaders.arg_f32(t_bx.get()),
+            graphics.shaders.arg_f32(t_by.get()),
+            graphics.shaders.arg_f32(t_bz.get()),
+        ])
+
+        let gid = graphics.shaders.group_id()
+        let lane = graphics.shaders.local_id()
+        let size = graphics.shaders.u_input(0u32)
+        let aa = graphics.shaders.u_input(1u32)
+        let rays = graphics.shaders.u_input(2u32)
+        let flags = graphics.shaders.u_input(3u32)
+        let limit = graphics.shaders.u_input(4u32).as_f32()
+        let back = graphics.shaders.u_input(5u32).as_f32()
+        let bias = graphics.shaders.u_input(6u32).as_f32()
+        let scale = graphics.shaders.u_input(7u32).as_f32()
+        let start = graphics.shaders.u_input(8u32)
+        let end = graphics.shaders.u_input(9u32)
+        let stride = graphics.shaders.u_input(10u32)
+        let format = graphics.shaders.u_input(11u32)
+        let node_count = graphics.shaders.u_input(24u32)
+        let dispatch_width = graphics.shaders.u_input(25u32)
+
+        let work = start.add(gid.x).add(gid.y.mul(dispatch_width))
+        graphics.shaders.return_if(work.ge(end))
+        let tile = graphics.shaders.load_raw_u32(4u32, work)
+        let cols = size.add(graphics.shaders.u(7u32)).div(graphics.shaders.u(8u32))
+        let coord = graphics.shaders.uvec2(
+            tile.rem(cols).mul(graphics.shaders.u(8u32)).add(lane.x),
+            tile.div(cols).mul(graphics.shaders.u(8u32)).add(lane.y),
+        )
+        graphics.shaders.return_if(coord.x.ge(size).or(coord.y.ge(size)))
+        let id = coord.y.mul(size).add(coord.x)
+
+        let f0 = graphics.shaders.f(0.0f32)
+        let f1 = graphics.shaders.f(1.0f32)
+        let u0 = graphics.shaders.u(0u32)
+        let u1 = graphics.shaders.u(1u32)
+        let u2 = graphics.shaders.u(2u32)
+        let u_none = graphics.shaders.u(0xffffffffu32)
+
+        let map_lanes = graphics.shaders.local_array_u32(12u32)
+        map_lanes.store(graphics.shaders.u(0u32), graphics.shaders.u_input(12u32))
+        map_lanes.store(graphics.shaders.u(1u32), graphics.shaders.u_input(13u32))
+        map_lanes.store(graphics.shaders.u(2u32), graphics.shaders.u_input(14u32))
+        map_lanes.store(graphics.shaders.u(3u32), graphics.shaders.u_input(15u32))
+        map_lanes.store(graphics.shaders.u(4u32), graphics.shaders.u_input(16u32))
+        map_lanes.store(graphics.shaders.u(5u32), graphics.shaders.u_input(17u32))
+        map_lanes.store(graphics.shaders.u(6u32), graphics.shaders.u_input(18u32))
+        map_lanes.store(graphics.shaders.u(7u32), graphics.shaders.u_input(19u32))
+        map_lanes.store(graphics.shaders.u(8u32), graphics.shaders.u_input(20u32))
+        map_lanes.store(graphics.shaders.u(9u32), graphics.shaders.u_input(21u32))
+        map_lanes.store(graphics.shaders.u(10u32), graphics.shaders.u_input(22u32))
+        map_lanes.store(graphics.shaders.u(11u32), graphics.shaders.u_input(23u32))
+
+        let sum_nx = graphics.shaders.local_f32(f0)
+        let sum_ny = graphics.shaders.local_f32(f0)
+        let sum_nz = graphics.shaders.local_f32(f0)
+        let sum_ox = graphics.shaders.local_f32(f0)
+        let sum_oy = graphics.shaders.local_f32(f0)
+        let sum_oz = graphics.shaders.local_f32(f0)
+        let sum_ao = graphics.shaders.local_f32(f0)
+        let sum_bx = graphics.shaders.local_f32(f0)
+        let sum_by = graphics.shaders.local_f32(f0)
+        let sum_bz = graphics.shaders.local_f32(f0)
+        let sum_curve = graphics.shaders.local_f32(f0)
+        let sum_thick = graphics.shaders.local_f32(f0)
+        let sum_height = graphics.shaders.local_f32(f0)
+        let sum_id = graphics.shaders.local_u32(u0)
+        let sum_cx = graphics.shaders.local_f32(f0)
+        let sum_cy = graphics.shaders.local_f32(f0)
+        let sum_cz = graphics.shaders.local_f32(f0)
+        let count = graphics.shaders.local_f32(f0)
+        let covered = graphics.shaders.local_bool(graphics.shaders.b(false))
+
+        let sample = graphics.shaders.begin_for(u0, aa.add(u1), 0xffffffffu32)
+        let fallback = sample.eq(aa)
+        graphics.shaders.break_if(fallback.and(covered.get()))
+        let off_idx = sample.min(graphics.shaders.u(3u32))
+        let off4 = off_idx.eq(u0).select_vec2(
+            graphics.shaders.vec2(graphics.shaders.f(0.375f32), graphics.shaders.f(0.125f32)),
+            off_idx.eq(u1).select_vec2(
+                graphics.shaders.vec2(graphics.shaders.f(0.875f32), graphics.shaders.f(0.375f32)),
+                off_idx.eq(u2).select_vec2(
+                    graphics.shaders.vec2(graphics.shaders.f(0.125f32), graphics.shaders.f(0.625f32)),
+                    graphics.shaders.vec2(graphics.shaders.f(0.625f32), graphics.shaders.f(0.875f32)),
+                ),
+            ),
+        )
+        let off2 = off_idx.eq(u1).select_vec2(
+            graphics.shaders.vec2(graphics.shaders.f(0.75f32), graphics.shaders.f(0.25f32)),
+            graphics.shaders.vec2(graphics.shaders.f(0.25f32), graphics.shaders.f(0.75f32)),
+        )
+        let half2 = graphics.shaders.vec2(graphics.shaders.f(0.5f32), graphics.shaders.f(0.5f32))
+        let off = aa.eq(u1).select_vec2(half2, aa.eq(u2).select_vec2(off2, off4))
+        let pos = coord.to_vec2().add(fallback.select_vec2(half2, off))
+
+        let loc_face = graphics.shaders.local_u32(u_none)
+        let loc_bx = graphics.shaders.local_f32(f0)
+        let loc_by = graphics.shaders.local_f32(f0)
+        let loc_bz = graphics.shaders.local_f32(f0)
+        let bin_start = graphics.shaders.load_raw_u32(3u32, tile)
+        let bin_end = graphics.shaders.load_raw_u32(3u32, tile.add(u1))
+        let bin_k = graphics.shaders.begin_for(bin_start, bin_end, 0xffffffffu32)
+        let tc = graphics.shaders.load_raw_u32(3u32, bin_k).mul(graphics.shaders.u(3u32))
+        let wbase_a = tc.mul(graphics.shaders.u(16u32))
+        let wbase_b = tc.add(u1).mul(graphics.shaders.u(16u32))
+        let wbase_c = tc.add(u2).mul(graphics.shaders.u(16u32))
+        let lo_a = graphics.shaders.vec2(
+            graphics.shaders.load_raw_u32(0u32, wbase_a.add(graphics.shaders.u(3u32))).as_f32(),
+            graphics.shaders.load_raw_u32(0u32, wbase_a.add(graphics.shaders.u(7u32))).as_f32(),
+        ).sub(pos)
+        let lo_b = graphics.shaders.vec2(
+            graphics.shaders.load_raw_u32(0u32, wbase_b.add(graphics.shaders.u(3u32))).as_f32(),
+            graphics.shaders.load_raw_u32(0u32, wbase_b.add(graphics.shaders.u(7u32))).as_f32(),
+        ).sub(pos)
+        let lo_c = graphics.shaders.vec2(
+            graphics.shaders.load_raw_u32(0u32, wbase_c.add(graphics.shaders.u(3u32))).as_f32(),
+            graphics.shaders.load_raw_u32(0u32, wbase_c.add(graphics.shaders.u(7u32))).as_f32(),
+        ).sub(pos)
+        let area = k_edge(lo_b.sub(lo_a), lo_c.sub(lo_a))
+        graphics.shaders.continue_if(area.eq(f0))
+        let w3 = graphics.shaders.vec(
+            k_edge(lo_b, lo_c),
+            k_edge(lo_c, lo_a),
+            k_edge(lo_a, lo_b),
+        ).times(area.sign())
+        let all_ge = w3.x.ge(f0).and(w3.y.ge(f0)).and(w3.z.ge(f0))
+        graphics.shaders.begin_if(all_ge)
+            let bw = w3.div(graphics.shaders.splat(area.abs()))
+            loc_face.set(tc)
+            loc_bx.set(bw.x)
+            loc_by.set(bw.y)
+            loc_bz.set(bw.z)
+            graphics.shaders.break_loop()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(all_ge.not().and(fallback))
+            let mn = lo_a.min(lo_b.min(lo_c))
+            graphics.shaders.continue_if(mn.x.ge(graphics.shaders.f(0.5f32)).or(mn.y.ge(graphics.shaders.f(0.5f32))))
+            let mx = lo_a.max(lo_b.max(lo_c))
+            graphics.shaders.continue_if(mx.x.le(graphics.shaders.f(-0.5f32)).or(mx.y.le(graphics.shaders.f(-0.5f32))))
+            let ones2 = graphics.shaders.splat2(f1)
+            let rr = graphics.shaders.vec(
+                lo_b.sub(lo_c).abs().dot(ones2),
+                lo_c.sub(lo_a).abs().dot(ones2),
+                lo_a.sub(lo_b).abs().dot(ones2),
+            ).times(graphics.shaders.f(0.5f32))
+            let nr = rr.neg()
+            let inbox = w3.x.ge(nr.x).and(w3.y.ge(nr.y)).and(w3.z.ge(nr.z))
+            graphics.shaders.begin_if(inbox)
+                let inside = w3.max(graphics.shaders.splat(f0))
+                let ins_sum = inside.dot(graphics.shaders.splat(f1))
+                let ins_safe = ins_sum.eq(f0).select(f1, ins_sum)
+                let iw = inside.div(graphics.shaders.splat(ins_safe))
+                loc_face.set(tc)
+                loc_bx.set(iw.x)
+                loc_by.set(iw.y)
+                loc_bz.set(iw.z)
+                graphics.shaders.break_loop()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+
+        graphics.shaders.continue_if(loc_face.get().eq(u_none))
+        covered.set(graphics.shaders.b(true))
+
+        let lf = loc_face.get()
+        let lbase_a = lf.mul(graphics.shaders.u(16u32))
+        let lbase_b = lf.add(u1).mul(graphics.shaders.u(16u32))
+        let lbase_c = lf.add(u2).mul(graphics.shaders.u(16u32))
+        let a_p = k_load_vec3(0u32, lbase_a, 0u32)
+        let b_p = k_load_vec3(0u32, lbase_b, 0u32)
+        let c_p = k_load_vec3(0u32, lbase_c, 0u32)
+        let a_n = k_load_vec3(0u32, lbase_a, 4u32)
+        let b_n = k_load_vec3(0u32, lbase_b, 4u32)
+        let c_n = k_load_vec3(0u32, lbase_c, 4u32)
+        let a_t = k_load_vec3(0u32, lbase_a, 8u32)
+        let b_t = k_load_vec3(0u32, lbase_b, 8u32)
+        let c_t = k_load_vec3(0u32, lbase_c, 8u32)
+        let a_cage = k_load_vec3(0u32, lbase_a, 12u32)
+        let b_cage = k_load_vec3(0u32, lbase_b, 12u32)
+        let c_cage = k_load_vec3(0u32, lbase_c, 12u32)
+        let a_tw = graphics.shaders.load_raw_u32(0u32, lbase_a.add(graphics.shaders.u(11u32))).as_f32()
+        let a_cw = graphics.shaders.load_raw_u32(0u32, lbase_a.add(graphics.shaders.u(15u32))).as_f32()
+        let w = graphics.shaders.vec(loc_bx.get(), loc_by.get(), loc_bz.get())
+        let p = a_p.times(w.x).add(b_p.times(w.y)).add(c_p.times(w.z))
+        let n_raw = a_n.times(w.x).add(b_n.times(w.y)).add(c_n.times(w.z))
+        let n = k_unit(n_raw, a_n)
+        let t0 = a_t.times(w.x).add(b_t.times(w.y)).add(c_t.times(w.z))
+        let fb_axis = n.x.abs().gt(graphics.shaders.f(0.9f32)).select_vec3(
+            graphics.shaders.vec(f0, f1, f0),
+            graphics.shaders.vec(f1, f0, f0),
+        )
+        let fb_t = k_normalize(fb_axis.cross(n))
+        let t_re = t0.sub(n.times(t0.dot(n)))
+        let t = k_unit(t_re, fb_t)
+        let s1 = a_tw.lt(f0).select(graphics.shaders.f(-1.0f32), f1)
+        let s2 = flags.bit_and(graphics.shaders.u(2u32)).eq(u0).select(f1, graphics.shaders.f(-1.0f32))
+        let bitan = n.cross(t).times(s1).times(s2)
+
+        let h_face = graphics.shaders.local_u32(a_cw.to_uint())
+        let h_dist = graphics.shaders.local_f32(f0)
+        let h_bx = graphics.shaders.local_f32(w.x)
+        let h_by = graphics.shaders.local_f32(w.y)
+        let h_bz = graphics.shaders.local_f32(w.z)
+        let height = graphics.shaders.local_f32(f0)
+
+        graphics.shaders.begin_if(flags.bit_and(u1).eq(u0))
+            let delta = a_cage.times(w.x).add(b_cage.times(w.y)).add(c_cage.times(w.z))
+            let forward = delta.dot(delta).sqrt()
+            let axis = k_unit(delta, n)
+            let ray_o = p.add(delta).add(axis.times(bias))
+            let ray_d = axis.neg()
+            let ray_limit = forward.add(back).add(bias)
+            let tr = graphics.shaders.call_fn(trace_fn, [
+                graphics.shaders.arg_f32(ray_o.x),
+                graphics.shaders.arg_f32(ray_o.y),
+                graphics.shaders.arg_f32(ray_o.z),
+                graphics.shaders.arg_f32(ray_d.x),
+                graphics.shaders.arg_f32(ray_d.y),
+                graphics.shaders.arg_f32(ray_d.z),
+                graphics.shaders.arg_f32(ray_limit),
+                graphics.shaders.arg_u32(u_none),
+                graphics.shaders.arg_bool(graphics.shaders.b(false)),
+                graphics.shaders.arg_f32(bias),
+                graphics.shaders.arg_u32(node_count),
+            ])
+            let hf = tr.u32(0u32)
+            let hd = tr.f32(1u32)
+            graphics.shaders.continue_if(hf.eq(u_none))
+            h_face.set(hf)
+            h_dist.set(hd)
+            h_bx.set(tr.f32(2u32))
+            h_by.set(tr.f32(3u32))
+            h_bz.set(tr.f32(4u32))
+            height.set(forward.add(bias).sub(hd))
+        graphics.shaders.end_if()
+
+        let hf_val = h_face.get()
+        let x_base = hf_val.mul(graphics.shaders.u(36u32))
+        let y_base = x_base.add(graphics.shaders.u(12u32))
+        let z_base = x_base.add(graphics.shaders.u(24u32))
+        let x_p = k_load_vec3(1u32, x_base, 0u32)
+        let y_p = k_load_vec3(1u32, y_base, 0u32)
+        let z_p = k_load_vec3(1u32, z_base, 0u32)
+        let x_n = k_load_vec3(1u32, x_base, 4u32)
+        let y_n = k_load_vec3(1u32, y_base, 4u32)
+        let z_n = k_load_vec3(1u32, z_base, 4u32)
+        let x_c = k_load_vec3(1u32, x_base, 8u32)
+        let y_c = k_load_vec3(1u32, y_base, 8u32)
+        let z_c = k_load_vec3(1u32, z_base, 8u32)
+        let x_pw = graphics.shaders.load_raw_u32(1u32, x_base.add(graphics.shaders.u(3u32))).as_f32()
+        let x_nw = graphics.shaders.load_raw_u32(1u32, x_base.add(graphics.shaders.u(7u32))).as_f32()
+        let y_nw = graphics.shaders.load_raw_u32(1u32, y_base.add(graphics.shaders.u(7u32))).as_f32()
+        let z_nw = graphics.shaders.load_raw_u32(1u32, z_base.add(graphics.shaders.u(7u32))).as_f32()
+        let hbx = h_bx.get()
+        let hby = h_by.get()
+        let hbz = h_bz.get()
+        let q = x_p.times(hbx).add(y_p.times(hby)).add(z_p.times(hbz))
+        let ns_xyz = x_n.times(hbx).add(y_n.times(hby)).add(z_n.times(hbz))
+        let ns_w = x_nw.mul(hbx).add(y_nw.mul(hby)).add(z_nw.mul(hbz))
+        let hn = k_unit(ns_xyz, n)
+        sum_nx.set(sum_nx.get().add(hn.dot(t)))
+        sum_ny.set(sum_ny.get().add(hn.dot(bitan)))
+        sum_nz.set(sum_nz.get().add(hn.dot(n)))
+        sum_ox.set(sum_ox.get().add(hn.x))
+        sum_oy.set(sum_oy.get().add(hn.y))
+        sum_oz.set(sum_oz.get().add(hn.z))
+        sum_curve.set(sum_curve.get().add(ns_w))
+        sum_height.set(sum_height.get().add(height.get()))
+        let col = x_c.times(hbx).add(y_c.times(hby)).add(z_c.times(hbz))
+        sum_cx.set(sum_cx.get().add(col.x))
+        sum_cy.set(sum_cy.get().add(col.y))
+        sum_cz.set(sum_cz.get().add(col.z))
+        graphics.shaders.begin_if(count.get().eq(f0))
+            sum_id.set(x_pw.to_uint())
+        graphics.shaders.end_if()
+
+        graphics.shaders.begin_if(flags.bit_and(graphics.shaders.u(4u32)).eq(graphics.shaders.u(4u32)))
+            let ao_helper = hn.z.abs().gt(graphics.shaders.f(0.99f32)).select_vec3(
+                graphics.shaders.vec(f0, f1, f0),
+                graphics.shaders.vec(f0, f0, f1),
+            )
+            let ao_u = k_normalize(ao_helper.cross(hn))
+            let ao_v = hn.cross(ao_u)
+            let ao_rot_id = id.add(sample.mul(graphics.shaders.u(13579u32)))
+            let ao_rot = k_random(ao_rot_id)
+            let ao_open = graphics.shaders.local_f32(f0)
+            let ao_bx = graphics.shaders.local_f32(f0)
+            let ao_by = graphics.shaders.local_f32(f0)
+            let ao_bz = graphics.shaders.local_f32(f0)
+            let ao_rays = rays.to_f32()
+            let ao_rays_safe = ao_rays.eq(f0).select(f1, ao_rays)
+            let ao_ray = graphics.shaders.begin_for(u0, rays, 0xffffffffu32)
+            let ao_r = ao_ray.to_f32().add(graphics.shaders.f(0.5f32)).div(ao_rays_safe)
+            let ao_phi = graphics.shaders.f(6.28318530718f32).mul(
+                ao_rot.add(ao_ray.to_f32().mul(graphics.shaders.f(0.61803398875f32))).fract()
+            )
+            let ao_dir = hn.times(f1.sub(ao_r).sqrt()).add(
+                ao_u.times(ao_phi.cos()).add(ao_v.times(ao_phi.sin())).times(ao_r.sqrt())
+            )
+            let ao_o = q.add(hn.times(bias))
+            let ao_tr = graphics.shaders.call_fn(trace_fn, [
+                graphics.shaders.arg_f32(ao_o.x),
+                graphics.shaders.arg_f32(ao_o.y),
+                graphics.shaders.arg_f32(ao_o.z),
+                graphics.shaders.arg_f32(ao_dir.x),
+                graphics.shaders.arg_f32(ao_dir.y),
+                graphics.shaders.arg_f32(ao_dir.z),
+                graphics.shaders.arg_f32(limit),
+                graphics.shaders.arg_u32(h_face.get()),
+                graphics.shaders.arg_bool(graphics.shaders.b(true)),
+                graphics.shaders.arg_f32(bias),
+                graphics.shaders.arg_u32(node_count),
+            ])
+            graphics.shaders.begin_if(ao_tr.u32(0u32).eq(u_none))
+                ao_open.set(ao_open.get().add(f1))
+                ao_bx.set(ao_bx.get().add(ao_dir.x))
+                ao_by.set(ao_by.get().add(ao_dir.y))
+                ao_bz.set(ao_bz.get().add(ao_dir.z))
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            let ao_full = ao_open.get().eq(ao_rays)
+            let ao_ratio = ao_open.get().div(ao_rays_safe)
+            sum_ao.set(sum_ao.get().add(ao_full.select(f1, ao_ratio)))
+            let ao_bent = graphics.shaders.vec(ao_bx.get(), ao_by.get(), ao_bz.get())
+            let ao_bu = k_unit(ao_bent, hn)
+            sum_bx.set(sum_bx.get().add(ao_bu.dot(t)))
+            sum_by.set(sum_by.get().add(ao_bu.dot(bitan)))
+            sum_bz.set(sum_bz.get().add(ao_bu.dot(n)))
+        graphics.shaders.end_if()
+
+        graphics.shaders.begin_if(flags.bit_and(graphics.shaders.u(8u32)).eq(graphics.shaders.u(8u32)))
+            let th_o = q.sub(hn.times(bias))
+            let th_d = hn.neg()
+            let th_tr = graphics.shaders.call_fn(trace_fn, [
+                graphics.shaders.arg_f32(th_o.x),
+                graphics.shaders.arg_f32(th_o.y),
+                graphics.shaders.arg_f32(th_o.z),
+                graphics.shaders.arg_f32(th_d.x),
+                graphics.shaders.arg_f32(th_d.y),
+                graphics.shaders.arg_f32(th_d.z),
+                graphics.shaders.arg_f32(limit),
+                graphics.shaders.arg_u32(h_face.get()),
+                graphics.shaders.arg_bool(graphics.shaders.b(false)),
+                graphics.shaders.arg_f32(bias),
+                graphics.shaders.arg_u32(node_count),
+            ])
+            graphics.shaders.begin_if(th_tr.u32(0u32).eq(u_none).not())
+                let th_limit = limit.eq(f0).select(f1, limit)
+                let th_raw = th_tr.f32(1u32).add(bias).div(th_limit)
+                sum_thick.set(sum_thick.get().add(f1.min(th_raw)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        count.set(count.get().add(f1))
+        graphics.shaders.end_for()
+
+        graphics.shaders.return_if(count.get().eq(f0))
+        let seeds = graphics.shaders.rw_buffer_u32(1u32)
+        seeds.store(id, id.add(u1))
+        let dst = graphics.shaders.local_u32(
+            work.sub(start).mul(graphics.shaders.u(64u32)).add(lane.y.mul(graphics.shaders.u(8u32))).add(lane.x).mul(stride)
+        )
+        let pixels = graphics.shaders.rw_buffer_u32(0u32)
+        let map_i = graphics.shaders.begin_for(u0, graphics.shaders.u(9u32), 9u32)
+        let channel = map_lanes.load(map_i)
+        graphics.shaders.break_if(channel.eq(u_none))
+        let vx = graphics.shaders.local_f32(f0)
+        let vy = graphics.shaders.local_f32(f0)
+        let vz = graphics.shaders.local_f32(f0)
+        graphics.shaders.begin_switch(channel)
+            graphics.shaders.begin_case(0u32)
+                let nrm = k_unit(graphics.shaders.vec(sum_nx.get(), sum_ny.get(), sum_nz.get()), graphics.shaders.vec(f0, f0, f1))
+                let enc = nrm.times(graphics.shaders.f(0.5f32)).add(graphics.shaders.splat(graphics.shaders.f(0.5f32)))
+                vx.set(enc.x)
+                vy.set(enc.y)
+                vz.set(enc.z)
+            graphics.shaders.begin_case(1u32)
+                let orm = k_unit(graphics.shaders.vec(sum_ox.get(), sum_oy.get(), sum_oz.get()), graphics.shaders.vec(f0, f0, f1))
+                let enc1 = orm.times(graphics.shaders.f(0.5f32)).add(graphics.shaders.splat(graphics.shaders.f(0.5f32)))
+                vx.set(enc1.x)
+                vy.set(enc1.y)
+                vz.set(enc1.z)
+            graphics.shaders.begin_case(2u32)
+                let ao_v = sum_ao.get().div(count.get())
+                vx.set(ao_v)
+                vy.set(ao_v)
+                vz.set(ao_v)
+            graphics.shaders.begin_case(3u32)
+                let bnm = k_unit(graphics.shaders.vec(sum_bx.get(), sum_by.get(), sum_bz.get()), graphics.shaders.vec(f0, f0, f1))
+                let enc3 = bnm.times(graphics.shaders.f(0.5f32)).add(graphics.shaders.splat(graphics.shaders.f(0.5f32)))
+                vx.set(enc3.x)
+                vy.set(enc3.y)
+                vz.set(enc3.z)
+            graphics.shaders.begin_case(4u32)
+                let curv = sum_curve.get().div(count.get())
+                vx.set(curv)
+                vy.set(curv)
+                vz.set(curv)
+            graphics.shaders.begin_case(5u32)
+                let thick = sum_thick.get().div(count.get())
+                vx.set(thick)
+                vy.set(thick)
+                vz.set(thick)
+            graphics.shaders.begin_case(6u32)
+                let hh = sum_height.get().div(count.get())
+                let scale_safe = scale.eq(f0).select(f1, scale)
+                let mapped = graphics.shaders.f(0.5f32).add(graphics.shaders.f(0.5f32).mul(hh).div(scale_safe))
+                let hv = format.eq(u2).select(hh, mapped)
+                vx.set(hv)
+                vy.set(hv)
+                vz.set(hv)
+            graphics.shaders.begin_case(7u32)
+                let mid = sum_id.get()
+                let mask = graphics.shaders.u(255u32)
+                let c255 = graphics.shaders.f(255.0f32)
+                vx.set(mid.bit_and(mask).to_f32().div(c255))
+                vy.set(mid.shr(graphics.shaders.u(8u32)).bit_and(mask).to_f32().div(c255))
+                vz.set(mid.shr(graphics.shaders.u(16u32)).bit_and(mask).to_f32().div(c255))
+            graphics.shaders.begin_default()
+                let colv = sum_cx.get().div(count.get())
+                let colvy = sum_cy.get().div(count.get())
+                let colvz = sum_cz.get().div(count.get())
+                vx.set(colv)
+                vy.set(colvy)
+                vz.set(colvz)
+        graphics.shaders.end_switch()
+        let value = graphics.shaders.vec(vx.get(), vy.get(), vz.get())
+        graphics.shaders.begin_if(format.eq(u0))
+            let cl = value.clamp(graphics.shaders.vec(f0, f0, f0), graphics.shaders.vec(f1, f1, f1))
+            let sc = cl.times(graphics.shaders.f(255.0f32)).add(graphics.shaders.splat(graphics.shaders.f(0.5f32)))
+            let rgb = graphics.shaders.uvec3(sc.x.to_uint(), sc.y.to_uint(), sc.z.to_uint())
+            let packed = rgb.x.bit_or(rgb.y.shl(graphics.shaders.u(8u32))).bit_or(rgb.z.shl(graphics.shaders.u(16u32)))
+            pixels.store(dst.get(), packed)
+            dst.set(dst.get().add(u1))
+            graphics.shaders.continue_loop()
+        graphics.shaders.end_if()
+        pixels.store(dst.get(), value.x.as_uint())
+        pixels.store(dst.get().add(u1), value.y.as_uint())
+        pixels.store(dst.get().add(u2), value.z.as_uint())
+        dst.set(dst.get().add(graphics.shaders.u(3u32)))
+        graphics.shaders.end_for()
+
+        graphics.shaders.finish_compute(8u32, 8u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn prog_pad() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let id = graphics.shaders.dispatch_id()
+        let size = graphics.shaders.u_input(0u32)
+        let radius = graphics.shaders.u_input(1u32)
+        let jump = graphics.shaders.u_input(2u32)
+        graphics.shaders.return_if(id.x.ge(size).or(id.y.ge(size)))
+        let at = id.x.add(id.y.mul(size))
+        let p_x = id.x.to_int()
+        let p_y = id.y.to_int()
+        let best = graphics.shaders.local_u32(graphics.shaders.load_raw_u32(0u32, at))
+        let dist = graphics.shaders.local_u32(k_pad_distance(p_x, p_y, best.get(), size))
+        let dst = graphics.shaders.rw_buffer_u32(0u32)
+        graphics.shaders.begin_if(dist.get().eq(graphics.shaders.u(0u32)))
+            dst.store(at, best.get())
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let vertical = jump.eq(graphics.shaders.u(0u32))
+        let zero_i = graphics.shaders.i(0)
+        let one_i = graphics.shaders.i(1)
+        let axis_x = vertical.select_int(zero_i, jump.to_int())
+        let axis_y = vertical.select_int(one_i, zero_i)
+        let r = vertical.select_int(radius.to_int(), one_i)
+        let size_i = size.to_int()
+        let span = r.mul(graphics.shaders.i(2)).add(one_i).to_uint()
+        let t = graphics.shaders.begin_for(graphics.shaders.u(0u32), span, 0xffffffffu32)
+        let k = t.to_int().sub(r)
+        graphics.shaders.continue_if(k.eq(zero_i))
+        let qx = p_x.add(axis_x.mul(k))
+        let qy = p_y.add(axis_y.mul(k))
+        let oob = qx.lt(zero_i).or(qy.lt(zero_i)).or(qx.ge(size_i)).or(qy.ge(size_i))
+        graphics.shaders.continue_if(oob)
+        let src_idx = qx.to_uint().add(qy.to_uint().mul(size))
+        let s = graphics.shaders.load_raw_u32(0u32, src_idx)
+        let d = k_pad_distance(p_x, p_y, s, size)
+        let better = d.lt(dist.get()).or(d.eq(dist.get()).and(s.lt(best.get())))
+        graphics.shaders.begin_if(better)
+            best.set(s)
+            dist.set(d)
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        let keep = dist.get().le(radius.mul(radius))
+        dst.store(at, keep.select_uint(best.get(), graphics.shaders.u(0u32)))
+        graphics.shaders.finish_compute(8u32, 8u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn shader_sources() -> Vec<(str, str, str)> fails { Error } {
+    let wrapped_bake = try {
+        wrap_slang_ubo(prog_bake(), BAKE_PARAM_WORDS)?
+    } catch {
+        _ => fail err("bake shader is missing a uniform input")
+    }
+    let wrapped_pad = try {
+        wrap_slang_ubo(prog_pad(), PAD_PARAM_WORDS)?
+    } catch {
+        _ => fail err("pad shader is missing a uniform input")
+    }
+    let out: Vec<(str, str, str)> = []
+    out.push(("bake", wrapped_bake, HASH_BAKE.clone()))
+    out.push(("pad", wrapped_pad, HASH_PAD.clone()))
+    out
+}

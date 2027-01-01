@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.spec_abi
+
+pub const RESET_ENGINE: str = "BLENDER_EEVEE"
+pub const RESET_PERCENTAGE: i32 = 100
+
+@derive(Copy, Eq)
+pub struct ResetSpec {
+    pub width: i32,
+    pub height: i32,
+    pub samples: i32,
+    pub fps: i32,
+    pub clear_snapshots: bool,
+}
+
+pub fn ResetSpec.default_spec() -> ResetSpec {
+    let b = ba_spec.ResetSpec.default()
+    ResetSpec {
+        width: b.width,
+        height: b.height,
+        samples: b.samples,
+        fps: b.fps,
+        clear_snapshots: b.clear_snapshots,
+    }
+}
+
+pub fn ResetSpec.from_params(params: std.json.Value) -> ResetSpec {
+    let b = ba_spec.ResetSpec.from_params(params)
+    ResetSpec {
+        width: b.width,
+        height: b.height,
+        samples: b.samples,
+        fps: b.fps,
+        clear_snapshots: b.clear_snapshots,
+    }
+}
+
+pub fn ResetSpec.result(s: ResetSpec) -> std.json.Value {
+    let b = ResetSpec.to_ba_spec(s)
+    ba_spec.ResetSpec.result(b)
+}
+
+pub fn ResetSpec.to_ba_spec(s: ResetSpec) -> ba_spec.ResetSpec {
+    ba_spec.ResetSpec {
+        width: s.width,
+        height: s.height,
+        samples: s.samples,
+        fps: s.fps,
+        clear_snapshots: s.clear_snapshots,
+    }
+}
+
+pub fn job_option_keys() -> Vec<str> {
+    ba_spec.job_option_keys()
+}
+
+pub fn is_job_option_key(k: str) -> bool {
+    let keys = job_option_keys()
+    for i in 0..keys.len() {
+        if keys[i] == k {
+            return true
+        }
+    }
+    false
+}
+
+pub fn phase_commands() -> Vec<str> {
+    ba_spec.phase_commands()
+}
+
+pub fn is_phase_command(cmd: str) -> bool {
+    let cmds = phase_commands()
+    for i in 0..cmds.len() {
+        if cmds[i] == cmd {
+            return true
+        }
+    }
+    false
+}
+
+pub fn accepts_detail(cmd: str) -> bool {
+    ba_spec.accepts_detail(cmd)
+}
+
+pub fn accepts_job_options(cmd: str) -> bool {
+    ba_spec.accepts_job_options(cmd)
+}
+
+pub fn is_gpu_slot_command(cmd: str) -> bool {
+    let cmds = ba_spec.gpu_slot_commands()
+    for i in 0..cmds.len() {
+        if cmds[i] == cmd {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct SpecRegistry {
+    pub loaded: bool,
+}
+
+pub fn SpecRegistry.load_all() -> SpecRegistry {
+    SpecRegistry { loaded: true }
+}
+
+pub fn SpecRegistry.find_command(cmd: str) -> Option<ba_spec.CommandSpec> {
+    ba_spec.SpecRegistry.find_command(cmd)
+}
+
+pub fn SpecRegistry.find_script_function(cmd: str) -> Option<ba_spec.CommandSpec> {
+    ba_spec.SpecRegistry.find_script_function(cmd)
+}
+
+pub fn SpecRegistry.find_describable(cmd: str) -> Option<ba_spec.CommandSpec> {
+    match SpecRegistry.find_command(cmd) {
+        .Some(s) => .Some(s),
+        .None => SpecRegistry.find_script_function(cmd),
+    }
+}
+
+pub fn SpecRegistry.has_command(cmd: str) -> bool {
+    SpecRegistry.find_command(cmd) is .Some(_)
+}
+
+pub fn SpecRegistry.all_names() -> Vec<str> {
+    let full = SpecRegistry.full()
+    full.names()
+}
+
+pub fn SpecRegistry.full() -> ba_spec.SpecRegistry {
+    ba_spec.SpecRegistry.load_all()
+}
+
+pub enum AdmitResult {
+    Unknown,
+    Admitted { writes_scene: bool, mutating: bool, plane: u8, params: std.json.Value },
+    Invalid { message: str, hint: str, details: std.json.Value },
+}
+
+pub enum BmeshOpResult {
+    Unknown { available: Vec<str> },
+    Known { schema: std.json.Value, errors: Vec<str> },
+}
+
+priv fn spec_abi_find_for_admit(cmd: str, allow_script_fn: bool) -> Option<ba_spec.CommandSpec> {
+    if allow_script_fn {
+        SpecRegistry.find_describable(cmd)
+    } else {
+        SpecRegistry.find_command(cmd)
+    }
+}
+
+priv fn spec_abi_admit_with(cmd: str, params: std.json.Value, allow_script_fn: bool) -> AdmitResult {
+    let found = spec_abi_find_for_admit(cmd, allow_script_fn)
+    let spec = match found {
+        .Some(s) => s,
+        .None => return AdmitResult.Unknown,
+    }
+    let clean: std.json.Value = if params.is_null() {
+        ba_protocol.json_empty_obj()
+    } else {
+        params.clone()
+    }
+    if cmd == "render.frame" || cmd == "render.sequence" {
+        let engine_opt = ba_protocol.json_str(clean, "engine")
+        if engine_opt is .Some(engine) {
+            if engine == "EEVEE" {
+                ba_protocol.json_obj_set(mut clean, "engine", .Str { value: "BLENDER_EEVEE" })
+            }
+        }
+    }
+    ba_spec.coerce_params(mut clean, spec.params_schema)
+    match ba_spec.check(cmd, clean, spec.params_schema) {
+        .Ok(_) => {
+            let writes = spec.writes_scene(clean)
+            let plane: u8 = match spec.plane {
+                .Scene => 0u8,
+                .Control => 1u8,
+            }
+            AdmitResult.Admitted {
+                writes_scene: writes,
+                mutating: spec.mutating,
+                plane: plane,
+                params: clean,
+            }
+        }
+        .Err(invalid) => AdmitResult.Invalid {
+            message: invalid.message,
+            hint: invalid.hint,
+            details: invalid.details,
+        },
+    }
+}
+
+pub fn admit(cmd: str, params: std.json.Value) -> AdmitResult {
+    spec_abi_admit_with(cmd, params, false)
+}
+
+pub fn admit_describable(cmd: str, params: std.json.Value) -> AdmitResult {
+    spec_abi_admit_with(cmd, params, true)
+}
+
+pub fn validate_params(value: std.json.Value, schema: std.json.Value) -> Vec<str> {
+    ba_spec.validate_params(value, schema)
+}
+
+pub fn validate_bmesh_op(name: str, op: std.json.Value) -> BmeshOpResult {
+    match ba_spec.mesh_op_schema(name) {
+        .None => {
+            let names = ba_spec.mesh_op_names()
+            names.sort_by { a, b => std.text.cmp(a, b) }
+            BmeshOpResult.Unknown { available: names }
+        }
+        .Some(schema) => {
+            let errors = ba_spec.validate_params(op, schema)
+            BmeshOpResult.Known { schema: schema, errors: errors }
+        }
+    }
+}
+
+pub fn writes_scene(cmd: str, params: std.json.Value) -> bool {
+    ba_spec.fast_writes_scene(cmd, params)
+}
+
+pub fn check_result(cmd: str, result: std.json.Value) -> Vec<str> {
+    match SpecRegistry.find_describable(cmd) {
+        .None => {
+            let errors = Vec.with_capacity<str>(1u64)
+            errors.push("no spec for '${cmd}'")
+            errors
+        }
+        .Some(spec) => ba_spec.validate_params(result, spec.result_schema),
+    }
+}
+
+priv fn spec_abi_not_registered(cmd: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.UnknownCommand, "Handler not registered for '${cmd}'")
+}
+
+pub fn admit_params(cmd: str, params: std.json.Value, registered: bool, known_elsewhere: bool) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let _ = known_elsewhere
+    let clean_params: std.json.Value = if params.is_null() {
+        ba_protocol.json_empty_obj()
+    } else {
+        params.clone()
+    }
+    if cmd == "render.frame" || cmd == "render.sequence" {
+        let engine_opt = ba_protocol.json_str(clean_params, "engine")
+        if engine_opt is .Some(engine) {
+            if engine == "EEVEE" {
+                ba_protocol.json_obj_set(mut clean_params, "engine", .Str { value: "BLENDER_EEVEE" })
+            }
+        }
+    }
+    match admit(cmd, clean_params) {
+        .Unknown => .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.UnknownCommand, "Unknown command '${cmd}'")
+            .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")),
+        .Admitted { params: out_params, .. } => {
+            if !registered {
+                return .Err(spec_abi_not_registered(cmd))
+            }
+            .Ok(out_params)
+        }
+        .Invalid { message, hint, details } => {
+            if !registered {
+                return .Err(spec_abi_not_registered(cmd))
+            }
+            let err0 = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, message)
+            let err1 = if hint.len() > 0u64 { err0.with_hint(hint) } else { err0 }
+            if details.is_null() {
+                .Err(err1)
+            } else {
+                .Err(err1.with_details(details))
+            }
+        }
+    }
+}

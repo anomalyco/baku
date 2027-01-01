@@ -1,0 +1,932 @@
+namespace ba_anim.action
+
+priv fn act_lin_key(frame: f32, value: f32) -> ba_anim.blend.Keyframe {
+    let k = ba_anim.blend.Keyframe.default()
+    k.frame = frame
+    k.value = value
+    k.co = [frame, value]
+    k.handle_left = [frame - 1.0f32, value]
+    k.handle_right = [frame + 1.0f32, value]
+    k.interpolation = 1u8
+    return k
+}
+
+priv fn act_linear(
+    path: str,
+    index: i32,
+    frames: [f32],
+    values: [f32]
+) -> ba_anim.blend.FCurve {
+    let keyframes = Vec.new<ba_anim.blend.Keyframe>()
+    let i = 0u64
+    while i < frames.len() {
+        let k = ba_anim.blend.Keyframe.default()
+        k.frame = frames[i]
+        k.value = values[i]
+        k.co = [frames[i], values[i]]
+        k.interpolation = 1u8
+        keyframes.push(k)
+        i += 1u64
+    }
+    let c = ba_anim.blend.FCurve.default()
+    c.rna_path = path.clone()
+    c.array_index = index
+    c.keyframes = keyframes
+    return c
+}
+
+priv fn act_constant(path: str, index: i32, value: f32) -> ba_anim.blend.FCurve {
+    return act_linear(path, index, [0.0f32, 10.0f32], [value, value])
+}
+
+priv fn act_bag(slot: i32, curves: Vec<ba_anim.blend.FCurve>) -> ba_anim.blend.ActionChannelBag {
+    let b = ba_anim.blend.ActionChannelBag.default()
+    b.name = "OBTest"
+    b.slot_handle = slot
+    b.fcurves = curves.clone()
+    return b
+}
+
+priv fn act_strip(
+    start: f32,
+    end: f32,
+    offset: f32,
+    slot: i32,
+    curves: Vec<ba_anim.blend.FCurve>
+) -> ba_anim.blend.ActionStrip {
+    let s = ba_anim.blend.ActionStrip.default()
+    s.frame_start = start
+    s.frame_end = end
+    s.frame_offset = offset
+    let bags = Vec.new<ba_anim.blend.ActionChannelBag>()
+    bags.push(act_bag(slot, curves))
+    s.channelbags = bags
+    return s
+}
+
+priv fn act_layer(
+    name: str,
+    influence: f32,
+    mix_mode: i32,
+    strips: Vec<ba_anim.blend.ActionStrip>
+) -> ba_anim.blend.ActionLayer {
+    let l = ba_anim.blend.ActionLayer.default()
+    l.name = name.clone()
+    l.influence = influence
+    l.flags = 1i32
+    l.mix_mode = mix_mode
+    l.strips = strips.clone()
+    return l
+}
+
+priv fn act_one_strip(
+    name: str,
+    influence: f32,
+    mix_mode: i32,
+    strip: ba_anim.blend.ActionStrip
+) -> ba_anim.blend.ActionLayer {
+    let strips = Vec.new<ba_anim.blend.ActionStrip>()
+    strips.push(strip.clone())
+    return act_layer(name, influence, mix_mode, strips)
+}
+
+priv fn act_action(
+    old: u64,
+    slot: i32,
+    curves: Vec<ba_anim.blend.FCurve>
+) -> ba_anim.blend.Action {
+    let strips = Vec.new<ba_anim.blend.ActionStrip>()
+    strips.push(act_strip(
+        std.f32.NEG_INFINITY,
+        std.f32.INFINITY,
+        0.0f32,
+        slot,
+        curves
+    ))
+    let layers = Vec.new<ba_anim.blend.ActionLayer>()
+    layers.push(act_layer("Layer", 1.0f32, 0i32, strips))
+    let slots = Vec.new<ba_anim.blend.ActionSlot>()
+    let s = ba_anim.blend.ActionSlot.default()
+    s.old = old + 1u64
+    s.name = "OBTest"
+    s.idtype = 1i16
+    s.handle = slot
+    s.flag = 0i32
+    slots.push(s)
+    let a = ba_anim.blend.Action.default()
+    a.old = old
+    a.name = "Test"
+    a.frame_start = 0.0f32
+    a.frame_end = 10.0f32
+    a.idroot = 0i32
+    a.slots = slots
+    a.layers = layers
+    return a
+}
+
+priv fn act_parity_action(
+    old: u64,
+    curves: Vec<ba_anim.blend.FCurve>
+) -> ba_anim.blend.Action {
+    let strips = Vec.new<ba_anim.blend.ActionStrip>()
+    strips.push(act_strip(
+        std.f32.NEG_INFINITY,
+        std.f32.INFINITY,
+        0.0f32,
+        1i32,
+        curves
+    ))
+    let layers = Vec.new<ba_anim.blend.ActionLayer>()
+    layers.push(act_layer("Layer", 1.0f32, 0i32, strips))
+    let slots = Vec.new<ba_anim.blend.ActionSlot>()
+    let s = ba_anim.blend.ActionSlot.default()
+    s.old = old + 100u64
+    s.name = "OBObj"
+    s.idtype = 0i16
+    s.handle = 1i32
+    s.flag = 0i32
+    slots.push(s)
+    let a = ba_anim.blend.Action.default()
+    a.old = old
+    a.name = "Act"
+    a.frame_start = 0.0f32
+    a.frame_end = 0.0f32
+    a.idroot = 0i32
+    a.slots = slots
+    a.layers = layers
+    return a
+}
+
+priv fn act_nla_strip(
+    action: u64,
+    slot: i32,
+    start: f32,
+    end: f32,
+    actstart: f32,
+    actend: f32
+) -> ba_anim.blend.NlaStrip {
+    let s = ba_anim.blend.NlaStrip.default()
+    s.action = action
+    s.slot_handle = slot
+    s.start = start
+    s.end = end
+    s.actstart = actstart
+    s.actend = actend
+    s.repeat = 1.0f32
+    s.scale = 1.0f32
+    s.influence = 1.0f32
+    s.blend_mode = AC_NLASTRIP_MODE_REPLACE
+    s.extend_mode = AC_NLASTRIP_EXTEND_NOTHING
+    s.flags = 0i32
+    s.blend_in = 0.0f32
+    s.blend_out = 0.0f32
+    return s
+}
+
+priv fn act_anim_data(
+    action: u64,
+    slot: i32,
+    tracks: Vec<ba_anim.blend.NlaTrack>
+) -> ba_anim.blend.AnimData {
+    let d = ba_anim.blend.AnimData.default()
+    d.action = action
+    d.slot_handle = slot
+    d.influence = 1.0f32
+    d.blend_mode = AC_NLASTRIP_MODE_REPLACE
+    d.extend_mode = AC_NLASTRIP_EXTEND_HOLD
+    d.flags = 0i32
+    d.tracks = tracks.clone()
+    return d
+}
+
+priv fn act_one_strip_track(strip: ba_anim.blend.NlaStrip) -> Vec<ba_anim.blend.NlaTrack> {
+    let strips = Vec.new<ba_anim.blend.NlaStrip>()
+    strips.push(strip)
+    let track = ba_anim.blend.NlaTrack.default()
+    track.flags = 0i32
+    track.strips = strips
+    let tracks = Vec.new<ba_anim.blend.NlaTrack>()
+    tracks.push(track)
+    return tracks
+}
+
+priv fn act_check_tol(values: Values, path: str, index: i32, expected: f32, tol: f32) {
+    let .Some(actual) = values.get(path, index) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(actual - expected) < tol
+}
+
+priv fn act_check(values: Values, path: str, index: i32, expected: f32) {
+    act_check_tol(values, path, index, expected, 1.0e-5f32)
+}
+
+priv fn act_eval_ok(
+    data: ba_anim.blend.AnimData,
+    actions: [ba_anim.blend.Action],
+    frame: f32,
+    base: Values
+) -> Values {
+    match try evaluate(data, actions, frame, base) {
+        .Ok(v) => return v,
+        .Err(_) => {
+            assert false
+            return Values.new()
+        }
+    }
+}
+
+priv fn act_eval_action_ok(
+    action: ba_anim.blend.Action,
+    slot: i32,
+    frame: f32,
+    base: Values
+) -> Values {
+    match try evaluate_action(action, slot, frame, base) {
+        .Ok(v) => return v,
+        .Err(_) => {
+            assert false
+            return Values.new()
+        }
+    }
+}
+
+test "action layered slot offset and base" {
+    let action = act_action(
+        256u64,
+        7i32,
+        {
+            let v = Vec.new<ba_anim.blend.FCurve>()
+            v.push(act_linear("location", 0i32, [0.0f32, 10.0f32], [0.0f32, 10.0f32]))
+            v
+        }
+    )
+    action.layers[0u64].strips[0u64].frame_start = 0.0f32
+    action.layers[0u64].strips[0u64].frame_end = 10.0f32
+    action.layers[0u64].strips[0u64].frame_offset = 2.0f32
+    let slot = ba_anim.blend.ActionSlot.default()
+    slot.old = 258u64
+    slot.name = "OBOther"
+    slot.idtype = 1i16
+    slot.handle = 9i32
+    slot.flag = 0i32
+    action.slots.push(slot)
+    let bag = ba_anim.blend.ActionChannelBag.default()
+    bag.name = "OBOther"
+    bag.slot_handle = 9i32
+    let other_curves = Vec.new<ba_anim.blend.FCurve>()
+    other_curves.push(act_constant("location", 1i32, 99.0f32))
+    bag.fcurves = other_curves
+    action.layers[0u64].strips[0u64].channelbags.push(bag)
+
+    let base = Values.new()
+    base.insert("location", 0i32, 50.0f32)
+    base.insert("other", 0i32, 3.0f32)
+
+    let values = act_eval_action_ok(action, 7i32, 5.0f32, base)
+    act_check(values, "location", 0i32, 3.0f32)
+    act_check(values, "other", 0i32, 3.0f32)
+    assert !values.contains("location", 1i32)
+
+    let values9 = act_eval_action_ok(action, 9i32, 5.0f32, base)
+    act_check(values9, "location", 1i32, 99.0f32)
+    act_check(values9, "location", 0i32, 50.0f32)
+}
+
+test "action layered blending first layer ignores influence" {
+    let action = act_action(256u64, 7i32, Vec.new<ba_anim.blend.FCurve>())
+    let layers = Vec.new<ba_anim.blend.ActionLayer>()
+    {
+        let c = Vec.new<ba_anim.blend.FCurve>()
+        c.push(act_constant("a", 0i32, 10.0f32))
+        layers.push(act_one_strip(
+            "First",
+            0.25f32,
+            0i32,
+            act_strip(std.f32.NEG_INFINITY, std.f32.INFINITY, 0.0f32, 7i32, c)
+        ))
+    }
+    {
+        let c = Vec.new<ba_anim.blend.FCurve>()
+        c.push(act_constant("a", 0i32, 4.0f32))
+        c.push(act_constant("b", 0i32, 8.0f32))
+        layers.push(act_one_strip(
+            "Blend",
+            0.5f32,
+            AC_LAYER_MIX_ADD,
+            act_strip(std.f32.NEG_INFINITY, std.f32.INFINITY, 0.0f32, 7i32, c)
+        ))
+    }
+    {
+        let c = Vec.new<ba_anim.blend.FCurve>()
+        c.push(act_constant("a", 0i32, 3.0f32))
+        layers.push(act_one_strip(
+            "Multiply",
+            0.5f32,
+            AC_LAYER_MIX_MULTIPLY,
+            act_strip(std.f32.NEG_INFINITY, std.f32.INFINITY, 0.0f32, 7i32, c)
+        ))
+    }
+    {
+        let c = Vec.new<ba_anim.blend.FCurve>()
+        c.push(act_constant("a", 0i32, 20.0f32))
+        layers.push(act_one_strip(
+            "Replace",
+            0.25f32,
+            AC_LAYER_MIX_REPLACE,
+            act_strip(std.f32.NEG_INFINITY, std.f32.INFINITY, 0.0f32, 7i32, c)
+        ))
+    }
+    action.layers = layers
+    let values = act_eval_action_ok(action, 7i32, 5.0f32, Values.new())
+    // a: 10 -> +4*0.5=12 -> *3*0.5=18 -> replace 20*0.25=5
+    act_check(values, "a", 0i32, 5.0f32)
+    act_check(values, "b", 0i32, 4.0f32)
+}
+
+test "action layered subtract and weak last frame" {
+    let action = act_action(256u64, 7i32, Vec.new<ba_anim.blend.FCurve>())
+    let layers = Vec.new<ba_anim.blend.ActionLayer>()
+    {
+        let c = Vec.new<ba_anim.blend.FCurve>()
+        c.push(act_constant("v", 0i32, 10.0f32))
+        layers.push(act_one_strip(
+            "Base",
+            1.0f32,
+            0i32,
+            act_strip(0.0f32, 5.0f32, 0.0f32, 7i32, c)
+        ))
+    }
+    {
+        let c = Vec.new<ba_anim.blend.FCurve>()
+        c.push(act_constant("v", 0i32, 20.0f32))
+        layers.push(act_one_strip(
+            "Next",
+            1.0f32,
+            0i32,
+            act_strip(5.0f32, 10.0f32, 0.0f32, 7i32, c)
+        ))
+    }
+    {
+        let c = Vec.new<ba_anim.blend.FCurve>()
+        c.push(act_constant("v", 0i32, 2.0f32))
+        layers.push(act_one_strip(
+            "Sub",
+            0.5f32,
+            AC_LAYER_MIX_SUBTRACT,
+            act_strip(std.f32.NEG_INFINITY, std.f32.INFINITY, 0.0f32, 7i32, c)
+        ))
+    }
+    action.layers = layers
+    // At frame 5 both strips contain 5: first is weak (last frame), second is
+    // strong, then subtract 2*0.5.
+    let values = act_eval_action_ok(action, 7i32, 5.0f32, Values.new())
+    act_check(values, "v", 0i32, 19.0f32)
+    // Frame 4 is strong in the first strip.
+    let values4 = act_eval_action_ok(action, 7i32, 4.0f32, Values.new())
+    act_check(values4, "v", 0i32, 9.0f32)
+}
+
+test "action nla fallback and eval off" {
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    curves.push(act_linear("x", 0i32, [0.0f32, 10.0f32], [0.0f32, 10.0f32]))
+    let action = act_action(256u64, 7i32, curves)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    let data = act_anim_data(256u64, 7i32, Vec.new<ba_anim.blend.NlaTrack>())
+    data.influence = 0.25f32
+    let values = act_eval_ok(data, actions.view_of(), 4.0f32, Values.new())
+    act_check(values, "x", 0i32, 4.0f32)
+
+    data.flags = AC_ADT_NLA_EVAL_OFF
+    data.tracks = act_one_strip_track(act_nla_strip(256u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32))
+    let values2 = act_eval_ok(data, actions.view_of(), 4.0f32, Values.new())
+    act_check(values2, "x", 0i32, 4.0f32)
+}
+
+test "action nla clip mapping extrapolation and domain reset" {
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    curves.push(act_linear("x", 0i32, [0.0f32, 10.0f32], [0.0f32, 10.0f32]))
+    let action = act_action(256u64, 7i32, curves)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    let data = act_anim_data(
+        0u64,
+        0i32,
+        act_one_strip_track(act_nla_strip(256u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32))
+    )
+    let values = act_eval_ok(data, actions.view_of(), 5.0f32, Values.new())
+    act_check(values, "x", 0i32, 5.0f32)
+
+    // Outside the strip with Extend Nothing: touched channel resets.
+    let base = Values.new()
+    base.insert("x", 0i32, 3.0f32)
+    let values11 = act_eval_ok(data, actions.view_of(), 11.0f32, base)
+    act_check(values11, "x", 0i32, 3.0f32)
+    let values11b = act_eval_ok(data, actions.view_of(), 11.0f32, Values.new())
+    act_check(values11b, "x", 0i32, 0.0f32)
+
+    // Extend Hold before/after, Hold Forward before first.
+    data.tracks[0u64].strips[0u64].extend_mode = AC_NLASTRIP_EXTEND_HOLD
+    let values12 = act_eval_ok(data, actions.view_of(), 11.0f32, Values.new())
+    act_check(values12, "x", 0i32, 10.0f32)
+    let valuesm2 = act_eval_ok(data, actions.view_of(), -2.0f32, Values.new())
+    act_check(valuesm2, "x", 0i32, 0.0f32)
+    data.tracks[0u64].strips[0u64].extend_mode = AC_NLASTRIP_EXTEND_HOLD_FORWARD
+    let valuesm2b = act_eval_ok(data, actions.view_of(), -2.0f32, Values.new())
+    act_check(valuesm2b, "x", 0i32, 0.0f32)
+    let values12b = act_eval_ok(data, actions.view_of(), 11.0f32, Values.new())
+    act_check(values12b, "x", 0i32, 10.0f32)
+}
+
+test "action nla reverse repeat and scale mapping" {
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    curves.push(act_linear("x", 0i32, [0.0f32, 10.0f32], [0.0f32, 10.0f32]))
+    let action = act_action(256u64, 7i32, curves)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    let data = act_anim_data(
+        0u64,
+        0i32,
+        act_one_strip_track(act_nla_strip(256u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32))
+    )
+    data.tracks[0u64].strips[0u64].flags = AC_NLASTRIP_FLAG_REVERSE
+    let values = act_eval_ok(data, actions.view_of(), 2.0f32, Values.new())
+    act_check(values, "x", 0i32, 8.0f32)
+    let values10 = act_eval_ok(data, actions.view_of(), 10.0f32, Values.new())
+    act_check(values10, "x", 0i32, 0.0f32)
+
+    data.tracks[0u64].strips[0u64].flags = 0i32
+    data.tracks[0u64].strips[0u64].repeat = 2.0f32
+    data.tracks[0u64].strips[0u64].end = 20.0f32
+    let values15 = act_eval_ok(data, actions.view_of(), 15.0f32, Values.new())
+    act_check(values15, "x", 0i32, 5.0f32)
+
+    data.tracks[0u64].strips[0u64].repeat = 1.0f32
+    data.tracks[0u64].strips[0u64].scale = 2.0f32
+    data.tracks[0u64].strips[0u64].end = 20.0f32
+    let values6 = act_eval_ok(data, actions.view_of(), 6.0f32, Values.new())
+    act_check(values6, "x", 0i32, 3.0f32)
+}
+
+test "action nla blend inout user influence and blend modes" {
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    curves.push(act_constant("x", 0i32, 2.0f32))
+    let action = act_action(256u64, 7i32, curves)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    let data = act_anim_data(
+        0u64,
+        0i32,
+        act_one_strip_track(act_nla_strip(256u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32))
+    )
+    data.tracks[0u64].strips[0u64].extend_mode = AC_NLASTRIP_EXTEND_HOLD
+    data.tracks[0u64].strips[0u64].blend_in = 2.0f32
+    data.tracks[0u64].strips[0u64].blend_out = 0.0f32
+    let values1 = act_eval_ok(data, actions.view_of(), 1.0f32, Values.new())
+    act_check(values1, "x", 0i32, 1.0f32)
+    let values0 = act_eval_ok(data, actions.view_of(), 0.0f32, Values.new())
+    act_check(values0, "x", 0i32, 0.0f32)
+
+    data.tracks[0u64].strips[0u64].blend_in = 0.0f32
+    data.tracks[0u64].strips[0u64].blend_out = 2.0f32
+    let values9 = act_eval_ok(data, actions.view_of(), 9.0f32, Values.new())
+    act_check(values9, "x", 0i32, 1.0f32)
+
+    data.tracks[0u64].strips[0u64].blend_out = 0.0f32
+    data.tracks[0u64].strips[0u64].flags = AC_NLASTRIP_FLAG_USR_INFLUENCE
+    data.tracks[0u64].strips[0u64].influence = 0.25f32
+    let values5 = act_eval_ok(data, actions.view_of(), 5.0f32, Values.new())
+    act_check(values5, "x", 0i32, 0.5f32)
+
+    data.tracks[0u64].strips[0u64].influence = 1.0f32
+    data.tracks[0u64].strips[0u64].blend_mode = AC_NLASTRIP_MODE_ADD
+    let values_add = act_eval_ok(data, actions.view_of(), 5.0f32, Values.new())
+    act_check(values_add, "x", 0i32, 2.0f32)
+    data.tracks[0u64].strips[0u64].blend_mode = AC_NLASTRIP_MODE_SUBTRACT
+    let values_sub = act_eval_ok(data, actions.view_of(), 5.0f32, Values.new())
+    act_check(values_sub, "x", 0i32, -2.0f32)
+
+    // Proportional property (scale) defaults to 1 and multiplies/combines.
+    let scale_curves = Vec.new<ba_anim.blend.FCurve>()
+    scale_curves.push(act_constant("scale", 0i32, 2.0f32))
+    let scale_action = act_action(512u64, 7i32, scale_curves)
+    let scale_actions = Vec.new<ba_anim.blend.Action>()
+    scale_actions.push(scale_action)
+    let scale_data = act_anim_data(
+        0u64,
+        0i32,
+        act_one_strip_track(act_nla_strip(512u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32))
+    )
+    scale_data.tracks[0u64].strips[0u64].blend_mode = AC_NLASTRIP_MODE_MULTIPLY
+    let values_scale = act_eval_ok(scale_data, scale_actions.view_of(), 5.0f32, Values.new())
+    act_check(values_scale, "scale", 0i32, 2.0f32)
+    scale_data.tracks[0u64].strips[0u64].blend_mode = AC_NLASTRIP_MODE_COMBINE
+    let values_scale2 = act_eval_ok(scale_data, scale_actions.view_of(), 5.0f32, Values.new())
+    act_check(values_scale2, "scale", 0i32, 2.0f32)
+
+    // Quaternion properties default to the unit quaternion.
+    let quat_curves = Vec.new<ba_anim.blend.FCurve>()
+    quat_curves.push(act_constant("rotation_quaternion", 0i32, 0.5f32))
+    let quat_action = act_action(768u64, 7i32, quat_curves)
+    let quat_actions = Vec.new<ba_anim.blend.Action>()
+    quat_actions.push(quat_action)
+    let quat_strip = act_nla_strip(768u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32)
+    quat_strip.flags = AC_NLASTRIP_FLAG_USR_INFLUENCE
+    quat_strip.influence = 0.5f32
+    let quat_data = act_anim_data(0u64, 0i32, act_one_strip_track(quat_strip))
+    let values_quat = act_eval_ok(quat_data, quat_actions.view_of(), 5.0f32, Values.new())
+    act_check(values_quat, "rotation_quaternion", 0i32, 0.75f32)
+    quat_data.tracks[0u64].strips[0u64].flags = quat_data.tracks[0u64].strips[0u64].flags
+        | AC_NLASTRIP_FLAG_MUTED
+    let values_quat_muted = act_eval_ok(quat_data, quat_actions.view_of(), 5.0f32, Values.new())
+    act_check(values_quat_muted, "rotation_quaternion", 0i32, 1.0f32)
+}
+
+test "action nla track stacking solo mute and active action track" {
+    let base_curves = Vec.new<ba_anim.blend.FCurve>()
+    base_curves.push(act_constant("x", 0i32, 5.0f32))
+    let base_action = act_action(256u64, 7i32, base_curves)
+    let top_curves = Vec.new<ba_anim.blend.FCurve>()
+    top_curves.push(act_constant("x", 0i32, 2.0f32))
+    let top_action = act_action(512u64, 7i32, top_curves)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(base_action)
+    actions.push(top_action)
+
+    let track1 = ba_anim.blend.NlaTrack.default()
+    let s1 = Vec.new<ba_anim.blend.NlaStrip>()
+    s1.push(act_nla_strip(256u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32))
+    track1.strips = s1
+    let add_strip = act_nla_strip(512u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32)
+    add_strip.blend_mode = AC_NLASTRIP_MODE_ADD
+    let track2 = ba_anim.blend.NlaTrack.default()
+    let s2 = Vec.new<ba_anim.blend.NlaStrip>()
+    s2.push(add_strip)
+    track2.strips = s2
+    let tracks = Vec.new<ba_anim.blend.NlaTrack>()
+    tracks.push(track1)
+    tracks.push(track2)
+    let data = act_anim_data(0u64, 0i32, tracks)
+
+    let values = act_eval_ok(data, actions.view_of(), 5.0f32, Values.new())
+    act_check(values, "x", 0i32, 7.0f32)
+
+    // Muted top track leaves the lower track's value.
+    data.tracks[1u64].flags = AC_NLATRACK_MUTED
+    let values_muted = act_eval_ok(data, actions.view_of(), 5.0f32, Values.new())
+    act_check(values_muted, "x", 0i32, 5.0f32)
+
+    // Solo only evaluates the soloed track.
+    data.flags = AC_ADT_NLA_SOLO_TRACK
+    data.tracks[1u64].flags = AC_NLATRACK_SOLO
+    data.tracks[1u64].strips[0u64].blend_mode = AC_NLASTRIP_MODE_REPLACE
+    let values_solo = act_eval_ok(data, actions.view_of(), 5.0f32, Values.new())
+    act_check(values_solo, "x", 0i32, 2.0f32)
+
+    // Active action track on top of an NLA stack with an inactive strip.
+    let active_curves = Vec.new<ba_anim.blend.FCurve>()
+    active_curves.push(act_linear("y", 0i32, [0.0f32, 10.0f32], [0.0f32, 10.0f32]))
+    let active = act_action(768u64, 7i32, active_curves)
+    let active_actions = Vec.new<ba_anim.blend.Action>()
+    active_actions.push(active)
+    let data2 = act_anim_data(
+        768u64,
+        7i32,
+        act_one_strip_track(act_nla_strip(768u64, 7i32, 100.0f32, 200.0f32, 100.0f32, 200.0f32))
+    )
+    data2.influence = 0.5f32
+    let values_active = act_eval_ok(data2, active_actions.view_of(), 5.0f32, Values.new())
+    act_check(values_active, "y", 0i32, 2.5f32)
+}
+
+test "action nla combine rotates about the lower frame" {
+    let path = "rotation_quaternion"
+    let q = 0.70710677f32
+    let lower = Values.new()
+    lower.insert(path, 0i32, q)
+    lower.insert(path, 1i32, q)
+    let upper = Values.new()
+    upper.insert(path, 0i32, 0.0f32)
+    upper.insert(path, 2i32, 1.0f32)
+    let domain = Map.new<ChannelKey, bool>()
+    ac_combine_rotations(mut lower, mut upper, mut domain, Values.new(), 0.5f32)
+    // Rx(90) followed by a local Ry(90).
+    let i = 0i32
+    while i < 4i32 {
+        act_check(lower, path, i, 0.5f32)
+        i += 1i32
+    }
+    assert upper.is_empty()
+}
+
+test "action unslotted legacy fcurves are ignored" {
+    let legacy_curves = Vec.new<ba_anim.blend.FCurve>()
+    legacy_curves.push(act_constant("location", 0i32, 42.0f32))
+    let legacy = ba_anim.blend.Action.default()
+    legacy.old = 256u64
+    legacy.name = "Legacy"
+    legacy.frame_start = 0.0f32
+    legacy.frame_end = 10.0f32
+    legacy.idroot = 0i32
+    legacy.fcurves = legacy_curves
+    let base = Values.new()
+    base.insert("location", 0i32, 3.0f32)
+
+    let direct = act_eval_action_ok(legacy, 7i32, 5.0f32, base)
+    act_check(direct, "location", 0i32, 3.0f32)
+
+    let nla = act_anim_data(
+        256u64,
+        7i32,
+        act_one_strip_track(act_nla_strip(256u64, 7i32, 0.0f32, 10.0f32, 0.0f32, 10.0f32))
+    )
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(legacy)
+    let stacked = act_eval_ok(nla, actions.view_of(), 5.0f32, base)
+    act_check(stacked, "location", 0i32, 3.0f32)
+}
+
+test "action missing action is an error" {
+    let data = act_anim_data(0x999u64, 7i32, Vec.new<ba_anim.blend.NlaTrack>())
+    let empty = Vec.new<ba_anim.blend.Action>()
+    let failed = match try evaluate(data, empty.view_of(), 0.0f32, Values.new()) {
+        .Ok(_) => false,
+        .Err(_) => true
+    }
+    assert failed
+}
+
+test "action parity zero keyframe fcurve evaluates noise modifier" {
+    let fc = ba_anim.blend.FCurve.default()
+    fc.rna_path = "location"
+    fc.array_index = 1i32
+    let noise = ba_anim.fmodifier.Noise.default()
+    noise.size = 1.0f32
+    noise.strength = 10.0f32
+    noise.phase = 1.0f32
+    noise.influence = 1.0f32
+    noise.roughness = 0.5f32
+    noise.lacunarity = 2.0f32
+    let val = ba_anim.fcurve.evaluate_with(fc, 5.0f32, [noise])?
+    // Stock 5.3.0: -1.2161004543304443
+    assert std.f32.abs(val - (-1.2161005f32)) < 1.0e-4f32
+}
+
+test "action parity cycles restricted range and influence" {
+    let keys = Vec.new<ba_anim.blend.Keyframe>()
+    keys.push(act_lin_key(0.0f32, 0.0f32))
+    keys.push(act_lin_key(10.0f32, 10.0f32))
+    let cycles = ba_anim.blend.Cycles.default()
+    cycles.after_mode = 2i32
+    cycles.flag = 16i32
+    cycles.sfra = 0.0f32
+    cycles.efra = 15.0f32
+    let fc = ba_anim.blend.FCurve.default()
+    fc.rna_path = "location"
+    fc.keyframes = keys
+    fc.cycles = .Some(cycles)
+    let v12 = ba_anim.fcurve.evaluate(fc, 12.0f32)?
+    assert std.f32.abs(v12 - 12.0f32) < 1.0e-5f32
+    let v18 = ba_anim.fcurve.evaluate(fc, 18.0f32)?
+    assert std.f32.abs(v18 - 10.0f32) < 1.0e-5f32
+    let v25 = ba_anim.fcurve.evaluate(fc, 25.0f32)?
+    assert std.f32.abs(v25 - 10.0f32) < 1.0e-5f32
+
+    let cycles2 = ba_anim.blend.Cycles.default()
+    cycles2.after_mode = 2i32
+    cycles2.flag = 32i32
+    cycles2.influence = 0.5f32
+    fc.cycles = .Some(cycles2)
+    let v15 = ba_anim.fcurve.evaluate(fc, 15.0f32)?
+    let v25b = ba_anim.fcurve.evaluate(fc, 25.0f32)?
+    // Stock 5.3.0: f15 = 15.0, f25 = 20.0
+    assert std.f32.abs(v15 - 15.0f32) < 1.0e-4f32
+    assert std.f32.abs(v25b - 20.0f32) < 1.0e-4f32
+}
+
+test "action parity nla camera lens default and mix modes" {
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    {
+        let lens = ba_anim.blend.FCurve.default()
+        lens.rna_path = "lens"
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, 80.0f32))
+        keys.push(act_lin_key(11.0f32, 80.0f32))
+        lens.keyframes = keys
+        curves.push(lens)
+    }
+    {
+        let c = ba_anim.blend.FCurve.default()
+        c.rna_path = "pose.bones[\"B\"].custom_shape_translation"
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, 4.0f32))
+        keys.push(act_lin_key(11.0f32, 4.0f32))
+        c.keyframes = keys
+        curves.push(c)
+    }
+    {
+        let c = ba_anim.blend.FCurve.default()
+        c.rna_path = "pose.bones[\"B\"].bbone_scalein"
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, 3.0f32))
+        keys.push(act_lin_key(11.0f32, 3.0f32))
+        c.keyframes = keys
+        curves.push(c)
+    }
+    let act = act_parity_action(1u64, curves)
+    let strip = ba_anim.blend.NlaStrip.default()
+    strip.action = 1u64
+    strip.slot_handle = 1i32
+    strip.start = 1.0f32
+    strip.end = 11.0f32
+    strip.actstart = 1.0f32
+    strip.actend = 11.0f32
+    strip.repeat = 1.0f32
+    strip.scale = 1.0f32
+    strip.influence = 1.0f32
+    strip.blend_mode = 0i32
+    strip.extend_mode = 2i32
+    strip.blend_in = 10.0f32
+    let adt = ba_anim.blend.AnimData.default()
+    adt.tracks = act_one_strip_track(strip)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(act)
+    let v6 = act_eval_ok(adt, actions.view_of(), 6.0f32, Values.new())
+    act_check_tol(v6, "lens", 0i32, 65.0f32, 1.0e-4f32)
+    let v20 = act_eval_ok(adt, actions.view_of(), 20.0f32, Values.new())
+    act_check_tol(v20, "lens", 0i32, 50.0f32, 1.0e-4f32)
+    act_check_tol(v20, "pose.bones[\"B\"].custom_shape_translation", 0i32, 0.0f32, 1.0e-4f32)
+    act_check_tol(v20, "pose.bones[\"B\"].bbone_scalein", 0i32, 1.0f32, 1.0e-4f32)
+}
+
+test "action parity nla combine negative scale preserves sibling channels" {
+    let c1 = Vec.new<ba_anim.blend.FCurve>()
+    {
+        let f = ba_anim.blend.FCurve.default()
+        f.rna_path = "scale"
+        f.array_index = 0i32
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, 2.0f32))
+        f.keyframes = keys
+        c1.push(f)
+    }
+    {
+        let f = ba_anim.blend.FCurve.default()
+        f.rna_path = "scale"
+        f.array_index = 1i32
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, 2.0f32))
+        f.keyframes = keys
+        c1.push(f)
+    }
+    {
+        let f = ba_anim.blend.FCurve.default()
+        f.rna_path = "location"
+        f.array_index = 0i32
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, 7.0f32))
+        f.keyframes = keys
+        c1.push(f)
+    }
+    let a1 = act_parity_action(1u64, c1)
+
+    let c2 = Vec.new<ba_anim.blend.FCurve>()
+    {
+        let f = ba_anim.blend.FCurve.default()
+        f.rna_path = "scale"
+        f.array_index = 0i32
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, -1.0f32))
+        f.keyframes = keys
+        c2.push(f)
+    }
+    {
+        let f = ba_anim.blend.FCurve.default()
+        f.rna_path = "scale"
+        f.array_index = 1i32
+        let keys = Vec.new<ba_anim.blend.Keyframe>()
+        keys.push(act_lin_key(1.0f32, 4.0f32))
+        f.keyframes = keys
+        c2.push(f)
+    }
+    let a2 = act_parity_action(2u64, c2)
+
+    let s1 = ba_anim.blend.NlaStrip.default()
+    s1.action = 1u64
+    s1.slot_handle = 1i32
+    s1.start = 1.0f32
+    s1.end = 10.0f32
+    s1.actstart = 1.0f32
+    s1.actend = 10.0f32
+    s1.repeat = 1.0f32
+    s1.scale = 1.0f32
+    s1.influence = 1.0f32
+    s1.blend_mode = 0i32
+    s1.extend_mode = 2i32
+    let s2 = ba_anim.blend.NlaStrip.default()
+    s2.action = 2u64
+    s2.slot_handle = 1i32
+    s2.start = 1.0f32
+    s2.end = 10.0f32
+    s2.actstart = 1.0f32
+    s2.actend = 10.0f32
+    s2.repeat = 1.0f32
+    s2.scale = 1.0f32
+    s2.influence = 0.5f32
+    s2.blend_mode = 4i32
+    s2.extend_mode = 2i32
+    s2.flags = 32i32
+
+    let tracks = Vec.new<ba_anim.blend.NlaTrack>()
+    {
+        let t = ba_anim.blend.NlaTrack.default()
+        let strips = Vec.new<ba_anim.blend.NlaStrip>()
+        strips.push(s1)
+        t.strips = strips
+        tracks.push(t)
+    }
+    {
+        let t = ba_anim.blend.NlaTrack.default()
+        let strips = Vec.new<ba_anim.blend.NlaStrip>()
+        strips.push(s2)
+        t.strips = strips
+        tracks.push(t)
+    }
+    let adt = ba_anim.blend.AnimData.default()
+    adt.tracks = tracks
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(a1)
+    actions.push(a2)
+    let vals = act_eval_ok(adt, actions.view_of(), 6.0f32, Values.new())
+    act_check_tol(vals, "scale", 1i32, 4.0f32, 1.0e-4f32)
+    act_check_tol(vals, "location", 0i32, 7.0f32, 1.0e-4f32)
+}
+
+test "action nla strip scale and repeat keep floating remainder" {
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    curves.push(act_linear("x", 0i32, [0.0f32, 1.0f32], [0.0f32, 1.0f32]))
+    let action = act_action(256u64, 7i32, curves)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    let strip = act_nla_strip(256u64, 7i32, 0.0f32, 2.0f32, 0.0f32, 1.0f32)
+    strip.scale = 0.1f32
+    strip.repeat = 20.0f32
+    let data = act_anim_data(0u64, 0i32, act_one_strip_track(strip))
+    let values = act_eval_ok(data, actions.view_of(), 1.0f32, Values.new())
+    act_check_tol(values, "x", 0i32, 0.9999999f32, 1.0e-5f32)
+    let .Some(v) = values.get("x", 0i32) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(v - 0.9999999f32) < 1.0e-5f32
+    assert v > 0.5f32
+}
+
+test "action evaluate_with accepts Stacks directly" {
+    let fc = ba_anim.blend.FCurve.default()
+    fc.rna_path = "location"
+    fc.array_index = 0i32
+    fc.old = 777u64
+    let noise = ba_anim.fmodifier.Noise.default()
+    noise.size = 1.0f32
+    noise.strength = 10.0f32
+    noise.phase = 1.0f32
+    noise.influence = 1.0f32
+    noise.roughness = 0.5f32
+    let noises = Vec.new<ba_anim.fmodifier.Noise>()
+    noises.push(noise)
+    let stack = ba_anim.fmodifier.ModifierStack.from_noise(noises)
+    let stacks = ba_anim.fmodifier.Stacks.new()
+    stacks.insert(777u64, stack)
+
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    curves.push(fc.clone())
+    let action = act_action(256u64, 7i32, curves)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    let data = act_anim_data(256u64, 7i32, Vec.new<ba_anim.blend.NlaTrack>())
+
+    let vals = match try evaluate_with(data, actions.view_of(), 5.0f32, Values.new(), stacks) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Values.new()
+        }
+    }
+    let expected = stack.evaluate(fc, 5.0f32)?
+    assert std.f32.abs(expected) > 0.1f32
+    act_check_tol(vals, "location", 0i32, expected, 1.0e-5f32)
+
+    let map = Map.new<u64, ba_anim.fmodifier.ModifierStack>()
+    map.insert(777u64, stack)
+    let vals_map = match try evaluate_with(data, actions.view_of(), 5.0f32, Values.new(), map) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Values.new()
+        }
+    }
+    act_check_tol(vals_map, "location", 0i32, expected, 1.0e-5f32)
+}

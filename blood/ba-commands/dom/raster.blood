@@ -1,0 +1,2840 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.dom.raster
+
+// Deterministic pure-Blood software 3D rasterizer for the standalone
+// CoreSvc.Memory renderer. Depends only on std, dom types, math and jv.
+
+@derive(Copy)
+priv struct RasterMat {
+    pub base: [f32; 4]
+    pub metallic: f32
+    pub roughness: f32
+    pub emission: [f32; 3]
+}
+
+@derive(Copy)
+priv struct RasterLight {
+    pub kind: u8
+    pub pos: [f64; 3]
+    pub dir: [f64; 3]
+    pub color: [f64; 3]
+    pub energy: f64
+    pub spot_angle: f64
+    pub spot_blend: f64
+}
+
+@derive(Copy)
+priv struct RasterVert {
+    pub view: [f64; 3]
+    pub world: [f64; 3]
+    pub normal: [f64; 3]
+}
+
+@derive(Copy)
+priv struct RasterWindow {
+    pub x0: u64
+    pub y0: u64
+    pub w: u64
+    pub h: u64
+}
+
+@derive(Copy)
+priv struct RasterPassFlags {
+    pub depth: bool
+    pub normal: bool
+    pub diffcol: bool
+    pub emit: bool
+    pub indexob: bool
+    pub mist: bool
+    pub combined: bool
+}
+
+priv struct RasterSceneInfo {
+    pub frame: i32
+    pub camera: Option<str>
+    pub world: Option<str>
+    pub color: ba_commands.dom.SceneColorSettings
+    pub use_border: bool
+    pub crop_to_border: bool
+    pub border: [f64; 4]
+    pub pixel_aspect_x: f64
+    pub pixel_aspect_y: f64
+    pub passes: Vec<str>
+}
+
+priv struct RasterCtx {
+    pub full_w: u64
+    pub full_h: u64
+    pub view: ba_commands.math.Mat4
+    pub proj: ba_commands.math.Mat4
+    pub eye: [f64; 3]
+    pub right: [f64; 3]
+    pub up: [f64; 3]
+    pub back: [f64; 3]
+    pub near: f64
+    pub far: f64
+    pub perspective: bool
+    pub studio: bool
+    pub clay: bool
+    pub ambient: [f64; 3]
+    pub lights: Vec<RasterLight>
+}
+
+priv struct RasterTarget {
+    pub full_w: u64
+    pub full_h: u64
+    pub origin_x: u64
+    pub origin_y: u64
+    pub out_w: u64
+    pub out_h: u64
+    pub win_x0: u64
+    pub win_y0: u64
+    pub win_x1: u64
+    pub win_y1: u64
+    pub zbuf: Vec<f32>
+    pub linear: Vec<[f32; 4]>
+    pub need_normal: bool
+    pub need_albedo: bool
+    pub need_emit: bool
+    pub need_index: bool
+    pub normal_aov: Vec<f32>
+    pub albedo_aov: Vec<f32>
+    pub emit_aov: Vec<f32>
+    pub index_aov: Vec<f32>
+}
+
+priv struct RasterJob {
+    pub width: u32
+    pub height: u32
+    pub camera: Option<str>
+    pub view_override: Option<[f32; 16]>
+    pub proj_override: Option<[f32; 16]>
+    pub workbench: bool
+    pub wireframe: bool
+    pub wire_overlay: bool
+    pub clay: bool
+    pub cycles_mode: bool
+    pub background: [f32; 4]
+    pub film_transparent: bool
+    pub border: Option<[f64; 4]>
+    pub crop_to_border: bool
+    pub color: ba_commands.dom.SceneColorSettings
+    pub passes: Vec<str>
+    pub samples: u32
+    pub engine: str
+    pub device: str
+    pub frame: i32
+    pub revision: u64
+    pub need_depth: bool
+}
+
+// ---------------------------------------------------------------------------
+// Small math helpers
+// ---------------------------------------------------------------------------
+
+priv fn raster_clamp01(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    x
+}
+
+priv fn raster_umin(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn raster_round_u8(x: f64) -> u8 {
+    if !std.f64.is_finite(x) {
+        if std.f64.is_nan(x) { return 0u8 }
+        if x > 0.0 { return 255u8 }
+        return 0u8
+    }
+    let c = raster_clamp01(x)
+    std.f64.round(c * 255.0).to_u8()
+}
+
+priv fn raster_srgb_encode(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        if v <= 0.0 { return 0.0 }
+        return 12.92 * v
+    }
+    1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055
+}
+
+priv fn raster_vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn raster_vsub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn raster_vscale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn raster_vdot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn raster_vcross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn raster_vnorm(a: [f64; 3]) -> [f64; 3] {
+    let l = std.f64.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    if l > 1e-15 && std.f64.is_finite(l) {
+        return [a[0] / l, a[1] / l, a[2] / l]
+    }
+    [0.0, 0.0, 1.0]
+}
+
+priv fn raster_vnorm_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let l2 = a[0] * a[0] + a[1] * a[1] + a[2] * a[2]
+    if l2 > 1e-24 && std.f64.is_finite(l2) {
+        let l = std.f64.sqrt(l2)
+        return [a[0] / l, a[1] / l, a[2] / l]
+    }
+    fallback
+}
+
+priv fn raster_vlerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+priv fn raster_lerp_vert(a: RasterVert, b: RasterVert, t: f64) -> RasterVert {
+    RasterVert {
+        view: raster_vlerp3(a.view, b.view, t),
+        world: raster_vlerp3(a.world, b.world, t),
+        normal: raster_vlerp3(a.normal, b.normal, t),
+    }
+}
+
+priv fn raster_transform_point(m: ba_commands.math.Mat4, p: [f64; 3]) -> [f64; 3] {
+    let a = m.m
+    [
+        a[0] * p[0] + a[1] * p[1] + a[2] * p[2] + a[3],
+        a[4] * p[0] + a[5] * p[1] + a[6] * p[2] + a[7],
+        a[8] * p[0] + a[9] * p[1] + a[10] * p[2] + a[11],
+    ]
+}
+
+priv fn raster_clip_point(m: ba_commands.math.Mat4, p: [f64; 3]) -> [f64; 4] {
+    let a = m.m
+    [
+        a[0] * p[0] + a[1] * p[1] + a[2] * p[2] + a[3],
+        a[4] * p[0] + a[5] * p[1] + a[6] * p[2] + a[7],
+        a[8] * p[0] + a[9] * p[1] + a[10] * p[2] + a[11],
+        a[12] * p[0] + a[13] * p[1] + a[14] * p[2] + a[15],
+    ]
+}
+
+priv fn raster_normal_matrix(world: ba_commands.math.Mat4) -> ba_commands.math.Mat3 {
+    let up = world.upper3()
+    match up.inv() {
+        .Some(inv) => inv.transpose(),
+        .None => up.transpose(),
+    }
+}
+
+priv fn raster_transform_normal(nm: ba_commands.math.Mat3, n: [f64; 3]) -> [f64; 3] {
+    let a = nm.m
+    [
+        a[0] * n[0] + a[1] * n[1] + a[2] * n[2],
+        a[3] * n[0] + a[4] * n[1] + a[5] * n[2],
+        a[6] * n[0] + a[7] * n[1] + a[8] * n[2],
+    ]
+}
+
+priv fn raster_rot_view_normal(view: ba_commands.math.Mat4, n: [f64; 3]) -> [f64; 3] {
+    let a = view.m
+    [
+        a[0] * n[0] + a[1] * n[1] + a[2] * n[2],
+        a[4] * n[0] + a[5] * n[1] + a[6] * n[2],
+        a[8] * n[0] + a[9] * n[1] + a[10] * n[2],
+    ]
+}
+
+priv fn raster_max_scale(m: ba_commands.math.Mat4) -> f64 {
+    let a = m.m
+    let sx = std.f64.sqrt(a[0] * a[0] + a[4] * a[4] + a[8] * a[8])
+    let sy = std.f64.sqrt(a[1] * a[1] + a[5] * a[5] + a[9] * a[9])
+    let sz = std.f64.sqrt(a[2] * a[2] + a[6] * a[6] + a[10] * a[10])
+    std.f64.max(sx, std.f64.max(sy, sz))
+}
+
+// ---------------------------------------------------------------------------
+// Tonemapping
+// ---------------------------------------------------------------------------
+
+priv fn raster_mat3_apply(m: [[f64; 3]; 3], r: f64, g: f64, b: f64) -> [f64; 3] {
+    [
+        m[0][0] * r + m[0][1] * g + m[0][2] * b,
+        m[1][0] * r + m[1][1] * g + m[1][2] * b,
+        m[2][0] * r + m[2][1] * g + m[2][2] * b,
+    ]
+}
+
+priv fn raster_khronos_neutral(rgb: [f64; 3]) -> [f64; 3] {
+    let start = 0.8 - 0.04
+    let desat = 0.15
+    let r = if rgb[0] > 0.0 { rgb[0] } else { 0.0 }
+    let g = if rgb[1] > 0.0 { rgb[1] } else { 0.0 }
+    let b = if rgb[2] > 0.0 { rgb[2] } else { 0.0 }
+    let x = std.f64.min(r, std.f64.min(g, b))
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 }
+    let o0 = r - offset
+    let o1 = g - offset
+    let o2 = b - offset
+    let peak = std.f64.max(o0, std.f64.max(o1, o2))
+    if peak < start {
+        return [o0, o1, o2]
+    }
+    let d = 1.0 - start
+    let new_peak = 1.0 - d * d / (peak + d - start)
+    let scale = new_peak / peak
+    let p0 = o0 * scale
+    let p1 = o1 * scale
+    let p2 = o2 * scale
+    let mix = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0)
+    let k = 1.0 - mix
+    [
+        p0 * k + new_peak * mix,
+        p1 * k + new_peak * mix,
+        p2 * k + new_peak * mix,
+    ]
+}
+
+priv fn raster_agx_transform(rgb: [f64; 3]) -> [f64; 3] {
+    let r2020 = raster_mat3_apply([
+        [0.6274039, 0.3292830, 0.0433131],
+        [0.0690973, 0.9195404, 0.0113623],
+        [0.0163914, 0.0880133, 0.8955953],
+    ], rgb[0], rgb[1], rgb[2])
+    let inset = raster_mat3_apply([
+        [0.856627153315983, 0.0951212405381588, 0.0482516061458583],
+        [0.137318972929847, 0.761241990602591, 0.101439036467562],
+        [0.11189821299995, 0.0767994186031903, 0.811302368396859],
+    ], r2020[0], r2020[1], r2020[2])
+    let low = -12.47393
+    let high = 12.526069
+    let span = high - low
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let v = if inset[i] > 1e-12 { inset[i] } else { 1e-12 }
+        let lg = (std.f64.log2(v) - low) / span
+        let t = raster_clamp01(lg)
+        let s = t * t * (3.0 - 2.0 * t)
+        let lin = std.f64.pow(s, 2.4)
+        out[i] = raster_srgb_encode(raster_clamp01(lin))
+        i += 1u64
+    }
+    out
+}
+
+priv fn raster_filmic_transform(rgb: [f64; 3]) -> [f64; 3] {
+    let low = -12.473931
+    let high = 12.526069
+    let span = high - low
+    let shaped: [f64; 3] = [0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let v = if rgb[i] > 1e-12 { rgb[i] } else { 1e-12 }
+        let t = raster_clamp01((std.f64.log2(v) - low) / span)
+        let c = std.f64.pow(t, 1.35)
+        let s = c / (c + 0.42 * (1.0 - c) + 1e-9)
+        shaped[i] = raster_clamp01(s * 1.08)
+        i += 1u64
+    }
+    shaped
+}
+
+priv fn raster_false_color_transform(rgb: [f64; 3]) -> [f64; 3] {
+    let r = if rgb[0] > 0.0 { rgb[0] } else { 0.0 }
+    let g = if rgb[1] > 0.0 { rgb[1] } else { 0.0 }
+    let b = if rgb[2] > 0.0 { rgb[2] } else { 0.0 }
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let t = luma / (1.0 + luma)
+    if t < 0.15 {
+        return [0.05, 0.05 + t * 1.5, 0.25 + t * 3.0]
+    }
+    if t < 0.35 {
+        let u = (t - 0.15) / 0.2
+        return [0.0, 0.28 + u * 0.4, 1.0]
+    }
+    if t < 0.55 {
+        let u = (t - 0.35) / 0.2
+        return [u * 0.9, 0.78, 1.0 - u * 0.4]
+    }
+    if t < 0.75 {
+        let u = (t - 0.55) / 0.2
+        return [0.7 + u * 0.3, 0.78 + u * 0.22, 0.0]
+    }
+    let u = (t - 0.75) / 0.25
+    [1.0, 1.0 - u * 0.6, 0.0]
+}
+
+pub fn tonemap_pixel(lin: [f32; 4], color: ba_commands.dom.SceneColorSettings) -> [u8; 4] {
+    let exp_f = color.exposure.to_f64()
+    let gain = if std.f64.is_finite(exp_f) { std.f64.pow(2.0, exp_f) } else { 1.0 }
+    let g_f = color.gamma.to_f64()
+    let use_gamma = std.f64.is_finite(g_f) && g_f > 0.0 && g_f != 1.0
+    let inv_gamma = if use_gamma { 1.0 / g_f } else { 1.0 }
+    let vt = color.view_transform
+    let scene: [f64; 3] = [
+        lin[0].to_f64() * gain,
+        lin[1].to_f64() * gain,
+        lin[2].to_f64() * gain,
+    ]
+    let shown: [f64; 3] = if vt == "AgX" {
+        raster_agx_transform(scene)
+    } else if vt == "Filmic" {
+        raster_filmic_transform(scene)
+    } else if vt == "Khronos PBR Neutral" {
+        let kp = raster_khronos_neutral(scene)
+        [
+            raster_srgb_encode(raster_clamp01(kp[0])),
+            raster_srgb_encode(raster_clamp01(kp[1])),
+            raster_srgb_encode(raster_clamp01(kp[2])),
+        ]
+    } else if vt == "Raw" {
+        scene
+    } else if vt == "False Color" {
+        let fc = raster_false_color_transform(scene)
+        [
+            raster_clamp01(fc[0]),
+            raster_clamp01(fc[1]),
+            raster_clamp01(fc[2]),
+        ]
+    } else {
+        [
+            raster_srgb_encode(raster_clamp01(scene[0])),
+            raster_srgb_encode(raster_clamp01(scene[1])),
+            raster_srgb_encode(raster_clamp01(scene[2])),
+        ]
+    }
+    let out: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let s0 = shown[i]
+        let s = if !std.f64.is_finite(s0) {
+            if s0 > 0.0 { 1.0 } else { 0.0 }
+        } else if use_gamma && s0 > 0.0 {
+            std.f64.pow(s0, inv_gamma)
+        } else {
+            s0
+        }
+        out[i] = raster_round_u8(s)
+        i += 1u64
+    }
+    out[3] = raster_round_u8(raster_clamp01(lin[3].to_f64()))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Document lookup helpers
+// ---------------------------------------------------------------------------
+
+priv fn raster_scene_index(doc: ba_commands.dom.MemDoc) -> i64 {
+    if doc.scenes.len() == 0u64 { return -1i64 }
+    if doc.active_scene_name.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < doc.scenes.len() {
+            if doc.scenes[i].name == doc.active_scene_name {
+                return i.to_i64()
+            }
+            i += 1u64
+        }
+    }
+    0i64
+}
+
+priv fn raster_scene_info(doc: ba_commands.dom.MemDoc) -> RasterSceneInfo {
+    let info: RasterSceneInfo = RasterSceneInfo {
+        frame: 0i32,
+        camera: .None,
+        world: .None,
+        color: ba_commands.dom.SceneColorSettings.default_settings(),
+        use_border: false,
+        crop_to_border: false,
+        border: [0.0, 0.0, 1.0, 1.0],
+        pixel_aspect_x: 1.0,
+        pixel_aspect_y: 1.0,
+        passes: Vec.new<str>(),
+    }
+    let idx = raster_scene_index(doc)
+    if idx >= 0i64 {
+        let sc = doc.scenes[idx.to_u64()]
+        info.frame = sc.frame_current
+        info.camera = sc.camera.clone()
+        info.world = sc.world.clone()
+        info.color = sc.color.clone()
+        info.use_border = sc.render.use_border
+        info.crop_to_border = sc.render.use_crop_to_border
+        info.border = [
+            sc.render.border_min_x.to_f64(),
+            sc.render.border_min_y.to_f64(),
+            sc.render.border_max_x.to_f64(),
+            sc.render.border_max_y.to_f64(),
+        ]
+        info.pixel_aspect_x = if std.f32.is_finite(sc.render.pixel_aspect_x) && sc.render.pixel_aspect_x > 0.0f32 {
+            sc.render.pixel_aspect_x.to_f64()
+        } else { 1.0 }
+        info.pixel_aspect_y = if std.f32.is_finite(sc.render.pixel_aspect_y) && sc.render.pixel_aspect_y > 0.0f32 {
+            sc.render.pixel_aspect_y.to_f64()
+        } else { 1.0 }
+        info.passes = sc.render.passes.clone()
+    }
+    info
+}
+
+priv fn raster_find_obj_by_name(doc: ba_commands.dom.MemDoc, name: str) -> i64 {
+    if name.len() == 0u64 { return -1i64 }
+    let i: u64 = 0u64
+    while i < doc.objects.len() {
+        if doc.objects[i].name == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn raster_find_mesh_by_name(doc: ba_commands.dom.MemDoc, name: str) -> i64 {
+    if name.len() == 0u64 { return -1i64 }
+    let i: u64 = 0u64
+    while i < doc.meshes.len() {
+        if doc.meshes[i].name == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn raster_find_obj_mesh_index(doc: ba_commands.dom.MemDoc, obj_index: u64) -> i64 {
+    let obj = doc.objects[obj_index]
+    if obj.data_id != 0u64 {
+        let i: u64 = 0u64
+        while i < doc.meshes.len() {
+            if doc.meshes[i].id == obj.data_id {
+                return i.to_i64()
+            }
+            i += 1u64
+        }
+    }
+    let by_name = raster_find_mesh_by_name(doc, obj.name)
+    if by_name >= 0i64 { return by_name }
+    if obj.data_id == 0u64 && doc.meshes.len() == 1u64 { return 0i64 }
+    -1i64
+}
+
+priv fn raster_find_camera_data(doc: ba_commands.dom.MemDoc, obj_index: u64) -> i64 {
+    let obj = doc.objects[obj_index]
+    if obj.data_id != 0u64 {
+        let i: u64 = 0u64
+        while i < doc.cameras.len() {
+            if doc.cameras[i].id == obj.data_id {
+                return i.to_i64()
+            }
+            i += 1u64
+        }
+    }
+    let i2: u64 = 0u64
+    while i2 < doc.cameras.len() {
+        if doc.cameras[i2].name == obj.name {
+            return i2.to_i64()
+        }
+        i2 += 1u64
+    }
+    if doc.cameras.len() == 1u64 { return 0i64 }
+    -1i64
+}
+
+priv fn raster_find_light_data(doc: ba_commands.dom.MemDoc, obj_index: u64) -> i64 {
+    let obj = doc.objects[obj_index]
+    if obj.data_id != 0u64 {
+        let i: u64 = 0u64
+        while i < doc.lights.len() {
+            if doc.lights[i].id == obj.data_id {
+                return i.to_i64()
+            }
+            i += 1u64
+        }
+    }
+    let i2: u64 = 0u64
+    while i2 < doc.lights.len() {
+        if doc.lights[i2].name == obj.name {
+            return i2.to_i64()
+        }
+        i2 += 1u64
+    }
+    if doc.lights.len() == 1u64 { return 0i64 }
+    -1i64
+}
+
+priv fn raster_find_pc_data(doc: ba_commands.dom.MemDoc, obj_index: u64) -> i64 {
+    let obj = doc.objects[obj_index]
+    if obj.data_id != 0u64 {
+        let i: u64 = 0u64
+        while i < doc.pointclouds.len() {
+            if doc.pointclouds[i].id == obj.data_id {
+                return i.to_i64()
+            }
+            i += 1u64
+        }
+    }
+    let i2: u64 = 0u64
+    while i2 < doc.pointclouds.len() {
+        if doc.pointclouds[i2].name == obj.name {
+            return i2.to_i64()
+        }
+        i2 += 1u64
+    }
+    if obj.data_id == 0u64 && doc.pointclouds.len() == 1u64 { return 0i64 }
+    -1i64
+}
+
+priv fn raster_find_world(doc: ba_commands.dom.MemDoc, name: Option<str>) -> i64 {
+    match name {
+        .Some(n) => {
+            let i: u64 = 0u64
+            while i < doc.worlds.len() {
+                if doc.worlds[i].name == n {
+                    return i.to_i64()
+                }
+                i += 1u64
+            }
+            -1i64
+        }
+        .None => -1i64,
+    }
+}
+
+priv fn raster_find_material(doc: ba_commands.dom.MemDoc, name: str) -> i64 {
+    if name.len() == 0u64 { return -1i64 }
+    let i: u64 = 0u64
+    while i < doc.materials.len() {
+        if doc.materials[i].name == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn raster_obj_visible(obj: ba_commands.dom.ObjectData) -> bool {
+    !obj.hide_render && !obj.hide_viewport
+}
+
+priv fn raster_map_get_json_str(m: std.BTreeMap<str, std.json.Value>, key: str) -> Option<str> {
+    match m.get_cloned(key) {
+        .Some(v) => match v {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn raster_map_get_bytes_str(m: std.BTreeMap<str, Vec<u8>>, key: str) -> Option<str> {
+    match m.get_cloned(key) {
+        .Some(v) => {
+            if v.len() == 0u64 { return .None }
+            let bs = std.bytes.Bytes.new()
+            let i: u64 = 0u64
+            while i < v.len() {
+                bs.push_byte(v[i])
+                i += 1u64
+            }
+            .Some(bs.into_str_lossy())
+        }
+        .None => .None,
+    }
+}
+
+priv fn raster_obj_prop_str(obj: ba_commands.dom.ObjectData, key: str) -> Option<str> {
+    match raster_map_get_json_str(obj.idprops, key) {
+        .Some(s) => .Some(s),
+        .None => raster_map_get_bytes_str(obj.idprop_bytes, key),
+    }
+}
+
+priv fn raster_pc_prop_str(pc: ba_commands.dom.PointCloudData, key: str) -> Option<str> {
+    match raster_map_get_json_str(pc.idprops, key) {
+        .Some(s) => .Some(s),
+        .None => raster_map_get_bytes_str(pc.idprop_bytes, key),
+    }
+}
+
+priv fn raster_slot_name(slots: Vec<str>, idx: u64) -> str {
+    if slots.len() == 0u64 { return "" }
+    let i = idx % slots.len()
+    slots[i].clone()
+}
+
+priv fn raster_nonempty(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => if s.len() > 0u64 { .Some(s.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object transforms and bounds
+// ---------------------------------------------------------------------------
+
+priv fn raster_local_matrix_of(obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let loc = ba_commands.math.Vec3.new(
+        obj.location[0].to_f64(),
+        obj.location[1].to_f64(),
+        obj.location[2].to_f64(),
+    )
+    let q = if obj.rotation_mode == "QUATERNION" {
+        let w = obj.rotation_quaternion[0].to_f64()
+        let x = obj.rotation_quaternion[1].to_f64()
+        let y = obj.rotation_quaternion[2].to_f64()
+        let z = obj.rotation_quaternion[3].to_f64()
+        ba_commands.math.Quat.new(w, x, y, z).norm()
+    } else if obj.rotation_mode == "AXIS_ANGLE" {
+        let axis = ba_commands.math.Vec3.new(
+            obj.rotation_axis_angle[0].to_f64(),
+            obj.rotation_axis_angle[1].to_f64(),
+            obj.rotation_axis_angle[2].to_f64(),
+        ).norm_or(ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+        let angle = obj.rotation_axis_angle[3].to_f64()
+        ba_commands.math.Quat.from_axis_angle(axis, angle)
+    } else {
+        let e = ba_commands.math.Vec3.new(
+            obj.rotation_euler[0].to_f64(),
+            obj.rotation_euler[1].to_f64(),
+            obj.rotation_euler[2].to_f64(),
+        )
+        let mode: str = if obj.rotation_mode.len() == 0u64 { "XYZ" } else { obj.rotation_mode.clone() }
+        ba_commands.math.Quat.from_euler(e, mode).norm()
+    }
+    let s = ba_commands.math.Vec3.new(
+        obj.scale[0].to_f64(),
+        obj.scale[1].to_f64(),
+        obj.scale[2].to_f64(),
+    )
+    ba_commands.math.Mat4.from_trs(loc, q, s)
+}
+
+priv fn raster_identity_if_zero16(a: [f32; 16]) -> ba_commands.math.Mat4 {
+    let any = false
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != 0.0f32 { any = true }
+        i += 1u64
+    }
+    if any {
+        ba_commands.math.Mat4.from_rows_f32(a)
+    } else {
+        ba_commands.math.Mat4.identity()
+    }
+}
+
+priv fn raster_object_world_rec(doc: ba_commands.dom.MemDoc, obj_index: u64, mut active: Vec<str>, depth: u64) -> ba_commands.math.Mat4 {
+    let obj = doc.objects[obj_index]
+    let mwo: Option<[f32; 16]> = obj.matrix_world_override
+    match move mwo {
+        .Some(a) => return ba_commands.math.Mat4.from_rows_f32(a),
+        .None => {},
+    }
+    let local = raster_local_matrix_of(obj)
+    if depth > doc.objects.len() + 1u64 { return local }
+    if obj.parent is .Some(p) {
+        let pname: str = p.clone()
+        if pname.len() > 0u64 {
+            let seen = false
+            let ai: u64 = 0u64
+            while ai < active.len() {
+                if active[ai] == pname { seen = true }
+                ai += 1u64
+            }
+            if !seen {
+                let pidx = raster_find_obj_by_name(doc, pname)
+                if pidx >= 0i64 {
+                    active.push(pname.clone())
+                    let parent_world = raster_object_world_rec(doc, pidx.to_u64(), mut active, depth + 1u64)
+                    let pinv = raster_identity_if_zero16(obj.matrix_parent_inverse)
+                    return ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(parent_world, pinv), local)
+                }
+            }
+        }
+    }
+    local
+}
+
+priv fn raster_object_world(doc: ba_commands.dom.MemDoc, obj_index: u64) -> ba_commands.math.Mat4 {
+    let active = Vec.new<str>()
+    active.push(doc.objects[obj_index].name.clone())
+    raster_object_world_rec(doc, obj_index, mut active, 0u64)
+}
+
+priv fn raster_scene_bounds(e: ba_commands.dom.NativeEngine) -> ba_commands.math.Aabb {
+    let doc = e.doc
+    let b = ba_commands.math.Aabb.empty()
+    let oi: u64 = 0u64
+    while oi < doc.objects.len() {
+        let obj = doc.objects[oi]
+        if raster_obj_visible(obj) {
+            let is_pc = ba_commands.jv.eq_ci(obj.obj_type, "POINTCLOUD") || obj.data_kind == ba_commands.dom.Kind.PointCloud
+            if is_pc {
+                let pci = raster_find_pc_data(doc, oi)
+                if pci >= 0i64 {
+                    let pc = doc.pointclouds[pci.to_u64()]
+                    let world = raster_object_world(doc, oi)
+                    let pi: u64 = 0u64
+                    while pi < pc.positions.len() {
+                        let pl = pc.positions[pi]
+                        let pw = raster_transform_point(world, [pl[0].to_f64(), pl[1].to_f64(), pl[2].to_f64()])
+                        b = b.expand(ba_commands.math.Vec3.new(pw[0], pw[1], pw[2]))
+                        if pi < pc.radii.len() {
+                            let rr = pc.radii[pi].to_f64()
+                            if rr > 0.0 {
+                                b = b.expand(ba_commands.math.Vec3.new(pw[0] - rr, pw[1] - rr, pw[2] - rr))
+                                b = b.expand(ba_commands.math.Vec3.new(pw[0] + rr, pw[1] + rr, pw[2] + rr))
+                            }
+                        }
+                        pi += 1u64
+                    }
+                }
+            } else {
+                let is_mesh = ba_commands.jv.eq_ci(obj.obj_type, "MESH") || obj.data_kind == ba_commands.dom.Kind.Mesh
+                if is_mesh {
+                    let mi = raster_find_obj_mesh_index(doc, oi)
+                    if mi >= 0i64 {
+                        let mesh = doc.meshes[mi.to_u64()]
+                        if mesh.geom.positions.len() > 0u64 {
+                            let world = raster_object_world(doc, oi)
+                            let pi: u64 = 0u64
+                            while pi < mesh.geom.positions.len() {
+                                let pl = mesh.geom.positions[pi]
+                                let pw = raster_transform_point(world, [pl[0].to_f64(), pl[1].to_f64(), pl[2].to_f64()])
+                                b = b.expand(ba_commands.math.Vec3.new(pw[0], pw[1], pw[2]))
+                                pi += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+    if b.is_empty() {
+        if e.cached_snap is .Some(snap) {
+            let mi: u64 = 0u64
+            while mi < snap.meshes.len() {
+                let em = snap.meshes[mi]
+                let world = ba_commands.math.Mat4.from_affine(em.transform)
+                let pi: u64 = 0u64
+                while pi < em.positions.len() {
+                    let pl = em.positions[pi]
+                    let pw = raster_transform_point(world, [pl[0].to_f64(), pl[1].to_f64(), pl[2].to_f64()])
+                    b = b.expand(ba_commands.math.Vec3.new(pw[0], pw[1], pw[2]))
+                    pi += 1u64
+                }
+                mi += 1u64
+            }
+        }
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Camera matrices
+// ---------------------------------------------------------------------------
+
+priv fn raster_build_projection(width: f64, height: f64, lens: f64, sensor_w: f64, sensor_h: f64, ortho: bool, ortho_scale: f64, sensor_fit: str, shift_x: f64, shift_y: f64, near: f64, far: f64, ax: f64, ay: f64) -> ba_commands.math.Mat4 {
+    let w = if width > 0.0 { width } else { 1.0 }
+    let h = if height > 0.0 { height } else { 1.0 }
+    let aw = w * (if ax > 0.0 { ax } else { 1.0 })
+    let ah = h * (if ay > 0.0 { ay } else { 1.0 })
+    let ratio = if ah > 1e-12 { aw / ah } else { 1.0 }
+    let horizontal = if sensor_fit == "HORIZONTAL" {
+        true
+    } else if sensor_fit == "VERTICAL" {
+        false
+    } else {
+        aw >= ah
+    }
+    let sensor = if sensor_fit == "VERTICAL" { sensor_h } else { sensor_w }
+    let n = if near > 1e-9 && std.f64.is_finite(near) { near } else { 0.01 }
+    let f = if far > n && std.f64.is_finite(far) { far } else { n + 1000.0 }
+    let span = if ortho {
+        if ortho_scale > 1e-9 && std.f64.is_finite(ortho_scale) { ortho_scale } else { 6.0 }
+    } else {
+        n * (if sensor > 1e-9 { sensor } else { 36.0 }) / (if lens > 1e-9 { lens } else { 50.0 })
+    }
+    let wspan = if horizontal { span } else { span * ratio }
+    let hspan = if horizontal { span / ratio } else { span }
+    let wspan2 = if wspan > 1e-12 { wspan } else { 1.0 }
+    let hspan2 = if hspan > 1e-12 { hspan } else { 1.0 }
+    let sx = if std.f64.is_finite(shift_x) { shift_x } else { 0.0 }
+    let sy = if std.f64.is_finite(shift_y) { shift_y } else { 0.0 }
+    let xo = 2.0 * sx * span / wspan2
+    let yo = 2.0 * sy * span / hspan2
+    let depth = f - n
+    if ortho {
+        return ba_commands.math.Mat4 {
+            m: [
+                2.0 / wspan2, 0.0, 0.0, -xo,
+                0.0, 2.0 / hspan2, 0.0, -yo,
+                0.0, 0.0, -2.0 / depth, -(f + n) / depth,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+    ba_commands.math.Mat4 {
+        m: [
+            2.0 * n / wspan2, 0.0, xo, 0.0,
+            0.0, 2.0 * n / hspan2, yo, 0.0,
+            0.0, 0.0, -(f + n) / depth, -2.0 * f * n / depth,
+            0.0, 0.0, -1.0, 0.0,
+        ],
+    }
+}
+
+priv fn raster_camera_optics(cam: ba_commands.dom.CameraData, width: u32, height: u32, ax: f64, ay: f64) -> (ba_commands.math.Mat4, f64, f64) {
+    let wf = if width == 0u32 { 1.0 } else { width.to_f64() }
+    let hf = if height == 0u32 { 1.0 } else { height.to_f64() }
+    let cs = cam.clip_start.to_f64()
+    let ce = cam.clip_end.to_f64()
+    let near = if std.f64.is_finite(cs) && cs > 0.0 { cs } else { 0.01 }
+    let far = if std.f64.is_finite(ce) && ce > near { ce } else { near + 1000.0 }
+    let lens = if std.f32.is_finite(cam.lens) && cam.lens > 0.0f32 { cam.lens.to_f64() } else { 50.0 }
+    let sw = if std.f32.is_finite(cam.sensor_width) && cam.sensor_width > 0.0f32 { cam.sensor_width.to_f64() } else { 36.0 }
+    let sh = if std.f32.is_finite(cam.sensor_height) && cam.sensor_height > 0.0f32 { cam.sensor_height.to_f64() } else { 24.0 }
+    let os = if std.f32.is_finite(cam.ortho_scale) && cam.ortho_scale > 0.0f32 { cam.ortho_scale.to_f64() } else { 6.0 }
+    let shift_x = if std.f32.is_finite(cam.shift_x) { cam.shift_x.to_f64() } else { 0.0 }
+    let shift_y = if std.f32.is_finite(cam.shift_y) { cam.shift_y.to_f64() } else { 0.0 }
+    let ct = ba_commands.jv.lower(cam.cam_type.clone())
+    let ortho = ct == "ortho" || ct == "orthographic"
+    let fit = ba_commands.jv.upper(cam.sensor_fit.clone())
+    let proj = raster_build_projection(wf, hf, lens, sw, sh, ortho, os, fit, shift_x, shift_y, near, far, ax, ay)
+    (proj, near, far)
+}
+
+priv fn raster_proj_near_far(proj: ba_commands.math.Mat4) -> (f64, f64) {
+    let a = proj.m
+    if std.f64.abs(a[15]) < 1e-9 {
+        let A = a[10]
+        let B = a[11]
+        let d1 = A - 1.0
+        let d2 = A + 1.0
+        if std.f64.abs(d1) > 1e-12 && std.f64.abs(d2) > 1e-12 {
+            let n = B / d1
+            let f = B / d2
+            if std.f64.is_finite(n) && std.f64.is_finite(f) && n > 0.0 && f > n {
+                return (n, f)
+            }
+        }
+    } else {
+        let A = a[10]
+        let B = a[11]
+        if std.f64.abs(A) > 1e-12 {
+            let n = (B + 1.0) / A
+            let f = (B - 1.0) / A
+            if std.f64.is_finite(n) && std.f64.is_finite(f) && n > 0.0 && f > n {
+                return (n, f)
+            }
+        }
+    }
+    (0.01, 1.0e6)
+}
+
+pub fn auto_camera_matrices(bounds: ba_commands.math.Aabb, width: u32, height: u32) -> (ba_commands.math.Mat4, ba_commands.math.Mat4) {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let empty = bounds.is_empty()
+    let center = if empty { ba_commands.math.Vec3.zero() } else { bounds.center() }
+    let diag = if empty { 0.0 } else { bounds.diagonal() }
+    let radius = if diag > 1e-9 { std.f64.max(diag * 0.5, 1e-4) } else { 1.0 }
+    let dir = raster_vnorm([0.55, -0.75, 0.42])
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let ratio = if hf > 1e-9 { wf / hf } else { 1.0 }
+    let base_tan = 0.36
+    let tx = if ratio >= 1.0 { base_tan } else { base_tan * ratio }
+    let ty = if ratio >= 1.0 { base_tan / ratio } else { base_tan }
+    let min_tan = std.f64.max(std.f64.min(tx, ty), 1e-4)
+    let half_angle = std.f64.atan(min_tan)
+    let sin_half = std.f64.max(std.f64.sin(half_angle), 1e-4)
+    let dist = std.f64.max(radius / sin_half * 1.15, radius * 1.25 + 0.1)
+    let eye = ba_commands.math.Vec3.new(
+        center.x + dir[0] * dist,
+        center.y + dir[1] * dist,
+        center.z + dir[2] * dist,
+    )
+    let up = ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+    let cam_world = ba_commands.math.Mat4.look_at_blender(eye, center, up)
+    let view = match cam_world.inv() {
+        .Some(v) => v,
+        .None => ba_commands.math.Mat4.identity(),
+    }
+    let near = std.f64.max(0.01, dist - radius * 2.0)
+    let far = std.f64.max(near + 1.0, dist + radius * 4.0 + 10.0)
+    let proj = raster_build_projection(wf, hf, 50.0, 36.0, 24.0, false, 6.0, "AUTO", 0.0, 0.0, near, far, 1.0, 1.0)
+    (view, proj)
+}
+
+pub fn resolve_camera_matrices(e: ba_commands.dom.NativeEngine, cam_name: Option<str>, width: u32, height: u32) -> (ba_commands.math.Mat4, ba_commands.math.Mat4, f64, f64) {
+    let doc = e.doc
+    let info = raster_scene_info(doc)
+    let chosen: i64 = -1i64
+    match cam_name {
+        .Some(n) => {
+            if n.len() > 0u64 {
+                let i = raster_find_obj_by_name(doc, n)
+                if i >= 0i64 { chosen = i }
+            }
+        }
+        .None => {},
+    }
+    if chosen < 0i64 {
+        match info.camera {
+            .Some(n2) => {
+                if n2.len() > 0u64 {
+                    let i2 = raster_find_obj_by_name(doc, n2)
+                    if i2 >= 0i64 { chosen = i2 }
+                }
+            }
+            .None => {},
+        }
+    }
+    if chosen < 0i64 {
+        let oi: u64 = 0u64
+        while oi < doc.objects.len() {
+            let obj = doc.objects[oi]
+            if ba_commands.jv.eq_ci(obj.obj_type, "CAMERA") || obj.data_kind == ba_commands.dom.Kind.Camera {
+                chosen = oi.to_i64()
+                oi = doc.objects.len()
+            } else {
+                oi += 1u64
+            }
+        }
+    }
+    if chosen >= 0i64 {
+        let world = raster_object_world(doc, chosen.to_u64())
+        let view = match world.inv() {
+            .Some(v) => v,
+            .None => ba_commands.math.Mat4.identity(),
+        }
+        let cdi = raster_find_camera_data(doc, chosen.to_u64())
+        let cam = if cdi >= 0i64 {
+            doc.cameras[cdi.to_u64()].clone()
+        } else {
+            ba_commands.dom.CameraData.new(0u64, "Camera")
+        }
+        let opt = raster_camera_optics(cam, width, height, info.pixel_aspect_x, info.pixel_aspect_y)
+        return (view, opt.0, opt.1, opt.2)
+    }
+    let bounds = raster_scene_bounds(e)
+    let matrices = auto_camera_matrices(bounds, width, height)
+    let nf = raster_proj_near_far(matrices.1)
+    (matrices.0, matrices.1, nf.0, nf.1)
+}
+
+// ---------------------------------------------------------------------------
+// Materials, world and lights
+// ---------------------------------------------------------------------------
+
+priv fn raster_json_color(v: std.json.Value, fallback: [f32; 4]) -> [f32; 4] {
+    match v {
+        .List { items } => {
+            if items.len() < 3u64 { return fallback }
+            let fr = fallback[0].to_f64()
+            let fg = fallback[1].to_f64()
+            let fb = fallback[2].to_f64()
+            let fa = fallback[3].to_f64()
+            let r = match items[0].as_f64() { .Some(x) => if std.f64.is_finite(x) { x } else { fr }, .None => fr }
+            let g = match items[1].as_f64() { .Some(x) => if std.f64.is_finite(x) { x } else { fg }, .None => fg }
+            let b = match items[2].as_f64() { .Some(x) => if std.f64.is_finite(x) { x } else { fb }, .None => fb }
+            let a = if items.len() >= 4u64 {
+                match items[3].as_f64() { .Some(x) => if std.f64.is_finite(x) { x } else { fa }, .None => fa }
+            } else { 1.0 }
+            [r.to_f32(), g.to_f32(), b.to_f32(), a.to_f32()]
+        }
+        _ => match v.as_f64() {
+            .Some(x) => if std.f64.is_finite(x) {
+                let y = x.to_f32()
+                [y, y, y, 1.0f32]
+            } else { fallback },
+            .None => fallback,
+        },
+    }
+}
+
+priv fn raster_json_scalar_f32(v: std.json.Value, fallback: f32) -> f32 {
+    match v.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) { x.to_f32() } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn raster_socket_index(node: ba_commands.dom.ShaderNode, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < node.inputs.len() {
+        let s = node.inputs[i]
+        if s.name == name || s.identifier == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn raster_find_node_index(tree: ba_commands.dom.NodeTreeData, node_id: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].id == node_id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn raster_input_value(tree: ba_commands.dom.NodeTreeData, node_index: u64, name: str, depth: u64) -> Option<std.json.Value> {
+    if depth > 8u64 { return .None }
+    let node = tree.nodes[node_index]
+    let si = raster_socket_index(node, name)
+    if si < 0i64 { return .None }
+    let sock_idx = si.to_u64()
+    let sock = node.inputs[sock_idx]
+    let link_idx: i64 = -1i64
+    let li: u64 = 0u64
+    while li < tree.links.len() {
+        let lk = tree.links[li]
+        if !lk.muted && lk.dst_node == node.id {
+            if lk.dst_index.to_u64() == sock_idx || lk.dst_socket == sock.name || lk.dst_socket == sock.identifier {
+                link_idx = li.to_i64()
+            }
+        }
+        li += 1u64
+    }
+    if link_idx >= 0i64 {
+        let lk = tree.links[link_idx.to_u64()]
+        let sni = raster_find_node_index(tree, lk.src_node)
+        if sni >= 0i64 {
+            let snode = tree.nodes[sni.to_u64()]
+            let src_i: u64 = if lk.src_index.to_u64() < snode.outputs.len() {
+                lk.src_index.to_u64()
+            } else if lk.src_socket.len() > 0u64 {
+                let oi: u64 = 0u64
+                let found: i64 = -1i64
+                while oi < snode.outputs.len() {
+                    let os = snode.outputs[oi]
+                    if os.name == lk.src_socket || os.identifier == lk.src_socket {
+                        found = oi.to_i64()
+                    }
+                    oi += 1u64
+                }
+                if found >= 0i64 { found.to_u64() } else { 0u64 }
+            } else { 0u64 }
+            if src_i < snode.outputs.len() {
+                let dv = snode.outputs[src_i].default_value.clone()
+                let is_null = match dv {
+                    .Null => true,
+                    _ => false,
+                }
+                if !is_null {
+                    return .Some(dv)
+                }
+            }
+        }
+    }
+    let dv2 = sock.default_value.clone()
+    let is_null2 = match dv2 {
+        .Null => true,
+        _ => false,
+    }
+    if is_null2 {
+        .None
+    } else {
+        .Some(dv2)
+    }
+}
+
+priv fn raster_find_principled(tree: ba_commands.dom.NodeTreeData) -> i64 {
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        let n = tree.nodes[i]
+        if n.bl_idname == "ShaderNodeBsdfPrincipled" || n.name == "Principled BSDF" {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+pub fn material_base_color(e: ba_commands.dom.NativeEngine, mat_name: str) -> ([f32; 4], f32, f32, [f32; 3]) {
+    let def_base: [f32; 4] = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+    let def_em: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let mi = raster_find_material(e.doc, mat_name)
+    if mi < 0i64 {
+        return (def_base, 0.0f32, 0.5f32, def_em)
+    }
+    let mat = e.doc.materials[mi.to_u64()]
+    let base = mat.diffuse_color
+    let metallic = mat.metallic
+    let roughness = mat.roughness
+    let emission = def_em
+    if mat.use_nodes {
+        let tree = mat.node_tree
+        let pi = raster_find_principled(tree)
+        if pi >= 0i64 {
+            let ni = pi.to_u64()
+            match raster_input_value(tree, ni, "Base Color", 0u64) {
+                .Some(v) => { base = raster_json_color(v, base) },
+                .None => {},
+            }
+            match raster_input_value(tree, ni, "Metallic", 0u64) {
+                .Some(v) => { metallic = raster_json_scalar_f32(v, metallic) },
+                .None => {},
+            }
+            match raster_input_value(tree, ni, "Roughness", 0u64) {
+                .Some(v) => { roughness = raster_json_scalar_f32(v, roughness) },
+                .None => {},
+            }
+            let ec_found = false
+            let ec: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            match raster_input_value(tree, ni, "Emission Color", 0u64) {
+                .Some(v) => {
+                    ec = raster_json_color(v, ec)
+                    ec_found = true
+                }
+                .None => {},
+            }
+            if !ec_found {
+                match raster_input_value(tree, ni, "Emission", 0u64) {
+                    .Some(v) => {
+                        ec = raster_json_color(v, ec)
+                        ec_found = true
+                    }
+                    .None => {},
+                }
+            }
+            let es = 1.0f64
+            match raster_input_value(tree, ni, "Emission Strength", 0u64) {
+                .Some(v) => {
+                    es = raster_json_scalar_f32(v, 1.0f32).to_f64()
+                }
+                .None => {},
+            }
+            if ec_found {
+                let ef = if std.f64.is_finite(es) { es } else { 1.0 }
+                emission[0] = (ec[0].to_f64() * ef).to_f32()
+                emission[1] = (ec[1].to_f64() * ef).to_f32()
+                emission[2] = (ec[2].to_f64() * ef).to_f32()
+            }
+        }
+    }
+    (base, metallic, roughness, emission)
+}
+
+priv fn raster_world_color(doc: ba_commands.dom.MemDoc, world_name: Option<str>) -> [f64; 3] {
+    let wi = raster_find_world(doc, world_name)
+    if wi < 0i64 { return [0.0, 0.0, 0.0] }
+    let w = doc.worlds[wi.to_u64()]
+    let col: [f64; 3] = [
+        w.color[0].to_f64(),
+        w.color[1].to_f64(),
+        w.color[2].to_f64(),
+    ]
+    if w.use_nodes {
+        let tree = w.node_tree
+        let ti: u64 = 0u64
+        while ti < tree.nodes.len() {
+            let n = tree.nodes[ti]
+            if n.bl_idname == "ShaderNodeBackground" || n.name == "Background" || n.name == "World Background" {
+                let fallback: [f32; 4] = [w.color[0], w.color[1], w.color[2], 1.0f32]
+                let c = match raster_input_value(tree, ti, "Color", 0u64) {
+                    .Some(v) => raster_json_color(v, fallback),
+                    .None => fallback,
+                }
+                let s = match raster_input_value(tree, ti, "Strength", 0u64) {
+                    .Some(v) => raster_json_scalar_f32(v, 1.0f32),
+                    .None => 1.0f32,
+                }
+                let sf = if std.f32.is_finite(s) { s.to_f64() } else { 1.0 }
+                let out: [f64; 3] = [
+                    c[0].to_f64() * sf,
+                    c[1].to_f64() * sf,
+                    c[2].to_f64() * sf,
+                ]
+                return [
+                    if std.f64.is_finite(out[0]) && out[0] > 0.0 { out[0] } else { 0.0 },
+                    if std.f64.is_finite(out[1]) && out[1] > 0.0 { out[1] } else { 0.0 },
+                    if std.f64.is_finite(out[2]) && out[2] > 0.0 { out[2] } else { 0.0 },
+                ]
+            }
+            ti += 1u64
+        }
+    }
+    [
+        if std.f64.is_finite(col[0]) && col[0] > 0.0 { col[0] } else { 0.0 },
+        if std.f64.is_finite(col[1]) && col[1] > 0.0 { col[1] } else { 0.0 },
+        if std.f64.is_finite(col[2]) && col[2] > 0.0 { col[2] } else { 0.0 },
+    ]
+}
+
+priv fn raster_collect_lights(e: ba_commands.dom.NativeEngine) -> Vec<RasterLight> {
+    let doc = e.doc
+    let out = Vec.new<RasterLight>()
+    let oi: u64 = 0u64
+    while oi < doc.objects.len() {
+        let obj = doc.objects[oi]
+        if raster_obj_visible(obj) {
+            let is_light = ba_commands.jv.eq_ci(obj.obj_type, "LIGHT") || obj.data_kind == ba_commands.dom.Kind.Light
+            if is_light {
+                let li = raster_find_light_data(doc, oi)
+                if li >= 0i64 {
+                    let ld = doc.lights[li.to_u64()]
+                    let world = raster_object_world(doc, oi)
+                    let a = world.m
+                    let pos: [f64; 3] = [a[3], a[7], a[11]]
+                    let col2: [f64; 3] = [a[2], a[6], a[10]]
+                    let dir = raster_vnorm(raster_vscale(col2, -1.0))
+                    let lt = ba_commands.jv.lower(ld.light_type.clone())
+                    let kind: u8 = if lt == "sun" {
+                        0u8
+                    } else if lt == "spot" {
+                        2u8
+                    } else if lt == "area" {
+                        3u8
+                    } else {
+                        1u8
+                    }
+                    let en = ld.energy.to_f64()
+                    let ex = ld.exposure.to_f64()
+                    let exf = if std.f64.is_finite(ex) { std.f64.pow(2.0, ex) } else { 1.0 }
+                    let energy = if std.f64.is_finite(en) && en > 0.0 { en * exf } else { 0.0 }
+                    let color: [f64; 3] = [
+                        if std.f32.is_finite(ld.color[0]) && ld.color[0] > 0.0f32 { ld.color[0].to_f64() } else { 0.0 },
+                        if std.f32.is_finite(ld.color[1]) && ld.color[1] > 0.0f32 { ld.color[1].to_f64() } else { 0.0 },
+                        if std.f32.is_finite(ld.color[2]) && ld.color[2] > 0.0f32 { ld.color[2].to_f64() } else { 0.0 },
+                    ]
+                    let sa = if std.f32.is_finite(ld.spot_size) && ld.spot_size > 0.0f32 { ld.spot_size.to_f64() } else { 0.7853982 }
+                    let sb = if std.f32.is_finite(ld.spot_blend) { ld.spot_blend.to_f64() } else { 0.15 }
+                    out.push(RasterLight {
+                        kind: kind,
+                        pos: pos,
+                        dir: dir,
+                        color: color,
+                        energy: energy,
+                        spot_angle: sa,
+                        spot_blend: sb,
+                    })
+                }
+            }
+        }
+        oi += 1u64
+    }
+    out
+}
+
+priv fn raster_collect_materials(e: ba_commands.dom.NativeEngine) -> Vec<(str, RasterMat)> {
+    let out = Vec.with_capacity<(str, RasterMat)>(e.doc.materials.len())
+    let i: u64 = 0u64
+    while i < e.doc.materials.len() {
+        let name = e.doc.materials[i].name.clone()
+        let vals = material_base_color(e, name)
+        let rm = RasterMat { base: vals.0, metallic: vals.1, roughness: vals.2, emission: vals.3 }
+        out.push((name, rm))
+        i += 1u64
+    }
+    out
+}
+
+priv fn raster_default_mat() -> RasterMat {
+    RasterMat {
+        base: [0.8f32, 0.8f32, 0.8f32, 1.0f32],
+        metallic: 0.0f32,
+        roughness: 0.5f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn raster_lookup_mat(mats: Vec<(str, RasterMat)>, name: str) -> RasterMat {
+    if name.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < mats.len() {
+            if mats[i].0 == name {
+                return mats[i].1
+            }
+            i += 1u64
+        }
+    }
+    raster_default_mat()
+}
+
+// ---------------------------------------------------------------------------
+// Shading and rasterization
+// ---------------------------------------------------------------------------
+
+priv fn raster_shade(ctx: RasterCtx, pos: [f64; 3], n_in: [f64; 3], mat: RasterMat) -> ([f32; 4], [f64; 3], [f32; 3]) {
+    let base0: [f64; 3] = [mat.base[0].to_f64(), mat.base[1].to_f64(), mat.base[2].to_f64()]
+    let base: [f64; 3] = if ctx.clay { [0.68, 0.65, 0.60] } else { base0 }
+    let rough0 = mat.roughness.to_f64()
+    let rough = if std.f64.is_finite(rough0) { raster_clamp01(rough0) } else { 0.5 }
+    let metal0 = mat.metallic.to_f64()
+    let metal = if std.f64.is_finite(metal0) { raster_clamp01(metal0) } else { 0.0 }
+    let emit0: [f64; 3] = [mat.emission[0].to_f64(), mat.emission[1].to_f64(), mat.emission[2].to_f64()]
+    let emit: [f64; 3] = if ctx.clay { [0.0, 0.0, 0.0] } else {
+        [
+            if std.f64.is_finite(emit0[0]) && emit0[0] > 0.0 { emit0[0] } else { 0.0 },
+            if std.f64.is_finite(emit0[1]) && emit0[1] > 0.0 { emit0[1] } else { 0.0 },
+            if std.f64.is_finite(emit0[2]) && emit0[2] > 0.0 { emit0[2] } else { 0.0 },
+        ]
+    }
+    let n0 = raster_vnorm(n_in)
+    let vdir = if ctx.perspective { raster_vnorm(raster_vsub(ctx.eye, pos)) } else { ctx.back }
+    let n = if raster_vdot(n0, vdir) < 0.0 { raster_vscale(n0, -1.0) } else { n0 }
+    let r = emit[0]
+    let g = emit[1]
+    let b = emit[2]
+    if ctx.studio {
+        let nv = raster_vnorm(raster_rot_view_normal(ctx.view, n))
+        let t = nv[1] * 0.5 + 0.5
+        let ambk = 0.55 + 0.45 * t
+        r += base[0] * 0.22 * ambk
+        g += base[1] * 0.24 * ambk
+        b += base[2] * 0.28 * ambk
+        let ldirs: [[f64; 3]; 3] = [
+            [-0.4, 0.65, 0.65],
+            [0.75, 0.15, 0.55],
+            [0.05, -0.55, 0.45],
+        ]
+        let lcols: [[f64; 3]; 3] = [
+            [0.95, 0.93, 0.88],
+            [0.42, 0.48, 0.60],
+            [0.32, 0.34, 0.38],
+        ]
+        let lstren: [f64; 3] = [0.95, 0.40, 0.28]
+        let vv: [f64; 3] = [0.0, 0.0, 1.0]
+        let li: u64 = 0u64
+        while li < 3u64 {
+            let L = raster_vnorm(ldirs[li])
+            let ndl = raster_vdot(nv, L)
+            if ndl > 0.0 {
+                let k0 = lcols[li][0] * lstren[li] * ndl
+                let k1 = lcols[li][1] * lstren[li] * ndl
+                let k2 = lcols[li][2] * lstren[li] * ndl
+                r += base[0] * k0
+                g += base[1] * k1
+                b += base[2] * k2
+                let H = raster_vnorm(raster_vadd(L, vv))
+                let ndh = raster_vdot(nv, H)
+                if ndh > 0.0 {
+                    let sp = std.f64.pow(ndh, 48.0) * lstren[li] * 0.18 * (1.0 - rough * 0.5 + metal * 0.5)
+                    let sr = (1.0 - metal) + base[0] * metal
+                    let sg = (1.0 - metal) + base[1] * metal
+                    let sb = (1.0 - metal) + base[2] * metal
+                    r += sr * lcols[li][0] * sp
+                    g += sg * lcols[li][1] * sp
+                    b += sb * lcols[li][2] * sp
+                }
+            }
+            li += 1u64
+        }
+    } else {
+        let ak = 0.55
+        r += base[0] * ctx.ambient[0] * ak
+        g += base[1] * ctx.ambient[1] * ak
+        b += base[2] * ctx.ambient[2] * ak
+        let li: u64 = 0u64
+        while li < ctx.lights.len() {
+            let lt = ctx.lights[li]
+            let L: [f64; 3] = [0.0, 0.0, 1.0]
+            let inten0 = 0.0
+            if lt.kind == 0u8 {
+                L = raster_vscale(lt.dir, -1.0)
+                inten0 = lt.energy * 0.12
+            } else {
+                let to_l = raster_vsub(lt.pos, pos)
+                let d2 = raster_vdot(to_l, to_l)
+                let dist = std.f64.sqrt(d2) + 1e-9
+                L = raster_vscale(to_l, 1.0 / dist)
+                if lt.kind == 1u8 {
+                    inten0 = lt.energy * 0.40 / (1.0 + d2)
+                } else if lt.kind == 2u8 {
+                    inten0 = lt.energy * 0.40 / (1.0 + d2)
+                    let cone_cos = raster_vdot(lt.dir, raster_vscale(L, -1.0))
+                    let half = lt.spot_angle * 0.5
+                    let outer = std.f64.cos(half)
+                    let inner_a = half * (1.0 - raster_clamp01(lt.spot_blend))
+                    let inner = std.f64.cos(inner_a)
+                    if cone_cos <= outer {
+                        inten0 = 0.0
+                    } else if cone_cos < inner {
+                        let den = inner - outer
+                        if den > 1e-9 {
+                            let tt = (cone_cos - outer) / den
+                            inten0 *= tt * tt * (3.0 - 2.0 * tt)
+                        }
+                    }
+                } else {
+                    inten0 = lt.energy * 0.28 / (1.0 + d2 * 0.25)
+                }
+            }
+            let inten = inten0
+            if inten > 0.0 {
+                let ndl = raster_vdot(n, L)
+                if ndl > 0.0 {
+                    let c0 = lt.color[0] * inten * ndl
+                    let c1 = lt.color[1] * inten * ndl
+                    let c2 = lt.color[2] * inten * ndl
+                    r += base[0] * c0
+                    g += base[1] * c1
+                    b += base[2] * c2
+                    let H = raster_vnorm(raster_vadd(L, vdir))
+                    let ndh = raster_vdot(n, H)
+                    if ndh > 0.0 {
+                        let omr = 1.0 - rough
+                        let shin = 4.0 + 180.0 * omr * omr
+                        let sps = 0.04 + 0.30 * metal + omr * 0.12
+                        let sp = std.f64.pow(ndh, shin) * inten * sps
+                        let sr = (1.0 - metal) + base[0] * metal
+                        let sg = (1.0 - metal) + base[1] * metal
+                        let sb = (1.0 - metal) + base[2] * metal
+                        r += sr * lt.color[0] * sp
+                        g += sg * lt.color[1] * sp
+                        b += sb * lt.color[2] * sp
+                    }
+                }
+            }
+            li += 1u64
+        }
+    }
+    let rf = if std.f64.is_finite(r) && r > 0.0 { std.f64.min(r, 1.0e6) } else { 0.0 }
+    let gf = if std.f64.is_finite(g) && g > 0.0 { std.f64.min(g, 1.0e6) } else { 0.0 }
+    let bf = if std.f64.is_finite(b) && b > 0.0 { std.f64.min(b, 1.0e6) } else { 0.0 }
+    let emf: [f32; 3] = [
+        if std.f64.is_finite(emit[0]) { emit[0].to_f32() } else { 0.0f32 },
+        if std.f64.is_finite(emit[1]) { emit[1].to_f32() } else { 0.0f32 },
+        if std.f64.is_finite(emit[2]) { emit[2].to_f32() } else { 0.0f32 },
+    ]
+    ([rf.to_f32(), gf.to_f32(), bf.to_f32(), 1.0f32], n, emf)
+}
+
+priv fn raster_write_pixel(mut t: RasterTarget, ox: u64, oy: u64, depth: f64, lin: [f32; 4], normal: [f64; 3], base: [f32; 4], emit: [f32; 3], pass_index: i32) {
+    let idx = oy * t.out_w + ox
+    if idx >= t.zbuf.len() { return }
+    t.zbuf[idx] = depth.to_f32()
+    t.linear[idx] = lin
+    if t.need_normal {
+        let i3 = idx * 3u64
+        if i3 + 2u64 < t.normal_aov.len() {
+            t.normal_aov[i3] = normal[0].to_f32()
+            t.normal_aov[i3 + 1u64] = normal[1].to_f32()
+            t.normal_aov[i3 + 2u64] = normal[2].to_f32()
+        }
+    }
+    if t.need_albedo {
+        let i4 = idx * 4u64
+        if i4 + 3u64 < t.albedo_aov.len() {
+            t.albedo_aov[i4] = base[0]
+            t.albedo_aov[i4 + 1u64] = base[1]
+            t.albedo_aov[i4 + 2u64] = base[2]
+            t.albedo_aov[i4 + 3u64] = base[3]
+        }
+    }
+    if t.need_emit {
+        let i4 = idx * 4u64
+        if i4 + 3u64 < t.emit_aov.len() {
+            t.emit_aov[i4] = emit[0]
+            t.emit_aov[i4 + 1u64] = emit[1]
+            t.emit_aov[i4 + 2u64] = emit[2]
+            t.emit_aov[i4 + 3u64] = 1.0f32
+        }
+    }
+    if t.need_index {
+        if idx < t.index_aov.len() {
+            t.index_aov[idx] = pass_index.to_f32()
+        }
+    }
+}
+
+priv fn raster_emit_triangle(mut t: RasterTarget, ctx: RasterCtx, va: RasterVert, vb: RasterVert, vc: RasterVert, mat: RasterMat, pass_index: i32) {
+    let ca = raster_clip_point(ctx.proj, va.view)
+    let cb = raster_clip_point(ctx.proj, vb.view)
+    let cc = raster_clip_point(ctx.proj, vc.view)
+    if std.f64.abs(ca[3]) < 1e-12 || std.f64.abs(cb[3]) < 1e-12 || std.f64.abs(cc[3]) < 1e-12 {
+        return
+    }
+    let iwa = 1.0 / ca[3]
+    let iwb = 1.0 / cb[3]
+    let iwc = 1.0 / cc[3]
+    let wf = t.full_w.to_f64()
+    let hf = t.full_h.to_f64()
+    let x0 = (ca[0] * iwa * 0.5 + 0.5) * wf
+    let y0 = (0.5 - ca[1] * iwa * 0.5) * hf
+    let x1 = (cb[0] * iwb * 0.5 + 0.5) * wf
+    let y1 = (0.5 - cb[1] * iwb * 0.5) * hf
+    let x2 = (cc[0] * iwc * 0.5 + 0.5) * wf
+    let y2 = (0.5 - cc[1] * iwc * 0.5) * hf
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(y0) || !std.f64.is_finite(x1) || !std.f64.is_finite(y1) || !std.f64.is_finite(x2) || !std.f64.is_finite(y2) {
+        return
+    }
+    let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if std.f64.abs(area) < 1e-12 { return }
+    let inv_area = 1.0 / area
+    let k0 = x1 * y2 - y1 * x2
+    let k1 = y1 - y2
+    let k2 = x2 - x1
+    let k3 = x2 * y0 - y2 * x0
+    let k4 = y2 - y0
+    let k5 = x0 - x2
+    let minx = std.f64.min(x0, std.f64.min(x1, x2))
+    let maxx = std.f64.max(x0, std.f64.max(x1, x2))
+    let miny = std.f64.min(y0, std.f64.min(y1, y2))
+    let maxy = std.f64.max(y0, std.f64.max(y1, y2))
+    let wx0 = t.win_x0.to_f64()
+    let wy0 = t.win_y0.to_f64()
+    let wx1 = t.win_x1.to_f64()
+    let wy1 = t.win_y1.to_f64()
+    let sx = std.f64.max(minx, wx0)
+    let ex = std.f64.min(maxx, wx1)
+    let sy = std.f64.max(miny, wy0)
+    let ey = std.f64.min(maxy, wy1)
+    if ex <= sx || ey <= sy { return }
+    let x_start = std.f64.floor(sx).to_u64()
+    let x_end = std.f64.ceil(ex).to_u64()
+    let y_start = std.f64.floor(sy).to_u64()
+    let y_end = std.f64.ceil(ey).to_u64()
+    let x_lim = if x_end > t.win_x1 { t.win_x1 } else { x_end }
+    let y_lim = if y_end > t.win_y1 { t.win_y1 } else { y_end }
+    let face_n = raster_vnorm_or(raster_vcross(raster_vsub(vb.world, va.world), raster_vsub(vc.world, va.world)), [0.0, 0.0, 1.0])
+    let fy = y_start
+    while fy < y_lim {
+        let py = fy.to_f64() + 0.5
+        let fx = x_start
+        while fx < x_lim {
+            let px = fx.to_f64() + 0.5
+            let wa = (k0 + k1 * px + k2 * py) * inv_area
+            let wb = (k3 + k4 * px + k5 * py) * inv_area
+            let wc = 1.0 - wa - wb
+            if wa >= -1e-7 && wb >= -1e-7 && wc >= -1e-7 {
+                let sum = wa + wb + wc
+                let wa2 = if sum > 0.0 { wa / sum } else { 0.0 }
+                let wb2 = if sum > 0.0 { wb / sum } else { 0.0 }
+                let wc2 = if sum > 0.0 { wc / sum } else { 0.0 }
+                let pa0 = wa2 * iwa
+                let pb0 = wb2 * iwb
+                let pc0 = wc2 * iwc
+                let ps = pa0 + pb0 + pc0
+                if ps > 0.0 {
+                    let pa = pa0 / ps
+                    let pb = pb0 / ps
+                    let pc = pc0 / ps
+                    let vz = pa * va.view[2] + pb * vb.view[2] + pc * vc.view[2]
+                    let depth = -vz
+                    if depth >= ctx.near - 1e-4 && depth <= ctx.far + 1e-4 {
+                        if fx >= t.origin_x && fy >= t.origin_y {
+                            let ox = fx - t.origin_x
+                            let oy = fy - t.origin_y
+                            if ox < t.out_w && oy < t.out_h {
+                                let idx = oy * t.out_w + ox
+                                if idx < t.zbuf.len() {
+                                    if depth < t.zbuf[idx].to_f64() {
+                                        let wp = raster_vadd(raster_vscale(va.world, pa), raster_vadd(raster_vscale(vb.world, pb), raster_vscale(vc.world, pc)))
+                                        let nraw = raster_vadd(raster_vscale(va.normal, pa), raster_vadd(raster_vscale(vb.normal, pb), raster_vscale(vc.normal, pc)))
+                                        let nw = raster_vnorm_or(nraw, face_n)
+                                        let shaded = raster_shade(ctx, wp, nw, mat)
+                                        raster_write_pixel(mut t, ox, oy, depth, shaded.0, shaded.1, mat.base, shaded.2, pass_index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            fx += 1u64
+        }
+        fy += 1u64
+    }
+}
+
+priv fn raster_raster_triangle(mut t: RasterTarget, ctx: RasterCtx, v0: RasterVert, v1: RasterVert, v2: RasterVert, mat: RasterMat, pass_index: i32) {
+    let near_z = -ctx.near
+    let in0 = v0.view[2] <= near_z
+    let in1 = v1.view[2] <= near_z
+    let in2 = v2.view[2] <= near_z
+    if in0 && in1 && in2 {
+        raster_emit_triangle(mut t, ctx, v0, v1, v2, mat, pass_index)
+        return
+    }
+    if !in0 && !in1 && !in2 { return }
+    let poly = Vec.with_capacity<RasterVert>(4u64)
+    let verts: [RasterVert; 3] = [v0, v1, v2]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let j = if i == 2u64 { 0u64 } else { i + 1u64 }
+        let a = verts[i]
+        let b = verts[j]
+        let ina = a.view[2] <= near_z
+        let inb = b.view[2] <= near_z
+        if ina { poly.push(a) }
+        if ina != inb {
+            let dz = b.view[2] - a.view[2]
+            let tt = if std.f64.abs(dz) > 1e-15 { (near_z - a.view[2]) / dz } else { 0.0 }
+            poly.push(raster_lerp_vert(a, b, tt))
+        }
+        i += 1u64
+    }
+    if poly.len() >= 3u64 {
+        let k: u64 = 1u64
+        while k + 1u64 < poly.len() {
+            raster_emit_triangle(mut t, ctx, poly[0], poly[k], poly[k + 1u64], mat, pass_index)
+            k += 1u64
+        }
+    }
+}
+
+priv fn raster_liang(p: f64, q: f64, ta0: f64, tb0: f64) -> Option<(f64, f64)> {
+    let ta = ta0
+    let tb = tb0
+    if std.f64.abs(p) < 1e-15 {
+        if q < 0.0 { return .None }
+        return .Some((ta, tb))
+    }
+    let r = q / p
+    if p < 0.0 {
+        if r > tb { return .None }
+        if r > ta { ta = r }
+    } else {
+        if r < ta { return .None }
+        if r < tb { tb = r }
+    }
+    if ta > tb { return .None }
+    .Some((ta, tb))
+}
+
+priv fn raster_draw_edge(mut t: RasterTarget, ctx: RasterCtx, p0w: [f64; 3], p1w: [f64; 3]) {
+    let near_z = -ctx.near
+    let av0 = raster_transform_point(ctx.view, p0w)
+    let bv0 = raster_transform_point(ctx.view, p1w)
+    let ina = av0[2] <= near_z
+    let inb = bv0[2] <= near_z
+    if !ina && !inb { return }
+    let av = av0
+    let bv = bv0
+    if ina != inb {
+        let dz = bv0[2] - av0[2]
+        if std.f64.abs(dz) > 1e-15 {
+            let tt = (near_z - av0[2]) / dz
+            let nv = raster_vlerp3(av0, bv0, tt)
+            if ina { bv = nv } else { av = nv }
+        }
+    }
+    let d0 = -av[2]
+    let d1 = -bv[2]
+    if d0 <= 1e-9 && d1 <= 1e-9 { return }
+    let ca = raster_clip_point(ctx.proj, av)
+    let cb = raster_clip_point(ctx.proj, bv)
+    if std.f64.abs(ca[3]) < 1e-12 || std.f64.abs(cb[3]) < 1e-12 { return }
+    let ia = 1.0 / ca[3]
+    let ib = 1.0 / cb[3]
+    let x0 = (ca[0] * ia * 0.5 + 0.5) * t.full_w.to_f64()
+    let y0 = (0.5 - ca[1] * ia * 0.5) * t.full_h.to_f64()
+    let x1 = (cb[0] * ib * 0.5 + 0.5) * t.full_w.to_f64()
+    let y1 = (0.5 - cb[1] * ib * 0.5) * t.full_h.to_f64()
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(y0) || !std.f64.is_finite(x1) || !std.f64.is_finite(y1) {
+        return
+    }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let xmin = t.win_x0.to_f64()
+    let xmax = t.win_x1.to_f64()
+    let ymin = t.win_y0.to_f64()
+    let ymax = t.win_y1.to_f64()
+    let ta = 0.0
+    let tb = 1.0
+    let c1 = raster_liang(-dx, x0 - xmin, ta, tb)
+    let a1 = match c1 { .Some(v) => v, .None => return }
+    let c2 = raster_liang(dx, xmax - x0, a1.0, a1.1)
+    let a2 = match c2 { .Some(v) => v, .None => return }
+    let c3 = raster_liang(-dy, y0 - ymin, a2.0, a2.1)
+    let a3 = match c3 { .Some(v) => v, .None => return }
+    let c4 = raster_liang(dy, ymax - y0, a3.0, a3.1)
+    let a4 = match c4 { .Some(v) => v, .None => return }
+    let t0 = a4.0
+    let t1 = a4.1
+    if t1 <= t0 { return }
+    let cx0 = x0 + dx * t0
+    let cy0 = y0 + dy * t0
+    let cx1 = x0 + dx * t1
+    let cy1 = y0 + dy * t1
+    let cdx = cx1 - cx0
+    let cdy = cy1 - cy0
+    let maxd = std.f64.max(std.f64.abs(cdx), std.f64.abs(cdy))
+    let steps = std.f64.ceil(maxd).to_u64()
+    let steps_u = if steps == 0u64 { 1u64 } else { steps }
+    let sf = steps_u.to_f64()
+    let ink: [f32; 4] = [0.02f32, 0.02f32, 0.024f32, 1.0f32]
+    let i: u64 = 0u64
+    while i <= steps_u {
+        let ts = i.to_f64() / sf
+        let tt = t0 + (t1 - t0) * ts
+        let px = cx0 + cdx * ts
+        let py = cy0 + cdy * ts
+        let depth = if ctx.perspective {
+            let i0 = if d0 > 1e-9 { 1.0 / d0 } else { 1.0e6 }
+            let i1 = if d1 > 1e-9 { 1.0 / d1 } else { 1.0e6 }
+            let invd = i0 + (i1 - i0) * tt
+            if invd > 1e-12 { 1.0 / invd } else { 1.0e9 }
+        } else {
+            d0 + (d1 - d0) * tt
+        }
+        let fxi = std.f64.floor(px).to_i64()
+        let fyi = std.f64.floor(py).to_i64()
+        if fxi >= t.win_x0.to_i64() && fxi < t.win_x1.to_i64() && fyi >= t.win_y0.to_i64() && fyi < t.win_y1.to_i64() {
+            let fx = fxi.to_u64()
+            let fy = fyi.to_u64()
+            if fx >= t.origin_x && fy >= t.origin_y {
+                let ox = fx - t.origin_x
+                let oy = fy - t.origin_y
+                if ox < t.out_w && oy < t.out_h {
+                    let idx = oy * t.out_w + ox
+                    if idx < t.zbuf.len() {
+                        let tol = 1e-4 + depth * 1.0e-3
+                        if depth <= t.zbuf[idx].to_f64() + tol {
+                            t.linear[idx] = ink
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn raster_project_px(ctx: RasterCtx, p: [f64; 3]) -> Option<(f64, f64, f64)> {
+    let v = raster_transform_point(ctx.view, p)
+    let depth = -v[2]
+    if depth <= 1e-9 { return .None }
+    let c = raster_clip_point(ctx.proj, v)
+    if std.f64.abs(c[3]) < 1e-12 { return .None }
+    let iw = 1.0 / c[3]
+    let sx = (c[0] * iw * 0.5 + 0.5) * ctx.full_w.to_f64()
+    let sy = (0.5 - c[1] * iw * 0.5) * ctx.full_h.to_f64()
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) { return .None }
+    .Some((sx, sy, depth))
+}
+
+priv fn raster_draw_point(mut t: RasterTarget, ctx: RasterCtx, center: [f64; 3], radius: f64, mat: RasterMat, pass_index: i32, base_override: Option<[f32; 4]>) {
+    if radius <= 1e-9 { return }
+    let cv = raster_transform_point(ctx.view, center)
+    let depthc = -cv[2]
+    if depthc <= ctx.near { return }
+    let cc = raster_clip_point(ctx.proj, cv)
+    if std.f64.abs(cc[3]) < 1e-12 { return }
+    let iw = 1.0 / cc[3]
+    let sx = (cc[0] * iw * 0.5 + 0.5) * t.full_w.to_f64()
+    let sy = (0.5 - cc[1] * iw * 0.5) * t.full_h.to_f64()
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) { return }
+    let pr_p = raster_vadd(center, raster_vscale(ctx.right, radius))
+    let pu_p = raster_vadd(center, raster_vscale(ctx.up, radius))
+    let rad_r = match raster_project_px(ctx, pr_p) {
+        .Some(q) => std.f64.sqrt((q.0 - sx) * (q.0 - sx) + (q.1 - sy) * (q.1 - sy)),
+        .None => 0.0,
+    }
+    let rad_u = match raster_project_px(ctx, pu_p) {
+        .Some(q) => std.f64.sqrt((q.0 - sx) * (q.0 - sx) + (q.1 - sy) * (q.1 - sy)),
+        .None => 0.0,
+    }
+    let rad_est = std.f64.max(rad_r, rad_u)
+    let rad_px = if rad_est > 1e-6 { std.f64.max(rad_est, 0.75) } else {
+        let a = ctx.proj.m
+        let fpx = std.f64.abs(a[5]) * t.full_h.to_f64() * 0.5
+        std.f64.max(fpx * radius / std.f64.max(depthc, 1e-6), 0.75)
+    }
+    let wx0 = t.win_x0.to_f64()
+    let wy0 = t.win_y0.to_f64()
+    let wx1 = t.win_x1.to_f64()
+    let wy1 = t.win_y1.to_f64()
+    let bx0 = std.f64.max(sx - rad_px, wx0)
+    let bx1 = std.f64.min(sx + rad_px, wx1)
+    let by0 = std.f64.max(sy - rad_px, wy0)
+    let by1 = std.f64.min(sy + rad_px, wy1)
+    if bx1 <= bx0 || by1 <= by0 { return }
+    let x_start = std.f64.floor(bx0).to_u64()
+    let x_end = std.f64.ceil(bx1).to_u64()
+    let y_start = std.f64.floor(by0).to_u64()
+    let y_end = std.f64.ceil(by1).to_u64()
+    let x_lim = if x_end > t.win_x1 { t.win_x1 } else { x_end }
+    let y_lim = if y_end > t.win_y1 { t.win_y1 } else { y_end }
+    let mat2 = match base_override {
+        .Some(ov) => RasterMat { base: ov, metallic: mat.metallic, roughness: mat.roughness, emission: mat.emission },
+        .None => mat,
+    }
+    let fy = y_start
+    while fy < y_lim {
+        let pyc = fy.to_f64() + 0.5
+        let fx = x_start
+        while fx < x_lim {
+            let pxc = fx.to_f64() + 0.5
+            let dx = (pxc - sx) / rad_px
+            let dy = (pyc - sy) / rad_px
+            let r2 = dx * dx + dy * dy
+            if r2 <= 1.0 {
+                let zf = std.f64.sqrt(std.f64.max(0.0, 1.0 - r2))
+                let depth = depthc - zf * radius
+                if depth >= ctx.near - 1e-4 && depth <= ctx.far + 1e-4 {
+                    if fx >= t.origin_x && fy >= t.origin_y {
+                        let ox = fx - t.origin_x
+                        let oy = fy - t.origin_y
+                        if ox < t.out_w && oy < t.out_h {
+                            let idx = oy * t.out_w + ox
+                            if idx < t.zbuf.len() {
+                                if depth < t.zbuf[idx].to_f64() {
+                                    let nw = raster_vnorm(raster_vadd(raster_vscale(ctx.right, dx), raster_vadd(raster_vscale(ctx.up, -dy), raster_vscale(ctx.back, zf))))
+                                    let sp = raster_vadd(center, raster_vscale(nw, radius))
+                                    let shaded = raster_shade(ctx, sp, nw, mat2)
+                                    raster_write_pixel(mut t, ox, oy, depth, shaded.0, shaded.1, mat2.base, shaded.2, pass_index)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            fx += 1u64
+        }
+        fy += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mesh, instance and point-cloud rasterization
+// ---------------------------------------------------------------------------
+
+priv fn raster_face_normal_mesh(doc: ba_commands.dom.MemDoc, mesh_idx: u64, start: u64, count: u64, world: ba_commands.math.Mat4) -> [f64; 3] {
+    if count < 3u64 { return [0.0, 0.0, 1.0] }
+    let geom = doc.meshes[mesh_idx].geom
+    let pts: [[f64; 3]; 3] = [[0.0f64, 0.0, 0.0], [0.0f64, 0.0, 0.0], [0.0f64, 0.0, 0.0]]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let ci = geom.corner_verts[start + k]
+        if ci >= 0i32 {
+            let vi = ci.to_u64()
+            if vi < geom.positions.len() {
+                let pl = geom.positions[vi]
+                pts[k] = raster_transform_point(world, [pl[0].to_f64(), pl[1].to_f64(), pl[2].to_f64()])
+            }
+        }
+        k += 1u64
+    }
+    let cr = raster_vcross(raster_vsub(pts[1], pts[0]), raster_vsub(pts[2], pts[0]))
+    raster_vnorm_or(cr, [0.0, 0.0, 1.0])
+}
+
+priv fn raster_draw_mesh_index(mut t: RasterTarget, ctx: RasterCtx, mats: Vec<(str, RasterMat)>, doc: ba_commands.dom.MemDoc, mesh_idx: i64, world: ba_commands.math.Mat4, slots: Vec<str>, pass_index: i32, draw_edges: bool) {
+    if mesh_idx < 0i64 { return }
+    let mesh = doc.meshes[mesh_idx.to_u64()]
+    let geom = mesh.geom
+    if geom.positions.len() == 0u64 || geom.face_offsets.len() < 2u64 { return }
+    let slot_vec = Vec.new<str>()
+    if slots.len() > 0u64 {
+        let si: u64 = 0u64
+        while si < slots.len() {
+            slot_vec.push(slots[si].clone())
+            si += 1u64
+        }
+    } else {
+        let si: u64 = 0u64
+        while si < mesh.materials.len() {
+            slot_vec.push(mesh.materials[si].clone())
+            si += 1u64
+        }
+    }
+    let nm = raster_normal_matrix(world)
+    let has_pn = geom.point_normals.len() == geom.positions.len()
+    let face_count = geom.face_offsets.len() - 1u64
+    let f: u64 = 0u64
+    while f < face_count {
+        let off0 = geom.face_offsets[f]
+        let off1 = geom.face_offsets[f + 1u64]
+        if off0 >= 0i32 && off1 > off0 {
+            let s = off0.to_u64()
+            let e = off1.to_u64()
+            if e <= geom.corner_verts.len() {
+                let n = e - s
+                if n >= 3u64 {
+                    let face_n = raster_face_normal_mesh(doc, mesh_idx.to_u64(), s, n, world)
+                    let verts = Vec.with_capacity<RasterVert>(n)
+                    let bad = false
+                    let k: u64 = 0u64
+                    while k < n {
+                        let ci = geom.corner_verts[s + k]
+                        if ci < 0i32 {
+                            bad = true
+                            verts.push(RasterVert { view: [0.0, 0.0, 0.0], world: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] })
+                        } else {
+                            let vi = ci.to_u64()
+                            if vi >= geom.positions.len() {
+                                bad = true
+                                verts.push(RasterVert { view: [0.0, 0.0, 0.0], world: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] })
+                            } else {
+                                let pl = geom.positions[vi]
+                                let pw = raster_transform_point(world, [pl[0].to_f64(), pl[1].to_f64(), pl[2].to_f64()])
+                                let pv = raster_transform_point(ctx.view, pw)
+                                let nw = if has_pn {
+                                    let pn = geom.point_normals[vi]
+                                    raster_transform_normal(nm, [pn[0].to_f64(), pn[1].to_f64(), pn[2].to_f64()])
+                                } else {
+                                    face_n
+                                }
+                                verts.push(RasterVert { view: pv, world: pw, normal: nw })
+                            }
+                        }
+                        k += 1u64
+                    }
+                    if !bad {
+                        let mi_raw = if f < geom.material_indices.len() { geom.material_indices[f] } else { 0i32 }
+                        let mi_u = if mi_raw < 0i32 { 0u64 } else { mi_raw.to_u64() }
+                        let mname = raster_slot_name(slot_vec, mi_u)
+                        let rmat = raster_lookup_mat(mats, mname)
+                        let k2: u64 = 1u64
+                        while k2 + 1u64 < n {
+                            raster_raster_triangle(mut t, ctx, verts[0], verts[k2], verts[k2 + 1u64], rmat, pass_index)
+                            k2 += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        f += 1u64
+    }
+    if draw_edges {
+        let ff: u64 = 0u64
+        while ff < face_count {
+            let off0 = geom.face_offsets[ff]
+            let off1 = geom.face_offsets[ff + 1u64]
+            if off0 >= 0i32 && off1 > off0 {
+                let s = off0.to_u64()
+                let e = off1.to_u64()
+                if e <= geom.corner_verts.len() {
+                    let n = e - s
+                    if n >= 2u64 {
+                        let ec = if n == 2u64 { 1u64 } else { n }
+                        let k: u64 = 0u64
+                        while k < ec {
+                            let k2 = if k + 1u64 < n { k + 1u64 } else { 0u64 }
+                            let c0 = geom.corner_verts[s + k]
+                            let c1 = geom.corner_verts[s + k2]
+                            if c0 >= 0i32 && c1 >= 0i32 {
+                                let v0 = c0.to_u64()
+                                let v1 = c1.to_u64()
+                                if v0 < geom.positions.len() && v1 < geom.positions.len() {
+                                    let p0 = geom.positions[v0]
+                                    let p1 = geom.positions[v1]
+                                    let w0 = raster_transform_point(world, [p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64()])
+                                    let w1 = raster_transform_point(world, [p1[0].to_f64(), p1[1].to_f64(), p1[2].to_f64()])
+                                    raster_draw_edge(mut t, ctx, w0, w1)
+                                }
+                            }
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+            ff += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < geom.edges.len() {
+            let ed = geom.edges[ei]
+            if ed[0] >= 0i32 && ed[1] >= 0i32 {
+                let v0 = ed[0].to_u64()
+                let v1 = ed[1].to_u64()
+                if v0 < geom.positions.len() && v1 < geom.positions.len() {
+                    let p0 = geom.positions[v0]
+                    let p1 = geom.positions[v1]
+                    let w0 = raster_transform_point(world, [p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64()])
+                    let w1 = raster_transform_point(world, [p1[0].to_f64(), p1[1].to_f64(), p1[2].to_f64()])
+                    raster_draw_edge(mut t, ctx, w0, w1)
+                }
+            }
+            ei += 1u64
+        }
+    }
+}
+
+priv fn raster_draw_evaluated(mut t: RasterTarget, ctx: RasterCtx, mats: Vec<(str, RasterMat)>, positions: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>, normals: Vec<[f32; 3]>, material_indices: Vec<u32>, materials: Vec<str>, transform: [f32; 12], draw_edges: bool) {
+    if positions.len() == 0u64 || triangles.len() == 0u64 { return }
+    let world = ba_commands.math.Mat4.from_affine(transform)
+    let nm = raster_normal_matrix(world)
+    let has_n = normals.len() == positions.len()
+    let ti: u64 = 0u64
+    while ti < triangles.len() {
+        let tri = triangles[ti]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        if ia < positions.len() && ib < positions.len() && ic < positions.len() {
+            let p0 = positions[ia]
+            let p1 = positions[ib]
+            let p2 = positions[ic]
+            let w0 = raster_transform_point(world, [p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64()])
+            let w1 = raster_transform_point(world, [p1[0].to_f64(), p1[1].to_f64(), p1[2].to_f64()])
+            let w2 = raster_transform_point(world, [p2[0].to_f64(), p2[1].to_f64(), p2[2].to_f64()])
+            let face_n = raster_vnorm_or(raster_vcross(raster_vsub(w1, w0), raster_vsub(w2, w0)), [0.0, 0.0, 1.0])
+            let n0 = if has_n {
+                let nn = normals[ia]
+                raster_transform_normal(nm, [nn[0].to_f64(), nn[1].to_f64(), nn[2].to_f64()])
+            } else { face_n }
+            let n1 = if has_n {
+                let nn = normals[ib]
+                raster_transform_normal(nm, [nn[0].to_f64(), nn[1].to_f64(), nn[2].to_f64()])
+            } else { face_n }
+            let n2 = if has_n {
+                let nn = normals[ic]
+                raster_transform_normal(nm, [nn[0].to_f64(), nn[1].to_f64(), nn[2].to_f64()])
+            } else { face_n }
+            let v0 = RasterVert { view: raster_transform_point(ctx.view, w0), world: w0, normal: n0 }
+            let v1 = RasterVert { view: raster_transform_point(ctx.view, w1), world: w1, normal: n1 }
+            let v2 = RasterVert { view: raster_transform_point(ctx.view, w2), world: w2, normal: n2 }
+            let mi = if ti < material_indices.len() { material_indices[ti].to_u64() } else { 0u64 }
+            let mname = raster_slot_name(materials, mi)
+            let rmat = raster_lookup_mat(mats, mname)
+            raster_raster_triangle(mut t, ctx, v0, v1, v2, rmat, 0i32)
+        }
+        ti += 1u64
+    }
+    if draw_edges {
+        let e: u64 = 0u64
+        while e < triangles.len() {
+            let tri = triangles[e]
+            let ia = tri[0].to_u64()
+            let ib = tri[1].to_u64()
+            let ic = tri[2].to_u64()
+            if ia < positions.len() && ib < positions.len() && ic < positions.len() {
+                let p0 = positions[ia]
+                let p1 = positions[ib]
+                let p2 = positions[ic]
+                let w0 = raster_transform_point(world, [p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64()])
+                let w1 = raster_transform_point(world, [p1[0].to_f64(), p1[1].to_f64(), p1[2].to_f64()])
+                let w2 = raster_transform_point(world, [p2[0].to_f64(), p2[1].to_f64(), p2[2].to_f64()])
+                raster_draw_edge(mut t, ctx, w0, w1)
+                raster_draw_edge(mut t, ctx, w1, w2)
+                raster_draw_edge(mut t, ctx, w2, w0)
+            }
+            e += 1u64
+        }
+    }
+}
+
+priv fn raster_pc_attr_index(pc: ba_commands.dom.PointCloudData, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < pc.attributes.len() {
+        if pc.attributes[i].name == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn raster_pc_attr_floats(pc: ba_commands.dom.PointCloudData, name: str) -> Vec<f32> {
+    let ai = raster_pc_attr_index(pc, name)
+    if ai < 0i64 { return Vec.new<f32>() }
+    let vals = pc.attributes[ai.to_u64()].values.clone()
+    match move vals {
+        .Floats { data } => data,
+        _ => Vec.new<f32>(),
+    }
+}
+
+priv fn raster_pc_instance_transforms(pc: ba_commands.dom.PointCloudData) -> Vec<[f32; 12]> {
+    let out = Vec.new<[f32; 12]>()
+    let xs = raster_pc_attr_floats(pc, ".baku_inst_x")
+    let ys = raster_pc_attr_floats(pc, ".baku_inst_y")
+    let zs = raster_pc_attr_floats(pc, ".baku_inst_z")
+    if xs.len() < 3u64 || ys.len() < 3u64 || zs.len() < 3u64 { return out }
+    let cx = xs.len() / 3u64
+    let cy = ys.len() / 3u64
+    let cz = zs.len() / 3u64
+    let count = raster_umin(pc.positions.len(), raster_umin(cx, raster_umin(cy, cz)))
+    let i: u64 = 0u64
+    while i < count {
+        let p = pc.positions[i]
+        let xb = i * 3u64
+        out.push([
+            xs[xb], ys[xb], zs[xb], p[0],
+            xs[xb + 1u64], ys[xb + 1u64], zs[xb + 1u64], p[1],
+            xs[xb + 2u64], ys[xb + 2u64], zs[xb + 2u64], p[2],
+        ])
+        i += 1u64
+    }
+    out
+}
+
+priv fn raster_pc_point_colors(pc: ba_commands.dom.PointCloudData) -> Vec<[f32; 4]> {
+    let out = Vec.new<[f32; 4]>()
+    let ai0 = raster_pc_attr_index(pc, "color")
+    let ai = if ai0 >= 0i64 { ai0 } else {
+        let b0 = raster_pc_attr_index(pc, "Color")
+        if b0 >= 0i64 { b0 } else { raster_pc_attr_index(pc, "col") }
+    }
+    if ai < 0i64 { return out }
+    let attr = pc.attributes[ai.to_u64()]
+    let width = ba_commands.dom.MeshAttributeType.width(attr.data_type)
+    if width != 3u64 && width != 4u64 { return out }
+    let vals = attr.values.clone()
+    match move vals {
+        .Floats { data } => {
+            let count = raster_umin(pc.positions.len(), data.len() / width)
+            let i: u64 = 0u64
+            while i < count {
+                let b = i * width
+                let a = if width == 4u64 { data[b + 3u64] } else { 1.0f32 }
+                out.push([data[b], data[b + 1u64], data[b + 2u64], a])
+                i += 1u64
+            }
+        }
+        .Bytes { data } => {
+            if width == 4u64 {
+                let count = raster_umin(pc.positions.len(), data.len() / 4u64)
+                let i: u64 = 0u64
+                while i < count {
+                    let b = i * 4u64
+                    out.push([
+                        (data[b].to_f64() / 255.0).to_f32(),
+                        (data[b + 1u64].to_f64() / 255.0).to_f32(),
+                        (data[b + 2u64].to_f64() / 255.0).to_f32(),
+                        (data[b + 3u64].to_f64() / 255.0).to_f32(),
+                    ])
+                    i += 1u64
+                }
+            }
+        }
+        _ => {},
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Passes, borders and output assembly
+// ---------------------------------------------------------------------------
+
+priv fn raster_parse_passes(passes: Vec<str>) -> RasterPassFlags {
+    let f = RasterPassFlags {
+        depth: false,
+        normal: false,
+        diffcol: false,
+        emit: false,
+        indexob: false,
+        mist: false,
+        combined: false,
+    }
+    for p in passes {
+        let s = ba_commands.jv.lower(p.clone())
+        if s == "depth" || s == "z" || s == "depth/z" {
+            f.depth = true
+        } else if s == "normal" {
+            f.normal = true
+        } else if s == "diffcol" || s == "albedo" || s == "diffuse color" || s == "diffcol/albedo" {
+            f.diffcol = true
+        } else if s == "emit" || s == "emission" {
+            f.emit = true
+        } else if s == "indexob" || s == "object index" {
+            f.indexob = true
+        } else if s == "mist" {
+            f.mist = true
+        } else if s == "combined" || s == "beauty" || s == "rgba" {
+            f.combined = true
+        }
+    }
+    f
+}
+
+priv fn raster_check_dims(w: u64, h: u64) -> bool {
+    if w == 0u64 || h == 0u64 { return false }
+    if w > std.u64.MAX / h { return false }
+    let px = w * h
+    if px > std.u64.MAX / 4u64 { return false }
+    true
+}
+
+priv fn raster_border_window(border: [f64; 4], full_w: u64, full_h: u64) -> RasterWindow {
+    let xmin = raster_clamp01(border[0])
+    let ymin = raster_clamp01(border[1])
+    let xmax = raster_clamp01(border[2])
+    let ymax = raster_clamp01(border[3])
+    if xmax <= xmin || ymax <= ymin {
+        return RasterWindow { x0: 0u64, y0: 0u64, w: full_w, h: full_h }
+    }
+    let wf = full_w.to_f64()
+    let hf = full_h.to_f64()
+    let xf0 = std.f64.floor(xmin * wf)
+    let xf1 = std.f64.ceil(xmax * wf)
+    let tf0 = std.f64.floor((1.0 - ymax) * hf)
+    let tf1 = std.f64.ceil((1.0 - ymin) * hf)
+    let x0c = if xf0 < 0.0 { 0.0 } else if xf0 > wf { wf } else { xf0 }
+    let x1c = if xf1 < 0.0 { 0.0 } else if xf1 > wf { wf } else { xf1 }
+    let y0c = if tf0 < 0.0 { 0.0 } else if tf0 > hf { hf } else { tf0 }
+    let y1c = if tf1 < 0.0 { 0.0 } else if tf1 > hf { hf } else { tf1 }
+    let x0 = x0c.to_u64()
+    let x1 = x1c.to_u64()
+    let y0 = y0c.to_u64()
+    let y1 = y1c.to_u64()
+    let x0f = x0
+    let x1f = x1
+    if x1f <= x0f {
+        let a = if x0f >= full_w { full_w - 1u64 } else { x0f }
+        x0f = a
+        x1f = raster_umin(a + 1u64, full_w)
+    }
+    let y0f = y0
+    let y1f = y1
+    if y1f <= y0f {
+        let a = if y0f >= full_h { full_h - 1u64 } else { y0f }
+        y0f = a
+        y1f = raster_umin(a + 1u64, full_h)
+    }
+    RasterWindow { x0: x0f, y0: y0f, w: x1f - x0f, h: y1f - y0f }
+}
+
+priv fn raster_doc_carrier_by_name(doc: ba_commands.dom.MemDoc, name: str) -> bool {
+    let oi: u64 = 0u64
+    while oi < doc.objects.len() {
+        let obj = doc.objects[oi]
+        if obj.name == name {
+            let carrier = obj.idprops.contains(ba_commands.dom.INSTANCE_PROTO_PROP)
+                || obj.idprops.contains(ba_commands.dom.INSTANCE_MESH_PROP)
+                || obj.idprop_bytes.contains(ba_commands.dom.INSTANCE_PROTO_PROP)
+                || obj.idprop_bytes.contains(ba_commands.dom.INSTANCE_MESH_PROP)
+            if carrier {
+                return true
+            }
+        }
+        oi += 1u64
+    }
+    false
+}
+
+priv fn raster_render_job(e: ba_commands.dom.NativeEngine, job: RasterJob) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
+    if job.width == 0u32 || job.height == 0u32 {
+        return .Err(ba_commands.dom.ShimError.range("render dimensions must be positive"))
+    }
+    let full_w = job.width.to_u64()
+    let full_h = job.height.to_u64()
+    if !raster_check_dims(full_w, full_h) {
+        return .Err(ba_commands.dom.ShimError.range("render output dimensions overflow"))
+    }
+    let base = resolve_camera_matrices(e, job.camera.clone(), job.width, job.height)
+    let view_opt: Option<[f32; 16]> = job.view_override
+    let view = match move view_opt {
+        .Some(a) => ba_commands.math.Mat4.from_rows_f32(a),
+        .None => base.0,
+    }
+    let proj_opt: Option<[f32; 16]> = job.proj_override
+    let proj = match move proj_opt {
+        .Some(a) => ba_commands.math.Mat4.from_rows_f32(a),
+        .None => base.1,
+    }
+    let nf = if job.proj_override is .Some(_) {
+        raster_proj_near_far(proj)
+    } else {
+        (base.2, base.3)
+    }
+    let near = if std.f64.is_finite(nf.0) && nf.0 > 0.0 { nf.0 } else { 0.01 }
+    let far = if std.f64.is_finite(nf.1) && nf.1 > near { nf.1 } else { near + 1000.0 }
+    let inv_view = match view.inv() {
+        .Some(m) => m,
+        .None => ba_commands.math.Mat4.identity(),
+    }
+    let im = inv_view.m
+    let eye: [f64; 3] = [im[3], im[7], im[11]]
+    let right = raster_vnorm([im[0], im[4], im[8]])
+    let up = raster_vnorm([im[1], im[5], im[9]])
+    let back = raster_vnorm([im[2], im[6], im[10]])
+    let perspective = std.f64.abs(proj.m[15]) < 1e-9
+    let doc = e.doc
+    let info = raster_scene_info(doc)
+    let world_color = raster_world_color(doc, info.world.clone())
+    let lights = raster_collect_lights(e)
+    let has_lights = lights.len() > 0u64
+    let studio = job.workbench || job.wireframe || (!job.cycles_mode && !has_lights)
+    let clay = job.clay || job.workbench || job.wireframe
+    let win = match job.border {
+        .Some(b) => raster_border_window(b, full_w, full_h),
+        .None => RasterWindow { x0: 0u64, y0: 0u64, w: full_w, h: full_h },
+    }
+    let crop = job.crop_to_border && (job.border is .Some(_))
+    let origin_x = if crop { win.x0 } else { 0u64 }
+    let origin_y = if crop { win.y0 } else { 0u64 }
+    let out_w = if crop { win.w } else { full_w }
+    let out_h = if crop { win.h } else { full_h }
+    if !raster_check_dims(out_w, out_h) {
+        return .Err(ba_commands.dom.ShimError.range("render output dimensions overflow"))
+    }
+    let out_px = out_w * out_h
+    let flags = raster_parse_passes(job.passes.clone())
+    let bg_lin: [f32; 4] = if job.film_transparent {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    } else if job.cycles_mode {
+        [world_color[0].to_f32(), world_color[1].to_f32(), world_color[2].to_f32(), 1.0f32]
+    } else {
+        let a0 = job.background[0].to_f64()
+        let a1 = job.background[1].to_f64()
+        let a2 = job.background[2].to_f64()
+        let a3 = job.background[3].to_f64()
+        [
+            if std.f64.is_finite(a0) && a0 > 0.0 { a0.to_f32() } else { 0.0f32 },
+            if std.f64.is_finite(a1) && a1 > 0.0 { a1.to_f32() } else { 0.0f32 },
+            if std.f64.is_finite(a2) && a2 > 0.0 { a2.to_f32() } else { 0.0f32 },
+            if std.f64.is_finite(a3) { raster_clamp01(a3).to_f32() } else { 1.0f32 },
+        ]
+    }
+    let t = RasterTarget {
+        full_w: full_w,
+        full_h: full_h,
+        origin_x: origin_x,
+        origin_y: origin_y,
+        out_w: out_w,
+        out_h: out_h,
+        win_x0: win.x0,
+        win_y0: win.y0,
+        win_x1: win.x0 + win.w,
+        win_y1: win.y0 + win.h,
+        zbuf: Vec.filled<f32>(out_px, std.f32.INFINITY),
+        linear: Vec.filled<[f32; 4]>(out_px, bg_lin),
+        need_normal: flags.normal,
+        need_albedo: flags.diffcol,
+        need_emit: flags.emit,
+        need_index: flags.indexob,
+        normal_aov: if flags.normal { Vec.filled<f32>(out_px * 3u64, 0.0f32) } else { Vec.new<f32>() },
+        albedo_aov: if flags.diffcol { Vec.filled<f32>(out_px * 4u64, 0.0f32) } else { Vec.new<f32>() },
+        emit_aov: if flags.emit { Vec.filled<f32>(out_px * 4u64, 0.0f32) } else { Vec.new<f32>() },
+        index_aov: if flags.indexob { Vec.filled<f32>(out_px, 0.0f32) } else { Vec.new<f32>() },
+    }
+    let ctx = RasterCtx {
+        full_w: full_w,
+        full_h: full_h,
+        view: view,
+        proj: proj,
+        eye: eye,
+        right: right,
+        up: up,
+        back: back,
+        near: near,
+        far: far,
+        perspective: perspective,
+        studio: studio,
+        clay: clay,
+        ambient: world_color,
+        lights: lights,
+    }
+    let mats = raster_collect_materials(e)
+    let draw_edges = job.wireframe || job.wire_overlay
+    let rendered_snap = false
+    if e.cached_snap is .Some(snap) {
+        if snap.meshes.len() > 0u64 {
+            rendered_snap = true
+            let si: u64 = 0u64
+            while si < snap.meshes.len() {
+                let em = snap.meshes[si]
+                let vis = em.visibility
+                let include = if em.is_instance_carrier || raster_doc_carrier_by_name(doc, em.name) {
+                    false
+                } else if vis == 0u32 {
+                    true
+                } else if (vis & 1u32) != 0u32 {
+                    true
+                } else {
+                    job.cycles_mode && (vis & 2u32) != 0u32
+                }
+                if include {
+                    raster_draw_evaluated(mut t, ctx, mats, em.positions, em.triangles, em.normals, em.material_indices, em.materials, em.transform, draw_edges)
+                }
+                si += 1u64
+            }
+        }
+    }
+    if !rendered_snap {
+        let oi: u64 = 0u64
+        while oi < doc.objects.len() {
+            let obj = doc.objects[oi]
+            if raster_obj_visible(obj) {
+                let is_pc = ba_commands.jv.eq_ci(obj.obj_type, "POINTCLOUD") || obj.data_kind == ba_commands.dom.Kind.PointCloud
+                if !is_pc {
+                    let is_mesh = ba_commands.jv.eq_ci(obj.obj_type, "MESH") || obj.data_kind == ba_commands.dom.Kind.Mesh
+                    if is_mesh {
+                        let carrier = obj.idprops.contains(ba_commands.dom.INSTANCE_PROTO_PROP) || obj.idprops.contains(ba_commands.dom.INSTANCE_MESH_PROP) || obj.idprop_bytes.contains(ba_commands.dom.INSTANCE_PROTO_PROP) || obj.idprop_bytes.contains(ba_commands.dom.INSTANCE_MESH_PROP)
+                        if !carrier {
+                            let mi = raster_find_obj_mesh_index(doc, oi)
+                            if mi >= 0i64 {
+                                let world = raster_object_world(doc, oi)
+                                let slots = Vec.new<str>()
+                                if obj.material_slots.len() > 0u64 {
+                                    let k: u64 = 0u64
+                                    while k < obj.material_slots.len() {
+                                        slots.push(obj.material_slots[k].clone())
+                                        k += 1u64
+                                    }
+                                }
+                                raster_draw_mesh_index(mut t, ctx, mats, doc, mi, world, slots, obj.pass_index, draw_edges)
+                            }
+                        }
+                    }
+                }
+            }
+            oi += 1u64
+        }
+    }
+    let pi_obj: u64 = 0u64
+    while pi_obj < doc.objects.len() {
+        let obj = doc.objects[pi_obj]
+        if raster_obj_visible(obj) {
+            let is_pc = ba_commands.jv.eq_ci(obj.obj_type, "POINTCLOUD") || obj.data_kind == ba_commands.dom.Kind.PointCloud
+            if is_pc {
+                let pci = raster_find_pc_data(doc, pi_obj)
+                if pci >= 0i64 {
+                    let pc = doc.pointclouds[pci.to_u64()]
+                    let world = raster_object_world(doc, pi_obj)
+                    let proto_obj_name: Option<str> = match raster_nonempty(pc.instance_proto_object.clone()) {
+                        .Some(s) => .Some(s),
+                        .None => match raster_pc_prop_str(pc, ba_commands.dom.INSTANCE_PROTO_PROP) {
+                            .Some(s2) => raster_nonempty(.Some(s2)),
+                            .None => raster_nonempty(raster_obj_prop_str(obj, ba_commands.dom.INSTANCE_PROTO_PROP)),
+                        },
+                    }
+                    let proto_mesh_name: Option<str> = match raster_nonempty(pc.instance_proto_mesh.clone()) {
+                        .Some(s) => .Some(s),
+                        .None => match raster_pc_prop_str(pc, ba_commands.dom.INSTANCE_MESH_PROP) {
+                            .Some(s2) => raster_nonempty(.Some(s2)),
+                            .None => raster_nonempty(raster_obj_prop_str(obj, ba_commands.dom.INSTANCE_MESH_PROP)),
+                        },
+                    }
+                    let proto_mesh_idx: i64 = -1i64
+                    let proto_obj_idx: i64 = -1i64
+                    match proto_obj_name {
+                        .Some(po) => {
+                            let po_idx = raster_find_obj_by_name(doc, po)
+                            if po_idx >= 0i64 {
+                                let po_obj = doc.objects[po_idx.to_u64()]
+                                let po_is_mesh = ba_commands.jv.eq_ci(po_obj.obj_type, "MESH") || po_obj.data_kind == ba_commands.dom.Kind.Mesh
+                                if po_is_mesh {
+                                    let pmi = raster_find_obj_mesh_index(doc, po_idx.to_u64())
+                                    if pmi >= 0i64 {
+                                        proto_mesh_idx = pmi
+                                        proto_obj_idx = po_idx
+                                    }
+                                }
+                            }
+                        }
+                        .None => {},
+                    }
+                    if proto_mesh_idx < 0i64 {
+                        match proto_mesh_name {
+                            .Some(mn) => {
+                                let mmi = raster_find_mesh_by_name(doc, mn)
+                                if mmi >= 0i64 { proto_mesh_idx = mmi }
+                            }
+                            .None => {},
+                        }
+                    }
+                    if proto_mesh_idx < 0i64 {
+                        match proto_obj_name {
+                            .Some(po2) => {
+                                let mmi2 = raster_find_mesh_by_name(doc, po2)
+                                if mmi2 >= 0i64 { proto_mesh_idx = mmi2 }
+                            }
+                            .None => {},
+                        }
+                    }
+                    let slots = Vec.new<str>()
+                    if obj.material_slots.len() > 0u64 {
+                        let k: u64 = 0u64
+                        while k < obj.material_slots.len() {
+                            slots.push(obj.material_slots[k].clone())
+                            k += 1u64
+                        }
+                    } else if pc.materials.len() > 0u64 {
+                        let k: u64 = 0u64
+                        while k < pc.materials.len() {
+                            slots.push(pc.materials[k].clone())
+                            k += 1u64
+                        }
+                    } else if proto_obj_idx >= 0i64 {
+                        let po_obj = doc.objects[proto_obj_idx.to_u64()]
+                        let k: u64 = 0u64
+                        while k < po_obj.material_slots.len() {
+                            slots.push(po_obj.material_slots[k].clone())
+                            k += 1u64
+                        }
+                    }
+                    if proto_mesh_idx >= 0i64 {
+                        let tfs = Vec.new<[f32; 12]>()
+                        if pc.instance_transforms.len() > 0u64 {
+                            let k: u64 = 0u64
+                            while k < pc.instance_transforms.len() {
+                                tfs.push(pc.instance_transforms[k])
+                                k += 1u64
+                            }
+                        } else {
+                            let derived = raster_pc_instance_transforms(pc)
+                            let k: u64 = 0u64
+                            while k < derived.len() {
+                                tfs.push(derived[k])
+                                k += 1u64
+                            }
+                        }
+                        if tfs.len() == 0u64 && pc.positions.len() > 0u64 {
+                            let k: u64 = 0u64
+                            while k < pc.positions.len() {
+                                let p = pc.positions[k]
+                                tfs.push([
+                                    1.0f32, 0.0f32, 0.0f32, p[0],
+                                    0.0f32, 1.0f32, 0.0f32, p[1],
+                                    0.0f32, 0.0f32, 1.0f32, p[2],
+                                ])
+                                k += 1u64
+                            }
+                        }
+                        let k: u64 = 0u64
+                        while k < tfs.len() {
+                            let tf = tfs[k]
+                            let inst_world = ba_commands.math.Mat4.mul(world, ba_commands.math.Mat4.from_affine(tf))
+                            raster_draw_mesh_index(mut t, ctx, mats, doc, proto_mesh_idx, inst_world, slots, obj.pass_index, draw_edges)
+                            k += 1u64
+                        }
+                    }
+                    if pc.positions.len() > 0u64 {
+                        let has_proto = proto_mesh_idx >= 0i64
+                        let radii_len = pc.radii.len()
+                        if radii_len > 0u64 || !has_proto {
+                            let colors = raster_pc_point_colors(pc)
+                            let mat_name = raster_slot_name(slots, 0u64)
+                            let pmat = raster_lookup_mat(mats, mat_name)
+                            let wscale = raster_max_scale(world)
+                            let pi: u64 = 0u64
+                            while pi < pc.positions.len() {
+                                let rad_l = if pi < radii_len {
+                                    pc.radii[pi].to_f64()
+                                } else if !has_proto {
+                                    0.05
+                                } else {
+                                    0.0
+                                }
+                                if rad_l > 1e-9 {
+                                    let pl = pc.positions[pi]
+                                    let wp = raster_transform_point(world, [pl[0].to_f64(), pl[1].to_f64(), pl[2].to_f64()])
+                                    let rad = rad_l * if wscale > 1e-9 { wscale } else { 1.0 }
+                                    let base_opt: Option<[f32; 4]> = if pi < colors.len() { .Some(colors[pi]) } else { .None }
+                                    raster_draw_point(mut t, ctx, wp, rad, pmat, obj.pass_index, base_opt)
+                                }
+                                pi += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pi_obj += 1u64
+    }
+    let rgba = Vec.with_capacity<u8>(out_px * 4u64)
+    let color_out = job.color.clone()
+    let pix_i: u64 = 0u64
+    while pix_i < out_px {
+        let px = tonemap_pixel(t.linear[pix_i], color_out)
+        rgba.push(px[0])
+        rgba.push(px[1])
+        rgba.push(px[2])
+        rgba.push(px[3])
+        pix_i += 1u64
+    }
+    let depth_vec = Vec.new<f32>()
+    if job.need_depth {
+        let di: u64 = 0u64
+        while di < out_px {
+            depth_vec.push(t.zbuf[di])
+            di += 1u64
+        }
+    }
+    let aovs = Vec.new<(str, Vec<f32>)>()
+    if flags.depth {
+        let v = Vec.with_capacity<f32>(out_px)
+        let i: u64 = 0u64
+        while i < out_px {
+            v.push(t.zbuf[i])
+            i += 1u64
+        }
+        aovs.push(("Depth", v))
+    }
+    if flags.normal {
+        aovs.push(("Normal", t.normal_aov.clone()))
+    }
+    if flags.diffcol {
+        aovs.push(("DiffCol", t.albedo_aov.clone()))
+    }
+    if flags.emit {
+        aovs.push(("Emit", t.emit_aov.clone()))
+    }
+    if flags.indexob {
+        aovs.push(("IndexOB", t.index_aov.clone()))
+    }
+    if flags.mist {
+        let v = Vec.with_capacity<f32>(out_px)
+        let span = std.f64.max(far - near, 1e-9)
+        let i: u64 = 0u64
+        while i < out_px {
+            let z = t.zbuf[i].to_f64()
+            let m = if std.f64.is_finite(z) {
+                raster_clamp01((z - near) / span)
+            } else {
+                1.0
+            }
+            v.push(m.to_f32())
+            i += 1u64
+        }
+        aovs.push(("Mist", v))
+    }
+    if flags.combined {
+        let v = Vec.with_capacity<f32>(out_px * 4u64)
+        let i: u64 = 0u64
+        while i < out_px {
+            let c = t.linear[i]
+            v.push(c[0])
+            v.push(c[1])
+            v.push(c[2])
+            v.push(c[3])
+            i += 1u64
+        }
+        aovs.push(("Combined", v))
+    }
+    let out = ba_commands.dom.RenderOutput.default_output()
+    out.width = out_w.to_u32()
+    out.height = out_h.to_u32()
+    out.rgba = rgba
+    out.depth = depth_vec
+    out.linear = t.linear.clone()
+    out.aovs = aovs
+    out.frame = job.frame
+    out.revision = job.revision
+    out.samples = job.samples
+    out.render_ms = 0.0
+    out.elapsed_ms = 0.0
+    out.sync_ms = 0.0
+    out.kernel_compile_ms = 0.0
+    out.engine = job.engine.clone()
+    out.device = job.device.clone()
+    out.backend = "Software"
+    out.worker_pid = .None
+    out.warnings = Vec.new<str>()
+    out.degraded = false
+    .Ok(out)
+}
+
+pub fn render_preview(e: ba_commands.dom.NativeEngine, settings: ba_commands.dom.PreviewSettings, need_depth: bool) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
+    let info = raster_scene_info(e.doc)
+    let mode: u8 = match settings.preset {
+        .Workbench => 0u8,
+        .Wireframe => 1u8,
+        .Solid => 2u8,
+        .Material => 3u8,
+    }
+    let wb = mode == 0u8 || mode == 1u8
+    let wf = mode == 1u8
+    let clay = wb
+    let eng: str = if mode == 0u8 {
+        "workbench"
+    } else if mode == 1u8 {
+        "wireframe"
+    } else if mode == 2u8 {
+        "solid"
+    } else {
+        "material"
+    }
+    let border: Option<[f64; 4]> = if info.use_border { .Some(info.border) } else { .None }
+    let rev = match e.cached_snap {
+        .Some(s) => s.revision,
+        .None => e.snap_rev,
+    }
+    let job = RasterJob {
+        width: settings.width,
+        height: settings.height,
+        camera: settings.camera.clone(),
+        view_override: settings.view_matrix,
+        proj_override: settings.proj_matrix,
+        workbench: wb,
+        wireframe: wf,
+        wire_overlay: settings.wireframe_overlay,
+        clay: clay,
+        cycles_mode: false,
+        background: settings.background,
+        film_transparent: settings.film_transparent,
+        border: border,
+        crop_to_border: info.crop_to_border,
+        color: info.color.clone(),
+        passes: info.passes.clone(),
+        samples: settings.samples,
+        engine: eng,
+        device: "CPU",
+        frame: info.frame,
+        revision: rev,
+        need_depth: need_depth,
+    }
+    raster_render_job(e, job)
+}
+
+pub fn render_cycles_ref(e: ba_commands.dom.NativeEngine, cfg: ba_commands.dom.LiveConfig) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
+    let info = raster_scene_info(e.doc)
+    let border: Option<[f64; 4]> = match cfg.border.clone() {
+        .Some(b) => .Some([b[0].to_f64(), b[1].to_f64(), b[2].to_f64(), b[3].to_f64()]),
+        .None => .None,
+    }
+    let rev = match e.cached_snap {
+        .Some(s) => s.revision,
+        .None => e.snap_rev,
+    }
+    let job = RasterJob {
+        width: cfg.width,
+        height: cfg.height,
+        camera: cfg.camera.clone(),
+        view_override: cfg.view_matrix,
+        proj_override: cfg.proj_matrix,
+        workbench: false,
+        wireframe: false,
+        wire_overlay: false,
+        clay: false,
+        cycles_mode: true,
+        background: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        film_transparent: cfg.film_transparent,
+        border: border,
+        crop_to_border: cfg.crop_to_border,
+        color: cfg.color.clone(),
+        passes: cfg.passes.clone(),
+        samples: cfg.samples,
+        engine: cfg.engine.clone(),
+        device: "CPU",
+        frame: info.frame,
+        revision: rev,
+        need_depth: true,
+    }
+    match raster_render_job(e, job) {
+        .Ok(out) => {
+            out.backend = "reference_raster"
+            out.device = "CPU"
+            out.engine = cfg.engine.clone()
+            out.samples = cfg.samples
+            if cfg.device.len() > 0u64 && cfg.device != "AUTO" && cfg.device != "CPU" {
+                out.warnings.push("CoreSvc.Memory reference rasterizer rendered on CPU instead of requested device '${cfg.device}'; provide a live CoreSvc layer for Cycles GPU rendering.")
+                out.degraded = true
+            }
+            .Ok(out)
+        },
+        .Err(err) => .Err(err),
+    }
+}

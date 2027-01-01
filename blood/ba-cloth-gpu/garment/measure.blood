@@ -1,0 +1,1316 @@
+namespace ba_cloth_gpu.garment.measure
+
+// Exact quality measures of a frame, on the CPU. Triangle and vertex ids are
+// those of the points that the simulation advance returns.
+//
+// Whether two triangles cross is decided from the given f32 coordinates
+// without rounding, so a count of zero is a proof and not a tolerance.
+
+/// Order statistics of a set of values. All zero for an empty set.
+@derive(Copy, Eq, Show)
+pub struct Spread {
+    pub min: f32
+    pub p01: f32
+    pub p50: f32
+    pub p99: f32
+    pub max: f32
+}
+
+pub fn Spread.default() -> Spread {
+    Spread { min: 0.0f32, p01: 0.0f32, p50: 0.0f32, p99: 0.0f32, max: 0.0f32 }
+}
+
+pub fn Spread.new(move values: Vec<f32>) -> Spread {
+    values.sort_by { a, b => ba_cloth_gpu.f32_cmp(a, b) }
+    if values.len() == 0u64 {
+        return Spread.default()
+    }
+    let last = values.len() - 1u64
+    let last_f = last.to_f64()
+    let r01 = std.f64.round(0.01f64 * last_f).to_u64()
+    let r50 = std.f64.round(0.5f64 * last_f).to_u64()
+    let r99 = std.f64.round(0.99f64 * last_f).to_u64()
+    Spread {
+        min: values[0u64],
+        p01: values[r01],
+        p50: values[r50],
+        p99: values[r99],
+        max: values[last],
+    }
+}
+
+/// Larger of the two 1 % tails, such as "strain p99 both ways".
+pub fn Spread.p99_both_ways(s: Spread) -> f32 {
+    std.f32.max(s.p99, -s.p01)
+}
+
+/// Relative change against the rest shape: 0.01 is 1 % longer, -0.01 shorter.
+@derive(Eq, Show)
+pub struct Strain {
+    pub warp: Spread
+    pub weft: Spread
+    /// Sine of the change of the right angle between warp and weft.
+    pub shear: Spread
+    pub area: Spread
+    /// Sides of all triangles.
+    pub edge: Spread
+}
+
+pub fn Strain.default() -> Strain {
+    Strain {
+        warp: Spread.default(),
+        weft: Spread.default(),
+        shear: Spread.default(),
+        area: Spread.default(),
+        edge: Spread.default(),
+    }
+}
+
+/// How a cloth bends. A crisp fabric turns in few places, rubber everywhere.
+@derive(Copy, Eq, Show)
+pub struct Folds {
+    /// Unsigned angle between neighbouring triangles, radians.
+    pub angle: Spread
+    /// That angle over the distance it is spread across, 1/m.
+    pub curvature: Spread
+    /// Share of all bending, angle times edge length, in the sharpest 5 % of the edges.
+    pub sharpness: f32
+}
+
+pub fn Folds.default() -> Folds {
+    Folds {
+        angle: Spread.default(),
+        curvature: Spread.default(),
+        sharpness: 0.0f32,
+    }
+}
+
+/// Contact violations of a cloth against one closed body.
+@derive(Eq)
+pub struct Penetration {
+    /// Cloth vertices strictly inside.
+    pub vertices: Vec<u32>
+    /// Distance of the deepest of them from the surface, m.
+    pub depth: f32
+    /// Cloth edges that meet the surface.
+    pub edges: Vec<[u32; 2]>
+    /// Cloth triangle and body triangle that meet. Also finds a body corner
+    /// that pierces a cloth triangle between its edges.
+    pub triangles: Vec<[u32; 2]>
+}
+
+pub fn Penetration.default() -> Penetration {
+    Penetration {
+        vertices: Vec.new<u32>(),
+        depth: 0.0f32,
+        edges: Vec.new<[u32; 2]>(),
+        triangles: Vec.new<[u32; 2]>(),
+    }
+}
+
+pub fn Penetration.is_clear(p: Penetration) -> bool {
+    p.vertices.is_empty() && p.edges.is_empty() && p.triangles.is_empty()
+}
+
+/// Motion between two frames, with velocities as differences over dt.
+@derive(Copy, Eq, Show)
+pub struct Motion {
+    /// J
+    pub kinetic: f64
+    /// kg m/s
+    pub momentum: [f64; 3]
+    /// About the centre of mass, kg m^2/s.
+    pub angular: [f64; 3]
+}
+
+pub fn Motion.default() -> Motion {
+    Motion {
+        kinetic: 0.0f64,
+        momentum: [0.0f64, 0.0f64, 0.0f64],
+        angular: [0.0f64, 0.0f64, 0.0f64],
+    }
+}
+
+/// Rest data of all garments of a simulation, in its numbering.
+pub struct Cloth {
+    pub triangles: Vec<[u32; 3]>
+    /// Flat rest shape in metres, x weft and y warp, elastic applied, once all
+    /// seams have closed.
+    pub corners: Vec<[[f32; 2]; 3]>
+    /// kg per vertex, also of pinned ones.
+    pub masses: Vec<f32>
+    /// Vertices sewn together.
+    pub seams: Vec<[u32; 2]>
+}
+
+pub struct Quality {
+    pub strain: Strain
+    pub folds: Folds
+    /// Pairs of cloth triangles that cross.
+    pub crossings: Vec<[u32; 2]>
+    /// One entry per body.
+    pub bodies: Vec<Penetration>
+}
+
+pub fn Cloth.new(garments: [ba_cloth_gpu.garment.Garment]) -> Cloth fails { ba_cloth_gpu.Error } {
+    // Vertices as given, whether or not their seams have closed.
+    let total = 0u64
+    let gi = 0u64
+    while gi < garments.len() {
+        let si = 0u64
+        while si < garments[gi].seams.len() {
+            total += garments[gi].seams[si].pairs.len()
+            si += 1u64
+        }
+        gi += 1u64
+    }
+    let apart = Vec.filled<bool>(total, false)
+    let a = ba_cloth_gpu.garment.Assembly.sewn(garments, apart)?
+    let closed = Vec.filled<bool>(total, true)
+    let a_all = ba_cloth_gpu.garment.Assembly.sewn(garments, closed)?
+    msr_check_faces(a.triangles.view_of(), a.positions.len(), "cloth")?
+    msr_check_faces(a_all.triangles.view_of(), a_all.positions.len(), "cloth")?
+    let corners = a_all.corners
+    let masses = Vec.with_capacity<f32>(a.inverse_mass.len())
+    let mi = 0u64
+    while mi < a.inverse_mass.len() {
+        masses.push(1.0f32 / a.inverse_mass[mi])
+        mi += 1u64
+    }
+    let seams = Vec.with_capacity<[u32; 2]>(a.seams.len())
+    let si = 0u64
+    while si < a.seams.len() {
+        let ids = a.seams[si].ids
+        seams.push(ids)
+        si += 1u64
+    }
+    let triangles = a.triangles
+    Cloth {
+        triangles: triangles,
+        corners: corners,
+        masses: masses,
+        seams: seams,
+    }
+}
+
+/// Everything about one frame. The bodies are given in their pose of that frame.
+pub fn Cloth.quality(c: Cloth, points: [[f32; 3]], bodies: [ba_cloth_gpu.garment.Body]) -> Quality fails { ba_cloth_gpu.Error } {
+    ba_cloth_gpu.check_points(points, c.masses.len())?
+    msr_check_faces(c.triangles.view_of(), points.len(), "cloth")?
+    for body in bodies {
+        msr_check_faces(body.triangles.view_of(), body.positions.len(), "body")?
+    }
+    let st = strain(points, c.triangles, c.corners)
+    let fo = folds(points, c.triangles)
+    let cr = crossings(points, c.triangles, c.seams)
+    let ps = Vec.with_capacity<Penetration>(bodies.len())
+    let bi = 0u64
+    while bi < bodies.len() {
+        let p = penetration(points, c.triangles, bodies[bi].positions, bodies[bi].triangles)?
+        ps.push(p)
+        bi += 1u64
+    }
+    Quality {
+        strain: st,
+        folds: fo,
+        crossings: cr,
+        bodies: ps,
+    }
+}
+
+/// Pairs of triangles that share a point, sorted, first id lower. Touching
+/// counts, also of two triangles in one plane: cloth has a thickness.
+///
+/// Left out are pairs with a common vertex, where vertices joined by seams
+/// are one and the same, and pairs in which both triangles have collapsed to a
+/// line, which strain reports as an area strain of -1.
+pub fn crossings(points: [[f32; 3]], triangles: [[u32; 3]], seams: [[u32; 2]]) -> Vec<[u32; 2]> {
+    if !msr_faces_within(triangles, points.len()) {
+        return Vec.new<[u32; 2]>()
+    }
+    for s in seams {
+        if s[0u64].to_u64() >= points.len() || s[1u64].to_u64() >= points.len() {
+            return Vec.new<[u32; 2]>()
+        }
+    }
+    let joined = Vec.with_capacity<u32>(points.len())
+    let k = 0u64
+    while k < points.len() {
+        joined.push(k.to_u32())
+        k += 1u64
+    }
+    let si = 0u64
+    while si < seams.len() {
+        let s = seams[si]
+        let ra = msr_root(mut joined, s[0])
+        let rb = msr_root(mut joined, s[1])
+        let lo = std.num.min(ra, rb)
+        let hi = std.num.max(ra, rb)
+        joined[hi.to_u64()] = lo
+        si += 1u64
+    }
+    let ids = Vec.with_capacity<[u32; 3]>(triangles.len())
+    let ti = 0u64
+    while ti < triangles.len() {
+        let t = triangles[ti]
+        let r0 = msr_root(mut joined, t[0])
+        let r1 = msr_root(mut joined, t[1])
+        let r2 = msr_root(mut joined, t[2])
+        ids.push([r0, r1, r2])
+        ti += 1u64
+    }
+    let tree = msr_tree_new(points, triangles)
+    let out = Vec.new<[u32; 2]>()
+    let cand = Vec.new<u32>()
+    let i = 0u64
+    while i < triangles.len() {
+        let t = msr_corners(points, triangles[i])
+        msr_tree_collect(tree, msr_bounds_of_tri(t), mut cand)
+        for j in cand {
+            if j.to_u64() > i && !msr_shares_vertex(ids[i], ids[j.to_u64()])
+                && msr_triangles_meet(t, msr_corners(points, triangles[j.to_u64()])) {
+                out.push([i.to_u32(), j])
+            }
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b => msr_pair_cmp(a, b) }
+    out
+}
+
+/// Cloth against a closed body with outward triangles. Touching the surface
+/// counts for edges and triangles, a vertex on it is not inside.
+pub fn penetration(
+    points: [[f32; 3]],
+    triangles: [[u32; 3]],
+    body: [[f32; 3]],
+    shell: [[u32; 3]],
+) -> Penetration fails { ba_cloth_gpu.Error } {
+    msr_check_faces(triangles, points.len(), "cloth")?
+    msr_check_faces(shell, body.len(), "body")?
+    let sides = Vec.with_capacity<msr_BodySide>(shell.len() * 3u64)
+    let fi = 0u64
+    while fi < shell.len() {
+        let f = shell[fi]
+        let a = f[0]
+        let b = f[1]
+        let c = f[2]
+        sides.push(msr_body_side(a, b))
+        sides.push(msr_body_side(b, c))
+        sides.push(msr_body_side(c, a))
+        fi += 1u64
+    }
+    sides.sort_by { x, y => msr_body_side_cmp(x, y) }
+    let i = 0u64
+    while i < sides.len() {
+        let a0 = sides[i].a
+        let b0 = sides[i].b
+        let j = i
+        let mut_sum = 0i32
+        while j < sides.len() && sides[j].a == a0 && sides[j].b == b0 {
+            mut_sum += sides[j].orient
+            j += 1u64
+        }
+        if mut_sum != 0i32 {
+            fail ba_cloth_gpu.err("the body is open at edge ${a0}-${b0}")
+        }
+        i = j
+    }
+    let tree = msr_tree_new(body, shell)
+    let vertices = Vec.new<u32>()
+    let depth = 0.0f64
+    let pi = 0u64
+    while pi < points.len() {
+        let p = points[pi]
+        if msr_tree_winding(tree, body, shell, p) != 0i32 {
+            let d = msr_tree_distance(tree, body, shell, p)
+            vertices.push(pi.to_u32())
+            depth = std.f64.max(depth, d)
+        }
+        pi += 1u64
+    }
+    let edge_list = Vec.new<[u32; 2]>()
+    let ti = 0u64
+    while ti < triangles.len() {
+        let t = triangles[ti]
+        let a = t[0]
+        let b = t[1]
+        let c = t[2]
+        edge_list.push(msr_edge(a, b))
+        edge_list.push(msr_edge(b, c))
+        edge_list.push(msr_edge(c, a))
+        ti += 1u64
+    }
+    edge_list.sort_by { a, b => msr_pair_cmp(a, b) }
+    let unique_edges = Vec.new<[u32; 2]>()
+    let ei = 0u64
+    while ei < edge_list.len() {
+        let e = edge_list[ei]
+        let keep = true
+        if unique_edges.len() != 0u64 {
+            let prev = unique_edges[unique_edges.len() - 1u64]
+            if prev[0] == e[0] && prev[1] == e[1] {
+                keep = false
+            }
+        }
+        if keep {
+            unique_edges.push(e)
+        }
+        ei += 1u64
+    }
+    let edges = Vec.new<[u32; 2]>()
+    let cand = Vec.new<u32>()
+    let ui = 0u64
+    while ui < unique_edges.len() {
+        let edge = unique_edges[ui]
+        let p = points[edge[0].to_u64()]
+        let q = points[edge[1].to_u64()]
+        let meets = false
+        msr_tree_collect(tree, msr_bounds_of_pq(p, q), mut cand)
+        for t in cand {
+            if msr_segment_meets(p, q, msr_corners(body, shell[t.to_u64()])) {
+                meets = true
+                break
+            }
+        }
+        if meets {
+            edges.push(edge)
+        }
+        ui += 1u64
+    }
+    let pairs = Vec.new<[u32; 2]>()
+    let i2 = 0u64
+    while i2 < triangles.len() {
+        let t = msr_corners(points, triangles[i2])
+        msr_tree_collect(tree, msr_bounds_of_tri(t), mut cand)
+        for j in cand {
+            if msr_triangles_meet(t, msr_corners(body, shell[j.to_u64()])) {
+                pairs.push([i2.to_u32(), j])
+            }
+        }
+        i2 += 1u64
+    }
+    pairs.sort_by { a, b => msr_pair_cmp(a, b) }
+    Penetration {
+        depth: depth.to_f32(),
+        vertices: vertices,
+        edges: edges,
+        triangles: pairs,
+    }
+}
+
+/// The flat corners of every triangle in metres, x weft and y warp.
+pub fn strain(points: [[f32; 3]], triangles: [[u32; 3]], rest: [[[f32; 2]; 3]]) -> Strain {
+    assert(triangles.len() == rest.len())
+    if !msr_faces_within(triangles, points.len()) {
+        return Strain.default()
+    }
+    let warps = Vec.new<f32>()
+    let wefts = Vec.new<f32>()
+    let shears = Vec.new<f32>()
+    let areas = Vec.new<f32>()
+    let edges = Vec.new<f32>()
+    let ti = 0u64
+    while ti < triangles.len() {
+        let t = triangles[ti]
+        let flat = rest[ti]
+        let cr = msr_corners(points, t)
+        let a = msr_d3_from_point(cr[0])
+        let b = msr_d3_from_point(cr[1])
+        let c = msr_d3_from_point(cr[2])
+        let ra = msr_d2_from_flat(flat[0])
+        let rb = msr_d2_from_flat(flat[1])
+        let rc = msr_d2_from_flat(flat[2])
+        let e = ba_cloth_gpu.d2_sub(rb, ra)
+        let f = ba_cloth_gpu.d2_sub(rc, ra)
+        let det = e[0u64] * f[1u64] - e[1u64] * f[0u64]
+        let p = ba_cloth_gpu.d3_sub(b, a)
+        let q = ba_cloth_gpu.d3_sub(c, a)
+        let weft_num = ba_cloth_gpu.d3_sub(
+            ba_cloth_gpu.d3_scale(p, f[1u64]),
+            ba_cloth_gpu.d3_scale(q, e[1u64]),
+        )
+        let weft = ba_cloth_gpu.d3_div_s(weft_num, det)
+        let warp_num = ba_cloth_gpu.d3_sub(
+            ba_cloth_gpu.d3_scale(q, e[0u64]),
+            ba_cloth_gpu.d3_scale(p, f[0u64]),
+        )
+        let warp = ba_cloth_gpu.d3_div_s(warp_num, det)
+        let wl = ba_cloth_gpu.d3_len(warp)
+        let fl = ba_cloth_gpu.d3_len(weft)
+        let lengths = wl * fl
+        let shear = if lengths > 0.0f64 {
+            ba_cloth_gpu.d3_dot(warp, weft) / lengths
+        } else {
+            0.0f64
+        }
+        let area = ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_cross(warp, weft)) - 1.0f64
+        warps.push((wl - 1.0f64).to_f32())
+        wefts.push((fl - 1.0f64).to_f32())
+        shears.push(shear.to_f32())
+        areas.push(area.to_f32())
+        edges.push((ba_cloth_gpu.d3_len(p) / ba_cloth_gpu.d2_len(e) - 1.0f64).to_f32())
+        edges.push((ba_cloth_gpu.d3_len(ba_cloth_gpu.d3_sub(c, b)) / ba_cloth_gpu.d2_len(ba_cloth_gpu.d2_sub(rc, rb)) - 1.0f64).to_f32())
+        edges.push((ba_cloth_gpu.d3_len(q) / ba_cloth_gpu.d2_len(f) - 1.0f64).to_f32())
+        ti += 1u64
+    }
+    Strain {
+        warp: Spread.new(move warps),
+        weft: Spread.new(move wefts),
+        shear: Spread.new(move shears),
+        area: Spread.new(move areas),
+        edge: Spread.new(move edges),
+    }
+}
+
+pub fn folds(points: [[f32; 3]], triangles: [[u32; 3]]) -> Folds {
+    if !msr_faces_within(triangles, points.len()) {
+        return Folds.default()
+    }
+    let sides = Vec.with_capacity<msr_FoldSide>(triangles.len() * 3u64)
+    let ti = 0u64
+    while ti < triangles.len() {
+        let t = triangles[ti]
+        let a = t[0]
+        let b = t[1]
+        let c = t[2]
+        sides.push(msr_fold_side(a, b, c))
+        sides.push(msr_fold_side(b, c, a))
+        sides.push(msr_fold_side(c, a, b))
+        ti += 1u64
+    }
+    sides.sort_by { x, y => msr_fold_side_cmp(x, y) }
+    let angles = Vec.new<f32>()
+    let curvatures = Vec.new<f32>()
+    let bends = Vec.new<(f32, f64)>()
+    let i = 0u64
+    while i < sides.len() {
+        let a0 = sides[i].a
+        let b0 = sides[i].b
+        let j = i
+        while j < sides.len() && sides[j].a == a0 && sides[j].b == b0 {
+            j += 1u64
+        }
+        if j - i == 2u64 {
+            let first = sides[i]
+            let second = sides[i + 1u64]
+            let a = points[first.a.to_u64()]
+            let b = points[first.b.to_u64()]
+            let c = points[first.c.to_u64()]
+            let d = points[second.c.to_u64()]
+            let length = ba_cloth_gpu.v3_dist(a, b)
+            let ba = ba_cloth_gpu.v3_sub(b, a)
+            let across = ba_cloth_gpu.v3_len(ba_cloth_gpu.v3_cross(ba, ba_cloth_gpu.v3_sub(c, a)))
+                + ba_cloth_gpu.v3_len(ba_cloth_gpu.v3_cross(ba, ba_cloth_gpu.v3_sub(d, a)))
+            let angle = std.f32.abs(ba_cloth_gpu.garment.fold_angle(a, b, c, d))
+            angles.push(angle)
+            if across > 0.0f32 {
+                curvatures.push((2.0f32 * angle) * length / across)
+            }
+            bends.push((angle, angle.to_f64() * length.to_f64()))
+        }
+        i = j
+    }
+    bends.sort_by { x, y =>
+        let o = ba_cloth_gpu.f32_cmp(y.0, x.0)
+        if o is .Equal {
+            ba_cloth_gpu.f64_cmp(y.1, x.1)
+        } else {
+            o
+        }
+    }
+    let total = 0.0f64
+    let bi = 0u64
+    while bi < bends.len() {
+        total += bends[bi].1
+        bi += 1u64
+    }
+    let sharp_count = ba_cloth_gpu.div_ceil_u64(bends.len(), 20u64)
+    let sharp = 0.0f64
+    let si = 0u64
+    while si < sharp_count {
+        sharp += bends[si].1
+        si += 1u64
+    }
+    let sharpness = if total > 0.0f64 {
+        (sharp / total).to_f32()
+    } else {
+        0.0f32
+    }
+    Folds {
+        angle: Spread.new(move angles),
+        curvature: Spread.new(move curvatures),
+        sharpness: sharpness,
+    }
+}
+
+pub fn motion(before: [[f32; 3]], after: [[f32; 3]], masses: [f32], dt: f32) -> Motion {
+    assert(before.len() == after.len() && before.len() == masses.len())
+    let mass = 0.0f64
+    let i = 0u64
+    while i < before.len() {
+        mass += masses[i].to_f64()
+        i += 1u64
+    }
+    let center_sum = [0.0f64, 0.0f64, 0.0f64]
+    i = 0u64
+    while i < before.len() {
+        let p = msr_d3_from_point(before[i])
+        let q = msr_d3_from_point(after[i])
+        let x = ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_add(p, q), 0.5f64)
+        let m = masses[i].to_f64()
+        center_sum = ba_cloth_gpu.d3_add(center_sum, ba_cloth_gpu.d3_scale(x, m))
+        i += 1u64
+    }
+    let center = ba_cloth_gpu.d3_div_s(center_sum, mass)
+    let momentum = [0.0f64, 0.0f64, 0.0f64]
+    let dt_f = dt.to_f64()
+    i = 0u64
+    while i < before.len() {
+        let p = msr_d3_from_point(before[i])
+        let q = msr_d3_from_point(after[i])
+        let v = ba_cloth_gpu.d3_div_s(ba_cloth_gpu.d3_sub(q, p), dt_f)
+        let m = masses[i].to_f64()
+        momentum = ba_cloth_gpu.d3_add(momentum, ba_cloth_gpu.d3_scale(v, m))
+        i += 1u64
+    }
+    let kinetic = 0.0f64
+    i = 0u64
+    while i < before.len() {
+        let p = msr_d3_from_point(before[i])
+        let q = msr_d3_from_point(after[i])
+        let v = ba_cloth_gpu.d3_div_s(ba_cloth_gpu.d3_sub(q, p), dt_f)
+        let m = masses[i].to_f64()
+        kinetic += (0.5f64 * m) * ba_cloth_gpu.d3_len2(v)
+        i += 1u64
+    }
+    let angular = [0.0f64, 0.0f64, 0.0f64]
+    i = 0u64
+    while i < before.len() {
+        let p = msr_d3_from_point(before[i])
+        let q = msr_d3_from_point(after[i])
+        let x = ba_cloth_gpu.d3_scale(ba_cloth_gpu.d3_add(p, q), 0.5f64)
+        let v = ba_cloth_gpu.d3_div_s(ba_cloth_gpu.d3_sub(q, p), dt_f)
+        let m = masses[i].to_f64()
+        let cross = ba_cloth_gpu.d3_cross(
+            ba_cloth_gpu.d3_sub(x, center),
+            ba_cloth_gpu.d3_scale(v, m),
+        )
+        angular = ba_cloth_gpu.d3_add(angular, cross)
+        i += 1u64
+    }
+    Motion {
+        kinetic: kinetic,
+        momentum: momentum,
+        angular: angular,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn msr_d3_from_point(p: [f32; 3]) -> [f64; 3] {
+    [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]
+}
+
+priv fn msr_d2_from_flat(p: [f32; 2]) -> [f64; 2] {
+    [p[0u64].to_f64(), p[1u64].to_f64()]
+}
+
+priv fn msr_corners(points: [[f32; 3]], t: [u32; 3]) -> [[f32; 3]; 3] {
+    [points[t[0u64].to_u64()], points[t[1u64].to_u64()], points[t[2u64].to_u64()]]
+}
+
+priv fn msr_edge(a: u32, b: u32) -> [u32; 2] {
+    [std.num.min(a, b), std.num.max(a, b)]
+}
+
+priv fn msr_faces_within(triangles: [[u32; 3]], count: u64) -> bool {
+    for t in triangles {
+        if t[0u64].to_u64() >= count || t[1u64].to_u64() >= count || t[2u64].to_u64() >= count {
+            return false
+        }
+    }
+    true
+}
+
+priv fn msr_check_faces(triangles: [[u32; 3]], count: u64, label: str) fails { ba_cloth_gpu.Error } {
+    if !msr_faces_within(triangles, count) {
+        fail ba_cloth_gpu.err("${label} triangle index out of range")
+    }
+}
+
+priv fn msr_pair_cmp(a: [u32; 2], b: [u32; 2]) -> std.Ordering {
+    if a[0u64] != b[0u64] {
+        return if a[0u64] < b[0u64] { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a[1u64] != b[1u64] {
+        return if a[1u64] < b[1u64] { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+priv fn msr_root(mut joined: [u32], v0: u32) -> u32 {
+    let v = v0
+    while joined[v.to_u64()] != v {
+        let jv = joined[v.to_u64()]
+        joined[v.to_u64()] = joined[jv.to_u64()]
+        v = joined[v.to_u64()]
+    }
+    v
+}
+
+priv fn msr_shares_vertex(a: [u32; 3], b: [u32; 3]) -> bool {
+    let i = 0u64
+    while i < 3u64 {
+        let v = a[i]
+        let j = 0u64
+        while j < 3u64 {
+            if b[j] == v {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn msr_f32_min_glam(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn msr_f32_max_glam(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn msr_clamp_d3_glam(v: f64, lo: f64, hi: f64) -> f64 {
+    let m = if v > lo { v } else { lo }
+    if m < hi { m } else { hi }
+}
+
+priv fn msr_clamp_unit(v: f64) -> f64 {
+    if v < 0.0f64 {
+        0.0f64
+    } else if v > 1.0f64 {
+        1.0f64
+    } else {
+        v
+    }
+}
+
+@derive(Copy)
+priv struct msr_Bounds {
+    priv low: [f32; 3]
+    priv high: [f32; 3]
+}
+
+priv fn msr_bounds_add_point(b: msr_Bounds, p: [f32; 3]) -> msr_Bounds {
+    msr_Bounds {
+        low: [
+            msr_f32_min_glam(b.low[0u64], p[0u64]),
+            msr_f32_min_glam(b.low[1u64], p[1u64]),
+            msr_f32_min_glam(b.low[2u64], p[2u64]),
+        ],
+        high: [
+            msr_f32_max_glam(b.high[0u64], p[0u64]),
+            msr_f32_max_glam(b.high[1u64], p[1u64]),
+            msr_f32_max_glam(b.high[2u64], p[2u64]),
+        ],
+    }
+}
+
+priv fn msr_bounds_of_tri(t: [[f32; 3]; 3]) -> msr_Bounds {
+    let first = t[0u64]
+    let b = msr_Bounds { low: first, high: first }
+    let b1 = msr_bounds_add_point(b, t[0u64])
+    let b2 = msr_bounds_add_point(b1, t[1u64])
+    msr_bounds_add_point(b2, t[2u64])
+}
+
+priv fn msr_bounds_of_pq(p: [f32; 3], q: [f32; 3]) -> msr_Bounds {
+    let b = msr_Bounds { low: p, high: p }
+    let b1 = msr_bounds_add_point(b, p)
+    msr_bounds_add_point(b1, q)
+}
+
+priv fn msr_bounds_union(a: msr_Bounds, b: msr_Bounds) -> msr_Bounds {
+    msr_Bounds {
+        low: [
+            msr_f32_min_glam(a.low[0u64], b.low[0u64]),
+            msr_f32_min_glam(a.low[1u64], b.low[1u64]),
+            msr_f32_min_glam(a.low[2u64], b.low[2u64]),
+        ],
+        high: [
+            msr_f32_max_glam(a.high[0u64], b.high[0u64]),
+            msr_f32_max_glam(a.high[1u64], b.high[1u64]),
+            msr_f32_max_glam(a.high[2u64], b.high[2u64]),
+        ],
+    }
+}
+
+priv fn msr_bounds_meets(a: msr_Bounds, b: msr_Bounds) -> bool {
+    a.low[0u64] <= b.high[0u64]
+        && a.low[1u64] <= b.high[1u64]
+        && a.low[2u64] <= b.high[2u64]
+        && b.low[0u64] <= a.high[0u64]
+        && b.low[1u64] <= a.high[1u64]
+        && b.low[2u64] <= a.high[2u64]
+}
+
+priv fn msr_bounds_distance_squared(b: msr_Bounds, p: [f64; 3]) -> f64 {
+    let nearest = [
+        msr_clamp_d3_glam(p[0u64], b.low[0u64].to_f64(), b.high[0u64].to_f64()),
+        msr_clamp_d3_glam(p[1u64], b.low[1u64].to_f64(), b.high[1u64].to_f64()),
+        msr_clamp_d3_glam(p[2u64], b.low[2u64].to_f64(), b.high[2u64].to_f64()),
+    ]
+    ba_cloth_gpu.d3_len2(ba_cloth_gpu.d3_sub(nearest, p))
+}
+
+@derive(Copy)
+priv struct msr_Node {
+    priv bounds: msr_Bounds
+    /// A leaf holds order[first..first + count]. Otherwise the children are
+    /// the next node and first.
+    priv first: u32
+    priv count: u32
+}
+
+priv struct msr_Tree {
+    priv nodes: Vec<msr_Node>
+    priv order: Vec<u32>
+}
+
+@derive(Copy)
+priv struct msr_BodySide {
+    priv a: u32
+    priv b: u32
+    priv orient: i32
+}
+
+priv fn msr_body_side(a: u32, b: u32) -> msr_BodySide {
+    msr_BodySide {
+        a: std.num.min(a, b),
+        b: std.num.max(a, b),
+        orient: if a < b { 1i32 } else { -1i32 },
+    }
+}
+
+priv fn msr_body_side_cmp(x: msr_BodySide, y: msr_BodySide) -> std.Ordering {
+    if x.a != y.a {
+        return if x.a < y.a { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if x.b != y.b {
+        return if x.b < y.b { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if x.orient != y.orient {
+        return if x.orient < y.orient { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+@derive(Copy)
+priv struct msr_FoldSide {
+    priv a: u32
+    priv b: u32
+    priv flip: bool
+    priv c: u32
+}
+
+priv fn msr_fold_side(a: u32, b: u32, c: u32) -> msr_FoldSide {
+    msr_FoldSide {
+        a: std.num.min(a, b),
+        b: std.num.max(a, b),
+        flip: a > b,
+        c: c,
+    }
+}
+
+priv fn msr_fold_side_cmp(x: msr_FoldSide, y: msr_FoldSide) -> std.Ordering {
+    if x.a != y.a {
+        return if x.a < y.a { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if x.b != y.b {
+        return if x.b < y.b { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if x.flip != y.flip {
+        return if !x.flip { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if x.c != y.c {
+        return if x.c < y.c { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+priv fn msr_tree_new(points: [[f32; 3]], triangles: [[u32; 3]]) -> msr_Tree {
+    let boxes = Vec.with_capacity<msr_Bounds>(triangles.len())
+    let ti = 0u64
+    while ti < triangles.len() {
+        boxes.push(msr_bounds_of_tri(msr_corners(points, triangles[ti])))
+        ti += 1u64
+    }
+    let order = Vec.with_capacity<u32>(triangles.len())
+    let n = triangles.len().to_u32()
+    let k = 0u64
+    while k < n.to_u64() {
+        order.push(k.to_u32())
+        k += 1u64
+    }
+    let tree = msr_Tree { nodes: Vec.new<msr_Node>(), order: order }
+    if triangles.len() != 0u64 {
+        msr_tree_split(mut tree, boxes, 0u64, triangles.len())
+    }
+    tree
+}
+
+priv fn msr_split_less(i: u32, j: u32, boxes: [msr_Bounds], axis: u64) -> std.Ordering {
+    let ai = i.to_u64()
+    let bi = j.to_u64()
+    let ci = boxes[ai].low[axis] + boxes[ai].high[axis]
+    let cj = boxes[bi].low[axis] + boxes[bi].high[axis]
+    let o = ba_cloth_gpu.f32_cmp(ci, cj)
+    if !(o is .Equal) {
+        return o
+    }
+    if i < j {
+        std.Ordering.Less
+    } else if i > j {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn msr_tree_split(mut tree: msr_Tree, boxes: [msr_Bounds], start: u64, end: u64) {
+    let count = end - start
+    let b = boxes[tree.order[start].to_u64()]
+    let k = start + 1u64
+    let bounds = b
+    while k < end {
+        bounds = msr_bounds_union(bounds, boxes[tree.order[k].to_u64()])
+        k += 1u64
+    }
+    let index = tree.nodes.len()
+    tree.nodes.push(msr_Node {
+        bounds: bounds,
+        first: start.to_u32(),
+        count: count.to_u32(),
+    })
+    if count <= 4u64 {
+        return
+    }
+    let size = ba_cloth_gpu.v3_sub(bounds.high, bounds.low)
+    let axis = 0u64
+    let b_axis = 1u64
+    while b_axis < 3u64 {
+        if size[b_axis] > size[axis] {
+            axis = b_axis
+        }
+        b_axis += 1u64
+    }
+    let half = count / 2u64
+    let sub = Vec.with_capacity<u32>(count)
+    let q = start
+    while q < end {
+        sub.push(tree.order[q])
+        q += 1u64
+    }
+    sub.sort_by { i, j => msr_split_less(i, j, boxes, axis) }
+    q = 0u64
+    while q < count {
+        tree.order[start + q] = sub[q]
+        q += 1u64
+    }
+    msr_tree_split(mut tree, boxes, start, start + half)
+    tree.nodes[index].first = tree.nodes.len().to_u32()
+    tree.nodes[index].count = 0u32
+    msr_tree_split(mut tree, boxes, start + half, end)
+}
+
+priv fn msr_tree_collect(tree: msr_Tree, bounds: msr_Bounds, mut out: Vec<u32>) {
+    out.clear()
+    let stack = Vec.new<u64>()
+    stack.push(0u64)
+    while stack.len() != 0u64 {
+        let index = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if index >= tree.nodes.len() {
+            return
+        }
+        let node = tree.nodes[index]
+        if !msr_bounds_meets(node.bounds, bounds) {
+            continue
+        }
+        if node.count == 0u32 {
+            stack.push(node.first.to_u64())
+            stack.push(index + 1u64)
+            continue
+        }
+        let first = node.first.to_u64()
+        let end = first + node.count.to_u64()
+        let k = first
+        while k < end {
+            out.push(tree.order[k])
+            k += 1u64
+        }
+    }
+}
+
+/// Times the closed surface wraps around p, 0 outside. Counts the surface
+/// above p; an edge or corner straight above belongs to exactly one side
+/// because ahead is antisymmetric in the ends of an edge.
+priv fn msr_tree_winding(tree: msr_Tree, points: [[f32; 3]], triangles: [[u32; 3]], p: [f32; 3]) -> i32 {
+    let above = msr_Bounds {
+        low: p,
+        high: [p[0u64], p[1u64], std.f32.INFINITY],
+    }
+    let cand = Vec.new<u32>()
+    msr_tree_collect(tree, above, mut cand)
+    let winding = 0i32
+    let touches = false
+    for t in cand {
+        let cr = msr_corners(points, triangles[t.to_u64()])
+        let a = cr[0u64]
+        let b = cr[1u64]
+        let c = cr[2u64]
+        let facing = msr_ahead(a, b, p) + msr_ahead(b, c, p) + msr_ahead(c, a, p)
+        if facing != 0i32 {
+            let side = msr_orient3(a, b, c, p)
+            if side == 0i32 {
+                touches = true
+            }
+            if side == facing {
+                winding = winding + facing
+            }
+        }
+    }
+    if touches { 0i32 } else { winding }
+}
+
+priv fn msr_ahead(u: [f32; 3], v: [f32; 3], p: [f32; 3]) -> i32 {
+    if u[1u64] <= p[1u64] && p[1u64] < v[1u64] {
+        let side = msr_orient2([u[0u64], u[1u64]], [v[0u64], v[1u64]], [p[0u64], p[1u64]])
+        if side > 0i32 { 1i32 } else { 0i32 }
+    } else if v[1u64] <= p[1u64] && p[1u64] < u[1u64] {
+        let side = msr_orient2([u[0u64], u[1u64]], [v[0u64], v[1u64]], [p[0u64], p[1u64]])
+        if side < 0i32 { -1i32 } else { 0i32 }
+    } else {
+        0i32
+    }
+}
+
+priv fn msr_tree_distance(tree: msr_Tree, points: [[f32; 3]], triangles: [[u32; 3]], p0: [f32; 3]) -> f64 {
+    let p = msr_d3_from_point(p0)
+    let best = std.f64.INFINITY
+    let stack = Vec.new<u64>()
+    stack.push(0u64)
+    while stack.len() != 0u64 {
+        let index = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        let node = tree.nodes[index]
+        if msr_bounds_distance_squared(node.bounds, p) >= best {
+            continue
+        }
+        if node.count > 0u32 {
+            let first = node.first.to_u64()
+            let end = first + node.count.to_u64()
+            let k = first
+            while k < end {
+                let t = msr_corners(points, triangles[tree.order[k].to_u64()])
+                let tri = [
+                    msr_d3_from_point(t[0u64]),
+                    msr_d3_from_point(t[1u64]),
+                    msr_d3_from_point(t[2u64]),
+                ]
+                best = std.f64.min(best, msr_distance_squared(p, tri))
+                k += 1u64
+            }
+            continue
+        }
+        let near = index + 1u64
+        let far = node.first.to_u64()
+        let d_near = msr_bounds_distance_squared(tree.nodes[near].bounds, p)
+        let d_far = msr_bounds_distance_squared(tree.nodes[far].bounds, p)
+        if d_near <= d_far {
+            stack.push(far)
+            stack.push(near)
+        } else {
+            stack.push(near)
+            stack.push(far)
+        }
+    }
+    std.f64.sqrt(best)
+}
+
+priv fn msr_to_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let e = ba_cloth_gpu.d3_sub(b, a)
+    let t = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(p, a), e) / std.f64.max(ba_cloth_gpu.d3_len2(e), std.f64.MIN_POSITIVE)
+    let tc = msr_clamp_unit(t)
+    let proj = ba_cloth_gpu.d3_add(a, ba_cloth_gpu.d3_scale(e, tc))
+    ba_cloth_gpu.d3_len2(ba_cloth_gpu.d3_sub(p, proj))
+}
+
+priv fn msr_distance_squared(p: [f64; 3], tri: [[f64; 3]; 3]) -> f64 {
+    let a = tri[0u64]
+    let b = tri[1u64]
+    let c = tri[2u64]
+    let n = ba_cloth_gpu.d3_cross(ba_cloth_gpu.d3_sub(b, a), ba_cloth_gpu.d3_sub(c, a))
+    let n_len2 = ba_cloth_gpu.d3_len2(n)
+    let within_ab = ba_cloth_gpu.d3_dot(
+        ba_cloth_gpu.d3_cross(ba_cloth_gpu.d3_sub(b, a), ba_cloth_gpu.d3_sub(p, a)),
+        n,
+    ) >= 0.0f64
+    let within_bc = ba_cloth_gpu.d3_dot(
+        ba_cloth_gpu.d3_cross(ba_cloth_gpu.d3_sub(c, b), ba_cloth_gpu.d3_sub(p, b)),
+        n,
+    ) >= 0.0f64
+    let within_ca = ba_cloth_gpu.d3_dot(
+        ba_cloth_gpu.d3_cross(ba_cloth_gpu.d3_sub(a, c), ba_cloth_gpu.d3_sub(p, c)),
+        n,
+    ) >= 0.0f64
+    if n_len2 > 0.0f64 && within_ab && within_bc && within_ca {
+        let d = ba_cloth_gpu.d3_dot(ba_cloth_gpu.d3_sub(p, a), n)
+        return (d * d) / n_len2
+    }
+    let ab = msr_to_segment(p, a, b)
+    let bc = msr_to_segment(p, b, c)
+    let ca = msr_to_segment(p, c, a)
+    std.f64.min(std.f64.min(ab, bc), ca)
+}
+
+/// Two triangles share a point exactly when a side of one meets the other.
+priv fn msr_triangles_meet(s: [[f32; 3]; 3], t: [[f32; 3]; 3]) -> bool {
+    if msr_apart(s, t) || msr_apart(t, s) {
+        return false
+    }
+    if msr_segment_meets(s[0u64], s[1u64], t) {
+        return true
+    }
+    if msr_segment_meets(s[1u64], s[2u64], t) {
+        return true
+    }
+    if msr_segment_meets(s[2u64], s[0u64], t) {
+        return true
+    }
+    if msr_segment_meets(t[0u64], t[1u64], s) {
+        return true
+    }
+    if msr_segment_meets(t[1u64], t[2u64], s) {
+        return true
+    }
+    if msr_segment_meets(t[2u64], t[0u64], s) {
+        return true
+    }
+    false
+}
+
+priv fn msr_apart(s: [[f32; 3]; 3], t: [[f32; 3]; 3]) -> bool {
+    let a = msr_orient3(s[0u64], s[1u64], s[2u64], t[0u64])
+    let b = msr_orient3(s[0u64], s[1u64], s[2u64], t[1u64])
+    let c = msr_orient3(s[0u64], s[1u64], s[2u64], t[2u64])
+    a != 0i32 && a == b && a == c
+}
+
+/// Closed segment against closed triangle. False for a triangle without area.
+priv fn msr_segment_meets(p: [f32; 3], q: [f32; 3], t: [[f32; 3]; 3]) -> bool {
+    let a = t[0u64]
+    let b = t[1u64]
+    let c = t[2u64]
+    let from = msr_orient3(a, b, c, p)
+    let to = msr_orient3(a, b, c, q)
+    if from != 0i32 && from == to {
+        return false
+    }
+    if from == 0i32 && to == 0i32 {
+        let axis = 0u64
+        while axis < 3u64 {
+            let i1 = (axis + 1u64) % 3u64
+            let i2 = (axis + 2u64) % 3u64
+            let fa = [a[i1], a[i2]]
+            let fb = [b[i1], b[i2]]
+            let fc = [c[i1], c[i2]]
+            let fp = [p[i1], p[i2]]
+            let fq = [q[i1], q[i2]]
+            let front = msr_orient2(fa, fb, fc)
+            if front != 0i32 {
+                if msr_has_flat(fa, fb, fc, fp, front)
+                    || msr_has_flat(fa, fb, fc, fq, front)
+                    || msr_segments_meet(fp, fq, fa, fb)
+                    || msr_segments_meet(fp, fq, fb, fc)
+                    || msr_segments_meet(fp, fq, fc, fa) {
+                    return true
+                }
+            }
+            axis += 1u64
+        }
+        return false
+    }
+    let a0 = msr_orient3(p, q, a, b)
+    let a1 = msr_orient3(p, q, b, c)
+    let a2 = msr_orient3(p, q, c, a)
+    let nonzero = a0 != 0i32 || a1 != 0i32 || a2 != 0i32
+    if !nonzero {
+        return false
+    }
+    let all_ge = a0 >= 0i32 && a1 >= 0i32 && a2 >= 0i32
+    let all_le = a0 <= 0i32 && a1 <= 0i32 && a2 <= 0i32
+    all_ge || all_le
+}
+
+priv fn msr_has_flat(a: [f32; 2], b: [f32; 2], c: [f32; 2], p: [f32; 2], front: i32) -> bool {
+    let s0 = msr_orient2(a, b, p)
+    let s1 = msr_orient2(b, c, p)
+    let s2 = msr_orient2(c, a, p)
+    s0 != -front && s1 != -front && s2 != -front
+}
+
+priv fn msr_segments_meet(p: [f32; 2], q: [f32; 2], u: [f32; 2], v: [f32; 2]) -> bool {
+    let s0 = msr_orient2(p, q, u)
+    let s1 = msr_orient2(p, q, v)
+    let s2 = msr_orient2(u, v, p)
+    let s3 = msr_orient2(u, v, q)
+    if s0 == 0i32 && s1 == 0i32 && s2 == 0i32 && s3 == 0i32 {
+        let k = 0u64
+        while k < 2u64 {
+            let pmin = std.f32.min(p[k], q[k])
+            let umax = std.f32.max(u[k], v[k])
+            let umin = std.f32.min(u[k], v[k])
+            let pmax = std.f32.max(p[k], q[k])
+            if !(pmin <= umax && umin <= pmax) {
+                return false
+            }
+            k += 1u64
+        }
+        return true
+    }
+    s0 * s1 <= 0i32 && s2 * s3 <= 0i32
+}
+
+/// Sign of the area of a, b, c: 1 counter-clockwise.
+priv fn msr_orient2(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> i32 {
+    let ax = a[0u64].to_f64()
+    let ay = a[1u64].to_f64()
+    let bx = b[0u64].to_f64()
+    let by = b[1u64].to_f64()
+    let cx = c[0u64].to_f64()
+    let cy = c[1u64].to_f64()
+    let l = (ax - cx) * (by - cy)
+    let r = (ay - cy) * (bx - cx)
+    let area = l - r
+    if std.f64.abs(area) > 4.0e-16f64 * (std.f64.abs(l) + std.f64.abs(r)) {
+        return if area > 0.0f64 { 1i32 } else { -1i32 }
+    }
+    // Products of two f32 are exact in f64.
+    let terms = [
+        ax * by,
+        (-ay) * bx,
+        bx * cy,
+        (-by) * cx,
+        cx * ay,
+        (-cy) * ax,
+    ]
+    msr_sum_sign(terms)
+}
+
+/// Sign of the volume (a - d) dot (b - d) cross (c - d): 1 when d is behind a,
+/// b, c, seen as counter-clockwise from the front.
+priv fn msr_orient3(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> i32 {
+    let af = msr_d3_from_point(a)
+    let bf = msr_d3_from_point(b)
+    let cf = msr_d3_from_point(c)
+    let df = msr_d3_from_point(d)
+    let u = ba_cloth_gpu.d3_sub(af, df)
+    let v = ba_cloth_gpu.d3_sub(bf, df)
+    let w = ba_cloth_gpu.d3_sub(cf, df)
+    let volume = 0.0f64
+    let size = 0.0f64
+    let axes = [
+        [0u64, 1u64, 2u64],
+        [1u64, 2u64, 0u64],
+        [2u64, 0u64, 1u64],
+    ]
+    for ax in axes {
+        let x = ax[0u64]
+        let y = ax[1u64]
+        let z = ax[2u64]
+        let l = v[y] * w[z]
+        let r = v[z] * w[y]
+        volume += u[x] * (l - r)
+        size += std.f64.abs(u[x]) * (std.f64.abs(l) + std.f64.abs(r))
+    }
+    // Shewchuk's bound for this expression is 7.8e-16.
+    if std.f64.abs(volume) > 1.0e-15f64 * size {
+        return if volume > 0.0f64 { 1i32 } else { -1i32 }
+    }
+    let terms = [0.0f64; 48]
+    let idx = 0u64
+    let signs = [1.0f64, -1.0f64, 1.0f64, -1.0f64]
+    let pts = [
+        [af, bf, cf],
+        [af, bf, df],
+        [af, cf, df],
+        [bf, cf, df],
+    ]
+    let ti = 0u64
+    while ti < 4u64 {
+        let base_sign = signs[ti]
+        let tri = pts[ti]
+        let p = tri[0u64]
+        let q = tri[1u64]
+        let r = tri[2u64]
+        for ax in axes {
+            let x = ax[0u64]
+            let y = ax[1u64]
+            let z = ax[2u64]
+            let first0 = (base_sign * q[y]) * r[z]
+            let product0 = first0 * p[x]
+            terms[idx] = product0
+            terms[idx + 1u64] = std.f64.fma(first0, p[x], -product0)
+            idx += 2u64
+            let sign1 = -base_sign
+            let first1 = (sign1 * q[z]) * r[y]
+            let product1 = first1 * p[x]
+            terms[idx] = product1
+            terms[idx + 1u64] = std.f64.fma(first1, p[x], -product1)
+            idx += 2u64
+        }
+        ti += 1u64
+    }
+    msr_sum_sign(terms)
+}
+
+/// Sign of an exact sum, kept as parts that do not overlap (Shewchuk 1997).
+priv fn msr_sum_sign(terms: [f64]) -> i32 {
+    let parts = [0.0f64; 48]
+    let len = 0u64
+    for term in terms {
+        let carry = term
+        let kept = 0u64
+        let i = 0u64
+        while i < len {
+            let part = parts[i]
+            let sum = carry + part
+            let back = sum - carry
+            let error = (carry - (sum - back)) + (part - back)
+            if error != 0.0f64 {
+                parts[kept] = error
+                kept += 1u64
+            }
+            carry = sum
+            i += 1u64
+        }
+        if carry != 0.0f64 {
+            parts[kept] = carry
+            kept += 1u64
+        }
+        len = kept
+    }
+    if len == 0u64 {
+        0i32
+    } else if parts[len - 1u64] > 0.0f64 {
+        1i32
+    } else {
+        -1i32
+    }
+}

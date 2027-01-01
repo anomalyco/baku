@@ -1,0 +1,535 @@
+namespace ba_anim.weight_transfer
+
+// Unit tests for garment/accessory weight transfer, rigid-island binding,
+// game-skeleton reduction, covered body masking and posed poke-through QA.
+
+/// Build a closed cylinder along Z centered at `(cx, cy)` with outward surface normals.
+priv fn wtt_make_cylinder(
+    cx: f32,
+    cy: f32,
+    z0: f32,
+    z1: f32,
+    radius: f32,
+    radial_segs: u64,
+    height_segs: u64,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let pos = Vec.with_capacity<[f32; 3]>(radial_segs * (height_segs + 1u64))
+    let tris = Vec.with_capacity<[u32; 3]>(radial_segs * height_segs * 2u64)
+    for h in 0..(height_segs + 1u64) {
+        let z = z0 + (z1 - z0) * (h.to_f32() / height_segs.to_f32())
+        for r in 0..radial_segs {
+            let a = (r.to_f32() / radial_segs.to_f32()) * std.f32.TAU
+            pos.push([cx + radius * std.f32.cos(a), cy + radius * std.f32.sin(a), z])
+        }
+    }
+    for h in 0..height_segs {
+        for r in 0..radial_segs {
+            let next_r = (r + 1u64) % radial_segs
+            let i0 = (h * radial_segs + r).to_u32()
+            let i1 = (h * radial_segs + next_r).to_u32()
+            let i2 = ((h + 1u64) * radial_segs + next_r).to_u32()
+            let i3 = ((h + 1u64) * radial_segs + r).to_u32()
+            // Counter-clockwise from outside -> outward normal (+cos a, +sin a, 0).
+            tris.push([i0, i1, i2])
+            tris.push([i0, i2, i3])
+        }
+    }
+    (pos, tris)
+}
+
+priv fn wtt_append_mesh(
+    mut dst_pos: Vec<[f32; 3]>,
+    mut dst_tris: Vec<[u32; 3]>,
+    src_pos: [[f32; 3]],
+    src_tris: [[u32; 3]],
+) -> (u64, u64) {
+    let base = dst_pos.len()
+    for i in 0..src_pos.len() {
+        dst_pos.push(src_pos[i])
+    }
+    let off = base.to_u32()
+    for i in 0..src_tris.len() {
+        let t = src_tris[i]
+        dst_tris.push([t[0] + off, t[1] + off, t[2] + off])
+    }
+    (base, dst_pos.len())
+}
+
+priv fn wtt_row_has_multiple(row: Vec<(u32, f32)>, bone: u32) -> bool {
+    for i in 0..row.len() {
+        if row[i].0 == bone {
+            return true
+        }
+    }
+    false
+}
+
+test "sleeve_3mm_from_ribcage_receives_100_percent_arm_weights_zero_chest" {
+    // Ribcage cylinder centered at (0, 0) with radius 0.160 m -> right wall at x = +0.160 m (+X outward normal).
+    // Upper arm cylinder centered at (+0.203, 0) with radius 0.035 m -> medial arm skin at x = +0.168 m (-X outward normal).
+    // Garment sleeve centered at (+0.203, 0) with radius 0.040 m -> medial sleeve at x = +0.163 m (-X outward normal):
+    //   - Distance to ribcage wall (x = 0.160): ONLY 3.0 mm! (opposing normal: dot = -1.0)
+    //   - Distance to arm skin     (x = 0.168): 5.0 mm!       (compatible normal: dot = +1.0)
+    // Naive Euclidean closest-point picks ribcage (3 mm < 5 mm -> chest bleed!).
+    // Normal-filtered barycentric projection must reject the ribcage and assign 100% arm, 0% chest!
+    let body_pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let body_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let chest = wtt_make_cylinder(0.0f32, 0.0f32, 0.9f32, 1.4f32, 0.160f32, 32u64, 8u64)
+    let chest_range = wtt_append_mesh(mut body_pos, mut body_tris, chest.0.view_of(), chest.1.view_of())
+    let arm = wtt_make_cylinder(0.203f32, 0.0f32, 0.95f32, 1.35f32, 0.035f32, 24u64, 8u64)
+    let arm_range = wtt_append_mesh(mut body_pos, mut body_tris, arm.0.view_of(), arm.1.view_of())
+
+    let bone_names = Vec.with_capacity<str>(2u64)
+    bone_names.push("c_spine2")
+    bone_names.push("l_uparm")
+    let body_weights = Vec.with_capacity<Vec<(u32, f32)>>(body_pos.len())
+    for _ in 0..body_pos.len() {
+        body_weights.push(Vec.new<(u32, f32)>())
+    }
+    for i in chest_range.0..chest_range.1 {
+        body_weights[i].push((0u32, 1.0f32))
+    }
+    for i in arm_range.0..arm_range.1 {
+        body_weights[i].push((1u32, 1.0f32))
+    }
+
+    let sleeve = wtt_make_cylinder(0.203f32, 0.0f32, 1.00f32, 1.30f32, 0.040f32, 24u64, 6u64)
+    let .Ok(out) = transfer_weights(
+        body_pos.view_of(),
+        body_tris.view_of(),
+        bone_names.view_of(),
+        .None,
+        body_weights.view_of(),
+        sleeve.0.view_of(),
+        sleeve.1.view_of(),
+        WeightTransferOptions.default(),
+    ) else {
+        assert false
+        return
+    }
+
+    assert out.fallback_vertices == 0u64
+    for vi in 0..out.vertex_weights.len() {
+        let chest_w = 0.0f32
+        let arm_w = 0.0f32
+        for k in 0..out.vertex_weights[vi].len() {
+            let b = out.vertex_weights[vi][k].0
+            let w = out.vertex_weights[vi][k].1
+            if b == 0u32 {
+                chest_w = chest_w + w
+            }
+            if b == 1u32 {
+                arm_w = arm_w + w
+            }
+        }
+        assert chest_w == 0.0f32 && std.f32.abs(arm_w - 1.0f32) < 1e-6f32
+    }
+}
+
+test "rigid_islands_bind_each_hardware_island_100_percent_to_single_bone" {
+    // Forearm->wrist cylinder weighted smoothly from forearm (z=1.25) to wrist (z=1.00).
+    let arm = wtt_make_cylinder(0.35f32, 0.0f32, 1.00f32, 1.30f32, 0.032f32, 20u64, 12u64)
+    let arm_pos = arm.0
+    let arm_tris = arm.1
+    let bone_names = Vec.with_capacity<str>(3u64)
+    bone_names.push("l_uparm")
+    bone_names.push("l_lowarm")
+    bone_names.push("l_wrist")
+    let body_weights = Vec.with_capacity<Vec<(u32, f32)>>(arm_pos.len())
+    for i in 0..arm_pos.len() {
+        let p = arm_pos[i]
+        let t = std.f32.clamp((p[2] - 1.00f32) / 0.30f32, 0.0f32, 1.0f32)
+        let row = Vec.with_capacity<(u32, f32)>(2u64)
+        // Smooth gradient spanning wrist -> forearm -> upper arm across the joint.
+        if t > 0.7f32 {
+            row.push((0u32, (t - 0.7f32) / 0.3f32))
+            row.push((1u32, 1.0f32 - (t - 0.7f32) / 0.3f32))
+        } else {
+            row.push((1u32, t / 0.7f32))
+            row.push((2u32, 1.0f32 - t / 0.7f32))
+        }
+        body_weights.push(row)
+    }
+
+    // Target mesh with 2 disconnected rigid islands straddling blended weight zones:
+    // Island 1: metal wrist cuff spanning z = 1.01..1.11 (straddles wrist/forearm blend!)
+    // Island 2: forearm buckle spanning z = 1.15..1.25 (straddles forearm/uparm blend!)
+    let hw_pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let hw_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let cuff = wtt_make_cylinder(0.35f32, 0.0f32, 1.01f32, 1.11f32, 0.036f32, 16u64, 4u64)
+    let cuff_range = wtt_append_mesh(mut hw_pos, mut hw_tris, cuff.0.view_of(), cuff.1.view_of())
+    let buckle = wtt_make_cylinder(0.35f32, 0.0f32, 1.15f32, 1.25f32, 0.036f32, 16u64, 4u64)
+    let buckle_range = wtt_append_mesh(mut hw_pos, mut hw_tris, buckle.0.view_of(), buckle.1.view_of())
+
+    let opts = WeightTransferOptions.default()
+    opts.mode = .RigidIslands
+    let .Ok(out) = transfer_weights(
+        arm_pos.view_of(),
+        arm_tris.view_of(),
+        bone_names.view_of(),
+        .None,
+        body_weights.view_of(),
+        hw_pos.view_of(),
+        hw_tris.view_of(),
+        opts,
+    ) else {
+        assert false
+        return
+    }
+
+    assert out.island_count == 2u64
+    let cuff_bone = out.vertex_weights[cuff_range.0][0].0
+    let buckle_bone = out.vertex_weights[buckle_range.0][0].0
+    assert cuff_bone == 2u32
+    assert buckle_bone == 1u32
+
+    for vi in cuff_range.0..cuff_range.1 {
+        assert out.vertex_weights[vi].len() == 1u64
+        assert out.vertex_weights[vi][0].0 == cuff_bone && out.vertex_weights[vi][0].1 == 1.0f32
+    }
+    for vi in buckle_range.0..buckle_range.1 {
+        assert out.vertex_weights[vi].len() == 1u64
+        assert out.vertex_weights[vi][0].0 == buckle_bone && out.vertex_weights[vi][0].1 == 1.0f32
+    }
+}
+
+test "transfers_20k_triangle_garment_under_25ms_with_strict_4_influences" {
+    // Source body: 100 x 100 = 20,000 triangles with 6 overlapping bone influences per vertex!
+    let body = wtt_make_cylinder(0.0f32, 0.0f32, 0.0f32, 1.7f32, 0.16f32, 100u64, 100u64)
+    let body_pos = body.0
+    let body_tris = body.1
+    assert body_tris.len() == 20_000u64
+    let bone_names = Vec.with_capacity<str>(6u64)
+    let names = ["root", "c_spine0", "c_spine1", "c_spine2", "c_spine3", "c_neck"]
+    for i in 0..6u64 {
+        bone_names.push(names[i].clone())
+    }
+    let body_weights = Vec.with_capacity<Vec<(u32, f32)>>(body_pos.len())
+    for i in 0..body_pos.len() {
+        let p = body_pos[i]
+        let z = p[2] / 1.7f32
+        // Deliberately 6 influences per source vertex + tiny dust weight.
+        let row = Vec.with_capacity<(u32, f32)>(6u64)
+        row.push((0u32, std.f32.max(1.0f32 - z, 0.05f32)))
+        row.push((1u32, 0.45f32))
+        row.push((2u32, 0.35f32 + 0.1f32 * ((i % 7u64).to_f32())))
+        row.push((3u32, 0.28f32))
+        row.push((4u32, std.f32.max(z, 0.08f32)))
+        row.push((5u32, 1e-6f32))
+        body_weights.push(row)
+    }
+
+    // Target garment: 100 x 100 = 20,000 triangles!
+    let garment = wtt_make_cylinder(0.0f32, 0.0f32, 0.05f32, 1.65f32, 0.166f32, 100u64, 100u64)
+    assert garment.1.len() == 20_000u64
+
+    provide { std.sys.Clock.Live } {
+        let .Ok(out) = transfer_weights_timed(
+            body_pos.view_of(),
+            body_tris.view_of(),
+            bone_names.view_of(),
+            .None,
+            body_weights.view_of(),
+            garment.0.view_of(),
+            garment.1.view_of(),
+            WeightTransferOptions.default(),
+        ) else {
+            assert false
+            return
+        }
+
+        for vi in 0..out.vertex_weights.len() {
+            let row_len = out.vertex_weights[vi].len()
+            assert row_len > 0u64 && row_len <= 4u64
+            let sum = 0.0f32
+            for k in 0..row_len {
+                let w = out.vertex_weights[vi][k].1
+                sum = sum + w
+                assert w >= DEFAULT_MIN_WEIGHT
+            }
+            assert std.f32.abs(sum - 1.0f32) <= 1e-6f32
+        }
+        assert out.transfer_us < 25_000u64
+    }
+}
+
+test "game_rig_reducer_collapses_mhr_helpers_and_audit_catches_poke_through" {
+    let mhr_bones = Vec.with_capacity<str>(9u64)
+    let mnames = [
+        "body_world",
+        "root",
+        "l_lowarm",
+        "l_lowarm_twist1_proc",
+        "l_lowarm_twist4_proc",
+        "l_wrist_twist",
+        "l_wrist",
+        "l_index1",
+        "l_index_null",
+    ]
+    for i in 0..9u64 {
+        mhr_bones.push(mnames[i].clone())
+    }
+    let parents = Vec.with_capacity<Option<u64>>(9u64)
+    parents.push(.None)
+    parents.push(.Some(0u64))
+    parents.push(.Some(1u64))
+    parents.push(.Some(2u64))
+    parents.push(.Some(2u64))
+    parents.push(.Some(2u64))
+    parents.push(.Some(5u64))
+    parents.push(.Some(6u64))
+    parents.push(.Some(7u64))
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(3u64)
+    let w0 = Vec.with_capacity<(u32, f32)>(2u64)
+    w0.push((0u32, 0.2f32))
+    w0.push((1u32, 0.8f32))
+    weights.push(w0)
+    let w1 = Vec.with_capacity<(u32, f32)>(5u64)
+    w1.push((2u32, 0.25f32))
+    w1.push((3u32, 0.25f32))
+    w1.push((4u32, 0.25f32))
+    w1.push((5u32, 0.15f32))
+    w1.push((6u32, 0.10f32))
+    weights.push(w1)
+    let w2 = Vec.with_capacity<(u32, f32)>(2u64)
+    w2.push((7u32, 0.7f32))
+    w2.push((8u32, 0.3f32))
+    weights.push(w2)
+
+    let (ue_bones, ue_weights) = reduce_weights_to_game_rig(
+        mhr_bones.view_of(),
+        .Some(parents.view_of()),
+        weights.view_of(),
+        .UeMannequin,
+        4u64,
+        1e-4f32,
+    )
+    assert ue_bones.contains("pelvis")
+    assert ue_bones.contains("lowerarm_l")
+    assert ue_bones.contains("hand_l")
+    assert ue_bones.contains("index_01_l")
+    assert ue_bones.len() == 4u64
+    for r in 0..ue_weights.len() {
+        let s = 0.0f32
+        for k in 0..ue_weights[r].len() {
+            s = s + ue_weights[r][k].1
+        }
+        assert std.f32.abs(s - 1.0f32) < 1e-6f32
+    }
+
+    // Covered body masking + poke-through check:
+    // Body cylinder z = 0.5..1.5, r = 0.15; garment z = 0.8..1.2, r = 0.155 (clean fit, 0 poke-through, neck/legs stick out of open top/bottom!).
+    let body = wtt_make_cylinder(0.0f32, 0.0f32, 0.5f32, 1.5f32, 0.150f32, 24u64, 20u64)
+    let body_pos = body.0
+    let body_tris = body.1
+    let garment = wtt_make_cylinder(0.0f32, 0.0f32, 0.8f32, 1.2f32, 0.155f32, 24u64, 10u64)
+    let garment_pos = garment.0
+    let garment_tris = garment.1
+
+    let .Ok(masked) = compute_covered_body_mask(
+        body_pos.view_of(),
+        body_tris.view_of(),
+        garment_pos.view_of(),
+        garment_tris.view_of(),
+        0.012f32,
+    ) else {
+        assert false
+        return
+    }
+    assert masked.len() > 0u64 && masked.len() < body_pos.len()
+
+    let .Ok(clean_report) = check_poke_through(
+        body_pos.view_of(),
+        body_tris.view_of(),
+        garment_pos.view_of(),
+        garment_tris.view_of(),
+        0.025f32,
+        0.0005f32,
+    ) else {
+        assert false
+        return
+    }
+    assert clean_report.ok && clean_report.penetrating_triangles == 0u64
+
+    // Bulge one mid-torso vertex 8 mm outward (to r = 0.158 > garment 0.155 -> +3 mm poke-through!).
+    for i in 0..body_pos.len() {
+        let p = body_pos[i]
+        if std.f32.abs(p[2] - 1.0f32) < 0.03f32 && p[0] > 0.14f32 {
+            body_pos[i] = [0.158f32, p[1], p[2]]
+        }
+    }
+    let .Ok(poke_report) = check_poke_through(
+        body_pos.view_of(),
+        body_tris.view_of(),
+        garment_pos.view_of(),
+        garment_tris.view_of(),
+        0.025f32,
+        0.0005f32,
+    ) else {
+        assert false
+        return
+    }
+    assert !poke_report.ok
+    assert poke_report.penetrating_triangles > 0u64
+    assert poke_report.max_penetration_mm > 2.0f32
+}
+
+test "transfer_accepts_more_than_32_influences" {
+    let bone_names = Vec.with_capacity<str>(40u64)
+    let row = Vec.with_capacity<(u32, f32)>(40u64)
+    for i in 0..40u64 {
+        bone_names.push("bone_${i}")
+        row.push((i.to_u32(), 1.0f32 / 40.0f32))
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let triangles = Vec.with_capacity<[u32; 3]>(1u64)
+    triangles.push([0u32, 1u32, 2u32])
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(3u64)
+    weights.push(row.clone())
+    weights.push(row.clone())
+    weights.push(row)
+    let opts = WeightTransferOptions.default()
+    opts.max_influences = 40u64
+    opts.min_weight = 0.0f32
+    opts.smooth_iters = 0u64
+    let .Ok(out) = transfer_weights(
+        positions.view_of(),
+        triangles.view_of(),
+        bone_names.view_of(),
+        .None,
+        weights.view_of(),
+        positions.view_of(),
+        triangles.view_of(),
+        opts,
+    ) else {
+        assert false
+        return
+    }
+    assert out.vertex_weights[0].len() == 40u64
+    let sum = 0.0f32
+    for k in 0..out.vertex_weights[0].len() {
+        sum = sum + out.vertex_weights[0][k].1
+    }
+    assert std.f32.abs(sum - 1.0f32) < 1e-5f32
+}
+
+test "pure_and_timed_variants_share_results" {
+    let body = wtt_make_cylinder(0.0f32, 0.0f32, 0.5f32, 1.5f32, 0.150f32, 16u64, 8u64)
+    let garment = wtt_make_cylinder(0.0f32, 0.0f32, 0.8f32, 1.2f32, 0.155f32, 16u64, 6u64)
+    let bone_names = Vec.with_capacity<str>(1u64)
+    bone_names.push("root")
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(body.0.len())
+    for _ in 0..body.0.len() {
+        let row = Vec.with_capacity<(u32, f32)>(1u64)
+        row.push((0u32, 1.0f32))
+        weights.push(row)
+    }
+    let .Ok(pc) = check_poke_through(
+        body.0.view_of(),
+        body.1.view_of(),
+        garment.0.view_of(),
+        garment.1.view_of(),
+        0.025f32,
+        0.0005f32,
+    ) else {
+        assert false
+        return
+    }
+    assert pc.check_us == 0u64
+    let .Ok(pw) = transfer_weights(
+        body.0.view_of(),
+        body.1.view_of(),
+        bone_names.view_of(),
+        .None,
+        weights.view_of(),
+        garment.0.view_of(),
+        garment.1.view_of(),
+        WeightTransferOptions.default(),
+    ) else {
+        assert false
+        return
+    }
+    assert pw.transfer_us == 0u64
+    provide { std.sys.Clock.Live } {
+        let .Ok(tc) = check_poke_through_timed(
+            body.0.view_of(),
+            body.1.view_of(),
+            garment.0.view_of(),
+            garment.1.view_of(),
+            0.025f32,
+            0.0005f32,
+        ) else {
+            assert false
+            return
+        }
+        assert tc.penetrating_triangles == pc.penetrating_triangles
+        assert tc.samples.len() == pc.samples.len()
+        let .Ok(tw) = transfer_weights_timed(
+            body.0.view_of(),
+            body.1.view_of(),
+            bone_names.view_of(),
+            .None,
+            weights.view_of(),
+            garment.0.view_of(),
+            garment.1.view_of(),
+            WeightTransferOptions.default(),
+        ) else {
+            assert false
+            return
+        }
+        assert tw.vertex_weights.len() == pw.vertex_weights.len()
+    }
+}
+
+test "prune_normalizes_overflowing_f32_weights_in_f64" {
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(3u64)
+    let huge_row = Vec.with_capacity<(u32, f32)>(2u64)
+    huge_row.push((0u32, 2.0e38f32))
+    huge_row.push((1u32, 2.0e38f32))
+    weights.push(huge_row)
+    let tiny_row = Vec.with_capacity<(u32, f32)>(1u64)
+    tiny_row.push((2u32, 1.0e-20f32))
+    weights.push(tiny_row)
+    weights.push(Vec.new<(u32, f32)>())
+    prune_and_normalize_weights(mut weights, 2u64, 0.0f32, 7u32)
+    assert weights[0u64].len() == 2u64
+    let sum0 = weights[0u64][0u64].1 + weights[0u64][1u64].1
+    assert std.f32.is_finite(sum0)
+    assert std.f32.abs(sum0 - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(weights[0u64][0u64].1 - 0.5f32) < 1.0e-5f32
+    assert std.f32.abs(weights[0u64][1u64].1 - 0.5f32) < 1.0e-5f32
+    assert weights[1u64].len() == 1u64
+    assert weights[1u64][0u64].0 == 2u32 && weights[1u64][0u64].1 == 1.0f32
+    assert weights[2u64].len() == 1u64
+    assert weights[2u64][0u64].0 == 7u32 && weights[2u64][0u64].1 == 1.0f32
+}
+
+test "poke_through_report_keeps_full_samples_and_projects_top_n" {
+    let body = wtt_make_cylinder(0.0f32, 0.0f32, 0.5f32, 1.5f32, 0.158f32, 24u64, 20u64)
+    let garment = wtt_make_cylinder(0.0f32, 0.0f32, 0.8f32, 1.2f32, 0.155f32, 24u64, 10u64)
+    let .Ok(report) = check_poke_through(
+        body.0.view_of(),
+        body.1.view_of(),
+        garment.0.view_of(),
+        garment.1.view_of(),
+        0.025f32,
+        0.0005f32,
+    ) else {
+        assert false
+        return
+    }
+    assert !report.ok
+    assert report.penetrating_triangles == report.samples.len()
+    assert report.penetrating_triangles > 16u64
+    let projected = report.top_samples(16u64)
+    assert projected.len() == 16u64
+    for i in 0u64..16u64 {
+        assert projected[i].penetration_mm == report.samples[i].penetration_mm
+        assert projected[i].body_triangle == report.samples[i].body_triangle
+    }
+    assert report.top_samples(0u64).len() == 0u64
+    assert report.top_samples(report.samples.len() + 5u64).len() == report.samples.len()
+}

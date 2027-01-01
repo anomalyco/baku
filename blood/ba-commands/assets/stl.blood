@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.stl
+
+@derive(Copy, Eq, Ord)
+priv struct PosKey {
+    priv x: u32
+    priv y: u32
+    priv z: u32
+}
+
+priv struct Soup {
+    priv mesh: ba_commands.assets.model.Mesh
+    priv seen: std.BTreeMap<PosKey, u32>
+}
+
+priv fn Soup.new(name: str) -> Soup {
+    return Soup {
+        mesh: ba_commands.assets.model.Mesh.new(name),
+        seen: std.BTreeMap.new<PosKey, u32>(),
+    }
+}
+
+priv fn Soup.triangle(mut s: Soup, _normal: [f32; 3], corners: [[f32; 3]; 3]) {
+    let ring = Vec.with_capacity<u32>(3u64)
+    let j = 0u64
+    while j < 3u64 {
+        let p: [f32; 3] = corners[j]
+        let px: f32 = p[0]
+        let py: f32 = p[1]
+        let pz: f32 = p[2]
+        let kx: u32 = if px == 0.0f32 { 0u32 } else { std.f32.to_bits(px) }
+        let ky: u32 = if py == 0.0f32 { 0u32 } else { std.f32.to_bits(py) }
+        let kz: u32 = if pz == 0.0f32 { 0u32 } else { std.f32.to_bits(pz) }
+        let key = PosKey { x: kx, y: ky, z: kz }
+        let existing = s.seen.get_cloned(key)
+        if existing is .Some(idx) {
+            ring.push(idx)
+        } else {
+            let next: u32 = s.mesh.positions.len().to_u32()
+            s.mesh.positions.push(p)
+            s.seen.insert(key, next)
+            ring.push(next)
+        }
+        j = j + 1u64
+    }
+    s.mesh.push_face(ring.view_of())
+}
+
+// Binary STL of every mesh in world space. Polygons are triangulated.
+pub fn write(model: ba_commands.assets.model.Model) -> Result<Vec<u8>, str> {
+    let tri_count = model.triangle_count()
+    if tri_count > 4294967295u64 {
+        return .Err("an STL file holds at most 4294967295 triangles")
+    }
+    let count: u32 = tri_count.to_u32()
+    let w = ba_commands.jv.BinWriter.with_capacity(84u64 + tri_count * 50u64)
+    w.raw(b"Baku binary STL")
+    w.zeros(65u64)
+    w.put_u32_le(count)
+    let mi = 0u64
+    while mi < model.meshes.len() {
+        let mesh = model.meshes[mi].clone()
+        mesh.bake()
+        let fc = mesh.face_count()
+        let fi = 0u64
+        while fi < fc {
+            let fs: u32 = mesh.face_offsets[fi]
+            let fe: u32 = mesh.face_offsets[fi + 1u64]
+            let start = fs.to_u64()
+            let end = fe.to_u64()
+            let pts = Vec.with_capacity<ba_commands.math.Vec3>(end - start)
+            let ci = start
+            while ci < end {
+                let cvi: u32 = mesh.corners[ci]
+                let vi = cvi.to_u64()
+                let pos: [f32; 3] = mesh.positions[vi]
+                pts.push(ba_commands.math.Vec3.from_f32(pos))
+                ci = ci + 1u64
+            }
+            if pts.len() >= 3u64 {
+                if pts.len() == 3u64 {
+                    emit_bin_triangle(mut w, pts[0], pts[1], pts[2])
+                } else {
+                    let tris = ba_commands.math.triangulate_polygon_3d(pts.view_of())
+                    let ti = 0u64
+                    while ti < tris.len() {
+                        let t: [u32; 3] = tris[ti]
+                        let i0 = t[0].to_u64()
+                        let i1 = t[1].to_u64()
+                        let i2 = t[2].to_u64()
+                        emit_bin_triangle(mut w, pts[i0], pts[i1], pts[i2])
+                        ti = ti + 1u64
+                    }
+                }
+            }
+            fi = fi + 1u64
+        }
+        mi = mi + 1u64
+    }
+    return .Ok(w.into_vec())
+}
+
+// ASCII STL of every mesh in world space. Polygons are triangulated.
+pub fn write_ascii(model: ba_commands.assets.model.Model, solid_name: str) -> Result<Vec<u8>, str> {
+    let clean = sanitize_solid(solid_name)
+    let trimmed = trim_ws(clean)
+    let solid: str = if trimmed.len() > 0u64 { trimmed } else { "Baku" }
+    let out: str = "solid ${solid}\n"
+    let mi = 0u64
+    while mi < model.meshes.len() {
+        let mesh = model.meshes[mi].clone()
+        mesh.bake()
+        let fc = mesh.face_count()
+        let fi = 0u64
+        while fi < fc {
+            let fs: u32 = mesh.face_offsets[fi]
+            let fe: u32 = mesh.face_offsets[fi + 1u64]
+            let start = fs.to_u64()
+            let end = fe.to_u64()
+            let pts = Vec.with_capacity<ba_commands.math.Vec3>(end - start)
+            let ci = start
+            while ci < end {
+                let cvi: u32 = mesh.corners[ci]
+                let vi = cvi.to_u64()
+                let pos: [f32; 3] = mesh.positions[vi]
+                pts.push(ba_commands.math.Vec3.from_f32(pos))
+                ci = ci + 1u64
+            }
+            if pts.len() >= 3u64 {
+                if pts.len() == 3u64 {
+                    emit_ascii_triangle(mut out, pts[0], pts[1], pts[2])
+                } else {
+                    let tris = ba_commands.math.triangulate_polygon_3d(pts.view_of())
+                    let ti = 0u64
+                    while ti < tris.len() {
+                        let t: [u32; 3] = tris[ti]
+                        let i0 = t[0].to_u64()
+                        let i1 = t[1].to_u64()
+                        let i2 = t[2].to_u64()
+                        emit_ascii_triangle(mut out, pts[i0], pts[i1], pts[i2])
+                        ti = ti + 1u64
+                    }
+                }
+            }
+            fi = fi + 1u64
+        }
+        mi = mi + 1u64
+    }
+    out.push("endsolid ${solid}\n")
+    let bytes = Vec.with_capacity<u8>(out.len())
+    let bi = 0u64
+    while bi < out.len() {
+        bytes.push(out.byte(bi))
+        bi = bi + 1u64
+    }
+    return .Ok(bytes)
+}
+
+priv fn emit_bin_triangle(mut w: ba_commands.jv.BinWriter, a: ba_commands.math.Vec3, b: ba_commands.math.Vec3, c: ba_commands.math.Vec3) {
+    let e1 = ba_commands.math.Vec3.sub(b, a)
+    let e2 = ba_commands.math.Vec3.sub(c, a)
+    let cr = ba_commands.math.Vec3.cross(e1, e2)
+    let n = ba_commands.math.Vec3.norm_or(cr, ba_commands.math.Vec3.zero())
+    put_vec3_le(mut w, n)
+    put_vec3_le(mut w, a)
+    put_vec3_le(mut w, b)
+    put_vec3_le(mut w, c)
+    w.put_u16_le(0u16)
+}
+
+priv fn put_vec3_le(mut w: ba_commands.jv.BinWriter, v: ba_commands.math.Vec3) {
+    let f: [f32; 3] = ba_commands.math.Vec3.to_f32(v)
+    w.put_f32_le(f[0])
+    w.put_f32_le(f[1])
+    w.put_f32_le(f[2])
+}
+
+priv fn emit_ascii_triangle(mut out: str, a: ba_commands.math.Vec3, b: ba_commands.math.Vec3, c: ba_commands.math.Vec3) {
+    let e1 = ba_commands.math.Vec3.sub(b, a)
+    let e2 = ba_commands.math.Vec3.sub(c, a)
+    let cr = ba_commands.math.Vec3.cross(e1, e2)
+    let n = ba_commands.math.Vec3.norm_or(cr, ba_commands.math.Vec3.zero())
+    let nx = ba_commands.jv.fmt_f64(n.x)
+    let ny = ba_commands.jv.fmt_f64(n.y)
+    let nz = ba_commands.jv.fmt_f64(n.z)
+    out.push("  facet normal ${nx} ${ny} ${nz}\n")
+    out.push("    outer loop\n")
+    push_vertex_line(mut out, a)
+    push_vertex_line(mut out, b)
+    push_vertex_line(mut out, c)
+    out.push("    endloop\n  endfacet\n")
+}
+
+priv fn push_vertex_line(mut out: str, v: ba_commands.math.Vec3) {
+    let x = ba_commands.jv.fmt_f64(v.x)
+    let y = ba_commands.jv.fmt_f64(v.y)
+    let z = ba_commands.jv.fmt_f64(v.z)
+    out.push("      vertex ${x} ${y} ${z}\n")
+}
+
+priv fn read_u32_le_at(bytes: [u8], at: u64) -> u32 {
+    let b0: u8 = bytes[at]
+    let b1: u8 = bytes[at + 1u64]
+    let b2: u8 = bytes[at + 2u64]
+    let b3: u8 = bytes[at + 3u64]
+    return b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32)
+}
+
+priv fn binary(bytes: [u8], name: str) -> Result<ba_commands.assets.model.Model, str> {
+    let n = bytes.len()
+    if n < 84u64 {
+        return .Err("the STL file is shorter than its 84-byte header")
+    }
+    let cur = ba_commands.jv.BinCursor.new()
+    cur.skip(bytes, 80u64)?
+    let count = cur.read_u32_le(bytes)?
+    let count64 = count.to_u64()
+    let available = (n - 84u64) / 50u64
+    if available < count64 {
+        return .Err("the STL header declares ${count} triangles but the file holds ${available}")
+    }
+    let model = ba_commands.assets.model.Model.new()
+    let soup = Soup.new(name)
+    let i = 0u64
+    while i < count64 {
+        cur.skip(bytes, 12u64)?
+        let c0 = cur.read_f32_3_le(bytes)?
+        let c1 = cur.read_f32_3_le(bytes)?
+        let c2 = cur.read_f32_3_le(bytes)?
+        cur.skip(bytes, 2u64)?
+        // Match Blender 5.3 wm.stl_import default (use_facet_normal = false):
+        // do not attach stored facet normals as custom split normals.
+        soup.triangle([0.0f32, 0.0f32, 0.0f32], [c0, c1, c2])
+        i = i + 1u64
+    }
+    let mesh = std.mem.replace(mut soup.mesh, ba_commands.assets.model.Mesh.new(name))
+    model.meshes.push(move mesh)
+    return .Ok(model)
+}
+
+priv fn parse_triple(fields: Vec<str>, start: u64, line: u64) -> Result<[f32; 3], str> {
+    if fields.len() < start + 3u64 {
+        return .Err("STL line ${line}: expected three numbers")
+    }
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let j = 0u64
+    while j < 3u64 {
+        let tok = fields[start + j]
+        let parsed = ba_commands.jv.parse_f64_opt(tok)
+        if parsed is .Some(v) {
+            out[j] = v.to_f32()
+        } else {
+            return .Err("STL line ${line}: '${tok}' is not a number")
+        }
+        j = j + 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn join_from(fields: Vec<str>, start: u64) -> str {
+    let out: str = ""
+    let i = start
+    let first = true
+    while i < fields.len() {
+        if !first {
+            out.push(" ")
+        }
+        out.push(fields[i])
+        first = false
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn ascii(text: str, name: str) -> Result<ba_commands.assets.model.Model, str> {
+    let model = ba_commands.assets.model.Model.new()
+    let soup = Soup.new(name)
+    let normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let ring = Vec.new<[f32; 3]>()
+    let n = text.len()
+    let pos = 0u64
+    let line_no = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && text.byte(pos) != 10u8 {
+            pos = pos + 1u64
+        }
+        let end = pos
+        if end > start && text.byte(end - 1u64) == 13u8 {
+            end = end - 1u64
+        }
+        let line = text[start..end]
+        line_no = line_no + 1u64
+        // Keywords are written in either case.
+        let lower_line = ba_commands.jv.lower(line)
+        let keys = ba_commands.jv.split_ws(lower_line)
+        let fields = ba_commands.jv.split_ws(line)
+        if keys.len() >= 1u64 && keys[0] == "solid" && fields.len() >= 1u64 {
+            if soup.mesh.face_count() > 0u64 {
+                let old = std.mem.replace(mut soup.mesh, ba_commands.assets.model.Mesh.new(name))
+                soup.seen = std.BTreeMap.new<PosKey, u32>()
+                model.meshes.push(move old)
+            }
+            if fields.len() == 1u64 {
+                soup.mesh.name = name.clone()
+            } else {
+                let joined = join_from(fields, 1u64)
+                soup.mesh.name = joined
+            }
+        } else if keys.len() >= 2u64 && keys[0] == "facet" && keys[1] == "normal" && fields.len() >= 2u64 {
+            normal = parse_triple(fields, 2u64, line_no)?
+        } else if keys.len() >= 1u64 && keys[0] == "vertex" && fields.len() >= 1u64 {
+            let p = parse_triple(fields, 1u64, line_no)?
+            ring.push(p)
+        } else if keys.len() >= 1u64 && keys[0] == "endloop" {
+            // A loop of more than three vertices is fanned, as its facet is planar.
+            let m = ring.len()
+            let i = 1u64
+            while i + 1u64 < m {
+                let p0: [f32; 3] = ring[0]
+                let p1: [f32; 3] = ring[i]
+                let p2: [f32; 3] = ring[i + 1u64]
+                soup.triangle(normal, [p0, p1, p2])
+                i = i + 1u64
+            }
+            ring.clear()
+        }
+        if pos < n && text.byte(pos) == 10u8 {
+            pos = pos + 1u64
+        }
+    }
+    if soup.mesh.face_count() > 0u64 {
+        let last = std.mem.replace(mut soup.mesh, ba_commands.assets.model.Mesh.new(name))
+        model.meshes.push(move last)
+    }
+    return .Ok(model)
+}
+
+// Read a binary or ASCII STL; one mesh per solid, vertices welded by position.
+pub fn read(bytes: [u8], name: str) -> Result<ba_commands.assets.model.Model, str> {
+    let n = bytes.len()
+    // A binary file may begin with "solid" too: its length decides.
+    let binary_len: Option<u64> = .None
+    if n >= 84u64 {
+        let c = read_u32_le_at(bytes, 80u64)
+        binary_len = .Some(84u64 + c.to_u64() * 50u64)
+    }
+    let lead = 0u64
+    while lead < n && is_ws_byte(bytes[lead]) {
+        lead = lead + 1u64
+    }
+    let starts_solid = if n - lead >= 5u64 { eq_solid_ci(bytes, lead) } else { false }
+    let has_nul = false
+    let k = 0u64
+    while k < n && !has_nul {
+        if bytes[k] == 0u8 {
+            has_nul = true
+        }
+        k = k + 1u64
+    }
+    let text = starts_solid && !has_nul
+    let binary_exact = false
+    if binary_len is .Some(l) {
+        binary_exact = l == n
+    }
+    let model: ba_commands.assets.model.Model = ba_commands.assets.model.Model.new()
+    if binary_exact || !text {
+        if n < 84u64 {
+            return .Err("the STL file is shorter than its 84-byte header")
+        }
+        let parsed = binary(bytes, name)?
+        model = parsed
+    } else {
+        let text_str = bytes_to_str_lossy(bytes)
+        let parsed = ascii(text_str, name)?
+        model = parsed
+    }
+    let any_faces = false
+    let mi = 0u64
+    while mi < model.meshes.len() {
+        if model.meshes[mi].face_count() > 0u64 {
+            any_faces = true
+        }
+        mi = mi + 1u64
+    }
+    if !any_faces {
+        return .Err("the STL file has no triangles")
+    }
+    model.sanitize()?
+    let kept = Vec.with_capacity<ba_commands.assets.model.Mesh>(model.meshes.len())
+    let j = 0u64
+    while j < model.meshes.len() {
+        let m = std.mem.replace(mut model.meshes[j], ba_commands.assets.model.Mesh.new(""))
+        if m.face_count() > 0u64 {
+            kept.push(move m)
+        }
+        j = j + 1u64
+    }
+    if kept.len() == 0u64 {
+        return .Err("the STL file has only degenerate triangles")
+    }
+    model.meshes = kept
+    return .Ok(model)
+}
+
+priv fn bytes_to_str_lossy(b: [u8]) -> str {
+    let bs = std.bytes.Bytes.new()
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let x: u8 = b[i]
+        bs.push_byte(x)
+        i = i + 1u64
+    }
+    return bs.into_str_lossy()
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    return b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    return b
+}
+
+priv fn eq_solid_ci(bytes: [u8], at: u64) -> bool {
+    let want: [u8; 5] = b"solid"
+    let j = 0u64
+    while j < 5u64 {
+        let b: u8 = bytes[at + j]
+        if lower_byte(b) != want[j] {
+            return false
+        }
+        j = j + 1u64
+    }
+    return true
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let a = 0u64
+    while a < n && is_ws_byte(s.byte(a)) {
+        a = a + 1u64
+    }
+    let b = n
+    while b > a && is_ws_byte(s.byte(b - 1u64)) {
+        b = b - 1u64
+    }
+    if a >= b {
+        return ""
+    }
+    return s[a..b].clone()
+}
+
+// Replaces Unicode control characters with '_' while preserving all other
+// characters (and dropping only the control code point, never splitting a
+// multi-byte sequence).
+priv fn sanitize_solid(name: str) -> str {
+    let out: str = ""
+    let n = name.len()
+    let i = 0u64
+    while i < n {
+        let b0: u8 = name.byte(i)
+        if b0 < 0x80u8 {
+            if b0 < 0x20u8 || b0 == 0x7fu8 {
+                out.push("_")
+            } else {
+                out.push(name[i..i + 1u64])
+            }
+            i = i + 1u64
+        } else if b0 < 0xe0u8 {
+            let b1: u8 = name.byte(i + 1u64)
+            let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+            if cp >= 0x80u32 && cp <= 0x9fu32 {
+                out.push("_")
+            } else {
+                out.push(name[i..i + 2u64])
+            }
+            i = i + 2u64
+        } else if b0 < 0xf0u8 {
+            out.push(name[i..i + 3u64])
+            i = i + 3u64
+        } else {
+            out.push(name[i..i + 4u64])
+            i = i + 4u64
+        }
+    }
+    return out
+}

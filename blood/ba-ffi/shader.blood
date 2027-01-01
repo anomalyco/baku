@@ -1,0 +1,1669 @@
+// SPDX-License-Identifier: MIT
+// Clean-room pure-Blood 0.0.30 port of ba-ffi shader.rs + physical.rs.
+// Direct editing of the material graph stored on SceneState.materials plus
+// physical PBR validation / material application, texture channel mapping,
+// UV scale, world HDRI, ramp validation, and shader graph wiring.
+namespace ba_ffi
+
+// ---- Node registry (compact Cycles 5.3 socket vocabulary) ----
+
+priv fn shader_node_spec(ty: str) -> Option<str> {
+    match ty {
+        "absorption_volume" => .Some("color:Color,density:F32^volume:Closure"),
+        "add_closure" => .Some("closure1:Closure,closure2:Closure^closure:Closure"),
+        "ambient_occlusion" => .Some("color:Color,distance:F32,inside:Bool,normal:Vector,only_local:Bool,samples:I32!^ao:F32,color:Color"),
+        "attribute" => .Some("attribute:Str,missing:Color,missing_alpha:F32^alpha:F32,color:Color,fac:F32,vector:Vector"),
+        "background_shader" => .Some("color:Color,strength:F32^background:Closure"),
+        "bevel" => .Some("normal:Vector,radius:F32,samples:I32!^bevel:Vector"),
+        "blackbody" => .Some("temperature:F32^color:Color"),
+        "boolean_math" => .Some("boolean1:I32,boolean2:I32,math_type:Enum[and~imply~nand~nimply~nor~not~or~xnor~xor]^boolean:I32"),
+        "brick_texture" => .Some("bias:F32,brick_width:F32,color1:Color,color2:Color,mortar:Color,mortar_size:F32,mortar_smooth:F32,offset:F32!,offset_frequency:I32!,row_height:F32,scale:F32,squash:F32!,squash_frequency:I32!,vector:Vector^color:Color,fac:F32"),
+        "brightness_contrast" => .Some("bright:F32,color:Color,contrast:F32^color:Color"),
+        "bump" => .Some("distance:F32,filter_width:F32,height:F32,invert:Bool,normal:Vector,strength:F32,use_object_space:Bool^normal:Vector"),
+        "camera_info" => .Some("^view_distance:F32,view_vector:Vector,view_z_depth:F32"),
+        "checker_texture" => .Some("color1:Color,color2:Color,scale:F32,vector:Vector^color:Color,fac:F32"),
+        "clamp" => .Some("clamp_type:Enum[minmax~range],max:F32,min:F32,value:F32^result:F32"),
+        "color" => .Some("value:Color!^color:Color"),
+        "combine_color" => .Some("b:F32,color_type:Enum[hsl~hsv~rgb],g:F32,r:F32^color:Color"),
+        "combine_xyz" => .Some("x:F32,y:F32,z:F32^vector:Vector"),
+        "convert_color_to_color" => .Some("value_color:Color^value_color:Color"),
+        "convert_color_to_float" => .Some("value_color:Color^value_float:F32"),
+        "convert_color_to_int" => .Some("value_color:Color^value_int:I32"),
+        "convert_color_to_normal" => .Some("value_color:Color^value_normal:Vector"),
+        "convert_color_to_point" => .Some("value_color:Color^value_point:Vector"),
+        "convert_color_to_vector" => .Some("value_color:Color^value_vector:Vector"),
+        "convert_float_to_color" => .Some("value_float:F32^value_color:Color"),
+        "convert_float_to_float" => .Some("value_float:F32^value_float:F32"),
+        "convert_float_to_int" => .Some("value_float:F32^value_int:I32"),
+        "convert_float_to_normal" => .Some("value_float:F32^value_normal:Vector"),
+        "convert_float_to_point" => .Some("value_float:F32^value_point:Vector"),
+        "convert_float_to_vector" => .Some("value_float:F32^value_vector:Vector"),
+        "convert_int_to_color" => .Some("value_int:I32^value_color:Color"),
+        "convert_int_to_float" => .Some("value_int:I32^value_float:F32"),
+        "convert_int_to_int" => .Some("value_int:I32^value_int:I32"),
+        "convert_int_to_normal" => .Some("value_int:I32^value_normal:Vector"),
+        "convert_int_to_point" => .Some("value_int:I32^value_point:Vector"),
+        "convert_int_to_vector" => .Some("value_int:I32^value_vector:Vector"),
+        "convert_normal_to_color" => .Some("value_normal:Vector^value_color:Color"),
+        "convert_normal_to_float" => .Some("value_normal:Vector^value_float:F32"),
+        "convert_normal_to_int" => .Some("value_normal:Vector^value_int:I32"),
+        "convert_normal_to_normal" => .Some("value_normal:Vector^value_normal:Vector"),
+        "convert_normal_to_point" => .Some("value_normal:Vector^value_point:Vector"),
+        "convert_normal_to_vector" => .Some("value_normal:Vector^value_vector:Vector"),
+        "convert_point_to_color" => .Some("value_point:Vector^value_color:Color"),
+        "convert_point_to_float" => .Some("value_point:Vector^value_float:F32"),
+        "convert_point_to_int" => .Some("value_point:Vector^value_int:I32"),
+        "convert_point_to_normal" => .Some("value_point:Vector^value_normal:Vector"),
+        "convert_point_to_point" => .Some("value_point:Vector^value_point:Vector"),
+        "convert_point_to_vector" => .Some("value_point:Vector^value_vector:Vector"),
+        "convert_vector_to_color" => .Some("value_vector:Vector^value_color:Color"),
+        "convert_vector_to_float" => .Some("value_vector:Vector^value_float:F32"),
+        "convert_vector_to_int" => .Some("value_vector:Vector^value_int:I32"),
+        "convert_vector_to_normal" => .Some("value_vector:Vector^value_normal:Vector"),
+        "convert_vector_to_point" => .Some("value_vector:Vector^value_point:Vector"),
+        "convert_vector_to_vector" => .Some("value_vector:Vector^value_vector:Vector"),
+        "diffuse_bsdf" => .Some("color:Color,normal:Vector,roughness:F32^BSDF:Closure"),
+        "displacement" => .Some("displacement_method:Enum[both~bump~true],height:F32,midlevel:F32,normal:Vector,scale:F32,space:Enum[object~world]^displacement:Vector"),
+        "emission" => .Some("color:Color,strength:F32^emission:Closure"),
+        "environment_texture" => .Some("alpha_type:Enum[auto~straight~premul],colorspace:Str,filename:Asset,interpolation:Enum[closest~cubic~linear~smart],projection:Enum[equirectangular~mirror_ball],vector:Vector^alpha:F32,color:Color"),
+        "float_curve" => .Some("extrapolate:Bool,fac:F32,max_x:F32!,min_x:F32!,value:F32^value:F32"),
+        "fresnel" => .Some("IOR:F32,normal:Vector^fac:F32"),
+        "gabor_texture" => .Some("anisotropy:F32,frequency:F32,orientation_2d:F32,orientation_3d:Vector,scale:F32,type:Enum[2D~3D],vector:Vector^intensity:F32,phase:F32,value:F32"),
+        "gamma" => .Some("color:Color,gamma:F32^color:Color"),
+        "geometry" => .Some("^backfacing:F32,incoming:Vector,normal:Vector,parametric:Vector,position:Vector,tangent:Vector,true_normal:Vector"),
+        "get_vector_component" => .Some("index:I32,vector:Vector^value:F32"),
+        "glass_bsdf" => .Some("IOR:F32,anisotropy:F32,color:Color,distribution:Enum[beckmann~ggx~multi_ggx],normal:Vector,rotation:F32,roughness:F32,tangent:Vector,thin_film_ior:F32,thin_film_thickness:F32^BSDF:Closure"),
+        "glossy_bsdf" => .Some("anisotropy:F32,color:Color,distribution:Enum[ashikhmin_shirley~beckmann~ggx~multi_ggx],normal:Vector,rotation:F32,roughness:F32,tangent:Vector^BSDF:Closure"),
+        "gradient_texture" => .Some("gradient_type:Enum[diagonal~easing~linear~quadratic~quadratic_sphere~radial~spherical],vector:Vector^color:Color,fac:F32"),
+        "hair_bsdf" => .Some("color:Color,component:Enum[reflection~transmission],offset:F32,roughness_u:F32,roughness_v:F32,tangent:Vector^BSDF:Closure"),
+        "hair_info" => .Some("^index:F32,intercept:F32,is_strand:F32,size:F32,tangent_normal:Vector,thickness:F32"),
+        "holdout" => .Some("^holdout:Closure"),
+        "hsv" => .Some("color:Color,fac:F32,hue:F32,saturation:F32,value:F32^color:Color"),
+        "ident" => .Some("^"),
+        "ies_light" => .Some("ies:Asset,strength:F32,vector:Vector^fac:F32"),
+        "image_texture" => .Some("alpha_type:Enum[auto~straight~premul],colorspace:Str,extension:Enum[black~clamp~mirror~periodic],filename:Asset,interpolation:Enum[closest~cubic~linear~smart],projection:Enum[box~flat~sphere~tube],projection_blend:F32!,vector:Vector^alpha:F32,color:Color"),
+        "integer_math" => .Some("math_type:Enum[absolute~add~divide~divide_ceil~divide_floor~divide_round~floored_modulo~gcd~lcm~maximum~minimum~modulo~multiply~multiply_add~negate~power~sign~subtract],value1:I32,value2:I32,value3:I32^value:I32"),
+        "invert" => .Some("color:Color,fac:F32^color:Color"),
+        "layer_weight" => .Some("blend:F32,normal:Vector^facing:F32,fresnel:F32"),
+        "light_falloff" => .Some("strength:F32,smooth:F32^constant:F32,linear:F32,quadratic:F32"),
+        "light_path" => .Some("^diffuse_depth:F32,glossy_depth:F32,is_camera_ray:F32,is_diffuse_ray:F32,is_glossy_ray:F32,is_reflection_ray:F32,is_shadow_ray:F32,is_singular_ray:F32,is_transmission_ray:F32,is_volume_scatter_ray:F32,portal_depth:F32,ray_depth:F32,ray_length:F32,transmission_depth:F32,transparent_depth:F32"),
+        "magic_texture" => .Some("depth:I32!,distortion:F32,scale:F32,vector:Vector^color:Color,fac:F32"),
+        "map_range" => .Some("clamp:Bool,from_max:F32,from_min:F32,range_type:Enum[linear~smootherstep~smoothstep~stepped],steps:F32,to_max:F32,to_min:F32,value:F32^result:F32"),
+        "mapping" => .Some("location:Vector,mapping_type:Enum[normal~point~texture~vector],rotation:Vector,scale:Vector,vector:Vector^vector:Vector"),
+        "math" => .Some("math_type:Enum[absolute~add~arccosine~arcsine~arctan2~arctangent~ceil~compare~cosh~cosine~degrees~divide~exponent~floor~floored_modulo~fraction~greater_than~inversesqrt~less_than~logarithm~maximum~minimum~modulo~multiply~multiply_add~pingpong~power~radians~round~sign~sine~sinh~smoothmax~smoothmin~snap~sqrt~subtract~tangent~tanh~trunc~wrap],use_clamp:Bool,value1:F32,value2:F32,value3:F32^value:F32"),
+        "metallic_bsdf" => .Some("anisotropy:F32,color:Color,distribution:Enum[beckmann~ggx~multi_ggx],edge_tint:Color,fresnel_type:Enum[f82~physical_conductor],ior:Vector,k:Vector,normal:Vector,rotation:F32,roughness:F32,tangent:Vector,thin_film_ior:F32,thin_film_thickness:F32^BSDF:Closure"),
+        "mix" => .Some("color1:Color,color2:Color,fac:F32,mix_type:Enum[add~burn~color~darken~difference~divide~dodge~exclusion~hue~lighten~linear_light~mix~multiply~overlay~saturation~screen~soft_light~subtract~value],use_clamp:Bool^color:Color"),
+        "mix_closure" => .Some("closure1:Closure,closure2:Closure,fac:F32^closure:Closure"),
+        "mix_closure_weight" => .Some("fac:F32,weight:F32^weight1:F32,weight2:F32"),
+        "mix_color" => .Some("a:Color,b:Color,blend_type:Enum[add~burn~color~darken~difference~divide~dodge~exclusion~hue~lighten~linear_light~mix~multiply~overlay~saturation~screen~soft_light~subtract~value],fac:F32,use_clamp:Bool,use_clamp_result:Bool^result:Color"),
+        "mix_float" => .Some("a:F32,b:F32,fac:F32,use_clamp:Bool^result:F32"),
+        "mix_vector" => .Some("a:Vector,b:Vector,fac:F32,use_clamp:Bool^result:Vector"),
+        "mix_vector_non_uniform" => .Some("a:Vector,b:Vector,fac:Vector,use_clamp:Bool^result:Vector"),
+        "noise_texture" => .Some("detail:F32,dimensions:Enum[1D~2D~3D~4D],distortion:F32,gain:F32,lacunarity:F32,offset:F32,roughness:F32,scale:F32,type:Enum[fBM~hetero_terrain~hybrid_multifractal~multifractal~ridged_multifractal],use_normalize:Bool,vector:Vector,w:F32^color:Color,fac:F32"),
+        "normal" => .Some("direction:Vector,normal:Vector^dot:F32,normal:Vector"),
+        "normal_map" => .Some("attribute:Str,base:Enum[displaced~original],color:Color,convention:Enum[directx~opengl],space:Enum[blender_object~blender_world~object~tangent~world],strength:F32^normal:Vector"),
+        "object_info" => .Some("^alpha:F32,color:Color,location:Vector,material_index:F32,object_index:F32,random:F32"),
+        "particle_info" => .Some("^age:F32,angular_velocity:Vector,index:F32,lifetime:F32,location:Vector,random:F32,size:F32,velocity:Vector"),
+        "point_info" => .Some("^position:Vector,radius:F32,random:F32"),
+        "principled_bsdf" => .Some("alpha:F32,anisotropic:F32,anisotropic_rotation:F32,base_color:Color,coat_ior:F32,coat_normal:Vector,coat_roughness:F32,coat_tint:Color,coat:F32,diffuse_roughness:F32,distribution:Enum[ggx~multi_ggx],emission_color:Color,emission_strength:F32,ior:F32,metallic:F32,normal:Vector,roughness:F32,sheen_roughness:F32,sheen_tint:Color,sheen_weight:F32,specular_ior_level:F32,specular_tint:Color,subsurface_anisotropy:F32,subsurface_ior:F32,subsurface_method:Enum[burley~random_walk~random_walk_legacy~random_walk_skin],subsurface_radius:Vector,subsurface_scale:F32,subsurface_weight:F32,tangent:Vector,thin_film_ior:F32,thin_film_thickness:F32,thin_wall:I32,transmission_dispersion_abbe_number:F32,transmission_dispersion_scale:F32,transmission:F32^BSDF:Closure"),
+        "principled_hair_bsdf" => .Some("R:F32,TRT:F32,TT:F32,absorption_coefficient:Vector,aspect_ratio:F32,coat:F32,color:Color,ior:F32,melanin:F32,melanin_redness:F32,model:Enum[Chiang~Huang],offset:F32,parametrization:Enum[Absorption coefficient~Direct coloring~Melanin concentration],radial_roughness:F32,random:F32,random_color:F32,random_roughness:F32,roughness:F32,tint:Color^BSDF:Closure"),
+        "principled_volume" => .Some("absorption_color:Color,anisotropy:F32,blackbody_intensity:F32,blackbody_tint:Color,color:Color,color_attribute:Str,density:F32,density_attribute:Str,emission_color:Color,emission_strength:F32,temperature:F32,temperature_attribute:Str^volume:Closure"),
+        "radial_tiling" => .Some("r_gon_roundness:F32,r_gon_sides:F32,use_normalize:Bool,vector:Vector^max_unit_parameter:F32,segment_coordinates:Vector,segment_id:F32,x_axis_A_angle_bisector:F32"),
+        "ray_portal_bsdf" => .Some("color:Color,direction:Vector,position:Vector^BSDF:Closure"),
+        "raycast" => .Some("direction:Vector,length:F32,only_local:Bool,position:Vector^hit_distance:F32,hit_normal:Vector,hit_position:Vector,is_hit:F32,is_self_hit:F32"),
+        "refraction_bsdf" => .Some("IOR:F32,color:Color,distribution:Enum[beckmann~ggx],normal:Vector,roughness:F32^BSDF:Closure"),
+        "rgb_curves" => .Some("extrapolate:Bool,fac:F32,max_x:F32!,min_x:F32!,value:Color^value:Color"),
+        "rgb_ramp" => .Some("fac:F32,interpolate:Bool,color_ramp:Array^alpha:F32,color:Color"),
+        "rgb_to_bw" => .Some("color:Color^val:F32"),
+        "scatter_volume" => .Some("IOR:F32,alpha:F32,anisotropy:F32,backscatter:F32,color:Color,density:F32,diameter:F32,phase:Enum[Draine~Fournier-Forand~Henyey-Greenstein~Mie~Rayleigh]^volume:Closure"),
+        "scene_time" => .Some("^frame:F32,seconds:F32"),
+        "separate_color" => .Some("color:Color,color_type:Enum[hsl~hsv~rgb]^b:F32,g:F32,r:F32"),
+        "separate_xyz" => .Some("vector:Color^x:F32,y:F32,z:F32"),
+        "set_normal" => .Some("direction:Vector^normal:Vector"),
+        "sheen_bsdf" => .Some("color:Color,distribution:Enum[ashikhmin~microfiber],normal:Vector,roughness:F32^BSDF:Closure"),
+        "sky_texture" => .Some("aerosol_density:F32,air_density:F32,altitude:F32,ground_albedo:F32,ozone_density:F32,sky_type:Enum[hosek_wilkie~multiple_scattering~preetham~single_scattering],sun_direction:Vector,sun_disc:Bool,sun_elevation:F32,sun_intensity:F32,sun_rotation:F32,sun_size:F32,turbidity:F32,vector:Vector^color:Color"),
+        "subsurface_scattering" => .Some("color:Color,method:Enum[burley~random_walk~random_walk_legacy~random_walk_skin],normal:Vector,radius:Vector,scale:F32,subsurface_anisotropy:F32,subsurface_ior:F32,subsurface_roughness:F32^BSSRDF:Closure"),
+        "tangent" => .Some("attribute:Str,axis:Enum[x~y~z],direction_type:Enum[radial~uv_map]^tangent:Vector"),
+        "texture_coordinate" => .Some("from_dupli:Bool,ob_tfm_t:Vector!,ob_tfm_x:Vector!,ob_tfm_y:Vector!,ob_tfm_z:Vector!,use_transform:Bool^UV:Vector,camera:Vector,generated:Vector,normal:Vector,object:Vector,reflection:Vector,window:Vector"),
+        "toon_bsdf" => .Some("color:Color,component:Enum[diffuse~glossy],normal:Vector,size:F32,smooth:F32^BSDF:Closure"),
+        "translucent_bsdf" => .Some("color:Color,normal:Vector^BSDF:Closure"),
+        "transparent_bsdf" => .Some("color:Color^BSDF:Closure"),
+        "uvmap" => .Some("attribute:Str,from_dupli:Bool^UV:Vector"),
+        "value" => .Some("value:F32!^value:F32"),
+        "vector_curves" => .Some("extrapolate:Bool,fac:F32,max_x:F32!,min_x:F32!,value:Vector^value:Vector"),
+        "vector_displacement" => .Some("displacement_method:Enum[both~bump~true],midlevel:F32,scale:F32,space:Enum[object~tangent~world],vector:Color^displacement:Vector"),
+        "vector_map_range" => .Some("from_max:Vector,from_min:Vector,range_type:Enum[linear~smootherstep~smoothstep~stepped],steps:Vector,to_max:Vector,to_min:Vector,use_clamp:Bool,vector:Vector^vector:Vector"),
+        "vector_math" => .Some("math_type:Enum[absolute~add~ceil~cosine~cross_product~distance~divide~dot_product~faceforward~floor~fraction~length~maximum~minimum~modulo~multiply~multiply_add~normalize~power~project~reflect~refract~round~scale~sign~sine~snap~subtract~tangent~wrap],scale:F32,vector1:Vector,vector2:Vector,vector3:Vector^value:F32,vector:Vector"),
+        "vector_rotate" => .Some("angle:F32,axis:Vector,center:Vector,invert:Bool,rotate_type:Enum[axis~euler_xyz~x_axis~y_axis~z_axis],rotation:Vector,vector:Vector^vector:Vector"),
+        "vector_transform" => .Some("convert_from:Enum[camera~object~world],convert_to:Enum[camera~object~world],transform_type:Enum[normal~point~vector],vector:Vector^vector:Vector"),
+        "vertex_color" => .Some("layer_name:Str^alpha:F32,color:Color"),
+        "volume_coefficients" => .Some("IOR:F32,absorption_coeffs:Vector,alpha:F32,anisotropy:F32,backscatter:F32,diameter:F32,emission_coeffs:Vector,phase:Enum[Draine~Fournier-Forand~Henyey-Greenstein~Mie~Rayleigh],scatter_coeffs:Vector^volume:Closure"),
+        "volume_info" => .Some("^color:Color,density:F32,flame:F32,temperature:F32"),
+        "voronoi_texture" => .Some("detail:F32,dimensions:Enum[1D~2D~3D~4D],exponent:F32,feature:Enum[distance_to_edge~f1~f2~n_sphere_radius~smooth_f1],lacunarity:F32,metric:Enum[chebychev~euclidean~manhattan~minkowski],randomness:F32,roughness:F32,scale:F32,smoothness:F32,use_normalize:Bool,vector:Vector,w:F32^color:Color,distance:F32,position:Vector,radius:F32,w:F32"),
+        "wave_texture" => .Some("bands_direction:Enum[diagonal~x~y~z],detail:F32,detail_roughness:F32,detail_scale:F32,distortion:F32,phase:F32,profile:Enum[saw~sine~tri],rings_direction:Enum[spherical~x~y~z],scale:F32,vector:Vector,wave_type:Enum[bands~rings]^color:Color,fac:F32"),
+        "wavelength" => .Some("wavelength:F32^color:Color"),
+        "white_noise_texture" => .Some("dimensions:Enum[1D~2D~3D~4D],vector:Vector,w:F32^color:Color,value:F32"),
+        "wireframe" => .Some("size:F32,use_pixel_size:Bool^fac:F32"),
+        _ => .None,
+    }
+}
+
+priv fn shader_find_byte(s: str, b: u8, start: u64, end: u64) -> Option<u64> {
+    let i = start
+    let limit = if end > s.len() { s.len() } else { end }
+    while i < limit {
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shader_colon(item: str) -> Option<u64> {
+    shader_find_byte(item, 58u8, 0u64, item.len())
+}
+
+priv fn shader_type_end(item: str, start: u64) -> u64 {
+    let i = start
+    while i < item.len() {
+        let b = item.byte(i)
+        if b == 91u8 || b == 33u8 {
+            return i
+        }
+        i += 1u64
+    }
+    item.len()
+}
+
+priv fn shader_item_key(item: str) -> Option<str> {
+    let .Some(cp) = shader_colon(item) else { return .None }
+    .Some(item[0u64..cp].clone())
+}
+
+priv fn shader_item_type(item: str) -> str {
+    let cp = shader_colon(item) ?? 0u64
+    let start = cp + 1u64
+    let end = shader_type_end(item, start)
+    item[start..end].clone()
+}
+
+priv fn shader_input_item(ty: str, key: str) -> Option<str> {
+    let .Some(spec) = shader_node_spec(ty) else { return .None }
+    let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return .None }
+    let inputs = spec[0u64..bar].clone()
+    for item in inputs.split(",") {
+        if item.is_empty() {
+            continue
+        }
+        let .Some(cp) = shader_colon(item) else { continue }
+        if item[0u64..cp] == key {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv fn shader_output_item(ty: str, name: str) -> Option<str> {
+    let .Some(spec) = shader_node_spec(ty) else { return .None }
+    let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return .None }
+    let outputs = spec[(bar + 1u64)..spec.len()].clone()
+    for item in outputs.split(",") {
+        if item.is_empty() {
+            continue
+        }
+        let .Some(cp) = shader_colon(item) else { continue }
+        if item[0u64..cp] == name {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv fn shader_input_linkable(item: str) -> bool {
+    !item.ends_with("!")
+}
+
+priv fn shader_enum_has(item: str, label: str) -> bool {
+    let .Some(open) = shader_find_byte(item, 91u8, 0u64, item.len()) else { return false }
+    let .Some(close) = shader_find_byte(item, 93u8, open + 1u64, item.len()) else { return false }
+    if close <= open + 1u64 {
+        return false
+    }
+    let inside = item[(open + 1u64)..close].clone()
+    for part in inside.split("~") {
+        if part == label {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shader_ty_tag(t: str) -> u32 {
+    match t {
+        "Bool" => 1u32,
+        "I32" => 2u32,
+        "F32" => 4u32,
+        "Color" => 6u32,
+        "Vector" => 6u32,
+        "Enum" => 7u32,
+        "Str" => 8u32,
+        "Asset" => 10u32,
+        "Array" => 11u32,
+        "Closure" => 13u32,
+        _ => 0u32,
+    }
+}
+
+priv fn shader_input_allows(item: str, tag: u32, text: str) -> bool {
+    let t = shader_item_type(item)
+    if t == "Enum" {
+        return tag == 8u32 && shader_enum_has(item, text)
+    }
+    shader_ty_tag(t) == tag
+}
+
+priv fn shader_output_is_closure(item: str) -> bool {
+    shader_item_type(item) == "Closure"
+}
+
+priv fn shader_input_is_closure(item: str) -> bool {
+    shader_item_type(item) == "Closure"
+}
+
+priv fn shader_input_names(ty: str, linkable_only: bool) -> str {
+    let out = ""
+    let .Some(spec) = shader_node_spec(ty) else { return out }
+    let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return out }
+    let inputs = spec[0u64..bar].clone()
+    let first = true
+    for item in inputs.split(",") {
+        if item.is_empty() {
+            continue
+        }
+        if linkable_only && !shader_input_linkable(item) {
+            continue
+        }
+        let .Some(cp) = shader_colon(item) else { continue }
+        if !first {
+            out.push(", ")
+        }
+        out.push(item[0u64..cp])
+        first = false
+    }
+    out
+}
+
+priv fn shader_output_names(ty: str) -> str {
+    let out = ""
+    let .Some(spec) = shader_node_spec(ty) else { return out }
+    let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return out }
+    let outputs = spec[(bar + 1u64)..spec.len()].clone()
+    let first = true
+    for item in outputs.split(",") {
+        if item.is_empty() {
+            continue
+        }
+        let .Some(cp) = shader_colon(item) else { continue }
+        if !first {
+            out.push(", ")
+        }
+        out.push(item[0u64..cp])
+        first = false
+    }
+    out
+}
+
+// ---- Graph helpers ----
+
+priv fn shader_node_index(g: MaterialGraph, id: u32) -> Option<u64> {
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shader_alloc_node_id(mut g: MaterialGraph) -> u32 fails { FfiError } {
+    let max: u32 = 0u32
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].id > max {
+            max = g.nodes[i].id
+        }
+        i += 1u64
+    }
+    if max == std.u32.MAX {
+        fail err_invalid("node id overflow")
+    }
+    let id = max + 1u32
+    if id < std.u32.MAX {
+        g.next_node_id = id + 1u32
+    }
+    id
+}
+
+priv fn shader_push_node(mut g: MaterialGraph, ty: str) -> u32 fails { FfiError } {
+    let id = shader_alloc_node_id(mut g)?
+    g.nodes.push(ShaderNode {
+        id: id,
+        node_type: ty.clone(),
+        label: "",
+        params: Map.new<str, ShaderVal>(),
+    })
+    id
+}
+
+priv fn shader_put_param(mut g: MaterialGraph, node_id: u32, key: str, move v: ShaderVal) {
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].id == node_id {
+            g.nodes[i].params.insert(key.clone(), move v)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn shader_put_f32(mut g: MaterialGraph, node_id: u32, key: str, v: f32) {
+    shader_put_param(mut g, node_id, key, ShaderVal.F32 { v: v })
+}
+
+priv fn shader_put_i32(mut g: MaterialGraph, node_id: u32, key: str, v: i32) {
+    shader_put_param(mut g, node_id, key, ShaderVal.I32 { v: v })
+}
+
+priv fn shader_put_bool(mut g: MaterialGraph, node_id: u32, key: str, v: bool) {
+    shader_put_param(mut g, node_id, key, ShaderVal.Bool { v: v })
+}
+
+priv fn shader_put_f3(mut g: MaterialGraph, node_id: u32, key: str, v: [f32; 3]) {
+    shader_put_param(mut g, node_id, key, ShaderVal.Vec3 { v: v })
+}
+
+priv fn shader_put_str(mut g: MaterialGraph, node_id: u32, key: str, v: str) {
+    shader_put_param(mut g, node_id, key, ShaderVal.Str { v: v.clone() })
+}
+
+priv fn shader_remove_param(mut g: MaterialGraph, node_id: u32, key: str) {
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].id == node_id {
+            let _ = g.nodes[i].params.remove(key.clone())
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn shader_remove_incoming(mut g: MaterialGraph, node_id: u32, inlet: str) {
+    let kept = Vec.new<ShaderLink>()
+    let i = 0u64
+    while i < g.links.len() {
+        let l = g.links[i].clone()
+        if !(l.dst_node == node_id && l.dst_input == inlet) {
+            kept.push(l)
+        }
+        i += 1u64
+    }
+    g.links = move kept
+}
+
+priv fn shader_canonical_type(name: str) -> str {
+    match name {
+        "principled" => "principled_bsdf",
+        "principled_hair" => "principled_hair_bsdf",
+        "glass" => "glass_bsdf",
+        "transparent" => "transparent_bsdf",
+        "noise" => "noise_texture",
+        "voronoi" => "voronoi_texture",
+        "wave" => "wave_texture",
+        "brick" => "brick_texture",
+        "checker" => "checker_texture",
+        "white_noise" => "white_noise_texture",
+        "gabor" => "gabor_texture",
+        "color_ramp" => "rgb_ramp",
+        "curve_rgb" => "rgb_curves",
+        "curve_float" => "float_curve",
+        "ao" => "ambient_occlusion",
+        "bevel_node" => "bevel",
+        "tex_coord" => "texture_coordinate",
+        "image_tex" => "image_texture",
+        "mix_shader" => "mix_closure",
+        "add_shader" => "add_closure",
+        "volume_scatter" => "scatter_volume",
+        "volume_absorption" => "absorption_volume",
+        "bright_contrast" => "brightness_contrast",
+        _ => name.clone(),
+    }
+}
+
+priv fn shader_apply_defaults(mut g: MaterialGraph, id: u32, ty: str) {
+    if ty == "principled_bsdf" {
+        shader_put_f3(mut g, id, "base_color", [0.8f32, 0.8f32, 0.8f32])
+        shader_put_f32(mut g, id, "metallic", 0.0f32)
+        shader_put_f32(mut g, id, "roughness", 0.5f32)
+        shader_put_f32(mut g, id, "ior", 1.5f32)
+        shader_put_f32(mut g, id, "alpha", 1.0f32)
+        shader_put_f3(mut g, id, "emission_color", [1.0f32, 1.0f32, 1.0f32])
+        shader_put_f32(mut g, id, "emission_strength", 0.0f32)
+        shader_put_f32(mut g, id, "transmission", 0.0f32)
+        shader_put_f32(mut g, id, "coat", 0.0f32)
+        return
+    }
+    if ty == "principled_volume" {
+        shader_put_f3(mut g, id, "color", [0.5f32, 0.5f32, 0.5f32])
+        shader_put_f32(mut g, id, "density", 1.0f32)
+        shader_put_f32(mut g, id, "anisotropy", 0.0f32)
+        shader_put_f3(mut g, id, "absorption_color", [0.0f32, 0.0f32, 0.0f32])
+        shader_put_f32(mut g, id, "emission_strength", 0.0f32)
+        shader_put_f3(mut g, id, "emission_color", [1.0f32, 1.0f32, 1.0f32])
+        shader_put_f32(mut g, id, "blackbody_intensity", 0.0f32)
+        shader_put_f3(mut g, id, "blackbody_tint", [1.0f32, 1.0f32, 1.0f32])
+        shader_put_f32(mut g, id, "temperature", 1000.0f32)
+        return
+    }
+    if ty == "principled_hair_bsdf" {
+        shader_put_f32(mut g, id, "melanin", 0.8f32)
+        shader_put_f32(mut g, id, "melanin_redness", 1.0f32)
+        shader_put_f32(mut g, id, "roughness", 0.3f32)
+        shader_put_f32(mut g, id, "radial_roughness", 0.3f32)
+        shader_put_f32(mut g, id, "ior", 1.55f32)
+        return
+    }
+    if ty == "glass_bsdf" {
+        shader_put_f3(mut g, id, "color", [1.0f32, 1.0f32, 1.0f32])
+        shader_put_f32(mut g, id, "roughness", 0.0f32)
+        shader_put_f32(mut g, id, "IOR", 1.45f32)
+        return
+    }
+    if ty == "emission" {
+        shader_put_f3(mut g, id, "color", [1.0f32, 1.0f32, 1.0f32])
+        shader_put_f32(mut g, id, "strength", 1.0f32)
+        return
+    }
+    if ty == "transparent_bsdf" {
+        shader_put_f3(mut g, id, "color", [1.0f32, 1.0f32, 1.0f32])
+        return
+    }
+    if ty == "mix_closure" {
+        shader_put_f32(mut g, id, "fac", 0.5f32)
+        return
+    }
+    if ty == "background_shader" {
+        shader_put_f3(mut g, id, "color", [0.8f32, 0.8f32, 0.8f32])
+        shader_put_f32(mut g, id, "strength", 1.0f32)
+        return
+    }
+    if ty == "noise_texture" {
+        shader_put_f32(mut g, id, "detail", 2.0f32)
+        shader_put_f32(mut g, id, "scale", 5.0f32)
+        shader_put_f32(mut g, id, "roughness", 0.5f32)
+        shader_put_str(mut g, id, "dimensions", "3D")
+        return
+    }
+    if ty == "voronoi_texture" {
+        shader_put_f32(mut g, id, "scale", 5.0f32)
+        shader_put_str(mut g, id, "dimensions", "3D")
+        shader_put_str(mut g, id, "feature", "f1")
+        shader_put_str(mut g, id, "metric", "euclidean")
+        return
+    }
+    if ty == "wave_texture" {
+        shader_put_f32(mut g, id, "scale", 5.0f32)
+        shader_put_str(mut g, id, "wave_type", "bands")
+        return
+    }
+    if ty == "brick_texture" {
+        shader_put_f32(mut g, id, "scale", 5.0f32)
+        shader_put_f32(mut g, id, "mortar_size", 0.02f32)
+        shader_put_f32(mut g, id, "brick_width", 0.5f32)
+        shader_put_f32(mut g, id, "row_height", 0.25f32)
+        return
+    }
+    if ty == "checker_texture" {
+        shader_put_f32(mut g, id, "scale", 5.0f32)
+        return
+    }
+    if ty == "white_noise_texture" {
+        shader_put_str(mut g, id, "dimensions", "3D")
+        return
+    }
+    if ty == "gabor_texture" {
+        shader_put_f32(mut g, id, "scale", 5.0f32)
+        shader_put_f32(mut g, id, "frequency", 2.0f32)
+        shader_put_str(mut g, id, "type", "3D")
+        return
+    }
+    if ty == "image_texture" || ty == "environment_texture" {
+        shader_put_str(mut g, id, "colorspace", "sRGB")
+        shader_put_str(mut g, id, "alpha_type", "auto")
+        return
+    }
+    if ty == "bump" {
+        shader_put_f32(mut g, id, "height", 0.0f32)
+        shader_put_f32(mut g, id, "strength", 1.0f32)
+        shader_put_f32(mut g, id, "distance", 0.1f32)
+        return
+    }
+    if ty == "displacement" {
+        shader_put_f32(mut g, id, "height", 0.0f32)
+        shader_put_f32(mut g, id, "midlevel", 0.5f32)
+        shader_put_f32(mut g, id, "scale", 1.0f32)
+        shader_put_str(mut g, id, "space", "object")
+        return
+    }
+    if ty == "normal_map" {
+        shader_put_f32(mut g, id, "strength", 1.0f32)
+        shader_put_str(mut g, id, "space", "tangent")
+        return
+    }
+    if ty == "ambient_occlusion" {
+        shader_put_f32(mut g, id, "distance", 1.0f32)
+        shader_put_i32(mut g, id, "samples", 16i32)
+        return
+    }
+    if ty == "bevel" {
+        shader_put_f32(mut g, id, "radius", 0.05f32)
+        shader_put_i32(mut g, id, "samples", 4i32)
+        return
+    }
+    if ty == "mapping" {
+        shader_put_str(mut g, id, "mapping_type", "point")
+        shader_put_f3(mut g, id, "scale", [1.0f32, 1.0f32, 1.0f32])
+        return
+    }
+    if ty == "math" || ty == "vector_math" {
+        shader_put_str(mut g, id, "math_type", "add")
+        return
+    }
+    if ty == "mix_color" {
+        shader_put_str(mut g, id, "blend_type", "mix")
+        shader_put_f32(mut g, id, "fac", 0.5f32)
+        return
+    }
+    if ty == "map_range" {
+        shader_put_f32(mut g, id, "from_min", 0.0f32)
+        shader_put_f32(mut g, id, "from_max", 1.0f32)
+        shader_put_f32(mut g, id, "to_min", 0.0f32)
+        shader_put_f32(mut g, id, "to_max", 1.0f32)
+        shader_put_bool(mut g, id, "clamp", true)
+        return
+    }
+    if ty == "clamp" {
+        shader_put_f32(mut g, id, "min", 0.0f32)
+        shader_put_f32(mut g, id, "max", 1.0f32)
+        return
+    }
+    if ty == "fresnel" {
+        shader_put_f32(mut g, id, "IOR", 1.45f32)
+        return
+    }
+    if ty == "layer_weight" {
+        shader_put_f32(mut g, id, "blend", 0.5f32)
+        return
+    }
+    if ty == "blackbody" {
+        shader_put_f32(mut g, id, "temperature", 6500.0f32)
+        return
+    }
+    if ty == "rgb_ramp" {
+        shader_put_f32(mut g, id, "fac", 0.5f32)
+        shader_put_bool(mut g, id, "interpolate", true)
+        return
+    }
+}
+
+priv fn shader_material_index(s: SceneState, mat: u32) -> u64 fails { FfiError } {
+    let i = mat.to_u64()
+    if i < s.materials.len() {
+        return i
+    }
+    match s.find_material_idx(mat) {
+        .Some(j) => j,
+        .None => fail err_invalid("material index"),
+    }
+}
+
+priv fn shader_ensure_graph(mut st: SceneState, mi: u64) fails { FfiError } {
+    if !st.materials[mi].graph.nodes.is_empty() {
+        return
+    }
+    let base = st.materials[mi].base_color
+    let emission = st.materials[mi].emission
+    let metallic = st.materials[mi].metallic
+    let roughness = st.materials[mi].roughness
+    let emission_strength = st.materials[mi].emission_strength
+    let transmission = st.materials[mi].transmission
+    let bump_strength = st.materials[mi].bump
+    let noise_scale = st.materials[mi].noise_scale
+    let i = 0u64
+    while i < 3u64 {
+        if !std.f32.is_finite(base[i]) {
+            fail err_engine("non-finite base color")
+        }
+        i += 1u64
+    }
+    if !std.f32.is_finite(roughness)
+        || !std.f32.is_finite(metallic)
+        || !std.f32.is_finite(bump_strength)
+        || !std.f32.is_finite(noise_scale) {
+        fail err_engine("non-finite material parameter")
+    }
+    let g = MaterialGraph.new()
+    g.nodes.push(ShaderNode {
+        id: 1u32,
+        node_type: "principled_bsdf",
+        label: "",
+        params: Map.new<str, ShaderVal>(),
+    })
+    g.next_node_id = 2u32
+    shader_put_f3(mut g, 1u32, "base_color", [base[0u64], base[1u64], base[2u64]])
+    shader_put_f32(mut g, 1u32, "metallic", metallic)
+    shader_put_f32(mut g, 1u32, "roughness", roughness)
+    shader_put_f32(mut g, 1u32, "ior", 1.5f32)
+    shader_put_f32(mut g, 1u32, "alpha", 1.0f32)
+    shader_put_f3(mut g, 1u32, "emission_color", [emission[0u64], emission[1u64], emission[2u64]])
+    shader_put_f32(mut g, 1u32, "emission_strength", emission_strength)
+    shader_put_f32(mut g, 1u32, "transmission", transmission)
+    shader_put_f32(mut g, 1u32, "coat", 0.0f32)
+    g.surface_out = .Some((1u32, "BSDF"))
+    if bump_strength != 0.0f32 {
+        let noise = shader_push_node(mut g, "noise_texture")?
+        shader_put_str(mut g, noise, "dimensions", "3D")
+        shader_put_f32(mut g, noise, "scale", noise_scale)
+        shader_put_f32(mut g, noise, "detail", 2.0f32)
+        let bump = shader_push_node(mut g, "bump")?
+        shader_put_f32(mut g, bump, "strength", bump_strength)
+        g.links.push(ShaderLink {
+            src_node: noise,
+            src_output: "fac",
+            dst_node: bump,
+            dst_input: "height",
+        })
+        g.links.push(ShaderLink {
+            src_node: bump,
+            src_output: "normal",
+            dst_node: 1u32,
+            dst_input: "normal",
+        })
+    }
+    st.materials[mi].graph = move g
+}
+
+priv fn shader_add_node_core(mut st: SceneState, mi: u64, ty_name: str) -> u32 fails { FfiError } {
+    let ty = shader_canonical_type(ty_name)
+    if shader_node_spec(ty).is_none() {
+        fail err_invalid("unknown Cycles node: $ty_name")
+    }
+    let id = shader_push_node(mut st.materials[mi].graph, ty)?
+    shader_apply_defaults(mut st.materials[mi].graph, id, ty)
+    id
+}
+
+priv fn shader_set_param_core(
+    mut st: SceneState,
+    mi: u64,
+    node: u32,
+    key: str,
+    tag: u32,
+    text: str,
+    move val: ShaderVal,
+) fails { FfiError } {
+    shader_ensure_graph(mut st, mi)?
+    let idx = match shader_node_index(st.materials[mi].graph, node) {
+        .Some(i) => i,
+        .None => fail err_invalid("unknown shader node"),
+    }
+    let ty = st.materials[mi].graph.nodes[idx].node_type.clone()
+    let item = match shader_input_item(ty, key) {
+        .Some(it) => it,
+        .None => {
+            let valid = shader_input_names(ty, false)
+            fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
+        },
+    }
+    if !shader_input_allows(item, tag, text) {
+        let valid = shader_input_names(ty, false)
+        fail err_invalid("node $node ($ty) has no input/parameter \"$key\" or invalid value; valid inputs: [$valid]")
+    }
+    let key_name = match shader_item_key(item) {
+        .Some(k) => k,
+        .None => key.clone(),
+    }
+    shader_remove_incoming(mut st.materials[mi].graph, node, key_name)
+    let idx2 = match shader_node_index(st.materials[mi].graph, node) {
+        .Some(i) => i,
+        .None => fail err_invalid("unknown shader node"),
+    }
+    st.materials[mi].graph.nodes[idx2].params.insert(key_name, move val)
+}
+
+priv fn shader_link_core(
+    mut st: SceneState,
+    mi: u64,
+    src: u32,
+    output: str,
+    dst: u32,
+    input: str,
+) fails { FfiError } {
+    let src_idx = match shader_node_index(st.materials[mi].graph, src) {
+        .Some(i) => i,
+        .None => fail err_invalid("unknown shader node"),
+    }
+    let src_ty = st.materials[mi].graph.nodes[src_idx].node_type.clone()
+    let out_item = match shader_output_item(src_ty, output) {
+        .Some(it) => it,
+        .None => {
+            let valid = shader_output_names(src_ty)
+            fail err_invalid("node $src ($src_ty) has no output \"$output\"; valid outputs: [$valid]")
+        },
+    }
+    let out_name = match shader_item_key(out_item) {
+        .Some(k) => k,
+        .None => output.clone(),
+    }
+    let closure = shader_output_is_closure(out_item)
+    if dst == 0u32 {
+        let slot = input.clone()
+        if slot == "surface" {
+            if !closure {
+                fail err_invalid("material output has no compatible slot \"surface\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
+            }
+            st.materials[mi].graph.surface_out = .Some((src, out_name.clone()))
+            return
+        }
+        if slot == "volume" {
+            if !closure {
+                fail err_invalid("material output has no compatible slot \"volume\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
+            }
+            st.materials[mi].graph.volume_out = .Some((src, out_name.clone()))
+            return
+        }
+        if slot == "displacement" {
+            if closure {
+                fail err_invalid("material output has no compatible slot \"displacement\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
+            }
+            st.materials[mi].graph.displacement_out = .Some((src, out_name.clone()))
+            return
+        }
+        fail err_invalid("material output has no compatible slot \"$slot\" for $src_ty output $out_name; valid slots: [surface (closure), volume (closure), displacement (data)]")
+    }
+    let dst_idx = match shader_node_index(st.materials[mi].graph, dst) {
+        .Some(i) => i,
+        .None => fail err_invalid("unknown shader node"),
+    }
+    let dst_ty = st.materials[mi].graph.nodes[dst_idx].node_type.clone()
+    let valid_in = shader_input_names(dst_ty, true)
+    let in_item = match shader_input_item(dst_ty, input) {
+        .Some(it) => it,
+        .None => fail err_invalid("node $dst ($dst_ty) has no input \"$input\"; valid inputs: [$valid_in]"),
+    }
+    if !shader_input_linkable(in_item) {
+        fail err_invalid("node $dst ($dst_ty) has no input \"$input\"; valid inputs: [$valid_in]")
+    }
+    if closure != shader_input_is_closure(in_item) {
+        fail err_invalid("incompatible shader sockets")
+    }
+    let stack = Vec.new<u32>()
+    stack.push(src)
+    let seen = Vec.new<u32>()
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? 0u32
+        if cur == dst {
+            fail err_invalid("shader cycle")
+        }
+        if seen.contains(cur) {
+            continue
+        }
+        seen.push(cur)
+        let li = 0u64
+        while li < st.materials[mi].graph.links.len() {
+            let l = st.materials[mi].graph.links[li].clone()
+            if l.dst_node == cur {
+                stack.push(l.src_node)
+            }
+            li += 1u64
+        }
+    }
+    let inlet = match shader_item_key(in_item) {
+        .Some(k) => k,
+        .None => input.clone(),
+    }
+    shader_remove_param(mut st.materials[mi].graph, dst, inlet)
+    shader_remove_incoming(mut st.materials[mi].graph, dst, inlet)
+    st.materials[mi].graph.links.push(ShaderLink {
+        src_node: src,
+        src_output: out_name,
+        dst_node: dst,
+        dst_input: inlet,
+    })
+}
+
+priv fn shader_ramp_validate(pos: [f32], rgba: [f32]) -> bool {
+    if pos.is_empty() {
+        return false
+    }
+    for x in pos {
+        if !std.f32.is_finite(x) || x < 0.0f32 || x > 1.0f32 {
+            return false
+        }
+    }
+    let i = 1u64
+    while i < pos.len() {
+        if pos[i - 1u64] > pos[i] {
+            return false
+        }
+        i += 1u64
+    }
+    for v in rgba {
+        if !std.f32.is_finite(v) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn shader_set_image_inner(
+    mut st: SceneState,
+    mat: u32,
+    node: u32,
+    path_addr: u64,
+) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let mi = shader_material_index(st, mat)?
+    shader_ensure_graph(mut st, mi)?
+    let idx = match shader_node_index(st.materials[mi].graph, node) {
+        .Some(i) => i,
+        .None => fail err_invalid("unknown shader node"),
+    }
+    let ty = st.materials[mi].graph.nodes[idx].node_type.clone()
+    let path = read_path_text(path_addr)?
+    match (try std.sys.Fs.read(path)) {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+    let key = if ty == "ies_light" {
+        "ies"
+    } else if ty == "image_texture" || ty == "environment_texture" {
+        "filename"
+    } else {
+        fail err_invalid("not an image or IES node")
+    }
+    let val = ShaderVal.ImagePath { path: path.clone() }
+    shader_set_param_core(mut st, mi, node, key, 10u32, "", move val)?
+}
+
+priv fn shader_map_node(
+    mut st: SceneState,
+    mi: u64,
+    channel: u32,
+    path: str,
+    strength: f32,
+) fails { FfiError } {
+    let inlet = match channel {
+        0u32 => "base_color",
+        1u32 => "normal",
+        2u32 => "roughness",
+        3u32 => "metallic",
+        4u32 => "emission_color",
+        5u32 => "roughness",
+        6u32 => "metallic",
+        _ => fail err_engine("unknown texture channel"),
+    }
+    let color = channel == 0u32 || channel == 4u32
+    let dst: u32 = 1u32
+    if channel == 1u32 {
+        if shader_node_index(st.materials[mi].graph, 3u32) is .Some(bi) {
+            if st.materials[mi].graph.nodes[bi].node_type == "bump" {
+                dst = 3u32
+            }
+        }
+    }
+    let li = 0u64
+    while li < st.materials[mi].graph.links.len() {
+        let l = st.materials[mi].graph.links[li].clone()
+        if l.dst_node == dst && l.dst_input == inlet {
+            fail err_engine("duplicate texture channel")
+        }
+        li += 1u64
+    }
+    let img = shader_push_node(mut st.materials[mi].graph, "image_texture")?
+    shader_put_param(mut st.materials[mi].graph, img, "filename", ShaderVal.ImagePath { path: path.clone() })
+    if color {
+        shader_put_str(mut st.materials[mi].graph, img, "colorspace", "sRGB")
+    } else {
+        shader_put_str(mut st.materials[mi].graph, img, "colorspace", "Non-Color")
+    }
+    shader_put_str(mut st.materials[mi].graph, img, "alpha_type", "auto")
+    let out_src: u32 = img
+    let out_name: str = "color"
+    if channel == 1u32 {
+        let nm = shader_push_node(mut st.materials[mi].graph, "normal_map")?
+        shader_put_f32(mut st.materials[mi].graph, nm, "strength", strength)
+        shader_put_str(mut st.materials[mi].graph, nm, "space", "tangent")
+        st.materials[mi].graph.links.push(ShaderLink {
+            src_node: img,
+            src_output: "color",
+            dst_node: nm,
+            dst_input: "color",
+        })
+        out_src = nm
+        out_name = "normal"
+    } else if channel == 5u32 || channel == 6u32 {
+        let sep = shader_push_node(mut st.materials[mi].graph, "separate_color")?
+        shader_put_str(mut st.materials[mi].graph, sep, "color_type", "rgb")
+        st.materials[mi].graph.links.push(ShaderLink {
+            src_node: img,
+            src_output: "color",
+            dst_node: sep,
+            dst_input: "color",
+        })
+        out_src = sep
+        out_name = if channel == 5u32 { "g" } else { "b" }
+    }
+    shader_remove_param(mut st.materials[mi].graph, dst, inlet)
+    st.materials[mi].graph.links.push(ShaderLink {
+        src_node: out_src,
+        src_output: out_name,
+        dst_node: dst,
+        dst_input: inlet.clone(),
+    })
+    let mi_slot = 0u64
+    let slot_idx: Option<u64> = .None
+    let si = 0u64
+    let slot_idx2 = shader_find_map_slot(st, mi, channel)
+    match slot_idx2 {
+        .Some(si2) => {
+            st.materials[mi].maps[si2] = MaterialMapSlot {
+                channel: channel,
+                path: .Some(path.clone()),
+                image_id: .None,
+                strength: strength,
+            }
+        },
+        .None => {
+            st.materials[mi].maps.push(MaterialMapSlot {
+                channel: channel,
+                path: .Some(path.clone()),
+                image_id: .None,
+                strength: strength,
+            })
+        },
+    }
+    let _ = mi_slot
+    let _ = slot_idx
+    let _ = si
+}
+
+priv fn shader_find_map_slot(s: SceneState, mi: u64, channel: u32) -> Option<u64> {
+    let i = 0u64
+    while i < s.materials[mi].maps.len() {
+        if s.materials[mi].maps[i].channel == channel {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---- physical.rs validation and material application ----
+
+priv fn shader_unit_range(x: f32) -> bool {
+    x >= 0.0f32 && x <= 1.0f32
+}
+
+priv fn shader_nonneg(x: f32) -> bool {
+    std.f32.is_finite(x) && x >= 0.0f32
+}
+
+pub fn validate_pbr(p: BaPbr) fails { FfiError } {
+    if !(p.ior >= 1.0f32 && std.f32.is_finite(p.ior)) {
+        fail err_invalid("invalid physical material")
+    }
+    if p.thin_wall > 1u32 {
+        fail err_invalid("invalid physical material")
+    }
+    if !(p.volume_anisotropy >= -1.0f32 && p.volume_anisotropy <= 1.0f32) {
+        fail err_invalid("invalid physical material")
+    }
+    if !shader_unit_range(p.roughness)
+        || !shader_unit_range(p.metallic)
+        || !shader_unit_range(p.specular)
+        || !shader_unit_range(p.coat)
+        || !shader_unit_range(p.coat_roughness)
+        || !shader_unit_range(p.transmission)
+        || !shader_unit_range(p.sss)
+        || !shader_unit_range(p.aniso)
+        || !shader_unit_range(p.bump) {
+        fail err_invalid("invalid physical material")
+    }
+    let abs = p.volume_absorption_color
+    let scat = p.volume_scatter_color
+    let base = p.base_color
+    let em = p.emission
+    let i = 0u64
+    while i < 3u64 {
+        if !shader_unit_range(abs[i]) || !shader_unit_range(scat[i]) {
+            fail err_invalid("invalid physical material")
+        }
+        if !shader_nonneg(base[i]) || !shader_nonneg(em[i]) {
+            fail err_invalid("invalid physical material")
+        }
+        i += 1u64
+    }
+    if !shader_nonneg(p.emission_strength)
+        || !shader_nonneg(p.volume_scatter_density)
+        || !shader_nonneg(p.volume_absorption_density)
+        || !shader_nonneg(p.noise_scale) {
+        fail err_invalid("invalid physical material")
+    }
+}
+
+priv fn shader_pbr_graph(p: BaPbr) -> MaterialGraph fails { FfiError } {
+    let g = MaterialGraph.new()
+    g.nodes.push(ShaderNode {
+        id: 1u32,
+        node_type: "principled_bsdf",
+        label: "",
+        params: Map.new<str, ShaderVal>(),
+    })
+    g.next_node_id = 2u32
+    let base = p.base_color
+    let em = p.emission
+    shader_put_f3(mut g, 1u32, "base_color", [base[0u64], base[1u64], base[2u64]])
+    shader_put_f32(mut g, 1u32, "metallic", p.metallic)
+    shader_put_f32(mut g, 1u32, "roughness", p.roughness)
+    shader_put_f32(mut g, 1u32, "ior", p.ior)
+    shader_put_f32(mut g, 1u32, "alpha", 1.0f32)
+    shader_put_f3(mut g, 1u32, "emission_color", [em[0u64], em[1u64], em[2u64]])
+    shader_put_f32(mut g, 1u32, "emission_strength", p.emission_strength)
+    shader_put_f32(mut g, 1u32, "transmission", p.transmission)
+    shader_put_f32(mut g, 1u32, "coat", p.coat)
+    shader_put_f32(mut g, 1u32, "specular_ior_level", p.specular)
+    shader_put_f32(mut g, 1u32, "coat_roughness", p.coat_roughness)
+    shader_put_f32(mut g, 1u32, "subsurface_weight", p.sss)
+    shader_put_f32(mut g, 1u32, "anisotropic", p.aniso)
+    shader_put_i32(mut g, 1u32, "thin_wall", p.thin_wall.to_i32())
+    g.surface_out = .Some((1u32, "BSDF"))
+    if p.bump > 0.0f32 {
+        let noise = shader_push_node(mut g, "noise_texture")?
+        shader_put_str(mut g, noise, "dimensions", "3D")
+        shader_put_f32(mut g, noise, "scale", p.noise_scale)
+        shader_put_f32(mut g, noise, "detail", 2.0f32)
+        let bump = shader_push_node(mut g, "bump")?
+        shader_put_f32(mut g, bump, "strength", p.bump)
+        g.links.push(ShaderLink {
+            src_node: noise,
+            src_output: "fac",
+            dst_node: bump,
+            dst_input: "height",
+        })
+        g.links.push(ShaderLink {
+            src_node: bump,
+            src_output: "normal",
+            dst_node: 1u32,
+            dst_input: "normal",
+        })
+    }
+    let ac = p.volume_absorption_color
+    let sc = p.volume_scatter_color
+    let abs = [
+        (1.0f32 - ac[0u64]) * p.volume_absorption_density,
+        (1.0f32 - ac[1u64]) * p.volume_absorption_density,
+        (1.0f32 - ac[2u64]) * p.volume_absorption_density,
+    ]
+    let scat = [
+        sc[0u64] * p.volume_scatter_density,
+        sc[1u64] * p.volume_scatter_density,
+        sc[2u64] * p.volume_scatter_density,
+    ]
+    let d0 = scat[0u64] + abs[0u64]
+    let d1 = scat[1u64] + abs[1u64]
+    let d2 = scat[2u64] + abs[2u64]
+    let density = std.f32.max(d0, std.f32.max(d1, d2))
+    if density != 0.0f32 {
+        let vol = shader_push_node(mut g, "principled_volume")?
+        let tint0 = shader_medium_tint(abs[0u64], scat[0u64], density)
+        let tint1 = shader_medium_tint(abs[1u64], scat[1u64], density)
+        let tint2 = shader_medium_tint(abs[2u64], scat[2u64], density)
+        shader_put_f3(mut g, vol, "color", [scat[0u64] / density, scat[1u64] / density, scat[2u64] / density])
+        shader_put_f3(mut g, vol, "absorption_color", [tint0, tint1, tint2])
+        shader_put_f32(mut g, vol, "density", density)
+        shader_put_f32(mut g, vol, "anisotropy", p.volume_anisotropy)
+        let root = shader_push_node(mut g, "add_closure")?
+        g.links.push(ShaderLink {
+            src_node: 1u32,
+            src_output: "BSDF",
+            dst_node: root,
+            dst_input: "closure1",
+        })
+        g.links.push(ShaderLink {
+            src_node: vol,
+            src_output: "volume",
+            dst_node: root,
+            dst_input: "closure2",
+        })
+        g.surface_out = .Some((root, "closure"))
+    }
+    g
+}
+
+priv fn shader_medium_tint(absorption: f32, scatter: f32, density: f32) -> f32 {
+    let rest = density - scatter
+    if rest > 0.0f32 {
+        let t = 1.0f32 - std.f32.min(absorption / rest, 1.0f32)
+        t * t
+    } else {
+        1.0f32
+    }
+}
+
+priv fn shader_update_pbr_graph(mut g: MaterialGraph, p: BaPbr) {
+    let idx = shader_node_index(g, 1u32) ?? 999999999u64
+    if idx >= g.nodes.len() {
+        return
+    }
+    if g.nodes[idx].node_type != "principled_bsdf" {
+        return
+    }
+    let base = p.base_color
+    let em = p.emission
+    shader_put_f3(mut g, 1u32, "base_color", [base[0u64], base[1u64], base[2u64]])
+    shader_put_f32(mut g, 1u32, "metallic", p.metallic)
+    shader_put_f32(mut g, 1u32, "roughness", p.roughness)
+    shader_put_f32(mut g, 1u32, "ior", p.ior)
+    shader_put_f3(mut g, 1u32, "emission_color", [em[0u64], em[1u64], em[2u64]])
+    shader_put_f32(mut g, 1u32, "emission_strength", p.emission_strength)
+    shader_put_f32(mut g, 1u32, "transmission", p.transmission)
+    shader_put_f32(mut g, 1u32, "coat", p.coat)
+    shader_put_f32(mut g, 1u32, "specular_ior_level", p.specular)
+    shader_put_f32(mut g, 1u32, "coat_roughness", p.coat_roughness)
+    shader_put_f32(mut g, 1u32, "subsurface_weight", p.sss)
+    shader_put_f32(mut g, 1u32, "anisotropic", p.aniso)
+    shader_put_i32(mut g, 1u32, "thin_wall", p.thin_wall.to_i32())
+}
+
+pub fn apply_pbr_to_material(mut m: MaterialData, p: BaPbr) fails { FfiError } {
+    validate_pbr(p)?
+    let base = p.base_color
+    m.base_color = [base[0u64], base[1u64], base[2u64], 1.0f32]
+    m.metallic = p.metallic
+    m.roughness = p.roughness
+    m.ior = p.ior
+    m.specular = p.specular
+    m.coat = p.coat
+    m.coat_roughness = p.coat_roughness
+    m.transmission = p.transmission
+    m.sss = p.sss
+    m.aniso = p.aniso
+    m.emission = p.emission
+    m.emission_strength = p.emission_strength
+    m.volume_absorption_color = p.volume_absorption_color
+    m.volume_absorption_density = p.volume_absorption_density
+    m.volume_scatter_color = p.volume_scatter_color
+    m.volume_scatter_density = p.volume_scatter_density
+    m.volume_anisotropy = p.volume_anisotropy
+    m.thin_wall = p.thin_wall
+    m.bump = p.bump
+    m.noise_scale = p.noise_scale
+    if m.graph.nodes.is_empty() {
+        m.graph = shader_pbr_graph(p)?
+    } else {
+        shader_update_pbr_graph(mut m.graph, p)
+    }
+}
+
+priv fn shader_name_has_nul(name: str) -> bool {
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shader_scene_pbr_inner(
+    mut st: SceneState,
+    name: u64,
+    p2: u64,
+    material: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let mat_name = read_text(name)?
+    let p = read_BaPbr(p2)?
+    check_ptr(material, 4u64)?
+    if mat_name.is_empty() || shader_name_has_nul(mat_name) {
+        fail err_invalid("the material name is empty | fix: pass a non-empty name")
+    }
+    let i = 0u64
+    while i < st.materials.len() {
+        if st.materials[i].name == mat_name {
+            fail err_invalid("duplicate material name '$mat_name': this scene already has it | fix: edit it with s.find_material(\"$mat_name\")?.update(...), or start from an empty scene with `ba run --reset`")
+        }
+        i += 1u64
+    }
+    let id = st.alloc_mat_id()?
+    let mat = MaterialData.new(id, mat_name)
+    apply_pbr_to_material(mut mat, p)?
+    st.materials.push(move mat)
+    st.edited = true
+    write_out_u32(material, id)?
+}
+
+priv fn shader_scene_map_inner(
+    mut st: SceneState,
+    mat: u32,
+    channel: u32,
+    path_addr: u64,
+    strength: f32,
+) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let mi = shader_material_index(st, mat)?
+    if !std.f32.is_finite(strength) || strength < 0.0f32 || channel > 4u32 {
+        fail err_invalid("map channel or strength")
+    }
+    let path = read_path_text(path_addr)?
+    match (try std.sys.Fs.read(path)) {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+    shader_ensure_graph(mut st, mi)?
+    shader_map_node(mut st, mi, channel, path, strength)?
+}
+
+priv fn shader_scene_uv_scale_inner(mut st: SceneState, mat: u32, u: f32, v: f32) fails { FfiError } {
+    let mi = shader_material_index(st, mat)?
+    if !(std.f32.is_finite(u) && std.f32.is_finite(v)) {
+        fail err_invalid("nonfinite UV scale")
+    }
+    st.materials[mi].uv_scale = [u, v]
+}
+
+priv fn shader_scene_hdri_inner(
+    mut st: SceneState,
+    path_addr: u64,
+    strength: f32,
+    rotation: f32,
+) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    if !(std.f32.is_finite(rotation) && std.f32.is_finite(strength) && strength >= 0.0f32) {
+        fail err_invalid("invalid environment")
+    }
+    let path = read_path_text(path_addr)?
+    match (try std.sys.Fs.read(path)) {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+    st.world.hdri_path = .Some(path)
+    st.world.hdri_strength = strength
+    st.world.hdri_rotation = rotation
+    st.world.atmosphere = .None
+}
+
+// ---- Inner handlers for the 14 FFI exports ----
+
+priv fn shader_node_add_inner(
+    mut st: SceneState,
+    mat: u32,
+    a_type: u64,
+    node: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(node, 4u64)?
+    let mi = shader_material_index(st, mat)?
+    shader_ensure_graph(mut st, mi)?
+    let ty_name = read_text(a_type)?
+    let id = shader_add_node_core(mut st, mi, ty_name)?
+    write_out_u32(node, id)?
+}
+
+priv fn shader_set_float_inner(
+    mut st: SceneState,
+    mat: u32,
+    node: u32,
+    key: u64,
+    value: f32,
+) needs { FfiOs } fails { FfiError } {
+    let key_name = read_text(key)?
+    if !std.f32.is_finite(value) {
+        fail err_invalid("nonfinite float")
+    }
+    let mi = shader_material_index(st, mat)?
+    shader_set_param_core(mut st, mi, node, key_name, 4u32, "", ShaderVal.F32 { v: value })?
+}
+
+priv fn shader_set_int_inner(
+    mut st: SceneState,
+    mat: u32,
+    node: u32,
+    key: u64,
+    value: i32,
+) needs { FfiOs } fails { FfiError } {
+    let key_name = read_text(key)?
+    let mi = shader_material_index(st, mat)?
+    shader_set_param_core(mut st, mi, node, key_name, 2u32, "", ShaderVal.I32 { v: value })?
+}
+
+priv fn shader_set_vec_inner(
+    mut st: SceneState,
+    mat: u32,
+    node: u32,
+    key: u64,
+    xyz: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let key_name = read_text(key)?
+    let v = read_f32_3(xyz)?
+    let i = 0u64
+    while i < 3u64 {
+        if !std.f32.is_finite(v[i]) {
+            fail err_invalid("nonfinite vector")
+        }
+        i += 1u64
+    }
+    let mi = shader_material_index(st, mat)?
+    shader_set_param_core(mut st, mi, node, key_name, 6u32, "", ShaderVal.Vec3 { v: v })?
+}
+
+priv fn shader_set_str_inner(
+    mut st: SceneState,
+    mat: u32,
+    node: u32,
+    key: u64,
+    value: u64,
+) needs { FfiOs } fails { FfiError } {
+    let key_name = read_text(key)?
+    let value_text = read_text(value)?
+    let mi = shader_material_index(st, mat)?
+    shader_set_param_core(mut st, mi, node, key_name, 8u32, value_text, ShaderVal.Str { v: value_text.clone() })?
+}
+
+priv fn shader_set_bool_inner(
+    mut st: SceneState,
+    mat: u32,
+    node: u32,
+    key: u64,
+    value: u32,
+) needs { FfiOs } fails { FfiError } {
+    let key_name = read_text(key)?
+    if value > 1u32 {
+        fail err_invalid("expected boolean")
+    }
+    let mi = shader_material_index(st, mat)?
+    shader_set_param_core(mut st, mi, node, key_name, 1u32, "", ShaderVal.Bool { v: value == 1u32 })?
+}
+
+priv fn shader_set_ramp_inner(
+    mut st: SceneState,
+    mat: u32,
+    node: u32,
+    pos_addr: u64,
+    rgba_addr: u64,
+    count: u64,
+) needs { std.Unsafe } fails { FfiError } {
+    let pos = read_f32_slice(pos_addr, count)?
+    let rgba_count = checked_mul_u64(count, 4u64)?
+    let rgba = read_f32_slice(rgba_addr, rgba_count)?
+    if !shader_ramp_validate(pos.view_of(), rgba.view_of()) {
+        fail err_invalid("expected sorted ramp positions [0,1] and finite RGBA")
+    }
+    let stops = Vec.with_capacity<(f32, [f32; 4])>(count)
+    let i = 0u64
+    while i < count {
+        let k = i * 4u64
+        stops.push((pos[i], [rgba[k], rgba[k + 1u64], rgba[k + 2u64], rgba[k + 3u64]]))
+        i += 1u64
+    }
+    let mi = shader_material_index(st, mat)?
+    shader_ensure_graph(mut st, mi)?
+    let idx = match shader_node_index(st.materials[mi].graph, node) {
+        .Some(j) => j,
+        .None => fail err_invalid("unknown shader node"),
+    }
+    let ty = st.materials[mi].graph.nodes[idx].node_type.clone()
+    if ty == "rgb_curves" || ty == "float_curve" || ty == "vector_curves" {
+        st.materials[mi].graph.nodes[idx].params.insert("color_ramp", ShaderVal.Ramp { stops: move stops })
+        return
+    }
+    shader_set_param_core(mut st, mi, node, "color_ramp", 11u32, "", ShaderVal.Ramp { stops: move stops })?
+}
+
+priv fn shader_link_inner(
+    mut st: SceneState,
+    mat: u32,
+    src: u32,
+    output: u64,
+    dst: u32,
+    input: u64,
+) needs { FfiOs } fails { FfiError } {
+    let mi = shader_material_index(st, mat)?
+    shader_ensure_graph(mut st, mi)?
+    let out_name = read_text(output)?
+    let in_name = read_text(input)?
+    shader_link_core(mut st, mi, src, out_name, dst, in_name)?
+}
+
+priv fn shader_output_inner(
+    mut st: SceneState,
+    mat: u32,
+    slot: u64,
+    src: u32,
+    output: u64,
+) needs { FfiOs } fails { FfiError } {
+    let mi = shader_material_index(st, mat)?
+    shader_ensure_graph(mut st, mi)?
+    let out_name = read_text(output)?
+    let slot_name = read_text(slot)?
+    shader_link_core(mut st, mi, src, out_name, 0u32, slot_name)?
+}
+
+// ---- C ABI implementation functions (called by dispatch.blood) ----
+
+pub fn impl_ba_shader_node_add(p0: u64, mat: u32, a_type: u64, node: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_node_add_inner(mut st, mat, a_type, node)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_set_float(p0: u64, mat: u32, node: u32, key: u64, value: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_set_float_inner(mut st, mat, node, key, value)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_set_int(p0: u64, mat: u32, node: u32, key: u64, value: i32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_set_int_inner(mut st, mat, node, key, value)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_set_vec(p0: u64, mat: u32, node: u32, key: u64, xyz: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_set_vec_inner(mut st, mat, node, key, xyz)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_set_str(p0: u64, mat: u32, node: u32, key: u64, value: u64) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_set_str_inner(mut st, mat, node, key, value)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_set_bool(p0: u64, mat: u32, node: u32, key: u64, value: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_set_bool_inner(mut st, mat, node, key, value)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_set_image(p0: u64, mat: u32, node: u32, path: u64) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_set_image_inner(mut st, mat, node, path)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_set_ramp(p0: u64, mat: u32, node: u32, pos: u64, rgba: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_set_ramp_inner(mut st, mat, node, pos, rgba, count)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_link(p0: u64, mat: u32, src: u32, output: u64, dst: u32, input: u64) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_link_inner(mut st, mat, src, output, dst, input)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_shader_output(p0: u64, mat: u32, slot: u64, src: u32, output: u64) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_output_inner(mut st, mat, slot, src, output)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_scene_pbr(p0: u64, name: u64, p2: u64, material: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_scene_pbr_inner(mut st, name, p2, material)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_scene_map(p0: u64, material: u32, channel: u32, path: u64, strength: f32) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_scene_map_inner(mut st, material, channel, path, strength)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_scene_uv_scale(p0: u64, material: u32, u: f32, v: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_scene_uv_scale_inner(mut st, material, u, v)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn impl_ba_scene_hdri(p0: u64, path: u64, strength: f32, rotation: f32) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try shader_scene_hdri_inner(mut st, path, strength, rotation)
+    match res {
+        .Ok(_) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(e) => {
+            scene_put(s_idx, s_bid, move st)
+            fail e.clone()
+        },
+    }
+}
+

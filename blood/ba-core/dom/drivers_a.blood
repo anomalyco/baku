@@ -1,0 +1,1663 @@
+//! Drivers stored as real Blender SDNA records.
+//!
+//! A driver is an FCurve in an ID's AnimData.drivers list. Each curve
+//! points to a ChannelDriver (expression and variables), and each variable
+//! owns eight embedded DriverTarget records. Expressions are validated
+//! against Blender's ExprPyLike simple-expression subset before they are
+//! stored, so a driver created here can always be evaluated without Python.
+
+namespace ba_core.dom.drivers
+
+pub const MAX_DRIVER_VARIABLE_NAME_BYTES: u64 = 63u64
+pub const DRIVER_TARGETS: u64 = 8u64
+pub const DRIVER_TYPE_SCRIPTED: i64 = 1i64
+pub const DRIVER_FLAG_USE_SELF: i64 = 64i64
+pub const DRIVER_VAR_SINGLE_PROP: i64 = 0i64
+pub const FCURVE_MUTED: i32 = 16i32
+pub const FCURVE_DISABLED: i32 = 1024i32
+
+priv const dda_MAX_EXPRESSION_BYTES: u64 = 255u64
+priv const dda_MAX_PARSE_DEPTH: u64 = 128u64
+priv const dda_MAX_NODES: u64 = 1024u64
+
+priv fn dda_join_rna_path(prefix: str, path: str) -> str {
+    if path.starts_with("[") {
+        return "${prefix}${path}"
+    }
+    return "${prefix}.${path}"
+}
+
+priv fn dda_join_prefix(prefix: str, path: str) -> str {
+    if prefix.is_empty() {
+        return path.clone()
+    }
+    return dda_join_rna_path(prefix, path)
+}
+
+pub fn validate_data_path(path: str) -> Result<(), ba_core.dom.ShimError> {
+    if path.is_empty() || ba_core.str_has_nul(path) {
+        return .Err(ba_core.dom.ShimError.value("invalid driver data path"))
+    }
+    return .Ok(())
+}
+
+priv fn dda_rna_field_name(field: str) -> str {
+    if field == "nodetree" {
+        return "node_tree"
+    }
+    return field.clone()
+}
+
+/// Validate an expression against the simple-expression grammar in
+/// ba-anim: numbers, frame, the driver's variables, arithmetic,
+/// comparisons, boolean operators, ternaries and the whitelisted math
+/// functions. Python syntax (len([1, 2]), calls, imports, lambdas, ...)
+/// is refused.
+pub fn driver_expression_is_simple(expression: str, variables: [str]) -> bool {
+    return validate_simple_expression_inner(expression, variables, false, false).is_ok()
+}
+
+/// Whether an expression can run without Python, allowing safe self RNA-property
+/// paths when the driver has Blender's use_self flag. Dunder attributes/keys and
+/// method calls on self are still refused.
+pub fn driver_expression_is_simple_with_self(
+    expression: str,
+    variables: [str],
+    use_self: bool,
+) -> bool {
+    return validate_simple_expression_inner(expression, variables, false, use_self).is_ok()
+}
+
+pub fn validate_simple_expression_inner(
+    expression: str,
+    variables: [str],
+    allow_any_ident: bool,
+    allow_self: bool,
+) -> Result<(), str> {
+    if expression.is_empty() {
+        return .Ok(())
+    }
+    if expression.len() > dda_MAX_EXPRESSION_BYTES {
+        return .Err("expression exceeds length limit")
+    }
+    let parser = dda_ExpressionValidator.new(expression, variables, allow_any_ident, allow_self)?
+    parser.parse_expr()?
+    if !(parser.token is .Eof) {
+        return .Err("unexpected trailing tokens")
+    }
+    return .Ok(())
+}
+
+priv enum dda_Token {
+    Eof
+    Number(f64)
+    Ident(str)
+    Plus
+    Minus
+    Star
+    Slash
+    Comma
+    LParen
+    RParen
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+    Not
+    If
+    Else
+    Dot
+    LBracket
+    RBracket
+    Colon
+    Str(str)
+}
+
+priv struct dda_Lexer {
+    src: view str
+    pos: u64
+}
+
+priv fn dda_is_digit(b: u8) -> bool {
+    return b >= 48u8 && b <= 57u8
+}
+
+priv fn dda_is_alpha(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn dda_is_alnum(b: u8) -> bool {
+    return dda_is_alpha(b) || dda_is_digit(b)
+}
+
+priv fn dda_Lexer.new(expression: str) -> dda_Lexer from { expression } {
+    return dda_Lexer {
+        src: expression,
+        pos: 0u64,
+    }
+}
+
+priv fn dda_Lexer.dda_peek(l: dda_Lexer, offset: u64) -> Option<u8> {
+    let at = l.pos + offset
+    if at < l.src.len() {
+        return .Some(l.src.byte(at))
+    }
+    return .None
+}
+
+priv fn dda_Lexer.dda_next_is_digit(l: dda_Lexer, offset: u64) -> bool {
+    let peeked = l.dda_peek(offset)
+    match peeked {
+        .Some(b) => return dda_is_digit(b),
+        .None => return false,
+    }
+}
+
+priv fn dda_Lexer.next(mut l: dda_Lexer) -> Result<dda_Token, str> {
+    while l.pos < l.src.len() {
+        let b = l.src.byte(l.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 {
+            l.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if l.pos >= l.src.len() {
+        return .Ok(dda_Token.Eof)
+    }
+    let byte = l.src.byte(l.pos)
+    if dda_is_digit(byte) || (byte == 46u8 && l.dda_next_is_digit(1u64)) {
+        let start = l.pos
+        let is_float = false
+        while l.dda_next_is_digit(0u64) {
+            l.pos += 1u64
+        }
+        let dot_opt = l.dda_peek(0u64)
+        if dot_opt is .Some(dot_b) && dot_b == 46u8 {
+            is_float = true
+            l.pos += 1u64
+            while l.dda_next_is_digit(0u64) {
+                l.pos += 1u64
+            }
+        }
+        let exp_opt = l.dda_peek(0u64)
+        if exp_opt is .Some(exp_b) && (exp_b == 101u8 || exp_b == 69u8) {
+            is_float = true
+            l.pos += 1u64
+            let sign_opt = l.dda_peek(0u64)
+            if sign_opt is .Some(sign_b) && (sign_b == 43u8 || sign_b == 45u8) {
+                l.pos += 1u64
+            }
+            if !l.dda_next_is_digit(0u64) {
+                return .Err("invalid number exponent")
+            }
+            while l.dda_next_is_digit(0u64) {
+                l.pos += 1u64
+            }
+        }
+        let text: str = l.src[start..l.pos].clone()
+        if !is_float && text.starts_with("0") {
+            let bad = false
+            let ti = 0u64
+            while ti < text.len() {
+                if text.byte(ti) != 48u8 {
+                    bad = true
+                    break
+                }
+                ti += 1u64
+            }
+            if bad {
+                return .Err("octal literals are not supported")
+            }
+        }
+        let value: f64 = try {
+            std.num.parse_f64(text)?
+        } catch {
+            std.Malformed { .. } => std.f64.INFINITY,
+        }
+        return .Ok(dda_Token.Number(value))
+    }
+    let next_opt = l.dda_peek(1u64)
+    if next_opt is .Some(next) && next == 61u8
+        && (byte == 33u8 || byte == 61u8 || byte == 60u8 || byte == 62u8)
+    {
+        l.pos += 2u64
+        if byte == 33u8 && next == 61u8 {
+            return .Ok(dda_Token.Ne)
+        }
+        if byte == 61u8 && next == 61u8 {
+            return .Ok(dda_Token.Eq)
+        }
+        if byte == 60u8 && next == 61u8 {
+            return .Ok(dda_Token.Le)
+        }
+        if byte == 62u8 && next == 61u8 {
+            return .Ok(dda_Token.Ge)
+        }
+        return .Err("invalid operator")
+    }
+    if byte == 43u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Plus)
+    }
+    if byte == 45u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Minus)
+    }
+    if byte == 42u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Star)
+    }
+    if byte == 47u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Slash)
+    }
+    if byte == 40u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.LParen)
+    }
+    if byte == 41u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.RParen)
+    }
+    if byte == 44u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Comma)
+    }
+    if byte == 60u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Lt)
+    }
+    if byte == 62u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Gt)
+    }
+    if byte == 46u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Dot)
+    }
+    if byte == 91u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.LBracket)
+    }
+    if byte == 93u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.RBracket)
+    }
+    if byte == 58u8 {
+        l.pos += 1u64
+        return .Ok(dda_Token.Colon)
+    }
+    if byte == 34u8 || byte == 39u8 {
+        let quote = byte
+        let quote_code = quote.to_u32()
+        let out = std.text.Builder.new()
+        l.pos += 1u64
+        let closed = false
+        while l.pos < l.src.len() {
+            let dec = std.text.decode_char(l.src, l.pos)
+            let ch: u32 = dec.c
+            if ch == 92u32 {
+                let next_at = l.pos + dec.len
+                if next_at >= l.src.len() {
+                    return .Err("unterminated string")
+                }
+                let esc = std.text.decode_char(l.src, next_at)
+                let _ = out.push_scalar(esc.c)
+                l.pos = next_at + esc.len
+            } else if ch == quote_code {
+                l.pos = l.pos + dec.len
+                closed = true
+                break
+            } else {
+                let _ = out.push_scalar(ch)
+                l.pos = l.pos + dec.len
+            }
+        }
+        if !closed {
+            return .Err("unterminated string")
+        }
+        return .Ok(dda_Token.Str(out.to_str()))
+    }
+    if dda_is_alpha(byte) || byte == 95u8 {
+        let start = l.pos
+        while true {
+            let cont = match l.dda_peek(0u64) {
+                .Some(b) => dda_is_alnum(b) || b == 95u8,
+                .None => false,
+            }
+            if cont {
+                l.pos += 1u64
+            } else {
+                break
+            }
+        }
+        let text: str = l.src[start..l.pos].clone()
+        if text == "and" {
+            return .Ok(dda_Token.And)
+        }
+        if text == "or" {
+            return .Ok(dda_Token.Or)
+        }
+        if text == "not" {
+            return .Ok(dda_Token.Not)
+        }
+        if text == "if" {
+            return .Ok(dda_Token.If)
+        }
+        if text == "else" {
+            return .Ok(dda_Token.Else)
+        }
+        return .Ok(dda_Token.Ident(text))
+    }
+    return .Err("invalid character")
+}
+
+priv struct dda_ExpressionValidator {
+    variables: [str]
+    allow_any_ident: bool
+    allow_self: bool
+    lexer: dda_Lexer
+    token: dda_Token
+    nodes: u64
+    depth: u64
+}
+
+priv fn dda_ExpressionValidator.new(
+    expression: str,
+    variables: [str],
+    allow_any_ident: bool,
+    allow_self: bool,
+) -> Result<dda_ExpressionValidator, str> from { expression, variables } {
+    let lexer = dda_Lexer.new(expression)
+    let token = match lexer.next() {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    return .Ok(dda_ExpressionValidator {
+        variables: variables,
+        allow_any_ident: allow_any_ident,
+        allow_self: allow_self,
+        lexer: lexer,
+        token: token,
+        nodes: 0u64,
+        depth: 0u64,
+    })
+}
+
+priv fn dda_variables_contains(variables: [str], name: str) -> bool {
+    let i = 0u64
+    while i < variables.len() {
+        if variables[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn dda_ExpressionValidator.advance(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    let next = match v.lexer.next() {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    v.token = next
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.enter(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    if v.depth >= dda_MAX_PARSE_DEPTH {
+        return .Err("expression nesting is too deep")
+    }
+    v.depth += 1u64
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.leave(mut v: dda_ExpressionValidator) {
+    if v.depth > 0u64 {
+        v.depth -= 1u64
+    }
+}
+
+priv fn dda_ExpressionValidator.node(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.nodes += 1u64
+    if v.nodes > dda_MAX_NODES {
+        return .Err("expression has too many nodes")
+    }
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.parse_expr(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.enter()?
+    let result = v.parse_expr_inner()
+    v.leave()
+    return result
+}
+
+priv fn dda_ExpressionValidator.parse_expr_inner(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.parse_or()?
+    if v.token is .If {
+        v.advance()?
+        v.parse_or()?
+        if !(v.token is .Else) {
+            return .Err("expected else")
+        }
+        v.advance()?
+        v.parse_expr()?
+        v.node()?
+    }
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.parse_or(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.enter()?
+    let result = v.parse_or_inner()
+    v.leave()
+    return result
+}
+
+priv fn dda_ExpressionValidator.parse_or_inner(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.parse_and()?
+    if v.token is .Or {
+        v.advance()?
+        v.parse_or()?
+        v.node()?
+    }
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.parse_and(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.enter()?
+    let result = v.parse_and_inner()
+    v.leave()
+    return result
+}
+
+priv fn dda_ExpressionValidator.parse_and_inner(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.parse_not()?
+    if v.token is .And {
+        v.advance()?
+        v.parse_and()?
+        v.node()?
+    }
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.parse_not(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.enter()?
+    let result = v.parse_not_inner()
+    v.leave()
+    return result
+}
+
+priv fn dda_ExpressionValidator.parse_not_inner(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    if v.token is .Not {
+        v.advance()?
+        v.parse_not()?
+        return v.node()
+    }
+    return v.parse_cmp()
+}
+
+priv fn dda_ExpressionValidator.dda_cmp_op(v: dda_ExpressionValidator) -> bool {
+    if v.token is .Eq {
+        return true
+    }
+    if v.token is .Ne {
+        return true
+    }
+    if v.token is .Lt {
+        return true
+    }
+    if v.token is .Le {
+        return true
+    }
+    if v.token is .Gt {
+        return true
+    }
+    if v.token is .Ge {
+        return true
+    }
+    return false
+}
+
+priv fn dda_ExpressionValidator.parse_cmp(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.parse_add()?
+    if !v.dda_cmp_op() {
+        return .Ok(())
+    }
+    v.advance()?
+    v.parse_add()?
+    while v.dda_cmp_op() {
+        v.advance()?
+        v.parse_add()?
+    }
+    return v.node()
+}
+
+priv fn dda_ExpressionValidator.parse_add(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.parse_mul()?
+    while true {
+        if v.token is .Plus || v.token is .Minus {
+            v.advance()?
+            v.parse_mul()?
+            v.node()?
+        } else {
+            return .Ok(())
+        }
+    }
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.parse_mul(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.parse_unary()?
+    while true {
+        if v.token is .Star || v.token is .Slash {
+            v.advance()?
+            v.parse_unary()?
+            v.node()?
+        } else {
+            return .Ok(())
+        }
+    }
+    return .Ok(())
+}
+
+priv fn dda_ExpressionValidator.parse_unary(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    v.enter()?
+    let result = v.parse_unary_inner()
+    v.leave()
+    return result
+}
+
+priv fn dda_ExpressionValidator.parse_unary_inner(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    let tok = v.token.clone()
+    match tok {
+        .Plus => {
+            v.advance()?
+            return v.parse_unary()
+        }
+        .Minus => {
+            v.advance()?
+            v.parse_unary()?
+            return v.node()
+        }
+        .LParen => {
+            v.advance()?
+            v.parse_expr()?
+            if !(v.token is .RParen) {
+                return .Err("expected closing parenthesis")
+            }
+            v.advance()?
+            return .Ok(())
+        }
+        .Number(_) => {
+            v.advance()?
+            return v.node()
+        }
+        .Ident(name) => {
+            v.advance()?
+            if name == "self" && v.allow_self && !dda_variables_contains(v.variables, name) {
+                return v.parse_self_access()
+            }
+            if v.token is .LParen {
+                return v.parse_call_args(name)
+            }
+            if name.starts_with("__") {
+                return .Err("dunder identifiers are not allowed")
+            }
+            let is_builtin = name == "frame" || name == "pi" || name == "True" || name == "False"
+            if !v.allow_any_ident && !is_builtin && !dda_variables_contains(v.variables, name) {
+                return .Err("unknown driver variable")
+            }
+            return v.node()
+        }
+        _ => return .Err("expected expression"),
+    }
+}
+
+priv fn dda_ExpressionValidator.parse_call_args(mut v: dda_ExpressionValidator, name: str) -> Result<(), str> {
+    if !(v.token is .LParen) {
+        return .Err("expected function arguments")
+    }
+    v.advance()?
+    let count: u64 = 0u64
+    if v.token is .RParen {
+        v.advance()?
+    } else {
+        while true {
+            if v.nodes >= dda_MAX_NODES {
+                return .Err("expression has too many nodes")
+            }
+            v.parse_expr()?
+            count += 1u64
+            if count > dda_MAX_NODES {
+                return .Err("too many function arguments")
+            }
+            if v.token is .Comma {
+                v.advance()?
+            } else if v.token is .RParen {
+                v.advance()?
+                break
+            } else {
+                return .Err("invalid function argument list")
+            }
+        }
+    }
+    if !dda_valid_function(name, count) {
+        return .Err("unknown function or wrong argument count")
+    }
+    return v.node()
+}
+
+priv fn dda_ExpressionValidator.parse_self_access(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    let accessed = false
+    while true {
+        if v.token is .Dot {
+            v.advance()?
+            let tok = v.token.clone()
+            let member = match tok {
+                .Ident(m) => m,
+                _ => return .Err("expected attribute after 'self.'"),
+            }
+            if member.starts_with("__") {
+                return .Err("dunder self attributes are not allowed")
+            }
+            v.advance()?
+            if v.token is .LParen {
+                return .Err("method calls on self require Python")
+            }
+            accessed = true
+            v.node()?
+        } else if v.token is .LBracket {
+            v.advance()?
+            v.parse_self_subscript()?
+            accessed = true
+            v.node()?
+        } else {
+            break
+        }
+    }
+    if accessed {
+        return .Ok(())
+    }
+    return .Err("bare self reference requires Python")
+}
+
+priv fn dda_ExpressionValidator.parse_self_subscript(mut v: dda_ExpressionValidator) -> Result<(), str> {
+    let tok = v.token.clone()
+    match tok {
+        .Str(key) => {
+            if key.starts_with("__") {
+                return .Err("dunder self keys are not allowed")
+            }
+            v.advance()?
+            if !(v.token is .RBracket) {
+                return .Err("expected closing bracket")
+            }
+            v.advance()?
+            return .Ok(())
+        }
+        _ => {}
+    }
+    if v.token is .RBracket {
+        return .Err("empty subscript")
+    }
+    let slices: u64 = 0u64
+    if !(v.token is .Colon) && !(v.token is .RBracket) {
+        v.parse_expr()?
+    }
+    while v.token is .Colon {
+        slices += 1u64
+        if slices > 2u64 {
+            return .Err("too many slice colons")
+        }
+        v.advance()?
+        if !(v.token is .Colon) && !(v.token is .RBracket) {
+            v.parse_expr()?
+        }
+    }
+    if !(v.token is .RBracket) {
+        return .Err("expected closing bracket")
+    }
+    v.advance()?
+    return .Ok(())
+}
+
+priv fn dda_valid_function(name: str, count: u64) -> bool {
+    if (name == "min" || name == "max") && count > 0u64 {
+        return true
+    }
+    return match (name, count) {
+        ("radians", 1u64) => true,
+        ("degrees", 1u64) => true,
+        ("abs", 1u64) => true,
+        ("fabs", 1u64) => true,
+        ("floor", 1u64) => true,
+        ("ceil", 1u64) => true,
+        ("trunc", 1u64) => true,
+        ("int", 1u64) => true,
+        ("round", 1u64) => true,
+        ("sin", 1u64) => true,
+        ("cos", 1u64) => true,
+        ("tan", 1u64) => true,
+        ("asin", 1u64) => true,
+        ("acos", 1u64) => true,
+        ("atan", 1u64) => true,
+        ("atan2", 2u64) => true,
+        ("exp", 1u64) => true,
+        ("log", 1u64) => true,
+        ("log", 2u64) => true,
+        ("sqrt", 1u64) => true,
+        ("pow", 2u64) => true,
+        ("fmod", 2u64) => true,
+        ("lerp", 3u64) => true,
+        ("clamp", 1u64) => true,
+        ("clamp", 3u64) => true,
+        ("sum", 1u64) => true,
+        ("sum", 2u64) => true,
+        ("smoothstep", 3u64) => true,
+        _ => false,
+    }
+}
+
+pub fn simple_custom_property_path(path: str) -> Option<str> {
+    let .Some(mid) = ba_core.str_strip_prefix(path, "[\"") else {
+        return .None
+    }
+    let .Some(inner) = ba_core.str_strip_suffix(mid, "\"]") else {
+        return .None
+    }
+    if ba_core.str_has_nul(inner) {
+        return .None
+    }
+    let out = std.text.Builder.with_capacity(inner.len())
+    let at: u64 = 0u64
+    while at < inner.len() {
+        let dec = std.text.decode_char(inner, at)
+        let ch: u32 = dec.c
+        at = at + dec.len
+        if ch == 92u32 {
+            if at >= inner.len() {
+                return .None
+            }
+            let esc = std.text.decode_char(inner, at)
+            let _ = out.push_scalar(esc.c)
+            at = at + esc.len
+        } else if ch == 34u32 {
+            return .None
+        } else {
+            let _ = out.push_scalar(ch)
+        }
+    }
+    return .Some(out.to_str())
+}
+
+/// Animatable channels that evaluation samples but the typed property table
+/// does not describe.
+pub fn untyped_channel(ty: str, leaf: str) -> bool {
+    if ty == "Object" && (leaf == "rotation_axis_angle" || leaf == "delta_rotation_quaternion") {
+        return true
+    }
+    if ty == "Camera" && (
+        leaf == "dof.focus_distance"
+        || leaf == "dof.aperture_fstop"
+        || leaf == "dof.aperture_blades"
+        || leaf == "dof.aperture_rotation"
+        || leaf == "dof.aperture_ratio"
+        || leaf == "dof.use_dof"
+    ) {
+        return true
+    }
+    if ty == "KeyBlock" && leaf == "value" {
+        return true
+    }
+    return false
+}
+
+pub fn driver_curve_path(curve: ba_blend.Value) -> str {
+    let bytes_opt = curve.data_bytes("rna_path")
+    if bytes_opt is .Some(bytes) {
+        let end: u64 = bytes.len()
+        let i = 0u64
+        while i < bytes.len() {
+            if bytes[i] == 0u8 {
+                end = i
+                break
+            }
+            i += 1u64
+        }
+        return std.text.from_utf8_lossy(bytes[0u64..end])
+    }
+    return curve.string("rna_path")
+}
+
+pub fn pointer_bytes(header: ba_blend.Header, address: u64) -> Result<Vec<u8>, ba_core.dom.ShimError> {
+    if header.pointer_size == 4u64 {
+        if address > 4294967295u64 {
+            return .Err(ba_core.dom.ShimError.range("pointer address does not fit 32 bits"))
+        }
+        let value = address.to_u32()
+        let out = Vec.new<u8>()
+        match header.endian {
+            .Little => out.push_u32_le(value),
+            .Big => out.push_u32_be(value),
+        }
+        return .Ok(out)
+    }
+    if header.pointer_size == 8u64 {
+        let out = Vec.new<u8>()
+        match header.endian {
+            .Little => out.push_u64_le(address),
+            .Big => out.push_u64_be(address),
+        }
+        return .Ok(out)
+    }
+    return .Err(ba_core.dom.ShimError.invalid("invalid pointer width"))
+}
+
+pub fn int32_bytes(header: ba_blend.Header, value: i32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    match header.endian {
+        .Little => out.push_u32_le(value.to_u32()),
+        .Big => out.push_u32_be(value.to_u32()),
+    }
+    return out
+}
+
+priv fn dda_escape_rna_name(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len())
+    for ch in std.text.chars(name) {
+        if ch == 34u32 || ch == 92u32 {
+            out.push_byte(92u8)
+        }
+        out.push_char(ch)
+    }
+    return out.to_str()
+}
+
+priv fn dda_target_field_span(
+    dna: ba_blend.Dna,
+    field: str,
+) -> Result<(u64, u64, u64), ba_core.dom.ShimError> {
+    let .Some(sdna) = dna.find("DriverTarget") else {
+        return .Err(ba_core.dom.ShimError.unsupported("missing DriverTarget SDNA"))
+    }
+    let structure_opt = dna.structure(sdna)
+    let .Some(structure) = structure_opt else {
+        return .Err(ba_core.dom.ShimError.unsupported("missing DriverTarget SDNA"))
+    }
+    let target_size = structure.size
+    let meta_opt = dna.field(sdna, field)
+    let .Some(meta) = meta_opt else {
+        return .Err(ba_core.dom.ShimError.unsupported("missing DriverTarget.${field}"))
+    }
+    return .Ok((target_size, meta.offset, meta.size))
+}
+
+pub fn write_target_bytes(
+    mut e: ba_core.dom.Edit,
+    variable: ba_core.dom.Key,
+    target_index: u64,
+    field: str,
+    bytes: [u8],
+) -> Result<(), ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let span = dda_target_field_span(e.owned.dna, field)?
+    let target_size = span.0
+    let field_offset = span.1
+    let field_size = span.2
+    if bytes.len() != field_size {
+        return .Err(ba_core.dom.ShimError.invalid("driver target field width mismatch"))
+    }
+    let dna = e.owned.dna
+    let .Some(var_sdna) = dna.find("DriverVar") else {
+        return .Err(ba_core.dom.ShimError.unsupported("missing DriverVar SDNA"))
+    }
+    let targets_opt = dna.field(var_sdna, "targets")
+    let .Some(targets_meta) = targets_opt else {
+        return .Err(ba_core.dom.ShimError.unsupported("missing DriverVar.targets"))
+    }
+    let dst = e.bytes_mut(variable)?
+    let base_res = ba_blend.bl_checked_add(targets_meta.offset, field_offset)
+    let .Some(base_offset) = base_res else {
+        return .Err(ba_core.dom.ShimError.range("driver target offset overflow"))
+    }
+    let start0_res = ba_blend.bl_checked_mul(target_index, target_size)
+    let .Some(start0) = start0_res else {
+        return .Err(ba_core.dom.ShimError.range("driver target offset overflow"))
+    }
+    let start_res = ba_blend.bl_checked_add(start0, base_offset)
+    let .Some(start) = start_res else {
+        return .Err(ba_core.dom.ShimError.range("driver target offset overflow"))
+    }
+    let end_res = ba_blend.bl_checked_add(start, bytes.len())
+    let .Some(end) = end_res else {
+        return .Err(ba_core.dom.ShimError.range("driver target offset overflow"))
+    }
+    if start > end || end > dst.len() {
+        return .Err(ba_core.dom.ShimError.range("driver target outside storage"))
+    }
+    let _ = std.slice.copy_bytes(mut dst[start..end], bytes)
+    return .Ok(())
+}
+
+pub fn write_target_int(
+    mut e: ba_core.dom.Edit,
+    variable: ba_core.dom.Key,
+    target_index: u64,
+    field: str,
+    value: i64,
+) -> Result<(), ba_core.dom.ShimError> {
+    let span = dda_target_field_span(e.owned.dna, field)?
+    let field_size = span.2
+    let endian = e.owned.header.endian
+    let bytes: Vec<u8> = match (field_size, endian) {
+        (1u64, _) => {
+            let out = Vec.new<u8>()
+            out.push(value.to_u8())
+            out
+        }
+        (2u64, .Little) => {
+            let out = Vec.new<u8>()
+            out.push_u16_le(value.to_u16())
+            out
+        }
+        (2u64, .Big) => {
+            let out = Vec.new<u8>()
+            out.push_u16_be(value.to_u16())
+            out
+        }
+        (4u64, .Little) => {
+            let out = Vec.new<u8>()
+            out.push_u32_le(value.to_u32())
+            out
+        }
+        (4u64, .Big) => {
+            let out = Vec.new<u8>()
+            out.push_u32_be(value.to_u32())
+            out
+        }
+        (8u64, .Little) => {
+            let out = Vec.new<u8>()
+            out.push_u64_le(value.to_u64())
+            out
+        }
+        (8u64, .Big) => {
+            let out = Vec.new<u8>()
+            out.push_u64_be(value.to_u64())
+            out
+        }
+        _ => {
+            return .Err(ba_core.dom.ShimError.invalid("unsupported driver target integer width"))
+        }
+    }
+    return write_target_bytes(mut e, variable, target_index, field, bytes.view_of())
+}
+
+pub fn ensure_anim_data(
+    mut e: ba_core.dom.Edit,
+    target_key: ba_core.dom.Key,
+) -> Result<ba_core.dom.Key, ba_core.dom.ShimError> {
+    let owner = target_key.owner
+    let adt_old: u64 = {
+        let value = e.value(target_key)?
+        if value.field("adt") is .None {
+            let ty = value.ty_str()
+            return .Err(ba_core.dom.ShimError.unsupported("${ty} has no animation data"))
+        }
+        value.ptr("adt")
+    }
+    if adt_old != 0u64 {
+        let key = ba_core.dom.Key.data(owner, adt_old)
+        let is_anim = {
+            let value = e.value(key)?
+            value.ty_eq("AnimData")
+        }
+        if !is_anim {
+            return .Err(ba_core.dom.ShimError.invalid("invalid animation data"))
+        }
+        return .Ok(key)
+    }
+    let adt = e.add(owner, "AnimData", 1u64)?
+    e.ptr(target_key, "adt", adt.old)?
+    let has_influence = {
+        let dna = e.owned.dna
+        match dna.find("AnimData") {
+            .Some(sdna) => dna.field(sdna, "act_influence") is .Some(_),
+            .None => false,
+        }
+    }
+    if has_influence {
+        e.floats(adt, "act_influence", [1.0f32])?
+    }
+    return .Ok(adt)
+}
+
+pub fn existing_anim_data(
+    mut e: ba_core.dom.Edit,
+    target_key: ba_core.dom.Key,
+) -> Result<Option<ba_core.dom.Key>, ba_core.dom.ShimError> {
+    let value = e.value(target_key)?
+    if value.field("adt") is .None {
+        return .Ok(.None)
+    }
+    let adt_old = value.ptr("adt")
+    if adt_old == 0u64 {
+        return .Ok(.None)
+    }
+    let key = ba_core.dom.Key.data(target_key.owner, adt_old)
+    let is_anim = {
+        let v = e.value(key)?
+        v.ty_eq("AnimData")
+    }
+    if !is_anim {
+        return .Err(ba_core.dom.ShimError.invalid("invalid animation data"))
+    }
+    return .Ok(.Some(key))
+}
+
+pub fn delete_keys(mut e: ba_core.dom.Edit, keys: [ba_core.dom.Key]) {
+    let seen = Set.new<(u64, u64)>()
+    for key in keys {
+        if seen.insert((key.owner, key.old)) {
+            let _ = e.delete(key)
+        }
+    }
+}
+
+pub fn collect_variable_children(id_old: u64, channel: ba_blend.Value) -> Vec<ba_core.dom.Key> {
+    let keys = Vec.new<ba_core.dom.Key>()
+    let variables = channel.list("variables")
+    for variable in variables {
+        let var_key = ba_core.dom.Key.data(id_old, variable.old)
+        keys.push(var_key)
+        let targets_opt = variable.field("targets")
+        if targets_opt is .Some(targets) {
+            let t = 0u64
+            while t < DRIVER_TARGETS {
+                let target_opt = targets.at(t)
+                let .Some(target) = target_opt else {
+                    break
+                }
+                let path = target.ptr("rna_path")
+                if path != 0u64 {
+                    keys.push(ba_core.dom.Key.data(id_old, path))
+                }
+                t += 1u64
+            }
+        }
+    }
+    return keys
+}
+
+pub struct DriverTargetInfo {
+    pub namespace_owner: u64
+    pub target_key: ba_core.dom.Key
+    pub full_path: str
+}
+
+priv fn dda_search_tree(
+    tree: ba_blend.Value,
+    target_key: ba_core.dom.Key,
+    ty: str,
+    h: ba_core.dom.Handle,
+) -> Option<(ba_core.dom.Key, str)> {
+    let nodes = tree.list("nodes")
+    for node in nodes {
+        if ty == "bNode" {
+            if node.old == h.key.old {
+                let raw = node.string("name")
+                let node_name: str = if raw.is_empty() {
+                    node.string("label")
+                } else {
+                    raw
+                }
+                let escaped = dda_escape_rna_name(node_name)
+                let path = "nodes[\"${escaped}\"]"
+                return .Some((target_key, path))
+            }
+            continue
+        }
+        let inputs = node.list("inputs")
+        for socket in inputs {
+            if socket.old == h.key.old {
+                let raw_node = node.string("name")
+                let node_name: str = if raw_node.is_empty() {
+                    node.string("label")
+                } else {
+                    raw_node
+                }
+                let ident = socket.string("identifier")
+                let sock_name: str = if ident.is_empty() {
+                    socket.string("name")
+                } else {
+                    ident
+                }
+                let esc_node = dda_escape_rna_name(node_name)
+                let esc_sock = dda_escape_rna_name(sock_name)
+                let path = "nodes[\"${esc_node}\"].inputs[\"${esc_sock}\"]"
+                return .Some((target_key, path))
+            }
+        }
+        let outputs = node.list("outputs")
+        for socket in outputs {
+            if socket.old == h.key.old {
+                let raw_node = node.string("name")
+                let node_name: str = if raw_node.is_empty() {
+                    node.string("label")
+                } else {
+                    raw_node
+                }
+                let ident = socket.string("identifier")
+                let sock_name: str = if ident.is_empty() {
+                    socket.string("name")
+                } else {
+                    ident
+                }
+                let esc_node = dda_escape_rna_name(node_name)
+                let esc_sock = dda_escape_rna_name(sock_name)
+                let path = "nodes[\"${esc_node}\"].outputs[\"${esc_sock}\"]"
+                return .Some((target_key, path))
+            }
+        }
+    }
+    return .None
+}
+
+pub fn ba_core.dom.NativeEngine.node_tree_path(
+    eng: ba_core.dom.NativeEngine,
+    h: ba_core.dom.Handle,
+) -> Result<Option<(ba_core.dom.Key, str)>, ba_core.dom.ShimError> {
+    let value = eng.value(h)?
+    let ty = value.ty_str()
+    if ty != "bNode" && ty != "bNodeSocket" {
+        return .Ok(.None)
+    }
+    let file = eng.document()
+    let owner_old = h.key.owner
+    let owner_opt = file.get(owner_old)
+    let .Some(owner_value) = owner_opt else {
+        return .Err(ba_core.dom.ShimError.removed("missing owning ID"))
+    }
+    if owner_value.ty_eq("bNodeTree") {
+        return .Ok(dda_search_tree(owner_value, ba_core.dom.Key.id(owner_old), ty, h))
+    }
+    let checked_old: u64 = 0u64
+    let tree_followed = owner_value.follow("nodetree")
+    if tree_followed is .Some(tree) {
+        if tree.ty_eq("bNodeTree") && owner_value.has_local_block(tree.old) {
+            checked_old = tree.old
+            let found = dda_search_tree(tree, ba_core.dom.Key.data(owner_old, tree.old), ty, h)
+            if found is .Some(pair) {
+                return .Ok(.Some(pair))
+            }
+        }
+    }
+    let tree_sdna_opt = file.dna.find("bNodeTree")
+    if tree_sdna_opt is .Some(tree_sdna) {
+        let olds = file.owned_data_olds(owner_old)
+        for data_old in olds {
+            if data_old == checked_old {
+                continue
+            }
+            let meta_opt = file.local_block_meta(owner_old, data_old)
+            if meta_opt is .Some(meta) && meta.sdna == tree_sdna {
+                let tree_opt = owner_value.local_get(data_old)
+                if tree_opt is .Some(tree) {
+                    let found = dda_search_tree(tree, ba_core.dom.Key.data(owner_old, data_old), ty, h)
+                    if found is .Some(pair) {
+                        return .Ok(.Some(pair))
+                    }
+                }
+            }
+        }
+    }
+    return .Ok(.None)
+}
+
+pub fn ba_core.dom.NativeEngine.driver_full_path(
+    eng: ba_core.dom.NativeEngine,
+    h: ba_core.dom.Handle,
+    path: str,
+) -> Result<DriverTargetInfo, ba_core.dom.ShimError> {
+    validate_data_path(path)?
+    let h_base = eng.driver_base(h, path)
+    return eng.driver_record_path(h_base, path)
+}
+
+/// A material or world addresses its nodes through the embedded tree,
+/// which owns their animation data.
+pub fn ba_core.dom.NativeEngine.driver_base(
+    eng: ba_core.dom.NativeEngine,
+    h: ba_core.dom.Handle,
+    path: str,
+) -> ba_core.dom.Handle {
+    if path.starts_with("nodes[") {
+        let tree_opt: Option<ba_core.dom.Handle> = match eng.node_tree(h) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        if tree_opt is .Some(tree) {
+            return tree
+        }
+    }
+    return h
+}
+
+/// The record and property that path names from h, and where its
+/// driver is stored. A driver animates one property of its owner: a path
+/// into another ID or an element subscript is refused.
+pub fn ba_core.dom.NativeEngine.driver_property(
+    eng: ba_core.dom.NativeEngine,
+    h: ba_core.dom.Handle,
+    path: str,
+) -> Result<(ba_core.dom.Handle, str, DriverTargetInfo), ba_core.dom.ShimError> {
+    let h_base = eng.driver_base(h, path)
+    let resolved = match eng.resolve_record(h_base, path) {
+        .Ok(pair) => pair,
+        .Err(_) => (h_base, path.clone()),
+    }
+    let record = resolved.0
+    let leaf = resolved.1
+    let target: DriverTargetInfo = if record.key == h_base.key {
+        eng.driver_full_path(h_base, leaf)?
+    } else {
+        eng.driver_full_path(h_base, path)?
+    }
+    let inside: bool = if record.key == h_base.key {
+        true
+    } else {
+        let node_path_opt = eng.node_tree_path(record)?
+        match node_path_opt {
+            .Some(pair) => pair.0 == target.target_key,
+            .None => record.key.owner == h_base.key.owner
+                && record.key.old != record.key.owner
+                && eng.value(record)?.ty_str() != "bNodeTree",
+        }
+    }
+    if !inside {
+        return .Err(ba_core.dom.ShimError.new(
+            ba_core.dom.BA_ERR_BLENDER,
+            ba_core.dom.RNA_TYPE,
+            "driver_add(): path spans ID blocks",
+        ))
+    }
+    if leaf.ends_with("]") && !leaf.ends_with("\"]") {
+        return .Err(ba_core.dom.ShimError.new(
+            ba_core.dom.BA_ERR_BLENDER,
+            ba_core.dom.RNA_TYPE,
+            "driver_add(): path includes an index; pass it as the index argument",
+        ))
+    }
+    return .Ok((record, leaf, target))
+}
+
+/// Stored driver paths on the owner of target that name leaf on
+/// record. Blender addresses a socket by index where a record handle
+/// yields its name, so one channel has more than one spelling.
+pub fn ba_core.dom.NativeEngine.driver_aliases(
+    eng: ba_core.dom.NativeEngine,
+    target: DriverTargetInfo,
+    record: ba_core.dom.Handle,
+    leaf: str,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let owner_opt: Option<ba_core.dom.Handle> = match eng.handle(target.target_key) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    let .Some(owner) = owner_opt else {
+        return Vec.new<str>()
+    }
+    let value_opt: Option<ba_blend.Value> = match eng.value(owner) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    let .Some(value) = value_opt else {
+        return Vec.new<str>()
+    }
+    let adt_opt = value.follow("adt")
+    if adt_opt is .Some(adt) {
+        let curves = adt.list("drivers")
+        for curve in curves {
+            let stored = driver_curve_path(curve)
+            let keep = if stored == target.full_path {
+                true
+            } else {
+                let resolved = eng.resolve_record(owner, stored)
+                match resolved {
+                    .Ok(pair) => pair.0.key == record.key && pair.1 == leaf,
+                    .Err(_) => false,
+                }
+            }
+            if keep {
+                out.push(move stored)
+            }
+        }
+    }
+    return out
+}
+
+/// Whether the stored driver path stored names path on h.
+pub fn ba_core.dom.NativeEngine.driver_names(
+    eng: ba_core.dom.NativeEngine,
+    h: ba_core.dom.Handle,
+    path: str,
+    stored: str,
+) -> bool {
+    let h_base = eng.driver_base(h, path)
+    let target_res = eng.driver_full_path(h_base, path)
+    let .Ok(target) = target_res else {
+        return false
+    }
+    let owner_res = eng.handle(target.target_key)
+    let .Ok(owner) = owner_res else {
+        return false
+    }
+    let resolved = match eng.resolve_record(h_base, path) {
+        .Ok(pair) => pair,
+        .Err(_) => (h_base, path.clone()),
+    }
+    let record = resolved.0
+    let leaf = resolved.1
+    if stored == target.full_path {
+        return true
+    }
+    let check_res = eng.resolve_record(owner, stored)
+    let ok = match check_res {
+        .Ok(pair) => pair.0.key == record.key && pair.1 == leaf,
+        .Err(_) => false,
+    }
+    return ok
+}
+
+pub fn ba_core.dom.NativeEngine.driver_record_path(
+    eng: ba_core.dom.NativeEngine,
+    h: ba_core.dom.Handle,
+    path: str,
+) -> Result<DriverTargetInfo, ba_core.dom.ShimError> {
+    let value = eng.value(h)?
+    let ty = value.ty_str()
+    if h.key.old == h.key.owner || ty == "bNodeTree" || (value.field("adt") is .Some(_)) {
+        return .Ok(DriverTargetInfo {
+            namespace_owner: h.key.owner,
+            target_key: h.key,
+            full_path: path.clone(),
+        })
+    }
+    if ty == "Bone" {
+        let armature_old = h.key.owner
+        let file = eng.document()
+        let objects = file.ids("OB")
+        let object_old: u64 = 0u64
+        let found = false
+        for object in objects {
+            if object.ptr("data") == armature_old {
+                object_old = object.old
+                found = true
+                break
+            }
+        }
+        if !found {
+            return .Err(ba_core.dom.ShimError.missing("no object using this armature"))
+        }
+        let bone_name = value.string("name")
+        let escaped = dda_escape_rna_name(bone_name)
+        let prefix = "pose.bones[\"${escaped}\"]"
+        return .Ok(DriverTargetInfo {
+            namespace_owner: object_old,
+            target_key: ba_core.dom.Key.id(object_old),
+            full_path: dda_join_prefix(prefix, path),
+        })
+    }
+    if ty == "bPoseChannel" {
+        let owner_old = h.key.owner
+        let is_object = {
+            let file0 = eng.document()
+            let obj_opt = file0.get(owner_old)
+            match obj_opt {
+                .Some(object) => object.ty_eq("Object"),
+                .None => false,
+            }
+        }
+        let object_old: u64 = 0u64
+        if is_object {
+            object_old = owner_old
+        } else {
+            let file = eng.document()
+            let objects = file.ids("OB")
+            let found = false
+            for object in objects {
+                let pose_opt = object.follow("pose")
+                if pose_opt is .Some(pose) {
+                    let chans = pose.list("chanbase")
+                    let chan_found = false
+                    for p in chans {
+                        if p.old == h.key.old {
+                            chan_found = true
+                            break
+                        }
+                    }
+                    if chan_found {
+                        object_old = object.old
+                        found = true
+                        break
+                    }
+                }
+            }
+            if !found {
+                return .Err(ba_core.dom.ShimError.removed("missing owning ID"))
+            }
+        }
+        let chan_name = value.string("name")
+        let escaped = dda_escape_rna_name(chan_name)
+        let prefix = "pose.bones[\"${escaped}\"]"
+        return .Ok(DriverTargetInfo {
+            namespace_owner: object_old,
+            target_key: ba_core.dom.Key.id(object_old),
+            full_path: dda_join_prefix(prefix, path),
+        })
+    }
+    if ty.ends_with("ModifierData") {
+        let owner_old = h.key.owner
+        let file = eng.document()
+        let owner_opt = file.get(owner_old)
+        let .Some(owner) = owner_opt else {
+            return .Err(ba_core.dom.ShimError.removed("missing owning ID"))
+        }
+        let modifiers = owner.list("modifiers")
+        let item_opt: Option<ba_blend.Value> = .None
+        for item in modifiers {
+            if item.old == h.key.old {
+                item_opt = .Some(item)
+                break
+            }
+        }
+        let .Some(item) = item_opt else {
+            return .Err(ba_core.dom.ShimError.missing("modifier is not on its object"))
+        }
+        let mod_name: str = if item.field("modifier.name") is .Some(_) {
+            item.string("modifier.name")
+        } else {
+            item.string("name")
+        }
+        let escaped = dda_escape_rna_name(mod_name)
+        let prefix = "modifiers[\"${escaped}\"]"
+        return .Ok(DriverTargetInfo {
+            namespace_owner: owner_old,
+            target_key: ba_core.dom.Key.id(owner_old),
+            full_path: dda_join_prefix(prefix, path),
+        })
+    }
+    if ty == "bConstraint" {
+        let owner_old = h.key.owner
+        let file = eng.document()
+        let owner_opt = file.get(owner_old)
+        let .Some(owner) = owner_opt else {
+            return .Err(ba_core.dom.ShimError.removed("missing owning ID"))
+        }
+        let cons_name = value.string("name")
+        let cons_list = owner.list("constraints")
+        let direct = false
+        for item in cons_list {
+            if item.old == h.key.old {
+                direct = true
+                break
+            }
+        }
+        if direct {
+            let escaped = dda_escape_rna_name(cons_name)
+            let prefix = "constraints[\"${escaped}\"]"
+            return .Ok(DriverTargetInfo {
+                namespace_owner: owner_old,
+                target_key: ba_core.dom.Key.id(owner_old),
+                full_path: dda_join_prefix(prefix, path),
+            })
+        }
+        let pose_opt = owner.follow("pose")
+        if pose_opt is .Some(pose) {
+            let chans = pose.list("chanbase")
+            for channel in chans {
+                let chan_cons = channel.list("constraints")
+                let found_cons = false
+                for item in chan_cons {
+                    if item.old == h.key.old {
+                        found_cons = true
+                        break
+                    }
+                }
+                if found_cons {
+                    let chan_name = channel.string("name")
+                    let esc_chan = dda_escape_rna_name(chan_name)
+                    let esc_cons = dda_escape_rna_name(cons_name)
+                    let prefix = "pose.bones[\"${esc_chan}\"].constraints[\"${esc_cons}\"]"
+                    return .Ok(DriverTargetInfo {
+                        namespace_owner: owner_old,
+                        target_key: ba_core.dom.Key.id(owner_old),
+                        full_path: dda_join_prefix(prefix, path),
+                    })
+                }
+            }
+        }
+    }
+    let node_path_opt = eng.node_tree_path(h)?
+    if node_path_opt is .Some(pair) {
+        let target_key = pair.0
+        let prefix = pair.1
+        return .Ok(DriverTargetInfo {
+            namespace_owner: target_key.owner,
+            target_key: target_key,
+            full_path: dda_join_prefix(prefix, path),
+        })
+    }
+    let id_old = h.key.owner
+    let file = eng.document()
+    let owner_opt = file.get(id_old)
+    let .Some(owner) = owner_opt else {
+        return .Err(ba_core.dom.ShimError.removed("missing owning ID"))
+    }
+    let dna = owner.file.dna
+    let owner_ty = owner.ty_str()
+    let sdna_opt = dna.find(owner_ty)
+    let .Some(sdna) = sdna_opt else {
+        return .Err(ba_core.dom.ShimError.unsupported("missing owner SDNA"))
+    }
+    let target_ty = ty
+    let structure_opt = dna.structure(sdna)
+    if structure_opt is .Some(structure) {
+        let fi = 0u64
+        while fi < structure.fields.len() {
+            let field = structure.fields[fi]
+            fi += 1u64
+            if !field.pointer {
+                continue
+            }
+            let fname: str = dna.field_name(field).to_owned()
+            if fname.starts_with("_") || fname == "id" || fname == "adt" || fname == "next" || fname == "prev" {
+                continue
+            }
+            if dna.type_name(field.ty) == target_ty && owner.ptr(fname) == h.key.old {
+                let rna = dda_rna_field_name(fname)
+                if !rna.is_empty() {
+                    return .Ok(DriverTargetInfo {
+                        namespace_owner: id_old,
+                        target_key: ba_core.dom.Key.id(id_old),
+                        full_path: dda_join_prefix(rna, path),
+                    })
+                }
+            }
+        }
+    }
+    return .Err(ba_core.dom.ShimError.unsupported("${target_ty} has no path from its owning ID"))
+}
+
+pub fn ba_core.dom.NativeEngine.driver_channel_key(
+    eng: ba_core.dom.NativeEngine,
+    h: ba_core.dom.Handle,
+) -> Result<ba_core.dom.Key, ba_core.dom.ShimError> {
+    let value = eng.value(h)?
+    let ty = value.ty_str()
+    let key: ba_core.dom.Key = if ty == "ChannelDriver" {
+        ba_core.dom.Key.data(h.key.owner, h.key.old)
+    } else if ty == "FCurve" {
+        let driver_old = value.ptr("driver")
+        if driver_old == 0u64 {
+            return .Err(ba_core.dom.ShimError.missing("F-Curve has no driver"))
+        }
+        ba_core.dom.Key.data(h.key.owner, driver_old)
+    } else {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver F-Curve or ChannelDriver"))
+    }
+    let file = eng.document()
+    let channel = key.value(file)?
+    if channel.ty_str() != "ChannelDriver" {
+        return .Err(ba_core.dom.ShimError.missing("invalid ChannelDriver"))
+    }
+    return .Ok(key)
+}
+
+pub fn ba_core.dom.NativeEngine.variable_names(channel: ba_blend.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let variables = channel.list("variables")
+    for variable in variables {
+        out.push(variable.string("name"))
+    }
+    return out
+}
+
+pub fn variable_names(channel: ba_blend.Value) -> Vec<str> {
+    return ba_core.dom.NativeEngine.variable_names(channel)
+}
+
+pub fn ba_core.dom.NativeEngine.validate_stored_expression(
+    expression: str,
+    names: [str],
+    allow_self: bool,
+) -> Result<(), ba_core.dom.ShimError> {
+    let result = validate_simple_expression_inner(expression, names, false, allow_self)
+    match result {
+        .Ok(_) => return .Ok(()),
+        .Err(message) => {
+            return .Err(ba_core.dom.ShimError.new(
+                ba_core.dom.BA_ERR_DRIVER_UNSAFE,
+                ba_core.dom.RNA_VALUE,
+                "driver expression is not a simple expression: ${message}",
+            ))
+        }
+    }
+}
+
+pub fn validate_stored_expression(
+    expression: str,
+    names: [str],
+    allow_self: bool,
+) -> Result<(), ba_core.dom.ShimError> {
+    return ba_core.dom.NativeEngine.validate_stored_expression(expression, names, allow_self)
+}

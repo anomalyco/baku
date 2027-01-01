@@ -1,0 +1,1058 @@
+// CONTRACT: visc viscous.wgsl -> portable graphics.shaders ComputeProgram (8 entry points)
+//
+// Entry points (all group "viscous", PARAM_WORDS = 104 for every entry):
+//   freeze        workgroup (8, 8, 4)   param_words 104
+//   size_bricks   workgroup (128, 1, 1) param_words 104
+//   start         workgroup (8, 8, 4)   param_words 104
+//   beta          workgroup (256, 1, 1) param_words 104
+//   direction     workgroup (8, 8, 4)   param_words 104
+//   apply_matrix  workgroup (8, 8, 4)   param_words 104
+//   alpha         workgroup (256, 1, 1) param_words 104
+//   update        workgroup (8, 8, 4)   param_words 104
+//
+// pr_params word layout (104 words, multiple of 4):
+//   words   0..99  : Sim uniform verbatim (== GpuSimParams, 25 x vec4, 400 bytes):
+//                    0..3   dims (u32 x4)
+//                    4..7   origin (f32 x4; origin.w = word 7)
+//                    8..11  extent (f32 x4; extent.w = word 11)
+//                    12..15 gravity_dt (f32 x4; dt.w = word 15)
+//                    16..19 fluid (f32 x4; fluid.x = 16, fluid.z = 18)
+//                    20..23 rheology (rheology.x = 20, rheology.y = 21)
+//                    24..27 adhesion_a
+//                    28..31 adhesion_b
+//                    32..35 whitewater
+//                    36..39 force
+//                    40..43 flags (u32 x4; flags.x = word 40)
+//                    44..47 extra
+//                    48..51 witness_min
+//                    52..55 witness_max
+//                    56..59 foam_a
+//                    60..63 foam_b
+//                    64..67 densities (densities.x = word 64)
+//                    68..71 viscosities
+//                    72..75 exponents
+//                    76..79 yields
+//                    80..83 tensions
+//                    84..87 mixing
+//                    88..91 zero_mu
+//                    92..95 inf_mu
+//                    96..99 seconds
+//   word    100    : cg_bricks_len = arrayLength(&cg.bricks) in brick elements (NOT words/bytes)
+//   words   101..103 : _pad = 0
+//   (no overrides, no explicit nwg_x: indirect dispatch uses fixed slot pitch 65535.)
+//
+// Buffer slots (slot numbers are per kind; rw_u and rw_i share numbers):
+//   ro_f(0) = sdf      (array<vec4<f32>>, word = elem * 4)
+//   ro_f(1) = wall     (array<vec4<f32>>, word = elem * 4)
+//   rw_f(0) = velocity (array<vec4<f32>>, pure f32, word = elem * 4)
+//   rw_u(0) = rhs      (array<Slot> {v.xyz words 0..2, tag word 3}, word = i * 4 + field)
+//   rw_u(1) = work     (array<Slot> {v.xyz words 0..2, tag word 3}; faces F = (dims+1)^3;
+//                       [0,F) = p, [F,2F) = Ap, [2F,3F) = phase tail)
+//   rw_u(2) = cg       (Schedule: word 0 cursor, 1 count, 2 initial, 3 rho, 4 step,
+//                       5 conjugacy, 6 tolerance2; bricks[slot] @ word 7 + slot*3 + {0 origin,1 low,2 high})
+//   rw_u(3) = args     (u32 x3: [0] x groups, [1] y groups, [2] z groups = 2)
+//
+// Slots ACTUALLY used by each entry point:
+//   freeze       : ro_f(0) sdf, rw_f(0) velocity, rw_u(1) work, rw_u(2) cg
+//   size_bricks  : rw_u(2) cg, rw_u(3) args
+//   start        : ro_f(0) sdf, ro_f(1) wall, rw_f(0) velocity, rw_u(0) rhs, rw_u(1) work, rw_u(2) cg
+//   beta         : rw_u(2) cg, rw_u(3) args
+//   direction    : rw_u(0) rhs, rw_u(1) work, rw_u(2) cg
+//   apply_matrix : rw_u(0) rhs, rw_u(1) work, rw_u(2) cg
+//   alpha        : rw_u(2) cg, rw_u(3) args
+//   update       : rw_f(0) velocity, rw_u(0) rhs, rw_u(1) work, rw_u(2) cg
+// (args is written ONLY by size_bricks, beta, alpha; never touched inside an indirectly dispatched entry.)
+// size_bricks writes args[0] = min(count, 65535), args[1] = max(1, (count + 65534) / 65535), args[2] = 2,
+// and start/direction/apply_matrix/update use slot = group.x + 65535 * group.y (fixed row pitch, no num_workgroups).
+
+namespace ba_fluid_gpu.k.viscous
+
+pub const PARAM_WORDS: u32 = 104u32
+
+pub const SLOT_SDF: u32 = 0u32
+pub const SLOT_WALL: u32 = 1u32
+pub const SLOT_VELOCITY: u32 = 0u32
+pub const SLOT_RHS: u32 = 0u32
+pub const SLOT_WORK: u32 = 1u32
+pub const SLOT_CG: u32 = 2u32
+pub const SLOT_ARGS: u32 = 3u32
+
+priv const W_DIMS: u32 = 0u32
+priv const W_ORIGIN_W: u32 = 7u32
+priv const W_EXTENT_W: u32 = 11u32
+priv const W_GRAVITY_DT_W: u32 = 15u32
+priv const W_FLUID_X: u32 = 16u32
+priv const W_FLUID_Z: u32 = 18u32
+priv const W_RHEOLOGY_X: u32 = 20u32
+priv const W_RHEOLOGY_Y: u32 = 21u32
+priv const W_FLAGS_X: u32 = 40u32
+priv const W_DENSITIES_X: u32 = 64u32
+priv const W_VISCOSITIES: u32 = 68u32
+priv const W_EXPONENTS: u32 = 72u32
+priv const W_YIELDS: u32 = 76u32
+priv const W_ZERO_MU: u32 = 88u32
+priv const W_INF_MU: u32 = 92u32
+priv const W_SECONDS: u32 = 96u32
+priv const W_BRICKS_LEN: u32 = 100u32
+
+priv const CG_COUNT: u32 = 1u32
+priv const CG_INITIAL: u32 = 2u32
+priv const CG_RHO: u32 = 3u32
+priv const CG_STEP: u32 = 4u32
+priv const CG_CONJ: u32 = 5u32
+priv const CG_TOL: u32 = 6u32
+priv const CG_BRICKS: u32 = 7u32
+
+// ---------------------------------------------------------------------------
+// Literal / uniform / vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn lit_f(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.f(v)
+}
+
+priv fn lit_u(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.u(v)
+}
+
+priv fn lit_b(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.b(v)
+}
+
+priv fn param_f(lane: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pf(lane)
+}
+
+priv fn param_u(lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pu(lane)
+}
+
+priv fn param_f4(base: u32) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pf4(base)
+}
+
+priv fn param_u3(base: u32) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pu3(base)
+}
+
+priv fn uvec3_splat(v: graphics.shaders.Uint) -> graphics.shaders.UVec3 {
+    graphics.shaders.uvec3(v, v, v)
+}
+
+priv fn uvec3_ones() -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    uvec3_splat(lit_u(1u32))
+}
+
+priv fn sim_dims() -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    param_u3(W_DIMS)
+}
+
+priv fn sim_dims1() -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    sim_dims().add(uvec3_ones())
+}
+
+priv fn faces_count() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let d = sim_dims1()
+    d.x.mul(d.y).mul(d.z)
+}
+
+priv fn index3(p: graphics.shaders.UVec3, d: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    p.x.add(d.x.mul(p.y.add(d.y.mul(p.z))))
+}
+
+priv fn strides3(d: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let dx = d.x
+    let dy = d.y
+    graphics.shaders.uvec3(lit_u(1u32), dx, dx.mul(dy))
+}
+
+priv fn all_lt(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.lt(b.x).and(a.y.lt(b.y)).and(a.z.lt(b.z))
+}
+
+priv fn all_le(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.le(b.x).and(a.y.le(b.y)).and(a.z.le(b.z))
+}
+
+priv fn any_gt(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.gt(b.x).or(a.y.gt(b.y)).or(a.z.gt(b.z))
+}
+
+priv fn any_ge(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.ge(b.x).or(a.y.ge(b.y)).or(a.z.ge(b.z))
+}
+
+priv fn b2u(cond: graphics.shaders.Bool) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    cond.select_uint(lit_u(1u32), lit_u(0u32))
+}
+
+priv fn pick_u(v: graphics.shaders.UVec3, axis: u32) -> graphics.shaders.Uint {
+    let r = v.z
+    if axis == 0u32 { r = v.x }
+    if axis == 1u32 { r = v.y }
+    r
+}
+
+priv fn pick_f3(v: graphics.shaders.Vec3, axis: u32) -> graphics.shaders.Scalar {
+    let r = v.z
+    if axis == 0u32 { r = v.x }
+    if axis == 1u32 { r = v.y }
+    r
+}
+
+priv fn reciprocal(c: graphics.shaders.Vec2) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    c.y.gt(lit_f(0.0f32)).select(lit_f(1.0f32).div(c.x.max(lit_f(1.0e-30f32))), lit_f(0.0f32))
+}
+
+// ---------------------------------------------------------------------------
+// Slot (rhs / work) word helpers: Slot { v: vec3<f32>, tag: u32 } -> 4 words
+// ---------------------------------------------------------------------------
+
+priv fn slot_v3(elem: graphics.shaders.Uint, buf: graphics.shaders.RWBufferU32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(lit_u(4u32))
+    let vx = buf.load(base).as_f32()
+    let vy = buf.load(base.add(lit_u(1u32))).as_f32()
+    let vz = buf.load(base.add(lit_u(2u32))).as_f32()
+    graphics.shaders.Vec3 { x: vx, y: vy, z: vz }
+}
+
+priv fn store_slot_v3(elem: graphics.shaders.Uint, buf: graphics.shaders.RWBufferU32, v: graphics.shaders.Vec3) needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(lit_u(4u32))
+    buf.store(base, v.x.as_uint())
+    buf.store(base.add(lit_u(1u32)), v.y.as_uint())
+    buf.store(base.add(lit_u(2u32)), v.z.as_uint())
+}
+
+// ---------------------------------------------------------------------------
+// aperture.wgsl opening() + projection/aperture reuse via ba_fluid_gpu.kc
+// ---------------------------------------------------------------------------
+
+priv fn opening(p: graphics.shaders.UVec3, axis: u32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let n = sim_dims()
+    let pa = pick_u(p, axis)
+    let na = pick_u(n, axis)
+    let out = graphics.shaders.local_f32(lit_f(0.0f32))
+    let fx = param_u(W_FLAGS_X)
+    graphics.shaders.begin_if(pa.eq(lit_u(0u32)).or(pa.eq(na)))
+        let bit = lit_u(2u32 * axis).add(pa.eq(lit_u(0u32)).select_uint(lit_u(0u32), lit_u(1u32)))
+        let set = fx.bit_and(lit_u(1u32).shl(bit)).eq(lit_u(0u32)).not()
+        out.set(set.select(lit_f(0.0f32), lit_f(1.0f32)))
+    graphics.shaders.begin_else()
+        let open_all = fx.bit_and(lit_u(256u32)).eq(lit_u(0u32)).not()
+        let simple = open_all.or(any_ge(p, n))
+        let inner = graphics.shaders.local_f32(lit_f(0.0f32))
+        graphics.shaders.begin_if(simple)
+            inner.set(lit_f(1.0f32))
+        graphics.shaders.begin_else()
+            let i = index3(p, n)
+            let sa = pick_u(strides3(n), axis)
+            let l = ba_fluid_gpu.kc.ro_f_v4(SLOT_SDF, i.sub(sa))
+            let h = ba_fluid_gpu.kc.ro_f_v4(SLOT_SDF, i)
+            graphics.shaders.begin_if(l.w.min(h.w).gt(lit_f(1.25f32).mul(param_f(W_ORIGIN_W))))
+                inner.set(lit_f(1.0f32))
+            graphics.shaders.begin_else()
+                let ar = ba_fluid_gpu.kc.aperture(l, h, axis, param_f(W_EXTENT_W))
+                inner.set(ba_fluid_gpu.kc.projection_aperture(ar, lit_b(true)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        out.set(inner.get())
+    graphics.shaders.end_if()
+    out.get()
+}
+
+// ---------------------------------------------------------------------------
+// freeze helpers: occupied / centered / derivative / viscosity / material
+// ---------------------------------------------------------------------------
+
+priv fn occupied(q: graphics.shaders.UVec3, n: graphics.shaders.UVec3, vel: graphics.shaders.RWBufferF32) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let res = graphics.shaders.local_bool(lit_b(false))
+    graphics.shaders.begin_if(all_lt(q, n))
+        let i = index3(q, n.add(uvec3_ones()))
+        let w = vel.load(i.mul(lit_u(4u32)).add(lit_u(3u32)))
+        res.set(w.gt(lit_f(1.0e-5f32)))
+    graphics.shaders.end_if()
+    res.get()
+}
+
+priv fn centered(idx: graphics.shaders.Uint, s: graphics.shaders.UVec3, vel: graphics.shaders.RWBufferF32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(lit_u(4u32))
+    let hx = vel.load(idx.add(s.x).mul(lit_u(4u32)))
+    let hy = vel.load(idx.add(s.y).mul(lit_u(4u32)).add(lit_u(1u32)))
+    let hz = vel.load(idx.add(s.z).mul(lit_u(4u32)).add(lit_u(2u32)))
+    let cx = lit_f(0.5f32).mul(vel.load(base).add(hx))
+    let cy = lit_f(0.5f32).mul(vel.load(base.add(lit_u(1u32))).add(hy))
+    let cz = lit_f(0.5f32).mul(vel.load(base.add(lit_u(2u32))).add(hz))
+    graphics.shaders.Vec3 { x: cx, y: cy, z: cz }
+}
+
+priv fn derivative(idx: graphics.shaders.Uint, s: graphics.shaders.UVec3, axis: u32, lo: graphics.shaders.Bool, hi: graphics.shaders.Bool, vel: graphics.shaders.RWBufferF32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let sa = pick_u(s, axis)
+    let l = graphics.shaders.local_u32(idx)
+    let h = graphics.shaders.local_u32(idx)
+    graphics.shaders.begin_if(lo)
+        let below = idx.sub(sa)
+        let wl = vel.load(below.mul(lit_u(4u32)).add(lit_u(3u32)))
+        graphics.shaders.begin_if(wl.gt(lit_f(1.0e-5f32)))
+            l.set(below)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(hi)
+        let above = idx.add(sa)
+        let wh = vel.load(above.mul(lit_u(4u32)).add(lit_u(3u32)))
+        graphics.shaders.begin_if(wh.gt(lit_f(1.0e-5f32)))
+            h.set(above)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let both = l.get().eq(idx).not().and(h.get().eq(idx).not())
+    let scale = ba_fluid_gpu.kc.wsel_f(lit_f(1.0f32), lit_f(0.5f32), both)
+    let ch = centered(h.get(), s, vel)
+    let cl = centered(l.get(), s, vel)
+    ch.sub(cl).times(scale)
+}
+
+priv fn viscosity(q: graphics.shaders.UVec3, i: graphics.shaders.Uint, volume: graphics.shaders.Scalar, vel: graphics.shaders.RWBufferF32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let weights = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(lit_f(1.0f32), lit_f(0.0f32), lit_f(0.0f32), lit_f(0.0f32)))
+    let mu = graphics.shaders.local_f32(param_f(W_FLUID_Z))
+    let exponent = graphics.shaders.local_f32(param_f(W_RHEOLOGY_X))
+    let yield_pa = graphics.shaders.local_f32(param_f(W_RHEOLOGY_Y))
+    let work = graphics.shaders.rw_buffer_u32(SLOT_WORK)
+    let dx = param_f(W_DENSITIES_X)
+    graphics.shaders.begin_if(dx.gt(lit_f(0.0f32)))
+        let two_faces = faces_count().mul(lit_u(2u32))
+        let base_word = two_faces.add(i).mul(lit_u(4u32))
+        let wy = work.load(base_word.add(lit_u(1u32)))
+        let wz = work.load(base_word.add(lit_u(2u32)))
+        let wt = work.load(base_word.add(lit_u(3u32)))
+        let vx = wy.to_f32().div(lit_f(262144.0f32))
+        let vy = wz.to_f32().div(lit_f(262144.0f32))
+        let vz = wt.to_f32().div(lit_f(262144.0f32))
+        let vv = graphics.shaders.Vec3 { x: vx, y: vy, z: vz }
+        let vsum = vv.dot(graphics.shaders.splat(lit_f(1.0f32)))
+        let bval = lit_f(0.0f32).max(volume.sub(vsum))
+        let mass_v = graphics.shaders.Vec4 { x: bval, y: vx, z: vy, w: vz }
+        let mass4 = mass_v.mul(param_f4(W_DENSITIES_X))
+        let mesum = mass4.dot(graphics.shaders.splat4(lit_f(1.0f32)))
+        let frac = mass4.div(graphics.shaders.splat4(lit_f(1.0e-12f32).max(mesum)))
+        weights.set(frac)
+        mu.set(frac.dot(param_f4(W_VISCOSITIES)))
+        exponent.set(frac.dot(param_f4(W_EXPONENTS)))
+        yield_pa.set(frac.dot(param_f4(W_YIELDS)))
+    graphics.shaders.end_if()
+    let seconds = param_f4(W_SECONDS)
+    let sec_zero = seconds.x.eq(lit_f(0.0f32)).and(seconds.y.eq(lit_f(0.0f32))).and(seconds.z.eq(lit_f(0.0f32))).and(seconds.w.eq(lit_f(0.0f32)))
+    let fast = exponent.get().eq(lit_f(1.0f32)).and(yield_pa.get().eq(lit_f(0.0f32))).and(sec_zero)
+    let out = graphics.shaders.local_f32(lit_f(0.0f32))
+    graphics.shaders.begin_if(fast)
+        out.set(mu.get())
+    graphics.shaders.begin_else()
+        let n = sim_dims()
+        let s = strides3(n.add(uvec3_ones()))
+        let base4 = i.mul(lit_u(4u32))
+        let nx = vel.load(i.add(s.x).mul(lit_u(4u32))).sub(vel.load(base4))
+        let ny = vel.load(i.add(s.y).mul(lit_u(4u32)).add(lit_u(1u32))).sub(vel.load(base4.add(lit_u(1u32))))
+        let nz = vel.load(i.add(s.z).mul(lit_u(4u32)).add(lit_u(2u32))).sub(vel.load(base4.add(lit_u(2u32))))
+        let normal = graphics.shaders.Vec3 { x: nx, y: ny, z: nz }
+        let dxv = derivative(i, s, 0u32, q.x.gt(lit_u(0u32)), q.x.add(lit_u(1u32)).lt(n.x), vel)
+        let dyv = derivative(i, s, 1u32, q.y.gt(lit_u(0u32)), q.y.add(lit_u(1u32)).lt(n.y), vel)
+        let dzv = derivative(i, s, 2u32, q.z.gt(lit_u(0u32)), q.z.add(lit_u(1u32)).lt(n.z), vel)
+        let sx = dxv.y.add(dyv.x)
+        let sy = dxv.z.add(dzv.x)
+        let sz = dyv.z.add(dzv.y)
+        let shear_v = graphics.shaders.Vec3 { x: sx, y: sy, z: sz }
+        let ew = param_f(W_EXTENT_W)
+        let rate2 = lit_f(2.0f32).mul(normal.dot(normal)).add(shear_v.dot(shear_v)).mul(ew).mul(ew)
+        let rate = rate2.add(lit_f(0.04f32)).sqrt()
+        let any_sec = seconds.x.gt(lit_f(0.0f32)).or(seconds.y.gt(lit_f(0.0f32))).or(seconds.z.gt(lit_f(0.0f32))).or(seconds.w.gt(lit_f(0.0f32)))
+        let res = graphics.shaders.local_f32(lit_f(0.0f32))
+        graphics.shaders.begin_if(any_sec)
+            res.set(ba_fluid_gpu.kc.phase_stress(rate2.sqrt(), rate, weights.get(), param_f4(W_VISCOSITIES), param_f4(W_EXPONENTS), param_f4(W_YIELDS), param_f4(W_ZERO_MU), param_f4(W_INF_MU), seconds))
+        graphics.shaders.begin_else()
+            let mu_v = mu.get()
+            let yp = yield_pa.get()
+            let p_raw = mu_v.mul(rate.pow(exponent.get().sub(lit_f(1.0f32)))).add(yp.div(rate))
+            let lo = lit_f(0.1f32).mul(mu_v)
+            let hi = lit_f(64.0f32).mul(mu_v).add(lit_f(10.0f32).mul(yp)).min(lit_f(1.0e5f32))
+            res.set(p_raw.clamp(lo, hi))
+        graphics.shaders.end_if()
+        out.set(res.get())
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn material(q: graphics.shaders.UVec3, vel: graphics.shaders.RWBufferF32) needs { graphics.shaders.ComputeBuild } {
+    let n = sim_dims()
+    graphics.shaders.begin_if(all_le(q, n))
+        let i = index3(q, n.add(uvec3_ones()))
+        let k = graphics.shaders.local_f32(lit_f(-1.0f32))
+        let volume = vel.load(i.mul(lit_u(4u32)).add(lit_u(3u32)))
+        let inner_ok = all_lt(q, n).and(volume.gt(lit_f(1.0e-5f32)))
+        graphics.shaders.begin_if(inner_ok)
+            let fx = param_u(W_FLAGS_X)
+            let flag_open = fx.bit_and(lit_u(256u32)).eq(lit_u(0u32)).not()
+            let sdf_idx = index3(q, n)
+            let sdf_w = graphics.shaders.load_at(SLOT_SDF, sdf_idx.mul(lit_u(4u32)).add(lit_u(3u32)))
+            let do_k = flag_open.or(sdf_w.gt(lit_f(0.0f32)))
+            graphics.shaders.begin_if(do_k)
+                let visc = viscosity(q, i, volume, vel)
+                let kk = visc.mul(lit_f(1.0f32).min(volume)).mul(param_f(W_GRAVITY_DT_W)).mul(param_f(W_EXTENT_W)).mul(param_f(W_EXTENT_W))
+                k.set(kk)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let work = graphics.shaders.rw_buffer_u32(SLOT_WORK)
+        work.store(i.mul(lit_u(4u32)).add(lit_u(3u32)), k.get().as_uint())
+        let faces = faces_count()
+        let o0 = opening(q, 0u32)
+        let o1 = opening(q, 1u32)
+        let o2 = opening(q, 2u32)
+        let packed = graphics.shaders.pack4x8unorm(graphics.shaders.vec4(o0, o1, o2, lit_f(0.0f32)))
+        work.store(faces.add(i).mul(lit_u(4u32)).add(lit_u(3u32)), packed)
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// cell / area / masses / face sampling / wall speed / stress / shear
+// ---------------------------------------------------------------------------
+
+priv fn cell(idx: graphics.shaders.Uint, rhs: graphics.shaders.RWBufferU32, work: graphics.shaders.RWBufferU32) -> graphics.shaders.Vec2 needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(lit_u(4u32))
+    let raw = rhs.load(base.add(lit_u(3u32)))
+    let fluid0 = ba_fluid_gpu.kc.lv2(graphics.shaders.vec2(raw.as_f32(), param_f(W_FLUID_X)))
+    let dx = param_f(W_DENSITIES_X)
+    graphics.shaders.begin_if(dx.gt(lit_f(0.0f32)))
+        fluid0.set(graphics.shaders.unpack2x16float(raw))
+    graphics.shaders.end_if()
+    let fluid = fluid0.get()
+    let k = work.load(base.add(lit_u(3u32))).as_f32()
+    let zero2 = graphics.shaders.vec2(lit_f(0.0f32), lit_f(0.0f32))
+    let fx = fluid.x
+    let fy = fluid.y
+    let pos_k = graphics.shaders.vec2(k, lit_f(1.0f32).min(fx).mul(fy))
+    let inner = k.lt(lit_f(0.0f32)).select_vec2(zero2, pos_k)
+    fx.le(lit_f(1.0e-5f32)).select_vec2(zero2, inner)
+}
+
+priv fn area(idx: graphics.shaders.Uint, work: graphics.shaders.RWBufferU32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let faces = faces_count()
+    let tag = work.load(faces.add(idx).mul(lit_u(4u32)).add(lit_u(3u32)))
+    graphics.shaders.unpack4x8unorm(tag).xyz()
+}
+
+priv fn masses(q: graphics.shaders.UVec3, idx: graphics.shaders.Uint, rhs: graphics.shaders.RWBufferU32, work: graphics.shaders.RWBufferU32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let n = sim_dims()
+    let s = strides3(n.add(uvec3_ones()))
+    let hpair = cell(idx, rhs, work)
+    let h = hpair.y
+    let lx = graphics.shaders.local_f32(lit_f(0.0f32))
+    let ly = graphics.shaders.local_f32(lit_f(0.0f32))
+    let lz = graphics.shaders.local_f32(lit_f(0.0f32))
+    graphics.shaders.begin_if(q.x.gt(lit_u(0u32)))
+        let cx = cell(idx.sub(s.x), rhs, work)
+        lx.set(cx.y)
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.y.gt(lit_u(0u32)))
+        let cy = cell(idx.sub(s.y), rhs, work)
+        ly.set(cy.y)
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.z.gt(lit_u(0u32)))
+        let cz = cell(idx.sub(s.z), rhs, work)
+        lz.set(cz.y)
+    graphics.shaders.end_if()
+    let lv = graphics.shaders.Vec3 { x: lx.get(), y: ly.get(), z: lz.get() }
+    let hv = graphics.shaders.splat(h)
+    lv.add(hv).scale(0.5f32).mul(area(idx, work))
+}
+
+priv fn sample_face(idx: graphics.shaders.Uint, axis: u32, initial: bool, vel: graphics.shaders.RWBufferF32, work: graphics.shaders.RWBufferU32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let w = idx.mul(lit_u(4u32)).add(lit_u(axis))
+    if initial {
+        return vel.load(w)
+    }
+    work.load(w).as_f32()
+}
+
+priv fn wall_speed(r: graphics.shaders.Uint, b: u32, a: u32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let n = sim_dims()
+    let d = n.add(uvec3_ones())
+    let px = r.rem(d.x)
+    let py = r.div(d.x).rem(d.y)
+    let pz = r.div(d.x.mul(d.y))
+    let p = graphics.shaders.uvec3(px, py, pz)
+    let pb = pick_u(p, b)
+    let nb = pick_u(n, b)
+    let out = graphics.shaders.local_f32(lit_f(0.0f32))
+    graphics.shaders.begin_if(pb.eq(lit_u(0u32)).or(pb.eq(nb)))
+        out.set(lit_f(0.0f32))
+    graphics.shaders.begin_else()
+        let h = index3(p, n)
+        let sa = pick_u(strides3(n), b)
+        let l = h.sub(sa)
+        let lw = graphics.shaders.load_at(SLOT_SDF, l.mul(lit_u(4u32)).add(lit_u(3u32)))
+        let hw = graphics.shaders.load_at(SLOT_SDF, h.mul(lit_u(4u32)).add(lit_u(3u32)))
+        let chosen = lw.le(hw).select_uint(l, h)
+        out.set(graphics.shaders.load_at(SLOT_WALL, chosen.mul(lit_u(4u32)).add(lit_u(a))))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn normal_sample(idx: graphics.shaders.Uint, axis: u32, initial: bool, vel: graphics.shaders.RWBufferF32, work: graphics.shaders.RWBufferU32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    if initial {
+        let ar = pick_f3(area(idx, work), axis)
+        let out = graphics.shaders.local_f32(lit_f(0.0f32))
+        graphics.shaders.begin_if(ar.eq(lit_f(0.0f32)))
+            out.set(wall_speed(idx, axis, axis))
+        graphics.shaders.begin_else()
+            out.set(sample_face(idx, axis, true, vel, work))
+        graphics.shaders.end_if()
+        return out.get()
+    }
+    sample_face(idx, axis, false, vel, work)
+}
+
+priv fn drag(idx: graphics.shaders.Uint, axis_b: u32, axis_a: u32, k: graphics.shaders.Scalar, open_v: graphics.shaders.Scalar, uval: graphics.shaders.Scalar, initial: bool, vel: graphics.shaders.RWBufferF32, work: graphics.shaders.RWBufferU32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(lit_f(0.0f32))
+    let skip = open_v.eq(lit_f(1.0f32)).or(k.eq(lit_f(0.0f32)))
+    graphics.shaders.begin_if(skip.not())
+        let target = graphics.shaders.local_f32(lit_f(0.0f32))
+        if initial {
+            target.set(wall_speed(idx, axis_b, axis_a))
+        }
+        out.set(k.mul(lit_f(1.0f32).sub(open_v)).mul(uval.sub(target.get())))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn shear(q: graphics.shaders.UVec3, idx: graphics.shaders.Uint, a: u32, b: u32, plus: bool, uval: graphics.shaders.Scalar, l: graphics.shaders.Vec2, h: graphics.shaders.Vec2, initial: bool, rhs: graphics.shaders.RWBufferU32, work: graphics.shaders.RWBufferU32, vel: graphics.shaders.RWBufferF32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let n = sim_dims()
+    let s = strides3(n.add(uvec3_ones()))
+    let sa = pick_u(s, a)
+    let sb = pick_u(s, b)
+    let qa = pick_u(q, a)
+    let qb = pick_u(q, b)
+    let na = pick_u(n, a)
+    let nb = pick_u(n, b)
+    let r = idx
+    if plus { r = idx.add(sb) }
+    let off_a = qa.gt(lit_u(0u32)).select_uint(sa, lit_u(0u32))
+    let rl = r.sub(off_a)
+    let left = graphics.shaders.local_f32(lit_f(1.0f32))
+    graphics.shaders.begin_if(l.y.gt(lit_f(0.0f32)))
+        left.set(pick_f3(area(rl, work), b))
+    graphics.shaders.end_if()
+    let right = graphics.shaders.local_f32(lit_f(1.0f32))
+    graphics.shaders.begin_if(h.y.gt(lit_f(0.0f32)))
+        right.set(pick_f3(area(r, work), b))
+    graphics.shaders.end_if()
+    let wall_term = drag(rl, b, a, l.x, left.get(), uval, initial, vel, work).add(drag(r, b, a, h.x, right.get(), uval, initial, vel, work))
+    let third = qb.eq(lit_u(0u32))
+    if plus { third = qb.add(lit_u(1u32)).eq(nb) }
+    let out = graphics.shaders.local_f32(wall_term)
+    let g1 = qa.eq(lit_u(0u32)).or(qa.eq(na)).or(third)
+    graphics.shaders.begin_if(g1.not())
+        let j = idx.sub(sb)
+        if plus { j = idx.add(sb) }
+        let c = cell(j.sub(sa), rhs, work)
+        let d = cell(j, rhs, work)
+        let g2 = c.y.add(d.y).eq(lit_f(0.0f32)).or(l.y.add(c.y).eq(lit_f(0.0f32))).or(h.y.add(d.y).eq(lit_f(0.0f32)))
+        graphics.shaders.begin_if(g2.not())
+            let ai = pick_f3(area(idx, work), a)
+            let aj = pick_f3(area(j, work), a)
+            let arl = pick_f3(area(rl, work), b)
+            let arr = pick_f3(area(r, work), b)
+            let open_v = ai.min(aj).min(arl.min(arr))
+            graphics.shaders.begin_if(open_v.eq(lit_f(0.0f32)).not())
+                let count_u = b2u(l.y.gt(lit_f(0.0f32))).add(b2u(h.y.gt(lit_f(0.0f32)))).add(b2u(c.y.gt(lit_f(0.0f32)))).add(b2u(d.y.gt(lit_f(0.0f32))))
+                let count = count_u.to_f32()
+                let inv = reciprocal(l).add(reciprocal(d)).add(reciprocal(h).add(reciprocal(c)))
+                graphics.shaders.begin_if(inv.ge(lit_f(1.0e30f32)).not())
+                    let kk = lit_f(0.25f32).mul(count).mul(count).mul(open_v).div(inv)
+                    let cross_raw = sample_face(r, b, initial, vel, work).sub(sample_face(rl, b, initial, vel, work))
+                    let cross_signed = cross_raw
+                    if plus { cross_signed = cross_raw.neg() }
+                    let strain = uval.sub(sample_face(j, a, initial, vel, work)).add(cross_signed)
+                    out.set(wall_term.add(kk.mul(strain)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn stress(q: graphics.shaders.UVec3, idx: graphics.shaders.Uint, a: u32, mass: graphics.shaders.Scalar, initial: bool, rhs: graphics.shaders.RWBufferU32, work: graphics.shaders.RWBufferU32, vel: graphics.shaders.RWBufferF32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(lit_f(0.0f32))
+    graphics.shaders.begin_if(mass.eq(lit_f(0.0f32)).not())
+        let n = sim_dims()
+        let s = strides3(n.add(uvec3_ones()))
+        let sa = pick_u(s, a)
+        let hv = cell(idx, rhs, work)
+        let qa = pick_u(q, a)
+        let lv = ba_fluid_gpu.kc.lv2(graphics.shaders.vec2(lit_f(0.0f32), lit_f(0.0f32)))
+        graphics.shaders.begin_if(qa.gt(lit_u(0u32)))
+            lv.set(cell(idx.sub(sa), rhs, work))
+        graphics.shaders.end_if()
+        let l2 = lv.get()
+        let uval = sample_face(idx, a, initial, vel, work)
+        let sum = graphics.shaders.local_f32(lit_f(0.0f32))
+        graphics.shaders.begin_if(hv.x.gt(lit_f(0.0f32)))
+            let ns_hi = normal_sample(idx.add(sa), a, initial, vel, work)
+            sum.set(sum.get().add(lit_f(2.0f32).mul(hv.x).mul(uval.sub(ns_hi))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(l2.x.gt(lit_f(0.0f32)))
+            let ns_lo = normal_sample(idx.sub(sa), a, initial, vel, work)
+            sum.set(sum.get().add(lit_f(2.0f32).mul(l2.x).mul(uval.sub(ns_lo))))
+        graphics.shaders.end_if()
+        for k in 0u32..4u32 {
+            let b_raw = a + 1u32 + (k / 2u32)
+            let b = b_raw
+            if b >= 3u32 { b = b - 3u32 }
+            let plus = k == 1u32
+            let plus2 = k == 3u32
+            let is_plus = plus || plus2
+            let sh = shear(q, idx, a, b, is_plus, uval, l2, hv, initial, rhs, work, vel)
+            sum.set(sum.get().add(sh))
+        }
+        out.set(sum.get())
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn gradient(q: graphics.shaders.UVec3, idx: graphics.shaders.Uint, m: graphics.shaders.Vec3, initial: bool, rhs: graphics.shaders.RWBufferU32, work: graphics.shaders.RWBufferU32, vel: graphics.shaders.RWBufferF32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let gx = stress(q, idx, 0u32, m.x, initial, rhs, work, vel)
+    let gy = stress(q, idx, 1u32, m.y, initial, rhs, work, vel)
+    let gz = stress(q, idx, 2u32, m.z, initial, rhs, work, vel)
+    graphics.shaders.Vec3 { x: gx, y: gy, z: gz }
+}
+
+// ---------------------------------------------------------------------------
+// Brick position / reduction helpers
+// ---------------------------------------------------------------------------
+
+priv fn position(slot: graphics.shaders.Uint, half_id: graphics.shaders.Uint, cg: graphics.shaders.RWBufferU32, lane: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.ComputeBuild } {
+    let cnt = cg.load(lit_u(CG_COUNT))
+    let ok = slot.lt(cnt)
+    let id_l = graphics.shaders.local_u32(lit_u(0u32))
+    graphics.shaders.begin_if(ok)
+        id_l.set(cg.load(lit_u(CG_BRICKS).add(slot.mul(lit_u(3u32)))))
+    graphics.shaders.end_if()
+    let id = id_l.get()
+    let bx = id.bit_and(lit_u(255u32)).mul(lit_u(8u32))
+    let by = id.shr(lit_u(8u32)).bit_and(lit_u(255u32)).mul(lit_u(8u32))
+    let bz = id.shr(lit_u(16u32)).bit_and(lit_u(255u32)).mul(lit_u(8u32))
+    let qx = bx.add(lane.x)
+    let qy = by.add(lane.y)
+    let qz = bz.add(lane.z).add(half_id.mul(lit_u(4u32)))
+    let mx = lit_u(0xffffffffu32)
+    let rx = ok.select_uint(qx, mx)
+    let ry = ok.select_uint(qy, mx)
+    let rz = ok.select_uint(qz, mx)
+    graphics.shaders.uvec3(rx, ry, rz)
+}
+
+priv fn reduce(value: graphics.shaders.Scalar, lane: graphics.shaders.Uint, scratch: graphics.shaders.SharedF32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    scratch.store(lane, value)
+    let s: u32 = 128u32
+    while s > 0u32 {
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_if(lane.lt(lit_u(s)))
+            scratch.store(lane, scratch.load(lane).add(scratch.load(lane.add(lit_u(s)))))
+        graphics.shaders.end_if()
+        s = s / 2u32
+    }
+    graphics.shaders.workgroup_barrier()
+    scratch.load(lit_u(0u32))
+}
+
+priv fn partial(value: graphics.shaders.Scalar, slot: graphics.shaders.Uint, half_id: graphics.shaders.Uint, lane: graphics.shaders.Uint, cg: graphics.shaders.RWBufferU32, scratch: graphics.shaders.SharedF32) needs { graphics.shaders.ComputeBuild } {
+    let sum = reduce(value, lane, scratch)
+    let cnt = cg.load(lit_u(CG_COUNT))
+    let ok = lane.eq(lit_u(0u32)).and(slot.lt(cnt))
+    graphics.shaders.begin_if(ok)
+        let base = lit_u(CG_BRICKS).add(slot.mul(lit_u(3u32)))
+        graphics.shaders.begin_if(half_id.eq(lit_u(0u32)))
+            cg.store(base.add(lit_u(1u32)), sum.as_uint())
+        graphics.shaders.begin_else()
+            cg.store(base.add(lit_u(2u32)), sum.as_uint())
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+priv fn total(lane: graphics.shaders.Uint, cg: graphics.shaders.RWBufferU32, scratch: graphics.shaders.SharedF32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let val = graphics.shaders.local_f32(lit_f(0.0f32))
+    let i = graphics.shaders.local_u32(lane)
+    let cnt = cg.load(lit_u(CG_COUNT))
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        graphics.shaders.break_if(i.get().ge(cnt))
+        let base = lit_u(CG_BRICKS).add(i.get().mul(lit_u(3u32)))
+        let low = cg.load(base.add(lit_u(1u32))).as_f32()
+        let high = cg.load(base.add(lit_u(2u32))).as_f32()
+        val.set(val.get().add(low.add(high)))
+        i.set(i.get().add(lit_u(256u32)))
+    graphics.shaders.end_compute_loop()
+    reduce(val.get(), lane, scratch)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: freeze (8,8,4)
+// ---------------------------------------------------------------------------
+
+priv fn freeze_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let g = graphics.shaders.group_id()
+        let l = graphics.shaders.local_id()
+        let lane = graphics.shaders.local_index()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let vel = graphics.shaders.rw_buffer_f32(SLOT_VELOCITY)
+        let wet = graphics.shaders.shared_u32(1u32)
+        let is_first = lane.eq(lit_u(0u32)).and(g.x.eq(lit_u(0u32))).and(g.y.eq(lit_u(0u32))).and(g.z.eq(lit_u(0u32)))
+        graphics.shaders.begin_if(is_first)
+            let diffusion = param_f(W_FLUID_Z).mul(param_f(W_GRAVITY_DT_W)).mul(param_f(W_EXTENT_W)).mul(param_f(W_EXTENT_W)).div(param_f(W_FLUID_X))
+            let weak = param_f(W_DENSITIES_X).eq(lit_f(0.0f32)).and(param_f(W_RHEOLOGY_Y).eq(lit_f(0.0f32))).and(diffusion.lt(lit_f(0.0005f32)))
+            let tol = ba_fluid_gpu.kc.wsel_f(lit_f(1.0e-12f32), lit_f(1.0e-6f32), weak)
+            cg.store(lit_u(CG_TOL), tol.as_uint())
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(lane.eq(lit_u(0u32)))
+            wet.atomic_store(lit_u(0u32), lit_u(0u32))
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        let gx = g.x
+        let gy = g.y
+        let gz = g.z
+        let base = graphics.shaders.uvec3(gx.mul(lit_u(8u32)), gy.mul(lit_u(8u32)), gz.mul(lit_u(8u32)))
+        let p = base.add(l)
+        let q = p.add(graphics.shaders.uvec3(lit_u(0u32), lit_u(0u32), lit_u(4u32)))
+        let n = sim_dims()
+        let live = graphics.shaders.local_bool(lit_b(false))
+        live.set(occupied(p, n, vel).or(occupied(q, n, vel)))
+        let bx = base.x
+        let by = base.y
+        let bz = base.z
+        let lx = l.x
+        let ly = l.y
+        graphics.shaders.begin_if(l.z.eq(lit_u(0u32)))
+            let hp0 = graphics.shaders.uvec3(bx.add(lit_u(0xffffffffu32)), by.add(lx), bz.add(ly))
+            live.set(live.get().or(occupied(hp0, n, vel)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(l.z.eq(lit_u(1u32)))
+            let hp1 = graphics.shaders.uvec3(bx.add(lx), by.add(lit_u(0xffffffffu32)), bz.add(ly))
+            live.set(live.get().or(occupied(hp1, n, vel)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(l.z.eq(lit_u(2u32)))
+            let hp2 = graphics.shaders.uvec3(bx.add(lx), by.add(ly), bz.add(lit_u(0xffffffffu32)))
+            live.set(live.get().or(occupied(hp2, n, vel)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(live.get())
+            wet.atomic_store(lit_u(0u32), lit_u(1u32))
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        let present = wet.atomic_load(lit_u(0u32)).eq(lit_u(0u32)).not()
+        graphics.shaders.begin_if(lane.eq(lit_u(0u32)))
+            let shape = n.add(uvec3_splat(lit_u(8u32))).div(uvec3_splat(lit_u(8u32)))
+            let slot = index3(g, shape)
+            let wb = lit_u(CG_BRICKS).add(slot.mul(lit_u(3u32)))
+            cg.store(wb.add(lit_u(1u32)), present.select(lit_f(1.0f32), lit_f(0.0f32)).as_uint())
+            let packed_high = g.x.bit_or(g.y.shl(lit_u(8u32))).bit_or(g.z.shl(lit_u(16u32)))
+            cg.store(wb.add(lit_u(2u32)), packed_high.to_f32().as_uint())
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(present)
+            material(p, vel)
+            material(q, vel)
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(8u32, 8u32, 4u32, "viscous.freeze")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: size_bricks (128,1,1)
+// ---------------------------------------------------------------------------
+
+priv fn size_bricks_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let args = graphics.shaders.rw_buffer_u32(SLOT_ARGS)
+        let scan = graphics.shaders.shared_u32(128u32)
+        let n = param_u(W_BRICKS_LEN)
+        let run = n.add(lit_u(127u32)).div(lit_u(128u32))
+        let start_at = lane.mul(run)
+        let end_i = start_at.add(run).min(n)
+        let live = graphics.shaders.local_u32(lit_u(0u32))
+        let k0 = graphics.shaders.begin_for(start_at, end_i, 0xffffffffu32)
+            let low = cg.load(lit_u(CG_BRICKS).add(k0.mul(lit_u(3u32))).add(lit_u(1u32))).as_f32()
+            live.set(live.get().add(low.to_uint()))
+        graphics.shaders.end_for()
+        scan.store(lane, live.get())
+        let delta: u32 = 1u32
+        while delta < 128u32 {
+            graphics.shaders.workgroup_barrier()
+            let add = graphics.shaders.local_u32(lit_u(0u32))
+            graphics.shaders.begin_if(lane.ge(lit_u(delta)))
+                add.set(scan.load(lane.sub(lit_u(delta))))
+            graphics.shaders.end_if()
+            graphics.shaders.workgroup_barrier()
+            scan.store(lane, scan.load(lane).add(add.get()))
+            delta = delta * 2u32
+        }
+        graphics.shaders.workgroup_barrier()
+        let slot = graphics.shaders.local_u32(scan.load(lane).sub(live.get()))
+        let k1 = graphics.shaders.begin_for(start_at, end_i, 0xffffffffu32)
+            let base_i = lit_u(CG_BRICKS).add(k1.mul(lit_u(3u32)))
+            let low1 = cg.load(base_i.add(lit_u(1u32))).as_f32()
+            graphics.shaders.begin_if(low1.eq(lit_f(0.0f32)).not())
+                let high1 = cg.load(base_i.add(lit_u(2u32))).as_f32()
+                let dst = lit_u(CG_BRICKS).add(slot.get().mul(lit_u(3u32)))
+                cg.store(dst, high1.to_uint())
+                slot.set(slot.get().add(lit_u(1u32)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(lane.eq(lit_u(0u32)))
+            let count = scan.load(lit_u(127u32))
+            cg.store(lit_u(CG_COUNT), count)
+            cg.store(lit_u(CG_RHO), lit_f(0.0f32).as_uint())
+            cg.store(lit_u(CG_INITIAL), lit_f(0.0f32).as_uint())
+            let rows = lit_u(1u32).max(count.add(lit_u(65534u32)).div(lit_u(65535u32)))
+            args.store(lit_u(0u32), count.min(lit_u(65535u32)))
+            args.store(lit_u(1u32), rows)
+            args.store(lit_u(2u32), lit_u(2u32))
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "viscous.size_bricks")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: start (8,8,4)
+// ---------------------------------------------------------------------------
+
+priv fn start_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let g = graphics.shaders.group_id()
+        let l = graphics.shaders.local_id()
+        let lane = graphics.shaders.local_index()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let vel = graphics.shaders.rw_buffer_f32(SLOT_VELOCITY)
+        let rhs = graphics.shaders.rw_buffer_u32(SLOT_RHS)
+        let work = graphics.shaders.rw_buffer_u32(SLOT_WORK)
+        let scratch = graphics.shaders.shared_f32(256u32)
+        let slot = g.x.add(g.y.mul(lit_u(65535u32)))
+        let q = position(slot, g.z, cg, l)
+        let n = sim_dims()
+        let rz = graphics.shaders.local_f32(lit_f(0.0f32))
+        graphics.shaders.begin_if(all_le(q, n))
+            let i = index3(q, sim_dims1())
+            let m = masses(q, i, rhs, work)
+            let r = gradient(q, i, m, true, rhs, work, vel).neg()
+            let z = r.div(m.max(graphics.shaders.splat(lit_f(1.0e-30f32))))
+            store_slot_v3(i, rhs, z)
+            store_slot_v3(i, work, z)
+            rz.set(r.dot(z))
+        graphics.shaders.end_if()
+        partial(rz.get(), slot, g.z, lane, cg, scratch)
+        ba_fluid_gpu.kc.finish_checked(8u32, 8u32, 4u32, "viscous.start")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: beta (256,1,1)
+// ---------------------------------------------------------------------------
+
+priv fn beta_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let args = graphics.shaders.rw_buffer_u32(SLOT_ARGS)
+        let scratch = graphics.shaders.shared_f32(256u32)
+        let rz = total(lane, cg, scratch)
+        graphics.shaders.begin_if(lane.eq(lit_u(0u32)))
+            let rho0 = cg.load(lit_u(CG_RHO)).as_f32()
+            graphics.shaders.begin_if(rho0.eq(lit_f(0.0f32)))
+                cg.store(lit_u(CG_INITIAL), rz.as_uint())
+            graphics.shaders.end_if()
+            let initv = cg.load(lit_u(CG_INITIAL)).as_f32()
+            let tol = cg.load(lit_u(CG_TOL)).as_f32()
+            let cond = rz.gt(lit_f(1.0e-30f32).max(initv.mul(tol))).and(rz.lt(lit_f(1.0e35f32)))
+            graphics.shaders.begin_if(cond.not())
+                args.store(lit_u(0u32), lit_u(0u32))
+                cg.store(lit_u(CG_COUNT), lit_u(0u32))
+            graphics.shaders.begin_else()
+                let rho1 = cg.load(lit_u(CG_RHO)).as_f32()
+                graphics.shaders.begin_if(rho1.gt(lit_f(0.0f32)))
+                    cg.store(lit_u(CG_CONJ), rz.div(rho1).as_uint())
+                graphics.shaders.end_if()
+                cg.store(lit_u(CG_RHO), rz.as_uint())
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(256u32, 1u32, 1u32, "viscous.beta")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: direction (8,8,4)
+// ---------------------------------------------------------------------------
+
+priv fn direction_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let g = graphics.shaders.group_id()
+        let l = graphics.shaders.local_id()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let rhs = graphics.shaders.rw_buffer_u32(SLOT_RHS)
+        let work = graphics.shaders.rw_buffer_u32(SLOT_WORK)
+        let slot = g.x.add(g.y.mul(lit_u(65535u32)))
+        let q = position(slot, g.z, cg, l)
+        let n = sim_dims()
+        graphics.shaders.begin_if(any_gt(q, n).not())
+            let i = index3(q, sim_dims1())
+            let base = i.mul(lit_u(4u32))
+            let conj = cg.load(lit_u(CG_CONJ)).as_f32()
+            for c in 0u32..3u32 {
+                let w = base.add(lit_u(c))
+                let rv = rhs.load(w).as_f32()
+                let wv = work.load(w).as_f32()
+                work.store(w, rv.add(conj.mul(wv)).as_uint())
+            }
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(8u32, 8u32, 4u32, "viscous.direction")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: apply_matrix (8,8,4)
+// ---------------------------------------------------------------------------
+
+priv fn apply_matrix_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let g = graphics.shaders.group_id()
+        let l = graphics.shaders.local_id()
+        let lane = graphics.shaders.local_index()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let vel = graphics.shaders.rw_buffer_f32(SLOT_VELOCITY)
+        let rhs = graphics.shaders.rw_buffer_u32(SLOT_RHS)
+        let work = graphics.shaders.rw_buffer_u32(SLOT_WORK)
+        let scratch = graphics.shaders.shared_f32(256u32)
+        let slot = g.x.add(g.y.mul(lit_u(65535u32)))
+        let q = position(slot, g.z, cg, l)
+        let n = sim_dims()
+        let pap = graphics.shaders.local_f32(lit_f(0.0f32))
+        graphics.shaders.begin_if(all_le(q, n))
+            let i = index3(q, sim_dims1())
+            let m = masses(q, i, rhs, work)
+            let pv = slot_v3(i, work)
+            let grad = gradient(q, i, m, false, rhs, work, vel)
+            let ap = m.mul(pv).add(grad)
+            store_slot_v3(faces_count().add(i), work, ap)
+            pap.set(pv.dot(ap))
+        graphics.shaders.end_if()
+        partial(pap.get(), slot, g.z, lane, cg, scratch)
+        ba_fluid_gpu.kc.finish_checked(8u32, 8u32, 4u32, "viscous.apply_matrix")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: alpha (256,1,1)
+// ---------------------------------------------------------------------------
+
+priv fn alpha_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let args = graphics.shaders.rw_buffer_u32(SLOT_ARGS)
+        let scratch = graphics.shaders.shared_f32(256u32)
+        let pap = total(lane, cg, scratch)
+        graphics.shaders.begin_if(lane.eq(lit_u(0u32)))
+            let cond = pap.gt(lit_f(0.0f32)).and(pap.lt(lit_f(1.0e38f32)))
+            graphics.shaders.begin_if(cond.not())
+                args.store(lit_u(0u32), lit_u(0u32))
+                cg.store(lit_u(CG_COUNT), lit_u(0u32))
+            graphics.shaders.begin_else()
+                let rho = cg.load(lit_u(CG_RHO)).as_f32()
+                cg.store(lit_u(CG_STEP), rho.div(pap).as_uint())
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(256u32, 1u32, 1u32, "viscous.alpha")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: update (8,8,4)
+// ---------------------------------------------------------------------------
+
+priv fn update_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let g = graphics.shaders.group_id()
+        let l = graphics.shaders.local_id()
+        let lane = graphics.shaders.local_index()
+        let cg = graphics.shaders.rw_buffer_u32(SLOT_CG)
+        let vel = graphics.shaders.rw_buffer_f32(SLOT_VELOCITY)
+        let rhs = graphics.shaders.rw_buffer_u32(SLOT_RHS)
+        let work = graphics.shaders.rw_buffer_u32(SLOT_WORK)
+        let scratch = graphics.shaders.shared_f32(256u32)
+        let slot = g.x.add(g.y.mul(lit_u(65535u32)))
+        let q = position(slot, g.z, cg, l)
+        let n = sim_dims()
+        let rz = graphics.shaders.local_f32(lit_f(0.0f32))
+        let step = cg.load(lit_u(CG_STEP)).as_f32()
+        graphics.shaders.begin_if(all_le(q, n))
+            let i = index3(q, sim_dims1())
+            let m = masses(q, i, rhs, work)
+            let x = ba_fluid_gpu.kc.rw_f_load_v4(vel, i)
+            let wv = slot_v3(i, work)
+            let xyz = x.xyz().add(wv.times(step))
+            let x0 = xyz.x
+            let x1 = xyz.y
+            let x2 = xyz.z
+            let xw = x.w
+            let xnew = graphics.shaders.Vec4 { x: x0, y: x1, z: x2, w: xw }
+            ba_fluid_gpu.kc.rw_f_store_v4(vel, i, xnew)
+            let faces = faces_count()
+            let rv = slot_v3(i, rhs)
+            let apv = slot_v3(faces.add(i), work)
+            let r = m.mul(rv).sub(apv.times(step))
+            let z = r.div(m.max(graphics.shaders.splat(lit_f(1.0e-30f32))))
+            store_slot_v3(i, rhs, z)
+            rz.set(r.dot(z))
+        graphics.shaders.end_if()
+        partial(rz.get(), slot, g.z, lane, cg, scratch)
+        ba_fluid_gpu.kc.finish_checked(8u32, 8u32, 4u32, "viscous.update")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry exports
+// ---------------------------------------------------------------------------
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("freeze")
+    out.push("size_bricks")
+    out.push("start")
+    out.push("beta")
+    out.push("direction")
+    out.push("apply_matrix")
+    out.push("alpha")
+    out.push("update")
+    move out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "freeze" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "freeze", param_words: PARAM_WORDS, program: freeze_program()? })
+    }
+    if name == "size_bricks" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "size_bricks", param_words: PARAM_WORDS, program: size_bricks_program()? })
+    }
+    if name == "start" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "start", param_words: PARAM_WORDS, program: start_program()? })
+    }
+    if name == "beta" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "beta", param_words: PARAM_WORDS, program: beta_program()? })
+    }
+    if name == "direction" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "direction", param_words: PARAM_WORDS, program: direction_program()? })
+    }
+    if name == "apply_matrix" {        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "apply_matrix", param_words: PARAM_WORDS, program: apply_matrix_program()? })
+    }
+    if name == "alpha" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "alpha", param_words: PARAM_WORDS, program: alpha_program()? })
+    }
+    if name == "update" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "viscous", name: "update", param_words: PARAM_WORDS, program: update_program()? })
+    }
+    .None
+}

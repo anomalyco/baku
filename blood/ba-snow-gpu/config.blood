@@ -1,0 +1,902 @@
+namespace ba_snow_gpu
+
+// Snow material presets, collider wrappers, solver configuration, and
+// airborne-snow configuration. Mirrors crates/ba-snow-gpu/src/config.rs and
+// the airborne configuration records from crates/ba-snow-gpu/src/air.rs.
+
+/// Density of ice, the hard limit of compaction.
+pub const ICE_DENSITY: f32 = 917.0f32
+
+// ---------------------------------------------------------------------------
+// Small config helpers
+// ---------------------------------------------------------------------------
+
+priv fn cfg_check_positive(name: str, value: f32) fails { SnowError } {
+    if std.f32.is_nan(value) || value <= 0.0f32 {
+        fail err_config("${name} must be positive, got ${value}")
+    }
+}
+
+priv fn cfg_check_unsigned(name: str, value: f32) fails { SnowError } {
+    if !std.f32.is_finite(value) || value < 0.0f32 {
+        fail err_config("${name} must be zero or more, got ${value}")
+    }
+}
+
+priv fn cfg_default_materials() -> Vec<SnowMaterial> {
+    let out = Vec.with_capacity<SnowMaterial>(1u64)
+    out.push(move SnowMaterial.packed())
+    out
+}
+
+priv fn cfg_shape_is_deforming(s: ColliderShape) -> bool {
+    match s {
+        .DeformingMesh(_) => true
+        _ => false
+    }
+}
+
+priv fn cfg_key_at(keys: Vec<ColliderKeyframe>, i: u64) -> Option<ColliderKeyframe> {
+    if i < keys.len() {
+        .Some(keys[i])
+    } else {
+        .None
+    }
+}
+
+priv fn cfg_partition_keyframes(keys: Vec<ColliderKeyframe>, frame: f64) -> u64 {
+    let lo = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if keys[mid].frame.to_f64() < frame {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn cfg_key_rate(keys: Vec<ColliderKeyframe>, i: u64) -> Option<([f32; 3], [f32; 3])> {
+    let ai: u64 = i.wrapping_sub(1u64)
+    let a_opt: Option<ColliderKeyframe> = cfg_key_at(keys, ai)
+    let b_opt: Option<ColliderKeyframe> = cfg_key_at(keys, i)
+    if a_opt is .Some(a) {
+        if b_opt is .Some(b) {
+            let span: f32 = (b.frame - a.frame).to_f32()
+            let qa: [f32; 4] = quat_normalize(a.rotation)
+            let qb: [f32; 4] = quat_normalize(b.rotation)
+            let turn_raw: [f32; 4] = quat_mul(qb, quat_conjugate(qa))
+            let turn_flipped: [f32; 4] = if turn_raw[3] < 0.0f32 {
+                quat_neg(turn_raw)
+            } else {
+                turn_raw
+            }
+            let turn: [f32; 3] = quat_to_scaled_axis(turn_flipped)
+            let shift: [f32; 3] = v3_div(v3_sub(b.translation, a.translation), span)
+            return .Some((shift, v3_div(turn, span)))
+        }
+    }
+    .None
+}
+
+priv fn cfg_hmean(p: [f32; 3], q: [f32; 3]) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let k = 0u64
+    while k < 3u64 {
+        if p[k] * q[k] > 0.0f32 {
+            out[k] = 2.0f32 * p[k] * q[k] / (p[k] + q[k])
+        } else {
+            out[k] = 0.0f32
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn cfg_blend_rate(
+    current: ([f32; 3], [f32; 3]),
+    other: Option<([f32; 3], [f32; 3])>,
+) -> ([f32; 3], [f32; 3]) {
+    if other is .Some(o) {
+        return (cfg_hmean(o.0, current.0), cfg_hmean(o.1, current.1))
+    }
+    current
+}
+
+priv fn cfg_hermite_at(
+    total: [f32; 3],
+    p: [f32; 3],
+    q: [f32; 3],
+    t: f32,
+    t2: f32,
+    t3: f32,
+    span: f32,
+) -> [f32; 3] {
+    let cp: f32 = t3 - 2.0f32 * t2 + t
+    let cq: f32 = t3 - t2
+    let ct: f32 = 3.0f32 * t2 - 2.0f32 * t3
+    [
+        ((cp * p[0] + cq * q[0]) * span) + ct * total[0],
+        ((cp * p[1] + cq * q[1]) * span) + ct * total[1],
+        ((cp * p[2] + cq * q[2]) * span) + ct * total[2],
+    ]
+}
+
+priv fn cfg_hermite_speed(
+    total: [f32; 3],
+    p: [f32; 3],
+    q: [f32; 3],
+    t: f32,
+    t2: f32,
+    t3: f32,
+    span: f32,
+) -> [f32; 3] {
+    let kp: f32 = 3.0f32 * t2 - 4.0f32 * t + 1.0f32
+    let kq: f32 = 3.0f32 * t2 - 2.0f32 * t
+    let kt: f32 = 6.0f32 * t - 6.0f32 * t2
+    [
+        kp * p[0] + kq * q[0] + (kt * total[0]) / span,
+        kp * p[1] + kq * q[1] + (kt * total[1]) / span,
+        kp * p[2] + kq * q[2] + (kt * total[2]) / span,
+    ]
+}
+
+priv fn cfg_far(pivot: [f32; 3], p: [f32; 3], r: f32) -> f32 {
+    v3_dist(p, pivot) + r
+}
+
+priv fn cfg_pose_surface_speed(pose: ColliderPose, r: f32) -> f32 {
+    v3_len(pose.linear_velocity) + v3_len(pose.angular_velocity) * r
+}
+
+priv fn cfg_validate_collider(c: SnowCollider) fails { SnowError } {
+    c.solid.validate()?
+    if !std.f32.is_finite(c.friction) || c.friction < 0.0f32
+        || !std.f32.is_finite(c.adhesion) || c.adhesion < 0.0f32
+        || !std.f32.is_finite(c.shell) || c.shell < 0.0f32
+        || !std.f32.is_finite(c.cling) || c.cling < 0.0f32
+    {
+        fail err_config("collider friction, adhesion, shell and cling must be zero or more")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snow material
+// ---------------------------------------------------------------------------
+
+/// Mechanical state of one kind of snow. Defaults match the settled packed
+/// winter snow preset. Stiffness is softened against field measurements so
+/// that explicit steps stay long; strengths are not.
+@derive(Eq, Show)
+pub struct SnowMaterial {
+    /// kg/m3 of the undisturbed snow.
+    pub density: f32 = 260.0f32
+    /// Pascal.
+    pub youngs: f32 = 1.0e5f32
+    pub poisson: f32 = 0.22f32
+    /// Growth of stiffness with log density.
+    pub stiffening: f32 = 3.0f32
+    /// Pressure that starts to collapse the pores, pascal.
+    pub crush: f32 = 2.6e3f32
+    /// Growth of the crushing pressure with log density.
+    pub crush_hardening: f32 = 3.0f32
+    /// Pascal.
+    pub tensile: f32 = 1.3e3f32
+    /// Shear strength without load, pascal.
+    pub cohesion: f32 = 1.9e3f32
+    /// Growth of the bond strengths with log density.
+    pub strength_hardening: f32 = 3.0f32
+    pub friction_deg: f32 = 29.0f32
+    /// Crack opening that breaks every bond, metres.
+    pub crack_opening: f32 = 0.0016f32
+    /// Slip that breaks every bond, metres.
+    pub crack_slip: f32 = 0.006f32
+    /// Bond share restored per unit of log compaction.
+    pub healing: f32 = 3.0f32
+    /// Seconds for broken bonds to sinter while pressed together; infinite for never.
+    pub sinter_time: f32 = 40.0f32
+    /// Share of the bond strength that broken snow keeps.
+    pub residual: f32 = 0.14f32
+    /// How much loaded snow flows aside instead of losing pore space, 0..1.
+    /// Raises the rim around prints.
+    pub displacement: f32 = 0.45f32
+    /// Fraction of the local velocity gradient lost per second.
+    pub damping: f32 = 1.0f32
+    /// Relative spread of strength between neighbouring points.
+    pub variation: f32 = 0.4f32
+    /// 0 dry, 1 soaked. Drives shading only.
+    pub wetness: f32 = 0.05f32
+}
+
+/// Default snow material: settled, cohesive packed winter snow.
+pub fn SnowMaterial.default() -> SnowMaterial {
+    SnowMaterial.packed()
+}
+
+/// Fresh, dry, light. Collapses under a boot and bursts into dust.
+pub fn SnowMaterial.powder() -> SnowMaterial {
+    SnowMaterial {
+        density: 130.0f32,
+        youngs: 2.4e4f32,
+        poisson: 0.2f32,
+        stiffening: 2.6f32,
+        crush: 700.0f32,
+        crush_hardening: 3.4f32,
+        tensile: 180.0f32,
+        cohesion: 260.0f32,
+        strength_hardening: 3.0f32,
+        friction_deg: 24.0f32,
+        crack_opening: 0.0012f32,
+        crack_slip: 0.006f32,
+        healing: 4.0f32,
+        sinter_time: std.f32.INFINITY,
+        residual: 0.08f32,
+        displacement: 0.15f32,
+        damping: 1.0f32,
+        variation: 0.45f32,
+        wetness: 0.0f32,
+    }
+}
+
+/// Settled, cohesive winter snow: crisp prints, clean cut walls, blocks.
+pub fn SnowMaterial.packed() -> SnowMaterial {
+    SnowMaterial {
+        density: 260.0f32,
+        youngs: 1.0e5f32,
+        poisson: 0.22f32,
+        stiffening: 3.0f32,
+        crush: 2.6e3f32,
+        crush_hardening: 3.0f32,
+        tensile: 1.3e3f32,
+        cohesion: 1.9e3f32,
+        strength_hardening: 3.0f32,
+        friction_deg: 29.0f32,
+        crack_opening: 0.0016f32,
+        crack_slip: 0.006f32,
+        healing: 3.0f32,
+        sinter_time: 40.0f32,
+        residual: 0.14f32,
+        displacement: 0.45f32,
+        damping: 1.0f32,
+        variation: 0.4f32,
+        wetness: 0.05f32,
+    }
+}
+
+/// Wet and heavy: sticks, clumps and flows without cracking.
+pub fn SnowMaterial.slush() -> SnowMaterial {
+    SnowMaterial {
+        density: 480.0f32,
+        youngs: 6.0e4f32,
+        poisson: 0.3f32,
+        stiffening: 2.0f32,
+        crush: 1.8e3f32,
+        crush_hardening: 5.0f32,
+        tensile: 1.6e3f32,
+        cohesion: 1.1e3f32,
+        strength_hardening: 1.5f32,
+        friction_deg: 17.0f32,
+        crack_opening: 0.012f32,
+        crack_slip: 0.05f32,
+        healing: 10.0f32,
+        sinter_time: 0.6f32,
+        residual: 0.55f32,
+        displacement: 0.7f32,
+        damping: 4.0f32,
+        variation: 0.2f32,
+        wetness: 0.85f32,
+    }
+}
+
+/// Wind slab or refrozen crust: stiff, brittle, breaks into plates.
+pub fn SnowMaterial.crust() -> SnowMaterial {
+    SnowMaterial {
+        density: 380.0f32,
+        youngs: 2.2e5f32,
+        poisson: 0.22f32,
+        stiffening: 1.6f32,
+        crush: 1.6e4f32,
+        crush_hardening: 4.0f32,
+        tensile: 6.0e3f32,
+        cohesion: 9.0e3f32,
+        strength_hardening: 2.0f32,
+        friction_deg: 31.0f32,
+        crack_opening: 0.0006f32,
+        crack_slip: 0.002f32,
+        healing: 0.5f32,
+        sinter_time: std.f32.INFINITY,
+        residual: 0.04f32,
+        displacement: 0.4f32,
+        damping: 1.0f32,
+        variation: 0.5f32,
+        wetness: 0.15f32,
+    }
+}
+
+pub fn SnowMaterial.named(name: str) -> SnowMaterial fails { SnowError } {
+    if name == "powder" {
+        return SnowMaterial.powder()
+    }
+    if name == "packed" {
+        return SnowMaterial.packed()
+    }
+    if name == "slush" {
+        return SnowMaterial.slush()
+    }
+    if name == "crust" {
+        return SnowMaterial.crust()
+    }
+    fail err_config("unknown snow '${name}'; expected powder, packed, slush or crust")
+}
+
+/// Log compaction at which the pores are gone.
+pub fn SnowMaterial.ice_limit(m: SnowMaterial) -> f32 {
+    std.f32.ln(ICE_DENSITY / m.density)
+}
+
+/// Log compaction beyond which stiffness stops growing. Real snow keeps
+/// stiffening; following it would only shorten the step.
+pub fn SnowMaterial.stiff_limit(m: SnowMaterial) -> f32 {
+    std.f32.max(std.f32.ln(400.0f32 / m.density), 0.0f32)
+}
+
+pub fn SnowMaterial.bulk(m: SnowMaterial) -> f32 {
+    m.youngs / (3.0f32 * (1.0f32 - 2.0f32 * m.poisson))
+}
+
+pub fn SnowMaterial.shear(m: SnowMaterial) -> f32 {
+    m.youngs / (2.0f32 * (1.0f32 + m.poisson))
+}
+
+/// Elastic wave speed of snow compacted by densest, m/s.
+pub fn SnowMaterial.wave_speed(m: SnowMaterial, densest: f32) -> f32 {
+    let modulus: f32 = m.bulk() + 4.0f32 / 3.0f32 * m.shear()
+    let ice_lim: f32 = m.ice_limit()
+    let a: f32 = if densest < 0.0f32 { 0.0f32 } else if densest > ice_lim { ice_lim } else { densest }
+    let gain: f32 = std.f32.exp(m.stiffening * std.f32.min(a, m.stiff_limit()) - a)
+    std.f32.sqrt(modulus * std.f32.max(gain, 1.0f32) / m.density)
+}
+
+/// Stable step for a lone point as a share of the elastic limit (Bai &
+/// Schroeder 2022, quadratic splines); tighter than the bulk limit.
+pub fn SnowMaterial.particle_courant(m: SnowMaterial) -> f32 {
+    0.92f32 * std.f32.sqrt((1.0f32 - m.poisson) / (2.0f32 * (1.0f32 + m.poisson)))
+}
+
+/// Volume gained per unit of shear once loaded snow slides.
+pub fn SnowMaterial.swelling(m: SnowMaterial) -> f32 {
+    0.45f32 * m.displacement * std.f32.tan(f32_to_radians(m.friction_deg)) * (1.0f32 - m.wetness)
+}
+
+pub fn SnowMaterial.validate(m: SnowMaterial) fails { SnowError } {
+    cfg_check_positive("density", m.density)?
+    cfg_check_positive("youngs", m.youngs)?
+    cfg_check_positive("crush", m.crush)?
+    cfg_check_positive("crack_opening", m.crack_opening)?
+    cfg_check_positive("crack_slip", m.crack_slip)?
+    cfg_check_positive("sinter_time", m.sinter_time)?
+    cfg_check_unsigned("stiffening", m.stiffening)?
+    cfg_check_unsigned("crush_hardening", m.crush_hardening)?
+    cfg_check_unsigned("tensile", m.tensile)?
+    cfg_check_unsigned("cohesion", m.cohesion)?
+    cfg_check_unsigned("strength_hardening", m.strength_hardening)?
+    cfg_check_unsigned("healing", m.healing)?
+    cfg_check_unsigned("damping", m.damping)?
+    if m.density >= ICE_DENSITY {
+        fail err_config("density ${m.density} is not below ice (${ICE_DENSITY})")
+    }
+    if !(m.poisson >= 0.0f32 && m.poisson < 0.5f32
+        && m.friction_deg >= 0.0f32 && m.friction_deg < 90.0f32
+        && m.variation >= 0.0f32 && m.variation <= 1.0f32
+        && m.residual >= 0.0f32 && m.residual <= 1.0f32
+        && m.displacement >= 0.0f32 && m.displacement < 1.0f32
+        && m.wetness >= 0.0f32 && m.wetness <= 1.0f32)
+    {
+        fail err_config("poisson, friction_deg, variation, residual, displacement or wetness is out of range")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snow collider
+// ---------------------------------------------------------------------------
+
+/// A solid the snow meets. Any mesh or analytic shape, still or keyframed.
+pub struct SnowCollider {
+    pub solid: Collider,
+    pub friction: f32,
+    /// Bond strength between snow and this surface, pascal. A slab of depth
+    /// h lets go once it is pulled harder than adhesion / (density * h).
+    pub adhesion: f32,
+    /// Half thickness given to open sheets, metres. Zero picks half a cell.
+    pub shell: f32,
+    /// Accumulate per-vertex snow_pack, snow_wet, and snow_stain contact
+    /// feedback on mesh/deforming-mesh solids. Enabled automatically for
+    /// DeformingMesh; off by default for static/rigid solids.
+    pub track_contact: bool,
+    /// Share of snow that clings to this surface, 0..1. Zero disables clinging.
+    pub cling: f32,
+}
+
+pub fn SnowCollider.new(id: str, move shape: ColliderShape) -> SnowCollider {
+    let track_contact: bool = cfg_shape_is_deforming(shape)
+    let solid: Collider = Collider {
+        id: id.clone(),
+        shape: move shape,
+        linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+        keyframes: Vec.new<ColliderKeyframe>(),
+        pivot: .None,
+        sticky: false,
+        friction_override: .None,
+        adhesion_override: .None,
+        enabled: true,
+    }
+    SnowCollider {
+        solid: move solid,
+        friction: 0.35f32,
+        adhesion: 60.0f32,
+        shell: 0.0f32,
+        track_contact: track_contact,
+        cling: 0.0f32,
+    }
+}
+
+pub fn SnowCollider.keys(move c: SnowCollider, move ks: Vec<ColliderKeyframe>) -> SnowCollider {
+    c.solid.keyframes = move ks
+    c
+}
+
+pub fn SnowCollider.pivot(move c: SnowCollider, p: [f32; 3]) -> SnowCollider {
+    c.solid.pivot = .Some(p)
+    c
+}
+
+pub fn SnowCollider.grip(move c: SnowCollider, friction: f32, adhesion: f32) -> SnowCollider {
+    c.friction = friction
+    c.adhesion = adhesion
+    c
+}
+
+pub fn SnowCollider.with_track_contact(move c: SnowCollider, track: bool) -> SnowCollider {
+    c.track_contact = track
+    c
+}
+
+pub fn SnowCollider.with_cling(move c: SnowCollider, amount: f32) -> SnowCollider {
+    c.cling = amount
+    if amount > 0.0f32 {
+        c.track_contact = true
+    }
+    c
+}
+
+pub fn SnowCollider.with_shell(move c: SnowCollider, shell: f32) -> SnowCollider {
+    c.shell = shell
+    c
+}
+
+/// Pose and velocity at a fractional frame. Keys are joined with
+/// continuous velocity: linear joints would strike the snow with a shock
+/// at every key.
+pub fn SnowCollider.pose(c: SnowCollider, frame: f64, frame_dt: f32) -> ColliderPose {
+    let pose: ColliderPose = c.solid.pose(frame, frame_dt)
+    let end: u64 = cfg_partition_keyframes(c.solid.keyframes, frame)
+    if end == 0u64 || end == c.solid.keyframes.len() {
+        return pose
+    }
+    let rate_opt: Option<([f32; 3], [f32; 3])> = cfg_key_rate(c.solid.keyframes, end)
+    if rate_opt is .Some(rate_val) {
+        let shift: [f32; 3] = rate_val.0
+        let turn: [f32; 3] = rate_val.1
+        let current: ([f32; 3], [f32; 3]) = (shift, turn)
+        let prev: Option<([f32; 3], [f32; 3])> = cfg_key_rate(c.solid.keyframes, end - 1u64)
+        let next_rate: Option<([f32; 3], [f32; 3])> = cfg_key_rate(c.solid.keyframes, end + 1u64)
+        // Harmonic mean per axis: no overshoot, and rest stays rest.
+        let v0w0: ([f32; 3], [f32; 3]) = cfg_blend_rate(current, prev)
+        let v1w1: ([f32; 3], [f32; 3]) = cfg_blend_rate(current, next_rate)
+        let a: ColliderKeyframe = c.solid.keyframes[end - 1u64]
+        let b: ColliderKeyframe = c.solid.keyframes[end]
+        let span: f32 = (b.frame - a.frame).to_f32()
+        let t: f32 = ((frame - a.frame.to_f64()) / span.to_f64()).to_f32()
+        let t2: f32 = t * t
+        let t3: f32 = t * t * t
+        let total_shift: [f32; 3] = v3_scale(shift, span)
+        let total_turn: [f32; 3] = v3_scale(turn, span)
+        let t_shift: [f32; 3] = cfg_hermite_at(total_shift, v0w0.0, v1w1.0, t, t2, t3, span)
+        pose.translation = v3_add(a.translation, t_shift)
+        pose.linear_velocity = v3_div(cfg_hermite_speed(total_shift, v0w0.0, v1w1.0, t, t2, t3, span), frame_dt)
+        let t_turn: [f32; 3] = cfg_hermite_at(total_turn, v0w0.1, v1w1.1, t, t2, t3, span)
+        let q_delta: [f32; 4] = quat_from_scaled_axis(t_turn)
+        pose.rotation = quat_normalize(quat_mul(q_delta, a.rotation))
+        pose.angular_velocity = v3_div(cfg_hermite_speed(total_turn, v0w0.1, v1w1.1, t, t2, t3, span), frame_dt)
+    }
+    pose
+}
+
+/// Largest distance of any point from the rotation pivot, metres.
+pub fn SnowCollider.radius(c: SnowCollider) -> Option<f32> {
+    let pivot: [f32; 3] = match c.solid.pivot {
+        .Some(p) => p
+        .None => [0.0f32, 0.0f32, 0.0f32]
+    }
+    match c.solid.shape {
+        .Plane { .. } => .None
+        .Box { center, half_extents } => .Some(cfg_far(pivot, center, v3_len(half_extents)))
+        .Sphere { center, radius } => .Some(cfg_far(pivot, center, radius))
+        .Capsule { a, b, radius } => {
+            .Some(std.f32.max(cfg_far(pivot, a, radius), cfg_far(pivot, b, radius)))
+        }
+        .Cylinder { center, radius, half_height } => {
+            .Some(cfg_far(pivot, center, std.f32.hypot(radius, half_height)))
+        }
+        .TriangleMesh(mesh) => {
+            if mesh.vertices.is_empty() {
+                return .None
+            }
+            let best: f32 = cfg_far(pivot, mesh.vertices[0u64], 0.0f32)
+            let i = 1u64
+            while i < mesh.vertices.len() {
+                best = std.f32.max(best, cfg_far(pivot, mesh.vertices[i], 0.0f32))
+                i += 1u64
+            }
+            .Some(best)
+        }
+        .DeformingMesh(mesh) => {
+            let bounds = mesh.total_bounds()
+            let lo: [f32; 3] = bounds.0
+            let hi: [f32; 3] = bounds.1
+            .Some(std.f32.max(cfg_far(pivot, lo, 0.0f32), cfg_far(pivot, hi, 0.0f32)))
+        }
+    }
+}
+
+/// Local-space AABB of bounded shapes; None for infinite planes.
+pub fn SnowCollider.local_aabb(c: SnowCollider) -> Option<([f32; 3], [f32; 3])> {
+    match c.solid.shape {
+        .Plane { .. } => .None
+        .Box { center, half_extents } => {
+            .Some((v3_sub(center, half_extents), v3_add(center, half_extents)))
+        }
+        .Sphere { center, radius } => {
+            let r3: [f32; 3] = v3_splat(radius)
+            .Some((v3_sub(center, r3), v3_add(center, r3)))
+        }
+        .Capsule { a, b, radius } => {
+            let r3: [f32; 3] = v3_splat(radius)
+            .Some((v3_sub(v3_min(a, b), r3), v3_add(v3_max(a, b), r3)))
+        }
+        .Cylinder { center, radius, half_height } => {
+            let h: [f32; 3] = [radius, radius, half_height]
+            .Some((v3_sub(center, h), v3_add(center, h)))
+        }
+        .TriangleMesh(mesh) => {
+            if mesh.vertices.is_empty() {
+                return .Some(([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]))
+            }
+            let lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+            let hi: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+            let i = 0u64
+            while i < mesh.vertices.len() {
+                let v: [f32; 3] = mesh.vertices[i]
+                lo = v3_min(lo, v)
+                hi = v3_max(hi, v)
+                i += 1u64
+            }
+            let pad: f32 = std.f32.max(c.shell, 0.0f32)
+            let pad3: [f32; 3] = v3_splat(pad)
+            .Some((v3_sub(lo, pad3), v3_add(hi, pad3)))
+        }
+        .DeformingMesh(mesh) => {
+            let bounds = mesh.total_bounds()
+            let pad: f32 = std.f32.max(c.shell, 0.0f32)
+            let pad3: [f32; 3] = v3_splat(pad)
+            .Some((v3_sub(bounds.0, pad3), v3_add(bounds.1, pad3)))
+        }
+    }
+}
+
+/// Swept world-space AABB across the step ending at frame if this collider
+/// moves during that interval.
+///
+/// Returns None when disabled or stationary, Some(None) for a moving
+/// unbounded plane, and Some(Some((min, max))) for a moving bounded solid.
+pub fn SnowCollider.moving_swept_aabb(
+    c: SnowCollider,
+    frame: u32,
+    frame_dt: f32,
+    domain_span: f32,
+) -> Option<Option<([f32; 3], [f32; 3])>> {
+    if !c.solid.enabled {
+        return .None
+    }
+    match c.solid.shape {
+        .DeformingMesh(mesh) => {
+            let f1: f64 = frame.to_f64()
+            let f0: f64 = if frame == 0u32 { 0.0f64 } else { f1 - 1.0f64 }
+            let speed: f32 = std.f32.max(
+                mesh.max_speed(f0 + 1.0e-4f64, frame_dt),
+                mesh.max_speed(f1, frame_dt),
+            )
+            if speed <= 1.0e-6f32 {
+                return .None
+            }
+            let b0 = mesh.bounds_at(f0)
+            let b1 = mesh.bounds_at(f1)
+            let pad: f32 = std.f32.max(c.shell, 0.0f32)
+            let pad3: [f32; 3] = v3_splat(pad)
+            let lo: [f32; 3] = v3_sub(v3_min(b0.0, b1.0), pad3)
+            let hi: [f32; 3] = v3_add(v3_max(b0.1, b1.1), pad3)
+            return .Some(.Some((lo, hi)))
+        }
+        _ => {}
+    }
+    let start: f64 = frame.saturating_sub(1u32).to_f64()
+    let radius_opt: Option<f32> = c.radius()
+    let raw_r: f32 = if radius_opt is .Some(rr) { rr } else { domain_span }
+    let r: f32 = std.f32.min(raw_r, domain_span)
+    let local: Option<([f32; 3], [f32; 3])> = c.local_aabb()
+    let local_some: bool = match local {
+        .Some(_) => true
+        .None => false
+    }
+    let lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let hi: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+    let peak_speed = 0.0f32
+    let s = 0u64
+    while s <= 8u64 {
+        let u: f64 = if frame == 0u32 {
+            0.0f64
+        } else {
+            std.f64.max(s.to_f64() / 8.0f64, 1.0e-4f64)
+        }
+        let pose: ColliderPose = c.pose(start + u, frame_dt)
+        let speed: f32 = cfg_pose_surface_speed(pose, r)
+        peak_speed = std.f32.max(peak_speed, speed)
+        if local is .Some(bounds) {
+            let llo: [f32; 3] = bounds.0
+            let lhi: [f32; 3] = bounds.1
+            let centre: [f32; 3] = v3_add(pose.pivot, pose.translation)
+            let origin: [f32; 3] = v3_sub(centre, quat_mul_vec3(pose.rotation, pose.pivot))
+            let k = 0u64
+            while k < 8u64 {
+                let cx: f32 = if (k & 1u64) == 0u64 { llo[0] } else { lhi[0] }
+                let cy: f32 = if (k & 2u64) == 0u64 { llo[1] } else { lhi[1] }
+                let cz: f32 = if (k & 4u64) == 0u64 { llo[2] } else { lhi[2] }
+                let w: [f32; 3] = v3_add(origin, quat_mul_vec3(pose.rotation, [cx, cy, cz]))
+                lo = v3_min(lo, w)
+                hi = v3_max(hi, w)
+                k += 1u64
+            }
+        }
+        s += 1u64
+    }
+    if peak_speed <= 1.0e-6f32 {
+        return .None
+    }
+    if !local_some {
+        return .Some(.None)
+    }
+    let margin: f32 = peak_speed * frame_dt * 0.55f32 / 8.0f32
+    let margin3: [f32; 3] = v3_splat(margin)
+    .Some(.Some((v3_sub(lo, margin3), v3_add(hi, margin3))))
+}
+
+// ---------------------------------------------------------------------------
+// Solver configuration
+// ---------------------------------------------------------------------------
+
+pub struct SnowConfig {
+    /// Grid cell, metres. Points sit at half this pitch.
+    pub cell: f32 = 0.02f32
+    pub fps: f32 = 24.0f32
+    /// World bounds. Snow leaving them is removed and counted.
+    pub min: [f32; 3] = [-1.0f32, -1.0f32, -0.2f32]
+    pub max: [f32; 3] = [1.0f32, 1.0f32, 1.5f32]
+    pub gravity: [f32; 3] = [0.0f32, 0.0f32, -9.81f32]
+    pub materials: Vec<SnowMaterial> = cfg_default_materials()
+    pub colliders: Vec<SnowCollider> = Vec.new<SnowCollider>()
+    /// Steps per frame; 0 derives them from stiffness and collider speed.
+    pub substeps: u32 = 0u32
+    /// Share of the elastic stability limit used per step.
+    pub courant: f32 = 0.5f32
+    /// Snow slower than this may rest, m/s.
+    pub rest_speed: f32 = 0.03f32
+    /// Frames without motion before a block rests.
+    pub rest_frames: u32 = 5u32
+    /// Accumulate the contact impulse on every collider.
+    pub measure_contact: bool = false
+    /// Step only active 4^3 blocks and their frozen 1-ring ghost boundary.
+    /// Setting false forces every occupied block awake on every frame.
+    pub active_tiles: bool = true
+    /// Soft GPU-residency target in bytes for particle buffers before sleeping
+    /// 16^3-cell macro-tiles are parked losslessly in host RAM (never a hard
+    /// limit: all active and ghost-ring tiles always remain GPU-resident).
+    /// 0 derives a target automatically from the adapter; u64.MAX keeps
+    /// all sleeping tiles GPU-resident.
+    pub tile_vram_target: u64 = 0u64
+}
+
+pub fn SnowConfig.default() -> SnowConfig {
+    SnowConfig {
+        cell: 0.02f32,
+        fps: 24.0f32,
+        min: [-1.0f32, -1.0f32, -0.2f32],
+        max: [1.0f32, 1.0f32, 1.5f32],
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        materials: cfg_default_materials(),
+        colliders: Vec.new<SnowCollider>(),
+        substeps: 0u32,
+        courant: 0.5f32,
+        rest_speed: 0.03f32,
+        rest_frames: 5u32,
+        measure_contact: false,
+        active_tiles: true,
+        tile_vram_target: 0u64,
+    }
+}
+
+pub fn SnowConfig.spacing(c: SnowConfig) -> f32 {
+    c.cell * 0.5f32
+}
+
+pub fn SnowConfig.validate(c: SnowConfig) fails { SnowError } {
+    if !std.f32.is_finite(c.cell) || c.cell <= 0.0f32 {
+        fail err_config("cell must be positive")
+    }
+    if !std.f32.is_finite(c.fps) || c.fps <= 0.0f32 {
+        fail err_config("fps must be positive")
+    }
+    if !v3_is_finite(c.gravity) {
+        fail err_config("gravity must be finite")
+    }
+    if !(c.courant > 0.0f32 && c.courant <= 1.0f32) {
+        fail err_config("courant must be within (0, 1]")
+    }
+    if !std.f32.is_finite(c.rest_speed) || c.rest_speed < 0.0f32 {
+        fail err_config("rest_speed must be zero or more")
+    }
+    if c.materials.is_empty() || c.materials.len() > 256u64 {
+        fail err_config("between 1 and 256 materials are required")
+    }
+    let axis = 0u64
+    while axis < 3u64 {
+        let lo: f32 = c.min[axis]
+        let hi: f32 = c.max[axis]
+        if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || hi <= lo {
+            fail err_config("bounds must be finite and max must exceed min")
+        }
+        axis += 1u64
+    }
+    for m in c.materials {
+        m.validate()?
+    }
+    for col in c.colliders {
+        cfg_validate_collider(col)?
+    }
+}
+
+/// Fastest surface point of any collider during the step that ends at frame, m/s.
+pub fn SnowConfig.collider_speed(c: SnowConfig, frame: u32) -> f32 {
+    let span: f32 = v3_dist(c.max, c.min)
+    let frame_dt: f32 = 1.0f32 / c.fps
+    // Sample across the interval so oscillating colliders that reverse at a
+    // keyframe (zero endpoint velocity) still report their mid-frame peak.
+    let start: f64 = frame.saturating_sub(1u32).to_f64()
+    let best = 0.0f32
+    for col in c.colliders {
+        if col.solid.enabled {
+            let contrib: f32 = 0.0f32
+            match col.solid.shape {
+                .DeformingMesh(mesh) => {
+                    if frame != 0u32 {
+                        let pad: f32 = 4.0f32 * c.cell + std.f32.max(col.shell, 0.0f32)
+                        contrib = mesh.max_displacement_in_domain(frame - 1u32, c.min, c.max, pad) / frame_dt
+                    }
+                }
+                _ => {
+                    let radius_opt: Option<f32> = col.radius()
+                    let raw_r: f32 = if radius_opt is .Some(rr) { rr } else { span }
+                    let r: f32 = std.f32.min(raw_r, span)
+                    let local_best = 0.0f32
+                    if frame == 0u32 {
+                        local_best = cfg_pose_surface_speed(col.pose(start, frame_dt), r)
+                    } else {
+                        local_best = cfg_pose_surface_speed(col.pose(start + 1.0e-4f64, frame_dt), r)
+                        local_best = std.f32.max(local_best, cfg_pose_surface_speed(col.pose(start + 0.25f64, frame_dt), r))
+                        local_best = std.f32.max(local_best, cfg_pose_surface_speed(col.pose(start + 0.5f64, frame_dt), r))
+                        local_best = std.f32.max(local_best, cfg_pose_surface_speed(col.pose(start + 0.75f64, frame_dt), r))
+                        local_best = std.f32.max(local_best, cfg_pose_surface_speed(col.pose(start + 1.0f64, frame_dt), r))
+                    }
+                    contrib = local_best
+                }
+            }
+            best = std.f32.max(best, contrib)
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Airborne snow configuration
+// ---------------------------------------------------------------------------
+
+/// Moving air around the scene's solids.
+@derive(Copy, Eq, Show)
+pub struct WindConfig {
+    /// Mean wind, m/s.
+    pub velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Relative strength of slow gusts, 0..1.
+    pub gust: f32 = 0.25f32
+    /// Speed of unresolved eddies, m/s.
+    pub turbulence: f32 = 0.35f32
+    /// Size of the largest unresolved eddies, metres.
+    pub eddy: f32 = 0.8f32
+    /// Air grid cell, metres; 0 picks one from the bounds.
+    pub cell: f32 = 0.0f32
+    pub seed: u32 = 1u32
+}
+
+pub fn WindConfig.default() -> WindConfig {
+    WindConfig {
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        gust: 0.25f32,
+        turbulence: 0.35f32,
+        eddy: 0.8f32,
+        cell: 0.0f32,
+        seed: 1u32,
+    }
+}
+
+/// Falling snow.
+@derive(Copy, Eq, Show)
+pub struct SnowfallConfig {
+    /// Flakes in the air at any time.
+    pub flakes: u32 = 20000u32
+    /// Maximum dimension range, metres.
+    pub size: [f32; 2] = [0.002f32, 0.007f32]
+    /// Relative shares: dendrites, plates, graupel, aggregates.
+    pub mix: [f32; 4] = [0.35f32, 0.1f32, 0.1f32, 0.45f32]
+    /// Millimetres of fresh snow the landing flakes build up per second.
+    /// Real storms reach 0.03; film time wants more. Zero: flakes vanish on landing.
+    pub accumulation: f32 = 0.0f32
+    /// Material of the snow they build.
+    pub material: u32 = 0u32
+    pub seed: u32 = 1u32
+}
+
+pub fn SnowfallConfig.default() -> SnowfallConfig {
+    SnowfallConfig {
+        flakes: 20000u32,
+        size: [0.002f32, 0.007f32],
+        mix: [0.35f32, 0.1f32, 0.1f32, 0.45f32],
+        accumulation: 0.0f32,
+        material: 0u32,
+        seed: 1u32,
+    }
+}
+
+/// Fine snow thrown up by motion.
+@derive(Copy, Eq, Show)
+pub struct PowderConfig {
+    /// Most grains alive at once.
+    pub capacity: u32 = 400000u32
+    /// Surface speed that starts to shed grains, m/s.
+    pub threshold: f32 = 0.6f32
+    /// Grains shed per point and second at twice the threshold.
+    pub rate: f32 = 90.0f32
+    /// Grain radius range, metres.
+    pub radius: [f32; 2] = [0.00015f32, 0.0015f32]
+    pub seed: u32 = 1u32
+}
+
+pub fn PowderConfig.default() -> PowderConfig {
+    PowderConfig {
+        capacity: 400000u32,
+        threshold: 0.6f32,
+        rate: 90.0f32,
+        radius: [0.00015f32, 0.0015f32],
+        seed: 1u32,
+    }
+}

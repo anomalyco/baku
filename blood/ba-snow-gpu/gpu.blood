@@ -1,0 +1,1590 @@
+namespace ba_snow_gpu
+
+// Explicit compute substrate over `graphics.gpu.Gpu`: buffer creation and
+// zero-filled storage, chunked upload and readback helpers, kernel compilation,
+// a slot-indexed buffer pool, bind-group construction, dispatch helpers and
+// optional GPU timestamping. Mirrors crates/ba-snow-gpu/src/gpu.rs.
+
+pub const UNIFORM_STRIDE: u64 = 256u64
+pub const UPLOAD_CHUNK_BYTES: u64 = 67108864u64
+pub const GPU_NO_SLOT: u64 = 0xffff_ffff_ffff_ffffu64
+
+// ---------------------------------------------------------------------------
+// Device queries
+// ---------------------------------------------------------------------------
+
+pub fn gpu_is_metal() -> bool needs { graphics.gpu.Gpu } {
+    match graphics.gpu.Gpu.capabilities().backend {
+        .Metal | .Sim => true
+        _ => false
+    }
+}
+
+pub fn gpu_is_vulkan() -> bool needs { graphics.gpu.Gpu } {
+    graphics.gpu.Gpu.capabilities().backend is .Vulkan
+}
+
+pub fn gpu_buffer_limit() -> u64 needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let max_buf = caps.max_buffer_size
+    let max_storage = caps.max_storage_buffer_binding_size
+    if max_storage > 0u64 && max_storage < max_buf {
+        max_storage
+    } else {
+        max_buf
+    }
+}
+
+pub fn gpu_max_buffer_size() -> u64 needs { graphics.gpu.Gpu } {
+    let max_buf = graphics.gpu.Gpu.capabilities().max_buffer_size
+    if max_buf == 0u64 { std.u64.MAX } else { max_buf }
+}
+
+pub fn gpu_uniform_align() -> u64 needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let raw = caps.min_uniform_offset_align.to_u64()
+    if raw > UNIFORM_STRIDE { raw } else { UNIFORM_STRIDE }
+}
+
+pub fn gpu_check_storage_size(kind: str, bytes: u64) -> u64 needs { graphics.gpu.Gpu } fails { SnowError } {
+    if bytes > std.u64.MAX - 15u64 {
+        fail err_overflow(kind, bytes, gpu_buffer_limit())
+    }
+    let rounded = ((bytes + 15u64) / 16u64) * 16u64
+    let size = if rounded < 16u64 { 16u64 } else { rounded }
+    let limit = gpu_buffer_limit()
+    if size > limit {
+        fail err_overflow(kind, size, limit)
+    }
+    size
+}
+
+// ---------------------------------------------------------------------------
+// Buffer creation
+// ---------------------------------------------------------------------------
+
+pub fn gpu_usage_empty() -> graphics.gpu.BufferUsage {
+    graphics.gpu.BufferUsage.empty()
+}
+
+pub fn gpu_usage_indirect() -> graphics.gpu.BufferUsage {
+    graphics.gpu.BufferUsage.empty().with(graphics.gpu.BUF_INDIRECT)
+}
+
+pub fn gpu_create_storage_uninit(
+    kind: str,
+    bytes: u64,
+    extra_usage: graphics.gpu.BufferUsage,
+) -> graphics.gpu.Buffer needs { graphics.gpu.Gpu } fails { SnowError } {
+    let size = gpu_check_storage_size(kind, bytes)?
+    let usage = graphics.gpu.BufferUsage.empty()
+        .with(graphics.gpu.BUF_STORAGE)
+        .with(graphics.gpu.BUF_COPY_SRC)
+        .with(graphics.gpu.BUF_COPY_DST)
+        .with(extra_usage.bits)
+    let desc = graphics.gpu.BufferDesc {
+        size: size
+        usage: usage
+        memory: .DevicePrivate
+    }
+    let buf = graphics.gpu.Gpu.create_buffer(desc) catch {
+        cause => fail err_from_gpu_detail(cause, "snow buffer '${kind}'")
+    }
+    move buf
+}
+
+pub fn gpu_create_storage(
+    kind: str,
+    bytes: u64,
+    extra_usage: graphics.gpu.BufferUsage,
+) -> graphics.gpu.Buffer needs { graphics.gpu.Gpu } fails { SnowError } {
+    let buf = gpu_create_storage_uninit(kind, bytes, extra_usage)?
+    let size = buf.size()
+    {
+        errdefer graphics.gpu.Gpu.destroy_buffer(move buf)
+        gpu_fill_now(buf, 0u64, size, 0u32)?
+    }
+    move buf
+}
+
+pub fn gpu_create_uniform(bytes: u64) -> graphics.gpu.Buffer needs { graphics.gpu.Gpu } fails { SnowError } {
+    let size = gpu_check_storage_size("uniform", bytes)?
+    let usage = graphics.gpu.BufferUsage.empty()
+        .with(graphics.gpu.BUF_UNIFORM)
+        .with(graphics.gpu.BUF_COPY_SRC)
+        .with(graphics.gpu.BUF_COPY_DST)
+    let desc = graphics.gpu.BufferDesc {
+        size: size
+        usage: usage
+        memory: .HostVisible
+    }
+    let buf = graphics.gpu.Gpu.create_buffer(desc) catch {
+        cause => fail err_from_gpu_detail(cause, "uniform buffer")
+    }
+    move buf
+}
+
+pub fn gpu_create_readback(bytes: u64) -> graphics.gpu.Buffer needs { graphics.gpu.Gpu } fails { SnowError } {
+    let limit = gpu_max_buffer_size()
+    if bytes > std.u64.MAX - 3u64 {
+        fail err_overflow("readback", bytes, limit)
+    }
+    let rounded = ((bytes + 3u64) / 4u64) * 4u64
+    let size = if rounded < 4u64 { 4u64 } else { rounded }
+    if size > limit {
+        fail err_overflow("readback", size, limit)
+    }
+    let usage = graphics.gpu.BufferUsage.empty()
+        .with(graphics.gpu.BUF_MAP_READ)
+        .with(graphics.gpu.BUF_COPY_DST)
+    let desc = graphics.gpu.BufferDesc {
+        size: size
+        usage: usage
+        memory: .Readback
+    }
+    let buf = graphics.gpu.Gpu.create_buffer(desc) catch {
+        cause => fail err_from_gpu_detail(cause, "readback buffer")
+    }
+    move buf
+}
+
+// ---------------------------------------------------------------------------
+// Uploads, fills, copies and readback
+// ---------------------------------------------------------------------------
+
+pub fn gpu_write_chunked(
+    mut buf: graphics.gpu.Buffer,
+    offset: u64,
+    bytes: [u8],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let total = bytes.len()
+    if total == 0u64 { return }
+    let at = 0u64
+    while at < total {
+        let remaining = total - at
+        let take = if remaining > UPLOAD_CHUNK_BYTES { UPLOAD_CHUNK_BYTES } else { remaining }
+        if offset > std.u64.MAX - at {
+            fail err_overflow("write chunk", offset, std.u64.MAX - at)
+        }
+        let dest = offset + at
+        if take % 4u64 == 0u64 {
+            let chunk = bytes[at..at + take]
+            graphics.gpu.Gpu.write_buffer(mut buf, dest, chunk) catch {
+                cause => fail err_from_gpu_detail(cause, "write buffer")
+            }
+        } else {
+            let padded = ((take + 3u64) / 4u64) * 4u64
+            let b = std.bytes.Bytes.with_capacity(padded)
+            b.push_bytes(bytes[at..at + take])
+            let pushed = take
+            while pushed < padded {
+                b.push_byte(0u8)
+                pushed += 1u64
+            }
+            let owned = b.into_vec()
+            graphics.gpu.Gpu.write_buffer(mut buf, dest, owned.view_of()) catch {
+                cause => fail err_from_gpu_detail(cause, "write buffer")
+            }
+        }
+        at += take
+    }
+}
+
+pub fn gpu_write_words(
+    mut buf: graphics.gpu.Buffer,
+    offset: u64,
+    words: [u32],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if words.len() == 0u64 { return }
+    let bytes = gpu_words_to_bytes(words)
+    gpu_write_chunked(mut buf, offset, bytes.view_of())?
+}
+
+pub fn gpu_fill_now(
+    buf: graphics.gpu.Buffer,
+    offset: u64,
+    size: u64,
+    word: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if size == 0u64 { return }
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "fill encoder")
+    }
+    {
+        errdefer graphics.gpu.Gpu.discard_encoder(move enc)
+        graphics.gpu.Gpu.fill_buffer(mut enc, buf, offset, size, word) catch {
+            cause => fail err_from_gpu_detail(cause, "fill buffer")
+        }
+    }
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "fill finish")
+    }
+    let fence = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, "fill submit")
+    }
+    graphics.gpu.Gpu.wait_fence(fence) catch {
+        cause => fail err_from_gpu_detail(cause, "fill wait")
+    }
+}
+
+pub fn gpu_copy_now(
+    src: graphics.gpu.Buffer,
+    src_off: u64,
+    dst: graphics.gpu.Buffer,
+    dst_off: u64,
+    len: u64,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 { return }
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "copy encoder")
+    }
+    {
+        errdefer graphics.gpu.Gpu.discard_encoder(move enc)
+        graphics.gpu.Gpu.copy_buffer(mut enc, src, src_off, dst, dst_off, len) catch {
+            cause => fail err_from_gpu_detail(cause, "copy buffer")
+        }
+    }
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "copy finish")
+    }
+    let fence = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, "copy submit")
+    }
+    graphics.gpu.Gpu.wait_fence(fence) catch {
+        cause => fail err_from_gpu_detail(cause, "copy wait")
+    }
+}
+
+pub fn gpu_submit_wait(move enc: graphics.gpu.Encoder) -> Option<u64> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "submit finish")
+    }
+    let fence = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, "submit")
+    }
+    loop {
+        let timed_out = false
+        let outcome = try graphics.gpu.Gpu.wait_fence(fence)
+        if outcome is .Err(cause) {
+            if cause is .Timeout {
+                timed_out = true
+            } else {
+                fail err_from_gpu_detail(cause, "submit wait")
+            }
+        }
+        if !timed_out { break }
+    }
+    graphics.gpu.Gpu.fence_gpu_time_ns(fence)
+}
+
+pub fn gpu_read_bytes(
+    buf: graphics.gpu.Buffer,
+    offset: u64,
+    len: u64,
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 { return [] }
+    if len > std.u64.MAX - 3u64 {
+        fail err_overflow("read bytes", len, gpu_buffer_limit())
+    }
+    let padded = ((len + 3u64) / 4u64) * 4u64
+    let temp = gpu_create_readback(padded)?
+    defer graphics.gpu.Gpu.destroy_buffer(move temp)
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "readback encoder")
+    }
+    {
+        errdefer graphics.gpu.Gpu.discard_encoder(move enc)
+        graphics.gpu.Gpu.copy_buffer(mut enc, buf, offset, temp, 0u64, padded) catch {
+            cause => fail err_from_gpu_detail(cause, "readback copy")
+        }
+    }
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "readback finish")
+    }
+    let fence = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, "readback submit")
+    }
+    graphics.gpu.Gpu.wait_fence(fence) catch {
+        cause => fail err_from_gpu_detail(cause, "readback wait")
+    }
+    let raw: Vec<u8> = Vec.filled(padded, 0u8)
+    let _ = graphics.gpu.Gpu.read_buffer(temp, 0u64, mut raw[0..padded]) catch {
+        cause => fail err_from_gpu_detail(cause, "readback read")
+    }
+    raw.truncate(len)
+    move raw
+}
+
+// ---------------------------------------------------------------------------
+// Slot-indexed buffer pool
+// ---------------------------------------------------------------------------
+
+pub linear struct GpuBufSlot {
+    pub id: u32
+    pub buf: graphics.gpu.Buffer
+}
+
+pub linear struct GpuBufPool {
+    pub entries: Vec<GpuBufSlot>
+    pub index: Vec<u64>
+    pub total_bytes: u64
+    pub peak_bytes: u64
+}
+
+pub fn GpuBufPool.new(num_slots: u64) -> GpuBufPool {
+    GpuBufPool {
+        entries: Vec.new_linear<GpuBufSlot>()
+        index: Vec.filled(num_slots, GPU_NO_SLOT)
+        total_bytes: 0u64
+        peak_bytes: 0u64
+    }
+}
+
+pub fn GpuBufPool.destroy(move p: GpuBufPool) needs { graphics.gpu.Gpu } {
+    let GpuBufPool { entries, index: _, total_bytes: _, peak_bytes: _ } = move p
+    entries.drain_with { move e =>
+        let GpuBufSlot { id: _, buf } = move e
+        graphics.gpu.Gpu.destroy_buffer(move buf)
+    }
+}
+
+pub fn GpuBufPool.pos(p: GpuBufPool, slot: u32) -> u64 {
+    let s = slot.to_u64()
+    if s >= p.index.len() { return GPU_NO_SLOT }
+    p.index[s]
+}
+
+pub fn GpuBufPool.has(p: GpuBufPool, slot: u32) -> bool {
+    p.pos(slot) != GPU_NO_SLOT
+}
+
+pub fn GpuBufPool.size(p: GpuBufPool, slot: u32) -> u64 {
+    let pos = p.pos(slot)
+    if pos == GPU_NO_SLOT { return 0u64 }
+    p.entries.view_linear()[pos].buf.size()
+}
+
+pub fn GpuBufPool.view(p: GpuBufPool) -> [GpuBufSlot] from { p } {
+    p.entries.view_linear()
+}
+
+pub fn GpuBufPool.total_bytes(p: GpuBufPool) -> u64 { p.total_bytes }
+
+pub fn GpuBufPool.peak_bytes(p: GpuBufPool) -> u64 { p.peak_bytes }
+
+pub fn GpuBufPool.note_peak(mut p: GpuBufPool, extra: u64) {
+    let now = std.u64.saturating_add(p.total_bytes, extra)
+    if now > p.peak_bytes { p.peak_bytes = now }
+}
+
+pub fn GpuBufPool.set(
+    mut p: GpuBufPool,
+    slot: u32,
+    move buf: graphics.gpu.Buffer,
+) needs { graphics.gpu.Gpu } {
+    let s = slot.to_u64()
+    p.index.reserve(std.u64.saturating_sub(s + 1u64, p.index.len()))
+    while p.index.len() <= s {
+        p.index.push(GPU_NO_SLOT)
+    }
+    if p.index[s] != GPU_NO_SLOT {
+        let _ = p.remove(slot)
+    }
+    let size = buf.size()
+    let pos = p.entries.len_linear()
+    p.entries.push_linear(GpuBufSlot { id: slot, buf: move buf })
+    p.index[s] = pos
+    p.total_bytes = std.u64.saturating_add(p.total_bytes, size)
+    if p.total_bytes > p.peak_bytes { p.peak_bytes = p.total_bytes }
+}
+
+pub fn GpuBufPool.remove(mut p: GpuBufPool, slot: u32) -> u64 needs { graphics.gpu.Gpu } {
+    let taken = gpu_pool_take(mut p, slot)
+    let removed = if taken.len_linear() == 0u64 { 0u64 } else { taken.view_linear()[0].buf.size() }
+    taken.drain_with { move item =>
+        let GpuBufSlot { id: _, buf } = move item
+        graphics.gpu.Gpu.destroy_buffer(move buf)
+    }
+    p.total_bytes = std.u64.saturating_sub(p.total_bytes, removed)
+    removed
+}
+
+pub fn GpuBufPool.swap(mut p: GpuBufPool, a: u32, b: u32) needs { graphics.gpu.Gpu } {
+    if a == b { return }
+    let ea = gpu_pool_take(mut p, a)
+    let eb = gpu_pool_take(mut p, b)
+    gpu_pool_place(mut p, a, mut eb)
+    gpu_pool_place(mut p, b, mut ea)
+    ea.drain_with { move item =>
+        let GpuBufSlot { id: _, buf } = move item
+        graphics.gpu.Gpu.destroy_buffer(move buf)
+    }
+    eb.drain_with { move item =>
+        let GpuBufSlot { id: _, buf } = move item
+        graphics.gpu.Gpu.destroy_buffer(move buf)
+    }
+}
+
+pub fn GpuBufPool.write(
+    mut p: GpuBufPool,
+    slot: u32,
+    offset: u64,
+    bytes: [u8],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if bytes.len() == 0u64 { return }
+    let s = slot.to_u64()
+    if s >= p.index.len() {
+        fail err_gpu("buffer pool slot ${slot} is not allocated")
+    }
+    let pos = p.index[s]
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("buffer pool slot ${slot} is not allocated")
+    }
+    let entry = p.entries.swap_remove(pos) catch {
+        std.NotFound => fail err_gpu("buffer pool slot ${slot} is missing")
+    }
+    if pos < p.entries.len_linear() {
+        let moved_id = p.entries.view_linear()[pos].id
+        let m = moved_id.to_u64()
+        p.index.reserve(std.u64.saturating_sub(m + 1u64, p.index.len()))
+        while p.index.len() <= m {
+            p.index.push(GPU_NO_SLOT)
+        }
+        p.index[m] = pos
+    }
+    p.index[s] = GPU_NO_SLOT
+    let GpuBufSlot { id: eid, buf } = move entry
+    let outcome = try gpu_write_chunked(mut buf, offset, bytes)
+    let new_pos = p.entries.len_linear()
+    p.entries.push_linear(GpuBufSlot { id: eid, buf: move buf })
+    p.index[s] = new_pos
+    if outcome is .Err(err) {
+        fail err
+    }
+}
+
+pub fn GpuBufPool.write_words(
+    mut p: GpuBufPool,
+    slot: u32,
+    offset: u64,
+    words: [u32],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if words.len() == 0u64 { return }
+    let bytes = gpu_words_to_bytes(words)
+    p.write(slot, offset, bytes.view_of())?
+}
+
+pub fn GpuBufPool.fill_enc(
+    p: GpuBufPool,
+    mut enc: graphics.gpu.Encoder,
+    slot: u32,
+    offset: u64,
+    size: u64,
+    word: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if size == 0u64 { return }
+    let pos = p.pos(slot)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("buffer pool slot ${slot} is not allocated")
+    }
+    graphics.gpu.Gpu.fill_buffer(mut enc, p.entries.view_linear()[pos].buf, offset, size, word) catch {
+        cause => fail err_from_gpu_detail(cause, "pool fill slot ${slot}")
+    }
+}
+
+pub fn GpuBufPool.copy_enc(
+    p: GpuBufPool,
+    mut enc: graphics.gpu.Encoder,
+    src_slot: u32,
+    src_off: u64,
+    dst_slot: u32,
+    dst_off: u64,
+    len: u64,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 { return }
+    let src_pos = p.pos(src_slot)
+    if src_pos == GPU_NO_SLOT {
+        fail err_gpu("buffer pool slot ${src_slot} is not allocated")
+    }
+    let dst_pos = p.pos(dst_slot)
+    if dst_pos == GPU_NO_SLOT {
+        fail err_gpu("buffer pool slot ${dst_slot} is not allocated")
+    }
+    graphics.gpu.Gpu.copy_buffer(
+        mut enc,
+        p.entries.view_linear()[src_pos].buf,
+        src_off,
+        p.entries.view_linear()[dst_pos].buf,
+        dst_off,
+        len,
+    ) catch {
+        cause => fail err_from_gpu_detail(cause, "pool copy ${src_slot} -> ${dst_slot}")
+    }
+}
+
+pub fn GpuBufPool.grow_copy(
+    mut p: GpuBufPool,
+    slot: u32,
+    kind: str,
+    new_bytes: u64,
+    copy_bytes: u64,
+    extra_usage: graphics.gpu.BufferUsage,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if copy_bytes % 4u64 != 0u64 {
+        fail err_gpu("grow_copy '${kind}': copy_bytes ${copy_bytes} must be a multiple of 4")
+    }
+    let old_pos = p.pos(slot)
+    if copy_bytes > 0u64 && old_pos == GPU_NO_SLOT {
+        fail err_gpu("grow_copy '${kind}': copy_bytes ${copy_bytes} requires an allocated slot ${slot}")
+    }
+    let new_buf = gpu_create_storage(kind, new_bytes, extra_usage)?
+    {
+        errdefer graphics.gpu.Gpu.destroy_buffer(move new_buf)
+        if copy_bytes > 0u64 {
+            let old_size = p.entries.view_linear()[old_pos].buf.size()
+            if copy_bytes > old_size {
+                fail err_gpu("grow_copy '${kind}': copy_bytes ${copy_bytes} exceeds old size ${old_size}")
+            }
+            let new_size = new_buf.size()
+            if copy_bytes > new_size {
+                fail err_gpu("grow_copy '${kind}': copy_bytes ${copy_bytes} exceeds new size ${new_size}")
+            }
+            gpu_copy_now(p.entries.view_linear()[old_pos].buf, 0u64, new_buf, 0u64, copy_bytes)?
+        }
+    }
+    p.set(slot, move new_buf)
+}
+
+// ---------------------------------------------------------------------------
+// Staging/readback helper
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct ReadRange {
+    pub slot: u32
+    pub offset: u64
+    pub len: u64
+}
+
+pub linear struct Staging {
+    priv bufs: Vec<graphics.gpu.Buffer>
+}
+
+pub fn Staging.new() -> Staging {
+    Staging { bufs: Vec.new_linear<graphics.gpu.Buffer>() }
+}
+
+pub fn Staging.destroy(move s: Staging) needs { graphics.gpu.Gpu } {
+    let Staging { bufs } = move s
+    bufs.drain_with { move b => graphics.gpu.Gpu.destroy_buffer(move b) }
+}
+
+pub fn Staging.bytes(s: Staging) -> u64 {
+    if s.bufs.len_linear() == 0u64 { 0u64 } else { s.bufs.view_linear()[0].size() }
+}
+
+pub fn Staging.release(mut s: Staging) needs { graphics.gpu.Gpu } {
+    while !s.bufs.is_empty_linear() {
+        let b = s.bufs.pop_linear() catch { std.NotFound => break }
+        graphics.gpu.Gpu.destroy_buffer(move b)
+    }
+}
+
+priv fn Staging.ensure(mut s: Staging, need: u64) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.bytes() >= need { return }
+    s.release()
+    let limit = gpu_max_buffer_size()
+    if need > std.u64.MAX - 3u64 {
+        fail err_overflow("staging", need, limit)
+    }
+    let need4 = ((need + 3u64) / 4u64) * 4u64
+    if need4 > limit {
+        fail err_overflow("staging", need4, limit)
+    }
+    let headroom = need4 / 8u64
+    let raw_grown = if headroom <= limit - need4 { need4 + headroom } else { limit }
+    let grown = raw_grown - (raw_grown % 4u64)
+    if grown < need4 {
+        fail err_overflow("staging", need4, limit)
+    }
+    let buf = gpu_create_readback(grown)?
+    s.bufs.push_linear(move buf)
+}
+
+pub fn Staging.read_pool_ranges(
+    mut s: Staging,
+    pool: GpuBufPool,
+    ranges: [ReadRange],
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let requested = 0u64
+    let padded_total = 0u64
+    for r in ranges {
+        if r.len > std.u64.MAX - 3u64 {
+            fail err_overflow("staging read", r.len, gpu_buffer_limit())
+        }
+        let pad = ((r.len + 3u64) / 4u64) * 4u64
+        if r.len > std.u64.MAX - requested {
+            fail err_overflow("staging read", requested, std.u64.MAX - r.len)
+        }
+        if pad > std.u64.MAX - padded_total {
+            fail err_overflow("staging read", padded_total, std.u64.MAX - pad)
+        }
+        requested += r.len
+        padded_total += pad
+    }
+    if padded_total == 0u64 { return [] }
+    s.ensure(padded_total)?
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "staging encoder")
+    }
+    {
+        errdefer graphics.gpu.Gpu.discard_encoder(move enc)
+        let at = 0u64
+        for r in ranges {
+            let pad = ((r.len + 3u64) / 4u64) * 4u64
+            if pad > 0u64 {
+                let pos = pool.pos(r.slot)
+                if pos == GPU_NO_SLOT {
+                    fail err_gpu("staging read: pool slot ${r.slot} is not allocated")
+                }
+                graphics.gpu.Gpu.copy_buffer(
+                    mut enc,
+                    pool.entries.view_linear()[pos].buf,
+                    r.offset,
+                    s.bufs.view_linear()[0],
+                    at,
+                    pad,
+                ) catch {
+                    cause => fail err_from_gpu_detail(cause, "staging copy")
+                }
+            }
+            at += pad
+        }
+    }
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "staging finish")
+    }
+    let fence = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, "staging submit")
+    }
+    graphics.gpu.Gpu.wait_fence(fence) catch {
+        cause => fail err_from_gpu_detail(cause, "staging wait")
+    }
+    let raw: Vec<u8> = Vec.filled(padded_total, 0u8)
+    let _ = graphics.gpu.Gpu.read_buffer(s.bufs.view_linear()[0], 0u64, mut raw[0..padded_total]) catch {
+        cause => fail err_from_gpu_detail(cause, "staging read_buffer")
+    }
+    if requested == padded_total { return move raw }
+    let out = std.bytes.Bytes.with_capacity(requested)
+    let at = 0u64
+    for r in ranges {
+        if r.len > 0u64 {
+            out.push_bytes(raw[at..at + r.len])
+        }
+        at += ((r.len + 3u64) / 4u64) * 4u64
+    }
+    let exact = out.into_vec()
+    move exact
+}
+
+pub fn Staging.read_one(
+    mut s: Staging,
+    buf: graphics.gpu.Buffer,
+    offset: u64,
+    len: u64,
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 { return [] }
+    if len > std.u64.MAX - 3u64 {
+        fail err_overflow("staging read", len, gpu_buffer_limit())
+    }
+    let padded = ((len + 3u64) / 4u64) * 4u64
+    s.ensure(padded)?
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "staging encoder")
+    }
+    {
+        errdefer graphics.gpu.Gpu.discard_encoder(move enc)
+        graphics.gpu.Gpu.copy_buffer(mut enc, buf, offset, s.bufs.view_linear()[0], 0u64, padded) catch {
+            cause => fail err_from_gpu_detail(cause, "staging copy")
+        }
+    }
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "staging finish")
+    }
+    let fence = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, "staging submit")
+    }
+    graphics.gpu.Gpu.wait_fence(fence) catch {
+        cause => fail err_from_gpu_detail(cause, "staging wait")
+    }
+    let raw: Vec<u8> = Vec.filled(padded, 0u8)
+    let _ = graphics.gpu.Gpu.read_buffer(s.bufs.view_linear()[0], 0u64, mut raw[0..padded]) catch {
+        cause => fail err_from_gpu_detail(cause, "staging read_buffer")
+    }
+    raw.truncate(len)
+    move raw
+}
+
+// ---------------------------------------------------------------------------
+// Compute kernels
+// ---------------------------------------------------------------------------
+
+pub linear struct GpuKernel {
+    pub name: str
+    pub pipeline: graphics.gpu.ComputePipeline
+    pub workgroup: [u32; 3]
+    pub active_mask: u32
+    pub is_metal: bool
+}
+
+pub fn GpuKernel.compile(
+    name: str,
+    workgroup: [u32; 3],
+    msl: str,
+    spv_b64: str,
+    manifest_mask: u32,
+) -> GpuKernel needs { graphics.gpu.Gpu } fails { SnowError } {
+    let metal = gpu_is_metal()
+    let mask = 0u32
+    let entry: str = if metal { "cs_main" } else { "main" }
+    let shader: graphics.gpu.Shader = if metal {
+        mask = manifest_mask
+        let bytes = std.bytes.of_str(msl)
+        let desc = graphics.gpu.ShaderDesc {
+            format: .Msl
+            fast_math: false
+            label: name.clone()
+        }
+        graphics.gpu.Gpu.compile_shader_with(desc, bytes.view_of()) catch {
+            cause => fail err_from_gpu_detail(cause, "shader ${name}")
+        }
+    } else {
+        let encoded = std.bytes.of_str(spv_b64)
+        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+            _ => fail err_gpu("${name}: invalid SPIR-V base64")
+        }
+        let info = graphics.shader_reflect.parse_spirv(decoded.view_of()) catch {
+            err => fail err_gpu("${name}: invalid SPIR-V: ${std.text.show(err)}")
+        }
+        for b in info.bindings {
+            if b.set == 0u32 {
+                if b.binding <= 15u32 {
+                    mask = mask | (1u32 << b.binding)
+                } else {
+                    fail err_gpu("${name}: unexpected SPIR-V binding set=${b.set} binding=${b.binding}")
+                }
+            } else if b.set == 3u32 {
+                if b.binding >= 16u32 && b.binding <= 30u32 {
+                    mask = mask | (1u32 << b.binding)
+                } else {
+                    fail err_gpu("${name}: unexpected SPIR-V binding set=${b.set} binding=${b.binding}")
+                }
+            } else {
+                fail err_gpu("${name}: unexpected SPIR-V descriptor set ${b.set} binding ${b.binding}")
+            }
+        }
+        let desc = graphics.gpu.ShaderDesc {
+            format: .Spirv
+            fast_math: false
+            label: name.clone()
+        }
+        graphics.gpu.Gpu.compile_shader_with(desc, decoded.view_of()) catch {
+            cause => fail err_from_gpu_detail(cause, "shader ${name}")
+        }
+    }
+    defer graphics.gpu.Gpu.destroy_shader(move shader)
+    let pipe_desc = graphics.gpu.ComputePipelineDesc {
+        workgroup_x: workgroup[0]
+        workgroup_y: workgroup[1]
+        workgroup_z: workgroup[2]
+        push_constant_bytes: 0u32
+        binding_mode: .FlatByKind
+    }
+    let pipeline = graphics.gpu.Gpu.create_compute_pipeline_with(shader, entry, pipe_desc) catch {
+        cause => fail err_from_gpu_detail(cause, "compute pipeline ${name}")
+    }
+    let kernel = GpuKernel {
+        name: name.clone()
+        pipeline: move pipeline
+        workgroup: workgroup
+        active_mask: mask
+        is_metal: metal
+    }
+    move kernel
+}
+
+pub fn GpuKernel.destroy(move k: GpuKernel) needs { graphics.gpu.Gpu } {
+    let GpuKernel { name: _, pipeline, workgroup: _, active_mask: _, is_metal: _ } = move k
+    graphics.gpu.Gpu.destroy_compute_pipeline(move pipeline)
+}
+
+// ---------------------------------------------------------------------------
+// Bind groups and dispatch
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct SlotBind {
+    pub binding: u32
+    pub slot: u32
+    pub offset: u64 = 0u64
+    pub size: u64 = 0u64
+    pub dynamic: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct DualBind {
+    pub binding: u32
+    pub source: u8
+    pub slot: u32
+    pub offset: u64 = 0u64
+    pub size: u64 = 0u64
+    pub dynamic: bool = false
+}
+
+pub linear struct GpuBindEntry {
+    pub set_index: u32
+    pub has_dynamic: bool
+    pub group: graphics.gpu.BindGroup
+}
+
+pub linear struct GpuBinds {
+    pub entries: Vec<GpuBindEntry>
+}
+
+pub linear struct GpuBindTrash {
+    pub items: Vec<GpuBinds>
+}
+
+pub fn GpuBindTrash.new() -> GpuBindTrash {
+    GpuBindTrash { items: Vec.new_linear<GpuBinds>() }
+}
+
+pub fn GpuBindTrash.push(mut t: GpuBindTrash, move b: GpuBinds) {
+    t.items.push_linear(move b)
+}
+
+pub fn GpuBindTrash.clear(mut t: GpuBindTrash) needs { graphics.gpu.Gpu } {
+    while !t.items.is_empty_linear() {
+        let b = t.items.pop_linear() catch { std.NotFound => break }
+        gpu_destroy_binds(move b)
+    }
+}
+
+pub fn GpuBindTrash.destroy(move t: GpuBindTrash) needs { graphics.gpu.Gpu } {
+    let GpuBindTrash { items } = move t
+    items.drain_with { move b => gpu_destroy_binds(move b) }
+}
+
+pub fn gpu_bind_pool(
+    k: GpuKernel,
+    pool: GpuBufPool,
+    binds: [SlotBind],
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    let specs = Vec.with_capacity<gpu_BindSpec>(binds.len())
+    for b in binds {
+        if b.binding > 30u32 {
+            fail err_gpu("kernel ${k.name}: binding ${b.binding} is outside the 0..30 contract")
+        }
+        specs.push(gpu_BindSpec {
+            binding: b.binding
+            source: 0u8
+            slot: b.slot
+            offset: b.offset
+            size: b.size
+            dynamic: b.dynamic
+        })
+    }
+    let out = gpu_binds_build_pools(k, pool, pool, pool, specs.view_of())?
+    move out
+}
+
+pub fn gpu_bind_two_pools(
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    binds: [DualBind],
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    let specs = Vec.with_capacity<gpu_BindSpec>(binds.len())
+    for b in binds {
+        if b.binding > 30u32 {
+            fail err_gpu("kernel ${k.name}: binding ${b.binding} is outside the 0..30 contract")
+        }
+        if b.source > 1u8 {
+            fail err_gpu("kernel ${k.name}: two-pool bind source ${b.source} must be 0 or 1")
+        }
+        specs.push(gpu_BindSpec {
+            binding: b.binding
+            source: b.source
+            slot: b.slot
+            offset: b.offset
+            size: b.size
+            dynamic: b.dynamic
+        })
+    }
+    let out = gpu_binds_build_pools(k, pool_a, pool_b, pool_a, specs.view_of())?
+    move out
+}
+
+pub fn gpu_bind_three_pools(
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    pool_c: GpuBufPool,
+    binds: [DualBind],
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    let specs = Vec.with_capacity<gpu_BindSpec>(binds.len())
+    for b in binds {
+        if b.binding > 30u32 {
+            fail err_gpu("kernel ${k.name}: binding ${b.binding} is outside the 0..30 contract")
+        }
+        if b.source > 2u8 {
+            fail err_gpu("kernel ${k.name}: three-pool bind source ${b.source} must be 0, 1 or 2")
+        }
+        specs.push(gpu_BindSpec {
+            binding: b.binding
+            source: b.source
+            slot: b.slot
+            offset: b.offset
+            size: b.size
+            dynamic: b.dynamic
+        })
+    }
+    let out = gpu_binds_build_pools(k, pool_a, pool_b, pool_c, specs.view_of())?
+    move out
+}
+
+pub fn gpu_bind_two_pools_ext(
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    ext: [graphics.gpu.Buffer],
+    binds: [DualBind],
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    let specs = Vec.with_capacity<gpu_BindSpec>(binds.len())
+    for b in binds {
+        if b.binding > 30u32 {
+            fail err_gpu("kernel ${k.name}: binding ${b.binding} is outside the 0..30 contract")
+        }
+        if b.source > 2u8 {
+            fail err_gpu("kernel ${k.name}: ext bind source ${b.source} must be 0, 1 or 2")
+        }
+        specs.push(gpu_BindSpec {
+            binding: b.binding
+            source: b.source
+            slot: b.slot
+            offset: b.offset
+            size: b.size
+            dynamic: b.dynamic
+        })
+    }
+    let out = gpu_binds_build_ext(k, pool_a, pool_b, ext, specs.view_of())?
+    move out
+}
+
+pub fn gpu_apply_binds(
+    mut pass: graphics.gpu.ComputePass,
+    b: GpuBinds,
+    dyn_offset: Option<u32>,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let off = match dyn_offset {
+        .Some(v) => v
+        .None => 0u32
+    }
+    let offsets: [u32; 1] = [off]
+    for entry in b.entries.view_linear() {
+        if entry.has_dynamic {
+            graphics.gpu.Gpu.set_compute_bind_group_dynamic(mut pass, entry.set_index, entry.group, offsets) catch {
+                cause => fail err_from_gpu_detail(cause, "set compute bind group dynamic ${entry.set_index}")
+            }
+        } else {
+            graphics.gpu.Gpu.set_compute_bind_group(mut pass, entry.set_index, entry.group) catch {
+                cause => fail err_from_gpu_detail(cause, "set compute bind group ${entry.set_index}")
+            }
+        }
+    }
+}
+
+pub fn gpu_dispatch_rows(mut pass: graphics.gpu.ComputePass, groups: u32) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if groups == 0u32 { return }
+    let g = groups.to_u64()
+    let row = 65535u64
+    let gx = if g < row { g.to_u32() } else { 65535u32 }
+    let gy = ((g + row - 1u64) / row).to_u32()
+    graphics.gpu.Gpu.dispatch(mut pass, gx, gy, 1u32) catch {
+        cause => fail err_from_gpu_detail(cause, "dispatch rows")
+    }
+}
+
+pub fn gpu_pass_dispatch(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    b: GpuBinds,
+    dyn_offset: Option<u32>,
+    groups: u32,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if groups == 0u32 {
+        return move enc
+    }
+    let pass = graphics.gpu.Gpu.begin_compute(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "begin compute ${k.name}")
+    }
+    let outcome = try gpu_pass_do_dispatch(mut pass, k, b, dyn_offset, groups)
+    if outcome is .Err(err) {
+        gpu_pass_abort(move pass)
+        fail err
+    }
+    let back = graphics.gpu.Gpu.end_compute(move pass) catch {
+        cause => fail err_from_gpu_detail(cause, "end compute ${k.name}")
+    }
+    move back
+}
+
+pub fn gpu_pass_indirect(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    b: GpuBinds,
+    dyn_offset: Option<u32>,
+    args_buf: graphics.gpu.Buffer,
+    args_offset: u64,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pass = graphics.gpu.Gpu.begin_compute(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "begin compute ${k.name}")
+    }
+    let outcome = try gpu_pass_do_indirect(mut pass, k, b, dyn_offset, args_buf, args_offset)
+    if outcome is .Err(err) {
+        gpu_pass_abort(move pass)
+        fail err
+    }
+    let back = graphics.gpu.Gpu.end_compute(move pass) catch {
+        cause => fail err_from_gpu_detail(cause, "end compute ${k.name}")
+    }
+    move back
+}
+
+pub fn gpu_pass_indirect_pool(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    b: GpuBinds,
+    dyn_offset: Option<u32>,
+    pool: GpuBufPool,
+    args_slot: u32,
+    args_offset: u64,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pos = pool.pos(args_slot)
+    if pos == GPU_NO_SLOT {
+        graphics.gpu.Gpu.discard_encoder(move enc)
+        fail err_gpu("kernel ${k.name}: indirect args pool slot ${args_slot} is not allocated")
+    }
+    let pass = graphics.gpu.Gpu.begin_compute(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "begin compute ${k.name}")
+    }
+    let outcome = try gpu_pass_do_indirect(mut pass, k, b, dyn_offset, pool.entries.view_linear()[pos].buf, args_offset)
+    if outcome is .Err(err) {
+        gpu_pass_abort(move pass)
+        fail err
+    }
+    let back = graphics.gpu.Gpu.end_compute(move pass) catch {
+        cause => fail err_from_gpu_detail(cause, "end compute ${k.name}")
+    }
+    move back
+}
+
+// ---------------------------------------------------------------------------
+// Optional GPU timestamps (enabled by caller, e.g. BA_SNOW_TIMINGS)
+// ---------------------------------------------------------------------------
+
+priv const gpu_clock_chunk_queries: u32 = 4096u32
+priv const gpu_clock_skip: u32 = 0xffff_ffffu32
+
+priv linear struct gpu_ClockChunk {
+    priv queries: graphics.gpu.QuerySet
+    priv ticks: graphics.gpu.Buffer
+}
+
+priv fn gpu_clock_make_chunk() -> gpu_ClockChunk needs { graphics.gpu.Gpu } fails { SnowError } {
+    let qs = graphics.gpu.Gpu.create_query_set(.Timestamp, gpu_clock_chunk_queries) catch {
+        cause => fail err_from_gpu_detail(cause, "timing query set")
+    }
+    let usage = graphics.gpu.BufferUsage.empty()
+        .with(graphics.gpu.BUF_QUERY_RESOLVE)
+        .with(graphics.gpu.BUF_COPY_SRC)
+    let desc = graphics.gpu.BufferDesc {
+        size: gpu_clock_chunk_queries.to_u64() * 8u64
+        usage: usage
+        memory: .DevicePrivate
+    }
+    let buf = graphics.gpu.Gpu.create_buffer(desc) catch {
+        cause => {
+            graphics.gpu.Gpu.destroy_query_set(move qs)
+            fail err_from_gpu_detail(cause, "timing ticks")
+        }
+    }
+    let chunk = gpu_ClockChunk {
+        queries: move qs
+        ticks: move buf
+    }
+    move chunk
+}
+
+pub linear struct GpuClock {
+    priv enabled: bool
+    priv chunks: Vec<gpu_ClockChunk>
+    priv labels: Vec<str>
+    priv used: u64
+}
+
+pub fn GpuClock.new(enabled: bool) -> GpuClock needs { graphics.gpu.Gpu } fails { SnowError } {
+    let active = enabled && graphics.gpu.Gpu.capabilities().supports_timestamps
+    let clock = GpuClock {
+        enabled: active
+        chunks: Vec.new_linear<gpu_ClockChunk>()
+        labels: Vec.new<str>()
+        used: 0u64
+    }
+    move clock
+}
+
+pub fn GpuClock.destroy(move c: GpuClock) needs { graphics.gpu.Gpu } {
+    let GpuClock { enabled: _, chunks, labels: _, used: _ } = move c
+    chunks.drain_with { move ch =>
+        let gpu_ClockChunk { queries, ticks } = move ch
+        graphics.gpu.Gpu.destroy_query_set(move queries)
+        graphics.gpu.Gpu.destroy_buffer(move ticks)
+    }
+}
+
+pub fn GpuClock.is_enabled(c: GpuClock) -> bool {
+    c.enabled
+}
+
+pub fn GpuClock.begin(mut c: GpuClock) {
+    c.labels.clear()
+    c.used = 0u64
+}
+
+pub fn GpuClock.mark_begin(
+    mut c: GpuClock,
+    mut enc: graphics.gpu.Encoder,
+    label: str,
+) -> u32 needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !c.enabled { return gpu_clock_skip }
+    let per_chunk = gpu_clock_chunk_queries.to_u64() / 2u64
+    while c.used / per_chunk >= c.chunks.len_linear() {
+        let chunk = gpu_clock_make_chunk()?
+        c.chunks.push_linear(move chunk)
+    }
+    let idx = c.used * 2u64
+    let chunk_i = idx / gpu_clock_chunk_queries.to_u64()
+    let local = idx % gpu_clock_chunk_queries.to_u64()
+    graphics.gpu.Gpu.write_timestamp(mut enc, c.chunks.view_linear()[chunk_i].queries, local.to_u32()) catch {
+        cause => fail err_from_gpu_detail(cause, "timestamp begin")
+    }
+    c.labels.push(label.clone())
+    c.used += 1u64
+    idx.to_u32()
+}
+
+pub fn GpuClock.mark_end(
+    mut c: GpuClock,
+    mut enc: graphics.gpu.Encoder,
+    token: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !c.enabled || token == gpu_clock_skip { return }
+    let end_idx = token.to_u64() + 1u64
+    let chunk_i = end_idx / gpu_clock_chunk_queries.to_u64()
+    let local = end_idx % gpu_clock_chunk_queries.to_u64()
+    graphics.gpu.Gpu.write_timestamp(mut enc, c.chunks.view_linear()[chunk_i].queries, local.to_u32()) catch {
+        cause => fail err_from_gpu_detail(cause, "timestamp end")
+    }
+}
+
+pub fn GpuClock.resolve(
+    mut c: GpuClock,
+    mut enc: graphics.gpu.Encoder,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !c.enabled { return }
+    if c.used == 0u64 { return }
+    let per_chunk = gpu_clock_chunk_queries.to_u64() / 2u64
+    let ci = 0u64
+    while ci < c.chunks.len_linear() {
+        let start = ci * per_chunk
+        if c.used > start {
+            let rem = c.used - start
+            let intervals = if rem > per_chunk { per_chunk } else { rem }
+            let count = (intervals * 2u64).to_u32()
+            if count > 0u32 {
+                graphics.gpu.Gpu.resolve_query_set(
+                    mut enc,
+                    c.chunks.view_linear()[ci].queries,
+                    0u32,
+                    count,
+                    c.chunks.view_linear()[ci].ticks,
+                    0u64,
+                ) catch {
+                    cause => fail err_from_gpu_detail(cause, "timestamp resolve")
+                }
+            }
+        }
+        ci += 1u64
+    }
+}
+
+pub fn GpuClock.read(mut c: GpuClock) -> Vec<(str, f64)> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !c.enabled { return [] }
+    if c.used == 0u64 { return [] }
+    let period_ms = graphics.gpu.Gpu.capabilities().timestamp_period_ns * 0.000001f64
+    let out: Vec<(str, f64)> = []
+    let per_chunk = gpu_clock_chunk_queries.to_u64() / 2u64
+    let ci = 0u64
+    while ci < c.chunks.len_linear() {
+        let start = ci * per_chunk
+        if c.used > start {
+            let rem = c.used - start
+            let intervals = if rem > per_chunk { per_chunk } else { rem }
+            let raw = gpu_read_bytes(c.chunks.view_linear()[ci].ticks, 0u64, intervals * 16u64)?
+            for j in 0u64..intervals {
+                let at = j * 16u64
+                let t0 = std.bytes.load_u64_le(raw.view_of(), at)
+                let t1 = std.bytes.load_u64_le(raw.view_of(), at + 8u64)
+                let spent = std.u64.saturating_sub(t1, t0).to_f64() * period_ms
+                let label = c.labels[start + j].clone()
+                for k in 0u64..out.len() {
+                    if out[k].0 == label {
+                        let existing = out[k].0.clone()
+                        let prev = out[k].1
+                        out[k] = (existing, prev + spent)
+                        break
+                    }
+                } else {
+                    out.push((label, spent))
+                }
+            }
+        }
+        ci += 1u64
+    }
+    move out
+}
+
+pub fn gpu_manifest_mask_from_bindings(bindings: [u32]) -> u32 {
+    let mask = 0u32
+    for b in bindings {
+        if b < 32u32 {
+            mask = mask | (1u32 << b)
+        }
+    }
+    mask
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct gpu_BindSpec {
+    priv binding: u32
+    priv source: u8
+    priv slot: u32
+    priv offset: u64
+    priv size: u64
+    priv dynamic: bool
+}
+
+priv fn gpu_words_to_bytes(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(words.len() * 4u64)
+    for w in words {
+        out.push_u32_le(w)
+    }
+    out.into_vec()
+}
+
+priv fn gpu_pool_take(mut p: GpuBufPool, slot: u32) -> Vec<GpuBufSlot> {
+    let out = Vec.new_linear<GpuBufSlot>()
+    let s = slot.to_u64()
+    if s >= p.index.len() { return move out }
+    let pos = p.index[s]
+    if pos == GPU_NO_SLOT { return move out }
+    let entry = p.entries.swap_remove(pos) catch { std.NotFound => return move out }
+    p.index[s] = GPU_NO_SLOT
+    if pos < p.entries.len_linear() {
+        let moved_id = p.entries.view_linear()[pos].id
+        let m = moved_id.to_u64()
+        p.index.reserve(std.u64.saturating_sub(m + 1u64, p.index.len()))
+        while p.index.len() <= m {
+            p.index.push(GPU_NO_SLOT)
+        }
+        p.index[m] = pos
+    }
+    out.push_linear(move entry)
+    move out
+}
+
+priv fn gpu_pool_place(mut p: GpuBufPool, slot: u32, mut taken: Vec<GpuBufSlot>) {
+    while !taken.is_empty_linear() {
+        let item = taken.pop_linear() catch { std.NotFound => break }
+        let GpuBufSlot { id: _, buf } = move item
+        let s = slot.to_u64()
+        p.index.reserve(std.u64.saturating_sub(s + 1u64, p.index.len()))
+        while p.index.len() <= s {
+            p.index.push(GPU_NO_SLOT)
+        }
+        let pos = p.entries.len_linear()
+        p.entries.push_linear(GpuBufSlot { id: slot, buf: move buf })
+        p.index[s] = pos
+    }
+}
+
+priv fn gpu_destroy_bind_entries(move entries: Vec<GpuBindEntry>) needs { graphics.gpu.Gpu } {
+    entries.drain_with { move e =>
+        let GpuBindEntry { set_index: _, has_dynamic: _, group } = move e
+        graphics.gpu.Gpu.destroy_bind_group(move group)
+    }
+}
+
+priv fn gpu_destroy_binds(move b: GpuBinds) needs { graphics.gpu.Gpu } {
+    let GpuBinds { entries } = move b
+    gpu_destroy_bind_entries(move entries)
+}
+
+priv fn gpu_binds_check_mask(k: GpuKernel, specs: [gpu_BindSpec]) fails { SnowError } {
+    let supplied = 0u32
+    for sp in specs {
+        if sp.binding > 30u32 {
+            fail err_gpu("kernel ${k.name}: binding ${sp.binding} is outside the 0..30 contract")
+        }
+        let bit = 1u32 << sp.binding
+        if (k.active_mask & bit) != 0u32 {
+            supplied = supplied | bit
+        }
+    }
+    if supplied != k.active_mask {
+        let missing = k.active_mask & (std.u32.MAX - supplied)
+        fail err_gpu("kernel ${k.name}: missing active bindings for mask ${missing} (active ${k.active_mask}, supplied ${supplied})")
+    }
+}
+
+priv fn gpu_bind_one_pool(
+    mut bg: graphics.gpu.BindGroupBuilder,
+    kname: str,
+    sp: gpu_BindSpec,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    pool_c: GpuBufPool,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if sp.source == 0u8 {
+        gpu_bind_from_pool(mut bg, kname, sp, pool_a)?
+    } else if sp.source == 1u8 {
+        gpu_bind_from_pool(mut bg, kname, sp, pool_b)?
+    } else {
+        gpu_bind_from_pool(mut bg, kname, sp, pool_c)?
+    }
+}
+
+priv fn gpu_bind_one_ext(
+    mut bg: graphics.gpu.BindGroupBuilder,
+    kname: str,
+    sp: gpu_BindSpec,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    ext: [graphics.gpu.Buffer],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if sp.source == 0u8 {
+        gpu_bind_from_pool(mut bg, kname, sp, pool_a)?
+    } else if sp.source == 1u8 {
+        gpu_bind_from_pool(mut bg, kname, sp, pool_b)?
+    } else {
+        let idx = sp.slot.to_u64()
+        if idx >= ext.len() {
+            fail err_gpu("kernel ${kname}: binding ${sp.binding} ext slot ${sp.slot} is out of range ${ext.len()}")
+        }
+        gpu_bind_buffer(mut bg, kname, sp, ext[idx])?
+    }
+}
+
+priv fn gpu_binds_build_pools(
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    pool_c: GpuBufPool,
+    specs: [gpu_BindSpec],
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    gpu_binds_check_mask(k, specs)?
+    let is_metal = k.is_metal
+    let num_sets = if is_metal { 1u32 } else { 2u32 }
+    let entries = Vec.new_linear<GpuBindEntry>()
+    {
+        errdefer gpu_destroy_bind_entries(move entries)
+        let si = 0u32
+        while si < num_sets {
+            let set_index = if is_metal { 0u32 } else if si == 0u32 { 0u32 } else { 3u32 }
+            let lo = if is_metal { 0u32 } else if si == 0u32 { 0u32 } else { 16u32 }
+            let hi = if is_metal { 30u32 } else if si == 0u32 { 15u32 } else { 30u32 }
+            let has_any = false
+            for sp in specs {
+                if sp.binding >= lo && sp.binding <= hi && (k.active_mask & (1u32 << sp.binding)) != 0u32 {
+                    has_any = true
+                }
+            }
+            if has_any {
+                let bg = graphics.gpu.Gpu.begin_bind_group() catch {
+                    cause => fail err_from_gpu_detail(cause, "kernel ${k.name} begin bind group")
+                }
+                let has_dyn = false
+                {
+                    errdefer graphics.gpu.Gpu.discard_bind_group(move bg)
+                    for sp in specs {
+                        if sp.binding < lo || sp.binding > hi { continue }
+                        if (k.active_mask & (1u32 << sp.binding)) == 0u32 { continue }
+                        gpu_bind_one_pool(mut bg, k.name, sp, pool_a, pool_b, pool_c)?
+                        if sp.dynamic { has_dyn = true }
+                    }
+                }
+                let built = graphics.gpu.Gpu.build_bind_group(move bg) catch {
+                    cause => fail err_from_gpu_detail(cause, "kernel ${k.name} build bind group")
+                }
+                entries.push_linear(GpuBindEntry {
+                    set_index: set_index
+                    has_dynamic: has_dyn
+                    group: move built
+                })
+            }
+            si += 1u32
+        }
+    }
+    let binds = GpuBinds { entries: move entries }
+    move binds
+}
+
+priv fn gpu_binds_build_ext(
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    ext: [graphics.gpu.Buffer],
+    specs: [gpu_BindSpec],
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    gpu_binds_check_mask(k, specs)?
+    let is_metal = k.is_metal
+    let num_sets = if is_metal { 1u32 } else { 2u32 }
+    let entries = Vec.new_linear<GpuBindEntry>()
+    {
+        errdefer gpu_destroy_bind_entries(move entries)
+        let si = 0u32
+        while si < num_sets {
+            let set_index = if is_metal { 0u32 } else if si == 0u32 { 0u32 } else { 3u32 }
+            let lo = if is_metal { 0u32 } else if si == 0u32 { 0u32 } else { 16u32 }
+            let hi = if is_metal { 30u32 } else if si == 0u32 { 15u32 } else { 30u32 }
+            let has_any = false
+            for sp in specs {
+                if sp.binding >= lo && sp.binding <= hi && (k.active_mask & (1u32 << sp.binding)) != 0u32 {
+                    has_any = true
+                }
+            }
+            if has_any {
+                let bg = graphics.gpu.Gpu.begin_bind_group() catch {
+                    cause => fail err_from_gpu_detail(cause, "kernel ${k.name} begin bind group")
+                }
+                let has_dyn = false
+                {
+                    errdefer graphics.gpu.Gpu.discard_bind_group(move bg)
+                    for sp in specs {
+                        if sp.binding < lo || sp.binding > hi { continue }
+                        if (k.active_mask & (1u32 << sp.binding)) == 0u32 { continue }
+                        gpu_bind_one_ext(mut bg, k.name, sp, pool_a, pool_b, ext)?
+                        if sp.dynamic { has_dyn = true }
+                    }
+                }
+                let built = graphics.gpu.Gpu.build_bind_group(move bg) catch {
+                    cause => fail err_from_gpu_detail(cause, "kernel ${k.name} build bind group")
+                }
+                entries.push_linear(GpuBindEntry {
+                    set_index: set_index
+                    has_dynamic: has_dyn
+                    group: move built
+                })
+            }
+            si += 1u32
+        }
+    }
+    let binds = GpuBinds { entries: move entries }
+    move binds
+}
+priv fn gpu_bind_from_pool(
+    mut bg: graphics.gpu.BindGroupBuilder,
+    kname: str,
+    sp: gpu_BindSpec,
+    pool: GpuBufPool,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pos = pool.pos(sp.slot)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("kernel ${kname}: binding ${sp.binding} pool slot ${sp.slot} is not allocated")
+    }
+    gpu_bind_buffer(mut bg, kname, sp, pool.entries.view_linear()[pos].buf)?
+}
+
+priv fn gpu_bind_buffer(
+    mut bg: graphics.gpu.BindGroupBuilder,
+    kname: str,
+    sp: gpu_BindSpec,
+    buf: graphics.gpu.Buffer,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let total = buf.size()
+    if sp.offset > total {
+        fail err_gpu("kernel ${kname}: binding ${sp.binding} offset ${sp.offset} exceeds buffer size ${total}")
+    }
+    let len = if sp.size == 0u64 { total - sp.offset } else { sp.size }
+    if len == 0u64 || len > total - sp.offset {
+        fail err_gpu("kernel ${kname}: binding ${sp.binding} range offset=${sp.offset} size=${len} exceeds buffer size ${total}")
+    }
+    if sp.dynamic {
+        graphics.gpu.Gpu.bind_buffer_dynamic(mut bg, sp.binding, buf, sp.offset, len) catch {
+            cause => fail err_from_gpu_detail(cause, "kernel ${kname} bind dynamic ${sp.binding}")
+        }
+    } else {
+        graphics.gpu.Gpu.bind_buffer(mut bg, sp.binding, buf, sp.offset, len) catch {
+            cause => fail err_from_gpu_detail(cause, "kernel ${kname} bind ${sp.binding}")
+        }
+    }
+}
+
+priv fn gpu_pass_setup(
+    mut pass: graphics.gpu.ComputePass,
+    k: GpuKernel,
+    b: GpuBinds,
+    dyn_offset: Option<u32>,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    graphics.gpu.Gpu.set_compute_pipeline(mut pass, k.pipeline) catch {
+        cause => fail err_from_gpu_detail(cause, "set compute pipeline ${k.name}")
+    }
+    gpu_apply_binds(mut pass, b, dyn_offset)?
+}
+
+priv fn gpu_pass_abort(move pass: graphics.gpu.ComputePass) needs { graphics.gpu.Gpu } {
+    match try graphics.gpu.Gpu.end_compute(move pass) {
+        .Ok(back) => graphics.gpu.Gpu.discard_encoder(move back)
+        .Err(_) => {}
+    }
+}
+
+priv fn gpu_pass_do_dispatch(
+    mut pass: graphics.gpu.ComputePass,
+    k: GpuKernel,
+    b: GpuBinds,
+    dyn_offset: Option<u32>,
+    groups: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    gpu_pass_setup(mut pass, k, b, dyn_offset)?
+    gpu_dispatch_rows(mut pass, groups)?
+}
+
+priv fn gpu_pass_do_indirect(
+    mut pass: graphics.gpu.ComputePass,
+    k: GpuKernel,
+    b: GpuBinds,
+    dyn_offset: Option<u32>,
+    args_buf: graphics.gpu.Buffer,
+    args_offset: u64,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    gpu_pass_setup(mut pass, k, b, dyn_offset)?
+    graphics.gpu.Gpu.dispatch_indirect(mut pass, args_buf, args_offset) catch {
+        cause => fail err_from_gpu_detail(cause, "dispatch indirect ${k.name}")
+    }
+}

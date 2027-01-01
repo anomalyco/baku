@@ -1,0 +1,182 @@
+//! Project renderable data into the existing per-frame mesh bindings. Work
+//! on the sampled object list only: the file still contains the original
+//! data pointers and editable polygon cages.
+namespace ba_core.blend_bridge.nonmesh
+
+priv fn nm_bind_key(file: ba_blend.Blend, o: ba_blend.Object) -> Option<u64> {
+    let data_opt = file.get(o.data)
+    if data_opt is .None {
+        return .None
+    }
+    let .Some(data) = data_opt else {
+        return .None
+    }
+    let corners_raw = data.int("corners_num")
+    let totloop = data.int("totloop")
+    let corners_max = if corners_raw > totloop { corners_raw } else { totloop }
+    if corners_max < 0i64 {
+        return .None
+    }
+    let verts_raw = data.int("verts_num")
+    let totvert = data.int("totvert")
+    let verts_max = if verts_raw > totvert { verts_raw } else { totvert }
+    if verts_max < 0i64 {
+        return .None
+    }
+    let corners = corners_max.to_u64()
+    let verts = verts_max.to_u64()
+    if corners == 0u64 || verts == 0u64 || !ba_core.blend_bridge.polygon_caps.has_ngons(data) {
+        return .None
+    }
+    .Some(o.old)
+}
+
+/// Reserve one evaluated data key per shared cage. Object and mesh ID
+/// blocks have distinct global addresses. Use the first user's OB address
+/// so the ME entry is still available to users with modifiers.
+pub fn prepare(file: ba_blend.Blend, mut objects: [ba_blend.Object]) {
+    let render = file.evaluation == ba_blend.InstanceMode.Render
+    if render {
+        ba_core.blend_bridge.collection_geometry.bind(file, mut objects)
+        ba_core.blend_bridge.particle_geometry.bind(file, mut objects)
+    }
+    ba_core.blend_bridge.nodes_geometry.bind(file, mut objects)
+    let bindings = Map.new<u64, Option<u64>>()
+    // Shared data with a stack may fall back to the original ME binding.
+    // Keep that same cage for every unmodified user in this case.
+    let stacked = Set.new<u64>()
+    for o in objects {
+        let any_shown = false
+        let mi: u64 = 0u64
+        while mi < o.modifiers.len() {
+            if o.modifiers[mi].show_render {
+                any_shown = true
+                break
+            }
+            mi += 1u64
+        }
+        if any_shown {
+            stacked.insert(o.data)
+        }
+    }
+    let nodes_budget: u64 = std.u64.MAX
+    for o in mut objects {
+        if !render && o.ty != ba_blend.ObjectType.Mesh {
+            continue
+        }
+        // Resolve material bindings only for a supported complete generator.
+        let show_count: u64 = 0u64
+        let first_old: u64 = 0u64
+        let first_kind: str = ""
+        let mi: u64 = 0u64
+        while mi < o.modifiers.len() {
+            if o.modifiers[mi].show_render {
+                if show_count == 0u64 {
+                    first_old = o.modifiers[mi].old
+                    first_kind = o.modifiers[mi].kind.clone()
+                }
+                show_count += 1u64
+            }
+            mi += 1u64
+        }
+        if show_count == 1u64 && first_kind == "NODES" {
+            let eval_opt = ba_core.blend_bridge.node_curve.evaluate(file, first_old, mut nodes_budget)
+            if eval_opt is .Some(pair) {
+                let old = pair.1
+                let has_slot = false
+                let si: u64 = 0u64
+                while si < o.material_slots.len() {
+                    if o.material_slots[si].material == old {
+                        has_slot = true
+                        break
+                    }
+                    si += 1u64
+                }
+                if !has_slot {
+                    o.material_slots.push(ba_blend.MaterialSlot {
+                        index: o.material_slots.len(),
+                        material: old,
+                        name: "",
+                        linked_to_object: true,
+                    })
+                }
+            }
+        }
+        if o.ty == ba_blend.ObjectType.Mesh {
+            if !stacked.contains(o.data) {
+                let cached = bindings.lookup(o.data)
+                let key: Option<u64> = match move cached {
+                    .Some(v) => v,
+                    .None => {
+                        let computed = nm_bind_key(file, o)
+                        let stored = computed
+                        bindings.insert(o.data, computed)
+                        stored
+                    }
+                }
+                if key is .Some(address) {
+                    o.data = address
+                }
+            }
+        } else if o.ty == ba_blend.ObjectType.Font
+            || o.ty == ba_blend.ObjectType.Curve
+            || o.ty == ba_blend.ObjectType.Curves
+            || o.ty == ba_blend.ObjectType.Metaball
+        {
+            o.ty = ba_blend.ObjectType.Mesh
+        }
+    }
+}
+
+pub fn collect(
+    file: ba_blend.Blend,
+    objects: [ba_blend.Object],
+    mut out: std.BTreeMap<u64, ba_blend.Mesh>,
+) {
+    if file.evaluation == ba_blend.InstanceMode.Render {
+        ba_core.blend_bridge.collection_geometry.collect(file, objects, mut out)
+    }
+    let visited = Set.new<u64>()
+    for o in objects {
+        if o.ty != ba_blend.ObjectType.Mesh || !visited.insert(o.data) {
+            continue
+        }
+        let data_opt = file.get(o.data)
+        if data_opt is .None {
+            continue
+        }
+        let .Some(data) = data_opt else {
+            continue
+        }
+        if data.ty == "Object" && data.int("type") == 1i64 {
+            let mesh_res = ba_blend.Blend.mesh(file, data.ptr("data"))
+            let .Ok(mesh) = mesh_res else {
+                continue
+            }
+            ba_core.blend_bridge.polygon_caps.split(mut mesh)
+            mesh.old = o.data
+            out.insert(o.data, move mesh)
+            continue
+        }
+        let mesh_opt: Option<ba_blend.Mesh> = if data.ty == "Curve" && o.object_type == 4i32 {
+            ba_blend.font_tessellate(file, o.data)
+        } else if data.ty == "Curve" {
+            ba_blend.curves_tessellate(file, o.data)
+        } else if data.ty == "Curves" {
+            ba_blend.strands_render_proxy(file, o.data)
+        } else if data.ty == "MetaBall" {
+            ba_blend.metaballs_tessellate(file, o.data)
+        } else {
+            continue
+        }
+        let .Some(mesh) = mesh_opt else {
+            continue
+        }
+        if mesh.corner_verts.is_empty() {
+            continue
+        }
+        mesh.old = o.data
+        mesh.name = data.id_name()
+        out.insert(o.data, move mesh)
+    }
+}

@@ -1,0 +1,1481 @@
+namespace ba_snow_gpu
+
+// Solver-side constants, buffer slot IDs, host/GPU record types, packing
+// helpers, noise functions, and the 53 named solver compute passes.
+// Pure-Blood port of crates/ba-snow-gpu/src/solver.rs (constants, Slot,
+// ParkedTile, PackedParticle, FrameUniform, Shape, Pose, hash/noise and
+// passes()) plus MeshCapacity from mesher.rs.
+
+// ---------------------------------------------------------------------------
+// Solver constants
+// ---------------------------------------------------------------------------
+
+pub const SOLVER_FIXED: f32 = 262144.0f32
+pub const SOLVER_PAD: u32 = 16u32
+pub const SOLVER_COUNTERS: u64 = 16u64
+pub const TILE_SHIFT: u32 = 2u32
+pub const TILE_BLOCKS: u32 = 4u32
+pub const PARTICLE_GPU_BYTES: u64 = 136u64
+pub const FROZEN_BIT: u32 = 1u32 << 27u32
+pub const SYNC_FREE_BYTES: u64 = 67108864u64
+
+// ---------------------------------------------------------------------------
+// GpuBufPool slot IDs (all 54 solver slots)
+// ---------------------------------------------------------------------------
+
+pub const SLOT_NOW: u32 = 0u32
+pub const SLOT_SORT: u32 = 1u32
+pub const SLOT_MATERIALS: u32 = 2u32
+pub const SLOT_PLACE_0: u32 = 3u32
+pub const SLOT_PLACE_1: u32 = 4u32
+pub const SLOT_STRAIN_A_0: u32 = 5u32
+pub const SLOT_STRAIN_A_1: u32 = 6u32
+pub const SLOT_STRAIN_B_0: u32 = 7u32
+pub const SLOT_STRAIN_B_1: u32 = 8u32
+pub const SLOT_MOTION_0: u32 = 9u32
+pub const SLOT_MOTION_1: u32 = 10u32
+pub const SLOT_WET_0: u32 = 11u32
+pub const SLOT_WET_1: u32 = 12u32
+pub const SLOT_PAGES_0: u32 = 13u32
+pub const SLOT_PAGES_1: u32 = 14u32
+pub const SLOT_KEYS_0: u32 = 15u32
+pub const SLOT_KEYS_1: u32 = 16u32
+pub const SLOT_GRID_0: u32 = 17u32
+pub const SLOT_GRID_1: u32 = 18u32
+pub const SLOT_NEAR_IN: u32 = 19u32
+pub const SLOT_NEAR_OUT: u32 = 20u32
+pub const SLOT_BLOCKS: u32 = 21u32
+pub const SLOT_SUMS: u32 = 22u32
+pub const SLOT_TOUCH: u32 = 23u32
+pub const SLOT_TALLY: u32 = 24u32
+pub const SLOT_BINS: u32 = 25u32
+pub const SLOT_SPOT: u32 = 26u32
+pub const SLOT_COUNTERS: u32 = 27u32
+pub const SLOT_CHUNKS: u32 = 28u32
+pub const SLOT_ARGS: u32 = 29u32
+pub const SLOT_SHAPES: u32 = 30u32
+pub const SLOT_POSES: u32 = 31u32
+pub const SLOT_POSES_NEXT: u32 = 32u32
+pub const SLOT_LATTICE: u32 = 33u32
+pub const SLOT_LOAD: u32 = 34u32
+pub const SLOT_FULL_PAGES: u32 = 35u32
+pub const SLOT_FULL_KEYS: u32 = 36u32
+pub const SLOT_FOUND: u32 = 37u32
+pub const SLOT_CELLS: u32 = 38u32
+pub const SLOT_CELL_CHUNKS: u32 = 39u32
+pub const SLOT_STIR: u32 = 40u32
+pub const SLOT_BUSY: u32 = 41u32
+pub const SLOT_TILE_WAKE: u32 = 42u32
+pub const SLOT_BRICKS: u32 = 43u32
+pub const SLOT_BRICK_KEYS: u32 = 44u32
+pub const SLOT_BRICK_INFO: u32 = 45u32
+pub const SLOT_BRICK_CHUNKS: u32 = 46u32
+pub const SLOT_FIELD: u32 = 47u32
+pub const SLOT_ROUGH_FIELD: u32 = 48u32
+pub const SLOT_TOTALS: u32 = 49u32
+pub const SLOT_MESH_ARGS: u32 = 50u32
+pub const SLOT_VERTICES: u32 = 51u32
+pub const SLOT_TRIANGLES: u32 = 52u32
+pub const SLOT_SUBSTEPS_UBO: u32 = 53u32
+pub const SLOT_COUNT: u64 = 54u64
+
+priv fn ss_parity_slot(base: u32, s: u8) -> u32 {
+    if s == 0u8 { base } else { base + 1u32 }
+}
+
+pub fn slot_place(s: u8) -> u32 { ss_parity_slot(SLOT_PLACE_0, s) }
+pub fn slot_strain_a(s: u8) -> u32 { ss_parity_slot(SLOT_STRAIN_A_0, s) }
+pub fn slot_strain_b(s: u8) -> u32 { ss_parity_slot(SLOT_STRAIN_B_0, s) }
+pub fn slot_motion(s: u8) -> u32 { ss_parity_slot(SLOT_MOTION_0, s) }
+pub fn slot_wet_stain(s: u8) -> u32 { ss_parity_slot(SLOT_WET_0, s) }
+pub fn slot_pages(s: u8) -> u32 { ss_parity_slot(SLOT_PAGES_0, s) }
+pub fn slot_keys(s: u8) -> u32 { ss_parity_slot(SLOT_KEYS_0, s) }
+pub fn slot_grid(s: u8) -> u32 { ss_parity_slot(SLOT_GRID_0, s) }
+
+pub fn slot_other(slot: u32, p: u8, l: u8) -> u32 {
+    if slot >= SLOT_PLACE_0 && slot <= SLOT_WET_1 {
+        let base = SLOT_PLACE_0 + (((slot - SLOT_PLACE_0) / 2u32) * 2u32)
+        let cur = (slot - base) & 1u32
+        let want = cur ^ (p.to_u32() & 1u32)
+        return base + want
+    }
+    if slot >= SLOT_PAGES_0 && slot <= SLOT_GRID_1 {
+        let base = SLOT_PAGES_0 + (((slot - SLOT_PAGES_0) / 2u32) * 2u32)
+        let cur = (slot - base) & 1u32
+        let want = cur ^ (l.to_u32() & 1u32)
+        return base + want
+    }
+    slot
+}
+
+// ---------------------------------------------------------------------------
+// PackedParticle: lossless 48-byte sleeping particle record
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct PackedParticle {
+    pub place: [u32; 4] = [0u32; 4]
+    pub strain_a: [u32; 4] = [0u32; 4]
+    pub strain_b: [u32; 4] = [0u32; 4]
+}
+
+pub fn PackedParticle.default() -> PackedParticle {
+    PackedParticle {}
+}
+
+/// Writes the 48-byte little-endian packed particle ABI into b.
+pub fn PackedParticle.pack_into(p: PackedParticle, mut b: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b.push_u32_le(p.place[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(p.strain_a[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(p.strain_b[i])
+        i += 1u64
+    }
+}
+
+/// Reads one 48-byte little-endian packed particle at byte offset at.
+pub fn PackedParticle.unpack_at(bs: [u8], at: u64) -> PackedParticle {
+    PackedParticle {
+        place: [
+            std.bytes.load_u32_le(bs, at),
+            std.bytes.load_u32_le(bs, at + 4u64),
+            std.bytes.load_u32_le(bs, at + 8u64),
+            std.bytes.load_u32_le(bs, at + 12u64),
+        ]
+        strain_a: [
+            std.bytes.load_u32_le(bs, at + 16u64),
+            std.bytes.load_u32_le(bs, at + 20u64),
+            std.bytes.load_u32_le(bs, at + 24u64),
+            std.bytes.load_u32_le(bs, at + 28u64),
+        ]
+        strain_b: [
+            std.bytes.load_u32_le(bs, at + 32u64),
+            std.bytes.load_u32_le(bs, at + 36u64),
+            std.bytes.load_u32_le(bs, at + 40u64),
+            std.bytes.load_u32_le(bs, at + 44u64),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ParkedTile: sleeping 16^3-cell macro-tile stored in host RAM
+// ---------------------------------------------------------------------------
+
+pub struct ParkedTile {
+    pub particles: Vec<PackedParticle> = Vec.new<PackedParticle>()
+    pub block_min: [u32; 3] = [4294967295u32, 4294967295u32, 4294967295u32]
+    pub block_max: [u32; 3] = [0u32, 0u32, 0u32]
+    priv block_mask: u64 = 0u64
+    pub blocks: u32 = 0u32
+    pub max_compaction: f32 = 0.0f32
+}
+
+pub fn ParkedTile.default() -> ParkedTile {
+    ParkedTile {}
+}
+
+/// Appends a particle belonging to block b inside this tile.
+/// Returns true if b was newly occupied in this tile.
+pub fn ParkedTile.push(mut t: ParkedTile, p: PackedParticle, b: [u32; 3]) -> bool {
+    let comp = std.f32.from_bits(p.place[3])
+    if comp > t.max_compaction {
+        t.max_compaction = comp
+    }
+    let k: u64 = 0u64
+    while k < 3u64 {
+        t.block_min[k] = std.num.min(t.block_min[k], b[k])
+        t.block_max[k] = std.num.max(t.block_max[k], b[k])
+        k += 1u64
+    }
+    let local = (b[0] & 3u32) + 4u32 * ((b[1] & 3u32) + 4u32 * (b[2] & 3u32))
+    let bit = 1u64 << local.to_u64()
+    let is_new = (t.block_mask & bit) == 0u64
+    if is_new {
+        t.block_mask = t.block_mask | bit
+        t.blocks += 1u32
+    }
+    t.particles.push(p)
+    is_new
+}
+
+// ---------------------------------------------------------------------------
+// Block / tile coordinate conversion
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn block_of_fixed(place: [u32; 4]) -> [u32; 3] {
+    [
+        (place[0] - 131072u32) >> 20u32,
+        (place[1] - 131072u32) >> 20u32,
+        (place[2] - 131072u32) >> 20u32,
+    ]
+}
+
+pub fn tile_of_block(b: [u32; 3]) -> [u32; 3] {
+    [b[0] >> TILE_SHIFT, b[1] >> TILE_SHIFT, b[2] >> TILE_SHIFT]
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic hash and lattice noise (exact solver.rs port)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn ss_hash(x: u32) -> u32 {
+    let h1 = x ^ (x >> 16u32)
+    let h2 = h1 * 0x7feb352du32
+    let h3 = h2 ^ (h2 >> 15u32)
+    let h4 = h3 * 0x846ca68bu32
+    h4 ^ (h4 >> 16u32)
+}
+
+priv fn ss_lattice_at(ix: i32, iy: i32, iz: i32, x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let cx = ix.wrapping_add(x).to_u32()
+    let cy = iy.wrapping_add(y).to_u32()
+    let cz = iz.wrapping_add(z).to_u32()
+    let h = ss_hash(cx ^ ss_hash(cy ^ ss_hash(cz ^ seed)))
+    h.to_f32() / std.u32.MAX.to_f32()
+}
+
+pub fn ss_lattice_noise(p: [f32; 3], seed: u32) -> f32 {
+    let ix_f = std.f32.floor(p[0])
+    let iy_f = std.f32.floor(p[1])
+    let iz_f = std.f32.floor(p[2])
+    let fx0 = p[0] - ix_f
+    let fy0 = p[1] - iy_f
+    let fz0 = p[2] - iz_f
+    let fx = fx0 * fx0 * (3.0f32 - 2.0f32 * fx0)
+    let fy = fy0 * fy0 * (3.0f32 - 2.0f32 * fy0)
+    let fz = fz0 * fz0 * (3.0f32 - 2.0f32 * fz0)
+    let ix = ix_f.to_i32()
+    let iy = iy_f.to_i32()
+    let iz = iz_f.to_i32()
+    let a000 = ss_lattice_at(ix, iy, iz, 0i32, 0i32, 0i32, seed)
+    let a100 = ss_lattice_at(ix, iy, iz, 1i32, 0i32, 0i32, seed)
+    let row00 = a000 + (a100 - a000) * fx
+    let a010 = ss_lattice_at(ix, iy, iz, 0i32, 1i32, 0i32, seed)
+    let a110 = ss_lattice_at(ix, iy, iz, 1i32, 1i32, 0i32, seed)
+    let row10 = a010 + (a110 - a010) * fx
+    let sheet0 = row00 + (row10 - row00) * fy
+    let a001 = ss_lattice_at(ix, iy, iz, 0i32, 0i32, 1i32, seed)
+    let a101 = ss_lattice_at(ix, iy, iz, 1i32, 0i32, 1i32, seed)
+    let row01 = a001 + (a101 - a001) * fx
+    let a011 = ss_lattice_at(ix, iy, iz, 0i32, 1i32, 1i32, seed)
+    let a111 = ss_lattice_at(ix, iy, iz, 1i32, 1i32, 1i32, seed)
+    let row11 = a011 + (a111 - a011) * fx
+    let sheet1 = row01 + (row11 - row01) * fy
+    sheet0 + (sheet1 - sheet0) * fz
+}
+
+pub fn ss_strength_noise(cells: [f32; 3]) -> f32 {
+    let p0 = [
+        cells[0] / 6.0f32,
+        cells[1] / 6.0f32,
+        cells[2] / 6.0f32,
+    ]
+    let p1 = [
+        cells[0] / 2.1f32,
+        cells[1] / 2.1f32,
+        cells[2] / 2.1f32,
+    ]
+    let n = 0.66f32 * ss_lattice_noise(p0, 11u32) + 0.34f32 * ss_lattice_noise(p1, 23u32)
+    std.f32.clamp((n - 0.5f32) * 2.6f32 + 0.5f32, 0.0f32, 1.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// MeshCapacity (mesher.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct MeshCapacity {
+    pub brick_keys: u32 = 0u32
+    pub bricks: u32 = 0u32
+    pub vertices: u32 = 0u32
+    pub quads: u32 = 0u32
+}
+
+pub fn MeshCapacity.default() -> MeshCapacity {
+    MeshCapacity {}
+}
+
+// ---------------------------------------------------------------------------
+// FrameUniform: 28 words = 112 bytes (must NOT be Copy)
+// ---------------------------------------------------------------------------
+
+pub struct FrameUniform {
+    pub pages: [u32; 4] = [0u32; 4]
+    pub origin_dx: [f32; 4] = [0.0f32; 4]
+    pub gravity: [f32; 4] = [0.0f32; 4]
+    pub unit: [f32; 4] = [0.0f32; 4]
+    pub control: [u32; 4] = [0u32; 4]
+    pub wake: [f32; 4] = [0.0f32; 4]
+    pub carry: [f32; 4] = [0.0f32; 4]
+}
+
+pub fn FrameUniform.default() -> FrameUniform {
+    FrameUniform {}
+}
+
+pub fn FrameUniform.to_words(f: FrameUniform) -> [u32; 28] {
+    let w = [0u32; 28]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        w[i] = f.pages[i]
+        w[4u64 + i] = std.f32.to_bits(f.origin_dx[i])
+        w[8u64 + i] = std.f32.to_bits(f.gravity[i])
+        w[12u64 + i] = std.f32.to_bits(f.unit[i])
+        w[16u64 + i] = f.control[i]
+        w[20u64 + i] = std.f32.to_bits(f.wake[i])
+        w[24u64 + i] = std.f32.to_bits(f.carry[i])
+        i += 1u64
+    }
+    w
+}
+
+pub fn FrameUniform.pack_solver_ubo(
+    f: FrameUniform,
+    now: [u32; 4],
+    caps: [u32; 8],
+) -> Vec<u32> {
+    let words = FrameUniform.to_words(f)
+    let out = Vec.with_capacity<u32>(40u64)
+    let i: u64 = 0u64
+    while i < 28u64 {
+        out.push(words[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        out.push(now[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 8u64 {
+        out.push(caps[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn FrameUniform.pack_solver_ubo_into(
+    f: FrameUniform,
+    now: [u32; 4],
+    caps: [u32; 8],
+    mut out: std.bytes.Bytes,
+) {
+    let words = FrameUniform.to_words(f)
+    let i: u64 = 0u64
+    while i < 28u64 {
+        out.push_u32_le(words[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        out.push_u32_le(now[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 8u64 {
+        out.push_u32_le(caps[i])
+        i += 1u64
+    }
+}
+
+priv fn ss_u64_to_u32_sat(v: u64) -> u32 {
+    if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+}
+
+pub fn solver_caps_from_pool(pool: GpuBufPool) -> [u32; 8] {
+    let full_keys = ss_u64_to_u32_sat(pool.size(SLOT_FULL_KEYS) / 4u64)
+    if pool.has(SLOT_FOUND) {
+        let found_words = ss_u64_to_u32_sat(pool.size(SLOT_FOUND) / 4u64)
+        full_keys = std.num.min(full_keys, found_words.saturating_add(1u32))
+    }
+    let cells = ss_u64_to_u32_sat(pool.size(SLOT_CELLS) / 4u64)
+    let cell_chunks = ss_u64_to_u32_sat(pool.size(SLOT_CELL_CHUNKS) / 4u64)
+    let brick_keys = ss_u64_to_u32_sat(pool.size(SLOT_BRICK_KEYS) / 4u64)
+    let vertices = ss_u64_to_u32_sat(pool.size(SLOT_VERTICES) / 32u64)
+    let triangles = ss_u64_to_u32_sat(pool.size(SLOT_TRIANGLES) / 4u64)
+    let place_0 = ss_u64_to_u32_sat(pool.size(SLOT_PLACE_0) / 16u64)
+    [
+        full_keys,
+        cells,
+        cell_chunks,
+        brick_keys,
+        vertices,
+        triangles,
+        place_0,
+        0u32,
+    ]
+}
+
+pub fn solver_caps_logical(
+    pool: GpuBufPool,
+    full_capacity: u32,
+    brick_keys_cap: u32,
+    vertex_cap: u32,
+    quad_cap: u32,
+    particle_cap: u32,
+) -> [u32; 8] {
+    let full_keys = 0u32
+    if pool.has(SLOT_FULL_KEYS) {
+        full_keys = std.num.min(
+            full_capacity.saturating_add(1u32),
+            ss_u64_to_u32_sat(pool.size(SLOT_FULL_KEYS) / 4u64),
+        )
+    }
+    if pool.has(SLOT_FOUND) {
+        let found_words = ss_u64_to_u32_sat(pool.size(SLOT_FOUND) / 4u64)
+        full_keys = std.num.min(full_keys, found_words.saturating_add(1u32))
+    }
+    let cells = if pool.has(SLOT_CELLS) {
+        std.num.min(
+            ss_u64_to_u32_sat((full_capacity.to_u64() + 5u64) * 64u64),
+            ss_u64_to_u32_sat(pool.size(SLOT_CELLS) / 4u64),
+        )
+    } else {
+        0u32
+    }
+    let cell_chunks = ss_u64_to_u32_sat(pool.size(SLOT_CELL_CHUNKS) / 4u64)
+    let brick_keys = if pool.has(SLOT_BRICK_KEYS) {
+        std.num.min(
+            brick_keys_cap.saturating_add(1u32),
+            ss_u64_to_u32_sat(pool.size(SLOT_BRICK_KEYS) / 4u64),
+        )
+    } else {
+        0u32
+    }
+    let vertices = if pool.has(SLOT_VERTICES) {
+        std.num.min(
+            vertex_cap,
+            ss_u64_to_u32_sat(pool.size(SLOT_VERTICES) / 32u64),
+        )
+    } else {
+        0u32
+    }
+    let triangles = if pool.has(SLOT_TRIANGLES) {
+        std.num.min(
+            quad_cap.saturating_mul(6u32),
+            ss_u64_to_u32_sat(pool.size(SLOT_TRIANGLES) / 4u64),
+        )
+    } else {
+        0u32
+    }
+    let place_0 = if pool.has(SLOT_PLACE_0) {
+        std.num.min(
+            particle_cap,
+            ss_u64_to_u32_sat(pool.size(SLOT_PLACE_0) / 16u64),
+        )
+    } else {
+        0u32
+    }
+    [
+        full_keys,
+        cells,
+        cell_chunks,
+        brick_keys,
+        vertices,
+        triangles,
+        place_0,
+        0u32,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// GpuShape (80 B) and GpuPose (64 B)
+// ---------------------------------------------------------------------------
+
+pub struct GpuShape {
+    pub kind: [u32; 4] = [0u32; 4]
+    pub dims: [u32; 4] = [0u32; 4]
+    pub origin: [f32; 4] = [0.0f32; 4]
+    pub p0: [f32; 4] = [0.0f32; 4]
+    pub p1: [f32; 4] = [0.0f32; 4]
+}
+
+pub fn GpuShape.default() -> GpuShape {
+    GpuShape {}
+}
+
+pub fn GpuShape.pack_into(s: GpuShape, mut b: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b.push_u32_le(s.kind[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(s.dims[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(s.origin[i]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(s.p0[i]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(s.p1[i]))
+        i += 1u64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct GpuPose {
+    pub rotation: [f32; 4] = [0.0f32; 4]
+    pub origin: [f32; 4] = [0.0f32; 4]
+    pub linear: [f32; 4] = [0.0f32; 4]
+    pub angular: [f32; 4] = [0.0f32; 4]
+}
+
+pub fn GpuPose.default() -> GpuPose {
+    GpuPose {}
+}
+
+pub fn GpuPose.pack_into(p: GpuPose, mut b: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(p.rotation[i]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(p.origin[i]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(p.linear[i]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(p.angular[i]))
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch and SolverPass
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum DispatchAt {
+    Args { row: u32 }
+    MeshArgs { row: u32 }
+    Groups { count: u32 }
+    Once
+}
+
+pub struct SolverPassSpec {
+    pub name: str
+    pub kernel_name: str
+    pub binds: Vec<SlotBind>
+    pub substep: bool
+}
+
+pub linear struct SolverPass {
+    pub name: str
+    pub kernel: GpuKernel
+    pub binds: Vec<SlotBind>
+    pub substep: bool
+}
+
+pub fn SolverPass.destroy(move p: SolverPass) needs { graphics.gpu.Gpu } {
+    let SolverPass { name: _, kernel, binds: _, substep: _ } = move p
+    kernel.destroy()
+}
+
+priv fn ss_destroy_passes(move ps: Vec<SolverPass>) needs { graphics.gpu.Gpu } {
+    ps.drain_with { move p => p.destroy() }
+}
+
+pub fn ss_resolve_binds(binds: [SlotBind], p: u8, l: u8) -> Vec<SlotBind> {
+    let out = Vec.with_capacity<SlotBind>(binds.len())
+    for b in binds {
+        out.push(SlotBind {
+            binding: b.binding
+            slot: slot_other(b.slot, p, l)
+            offset: b.offset
+            size: b.size
+            dynamic: b.dynamic
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Solver pass builder (53 named passes)
+// ---------------------------------------------------------------------------
+
+priv fn ss_bind(binding: u32, slot: u32) -> SlotBind {
+    SlotBind {
+        binding: binding
+        slot: slot
+        offset: 0u64
+        size: 0u64
+        dynamic: false
+    }
+}
+
+priv fn ss_ub_now() -> SlotBind {
+    SlotBind {
+        binding: 0u32
+        slot: SLOT_NOW
+        offset: 0u64
+        size: 160u64
+        dynamic: false
+    }
+}
+
+priv fn ss_ub_sort() -> SlotBind {
+    SlotBind {
+        binding: 0u32
+        slot: SLOT_SORT
+        offset: 0u64
+        size: 160u64
+        dynamic: false
+    }
+}
+
+priv fn ss_ub_substep() -> SlotBind {
+    SlotBind {
+        binding: 0u32
+        slot: SLOT_SUBSTEPS_UBO
+        offset: 0u64
+        size: 160u64
+        dynamic: true
+    }
+}
+
+priv fn ss_bind_set(ubo: SlotBind, pairs: [u32]) -> Vec<SlotBind> {
+    let n = pairs.len() / 2u64
+    let out = Vec.with_capacity<SlotBind>(n + 1u64)
+    out.push(ubo)
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        out.push(ss_bind(pairs[i], pairs[i + 1u64]))
+        i += 2u64
+    }
+    out
+}
+
+priv fn ss_make_pass(
+    name: str,
+    kernel_name: str,
+    move binds: Vec<SlotBind>,
+    substep: bool,
+) -> SolverPass needs { graphics.gpu.Gpu } fails { SnowError } {
+    let kernel = compile_named_kernel(kernel_name)?
+    let p = SolverPass {
+        name: name.clone()
+        kernel: move kernel
+        binds: move binds
+        substep: substep
+    }
+    move p
+}
+
+pub fn build_solver_passes() -> (Vec<SolverPass>, Map<str, u64>) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let passes = Vec.new_linear<SolverPass>()
+    let index: Map<str, u64> = Map.with_capacity<str, u64>(53u64)
+    {
+        errdefer ss_destroy_passes(move passes)
+
+        // layout.* (15)
+        let p = ss_make_pass(
+            "layout.begin",
+            "layout_begin",
+            move ss_bind_set(ss_ub_now(), [24u32, SLOT_COUNTERS]),
+            false,
+        )?
+        index.insert("layout.begin", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.forget",
+            "layout_forget",
+            move ss_bind_set(ss_ub_now(), [
+                19u32, slot_keys(1u8),
+                25u32, slot_pages(1u8),
+            ]),
+            false,
+        )?
+        index.insert("layout.forget", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.claim",
+            "layout_claim",
+            move ss_bind_set(ss_ub_now(), [
+                8u32, slot_place(0u8),
+                19u32, slot_keys(1u8),
+                20u32, SLOT_SPOT,
+                24u32, SLOT_COUNTERS,
+                25u32, slot_pages(1u8),
+            ]),
+            false,
+        )?
+        index.insert("layout.claim", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.plan",
+            "layout_plan",
+            move ss_bind_set(ss_ub_now(), [
+                23u32, SLOT_ARGS,
+                24u32, SLOT_COUNTERS,
+            ]),
+            false,
+        )?
+        index.insert("layout.plan", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.number",
+            "layout_number",
+            move ss_bind_set(ss_ub_now(), [
+                19u32, slot_keys(1u8),
+                24u32, SLOT_COUNTERS,
+                25u32, slot_pages(1u8),
+                26u32, SLOT_TALLY,
+                27u32, SLOT_BINS,
+            ]),
+            false,
+        )?
+        index.insert("layout.number", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.count",
+            "layout_count",
+            move ss_bind_set(ss_ub_now(), [
+                8u32, slot_place(0u8),
+                10u32, slot_strain_b(0u8),
+                20u32, SLOT_SPOT,
+                24u32, SLOT_COUNTERS,
+                25u32, slot_pages(1u8),
+                26u32, SLOT_TALLY,
+                27u32, SLOT_BINS,
+            ]),
+            false,
+        )?
+        index.insert("layout.count", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.scan_bins",
+            "layout_scan_bins",
+            move ss_bind_set(ss_ub_now(), [
+                24u32, SLOT_COUNTERS,
+                26u32, SLOT_TALLY,
+                27u32, SLOT_BINS,
+            ]),
+            false,
+        )?
+        index.insert("layout.scan_bins", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.scan_chunk",
+            "layout_scan_chunk",
+            move ss_bind_set(ss_ub_now(), [
+                21u32, SLOT_BLOCKS,
+                22u32, SLOT_CHUNKS,
+                24u32, SLOT_COUNTERS,
+                26u32, SLOT_TALLY,
+            ]),
+            false,
+        )?
+        index.insert("layout.scan_chunk", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.scan_top",
+            "layout_scan_top",
+            move ss_bind_set(ss_ub_now(), [
+                22u32, SLOT_CHUNKS,
+                24u32, SLOT_COUNTERS,
+            ]),
+            false,
+        )?
+        index.insert("layout.scan_top", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.scan_block",
+            "layout_scan_block",
+            move ss_bind_set(ss_ub_now(), [
+                19u32, slot_keys(1u8),
+                21u32, SLOT_BLOCKS,
+                22u32, SLOT_CHUNKS,
+                24u32, SLOT_COUNTERS,
+                26u32, SLOT_TALLY,
+            ]),
+            false,
+        )?
+        index.insert("layout.scan_block", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.move_particles",
+            "layout_move_particles",
+            move ss_bind_set(ss_ub_now(), [
+                8u32, slot_place(0u8),
+                9u32, slot_strain_a(0u8),
+                10u32, slot_strain_b(0u8),
+                16u32, slot_place(1u8),
+                17u32, slot_strain_a(1u8),
+                18u32, slot_strain_b(1u8),
+                20u32, SLOT_SPOT,
+                21u32, SLOT_BLOCKS,
+                24u32, SLOT_COUNTERS,
+                27u32, SLOT_BINS,
+            ]),
+            false,
+        )?
+        index.insert("layout.move_particles", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.halo",
+            "layout_halo",
+            move ss_bind_set(ss_ub_now(), [
+                19u32, slot_keys(1u8),
+                24u32, SLOT_COUNTERS,
+                25u32, slot_pages(1u8),
+                26u32, SLOT_TALLY,
+            ]),
+            false,
+        )?
+        index.insert("layout.halo", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.number_halo",
+            "layout_number_halo",
+            move ss_bind_set(ss_ub_now(), [
+                19u32, slot_keys(1u8),
+                24u32, SLOT_COUNTERS,
+                25u32, slot_pages(1u8),
+            ]),
+            false,
+        )?
+        index.insert("layout.number_halo", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.link",
+            "layout_link",
+            move ss_bind_set(ss_ub_now(), [
+                11u32, slot_pages(0u8),
+                16u32, SLOT_NEAR_IN,
+                17u32, SLOT_NEAR_OUT,
+                19u32, slot_keys(1u8),
+                24u32, SLOT_COUNTERS,
+                25u32, slot_pages(1u8),
+            ]),
+            false,
+        )?
+        index.insert("layout.link", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "layout.reach",
+            "layout_reach",
+            move ss_bind_set(ss_ub_substep(), [
+                13u32, SLOT_SHAPES,
+                14u32, SLOT_POSES,
+                15u32, SLOT_LATTICE,
+                16u32, SLOT_TOUCH,
+                19u32, slot_keys(1u8),
+                24u32, SLOT_COUNTERS,
+            ]),
+            true,
+        )?
+        index.insert("layout.reach", passes.len_linear())
+        passes.push_linear(move p)
+
+        // step.* (4)
+        let p = ss_make_pass(
+            "step.advance_first",
+            "step_advance",
+            move ss_bind_set(ss_ub_substep(), [
+                1u32, SLOT_MATERIALS,
+                2u32, slot_grid(1u8),
+                8u32, SLOT_BLOCKS,
+                9u32, SLOT_NEAR_IN,
+                10u32, SLOT_NEAR_OUT,
+                11u32, SLOT_TOUCH,
+                13u32, SLOT_SHAPES,
+                14u32, SLOT_POSES,
+                15u32, SLOT_LATTICE,
+                16u32, slot_place(0u8),
+                17u32, slot_strain_a(0u8),
+                18u32, slot_strain_b(0u8),
+                24u32, SLOT_COUNTERS,
+                25u32, SLOT_SUMS,
+            ]),
+            true,
+        )?
+        index.insert("step.advance_first", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "step.advance",
+            "step_advance",
+            move ss_bind_set(ss_ub_substep(), [
+                1u32, SLOT_MATERIALS,
+                2u32, slot_grid(0u8),
+                8u32, SLOT_BLOCKS,
+                9u32, SLOT_NEAR_OUT,
+                10u32, SLOT_NEAR_OUT,
+                11u32, SLOT_TOUCH,
+                13u32, SLOT_SHAPES,
+                14u32, SLOT_POSES,
+                15u32, SLOT_LATTICE,
+                16u32, slot_place(0u8),
+                17u32, slot_strain_a(0u8),
+                18u32, slot_strain_b(0u8),
+                24u32, SLOT_COUNTERS,
+                25u32, SLOT_SUMS,
+            ]),
+            true,
+        )?
+        index.insert("step.advance", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "step.observe_first",
+            "step_observe",
+            move ss_bind_set(ss_ub_now(), [
+                2u32, slot_grid(1u8),
+                3u32, slot_place(0u8),
+                8u32, SLOT_BLOCKS,
+                9u32, SLOT_NEAR_IN,
+                19u32, slot_motion(0u8),
+            ]),
+            false,
+        )?
+        index.insert("step.observe_first", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "step.observe",
+            "step_observe",
+            move ss_bind_set(ss_ub_now(), [
+                2u32, slot_grid(0u8),
+                3u32, slot_place(0u8),
+                8u32, SLOT_BLOCKS,
+                9u32, SLOT_NEAR_OUT,
+                19u32, slot_motion(0u8),
+            ]),
+            false,
+        )?
+        index.insert("step.observe", passes.len_linear())
+        passes.push_linear(move p)
+
+        // grid.* (1)
+        let p = ss_make_pass(
+            "grid.settle",
+            "grid_settle",
+            move ss_bind_set(ss_ub_substep(), [
+                8u32, slot_keys(0u8),
+                9u32, SLOT_TOUCH,
+                13u32, SLOT_SHAPES,
+                14u32, SLOT_POSES,
+                15u32, SLOT_LATTICE,
+                16u32, slot_grid(0u8),
+                24u32, SLOT_COUNTERS,
+                25u32, SLOT_SUMS,
+                26u32, SLOT_LOAD,
+            ]),
+            true,
+        )?
+        index.insert("grid.settle", passes.len_linear())
+        passes.push_linear(move p)
+
+        // full.* (18)
+        let p = ss_make_pass(
+            "full.begin",
+            "full_begin",
+            move ss_bind_set(ss_ub_sort(), [
+                24u32, SLOT_COUNTERS,
+                30u32, SLOT_ARGS,
+            ]),
+            false,
+        )?
+        index.insert("full.begin", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.forget",
+            "full_forget",
+            move ss_bind_set(ss_ub_sort(), [
+                20u32, SLOT_FULL_KEYS,
+                25u32, SLOT_FULL_PAGES,
+            ]),
+            false,
+        )?
+        index.insert("full.forget", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.claim",
+            "full_claim",
+            move ss_bind_set(ss_ub_sort(), [
+                8u32, slot_place(0u8),
+                10u32, slot_strain_b(0u8),
+                21u32, SLOT_FOUND,
+                22u32, SLOT_SPOT,
+                24u32, SLOT_COUNTERS,
+                25u32, SLOT_FULL_PAGES,
+            ]),
+            false,
+        )?
+        index.insert("full.claim", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.plan",
+            "full_plan",
+            move ss_bind_set(ss_ub_sort(), [
+                24u32, SLOT_COUNTERS,
+                30u32, SLOT_ARGS,
+            ]),
+            false,
+        )?
+        index.insert("full.plan", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.measure",
+            "full_measure",
+            move ss_bind_set(ss_ub_sort(), [
+                8u32, slot_place(0u8),
+                9u32, slot_strain_a(0u8),
+                10u32, slot_strain_b(0u8),
+                11u32, slot_motion(0u8),
+                22u32, SLOT_SPOT,
+                24u32, SLOT_COUNTERS,
+                27u32, SLOT_STIR,
+                29u32, SLOT_TILE_WAKE,
+            ]),
+            false,
+        )?
+        index.insert("full.measure", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.classify",
+            "full_classify",
+            move ss_bind_set(ss_ub_sort(), [
+                13u32, SLOT_SHAPES,
+                14u32, SLOT_POSES_NEXT,
+                15u32, SLOT_LATTICE,
+                21u32, SLOT_FOUND,
+                24u32, SLOT_COUNTERS,
+                27u32, SLOT_STIR,
+                28u32, SLOT_BUSY,
+                29u32, SLOT_TILE_WAKE,
+            ]),
+            false,
+        )?
+        index.insert("full.classify", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.wake_near",
+            "full_wake_near",
+            move ss_bind_set(ss_ub_sort(), [
+                21u32, SLOT_FOUND,
+                24u32, SLOT_COUNTERS,
+                27u32, SLOT_STIR,
+            ]),
+            false,
+        )?
+        index.insert("full.wake_near", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.hold_ring",
+            "full_hold_ring",
+            move ss_bind_set(ss_ub_sort(), [
+                21u32, SLOT_FOUND,
+                24u32, SLOT_COUNTERS,
+                27u32, SLOT_STIR,
+            ]),
+            false,
+        )?
+        index.insert("full.hold_ring", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.order",
+            "full_order",
+            move ss_bind_set(ss_ub_sort(), [
+                20u32, SLOT_FULL_KEYS,
+                21u32, SLOT_FOUND,
+                24u32, SLOT_COUNTERS,
+                25u32, SLOT_FULL_PAGES,
+                27u32, SLOT_STIR,
+            ]),
+            false,
+        )?
+        index.insert("full.order", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.zero_cells",
+            "full_zero_cells",
+            move ss_bind_set(ss_ub_sort(), [
+                26u32, SLOT_CELLS,
+            ]),
+            false,
+        )?
+        index.insert("full.zero_cells", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.count",
+            "full_count",
+            move ss_bind_set(ss_ub_sort(), [
+                8u32, slot_place(0u8),
+                22u32, SLOT_SPOT,
+                24u32, SLOT_COUNTERS,
+                25u32, SLOT_FULL_PAGES,
+                26u32, SLOT_CELLS,
+            ]),
+            false,
+        )?
+        index.insert("full.count", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.scan_cells",
+            "full_scan_cells",
+            move ss_bind_set(ss_ub_sort(), [
+                23u32, SLOT_CELL_CHUNKS,
+                26u32, SLOT_CELLS,
+            ]),
+            false,
+        )?
+        index.insert("full.scan_cells", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.scan_chunks",
+            "full_scan_chunks",
+            move ss_bind_set(ss_ub_sort(), [
+                23u32, SLOT_CELL_CHUNKS,
+                24u32, SLOT_COUNTERS,
+            ]),
+            false,
+        )?
+        index.insert("full.scan_chunks", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.scan_top",
+            "full_scan_top",
+            move ss_bind_set(ss_ub_sort(), [
+                23u32, SLOT_CELL_CHUNKS,
+                24u32, SLOT_COUNTERS,
+            ]),
+            false,
+        )?
+        index.insert("full.scan_top", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.scan_finish",
+            "full_scan_finish",
+            move ss_bind_set(ss_ub_sort(), [
+                23u32, SLOT_CELL_CHUNKS,
+                26u32, SLOT_CELLS,
+            ]),
+            false,
+        )?
+        index.insert("full.scan_finish", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.move_particles",
+            "full_move_particles",
+            move ss_bind_set(ss_ub_sort(), [
+                8u32, slot_place(0u8),
+                9u32, slot_strain_a(0u8),
+                10u32, slot_strain_b(0u8),
+                11u32, slot_motion(0u8),
+                16u32, slot_place(1u8),
+                17u32, slot_strain_a(1u8),
+                18u32, slot_strain_b(1u8),
+                19u32, slot_motion(1u8),
+                20u32, SLOT_FULL_KEYS,
+                22u32, SLOT_SPOT,
+                24u32, SLOT_COUNTERS,
+                26u32, SLOT_CELLS,
+                27u32, SLOT_STIR,
+            ]),
+            false,
+        )?
+        index.insert("full.move_particles", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.count_halo",
+            "full_count_halo",
+            move ss_bind_set(ss_ub_sort(), [
+                20u32, SLOT_FULL_KEYS,
+                24u32, SLOT_COUNTERS,
+                27u32, SLOT_STIR,
+            ]),
+            false,
+        )?
+        index.insert("full.count_halo", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "full.finish",
+            "full_finish",
+            move ss_bind_set(ss_ub_sort(), [
+                24u32, SLOT_COUNTERS,
+                26u32, SLOT_CELLS,
+                30u32, SLOT_ARGS,
+            ]),
+            false,
+        )?
+        index.insert("full.finish", passes.len_linear())
+        passes.push_linear(move p)
+
+        // mesh.* (15)
+        let p = ss_make_pass(
+            "mesh.forget",
+            "mesh_forget",
+            move ss_bind_set(ss_ub_sort(), [
+                16u32, SLOT_BRICK_KEYS,
+                24u32, SLOT_BRICKS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.forget", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.begin",
+            "mesh_begin",
+            move ss_bind_set(ss_ub_sort(), [
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.begin", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.mark_full",
+            "mesh_mark_full",
+            move ss_bind_set(ss_ub_sort(), [
+                10u32, SLOT_FULL_PAGES,
+                11u32, SLOT_CELLS,
+                12u32, SLOT_FULL_KEYS,
+                24u32, SLOT_BRICKS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.mark_full", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.mark_interior",
+            "mesh_mark_interior",
+            move ss_bind_set(ss_ub_sort(), [
+                12u32, SLOT_FULL_KEYS,
+                24u32, SLOT_BRICKS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.mark_interior", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.claim",
+            "mesh_claim",
+            move ss_bind_set(ss_ub_sort(), [
+                12u32, SLOT_FULL_KEYS,
+                16u32, SLOT_BRICK_KEYS,
+                24u32, SLOT_BRICKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.claim", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.number",
+            "mesh_number",
+            move ss_bind_set(ss_ub_sort(), [
+                16u32, SLOT_BRICK_KEYS,
+                24u32, SLOT_BRICKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.number", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.plan",
+            "mesh_plan",
+            move ss_bind_set(ss_ub_sort(), [
+                22u32, SLOT_MESH_ARGS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.plan", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.splat",
+            "mesh_splat",
+            move ss_bind_set(ss_ub_sort(), [
+                2u32, slot_strain_a(0u8),
+                8u32, slot_place(0u8),
+                9u32, slot_strain_b(0u8),
+                10u32, SLOT_FULL_PAGES,
+                11u32, SLOT_CELLS,
+                16u32, SLOT_BRICK_KEYS,
+                23u32, SLOT_ROUGH_FIELD,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.splat", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.relax",
+            "mesh_relax",
+            move ss_bind_set(ss_ub_sort(), [
+                16u32, SLOT_BRICK_KEYS,
+                17u32, SLOT_FIELD,
+                23u32, SLOT_ROUGH_FIELD,
+                24u32, SLOT_BRICKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.relax", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.classify",
+            "mesh_classify",
+            move ss_bind_set(ss_ub_sort(), [
+                10u32, SLOT_FULL_PAGES,
+                16u32, SLOT_BRICK_KEYS,
+                17u32, SLOT_FIELD,
+                18u32, SLOT_BRICK_INFO,
+                24u32, SLOT_BRICKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.classify", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.scan_chunk",
+            "mesh_scan_chunk",
+            move ss_bind_set(ss_ub_sort(), [
+                18u32, SLOT_BRICK_INFO,
+                21u32, SLOT_BRICK_CHUNKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.scan_chunk", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.scan_top",
+            "mesh_scan_top",
+            move ss_bind_set(ss_ub_sort(), [
+                21u32, SLOT_BRICK_CHUNKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.scan_top", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.scan_finish",
+            "mesh_scan_finish",
+            move ss_bind_set(ss_ub_sort(), [
+                18u32, SLOT_BRICK_INFO,
+                21u32, SLOT_BRICK_CHUNKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.scan_finish", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.emit_vertices",
+            "mesh_emit_vertices",
+            move ss_bind_set(ss_ub_sort(), [
+                1u32, SLOT_MATERIALS,
+                2u32, slot_strain_a(0u8),
+                3u32, slot_motion(0u8),
+                8u32, slot_place(0u8),
+                9u32, slot_strain_b(0u8),
+                10u32, SLOT_FULL_PAGES,
+                11u32, SLOT_CELLS,
+                16u32, SLOT_BRICK_KEYS,
+                17u32, SLOT_FIELD,
+                18u32, SLOT_BRICK_INFO,
+                19u32, SLOT_VERTICES,
+                24u32, SLOT_BRICKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.emit_vertices", passes.len_linear())
+        passes.push_linear(move p)
+
+        let p = ss_make_pass(
+            "mesh.emit_triangles",
+            "mesh_emit_triangles",
+            move ss_bind_set(ss_ub_sort(), [
+                10u32, SLOT_FULL_PAGES,
+                16u32, SLOT_BRICK_KEYS,
+                17u32, SLOT_FIELD,
+                18u32, SLOT_BRICK_INFO,
+                20u32, SLOT_TRIANGLES,
+                24u32, SLOT_BRICKS,
+                25u32, SLOT_TOTALS,
+            ]),
+            false,
+        )?
+        index.insert("mesh.emit_triangles", passes.len_linear())
+        passes.push_linear(move p)
+    }
+    (move passes, index)
+}

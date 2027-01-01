@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT
+// Tracks which call in a running Blood script raised this thread's last error.
+// Stores a BLAKE3-256 digest + length of the error message (never duplicating
+// large error strings) and is freed on thread exit via `failure_site_drop_box`.
+namespace ba_ffi
+
+pub const SCRIPT_DIR_MARKER: str = "/ba_script/"
+pub const SCRIPT_MAIN_FILE: str = "user_script.blood"
+pub const SCRIPT_ENTRY_FILE: str = "__ba_entry.blood"
+
+@derive(Eq, Show)
+pub struct ScriptFrame {
+    pub file: Option<str>
+    pub line: u32
+    pub column: u32
+}
+
+@derive(Eq, Show)
+pub struct FailureSite {
+    pub call: str
+    pub frames: Vec<ScriptFrame>
+}
+
+@derive(Eq, Show)
+pub struct RawStackFrame {
+    pub function: str
+    pub path: str
+    pub line: u32
+    pub column: u32
+}
+
+pub struct RecordedSite {
+    pub msg_hash: [u8; 32]
+    pub msg_len: u64
+    pub addrs: Vec<u64>
+    pub resolved: Option<FailureSite>
+    pub attempted: bool
+}
+
+pub fn failure_site_drop_box(bid: u64) {
+    if bid != 0u64 {
+        let _ = std.hot.try_box_drop<RecordedSite>(bid)
+    }
+}
+
+priv fn fs_msg_matches(r: RecordedSite, message: str) -> bool {
+    if r.msg_len != message.len() { return false }
+    let h = std.hash.blake3(std.bytes.of_str(message))
+    bytes_eq(r.msg_hash, h)
+}
+
+priv fn capture_addrs() -> Vec<u64> needs { FfiOs } {
+    let cap: u64 = 64u64
+    while true {
+        let buf = Vec.filled<u64>(cap, 0u64)
+        let got = FfiOs.backtrace(mut buf.slice_mut(0u64, cap))
+        if got < cap || cap > I32_MAX_U64 / 2u64 {
+            buf.truncate(got)
+            return buf
+        }
+        cap = cap * 2u64
+    }
+    Vec.new<u64>()
+}
+
+pub fn failure_site_record(message: str) needs { FfiOs } {
+    let prev = FfiOs.tls_slot_swap(TLS_FAILURE_SITE, 0u64)
+    failure_site_drop_box(prev)
+    let rec = RecordedSite {
+        msg_hash: std.hash.blake3(std.bytes.of_str(message)),
+        msg_len: message.len(),
+        addrs: capture_addrs(),
+        resolved: .None,
+        attempted: false,
+    }
+    if std.hot.try_box_new<RecordedSite>(move rec) is .Ok(bid) {
+        let _ = FfiOs.tls_slot_swap(TLS_FAILURE_SITE, bid)
+    }
+}
+
+pub fn failure_site_record_raised(message: str) needs { FfiOs } {
+    let bid = FfiOs.tls_slot_get(TLS_FAILURE_SITE)
+    if bid != 0u64 {
+        let same = std.hot.try_with_box<RecordedSite, bool>(bid) { r => fs_msg_matches(r, message) } ?? false
+        if same { return }
+    }
+    failure_site_record(message)
+}
+
+pub fn failure_site_clear() needs { FfiOs } {
+    let prev = FfiOs.tls_slot_swap(TLS_FAILURE_SITE, 0u64)
+    failure_site_drop_box(prev)
+}
+
+/// Return the cached `FailureSite` for this thread's last error when already resolved.
+pub fn last_failure_site() -> Option<FailureSite> needs { FfiOs } {
+    let msg = last_error_string()
+    let bid = FfiOs.tls_slot_get(TLS_FAILURE_SITE)
+    if bid == 0u64 { return .None }
+    let got = std.hot.try_with_box<RecordedSite, Option<FailureSite>>(bid) { r =>
+        if fs_msg_matches(r, msg) { r.resolved.clone() } else { .None }
+    }
+    got ?? .None
+}
+
+/// Lazily symbolize the captured return addresses through `CoreBackend.symbolize_frames`,
+/// feed them into `script_site`, and cache the result for the matching error.
+pub fn resolve_last_failure_site() -> Option<FailureSite> needs { FfiOs, CoreBackend } {
+    let msg = last_error_string()
+    let bid = FfiOs.tls_slot_get(TLS_FAILURE_SITE)
+    if bid == 0u64 { return .None }
+    let state = std.hot.try_with_box<RecordedSite, (bool, bool, Option<FailureSite>, Vec<u64>)>(bid) { r =>
+        if !fs_msg_matches(r, msg) {
+            (false, false, .None, Vec.new<u64>())
+        } else {
+            (true, r.attempted, r.resolved.clone(), r.addrs.clone())
+        }
+    } ?? (false, false, .None, Vec.new<u64>())
+    if !state.0 { return .None }
+    if state.1 { return state.2 }
+    let raw = CoreBackend.symbolize_frames(state.3.view_of())
+    let site = script_site(raw.view_of())
+    let cached = site.clone()
+    let _ = std.hot.try_with_box_mut<RecordedSite, ()>(bid) { mut r =>
+        if fs_msg_matches(r, msg) {
+            r.resolved = cached.clone()
+            r.attempted = true
+        }
+    }
+    site
+}
+
+pub fn last_failure_addrs() -> Vec<u64> needs { FfiOs } {
+    let msg = last_error_string()
+    let bid = FfiOs.tls_slot_get(TLS_FAILURE_SITE)
+    if bid == 0u64 { return Vec.new<u64>() }
+    let got = std.hot.try_with_box<RecordedSite, Vec<u64>>(bid) { r =>
+        if fs_msg_matches(r, msg) { r.addrs.clone() } else { Vec.new<u64>() }
+    }
+    got ?? Vec.new<u64>()
+}
+
+priv fn rfind_str(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() { return .None }
+    let last: Option<u64> = .None
+    let pos: u64 = 0u64
+    while pos <= hay.len() - needle.len() {
+        match (try hay.find_from(needle, pos)) {
+            .Ok(idx) => {
+                last = .Some(idx)
+                pos = idx + 1u64
+            },
+            .Err(_) => break,
+        }
+    }
+    last
+}
+
+pub fn script_site(stack: [RawStackFrame]) -> Option<FailureSite> {
+    let call = ""
+    let frames = Vec.new<ScriptFrame>()
+    for fr in stack {
+        let .Some(idx) = rfind_str(fr.path, SCRIPT_DIR_MARKER) else {
+            if frames.is_empty() && fr.path.ends_with(".blood") {
+                let name = if fr.function.starts_with("baku.") {
+                    fr.function[5u64..fr.function.len()].clone()
+                } else {
+                    fr.function.clone()
+                }
+                if name.starts_with("Scene.") {
+                    let method = name[6u64..name.len()]
+                    call = "s.$method"
+                } else {
+                    call = name
+                }
+            }
+            continue
+        }
+        let after = idx + SCRIPT_DIR_MARKER.len()
+        let file = fr.path[after..fr.path.len()].clone()
+        if file == SCRIPT_ENTRY_FILE { break }
+        let file_opt: Option<str> = if file == SCRIPT_MAIN_FILE { .None } else { .Some(file) }
+        let col = if fr.column == 0u32 { 1u32 } else { fr.column }
+        frames.push(ScriptFrame { file: file_opt, line: fr.line, column: col })
+    }
+    if frames.is_empty() {
+        .None
+    } else {
+        .Some(FailureSite { call: call, frames: frames })
+    }
+}

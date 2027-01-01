@@ -1,0 +1,1576 @@
+namespace ba_fluid_gpu.precipitation
+
+// Lagrangian spherical caps on a finite chart. One persistent slot per bead;
+// the spatial hash is only a broad phase, never a film discretization.
+// Indexed optical bead geometry. The host plans disjoint spans and builds
+// static triangle connectivity; all surface evaluation happens on the GPU.
+
+// ---------------------------------------------------------------------------
+// Shared chart mapping (ChartParams words 0..19 + chart point buffer)
+// ---------------------------------------------------------------------------
+
+priv struct SsMapping {
+    priv chart_words: [u32; 20] = [0u32; 20]
+    priv point_words: Vec<u32> = []
+}
+
+priv fn ss_build_mapping(cfg: SurfaceDrops) -> SsMapping {
+    let grid: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let point_words = Vec.with_capacity<u32>(4u64)
+    if cfg.chart is .Some(chart) {
+        let nx = chart.resolution[0].to_f32()
+        let ny = chart.resolution[1].to_f32()
+        grid = [
+            nx,
+            ny,
+            (nx - 1.0f32) / cfg.width_m,
+            (ny - 1.0f32) / cfg.height_m,
+        ]
+        point_words.clear()
+        let pi = 0u64
+        let npts = chart.points.len()
+        while pi < npts {
+            let pt = chart.points[pi]
+            point_words.push(std.f32.to_bits(pt[0]))
+            point_words.push(std.f32.to_bits(pt[1]))
+            point_words.push(std.f32.to_bits(pt[2]))
+            point_words.push(0u32)
+            pi += 1u64
+        }
+    } else {
+        point_words.push(0u32)
+        point_words.push(0u32)
+        point_words.push(0u32)
+        point_words.push(0u32)
+    }
+    let u = ba_fluid_gpu.v3_normalize_or(cfg.tangent_u, [0.0f32, 0.0f32, 0.0f32])
+    let v = ba_fluid_gpu.v3_normalize_or(cfg.tangent_v, [0.0f32, 0.0f32, 0.0f32])
+    let nrm = cfg.normal()
+    let params: [f32; 20] = [
+        cfg.origin[0],
+        cfg.origin[1],
+        cfg.origin[2],
+        cfg.curvature / cfg.width_m,
+        u[0],
+        u[1],
+        u[2],
+        cfg.width_m,
+        v[0],
+        v[1],
+        v[2],
+        cfg.height_m,
+        nrm[0],
+        nrm[1],
+        nrm[2],
+        0.0f32,
+        grid[0],
+        grid[1],
+        grid[2],
+        grid[3],
+    ]
+    let chart_words: [u32; 20] = [
+        std.f32.to_bits(params[0]),
+        std.f32.to_bits(params[1]),
+        std.f32.to_bits(params[2]),
+        std.f32.to_bits(params[3]),
+        std.f32.to_bits(params[4]),
+        std.f32.to_bits(params[5]),
+        std.f32.to_bits(params[6]),
+        std.f32.to_bits(params[7]),
+        std.f32.to_bits(params[8]),
+        std.f32.to_bits(params[9]),
+        std.f32.to_bits(params[10]),
+        std.f32.to_bits(params[11]),
+        std.f32.to_bits(params[12]),
+        std.f32.to_bits(params[13]),
+        std.f32.to_bits(params[14]),
+        std.f32.to_bits(params[15]),
+        std.f32.to_bits(params[16]),
+        std.f32.to_bits(params[17]),
+        std.f32.to_bits(params[18]),
+        std.f32.to_bits(params[19]),
+    ]
+    SsMapping { chart_words: chart_words, point_words: move point_words }
+}
+
+// ---------------------------------------------------------------------------
+// Surface bead solver parameters and kernels
+// ---------------------------------------------------------------------------
+
+priv struct SsParams {
+    priv counts: [u32; 4]
+    priv bins: [u32; 4]
+    priv extent: [f32; 4]
+    priv fluid: [f32; 4]
+    priv cap: [f32; 4]
+    priv forcing: [f32; 4]
+    priv air: [f32; 4]
+    priv accel: [f32; 4]
+    priv climate: [f32; 4]
+    priv atlas: [u32; 4]
+    priv blade: [f32; 4]
+    priv arc: [f32; 4]
+    priv chart: [u32; 20]
+}
+
+priv fn ss_cap_coefficient(angle: f32) -> f32 {
+    let t = std.f32.tan(0.5f32 * angle)
+    (ba_fluid_gpu.PI_F32 / 6.0f32) * t * (3.0f32 + t * t)
+}
+
+priv fn ss_params_new(cfg: SurfaceDrops, seed: u32, chart_words: [u32; 20]) -> SsParams {
+    let degree = ba_fluid_gpu.PI_F32 / 180.0f32
+    let rec = cfg.receding_deg * degree
+    let adv = cfg.advancing_deg * degree
+    let n = cfg.count
+    let buckets = 2u32 * ba_fluid_gpu.next_pow2_u32(n)
+    let words = buckets + ba_fluid_gpu.div_ceil_u32(n, 32u32) + ba_fluid_gpu.div_ceil_u32(n, 1024u32)
+    let spacing = std.f32.sqrt(cfg.width_m * cfg.height_m / n.to_f32())
+    let pitch = std.f32.max(0.8f32 * spacing, 0.0025f32 * cfg.max_mm)
+    let params = SsParams {
+        counts: [n, cfg.sliding, seed, 0u32],
+        bins: [buckets, words, 0u32, ba_fluid_gpu.div_ceil_u32(n, 1024u32)],
+        extent: [cfg.width_m, cfg.height_m, cfg.min_mm, cfg.max_mm],
+        fluid: [cfg.density, cfg.tension, cfg.viscosity, cfg.wind_gain],
+        cap: [
+            ss_cap_coefficient(cfg.angle_rad()),
+            ss_cap_coefficient(rec),
+            ss_cap_coefficient(adv),
+            std.f32.cos(rec) - std.f32.cos(adv),
+        ],
+        forcing: [0.0f32, 0.0f32, 0.0f32, 1.0f32 / pitch],
+        air: [0.0f32; 4],
+        accel: [0.0f32; 4],
+        climate: [0.0f32; 4],
+        atlas: [0u32; 4],
+        blade: [0.0f32; 4],
+        arc: [0.0f32; 4],
+        chart: chart_words,
+    }
+    if cfg.weather is .Some(w) {
+        params.atlas = [w.resolution[0], w.resolution[1], w.condensation, 0u32]
+        params.climate = [w.dew_point_c() - w.glass_c, w.edge_cooling_c, 0.0f32, 0.0f32]
+        params.accel = [
+            w.surface_acceleration[0],
+            w.surface_acceleration[1],
+            w.surface_acceleration[2],
+            0.0f32,
+        ]
+        if w.wiper is .Some(blade) {
+            params.blade = [blade.pivot_m[0], blade.pivot_m[1], blade.radius_m[0], blade.radius_m[1]]
+        }
+    }
+    move params
+}
+
+priv fn ss_conditions(mut p: SsParams, w: SurfaceWeather, now: f64, dt: f32, wind: [f32; 2]) {
+    let sx = w.surface_velocity[0]
+    let sy = w.surface_velocity[1]
+    let sz = w.surface_velocity[2]
+    p.air = [wind[0] - sx, wind[1] - sy, w.wind_z - sz, w.impact_transfer]
+    let end = now + dt.to_f64()
+    p.accel[3] = end.to_f32()
+    p.climate[2] = std.f32.exp(-dt / w.refog_time_s)
+    p.climate[3] = std.f32.exp(-dt / w.dry_time_s)
+    if w.wiper is .Some(blade) {
+        let a = blade.angle(now)
+        let b = blade.angle(end)
+        let active = if a != b { 1.0f32 } else { 0.0f32 }
+        p.arc = [a, b, active, 0.0f32]
+    }
+}
+
+priv fn ss_pixels(p: SsParams) -> u32 {
+    p.atlas[0] * p.atlas[1]
+}
+
+priv fn ss_params_words(p: SsParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(68u64)
+    let i = 0u64
+    while i < 20u64 {
+        out.push(p.chart[i])
+        i += 1u64
+    }
+    ba_fluid_gpu.push_u32x4_words(mut out, p.counts)
+    ba_fluid_gpu.push_u32x4_words(mut out, p.bins)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.extent)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.fluid)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.cap)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.forcing)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.air)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.accel)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.climate)
+    ba_fluid_gpu.push_u32x4_words(mut out, p.atlas)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.blade)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.arc)
+    move out
+}
+
+priv fn ss_state_bytes(
+    pixels: u64,
+    sites: u64,
+    max_buffer: u64,
+) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let trace_bytes = std.u64.checked_mul(pixels, 8u64) catch {
+        _ => fail ba_fluid_gpu.err_overflow("surface weather state", std.u64.MAX, max_buffer)
+    }
+    let site_bytes = std.u64.checked_mul(sites, 16u64) catch {
+        _ => fail ba_fluid_gpu.err_overflow("surface weather state", std.u64.MAX, max_buffer)
+    }
+    let total = std.u64.checked_add(trace_bytes, site_bytes) catch {
+        _ => fail ba_fluid_gpu.err_overflow("surface weather state", std.u64.MAX, max_buffer)
+    }
+    if total < 16u64 { 16u64 } else { total }
+}
+
+priv fn ss_bead_finite(b: Bead) -> bool {
+    ba_fluid_gpu.v4_finite(b.body)
+        && ba_fluid_gpu.v4_finite(b.motion)
+        && ba_fluid_gpu.v4_finite(b.trail)
+        && ba_fluid_gpu.v4_finite(b.history)
+}
+
+priv fn ss_bead_from_words(words: [u32], base: u64) -> Bead {
+    Bead {
+        body: ba_fluid_gpu.load_f32x4_words(words, base),
+        motion: ba_fluid_gpu.load_f32x4_words(words, base + 4u64),
+        trail: ba_fluid_gpu.load_f32x4_words(words, base + 8u64),
+        history: ba_fluid_gpu.load_f32x4_words(words, base + 12u64),
+    }
+}
+
+priv fn ss_encode_beads(beads: [Bead]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(beads.len() * 16u64)
+    for b in beads {
+        ba_fluid_gpu.push_f32x4_words(mut out, b.body)
+        ba_fluid_gpu.push_f32x4_words(mut out, b.motion)
+        ba_fluid_gpu.push_f32x4_words(mut out, b.trail)
+        ba_fluid_gpu.push_f32x4_words(mut out, b.history)
+    }
+    move out
+}
+
+@derive(Eq)
+pub struct WeatherSnapshot {
+    pub traces: Vec<[f32; 2]> = []
+    pub sites: Vec<[f32; 4]> = []
+}
+
+pub fn WeatherSnapshot.default() -> WeatherSnapshot {
+    WeatherSnapshot {}
+}
+
+@derive(Eq, Show)
+pub struct SurfaceSolverVramOutputs {
+    pub beads: ba_fluid_gpu.GpuBuf
+    pub state: ba_fluid_gpu.GpuBuf
+    pub particles: u32
+    pub trace_count: u32
+    pub condensation_count: u32
+    pub bead_stride_bytes: u64
+    pub trace_stride_bytes: u64
+    pub site_stride_bytes: u64
+    pub weather_enabled: bool
+}
+
+/// Persistent GPU bead simulation. Only the read helpers synchronize with the device.
+pub struct SurfaceSolver {
+    priv scope: str
+    priv params: SsParams
+    priv chart_points: ba_fluid_gpu.GpuBuf
+    priv beads: ba_fluid_gpu.GpuBuf
+    priv predicted: ba_fluid_gpu.GpuBuf
+    priv bins: ba_fluid_gpu.GpuBuf
+    priv pairs: ba_fluid_gpu.GpuBuf
+    priv state: ba_fluid_gpu.GpuBuf
+    priv bound_hits: ba_fluid_gpu.GpuBuf
+    priv rain_routes: ba_fluid_gpu.GpuBuf
+    priv weather: Option<SurfaceWeather>
+    priv elapsed: f64
+}
+
+/// Seed a static and sliding population directly on the mapped surface.
+pub fn SurfaceSolver.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    cfg: SurfaceDrops,
+    seed: u32,
+) -> SurfaceSolver needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    cfg.validate()?
+    let mapping = ss_build_mapping(cfg)
+    let params = ss_params_new(cfg, seed, mapping.chart_words)
+    let summary = ctx.adapter_summary()
+    let binding_limit = if summary.max_storage_buffer_binding_size > 0u64 {
+        ba_fluid_gpu.min_u64(summary.max_storage_buffer_binding_size, summary.max_buffer_size)
+    } else {
+        summary.max_buffer_size
+    }
+    let pixels = ss_pixels(params)
+    let n = cfg.count.to_u64()
+    let bytes = n * 64u64
+    let bins_bytes = params.bins[1].to_u64() * 4u64
+    let pairs_bytes = n * 64u64
+    let state_bytes = ss_state_bytes(pixels.to_u64(), params.atlas[2].to_u64(), summary.max_buffer_size)?
+    let kinds: [str; 5] = [
+        "surface bead buffer",
+        "surface bead prediction buffer",
+        "surface bead bins",
+        "surface bead contacts",
+        "surface weather state",
+    ]
+    let sizes: [u64; 5] = [bytes, bytes, bins_bytes, pairs_bytes, state_bytes]
+    let ki = 0u64
+    while ki < 5u64 {
+        if sizes[ki] > binding_limit {
+            fail ba_fluid_gpu.err_overflow(kinds[ki], sizes[ki], binding_limit)
+        }
+        ki += 1u64
+    }
+    let max_groups = summary.max_compute_workgroups_per_dim
+    let gnames: [str; 3] = ["bead", "weather pane", "condensation"]
+    let gcounts: [u32; 3] = [
+        ba_fluid_gpu.div_ceil_u32(cfg.count, 128u32),
+        ba_fluid_gpu.div_ceil_u32(pixels, 128u32),
+        ba_fluid_gpu.div_ceil_u32(params.atlas[2], 128u32),
+    ]
+    let gi = 0u64
+    while gi < 3u64 {
+        if gcounts[gi] > max_groups {
+            let what = gnames[gi]
+            let groups = gcounts[gi]
+            fail ba_fluid_gpu.err_config("surface $what dispatch needs $groups workgroups, device allows $max_groups")
+        }
+        gi += 1u64
+    }
+    ctx.ensure_kernel("surface_drops", "seed_beads")?
+    ctx.ensure_kernel("surface_drops", "advance")?
+    ctx.ensure_kernel("surface_drops", "contacts")?
+    ctx.ensure_kernel("surface_drops", "capture")?
+    ctx.ensure_kernel("surface_drops", "route_hits")?
+    ctx.ensure_kernel("surface_drops", "settle")?
+    let weather_on = cfg.weather is .Some(_)
+    if weather_on {
+        ctx.ensure_kernel("surface_weather", "heal")?
+        ctx.ensure_kernel("surface_weather", "nucleate")?
+    }
+    let weather: Option<SurfaceWeather> = match cfg.weather {
+        .Some(w) => .Some(w.clone()),
+        .None => .None,
+    }
+    let scope = ctx.alloc_scope("ss")
+    let beads = ctx.alloc_buf(scope, "surface beads", bytes)?
+    let predicted = ctx.alloc_buf(scope, "predicted caps", bytes)?
+    let bins = ctx.alloc_buf(scope, "bead bins", bins_bytes)?
+    let pairs = ctx.alloc_buf(scope, "bead contacts", pairs_bytes)?
+    let state = ctx.alloc_buf(scope, "weather atlas and condensation", state_bytes)?
+    let chart_points = ctx.alloc_buf_init(scope, "surface chart points", mapping.point_words.view_of())?
+    let bound_hits = ctx.alloc_buf(scope, "no bead hits", 16u64)?
+    let routes_bytes = (bound_hits.bytes / 16u64) * 8u64
+    let rain_routes = ctx.alloc_buf(scope, "bead hit routes", routes_bytes)?
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    let seed_sig = ctx.ensure_kernel("surface_drops", "seed_beads")?
+    let seed_groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(cfg.count, 128u32).to_u64())?
+    let seed_words = ss_params_words(params)
+    batch.dispatch(
+        mut ctx,
+        seed_sig,
+        seed_groups,
+        [
+            ba_fluid_gpu.bind_ro_f(0u32, chart_points),
+            ba_fluid_gpu.bind_rw_f(0u32, beads),
+        ],
+        move seed_words,
+    )?
+    batch.flush(mut ctx)?
+    SurfaceSolver {
+        scope: move scope,
+        params: move params,
+        chart_points: move chart_points,
+        beads: move beads,
+        predicted: move predicted,
+        bins: move bins,
+        pairs: move pairs,
+        state: move state,
+        bound_hits: move bound_hits,
+        rain_routes: move rain_routes,
+        weather: move weather,
+        elapsed: 0.0f64,
+    }
+}
+
+/// Advance in seconds, with world XY wind (m/s).
+pub fn SurfaceSolver.step(
+    mut s: SurfaceSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    dt: f32,
+    wind: [f32; 2],
+    hits: Option<(ba_fluid_gpu.GpuBuf, u32)>,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let has_weather = s.weather is .Some(_)
+    if !std.f32.is_finite(dt)
+        || dt <= 0.0f32
+        || !std.f32.is_finite(wind[0])
+        || !std.f32.is_finite(wind[1])
+        || (has_weather && (dt > 1.0f32 || std.f32.abs(wind[0]) > 100.0f32 || std.f32.abs(wind[1]) > 100.0f32))
+    {
+        fail ba_fluid_gpu.err_config("surface step needs positive finite dt and finite wind (weather: <= 1 s and ±100 m/s)")
+    }
+    let slots: u32 = match hits {
+        .Some(pair) => pair.1,
+        .None => 0u32,
+    }
+    if hits is .Some(pair) {
+        let n_hits = pair.1
+        if n_hits != 0u32 {
+            let stride = if has_weather { 32u64 } else { 16u64 }
+            let summary = ctx.adapter_summary()
+            let binding_limit = if summary.max_storage_buffer_binding_size > 0u64 {
+                ba_fluid_gpu.min_u64(summary.max_storage_buffer_binding_size, summary.max_buffer_size)
+            } else {
+                summary.max_buffer_size
+            }
+            let buffer_bytes = pair.0.bytes
+            let buffer_name = pair.0.name
+            let buffer_generation = pair.0.generation
+            let routes_bytes = (buffer_bytes / 16u64) * 8u64
+            if n_hits.to_u64() * stride > buffer_bytes
+                || buffer_bytes > binding_limit
+                || routes_bytes > binding_limit
+                || ba_fluid_gpu.div_ceil_u32(n_hits, 128u32) > summary.max_compute_workgroups_per_dim
+            {
+                fail ba_fluid_gpu.err_config("invalid surface hit storage or slot count")
+            }
+            if buffer_name != s.bound_hits.name || buffer_generation != s.bound_hits.generation {
+                let new_routes = ctx.alloc_buf(s.scope, "bead hit routes", routes_bytes)?
+                let old_routes = s.rain_routes.clone()
+                ctx.free_buf(old_routes)
+                s.rain_routes = move new_routes
+                s.bound_hits = pair.0.clone()
+            }
+        }
+    }
+    s.params.counts[3] = std.u32.wrapping_add(s.params.counts[3], 1u32)
+    s.params.bins[2] = slots
+    s.params.forcing[0] = dt
+    s.params.forcing[1] = wind[0]
+    s.params.forcing[2] = wind[1]
+    if s.weather is .Some(w) {
+        let wv = w.clone()
+        ss_conditions(mut s.params, wv, s.elapsed, dt, wind)
+        s.elapsed += dt.to_f64()
+    }
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    if has_weather {
+        let pixels = ss_pixels(s.params)
+        let groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(pixels, 128u32).to_u64())?
+        let sig = ctx.ensure_kernel("surface_weather", "heal")?
+        let words = ss_params_words(s.params)
+        batch.dispatch(
+            mut ctx,
+            sig,
+            groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_rw_u(1u32, s.state),
+            ],
+            move words,
+        )?
+    }
+    let n = s.params.counts[0]
+    if n > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(n, 128u32).to_u64())?
+        let sig = ctx.ensure_kernel("surface_drops", "advance")?
+        let words = ss_params_words(s.params)
+        batch.dispatch(
+            mut ctx,
+            sig,
+            groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_rw_f(0u32, s.beads),
+                ba_fluid_gpu.bind_rw_f(1u32, s.predicted),
+                ba_fluid_gpu.bind_rw_u(0u32, s.bins),
+                ba_fluid_gpu.bind_rw_u(1u32, s.pairs),
+                ba_fluid_gpu.bind_rw_u(3u32, s.state),
+            ],
+            move words,
+        )?
+    }
+    if n > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(n, 128u32).to_u64())?
+        let sig = ctx.ensure_kernel("surface_drops", "contacts")?
+        let words = ss_params_words(s.params)
+        batch.dispatch(
+            mut ctx,
+            sig,
+            groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_rw_f(1u32, s.predicted),
+                ba_fluid_gpu.bind_rw_u(0u32, s.bins),
+                ba_fluid_gpu.bind_rw_u(1u32, s.pairs),
+            ],
+            move words,
+        )?
+    }
+    if slots > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(slots, 128u32).to_u64())?
+        let sig = ctx.ensure_kernel("surface_drops", "capture")?
+        let words = ss_params_words(s.params)
+        batch.dispatch(
+            mut ctx,
+            sig,
+            groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_ro_f(1u32, s.bound_hits),
+                ba_fluid_gpu.bind_rw_u(0u32, s.bins),
+                ba_fluid_gpu.bind_rw_u(1u32, s.pairs),
+                ba_fluid_gpu.bind_rw_u(2u32, s.rain_routes),
+                ba_fluid_gpu.bind_rw_u(3u32, s.state),
+            ],
+            move words,
+        )?
+    }
+    if slots > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(slots, 128u32).to_u64())?
+        let sig = ctx.ensure_kernel("surface_drops", "route_hits")?
+        let words = ss_params_words(s.params)
+        batch.dispatch(
+            mut ctx,
+            sig,
+            groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_ro_f(1u32, s.bound_hits),
+                ba_fluid_gpu.bind_rw_f(1u32, s.predicted),
+                ba_fluid_gpu.bind_rw_u(0u32, s.bins),
+                ba_fluid_gpu.bind_rw_u(1u32, s.pairs),
+                ba_fluid_gpu.bind_rw_u(2u32, s.rain_routes),
+            ],
+            move words,
+        )?
+    }
+    if n > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(n, 128u32).to_u64())?
+        let sig = ctx.ensure_kernel("surface_drops", "settle")?
+        let words = ss_params_words(s.params)
+        batch.dispatch(
+            mut ctx,
+            sig,
+            groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_ro_f(1u32, s.bound_hits),
+                ba_fluid_gpu.bind_rw_f(0u32, s.beads),
+                ba_fluid_gpu.bind_rw_f(1u32, s.predicted),
+                ba_fluid_gpu.bind_rw_u(0u32, s.bins),
+                ba_fluid_gpu.bind_rw_u(1u32, s.pairs),
+                ba_fluid_gpu.bind_rw_u(2u32, s.rain_routes),
+            ],
+            move words,
+        )?
+    }
+    if has_weather && s.params.atlas[2] > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_groups_1d(ba_fluid_gpu.div_ceil_u32(s.params.atlas[2], 128u32).to_u64())?
+        let sig = ctx.ensure_kernel("surface_weather", "nucleate")?
+        let words = ss_params_words(s.params)
+        batch.dispatch(
+            mut ctx,
+            sig,
+            groups,
+            [ba_fluid_gpu.bind_rw_u(1u32, s.state)],
+            move words,
+        )?
+    }
+    batch.flush(mut ctx)?
+}
+
+/// Return every slot, including empty slots and residual wet tracks.
+pub fn SurfaceSolver.read(s: SurfaceSolver, ctx: ba_fluid_gpu.GpuContext) -> Vec<Bead> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let words = ctx.read_buf(s.beads)?
+    let count = s.params.counts[0].to_u64()
+    let out = Vec.with_capacity<Bead>(count)
+    let i = 0u64
+    while i < count {
+        out.push(ss_bead_from_words(words.view_of(), i * 16u64))
+        i += 1u64
+    }
+    move out
+}
+
+/// Independent clear and wet fractions in receiver order (U fastest).
+pub fn SurfaceSolver.read_traces(
+    s: SurfaceSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<[f32; 2]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let pixels = ss_pixels(s.params).to_u64()
+    let words = ctx.read_range(s.state, 0u64, pixels * 8u64)?
+    let out = Vec.with_capacity<[f32; 2]>(pixels)
+    let i = 0u64
+    while i < pixels {
+        let base = i * 2u64
+        out.push([std.f32.from_bits(words[base]), std.f32.from_bits(words[base + 1u64])])
+        i += 1u64
+    }
+    move out
+}
+
+/// Read the optical nucleation sites without changing the simulation.
+pub fn SurfaceSolver.read_condensation(
+    s: SurfaceSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.weather is .None {
+        return Vec.with_capacity<[f32; 4]>(0u64)
+    }
+    let pixels = ss_pixels(s.params).to_u64()
+    let sites = s.params.atlas[2].to_u64()
+    let words = ctx.read_buf(s.state)?
+    let base0 = pixels * 2u64
+    let out = Vec.with_capacity<[f32; 4]>(sites)
+    let j = 0u64
+    while j < sites {
+        out.push(ba_fluid_gpu.load_f32x4_words(words.view_of(), base0 + j * 4u64))
+        j += 1u64
+    }
+    move out
+}
+
+pub fn SurfaceSolver.snapshot(
+    s: SurfaceSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> WeatherSnapshot needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.weather is .None {
+        return WeatherSnapshot {}
+    }
+    let pixels = ss_pixels(s.params).to_u64()
+    let sites = s.params.atlas[2].to_u64()
+    let words = ctx.read_buf(s.state)?
+    let traces = Vec.with_capacity<[f32; 2]>(pixels)
+    let i = 0u64
+    while i < pixels {
+        let base = i * 2u64
+        traces.push([std.f32.from_bits(words[base]), std.f32.from_bits(words[base + 1u64])])
+        i += 1u64
+    }
+    let site_rows = Vec.with_capacity<[f32; 4]>(sites)
+    let base0 = pixels * 2u64
+    let j = 0u64
+    while j < sites {
+        site_rows.push(ba_fluid_gpu.load_f32x4_words(words.view_of(), base0 + j * 4u64))
+        j += 1u64
+    }
+    WeatherSnapshot { traces: move traces, sites: move site_rows }
+}
+
+/// Replace the whole initial state and restart the deterministic clock.
+pub fn SurfaceSolver.write(
+    mut s: SurfaceSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    beads: [Bead],
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let slot_count = s.params.counts[0].to_u64()
+    if beads.len() != slot_count {
+        fail ba_fluid_gpu.err_config("expected one finite bead per slot with nonnegative volumes and radii")
+    }
+    for b in beads {
+        if !ss_bead_finite(b)
+            || b.body[2] < 0.0f32
+            || b.body[3] < 0.0f32
+            || b.trail[2] < 0.0f32
+            || b.trail[3] < 0.0f32
+        {
+            fail ba_fluid_gpu.err_config("expected one finite bead per slot with nonnegative volumes and radii")
+        }
+    }
+    let words = ss_encode_beads(beads)
+    ctx.write_buf(s.beads, words.view_of())?
+    s.params.counts[3] = 0u32
+    s.elapsed = 0.0f64
+    if s.weather is .Some(_) {
+        let batch = ba_fluid_gpu.CmdBatch.new()
+        batch.fill(mut ctx, s.state, 0u32, 0u64, .None)?
+        batch.flush(mut ctx)?
+    }
+}
+
+/// Last full compute pass in milliseconds; no bead readback is required.
+pub fn SurfaceSolver.gpu_ms(s: SurfaceSolver, ctx: ba_fluid_gpu.GpuContext) -> Option<f64> {
+    if s.params.counts[3] == 0u32 {
+        return .None
+    }
+    if !ctx.caps.supports_timestamps {
+        return .None
+    }
+    match ctx.last_gpu_time_ns() {
+        .Some(ns) => .Some(ns.to_f64() * 1.0e-6f64),
+        .None => .None,
+    }
+}
+
+pub fn SurfaceSolver.beads_buf(s: SurfaceSolver) -> ba_fluid_gpu.GpuBuf {
+    s.beads.clone()
+}
+
+pub fn SurfaceSolver.vram_outputs(s: SurfaceSolver) -> SurfaceSolverVramOutputs {
+    let weather_enabled = s.weather is .Some(_)
+    SurfaceSolverVramOutputs {
+        beads: s.beads.clone(),
+        state: s.state.clone(),
+        particles: s.params.counts[0],
+        trace_count: ss_pixels(s.params),
+        condensation_count: s.params.atlas[2],
+        bead_stride_bytes: 64u64,
+        trace_stride_bytes: 8u64,
+        site_stride_bytes: 16u64,
+        weather_enabled: weather_enabled,
+    }
+}
+
+pub fn SurfaceSolver.destroy(mut s: SurfaceSolver, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+// ---------------------------------------------------------------------------
+// Indexed optical bead geometry
+// ---------------------------------------------------------------------------
+
+/// World-space mesh. materials is per triangle (water, contact, trail, mist);
+/// clear is the point-domain fraction of condensation swept away.
+@derive(Eq)
+pub struct DropMesh {
+    pub positions: Vec<[f32; 3]> = []
+    pub normals: Vec<[f32; 3]> = []
+    pub indices: Vec<i32> = []
+    pub materials: Vec<i32> = []
+    pub clear: Vec<f32> = []
+    pub wet: Vec<f32> = []
+    pub path_m: Vec<f32> = []
+}
+
+pub fn DropMesh.default() -> DropMesh {
+    DropMesh {}
+}
+
+pub fn cap_vertices(sides: u32) -> Option<u32> {
+    if sides == 0u32 {
+        return .Some(0u32)
+    }
+    let s = sides.to_u64()
+    let rings0 = ba_fluid_gpu.div_ceil_u64(s, 4u64)
+    let rings = std.u64.checked_add(rings0, 1u64) catch {
+        std.Overflow => return .None
+    }
+    let body = std.u64.checked_mul(s, rings) catch {
+        std.Overflow => return .None
+    }
+    let total = std.u64.checked_add(body, 2u64) catch {
+        std.Overflow => return .None
+    }
+    if total > 4294967295u64 {
+        return .None
+    }
+    .Some(total.to_u32())
+}
+
+pub fn cap_triangles(sides: u32) -> Option<u32> {
+    if sides == 0u32 {
+        return .Some(0u32)
+    }
+    let s = sides.to_u64()
+    let rings = ba_fluid_gpu.div_ceil_u64(s, 4u64)
+    let body = std.u64.checked_mul(s, rings) catch {
+        std.Overflow => return .None
+    }
+    let total = std.u64.checked_mul(body, 2u64) catch {
+        std.Overflow => return .None
+    }
+    if total > 4294967295u64 {
+        return .None
+    }
+    .Some(total.to_u32())
+}
+
+priv fn sm_cap_vertices_unchecked(sides: u32) -> u32 {
+    if sides == 0u32 {
+        return 0u32
+    }
+    let s = sides.to_u64()
+    let rings = ba_fluid_gpu.div_ceil_u64(s, 4u64) + 1u64
+    let total = 2u64 + s * rings
+    total.to_u32()
+}
+
+@derive(Copy, Eq, Show)
+priv struct SmPatch {
+    priv first: u32 = 0u32
+    priv sides: u32 = 0u32
+    priv spans: u32 = 0u32
+    priv cols: u32 = 0u32
+}
+
+priv fn sm_patch_new(first: u32, bead: Bead, detail: u32, dense: bool) -> SmPatch {
+    let sides = detail
+    if bead.body[2] == 0.0f32 {
+        sides = 0u32
+    } else if dense && detail <= 24u32 && bead.body[3] < 0.00065f32 {
+        sides = ba_fluid_gpu.max_u32(detail / 2u32, 6u32)
+    } else if dense && detail <= 24u32 && bead.body[3] < 0.0015f32 {
+        sides = ba_fluid_gpu.max_u32((detail * 2u32) / 3u32, 8u32)
+    }
+    let spans = 0u32
+    if bead.trail[2] > 0.0f32
+        && bead.trail[3] > 0.0f32
+        && (bead.trail[0] != bead.body[0] || bead.trail[1] != bead.body[1])
+    {
+        spans = ba_fluid_gpu.clamp_u32(ba_fluid_gpu.div_ceil_u32(detail, 2u32), 6u32, 10u32)
+    }
+    let cols = if detail >= 32u32 { 5u32 } else { 3u32 }
+    SmPatch { first: first, sides: sides, spans: spans, cols: cols }
+}
+
+priv fn sm_patch_cap_vertices(sides: u32) -> u64 {
+    if sides == 0u32 {
+        return 0u64
+    }
+    let s = sides.to_u64()
+    let rings = ba_fluid_gpu.div_ceil_u64(s, 4u64) + 1u64
+    2u64 + s * rings
+}
+
+priv fn sm_patch_vertices(p: SmPatch) -> u64 {
+    let cap = sm_patch_cap_vertices(p.sides)
+    if p.spans > 0u32 {
+        cap + 2u64 + (p.spans - 1u32).to_u64() * p.cols.to_u64()
+    } else {
+        cap
+    }
+}
+
+priv fn sm_patch_vertices_u32(p: SmPatch) -> u32 {
+    sm_patch_vertices(p).to_u32()
+}
+
+priv fn sm_patch_triangles(p: SmPatch) -> u64 {
+    let s = p.sides.to_u64()
+    let rings = ba_fluid_gpu.div_ceil_u64(s, 4u64)
+    let cap = 2u64 * s * rings
+    if p.spans == 0u32 {
+        return cap
+    }
+    cap + 2u64 * (p.spans - 1u32).to_u64() * (p.cols - 1u32).to_u64()
+}
+
+priv fn sm_drop_triangle(mut m: DropMesh, a: u32, b: u32, c: u32, material: i32) {
+    m.indices.push(std.u32.cast_signed(a))
+    m.indices.push(std.u32.cast_signed(b))
+    m.indices.push(std.u32.cast_signed(c))
+    m.materials.push(material)
+}
+
+priv fn sm_patch_connect(p: SmPatch, mut m: DropMesh) {
+    let first = p.first
+    let sides = p.sides
+    let spans = p.spans
+    let cols = p.cols
+    let trail = first + sm_cap_vertices_unchecked(sides)
+    let i = 0u32
+    while i < sides {
+        let j = (i + 1u32) % sides
+        let a = first + 1u32 + i
+        let b = first + 1u32 + j
+        sm_drop_triangle(mut m, first, a, b, 0i32)
+        let ring_steps = ba_fluid_gpu.div_ceil_u32(sides, 4u32)
+        let r = 1u32
+        while r < ring_steps {
+            sm_drop_triangle(mut m, a, a + sides, b + sides, 0i32)
+            sm_drop_triangle(mut m, a, b + sides, b, 0i32)
+            a += sides
+            b += sides
+            r += 1u32
+        }
+        sm_drop_triangle(mut m, trail - 1u32, b + sides, a + sides, 1i32)
+        i += 1u32
+    }
+    if spans > 0u32 {
+        let end = first + sm_patch_vertices_u32(p) - 1u32
+        let j = 0u32
+        while j + 1u32 < cols {
+            sm_drop_triangle(mut m, trail, trail + 1u32 + j, trail + 2u32 + j, 2i32)
+            sm_drop_triangle(mut m, end - cols + j, end, end - cols + j + 1u32, 2i32)
+            j += 1u32
+        }
+        let row = 0u32
+        while row + 2u32 < spans {
+            let k = 0u32
+            while k + 1u32 < cols {
+                let a = trail + 1u32 + row * cols + k
+                sm_drop_triangle(mut m, a, a + cols, a + cols + 1u32, 2i32)
+                sm_drop_triangle(mut m, a, a + cols + 1u32, a + 1u32, 2i32)
+                k += 1u32
+            }
+            row += 1u32
+        }
+    }
+}
+
+priv fn sm_drop_pane(mut m: DropMesh, start: u32, cols: u32, rows: u32) {
+    let y = 0u32
+    while y + 1u32 < rows {
+        let x = 0u32
+        while x + 1u32 < cols {
+            let a = start + y * cols + x
+            sm_drop_triangle(mut m, a, a + 1u32, a + cols + 1u32, 3i32)
+            sm_drop_triangle(mut m, a, a + cols + 1u32, a + cols, 3i32)
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+priv fn sm_next_down(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return x
+    }
+    if x == 0.0f32 {
+        return std.f32.from_bits(0x80000001u32)
+    }
+    if x > 0.0f32 {
+        std.f32.from_bits(x.to_bits() - 1u32)
+    } else {
+        std.f32.from_bits(x.to_bits() + 1u32)
+    }
+}
+
+priv fn sm_next_up(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return x
+    }
+    if x == 0.0f32 {
+        return std.f32.from_bits(1u32)
+    }
+    if x > 0.0f32 {
+        std.f32.from_bits(x.to_bits() + 1u32)
+    } else {
+        std.f32.from_bits(x.to_bits() - 1u32)
+    }
+}
+
+priv fn sm_next_pow2_u64(v: u64) -> u64 {
+    if v <= 1u64 {
+        return 1u64
+    }
+    let x = v - 1u64
+    x = x | (x >> 1u64)
+    x = x | (x >> 2u64)
+    x = x | (x >> 4u64)
+    x = x | (x >> 8u64)
+    x = x | (x >> 16u64)
+    x = x | (x >> 32u64)
+    std.u64.wrapping_add(x, 1u64)
+}
+
+priv fn sm_grow_capacity(bytes: u64, limit: u64) -> u64 {
+    let limit_aligned = (limit / 16u64) * 16u64
+    let pow = sm_next_pow2_u64(bytes)
+    let cap = if pow < limit_aligned { pow } else { limit_aligned }
+    if cap < bytes { bytes } else { cap }
+}
+
+priv fn sm_pane_size(cfg: SurfaceDrops) -> [u32; 2] {
+    if cfg.weather is .Some(weather) {
+        return weather.resolution
+    }
+    if cfg.mist == 0.0f32 {
+        return [0u32, 0u32]
+    }
+    if cfg.chart is .Some(chart) {
+        let x = chart.resolution[0] - 1u32
+        let y = chart.resolution[1] - 1u32
+        let m = if x > y { x } else { y }
+        let splits = 511u32 / m
+        return [1u32 + splits * x, 1u32 + splits * y]
+    }
+    let wx = ba_fluid_gpu.clamp_f32(std.f32.ceil(cfg.width_m * 1800.0f32), 128.0f32, 512.0f32).to_u32()
+    let wy = ba_fluid_gpu.clamp_f32(std.f32.ceil(cfg.height_m * 1800.0f32), 128.0f32, 512.0f32).to_u32()
+    [wx, wy]
+}
+
+priv fn sm_encode_traces(traces: [[f32; 2]]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(traces.len() * 2u64)
+    for t in traces {
+        out.push(std.f32.to_bits(t[0]))
+        out.push(std.f32.to_bits(t[1]))
+    }
+    move out
+}
+
+priv fn sm_mesh_params_words(
+    chart_words: [u32; 20],
+    slots: u32,
+    pane_offset: u32,
+    dims: [u32; 2],
+    regular: u32,
+    weather: u32,
+    climate_x: f32,
+    climate_y: f32,
+    micro_count: u32,
+    unresolved_radius: f32,
+    nwg_x: u32,
+) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(36u64)
+    let i = 0u64
+    while i < 20u64 {
+        out.push(chart_words[i])
+        i += 1u64
+    }
+    out.push(slots)
+    out.push(pane_offset)
+    out.push(dims[0])
+    out.push(dims[1])
+    out.push(regular)
+    out.push(weather)
+    out.push(std.f32.to_bits(climate_x))
+    out.push(std.f32.to_bits(climate_y))
+    out.push(micro_count)
+    out.push(std.f32.to_bits(unresolved_radius))
+    out.push(0u32)
+    out.push(0u32)
+    out.push(nwg_x)
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+priv struct SmMeshBuffers {
+    priv positions: ba_fluid_gpu.GpuBuf
+    priv normals: ba_fluid_gpu.GpuBuf
+    priv mask: ba_fluid_gpu.GpuBuf
+    priv output_capacity: u64 = 0u64
+    priv mask_capacity: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DropletMesherVramOutputs {
+    pub positions: ba_fluid_gpu.GpuBuf
+    pub normals: ba_fluid_gpu.GpuBuf
+    pub mask: ba_fluid_gpu.GpuBuf
+    pub vertices: u32
+    pub lens_vertices: u32
+    pub pane_vertices: u32
+    pub pane: [u32; 2]
+    pub position_bytes: u64
+    pub normal_bytes: u64
+    pub mask_bytes: u64
+    pub vertex_stride_bytes: u64
+}
+
+/// Pipelines, static chart bindings and reusable output spans for a receiver.
+pub struct DropletMesher {
+    priv scope: str
+    priv chart_points: ba_fluid_gpu.GpuBuf
+    priv chart_words: [u32; 20]
+    priv capacity: u32
+    priv detail: u32
+    priv pane: [u32; 2]
+    priv extent_m: [f32; 2]
+    priv weather: Option<SurfaceWeather>
+    priv buffers: SmMeshBuffers
+    priv last_vertices: u32
+    priv last_lens: u32
+    priv last_pane: u32
+    priv last_mask_bytes: u64
+}
+
+pub fn DropletMesher.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    cfg: SurfaceDrops,
+) -> DropletMesher needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    cfg.validate()?
+    let mapping = ss_build_mapping(cfg)
+    ctx.ensure_kernel("surface_mesh", "mesh_drops")?
+    ctx.ensure_kernel("surface_mesh", "mesh_mist")?
+    let weather: Option<SurfaceWeather> = match cfg.weather {
+        .Some(w) => .Some(w.clone()),
+        .None => .None,
+    }
+    let scope = ctx.alloc_scope("sm")
+    let chart_points = ctx.alloc_buf_init(scope, "surface chart points", mapping.point_words.view_of())?
+    let positions = ctx.alloc_buf(scope, "mesh positions + clearing", 16u64)?
+    let normals = ctx.alloc_buf(scope, "mesh normals", 16u64)?
+    let mask = ctx.alloc_buf(scope, "condensation mask", 16u64)?
+    DropletMesher {
+        scope: move scope,
+        chart_points: move chart_points,
+        chart_words: mapping.chart_words,
+        capacity: cfg.count,
+        detail: cfg.subdivisions,
+        pane: sm_pane_size(cfg),
+        extent_m: [cfg.width_m, cfg.height_m],
+        weather: move weather,
+        buffers: SmMeshBuffers {
+            positions: move positions,
+            normals: move normals,
+            mask: move mask,
+            output_capacity: 16u64,
+            mask_capacity: 16u64,
+        },
+        last_vertices: 0u32,
+        last_lens: 0u32,
+        last_pane: 0u32,
+        last_mask_bytes: 0u64,
+    }
+}
+
+/// Mesh a cached or live exposure, including its optical weather state.
+pub fn DropletMesher.mesh_frame(
+    mut s: DropletMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: RainFrame,
+) -> DropMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let (mesh, _) = sm_build_mesh(
+        mut s,
+        mut ctx,
+        frame.beads.view_of(),
+        frame.traces.view_of(),
+        frame.condensation.view_of(),
+        false,
+    )?
+    move mesh
+}
+
+/// Build even a partial snapshot for a receiver without weather.
+pub fn DropletMesher.mesh(
+    mut s: DropletMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    beads: [Bead],
+) -> DropMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let empty_traces: Vec<[f32; 2]> = []
+    let empty_cond: Vec<[f32; 4]> = []
+    let (mesh, _) = sm_build_mesh(
+        mut s,
+        mut ctx,
+        beads,
+        empty_traces.view_of(),
+        empty_cond.view_of(),
+        false,
+    )?
+    move mesh
+}
+
+/// Keep the condensation clearing mask on-device. Ordinary mesh output stays
+/// available for stock export and CPU fallback.
+pub fn DropletMesher.mesh_with_atlas(
+    mut s: DropletMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    beads: [Bead],
+) -> (DropMesh, Option<ba_fluid_gpu.interop.Atlas>) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let empty_traces: Vec<[f32; 2]> = []
+    let empty_cond: Vec<[f32; 4]> = []
+    sm_build_mesh(
+        mut s,
+        mut ctx,
+        beads,
+        empty_traces.view_of(),
+        empty_cond.view_of(),
+        true,
+    )?
+}
+
+priv fn sm_build_mesh(
+    mut s: DropletMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    beads: [Bead],
+    traces: [[f32; 2]],
+    condensation: [[f32; 4]],
+    want_atlas: bool,
+) -> (DropMesh, Option<ba_fluid_gpu.interop.Atlas>) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if beads.len() > s.capacity.to_u64() {
+        fail ba_fluid_gpu.err_geom("too many surface bead records")
+    }
+    let nx = s.pane[0]
+    let ny = s.pane[1]
+    let pane_vertices64 = nx.to_u64() * ny.to_u64()
+    if pane_vertices64 > 4294967295u64 {
+        fail ba_fluid_gpu.err_overflow("surface mesh pane vertices", pane_vertices64, 4294967295u64)
+    }
+    let pane_vertices = pane_vertices64.to_u32()
+    let has_weather = s.weather is .Some(_)
+    let sites = match s.weather {
+        .Some(w) => w.condensation,
+        .None => 0u32,
+    }
+    let pixels = if has_weather { pane_vertices } else { 0u32 }
+    if traces.len() != pixels.to_u64() || condensation.len() != sites.to_u64() {
+        fail ba_fluid_gpu.err_geom("surface weather snapshot size mismatch; use mesh_frame with matching weather")
+    }
+    for t in traces {
+        if !(t[0] >= 0.0f32 && t[0] <= 1.0f32) || !(t[1] >= 0.0f32 && t[1] <= 1.0f32) {
+            fail ba_fluid_gpu.err_geom("invalid surface clearing or wetness")
+        }
+    }
+    let vertices = pane_vertices64
+    let patches = Vec.with_capacity<SmPatch>(beads.len() + condensation.len())
+    let pane_side_x = if nx > 0u32 { nx - 1u32 } else { 0u32 }
+    let pane_side_y = if ny > 0u32 { ny - 1u32 } else { 0u32 }
+    let triangles = 2u64 * pane_side_x.to_u64() * pane_side_y.to_u64()
+    if triangles > 4294967295u64 {
+        fail ba_fluid_gpu.err_overflow("surface mesh pane triangles", 2u64 * nx.to_u64() * ny.to_u64(), 4294967295u64)
+    }
+    let dense = !has_weather && s.capacity >= 2048u32
+    let bi = 0u64
+    while bi < beads.len() {
+        let bead = beads[bi]
+        if !ss_bead_finite(bead)
+            || bead.body[2] < 0.0f32
+            || (bead.body[2] > 0.0f32 && bead.body[3] <= 0.0f32)
+            || bead.trail[2] < 0.0f32
+        {
+            fail ba_fluid_gpu.err_geom("invalid surface bead record")
+        }
+        let first = (vertices - pane_vertices64).to_u32()
+        let p = sm_patch_new(first, bead, s.detail, dense)
+        let added_vertices = sm_patch_vertices(p)
+        let next_vertices = vertices + added_vertices
+        if next_vertices > 4294967295u64 {
+            fail ba_fluid_gpu.err_overflow("surface mesh vertices", next_vertices, 4294967295u64)
+        }
+        vertices = next_vertices
+        let added_triangles = sm_patch_triangles(p)
+        let next_triangles = triangles + added_triangles
+        if next_triangles > 4294967295u64 {
+            fail ba_fluid_gpu.err_overflow("surface mesh triangles", next_triangles, 4294967295u64)
+        }
+        triangles = next_triangles
+        patches.push(p)
+        bi += 1u64
+    }
+    let sides = s.detail
+    let cutoff = match s.weather {
+        .Some(w) => 0.5f32 * w.pixel_size_m,
+        .None => 0.0f32,
+    }
+    let integrate = false
+    let width = s.extent_m[0]
+    let height = s.extent_m[1]
+    let ci = 0u64
+    while ci < condensation.len() {
+        let c = condensation[ci]
+        let u = c[0]
+        let v = c[1]
+        let volume = c[2]
+        let radius = c[3]
+        let active = volume > 0.0f32
+            && std.f32.is_finite(volume)
+            && radius >= sm_next_down(0.00005f32)
+            && radius <= sm_next_up(0.0008f32)
+        if !(u >= 0.0f32 && u <= width)
+            || !(v >= 0.0f32 && v <= height)
+            || (!active && (volume != 0.0f32 || radius != 0.0f32))
+        {
+            fail ba_fluid_gpu.err_geom("invalid surface condensation site")
+        }
+        if !active {
+            ci += 1u64
+            continue
+        }
+        if radius < cutoff {
+            integrate = true
+            ci += 1u64
+            continue
+        }
+        let p = SmPatch {
+            first: (vertices - pane_vertices64).to_u32(),
+            sides: sides,
+            spans: 0u32,
+            cols: ci.to_u32(),
+        }
+        let added_vertices = sm_patch_vertices(p)
+        let next_vertices = vertices + added_vertices
+        if next_vertices > 4294967295u64 {
+            fail ba_fluid_gpu.err_overflow("surface mesh vertices", next_vertices, 4294967295u64)
+        }
+        vertices = next_vertices
+        let added_triangles = sm_patch_triangles(p)
+        let next_triangles = triangles + added_triangles
+        if next_triangles > 4294967295u64 {
+            fail ba_fluid_gpu.err_overflow("surface mesh triangles", next_triangles, 4294967295u64)
+        }
+        triangles = next_triangles
+        patches.push(p)
+        ci += 1u64
+    }
+    if vertices == 0u64 {
+        s.last_vertices = 0u32
+        s.last_lens = 0u32
+        s.last_pane = 0u32
+        s.last_mask_bytes = 0u64
+        return (DropMesh {}, .None)
+    }
+    let bytes = vertices * 16u64
+    let summary = ctx.adapter_summary()
+    let storage_cap = if summary.max_storage_buffer_binding_size > 0u64 {
+        ba_fluid_gpu.min_u64(summary.max_storage_buffer_binding_size, summary.max_buffer_size)
+    } else {
+        summary.max_buffer_size
+    }
+    let limit = ba_fluid_gpu.min_u64(storage_cap, summary.max_buffer_size / 2u64)
+    let record_bytes = beads.len() * 64u64 + condensation.len() * 16u64
+    let patches_bytes = patches.len() * 16u64
+    let traces_bytes = traces.len() * 8u64
+    let pv_at_least = if pane_vertices > 1u32 { pane_vertices } else { 1u32 }
+    let mask_bytes = if integrate {
+        traces_bytes + pixels.to_u64() * 4u64
+    } else if has_weather {
+        traces_bytes
+    } else {
+        pv_at_least.to_u64() * 4u64
+    }
+    let required = bytes
+    if record_bytes > required {
+        required = record_bytes
+    }
+    if patches_bytes > required {
+        required = patches_bytes
+    }
+    let trace_req = traces_bytes + if integrate { 4u64 * pixels.to_u64() } else { 0u64 }
+    if trace_req > required {
+        required = trace_req
+    }
+    if mask_bytes > required {
+        required = mask_bytes
+    }
+    if required > limit {
+        fail ba_fluid_gpu.err_overflow("surface mesh binding", required, limit)
+    }
+    if patches.len() > 4294967295u64 {
+        fail ba_fluid_gpu.err_overflow("surface mesh patches", patches.len(), 4294967295u64)
+    }
+    let slots = patches.len().to_u32()
+    let offset = (vertices - pane_vertices64).to_u32()
+    let area_groups = if integrate {
+        ba_fluid_gpu.div_ceil_u32(sites, 64u32)
+    } else {
+        0u32
+    }
+    let drop_total64 = slots.to_u64() + area_groups.to_u64()
+    if drop_total64 > 4294967295u64 {
+        fail ba_fluid_gpu.err_overflow("surface mesh drops groups", drop_total64, 4294967295u64)
+    }
+    let drop_total = drop_total64.to_u32()
+    let drop_groups = ba_fluid_gpu.dispatch_groups_1d(drop_total.to_u64())?
+    let climate_x = if s.weather is .Some(w) { w.dew_point_c() - w.glass_c } else { 0.0f32 }
+    let climate_y = if s.weather is .Some(w) { w.edge_cooling_c } else { 0.0f32 }
+    let weather_flag = if has_weather { 1u32 } else { 0u32 }
+    let micro_count = if integrate { sites } else { 0u32 }
+    let regular = beads.len().to_u32()
+    let params_words = sm_mesh_params_words(
+        s.chart_words,
+        slots,
+        offset,
+        s.pane,
+        regular,
+        weather_flag,
+        climate_x,
+        climate_y,
+        micro_count,
+        cutoff,
+        drop_groups.0,
+    )
+    let old_positions: Option<ba_fluid_gpu.GpuBuf> = .None
+    let old_normals: Option<ba_fluid_gpu.GpuBuf> = .None
+    let old_mask: Option<ba_fluid_gpu.GpuBuf> = .None
+    if s.buffers.output_capacity < bytes {
+        let cap = sm_grow_capacity(bytes, limit)
+        let new_positions = ctx.alloc_buf(s.scope, "mesh positions + clearing", cap)?
+        let new_normals = ctx.alloc_buf(s.scope, "mesh normals", cap)?
+        old_positions = .Some(s.buffers.positions.clone())
+        old_normals = .Some(s.buffers.normals.clone())
+        s.buffers.positions = move new_positions
+        s.buffers.normals = move new_normals
+        s.buffers.output_capacity = cap
+    }
+    if s.buffers.mask_capacity < mask_bytes {
+        let cap = sm_grow_capacity(mask_bytes, limit)
+        let new_mask = ctx.alloc_buf(s.scope, "condensation mask", cap)?
+        old_mask = .Some(s.buffers.mask.clone())
+        s.buffers.mask = move new_mask
+        s.buffers.mask_capacity = cap
+    }
+    let records_size = if record_bytes == 0u64 { 64u64 } else { record_bytes }
+    let jobs_size = if patches.len() == 0u64 { 64u64 } else { patches.len() * 16u64 }
+    let records_buf = ctx.alloc_buf(s.scope, "mesh beads and sites", records_size)?
+    let jobs_buf = ctx.alloc_buf(s.scope, "mesh patches", jobs_size)?
+    let records_words = Vec.with_capacity<u32>(beads.len() * 16u64 + condensation.len() * 4u64)
+    for b in beads {
+        ba_fluid_gpu.push_f32x4_words(mut records_words, b.body)
+        ba_fluid_gpu.push_f32x4_words(mut records_words, b.motion)
+        ba_fluid_gpu.push_f32x4_words(mut records_words, b.trail)
+        ba_fluid_gpu.push_f32x4_words(mut records_words, b.history)
+    }
+    for c in condensation {
+        ba_fluid_gpu.push_f32x4_words(mut records_words, c)
+    }
+    if !records_words.is_empty() {
+        ctx.write_range(records_buf, 0u64, records_words.view_of())?
+    }
+    let jobs_words = Vec.with_capacity<u32>(patches.len() * 4u64)
+    let pj = 0u64
+    while pj < patches.len() {
+        let p = patches[pj]
+        jobs_words.push(p.first)
+        jobs_words.push(p.sides)
+        jobs_words.push(p.spans)
+        jobs_words.push(p.cols)
+        pj += 1u64
+    }
+    if !jobs_words.is_empty() {
+        ctx.write_range(jobs_buf, 0u64, jobs_words.view_of())?
+    }
+    if integrate || has_weather {
+        let trace_words = sm_encode_traces(traces)
+        ctx.write_range(s.buffers.mask, 0u64, trace_words.view_of())?
+    }
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    if integrate {
+        batch.fill(mut ctx, s.buffers.mask, 0u32, traces_bytes, .Some(pixels.to_u64() * 4u64))?
+    } else if !has_weather {
+        batch.fill(mut ctx, s.buffers.mask, 0u32, 0u64, .Some(mask_bytes))?
+    }
+    if drop_total != 0u32 {
+        let drop_words = params_words.clone()
+        let drops_sig = ctx.ensure_kernel("surface_mesh", "mesh_drops")?
+        batch.dispatch(
+            mut ctx,
+            drops_sig,
+            drop_groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_ro_f(1u32, records_buf),
+                ba_fluid_gpu.bind_ro_u(0u32, jobs_buf),
+                ba_fluid_gpu.bind_rw_f(0u32, s.buffers.positions),
+                ba_fluid_gpu.bind_rw_f(1u32, s.buffers.normals),
+                ba_fluid_gpu.bind_rw_u(0u32, s.buffers.mask),
+            ],
+            move drop_words,
+        )?
+    }
+    let mist_groups_count = ba_fluid_gpu.div_ceil_u32(pane_vertices, 64u32)
+    if mist_groups_count != 0u32 {
+        let mist_groups = ba_fluid_gpu.dispatch_groups_1d(mist_groups_count.to_u64())?
+        let mist_sig = ctx.ensure_kernel("surface_mesh", "mesh_mist")?
+        batch.dispatch(
+            mut ctx,
+            mist_sig,
+            mist_groups,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.chart_points),
+                ba_fluid_gpu.bind_rw_f(0u32, s.buffers.positions),
+                ba_fluid_gpu.bind_rw_f(1u32, s.buffers.normals),
+                ba_fluid_gpu.bind_rw_u(0u32, s.buffers.mask),
+            ],
+            move params_words,
+        )?
+    }
+    batch.flush(mut ctx)?
+    let atlas: Option<ba_fluid_gpu.interop.Atlas> = .None
+    if want_atlas && pane_vertices != 0u32 {
+        atlas = ba_fluid_gpu.interop.Atlas.mask(mut ctx, s.buffers.positions, bytes, s.pane)?
+    }
+    let pos_words = ctx.read_range(s.buffers.positions, 0u64, bytes)?
+    let nrm_words = ctx.read_range(s.buffers.normals, 0u64, bytes)?
+    match old_positions {
+        .Some(buf) => ctx.free_buf(buf),
+        .None => {}
+    }
+    match old_normals {
+        .Some(buf) => ctx.free_buf(buf),
+        .None => {}
+    }
+    match old_mask {
+        .Some(buf) => ctx.free_buf(buf),
+        .None => {}
+    }
+    ctx.free_buf(records_buf)
+    ctx.free_buf(jobs_buf)
+    let mesh = DropMesh {
+        positions: Vec.with_capacity<[f32; 3]>(vertices),
+        normals: Vec.with_capacity<[f32; 3]>(vertices),
+        indices: Vec.with_capacity<i32>(triangles * 3u64),
+        materials: Vec.with_capacity<i32>(triangles),
+        clear: Vec.with_capacity<f32>(vertices),
+        wet: Vec.with_capacity<f32>(vertices),
+        path_m: Vec.with_capacity<f32>(vertices),
+    }
+    let pi = 0u64
+    while pi < patches.len() {
+        let p = patches[pi]
+        sm_patch_connect(p, mut mesh)
+        pi += 1u64
+    }
+    if pane_vertices != 0u32 {
+        sm_drop_pane(mut mesh, offset, nx, ny)
+    }
+    let vi = 0u64
+    while vi < vertices {
+        let base = vi * 4u64
+        mesh.positions.push([
+            std.f32.from_bits(pos_words[base]),
+            std.f32.from_bits(pos_words[base + 1u64]),
+            std.f32.from_bits(pos_words[base + 2u64]),
+        ])
+        mesh.clear.push(std.f32.from_bits(pos_words[base + 3u64]))
+        mesh.normals.push([
+            std.f32.from_bits(nrm_words[base]),
+            std.f32.from_bits(nrm_words[base + 1u64]),
+            std.f32.from_bits(nrm_words[base + 2u64]),
+        ])
+        let w = std.f32.from_bits(nrm_words[base + 3u64])
+        if vi >= offset.to_u64() {
+            mesh.path_m.push(0.0f32)
+            mesh.wet.push(w)
+        } else {
+            mesh.path_m.push(w)
+            mesh.wet.push(0.0f32)
+        }
+        vi += 1u64
+    }
+    s.last_vertices = vertices.to_u32()
+    s.last_lens = offset
+    s.last_pane = pane_vertices
+    s.last_mask_bytes = mask_bytes
+    (move mesh, move atlas)
+}
+
+pub fn DropletMesher.positions_buf(s: DropletMesher) -> ba_fluid_gpu.GpuBuf {
+    s.buffers.positions.clone()
+}
+
+pub fn DropletMesher.normals_buf(s: DropletMesher) -> ba_fluid_gpu.GpuBuf {
+    s.buffers.normals.clone()
+}
+
+pub fn DropletMesher.mask_buf(s: DropletMesher) -> ba_fluid_gpu.GpuBuf {
+    s.buffers.mask.clone()
+}
+
+pub fn DropletMesher.vram_outputs(s: DropletMesher) -> DropletMesherVramOutputs {
+    DropletMesherVramOutputs {
+        positions: s.buffers.positions.clone(),
+        normals: s.buffers.normals.clone(),
+        mask: s.buffers.mask.clone(),
+        vertices: s.last_vertices,
+        lens_vertices: s.last_lens,
+        pane_vertices: s.last_pane,
+        pane: s.pane,
+        position_bytes: s.last_vertices.to_u64() * 16u64,
+        normal_bytes: s.last_vertices.to_u64() * 16u64,
+        mask_bytes: s.last_mask_bytes,
+        vertex_stride_bytes: 16u64,
+    }
+}
+
+pub fn DropletMesher.destroy(mut s: DropletMesher, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}

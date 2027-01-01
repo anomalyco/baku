@@ -1,0 +1,1395 @@
+// Solid and turned-surface builders for ba.shape.
+// All packaged solids are bbox-centered at the origin; freeform builders keep verbatim coords.
+namespace ba_shape.solids
+
+priv fn so_f32_str(x: f32) -> str {
+    let out: str = ""
+    out.push_f32_shortest(x)
+    out
+}
+
+priv fn so_p2_eq(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[0] == b[0] && a[1] == b[1]
+}
+
+priv fn so_axis_fix(h: str) -> str {
+    "{ axis: \"${h}\" }"
+}
+
+priv fn so_solid_fix(h: str) -> str {
+    "${h}(...)"
+}
+
+priv fn so_rotate_left2(v: Vec<[f32; 2]>, start: u64) -> Vec<[f32; 2]> {
+    let n = v.len()
+    let out = Vec.with_capacity<[f32; 2]>(n)
+    for k in 0u64..n {
+        out.push(v[(start + k) % n])
+    }
+    out
+}
+
+pub fn orient_axis(mut g: ba_shape.Geometry, axis: Option<str>) fails { ba_shape.ShapeError } {
+    match axis {
+        .None => {}
+        .Some(s) => {
+            if s == "z" {
+            } else if s == "x" {
+                for i in 0u64..g.positions.len() {
+                    let p = g.positions[i]
+                    g.positions[i] = [p[2], p[0], p[1]]
+                }
+            } else if s == "y" {
+                for i in 0u64..g.positions.len() {
+                    let p = g.positions[i]
+                    g.positions[i] = [p[1], p[2], p[0]]
+                }
+            } else {
+                fail ba_shape.diag.unknown("axis", s, ["x", "y", "z"], so_axis_fix)
+            }
+        }
+    }
+}
+
+/// Turn [radius, z] points around Z.
+pub fn revolve(mut profile: Vec<[f32; 2]>, segments: u64, closed: bool, flutes: u64, flute_depth: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if profile.len() < 2u64 {
+        fail ba_shape.err("the profile has ${profile.len()} points | fix: pass at least 2 [radius, z] points")
+    }
+    for i in 0u64..profile.len() {
+        let p = profile[i]
+        let r = p[0]
+        let z = p[1]
+        if !(r >= 0.0f32 && std.f32.is_finite(r) && std.f32.is_finite(z)) {
+            let rstr = so_f32_str(r)
+            let zstr = so_f32_str(z)
+            fail ba_shape.err("profile point ${i} is [${rstr}, ${zstr}] | fix: pass a radius of 0 or more and a finite height")
+        }
+    }
+    profile.dedup()
+    if profile.len() > 0u64 && so_p2_eq(profile[0], profile[profile.len() - 1u64]) {
+        profile.truncate(profile.len() - 1u64)
+    }
+    let contour = profile.clone()
+    if !closed {
+        if contour.len() > 0u64 && contour[0][0] > 0.0f32 {
+            let next = Vec.with_capacity<[f32; 2]>(contour.len() + 1u64)
+            next.push([0.0f32, contour[0][1]])
+            for k in 0u64..contour.len() {
+                next.push(contour[k])
+            }
+            contour = next
+        }
+        if contour.len() > 0u64 {
+            let last = contour[contour.len() - 1u64]
+            if last[0] > 0.0f32 {
+                contour.push([0.0f32, last[1]])
+            }
+        }
+    }
+    let tri_res = try ba_shape.extrude.triangulate(contour.view_of())
+    match tri_res {
+        .Ok(_) => {}
+        .Err(_) => fail ba_shape.err("the profile crosses itself or encloses no area | fix: list [radius, z] points in order along the outline"),
+    }
+    so_lathe(mut profile, segments, closed, flutes, flute_depth)?
+}
+
+priv fn so_push_level(mut levels: Vec<(f32, f32)>, inset: f32, z: f32) {
+    if levels.len() == 0u64 {
+        levels.push((inset, z))
+    } else {
+        let prev = levels[levels.len() - 1u64]
+        if std.f32.abs(prev.0 - inset) + std.f32.abs(prev.1 - z) > 1e-6f32 {
+            levels.push((inset, z))
+        }
+    }
+}
+
+priv fn so_check_lathe_open(effective_n: u64, intervals: u64) fails { ba_shape.ShapeError } {
+    let bands = std.u64.checked_sub(intervals, 1u64) ?? fail ba_shape.err("revolve vertex count overflow")
+    let v_cnt = std.u64.checked_mul(effective_n, bands) ?? fail ba_shape.err("revolve vertex count overflow")
+    let v_cnt2 = std.u64.checked_add(v_cnt, 2u64) ?? fail ba_shape.err("revolve vertex count overflow")
+    let t_cnt = std.u64.checked_mul(v_cnt, 2u64) ?? fail ba_shape.err("revolve triangle count overflow")
+    ba_shape.shape.check_size(v_cnt2, t_cnt)?
+}
+
+priv fn so_check_lathe_closed(effective_n: u64, rings: u64) fails { ba_shape.ShapeError } {
+    let v_cnt = std.u64.checked_mul(effective_n, rings) ?? fail ba_shape.err("revolve vertex count overflow")
+    let t_cnt = std.u64.checked_mul(v_cnt, 2u64) ?? fail ba_shape.err("revolve triangle count overflow")
+    ba_shape.shape.check_size(v_cnt, t_cnt)?
+}
+
+priv fn so_lathe(mut profile: Vec<[f32; 2]>, n: u64, closed: bool, flutes: u64, flute_depth: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let cstate = closed
+    if profile.len() < 2u64 {
+        fail ba_shape.err("the profile has one distinct point | fix: pass at least 2 [radius, z] points")
+    }
+    if cstate {
+        let touches = 0u64
+        for i in 0u64..profile.len() {
+            if profile[i][0] == 0.0f32 {
+                touches += 1u64
+            }
+        }
+        if touches > 0u64 {
+            let found = false
+            let start = 0u64
+            for i in 0u64..profile.len() {
+                let next_i = (i + 1u64) % profile.len()
+                if profile[i][0] == 0.0f32 && profile[next_i][0] > 0.0f32 {
+                    start = i
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                fail ba_shape.err("every profile radius is 0 | fix: give at least one point a radius above 0")
+            }
+            profile = so_rotate_left2(profile, start)
+            if !(profile[profile.len() - 1u64][0] == 0.0f32) {
+                fail ba_shape.err("the closed profile touches the axis at one point | fix: give it two neighbouring points with radius 0, or keep every radius above 0")
+            }
+            cstate = false
+        }
+    }
+    if cstate {
+        if profile.len() < 3u64 {
+            fail ba_shape.err("the closed profile has fewer than 3 distinct points | fix: pass at least 3")
+        }
+    } else {
+        let first = profile[0]
+        let last = profile[profile.len() - 1u64]
+        if first[0] > 0.0f32 {
+            let next = Vec.with_capacity<[f32; 2]>(profile.len() + 1u64)
+            next.push([0.0f32, first[1]])
+            for k in 0u64..profile.len() {
+                next.push(profile[k])
+            }
+            profile = next
+        }
+        if last[0] > 0.0f32 {
+            profile.push([0.0f32, last[1]])
+        }
+        let between_ok = true
+        if profile.len() < 3u64 {
+            between_ok = false
+        } else if profile.len() >= 2u64 {
+            for k in 1u64..(profile.len() - 1u64) {
+                if !(profile[k][0] > 0.0f32) {
+                    between_ok = false
+                }
+            }
+        }
+        if !(profile.len() >= 3u64 && between_ok) {
+            fail ba_shape.err("a point between the profile ends has radius 0 | fix: use radius 0 only for the first and last points")
+        }
+    }
+    for i in 0u64..profile.len() {
+        if i + 1u64 < profile.len() && so_p2_eq(profile[i], profile[i + 1u64]) {
+            fail ba_shape.err("two neighbouring profile points are the same | fix: remove one of them")
+        }
+    }
+    let rings = profile.len() - if cstate { 0u64 } else { 1u64 }
+    let max_r = 0.0f32
+    for i in 0u64..profile.len() {
+        max_r = std.f32.max(max_r, profile[i][0])
+    }
+    let effective_n = if flutes > 0u64 && flute_depth != 0.0f32 {
+        let fl = std.u64.checked_mul(flutes, 8u64) ?? fail ba_shape.err("revolve vertex count overflow")
+        std.num.max(n, fl)
+    } else {
+        n
+    }
+    if cstate {
+        so_check_lathe_closed(effective_n, rings)?
+    } else {
+        so_check_lathe_open(effective_n, rings)?
+    }
+    let z_min = std.f32.INFINITY
+    let z_max = std.f32.NEG_INFINITY
+    for i in 0u64..profile.len() {
+        let z = profile[i][1]
+        z_min = std.f32.min(z_min, z)
+        z_max = std.f32.max(z_max, z)
+    }
+    let z_span = std.f32.max(z_max - z_min, 1e-6f32)
+    let g = ba_shape.Geometry.new()
+    let starts = Vec.with_capacity<u32>(profile.len())
+    for pi in 0u64..profile.len() {
+        let radius = profile[pi][0]
+        let z = profile[pi][1]
+        starts.push(g.positions.len().to_u32())
+        if radius == 0.0f32 {
+            g.positions.push([0.0f32, 0.0f32, z])
+        } else {
+            let t = std.f32.clamp((z - z_min) / z_span, 0.0f32, 1.0f32)
+            let env = if flutes > 0u64 && flute_depth != 0.0f32 {
+                let s = std.f32.min(t * 10.0f32, 1.0f32) * std.f32.min((1.0f32 - t) * 10.0f32, 1.0f32)
+                s * s * (3.0f32 - 2.0f32 * s)
+            } else {
+                0.0f32
+            }
+            for i in 0u64..effective_n {
+                let theta = std.f32.TAU * i.to_f32() / effective_n.to_f32()
+                let sc = std.f32.sin_cos(theta)
+                let s = sc.0
+                let c = sc.1
+                let r = radius
+                if env > 0.0f32 {
+                    let wave = std.f32.cos(theta * flutes.to_f32())
+                    let delta = flute_depth * env * wave
+                    r = std.f32.max(std.f32.max(r + delta, max_r * 0.05f32), 1e-5f32)
+                }
+                g.positions.push([r * c, r * s, z])
+            }
+        }
+    }
+    let en = effective_n.to_u32()
+    let profile_edges = profile.len() - if cstate { 0u64 } else { 1u64 }
+    for i in 0u64..profile_edges {
+        let j = (i + 1u64) % profile.len()
+        let a = starts[i]
+        let b = starts[j]
+        for k in 0u32..en {
+            let l = (k + 1u32) % en
+            if profile[i][0] == 0.0f32 {
+                g.indices.push([a, b + l, b + k])
+            } else if profile[j][0] == 0.0f32 {
+                g.indices.push([a + k, a + l, b])
+            } else {
+                g.indices.push([a + k, a + l, b + l])
+                g.indices.push([a + k, b + l, b + k])
+            }
+        }
+    }
+    ba_shape.orient(mut g)
+    g
+}
+
+priv fn so_rounded_rect_ring(w: f32, d: f32, r_in: f32, corner_segs: u64, capacity: u64) -> Vec<[f32; 2]> {
+    let r = std.f32.max(std.f32.min(std.f32.min(r_in, w * 0.499f32), d * 0.499f32), 0.0f32)
+    let hx = w * 0.5f32 - r
+    let hy = d * 0.5f32 - r
+    let pts = Vec.with_capacity<[f32; 2]>(capacity)
+    for c in 0u64..4u64 {
+        let cx: f32 = if c == 0u64 {
+            hx
+        } else if c == 1u64 {
+            -hx
+        } else if c == 2u64 {
+            -hx
+        } else {
+            hx
+        }
+        let cy: f32 = if c == 0u64 {
+            hy
+        } else if c == 1u64 {
+            hy
+        } else if c == 2u64 {
+            -hy
+        } else {
+            -hy
+        }
+        let a0 = c.to_f32() * std.f32.PI * 0.5f32
+        for k in 0u64..=corner_segs {
+            if r == 0.0f32 && k > 0u64 {
+                continue
+            }
+            let a = a0 + (std.f32.PI * 0.5f32) * (k.to_f32() / corner_segs.to_f32())
+            let p = [cx + r * std.f32.cos(a), cy + r * std.f32.sin(a)]
+            if pts.len() == 0u64 {
+                pts.push(p)
+            } else {
+                let prev = pts[pts.len() - 1u64]
+                if std.f32.hypot(prev[0] - p[0], prev[1] - p[1]) > 1e-6f32 {
+                    pts.push(p)
+                }
+            }
+        }
+    }
+    if pts.len() > 2u64 {
+        let last = pts[pts.len() - 1u64]
+        if std.f32.hypot(pts[0][0] - last[0], pts[0][1] - last[1]) <= 1e-6f32 {
+            pts.truncate(pts.len() - 1u64)
+        }
+    }
+    pts
+}
+
+priv fn so_skin_rings_closed(rings: Vec<Vec<[f32; 3]>>) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let m = rings.len()
+    if m < 2u64 {
+        fail ba_shape.err("need at least 2 rings")
+    }
+    let n = rings[0].len()
+    if n < 3u64 {
+        fail ba_shape.err("mismatched ring lengths")
+    }
+    for i in 0u64..m {
+        if rings[i].len() != n {
+            fail ba_shape.err("mismatched ring lengths")
+        }
+    }
+    let v_a = std.u64.checked_add(m, 2u64) ?? fail ba_shape.err("rbox vertex count overflow")
+    let v_b = std.u64.checked_mul(v_a, n) ?? fail ba_shape.err("rbox vertex count overflow")
+    let v_cnt = std.u64.checked_add(v_b, 2u64) ?? fail ba_shape.err("rbox vertex count overflow")
+    let t_a = std.u64.checked_mul(v_a, n) ?? fail ba_shape.err("rbox triangle count overflow")
+    let t_cnt = std.u64.checked_mul(t_a, 2u64) ?? fail ba_shape.err("rbox triangle count overflow")
+    ba_shape.shape.check_size(v_cnt, t_cnt)?
+    let g = ba_shape.Geometry.new()
+    for i in 0u64..m {
+        for k in 0u64..n {
+            g.positions.push(rings[i][k])
+        }
+    }
+    let nu = n.to_u32()
+    let ring_span = (m - 1u64).to_u32()
+    for i in 0u32..ring_span {
+        let a = i * nu
+        let b = (i + 1u32) * nu
+        for k in 0u32..nu {
+            let l = (k + 1u32) % nu
+            g.indices.push([a + k, a + l, b + l])
+            g.indices.push([a + k, b + l, b + k])
+        }
+    }
+    let sum_x = 0.0f32
+    let sum_y = 0.0f32
+    for k in 0u64..n {
+        sum_x += rings[0][k][0]
+        sum_y += rings[0][k][1]
+    }
+    let bot_c: [f32; 3] = [sum_x / n.to_f32(), sum_y / n.to_f32(), rings[0][0][2]]
+    let tsum_x = 0.0f32
+    let tsum_y = 0.0f32
+    for k in 0u64..n {
+        tsum_x += rings[m - 1u64][k][0]
+        tsum_y += rings[m - 1u64][k][1]
+    }
+    let top_c: [f32; 3] = [tsum_x / n.to_f32(), tsum_y / n.to_f32(), rings[m - 1u64][0][2]]
+    let bi_ring = g.positions.len().to_u32()
+    for k in 0u64..n {
+        let p = rings[0][k]
+        g.positions.push([
+            bot_c[0] + (p[0] - bot_c[0]) * 0.96f32,
+            bot_c[1] + (p[1] - bot_c[1]) * 0.96f32,
+            bot_c[2],
+        ])
+    }
+    let ti_ring = g.positions.len().to_u32()
+    for k in 0u64..n {
+        let p = rings[m - 1u64][k]
+        g.positions.push([
+            top_c[0] + (p[0] - top_c[0]) * 0.96f32,
+            top_c[1] + (p[1] - top_c[1]) * 0.96f32,
+            top_c[2],
+        ])
+    }
+    let bi = g.positions.len().to_u32()
+    g.positions.push(bot_c)
+    let ti = g.positions.len().to_u32()
+    g.positions.push(top_c)
+    let top_off = ((m - 1u64) * n).to_u32()
+    for k in 0u32..nu {
+        let l = (k + 1u32) % nu
+        g.indices.push([l, k, bi_ring + k])
+        g.indices.push([l, bi_ring + k, bi_ring + l])
+        g.indices.push([bi, bi_ring + l, bi_ring + k])
+        g.indices.push([top_off + k, top_off + l, ti_ring + l])
+        g.indices.push([top_off + k, ti_ring + l, ti_ring + k])
+        g.indices.push([ti, ti_ring + k, ti_ring + l])
+    }
+    ba_shape.orient(mut g)
+    g
+}
+
+/// Rounded box supporting scalar radius or independent {xy, top, bottom} rolled edges.
+priv fn so_rbox(w: f32, d: f32, h: f32, r_val: ba_shape.Value, segs: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if ba_shape.Value.is_object(r_val) {
+        match ba_shape.Value.get(r_val, "xz") {
+            .Some(xz) => {
+                let inner = ba_shape.Value.obj()
+                inner.set("xy", move xz)
+                match ba_shape.Value.get(r_val, "front") {
+                    .Some(f) => inner.set("bottom", move f),
+                    .None => {}
+                }
+                match ba_shape.Value.get(r_val, "back") {
+                    .Some(b) => inner.set("top", move b),
+                    .None => {}
+                }
+                match ba_shape.Value.get(r_val, "top") {
+                    .Some(t) => {
+                        if !ba_shape.Value.contains_key(inner, "top") {
+                            inner.set("top", move t)
+                        }
+                    }
+                    .None => {}
+                }
+                match ba_shape.Value.get(r_val, "bottom") {
+                    .Some(b) => {
+                        if !ba_shape.Value.contains_key(inner, "bottom") {
+                            inner.set("bottom", move b)
+                        }
+                    }
+                    .None => {}
+                }
+                let g = so_rbox(w, h, d, inner, segs)?
+                for i in 0u64..g.positions.len() {
+                    let p = g.positions[i]
+                    let y = p[1]
+                    let z = p[2]
+                    g.positions[i] = [p[0], -z, y]
+                }
+                ba_shape.orient(mut g)
+                return g
+            }
+            .None => {}
+        }
+        match ba_shape.Value.get(r_val, "yz") {
+            .Some(yz) => {
+                let inner = ba_shape.Value.obj()
+                inner.set("xy", move yz)
+                match ba_shape.Value.get(r_val, "left") {
+                    .Some(l) => inner.set("bottom", move l),
+                    .None => {}
+                }
+                match ba_shape.Value.get(r_val, "right") {
+                    .Some(r) => inner.set("top", move r),
+                    .None => {}
+                }
+                match ba_shape.Value.get(r_val, "top") {
+                    .Some(t) => {
+                        if !ba_shape.Value.contains_key(inner, "top") {
+                            inner.set("top", move t)
+                        }
+                    }
+                    .None => {}
+                }
+                match ba_shape.Value.get(r_val, "bottom") {
+                    .Some(b) => {
+                        if !ba_shape.Value.contains_key(inner, "bottom") {
+                            inner.set("bottom", move b)
+                        }
+                    }
+                    .None => {}
+                }
+                let g = so_rbox(h, d, w, inner, segs)?
+                for i in 0u64..g.positions.len() {
+                    let p = g.positions[i]
+                    let x = p[0]
+                    let z = p[2]
+                    g.positions[i] = [z, p[1], -x]
+                }
+                ba_shape.orient(mut g)
+                return g
+            }
+            .None => {}
+        }
+    }
+    let r_xy = 0.0f32
+    let r_top = 0.0f32
+    let r_bot = 0.0f32
+    if ba_shape.Value.is_object(r_val) {
+        match ba_shape.Value.get(r_val, "xy") {
+            .Some(v) => r_xy = ba_shape.shape.num(v, "r.xy")?,
+            .None => {}
+        }
+        match ba_shape.Value.get(r_val, "top") {
+            .Some(v) => r_top = ba_shape.shape.num(v, "r.top")?,
+            .None => {}
+        }
+        match ba_shape.Value.get(r_val, "bottom") {
+            .Some(v) => r_bot = ba_shape.shape.num(v, "r.bottom")?,
+            .None => {}
+        }
+    } else {
+        let r = ba_shape.shape.num(r_val, "radius")?
+        r_xy = r
+        r_top = r
+        r_bot = r
+    }
+    if !(r_xy >= 0.0f32 && r_top >= 0.0f32 && r_bot >= 0.0f32) {
+        fail ba_shape.err("rbox radii must be nonnegative")
+    }
+    if r_xy == 0.0f32 && r_top == 0.0f32 && r_bot == 0.0f32 {
+        let g = ba_shape.unit_cube()
+        for i in 0u64..g.positions.len() {
+            let p = g.positions[i]
+            g.positions[i] = [p[0] * w, p[1] * d, p[2] * h]
+        }
+        return g
+    }
+    let max_xy = std.f32.min(w, d) * 0.495f32
+    if r_xy > max_xy {
+        let rstr = so_f32_str(r_xy)
+        let maxstr = std.text.fmt_f32_fixed(max_xy, 4u64)
+        if ba_shape.Value.is_object(r_val) && d < w * 0.3f32 && r_xy <= std.f32.min(w, h) * 0.48f32 {
+            let msg = "rbox xy radius ${rstr} exceeds half shortest horizontal side (${maxstr})"
+            let help = "for a thin front-facing upright panel use { xz: r } (or { yz: r } for side-facing)"
+            let wstr = so_f32_str(w)
+            let dstr = so_f32_str(d)
+            let hstr = so_f32_str(h)
+            let fix = "rbox(${wstr}, ${dstr}, ${hstr}, { xz: ${rstr} })"
+            fail ba_shape.diag.err(msg, .Some(rstr), help, .Some(fix))
+        }
+        let safe = std.f32.max(max_xy * 0.92f32, 1e-5f32)
+        let msg = "rbox radius ${rstr} exceeds half shortest horizontal side (${maxstr})"
+        let help = "radius must be <= ${maxstr} (for upright panels pass { xz: r } or { yz: r })"
+        let wstr = so_f32_str(w)
+        let dstr = so_f32_str(d)
+        let hstr = so_f32_str(h)
+        let safestr = std.text.fmt_f32_fixed(safe, 5u64)
+        let fix = "rbox(${wstr}, ${dstr}, ${hstr}, ${safestr})"
+        fail ba_shape.diag.err(msg, .Some(rstr), help, .Some(fix))
+    }
+    if !(r_top + r_bot < h * 0.99f32) {
+        let sumstr = std.text.fmt_f32_fixed(r_top + r_bot, 4u64)
+        let hstr = std.text.fmt_f32_fixed(h, 4u64)
+        fail ba_shape.err("rbox top+bottom radii (${sumstr}) exceed height (${hstr})")
+    }
+    if std.f32.abs(r_xy - r_top) < 1e-6f32 && std.f32.abs(r_xy - r_bot) < 1e-6f32 {
+        let g = ba_shape.unit_cube()
+        for i in 0u64..g.positions.len() {
+            let p = g.positions[i]
+            g.positions[i] = [p[0] * w, p[1] * d, p[2] * h]
+        }
+        return ba_shape.round.rounded(g, r_xy, std.num.max(segs, 2u64))?
+    }
+    let cseg = std.num.max(segs, 2u64)
+    let rseg = std.num.max(segs / 2u64, 2u64)
+    let corner_plus = std.u64.checked_add(cseg, 1u64) ?? fail ba_shape.err("rbox vertex count overflow")
+    let ring_cap = std.u64.checked_mul(4u64, corner_plus) ?? fail ba_shape.err("rbox vertex count overflow")
+    let bot_levels = if r_bot > 0.0f32 {
+        std.u64.checked_add(rseg, 1u64) ?? fail ba_shape.err("rbox vertex count overflow")
+    } else {
+        1u64
+    }
+    let top_levels = if r_top > 0.0f32 {
+        std.u64.checked_add(rseg, 1u64) ?? fail ba_shape.err("rbox vertex count overflow")
+    } else {
+        1u64
+    }
+    let levels_max = std.u64.checked_add(bot_levels, top_levels) ?? fail ba_shape.err("rbox vertex count overflow")
+    let ring_rows = std.u64.checked_add(levels_max, 2u64) ?? fail ba_shape.err("rbox vertex count overflow")
+    let rbox_verts = std.u64.checked_mul(ring_rows, ring_cap) ?? fail ba_shape.err("rbox vertex count overflow")
+    let rbox_verts2 = std.u64.checked_add(rbox_verts, 2u64) ?? fail ba_shape.err("rbox vertex count overflow")
+    let rbox_tris = std.u64.checked_mul(rbox_verts, 2u64) ?? fail ba_shape.err("rbox triangle count overflow")
+    ba_shape.shape.check_size(rbox_verts2, rbox_tris)?
+    let levels = Vec.new<(f32, f32)>()
+    if r_bot > 0.0f32 {
+        for i in 0u64..=rseg {
+            let a = (std.f32.PI * 0.5f32) * (i.to_f32() / rseg.to_f32())
+            so_push_level(mut levels, r_bot * (1.0f32 - std.f32.sin(a)), -h * 0.5f32 + r_bot * (1.0f32 - std.f32.cos(a)))
+        }
+    } else {
+        so_push_level(mut levels, 0.0f32, -h * 0.5f32)
+    }
+    if r_top > 0.0f32 {
+        for i in 0u64..=rseg {
+            let a = (std.f32.PI * 0.5f32) * (i.to_f32() / rseg.to_f32())
+            so_push_level(mut levels, r_top * (1.0f32 - std.f32.cos(a)), h * 0.5f32 - r_top * (1.0f32 - std.f32.sin(a)))
+        }
+    } else {
+        so_push_level(mut levels, 0.0f32, h * 0.5f32)
+    }
+    let rings = Vec.with_capacity<Vec<[f32; 3]>>(levels.len())
+    for li in 0u64..levels.len() {
+        let inset = levels[li].0
+        let z = levels[li].1
+        let rw = std.f32.max(w - 2.0f32 * inset, 1e-4f32)
+        let rd = std.f32.max(d - 2.0f32 * inset, 1e-4f32)
+        let min_side = std.f32.min(rw, rd)
+        let floor_r = if r_xy == 0.0f32 {
+            min_side * 0.005f32
+        } else {
+            min_side * 0.02f32
+        }
+        let rr = std.f32.min(std.f32.max(r_xy - inset * 0.6f32, floor_r), min_side * 0.49f32)
+        let flat = so_rounded_rect_ring(rw, rd, rr, cseg, ring_cap)
+        let ring = Vec.with_capacity<[f32; 3]>(flat.len())
+        for k in 0u64..flat.len() {
+            ring.push([flat[k][0], flat[k][1], z])
+        }
+        rings.push(ring)
+    }
+    let n = rings[0].len()
+    let uniform = Vec.with_capacity<Vec<[f32; 3]>>(rings.len())
+    for ri in 0u64..rings.len() {
+        let rlen = rings[ri].len()
+        let ur = Vec.with_capacity<[f32; 3]>(n)
+        if rlen == n {
+            for k in 0u64..n {
+                ur.push(rings[ri][k])
+            }
+        } else {
+            for k in 0u64..n {
+                let idx = k * rlen / n
+                ur.push(rings[ri][idx])
+            }
+        }
+        uniform.push(ur)
+    }
+    so_skin_rings_closed(uniform)?
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SoCushionKey {
+    priv x: i32 = 0
+    priv y: i32 = 0
+    priv z: i32 = 0
+}
+
+priv fn so_sp(x: f32, e: f32) -> f32 {
+    std.f32.signum(x) * std.f32.pow(std.f32.abs(x), e)
+}
+
+priv fn so_cushion_vert(
+    mut positions: Vec<[f32; 3]>,
+    mut map: Map<SoCushionKey, u32>,
+    ix: i32,
+    iy: i32,
+    iz: i32,
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    w: f32,
+    d: f32,
+    h: f32,
+    puff: f32,
+    bottom_flat: bool,
+    e_xy: f32,
+    e_z: f32,
+) -> u32 {
+    let key = SoCushionKey { x: ix, y: iy, z: iz }
+    match map.lookup(key) {
+        .Some(id) => return id,
+        .None => {}
+    }
+    let ux = ix.to_f32() / nx.to_f32() * 2.0f32 - 1.0f32
+    let uy = iy.to_f32() / ny.to_f32() * 2.0f32 - 1.0f32
+    let uz = iz.to_f32() / nz.to_f32() * 2.0f32 - 1.0f32
+    let x2 = ux * ux
+    let y2 = uy * uy
+    let z2 = uz * uz
+    let sx = ux * std.f32.sqrt(std.f32.max(1.0f32 - y2 * 0.5f32 - z2 * 0.5f32 + y2 * z2 / 3.0f32, 0.0f32))
+    let sy = uy * std.f32.sqrt(std.f32.max(1.0f32 - z2 * 0.5f32 - x2 * 0.5f32 + z2 * x2 / 3.0f32, 0.0f32))
+    let sz = uz * std.f32.sqrt(std.f32.max(1.0f32 - x2 * 0.5f32 - y2 * 0.5f32 + x2 * y2 / 3.0f32, 0.0f32))
+    let px = so_sp(sx, e_xy) * (w * 0.5f32)
+    let py = so_sp(sy, e_xy) * (d * 0.5f32)
+    let pz0 = so_sp(sz, e_z) * (h * 0.5f32)
+    let edge_t = std.f32.max(1.0f32 - std.f32.min(std.f32.abs(ux) * std.f32.abs(ux) + std.f32.abs(uy) * std.f32.abs(uy), 1.0f32), 0.0f32)
+    let pz = pz0
+    if pz > 0.0f32 {
+        pz += h * 0.14f32 * std.f32.clamp(puff, 0.0f32, 1.0f32) * edge_t
+    } else if bottom_flat {
+        pz = std.f32.max(-h * 0.5f32, pz * 0.25f32 - h * 0.375f32)
+    } else {
+        pz -= h * 0.10f32 * std.f32.clamp(puff, 0.0f32, 1.0f32) * edge_t
+    }
+    let id = positions.len().to_u32()
+    positions.push([px, py, pz])
+    map.insert(key, id)
+    id
+}
+
+priv fn so_cushion(w: f32, d: f32, h: f32, puff: f32, bottom_flat: bool, segs: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let n = std.num.max(segs, 6u64)
+    let nx = n
+    let ny = n
+    let nz = std.num.max(n / 3u64, 4u64)
+    let q_xy = std.u64.checked_mul(nx, ny) ?? fail ba_shape.err("cushion vertex count overflow")
+    let q_xz = std.u64.checked_mul(nx, nz) ?? fail ba_shape.err("cushion vertex count overflow")
+    let q_yz = std.u64.checked_mul(ny, nz) ?? fail ba_shape.err("cushion vertex count overflow")
+    let q_xy_xz = std.u64.checked_add(q_xy, q_xz) ?? fail ba_shape.err("cushion vertex count overflow")
+    let q = std.u64.checked_add(q_xy_xz, q_yz) ?? fail ba_shape.err("cushion vertex count overflow")
+    let v_cnt = std.u64.checked_add(std.u64.checked_mul(2u64, q) ?? fail ba_shape.err("cushion vertex count overflow"), 2u64) ?? fail ba_shape.err("cushion vertex count overflow")
+    let t_cnt = std.u64.checked_mul(4u64, q) ?? fail ba_shape.err("cushion triangle count overflow")
+    ba_shape.shape.check_size(v_cnt, t_cnt)?
+    let max_i = std.i32.MAX.to_u64()
+    if nx > max_i || ny > max_i || nz > max_i {
+        fail ba_shape.err("cushion vertex count overflow")
+    }
+    let positions = Vec.new<[f32; 3]>()
+    let map = Map.new<SoCushionKey, u32>()
+    let indices = Vec.new<[u32; 3]>()
+    let e_xy = std.f32.clamp(0.38f32 + std.f32.clamp(puff, 0.0f32, 1.0f32) * 0.28f32, 0.25f32, 0.85f32)
+    let e_z = std.f32.clamp(0.42f32 + std.f32.clamp(puff, 0.0f32, 1.0f32) * 0.35f32, 0.25f32, 0.90f32)
+    let nxi = nx.to_i32()
+    let nyi = ny.to_i32()
+    let nzi = nz.to_i32()
+    for i in 0i32..nxi {
+        for j in 0i32..nyi {
+            let a = so_cushion_vert(mut positions, mut map, i, j, nzi, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let b = so_cushion_vert(mut positions, mut map, i + 1i32, j, nzi, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let c = so_cushion_vert(mut positions, mut map, i + 1i32, j + 1i32, nzi, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let dd = so_cushion_vert(mut positions, mut map, i, j + 1i32, nzi, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            indices.push([a, b, c])
+            indices.push([a, c, dd])
+            let a2 = so_cushion_vert(mut positions, mut map, i, j, 0i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let b2 = so_cushion_vert(mut positions, mut map, i, j + 1i32, 0i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let c2 = so_cushion_vert(mut positions, mut map, i + 1i32, j + 1i32, 0i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let d2 = so_cushion_vert(mut positions, mut map, i + 1i32, j, 0i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            indices.push([a2, b2, c2])
+            indices.push([a2, c2, d2])
+        }
+    }
+    for i in 0i32..nxi {
+        for k in 0i32..nzi {
+            let a = so_cushion_vert(mut positions, mut map, i, 0i32, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let b = so_cushion_vert(mut positions, mut map, i + 1i32, 0i32, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let c = so_cushion_vert(mut positions, mut map, i + 1i32, 0i32, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let dd = so_cushion_vert(mut positions, mut map, i, 0i32, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            indices.push([a, b, c])
+            indices.push([a, c, dd])
+            let a2 = so_cushion_vert(mut positions, mut map, i, nyi, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let b2 = so_cushion_vert(mut positions, mut map, i, nyi, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let c2 = so_cushion_vert(mut positions, mut map, i + 1i32, nyi, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let d2 = so_cushion_vert(mut positions, mut map, i + 1i32, nyi, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            indices.push([a2, b2, c2])
+            indices.push([a2, c2, d2])
+        }
+    }
+    for j in 0i32..nyi {
+        for k in 0i32..nzi {
+            let a = so_cushion_vert(mut positions, mut map, 0i32, j, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let b = so_cushion_vert(mut positions, mut map, 0i32, j, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let c = so_cushion_vert(mut positions, mut map, 0i32, j + 1i32, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let dd = so_cushion_vert(mut positions, mut map, 0i32, j + 1i32, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            indices.push([a, b, c])
+            indices.push([a, c, dd])
+            let a2 = so_cushion_vert(mut positions, mut map, nxi, j, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let b2 = so_cushion_vert(mut positions, mut map, nxi, j + 1i32, k, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let c2 = so_cushion_vert(mut positions, mut map, nxi, j + 1i32, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            let d2 = so_cushion_vert(mut positions, mut map, nxi, j, k + 1i32, nx, ny, nz, w, d, h, puff, bottom_flat, e_xy, e_z)
+            indices.push([a2, b2, c2])
+            indices.push([a2, c2, d2])
+        }
+    }
+    let g = ba_shape.Geometry { positions: positions, indices: indices }
+    let (lo, hi) = ba_shape.shape.bounds(g)
+    let mid = math.Vec3.scale(math.Vec3.add(lo, hi), 0.5f32)
+    let cur = math.Vec3.sub(hi, lo)
+    let sx = w / std.f32.max(cur.x, 1e-6f32)
+    let sy = d / std.f32.max(cur.y, 1e-6f32)
+    let sz = h / std.f32.max(cur.z, 1e-6f32)
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        g.positions[i] = [
+            (p[0] - mid.x) * sx,
+            (p[1] - mid.y) * sy,
+            (p[2] - mid.z) * sz,
+        ]
+    }
+    ba_shape.orient(mut g)
+    g
+}
+
+priv fn so_gear(teeth: u64, module: f32, h: f32, bore: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let r_pitch = module * teeth.to_f32() * 0.5f32
+    let r_add = r_pitch + module
+    let r_ded = std.f32.max(r_pitch - 1.25f32 * module, module * 0.5f32)
+    if !(bore < r_ded * 0.9f32) {
+        let bstr = so_f32_str(bore)
+        let rded = std.text.fmt_f32_fixed(r_ded, 4u64)
+        fail ba_shape.err("gear bore (${bstr}) must be smaller than root radius (${rded})")
+    }
+    let outer_n = std.u64.checked_mul(teeth, 5u64) ?? fail ba_shape.err("gear vertex count overflow")
+    let bore_n = if bore > 0.0f32 {
+        let bore_twice = std.u64.checked_mul(teeth, 2u64) ?? fail ba_shape.err("gear vertex count overflow")
+        std.num.max(bore_twice, 16u64)
+    } else {
+        0u64
+    }
+    let profile_n = std.u64.checked_add(outer_n, bore_n) ?? fail ba_shape.err("gear vertex count overflow")
+    let prism_verts = std.u64.checked_mul(profile_n, 2u64) ?? fail ba_shape.err("gear vertex count overflow")
+    let prism_tris = std.u64.checked_mul(profile_n, 4u64) ?? fail ba_shape.err("gear triangle count overflow")
+    ba_shape.shape.check_size(prism_verts, prism_tris)?
+    let outer = Vec.new<ba_shape.Value>()
+    for i in 0u64..teeth {
+        let base = std.f32.TAU * i.to_f32() / teeth.to_f32()
+        let step = std.f32.TAU / teeth.to_f32()
+        let fracs: [[f32; 2]; 5] = [
+            [0.0f32, r_ded],
+            [0.18f32, r_ded],
+            [0.30f32, r_add],
+            [0.58f32, r_add],
+            [0.70f32, r_ded],
+        ]
+        for k in 0u64..5u64 {
+            let frac = fracs[k][0]
+            let r = fracs[k][1]
+            let a = base + step * frac
+            outer.push(ba_shape.Value.vec2([r * std.f32.cos(a), r * std.f32.sin(a)]))
+        }
+    }
+    let opts = ba_shape.Value.obj()
+    if bore > 0.0f32 {
+        let segs = bore_n
+        let hole = Vec.with_capacity<ba_shape.Value>(segs)
+        let idx = segs
+        while idx > 0u64 {
+            idx -= 1u64
+            let a = std.f32.TAU * idx.to_f32() / segs.to_f32()
+            hole.push(ba_shape.Value.vec2([bore * std.f32.cos(a), bore * std.f32.sin(a)]))
+        }
+        let holes = Vec.with_capacity<ba_shape.Value>(1u64)
+        holes.push(ba_shape.Value.arr(move hole))
+        opts.set("holes", ba_shape.Value.arr(move holes))
+    }
+    let args = Vec.with_capacity<ba_shape.Value>(3u64)
+    args.push(ba_shape.Value.arr(move outer))
+    args.push(ba_shape.Value.f32(-h * 0.5f32))
+    args.push(ba_shape.Value.f32(h * 0.5f32))
+    ba_shape.extrude.build(args.view_of(), opts)?
+}
+
+priv fn so_strut(a: math.Vec3, b: math.Vec3, r: f32, segs: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let diff = math.Vec3.sub(b, a)
+    let len = math.Vec3.length(diff)
+    if !(len > 1e-6f32) {
+        fail ba_shape.err("strut endpoints must be distinct")
+    }
+    let profile = Vec.with_capacity<[f32; 2]>(2u64)
+    profile.push([r, -len * 0.5f32])
+    profile.push([r, len * 0.5f32])
+    let g = so_lathe(mut profile, segs, false, 0u64, 0.0f32)?
+    let dir = math.Vec3.scale(diff, 1.0f32 / len)
+    let q = math.Quat.from_rotation_arc(math.Vec3.Z, dir)
+    let mid = math.Vec3.scale(math.Vec3.add(a, b), 0.5f32)
+    for i in 0u64..g.positions.len() {
+        let p = ba_shape.v3_from_arr(g.positions[i])
+        let rotated = math.Quat.mul_vec3(q, p)
+        g.positions[i] = ba_shape.v3_to_arr(math.Vec3.add(mid, rotated))
+    }
+    ba_shape.orient(mut g)
+    g
+}
+
+priv fn so_wedge(w: f32, d: f32, h: f32) -> ba_shape.Geometry {
+    let hx = w * 0.5f32
+    let hy = d * 0.5f32
+    let hz = h * 0.5f32
+    let positions = Vec.with_capacity<[f32; 3]>(6u64)
+    positions.push([-hx, -hy, -hz])
+    positions.push([hx, -hy, -hz])
+    positions.push([hx, hy, -hz])
+    positions.push([-hx, hy, -hz])
+    positions.push([hx, hy, hz])
+    positions.push([-hx, hy, hz])
+    let indices = Vec.with_capacity<[u32; 3]>(8u64)
+    indices.push([0u32, 3u32, 2u32])
+    indices.push([0u32, 2u32, 1u32])
+    indices.push([3u32, 5u32, 4u32])
+    indices.push([3u32, 4u32, 2u32])
+    indices.push([0u32, 1u32, 4u32])
+    indices.push([0u32, 4u32, 5u32])
+    indices.push([0u32, 5u32, 3u32])
+    indices.push([1u32, 2u32, 4u32])
+    let g = ba_shape.Geometry { positions: positions, indices: indices }
+    ba_shape.orient(mut g)
+    g
+}
+
+priv fn so_sheet(grid_val: ba_shape.Value, thickness: f32, wrap_u: bool) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if !ba_shape.Value.is_array(grid_val) {
+        fail ba_shape.err("sheet expects a 2D array of [x,y,z] points")
+    }
+    let m = ba_shape.Value.len(grid_val)
+    if m < 2u64 {
+        fail ba_shape.err("sheet needs at least 2 rows")
+    }
+    let pts = Vec.with_capacity<Vec<[f32; 3]>>(m)
+    let n = 0u64
+    for ri in 0u64..m {
+        let row = ba_shape.Value.at_or_null(grid_val, ri)
+        if !ba_shape.Value.is_array(row) {
+            fail ba_shape.err("sheet row ${ri} must be an array")
+        }
+        let cols_len = ba_shape.Value.len(row)
+        if ri == 0u64 {
+            n = cols_len
+            let need = 2u64 + if wrap_u { 1u64 } else { 0u64 }
+            if !(n >= need) {
+                fail ba_shape.err("sheet needs at least 2 columns")
+            }
+        } else if cols_len != n {
+            fail ba_shape.err("sheet row ${ri} has mismatched column count")
+        }
+        let r = Vec.with_capacity<[f32; 3]>(cols_len)
+        for c in 0u64..cols_len {
+            let item = ba_shape.Value.at_or_null(row, c)
+            r.push(ba_shape.v3_to_arr(ba_shape.shape.point(item, "sheet point")?))
+        }
+        pts.push(r)
+    }
+    let mn = std.u64.checked_mul(m, n) ?? fail ba_shape.err("sheet vertex count overflow")
+    let verts = std.u64.checked_mul(mn, 2u64) ?? fail ba_shape.err("sheet vertex count overflow")
+    let tris = std.u64.checked_mul(mn, 4u64) ?? fail ba_shape.err("sheet triangle count overflow")
+    ba_shape.shape.check_size(verts, tris)?
+    let positions = Vec.with_capacity<[f32; 3]>(mn)
+    for ri in 0u64..pts.len() {
+        for k in 0u64..pts[ri].len() {
+            positions.push(pts[ri][k])
+        }
+    }
+    let indices = Vec.new<[u32; 3]>()
+    let u_end = if wrap_u { n } else { n - 1u64 }
+    for i in 0u64..(m - 1u64) {
+        let a = (i * n).to_u32()
+        let b = ((i + 1u64) * n).to_u32()
+        for j in 0u64..u_end {
+            let k = ((j + 1u64) % n).to_u32()
+            let ju = j.to_u32()
+            indices.push([a + ju, a + k, b + k])
+            indices.push([a + ju, b + k, b + ju])
+        }
+    }
+    let base = ba_shape.Geometry { positions: positions, indices: indices }
+    if thickness <= 0.0f32 {
+        return base
+    }
+    let args = Vec.with_capacity<ba_shape.Value>(1u64)
+    args.push(ba_shape.Value.f32(thickness))
+    ba_shape.modify.apply(base, "solidify", args.view_of(), ba_shape.Value.obj())?
+}
+
+priv fn so_opt_num_strict(o: ba_shape.Value, key: str, default: f32) -> f32 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(o, key) {
+        .Some(v) => ba_shape.shape.num(v, key)?,
+        .None => default,
+    }
+}
+
+priv fn so_opt_positive_strict(o: ba_shape.Value, key: str, default: f32) -> f32 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(o, key) {
+        .Some(v) => ba_shape.shape.positive(v, key)?,
+        .None => default,
+    }
+}
+
+priv fn so_opt_bool_default(o: ba_shape.Value, key: str, default: bool) -> bool {
+    match ba_shape.Value.get(o, key) {
+        .Some(v) => match ba_shape.Value.as_bool(v) {
+            .Some(b) => b,
+            .None => default,
+        },
+        .None => default,
+    }
+}
+
+priv fn so_arg(a: [ba_shape.Value], index: u64, label: str) -> ba_shape.Value fails { ba_shape.ShapeError } {
+    if index >= a.len() {
+        fail ba_shape.err("${label}: missing argument")
+    }
+    a[index].clone()
+}
+
+priv fn so_need(a: [ba_shape.Value], min: u64, kind: str) fails { ba_shape.ShapeError } {
+    if a.len() < min {
+        fail ba_shape.err("${kind}: missing required positional arguments")
+    }
+}
+
+priv fn so_eq_ascii_ci(s: str, lower: str) -> bool {
+    if s.len() != lower.len() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let a = s.byte(i)
+        let ax = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        if ax != lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn build(kind: str, a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let n = ba_shape.shape.count(ba_shape.Value.get_or_null(o, "segs"), 48u64, 3u64, std.u64.MAX, "segs")?
+    let rings = ba_shape.shape.count(ba_shape.Value.get_or_null(o, "rings"), 24u64, 3u64, std.u64.MAX, "rings")?
+    if kind == "box" {
+        so_need(a, 1u64, "box")?
+        let sx = ba_shape.shape.positive(a[0], "width")?
+        let sy = if a.len() > 1u64 {
+            ba_shape.shape.positive(a[1], "depth")?
+        } else {
+            sx
+        }
+        let sz = if a.len() > 2u64 {
+            ba_shape.shape.positive(a[2], "height")?
+        } else {
+            sy
+        }
+        let g = ba_shape.unit_cube()
+        for i in 0u64..g.positions.len() {
+            let p = g.positions[i]
+            g.positions[i] = [p[0] * sx, p[1] * sy, p[2] * sz]
+        }
+        return g
+    }
+    if kind == "plane" {
+        so_need(a, 1u64, "plane")?
+        let sx = ba_shape.shape.positive(a[0], "width")?
+        let sy = if a.len() > 1u64 {
+            ba_shape.shape.positive(a[1], "depth")?
+        } else {
+            sx
+        }
+        let nx = if !ba_shape.Value.is_null(ba_shape.Value.get_or_null(o, "nx")) {
+            ba_shape.shape.count(ba_shape.Value.get_or_null(o, "nx"), 1u64, 1u64, std.u64.MAX, "nx")?
+        } else {
+            ba_shape.shape.count(ba_shape.Value.get_or_null(o, "segs"), 1u64, 1u64, std.u64.MAX, "segs")?
+        }
+        let ny = if !ba_shape.Value.is_null(ba_shape.Value.get_or_null(o, "ny")) {
+            ba_shape.shape.count(ba_shape.Value.get_or_null(o, "ny"), 1u64, 1u64, std.u64.MAX, "ny")?
+        } else {
+            ba_shape.shape.count(ba_shape.Value.get_or_null(o, "segs"), 1u64, 1u64, std.u64.MAX, "segs")?
+        }
+        if nx == 1u64 && ny == 1u64 {
+            let g = ba_shape.unit_plane()
+            for i in 0u64..g.positions.len() {
+                let p = g.positions[i]
+                g.positions[i] = [p[0] * sx, p[1] * sy, p[2]]
+            }
+            return g
+        }
+        let vx = std.u64.checked_add(nx, 1u64) ?? fail ba_shape.err("plane nx overflow")
+        let vy = std.u64.checked_add(ny, 1u64) ?? fail ba_shape.err("plane ny overflow")
+        let total_v = std.u64.checked_mul(vx, vy) ?? fail ba_shape.err("plane vertex count overflow")
+        if total_v > std.u32.MAX.to_u64() {
+            fail ba_shape.err("plane exceeds u32 vertex index space")
+        }
+        let positions = Vec.with_capacity<[f32; 3]>(total_v)
+        for iy in 0u64..vy {
+            let y = -0.5f32 * sy + (iy.to_f32() / ny.to_f32()) * sy
+            for ix in 0u64..vx {
+                let x = -0.5f32 * sx + (ix.to_f32() / nx.to_f32()) * sx
+                positions.push([x, y, 0.0f32])
+            }
+        }
+        let indices = Vec.with_capacity<[u32; 3]>(nx * ny * 2u64)
+        for iy in 0u64..ny {
+            for ix in 0u64..nx {
+                let i0 = (iy * vx + ix).to_u32()
+                let i1 = i0 + 1u32
+                let i2 = ((iy + 1u64) * vx + ix).to_u32()
+                let i3 = i2 + 1u32
+                indices.push([i0, i1, i3])
+                indices.push([i0, i3, i2])
+            }
+        }
+        return ba_shape.Geometry { positions: positions, indices: indices }
+    }
+    if kind == "rbox" {
+        so_need(a, 4u64, "rbox")?
+        let sx = ba_shape.shape.positive(a[0], "width")?
+        let sy = ba_shape.shape.positive(a[1], "depth")?
+        let sz = ba_shape.shape.positive(a[2], "height")?
+        let cseg = ba_shape.shape.count(ba_shape.Value.get_or_null(o, "segs"), 10u64, 2u64, std.u64.MAX, "segs")?
+        return so_rbox(sx, sy, sz, a[3], cseg)?
+    }
+    if kind == "wedge" {
+        so_need(a, 1u64, "wedge")?
+        let sx = ba_shape.shape.positive(a[0], "width")?
+        let sy = if a.len() > 1u64 {
+            ba_shape.shape.positive(a[1], "depth")?
+        } else {
+            sx
+        }
+        let sz = if a.len() > 2u64 {
+            ba_shape.shape.positive(a[2], "height")?
+        } else {
+            sy
+        }
+        return so_wedge(sx, sy, sz)
+    }
+    if kind == "dome" {
+        so_need(a, 1u64, "dome")?
+        let r = ba_shape.shape.positive(a[0], "radius")?
+        let h = if a.len() > 1u64 {
+            ba_shape.shape.positive(a[1], "height")?
+        } else {
+            r
+        }
+        let dome_intervals = std.u64.checked_add(rings, 1u64) ?? fail ba_shape.err("revolve vertex count overflow")
+        so_check_lathe_open(n, dome_intervals)?
+        let profile = Vec.new<[f32; 2]>()
+        profile.push([r, -h * 0.5f32])
+        for i in 1u64..rings {
+            let ang = (std.f32.PI * 0.5f32) * (i.to_f32() / rings.to_f32())
+            profile.push([r * std.f32.cos(ang), -h * 0.5f32 + h * std.f32.sin(ang)])
+        }
+        profile.push([0.0f32, h * 0.5f32])
+        return so_lathe(mut profile, n, false, 0u64, 0.0f32)?
+    }
+    if kind == "capsule" {
+        so_need(a, 2u64, "capsule")?
+        let r = ba_shape.shape.positive(a[0], "radius")?
+        let h = ba_shape.shape.positive(a[1], "height")?
+        if !(h >= r * 2.0f32 - 1e-6f32) {
+            let hstr = so_f32_str(h)
+            let rstr = so_f32_str(r * 2.0f32)
+            fail ba_shape.err("capsule height (${hstr}) must be >= 2 * radius (${rstr})")
+        }
+        let half_cyl = std.f32.max(h * 0.5f32 - r, 0.0f32)
+        let cap_rings = std.num.max(rings / 2u64, 4u64)
+        let cap_twice = std.u64.checked_mul(cap_rings, 2u64) ?? fail ba_shape.err("revolve vertex count overflow")
+        let cap_intervals = std.u64.checked_add(cap_twice, 1u64) ?? fail ba_shape.err("revolve vertex count overflow")
+        so_check_lathe_open(n, cap_intervals)?
+        let profile = Vec.new<[f32; 2]>()
+        profile.push([0.0f32, -h * 0.5f32])
+        for i in 1u64..=cap_rings {
+            let ang = -std.f32.PI * 0.5f32 + (std.f32.PI * 0.5f32) * (i.to_f32() / cap_rings.to_f32())
+            profile.push([r * std.f32.cos(ang), -half_cyl + r * std.f32.sin(ang)])
+        }
+        for i in 0u64..cap_rings {
+            let ang = (std.f32.PI * 0.5f32) * (i.to_f32() / cap_rings.to_f32())
+            let p = [r * std.f32.cos(ang), half_cyl + r * std.f32.sin(ang)]
+            let keep = if profile.len() == 0u64 {
+                true
+            } else {
+                let prev = profile[profile.len() - 1u64]
+                std.f32.abs(prev[0] - p[0]) + std.f32.abs(prev[1] - p[1]) > 1e-6f32
+            }
+            if keep {
+                profile.push(p)
+            }
+        }
+        profile.push([0.0f32, h * 0.5f32])
+        let g = so_lathe(mut profile, n, false, 0u64, 0.0f32)?
+        let axis_opt: Option<str> = match ba_shape.Value.get(o, "axis") {
+            .Some(v) => ba_shape.Value.as_str(v),
+            .None => .None,
+        }
+        orient_axis(mut g, axis_opt)?
+        return g
+    }
+    if kind == "cushion" {
+        so_need(a, 3u64, "cushion")?
+        let w = ba_shape.shape.positive(a[0], "width")?
+        let d = ba_shape.shape.positive(a[1], "depth")?
+        let h = ba_shape.shape.positive(a[2], "height")?
+        let puff = so_opt_num_strict(o, "puff", 0.25f32)?
+        let flat = so_opt_bool_default(o, "bottomFlat", true)
+        let cseg = ba_shape.shape.count(ba_shape.Value.get_or_null(o, "segs"), 20u64, 6u64, std.u64.MAX, "segs")?
+        return so_cushion(w, d, h, puff, flat, cseg)?
+    }
+    if kind == "gear" {
+        so_need(a, 1u64, "gear")?
+        let teeth = ba_shape.shape.count(a[0], 12u64, 5u64, std.u64.MAX, "teeth")?
+        let module = so_opt_positive_strict(o, "module", 0.01f32)?
+        let h = so_opt_positive_strict(o, "h", 0.02f32)?
+        let bore = so_opt_num_strict(o, "bore", 0.0f32)?
+        return so_gear(teeth, module, h, bore)?
+    }
+    if kind == "strut" {
+        so_need(a, 3u64, "strut")?
+        let pa = ba_shape.shape.point(a[0], "pointA")?
+        let pb = ba_shape.shape.point(a[1], "pointB")?
+        let r = ba_shape.shape.positive(a[2], "radius")?
+        return so_strut(pa, pb, r, n)?
+    }
+    if kind == "sheet" {
+        so_need(a, 1u64, "sheet")?
+        let t = so_opt_num_strict(o, "thickness", 0.01f32)?
+        let wrap_u = so_opt_bool_default(o, "wrapU", false)
+        return so_sheet(a[0], t, wrap_u)?
+    }
+    if kind == "icosphere" {
+        so_need(a, 1u64, "icosphere")?
+        let radius = ba_shape.shape.positive(a[0], "radius")?
+        let subdiv_arg = if a.len() > 1u64 { a[1].clone() } else { ba_shape.Value.Null }
+        let subdiv = ba_shape.shape.count(subdiv_arg, 2u64, 1u64, std.u64.MAX, "subdiv")?
+        let counts = ba_shape.primitives.icosphere_counts(subdiv)?
+        let _ = counts
+        let params = ba_shape.Value.obj()
+        params.set("radius", ba_shape.Value.f32(radius))
+        params.set("subdivisions", ba_shape.Value.uint(subdiv))
+        let pair = ba_shape.primitives.primitive("mesh.primitive_ico_sphere_add", params)?
+        return pair.1
+    }
+    if kind == "sphere" {
+        so_need(a, 1u64, "sphere")?
+        let r = ba_shape.shape.positive(a[0], "radius")?
+        so_check_lathe_open(n, rings)?
+        let profile = Vec.new<[f32; 2]>()
+        profile.push([0.0f32, -r])
+        for i in 1u64..rings {
+            let sc = std.f32.sin_cos((std.f32.PI * i.to_f32()) / rings.to_f32())
+            let s = sc.0
+            let c = sc.1
+            profile.push([r * s, -r * c])
+        }
+        profile.push([0.0f32, r])
+        return so_lathe(mut profile, n, false, 0u64, 0.0f32)?
+    }
+    if kind == "torus" {
+        so_need(a, 2u64, "torus")?
+        let major = ba_shape.shape.positive(a[0], "major radius")?
+        let minor = ba_shape.shape.positive(a[1], "minor radius")?
+        if !(major > minor) {
+            let mstr = so_f32_str(major)
+            let nstr = so_f32_str(minor)
+            fail ba_shape.err("torus major radius (${mstr}) must exceed minor radius (${nstr})")
+        }
+        so_check_lathe_closed(n, rings)?
+        let profile = Vec.with_capacity<[f32; 2]>(rings)
+        for i in 0u64..rings {
+            let sc = std.f32.sin_cos((std.f32.TAU * i.to_f32()) / rings.to_f32())
+            let s = sc.0
+            let c = sc.1
+            profile.push([major + minor * c, minor * s])
+        }
+        let g = so_lathe(mut profile, n, true, 0u64, 0.0f32)?
+        let axis_opt: Option<str> = match ba_shape.Value.get(o, "axis") {
+            .Some(v) => ba_shape.Value.as_str(v),
+            .None => .None,
+        }
+        orient_axis(mut g, axis_opt)?
+        return g
+    }
+    if kind == "pipe" {
+        so_need(a, 3u64, "pipe")?
+        let ro = ba_shape.shape.positive(a[0], "outer radius")?
+        let ri = ba_shape.shape.positive(a[1], "inner radius")?
+        let z = ba_shape.shape.positive(a[2], "height")? * 0.5f32
+        if !(ro > ri) {
+            let rostr = so_f32_str(ro)
+            let ristr = so_f32_str(ri)
+            fail ba_shape.err("pipe outer radius (${rostr}) must exceed inner radius (${ristr})")
+        }
+        let profile = Vec.with_capacity<[f32; 2]>(4u64)
+        profile.push([ro, -z])
+        profile.push([ro, z])
+        profile.push([ri, z])
+        profile.push([ri, -z])
+        let g = so_lathe(mut profile, n, true, 0u64, 0.0f32)?
+        let axis_opt: Option<str> = match ba_shape.Value.get(o, "axis") {
+            .Some(v) => ba_shape.Value.as_str(v),
+            .None => .None,
+        }
+        orient_axis(mut g, axis_opt)?
+        return g
+    }
+    if kind == "polygon" || kind == "cyl" {
+        let skip = if kind == "polygon" { 1u64 } else { 0u64 }
+        so_need(a, skip + 2u64, kind)?
+        let sides = if skip == 1u64 {
+            ba_shape.shape.count(a[0], 6u64, 3u64, std.u64.MAX, "sides")?
+        } else {
+            n
+        }
+        let r = ba_shape.shape.positive(a[skip], "radius")?
+        let z = ba_shape.shape.positive(a[skip + 1u64], "height")? * 0.5f32
+        let profile = Vec.with_capacity<[f32; 2]>(2u64)
+        profile.push([r, -z])
+        profile.push([r, z])
+        let g = so_lathe(mut profile, sides, false, 0u64, 0.0f32)?
+        let axis_opt: Option<str> = match ba_shape.Value.get(o, "axis") {
+            .Some(v) => ba_shape.Value.as_str(v),
+            .None => .None,
+        }
+        orient_axis(mut g, axis_opt)?
+        return g
+    }
+    if kind == "cone" {
+        so_need(a, 3u64, "cone")?
+        let r0 = ba_shape.shape.num(a[0], "bottom radius")?
+        let r1 = ba_shape.shape.num(a[1], "top radius")?
+        let z = ba_shape.shape.positive(a[2], "height")? * 0.5f32
+        if !(r0 >= 0.0f32 && r1 >= 0.0f32 && r0 + r1 > 0.0f32) {
+            fail ba_shape.err("cone radii must be nonnegative with at least one positive")
+        }
+        let profile = Vec.with_capacity<[f32; 2]>(2u64)
+        profile.push([r0, -z])
+        profile.push([r1, z])
+        let g = so_lathe(mut profile, n, false, 0u64, 0.0f32)?
+        let axis_opt: Option<str> = match ba_shape.Value.get(o, "axis") {
+            .Some(v) => ba_shape.Value.as_str(v),
+            .None => .None,
+        }
+        orient_axis(mut g, axis_opt)?
+        return g
+    }
+    if kind == "revolve" {
+        so_need(a, 1u64, "revolve")?
+        if !ba_shape.Value.is_array(a[0]) {
+            fail ba_shape.err("revolve expects [[radius, z], ...]")
+        }
+        let pts_len = ba_shape.Value.len(a[0])
+        let profile = Vec.with_capacity<[f32; 2]>(pts_len)
+        for i in 0u64..pts_len {
+            let p = ba_shape.Value.at_or_null(a[0], i)
+            if ba_shape.Value.is_array(p) && ba_shape.Value.len(p) == 2u64 {
+                let r = ba_shape.shape.num(ba_shape.Value.at_or_null(p, 0u64), "radius")?
+                let z = ba_shape.shape.num(ba_shape.Value.at_or_null(p, 1u64), "z")?
+                profile.push([r, z])
+            } else if ba_shape.Value.is_object(p) {
+                let r = ba_shape.shape.num(ba_shape.Value.get_or_null(p, "r"), "r")?
+                let z = ba_shape.shape.num(ba_shape.Value.get_or_null(p, "z"), "z")?
+                profile.push([r, z])
+            } else {
+                fail ba_shape.err("revolve points must be [radius, z] or { r, z }")
+            }
+        }
+        let closed = match ba_shape.Value.get(o, "closed") {
+            .Some(v) => match ba_shape.Value.as_bool(v) {
+                .Some(b) => b,
+                .None => if profile.len() == 0u64 { true } else { so_p2_eq(profile[0], profile[profile.len() - 1u64]) },
+            },
+            .None => if profile.len() == 0u64 { true } else { so_p2_eq(profile[0], profile[profile.len() - 1u64]) },
+        }
+        let flutes = ba_shape.shape.count(ba_shape.Value.get_or_null(o, "flutes"), 0u64, 0u64, std.u64.MAX, "flutes")?
+        let flute_depth = so_opt_num_strict(o, "fluteDepth", 0.0f32)?
+        return revolve(mut profile, n, closed, flutes, flute_depth)?
+    }
+    if kind == "text3d" {
+        so_need(a, 1u64, "text3d")?
+        let text = match ba_shape.Value.as_str(a[0]) {
+            .Some(s) => s,
+            .None => fail ba_shape.err("text3d expects a string"),
+        }
+        let size = so_opt_positive_strict(o, "size", 0.1f32)?
+        let depth = so_opt_positive_strict(o, "depth", 0.02f32)?
+        let align_str = match ba_shape.Value.get(o, "align") {
+            .Some(v) => match ba_shape.Value.as_str(v) {
+                .Some(s) => s,
+                .None => "center",
+            },
+            .None => "center",
+        }
+        let align_x = if so_eq_ascii_ci(align_str, "left") {
+            "LEFT"
+        } else if so_eq_ascii_ci(align_str, "right") {
+            "RIGHT"
+        } else {
+            "CENTER"
+        }
+        let fields = ba_shape.Value.obj()
+        fields.set("body", ba_shape.Value.str(text))
+        fields.set("size", ba_shape.Value.f32(size))
+        fields.set("extrude", ba_shape.Value.f32(depth * 0.5f32))
+        fields.set("align_x", ba_shape.Value.str(align_x))
+        fields.set("align_y", ba_shape.Value.str("CENTER"))
+        let g = ba_shape.text.geometry(fields)?
+        if g.positions.len() == 0u64 {
+            fail ba_shape.err("text3d produced empty geometry for '${text}'")
+        }
+        let (lo, hi) = ba_shape.shape.bounds(g)
+        let mid = math.Vec3.scale(math.Vec3.add(lo, hi), 0.5f32)
+        for i in 0u64..g.positions.len() {
+            let p = g.positions[i]
+            g.positions[i] = [p[0] - mid.x, p[1] - mid.y, p[2] - mid.z]
+        }
+        ba_shape.orient(mut g)
+        return g
+    }
+    fail ba_shape.diag.unknown(
+        "solid",
+        kind,
+        ["box", "rbox", "cyl", "cone", "sphere", "icosphere", "capsule", "dome", "wedge", "torus", "pipe", "polygon", "plane", "cushion", "gear", "text3d", "strut", "revolve", "sheet"],
+        so_solid_fix,
+    )
+}

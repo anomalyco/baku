@@ -1,0 +1,143 @@
+namespace ba_frames
+
+// Recompress a validated PNG's IDAT stream while preserving the original
+// header, colour chunks, ancillary chunks and file permissions.
+
+priv fn fcm_read_png(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if !(st.kind is .File) || st.len < 1u64 {
+        return .Err("empty PNG")
+    }
+    let data = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(data)
+}
+
+priv fn fcm_read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32)
+        | (bytes[at + 1u64].to_u32() << 16u32)
+        | (bytes[at + 2u64].to_u32() << 8u32)
+        | bytes[at + 3u64].to_u32()
+}
+
+priv fn fcm_idat(bytes: [u8]) -> Result<(u64, u64), str> {
+    let offset: u64 = 8u64
+    let start: Option<u64> = .None
+    while offset <= bytes.len() {
+        let rem = bytes.len() - offset
+        if rem < 12u64 {
+            return .Err("truncated PNG")
+        }
+        let len = fcm_read_u32_be(bytes, offset).to_u64()
+        if len > rem - 12u64 {
+            return .Err("truncated PNG payload")
+        }
+        let is_idat = bytes[offset + 4u64] == 73u8 && bytes[offset + 5u64] == 68u8
+            && bytes[offset + 6u64] == 65u8 && bytes[offset + 7u64] == 84u8
+        if is_idat {
+            if start is .None {
+                start = .Some(offset)
+            }
+        } else if start is .Some(s) {
+            return .Ok((s, offset))
+        }
+        offset = offset + len + 12u64
+    }
+    .Err("missing PNG raster")
+}
+
+priv fn fcm_range_eq(a: [u8], b: [u8], start: u64, end: u64) -> bool {
+    if a.len() < end || b.len() < end {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn fcm_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn compress_staged(path: str, size: [u32; 2],
+    replace: (str, str) -> Result<(), str>) -> Result<(), str>
+    needs { FramesOs, std.sys.Fs }
+{
+    let data = fcm_read_png(path.clone())?
+    let color = Vec.new<u8>()
+    let fast = png_check_png(data.view_of(), size, true, mut color)?
+    let image: Option<PngImage> = match fast {
+        .Some(img) => .Some(img)
+        .None => {
+            if data.len() > 28u64 && data[24u64] == 8u8
+                && (data[25u64] == 2u8 || data[25u64] == 6u8) && data[28u64] == 0u8
+            {
+                .Some(png_decode_image(data.view_of(), size)?)
+            } else {
+                .None
+            }
+        }
+    }
+    let .Some(img) = image else { return .Ok(()) }
+    if img.bits != 8u8 || (img.channels != 3u8 && img.channels != 4u8) {
+        return .Ok(())
+    }
+    let png = if img.channels == 3u8 {
+        encode_png_rgb8(size[0], size[1], img.pixels.view_of())?
+    } else {
+        encode_png_rgba8(size[0], size[1], img.pixels.view_of())?
+    }
+    if !fcm_range_eq(png.view_of(), data.view_of(), 8u64, 33u64) {
+        return .Err("PNG header changed")
+    }
+    let original = fcm_idat(data.view_of())?
+    let compressed = fcm_idat(png.view_of())?
+    let original_len = original.1 - original.0
+    let compressed_len = compressed.1 - compressed.0
+    if compressed_len >= original_len {
+        return .Ok(())
+    }
+    let parent: str = try {
+        std.path.parent_in(std.path.host_flavor(), path.clone())?
+    } catch {
+        std.NotFound { .. } => { return .Err("missing staging directory") }
+    }
+    let tail_len = data.len() - original.1
+    let total_len = original.0 + compressed_len + tail_len
+    let staged = Vec.with_capacity<u8>(total_len)
+    staged.push_bytes(data[0u64..original.0])
+    staged.push_bytes(png.view_of()[compressed.0..compressed.1])
+    staged.push_bytes(data[original.1..data.len()])
+    let source = fos_write_temp_in(parent.clone(), staged.view_of())?
+    match fos_copy_perms(path.clone(), source.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            fcm_remove_quiet(source.clone())
+            return .Err(e)
+        }
+    }
+    match replace(source.clone(), path.clone()) {
+        .Ok(_) => .Ok(())
+        .Err(e) => {
+            fcm_remove_quiet(source.clone())
+            .Err(e)
+        }
+    }
+}

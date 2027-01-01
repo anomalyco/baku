@@ -1,0 +1,931 @@
+namespace ba_remesh_gpu
+
+// GPU/CPU surface extraction dispatch and host-side stitching, ported from
+// crates/ba-remesh-gpu/src/gpu.rs. Workgroup reservation order is unspecified,
+// so extracted cells are sorted back into lattice order before stitching.
+
+@derive(Copy, Eq, Show)
+pub struct ActiveCell {
+    pub key: Key3
+    pub p: [f32; 3]
+    pub flags: u32
+}
+
+@derive(Copy)
+priv struct RawCell {
+    priv p: [f32; 3]
+    priv flags: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SheetEdge {
+    priv x: Key3
+    priv y: Key3
+}
+
+priv const EXTRACT_KERNEL: str = "remesh.extract"
+priv const EXTRACT_STREAM_CHUNK: u64 = 2048u64
+priv const EXTRACT_UBO_BYTES: u32 = 48u32
+priv const EXTRACT_SHARED_BYTES: u32 = 14852u32
+
+priv fn extract_cpu_step_error(step: Option<u64>) -> Error {
+    match step {
+        .Some(at) => err("CPU dispatch error at step ${at}")
+        .None => err("CPU dispatch error")
+    }
+}
+
+priv fn extract_append_detail(msg: str) -> Error needs { graphics.gpu.Gpu } {
+    let detail = match graphics.gpu.Gpu.last_error_detail() {
+        .Some(d) => d
+        .None => ""
+    }
+    if detail.len() == 0u64 {
+        err(msg)
+    } else {
+        err("${msg}: ${detail}")
+    }
+}
+
+priv fn extract_gpu_error(kind: graphics.dispatch.gpu.Error.Kind) -> Error needs { graphics.gpu.Gpu } {
+    match kind {
+        .Gpu { cause } => match cause {
+            .NoDevice => err_no_gpu("no GPU adapter available: ${kind}")
+            _ => extract_append_detail("GPU dispatch error: ${kind}")
+        }
+        _ => extract_append_detail("GPU dispatch error: ${kind}")
+    }
+}
+
+priv fn extract_check_caps(caps: graphics.gpu.DeviceCapabilities) fails { Error } {
+    if caps.max_buffer_size == 0u64 {
+        fail err_no_gpu("no GPU adapter available")
+    }
+    let ok = caps.max_storage_buffers_per_stage >= 5u32
+        && caps.max_workgroup_storage_bytes >= EXTRACT_SHARED_BYTES
+        && caps.max_compute_workgroup_invocations >= 64u32
+        && caps.max_compute_workgroups_per_dim > 0u32
+    if !ok {
+        fail err("insufficient compute limits")
+    }
+}
+
+priv fn extract_max_dim(caps: graphics.gpu.DeviceCapabilities) -> u32 {
+    let raw = caps.max_compute_workgroups_per_dim
+    if raw == 0u32 || raw > graphics.dispatch.MAX_GROUPS {
+        graphics.dispatch.MAX_GROUPS
+    } else {
+        raw
+    }
+}
+
+priv fn extract_word_bytes(words: u64) -> u64 {
+    if words == 0u64 {
+        4u64
+    } else {
+        words * 4u64
+    }
+}
+
+priv fn extract_storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    if caps.max_storage_buffer_binding_size > 0u64 {
+        std.num.min(caps.max_buffer_size, caps.max_storage_buffer_binding_size)
+    } else {
+        caps.max_buffer_size
+    }
+}
+
+priv fn extract_check_bricks(bricks: u64) -> () fails { Error } {
+    if bricks > std.u32.MAX.to_u64() / 4u64 {
+        fail err("bricks exceed u32 addressing")
+    }
+    ()
+}
+
+priv fn extract_check_cell_cap(cell_cap: u64) -> () fails { Error } {
+    if cell_cap > std.u32.MAX.to_u64() / 4u64 {
+        fail err("cell capacity exceeds u32 addressing")
+    }
+    ()
+}
+
+priv fn extract_batch_size(limit: u64, max_dim: u32) -> u64 {
+    if limit < 16u64 {
+        return 0u64
+    }
+    let by_mem = limit / 16u64
+    let dim = max_dim.to_u64()
+    let by_groups = dim * dim
+    let chunk = EXTRACT_STREAM_CHUNK
+    if by_mem < chunk {
+        chunk = by_mem
+    }
+    if by_groups < chunk {
+        chunk = by_groups
+    }
+    chunk
+}
+
+priv fn extract_input_bytes(nodes_bytes: u64, faces_bytes: u64, bricks_bytes: u64) -> u64 fails { Error } {
+    if nodes_bytes > std.u64.MAX - faces_bytes {
+        fail err("GPU output exceeds memory budget or binding limit")
+    }
+    let sum = nodes_bytes + faces_bytes
+    if sum > std.u64.MAX - bricks_bytes {
+        fail err("GPU output exceeds memory budget or binding limit")
+    }
+    sum + bricks_bytes
+}
+
+priv fn extract_output_fits(input_bytes: u64, size: u64, budget: u64, limit: u64) -> bool {
+    if size > limit {
+        return false
+    }
+    if size > std.u64.MAX / 2u64 {
+        return false
+    }
+    let twice = size * 2u64
+    if twice > std.u64.MAX - 48u64 {
+        return false
+    }
+    let overhead = twice + 48u64
+    if input_bytes > std.u64.MAX - overhead {
+        return false
+    }
+    input_bytes + overhead <= budget
+}
+
+priv fn extract_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    if metal {
+        graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(MSL_EXTRACT)
+            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+                group: 0u32
+                binding: 0u32
+                metal_slot: 0u32
+                bytes: EXTRACT_UBO_BYTES
+            })
+        }
+    } else {
+        let encoded = std.bytes.of_str(SPV_EXTRACT_B64)
+        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+            _ => fail err("remesh.extract SPIR-V base64 is invalid")
+        }
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move decoded
+            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+                group: 0u32
+                binding: 0u32
+                metal_slot: 0u32
+                bytes: EXTRACT_UBO_BYTES
+            })
+        }
+    }
+}
+
+priv fn extract_ensure_kernel(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    caps: graphics.gpu.DeviceCapabilities,
+) needs { graphics.gpu.Gpu } fails { Error } {
+    if cache.extract_sig is .None {
+        let module = extract_module(caps.backend is .Metal)?
+        let sig = try {
+            runner.set_kernel(EXTRACT_KERNEL, prog_extract(), module)?
+        } catch {
+            graphics.dispatch.gpu.Error { kind, .. } => fail extract_gpu_error(kind)
+        }
+        cache.extract_sig = .Some(move sig)
+    }
+    ()
+}
+
+priv fn extract_require_sig(cache: KernelCache) -> graphics.dispatch.Kernel fails { Error } {
+    match cache.extract_sig {
+        .Some(sig) => sig.clone()
+        .None => fail err("remesh.extract kernel is not cached")
+    }
+}
+
+priv fn extract_params(
+    scene: Scene,
+    op: u32,
+    settings: Settings,
+    count: u32,
+    width: u32,
+    cell_cap: u32,
+) -> Vec<u32> {
+    let radius = if op >= 4u32 {
+        settings.smooth_radius / settings.voxel_size
+    } else {
+        0.0f32
+    }
+    let dual = if settings.mode is .DualContour {
+        1u32
+    } else {
+        0u32
+    }
+    let params: Vec<u32> = [
+        scene.split,
+        scene.node_count,
+        op,
+        scene.caps[0u64],
+        std.f32.to_bits(radius),
+        dual,
+        count,
+        width,
+        scene.caps[1u64],
+        scene.caps[2u64],
+        cell_cap,
+        0u32,
+    ]
+    move params
+}
+
+priv fn extract_build_list(
+    sig: graphics.dispatch.Kernel,
+    scene: Scene,
+    op: u32,
+    settings: Settings,
+    count: u64,
+    width: u32,
+    height: u32,
+    cell_cap: u32,
+    cells_bytes: u64,
+    nodes_bytes: u64,
+    faces_bytes: u64,
+) -> graphics.dispatch.List {
+    let list = graphics.dispatch.List {}
+    let kernel = sig.clone()
+    list.declare(move kernel)
+    let bricks_bytes = count * 16u64
+    let nodes_id = list.push_resource("remesh.nodes", nodes_bytes, .Persistent)
+    let faces_id = list.push_resource("remesh.faces", faces_bytes, .Persistent)
+    let bricks_id = list.push_resource("remesh.bricks", bricks_bytes, .Input)
+    let out_count_id = list.push_resource("remesh.out_count", 4u64, .Output)
+    let out_cells_id = list.push_resource("remesh.out_cells", cells_bytes, .Output)
+    list.fill(graphics.dispatch.Fill { resource: out_count_id, value: 0u32 })
+    let params = extract_params(scene, op, settings, count.to_u32(), width, cell_cap)
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: EXTRACT_KERNEL
+        extent: .Groups { x: width, y: height, z: 1u32 }
+        bindings: [
+            graphics.dispatch.Binding.read(0u32, 8u32, nodes_id),
+            graphics.dispatch.Binding.read(0u32, 9u32, faces_id),
+            graphics.dispatch.Binding.read(0u32, 10u32, bricks_id),
+            graphics.dispatch.Binding.read_write(3u32, 24u32, out_count_id),
+            graphics.dispatch.Binding.read_write(3u32, 25u32, out_cells_id),
+        ]
+        params: .Some(.Inline { words: move params })
+    })
+    move list
+}
+
+priv fn extract_run_gpu_list(
+    mut runner: graphics.dispatch.gpu.Runner,
+    list: graphics.dispatch.List,
+) needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.run(list)?
+    } catch {
+        graphics.dispatch.Error { kind, .. } => fail err("dispatch error: ${kind}")
+        graphics.dispatch.gpu.Error { kind, .. } => fail extract_gpu_error(kind)
+    }
+    ()
+}
+
+priv fn extract_read_gpu_range(
+    runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    offset: u64,
+    size: u64,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.read_range(name, offset, size)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail extract_gpu_error(kind)
+    }
+}
+
+priv fn extract_run_cpu_list(
+    mut runner: graphics.dispatch.cpu.Runner,
+    list: graphics.dispatch.List,
+) fails { Error } {
+    try {
+        runner.run(list)?
+    } catch {
+        graphics.dispatch.Error { kind, .. } => fail err("dispatch error: ${kind}")
+        graphics.dispatch.cpu.Error { step, .. } => fail extract_cpu_step_error(step)
+    }
+    ()
+}
+
+priv fn extract_read_cpu_range(
+    runner: graphics.dispatch.cpu.Runner,
+    name: str,
+    offset: u64,
+    size: u64,
+) -> Vec<u32> fails { Error } {
+    try {
+        runner.read_range(name, offset, size)?
+    } catch {
+        graphics.dispatch.cpu.Error { step, .. } => fail extract_cpu_step_error(step)
+    }
+}
+
+priv fn extract_decode_cells(
+    scene: Scene,
+    start: u64,
+    count: u64,
+    used: u64,
+    words: [u32],
+) -> Vec<ActiveCell> fails { Error } {
+    let raw: Vec<RawCell> = Vec.with_capacity<RawCell>(used)
+    let i = 0u64
+    while i < used {
+        let b = i * 4u64
+        raw.push(RawCell {
+            p: [
+                std.f32.from_bits(words[b]),
+                std.f32.from_bits(words[b + 1u64]),
+                std.f32.from_bits(words[b + 2u64]),
+            ],
+            flags: words[b + 3u64],
+        })
+        i += 1u64
+    }
+    raw.sort_by({ a, b =>
+        if a.flags < b.flags {
+            std.Ordering.Less
+        } else if a.flags > b.flags {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let out: Vec<ActiveCell> = Vec.with_capacity<ActiveCell>(used)
+    i = 0u64
+    while i < raw.len() {
+        let rc = raw[i]
+        let id = rc.flags >> 7u32
+        let page = (id >> 9u32).to_u64()
+        if page >= count {
+            fail err("invalid GPU cell count")
+        }
+        let base = scene.bricks[start + page]
+        out.push(ActiveCell {
+            key: Key3 {
+                x: base.x + (id & 7u32).to_i32(),
+                y: base.y + ((id >> 3u32) & 7u32).to_i32(),
+                z: base.z + ((id >> 6u32) & 7u32).to_i32(),
+            },
+            p: rc.p,
+            flags: rc.flags,
+        })
+        i += 1u64
+    }
+    move out
+}
+
+priv fn extract_gpu(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    scene: Scene,
+    op: u32,
+    settings: Settings,
+) -> Vec<ActiveCell> needs { graphics.gpu.Gpu } fails { Error } {
+    defer runner.reset()
+    let caps = graphics.gpu.Gpu.capabilities()
+    extract_check_caps(caps)?
+    let max_dim = extract_max_dim(caps)
+    let limit = extract_storage_limit(caps)
+    let total = scene.brick_count()
+    let cells: Vec<ActiveCell> = Vec.new<ActiveCell>()
+    if total == 0u64 {
+        return move cells
+    }
+    let nodes_bytes = extract_word_bytes(scene.nodes.len())
+    let faces_bytes = extract_word_bytes(scene.triangles.len())
+    if nodes_bytes > limit || faces_bytes > limit {
+        fail err("GPU binding limit exceeded")
+    }
+    let batch = extract_batch_size(limit, max_dim)
+    if batch == 0u64 {
+        fail err("GPU binding limit exceeded")
+    }
+    extract_ensure_kernel(mut runner, mut cache, caps)?
+    let sig = extract_require_sig(cache)?
+    if scene.nodes.len() == 0u64 {
+        runner.write("remesh.nodes", [0u32])
+    } else {
+        runner.write("remesh.nodes", scene.nodes)
+    }
+    if scene.triangles.len() == 0u64 {
+        runner.write("remesh.faces", [0u32])
+    } else {
+        runner.write("remesh.faces", scene.triangles)
+    }
+    let start = 0u64
+    while start < total {
+        let remaining = total - start
+        let count = if remaining < batch {
+            remaining
+        } else {
+            batch
+        }
+        extract_check_bricks(count)?
+        let count32 = count.to_u32()
+        let width = if count32 < max_dim {
+            count32
+        } else {
+            max_dim
+        }
+        let height = ((count + width.to_u64() - 1u64) / width.to_u64()).to_u32()
+        let bricks = scene.brick_words(start, start + count)
+        runner.write("remesh.bricks", bricks)
+        let bricks_bytes = count * 16u64
+        let input_bytes = extract_input_bytes(nodes_bytes, faces_bytes, bricks_bytes)?
+        let capacity = count * 128u64
+        let done = false
+        while !done {
+            let size = (capacity + 1u64) * 16u64
+            if !extract_output_fits(input_bytes, size, settings.budget_bytes, limit) {
+                fail err("GPU output exceeds memory budget or binding limit")
+            }
+            extract_check_cell_cap(capacity)?
+            let list = extract_build_list(
+                sig,
+                scene,
+                op,
+                settings,
+                count,
+                width,
+                height,
+                capacity.to_u32(),
+                size,
+                nodes_bytes,
+                faces_bytes,
+            )
+            extract_run_gpu_list(mut runner, list)?
+            let count_words = extract_read_gpu_range(runner, "remesh.out_count", 0u64, 4u64)?
+            if count_words.len() == 0u64 {
+                fail err("invalid GPU cell count")
+            }
+            let used = count_words[0u64].to_u64()
+            if used > count * 512u64 {
+                fail err("invalid GPU cell count")
+            }
+            if used > capacity {
+                capacity = used
+                continue
+            }
+            if used > 0u64 {
+                let words = extract_read_gpu_range(runner, "remesh.out_cells", 0u64, used * 16u64)?
+                let batch_cells = extract_decode_cells(scene, start, count, used, words)?
+                for c in batch_cells {
+                    cells.push(c)
+                }
+            }
+            done = true
+        }
+        start = start + count
+    }
+    move cells
+}
+
+priv fn extract_cpu(
+    scene: Scene,
+    op: u32,
+    settings: Settings,
+) -> Vec<ActiveCell> fails { Error } {
+    let total = scene.brick_count()
+    let cells: Vec<ActiveCell> = Vec.new<ActiveCell>()
+    if total == 0u64 {
+        return move cells
+    }
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let sig = try {
+        runner.set_kernel(EXTRACT_KERNEL, prog_extract())?
+    } catch {
+        graphics.dispatch.cpu.Error { step, .. } => fail extract_cpu_step_error(step)
+    }
+    let limit = std.u64.MAX
+    let max_dim = graphics.dispatch.MAX_GROUPS
+    let nodes_bytes = extract_word_bytes(scene.nodes.len())
+    let faces_bytes = extract_word_bytes(scene.triangles.len())
+    let batch = extract_batch_size(limit, max_dim)
+    if scene.nodes.len() == 0u64 {
+        runner.write("remesh.nodes", [0u32])
+    } else {
+        runner.write("remesh.nodes", scene.nodes)
+    }
+    if scene.triangles.len() == 0u64 {
+        runner.write("remesh.faces", [0u32])
+    } else {
+        runner.write("remesh.faces", scene.triangles)
+    }
+    let start = 0u64
+    while start < total {
+        let remaining = total - start
+        let count = if remaining < batch {
+            remaining
+        } else {
+            batch
+        }
+        extract_check_bricks(count)?
+        let count32 = count.to_u32()
+        let width = if count32 < max_dim {
+            count32
+        } else {
+            max_dim
+        }
+        let height = ((count + width.to_u64() - 1u64) / width.to_u64()).to_u32()
+        let bricks = scene.brick_words(start, start + count)
+        runner.write("remesh.bricks", bricks)
+        let bricks_bytes = count * 16u64
+        let input_bytes = extract_input_bytes(nodes_bytes, faces_bytes, bricks_bytes)?
+        let capacity = count * 128u64
+        let done = false
+        while !done {
+            let size = (capacity + 1u64) * 16u64
+            if !extract_output_fits(input_bytes, size, settings.budget_bytes, limit) {
+                fail err("GPU output exceeds memory budget or binding limit")
+            }
+            extract_check_cell_cap(capacity)?
+            let list = extract_build_list(
+                sig,
+                scene,
+                op,
+                settings,
+                count,
+                width,
+                height,
+                capacity.to_u32(),
+                size,
+                nodes_bytes,
+                faces_bytes,
+            )
+            extract_run_cpu_list(mut runner, list)?
+            let count_words = extract_read_cpu_range(runner, "remesh.out_count", 0u64, 4u64)?
+            if count_words.len() == 0u64 {
+                fail err("invalid GPU cell count")
+            }
+            let used = count_words[0u64].to_u64()
+            if used > count * 512u64 {
+                fail err("invalid GPU cell count")
+            }
+            if used > capacity {
+                capacity = used
+                continue
+            }
+            if used > 0u64 {
+                let words = extract_read_cpu_range(runner, "remesh.out_cells", 0u64, used * 16u64)?
+                let batch_cells = extract_decode_cells(scene, start, count, used, words)?
+                for c in batch_cells {
+                    cells.push(c)
+                }
+            }
+            done = true
+        }
+        start = start + count
+    }
+    move cells
+}
+
+priv fn gpu_axis_vec(axis: u64) -> Key3 {
+    if axis == 0u64 {
+        Key3 { x: 1i32, y: 0i32, z: 0i32 }
+    } else if axis == 1u64 {
+        Key3 { x: 0i32, y: 1i32, z: 0i32 }
+    } else {
+        Key3 { x: 0i32, y: 0i32, z: 1i32 }
+    }
+}
+
+priv fn gpu_key_add(a: Key3, b: Key3) -> Key3 {
+    Key3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn gpu_key_sub(a: Key3, b: Key3) -> Key3 {
+    Key3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn gpu_cell_lookup(ids: Map<Key3, u32>, key: Key3) -> u32 fails { Error } {
+    match ids.lookup(key) {
+        .Some(id) => id
+        .None => fail err("incomplete brick neighborhood")
+    }
+}
+
+priv fn stitch(scene: Scene, active: [ActiveCell]) -> Mesh fails { Error } {
+    let mesh = Mesh.empty()
+    let ids = Map.new<Key3, u32>()
+    let n = active.len()
+    let i = 0u64
+    while i < n {
+        let cell = active[i]
+        if mesh.positions.len() > std.u32.MAX.to_u64() {
+            fail err("remesh vertex count exceeds u32 addressing")
+        }
+        ids.insert(cell.key, mesh.positions.len().to_u32())
+        mesh.positions.push([
+            scene.origin[0] + (cell.key.x.to_f32() + cell.p[0]) * scene.pitch,
+            scene.origin[1] + (cell.key.y.to_f32() + cell.p[1]) * scene.pitch,
+            scene.origin[2] + (cell.key.z.to_f32() + cell.p[2]) * scene.pitch,
+        ])
+        i += 1u64
+    }
+    let two_operands = scene.split != scene.node_count
+    i = 0u64
+    while i < n {
+        let cell = active[i]
+        let k = 0u64
+        while k < 3u64 {
+            if (cell.flags & (1u32 << k.to_u32())) != 0u32 {
+                if i > std.u32.MAX.to_u64() {
+                    fail err("remesh vertex count exceeds u32 addressing")
+                }
+                let u = gpu_axis_vec((k + 1u64) % 3u64)
+                let v = gpu_axis_vec((k + 2u64) % 3u64)
+                let ku = gpu_key_sub(cell.key, u)
+                let kuv = gpu_key_sub(ku, v)
+                let kv = gpu_key_sub(cell.key, v)
+                let quad: [u32; 4] = [
+                    i.to_u32(),
+                    gpu_cell_lookup(ids, ku)?,
+                    gpu_cell_lookup(ids, kuv)?,
+                    gpu_cell_lookup(ids, kv)?,
+                ]
+                if (cell.flags & 8u32) == 0u32 {
+                    let tmp = quad[1u64]
+                    quad[1u64] = quad[3u64]
+                    quad[3u64] = tmp
+                }
+                let pa = V3.from_arr(mesh.positions[quad[0u64].to_u64()])
+                let pb = V3.from_arr(mesh.positions[quad[1u64].to_u64()])
+                let pc = V3.from_arr(mesh.positions[quad[2u64].to_u64()])
+                let pd = V3.from_arr(mesh.positions[quad[3u64].to_u64()])
+                let da = V3.to_v3d(pa)
+                let db = V3.to_v3d(pb)
+                let dc = V3.to_v3d(pc)
+                let dd = V3.to_v3d(pd)
+                let ba = V3d.sub(db, da)
+                let ca = V3d.sub(dc, da)
+                let d_a = V3d.sub(dd, da)
+                let min_ac = std.f64.min(
+                    V3d.len_sq(V3d.cross(ba, ca)),
+                    V3d.len_sq(V3d.cross(ca, d_a)),
+                )
+                let cb = V3d.sub(dc, db)
+                let db_b = V3d.sub(dd, db)
+                let ab_b = V3d.sub(da, db)
+                let min_bd = std.f64.min(
+                    V3d.len_sq(V3d.cross(cb, db_b)),
+                    V3d.len_sq(V3d.cross(db_b, ab_b)),
+                )
+                let flip = if min_ac == 0.0f64 && min_bd > 0.0f64 {
+                    true
+                } else if min_bd == 0.0f64 && min_ac > 0.0f64 {
+                    false
+                } else {
+                    V3.distance_sq(pa, pc) > V3.distance_sq(pb, pd)
+                }
+                if flip {
+                    let first = quad[0u64]
+                    quad[0u64] = quad[1u64]
+                    quad[1u64] = quad[2u64]
+                    quad[2u64] = quad[3u64]
+                    quad[3u64] = first
+                }
+                mesh.triangles.push([quad[0u64], quad[1u64], quad[2u64]])
+                mesh.triangles.push([quad[0u64], quad[2u64], quad[3u64]])
+                if two_operands {
+                    let mat = (cell.flags >> (4u32 + k.to_u32())) & 1u32
+                    mesh.materials.push(mat)
+                    mesh.materials.push(mat)
+                }
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    check_closed(mesh)?
+    mesh
+}
+
+priv fn gpu_sheet_distance(
+    scene: Scene,
+    p: Key3,
+    mut distances: Map<Key3, f32>,
+) -> f32 {
+    if distances.lookup(p) is .Some(d) {
+        return d
+    }
+    let coords: [f32; 3] = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+    let d = std.f32.max(scene.distance(coords), 0.00001f32)
+    distances.insert(p, d)
+    d
+}
+
+priv fn gpu_sheet_edge(
+    scene: Scene,
+    x: Key3,
+    y: Key3,
+    mut ids: Map<SheetEdge, u32>,
+    mut distances: Map<Key3, f32>,
+    mut out: Mesh,
+) -> u32 fails { Error } {
+    let edge = SheetEdge { x: x, y: y }
+    if ids.lookup(edge) is .Some(existing) {
+        return existing
+    }
+    let dx = gpu_sheet_distance(scene, x, mut distances)
+    let dy = gpu_sheet_distance(scene, y, mut distances)
+    let t = std.f32.clamp(dx / (dx + dy), 0.01f32, 0.99f32)
+    let xx = x.x.to_f32()
+    let xy = x.y.to_f32()
+    let xz = x.z.to_f32()
+    let yx = y.x.to_f32()
+    let yy = y.y.to_f32()
+    let yz = y.z.to_f32()
+    let omt = 1.0f32 - t
+    let vx = xx * omt + yx * t
+    let vy = xy * omt + yy * t
+    let vz = xz * omt + yz * t
+    if out.positions.len() > std.u32.MAX.to_u64() {
+        fail err("remesh vertex count exceeds u32 addressing")
+    }
+    let index = out.positions.len().to_u32()
+    out.positions.push([
+        scene.origin[0] + vx * scene.pitch,
+        scene.origin[1] + vy * scene.pitch,
+        scene.origin[2] + vz * scene.pitch,
+    ])
+    ids.insert(edge, index)
+    index
+}
+
+priv fn gpu_sheet_emit(
+    mut out: Mesh,
+    root: u32,
+    x: u32,
+    y: u32,
+    outward: V3d,
+) {
+    let p = V3d.from_v3(V3.from_arr(out.positions[root.to_u64()]))
+    let q = V3d.from_v3(V3.from_arr(out.positions[x.to_u64()]))
+    let r = V3d.from_v3(V3.from_arr(out.positions[y.to_u64()]))
+    let forward = V3d.dot(V3d.cross(V3d.sub(q, p), V3d.sub(r, p)), outward) > 0.0f64
+    if forward {
+        out.triangles.push([root, x, y])
+    } else {
+        out.triangles.push([root, y, x])
+    }
+}
+
+priv fn resolve_sheets(scene: Scene, active: [ActiveCell]) -> Mesh fails { Error } {
+    let masks = Map.new<Key3, u32>()
+    let mi = 0u64
+    while mi < active.len() {
+        let cell = active[mi]
+        masks.insert(cell.key, cell.flags & 15u32)
+        mi += 1u64
+    }
+    let out = Mesh.empty()
+    let ids = Map.new<SheetEdge, u32>()
+    let distances = Map.new<Key3, f32>()
+    let ai = 0u64
+    while ai < active.len() {
+        let cell = active[ai]
+        let key = cell.key
+        let inside = [false; 8]
+        let points = [key; 8]
+        inside[0u64] = (cell.flags & 8u32) != 0u32
+        let i = 1u64
+        while i < 8u64 {
+            let axis = std.u64.trailing_zeros(i)
+            let prev = i & (i - 1u64)
+            points[i] = gpu_key_add(points[prev], gpu_axis_vec(axis))
+            let crossing = false
+            if masks.lookup(points[prev]) is .Some(m) {
+                crossing = (m & (1u32 << axis.to_u32())) != 0u32
+            }
+            inside[i] = inside[prev] != crossing
+            i += 1u64
+        }
+        let splits: [[u64; 2]; 6] = [
+            [1u64, 3u64],
+            [2u64, 3u64],
+            [2u64, 6u64],
+            [4u64, 6u64],
+            [4u64, 5u64],
+            [1u64, 5u64],
+        ]
+        for pair in splits {
+            let a = pair[0u64]
+            let b = pair[1u64]
+            let neg = [0u64; 4]
+            let pos = [0u64; 4]
+            let n = 0u64
+            let m = 0u64
+            for v in [0u64, a, b, 7u64] {
+                if inside[v] {
+                    neg[n] = v
+                    n += 1u64
+                } else {
+                    pos[m] = v
+                    m += 1u64
+                }
+            }
+            if n == 0u64 || m == 0u64 {
+                continue
+            }
+            let root = gpu_sheet_edge(
+                scene,
+                points[neg[0u64]],
+                points[pos[0u64]],
+                mut ids,
+                mut distances,
+                mut out,
+            )?
+            let v0 = 0u32
+            let w0 = 0u32
+            let end = 0u32
+            let has_end = false
+            if n == 1u64 {
+                v0 = gpu_sheet_edge(
+                    scene,
+                    points[neg[0u64]],
+                    points[pos[1u64]],
+                    mut ids,
+                    mut distances,
+                    mut out,
+                )?
+                w0 = gpu_sheet_edge(
+                    scene,
+                    points[neg[0u64]],
+                    points[pos[2u64]],
+                    mut ids,
+                    mut distances,
+                    mut out,
+                )?
+            } else if n == 2u64 {
+                v0 = gpu_sheet_edge(
+                    scene,
+                    points[neg[0u64]],
+                    points[pos[1u64]],
+                    mut ids,
+                    mut distances,
+                    mut out,
+                )?
+                w0 = gpu_sheet_edge(
+                    scene,
+                    points[neg[1u64]],
+                    points[pos[1u64]],
+                    mut ids,
+                    mut distances,
+                    mut out,
+                )?
+                end = gpu_sheet_edge(
+                    scene,
+                    points[neg[1u64]],
+                    points[pos[0u64]],
+                    mut ids,
+                    mut distances,
+                    mut out,
+                )?
+                has_end = true
+            } else {
+                v0 = gpu_sheet_edge(
+                    scene,
+                    points[neg[1u64]],
+                    points[pos[0u64]],
+                    mut ids,
+                    mut distances,
+                    mut out,
+                )?
+                w0 = gpu_sheet_edge(
+                    scene,
+                    points[neg[2u64]],
+                    points[pos[0u64]],
+                    mut ids,
+                    mut distances,
+                    mut out,
+                )?
+            }
+            let diff = gpu_key_sub(points[pos[0u64]], points[neg[0u64]])
+            let outward = V3d.new(diff.x.to_f64(), diff.y.to_f64(), diff.z.to_f64())
+            gpu_sheet_emit(mut out, root, v0, w0, outward)
+            if has_end {
+                gpu_sheet_emit(mut out, root, w0, end, outward)
+            }
+        }
+        ai += 1u64
+    }
+    check_closed(out)?
+    out
+}

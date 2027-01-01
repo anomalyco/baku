@@ -1,0 +1,1054 @@
+namespace ba_anim.action
+
+// Layered action and NLA evaluation over scalar (RNA path, array index) channels.
+// Channels are seeded from the caller's base map; evaluated channels replace base entries.
+// For NLA channel defaults, supplied base values win and proportional properties default to 1.
+
+priv const AC_FCURVE_MUTED: i32 = 16i32
+
+// AnimData flags.
+priv const AC_ADT_NLA_SOLO_TRACK: i32 = 1i32
+priv const AC_ADT_NLA_EVAL_OFF: i32 = 2i32
+priv const AC_ADT_NLA_EDIT_ON: i32 = 4i32
+priv const AC_ADT_NLA_EDIT_NOMAP: i32 = 8i32
+
+// NlaTrack flags.
+priv const AC_NLATRACK_MUTED: i32 = 4i32
+priv const AC_NLATRACK_SOLO: i32 = 8i32
+priv const AC_NLATRACK_DISABLED: i32 = 1024i32
+
+// NlaStrip flags.
+priv const AC_NLASTRIP_FLAG_ACTIVE: i32 = 1i32
+priv const AC_NLASTRIP_FLAG_USR_INFLUENCE: i32 = 32i32
+priv const AC_NLASTRIP_FLAG_USR_TIME: i32 = 64i32
+priv const AC_NLASTRIP_FLAG_SYNC_LENGTH: i32 = 512i32
+priv const AC_NLASTRIP_FLAG_REVERSE: i32 = 2048i32
+priv const AC_NLASTRIP_FLAG_MUTED: i32 = 4096i32
+priv const AC_NLASTRIP_FLAG_NO_TIME_MAP: i32 = 536870912i32
+
+// NlaStrip blend modes.
+priv const AC_NLASTRIP_MODE_REPLACE: i32 = 0i32
+priv const AC_NLASTRIP_MODE_ADD: i32 = 1i32
+priv const AC_NLASTRIP_MODE_SUBTRACT: i32 = 2i32
+priv const AC_NLASTRIP_MODE_MULTIPLY: i32 = 3i32
+priv const AC_NLASTRIP_MODE_COMBINE: i32 = 4i32
+
+// NlaStrip extrapolation modes.
+priv const AC_NLASTRIP_EXTEND_HOLD: i32 = 0i32
+priv const AC_NLASTRIP_EXTEND_HOLD_FORWARD: i32 = 1i32
+priv const AC_NLASTRIP_EXTEND_NOTHING: i32 = 2i32
+
+// Layer mix modes.
+priv const AC_LAYER_MIX_REPLACE: i32 = 0i32
+priv const AC_LAYER_MIX_OFFSET: i32 = 1i32
+priv const AC_LAYER_MIX_ADD: i32 = 2i32
+priv const AC_LAYER_MIX_SUBTRACT: i32 = 3i32
+priv const AC_LAYER_MIX_MULTIPLY: i32 = 4i32
+
+priv const AC_MINAFRAMEF: f32 = -1048574.0f32
+priv const AC_MAXFRAMEF: f32 = 1048574.0f32
+
+// Read AnimData from an ID block or from an AnimData block directly.
+pub fn anim_data(owner: ba_anim.blend.Value) -> Option<ba_anim.blend.AnimData> {
+    return ba_anim.blend.rig_anim_data(owner)
+}
+
+// Evaluate all animation on an ID: its NLA stack and active action, or the active
+// action alone when no NLA tracks exist or NLA evaluation is off.
+pub fn evaluate(
+    data: ba_anim.blend.AnimData,
+    actions: [ba_anim.blend.Action],
+    frame: f32,
+    base: Values
+) -> Values fails { ba_anim.AnimError } {
+    let stacks = Map.new<u64, ba_anim.fmodifier.ModifierStack>()
+    return evaluate_with(data, actions, frame, base, stacks)?
+}
+
+// evaluate with the value F-Modifier stacks of the evaluated curves.
+pub fn evaluate_with<T: ba_anim.fmodifier.ModifierStacks>(
+    data: ba_anim.blend.AnimData,
+    actions: [ba_anim.blend.Action],
+    frame: f32,
+    base: Values,
+    modifiers: T
+) -> Values fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(std.f32.is_finite(frame), "non-finite animation frame")?
+    ba_anim.ensure_ok(std.f32.is_finite(data.influence), "nonfinite NLA data")?
+    for track in data.tracks.view_of() {
+        for s in track.strips.view_of() {
+            let ok = std.f32.is_finite(s.influence)
+                && std.f32.is_finite(s.start)
+                && std.f32.is_finite(s.end)
+                && std.f32.is_finite(s.scale)
+                && std.f32.is_finite(s.repeat)
+                && std.f32.is_finite(s.actstart)
+                && std.f32.is_finite(s.actend)
+                && std.f32.is_finite(s.blend_in)
+                && std.f32.is_finite(s.blend_out)
+            ba_anim.ensure_ok(ok, "nonfinite NLA data")?
+        }
+    }
+    let nla_enabled = data.tracks.len() != 0u64 && !ac_has_flag(data.flags, AC_ADT_NLA_EVAL_OFF)
+    if !nla_enabled {
+        if data.action == 0u64 {
+            return base.clone()
+        }
+        let action = ac_find_action(actions, data.action)?
+        return ac_action_values(action, data.slot_handle, frame, base, modifiers)?
+    }
+    return ac_evaluate_nla(data, actions, frame, base, modifiers)?
+}
+
+// Evaluate one layered action slot at frame, overlaid on base.
+pub fn evaluate_action(
+    action: ba_anim.blend.Action,
+    slot: i32,
+    frame: f32,
+    base: Values
+) -> Values fails { ba_anim.AnimError } {
+    let stacks = Map.new<u64, ba_anim.fmodifier.ModifierStack>()
+    return ac_action_values(action, slot, frame, base, stacks)?
+}
+
+priv fn ac_action_values<T: ba_anim.fmodifier.ModifierStacks>(
+    action: ba_anim.blend.Action,
+    slot: i32,
+    frame: f32,
+    base: Values,
+    modifiers: T
+) -> Values fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(std.f32.is_finite(frame), "non-finite animation frame")?
+    for ly in action.layers.view_of() {
+        ba_anim.ensure_ok(std.f32.is_finite(ly.influence), "nonfinite layer influence")?
+    }
+    let evaluated = ac_evaluate_layers(action, slot, frame, modifiers)?
+    let values = base.clone()
+    values.extend_from(evaluated)
+    for e in values.sorted_entries() {
+        ba_anim.ensure_ok(std.f32.is_finite(e.value), "nonfinite animation result")?
+    }
+    return values
+}
+
+priv fn ac_find_action(
+    actions: [ba_anim.blend.Action],
+    old: u64
+) -> ba_anim.blend.Action fails { ba_anim.AnimError } {
+    if actions.len() >= 16u64 {
+        let lo = 0u64
+        let hi = actions.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let aold = actions[mid].old
+            if aold < old {
+                lo = mid + 1u64
+            } else if aold > old {
+                hi = mid
+            } else {
+                return actions[mid].clone()
+            }
+        }
+    }
+    for action in actions {
+        if action.old == old {
+            return action.clone()
+        }
+    }
+    fail ba_anim.err("missing action ${old}")
+}
+
+priv fn ac_has_flag(flags: i32, mask: i32) -> bool {
+    return flags & mask != 0i32
+}
+
+priv fn ac_equalf(a: f32, b: f32) -> bool {
+    return std.f32.abs(a - b) < std.f32.EPSILON
+}
+
+priv fn ac_evaluatable<T: ba_anim.fmodifier.ModifierStacks>(
+    curve: ba_anim.blend.FCurve,
+    modifiers: T
+) -> bool {
+    return curve.rna_path.len() != 0u64
+        && !ac_has_flag(curve.flag, AC_FCURVE_MUTED)
+        && (curve.keyframes.len() != 0u64 || modifiers.has_modifier(curve.old))
+}
+
+priv fn ac_curve_value<T: ba_anim.fmodifier.ModifierStacks>(
+    curve: ba_anim.blend.FCurve,
+    frame: f32,
+    modifiers: T
+) -> f32 fails { ba_anim.AnimError } {
+    let stack_value = modifiers.evaluate_modifier(curve.old, curve, frame)?
+    if stack_value is .Some(value) {
+        return value
+    }
+    return ba_anim.fcurve.evaluate(curve, frame)?
+}
+
+priv fn ac_evaluate_fcurves<T: ba_anim.fmodifier.ModifierStacks>(
+    curves: [ba_anim.blend.FCurve],
+    frame: f32,
+    modifiers: T
+) -> Values fails { ba_anim.AnimError } {
+    let values = Values.new()
+    for curve in curves {
+        if !ac_evaluatable(curve, modifiers) {
+            continue
+        }
+        let value = ac_curve_value(curve, frame, modifiers)?
+        values.insert(curve.rna_path, curve.array_index, value)
+    }
+    for e in values.sorted_entries() {
+        ba_anim.ensure_ok(std.f32.is_finite(e.value), "nonfinite animation result")?
+    }
+    return values
+}
+
+// Layered Actions
+
+priv fn ac_evaluate_layers<T: ba_anim.fmodifier.ModifierStacks>(
+    action: ba_anim.blend.Action,
+    slot: i32,
+    frame: f32,
+    modifiers: T
+) -> Values fails { ba_anim.AnimError } {
+    if slot == 0i32 {
+        return Values.new()
+    }
+    let result = Values.new()
+    for ly in action.layers.view_of() {
+        if ly.influence <= 0.0f32 {
+            continue
+        }
+        let layer_result = ac_evaluate_layer(ly, slot, frame, modifiers)?
+        if layer_result.is_empty() {
+            continue
+        }
+        if result.is_empty() {
+            result = layer_result
+            continue
+        }
+        ac_blend_layer_results(mut result, layer_result, ly.influence, ly.mix_mode)
+    }
+    return result
+}
+
+priv fn ac_evaluate_layer<T: ba_anim.fmodifier.ModifierStacks>(
+    ly: ba_anim.blend.ActionLayer,
+    slot: i32,
+    frame: f32,
+    modifiers: T
+) -> Values fails { ba_anim.AnimError } {
+    let weak_result = Values.new()
+    for strip in ly.strips.view_of() {
+        if strip.strip_type != 0i8 {
+            continue
+        }
+        if !(strip.frame_start <= frame && frame <= strip.frame_end) {
+            continue
+        }
+        let bag_index = 0u64
+        let found = false
+        while bag_index < strip.channelbags.len() {
+            if strip.channelbags[bag_index].slot_handle == slot {
+                found = true
+                break
+            }
+            bag_index += 1u64
+        }
+        if !found {
+            continue
+        }
+        let bag = strip.channelbags.get_view(bag_index)
+        let .Some(bag_view) = bag else {
+            continue
+        }
+        let strip_result = ac_evaluate_fcurves(
+            bag_view.fcurves.view_of(),
+            frame - strip.frame_offset,
+            modifiers
+        )?
+        if strip_result.is_empty() {
+            continue
+        }
+        // A result from the last frame of a strip is weak; keep looking for a
+        // strong result from a following overlapping strip.
+        if strip.frame_end == frame {
+            weak_result = strip_result
+            continue
+        }
+        return strip_result
+    }
+    return weak_result
+}
+
+priv fn ac_blend_layer_results(
+    mut result: Values,
+    layer_result: Values,
+    influence: f32,
+    mix_mode: i32
+) {
+    for e in layer_result.sorted_entries() {
+        let value = e.value
+        match result.get(e.path, e.index) {
+            .None => {
+                result.insert(e.path, e.index, value * influence)
+            }
+            .Some(last) => {
+                let blended = match mix_mode {
+                    AC_LAYER_MIX_REPLACE => value * influence,
+                    AC_LAYER_MIX_OFFSET => influence * (1.0f32 - value) + last * value,
+                    AC_LAYER_MIX_ADD => last + value * influence,
+                    AC_LAYER_MIX_SUBTRACT => last - value * influence,
+                    AC_LAYER_MIX_MULTIPLY => last * (value * influence),
+                    _ => last
+                }
+                result.insert(e.path, e.index, blended)
+            }
+        }
+    }
+}
+
+// NLA Evaluation
+
+@derive(Copy)
+priv enum AcSide {
+    Within,
+    Before,
+    After,
+}
+
+@derive(Copy)
+priv struct AcSelectedStrip {
+    priv action: u64
+    priv slot_handle: i32
+    priv blend_mode: i32
+    priv influence: f32
+    priv strip_time: f32
+}
+
+priv fn ac_evaluate_nla<T: ba_anim.fmodifier.ModifierStacks>(
+    data: ba_anim.blend.AnimData,
+    actions: [ba_anim.blend.Action],
+    frame: f32,
+    base: Values,
+    modifiers: T
+) -> Values fails { ba_anim.AnimError } {
+    let tweaking = ac_has_flag(data.flags, AC_ADT_NLA_EDIT_ON)
+    let tweaked_track: Option<u64> = .None
+    if tweaking {
+        let ti = 0u64
+        while ti < data.tracks.len() {
+            if ac_has_flag(data.tracks[ti].flags, AC_NLATRACK_DISABLED) {
+                tweaked_track = .Some(ti)
+                break
+            }
+            ti += 1u64
+        }
+    }
+    let soloing = ac_has_flag(data.flags, AC_ADT_NLA_SOLO_TRACK)
+
+    let has_strips = false
+    let selected = Vec.new<AcSelectedStrip>()
+    let index = 0u64
+    while index < data.tracks.len() {
+        let track = data.tracks[index]
+        let is_tweaked = match tweaked_track {
+            .Some(k) => k == index,
+            .None => false
+        }
+        if ac_track_evaluatable(data, track, is_tweaked) {
+            if track.strips.len() != 0u64 {
+                has_strips = true
+            }
+            if is_tweaked {
+                match ac_tweaked_strip(data, actions, track) {
+                    .Some(tweaked) => {
+                        let single = Vec.new<ba_anim.blend.NlaStrip>()
+                        single.push(tweaked)
+                        if ac_select_strip(single.view_of(), frame) is .Some(strip) {
+                            selected.push(strip)
+                        }
+                    }
+                    .None => {}
+                }
+            } else {
+                if ac_select_strip(track.strips.view_of(), frame) is .Some(strip) {
+                    selected.push(strip)
+                }
+            }
+        }
+        index += 1u64
+    }
+
+    if ac_is_action_track_evaluated_without_nla(data, has_strips) {
+        let action = ac_find_action(actions, data.action)?
+        return ac_action_values(action, data.slot_handle, frame, base, modifiers)?
+    }
+
+    // The active Action is appended as the top-most NLA strip, unless soloing
+    // or tweaking (where the tweaked strip above stands in for it).
+    if !tweaking && !soloing && data.action != 0u64 {
+        let action = ac_find_action(actions, data.action)?
+        let range = ac_action_key_range(action)
+        let actstart = range.0
+        let actend = range.1
+        let action_strip = ba_anim.blend.NlaStrip.default()
+        action_strip.action = data.action
+        action_strip.slot_handle = data.slot_handle
+        action_strip.start = actstart
+        action_strip.end = actend
+        action_strip.actstart = actstart
+        action_strip.actend = actend
+        action_strip.repeat = 1.0f32
+        action_strip.scale = 1.0f32
+        action_strip.influence = data.influence
+        action_strip.blend_mode = data.blend_mode
+        action_strip.extend_mode = data.extend_mode
+        action_strip.flags = AC_NLASTRIP_FLAG_USR_INFLUENCE | AC_NLASTRIP_FLAG_NO_TIME_MAP
+        action_strip.blend_in = 0.0f32
+        action_strip.blend_out = 0.0f32
+        let single = Vec.new<ba_anim.blend.NlaStrip>()
+        single.push(action_strip)
+        if ac_select_strip(single.view_of(), frame) is .Some(strip) {
+            selected.push(strip)
+        }
+    }
+
+    let domain = Map.new<ChannelKey, bool>()
+    ac_collect_domain(data, actions, mut domain)?
+
+    let snapshot = Values.new()
+    let si = 0u64
+    while si < selected.len() {
+        let strip = selected[si]
+        let action = ac_find_action(actions, strip.action)?
+        let upper = Values.new()
+        let curves = ac_nla_slot_fcurves(action, strip.slot_handle)
+        for curve in curves.view_of() {
+            if !ac_evaluatable(curve, modifiers) {
+                continue
+            }
+            let value = ac_curve_value(curve, strip.strip_time, modifiers)?
+            upper.insert(curve.rna_path, curve.array_index, value)
+        }
+        if strip.blend_mode == AC_NLASTRIP_MODE_COMBINE {
+            ac_combine_rotations(mut snapshot, mut upper, mut domain, base, strip.influence)
+        }
+        for e in upper.sorted_entries() {
+            let default = ac_base_default(base, e.path, e.index)
+            let lower = match snapshot.get(e.path, e.index) {
+                .Some(v) => v,
+                .None => default
+            }
+            let blended = ac_blend_nla(
+                strip.blend_mode,
+                lower,
+                e.value,
+                strip.influence,
+                e.path,
+                default
+            )
+            snapshot.insert(e.path, e.index, blended)
+        }
+        si += 1u64
+    }
+
+    let values = base.clone()
+    for key in domain.keys() {
+        let value = match snapshot.get_key(key) {
+            .Some(v) => v,
+            .None => ac_base_default(base, key.path, key.index)
+        }
+        values.insert(key.path, key.index, value)
+    }
+    // Drop only non-finite channels so sibling channels on the same ID still evaluate.
+    for e in values.sorted_entries() {
+        if !std.f32.is_finite(e.value) {
+            let _ = values.remove(e.path, e.index)
+        }
+    }
+    return values
+}
+
+priv fn ac_track_enabled(data: ba_anim.blend.AnimData, track: ba_anim.blend.NlaTrack) -> bool {
+    if ac_has_flag(data.flags, AC_ADT_NLA_SOLO_TRACK) {
+        return ac_has_flag(track.flags, AC_NLATRACK_SOLO)
+    }
+    return !ac_has_flag(track.flags, AC_NLATRACK_MUTED)
+}
+
+priv fn ac_track_evaluatable(
+    data: ba_anim.blend.AnimData,
+    track: ba_anim.blend.NlaTrack,
+    tweaked: bool
+) -> bool {
+    if ac_has_flag(track.flags, AC_NLATRACK_DISABLED) && !tweaked {
+        return false
+    }
+    return ac_track_enabled(data, track)
+}
+
+priv fn ac_is_action_track_evaluated_without_nla(
+    data: ba_anim.blend.AnimData,
+    has_strips: bool
+) -> bool {
+    return data.action != 0u64
+        && !has_strips
+        && !ac_has_flag(data.flags, AC_ADT_NLA_SOLO_TRACK | AC_ADT_NLA_EDIT_ON)
+}
+
+priv fn ac_tweaked_strip(
+    data: ba_anim.blend.AnimData,
+    actions: [ba_anim.blend.Action],
+    track: ba_anim.blend.NlaTrack
+) -> Option<ba_anim.blend.NlaStrip> {
+    let found: Option<ba_anim.blend.NlaStrip> = .None
+    let i = 0u64
+    while i < track.strips.len() {
+        let strip = track.strips[i]
+        if ac_has_flag(strip.flags, AC_NLASTRIP_FLAG_ACTIVE) {
+            found = .Some(strip)
+            break
+        }
+        i += 1u64
+    }
+    if found is .None {
+        let j = 0u64
+        while j < track.strips.len() {
+            let strip = track.strips[j]
+            if strip.action == data.action && strip.slot_handle == data.slot_handle {
+                found = .Some(strip)
+                break
+            }
+            j += 1u64
+        }
+    }
+    let .Some(tweaked) = found else {
+        return .None
+    }
+    if ac_has_flag(tweaked.flags, AC_NLASTRIP_FLAG_SYNC_LENGTH) {
+        let ai = 0u64
+        while ai < actions.len() {
+            if actions[ai].old == tweaked.action {
+                let previous_actstart = tweaked.actstart
+                let range = ac_action_slot_key_range(actions[ai], tweaked.slot_handle)
+                tweaked.actstart = range.0
+                tweaked.actend = range.1
+                if tweaked.actend <= tweaked.actstart {
+                    tweaked.actend = tweaked.actstart + 1.0f32
+                }
+                tweaked.start = tweaked.start
+                    + (tweaked.actstart - previous_actstart) * tweaked.scale
+                let mapping = tweaked.scale * tweaked.repeat
+                if !ac_equalf(mapping, 0.0f32) {
+                    let act_length = if tweaked.actend <= tweaked.actstart {
+                        1.0f32
+                    } else {
+                        tweaked.actend - tweaked.actstart
+                    }
+                    tweaked.end = act_length * mapping + tweaked.start
+                }
+                break
+            }
+            ai += 1u64
+        }
+    }
+    let in_place = !ac_has_flag(data.flags, AC_ADT_NLA_EDIT_NOMAP)
+        && !ac_has_flag(tweaked.flags, AC_NLASTRIP_FLAG_USR_TIME)
+    if !in_place {
+        tweaked.extend_mode = AC_NLASTRIP_EXTEND_HOLD
+        tweaked.flags = tweaked.flags | AC_NLASTRIP_FLAG_NO_TIME_MAP
+    }
+    return .Some(tweaked)
+}
+
+priv fn ac_collect_domain(
+    data: ba_anim.blend.AnimData,
+    actions: [ba_anim.blend.Action],
+    mut domain: Map<ChannelKey, bool>
+) -> () fails { ba_anim.AnimError } {
+    if !ac_has_flag(data.flags, AC_ADT_NLA_EDIT_ON) && data.action != 0u64 {
+        let action = ac_find_action(actions, data.action)?
+        ac_add_action_domain(action, data.slot_handle, mut domain)
+    }
+    for track in data.tracks.view_of() {
+        if !ac_track_enabled(data, track) {
+            continue
+        }
+        for strip in track.strips.view_of() {
+            if strip.action == 0u64 {
+                continue
+            }
+            let action = ac_find_action(actions, strip.action)?
+            ac_add_action_domain(action, strip.slot_handle, mut domain)
+        }
+    }
+}
+
+priv fn ac_add_action_domain(
+    action: ba_anim.blend.Action,
+    slot: i32,
+    mut domain: Map<ChannelKey, bool>
+) {
+    let curves = ac_nla_slot_fcurves(action, slot)
+    for curve in curves.view_of() {
+        if curve.rna_path.len() != 0u64
+            && !ac_has_flag(curve.flag, AC_FCURVE_MUTED)
+            && curve.keyframes.len() != 0u64
+        {
+            domain.insert(ChannelKey { path: curve.rna_path.clone(), index: curve.array_index }, true)
+        }
+    }
+}
+
+// Channel bag lookup used by the NLA code: the first channel bag for a slot
+// across the action's layers and strips.
+priv fn ac_nla_slot_fcurves(
+    action: ba_anim.blend.Action,
+    slot: i32
+) -> Vec<ba_anim.blend.FCurve> {
+    if slot == 0i32 {
+        return Vec.new<ba_anim.blend.FCurve>()
+    }
+    for ly in action.layers.view_of() {
+        for strip in ly.strips.view_of() {
+            if strip.strip_type != 0i8 {
+                continue
+            }
+            for bag in strip.channelbags.view_of() {
+                if bag.slot_handle == slot {
+                    let out = Vec.with_capacity<ba_anim.blend.FCurve>(bag.fcurves.len())
+                    for c in bag.fcurves.view_of() {
+                        out.push(c.clone())
+                    }
+                    return out
+                }
+            }
+        }
+    }
+    return Vec.new<ba_anim.blend.FCurve>()
+}
+
+priv fn ac_select_strip(
+    strips: [ba_anim.blend.NlaStrip],
+    frame: f32
+) -> Option<AcSelectedStrip> {
+    if strips.len() == 0u64 {
+        return .None
+    }
+    let chosen: Option<(u64, AcSide)> = .None
+    let i = 0u64
+    while i < strips.len() {
+        let strip = strips[i]
+        let in_range = strip.start <= frame && frame <= strip.end
+        if ac_has_flag(strip.flags, AC_NLASTRIP_FLAG_NO_TIME_MAP) {
+            match strip.extend_mode {
+                AC_NLASTRIP_EXTEND_HOLD => {
+                    in_range = true
+                }
+                AC_NLASTRIP_EXTEND_HOLD_FORWARD => {
+                    in_range = frame >= strip.start
+                }
+                _ => {}
+            }
+        }
+        if in_range {
+            chosen = .Some((i, AcSide.Within))
+            break
+        }
+        if frame < strip.start {
+            if i == 0u64 {
+                if strip.extend_mode == AC_NLASTRIP_EXTEND_HOLD {
+                    chosen = .Some((i, AcSide.Before))
+                }
+            } else if strips[i - 1u64].extend_mode != AC_NLASTRIP_EXTEND_NOTHING {
+                chosen = .Some((i - 1u64, AcSide.After))
+            }
+            break
+        }
+        if frame > strip.end && i + 1u64 == strips.len() {
+            if strip.extend_mode != AC_NLASTRIP_EXTEND_NOTHING {
+                chosen = .Some((i, AcSide.After))
+            }
+            break
+        }
+        i += 1u64
+    }
+    let .Some(pick) = chosen else {
+        return .None
+    }
+    let index = pick.0
+    let side = pick.1
+    let strip = strips[index]
+    if ac_has_flag(strip.flags, AC_NLASTRIP_FLAG_MUTED) {
+        return .None
+    }
+    let cframe = match side {
+        .Within => frame,
+        .Before => strip.start,
+        .After => strip.end
+    }
+    let influence = if ac_has_flag(strip.flags, AC_NLASTRIP_FLAG_USR_INFLUENCE) {
+        strip.influence
+    } else {
+        ac_nla_strip_influence(strip, cframe)
+    }
+    if influence <= 0.0f32 {
+        return .None
+    }
+    let strip_time = if ac_has_flag(strip.flags, AC_NLASTRIP_FLAG_NO_TIME_MAP) {
+        cframe
+    } else {
+        ac_nla_strip_time(strip, cframe)
+    }
+    if strip.action == 0u64 {
+        return .None
+    }
+    return .Some(AcSelectedStrip {
+        action: strip.action,
+        slot_handle: strip.slot_handle,
+        blend_mode: strip.blend_mode,
+        influence: influence,
+        strip_time: strip_time
+    })
+}
+
+priv fn ac_nla_strip_influence(strip: ba_anim.blend.NlaStrip, cframe: f32) -> f32 {
+    let blend_in = std.f32.abs(strip.blend_in)
+    let blend_out = std.f32.abs(strip.blend_out)
+    if !ac_equalf(blend_in, 0.0f32) && cframe <= strip.start + blend_in {
+        return std.f32.abs(cframe - strip.start) / blend_in
+    }
+    if !ac_equalf(blend_out, 0.0f32) && cframe >= strip.end - blend_out {
+        return std.f32.abs(strip.end - cframe) / blend_out
+    }
+    return 1.0f32
+}
+
+priv fn ac_nla_strip_time(strip: ba_anim.blend.NlaStrip, frame: f32) -> f32 {
+    let repeat = if ac_equalf(strip.repeat, 0.0f32) {
+        1.0f32
+    } else {
+        strip.repeat
+    }
+    let scale = std.f32.abs(if ac_equalf(strip.scale, 0.0f32) {
+        1.0f32
+    } else {
+        strip.scale
+    })
+    let act_length = if strip.actend <= strip.actstart {
+        1.0f32
+    } else {
+        strip.actend - strip.actstart
+    }
+    if ac_has_flag(strip.flags, AC_NLASTRIP_FLAG_REVERSE) {
+        if ac_equalf(frame, strip.end) && ac_equalf(repeat, std.f32.floor(repeat)) {
+            return strip.actstart
+        }
+        return strip.actend
+            - ba_anim.f32_rem(frame - strip.start, act_length * scale) / scale
+    }
+    if ac_equalf(frame, strip.end) && ac_equalf(repeat, std.f32.floor(repeat)) {
+        return strip.actend
+    }
+    return strip.actstart
+        + ba_anim.f32_rem(frame - strip.start, act_length * scale) / scale
+}
+
+@derive(Copy)
+priv enum AcMixMode {
+    Add,
+    Multiply,
+    Quaternion,
+    AxisAngle,
+}
+
+priv fn ac_last_segment(path: str) -> str {
+    let pair = std.text.rsplit_once(path, ".") catch {
+        std.NotFound { .. } => {
+            return path.clone()
+        }
+    }
+    return pair.after.clone()
+}
+
+priv fn ac_property_mix_mode(path: str) -> AcMixMode {
+    let last = ac_last_segment(path)
+    if last == "scale"
+        || last == "delta_scale"
+        || last == "custom_shape_scale_xyz"
+        || last == "bbone_scalein"
+        || last == "bbone_scaleout"
+    {
+        return AcMixMode.Multiply
+    }
+    if last == "rotation_quaternion" || last == "delta_rotation_quaternion" {
+        return AcMixMode.Quaternion
+    }
+    if last == "rotation_axis_angle" || last == "delta_rotation_axis_angle" {
+        return AcMixMode.AxisAngle
+    }
+    return AcMixMode.Add
+}
+
+priv fn ac_path_default(path: str) -> f32 {
+    if path == "lens" {
+        return 50.0f32
+    }
+    if path == "sensor_width" {
+        return 36.0f32
+    }
+    if path == "sensor_height" {
+        return 24.0f32
+    }
+    if path == "clip_start" {
+        return 0.1f32
+    }
+    if path == "clip_end" {
+        return 1000.0f32
+    }
+    if path == "ortho_scale" {
+        return 6.0f32
+    }
+    if path == "energy" {
+        return 10.0f32
+    }
+    if path == "spot_size" {
+        return 0.78539816f32
+    }
+    if path == "spot_blend" {
+        return 0.15f32
+    }
+    if path == "temperature" {
+        return 6500.0f32
+    }
+    if std.text.ends_with(path, ".influence") {
+        return 1.0f32
+    }
+    return 0.0f32
+}
+
+priv fn ac_base_default(base: Values, path: str, index: i32) -> f32 {
+    let mode = ac_property_mix_mode(path)
+    let fallback = match mode {
+        .Multiply => 1.0f32,
+        .Quaternion => {
+            if index == 0i32 {
+                1.0f32
+            } else {
+                ac_path_default(path)
+            }
+        }
+        _ => ac_path_default(path)
+    }
+    let value = match base.get(path, index) {
+        .Some(v) => v,
+        .None => fallback
+    }
+    let is_multiply = match mode {
+        .Multiply => true,
+        _ => false
+    }
+    if is_multiply && ac_equalf(value, 0.0f32) {
+        return 1.0f32
+    }
+    return value
+}
+
+// NLA COMBINE accumulates rotations as lower * upper^influence.
+priv fn ac_combine_rotations(
+    mut snapshot: Values,
+    mut upper: Values,
+    mut domain: Map<ChannelKey, bool>,
+    base: Values,
+    influence: f32
+) {
+    let paths = Map.new<str, bool>()
+    for e in upper.sorted_entries() {
+        match ac_property_mix_mode(e.path) {
+            .Quaternion => {
+                paths.insert(e.path.clone(), true)
+            }
+            _ => {}
+        }
+    }
+    for p in paths.keys() {
+        let path = p
+        let lower4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let strip4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let i = 0u64
+        while i < 4u64 {
+            let idx = i.to_i32()
+            lower4[i] = match snapshot.get(path, idx) {
+                .Some(v) => v,
+                .None => ac_base_default(base, path, idx)
+            }
+            strip4[i] = match upper.remove(path, idx) {
+                .Some(v) => v,
+                .None => ac_base_default(base, path, idx)
+            }
+            i += 1u64
+        }
+        let q_in = math.Quat.from_xyzw(strip4[1], strip4[2], strip4[3], strip4[0])
+        let q = if q_in.length_sq() > 0.0f32 {
+            match q_in.try_normalize() {
+                .Some(n) => n,
+                .None => math.Quat.IDENTITY
+            }
+        } else {
+            math.Quat.IDENTITY
+        }
+        let angle = influence * std.f32.acos(ba_anim.safe_clamp_f32(q.w, -1.0f32, 1.0f32))
+        let sincos = std.f32.sin_cos(angle)
+        let sin = sincos.0
+        let cos = sincos.1
+        let xyz = math.Vec3.new(q.x, q.y, q.z).normalize_or_zero().scale(sin)
+        let qlower_in = math.Quat.from_xyzw(lower4[1], lower4[2], lower4[3], lower4[0])
+        let qlower = if qlower_in.length_sq() > 0.0f32 {
+            match qlower_in.try_normalize() {
+                .Some(n) => n,
+                .None => math.Quat.IDENTITY
+            }
+        } else {
+            math.Quat.IDENTITY
+        }
+        let qrot = math.Quat.from_xyzw(xyz.x, xyz.y, xyz.z, cos)
+        let result = qlower.mul(qrot)
+        let out: [f32; 4] = [result.w, result.x, result.y, result.z]
+        let k = 0u64
+        while k < 4u64 {
+            let idx = k.to_i32()
+            domain.insert(ChannelKey { path: path.clone(), index: idx }, true)
+            snapshot.insert(path, idx, out[k])
+            k += 1u64
+        }
+    }
+}
+
+priv fn ac_blend_nla(
+    blend_mode: i32,
+    lower: f32,
+    upper: f32,
+    influence: f32,
+    path: str,
+    base: f32
+) -> f32 {
+    if ac_equalf(influence, 0.0f32) {
+        return lower
+    }
+    if blend_mode == AC_NLASTRIP_MODE_ADD {
+        return lower + (upper * influence)
+    }
+    if blend_mode == AC_NLASTRIP_MODE_SUBTRACT {
+        return lower - (upper * influence)
+    }
+    if blend_mode == AC_NLASTRIP_MODE_MULTIPLY {
+        return influence * (lower * upper) + (1.0f32 - influence) * lower
+    }
+    if blend_mode == AC_NLASTRIP_MODE_COMBINE {
+        match ac_property_mix_mode(path) {
+            .Multiply => {
+                let b = if ac_equalf(base, 0.0f32) {
+                    1.0f32
+                } else {
+                    base
+                }
+                return lower * std.f32.pow(upper / b, influence)
+            }
+            _ => {
+                return lower + (upper - base) * influence
+            }
+        }
+    }
+    return lower * (1.0f32 - influence) + (upper * influence)
+}
+
+// Action Key Range
+
+priv fn ac_include_curve_range(
+    curve: ba_anim.blend.FCurve,
+    include_modifiers: bool,
+    min_in: f32,
+    max_in: f32,
+    found_in: bool
+) -> (f32, f32, bool) {
+    let min = min_in
+    let max = max_in
+    let found = found_in
+    if curve.keyframes.len() != 0u64 {
+        let first = curve.keyframes[0u64]
+        let last = curve.keyframes[curve.keyframes.len() - 1u64]
+        min = std.f32.min(min, first.frame)
+        max = std.f32.max(max, last.frame)
+        found = true
+    }
+    if include_modifiers {
+        match curve.cycles {
+            .Some(cycles) => {
+                if cycles.before_mode != 0i32 {
+                    min = AC_MINAFRAMEF
+                }
+                if cycles.after_mode != 0i32 {
+                    max = AC_MAXFRAMEF
+                }
+                found = true
+            }
+            .None => {}
+        }
+    }
+    return (min, max, found)
+}
+
+priv fn ac_finish_range(min: f32, max: f32, found: bool) -> (f32, f32) {
+    if found {
+        return (std.f32.max(min, AC_MINAFRAMEF), std.f32.min(max, AC_MAXFRAMEF))
+    }
+    return (0.0f32, 0.0f32)
+}
+
+// Frame range of all keys in the action (all layers, strips, slots and bags),
+// including modifier extents, with a non-zero length ensured.
+priv fn ac_action_key_range(action: ba_anim.blend.Action) -> (f32, f32) {
+    let min = 999999999.0f32
+    let max = -999999999.0f32
+    let found = false
+    for ly in action.layers.view_of() {
+        for strip in ly.strips.view_of() {
+            if strip.strip_type != 0i8 {
+                continue
+            }
+            for bag in strip.channelbags.view_of() {
+                for curve in bag.fcurves.view_of() {
+                    let r = ac_include_curve_range(curve, true, min, max, found)
+                    min = r.0
+                    max = r.1
+                    found = r.2
+                }
+            }
+        }
+    }
+    let res = ac_finish_range(min, max, found)
+    let start = res.0
+    let end = res.1
+    if end <= start {
+        end = start + 1.0f32
+    }
+    return (start, end)
+}
+
+priv fn ac_action_slot_key_range(action: ba_anim.blend.Action, slot: i32) -> (f32, f32) {
+    let curves = ac_nla_slot_fcurves(action, slot)
+    let min = 999999999.0f32
+    let max = -999999999.0f32
+    let found = false
+    for curve in curves.view_of() {
+        let r = ac_include_curve_range(curve, false, min, max, found)
+        min = r.0
+        max = r.1
+        found = r.2
+    }
+    return ac_finish_range(min, max, found)
+}

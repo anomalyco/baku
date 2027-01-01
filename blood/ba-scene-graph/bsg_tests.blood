@@ -1,0 +1,1600 @@
+namespace ba_scene_graph
+
+// Native Blood test suite for BSG1 wire, slabs, validation, store and leases.
+// Ports the behavioral contracts of crates/ba-scene-graph/tests/{records,malformed}.rs
+// plus deterministic serialization, incremental publication and corrupt-input fuzzing.
+
+priv fn tb1_id(n: u32) -> [u8; 16] {
+    let id: [u8; 16] = [0u8; 16]
+    id[0] = (n & 0xffu32).to_u8()
+    id[1] = ((n >> 8u32) & 0xffu32).to_u8()
+    id[2] = ((n >> 16u32) & 0xffu32).to_u8()
+    id[3] = ((n >> 24u32) & 0xffu32).to_u8()
+    id
+}
+
+priv fn tb1_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tb1_hash_vec_eq(a: Vec<[u8; 32]>, b: Vec<[u8; 32]>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !h_eq(a[i], b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tb1_slice32(bs: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bs[at + i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn tb1_slice16(bs: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bs[at + i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn tb1_u32_bytes(v: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    out[0] = (v & 0xffu32).to_u8()
+    out[1] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[2] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[3] = ((v >> 24u32) & 0xffu32).to_u8()
+    out
+}
+
+priv fn tb1_f32_bytes(f: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4u64)
+    out.push_bytes(tb1_u32_bytes(std.f32.to_bits(f)))
+    out
+}
+
+priv fn tb1_vec_f32_bytes(vals: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        out.push_bytes(tb1_u32_bytes(std.f32.to_bits(vals[i])))
+        i += 1u64
+    }
+    out
+}
+
+priv fn tb1_mat_bytes(m: [f32; 12]) -> Vec<u8> {
+    let vals: [f32; 12] = m
+    tb1_vec_f32_bytes(vals)
+}
+
+priv fn tb1_identity_with_x(x: f32) -> [f32; 12] {
+    let m = IDENTITY
+    m[3] = x
+    m
+}
+
+priv fn tb1_grid(side: u32) -> Mesh {
+    let m = Mesh {}
+    m.slots.push(tb1_id(1u32))
+    let w = side + 1u32
+    let y: u32 = 0u32
+    while y < w {
+        let x: u32 = 0u32
+        while x < w {
+            m.positions.push([x.to_f32(), y.to_f32(), 0.0f32])
+            if x < side && y < side {
+                let i = y * w + x
+                m.indices.push([i, i + 1u32, i + w])
+                m.indices.push([i + w, i + 1u32, i + w + 1u32])
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let n = m.indices.len()
+    let k: u64 = 0u64
+    while k < n {
+        m.tri_material.push(0u32)
+        m.tri_flags.push(1u8)
+        k += 1u64
+    }
+    m
+}
+
+priv fn tb1_fixture() -> Scene {
+    let s = Scene { resources: Resources.new() }
+    let .Ok(ls_h) = s.resources.string("scene_linear") else { assert false; return s }
+    let .Ok(disp_h) = s.resources.string("sRGB") else { assert false; return s }
+    let .Ok(view_h) = s.resources.string("Standard") else { assert false; return s }
+    s.color.linear_space = ls_h
+    s.color.display = disp_h
+    s.color.view = view_h
+    s.materials.insert(id_to_key(tb1_id(1u32)), MaterialGraph.principled([0.2f32, 0.4f32, 0.6f32]))
+    let cube = Mesh {}
+    let pos: [[f32; 3]; 8] = [
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        [-1.0f32, 1.0f32, 1.0f32],
+    ]
+    let pi: u64 = 0u64
+    while pi < 8u64 {
+        cube.positions.push(pos[pi])
+        pi += 1u64
+    }
+    let idx: [[u32; 3]; 12] = [
+        [0u32, 2u32, 1u32],
+        [0u32, 3u32, 2u32],
+        [4u32, 5u32, 6u32],
+        [4u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32],
+        [0u32, 5u32, 4u32],
+        [1u32, 2u32, 6u32],
+        [1u32, 6u32, 5u32],
+        [2u32, 3u32, 7u32],
+        [2u32, 7u32, 6u32],
+        [3u32, 0u32, 4u32],
+        [3u32, 4u32, 7u32],
+    ]
+    let ii: u64 = 0u64
+    while ii < 12u64 {
+        cube.indices.push(idx[ii])
+        ii += 1u64
+    }
+    cube.slots.push(tb1_id(1u32))
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        cube.tri_material.push(0u32)
+        cube.tri_flags.push(14u8)
+        ti += 1u64
+    }
+    let uvs: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32]]
+    let ui: u64 = 0u64
+    while ui < 36u64 {
+        let ui3 = ui % 3u64
+        cube.uv.push(uvs[ui3])
+        ui += 1u64
+    }
+    let bases: [[f32; 3]; 6] = [
+        [0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+    ]
+    let gi: u64 = 0u64
+    while gi < 6u64 {
+        let ri: u64 = 0u64
+        while ri < 6u64 {
+            cube.normals.push(bases[gi])
+            ri += 1u64
+        }
+        gi += 1u64
+    }
+    cube.corner_normals = true
+    s.meshes.insert(id_to_key(tb1_id(1u32)), move cube)
+    s.meshes.insert(id_to_key(tb1_id(2u32)), tb1_grid(8u32))
+    let ei: u32 = 1u32
+    while ei <= 4u32 {
+        let e = Entity.new(tb1_id(ei))
+        if ei <= 2u32 {
+            e.geometry = tb1_id(ei)
+        }
+        if ei == 1u32 {
+            match s.resources.string("Cube 🧊") {
+                .Ok(h) => { e.name = h }
+                .Err(_) => {}
+            }
+        }
+        if ei >= 3u32 {
+            e.transform[11] = 5.0f32
+        }
+        let ekey = id_to_key(e.id)
+        s.entities.insert(move ekey, move e)
+        ei += 1u32
+    }
+    let cam = Camera {}
+    cam.entity = tb1_id(3u32)
+    cam.projection = 1u32
+    cam.fit = 0u32
+    cam.lens_mm = 50.0f32
+    cam.sensor_x_mm = 36.0f32
+    cam.sensor_y_mm = 24.0f32
+    cam.shift_x = 0.0f32
+    cam.shift_y = 0.0f32
+    cam.ortho_scale = 1.0f32
+    cam.near = 0.1f32
+    cam.far = 1000.0f32
+    cam.focus_m = 10.0f32
+    cam.fstop = 2.8f32
+    cam.aperture_ratio = 1.0f32
+    cam.blade_rotation = 0.0f32
+    cam.blades = 0u32
+    cam.options = h_null()
+    s.cameras.insert(id_to_key(tb1_id(3u32)), move cam)
+    s.render.camera = tb1_id(3u32)
+    let light = Light {}
+    light.entity = tb1_id(4u32)
+    light.kind = 1u32
+    light.flags = 0u32
+    light.rgb = [1.0f32, 1.0f32, 1.0f32]
+    light.energy = 50.0f32
+    light.size_x = 0.0f32
+    light.size_y = 0.0f32
+    light.radius = 0.1f32
+    light.spot_angle = 1.0f32
+    light.blend = 0.0f32
+    light.sun_angle = 0.0f32
+    light.shader = h_null()
+    light.options = h_null()
+    s.lights.insert(id_to_key(tb1_id(4u32)), move light)
+    s
+}
+
+priv fn tb1_built(scene: Scene) -> Snapshot {
+    let .Ok(v) = scene.build() else {
+        assert false
+        return Snapshot {}
+    }
+    v
+}
+
+priv fn tb1_fixture_snapshot() -> Snapshot {
+    tb1_built(tb1_fixture())
+}
+
+priv fn tb1_visibility_commit(mut store: SceneStoreState, base: u64, role: ActorRole, value: u32) -> Result<CommitReceipt, ConflictError> {
+    let ops: Vec<SceneOp> = []
+    let fields: Vec<FieldEdit> = [FieldEdit.Visibility { id: tb1_id(1u32), visibility: value }]
+    store.commit_as(CommitRequest.new(base, "role", ops), role, fields)
+}
+
+priv fn tb1_creation_commit(mut store: SceneStoreState) -> Result<CommitReceipt, ConflictError> {
+    let ops: Vec<SceneOp> = [SceneOp.Put { entity: Entity.new(tb1_id(9u32)) }]
+    let fields: Vec<FieldEdit> = [FieldEdit.Name { id: tb1_id(9u32), name: "Lamp" }]
+    store.commit_as(CommitRequest.new(0u64, "a", ops), ActorRole.Agent, fields)
+}
+
+priv fn tb1_field_commit(mut store: SceneStoreState, base: u64, role: ActorRole, field: FieldEdit) -> Result<CommitReceipt, ConflictError> {
+    let ops: Vec<SceneOp> = []
+    let fields: Vec<FieldEdit> = [field.clone()]
+    store.commit_as(CommitRequest.new(base, "a", ops), role, fields)
+}
+
+priv fn tb1_ratified_write(mut store: SceneStoreState, role: ActorRole, visibility: u32, explicit: bool) -> Result<CommitReceipt, ConflictError> {
+    let empty_ids: Vec<[u8; 16]> = []
+    let .Some(snap) = store.pin(0u64) else {
+        assert false
+        return .Err(ConflictError { base_revision: 0u64, head_revision: 0u64, conflicting_entities: empty_ids, cause: ConflictCause.StaleBase })
+    }
+    let .Some(entity) = snap.entity(tb1_id(1u32)) else {
+        assert false
+        return .Err(ConflictError { base_revision: 0u64, head_revision: 0u64, conflicting_entities: empty_ids, cause: ConflictCause.StaleBase })
+    }
+    entity.visibility = visibility
+    let ops: Vec<SceneOp> = []
+    let fields: Vec<FieldEdit> = []
+    if explicit {
+        fields.push(FieldEdit.Visibility { id: tb1_id(1u32), visibility: visibility })
+    } else {
+        ops.push(SceneOp.Put { entity: entity })
+    }
+    store.commit_as(CommitRequest.new(0u64, "writer", ops), role, fields)
+}
+
+priv fn tb1_payloads(snap: Snapshot) -> Vec<Vec<u8>> {
+    let slabs = snap.slabs()
+    let out = Vec.with_capacity<Vec<u8>>(slabs.len())
+    let i: u64 = 0u64
+    while i < slabs.len() {
+        out.push(slabs[i].bytes.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn tb1_mix64(z0: u64) -> u64 {
+    let z1 = std.u64.wrapping_mul(z0 ^ (z0 >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94d049bb133111ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn tb1_tamper(s: Snapshot, target: [u8; 32], at: u64, patch: [u8]) -> BsgError {
+    let slabs = s.slabs()
+    let found = false
+    let i: u64 = 0u64
+    while i < slabs.len() {
+        if h_eq(slabs[i].entry.hash, target) {
+            let j: u64 = 0u64
+            while j < patch.len() {
+                slabs[i].bytes[at + j] = patch[j]
+                j += 1u64
+            }
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        return BsgError.Invalid { msg: "tamper target missing" }
+    }
+    let root = s.root()
+    let gen: u32 = 0u32
+    while gen < 64u32 {
+        let updates = Vec.new<([u8; 32], [u8; 32])>()
+        let k: u64 = 0u64
+        while k < slabs.len() {
+            let e = slabs[k].entry
+            let h = slab_hash(e.kind, e.format, e.stride, e.count, slabs[k].bytes.view_of())
+            if !h_eq(h, e.hash) {
+                if h_eq(root, e.hash) {
+                    root = h
+                }
+                updates.push((e.hash, h))
+                slabs[k].entry.hash = h
+            }
+            k += 1u64
+        }
+        if updates.is_empty() {
+            break
+        }
+        let k2: u64 = 0u64
+        while k2 < slabs.len() {
+            let u: u64 = 0u64
+            while u < updates.len() {
+                let old = updates[u].0
+                let newh = updates[u].1
+                let pos: u64 = 0u64
+                while pos + 32u64 <= slabs[k2].bytes.len() {
+                    let same = true
+                    let j: u64 = 0u64
+                    while j < 32u64 {
+                        if slabs[k2].bytes[pos + j] != old[j] {
+                            same = false
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if same {
+                        let q: u64 = 0u64
+                        while q < 32u64 {
+                            slabs[k2].bytes[pos + q] = newh[q]
+                            q += 1u64
+                        }
+                        pos += 32u64
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                u += 1u64
+            }
+            k2 += 1u64
+        }
+        gen += 1u32
+    }
+    slabs.sort_by { a, b => {
+        let c = h_cmp(a.entry.hash, b.entry.hash)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }}
+    let d = s.descriptor()
+    let j2: u64 = 0u64
+    while j2 < 32u64 {
+        d[32u64 + j2] = root[j2]
+        j2 += 1u64
+    }
+    let si: u64 = 0u64
+    while si < slabs.len() {
+        let row = HEADER + si * ENTRY
+        let e = slabs[si].entry
+        let k3: u64 = 0u64
+        while k3 < 32u64 {
+            d[row + k3] = e.hash[k3]
+            k3 += 1u64
+        }
+        std.bytes.store_u16_le_slice(mut d, row + 32u64, e.kind)
+        std.bytes.store_u16_le_slice(mut d, row + 34u64, e.format)
+        std.bytes.store_u32_le_slice(mut d, row + 36u64, e.stride)
+        std.bytes.store_u64_le_slice(mut d, row + 40u64, e.count)
+        std.bytes.store_u64_le_slice(mut d, row + 48u64, e.byte_len)
+        let rz: u64 = 0u64
+        while rz < 8u64 {
+            d[row + 56u64 + rz] = 0u8
+            rz += 1u64
+        }
+        si += 1u64
+    }
+    let th = std.hash.Blake3.new()
+    th.update(std.bytes.of_str("BSG1/table"))
+    th.update(d[0u64..96u64])
+    th.update(d[128u64..d.len()])
+    let digest = th.finish()
+    let tj: u64 = 0u64
+    while tj < 32u64 {
+        d[96u64 + tj] = digest[tj]
+        tj += 1u64
+    }
+    let payloads = Vec.with_capacity<Vec<u8>>(slabs.len())
+    let pi: u64 = 0u64
+    while pi < slabs.len() {
+        payloads.push(slabs[pi].bytes.clone())
+        pi += 1u64
+    }
+    match validate_descriptor_and_slabs(d.view_of(), payloads) {
+        .Err(e) => e,
+        .Ok(_) => BsgError.Invalid { msg: "malformed graph accepted" },
+    }
+}
+
+test "tb1 instance motion attributes assets and remap" {
+    let s = tb1_fixture()
+    let samples = Vec.with_capacity<u8>(3u64 * 48u64)
+    let xs: [f32; 3] = [-1.0f32, 0.0f32, 1.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        samples.push_bytes(tb1_mat_bytes(tb1_identity_with_x(xs[i])))
+        i += 1u64
+    }
+    let times_bytes = tb1_vec_f32_bytes(xs)
+    let values = match s.resources.raw(10u16, move samples) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let times = match s.resources.raw(5u16, move times_bytes) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let motion = match s.resources.motion(Motion {
+        n: 3u32,
+        mode: 1u32,
+        open: -1.0f32,
+        close: 1.0f32,
+        times: times,
+        values: values,
+    }) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let name = match s.resources.string("mask") {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let data = match s.resources.raw(5u16, tb1_f32_bytes(1.0f32)) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let attrs_in: Vec<Attribute> = [Attribute {
+        name: name,
+        domain: 9u16,
+        format: 5u16,
+        semantic: 0u16,
+        flags: 0u16,
+        count: 1u64,
+        data: data,
+    }]
+    let attrs = match s.resources.attributes(mut attrs_in) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let .Some(cube) = s.entities.lookup(id_to_key(tb1_id(1u32))) else { assert false; return }
+    cube.attrs = attrs
+    cube.motion = motion
+    s.entities.insert(id_to_key(tb1_id(1u32)), move cube)
+    let asset_bytes: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    s.assets.insert(tb1_id(123u32), move asset_bytes)
+    let scene = tb1_built(s)
+    let epoch = EpochState.new()
+    let expected_data = tb1_f32_bytes(1.0f32)
+    let expected_asset: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    provide { BsgOs } {
+        let aligns: [Alignment; 3] = [Alignment.Cpu, Alignment.Metal, Alignment.Windows]
+        let ai: u64 = 0u64
+        while ai < 3u64 {
+            let align = aligns[ai]
+            let .Ok(guard) = epoch.lease(scene, align) else { assert false; return }
+            let .Ok(reader) = guard.map() else { assert false; return }
+            assert h_eq(reader.root(), scene.root())
+            assert reader.revision() == scene.revision()
+            assert reader.size() > 0u64
+            assert reader.ptr() != 0u64
+            assert reader.range(data).is_some()
+            match scene.entity(tb1_id(1u32)) {
+                .Some(_) => {}
+                .None => assert false,
+            }
+            match scene.asset(tb1_id(123u32)) {
+                .Some(v) => assert tb1_bytes_eq(v.view_of(), expected_asset.view_of()),
+                .None => assert false,
+            }
+            let .Some(mv) = scene.mesh_view(tb1_id(1u32)) else { assert false; return }
+            match mv.position(0u64) {
+                .Some(p) => assert p[0] == -1.0f32 && p[1] == -1.0f32 && p[2] == -1.0f32,
+                .None => assert false,
+            }
+            match mv.triangle(0u64) {
+                .Some(t) => assert t[0] == 0u32 && t[1] == 2u32 && t[2] == 1u32,
+                .None => assert false,
+            }
+            assert mv.triangle(12u64).is_none()
+            let rs = scene.render_settings()
+            let .Some(cam) = scene.camera(rs.camera) else { assert false; return }
+            assert cam.lens_mm == 50.0f32
+            let .Some(light_v) = scene.light(tb1_id(4u32)) else { assert false; return }
+            assert light_v.energy == 50.0f32
+            match reader.bytes(data) {
+                .Some(v) => assert tb1_bytes_eq(v.view_of(), expected_data.view_of()),
+                .None => assert false,
+            }
+            let ticket = guard.ticket()
+            ticket.entries[0u64].allocation_len = std.u64.MAX
+            let bad = ReadLease.map(guard.region(), ticket, guard.descriptor(), align)
+            assert bad.is_err()
+            reader.close()
+            guard.close()
+            ai += 1u64
+        }
+    }
+    epoch.retire()
+}
+
+test "tb1 invalid edit is atomic" {
+    let initial = tb1_fixture_snapshot()
+    let store = SceneStoreState.new(initial)
+    let old = store.head()
+    let .Some(e) = old.entity(tb1_id(1u32)) else { assert false; return }
+    e.transform[0] = std.f32.NAN
+    let ops1: Vec<SceneOp> = [SceneOp.Put { entity: e.clone() }]
+    assert store.commit(CommitRequest.new(0u64, "ui", ops1)).is_err()
+    assert h_eq(store.head().root(), old.root())
+    let ops2: Vec<SceneOp> = [SceneOp.Delete { id: tb1_id(3u32) }]
+    assert store.commit(CommitRequest.new(0u64, "ui", ops2)).is_err()
+    assert h_eq(store.head().root(), old.root())
+}
+
+test "tb1 same id batch and checkout aba" {
+    let initial = tb1_fixture_snapshot()
+    let store = SceneStoreState.new(initial)
+    let initial_head = store.head()
+    let .Some(old) = initial_head.entity(tb1_id(1u32)) else { assert false; return }
+    let changed = old.clone()
+    changed.visibility = 1u32
+    let ops_bad: Vec<SceneOp> = [SceneOp.Put { entity: changed.clone() }, SceneOp.Delete { id: old.id }]
+    assert store.commit(CommitRequest.new(0u64, "agent", ops_bad)).is_err()
+    assert h_eq(store.head().root(), initial_head.root())
+    let ops_good: Vec<SceneOp> = [SceneOp.Put { entity: changed }]
+    assert store.commit(CommitRequest.new(0u64, "agent", ops_good)).is_ok()
+    assert store.checkout_revision(0u64).is_ok()
+    let ops_stale: Vec<SceneOp> = [SceneOp.Put { entity: old.clone() }]
+    let stale = match store.commit(CommitRequest.new(0u64, "agent", ops_stale)) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    assert stale.conflicting_entities.len() == 1u64
+    assert id_eq(stale.conflicting_entities[0u64], old.id)
+    let before = store.head()
+    assert store.checkout_revision(1u64).is_ok()
+    assert store.checkout_revision(0u64).is_ok()
+    let ops_again: Vec<SceneOp> = [SceneOp.Put { entity: old.clone() }]
+    let err = match store.commit(CommitRequest.new(before.revision(), "qa", ops_again)) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    assert err.conflicting_entities.len() == 1u64
+    assert id_eq(err.conflicting_entities[0u64], old.id)
+}
+
+test "tb1 killed writer cannot publish a partial region" {
+    provide { BsgOs } {
+        let epoch = EpochState.new()
+        let initial = tb1_fixture_snapshot()
+        assert epoch.live_leases() == 0u64
+        assert epoch.live_regions() == 0u64
+        let .Ok(guard) = epoch.lease(initial, Alignment.Cpu) else { assert false; return }
+        let .Ok(reader) = guard.map() else { assert false; return }
+        let published = epoch.publish(move reader)
+        assert published
+        let .Ok(writer) = Region.begin(65536u64) else { assert false; return }
+        let .Ok(ptr) = writer.writable_ptr() else { assert false; return }
+        let partial: [u8; 32] = [17u8; 32]
+        assert BsgOs.copy_from_ptr(ptr, 65536u64, 0u64, partial) == 0i32
+        writer.close()
+        let .Some(pinned) = epoch.pin() else { assert false; return }
+        assert h_eq(pinned.root(), initial.root())
+        guard.close()
+        epoch.retire()
+        assert epoch.pin().is_none()
+    }
+}
+
+test "tb1 late reader cannot roll back publication" {
+    provide { BsgOs } {
+        let epoch = EpochState.new()
+        let initial = tb1_fixture_snapshot()
+        let store = SceneStoreState.new(initial)
+        let .Ok(guard_late) = epoch.lease(store.head(), Alignment.Cpu) else { assert false; return }
+        let .Ok(late) = guard_late.map() else { assert false; return }
+        let .Some(e2) = store.head().entity(tb1_id(2u32)) else { assert false; return }
+        e2.transform[3] = 12.0f32
+        let ops: Vec<SceneOp> = [SceneOp.Put { entity: e2 }]
+        assert store.commit(CommitRequest.new(0u64, "ui", ops)).is_ok()
+        let .Ok(guard_new) = epoch.lease(store.head(), Alignment.Cpu) else { assert false; return }
+        let .Ok(newer) = guard_new.map() else { assert false; return }
+        assert epoch.publish(move newer)
+        let rolled = epoch.publish(move late)
+        assert !rolled
+        let .Some(pinned) = epoch.pin() else { assert false; return }
+        assert pinned.revision() == 1u64
+        guard_late.close()
+        guard_new.close()
+        epoch.retire()
+        assert epoch.pin().is_none()
+    }
+}
+
+test "tb1 portable fixture" {
+    let scene = tb1_fixture_snapshot()
+    let descriptor = scene.descriptor()
+    let digest = std.hash.blake3(descriptor.view_of())
+    assert std.enc.hex_32(digest) == "9072b6329e5ca40eb651049477d55ba58c065b1ddbb77195700975418a11d01b"
+    let slabs = scene.slabs()
+    assert descriptor.len() == HEADER + slabs.len() * ENTRY
+    let i: u64 = 0u64
+    while i < slabs.len() {
+        let row = HEADER + i * ENTRY
+        let row_hash = tb1_slice32(descriptor.view_of(), row)
+        let h = std.hash.Blake3.new()
+        h.update(std.bytes.of_str("BSG1/slab"))
+        h.update(descriptor.view_of()[64u64..96u64])
+        h.update(descriptor.view_of()[row + 32u64..row + 56u64])
+        h.update(slabs[i].bytes())
+        assert h_eq(row_hash, h.finish())
+        i += 1u64
+    }
+}
+
+test "tb1 nonsingular endpoints can have singular midpoint" {
+    let scene = tb1_fixture()
+    let flipped = IDENTITY
+    flipped[0] = -1.0f32
+    flipped[5] = -1.0f32
+    let samples = Vec.with_capacity<u8>(2u64 * 48u64)
+    samples.push_bytes(tb1_mat_bytes(IDENTITY))
+    samples.push_bytes(tb1_mat_bytes(flipped))
+    let tv: [f32; 2] = [0.0f32, 1.0f32]
+    let times_bytes = tb1_vec_f32_bytes(tv)
+    let values = match scene.resources.raw(10u16, move samples) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let times = match scene.resources.raw(5u16, move times_bytes) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    let h = match scene.resources.motion(Motion {
+        n: 2u32,
+        mode: 1u32,
+        open: 0.0f32,
+        close: 1.0f32,
+        times: times,
+        values: values,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let .Some(e1) = scene.entities.lookup(id_to_key(tb1_id(1u32))) else { assert false; return }
+    e1.motion = h
+    scene.entities.insert(id_to_key(tb1_id(1u32)), move e1)
+    match scene.build() {
+        .Err(BsgError.Invalid { msg }) => assert msg == "uncertified motion interpolation",
+        _ => assert false,
+    }
+}
+
+test "tb1 intermediate interactive write does not hide a protected stamp" {
+    let store = SceneStoreState.new(tb1_fixture_snapshot())
+    assert tb1_visibility_commit(mut store, 0u64, ActorRole.Agent, 3u32).is_ok()
+    assert tb1_visibility_commit(mut store, 1u64, ActorRole.Ui, 4u32).is_ok()
+    let err = match tb1_visibility_commit(mut store, 0u64, ActorRole.Agent, 5u32) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match err.cause {
+        .StaleBase => {}
+        _ => assert false,
+    }
+    let .Some(e1) = store.head().entity(tb1_id(1u32)) else { assert false; return }
+    assert e1.visibility == 4u32
+    assert tb1_visibility_commit(mut store, 1u64, ActorRole.Agent, 5u32).is_ok()
+}
+
+test "tb1 creation batches preserve the real conflict" {
+    let store = SceneStoreState.new(tb1_fixture_snapshot())
+    assert tb1_creation_commit(mut store).is_ok()
+    let second = match tb1_creation_commit(mut store) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match second.cause {
+        .StaleBase => {}
+        _ => assert false,
+    }
+    let ops: Vec<SceneOp> = [SceneOp.Delete { id: tb1_id(9u32) }]
+    assert store.commit(CommitRequest.new(1u64, "a", ops)).is_ok()
+    let third = match tb1_creation_commit(mut store) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match third.cause {
+        .DeletedIdReuse => {}
+        _ => assert false,
+    }
+}
+
+test "tb1 duplicate material is not a retryable stale base" {
+    let store = SceneStoreState.new(tb1_fixture_snapshot())
+    let ops: Vec<SceneOp> = []
+    let fields: Vec<FieldEdit> = [FieldEdit.AddMaterial { id: tb1_id(1u32), color: [0.2f32, 0.2f32, 0.2f32] }]
+    let err = match store.commit_as(CommitRequest.new(0u64, "a", ops), ActorRole.Agent, fields) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match err.cause {
+        .Invalid { .. } => {}
+        _ => assert false,
+    }
+}
+
+test "tb1 mesh replacement retains the concurrent uniform material binding" {
+    let flag: u64 = 0u64
+    while flag < 2u64 {
+        let typed = flag == 1u64
+        let scene = tb1_fixture()
+        let .Some(mesh2) = scene.meshes.lookup(id_to_key(tb1_id(2u32))) else { assert false; return }
+        mesh2.slots.push(tb1_id(1u32))
+        scene.meshes.insert(id_to_key(tb1_id(2u32)), move mesh2)
+        let store = SceneStoreState.new(tb1_built(scene))
+        let .Some(before) = store.head().entity(tb1_id(1u32)) else { assert false; return }
+        before.geometry = tb1_id(2u32)
+        let ops: Vec<SceneOp> = []
+        let fields: Vec<FieldEdit> = [FieldEdit.Material { id: tb1_id(1u32), material: tb1_id(1u32) }]
+        assert store.commit_as(CommitRequest.new(0u64, "a", ops), ActorRole.Ui, fields).is_ok()
+        if typed {
+            let ops2: Vec<SceneOp> = []
+            let fields2: Vec<FieldEdit> = [FieldEdit.Mesh { id: tb1_id(1u32), mesh: tb1_id(2u32) }]
+            assert store.commit_as(CommitRequest.new(0u64, "a", ops2), ActorRole.Agent, fields2).is_ok()
+        } else {
+            let ops3: Vec<SceneOp> = [SceneOp.Put { entity: before.clone() }]
+            assert store.commit(CommitRequest.new(0u64, "a", ops3)).is_ok()
+        }
+        let h = store.head()
+        let .Some(entity) = h.entity(tb1_id(1u32)) else { assert false; return }
+        assert id_eq(entity.geometry, tb1_id(2u32))
+        let obytes = match h.bytes(entity.override_slots) {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let expected = Vec.with_capacity<u8>(32u64)
+        expected.push_bytes(tb1_id(1u32))
+        expected.push_bytes(tb1_id(1u32))
+        assert tb1_bytes_eq(obytes.view_of(), expected.view_of())
+        flag += 1u64
+    }
+}
+
+test "tb1 ratified interactive write is protected without a false notice" {
+    let flag: u64 = 0u64
+    while flag < 2u64 {
+        let explicit = flag == 1u64
+        let store = SceneStoreState.new(tb1_fixture_snapshot())
+        assert tb1_ratified_write(mut store, ActorRole.Ui, 2u32, explicit).is_ok()
+        let sub = store.subscribe("watch")
+        assert tb1_ratified_write(mut store, ActorRole.Agent, 2u32, explicit).is_ok()
+        let delta = match sub.try_recv(store) {
+            .Some(d) => d,
+            .None => { assert false; return }
+        }
+        assert delta.changed_fields.is_empty() && delta.superseded.is_empty()
+        let err = match tb1_ratified_write(mut store, ActorRole.Agent, 4u32, explicit) {
+            .Err(e) => e,
+            .Ok(_) => { assert false; return }
+        }
+        match err.cause {
+            .StaleBase => {}
+            _ => assert false,
+        }
+        flag += 1u64
+    }
+}
+
+test "tb1 material checkout guards references and reuse" {
+    let store = SceneStoreState.new(tb1_fixture_snapshot())
+    let add1 = FieldEdit.AddMaterial { id: tb1_id(9u32), color: [0.5f32, 0.5f32, 0.5f32] }
+    assert tb1_field_commit(mut store, 0u64, ActorRole.Agent, add1).is_ok()
+    assert store.checkout_revision(0u64).is_ok()
+    let err = match tb1_field_commit(mut store, 1u64, ActorRole.Agent, FieldEdit.Material { id: tb1_id(1u32), material: tb1_id(9u32) }) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match err.cause {
+        .StaleBase => {}
+        _ => assert false,
+    }
+    assert err.conflicting_entities.len() == 1u64
+    assert id_eq(err.conflicting_entities[0u64], tb1_id(1u32))
+    let add2 = FieldEdit.AddMaterial { id: tb1_id(9u32), color: [0.5f32, 0.5f32, 0.5f32] }
+    let err2 = match tb1_field_commit(mut store, 0u64, ActorRole.Agent, add2) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match err2.cause {
+        .StaleBase => {}
+        _ => assert false,
+    }
+    let add3 = FieldEdit.AddMaterial { id: tb1_id(9u32), color: [0.5f32, 0.5f32, 0.5f32] }
+    let err3 = match tb1_field_commit(mut store, 2u64, ActorRole.Agent, add3) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match err3.cause {
+        .DeletedIdReuse => {}
+        _ => assert false,
+    }
+}
+
+test "tb1 disjoint optics cross checkout and stale put after deletion" {
+    let scene = tb1_fixture()
+    scene.entities.insert(id_to_key(tb1_id(11u32)), Entity.new(tb1_id(11u32)))
+    let .Some(cam3) = scene.cameras.lookup(id_to_key(tb1_id(3u32))) else { assert false; return }
+    let second = cam3.clone()
+    second.entity = tb1_id(11u32)
+    scene.cameras.insert(id_to_key(tb1_id(12u32)), move second)
+    let store = SceneStoreState.new(tb1_built(scene))
+    assert tb1_field_commit(mut store, 0u64, ActorRole.Ui, FieldEdit.Lens { id: tb1_id(3u32), lens: 80.0f32 }).is_ok()
+    assert store.checkout_revision(0u64).is_ok()
+    assert tb1_field_commit(mut store, 0u64, ActorRole.Agent, FieldEdit.Lens { id: tb1_id(11u32), lens: 44.0f32 }).is_ok()
+    let h1 = store.head()
+    let .Some(c12) = h1.camera(tb1_id(12u32)) else { assert false; return }
+    assert c12.lens_mm == 44.0f32
+    let .Some(prior) = h1.entity(tb1_id(1u32)) else { assert false; return }
+    let ops_del: Vec<SceneOp> = [SceneOp.Delete { id: tb1_id(1u32) }]
+    assert store.commit(CommitRequest.new(3u64, "a", ops_del)).is_ok()
+    let ops_put: Vec<SceneOp> = [SceneOp.Put { entity: prior }]
+    let err = match store.commit(CommitRequest.new(3u64, "a", ops_put)) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return }
+    }
+    match err.cause {
+        .StaleBase => {}
+        _ => assert false,
+    }
+}
+
+test "tb1 pinned schema and registry hashes" {
+    let schema = bsg_schema_hash()
+    assert h_eq(schema, BSG_SCHEMA_HASH)
+    assert std.enc.hex_32(schema) == "6e9887d3e7bf01514940c55d1ed7b753f9bb5712c0ae7d9b94b9d3810f93141d"
+    let reg = shader_registry_hash()
+    assert h_eq(reg, SHADER_REGISTRY_HASH)
+    assert std.enc.hex_32(reg) == "29455b3502884d207ee8a7609a5d27de6e958842b93cef3b6ce1824f56573524"
+}
+
+test "tb1 deterministic serialization roundtrip" {
+    let a = tb1_fixture_snapshot()
+    let b = tb1_fixture_snapshot()
+    assert h_eq(a.root(), b.root())
+    assert tb1_bytes_eq(a.descriptor().view_of(), b.descriptor().view_of())
+    let sa = a.slabs()
+    let sb = b.slabs()
+    assert sa.len() == sb.len()
+    let i: u64 = 0u64
+    while i < sa.len() {
+        assert h_eq(sa[i].entry.hash, sb[i].entry.hash)
+        assert tb1_bytes_eq(sa[i].bytes(), sb[i].bytes())
+        i += 1u64
+    }
+    let desc = a.descriptor()
+    let parsed = match wire_parse(desc.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let rev = parsed.0
+    let root = parsed.1
+    let entries = parsed.2
+    assert rev == a.revision()
+    assert h_eq(root, a.root())
+    assert entries.len() == sa.len()
+    let j: u64 = 0u64
+    while j < entries.len() {
+        assert entries[j] == sa[j].entry
+        j += 1u64
+    }
+    let reencoded = wire_encode(rev, root, entries.view_of())
+    assert tb1_bytes_eq(reencoded.view_of(), desc.view_of())
+    let mutated = desc.clone()
+    mutated[0u64] = 0u8
+    assert wire_parse(mutated.view_of()).is_err()
+    assert wire_parse(desc.view_of()[0u64..32u64]).is_err()
+    let .Some(ent) = a.entity(tb1_id(1u32)) else { assert false; return }
+    let eb = Entity.encode(ent)
+    assert tb1_bytes_eq(eb.view_of(), Entity.encode(ent.clone()).view_of())
+    match Entity.decode(eb.view_of()) {
+        .Ok(d) => assert id_eq(d.id, ent.id) && h_eq(d.name, ent.name),
+        .Err(_) => assert false,
+    }
+    let .Some(mr) = a.mesh(tb1_id(1u32)) else { assert false; return }
+    let mb = MeshRecord.encode(mr)
+    assert tb1_bytes_eq(mb.view_of(), MeshRecord.encode(mr.clone()).view_of())
+    match MeshRecord.decode(mb.view_of()) {
+        .Ok(d) => assert d.vertices == mr.vertices && d.triangles == mr.triangles,
+        .Err(_) => assert false,
+    }
+    let .Some(cam) = a.camera(tb1_id(3u32)) else { assert false; return }
+    let cb = Camera.encode(cam)
+    assert tb1_bytes_eq(cb.view_of(), Camera.encode(cam.clone()).view_of())
+    match Camera.decode(cb.view_of()) {
+        .Ok(d) => assert d.lens_mm == cam.lens_mm && id_eq(d.entity, cam.entity),
+        .Err(_) => assert false,
+    }
+    let .Some(li) = a.light(tb1_id(4u32)) else { assert false; return }
+    let lb = Light.encode(li)
+    assert tb1_bytes_eq(lb.view_of(), Light.encode(li.clone()).view_of())
+    match Light.decode(lb.view_of()) {
+        .Ok(d) => assert d.energy == li.energy && d.kind == li.kind,
+        .Err(_) => assert false,
+    }
+    let w = a.world()
+    let wb = World.encode(w)
+    assert tb1_bytes_eq(wb.view_of(), World.encode(w.clone()).view_of())
+    assert World.decode(wb.view_of()).is_ok()
+    let rs = a.render_settings()
+    let rb = RenderSettings.encode(rs)
+    assert tb1_bytes_eq(rb.view_of(), RenderSettings.encode(rs.clone()).view_of())
+    assert RenderSettings.decode(rb.view_of()).is_ok()
+    let cc = a.color_config()
+    let ccb = ColorConfig.encode(cc)
+    assert tb1_bytes_eq(ccb.view_of(), ColorConfig.encode(cc.clone()).view_of())
+    assert ColorConfig.decode(ccb.view_of()).is_ok()
+    let rr = a.root_record()
+    let rrb = Root.encode(rr)
+    assert tb1_bytes_eq(rrb.view_of(), Root.encode(rr.clone()).view_of())
+    assert Root.decode(rrb.view_of()).is_ok()
+}
+
+test "tb1 incremental build and reuse directories" {
+    let base_scene = tb1_fixture()
+    base_scene.materials.insert(id_to_key(tb1_id(9u32)), MaterialGraph.principled([0.3f32, 0.3f32, 0.3f32]))
+    let extra_asset: Vec<u8> = [9u8, 8u8, 7u8]
+    base_scene.assets.insert(tb1_id(123u32), move extra_asset)
+    let base = tb1_built(base_scene)
+
+    let same_scene = tb1_fixture()
+    same_scene.materials.insert(id_to_key(tb1_id(9u32)), MaterialGraph.principled([0.3f32, 0.3f32, 0.3f32]))
+    let same_asset: Vec<u8> = [9u8, 8u8, 7u8]
+    same_scene.assets.insert(tb1_id(123u32), move same_asset)
+    let empty_m: Map<IdKey16, [u8; 32]> = Map.new<IdKey16, [u8; 32]>()
+    let same = match same_scene.build_incremental(base, empty_m, empty_m, empty_m) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert h_eq(same.root(), base.root())
+    let full = tb1_built(same_scene)
+    assert h_eq(full.root(), base.root())
+
+    let partial = tb1_fixture()
+    partial.meshes.remove(id_to_key(tb1_id(2u32)))
+    let base_root = base.root_record()
+    let mesh_dir = match base.directory_hashes(base_root.geometry) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return }
+    }
+    let mat_dir = match base.directory_hashes(base_root.materials) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return }
+    }
+    let asset_dir = match base.directory_hashes(base_root.assets) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return }
+    }
+    let .Some(h_mesh2) = mesh_dir.lookup(id_to_key(tb1_id(2u32))) else { assert false; return }
+    let .Some(h_mat9) = mat_dir.lookup(id_to_key(tb1_id(9u32))) else { assert false; return }
+    let .Some(h_asset) = asset_dir.lookup(id_to_key(tb1_id(123u32))) else { assert false; return }
+    let reused_meshes: Map<IdKey16, [u8; 32]> = Map.new<IdKey16, [u8; 32]>()
+    reused_meshes.insert(id_to_key(tb1_id(2u32)), h_mesh2)
+    let reused_materials: Map<IdKey16, [u8; 32]> = Map.new<IdKey16, [u8; 32]>()
+    reused_materials.insert(id_to_key(tb1_id(9u32)), h_mat9)
+    let reused_assets: Map<IdKey16, [u8; 32]> = Map.new<IdKey16, [u8; 32]>()
+    reused_assets.insert(id_to_key(tb1_id(123u32)), h_asset)
+    let rebuilt = match partial.build_incremental(base, reused_meshes, reused_materials, reused_assets) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert h_eq(rebuilt.root(), base.root())
+    assert tb1_bytes_eq(rebuilt.descriptor().view_of(), base.descriptor().view_of())
+
+    let fresh_scene = tb1_fixture()
+    let fresh = tb1_built(fresh_scene)
+    let .Some(stream_pair) = base.mesh_stream_hashes(tb1_id(1u32)) else { assert false; return }
+    let hashes: Map<IdKey16, ([u8; 32], [u8; 32])> = Map.new<IdKey16, ([u8; 32], [u8; 32])>()
+    hashes.insert(id_to_key(tb1_id(1u32)), stream_pair)
+    let prehashed = tb1_fixture()
+    let with_pre = match prehashed.build_with_mesh_hashes(hashes) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert h_eq(with_pre.root(), fresh.root())
+}
+
+test "tb1 patch incremental updates views and rejects bad deform" {
+    let base_scene = tb1_fixture()
+    let old_asset: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    base_scene.assets.insert(tb1_id(123u32), move old_asset)
+    let base = tb1_built(base_scene)
+
+    let patch = SnapshotPatch.new()
+    patch.frame = Option<i32>.Some(7i32)
+    patch.fps = Option<[u32; 2]>.Some([30u32, 1u32])
+    patch.provenance = Option<str>.Some("patched")
+    let added = Entity.new(tb1_id(5u32))
+    added.transform[11] = 3.5f32
+    patch.entities_put.push(move added)
+    patch.entities_remove.push(tb1_id(2u32))
+
+    let deform = MeshDeformPatch {}
+    deform.id = tb1_id(1u32)
+    let .Some(view) = base.mesh_view(tb1_id(1u32)) else { assert false; return }
+    let vi: u64 = 0u64
+    while vi < 8u64 {
+        match view.position(vi) {
+            .Some(p) => deform.positions.push([p[0], p[1], p[2] + 0.5f32]),
+            .None => { assert false; return }
+        }
+        vi += 1u64
+    }
+    deform.corner_normals = false
+    patch.meshes_deform_put.push(move deform)
+
+    let new_mat = MaterialGraph.principled([0.8f32, 0.1f32, 0.1f32])
+    patch.materials_put.push((tb1_id(1u32), move new_mat))
+
+    let .Some(cam) = base.camera(tb1_id(3u32)) else { assert false; return }
+    cam.lens_mm = 80.0f32
+    patch.cameras_put.push((tb1_id(3u32), move cam))
+    let .Some(light) = base.light(tb1_id(4u32)) else { assert false; return }
+    light.energy = 75.0f32
+    patch.lights_put.push((tb1_id(4u32), move light))
+    let w = base.world()
+    w.strength = 2.0f32
+    patch.world = Option<World>.Some(move w)
+    let rset = base.render_settings()
+    rset.width = 800u32
+    patch.render = Option<RenderSettings>.Some(move rset)
+    let cc = base.color_config()
+    cc.gamma = 2.2f32
+    patch.color = Option<ColorConfig>.Some(move cc)
+    let a124: Vec<u8> = [5u8, 6u8, 7u8]
+    patch.assets_put.push((tb1_id(124u32), move a124))
+    let pre_bytes: Vec<u8> = [8u8, 9u8]
+    let pre_hash = slab_hash(13u16, 1u16, 1u32, pre_bytes.len(), pre_bytes.view_of())
+    patch.assets_put_prehashed.push((tb1_id(125u32), pre_hash, move pre_bytes))
+    patch.assets_remove.push(tb1_id(123u32))
+    let new_mesh = tb1_grid(2u32)
+    patch.meshes_put.push((tb1_id(9u32), move new_mesh))
+
+    let patched = match base.patch_incremental(patch) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let root = patched.root_record()
+    assert root.frame == 7i32
+    assert root.fps_num == 30u32
+    assert root.fps_den == 1u32
+    let prov = match patched.bytes(root.provenance) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert prov.len() == 4u64 + 7u64
+    assert std.bytes.load_u32_le(prov.view_of(), 0u64) == 7u32
+    assert tb1_bytes_eq(prov.view_of()[4u64..11u64], std.bytes.of_str("patched").view_of())
+    assert patched.entity(tb1_id(5u32)).is_some()
+    assert patched.entity(tb1_id(2u32)).is_none()
+    let .Some(mv) = patched.mesh_view(tb1_id(1u32)) else { assert false; return }
+    match mv.position(0u64) {
+        .Some(p) => assert p[2] == -0.5f32,
+        .None => assert false,
+    }
+    let .Some(cam2) = patched.camera(tb1_id(3u32)) else { assert false; return }
+    assert cam2.lens_mm == 80.0f32
+    let .Some(l2) = patched.light(tb1_id(4u32)) else { assert false; return }
+    assert l2.energy == 75.0f32
+    assert patched.world().strength == 2.0f32
+    assert patched.render_settings().width == 800u32
+    assert patched.color_config().gamma == 2.2f32
+    assert patched.material(tb1_id(1u32)).is_some()
+    assert patched.asset(tb1_id(123u32)).is_none()
+    let a1 = match patched.asset(tb1_id(124u32)) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    let exp1: Vec<u8> = [5u8, 6u8, 7u8]
+    assert tb1_bytes_eq(a1.view_of(), exp1.view_of())
+    let a2 = match patched.asset(tb1_id(125u32)) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    let exp2: Vec<u8> = [8u8, 9u8]
+    assert tb1_bytes_eq(a2.view_of(), exp2.view_of())
+    assert patched.mesh(tb1_id(9u32)).is_some()
+
+    let bad = SnapshotPatch.new()
+    let bd = MeshDeformPatch {}
+    bd.id = tb1_id(1u32)
+    bd.positions.push([0.0f32, 0.0f32, 0.0f32])
+    bad.meshes_deform_put.push(move bd)
+    match base.patch_incremental(bad) {
+        .Err(BsgError.Invalid { msg }) => assert msg == "mesh deform vertex count mismatch",
+        _ => assert false,
+    }
+    let bad2 = SnapshotPatch.new()
+    let bd2 = MeshDeformPatch {}
+    bd2.id = tb1_id(99u32)
+    bad2.meshes_deform_put.push(move bd2)
+    match base.patch_incremental(bad2) {
+        .Err(BsgError.Reference) => {}
+        _ => assert false,
+    }
+}
+
+test "tb1 patch remove and put same entity keeps replacement" {
+    let base = tb1_fixture_snapshot()
+    let patch = SnapshotPatch.new()
+    let replacement = Entity.new(tb1_id(2u32))
+    replacement.transform[11] = 9.5f32
+    patch.entities_remove.push(tb1_id(2u32))
+    patch.entities_put.push(move replacement)
+    let patched = match base.patch_incremental(patch) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let .Some(e) = patched.entity(tb1_id(2u32)) else { assert false; return }
+    assert e.transform[11] == 9.5f32
+}
+
+test "tb1 read payloads and descriptor validation" {
+    let scene = tb1_fixture_snapshot()
+    let desc = scene.descriptor()
+    let slabs = scene.slabs()
+    let payloads_good = tb1_payloads(scene)
+    let arena = Vec.new<u8>()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slabs.len() {
+        arena.push_bytes(slabs[i].bytes())
+        total += slabs[i].entry.byte_len
+        i += 1u64
+    }
+    match Snapshot.read_payloads(desc.view_of(), arena.view_of(), total) {
+        .Ok(snap) => {
+            assert h_eq(snap.root(), scene.root())
+            assert snap.revision() == scene.revision()
+            assert tb1_bytes_eq(snap.descriptor().view_of(), desc.view_of())
+            assert snap.slabs().len() == slabs.len()
+        }
+        .Err(_) => assert false,
+    }
+    match Snapshot.read_payloads(desc.view_of(), arena.view_of(), total - 1u64) {
+        .Err(BsgError.Invalid { msg }) => assert msg == "snapshot payload length",
+        _ => assert false,
+    }
+    match Snapshot.read_payloads(desc.view_of(), arena.view_of()[0u64..total - 1u64], total) {
+        .Err(BsgError.Size) => {}
+        _ => assert false,
+    }
+    let bad_arena = arena.clone()
+    bad_arena[0u64] = bad_arena[0u64] ^ 0xffu8
+    match Snapshot.read_payloads(desc.view_of(), bad_arena.view_of(), total) {
+        .Err(BsgError.Digest) => {}
+        _ => assert false,
+    }
+    match validate_descriptor_and_slabs(desc.view_of(), payloads_good.clone()) {
+        .Ok(v) => assert v.entries.len() == slabs.len(),
+        .Err(_) => assert false,
+    }
+    let bad_payloads = Vec.with_capacity<Vec<u8>>(slabs.len())
+    let j: u64 = 0u64
+    while j < slabs.len() {
+        let b = slabs[j].bytes.clone()
+        if j == 0u64 && b.len() > 0u64 {
+            b[0u64] = b[0u64] ^ 1u8
+        }
+        bad_payloads.push(move b)
+        j += 1u64
+    }
+    match validate_descriptor_and_slabs(desc.view_of(), bad_payloads) {
+        .Err(BsgError.Digest) => {}
+        _ => assert false,
+    }
+    let extra_payloads = payloads_good.clone()
+    extra_payloads.push(Vec.new<u8>())
+    match validate_descriptor_and_slabs(desc.view_of(), extra_payloads) {
+        .Err(BsgError.Invalid { msg }) => assert msg == "extra payload",
+        _ => assert false,
+    }
+    let short_payloads = payloads_good.clone()
+    let _ = short_payloads.pop()?
+    match validate_descriptor_and_slabs(desc.view_of(), short_payloads) {
+        .Err(BsgError.Reference) => {}
+        _ => assert false,
+    }
+}
+
+test "tb1 diff with revision and directory hashes" {
+    let base = tb1_fixture_snapshot()
+    let .Some(e1) = base.entity(tb1_id(1u32)) else { assert false; return }
+    e1.transform[3] = 2.0f32
+    let ops: Vec<SceneOp> = [SceneOp.Put { entity: e1 }, SceneOp.Delete { id: tb1_id(2u32) }]
+    let (new_snap, changed, bytes) = match base.apply(1u64, ops) {
+        .Ok(t) => t,
+        .Err(_) => { assert false; return }
+    }
+    assert new_snap.revision() == 1u64
+    assert !h_eq(new_snap.root(), base.root())
+    let d = new_snap.diff(base)
+    assert tb1_hash_vec_eq(d, changed)
+    assert !d.is_empty()
+    assert new_snap.diff(new_snap).is_empty()
+    let .Some(e1n) = new_snap.entity(tb1_id(1u32)) else { assert false; return }
+    assert e1n.transform[3] == 2.0f32
+    assert new_snap.entity(tb1_id(2u32)).is_none()
+    let expected_bytes: u64 = 0u64
+    let k: u64 = 0u64
+    while k < changed.len() {
+        match new_snap.slab(changed[k]) {
+            .Some(sl) => expected_bytes += sl.entry.byte_len,
+            .None => assert false,
+        }
+        k += 1u64
+    }
+    assert bytes == expected_bytes
+    let rev9 = match new_snap.with_revision(9u64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert rev9.revision() == 9u64
+    assert h_eq(rev9.root(), new_snap.root())
+    assert rev9.diff(new_snap).is_empty()
+    let rev_slabs = rev9.slabs()
+    let new_slabs = new_snap.slabs()
+    assert rev_slabs.len() == new_slabs.len()
+    let rsi: u64 = 0u64
+    while rsi < rev_slabs.len() {
+        assert h_eq(rev_slabs[rsi].entry.hash, new_slabs[rsi].entry.hash)
+        assert tb1_bytes_eq(rev_slabs[rsi].bytes(), new_slabs[rsi].bytes())
+        rsi += 1u64
+    }
+    match wire_parse(rev9.descriptor().view_of()) {
+        .Ok(p) => assert p.0 == 9u64,
+        .Err(_) => assert false,
+    }
+    let root = base.root_record()
+    let geom = match base.directory_hashes(root.geometry) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return }
+    }
+    assert geom.len() == 2u64
+    assert geom.contains(id_to_key(tb1_id(1u32)))
+    assert geom.contains(id_to_key(tb1_id(2u32)))
+    let .Some(mh1) = geom.lookup(id_to_key(tb1_id(1u32))) else { assert false; return }
+    let mb = match base.bytes(mh1) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    match MeshRecord.decode(mb.view_of()) {
+        .Ok(rec) => assert rec.vertices == 8u32 && rec.triangles == 12u32,
+        .Err(_) => assert false,
+    }
+    let empty = match base.directory_hashes(h_null()) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return }
+    }
+    assert empty.is_empty()
+    let unknown: [u8; 32] = [0xabu8; 32]
+    match base.directory_hashes(unknown) {
+        .Err(BsgError.Reference) => {}
+        _ => assert false,
+    }
+}
+
+test "tb1 rehashed semantic corruption" {
+    let s = tb1_fixture_snapshot()
+    let .Some(entity) = s.entity(tb1_id(1u32)) else { assert false; return }
+    let .Some(mesh) = s.mesh(tb1_id(1u32)) else { assert false; return }
+    let bad_bits: [u32; 3] = [0x7fc00000u32, 0x7f800000u32, 0x80000000u32]
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        match tb1_tamper(s, mesh.positions, 0u64, tb1_u32_bytes(bad_bits[bi])) {
+            .Invalid { msg } => assert msg == "noncanonical float",
+            _ => assert false,
+        }
+        bi += 1u64
+    }
+    let all255: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    match tb1_tamper(s, mesh.indices, 0u64, all255) {
+        .Invalid { msg } => assert msg == "vertex index",
+        _ => assert false,
+    }
+    let one_byte: [u8; 1] = [255u8]
+    match tb1_tamper(s, entity.name, 8u64, one_byte) {
+        .Invalid { .. } => {}
+        _ => assert false,
+    }
+    let slabs = s.slabs()
+    let entity_slab_hash: [u8; 32] = [0u8; 32]
+    let found = false
+    let i: u64 = 0u64
+    while i < slabs.len() {
+        if slabs[i].entry.kind == 3u16 && id_eq(tb1_slice16(slabs[i].bytes(), 0u64), entity.id) {
+            entity_slab_hash = slabs[i].entry.hash
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    assert found
+    match tb1_tamper(s, entity_slab_hash, 16u64, entity.id) {
+        .Depth => {}
+        _ => assert false,
+    }
+    let zeros: [u8; 32] = [0u8; 32]
+    match tb1_tamper(s, entity_slab_hash, 200u64, zeros) {
+        .Invalid { msg } => assert msg == "orphan slab",
+        _ => assert false,
+    }
+}
+
+test "tb1 prune removes orphan slabs" {
+    let s = tb1_fixture_snapshot()
+    let ob = Vec.with_capacity<u8>(4u64)
+    ob.push(1u8)
+    ob.push(2u8)
+    ob.push(3u8)
+    ob.push(4u8)
+    let h = slab_hash(13u16, 1u16, 1u32, 4u64, ob.view_of())
+    let entry = Entry { hash: h, kind: 13u16, format: 1u16, stride: 1u32, count: 4u64, byte_len: 4u64 }
+    let sl = Slab { entry: entry, bytes: move ob, is_heap: true }
+    let modified = s.clone()
+    modified.slabs.insert(h_to_key(h), move sl)
+    let pruned = match modified.prune_and_validate() {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert pruned.slabs().len() == s.slabs().len()
+    assert pruned.slab(h).is_none()
+    assert h_eq(pruned.root(), s.root())
+    assert tb1_bytes_eq(pruned.descriptor().view_of(), s.descriptor().view_of())
+}
+
+test "tb1 deterministic corrupt descriptor and payload fuzzing never traps" {
+    let snap = tb1_fixture_snapshot()
+    let desc = snap.descriptor()
+    let slabs = snap.slabs()
+    let arena = Vec.new<u8>()
+    let total: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < slabs.len() {
+        arena.push_bytes(slabs[pi].bytes())
+        total += slabs[pi].entry.byte_len
+        pi += 1u64
+    }
+    let dlen = desc.len()
+    let state = 0x123456789abcdef0u64
+    let iter: u64 = 0u64
+    while iter < 256u64 {
+        state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+        let r = tb1_mix64(state)
+        let db = desc.clone()
+        let flips = (r & 3u64) + 1u64
+        let fi: u64 = 0u64
+        while fi < flips {
+            let r2 = tb1_mix64(std.u64.wrapping_add(state, fi + 1u64))
+            let idx = r2 % dlen
+            db[idx] = (r2 >> 32u64).to_u8()
+            fi += 1u64
+        }
+        let tlen = (r >> 8u64) % (dlen + 1u64)
+        let dslice = db[0u64..tlen]
+        let _ = wire_parse(dslice)
+        let _ = Snapshot.read_payloads(dslice, arena.view_of(), total)
+        let _ = Snapshot.read_payloads(dslice, arena.view_of(), tlen)
+        let ab = arena.clone()
+        if ab.len() > 0u64 {
+            let ai = (r >> 16u64) % ab.len()
+            ab[ai] = (r >> 40u64).to_u8()
+        }
+        let _ = Snapshot.read_payloads(desc.view_of(), ab.view_of(), total)
+        if total > 0u64 {
+            let trunc_len = (r >> 24u64) % total
+            let partial = arena.view_of()[0u64..trunc_len]
+            let _ = Snapshot.read_payloads(desc.view_of(), partial, total)
+        }
+        // Random edits to a single slab with full rehash exercise deep validation.
+        let .Some(sl) = snap.slab(slabs[(r >> 12u64) % slabs.len()].entry.hash) else { assert false; return }
+        let blen = sl.entry.byte_len
+        if blen > 0u64 {
+            let plen = if blen < 4u64 { blen } else { 4u64 }
+            let offset = (r >> 20u64) % (blen - plen + 1u64)
+            let patch = Vec.with_capacity<u8>(plen)
+            let pj: u64 = 0u64
+            while pj < plen {
+                let pv = tb1_mix64(std.u64.wrapping_add(state, pj + 7u64))
+                patch.push((pv & 0xffu64).to_u8())
+                pj += 1u64
+            }
+            let _ = tb1_tamper(snap, sl.entry.hash, offset, patch.view_of())
+        }
+        iter += 1u64
+    }
+    let iter2: u64 = 0u64
+    while iter2 < 64u64 {
+        state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+        let r = tb1_mix64(state)
+        let ps = Vec.with_capacity<Vec<u8>>(slabs.len())
+        let j: u64 = 0u64
+        while j < slabs.len() {
+            let b = slabs[j].bytes.clone()
+            if ((r >> (j % 16u64)) & 1u64) == 1u64 && b.len() > 0u64 {
+                let pv = tb1_mix64(std.u64.wrapping_add(state, j + 1u64))
+                let pos = pv % b.len()
+                b[pos] = b[pos] ^ 1u8
+            }
+            ps.push(move b)
+            j += 1u64
+        }
+        if ((r >> 20u64) & 1u64) == 1u64 && ps.len() > 0u64 {
+            let drop_n = (r >> 24u64) % (ps.len() + 1u64)
+            let di: u64 = 0u64
+            while di < drop_n {
+                let _ = ps.pop()?
+                di += 1u64
+            }
+        }
+        let _ = validate_descriptor_and_slabs(desc.view_of(), ps)
+        iter2 += 1u64
+    }
+}
+
+test "tb1 deterministic malformed record decoder fuzzing never traps" {
+    let known = Entity.encode(Entity.new(tb1_id(7u32)))
+    assert Entity.decode(known.view_of()).is_ok()
+    let state = 0xdeadbeefcafebabeu64
+    let iter: u64 = 0u64
+    while iter < 256u64 {
+        state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+        let r = tb1_mix64(state)
+        let len = r & 0xffu64
+        let buf = Vec.with_capacity<u8>(len)
+        let j: u64 = 0u64
+        while j < len {
+            let v = tb1_mix64(std.u64.wrapping_add(state, j + 1u64))
+            buf.push((v & 0xffu64).to_u8())
+            j += 1u64
+        }
+        let b = buf.view_of()
+        let _ = Entity.decode(b)
+        let _ = MeshRecord.decode(b)
+        let _ = Camera.decode(b)
+        let _ = Light.decode(b)
+        let _ = World.decode(b)
+        let _ = RenderSettings.decode(b)
+        let _ = ColorConfig.decode(b)
+        let _ = Motion.decode(b)
+        let _ = Attribute.decode(b)
+        let _ = Root.decode(b)
+        let _ = Entry.decode(b)
+        let _ = LeaseDescriptor.decode(b)
+        let _ = validate_descriptor_and_slabs(b, Vec.new<Vec<u8>>())
+        iter += 1u64
+    }
+    let eb = Entity.encode(Entity.new(tb1_id(5u32)))
+    let k: u64 = 0u64
+    while k < eb.len() {
+        let _ = Entity.decode(eb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let mb = MeshRecord.encode(MeshRecord.new())
+    k = 0u64
+    while k < mb.len() {
+        let _ = MeshRecord.decode(mb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let cb = Camera.encode(Camera.new())
+    k = 0u64
+    while k < cb.len() {
+        let _ = Camera.decode(cb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let lb = Light.encode(Light.new())
+    k = 0u64
+    while k < lb.len() {
+        let _ = Light.decode(lb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let wb = World.encode(World.new())
+    k = 0u64
+    while k < wb.len() {
+        let _ = World.decode(wb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let rb = RenderSettings.encode(RenderSettings.new())
+    k = 0u64
+    while k < rb.len() {
+        let _ = RenderSettings.decode(rb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let ccb = ColorConfig.encode(ColorConfig.new())
+    k = 0u64
+    while k < ccb.len() {
+        let _ = ColorConfig.decode(ccb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let mob = Motion.encode(Motion.new())
+    k = 0u64
+    while k < mob.len() {
+        let _ = Motion.decode(mob.view_of()[0u64..k])
+        k += 1u64
+    }
+    let atb = Attribute.encode(Attribute.new())
+    k = 0u64
+    while k < atb.len() {
+        let _ = Attribute.decode(atb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let rtb = Root.encode(Root.new())
+    k = 0u64
+    while k < rtb.len() {
+        let _ = Root.decode(rtb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let enb = Entry.encode(Entry.new())
+    k = 0u64
+    while k < enb.len() {
+        let _ = Entry.decode(enb.view_of()[0u64..k])
+        k += 1u64
+    }
+    let ld = LeaseDescriptor { lease_id: 1u64, revision: 0u64, root: h_null(), entries: [] }
+    let ldb = match LeaseDescriptor.encode(ld) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    k = 0u64
+    while k < ldb.len() {
+        let _ = LeaseDescriptor.decode(ldb.view_of()[0u64..k])
+        k += 1u64
+    }
+}

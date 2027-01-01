@@ -1,0 +1,145 @@
+namespace ba_anim.fmodifier
+
+/// Full F-Curve modifier stack for an F-Curve.
+pub struct ModifierStack {
+    priv mods: ba_anim.driver.DriverModifiers
+}
+
+/// Map of F-Curve block address to its modifier stack.
+pub struct Stacks {
+    pub map: Map<u64, ModifierStack>
+}
+
+pub fn stacks_new() -> Stacks {
+    return Stacks { map: Map.new<u64, ModifierStack>() }
+}
+
+pub fn Stacks.new() -> Stacks {
+    return Stacks { map: Map.new<u64, ModifierStack>() }
+}
+
+pub fn Stacks.len(s: Stacks) -> u64 {
+    return s.map.len()
+}
+
+pub fn Stacks.insert(mut s: Stacks, key: u64, stack: ModifierStack) {
+    s.map.insert(key, stack.clone())
+}
+
+pub fn Stacks.get(s: Stacks, key: u64) -> Option<ModifierStack> {
+    return s.map.get_cloned(key)
+}
+
+pub fn Stacks.as_map(s: Stacks) -> Map<u64, ModifierStack> {
+    return s.map.clone()
+}
+
+/// Shared read interface for modifier stacks keyed by F-Curve block address.
+pub trait ModifierStacks {
+    fn has_modifier(s: Self, key: u64) -> bool
+    fn evaluate_modifier(
+        s: Self,
+        key: u64,
+        curve: ba_anim.blend.FCurve,
+        frame: f32
+    ) -> Option<f32> fails { ba_anim.AnimError }
+}
+
+impl ModifierStacks for Map<u64, ModifierStack> {
+    fn has_modifier(s: Map<u64, ModifierStack>, key: u64) -> bool {
+        s.contains(key)
+    }
+
+    fn evaluate_modifier(
+        s: Map<u64, ModifierStack>,
+        key: u64,
+        curve: ba_anim.blend.FCurve,
+        frame: f32
+    ) -> Option<f32> fails { ba_anim.AnimError } {
+        if s.get_view(key) is .Some(stack) {
+            return .Some(stack.evaluate(curve, frame)?)
+        }
+        .None
+    }
+}
+
+impl ModifierStacks for Stacks {
+    fn has_modifier(s: Stacks, key: u64) -> bool {
+        s.map.contains(key)
+    }
+
+    fn evaluate_modifier(
+        s: Stacks,
+        key: u64,
+        curve: ba_anim.blend.FCurve,
+        frame: f32
+    ) -> Option<f32> fails { ba_anim.AnimError } {
+        if s.map.get_view(key) is .Some(stack) {
+            return .Some(stack.evaluate(curve, frame)?)
+        }
+        .None
+    }
+}
+
+pub fn ModifierStack.from_noise(noise: Vec<Noise>) -> ModifierStack {
+    return ModifierStack {
+        mods: ba_anim.driver.DriverModifiers.from_noise(noise)
+    }
+}
+
+pub fn ModifierStack.as_noise(s: ModifierStack) -> Option<Vec<Noise>> {
+    return ba_anim.driver.DriverModifiers.as_noise(s.mods)
+}
+
+pub fn ModifierStack.evaluate(
+    s: ModifierStack,
+    curve: ba_anim.blend.FCurve,
+    frame: f32
+) -> f32 fails { ba_anim.AnimError } {
+    return ba_anim.driver.DriverModifiers.evaluate_fcurve(s.mods, curve, frame)?
+}
+
+/// Read the full F-Modifier stack of curve from file.
+pub fn modifier_stack(
+    file: ba_anim.blend.Blend,
+    curve: ba_anim.blend.FCurve
+) -> Option<ModifierStack> {
+    let v_opt = file.get(curve.old)
+    let .Some(v) = v_opt else { return .None }
+    if !v.ty_eq("FCurve") || v.int("array_index") != curve.array_index.to_i64() {
+        return .None
+    }
+    let modifiers = v.list("modifiers")
+    for m in modifiers {
+        if !m.ty_eq("FModifier") {
+            return .None
+        }
+        if m.follow("data") is .None {
+            return .None
+        }
+    }
+    if ba_anim.driver.DriverModifiers.read(v) is .Some(stack) {
+        return .Some(ModifierStack { mods: stack })
+    }
+    if noise_stack(file, curve) is .Some(noise) {
+        return .Some(ModifierStack.from_noise(noise))
+    }
+    return .None
+}
+
+/// The supported stacks of every F-Curve in actions, all read from file.
+pub fn stacks(
+    file: ba_anim.blend.Blend,
+    actions: [ba_anim.blend.Action]
+) -> Stacks {
+    let out = Map.new<u64, ModifierStack>()
+    for action in actions {
+        let curves = action.all_fcurves()
+        for curve in curves {
+            if modifier_stack(file, curve) is .Some(stack) {
+                out.insert(curve.old, stack)
+            }
+        }
+    }
+    return Stacks { map: out }
+}

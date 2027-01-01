@@ -1,0 +1,1521 @@
+namespace ba_blend
+
+// Native Blood tests for header, block, SDNA, embedded assets, codec COW
+// overlay, compression, noise, polygon triangulation, mesh buffers and the
+// Blender 5.3 fixtures.
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+priv fn tbc_header_503() -> Header {
+    Header {
+        endian: Endian.Little
+        pointer_size: 8u64
+        version: 503u16
+        large: true
+    }
+}
+
+priv fn tbc_header_is_legacy(r: Result<Header, BlendError>) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => match e {
+            .Invalid { msg } => msg == LEGACY_BLEND_UNSUPPORTED,
+            _ => false,
+        },
+    }
+}
+
+priv fn tbc_sample_block(code: [u8; 4], old: u64, sdna: u64, count: u64, len: u64) -> Block {
+    Block {
+        code: code
+        old: old
+        sdna: sdna
+        count: count
+        len: len
+        start: 0u64
+    }
+}
+
+priv fn tbc_find_sub(haystack: [u8], needle: str) -> Option<u64> {
+    let nl = needle.len()
+    if nl == 0u64 || haystack.len() < nl {
+        return .None
+    }
+    let limit = haystack.len() - nl
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0u64
+        while j < nl {
+            if haystack[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tbc_pad4(mut out: Vec<u8>) {
+    let pad = (4u64 - (out.len() & 3u64)) & 3u64
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn tbc_synthetic_dna_bytes() -> Vec<u8> {
+    let names: Vec<str> = ["a", "mat[2][3]", "*ptr", "(*fn)()", "*ptrs[2]", "bytes[4]"]
+    let types: Vec<str> = ["char", "float", "void", "Thing"]
+    let sizes: Vec<u16> = [1u16, 4u16, 0u16, 61u16]
+    let out = Vec.new<u8>()
+    out.push_str("SDNA")
+    out.push_str("NAME")
+    out.push_u32_le(names.len().to_u32())
+    for i in 0u64..names.len() {
+        out.push_str(names[i])
+        out.push_byte(0u8)
+    }
+    tbc_pad4(mut out)
+    out.push_str("TYPE")
+    out.push_u32_le(types.len().to_u32())
+    for i in 0u64..types.len() {
+        out.push_str(types[i])
+        out.push_byte(0u8)
+    }
+    tbc_pad4(mut out)
+    out.push_str("TLEN")
+    for i in 0u64..sizes.len() {
+        out.push_u16_le(sizes[i])
+    }
+    tbc_pad4(mut out)
+    out.push_str("STRC")
+    out.push_u32_le(1u32)
+    out.push_u16_le(3u16)
+    out.push_u16_le(6u16)
+    let fields: Vec<(u16, u16)> = [
+        (0u16, 0u16), (1u16, 1u16), (2u16, 2u16),
+        (2u16, 3u16), (2u16, 4u16), (0u16, 5u16),
+    ]
+    for i in 0u64..fields.len() {
+        let pair = fields[i]
+        out.push_u16_le(pair.0)
+        out.push_u16_le(pair.1)
+    }
+    out
+}
+
+priv fn tbc_push_block(mut out: Vec<u8>, header: Header, code: [u8; 4], old: u64, sdna: u64, count: u64, payload: [u8]) -> Result<(), BlendError> {
+    let b = Block {
+        code: code
+        old: old
+        sdna: sdna
+        count: count
+        len: payload.len()
+        start: 0u64
+    }
+    Block.encode_into(b, header, mut out)?
+    out.push_bytes(payload)
+    .Ok(())
+}
+
+priv fn tbc_base_blend_raw() -> Result<Vec<u8>, BlendError> {
+    let header = tbc_header_503()
+    let out = Header.encode(header)?
+    let p0 = Vec.filled<u8>(32u64, 0x11u8)
+    let p1 = Vec.filled<u8>(48u64, 0x22u8)
+    let p2 = Vec.filled<u8>(16u64, 0x33u8)
+    tbc_push_block(mut out, header, [84u8, 88u8, 0u8, 0u8], 0x1000u64, 0u64, 1u64, p0.view_of())?
+    tbc_push_block(mut out, header, [84u8, 88u8, 0u8, 0u8], 0x2000u64, 0u64, 1u64, p1.view_of())?
+    tbc_push_block(mut out, header, [84u8, 88u8, 0u8, 0u8], 0x3000u64, 0u64, 1u64, p2.view_of())?
+    let dna = dna_embed_raw()?
+    tbc_push_block(mut out, header, [68u8, 78u8, 65u8, 49u8], 0u64, 0u64, 1u64, dna.view_of())?
+    let empty: [u8] = []
+    tbc_push_block(mut out, header, [69u8, 78u8, 68u8, 66u8], 0u64, 0u64, 0u64, empty)?
+    .Ok(out)
+}
+
+priv fn tbc_data_blend_raw() -> Result<Vec<u8>, BlendError> {
+    let header = tbc_header_503()
+    let out = Header.encode(header)?
+    let id_payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let data_payload = Vec.filled<u8>(8u64, 0x66u8)
+    tbc_push_block(mut out, header, [79u8, 66u8, 0u8, 0u8], 0x5000u64, 0u64, 1u64, id_payload.view_of())?
+    tbc_push_block(mut out, header, [68u8, 65u8, 84u8, 65u8], 0x6000u64, 0u64, 1u64, data_payload.view_of())?
+    let dna = dna_embed_raw()?
+    tbc_push_block(mut out, header, [68u8, 78u8, 65u8, 49u8], 0u64, 0u64, 1u64, dna.view_of())?
+    let empty: [u8] = []
+    tbc_push_block(mut out, header, [69u8, 78u8, 68u8, 66u8], 0u64, 0u64, 0u64, empty)?
+    .Ok(out)
+}
+
+priv fn tbc_write_cstr(mut dst: Vec<u8>, at: u64, value: str) {
+    assert at + value.len() < dst.len()
+    let i: u64 = 0u64
+    while i < value.len() {
+        dst[at + i] = value.byte(i)
+        i += 1u64
+    }
+    dst[at + value.len()] = 0u8
+}
+
+priv fn tbc_typed_ids_raw() -> Result<Vec<u8>, BlendError> {
+    let header = tbc_header_503()
+    let dna_raw = dna_embed_raw()?
+    let dna = Dna.parse(dna_raw.view_of(), header)?
+    let .Some(obj_sdna) = Dna.find(dna, "Object") else {
+        return .Err(err_invalid("missing Object struct"))
+    }
+    let .Some(obj_st) = Dna.structure(dna, obj_sdna) else {
+        return .Err(err_invalid("missing Object structure"))
+    }
+    let obj_size = obj_st.size
+    let .Some(id_field) = Dna.field(dna, obj_sdna, "id") else {
+        return .Err(err_invalid("missing Object.id"))
+    }
+    let .Some(id_sdna) = Dna.find(dna, "ID") else {
+        return .Err(err_invalid("missing ID struct"))
+    }
+    let .Some(name_field) = Dna.field(dna, id_sdna, "name") else {
+        return .Err(err_invalid("missing ID.name"))
+    }
+    let name_off = id_field.offset + name_field.offset
+    let p1 = Vec.filled<u8>(obj_size, 0u8)
+    tbc_write_cstr(mut p1, name_off, "OBThing")
+    let p2 = Vec.filled<u8>(obj_size, 0u8)
+    tbc_write_cstr(mut p2, name_off, "OBThing.001")
+    let out = Header.encode(header)?
+    tbc_push_block(mut out, header, [79u8, 66u8, 0u8, 0u8], 0x1000u64, obj_sdna, 1u64, p1.view_of())?
+    tbc_push_block(mut out, header, [79u8, 66u8, 0u8, 0u8], 0x2000u64, obj_sdna, 1u64, p2.view_of())?
+    tbc_push_block(mut out, header, [68u8, 78u8, 65u8, 49u8], 0u64, 0u64, 1u64, dna_raw.view_of())?
+    let empty: [u8] = []
+    tbc_push_block(mut out, header, [69u8, 78u8, 68u8, 66u8], 0u64, 0u64, 0u64, empty)?
+    .Ok(out)
+}
+
+priv fn tbc_big_blend_raw(payload_len: u64) -> Result<Vec<u8>, BlendError> {
+    let header = tbc_header_503()
+    let out = Header.encode(header)?
+    let zeros = Vec.filled<u8>(payload_len, 0u8)
+    tbc_push_block(mut out, header, [84u8, 69u8, 83u8, 84u8], 0u64, 0u64, 1u64, zeros.view_of())?
+    let dna = dna_embed_raw()?
+    tbc_push_block(mut out, header, [68u8, 78u8, 65u8, 49u8], 0u64, 0u64, 1u64, dna.view_of())?
+    let empty: [u8] = []
+    tbc_push_block(mut out, header, [69u8, 78u8, 68u8, 66u8], 0u64, 0u64, 0u64, empty)?
+    .Ok(out)
+}
+
+@derive(Copy)
+priv struct tbc_Rng {
+    state: u32
+}
+
+priv fn tbc_rng_next(mut r: tbc_Rng) -> u32 {
+    r.state = std.u32.wrapping_add(std.u32.wrapping_mul(r.state, 1664525u32), 1013904223u32)
+    r.state
+}
+
+priv fn tbc_rng_unit(mut r: tbc_Rng) -> f64 {
+    (tbc_rng_next(mut r) >> 8u32).to_f64() / 16777216.0f64
+}
+
+priv fn tbc_convex_points(n: u64, phase: f64, aspect: f64) -> Vec<[f64; 3]> {
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    for i in 0u64..n {
+        let angle = phase + std.f64.TAU * i.to_f64() / n.to_f64()
+        let sc = std.f64.sin_cos(angle)
+        let sn = sc.0
+        let cs = sc.1
+        pts.push([aspect * cs, sn, 0.0f64])
+    }
+    pts
+}
+
+priv fn tbc_star_points(n: u64, inner: f64, phase: f64) -> Vec<[f64; 3]> {
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    for i in 0u64..n {
+        let angle = phase + std.f64.TAU * i.to_f64() / n.to_f64()
+        let radius = if i % 2u64 == 0u64 { 1.0f64 } else { inner }
+        let sc = std.f64.sin_cos(angle)
+        let sn = sc.0
+        let cs = sc.1
+        pts.push([radius * cs, radius * sn, 0.0f64])
+    }
+    pts
+}
+
+priv fn tbc_concave_points(n: u64, mut rng: tbc_Rng, phase: f64) -> Vec<[f64; 3]> {
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    for i in 0u64..n {
+        let angle = phase + std.f64.TAU * i.to_f64() / n.to_f64()
+        let radius = if i % 2u64 == 0u64 {
+            1.0f64
+        } else {
+            0.25f64 + 0.35f64 * tbc_rng_unit(mut rng)
+        }
+        let sc = std.f64.sin_cos(angle)
+        let sn = sc.0
+        let cs = sc.1
+        pts.push([radius * cs, radius * sn, 0.0f64])
+    }
+    pts
+}
+
+priv fn tbc_rectangle_with_collinear(n: u64) -> Vec<[f64; 3]> {
+    let corners: [[f64; 2]; 4] = [
+        [0.0f64, 0.0f64],
+        [5.0f64, 0.0f64],
+        [5.0f64, 3.0f64],
+        [0.0f64, 3.0f64],
+    ]
+    let extra = n - 4u64
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    pts.push([corners[0][0], corners[0][1], 0.0f64])
+    for edge in 0u64..4u64 {
+        let a = corners[edge]
+        let b = corners[(edge + 1u64) % 4u64]
+        let count = extra / 4u64 + if edge < extra % 4u64 { 1u64 } else { 0u64 }
+        let j: u64 = 1u64
+        while j <= count {
+            let t = j.to_f64() / (count + 1u64).to_f64()
+            pts.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0.0f64])
+            j += 1u64
+        }
+        if edge < 3u64 {
+            pts.push([b[0], b[1], 0.0f64])
+        }
+    }
+    assert pts.len() == n
+    pts
+}
+
+priv fn tbc_duplicate_points(n: u64, phase: f64) -> Vec<[f64; 3]> {
+    let unique = if n / 2u64 > 3u64 { n / 2u64 } else { 3u64 }
+    let base = tbc_convex_points(unique, phase, 0.75f64)
+    let extra = n - unique
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    for i in 0u64..unique {
+        let point = base[i]
+        let repeats = 1u64 + extra / unique + if i < extra % unique { 1u64 } else { 0u64 }
+        let k: u64 = 0u64
+        while k < repeats {
+            pts.push(point)
+            k += 1u64
+        }
+    }
+    assert pts.len() == n
+    pts
+}
+
+priv fn tbc_collapsed_points(n: u64, scale: f64) -> Vec<[f64; 3]> {
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    for i in 0u64..n {
+        let t = if n == 1u64 {
+            0.0f64
+        } else {
+            (-1.0f64 + 2.0f64 * i.to_f64() / (n - 1u64).to_f64()) * scale
+        }
+        pts.push([t, 0.0f64, 0.0f64])
+    }
+    pts
+}
+
+priv fn tbc_rotation(mut rng: tbc_Rng) -> [[f64; 3]; 3] {
+    let a = (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * std.f64.PI
+    let b = (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * std.f64.PI
+    let c = (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * std.f64.PI
+    let sa_ca = std.f64.sin_cos(a)
+    let sa = sa_ca.0
+    let ca = sa_ca.1
+    let sb_cb = std.f64.sin_cos(b)
+    let sb = sb_cb.0
+    let cb = sb_cb.1
+    let sc_cc = std.f64.sin_cos(c)
+    let sc = sc_cc.0
+    let cc = sc_cc.1
+    [
+        [cc * cb, cc * sb * sa - sc * ca, cc * sb * ca + sc * sa],
+        [sc * cb, sc * sb * sa + cc * ca, sc * sb * ca - cc * sa],
+        [-sb, cb * sa, cb * ca],
+    ]
+}
+
+priv fn tbc_transform(local: [[f64; 3]], rot: [[f64; 3]; 3], shift: [f64; 3], reverse: bool) -> Vec<[f32; 3]> {
+    let count = local.len()
+    let pts = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let idx = if reverse { count - 1u64 - i } else { i }
+        let p = local[idx]
+        let q0 = rot[0][0] * p[0] + rot[0][1] * p[1] + rot[0][2] * p[2] + shift[0]
+        let q1 = rot[1][0] * p[0] + rot[1][1] * p[1] + rot[1][2] * p[2] + shift[1]
+        let q2 = rot[2][0] * p[0] + rot[2][1] * p[1] + rot[2][2] * p[2] + shift[2]
+        pts.push([q0.to_f32(), q1.to_f32(), q2.to_f32()])
+    }
+    pts
+}
+
+priv fn tbc_newell(points: [[f32; 3]]) -> [f64; 3] {
+    let normal: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let count = points.len()
+    let mut_prev = points[count - 1u64]
+    for i in 0u64..count {
+        let cur = points[i]
+        let px = mut_prev[0].to_f64()
+        let py = mut_prev[1].to_f64()
+        let pz = mut_prev[2].to_f64()
+        let cx = cur[0].to_f64()
+        let cy = cur[1].to_f64()
+        let cz = cur[2].to_f64()
+        normal[0] = normal[0] + py * cz - pz * cy
+        normal[1] = normal[1] + pz * cx - px * cz
+        normal[2] = normal[2] + px * cy - py * cx
+        mut_prev = cur
+    }
+    normal
+}
+
+priv fn tbc_project(p: [f32; 3], axis: u64) -> [f64; 2] {
+    let x = p[0].to_f64()
+    let y = p[1].to_f64()
+    let z = p[2].to_f64()
+    if axis == 0u64 {
+        [y, z]
+    } else if axis == 1u64 {
+        [z, x]
+    } else {
+        [x, y]
+    }
+}
+
+priv fn tbc_triangle_area(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    0.5f64 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+}
+
+priv fn tbc_validate_polygon(points: [[f32; 3]], require_n_minus_2: bool) {
+    let count = points.len()
+    let out = Vec.new<[u64; 3]>()
+    let first = tri_triangles(count, { i => points[i] }, mut out)
+    let again = Vec.new<[u64; 3]>()
+    let second = tri_triangles(count, { i => points[i] }, mut again)
+    assert (first is .Ok(_)) == (second is .Ok(_))
+    assert out.len() == again.len()
+    for i in 0u64..out.len() {
+        let a = out[i]
+        let b = again[i]
+        assert a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+    }
+    match first {
+        .Ok(_) => {}
+        .Err(_) => { assert false; return }
+    }
+    if require_n_minus_2 {
+        assert out.len() == count - 2u64
+    }
+    for ti in 0u64..out.len() {
+        let tri = out[ti]
+        assert tri[0] < count && tri[1] < count && tri[2] < count
+        assert tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2]
+    }
+    let normal = tbc_newell(points)
+    let axis: u64 = if std.f64.abs(normal[1]) > std.f64.abs(normal[0]) { 1u64 } else { 0u64 }
+    let axis2: u64 = if std.f64.abs(normal[2]) > std.f64.abs(normal[axis]) { 2u64 } else { axis }
+    let polygon_area = 0.5f64 * normal[axis2]
+    let sign = std.f64.signum(polygon_area)
+    let total = 0.0f64
+    for ti in 0u64..out.len() {
+        let tri = out[ti]
+        let a = tbc_project(points[tri[0]], axis2)
+        let b = tbc_project(points[tri[1]], axis2)
+        let c = tbc_project(points[tri[2]], axis2)
+        let area = tbc_triangle_area(a, b, c)
+        total = total + area
+        if std.f64.abs(polygon_area) > 1e-4f64 {
+            assert area * sign >= -1e-4f64
+        }
+    }
+    assert std.f64.abs(total - polygon_area) < 1e-4f64
+}
+
+priv fn tbc_noise_check(t: NoiseTables, p: [f32; 3], basis: NoiseBasis) {
+    let s1 = noise_signed(t, p, basis)
+    let s2 = noise_signed(t, p, basis)
+    assert s1 == s2
+    assert std.f32.is_finite(s1)
+    assert s1 >= -1.0f32 && s1 <= 1.0f32
+    let u = noise_unsigned(t, p, basis)
+    assert std.f32.is_finite(u)
+    assert u >= 0.0f32 && u <= 1.0f32
+    assert std.f32.abs(u - (0.5f32 + 0.5f32 * s1)) < 1e-6f32
+    let octs: [i32; 3] = [0i32, 3i32, 7i32]
+    for oi in 0u64..3u64 {
+        let oct = octs[oi]
+        let soft1 = noise_turbulence(t, p, oct, false, basis)
+        let soft2 = noise_turbulence(t, p, oct, false, basis)
+        assert soft1 == soft2
+        assert std.f32.is_finite(soft1)
+        assert soft1 >= 0.0f32 && soft1 <= 1.0f32
+        let hard1 = noise_turbulence(t, p, oct, true, basis)
+        let hard2 = noise_turbulence(t, p, oct, true, basis)
+        assert hard1 == hard2
+        assert std.f32.is_finite(hard1)
+        assert hard1 >= 0.0f32 && hard1 <= 1.0f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// header.blood
+// ---------------------------------------------------------------------------
+
+test "endian reads little endian values" {
+    assert Endian.Little.u16([0x34u8, 0x12u8]) == 0x1234u16
+    assert Endian.Little.u32([0x78u8, 0x56u8, 0x34u8, 0x12u8]) == 0x1234_5678u32
+    assert Endian.Little.u64([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]) == 0x0807_0605_0403_0201u64
+    let raw = std.f32.to_bits(1.5f32)
+    let bytes = Vec.new<u8>()
+    bytes.push_u32_le(raw)
+    let arr: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]]
+    assert Endian.Little.f32(arr) == 1.5f32
+}
+
+test "parses and encodes blender 5 headers" {
+    let h5 = match Header.parse(std.bytes.of_str("BLENDER17-01v0500")) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    assert h5 == Header {
+        endian: Endian.Little
+        pointer_size: 8u64
+        version: 500u16
+        large: true
+    }
+    assert Header.len_bytes(h5) == 17u64
+    assert Header.block_size(h5) == 32u64
+    let .Ok(enc5) = Header.encode(h5) else { assert false; return }
+    assert std.bytes.eq(enc5.view_of(), std.bytes.of_str("BLENDER17-01v0500").view_of())
+
+    let h3 = match Header.parse(std.bytes.of_str("BLENDER17-01v0503")) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return }
+    }
+    assert h3.version == 503u16 && h3.large && h3.pointer_size == 8u64 && h3.endian == Endian.Little
+    assert Header.len_bytes(h3) == 17u64
+    assert Header.block_size(h3) == 32u64
+    let .Ok(enc3) = Header.encode(h3) else { assert false; return }
+    assert std.bytes.eq(enc3.view_of(), std.bytes.of_str("BLENDER17-01v0503").view_of())
+
+    let trail = std.bytes.of_str("BLENDER17-01v0503")
+    trail.push_str("TRAILING DATA")
+    let .Ok(ht) = Header.parse(trail.view_of()) else { assert false; return }
+    assert ht.version == 503u16 && ht.large
+}
+
+test "rejects pre blender 5 headers with clear message" {
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER-v279")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER-v293")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER-v360")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER_v402")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER_V305")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER-v403")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER-V404")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER17-01v0405")))
+    assert tbc_header_is_legacy(Header.parse(std.bytes.of_str("BLENDER17-01v0499")))
+    assert LEGACY_BLEND_UNSUPPORTED == "Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+"
+}
+
+test "rejects malformed headers" {
+    assert Header.parse(std.bytes.of_str("")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDE")).is_err()
+    assert Header.parse(std.bytes.of_str("NOTBLEN")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER_")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER_v40")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER_v4x2")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER_x402")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER-X402")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER17-01v050")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER16-01v0503")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER17_01v0503")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER17-02v0503")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER17-01V0503")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER17-01v05x3")).is_err()
+    assert Header.parse(std.bytes.of_str("BLENDER18-01v0503")).is_err()
+}
+
+test "encode rejects unrepresentable headers" {
+    let h1 = Header { endian: Endian.Little, pointer_size: 4u64, version: 503u16, large: true }
+    assert Header.encode(h1).is_err()
+    let h2 = Header { endian: Endian.Big, pointer_size: 8u64, version: 503u16, large: true }
+    assert Header.encode(h2).is_err()
+    let h3 = Header { endian: Endian.Little, pointer_size: 8u64, version: 403u16, large: false }
+    assert Header.encode(h3).is_err()
+    let h4 = Header { endian: Endian.Little, pointer_size: 8u64, version: 499u16, large: true }
+    assert Header.encode(h4).is_err()
+    let h5 = Header { endian: Endian.Little, pointer_size: 8u64, version: 10000u16, large: true }
+    assert Header.encode(h5).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// block.blood
+// ---------------------------------------------------------------------------
+
+test "parses and encodes modern large block" {
+    let .Ok(header) = Header.parse(std.bytes.of_str("BLENDER17-01v0503")) else { assert false; return }
+    let block = tbc_sample_block([79u8, 66u8, 0u8, 0u8], 0x1122_3344_5566_7788u64, 12u64, 3u64, 5u64)
+    let .Ok(encoded) = Block.encode(block, header) else { assert false; return }
+    let expected: Vec<u8> = [
+        79u8, 66u8, 0u8, 0u8,
+        12u8, 0u8, 0u8, 0u8,
+        0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+        5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert std.bytes.eq(encoded.view_of(), expected.view_of())
+
+    let hdr = match Header.encode(header) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let file = Vec.with_capacity<u8>(hdr.len() + encoded.len() + 32u64)
+    file.push_bytes(hdr.view_of())
+    file.push_str("padding")
+    let offset = file.len()
+    file.push_bytes(encoded.view_of())
+    file.push_str("hello")
+    let .Ok(parsed) = Block.parse(file.view_of(), offset, header) else { assert false; return }
+    assert parsed.start == offset + 32u64
+    assert parsed.code == block.code
+    assert parsed.old == block.old
+    assert parsed.sdna == block.sdna
+    assert parsed.count == block.count
+    assert parsed.len == block.len
+}
+
+test "accepts zero length payload at eof" {
+    let .Ok(header) = Header.parse(std.bytes.of_str("BLENDER17-01v0503")) else { assert false; return }
+    let block = tbc_sample_block([69u8, 78u8, 68u8, 66u8], 0u64, 0u64, 0u64, 0u64)
+    let .Ok(file) = Block.encode(block, header) else { assert false; return }
+    let .Ok(parsed) = Block.parse(file.view_of(), 0u64, header) else { assert false; return }
+    assert parsed.len == 0u64
+    assert parsed.start == file.len()
+    assert parsed.code == block.code
+
+    let nonempty = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 0u64, 0u64, 1u64, 2u64)
+    let .Ok(file2) = Block.encode(nonempty, header) else { assert false; return }
+    file2.push_byte(120u8)
+    assert Block.parse(file2.view_of(), 0u64, header).is_err()
+}
+
+test "rejects truncated headers and payloads" {
+    let .Ok(header) = Header.parse(std.bytes.of_str("BLENDER17-01v0503")) else { assert false; return }
+    let block = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 1u64, 2u64, 1u64, 4u64)
+    let .Ok(encoded) = Block.encode(block, header) else { assert false; return }
+    for cut in 0u64..encoded.len() {
+        assert Block.parse(encoded.view_of()[0u64..cut], 0u64, header).is_err()
+    }
+    let file = Vec.with_capacity<u8>(encoded.len() + 4u64)
+    file.push_bytes(encoded.view_of())
+    file.push_str("abc")
+    assert Block.parse(file.view_of(), 0u64, header).is_err()
+    file.push_byte(100u8)
+    assert Block.parse(file.view_of(), file.len() + 1u64, header).is_err()
+    assert Block.parse(file.view_of(), std.u64.MAX, header).is_err()
+    let zero = tbc_sample_block([69u8, 78u8, 68u8, 66u8], 0u64, 0u64, 0u64, 0u64)
+    let .Ok(zero_encoded) = Block.encode(zero, header) else { assert false; return }
+    assert Block.parse(zero_encoded.view_of(), 1u64, header).is_err()
+}
+
+test "rejects negative signed fields on parse" {
+    let .Ok(modern) = Header.parse(std.bytes.of_str("BLENDER17-01v0503")) else { assert false; return }
+    let base = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 7u64, 2u64, 1u64, 0u64)
+    let .Ok(encoded) = Block.encode(base, modern) else { assert false; return }
+    let ends: [u64; 3] = [7u64, 23u64, 31u64]
+    for i in 0u64..3u64 {
+        let raw = Vec.with_capacity<u8>(encoded.len())
+        raw.push_bytes(encoded.view_of())
+        let at = ends[i]
+        raw[at] = raw[at] | 0x80u8
+        assert Block.parse(raw.view_of(), 0u64, modern).is_err()
+    }
+}
+
+test "encode and parse reject legacy or invalid headers" {
+    let .Ok(modern) = Header.parse(std.bytes.of_str("BLENDER17-01v0503")) else { assert false; return }
+    let too_big_i32 = 0x8000_0000u64
+    let b1 = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 0u64, too_big_i32, 1u64, 0u64)
+    assert Block.encode(b1, modern).is_err()
+    let too_big_i64 = 0x8000_0000_0000_0000u64
+    let b2 = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 0u64, 1u64, 1u64, too_big_i64)
+    assert Block.encode(b2, modern).is_err()
+    let b3 = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 0u64, 1u64, too_big_i64, 0u64)
+    assert Block.encode(b3, modern).is_err()
+
+    let bad1 = Header { endian: Endian.Little, pointer_size: 4u64, version: 503u16, large: true }
+    let bad2 = Header { endian: Endian.Big, pointer_size: 8u64, version: 503u16, large: true }
+    let bad3 = Header { endian: Endian.Little, pointer_size: 8u64, version: 403u16, large: false }
+    let zeros: [u8; 32] = [0u8; 32]
+    let sample = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 0u64, 0u64, 1u64, 0u64)
+    assert Block.encode(sample, bad1).is_err()
+    assert Block.parse(zeros, 0u64, bad1).is_err()
+    assert Block.encode(sample, bad2).is_err()
+    assert Block.parse(zeros, 0u64, bad2).is_err()
+    assert Block.encode(sample, bad3).is_err()
+    assert Block.parse(zeros, 0u64, bad3).is_err()
+}
+
+test "parse never scans or accepts trailing garbage for boundary" {
+    let .Ok(header) = Header.parse(std.bytes.of_str("BLENDER17-01v0503")) else { assert false; return }
+    let block = tbc_sample_block([68u8, 65u8, 84u8, 65u8], 0x10u64, 1u64, 2u64, 3u64)
+    let .Ok(encoded) = Block.encode(block, header) else { assert false; return }
+    encoded.push_str("xyz")
+    let .Ok(parsed) = Block.parse(encoded.view_of(), 0u64, header) else { assert false; return }
+    assert parsed.len == 3u64
+    assert parsed.start == 32u64
+    assert parsed.code == block.code
+}
+
+// ---------------------------------------------------------------------------
+// dna.blood
+// ---------------------------------------------------------------------------
+
+test "parses and roundtrips synthetic sdna" {
+    let bytes = tbc_synthetic_dna_bytes()
+    let header = tbc_header_503()
+    let .Ok(dna) = Dna.parse(bytes.view_of(), header) else { assert false; return }
+    let .Ok(encoded) = Dna.encode(dna) else { assert false; return }
+    assert std.bytes.eq(encoded.view_of(), bytes.view_of())
+    assert dna.pointer_size == 8u64
+    assert dna.endian == Endian.Little
+
+    let .Some(sdna) = Dna.find(dna, "Thing") else { assert false; return }
+    let .Some(structure) = Dna.structure(dna, sdna) else { assert false; return }
+    assert structure.size == 61u64
+    assert structure.name == "Thing"
+    assert Dna.type_name(dna, structure.ty) == "Thing"
+    assert Dna.type_size(dna, structure.ty) == 61u64
+    assert Dna.member_name(dna, 0u64) == "a"
+
+    let .Some(mat) = Dna.field(dna, sdna, "mat") else { assert false; return }
+    assert mat.offset == 1u64 && mat.size == 24u64 && mat.count == 6u64 && !mat.pointer
+    let .Some(mat_full) = Dna.field(dna, sdna, "mat[2][3]") else { assert false; return }
+    assert mat_full == mat
+    assert Dna.field_name(dna, mat) == "mat[2][3]"
+
+    let .Some(ptr) = Dna.field(dna, sdna, "ptr") else { assert false; return }
+    assert ptr.offset == 25u64 && ptr.size == 8u64 && ptr.count == 1u64 && ptr.pointer
+    let .Some(func) = Dna.field(dna, sdna, "fn") else { assert false; return }
+    assert func.offset == 33u64 && func.size == 8u64 && func.count == 1u64 && func.pointer
+    let .Some(ptrs) = Dna.field(dna, sdna, "ptrs") else { assert false; return }
+    assert ptrs.offset == 41u64 && ptrs.size == 16u64 && ptrs.count == 2u64 && ptrs.pointer
+    let .Some(bfield) = Dna.field(dna, sdna, "bytes") else { assert false; return }
+    assert bfield.offset == 57u64 && bfield.size == 4u64 && bfield.count == 4u64 && !bfield.pointer
+}
+
+test "rejects malicious sdna counts" {
+    let header = tbc_header_503()
+    let bytes = tbc_synthetic_dna_bytes()
+    assert Dna.parse(bytes.view_of(), header).is_ok()
+
+    let bad0 = Vec.new<u8>()
+    bad0.push_str("SDNA NAME")
+    bad0.push_u32_le(0xffff_ffffu32)
+    assert Dna.parse(bad0.view_of(), header).is_err()
+
+    let name_count = std.bytes.load_u32_le(bytes.view_of(), 8u64).to_u64()
+    let pos: u64 = 12u64
+    let ci: u64 = 0u64
+    while ci < name_count {
+        while pos < bytes.len() && bytes[pos] != 0u8 {
+            pos += 1u64
+        }
+        pos += 1u64
+        ci += 1u64
+    }
+    pos = (pos + 3u64) & 0xffff_ffff_ffff_fffcu64
+    let bad1 = Vec.with_capacity<u8>(pos + 8u64)
+    bad1.push_bytes(bytes.view_of()[0u64..pos])
+    bad1.push_str("TYPE")
+    bad1.push_u32_le(0xffff_ffffu32)
+    assert Dna.parse(bad1.view_of(), header).is_err()
+
+    let .Some(strc) = tbc_find_sub(bytes.view_of(), "STRC") else { assert false; return }
+    let bad2 = Vec.with_capacity<u8>(strc + 8u64)
+    bad2.push_bytes(bytes.view_of()[0u64..strc])
+    bad2.push_str("STRC")
+    bad2.push_u32_le(0xffff_ffffu32)
+    assert Dna.parse(bad2.view_of(), header).is_err()
+
+    let bad3 = Vec.with_capacity<u8>(strc + 10u64)
+    bad3.push_bytes(bytes.view_of()[0u64..strc])
+    bad3.push_str("STRC")
+    bad3.push_u32_le(1u32)
+    bad3.push_u16_le(3u16)
+    bad3.push_u16_le(0xffffu16)
+    assert Dna.parse(bad3.view_of(), header).is_err()
+
+    let needle = "bytes[4]"
+    let .Some(at) = tbc_find_sub(bytes.view_of(), needle) else { assert false; return }
+    let bad4 = Vec.with_capacity<u8>(bytes.len() + 16u64)
+    bad4.push_bytes(bytes.view_of()[0u64..at])
+    bad4.push_str("bytes[999999999]")
+    bad4.push_bytes(bytes.view_of()[at + needle.len()..bytes.len()])
+    assert Dna.parse(bad4.view_of(), header).is_err()
+}
+
+test "rejects sdna truncation and layout errors" {
+    let header = tbc_header_503()
+    let bytes = tbc_synthetic_dna_bytes()
+    assert Dna.parse(bytes.view_of()[0u64..bytes.len() - 1u64], header).is_err()
+
+    let trailing = Vec.with_capacity<u8>(bytes.len() + 1u64)
+    trailing.push_bytes(bytes.view_of())
+    trailing.push_byte(0u8)
+    assert Dna.parse(trailing.view_of(), header).is_err()
+
+    let .Some(tlen) = tbc_find_sub(bytes.view_of(), "TLEN") else { assert false; return }
+    let bad1 = Vec.with_capacity<u8>(bytes.len())
+    bad1.push_bytes(bytes.view_of())
+    let last_size = tlen + 4u64 + 3u64 * 2u64
+    bad1[last_size] = bad1[last_size] + 1u8
+    assert Dna.parse(bad1.view_of(), header).is_err()
+
+    let bad2 = Vec.with_capacity<u8>(bytes.len())
+    bad2.push_bytes(bytes.view_of())
+    let last = bad2.len() - 2u64
+    bad2[last] = 0xffu8
+    bad2[last + 1u64] = 0xffu8
+    assert Dna.parse(bad2.view_of(), header).is_err()
+}
+
+test "embedded dna defaults and bfont decode" {
+    let .Ok(dna_raw) = dna_embed_raw() else { assert false; return }
+    assert dna_raw.len() == 135544u64
+    let header = tbc_header_503()
+    let .Ok(dna) = Dna.parse(dna_raw.view_of(), header) else { assert false; return }
+    assert dna.pointer_size == 8u64
+    assert dna.endian == Endian.Little
+    assert Dna.find(dna, "Object").is_some()
+    assert Dna.find(dna, "Mesh").is_some()
+    assert Dna.find(dna, "ID").is_some()
+    let .Ok(encoded) = Dna.encode(dna) else { assert false; return }
+    assert std.bytes.eq(encoded.view_of(), dna_raw.view_of())
+
+    let .Ok(embedded) = Dna.embed_decode() else { assert false; return }
+    assert Dna.find(embedded, "Object") == Dna.find(dna, "Object")
+    assert Dna.find(embedded, "Mesh") == Dna.find(dna, "Mesh")
+
+    let .Ok(defaults) = defaults_embed_raw() else { assert false; return }
+    assert defaults.len() == 23460u64
+    let .Ok(bfont) = bfont_embed_raw() else { assert false; return }
+    assert bfont.len() == 37316u64
+}
+
+// ---------------------------------------------------------------------------
+// compression.blood
+// ---------------------------------------------------------------------------
+
+test "compression roundtrips gzip zstd and limits" {
+    let .Ok(raw) = tbc_base_blend_raw() else { assert false; return }
+    assert !comp_is_compressed(raw.view_of())
+    assert comp_decode(raw.view_of(), std.u64.MAX) is .Ok(.None)
+    let .Ok(raw_copy) = comp_decode_owned(raw.view_of(), std.u64.MAX) else { assert false; return }
+    assert std.bytes.eq(raw_copy.view_of(), raw.view_of())
+
+    let .Ok(raw_mode) = comp_encode(raw.view_of(), Compression.Raw) else { assert false; return }
+    assert std.bytes.eq(raw_mode.view_of(), raw.view_of())
+
+    let .Ok(zstd) = comp_encode(raw.view_of(), Compression.Zstd) else { assert false; return }
+    assert comp_is_compressed(zstd.view_of())
+    let .Ok(zdec) = comp_decode_owned(zstd.view_of(), std.u64.MAX) else { assert false; return }
+    assert std.bytes.eq(zdec.view_of(), raw.view_of())
+    let .Ok(zopt) = comp_decode(zstd.view_of(), raw.len()) else { assert false; return }
+    assert zopt is .Some(_)
+    assert comp_decode_owned(zstd.view_of(), raw.len() - 1u64) is .Err(_)
+    assert BlendOwned.parse_with_limit(zstd.view_of(), raw.len() - 1u64) is .Err(_)
+    assert BlendOwned.parse_with_limit(zstd.view_of(), raw.len()) is .Ok(_)
+
+    let zbad = Vec.with_capacity<u8>(zstd.len())
+    zbad.push_bytes(zstd.view_of())
+    zbad[zbad.len() - 1u64] = zbad[zbad.len() - 1u64] ^ 1u8
+    assert comp_decode_owned(zbad.view_of(), std.u64.MAX) is .Err(_)
+
+    let gz = std.compress.gzip.compress(raw.view_of())
+    assert comp_is_compressed(gz.view_of())
+    let .Ok(gdec) = comp_decode_owned(gz.view_of(), std.u64.MAX) else { assert false; return }
+    assert std.bytes.eq(gdec.view_of(), raw.view_of())
+    assert comp_decode_owned(gz.view_of(), raw.len() - 1u64) is .Err(_)
+    assert BlendOwned.parse_with_limit(gz.view_of(), raw.len() - 1u64) is .Err(_)
+    assert BlendOwned.parse_with_limit(gz.view_of(), raw.len()) is .Ok(_)
+
+    let gzbad = Vec.with_capacity<u8>(gz.len())
+    gzbad.push_bytes(gz.view_of())
+    gzbad[gzbad.len() - 1u64] = gzbad[gzbad.len() - 1u64] ^ 1u8
+    assert comp_decode_owned(gzbad.view_of(), std.u64.MAX) is .Err(_)
+
+    let skip: [u8; 12] = [0x50u8, 0x2au8, 0x4du8, 0x18u8, 4u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    assert comp_is_compressed(skip)
+    let zskip = Vec.with_capacity<u8>(zstd.len() + 12u64)
+    zskip.push_bytes(zstd.view_of())
+    zskip.push_bytes(skip)
+    let .Ok(zsdec) = comp_decode_owned(zskip.view_of(), std.u64.MAX) else { assert false; return }
+    assert std.bytes.eq(zsdec.view_of(), raw.view_of())
+}
+
+test "large compressed blend parse and parse_with_limit rejection" {
+    let payload_len = 1500000u64
+    let .Ok(big) = tbc_big_blend_raw(payload_len) else { assert false; return }
+    let gz = std.compress.gzip.compress(big.view_of())
+    assert gz.len() < big.len()
+    assert BlendOwned.parse_with_limit(gz.view_of(), 4096u64) is .Err(_)
+    let .Ok(owned) = BlendOwned.parse(gz.view_of()) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let blocks = Blend.blocks_vec(view)
+    assert blocks.len() == 3u64
+    assert blocks[0].len == payload_len
+    assert Blend.serialized_len(view) == big.len()
+    let .Ok(owned_exact) = BlendOwned.parse_with_limit(gz.view_of(), big.len()) else { assert false; return }
+    let view_exact = BlendOwned.as_view(owned_exact)
+    assert Blend.bytes_eq(view_exact, big.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// codec.blood COW overlay, streaming, indexing
+// ---------------------------------------------------------------------------
+
+test "cow overlay overrides streaming equals raw bytes and rollback" {
+    let .Ok(raw) = tbc_base_blend_raw() else { assert false; return }
+    let .Ok(owned0) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let base = BlendOwned.as_view(owned0)
+    assert !Blend.has_overlay(base)
+    assert !Blend.is_structural(base)
+    assert Blend.serialized_len(base) == raw.len()
+    assert Blend.bytes_eq(base, raw.view_of())
+    assert !Blend.bytes_eq(base, raw.view_of()[0u64..raw.len() - 1u64])
+    let blocks = Blend.blocks_vec(base)
+    assert blocks.len() == 5u64
+    let b0 = blocks[0].start
+    let b2 = blocks[2].start
+
+    let .Ok(owned1) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let patches = Vec.with_capacity<(u64, Vec<u8>)>(2u64)
+    patches.push((b2, Vec.filled<u8>(16u64, 0xccu8)))
+    patches.push((b0, Vec.filled<u8>(32u64, 0xaau8)))
+    let .Ok(_) = BlendOwned.apply_block_overrides(mut owned1, move patches) else { assert false; return }
+    let patched = BlendOwned.as_view(owned1)
+    assert Blend.has_overlay(patched)
+    assert !Blend.is_structural(patched)
+    assert Blend.serialized_len(patched) == raw.len()
+    let streamed = Vec.with_capacity<u8>(raw.len())
+    let chunk_count = 0u64
+    let wres = Blend.write_chunks(patched, { chunk =>
+        streamed.push_bytes(chunk)
+        chunk_count += 1u64
+        true
+    })
+    assert wres is .Ok(_)
+    assert chunk_count > 1u64
+    assert streamed.len() == Blend.serialized_len(patched)
+    assert Blend.bytes_eq(patched, streamed.view_of())
+    let .Ok(raw_out) = Blend.to_raw_bytes(patched) else { assert false; return }
+    assert std.bytes.eq(raw_out.view_of(), streamed.view_of())
+    let .Ok(raw_mode) = Blend.to_bytes(patched, Compression.Raw) else { assert false; return }
+    assert std.bytes.eq(raw_mode.view_of(), streamed.view_of())
+
+    let expected = Vec.with_capacity<u8>(raw.len())
+    expected.push_bytes(raw.view_of())
+    for i in 0u64..32u64 {
+        expected[b0 + i] = 0xaau8
+    }
+    for i in 0u64..16u64 {
+        expected[b2 + i] = 0xccu8
+    }
+    assert std.bytes.eq(streamed.view_of(), expected.view_of())
+    assert !Blend.bytes_eq(patched, raw.view_of())
+    let flipped = Vec.with_capacity<u8>(streamed.len())
+    flipped.push_bytes(streamed.view_of())
+    flipped[b2 + 3u64] = flipped[b2 + 3u64] ^ 1u8
+    assert !Blend.bytes_eq(patched, flipped.view_of())
+
+    let fail_res = Blend.write_chunks(patched, { chunk =>
+        let _ = chunk
+        false
+    })
+    match fail_res {
+        .Ok(_) => { assert false }
+        .Err(e) => match e {
+            .Io { msg } => assert msg == "blend output sink failed"
+            _ => { assert false }
+        }
+    }
+
+    let .Ok(owned2) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let bad_patches = Vec.with_capacity<(u64, Vec<u8>)>(2u64)
+    bad_patches.push((b0, Vec.filled<u8>(32u64, 0xaau8)))
+    bad_patches.push((b0 + 1u64, Vec.filled<u8>(32u64, 0xbbu8)))
+    assert BlendOwned.apply_block_overrides(mut owned2, move bad_patches) is .Err(_)
+    let bad_view = BlendOwned.as_view(owned2)
+    assert !Blend.has_overlay(bad_view)
+    assert Blend.bytes_eq(bad_view, raw.view_of())
+
+    let .Ok(owned2b) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let wrong_len = Vec.with_capacity<(u64, Vec<u8>)>(1u64)
+    wrong_len.push((b0, Vec.filled<u8>(31u64, 0xbbu8)))
+    assert BlendOwned.apply_block_overrides(mut owned2b, move wrong_len) is .Err(_)
+    let bad_view2 = BlendOwned.as_view(owned2b)
+    assert !Blend.has_overlay(bad_view2)
+
+    assert BlockDelta.is_empty(BlockDelta.empty())
+    let .Ok(owned3) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let bad_changed = Vec.with_capacity<(u64, Vec<u8>)>(1u64)
+    bad_changed.push((0x1000u64, Vec.filled<u8>(31u64, 0x55u8)))
+    let bad_delta = BlockDelta {
+        added: []
+        deleted_ids: []
+        deleted_data: []
+        changed_ids: bad_changed
+        changed_data: []
+    }
+    assert BlendOwned.apply_delta(mut owned3, move bad_delta) is .Err(_)
+    let bad_view3 = BlendOwned.as_view(owned3)
+    assert !Blend.has_overlay(bad_view3)
+    assert Blend.bytes_eq(bad_view3, raw.view_of())
+
+    let .Ok(owned3b) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let bad_added = Vec.with_capacity<AddedBlockSpec>(1u64)
+    bad_added.push(AddedBlockSpec {
+        owner: .Some(0x9999u64)
+        code: [68u8, 65u8, 84u8, 65u8]
+        old: 0x6000u64
+        sdna: 0u64
+        count: 1u64
+        payload: Vec.filled<u8>(8u64, 0x77u8)
+    })
+    let bad_delta2 = BlockDelta {
+        added: bad_added
+        deleted_ids: []
+        deleted_data: []
+        changed_ids: []
+        changed_data: []
+    }
+    assert BlendOwned.apply_delta(mut owned3b, move bad_delta2) is .Err(_)
+    let bad_view4 = BlendOwned.as_view(owned3b)
+    assert !Blend.has_overlay(bad_view4)
+}
+
+test "cow overlay structural delta write_chunks and reparse" {
+    let .Ok(raw) = tbc_base_blend_raw() else { assert false; return }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let added = Vec.with_capacity<AddedBlockSpec>(1u64)
+    added.push(AddedBlockSpec {
+        owner: .None
+        code: [84u8, 88u8, 0u8, 0u8]
+        old: 0x4000u64
+        sdna: 0u64
+        count: 1u64
+        payload: Vec.filled<u8>(24u64, 0x44u8)
+    })
+    let changed = Vec.with_capacity<(u64, Vec<u8>)>(1u64)
+    changed.push((0x1000u64, Vec.filled<u8>(32u64, 0x55u8)))
+    let delta = BlockDelta {
+        added: added
+        deleted_ids: [0x2000u64]
+        deleted_data: []
+        changed_ids: changed
+        changed_data: []
+    }
+    let .Ok(_) = BlendOwned.apply_delta(mut owned, move delta) else { assert false; return }
+    let structural = BlendOwned.as_view(owned)
+    assert Blend.is_structural(structural)
+    assert Blend.has_overlay(structural)
+    let slen = Blend.serialized_len(structural)
+    let sout = Vec.with_capacity<u8>(slen)
+    let .Ok(_) = Blend.write_chunks(structural, { chunk =>
+        sout.push_bytes(chunk)
+        true
+    }) else { assert false; return }
+    assert sout.len() == slen
+    assert Blend.bytes_eq(structural, sout.view_of())
+    assert !Blend.bytes_eq(structural, raw.view_of())
+    let .Ok(raw_s) = Blend.to_raw_bytes(structural) else { assert false; return }
+    assert std.bytes.eq(raw_s.view_of(), sout.view_of())
+
+    let .Ok(reparsed_owned) = BlendOwned.parse(sout.view_of()) else { assert false; return }
+    let reparsed = BlendOwned.as_view(reparsed_owned)
+    let rblocks = Blend.blocks_vec(reparsed)
+    let tx_olds = Vec.new<u64>()
+    for i in 0u64..rblocks.len() {
+        let b = rblocks[i]
+        if bl_code_eq(b.code, 'T', 'X', 0u8, 0u8) {
+            tx_olds.push(b.old)
+        }
+    }
+    assert tx_olds.len() == 3u64
+    assert tx_olds[0] == 0x1000u64
+    assert tx_olds[1] == 0x3000u64
+    assert tx_olds[2] == 0x4000u64
+}
+
+test "cow overlay owned data delta and patching" {
+    let .Ok(raw) = tbc_data_blend_raw() else { assert false; return }
+    let .Ok(owned0) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let v0 = BlendOwned.as_view(owned0)
+    assert Blend.has_overlay(v0) == false
+    assert Blend.serialized_len(v0) == raw.len()
+    assert Blend.bytes_eq(v0, raw.view_of())
+    let ob_olds = Blend.id_olds(v0, "OB")
+    assert ob_olds.len() == 1u64 && ob_olds[0] == 0x5000u64
+    let .Some(meta0) = Blend.id_block_meta(v0, 0x5000u64) else { assert false; return }
+    assert meta0.old == 0x5000u64 && meta0.len == 4u64
+    let .Some(block0) = Blend.global_raw(v0, 0x5000u64) else { assert false; return }
+    assert block0.old == 0x5000u64
+    let .Some(lmeta) = Blend.local_block_meta(v0, 0x5000u64, 0x6000u64) else { assert false; return }
+    assert lmeta.old == 0x6000u64 && lmeta.len == 8u64
+    let .Some(lp0) = Blend.local_payload(v0, 0x5000u64, 0x6000u64) else { assert false; return }
+    assert lp0.len() == 8u64 && lp0[0] == 0x66u8
+
+    let .Ok(owned1) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let cd = Vec.with_capacity<(u64, u64, Vec<u8>)>(1u64)
+    cd.push((0x5000u64, 0x6000u64, Vec.filled<u8>(8u64, 0x77u8)))
+    let d1 = BlockDelta {
+        added: []
+        deleted_ids: []
+        deleted_data: []
+        changed_ids: []
+        changed_data: cd
+    }
+    let .Ok(_) = BlendOwned.apply_delta(mut owned1, move d1) else { assert false; return }
+    let v1 = BlendOwned.as_view(owned1)
+    assert Blend.has_overlay(v1)
+    assert !Blend.is_structural(v1)
+    let .Some(lp1) = Blend.local_payload(v1, 0x5000u64, 0x6000u64) else { assert false; return }
+    assert lp1.len() == 8u64 && lp1[0] == 0x77u8
+
+    let .Ok(owned2) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let added = Vec.with_capacity<AddedBlockSpec>(1u64)
+    added.push(AddedBlockSpec {
+        owner: .Some(0x5000u64)
+        code: [68u8, 65u8, 84u8, 65u8]
+        old: 0x6001u64
+        sdna: 0u64
+        count: 1u64
+        payload: Vec.filled<u8>(8u64, 0x88u8)
+    })
+    let dd = Vec.with_capacity<(u64, u64)>(1u64)
+    dd.push((0x5000u64, 0x6000u64))
+    let d2 = BlockDelta {
+        added: added
+        deleted_ids: []
+        deleted_data: dd
+        changed_ids: []
+        changed_data: []
+    }
+    let .Ok(_) = BlendOwned.apply_delta(mut owned2, move d2) else { assert false; return }
+    let v2 = BlendOwned.as_view(owned2)
+    assert Blend.is_structural(v2)
+    assert Blend.local_payload(v2, 0x5000u64, 0x6000u64) is .None
+    let .Some(lp2) = Blend.local_payload(v2, 0x5000u64, 0x6001u64) else { assert false; return }
+    assert lp2.len() == 8u64 && lp2[0] == 0x88u8
+    let olds2 = Blend.owned_data_olds(v2, 0x5000u64)
+    assert olds2.len() == 1u64 && olds2[0] == 0x6001u64
+
+    let .Ok(owned3) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let vals: [f32; 2] = [1.5f32, -2.25f32]
+    let .Ok(_) = BlendOwned.patch_f32(mut owned3, 0x6000u64, 0u64, vals) else { assert false; return }
+    let v3 = BlendOwned.as_view(owned3)
+    assert Blend.has_overlay(v3)
+    let .Some(lp3) = Blend.local_payload(v3, 0x5000u64, 0x6000u64) else { assert false; return }
+    assert bl_load_f32_le(lp3, 0u64) == 1.5f32
+    assert bl_load_f32_le(lp3, 4u64) == -2.25f32
+    let patch_bytes: [u8; 2] = [0x99u8, 0x99u8]
+    assert BlendOwned.patch_bytes_in(mut owned3, 0x5000u64, 0x6000u64, 7u64, patch_bytes) is .Err(_)
+    assert BlendOwned.patch_bytes_in(mut owned3, 0x9999u64, 0x6000u64, 0u64, patch_bytes) is .Err(_)
+    let .Ok(_) = BlendOwned.patch_bytes_in(mut owned3, 0x5000u64, 0x6000u64, 0u64, patch_bytes) else { assert false; return }
+    let v3b = BlendOwned.as_view(owned3)
+    let .Some(lp3b) = Blend.local_payload(v3b, 0x5000u64, 0x6000u64) else { assert false; return }
+    assert lp3b[0] == 0x99u8 && lp3b[1] == 0x99u8
+}
+
+test "blend indexes unique name lookups and notes" {
+    let .Ok(raw) = tbc_typed_ids_raw() else { assert false; return }
+    let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let olds = Blend.id_olds(view, "OB")
+    assert olds.len() == 2u64
+    let ids = Blend.ids(view, "OB")
+    assert ids.len() == 2u64
+    assert Value.id_name(ids[0]) == "Thing"
+    assert Value.id_name(ids[1]) == "Thing.001"
+
+    let idx = BlendIndexes.new()
+    assert BlendIndexes.has_id_name(mut idx, view, "OB", "Thing")
+    assert BlendIndexes.has_id_name(mut idx, view, "OB", "Thing.001")
+    assert !BlendIndexes.has_id_name(mut idx, view, "OB", "Other")
+    assert !BlendIndexes.has_id_name(mut idx, view, "XX", "Thing")
+    let .Some(n1) = BlendIndexes.unique_name(mut idx, view, "OB", "Thing", 66u64) else { assert false; return }
+    assert n1 == "Thing.002"
+    let .Some(n2) = BlendIndexes.unique_name(mut idx, view, "OB", "Fresh", 66u64) else { assert false; return }
+    assert n2 == "Fresh"
+    let .Some(n3) = BlendIndexes.unique_name(mut idx, view, "OB", "Thing", 5u64) else { assert false; return }
+    assert n3.len() <= 5u64
+    assert BlendIndexes.unique_name(mut idx, view, "O", "Thing", 66u64) is .None
+
+    let code: [u8; 4] = [79u8, 66u8, 0u8, 0u8]
+    BlendIndexes.note_id_renamed(mut idx, code, "Thing", "Renamed")
+    assert BlendIndexes.has_id_name(mut idx, view, "OB", "Renamed")
+    assert !BlendIndexes.has_id_name(mut idx, view, "OB", "Thing")
+    BlendIndexes.note_id_added(mut idx, code, 0x3000u64, "Added")
+    assert BlendIndexes.has_id_name(mut idx, view, "OB", "Added")
+    BlendIndexes.note_id_removed(mut idx, code, 0x2000u64, "Thing.001")
+    assert !BlendIndexes.has_id_name(mut idx, view, "OB", "Thing.001")
+    let .Some(n4) = BlendIndexes.unique_name(mut idx, view, "OB", "Thing.001", 66u64) else { assert false; return }
+    assert n4 == "Thing.001"
+    assert BlendIndexes.has_id_name(mut idx, view, "OB", "Added")
+
+    let idx2 = BlendIndexes.empty()
+    assert BlendIndexes.has_id_name(mut idx2, view, "OB", "Renamed") == false
+    assert blend_has_id_name(view, mut idx2, "OB", "Thing")
+    let .Some(n5) = blend_unique_name(view, mut idx2, "OB", "Thing", 66u64) else { assert false; return }
+    assert n5 == "Thing.002"
+    BlendIndexes.reset(mut idx2)
+    assert BlendIndexes.has_id_name(mut idx2, view, "OB", "Thing")
+}
+
+// ---------------------------------------------------------------------------
+// noise.blood
+// ---------------------------------------------------------------------------
+
+test "noise tables determinism and bounds" {
+    let t = noise_tables()
+    let t2 = noise_tables()
+    assert t.hash.len() == 512u64
+    assert t.gradients.len() == 256u64
+    assert t.points.len() == 256u64
+    assert std.bytes.eq(t.hash.view_of(), t2.hash.view_of())
+    for i in 0u64..256u64 {
+        assert t.gradients[i][0] == t2.gradients[i][0] && t.gradients[i][1] == t2.gradients[i][1] && t.gradients[i][2] == t2.gradients[i][2]
+        assert t.points[i][0] == t2.points[i][0] && t.points[i][1] == t2.points[i][1] && t.points[i][2] == t2.points[i][2]
+        let gx = t.gradients[i][0]
+        let gy = t.gradients[i][1]
+        let gz = t.gradients[i][2]
+        assert std.f32.is_finite(gx) && std.f32.is_finite(gy) && std.f32.is_finite(gz)
+        let len2 = gx * gx + gy * gy + gz * gz
+        assert len2 > 0.999f32 && len2 < 1.001f32
+        let px = t.points[i][0]
+        let py = t.points[i][1]
+        let pz = t.points[i][2]
+        assert px >= 0.0f32 && px < 1.0f32
+        assert py >= 0.0f32 && py < 1.0f32
+        assert pz >= 0.0f32 && pz < 1.0f32
+    }
+    let counts = Vec.filled<u64>(256u64, 0u64)
+    for i in 0u64..512u64 {
+        let h = t.hash[i].to_u64()
+        counts[h] = counts[h] + 1u64
+    }
+    for i in 0u64..256u64 {
+        assert counts[i] == 2u64
+    }
+    assert noise_hash(t, 0u64) == t.hash[0]
+    assert noise_hash(t, 255u64) == t.hash[255]
+    assert noise_hash(t, 256u64) == t.hash[0]
+    assert noise_hash(t, 1000u64) == t.hash[1000u64 % 512u64]
+
+    let pts: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [-17.3f32, 4.7f32, -0.12f32],
+        [12.9f32, -31.2f32, 7.7f32],
+        [0.5f32, 0.5f32, 0.5f32],
+        [-128.25f32, 63.75f32, -1.0f32],
+    ]
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        tbc_noise_check(t, p, NoiseBasis.Bold)
+        tbc_noise_check(t, p, NoiseBasis.Classic)
+        tbc_noise_check(t, p, NoiseBasis.Improved)
+        tbc_noise_check(t, p, NoiseBasis.Cell)
+        let q1 = noise_nearest_point(t, p)
+        let q2 = noise_nearest_point(t, p)
+        assert q1[0] == q2[0] && q1[1] == q2[1] && q1[2] == q2[2]
+        for k in 0u64..3u64 {
+            let cell = std.f32.floor(p[k])
+            assert std.f32.is_finite(q1[k])
+            assert q1[k] >= cell - 1.001f32 && q1[k] <= cell + 2.001f32
+            assert p[k] != std.f32.NAN
+        }
+    }
+    let bt0 = noise_bli_turbulence(0.0f32, 1.25f32, -2.5f32, 0.75f32, 3i32)
+    let bt1 = noise_bli_turbulence(1.0f32, 1.25f32, -2.5f32, 0.75f32, 3i32)
+    assert bt0 == bt1
+    assert bt0 >= 0.0f32 && bt0 <= 1.0f32
+    let bt2 = noise_bli_turbulence(2.0f32, 1.25f32, -2.5f32, 0.75f32, 0i32)
+    assert bt2 >= 0.0f32 && bt2 <= 1.0f32
+    let bt3 = noise_bli_turbulence(2.0f32, 1.25f32, -2.5f32, 0.75f32, 0i32)
+    assert bt2 == bt3
+}
+
+// ---------------------------------------------------------------------------
+// triangulate.blood polygon parity
+// ---------------------------------------------------------------------------
+
+test "tri_triangles randomized polygon parity" {
+    let rng = tbc_Rng { state: 42u32 }
+    let ns: [u64; 5] = [3u64, 4u64, 5u64, 6u64 + (tbc_rng_next(mut rng) % 59u32).to_u64(), 64u64]
+    let identity: [[f64; 3]; 3] = [
+        [1.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 1.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 1.0f64],
+    ]
+    for ni in 0u64..5u64 {
+        let n = ns[ni]
+        let phase = tbc_rng_unit(mut rng) * std.f64.TAU
+        let aspect = 0.6f64 + 0.8f64 * tbc_rng_unit(mut rng)
+        let inner = 0.3f64 + 0.25f64 * tbc_rng_unit(mut rng)
+        let convex = tbc_convex_points(n, phase, aspect)
+        let star = tbc_star_points(n, inner, phase)
+        let concave = tbc_concave_points(n, mut rng, phase)
+        let rotations: [[[f64; 3]; 3]; 3] = [identity, tbc_rotation(mut rng), tbc_rotation(mut rng)]
+        for r in 0u64..3u64 {
+            let rot = rotations[r]
+            let shift: [f64; 3] = if r == 0u64 {
+                [0.25f64, -0.35f64, 0.15f64]
+            } else {
+                [
+                    (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * 3.0f64,
+                    (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * 3.0f64,
+                    (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * 3.0f64,
+                ]
+            }
+            let c_f = tbc_transform(convex.view_of(), rot, shift, false)
+            tbc_validate_polygon(c_f.view_of(), true)
+            let c_r = tbc_transform(convex.view_of(), rot, shift, true)
+            tbc_validate_polygon(c_r.view_of(), true)
+            let s_f = tbc_transform(star.view_of(), rot, shift, false)
+            tbc_validate_polygon(s_f.view_of(), true)
+            let s_r = tbc_transform(star.view_of(), rot, shift, true)
+            tbc_validate_polygon(s_r.view_of(), true)
+            let k_f = tbc_transform(concave.view_of(), rot, shift, false)
+            tbc_validate_polygon(k_f.view_of(), true)
+            let k_r = tbc_transform(concave.view_of(), rot, shift, true)
+            tbc_validate_polygon(k_r.view_of(), true)
+        }
+        if n >= 4u64 {
+            let collinear = tbc_rectangle_with_collinear(n)
+            let duplicates = tbc_duplicate_points(n, phase)
+            let random_rot = tbc_rotation(mut rng)
+            let shift: [f64; 3] = [
+                (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * 2.0f64,
+                (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * 2.0f64,
+                (tbc_rng_unit(mut rng) * 2.0f64 - 1.0f64) * 2.0f64,
+            ]
+            let zero3: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+            for rev_i in 0u64..2u64 {
+                let rev = rev_i == 1u64
+                let cl1 = tbc_transform(collinear.view_of(), identity, zero3, rev)
+                tbc_validate_polygon(cl1.view_of(), false)
+                let cl2 = tbc_transform(collinear.view_of(), random_rot, shift, rev)
+                tbc_validate_polygon(cl2.view_of(), false)
+                let du1 = tbc_transform(duplicates.view_of(), identity, zero3, rev)
+                tbc_validate_polygon(du1.view_of(), false)
+                let du2 = tbc_transform(duplicates.view_of(), random_rot, shift, rev)
+                tbc_validate_polygon(du2.view_of(), false)
+            }
+        }
+        let collapsed = tbc_collapsed_points(n, 0.8f64 + 0.2f64 * std.f64.abs(std.f64.sin(phase)))
+        let line_dir = tbc_rotation(mut rng)
+        let zero3b: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+        let line_shift: [f64; 3] = [0.5f64, -0.25f64, 1.0f64]
+        for rev_i in 0u64..2u64 {
+            let rev = rev_i == 1u64
+            let co1 = tbc_transform(collapsed.view_of(), identity, zero3b, rev)
+            tbc_validate_polygon(co1.view_of(), false)
+            let co2 = tbc_transform(collapsed.view_of(), line_dir, line_shift, rev)
+            tbc_validate_polygon(co2.view_of(), false)
+        }
+    }
+    let limited = Vec.with_capacity<[u64; 3]>(1u64)
+    let bad_counts: [u64; 3] = [0u64, 1u64, 2u64]
+    for i in 0u64..3u64 {
+        limited.clear()
+        limited.push([std.u64.MAX, std.u64.MAX, std.u64.MAX])
+        let res = tri_triangles(bad_counts[i], { _ => [0.0f32, 0.0f32, 0.0f32] }, mut limited)
+        assert res is .Err(_)
+    }
+    let ears3 = tri_convex_ears(3u64)
+    assert ears3.len() == 1u64 && ears3[0][0] == 0u64 && ears3[0][1] == 1u64 && ears3[0][2] == 2u64
+    let ears0 = tri_convex_ears(2u64)
+    assert ears0.is_empty()
+    let ear_count = 0u64
+    tri_convex_ears_each(7u64, { _tri => ear_count += 1u64 })
+    assert ear_count == 5u64
+}
+
+// ---------------------------------------------------------------------------
+// buffers.blood fixtures
+// ---------------------------------------------------------------------------
+
+test "real blender 5.3 fixtures parse and expose mesh buffers" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = ["cloth", "geometry", "instances", "surfaces"]
+        let total_meshes = 0u64
+        for ni in 0u64..names.len() {
+            let path = "blood/ba-blend/testdata/${names[ni]}.blend"
+            let raw = std.sys.Fs.read(path)?
+            assert raw.len() > 17u64
+            let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+            let view = BlendOwned.as_view(owned)
+            assert view.header.version == 503u16
+            assert view.header.large
+            assert view.header.endian == Endian.Little
+            assert view.header.pointer_size == 8u64
+            let .Ok(decoded) = comp_decode_owned(raw.view_of(), std.u64.MAX) else { assert false; return }
+            assert decoded.len() >= 17u64
+            assert Blend.serialized_len(view) == decoded.len()
+            assert Blend.bytes_eq(view, decoded.view_of())
+            assert !Blend.has_overlay(view)
+            let blocks = Blend.blocks_vec(view)
+            assert blocks.len() > 2u64
+            let meshes = Blend.mesh_buffers(view)
+            assert meshes.len() > 0u64
+            let ok_count = 0u64
+            for mi in 0u64..meshes.len() {
+                match meshes[mi] {
+                    .Ok(buf) => {
+                        ok_count += 1u64
+                        assert buf.endian == Endian.Little
+                        assert buf.positions.width == 12u64
+                        assert buf.edges.width == 8u64
+                        assert buf.corner_verts.width == 4u64
+                        assert buf.corner_edges.width == 4u64
+                        assert buf.face_offsets.width == 4u64
+                        assert !buf.name.is_empty()
+                        assert buf.positions.get(buf.positions.len) is .None
+                        if buf.positions.len > 0u64 {
+                            let .Some(item) = buf.positions.get(0u64) else { assert false; return }
+                            assert item.len() == 12u64
+                            let .Some(last_item) = buf.positions.get(buf.positions.len - 1u64) else { assert false; return }
+                            assert last_item.len() == 12u64
+                        }
+                        if buf.face_offsets.len > 0u64 {
+                            let .Some(off_item) = buf.face_offsets.get(0u64) else { assert false; return }
+                            assert off_item.len() == 4u64
+                        }
+                        if buf.uvs is .Some(uv_buf) {
+                            assert uv_buf.width == 8u64
+                            if uv_buf.len > 0u64 {
+                                let .Some(uv_item) = uv_buf.get(0u64) else { assert false; return }
+                                assert uv_item.len() == 8u64
+                            }
+                        }
+                    }
+                    .Err(_) => { assert false; return }
+                }
+            }
+            assert ok_count == meshes.len()
+            total_meshes += ok_count
+        }
+        assert total_meshes > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// deterministic corrupt-input fuzzing
+// ---------------------------------------------------------------------------
+
+test "deterministic corrupt input fuzzing" {
+    let .Ok(raw) = tbc_base_blend_raw() else { assert false; return }
+    let rng = tbc_Rng { state: 0x1234_5678u32 }
+    let parse_rejected = 0u64
+    let parse_accepted = 0u64
+    for iter in 0u64..48u64 {
+        let bad = Vec.with_capacity<u8>(raw.len() + 16u64)
+        bad.push_bytes(raw.view_of())
+        let op = tbc_rng_next(mut rng) % 4u32
+        let at = tbc_rng_next(mut rng).to_u64() % (bad.len() + 1u64)
+        if op == 0u32 && bad.len() > 0u64 {
+            let pos = at % bad.len()
+            bad[pos] = bad[pos] ^ 0x5au8
+        } else if op == 1u32 {
+            bad.truncate(at)
+        } else if op == 2u32 && bad.len() > 0u64 {
+            let pos = at % bad.len()
+            bad[pos] = (tbc_rng_next(mut rng) & 0xffu32).to_u8()
+        } else {
+            bad.push_byte(0xffu8)
+            bad.push_byte(0x00u8)
+            bad.push_byte(0x80u8)
+            bad.push_byte(0x7fu8)
+        }
+        match BlendOwned.parse(bad.view_of()) {
+            .Ok(_) => parse_accepted += 1u64
+            .Err(_) => parse_rejected += 1u64
+        }
+    }
+    assert parse_accepted + parse_rejected == 48u64
+    assert parse_rejected > 0u64
+    let hdr_rejected = 0u64
+    let blk_rejected = 0u64
+    let dna_rejected = 0u64
+    let dna_cases = 0u64
+    for iter in 0u64..64u64 {
+        let len = (tbc_rng_next(mut rng) % 48u32).to_u64()
+        let buf = Vec.with_capacity<u8>(len)
+        for i in 0u64..len {
+            buf.push_byte((tbc_rng_next(mut rng) & 0xffu32).to_u8())
+        }
+        if Header.parse(buf.view_of()) is .Err(_) {
+            hdr_rejected += 1u64
+        }
+        if Block.parse(buf.view_of(), 0u64, tbc_header_503()) is .Err(_) {
+            blk_rejected += 1u64
+        }
+        if len >= 17u64 {
+            dna_cases += 1u64
+            if Dna.parse(buf.view_of(), tbc_header_503()) is .Err(_) {
+                dna_rejected += 1u64
+            }
+        }
+    }
+    assert hdr_rejected > 0u64
+    assert blk_rejected == 64u64
+    assert dna_cases > 0u64
+    assert dna_rejected == dna_cases
+    let .Ok(zstd) = comp_encode(raw.view_of(), Compression.Zstd) else { assert false; return }
+    let z_rejected = 0u64
+    for iter in 0u64..16u64 {
+        let zbad = Vec.with_capacity<u8>(zstd.len())
+        zbad.push_bytes(zstd.view_of())
+        if zbad.len() > 0u64 {
+            let pos = tbc_rng_next(mut rng).to_u64() % zbad.len()
+            zbad[pos] = zbad[pos] ^ 1u8
+        }
+        if comp_decode_owned(zbad.view_of(), raw.len()) is .Err(_) {
+            z_rejected += 1u64
+        }
+    }
+    assert z_rejected == 16u64
+}
+
+test "compressed blend exceeds 64 MiB default with no artificial cap" {
+    let payload_len = 72u64 * 1024u64 * 1024u64
+    let .Ok(big) = tbc_big_blend_raw(payload_len) else { assert false; return }
+    let gz = std.compress.gzip.compress_level(big.view_of(), 1u8)
+    assert gz.len() < big.len()
+    assert BlendOwned.parse_with_limit(gz.view_of(), 4096u64) is .Err(_)
+    let .Ok(owned_gz) = BlendOwned.parse(gz.view_of()) else { assert false; return }
+    let vgz = BlendOwned.as_view(owned_gz)
+    assert Blend.serialized_len(vgz) == big.len()
+    assert Blend.blocks_vec(vgz)[0].len == payload_len
+    let zs = std.compress.zstd.compress(big.view_of())
+    assert zs.len() < big.len()
+    let .Ok(owned_zs) = BlendOwned.parse(zs.view_of()) else { assert false; return }
+    let vzs = BlendOwned.as_view(owned_zs)
+    assert Blend.serialized_len(vzs) == big.len()
+    assert Blend.blocks_vec(vzs)[0].len == payload_len
+}

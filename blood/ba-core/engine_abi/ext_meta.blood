@@ -1,0 +1,931 @@
+/// Generic farm extension metadata, capability advertisement, .blend provenance (BAEXTM01),
+/// and TOML-backed extension source configuration.
+namespace ba_core.engine_abi
+
+/// Magic prefix for packed .blend Scene IDProperty extension provenance.
+pub const PROVENANCE_MAGIC: [u8; 8] = b"BAEXTM01"
+priv const EAM_PROVENANCE_VERSION: u32 = 1u32
+/// Wire version for packed ExtCaps.
+priv const EAM_EXT_CAPS_VERSION: u8 = 1u8
+/// Environment variable overriding the path to farm-extensions.toml.
+pub const ENV_FARM_EXT_CONFIG: str = "BAKU_FARM_EXT_CONFIG"
+
+/// Canonical short target triple for this host (e.g. linux-x86_64).
+pub fn host_target_triple() -> str {
+    let os_name: str = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    let arch: str = match std.os.host_cpu() {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+    }
+    "${os_name}-${arch}"
+}
+
+/// Whether a blood compiler binary is available on this host.
+pub fn is_blood_available() -> bool needs { ba_core.CoreOs, std.sys.Env } {
+    match find_blood_binary() {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Locate the blood compiler executable via $BLOOD or $PATH.
+pub fn find_blood_binary() -> Option<str> needs { ba_core.CoreOs, std.sys.Env } {
+    let explicit = std.sys.Env.var("BLOOD")
+    if explicit is .Some(raw) {
+        if raw.len() > 0u64 {
+            let p = raw.clone()
+            if eam_is_executable(p) {
+                return .Some(p)
+            }
+            return .None
+        }
+    }
+    let name: str = if std.os.windows() { "blood.exe" } else { "blood" }
+    let path_var = std.sys.Env.var("PATH")
+    if path_var is .Some(pv) {
+        let dirs = ba_core.path_split_paths(pv)
+        for dir in move dirs {
+            if dir.len() == 0u64 {
+                continue
+            }
+            let cand = ba_core.path_join(dir, name)
+            if eam_is_executable(cand) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+priv fn eam_is_executable(path: str) -> bool needs { ba_core.CoreOs } {
+    ba_core.os_is_executable(path)
+}
+
+/// One native v2 extension installed on a worker host.
+@derive(Eq, Show)
+pub struct InstalledExt {
+    pub id: str
+    pub version: str
+    pub blake3: [u8; 32]
+}
+
+/// Extension & platform capabilities advertised by a farm worker.
+@derive(Eq, Show)
+pub struct ExtCaps {
+    pub target: str = ""
+    pub has_blood: bool = false
+    pub installed: Vec<InstalledExt> = []
+}
+
+pub fn ExtCaps.default() -> ExtCaps {
+    ExtCaps { target: "", has_blood: false, installed: [] }
+}
+
+/// Encode as packed little-endian binary (zero JSON).
+pub fn ExtCaps.encode_le(caps: ExtCaps) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(EAM_EXT_CAPS_VERSION)
+    out.push(if caps.has_blood { 1u8 } else { 0u8 })
+    eam_put_str(mut out, caps.target)
+    out.push_u32_le(caps.installed.len().to_u32())
+    for ext in caps.installed {
+        eam_put_str(mut out, ext.id)
+        eam_put_str(mut out, ext.version)
+        out.push_bytes(ext.blake3)
+    }
+    out
+}
+
+/// Decode from packed little-endian binary produced by encode_le.
+pub fn ExtCaps.decode_le(bytes: [u8]) -> Result<ExtCaps, ba_core.Error> {
+    let r = eam_reader_new(bytes)
+    let version = eam_u8(mut r)?
+    if version != EAM_EXT_CAPS_VERSION {
+        return .Err(ba_core.err("unsupported ExtCaps version ${version}"))
+    }
+    let hb = eam_u8(mut r)?
+    let has_blood: bool = if hb == 0u8 {
+        false
+    } else if hb == 1u8 {
+        true
+    } else {
+        return .Err(ba_core.err("invalid ExtCaps has_blood flag ${hb}"))
+    }
+    let target = eam_str(mut r)?
+    let count = eam_u32(mut r)?.to_u64()
+    if count > eam_remaining(r) / 40u64 {
+        return .Err(ba_core.err("truncated ExtCaps installed list"))
+    }
+    let installed = Vec.with_capacity<InstalledExt>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let id = eam_str(mut r)?
+        let ext_version = eam_str(mut r)?
+        let hash = eam_copy32(eam_take(mut r, 32u64)?)
+        installed.push(InstalledExt { id: move id, version: move ext_version, blake3: hash })
+        i = i + 1u64
+    }
+    if eam_remaining(r) != 0u64 {
+        return .Err(ba_core.err("trailing bytes in ExtCaps"))
+    }
+    .Ok(ExtCaps { target: move target, has_blood: has_blood, installed: move installed })
+}
+
+/// Whether id is already installed on this worker (regardless of content digest).
+pub fn ExtCaps.has_extension(caps: ExtCaps, id: str) -> bool {
+    for ext in caps.installed {
+        if ext.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether id is already installed on this worker with the exact BLAKE3 digest.
+pub fn ExtCaps.has_extension_digest(caps: ExtCaps, id: str, blake3: [u8; 32]) -> bool {
+    for ext in caps.installed {
+        if ext.id == id && ext.blake3 == blake3 {
+            return true
+        }
+    }
+    false
+}
+
+/// JSON encoding of InstalledExt matching serde.
+pub fn InstalledExt.to_json(ext: InstalledExt) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("id", ba_core.j_str(ext.id)))
+    pairs.push(("version", ba_core.j_str(ext.version)))
+    pairs.push(("blake3", eam_blake3_to_json(ext.blake3)))
+    ba_core.j_obj(move pairs)
+}
+
+pub fn InstalledExt.from_json(v: std.json.Value) -> Result<InstalledExt, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("invalid InstalledExt: expected JSON object"))
+    }
+    let id = eam_req_str(v, "id")?
+    let version = eam_req_str(v, "version")?
+    let raw_hash = match ba_core.j_get(v, "blake3") {
+        .Some(x) => x,
+        .None => return .Err(ba_core.err("missing field `blake3` in InstalledExt")),
+    }
+    let hash = match eam_json_blake3(raw_hash) {
+        .Some(h) => h,
+        .None => return .Err(ba_core.err("invalid field `blake3` in InstalledExt")),
+    }
+    .Ok(InstalledExt { id: move id, version: move version, blake3: hash })
+}
+
+/// JSON encoding of ExtCaps matching serde.
+pub fn ExtCaps.to_json(caps: ExtCaps) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("target", ba_core.j_str(caps.target)))
+    pairs.push(("has_blood", ba_core.j_bool(caps.has_blood)))
+    let items = Vec.with_capacity<std.json.Value>(caps.installed.len())
+    let i: u64 = 0u64
+    while i < caps.installed.len() {
+        items.push(caps.installed[i].to_json())
+        i = i + 1u64
+    }
+    pairs.push(("installed", ba_core.j_arr(move items)))
+    ba_core.j_obj(move pairs)
+}
+
+pub fn ExtCaps.from_json(v: std.json.Value) -> Result<ExtCaps, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("invalid ExtCaps: expected JSON object"))
+    }
+    let target = eam_req_str(v, "target")?
+    let has_blood = match ba_core.j_get_bool(v, "has_blood") {
+        .Some(b) => b,
+        .None => return .Err(ba_core.err("missing or invalid field `has_blood` in ExtCaps")),
+    }
+    let installed = Vec.new<InstalledExt>()
+    match ba_core.j_get(v, "installed") {
+        .None => return .Err(ba_core.err("missing field `installed` in ExtCaps")),
+        .Some(raw) => {
+            if !raw.is_array() {
+                return .Err(ba_core.err("invalid field `installed` in ExtCaps"))
+            }
+            let items = ba_core.j_as_vec(raw)
+            for item in move items {
+                installed.push(InstalledExt.from_json(item)?)
+            }
+        },
+    }
+    .Ok(ExtCaps { target: move target, has_blood: has_blood, installed: move installed })
+}
+
+/// Self-describing provenance of one native v2 extension referenced by a .blend.
+@derive(Eq)
+pub struct ExtProvenance {
+    pub id: str = ""
+    pub version: str = ""
+    pub eval_ids: Vec<str> = []
+    pub source: str = ""
+    pub repository: str = ""
+    pub commit: str = ""
+    pub blake3: Option<[u8; 32]> = .None
+    pub releases: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+}
+
+impl Show for ExtProvenance {
+    fn show(e: ExtProvenance, mut s: str) {
+        s.push("ExtProvenance { id: ")
+        s.push(e.id)
+        s.push(", version: ")
+        s.push(e.version)
+        s.push(", eval_ids: [")
+        let ei: u64 = 0u64
+        while ei < e.eval_ids.len() {
+            if ei > 0u64 {
+                s.push(", ")
+            }
+            s.push(e.eval_ids[ei])
+            ei = ei + 1u64
+        }
+        s.push("], source: ")
+        s.push(e.source)
+        s.push(", repository: ")
+        s.push(e.repository)
+        s.push(", commit: ")
+        s.push(e.commit)
+        s.push(", blake3: ")
+        match e.blake3 {
+            .Some(h) => {
+                s.push("Some([")
+                let hi: u64 = 0u64
+                while hi < 32u64 {
+                    if hi > 0u64 {
+                        s.push(", ")
+                    }
+                    s.push(std.text.show(h[hi]))
+                    hi = hi + 1u64
+                }
+                s.push("])")
+            },
+            .None => s.push("None"),
+        }
+        s.push(", releases: {")
+        let rel_entries = e.releases.entries_cloned()
+        let ri: u64 = 0u64
+        while ri < rel_entries.len() {
+            if ri > 0u64 {
+                s.push(", ")
+            }
+            s.push(rel_entries[ri].0)
+            s.push(": ")
+            s.push(rel_entries[ri].1)
+            ri = ri + 1u64
+        }
+        s.push("} }")
+    }
+}
+
+pub fn ExtProvenance.default() -> ExtProvenance {
+    ExtProvenance {
+        id: "",
+        version: "",
+        eval_ids: [],
+        source: "",
+        repository: "",
+        commit: "",
+        blake3: .None,
+        releases: std.BTreeMap.new<str, str>(),
+    }
+}
+
+/// JSON encoding of ExtProvenance matching serde.
+pub fn ExtProvenance.to_json(e: ExtProvenance) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("id", ba_core.j_str(e.id)))
+    pairs.push(("version", ba_core.j_str(e.version)))
+    let eval_items = Vec.with_capacity<std.json.Value>(e.eval_ids.len())
+    let ei: u64 = 0u64
+    while ei < e.eval_ids.len() {
+        eval_items.push(ba_core.j_str(e.eval_ids[ei]))
+        ei = ei + 1u64
+    }
+    pairs.push(("eval_ids", ba_core.j_arr(move eval_items)))
+    pairs.push(("source", ba_core.j_str(e.source)))
+    pairs.push(("repository", ba_core.j_str(e.repository)))
+    pairs.push(("commit", ba_core.j_str(e.commit)))
+    pairs.push(("blake3", eam_opt_blake3_to_json(e.blake3)))
+    let rel_entries = e.releases.entries_cloned()
+    let rel_pairs = Vec.with_capacity<(str, std.json.Value)>(rel_entries.len())
+    for entry in move rel_entries {
+        let k: str = entry.0
+        let url: str = entry.1
+        rel_pairs.push((move k, ba_core.j_str(url)))
+    }
+    pairs.push(("releases", ba_core.j_obj(move rel_pairs)))
+    ba_core.j_obj(move pairs)
+}
+
+pub fn ExtProvenance.from_json(v: std.json.Value) -> Result<ExtProvenance, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("invalid ExtProvenance: expected JSON object"))
+    }
+    let id = eam_req_str(v, "id")?
+    let version: str = match eam_opt_str(v, "version")? {
+        .Some(s) => s,
+        .None => "",
+    }
+    let eval_ids: Vec<str> = if ba_core.j_has(v, "eval_ids") {
+        let raw = match ba_core.j_get(v, "eval_ids") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `eval_ids` in ExtProvenance")),
+        }
+        eam_parse_str_array("eval_ids", raw)?
+    } else {
+        Vec.new<str>()
+    }
+    let source: str = match eam_opt_str(v, "source")? {
+        .Some(s) => s,
+        .None => "",
+    }
+    let repository: str = match eam_opt_str(v, "repository")? {
+        .Some(s) => s,
+        .None => "",
+    }
+    let commit: str = match eam_opt_str(v, "commit")? {
+        .Some(s) => s,
+        .None => "",
+    }
+    let blake3: Option<[u8; 32]> = if ba_core.j_has(v, "blake3") {
+        let raw = match ba_core.j_get(v, "blake3") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `blake3` in ExtProvenance")),
+        }
+        if raw.is_null() {
+            .None
+        } else {
+            match eam_json_blake3(raw) {
+                .Some(h) => .Some(h),
+                .None => return .Err(ba_core.err("invalid field `blake3` in ExtProvenance")),
+            }
+        }
+    } else {
+        .None
+    }
+    let releases = std.BTreeMap.new<str, str>()
+    if ba_core.j_has(v, "releases") {
+        let raw = match ba_core.j_get(v, "releases") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `releases` in ExtProvenance")),
+        }
+        if !raw.is_object() {
+            return .Err(ba_core.err("invalid field `releases` in ExtProvenance"))
+        }
+        let entries = ba_core.j_as_entries(raw)
+        for pair in move entries {
+            let k: str = pair.0
+            let rv: std.json.Value = pair.1
+            match rv.as_str() {
+                .Some(s) => releases.insert(move k, s),
+                .None => return .Err(ba_core.err("invalid field `releases` in ExtProvenance")),
+            }
+        }
+    }
+    .Ok(ExtProvenance {
+        id: move id,
+        version: move version,
+        eval_ids: move eval_ids,
+        source: move source,
+        repository: move repository,
+        commit: move commit,
+        blake3: blake3,
+        releases: move releases,
+    })
+}
+
+/// Encode a list of ExtProvenance records into BAEXTM01 packed LE binary.
+pub fn encode_provenance(entries: [ExtProvenance]) -> Vec<u8> {
+    let sorted = entries.to_vec()
+    sorted.sort_by { a, b => eam_cmp_str(a.id, b.id) }
+    let out = Vec.new<u8>()
+    out.push_bytes(PROVENANCE_MAGIC)
+    out.push_u32_le(EAM_PROVENANCE_VERSION)
+    out.push_u32_le(sorted.len().to_u32())
+    for e in sorted {
+        eam_put_str(mut out, e.id)
+        eam_put_str(mut out, e.version)
+        let evals = e.eval_ids.clone()
+        evals.sort()
+        evals.dedup()
+        out.push_u32_le(evals.len().to_u32())
+        for ev in evals {
+            eam_put_str(mut out, ev)
+        }
+        eam_put_str(mut out, e.source)
+        eam_put_str(mut out, e.repository)
+        eam_put_str(mut out, e.commit)
+        match e.blake3 {
+            .Some(h) => {
+                out.push(1u8)
+                out.push_bytes(h)
+            },
+            .None => out.push(0u8),
+        }
+        out.push_u32_le(e.releases.len().to_u32())
+        let rel_entries = e.releases.entries_cloned()
+        for entry in move rel_entries {
+            let k: str = entry.0
+            let url: str = entry.1
+            eam_put_str(mut out, k)
+            eam_put_str(mut out, url)
+        }
+    }
+    out
+}
+
+/// Decode BAEXTM01 packed LE binary extension provenance.
+pub fn decode_provenance(bytes: [u8]) -> Result<Vec<ExtProvenance>, ba_core.Error> {
+    let r = eam_reader_new(bytes)
+    let magic = eam_take(mut r, 8u64)?
+    if !ba_core.bytes_eq(magic, PROVENANCE_MAGIC) {
+        return .Err(ba_core.err("invalid BAEXTM01 magic"))
+    }
+    let version = eam_u32(mut r)?
+    if version != EAM_PROVENANCE_VERSION {
+        return .Err(ba_core.err("unsupported BAEXTM01 version ${version}"))
+    }
+    let count = eam_u32(mut r)?.to_u64()
+    if count > eam_remaining(r) / 29u64 {
+        return .Err(ba_core.err("truncated BAEXTM01 entry list"))
+    }
+    let out = Vec.with_capacity<ExtProvenance>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let id = eam_str(mut r)?
+        let entry_version = eam_str(mut r)?
+        let eval_count = eam_u32(mut r)?.to_u64()
+        if eval_count > eam_remaining(r) / 4u64 {
+            return .Err(ba_core.err("truncated BAEXTM01 eval_ids"))
+        }
+        let eval_ids = Vec.with_capacity<str>(eval_count)
+        let ei: u64 = 0u64
+        while ei < eval_count {
+            eval_ids.push(eam_str(mut r)?)
+            ei = ei + 1u64
+        }
+        let source = eam_str(mut r)?
+        let repository = eam_str(mut r)?
+        let commit = eam_str(mut r)?
+        let flag = eam_u8(mut r)?
+        let blake3: Option<[u8; 32]> = if flag == 0u8 {
+            .None
+        } else if flag == 1u8 {
+            .Some(eam_copy32(eam_take(mut r, 32u64)?))
+        } else {
+            return .Err(ba_core.err("invalid BAEXTM01 blake3 flag ${flag}"))
+        }
+        let rel_count = eam_u32(mut r)?.to_u64()
+        if rel_count > eam_remaining(r) / 8u64 {
+            return .Err(ba_core.err("truncated BAEXTM01 releases"))
+        }
+        let releases = std.BTreeMap.new<str, str>()
+        let ri: u64 = 0u64
+        while ri < rel_count {
+            let k = eam_str(mut r)?
+            let url = eam_str(mut r)?
+            releases.insert(move k, move url)
+            ri = ri + 1u64
+        }
+        out.push(ExtProvenance {
+            id: move id,
+            version: move entry_version,
+            eval_ids: move eval_ids,
+            source: move source,
+            repository: move repository,
+            commit: move commit,
+            blake3: blake3,
+            releases: move releases,
+        })
+        i = i + 1u64
+    }
+    if eam_remaining(r) != 0u64 {
+        return .Err(ba_core.err("trailing bytes in BAEXTM01"))
+    }
+    .Ok(out)
+}
+
+/// One required native v2 extension for a farm render run.
+@derive(Eq, Show)
+pub struct ExtRequirement {
+    pub id: str
+    pub eval_ids: Vec<str> = []
+    pub provenance: Option<ExtProvenance> = .None
+}
+
+pub fn ExtRequirement.to_json(req: ExtRequirement) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("id", ba_core.j_str(req.id)))
+    let eval_items = Vec.with_capacity<std.json.Value>(req.eval_ids.len())
+    let i: u64 = 0u64
+    while i < req.eval_ids.len() {
+        eval_items.push(ba_core.j_str(req.eval_ids[i]))
+        i = i + 1u64
+    }
+    pairs.push(("eval_ids", ba_core.j_arr(move eval_items)))
+    if req.provenance is .Some(p) {
+        pairs.push(("provenance", p.to_json()))
+    }
+    ba_core.j_obj(move pairs)
+}
+
+pub fn ExtRequirement.from_json(v: std.json.Value) -> Result<ExtRequirement, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("invalid ExtRequirement: expected JSON object"))
+    }
+    let id = eam_req_str(v, "id")?
+    let eval_ids: Vec<str> = if ba_core.j_has(v, "eval_ids") {
+        let raw = match ba_core.j_get(v, "eval_ids") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `eval_ids` in ExtRequirement")),
+        }
+        eam_parse_str_array("eval_ids", raw)?
+    } else {
+        Vec.new<str>()
+    }
+    let provenance: Option<ExtProvenance> = if ba_core.j_has(v, "provenance") {
+        let raw = match ba_core.j_get(v, "provenance") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `provenance` in ExtRequirement")),
+        }
+        if raw.is_null() {
+            .None
+        } else {
+            .Some(ExtProvenance.from_json(raw)?)
+        }
+    } else {
+        .None
+    }
+    .Ok(ExtRequirement { id: move id, eval_ids: move eval_ids, provenance: move provenance })
+}
+
+/// Configured or CLI-supplied extension source.
+@derive(Eq, Show)
+pub struct ExtSource {
+    pub id: str
+    pub source: str
+    pub target: Option<str> = .None
+}
+
+pub fn ExtSource.to_json(src: ExtSource) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("id", ba_core.j_str(src.id)))
+    pairs.push(("source", ba_core.j_str(src.source)))
+    if src.target is .Some(t) {
+        pairs.push(("target", ba_core.j_str(t)))
+    }
+    ba_core.j_obj(move pairs)
+}
+
+pub fn ExtSource.from_json(v: std.json.Value) -> Result<ExtSource, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("invalid ExtSource: expected JSON object"))
+    }
+    let id = eam_req_str(v, "id")?
+    let source = eam_req_str(v, "source")?
+    let target: Option<str> = if ba_core.j_has(v, "target") {
+        let raw = match ba_core.j_get(v, "target") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `target` in ExtSource")),
+        }
+        if raw.is_null() {
+            .None
+        } else {
+            match raw.as_str() {
+                .Some(s) => .Some(s),
+                .None => return .Err(ba_core.err("invalid field `target` in ExtSource")),
+            }
+        }
+    } else {
+        .None
+    }
+    .Ok(ExtSource { id: move id, source: move source, target: move target })
+}
+
+/// Parse an --ext-source CLI value: <ID>=<PATH|URL> (or <ID>@<TARGET>=<PATH|URL>).
+pub fn parse_ext_source_flag(spec: str) -> Result<ExtSource, ba_core.Error> {
+    let parts = match ba_core.str_split_once(spec, "=") {
+        .Some(p) => p,
+        .None => return .Err(ba_core.err("invalid --ext-source '${spec}': expected <ID>=<PATH|URL> (or <ID>@<TARGET>=<PATH|URL>)")),
+    }
+    let lhs = parts.0
+    let rhs = parts.1
+    let source = std.text.trim(rhs)
+    if source.len() == 0u64 {
+        return .Err(ba_core.err("invalid --ext-source '${spec}': source path or URL must not be empty"))
+    }
+    let id: str = ""
+    let target: Option<str> = .None
+    match ba_core.str_split_once(lhs, "@") {
+        .Some(p) => {
+            let target_raw = p.1
+            let t = std.text.trim(target_raw)
+            if t.len() == 0u64 {
+                return .Err(ba_core.err("invalid --ext-source '${spec}': target after '@' must not be empty"))
+            }
+            id = std.text.trim(p.0)
+            target = .Some(move t)
+        },
+        .None => {
+            id = std.text.trim(lhs)
+        },
+    }
+    if id.len() == 0u64 {
+        return .Err(ba_core.err("invalid --ext-source '${spec}': extension ID must not be empty"))
+    }
+    .Ok(ExtSource { id: move id, source: move source, target: move target })
+}
+
+/// Extension parameters carried by RunSpec.
+@derive(Eq, Show)
+pub struct ExtRunSpec {
+    pub required: Vec<ExtRequirement> = []
+    pub sources: Vec<ExtSource> = []
+    pub bake_actors: bool = false
+}
+
+pub fn ExtRunSpec.default() -> ExtRunSpec {
+    ExtRunSpec { required: [], sources: [], bake_actors: false }
+}
+
+pub fn ExtRunSpec.is_empty(spec: ExtRunSpec) -> bool {
+    spec.required.len() == 0u64 && spec.sources.len() == 0u64 && !spec.bake_actors
+}
+
+pub fn ExtRunSpec.to_json(spec: ExtRunSpec) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    if spec.required.len() > 0u64 {
+        let items = Vec.with_capacity<std.json.Value>(spec.required.len())
+        let i: u64 = 0u64
+        while i < spec.required.len() {
+            items.push(spec.required[i].to_json())
+            i = i + 1u64
+        }
+        pairs.push(("required", ba_core.j_arr(move items)))
+    }
+    if spec.sources.len() > 0u64 {
+        let items = Vec.with_capacity<std.json.Value>(spec.sources.len())
+        let i: u64 = 0u64
+        while i < spec.sources.len() {
+            items.push(spec.sources[i].to_json())
+            i = i + 1u64
+        }
+        pairs.push(("sources", ba_core.j_arr(move items)))
+    }
+    if spec.bake_actors {
+        pairs.push(("bake_actors", ba_core.j_bool(true)))
+    }
+    ba_core.j_obj(move pairs)
+}
+
+pub fn ExtRunSpec.from_json(v: std.json.Value) -> Result<ExtRunSpec, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("invalid ExtRunSpec: expected JSON object"))
+    }
+    let required = Vec.new<ExtRequirement>()
+    if ba_core.j_has(v, "required") {
+        let raw = match ba_core.j_get(v, "required") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `required` in ExtRunSpec")),
+        }
+        if !raw.is_array() {
+            return .Err(ba_core.err("invalid field `required` in ExtRunSpec"))
+        }
+        let items = ba_core.j_as_vec(raw)
+        for item in move items {
+            required.push(ExtRequirement.from_json(item)?)
+        }
+    }
+    let sources = Vec.new<ExtSource>()
+    if ba_core.j_has(v, "sources") {
+        let raw = match ba_core.j_get(v, "sources") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `sources` in ExtRunSpec")),
+        }
+        if !raw.is_array() {
+            return .Err(ba_core.err("invalid field `sources` in ExtRunSpec"))
+        }
+        let items = ba_core.j_as_vec(raw)
+        for item in move items {
+            sources.push(ExtSource.from_json(item)?)
+        }
+    }
+    let bake_actors: bool = if ba_core.j_has(v, "bake_actors") {
+        match ba_core.j_get_bool(v, "bake_actors") {
+            .Some(b) => b,
+            .None => return .Err(ba_core.err("invalid field `bake_actors` in ExtRunSpec")),
+        }
+    } else {
+        false
+    }
+    .Ok(ExtRunSpec { required: move required, sources: move sources, bake_actors: bake_actors })
+}
+
+/// One unresolved required extension and the target triples / attempts that failed.
+@derive(Eq, Show)
+pub struct MissingExt {
+    pub id: str
+    pub targets: Vec<str> = []
+    pub tried: Vec<str> = []
+}
+
+/// Format a clear, unredacted fail-fast error naming every missing extension ID.
+pub fn format_missing_error(missing: [MissingExt]) -> str {
+    let lines = Vec.new<str>()
+    lines.push("Farm extension preflight failed: ${missing.len()} required extension(s) could not be resolved:")
+    for m in missing {
+        let targets: str = if m.targets.len() == 0u64 {
+            "unknown"
+        } else {
+            let tb = std.text.Builder.new()
+            let ti: u64 = 0u64
+            while ti < m.targets.len() {
+                if ti > 0u64 {
+                    tb.push_str(", ")
+                }
+                tb.push_str(m.targets[ti])
+                ti = ti + 1u64
+            }
+            tb.finish()
+        }
+        lines.push("  - extension '${m.id}' missing for target(s): ${targets}")
+        for attempt in m.tried {
+            lines.push("      tried: ${attempt}")
+        }
+        let first_target: str = if m.targets.len() == 0u64 {
+            "linux-x86_64"
+        } else {
+            m.targets[0].clone()
+        }
+        lines.push("      fix: ba farm ext add ${m.id} --source <path|url> --target ${first_target}   (or --target source for Blood source, or pass --ext-source ${m.id}=<path|url>)")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Short remediation hint for the first missing extension.
+pub fn format_missing_hint(missing: [MissingExt]) -> str {
+    if missing.len() == 0u64 {
+        return "Register an extension source with `ba farm ext add <id> --source <path|url>` or `--ext-source <id>=<path|url>`."
+    }
+    let m = missing[0]
+    let target: str = if m.targets.len() == 0u64 {
+        "linux-x86_64"
+    } else {
+        m.targets[0].clone()
+    }
+    "Register a source with `ba farm ext add ${m.id} --source <path|url> --target ${target}` (or `--target source`), pass `--ext-source ${m.id}=<path|url>`, or explicitly opt into baked vertex positions with `--bake-actors`."
+}
+
+priv struct EamReader {
+    data: [u8]
+    pos: u64
+}
+
+priv fn eam_reader_new(data: [u8]) -> EamReader from { data } {
+    EamReader { data: data, pos: 0u64 }
+}
+
+priv fn eam_remaining(r: EamReader) -> u64 {
+    if r.pos >= r.data.len() {
+        0u64
+    } else {
+        r.data.len() - r.pos
+    }
+}
+
+priv fn eam_take(mut r: EamReader, n: u64) -> Result<[u8], ba_core.Error> from { r } {
+    let rem = eam_remaining(r)
+    if n > rem {
+        return .Err(ba_core.err("unexpected end of binary extension record"))
+    }
+    let start = r.pos
+    r.pos = r.pos + n
+    .Ok(r.data[start..r.pos])
+}
+
+priv fn eam_u8(mut r: EamReader) -> Result<u8, ba_core.Error> {
+    let b = eam_take(mut r, 1u64)?
+    .Ok(b[0u64])
+}
+
+priv fn eam_u32(mut r: EamReader) -> Result<u32, ba_core.Error> {
+    let b = eam_take(mut r, 4u64)?
+    .Ok(ba_core.load_u32_le(b, 0u64))
+}
+
+priv fn eam_str(mut r: EamReader) -> Result<str, ba_core.Error> {
+    let len = eam_u32(mut r)?.to_u64()
+    let raw = eam_take(mut r, len)?
+    let s: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { at } => return .Err(ba_core.err("invalid UTF-8 in binary extension record: malformed input at byte ${at}")),
+    }
+    .Ok(s)
+}
+
+priv fn eam_copy32(bs: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bs[i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn eam_put_str(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn eam_cmp_str(a: str, b: str) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn eam_req_str(v: std.json.Value, key: str) -> Result<str, ba_core.Error> {
+    match ba_core.j_get_str(v, key) {
+        .Some(s) => .Ok(s),
+        .None => .Err(ba_core.err("missing or invalid field `${key}`: expected string")),
+    }
+}
+
+priv fn eam_opt_str(v: std.json.Value, key: str) -> Result<Option<str>, ba_core.Error> {
+    match ba_core.j_get(v, key) {
+        .None => .Ok(.None),
+        .Some(raw) => match raw.as_str() {
+            .Some(s) => .Ok(.Some(s)),
+            .None => .Err(ba_core.err("invalid field `${key}`: expected string")),
+        },
+    }
+}
+
+priv fn eam_parse_str_array(field: str, raw: std.json.Value) -> Result<Vec<str>, ba_core.Error> {
+    if !raw.is_array() {
+        return .Err(ba_core.err("invalid field `${field}`: expected array of strings"))
+    }
+    let items = ba_core.j_as_vec(raw)
+    let out = Vec.with_capacity<str>(items.len())
+    for item in move items {
+        match item.as_str() {
+            .Some(s) => out.push(move s),
+            .None => return .Err(ba_core.err("invalid field `${field}`: expected string")),
+        }
+    }
+    .Ok(out)
+}
+
+priv fn eam_blake3_to_json(h: [u8; 32]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        items.push(ba_core.j_u32(h[i].to_u32()))
+        i = i + 1u64
+    }
+    ba_core.j_arr(move items)
+}
+
+priv fn eam_opt_blake3_to_json(h: Option<[u8; 32]>) -> std.json.Value {
+    if h is .Some(v) {
+        return eam_blake3_to_json(v)
+    }
+    ba_core.j_null()
+}
+
+priv fn eam_json_blake3(v: std.json.Value) -> Option<[u8; 32]> {
+    if !v.is_array() {
+        return .None
+    }
+    let items = ba_core.j_as_vec(v)
+    if items.len() != 32u64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    for item in move items {
+        match item.as_u64() {
+            .Some(n) => {
+                if n > 255u64 {
+                    return .None
+                }
+                out[i] = n.to_u8()
+            },
+            .None => return .None,
+        }
+        i = i + 1u64
+    }
+    .Some(out)
+}

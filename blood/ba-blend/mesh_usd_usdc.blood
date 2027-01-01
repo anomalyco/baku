@@ -1,0 +1,1999 @@
+namespace ba_blend
+
+// OpenUSD Crate (.usdc) binary reader for UsdStage.
+// Decodes the crate TOC, tokens, strings, fields, fieldsets, compressed path
+// tree and specs, including LZ4 chunk decompression and integer-coded arrays.
+
+priv const USDC_IS_ARRAY_BIT: u64 = 0x8000_0000_0000_0000u64
+priv const USDC_IS_INLINED_BIT: u64 = 0x4000_0000_0000_0000u64
+priv const USDC_IS_COMPRESSED_BIT: u64 = 0x2000_0000_0000_0000u64
+priv const USDC_PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+priv const USDC_TY_BOOL: u8 = 1u8
+priv const USDC_TY_INT: u8 = 3u8
+priv const USDC_TY_HALF: u8 = 7u8
+priv const USDC_TY_FLOAT: u8 = 8u8
+priv const USDC_TY_DOUBLE: u8 = 9u8
+priv const USDC_TY_STRING: u8 = 10u8
+priv const USDC_TY_TOKEN: u8 = 11u8
+priv const USDC_TY_VEC2D: u8 = 19u8
+priv const USDC_TY_VEC2F: u8 = 20u8
+priv const USDC_TY_VEC2H: u8 = 21u8
+priv const USDC_TY_VEC3D: u8 = 23u8
+priv const USDC_TY_VEC3F: u8 = 24u8
+priv const USDC_TY_VEC3H: u8 = 25u8
+priv const USDC_TY_VEC4D: u8 = 27u8
+priv const USDC_TY_VEC4F: u8 = 28u8
+priv const USDC_TY_VEC4H: u8 = 29u8
+priv const USDC_TY_PATH_LIST_OP: u8 = 34u8
+priv const USDC_TY_PATH_VECTOR: u8 = 40u8
+priv const USDC_TY_TOKEN_VECTOR: u8 = 41u8
+priv const USDC_TY_TIME_SAMPLES: u8 = 46u8
+priv const USDC_TY_DOUBLE_VECTOR: u8 = 48u8
+
+priv const USDC_SPEC_TYPE_ATTRIBUTE: u32 = 1u32
+priv const USDC_SPEC_TYPE_PRIM: u32 = 6u32
+priv const USDC_SPEC_TYPE_PSEUDO_ROOT: u32 = 7u32
+priv const USDC_SPEC_TYPE_RELATIONSHIP: u32 = 8u32
+
+@derive(Copy)
+priv struct UsdcPos {
+    pos: u64,
+}
+
+priv struct UsdcCrate {
+    data: [u8],
+    minor_version: u8,
+    tokens: Vec<str>,
+    strings: Vec<u32>,
+    fields: Vec<(u32, u64)>,
+    fieldsets: Vec<u32>,
+}
+
+priv fn usdc_has(b: [u8], o: u64, n: u64) -> bool {
+    if o > b.len() {
+        return false
+    }
+    return n <= b.len() - o
+}
+
+priv fn usdc_slice(b: [u8], start: u64, len: u64) -> Option<[u8]> from { b } {
+    let .Some(end) = bl_checked_add(start, len) else {
+        return .None
+    }
+    if end > b.len() {
+        return .None
+    }
+    return .Some(b[start..end])
+}
+
+priv fn usdc_rd_u16(b: [u8], o: u64) -> Option<u16> {
+    if !usdc_has(b, o, 2u64) {
+        return .None
+    }
+    return .Some(std.bytes.load_u16_le(b, o))
+}
+
+priv fn usdc_rd_u32(b: [u8], o: u64) -> Option<u32> {
+    if !usdc_has(b, o, 4u64) {
+        return .None
+    }
+    return .Some(std.bytes.load_u32_le(b, o))
+}
+
+priv fn usdc_rd_i16(b: [u8], o: u64) -> Option<i16> {
+    if !usdc_has(b, o, 2u64) {
+        return .None
+    }
+    return .Some(std.bytes.load_i16_le(b, o))
+}
+
+priv fn usdc_rd_i32(b: [u8], o: u64) -> Option<i32> {
+    if !usdc_has(b, o, 4u64) {
+        return .None
+    }
+    return .Some(std.bytes.load_i32_le(b, o))
+}
+
+priv fn usdc_rd_u64(b: [u8], o: u64) -> Option<u64> {
+    if !usdc_has(b, o, 8u64) {
+        return .None
+    }
+    return .Some(std.bytes.load_u64_le(b, o))
+}
+
+priv fn usdc_rd_i64(b: [u8], o: u64) -> Option<i64> {
+    if !usdc_has(b, o, 8u64) {
+        return .None
+    }
+    return .Some(std.bytes.load_i64_le(b, o))
+}
+
+priv fn usdc_rd_f32(b: [u8], o: u64) -> Option<f32> {
+    if !usdc_has(b, o, 4u64) {
+        return .None
+    }
+    return .Some(std.f32.from_bits(std.bytes.load_u32_le(b, o)))
+}
+
+priv fn usdc_rd_f64(b: [u8], o: u64) -> Option<f64> {
+    if !usdc_has(b, o, 8u64) {
+        return .None
+    }
+    return .Some(std.f64.from_bits(std.bytes.load_u64_le(b, o)))
+}
+
+priv fn usdc_rd_half(b: [u8], o: u64) -> Option<f32> {
+    let .Some(bits) = usdc_rd_u16(b, o) else {
+        return .None
+    }
+    return .Some(mcc_f16_to_f32(bits))
+}
+
+priv fn usdc_add_signed(base: u64, rel: i64) -> Option<u64> {
+    if rel >= 0i64 {
+        return bl_checked_add(base, rel.to_u64())
+    }
+    let mag = std.i64.wrapping_neg(rel).to_u64()
+    return bl_checked_sub(base, mag)
+}
+
+priv fn usdc_has_magic(data: [u8]) -> bool {
+    if data.len() < 8u64 {
+        return false
+    }
+    if data[0u64] != 80u8 {
+        return false
+    }
+    if data[1u64] != 88u8 {
+        return false
+    }
+    if data[2u64] != 82u8 {
+        return false
+    }
+    if data[3u64] != 45u8 {
+        return false
+    }
+    if data[4u64] != 85u8 {
+        return false
+    }
+    if data[5u64] != 83u8 {
+        return false
+    }
+    if data[6u64] != 68u8 {
+        return false
+    }
+    if data[7u64] != 67u8 {
+        return false
+    }
+    return true
+}
+
+priv fn usdc_total_cmp_f64(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a).to_i64()
+    let bb = std.f64.to_bits(b).to_i64()
+    let ao = if ab < 0i64 { ab ^ 0x7fff_ffff_ffff_ffffi64 } else { ab }
+    let bo = if bb < 0i64 { bb ^ 0x7fff_ffff_ffff_ffffi64 } else { bb }
+    if ao < bo {
+        return .Less
+    }
+    if ao > bo {
+        return .Greater
+    }
+    return .Equal
+}
+
+priv fn usdc_token(tokens: [str], idx: u32) -> Option<str> {
+    let i = idx.to_u64()
+    if i >= tokens.len() {
+        return .None
+    }
+    return .Some(tokens[i].clone())
+}
+
+priv fn usdc_string(c: UsdcCrate, idx: u32) -> Option<str> {
+    let i = idx.to_u64()
+    if i >= c.strings.len() {
+        return .None
+    }
+    let tok = c.strings[i]
+    return usdc_token(c.tokens.view_of(), tok)
+}
+
+priv fn usdc_last_component_trimmed(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && s.byte(start - 1u64) != 47u8 {
+        start -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    let out: str = s[start..end].clone()
+    return out
+}
+
+priv fn usdc_rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == sep {
+            let a: str = ""
+            if i > 0u64 {
+                a = s[0u64..i].clone()
+            }
+            let b_start = i + 1u64
+            let b: str = ""
+            if b_start < s.len() {
+                b = s[b_start..s.len()].clone()
+            }
+            return .Some((a, b))
+        }
+    }
+    return .None
+}
+
+priv fn usdc_hint_starts(hint: Option<str>, prefix: str) -> bool {
+    if hint is .Some(h) {
+        return h.starts_with(prefix)
+    }
+    return false
+}
+
+priv fn usdc_is_relevant_attr(attr_name: str) -> bool {
+    if attr_name == "points"
+        || attr_name == "faceVertexCounts"
+        || attr_name == "faceVertexIndices"
+        || attr_name == "normals"
+        || attr_name == "velocities"
+        || attr_name == "creaseIndices"
+        || attr_name == "creaseLengths"
+        || attr_name == "creaseSharpnesses"
+        || attr_name == "cornerIndices"
+        || attr_name == "cornerSharpnesses"
+    {
+        return true
+    }
+    return attr_name.starts_with("primvars:")
+}
+
+priv fn usdc_min_elem(ty: u8) -> u64 {
+    if ty == USDC_TY_BOOL {
+        return 1u64
+    }
+    if ty == USDC_TY_HALF {
+        return 2u64
+    }
+    if ty == USDC_TY_INT || ty == USDC_TY_FLOAT || ty == USDC_TY_VEC2H {
+        return 4u64
+    }
+    if ty == USDC_TY_VEC3H {
+        return 6u64
+    }
+    if ty == USDC_TY_DOUBLE || ty == USDC_TY_VEC2F || ty == USDC_TY_VEC4H {
+        return 8u64
+    }
+    if ty == USDC_TY_VEC3F {
+        return 12u64
+    }
+    if ty == USDC_TY_VEC2D || ty == USDC_TY_VEC4F {
+        return 16u64
+    }
+    if ty == USDC_TY_VEC3D {
+        return 24u64
+    }
+    if ty == USDC_TY_VEC4D {
+        return 32u64
+    }
+    return 0u64
+}
+
+priv fn usdc_lz4_block(src: [u8], expected_len: u64) -> Result<Vec<u8>, str> {
+    let out = Vec.new<u8>()
+    let ip = 0u64
+    while ip < src.len() {
+        let token = src[ip]
+        ip += 1u64
+        let lit_len = (token >> 4u8).to_u64()
+        if lit_len == 15u64 {
+            loop {
+                if ip >= src.len() {
+                    return .Err("truncated LZ4 literal length")
+                }
+                let b = src[ip]
+                ip += 1u64
+                let .Some(next_len) = bl_checked_add(lit_len, b.to_u64()) else {
+                    return .Err("LZ4 literal overflow")
+                }
+                lit_len = next_len
+                if b != 255u8 {
+                    break
+                }
+            }
+        }
+        let .Some(lit_end) = bl_checked_add(ip, lit_len) else {
+            return .Err("LZ4 literal overflow")
+        }
+        if lit_end > src.len() {
+            return .Err("truncated LZ4 literals")
+        }
+        out.push_bytes(src[ip..lit_end])
+        ip = lit_end
+        if ip >= src.len() {
+            break
+        }
+        let .Some(offset_raw) = usdc_rd_u16(src, ip) else {
+            return .Err("truncated LZ4 match offset")
+        }
+        ip += 2u64
+        let offset = offset_raw.to_u64()
+        if offset == 0u64 || offset > out.len() {
+            return .Err("invalid LZ4 match offset ${offset}")
+        }
+        let nib = token & 0x0fu8
+        let match_len = nib.to_u64() + 4u64
+        if nib == 15u8 {
+            loop {
+                if ip >= src.len() {
+                    return .Err("truncated LZ4 match length")
+                }
+                let b = src[ip]
+                ip += 1u64
+                let .Some(next_len) = bl_checked_add(match_len, b.to_u64()) else {
+                    return .Err("LZ4 match overflow")
+                }
+                match_len = next_len
+                if b != 255u8 {
+                    break
+                }
+            }
+        }
+        let start_pos = out.len() - offset
+        let .Some(match_end) = bl_checked_add(start_pos, match_len) else {
+            return .Err("LZ4 match overflow")
+        }
+        let match_pos = start_pos
+        while match_pos < match_end {
+            let byte = out[match_pos]
+            out.push(byte)
+            match_pos += 1u64
+        }
+    }
+    return .Ok(out)
+}
+
+priv fn usdc_decompress(src: [u8], uncompressed_size: u64) -> Result<Vec<u8>, str> {
+    if src.is_empty() {
+        return .Ok(Vec.new<u8>())
+    }
+    let n_chunks = src[0u64].to_u64()
+    if n_chunks == 0u64 {
+        return usdc_lz4_block(src[1u64..src.len()], uncompressed_size)
+    }
+    let out = Vec.new<u8>()
+    let pos = 1u64
+    let chi = 0u64
+    while chi < n_chunks {
+        let .Some(chunk_size_raw) = usdc_rd_i32(src, pos) else {
+            return .Err("truncated USD compressed chunk size")
+        }
+        let chunk_size: u64 = 0u64
+        if chunk_size_raw < 0i32 {
+            return .Err("truncated USD compressed chunk")
+        } else {
+            chunk_size = chunk_size_raw.to_u64()
+        }
+        let .Some(chunk_start) = bl_checked_add(pos, 4u64) else {
+            return .Err("truncated USD compressed chunk size")
+        }
+        let .Some(chunk_end) = bl_checked_add(chunk_start, chunk_size) else {
+            return .Err("truncated USD compressed chunk")
+        }
+        if chunk_end > src.len() {
+            return .Err("truncated USD compressed chunk")
+        }
+        let chunk = src[chunk_start..chunk_end]
+        pos = chunk_end
+        let remaining = if uncompressed_size > out.len() {
+            uncompressed_size - out.len()
+        } else {
+            0u64
+        }
+        let decoded = usdc_lz4_block(chunk, remaining)?
+        out.push_bytes(decoded.view_of())
+        chi += 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn usdc_decode_ints_i32(compressed: [u8], num_ints: u64) -> Result<Vec<i32>, str> {
+    if num_ints == 0u64 {
+        return .Ok(Vec.new<i32>())
+    }
+    let code_bytes = num_ints / 4u64
+    let rem = num_ints % 4u64
+    let code_bytes_full = if rem == 0u64 { code_bytes } else { code_bytes + 1u64 }
+    let .Some(mul_bytes) = bl_checked_mul(num_ints, 4u64) else {
+        return .Err("truncated int compression header")
+    }
+    let .Some(encoded_a) = bl_checked_add(4u64, code_bytes_full) else {
+        return .Err("truncated int compression header")
+    }
+    let .Some(encoded_size) = bl_checked_add(encoded_a, mul_bytes) else {
+        return .Err("truncated int compression header")
+    }
+    let raw = usdc_decompress(compressed, encoded_size)?
+    let .Some(common) = usdc_rd_i32(raw, 0u64) else {
+        return .Err("truncated int compression header")
+    }
+    let .Some(code_end) = bl_checked_add(4u64, code_bytes_full) else {
+        return .Err("truncated int compression codes")
+    }
+    if code_end > raw.len() {
+        return .Err("truncated int compression codes")
+    }
+    let codes = raw[4u64..code_end]
+    let vpos = code_end
+    let out = Vec.new<i32>()
+    let prev: i32 = 0i32
+    let i = 0u64
+    while i < num_ints {
+        let shift = ((i % 4u64) * 2u64).to_u8()
+        let code = (codes[i / 4u64] >> shift) & 3u8
+        let delta: i32 = 0i32
+        if code == 0u8 {
+            delta = common
+        } else if code == 1u8 {
+            if vpos >= raw.len() {
+                return .Err("truncated i8 delta")
+            }
+            delta = raw[vpos].to_i8().to_i32()
+            vpos += 1u64
+        } else if code == 2u8 {
+            let .Some(v) = usdc_rd_i16(raw, vpos) else {
+                return .Err("truncated i16 delta")
+            }
+            delta = v.to_i32()
+            vpos += 2u64
+        } else {
+            let .Some(v) = usdc_rd_i32(raw, vpos) else {
+                return .Err("truncated i32 delta")
+            }
+            delta = v
+            vpos += 4u64
+        }
+        prev = std.i32.wrapping_add(prev, delta)
+        out.push(prev)
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn usdc_decode_ints_u32(compressed: [u8], num_ints: u64) -> Result<Vec<u32>, str> {
+    let ints = usdc_decode_ints_i32(compressed, num_ints)?
+    let out = Vec.new<u32>()
+    for v in ints {
+        out.push(v.to_u32())
+    }
+    return .Ok(out)
+}
+
+priv fn usdc_decode_compressed_ints_i32(data: [u8], mut p: UsdcPos, num_ints: u64) -> Result<Vec<i32>, str> {
+    let .Some(comp_size) = usdc_rd_u64(data, p.pos) else {
+        return .Err("truncated compressed int size")
+    }
+    p.pos = p.pos + 8u64
+    let .Some(end) = bl_checked_add(p.pos, comp_size) else {
+        return .Err("truncated compressed int payload")
+    }
+    if end > data.len() {
+        return .Err("truncated compressed int payload")
+    }
+    let slice = data[p.pos..end]
+    p.pos = end
+    return usdc_decode_ints_i32(slice, num_ints)
+}
+
+priv fn usdc_decode_compressed_ints_u32(data: [u8], mut p: UsdcPos, num_ints: u64) -> Result<Vec<u32>, str> {
+    let .Some(comp_size) = usdc_rd_u64(data, p.pos) else {
+        return .Err("truncated compressed int size")
+    }
+    p.pos = p.pos + 8u64
+    let .Some(end) = bl_checked_add(p.pos, comp_size) else {
+        return .Err("truncated compressed int payload")
+    }
+    if end > data.len() {
+        return .Err("truncated compressed int payload")
+    }
+    let slice = data[p.pos..end]
+    p.pos = end
+    return usdc_decode_ints_u32(slice, num_ints)
+}
+
+priv fn usdc_decode_compressed_floats(data: [u8], mut p: UsdcPos, count: u64) -> Result<Vec<f32>, str> {
+    if !usdc_has(data, p.pos, 1u64) {
+        return .Err("truncated float compression code")
+    }
+    let code = data[p.pos]
+    p.pos = p.pos + 1u64
+    if code == 105u8 {
+        let ints = usdc_decode_compressed_ints_i32(data, mut p, count)?
+        let out = Vec.new<f32>()
+        for v in ints {
+            out.push(v.to_f32())
+        }
+        return .Ok(out)
+    }
+    if code == 116u8 {
+        let .Some(lut_len_raw) = usdc_rd_u32(data, p.pos) else {
+            return .Err("truncated float LUT length")
+        }
+        p.pos = p.pos + 4u64
+        let lut_len = lut_len_raw.to_u64()
+        let lut = Vec.new<f32>()
+        let li = 0u64
+        while li < lut_len {
+            let .Some(v) = usdc_rd_f32(data, p.pos) else {
+                return .Err("truncated float LUT")
+            }
+            p.pos = p.pos + 4u64
+            lut.push(v)
+            li += 1u64
+        }
+        let indices = usdc_decode_compressed_ints_u32(data, mut p, count)?
+        let out = Vec.new<f32>()
+        for idx in indices {
+            let i = idx.to_u64()
+            if i >= lut.len() {
+                return .Err("float LUT OOB")
+            }
+            out.push(lut[i])
+        }
+        return .Ok(out)
+    }
+    return .Err("unsupported USDC float compression code '${code}'")
+}
+
+priv fn usdc_decode_compressed_doubles(data: [u8], mut p: UsdcPos, count: u64) -> Result<Vec<f64>, str> {
+    if !usdc_has(data, p.pos, 1u64) {
+        return .Err("truncated double compression code")
+    }
+    let code = data[p.pos]
+    p.pos = p.pos + 1u64
+    if code == 105u8 {
+        let ints = usdc_decode_compressed_ints_i32(data, mut p, count)?
+        let out = Vec.new<f64>()
+        for v in ints {
+            out.push(v.to_f64())
+        }
+        return .Ok(out)
+    }
+    if code == 116u8 {
+        let .Some(lut_len_raw) = usdc_rd_u32(data, p.pos) else {
+            return .Err("truncated double LUT length")
+        }
+        p.pos = p.pos + 4u64
+        let lut_len = lut_len_raw.to_u64()
+        let lut = Vec.new<f64>()
+        let li = 0u64
+        while li < lut_len {
+            let .Some(v) = usdc_rd_f64(data, p.pos) else {
+                return .Err("truncated double LUT")
+            }
+            p.pos = p.pos + 8u64
+            lut.push(v)
+            li += 1u64
+        }
+        let indices = usdc_decode_compressed_ints_u32(data, mut p, count)?
+        let out = Vec.new<f64>()
+        for idx in indices {
+            let i = idx.to_u64()
+            if i >= lut.len() {
+                return .Err("double LUT OOB")
+            }
+            out.push(lut[i])
+        }
+        return .Ok(out)
+    }
+    return .Err("unsupported USDC double compression code '${code}'")
+}
+
+priv fn usdc_decode_compressed_halves(data: [u8], mut p: UsdcPos, count: u64) -> Result<Vec<f32>, str> {
+    if !usdc_has(data, p.pos, 1u64) {
+        return .Err("truncated half compression code")
+    }
+    let code = data[p.pos]
+    p.pos = p.pos + 1u64
+    if code == 105u8 {
+        let ints = usdc_decode_compressed_ints_i32(data, mut p, count)?
+        let out = Vec.new<f32>()
+        for v in ints {
+            out.push(v.to_f32())
+        }
+        return .Ok(out)
+    }
+    if code == 116u8 {
+        let .Some(lut_len_raw) = usdc_rd_u32(data, p.pos) else {
+            return .Err("truncated half LUT length")
+        }
+        p.pos = p.pos + 4u64
+        let lut_len = lut_len_raw.to_u64()
+        let lut = Vec.new<f32>()
+        let li = 0u64
+        while li < lut_len {
+            let .Some(v) = usdc_rd_half(data, p.pos) else {
+                return .Err("truncated half LUT")
+            }
+            p.pos = p.pos + 2u64
+            lut.push(v)
+            li += 1u64
+        }
+        let indices = usdc_decode_compressed_ints_u32(data, mut p, count)?
+        let out = Vec.new<f32>()
+        for idx in indices {
+            let i = idx.to_u64()
+            if i >= lut.len() {
+                return .Err("half LUT OOB")
+            }
+            out.push(lut[i])
+        }
+        return .Ok(out)
+    }
+    return .Err("unsupported USDC half compression code '${code}'")
+}
+
+priv fn usdc_read_fieldset(c: UsdcCrate, start: u64) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let i = start
+    while i < c.fieldsets.len() {
+        let fi = c.fieldsets[i]
+        if fi == 0xffff_ffffu32 {
+            break
+        }
+        let fidx = fi.to_u64()
+        if fidx < c.fields.len() {
+            let pair = c.fields[fidx]
+            let tok = pair.0
+            let rep = pair.1
+            let name_opt = usdc_token(c.tokens.view_of(), tok)
+            if name_opt is .Some(name) {
+                out.push((name, rep))
+            }
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn usdc_read_token_or_string(c: UsdcCrate, rep: u64) -> Option<str> {
+    let ty = ((rep >> 48u64) & 0xffu64).to_u8()
+    let inlined = (rep & USDC_IS_INLINED_BIT) != 0u64
+    let payload = (rep & USDC_PAYLOAD_MASK).to_u32()
+    if ty == USDC_TY_TOKEN && inlined {
+        return usdc_token(c.tokens.view_of(), payload)
+    }
+    if ty == USDC_TY_STRING && inlined {
+        return usdc_string(c, payload)
+    }
+    return .None
+}
+
+priv fn usdc_read_token_vector(c: UsdcCrate, rep: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ty = ((rep >> 48u64) & 0xffu64).to_u8()
+    if ty != USDC_TY_TOKEN_VECTOR || (rep & USDC_IS_INLINED_BIT) != 0u64 {
+        return out
+    }
+    let pos = rep & USDC_PAYLOAD_MASK
+    let .Some(count) = usdc_rd_u64(c.data, pos) else {
+        return out
+    }
+    let i = 0u64
+    while i < count {
+        let .Some(i4) = bl_checked_mul(i, 4u64) else {
+            break
+        }
+        let .Some(off8) = bl_checked_add(8u64, i4) else {
+            break
+        }
+        let .Some(at) = bl_checked_add(pos, off8) else {
+            break
+        }
+        let .Some(idx) = usdc_rd_u32(c.data, at) else {
+            break
+        }
+        let tok_opt = usdc_token(c.tokens.view_of(), idx)
+        if tok_opt is .Some(t) {
+            out.push(t)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn usdc_read_path_list(c: UsdcCrate, mut p: UsdcPos) -> Option<Option<u32>> {
+    let .Some(count) = usdc_rd_u64(c.data, p.pos) else {
+        return .None
+    }
+    let .Some(next_pos) = bl_checked_add(p.pos, 8u64) else {
+        return .None
+    }
+    p.pos = next_pos
+    let first: Option<u32> = .None
+    if count > 0u64 {
+        let .Some(v) = usdc_rd_u32(c.data, p.pos) else {
+            return .None
+        }
+        first = .Some(v)
+    }
+    let .Some(consumed) = bl_checked_mul(count, 4u64) else {
+        return .None
+    }
+    let .Some(after) = bl_checked_add(p.pos, consumed) else {
+        return .None
+    }
+    p.pos = after
+    return .Some(first)
+}
+
+priv fn usdc_read_first_target_path(c: UsdcCrate, rep: u64, paths: [str]) -> Option<str> {
+    let ty = ((rep >> 48u64) & 0xffu64).to_u8()
+    if (rep & USDC_IS_INLINED_BIT) != 0u64 {
+        return .None
+    }
+    let p = UsdcPos { pos: rep & USDC_PAYLOAD_MASK }
+    let path_opt: Option<u32> = .None
+    let valid = false
+    if ty == USDC_TY_PATH_VECTOR {
+        let .Some(inner) = usdc_read_path_list(c, mut p) else {
+            return .None
+        }
+        path_opt = inner
+        valid = true
+    } else if ty == USDC_TY_PATH_LIST_OP {
+        if !usdc_has(c.data, p.pos, 1u64) {
+            return .None
+        }
+        let header = c.data[p.pos]
+        p.pos = p.pos + 1u64
+        // ListOpHeader bits: 0x01 explicit, 0x02 explicitItems, 0x04 added,
+        // 0x08 deleted, 0x10 ordered, 0x20 prepended, 0x40 appended.
+        if (header & 0x01u8) != 0u8 {
+            if (header & 0x02u8) != 0u8 {
+                let .Some(inner) = usdc_read_path_list(c, mut p) else {
+                    return .None
+                }
+                path_opt = inner
+            }
+            valid = true
+        } else {
+            let bits: [u8; 5] = [4u8, 32u8, 64u8, 8u8, 16u8]
+            let found: Option<u32> = .None
+            let bi = 0u64
+            while bi < 5u64 {
+                let bit = bits[bi]
+                if (header & bit) != 0u8 {
+                    let .Some(item) = usdc_read_path_list(c, mut p) else {
+                        return .None
+                    }
+                    if found is .None && bit != 8u8 {
+                        found = item
+                    }
+                }
+                bi += 1u64
+            }
+            path_opt = found
+            valid = true
+        }
+    }
+    if !valid {
+        return .None
+    }
+    let .Some(path_idx) = path_opt else {
+        return .None
+    }
+    let idx = path_idx.to_u64()
+    if idx >= paths.len() {
+        return .None
+    }
+    let full = paths[idx]
+    let leaf = usdc_last_component_trimmed(full)
+    if leaf.is_empty() {
+        return .None
+    }
+    return .Some(leaf)
+}
+
+priv fn usdc_read_value(c: UsdcCrate, rep: u64, type_hint: Option<str>) -> Result<Option<UsdValue>, str> {
+    let is_array = (rep & USDC_IS_ARRAY_BIT) != 0u64
+    let is_inlined = (rep & USDC_IS_INLINED_BIT) != 0u64
+    let is_compressed = (rep & USDC_IS_COMPRESSED_BIT) != 0u64
+    let ty = ((rep >> 48u64) & 0xffu64).to_u8()
+    let payload = rep & USDC_PAYLOAD_MASK
+
+    if is_inlined {
+        if ty == USDC_TY_BOOL {
+            let vals: Vec<bool> = [(payload & 1u64) != 0u64]
+            return .Ok(.Some(UsdValue.Bool(vals)))
+        }
+        if ty == USDC_TY_INT {
+            let vals: Vec<i32> = [payload.to_i32()]
+            return .Ok(.Some(UsdValue.Int(vals)))
+        }
+        if ty == USDC_TY_FLOAT {
+            let vals: Vec<f32> = [std.f32.from_bits(payload.to_u32())]
+            return .Ok(.Some(UsdValue.Float(vals)))
+        }
+        if ty == USDC_TY_HALF {
+            let vals: Vec<f32> = [mcc_f16_to_f32(payload.to_u16())]
+            return .Ok(.Some(UsdValue.Float(vals)))
+        }
+        if ty == USDC_TY_VEC2F {
+            let a = payload.to_u8().to_i8().to_f32()
+            let b = (payload >> 8u64).to_u8().to_i8().to_f32()
+            let vals: Vec<[f32; 2]> = [[a, b]]
+            if usdc_hint_starts(type_hint, "texCoord") {
+                return .Ok(.Some(UsdValue.TexCoord2(vals)))
+            }
+            return .Ok(.Some(UsdValue.Vec2(vals)))
+        }
+        if ty == USDC_TY_VEC3F {
+            let a = payload.to_u8().to_i8().to_f32()
+            let b = (payload >> 8u64).to_u8().to_i8().to_f32()
+            let cc = (payload >> 16u64).to_u8().to_i8().to_f32()
+            let vals: Vec<[f32; 3]> = [[a, b, cc]]
+            if usdc_hint_starts(type_hint, "color3") {
+                return .Ok(.Some(UsdValue.Color3(vals)))
+            }
+            return .Ok(.Some(UsdValue.Vec3(vals)))
+        }
+        if ty == USDC_TY_VEC4F {
+            let a = payload.to_u8().to_i8().to_f32()
+            let b = (payload >> 8u64).to_u8().to_i8().to_f32()
+            let cc = (payload >> 16u64).to_u8().to_i8().to_f32()
+            let d = (payload >> 24u64).to_u8().to_i8().to_f32()
+            let vals: Vec<[f32; 4]> = [[a, b, cc, d]]
+            if usdc_hint_starts(type_hint, "color4") {
+                return .Ok(.Some(UsdValue.Color4(vals)))
+            }
+            return .Ok(.Some(UsdValue.Vec4(vals)))
+        }
+        return .Ok(.None)
+    }
+
+    let p = UsdcPos { pos: payload }
+    if !is_array {
+        if ty == USDC_TY_DOUBLE {
+            let .Some(d) = usdc_rd_f64(c.data, p.pos) else {
+                return .Err("truncated double")
+            }
+            let vals: Vec<f32> = [d.to_f32()]
+            return .Ok(.Some(UsdValue.Float(vals)))
+        }
+        if ty == USDC_TY_VEC2F {
+            let .Some(v0) = usdc_rd_f32(c.data, p.pos) else {
+                return .Err("truncated vec2f")
+            }
+            let .Some(at1) = bl_checked_add(p.pos, 4u64) else {
+                return .Err("truncated vec2f")
+            }
+            let .Some(v1) = usdc_rd_f32(c.data, at1) else {
+                return .Err("truncated vec2f")
+            }
+            let vals: Vec<[f32; 2]> = [[v0, v1]]
+            if usdc_hint_starts(type_hint, "texCoord") {
+                return .Ok(.Some(UsdValue.TexCoord2(vals)))
+            }
+            return .Ok(.Some(UsdValue.Vec2(vals)))
+        }
+        if ty == USDC_TY_VEC3F {
+            let .Some(v0) = usdc_rd_f32(c.data, p.pos) else {
+                return .Err("truncated vec3f")
+            }
+            let .Some(at1) = bl_checked_add(p.pos, 4u64) else {
+                return .Err("truncated vec3f")
+            }
+            let .Some(v1) = usdc_rd_f32(c.data, at1) else {
+                return .Err("truncated vec3f")
+            }
+            let .Some(at2) = bl_checked_add(p.pos, 8u64) else {
+                return .Err("truncated vec3f")
+            }
+            let .Some(v2) = usdc_rd_f32(c.data, at2) else {
+                return .Err("truncated vec3f")
+            }
+            let vals: Vec<[f32; 3]> = [[v0, v1, v2]]
+            if usdc_hint_starts(type_hint, "color3") {
+                return .Ok(.Some(UsdValue.Color3(vals)))
+            }
+            return .Ok(.Some(UsdValue.Vec3(vals)))
+        }
+        if ty == USDC_TY_VEC4F {
+            let .Some(v0) = usdc_rd_f32(c.data, p.pos) else {
+                return .Err("truncated vec4f")
+            }
+            let .Some(at1) = bl_checked_add(p.pos, 4u64) else {
+                return .Err("truncated vec4f")
+            }
+            let .Some(v1) = usdc_rd_f32(c.data, at1) else {
+                return .Err("truncated vec4f")
+            }
+            let .Some(at2) = bl_checked_add(p.pos, 8u64) else {
+                return .Err("truncated vec4f")
+            }
+            let .Some(v2) = usdc_rd_f32(c.data, at2) else {
+                return .Err("truncated vec4f")
+            }
+            let .Some(at3) = bl_checked_add(p.pos, 12u64) else {
+                return .Err("truncated vec4f")
+            }
+            let .Some(v3) = usdc_rd_f32(c.data, at3) else {
+                return .Err("truncated vec4f")
+            }
+            let vals: Vec<[f32; 4]> = [[v0, v1, v2, v3]]
+            if usdc_hint_starts(type_hint, "color4") {
+                return .Ok(.Some(UsdValue.Color4(vals)))
+            }
+            return .Ok(.Some(UsdValue.Vec4(vals)))
+        }
+        return .Ok(.None)
+    }
+
+    let count: u64 = 0u64
+    if payload == 0u64 {
+        count = 0u64
+    } else if c.minor_version >= 7u8 {
+        let .Some(n) = usdc_rd_u64(c.data, p.pos) else {
+            return .Err("truncated array count")
+        }
+        p.pos = p.pos + 8u64
+        count = n
+    } else {
+        let .Some(n) = usdc_rd_u32(c.data, p.pos) else {
+            return .Err("truncated array count")
+        }
+        p.pos = p.pos + 4u64
+        count = n.to_u64()
+    }
+    if count == 0u64 {
+        if ty == USDC_TY_BOOL {
+            return .Ok(.Some(UsdValue.Bool(Vec.new<bool>())))
+        }
+        if ty == USDC_TY_INT {
+            return .Ok(.Some(UsdValue.Int(Vec.new<i32>())))
+        }
+        if ty == USDC_TY_HALF || ty == USDC_TY_FLOAT || ty == USDC_TY_DOUBLE {
+            return .Ok(.Some(UsdValue.Float(Vec.new<f32>())))
+        }
+        if ty == USDC_TY_VEC2D || ty == USDC_TY_VEC2F || ty == USDC_TY_VEC2H {
+            if usdc_hint_starts(type_hint, "texCoord") {
+                return .Ok(.Some(UsdValue.TexCoord2(Vec.new<[f32; 2]>())))
+            }
+            return .Ok(.Some(UsdValue.Vec2(Vec.new<[f32; 2]>())))
+        }
+        if ty == USDC_TY_VEC3D || ty == USDC_TY_VEC3F || ty == USDC_TY_VEC3H {
+            if usdc_hint_starts(type_hint, "color3") {
+                return .Ok(.Some(UsdValue.Color3(Vec.new<[f32; 3]>())))
+            }
+            return .Ok(.Some(UsdValue.Vec3(Vec.new<[f32; 3]>())))
+        }
+        if ty == USDC_TY_VEC4D || ty == USDC_TY_VEC4F || ty == USDC_TY_VEC4H {
+            if usdc_hint_starts(type_hint, "color4") {
+                return .Ok(.Some(UsdValue.Color4(Vec.new<[f32; 4]>())))
+            }
+            return .Ok(.Some(UsdValue.Vec4(Vec.new<[f32; 4]>())))
+        }
+        return .Ok(.None)
+    }
+    if !is_compressed {
+        let min_elem = usdc_min_elem(ty)
+        if min_elem > 0u64 {
+            let .Some(bytes_needed) = bl_checked_mul(count, min_elem) else {
+                return .Err("USDC array size overflow")
+            }
+            let .Some(needed) = bl_checked_add(p.pos, bytes_needed) else {
+                return .Err("USDC array size overflow")
+            }
+            if needed > c.data.len() {
+                return .Err("truncated USDC array payload")
+            }
+        }
+    }
+
+    if ty == USDC_TY_BOOL {
+        let .Some(end) = bl_checked_add(p.pos, count) else {
+            return .Err("truncated bool[]")
+        }
+        if end > c.data.len() {
+            return .Err("truncated bool[]")
+        }
+        let bytes = c.data[p.pos..end]
+        let vals = Vec.new<bool>()
+        for i in 0u64..count {
+            vals.push(bytes[i] != 0u8)
+        }
+        return .Ok(.Some(UsdValue.Bool(vals)))
+    }
+    if ty == USDC_TY_INT {
+        if is_compressed {
+            let ints = usdc_decode_compressed_ints_i32(c.data, mut p, count)?
+            return .Ok(.Some(UsdValue.Int(ints)))
+        }
+        let vals = Vec.with_capacity<i32>(count)
+        for i in 0u64..count {
+            let .Some(off) = bl_checked_mul(i, 4u64) else {
+                return .Err("truncated int[]")
+            }
+            let .Some(at) = bl_checked_add(p.pos, off) else {
+                return .Err("truncated int[]")
+            }
+            let .Some(v) = usdc_rd_i32(c.data, at) else {
+                return .Err("truncated int[]")
+            }
+            vals.push(v)
+        }
+        return .Ok(.Some(UsdValue.Int(vals)))
+    }
+    if ty == USDC_TY_FLOAT {
+        if is_compressed {
+            let vals = usdc_decode_compressed_floats(c.data, mut p, count)?
+            return .Ok(.Some(UsdValue.Float(vals)))
+        }
+        let vals = Vec.with_capacity<f32>(count)
+        for i in 0u64..count {
+            let .Some(off) = bl_checked_mul(i, 4u64) else {
+                return .Err("truncated float[]")
+            }
+            let .Some(at) = bl_checked_add(p.pos, off) else {
+                return .Err("truncated float[]")
+            }
+            let .Some(v) = usdc_rd_f32(c.data, at) else {
+                return .Err("truncated float[]")
+            }
+            vals.push(v)
+        }
+        return .Ok(.Some(UsdValue.Float(vals)))
+    }
+    if ty == USDC_TY_DOUBLE {
+        if is_compressed {
+            let ds = usdc_decode_compressed_doubles(c.data, mut p, count)?
+            let vals = Vec.with_capacity<f32>(ds.len())
+            for d in ds {
+                vals.push(d.to_f32())
+            }
+            return .Ok(.Some(UsdValue.Float(vals)))
+        }
+        let vals = Vec.with_capacity<f32>(count)
+        {
+            for i in 0u64..count {
+                let .Some(off) = bl_checked_mul(i, 8u64) else {
+                    return .Err("truncated double[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated double[]")
+                }
+                let .Some(v) = usdc_rd_f64(c.data, at) else {
+                    return .Err("truncated double[]")
+                }
+                vals.push(v.to_f32())
+            }
+        }
+        return .Ok(.Some(UsdValue.Float(vals)))
+    }
+    if ty == USDC_TY_HALF {
+        if is_compressed {
+            let hs = usdc_decode_compressed_halves(c.data, mut p, count)?
+            return .Ok(.Some(UsdValue.Float(hs)))
+        }
+        let vals = Vec.with_capacity<f32>(count)
+        {
+            for i in 0u64..count {
+                let .Some(off) = bl_checked_mul(i, 2u64) else {
+                    return .Err("truncated half[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated half[]")
+                }
+                let .Some(v) = usdc_rd_half(c.data, at) else {
+                    return .Err("truncated half[]")
+                }
+                vals.push(v)
+            }
+        }
+        return .Ok(.Some(UsdValue.Float(vals)))
+    }
+    if ty == USDC_TY_VEC2F || ty == USDC_TY_VEC2D || ty == USDC_TY_VEC2H {
+        if is_compressed {
+            return .Err("unsupported compressed vec2[]")
+        }
+        let vals = Vec.with_capacity<[f32; 2]>(count)
+        for i in 0u64..count {
+            if ty == USDC_TY_VEC2F {
+                let .Some(off) = bl_checked_mul(i, 8u64) else {
+                    return .Err("truncated vec2f[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec2f[]")
+                }
+                let .Some(a) = usdc_rd_f32(c.data, at) else {
+                    return .Err("truncated vec2f[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 4u64) else {
+                    return .Err("truncated vec2f[]")
+                }
+                let .Some(b) = usdc_rd_f32(c.data, at2) else {
+                    return .Err("truncated vec2f[]")
+                }
+                vals.push([a, b])
+            } else if ty == USDC_TY_VEC2D {
+                let .Some(off) = bl_checked_mul(i, 16u64) else {
+                    return .Err("truncated vec2d[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec2d[]")
+                }
+                let .Some(a) = usdc_rd_f64(c.data, at) else {
+                    return .Err("truncated vec2d[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 8u64) else {
+                    return .Err("truncated vec2d[]")
+                }
+                let .Some(b) = usdc_rd_f64(c.data, at2) else {
+                    return .Err("truncated vec2d[]")
+                }
+                vals.push([a.to_f32(), b.to_f32()])
+            } else {
+                let .Some(off) = bl_checked_mul(i, 4u64) else {
+                    return .Err("truncated vec2h[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec2h[]")
+                }
+                let .Some(a) = usdc_rd_half(c.data, at) else {
+                    return .Err("truncated vec2h[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 2u64) else {
+                    return .Err("truncated vec2h[]")
+                }
+                let .Some(b) = usdc_rd_half(c.data, at2) else {
+                    return .Err("truncated vec2h[]")
+                }
+                vals.push([a, b])
+            }
+        }
+        if usdc_hint_starts(type_hint, "texCoord") {
+            return .Ok(.Some(UsdValue.TexCoord2(vals)))
+        }
+        return .Ok(.Some(UsdValue.Vec2(vals)))
+    }
+    if ty == USDC_TY_VEC3F || ty == USDC_TY_VEC3D || ty == USDC_TY_VEC3H {
+        if is_compressed {
+            return .Err("unsupported compressed vec3[]")
+        }
+        let vals = Vec.with_capacity<[f32; 3]>(count)
+        for i in 0u64..count {
+            if ty == USDC_TY_VEC3F {
+                let .Some(off) = bl_checked_mul(i, 12u64) else {
+                    return .Err("truncated vec3f[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec3f[]")
+                }
+                let .Some(a) = usdc_rd_f32(c.data, at) else {
+                    return .Err("truncated vec3f[]")
+                }
+                let .Some(at1) = bl_checked_add(at, 4u64) else {
+                    return .Err("truncated vec3f[]")
+                }
+                let .Some(b) = usdc_rd_f32(c.data, at1) else {
+                    return .Err("truncated vec3f[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 8u64) else {
+                    return .Err("truncated vec3f[]")
+                }
+                let .Some(cc) = usdc_rd_f32(c.data, at2) else {
+                    return .Err("truncated vec3f[]")
+                }
+                vals.push([a, b, cc])
+            } else if ty == USDC_TY_VEC3D {
+                let .Some(off) = bl_checked_mul(i, 24u64) else {
+                    return .Err("truncated vec3d[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec3d[]")
+                }
+                let .Some(a) = usdc_rd_f64(c.data, at) else {
+                    return .Err("truncated vec3d[]")
+                }
+                let .Some(at1) = bl_checked_add(at, 8u64) else {
+                    return .Err("truncated vec3d[]")
+                }
+                let .Some(b) = usdc_rd_f64(c.data, at1) else {
+                    return .Err("truncated vec3d[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 16u64) else {
+                    return .Err("truncated vec3d[]")
+                }
+                let .Some(cc) = usdc_rd_f64(c.data, at2) else {
+                    return .Err("truncated vec3d[]")
+                }
+                vals.push([a.to_f32(), b.to_f32(), cc.to_f32()])
+            } else {
+                let .Some(off) = bl_checked_mul(i, 6u64) else {
+                    return .Err("truncated vec3h[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec3h[]")
+                }
+                let .Some(a) = usdc_rd_half(c.data, at) else {
+                    return .Err("truncated vec3h[]")
+                }
+                let .Some(at1) = bl_checked_add(at, 2u64) else {
+                    return .Err("truncated vec3h[]")
+                }
+                let .Some(b) = usdc_rd_half(c.data, at1) else {
+                    return .Err("truncated vec3h[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 4u64) else {
+                    return .Err("truncated vec3h[]")
+                }
+                let .Some(cc) = usdc_rd_half(c.data, at2) else {
+                    return .Err("truncated vec3h[]")
+                }
+                vals.push([a, b, cc])
+            }
+        }
+        if usdc_hint_starts(type_hint, "color3") {
+            return .Ok(.Some(UsdValue.Color3(vals)))
+        }
+        return .Ok(.Some(UsdValue.Vec3(vals)))
+    }
+    if ty == USDC_TY_VEC4F || ty == USDC_TY_VEC4D || ty == USDC_TY_VEC4H {
+        if is_compressed {
+            return .Err("unsupported compressed vec4[]")
+        }
+        let vals = Vec.with_capacity<[f32; 4]>(count)
+        for i in 0u64..count {
+            if ty == USDC_TY_VEC4F {
+                let .Some(off) = bl_checked_mul(i, 16u64) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(a) = usdc_rd_f32(c.data, at) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(at1) = bl_checked_add(at, 4u64) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(b) = usdc_rd_f32(c.data, at1) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 8u64) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(cc) = usdc_rd_f32(c.data, at2) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(at3) = bl_checked_add(at, 12u64) else {
+                    return .Err("truncated vec4f[]")
+                }
+                let .Some(d) = usdc_rd_f32(c.data, at3) else {
+                    return .Err("truncated vec4f[]")
+                }
+                vals.push([a, b, cc, d])
+            } else if ty == USDC_TY_VEC4D {
+                let .Some(off) = bl_checked_mul(i, 32u64) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(a) = usdc_rd_f64(c.data, at) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(at1) = bl_checked_add(at, 8u64) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(b) = usdc_rd_f64(c.data, at1) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 16u64) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(cc) = usdc_rd_f64(c.data, at2) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(at3) = bl_checked_add(at, 24u64) else {
+                    return .Err("truncated vec4d[]")
+                }
+                let .Some(d) = usdc_rd_f64(c.data, at3) else {
+                    return .Err("truncated vec4d[]")
+                }
+                vals.push([a.to_f32(), b.to_f32(), cc.to_f32(), d.to_f32()])
+            } else {
+                let .Some(off) = bl_checked_mul(i, 8u64) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(at) = bl_checked_add(p.pos, off) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(a) = usdc_rd_half(c.data, at) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(at1) = bl_checked_add(at, 2u64) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(b) = usdc_rd_half(c.data, at1) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(at2) = bl_checked_add(at, 4u64) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(cc) = usdc_rd_half(c.data, at2) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(at3) = bl_checked_add(at, 6u64) else {
+                    return .Err("truncated vec4h[]")
+                }
+                let .Some(d) = usdc_rd_half(c.data, at3) else {
+                    return .Err("truncated vec4h[]")
+                }
+                vals.push([a, b, cc, d])
+            }
+        }
+        if usdc_hint_starts(type_hint, "color4") {
+            return .Ok(.Some(UsdValue.Color4(vals)))
+        }
+        return .Ok(.Some(UsdValue.Vec4(vals)))
+    }
+    return .Ok(.None)
+}
+
+priv fn usdc_read_doubles_from_rep(c: UsdcCrate, rep: u64) -> Result<Vec<f64>, str> {
+    let is_compressed = (rep & USDC_IS_COMPRESSED_BIT) != 0u64
+    let ty = ((rep >> 48u64) & 0xffu64).to_u8()
+    let p = UsdcPos { pos: rep & USDC_PAYLOAD_MASK }
+    let count: u64 = 0u64
+    if c.minor_version >= 7u8 {
+        let .Some(n) = usdc_rd_u64(c.data, p.pos) else {
+            return .Err("truncated times count")
+        }
+        p.pos = p.pos + 8u64
+        count = n
+    } else {
+        let .Some(n) = usdc_rd_u32(c.data, p.pos) else {
+            return .Err("truncated times count")
+        }
+        p.pos = p.pos + 4u64
+        count = n.to_u64()
+    }
+    if ty != USDC_TY_DOUBLE && ty != USDC_TY_DOUBLE_VECTOR {
+        return .Err("unexpected TimeSamples times type ${ty}")
+    }
+    if is_compressed {
+        return usdc_decode_compressed_doubles(c.data, mut p, count)
+    }
+    if p.pos > c.data.len() || count > (c.data.len() - p.pos) / 8u64 {
+        return .Err("truncated times double[]")
+    }
+    let out = Vec.with_capacity<f64>(count)
+    for i in 0u64..count {
+        let .Some(off) = bl_checked_mul(i, 8u64) else {
+            return .Err("truncated times double[]")
+        }
+        let .Some(at) = bl_checked_add(p.pos, off) else {
+            return .Err("truncated times double[]")
+        }
+        let .Some(v) = usdc_rd_f64(c.data, at) else {
+            return .Err("truncated times double[]")
+        }
+        out.push(v)
+    }
+    return .Ok(out)
+}
+
+priv fn usdc_read_time_samples(c: UsdcCrate, rep: u64, type_hint: Option<str>) -> Result<Vec<(f64, UsdValue)>, str> {
+    let ty = ((rep >> 48u64) & 0xffu64).to_u8()
+    if ty != USDC_TY_TIME_SAMPLES {
+        return .Ok(Vec.new<(f64, UsdValue)>())
+    }
+    let base = rep & USDC_PAYLOAD_MASK
+    let .Some(times_rel) = usdc_rd_i64(c.data, base) else {
+        return .Err("truncated TimeSamples times offset")
+    }
+    let .Some(times_pos) = usdc_add_signed(base, times_rel) else {
+        return .Err("invalid TimeSamples times offset")
+    }
+    let .Some(times_rep) = usdc_rd_u64(c.data, times_pos) else {
+        return .Err("truncated times ValueRep")
+    }
+    let times = usdc_read_doubles_from_rep(c, times_rep)?
+    let .Some(vals_rel_pos) = bl_checked_add(times_pos, 8u64) else {
+        return .Err("truncated TimeSamples vals offset")
+    }
+    let .Some(vals_rel) = usdc_rd_i64(c.data, vals_rel_pos) else {
+        return .Err("truncated TimeSamples vals offset")
+    }
+    let .Some(vals_pos) = usdc_add_signed(vals_rel_pos, vals_rel) else {
+        return .Err("invalid TimeSamples vals offset")
+    }
+    let .Some(n_vals) = usdc_rd_u64(c.data, vals_pos) else {
+        return .Err("truncated TimeSamples value count")
+    }
+    let count = if times.len() < n_vals { times.len() } else { n_vals }
+    let out = Vec.new<(f64, UsdValue)>()
+    let .Some(vals_base) = bl_checked_add(vals_pos, 8u64) else {
+        return .Err("truncated TimeSamples ValueRep")
+    }
+    let i = 0u64
+    while i < count {
+        let .Some(ioff) = bl_checked_mul(i, 8u64) else {
+            return .Err("truncated TimeSamples ValueRep")
+        }
+        let .Some(at) = bl_checked_add(vals_base, ioff) else {
+            return .Err("truncated TimeSamples ValueRep")
+        }
+        let .Some(vrep) = usdc_rd_u64(c.data, at) else {
+            return .Err("truncated TimeSamples ValueRep")
+        }
+        match usdc_read_value(c, vrep, type_hint)? {
+            .Some(val) => {
+                let t = times[i]
+                out.push((t, val))
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b => usdc_total_cmp_f64(a.0, b.0) }
+    return .Ok(out)
+}
+
+pub fn usdc_parse(data: [u8]) -> Result<UsdStage, str> {
+    if data.len() < 88u64 || !usdc_has_magic(data) {
+        return .Err("invalid USDC header")
+    }
+    let minor = data[9u64]
+    let .Some(toc_offset) = usdc_rd_u64(data, 16u64) else {
+        return .Err("truncated USDC TOC offset")
+    }
+    let .Some(num_sections) = usdc_rd_u64(data, toc_offset) else {
+        return .Err("truncated USDC TOC")
+    }
+    let sections = Map.new<str, (u64, u64)>()
+    let .Some(toc_base) = bl_checked_add(toc_offset, 8u64) else {
+        return .Err("truncated TOC section")
+    }
+    for si in 0u64..num_sections {
+        let .Some(si_off) = bl_checked_mul(si, 32u64) else {
+            return .Err("truncated TOC section")
+        }
+        let .Some(off) = bl_checked_add(toc_base, si_off) else {
+            return .Err("truncated TOC section")
+        }
+        let .Some(name_bytes) = usdc_slice(data, off, 16u64) else {
+            return .Err("truncated TOC section")
+        }
+        let end = 16u64
+        let k = 0u64
+        while k < 16u64 {
+            if name_bytes[k] == 0u8 {
+                end = k
+                break
+            }
+            k += 1u64
+        }
+        let name = std.text.from_utf8_lossy(name_bytes[0u64..end])
+        let .Some(off16) = bl_checked_add(off, 16u64) else {
+            return .Err("truncated section start")
+        }
+        let .Some(start) = usdc_rd_u64(data, off16) else {
+            return .Err("truncated section start")
+        }
+        let .Some(off24) = bl_checked_add(off, 24u64) else {
+            return .Err("truncated section size")
+        }
+        let .Some(size) = usdc_rd_u64(data, off24) else {
+            return .Err("truncated section size")
+        }
+        sections.insert(move name, (start, size))
+    }
+
+    let .Some(tok_pair) = sections.lookup("TOKENS") else {
+        return .Err("USDC missing TOKENS section")
+    }
+    let tok_start = tok_pair.0
+    let .Some(num_tokens) = usdc_rd_u64(data, tok_start) else {
+        return .Err("truncated TOKENS count")
+    }
+    let .Some(tok_start8) = bl_checked_add(tok_start, 8u64) else {
+        return .Err("truncated TOKENS uncomp")
+    }
+    let .Some(tok_uncomp) = usdc_rd_u64(data, tok_start8) else {
+        return .Err("truncated TOKENS uncomp")
+    }
+    let .Some(tok_start16) = bl_checked_add(tok_start, 16u64) else {
+        return .Err("truncated TOKENS comp")
+    }
+    let .Some(tok_comp) = usdc_rd_u64(data, tok_start16) else {
+        return .Err("truncated TOKENS comp")
+    }
+    let .Some(tok_payload_start) = bl_checked_add(tok_start, 24u64) else {
+        return .Err("truncated TOKENS payload")
+    }
+    let .Some(tok_payload_end) = bl_checked_add(tok_payload_start, tok_comp) else {
+        return .Err("truncated TOKENS payload")
+    }
+    if tok_payload_end > data.len() {
+        return .Err("truncated TOKENS payload")
+    }
+    let tok_raw = usdc_decompress(data[tok_payload_start..tok_payload_end], tok_uncomp)?
+    let tokens = Vec.new<str>()
+    let tpos = 0u64
+    let produced = 0u64
+    while tpos <= tok_raw.len() && produced < num_tokens {
+        let tend = tpos
+        while tend < tok_raw.len() && tok_raw[tend] != 0u8 {
+            tend += 1u64
+        }
+        let part = tok_raw[tpos..tend]
+        tokens.push(std.text.from_utf8_lossy(part))
+        produced += 1u64
+        if tend >= tok_raw.len() {
+            break
+        }
+        tpos = tend + 1u64
+    }
+
+    let strings = Vec.new<u32>()
+    let str_pair_opt = sections.lookup("STRINGS")
+    if str_pair_opt is .Some(str_pair) {
+        let str_start = str_pair.0
+        let .Some(num_strings) = usdc_rd_u64(data, str_start) else {
+            return .Err("truncated STRINGS")
+        }
+        for i in 0u64..num_strings {
+            let .Some(i4) = bl_checked_mul(i, 4u64) else {
+                return .Err("truncated STRINGS")
+            }
+            let .Some(off8) = bl_checked_add(8u64, i4) else {
+                return .Err("truncated STRINGS")
+            }
+            let .Some(at) = bl_checked_add(str_start, off8) else {
+                return .Err("truncated STRINGS")
+            }
+            let .Some(v) = usdc_rd_u32(data, at) else {
+                return .Err("truncated STRINGS")
+            }
+            strings.push(v)
+        }
+    }
+
+    let .Some(fld_pair) = sections.lookup("FIELDS") else {
+        return .Err("USDC missing FIELDS section")
+    }
+    let fpos = UsdcPos { pos: fld_pair.0 }
+    let .Some(num_fields) = usdc_rd_u64(data, fpos.pos) else {
+        return .Err("truncated FIELDS count")
+    }
+    fpos.pos = fpos.pos + 8u64
+    let field_tokens = usdc_decode_compressed_ints_u32(data, mut fpos, num_fields)?
+    let .Some(reps_comp_size) = usdc_rd_u64(data, fpos.pos) else {
+        return .Err("truncated FIELD reps size")
+    }
+    fpos.pos = fpos.pos + 8u64
+    let reps_start = fpos.pos
+    let .Some(reps_end) = bl_checked_add(reps_start, reps_comp_size) else {
+        return .Err("truncated FIELD reps payload")
+    }
+    if reps_end > data.len() {
+        return .Err("truncated FIELD reps payload")
+    }
+    let reps_indices_size = if num_fields > std.u64.MAX / 8u64 {
+        return .Err("truncated FIELD reps payload")
+    } else {
+        num_fields * 8u64
+    }
+    let reps_raw = usdc_decompress(data[reps_start..reps_end], reps_indices_size)?
+    let fields = Vec.new<(u32, u64)>()
+    for i in 0u64..num_fields {
+        if i >= field_tokens.len() {
+            break
+        }
+        let .Some(off) = bl_checked_mul(i, 8u64) else {
+            return .Err("truncated FIELD rep")
+        }
+        let .Some(rep) = usdc_rd_u64(reps_raw, off) else {
+            return .Err("truncated FIELD rep")
+        }
+        let tok = field_tokens[i]
+        fields.push((tok, rep))
+    }
+
+    let .Some(fs_pair) = sections.lookup("FIELDSETS") else {
+        return .Err("USDC missing FIELDSETS section")
+    }
+    let fspos = UsdcPos { pos: fs_pair.0 }
+    let .Some(num_fs) = usdc_rd_u64(data, fspos.pos) else {
+        return .Err("truncated FIELDSETS count")
+    }
+    fspos.pos = fspos.pos + 8u64
+    let fieldsets = usdc_decode_compressed_ints_u32(data, mut fspos, num_fs)?
+
+    let .Some(p_pair) = sections.lookup("PATHS") else {
+        return .Err("USDC missing PATHS section")
+    }
+    let ppos = UsdcPos { pos: p_pair.0 }
+    let .Some(num_paths) = usdc_rd_u64(data, ppos.pos) else {
+        return .Err("truncated PATHS count")
+    }
+    ppos.pos = ppos.pos + 8u64
+    let .Some(num_encoded_paths) = usdc_rd_u64(data, ppos.pos) else {
+        return .Err("truncated PATHS encoded count")
+    }
+    ppos.pos = ppos.pos + 8u64
+    let path_indexes = usdc_decode_compressed_ints_u32(data, mut ppos, num_encoded_paths)?
+    let elem_tokens = usdc_decode_compressed_ints_i32(data, mut ppos, num_encoded_paths)?
+    let jumps = usdc_decode_compressed_ints_i32(data, mut ppos, num_encoded_paths)?
+
+    let empty_str: str = ""
+    let paths = Vec.filled<str>(num_paths, empty_str.clone())
+    if num_encoded_paths > 0u64 {
+        let stack = Vec.new<(u64, str)>()
+        stack.push((0u64, empty_str.clone()))
+        while !stack.is_empty() {
+            let top = stack.len() - 1u64
+            let item_opt = stack.get_cloned(top)
+            stack.truncate(top)
+            let .Some(item) = item_opt else {
+                break
+            }
+            let (idx, parent) = item
+            if idx >= num_encoded_paths {
+                continue
+            }
+            let p_idx = path_indexes[idx].to_u64()
+            let etok = elem_tokens[idx]
+            let is_prop = etok < 0i32
+            let tok_idx: u64 = if is_prop {
+                std.i32.wrapping_neg(etok).to_u32().to_u64()
+            } else {
+                etok.to_u32().to_u64()
+            }
+            let elem_opt = usdc_token(tokens.view_of(), tok_idx.to_u32())
+            let elem: str = elem_opt ?? ""
+            let full: str = ""
+            if idx == 0u64 {
+                full = "/"
+            } else if is_prop {
+                if parent == "/" {
+                    full = "/.${elem}"
+                } else {
+                    full = "${parent}.${elem}"
+                }
+            } else if parent == "/" {
+                full = "/${elem}"
+            } else {
+                full = "${parent}/${elem}"
+            }
+            if p_idx < paths.len() {
+                paths[p_idx] = full.clone()
+            }
+            let jump = jumps[idx]
+            if jump == -1i32 {
+                let .Some(next_child) = bl_checked_add(idx, 1u64) else {
+                    continue
+                }
+                stack.push((next_child, full))
+            } else if jump == 0i32 {
+                let .Some(next_sib) = bl_checked_add(idx, 1u64) else {
+                    continue
+                }
+                stack.push((next_sib, parent))
+            } else if jump > 0i32 {
+                let .Some(next_child) = bl_checked_add(idx, 1u64) else {
+                    continue
+                }
+                let .Some(next_sib) = bl_checked_add(idx, jump.to_u64()) else {
+                    continue
+                }
+                stack.push((next_sib, parent))
+                stack.push((next_child, full))
+            }
+        }
+    }
+
+    let .Some(sp_pair) = sections.lookup("SPECS") else {
+        return .Err("USDC missing SPECS section")
+    }
+    let sppos = UsdcPos { pos: sp_pair.0 }
+    let .Some(num_specs) = usdc_rd_u64(data, sppos.pos) else {
+        return .Err("truncated SPECS count")
+    }
+    sppos.pos = sppos.pos + 8u64
+    let spec_paths = usdc_decode_compressed_ints_u32(data, mut sppos, num_specs)?
+    let spec_fieldsets = usdc_decode_compressed_ints_u32(data, mut sppos, num_specs)?
+    let spec_types = usdc_decode_compressed_ints_u32(data, mut sppos, num_specs)?
+
+    let cf = UsdcCrate {
+        data: data,
+        minor_version: minor,
+        tokens: move tokens,
+        strings: move strings,
+        fields: move fields,
+        fieldsets: move fieldsets,
+    }
+    let stage = UsdStage.empty()
+    let mesh_map = Map.new<str, UsdMeshPrim>()
+    let mesh_paths = Vec.new<str>()
+    let mesh_children = Map.new<str, Vec<str>>()
+    let subset_map = Map.new<str, UsdGeomSubset>()
+    let subset_paths = Vec.new<str>()
+
+    for i in 0u64..num_specs {
+        let p_idx = spec_paths[i].to_u64()
+        if p_idx >= paths.len() {
+            continue
+        }
+        let path: str = paths[p_idx].clone()
+        let fs_idx = spec_fieldsets[i].to_u64()
+        let s_ty = spec_types[i]
+        if s_ty == USDC_SPEC_TYPE_PSEUDO_ROOT {
+            let entries = usdc_read_fieldset(cf, fs_idx)
+            for entry in entries {
+                let (fname, rep) = entry
+                if fname == "upAxis" {
+                    stage.up_axis = usdc_read_token_or_string(cf, rep)
+                }
+            }
+        } else if s_ty == USDC_SPEC_TYPE_PRIM {
+            let prim_type: Option<str> = .None
+            let children_rep: Option<u64> = .None
+            let entries = usdc_read_fieldset(cf, fs_idx)
+            for entry in entries {
+                let (fname, rep) = entry
+                if fname == "typeName" {
+                    prim_type = usdc_read_token_or_string(cf, rep)
+                } else if fname == "primChildren" {
+                    children_rep = .Some(rep)
+                }
+            }
+            if prim_type is .Some(pt) {
+                if pt == "Mesh" {
+                    let prim = UsdMeshPrim.empty()
+                    prim.path = path.clone()
+                    if !mesh_map.contains(path) {
+                        mesh_paths.push(path.clone())
+                    }
+                    let mkey = path.clone()
+                    mesh_map.insert(move mkey, move prim)
+                    if children_rep is .Some(rep) {
+                        let children = usdc_read_token_vector(cf, rep)
+                        mesh_children.insert(path.clone(), move children)
+                    }
+                } else if pt == "GeomSubset" {
+                    let leaf = usdc_last_component_trimmed(path)
+                    let sub = UsdGeomSubset.empty()
+                    sub.name = leaf
+                    if !subset_map.contains(path) {
+                        subset_paths.push(path.clone())
+                    }
+                    let skey = path.clone()
+                    subset_map.insert(move skey, move sub)
+                }
+            }
+        }
+    }
+
+    for i in 0u64..num_specs {
+        let s_ty = spec_types[i]
+        if s_ty != USDC_SPEC_TYPE_ATTRIBUTE && s_ty != USDC_SPEC_TYPE_RELATIONSHIP {
+            continue
+        }
+        let p_idx = spec_paths[i].to_u64()
+        if p_idx >= paths.len() {
+            continue
+        }
+        let full_path: str = paths[p_idx].clone()
+        let parts_opt = usdc_rsplit_once_byte(full_path, 46u8)
+        if parts_opt is .None {
+            continue
+        }
+        let .Some(parts) = parts_opt else {
+            continue
+        }
+        let (prim_path, attr_name) = parts
+        if subset_map.contains(prim_path) {
+            let subset_opt = subset_map.remove(prim_path)
+            if subset_opt is .None {
+                continue
+            }
+            let .Some(subset) = subset_opt else {
+                continue
+            }
+            let entries = usdc_read_fieldset(cf, spec_fieldsets[i].to_u64())
+            if s_ty == USDC_SPEC_TYPE_RELATIONSHIP && attr_name == "material:binding" {
+                for entry in entries {
+                    let (fname, rep) = entry
+                    if fname == "targetPaths" {
+                        let found = usdc_read_first_target_path(cf, rep, paths.view_of())
+                        subset.material_name = found
+                    }
+                }
+            } else if s_ty == USDC_SPEC_TYPE_ATTRIBUTE {
+                if attr_name == "elementType" {
+                    for entry in entries {
+                        let (fname, rep) = entry
+                        if fname == "default" {
+                            subset.element_type = usdc_read_token_or_string(cf, rep)
+                        }
+                    }
+                } else if attr_name == "familyName" {
+                    for entry in entries {
+                        let (fname, rep) = entry
+                        if fname == "default" {
+                            subset.family_name = usdc_read_token_or_string(cf, rep)
+                        }
+                    }
+                } else if attr_name == "indices" {
+                    let type_name: Option<str> = .None
+                    let default_rep: Option<u64> = .None
+                    let ts_rep: Option<u64> = .None
+                    for entry in entries {
+                        let (fname, rep) = entry
+                        if fname == "typeName" {
+                            type_name = usdc_read_token_or_string(cf, rep)
+                        } else if fname == "default" {
+                            default_rep = .Some(rep)
+                        } else if fname == "timeSamples" {
+                            ts_rep = .Some(rep)
+                        }
+                    }
+                    if default_rep is .Some(rep) {
+                        let val_opt = usdc_read_value(cf, rep, type_name)?
+                        if val_opt is .Some(val) {
+                            subset.indices.default = .Some(val)
+                        }
+                    }
+                    if ts_rep is .Some(rep) {
+                        let samples = usdc_read_time_samples(cf, rep, type_name)?
+                        if !samples.is_empty() {
+                            subset.indices.time_samples = samples
+                        }
+                    }
+                }
+            }
+            let skey = prim_path.clone()
+            subset_map.insert(move skey, move subset)
+            continue
+        }
+        if s_ty != USDC_SPEC_TYPE_ATTRIBUTE {
+            continue
+        }
+        if !mesh_map.contains(prim_path) {
+            continue
+        }
+        if attr_name == "orientation" {
+            let mesh_opt = mesh_map.remove(prim_path)
+            if mesh_opt is .None {
+                continue
+            }
+            let .Some(mesh) = mesh_opt else {
+                continue
+            }
+            let entries = usdc_read_fieldset(cf, spec_fieldsets[i].to_u64())
+            for entry in entries {
+                let (fname, rep) = entry
+                if fname == "default" {
+                    mesh.orientation = usdc_read_token_or_string(cf, rep)
+                }
+            }
+            let mkey = prim_path.clone()
+            mesh_map.insert(move mkey, move mesh)
+            continue
+        }
+        if !usdc_is_relevant_attr(attr_name) {
+            continue
+        }
+        let entries = usdc_read_fieldset(cf, spec_fieldsets[i].to_u64())
+        let type_name: Option<str> = .None
+        let interp: Option<UsdInterpolation> = .None
+        let default_rep: Option<u64> = .None
+        let ts_rep: Option<u64> = .None
+        for entry in entries {
+            let (fname, rep) = entry
+            if fname == "typeName" {
+                type_name = usdc_read_token_or_string(cf, rep)
+            } else if fname == "interpolation" {
+                let s_opt = usdc_read_token_or_string(cf, rep)
+                if s_opt is .Some(s) {
+                    interp = .Some(UsdInterpolation.from_str(s))
+                }
+            } else if fname == "default" {
+                default_rep = .Some(rep)
+            } else if fname == "timeSamples" {
+                ts_rep = .Some(rep)
+            }
+        }
+        let mesh_opt = mesh_map.remove(prim_path)
+        if mesh_opt is .None {
+            continue
+        }
+        let .Some(mesh) = mesh_opt else {
+            continue
+        }
+        let existing = mesh.attrs.lookup(attr_name.clone())
+        let attr_entry = existing ?? UsdAttr.empty()
+        if interp is .Some(ival) {
+            attr_entry.interpolation = .Some(ival)
+        }
+        if default_rep is .Some(rep) {
+            let val_opt = usdc_read_value(cf, rep, type_name)?
+            if val_opt is .Some(val) {
+                attr_entry.default = .Some(val)
+            }
+        }
+        if ts_rep is .Some(rep) {
+            let samples = usdc_read_time_samples(cf, rep, type_name)?
+            if !samples.is_empty() {
+                attr_entry.time_samples = samples
+            }
+        }
+        mesh.attrs.insert(attr_name.clone(), move attr_entry)
+        let mkey = prim_path.clone()
+        mesh_map.insert(move mkey, move mesh)
+    }
+
+    mesh_paths.sort()
+    for mi in 0u64..mesh_paths.len() {
+        let mesh_path = mesh_paths[mi].clone()
+        let children_opt = mesh_children.lookup(mesh_path.clone())
+        if children_opt is .Some(children) {
+            let mesh_opt = mesh_map.remove(mesh_path.clone())
+            if mesh_opt is .Some(mesh) {
+                for child in children {
+                    let full = "${mesh_path}/${child}"
+                    let sub_opt = subset_map.remove(full)
+                    if sub_opt is .Some(subset) {
+                        mesh.subsets.push(subset)
+                    }
+                }
+                mesh_map.insert(mesh_path.clone(), move mesh)
+            }
+        }
+    }
+    subset_paths.sort()
+    for si in 0u64..subset_paths.len() {
+        let sub_path = subset_paths[si].clone()
+        if !subset_map.contains(sub_path.clone()) {
+            continue
+        }
+        let parent_opt = usdc_rsplit_once_byte(sub_path, 47u8)
+        if parent_opt is .Some(parts) {
+            let (parent_path, _) = parts
+            if mesh_map.contains(parent_path.clone()) {
+                let sub_opt = subset_map.remove(sub_path.clone())
+                if sub_opt is .Some(subset) {
+                    let mesh_opt = mesh_map.remove(parent_path.clone())
+                    if mesh_opt is .Some(mesh) {
+                        mesh.subsets.push(subset)
+                        mesh_map.insert(parent_path.clone(), move mesh)
+                    }
+                }
+            }
+        }
+    }
+    for mi in 0u64..mesh_paths.len() {
+        let mp = mesh_paths[mi].clone()
+        let mesh_opt = mesh_map.remove(mp)
+        if mesh_opt is .Some(mesh) {
+            stage.meshes.push(mesh)
+        }
+    }
+    return .Ok(stage)
+}

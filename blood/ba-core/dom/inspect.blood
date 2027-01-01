@@ -1,0 +1,3079 @@
+//! Scene inspection over the native DOM and the evaluated BSG1 snapshot.
+//!
+//! This replaces the Blender shim's inspect hooks: `ba_scene_inspect_json`,
+//! `inspect_op_json` (scene_full / scene_overview / object_detail / validate_facts),
+//! and `ba_external_paths_json`.
+
+namespace ba_core.dom
+
+priv const din_COLLECTION_HIDE_RENDER: i64 = 8i64
+
+priv fn din_jd(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) {
+        return ba_core.j_null()
+    }
+    let out: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    return ba_core.j_f64(out)
+}
+
+priv fn din_jf(v: f32) -> std.json.Value {
+    return din_jd(v.to_f64())
+}
+
+priv fn din_arr3(v: [f32; 3]) -> std.json.Value {
+    return ba_core.j_f32_3(v)
+}
+
+priv fn din_arr4(v: [f32; 4]) -> std.json.Value {
+    return ba_core.j_f32_4(v)
+}
+
+priv fn din_btree_obj(move m: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let pairs = m.entries_cloned()
+    return ba_core.j_obj(move pairs)
+}
+
+priv fn din_btree_extend(mut dst: std.BTreeMap<str, std.json.Value>, src: std.BTreeMap<str, std.json.Value>) {
+    let entries = src.entries_cloned()
+    for pair in move entries {
+        let k: str = pair.0
+        let v: std.json.Value = pair.1
+        dst.insert(move k, move v)
+    }
+}
+
+priv fn din_find_camera(blend: ba_blend.Blend, old: u64) -> Option<ba_blend.Camera> {
+    let cams = blend.cameras()
+    let i: u64 = 0u64
+    while i < cams.len() {
+        if cams[i].old == old {
+            return .Some(cams[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn din_find_light(blend: ba_blend.Blend, old: u64) -> Option<ba_blend.Light> {
+    let lights = blend.lights()
+    let i: u64 = 0u64
+    while i < lights.len() {
+        if lights[i].old == old {
+            return .Some(lights[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn din_scene_value(eng: NativeEngine) -> Result<ba_blend.Value, ShimError> from { eng } {
+    let handle = eng.active_scene()?
+    return eng.value(handle)
+}
+
+priv fn din_name_of_old(file: ba_blend.Blend, old: u64) -> Option<str> {
+    if old == 0u64 {
+        return .None
+    }
+    match file.get(old) {
+        .Some(v) => {
+            let name = v.id_name()
+            if name.is_empty() {
+                return .None
+            }
+            return .Some(name)
+        }
+        .None => return .None
+    }
+}
+
+priv fn din_collection_values(file: ba_blend.Blend) -> Vec<ba_blend.Value> {
+    let out = Vec.new<ba_blend.Value>()
+    let ids = file.ids("GR")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let v = ids[i]
+        if v.ty == "Collection" || v.ty == "Group" {
+            out.push(v)
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn din_object_type_name(kind: str) -> str {
+    return kind.clone()
+}
+
+// ---------------------------------------------------------------------------
+// ID properties
+// ---------------------------------------------------------------------------
+
+priv fn din_idprop_type(v: ba_blend.Value) -> i64 {
+    return v.int("type")
+}
+
+priv fn din_idprop_array_json(prop: ba_blend.Value, subtype: i64) -> Option<Vec<std.json.Value>> {
+    let len_raw = prop.int("len")
+    if len_raw < 0i64 {
+        return .None
+    }
+    let len = len_raw.to_u64()
+    if len == 0u64 {
+        return .Some(Vec.new<std.json.Value>())
+    }
+    let data: [u8] = match prop.data_bytes("data.pointer") {
+        .Some(d) => d
+        .None => return .None
+    }
+    let endian = prop.file.header.endian
+    let elem_bytes: u64 = match subtype {
+        1i64 | 2i64 => 4u64
+        8i64 => 8u64
+        10i64 => 1u64
+        _ => return .None
+    }
+    if data.len() / elem_bytes < len {
+        return .None
+    }
+    let out = Vec.with_capacity<std.json.Value>(len)
+    match subtype {
+        1i64 => {
+            let i: u64 = 0u64
+            while i < len {
+                let off = i * 4u64
+                let raw: [u8; 4] = [data[off], data[off + 1u64], data[off + 2u64], data[off + 3u64]]
+                out.push(ba_core.j_i32(endian.u32(raw).to_i32()))
+                i = i + 1u64
+            }
+        }
+        10i64 => {
+            let i: u64 = 0u64
+            while i < len {
+                out.push(ba_core.j_bool(data[i] != 0u8))
+                i = i + 1u64
+            }
+        }
+        2i64 => {
+            let i: u64 = 0u64
+            while i < len {
+                let off = i * 4u64
+                let raw: [u8; 4] = [data[off], data[off + 1u64], data[off + 2u64], data[off + 3u64]]
+                out.push(din_jf(endian.f32(raw)))
+                i = i + 1u64
+            }
+        }
+        8i64 => {
+            let i: u64 = 0u64
+            while i < len {
+                let off = i * 8u64
+                let raw: [u8; 8] = [
+                    data[off], data[off + 1u64], data[off + 2u64], data[off + 3u64],
+                    data[off + 4u64], data[off + 5u64], data[off + 6u64], data[off + 7u64],
+                ]
+                out.push(din_jd(std.f64.from_bits(endian.u64(raw))))
+                i = i + 1u64
+            }
+        }
+        _ => return .None
+    }
+    if out.len() != len {
+        return .None
+    }
+    return .Some(out)
+}
+
+priv fn din_idprop_double(prop: ba_blend.Value) -> f64 {
+    if prop.field("data.val") is .Some(a) {
+        if prop.field("data.val2") is .Some(b) {
+            let ab = a.data
+            let bb = b.data
+            if ab.len() == 4u64 && bb.len() == 4u64 {
+                let bits: [u8; 8] = [
+                    ab[0u64], ab[1u64], ab[2u64], ab[3u64],
+                    bb[0u64], bb[1u64], bb[2u64], bb[3u64],
+                ]
+                return std.f64.from_bits(prop.file.header.endian.u64(bits))
+            }
+        }
+    }
+    return prop.float("data.val").to_f64()
+}
+
+priv fn din_idprop_string(prop: ba_blend.Value) -> str {
+    let bytes: [u8] = match prop.data_bytes("data.pointer") {
+        .Some(b) => b
+        .None => return ""
+    }
+    let end: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0u8 {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    return std.text.from_utf8_lossy(bytes[0u64..end])
+}
+
+priv fn din_idprop_id_name(prop: ba_blend.Value) -> Option<str> {
+    let old = prop.ptr("data.pointer")
+    if old == 0u64 {
+        return .None
+    }
+    match prop.get(old) {
+        .Some(v) => {
+            let name = v.id_name()
+            if name.is_empty() {
+                return .None
+            }
+            return .Some(name)
+        }
+        .None => return .None
+    }
+}
+
+priv fn din_idprop_json(prop: ba_blend.Value) -> Option<std.json.Value> {
+    match din_idprop_type(prop) {
+        1i64 => return .Some(ba_core.j_i64(prop.int("data.val")))
+        2i64 => return .Some(din_jf(prop.float("data.val")))
+        8i64 => return .Some(din_jd(din_idprop_double(prop)))
+        10i64 => return .Some(ba_core.j_bool(prop.int("data.val") != 0i64))
+        0i64 => return .Some(ba_core.j_str(din_idprop_string(prop)))
+        7i64 => {
+            match din_idprop_id_name(prop) {
+                .Some(name) => return .Some(ba_core.j_str(name))
+                .None => return .Some(ba_core.j_null())
+            }
+        }
+        5i64 => {
+            let subtype = prop.int("subtype")
+            if subtype == 1i64 || subtype == 2i64 || subtype == 8i64 || subtype == 10i64 {
+                match din_idprop_array_json(prop, subtype) {
+                    .Some(values) => return .Some(ba_core.j_arr(move values))
+                    .None => return .None
+                }
+            }
+            return .None
+        }
+        _ => return .None
+    }
+}
+
+priv fn din_subtype_name(code: i32) -> str {
+    match code {
+        1i32 => "UNSIGNED"
+        2i32 => "PERCENTAGE"
+        3i32 => "FACTOR"
+        4i32 => "ANGLE"
+        5i32 => "TIME"
+        6i32 => "DISTANCE"
+        7i32 => "PIXEL"
+        8i32 => "VELOCITY"
+        9i32 => "ACCELERATION"
+        10i32 => "COLOR"
+        11i32 => "COLOR_GAMMA"
+        12i32 => "TRANSLATION"
+        13i32 => "DIRECTION"
+        14i32 => "QUATERNION"
+        15i32 => "EULER"
+        16i32 => "AXISANGLE"
+        17i32 => "XYZ"
+        _ => "NONE"
+    }
+}
+
+priv fn din_field_f64(v: ba_blend.Value, path: str) -> Option<f64> {
+    let field = match v.field(path) {
+        .Some(f) => f
+        .None => return .None
+    }
+    let bytes = field.data
+    let endian = v.file.header.endian
+    if bytes.len() == 8u64 {
+        let raw: [u8; 8] = [
+            bytes[0u64], bytes[1u64], bytes[2u64], bytes[3u64],
+            bytes[4u64], bytes[5u64], bytes[6u64], bytes[7u64],
+        ]
+        return .Some(std.f64.from_bits(endian.u64(raw)))
+    }
+    if bytes.len() == 4u64 {
+        let raw: [u8; 4] = [bytes[0u64], bytes[1u64], bytes[2u64], bytes[3u64]]
+        return .Some(endian.f32(raw).to_f64())
+    }
+    return .None
+}
+
+priv fn din_idprop_with_ui(prop: ba_blend.Value) -> Option<std.json.Value> {
+    let ty = din_idprop_type(prop)
+    let entry = std.BTreeMap.new<str, std.json.Value>()
+    let type_name: str = ""
+    match ty {
+        1i64 => {
+            entry.insert("value", ba_core.j_i64(prop.int("data.val")))
+            type_name = "INT"
+        }
+        2i64 => {
+            entry.insert("value", din_jf(prop.float("data.val")))
+            type_name = "FLOAT"
+        }
+        8i64 => {
+            entry.insert("value", din_jd(din_idprop_double(prop)))
+            type_name = "FLOAT"
+        }
+        10i64 => {
+            entry.insert("value", ba_core.j_bool(prop.int("data.val") != 0i64))
+            type_name = "BOOL"
+        }
+        0i64 => {
+            entry.insert("value", ba_core.j_str(din_idprop_string(prop)))
+            type_name = "STRING"
+        }
+        7i64 => {
+            let value: std.json.Value = match din_idprop_id_name(prop) {
+                .Some(name) => ba_core.j_str(name)
+                .None => ba_core.j_null()
+            }
+            entry.insert("value", move value)
+            type_name = "ID"
+        }
+        5i64 => {
+            let subtype = prop.int("subtype")
+            if subtype == 8i64 || subtype == 2i64 || subtype == 1i64 {
+                match din_idprop_array_json(prop, subtype) {
+                    .Some(values) => {
+                        entry.insert("value", ba_core.j_arr(move values))
+                    }
+                    .None => return .None
+                }
+            } else {
+                return .None
+            }
+            if subtype == 1i64 {
+                type_name = "INT_ARRAY"
+            } else if subtype == 2i64 || subtype == 8i64 {
+                type_name = "FLOAT_ARRAY"
+            } else {
+                return .None
+            }
+        }
+        _ => return .None
+    }
+    entry.insert("type", ba_core.j_str(type_name))
+    if prop.follow("ui_data") is .Some(ui) {
+        if ui.ty.len() > 0u64 {
+            let prefix: str = if ui.ty == "IDPropertyUIData" { "" } else { "base." }
+            let description = ui.string("${prefix}description")
+            if !description.is_empty() {
+                entry.insert("description", ba_core.j_str(description))
+            }
+            let subtype = ui.int("${prefix}rna_subtype").to_i32()
+            entry.insert("subtype", ba_core.j_str(din_subtype_name(subtype)))
+            let prop_subtype = prop.int("subtype")
+            let is_float = ty == 8i64 || ty == 2i64 || (ty == 5i64 && (prop_subtype == 2i64 || prop_subtype == 8i64))
+            let is_int = ty == 1i64 || (ty == 5i64 && prop_subtype == 1i64)
+            if is_float {
+                if din_field_f64(ui, "min") is .Some(v) {
+                    entry.insert("min", din_jd(v))
+                }
+                if din_field_f64(ui, "max") is .Some(v) {
+                    entry.insert("max", din_jd(v))
+                }
+                if din_field_f64(ui, "soft_min") is .Some(v) {
+                    entry.insert("soft_min", din_jd(v))
+                }
+                if din_field_f64(ui, "soft_max") is .Some(v) {
+                    entry.insert("soft_max", din_jd(v))
+                }
+                if ui.field("step") is .Some(_) {
+                    entry.insert("step", din_jf(ui.float("step")))
+                }
+                if ui.field("precision") is .Some(_) {
+                    entry.insert("precision", ba_core.j_i64(ui.int("precision")))
+                }
+                if ty != 5i64 {
+                    if din_field_f64(ui, "default_value") is .Some(v) {
+                        entry.insert("default", din_jd(v))
+                    }
+                }
+            } else if is_int {
+                if ui.field("min") is .Some(_) {
+                    entry.insert("min", ba_core.j_i64(ui.int("min")))
+                }
+                if ui.field("max") is .Some(_) {
+                    entry.insert("max", ba_core.j_i64(ui.int("max")))
+                }
+                if ui.field("soft_min") is .Some(_) {
+                    entry.insert("soft_min", ba_core.j_i64(ui.int("soft_min")))
+                }
+                if ui.field("soft_max") is .Some(_) {
+                    entry.insert("soft_max", ba_core.j_i64(ui.int("soft_max")))
+                }
+                if ui.field("step") is .Some(_) {
+                    entry.insert("step", ba_core.j_i64(ui.int("step")))
+                }
+                if ty != 5i64 {
+                    if ui.field("default_value") is .Some(_) {
+                        entry.insert("default", ba_core.j_i64(ui.int("default_value")))
+                    }
+                }
+            }
+        }
+    }
+    return .Some(din_btree_obj(move entry))
+}
+
+priv fn din_id_property_group(id: ba_blend.Value) -> Option<ba_blend.Value> {
+    if id.follow("id.properties") is .Some(root) {
+        if root.ty == "IDProperty" && din_idprop_type(root) == 6i64 {
+            return .Some(root)
+        }
+    }
+    if id.follow("properties") is .Some(root) {
+        if root.ty == "IDProperty" && din_idprop_type(root) == 6i64 {
+            return .Some(root)
+        }
+    }
+    return .None
+}
+
+priv fn din_idprop_members(group: ba_blend.Value) -> Vec<ba_blend.Value> {
+    let out = Vec.new<ba_blend.Value>()
+    let items = group.list("data.group")
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].ty == "IDProperty" {
+            out.push(items[i])
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn din_idprop_value_map(root: Option<ba_blend.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    let group = match root {
+        .Some(r) => r
+        .None => return out
+    }
+    let members = din_idprop_members(group)
+    let i: u64 = 0u64
+    while i < members.len() {
+        let prop = members[i]
+        let name = prop.string("name")
+        if !name.is_empty() && name != "_RNA_UI" {
+            match din_idprop_json(prop) {
+                .Some(value) => {
+                    out.insert(name.clone(), move value)
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn din_idprop_ui_map(root: Option<ba_blend.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    let group = match root {
+        .Some(r) => r
+        .None => return out
+    }
+    let members = din_idprop_members(group)
+    let i: u64 = 0u64
+    while i < members.len() {
+        let prop = members[i]
+        let name = prop.string("name")
+        if !name.is_empty() && name != "_RNA_UI" {
+            match din_idprop_with_ui(prop) {
+                .Some(value) => {
+                    out.insert(name.clone(), move value)
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn din_object_custom_props(raw: Option<ba_blend.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let group: Option<ba_blend.Value> = match raw {
+        .Some(r) => din_id_property_group(r)
+        .None => .None
+    }
+    return din_idprop_value_map(group)
+}
+
+priv fn din_object_custom_props_ui(raw: Option<ba_blend.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let group: Option<ba_blend.Value> = match raw {
+        .Some(r) => din_id_property_group(r)
+        .None => .None
+    }
+    return din_idprop_ui_map(group)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot queries
+// ---------------------------------------------------------------------------
+
+priv fn din_scene_members(file: ba_blend.Blend, scene: ba_blend.Value) -> Option<Set<u64>> {
+    let out = Set.new<u64>()
+    if scene.field("master_collection") is .None {
+        if scene.field("base") is .None {
+            return .None
+        }
+        let bases = scene.list("base")
+        let i: u64 = 0u64
+        while i < bases.len() {
+            let old = bases[i].ptr("object")
+            if old != 0u64 {
+                let _ = out.insert(old)
+            }
+            i = i + 1u64
+        }
+        return .Some(out)
+    }
+    let master = match scene.follow("master_collection") {
+        .Some(m) => m
+        .None => return .None
+    }
+    let pending = Vec.new<ba_blend.Value>()
+    pending.push(master)
+    let visited = Set.new<u64>()
+    let block_count = file.blocks_vec().len()
+    let twice: u64 = if block_count > (std.u64.MAX / 2u64) { std.u64.MAX } else { block_count * 2u64 }
+    let budget: u64 = if twice > 64u64 { twice } else { 64u64 }
+    while pending.len() > 0u64 {
+        let collection = match pending.try_pop() {
+            .Some(c) => c
+            .None => break
+        }
+        if budget == 0u64 || !visited.insert(collection.old) {
+            continue
+        }
+        budget = budget - 1u64
+        if collection.ty != "Collection" {
+            return .None
+        }
+        let links = collection.list("gobject")
+        let li: u64 = 0u64
+        while li < links.len() {
+            let old = links[li].ptr("ob")
+            if old != 0u64 {
+                let _ = out.insert(old)
+            }
+            li = li + 1u64
+        }
+        let children = collection.list("children")
+        let ci: u64 = 0u64
+        while ci < children.len() {
+            let child = children[ci]
+            let child_old = child.ptr("collection")
+            if child_old != 0u64 {
+                match file.get(child_old) {
+                    .Some(c) => pending.push(c)
+                    .None => {}
+                }
+            }
+            ci = ci + 1u64
+        }
+    }
+    return .Some(out)
+}
+
+priv fn din_snapshot_entities_map(
+    file: ba_blend.Blend,
+    scene: Option<ba_blend.Value>,
+    snapshot: ba_scene_graph.Snapshot,
+) -> Map<u64, ba_scene_graph.Entity> {
+    let by_name = Map.new<str, ba_scene_graph.Entity>()
+    let ents = ba_core.scene.entities(snapshot)
+    let ei: u64 = 0u64
+    while ei < ents.len() {
+        let entity = ents[ei].clone()
+        if snapshot.bytes(entity.name) is .Some(bytes) {
+            match ba_core.scene.decode_string(bytes, "entity") {
+                .Ok(name) => {
+                    if !name.is_empty() {
+                        if !by_name.contains(name) {
+                            by_name.insert(name.clone(), entity.clone())
+                        }
+                    }
+                }
+                .Err(_e) => {}
+            }
+        }
+        ei = ei + 1u64
+    }
+    let restrict: bool = false
+    let members = Set.new<u64>()
+    if scene is .Some(sc) {
+        match din_scene_members(file, sc) {
+            .Some(m) => {
+                restrict = true
+                members = m
+            }
+            .None => {}
+        }
+    }
+    let out = Map.new<u64, ba_scene_graph.Entity>()
+    let objects = file.objects()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let object = objects[oi].clone()
+        if restrict && !members.contains(object.old) {
+            oi = oi + 1u64
+            continue
+        }
+        match by_name.lookup(object.name) {
+            .Some(entity) => {
+                out.insert(object.old, move entity)
+            }
+            .None => {}
+        }
+        oi = oi + 1u64
+    }
+    return out
+}
+
+priv fn din_transform_point(affine: [f32; 12], p: [f32; 3]) -> [f32; 3] {
+    return [
+        affine[0u64] * p[0u64] + affine[1u64] * p[1u64] + affine[2u64] * p[2u64] + affine[3u64],
+        affine[4u64] * p[0u64] + affine[5u64] * p[1u64] + affine[6u64] * p[2u64] + affine[7u64],
+        affine[8u64] * p[0u64] + affine[9u64] * p[1u64] + affine[10u64] * p[2u64] + affine[11u64],
+    ]
+}
+
+priv fn din_affine_from_object(o: ba_blend.Object) -> [f32; 12] {
+    let m = o.matrix_world
+    let out: [f32; 12] = [0.0f32; 12]
+    let r: u64 = 0u64
+    while r < 3u64 {
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let val: f32 = if c < 3u64 { m[c][r] } else { m[3u64][r] }
+            out[r * 4u64 + c] = val
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    return out
+}
+
+priv fn din_affine_json(t: [f32; 12]) -> std.json.Value {
+    let rows = Vec.with_capacity<std.json.Value>(4u64)
+    let r: u64 = 0u64
+    while r < 3u64 {
+        rows.push(ba_core.j_f32_4([t[r * 4u64], t[r * 4u64 + 1u64], t[r * 4u64 + 2u64], t[r * 4u64 + 3u64]]))
+        r = r + 1u64
+    }
+    rows.push(ba_core.j_f64_4([0.0f64, 0.0f64, 0.0f64, 1.0f64]))
+    return ba_core.j_arr(move rows)
+}
+
+priv fn din_snapshot_bbox(snapshot: ba_scene_graph.Snapshot, entity: ba_scene_graph.Entity) -> Option<([f32; 3], [f32; 3])> {
+    let view = match snapshot.mesh_view(entity.geometry) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if view.positions.len() == 0u64 {
+        return .None
+    }
+    let min: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let i: u64 = 0u64
+    while i < view.positions.len() {
+        let p = match view.position(i) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let w = din_transform_point(entity.transform, p)
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            min[axis] = std.f32.min(min[axis], w[axis])
+            max[axis] = std.f32.max(max[axis], w[axis])
+            axis = axis + 1u64
+        }
+        i = i + 1u64
+    }
+    let all_finite: bool = true
+    let a: u64 = 0u64
+    while a < 3u64 {
+        if !std.f32.is_finite(min[a]) || !std.f32.is_finite(max[a]) {
+            all_finite = false
+        }
+        a = a + 1u64
+    }
+    if all_finite {
+        return .Some((min, max))
+    }
+    return .None
+}
+
+priv fn din_dom_mesh_bbox(file: ba_blend.Blend, object: ba_blend.Object) -> Option<([f32; 3], [f32; 3])> {
+    if object.kind != "MESH" || object.data == 0u64 {
+        return .None
+    }
+    let mesh = match file.mesh(object.data) {
+        .Ok(m) => m
+        .Err(_e) => return .None
+    }
+    if mesh.positions.len() == 0u64 {
+        return .None
+    }
+    let affine = din_affine_from_object(object)
+    let min: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let i: u64 = 0u64
+    while i < mesh.positions.len() {
+        let w = din_transform_point(affine, mesh.positions[i])
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            min[axis] = std.f32.min(min[axis], w[axis])
+            max[axis] = std.f32.max(max[axis], w[axis])
+            axis = axis + 1u64
+        }
+        i = i + 1u64
+    }
+    return .Some((min, max))
+}
+
+priv fn din_world_bbox_json(
+    file: ba_blend.Blend,
+    snapshot: ba_scene_graph.Snapshot,
+    snap_map: Map<u64, ba_scene_graph.Entity>,
+    object: ba_blend.Object,
+) -> Option<std.json.Value> {
+    let bbox_opt: Option<([f32; 3], [f32; 3])> = match snap_map.lookup(object.old) {
+        .Some(entity) => match din_snapshot_bbox(snapshot, entity) {
+            .Some(b) => .Some(b)
+            .None => .None
+        }
+        .None => .None
+    }
+    let bbox = match bbox_opt {
+        .Some(b) => b
+        .None => match din_dom_mesh_bbox(file, object) {
+            .Some(b) => b
+            .None => return .None
+        }
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("min", din_arr3(bbox.0)))
+    pairs.push(("max", din_arr3(bbox.1)))
+    return .Some(ba_core.j_obj(move pairs))
+}
+
+priv fn din_world_matrix_json(
+    _snapshot: ba_scene_graph.Snapshot,
+    snap_map: Map<u64, ba_scene_graph.Entity>,
+    object: ba_blend.Object,
+) -> std.json.Value {
+    match snap_map.lookup(object.old) {
+        .Some(entity) => return din_affine_json(entity.transform)
+        .None => {}
+    }
+    return din_affine_json(din_affine_from_object(object))
+}
+
+// ---------------------------------------------------------------------------
+// Animation / drivers
+// ---------------------------------------------------------------------------
+
+priv fn din_constraint_type_name(kind: i64) -> str {
+    match kind {
+        1i64 => "CHILD_OF"
+        2i64 => "TRACK_TO"
+        3i64 => "IK"
+        4i64 => "FOLLOW_PATH"
+        5i64 => "LIMIT_ROTATION"
+        6i64 => "LIMIT_LOCATION"
+        7i64 => "LIMIT_SCALE"
+        8i64 => "COPY_ROTATION"
+        9i64 => "COPY_LOCATION"
+        10i64 => "COPY_SCALE"
+        11i64 => "STRETCH_TO"
+        21i64 => "DAMPED_TRACK"
+        23i64 => "COPY_TRANSFORMS"
+        _ => "OTHER"
+    }
+}
+
+priv fn din_constraints_json(file: ba_blend.Blend, raw: Option<ba_blend.Value>) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let raw_value = match raw {
+        .Some(r) => r
+        .None => return out
+    }
+    let constraints = match ba_blend.pose_constraints(raw_value) {
+        .Ok(c) => c
+        .Err(_e) => return out
+    }
+    let i: u64 = 0u64
+    while i < constraints.len() {
+        let c = constraints[i].clone()
+        let target: std.json.Value = match din_name_of_old(file, c.target) {
+            .Some(name) => ba_core.j_str(name)
+            .None => ba_core.j_null()
+        }
+        let subtarget: std.json.Value = if c.subtarget.is_empty() {
+            ba_core.j_null()
+        } else {
+            ba_core.j_str(c.subtarget)
+        }
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+        pairs.push(("name", ba_core.j_str(c.name)))
+        pairs.push(("type", ba_core.j_str(din_constraint_type_name(c.kind.to_i64()))))
+        pairs.push(("target", move target))
+        pairs.push(("subtarget", move subtarget))
+        pairs.push(("influence", din_jf(c.influence)))
+        pairs.push(("mute", ba_core.j_bool((c.flags & 1i32) != 0i32)))
+        out.push(ba_core.j_obj(move pairs))
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn din_id_collection_name(code: str) -> str {
+    match code {
+        "OB" => "objects"
+        "ME" => "meshes"
+        "MA" => "materials"
+        "CA" => "cameras"
+        "LA" => "lights"
+        "WO" => "worlds"
+        "AR" => "armatures"
+        "AC" => "actions"
+        "IM" => "images"
+        "GR" => "collections"
+        "KE" => "shape_keys"
+        "NT" => "node_groups"
+        _ => "datablocks"
+    }
+}
+
+priv fn din_driver_var_type_name(ty: i64) -> str {
+    match ty {
+        0i64 => "SINGLE_PROP"
+        1i64 => "ROTATION_DIFF"
+        2i64 => "LOC_DIFF"
+        3i64 => "TRANSFORMS"
+        4i64 => "CONTEXT_PROP"
+        _ => "SINGLE_PROP"
+    }
+}
+
+priv fn din_driver_target_id_type(idtype: i64) -> str {
+    let u = idtype.to_u64() & 0xFFFFu64
+    match u {
+        0x454Du64 => "MESH"
+        0x5543u64 => "CURVE"
+        0x424Du64 => "META"
+        0x414Du64 => "MATERIAL"
+        0x4554u64 => "TEXTURE"
+        0x4D49u64 => "IMAGE"
+        0x544Cu64 => "LATTICE"
+        0x414Cu64 => "LIGHT"
+        0x4143u64 => "CAMERA"
+        0x454Bu64 => "KEY"
+        0x4F57u64 => "WORLD"
+        0x4353u64 => "SCENE"
+        0x5241u64 => "ARMATURE"
+        0x4341u64 => "ACTION"
+        0x5247u64 => "COLLECTION"
+        0x544Eu64 => "NODETREE"
+        _ => "OBJECT"
+    }
+}
+
+priv fn din_driver_variables_json(driver: ba_blend.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let vars = driver.list("variables")
+    let vi: u64 = 0u64
+    while vi < vars.len() {
+        let var = vars[vi]
+        if var.ty != "DriverVar" {
+            vi = vi + 1u64
+            continue
+        }
+        let vtype = var.int("type")
+        let targets = Vec.new<std.json.Value>()
+        if var.field("targets") is .Some(targets_field) {
+            let count_raw = var.int("num_targets")
+            let count: u64 = if count_raw < 0i64 {
+                0u64
+            } else if count_raw > 8i64 {
+                8u64
+            } else {
+                count_raw.to_u64()
+            }
+            let i: u64 = 0u64
+            while i < count {
+                let t = match targets_field.at(i) {
+                    .Some(v) => v
+                    .None => break
+                }
+                let id: std.json.Value = match t.follow("id") {
+                    .Some(idv) => {
+                        let nm = idv.id_name()
+                        if nm.is_empty() {
+                            ba_core.j_null()
+                        } else {
+                            ba_core.j_str(nm)
+                        }
+                    }
+                    .None => ba_core.j_null()
+                }
+                let path = t.string("rna_path")
+                let td = std.BTreeMap.new<str, std.json.Value>()
+                td.insert("id_type", ba_core.j_str(din_driver_target_id_type(t.int("idtype"))))
+                td.insert("id", move id)
+                if vtype == 0i64 || vtype == 4i64 {
+                    if vtype == 4i64 {
+                        td.insert("context_property", ba_core.j_str(""))
+                    }
+                    td.insert("data_path", ba_core.j_str(path))
+                } else if vtype == 1i64 {
+                    td.insert("bone_target", ba_core.j_str(t.string("pchan_name")))
+                    td.insert("transform_type", ba_core.j_str(""))
+                    td.insert("transform_space", ba_core.j_str(""))
+                } else if vtype == 3i64 {
+                    td.insert("bone_target", ba_core.j_str(t.string("pchan_name")))
+                    td.insert("transform_space", ba_core.j_str(""))
+                } else {
+                    td.insert("bone_target", ba_core.j_str(t.string("pchan_name")))
+                }
+                td.insert("is_valid", ba_core.j_bool((t.int("flag") & 4i64) == 0i64))
+                targets.push(din_btree_obj(move td))
+                i = i + 1u64
+            }
+        }
+        let var_valid = (var.int("flag") & 5i64) == 0i64
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+        pairs.push(("name", ba_core.j_str(var.string("name"))))
+        pairs.push(("type", ba_core.j_str(din_driver_var_type_name(vtype))))
+        pairs.push(("is_valid", ba_core.j_bool(var_valid)))
+        pairs.push(("targets", ba_core.j_arr(move targets)))
+        out.push(ba_core.j_obj(move pairs))
+        vi = vi + 1u64
+    }
+    return out
+}
+
+priv fn din_drivers_json(_file: ba_blend.Blend, id: Option<ba_blend.Value>, source: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let id_value = match id {
+        .Some(v) => v
+        .None => return out
+    }
+    let adt = match id_value.follow("adt") {
+        .Some(a) => {
+            if a.ty == "AnimData" { a } else { return out }
+        }
+        .None => return out
+    }
+    let full_name = id_value.string(if id_value.ty == "ID" { "name" } else { "id.name" })
+    let id_name: str = ""
+    if full_name.len() >= 2u64 {
+        match std.text.get_view(full_name, 2u64, full_name.len()) {
+            .Some(v) => { id_name = v.to_owned() }
+            .None => {}
+        }
+    }
+    let code: str = ""
+    if full_name.len() >= 2u64 && std.text.is_char_boundary(full_name, 2u64) {
+        match std.text.get_view(full_name, 0u64, 2u64) {
+            .Some(v) => { code = v.to_owned() }
+            .None => {}
+        }
+    }
+    let collection = din_id_collection_name(code)
+    let curves = adt.list("drivers")
+    let index: u64 = 0u64
+    while index < curves.len() {
+        let curve = curves[index]
+        if curve.ty != "FCurve" {
+            index = index + 1u64
+            continue
+        }
+        let driver = match curve.follow("driver") {
+            .Some(d) => {
+                if d.ty == "ChannelDriver" {
+                    d
+                } else {
+                    index = index + 1u64
+                    continue
+                }
+            }
+            .None => {
+                index = index + 1u64
+                continue
+            }
+        }
+        let data_path = curve.string("rna_path")
+        let expression = driver.string("expression")
+        let simple = !expression.is_empty()
+        if simple {
+            let ei: u64 = 0u64
+            while ei < expression.len() {
+                let b = expression.byte(ei)
+                let ok = std.text.is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 32u8
+                    || b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 40u8 || b == 41u8 || b == 44u8
+                if !ok {
+                    simple = false
+                    break
+                }
+                ei = ei + 1u64
+            }
+        }
+        let invalid = (driver.int("flag") & 2i64) != 0i64
+        let rna_path: str = if id_name.is_empty() {
+            ""
+        } else {
+            "${collection}[\"${id_name}\"].animation_data.drivers[${index}]"
+        }
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+        pairs.push(("source", ba_core.j_str(source)))
+        pairs.push(("data_path", ba_core.j_str(data_path)))
+        pairs.push(("index", ba_core.j_i64(curve.int("array_index"))))
+        pairs.push(("rna_path", ba_core.j_str(rna_path)))
+        pairs.push(("expression", ba_core.j_str(expression)))
+        pairs.push(("is_simple_expression", ba_core.j_bool(simple)))
+        pairs.push(("is_valid", ba_core.j_bool(!invalid)))
+        pairs.push(("variables", ba_core.j_arr(din_driver_variables_json(driver))))
+        out.push(ba_core.j_obj(move pairs))
+        index = index + 1u64
+    }
+    return out
+}
+
+priv fn din_driver_count(raw: Option<ba_blend.Value>) -> Option<u64> {
+    let raw_value = match raw {
+        .Some(r) => r
+        .None => return .None
+    }
+    let adt = match raw_value.follow("adt") {
+        .Some(a) => {
+            if a.ty == "AnimData" { a } else { return .None }
+        }
+        .None => return .None
+    }
+    let drivers = adt.list("drivers")
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < drivers.len() {
+        if drivers[i].ty == "FCurve" {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    return .Some(count)
+}
+
+priv fn din_action_fcurves_json(file: ba_blend.Blend, raw_object: Option<ba_blend.Value>) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let raw = match raw_object {
+        .Some(v) => v
+        .None => return out
+    }
+    let adt = match ba_blend.rig_anim_data(raw) {
+        .Some(a) => a
+        .None => return out
+    }
+    if adt.action == 0u64 {
+        return out
+    }
+    let action_value = match file.get(adt.action) {
+        .Some(v) => v
+        .None => return out
+    }
+    let action = match ba_blend.rig_action(action_value) {
+        .Some(a) => a
+        .None => return out
+    }
+    let curves = action.slot_fcurves(adt.slot_handle)
+    let mut_curves = if curves.len() == 0u64 {
+        action.all_fcurves()
+    } else {
+        curves
+    }
+    let i: u64 = 0u64
+    while i < mut_curves.len() {
+        let fc = mut_curves[i].clone()
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+        pairs.push(("data_path", ba_core.j_str(fc.rna_path)))
+        pairs.push(("index", ba_core.j_i32(fc.array_index)))
+        pairs.push(("keyframe_count", ba_core.j_i64(fc.keyframes.len().to_i64())))
+        out.push(ba_core.j_obj(move pairs))
+        i = i + 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Cameras, lights, world
+// ---------------------------------------------------------------------------
+
+priv fn din_camera_data_json(cam: ba_blend.Camera) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    out.insert("type", ba_core.j_str(cam.kind))
+    if ba_blend.Camera.is_ortho(cam) {
+        out.insert("ortho_scale", din_jf(cam.ortho_scale))
+    } else {
+        out.insert("lens", din_jf(cam.lens))
+    }
+    out.insert("sensor_fit", ba_core.j_str(ba_blend.SensorFit.as_str(cam.sensor_fit)))
+    if ba_blend.SensorFit.as_str(cam.sensor_fit) == "VERTICAL" {
+        out.insert("sensor_height", din_jf(cam.sensor_height))
+    } else {
+        out.insert("sensor_width", din_jf(cam.sensor_width))
+    }
+    out.insert("shift_x", din_jf(cam.shift_x))
+    out.insert("shift_y", din_jf(cam.shift_y))
+    out.insert("clip_start", din_jf(cam.clip_start))
+    out.insert("clip_end", din_jf(cam.clip_end))
+    if cam.use_dof {
+        let dof = std.BTreeMap.new<str, std.json.Value>()
+        dof.insert("use_dof", ba_core.j_bool(true))
+        match cam.focus_object_name.clone() {
+            .Some(name) => {
+                if !name.is_empty() {
+                    dof.insert("focus_object", ba_core.j_str(name))
+                } else {
+                    dof.insert("focus_object", ba_core.j_null())
+                }
+            }
+            .None => {
+                dof.insert("focus_object", ba_core.j_null())
+            }
+        }
+        dof.insert("focus_distance", din_jf(cam.focus_distance))
+        dof.insert("aperture_fstop", din_jf(cam.aperture_fstop))
+        dof.insert("aperture_blades", ba_core.j_i64(cam.aperture_blades.to_i64()))
+        dof.insert("aperture_rotation", din_jf(cam.aperture_rotation))
+        dof.insert("aperture_ratio", din_jf(cam.aperture_ratio))
+        out.insert("dof", din_btree_obj(move dof))
+    }
+    return out
+}
+
+priv fn din_light_data_json(light: ba_blend.Light) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    out.insert("type", ba_core.j_str(light.kind))
+    out.insert("color", din_arr3(light.color))
+    out.insert("energy", din_jf(light.energy))
+    if light.kind == "POINT" {
+        out.insert("shadow_soft_size", din_jf(light.radius))
+    } else if light.kind == "SPOT" {
+        out.insert("shadow_soft_size", din_jf(light.radius))
+        out.insert("spot_size", din_jf(light.spot_size))
+        out.insert("spot_blend", din_jf(light.spot_blend))
+    } else if light.kind == "SUN" {
+        out.insert("angle", din_jf(light.sun_angle))
+    } else if light.kind == "AREA" {
+        out.insert("shape", ba_core.j_str(light.area_shape))
+        out.insert("size", din_jf(light.area_size_x))
+        if light.area_shape_id == 1i32 || light.area_shape_id == 5i32 {
+            out.insert("size_y", din_jf(light.area_size_y))
+        }
+    }
+    return out
+}
+
+priv fn din_object_data_json(
+    file: ba_blend.Blend,
+    eval_file: ba_blend.Blend,
+    object: ba_blend.Object,
+) -> Option<std.json.Value> {
+    if object.data == 0u64 {
+        return .None
+    }
+    if object.kind == "CAMERA" {
+        let cam_opt: Option<ba_blend.Camera> = match din_find_camera(eval_file, object.data) {
+            .Some(c) => .Some(c)
+            .None => din_find_camera(file, object.data)
+        }
+        match cam_opt {
+            .Some(cam) => return .Some(din_btree_obj(din_camera_data_json(cam)))
+            .None => return .None
+        }
+    }
+    if object.kind == "LIGHT" {
+        match din_find_light(file, object.data) {
+            .Some(light) => return .Some(din_btree_obj(din_light_data_json(light)))
+            .None => return .None
+        }
+    }
+    return .None
+}
+
+/// Whether the object's world matrix is moved off its own stored location, rotation and
+/// scale: a parent or constraint moves it, or a stored offset changes object.matrix_world.
+priv fn din_object_has_world_offset(object: ba_blend.Object, raw: Option<ba_blend.Value>) -> bool {
+    if object.parent is .Some(_) {
+        return true
+    }
+    if raw is .Some(r) {
+        if r.ptr("constraints.first") != 0u64 {
+            return true
+        }
+    }
+    if object.rotmode != 1i32 {
+        return false
+    }
+    let local = ba_blend.mat4_from_trs(object.loc, object.rot, object.scale)
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let diff = std.f32.abs(local[r][c] - object.matrix_world[r][c])
+            if diff > 1.0e-5f32 {
+                return true
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    return false
+}
+
+priv fn din_linked_socket_json(
+    tree: ba_blend.NodeTree,
+    node_old: u64,
+    socket_old: u64,
+    socket_ident: str,
+    socket_name: str,
+) -> Option<std.json.Value> {
+    let links = tree.links
+    let found: Option<ba_blend.Link> = .None
+    let li: u64 = 0u64
+    while li < links.len() {
+        let link = links[li].clone()
+        if link.to_node == node_old
+            && (link.to_socket == socket_old
+                || link.to_socket_identifier == socket_ident
+                || link.to_socket_name == socket_name)
+        {
+            found = .Some(link)
+            break
+        }
+        li = li + 1u64
+    }
+    let link = match found {
+        .Some(l) => l
+        .None => return .None
+    }
+    let nodes = tree.nodes
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        if nodes[ni].old == link.from_node {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("from_node", ba_core.j_str(nodes[ni].name)))
+            pairs.push(("bl_idname", ba_core.j_str(nodes[ni].idname)))
+            return .Some(ba_core.j_obj(move pairs))
+        }
+        ni = ni + 1u64
+    }
+    return .None
+}
+
+priv fn din_world_socket_value(
+    tree: ba_blend.NodeTree,
+    from: ba_blend.Node,
+    socket_name: str,
+    is_color: bool,
+) -> Option<std.json.Value> {
+    let socket = match from.input(socket_name) {
+        .Some(s) => s.clone()
+        .None => return .None
+    }
+    match din_linked_socket_json(tree, from.old, socket.old, socket.identifier, socket.name) {
+        .Some(linked) => return .Some(linked)
+        .None => {}
+    }
+    if is_color {
+        return .Some(din_arr4(socket.color()))
+    }
+    return .Some(din_jf(socket.float()))
+}
+
+priv fn din_world_value(_file: ba_blend.Blend, scene: ba_blend.Value) -> std.json.Value {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    let world = match scene.follow("world") {
+        .Some(w) => {
+            if w.ty == "World" { w } else { return ba_core.j_null() }
+        }
+        .None => return ba_core.j_null()
+    }
+    out.insert("name", ba_core.j_str(world.id_name()))
+    let tree_value = match world.follow("nodetree") {
+        .Some(t) => {
+            if t.ty == "bNodeTree" { t } else { return din_btree_obj(move out) }
+        }
+        .None => return din_btree_obj(move out)
+    }
+    let tree = ba_blend.NodeTree.from_value(tree_value)
+    let outputs = tree.nodes_of("ShaderNodeOutputWorld")
+    if outputs.len() == 0u64 {
+        return din_btree_obj(move out)
+    }
+    let output = outputs[0].clone()
+    let surface = match output.input("Surface") {
+        .Some(s) => s.clone()
+        .None => return din_btree_obj(move out)
+    }
+    let found_link: Option<ba_blend.Link> = .None
+    let li: u64 = 0u64
+    while li < tree.links.len() {
+        let link = tree.links[li].clone()
+        if link.to_node == output.old
+            && (link.to_socket == surface.old
+                || link.to_socket_identifier == surface.identifier
+                || link.to_socket_name == surface.name)
+        {
+            found_link = .Some(link)
+            break
+        }
+        li = li + 1u64
+    }
+    let link = match found_link {
+        .Some(l) => l
+        .None => return din_btree_obj(move out)
+    }
+    let found_from: Option<ba_blend.Node> = .None
+    let ni: u64 = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].old == link.from_node {
+            found_from = .Some(tree.nodes[ni].clone())
+            break
+        }
+        ni = ni + 1u64
+    }
+    let from = match found_from {
+        .Some(n) => n
+        .None => return din_btree_obj(move out)
+    }
+    if from.idname == "ShaderNodeBackground" {
+        match din_world_socket_value(tree, from, "Color", true) {
+            .Some(v) => { out.insert("color", move v) }
+            .None => {}
+        }
+        match din_world_socket_value(tree, from, "Strength", false) {
+            .Some(v) => { out.insert("strength", move v) }
+            .None => {}
+        }
+    } else {
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        pairs.push(("from_node", ba_core.j_str(from.name)))
+        pairs.push(("bl_idname", ba_core.j_str(from.idname)))
+        out.insert("surface", ba_core.j_obj(move pairs))
+    }
+    return din_btree_obj(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Rows and detailed objects
+// ---------------------------------------------------------------------------
+
+priv fn din_basic_scene_rows(
+    file: ba_blend.Blend,
+    eval_file: ba_blend.Blend,
+    _scene: ba_blend.Value,
+) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    let objects = file.objects()
+    let i: u64 = 0u64
+    while i < objects.len() {
+        let object = objects[i].clone()
+        let raw = file.get(object.old)
+        let custom_raw: Option<ba_blend.Value> = match eval_file.get(object.old) {
+            .Some(v) => .Some(v)
+            .None => raw
+        }
+        let parent: std.json.Value = match object.parent {
+            .Some(old) => match din_name_of_old(file, old) {
+                .Some(name) => ba_core.j_str(name)
+                .None => ba_core.j_null()
+            }
+            .None => ba_core.j_null()
+        }
+        let modifiers_count = object.modifiers.len().to_i64()
+        let drivers = match din_driver_count(raw) {
+            .Some(c) => c.to_i64()
+            .None => 0i64
+        }
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+        pairs.push(("name", ba_core.j_str(object.name)))
+        pairs.push(("type", ba_core.j_str(din_object_type_name(object.kind))))
+        pairs.push(("location", din_arr3(object.loc)))
+        pairs.push(("rotation_euler", din_arr3(object.rot)))
+        pairs.push(("scale", din_arr3(object.scale)))
+        pairs.push(("parent", move parent))
+        pairs.push(("modifiers_count", ba_core.j_i64(modifiers_count)))
+        pairs.push(("drivers_count", ba_core.j_i64(drivers)))
+        pairs.push(("custom_props", din_btree_obj(din_object_custom_props(custom_raw))))
+        rows.push(ba_core.j_obj(move pairs))
+        i = i + 1u64
+    }
+    return ba_core.j_arr(move rows)
+}
+
+priv fn din_full_object_row(
+    file: ba_blend.Blend,
+    eval_file: ba_blend.Blend,
+    snapshot: ba_scene_graph.Snapshot,
+    snap_map: Map<u64, ba_scene_graph.Entity>,
+    object: ba_blend.Object,
+    include_bounds: bool,
+) -> std.json.Value {
+    let raw = file.get(object.old)
+    let parent: std.json.Value = match object.parent {
+        .Some(old) => match din_name_of_old(file, old) {
+            .Some(name) => ba_core.j_str(name)
+            .None => ba_core.j_null()
+        }
+        .None => ba_core.j_null()
+    }
+    let modifiers = Vec.with_capacity<std.json.Value>(object.modifiers.len())
+    let mi: u64 = 0u64
+    while mi < object.modifiers.len() {
+        let m = object.modifiers[mi].clone()
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+        pairs.push(("name", ba_core.j_str(m.name)))
+        pairs.push(("type", ba_core.j_str(m.kind)))
+        pairs.push(("type_int", ba_core.j_i32(m.type_id)))
+        pairs.push(("show_viewport", ba_core.j_bool(m.show_viewport)))
+        pairs.push(("show_render", ba_core.j_bool(m.show_render)))
+        modifiers.push(ba_core.j_obj(move pairs))
+        mi = mi + 1u64
+    }
+    let constraints = din_constraints_json(file, raw)
+    let materials = Vec.with_capacity<std.json.Value>(object.material_slots.len())
+    let si: u64 = 0u64
+    while si < object.material_slots.len() {
+        let slot = object.material_slots[si].clone()
+        if slot.material == 0u64 || slot.name.is_empty() {
+            materials.push(ba_core.j_null())
+        } else {
+            materials.push(ba_core.j_str(slot.name))
+        }
+        si = si + 1u64
+    }
+    let row = std.BTreeMap.new<str, std.json.Value>()
+    row.insert("name", ba_core.j_str(object.name))
+    row.insert("type", ba_core.j_str(object.kind))
+    row.insert("location", din_arr3(object.loc))
+    row.insert("rotation_euler", din_arr3(object.rot))
+    row.insert("scale", din_arr3(object.scale))
+    row.insert("parent", move parent)
+    row.insert("hide_viewport", ba_core.j_bool(object.hide_viewport))
+    row.insert("hide_render", ba_core.j_bool(object.hide_render))
+    row.insert("modifiers", ba_core.j_arr(move modifiers))
+    row.insert("constraints", ba_core.j_arr(move constraints))
+    row.insert("materials", ba_core.j_arr(move materials))
+    let custom_raw: Option<ba_blend.Value> = match eval_file.get(object.old) {
+        .Some(v) => .Some(v)
+        .None => raw
+    }
+    row.insert("custom_props", din_btree_obj(din_object_custom_props(custom_raw)))
+    if object.kind == "CAMERA" || object.kind == "LIGHT" {
+        match din_object_data_json(file, eval_file, object) {
+            .Some(data) => { row.insert("data", move data) }
+            .None => {}
+        }
+    }
+    if din_object_has_world_offset(object, raw) {
+        row.insert("matrix_world", din_world_matrix_json(snapshot, snap_map, object))
+    }
+    let data_opt: Option<ba_blend.Value> = match raw {
+        .Some(r) => r.follow("data")
+        .None => .None
+    }
+    if data_opt is .Some(data) {
+        match ba_core.anim.shape_keys(data) {
+            .Ok(.Some(keys)) => {
+                row.insert("key_blocks_count", ba_core.j_i64(keys.blocks.len().to_i64()))
+            }
+            _ => {}
+        }
+    }
+    if include_bounds {
+        match din_world_bbox_json(file, snapshot, snap_map, object) {
+            .Some(bbox) => { row.insert("world_bbox", move bbox) }
+            .None => {}
+        }
+    }
+    return din_btree_obj(move row)
+}
+
+priv fn din_full_object_rows(
+    file: ba_blend.Blend,
+    eval_file: ba_blend.Blend,
+    snapshot: ba_scene_graph.Snapshot,
+    include_bounds: bool,
+) -> Vec<std.json.Value> {
+    let snap_map = din_snapshot_entities_map(file, scene(file), snapshot)
+    let objects = file.objects()
+    let rows = Vec.with_capacity<std.json.Value>(objects.len())
+    let i: u64 = 0u64
+    while i < objects.len() {
+        rows.push(din_full_object_row(file, eval_file, snapshot, snap_map, objects[i].clone(), include_bounds))
+        i = i + 1u64
+    }
+    return rows
+}
+
+priv fn din_push_scene_collection(
+    file: ba_blend.Blend,
+    master_old: Option<u64>,
+    object_names: Map<u64, str>,
+    parent_of: Map<u64, str>,
+    mut out: Vec<std.json.Value>,
+    name: str,
+    col: ba_blend.Value,
+) {
+    let cd = std.BTreeMap.new<str, std.json.Value>()
+    cd.insert("name", ba_core.j_str(name))
+    let parent: std.json.Value = if master_old == .Some(col.old) {
+        ba_core.j_null()
+    } else {
+        match parent_of.lookup(col.old) {
+            .Some(p) => ba_core.j_str(p)
+            .None => ba_core.j_null()
+        }
+    }
+    cd.insert("parent", move parent)
+    let objects = Vec.new<std.json.Value>()
+    let links = col.list("gobject")
+    let li: u64 = 0u64
+    while li < links.len() {
+        let link = links[li]
+        if link.ty == "CollectionObject" || link.ty == "GroupObject" {
+            let old = link.ptr("ob")
+            if old != 0u64 {
+                match object_names.lookup(old) {
+                    .Some(oname) => { objects.push(ba_core.j_str(oname)) }
+                    .None => {
+                        match din_name_of_old(file, old) {
+                            .Some(oname) => { objects.push(ba_core.j_str(oname)) }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+    cd.insert("objects", ba_core.j_arr(move objects))
+    out.push(din_btree_obj(move cd))
+}
+
+priv fn din_scene_full_collections(file: ba_blend.Blend, scene: ba_blend.Value) -> std.json.Value {
+    let colls = din_collection_values(file)
+    let object_names = Map.new<u64, str>()
+    let objects = file.objects()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        object_names.insert(objects[oi].old, objects[oi].name.clone())
+        oi = oi + 1u64
+    }
+    let parent_of = Map.new<u64, str>()
+    let master: Option<ba_blend.Value> = match scene.follow("master_collection") {
+        .Some(m) => {
+            if m.ty == "Collection" { .Some(m) } else { .None }
+        }
+        .None => .None
+    }
+    let master_old: Option<u64> = match master {
+        .Some(m) => .Some(m.old)
+        .None => .None
+    }
+    if master is .Some(m) {
+        let children = m.list("children")
+        let ci: u64 = 0u64
+        while ci < children.len() {
+            let old = children[ci].ptr("collection")
+            if old != 0u64 {
+                parent_of.insert(old, "Scene Collection")
+            }
+            ci = ci + 1u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < colls.len() {
+        let col = colls[k]
+        let cname = col.id_name()
+        let children = col.list("children")
+        let ci: u64 = 0u64
+        while ci < children.len() {
+            let old = children[ci].ptr("collection")
+            if old != 0u64 {
+                parent_of.insert(old, cname.clone())
+            }
+            ci = ci + 1u64
+        }
+        k = k + 1u64
+    }
+    let out = Vec.new<std.json.Value>()
+    if master is .Some(m) {
+        din_push_scene_collection(file, master_old, object_names, parent_of, mut out, "Scene Collection", m)
+    }
+    let k2: u64 = 0u64
+    while k2 < colls.len() {
+        let col = colls[k2]
+        din_push_scene_collection(file, master_old, object_names, parent_of, mut out, col.id_name(), col)
+        k2 = k2 + 1u64
+    }
+    return ba_core.j_arr(move out)
+}
+
+priv fn din_scene_inspect_value(eng: NativeEngine) -> Result<std.json.Value, ShimError> {
+    let scene = din_scene_value(eng)?
+    let file = eng.document()
+    let eval_file = eng.evaluated_document()
+    let rows = din_basic_scene_rows(file, eval_file, scene)
+    let camera: std.json.Value = match din_name_of_old(file, scene.ptr("camera")) {
+        .Some(name) => ba_core.j_str(name)
+        .None => ba_core.j_null()
+    }
+    let resolution = Vec.with_capacity<std.json.Value>(3u64)
+    resolution.push(ba_core.j_i64(scene.int("r.xsch")))
+    resolution.push(ba_core.j_i64(scene.int("r.ysch")))
+    resolution.push(ba_core.j_i64(scene.int("r.size")))
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(11u64)
+    pairs.push(("scene_name", ba_core.j_str(scene.id_name())))
+    pairs.push(("engine", ba_core.j_str(scene.string("r.engine"))))
+    pairs.push(("frame_current", ba_core.j_i64(scene.int("r.cfra"))))
+    pairs.push(("frame_start", ba_core.j_i64(scene.int("r.sfra"))))
+    pairs.push(("frame_end", ba_core.j_i64(scene.int("r.efra"))))
+    pairs.push(("fps", ba_core.j_i64(scene.int("r.frs_sec"))))
+    pairs.push(("resolution", ba_core.j_arr(move resolution)))
+    pairs.push(("camera", move camera))
+    pairs.push(("objects_total", ba_core.j_i64(file.objects().len().to_i64())))
+    pairs.push(("materials_total", ba_core.j_i64(file.materials().len().to_i64())))
+    pairs.push(("objects", move rows))
+    return .Ok(ba_core.j_obj(move pairs))
+}
+
+priv fn din_scene_full_value(eng: NativeEngine, include_bounds: bool) -> Result<std.json.Value, ShimError> {
+    let scene = din_scene_value(eng)?
+    let file = eng.document()
+    let snapshot = eng.snapshot_cached()
+    let eval_file = eng.evaluated_document()
+    let rows = din_full_object_rows(file, eval_file, snapshot, include_bounds)
+    let materials = Vec.with_capacity<std.json.Value>(file.materials().len())
+    let mats = file.materials()
+    let mi: u64 = 0u64
+    while mi < mats.len() {
+        materials.push(ba_core.j_str(mats[mi].name))
+        mi = mi + 1u64
+    }
+    let camera: std.json.Value = match din_name_of_old(file, scene.ptr("camera")) {
+        .Some(name) => ba_core.j_str(name)
+        .None => ba_core.j_null()
+    }
+    let resolution = Vec.with_capacity<std.json.Value>(3u64)
+    resolution.push(ba_core.j_i64(scene.int("r.xsch")))
+    resolution.push(ba_core.j_i64(scene.int("r.ysch")))
+    resolution.push(ba_core.j_i64(scene.int("r.size")))
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(14u64)
+    pairs.push(("scene_name", ba_core.j_str(scene.id_name())))
+    pairs.push(("engine", ba_core.j_str(scene.string("r.engine"))))
+    pairs.push(("frame_current", ba_core.j_i64(scene.int("r.cfra"))))
+    pairs.push(("frame_start", ba_core.j_i64(scene.int("r.sfra"))))
+    pairs.push(("frame_end", ba_core.j_i64(scene.int("r.efra"))))
+    pairs.push(("fps", ba_core.j_i64(scene.int("r.frs_sec"))))
+    pairs.push(("samples", ba_core.j_i64(scene.int("eevee.taa_render_samples"))))
+    pairs.push(("resolution", ba_core.j_arr(move resolution)))
+    pairs.push(("camera", move camera))
+    pairs.push(("world", din_world_value(file, scene)))
+    pairs.push(("collections", din_scene_full_collections(file, scene)))
+    pairs.push(("materials", ba_core.j_arr(move materials)))
+    pairs.push(("objects", ba_core.j_arr(move rows)))
+    pairs.push(("objects_total", ba_core.j_i64(file.objects().len().to_i64())))
+    return .Ok(ba_core.j_obj(move pairs))
+}
+
+priv fn din_collection_has_object(collection: ba_blend.Value, object_old: u64) -> bool {
+    let links = collection.list("gobject")
+    let i: u64 = 0u64
+    while i < links.len() {
+        let link = links[i]
+        if (link.ty == "CollectionObject" || link.ty == "GroupObject") && link.ptr("ob") == object_old {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn din_object_collections(file: ba_blend.Blend, scene: ba_blend.Value, object_old: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    match scene.follow("master_collection") {
+        .Some(master) => {
+            if master.ty == "Collection" && din_collection_has_object(master, object_old) {
+                out.push("Scene Collection")
+            }
+        }
+        .None => {}
+    }
+    let colls = din_collection_values(file)
+    let i: u64 = 0u64
+    while i < colls.len() {
+        if din_collection_has_object(colls[i], object_old) {
+            out.push(colls[i].id_name())
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn din_rotation_mode_name(mode: i32) -> str {
+    if mode == -1i32 { return "AXIS_ANGLE" }
+    if mode == 0i32 { return "QUATERNION" }
+    if mode == 2i32 { return "XZY" }
+    if mode == 3i32 { return "YXZ" }
+    if mode == 4i32 { return "YZX" }
+    if mode == 5i32 { return "ZXY" }
+    if mode == 6i32 { return "ZYX" }
+    return "XYZ"
+}
+
+priv fn din_mesh_detail_json(file: ba_blend.Blend, object: ba_blend.Object) -> Option<std.BTreeMap<str, std.json.Value>> {
+    if object.kind != "MESH" || object.data == 0u64 {
+        return .None
+    }
+    let mesh = match file.mesh(object.data) {
+        .Ok(m) => m
+        .Err(_e) => return .None
+    }
+    let verts = mesh.positions.len().to_i64()
+    let edges = mesh.edges.len().to_i64()
+    let polys = mesh.face_count().to_i64()
+    let sharp_first: bool = if mesh.sharp_face.len() > 0u64 {
+        mesh.sharp_face[0u64]
+    } else {
+        false
+    }
+    let smooth = polys > 0i64 && !sharp_first
+    let has_uv = mesh.uv_maps.len() > 0u64 || mesh.uvs.len() > 0u64
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    out.insert("verts", ba_core.j_i64(verts))
+    out.insert("vertices", ba_core.j_i64(verts))
+    out.insert("edges", ba_core.j_i64(edges))
+    out.insert("polys", ba_core.j_i64(polys))
+    out.insert("polygons", ba_core.j_i64(polys))
+    out.insert("smooth", ba_core.j_bool(smooth))
+    out.insert("has_uv", ba_core.j_bool(has_uv))
+    return .Some(out)
+}
+
+priv fn din_sample_object_transform(file: ba_blend.Blend, mut object: ba_blend.Object, frame: f32) {
+    let raw = match file.get(object.old) {
+        .Some(v) => v
+        .None => return
+    }
+    let data = match ba_blend.rig_anim_data(raw) {
+        .Some(d) => d
+        .None => return
+    }
+    if data.action == 0u64 && data.tracks.len() == 0u64 {
+        return
+    }
+    let actions = file.actions()
+    let stacks = ba_core.anim.stacks(file, actions)
+    let values = match ba_core.anim.evaluate_with(data, actions, frame, ba_core.anim.Values.new(), stacks) {
+        .Ok(v) => v
+        .Err(_e) => return
+    }
+    let entries = values.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let path = entries[i].0.path.clone()
+        let index = entries[i].0.index
+        let value = entries[i].1
+        if !std.f32.is_finite(value) {
+            i = i + 1u64
+            continue
+        }
+        if path == "hide_viewport" {
+            object.hide_viewport = value.to_i32() != 0i32
+            i = i + 1u64
+            continue
+        }
+        if path == "hide_render" {
+            object.hide_render = value.to_i32() != 0i32
+            i = i + 1u64
+            continue
+        }
+        if path == "location" {
+            if index < 3u32 {
+                object.loc[index.to_u64()] = value
+            }
+        } else if path == "rotation_euler" {
+            if index < 3u32 {
+                object.rot[index.to_u64()] = value
+            }
+        } else if path == "scale" {
+            if index < 3u32 {
+                object.scale[index.to_u64()] = value
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn din_sample_shape_key_values(
+    blend: ba_blend.Blend,
+    keys: ba_blend.ShapeKeys,
+    frame: f32,
+) -> Vec<f32> needs { ba_core.CoreOs } {
+    let base = Vec.with_capacity<f32>(keys.blocks.len())
+    let bi: u64 = 0u64
+    while bi < keys.blocks.len() {
+        base.push(keys.blocks[bi].value)
+        bi = bi + 1u64
+    }
+    if !std.f32.is_finite(frame) {
+        return base
+    }
+    let key = match blend.get(keys.old) {
+        .Some(value) => {
+            if value.ty == "Key" { value } else { return base }
+        }
+        .None => return base
+    }
+    let data = match ba_blend.rig_anim_data(key) {
+        .Some(d) => d
+        .None => return base
+    }
+    let actions = blend.actions()
+    let stacks = ba_core.anim.stacks(blend, actions)
+    let values = match ba_core.anim.evaluate_with(data, actions, frame, ba_core.anim.Values.new(), stacks) {
+        .Ok(v) => v
+        .Err(_e) => return base
+    }
+    let has_drivers: bool = false
+    if key.follow("adt") is .Some(adt) {
+        if adt.ptr("drivers.first") != 0u64 {
+            has_drivers = true
+        }
+    }
+    if has_drivers {
+        match ba_core.anim.Drivers.read_at(key, frame) {
+            .Ok(drivers) => {
+                let driven = values.clone()
+                let eval_res = drivers.evaluate(frame, mut driven)
+                match eval_res {
+                    .Ok(_) => { values = driven }
+                    .Err(_e) => {}
+                }
+            }
+            .Err(_e) => {}
+        }
+    }
+    let weights = base.clone()
+    let time = keys.time
+    match ba_core.anim.apply_shapes(values, keys, mut weights, mut time) {
+        .Ok(_) => return weights
+        .Err(_e) => return base
+    }
+}
+
+priv fn din_doc_evaluated_blend(doc: Document) -> ba_blend.Blend from { doc } {
+    match std.Option.view_of(doc.evaluated) {
+        .Some(sc) => return ba_blend.BlendOwned.as_view(sc.blend_owned)
+        .None => {}
+    }
+    return Document.blend(doc)
+}
+
+priv fn din_object_detail_finish(
+    file: ba_blend.Blend,
+    scene: ba_blend.Value,
+    snapshot: ba_scene_graph.Snapshot,
+    snap_map: Map<u64, ba_scene_graph.Entity>,
+    eval_file: Option<ba_blend.Blend>,
+    object: ba_blend.Object,
+    raw: Option<ba_blend.Value>,
+    evaluate: bool,
+    target_frame: i32,
+    sample_frame: f32,
+) -> Result<std.json.Value, ShimError> needs { ba_core.CoreOs } {
+    let transform: ba_blend.Object = if eval_file is .Some(ef) {
+        let sampled_obj: ba_blend.Object = match ef.object(object.old) {
+            .Some(o) => o
+            .None => object.clone()
+        }
+        din_sample_object_transform(ef, mut sampled_obj, sample_frame)
+        sampled_obj
+    } else {
+        object.clone()
+    }
+    transform.old = object.old
+    let parent: std.json.Value = match object.parent {
+        .Some(old) => match din_name_of_old(file, old) {
+            .Some(pname) => ba_core.j_str(pname)
+            .None => ba_core.j_null()
+        }
+        .None => ba_core.j_null()
+    }
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    out.insert("name", ba_core.j_str(object.name))
+    out.insert("type", ba_core.j_str(object.kind))
+    out.insert("frame", ba_core.j_i32(target_frame))
+    if !evaluate {
+        out.insert("evaluated", ba_core.j_bool(false))
+    }
+    out.insert("parent", move parent)
+    out.insert("hide_viewport", ba_core.j_bool(transform.hide_viewport))
+    out.insert("hide_render", ba_core.j_bool(transform.hide_render))
+    let tr_pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    tr_pairs.push(("rotation_mode", ba_core.j_str(din_rotation_mode_name(transform.rotmode))))
+    tr_pairs.push(("location", din_arr3(transform.loc)))
+    tr_pairs.push(("rotation_euler", din_arr3(transform.rot)))
+    tr_pairs.push(("scale", din_arr3(transform.scale)))
+    out.insert("transform", ba_core.j_obj(move tr_pairs))
+    if evaluate {
+        out.insert("world_matrix", din_world_matrix_json(snapshot, snap_map, object))
+    } else {
+        out.insert("world_matrix", ba_core.j_null())
+    }
+    if evaluate {
+        let bbox_val: std.json.Value = match din_world_bbox_json(file, snapshot, snap_map, object) {
+            .Some(bbox) => bbox
+            .None => ba_core.j_null()
+        }
+        out.insert("world_bbox", move bbox_val)
+    } else {
+        out.insert("world_bbox", ba_core.j_null())
+    }
+    let collections_str = din_object_collections(file, scene, object.old)
+    let collections = Vec.with_capacity<std.json.Value>(collections_str.len())
+    let ci: u64 = 0u64
+    while ci < collections_str.len() {
+        collections.push(ba_core.j_str(collections_str[ci].clone()))
+        ci = ci + 1u64
+    }
+    out.insert("collections", ba_core.j_arr(move collections))
+    if object.kind == "CAMERA" {
+        let camera_file: ba_blend.Blend = if eval_file is .Some(ef) { ef } else { file }
+        let cam_opt: Option<ba_blend.Camera> = match din_find_camera(camera_file, object.data) {
+            .Some(c) => .Some(c)
+            .None => din_find_camera(file, object.data)
+        }
+        match cam_opt {
+            .Some(cam) => {
+                out.insert("data", din_btree_obj(din_camera_data_json(cam)))
+            }
+            .None => {}
+        }
+    }
+    match din_mesh_detail_json(file, object) {
+        .Some(mesh_ref) => {
+            let keys_arr = ["vertices", "edges", "polygons", "smooth"]
+            let ki: u64 = 0u64
+            while ki < 4u64 {
+                let key = keys_arr[ki]
+                match mesh_ref.get_view(key) {
+                    .Some(value) => {
+                        out.insert(key.clone(), value.to_owned())
+                    }
+                    .None => {}
+                }
+                ki = ki + 1u64
+            }
+            out.insert("mesh", din_btree_obj(move mesh_ref))
+        }
+        .None => {
+            out.insert("mesh", ba_core.j_null())
+        }
+    }
+    let modifiers = Vec.with_capacity<std.json.Value>(object.modifiers.len())
+    let mi: u64 = 0u64
+    while mi < object.modifiers.len() {
+        let m = object.modifiers[mi].clone()
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+        pairs.push(("name", ba_core.j_str(m.name)))
+        pairs.push(("type", ba_core.j_str(m.kind)))
+        pairs.push(("type_int", ba_core.j_i32(m.type_id)))
+        pairs.push(("show_viewport", ba_core.j_bool(m.show_viewport)))
+        pairs.push(("show_render", ba_core.j_bool(m.show_render)))
+        modifiers.push(ba_core.j_obj(move pairs))
+        mi = mi + 1u64
+    }
+    out.insert("modifiers", ba_core.j_arr(move modifiers))
+    out.insert("constraints", ba_core.j_arr(din_constraints_json(file, raw)))
+    let materials = Vec.with_capacity<std.json.Value>(object.material_slots.len())
+    let si: u64 = 0u64
+    while si < object.material_slots.len() {
+        let slot = object.material_slots[si].clone()
+        if slot.material == 0u64 || slot.name.is_empty() {
+            materials.push(ba_core.j_null())
+        } else {
+            materials.push(ba_core.j_str(slot.name))
+        }
+        si = si + 1u64
+    }
+    out.insert("materials", ba_core.j_arr(move materials))
+    let custom_raw: Option<ba_blend.Value> = if eval_file is .Some(ef) {
+        match ef.get(object.old) {
+            .Some(v) => .Some(v)
+            .None => raw
+        }
+    } else {
+        raw
+    }
+    out.insert("custom_props", din_btree_obj(din_object_custom_props(custom_raw)))
+    let data_opt: Option<ba_blend.Value> = match raw {
+        .Some(r) => r.follow("data")
+        .None => .None
+    }
+    if data_opt is .Some(data_val) {
+        match ba_core.anim.shape_keys(data_val) {
+            .Ok(.Some(keys)) => {
+                let has_sampled = evaluate
+                let weights: Vec<f32> = if evaluate {
+                    let sblend: ba_blend.Blend = if eval_file is .Some(ef) { ef } else { file }
+                    din_sample_shape_key_values(sblend, keys, sample_frame)
+                } else {
+                    Vec.new<f32>()
+                }
+                let blocks = Vec.with_capacity<std.json.Value>(keys.blocks.len())
+                let ki: u64 = 0u64
+                while ki < keys.blocks.len() {
+                    let kb = keys.blocks[ki].clone()
+                    let value: f32 = if has_sampled && ki < weights.len() {
+                        weights[ki]
+                    } else {
+                        kb.value
+                    }
+                    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+                    pairs.push(("name", ba_core.j_str(kb.name)))
+                    pairs.push(("value", din_jf(value)))
+                    pairs.push(("slider_min", din_jf(kb.slider_min)))
+                    pairs.push(("slider_max", din_jf(kb.slider_max)))
+                    blocks.push(ba_core.j_obj(move pairs))
+                    ki = ki + 1u64
+                }
+                out.insert("key_blocks", ba_core.j_arr(move blocks))
+            }
+            _ => {}
+        }
+    }
+    let drivers = din_drivers_json(file, raw, "object")
+    let more_drivers = din_drivers_json(file, data_opt, "data")
+    let di: u64 = 0u64
+    while di < more_drivers.len() {
+        drivers.push(more_drivers[di].clone())
+        di = di + 1u64
+    }
+    if data_opt is .Some(data_val2) {
+        let key_opt = data_val2.follow("key")
+        let more_keys = din_drivers_json(file, key_opt, "shape_keys")
+        let dk: u64 = 0u64
+        while dk < more_keys.len() {
+            drivers.push(more_keys[dk].clone())
+            dk = dk + 1u64
+        }
+    }
+    out.insert("drivers", ba_core.j_arr(move drivers))
+    out.insert("fcurves", ba_core.j_arr(din_action_fcurves_json(file, raw)))
+    return .Ok(din_btree_obj(move out))
+}
+
+priv fn din_object_detail_value(
+    eng: NativeEngine,
+    name: str,
+    evaluate_in: bool,
+    frame: Option<i32>,
+) -> Result<std.json.Value, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let scene = din_scene_value(eng)?
+    let file = eng.document()
+    let objects_all = file.objects()
+    let object_opt: Option<ba_blend.Object> = .None
+    let best_rank: bool = true
+    let oi: u64 = 0u64
+    while oi < objects_all.len() {
+        if objects_all[oi].name == name {
+            let rank: bool = match file.get(objects_all[oi].old) {
+                .Some(v) => v.ptr("id.lib") != 0u64
+                .None => true
+            }
+            if object_opt is .None || (best_rank && !rank) {
+                object_opt = .Some(objects_all[oi].clone())
+                best_rank = rank
+            }
+        }
+        oi = oi + 1u64
+    }
+    let object = match object_opt {
+        .Some(o) => o
+        .None => return .Err(ShimError.missing("Object not found: ${name}"))
+    }
+    let raw = file.get(object.old)
+    let evaluate = evaluate_in || (frame is .Some(_))
+    let scene_cfra = scene.int("r.cfra").to_i32()
+    let scene_subframe = scene.float("r.subframe")
+    let target_frame: i32 = match frame {
+        .Some(f) => f
+        .None => scene_cfra
+    }
+    let sample_frame: f32 = if frame is .Some(_) {
+        target_frame.to_f32()
+    } else {
+        scene_cfra.to_f32() + scene_subframe
+    }
+    let transient: Option<Document> = .None
+    if evaluate && (frame is .Some(_)) && (target_frame != scene_cfra || scene_subframe != 0.0f32) {
+        let edit = Edit.new(file)
+        let scene_key = Key.id(scene.old)
+        edit.int(scene_key, "r.cfra", target_frame.to_i64())?
+        let has_subframe: bool = false
+        match edit.value(scene_key)?.field("r.subframe") {
+            .Some(_) => { has_subframe = true }
+            .None => {}
+        }
+        if has_subframe {
+            edit.floats(scene_key, "r.subframe", [0.0f32])?
+        }
+        let bytes = edit.finish()?
+        let path = eng.doc.path.clone()
+        transient = .Some(Document.parse(bytes, path, .Some(eng.doc.clone()))?)
+    }
+    let snapshot: ba_scene_graph.Snapshot = if transient is .Some(doc) {
+        doc.graph.clone()
+    } else {
+        eng.snapshot_cached()
+    }
+    let snap_map = din_snapshot_entities_map(file, .Some(scene), snapshot)
+    if evaluate {
+        if transient is .Some(doc) {
+            return din_object_detail_finish(file, scene, snapshot, snap_map, .Some(din_doc_evaluated_blend(doc)), object, raw, evaluate, target_frame, sample_frame)
+        }
+        let eval_file = eng.evaluated_document()
+        return din_object_detail_finish(file, scene, snapshot, snap_map, .Some(eval_file), object, raw, evaluate, target_frame, sample_frame)
+    }
+    return din_object_detail_finish(file, scene, snapshot, snap_map, .None, object, raw, evaluate, target_frame, sample_frame)
+}
+
+priv fn din_validate_facts_value(eng: NativeEngine) -> Result<std.json.Value, ShimError> {
+    let scene = din_scene_value(eng)?
+    let file = eng.document()
+    let snapshot = eng.snapshot_cached()
+    let snap_map = din_snapshot_entities_map(file, .Some(scene), snapshot)
+    let camera_old = scene.ptr("camera")
+    let camera_ok: bool = if camera_old != 0u64 {
+        match file.object(camera_old) {
+            .Some(o) => o.kind == "CAMERA"
+            .None => false
+        }
+    } else {
+        false
+    }
+    let zero_lights = Vec.new<std.json.Value>()
+    let empty_meshes = Vec.new<std.json.Value>()
+    let objects = file.objects()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let object = objects[oi].clone()
+        if object.data != 0u64 {
+            if object.kind == "LIGHT" {
+                match din_find_light(file, object.data) {
+                    .Some(light) => {
+                        if light.energy <= 0.0f32 {
+                            zero_lights.push(ba_core.j_str(object.name.clone()))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if object.kind == "MESH" {
+                let empty: bool = match file.mesh(object.data) {
+                    .Ok(mesh) => mesh.positions.len() == 0u64
+                    .Err(_e) => false
+                }
+                if empty {
+                    let has_nodes: bool = false
+                    let mi: u64 = 0u64
+                    while mi < object.modifiers.len() {
+                        let m = object.modifiers[mi]
+                        if m.kind == "NODES" && (m.show_viewport || m.show_render) {
+                            has_nodes = true
+                            break
+                        }
+                        mi = mi + 1u64
+                    }
+                    let has_eval: bool = false
+                    if has_nodes {
+                        match snap_map.lookup(object.old) {
+                            .Some(entity) => {
+                                match snapshot.mesh_view(entity.geometry) {
+                                    .Some(view) => {
+                                        has_eval = view.positions.len() > 0u64
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    if !has_eval {
+                        empty_meshes.push(ba_core.j_str(object.name.clone()))
+                    }
+                }
+            }
+        }
+        oi = oi + 1u64
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("has_camera", ba_core.j_bool(camera_ok)))
+    pairs.push(("res_x", ba_core.j_i64(scene.int("r.xsch"))))
+    pairs.push(("res_y", ba_core.j_i64(scene.int("r.ysch"))))
+    pairs.push(("res_pct", ba_core.j_i64(scene.int("r.size"))))
+    pairs.push(("samples", ba_core.j_i64(scene.int("eevee.taa_render_samples"))))
+    pairs.push(("engine", ba_core.j_str(scene.string("r.engine"))))
+    pairs.push(("zero_energy_lights", ba_core.j_arr(move zero_lights)))
+    pairs.push(("empty_meshes", ba_core.j_arr(move empty_meshes)))
+    return .Ok(ba_core.j_obj(move pairs))
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+
+priv fn din_btree_incr(mut m: std.BTreeMap<str, i64>, key: str) {
+    match m.get_cloned(key) {
+        .Some(v) => { m.insert(key.clone(), v + 1i64) }
+        .None => { m.insert(key.clone(), 1i64) }
+    }
+}
+
+priv fn din_btree_push_str(mut m: std.BTreeMap<str, Vec<str>>, key: str, value: str) {
+    match m.get_cloned(key) {
+        .Some(list) => {
+            list.push(value.clone())
+            m.insert(key.clone(), move list)
+        }
+        .None => {
+            let list = Vec.new<str>()
+            list.push(value.clone())
+            m.insert(key.clone(), move list)
+        }
+    }
+}
+
+priv fn din_btree_bone_push(
+    mut m: std.BTreeMap<str, std.BTreeMap<str, Vec<str>>>,
+    parent: str,
+    bone: str,
+    value: str,
+) {
+    let inner: std.BTreeMap<str, Vec<str>> = match m.get_cloned(parent) {
+        .Some(v) => v
+        .None => std.BTreeMap.new<str, Vec<str>>()
+    }
+    din_btree_push_str(mut inner, bone, value)
+    m.insert(parent.clone(), move inner)
+}
+
+priv fn din_map_push_user(mut m: Map<u64, Vec<str>>, key: u64, value: str) {
+    match m.lookup(key) {
+        .Some(list) => {
+            list.push(value.clone())
+            m.insert(key, move list)
+        }
+        .None => {
+            let list = Vec.new<str>()
+            list.push(value.clone())
+            m.insert(key, move list)
+        }
+    }
+}
+
+priv fn din_map_incr(mut m: Map<u64, i64>, key: u64) {
+    match m.lookup(key) {
+        .Some(v) => { m.insert(key, v + 1i64) }
+        .None => { m.insert(key, 1i64) }
+    }
+}
+
+priv fn din_i64_btree_json(m: std.BTreeMap<str, i64>) -> std.json.Value {
+    let entries = m.entries_cloned()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        pairs.push((entries[i].0.clone(), ba_core.j_i64(entries[i].1)))
+        i = i + 1u64
+    }
+    return ba_core.j_obj(move pairs)
+}
+
+priv fn din_str_list_json(values: Vec<str>) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        out.push(ba_core.j_str(values[i].clone()))
+        i = i + 1u64
+    }
+    return ba_core.j_arr(move out)
+}
+
+priv fn din_overview_value(eng: NativeEngine) -> Result<std.json.Value, ShimError> {
+    let scene = din_scene_value(eng)?
+    let file = eng.document()
+    let snapshot = eng.snapshot_cached()
+    let snap_map = din_snapshot_entities_map(file, .Some(scene), snapshot)
+    let objects = file.objects()
+    let object_cache = Map.new<u64, (str, str)>()
+    let oci: u64 = 0u64
+    while oci < objects.len() {
+        let o = objects[oci].clone()
+        object_cache.insert(o.old, (o.name.clone(), o.kind.clone()))
+        oci = oci + 1u64
+    }
+
+    let counts = std.BTreeMap.new<str, i64>()
+    let modifier_use = std.BTreeMap.new<str, i64>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let object = objects[oi].clone()
+        din_btree_incr(mut counts, object.kind)
+        let mi: u64 = 0u64
+        while mi < object.modifiers.len() {
+            let m = object.modifiers[mi]
+            din_btree_incr(mut modifier_use, m.kind)
+            mi = mi + 1u64
+        }
+        oi = oi + 1u64
+    }
+
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    out.insert("objects_total", ba_core.j_i64(objects.len().to_i64()))
+    out.insert("counts", din_i64_btree_json(counts))
+    out.insert("modifiers", din_i64_btree_json(modifier_use))
+
+    let colls = din_collection_values(file)
+    let parent_of = Map.new<u64, str>()
+    let master: Option<ba_blend.Value> = match scene.follow("master_collection") {
+        .Some(m) => {
+            if m.ty == "Collection" { .Some(m) } else { .None }
+        }
+        .None => .None
+    }
+    if master is .Some(m) {
+        let children = m.list("children")
+        let ci: u64 = 0u64
+        while ci < children.len() {
+            let old = children[ci].ptr("collection")
+            if old != 0u64 {
+                parent_of.insert(old, "Scene Collection")
+            }
+            ci = ci + 1u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < colls.len() {
+        let col = colls[k]
+        let cname = col.id_name()
+        let children = col.list("children")
+        let ci: u64 = 0u64
+        while ci < children.len() {
+            let old = children[ci].ptr("collection")
+            if old != 0u64 {
+                parent_of.insert(old, cname.clone())
+            }
+            ci = ci + 1u64
+        }
+        k = k + 1u64
+    }
+    let seen = Set.new<u64>()
+    let linked = Set.new<u64>()
+    let queue = Vec.new<(str, u64)>()
+    if master is .Some(m) {
+        let _ = seen.insert(m.old)
+        queue.push(("Scene Collection", m.old))
+    }
+    let collections_json = Vec.new<std.json.Value>()
+    let qhead: u64 = 0u64
+    while qhead < queue.len() {
+        let cname = queue[qhead].0.clone()
+        let col_old = queue[qhead].1
+        qhead = qhead + 1u64
+        let col = match file.get(col_old) {
+            .Some(c) => c
+            .None => continue
+        }
+        let cd = std.BTreeMap.new<str, std.json.Value>()
+        cd.insert("name", ba_core.j_str(cname))
+        match parent_of.lookup(col.old) {
+            .Some(parent) => { cd.insert("parent", ba_core.j_str(parent)) }
+            .None => {}
+        }
+        if (col.int("flag") & din_COLLECTION_HIDE_RENDER) != 0i64 {
+            cd.insert("hide_render", ba_core.j_bool(true))
+        }
+        let by_type = std.BTreeMap.new<str, Vec<str>>()
+        let n: i64 = 0i64
+        let links = col.list("gobject")
+        let li: u64 = 0u64
+        while li < links.len() {
+            let link = links[li]
+            if link.ty == "CollectionObject" || link.ty == "GroupObject" {
+                let old = link.ptr("ob")
+                if old != 0u64 {
+                    match object_cache.lookup(old) {
+                        .Some(pair) => {
+                            let kind = pair.0
+                            let name = pair.1
+                            din_btree_push_str(mut by_type, kind, name)
+                            let _ = linked.insert(old)
+                            n = n + 1i64
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            li = li + 1u64
+        }
+        cd.insert("objects", ba_core.j_i64(n))
+        let by_type_entries = by_type.entries_cloned()
+        let name_pairs = Vec.with_capacity<(str, std.json.Value)>(by_type_entries.len())
+        let bi: u64 = 0u64
+        while bi < by_type_entries.len() {
+            let ekind = by_type_entries[bi].0.clone()
+            let enlist = by_type_entries[bi].1.clone()
+            name_pairs.push((ekind, din_str_list_json(enlist)))
+            bi = bi + 1u64
+        }
+        cd.insert("names", ba_core.j_obj(move name_pairs))
+        let children = col.list("children")
+        let ci: u64 = 0u64
+        while ci < children.len() {
+            let child = children[ci]
+            match child.follow("collection") {
+                .Some(child_col) => {
+                    if child_col.ty == "Collection" {
+                        if seen.insert(child_col.old) {
+                            queue.push((child_col.id_name(), child_col.old))
+                        }
+                    }
+                }
+                .None => {}
+            }
+            ci = ci + 1u64
+        }
+        collections_json.push(din_btree_obj(move cd))
+    }
+    out.insert("collections", ba_core.j_arr(move collections_json))
+    let unlinked_cols = Vec.new<std.json.Value>()
+    let ck: u64 = 0u64
+    while ck < colls.len() {
+        if !seen.contains(colls[ck].old) {
+            unlinked_cols.push(ba_core.j_str(colls[ck].id_name()))
+        }
+        ck = ck + 1u64
+    }
+    if unlinked_cols.len() > 0u64 {
+        out.insert("collections_unlinked", ba_core.j_arr(move unlinked_cols))
+    }
+    let unlinked_objs = Vec.new<std.json.Value>()
+    let uk: u64 = 0u64
+    while uk < objects.len() {
+        if !linked.contains(objects[uk].old) {
+            unlinked_objs.push(ba_core.j_str(objects[uk].name.clone()))
+        }
+        uk = uk + 1u64
+    }
+    if unlinked_objs.len() > 0u64 {
+        out.insert("objects_unlinked", ba_core.j_arr(move unlinked_objs))
+    }
+
+    let children_of = std.BTreeMap.new<str, Vec<str>>()
+    let bone_children_of = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    let parents = std.BTreeSet.new<str>()
+    let oi2: u64 = 0u64
+    while oi2 < objects.len() {
+        let object = objects[oi2].clone()
+        let parent_old_opt = object.parent
+        if parent_old_opt is .Some(parent_old) {
+            match din_name_of_old(file, parent_old) {
+                .Some(pname) => {
+                    let raw = file.get(object.old)
+                    let partype: i64 = match raw {
+                        .Some(r) => r.int("partype")
+                        .None => 0i64
+                    }
+                    let bone: str = match raw {
+                        .Some(r) => r.string("parsubstr")
+                        .None => ""
+                    }
+                    if (partype & 15i64) == 7i64 && !bone.is_empty() {
+                        din_btree_bone_push(mut bone_children_of, pname, bone, object.name.clone())
+                    } else {
+                        din_btree_push_str(mut children_of, pname, object.name.clone())
+                    }
+                    let _ = parents.insert(pname.clone())
+                }
+                .None => {}
+            }
+        }
+        oi2 = oi2 + 1u64
+    }
+    if parents.len() > 0u64 {
+        let arr = Vec.new<std.json.Value>()
+        let parent_names = parents.to_vec_cloned()
+        let pi: u64 = 0u64
+        while pi < parent_names.len() {
+            let p = parent_names[pi].clone()
+            let pd = std.BTreeMap.new<str, std.json.Value>()
+            pd.insert("name", ba_core.j_str(p.clone()))
+            match children_of.get_cloned(p) {
+                .Some(children) => {
+                    let carr = Vec.with_capacity<std.json.Value>(children.len())
+                    let ci: u64 = 0u64
+                    while ci < children.len() {
+                        carr.push(ba_core.j_str(children[ci].clone()))
+                        ci = ci + 1u64
+                    }
+                    pd.insert("children", ba_core.j_arr(move carr))
+                }
+                .None => {}
+            }
+            match bone_children_of.get_cloned(p) {
+                .Some(bones) => {
+                    let entries = bones.entries_cloned()
+                    let bpairs = Vec.with_capacity<(str, std.json.Value)>(entries.len())
+                    let bi: u64 = 0u64
+                    while bi < entries.len() {
+                        let bname = entries[bi].0.clone()
+                        let blist = entries[bi].1.clone()
+                        bpairs.push((bname, din_str_list_json(blist)))
+                        bi = bi + 1u64
+                    }
+                    pd.insert("bones", ba_core.j_obj(move bpairs))
+                }
+                .None => {}
+            }
+            arr.push(din_btree_obj(move pd))
+            pi = pi + 1u64
+        }
+        out.insert("parents", ba_core.j_arr(move arr))
+    }
+
+    let armatures = Vec.new<std.json.Value>()
+    let oi3: u64 = 0u64
+    while oi3 < objects.len() {
+        let object = objects[oi3].clone()
+        if object.kind == "ARMATURE" {
+            let raw = file.get(object.old)
+            let ad = std.BTreeMap.new<str, std.json.Value>()
+            ad.insert("name", ba_core.j_str(object.name.clone()))
+            let pose: Option<ba_blend.Value> = match raw {
+                .Some(r) => match r.follow("pose") {
+                    .Some(p) => {
+                        if p.ty == "bPose" { .Some(p) } else { .None }
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            let bone_names = Vec.new<std.json.Value>()
+            let controls = Vec.new<std.json.Value>()
+            let bone_count: i64 = 0i64
+            if pose is .Some(pose_val) {
+                let channels = pose_val.list("chanbase")
+                let ci: u64 = 0u64
+                while ci < channels.len() {
+                    let channel = channels[ci]
+                    if channel.ty == "bPoseChannel" {
+                        bone_count = bone_count + 1i64
+                        let bone_name = channel.string("name")
+                        bone_names.push(ba_core.j_str(bone_name.clone()))
+                        let group: Option<ba_blend.Value> = match channel.follow("prop") {
+                            .Some(p) => {
+                                if p.ty == "IDProperty" && din_idprop_type(p) == 6i64 { .Some(p) } else { .None }
+                            }
+                            .None => .None
+                        }
+                        let props = din_idprop_ui_map(group)
+                        if props.len() > 0u64 {
+                            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+                            pairs.push(("bone", ba_core.j_str(bone_name.clone())))
+                            pairs.push(("props", din_btree_obj(move props)))
+                            controls.push(ba_core.j_obj(move pairs))
+                        }
+                    }
+                    ci = ci + 1u64
+                }
+            }
+            ad.insert("bones", ba_core.j_i64(bone_count))
+            ad.insert("bone_names", ba_core.j_arr(move bone_names))
+            if controls.len() > 0u64 {
+                ad.insert("controls", ba_core.j_arr(move controls))
+            }
+            match raw {
+                .Some(r) => {
+                    match ba_blend.rig_anim_data(r) {
+                        .Some(adt) => {
+                            if adt.action != 0u64 {
+                                match din_name_of_old(file, adt.action) {
+                                    .Some(aname) => { ad.insert("action", ba_core.j_str(aname)) }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            match din_driver_count(raw) {
+                .Some(dcount) => { ad.insert("drivers", ba_core.j_i64(dcount.to_i64())) }
+                .None => {}
+            }
+            armatures.push(din_btree_obj(move ad))
+        }
+        oi3 = oi3 + 1u64
+    }
+    if armatures.len() > 0u64 {
+        out.insert("armatures", ba_core.j_arr(move armatures))
+    }
+
+    let action_users = Map.new<u64, Vec<str>>()
+    match ba_blend.rig_anim_data(scene) {
+        .Some(adt) => {
+            if adt.action != 0u64 {
+                din_map_push_user(mut action_users, adt.action, scene.id_name())
+            }
+        }
+        .None => {}
+    }
+    let oi4: u64 = 0u64
+    while oi4 < objects.len() {
+        let object = objects[oi4].clone()
+        match file.get(object.old) {
+            .Some(raw) => {
+                match ba_blend.rig_anim_data(raw) {
+                    .Some(adt) => {
+                        if adt.action != 0u64 {
+                            din_map_push_user(mut action_users, adt.action, object.name.clone())
+                        }
+                    }
+                    .None => {}
+                }
+                match raw.follow("data") {
+                    .Some(data) => {
+                        match ba_blend.rig_anim_data(data) {
+                            .Some(adt) => {
+                                if adt.action != 0u64 {
+                                    din_map_push_user(mut action_users, adt.action, "${object.name} (data)")
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        oi4 = oi4 + 1u64
+    }
+    let actions = Vec.new<std.json.Value>()
+    let action_items = file.actions()
+    let ai: u64 = 0u64
+    while ai < action_items.len() {
+        let action = action_items[ai].clone()
+        let ad = std.BTreeMap.new<str, std.json.Value>()
+        ad.insert("name", ba_core.j_str(action.name.clone()))
+        let any: bool = false
+        let min_frame = std.f64.INFINITY
+        let max_frame = std.f64.NEG_INFINITY
+        let fcs = action.all_fcurves()
+        let fi: u64 = 0u64
+        while fi < fcs.len() {
+            let keys = fcs[fi].keyframes
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                any = true
+                let f = keys[ki].frame.to_f64()
+                min_frame = std.f64.min(min_frame, f)
+                max_frame = std.f64.max(max_frame, f)
+                ki = ki + 1u64
+            }
+            fi = fi + 1u64
+        }
+        let manual: bool = match file.get(action.old) {
+            .Some(v) => (v.int("flag") & 1i64) != 0i64
+            .None => false
+        }
+        let frame_start: f64 = if manual || !any {
+            action.frame_start.to_f64()
+        } else {
+            min_frame
+        }
+        let frame_end: f64 = if manual || !any {
+            action.frame_end.to_f64()
+        } else {
+            max_frame
+        }
+        ad.insert("frame_start", din_jd(frame_start))
+        ad.insert("frame_end", din_jd(frame_end))
+        ad.insert("fcurves", ba_core.j_i64(fcs.len().to_i64()))
+        match action_users.lookup(action.old) {
+            .Some(users) => {
+                let uarr = Vec.with_capacity<std.json.Value>(users.len())
+                let ui: u64 = 0u64
+                while ui < users.len() {
+                    uarr.push(ba_core.j_str(users[ui].clone()))
+                    ui = ui + 1u64
+                }
+                ad.insert("users", ba_core.j_arr(move uarr))
+            }
+            .None => {}
+        }
+        actions.push(din_btree_obj(move ad))
+        ai = ai + 1u64
+    }
+    if actions.len() > 0u64 {
+        out.insert("actions", ba_core.j_arr(move actions))
+    }
+
+    let eval_file = eng.evaluated_document()
+    let cameras = Map.new<u64, ba_blend.Camera>()
+    let cams = eval_file.cameras()
+    let cmi: u64 = 0u64
+    while cmi < cams.len() {
+        cameras.insert(cams[cmi].old, cams[cmi].clone())
+        cmi = cmi + 1u64
+    }
+    let lights = Map.new<u64, ba_blend.Light>()
+    let light_items = file.lights()
+    let lti: u64 = 0u64
+    while lti < light_items.len() {
+        lights.insert(light_items[lti].old, light_items[lti].clone())
+        lti = lti + 1u64
+    }
+    let camera_rows = Vec.new<std.json.Value>()
+    let light_rows = Vec.new<std.json.Value>()
+    let oi5: u64 = 0u64
+    while oi5 < objects.len() {
+        let object = objects[oi5].clone()
+        if object.kind == "CAMERA" {
+            match cameras.lookup(object.data) {
+                .Some(cam) => {
+                    let cd = std.BTreeMap.new<str, std.json.Value>()
+                    cd.insert("name", ba_core.j_str(object.name.clone()))
+                    din_btree_extend(mut cd, din_camera_data_json(cam.clone()))
+                    if din_object_has_world_offset(object, file.get(object.old)) {
+                        cd.insert("matrix_world", din_world_matrix_json(snapshot, snap_map, object))
+                    }
+                    camera_rows.push(din_btree_obj(move cd))
+                }
+                .None => {}
+            }
+        } else if object.kind == "LIGHT" {
+            match lights.lookup(object.data) {
+                .Some(light) => {
+                    let ld = std.BTreeMap.new<str, std.json.Value>()
+                    ld.insert("name", ba_core.j_str(object.name.clone()))
+                    din_btree_extend(mut ld, din_light_data_json(light.clone()))
+                    light_rows.push(din_btree_obj(move ld))
+                }
+                .None => {}
+            }
+        }
+        oi5 = oi5 + 1u64
+    }
+    if camera_rows.len() > 0u64 {
+        out.insert("cameras", ba_core.j_arr(move camera_rows))
+    }
+    if light_rows.len() > 0u64 {
+        out.insert("lights", ba_core.j_arr(move light_rows))
+    }
+    out.insert("world", din_world_value(file, scene))
+    let vsmap = std.BTreeMap.new<str, std.json.Value>()
+    if scene.field("view_settings") is .Some(vs) {
+        vsmap.insert("view_transform", ba_core.j_str(vs.string("view_transform")))
+        vsmap.insert("look", ba_core.j_str(vs.string("look")))
+        vsmap.insert("exposure", din_jf(vs.float("exposure")))
+        vsmap.insert("gamma", din_jf(vs.float("gamma")))
+    }
+    out.insert("view_settings", din_btree_obj(move vsmap))
+
+    let slot_counts = Map.new<u64, i64>()
+    let oi6: u64 = 0u64
+    while oi6 < objects.len() {
+        let object = objects[oi6].clone()
+        let si: u64 = 0u64
+        while si < object.material_slots.len() {
+            let slot = object.material_slots[si]
+            if slot.material != 0u64 {
+                din_map_incr(mut slot_counts, slot.material)
+            }
+            si = si + 1u64
+        }
+        oi6 = oi6 + 1u64
+    }
+    let materials = Vec.new<std.json.Value>()
+    let mats = file.materials()
+    let mi: u64 = 0u64
+    while mi < mats.len() {
+        let m = mats[mi].clone()
+        let slots: i64 = match slot_counts.lookup(m.old) {
+            .Some(v) => v
+            .None => 0i64
+        }
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        pairs.push(("name", ba_core.j_str(m.name)))
+        pairs.push(("slots", ba_core.j_i64(slots)))
+        materials.push(ba_core.j_obj(move pairs))
+        mi = mi + 1u64
+    }
+    out.insert("materials", ba_core.j_arr(move materials))
+
+    let custom_props = Vec.new<std.json.Value>()
+    let anchors = Vec.new<std.json.Value>()
+    let oi7: u64 = 0u64
+    while oi7 < objects.len() {
+        let object = objects[oi7].clone()
+        let raw = file.get(object.old)
+        let evaluated_raw: Option<ba_blend.Value> = match eval_file.get(object.old) {
+            .Some(v) => .Some(v)
+            .None => raw
+        }
+        let props = din_object_custom_props_ui(evaluated_raw)
+        if props.len() > 0u64 {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("object", ba_core.j_str(object.name.clone())))
+            pairs.push(("props", din_btree_obj(move props)))
+            custom_props.push(ba_core.j_obj(move pairs))
+        }
+        if object.kind == "EMPTY" {
+            match evaluated_raw {
+                .Some(eraw) => {
+                    match din_id_property_group(eraw) {
+                        .Some(root) => {
+                            let members = din_idprop_members(root)
+                            let anchor: Option<ba_blend.Value> = .None
+                            let ai2: u64 = 0u64
+                            while ai2 < members.len() {
+                                if members[ai2].string("name") == "anchor" {
+                                    anchor = .Some(members[ai2])
+                                    break
+                                }
+                                ai2 = ai2 + 1u64
+                            }
+                            match anchor {
+                                .Some(av) => {
+                                    match din_idprop_with_ui(av) {
+                                        .Some(aval) => {
+                                            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+                                            pairs.push(("name", ba_core.j_str(object.name.clone())))
+                                            pairs.push(("anchor", move aval))
+                                            anchors.push(ba_core.j_obj(move pairs))
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        oi7 = oi7 + 1u64
+    }
+    if custom_props.len() > 0u64 {
+        out.insert("custom_props", ba_core.j_arr(move custom_props))
+    }
+    if anchors.len() > 0u64 {
+        out.insert("anchors", ba_core.j_arr(move anchors))
+    }
+    let libraries = Vec.new<std.json.Value>()
+    let libs = file.libraries()
+    let li2: u64 = 0u64
+    while li2 < libs.len() {
+        libraries.push(ba_core.j_str(libs[li2].path.clone()))
+        li2 = li2 + 1u64
+    }
+    if libraries.len() > 0u64 {
+        out.insert("libraries", ba_core.j_arr(move libraries))
+    }
+    return .Ok(din_btree_obj(move out))
+}
+
+// ---------------------------------------------------------------------------
+// External paths
+// ---------------------------------------------------------------------------
+
+priv fn din_cwd() -> Option<str> needs { std.sys.FsSys } {
+    try {
+        .Some(std.sys.cwd()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn din_expand_path(raw: str, file_path: str) -> str needs { std.sys.FsSys } {
+    if std.text.starts_with(raw, "//") {
+        let rest = raw[2u64..raw.len()].clone()
+        let base: str = if file_path.is_empty() {
+            din_cwd() ?? ""
+        } else {
+            match ba_core.path_parent(file_path) {
+                .Some(p) => p
+                .None => ""
+            }
+        }
+        return ba_core.path_join(base, rest)
+    }
+    return raw.clone()
+}
+
+priv fn din_external_paths(eng: NativeEngine) -> Vec<str> needs { std.sys.FsSys } {
+    let file = eng.document()
+    let file_path = eng.file_path()
+    let paths = Vec.new<str>()
+    let ext_files = file.external_files()
+    let ei: u64 = 0u64
+    while ei < ext_files.len() {
+        let ext = ext_files[ei].clone()
+        if !(ext.packed is .Some(_)) && !std.text.starts_with(ext.path, "<") && ext.path != ".Bfont" {
+            paths.push(din_expand_path(ext.path, file_path))
+        }
+        ei = ei + 1u64
+    }
+    let clips = file.ids("MC")
+    let ci: u64 = 0u64
+    while ci < clips.len() {
+        let v = clips[ci]
+        if v.ty == "MovieClip" {
+            let path: str = if v.field("filepath") is .Some(_) {
+                v.string("filepath")
+            } else {
+                v.string("name")
+            }
+            if !path.is_empty() && !std.text.starts_with(path, "<") {
+                paths.push(din_expand_path(path, file_path))
+            }
+        }
+        ci = ci + 1u64
+    }
+    let vols = file.ids("VO")
+    let vi: u64 = 0u64
+    while vi < vols.len() {
+        let v = vols[vi]
+        if v.ty == "Volume" && v.ptr("packedfile") == 0u64 {
+            let path = v.string("filepath")
+            if !path.is_empty() && !std.text.starts_with(path, "<") {
+                paths.push(din_expand_path(path, file_path))
+            }
+        }
+        vi = vi + 1u64
+    }
+    let caches = file.ids("CF")
+    let cfi: u64 = 0u64
+    while cfi < caches.len() {
+        let v = caches[cfi]
+        if v.ty == "CacheFile" {
+            let path = v.string("filepath")
+            if !path.is_empty() && !std.text.starts_with(path, "<") {
+                paths.push(din_expand_path(path, file_path))
+            }
+        }
+        cfi = cfi + 1u64
+    }
+    return paths
+}
+
+// ---------------------------------------------------------------------------
+// NativeEngine hooks
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.scene_inspect_json(eng: NativeEngine) -> Result<str, ShimError> {
+    let value = din_scene_inspect_value(eng)?
+    return .Ok(std.json.Value.encode(value))
+}
+
+pub fn NativeEngine.inspect_overview(eng: NativeEngine) -> Result<std.json.Value, ShimError> {
+    return din_overview_value(eng)
+}
+
+pub fn NativeEngine.inspect_objects(eng: NativeEngine, include_bounds: bool) -> Result<Vec<std.json.Value>, ShimError> {
+    let file = eng.document()
+    let eval_file = eng.evaluated_document()
+    let snapshot = eng.snapshot_cached()
+    return .Ok(din_full_object_rows(file, eval_file, snapshot, include_bounds))
+}
+
+pub fn NativeEngine.object_inspect(eng: NativeEngine, name: str) -> Result<std.json.Value, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    return din_object_detail_value(eng, name, true, .None)
+}
+
+pub fn NativeEngine.object_inspect_at(
+    eng: NativeEngine,
+    name: str,
+    frame: Option<i32>,
+    evaluate: bool,
+) -> Result<std.json.Value, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    return din_object_detail_value(eng, name, evaluate, frame)
+}
+
+pub fn NativeEngine.inspect_op_json(eng: NativeEngine, op: str, payload: str) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let trimmed = std.text.trim(payload)
+    let payload_val: std.json.Value = if trimmed.is_empty() {
+        ba_core.j_obj_empty()
+    } else {
+        try {
+            std.json.Value.parse(payload)?
+        } catch {
+            e => return .Err(ShimError.from_json(e))
+        }
+    }
+    let value: std.json.Value = if op == "scene_full" {
+        let include_bounds: bool = match ba_core.j_get_bool(payload_val, "include_bounds") {
+            .Some(v) => v
+            .None => false
+        }
+        din_scene_full_value(eng, include_bounds)?
+    } else if op == "scene_overview" {
+        din_overview_value(eng)?
+    } else if op == "object_detail" {
+        let name: str = match ba_core.j_get_str(payload_val, "name") {
+            .Some(n) => n
+            .None => return .Err(ShimError.invalid("object_detail requires a name"))
+        }
+        let evaluate: bool = match ba_core.j_get_bool(payload_val, "evaluate") {
+            .Some(v) => v
+            .None => true
+        }
+        let frame: Option<i32> = match ba_core.j_get_i64(payload_val, "frame") {
+            .Some(f) => .Some(f.to_i32())
+            .None => .None
+        }
+        din_object_detail_value(eng, name, evaluate, frame)?
+    } else if op == "validate_facts" {
+        din_validate_facts_value(eng)?
+    } else if op == "depsgraph_state" {
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+        pairs.push(("evaluated", ba_core.j_bool(true)))
+        ba_core.j_obj(move pairs)
+    } else {
+        return .Err(ShimError.unsupported("Unknown inspect op: ${op}"))
+    }
+    return .Ok(std.json.Value.encode(value))
+}
+
+pub fn NativeEngine.external_paths_json(eng: NativeEngine) -> Result<str, ShimError> needs { std.sys.FsSys } {
+    let paths = din_external_paths(eng)
+    return .Ok(std.json.Value.encode(ba_core.j_str_arr(paths.view_of())))
+}
+

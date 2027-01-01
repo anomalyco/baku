@@ -1,0 +1,1084 @@
+namespace ba_core.blend_bridge.weighted_geometry
+
+//! Blender's Weighted Normal modifier on the authored polygon mesh.
+//!
+//! Blender builds one aggregate normal per vertex, or per smooth fan when
+//! Keep Sharp is enabled, then writes those directions as custom corner
+//! normals. Smooth fans follow Blender's corner-space topology gates: sharp
+//! faces, sharp edges, non-manifold edges, and opposite-winding faces all
+//! break a fan.
+
+priv const wg_VECTOR_EPS: f32 = 1.0e-6f32
+priv const wg_MODE_FACE: i64 = 0i64
+priv const wg_MODE_ANGLE: i64 = 1i64
+priv const wg_MODE_FACE_ANGLE: i64 = 2i64
+priv const wg_KEEP_SHARP: i64 = 1i64 << 0i64
+priv const wg_INVERT_VGROUP: i64 = 1i64 << 1i64
+priv const wg_FACE_INFLUENCE: i64 = 1i64 << 2i64
+priv const wg_KNOWN_FLAGS: i64 = wg_KEEP_SHARP | wg_INVERT_VGROUP | wg_FACE_INFLUENCE
+priv const wg_CACHED_POWERS: u64 = 128u64
+
+/// Blender 5.3 face-domain INT attribute storing per-face normal strength.
+pub const FACE_STRENGTH_ATTR: str = "__mod_weightednormals_faceweight"
+pub const FACE_STRENGTH_WEAK: i32 = -16384i32
+pub const FACE_STRENGTH_MEDIUM: i32 = 0i32
+pub const FACE_STRENGTH_STRONG: i32 = 16384i32
+
+/// Apply a Blender 5.3 Weighted Normal modifier in place without an external
+/// face-strength attribute slice.
+pub fn apply(raw: ba_blend.Value, mut mesh: ba_blend.Mesh) -> Option<()> {
+    apply_with_strength(raw, mut mesh, .None)
+}
+
+/// Apply a Blender 5.3 Weighted Normal modifier in place, optionally using
+/// per-face __mod_weightednormals_faceweight values when use_face_influence
+/// is enabled.
+pub fn apply_with_strength(raw: ba_blend.Value, mut mesh: ba_blend.Mesh, face_strength: Option<[i32]>) -> Option<()> {
+    if raw.ty != "WeightedNormalModifierData" {
+        return .None
+    }
+    let mode = raw.int("mode")
+    if mode < wg_MODE_FACE || mode > wg_MODE_FACE_ANGLE {
+        return .None
+    }
+    let flags = raw.int("flag")
+    if (flags & wg_KNOWN_FLAGS) != flags {
+        return .None
+    }
+    let weight = raw.int("weight")
+    if weight < 1i64 || weight > 100i64 {
+        return .None
+    }
+    let thresh = raw.float("thresh")
+    if !std.f32.is_finite(thresh) || thresh < 0.0f32 {
+        return .None
+    }
+    let keep_sharp = flags & wg_KEEP_SHARP != 0i64
+    let invert_vgroup = flags & wg_INVERT_VGROUP != 0i64
+    let use_face_influence = flags & wg_FACE_INFLUENCE != 0i64
+
+    let corners = mesh.corner_verts.len()
+    let verts = mesh.positions.len()
+    let edges = mesh.edges.len()
+    let face_offsets_len = mesh.face_offsets.len()
+    let faces = if face_offsets_len == 0u64 { 0u64 } else { face_offsets_len - 1u64 }
+    if faces == 0u64 && corners == 0u64 {
+        return .Some(())
+    }
+    if corners > std.i32.MAX.to_u64() || face_offsets_len == 0u64 || mesh.face_offsets[0] != 0i32 {
+        return .None
+    }
+    if mesh.face_offsets[face_offsets_len - 1u64] != corners.to_i32() {
+        return .None
+    }
+    let fo_i: u64 = 0u64
+    while fo_i + 1u64 < face_offsets_len {
+        let a = mesh.face_offsets[fo_i]
+        let b = mesh.face_offsets[fo_i + 1u64]
+        if b < a || b - a < 3i32 {
+            return .None
+        }
+        fo_i += 1u64
+    }
+    let cv_i: u64 = 0u64
+    while cv_i < corners {
+        let vertex = mesh.corner_verts[cv_i]
+        if vertex < 0i32 || vertex.to_u64() >= verts {
+            return .None
+        }
+        cv_i += 1u64
+    }
+    let pos_i: u64 = 0u64
+    while pos_i < verts {
+        let p = mesh.positions[pos_i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+        pos_i += 1u64
+    }
+
+    // MOD_get_vgroup: a missing vertex group name or absent CD_MDEFORMVERT
+    // layer disables masking so every vertex is processed. When present,
+    // MOD_weighted_normal.cc tests group membership (BKE_defvert_find_index),
+    // so even an explicit weight of 0.0 counts as belonging to the group.
+    let defgrp_name = raw.string("defgrp_name")
+    let vgroup: Option<u64> = .None
+    if !defgrp_name.is_empty() && mesh.weights.len() == verts {
+        let gi: u64 = 0u64
+        while gi < mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp_name {
+                vgroup = .Some(gi)
+                break
+            }
+            gi += 1u64
+        }
+    }
+    let vert_selected: Option<Vec<bool>> = .None
+    if vgroup is .Some(grp) {
+        let sel = Vec.with_capacity<bool>(mesh.weights.len())
+        let wi: u64 = 0u64
+        while wi < mesh.weights.len() {
+            let in_group = false
+            let wj: u64 = 0u64
+            while wj < mesh.weights[wi].len() {
+                let g = mesh.weights[wi][wj].0
+                if g.to_u64() == grp {
+                    in_group = true
+                    break
+                }
+                wj += 1u64
+            }
+            if invert_vgroup {
+                sel.push(!in_group)
+            } else {
+                sel.push(in_group)
+            }
+            wi += 1u64
+        }
+        vert_selected = .Some(sel)
+    }
+    let has_unselected = false
+    if vert_selected is .Some(sel) {
+        let si: u64 = 0u64
+        while si < sel.len() {
+            if !sel[si] {
+                has_unselected = true
+                break
+            }
+            si += 1u64
+        }
+    }
+
+    let strengths: Option<[i32]> = .None
+    if use_face_influence {
+        if face_strength is .Some(fs) && fs.len() == faces {
+            strengths = .Some(fs)
+        }
+    }
+
+    let selected_vert = Vec.filled<bool>(verts, true)
+    if vert_selected is .Some(sel) {
+        let svi: u64 = 0u64
+        while svi < verts {
+            selected_vert[svi] = sel[svi]
+            svi += 1u64
+        }
+    }
+
+    let face_of_corner = Vec.filled<u64>(corners, 0u64)
+    let fi: u64 = 0u64
+    while fi < faces {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = mesh.face_offsets[fi + 1u64].to_u64()
+        let ci: u64 = start
+        while ci < end {
+            face_of_corner[ci] = fi
+            ci += 1u64
+        }
+        fi += 1u64
+    }
+
+    let need_area = mode == wg_MODE_FACE || mode == wg_MODE_FACE_ANGLE
+    let face_normals = Vec.with_capacity<[f32; 3]>(faces)
+    let face_areas = Vec.filled<f32>(faces, 0.0f32)
+    let nf_i: u64 = 0u64
+    while nf_i < faces {
+        let start = mesh.face_offsets[nf_i].to_u64()
+        let end = mesh.face_offsets[nf_i + 1u64].to_u64()
+        let fv = mesh.corner_verts[start..end]
+        face_normals.push(face_normal(mesh.positions.view_of(), fv))
+        if need_area {
+            face_areas[nf_i] = face_area(mesh.positions.view_of(), fv)
+        }
+        nf_i += 1u64
+    }
+
+    let existing: Option<Vec<[f32; 3]>> = .None
+    let existing_invalid = false
+    let decode_pairs: Option<Vec<[i16; 2]>> = .None
+    if mesh.custom_normals is .Some(cn) {
+        match cn {
+            .Float { domain, values } => {
+                if domain == ba_blend.MeshDomain.Corner && values.len() == corners {
+                    existing = .Some(values.clone())
+                } else if domain == ba_blend.MeshDomain.Point && values.len() == verts {
+                    let mapped = Vec.with_capacity<[f32; 3]>(corners)
+                    let ci: u64 = 0u64
+                    while ci < corners {
+                        mapped.push(values[mesh.corner_verts[ci].to_u64()])
+                        ci += 1u64
+                    }
+                    existing = .Some(mapped)
+                } else if domain == ba_blend.MeshDomain.Face && values.len() == faces {
+                    let mapped = Vec.with_capacity<[f32; 3]>(corners)
+                    let ci: u64 = 0u64
+                    while ci < corners {
+                        mapped.push(values[face_of_corner[ci]])
+                        ci += 1u64
+                    }
+                    existing = .Some(mapped)
+                } else {
+                    existing_invalid = true
+                }
+            }
+            .Encoded { domain, values } => {
+                if domain == ba_blend.MeshDomain.Point || domain == ba_blend.MeshDomain.Face {
+                    // encoded point/face normals are ignored
+                } else if domain == ba_blend.MeshDomain.Corner && values.len() == corners {
+                    let all_zero = true
+                    let ci: u64 = 0u64
+                    while ci < values.len() {
+                        let p = values[ci]
+                        if p[0] != 0i16 || p[1] != 0i16 {
+                            all_zero = false
+                            break
+                        }
+                        ci += 1u64
+                    }
+                    if !all_zero {
+                        decode_pairs = .Some(values.clone())
+                    }
+                } else {
+                    existing_invalid = true
+                }
+            }
+        }
+    }
+    if existing_invalid {
+        return .None
+    }
+    if decode_pairs is .Some(pairs) {
+        let pairs_view = pairs.view_of()
+        match ba_core.blend_bridge.geometry.fan_normals(mesh, face_normals.view_of(), .Some(pairs_view)) {
+            .Ok(decoded) => {
+                existing = .Some(decoded)
+            }
+            .Err(_) => {
+                return .None
+            }
+        }
+    }
+
+    let need_fans = keep_sharp || (has_unselected && existing.is_none())
+    if need_fans {
+        if mesh.corner_edges.len() != corners {
+            return .None
+        }
+        let ce_i: u64 = 0u64
+        while ce_i < corners {
+            let edge = mesh.corner_edges[ce_i]
+            if edge < 0i32 || edge.to_u64() >= edges {
+                return .None
+            }
+            ce_i += 1u64
+        }
+    }
+
+    let corner_angles = Vec.filled<f32>(corners, 0.0f32)
+    if mode == wg_MODE_ANGLE || mode == wg_MODE_FACE_ANGLE {
+        let ci: u64 = 0u64
+        while ci < corners {
+            let nb = neighbors(ci, face_of_corner.view_of(), mesh.face_offsets.view_of())
+            let prev_c = nb.0
+            let next_c = nb.1
+            let point = mesh.positions[mesh.corner_verts[ci].to_u64()]
+            let previous = mesh.positions[mesh.corner_verts[prev_c].to_u64()]
+            let next = mesh.positions[mesh.corner_verts[next_c].to_u64()]
+            let ray_previous = normalize(sub(previous, point))
+            let ray_next = normalize(sub(point, next))
+            corner_angles[ci] = std.f32.PI - angle_normalized(ray_previous, ray_next)
+            ci += 1u64
+        }
+    }
+
+    let space_of_corner = Vec.new<u64>()
+    let built_fan_normals = Vec.new<[f32; 3]>()
+    let space_count = 0u64
+    if need_fans {
+        match build_fans(mesh, face_of_corner.view_of(), face_normals.view_of()) {
+            .Some((sc, fnv, cnt)) => {
+                space_of_corner = sc
+                built_fan_normals = fnv
+                space_count = cnt
+            }
+            .None => {
+                return .None
+            }
+        }
+    }
+
+    let cap = if mode == wg_MODE_FACE { faces } else { corners }
+    let pairs = Vec.with_capacity<(f32, u64)>(cap)
+    if mode == wg_MODE_FACE {
+        let pi: u64 = 0u64
+        while pi < faces {
+            pairs.push((face_areas[pi], pi))
+            pi += 1u64
+        }
+    } else if mode == wg_MODE_ANGLE {
+        let pi: u64 = 0u64
+        while pi < corners {
+            pairs.push((corner_angles[pi], pi))
+            pi += 1u64
+        }
+    } else {
+        let pi: u64 = 0u64
+        while pi < corners {
+            pairs.push((corner_angles[pi] * face_areas[face_of_corner[pi]], pi))
+            pi += 1u64
+        }
+    }
+    // Finite input coordinates can still overflow an area cross
+    // product. Never sort a partially ordered set of weights.
+    let pfi: u64 = 0u64
+    while pfi < pairs.len() {
+        if !std.f32.is_finite(pairs[pfi].0) {
+            return .None
+        }
+        pfi += 1u64
+    }
+    pairs.sort_by { a, b => total_cmp_f32(b.0, a.0) }
+
+    let weight_factor = weight.to_f32() / 50.0f32
+    if weight == 100i64 {
+        weight_factor = std.i16.MAX.to_f32()
+    } else if weight == 1i64 {
+        weight_factor = 1.0f32 / std.i16.MAX.to_f32()
+    } else if (weight_factor - 1.0f32) * 25.0f32 > 1.0f32 {
+        weight_factor = (weight_factor - 1.0f32) * 25.0f32
+    }
+
+    let item_count = if keep_sharp { space_count } else { verts }
+    let items = Vec.filled<wg_Aggregate>(item_count, wg_Aggregate.default())
+    let cached = Vec.filled<f32>(wg_CACHED_POWERS, 0.0f32)
+    if mode == wg_MODE_FACE {
+        let idx: u64 = 0u64
+        while idx < pairs.len() {
+            let value = pairs[idx].0
+            let face = pairs[idx].1
+            let normal = face_normals[face]
+            let strength: Option<i32> = .None
+            if strengths is .Some(s) {
+                strength = .Some(s[face])
+            }
+            let start = mesh.face_offsets[face].to_u64()
+            let end = mesh.face_offsets[face + 1u64].to_u64()
+            let corner: u64 = start
+            while corner < end {
+                let vertex = mesh.corner_verts[corner].to_u64()
+                if !selected_vert[vertex] {
+                    corner += 1u64
+                    continue
+                }
+                let item = if keep_sharp {
+                    space_of_corner[corner]
+                } else {
+                    vertex
+                }
+                let res = aggregate(
+                    items[item],
+                    normal,
+                    value,
+                    strength,
+                    thresh,
+                    weight_factor,
+                    cached,
+                )
+                items[item] = res.0
+                cached = res.1
+                corner += 1u64
+            }
+            idx += 1u64
+        }
+    } else {
+        let idx: u64 = 0u64
+        while idx < pairs.len() {
+            let value = pairs[idx].0
+            let corner = pairs[idx].1
+            let vertex = mesh.corner_verts[corner].to_u64()
+            if !selected_vert[vertex] {
+                idx += 1u64
+                continue
+            }
+            let face = face_of_corner[corner]
+            let strength: Option<i32> = .None
+            if strengths is .Some(s) {
+                strength = .Some(s[face])
+            }
+            let item = if keep_sharp {
+                space_of_corner[corner]
+            } else {
+                vertex
+            }
+            let res = aggregate(
+                items[item],
+                face_normals[face],
+                value,
+                strength,
+                thresh,
+                weight_factor,
+                cached,
+            )
+            items[item] = res.0
+            cached = res.1
+            idx += 1u64
+        }
+    }
+
+    let ii: u64 = 0u64
+    while ii < items.len() {
+        let normal = items[ii].normal
+        let len = length(normal)
+        if std.f32.is_finite(len) && len >= wg_VECTOR_EPS {
+            items[ii].normal = scale(normal, 1.0f32 / len)
+        } else {
+            items[ii].normal = [0.0f32; 3]
+        }
+        ii += 1u64
+    }
+
+    let out = Vec.filled<[f32; 3]>(corners, [0.0f32; 3])
+    if keep_sharp {
+        let corner: u64 = 0u64
+        while corner < corners {
+            let vertex = mesh.corner_verts[corner].to_u64()
+            if !selected_vert[vertex] {
+                let fb: [f32; 3] = if existing is .Some(old) {
+                    old[corner]
+                } else {
+                    built_fan_normals[corner]
+                }
+                out[corner] = fb
+                corner += 1u64
+                continue
+            }
+            let normal = items[space_of_corner[corner]].normal
+            if normal != [0.0f32; 3] {
+                out[corner] = normal
+            } else {
+                let fb: [f32; 3] = if existing is .Some(old) {
+                    old[corner]
+                } else {
+                    built_fan_normals[corner]
+                }
+                out[corner] = fb
+            }
+            corner += 1u64
+        }
+    } else {
+        let need_vnorms = false
+        let vi: u64 = 0u64
+        while vi < items.len() {
+            if selected_vert[vi] && items[vi].normal == [0.0f32; 3] {
+                need_vnorms = true
+                break
+            }
+            vi += 1u64
+        }
+        let vertex_normals = Vec.new<[f32; 3]>()
+        if need_vnorms {
+            vertex_normals = compute_vertex_normals(
+                mesh.positions.view_of(),
+                mesh.corner_verts.view_of(),
+                mesh.face_offsets.view_of(),
+                face_normals.view_of(),
+            )
+        }
+        let corner: u64 = 0u64
+        while corner < corners {
+            let vertex = mesh.corner_verts[corner].to_u64()
+            if !selected_vert[vertex] {
+                let fb: [f32; 3] = if existing is .Some(old) {
+                    old[corner]
+                } else {
+                    built_fan_normals[corner]
+                }
+                out[corner] = fb
+                corner += 1u64
+                continue
+            }
+            let normal = items[vertex].normal
+            if normal != [0.0f32; 3] {
+                out[corner] = normal
+            } else if need_vnorms {
+                out[corner] = vertex_normals[vertex]
+            } else {
+                out[corner] = [0.0f32; 3]
+            }
+            corner += 1u64
+        }
+    }
+    mesh.custom_normals = .Some(ba_blend.CustomNormals.Float {
+        domain: ba_blend.MeshDomain.Corner,
+        values: out,
+    })
+    .Some(())
+}
+
+@derive(Copy)
+priv struct wg_Aggregate {
+    normal: [f32; 3],
+    loops: u64,
+    current: f32,
+    strength: i32,
+}
+
+priv fn wg_Aggregate.default() -> wg_Aggregate {
+    wg_Aggregate {
+        normal: [0.0f32; 3],
+        loops: 0u64,
+        current: 0.0f32,
+        strength: std.i32.MIN,
+    }
+}
+
+priv fn aggregate(
+    item: wg_Aggregate,
+    face_normal: [f32; 3],
+    value: f32,
+    strength: Option<i32>,
+    thresh: f32,
+    weight_factor: f32,
+    cached: Vec<f32>,
+) -> (wg_Aggregate, Vec<f32>) {
+    let it = item
+    let c = cached.clone()
+    if strength is .Some(st) {
+        if st < it.strength {
+            return (it, c)
+        }
+        if st > it.strength {
+            it.strength = st
+            it.normal = [0.0f32; 3]
+            it.loops = 0u64
+            it.current = 0.0f32
+        }
+    }
+    if it.current == 0.0f32 {
+        it.current = value
+    }
+    if std.f32.abs(it.current - value) > thresh {
+        it.loops += 1u64
+        it.current = value
+    }
+    let loops = it.loops
+    let inverse = if loops < wg_CACHED_POWERS {
+        if c[loops] == 0.0f32 {
+            c[loops] = 1.0f32 / ba_core.powi_f32(weight_factor, loops.to_i32())
+        }
+        c[loops]
+    } else {
+        1.0f32 / ba_core.powi_f32(weight_factor, loops.to_i32())
+    }
+    let amount = value * inverse
+    it.normal[0] += face_normal[0] * amount
+    it.normal[1] += face_normal[1] * amount
+    it.normal[2] += face_normal[2] * amount
+    (it, c)
+}
+
+@derive(Copy)
+priv enum wg_EdgeInfo {
+    Uninitialized,
+    One(u64, bool),
+    Two(u64, u64),
+    Sharp,
+}
+
+priv fn add_corner_to_edge(info: wg_EdgeInfo, corner: u64, towards: bool, sharp: bool) -> wg_EdgeInfo {
+    match info {
+        .Uninitialized => {
+            if sharp {
+                .Sharp
+            } else {
+                .One(corner, towards)
+            }
+        }
+        .One(first, first_towards) => {
+            if first_towards == towards {
+                .Sharp
+            } else {
+                .Two(first, corner)
+            }
+        }
+        .Two(_, _) => .Sharp,
+        .Sharp => .Sharp,
+    }
+}
+
+priv fn local_edge(key: u64, mut map: Map<u64, u64>, mut infos: Vec<wg_EdgeInfo>) -> u64 {
+    if map.lookup(key) is .Some(edge) {
+        return edge
+    }
+    let edge = infos.len()
+    infos.push(wg_EdgeInfo.Uninitialized)
+    map.insert(key, edge)
+    edge
+}
+
+priv fn build_fans(
+    mesh: ba_blend.Mesh,
+    face_of_corner: [u64],
+    face_normals: [[f32; 3]],
+) -> Option<(Vec<u64>, Vec<[f32; 3]>, u64)> {
+    let corners = mesh.corner_verts.len()
+    let verts = mesh.positions.len()
+    let counts = Vec.filled<u64>(verts, 0u64)
+    let ci: u64 = 0u64
+    while ci < corners {
+        let vertex = mesh.corner_verts[ci].to_u64()
+        counts[vertex] += 1u64
+        ci += 1u64
+    }
+    let offsets = Vec.filled<u64>(verts + 1u64, 0u64)
+    let vi: u64 = 0u64
+    while vi < verts {
+        if offsets[vi] > std.u64.MAX - counts[vi] {
+            return .None
+        }
+        offsets[vi + 1u64] = offsets[vi] + counts[vi]
+        vi += 1u64
+    }
+    let fill = offsets.clone()
+    let incident = Vec.filled<u64>(corners, 0u64)
+    let ic: u64 = 0u64
+    while ic < corners {
+        let vertex = mesh.corner_verts[ic].to_u64()
+        incident[fill[vertex]] = ic
+        fill[vertex] += 1u64
+        ic += 1u64
+    }
+
+    let space_of_corner = Vec.filled<u64>(corners, std.u64.MAX)
+    let fan_normals_vec = Vec.filled<[f32; 3]>(corners, [0.0f32; 3])
+    let space_count = 0u64
+
+    let vertex: u64 = 0u64
+    while vertex < verts {
+        let start = offsets[vertex]
+        let count = counts[vertex]
+        if count == 0u64 {
+            vertex += 1u64
+            continue
+        }
+        let incident_slice = incident[start..offsets[vertex + 1u64]]
+        let edge_map = Map.new<u64, u64>()
+        let edge_infos = Vec.new<wg_EdgeInfo>()
+        let local_prev = Vec.filled<u64>(count, 0u64)
+        let local_next = Vec.filled<u64>(count, 0u64)
+
+        let local: u64 = 0u64
+        while local < count {
+            let corner = incident_slice[local]
+            let nb = neighbors(corner, face_of_corner, mesh.face_offsets.view_of())
+            let prev_vertex = mesh.corner_verts[nb.0].to_u64()
+            let next_vertex = mesh.corner_verts[nb.1].to_u64()
+            local_prev[local] = local_edge(prev_vertex, mut edge_map, mut edge_infos)
+            local_next[local] = local_edge(next_vertex, mut edge_map, mut edge_infos)
+            local += 1u64
+        }
+
+        let local2: u64 = 0u64
+        while local2 < count {
+            let corner = incident_slice[local2]
+            let face = face_of_corner[corner]
+            if bool_at(mesh.sharp_face.view_of(), face) {
+                edge_infos[local_prev[local2]] = wg_EdgeInfo.Sharp
+                edge_infos[local_next[local2]] = wg_EdgeInfo.Sharp
+                local2 += 1u64
+                continue
+            }
+            let nb = neighbors(corner, face_of_corner, mesh.face_offsets.view_of())
+            let prev_corner = nb.0
+            let prev_edge = mesh.corner_edges[prev_corner].to_u64()
+            let next_edge = mesh.corner_edges[corner].to_u64()
+            let prev_sharp = bool_at(mesh.sharp_edge.view_of(), prev_edge)
+            let next_sharp = bool_at(mesh.sharp_edge.view_of(), next_edge)
+            edge_infos[local_prev[local2]] = add_corner_to_edge(edge_infos[local_prev[local2]], local2, true, prev_sharp)
+            edge_infos[local_next[local2]] = add_corner_to_edge(edge_infos[local_next[local2]], local2, false, next_sharp)
+            local2 += 1u64
+        }
+
+        let visited = Vec.filled<bool>(count, false)
+        let stack = Vec.new<u64>()
+        let group = Vec.new<u64>()
+        let seed: u64 = 0u64
+        while seed < count {
+            if visited[seed] {
+                seed += 1u64
+                continue
+            }
+            group.clear()
+            stack.clear()
+            visited[seed] = true
+            stack.push(seed)
+            while stack.try_pop() is .Some(local) {
+                group.push(local)
+                let e: u64 = 0u64
+                while e < 2u64 {
+                    let edge = if e == 0u64 { local_prev[local] } else { local_next[local] }
+                    if edge_infos[edge] is .Two(a, b) {
+                        let has_other = false
+                        let other = 0u64
+                        if a == local {
+                            has_other = true
+                            other = b
+                        } else if b == local {
+                            has_other = true
+                            other = a
+                        }
+                        if has_other && !visited[other] {
+                            visited[other] = true
+                            stack.push(other)
+                        }
+                    }
+                    e += 1u64
+                }
+            }
+
+            let space = space_count
+            space_count += 1u64
+            let point = mesh.positions[vertex]
+            let normal = [0.0f32; 3]
+            let final_normal = [0.0f32; 3]
+            if group.len() == 1u64 {
+                let corner = incident_slice[group[0u64]]
+                final_normal = face_normals[face_of_corner[corner]]
+            } else {
+                let gi: u64 = 0u64
+                while gi < group.len() {
+                    let corner = incident_slice[group[gi]]
+                    let face = face_of_corner[corner]
+                    let nb = neighbors(corner, face_of_corner, mesh.face_offsets.view_of())
+                    let prev_direction = normalize(sub(
+                        mesh.positions[mesh.corner_verts[nb.0].to_u64()],
+                        point,
+                    ))
+                    let next_direction = normalize(sub(
+                        mesh.positions[mesh.corner_verts[nb.1].to_u64()],
+                        point,
+                    ))
+                    let angle = safe_acos_approx(dot(prev_direction, next_direction))
+                    let face_normal = face_normals[face]
+                    normal[0] += face_normal[0] * angle
+                    normal[1] += face_normal[1] * angle
+                    normal[2] += face_normal[2] * angle
+                    gi += 1u64
+                }
+                final_normal = normalize(normal)
+            }
+            let gj: u64 = 0u64
+            while gj < group.len() {
+                let corner = incident_slice[group[gj]]
+                space_of_corner[corner] = space
+                fan_normals_vec[corner] = final_normal
+                gj += 1u64
+            }
+            seed += 1u64
+        }
+        vertex += 1u64
+    }
+    .Some((space_of_corner, fan_normals_vec, space_count))
+}
+
+priv fn bool_at(values: [bool], index: u64) -> bool {
+    if index < values.len() {
+        values[index]
+    } else {
+        false
+    }
+}
+
+priv fn neighbors(corner: u64, face_of_corner: [u64], face_offsets: [i32]) -> (u64, u64) {
+    let face = face_of_corner[corner]
+    let start = face_offsets[face].to_u64()
+    let end = face_offsets[face + 1u64].to_u64()
+    let prev = if corner == start { end - 1u64 } else { corner - 1u64 }
+    let next = if corner + 1u64 == end { start } else { corner + 1u64 }
+    (prev, next)
+}
+
+priv fn compute_vertex_normals(
+    positions: [[f32; 3]],
+    corner_verts: [i32],
+    face_offsets: [i32],
+    face_normals: [[f32; 3]],
+) -> Vec<[f32; 3]> {
+    let sums = Vec.filled<[f32; 3]>(positions.len(), [0.0f32; 3])
+    let used = Vec.filled<bool>(positions.len(), false)
+    let fi: u64 = 0u64
+    while fi + 1u64 < face_offsets.len() {
+        let start = face_offsets[fi].to_u64()
+        let end = face_offsets[fi + 1u64].to_u64()
+        let normal = face_normals[fi]
+        let corner: u64 = start
+        while corner < end {
+            let vertex = corner_verts[corner].to_u64()
+            let previous = if corner == start { end - 1u64 } else { corner - 1u64 }
+            let next = if corner + 1u64 == end { start } else { corner + 1u64 }
+            let point = positions[vertex]
+            let direction_previous = normalize(sub(positions[corner_verts[previous].to_u64()], point))
+            let direction_next = normalize(sub(positions[corner_verts[next].to_u64()], point))
+            let angle = safe_acos_approx(dot(direction_previous, direction_next))
+            used[vertex] = true
+            sums[vertex][0] += normal[0] * angle
+            sums[vertex][1] += normal[1] * angle
+            sums[vertex][2] += normal[2] * angle
+            corner += 1u64
+        }
+        fi += 1u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(positions.len())
+    let index: u64 = 0u64
+    while index < positions.len() {
+        let normal = if used[index] {
+            normalize(sums[index])
+        } else {
+            normalize(positions[index])
+        }
+        if dot(normal, normal) > 0.0f32 {
+            out.push(normal)
+        } else {
+            out.push([0.0f32, 0.0f32, 1.0f32])
+        }
+        index += 1u64
+    }
+    out
+}
+
+/// Angle-weighted vertex normals of the polygon mesh, as Mesh::vert_normals.
+/// With custom normals on the corners those are the corner normals mixed
+/// back to the vertices: short pairs through their fans, floats as they
+/// are. Float layers on other domains are declined.
+pub fn vertex_normals(mesh: ba_blend.Mesh) -> Option<Vec<[f32; 3]>> {
+    let face_normals = Vec.with_capacity<[f32; 3]>(mesh.face_count())
+    let fi: u64 = 0u64
+    while fi + 1u64 < mesh.face_offsets.len() {
+        let a = mesh.face_offsets[fi]
+        let b = mesh.face_offsets[fi + 1u64]
+        if a < 0i32 || b < 0i32 {
+            return .None
+        }
+        let start = a.to_u64()
+        let end = b.to_u64()
+        if start > end || end > mesh.corner_verts.len() {
+            return .None
+        }
+        let verts = mesh.corner_verts[start..end]
+        if verts.len() < 3u64 {
+            return .None
+        }
+        let vi: u64 = 0u64
+        while vi < verts.len() {
+            let v = verts[vi]
+            if v < 0i32 || v.to_u64() >= mesh.positions.len() {
+                return .None
+            }
+            vi += 1u64
+        }
+        face_normals.push(face_normal(mesh.positions.view_of(), verts))
+        fi += 1u64
+    }
+    let corner_normals: Option<Vec<[f32; 3]>> = .None
+    let cn_invalid = false
+    let decode_pairs: Option<Vec<[i16; 2]>> = .None
+    if mesh.custom_normals is .Some(cn) {
+        match cn {
+            .Float { domain, values } => {
+                if domain == ba_blend.MeshDomain.Corner && values.len() == mesh.corner_verts.len() {
+                    corner_normals = .Some(values.clone())
+                } else {
+                    cn_invalid = true
+                }
+            }
+            .Encoded { domain, values } => {
+                if domain == ba_blend.MeshDomain.Point || domain == ba_blend.MeshDomain.Face {
+                    // no custom normal data used
+                } else if domain == ba_blend.MeshDomain.Corner && values.len() == mesh.corner_verts.len() {
+                    decode_pairs = .Some(values.clone())
+                } else {
+                    cn_invalid = true
+                }
+            }
+        }
+    }
+    if cn_invalid {
+        return .None
+    }
+    if decode_pairs is .Some(pairs) {
+        let pairs_view = pairs.view_of()
+        match ba_core.blend_bridge.geometry.fan_normals(mesh, face_normals.view_of(), .Some(pairs_view)) {
+            .Ok(decoded) => {
+                corner_normals = .Some(decoded)
+            }
+            .Err(_) => {
+                return .None
+            }
+        }
+    }
+    // Unlike the helper above, Mesh::vert_normals keeps a zero sum as zero.
+    let sums = Vec.filled<[f32; 3]>(mesh.positions.len(), [0.0f32; 3])
+    let used = Vec.filled<bool>(mesh.positions.len(), false)
+    let face_i: u64 = 0u64
+    while face_i < face_normals.len() {
+        let start = mesh.face_offsets[face_i].to_u64()
+        let end = mesh.face_offsets[face_i + 1u64].to_u64()
+        let normal = face_normals[face_i]
+        let corner: u64 = start
+        while corner < end {
+            let vertex = mesh.corner_verts[corner].to_u64()
+            let previous = if corner == start { end - 1u64 } else { corner - 1u64 }
+            let next = if corner + 1u64 == end { start } else { corner + 1u64 }
+            let point = mesh.positions[vertex]
+            let av = normalize(sub(
+                mesh.positions[mesh.corner_verts[previous].to_u64()],
+                point,
+            ))
+            let bv = normalize(sub(mesh.positions[mesh.corner_verts[next].to_u64()], point))
+            used[vertex] = true
+            let n = if corner_normals is .Some(cnv) {
+                cnv[corner]
+            } else {
+                normal
+            }
+            sums[vertex] = add(sums[vertex], scale(n, safe_acos_approx(dot(av, bv))))
+            corner += 1u64
+        }
+        face_i += 1u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        let value = if used[pi] { sums[pi] } else { mesh.positions[pi] }
+        out.push(normalize(value))
+        pi += 1u64
+    }
+    .Some(out)
+}
+
+priv fn face_normal(positions: [[f32; 3]], verts: [i32]) -> [f32; 3] {
+    let raw = [0.0f32; 3]
+    if verts.len() == 3u64 {
+        let p0 = positions[verts[0u64].to_u64()]
+        let p1 = positions[verts[1u64].to_u64()]
+        let p2 = positions[verts[2u64].to_u64()]
+        raw = cross(sub(p0, p1), sub(p1, p2))
+    } else if verts.len() == 4u64 {
+        let p0 = positions[verts[0u64].to_u64()]
+        let p1 = positions[verts[1u64].to_u64()]
+        let p2 = positions[verts[2u64].to_u64()]
+        let p3 = positions[verts[3u64].to_u64()]
+        raw = cross(sub(p0, p2), sub(p1, p3))
+    } else {
+        raw = newell(positions, verts)
+    }
+    let normal = normalize(raw)
+    if normal == [0.0f32; 3] {
+        [0.0f32, 0.0f32, 1.0f32]
+    } else {
+        normal
+    }
+}
+
+priv fn face_area(positions: [[f32; 3]], verts: [i32]) -> f32 {
+    if verts.len() == 3u64 {
+        let p0 = positions[verts[0u64].to_u64()]
+        let p1 = positions[verts[1u64].to_u64()]
+        let p2 = positions[verts[2u64].to_u64()]
+        let normal = cross(sub(p0, p1), sub(p1, p2))
+        length(normal) * 0.5f32
+    } else {
+        length(newell(positions, verts)) * 0.5f32
+    }
+}
+
+priv fn newell(positions: [[f32; 3]], verts: [i32]) -> [f32; 3] {
+    let normal = [0.0f32; 3]
+    let previous = positions[verts[verts.len() - 1u64].to_u64()]
+    let i: u64 = 0u64
+    while i < verts.len() {
+        let current = positions[verts[i].to_u64()]
+        normal[0] += (previous[1] - current[1]) * (previous[2] + current[2])
+        normal[1] += (previous[2] - current[2]) * (previous[0] + current[0])
+        normal[2] += (previous[0] - current[0]) * (previous[1] + current[1])
+        previous = current
+        i += 1u64
+    }
+    normal
+}
+
+priv fn safe_asinf(value: f32) -> f32 {
+    std.f32.asin(std.f32.clamp(value, -1.0f32, 1.0f32))
+}
+
+priv fn safe_acos_approx(value: f32) -> f32 {
+    let f = std.f32.abs(value)
+    let m = if f < 1.0f32 { 1.0f32 - (1.0f32 - f) } else { 1.0f32 }
+    let angle = std.f32.sqrt(1.0f32 - m)
+        * (std.f32.HALF_PI
+            + m * (-0.213_300_99f32 + m * (0.077_980_48f32 + m * -0.021_640_95f32)))
+    if value < 0.0f32 {
+        std.f32.PI - angle
+    } else {
+        angle
+    }
+}
+
+priv fn angle_normalized(a: [f32; 3], b: [f32; 3]) -> f32 {
+    if dot(a, b) >= 0.0f32 {
+        2.0f32 * safe_asinf(length(sub(a, b)) * 0.5f32)
+    } else {
+        std.f32.PI - 2.0f32 * safe_asinf(length(add(a, b)) * 0.5f32)
+    }
+}
+
+priv fn total_cmp_f32(a: f32, b: f32) -> std.Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let ak = if (ab & 0x80000000u32) != 0u32 { ab ^ 0xffffffffu32 } else { ab | 0x80000000u32 }
+    let bk = if (bb & 0x80000000u32) != 0u32 { bb ^ 0xffffffffu32 } else { bb | 0x80000000u32 }
+    if ak < bk {
+        std.Ordering.Less
+    } else if ak > bk {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn normalize(vector: [f32; 3]) -> [f32; 3] {
+    let squared = dot(vector, vector)
+    if squared > 0.0f32 && std.f32.is_finite(squared) {
+        scale(vector, 1.0f32 / std.f32.sqrt(squared))
+    } else {
+        [0.0f32; 3]
+    }
+}
+
+priv fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn scale(vector: [f32; 3], factor: f32) -> [f32; 3] {
+    [vector[0] * factor, vector[1] * factor, vector[2] * factor]
+}
+
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn length(vector: [f32; 3]) -> f32 {
+    std.f32.sqrt(dot(vector, vector))
+}

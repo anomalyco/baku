@@ -1,0 +1,282 @@
+namespace ba_core.blend_bridge.mask_geometry
+
+// Binary vertex-group masks retain all selected vertices (including
+// loose vertices), and only edges and polygons wholly inside the mask.
+
+priv fn mask_has_deform(source: ba_blend.Value) -> bool {
+    if source.ptr("dvert") != 0u64 {
+        return true
+    }
+    let l1 = source.array("vert_data.layers")
+    for i in 0u64..l1.len() {
+        if l1[i].int("type") == 2i64 && l1[i].ptr("data") != 0u64 {
+            return true
+        }
+    }
+    let l2 = source.array("vdata.layers")
+    for i in 0u64..l2.len() {
+        if l2[i].int("type") == 2i64 && l2[i].ptr("data") != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply(raw: ba_blend.Value, src: ba_blend.Mesh) -> Option<ba_blend.Mesh> {
+    if raw.ty != "MaskModifierData" || raw.int("mode") != 0i64 || (raw.int("flag") & (-2i64)) != 0i64 {
+        return .None
+    }
+    let invert = (raw.int("flag") & 1i64) != 0i64
+    let threshold = raw.float("threshold")
+    if !std.f32.is_finite(threshold) {
+        return .None
+    }
+    let vgroup_name = raw.string("vgroup")
+    let group: Option<u64> = .None
+    for gi in 0u64..src.vertex_groups.len() {
+        if src.vertex_groups[gi] == vgroup_name {
+            group = .Some(gi)
+            break
+        }
+    }
+    let has_deform = false
+    if raw.file.get(src.old) is .Some(source) {
+        has_deform = mask_has_deform(source)
+    }
+    let all_empty = true
+    for i in 0u64..src.weights.len() {
+        if !src.weights[i].is_empty() {
+            all_empty = false
+            break
+        }
+    }
+    if src.weights.is_empty() || (!has_deform && all_empty) {
+        if invert {
+            return .Some(src.clone())
+        }
+        let out = ba_blend.Mesh.empty()
+        let fo: Vec<i32> = Vec.new<i32>()
+        fo.push(0i32)
+        out.face_offsets = fo
+        return .Some(out)
+    }
+    let .Some(group_index) = group else {
+        return .Some(src.clone())
+    }
+    if src.weights.len() != src.positions.len() || src.corner_edges.len() != src.corner_verts.len() {
+        return .None
+    }
+    let keep: Vec<bool> = Vec.with_capacity<bool>(src.weights.len())
+    for wi in 0u64..src.weights.len() {
+        let value = 0.0f32
+        let list = src.weights[wi]
+        for k in 0u64..list.len() {
+            if list[k].0.to_u64() == group_index {
+                value = list[k].1
+                break
+            }
+        }
+        keep.push((value > threshold) != invert)
+    }
+    filter(src, keep.view_of())
+}
+
+fn filter(src: ba_blend.Mesh, keep: [bool]) -> Option<ba_blend.Mesh> {
+    let out = ba_blend.Mesh.empty()
+    out.old = src.old
+    let fo: Vec<i32> = Vec.new<i32>()
+    fo.push(0i32)
+    out.face_offsets = fo
+    out.vertex_groups = src.vertex_groups.clone()
+    let vertices: Vec<i32> = Vec.filled<i32>(src.positions.len(), -1i32)
+    for i in 0u64..src.positions.len() {
+        if i >= keep.len() {
+            return .None
+        }
+        if keep[i] {
+            vertices[i] = out.positions.len().to_i32()
+            out.positions.push(src.positions[i])
+            if i < src.weights.len() {
+                out.weights.push(src.weights[i].clone())
+            }
+        }
+    }
+    let edges: Vec<i32> = Vec.filled<i32>(src.edges.len(), -1i32)
+    for i in 0u64..src.edges.len() {
+        let a_raw = src.edges[i][0u64]
+        let b_raw = src.edges[i][1u64]
+        if a_raw < 0i32 || b_raw < 0i32 {
+            return .None
+        }
+        let a_index = a_raw.to_u64()
+        let b_index = b_raw.to_u64()
+        if a_index >= vertices.len() || b_index >= vertices.len() {
+            return .None
+        }
+        let a = vertices[a_index]
+        let b = vertices[b_index]
+        if a >= 0i32 && b >= 0i32 {
+            edges[i] = out.edges.len().to_i32()
+            out.edges.push([a, b])
+            out.sharp_edge.push(if i < src.sharp_edge.len() { src.sharp_edge[i] } else { false })
+        }
+    }
+    let kept_points: Vec<u64> = Vec.with_capacity<u64>(out.positions.len())
+    for i in 0u64..vertices.len() {
+        if vertices[i] >= 0i32 {
+            kept_points.push(i)
+        }
+    }
+    let kept_corners: Vec<u64> = Vec.new<u64>()
+    let kept_faces: Vec<u64> = Vec.new<u64>()
+    let uv: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let f = 0u64
+    while f + 1u64 < src.face_offsets.len() {
+        let loops_start = src.face_offsets[f].to_u64()
+        let loops_end = src.face_offsets[f + 1u64].to_u64()
+        if loops_start > loops_end || loops_end > src.corner_verts.len() {
+            return .None
+        }
+        let face = src.corner_verts[loops_start..loops_end]
+        let all_kept = true
+        for k in 0u64..face.len() {
+            let v = face[k]
+            if v < 0i32 {
+                all_kept = false
+                break
+            }
+            let vu = v.to_u64()
+            if vu >= vertices.len() || vertices[vu] < 0i32 {
+                all_kept = false
+                break
+            }
+        }
+        if !all_kept {
+            f += 1u64
+            continue
+        }
+        kept_faces.push(f)
+        for i in loops_start..loops_end {
+            kept_corners.push(i)
+            if i >= src.corner_verts.len() {
+                return .None
+            }
+            let cv = src.corner_verts[i]
+            if cv < 0i32 || cv.to_u64() >= vertices.len() {
+                return .None
+            }
+            out.corner_verts.push(vertices[cv.to_u64()])
+            if i >= src.corner_edges.len() {
+                return .None
+            }
+            let ce = src.corner_edges[i]
+            if ce < 0i32 || ce.to_u64() >= edges.len() {
+                return .None
+            }
+            let edge = edges[ce.to_u64()]
+            if edge < 0i32 {
+                return .None
+            }
+            out.corner_edges.push(edge)
+            if !src.uvs.is_empty() {
+                if i >= src.uvs.len() {
+                    return .None
+                }
+                uv.push(src.uvs[i])
+            }
+        }
+        out.face_offsets.push(out.corner_verts.len().to_i32())
+        out.material_indices.push(if f < src.material_indices.len() { src.material_indices[f] } else { 0i32 })
+        out.sharp_face.push(if f < src.sharp_face.len() { src.sharp_face[f] } else { false })
+        f += 1u64
+    }
+    out.uvs = uv
+    for li in 0u64..src.uv_maps.len() {
+        let layer = src.uv_maps[li]
+        if layer.domain == ba_blend.MeshDomain.Corner
+            && layer.values.len() == src.corner_verts.len()
+        {
+            let vals: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(kept_corners.len())
+            for k in 0u64..kept_corners.len() {
+                vals.push(layer.values[kept_corners[k]])
+            }
+            out.uv_maps.push(ba_blend.Float2Attribute {
+                name: layer.name.clone(),
+                domain: ba_blend.MeshDomain.Corner,
+                values: vals,
+            })
+        }
+    }
+    for ai in 0u64..src.float2_attributes.len() {
+        let attr = src.float2_attributes[ai]
+        let vals: Option<Vec<[f32; 2]>> = .None
+        if attr.domain == ba_blend.MeshDomain.Corner && attr.values.len() == src.corner_verts.len() {
+            let existing: Option<Vec<[f32; 2]>> = .None
+            for ui in 0u64..out.uv_maps.len() {
+                if out.uv_maps[ui].name == attr.name {
+                    existing = .Some(out.uv_maps[ui].values.clone())
+                    break
+                }
+            }
+            if existing is .Some(u) {
+                vals = .Some(u)
+            } else {
+                let mapped: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(kept_corners.len())
+                for k in 0u64..kept_corners.len() {
+                    mapped.push(attr.values[kept_corners[k]])
+                }
+                vals = .Some(mapped)
+            }
+        } else if attr.domain == ba_blend.MeshDomain.Point && attr.values.len() == src.positions.len() {
+            let mapped: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(kept_points.len())
+            for k in 0u64..kept_points.len() {
+                mapped.push(attr.values[kept_points[k]])
+            }
+            vals = .Some(mapped)
+        } else if attr.domain == ba_blend.MeshDomain.Face && attr.values.len() == src.face_count() {
+            let mapped: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(kept_faces.len())
+            for k in 0u64..kept_faces.len() {
+                mapped.push(attr.values[kept_faces[k]])
+            }
+            vals = .Some(mapped)
+        }
+        if vals is .Some(values) {
+            out.float2_attributes.push(ba_blend.Float2Attribute {
+                name: attr.name.clone(),
+                domain: attr.domain,
+                values: values,
+            })
+        }
+    }
+    for ci in 0u64..src.colors.len() {
+        let color = src.colors[ci]
+        let vals: Option<Vec<[f32; 4]>> = .None
+        if color.domain == ba_blend.MeshDomain.Corner && color.values.len() == src.corner_verts.len() {
+            let mapped: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(kept_corners.len())
+            for k in 0u64..kept_corners.len() {
+                mapped.push(color.values[kept_corners[k]])
+            }
+            vals = .Some(mapped)
+        } else if color.domain == ba_blend.MeshDomain.Point && color.values.len() == src.positions.len() {
+            let mapped: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(kept_points.len())
+            for k in 0u64..kept_points.len() {
+                mapped.push(color.values[kept_points[k]])
+            }
+            vals = .Some(mapped)
+        } else if color.domain == ba_blend.MeshDomain.Face && color.values.len() == src.face_count() {
+            let mapped: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(kept_faces.len())
+            for k in 0u64..kept_faces.len() {
+                mapped.push(color.values[kept_faces[k]])
+            }
+            vals = .Some(mapped)
+        }
+        if vals is .Some(values) {
+            out.colors.push(ba_blend.ColorAttribute {
+                name: color.name.clone(),
+                domain: color.domain,
+                values: values,
+            })
+        }
+    }
+    .Some(out)
+}

@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// H1 (`warm_exr_chaos`): pure-Blood `ba run` + warm `s.render_exr` (scene-linear
+// ZIP16 `beauty.{R,G,B,A}`) + mid-run resolution switch + `session.reset` +
+// worker kill/restart fault injection, verified end-to-end through
+// `ba image stats` / `ba image diff` and `ba edit conform` / `verify` / `sheet`.
+
+priv const WE_SESSION: str = "chaos-exr"
+
+priv fn we_run_ba_in(h: Harness, cwd: str, args: [str], label: str) -> str needs { ChaosOs } fails { ChaosError } {
+    h.check()?
+    let spec = proc_isolated(h, h.cfg.home.ba_bin.clone())
+    spec.cwd = cwd.clone()
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    let res: Result<str, ChaosError> = try { .Ok(proc_capture_diag(spec, h.deadline_ns)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(e) => { fail cerr_ctx(label, e) }
+    }
+}
+
+priv fn we_parse_stats_lines(text: str) -> Vec<std.json.Value> fails { ChaosError } {
+    let rows = Vec.new<std.json.Value>()
+    for line in std.text.lines(text) {
+        let trimmed = std.text.trim(line)
+        if trimmed.len() > 0u64 {
+            let row = try {
+                j_parse(trimmed)?
+            } catch {
+                e => { fail cerr_ctx("parse ba image stats JSON line", e) }
+            }
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+priv fn we_luma_f64(luma: std.json.Value, row: std.json.Value, field: str, label: str) -> f64 fails { ChaosError } {
+    match j_f64_at(luma, field) {
+        .Some(v) => v
+        .None => { fail cerr("${label}: missing luma.${field} in ${j_encode(row)}") }
+    }
+}
+
+priv fn we_assert_non_blank_stats(row: std.json.Value, expected_w: u32, expected_h: u32, label: str) fails { ChaosError } {
+    let dims_ok = false
+    let rw = j_u64_at(row, "width")
+    let rh = j_u64_at(row, "height")
+    if rw is .Some(w) && rh is .Some(h) {
+        if w == expected_w.to_u64() && h == expected_h.to_u64() {
+            dims_ok = true
+        }
+    }
+    if !dims_ok {
+        fail cerr("${label}: stats dimensions mismatch: ${j_encode(row)}")
+    }
+    let luma = match j_get(row, "luma") {
+        .Some(v) => v
+        .None => { fail cerr("${label}: missing luma.mean in ${j_encode(row)}") }
+    }
+    let mean = we_luma_f64(luma, row, "mean", label)?
+    let min_v = we_luma_f64(luma, row, "min", label)?
+    let max_v = we_luma_f64(luma, row, "max", label)?
+    ensure_ok(mean > 1.0 && max_v > min_v && max_v > 20.0, "${label}: EXR appears blank (mean=${mean}, min=${min_v}, max=${max_v})")?
+}
+
+priv fn we_guard_drop(h: Harness, session: str, mut stopped: bool) needs { ChaosOs } {
+    if !stopped {
+        let _ = try { proc_stop_session(h, session)?; 0i32 } catch { ChaosError { .. } => 0i32 }
+        stopped = true
+    }
+}
+
+priv fn we_contains_pid(live: [u32], pid: u32) -> bool {
+    let i = 0u64
+    while i < live.len() {
+        if live[i] == pid {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn we_pids_debug(pids: [u32]) -> str {
+    let out = "["
+    let i = 0u64
+    while i < pids.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${pids[i]}")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn scen_warm_exr(mut h: Harness, _w: Workload) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let started_ns = now_mono_ns()
+    let frames: u32 = match h.cfg.run.profile {
+        .Quick => 4u32
+        .Standard => 6u32
+        .Nightmare => 10u32
+    }
+    let width: u32 = match h.cfg.run.profile {
+        .Quick => 128u32
+        .Standard => 256u32
+        .Nightmare => 384u32
+    }
+    let height: u32 = match h.cfg.run.profile {
+        .Quick => 96u32
+        .Standard => 192u32
+        .Nightmare => 288u32
+    }
+    let sw_w: u32 = match h.cfg.run.profile {
+        .Quick => 160u32
+        .Standard => 320u32
+        .Nightmare => 512u32
+    }
+    let sw_h: u32 = match h.cfg.run.profile {
+        .Quick => 120u32
+        .Standard => 240u32
+        .Nightmare => 384u32
+    }
+    let samples: u32 = match h.cfg.run.profile {
+        .Quick => 4u32
+        .Standard => 8u32
+        .Nightmare => 12u32
+    }
+    let half = frames / 2u32
+    let device: str = if h.cfg.home.device == "CPU" { "CPU" } else { "GPU" }
+
+    let work = path_join(h.root.clone(), "h1-warm-exr")
+    let exr_dir = path_join(work.clone(), "exr")
+    fs_mkdir_all(exr_dir)?
+
+    let stopped = false
+    defer we_guard_drop(h, WE_SESSION, mut stopped)
+
+    // 1. First half on a warm session: beauty EXRs + mid-run resolution switch + multi-AOV EXR.
+    let part1 = path_join(work.clone(), "part1.blood")
+    let part1_script = warm_exr_blood(1u32, half, frames, width, height, sw_w, sw_h, samples, device.clone(), "switch_before.exr", .Some("multi.exr"))
+    fs_write_text(part1.clone(), part1_script)?
+    let args1 = Vec.new<str>()
+    args1.push("--session")
+    args1.push(WE_SESSION.clone())
+    args1.push("run")
+    args1.push(part1.clone())
+    args1.push("--no-qa")
+    let _ = we_run_ba_in(h, work.clone(), args1.view_of(), "ba run part1.blood (warm EXR)")?
+
+    let daemon_pid_before_opt = proc_session_pid(h.rt.clone(), WE_SESSION.clone())?
+    let daemon_pid_before = match daemon_pid_before_opt {
+        .Some(p) => p
+        .None => { fail cerr("warm chaos-exr daemon not running") }
+    }
+
+    // 2. Fault injection: SIGKILL the warm session's persistent Cycles worker(s),
+    //    SIGKILL + restart a paired farm worker (when present), and reset the session.
+    let workers_before = proc_child_cycles_workers(daemon_pid_before)?
+    let killed_cycles_workers: u64 = if workers_before.len() == 0u64 {
+        0u64
+    } else {
+        proc_kill_pids(workers_before.view_of())?
+    }
+    let restarted_lane: Option<str> = .None
+    if h.workers.len() > 0u64 {
+        let lane_name = h.workers[0u64].worker.name.clone()
+        h.workers[0u64].signal("KILL")?
+        h.workers[0u64].restart()?
+        restarted_lane = .Some(lane_name)
+    }
+    let reset_args = Vec.new<str>()
+    reset_args.push("--session")
+    reset_args.push(WE_SESSION.clone())
+    reset_args.push("session.reset")
+    let _ = we_run_ba_in(h, work.clone(), reset_args.view_of(), "session.reset on warm EXR session")?
+
+    // 3. Second half on the SAME warm session: must respawn the killed Cycles
+    //    worker cleanly, handle another resolution switch, and finish all frames.
+    let part2 = path_join(work.clone(), "part2.blood")
+    let part2_script = warm_exr_blood(half + 1u32, frames, frames, width, height, sw_w, sw_h, samples, device.clone(), "switch_after.exr", .None)
+    fs_write_text(part2.clone(), part2_script)?
+    let args2 = Vec.new<str>()
+    args2.push("--session")
+    args2.push(WE_SESSION.clone())
+    args2.push("run")
+    args2.push(part2.clone())
+    args2.push("--no-qa")
+    let _ = we_run_ba_in(h, work.clone(), args2.view_of(), "ba run part2.blood (post-fault warm EXR)")?
+
+    let daemon_pid_after_opt = proc_session_pid(h.rt.clone(), WE_SESSION.clone())?
+    let daemon_pid_after = match daemon_pid_after_opt {
+        .Some(p) => p
+        .None => { fail cerr("warm chaos-exr daemon vanished") }
+    }
+    ensure_ok(daemon_pid_before == daemon_pid_after, "warm session daemon restarted unexpectedly (${daemon_pid_before} -> ${daemon_pid_after})")?
+
+    // 4. Verify every EXR header (OpenEXR v2, ZIP16, beauty.{A,B,G,R}, exact size).
+    let exr_hashes = Vec.new<str>()
+    let rel_frames = Vec.new<str>()
+    let f: u32 = 1u32
+    while f <= frames {
+        let rel = "exr/frame_${fmt_u64_pad(f.to_u64(), 4u64)}.exr"
+        let res = verify_beauty_exr(path_join(work, rel), (width, height), true)?
+        let sha = res.1
+        exr_hashes.push(sha)
+        rel_frames.push(rel)
+        f = f + 1u32
+    }
+    let _ = verify_beauty_exr(path_join(work.clone(), "switch_before.exr"), (sw_w, sw_h), true)?
+    let _ = verify_beauty_exr(path_join(work.clone(), "switch_after.exr"), (sw_w, sw_h), true)?
+
+    // 5. Verify `ba image stats` (default + `--layer beauty` + `--layer normal`) and `ba image diff`.
+    let stats_args = Vec.new<str>()
+    stats_args.push("image")
+    stats_args.push("stats")
+    for rel in rel_frames {
+        stats_args.push(rel.clone())
+    }
+    let stats_text = we_run_ba_in(h, work.clone(), stats_args.view_of(), "ba image stats EXRs")?
+    let stats_rows = we_parse_stats_lines(stats_text)?
+    ensure_ok(stats_rows.len() == frames.to_u64(), "expected ${frames} stats rows, got ${stats_rows.len()}")?
+    let ri = 0u64
+    while ri < stats_rows.len() {
+        let label = "frame_${fmt_u64_pad(ri + 1u64, 4u64)}"
+        we_assert_non_blank_stats(stats_rows[ri].clone(), width, height, label)?
+        ri = ri + 1u64
+    }
+
+    let beauty_args = Vec.new<str>()
+    beauty_args.push("image")
+    beauty_args.push("stats")
+    beauty_args.push("--layer")
+    beauty_args.push("beauty")
+    for rel in rel_frames {
+        beauty_args.push(rel.clone())
+    }
+    let beauty_text = we_run_ba_in(h, work.clone(), beauty_args.view_of(), "ba image stats --layer beauty")?
+    let beauty_rows = we_parse_stats_lines(beauty_text)?
+    ensure_ok(beauty_rows.len() == frames.to_u64(), "expected ${frames} --layer beauty stats rows")?
+
+    let sw_text = we_run_ba_in(h, work.clone(), ["image", "stats", "switch_before.exr", "switch_after.exr"], "ba image stats switched EXRs")?
+    let sw_rows = we_parse_stats_lines(sw_text)?
+    ensure_ok(sw_rows.len() == 2u64, "expected 2 switched EXR stats rows")?
+    let si = 0u64
+    while si < sw_rows.len() {
+        we_assert_non_blank_stats(sw_rows[si].clone(), sw_w, sw_h, "switch_${si}")?
+        si = si + 1u64
+    }
+
+    let norm_text = we_run_ba_in(h, work.clone(), ["image", "stats", "multi.exr", "--layer", "normal"], "ba image stats multi.exr --layer normal")?
+    let norm_rows = we_parse_stats_lines(norm_text)?
+    ensure_ok(norm_rows.len() == 1u64, "expected 1 normal-layer stats row")?
+    let norm_dims_ok = false
+    let nw = j_u64_at(norm_rows[0u64], "width")
+    let nh = j_u64_at(norm_rows[0u64], "height")
+    if nw is .Some(w) && nh is .Some(h) {
+        if w == width.to_u64() && h == height.to_u64() {
+            norm_dims_ok = true
+        }
+    }
+    ensure_ok(norm_dims_ok, "multi.exr normal layer dimensions mismatch")?
+
+    let diff_text = we_run_ba_in(h, work.clone(), ["image", "diff", "--sequence", "exr/*.exr", "--layer", "beauty"], "ba image diff --sequence exr/*.exr")?
+    let diff_rows = we_parse_stats_lines(diff_text)?
+    ensure_ok(diff_rows.len() == (frames - 1u32).to_u64(), "expected ${frames - 1u32} sequence diff rows, got ${diff_rows.len()}")?
+    let animated_pairs: u64 = 0u64
+    for row in diff_rows {
+        let identical_false = false
+        if j_bool_at(row, "identical") is .Some(b) {
+            if !b {
+                identical_false = true
+            }
+        }
+        let changed = j_u64_at(row, "changed_pixels") ?? 0u64
+        if identical_false && changed > 0u64 {
+            animated_pairs = animated_pairs + 1u64
+        }
+    }
+    ensure_ok(animated_pairs == (frames - 1u32).to_u64(), "expected all ${frames - 1u32} consecutive EXR pairs to show motion, got ${animated_pairs}")?
+
+    // 6. Verify `ba edit conform` -> MP4, `ba edit verify`, and `ba edit sheet` (non-blank).
+    let size_arg = "${width}x${height}"
+    let conform_args = Vec.new<str>()
+    conform_args.push("edit")
+    conform_args.push("conform")
+    conform_args.push("--project")
+    conform_args.push(".")
+    conform_args.push("--images")
+    conform_args.push("exr/*.exr")
+    conform_args.push("--fps")
+    conform_args.push("24")
+    conform_args.push("--size")
+    conform_args.push(size_arg)
+    conform_args.push("--gpu")
+    conform_args.push("false")
+    conform_args.push("--out")
+    conform_args.push("shot.mp4")
+    let _ = we_run_ba_in(h, work.clone(), conform_args.view_of(), "ba edit conform EXR -> MP4")?
+    let mp4_res = verify_mp4_boxes(path_join(work.clone(), "shot.mp4"))?
+    let mp4_bytes = mp4_res.0
+    let mdat_bytes = mp4_res.1
+    let _ = we_run_ba_in(h, work.clone(), ["edit", "verify", "--project", "."], "ba edit verify")?
+    let rows_arg = "${(frames + 1u32) / 2u32}"
+    let sheet_args = Vec.new<str>()
+    sheet_args.push("edit")
+    sheet_args.push("sheet")
+    sheet_args.push("--project")
+    sheet_args.push(".")
+    sheet_args.push("--images")
+    sheet_args.push("exr/*.exr")
+    sheet_args.push("--cols")
+    sheet_args.push("2")
+    sheet_args.push("--rows")
+    sheet_args.push(rows_arg)
+    sheet_args.push("--labels")
+    sheet_args.push("--out")
+    sheet_args.push("sheet.png")
+    let _ = we_run_ba_in(h, work.clone(), sheet_args.view_of(), "ba edit sheet EXRs")?
+    let sheet_sha = verify_png(path_join(work.clone(), "sheet.png"), .None, true)?
+
+    // 7. Cleanly stop the warm session and confirm zero leaked daemon/workers.
+    let workers_before_stop = proc_child_cycles_workers(daemon_pid_after)?
+    if !stopped {
+        proc_stop_session(h, WE_SESSION.clone())?
+        stopped = true
+    }
+    ensure_ok(!proc_session_locked(h.rt.clone(), WE_SESSION.clone())?, "session ${WE_SESSION} lock remained held after stop")?
+    let end_ns = now_mono_ns() + 3000000000u64
+    loop {
+        let live = proc_runtime_cycles_workers(h.rt.clone())?
+        let leaked = false
+        for p in workers_before_stop {
+            if we_contains_pid(live.view_of(), p) {
+                leaked = true
+            }
+        }
+        if !leaked {
+            break
+        }
+        ensure_ok(now_mono_ns() < end_ns, "warm EXR session leaked ba-cycles-worker: ${we_pids_debug(workers_before_stop.view_of())}")?
+        h.pause(50u64)?
+    }
+    if restarted_lane is .Some(_) {
+        h.ready()?
+    }
+
+    let elapsed_ns = now_mono_ns() - started_ns
+    let elapsed_s = elapsed_ns.to_f64() / 1000000000.0
+    let out = j_obj()
+    j_set(mut out, "frames", j_u64(frames.to_u64()))
+    j_set(mut out, "width", j_u64(width.to_u64()))
+    j_set(mut out, "height", j_u64(height.to_u64()))
+    j_set(mut out, "switch_width", j_u64(sw_w.to_u64()))
+    j_set(mut out, "switch_height", j_u64(sw_h.to_u64()))
+    j_set(mut out, "device", j_str(device))
+    j_set(mut out, "zip16_verified", j_bool(true))
+    j_set(mut out, "killed_cycles_workers", j_u64(killed_cycles_workers))
+    match restarted_lane {
+        .Some(name) => j_set(mut out, "restarted_lane", j_str(name)),
+        .None => j_set(mut out, "restarted_lane", j_null())
+    }
+    j_set(mut out, "daemon_pid_preserved", j_bool(true))
+    j_set(mut out, "animated_pairs", j_u64(animated_pairs))
+    j_set(mut out, "mp4_bytes", j_u64(mp4_bytes))
+    j_set(mut out, "mp4_mdat_bytes", j_u64(mdat_bytes))
+    j_set(mut out, "sheet_sha256", j_str(sheet_sha))
+    j_set(mut out, "exr_sha256", j_str_vec(exr_hashes.view_of()))
+    j_set(mut out, "elapsed_s", j_f64(elapsed_s))
+    out
+}

@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_executor
+
+pub fn enabled() -> bool needs { ba_commands.svc.host.RenderExecSvc } {
+    ba_commands.svc.host.RenderExecSvc.enabled()
+}
+
+pub fn routing() -> Vec<Option<str>> needs { ba_commands.svc.host.RenderExecSvc } {
+    ba_commands.svc.host.RenderExecSvc.routing()
+}
+
+pub fn staged_digest(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = ba_commands.path.read_bytes(path)
+    match read_res {
+        .Ok(bytes) => {
+            let view = bytes.view_of()
+            let hash: [u8; 32] = ba_commands.jv.blake3_bytes(view)
+            let n: u64 = 0u64
+            let i: u64 = 8u64
+            while i > 0u64 {
+                i -= 1u64
+                n = (n << 8u64) | hash[i].to_u64()
+            }
+            .Ok(n)
+        },
+        .Err(e) => .Err("${e}"),
+    }
+}
+
+pub fn can_patch(ctx: ba_commands.state.CommandContext, op: ba_commands.svc.types.RenderOp) -> bool {
+    if is_bake_op(op) {
+        return false
+    }
+    if ctx.engine.has_dirty_images() {
+        return false
+    }
+    if ctx.state.replica_sync is .Some(prev) {
+        return prev.authored_rev == ctx.engine.authored_rev() && prev.document_generation == ctx.engine.file_generation()
+    }
+    false
+}
+
+pub fn dispatch(
+    mut ctx: ba_commands.state.CommandContext,
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+    frames: Option<(i32, i32)>,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.render_flush.prepare(ctx.engine)?
+    ctx.state.inputs.refresh(ctx.engine)?
+    ctx.state.inputs.verify(ctx.engine)?
+
+    let bake: bool = is_bake_op(op)
+    let initial_tile_cap: Option<i32> = ctx.state.metal_tile_cap
+    let scratch_for_cleanup: str = ctx.state.scratch_dir.clone()
+    cleanup_resume(scratch_for_cleanup)
+
+    let dr_res: Result<DispatchResult, ba_protocol.CommandError> = dispatch_inner(mut ctx, op, params, frames, bake, initial_tile_cap)
+
+    cleanup_resume(scratch_for_cleanup)
+    let render_path: str = ba_commands.path.join(ctx.state.scratch_dir, ".render.blend")
+    ba_commands.path.remove_quiet(render_path)
+    let pixels_dir: str = ba_commands.path.join(ctx.state.scratch_dir, ".render-pixels")
+    ba_commands.path.remove_tree_quiet(pixels_dir)
+
+    match dr_res {
+        .Ok(dr) => {
+            let active_cap: Option<i32> = dr.active_tile_cap
+            ctx.state.replica_sync = if bake { .None } else { dr.synced_next }
+            let reply: Result<std.json.Value, ba_protocol.CommandError> = dr.reply
+            match reply {
+                .Ok(value) => {
+                    ctx.state.metal_tile_cap = active_cap
+                    .Ok(value)
+                },
+                .Err(error) => .Err(error),
+            }
+        },
+        .Err(err) => {
+            ctx.state.replica_sync = .None
+            if op == ba_commands.svc.types.RenderOp.Sequence {
+                sweep_sequence_outputs(ctx, params)
+            }
+            .Err(err)
+        },
+    }
+}
+
+pub fn tick_with_engine(mut _ctx: ba_commands.state.CommandContext) needs { ba_commands.svc.host.RenderExecSvc } {
+    ba_commands.svc.host.RenderExecSvc.tick()
+}
+
+pub fn cancel(stop_all: bool) needs { ba_commands.svc.host.RenderExecSvc } {
+    ba_commands.svc.host.RenderExecSvc.cancel(stop_all)
+}
+
+priv struct DispatchResult {
+    priv reply: Result<std.json.Value, ba_protocol.CommandError>,
+    priv active_tile_cap: Option<i32>,
+    priv synced_next: Option<ba_commands.state.ReplicaSync>,
+}
+
+priv fn cleanup_resume(scratch: str) needs { std.sys.Fs } {
+    let resume_path: str = ba_commands.path.join(scratch, ".metal-watchdog-resume")
+    ba_commands.path.remove_quiet(resume_path)
+}
+
+priv fn is_bake_op(op: ba_commands.svc.types.RenderOp) -> bool {
+    match op {
+        .Bake => true,
+        .BakeImage => true,
+        _ => false,
+    }
+}
+
+priv fn loaded_extension_paths(ctx: ba_commands.state.CommandContext) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let manifests = ctx.state.ext_manifests.view_of()
+    for m in manifests {
+        if m.loaded && !m.library_path.is_empty() {
+            let p: str = m.library_path.clone()
+            out.push(move p)
+        }
+    }
+    out
+}
+
+priv fn farm_job_for(ctx: ba_commands.state.CommandContext) -> Option<str> {
+    if ctx.config.farm {
+        return ctx.state.current_job_id.clone()
+    }
+    .None
+}
+
+priv fn dispatch_inner(
+    mut ctx: ba_commands.state.CommandContext,
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+    frames: Option<(i32, i32)>,
+    bake: bool,
+    initial_tile_cap: Option<i32>,
+) -> Result<DispatchResult, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let active_tile_cap: Option<i32> = initial_tile_cap
+    let retry_index: u64 = 0u64
+
+    if can_patch(ctx, op) {
+        let cur_authored_rev: u64 = ctx.engine.authored_rev()
+        let cur_generation: u64 = ctx.engine.file_generation()
+        let revision: u64 = ctx.engine.snapshot().revision
+        let routing_v: Vec<Option<str>> = ba_commands.svc.host.RenderExecSvc.routing()
+        let task: ba_commands.svc.types.RenderExecTask = ba_commands.svc.types.RenderExecTask {
+            op: op,
+            params: params.clone(),
+            exact_scene_path: .None,
+            revision: revision,
+            digest: 0u64,
+            routing: routing_v.clone(),
+            scratch_dir: ctx.state.scratch_dir.clone(),
+            frames: frames,
+            extensions: loaded_extension_paths(ctx),
+            metal_tile_cap: active_tile_cap,
+            farm_job: farm_job_for(ctx),
+        }
+        match ba_commands.svc.host.RenderExecSvc.dispatch(task) {
+            .Ok(outcome) => {
+                if !outcome.need_base {
+                    if outcome.rejected {
+                        return .Ok(DispatchResult {
+                            reply: .Err(outcome_to_error(outcome)),
+                            active_tile_cap: active_tile_cap,
+                            synced_next: .None,
+                        })
+                    }
+                    if outcome.rendered {
+                        return .Ok(DispatchResult {
+                            reply: .Ok(outcome.result.clone()),
+                            active_tile_cap: active_tile_cap,
+                            synced_next: .Some(ba_commands.state.ReplicaSync {
+                                revision: revision,
+                                authored_rev: cur_authored_rev,
+                                document_generation: cur_generation,
+                            }),
+                        })
+                    }
+                    return .Err(ba_commands.jv.err_internal("Renderer returned no outcome"))
+                }
+            },
+            .Err(err) => {
+                let cap_opt: Option<i32> = next_retry_cap(err, initial_tile_cap, retry_index, bake)
+                if cap_opt is .Some(cap) {
+                    active_tile_cap = .Some(cap)
+                    retry_index += 1u64
+                } else {
+                    return .Err(err)
+                }
+            },
+        }
+    }
+
+    let path: str = ba_commands.path.join(ctx.state.scratch_dir, ".render.blend")
+    ba_commands.path.ensure_parent(path)?
+    ba_commands.render_flush.prepare(ctx.engine)?
+    ctx.state.inputs.refresh(ctx.engine)?
+
+    if ctx.engine.file_save_exact(path) is .Err(e) {
+        return .Err(ba_commands.dom.ShimError.to_command_error(e, "file_save_exact"))
+    }
+
+    let digest: u64 = match staged_digest(path) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal("stage render scene: ${msg}")),
+    }
+
+    ctx.state.inputs.verify(ctx.engine)?
+
+    let exact_authored_rev: u64 = ctx.engine.authored_rev()
+    let exact_generation: u64 = ctx.engine.file_generation()
+    let revision: u64 = ctx.engine.snapshot().revision
+    let routing_v: Vec<Option<str>> = ba_commands.svc.host.RenderExecSvc.routing()
+
+    loop {
+        let task: ba_commands.svc.types.RenderExecTask = ba_commands.svc.types.RenderExecTask {
+            op: op,
+            params: params.clone(),
+            exact_scene_path: .Some(path.clone()),
+            revision: revision,
+            digest: digest,
+            routing: routing_v.clone(),
+            scratch_dir: ctx.state.scratch_dir.clone(),
+            frames: frames,
+            extensions: loaded_extension_paths(ctx),
+            metal_tile_cap: active_tile_cap,
+            farm_job: farm_job_for(ctx),
+        }
+
+        match ba_commands.svc.host.RenderExecSvc.dispatch(task) {
+            .Ok(outcome) => {
+                if outcome.need_base {
+                    return .Err(ba_commands.jv.err_internal("Renderer refused exact scene"))
+                }
+                if outcome.rejected {
+                    return .Ok(DispatchResult {
+                        reply: .Err(outcome_to_error(outcome)),
+                        active_tile_cap: active_tile_cap,
+                        synced_next: .None,
+                    })
+                }
+                if !outcome.rendered {
+                    return .Err(ba_commands.jv.err_internal("Renderer returned no outcome"))
+                }
+                return .Ok(DispatchResult {
+                    reply: .Ok(outcome.result.clone()),
+                    active_tile_cap: active_tile_cap,
+                    synced_next: if bake {
+                        .None
+                    } else {
+                        .Some(ba_commands.state.ReplicaSync {
+                            revision: revision,
+                            authored_rev: exact_authored_rev,
+                            document_generation: exact_generation,
+                        })
+                    },
+                })
+            },
+            .Err(err) => {
+                let cap_opt: Option<i32> = next_retry_cap(err, initial_tile_cap, retry_index, bake)
+                if cap_opt is .Some(cap) {
+                    active_tile_cap = .Some(cap)
+                    retry_index += 1u64
+                    continue
+                }
+                return .Err(err)
+            },
+        }
+    }
+}
+
+priv fn next_retry_cap(
+    err: ba_protocol.CommandError,
+    initial_tile_cap: Option<i32>,
+    retry_index: u64,
+    bake: bool,
+) -> Option<i32> needs { ba_commands.svc.host.JobSvc } {
+    if bake {
+        return .None
+    }
+    if ba_commands.svc.host.JobSvc.is_cancelled() {
+        return .None
+    }
+    if !ba_commands.render.console.is_metal_watchdog_error(err) {
+        return .None
+    }
+    ba_commands.render.metal_watchdog.retry_tile_cap(initial_tile_cap, retry_index)
+}
+
+priv fn outcome_to_error(out: ba_commands.svc.types.RenderExecOutcome) -> ba_protocol.CommandError {
+    let code: ba_protocol.ErrorCode = error_code_from_opt(out.error_code)
+    let msg: str = match out.error_message {
+        .Some(m) => m.clone(),
+        .None => "render rejected",
+    }
+    match out.error_hint {
+        .Some(h) => ba_commands.jv.err_hint(code, msg, h),
+        .None => ba_commands.jv.err(code, msg),
+    }
+}
+
+priv fn error_code_from_opt(code: Option<str>) -> ba_protocol.ErrorCode {
+    match code {
+        .Some(s) => error_code_from_str(s),
+        .None => .InternalError,
+    }
+}
+
+priv fn error_code_from_str(s: str) -> ba_protocol.ErrorCode {
+    let low: str = ba_commands.jv.lower(s)
+    match low {
+        "auth_error" | "autherror" => .AuthError,
+        "parse_error" | "parseerror" => .ParseError,
+        "unknown_command" | "unknowncommand" => .UnknownCommand,
+        "validation_error" | "validationerror" => .ValidationError,
+        "not_found" | "notfound" => .NotFound,
+        "invalid_state" | "invalidstate" => .InvalidState,
+        "driver_unsafe" | "driverunsafe" => .DriverUnsafe,
+        "blender_error" | "blendererror" => .BlenderError,
+        "job_cancelled" | "jobcancelled" | "cancelled" | "canceled" => .JobCancelled,
+        "session_stopping" | "sessionstopping" => .SessionStopping,
+        "session_capacity" | "sessioncapacity" => .SessionCapacity,
+        "timeout" => .Timeout,
+        "script_error" | "scripterror" => .ScriptError,
+        "internal_error" | "internalerror" => .InternalError,
+        _ => .InternalError,
+    }
+}
+
+priv fn sweep_sequence_outputs(
+    ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) needs { ba_commands.svc.core.FramesSvc } {
+    let out_dir_opt: Option<str> = ba_commands.jv.str_at(params, "out_dir")
+    if out_dir_opt is .Some(dir) {
+        if !dir.is_empty() {
+            let _removed_out: u64 = ba_commands.svc.core.FramesSvc.sweep_temp(dir)
+        }
+    }
+    let _removed_scratch: u64 = ba_commands.svc.core.FramesSvc.sweep_temp(ctx.state.scratch_dir)
+}

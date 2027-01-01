@@ -1,0 +1,336 @@
+// Shared error type, kernel identifiers, parameter word counts and cache for
+// the ba_geonodes_gpu package.
+
+namespace ba_geonodes_gpu
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+pub fn err_no_gpu() -> Error {
+    err("GPU unavailable: no GPU adapter available")
+}
+
+pub const GEO_WG: u32 = 64u32
+pub const FIELD_LOCAL_REGS: u32 = 32u32
+
+// FieldSetPosition bytecode opcodes (8 u32 words per instruction).
+pub const FOP_POSITION: u32 = 0u32
+pub const FOP_NORMAL: u32 = 1u32
+pub const FOP_INDEX: u32 = 2u32
+pub const FOP_FLOAT: u32 = 3u32
+pub const FOP_VECTOR: u32 = 4u32
+pub const FOP_BOOL: u32 = 5u32
+pub const FOP_ADD: u32 = 6u32
+pub const FOP_SUB: u32 = 7u32
+pub const FOP_MUL: u32 = 8u32
+pub const FOP_DIV: u32 = 9u32
+pub const FOP_MIN: u32 = 10u32
+pub const FOP_MAX: u32 = 11u32
+pub const FOP_DOT: u32 = 12u32
+pub const FOP_CROSS: u32 = 13u32
+pub const FOP_CLAMP: u32 = 14u32
+pub const FOP_COMBINE_XYZ: u32 = 15u32
+pub const FOP_SEPARATE_XYZ: u32 = 16u32
+pub const FOP_NORMALIZE: u32 = 17u32
+pub const FOP_LENGTH: u32 = 18u32
+pub const FOP_ABS: u32 = 19u32
+pub const FOP_SIN: u32 = 20u32
+pub const FOP_COS: u32 = 21u32
+pub const FOP_MAP_RANGE: u32 = 22u32
+pub const FOP_MAP_RANGE_SMOOTH: u32 = 23u32
+pub const FOP_COLOR_RAMP: u32 = 24u32
+pub const FOP_NOISE3D: u32 = 25u32
+pub const FOP_VORONOI3D: u32 = 26u32
+pub const FOP_COMPARE: u32 = 27u32
+pub const FOP_SELECT: u32 = 28u32
+
+pub fn check_size(n: u64) -> u32 fails { Error } {
+    if n > std.u32.MAX.to_u64() {
+        fail err("element count ${n} exceeds the u32 index range")
+    }
+    n.to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum KernelId {
+    Fill
+    Gather
+    FaceNormals
+    VertexNormals
+    Transform
+    FieldSetPosition
+    DensityCounts
+    DensitySamples
+    ScatterCdf
+    ScatterSample
+    InstanceTransforms
+    RealizeGeometry
+    RealizeAttributes
+    WeldInsert
+    WeldNeighbor
+    ArmatureSkin
+    ArmatureDeform
+    Displace
+    ArrayBounds
+    ArrayTransform
+    BevelEdgePos
+    BevelVertexPos
+    BevelEdgeUv
+    BevelVertexUv
+    Mirror
+    Solidify
+    Extrude
+    Subsurf
+}
+
+pub fn KernelId.name(k: KernelId) -> str {
+    match k {
+        .Fill => "fill"
+        .Gather => "gather"
+        .FaceNormals => "face_normals"
+        .VertexNormals => "vertex_normals"
+        .Transform => "transform"
+        .FieldSetPosition => "field_set_position"
+        .DensityCounts => "density_counts"
+        .DensitySamples => "density_samples"
+        .ScatterCdf => "scatter_cdf"
+        .ScatterSample => "scatter_sample"
+        .InstanceTransforms => "instance_transforms"
+        .RealizeGeometry => "realize_geometry"
+        .RealizeAttributes => "realize_attributes"
+        .WeldInsert => "weld_insert"
+        .WeldNeighbor => "weld_neighbor"
+        .ArmatureSkin => "armature_skin"
+        .ArmatureDeform => "armature_deform"
+        .Displace => "displace"
+        .ArrayBounds => "array_bounds"
+        .ArrayTransform => "array_transform"
+        .BevelEdgePos => "bevel_edge_pos"
+        .BevelVertexPos => "bevel_vertex_pos"
+        .BevelEdgeUv => "bevel_edge_uv"
+        .BevelVertexUv => "bevel_vertex_uv"
+        .Mirror => "mirror"
+        .Solidify => "solidify"
+        .Extrude => "extrude"
+        .Subsurf => "subsurf"
+    }
+}
+
+pub fn KernelId.runner_name(k: KernelId) -> str {
+    match k {
+        .Fill => "geo.fill"
+        .Gather => "geo.gather"
+        .FaceNormals => "geo.face_normals"
+        .VertexNormals => "geo.vertex_normals"
+        .Transform => "geo.transform"
+        .FieldSetPosition => "geo.field_set_position"
+        .DensityCounts => "geo.density_counts"
+        .DensitySamples => "geo.density_samples"
+        .ScatterCdf => "geo.scatter_cdf"
+        .ScatterSample => "geo.scatter_sample"
+        .InstanceTransforms => "geo.instance_transforms"
+        .RealizeGeometry => "geo.realize_geometry"
+        .RealizeAttributes => "geo.realize_attributes"
+        .WeldInsert => "geo.weld_insert"
+        .WeldNeighbor => "geo.weld_neighbor"
+        .ArmatureSkin => "geo.armature_skin"
+        .ArmatureDeform => "geo.armature_deform"
+        .Displace => "geo.displace"
+        .ArrayBounds => "geo.array_bounds"
+        .ArrayTransform => "geo.array_transform"
+        .BevelEdgePos => "geo.bevel_edge_pos"
+        .BevelVertexPos => "geo.bevel_vertex_pos"
+        .BevelEdgeUv => "geo.bevel_edge_uv"
+        .BevelVertexUv => "geo.bevel_vertex_uv"
+        .Mirror => "geo.mirror"
+        .Solidify => "geo.solidify"
+        .Extrude => "geo.extrude"
+        .Subsurf => "geo.subsurf"
+    }
+}
+
+pub fn KernelId.index(k: KernelId) -> u64 {
+    match k {
+        .Fill => 0u64
+        .Gather => 1u64
+        .FaceNormals => 2u64
+        .VertexNormals => 3u64
+        .Transform => 4u64
+        .FieldSetPosition => 5u64
+        .DensityCounts => 6u64
+        .DensitySamples => 7u64
+        .ScatterCdf => 8u64
+        .ScatterSample => 9u64
+        .InstanceTransforms => 10u64
+        .RealizeGeometry => 11u64
+        .RealizeAttributes => 12u64
+        .WeldInsert => 13u64
+        .WeldNeighbor => 14u64
+        .ArmatureSkin => 15u64
+        .ArmatureDeform => 16u64
+        .Displace => 17u64
+        .ArrayBounds => 18u64
+        .ArrayTransform => 19u64
+        .BevelEdgePos => 20u64
+        .BevelVertexPos => 21u64
+        .BevelEdgeUv => 22u64
+        .BevelVertexUv => 23u64
+        .Mirror => 24u64
+        .Solidify => 25u64
+        .Extrude => 26u64
+        .Subsurf => 27u64
+    }
+}
+
+pub fn KernelId.param_words(k: KernelId) -> u32 {
+    match k {
+        .Fill => 4u32
+        .Gather => 4u32
+        .FaceNormals => 4u32
+        .VertexNormals => 4u32
+        .Transform => 4u32
+        .FieldSetPosition => 8u32
+        .DensityCounts => 4u32
+        .DensitySamples => 4u32
+        .ScatterCdf => 4u32
+        .ScatterSample => 4u32
+        .InstanceTransforms => 20u32
+        .RealizeGeometry => 20u32
+        .RealizeAttributes => 4u32
+        .WeldInsert => 4u32
+        .WeldNeighbor => 4u32
+        .ArmatureSkin => 8u32
+        .ArmatureDeform => 8u32
+        .Displace => 12u32
+        .ArrayBounds => 4u32
+        .ArrayTransform => 12u32
+        .BevelEdgePos => 4u32
+        .BevelVertexPos => 4u32
+        .BevelEdgeUv => 4u32
+        .BevelVertexUv => 4u32
+        .Mirror => 4u32
+        .Solidify => 4u32
+        .Extrude => 8u32
+        .Subsurf => 4u32
+    }
+}
+
+pub fn KernelId.all() -> Vec<KernelId> {
+    let out: Vec<KernelId> = Vec.with_capacity(28u64)
+    out.push(.Fill)
+    out.push(.Gather)
+    out.push(.FaceNormals)
+    out.push(.VertexNormals)
+    out.push(.Transform)
+    out.push(.FieldSetPosition)
+    out.push(.DensityCounts)
+    out.push(.DensitySamples)
+    out.push(.ScatterCdf)
+    out.push(.ScatterSample)
+    out.push(.InstanceTransforms)
+    out.push(.RealizeGeometry)
+    out.push(.RealizeAttributes)
+    out.push(.WeldInsert)
+    out.push(.WeldNeighbor)
+    out.push(.ArmatureSkin)
+    out.push(.ArmatureDeform)
+    out.push(.Displace)
+    out.push(.ArrayBounds)
+    out.push(.ArrayTransform)
+    out.push(.BevelEdgePos)
+    out.push(.BevelVertexPos)
+    out.push(.BevelEdgeUv)
+    out.push(.BevelVertexUv)
+    out.push(.Mirror)
+    out.push(.Solidify)
+    out.push(.Extrude)
+    out.push(.Subsurf)
+    out
+}
+
+pub struct KernelCache {
+    pub sigs: Vec<Option<graphics.dispatch.Kernel>>
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    let sigs = Vec.new<Option<graphics.dispatch.Kernel>>()
+    let i = 0u64
+    while i < 28u64 {
+        sigs.push(.None)
+        i = i + 1u64
+    }
+    KernelCache { sigs }
+}
+
+pub fn KernelCache.get(c: KernelCache, k: KernelId) -> Option<graphics.dispatch.Kernel> {
+    let i = KernelId.index(k)
+    match c.sigs[i].clone() {
+        .Some(sig) => .Some(sig)
+        .None => .None
+    }
+}
+
+pub fn KernelCache.set(mut c: KernelCache, k: KernelId, move sig: graphics.dispatch.Kernel) {
+    let i = KernelId.index(k)
+    c.sigs[i] = .Some(move sig)
+}
+
+@derive(Copy, Eq, Show)
+pub enum BindSlot {
+    RoF32(u32)
+    RoU32(u32)
+    RwF32(u32)
+    RwF32Upd(u32)
+    RwU32(u32)
+    RwU32Upd(u32)
+}
+
+pub fn BindSlot.group(s: BindSlot) -> u32 {
+    match s {
+        .RoF32(_) => 0u32
+        .RoU32(_) => 0u32
+        .RwF32(_) => 3u32
+        .RwF32Upd(_) => 3u32
+        .RwU32(_) => 3u32
+        .RwU32Upd(_) => 3u32
+    }
+}
+
+pub fn BindSlot.binding(s: BindSlot) -> u32 {
+    match s {
+        .RoF32(k) => 1u32 + k
+        .RoU32(k) => 8u32 + k
+        .RwF32(k) => 16u32 + k
+        .RwF32Upd(k) => 16u32 + k
+        .RwU32(k) => 24u32 + k
+        .RwU32Upd(k) => 24u32 + k
+    }
+}
+
+pub fn BindSlot.is_write(s: BindSlot) -> bool {
+    match s {
+        .RoF32(_) => false
+        .RoU32(_) => false
+        .RwF32(_) => true
+        .RwF32Upd(_) => true
+        .RwU32(_) => true
+        .RwU32Upd(_) => true
+    }
+}
+
+pub fn BindSlot.needs_prior(s: BindSlot) -> bool {
+    match s {
+        .RoF32(_) => false
+        .RoU32(_) => false
+        .RwF32(_) => false
+        .RwF32Upd(_) => true
+        .RwU32(_) => false
+        .RwU32Upd(_) => true
+    }
+}

@@ -1,0 +1,3722 @@
+namespace ba_core.blend_bridge.nodes_mesh
+
+//! Geometry Nodes interpreter for mesh graphs that carry attributes.
+//!
+//! Sockets are evaluated lazily from the group output, descending through
+//! nested node groups. Geometry is a Geo; fields are expression trees
+//! evaluated on a mesh domain with Blender's implicit conversions and
+//! attribute domain interpolation.
+
+pub const NODE_MUTED: i32 = 512
+pub const SOCK_UNAVAIL: i32 = 8
+
+@derive(Copy, Eq)
+pub enum Scalar {
+    Bool(bool)
+    Int(i32)
+    Float(f32)
+    Vector([f32; 3])
+    Color([f32; 4])
+}
+
+@derive(Copy, Eq)
+pub enum RaycastOut {
+    IsHit
+    HitPosition
+    HitNormal
+    HitDistance
+    Attribute
+}
+
+@derive(Copy, Eq)
+pub enum AccumOut {
+    Leading
+    Trailing
+    Total
+}
+
+@derive(Copy, Eq)
+pub enum VoronoiOutKind {
+    Distance
+    Color
+    Position
+    W
+    Radius
+}
+
+@derive(Copy, Eq)
+pub enum SampleCurveOut {
+    Value
+    Position
+    Tangent
+    Normal
+}
+
+pub struct PointTreeNode {
+    pub point: [f32; 3]
+    pub index: i32
+    pub axis: u8
+    pub left: u32
+    pub right: u32
+}
+
+pub struct PointTree {
+    pub nodes: Vec<PointTreeNode>
+    pub root: u32
+}
+
+priv fn nma_total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = a.to_bits().to_i32()
+    let bb = b.to_bits().to_i32()
+    let ao = if ab < 0i32 { ab ^ 0x7fff_ffffi32 } else { ab }
+    let bo = if bb < 0i32 { bb ^ 0x7fff_ffffi32 } else { bb }
+    if ao < bo {
+        return .Less
+    }
+    if ao > bo {
+        return .Greater
+    }
+    return .Equal
+}
+
+priv fn nma_ptree_rec(
+    mut items: Vec<(i32, [f32; 3])>,
+    mut nodes: Vec<PointTreeNode>,
+) -> u32 {
+    if items.is_empty() {
+        return std.u32.MAX
+    }
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let ai = 0u64
+    while ai < items.len() {
+        let p = items[ai].1
+        let k = 0u64
+        while k < 3u64 {
+            if p[k] < lo[k] {
+                lo[k] = p[k]
+            }
+            if p[k] > hi[k] {
+                hi[k] = p[k]
+            }
+            k += 1u64
+        }
+        ai += 1u64
+    }
+    let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    let axis: u64 = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+        0u64
+    } else if ext[1] >= ext[2] {
+        1u64
+    } else {
+        2u64
+    }
+    let mid = items.len() / 2u64
+    items.sort_by { a, b => nma_total_cmp_f32(a.1[axis], b.1[axis]).then(a.0.cmp(b.0)) }
+    let entry = items[mid]
+    let index = entry.0
+    let point = [entry.1[0], entry.1[1], entry.1[2]]
+    let slot = nodes.len().to_u32()
+    nodes.push(PointTreeNode {
+        point: point
+        index: index
+        axis: axis.to_u8()
+        left: std.u32.MAX
+        right: std.u32.MAX
+    })
+    let left_items = Vec.with_capacity<(i32, [f32; 3])>(mid)
+    let li = 0u64
+    while li < mid {
+        let it = items[li]
+        left_items.push((it.0, [it.1[0], it.1[1], it.1[2]]))
+        li += 1u64
+    }
+    let rcount = items.len() - mid - 1u64
+    let right_items = Vec.with_capacity<(i32, [f32; 3])>(rcount)
+    let ri = mid + 1u64
+    while ri < items.len() {
+        let it = items[ri]
+        right_items.push((it.0, [it.1[0], it.1[1], it.1[2]]))
+        ri += 1u64
+    }
+    let left = nma_ptree_rec(mut left_items, mut nodes)
+    let right = nma_ptree_rec(mut right_items, mut nodes)
+    nodes[slot.to_u64()].left = left
+    nodes[slot.to_u64()].right = right
+    return slot
+}
+
+pub fn PointTree.build(points: [[f32; 3]]) -> Option<PointTree> {
+    let items = Vec.with_capacity<(i32, [f32; 3])>(points.len())
+    let i = 0u64
+    while i < points.len() {
+        let src = points[i]
+        let p = [src[0], src[1], src[2]]
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            items.push((i.to_i32(), p))
+        }
+        i += 1u64
+    }
+    if items.is_empty() {
+        return .None
+    }
+    let nodes = Vec.with_capacity<PointTreeNode>(items.len())
+    let root = nma_ptree_rec(mut items, mut nodes)
+    return .Some(PointTree { nodes: nodes, root: root })
+}
+
+priv fn nma_ptree_search(
+    nodes: [PointTreeNode],
+    u: u32,
+    q: [f32; 3],
+    mut best: (f32, i32),
+) {
+    if u == std.u32.MAX {
+        return
+    }
+    let nd = nodes[u.to_u64()]
+    let dx = q[0] - nd.point[0]
+    let dy = q[1] - nd.point[1]
+    let dz = q[2] - nd.point[2]
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 < best.0 || (d2 == best.0 && nd.index < best.1) {
+        best = (d2, nd.index)
+    }
+    let axis = nd.axis.to_u64()
+    let diff = q[axis] - nd.point[axis]
+    let first: u32 = if diff <= 0.0f32 { nd.left } else { nd.right }
+    let second: u32 = if diff <= 0.0f32 { nd.right } else { nd.left }
+    nma_ptree_search(nodes, first, q, mut best)
+    if diff * diff <= best.0 {
+        nma_ptree_search(nodes, second, q, mut best)
+    }
+}
+
+pub fn PointTree.nearest(t: PointTree, query: [f32; 3]) -> i32 {
+    let best = (std.f32.INFINITY, std.i32.MAX)
+    nma_ptree_search(t.nodes.view_of(), t.root, query, mut best)
+    if best.1 == std.i32.MAX {
+        return 0i32
+    }
+    return best.1
+}
+
+pub enum Field {
+    Const(Scalar)
+    Position
+    Normal
+    Index
+    Attribute(str, ba_core.blend_bridge.mesh_nodes.Kind)
+    Convert(ba_core.blend_bridge.mesh_nodes.Kind, Field)
+    Math(i32, bool, Vec<Field>)
+    VectorMath(i32, Vec<Field>)
+    Separate(u64, Field)
+    Combine(Vec<Field>)
+    Compare {
+        int: bool
+        op: i32
+        args: Vec<Field>
+    }
+    BoolMath(i32, Field, Field)
+    MapRange {
+        interpolation: i32
+        clamp: bool
+        args: Vec<Field>
+    }
+    Clamp(bool, Vec<Field>)
+    /// Sample Index: values of another geometry's domain, read at an index.
+    SampleIndex {
+        values: ba_core.blend_bridge.mesh_nodes.Data
+        index: Field
+        clamp: bool
+    }
+    RotateVector(math.Quat, Field)
+    MixVector {
+        factor: Field
+        a: Field
+        b: Field
+    }
+    Proximity {
+        tree: Option<ba_core.blend_bridge.mesh_nodes.SurfaceTree>
+        position: Field
+        distance: bool
+    }
+    SampleNearest {
+        tree: Option<PointTree>
+        position: Field
+    }
+    SampleNearestSurface {
+        tree: ba_core.blend_bridge.mesh_nodes.SurfaceTree
+        target: ba_core.blend_bridge.mesh_nodes.Geo
+        value: Field
+        domain: ba_core.blend_bridge.mesh_nodes.Domain
+        position: Field
+    }
+    IdOrIndex
+    RandomValue {
+        kind: ba_core.blend_bridge.mesh_nodes.Kind
+        min: Field
+        max: Field
+        id: Field
+        seed: Field
+    }
+    Noise {
+        dimensions: u64
+        noise_type: i32
+        normalize: bool
+        vector: Field
+        w: Field
+        scale: Field
+        detail: Field
+        roughness: Field
+        lacunarity: Field
+        offset: Field
+        gain: Field
+        distortion: Field
+    }
+    Switch {
+        kind: ba_core.blend_bridge.mesh_nodes.Kind
+        condition: Field
+        if_false: Field
+        if_true: Field
+    }
+    IndexSwitch {
+        kind: ba_core.blend_bridge.mesh_nodes.Kind
+        index: Field
+        items: Vec<Field>
+    }
+    Blur {
+        kind: ba_core.blend_bridge.mesh_nodes.Kind
+        value: Field
+        weight: Field
+        iterations: i32
+    }
+    AttributeExists(str)
+    NoiseColor {
+        dimensions: u64
+        noise_type: i32
+        normalize: bool
+        vector: Field
+        w: Field
+        scale: Field
+        detail: Field
+        roughness: Field
+        lacunarity: Field
+        offset: Field
+        gain: Field
+        distortion: Field
+    }
+    Voronoi {
+        dimensions: u64
+        feature: i32
+        metric: i32
+        normalize: bool
+        out: VoronoiOutKind
+        vector: Field
+        w: Field
+        scale: Field
+        detail: Field
+        roughness: Field
+        lacunarity: Field
+        smoothness: Field
+        exponent: Field
+        randomness: Field
+    }
+    Wave {
+        wave_type: i32
+        bands_dir: i32
+        rings_dir: i32
+        profile: i32
+        as_color: bool
+        vector: Field
+        scale: Field
+        distortion: Field
+        detail: Field
+        detail_scale: Field
+        detail_roughness: Field
+        phase: Field
+    }
+    FloatCurve {
+        curve: ba_core.blend_bridge.gn_textures.FloatCurve
+        factor: Field
+        value: Field
+    }
+    ColorRamp {
+        ramp: ba_core.blend_bridge.ramp.PreparedRamp
+        fac: Field
+        alpha_only: bool
+    }
+    MixFloat {
+        clamp_factor: bool
+        factor: Field
+        a: Field
+        b: Field
+    }
+    MixVectorNonUniform {
+        clamp_factor: bool
+        factor: Field
+        a: Field
+        b: Field
+    }
+    MixColor {
+        blend_type: i32
+        clamp_factor: bool
+        clamp_result: bool
+        factor: Field
+        a: Field
+        b: Field
+    }
+    MapRangeVec {
+        interpolation: i32
+        clamp: bool
+        args: Vec<Field>
+    }
+    VectorRotate {
+        rot_type: i32
+        invert: bool
+        vector: Field
+        center: Field
+        axis: Field
+        angle: Field
+        rotation: Field
+    }
+    TransformVec {
+        mat: math.Mat4
+        is_direction: bool
+        vector: Field
+    }
+    Raycast {
+        tree: Option<ba_core.blend_bridge.mesh_nodes.SurfaceTree>
+        attr_values: Option<ba_core.blend_bridge.mesh_nodes.Data>
+        attr_kind: ba_core.blend_bridge.mesh_nodes.Kind
+        nearest: bool
+        out: RaycastOut
+        source: Field
+        direction: Field
+        length: Field
+    }
+    Accumulate {
+        kind: ba_core.blend_bridge.mesh_nodes.Kind
+        domain: ba_core.blend_bridge.mesh_nodes.Domain
+        out: AccumOut
+        value: Field
+        group_index: Field
+    }
+    AtIndex {
+        domain: ba_core.blend_bridge.mesh_nodes.Domain
+        value: Field
+        index: Field
+    }
+    OnDomain {
+        domain: ba_core.blend_bridge.mesh_nodes.Domain
+        value: Field
+    }
+    // Curve & spline input fields
+    SplineFactor
+    SplineLengthParam
+    SplineIndex
+    SplineTotalLength
+    SplinePointCount
+    CurveTangent
+    CurveRadius
+    CurveTilt
+    SplineCyclic
+    SplineResolution
+    EndpointSelection {
+        start: Field
+        end: Field
+    }
+    CurveOfPoint {
+        point_index: Field
+        index_in_curve: bool
+    }
+    PointsOfCurve {
+        curve_index: Field
+        sort_index: Field
+        total: bool
+    }
+    SampleCurve {
+        evals: Vec<ba_core.blend_bridge.gn_curves.EvalSpline>
+        values: Option<ba_core.blend_bridge.mesh_nodes.Data>
+        value_kind: ba_core.blend_bridge.mesh_nodes.Kind
+        by_length: bool
+        out: SampleCurveOut
+        param: Field
+        curve_index: Field
+    }
+    // Mesh input fields
+    ShadeSmooth
+    EdgeSmooth
+    EdgeAngle { signed: bool }
+    FaceArea
+    MeshIsland { count_only: bool }
+    MaterialIndex
+    // Grid sampling fields
+    SampleGrid {
+        grid: Option<ba_core.blend_bridge.gn_volume.FloatGrid>
+        interp: i32
+        position: Field
+    }
+    SampleGridIndex {
+        grid: Option<ba_core.blend_bridge.gn_volume.FloatGrid>
+        x: Field
+        y: Field
+        z: Field
+    }
+}
+
+pub fn Field.kind(f: Field) -> ba_core.blend_bridge.mesh_nodes.Kind {
+    match f {
+        .Const(.Bool(_)) | .Compare { .. } | .BoolMath(_, _) => {
+            return ba_core.blend_bridge.mesh_nodes.Kind.Bool
+        }
+        .Const(.Int(_)) | .Index => return ba_core.blend_bridge.mesh_nodes.Kind.Int
+        .Const(.Float(_))
+        | .Math(_, _, _)
+        | .Separate(_, _)
+        | .MapRange { .. }
+        | .Clamp(_, _) => return ba_core.blend_bridge.mesh_nodes.Kind.Float,
+        .Const(.Vector(_))
+        | .Position
+        | .Normal
+        | .Combine(_) => return ba_core.blend_bridge.mesh_nodes.Kind.Vector,
+        .Attribute(_, kind) | .Convert(kind, _) => return kind,
+        .SampleIndex { values, .. } => return values.kind(),
+        .RotateVector(_, _) | .MixVector { .. } => {
+            return ba_core.blend_bridge.mesh_nodes.Kind.Vector
+        }
+        .SampleNearest { .. } => return ba_core.blend_bridge.mesh_nodes.Kind.Int,
+        .SampleNearestSurface { value, .. } => return value.kind(),
+        .Proximity { distance, .. } => {
+            if distance {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Float
+            }
+            return ba_core.blend_bridge.mesh_nodes.Kind.Vector
+        }
+        .IdOrIndex => return ba_core.blend_bridge.mesh_nodes.Kind.Int,
+        .RandomValue { kind, .. } => return kind,
+        .Noise { .. } => return ba_core.blend_bridge.mesh_nodes.Kind.Float,
+        .Switch { kind, .. } => return kind,
+        .IndexSwitch { kind, .. } => return kind,
+        .Const(.Color(_)) | .NoiseColor { .. } | .MixColor { .. } => {
+            return ba_core.blend_bridge.mesh_nodes.Kind.Color
+        }
+        .Blur { kind, .. } => return kind,
+        .AttributeExists(_)
+        | .SplineCyclic
+        | .EndpointSelection { .. }
+        | .ShadeSmooth
+        | .EdgeSmooth => return ba_core.blend_bridge.mesh_nodes.Kind.Bool,
+        .Voronoi { out, .. } => {
+            if out is .Color {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Color
+            }
+            if out is .Position {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Vector
+            }
+            return ba_core.blend_bridge.mesh_nodes.Kind.Float
+        }
+        .Wave { as_color, .. } => {
+            if as_color {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Color
+            }
+            return ba_core.blend_bridge.mesh_nodes.Kind.Float
+        }
+        .FloatCurve { .. }
+        | .MixFloat { .. }
+        | .SplineFactor
+        | .SplineLengthParam
+        | .SplineTotalLength
+        | .CurveRadius
+        | .CurveTilt
+        | .EdgeAngle { .. }
+        | .FaceArea
+        | .SampleGrid { .. }
+        | .SampleGridIndex { .. } => return ba_core.blend_bridge.mesh_nodes.Kind.Float,
+        .ColorRamp { alpha_only, .. } => {
+            if alpha_only {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Float
+            }
+            return ba_core.blend_bridge.mesh_nodes.Kind.Color
+        }
+        .MixVectorNonUniform { .. }
+        | .MapRangeVec { .. }
+        | .VectorRotate { .. }
+        | .TransformVec { .. }
+        | .CurveTangent => return ba_core.blend_bridge.mesh_nodes.Kind.Vector,
+        .Raycast { out, attr_kind, .. } => {
+            if out is .IsHit {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Bool
+            }
+            if out is .HitPosition || out is .HitNormal {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Vector
+            }
+            if out is .HitDistance {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Float
+            }
+            return attr_kind
+        }
+        .Accumulate { kind, .. } => return kind,
+        .AtIndex { value, .. } | .OnDomain { value, .. } => return value.kind(),
+        .SplineIndex
+        | .SplinePointCount
+        | .SplineResolution
+        | .CurveOfPoint { .. }
+        | .PointsOfCurve { .. }
+        | .MeshIsland { .. }
+        | .MaterialIndex => return ba_core.blend_bridge.mesh_nodes.Kind.Int,
+        .SampleCurve { out, value_kind, .. } => {
+            if out is .Value {
+                return value_kind
+            }
+            return ba_core.blend_bridge.mesh_nodes.Kind.Vector
+        }
+        .VectorMath(op, _) => {
+            if op >= 7i32 && op <= 9i32 {
+                return ba_core.blend_bridge.mesh_nodes.Kind.Float
+            }
+            return ba_core.blend_bridge.mesh_nodes.Kind.Vector
+        }
+    }
+}
+
+priv fn nma_rotate_vector(q: math.Quat, v: [f32; 3]) -> [f32; 3] {
+    let s_w = -q.x * v[0] - q.y * v[1] - q.z * v[2]
+    let s_x = q.w * v[0] + q.y * v[2] - q.z * v[1]
+    let s_y = q.w * v[1] + q.z * v[0] - q.x * v[2]
+    let s_z = q.w * v[2] + q.x * v[1] - q.y * v[0]
+    return [
+        s_w * -q.x + s_x * q.w - s_y * q.z + s_z * q.y,
+        s_w * -q.y + s_y * q.w - s_z * q.x + s_x * q.z,
+        s_w * -q.z + s_z * q.w - s_x * q.y + s_y * q.x,
+    ]
+}
+
+priv fn nma_tree_tri(tree: ba_core.blend_bridge.mesh_nodes.SurfaceTree, tri: u64) -> [u32; 3] {
+    return tree.triangle(tri)
+}
+
+priv fn nma_safe_divide(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 {
+        return a / b
+    }
+    return 0.0f32
+}
+
+priv fn nma_clamp(value: f32, min: f32, max: f32) -> f32 {
+    if value < min {
+        return min
+    }
+    if value > max {
+        return max
+    }
+    return value
+}
+
+/// The Clamp node's Min Max mode: min(max(value, min), max),
+/// the upper bound wins when the bounds are crossed.
+priv fn nma_clamp_min_max(value: f32, min: f32, max: f32) -> f32 {
+    let v = if value < min { min } else { value }
+    if max < v {
+        return max
+    }
+    return v
+}
+
+priv fn nma_clamp_range(value: f32, min: f32, max: f32) -> f32 {
+    if min > max {
+        return nma_clamp(value, max, min)
+    }
+    return nma_clamp(value, min, max)
+}
+
+/// NOD_math_functions.hh; None for operations that are not ported.
+priv fn nma_math(op: i32, a: f32, b: f32, c: f32) -> Option<f32> {
+    if op == 0i32 {
+        return .Some(a + b)
+    }
+    if op == 1i32 {
+        return .Some(a - b)
+    }
+    if op == 2i32 {
+        return .Some(a * b)
+    }
+    if op == 3i32 {
+        return .Some(nma_safe_divide(a, b))
+    }
+    if op == 4i32 {
+        return .Some(std.f32.sin(a))
+    }
+    if op == 5i32 {
+        return .Some(std.f32.cos(a))
+    }
+    if op == 10i32 {
+        if a < 0.0f32 && b != b.to_i32().to_f32() {
+            return .Some(0.0f32)
+        }
+        return .Some(std.f32.pow(a, b))
+    }
+    if op == 12i32 {
+        if b < a {
+            return .Some(b)
+        }
+        return .Some(a)
+    }
+    if op == 13i32 {
+        if a < b {
+            return .Some(b)
+        }
+        return .Some(a)
+    }
+    if op == 15i32 {
+        if a < b {
+            return .Some(1.0f32)
+        }
+        return .Some(0.0f32)
+    }
+    if op == 16i32 {
+        if a > b {
+            return .Some(1.0f32)
+        }
+        return .Some(0.0f32)
+    }
+    if op == 18i32 {
+        return .Some(std.f32.abs(a))
+    }
+    if op == 20i32 {
+        return .Some(std.f32.floor(a))
+    }
+    if op == 21i32 {
+        return .Some(std.f32.ceil(a))
+    }
+    if op == 23i32 {
+        if a > 0.0f32 {
+            return .Some(std.f32.sqrt(a))
+        }
+        return .Some(0.0f32)
+    }
+    if op == 35i32 {
+        let tol = std.f32.max(c, std.f32.EPSILON)
+        if a == b || std.f32.abs(a - b) <= tol {
+            return .Some(1.0f32)
+        }
+        return .Some(0.0f32)
+    }
+    if op == 36i32 {
+        return .Some(a * b + c)
+    }
+    return .None
+}
+
+pub fn math_arity(op: i32) -> Option<u64> {
+    if (op >= 0i32 && op <= 3i32)
+        || op == 10i32
+        || op == 12i32
+        || op == 13i32
+        || op == 15i32
+        || op == 16i32
+    {
+        return .Some(2u64)
+    }
+    if op == 4i32 || op == 5i32 || op == 18i32 || op == 20i32 || op == 21i32 || op == 23i32 {
+        return .Some(1u64)
+    }
+    if op == 35i32 || op == 36i32 {
+        return .Some(3u64)
+    }
+    return .None
+}
+
+priv fn nma_map_smooth(value: f32, edge0: f32, edge1: f32, smoother: bool) -> f32 {
+    let t = nma_clamp(nma_safe_divide(value - edge0, edge1 - edge0), 0.0f32, 1.0f32)
+    if smoother {
+        return t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+    }
+    return (3.0f32 - 2.0f32 * t) * (t * t)
+}
+
+priv fn nma_map_range(interpolation: i32, clamped: bool, v: [f32; 6]) -> f32 {
+    let value = v[0]
+    let from_min = v[1]
+    let from_max = v[2]
+    let to_min = v[3]
+    let to_max = v[4]
+    let steps = v[5]
+    if interpolation == 0i32 || interpolation == 1i32 {
+        let factor = nma_safe_divide(value - from_min, from_max - from_min)
+        if interpolation == 1i32 {
+            factor = nma_safe_divide(std.f32.floor(factor * (steps + 1.0f32)), steps)
+        }
+        let result = to_min + factor * (to_max - to_min)
+        if clamped {
+            return nma_clamp_range(result, to_min, to_max)
+        }
+        return result
+    }
+    let smoother = interpolation == 3i32
+    let factor = if from_min > from_max {
+        1.0f32 - nma_map_smooth(value, from_max, from_min, smoother)
+    } else {
+        nma_map_smooth(value, from_min, from_max, smoother)
+    }
+    return to_min + factor * (to_max - to_min)
+}
+
+pub fn floats(data: ba_core.blend_bridge.mesh_nodes.Data) -> Result<[f32], ba_core.Error> from { data } {
+    match data {
+        .Float(v) => return .Ok(v.view_of())
+        _ => return ba_core.bail("field type mismatch")
+    }
+}
+
+pub fn vectors(data: ba_core.blend_bridge.mesh_nodes.Data) -> Result<[[f32; 3]], ba_core.Error> from { data } {
+    match data {
+        .Vector(v) => return .Ok(v.view_of())
+        _ => return ba_core.bail("field type mismatch")
+    }
+}
+
+pub fn bools(data: ba_core.blend_bridge.mesh_nodes.Data) -> Result<[bool], ba_core.Error> from { data } {
+    match data {
+        .Bool(v) => return .Ok(v.view_of())
+        _ => return ba_core.bail("field type mismatch")
+    }
+}
+
+pub fn ints(data: ba_core.blend_bridge.mesh_nodes.Data) -> Result<[i32], ba_core.Error> from { data } {
+    match data {
+        .Int(v) => return .Ok(v.view_of())
+        _ => return ba_core.bail("field type mismatch")
+    }
+}
+
+pub fn colors(data: ba_core.blend_bridge.mesh_nodes.Data) -> Result<[[f32; 4]], ba_core.Error> from { data } {
+    match data {
+        .Color(v) => return .Ok(v.view_of())
+        _ => return ba_core.bail("field type mismatch")
+    }
+}
+
+pub fn cd_data_type_to_kind(code: i64) -> Result<ba_core.blend_bridge.mesh_nodes.Kind, ba_core.Error> {
+    if code == 10i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Kind.Float)
+    }
+    if code == 11i64 || code == 45i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Kind.Int)
+    }
+    if code == 48i64 || code == 49i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Kind.Vector)
+    }
+    if code == 50i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Kind.Bool)
+    }
+    if code == 47i64 || code == 17i64 || code == 24i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Kind.Color)
+    }
+    return .Err(ba_core.err("unsupported attribute type ${code}"))
+}
+
+pub fn attr_domain_from_i64(code: i64) -> Result<ba_core.blend_bridge.mesh_nodes.Domain, ba_core.Error> {
+    if code == 0i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Domain.Point)
+    }
+    if code == 1i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Domain.Edge)
+    }
+    if code == 2i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Domain.Face)
+    }
+    if code == 3i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Domain.Corner)
+    }
+    if code == 4i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Domain.Curve)
+    }
+    if code == 5i64 {
+        return .Ok(ba_core.blend_bridge.mesh_nodes.Domain.Instance)
+    }
+    return .Err(ba_core.err("unsupported attribute domain ${code}"))
+}
+
+pub fn set_geo_attr(
+    mut geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    name: str,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    data: ba_core.blend_bridge.mesh_nodes.Data,
+    storage: ba_core.blend_bridge.mesh_nodes.Storage,
+) {
+    let curve_branch = domain == .Curve || (domain == .Point && geo.positions.is_empty() && geo.curves is .Some(_))
+    if curve_branch {
+        if geo.curves is .Some(_) {
+            let c_opt = std.mem.replace(mut geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    let stored_data = data.clone()
+                    c.set_attr(name, domain, move stored_data, storage)
+                    geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return
+        }
+    }
+    if domain == .Instance {
+        if geo.instances is .Some(_) {
+            let inst_opt = std.mem.replace(mut geo.instances, .None)
+            match move inst_opt {
+                .Some(inst) => {
+                    let idx: u64 = std.u64.MAX
+                    let i = 0u64
+                    while i < inst.attrs.len() {
+                        if inst.attrs[i].name == name {
+                            idx = i
+                            break
+                        }
+                        i += 1u64
+                    }
+                    if idx != std.u64.MAX {
+                        inst.attrs[idx].data = data.clone()
+                        inst.attrs[idx].storage = storage
+                    } else {
+                        inst.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                            name: name.clone()
+                            domain: .Point
+                            data: data.clone()
+                            storage: storage
+                        })
+                    }
+                    geo.instances = .Some(inst)
+                }
+                .None => {}
+            }
+            return
+        }
+    }
+    let stored_data = data.clone()
+    geo.set_attr(name, domain, move stored_data, storage)
+}
+
+pub fn lookup_geo_attr(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    name: str,
+) -> Option<ba_core.blend_bridge.mesh_nodes.Attr> {
+    if domain == .Instance {
+        if geo.instances is .Some(inst) {
+            let i = 0u64
+            while i < inst.attrs.len() {
+                if inst.attrs[i].name == name {
+                    return .Some(ba_core.blend_bridge.mesh_nodes.Attr {
+                        name: inst.attrs[i].name.clone()
+                        domain: inst.attrs[i].domain
+                        data: inst.attrs[i].data.clone()
+                        storage: inst.attrs[i].storage
+                    })
+                }
+                i += 1u64
+            }
+        }
+    }
+    if domain == .Curve || (geo.positions.is_empty() && geo.curves is .Some(_)) {
+        if geo.curves is .Some(c) {
+            if c.attr(name) is .Some(a) {
+                return .Some(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: a.name.clone()
+                    domain: a.domain
+                    data: a.data.clone()
+                    storage: a.storage
+                })
+            }
+        }
+    }
+    if geo.attr(name) is .Some(a) {
+        return .Some(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: a.name.clone()
+            domain: a.domain
+            data: a.data.clone()
+            storage: a.storage
+        })
+    }
+    return .None
+}
+
+priv fn nma_rem_euclid_i32(k: i32, n: i32) -> i32 {
+    let r = k % n
+    if r < 0i32 {
+        return r + n
+    }
+    return r
+}
+
+priv fn nma_groups_has(geo: ba_core.blend_bridge.mesh_nodes.Geo, name: str) -> bool {
+    let i = 0u64
+    while i < geo.groups.len() {
+        if geo.groups[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn nma_single_adapts(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    src_domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    to: ba_core.blend_bridge.mesh_nodes.Domain,
+) -> bool {
+    if src_domain is .Edge && to is .Point {
+        let seen = Vec.filled<bool>(geo.positions.len(), false)
+        let i = 0u64
+        while i < geo.edges.len() {
+            let e = geo.edges[i]
+            seen[e[0].to_u64()] = true
+            seen[e[1].to_u64()] = true
+            i += 1u64
+        }
+        let j = 0u64
+        while j < seen.len() {
+            if !seen[j] {
+                return false
+            }
+            j += 1u64
+        }
+        return true
+    }
+    if (src_domain is .Face || src_domain is .Corner) && to is .Point {
+        let seen = Vec.filled<bool>(geo.positions.len(), false)
+        let i = 0u64
+        while i < geo.corner_verts.len() {
+            seen[geo.corner_verts[i].to_u64()] = true
+            i += 1u64
+        }
+        let j = 0u64
+        while j < seen.len() {
+            if !seen[j] {
+                return false
+            }
+            j += 1u64
+        }
+        return true
+    }
+    if (src_domain is .Face || src_domain is .Corner) && to is .Edge {
+        let seen = Vec.filled<bool>(geo.edges.len(), false)
+        let i = 0u64
+        while i < geo.corner_edges.len() {
+            seen[geo.corner_edges[i].to_u64()] = true
+            i += 1u64
+        }
+        let j = 0u64
+        while j < seen.len() {
+            if !seen[j] {
+                return false
+            }
+            j += 1u64
+        }
+        return true
+    }
+    return true
+}
+
+priv fn nma_read_storage(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    attr_domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    attr_storage: ba_core.blend_bridge.mesh_nodes.Storage,
+    attr_uniform: bool,
+    to: ba_core.blend_bridge.mesh_nodes.Domain,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    if attr_domain == to {
+        return attr_storage
+    }
+    if attr_storage != .Array && attr_uniform && nma_single_adapts(geo, attr_domain, to) {
+        if attr_storage == .Single {
+            return .Single
+        }
+        return .Unsure
+    }
+    return .Array
+}
+
+priv fn nma_attr_field_storage(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    name: str,
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    if domain == .Instance {
+        if geo.instances is .Some(inst) {
+            let i = 0u64
+            while i < inst.attrs.len() {
+                if inst.attrs[i].name == name {
+                    return .Array
+                }
+                i += 1u64
+            }
+        }
+    }
+    if domain == .Curve || (geo.positions.is_empty() && geo.curves is .Some(_)) {
+        if geo.curves is .Some(c) {
+            match c.attr(name) {
+                .Some(a) => {
+                    if a.data.kind() == kind {
+                        return nma_read_storage(geo, a.domain, a.storage, a.data.is_uniform(), domain)
+                    }
+                    return .Array
+                }
+                .None => {}
+            }
+        }
+    }
+    match geo.attr(name) {
+        .Some(a) => {
+            if a.data.kind() == kind {
+                return nma_read_storage(geo, a.domain, a.storage, a.data.is_uniform(), domain)
+            }
+            return .Array
+        }
+        .None => {}
+    }
+    if name == "position" {
+        if kind == ba_core.blend_bridge.mesh_nodes.Kind.Vector {
+            return geo.position_storage()
+        }
+        return .Array
+    }
+    if nma_groups_has(geo, name) {
+        return .Array
+    }
+    return .Single
+}
+
+priv fn nma_storage_comb(
+    cur: ba_core.blend_bridge.mesh_nodes.Storage,
+    child: ba_core.blend_bridge.mesh_nodes.Storage,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    match child {
+        .Array => return .Array
+        .Unsure => {
+            if cur is .Array {
+                return .Array
+            }
+            return .Unsure
+        }
+        .Single => return cur
+    }
+}
+
+priv fn nma_fold2(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    a: Field,
+    b: Field,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    let s = nma_field_storage(geo, domain, a)
+    if s is .Array {
+        return .Array
+    }
+    return nma_storage_comb(s, nma_field_storage(geo, domain, b))
+}
+
+priv fn nma_fold3(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    a: Field,
+    b: Field,
+    c: Field,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    let s = nma_fold2(geo, domain, a, b)
+    if s is .Array {
+        return .Array
+    }
+    return nma_storage_comb(s, nma_field_storage(geo, domain, c))
+}
+
+priv fn nma_fold4(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    a: Field,
+    b: Field,
+    c: Field,
+    d: Field,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    let s = nma_fold3(geo, domain, a, b, c)
+    if s is .Array {
+        return .Array
+    }
+    return nma_storage_comb(s, nma_field_storage(geo, domain, d))
+}
+
+priv fn nma_fold9(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    a: Field,
+    b: Field,
+    c: Field,
+    d: Field,
+    e: Field,
+    f: Field,
+    g: Field,
+    h: Field,
+    i: Field,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    let s = nma_fold4(geo, domain, a, b, c, d)
+    if s is .Array {
+        return .Array
+    }
+    let s2 = nma_storage_comb(s, nma_field_storage(geo, domain, e))
+    if s2 is .Array {
+        return .Array
+    }
+    let s3 = nma_storage_comb(s2, nma_field_storage(geo, domain, f))
+    if s3 is .Array {
+        return .Array
+    }
+    let s4 = nma_storage_comb(s3, nma_field_storage(geo, domain, g))
+    if s4 is .Array {
+        return .Array
+    }
+    let s5 = nma_storage_comb(s4, nma_field_storage(geo, domain, h))
+    if s5 is .Array {
+        return .Array
+    }
+    return nma_storage_comb(s5, nma_field_storage(geo, domain, i))
+}
+
+priv fn nma_operands_storage(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    field: Field,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    match field {
+        .Convert(_, a) | .Separate(_, a) | .RotateVector(_, a) => {
+            return nma_field_storage(geo, domain, a)
+        }
+        .Math(_, _, args) | .VectorMath(_, args) => {
+            let s = nma_field_storage(geo, domain, args[0])
+            if s is .Array {
+                return .Array
+            }
+            let s2 = nma_storage_comb(s, nma_field_storage(geo, domain, args[1]))
+            if s2 is .Array {
+                return .Array
+            }
+            let cur = s2
+            let i = 2u64
+            while i < args.len() {
+                let next = nma_storage_comb(cur, nma_field_storage(geo, domain, args[i]))
+                if next is .Array {
+                    return .Array
+                }
+                cur = next
+                i += 1u64
+            }
+            return cur
+        }
+        .Combine(args) | .Compare { args, .. } | .Clamp(_, args) => {
+            return nma_fold3(geo, domain, args[0], args[1], args[2])
+        }
+        .BoolMath(_, a, b) => return nma_fold2(geo, domain, a, b),
+        .MapRange { args, .. } | .MapRangeVec { args, .. } => {
+            let s = nma_fold3(geo, domain, args[0], args[1], args[2])
+            if s is .Array {
+                return .Array
+            }
+            let s2 = nma_fold2(geo, domain, args[3], args[4])
+            let cur = nma_storage_comb(s, s2)
+            if cur is .Array {
+                return .Array
+            }
+            return nma_storage_comb(cur, nma_field_storage(geo, domain, args[5]))
+        }
+        .SampleIndex { index, .. } => return nma_field_storage(geo, domain, index),
+        .MixVector { factor, a, b } => return nma_fold3(geo, domain, factor, a, b),
+        .Proximity { position, .. } => return nma_field_storage(geo, domain, position),
+        .SampleNearest { position, .. } => return nma_field_storage(geo, domain, position),
+        .SampleNearestSurface { position, .. } => return nma_field_storage(geo, domain, position),
+        .RandomValue { min, max, id, seed, .. } => {
+            return nma_fold4(geo, domain, min, max, id, seed)
+        }
+        .Noise { vector, w, scale, detail, roughness, lacunarity, offset, gain, distortion, .. } => {
+            return nma_fold9(geo, domain, vector, w, scale, detail, roughness, lacunarity, offset, gain, distortion)
+        }
+        .Switch { condition, if_false, if_true, .. } => {
+            return nma_fold3(geo, domain, condition, if_false, if_true)
+        }
+        .IndexSwitch { index, items, .. } => {
+            let s = nma_field_storage(geo, domain, index)
+            if s is .Array {
+                return .Array
+            }
+            let cur2 = s
+            let i = 0u64
+            while i < items.len() {
+                let next = nma_storage_comb(cur2, nma_field_storage(geo, domain, items[i]))
+                if next is .Array {
+                    return .Array
+                }
+                cur2 = next
+                i += 1u64
+            }
+            return cur2
+        }
+        .Blur { value, weight, .. } => return nma_fold2(geo, domain, value, weight),
+        .NoiseColor { vector, w, scale, detail, roughness, lacunarity, offset, gain, distortion, .. } => {
+            return nma_fold9(geo, domain, vector, w, scale, detail, roughness, lacunarity, offset, gain, distortion)
+        }
+        .Voronoi { vector, w, scale, detail, roughness, lacunarity, smoothness, exponent, randomness, .. } => {
+            return nma_fold9(geo, domain, vector, w, scale, detail, roughness, lacunarity, smoothness, exponent, randomness)
+        }
+        .Wave { vector, scale, distortion, detail, detail_scale, detail_roughness, phase, .. } => {
+            let s = nma_fold4(geo, domain, vector, scale, distortion, detail)
+            if s is .Array {
+                return .Array
+            }
+            let s2 = nma_fold3(geo, domain, detail_scale, detail_roughness, phase)
+            return nma_storage_comb(s, s2)
+        }
+        .FloatCurve { factor, value, .. } => return nma_fold2(geo, domain, factor, value),
+        .ColorRamp { fac, .. } => return nma_field_storage(geo, domain, fac),
+        .MixFloat { factor, a, b, .. }
+        | .MixVectorNonUniform { factor, a, b, .. }
+        | .MixColor { factor, a, b, .. } => return nma_fold3(geo, domain, factor, a, b),
+        .VectorRotate { vector, center, axis, angle, rotation, .. } => {
+            let s = nma_fold4(geo, domain, vector, center, axis, angle)
+            if s is .Array {
+                return .Array
+            }
+            return nma_storage_comb(s, nma_field_storage(geo, domain, rotation))
+        }
+        .TransformVec { vector, .. } => return nma_field_storage(geo, domain, vector),
+        .Raycast { source, direction, length, .. } => {
+            return nma_fold3(geo, domain, source, direction, length)
+        }
+        .Accumulate { value, group_index, .. } => {
+            return nma_fold2(geo, domain, value, group_index)
+        }
+        .AtIndex { value, index, .. } => return nma_fold2(geo, domain, value, index),
+        .OnDomain { value, .. } => return nma_field_storage(geo, domain, value),
+        .EndpointSelection { start, end } => return nma_fold2(geo, domain, start, end),
+        .CurveOfPoint { point_index, .. } => return nma_field_storage(geo, domain, point_index),
+        .PointsOfCurve { curve_index, sort_index, .. } => {
+            return nma_fold2(geo, domain, curve_index, sort_index)
+        }
+        .SampleCurve { param, curve_index, .. } => {
+            return nma_fold2(geo, domain, param, curve_index)
+        }
+        .SampleGrid { position, .. } => return nma_field_storage(geo, domain, position),
+        .SampleGridIndex { x, y, z, .. } => return nma_fold3(geo, domain, x, y, z),
+        .Const(_)
+        | .Position
+        | .Normal
+        | .Index
+        | .Attribute(_, _)
+        | .IdOrIndex
+        | .AttributeExists(_)
+        | .SplineFactor
+        | .SplineLengthParam
+        | .SplineIndex
+        | .SplineTotalLength
+        | .SplinePointCount
+        | .CurveTangent
+        | .CurveRadius
+        | .CurveTilt
+        | .SplineCyclic
+        | .SplineResolution
+        | .ShadeSmooth
+        | .EdgeSmooth
+        | .EdgeAngle { .. }
+        | .FaceArea
+        | .MeshIsland { .. }
+        | .MaterialIndex => return .Single,
+    }
+}
+
+priv fn nma_field_storage(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    field: Field,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    match field {
+        .Const(_) => return .Single,
+        .Index | .Normal | .IdOrIndex | .Blur { .. } => return .Array,
+        .Position => return geo.position_storage(),
+        .Attribute(name, kind) => return nma_attr_field_storage(geo, domain, name, kind),
+        _ => return nma_operands_storage(geo, domain, field),
+    }
+}
+
+/// Normals of the geometries the interpreter holds, computed once for each
+/// as Blender caches them on the mesh. The port keeps only the charge
+/// returned with them.
+pub struct Normals {
+    pub charged: u64 = 0u64
+}
+
+pub fn Normals.default() -> Normals {
+    return Normals { charged: 0u64 }
+}
+
+pub fn Normals.new() -> Normals {
+    return Normals { charged: 0u64 }
+}
+
+pub struct FieldEval {
+    pub geo: view ba_core.blend_bridge.mesh_nodes.Geo
+    pub domain: ba_core.blend_bridge.mesh_nodes.Domain
+    pub charged: u64 = 0u64
+}
+
+pub fn FieldEval.new(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    mut _budget: u64,
+) -> FieldEval from { geo } {
+    return FieldEval { geo: geo, domain: domain, charged: 0u64 }
+}
+
+/// An evaluation on a geometry the interpreter holds.
+pub fn FieldEval.shared(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    mut _budget: u64,
+    mut _normals: Normals,
+) -> FieldEval from { geo } {
+    return FieldEval { geo: geo, domain: domain, charged: 0u64 }
+}
+
+/// Charge elements this evaluation reads or keeps until it ends.
+pub fn FieldEval.hold(
+    mut e: FieldEval,
+    elements: u64,
+    mut budget: u64,
+) -> Result<(), ba_core.Error> {
+    ba_core.blend_bridge.eval.charge(mut budget, elements)?
+    e.charged += elements
+    return .Ok(())
+}
+
+priv fn nma_bools_inner(
+    mut e: FieldEval,
+    field: Field,
+    mut budget: u64,
+) -> Result<Vec<bool>, ba_core.Error> {
+    let data = nma_eval_inner(mut e, field, mut budget)?
+    let vals = bools(data)?
+    let out = Vec.with_capacity<bool>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        out.push(vals[i])
+        i += 1u64
+    }
+    e.hold(out.len(), mut budget)?
+    return .Ok(out)
+}
+
+pub fn FieldEval.eval(
+    mut e: FieldEval,
+    field: Field,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Data, ba_core.Error> {
+    let result = nma_eval_inner(mut e, field, mut budget)
+    budget = budget.saturating_add(e.charged)
+    e.charged = 0u64
+    return result
+}
+
+pub fn FieldEval.bools(
+    mut e: FieldEval,
+    field: Field,
+    mut budget: u64,
+) -> Result<Vec<bool>, ba_core.Error> {
+    let result = nma_bools_inner(mut e, field, mut budget)
+    budget = budget.saturating_add(e.charged)
+    e.charged = 0u64
+    return result
+}
+
+/// How the values of an evaluated field are stored.
+pub fn FieldEval.storage(e: FieldEval, field: Field) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    return nma_field_storage(e.geo, e.domain, field)
+}
+
+pub fn FieldEval.operands_storage(e: FieldEval, field: Field) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    return nma_operands_storage(e.geo, e.domain, field)
+}
+
+pub fn FieldEval.storage_of(e: FieldEval, field: Field) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    return nma_field_storage(e.geo, e.domain, field)
+}
+
+/// The values of a field whose operands are evaluated.
+pub fn FieldEval.compute(
+    mut e: FieldEval,
+    field: Field,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Data, ba_core.Error> {
+    let n = e.geo.domain_size(e.domain)
+    let need = if n > 0u64 { n } else { 1u64 }
+    e.hold(need, mut budget)?
+    let data = e.values(field, mut budget)?
+    return .Ok(data)
+}
+
+priv fn nma_eval_inner(
+    mut e: FieldEval,
+    field: Field,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Data, ba_core.Error> {
+    return e.compute(field, mut budget)
+}
+
+pub fn normal_work(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+) -> [u64; 3] {
+    let corners = geo.corner_verts.len()
+    if domain is .Point {
+        return [geo.positions.len(), geo.face_count(), corners]
+    }
+    return [corners, 0u64, 0u64]
+}
+
+pub fn normal_values(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+) -> Result<Vec<[f32; 3]>, ba_core.Error> {
+    return .Ok(geo.normals_on(domain))
+}
+
+@overflow(wrap)
+pub fn FieldEval.values(
+    mut e: FieldEval,
+    field: Field,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Data, ba_core.Error> {
+    let geo = e.geo
+    let count = geo.domain_size(e.domain)
+    return .Ok(match field {
+        .Const(.Bool(v)) => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(count, v)),
+        .Const(.Int(v)) => ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(count, v)),
+        .Const(.Float(v)) => ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(count, v)),
+        .Const(.Vector(v)) => ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(count, [v[0], v[1], v[2]])),
+        .Const(.Color(v)) => ba_core.blend_bridge.mesh_nodes.Data.Color(Vec.filled<[f32; 4]>(count, [v[0], v[1], v[2], v[3]])),
+        .Index => {
+            let out = Vec.with_capacity<i32>(count)
+            let i = 0u64
+            while i < count {
+                out.push(i.to_i32())
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .Position => {
+            let parts = geo.adapt_work(.Point, e.domain)
+            let pi = 0u64
+            while pi < 3u64 {
+                e.hold(parts[pi], mut budget)?
+                pi += 1u64
+            }
+            geo.positions_on(e.domain)
+        }
+        .Normal => {
+            let parts = normal_work(geo, e.domain)
+            let pi = 0u64
+            while pi < 3u64 {
+                e.hold(parts[pi], mut budget)?
+                pi += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(normal_values(geo, e.domain)?)
+        }
+        .Attribute(name, kind) => {
+            let domain = e.domain
+            let data = ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, 0u64)
+            let out_data = data
+            let done = false
+            if domain == .Instance {
+                if geo.instances is .Some(inst) {
+                    let i = 0u64
+                    while i < inst.attrs.len() {
+                        if inst.attrs[i].name == name {
+                            out_data = inst.attrs[i].data.clone()
+                            done = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            if !done {
+                let found = lookup_geo_attr(geo, domain, name)
+                if found is .Some(attr) {
+                    let parts = geo.adapt_work(attr.domain, domain)
+                    let pi = 0u64
+                    while pi < 3u64 {
+                        e.hold(parts[pi], mut budget)?
+                        pi += 1u64
+                    }
+                    if attr.domain != domain && attr.storage != .Array {
+                        e.hold(geo.size(), mut budget)?
+                    }
+                    let ra = geo.read_attr(attr, domain)?
+                    out_data = ra.0
+                } else if name == "position" {
+                    let parts = geo.adapt_work(.Point, domain)
+                    let pi = 0u64
+                    while pi < 3u64 {
+                        e.hold(parts[pi], mut budget)?
+                        pi += 1u64
+                    }
+                    out_data = geo.positions_on(domain)
+                } else {
+                    let g_idx: u64 = std.u64.MAX
+                    let gi = 0u64
+                    while gi < geo.groups.len() {
+                        if geo.groups[gi] == name {
+                            g_idx = gi
+                            break
+                        }
+                        gi += 1u64
+                    }
+                    if g_idx != std.u64.MAX {
+                        let g_u = g_idx.to_u32()
+                        let vals = Vec.with_capacity<f32>(geo.positions.len())
+                        let wi = 0u64
+                        while wi < geo.positions.len() {
+                            let w = 0.0f32
+                            if wi < geo.weights.len() {
+                                let list = geo.weights[wi]
+                                let li = 0u64
+                                while li < list.len() {
+                                    let pair = list[li]
+                                    if pair.0 == g_u {
+                                        w = pair.1
+                                        break
+                                    }
+                                    li += 1u64
+                                }
+                            }
+                            vals.push(w)
+                            wi += 1u64
+                        }
+                        let vg_attr = ba_core.blend_bridge.mesh_nodes.Attr {
+                            name: name.clone()
+                            domain: .Point
+                            data: ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+                            storage: .Array
+                        }
+                        let parts = geo.adapt_work(.Point, domain)
+                        let pi = 0u64
+                        while pi < 3u64 {
+                            e.hold(parts[pi], mut budget)?
+                            pi += 1u64
+                        }
+                        let ra = geo.read_attr(vg_attr, domain)?
+                        out_data = ra.0
+                    } else {
+                        ba_core.ensure(geo.complete || name.starts_with(".anon."), "unsupported attribute source")?
+                        out_data = ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, count)
+                    }
+                }
+            }
+            if out_data.kind() != kind {
+                e.hold(count, mut budget)?
+                out_data = out_data.convert(kind)
+            }
+            out_data
+        }
+        .Convert(kind, inner) => {
+            let d = nma_eval_inner(mut e, inner, mut budget)?
+            d.convert(kind)
+        }
+        .Math(op, clamped, args) => {
+            let ad = nma_eval_inner(mut e, args[0], mut budget)?
+            let bd = ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.new<f32>())
+            let has_b = false
+            if args.len() > 1u64 {
+                bd = nma_eval_inner(mut e, args[1], mut budget)?
+                has_b = true
+            }
+            let cd = ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.new<f32>())
+            let has_c = false
+            if args.len() > 2u64 {
+                cd = nma_eval_inner(mut e, args[2], mut budget)?
+                has_c = true
+            }
+            let av = floats(ad)?
+            let out = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            if has_b && has_c {
+                let bv = floats(bd)?
+                let cv = floats(cd)?
+                while i < count {
+                    let .Some(value) = nma_math(op, av[i], bv[i], cv[i]) else {
+                        return ba_core.bail("unsupported math operation")
+                    }
+                    if clamped {
+                        out.push(nma_clamp(value, 0.0f32, 1.0f32))
+                    } else {
+                        out.push(value)
+                    }
+                    i += 1u64
+                }
+            } else if has_b {
+                let bv = floats(bd)?
+                while i < count {
+                    let .Some(value) = nma_math(op, av[i], bv[i], 0.0f32) else {
+                        return ba_core.bail("unsupported math operation")
+                    }
+                    if clamped {
+                        out.push(nma_clamp(value, 0.0f32, 1.0f32))
+                    } else {
+                        out.push(value)
+                    }
+                    i += 1u64
+                }
+            } else {
+                while i < count {
+                    let .Some(value) = nma_math(op, av[i], 0.0f32, 0.0f32) else {
+                        return ba_core.bail("unsupported math operation")
+                    }
+                    if clamped {
+                        out.push(nma_clamp(value, 0.0f32, 1.0f32))
+                    } else {
+                        out.push(value)
+                    }
+                    i += 1u64
+                }
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .VectorMath(op, args) => {
+            let ad = nma_eval_inner(mut e, args[0], mut budget)?
+            let bd = nma_eval_inner(mut e, args[1], mut budget)?
+            let sd = nma_eval_inner(mut e, args[2], mut budget)?
+            let av = vectors(ad)?
+            let bv = vectors(bd)?
+            let sv = floats(sd)?
+            if op == 0i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push([av[i][0] + bv[i][0], av[i][1] + bv[i][1], av[i][2] + bv[i][2]])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 1i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push([av[i][0] - bv[i][0], av[i][1] - bv[i][1], av[i][2] - bv[i][2]])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 2i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push([av[i][0] * bv[i][0], av[i][1] * bv[i][1], av[i][2] * bv[i][2]])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 3i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push([
+                        nma_safe_divide(av[i][0], bv[i][0]),
+                        nma_safe_divide(av[i][1], bv[i][1]),
+                        nma_safe_divide(av[i][2], bv[i][2]),
+                    ])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 4i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push(ba_core.blend_bridge.mesh_nodes.cross(av[i], bv[i]))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 7i32 {
+                let out = Vec.with_capacity<f32>(count)
+                let i = 0u64
+                while i < count {
+                    out.push(ba_core.blend_bridge.mesh_nodes.dot(av[i], bv[i]))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else if op == 8i32 {
+                let out = Vec.with_capacity<f32>(count)
+                let i = 0u64
+                while i < count {
+                    let d = ba_core.blend_bridge.mesh_nodes.sub(av[i], bv[i])
+                    out.push(std.f32.sqrt(ba_core.blend_bridge.mesh_nodes.dot(d, d)))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else if op == 9i32 {
+                let out = Vec.with_capacity<f32>(count)
+                let i = 0u64
+                while i < count {
+                    out.push(std.f32.sqrt(ba_core.blend_bridge.mesh_nodes.dot(av[i], av[i])))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else if op == 10i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push(ba_core.blend_bridge.mesh_nodes.scale(av[i], sv[i]))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 11i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push(ba_core.blend_bridge.mesh_nodes.normalize(av[i]))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 17i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push([std.f32.abs(av[i][0]), std.f32.abs(av[i][1]), std.f32.abs(av[i][2])])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 18i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    let r0 = if bv[i][0] < av[i][0] { bv[i][0] } else { av[i][0] }
+                    let r1 = if bv[i][1] < av[i][1] { bv[i][1] } else { av[i][1] }
+                    let r2 = if bv[i][2] < av[i][2] { bv[i][2] } else { av[i][2] }
+                    out.push([r0, r1, r2])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if op == 19i32 {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    let r0 = if av[i][0] < bv[i][0] { bv[i][0] } else { av[i][0] }
+                    let r1 = if av[i][1] < bv[i][1] { bv[i][1] } else { av[i][1] }
+                    let r2 = if av[i][2] < bv[i][2] { bv[i][2] } else { av[i][2] }
+                    out.push([r0, r1, r2])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else {
+                return ba_core.bail("unsupported vector math operation")
+            }
+        }
+        .Separate(axis, inner) => {
+            let d = nma_eval_inner(mut e, inner, mut budget)?
+            let vs = vectors(d)?
+            let out = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                out.push(vs[i][axis])
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Combine(args) => {
+            let xd = nma_eval_inner(mut e, args[0], mut budget)?
+            let yd = nma_eval_inner(mut e, args[1], mut budget)?
+            let zd = nma_eval_inner(mut e, args[2], mut budget)?
+            let xv = floats(xd)?
+            let yv = floats(yd)?
+            let zv = floats(zd)?
+            let out = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                out.push([xv[i], yv[i], zv[i]])
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Compare { int, op, args } => {
+            let ad = nma_eval_inner(mut e, args[0], mut budget)?
+            let bd = nma_eval_inner(mut e, args[1], mut budget)?
+            let ed = nma_eval_inner(mut e, args[2], mut budget)?
+            if int {
+                let .Int(av) = ad else {
+                    return ba_core.bail("field type mismatch")
+                }
+                let .Int(bv) = bd else {
+                    return ba_core.bail("field type mismatch")
+                }
+                let out = Vec.with_capacity<bool>(count)
+                let i = 0u64
+                while i < count {
+                    let x = av[i]
+                    let y = bv[i]
+                    let res = false
+                    if op == 0i32 {
+                        res = x < y
+                    } else if op == 1i32 {
+                        res = x <= y
+                    } else if op == 2i32 {
+                        res = x > y
+                    } else if op == 3i32 {
+                        res = x >= y
+                    } else if op == 4i32 {
+                        res = x == y
+                    } else if op == 5i32 {
+                        res = x != y
+                    } else {
+                        return ba_core.bail("unsupported comparison")
+                    }
+                    out.push(res)
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+            } else {
+                let av = floats(ad)?
+                let bv = floats(bd)?
+                let ev = floats(ed)?
+                let out = Vec.with_capacity<bool>(count)
+                let i = 0u64
+                while i < count {
+                    let x = av[i]
+                    let y = bv[i]
+                    let e2 = ev[i]
+                    let res = false
+                    if op == 0i32 {
+                        res = x < y
+                    } else if op == 1i32 {
+                        res = x <= y
+                    } else if op == 2i32 {
+                        res = x > y
+                    } else if op == 3i32 {
+                        res = x >= y
+                    } else if op == 4i32 {
+                        res = std.f32.abs(x - y) <= e2
+                    } else if op == 5i32 {
+                        res = std.f32.abs(x - y) > e2
+                    } else {
+                        return ba_core.bail("unsupported comparison")
+                    }
+                    out.push(res)
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+            }
+        }
+        .BoolMath(op, a, b) => {
+            let ad = nma_eval_inner(mut e, a, mut budget)?
+            let bd = nma_eval_inner(mut e, b, mut budget)?
+            let av = bools(ad)?
+            let bv = bools(bd)?
+            let out = Vec.with_capacity<bool>(count)
+            let i = 0u64
+            while i < count {
+                let x = av[i]
+                let y = bv[i]
+                let res = false
+                if op == 0i32 {
+                    res = x && y
+                } else if op == 1i32 {
+                    res = x || y
+                } else if op == 2i32 {
+                    res = !x
+                } else if op == 3i32 {
+                    res = !(x && y)
+                } else if op == 4i32 {
+                    res = !(x || y)
+                } else if op == 5i32 {
+                    res = x == y
+                } else if op == 6i32 {
+                    res = x != y
+                } else if op == 7i32 {
+                    res = !x || y
+                } else if op == 8i32 {
+                    res = x && !y
+                } else {
+                    return ba_core.bail("unsupported boolean operation")
+                }
+                out.push(res)
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+        }
+        .MapRange { interpolation, clamp, args } => {
+            let columns = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Data>(6u64)
+            let k = 0u64
+            while k < 6u64 {
+                columns.push(nma_eval_inner(mut e, args[k], mut budget)?)
+                k += 1u64
+            }
+            let c0 = floats(columns[0])?
+            let c1 = floats(columns[1])?
+            let c2 = floats(columns[2])?
+            let c3 = floats(columns[3])?
+            let c4 = floats(columns[4])?
+            let c5 = floats(columns[5])?
+            let out = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                out.push(nma_map_range(interpolation, clamp, [c0[i], c1[i], c2[i], c3[i], c4[i], c5[i]]))
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .SampleIndex { values, index, clamp } => {
+            let idx_data = nma_eval_inner(mut e, index, mut budget)?
+            let .Int(indices) = idx_data else {
+                return ba_core.bail("field type mismatch")
+            }
+            let last = values.len().to_i64() - 1i64
+            let source = Vec.with_capacity<Option<u64>>(indices.len())
+            let i = 0u64
+            while i < indices.len() {
+                let ii = indices[i].to_i64()
+                let sel: Option<u64> = .None
+                if clamp && last >= 0i64 {
+                    let c = if ii < 0i64 { 0i64 } else if ii > last { last } else { ii }
+                    sel = .Some(c.to_u64())
+                } else if ii >= 0i64 && ii <= last {
+                    sel = .Some(ii.to_u64())
+                }
+                source.push(sel)
+                i += 1u64
+            }
+            let out = ba_core.blend_bridge.mesh_nodes.Data.zeros(values.kind(), count)
+            out.fill_from(values, source.view_of())
+            out
+        }
+        .Clamp(range, args) => {
+            let vd = nma_eval_inner(mut e, args[0], mut budget)?
+            let lod = nma_eval_inner(mut e, args[1], mut budget)?
+            let hid = nma_eval_inner(mut e, args[2], mut budget)?
+            let vv = floats(vd)?
+            let lov = floats(lod)?
+            let hiv = floats(hid)?
+            let out = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                if range {
+                    out.push(nma_clamp_range(vv[i], lov[i], hiv[i]))
+                } else {
+                    out.push(nma_clamp_min_max(vv[i], lov[i], hiv[i]))
+                }
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .RotateVector(rotation, inner) => {
+            let d = nma_eval_inner(mut e, inner, mut budget)?
+            let vs = vectors(d)?
+            let out = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                out.push(nma_rotate_vector(rotation, vs[i]))
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .MixVector { factor, a, b } => {
+            let fd = nma_eval_inner(mut e, factor, mut budget)?
+            let ad = nma_eval_inner(mut e, a, mut budget)?
+            let bd = nma_eval_inner(mut e, b, mut budget)?
+            let fv = floats(fd)?
+            let av = vectors(ad)?
+            let bv = vectors(bd)?
+            let out = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                let omf = 1.0f32 - fv[i]
+                let m0 = omf * av[i][0] + fv[i] * bv[i][0]
+                let m1 = omf * av[i][1] + fv[i] * bv[i][1]
+                let m2 = omf * av[i][2] + fv[i] * bv[i][2]
+                out.push([m0, m1, m2])
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Proximity { tree, position, distance } => {
+            let pd = nma_eval_inner(mut e, position, mut budget)?
+            let positions = vectors(pd)?
+            if distance {
+                let out = Vec.with_capacity<f32>(count)
+                match tree {
+                    .Some(t) => {
+                        let i = 0u64
+                        while i < count {
+                            let hit: Option<ba_core.blend_bridge.mesh_nodes.ClosestPoint> = t.nearest(positions[i])
+                            match hit {
+                                .Some(h) => out.push(h.distance)
+                                .None => out.push(0.0f32)
+                            }
+                            i += 1u64
+                        }
+                    }
+                    .None => {
+                        let i = 0u64
+                        while i < count {
+                            out.push(0.0f32)
+                            i += 1u64
+                        }
+                    }
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                match tree {
+                    .Some(t) => {
+                        let i = 0u64
+                        while i < count {
+                            let hit: Option<ba_core.blend_bridge.mesh_nodes.ClosestPoint> = t.nearest(positions[i])
+                            match hit {
+                                .Some(h) => out.push(h.position)
+                                .None => out.push([0.0f32, 0.0f32, 0.0f32])
+                            }
+                            i += 1u64
+                        }
+                    }
+                    .None => {
+                        let i = 0u64
+                        while i < count {
+                            out.push([0.0f32, 0.0f32, 0.0f32])
+                            i += 1u64
+                        }
+                    }
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            }
+        }
+        .SampleNearest { tree, position } => {
+            let pd = nma_eval_inner(mut e, position, mut budget)?
+            let positions = vectors(pd)?
+            let out = Vec.with_capacity<i32>(count)
+            match tree {
+                .Some(t) => {
+                    let i = 0u64
+                    while i < count {
+                        out.push(t.nearest(positions[i]))
+                        i += 1u64
+                    }
+                }
+                .None => {
+                    let i = 0u64
+                    while i < count {
+                        out.push(0i32)
+                        i += 1u64
+                    }
+                }
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .SampleNearestSurface { tree, target, value, domain, position } => {
+            let pd = nma_eval_inner(mut e, position, mut budget)?
+            let positions = vectors(pd)?
+            let source = FieldEval.new(target, domain, mut budget)
+            let data = source.eval(value, mut budget)?
+            let hits = Vec.with_capacity<Option<ba_core.blend_bridge.mesh_nodes.ClosestPoint>>(positions.len())
+            let hi = 0u64
+            while hi < positions.len() {
+                hits.push(tree.nearest(positions[hi]))
+                hi += 1u64
+            }
+            match (data, domain) {
+                (.Vector(values), .Point) => {
+                    let out = Vec.with_capacity<[f32; 3]>(hits.len())
+                    let i = 0u64
+                    while i < hits.len() {
+                        match hits[i] {
+                            .Some(h) => {
+                                let tri = nma_tree_tri(tree, h.tri)
+                                let a = values[tri[0].to_u64()]
+                                let b = values[tri[1].to_u64()]
+                                let c = values[tri[2].to_u64()]
+                                let bary = h.bary
+                                out.push([
+                                    bary[0] * a[0] + bary[1] * b[0] + bary[2] * c[0],
+                                    bary[0] * a[1] + bary[1] * b[1] + bary[2] * c[1],
+                                    bary[0] * a[2] + bary[1] * b[2] + bary[2] * c[2],
+                                ])
+                            }
+                            .None => out.push([0.0f32, 0.0f32, 0.0f32])
+                        }
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+                }
+                (.Float(values), .Point) => {
+                    let out = Vec.with_capacity<f32>(hits.len())
+                    let i = 0u64
+                    while i < hits.len() {
+                        match hits[i] {
+                            .Some(h) => {
+                                let tri = nma_tree_tri(tree, h.tri)
+                                let bary = h.bary
+                                out.push(
+                                    bary[0] * values[tri[0].to_u64()]
+                                        + bary[1] * values[tri[1].to_u64()]
+                                        + bary[2] * values[tri[2].to_u64()],
+                                )
+                            }
+                            .None => out.push(0.0f32)
+                        }
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+                }
+                (.Vector(values), .Face) => {
+                    let out = Vec.with_capacity<[f32; 3]>(hits.len())
+                    let i = 0u64
+                    while i < hits.len() {
+                        match hits[i] {
+                            .Some(h) => out.push(values[h.tri])
+                            .None => out.push([0.0f32, 0.0f32, 0.0f32])
+                        }
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+                }
+                (.Float(values), .Face) => {
+                    let out = Vec.with_capacity<f32>(hits.len())
+                    let i = 0u64
+                    while i < hits.len() {
+                        match hits[i] {
+                            .Some(h) => out.push(values[h.tri])
+                            .None => out.push(0.0f32)
+                        }
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+                }
+                _ => return ba_core.bail("unsupported surface sample type")
+            }
+        }
+        .IdOrIndex => {
+            if e.domain == .Point {
+                match geo.attr("id") {
+                    .Some(attr) => {
+                        let ra = geo.read_attr(attr, e.domain)?
+                        ra.0.convert(.Int)
+                    }
+                    .None => {
+                        let out = Vec.with_capacity<i32>(count)
+                        let i = 0u64
+                        while i < count {
+                            out.push(i.to_i32())
+                            i += 1u64
+                        }
+                        ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+                    }
+                }
+            } else {
+                let out = Vec.with_capacity<i32>(count)
+                let i = 0u64
+                while i < count {
+                    out.push(i.to_i32())
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+            }
+        }
+        .RandomValue { kind, min, max, id, seed } => {
+            let idd = nma_eval_inner(mut e, id, mut budget)?
+            let seedd = nma_eval_inner(mut e, seed, mut budget)?
+            let .Int(idv) = idd else {
+                return ba_core.bail("random id type")
+            }
+            let .Int(seedv) = seedd else {
+                return ba_core.bail("random seed type")
+            }
+            if kind is .Float {
+                let mind = nma_eval_inner(mut e, min, mut budget)?
+                let maxd = nma_eval_inner(mut e, max, mut budget)?
+                let minv = floats(mind)?
+                let maxv = floats(maxd)?
+                let out = Vec.with_capacity<f32>(count)
+                let i = 0u64
+                while i < count {
+                    let value = ba_core.blend_bridge.node_noise.hash_to_float2(
+                        seedv[i].to_u32(),
+                        idv[i].to_u32(),
+                    )
+                    out.push(value * (maxv[i] - minv[i]) + minv[i])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else if kind is .Vector {
+                let mind = nma_eval_inner(mut e, min, mut budget)?
+                let maxd = nma_eval_inner(mut e, max, mut budget)?
+                let minv = vectors(mind)?
+                let maxv = vectors(maxd)?
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    let v0 = ba_core.blend_bridge.node_noise.hash_to_float3(
+                        seedv[i].to_u32(), idv[i].to_u32(), 0u32,
+                    )
+                    let v1 = ba_core.blend_bridge.node_noise.hash_to_float3(
+                        seedv[i].to_u32(), idv[i].to_u32(), 1u32,
+                    )
+                    let v2 = ba_core.blend_bridge.node_noise.hash_to_float3(
+                        seedv[i].to_u32(), idv[i].to_u32(), 2u32,
+                    )
+                    out.push([
+                        v0 * (maxv[i][0] - minv[i][0]) + minv[i][0],
+                        v1 * (maxv[i][1] - minv[i][1]) + minv[i][1],
+                        v2 * (maxv[i][2] - minv[i][2]) + minv[i][2],
+                    ])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else if kind is .Int {
+                let mind = nma_eval_inner(mut e, min, mut budget)?
+                let maxd = nma_eval_inner(mut e, max, mut budget)?
+                let .Int(minv) = mind else {
+                    return ba_core.bail("random int bounds")
+                }
+                let .Int(maxv) = maxd else {
+                    return ba_core.bail("random int bounds")
+                }
+                let out = Vec.with_capacity<i32>(count)
+                let i = 0u64
+                while i < count {
+                    let lo = minv[i]
+                    let hi = maxv[i]
+                    if lo > hi {
+                        let tmp = lo
+                        lo = hi
+                        hi = tmp
+                    }
+                    let hash = ba_core.blend_bridge.node_noise.hash2(
+                        idv[i].to_u32(),
+                        seedv[i].to_u32(),
+                    )
+                    let range = ba_core.wrap_add_u32(
+                        ba_core.wrap_sub_u32(hi.to_u32(), lo.to_u32()),
+                        1u32,
+                    )
+                    let modulo = if range == 0u32 { hash } else { hash % range }
+                    out.push(ba_core.wrap_add_i32(lo, modulo.to_i32()))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+            } else if kind is .Bool {
+                let _maxd = nma_eval_inner(mut e, max, mut budget)?
+                let probd = nma_eval_inner(mut e, min, mut budget)?
+                let prob = floats(probd)?
+                let out = Vec.with_capacity<bool>(count)
+                let i = 0u64
+                while i < count {
+                    let value = ba_core.blend_bridge.node_noise.hash_to_float2(
+                        idv[i].to_u32(),
+                        seedv[i].to_u32(),
+                    )
+                    out.push(value <= prob[i])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+            } else {
+                return ba_core.bail("unsupported random color")
+            }
+        }
+        .Noise {
+            dimensions, noise_type, normalize, vector, w, scale, detail, roughness,
+            lacunarity, offset, gain, distortion,
+        } => {
+            let vd = nma_eval_inner(mut e, vector, mut budget)?
+            let wd = nma_eval_inner(mut e, w, mut budget)?
+            let sd = nma_eval_inner(mut e, scale, mut budget)?
+            let dd = nma_eval_inner(mut e, detail, mut budget)?
+            let rd = nma_eval_inner(mut e, roughness, mut budget)?
+            let ld = nma_eval_inner(mut e, lacunarity, mut budget)?
+            let od = nma_eval_inner(mut e, offset, mut budget)?
+            let gd = nma_eval_inner(mut e, gain, mut budget)?
+            let td = nma_eval_inner(mut e, distortion, mut budget)?
+            let vv = vectors(vd)?
+            let wv = floats(wd)?
+            let sv = floats(sd)?
+            let dv = floats(dd)?
+            let rv = floats(rd)?
+            let lv = floats(ld)?
+            let ov = floats(od)?
+            let gv = floats(gd)?
+            let tv = floats(td)?
+            let out = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                let s = sv[i]
+                let position = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                if dimensions == 1u64 {
+                    position[0] = wv[i] * s
+                } else if dimensions == 2u64 {
+                    position[0] = vv[i][0] * s
+                    position[1] = vv[i][1] * s
+                } else if dimensions == 3u64 {
+                    position[0] = vv[i][0] * s
+                    position[1] = vv[i][1] * s
+                    position[2] = vv[i][2] * s
+                } else if dimensions == 4u64 {
+                    position[0] = vv[i][0] * s
+                    position[1] = vv[i][1] * s
+                    position[2] = vv[i][2] * s
+                    position[3] = wv[i] * s
+                }
+                out.push(ba_core.blend_bridge.node_noise.fractal_distorted(
+                    dimensions,
+                    position,
+                    std.f32.clamp(dv[i], 0.0f32, 15.0f32),
+                    std.f32.max(rv[i], 0.0f32),
+                    lv[i],
+                    ov[i],
+                    gv[i],
+                    tv[i],
+                    noise_type,
+                    normalize,
+                ))
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Switch { kind, condition, if_false, if_true } => {
+            let cd = nma_eval_inner(mut e, condition, mut budget)?
+            let cond = bools(cd)?
+            let ad = nma_eval_inner(mut e, if_false, mut budget)?
+            let bd = nma_eval_inner(mut e, if_true, mut budget)?
+            if kind is .Bool {
+                let av = bools(ad)?
+                let bv = bools(bd)?
+                let out = Vec.with_capacity<bool>(count)
+                let i = 0u64
+                while i < count {
+                    if cond[i] { out.push(bv[i]) } else { out.push(av[i]) }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+            } else if kind is .Int {
+                let .Int(av) = ad else {
+                    return ba_core.bail("switch type")
+                }
+                let .Int(bv) = bd else {
+                    return ba_core.bail("switch type")
+                }
+                let out = Vec.with_capacity<i32>(count)
+                let i = 0u64
+                while i < count {
+                    if cond[i] { out.push(bv[i]) } else { out.push(av[i]) }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+            } else if kind is .Float {
+                let av = floats(ad)?
+                let bv = floats(bd)?
+                let out = Vec.with_capacity<f32>(count)
+                let i = 0u64
+                while i < count {
+                    if cond[i] { out.push(bv[i]) } else { out.push(av[i]) }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else if kind is .Vector {
+                let av = vectors(ad)?
+                let bv = vectors(bd)?
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    if cond[i] { out.push(bv[i]) } else { out.push(av[i]) }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else {
+                let av = colors(ad)?
+                let bv = colors(bd)?
+                let out = Vec.with_capacity<[f32; 4]>(count)
+                let i = 0u64
+                while i < count {
+                    if cond[i] { out.push(bv[i]) } else { out.push(av[i]) }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+            }
+        }
+        .IndexSwitch { kind, index, items } => {
+            let idxd = nma_eval_inner(mut e, index, mut budget)?
+            let .Int(indices) = idxd else {
+                return ba_core.bail("index switch index type")
+            }
+            let values = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Data>(items.len())
+            let k = 0u64
+            while k < items.len() {
+                values.push(nma_eval_inner(mut e, items[k], mut budget)?)
+                k += 1u64
+            }
+            if kind is .Bool {
+                let out = Vec.with_capacity<bool>(count)
+                let i = 0u64
+                while i < count {
+                    let idx = indices[i]
+                    let val = false
+                    if idx >= 0i32 {
+                        let u = idx.to_u64()
+                        if u < values.len() {
+                            match values[u] {
+                                .Bool(v) => val = v[i]
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(val)
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+            } else if kind is .Int {
+                let out = Vec.with_capacity<i32>(count)
+                let i = 0u64
+                while i < count {
+                    let idx = indices[i]
+                    let val = 0i32
+                    if idx >= 0i32 {
+                        let u = idx.to_u64()
+                        if u < values.len() {
+                            match values[u] {
+                                .Int(v) => val = v[i]
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(val)
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+            } else if kind is .Float {
+                let out = Vec.with_capacity<f32>(count)
+                let i = 0u64
+                while i < count {
+                    let idx = indices[i]
+                    let val = 0.0f32
+                    if idx >= 0i32 {
+                        let u = idx.to_u64()
+                        if u < values.len() {
+                            match values[u] {
+                                .Float(v) => val = v[i]
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(val)
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else if kind is .Vector {
+                let out = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    let idx = indices[i]
+                    let val = [0.0f32, 0.0f32, 0.0f32]
+                    if idx >= 0i32 {
+                        let u = idx.to_u64()
+                        if u < values.len() {
+                            match values[u] {
+                                .Vector(v) => val = v[i]
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(val)
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            } else {
+                let out = Vec.with_capacity<[f32; 4]>(count)
+                let i = 0u64
+                while i < count {
+                    let idx = indices[i]
+                    let val = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    if idx >= 0i32 {
+                        let u = idx.to_u64()
+                        if u < values.len() {
+                            match values[u] {
+                                .Color(v) => val = v[i]
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(val)
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+            }
+        }
+        .Blur { kind, value, weight, iterations } => {
+            let values = nma_eval_inner(mut e, value, mut budget)?
+            let wd = nma_eval_inner(mut e, weight, mut budget)?
+            let weight_data = floats(wd)?
+            e.hold(count, mut budget)?
+            ba_core.blend_bridge.gn_blur.blur(geo, e.domain, kind, values, weight_data, iterations)?
+        }
+        .AttributeExists(name) => {
+            let exists = name == "position"
+            if !exists {
+                if lookup_geo_attr(geo, e.domain, name) is .Some(_) {
+                    exists = true
+                }
+            }
+            if !exists {
+                exists = nma_groups_has(geo, name)
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(count, exists))
+        }
+        .NoiseColor {
+            dimensions, noise_type, normalize, vector, w, scale, detail, roughness,
+            lacunarity, offset, gain, distortion,
+        } => {
+            let vd = nma_eval_inner(mut e, vector, mut budget)?
+            let wd = nma_eval_inner(mut e, w, mut budget)?
+            let sd = nma_eval_inner(mut e, scale, mut budget)?
+            let dd = nma_eval_inner(mut e, detail, mut budget)?
+            let rd = nma_eval_inner(mut e, roughness, mut budget)?
+            let ld = nma_eval_inner(mut e, lacunarity, mut budget)?
+            let od = nma_eval_inner(mut e, offset, mut budget)?
+            let gd = nma_eval_inner(mut e, gain, mut budget)?
+            let td = nma_eval_inner(mut e, distortion, mut budget)?
+            let vs = vectors(vd)?
+            let ws = floats(wd)?
+            let ss = floats(sd)?
+            let ds = floats(dd)?
+            let rs = floats(rd)?
+            let ls = floats(ld)?
+            let os = floats(od)?
+            let gs = floats(gd)?
+            let ts = floats(td)?
+            let out = Vec.with_capacity<[f32; 4]>(count)
+            let i = 0u64
+            while i < count {
+                let s = ss[i]
+                let pos: [f32; 4] = if dimensions == 1u64 {
+                    [ws[i] * s, 0.0f32, 0.0f32, 0.0f32]
+                } else if dimensions == 2u64 {
+                    [vs[i][0] * s, vs[i][1] * s, 0.0f32, 0.0f32]
+                } else if dimensions == 3u64 {
+                    [vs[i][0] * s, vs[i][1] * s, vs[i][2] * s, 0.0f32]
+                } else {
+                    [vs[i][0] * s, vs[i][1] * s, vs[i][2] * s, ws[i] * s]
+                }
+                out.push(ba_core.blend_bridge.node_noise.fractal_distorted_color(
+                    dimensions,
+                    pos,
+                    std.f32.clamp(ds[i], 0.0f32, 15.0f32),
+                    std.f32.max(rs[i], 0.0f32),
+                    ls[i],
+                    os[i],
+                    gs[i],
+                    ts[i],
+                    noise_type,
+                    normalize,
+                ))
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+        .Voronoi {
+            dimensions, feature, metric, normalize, out, vector, w, scale, detail,
+            roughness, lacunarity, smoothness, exponent, randomness,
+        } => {
+            let vd = nma_eval_inner(mut e, vector, mut budget)?
+            let wd = nma_eval_inner(mut e, w, mut budget)?
+            let sd = nma_eval_inner(mut e, scale, mut budget)?
+            let dd = nma_eval_inner(mut e, detail, mut budget)?
+            let rd = nma_eval_inner(mut e, roughness, mut budget)?
+            let ld = nma_eval_inner(mut e, lacunarity, mut budget)?
+            let smd = nma_eval_inner(mut e, smoothness, mut budget)?
+            let ed = nma_eval_inner(mut e, exponent, mut budget)?
+            let rnd = nma_eval_inner(mut e, randomness, mut budget)?
+            let vs = vectors(vd)?
+            let ws = floats(wd)?
+            let ss = floats(sd)?
+            let ds = floats(dd)?
+            let rs = floats(rd)?
+            let ls = floats(ld)?
+            let sms = floats(smd)?
+            let es = floats(ed)?
+            let rns = floats(rnd)?
+            let res = Vec.with_capacity<ba_core.blend_bridge.gn_textures.VoronoiOut>(count)
+            let i = 0u64
+            while i < count {
+                let coord: [f32; 4] = if dimensions == 1u64 {
+                    [ws[i], 0.0f32, 0.0f32, 0.0f32]
+                } else {
+                    [vs[i][0], vs[i][1], vs[i][2], ws[i]]
+                }
+                res.push(ba_core.blend_bridge.gn_textures.eval_voronoi(
+                    coord,
+                    ss[i],
+                    ds[i],
+                    rs[i],
+                    ls[i],
+                    ba_core.blend_bridge.gn_textures.VoronoiParams {
+                        dim: dimensions
+                        feature: feature
+                        metric: metric
+                        normalize: normalize
+                        exponent: es[i]
+                        smoothness: sms[i]
+                        randomness: rns[i]
+                    },
+                ))
+                i += 1u64
+            }
+            if out is .Distance {
+                let vals = Vec.with_capacity<f32>(res.len())
+                let j = 0u64
+                while j < res.len() {
+                    vals.push(res[j].distance)
+                    j += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+            } else if out is .Color {
+                let vals = Vec.with_capacity<[f32; 4]>(res.len())
+                let j = 0u64
+                while j < res.len() {
+                    vals.push(res[j].color)
+                    j += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Color(vals)
+            } else if out is .Position {
+                let vals = Vec.with_capacity<[f32; 3]>(res.len())
+                let j = 0u64
+                while j < res.len() {
+                    let p = res[j].position
+                    vals.push([p[0], p[1], p[2]])
+                    j += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(vals)
+            } else if out is .W {
+                let vals = Vec.with_capacity<f32>(res.len())
+                let j = 0u64
+                while j < res.len() {
+                    let p = res[j].position
+                    if dimensions == 1u64 {
+                        vals.push(p[0])
+                    } else {
+                        vals.push(p[3])
+                    }
+                    j += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+            } else {
+                let vals = Vec.with_capacity<f32>(res.len())
+                let j = 0u64
+                while j < res.len() {
+                    vals.push(res[j].radius)
+                    j += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+            }
+        }
+        .Wave {
+            wave_type, bands_dir, rings_dir, profile, as_color, vector, scale,
+            distortion, detail, detail_scale, detail_roughness, phase,
+        } => {
+            let vd = nma_eval_inner(mut e, vector, mut budget)?
+            let sd = nma_eval_inner(mut e, scale, mut budget)?
+            let td = nma_eval_inner(mut e, distortion, mut budget)?
+            let dd = nma_eval_inner(mut e, detail, mut budget)?
+            let dsd = nma_eval_inner(mut e, detail_scale, mut budget)?
+            let drd = nma_eval_inner(mut e, detail_roughness, mut budget)?
+            let pd = nma_eval_inner(mut e, phase, mut budget)?
+            let vs = vectors(vd)?
+            let ss = floats(sd)?
+            let ts = floats(td)?
+            let ds = floats(dd)?
+            let dss = floats(dsd)?
+            let drs = floats(drd)?
+            let ps = floats(pd)?
+            let vals = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                vals.push(ba_core.blend_bridge.gn_textures.eval_wave(
+                    vs[i],
+                    ss[i],
+                    ts[i],
+                    ds[i],
+                    dss[i],
+                    drs[i],
+                    ps[i],
+                    wave_type,
+                    bands_dir,
+                    rings_dir,
+                    profile,
+                ))
+                i += 1u64
+            }
+            if as_color {
+                let out = Vec.with_capacity<[f32; 4]>(vals.len())
+                let j = 0u64
+                while j < vals.len() {
+                    let v = vals[j]
+                    out.push([v, v, v, 1.0f32])
+                    j += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+            } else {
+                ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+            }
+        }
+        .FloatCurve { curve, factor, value } => {
+            let fd = nma_eval_inner(mut e, factor, mut budget)?
+            let vd = nma_eval_inner(mut e, value, mut budget)?
+            let fs = floats(fd)?
+            let vs = floats(vd)?
+            let out = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                let y = curve.eval(vs[i])
+                let f = fs[i]
+                out.push(vs[i] * (1.0f32 - f) + y * f)
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .ColorRamp { ramp, fac, alpha_only } => {
+            let fd = nma_eval_inner(mut e, fac, mut budget)?
+            let fs = floats(fd)?
+            if alpha_only {
+                let out = Vec.with_capacity<f32>(count)
+                let i = 0u64
+                while i < count {
+                    let c = ramp.eval(fs[i])
+                    out.push(c[3])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            } else {
+                let out = Vec.with_capacity<[f32; 4]>(count)
+                let i = 0u64
+                while i < count {
+                    out.push(ramp.eval(fs[i]))
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+            }
+        }
+        .MixFloat { clamp_factor, factor, a, b } => {
+            let fd = nma_eval_inner(mut e, factor, mut budget)?
+            let ad = nma_eval_inner(mut e, a, mut budget)?
+            let bd = nma_eval_inner(mut e, b, mut budget)?
+            let fs = floats(fd)?
+            let av = floats(ad)?
+            let bv = floats(bd)?
+            let out = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                let f = if clamp_factor { std.f32.clamp(fs[i], 0.0f32, 1.0f32) } else { fs[i] }
+                out.push(av[i] * (1.0f32 - f) + bv[i] * f)
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .MixVectorNonUniform { clamp_factor, factor, a, b } => {
+            let fd = nma_eval_inner(mut e, factor, mut budget)?
+            let ad = nma_eval_inner(mut e, a, mut budget)?
+            let bd = nma_eval_inner(mut e, b, mut budget)?
+            let fs = vectors(fd)?
+            let av = vectors(ad)?
+            let bv = vectors(bd)?
+            let out = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                let f0 = if clamp_factor { std.f32.clamp(fs[i][0], 0.0f32, 1.0f32) } else { fs[i][0] }
+                let f1 = if clamp_factor { std.f32.clamp(fs[i][1], 0.0f32, 1.0f32) } else { fs[i][1] }
+                let f2 = if clamp_factor { std.f32.clamp(fs[i][2], 0.0f32, 1.0f32) } else { fs[i][2] }
+                out.push([
+                    av[i][0] * (1.0f32 - f0) + bv[i][0] * f0,
+                    av[i][1] * (1.0f32 - f1) + bv[i][1] * f1,
+                    av[i][2] * (1.0f32 - f2) + bv[i][2] * f2,
+                ])
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .MixColor { blend_type, clamp_factor, clamp_result, factor, a, b } => {
+            let fd = nma_eval_inner(mut e, factor, mut budget)?
+            let ad = nma_eval_inner(mut e, a, mut budget)?
+            let bd = nma_eval_inner(mut e, b, mut budget)?
+            let fs = floats(fd)?
+            let av = colors(ad)?
+            let bv = colors(bd)?
+            let out = Vec.with_capacity<[f32; 4]>(count)
+            let i = 0u64
+            while i < count {
+                out.push(ba_core.blend_bridge.gn_textures.mix_color(
+                    blend_type,
+                    fs[i],
+                    av[i],
+                    bv[i],
+                    clamp_factor,
+                    clamp_result,
+                ))
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+        .MapRangeVec { interpolation, clamp, args } => {
+            let columns = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Data>(6u64)
+            let k = 0u64
+            while k < 6u64 {
+                columns.push(nma_eval_inner(mut e, args[k], mut budget)?)
+                k += 1u64
+            }
+            let c0 = vectors(columns[0])?
+            let c1 = vectors(columns[1])?
+            let c2 = vectors(columns[2])?
+            let c3 = vectors(columns[3])?
+            let c4 = vectors(columns[4])?
+            let c5 = vectors(columns[5])?
+            let out = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                let r0 = nma_map_range(interpolation, clamp, [c0[i][0], c1[i][0], c2[i][0], c3[i][0], c4[i][0], c5[i][0]])
+                let r1 = nma_map_range(interpolation, clamp, [c0[i][1], c1[i][1], c2[i][1], c3[i][1], c4[i][1], c5[i][1]])
+                let r2 = nma_map_range(interpolation, clamp, [c0[i][2], c1[i][2], c2[i][2], c3[i][2], c4[i][2], c5[i][2]])
+                out.push([r0, r1, r2])
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .VectorRotate { rot_type, invert, vector, center, axis, angle, rotation } => {
+            let vd = nma_eval_inner(mut e, vector, mut budget)?
+            let cd = nma_eval_inner(mut e, center, mut budget)?
+            let axd = nma_eval_inner(mut e, axis, mut budget)?
+            let and = nma_eval_inner(mut e, angle, mut budget)?
+            let rd = nma_eval_inner(mut e, rotation, mut budget)?
+            let vs = vectors(vd)?
+            let cs = vectors(cd)?
+            let axs = vectors(axd)?
+            let ans = floats(and)?
+            let rs = vectors(rd)?
+            let out = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                let v = math.Vec3.new(vs[i][0], vs[i][1], vs[i][2]).sub(
+                    math.Vec3.new(cs[i][0], cs[i][1], cs[i][2]),
+                )
+                let ang = if invert { -ans[i] } else { ans[i] }
+                let q = math.Quat.IDENTITY
+                if rot_type == 1i32 {
+                    q = math.Quat.from_rotation_x(ang)
+                } else if rot_type == 2i32 {
+                    q = math.Quat.from_rotation_y(ang)
+                } else if rot_type == 3i32 {
+                    q = math.Quat.from_rotation_z(ang)
+                } else if rot_type == 4i32 {
+                    let qq = math.Quat.from_euler(math.EulerRot.Xyz, rs[i][0], rs[i][1], rs[i][2])
+                    if invert {
+                        q = math.Quat.inverse(qq)
+                    } else {
+                        q = qq
+                    }
+                } else {
+                    let ax = math.Vec3.new(axs[i][0], axs[i][1], axs[i][2])
+                    if math.Vec3.length_sq(ax) > 1.0e-12f32 {
+                        q = math.Quat.from_axis_angle(math.Vec3.normalize_or_zero(ax), ang)
+                    }
+                }
+                let r = math.Vec3.new(cs[i][0], cs[i][1], cs[i][2]).add(math.Quat.mul_vec3(q, v))
+                out.push([r.x, r.y, r.z])
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .TransformVec { mat, is_direction, vector } => {
+            let vd = nma_eval_inner(mut e, vector, mut budget)?
+            let vs = vectors(vd)?
+            let out = Vec.with_capacity<[f32; 3]>(vs.len())
+            let i = 0u64
+            while i < vs.len() {
+                let p = math.Vec3.new(vs[i][0], vs[i][1], vs[i][2])
+                if is_direction {
+                    let r = math.Mat4.transform_vector3(mat, p)
+                    out.push([r.x, r.y, r.z])
+                } else {
+                    let r = math.Mat4.transform_point3(mat, p)
+                    out.push([r.x, r.y, r.z])
+                }
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Raycast { tree, attr_values, attr_kind, nearest, out, source, direction, length } => {
+            let sd = nma_eval_inner(mut e, source, mut budget)?
+            let dd = nma_eval_inner(mut e, direction, mut budget)?
+            let ld = nma_eval_inner(mut e, length, mut budget)?
+            let ss = vectors(sd)?
+            let ds = vectors(dd)?
+            let ls = floats(ld)?
+            let hits = Vec.with_capacity<Option<ba_core.blend_bridge.mesh_nodes.RayHit>>(count)
+            match tree {
+                .Some(t) => {
+                    let i = 0u64
+                    while i < count {
+                        hits.push(t.raycast(ss[i], ds[i], ls[i]))
+                        i += 1u64
+                    }
+                }
+                .None => {
+                    let i = 0u64
+                    while i < count {
+                        hits.push(.None)
+                        i += 1u64
+                    }
+                }
+            }
+            if out is .IsHit {
+                let vals = Vec.with_capacity<bool>(hits.len())
+                let i = 0u64
+                while i < hits.len() {
+                    if hits[i] is .Some(_) {
+                        vals.push(true)
+                    } else {
+                        vals.push(false)
+                    }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(vals)
+            } else if out is .HitPosition {
+                let vals = Vec.with_capacity<[f32; 3]>(hits.len())
+                let i = 0u64
+                while i < hits.len() {
+                    match hits[i] {
+                        .Some(h) => vals.push(h.position)
+                        .None => vals.push([0.0f32, 0.0f32, 0.0f32])
+                    }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(vals)
+            } else if out is .HitNormal {
+                let vals = Vec.with_capacity<[f32; 3]>(hits.len())
+                let i = 0u64
+                while i < hits.len() {
+                    match hits[i] {
+                        .Some(h) => vals.push(h.normal)
+                        .None => vals.push([0.0f32, 0.0f32, 0.0f32])
+                    }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(vals)
+            } else if out is .HitDistance {
+                let vals = Vec.with_capacity<f32>(hits.len())
+                let i = 0u64
+                while i < hits.len() {
+                    match hits[i] {
+                        .Some(h) => vals.push(h.distance)
+                        .None => vals.push(0.0f32)
+                    }
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+            } else {
+                match tree {
+                    .Some(t) => {
+                        match attr_values {
+                            .Some(vals) => {
+                                match vals {
+                                    .Float(v) => {
+                                        let outv = Vec.with_capacity<f32>(hits.len())
+                                        let i = 0u64
+                                        while i < hits.len() {
+                                            match hits[i] {
+                                                .Some(h) => {
+                                                    let tr = nma_tree_tri(t, h.tri)
+                                                    let b = nma_pick_bary(nearest, h.bary)
+                                                    outv.push(
+                                                        b[0] * v[tr[0].to_u64()]
+                                                            + b[1] * v[tr[1].to_u64()]
+                                                            + b[2] * v[tr[2].to_u64()],
+                                                    )
+                                                }
+                                                .None => outv.push(0.0f32)
+                                            }
+                                            i += 1u64
+                                        }
+                                        ba_core.blend_bridge.mesh_nodes.Data.Float(outv)
+                                    }
+                                    .Vector(v) => {
+                                        let outv = Vec.with_capacity<[f32; 3]>(hits.len())
+                                        let i = 0u64
+                                        while i < hits.len() {
+                                            match hits[i] {
+                                                .Some(h) => {
+                                                    let tr = nma_tree_tri(t, h.tri)
+                                                    let b = nma_pick_bary(nearest, h.bary)
+                                                    let a = v[tr[0].to_u64()]
+                                                    let bb = v[tr[1].to_u64()]
+                                                    let c = v[tr[2].to_u64()]
+                                                    outv.push([
+                                                        b[0] * a[0] + b[1] * bb[0] + b[2] * c[0],
+                                                        b[0] * a[1] + b[1] * bb[1] + b[2] * c[1],
+                                                        b[0] * a[2] + b[1] * bb[2] + b[2] * c[2],
+                                                    ])
+                                                }
+                                                .None => outv.push([0.0f32, 0.0f32, 0.0f32])
+                                            }
+                                            i += 1u64
+                                        }
+                                        ba_core.blend_bridge.mesh_nodes.Data.Vector(outv)
+                                    }
+                                    .Color(v) => {
+                                        let outv = Vec.with_capacity<[f32; 4]>(hits.len())
+                                        let i = 0u64
+                                        while i < hits.len() {
+                                            match hits[i] {
+                                                .Some(h) => {
+                                                    let tr = nma_tree_tri(t, h.tri)
+                                                    let b = nma_pick_bary(nearest, h.bary)
+                                                    let a = v[tr[0].to_u64()]
+                                                    let bb = v[tr[1].to_u64()]
+                                                    let c = v[tr[2].to_u64()]
+                                                    outv.push([
+                                                        b[0] * a[0] + b[1] * bb[0] + b[2] * c[0],
+                                                        b[0] * a[1] + b[1] * bb[1] + b[2] * c[1],
+                                                        b[0] * a[2] + b[1] * bb[2] + b[2] * c[2],
+                                                        b[0] * a[3] + b[1] * bb[3] + b[2] * c[3],
+                                                    ])
+                                                }
+                                                .None => outv.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                                            }
+                                            i += 1u64
+                                        }
+                                        ba_core.blend_bridge.mesh_nodes.Data.Color(outv)
+                                    }
+                                    .Int(v) => {
+                                        let outv = Vec.with_capacity<i32>(hits.len())
+                                        let i = 0u64
+                                        while i < hits.len() {
+                                            match hits[i] {
+                                                .Some(h) => {
+                                                    let tr = nma_tree_tri(t, h.tri)
+                                                    let b = nma_pick_bary(nearest, h.bary)
+                                                    let s = b[0] * v[tr[0].to_u64()].to_f32()
+                                                        + b[1] * v[tr[1].to_u64()].to_f32()
+                                                        + b[2] * v[tr[2].to_u64()].to_f32()
+                                                    outv.push(std.f32.round(s).to_i32())
+                                                }
+                                                .None => outv.push(0i32)
+                                            }
+                                            i += 1u64
+                                        }
+                                        ba_core.blend_bridge.mesh_nodes.Data.Int(outv)
+                                    }
+                                    .Bool(v) => {
+                                        let outv = Vec.with_capacity<bool>(hits.len())
+                                        let i = 0u64
+                                        while i < hits.len() {
+                                            match hits[i] {
+                                                .Some(h) => {
+                                                    let tr = nma_tree_tri(t, h.tri)
+                                                    let b = nma_pick_bary(nearest, h.bary)
+                                                    let ba = if v[tr[0].to_u64()] { 1.0f32 } else { 0.0f32 }
+                                                    let bb2 = if v[tr[1].to_u64()] { 1.0f32 } else { 0.0f32 }
+                                                    let bc = if v[tr[2].to_u64()] { 1.0f32 } else { 0.0f32 }
+                                                    outv.push(b[0] * ba + b[1] * bb2 + b[2] * bc >= 0.5f32)
+                                                }
+                                                .None => outv.push(false)
+                                            }
+                                            i += 1u64
+                                        }
+                                        ba_core.blend_bridge.mesh_nodes.Data.Bool(outv)
+                                    }
+                                }
+                            }
+                            .None => ba_core.blend_bridge.mesh_nodes.Data.zeros(attr_kind, count)
+                        }
+                    }
+                    .None => ba_core.blend_bridge.mesh_nodes.Data.zeros(attr_kind, count)
+                }
+            }
+        }
+        .Accumulate { kind, domain, out, value, group_index } => {
+            let n = geo.domain_size(domain)
+            let val_data = evaluate_field(geo, domain, value, mut budget)?
+            let grp_data = evaluate_field(geo, domain, group_index, mut budget)?
+            let grps = ints(grp_data)?
+            let res: ba_core.blend_bridge.mesh_nodes.Data = if kind is .Float {
+                let vs = floats(val_data)?
+                let acc = Map.new<i32, f32>()
+                let lead = Vec.filled<f32>(n, 0.0f32)
+                let trail = Vec.filled<f32>(n, 0.0f32)
+                let i = 0u64
+                while i < n {
+                    let g = grps[i]
+                    let prev = match acc.lookup(g) {
+                        .Some(v) => v
+                        .None => 0.0f32
+                    }
+                    trail[i] = prev
+                    let next = prev + vs[i]
+                    acc.insert(g, next)
+                    lead[i] = next
+                    i += 1u64
+                }
+                if out is .Leading {
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(lead)
+                } else if out is .Trailing {
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(trail)
+                } else {
+                    let total = Vec.with_capacity<f32>(n)
+                    let j = 0u64
+                    while j < n {
+                        let v = match acc.lookup(grps[j]) {
+                            .Some(vv) => vv
+                            .None => 0.0f32
+                        }
+                        total.push(v)
+                        j += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(total)
+                }
+            } else if kind is .Int {
+                let vs = ints(val_data)?
+                let acc = Map.new<i32, i32>()
+                let lead = Vec.filled<i32>(n, 0i32)
+                let trail = Vec.filled<i32>(n, 0i32)
+                let i = 0u64
+                while i < n {
+                    let g = grps[i]
+                    let prev = match acc.lookup(g) {
+                        .Some(v) => v
+                        .None => 0i32
+                    }
+                    trail[i] = prev
+                    let next = ba_core.wrap_add_i32(prev, vs[i])
+                    acc.insert(g, next)
+                    lead[i] = next
+                    i += 1u64
+                }
+                if out is .Leading {
+                    ba_core.blend_bridge.mesh_nodes.Data.Int(lead)
+                } else if out is .Trailing {
+                    ba_core.blend_bridge.mesh_nodes.Data.Int(trail)
+                } else {
+                    let total = Vec.with_capacity<i32>(n)
+                    let j = 0u64
+                    while j < n {
+                        let v = match acc.lookup(grps[j]) {
+                            .Some(vv) => vv
+                            .None => 0i32
+                        }
+                        total.push(v)
+                        j += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Int(total)
+                }
+            } else if kind is .Vector {
+                let vs = vectors(val_data)?
+                let acc = Map.new<i32, [f32; 3]>()
+                let lead = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+                let trail = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+                let i = 0u64
+                while i < n {
+                    let g = grps[i]
+                    let prev = match acc.lookup(g) {
+                        .Some(v) => v
+                        .None => [0.0f32, 0.0f32, 0.0f32]
+                    }
+                    trail[i] = prev
+                    let next = ba_core.blend_bridge.mesh_nodes.add(prev, vs[i])
+                    acc.insert(g, next)
+                    lead[i] = next
+                    i += 1u64
+                }
+                if out is .Leading {
+                    ba_core.blend_bridge.mesh_nodes.Data.Vector(lead)
+                } else if out is .Trailing {
+                    ba_core.blend_bridge.mesh_nodes.Data.Vector(trail)
+                } else {
+                    let total = Vec.with_capacity<[f32; 3]>(n)
+                    let j = 0u64
+                    while j < n {
+                        let v = match acc.lookup(grps[j]) {
+                            .Some(vv) => vv
+                            .None => [0.0f32, 0.0f32, 0.0f32]
+                        }
+                        total.push(v)
+                        j += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Vector(total)
+                }
+            } else {
+                return ba_core.bail("unsupported accumulate field type")
+            }
+            if domain == e.domain {
+                res
+            } else {
+                geo.adapt(res, domain, e.domain)?
+            }
+        }
+        .AtIndex { domain, value, index } => {
+            let vals = evaluate_field(geo, domain, value, mut budget)?
+            let idx_data = nma_eval_inner(mut e, index, mut budget)?
+            let idxs = ints(idx_data)?
+            let len = vals.len()
+            let src = Vec.with_capacity<Option<u64>>(idxs.len())
+            let i = 0u64
+            while i < idxs.len() {
+                let ii = idxs[i]
+                let sel: Option<u64> = .None
+                if ii >= 0i32 {
+                    let u = ii.to_u64()
+                    if u < len {
+                        sel = .Some(u)
+                    }
+                }
+                src.push(sel)
+                i += 1u64
+            }
+            let out = ba_core.blend_bridge.mesh_nodes.Data.zeros(vals.kind(), count)
+            out.fill_from(vals, src.view_of())
+            out
+        }
+        .OnDomain { domain, value } => {
+            let vals = evaluate_field(geo, domain, value, mut budget)?
+            if domain == e.domain {
+                vals
+            } else {
+                geo.adapt(vals, domain, e.domain)?
+            }
+        }
+        .SplineFactor | .SplineLengthParam | .SplineIndex => {
+            match geo.curves {
+                .Some(c) => {
+                    let params = c.spline_parameters()
+                    let raw: ba_core.blend_bridge.mesh_nodes.Data = if field is .SplineFactor {
+                        ba_core.blend_bridge.mesh_nodes.Data.Float(params.0)
+                    } else if field is .SplineLengthParam {
+                        ba_core.blend_bridge.mesh_nodes.Data.Float(params.1)
+                    } else {
+                        ba_core.blend_bridge.mesh_nodes.Data.Int(params.2)
+                    }
+                    if e.domain == .Point {
+                        raw
+                    } else {
+                        geo.adapt(raw, .Point, e.domain)?
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.zeros(field.kind(), count)
+            }
+        }
+        .SplineTotalLength | .SplinePointCount => {
+            match geo.curves {
+                .Some(c) => {
+                    let lens = c.spline_lengths()
+                    let raw: ba_core.blend_bridge.mesh_nodes.Data = if field is .SplineTotalLength {
+                        ba_core.blend_bridge.mesh_nodes.Data.Float(lens.0)
+                    } else {
+                        ba_core.blend_bridge.mesh_nodes.Data.Int(lens.1)
+                    }
+                    if e.domain == .Curve {
+                        raw
+                    } else {
+                        geo.adapt(raw, .Curve, e.domain)?
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.zeros(field.kind(), count)
+            }
+        }
+        .CurveTangent => {
+            match geo.curves {
+                .Some(c) => {
+                    let raw = ba_core.blend_bridge.mesh_nodes.Data.Vector(c.point_tangents())
+                    if e.domain == .Point {
+                        raw
+                    } else {
+                        geo.adapt(raw, .Point, e.domain)?
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(count, [0.0f32, 0.0f32, 1.0f32]))
+            }
+        }
+        .CurveRadius => {
+            if geo.curves is .Some(_) && (geo.positions.is_empty() || e.domain == .Curve) {
+                match geo.curves {
+                    .Some(cv) => {
+                        let raw = ba_core.blend_bridge.mesh_nodes.Data.Float(cv.radii.clone())
+                        if e.domain == .Point {
+                            raw
+                        } else {
+                            geo.adapt(raw, .Point, e.domain)?
+                        }
+                    }
+                    .None => ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(count, 0.0f32))
+                }
+            } else if geo.attr("radius") is .Some(a) {
+                let ra = geo.read_attr(a, e.domain)?
+                ra.0.convert(.Float)
+            } else {
+                ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(count, 0.0f32))
+            }
+        }
+        .CurveTilt => {
+            match geo.curves {
+                .Some(c) => {
+                    let raw = ba_core.blend_bridge.mesh_nodes.Data.Float(c.tilts.clone())
+                    if e.domain == .Point {
+                        raw
+                    } else {
+                        geo.adapt(raw, .Point, e.domain)?
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(count, 0.0f32))
+            }
+        }
+        .SplineCyclic => {
+            match geo.curves {
+                .Some(c) => {
+                    let raw = ba_core.blend_bridge.mesh_nodes.Data.Bool(c.cyclic.clone())
+                    if e.domain == .Curve {
+                        raw
+                    } else {
+                        geo.adapt(raw, .Curve, e.domain)?
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(count, false))
+            }
+        }
+        .SplineResolution => {
+            match geo.curves {
+                .Some(c) => {
+                    let raw = ba_core.blend_bridge.mesh_nodes.Data.Int(c.resolution.clone())
+                    if e.domain == .Curve {
+                        raw
+                    } else {
+                        geo.adapt(raw, .Curve, e.domain)?
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(count, 12i32))
+            }
+        }
+        .EndpointSelection { start, end } => {
+            match geo.curves {
+                .Some(c) => {
+                    let sd = evaluate_field(geo, .Point, start, mut budget)?
+                    let ed = evaluate_field(geo, .Point, end, mut budget)?
+                    let raw = ba_core.blend_bridge.mesh_nodes.Data.Bool(c.endpoint_selection(ints(sd)?, ints(ed)?))
+                    if e.domain == .Point {
+                        raw
+                    } else {
+                        geo.adapt(raw, .Point, e.domain)?
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(count, false))
+            }
+        }
+        .CurveOfPoint { point_index, index_in_curve } => {
+            match geo.curves {
+                .Some(c) => {
+                    let map = c.point_to_curve_map()
+                    let pd = nma_eval_inner(mut e, point_index, mut budget)?
+                    let ps = ints(pd)?
+                    let out = Vec.with_capacity<i32>(count)
+                    let i = 0u64
+                    while i < count {
+                        let pi = ps[i]
+                        let val = 0i32
+                        if pi >= 0i32 {
+                            let u = pi.to_u64()
+                            if u < map.len() {
+                                let pair = map[u]
+                                if index_in_curve {
+                                    val = pair.1.to_i32()
+                                } else {
+                                    val = pair.0.to_i32()
+                                }
+                            }
+                        }
+                        out.push(val)
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(count, 0i32))
+            }
+        }
+        .PointsOfCurve { curve_index, sort_index, total } => {
+            match geo.curves {
+                .Some(c) => {
+                    let cd = nma_eval_inner(mut e, curve_index, mut budget)?
+                    let sd = nma_eval_inner(mut e, sort_index, mut budget)?
+                    let cs = ints(cd)?
+                    let ss = ints(sd)?
+                    let nc = c.curve_count()
+                    let out = Vec.with_capacity<i32>(count)
+                    let i = 0u64
+                    while i < count {
+                        let ci = cs[i]
+                        let val = 0i32
+                        if ci >= 0i32 {
+                            let u = ci.to_u64()
+                            if u < nc {
+                                let r = c.range(u)
+                                let rlen = r.1 - r.0
+                                if total {
+                                    val = rlen.to_i32()
+                                } else if rlen > 0u64 {
+                                    let si = nma_rem_euclid_i32(ss[i], rlen.to_i32())
+                                    val = (r.0 + si.to_u64()).to_i32()
+                                }
+                            }
+                        }
+                        out.push(val)
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(count, 0i32))
+            }
+        }
+        .SampleCurve { evals, values, value_kind, by_length, out, param, curve_index } => {
+            let pd = nma_eval_inner(mut e, param, mut budget)?
+            let cd = nma_eval_inner(mut e, curve_index, mut budget)?
+            let ps = floats(pd)?
+            let cs = ints(cd)?
+            if evals.is_empty() {
+                ba_core.blend_bridge.mesh_nodes.Data.zeros(field.kind(), count)
+            } else if out is .Position {
+                let result = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    let ci = if cs[i] < 0i32 { 0u64 } else {
+                        let u = cs[i].to_u64()
+                        if u < evals.len() { u } else { evals.len() - 1u64 }
+                    }
+                    let sp = evals[ci]
+                    let s = if by_length { ps[i] } else { nma_clamp(ps[i], 0.0f32, 1.0f32) * sp.total_length }
+                    let smp = ba_core.blend_bridge.gn_curves.sample_eval_at_length(sp, s)
+                    result.push([smp.0.x, smp.0.y, smp.0.z])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(result)
+            } else if out is .Tangent {
+                let result = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    let ci = if cs[i] < 0i32 { 0u64 } else {
+                        let u = cs[i].to_u64()
+                        if u < evals.len() { u } else { evals.len() - 1u64 }
+                    }
+                    let sp = evals[ci]
+                    let s = if by_length { ps[i] } else { nma_clamp(ps[i], 0.0f32, 1.0f32) * sp.total_length }
+                    let smp = ba_core.blend_bridge.gn_curves.sample_eval_at_length(sp, s)
+                    result.push([smp.3.x, smp.3.y, smp.3.z])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(result)
+            } else if out is .Normal {
+                let result = Vec.with_capacity<[f32; 3]>(count)
+                let i = 0u64
+                while i < count {
+                    let ci = if cs[i] < 0i32 { 0u64 } else {
+                        let u = cs[i].to_u64()
+                        if u < evals.len() { u } else { evals.len() - 1u64 }
+                    }
+                    let sp = evals[ci]
+                    let s = if by_length { ps[i] } else { nma_clamp(ps[i], 0.0f32, 1.0f32) * sp.total_length }
+                    let smp = ba_core.blend_bridge.gn_curves.sample_eval_at_length(sp, s)
+                    result.push([smp.4.x, smp.4.y, smp.4.z])
+                    i += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(result)
+            } else {
+                match values {
+                    .Some(vals) => {
+                        let src = Vec.with_capacity<Option<u64>>(count)
+                        let i = 0u64
+                        while i < count {
+                            let ci = if cs[i] < 0i32 { 0u64 } else {
+                                let u = cs[i].to_u64()
+                                if u < evals.len() { u } else { evals.len() - 1u64 }
+                            }
+                            let sp = evals[ci]
+                            let s = if by_length { ps[i] } else { nma_clamp(ps[i], 0.0f32, 1.0f32) * sp.total_length }
+                            let smp = ba_core.blend_bridge.gn_curves.sample_eval_at_length(sp, s)
+                            src.push(.Some(smp.6.0))
+                            i += 1u64
+                        }
+                        let d = ba_core.blend_bridge.mesh_nodes.Data.zeros(vals.kind(), count)
+                        d.fill_from(vals, src.view_of())
+                        d
+                    }
+                    .None => ba_core.blend_bridge.mesh_nodes.Data.zeros(value_kind, count)
+                }
+            }
+        }
+        .ShadeSmooth => {
+            let raw: ba_core.blend_bridge.mesh_nodes.Data = match geo.attr("sharp_face") {
+                .Some(a) => {
+                    if a.domain == .Face {
+                        match a.data {
+                            .Bool(v) => {
+                                let out = Vec.with_capacity<bool>(v.len())
+                                let i = 0u64
+                                while i < v.len() {
+                                    out.push(!v[i])
+                                    i += 1u64
+                                }
+                                ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+                            }
+                            _ => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(geo.face_count(), true))
+                        }
+                    } else {
+                        ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(geo.face_count(), true))
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(geo.face_count(), true))
+            }
+            if e.domain == .Face {
+                raw
+            } else {
+                geo.adapt(raw, .Face, e.domain)?
+            }
+        }
+        .EdgeSmooth => {
+            let raw: ba_core.blend_bridge.mesh_nodes.Data = match geo.attr("sharp_edge") {
+                .Some(a) => {
+                    if a.domain == .Edge {
+                        match a.data {
+                            .Bool(v) => {
+                                let out = Vec.with_capacity<bool>(v.len())
+                                let i = 0u64
+                                while i < v.len() {
+                                    out.push(!v[i])
+                                    i += 1u64
+                                }
+                                ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+                            }
+                            _ => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(geo.edges.len(), true))
+                        }
+                    } else {
+                        ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(geo.edges.len(), true))
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(geo.edges.len(), true))
+            }
+            if e.domain == .Edge {
+                raw
+            } else {
+                geo.adapt(raw, .Edge, e.domain)?
+            }
+        }
+        .EdgeAngle { signed } => {
+            let angles = ba_core.blend_bridge.gn_mesh_ops.mesh_edge_angles(geo)
+            let raw = ba_core.blend_bridge.mesh_nodes.Data.Float(if signed { angles.1 } else { angles.0 })
+            if e.domain == .Edge {
+                raw
+            } else {
+                geo.adapt(raw, .Edge, e.domain)?
+            }
+        }
+        .FaceArea => {
+            let raw = ba_core.blend_bridge.mesh_nodes.Data.Float(
+                ba_core.blend_bridge.gn_mesh_ops.mesh_face_areas(geo),
+            )
+            if e.domain == .Face {
+                raw
+            } else {
+                geo.adapt(raw, .Face, e.domain)?
+            }
+        }
+        .MeshIsland { count_only } => {
+            let islands = ba_core.blend_bridge.gn_mesh_ops.mesh_islands(geo)
+            if count_only {
+                ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(count, islands.1))
+            } else {
+                let raw = ba_core.blend_bridge.mesh_nodes.Data.Int(islands.0)
+                if e.domain == .Point {
+                    raw
+                } else {
+                    geo.adapt(raw, .Point, e.domain)?
+                }
+            }
+        }
+        .MaterialIndex => {
+            let raw: ba_core.blend_bridge.mesh_nodes.Data = match geo.attr("material_index") {
+                .Some(a) => {
+                    if a.domain == .Face {
+                        a.data.convert(.Int)
+                    } else {
+                        ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(geo.face_count(), 0i32))
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(geo.face_count(), 0i32))
+            }
+            if e.domain == .Face {
+                raw
+            } else {
+                geo.adapt(raw, .Face, e.domain)?
+            }
+        }
+        .SampleGrid { grid, interp, position } => {
+            let pd = nma_eval_inner(mut e, position, mut budget)?
+            let ps = vectors(pd)?
+            match grid {
+                .Some(g) => {
+                    let inv = match math.Mat4.try_inverse(g.transform) {
+                        .Some(v) => v
+                        .None => math.Mat4.IDENTITY
+                    }
+                    let out = Vec.with_capacity<f32>(ps.len())
+                    let i = 0u64
+                    while i < ps.len() {
+                        out.push(g.sample_world(inv, ps[i], interp))
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(count, 0.0f32))
+            }
+        }
+        .SampleGridIndex { grid, x, y, z } => {
+            let xd = nma_eval_inner(mut e, x, mut budget)?
+            let yd = nma_eval_inner(mut e, y, mut budget)?
+            let zd = nma_eval_inner(mut e, z, mut budget)?
+            let xs = ints(xd)?
+            let ys = ints(yd)?
+            let zs = ints(zd)?
+            match grid {
+                .Some(g) => {
+                    let out = Vec.with_capacity<f32>(count)
+                    let i = 0u64
+                    while i < count {
+                        out.push(g.get_ijk(xs[i], ys[i], zs[i]))
+                        i += 1u64
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(count, 0.0f32))
+            }
+        }
+    })
+}
+
+priv fn nma_pick_bary(nearest: bool, b: [f32; 3]) -> [f32; 3] {
+    if !nearest {
+        return b
+    }
+    if b[0] >= b[1] && b[0] >= b[2] {
+        return [1.0f32, 0.0f32, 0.0f32]
+    }
+    if b[1] >= b[2] {
+        return [0.0f32, 1.0f32, 0.0f32]
+    }
+    return [0.0f32, 0.0f32, 1.0f32]
+}
+
+/// Evaluate one field on a domain of geo.
+pub fn evaluate_field(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    field: Field,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Data, ba_core.Error> {
+    let e = FieldEval.new(geo, domain, mut budget)
+    return e.eval(field, mut budget)
+}

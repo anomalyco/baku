@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+/// Escape a raw string as a quoted Blood string literal.
+pub fn blood_escape(raw: str) -> str {
+    let out = "\""
+    for c in std.text.chars(raw) {
+        if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Minimal deterministic animated Cycles scene replacing the legacy JS
+/// synthetic workload.
+pub fn synthetic_blood(frames: u32) -> str {
+    let end = std.num.max(frames, 2u32)
+    let out = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_engine("CYCLES")?
+    s.frame_range(1i32, "#
+    out.push("${end}i32)?\n")
+    out.push(r#"    s.sky(0.05, 0.06, 0.09)?
+    let _ = s.light(baku.point(800.0, 0.25).at(3.0, -2.0, 4.0))?
+    let floor_mat = s.material("Floor", baku.pbr(0.32, 0.33, 0.36, 0.0, 0.7))?
+    let box_mat = s.material("HeroMat", baku.pbr(0.78, 0.24, 0.14, 0.1, 0.38))?
+    let _ = s.plane("Floor", 10.0, 10.0)?.at(0.0, 0.0, -0.7)?.mat(floor_mat)?
+    let hero = s.box("Cube", 1.4, 1.4, 1.4)?.at(-0.8, 0.0, 0.0)?.mat(box_mat)?
+    let _ = hero.key_loc(1u32, -0.8, 0.0, 0.0)?
+    let _ = hero.key_loc("#)
+    out.push("${end}u32, 0.8, 0.0, 0.0)?\n")
+    out.push(r#"    let _ = hero.key_rot(1u32, 0.0, 0.0, 0.0)?
+    let _ = hero.key_rot("#)
+    out.push("${end}u32, 0.0, 0.0, 1.2)?\n")
+    out.push(r#"    let cam_cfg = baku.camera(35.0).at(4.0, -4.0, 3.0).look_at(0.0, 0.0, 0.0)
+    let _ = s.add_camera("Camera", cam_cfg)?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Main",
+        camera: cam_cfg,
+    })?
+    s.frame(1u32)?
+}
+"#)
+    out
+}
+
+/// Multi-texture packed .blend builder used by swarm_cloud (G1-G5).
+pub fn textured_blood(frames: u32, textures: [str], save_blend: str) -> str {
+    let end = std.num.max(frames, 2u32)
+    let save_lit = blood_escape(save_blend)
+    let out = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_engine("CYCLES")?
+    s.frame_range(1i32, "#
+    out.push("${end}i32)?\n")
+    out.push(r#"    s.sky(0.06, 0.07, 0.10)?
+    let _ = s.light(baku.point(1100.0, 0.3).at(4.0, -3.0, 5.0))?
+    let _ = s.light(baku.point(450.0, 0.3).at(-4.0, -2.0, 3.0))?
+    let cam_cfg = baku.camera(35.0).at(5.5, -5.5, 4.0).look_at(0.0, 0.0, 0.0)
+    let _ = s.add_camera("Cam", cam_cfg)?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Main",
+        camera: cam_cfg,
+    })?
+"#)
+    let denom = std.num.max(textures.len(), 1u64).to_f64()
+    let i: u64 = 0u64
+    while i < textures.len() {
+        let angle = (i.to_f64() / denom) * std.f64.TAU
+        let radius: f64 = 1.6f64
+        let x = std.f64.cos(angle) * radius
+        let y = std.f64.sin(angle) * radius
+        let z = 0.2f64 * (i % 3u64).to_f64()
+        let z0 = z - 0.35f64
+        let z1 = z + 0.35f64
+        let tex_lit = blood_escape(textures[i])
+        out.push("    let m${i} = s.material(\"TexMat_${i}\", baku.pbr(0.8, 0.8, 0.8, 0.0, 0.35))?.albedo_map(${tex_lit})?\n")
+        out.push("    let o${i} = s.box(\"TexBox_${i}\", 0.95, 0.95, 0.95)?.at(${fmt_f64(x, 4u8)}, ${fmt_f64(y, 4u8)}, ${fmt_f64(z0, 4u8)})?.mat(m${i})?\n")
+        out.push("    let _ = o${i}.key_loc(1u32, ${fmt_f64(x, 4u8)}, ${fmt_f64(y, 4u8)}, ${fmt_f64(z0, 4u8)})?\n")
+        out.push("    let _ = o${i}.key_loc(${end}u32, ${fmt_f64(x, 4u8)}, ${fmt_f64(y, 4u8)}, ${fmt_f64(z1, 4u8)})?\n")
+        i = i + 1u64
+    }
+    out.push(r#"    s.frame(1u32)?
+    s.save_blend_ex("#)
+    out.push(save_lit)
+    out.push(r#", baku.SaveBlendOptions {
+        relative_remap: true,
+        autopack: true,
+        compress: false,
+        copy: false,
+    })?
+}
+"#)
+    out
+}
+
+/// Multi-frame animated .blood program rendering scene-linear beauty EXRs
+/// via s.render_exr, plus a mid-run resolution-switched EXR and an optional
+/// multi-AOV (beauty,depth,normal) EXR on the same warm session.
+pub fn warm_exr_blood(
+    frame_start: u32,
+    frame_end: u32,
+    total_frames: u32,
+    width: u32,
+    height: u32,
+    switch_width: u32,
+    switch_height: u32,
+    samples: u32,
+    device: str,
+    switch_path: str,
+    multi_path: Option<str>,
+) -> str {
+    let dev_lit = blood_escape(device)
+    let sw_lit = blood_escape(switch_path)
+    let denom = std.num.max(total_frames.saturating_sub(1u32), 1u32).to_f64()
+    let out = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let base_film = baku.Film { width: "#
+    out.push("${width}u32, height: ${height}u32, samples: ${samples}u32, device: ${dev_lit} }\n")
+    out.push("    let hi_film = baku.Film { width: ${switch_width}u32, height: ${switch_height}u32, samples: ${samples}u32, device: ${dev_lit} }\n")
+    out.push(r#"    s.sky(0.03, 0.04, 0.07)?
+    let _ = s.light(baku.area(160.0, 2.0).at(0.0, -3.2, 2.8).look_at(0.0, 0.0, 0.0))?
+    let left_mat = s.material("LeftEmit", baku.pbr(0.05, 0.05, 0.05, 0.0, 0.5).emit(1.0, 0.12, 0.03, 4.5))?
+    let right_mat = s.material("RightEmit", baku.pbr(0.05, 0.05, 0.05, 0.0, 0.5).emit(0.06, 0.95, 0.15, 4.0))?
+    let left = s.box("LeftBox", 1.1, 0.8, 1.0)?.at(-1.1, 0.0, 0.4)?.mat(left_mat)?
+    let right = s.box("RightBox", 1.1, 0.8, 1.0)?.at(1.1, 0.0, -0.4)?.mat(right_mat)?
+    let opts = baku.ExrOptions { passes: "beauty", denoise: false, transparent_film: false }
+"#)
+    if frame_start <= frame_end {
+        let frame = frame_start
+        while frame <= frame_end {
+            let t = frame.saturating_sub(1u32).to_f64() / denom
+            let lx = -1.3f64 + 2.2f64 * t
+            let lz = 0.5f64 - 0.9f64 * t
+            let rx = 1.2f64 - 1.8f64 * t
+            let rz = -0.4f64 + 1.0f64 * t
+            let cx = -1.6f64 + 3.2f64 * t
+            let cz = 0.4f64 + 1.1f64 * t
+            let er = 1.0f64 - 0.85f64 * t
+            let eg = 0.12f64 + 0.55f64 * t
+            let eb = 0.05f64 + 0.90f64 * t
+            let frame_pad = fmt_u64_pad(frame.to_u64(), 4u64)
+            out.push("    let _ = left.at(${fmt_f64(lx, 4u8)}, 0.0, ${fmt_f64(lz, 4u8)})?\n")
+            out.push("    let _ = right.at(${fmt_f64(rx, 4u8)}, 0.2, ${fmt_f64(rz, 4u8)})?\n")
+            out.push("    let _ = left_mat.update(baku.pbr(0.05, 0.05, 0.05, 0.0, 0.5).emit(${fmt_f64(er, 4u8)}, ${fmt_f64(eg, 4u8)}, ${fmt_f64(eb, 4u8)}, 5.0))?\n")
+            out.push("    s.shot(baku.Shot {\n")
+            out.push("        frame: ${frame}u32,\n")
+            out.push("        name: \"F${frame}\",\n")
+            out.push("        camera: baku.camera(35.0).at(${fmt_f64(cx, 4u8)}, -5.0, ${fmt_f64(cz, 4u8)}).look_at(0.0, 0.0, 0.0),\n")
+            out.push("    })?\n")
+            out.push("    s.render_exr(base_film, ${frame}u32, opts, \"exr/frame_${frame_pad}.exr\")?\n")
+            if frame == frame_start {
+                out.push("    s.render_exr(hi_film, ${frame}u32, opts, ${sw_lit})?\n")
+                if multi_path is .Some(multi) {
+                    let multi_lit = blood_escape(multi)
+                    out.push("    s.render_exr(base_film, ${frame}u32, baku.ExrOptions { passes: \"beauty,depth,normal\", denoise: false, transparent_film: false }, ${multi_lit})?\n")
+                }
+            }
+            if frame == frame_end {
+                break
+            }
+            frame = frame + 1u32
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+/// Animated high-contrast scene for H2 (preview_bku1_chaos). When
+/// emit_film_renders is true, it also exercises Blood Film.engine
+/// (WORKBENCH and WIREFRAME) for both s.render (PNG) and s.render_exr
+/// (scene-linear beauty.{R,G,B,A} EXR).
+pub fn preview_scene_blood(
+    frames: u32,
+    width: u32,
+    height: u32,
+    emit_film_renders: bool,
+) -> str {
+    let end = std.num.max(frames, 2u32)
+    let out = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_engine("CYCLES")?
+    s.frame_range(1i32, "#
+    out.push("${end}i32)?\n")
+    out.push(r#"    s.sky(0.08, 0.11, 0.16)?
+    let _ = s.light(baku.area(220.0, 2.2).at(2.5, -3.5, 4.0).look_at(0.0, 0.0, 0.4))?
+    let floor_mat = s.material("Floor", baku.pbr(0.28, 0.30, 0.34, 0.0, 0.75))?
+    let red_mat = s.material("Red", baku.pbr(0.85, 0.18, 0.12, 0.1, 0.35))?
+    let blue_mat = s.material("Blue", baku.pbr(0.14, 0.42, 0.88, 0.25, 0.28))?
+    let gold_mat = s.material("Gold", baku.pbr(0.90, 0.68, 0.18, 0.7, 0.22))?
+    let _ = s.plane("Floor", 10.0, 10.0)?.at(0.0, 0.0, 0.0)?.mat(floor_mat)?
+    let box_a = s.box("BoxA", 1.1, 1.1, 1.1)?.at(-1.0, 0.0, 0.55)?.mat(red_mat)?
+    let _ = box_a.key_loc(1u32, -1.0, 0.0, 0.55)?
+    let _ = box_a.key_loc("#)
+    out.push("${end}u32, 0.2, 0.0, 0.85)?\n")
+    out.push(r#"    let _ = box_a.key_rot(1u32, 0.0, 0.0, 0.1)?
+    let _ = box_a.key_rot("#)
+    out.push("${end}u32, 0.3, 0.2, 1.4)?\n")
+    out.push(r#"    let orb = s.sphere("Orb", 0.65, 24u32)?.at(1.1, 0.2, 0.65)?.mat(blue_mat)?
+    let _ = orb.key_loc(1u32, 1.1, 0.2, 0.65)?
+    let _ = orb.key_loc("#)
+    out.push("${end}u32, 0.9, -0.3, 1.15)?\n")
+    out.push(r#"    let _ = s.box("Pillar", 0.5, 0.5, 1.8)?.at(0.0, 1.2, 0.9)?.mat(gold_mat)?
+    let cam_cfg = baku.camera(38.0).at(0.2, -5.2, 2.2).look_at(0.0, 0.0, 0.65)
+    let _ = s.add_camera("Camera", cam_cfg)?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Preview",
+        camera: cam_cfg,
+    })?
+    s.frame(1u32)?
+"#)
+    if emit_film_renders {
+        out.push(r#"    let wb = baku.Film { width: "#)
+        out.push("${width}u32")
+        out.push(r#", height: "#)
+        out.push("${height}u32")
+        out.push(r#", samples: 1u32, device: "AUTO", engine: "WORKBENCH" }
+    let wf = baku.Film { width: "#)
+        out.push("${width}u32")
+        out.push(r#", height: "#)
+        out.push("${height}u32")
+        out.push(r#", samples: 1u32, device: "AUTO", engine: "WIREFRAME" }
+    let exr_opts = baku.ExrOptions { passes: "beauty", denoise: false, transparent_film: false }
+    s.render(wb, "film_wb.png", 1u32)?
+    s.render(wf, "film_wf.png", 1u32)?
+    s.render_exr(wb, 1u32, exr_opts, "film_wb.exr")?
+    s.render_exr(wf, 1u32, exr_opts, "film_wf.exr")?
+"#)
+    }
+    out.push("}\n")
+    out
+}
+
+/// Deterministic animated physics workload combining ba-links, SoftSolver,
+/// and optional GPU cloth.
+pub fn physics_blood(
+    frames: u32,
+    include_softbody: bool,
+    include_gpu_cloth: bool,
+    save_blend: Option<str>,
+    verify_prefix: Option<str>,
+) -> str {
+    let end = std.num.max(frames, 2u32)
+    let sim_frames = end + 1u32
+    let out = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_engine("CYCLES")?
+    s.frame_range(1i32, "#
+    out.push("${end}i32)?\n")
+    out.push(r#"    s.sky(0.07, 0.09, 0.13)?
+    let _ = s.light(baku.area(260.0, 2.4).at(2.4, -3.6, 4.2).look_at(0.0, 0.0, 0.8))?
+    let _ = s.light(baku.point(180.0, 0.3).at(-2.8, -2.0, 2.5))?
+
+    let floor_mat = s.material("Floor", baku.pbr(0.26, 0.28, 0.31, 0.0, 0.78))?
+    let ramp_mat = s.material("Ramp", baku.pbr(0.42, 0.44, 0.48, 0.2, 0.55))?
+    let bead_mat = s.material("ChainBead", baku.pbr(0.88, 0.58, 0.14, 0.65, 0.28))?
+    let bob_mat = s.material("PendulumBob", baku.pbr(0.86, 0.18, 0.12, 0.2, 0.32))?
+
+    let floor = s.plane("Floor", 10.0, 10.0)?.at(0.0, 0.0, 0.0)?.mat(floor_mat)?
+
+    // Visible deck matching the ba-links one-sided triangle-mesh collider (z = 0.55).
+    let col_verts: [f32; 12] = [
+        -2.0, -1.5, 0.55,
+         2.0, -1.5, 0.55,
+         2.0,  1.5, 0.55,
+        -2.0,  1.5, 0.55,
+    ]
+    let col_tris: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let _ = s.box("Deck", 2.8, 1.4, 0.08)?.at(0.0, 0.0, 0.51)?.mat(ramp_mat)?
+
+    // 6-node horizontal rod/chain starting at (-0.3, 0, 1.55) -> (0.7, 0, 1.55).
+    let rest_nodes: [f32; 18] = [
+        -0.30, 0.0, 1.55,
+        -0.10, 0.0, 1.55,
+         0.10, 0.0, 1.55,
+         0.30, 0.0, 1.55,
+         0.50, 0.0, 1.55,
+         0.70, 0.0, 1.55,
+    ]
+    let rods: [baku.LinksRod; 1] = [baku.LinksRod {
+        first: 0u32,
+        count: 6u32,
+        closed: 0u32,
+        collide: 1u32,
+        radius: 0.045,
+        kg_m: 0.25,
+        stretch_n: 8000.0,
+        bend: 0.015,
+        damping: 0.25,
+        layer: 1i32,
+    }]
+    let bodies: [baku.LinksBody; 1] = [baku.LinksBody {
+        mass: 0.45,
+        com: [0.0, 0.0, 0.0],
+        inertia: [0.004, 0.004, 0.004, 0.0, 0.0, 0.0],
+        first_point: 0u32,
+        point_count: 0u32,
+        collide: 1u32,
+        layer: 1i32,
+        friction: [0.35, 0.35],
+        damping: [0.2, 0.2],
+        radius: 0.11,
+        kinematic: 0u32,
+    }]
+    let body_points: Vec<f32> = []
+    let joints: [baku.LinksJoint; 2] = [
+        baku.LinksJoint {
+            kind: baku.BA_JOINT_POINT,
+            a_kind: baku.BA_LINK_WORLD,
+            a: 0u32,
+            b_kind: baku.BA_LINK_NODE,
+            b: 0u32,
+            a_at: [-0.30, 0.0, 1.55],
+            b_at: [0.0, 0.0, 0.0],
+        },
+        baku.LinksJoint {
+            kind: baku.BA_JOINT_POINT,
+            a_kind: baku.BA_LINK_NODE,
+            a: 5u32,
+            b_kind: baku.BA_LINK_BODY,
+            b: 0u32,
+            a_at: [0.0, 0.0, 0.0],
+            b_at: [-0.14, 0.0, 0.0],
+        },
+    ]
+    let colliders: [baku.LinksCollider; 1] = [baku.LinksCollider {
+        first_vertex: 0u32,
+        vertex_count: 4u32,
+        first_triangle: 0u32,
+        triangle_count: 2u32,
+        group: 1u32,
+        layer: 0i32,
+        thickness: 0.01,
+        friction: 0.35,
+        depth: 0.25,
+        face_groups: baku.BA_LINKS_NO_FACE_GROUPS,
+    }]
+    let face_groups: Vec<u32> = []
+    let solver = baku.Links.new(rest_nodes, rods, bodies, body_points, joints, colliders, col_tris, face_groups)?
+    let init_pose: [f32; 7] = [0.84, 0.0, 1.55, 0.0, 0.0, 0.0, 1.0]
+    solver.pose(rest_nodes, init_pose)?
+
+    let b0 = s.sphere("Bead0", 0.09, 12u32)?.at(-0.30, 0.0, 1.55)?.mat(bead_mat)?
+    let b1 = s.sphere("Bead1", 0.09, 12u32)?.at(-0.10, 0.0, 1.55)?.mat(bead_mat)?
+    let b2 = s.sphere("Bead2", 0.09, 12u32)?.at( 0.10, 0.0, 1.55)?.mat(bead_mat)?
+    let b3 = s.sphere("Bead3", 0.09, 12u32)?.at( 0.30, 0.0, 1.55)?.mat(bead_mat)?
+    let b4 = s.sphere("Bead4", 0.09, 12u32)?.at( 0.50, 0.0, 1.55)?.mat(bead_mat)?
+    let b5 = s.sphere("Bead5", 0.09, 12u32)?.at( 0.70, 0.0, 1.55)?.mat(bead_mat)?
+    let bob = s.box("Bob", 0.26, 0.26, 0.26)?.at(0.84, 0.0, 1.55)?.mat(bob_mat)?
+
+    let step_cfg = baku.LinksStep {
+        substeps: 8u32,
+        settle: 0u32,
+        dt: 0.041666668,
+        gravity: [0.0, 0.0, -9.81],
+        wind: [-0.8, 0.0, 0.0],
+    }
+    let targets: Vec<f32> = []
+    let out_nodes: Vec<f32> = Vec.filled(18u64, 0.0)
+    let out_quats: Vec<f32> = []
+    let out_poses: Vec<f32> = Vec.filled(7u64, 0.0)
+
+    for frame in 1u32.."#)
+    out.push("${sim_frames}u32 {\n")
+    out.push(r#"        let _stats = solver.step(step_cfg, col_verts, targets)?
+        solver.read(mut out_nodes, mut out_quats, mut out_poses)?
+        let _ = b0.key_loc(frame, out_nodes[0], out_nodes[1], out_nodes[2])?
+        let _ = b1.key_loc(frame, out_nodes[3], out_nodes[4], out_nodes[5])?
+        let _ = b2.key_loc(frame, out_nodes[6], out_nodes[7], out_nodes[8])?
+        let _ = b3.key_loc(frame, out_nodes[9], out_nodes[10], out_nodes[11])?
+        let _ = b4.key_loc(frame, out_nodes[12], out_nodes[13], out_nodes[14])?
+        let _ = b5.key_loc(frame, out_nodes[15], out_nodes[16], out_nodes[17])?
+        let _ = bob.key_loc(frame, out_poses[0], out_poses[1], out_poses[2])?
+    }
+    solver.free()?
+
+    let cam_cfg = baku.camera(38.0).at(0.1, -4.4, 1.55).look_at(0.0, 0.0, 0.95)
+    let _ = s.add_camera("Camera", cam_cfg)?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Physics",
+        camera: cam_cfg,
+    })?
+    s.frame(1u32)?
+"#)
+    if save_blend is .Some(path) {
+        let lit = blood_escape(path)
+        out.push(r#"    s.save_blend_ex("#)
+        out.push(lit)
+        out.push(r#", baku.SaveBlendOptions {
+        relative_remap: true,
+        autopack: false,
+        compress: false,
+        copy: false,
+    })?
+"#)
+    }
+    if include_softbody {
+        out.push(r#"    let soft_mat = s.material("SoftJelly", baku.pbr(0.18, 0.78, 0.56, 0.0, 0.25))?
+    let soft_pts: [f32; 24] = [
+        -0.25, -0.25, -0.25,
+         0.25, -0.25, -0.25,
+         0.25,  0.25, -0.25,
+        -0.25,  0.25, -0.25,
+        -0.25, -0.25,  0.25,
+         0.25, -0.25,  0.25,
+         0.25,  0.25,  0.25,
+        -0.25,  0.25,  0.25,
+    ]
+    let soft_tris: [u32; 36] = [
+        0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+        2u32, 3u32, 7u32, 2u32, 7u32, 6u32,
+        3u32, 0u32, 4u32, 3u32, 4u32, 7u32,
+    ]
+    let soft_pins: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    let soft_cols: [u32; 1] = [floor.id]
+    let blob = s.mesh("SoftBlob", soft_pts, soft_tris)?.at(-1.05, -0.15, 1.15)?.mat(soft_mat)?
+    let _ = blob.soft_body(
+        baku.Cloth { frames: "#)
+        out.push("${sim_frames}u32")
+        out.push(r#", fps: 24.0, substeps: 8u32, iterations: 1u32 },
+        baku.SoftBody { resolution: 5u32, material: 4u32 },
+        soft_pins,
+        soft_cols,
+    )?
+"#)
+    }
+    if include_gpu_cloth {
+        out.push(r#"    let cloth_mat = s.material("Banner", baku.pbr(0.22, 0.42, 0.90, 0.0, 0.65))?
+    let c_pts: Vec<f32> = []
+    let c_tris: Vec<u32> = []
+    let c_pins: Vec<f32> = []
+    let n = 6u32
+    for r in 0u32..n {
+        for c in 0u32..n {
+            let x = 0.95 + (c.to_f32() / 5.0) * 0.65
+            let z = 1.65 - (r.to_f32() / 5.0) * 0.65
+            c_pts.push(x)
+            c_pts.push(0.25)
+            c_pts.push(z)
+            c_pins.push(if r == 0u32 { 1.0 } else { 0.0 })
+            if r + 1u32 < n && c + 1u32 < n {
+                let a = r * n + c
+                let b = a + 1u32
+                let d = a + n
+                let e = d + 1u32
+                c_tris.push(a)
+                c_tris.push(d)
+                c_tris.push(e)
+                c_tris.push(a)
+                c_tris.push(e)
+                c_tris.push(b)
+            }
+        }
+    }
+    let c_cols: [u32; 1] = [floor.id]
+    let banner = s.mesh("ClothBanner", c_pts, c_tris)?.mat(cloth_mat)?
+    let _ = banner.cloth(
+        baku.Cloth { frames: "#)
+        out.push("${sim_frames}u32")
+        out.push(r#", fps: 24.0, wind: [-1.5, -0.8, 0.0], substeps: 8u32, iterations: 1u32 },
+        c_pins,
+        c_cols,
+    )?
+"#)
+    }
+    if verify_prefix is .Some(prefix) {
+        let p1 = blood_escape("${prefix}_f1.png")
+        let p2 = blood_escape("${prefix}_fend.png")
+        out.push(r#"    let vf = baku.Film { width: 128u32, height: 96u32, samples: 1u32, device: "CPU", engine: "WORKBENCH" }
+    s.render(vf, "#)
+        out.push(p1)
+        out.push(r#", 1u32)?
+    s.render(vf, "#)
+        out.push(p2)
+        out.push(r#", "#)
+        out.push("${end}u32)?\n")
+    }
+    out.push("}\n")
+    out
+}

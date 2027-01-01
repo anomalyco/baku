@@ -1,0 +1,602 @@
+namespace ba_cloth_gpu.garment
+
+// Inputs of the garment simulation. SI units, world space.
+
+/// Default physical stiffness (N/m for an isolated vertex, N/m per metre along a
+/// pinned edge) when `Garment.pins` has a soft weight in `(0, 1)` and
+/// `Garment.pin_stiffness` is empty. Scaled by `w / (1 - w)`.
+pub const DEFAULT_PIN_STIFFNESS: f32 = 400.0f32
+/// Default physical stiffness per area (N/m per m²) for a 2D soft-pinned patch
+/// when `Garment.pin_stiffness` is empty. Scaled by `w / (1 - w)`.
+pub const DEFAULT_PIN_AREA_STIFFNESS: f32 = 20000.0f32
+
+/// One fabric. Values are measured properties of the cloth, never of the mesh
+/// or the time step: refining a pattern does not change how it drapes.
+@derive(Eq, Show)
+pub struct Material {
+    pub name: str
+    /// Mass per area, kg/m².
+    pub kg_m2: f32
+    /// Tension and compression stiffness along warp and weft, N/m.
+    pub stretch: [f32; 2]
+    /// In-plane shear stiffness, N/m.
+    pub shear: f32
+    /// Coupling between warp and weft strain, from 0 to below 0.5.
+    pub poisson: f32
+    /// Strain at which warp and weft stop giving, such as 0.01.
+    pub max_stretch: [f32; 2]
+    /// Bending rigidity along warp, weft and bias, N·m. Bias is at least a quarter
+    /// of warp plus weft, which is what threads give that turn freely.
+    pub bend: [f32; 3]
+    /// Relative growth of bending rigidity with squared curvature, m².
+    pub bend_hardening: f32
+    /// Fold angle in radians, over 1 cm of cloth, past which a fold starts to
+    /// stay. Infinity never creases.
+    pub crease_angle: f32
+    /// Share of the excess fold angle that stays, 1/s.
+    pub crease_rate: f32
+    /// Internal damping times of stretching and bending, s.
+    pub damping: [f32; 2]
+    /// Thickness of one layer, m.
+    pub thickness: f32
+    /// Static and kinetic Coulomb friction, cloth on cloth.
+    pub friction: [f32; 2]
+    /// Static and kinetic Coulomb friction, cloth on bodies.
+    pub body_friction: [f32; 2]
+    /// Drag coefficients across and along the surface, and lift. They count per
+    /// area of cloth, both sides together.
+    pub drag: f32
+    pub skin_drag: f32
+    pub lift: f32
+}
+
+/// The shape in which the cloth carries no in-plane strain.
+pub enum Rest {
+    /// The given mesh itself. `warp` is projected onto every triangle.
+    Shape { positions: Vec<[f32; 3]>, warp: [f32; 3] },
+    /// Flat sewing pattern in metres, three corners per triangle, x along the
+    /// weft and y along the warp.
+    Pattern { corners: Vec<[[f32; 2]; 3]> },
+}
+
+/// Fold angles the cloth returns to when nothing acts on it.
+@derive(Copy, Eq, Show)
+pub enum RestFold {
+    Flat,
+    /// The angles of `Rest.Shape`, or of the starting pose for a pattern.
+    FromShape,
+}
+
+/// A pressed fold: pleat, trouser crease, collar or lapel roll line.
+@derive(Copy, Show)
+pub struct Crease {
+    pub edge: [u32; 2]
+    /// Signed fold angle in radians, 0 flat, positive where the cloth bends away
+    /// from the front of its triangles (a ridge), negative in a valley.
+    pub angle: f32
+    /// Bending rigidity relative to the fabric across this edge.
+    pub stiffness: f32
+}
+
+/// Vertices sewn together in pairs. Zero frames from frame 0 start closed.
+///
+/// The edges draw together from `start_frame` on and meet after `frames`. From
+/// then on they are one row of vertices. Where one edge is longer than the
+/// other, it is gathered into it. A pair that something holds apart stays open,
+/// see `Simulation.open_seams`.
+pub struct Seam {
+    pub pairs: Vec<[u32; 2]>
+    pub start_frame: u32
+    pub frames: u32
+}
+
+/// Air held by a closed set of triangles, such as a quilted pocket of a puffer.
+/// Edges joined by seams count as closed. The triangles may be wound either way;
+/// where they enclose nothing at the start, the first one faces out.
+@derive(Show)
+pub struct Chamber {
+    pub triangles: Vec<u32>
+    /// Overpressure at the starting volume, Pa.
+    pub pressure: f32
+    /// Keeps pressure times volume: squeezing raises the pressure.
+    pub sealed: bool
+}
+
+/// Anchors a cloth vertex to a barycentric point on a body triangle, with
+/// separate physical stiffnesses along the triangle normal and tangent plane.
+@derive(Copy, Eq, Show)
+pub struct Attachment {
+    /// Vertex index within the owning garment.
+    pub vertex: u32
+    /// Index of the body in the simulation's body slice.
+    pub body: u32
+    /// Triangle index within that body.
+    pub triangle: u32
+    /// Barycentric weights on the body triangle (sum to 1).
+    pub barycentric: [f32; 3]
+    /// Signed rest offset along the body triangle's unit normal, m.
+    pub offset: f32
+    /// Stiffness along the body triangle normal, N/m.
+    pub normal_stiffness: f32
+    /// Stiffness in the body triangle's tangent (sliding) plane, N/m.
+    pub tangent_stiffness: f32
+}
+
+/// Connects a vertex of one garment to a vertex or edge point of the same or
+/// another garment with a physical spring (or rigid link when `stiffness` is
+/// `std.f32.INFINITY`). Set `vertex_b[0] == vertex_b[1]` (or `t == 0.0`) for a
+/// vertex-to-vertex tie.
+@derive(Copy, Eq, Show)
+pub struct Tie {
+    pub garment_a: u32
+    pub vertex_a: u32
+    pub garment_b: u32
+    pub vertex_b: [u32; 2]
+    /// Interpolation parameter along `vertex_b[0] -> vertex_b[1]`, in `[0, 1]`.
+    pub t: f32
+    /// Target distance between the two points, m (0 pulls them together).
+    pub rest_length: f32
+    /// Physical stiffness, N/m (`std.f32.INFINITY` for a rigid distance link).
+    pub stiffness: f32
+}
+
+pub struct Garment {
+    pub name: str
+    /// Starting pose in the world.
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub rest: Rest
+    pub folds: RestFold
+    pub materials: Vec<Material>
+    /// One material per triangle. Empty uses the first everywhere.
+    pub triangle_material: Vec<u32>
+    /// Worn order. A higher layer stays outside every lower one.
+    pub layer: u32
+    /// Optional worn-order layer per triangle (for panels such as collars or
+    /// cuffs within one garment). Empty uses `layer` everywhere.
+    pub triangle_layer: Vec<u32>
+    /// Optional generic part ID per triangle for `Config.disabled_collisions`.
+    /// Empty uses 0 everywhere.
+    pub triangle_part: Vec<u32>
+    /// 1 follows the frame's target, 0 is free, between is a soft hold. Empty is free.
+    pub pins: Vec<f32>
+    /// Optional explicit physical soft-pin stiffness per vertex, N/m
+    /// (`std.f32.INFINITY` acts as a hard pin). Empty derives mesh-independent
+    /// stiffness from `pins`.
+    pub pin_stiffness: Vec<f32>
+    /// Rest size of elastic and ribbing per vertex along warp and weft: 0.8
+    /// pulls in by 20 %. Empty is 1.
+    pub elastic: Vec<[f32; 2]>
+    /// Bending rigidity multiplier per vertex, such as interfacing. Empty is 1.
+    pub stiffness: Vec<f32>
+    pub creases: Vec<Crease>
+    pub seams: Vec<Seam>
+    pub chambers: Vec<Chamber>
+    pub attachments: Vec<Attachment>
+}
+
+/// Wind with travelling gusts and divergence-free eddies.
+@derive(Copy, Eq, Show)
+pub struct Wind {
+    pub velocity: [f32; 3]
+    /// Gusts of one to four seconds: rms change of the speed, relative to the mean.
+    pub gust: f32
+    /// Eddies: rms velocity in each direction, relative to the mean speed. Open
+    /// ground has about 0.15, a street 0.3.
+    pub turbulence: f32
+    /// Size of the largest eddy, m.
+    pub eddy: f32
+    pub seed: u32
+}
+
+/// A body the cloth collides with. Its vertices move, its triangles stay the same.
+pub struct Body {
+    pub name: str
+    pub positions: Vec<[f32; 3]>
+    /// Counter-clockwise seen from outside.
+    pub triangles: Vec<[u32; 3]>
+    /// Multiplies the body friction of the fabric.
+    pub friction: f32
+    /// Distance kept between this surface and the cloth, m.
+    pub gap: f32
+}
+
+pub struct Config {
+    pub fps: f32
+    pub gravity: [f32; 3]
+    /// kg/m³.
+    pub air_density: f32
+    pub wind: Wind
+    /// Substeps per frame. `.None` picks them from the speed and the mesh.
+    pub substeps: Option<u32>
+    /// Loss of velocity to the surroundings, 1/s. Air drag is separate.
+    pub damping: f32
+    pub self_collision: bool
+    /// Generic vertex-to-vertex or vertex-to-edge ties across garments.
+    pub ties: Vec<Tie>
+    /// Unordered pairs of `Garment.triangle_part` IDs that skip cloth-cloth
+    /// collision (including `[p, p]` to disable self-collision within part `p`).
+    pub disabled_collisions: Vec<[u32; 2]>
+    /// Maximum wait for a single GPU read-back, in nanoseconds.
+    /// `.None` waits without a deadline.
+    pub timeout_ns: Option<u64> = .None
+    /// Optional cooperative cancellation predicate checked before and during GPU waits.
+    pub cancel: Option<fn() -> bool> = .None
+}
+
+/// What changes during one frame. Vectors cover all garments or bodies in order.
+pub struct Frame {
+    /// Pin targets at the end of the frame, one per cloth vertex. Empty keeps the last.
+    pub targets: Vec<[f32; 3]>
+    /// Body vertices at the end of the frame. Empty keeps the last.
+    pub bodies: Vec<[f32; 3]>
+    /// Replaces the wind from this frame on.
+    pub wind: Option<Wind>
+}
+
+pub fn Wind.default() -> Wind {
+    Wind {
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        gust: 0.0f32,
+        turbulence: 0.0f32,
+        eddy: 0.5f32,
+        seed: 1u32,
+    }
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        fps: 24.0f32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        air_density: 1.2f32,
+        wind: Wind.default(),
+        substeps: .None,
+        damping: 0.0f32,
+        self_collision: true,
+        ties: Vec.new<Tie>(),
+        disabled_collisions: Vec.new<[u32; 2]>(),
+        timeout_ns: .None,
+        cancel: .None,
+    }
+}
+
+pub fn Frame.default() -> Frame {
+    Frame {
+        targets: Vec.new<[f32; 3]>(),
+        bodies: Vec.new<[f32; 3]>(),
+        wind: .None,
+    }
+}
+
+priv fn gt_finite_nonneg(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32
+}
+
+priv fn gt_finite_pos(v: f32) -> bool {
+    std.f32.is_finite(v) && v > 0.0f32
+}
+
+priv fn gt_material_problem(m: Material) -> Option<str> {
+    let warp = m.stretch[0u64]
+    let weft = m.stretch[1u64]
+    if !gt_finite_pos(m.kg_m2)
+        || !gt_finite_pos(warp)
+        || !gt_finite_pos(weft)
+        || !gt_finite_pos(m.shear)
+        || !gt_finite_pos(m.thickness)
+    {
+        return .Some("fabric '${m.name}' has an invalid value")
+    }
+    for i in 0u64..3u64 {
+        if !gt_finite_nonneg(m.bend[i]) {
+            return .Some("fabric '${m.name}' has an invalid value")
+        }
+    }
+    for i in 0u64..2u64 {
+        if !gt_finite_nonneg(m.damping[i])
+            || !gt_finite_nonneg(m.max_stretch[i])
+            || !gt_finite_nonneg(m.friction[i])
+            || !gt_finite_nonneg(m.body_friction[i])
+        {
+            return .Some("fabric '${m.name}' has an invalid value")
+        }
+    }
+    if !gt_finite_nonneg(m.bend_hardening)
+        || !gt_finite_nonneg(m.crease_rate)
+        || !gt_finite_nonneg(m.drag)
+        || !gt_finite_nonneg(m.skin_drag)
+        || !gt_finite_nonneg(m.lift)
+    {
+        return .Some("fabric '${m.name}' has an invalid value")
+    }
+    if !(m.crease_angle >= 0.0f32) {
+        return .Some("fabric '${m.name}' has an invalid value")
+    }
+    if !(m.poisson >= 0.0f32 && m.poisson < 0.5f32) {
+        return .Some("fabric '${m.name}' has an invalid value")
+    }
+    let bend_warp = m.bend[0u64]
+    let bend_weft = m.bend[1u64]
+    let bias = m.bend[2u64]
+    if bias < 0.2499f32 * (bend_warp + bend_weft) {
+        return .Some("fabric '${m.name}' bends more easily along the bias than its threads allow")
+    }
+    .None
+}
+
+pub fn Material.validate(m: Material) fails { ba_cloth_gpu.Error } {
+    if gt_material_problem(m) is .Some(msg) {
+        fail ba_cloth_gpu.err(msg)
+    }
+}
+
+pub fn Material.duplicate(m: Material) -> Material {
+    m.clone()
+}
+
+pub fn Wind.validate(w: Wind) fails { ba_cloth_gpu.Error } {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(w.velocity[i]) {
+            fail ba_cloth_gpu.err("invalid wind")
+        }
+    }
+    if !(std.f32.is_finite(w.gust) && w.gust >= 0.0f32)
+        || !(std.f32.is_finite(w.turbulence) && w.turbulence >= 0.0f32)
+        || !(std.f32.is_finite(w.eddy) && w.eddy > 0.0f32)
+    {
+        fail ba_cloth_gpu.err("invalid wind")
+    }
+}
+
+pub fn Config.validate(c: Config) fails { ba_cloth_gpu.Error } {
+    c.wind.validate()?
+    let gravity_finite = std.f32.is_finite(c.gravity[0u64])
+        && std.f32.is_finite(c.gravity[1u64])
+        && std.f32.is_finite(c.gravity[2u64])
+    if !(std.f32.is_finite(c.fps) && c.fps > 0.0f32)
+        || c.substeps is .Some(0u32)
+        || !gravity_finite
+        || !(c.damping >= 0.0f32 && c.air_density >= 0.0f32)
+    {
+        fail ba_cloth_gpu.err("invalid cloth settings")
+    }
+    for tie in c.ties {
+        if !(tie.t >= 0.0f32 && tie.t <= 1.0f32)
+            || !(std.f32.is_finite(tie.rest_length) && tie.rest_length >= 0.0f32)
+            || !(tie.stiffness >= 0.0f32)
+        {
+            fail ba_cloth_gpu.err("invalid garment tie")
+        }
+    }
+}
+
+pub fn Config.validate_with(c: Config, garments: [Garment], bodies: [Body]) fails { ba_cloth_gpu.Error } {
+    c.validate()?
+    for tie in c.ties {
+        if tie.garment_a.to_u64() >= garments.len()
+            || tie.garment_b.to_u64() >= garments.len()
+        {
+            fail ba_cloth_gpu.err("garment tie names an unknown garment")
+        }
+        let ga = garments[tie.garment_a.to_u64()]
+        let gb = garments[tie.garment_b.to_u64()]
+        if tie.vertex_a.to_u64() >= ga.positions.len()
+            || tie.vertex_b[0u64].to_u64() >= gb.positions.len()
+            || tie.vertex_b[1u64].to_u64() >= gb.positions.len()
+        {
+            fail ba_cloth_gpu.err("garment tie names an unknown vertex")
+        }
+    }
+    for g in garments {
+        for a in g.attachments {
+            if a.body.to_u64() >= bodies.len() {
+                fail ba_cloth_gpu.err("garment '${g.name}': attachment names an unknown body")
+            }
+            let body = bodies[a.body.to_u64()]
+            if a.triangle.to_u64() >= body.triangles.len() {
+                fail ba_cloth_gpu.err("garment '${g.name}': attachment names an unknown body triangle")
+            }
+        }
+    }
+}
+
+pub fn Body.validate(b: Body) fails { ba_cloth_gpu.Error } {
+    ba_cloth_gpu.check_points(b.positions, b.positions.len())?
+    ba_cloth_gpu.check_faces(b.triangles, b.positions.len())?
+    if !(b.friction >= 0.0f32 && b.gap >= 0.0f32) {
+        fail ba_cloth_gpu.err("body '${b.name}' has an invalid value")
+    }
+}
+
+pub fn Garment.new(
+    name: str,
+    positions: Vec<[f32; 3]>,
+    triangles: Vec<[u32; 3]>,
+    material: Material,
+) -> Garment {
+    Garment {
+        name: name.clone(),
+        rest: Rest.Shape {
+            positions: positions.clone(),
+            warp: [0.0f32, 0.0f32, 1.0f32],
+        },
+        positions: positions.clone(),
+        triangles: triangles.clone(),
+        folds: RestFold.FromShape,
+        materials: [material.clone()],
+        triangle_material: Vec.new<u32>(),
+        layer: 0u32,
+        triangle_layer: Vec.new<u32>(),
+        triangle_part: Vec.new<u32>(),
+        pins: Vec.new<f32>(),
+        pin_stiffness: Vec.new<f32>(),
+        elastic: Vec.new<[f32; 2]>(),
+        stiffness: Vec.new<f32>(),
+        creases: Vec.new<Crease>(),
+        seams: Vec.new<Seam>(),
+        chambers: Vec.new<Chamber>(),
+        attachments: Vec.new<Attachment>(),
+    }
+}
+
+pub fn Garment.validate(g: Garment) fails { ba_cloth_gpu.Error } {
+    if gt_garment_problem(g) is .Some(what) {
+        fail ba_cloth_gpu.err("garment '${g.name}': ${what}")
+    }
+}
+
+priv fn gt_garment_problem(g: Garment) -> Option<str> {
+    let n: u64 = g.positions.len()
+    let m: u64 = g.triangles.len()
+    if n == 0u64 || m == 0u64 {
+        return .Some("needs vertices and triangles")
+    }
+    try {
+        ba_cloth_gpu.check_points(g.positions, n)?
+        ba_cloth_gpu.check_faces(g.triangles, n)?
+    } catch {
+        e => { return .Some(e.message.clone()) }
+    }
+    if g.pins.len() != 0u64 && g.pins.len() != n {
+        return .Some("pins needs one value per vertex")
+    }
+    if g.pin_stiffness.len() != 0u64 && g.pin_stiffness.len() != n {
+        return .Some("pin_stiffness needs one value per vertex")
+    }
+    if g.elastic.len() != 0u64 && g.elastic.len() != n {
+        return .Some("elastic needs one value per vertex")
+    }
+    if g.stiffness.len() != 0u64 && g.stiffness.len() != n {
+        return .Some("stiffness needs one value per vertex")
+    }
+    for i in 0u64..g.pins.len() {
+        let p: f32 = g.pins[i]
+        if !(p >= 0.0f32 && p <= 1.0f32) {
+            return .Some("pin weights go from 0 to 1")
+        }
+    }
+    for i in 0u64..g.pin_stiffness.len() {
+        let k: f32 = g.pin_stiffness[i]
+        if !(k >= 0.0f32) {
+            return .Some("pin stiffness must be non-negative")
+        }
+    }
+    if g.triangle_layer.len() != 0u64 && g.triangle_layer.len() != m {
+        return .Some("triangle layers do not match its triangles")
+    }
+    if g.triangle_part.len() != 0u64 && g.triangle_part.len() != m {
+        return .Some("triangle parts do not match its triangles")
+    }
+    for i in 0u64..g.elastic.len() {
+        if !gt_finite_pos(g.elastic[i][0u64]) || !gt_finite_pos(g.elastic[i][1u64]) {
+            return .Some("elastic and stiffness must be positive")
+        }
+    }
+    for i in 0u64..g.stiffness.len() {
+        if !gt_finite_pos(g.stiffness[i]) {
+            return .Some("elastic and stiffness must be positive")
+        }
+    }
+    let kinds = g.materials.len()
+    if kinds == 0u64 {
+        return .Some("needs a material")
+    }
+    if g.triangle_material.len() != 0u64 {
+        if g.triangle_material.len() != m {
+            return .Some("triangle materials do not match its triangles")
+        }
+        for i in 0u64..g.triangle_material.len() {
+            if g.triangle_material[i].to_u64() >= kinds {
+                return .Some("triangle materials do not match its triangles")
+            }
+        }
+    }
+    for i in 0u64..kinds {
+        if gt_material_problem(g.materials[i]) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    match g.rest {
+        .Shape { positions, warp } => {
+            try {
+                ba_cloth_gpu.check_points(positions, n)?
+            } catch {
+                ba_cloth_gpu.Error { .. } => { return .Some("the rest shape does not match its vertices") }
+            }
+            let warp_bad = false
+            let warp_zero = true
+            for j in 0u64..3u64 {
+                if !std.f32.is_finite(warp[j]) {
+                    warp_bad = true
+                }
+                if warp[j] != 0.0f32 {
+                    warp_zero = false
+                }
+            }
+            if warp_bad || warp_zero {
+                return .Some("the warp direction is empty")
+            }
+        }
+        .Pattern { corners } => {
+            if corners.len() != m {
+                return .Some("the pattern does not match its triangles")
+            }
+            for i in 0u64..corners.len() {
+                for j in 0u64..3u64 {
+                    for k in 0u64..2u64 {
+                        if !std.f32.is_finite(corners[i][j][k]) {
+                            return .Some("the pattern does not match its triangles")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..g.creases.len() {
+        let c: Crease = g.creases[i]
+        if c.edge[0u64].to_u64() >= n
+            || c.edge[1u64].to_u64() >= n
+            || !std.f32.is_finite(c.angle)
+            || !(c.stiffness > 0.0f32)
+        {
+            return .Some("invalid crease ${c.edge[0u64]}-${c.edge[1u64]}")
+        }
+    }
+    for i in 0u64..g.seams.len() {
+        let seam = g.seams[i]
+        for j in 0u64..seam.pairs.len() {
+            let a: u32 = seam.pairs[j][0u64]
+            let b: u32 = seam.pairs[j][1u64]
+            if a == b || a.to_u64() >= n || b.to_u64() >= n {
+                return .Some("invalid seam ${a}-${b}")
+            }
+        }
+    }
+    for i in 0u64..g.chambers.len() {
+        let ch = g.chambers[i]
+        if !std.f32.is_finite(ch.pressure) {
+            return .Some("invalid air chamber")
+        }
+        for j in 0u64..ch.triangles.len() {
+            if ch.triangles[j].to_u64() >= m {
+                return .Some("invalid air chamber")
+            }
+        }
+    }
+    for i in 0u64..g.attachments.len() {
+        let a: Attachment = g.attachments[i]
+        let sum: f32 = a.barycentric[0u64] + a.barycentric[1u64] + a.barycentric[2u64]
+        if a.vertex.to_u64() >= n
+            || !std.f32.is_finite(a.barycentric[0u64])
+            || !std.f32.is_finite(a.barycentric[1u64])
+            || !std.f32.is_finite(a.barycentric[2u64])
+            || std.f32.abs(sum - 1.0f32) > 0.01f32
+            || !std.f32.is_finite(a.offset)
+            || !(std.f32.is_finite(a.normal_stiffness) && a.normal_stiffness >= 0.0f32)
+            || !(std.f32.is_finite(a.tangent_stiffness) && a.tangent_stiffness >= 0.0f32)
+        {
+            return .Some("invalid attachment on vertex ${a.vertex}")
+        }
+    }
+    .None
+}

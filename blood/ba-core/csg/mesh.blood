@@ -1,0 +1,306 @@
+/// Watertight triangle mesh validation, topology queries, measures and transforms.
+namespace ba_core.csg
+
+@derive(Copy, Eq, Hash)
+priv struct MeshDirectedEdgeKey {
+    priv a: u32 = 0
+    priv b: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MeshTriangleKey {
+    priv a: u32 = 0
+    priv b: u32 = 0
+    priv c: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MeshLinkKey {
+    priv center: u32 = 0
+    priv source: u32 = 0
+}
+
+priv fn undirected_edge_key(u: u32, v: u32) -> MeshDirectedEdgeKey {
+    if u <= v { MeshDirectedEdgeKey { a: u, b: v } } else { MeshDirectedEdgeKey { a: v, b: u } }
+}
+
+priv fn sorted_triangle_vertices(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let x = a
+    let y = b
+    let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    (x, y, z)
+}
+
+priv fn triangle_mesh_structure_error(m: Mesh) -> Option<Error> {
+    let n = m.positions.len()
+    let i: u64 = 0
+    while i < n {
+        let p: Vec3 = m.positions[i]
+        if !p.is_finite() { return .Some(Error.NonFinite) }
+        i += 1
+    }
+    let seen: Map<MeshTriangleKey, bool> = Map.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        if a.to_u64() >= n { return .Some(Error.InvalidIndex { at: t, index: a }) }
+        if b.to_u64() >= n { return .Some(Error.InvalidIndex { at: t, index: b }) }
+        if c.to_u64() >= n { return .Some(Error.InvalidIndex { at: t, index: c }) }
+        if a == b || b == c || a == c { return .Some(Error.DegenerateTriangle { at: t }) }
+        let pa: Vec3 = m.positions[a.to_u64()]
+        let pb: Vec3 = m.positions[b.to_u64()]
+        let pc: Vec3 = m.positions[c.to_u64()]
+        let normal = pb.sub(pa).cross(pc.sub(pa))
+        if normal.x == 0.0 && normal.y == 0.0 && normal.z == 0.0 {
+            return .Some(Error.DegenerateTriangle { at: t })
+        }
+        let (ka, kb, kc) = sorted_triangle_vertices(a, b, c)
+        let key = MeshTriangleKey { a: ka, b: kb, c: kc }
+        if seen.contains(key) { return .Some(Error.DuplicateTriangle { at: t }) }
+        seen.insert(key, true)
+        t += 1
+    }
+    .None
+}
+
+/// Creates an empty mesh with no vertices or triangles.
+pub fn Mesh.new() -> Mesh {
+    Mesh { positions: Vec.new(), triangles: Vec.new() }
+}
+
+/// Builds a mesh from positions and triangles after checking finiteness, indices, area and
+/// duplicate faces; topology is not required to be closed.
+pub fn Mesh.from_triangles(move positions: Vec<Vec3>, move triangles: Vec<[u32; 3]>) -> Mesh fails { Error } {
+    let mesh = Mesh { positions, triangles }
+    if triangle_mesh_structure_error(mesh) is .Some(e) { fail e }
+    mesh
+}
+
+/// Validates structural, closedness and 2-manifold requirements; the empty mesh is valid.
+pub fn Mesh.validate(m: Mesh) fails { Error } {
+    if triangle_mesh_structure_error(m) is .Some(e) { fail e }
+    if !m.is_closed() { fail Error.OpenMesh }
+    if !m.is_manifold() { fail Error.NotManifold }
+}
+
+/// Whether every directed half-edge has exactly one opposite twin and no face is invalid.
+pub fn Mesh.is_closed(m: Mesh) -> bool {
+    if triangle_mesh_structure_error(m) is .Some(_) { return false }
+    let counts: Map<MeshDirectedEdgeKey, bool> = Map.new()
+    let keys: Vec<MeshDirectedEdgeKey> = Vec.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let e0 = MeshDirectedEdgeKey { a: a, b: b }
+        let e1 = MeshDirectedEdgeKey { a: b, b: c }
+        let e2 = MeshDirectedEdgeKey { a: c, b: a }
+        if counts.contains(e0) { return false }
+        if counts.contains(e1) { return false }
+        if counts.contains(e2) { return false }
+        counts.insert(e0, true)
+        counts.insert(e1, true)
+        counts.insert(e2, true)
+        keys.push(e0)
+        keys.push(e1)
+        keys.push(e2)
+        t += 1
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        let e: MeshDirectedEdgeKey = keys[i]
+        let twin = MeshDirectedEdgeKey { a: e.b, b: e.a }
+        if !counts.contains(twin) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether the mesh is closed and every incident vertex fan is a single closed cycle.
+pub fn Mesh.is_manifold(m: Mesh) -> bool {
+    if triangle_mesh_structure_error(m) is .Some(_) { return false }
+    if !m.is_closed() { return false }
+    let links: Map<MeshLinkKey, u32> = Map.new()
+    let degree: Map<u32, u64> = Map.new()
+    let first: Map<u32, u32> = Map.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let ka = MeshLinkKey { center: a, source: b }
+        if links.contains(ka) { return false }
+        links.insert(ka, c)
+        let da = degree.lookup(a) ?? 0
+        degree.insert(a, da + 1)
+        if !first.contains(a) { first.insert(a, b) }
+        let kb = MeshLinkKey { center: b, source: c }
+        if links.contains(kb) { return false }
+        links.insert(kb, a)
+        let db = degree.lookup(b) ?? 0
+        degree.insert(b, db + 1)
+        if !first.contains(b) { first.insert(b, c) }
+        let kc = MeshLinkKey { center: c, source: a }
+        if links.contains(kc) { return false }
+        links.insert(kc, b)
+        let dc = degree.lookup(c) ?? 0
+        degree.insert(c, dc + 1)
+        if !first.contains(c) { first.insert(c, a) }
+        t += 1
+    }
+    let vertices = first.keys_view()
+    let i: u64 = 0
+    while i < vertices.len() {
+        let v = vertices[i]
+        let start = first.lookup(v) ?? 0
+        let total = degree.lookup(v) ?? 0
+        let cur = start
+        let steps: u64 = 0
+        loop {
+            let key = MeshLinkKey { center: v, source: cur }
+            let next = links.lookup(key)
+            let .Some(nxt) = next else { return false }
+            cur = nxt
+            steps += 1
+            if cur == start { break }
+            if steps > total { return false }
+        }
+        if steps != total { return false }
+        i += 1
+    }
+    true
+}
+
+/// Euler characteristic `V - E + F` using every listed position and distinct undirected edges.
+pub fn Mesh.euler_characteristic(m: Mesh) -> i64 {
+    let edges: Map<MeshDirectedEdgeKey, bool> = Map.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let k0 = undirected_edge_key(a, b)
+        if !edges.contains(k0) { edges.insert(k0, true) }
+        let k1 = undirected_edge_key(b, c)
+        if !edges.contains(k1) { edges.insert(k1, true) }
+        let k2 = undirected_edge_key(c, a)
+        if !edges.contains(k2) { edges.insert(k2, true) }
+        t += 1
+    }
+    m.positions.len().to_i64() - edges.len().to_i64() + m.triangles.len().to_i64()
+}
+
+/// Signed enclosed volume from the divergence theorem; positive for outward winding.
+pub fn Mesh.signed_volume(m: Mesh) -> f64 {
+    let total: f64 = 0.0
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let p0: Vec3 = m.positions[tri[0].to_u64()]
+        let p1: Vec3 = m.positions[tri[1].to_u64()]
+        let p2: Vec3 = m.positions[tri[2].to_u64()]
+        total += p0.dot(p1.cross(p2))
+        t += 1
+    }
+    total / 6.0
+}
+
+/// Total surface area as the sum of triangle areas.
+pub fn Mesh.surface_area(m: Mesh) -> f64 {
+    let total: f64 = 0.0
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let p0: Vec3 = m.positions[tri[0].to_u64()]
+        let p1: Vec3 = m.positions[tri[1].to_u64()]
+        let p2: Vec3 = m.positions[tri[2].to_u64()]
+        total += p1.sub(p0).cross(p2.sub(p0)).length() * 0.5
+        t += 1
+    }
+    total
+}
+
+/// Bounds of all triangle vertices; `.None` when the mesh has no triangles.
+pub fn Mesh.bounds(m: Mesh) -> Option<Bounds> {
+    if m.triangles.len() == 0 { return .None }
+    let b = Bounds.empty()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        b = b.expand(m.positions[tri[0].to_u64()])
+        b = b.expand(m.positions[tri[1].to_u64()])
+        b = b.expand(m.positions[tri[2].to_u64()])
+        t += 1
+    }
+    .Some(b)
+}
+
+/// Applies `linear.mul_vec(p) + translation` and reverses winding when the determinant is negative.
+pub fn Mesh.transform(m: Mesh, linear: Mat3, translation: Vec3) -> Mesh fails { Error } {
+    let row: u64 = 0
+    while row < 3 {
+        if !std.f64.is_finite(linear.x[row]) || !std.f64.is_finite(linear.y[row]) || !std.f64.is_finite(linear.z[row]) {
+            fail Error.NonFinite
+        }
+        row += 1
+    }
+    if !translation.is_finite() { fail Error.NonFinite }
+    let det = Mat3.det(linear)
+    if det == 0.0 { fail Error.InvalidTransform }
+    let positions: Vec<Vec3> = Vec.new()
+    let i: u64 = 0
+    while i < m.positions.len() {
+        let p: Vec3 = m.positions[i]
+        let q = Mat3.mul_vec(linear, p).add(translation)
+        if !q.is_finite() { fail Error.NonFinite }
+        positions.push(q)
+        i += 1
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        if det < 0.0 {
+            triangles.push([tri[0], tri[2], tri[1]])
+        } else {
+            triangles.push([tri[0], tri[1], tri[2]])
+        }
+        t += 1
+    }
+    Mesh { positions, triangles }
+}
+
+/// Translates every position by a finite delta.
+pub fn Mesh.translate(m: Mesh, delta: Vec3) -> Mesh fails { Error } {
+    if !delta.is_finite() { fail Error.NonFinite }
+    Mesh.transform(m, Mat3.identity(), delta)?
+}
+
+/// Scales every axis by a finite nonzero factor; negative factors reverse winding.
+pub fn Mesh.scale(m: Mesh, factor: Vec3) -> Mesh fails { Error } {
+    if !factor.is_finite() { fail Error.NonFinite }
+    if factor.x == 0.0 || factor.y == 0.0 || factor.z == 0.0 { fail Error.InvalidTransform }
+    let linear = Mat3.new(
+        [factor.x, 0.0, 0.0],
+        [0.0, factor.y, 0.0],
+        [0.0, 0.0, factor.z],
+    )
+    Mesh.transform(m, linear, Vec3.ZERO)?
+}
+
+/// Rotates about `axis` through the origin by `angle` radians using the right-hand rule.
+pub fn Mesh.rotate_axis_angle(m: Mesh, axis: Vec3, angle: f64) -> Mesh fails { Error } {
+    if !axis.is_finite() || !std.f64.is_finite(angle) { fail Error.NonFinite }
+    let .Some(rotation) = Mat3.rotation_axis_angle(axis, angle) else { fail Error.InvalidTransform }
+    Mesh.transform(m, rotation, Vec3.ZERO)?
+}

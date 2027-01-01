@@ -1,0 +1,477 @@
+namespace ba_anim.ik
+
+// Clean-room selectively damped least-squares (SDLS) solver for 3-DoF
+// spherical bone chains, following the damped position-task formulation of
+// Buss and Kim (2005). The solver builds the Jacobian columns for every
+// segment rotation axis, eigen-decomposes the normal matrix, damps each
+// singular mode, and clamps the per-iteration angular step. Pole pre-rotation
+// aligns the initial chain plane before iteration. The convergence rule and
+// position-task clamping match the saved-constraint behavior.
+
+priv struct iks_Segment {
+    priv start: math.DVec3
+    priv local: math.DMat3
+    priv length: f64
+    priv max_extension: f64
+    priv global_start: math.DVec3
+    priv global_rotation: math.DMat3
+    priv global_end: math.DVec3
+}
+
+priv fn iks_segment_new(start: math.DVec3, local: math.DMat3, length: f64, max_extension: f64) -> iks_Segment {
+    iks_Segment {
+        start: start,
+        local: local.clone(),
+        length: length,
+        max_extension: max_extension,
+        global_start: math.DVec3.ZERO,
+        global_rotation: math.DMat3.IDENTITY,
+        global_end: math.DVec3.ZERO,
+    }
+}
+
+priv fn iks_segment_pose(
+    segment: iks_Segment,
+    global_start: math.DVec3,
+    global_rotation: math.DMat3,
+    global_end: math.DVec3,
+) -> iks_Segment {
+    iks_Segment {
+        start: segment.start,
+        local: segment.local.clone(),
+        length: segment.length,
+        max_extension: segment.max_extension,
+        global_start: global_start,
+        global_rotation: global_rotation.clone(),
+        global_end: global_end,
+    }
+}
+
+priv fn iks_segment_with_local(segment: iks_Segment, local: math.DMat3) -> iks_Segment {
+    iks_Segment {
+        start: segment.start,
+        local: local.clone(),
+        length: segment.length,
+        max_extension: segment.max_extension,
+        global_start: segment.global_start,
+        global_rotation: segment.global_rotation.clone(),
+        global_end: segment.global_end,
+    }
+}
+
+priv fn iks_segment_scaled(segment: iks_Segment, scale: f64) -> iks_Segment {
+    iks_Segment {
+        start: math.DVec3.scale(segment.start, scale),
+        local: segment.local.clone(),
+        length: segment.length * scale,
+        max_extension: segment.max_extension * scale,
+        global_start: segment.global_start,
+        global_rotation: segment.global_rotation.clone(),
+        global_end: segment.global_end,
+    }
+}
+
+priv fn iks_rotation_from_quat(rotation: math.Quat) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.from_f32(math.Quat.mul_vec3(rotation, math.Vec3.X)),
+        math.DVec3.from_f32(math.Quat.mul_vec3(rotation, math.Vec3.Y)),
+        math.DVec3.from_f32(math.Quat.mul_vec3(rotation, math.Vec3.Z)),
+    )
+}
+
+priv fn iks_quat_from_rotation(rotation: math.DMat3) -> math.Quat {
+    let matrix = math.Mat3.from_cols(
+        math.DVec3.to_f32(rotation.x_axis),
+        math.DVec3.to_f32(rotation.y_axis),
+        math.DVec3.to_f32(rotation.z_axis),
+    )
+    ba_anim.q_normalize(ba_anim.q_from_mat3(matrix))
+}
+
+priv fn iks_rotation_from_axis_angle(vector: math.DVec3, theta: f64) -> math.DMat3 {
+    if std.f64.abs(theta) <= 1.0e-20f64 {
+        return math.DMat3.IDENTITY
+    }
+    let w = math.DVec3.div(vector, math.DVec3.splat(theta))
+    let sc = std.f64.sin_cos(theta)
+    let sine = sc.0
+    let cosine = sc.1
+    let cosine_inv = 1.0f64 - cosine
+    let x = w.x * sine
+    let y = w.y * sine
+    let z = w.z * sine
+    let xx = w.x * w.x * cosine_inv
+    let xy = w.x * w.y * cosine_inv
+    let xz = w.x * w.z * cosine_inv
+    let yy = w.y * w.y * cosine_inv
+    let yz = w.y * w.z * cosine_inv
+    let zz = w.z * w.z * cosine_inv
+    math.DMat3.from_cols(
+        math.DVec3.new(cosine + xx, z + xy, -y + xz),
+        math.DVec3.new(-z + xy, cosine + yy, x + yz),
+        math.DVec3.new(y + xz, -x + yz, cosine + zz),
+    )
+}
+
+priv fn iks_update_tree(mut segments: [iks_Segment], root_matrix: math.DMat3) {
+    if segments.len() == 0u64 {
+        return
+    }
+    let root = segments[0]
+    let root_start = math.DVec3.ZERO
+    let root_rotation = math.DMat3.mul(root_matrix, root.local)
+    let root_end = math.DVec3.add(
+        root_start,
+        math.DVec3.scale(math.DMat3.mul_vec3(root_rotation, math.DVec3.Y), root.length),
+    )
+    segments[0] = iks_segment_pose(root, root_start, root_rotation, root_end)
+    for index in 1u64..segments.len() {
+        let parent = segments[index - 1u64]
+        let segment = segments[index]
+        let global_start = math.DVec3.add(
+            parent.global_end,
+            math.DMat3.mul_vec3(parent.global_rotation, segment.start),
+        )
+        let global_rotation = math.DMat3.mul(parent.global_rotation, segment.local)
+        let global_end = math.DVec3.add(
+            global_start,
+            math.DVec3.scale(math.DMat3.mul_vec3(global_rotation, math.DVec3.Y), segment.length),
+        )
+        segments[index] = iks_segment_pose(segment, global_start, global_rotation, global_end)
+    }
+}
+
+priv fn iks_row_matrix(row0: math.DVec3, row1: math.DVec3, row2: math.DVec3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.new(row0.x, row1.x, row2.x),
+        math.DVec3.new(row0.y, row1.y, row2.y),
+        math.DVec3.new(row0.z, row1.z, row2.z),
+    )
+}
+
+priv fn iks_normalize(vector: math.DVec3) -> math.DVec3 {
+    let length = math.DVec3.length(vector)
+    if length > 1.0e-20f64 {
+        math.DVec3.div(vector, math.DVec3.splat(length))
+    } else {
+        math.DVec3.ZERO
+    }
+}
+
+priv fn iks_eigen_decompose_symmetric(mut matrix: [[f64; 3]; 3]) -> ([f64; 3], [math.DVec3; 3]) {
+    let vectors = [
+        [1.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 1.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 1.0f64],
+    ]
+    for _sweep in 0u64..64u64 {
+        let off = matrix[0][1] * matrix[0][1]
+            + matrix[0][2] * matrix[0][2]
+            + matrix[1][2] * matrix[1][2]
+        if off < 1.0e-30f64 {
+            break
+        }
+        for p in 0u64..3u64 {
+            for q in (p + 1u64)..3u64 {
+                let apq = matrix[p][q]
+                if std.f64.abs(apq) < 1.0e-30f64 {
+                    continue
+                }
+                let tau = (matrix[q][q] - matrix[p][p]) / (2.0f64 * apq)
+                let root = std.f64.sqrt(1.0f64 + tau * tau)
+                let t = if tau >= 0.0f64 {
+                    1.0f64 / (tau + root)
+                } else {
+                    -1.0f64 / (-tau + root)
+                }
+                let c = 1.0f64 / std.f64.sqrt(1.0f64 + t * t)
+                let s = t * c
+                let app = matrix[p][p]
+                let aqq = matrix[q][q]
+                matrix[p][p] = app - t * apq
+                matrix[q][q] = aqq + t * apq
+                matrix[p][q] = 0.0f64
+                matrix[q][p] = 0.0f64
+                // The only axis outside the (p, q) Jacobi plane.
+                let r = 3u64 - p - q
+                let arp = matrix[r][p]
+                let arq = matrix[r][q]
+                matrix[r][p] = c * arp - s * arq
+                matrix[p][r] = matrix[r][p]
+                matrix[r][q] = s * arp + c * arq
+                matrix[q][r] = matrix[r][q]
+                for row_index in 0u64..3u64 {
+                    let vrp = vectors[row_index][p]
+                    let vrq = vectors[row_index][q]
+                    vectors[row_index][p] = c * vrp - s * vrq
+                    vectors[row_index][q] = s * vrp + c * vrq
+                }
+            }
+        }
+    }
+    let values = [matrix[0][0], matrix[1][1], matrix[2][2]]
+    let order = [0u64, 1u64, 2u64]
+    for i in 1u64..3u64 {
+        let key = order[i]
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            match ba_anim.f64_total_cmp(values[key], values[prev]) {
+                .Less => {
+                    order[j] = prev
+                    j = j - 1u64
+                }
+                _ => break,
+            }
+        }
+        order[j] = key
+    }
+    let singular = [0.0f64, 0.0f64, 0.0f64]
+    let axes = [math.DVec3.ZERO, math.DVec3.ZERO, math.DVec3.ZERO]
+    for slot in 0u64..3u64 {
+        let source = order[slot]
+        singular[slot] = std.f64.sqrt(std.f64.max(values[source], 0.0f64))
+        let axis_raw = math.DVec3.new(
+            vectors[0][source],
+            vectors[1][source],
+            vectors[2][source],
+        )
+        axes[slot] = math.DVec3.normalize_or_zero(axis_raw)
+    }
+    (singular, axes)
+}
+
+/// Transform pose frames into armature-space rotations and local head offsets,
+/// iterate the damped SDLS task, and emit updated bone matrices.
+priv fn iks_solve(
+    frames: [BoneFrame],
+    lengths: [f32],
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    iterations: u64,
+) -> Vec<math.Mat4> {
+    let count = frames.len()
+    let rotations: Vec<math.DMat3> = Vec.with_capacity<math.DMat3>(count)
+    let heads: Vec<math.DVec3> = Vec.with_capacity<math.DVec3>(count)
+    for index in 0u64..count {
+        rotations.push(iks_rotation_from_quat(frames[index].rotation))
+        heads.push(math.DVec3.from_f32(frames[index].translation))
+    }
+    let head0 = heads[0]
+    let segments: Vec<iks_Segment> = Vec.with_capacity<iks_Segment>(count)
+    let total_extension = 0.0f64
+    for index in 0u64..count {
+        let start = math.DVec3.ZERO
+        let local = rotations[0]
+        if index == 0u64 {
+            start = math.DVec3.ZERO
+            local = rotations[0]
+        } else {
+            let previous_length = std.f32.to_f64(lengths[index - 1u64])
+            let previous_tail = math.DVec3.add(
+                heads[index - 1u64],
+                math.DVec3.scale(
+                    math.DMat3.mul_vec3(rotations[index - 1u64], math.DVec3.Y),
+                    previous_length,
+                ),
+            )
+            let offset = math.DVec3.sub(heads[index], previous_tail)
+            let previous_transpose = math.DMat3.transpose(rotations[index - 1u64])
+            start = math.DMat3.mul_vec3(previous_transpose, offset)
+            local = math.DMat3.mul(previous_transpose, rotations[index])
+        }
+        let length = std.f32.to_f64(lengths[index])
+        let max_extension = math.DVec3.length(start) + length
+        total_extension = total_extension + max_extension
+        segments.push(iks_segment_new(start, local, length, max_extension))
+    }
+
+    let scale = if total_extension > 0.0f64 && std.f64.is_finite(total_extension) {
+        1.0f64 / total_extension
+    } else {
+        1.0f64
+    }
+    for index in 0u64..segments.len() {
+        segments[index] = iks_segment_scaled(segments[index], scale)
+    }
+    let goal_offset = math.Vec3.sub(target, frames[0].translation)
+    let goal = math.DVec3.scale(math.DVec3.from_f32(goal_offset), scale)
+    let has_pole_goal = false
+    let pole_goal_point = math.DVec3.ZERO
+    let pole_goal_angle = 0.0f64
+    if pole is .Some(entry) {
+        has_pole_goal = true
+        let pole_offset = math.Vec3.sub(entry.0, frames[0].translation)
+        pole_goal_point = math.DVec3.scale(math.DVec3.from_f32(pole_offset), scale)
+        pole_goal_angle = std.f32.to_f64(entry.1)
+    }
+
+    let root_matrix = math.DMat3.IDENTITY
+    iks_update_tree(mut segments, root_matrix)
+    if has_pole_goal {
+        let rootpos = segments[0].global_start
+        let endpos = segments[count - 1u64].global_end
+        let direction = iks_normalize(math.DVec3.sub(endpos, rootpos))
+        let pole_basis = segments[0].global_rotation
+        let rootx = pole_basis.x_axis
+        let rootz = pole_basis.z_axis
+        let sc = std.f64.sin_cos(pole_goal_angle)
+        let sin_angle = sc.0
+        let cos_angle = sc.1
+        let up = math.DVec3.add(
+            math.DVec3.scale(rootx, cos_angle),
+            math.DVec3.scale(rootz, sin_angle),
+        )
+        let pole_direction = iks_normalize(math.DVec3.sub(goal, rootpos))
+        let pole_up = iks_normalize(math.DVec3.sub(pole_goal_point, rootpos))
+        let mat_r0 = iks_normalize(math.DVec3.cross(direction, up))
+        let mat_r1 = math.DVec3.cross(mat_r0, direction)
+        let mat_r2 = math.DVec3.neg(direction)
+        let pole_r0 = iks_normalize(math.DVec3.cross(pole_direction, pole_up))
+        let pole_r1 = math.DVec3.cross(pole_r0, pole_direction)
+        let pole_r2 = math.DVec3.neg(pole_direction)
+        if math.DVec3.length_sq(mat_r0) > 0.5f64
+            && math.DVec3.length_sq(pole_r0) > 0.5f64
+            && math.DVec3.length_sq(direction) > 0.5f64
+            && math.DVec3.length_sq(pole_direction) > 0.5f64 {
+            let mat = iks_row_matrix(mat_r0, mat_r1, mat_r2)
+            let pole_mat = iks_row_matrix(pole_r0, pole_r1, pole_r2)
+            root_matrix = math.DMat3.mul(math.DMat3.transpose(pole_mat), mat)
+        }
+    }
+    iks_update_tree(mut segments, root_matrix)
+
+    let dof = 3u64 * count
+    let extension_sum = 0.0f64
+    for index in 0u64..segments.len() {
+        extension_sum = extension_sum + segments[index].max_extension
+    }
+    let clamp_length = extension_sum / (2.0f64 * count.to_f64())
+    let max_iterations = if iterations < MAX_FABRIK_ITERATIONS {
+        iterations
+    } else {
+        MAX_FABRIK_ITERATIONS
+    }
+    let columns: Vec<math.DVec3> = Vec.filled<math.DVec3>(dof, math.DVec3.ZERO)
+    let normals: Vec<f64> = Vec.filled<f64>(dof, 0.0f64)
+    let temporary: Vec<f64> = Vec.filled<f64>(dof, 0.0f64)
+    let delta_theta: Vec<f64> = Vec.filled<f64>(dof, 0.0f64)
+    let frac_pi_4 = std.f64.PI / 4.0f64
+
+    for iteration in 0u64..max_iterations {
+        iks_update_tree(mut segments, root_matrix)
+        let position = segments[count - 1u64].global_end
+        let beta = math.DVec3.sub(goal, position)
+        let beta_length = math.DVec3.length(beta)
+        if beta_length > clamp_length && beta_length > 0.0f64 {
+            beta = math.DVec3.scale(beta, clamp_length / beta_length)
+        }
+        for step in 0u64..count {
+            let segment_index = count - 1u64 - step
+            let segment = segments[segment_index]
+            let offset = math.DVec3.sub(segment.global_start, position)
+            let axes = [
+                segment.global_rotation.x_axis,
+                segment.global_rotation.y_axis,
+                segment.global_rotation.z_axis,
+            ]
+            for axis_index in 0u64..3u64 {
+                columns[3u64 * segment_index + axis_index] = math.DVec3.cross(offset, axes[axis_index])
+            }
+        }
+        for dof_index in 0u64..dof {
+            normals[dof_index] = math.DVec3.length(columns[dof_index])
+        }
+        let covariance = [
+            [0.0f64, 0.0f64, 0.0f64],
+            [0.0f64, 0.0f64, 0.0f64],
+            [0.0f64, 0.0f64, 0.0f64],
+        ]
+        for dof_index in 0u64..dof {
+            let column = columns[dof_index]
+            let values = [column.x, column.y, column.z]
+            for row in 0u64..3u64 {
+                for col in 0u64..3u64 {
+                    covariance[row][col] = covariance[row][col] + values[row] * values[col]
+                }
+            }
+        }
+        let eigen = iks_eigen_decompose_symmetric(mut covariance)
+        let singular = eigen.0
+        let axes = eigen.1
+        for dof_index in 0u64..dof {
+            delta_theta[dof_index] = 0.0f64
+        }
+        for mode in 0u64..3u64 {
+            let singular_value = singular[mode]
+            if singular_value <= 1.0e-10f64 {
+                continue
+            }
+            let axis = axes[mode]
+            let alpha = math.DVec3.dot(axis, beta) / singular_value
+            let n_value = math.DVec3.length(axis)
+            let max_delta = 0.0f64
+            let m_value = 0.0f64
+            for dof_index in 0u64..dof {
+                let v = math.DVec3.dot(columns[dof_index], axis) / singular_value
+                m_value = m_value + std.f64.abs(v) * normals[dof_index]
+                temporary[dof_index] = v * alpha
+                max_delta = std.f64.max(max_delta, std.f64.abs(temporary[dof_index]))
+            }
+            m_value = m_value / singular_value
+            let gamma = frac_pi_4
+            if n_value < m_value {
+                gamma = gamma * (n_value / m_value)
+            }
+            let damp = if gamma < max_delta && max_delta > 0.0f64 {
+                gamma / max_delta
+            } else {
+                1.0f64
+            }
+            let damp_scale = 0.80f64 * std.f64.min(damp, 1.0f64)
+            for dof_index in 0u64..dof {
+                delta_theta[dof_index] = delta_theta[dof_index] + damp_scale * temporary[dof_index]
+            }
+        }
+        let max_angle = 0.0f64
+        for dof_index in 0u64..dof {
+            max_angle = std.f64.max(max_angle, std.f64.abs(delta_theta[dof_index]))
+        }
+        if max_angle > frac_pi_4 {
+            let factor = frac_pi_4 / (frac_pi_4 + max_angle)
+            for dof_index in 0u64..dof {
+                delta_theta[dof_index] = delta_theta[dof_index] * factor
+            }
+        }
+        for index in 0u64..segments.len() {
+            let dq = math.DVec3.new(
+                delta_theta[3u64 * index],
+                delta_theta[3u64 * index + 1u64],
+                delta_theta[3u64 * index + 2u64],
+            )
+            let theta = math.DVec3.length(dq)
+            if theta >= 1.0e-20f64 {
+                let rotation = iks_rotation_from_axis_angle(dq, theta)
+                let segment = segments[index]
+                let local = math.DMat3.mul(segment.local, rotation)
+                segments[index] = iks_segment_with_local(segment, local)
+            }
+        }
+        let norm = 0.0f64
+        for dof_index in 0u64..dof {
+            norm = std.f64.max(norm, std.f64.abs(delta_theta[dof_index]))
+        }
+        if norm < 1.0e-3f64 && iteration > 10u64 {
+            break
+        }
+    }
+    iks_update_tree(mut segments, root_matrix)
+    let result: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(count)
+    for index in 0u64..count {
+        let scaled_start = math.DVec3.div(segments[index].global_start, math.DVec3.splat(scale))
+        let translation = math.DVec3.to_f32(math.DVec3.add(head0, scaled_start))
+        let rotation = iks_quat_from_rotation(segments[index].global_rotation)
+        result.push(ik_bone_matrix(rotation, frames[index].scale, translation))
+    }
+    result
+}

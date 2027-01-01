@@ -1,0 +1,415 @@
+namespace ba_fluid_gpu.wetting
+
+// Bind the welded skin to the original *corner* UVs. UV seams never
+// split the physical mesh; both islands read the same welded samples.
+
+@derive(Copy)
+priv struct UvTexel {
+    priv indices: [u32; 3]
+    priv weights: [f32; 3]
+}
+
+priv fn uv_fail(collider: str, why: str) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_config("wetting.bake_uv '${collider}': $why")
+}
+
+priv fn uv_f32_to_u32(x: f32) -> u32 {
+    if !(x > 0.0f32) {
+        return 0u32
+    }
+    if x >= 4294967295.0f32 {
+        return 0xffffffffu32
+    }
+    x.to_u32()
+}
+
+priv fn uv_perp_dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+priv fn uv_corners_valid(corners: [[[f32; 2]; 3]]) -> bool {
+    let ti = 0u64
+    while ti < corners.len() {
+        let tri = corners[ti]
+        let ci = 0u64
+        while ci < 3u64 {
+            let p = tri[ci]
+            let a = 0u64
+            while a < 2u64 {
+                let x = p[a]
+                if !(x >= 0.0f32 && x <= 1.0f32) {
+                    return false
+                }
+                a += 1u64
+            }
+            ci += 1u64
+        }
+        ti += 1u64
+    }
+    true
+}
+
+priv fn uv_seed_distance(id: u32, size: u64, a: u64, b: u64) -> u64 {
+    let id64 = id.to_u64()
+    let ix = id64 % size
+    let iy = id64 / size
+    let dx = if ix >= a { ix - a } else { a - ix }
+    let dy = if iy >= b { iy - b } else { b - iy }
+    dx * dx + dy * dy
+}
+
+// Bounding boxes have already overlapped in X and Y. The remaining
+// separating axes are the three edge normals. For a partial texel use
+// the nearest point on the triangle, not extrapolated (negative) weights.
+priv fn uv_coverage(tri: [[f32; 2]; 3], center: [f32; 2], det: f32) -> Option<(f32, [f32; 3])> {
+    let weights: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let best_dist = std.f32.INFINITY
+    let best_w: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let sign = if det > 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let i = 0u64
+    while i < 3u64 {
+        let j = (i + 1u64) % 3u64
+        let ti = tri[i]
+        let tj = tri[j]
+        let ex = tj[0] - ti[0]
+        let ey = tj[1] - ti[1]
+        let dx = center[0] - ti[0]
+        let dy = center[1] - ti[1]
+        let cross = ex * dy - ey * dx
+        if cross * sign < -0.5f32 * (std.f32.abs(ex) + std.f32.abs(ey)) {
+            return .None
+        }
+        weights[(i + 2u64) % 3u64] = cross / det
+        let len2 = ex * ex + ey * ey
+        let t = ba_fluid_gpu.clamp_f32((ex * dx + ey * dy) / len2, 0.0f32, 1.0f32)
+        let rx = dx - ex * t
+        let ry = dy - ey * t
+        let distance = rx * rx + ry * ry
+        if distance < best_dist {
+            best_dist = distance
+            best_w = [0.0f32, 0.0f32, 0.0f32]
+            best_w[i] = 1.0f32 - t
+            best_w[j] = t
+        }
+        i += 1u64
+    }
+    let min_w = std.f32.min(std.f32.min(weights[0], weights[1]), weights[2])
+    if min_w >= 0.0f32 {
+        let sum = weights[0] + weights[1] + weights[2]
+        .Some((0.0f32, [weights[0] / sum, weights[1] / sum, weights[2] / sum]))
+    } else {
+        .Some((best_dist, best_w))
+    }
+}
+
+priv fn uv_project_point(
+    vertex: [f32; 3],
+    a: [f64; 3],
+    e: [f64; 3],
+    f: [f64; 3],
+    normal: [f64; 3],
+    normal_len2: f64,
+    u: [f32; 2],
+    v: [f32; 2],
+    w: [f32; 2],
+    res_f: f32,
+) -> [f32; 2] {
+    let d = ba_fluid_gpu.d3_sub(ba_fluid_gpu.d3_from_f32(vertex), a)
+    let y = ba_fluid_gpu.d3_dot(ba_fluid_gpu.d3_cross(d, f), normal) / normal_len2
+    let z = ba_fluid_gpu.d3_dot(ba_fluid_gpu.d3_cross(e, d), normal) / normal_len2
+    let yf = y.to_f32()
+    let zf = z.to_f32()
+    let uvx = u[0] + (v[0] - u[0]) * yf + (w[0] - u[0]) * zf
+    let uvy = u[1] + (v[1] - u[1]) * yf + (w[1] - u[1]) * zf
+    [uvx * res_f, (1.0f32 - uvy) * res_f]
+}
+
+/// Precomputed UV raster in top-to-bottom image order, including an
+/// eight-texel nearest-interior gutter. The lookup is pose independent.
+pub struct UvBake {
+    priv texels: Vec<UvTexel>
+    priv required: u64
+}
+
+pub fn UvBake.new(
+    colliders: [ba_fluid_gpu.collider.Collider],
+    charts: [Chart],
+    collider: str,
+    corners: [[[f32; 2]; 3]],
+    resolution: u32,
+) -> UvBake fails { ba_fluid_gpu.FluidError } {
+    if resolution < 8u32 || resolution.to_u64() * resolution.to_u64() > 4294967295u64 {
+        fail uv_fail(collider, "resolution must be at least 8 and fit u32 texel addresses")
+    }
+    let matches = 0u64
+    let source_index = 0u64
+    let source_is_mesh = false
+    let source_tris = 0u64
+    let ci = 0u64
+    while ci < colliders.len() {
+        let c = colliders[ci]
+        if c.enabled && c.sticky && c.id == collider {
+            matches += 1u64
+            if matches == 1u64 {
+                source_index = ci
+                match c.shape {
+                    .TriangleMesh(m) => {
+                        source_is_mesh = true
+                        source_tris = m.triangles.len()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ci += 1u64
+    }
+    if !source_is_mesh {
+        fail uv_fail(collider, "expected a sticky triangle mesh")
+    }
+    if matches > 1u64 || corners.len() != source_tris || !uv_corners_valid(corners) {
+        fail uv_fail(collider, "need one unambiguous mesh and three finite UVs in [0,1] per triangle")
+    }
+    let offset = 0u64
+    let chart_found = false
+    let chart_index = 0u64
+    let chi = 0u64
+    while chi < charts.len() {
+        let c = charts[chi]
+        if !chart_found && c.owner.id == collider {
+            match c.owner.shape {
+                .TriangleMesh(_) => {
+                    chart_found = true
+                    chart_index = chi
+                    break
+                }
+                _ => {
+                    offset += c.cells()
+                }
+            }
+        } else if !chart_found {
+            offset += c.cells()
+        }
+        chi += 1u64
+    }
+    if !chart_found {
+        fail uv_fail(collider, "no automatic skin in the domain")
+    }
+    let chart = charts[chart_index]
+    match chart.owner.shape {
+        .TriangleMesh(mesh) => {
+            let required = offset + mesh.vertices.len()
+            let size = resolution.to_u64()
+            let cells = size * size
+            let res_f = resolution.to_f32()
+            let offset_u32 = offset.to_u32()
+            let texels = Vec.filled<UvTexel>(
+                cells,
+                UvTexel {
+                    indices: [0u32, 0u32, 0u32],
+                    weights: [0.0f32, 0.0f32, 0.0f32],
+                },
+            )
+            let owner = Vec.filled<u32>(cells, 0xffffffffu32)
+            match colliders[source_index].shape {
+                .TriangleMesh(source) => {
+                    let n_tris = ba_fluid_gpu.min_u64(mesh.triangles.len(), chart.source_faces.len())
+                    let fi = 0u64
+                    while fi < n_tris {
+                        // Project the clipped/refined vertices back into this particular
+                        // input face. Use double precision for long, narrow triangles.
+                        let indices = mesh.triangles[fi]
+                        let face = chart.source_faces[fi]
+                        let stra = source.triangles[face.to_u64()]
+                        let a = ba_fluid_gpu.d3_from_f32(source.vertices[stra[0].to_u64()])
+                        let b = ba_fluid_gpu.d3_from_f32(source.vertices[stra[1].to_u64()])
+                        let c = ba_fluid_gpu.d3_from_f32(source.vertices[stra[2].to_u64()])
+                        let e = ba_fluid_gpu.d3_sub(b, a)
+                        let f = ba_fluid_gpu.d3_sub(c, a)
+                        let normal = ba_fluid_gpu.d3_cross(e, f)
+                        let normal_len2 = ba_fluid_gpu.d3_dot(normal, normal)
+                        let corner = corners[face.to_u64()]
+                        let u = corner[0]
+                        let v = corner[1]
+                        let w = corner[2]
+                        let p = uv_project_point(
+                            mesh.vertices[indices[0].to_u64()],
+                            a, e, f, normal, normal_len2, u, v, w, res_f,
+                        )
+                        let q = uv_project_point(
+                            mesh.vertices[indices[1].to_u64()],
+                            a, e, f, normal, normal_len2, u, v, w, res_f,
+                        )
+                        let r = uv_project_point(
+                            mesh.vertices[indices[2].to_u64()],
+                            a, e, f, normal, normal_len2, u, v, w, res_f,
+                        )
+                        let det = uv_perp_dot(
+                            [q[0] - p[0], q[1] - p[1]],
+                            [r[0] - p[0], r[1] - p[1]],
+                        )
+                        if det != 0.0f32 {
+                            let lo_x = uv_f32_to_u32(std.f32.floor(
+                                std.f32.min(std.f32.min(p[0], q[0]), r[0]),
+                            ))
+                            let lo_y = uv_f32_to_u32(std.f32.floor(
+                                std.f32.min(std.f32.min(p[1], q[1]), r[1]),
+                            ))
+                            let hi_x = uv_f32_to_u32(std.f32.ceil(
+                                std.f32.max(std.f32.max(p[0], q[0]), r[0]),
+                            ))
+                            let hi_y = uv_f32_to_u32(std.f32.ceil(
+                                std.f32.max(std.f32.max(p[1], q[1]), r[1]),
+                            ))
+                            let x_end = ba_fluid_gpu.min_u32(hi_x, resolution)
+                            let y_end = ba_fluid_gpu.min_u32(hi_y, resolution)
+                            let y = lo_y
+                            while y < y_end {
+                                let x = lo_x
+                                while x < x_end {
+                                    let i = y.to_u64() * size + x.to_u64()
+                                    if owner[i] != 0u32 {
+                                        let center = [x.to_f32() + 0.5f32, y.to_f32() + 0.5f32]
+                                        match uv_coverage([p, q, r], center, det) {
+                                            .Some(pair) => {
+                                                let bits = std.f32.to_bits(pair.0)
+                                                if owner[i] > bits {
+                                                    owner[i] = bits
+                                                    texels[i] = UvTexel {
+                                                        indices: [
+                                                            indices[0] + offset_u32,
+                                                            indices[1] + offset_u32,
+                                                            indices[2] + offset_u32,
+                                                        ],
+                                                        weights: pair.1,
+                                                    }
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    x += 1u32
+                                }
+                                y += 1u32
+                            }
+                        }
+                        fi += 1u64
+                    }
+                }
+                _ => {
+                    fail uv_fail(collider, "expected a sticky triangle mesh")
+                }
+            }
+            // Reuse the minimum-distance buffer as a seed-index map. A seed
+            // owns its exact coverage permanently, even for a dry subpixel
+            // island. Resolve equal BFS depths by Euclidean seed distance.
+            let seeds = 0u64
+            let si = 0u64
+            while si < cells {
+                if owner[si] != 0xffffffffu32 {
+                    owner[si] = si.to_u32()
+                    seeds += 1u64
+                }
+                si += 1u64
+            }
+            if seeds == 0u64 {
+                fail uv_fail(collider, "UVs cover no texels")
+            }
+            let frontier: Vec<u32> = []
+            let next: Vec<u32> = []
+            let i = 0u64
+            while i < cells {
+                if owner[i] != 0xffffffffu32 {
+                    let x = i % size
+                    let y = i / size
+                    if (x > 0u64 && owner[i - 1u64] == 0xffffffffu32)
+                        || (x + 1u64 < size && owner[i + 1u64] == 0xffffffffu32)
+                        || (y > 0u64 && owner[i - size] == 0xffffffffu32)
+                        || (y + 1u64 < size && owner[i + size] == 0xffffffffu32)
+                    {
+                        frontier.push(i.to_u32())
+                    }
+                }
+                i += 1u64
+            }
+            let iter = 0u64
+            while iter < 8u64 {
+                if frontier.is_empty() {
+                    break
+                }
+                for fv in 0..frontier.len() {
+                    let i = frontier[fv].to_u64()
+                    let x = i % size
+                    let y = i / size
+                    let seed = owner[i]
+                    let by0 = if y > 0u64 { y - 1u64 } else { 0u64 }
+                    let by1 = ba_fluid_gpu.min_u64(y + 1u64, size - 1u64)
+                    let bx0 = if x > 0u64 { x - 1u64 } else { 0u64 }
+                    let bx1 = ba_fluid_gpu.min_u64(x + 1u64, size - 1u64)
+                    let b = by0
+                    while b <= by1 {
+                        let a = bx0
+                        while a <= bx1 {
+                            let j = b * size + a
+                            if owner[j] != j.to_u32() {
+                                let distance = uv_seed_distance(seed, size, a, b)
+                                if owner[j] == 0xffffffffu32
+                                    || distance < uv_seed_distance(owner[j], size, a, b)
+                                {
+                                    owner[j] = seed
+                                    next.push(j.to_u32())
+                                }
+                            }
+                            a += 1u64
+                        }
+                        b += 1u64
+                    }
+                }
+                std.mem.swap(mut frontier, mut next)
+                next.clear()
+                iter += 1u64
+            }
+            let ti = 0u64
+            while ti < cells {
+                let seed = owner[ti]
+                if seed != 0xffffffffu32 && seed.to_u64() != ti {
+                    texels[ti] = texels[seed.to_u64()]
+                }
+                ti += 1u64
+            }
+            UvBake {
+                texels: move texels,
+                required,
+            }
+        }
+        _ => {
+            fail uv_fail(collider, "no automatic skin in the domain")
+        }
+    }
+}
+
+/// RGB = wet mask, thickness (m), realized tangential runoff speed (m/s).
+pub fn UvBake.sample(b: UvBake, cells: [[f32; 4]]) -> Vec<[f32; 3]> fails { ba_fluid_gpu.FluidError } {
+    if cells.len() < b.required {
+        fail ba_fluid_gpu.err_state("missing wetting skin samples")
+    }
+    let out = Vec.with_capacity<[f32; 3]>(b.texels.len())
+    for t in b.texels {
+        let rgb: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let k = 0u64
+        while k < 3u64 {
+            let index = t.indices[k].to_u64()
+            let w = t.weights[k]
+            let cell = cells[index]
+            rgb[0] = rgb[0] + cell[3] * w
+            rgb[1] = rgb[1] + cell[0] * w
+            rgb[2] = rgb[2] + cell[1] * w
+            k += 1u64
+        }
+        out.push([
+            ba_fluid_gpu.clamp_f32(rgb[0], 0.0f32, 1.0f32),
+            std.f32.max(rgb[1], 0.0f32),
+            std.f32.max(rgb[2], 0.0f32),
+        ])
+    }
+    out
+}

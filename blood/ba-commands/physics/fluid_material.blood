@@ -1,0 +1,3420 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.fluid.material
+
+pub const GRAPH: str = "baku_fluid_graph"
+
+pub const BLOOD_POOL_CLOT_DEEP: [f32; 3] = [0.0035f32, 0.0001f32, 0.0002f32]
+pub const BLOOD_POOL_OXBLOOD: [f32; 3] = [0.068f32, 0.0012f32, 0.0014f32]
+pub const BLOOD_POOL_RUBY_EDGE: [f32; 3] = [0.23f32, 0.0065f32, 0.006f32]
+
+pub const SNOW_PACKED_RANGE: [f32; 4] = [0.0f32, 0.55f32, 0.0f32, 1.0f32]
+pub const SNOW_TINT_POS: [f32; 3] = [0.0f32, 0.55f32, 1.0f32]
+pub const SNOW_TINT_COLORS: [[f32; 4]; 3] = [
+    [0.93f32, 0.96f32, 1.0f32, 1.0f32],
+    [0.86f32, 0.92f32, 0.99f32, 1.0f32],
+    [0.72f32, 0.84f32, 0.96f32, 1.0f32],
+]
+pub const SNOW_PATCH_NOISE: [f32; 3] = [2.2f32, 4.0f32, 0.55f32]
+pub const SNOW_MOTTLE_RANGE: [f32; 4] = [0.25f32, 0.75f32, 0.82f32, 1.05f32]
+pub const SNOW_CLOD_NOISE: [f32; 3] = [14.0f32, 4.0f32, 0.55f32]
+pub const SNOW_FINE_NOISE: [f32; 3] = [65.0f32, 3.0f32, 0.5f32]
+pub const SNOW_CLOD_BUMP: [f32; 3] = [0.45f32, 0.18f32, 0.0035f32]
+pub const SNOW_FINE_BUMP: [f32; 3] = [0.22f32, 0.08f32, 0.0006f32]
+pub const SNOW_GRAIN: f32 = 0.02f32
+pub const SNOW_BROKEN_RANGE: [f32; 2] = [0.35f32, 0.85f32]
+pub const SNOW_ROUGH_RANGE: [f32; 4] = [0.0f32, 1.0f32, 0.82f32, 0.46f32]
+pub const SNOW_DEPTH_RANGE: [f32; 4] = [0.0f32, 1.0f32, 0.012f32, 0.045f32]
+pub const SNOW_WET_STATE_RANGE: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+pub const SNOW_SPECULAR_RANGE: [f32; 2] = [0.38f32, 0.62f32]
+pub const SNOW_SUBSURFACE_WEIGHT: f32 = 0.72f32
+pub const SNOW_SUBSURFACE_RADIUS: [f32; 3] = [1.0f32, 0.86f32, 0.74f32]
+pub const SNOW_VORONOI_SCALE: f32 = 280.0f32
+pub const SNOW_TILT_CENTER: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+pub const SNOW_FACET_SCALE: f32 = 2.4f32
+pub const SNOW_SPARKLE: f32 = 0.003f32
+pub const SNOW_SPARKLE_WIDTH: f32 = 0.0015f32
+pub const SNOW_SPARKLE_TO: [f32; 2] = [0.0f32, 0.85f32]
+pub const SNOW_MIRROR_COLOR: [f32; 3] = [0.96f32, 0.98f32, 1.0f32]
+pub const SNOW_MIRROR_ROUGHNESS: f32 = 0.025f32
+pub const SNOW_VEIL_REACH: f32 = 0.08f32
+pub const SNOW_VEIL: [f32; 2] = [0.06f32, 0.22f32]
+
+pub struct RainMaterials {
+    pub streaks: Option<str>,
+    pub puddle: Option<str>,
+    pub film: Option<str>,
+    pub drops: Option<[str; 4]>,
+    pub caustics_caster: bool,
+}
+
+@derive(Copy)
+pub struct FoamConfig {
+    pub tint: [f32; 3],
+    pub bubble_radius_mm: f32,
+    pub clumping: f32,
+    pub dissolve_rate_s: f32,
+}
+
+@derive(Copy)
+pub struct Variant {
+    pub mixed: bool,
+    pub phase_sss: bool,
+    pub foam: Option<FoamConfig>,
+    pub legacy: bool,
+    pub thin: bool,
+}
+
+@derive(Copy)
+pub struct Layers {
+    pub color: Option<ba_commands.dom.Handle>,
+    pub roughness: Option<ba_commands.dom.Handle>,
+    pub fraction: Option<ba_commands.dom.Handle>,
+}
+
+priv struct Builder {
+    pub material: ba_commands.dom.Handle,
+    pub tree: ba_commands.dom.Handle,
+    pub attrs: std.BTreeMap<str, ba_commands.dom.Handle>,
+    pub light_path_node: Option<ba_commands.dom.Handle>,
+    pub tex_coord_node: Option<ba_commands.dom.Handle>,
+    pub flow_exists_node: Option<ba_commands.dom.Handle>,
+}
+
+@derive(Copy, Eq)
+pub enum PuddlePreset {
+    Generic,
+    CobblestonePuddle,
+    BloodPool,
+}
+
+@derive(Copy, Eq)
+pub enum RainPreset {
+    Generic,
+    BloodRain,
+    NeonNoir,
+}
+
+@derive(Copy, Eq)
+pub enum SurfacePreset {
+    Generic,
+    BloodOnGlass,
+    OilBeads,
+}
+
+@derive(Copy, Eq)
+pub enum Substrate {
+    Glass,
+    Paint,
+    Porous,
+    Metal,
+}
+
+@derive(Copy)
+pub struct RainOptics {
+    pub opacity: f32,
+    pub glint: f32,
+    pub roughness: f32,
+    pub tint: [f32; 3],
+}
+
+@derive(Copy)
+pub struct Puddle {
+    pub preset: PuddlePreset,
+    pub depth_mm: f32,
+}
+
+@derive(Copy)
+pub struct SurfaceWeather {
+    pub substrate: Substrate,
+    pub albedo: [f32; 3],
+    pub resolution: [u32; 2],
+}
+
+priv struct Chart {
+    pub resolution: [u32; 2],
+    pub points: Vec<[f32; 3]>,
+}
+
+priv struct SurfaceDrops {
+    pub preset: SurfacePreset,
+    pub roughness: f32,
+    pub mist: f32,
+    pub width_m: f32,
+    pub height_m: f32,
+    pub glass_contact: bool,
+    pub caustic_light: Option<str>,
+    pub caustic_receiver: Option<str>,
+    pub weather: Option<SurfaceWeather>,
+    pub tangent_v: [f32; 3],
+    pub chart: Option<Chart>,
+}
+
+@derive(Copy)
+priv struct Finish {
+    pub roughness: [f32; 2],
+    pub wet_gain: f32,
+    pub coat: f32,
+    pub grain_m: f32,
+    pub relief_m: f32,
+    pub brush: Option<[f32; 3]>,
+}
+
+@derive(Copy)
+priv struct Film {
+    pub ior: f32,
+    pub tint: [f32; 3],
+    pub roughness: f32,
+    pub height_m: f32,
+}
+
+pub fn ensure_liquid_material(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    shader: ba_commands.svc.types.BeerLambertShader,
+    thin_wall: bool,
+    has_flow: bool,
+    has_foam: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let variant = Variant {
+        mixed: false,
+        phase_sss: false,
+        foam: if has_foam {
+            Option.Some(default_foam(shader))
+        } else {
+            Option.None
+        },
+        legacy: false,
+        thin: thin_wall,
+    }
+    let scale = unit_scale(e)
+    let tag = liquid_tag(name, shader, scale, variant, has_flow)
+    build_dielectric(mut e, name, tag, shader, variant)
+}
+
+pub fn ensure_liquid_preset_material(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    preset: str,
+    thin_wall: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError>
+    needs { ba_commands.svc.gpu_sim.FluidGpuSvc } {
+    let maybe = ba_commands.svc.gpu_sim.FluidGpuSvc.liquid_shader(preset)
+    match maybe {
+        .Some(shader) => {
+            let has_foam = shader.foam_strength > 0.0f32
+            ensure_liquid_material(mut e, name, shader, thin_wall, true, has_foam)
+        }
+        .None => .Err(ba_commands.jv.err_not_found_hint(
+            "unknown liquid preset '$preset'",
+            "Use a preset reported by FluidGpuSvc.presets or provide an explicit shader.",
+        )),
+    }
+}
+
+pub fn ensure_gas_material(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    shader: ba_commands.svc.types.VolumeFireShader,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let tag = gas_tag(name, shader)
+    build_gas_material(mut e, name, tag, shader)
+}
+
+pub fn ensure_whitewater_material(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    kind: str,
+    shader: ba_commands.svc.types.BeerLambertShader,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let variant = Variant {
+        mixed: false,
+        phase_sss: false,
+        foam: if shader.foam_strength > 0.0f32 {
+            .Some(default_foam(shader))
+        } else {
+            .None
+        },
+        legacy: false,
+        thin: false,
+    }
+    let tag = droplet_tag(name, kind, shader, unit_scale(e), variant)
+    build_droplet_material(mut e, name, tag, shader, variant)
+}
+
+pub fn ensure_snow_material(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    build_snow_material(mut e, name, "BA Snow")
+}
+
+pub fn is_managed_material(
+    e: ba_commands.dom.NativeEngine,
+    h: ba_commands.dom.Handle,
+) -> bool {
+    if e.is_linked(h) {
+        return false
+    }
+    match e.idprop_get(h, GRAPH) {
+        .Ok(v) => match v {
+            .Str { value: _ } => true,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn shader_preset_json(
+    name: str,
+) -> Option<std.json.Value>
+    needs { ba_commands.svc.gpu_sim.FluidGpuSvc } {
+    let liquid = ba_commands.svc.gpu_sim.FluidGpuSvc.liquid_shader(name)
+    match liquid {
+        .Some(sh) => .Some(liquid_shader_json(sh)),
+        .None => {
+            let gas = ba_commands.svc.gpu_sim.FluidGpuSvc.gas_shader(name)
+            match gas {
+                .Some(sh) => .Some(gas_shader_json(sh)),
+                .None => .None,
+            }
+        }
+    }
+}
+
+pub fn ensure_rain_materials(
+    mut e: ba_commands.dom.NativeEngine,
+    prefix: str,
+) -> Result<RainMaterials, ba_protocol.CommandError> {
+    let look = default_water_shader()
+    let blood_look = default_arterial_blood_shader()
+    let optics = RainOptics {
+        opacity: 0.9f32,
+        glint: 1.2f32,
+        roughness: 0.1f32,
+        tint: [1.0f32, 1.0f32, 1.0f32],
+    }
+    let beam = transmittance(look, 0.0026f32)
+    let tint: [f32; 3] = [
+        optics.tint[0] * beam[0],
+        optics.tint[1] * beam[1],
+        optics.tint[2] * beam[2],
+    ]
+
+    let streaks_name = "$prefix Streaks"
+    let streaks_h = build_ribbon_material(mut e, streaks_name, optics, tint, look, false)?
+    let streaks = Option.Some(dom("name", e.name_of(streaks_h))?)
+
+    let puddle_name = "$prefix Puddle"
+    let puddle_cfg = Puddle { preset: PuddlePreset.Generic, depth_mm: 2.0f32 }
+    let puddle_h = build_puddle_basin(mut e, puddle_name, look, blood_look, puddle_cfg, RainPreset.Generic)?
+    let puddle = Option.Some(dom("name", e.name_of(puddle_h))?)
+
+    let film_name = "$prefix Film"
+    let film_h = build_wet_surface_material(mut e, film_name, look, optics, unit_scale(e), true)?
+    let film = Option.Some(dom("name", e.name_of(film_h))?)
+
+    let drops_cfg = SurfaceDrops {
+        preset: SurfacePreset.Generic,
+        roughness: 0.06f32,
+        mist: 0.15f32,
+        width_m: 1.0f32,
+        height_m: 1.0f32,
+        glass_contact: false,
+        caustic_light: .None,
+        caustic_receiver: .None,
+        weather: .None,
+        tangent_v: [0.0f32, 0.0f32, 1.0f32],
+        chart: .None,
+    }
+    let front_name = "$prefix Drops Front"
+    let front_h = build_cap_lens_material(mut e, front_name, look, drops_cfg.roughness, 1.0f32, false)?
+    let contact_name = "$prefix Drops Contact"
+    let contact_h = build_cap_lens_material(mut e, contact_name, look, drops_cfg.roughness, 1.0f32, false)?
+    let trail_name = "$prefix Drops Trail"
+    let trail_h = build_trail_material(mut e, trail_name, look, drops_cfg.roughness)?
+    let pane_name = "$prefix Drops Pane"
+    let weather = SurfaceWeather {
+        substrate: Substrate.Glass,
+        albedo: [0.08f32, 0.09f32, 0.10f32],
+        resolution: [64u32, 64u32],
+    }
+    let pane_h = build_weather_pane(mut e, pane_name, drops_cfg, weather, look)?
+
+    let names: [str; 4] = [front_name, contact_name, trail_name, pane_name]
+    let front_n = dom("name", e.name_of(front_h))?
+    let contact_n = dom("name", e.name_of(contact_h))?
+    let trail_n = dom("name", e.name_of(trail_h))?
+    let pane_n = dom("name", e.name_of(pane_h))?
+    let arr: [str; 4] = ["", "", "", ""]
+    arr[0] = front_n
+    arr[1] = contact_n
+    arr[2] = trail_n
+    arr[3] = pane_n
+    let _drop_names = names
+    .Ok(RainMaterials {
+        streaks: streaks,
+        puddle: puddle,
+        film: film,
+        drops: .Some(arr),
+        caustics_caster: false,
+    })
+}
+
+priv fn default_foam(shader: ba_commands.svc.types.BeerLambertShader) -> FoamConfig {
+    let s = ba_commands.math.clamp_f32(shader.foam_strength, 0.0f32, 1.0f32)
+    FoamConfig {
+        tint: [0.94f32, 0.96f32, 1.0f32],
+        bubble_radius_mm: 0.8f32 + 1.6f32 * s,
+        clumping: 0.45f32,
+        dissolve_rate_s: 0.9f32,
+    }
+}
+
+priv fn default_water_shader() -> ba_commands.svc.types.BeerLambertShader {
+    ba_commands.svc.types.BeerLambertShader {
+        name: "water",
+        base_color: [0.82f32, 0.93f32, 0.98f32, 1.0f32],
+        metallic: 0.0f32,
+        ior: 1.333f32,
+        roughness: 0.02f32,
+        transmission_weight: 1.0f32,
+        coat_weight: 0.25f32,
+        coat_roughness: 0.04f32,
+        volume_absorption_color: [0.72f32, 0.94f32, 1.0f32],
+        volume_absorption_density: 0.35f32,
+        volume_scatter_color: [0.9f32, 0.97f32, 1.0f32],
+        volume_scatter_density: 0.05f32,
+        volume_anisotropy: 0.6f32,
+        specular: 0.5f32,
+        subsurface: 0.0f32,
+        micro_ripple_scale: 0.08f32,
+        micro_ripple_strength: 0.12f32,
+        foam_strength: 0.35f32,
+        clear_fraction: 1.0f32,
+        clear_tint: [0.85f32, 0.95f32, 1.0f32],
+        clear_ior: .None,
+        subsurface_radius: [1.0f32, 0.8f32, 0.6f32],
+        subsurface_scale_m: 0.02f32,
+        subsurface_anisotropy: 0.0f32,
+        coat_ior: 1.333f32,
+        coat_tint: [1.0f32, 1.0f32, 1.0f32],
+        coat_ripple_scale: 0.08f32,
+        coat_ripple_strength: 0.08f32,
+        heterogeneity_strength: 0.0f32,
+        heterogeneity_scale_m: 0.25f32,
+        color_deep: [0.02f32, 0.08f32, 0.12f32],
+        color_thin: [0.75f32, 0.9f32, 0.96f32],
+    }
+}
+
+priv fn default_arterial_blood_shader() -> ba_commands.svc.types.BeerLambertShader {
+    ba_commands.svc.types.BeerLambertShader {
+        name: "arterial_blood",
+        base_color: [0.045f32, 0.001f32, 0.0015f32, 1.0f32],
+        metallic: 0.0f32,
+        ior: 1.38f32,
+        roughness: 0.012f32,
+        transmission_weight: 0.15f32,
+        coat_weight: 1.0f32,
+        coat_roughness: 0.01f32,
+        volume_absorption_color: [0.62f32, 0.03f32, 0.035f32],
+        volume_absorption_density: 340.0f32,
+        volume_scatter_color: [0.95f32, 0.16f32, 0.12f32],
+        volume_scatter_density: 42.0f32,
+        volume_anisotropy: 0.72f32,
+        specular: 0.5f32,
+        subsurface: 0.0f32,
+        micro_ripple_scale: 0.04f32,
+        micro_ripple_strength: 0.18f32,
+        foam_strength: 0.0f32,
+        clear_fraction: 0.16f32,
+        clear_tint: [0.42f32, 0.012f32, 0.014f32],
+        clear_ior: .None,
+        subsurface_radius: [1.0f32, 0.2f32, 0.12f32],
+        subsurface_scale_m: 0.05f32,
+        subsurface_anisotropy: 0.2f32,
+        coat_ior: 1.38f32,
+        coat_tint: [1.0f32, 0.98f32, 0.98f32],
+        coat_ripple_scale: 0.04f32,
+        coat_ripple_strength: 0.006f32,
+        heterogeneity_strength: 0.85f32,
+        heterogeneity_scale_m: 0.06f32,
+        color_deep: [0.0035f32, 0.0001f32, 0.0002f32],
+        color_thin: [0.23f32, 0.0065f32, 0.006f32],
+    }
+}
+
+priv fn unit_scale(e: ba_commands.dom.NativeEngine) -> f32 {
+    match e.active_scene_data() {
+        .Ok(sc) => {
+            let s = sc.unit_scale
+            if std.f32.is_finite(s) && s > 0.0f32 {
+                s
+            } else {
+                1.0f32
+            }
+        }
+        .Err(_) => 1.0f32,
+    }
+}
+
+priv fn wrap<T>(
+    what: str,
+    move r: Result<T, ba_commands.dom.ShimError>,
+) -> Result<T, ba_protocol.CommandError> {
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_commands.physics.scene.shim(what, e)),
+    }
+}
+
+priv fn dom<T>(
+    what: str,
+    move r: Result<T, ba_commands.dom.ShimError>,
+) -> Result<T, ba_protocol.CommandError> {
+    wrap(what, move r)
+}
+
+priv fn hash16(s: str) -> str {
+    let h = ba_commands.jv.fnv1a64_str(14695981039346656037u64, s)
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_u64_le(h)
+    let bytes = w.into_vec()
+    ba_commands.jv.hex_lower(bytes)
+}
+
+priv fn fmt_f32(x: f32) -> str {
+    ba_commands.jv.fmt_f64(x.to_f64())
+}
+
+priv fn bool_u64(b: bool) -> u64 {
+    if b { 1u64 } else { 0u64 }
+}
+
+priv fn shader_key(look: ba_commands.svc.types.BeerLambertShader) -> str {
+    let clear_ior_s = match look.clear_ior {
+        .Some(v) => fmt_f32(v),
+        .None => "-",
+    }
+    "${
+        look.name
+    }|${fmt_f32(look.base_color[0])},${fmt_f32(look.base_color[1])},${fmt_f32(look.base_color[2])},${fmt_f32(look.base_color[3])}|${fmt_f32(look.metallic)}|${fmt_f32(look.ior)}|${fmt_f32(look.roughness)}|${fmt_f32(look.transmission_weight)}|${fmt_f32(look.coat_weight)}|${fmt_f32(look.coat_roughness)}|${fmt_f32(look.volume_absorption_color[0])},${fmt_f32(look.volume_absorption_color[1])},${fmt_f32(look.volume_absorption_color[2])}|${fmt_f32(look.volume_absorption_density)}|${fmt_f32(look.volume_scatter_color[0])},${fmt_f32(look.volume_scatter_color[1])},${fmt_f32(look.volume_scatter_color[2])}|${fmt_f32(look.volume_scatter_density)}|${fmt_f32(look.volume_anisotropy)}|${fmt_f32(look.specular)}|${fmt_f32(look.subsurface)}|${fmt_f32(look.micro_ripple_scale)}|${fmt_f32(look.micro_ripple_strength)}|${fmt_f32(look.foam_strength)}|${fmt_f32(look.clear_fraction)}|${fmt_f32(look.clear_tint[0])},${fmt_f32(look.clear_tint[1])},${fmt_f32(look.clear_tint[2])}|$clear_ior_s|${fmt_f32(look.subsurface_radius[0])},${fmt_f32(look.subsurface_radius[1])},${fmt_f32(look.subsurface_radius[2])}|${fmt_f32(look.subsurface_scale_m)}|${fmt_f32(look.subsurface_anisotropy)}|${fmt_f32(look.coat_ior)}|${fmt_f32(look.coat_tint[0])},${fmt_f32(look.coat_tint[1])},${fmt_f32(look.coat_tint[2])}|${fmt_f32(look.coat_ripple_scale)}|${fmt_f32(look.coat_ripple_strength)}|${fmt_f32(look.heterogeneity_strength)}|${fmt_f32(look.heterogeneity_scale_m)}|${fmt_f32(look.color_deep[0])},${fmt_f32(look.color_deep[1])},${fmt_f32(look.color_deep[2])}|${fmt_f32(look.color_thin[0])},${fmt_f32(look.color_thin[1])},${fmt_f32(look.color_thin[2])}"
+}
+
+priv fn liquid_tag(
+    material_name: str,
+    look: ba_commands.svc.types.BeerLambertShader,
+    scale: f32,
+    variant: Variant,
+    has_flow: bool,
+) -> str {
+    let foam_s = match variant.foam {
+        .Some(f) => "${fmt_f32(f.tint[0])},${fmt_f32(f.tint[1])},${fmt_f32(f.tint[2])},${fmt_f32(f.bubble_radius_mm)},${fmt_f32(f.clumping)},${fmt_f32(f.dissolve_rate_s)}",
+        .None => "-",
+    }
+    let key = "$material_name|${shader_key(look)}|${fmt_f32(scale)}|${bool_u64(variant.mixed)}|${bool_u64(variant.phase_sss)}|${bool_u64(variant.legacy)}|${bool_u64(variant.thin)}|${bool_u64(has_flow)}|$foam_s"
+    "BA Fluid p1 · ${hash16(key)}"
+}
+
+priv fn gas_tag(
+    material_name: str,
+    look: ba_commands.svc.types.VolumeFireShader,
+) -> str {
+    let key = "$material_name|${look.name}|${fmt_f32(look.smoke_color[0])},${fmt_f32(look.smoke_color[1])},${fmt_f32(look.smoke_color[2])}|${fmt_f32(look.density_scale)}|${fmt_f32(look.anisotropy)}|${fmt_f32(look.blackbody_intensity)}|${fmt_f32(look.temperature_scale)}|${look.density_attribute}|${look.temperature_attribute}|${look.flame_attribute}"
+    "BA Fluid Gas · ${hash16(key)}"
+}
+
+priv fn droplet_tag(
+    material_name: str,
+    kind: str,
+    look: ba_commands.svc.types.BeerLambertShader,
+    scale: f32,
+    variant: Variant,
+) -> str {
+    let key = "$material_name|$kind|${shader_key(look)}|${fmt_f32(scale)}|${bool_u64(variant.mixed)}"
+    "BA Drops p1 · ${hash16(key)}"
+}
+
+priv fn rain_tag(material_name: str, key: str) -> str {
+    "BA Rain · ${hash16("$material_name|$key")}"
+}
+
+priv fn shader_transmittance(
+    look: ba_commands.svc.types.BeerLambertShader,
+    distance_m: f32,
+) -> [f32; 3] {
+    let sig = extinction_coefficient(look)
+    let out: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    out[0] = exp_f32(-sig[0] * distance_m)
+    out[1] = exp_f32(-sig[1] * distance_m)
+    out[2] = exp_f32(-sig[2] * distance_m)
+    out
+}
+
+priv fn transmittance(
+    look: ba_commands.svc.types.BeerLambertShader,
+    distance_m: f32,
+) -> [f32; 3] {
+    shader_transmittance(look, distance_m)
+}
+
+priv fn extinction_coefficient(
+    look: ba_commands.svc.types.BeerLambertShader,
+) -> [f32; 3] {
+    let a0 = max0(1.0f32 - look.volume_absorption_color[0]) * look.volume_absorption_density
+    let a1 = max0(1.0f32 - look.volume_absorption_color[1]) * look.volume_absorption_density
+    let a2 = max0(1.0f32 - look.volume_absorption_color[2]) * look.volume_absorption_density
+    let s0 = max0(look.volume_scatter_color[0]) * look.volume_scatter_density
+    let s1 = max0(look.volume_scatter_color[1]) * look.volume_scatter_density
+    let s2 = max0(look.volume_scatter_color[2]) * look.volume_scatter_density
+    [a0 + s0, a1 + s1, a2 + s2]
+}
+
+priv fn max0(x: f32) -> f32 {
+    if x > 0.0f32 { x } else { 0.0f32 }
+}
+
+priv fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    ba_commands.math.clamp_f32(x, 0.0f32, 1.0f32)
+}
+
+priv fn exp_f32(x: f32) -> f32 {
+    std.f64.exp(x.to_f64()).to_f32()
+}
+
+priv fn sqrt_f32(x: f32) -> f32 {
+    std.f64.sqrt(x.to_f64()).to_f32()
+}
+
+priv fn hypot_f32(a: f32, b: f32) -> f32 {
+    std.f64.hypot(a.to_f64(), b.to_f64()).to_f32()
+}
+
+priv fn snow_relief(bump: [f32; 3], grain: f32) -> [f32; 3] {
+    [bump[0], bump[1], bump[2] * (1.0f32 + grain)]
+}
+
+// ---- DOM node helpers ----
+
+priv fn node_input(
+    e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    socket: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match e.find_input_socket(node, socket) {
+        .Some(s) => .Ok(s),
+        .None => .Err(ba_commands.jv.err_internal("node missing input '$socket'")),
+    }
+}
+
+priv fn node_output(
+    e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    socket: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match e.find_output_socket(node, socket) {
+        .Some(s) => .Ok(s),
+        .None => .Err(ba_commands.jv.err_internal("node missing output '$socket'")),
+    }
+}
+
+priv fn node_input_at(
+    e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    index: u64,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let ins = dom("inputs", e.inputs(node))?
+    match ins.get_cloned(index) {
+        .Some(s) => .Ok(s),
+        .None => .Err(ba_commands.jv.err_internal("missing input socket at index $index")),
+    }
+}
+
+priv fn node_output_at(
+    e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    index: u64,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let outs = dom("outputs", e.outputs(node))?
+    match outs.get_cloned(index) {
+        .Some(s) => .Ok(s),
+        .None => .Err(ba_commands.jv.err_internal("missing output socket at index $index")),
+    }
+}
+
+priv fn n_create(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    idname: str,
+    label: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    dom("create node", e.create_node_at(tree, idname, label, [x, y]))
+}
+
+priv fn add_in(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    kind: str,
+    id: str,
+    name: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    dom("create input socket", e.create_input_socket(node, kind, id, name))
+}
+
+priv fn add_in_float(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    kind: str,
+    id: str,
+    name: str,
+    v: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let s = add_in(mut e, node, kind, id, name)?
+    dom("set socket float", e.set_socket_float(s, v))?
+    .Ok(s)
+}
+
+priv fn add_in_color(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    id: str,
+    name: str,
+    v: [f32; 4],
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let s = add_in(mut e, node, "NodeSocketColor", id, name)?
+    dom("set socket color", e.set_socket_color(s, v))?
+    .Ok(s)
+}
+
+priv fn add_in_vec(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    id: str,
+    name: str,
+    v: [f32; 3],
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let s = add_in(mut e, node, "NodeSocketVector", id, name)?
+    dom("set socket vector", e.set_socket_vector(s, v))?
+    .Ok(s)
+}
+
+priv fn add_in_bool(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    id: str,
+    name: str,
+    v: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let s = add_in(mut e, node, "NodeSocketBool", id, name)?
+    dom("set socket bool", e.set_socket_bool(s, v))?
+    .Ok(s)
+}
+
+priv fn add_out(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    kind: str,
+    id: str,
+    name: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    dom("create output socket", e.create_output_socket(node, kind, id, name))
+}
+
+priv fn set_scalar(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    socket: str,
+    value: f32,
+) -> Result<(), ba_protocol.CommandError> {
+    let s = node_input(e, node, socket)?
+    dom("set socket float", e.set_socket_float(s, value))?
+    .Ok(())
+}
+
+priv fn set_constant(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    index: u64,
+    value: f32,
+) -> Result<(), ba_protocol.CommandError> {
+    let s = node_input_at(e, node, index)?
+    dom("set socket float", e.set_socket_float(s, value))?
+    .Ok(())
+}
+
+priv fn set_rgba(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    socket: str,
+    value: [f32; 4],
+) -> Result<(), ba_protocol.CommandError> {
+    let s = node_input(e, node, socket)?
+    dom("set socket color", e.set_socket_color(s, value))?
+    .Ok(())
+}
+
+priv fn set_rgb(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    socket: str,
+    v: [f32; 3],
+) -> Result<(), ba_protocol.CommandError> {
+    set_rgba(mut e, node, socket, [v[0], v[1], v[2], 1.0f32])
+}
+
+priv fn set_vector(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    socket: str,
+    value: [f32; 3],
+) -> Result<(), ba_protocol.CommandError> {
+    let s = node_input(e, node, socket)?
+    dom("set socket vector", e.set_socket_vector(s, value))?
+    .Ok(())
+}
+
+priv fn set_vector_at(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    index: u64,
+    value: [f32; 3],
+) -> Result<(), ba_protocol.CommandError> {
+    let s = node_input_at(e, node, index)?
+    dom("set socket vector", e.set_socket_vector(s, value))?
+    .Ok(())
+}
+
+priv fn set_flag(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    socket: str,
+    value: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let s = node_input(e, node, socket)?
+    dom("set socket bool", e.set_socket_bool(s, value))?
+    .Ok(())
+}
+
+priv fn set_node_str(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    key: str,
+    value: str,
+) -> Result<(), ba_protocol.CommandError> {
+    dom("set node string", e.set_str(node, key, value))?
+    .Ok(())
+}
+
+priv fn set_node_bool(
+    mut e: ba_commands.dom.NativeEngine,
+    node: ba_commands.dom.Handle,
+    key: str,
+    value: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    dom("set node bool", e.set_bool(node, key, value))?
+    .Ok(())
+}
+
+priv fn link_sockets(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    from_node: ba_commands.dom.Handle,
+    from_sock: ba_commands.dom.Handle,
+    to_node: ba_commands.dom.Handle,
+    to_sock: ba_commands.dom.Handle,
+) -> Result<(), ba_protocol.CommandError> {
+    let _h = dom("link sockets", e.create_link(tree, from_node, from_sock, to_node, to_sock))?
+    .Ok(())
+}
+
+priv fn link(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    from: ba_commands.dom.Handle,
+    out_slot: u64,
+    to: ba_commands.dom.Handle,
+    in_name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let from_sock = node_output_at(e, from, out_slot)?
+    let to_sock = node_input(e, to, in_name)?
+    link_sockets(mut e, tree, from, from_sock, to, to_sock)
+}
+
+priv fn connect(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    from: ba_commands.dom.Handle,
+    out_slot: u64,
+    to: ba_commands.dom.Handle,
+    in_index: u64,
+) -> Result<(), ba_protocol.CommandError> {
+    let from_sock = node_output_at(e, from, out_slot)?
+    let to_sock = node_input_at(e, to, in_index)?
+    link_sockets(mut e, tree, from, from_sock, to, to_sock)
+}
+
+priv fn link_named(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    from: ba_commands.dom.Handle,
+    out_name: str,
+    to: ba_commands.dom.Handle,
+    in_name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let from_sock = node_output(e, from, out_name)?
+    let to_sock = node_input(e, to, in_name)?
+    link_sockets(mut e, tree, from, from_sock, to, to_sock)
+}
+
+priv fn link_named_at(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    from: ba_commands.dom.Handle,
+    out_name: str,
+    to: ba_commands.dom.Handle,
+    in_index: u64,
+) -> Result<(), ba_protocol.CommandError> {
+    let from_sock = node_output(e, from, out_name)?
+    let to_sock = node_input_at(e, to, in_index)?
+    link_sockets(mut e, tree, from, from_sock, to, to_sock)
+}
+
+// ---- Node constructors ----
+
+priv fn n_output_material(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeOutputMaterial", "Material Output", x, y)?
+    add_in(mut e, n, "NodeSocketShader", "Surface", "Surface")?
+    add_in(mut e, n, "NodeSocketShader", "Volume", "Volume")?
+    add_in_vec(mut e, n, "Displacement", "Displacement", [0.0f32; 3])?
+    .Ok(n)
+}
+
+priv fn n_principled(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    label: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeBsdfPrincipled", label, x, y)?
+    add_in_color(mut e, n, "Base Color", "Base Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Metallic", "Metallic", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Roughness", "Roughness", 0.5f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "IOR", "IOR", 1.5f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Alpha", "Alpha", 1.0f32)?
+    add_in_bool(mut e, n, "Thin Wall", "Thin Wall", false)?
+    add_in_vec(mut e, n, "Normal", "Normal", [0.0f32; 3])?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Diffuse Roughness", "Diffuse Roughness", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Subsurface Weight", "Subsurface Weight", 0.0f32)?
+    add_in_vec(mut e, n, "Subsurface Radius", "Subsurface Radius", [1.0f32, 0.2f32, 0.1f32])?
+    add_in_float(mut e, n, "NodeSocketFloatDistance", "Subsurface Scale", "Subsurface Scale", 0.05f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Subsurface IOR", "Subsurface IOR", 1.4f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Subsurface Anisotropy", "Subsurface Anisotropy", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Specular IOR Level", "Specular IOR Level", 0.5f32)?
+    add_in_color(mut e, n, "Specular Tint", "Specular Tint", [1.0f32; 4])?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Anisotropic", "Anisotropic", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Anisotropic Rotation", "Anisotropic Rotation", 0.0f32)?
+    add_in_vec(mut e, n, "Tangent", "Tangent", [0.0f32; 3])?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Transmission Weight", "Transmission Weight", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Transmission Dispersion Scale", "Transmission Dispersion Scale", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Transmission Dispersion Abbe Number", "Transmission Dispersion Abbe Number", 20.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Coat Weight", "Coat Weight", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Coat Roughness", "Coat Roughness", 0.03f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Coat IOR", "Coat IOR", 1.5f32)?
+    add_in_color(mut e, n, "Coat Tint", "Coat Tint", [1.0f32; 4])?
+    add_in_vec(mut e, n, "Coat Normal", "Coat Normal", [0.0f32; 3])?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Sheen Weight", "Sheen Weight", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Sheen Roughness", "Sheen Roughness", 0.5f32)?
+    add_in_color(mut e, n, "Sheen Tint", "Sheen Tint", [1.0f32; 4])?
+    add_in_color(mut e, n, "Emission Color", "Emission Color", [1.0f32; 4])?
+    add_in_float(mut e, n, "NodeSocketFloat", "Emission Strength", "Emission Strength", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatWavelength", "Thin Film Thickness", "Thin Film Thickness", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Thin Film IOR", "Thin Film IOR", 1.33f32)?
+    add_out(mut e, n, "NodeSocketShader", "BSDF", "BSDF")?
+    .Ok(n)
+}
+
+priv fn apply_look(
+    mut e: ba_commands.dom.NativeEngine,
+    bsdf: ba_commands.dom.Handle,
+    look: ba_commands.svc.types.BeerLambertShader,
+) -> Result<(), ba_protocol.CommandError> {
+    set_rgba(mut e, bsdf, "Base Color", look.base_color)?
+    set_scalar(mut e, bsdf, "Metallic", look.metallic)?
+    set_scalar(mut e, bsdf, "Transmission Weight", look.transmission_weight)?
+    set_scalar(mut e, bsdf, "IOR", look.ior)?
+    set_scalar(mut e, bsdf, "Roughness", look.roughness)?
+    set_scalar(mut e, bsdf, "Specular IOR Level", look.specular)?
+    set_scalar(mut e, bsdf, "Subsurface Weight", look.subsurface)?
+    set_scalar(mut e, bsdf, "Coat Weight", look.coat_weight)?
+    set_scalar(mut e, bsdf, "Coat Roughness", look.coat_roughness)?
+    .Ok(())
+}
+
+priv fn n_glass_bsdf(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeBsdfGlass", "Glass BSDF", x, y)?
+    add_in_color(mut e, n, "Color", "Color", [1.0f32; 4])?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Roughness", "Roughness", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "IOR", "IOR", 1.45f32)?
+    add_in_vec(mut e, n, "Normal", "Normal", [0.0f32; 3])?
+    add_out(mut e, n, "NodeSocketShader", "BSDF", "BSDF")?
+    .Ok(n)
+}
+
+priv fn n_transparent_bsdf(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeBsdfTransparent", "Transparent BSDF", x, y)?
+    add_in_color(mut e, n, "Color", "Color", [1.0f32; 4])?
+    add_out(mut e, n, "NodeSocketShader", "BSDF", "BSDF")?
+    .Ok(n)
+}
+
+priv fn n_translucent_bsdf(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeBsdfTranslucent", "Translucent BSDF", x, y)?
+    add_in_color(mut e, n, "Color", "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])?
+    add_in_vec(mut e, n, "Normal", "Normal", [0.0f32; 3])?
+    add_out(mut e, n, "NodeSocketShader", "BSDF", "BSDF")?
+    .Ok(n)
+}
+
+priv fn n_mix_shader(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    a: ba_commands.dom.Handle,
+    b: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeMixShader", "Mix Shader", x, y)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Fac", "Fac", 0.5f32)?
+    add_in(mut e, n, "NodeSocketShader", "Shader", "Shader")?
+    add_in(mut e, n, "NodeSocketShader", "Shader_001", "Shader")?
+    add_out(mut e, n, "NodeSocketShader", "Shader", "Shader")?
+    connect(mut e, tree, a, 0, n, 1)?
+    connect(mut e, tree, b, 0, n, 2)?
+    .Ok(n)
+}
+
+priv fn n_voronoi_f1(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    scale: f32,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeTexVoronoi", "Voronoi Texture", x, y)?
+    add_in_vec(mut e, n, "Vector", "Vector", [0.0f32; 3])?
+    add_in_float(mut e, n, "NodeSocketFloat", "W", "W", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Scale", "Scale", scale)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Detail", "Detail", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Roughness", "Roughness", 0.5f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Lacunarity", "Lacunarity", 2.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Smoothness", "Smoothness", 1.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Exponent", "Exponent", 0.5f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Randomness", "Randomness", 1.0f32)?
+    add_out(mut e, n, "NodeSocketFloat", "Distance", "Distance")?
+    add_out(mut e, n, "NodeSocketColor", "Color", "Color")?
+    add_out(mut e, n, "NodeSocketVector", "Position", "Position")?
+    add_out(mut e, n, "NodeSocketFloat", "W", "W")?
+    add_out(mut e, n, "NodeSocketFloat", "Radius", "Radius")?
+    let fields: [ba_commands.dom.StorageField; 4] = [
+        ba_commands.dom.StorageField.Int { name: "dimensions", value: 3i64 },
+        ba_commands.dom.StorageField.Int { name: "feature", value: 0i64 },
+        ba_commands.dom.StorageField.Int { name: "distance", value: 0i64 },
+        ba_commands.dom.StorageField.Int { name: "normalize", value: 0i64 },
+    ]
+    dom("create node storage", e.create_node_storage(n, "NodeTexVoronoi", fields))?
+    .Ok(n)
+}
+
+priv fn n_noise(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    scale: f32,
+    detail: f32,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeTexNoise", "Noise Texture", x, y)?
+    add_in_vec(mut e, n, "Vector", "Vector", [0.0f32; 3])?
+    add_in_float(mut e, n, "NodeSocketFloat", "W", "W", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Scale", "Scale", scale)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Detail", "Detail", detail)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Roughness", "Roughness", 0.5f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Lacunarity", "Lacunarity", 2.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Offset", "Offset", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Gain", "Gain", 1.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Distortion", "Distortion", 0.0f32)?
+    add_out(mut e, n, "NodeSocketFloat", "Fac", "Fac")?
+    add_out(mut e, n, "NodeSocketColor", "Color", "Color")?
+    let fields: [ba_commands.dom.StorageField; 3] = [
+        ba_commands.dom.StorageField.Int { name: "dimensions", value: 3i64 },
+        ba_commands.dom.StorageField.Int { name: "type", value: 1i64 },
+        ba_commands.dom.StorageField.Int { name: "normalize", value: 1i64 },
+    ]
+    dom("create node storage", e.create_node_storage(n, "NodeTexNoise", fields))?
+    .Ok(n)
+}
+
+priv fn n_mix_rgb(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    blend_type: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeMixRGB", "MixRGB", x, y)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Fac", "Fac", 0.5f32)?
+    add_in_color(mut e, n, "Color1", "Color1", [0.5f32, 0.5f32, 0.5f32, 1.0f32])?
+    add_in_color(mut e, n, "Color2", "Color2", [0.5f32, 0.5f32, 0.5f32, 1.0f32])?
+    add_out(mut e, n, "NodeSocketColor", "Color", "Color")?
+    set_node_str(mut e, n, "blend_type", blend_type)?
+    .Ok(n)
+}
+
+priv fn n_math(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    op: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeMath", "Math", x, y)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Value", "Value", 0.5f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Value_001", "Value", 0.5f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Value_002", "Value", 0.5f32)?
+    add_out(mut e, n, "NodeSocketFloat", "Value", "Value")?
+    set_node_str(mut e, n, "operation", op)?
+    .Ok(n)
+}
+
+priv fn n_vector_math(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    op: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeVectorMath", "Vector Math", x, y)?
+    add_in_vec(mut e, n, "Vector", "Vector", [0.0f32; 3])?
+    add_in_vec(mut e, n, "Vector_001", "Vector", [0.0f32; 3])?
+    add_in_vec(mut e, n, "Vector_002", "Vector", [0.0f32; 3])?
+    add_in_float(mut e, n, "NodeSocketFloat", "Scale", "Scale", 1.0f32)?
+    add_out(mut e, n, "NodeSocketVector", "Vector", "Vector")?
+    add_out(mut e, n, "NodeSocketFloat", "Value", "Value")?
+    set_node_str(mut e, n, "operation", op)?
+    .Ok(n)
+}
+
+priv fn n_vector_transform(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    vector_type: str,
+    convert_from: str,
+    convert_to: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeVectorTransform", "Vector Transform", x, y)?
+    add_in_vec(mut e, n, "Vector", "Vector", [0.5f32, 0.5f32, 0.5f32])?
+    add_out(mut e, n, "NodeSocketVector", "Vector", "Vector")?
+    let fields: [ba_commands.dom.StorageField; 3] = [
+        ba_commands.dom.StorageField.Int { name: "type", value: 0i64 },
+        ba_commands.dom.StorageField.Int { name: "convert_from", value: 0i64 },
+        ba_commands.dom.StorageField.Int { name: "convert_to", value: 1i64 },
+    ]
+    dom("create node storage", e.create_node_storage(n, "NodeShaderVectTransform", fields))?
+    set_node_str(mut e, n, "vector_type", vector_type)?
+    set_node_str(mut e, n, "convert_from", convert_from)?
+    set_node_str(mut e, n, "convert_to", convert_to)?
+    .Ok(n)
+}
+
+priv fn n_map_range(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    interpolation: str,
+    clamp: bool,
+    bounds: [f32; 4],
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeMapRange", "Map Range", x, y)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Value", "Value", 1.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "From Min", "From Min", bounds[0])?
+    add_in_float(mut e, n, "NodeSocketFloat", "From Max", "From Max", bounds[1])?
+    add_in_float(mut e, n, "NodeSocketFloat", "To Min", "To Min", bounds[2])?
+    add_in_float(mut e, n, "NodeSocketFloat", "To Max", "To Max", bounds[3])?
+    add_in_float(mut e, n, "NodeSocketFloat", "Steps", "Steps", 4.0f32)?
+    add_out(mut e, n, "NodeSocketFloat", "Result", "Result")?
+    set_node_str(mut e, n, "interpolation_type", interpolation)?
+    set_node_bool(mut e, n, "clamp", clamp)?
+    .Ok(n)
+}
+
+priv fn map_clamped(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    source: ba_commands.dom.Handle,
+    out_slot: u64,
+    bounds: [f32; 4],
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_map_range(mut e, tree, "LINEAR", true, bounds, x, y)?
+    link(mut e, tree, source, out_slot, n, "Value")?
+    .Ok(n)
+}
+
+priv fn n_bump(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeBump", "Bump", x, y)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Strength", "Strength", 1.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Distance", "Distance", 1.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Filter Width", "Filter Width", 0.1f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Height", "Height", 0.0f32)?
+    add_in_vec(mut e, n, "Normal", "Normal", [0.0f32; 3])?
+    add_out(mut e, n, "NodeSocketVector", "Normal", "Normal")?
+    .Ok(n)
+}
+
+priv fn n_combine_xyz(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeCombineXYZ", "Combine XYZ", x, y)?
+    add_in_float(mut e, n, "NodeSocketFloat", "X", "X", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Y", "Y", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Z", "Z", 0.0f32)?
+    add_out(mut e, n, "NodeSocketVector", "Vector", "Vector")?
+    .Ok(n)
+}
+
+priv fn n_separate_xyz(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeSeparateXYZ", "Separate XYZ", x, y)?
+    add_in_vec(mut e, n, "Vector", "Vector", [0.0f32; 3])?
+    add_out(mut e, n, "NodeSocketFloat", "X", "X")?
+    add_out(mut e, n, "NodeSocketFloat", "Y", "Y")?
+    add_out(mut e, n, "NodeSocketFloat", "Z", "Z")?
+    .Ok(n)
+}
+
+priv fn n_separate_color(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeSeparateColor", "Separate Color", x, y)?
+    add_in_color(mut e, n, "Color", "Color", [0.0f32; 4])?
+    add_out(mut e, n, "NodeSocketFloat", "Red", "Red")?
+    add_out(mut e, n, "NodeSocketFloat", "Green", "Green")?
+    add_out(mut e, n, "NodeSocketFloat", "Blue", "Blue")?
+    .Ok(n)
+}
+
+priv fn n_geometry(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeNewGeometry", "Geometry", x, y)?
+    add_out(mut e, n, "NodeSocketVector", "Position", "Position")?
+    add_out(mut e, n, "NodeSocketVector", "Normal", "Normal")?
+    add_out(mut e, n, "NodeSocketVector", "Tangent", "Tangent")?
+    add_out(mut e, n, "NodeSocketVector", "True Normal", "True Normal")?
+    add_out(mut e, n, "NodeSocketVector", "Incoming", "Incoming")?
+    add_out(mut e, n, "NodeSocketVector", "Parametric", "Parametric")?
+    add_out(mut e, n, "NodeSocketFloat", "Backfacing", "Backfacing")?
+    add_out(mut e, n, "NodeSocketFloat", "Pointiness", "Pointiness")?
+    add_out(mut e, n, "NodeSocketFloat", "Random Per Island", "Random Per Island")?
+    .Ok(n)
+}
+
+priv fn n_light_path(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeLightPath", "Light Path", x, y)?
+    add_out(mut e, n, "NodeSocketFloat", "Is Camera Ray", "Is Camera Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Is Shadow Ray", "Is Shadow Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Is Diffuse Ray", "Is Diffuse Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Is Glossy Ray", "Is Glossy Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Is Singular Ray", "Is Singular Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Is Reflection Ray", "Is Reflection Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Is Transmission Ray", "Is Transmission Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Is Volume Scatter Ray", "Is Volume Scatter Ray")?
+    add_out(mut e, n, "NodeSocketFloat", "Ray Length", "Ray Length")?
+    add_out(mut e, n, "NodeSocketFloat", "Ray Depth", "Ray Depth")?
+    add_out(mut e, n, "NodeSocketFloat", "Diffuse Depth", "Diffuse Depth")?
+    add_out(mut e, n, "NodeSocketFloat", "Glossy Depth", "Glossy Depth")?
+    add_out(mut e, n, "NodeSocketFloat", "Transparent Depth", "Transparent Depth")?
+    add_out(mut e, n, "NodeSocketFloat", "Transmission Depth", "Transmission Depth")?
+    add_out(mut e, n, "NodeSocketFloat", "Portal Depth", "Portal Depth")?
+    .Ok(n)
+}
+
+priv fn n_val_to_rgb(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    interpolation: str,
+    stops: [(f32, [f32; 4])],
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let n = n_create(mut e, tree, "ShaderNodeValToRGB", "Color Ramp", x, y)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Fac", "Fac", 0.5f32)?
+    add_out(mut e, n, "NodeSocketColor", "Color", "Color")?
+    add_out(mut e, n, "NodeSocketFloat", "Alpha", "Alpha")?
+    dom("set color ramp", e.set_color_ramp(n, interpolation, stops))?
+    .Ok(n)
+}
+
+priv fn lerp_float(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    a: (ba_commands.dom.Handle, u64),
+    b: (ba_commands.dom.Handle, u64),
+    fac: (ba_commands.dom.Handle, u64),
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let diff = n_math(mut e, tree, "SUBTRACT", x - 140.0f32, y)?
+    connect(mut e, tree, b.0, b.1, diff, 0)?
+    connect(mut e, tree, a.0, a.1, diff, 1)?
+    let out = n_math(mut e, tree, "MULTIPLY_ADD", x, y)?
+    connect(mut e, tree, diff, 0, out, 0)?
+    connect(mut e, tree, fac.0, fac.1, out, 1)?
+    connect(mut e, tree, a.0, a.1, out, 2)?
+    .Ok(out)
+}
+
+priv fn scattering_medium(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    look: ba_commands.svc.types.BeerLambertShader,
+    scale: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let sc0 = max0(look.volume_scatter_color[0]) * look.volume_scatter_density * scale
+    let sc1 = max0(look.volume_scatter_color[1]) * look.volume_scatter_density * scale
+    let sc2 = max0(look.volume_scatter_color[2]) * look.volume_scatter_density * scale
+    let ab0 = max0(1.0f32 - look.volume_absorption_color[0]) * look.volume_absorption_density * scale
+    let ab1 = max0(1.0f32 - look.volume_absorption_color[1]) * look.volume_absorption_density * scale
+    let ab2 = max0(1.0f32 - look.volume_absorption_color[2]) * look.volume_absorption_density * scale
+    let d0 = sc0 + ab0
+    let d1 = sc1 + ab1
+    let d2 = sc2 + ab2
+    let density = fmax(fmax(d0, d1), d2)
+    let color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let absorption: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    if density > 0.0f32 {
+        color[0] = sc0 / density
+        color[1] = sc1 / density
+        color[2] = sc2 / density
+    }
+    let r0 = density - sc0
+    if r0 > 0.0f32 {
+        let x = clamp01(ab0 / r0)
+        absorption[0] = (1.0f32 - x) * (1.0f32 - x)
+    }
+    let r1 = density - sc1
+    if r1 > 0.0f32 {
+        let x = clamp01(ab1 / r1)
+        absorption[1] = (1.0f32 - x) * (1.0f32 - x)
+    }
+    let r2 = density - sc2
+    if r2 > 0.0f32 {
+        let x = clamp01(ab2 / r2)
+        absorption[2] = (1.0f32 - x) * (1.0f32 - x)
+    }
+    let n = n_create(mut e, tree, "ShaderNodeVolumePrincipled", "Medium", -550.0f32, -320.0f32)?
+    add_in_color(mut e, n, "Color", "Color", color)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Density", "Density", density)?
+    let da = add_in(mut e, n, "NodeSocketString", "Density Attribute", "Density Attribute")?
+    dom("set socket string", e.set_socket_string(da, ""))?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Anisotropy", "Anisotropy", look.volume_anisotropy)?
+    add_in_color(mut e, n, "Absorption Color", "Absorption Color", absorption)?
+    add_in_float(mut e, n, "NodeSocketFloat", "Emission Strength", "Emission Strength", 0.0f32)?
+    add_in_float(mut e, n, "NodeSocketFloatFactor", "Blackbody Intensity", "Blackbody Intensity", 0.0f32)?
+    add_out(mut e, n, "NodeSocketShader", "Volume", "Volume")?
+    .Ok(n)
+}
+
+// ---- Builder ----
+
+priv fn Builder.open(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    tag: str,
+) -> Result<(Option<Builder>, ba_commands.dom.Handle), ba_protocol.CommandError> {
+    let materials = e.items(ba_commands.dom.Kind.Material)
+    for m in materials {
+        if tagged(e, m, tag) {
+            return .Ok((.None, m))
+        }
+    }
+    let material = dom("create material", e.create(ba_commands.dom.Kind.Material, material_name))?
+    dom("enable nodes", e.enable_nodes(material))?
+    let maybe_tree = dom("node tree", e.node_tree(material))?
+    let tree = match maybe_tree {
+        .Some(t) => t,
+        .None => {
+            let n = dom("material name", e.name_of(material))?
+            return .Err(ba_commands.jv.err_internal("material '$n' has no node tree"))
+        }
+    }
+    let links = dom("links", e.links(tree))?
+    for lk in links {
+        dom("remove link", e.remove_link(tree, lk))?
+    }
+    let nodes = dom("nodes", e.nodes(tree))?
+    for nd in nodes {
+        dom("remove node", e.remove_node(tree, nd))?
+    }
+    let b = Builder {
+        material: material,
+        tree: tree,
+        attrs: std.BTreeMap.new<str, ba_commands.dom.Handle>(),
+        light_path_node: .None,
+        tex_coord_node: .None,
+        flow_exists_node: .None,
+    }
+    .Ok((.Some(b), material))
+}
+
+priv fn tagged(
+    e: ba_commands.dom.NativeEngine,
+    material: ba_commands.dom.Handle,
+    tag: str,
+) -> bool {
+    if e.is_linked(material) {
+        return false
+    }
+    match e.idprop_get(material, GRAPH) {
+        .Ok(v) => match v {
+            .Str { value } => value == tag,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn Builder.finish(
+    b: Builder,
+    mut e: ba_commands.dom.NativeEngine,
+    tag: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let v = ba_commands.jv.str_v(tag)
+    dom("set graph tag", e.idprop_set(b.material, GRAPH, move v))?
+    .Ok(b.material)
+}
+
+priv fn Builder.create(
+    b: Builder,
+    mut e: ba_commands.dom.NativeEngine,
+    idname: str,
+    label: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    n_create(mut e, b.tree, idname, label, x, y)
+}
+
+priv fn Builder.attribute(
+    mut b: Builder,
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match b.attrs.get_cloned(name) {
+        .Some(node) => return .Ok(node),
+        .None => (),
+    }
+    let n = n_create(mut e, b.tree, "ShaderNodeAttribute", name, x, y)?
+    add_out(mut e, n, "NodeSocketColor", "Color", "Color")?
+    add_out(mut e, n, "NodeSocketVector", "Vector", "Vector")?
+    add_out(mut e, n, "NodeSocketFloat", "Fac", "Fac")?
+    add_out(mut e, n, "NodeSocketFloat", "Alpha", "Alpha")?
+    set_node_str(mut e, n, "attribute_name", name)?
+    let key = name.clone()
+    b.attrs.insert(move key, move n)
+    .Ok(n)
+}
+
+priv fn Builder.tex_coord(
+    mut b: Builder,
+    mut e: ba_commands.dom.NativeEngine,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match b.tex_coord_node {
+        .Some(n) => return .Ok(n),
+        .None => (),
+    }
+    let n = n_create(mut e, b.tree, "ShaderNodeTexCoord", "Texture Coordinate", x, y)?
+    add_out(mut e, n, "NodeSocketVector", "Generated", "Generated")?
+    add_out(mut e, n, "NodeSocketVector", "Normal", "Normal")?
+    add_out(mut e, n, "NodeSocketVector", "UV", "UV")?
+    add_out(mut e, n, "NodeSocketVector", "Object", "Object")?
+    add_out(mut e, n, "NodeSocketVector", "Camera", "Camera")?
+    add_out(mut e, n, "NodeSocketVector", "Window", "Window")?
+    add_out(mut e, n, "NodeSocketVector", "Reflection", "Reflection")?
+    b.tex_coord_node = .Some(n)
+    .Ok(n)
+}
+
+priv fn Builder.flow_exists(
+    mut b: Builder,
+    mut e: ba_commands.dom.NativeEngine,
+    flow_a: ba_commands.dom.Handle,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match b.flow_exists_node {
+        .Some(n) => return .Ok(n),
+        .None => (),
+    }
+    let length = n_vector_math(mut e, b.tree, "LENGTH", -2660.0f32, y + 320.0f32)?
+    link(mut e, b.tree, flow_a, 1, length, "Vector")?
+    let exists = n_math(mut e, b.tree, "GREATER_THAN", -2400.0f32, y + 320.0f32)?
+    set_constant(mut e, exists, 1, 0.0f32)?
+    link_named_at(mut e, b.tree, length, "Value", exists, 0)?
+    b.flow_exists_node = .Some(exists)
+    .Ok(exists)
+}
+
+priv fn Builder.light_path(
+    mut b: Builder,
+    mut e: ba_commands.dom.NativeEngine,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match b.light_path_node {
+        .Some(n) => return .Ok(n),
+        .None => (),
+    }
+    let n = n_light_path(mut e, b.tree, x, y)?
+    b.light_path_node = .Some(n)
+    .Ok(n)
+}
+
+// ---- Liquid shader construction ----
+
+priv fn advected_noise_with(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    frequency: f32,
+    detail: f32,
+    distortion: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let a = b.attribute(mut e, "flow_a", -2950.0f32, y)?
+    let b_flow = b.attribute(mut e, "flow_b", -2950.0f32, y - 400.0f32)?
+    let flow_mix = b.attribute(mut e, "flow_mix", -2950.0f32, y + 200.0f32)?
+    let exists = b.flow_exists(mut e, a, y)?
+    let object = b.tex_coord(mut e, -2670.0f32, y - 810.0f32)?
+
+    let noise_a = n_noise(mut e, b.tree, frequency, detail, -2660.0f32, y)?
+    if distortion > 0.0f32 {
+        set_scalar(mut e, noise_a, "Distortion", distortion)?
+    }
+    link_named(mut e, b.tree, a, "Vector", noise_a, "Vector")?
+
+    let noise_b = n_noise(mut e, b.tree, frequency, detail, -2660.0f32, y - 400.0f32)?
+    if distortion > 0.0f32 {
+        set_scalar(mut e, noise_b, "Distortion", distortion)?
+    }
+    link_named(mut e, b.tree, b_flow, "Vector", noise_b, "Vector")?
+
+    let noise_obj = n_noise(mut e, b.tree, frequency, detail, -2660.0f32, y - 820.0f32)?
+    if distortion > 0.0f32 {
+        set_scalar(mut e, noise_obj, "Distortion", distortion)?
+    }
+    link_named(mut e, b.tree, object, "Object", noise_obj, "Vector")?
+
+    let cross = lerp_float(
+        mut e,
+        b.tree,
+        (noise_a, 0),
+        (noise_b, 0),
+        (flow_mix, 2),
+        -2350.0f32,
+        y,
+    )?
+    lerp_float(
+        mut e,
+        b.tree,
+        (noise_obj, 0),
+        (cross, 0),
+        (exists, 0),
+        -2090.0f32,
+        y,
+    )
+}
+
+priv fn advected_noise(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    frequency: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    advected_noise_with(mut e, mut b, frequency, 1.0f32, 0.0f32, y)
+}
+
+priv fn advected_swirl(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    inv_scale_m: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let base_freq = fmax(0.22f32 * inv_scale_m, 0.25f32)
+    let coarse = advected_noise_with(mut e, mut b, base_freq, 1.6f32, 0.65f32, y)?
+    let fine = advected_noise_with(mut e, mut b, base_freq * 2.15f32, 1.2f32, 0.42f32, y - 1350.0f32)?
+    let coarse_w = n_math(mut e, b.tree, "MULTIPLY", -1860.0f32, y)?
+    set_constant(mut e, coarse_w, 1, 0.74f32)?
+    connect(mut e, b.tree, coarse, 0, coarse_w, 0)?
+    let combined = n_math(mut e, b.tree, "MULTIPLY_ADD", -1710.0f32, y)?
+    set_constant(mut e, combined, 1, 0.26f32)?
+    connect(mut e, b.tree, fine, 0, combined, 0)?
+    connect(mut e, b.tree, coarse_w, 0, combined, 2)?
+    .Ok(combined)
+}
+
+priv fn film(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    look: ba_commands.svc.types.BeerLambertShader,
+    scale: f32,
+    surfaces: [ba_commands.dom.Handle],
+) -> Result<(), ba_protocol.CommandError> {
+    let bump_opt: Option<ba_commands.dom.Handle> = .None
+    if look.coat_ripple_strength > 0.0f32 && look.coat_weight > 0.0f32 {
+        let height = advected_noise(mut e, mut b, scale / look.coat_ripple_scale, -2700.0f32)?
+        let bump = n_bump(mut e, b.tree, -850.0f32, -2700.0f32)?
+        set_scalar(mut e, bump, "Distance", 0.08f32 * look.coat_ripple_scale / scale)?
+        set_scalar(mut e, bump, "Strength", look.coat_ripple_strength)?
+        link(mut e, b.tree, height, 0, bump, "Height")?
+        bump_opt = .Some(bump)
+    }
+    for bsdf in surfaces {
+        set_scalar(mut e, bsdf, "Coat IOR", look.coat_ior)?
+        set_rgb(mut e, bsdf, "Coat Tint", look.coat_tint)?
+        match bump_opt {
+            .Some(bump) => link(mut e, b.tree, bump, 0, bsdf, "Coat Normal")?,
+            .None => (),
+        }
+    }
+    .Ok(())
+}
+
+priv fn layered(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    body: ba_commands.dom.Handle,
+    look: ba_commands.svc.types.BeerLambertShader,
+    scale: f32,
+) -> Result<Layers, ba_protocol.CommandError> {
+    set_node_str(mut e, body, "subsurface_method", "RANDOM_WALK")?
+    set_vector(mut e, body, "Subsurface Radius", look.subsurface_radius)?
+    set_scalar(mut e, body, "Subsurface Anisotropy", look.subsurface_anisotropy)?
+    set_scalar(mut e, body, "Subsurface Scale", look.subsurface_scale_m / scale)?
+
+    let out = Layers { color: .None, roughness: .None, fraction: .None }
+    if look.heterogeneity_strength > 0.0f32 {
+        let swirl = advected_swirl(mut e, mut b, scale / look.heterogeneity_scale_m, -1100.0f32)?
+        let s = clamp01(look.heterogeneity_strength)
+        let pigment = n_map_range(
+            mut e,
+            b.tree,
+            "SMOOTHERSTEP",
+            true,
+            [0.26f32, 0.74f32, 0.5f32 - 0.5f32 * s, 0.5f32 + 0.5f32 * s],
+            -1560.0f32,
+            -920.0f32,
+        )?
+        link(mut e, b.tree, swirl, 0, pigment, "Value")?
+
+        let deep = n_mix_rgb(mut e, b.tree, "MIX", -1100.0f32, -940.0f32)?
+        set_rgb(mut e, deep, "Color1", look.color_deep)?
+        set_rgba(mut e, deep, "Color2", look.base_color)?
+        let deep_fac = map_clamped(mut e, b.tree, pigment, 0, [0.0f32, 0.5f32, 0.0f32, 1.0f32], -1560.0f32, -1220.0f32)?
+        link(mut e, b.tree, deep_fac, 0, deep, "Fac")?
+
+        let thin = n_mix_rgb(mut e, b.tree, "MIX", -820.0f32, -940.0f32)?
+        set_rgb(mut e, thin, "Color2", look.color_thin)?
+        let thin_fac = map_clamped(mut e, b.tree, pigment, 0, [0.5f32, 1.0f32, 0.0f32, 1.0f32], -1560.0f32, -1520.0f32)?
+        link(mut e, b.tree, thin_fac, 0, thin, "Fac")?
+        link(mut e, b.tree, deep, 0, thin, "Color1")?
+        out.color = .Some(thin)
+
+        let lo_frac = ba_commands.math.clamp_f32(
+            look.clear_fraction * (1.0f32 - 0.68f32 * s),
+            0.16f32,
+            1.0f32,
+        )
+        let hi_frac = fmin(look.clear_fraction + 0.08f32 * s, 0.99f32)
+        let fraction = map_clamped(
+            mut e,
+            b.tree,
+            pigment,
+            0,
+            [0.0f32, 1.0f32, lo_frac, hi_frac],
+            -1560.0f32,
+            -1820.0f32,
+        )?
+        out.fraction = .Some(fraction)
+
+        let rough = map_clamped(
+            mut e,
+            b.tree,
+            pigment,
+            0,
+            [
+                0.0f32,
+                1.0f32,
+                look.roughness * (1.0f32 - 0.16f32),
+                fmin(look.roughness * (1.0f32 + 0.16f32), 1.0f32),
+            ],
+            -1560.0f32,
+            -2120.0f32,
+        )?
+        out.roughness = .Some(rough)
+
+        let radius = look.subsurface_scale_m / scale
+        let sss_scale = map_clamped(
+            mut e,
+            b.tree,
+            pigment,
+            0,
+            [0.0f32, 1.0f32, radius * 0.68f32, radius * 1.22f32],
+            -1560.0f32,
+            -2420.0f32,
+        )?
+        link(mut e, b.tree, sss_scale, 0, body, "Subsurface Scale")?
+    }
+    .Ok(out)
+}
+
+priv fn apply_sss(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    bsdf: ba_commands.dom.Handle,
+    look: ba_commands.svc.types.BeerLambertShader,
+    layers: Layers,
+    source: Option<(ba_commands.dom.Handle, u64)>,
+    froth: Option<ba_commands.dom.Handle>,
+    turbid: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let current = source
+    if current is .None && look.subsurface > 0.0f32 {
+        let node = n_math(mut e, b.tree, "MULTIPLY", -1980.0f32, 160.0f32)?
+        set_constant(mut e, node, 0, look.subsurface)?
+        set_constant(mut e, node, 1, 1.0f32)?
+        current = .Some((node, 0))
+    }
+    let cur_val = match current {
+        .Some(c) => c,
+        .None => return .Ok(()),
+    }
+    let cur = cur_val
+    if turbid {
+        match layers.fraction {
+            .Some(fraction) => {
+                let one_minus = n_math(mut e, b.tree, "SUBTRACT", -1760.0f32, 120.0f32)?
+                set_constant(mut e, one_minus, 0, 1.0f32)?
+                connect(mut e, b.tree, fraction, 0, one_minus, 1)?
+                let mul = n_math(mut e, b.tree, "MULTIPLY", -1620.0f32, 120.0f32)?
+                connect(mut e, b.tree, cur.0, cur.1, mul, 0)?
+                connect(mut e, b.tree, one_minus, 0, mul, 1)?
+                cur = (mul, 0)
+            }
+            .None => {
+                if look.clear_fraction > 0.0f32 {
+                    let mul = n_math(mut e, b.tree, "MULTIPLY", -1620.0f32, 120.0f32)?
+                    connect(mut e, b.tree, cur.0, cur.1, mul, 0)?
+                    set_constant(mut e, mul, 1, 1.0f32 - look.clear_fraction)?
+                    cur = (mul, 0)
+                }
+            }
+        }
+    }
+    match froth {
+        .Some(fr) => {
+            let one_minus = n_math(mut e, b.tree, "SUBTRACT", -1620.0f32, 20.0f32)?
+            set_constant(mut e, one_minus, 0, 1.0f32)?
+            connect(mut e, b.tree, fr, 0, one_minus, 1)?
+            let mul = n_math(mut e, b.tree, "MULTIPLY", -1480.0f32, 20.0f32)?
+            connect(mut e, b.tree, cur.0, cur.1, mul, 0)?
+            connect(mut e, b.tree, one_minus, 0, mul, 1)?
+            cur = (mul, 0)
+        }
+        .None => (),
+    }
+    let path = b.light_path(mut e, -1480.0f32, 200.0f32)?
+    let gate = n_math(mut e, b.tree, "MULTIPLY", -1340.0f32, 200.0f32)?
+    connect(mut e, b.tree, path, 0, gate, 0)?
+    connect(mut e, b.tree, cur.0, cur.1, gate, 1)?
+    link(mut e, b.tree, gate, 0, bsdf, "Subsurface Weight")
+}
+
+priv fn surface_detail(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    bsdf: ba_commands.dom.Handle,
+    look: ba_commands.svc.types.BeerLambertShader,
+    scale: f32,
+    variant: Variant,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    if look.micro_ripple_strength > 0.0f32 {
+        let flow_a = b.attribute(mut e, "flow_a", -1980.0f32, 1800.0f32)?
+        let n1a = n_noise(mut e, b.tree, scale / look.micro_ripple_scale, 0.0f32, -1720.0f32, 1800.0f32)?
+        link(mut e, b.tree, flow_a, 1, n1a, "Vector")?
+        let n2a = n_noise(mut e, b.tree, scale * 2.17f32 / look.micro_ripple_scale, 0.0f32, -1720.0f32, 1320.0f32)?
+        link(mut e, b.tree, flow_a, 1, n2a, "Vector")?
+        let suma = n_math(mut e, b.tree, "MULTIPLY_ADD", -1490.0f32, 1800.0f32)?
+        set_constant(mut e, suma, 1, 0.32f32)?
+        connect(mut e, b.tree, n2a, 0, suma, 0)?
+        connect(mut e, b.tree, n1a, 0, suma, 2)?
+
+        let flow_b = b.attribute(mut e, "flow_b", -1980.0f32, 770.0f32)?
+        let n1b = n_noise(mut e, b.tree, scale / look.micro_ripple_scale, 0.0f32, -1720.0f32, 770.0f32)?
+        link(mut e, b.tree, flow_b, 1, n1b, "Vector")?
+        let n2b = n_noise(mut e, b.tree, scale * 2.17f32 / look.micro_ripple_scale, 0.0f32, -1720.0f32, 290.0f32)?
+        link(mut e, b.tree, flow_b, 1, n2b, "Vector")?
+        let sumb = n_math(mut e, b.tree, "MULTIPLY_ADD", -1490.0f32, 770.0f32)?
+        set_constant(mut e, sumb, 1, 0.32f32)?
+        connect(mut e, b.tree, n2b, 0, sumb, 0)?
+        connect(mut e, b.tree, n1b, 0, sumb, 2)?
+
+        let flow_mix = b.attribute(mut e, "flow_mix", -1980.0f32, -240.0f32)?
+        let cross = n_mix_rgb(mut e, b.tree, "MIX", -1210.0f32, 1200.0f32)?
+        connect(mut e, b.tree, flow_mix, 2, cross, 0)?
+        connect(mut e, b.tree, suma, 0, cross, 1)?
+        connect(mut e, b.tree, sumb, 0, cross, 2)?
+
+        let ripple = b.attribute(mut e, "ripple", -1980.0f32, -430.0f32)?
+        let gain = n_math(mut e, b.tree, "MULTIPLY", -1120.0f32, 810.0f32)?
+        set_constant(mut e, gain, 1, look.micro_ripple_strength)?
+        connect(mut e, b.tree, ripple, 2, gain, 0)?
+
+        let bump = n_bump(mut e, b.tree, -800.0f32, 1140.0f32)?
+        set_scalar(mut e, bump, "Distance", 0.23f32 * look.micro_ripple_scale / scale)?
+        link(mut e, b.tree, cross, 0, bump, "Height")?
+        link(mut e, b.tree, gain, 0, bump, "Strength")?
+        link(mut e, b.tree, bump, 0, bsdf, "Normal")?
+        if look.clear_fraction == 1.0f32 && look.coat_ripple_strength == 0.0f32 {
+            link(mut e, b.tree, bump, 0, bsdf, "Coat Normal")?
+        }
+    }
+
+    let turbid = look.clear_fraction < 1.0f32 && !variant.thin
+    let layers = if turbid {
+        let surfaces: [ba_commands.dom.Handle; 1] = [bsdf]
+        film(mut e, mut b, look, scale, surfaces)?
+        layered(mut e, mut b, bsdf, look, scale)?
+    } else {
+        if look.coat_ripple_strength > 0.0f32 || look.coat_ior != 1.45f32 || look.coat_tint != [1.0f32, 1.0f32, 1.0f32] {
+            let surfaces: [ba_commands.dom.Handle; 1] = [bsdf]
+            film(mut e, mut b, look, scale, surfaces)?
+        }
+        Layers { color: .None, roughness: .None, fraction: .None }
+    }
+
+    if variant.legacy {
+        match layers.fraction {
+            .Some(n) => link(mut e, b.tree, n, 0, bsdf, "Transmission Weight")?,
+            .None => (),
+        }
+        match layers.color {
+            .Some(n) => link(mut e, b.tree, n, 0, bsdf, "Base Color")?,
+            .None => (),
+        }
+        if look.foam_strength > 0.0f32 {
+            let foam_attr = b.attribute(mut e, "foam", -1980.0f32, -620.0f32)?
+            let foam = n_math(mut e, b.tree, "MULTIPLY", -1120.0f32, 345.0f32)?
+            set_constant(mut e, foam, 1, look.foam_strength)?
+            connect(mut e, b.tree, foam_attr, 2, foam, 0)?
+            link(mut e, b.tree, foam, 0, bsdf, "Sheen Weight")?
+
+            let rough = n_math(mut e, b.tree, "MULTIPLY_ADD", -800.0f32, 345.0f32)?
+            set_constant(mut e, rough, 1, 0.4f32)?
+            match layers.roughness {
+                .Some(n) => connect(mut e, b.tree, n, 0, rough, 2)?,
+                .None => set_constant(mut e, rough, 2, look.roughness)?,
+            }
+            connect(mut e, b.tree, foam, 0, rough, 0)?
+            link(mut e, b.tree, rough, 0, bsdf, "Roughness")?
+        } else {
+            match layers.roughness {
+                .Some(n) => link(mut e, b.tree, n, 0, bsdf, "Roughness")?,
+                .None => (),
+            }
+        }
+        if turbid {
+            apply_sss(mut e, mut b, bsdf, look, layers, .None, .None, true)?
+        }
+        return .Ok(bsdf)
+    }
+
+    let base_color: Option<(ba_commands.dom.Handle, u64)> = match layers.color {
+        .Some(n) => Option.Some((n, 0)),
+        .None => .None,
+    }
+    let roughness: Option<(ba_commands.dom.Handle, u64)> = match layers.roughness {
+        .Some(n) => Option.Some((n, 0)),
+        .None => .None,
+    }
+    let transmission: Option<(ba_commands.dom.Handle, u64)> = match layers.fraction {
+        .Some(n) => .Some((n, 0)),
+        .None => .None,
+    }
+    let transmission_default = if turbid {
+        look.clear_fraction
+    } else {
+        look.transmission_weight
+    }
+    let sss_source: Option<(ba_commands.dom.Handle, u64)> = .None
+
+    if variant.mixed {
+        let color_attr = b.attribute(mut e, "mix_color", -1980.0f32, 1340.0f32)?
+        let absorption = b.attribute(mut e, "mix_absorption", -1980.0f32, 1180.0f32)?
+        let separate = n_separate_xyz(mut e, b.tree, -1760.0f32, 1350.0f32)?
+        connect(mut e, b.tree, absorption, 1, separate, 0)?
+        let combine = n_combine_xyz(mut e, b.tree, -1200.0f32, 1350.0f32)?
+        let geometry = n_geometry(mut e, b.tree, -1980.0f32, 1180.0f32)?
+        let light_path = b.light_path(mut e, -1980.0f32, 1040.0f32)?
+        let slot: u64 = 0
+        while slot < 3 {
+            let y = 1400.0f32 - slot.to_f64().to_f32() * 150.0f32
+            let mul = n_math(mut e, b.tree, "MULTIPLY", -1560.0f32, y)?
+            connect(mut e, b.tree, separate, slot, mul, 0)?
+            link_named_at(mut e, b.tree, light_path, "Ray Length", mul, 1)?
+            let neg = n_math(mut e, b.tree, "MULTIPLY", -1400.0f32, y)?
+            set_constant(mut e, neg, 1, -scale)?
+            connect(mut e, b.tree, mul, 0, neg, 0)?
+            let expn = n_math(mut e, b.tree, "EXPONENT", -1240.0f32, y)?
+            connect(mut e, b.tree, neg, 0, expn, 0)?
+            connect(mut e, b.tree, expn, 0, combine, slot)?
+            slot = slot + 1
+        }
+        let beer = n_mix_rgb(mut e, b.tree, "MULTIPLY", -1000.0f32, 1350.0f32)?
+        if turbid {
+            set_rgb(mut e, beer, "Color1", look.clear_tint)?
+            link_named(mut e, b.tree, geometry, "Backfacing", beer, "Fac")?
+            connect(mut e, b.tree, combine, 0, beer, 2)?
+            let tinted = n_mix_rgb(mut e, b.tree, "MULTIPLY", -760.0f32, 1350.0f32)?
+            set_scalar(mut e, tinted, "Fac", 1.0f32)?
+            connect(mut e, b.tree, color_attr, 1, tinted, 1)?
+            connect(mut e, b.tree, beer, 0, tinted, 2)?
+            base_color = .Some((tinted, 0))
+        } else {
+            link_named(mut e, b.tree, geometry, "Backfacing", beer, "Fac")?
+            connect(mut e, b.tree, color_attr, 1, beer, 1)?
+            connect(mut e, b.tree, combine, 0, beer, 2)?
+            base_color = .Some((beer, 0))
+        }
+        let mix_rough = b.attribute(mut e, "mix_roughness", -1980.0f32, 760.0f32)?
+        roughness = .Some((mix_rough, 2))
+        let mix_metal = b.attribute(mut e, "mix_metallic", -1980.0f32, 610.0f32)?
+        link(mut e, b.tree, mix_metal, 2, bsdf, "Metallic")?
+        let mix_ior = b.attribute(mut e, "mix_ior", -1980.0f32, 480.0f32)?
+        link(mut e, b.tree, mix_ior, 2, bsdf, "IOR")?
+        let mix_trans = b.attribute(mut e, "mix_transmission", -1980.0f32, 300.0f32)?
+        transmission = .Some((mix_trans, 2))
+        if variant.phase_sss {
+            let mix_sss = b.attribute(mut e, "mix_subsurface", -1980.0f32, 160.0f32)?
+            sss_source = .Some((mix_sss, 2))
+            if !turbid {
+                set_scalar(mut e, bsdf, "Subsurface Scale", 0.001f32 / fmax(scale, 0.000001f32))?
+                set_vector(mut e, bsdf, "Subsurface Radius", [1.0f32, 0.76f32, 0.49f32])?
+            }
+        }
+    }
+
+    let froth_handle: Option<ba_commands.dom.Handle> = .None
+    match variant.foam {
+        .Some(foam) => {
+            let density_attr = b.attribute(mut e, "foam_density", -1980.0f32, 920.0f32)?
+            let coverage = n_math(mut e, b.tree, "MULTIPLY", -1530.0f32, 920.0f32)?
+            set_constant(mut e, coverage, 1, sqrt_f32(look.foam_strength))?
+            connect(mut e, b.tree, density_attr, 2, coverage, 0)?
+
+            let age_attr = b.attribute(mut e, "foam_age", -1980.0f32, 660.0f32)?
+            let decay = n_math(mut e, b.tree, "MULTIPLY", -1530.0f32, 660.0f32)?
+            set_constant(mut e, decay, 1, -0.65f32 * foam.dissolve_rate_s)?
+            connect(mut e, b.tree, age_attr, 2, decay, 0)?
+            let drainage = n_math(mut e, b.tree, "EXPONENT", -1340.0f32, 660.0f32)?
+            connect(mut e, b.tree, decay, 0, drainage, 0)?
+
+            let depth = n_math(mut e, b.tree, "MULTIPLY", -1120.0f32, 920.0f32)?
+            connect(mut e, b.tree, coverage, 0, depth, 0)?
+            connect(mut e, b.tree, drainage, 0, depth, 1)?
+            let froth = n_map_range(
+                mut e,
+                b.tree,
+                "SMOOTHERSTEP",
+                true,
+                [0.16f32, 0.94f32, 0.0f32, 0.17f32],
+                -880.0f32,
+                920.0f32,
+            )?
+            connect(mut e, b.tree, depth, 0, froth, 0)?
+            froth_handle = .Some(froth)
+
+            let foam_mix = n_mix_rgb(mut e, b.tree, "MIX", -520.0f32, 520.0f32)?
+            if base_color is .None {
+                set_rgba(mut e, foam_mix, "Color1", look.base_color)?
+            }
+            set_rgb(mut e, foam_mix, "Color2", foam.tint)?
+            connect(mut e, b.tree, froth, 0, foam_mix, 0)?
+            match base_color {
+                .Some((base, slot)) => connect(mut e, b.tree, base, slot, foam_mix, 1)?,
+                .None => (),
+            }
+            link(mut e, b.tree, foam_mix, 0, bsdf, "Base Color")?
+
+            let one_minus = n_math(mut e, b.tree, "SUBTRACT", -700.0f32, 170.0f32)?
+            set_constant(mut e, one_minus, 0, 1.0f32)?
+            connect(mut e, b.tree, froth, 0, one_minus, 1)?
+
+            let trans = n_math(mut e, b.tree, "MULTIPLY", -520.0f32, 170.0f32)?
+            match transmission {
+                .Some((src, slot)) => connect(mut e, b.tree, src, slot, trans, 1)?,
+                .None => set_constant(mut e, trans, 1, transmission_default)?,
+            }
+            connect(mut e, b.tree, one_minus, 0, trans, 0)?
+            link(mut e, b.tree, trans, 0, bsdf, "Transmission Weight")?
+
+            let rough_delta = n_math(mut e, b.tree, "SUBTRACT", -700.0f32, 20.0f32)?
+            set_constant(mut e, rough_delta, 0, 0.39f32)?
+            let rough = n_math(mut e, b.tree, "MULTIPLY_ADD", -520.0f32, 20.0f32)?
+            match roughness {
+                .Some((src, slot)) => {
+                    connect(mut e, b.tree, src, slot, rough_delta, 1)?
+                    connect(mut e, b.tree, src, slot, rough, 2)?
+                }
+                .None => {
+                    set_constant(mut e, rough_delta, 1, look.roughness)?
+                    set_constant(mut e, rough, 2, look.roughness)?
+                }
+            }
+            connect(mut e, b.tree, froth, 0, rough, 0)?
+            connect(mut e, b.tree, rough_delta, 0, rough, 1)?
+            link(mut e, b.tree, rough, 0, bsdf, "Roughness")?
+            link(mut e, b.tree, froth, 0, bsdf, "Sheen Weight")?
+
+            let coat = n_math(mut e, b.tree, "MULTIPLY_ADD", -700.0f32, -140.0f32)?
+            set_constant(mut e, coat, 1, -0.35f32 * look.coat_weight)?
+            set_constant(mut e, coat, 2, look.coat_weight)?
+            connect(mut e, b.tree, froth, 0, coat, 0)?
+            link(mut e, b.tree, coat, 0, bsdf, "Coat Weight")?
+        }
+        .None => {
+            match base_color {
+                .Some((base, slot)) => link(mut e, b.tree, base, slot, bsdf, "Base Color")?,
+                .None => (),
+            }
+            match roughness {
+                .Some((src, slot)) => link(mut e, b.tree, src, slot, bsdf, "Roughness")?,
+                .None => (),
+            }
+            match transmission {
+                .Some((src, slot)) => link(mut e, b.tree, src, slot, bsdf, "Transmission Weight")?,
+                .None => {
+                    if turbid {
+                        set_scalar(mut e, bsdf, "Transmission Weight", transmission_default)?
+                    }
+                }
+            }
+        }
+    }
+
+    if turbid || (variant.mixed && variant.phase_sss) {
+        apply_sss(mut e, mut b, bsdf, look, layers, sss_source, froth_handle, turbid)?
+    }
+    .Ok(bsdf)
+}
+
+priv fn thin_wall(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    bsdf: ba_commands.dom.Handle,
+    look: ba_commands.svc.types.BeerLambertShader,
+) -> Result<[f32; 4], ba_protocol.CommandError> {
+    set_flag(mut e, bsdf, "Thin Wall", true)?
+    set_scalar(mut e, bsdf, "Subsurface Weight", 0.0f32)?
+    let tint: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let beam = transmittance(look, 0.004f32)
+    tint[0] = beam[0] * (0.65f32 + 0.35f32 * look.color_thin[0])
+    tint[1] = beam[1] * (0.65f32 + 0.35f32 * look.color_thin[1])
+    tint[2] = beam[2] * (0.65f32 + 0.35f32 * look.color_thin[2])
+    set_rgba(mut e, bsdf, "Base Color", tint)?
+    .Ok(tint)
+}
+
+priv fn build_dielectric(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    tag: str,
+    look: ba_commands.svc.types.BeerLambertShader,
+    variant: Variant,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let scale = unit_scale(e)
+            let out_x = if look.clear_fraction < 1.0f32 && !variant.thin { 420.0f32 } else { 100.0f32 }
+            let output = n_output_material(mut e, b.tree, out_x, 300.0f32)?
+            let bsdf = n_principled(mut e, b.tree, "Principled BSDF", -250.0f32, 500.0f32)?
+            apply_look(mut e, bsdf, look)?
+            if variant.thin {
+                let _t = thin_wall(mut e, b.tree, bsdf, look)?
+                set_scalar(mut e, bsdf, "Transmission Weight", 0.88f32)?
+            }
+            let surface = surface_detail(mut e, mut b, bsdf, look, scale, variant)?
+            link(mut e, b.tree, surface, 0, output, "Surface")?
+            if !variant.thin {
+                let medium = scattering_medium(mut e, b.tree, look, scale)?
+                link(mut e, b.tree, medium, 0, output, "Volume")?
+            }
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+priv fn build_droplet_material(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    tag: str,
+    look: ba_commands.svc.types.BeerLambertShader,
+    variant: Variant,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 100.0f32, 300.0f32)?
+            let bsdf = n_principled(mut e, b.tree, "Principled BSDF", -250.0f32, 500.0f32)?
+            apply_look(mut e, bsdf, look)?
+
+            let kind = b.attribute(mut e, "kind", -1980.0f32, 520.0f32)?
+            let foam_fac = n_math(mut e, b.tree, "COMPARE", -1720.0f32, 560.0f32)?
+            set_constant(mut e, foam_fac, 1, 1.0f32)?
+            set_constant(mut e, foam_fac, 2, 0.5f32)?
+            connect(mut e, b.tree, kind, 2, foam_fac, 0)?
+
+            let bubble_fac = n_math(mut e, b.tree, "COMPARE", -1720.0f32, 360.0f32)?
+            set_constant(mut e, bubble_fac, 1, 2.0f32)?
+            set_constant(mut e, bubble_fac, 2, 0.5f32)?
+            connect(mut e, b.tree, kind, 2, bubble_fac, 0)?
+
+            let tint = match variant.foam {
+                .Some(f) => f.tint,
+                .None => [1.0f32, 1.0f32, 1.0f32],
+            }
+            let dye: [f32; 4] = [1.0f32; 4]
+            if look.clear_fraction < 1.0f32 {
+                dye = thin_wall(mut e, b.tree, bsdf, look)?
+            } else {
+                dye = [
+                    0.84f32 + 0.16f32 * look.base_color[0],
+                    0.84f32 + 0.16f32 * look.base_color[1],
+                    0.84f32 + 0.16f32 * look.base_color[2],
+                    1.0f32,
+                ]
+            }
+            let surface = n_mix_rgb(mut e, b.tree, "MIX", -860.0f32, 750.0f32)?
+            set_rgba(mut e, surface, "Color1", dye)?
+            set_rgb(mut e, surface, "Color2", tint)?
+            connect(mut e, b.tree, foam_fac, 0, surface, 0)?
+
+            let clear = n_mix_rgb(mut e, b.tree, "MIX", -580.0f32, 750.0f32)?
+            set_rgba(mut e, clear, "Color2", [1.0f32; 4])?
+            connect(mut e, b.tree, bubble_fac, 0, clear, 0)?
+            connect(mut e, b.tree, surface, 0, clear, 1)?
+            link(mut e, b.tree, clear, 0, bsdf, "Base Color")?
+
+            let v1 = n_math(mut e, b.tree, "MULTIPLY_ADD", -820.0f32, 440.0f32)?
+            set_constant(mut e, v1, 1, 0.76f32 - 0.995f32)?
+            set_constant(mut e, v1, 2, 0.995f32)?
+            connect(mut e, b.tree, foam_fac, 0, v1, 0)?
+            link(mut e, b.tree, v1, 0, bsdf, "Transmission Weight")?
+
+            let v2 = n_math(mut e, b.tree, "MULTIPLY_ADD", -820.0f32, 180.0f32)?
+            set_constant(mut e, v2, 1, 0.085f32 - 0.032f32)?
+            set_constant(mut e, v2, 2, 0.032f32)?
+            connect(mut e, b.tree, foam_fac, 0, v2, 0)?
+            link(mut e, b.tree, v2, 0, bsdf, "Roughness")?
+
+            set_scalar(mut e, bsdf, "Subsurface Weight", 0.0f32)?
+            set_scalar(mut e, bsdf, "Coat Weight", 0.32f32)?
+            set_scalar(mut e, bsdf, "Coat Roughness", 0.026f32)?
+
+            let ior = n_math(mut e, b.tree, "MULTIPLY_ADD", -820.0f32, -60.0f32)?
+            set_constant(mut e, ior, 1, 1.0f32 / look.ior - look.ior)?
+            set_constant(mut e, ior, 2, look.ior)?
+            connect(mut e, b.tree, bubble_fac, 0, ior, 0)?
+            link(mut e, b.tree, ior, 0, bsdf, "IOR")?
+
+            link(mut e, b.tree, bsdf, 0, output, "Surface")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+priv fn build_gas_material(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    tag: str,
+    look: ba_commands.svc.types.VolumeFireShader,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 300.0f32, 300.0f32)?
+            let medium = n_create(mut e, b.tree, "ShaderNodeVolumePrincipled", "Medium", -550.0f32, -320.0f32)?
+            add_in_color(mut e, medium, "Color", "Color", [look.smoke_color[0], look.smoke_color[1], look.smoke_color[2], 1.0f32])?
+            add_in_float(mut e, medium, "NodeSocketFloat", "Density", "Density", look.density_scale)?
+            let da = add_in(mut e, medium, "NodeSocketString", "Density Attribute", "Density Attribute")?
+            dom("set socket string", e.set_socket_string(da, look.density_attribute))?
+            add_in_float(mut e, medium, "NodeSocketFloat", "Anisotropy", "Anisotropy", look.anisotropy)?
+            add_in_float(mut e, medium, "NodeSocketFloat", "Emission Strength", "Emission Strength", 0.0f32)?
+            add_in_float(mut e, medium, "NodeSocketFloatFactor", "Blackbody Intensity", "Blackbody Intensity", look.blackbody_intensity)?
+            add_in_color(mut e, medium, "Blackbody Tint", "Blackbody Tint", [look.blackbody_tint[0], look.blackbody_tint[1], look.blackbody_tint[2], 1.0f32])?
+            add_in_float(mut e, medium, "NodeSocketFloat", "Temperature", "Temperature", look.temperature_scale)?
+            let ta = add_in(mut e, medium, "NodeSocketString", "Temperature Attribute", "Temperature Attribute")?
+            dom("set socket string", e.set_socket_string(ta, look.temperature_attribute))?
+            add_out(mut e, medium, "NodeSocketShader", "Volume", "Volume")?
+            link(mut e, b.tree, medium, 0, output, "Volume")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+// ---- Snow shader ----
+
+priv fn build_snow_material(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    tag: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let attr = b.attribute(mut e, "snow_state", -2200.0f32, 800.0f32)?
+            let separate = n_separate_color(mut e, b.tree, -1950.0f32, 800.0f32)?
+            link_named(mut e, b.tree, attr, "Color", separate, "Color")?
+            let pos = n_geometry(mut e, b.tree, -2200.0f32, 500.0f32)?
+
+            let pack_attr = b.attribute(mut e, "snow_pack", -2200.0f32, 1020.0f32)?
+            let pack_max = n_math(mut e, b.tree, "MAXIMUM", -1820.0f32, 860.0f32)?
+            link_named(mut e, b.tree, separate, "Red", pack_max, "Value")?
+            link_named(mut e, b.tree, pack_attr, "Fac", pack_max, "Value_001")?
+            let packed = n_map_range(mut e, b.tree, "LINEAR", true, SNOW_PACKED_RANGE, -1700.0f32, 800.0f32)?
+            link_named(mut e, b.tree, pack_max, "Value", packed, "Value")?
+
+            let stops: [(f32, [f32; 4]); 3] = [
+                (SNOW_TINT_POS[0], SNOW_TINT_COLORS[0]),
+                (SNOW_TINT_POS[1], SNOW_TINT_COLORS[1]),
+                (SNOW_TINT_POS[2], SNOW_TINT_COLORS[2]),
+            ]
+            let tint = n_val_to_rgb(mut e, b.tree, "LINEAR", stops, -1450.0f32, 800.0f32)?
+            link_named(mut e, b.tree, packed, "Result", tint, "Fac")?
+            let patch = n_noise(mut e, b.tree, SNOW_PATCH_NOISE[0], SNOW_PATCH_NOISE[1], -1450.0f32, 1120.0f32)?
+            set_scalar(mut e, patch, "Roughness", SNOW_PATCH_NOISE[2])?
+            link_named(mut e, b.tree, pos, "Position", patch, "Vector")?
+            let mottled = n_map_range(mut e, b.tree, "LINEAR", true, SNOW_MOTTLE_RANGE, -1180.0f32, 1120.0f32)?
+            link_named(mut e, b.tree, patch, "Fac", mottled, "Value")?
+            let color = n_vector_math(mut e, b.tree, "SCALE", -920.0f32, 800.0f32)?
+            link_named(mut e, b.tree, tint, "Color", color, "Vector")?
+            link_named(mut e, b.tree, mottled, "Result", color, "Scale")?
+
+            let clod = n_noise(mut e, b.tree, SNOW_CLOD_NOISE[0], SNOW_CLOD_NOISE[1], -1700.0f32, 540.0f32)?
+            set_scalar(mut e, clod, "Roughness", SNOW_CLOD_NOISE[2])?
+            link_named(mut e, b.tree, pos, "Position", clod, "Vector")?
+            let fine = n_noise(mut e, b.tree, SNOW_FINE_NOISE[0], SNOW_FINE_NOISE[1], -1700.0f32, 340.0f32)?
+            set_scalar(mut e, fine, "Roughness", SNOW_FINE_NOISE[2])?
+            link_named(mut e, b.tree, pos, "Position", fine, "Vector")?
+
+            let rel1 = snow_relief(SNOW_CLOD_BUMP, SNOW_GRAIN)
+            let b1 = n_bump(mut e, b.tree, -1050.0f32, 540.0f32)?
+            let torn = n_map_range(
+                mut e,
+                b.tree,
+                "LINEAR",
+                true,
+                [SNOW_BROKEN_RANGE[0], SNOW_BROKEN_RANGE[1], rel1[0], rel1[1]],
+                -1300.0f32,
+                660.0f32,
+            )?
+            link_named(mut e, b.tree, separate, "Green", torn, "Value")?
+            link_named(mut e, b.tree, torn, "Result", b1, "Strength")?
+            set_scalar(mut e, b1, "Distance", rel1[2])?
+            link_named(mut e, b.tree, clod, "Fac", b1, "Height")?
+
+            let rel2 = snow_relief(SNOW_FINE_BUMP, SNOW_GRAIN)
+            let b2 = n_bump(mut e, b.tree, -800.0f32, 540.0f32)?
+            let rasp = n_map_range(
+                mut e,
+                b.tree,
+                "LINEAR",
+                true,
+                [SNOW_BROKEN_RANGE[0], SNOW_BROKEN_RANGE[1], rel2[0], rel2[1]],
+                -1300.0f32,
+                420.0f32,
+            )?
+            link_named(mut e, b.tree, separate, "Green", rasp, "Value")?
+            link_named(mut e, b.tree, rasp, "Result", b2, "Strength")?
+            set_scalar(mut e, b2, "Distance", rel2[2])?
+            link_named(mut e, b.tree, fine, "Fac", b2, "Height")?
+            link_named(mut e, b.tree, b1, "Normal", b2, "Normal")?
+
+            let rough = n_map_range(mut e, b.tree, "LINEAR", true, SNOW_ROUGH_RANGE, -720.0f32, 940.0f32)?
+            link_named(mut e, b.tree, packed, "Result", rough, "Value")?
+            let depth = n_map_range(mut e, b.tree, "LINEAR", true, SNOW_DEPTH_RANGE, -720.0f32, 820.0f32)?
+            link_named(mut e, b.tree, packed, "Result", depth, "Value")?
+
+            let stain = b.attribute(mut e, "snow_stain", -2200.0f32, 1180.0f32)?
+            let stain_len = n_vector_math(mut e, b.tree, "LENGTH", -2020.0f32, 1340.0f32)?
+            link_named(mut e, b.tree, stain, "Color", stain_len, "Vector")?
+            let color_present = n_map_range(mut e, b.tree, "LINEAR", true, [0.005f32, 0.03f32, 0.0f32, 1.0f32], -1850.0f32, 1340.0f32)?
+            link_named(mut e, b.tree, stain_len, "Value", color_present, "Value")?
+            let stain_safe = n_math(mut e, b.tree, "MULTIPLY", -1680.0f32, 1340.0f32)?
+            link_named(mut e, b.tree, stain, "Alpha", stain_safe, "Value")?
+            link_named(mut e, b.tree, color_present, "Result", stain_safe, "Value_001")?
+
+            let deep_stain = n_vector_math(mut e, b.tree, "SCALE", -1900.0f32, 1220.0f32)?
+            link_named(mut e, b.tree, stain, "Color", deep_stain, "Vector")?
+            set_scalar(mut e, deep_stain, "Scale", 0.20f32)?
+            let sat_fac = n_map_range(mut e, b.tree, "LINEAR", true, [0.28f32, 0.80f32, 0.0f32, 1.0f32], -1500.0f32, 1140.0f32)?
+            link_named(mut e, b.tree, stain_safe, "Value", sat_fac, "Value")?
+            let stain_albedo = n_mix_rgb(mut e, b.tree, "MIX", -1300.0f32, 1220.0f32)?
+            link_named(mut e, b.tree, sat_fac, "Result", stain_albedo, "Fac")?
+            link_named(mut e, b.tree, stain, "Color", stain_albedo, "Color1")?
+            link_named(mut e, b.tree, deep_stain, "Vector", stain_albedo, "Color2")?
+
+            let wet_state = n_map_range(mut e, b.tree, "LINEAR", true, SNOW_WET_STATE_RANGE, -1500.0f32, 980.0f32)?
+            link_named(mut e, b.tree, separate, "Blue", wet_state, "Value")?
+            let wet_dark_fac = n_map_range(mut e, b.tree, "LINEAR", true, [0.0f32, 0.62f32, 0.0f32, 0.88f32], -1250.0f32, 980.0f32)?
+            link_named(mut e, b.tree, wet_state, "Result", wet_dark_fac, "Value")?
+            let wet_color = n_mix_rgb(mut e, b.tree, "MIX", -980.0f32, 980.0f32)?
+            link_named(mut e, b.tree, wet_dark_fac, "Result", wet_color, "Fac")?
+            link_named(mut e, b.tree, color, "Vector", wet_color, "Color1")?
+            set_rgba(mut e, wet_color, "Color2", [0.16f32, 0.21f32, 0.29f32, 1.0f32])?
+
+            let albedo_fac = n_map_range(mut e, b.tree, "LINEAR", true, [0.03f32, 0.52f32, 0.0f32, 0.98f32], -1300.0f32, 1060.0f32)?
+            link_named(mut e, b.tree, stain_safe, "Value", albedo_fac, "Value")?
+            let final_color = n_mix_rgb(mut e, b.tree, "MIX", -650.0f32, 1100.0f32)?
+            link_named(mut e, b.tree, albedo_fac, "Result", final_color, "Fac")?
+            link_named(mut e, b.tree, wet_color, "Color", final_color, "Color1")?
+            link_named(mut e, b.tree, stain_albedo, "Color", final_color, "Color2")?
+
+            let glaze_attr = b.attribute(mut e, "snow_glaze", -2200.0f32, 1480.0f32)?
+            let glaze_sep = n_separate_color(mut e, b.tree, -1950.0f32, 1480.0f32)?
+            link_named(mut e, b.tree, glaze_attr, "Color", glaze_sep, "Color")?
+            let glaze_inv = n_map_range(mut e, b.tree, "LINEAR", true, [0.0f32, 1.0f32, 1.0f32, 0.0f32], -1700.0f32, 1480.0f32)?
+            link_named(mut e, b.tree, glaze_sep, "Red", glaze_inv, "Value")?
+
+            let wet_or_stain = n_math(mut e, b.tree, "MAXIMUM", -1500.0f32, 1240.0f32)?
+            link_named(mut e, b.tree, wet_state, "Result", wet_or_stain, "Value")?
+            link_named(mut e, b.tree, stain_safe, "Value", wet_or_stain, "Value_001")?
+
+            let grain_vor = n_voronoi_f1(mut e, b.tree, 900.0f32, -1700.0f32, -180.0f32)?
+            link_named(mut e, b.tree, pos, "Position", grain_vor, "Vector")?
+            let wet_grain = n_map_range(mut e, b.tree, "LINEAR", true, [0.04f32, 0.55f32, 0.0f32, 0.85f32], -1300.0f32, -180.0f32)?
+            link_named(mut e, b.tree, wet_or_stain, "Value", wet_grain, "Value")?
+            let grain_gated = n_math(mut e, b.tree, "MULTIPLY", -900.0f32, -180.0f32)?
+            link_named(mut e, b.tree, wet_grain, "Result", grain_gated, "Value")?
+            link_named(mut e, b.tree, glaze_inv, "Result", grain_gated, "Value_001")?
+            let grain_bump = n_bump(mut e, b.tree, -660.0f32, -180.0f32)?
+            link_named(mut e, b.tree, grain_gated, "Value", grain_bump, "Strength")?
+            set_scalar(mut e, grain_bump, "Distance", 0.0018f32)?
+            link_named(mut e, b.tree, grain_vor, "Distance", grain_bump, "Height")?
+            link_named(mut e, b.tree, b2, "Normal", grain_bump, "Normal")?
+
+            let damp_rough = n_map_range(mut e, b.tree, "LINEAR", true, [0.0f32, 0.68f32, 1.0f32, 0.86f32], -720.0f32, 1060.0f32)?
+            link_named(mut e, b.tree, wet_state, "Result", damp_rough, "Value")?
+            let slush_rough = n_map_range(mut e, b.tree, "LINEAR", true, [0.68f32, 0.96f32, 1.0f32, 0.52f32], -720.0f32, 1160.0f32)?
+            link_named(mut e, b.tree, wet_state, "Result", slush_rough, "Value")?
+            let rough_scale = n_math(mut e, b.tree, "MULTIPLY", -580.0f32, 1080.0f32)?
+            link_named(mut e, b.tree, damp_rough, "Result", rough_scale, "Value")?
+            link_named(mut e, b.tree, slush_rough, "Result", rough_scale, "Value_001")?
+            let rough_wet = n_math(mut e, b.tree, "MULTIPLY", -480.0f32, 960.0f32)?
+            link_named(mut e, b.tree, rough, "Result", rough_wet, "Value")?
+            link_named(mut e, b.tree, rough_scale, "Value", rough_wet, "Value_001")?
+            let final_rough = n_map_range(mut e, b.tree, "LINEAR", true, [0.18f32, 0.94f32, 0.18f32, 0.94f32], -300.0f32, 960.0f32)?
+            link_named(mut e, b.tree, rough_wet, "Value", final_rough, "Value")?
+
+            let slush_coat = n_map_range(mut e, b.tree, "LINEAR", true, [0.68f32, 0.95f32, 0.0f32, 0.24f32], -620.0f32, 1280.0f32)?
+            link_named(mut e, b.tree, wet_state, "Result", slush_coat, "Value")?
+            let glaze_coat = n_map_range(mut e, b.tree, "LINEAR", true, [0.02f32, 0.70f32, 0.0f32, 0.92f32], -620.0f32, 1420.0f32)?
+            link_named(mut e, b.tree, glaze_sep, "Red", glaze_coat, "Value")?
+            let wet_coat = n_math(mut e, b.tree, "MAXIMUM", -420.0f32, 1320.0f32)?
+            link_named(mut e, b.tree, slush_coat, "Result", wet_coat, "Value")?
+            link_named(mut e, b.tree, glaze_coat, "Result", wet_coat, "Value_001")?
+            let coat_rough = n_map_range(mut e, b.tree, "LINEAR", true, [0.0f32, 0.70f32, 0.20f32, 0.035f32], -420.0f32, 1440.0f32)?
+            link_named(mut e, b.tree, glaze_sep, "Red", coat_rough, "Value")?
+
+            let specular = n_map_range(
+                mut e,
+                b.tree,
+                "LINEAR",
+                true,
+                [0.0f32, 1.0f32, SNOW_SPECULAR_RANGE[0], SNOW_SPECULAR_RANGE[1]],
+                -480.0f32,
+                1100.0f32,
+            )?
+            link_named(mut e, b.tree, wet_state, "Result", specular, "Value")?
+            let sss_weight = n_map_range(
+                mut e,
+                b.tree,
+                "LINEAR",
+                true,
+                [0.0f32, 0.85f32, SNOW_SUBSURFACE_WEIGHT, 0.22f32],
+                -480.0f32,
+                760.0f32,
+            )?
+            link_named(mut e, b.tree, wet_or_stain, "Value", sss_weight, "Value")?
+
+            let bsdf = n_principled(mut e, b.tree, "Principled BSDF", -250.0f32, 700.0f32)?
+            link_named(mut e, b.tree, sss_weight, "Result", bsdf, "Subsurface Weight")?
+            set_vector(mut e, bsdf, "Subsurface Radius", SNOW_SUBSURFACE_RADIUS)?
+            link_named(mut e, b.tree, specular, "Result", bsdf, "Specular IOR Level")?
+            set_scalar(mut e, bsdf, "Coat IOR", 1.333f32)?
+            link_named(mut e, b.tree, final_color, "Color", bsdf, "Base Color")?
+            link_named(mut e, b.tree, final_rough, "Result", bsdf, "Roughness")?
+            link_named(mut e, b.tree, wet_coat, "Value", bsdf, "Coat Weight")?
+            link_named(mut e, b.tree, coat_rough, "Result", bsdf, "Coat Roughness")?
+            link_named(mut e, b.tree, grain_bump, "Normal", bsdf, "Coat Normal")?
+            link_named(mut e, b.tree, depth, "Result", bsdf, "Subsurface Scale")?
+            link_named(mut e, b.tree, grain_bump, "Normal", bsdf, "Normal")?
+
+            let cells = n_voronoi_f1(mut e, b.tree, SNOW_VORONOI_SCALE, -1700.0f32, -400.0f32)?
+            link_named(mut e, b.tree, pos, "Position", cells, "Vector")?
+            let chance = n_separate_color(mut e, b.tree, -1380.0f32, -400.0f32)?
+            link_named(mut e, b.tree, cells, "Color", chance, "Color")?
+            let tilt = n_vector_math(mut e, b.tree, "SUBTRACT", -1140.0f32, -400.0f32)?
+            link_named(mut e, b.tree, cells, "Color", tilt, "Vector")?
+            set_vector_at(mut e, tilt, 1, SNOW_TILT_CENTER)?
+            let wide = n_vector_math(mut e, b.tree, "SCALE", -900.0f32, -400.0f32)?
+            link_named(mut e, b.tree, tilt, "Vector", wide, "Vector")?
+            set_scalar(mut e, wide, "Scale", SNOW_FACET_SCALE)?
+            let facing = n_vector_math(mut e, b.tree, "ADD", -660.0f32, -400.0f32)?
+            link_named(mut e, b.tree, wide, "Vector", facing, "Vector")?
+            link_named(mut e, b.tree, pos, "Normal", facing, "Vector_001")?
+            let facet = n_vector_math(mut e, b.tree, "NORMALIZE", -420.0f32, -400.0f32)?
+            link_named(mut e, b.tree, facing, "Vector", facet, "Vector")?
+            let lit_bounds: [f32; 4] = [
+                1.0f32 - SNOW_SPARKLE,
+                1.0f32 - SNOW_SPARKLE + SNOW_SPARKLE_WIDTH,
+                SNOW_SPARKLE_TO[0],
+                SNOW_SPARKLE_TO[1],
+            ]
+            let lit = n_map_range(mut e, b.tree, "LINEAR", true, lit_bounds, -180.0f32, -400.0f32)?
+            link_named(mut e, b.tree, chance, "Blue", lit, "Value")?
+
+            let mirror = n_create(mut e, b.tree, "ShaderNodeBsdfGlossy", "Glossy BSDF", 120.0f32, -400.0f32)?
+            add_in_color(mut e, mirror, "Color", "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])?
+            add_in_float(mut e, mirror, "NodeSocketFloatFactor", "Roughness", "Roughness", 0.5f32)?
+            add_in_float(mut e, mirror, "NodeSocketFloat", "Anisotropy", "Anisotropy", 0.0f32)?
+            add_in_float(mut e, mirror, "NodeSocketFloatFactor", "Rotation", "Rotation", 0.0f32)?
+            add_in_vec(mut e, mirror, "Normal", "Normal", [0.0f32; 3])?
+            add_in_vec(mut e, mirror, "Tangent", "Tangent", [0.0f32; 3])?
+            add_in_float(mut e, mirror, "NodeSocketFloat", "Weight", "Weight", 0.0f32)?
+            add_out(mut e, mirror, "NodeSocketShader", "BSDF", "BSDF")?
+            set_rgba(mut e, mirror, "Color", [SNOW_MIRROR_COLOR[0], SNOW_MIRROR_COLOR[1], SNOW_MIRROR_COLOR[2], 1.0f32])?
+            set_scalar(mut e, mirror, "Roughness", SNOW_MIRROR_ROUGHNESS)?
+            link_named(mut e, b.tree, facet, "Vector", mirror, "Normal")?
+
+            let dry_sparkle = n_map_range(mut e, b.tree, "LINEAR", true, [0.0f32, 0.35f32, 1.0f32, 0.0f32], -180.0f32, -560.0f32)?
+            link_named(mut e, b.tree, stain_safe, "Value", dry_sparkle, "Value")?
+            let final_lit = n_math(mut e, b.tree, "MULTIPLY", -20.0f32, -400.0f32)?
+            link_named(mut e, b.tree, lit, "Result", final_lit, "Value")?
+            link_named(mut e, b.tree, dry_sparkle, "Result", final_lit, "Value_001")?
+            let mix = n_mix_shader(mut e, b.tree, bsdf, mirror, 360.0f32, 700.0f32)?
+            connect(mut e, b.tree, final_lit, 0, mix, 0)?
+
+            let light_path = b.light_path(mut e, -180.0f32, 1500.0f32)?
+            let veil = n_map_range(
+                mut e,
+                b.tree,
+                "LINEAR",
+                true,
+                [0.0f32, SNOW_VEIL_REACH, SNOW_VEIL[0], SNOW_VEIL[1]],
+                20.0f32,
+                1500.0f32,
+            )?
+            link_named(mut e, b.tree, light_path, "Ray Length", veil, "Value")?
+            let share = n_math(mut e, b.tree, "MULTIPLY", 200.0f32, 1500.0f32)?
+            link_named(mut e, b.tree, veil, "Result", share, "Value")?
+            link_named(mut e, b.tree, sss_weight, "Result", share, "Value_001")?
+            let filtered = n_math(mut e, b.tree, "MULTIPLY", 360.0f32, 1500.0f32)?
+            link_named(mut e, b.tree, light_path, "Is Shadow Ray", filtered, "Value")?
+            link_named(mut e, b.tree, share, "Value", filtered, "Value_001")?
+            let clear = n_transparent_bsdf(mut e, b.tree, 360.0f32, 520.0f32)?
+            let veiled = n_mix_shader(mut e, b.tree, mix, clear, 560.0f32, 700.0f32)?
+            connect(mut e, b.tree, filtered, 0, veiled, 0)?
+            let out = n_output_material(mut e, b.tree, 760.0f32, 700.0f32)?
+            link(mut e, b.tree, veiled, 0, out, "Surface")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+// ---- Precipitation shaders ----
+
+priv fn build_ribbon_material(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    optics: RainOptics,
+    tint: [f32; 3],
+    look: ba_commands.svc.types.BeerLambertShader,
+    neon: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let key = "streaks|${fmt_f32(optics.opacity)}|${fmt_f32(optics.glint)}|${fmt_f32(optics.roughness)}"
+    let tag = rain_tag(material_name, key)
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 450.0f32, 300.0f32)?
+            let surface = ribbons(mut e, mut b, look, optics, tint, neon)?
+            link(mut e, b.tree, surface, 0, output, "Surface")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+priv fn ribbons(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    look: ba_commands.svc.types.BeerLambertShader,
+    optics: RainOptics,
+    tint: [f32; 3],
+    neon: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let r = tint[0]
+    let g = tint[1]
+    let b_ch = tint[2]
+    let backlight = 0.18f32
+    let kind = b.attribute(mut e, "rain_kind", -1810.0f32, 100.0f32)?
+    let index = n_math(mut e, b.tree, "MULTIPLY_ADD", -1570.0f32, 100.0f32)?
+    set_constant(mut e, index, 1, 0.25f32)?
+    set_constant(mut e, index, 2, 0.125f32)?
+    connect(mut e, b.tree, kind, 2, index, 0)?
+
+    let stops: [(f32, [f32; 4]); 4] = [
+        (0.0f32, [r, g, b_ch, 0.86f32]),
+        (0.25f32, [0.9f32 * sqrt_f32(r), 0.97f32 * sqrt_f32(g), sqrt_f32(b_ch), 1.0f32]),
+        (0.5f32, [r, g, b_ch, 1.0f32]),
+        (0.75f32, [r, g, b_ch, 0.28f32]),
+    ]
+    let palette = n_val_to_rgb(mut e, b.tree, "CONSTANT", stops, -1320.0f32, 100.0f32)?
+    link(mut e, b.tree, index, 0, palette, "Fac")?
+
+    let weight = b.attribute(mut e, "rain_weight", -1570.0f32, 650.0f32)?
+    let gain = n_math(mut e, b.tree, "MULTIPLY", -1320.0f32, 650.0f32)?
+    set_constant(mut e, gain, 1, 1.0f32 / 0.55f32)?
+    connect(mut e, b.tree, weight, 2, gain, 0)?
+
+    let exposure = n_math(mut e, b.tree, "MULTIPLY", -1030.0f32, 650.0f32)?
+    connect(mut e, b.tree, gain, 0, exposure, 0)?
+    connect(mut e, b.tree, palette, 1, exposure, 1)?
+
+    let coverage = n_math(mut e, b.tree, "MINIMUM", -815.0f32, 650.0f32)?
+    set_constant(mut e, coverage, 1, 0.55f32)?
+    connect(mut e, b.tree, exposure, 0, coverage, 0)?
+
+    let knee = n_math(mut e, b.tree, "MULTIPLY_ADD", -815.0f32, 310.0f32)?
+    set_constant(mut e, knee, 1, optics.glint)?
+    set_constant(mut e, knee, 2, 1.0f32)?
+    connect(mut e, b.tree, coverage, 0, knee, 0)?
+
+    let radiance = n_math(mut e, b.tree, "DIVIDE", -585.0f32, 310.0f32)?
+    set_constant(mut e, radiance, 0, optics.glint / (1.0f32 - backlight))?
+    connect(mut e, b.tree, knee, 0, radiance, 1)?
+
+    let body = n_principled(mut e, b.tree, "Principled BSDF", -345.0f32, 175.0f32)?
+    apply_look(mut e, body, look)?
+    let tint4 = thin_wall(mut e, b.tree, body, look)?
+    let dye: [f32; 3] = [
+        tint4[0] * sqrt_f32(r),
+        tint4[1] * sqrt_f32(g),
+        tint4[2] * sqrt_f32(b_ch),
+    ]
+    set_rgb(mut e, body, "Base Color", dye)?
+    set_scalar(mut e, body, "IOR", look.ior)?
+    set_scalar(
+        mut e,
+        body,
+        "Roughness",
+        fmin(hypot_f32(ba_commands.math.clamp_f32(optics.roughness, 0.015f32, 0.35f32), 0.06f32), 1.0f32),
+    )?
+    set_scalar(mut e, body, "Coat Weight", fmax(look.coat_weight, 0.65f32))?
+    set_scalar(mut e, body, "Coat Roughness", 0.03f32)?
+
+    let ice = n_math(mut e, b.tree, "COMPARE", -1320.0f32, -280.0f32)?
+    set_constant(mut e, ice, 1, 1.0f32)?
+    set_constant(mut e, ice, 2, 0.25f32)?
+    connect(mut e, b.tree, kind, 2, ice, 0)?
+
+    let transmission = n_math(mut e, b.tree, "MULTIPLY_ADD", -815.0f32, -280.0f32)?
+    set_constant(mut e, transmission, 1, -0.53f32)?
+    set_constant(mut e, transmission, 2, 0.88f32)?
+    connect(mut e, b.tree, ice, 0, transmission, 0)?
+    link(mut e, b.tree, transmission, 0, body, "Transmission Weight")?
+
+    let glint = if neon {
+        let coords = b.tex_coord(mut e, -1540.0f32, -600.0f32)?
+        let x = n_separate_xyz(mut e, b.tree, -1300.0f32, -600.0f32)?
+        link_named(mut e, b.tree, coords, "Window", x, "Vector")?
+        let blend = n_math(mut e, b.tree, "MULTIPLY_ADD", -1060.0f32, -600.0f32)?
+        set_node_bool(mut e, blend, "use_clamp", true)?
+        set_constant(mut e, blend, 1, 2.5f32)?
+        set_constant(mut e, blend, 2, -0.75f32)?
+        connect(mut e, b.tree, x, 0, blend, 0)?
+        let glow = n_mix_rgb(mut e, b.tree, "MIX", -770.0f32, -600.0f32)?
+        set_rgb(mut e, glow, "Color1", [fmin(3.0f32 * r, 1.0f32), 0.07f32 * g, 0.65f32 * b_ch])?
+        set_rgb(mut e, glow, "Color2", [0.08f32 * r, g, b_ch])?
+        link(mut e, b.tree, blend, 0, glow, "Fac")?
+        glow
+    } else {
+        palette
+    }
+    link(mut e, b.tree, glint, 0, body, "Emission Color")?
+    link(mut e, b.tree, radiance, 0, body, "Emission Strength")?
+
+    let scatter = n_translucent_bsdf(mut e, b.tree, -345.0f32, 410.0f32)?
+    set_rgb(mut e, scatter, "Color", dye)?
+    let drop = n_mix_shader(mut e, b.tree, body, scatter, -85.0f32, 250.0f32)?
+    set_scalar(mut e, drop, "Fac", backlight)?
+    let clear = n_transparent_bsdf(mut e, b.tree, -85.0f32, 535.0f32)?
+    let mix = n_mix_shader(mut e, b.tree, clear, drop, 165.0f32, 420.0f32)?
+    link(mut e, b.tree, coverage, 0, mix, "Fac")?
+    .Ok(mix)
+}
+
+priv fn wet_surface(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    look: ba_commands.svc.types.BeerLambertShader,
+    optics: RainOptics,
+    scale: f32,
+    feather_alpha: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let body = n_principled(mut e, b.tree, "Principled BSDF", -250.0f32, 500.0f32)?
+    apply_look(mut e, body, look)?
+    let tint = thin_wall(mut e, b.tree, body, look)?
+    let mask = b.attribute(mut e, "wet_mask", -2000.0f32, 2510.0f32)?
+    let film_attr = b.attribute(mut e, "thickness", -2000.0f32, 2300.0f32)?
+    let wet = n_math(mut e, b.tree, "MULTIPLY_ADD", -1710.0f32, 2420.0f32)?
+    set_node_bool(mut e, wet, "use_clamp", true)?
+    set_constant(mut e, wet, 1, 2000.0f32)?
+    connect(mut e, b.tree, film_attr, 2, wet, 0)?
+    connect(mut e, b.tree, mask, 2, wet, 2)?
+
+    let darken = n_mix_rgb(mut e, b.tree, "MIX", -1400.0f32, 2420.0f32)?
+    set_rgb(mut e, darken, "Color1", [1.0f32; 3])?
+    set_rgb(
+        mut e,
+        darken,
+        "Color2",
+        [
+            tint[0] * (0.72f32 + 0.19f32 * optics.tint[0]),
+            tint[1] * (0.72f32 + 0.19f32 * optics.tint[1]),
+            tint[2] * (0.72f32 + 0.19f32 * optics.tint[2]),
+        ],
+    )?
+    link(mut e, b.tree, wet, 0, darken, "Fac")?
+    link(mut e, b.tree, darken, 0, body, "Base Color")?
+
+    let coat = n_math(mut e, b.tree, "MULTIPLY", -1100.0f32, 2420.0f32)?
+    set_constant(mut e, coat, 1, fmax(look.coat_weight, 0.32f32))?
+    connect(mut e, b.tree, wet, 0, coat, 0)?
+    link(mut e, b.tree, coat, 0, body, "Coat Weight")?
+
+    set_scalar(mut e, body, "IOR", look.ior)?
+    set_scalar(mut e, body, "Transmission Weight", 0.97f32)?
+    set_scalar(mut e, body, "Coat Roughness", fmax(look.coat_roughness, 0.04f32))?
+    if feather_alpha {
+        link(mut e, b.tree, wet, 0, body, "Alpha")?
+    }
+    let variant = Variant { mixed: false, phase_sss: false, foam: .None, legacy: true, thin: true }
+    surface_detail(mut e, mut b, body, look, scale, variant)
+}
+
+priv fn build_wet_surface_material(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    look: ba_commands.svc.types.BeerLambertShader,
+    optics: RainOptics,
+    scale: f32,
+    film_layer: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let key = "wet|${fmt_f32(scale)}|${bool_u64(film_layer)}|${fmt_f32(optics.roughness)}"
+    let tag = rain_tag(material_name, key)
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 450.0f32, 300.0f32)?
+            let surface = wet_surface(mut e, mut b, look, optics, scale, !film_layer)?
+            if film_layer {
+                let thickness = b.attribute(mut e, "thickness", -240.0f32, -300.0f32)?
+                let fraction = n_math(mut e, b.tree, "MULTIPLY_ADD", 5.0f32, -300.0f32)?
+                set_node_bool(mut e, fraction, "use_clamp", true)?
+                set_constant(mut e, fraction, 1, 1600.0f32)?
+                set_constant(mut e, fraction, 2, 0.065f32)?
+                connect(mut e, b.tree, thickness, 2, fraction, 0)?
+                let clear = n_transparent_bsdf(mut e, b.tree, 0.0f32, -60.0f32)?
+                let wet = n_mix_shader(mut e, b.tree, clear, surface, 200.0f32, 120.0f32)?
+                link(mut e, b.tree, fraction, 0, wet, "Fac")?
+                link(mut e, b.tree, wet, 0, output, "Surface")?
+            } else {
+                link(mut e, b.tree, surface, 0, output, "Surface")?
+            }
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+priv fn blood_puddle_surface(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    look: ba_commands.svc.types.BeerLambertShader,
+    scale: f32,
+    use_rain_rim: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let pool = n_principled(mut e, b.tree, "Principled BSDF", -320.0f32, 520.0f32)?
+    apply_look(mut e, pool, look)?
+    set_flag(mut e, pool, "Thin Wall", true)?
+    set_scalar(mut e, pool, "Subsurface Weight", 0.0f32)?
+    set_scalar(mut e, pool, "IOR", 1.38f32)?
+    set_scalar(mut e, pool, "Roughness", 0.012f32)?
+    set_scalar(mut e, pool, "Coat Weight", 1.0f32)?
+    set_scalar(mut e, pool, "Coat Roughness", 0.01f32)?
+    set_scalar(mut e, pool, "Coat IOR", look.coat_ior)?
+    set_rgb(mut e, pool, "Coat Tint", look.coat_tint)?
+
+    let thickness = b.attribute(mut e, "thickness", -1980.0f32, 2120.0f32)?
+    let neg_tau = n_math(mut e, b.tree, "MULTIPLY", -1720.0f32, 2120.0f32)?
+    set_constant(mut e, neg_tau, 1, -780.0f32)?
+    connect(mut e, b.tree, thickness, 2, neg_tau, 0)?
+    let depth_thin = n_math(mut e, b.tree, "EXPONENT", -1480.0f32, 2120.0f32)?
+    connect(mut e, b.tree, neg_tau, 0, depth_thin, 0)?
+
+    let thin_fac = if use_rain_rim {
+        let rim = b.attribute(mut e, "rain_rim", -1980.0f32, 1860.0f32)?
+        let rim_thin = n_map_range(mut e, b.tree, "SMOOTHERSTEP", true, [0.34f32, 0.92f32, 0.0f32, 1.0f32], -1480.0f32, 1860.0f32)?
+        link(mut e, b.tree, rim, 2, rim_thin, "Value")?
+        let depth_scaled = n_math(mut e, b.tree, "MULTIPLY", -1240.0f32, 2120.0f32)?
+        set_constant(mut e, depth_scaled, 1, 0.55f32)?
+        connect(mut e, b.tree, depth_thin, 0, depth_scaled, 0)?
+        let combined = n_math(mut e, b.tree, "MAXIMUM", -1020.0f32, 1980.0f32)?
+        connect(mut e, b.tree, rim_thin, 0, combined, 0)?
+        connect(mut e, b.tree, depth_scaled, 0, combined, 1)?
+        combined
+    } else {
+        map_clamped(mut e, b.tree, depth_thin, 0, [0.0f32, 1.0f32, 0.0f32, 1.0f32], -1240.0f32, 2120.0f32)?
+    }
+
+    if look.heterogeneity_strength > 0.0f32 {
+        let s = ba_commands.math.clamp_f32(look.heterogeneity_strength, 0.45f32, 1.0f32)
+        let swirl_raw = advected_swirl(mut e, mut b, scale / fmax(look.heterogeneity_scale_m, 0.015f32), 3400.0f32)?
+        let patch = n_map_range(mut e, b.tree, "SMOOTHERSTEP", true, [0.36f32, 0.64f32, 0.0f32, s], -1240.0f32, 2600.0f32)?
+        link(mut e, b.tree, swirl_raw, 0, patch, "Value")?
+
+        let clot_deep: [f32; 3] = [
+            fmin(BLOOD_POOL_CLOT_DEEP[0], look.color_deep[0]),
+            fmin(BLOOD_POOL_CLOT_DEEP[1], look.color_deep[1]),
+            fmin(BLOOD_POOL_CLOT_DEEP[2], look.color_deep[2]),
+        ]
+        let deep_patches = n_mix_rgb(mut e, b.tree, "MIX", -980.0f32, 2440.0f32)?
+        set_rgb(mut e, deep_patches, "Color1", clot_deep)?
+        set_rgb(mut e, deep_patches, "Color2", BLOOD_POOL_OXBLOOD)?
+        link(mut e, b.tree, patch, 0, deep_patches, "Fac")?
+
+        let rim_patches = n_mix_rgb(mut e, b.tree, "MIX", -980.0f32, 2220.0f32)?
+        set_rgb(mut e, rim_patches, "Color1", [0.055f32, 0.0011f32, 0.0013f32])?
+        set_rgb(mut e, rim_patches, "Color2", look.color_thin)?
+        link(mut e, b.tree, patch, 0, rim_patches, "Fac")?
+
+        let rim_gain = n_math(mut e, b.tree, "MULTIPLY_ADD", -980.0f32, 1980.0f32)?
+        set_constant(mut e, rim_gain, 1, 0.45f32)?
+        set_constant(mut e, rim_gain, 2, 0.55f32)?
+        connect(mut e, b.tree, patch, 0, rim_gain, 0)?
+        let organic_thin = n_math(mut e, b.tree, "MULTIPLY", -850.0f32, 1980.0f32)?
+        connect(mut e, b.tree, thin_fac, 0, organic_thin, 0)?
+        connect(mut e, b.tree, rim_gain, 0, organic_thin, 1)?
+
+        let claret = n_mix_rgb(mut e, b.tree, "MIX", -720.0f32, 2100.0f32)?
+        link(mut e, b.tree, organic_thin, 0, claret, "Fac")?
+        link(mut e, b.tree, deep_patches, 0, claret, "Color1")?
+        link(mut e, b.tree, rim_patches, 0, claret, "Color2")?
+        link(mut e, b.tree, claret, 0, pool, "Base Color")?
+
+        let core_trans = n_math(mut e, b.tree, "MULTIPLY_ADD", -980.0f32, 1740.0f32)?
+        set_constant(mut e, core_trans, 1, 0.09f32)?
+        set_constant(mut e, core_trans, 2, 0.03f32)?
+        connect(mut e, b.tree, patch, 0, core_trans, 0)?
+
+        let edge_trans = n_math(mut e, b.tree, "MULTIPLY_ADD", -980.0f32, 1580.0f32)?
+        set_constant(mut e, edge_trans, 1, 0.30f32)?
+        connect(mut e, b.tree, thin_fac, 0, edge_trans, 0)?
+        connect(mut e, b.tree, core_trans, 0, edge_trans, 2)?
+        link(mut e, b.tree, edge_trans, 0, pool, "Transmission Weight")?
+    } else {
+        let claret = n_mix_rgb(mut e, b.tree, "MIX", -760.0f32, 1980.0f32)?
+        set_rgb(mut e, claret, "Color1", BLOOD_POOL_OXBLOOD)?
+        set_rgb(mut e, claret, "Color2", BLOOD_POOL_RUBY_EDGE)?
+        link(mut e, b.tree, thin_fac, 0, claret, "Fac")?
+        link(mut e, b.tree, claret, 0, pool, "Base Color")?
+
+        let trans = n_math(mut e, b.tree, "MULTIPLY_ADD", -760.0f32, 1700.0f32)?
+        set_constant(mut e, trans, 1, 0.33f32)?
+        set_constant(mut e, trans, 2, 0.15f32)?
+        connect(mut e, b.tree, thin_fac, 0, trans, 0)?
+        link(mut e, b.tree, trans, 0, pool, "Transmission Weight")?
+    }
+
+    let wet = b.attribute(mut e, "wet_mask", -1980.0f32, 1540.0f32)?
+    let alpha = n_map_range(mut e, b.tree, "SMOOTHERSTEP", true, [0.0f32, 0.92f32, 0.0f32, 1.0f32], -1020.0f32, 1540.0f32)?
+    link(mut e, b.tree, wet, 2, alpha, "Value")?
+    link(mut e, b.tree, alpha, 0, pool, "Alpha")?
+
+    let mirror_blood = look.clone()
+    mirror_blood.roughness = 0.012f32
+    mirror_blood.coat_weight = 1.0f32
+    mirror_blood.coat_roughness = 0.01f32
+    mirror_blood.coat_ripple_strength = fmin(look.coat_ripple_strength, 0.008f32)
+    let variant = Variant { mixed: false, phase_sss: false, foam: .None, legacy: true, thin: true }
+    let detailed = surface_detail(mut e, mut b, pool, mirror_blood, scale, variant)?
+    shadows(mut e, mut b, detailed, BLOOD_POOL_RUBY_EDGE)
+}
+
+priv fn build_puddle_basin(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    water_look: ba_commands.svc.types.BeerLambertShader,
+    blood_look: ba_commands.svc.types.BeerLambertShader,
+    cfg: Puddle,
+    rain_preset: RainPreset,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let blood = cfg.preset == PuddlePreset.BloodPool || rain_preset == RainPreset.BloodRain
+    let look = if blood { blood_look } else { water_look }
+    let key = "basin|${fmt_f32(cfg.depth_mm)}|${bool_u64(blood)}|${fmt_f32(unit_scale(e))}"
+    let tag = rain_tag(material_name, key)
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 450.0f32, 300.0f32)?
+            let surface = if blood {
+                let scale = unit_scale(e)
+                blood_puddle_surface(mut e, mut b, look, scale, true)?
+            } else {
+                let scale = unit_scale(e)
+                let pool = sheet(mut e, mut b, look, look.roughness, fmax(cfg.depth_mm * 0.001f32, 0.001f32), .Some(scale))?
+                let rim = b.attribute(mut e, "rain_rim", -1080.0f32, 1420.0f32)?
+                let edge = n_map_range(mut e, b.tree, "SMOOTHERSTEP", true, [0.5f32, 1.0f32, 0.0f32, 1.0f32], -780.0f32, 1420.0f32)?
+                link(mut e, b.tree, rim, 2, edge, "Value")?
+
+                let wet = b.attribute(mut e, "wet_mask", -1080.0f32, 1880.0f32)?
+                let tint = n_mix_rgb(mut e, b.tree, "MIX", -780.0f32, 1880.0f32)?
+                let gain = if cfg.preset == PuddlePreset.CobblestonePuddle { 0.68f32 } else { 0.54f32 }
+                set_rgb(mut e, tint, "Color1", [1.0f32; 3])?
+                set_rgb(
+                    mut e,
+                    tint,
+                    "Color2",
+                    [gain * look.color_thin[0], gain * look.color_thin[1], gain * look.color_thin[2]],
+                )?
+                link(mut e, b.tree, wet, 2, tint, "Fac")?
+
+                let collar = n_transparent_bsdf(mut e, b.tree, -400.0f32, 1600.0f32)?
+                link(mut e, b.tree, tint, 0, collar, "Color")?
+                let mix = n_mix_shader(mut e, b.tree, pool, collar, 180.0f32, 1340.0f32)?
+                link(mut e, b.tree, edge, 0, mix, "Fac")?
+                mix
+            }
+            link(mut e, b.tree, surface, 0, output, "Surface")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+priv fn sheet(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    look: ba_commands.svc.types.BeerLambertShader,
+    roughness: f32,
+    depth_m: f32,
+    detail_scale: Option<f32>,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let wet = n_principled(mut e, b.tree, "Principled BSDF", -490.0f32, 440.0f32)?
+    apply_look(mut e, wet, look)?
+    set_flag(mut e, wet, "Thin Wall", true)?
+    set_scalar(mut e, wet, "Subsurface Weight", 0.0f32)?
+    let beam = transmittance(look, depth_m)
+    let tint: [f32; 3] = [
+        beam[0] * look.color_thin[0],
+        beam[1] * look.color_thin[1],
+        beam[2] * look.color_thin[2],
+    ]
+    set_rgb(mut e, wet, "Base Color", tint)?
+    set_scalar(mut e, wet, "IOR", look.ior)?
+    set_scalar(mut e, wet, "Roughness", roughness)?
+    set_scalar(mut e, wet, "Transmission Weight", look.clear_fraction)?
+    set_scalar(mut e, wet, "Coat Weight", fmax(look.coat_weight, 0.32f32))?
+    set_scalar(mut e, wet, "Coat Roughness", fmax(look.coat_roughness, 0.04f32))?
+    let shaded = match detail_scale {
+        .Some(scale) => {
+            let detailed = look.clone()
+            detailed.roughness = roughness
+            let variant = Variant { mixed: false, phase_sss: false, foam: .None, legacy: true, thin: true }
+            surface_detail(mut e, mut b, wet, detailed, scale, variant)?
+        }
+        .None => wet,
+    }
+    shadows(mut e, mut b, shaded, tint)
+}
+
+priv fn build_cap_lens_material(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    look: ba_commands.svc.types.BeerLambertShader,
+    roughness: f32,
+    outside: f32,
+    caustics: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let key = "lens|${fmt_f32(roughness)}|${fmt_f32(outside)}|${bool_u64(caustics)}|${shader_key(look)}"
+    let tag = rain_tag(material_name, key)
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 450.0f32, 300.0f32)?
+            let (surface, _med) = cap_lens(mut e, mut b, look, roughness, outside, caustics)?
+            link(mut e, b.tree, surface, 0, output, "Surface")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+priv fn cap_lens(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    look: ba_commands.svc.types.BeerLambertShader,
+    roughness: f32,
+    outside: f32,
+    caustics: bool,
+) -> Result<(ba_commands.dom.Handle, Option<ba_commands.dom.Handle>), ba_protocol.CommandError> {
+    let ior = look.ior / outside
+    let glass = n_glass_bsdf(mut e, b.tree, -780.0f32, 330.0f32)?
+    set_scalar(mut e, glass, "IOR", ior)?
+    set_scalar(mut e, glass, "Roughness", roughness)?
+    set_rgb(mut e, glass, "Color", look.clear_tint)?
+
+    if look.name != "water" {
+        let path = b.attribute(mut e, "rain_path_m", -1810.0f32, 300.0f32)?
+        let rgb = n_combine_xyz(mut e, b.tree, -1080.0f32, 300.0f32)?
+        let sigmas = extinction_coefficient(look)
+        let i: u64 = 0
+        while i < 3 {
+            let y = 620.0f32 - 250.0f32 * i.to_f64().to_f32()
+            let atten = n_math(mut e, b.tree, "MULTIPLY", -1570.0f32, y)?
+            set_constant(mut e, atten, 1, -sigmas[i])?
+            connect(mut e, b.tree, path, 2, atten, 0)?
+            let beam = n_math(mut e, b.tree, "EXPONENT", -1320.0f32, y)?
+            connect(mut e, b.tree, atten, 0, beam, 0)?
+            connect(mut e, b.tree, beam, 0, rgb, i)?
+            i = i + 1
+        }
+        link(mut e, b.tree, rgb, 0, glass, "Color")?
+    }
+    let f0t = (ior - 1.0f32) / (ior + 1.0f32)
+    let f0 = f0t * f0t
+    let beam3: [f32; 3] = [
+        look.clear_tint[0] * (1.0f32 - f0) * look.clear_fraction,
+        look.clear_tint[1] * (1.0f32 - f0) * look.clear_fraction,
+        look.clear_tint[2] * (1.0f32 - f0) * look.clear_fraction,
+    ]
+    let surface = if caustics {
+        glass
+    } else {
+        shadows(mut e, mut b, glass, beam3)?
+    }
+    .Ok((surface, .None))
+}
+
+priv fn shadows(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    surface: ba_commands.dom.Handle,
+    beam: [f32; 3],
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let path = b.light_path(mut e, -130.0f32, 1050.0f32)?
+    let direct = n_transparent_bsdf(mut e, b.tree, -130.0f32, 100.0f32)?
+    set_rgb(mut e, direct, "Color", beam)?
+    let mix = n_mix_shader(mut e, b.tree, surface, direct, 140.0f32, 400.0f32)?
+    link_named(mut e, b.tree, path, "Is Shadow Ray", mix, "Fac")?
+    .Ok(mix)
+}
+
+priv fn build_trail_material(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    look: ba_commands.svc.types.BeerLambertShader,
+    roughness: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let key = "trail|${fmt_f32(roughness)}|${shader_key(look)}"
+    let tag = rain_tag(material_name, key)
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 450.0f32, 300.0f32)?
+            let wet = sheet(mut e, mut b, look, roughness, 0.0001f32, .None)?
+            let coverage = b.attribute(mut e, "rain_clear", -830.0f32, -160.0f32)?
+            let air = n_transparent_bsdf(mut e, b.tree, -340.0f32, -180.0f32)?
+            let mix = n_mix_shader(mut e, b.tree, air, wet, 220.0f32, 120.0f32)?
+            link(mut e, b.tree, coverage, 2, mix, "Fac")?
+            link(mut e, b.tree, mix, 0, output, "Surface")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+// ---- Weather pane ----
+
+priv fn build_weather_pane(
+    mut e: ba_commands.dom.NativeEngine,
+    material_name: str,
+    cfg: SurfaceDrops,
+    weather: SurfaceWeather,
+    look: ba_commands.svc.types.BeerLambertShader,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let key = "weather|${shader_key(look)}|${fmt_f32(cfg.mist)}|${fmt_f32(cfg.roughness)}"
+    let tag = rain_tag(material_name, key)
+    let opened = Builder.open(mut e, material_name, tag)?
+    let handle = opened.1
+    match move opened.0 {
+        .Some(b) => {
+            let output = n_output_material(mut e, b.tree, 450.0f32, 300.0f32)?
+            let surface = weather_pane_surface(mut e, mut b, cfg, weather, look)?
+            link(mut e, b.tree, surface, 0, output, "Surface")?
+            b.finish(mut e, tag)
+        }
+        .None => .Ok(handle),
+    }
+}
+
+priv fn weather_pane_surface(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    cfg: SurfaceDrops,
+    weather: SurfaceWeather,
+    look: ba_commands.svc.types.BeerLambertShader,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match weather.substrate {
+        .Glass => return weather_glass(mut e, mut b, cfg.mist, look.ior, cfg.roughness),
+        _ => (),
+    }
+    let finish = match weather.substrate {
+        .Paint => Finish {
+            roughness: [0.30f32, 0.15f32],
+            wet_gain: 0.76f32,
+            coat: 1.0f32,
+            grain_m: 0.0018f32,
+            relief_m: 0.000004f32,
+            brush: .None,
+        },
+        .Porous => Finish {
+            roughness: [0.82f32, 0.49f32],
+            wet_gain: 0.38f32,
+            coat: 0.48f32,
+            grain_m: 0.0026f32,
+            relief_m: 0.00012f32,
+            brush: .None,
+        },
+        .Metal => Finish {
+            roughness: [0.43f32, 0.25f32],
+            wet_gain: 0.90f32,
+            coat: 1.0f32,
+            grain_m: 0.016f32,
+            relief_m: 0.000005f32,
+            brush: .Some(brush_axis(cfg)),
+        },
+        .Glass => Finish {
+            roughness: [0.30f32, 0.15f32],
+            wet_gain: 0.76f32,
+            coat: 1.0f32,
+            grain_m: 0.0018f32,
+            relief_m: 0.000004f32,
+            brush: .None,
+        },
+    }
+    let scale = unit_scale(e)
+    let nx = weather.resolution[0]
+    let ny = weather.resolution[1]
+    let nx_f = nx.to_f64().to_f32()
+    let ny_f = ny.to_f64().to_f32()
+    let pitch = fmin(cfg.width_m / fmax(nx_f - 1.0f32, 1.0f32), cfg.height_m / fmax(ny_f - 1.0f32, 1.0f32))
+    let film = Film {
+        ior: look.ior,
+        tint: transmittance(look, 0.0001f32),
+        roughness: fmin(hypot_f32(cfg.roughness, 0.08f32), 0.2f32),
+        height_m: fmin(0.006f32 * pitch, 0.000012f32),
+    }
+    weather_solid(mut e, mut b, finish, film, weather.albedo, scale)
+}
+
+priv fn brush_axis(cfg: SurfaceDrops) -> [f32; 3] {
+    match cfg.chart {
+        .Some(chart) => {
+            let nx = chart.resolution[0]
+            let ny = chart.resolution[1]
+            if nx == 0u32 || ny == 0u32 {
+                return cfg.tangent_v
+            }
+            let nxu = nx.to_u64()
+            let nyu = ny.to_u64()
+            let i = nxu / 2u64 + (nyu / 2u64 - 1u64) * nxu
+            let j = i + nxu
+            if j >= chart.points.len() || i >= chart.points.len() {
+                return cfg.tangent_v
+            }
+            let a = chart.points[i]
+            let b = chart.points[j]
+            let d: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+            let len = sqrt_f32(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+            if len > 0.0f32 {
+                [d[0] / len, d[1] / len, d[2] / len]
+            } else {
+                cfg.tangent_v
+            }
+        }
+        .None => cfg.tangent_v,
+    }
+}
+
+priv fn weather_texture(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    grain_m: f32,
+    brush: Option<[f32; 3]>,
+    x: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let coords = b.tex_coord(mut e, x - 780.0f32, -80.0f32)?
+    let point_node = coords
+    let point_out = "Object"
+    match brush {
+        .Some(axis) => {
+            let project = n_vector_math(mut e, b.tree, "PROJECT", x - 530.0f32, -80.0f32)?
+            link_named_at(mut e, b.tree, point_node, point_out, project, 0)?
+            set_vector_at(mut e, project, 1, axis)?
+            let stretch = n_vector_math(mut e, b.tree, "MULTIPLY_ADD", x - 270.0f32, -80.0f32)?
+            connect(mut e, b.tree, project, 0, stretch, 0)?
+            set_vector_at(mut e, stretch, 1, [31.0f32; 3])?
+            link_named_at(mut e, b.tree, point_node, point_out, stretch, 2)?
+            point_node = stretch
+            point_out = "Vector"
+        }
+        .None => (),
+    }
+    let inv = 1.0f32 / grain_m
+    let noise = n_noise(mut e, b.tree, inv, 2.0f32, x, -80.0f32)?
+    link_named(mut e, b.tree, point_node, point_out, noise, "Vector")?
+    .Ok(noise)
+}
+
+priv fn weather_response(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    wet: ba_commands.dom.Handle,
+    range: [f32; 2],
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let value = n_math(mut e, tree, "MULTIPLY_ADD", x, y)?
+    connect(mut e, tree, wet, 2, value, 0)?
+    set_constant(mut e, value, 1, range[1] - range[0])?
+    set_constant(mut e, value, 2, range[0])?
+    .Ok(value)
+}
+
+priv fn weather_roughness(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    wet: ba_commands.dom.Handle,
+    noise: ba_commands.dom.Handle,
+    range: [f32; 2],
+    x: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let r2: [f32; 2] = [range[0] - 0.09f32, range[1] - 0.09f32]
+    let base = weather_response(mut e, tree, wet, r2, x - 250.0f32, 340.0f32)?
+    let grain = n_math(mut e, tree, "MULTIPLY_ADD", x, 340.0f32)?
+    connect(mut e, tree, noise, 0, grain, 0)?
+    set_constant(mut e, grain, 1, 0.18f32)?
+    connect(mut e, tree, base, 0, grain, 2)?
+    .Ok(grain)
+}
+
+priv fn weather_glass(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    mist: f32,
+    ior: f32,
+    roughness_floor: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let wet = b.attribute(mut e, "rain_wet", -2250.0f32, 350.0f32)?
+    let noise = weather_texture(mut e, mut b, 0.008f32, .None, -2090.0f32)?
+    let rough = weather_roughness(mut e, b.tree, wet, noise, [0.49f32, 0.30f32], -1510.0f32)?
+    let fog = n_principled(mut e, b.tree, "Principled BSDF", -1210.0f32, 110.0f32)?
+    set_flag(mut e, fog, "Thin Wall", true)?
+    set_scalar(mut e, fog, "IOR", 1.333f32)?
+    set_scalar(mut e, fog, "Transmission Weight", 1.0f32)?
+    link(mut e, b.tree, rough, 0, fog, "Roughness")?
+    set_rgb(mut e, fog, "Base Color", [1.0f32, 0.93f32, 0.84f32])?
+
+    let halo = n_translucent_bsdf(mut e, b.tree, -910.0f32, 190.0f32)?
+    set_rgb(mut e, halo, "Color", [1.0f32, 0.74f32, 0.52f32])?
+    let veil = n_mix_shader(mut e, b.tree, fog, halo, -660.0f32, 240.0f32)?
+    set_scalar(mut e, veil, "Fac", 0.10f32)?
+
+    let air = n_transparent_bsdf(mut e, b.tree, -1220.0f32, 790.0f32)?
+    let film = n_principled(mut e, b.tree, "Principled BSDF", -1220.0f32, 590.0f32)?
+    set_flag(mut e, film, "Thin Wall", true)?
+    set_scalar(mut e, film, "IOR", ior)?
+    set_scalar(mut e, film, "Roughness", fmin(hypot_f32(roughness_floor, 0.055f32), 0.22f32))?
+    set_scalar(mut e, film, "Transmission Weight", 1.0f32)?
+    set_rgb(mut e, film, "Base Color", [1.0f32; 3])?
+    let clear = n_mix_shader(mut e, b.tree, air, film, -660.0f32, 550.0f32)?
+    link(mut e, b.tree, wet, 2, clear, "Fac")?
+    let coverage = mist_coverage(mut e, mut b, mist, -900.0f32, 900.0f32)?
+    let pane = n_mix_shader(mut e, b.tree, clear, veil, -390.0f32, 400.0f32)?
+    link(mut e, b.tree, coverage, 0, pane, "Fac")?
+    shadows(mut e, mut b, pane, [1.0f32; 3])
+}
+
+priv fn mist_coverage(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    mist: f32,
+    x: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let clear = b.attribute(mut e, "rain_clear", x - 270.0f32, y)?
+    let coverage = n_math(mut e, b.tree, "MULTIPLY_ADD", x, y)?
+    set_node_bool(mut e, coverage, "use_clamp", true)?
+    set_constant(mut e, coverage, 1, -mist)?
+    set_constant(mut e, coverage, 2, mist)?
+    connect(mut e, b.tree, clear, 2, coverage, 0)?
+    .Ok(coverage)
+}
+
+priv fn weather_bump(
+    mut e: ba_commands.dom.NativeEngine,
+    tree: ba_commands.dom.Handle,
+    source: ba_commands.dom.Handle,
+    distance: f32,
+    y: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let bump = n_bump(mut e, tree, -310.0f32, y)?
+    set_scalar(mut e, bump, "Distance", distance)?
+    set_scalar(mut e, bump, "Filter Width", 1.0f32)?
+    link(mut e, tree, source, 0, bump, "Height")?
+    .Ok(bump)
+}
+
+priv fn weather_solid(
+    mut e: ba_commands.dom.NativeEngine,
+    mut b: Builder,
+    finish: Finish,
+    film: Film,
+    albedo: [f32; 3],
+    scale: f32,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let wet = b.attribute(mut e, "rain_wet", -1510.0f32, 810.0f32)?
+    let body = n_principled(mut e, b.tree, "Principled BSDF", 60.0f32, 520.0f32)?
+    let tint = n_mix_rgb(mut e, b.tree, "MIX", -310.0f32, 890.0f32)?
+    set_rgb(mut e, tint, "Color1", albedo)?
+    set_rgb(
+        mut e,
+        tint,
+        "Color2",
+        [albedo[0] * finish.wet_gain, albedo[1] * finish.wet_gain, albedo[2] * finish.wet_gain],
+    )?
+    link(mut e, b.tree, wet, 2, tint, "Fac")?
+    link(mut e, b.tree, tint, 0, body, "Base Color")?
+    let noise = weather_texture(mut e, mut b, finish.grain_m, finish.brush, -1300.0f32)?
+    let rough = weather_roughness(mut e, b.tree, wet, noise, finish.roughness, -680.0f32)?
+    link(mut e, b.tree, rough, 0, body, "Roughness")?
+    let base = weather_bump(mut e, b.tree, noise, finish.relief_m / scale, 10.0f32)?
+    link(mut e, b.tree, base, 0, body, "Normal")?
+    match finish.brush {
+        .Some(axis) => {
+            set_scalar(mut e, body, "Metallic", 1.0f32)?
+            set_scalar(mut e, body, "Anisotropic", 0.78f32)?
+            let tangent = n_vector_transform(mut e, b.tree, "VECTOR", "OBJECT", "WORLD", -310.0f32, -340.0f32)?
+            set_vector(mut e, tangent, "Vector", axis)?
+            link(mut e, b.tree, tangent, 0, body, "Tangent")?
+        }
+        .None => {
+            let ior_range: [f32; 2] = [1.50f32, 1.50f32 / film.ior]
+            let ior = weather_response(mut e, b.tree, wet, ior_range, -310.0f32, 340.0f32)?
+            link(mut e, b.tree, ior, 0, body, "IOR")?
+        }
+    }
+    set_scalar(mut e, body, "Coat IOR", film.ior)?
+    set_rgb(mut e, body, "Coat Tint", film.tint)?
+    let coat = weather_response(mut e, b.tree, wet, [0.0f32, finish.coat], -630.0f32, -540.0f32)?
+    let gloss = weather_response(mut e, b.tree, wet, [0.28f32, film.roughness], -310.0f32, -770.0f32)?
+    link(mut e, b.tree, coat, 0, body, "Coat Weight")?
+    link(mut e, b.tree, gloss, 0, body, "Coat Roughness")?
+
+    let profile = n_map_range(mut e, b.tree, "SMOOTHERSTEP", true, [0.0f32, 1.0f32, 0.0f32, 1.0f32], -690.0f32, -1060.0f32)?
+    link(mut e, b.tree, wet, 2, profile, "Value")?
+    let meniscus = weather_bump(mut e, b.tree, profile, film.height_m / scale, -1060.0f32)?
+    link(mut e, b.tree, meniscus, 0, body, "Coat Normal")?
+    .Ok(body)
+}
+
+// ---- JSON helpers ----
+
+priv fn liquid_shader_json(
+    sh: ba_commands.svc.types.BeerLambertShader,
+) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let vk = ba_commands.jv.str_v("liquid")
+    ba_commands.jv.set(mut o, "kind", move vk)
+    let vn = ba_commands.jv.str_v(sh.name)
+    ba_commands.jv.set(mut o, "name", move vn)
+    let vbc = ba_commands.jv.f32_4_v(sh.base_color)
+    ba_commands.jv.set(mut o, "base_color", move vbc)
+    let vm = ba_commands.jv.f32_v(sh.metallic)
+    ba_commands.jv.set(mut o, "metallic", move vm)
+    let vior = ba_commands.jv.f32_v(sh.ior)
+    ba_commands.jv.set(mut o, "ior", move vior)
+    let vr = ba_commands.jv.f32_v(sh.roughness)
+    ba_commands.jv.set(mut o, "roughness", move vr)
+    let vt = ba_commands.jv.f32_v(sh.transmission_weight)
+    ba_commands.jv.set(mut o, "transmission_weight", move vt)
+    let vcw = ba_commands.jv.f32_v(sh.coat_weight)
+    ba_commands.jv.set(mut o, "coat_weight", move vcw)
+    let vcr = ba_commands.jv.f32_v(sh.coat_roughness)
+    ba_commands.jv.set(mut o, "coat_roughness", move vcr)
+    let vac = ba_commands.jv.f32_3_v(sh.volume_absorption_color)
+    ba_commands.jv.set(mut o, "volume_absorption_color", move vac)
+    let vad = ba_commands.jv.f32_v(sh.volume_absorption_density)
+    ba_commands.jv.set(mut o, "volume_absorption_density", move vad)
+    let vsc = ba_commands.jv.f32_3_v(sh.volume_scatter_color)
+    ba_commands.jv.set(mut o, "volume_scatter_color", move vsc)
+    let vsd = ba_commands.jv.f32_v(sh.volume_scatter_density)
+    ba_commands.jv.set(mut o, "volume_scatter_density", move vsd)
+    let van = ba_commands.jv.f32_v(sh.volume_anisotropy)
+    ba_commands.jv.set(mut o, "volume_anisotropy", move van)
+    let vcf = ba_commands.jv.f32_v(sh.clear_fraction)
+    ba_commands.jv.set(mut o, "clear_fraction", move vcf)
+    let vct = ba_commands.jv.f32_3_v(sh.clear_tint)
+    ba_commands.jv.set(mut o, "clear_tint", move vct)
+    let vsp = ba_commands.jv.f32_v(sh.specular)
+    ba_commands.jv.set(mut o, "specular", move vsp)
+    let vss = ba_commands.jv.f32_v(sh.subsurface)
+    ba_commands.jv.set(mut o, "subsurface", move vss)
+    let vmr = ba_commands.jv.f32_v(sh.micro_ripple_scale)
+    ba_commands.jv.set(mut o, "micro_ripple_scale", move vmr)
+    let vms = ba_commands.jv.f32_v(sh.micro_ripple_strength)
+    ba_commands.jv.set(mut o, "micro_ripple_strength", move vms)
+    let vfs = ba_commands.jv.f32_v(sh.foam_strength)
+    ba_commands.jv.set(mut o, "foam_strength", move vfs)
+    let vhs = ba_commands.jv.f32_v(sh.heterogeneity_strength)
+    ba_commands.jv.set(mut o, "heterogeneity_strength", move vhs)
+    let vhm = ba_commands.jv.f32_v(sh.heterogeneity_scale_m)
+    ba_commands.jv.set(mut o, "heterogeneity_scale_m", move vhm)
+    o
+}
+
+priv fn gas_shader_json(
+    sh: ba_commands.svc.types.VolumeFireShader,
+) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let vk = ba_commands.jv.str_v("gas")
+    ba_commands.jv.set(mut o, "kind", move vk)
+    let vn = ba_commands.jv.str_v(sh.name)
+    ba_commands.jv.set(mut o, "name", move vn)
+    let vc = ba_commands.jv.f32_3_v(sh.smoke_color)
+    ba_commands.jv.set(mut o, "smoke_color", move vc)
+    let vd = ba_commands.jv.f32_v(sh.density_scale)
+    ba_commands.jv.set(mut o, "density_scale", move vd)
+    let va = ba_commands.jv.f32_v(sh.anisotropy)
+    ba_commands.jv.set(mut o, "anisotropy", move va)
+    let vbi = ba_commands.jv.f32_v(sh.blackbody_intensity)
+    ba_commands.jv.set(mut o, "blackbody_intensity", move vbi)
+    let vbt = ba_commands.jv.f32_3_v(sh.blackbody_tint)
+    ba_commands.jv.set(mut o, "blackbody_tint", move vbt)
+    let vts = ba_commands.jv.f32_v(sh.temperature_scale)
+    ba_commands.jv.set(mut o, "temperature_scale", move vts)
+    let vda = ba_commands.jv.str_v(sh.density_attribute)
+    ba_commands.jv.set(mut o, "density_attribute", move vda)
+    let vta = ba_commands.jv.str_v(sh.temperature_attribute)
+    ba_commands.jv.set(mut o, "temperature_attribute", move vta)
+    let vfa = ba_commands.jv.str_v(sh.flame_attribute)
+    ba_commands.jv.set(mut o, "flame_attribute", move vfa)
+    o
+}

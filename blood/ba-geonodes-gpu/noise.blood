@@ -1,0 +1,206 @@
+// Deterministic 3D Perlin and Voronoi noise matching the CPU reference.
+
+namespace ba_geonodes_gpu
+
+pub fn noise_finalize(a0: u32, b0: u32, c0: u32) -> u32 {
+    let a = a0
+    let b = b0
+    let c = c0
+    c = (c ^ b).wrapping_sub(std.u32.rotate_left(b, 14u32))
+    a = (a ^ c).wrapping_sub(std.u32.rotate_left(c, 11u32))
+    b = (b ^ a).wrapping_sub(std.u32.rotate_left(a, 25u32))
+    c = (c ^ b).wrapping_sub(std.u32.rotate_left(b, 16u32))
+    a = (a ^ c).wrapping_sub(std.u32.rotate_left(c, 4u32))
+    b = (b ^ a).wrapping_sub(std.u32.rotate_left(a, 14u32))
+    (c ^ b).wrapping_sub(std.u32.rotate_left(b, 24u32))
+}
+
+priv fn nse_hash3(kx: u32, ky: u32, kz: u32, has_extra: bool, extra: u32) -> u32 {
+    let base = if has_extra { 0xdeadbf0cu32 } else { 0xdeadbf08u32 }
+    let a = base.wrapping_add(kx)
+    let b = base.wrapping_add(ky)
+    let c = base.wrapping_add(kz)
+    if has_extra {
+        a = a.wrapping_sub(c) ^ std.u32.rotate_left(c, 4u32)
+        c = c.wrapping_add(b)
+        b = b.wrapping_sub(a) ^ std.u32.rotate_left(a, 6u32)
+        a = a.wrapping_add(c)
+        c = c.wrapping_sub(b) ^ std.u32.rotate_left(b, 8u32)
+        b = b.wrapping_add(a)
+        a = a.wrapping_sub(c) ^ std.u32.rotate_left(c, 16u32)
+        c = c.wrapping_add(b)
+        b = b.wrapping_sub(a) ^ std.u32.rotate_left(a, 19u32)
+        a = a.wrapping_add(c)
+        c = c.wrapping_sub(b) ^ std.u32.rotate_left(b, 4u32)
+        b = b.wrapping_add(a)
+        a = a.wrapping_add(extra)
+    }
+    noise_finalize(a, b, c)
+}
+
+priv fn nse_mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn nse_fmod_100k(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    let ax = std.f32.abs(x)
+    if ax < 100000.0f32 {
+        return x
+    }
+    let bits = std.f32.to_bits(x)
+    let neg = (bits & 0x80000000u32) != 0u32
+    let exp = ((bits >> 23u32) & 0xffu32) - 127u32
+    let mant = (bits & 0x7fffffu32) | 0x800000u32
+    if exp >= 23u32 {
+        let shift = exp - 23u32
+        let r = mant % 100000u32
+        let s = shift
+        while s > 0u32 {
+            let step = if s > 15u32 { 15u32 } else { s }
+            r = (r << step) % 100000u32
+            s = s - step
+        }
+        let mag_int = r.to_f32()
+        if neg {
+            return -mag_int
+        }
+        return mag_int
+    }
+    let fb = 23u32 - exp
+    let int_part = mant >> fb
+    let frac_part = mant & ((1u32 << fb) - 1u32)
+    let rem_int = int_part % 100000u32
+    let denom = (1u32 << fb).to_f32()
+    let mag_frac = rem_int.to_f32() + frac_part.to_f32() / denom
+    if neg {
+        -mag_frac
+    } else {
+        mag_frac
+    }
+}
+
+priv fn nse_corner(
+    bx: i32,
+    by: i32,
+    bz: i32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    ox: i32,
+    oy: i32,
+    oz: i32
+) -> f32 {
+    let kx = std.i32.cast_unsigned(bx.wrapping_add(ox))
+    let ky = std.i32.cast_unsigned(by.wrapping_add(oy))
+    let kz = std.i32.cast_unsigned(bz.wrapping_add(oz))
+    let h = nse_hash3(kx, ky, kz, false, 0u32) & 15u32
+    let dx = fx - ox.to_f32()
+    let dy = fy - oy.to_f32()
+    let dz = fz - oz.to_f32()
+    let u = if h < 8u32 { dx } else { dy }
+    let v = if h <= 3u32 {
+        dy
+    } else if h == 12u32 || h == 14u32 {
+        dx
+    } else {
+        dz
+    }
+    let su = if (h & 1u32) == 0u32 { u } else { -u }
+    let sv = if (h & 2u32) == 0u32 { v } else { -v }
+    su + sv
+}
+
+priv fn nse_perlin(p: Vec3) -> f32 {
+    let px = nse_fmod_100k(p.x) + (if std.f32.abs(p.x) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 })
+    let py = nse_fmod_100k(p.y) + (if std.f32.abs(p.y) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 })
+    let pz = nse_fmod_100k(p.z) + (if std.f32.abs(p.z) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 })
+    let bx = std.f32.floor(px)
+    let by = std.f32.floor(py)
+    let bz = std.f32.floor(pz)
+    let fx = px - bx
+    let fy = py - by
+    let fz = pz - bz
+    let bxi = std.f32.to_i32_sat(bx)
+    let byi = std.f32.to_i32_sat(by)
+    let bzi = std.f32.to_i32_sat(bz)
+    let fade_x = fx * fx * fx * (fx * (fx * 6.0f32 - 15.0f32) + 10.0f32)
+    let fade_y = fy * fy * fy * (fy * (fy * 6.0f32 - 15.0f32) + 10.0f32)
+    let fade_z = fz * fz * fz * (fz * (fz * 6.0f32 - 15.0f32) + 10.0f32)
+    let g000 = nse_corner(bxi, byi, bzi, fx, fy, fz, 0i32, 0i32, 0i32)
+    let g100 = nse_corner(bxi, byi, bzi, fx, fy, fz, 1i32, 0i32, 0i32)
+    let g010 = nse_corner(bxi, byi, bzi, fx, fy, fz, 0i32, 1i32, 0i32)
+    let g110 = nse_corner(bxi, byi, bzi, fx, fy, fz, 1i32, 1i32, 0i32)
+    let g001 = nse_corner(bxi, byi, bzi, fx, fy, fz, 0i32, 0i32, 1i32)
+    let g101 = nse_corner(bxi, byi, bzi, fx, fy, fz, 1i32, 0i32, 1i32)
+    let g011 = nse_corner(bxi, byi, bzi, fx, fy, fz, 0i32, 1i32, 1i32)
+    let g111 = nse_corner(bxi, byi, bzi, fx, fy, fz, 1i32, 1i32, 1i32)
+    let row00 = nse_mix(g000, g100, fade_x)
+    let row10 = nse_mix(g010, g110, fade_x)
+    let plane0 = nse_mix(row00, row10, fade_y)
+    let row01 = nse_mix(g001, g101, fade_x)
+    let row11 = nse_mix(g011, g111, fade_x)
+    let plane1 = nse_mix(row01, row11, fade_y)
+    nse_mix(plane0, plane1, fade_z) * 0.982f32
+}
+
+pub fn noise3d(p: Vec3, detail: u32, roughness: f32) -> f32 {
+    let sum = 0.0f32
+    let norm = 0.0f32
+    let amp = 1.0f32
+    let freq = 1.0f32
+    let count = detail.to_u64() + 1u64
+    let i = 0u64
+    while i < count {
+        let q = Vec3.new(p.x * freq, p.y * freq, p.z * freq)
+        sum = sum + nse_perlin(q) * amp
+        norm = norm + amp
+        amp = amp * roughness
+        freq = freq * 2.0f32
+        i = i + 1u64
+    }
+    0.5f32 * sum / norm + 0.5f32
+}
+
+pub fn voronoi3d(p: Vec3) -> f32 {
+    let cx = std.f32.floor(p.x)
+    let cy = std.f32.floor(p.y)
+    let cz = std.f32.floor(p.z)
+    let lx = p.x - cx
+    let ly = p.y - cy
+    let lz = p.z - cz
+    let best = std.f32.MAX
+    let denom = 4294967295u32.to_f32()
+    let zi = -1i32
+    while zi <= 1i32 {
+        let zf = zi.to_f32()
+        let yi = -1i32
+        while yi <= 1i32 {
+            let yf = yi.to_f32()
+            let xi = -1i32
+            while xi <= 1i32 {
+                let xf = xi.to_f32()
+                let kx = std.f32.to_bits(cx + xf)
+                let ky = std.f32.to_bits(cy + yf)
+                let kz = std.f32.to_bits(cz + zf)
+                let hx = nse_hash3(kx, ky, kz, false, 0u32)
+                let hy = nse_hash3(kx, ky, kz, true, 0x3f800000u32)
+                let hz = nse_hash3(kx, ky, kz, true, 0x40000000u32)
+                let jx = hx.to_f32() / denom
+                let jy = hy.to_f32() / denom
+                let jz = hz.to_f32() / denom
+                let dx = lx - (xf + jx)
+                let dy = ly - (yf + jy)
+                let dz = lz - (zf + jz)
+                let d2 = dx * dx + dy * dy + dz * dz
+                best = std.f32.min(best, d2)
+                xi = xi + 1i32
+            }
+            yi = yi + 1i32
+        }
+        zi = zi + 1i32
+    }
+    std.f32.sqrt(best)
+}

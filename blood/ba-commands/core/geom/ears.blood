@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.geom.ears
+
+// Ear clipping of a polygon's outline in the plane, in work that follows its corners
+// rather than their square: the corners that may lie in a triangle are found in a tree
+// instead of by looking at every one, and a corner is looked at again only when one of
+// its neighbours, or the corner that kept it from being an ear, leaves the outline.
+
+priv const NONE: u64 = 18446744073709551615u64
+// Points a leaf of the tree holds.
+priv const LEAF: u64 = 8u64
+
+// Twice the signed area of the triangle (a, b, c); positive when c is to the left of a -> b.
+priv fn twice_area(
+    a: ba_commands.math.Vec2,
+    b: ba_commands.math.Vec2,
+    c: ba_commands.math.Vec2,
+) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn axis_coord(v: ba_commands.math.Vec2, axis: u64) -> f64 {
+    if axis == 0u64 {
+        v.x
+    } else {
+        v.y
+    }
+}
+
+// Whether all four corners of a box lie strictly on the outer side of the edge a -> b.
+priv fn all_outside(
+    a: ba_commands.math.Vec2,
+    b: ba_commands.math.Vec2,
+    c0: ba_commands.math.Vec2,
+    c1: ba_commands.math.Vec2,
+    c2: ba_commands.math.Vec2,
+    c3: ba_commands.math.Vec2,
+    sign: f64,
+) -> bool {
+    (sign * twice_area(a, b, c0) < 0.0) &&
+        (sign * twice_area(a, b, c1) < 0.0) &&
+        (sign * twice_area(a, b, c2) < 0.0) &&
+        (sign * twice_area(a, b, c3) < 0.0)
+}
+
+// Whether `q`, a corner still on the outline, lies in or on the triangle (a, b, c) and so
+// keeps it from being an ear.
+priv fn point_blocks(
+    a: ba_commands.math.Vec2,
+    b: ba_commands.math.Vec2,
+    c: ba_commands.math.Vec2,
+    q: ba_commands.math.Vec2,
+    low: ba_commands.math.Vec2,
+    high: ba_commands.math.Vec2,
+    sign: f64,
+) -> bool {
+    if q.x == a.x && q.y == a.y {
+        return false
+    }
+    if q.x == b.x && q.y == b.y {
+        return false
+    }
+    if q.x == c.x && q.y == c.y {
+        return false
+    }
+    if q.x < low.x || q.y < low.y || q.x > high.x || q.y > high.y {
+        return false
+    }
+    if sign * twice_area(a, b, q) < 0.0 {
+        return false
+    }
+    if sign * twice_area(b, c, q) < 0.0 {
+        return false
+    }
+    if sign * twice_area(c, a, q) < 0.0 {
+        return false
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Node {
+    priv min: ba_commands.math.Vec2
+    priv max: ba_commands.math.Vec2
+    // The slots of `order` below the node, and how many of their points are still there.
+    priv start: u64
+    priv end: u64
+    priv live: u64
+    // The second child; the first follows its parent. Zero for a leaf.
+    priv right: u64
+}
+
+// Points of the plane in a tree split at their medians.
+priv struct Points {
+    priv at: Vec<ba_commands.math.Vec2>
+    priv nodes: Vec<Node>
+    priv order: Vec<u64>
+    // Where each point is in `order`, for those in the tree.
+    priv slot: Vec<u64>
+    priv present: Vec<bool>
+    // Scratch stack for `find`.
+    priv pending: Vec<u64>
+}
+
+priv fn Points.new(at: [ba_commands.math.Vec2], move members: Vec<u64>) -> Points {
+    let count = at.len
+    let member_count = members.len()
+    let coords = Vec.with_capacity<ba_commands.math.Vec2>(count)
+    for i in 0..count {
+        coords.push(at[i])
+    }
+    let points = Points {
+        at: coords,
+        nodes: Vec.new<Node>(),
+        order: members,
+        slot: Vec.filled<u64>(count, NONE),
+        present: Vec.filled<bool>(member_count, true),
+        pending: Vec.new<u64>(),
+    }
+    if member_count > 0u64 {
+        points.build(0u64, member_count)
+    }
+    for s in 0..member_count {
+        let point = points.order[s]
+        points.slot[point] = s
+    }
+    points
+}
+
+priv fn Points.build(mut p: Points, start: u64, end: u64) -> u64 {
+    let min = ba_commands.math.Vec2.new(std.f64.INFINITY, std.f64.INFINITY)
+    let max = ba_commands.math.Vec2.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    for s in start..end {
+        let idx = p.order[s]
+        let pt = p.at[idx]
+        min = ba_commands.math.Vec2.min(min, pt)
+        max = ba_commands.math.Vec2.max(max, pt)
+    }
+    let node = p.nodes.len()
+    p.nodes.push(Node {
+        min: min,
+        max: max,
+        start: start,
+        end: end,
+        live: end - start,
+        right: 0u64,
+    })
+    if end - start > LEAF {
+        let axis = if (max.x - min.x) < (max.y - min.y) {
+            1u64
+        } else {
+            0u64
+        }
+        let middle = (end - start) / 2u64
+        p.sort_range(start, end, axis)
+        p.build(start, start + middle)
+        let right = p.build(start + middle, end)
+        p.nodes[node].right = right
+    }
+    node
+}
+
+// Three-way quicksort of `p.order[start..end]` by one coordinate, so that the two halves
+// around the middle hold the lower and higher points along that axis.
+priv fn Points.sort_range(mut p: Points, start: u64, end: u64, axis: u64) {
+    if end - start <= 1u64 {
+        return
+    }
+    let mid = start + (end - start) / 2u64
+    let pmid = p.order[mid]
+    let pivot = axis_coord(p.at[pmid], axis)
+    let lt: u64 = start
+    let i: u64 = start
+    let gt: u64 = end
+    while i < gt {
+        let pi = p.order[i]
+        let v = axis_coord(p.at[pi], axis)
+        if v < pivot {
+            let tmp = p.order[lt]
+            p.order[lt] = p.order[i]
+            p.order[i] = tmp
+            lt = lt + 1u64
+            i = i + 1u64
+        } else if v > pivot {
+            gt = gt - 1u64
+            let tmp = p.order[i]
+            p.order[i] = p.order[gt]
+            p.order[gt] = tmp
+        } else {
+            i = i + 1u64
+        }
+    }
+    p.sort_range(start, lt, axis)
+    p.sort_range(gt, end, axis)
+}
+
+priv fn Points.remove(mut p: Points, point: u64) {
+    let slot = p.slot[point]
+    if slot == NONE {
+        return
+    }
+    let was = p.present[slot]
+    if !was {
+        return
+    }
+    p.present[slot] = false
+    let node: u64 = 0u64
+    loop {
+        let live_now = p.nodes[node].live
+        p.nodes[node].live = live_now - 1u64
+        let right = p.nodes[node].right
+        if right == 0u64 {
+            break
+        }
+        let right_start = p.nodes[right].start
+        if slot < right_start {
+            node = node + 1u64
+        } else {
+            node = right
+        }
+    }
+}
+
+// A point of the tree that lies in or on `triangle` (wound as `sign` says), looked for
+// within the bounds `low`..`high` where none of the triangle's edges has the point on its
+// outer side.
+priv fn Points.find(
+    mut p: Points,
+    triangle: [ba_commands.math.Vec2; 3],
+    sign: f64,
+    low: ba_commands.math.Vec2,
+    high: ba_commands.math.Vec2,
+) -> Option<u64> {
+    let a = triangle[0]
+    let b = triangle[1]
+    let c = triangle[2]
+    p.pending.clear()
+    if p.nodes.len() > 0u64 {
+        p.pending.push(0u64)
+    }
+    while p.pending.len() > 0u64 {
+        let index = p.pending[p.pending.len() - 1u64]
+        p.pending.truncate(p.pending.len() - 1u64)
+        let node = p.nodes[index]
+        let skip = node.live == 0u64 ||
+            node.min.x > high.x ||
+            node.min.y > high.y ||
+            node.max.x < low.x ||
+            node.max.y < low.y
+        if skip {
+            continue
+        }
+        // The side of an edge a point is on rises or falls along each axis, rounding
+        // included: a box whose corners are all outside one edge has no point inside.
+        let c0 = node.min
+        let c1 = ba_commands.math.Vec2.new(node.max.x, node.min.y)
+        let c2 = node.max
+        let c3 = ba_commands.math.Vec2.new(node.min.x, node.max.y)
+        let pruned = all_outside(a, b, c0, c1, c2, c3, sign) ||
+            all_outside(b, c, c0, c1, c2, c3, sign) ||
+            all_outside(c, a, c0, c1, c2, c3, sign)
+        if pruned {
+            continue
+        }
+        if node.right == 0u64 {
+            let s: u64 = node.start
+            while s < node.end {
+                if p.present[s] {
+                    let point = p.order[s]
+                    let q = p.at[point]
+                    if point_blocks(a, b, c, q, low, high, sign) {
+                        return .Some(point)
+                    }
+                }
+                s = s + 1u64
+            }
+        } else {
+            p.pending.push(node.right)
+            p.pending.push(index + 1u64)
+        }
+    }
+    .None
+}
+
+// A sorted set of corner indices: the outline keeps its corners in their order, so the
+// first at or after one is the lowest that is not below it, or else the lowest.
+priv struct OrdSet {
+    priv items: Vec<u64>
+}
+
+priv fn OrdSet.new() -> OrdSet {
+    OrdSet { items: Vec.new<u64>() }
+}
+
+priv fn OrdSet.insert(mut s: OrdSet, v: u64) {
+    let n = s.items.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = s.items[mid]
+        if cur < v {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && s.items[lo] == v {
+        return
+    }
+    s.items.push(v)
+    let last = s.items.len() - 1u64
+    let k: u64 = last
+    while k > lo {
+        s.items[k] = s.items[k - 1u64]
+        k = k - 1u64
+    }
+    s.items[k] = v
+}
+
+priv fn OrdSet.remove(mut s: OrdSet, v: u64) {
+    let n = s.items.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = s.items[mid]
+        if cur < v {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && s.items[lo] == v {
+        let k: u64 = lo
+        while k + 1u64 < n {
+            s.items[k] = s.items[k + 1u64]
+            k = k + 1u64
+        }
+        s.items.truncate(n - 1u64)
+    }
+}
+
+// The first corner in the set at or after `corner`, or else the lowest in it.
+priv fn ordset_from_in(s: OrdSet, corner: u64) -> Option<u64> {
+    let n = s.items.len()
+    if n == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.items[mid] < corner {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n {
+        .Some(s.items[lo])
+    } else {
+        .Some(s.items[0])
+    }
+}
+
+priv fn blocked_lists(count: u64) -> Vec<Vec<u64>> {
+    let outer = Vec.with_capacity<Vec<u64>>(count)
+    while outer.len() < count {
+        outer.push(Vec.new<u64>())
+    }
+    outer
+}
+
+// The corners that can keep a triangle of the outline from being an ear.
+@derive(Copy, Eq)
+pub enum Inside {
+    // Every corner still on the outline.
+    Any,
+    // Those that do not turn outwards in the uncut outline: cutting ears makes no others.
+    Inward,
+}
+
+// A polygon's outline as ears are cut from it. Its corners are finite points of the plane.
+pub struct Ring {
+    priv at: Vec<ba_commands.math.Vec2>
+    priv sign: f64
+    priv points: Points
+    priv prev: Vec<u64>
+    priv next: Vec<u64>
+    priv left: u64
+    priv ears: OrdSet
+    priv flats: OrdSet
+    // The corner that keeps each corner from being an ear, and the corners each one keeps.
+    priv blocker: Vec<u64>
+    priv blocked: Vec<Vec<u64>>
+}
+
+pub fn Ring.new(
+    at: [ba_commands.math.Vec2],
+    sign: f64,
+    inside: Inside,
+) -> Ring {
+    let count = at.len
+    let coords = Vec.with_capacity<ba_commands.math.Vec2>(count)
+    for i in 0..count {
+        coords.push(at[i])
+    }
+    let prev = Vec.with_capacity<u64>(count)
+    let next = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let back = ((i + count) - 1u64) % count
+        let fwd = (i + 1u64) % count
+        prev.push(back)
+        next.push(fwd)
+    }
+    let members = Vec.new<u64>()
+    for i in 0..count {
+        let keep = match inside {
+            .Any => true,
+            .Inward => {
+                let i0 = prev[i]
+                let i2 = next[i]
+                let p0 = coords[i0]
+                let p1 = coords[i]
+                let p2 = coords[i2]
+                sign * twice_area(p0, p1, p2) <= 0.0
+            }
+        }
+        if keep {
+            members.push(i)
+        }
+    }
+    let points = Points.new(at, move members)
+    let blocked = blocked_lists(count)
+    let blocker = Vec.filled<u64>(count, NONE)
+    let ears = OrdSet.new()
+    let flats = OrdSet.new()
+    let ring = Ring {
+        at: coords,
+        sign: sign,
+        points: points,
+        prev: prev,
+        next: next,
+        left: count,
+        ears: ears,
+        flats: flats,
+        blocker: blocker,
+        blocked: blocked,
+    }
+    for corner in 0..count {
+        ring.classify(corner)
+    }
+    ring
+}
+
+// The corners still on the outline.
+pub fn Ring.len(r: Ring) -> u64 {
+    r.left
+}
+
+// The first ear at or after `corner` along the outline: a corner that turns outwards with
+// no other corner in or on the triangle it makes with its neighbours. A corner outside the
+// triangle's bounds is outside the triangle, however the arithmetic of a thin one rounds.
+pub fn Ring.ear_from(r: Ring, corner: u64) -> Option<u64> {
+    ordset_from_in(r.ears, corner)
+}
+
+// The first corner at or after `corner` that turns neither way.
+pub fn Ring.flat_from(r: Ring, corner: u64) -> Option<u64> {
+    ordset_from_in(r.flats, corner)
+}
+
+// The outline once around, from `corner` on.
+pub fn Ring.around(r: Ring, corner: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(r.left)
+    let cur = corner
+    let k: u64 = 0u64
+    while k < r.left {
+        out.push(cur)
+        cur = r.next[cur]
+        k = k + 1u64
+    }
+    out
+}
+
+// The corner that follows `corner` on the outline.
+pub fn Ring.next_of(r: Ring, corner: u64) -> u64 {
+    r.next[corner]
+}
+
+// The corner that precedes `corner` on the outline.
+pub fn Ring.prev_of(r: Ring, corner: u64) -> u64 {
+    r.prev[corner]
+}
+
+// Takes `corner` off the outline; returns it between the neighbours it had.
+pub fn Ring.cut(mut r: Ring, corner: u64) -> [u64; 3] {
+    let before = r.prev[corner]
+    let after = r.next[corner]
+    r.ears.remove(corner)
+    r.flats.remove(corner)
+    r.blocker[corner] = NONE
+    r.points.remove(corner)
+    r.next[before] = after
+    r.prev[after] = before
+    r.left = r.left - 1u64
+    r.classify(before)
+    r.classify(after)
+    let n_wait = r.blocked[corner].len()
+    let wi: u64 = 0u64
+    while wi < n_wait {
+        let waiting = r.blocked[corner][wi]
+        if r.blocker[waiting] == corner {
+            r.classify(waiting)
+        }
+        wi = wi + 1u64
+    }
+    r.blocked[corner].clear()
+    [before, corner, after]
+}
+
+priv fn Ring.classify(mut r: Ring, corner: u64) {
+    r.ears.remove(corner)
+    r.flats.remove(corner)
+    r.blocker[corner] = NONE
+    let prev_i = r.prev[corner]
+    let next_i = r.next[corner]
+    let a = r.at[prev_i]
+    let b = r.at[corner]
+    let c = r.at[next_i]
+    let sign = r.sign
+    let turn = sign * twice_area(a, b, c)
+    if turn > 0.0 {
+        let low = ba_commands.math.Vec2.min(ba_commands.math.Vec2.min(a, b), c)
+        let high = ba_commands.math.Vec2.max(ba_commands.math.Vec2.max(a, b), c)
+        let found = r.points.find([a, b, c], sign, low, high)
+        match found {
+            .Some(other) => {
+                r.blocker[corner] = other
+                r.blocked[other].push(corner)
+            }
+            .None => {
+                r.ears.insert(corner)
+            }
+        }
+    } else if turn == 0.0 {
+        r.flats.insert(corner)
+    }
+}

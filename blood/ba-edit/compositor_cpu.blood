@@ -1,0 +1,645 @@
+namespace ba_edit.compositor
+
+// Bit-exact CPU implementation of crates/ba-edit/src/compositor/cpu.rs.
+
+pub fn compose_cpu(
+    c: Compositor,
+    a: [f32],
+    b: [f32],
+    blend: Blend,
+    layers: [Layer]
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    Compositor.validate_parts(c, a, b, blend)?
+    validate_layers(layers)?
+    cc_render(c, a, b, blend, layers)?
+}
+
+pub fn compose_cpu_frame(
+    c: Compositor,
+    f: Frame,
+    layers: [Layer]
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    compose_cpu(c, f.a, f.b, f.blend, layers)?
+}
+
+pub fn Compositor.cpu(c: Compositor, f: Frame) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    let none = Vec.new<Layer>()
+    compose_cpu(c, f.a, f.b, f.blend, none.view_of())?
+}
+
+pub fn Compositor.cpu_layers(
+    c: Compositor,
+    f: Frame,
+    layers: [Layer]
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    compose_cpu(c, f.a, f.b, f.blend, layers)?
+}
+
+priv fn cc_pow3(v: [f32; 3], e: [f32; 3]) -> [f32; 3] {
+    if e[0] == 1.0f32 && e[1] == 1.0f32 && e[2] == 1.0f32 {
+        v
+    } else {
+        [
+            std.f32.pow(v[0], e[0]),
+            std.f32.pow(v[1], e[1]),
+            std.f32.pow(v[2], e[2])
+        ]
+    }
+}
+
+priv fn cc_grade(v_in: [f32; 3], p: Params, x: u64, y: u64) -> [f32; 3] {
+    let v: [f32; 3] = [
+        std.f32.max(v_in[0] * p.balance[0], 0.0f32),
+        std.f32.max(v_in[1] * p.balance[1], 0.0f32),
+        std.f32.max(v_in[2] * p.balance[2], 0.0f32)
+    ]
+    if p.power[3] != 0.0f32 {
+        let e1: [f32; 3] = [p.power[0], p.power[1], p.power[2]]
+        let a1: [f32; 3] = [
+            std.f32.clamp(v[0] * p.slope[0] + p.offset[0], 0.0f32, 65504.0f32),
+            std.f32.clamp(v[1] * p.slope[1] + p.offset[1], 0.0f32, 65504.0f32),
+            std.f32.clamp(v[2] * p.slope[2] + p.offset[2], 0.0f32, 65504.0f32)
+        ]
+        let w1: [f32; 3] = cc_pow3(a1, e1)
+        let e2: [f32; 3] = [
+            1.0f32 / p.gamma[0],
+            1.0f32 / p.gamma[1],
+            1.0f32 / p.gamma[2]
+        ]
+        let a2: [f32; 3] = [
+            std.f32.clamp(w1[0] * (p.gain[0] - p.lift[0]) + p.lift[0], 0.0f32, 65504.0f32),
+            std.f32.clamp(w1[1] * (p.gain[1] - p.lift[1]) + p.lift[1], 0.0f32, 65504.0f32),
+            std.f32.clamp(w1[2] * (p.gain[2] - p.lift[2]) + p.lift[2], 0.0f32, 65504.0f32)
+        ]
+        let w2: [f32; 3] = cc_pow3(a2, e2)
+        v[0] = std.f32.clamp(w2[0], 0.0f32, 65504.0f32)
+        v[1] = std.f32.clamp(w2[1], 0.0f32, 65504.0f32)
+        v[2] = std.f32.clamp(w2[2], 0.0f32, 65504.0f32)
+        let l: f32 = (v[0] * 0.2126f32 + v[1] * 0.7152f32) + v[2] * 0.0722f32
+        let sat: f32 = p.balance[3]
+        let inv: f32 = 1.0f32 - sat
+        v[0] = l * inv + v[0] * sat
+        v[1] = l * inv + v[1] * sat
+        v[2] = l * inv + v[2] * sat
+        let u: f32 = (x.to_f32() + 0.5f32) / p.size[2].to_f32() - 0.5f32
+        let w: f32 = (y.to_f32() + 0.5f32) / p.size[3].to_f32() - 0.5f32
+        let factor: f32 = 1.0f32 - ((2.0f32 * (u * u + w * w)) * p.slope[3])
+        v[0] = v[0] * factor
+        v[1] = v[1] * factor
+        v[2] = v[2] * factor
+    }
+    [
+        std.f32.clamp(v[0], 0.0f32, 65504.0f32),
+        std.f32.clamp(v[1], 0.0f32, 65504.0f32),
+        std.f32.clamp(v[2], 0.0f32, 65504.0f32)
+    ]
+}
+
+priv fn cc_bright(v: [f32; 3], t: f32) -> [f32; 3] {
+    let m0: f32 = std.f32.max(v[0], v[1])
+    let m1: f32 = std.f32.max(m0, v[2])
+    let m: f32 = std.f32.max(m1, 1e-8f32)
+    let d: f32 = std.f32.max(m - t, 0.0f32) / m
+    [v[0] * d, v[1] * d, v[2] * d]
+}
+
+priv fn cc_footprint(i: u64, n: u32) -> [u64; 4] {
+    let j: i64 = (i / 2u64).to_i64()
+    let step: i64 = if i % 2u64 == 1u64 { 1i64 } else { -1i64 }
+    let max: i64 = n.to_i64() - 1i64
+    let out: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let k: i64 = -1i64
+    let idx: u64 = 0u64
+    while k <= 2i64 {
+        let raw: i64 = j + k * step
+        let cl: i64 = if raw < 0i64 { 0i64 } else if raw > max { max } else { raw }
+        out[idx] = cl.to_u64()
+        k = k + 1i64
+        idx = idx + 1u64
+    }
+    out
+}
+
+priv fn cc_up(src: [f32], s: [u32; 2], x: u64, y: u64) -> [f32; 3] {
+    let tx: [u64; 4] = cc_footprint(x, s[0])
+    let ty: [u64; 4] = cc_footprint(y, s[1])
+    let xa: u64 = tx[0]
+    let xb: u64 = tx[1]
+    let xc: u64 = tx[2]
+    let xd: u64 = tx[3]
+    let sw: u64 = s[0].to_u64()
+    let ri: u64 = ty[0] * sw
+    let rj: u64 = ty[1] * sw
+    let rk: u64 = ty[2] * sw
+    let rl: u64 = ty[3] * sw
+    let b_ia: u64 = (ri + xa) * 3u64
+    let b_ib: u64 = (ri + xb) * 3u64
+    let b_ic: u64 = (ri + xc) * 3u64
+    let b_ja: u64 = (rj + xa) * 3u64
+    let b_jb: u64 = (rj + xb) * 3u64
+    let b_jc: u64 = (rj + xc) * 3u64
+    let b_jd: u64 = (rj + xd) * 3u64
+    let b_ka: u64 = (rk + xa) * 3u64
+    let b_kb: u64 = (rk + xb) * 3u64
+    let b_kc: u64 = (rk + xc) * 3u64
+    let b_kd: u64 = (rk + xd) * 3u64
+    let b_lb: u64 = (rl + xb) * 3u64
+    let b_lc: u64 = (rl + xc) * 3u64
+    let inv192: f32 = 1.0f32 / 192.0f32
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let ch: u64 = 0u64
+    while ch < 3u64 {
+        let r0: f32 = (src[b_ia + ch] * 2.0f32 + src[b_ib + ch] * 17.0f32) +
+            src[b_ic + ch] * 9.0f32
+        let r1: f32 = ((src[b_ja + ch] * 17.0f32 + src[b_jb + ch] * 38.0f32) +
+            src[b_jc + ch] * 34.0f32) + src[b_jd + ch] * 3.0f32
+        let r2: f32 = ((src[b_ka + ch] * 9.0f32 + src[b_kb + ch] * 34.0f32) +
+            src[b_kc + ch] * 24.0f32) + src[b_kd + ch]
+        let r3: f32 = src[b_lb + ch] * 3.0f32 + src[b_lc + ch]
+        out[ch] = (((r0 + r1) + r2) + r3) * inv192
+        ch = ch + 1u64
+    }
+    out
+}
+
+priv fn cc_down_get(
+    src: [f32],
+    sw: u64,
+    sh: u64,
+    px_in: u64,
+    py_in: u64,
+    threshold: f32,
+    first: bool
+) -> [f32; 3] {
+    let px: u64 = if px_in < sw { px_in } else { sw - 1u64 }
+    let py: u64 = if py_in < sh { py_in } else { sh - 1u64 }
+    let base: u64 = (py * sw + px) * 3u64
+    let v: [f32; 3] = [src[base], src[base + 1u64], src[base + 2u64]]
+    if first {
+        cc_bright(v, threshold)
+    } else {
+        v
+    }
+}
+
+priv fn cc_down(
+    src: [f32],
+    size: [u32; 2],
+    dst_size: [u32; 2],
+    threshold: f32,
+    first: bool
+) -> Vec<f32> {
+    let sw: u64 = size[0].to_u64()
+    let sh: u64 = size[1].to_u64()
+    let dw: u64 = dst_size[0].to_u64()
+    let dh: u64 = dst_size[1].to_u64()
+    let out = Vec.filled(dw * dh * 3u64, 0.0f32)
+    let y: u64 = 0u64
+    while y < dh {
+        let x: u64 = 0u64
+        while x < dw {
+            let g00 = cc_down_get(src, sw, sh, x * 2u64, y * 2u64, threshold, first)
+            let g10 = cc_down_get(src, sw, sh, x * 2u64 + 1u64, y * 2u64, threshold, first)
+            let g01 = cc_down_get(src, sw, sh, x * 2u64, y * 2u64 + 1u64, threshold, first)
+            let g11 = cc_down_get(src, sw, sh, x * 2u64 + 1u64, y * 2u64 + 1u64, threshold, first)
+            let oi: u64 = (y * dw + x) * 3u64
+            let ch: u64 = 0u64
+            while ch < 3u64 {
+                let s: f32 = (((g00[ch] + g10[ch]) + g01[ch]) + g11[ch]) * 0.25f32
+                out[oi + ch] = s
+                ch = ch + 1u64
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    out
+}
+
+priv fn cc_up_level(
+    fine: [f32],
+    glow: [f32],
+    glow_size: [u32; 2],
+    s: [u32; 2]
+) -> Vec<f32> {
+    let w: u64 = s[0].to_u64()
+    let h: u64 = s[1].to_u64()
+    let out = Vec.filled(w * h * 3u64, 0.0f32)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let up = cc_up(glow, glow_size, x, y)
+            let oi: u64 = (y * w + x) * 3u64
+            out[oi] = (fine[oi] + up[0]) * 0.5f32
+            out[oi + 1u64] = (fine[oi + 1u64] + up[1]) * 0.5f32
+            out[oi + 2u64] = (fine[oi + 2u64] + up[2]) * 0.5f32
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn cc_noise(seed: u32) -> f32 {
+    let x1: u32 = (seed ^ (seed >> 16)) * 0x7feb352du32
+    let x2: u32 = (x1 ^ (x1 >> 15)) * 0x846ca68bu32
+    let y: u32 = x2 ^ (x2 >> 16)
+    (y & 65535u32).to_f32() / 65536.0f32
+}
+
+priv fn cc_guard(x: f32) -> f32 {
+    if x >= 0.0f32 && x <= 65504.0f32 {
+        x
+    } else if x > 65504.0f32 {
+        65504.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn cc_guard_alpha(x: f32) -> f32 {
+    if x >= 0.0f32 && x <= 1.0f32 {
+        x
+    } else if x > 1.0f32 {
+        1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn cc_sample_layer(layer: Layer, cx: f32, cy: f32) -> [f32; 4] {
+    let lx: f32 = (cx - layer.x.to_f32()) / layer.scale - 0.5f32
+    let ly: f32 = (cy - layer.y.to_f32()) / layer.scale - 0.5f32
+    let wf: f32 = layer.size[0].to_f32()
+    let hf: f32 = layer.size[1].to_f32()
+    if !(lx > -1.0f32 && lx < wf && ly > -1.0f32 && ly < hf) {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let ix: i32 = std.f32.floor(lx).to_i32()
+    let iy: i32 = std.f32.floor(ly).to_i32()
+    let fx: f32 = lx - ix.to_f32()
+    let fy: f32 = ly - iy.to_f32()
+    let w: u64 = layer.size[0].to_u64()
+    let h_i: i32 = layer.size[1].to_i32()
+    let w_i: i32 = layer.size[0].to_i32()
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let dy: i32 = 0i32
+    while dy < 2i32 {
+        let y: i32 = iy + dy
+        if y >= 0i32 && y < h_i {
+            let wy: f32 = if dy == 0i32 { 1.0f32 - fy } else { fy }
+            let dx: i32 = 0i32
+            while dx < 2i32 {
+                let x: i32 = ix + dx
+                if x >= 0i32 && x < w_i {
+                    let wx: f32 = if dx == 0i32 { 1.0f32 - fx } else { fx }
+                    let weight: f32 = wx * wy
+                    let pix_idx: u64 = (y.to_u64() * w + x.to_u64()) * 4u64
+                    let p3: f32 = layer.pixels[pix_idx + 3u64]
+                    if !(p3 <= 0.0f32) {
+                        let v0: f32 = cc_guard(layer.pixels[pix_idx])
+                        out[0] = out[0] + v0 * weight
+                        let v1: f32 = cc_guard(layer.pixels[pix_idx + 1u64])
+                        out[1] = out[1] + v1 * weight
+                        let v2: f32 = cc_guard(layer.pixels[pix_idx + 2u64])
+                        out[2] = out[2] + v2 * weight
+                        let v3: f32 = cc_guard_alpha(p3)
+                        out[3] = out[3] + v3 * weight
+                    }
+                }
+                dx = dx + 1i32
+            }
+        }
+        dy = dy + 1i32
+    }
+    [
+        cc_guard(out[0]),
+        cc_guard(out[1]),
+        cc_guard(out[2]),
+        cc_guard_alpha(out[3])
+    ]
+}
+
+priv fn cc_composite_layers(v: [f32; 3], layers: [Layer], cx: f32, cy: f32) -> [f32; 3] {
+    let cur: [f32; 3] = v
+    for layer in layers {
+        let s: [f32; 4] = cc_sample_layer(layer, cx, cy)
+        let op: f32 = layer.opacity
+        let a: f32 = s[3] * op
+        let inv: f32 = 1.0f32 - a
+        cur = [
+            s[0] * op + cur[0] * inv,
+            s[1] * op + cur[1] * inv,
+            s[2] * op + cur[2] * inv
+        ]
+    }
+    cur
+}
+
+priv fn cc_srgb(x: f32) -> f32 {
+    if x <= 0.0031308f32 {
+        12.92f32 * x
+    } else {
+        1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+priv fn cc_display(v: [f32; 3], table: [f32], has_lut: bool) -> [f32; 3] {
+    if !has_lut {
+        let x0: f32 = std.f32.clamp(v[0], 0.0f32, 1.0f32)
+        let x1: f32 = std.f32.clamp(v[1], 0.0f32, 1.0f32)
+        let x2: f32 = std.f32.clamp(v[2], 0.0f32, 1.0f32)
+        return [cc_srgb(x0), cc_srgb(x1), cc_srgb(x2)]
+    }
+    let inv4096: f32 = 1.0f32 / 4096.0f32
+    let shaper_scale: f32 = 64.0f32 / 24.0f32
+    let p0: f32 = std.f32.clamp(
+        (std.f32.log2(std.f32.max(v[0], 0.0f32) + inv4096) + 12.0f32) * shaper_scale,
+        0.0f32,
+        64.0f32
+    )
+    let p1: f32 = std.f32.clamp(
+        (std.f32.log2(std.f32.max(v[1], 0.0f32) + inv4096) + 12.0f32) * shaper_scale,
+        0.0f32,
+        64.0f32
+    )
+    let p2: f32 = std.f32.clamp(
+        (std.f32.log2(std.f32.max(v[2], 0.0f32) + inv4096) + 12.0f32) * shaper_scale,
+        0.0f32,
+        64.0f32
+    )
+    let b0: f32 = std.f32.min(std.f32.floor(p0), 63.0f32)
+    let b1: f32 = std.f32.min(std.f32.floor(p1), 63.0f32)
+    let b2: f32 = std.f32.min(std.f32.floor(p2), 63.0f32)
+    let f0: f32 = p0 - b0
+    let f1: f32 = p1 - b1
+    let f2: f32 = p2 - b2
+    let i_f: f32 = (b0 * 1.0f32 + b1 * 65.0f32) + b2 * 4225.0f32
+    let i: u64 = i_f.to_u64()
+    let fa: f32 = f0
+    let ja: u64 = 1u64
+    let fb: f32 = f1
+    let jb: u64 = 65u64
+    let fc: f32 = f2
+    let jc: u64 = 4225u64
+    if fb > fa {
+        let tf: f32 = fa
+        let tj: u64 = ja
+        fa = fb
+        ja = jb
+        fb = tf
+        jb = tj
+    }
+    if fc > fb {
+        let tf: f32 = fb
+        let tj: u64 = jb
+        fb = fc
+        jb = jc
+        fc = tf
+        jc = tj
+    }
+    if fb > fa {
+        let tf: f32 = fa
+        let tj: u64 = ja
+        fa = fb
+        ja = jb
+        fb = tf
+        jb = tj
+    }
+    let w0: f32 = 1.0f32 - fa
+    let w1: f32 = fa - fb
+    let w2: f32 = fb - fc
+    let w3: f32 = fc
+    let i0: u64 = i
+    let i1: u64 = i + ja
+    let i2: u64 = i + ja + jb
+    let i3: u64 = i + 4291u64
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let ch: u64 = 0u64
+    while ch < 3u64 {
+        let t0: f32 = table[i0 * 4u64 + ch] * w0
+        let t1: f32 = table[i1 * 4u64 + ch] * w1
+        let t2: f32 = table[i2 * 4u64 + ch] * w2
+        let t3: f32 = table[i3 * 4u64 + ch] * w3
+        out[ch] = ((t0 + t1) + t2) + t3
+        ch = ch + 1u64
+    }
+    out
+}
+
+priv fn cc_output(
+    p: Params,
+    base: [f32],
+    glow: [f32],
+    glow_size: [u32; 2],
+    layers: [Layer],
+    table: [f32],
+    has_lut: bool
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    let w: u64 = p.size[2].to_u64()
+    let h: u64 = p.size[3].to_u64()
+    let data = Vec.with_capacity<u8>(w * h * 3u64)
+    let glow_present: bool = !glow.is_empty()
+    let tint0: f32 = p.glow[0] * p.glow[3]
+    let tint1: f32 = p.glow[1] * p.glow[3]
+    let tint2: f32 = p.glow[2] * p.glow[3]
+    let dither: f32 = p.offset[3]
+    let canvas0: f32 = p.canvas[0].to_f32()
+    let canvas1: f32 = p.canvas[1].to_f32()
+    let dst_w_f: f32 = p.size[2].to_f32()
+    let dst_h_f: f32 = p.size[3].to_f32()
+    let layers_present: bool = !layers.is_empty()
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let i: u64 = y * w + x
+            let bi: u64 = i * 3u64
+            let v: [f32; 3] = [base[bi], base[bi + 1u64], base[bi + 2u64]]
+            let cur: [f32; 3] = if glow_present {
+                let up = cc_up(glow, glow_size, x, y)
+                [
+                    v[0] + up[0] * tint0,
+                    v[1] + up[1] * tint1,
+                    v[2] + up[2] * tint2
+                ]
+            } else {
+                v
+            }
+            let final_v: [f32; 3] = if layers_present {
+                let cx: f32 = ((x.to_f32() + 0.5f32) * canvas0) / dst_w_f
+                let cy: f32 = ((y.to_f32() + 0.5f32) * canvas1) / dst_h_f
+                cc_composite_layers(cur, layers, cx, cy)
+            } else {
+                cur
+            }
+            let iu: u32 = i.to_u32()
+            let n: f32 = (cc_noise(iu) - cc_noise(iu ^ 0xa511e9b3u32)) * dither
+            let disp = cc_display(final_v, table, has_lut)
+            let add: f32 = 0.5f32 + n
+            let r = (disp[0] * 255.0f32 + add).to_u8()
+            let g = (disp[1] * 255.0f32 + add).to_u8()
+            let b = (disp[2] * 255.0f32 + add).to_u8()
+            data.push(r)
+            data.push(g)
+            data.push(b)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    ba_imaging.RgbImage.from_raw(p.size[2], p.size[3], move data) catch {
+        e => fail ba_edit.img_err(e)
+    }
+}
+
+priv fn cc_render(
+    c: Compositor,
+    a: [f32],
+    b: [f32],
+    blend: Blend,
+    layers: [Layer]
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    let p: Params = c.params(blend)
+    let sw: u64 = p.size[0].to_u64()
+    let sh: u64 = p.size[1].to_u64()
+    let w: u64 = p.size[2].to_u64()
+    let h: u64 = p.size[3].to_u64()
+    let is_single: bool = blend is .Single
+    let is_over: bool = blend is .Over
+    let is_wipe: bool = blend is .Wipe(_)
+    let cut: u64 = if blend is .Wipe(v) { v.to_u64() } else { 0u64 }
+    let blend0: f32 = p.blend[0]
+    let blend1: f32 = p.blend[1]
+
+    let mid = Vec.filled(w * sh * 3u64, 0.0f32)
+    let py: u64 = 0u64
+    while py < sh {
+        let px: u64 = 0u64
+        while px < w {
+            let hdr = c.x[px]
+            let k_start: u64 = hdr[0].to_u64()
+            let k_end: u64 = hdr[1].to_u64()
+            let v0: f32 = 0.0f32
+            let v1: f32 = 0.0f32
+            let v2: f32 = 0.0f32
+            let k: u64 = k_start
+            while k < k_end {
+                let entry = c.x[k]
+                let j: u64 = entry[0].to_u64()
+                let tap: f32 = std.f32.from_bits(entry[1])
+                let ai: u64 = (py * sw + j) * 4u64
+                let a0: f32 = a[ai]
+                let a1: f32 = a[ai + 1u64]
+                let a2: f32 = a[ai + 2u64]
+                let b0: f32 = if is_single { 0.0f32 } else { b[ai] }
+                let b1: f32 = if is_single { 0.0f32 } else { b[ai + 1u64] }
+                let b2: f32 = if is_single { 0.0f32 } else { b[ai + 2u64] }
+                let px0: f32 = 0.0f32
+                let px1: f32 = 0.0f32
+                let px2: f32 = 0.0f32
+                if is_over {
+                    let inv: f32 = 1.0f32 - b[ai + 3u64]
+                    px0 = a0 * inv + b0
+                    px1 = a1 * inv + b1
+                    px2 = a2 * inv + b2
+                } else if is_wipe && j < cut {
+                    px0 = b0
+                    px1 = b1
+                    px2 = b2
+                } else {
+                    px0 = a0 * blend0 + b0 * blend1
+                    px1 = a1 * blend0 + b1 * blend1
+                    px2 = a2 * blend0 + b2 * blend1
+                }
+                v0 = v0 + px0 * tap
+                v1 = v1 + px1 * tap
+                v2 = v2 + px2 * tap
+                k = k + 1u64
+            }
+            let oi: u64 = (py * w + px) * 3u64
+            mid[oi] = v0
+            mid[oi + 1u64] = v1
+            mid[oi + 2u64] = v2
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+
+    let base = Vec.filled(w * h * 3u64, 0.0f32)
+    let gy: u64 = 0u64
+    while gy < h {
+        let gx: u64 = 0u64
+        while gx < w {
+            let hdr = c.y[gy]
+            let k_start: u64 = hdr[0].to_u64()
+            let k_end: u64 = hdr[1].to_u64()
+            let v0: f32 = 0.0f32
+            let v1: f32 = 0.0f32
+            let v2: f32 = 0.0f32
+            let k: u64 = k_start
+            while k < k_end {
+                let entry = c.y[k]
+                let j: u64 = entry[0].to_u64()
+                let tap: f32 = std.f32.from_bits(entry[1])
+                let mi: u64 = (j * w + gx) * 3u64
+                v0 = v0 + mid[mi] * tap
+                v1 = v1 + mid[mi + 1u64] * tap
+                v2 = v2 + mid[mi + 2u64] * tap
+                k = k + 1u64
+            }
+            let g = cc_grade([v0, v1, v2], p, gx, gy)
+            let bi: u64 = (gy * w + gx) * 3u64
+            base[bi] = g[0]
+            base[bi + 1u64] = g[1]
+            base[bi + 2u64] = g[2]
+            gx = gx + 1u64
+        }
+        gy = gy + 1u64
+    }
+
+    let pyramid = Vec.new<Vec<f32>>()
+    let size: [u32; 2] = [p.size[2], p.size[3]]
+    let li: u64 = 0u64
+    while li < c.levels.len() {
+        let level: [u32; 2] = c.levels[li]
+        let first: bool = pyramid.is_empty()
+        let next: Vec<f32> = if first {
+            cc_down(base, size, level, p.lift[3], true)
+        } else {
+            let last_idx: u64 = pyramid.len() - 1u64
+            cc_down(pyramid[last_idx], size, level, p.lift[3], false)
+        }
+        pyramid.push(move next)
+        size = level
+        li = li + 1u64
+    }
+
+    let glow: Vec<f32> = Vec.new<f32>()
+    let popped = pyramid.try_pop()
+    if popped is .Some(v) {
+        glow = v
+    }
+    while !pyramid.is_empty() {
+        let fine_opt = pyramid.try_pop()
+        let fine: Vec<f32> = if fine_opt is .Some(v) {
+            v
+        } else {
+            Vec.new<f32>()
+        }
+        let s: [u32; 2] = c.levels[pyramid.len()]
+        let next_glow = cc_up_level(fine, glow, size, s)
+        glow = next_glow
+        size = s
+    }
+
+    let bank = LutBank.new()
+    if c.look is .Some(look) {
+        let table = bank.get_rgba(look)
+        cc_output(p, base, glow, size, layers, table, true)?
+    } else {
+        let empty = Vec.new<f32>()
+        cc_output(p, base, glow, size, layers, empty.view_of(), false)?
+    }
+}

@@ -1,0 +1,1529 @@
+namespace ba_core.geonodes_bridge
+
+// Lossless bridge between BSG evaluated meshes and the geometry-node
+// evaluator. Geometry-node topology may carry n-gons and per-vertex normals;
+// BSG is triangle based with optional per-corner normals and UVs. The upper
+// adapter only splits vertices when corner data actually differs, so a
+// modifier stack that preserves topology keeps every vertex, attribute and
+// index. Evaluated meshes are published as ordinary BSG revisions.
+
+@derive(Copy, Eq, Hash)
+priv struct CornerKey {
+    vertex: u32
+    normal: [u32; 3]
+    uv: [u32; 2]
+}
+
+priv struct Source {
+    mesh: ba_scene_graph.Mesh
+    original_vertex: Vec<u64>
+    base_vertex_count: u64
+    base_triangles: Vec<[u32; 3]>
+}
+
+priv struct Downloaded {
+    positions: Vec<math.Vec4>
+    normals: Vec<math.Vec4>
+    uvs: Vec<math.Vec2>
+    materials: Vec<u32>
+    smooth: Vec<u32>
+}
+
+priv enum Outcome {
+    Mesh(ba_core.geonodes.Mesh)
+    Instances(ba_core.geonodes.Instances)
+}
+
+priv fn gnb_normal_bits(normal: [f32; 3]) -> [u32; 3] {
+    let out: [u32; 3] = [0u32; 3]
+    let i = 0u64
+    while i < 3u64 {
+        let value = normal[i]
+        out[i] = if value == 0.0f32 { 0u32 } else { std.f32.to_bits(value) }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn gnb_uv_bits(uv: [f32; 2]) -> [u32; 2] {
+    let out: [u32; 2] = [0u32; 2]
+    let i = 0u64
+    while i < 2u64 {
+        let value = uv[i]
+        out[i] = if value == 0.0f32 { 0u32 } else { std.f32.to_bits(value) }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn gnb_f32_2_finite(v: [f32; 2]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64])
+}
+
+priv fn gnb_f32_3_finite(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+priv fn triangle_list(topology: ba_core.geonodes.Topology) -> Result<Vec<[u32; 3]>, ba_core.Error> {
+    let out = Vec.with_capacity<[u32; 3]>(topology.indices.len() / 3u64)
+    let faces = topology.faces()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        ba_core.ensure(face.len() >= 3u64, "geometry face must have at least 3 vertices")?
+        let k = 1u64
+        while k + 1u64 < face.len() {
+            out.push([face[0u64], face[k], face[k + 1u64]])
+            k = k + 1u64
+        }
+        fi = fi + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn unit(n: [f32; 3]) -> [f32; 3] {
+    let din = math.DVec3.new(n[0u64].to_f64(), n[1u64].to_f64(), n[2u64].to_f64())
+    let dn = match din.try_normalize() {
+        .Some(v) => v
+        .None => math.DVec3.Z
+    }
+    let v = dn.to_f32()
+    [v.x, v.y, v.z]
+}
+
+priv fn as_bsg_vertices(positions: [math.Vec4]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(positions.len())
+    let i = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        out.push([p.x, p.y, p.z])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn gnb_normal_at(
+    src: ba_scene_graph.Mesh,
+    fallback_normals: [[f32; 3]],
+    corner: u64,
+    vertex: u64
+) -> [f32; 3] {
+    if src.normals.is_empty() {
+        return fallback_normals[vertex]
+    }
+    if src.corner_normals {
+        return src.normals[corner]
+    }
+    src.normals[vertex]
+}
+
+priv fn gnb_uv_at(src: ba_scene_graph.Mesh, corner: u64) -> [f32; 2] {
+    if src.uv.is_empty() {
+        return [0.0f32, 0.0f32]
+    }
+    src.uv[corner]
+}
+
+/// Expand a BSG mesh into a geometry-node mesh. Corner normals and UVs are
+/// kept exactly; when they vary within a vertex the vertex is split using a
+/// stable (vertex, normal, uv) key so loose vertices stay present.
+priv fn upper_mesh(
+    engine: ba_core.geonodes.Engine,
+    src: ba_scene_graph.Mesh
+) -> Result<(ba_core.geonodes.Mesh, Vec<u64>), ba_core.Error> {
+    let vertex_count = src.positions.len()
+    let triangle_count = src.indices.len()
+    ba_core.geonodes.check_size(vertex_count)?
+    ba_core.geonodes.check_size(triangle_count)?
+    let ii = 0u64
+    while ii < src.indices.len() {
+        let tri = src.indices[ii]
+        ba_core.ensure(
+            tri[0u64].to_u64() < vertex_count
+                && tri[1u64].to_u64() < vertex_count
+                && tri[2u64].to_u64() < vertex_count,
+            "mesh index out of range"
+        )?
+        ii = ii + 1u64
+    }
+    let pi = 0u64
+    while pi < src.positions.len() {
+        ba_core.ensure(gnb_f32_3_finite(src.positions[pi]), "non-finite mesh position")?
+        pi = pi + 1u64
+    }
+    if !src.normals.is_empty() {
+        let expected = if src.corner_normals {
+            triangle_count * 3u64
+        } else {
+            vertex_count
+        }
+        ba_core.ensure(
+            src.normals.len() == expected,
+            "normal count ${src.normals.len()} does not match expected ${expected}"
+        )?
+        let ni = 0u64
+        while ni < src.normals.len() {
+            ba_core.ensure(gnb_f32_3_finite(src.normals[ni]), "non-finite mesh normal")?
+            ni = ni + 1u64
+        }
+    }
+    if !src.uv.is_empty() {
+        ba_core.ensure(
+            src.uv.len() == triangle_count * 3u64,
+            "uv count ${src.uv.len()} does not match corner count ${triangle_count * 3u64}"
+        )?
+        let ui = 0u64
+        while ui < src.uv.len() {
+            ba_core.ensure(gnb_f32_2_finite(src.uv[ui]), "non-finite mesh uv")?
+            ui = ui + 1u64
+        }
+    }
+    ba_core.ensure(
+        src.tri_material.is_empty() || src.tri_material.len() == triangle_count,
+        "material count does not match triangle count"
+    )?
+    ba_core.ensure(
+        src.tri_flags.is_empty() || src.tri_flags.len() == triangle_count,
+        "triangle flag count does not match triangle count"
+    )?
+
+    let fallback_normals = Vec.new<[f32; 3]>()
+    if src.normals.is_empty() {
+        let positions = Vec.with_capacity<math.Vec3>(src.positions.len())
+        let pi2 = 0u64
+        while pi2 < src.positions.len() {
+            let p = src.positions[pi2]
+            positions.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+            pi2 = pi2 + 1u64
+        }
+        let indices = Vec.with_capacity<u32>(triangle_count * 3u64)
+        let fi = 0u64
+        while fi < src.indices.len() {
+            let tri = src.indices[fi]
+            indices.push(tri[0u64])
+            indices.push(tri[1u64])
+            indices.push(tri[2u64])
+            fi = fi + 1u64
+        }
+        let face_offsets = Vec.with_capacity<u32>(triangle_count + 1u64)
+        let oi = 0u64
+        while oi <= triangle_count {
+            face_offsets.push(ba_core.wrap_mul_u32(oi.to_u32(), 3u32))
+            oi = oi + 1u64
+        }
+        let topology = ba_core.geonodes.Topology.from_parts(indices, face_offsets)
+        let no_uvs: [math.Vec2] = []
+        let temp = ba_core.geonodes.Mesh.new(
+            ba_core.geonodes.Engine.cpu(),
+            positions,
+            topology,
+            no_uvs
+        )?
+        let ni2 = 0u64
+        while ni2 < temp.normals.len() {
+            let normal = temp.normals[ni2]
+            fallback_normals.push([normal.x, normal.y, normal.z])
+            ni2 = ni2 + 1u64
+        }
+    }
+
+    let vertex_normals = Vec.with_capacity<Option<[f32; 3]>>(vertex_count)
+    let vni = 0u64
+    while vni < vertex_count {
+        vertex_normals.push(Option<[f32; 3]>.None)
+        vni = vni + 1u64
+    }
+    let vertex_uvs = Vec.with_capacity<Option<[f32; 2]>>(vertex_count)
+    let vui = 0u64
+    while vui < vertex_count {
+        vertex_uvs.push(Option<[f32; 2]>.None)
+        vui = vui + 1u64
+    }
+    let consistent = true
+    let tri = 0u64
+    while tri < src.indices.len() {
+        let triangle = src.indices[tri]
+        let j = 0u64
+        while j < 3u64 {
+            let vertex = triangle[j]
+            let corner = tri * 3u64 + j
+            let v = vertex.to_u64()
+            let normal = gnb_normal_at(src, fallback_normals, corner, v)
+            match vertex_normals[v] {
+                .Some(previous) => {
+                    let pb = gnb_normal_bits(previous)
+                    let nb = gnb_normal_bits(normal)
+                    if pb[0u64] != nb[0u64] || pb[1u64] != nb[1u64] || pb[2u64] != nb[2u64] {
+                        consistent = false
+                    }
+                }
+                .None => {
+                    vertex_normals[v] = Option<[f32; 3]>.Some(normal)
+                }
+            }
+            let uv = gnb_uv_at(src, corner)
+            match vertex_uvs[v] {
+                .Some(previous) => {
+                    let pb = gnb_uv_bits(previous)
+                    let nb = gnb_uv_bits(uv)
+                    if pb[0u64] != nb[0u64] || pb[1u64] != nb[1u64] {
+                        consistent = false
+                    }
+                }
+                .None => {
+                    vertex_uvs[v] = Option<[f32; 2]>.Some(uv)
+                }
+            }
+            j = j + 1u64
+        }
+        tri = tri + 1u64
+    }
+
+    let positions3 = Vec.new<math.Vec3>()
+    let normals3 = Vec.new<math.Vec3>()
+    let uvs2 = Vec.new<math.Vec2>()
+    let indices3 = Vec.with_capacity<u32>(std.u64.saturating_mul(triangle_count, 3u64))
+    let original_vertex = Vec.new<u64>()
+    if consistent {
+        let pi3 = 0u64
+        while pi3 < src.positions.len() {
+            let p = src.positions[pi3]
+            positions3.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+            pi3 = pi3 + 1u64
+        }
+        let v = 0u64
+        while v < vertex_count {
+            let normal: [f32; 3] = match vertex_normals[v] {
+                .Some(n) => n
+                .None => {
+                    if src.normals.is_empty() {
+                        fallback_normals[v]
+                    } else if src.corner_normals {
+                        [0.0f32, 0.0f32, 1.0f32]
+                    } else {
+                        src.normals[v]
+                    }
+                }
+            }
+            normals3.push(math.Vec3.new(normal[0u64], normal[1u64], normal[2u64]))
+            let uv = match vertex_uvs[v] {
+                .Some(u) => math.Vec2.new(u[0u64], u[1u64])
+                .None => math.Vec2.ZERO
+            }
+            uvs2.push(uv)
+            v = v + 1u64
+        }
+        let ii2 = 0u64
+        while ii2 < src.indices.len() {
+            let t = src.indices[ii2]
+            indices3.push(t[0u64])
+            indices3.push(t[1u64])
+            indices3.push(t[2u64])
+            ii2 = ii2 + 1u64
+        }
+        let ov = 0u64
+        while ov < vertex_count {
+            original_vertex.push(ov)
+            ov = ov + 1u64
+        }
+    } else {
+        let map = Map.new<CornerKey, u32>()
+        let referenced = Vec.filled<bool>(vertex_count, false)
+        let remap = Vec.new<u64>()
+        let tri2 = 0u64
+        while tri2 < src.indices.len() {
+            let triangle = src.indices[tri2]
+            let j2 = 0u64
+            while j2 < 3u64 {
+                let vertex = triangle[j2]
+                let corner = tri2 * 3u64 + j2
+                let v = vertex.to_u64()
+                referenced[v] = true
+                let normal = gnb_normal_at(src, fallback_normals, corner, v)
+                let uv = gnb_uv_at(src, corner)
+                let key = CornerKey {
+                    vertex: vertex
+                    normal: gnb_normal_bits(normal)
+                    uv: gnb_uv_bits(uv)
+                }
+                let index = match map.lookup(key) {
+                    .Some(index) => index
+                    .None => {
+                        ba_core.geonodes.check_size(positions3.len() + 1u64)?
+                        let index = positions3.len().to_u32()
+                        let p = src.positions[v]
+                        positions3.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+                        normals3.push(math.Vec3.new(normal[0u64], normal[1u64], normal[2u64]))
+                        uvs2.push(math.Vec2.new(uv[0u64], uv[1u64]))
+                        remap.push(v)
+                        map.insert(key, index)
+                        index
+                    }
+                }
+                indices3.push(index)
+                j2 = j2 + 1u64
+            }
+            tri2 = tri2 + 1u64
+        }
+        let rv = 0u64
+        while rv < vertex_count {
+            if referenced[rv] {
+                rv = rv + 1u64
+                continue
+            }
+            let p = src.positions[rv]
+            positions3.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+            let normal = if src.normals.is_empty() {
+                fallback_normals[rv]
+            } else if src.corner_normals {
+                [0.0f32, 0.0f32, 1.0f32]
+            } else {
+                src.normals[rv]
+            }
+            normals3.push(math.Vec3.new(normal[0u64], normal[1u64], normal[2u64]))
+            uvs2.push(math.Vec2.ZERO)
+            remap.push(rv)
+            rv = rv + 1u64
+        }
+        let ri = 0u64
+        while ri < remap.len() {
+            original_vertex.push(remap[ri])
+            ri = ri + 1u64
+        }
+    }
+
+    let face_offsets2 = Vec.with_capacity<u32>(triangle_count + 1u64)
+    let oi2 = 0u64
+    while oi2 <= triangle_count {
+        face_offsets2.push(ba_core.wrap_mul_u32(oi2.to_u32(), 3u32))
+        oi2 = oi2 + 1u64
+    }
+    let topology = ba_core.geonodes.Topology.from_parts(indices3, face_offsets2)
+    let materials = if src.tri_material.is_empty() {
+        Vec.filled<u32>(triangle_count, 0u32)
+    } else {
+        src.tri_material.clone()
+    }
+    let smooth = if src.tri_flags.is_empty() {
+        Vec.filled<u32>(triangle_count, 1u32)
+    } else {
+        let out = Vec.with_capacity<u32>(triangle_count)
+        let fi2 = 0u64
+        while fi2 < src.tri_flags.len() {
+            let flag = src.tri_flags[fi2]
+            out.push((flag & 1u8).to_u32())
+            fi2 = fi2 + 1u64
+        }
+        out
+    }
+    ba_core.geonodes.check_size(positions3.len())?
+    let positions4 = Vec.with_capacity<math.Vec4>(positions3.len())
+    let p4i = 0u64
+    while p4i < positions3.len() {
+        let p = positions3[p4i]
+        positions4.push(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+        p4i = p4i + 1u64
+    }
+    let normals4 = Vec.with_capacity<math.Vec4>(normals3.len())
+    let n4i = 0u64
+    while n4i < normals3.len() {
+        let normal = normals3[n4i]
+        normals4.push(math.Vec4.new(normal.x, normal.y, normal.z, 0.0f32))
+        n4i = n4i + 1u64
+    }
+    let positions_buf = engine.upload(positions4)?
+    let normals_buf = engine.upload(normals4)?
+    let uvs_buf = engine.upload(uvs2)?
+    let materials_buf = engine.upload(materials)?
+    let smooth_buf = engine.upload(smooth)?
+    let indices_buf = engine.upload(topology.indices)?
+    let face_offsets_buf = engine.upload(topology.face_offsets)?
+    let mesh = ba_core.geonodes.Mesh {
+        positions: positions_buf
+        normals: normals_buf
+        uvs: uvs_buf
+        topology: topology
+        indices: indices_buf
+        face_offsets: face_offsets_buf
+        materials: materials_buf
+        smooth: smooth_buf
+    }
+    .Ok((mesh, original_vertex))
+}
+
+priv fn lower_parts(
+    positions: [math.Vec4],
+    normals: [math.Vec4],
+    uvs: [math.Vec2],
+    topology: ba_core.geonodes.Topology,
+    materials: [u32],
+    smooth: [u32],
+    slots: Vec<[u8; 16]>,
+    corner_normals: bool
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> {
+    let vertex_count = positions.len()
+    ba_core.ensure(
+        normals.len() == vertex_count,
+        "normal count ${normals.len()} does not match vertex count ${vertex_count}"
+    )?
+    ba_core.ensure(
+        uvs.len() == vertex_count,
+        "uv count ${uvs.len()} does not match vertex count ${vertex_count}"
+    )?
+    let face_count = topology.face_count()
+    ba_core.ensure(
+        materials.len() == face_count,
+        "material count ${materials.len()} does not match face count ${face_count}"
+    )?
+    ba_core.ensure(
+        smooth.len() == face_count,
+        "smooth count ${smooth.len()} does not match face count ${face_count}"
+    )?
+
+    let tri_indices = Vec.with_capacity<[u32; 3]>(topology.indices.len() / 3u64)
+    let tri_material = Vec.with_capacity<u32>(face_count)
+    let tri_flags = Vec.with_capacity<u8>(face_count)
+    let faces = topology.faces()
+    let face_index = 0u64
+    while face_index < faces.len() {
+        let face = faces[face_index]
+        ba_core.ensure(face.len() >= 3u64, "geometry face must have at least 3 vertices")?
+        let ci = 0u64
+        while ci < face.len() {
+            let index = face[ci]
+            ba_core.ensure(
+                index.to_u64() < vertex_count,
+                "geometry index ${index} out of range for ${vertex_count} vertices"
+            )?
+            ci = ci + 1u64
+        }
+        let triangles = Vec.new<[u64; 3]>()
+        ba_core.triangulate.checked_triangles(
+            face.len(),
+            { i => {
+                let idx = face[i].to_u64()
+                let p = positions[idx].truncate()
+                [p.x, p.y, p.z]
+            } },
+            mut triangles
+        )?
+        let ti = 0u64
+        while ti < triangles.len() {
+            let tri = triangles[ti]
+            let a = face[tri[0u64]]
+            let b = face[tri[1u64]]
+            let c = face[tri[2u64]]
+            ba_core.ensure(a != b && b != c && c != a, "duplicate vertex in triangle")?
+            tri_indices.push([a, b, c])
+            tri_material.push(materials[face_index])
+            tri_flags.push(if smooth[face_index] != 0u32 { 1u8 } else { 0u8 })
+            ti = ti + 1u64
+        }
+        face_index = face_index + 1u64
+    }
+    let mi = 0u64
+    while mi < tri_material.len() {
+        let material = tri_material[mi]
+        ba_core.ensure(
+            material.to_u64() < slots.len(),
+            "material index ${material} out of range for ${slots.len()} slots"
+        )?
+        mi = mi + 1u64
+    }
+    let positions_out = as_bsg_vertices(positions)
+    let pi = 0u64
+    while pi < positions_out.len() {
+        ba_core.ensure(gnb_f32_3_finite(positions_out[pi]), "non-finite evaluated position")?
+        pi = pi + 1u64
+    }
+    let ni = 0u64
+    while ni < normals.len() {
+        let normal = normals[ni]
+        ba_core.ensure(
+            std.f32.is_finite(normal.x) && std.f32.is_finite(normal.y) && std.f32.is_finite(normal.z),
+            "non-finite evaluated normal"
+        )?
+        ni = ni + 1u64
+    }
+    let ui = 0u64
+    while ui < uvs.len() {
+        let uv = uvs[ui]
+        ba_core.ensure(
+            std.f32.is_finite(uv.x) && std.f32.is_finite(uv.y),
+            "non-finite evaluated uv"
+        )?
+        ui = ui + 1u64
+    }
+
+    let normals_out = Vec.new<[f32; 3]>()
+    let corner_normals_out = false
+    let all_flat = !tri_flags.is_empty()
+    if all_flat {
+        let fi = 0u64
+        while fi < tri_flags.len() {
+            if tri_flags[fi] & 1u8 != 0u8 {
+                all_flat = false
+                break
+            }
+            fi = fi + 1u64
+        }
+    }
+    if !tri_flags.is_empty() && all_flat {
+        // Flat shading is defined by winding, not interpolated vertex normals.
+    } else if corner_normals && !tri_indices.is_empty() {
+        corner_normals_out = true
+        let ti = 0u64
+        while ti < tri_indices.len() {
+            let triangle = tri_indices[ti]
+            let j = 0u64
+            while j < 3u64 {
+                let index = triangle[j]
+                let normal = normals[index.to_u64()]
+                normals_out.push([normal.x, normal.y, normal.z])
+                j = j + 1u64
+            }
+            ti = ti + 1u64
+        }
+    } else {
+        let ni2 = 0u64
+        while ni2 < normals.len() {
+            let normal = normals[ni2]
+            normals_out.push([normal.x, normal.y, normal.z])
+            ni2 = ni2 + 1u64
+        }
+    }
+
+    let nui = 0u64
+    while nui < normals_out.len() {
+        normals_out[nui] = unit(normals_out[nui])
+        nui = nui + 1u64
+    }
+    let uv_out = Vec.with_capacity<[f32; 2]>(std.u64.saturating_mul(tri_indices.len(), 3u64))
+    let uti = 0u64
+    while uti < tri_indices.len() {
+        let triangle = tri_indices[uti]
+        let j = 0u64
+        while j < 3u64 {
+            let index = triangle[j]
+            let uv = uvs[index.to_u64()]
+            uv_out.push([uv.x, uv.y])
+            j = j + 1u64
+        }
+        uti = uti + 1u64
+    }
+
+    .Ok(ba_scene_graph.Mesh {
+        positions: positions_out
+        indices: tri_indices
+        normals: normals_out
+        corner_normals: corner_normals_out
+        uv: uv_out
+        tri_material: tri_material
+        tri_flags: tri_flags
+        attrs: Vec.new<ba_scene_graph.Attribute>()
+        slots: slots.clone()
+        author_topology: ba_scene_graph.h_null()
+        deform: ba_scene_graph.h_null()
+    })
+}
+
+/// Convert a CPU-resident evaluated geometry mesh into a BSG mesh.
+pub fn lower_mesh(
+    input: ba_core.geonodes.Mesh,
+    slots: Vec<[u8; 16]>
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> {
+    input.validate()?
+    let cpu = ba_core.geonodes.Engine.cpu()
+    let positions = cpu.download(input.positions)?
+    let normals = cpu.download(input.normals)?
+    let uvs = cpu.download(input.uvs)?
+    let materials = cpu.download(input.materials)?
+    let smooth = cpu.download(input.smooth)?
+    lower_parts(
+        positions,
+        normals,
+        uvs,
+        input.topology,
+        materials,
+        smooth,
+        slots,
+        false
+    )
+}
+
+priv fn download(
+    engine: ba_core.geonodes.Engine,
+    input: ba_core.geonodes.Mesh
+) -> Result<Downloaded, ba_core.Error> {
+    input.validate()?
+    .Ok(Downloaded {
+        positions: engine.download(input.positions)?
+        normals: engine.download(input.normals)?
+        uvs: engine.download(input.uvs)?
+        materials: engine.download(input.materials)?
+        smooth: engine.download(input.smooth)?
+    })
+}
+
+priv fn scene_uses_id(scene: ba_scene_graph.Scene, id: [u8; 16]) -> bool {
+    let key = ba_scene_graph.id_to_key(id)
+    if scene.entities.contains(key) {
+        return true
+    }
+    if scene.meshes.contains(key) {
+        return true
+    }
+    if scene.materials.contains(key) {
+        return true
+    }
+    if scene.cameras.contains(key) {
+        return true
+    }
+    if scene.lights.contains(key) {
+        return true
+    }
+    let cameras = scene.cameras.values_view()
+    let ci = 0u64
+    while ci < cameras.len() {
+        if cameras[ci].entity == id {
+            return true
+        }
+        ci = ci + 1u64
+    }
+    let lights = scene.lights.values_view()
+    let li = 0u64
+    while li < lights.len() {
+        if lights[li].entity == id {
+            return true
+        }
+        li = li + 1u64
+    }
+    scene.assets.contains(id)
+}
+
+priv fn fresh_id(
+    scene: ba_scene_graph.Scene,
+    domain: [u8],
+    base: u64,
+    entity: [u8; 16],
+    tag: [u8]
+) -> Result<[u8; 16], ba_core.Error> {
+    let attempt = 0u64
+    while attempt < 1024u64 {
+        let buf = Vec.new<u8>()
+        buf.push_bytes(b"ba-core/geonodes/v1\x00")
+        buf.push_bytes(domain)
+        buf.push_u64_le(base)
+        buf.push_bytes(entity)
+        buf.push_u64_le(tag.len())
+        buf.push_bytes(tag)
+        buf.push_u64_le(attempt)
+        let id = ba_core.blake3_16(buf.view_of())
+        if !ba_scene_graph.id_is_zero(id) && !scene_uses_id(scene, id) {
+            return .Ok(id)
+        }
+        attempt = attempt + 1u64
+    }
+    ba_core.bail("unable to allocate a unique generated identifier")
+}
+
+priv fn ensure_material_slots(
+    mut scene: ba_scene_graph.Scene,
+    mut slots: Vec<[u8; 16]>,
+    materials: [u32],
+    base: u64,
+    entity: [u8; 16],
+    tag: [u8]
+) -> Result<(), ba_core.Error> {
+    let required = 0u64
+    let mi = 0u64
+    while mi < materials.len() {
+        let candidate = materials[mi].to_u64() + 1u64
+        if candidate > required {
+            required = candidate
+        }
+        mi = mi + 1u64
+    }
+    ba_core.ensure(required <= 4096u64, "material slot exceeds the BSG1 worker limit")?
+    let index = slots.len()
+    while index < required {
+        let bytes = Vec.new<u8>()
+        bytes.push_bytes(tag)
+        bytes.push_u64_le(index)
+        let id = fresh_id(scene, b"material", base, entity, bytes.view_of())?
+        let material = ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32])
+        scene.materials.insert(ba_scene_graph.id_to_key(id), move material)
+        slots.push(id)
+        index = index + 1u64
+    }
+    .Ok(())
+}
+
+priv fn attribute_stride(format: u16) -> Result<u64, ba_core.Error> {
+    let index = match ba_core.checked_sub_u64(format.to_u64(), 1u64) {
+        .Some(v) => v
+        .None => return ba_core.bail("invalid attribute format ${format}")
+    }
+    let strides = ba_scene_graph.RAW_STRIDES
+    if index >= strides.len() {
+        return ba_core.bail("invalid attribute format ${format}")
+    }
+    .Ok(strides[index].to_u64())
+}
+
+priv fn preserve_attributes(
+    mut out: ba_scene_graph.Mesh,
+    orig: ba_scene_graph.Mesh,
+    original_vertex: [u64],
+    topology_same: bool,
+    mut scene: ba_scene_graph.Scene,
+    snapshot: ba_scene_graph.Snapshot
+) -> Result<(), ba_core.Error> {
+    let orig_v = orig.positions.len()
+    let out_v = out.positions.len()
+    let identity = original_vertex.len() == orig_v
+    if identity {
+        let i = 0u64
+        while i < original_vertex.len() {
+            if i != original_vertex[i] {
+                identity = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    let attrs = Vec.new<ba_scene_graph.Attribute>()
+    let ai = 0u64
+    while ai < orig.attrs.len() {
+        let attr = orig.attrs[ai].clone()
+        if attr.domain == 1u16 && topology_same && out_v == original_vertex.len() {
+            if identity && out_v == orig_v {
+                attr.count = out_v
+                attrs.push(attr)
+            } else {
+                let stride = attribute_stride(attr.format)?
+                let source_count = attr.count
+                let mapped_ok = true
+                let vi = 0u64
+                while vi < original_vertex.len() {
+                    if original_vertex[vi] >= source_count {
+                        mapped_ok = false
+                        break
+                    }
+                    vi = vi + 1u64
+                }
+                ba_core.ensure(mapped_ok, "vertex attribute mapping out of range")?
+                let bytes = match snapshot.bytes(attr.data) {
+                    .Some(b) => b
+                    .None => return ba_core.bail("missing vertex attribute data")
+                }
+                ba_core.ensure(
+                    bytes.len() >= std.u64.saturating_mul(source_count, stride),
+                    "truncated vertex attribute data"
+                )?
+                let data = Vec.with_capacity<u8>(std.u64.saturating_mul(out_v, stride))
+                let mi = 0u64
+                while mi < original_vertex.len() {
+                    let vertex = original_vertex[mi]
+                    let start = match ba_core.checked_mul_u64(vertex, stride) {
+                        .Some(v) => v
+                        .None => return ba_core.bail("attribute offset overflow")
+                    }
+                    let end = match ba_core.checked_add_u64(start, stride) {
+                        .Some(v) => v
+                        .None => return ba_core.bail("attribute offset overflow")
+                    }
+                    if start > end || end > bytes.len() {
+                        return ba_core.bail("truncated vertex attribute data")
+                    }
+                    data.push_bytes(bytes.view_of()[start..end])
+                    mi = mi + 1u64
+                }
+                attr.data = ba_core.lift_bsg(scene.resources.raw(attr.format, move data))?
+                attr.count = out_v
+                attrs.push(attr)
+            }
+        } else if attr.domain == 4u16 && topology_same && out.indices.len() == orig.indices.len() {
+            attr.count = match ba_core.checked_mul_u64(out.indices.len(), 3u64) {
+                .Some(v) => v
+                .None => return ba_core.bail("corner attribute count overflow")
+            }
+            attrs.push(attr)
+        } else if attr.domain == 5u16 && topology_same && out.indices.len() == orig.indices.len() {
+            attr.count = out.indices.len()
+            attrs.push(attr)
+        }
+        ai = ai + 1u64
+    }
+    out.attrs = attrs
+    .Ok(())
+}
+
+priv fn lower_evaluated(
+    engine: ba_core.geonodes.Engine,
+    input: ba_core.geonodes.Mesh,
+    source: Option<Source>,
+    slots: Vec<[u8; 16]>,
+    mut scene: ba_scene_graph.Scene,
+    snapshot: ba_scene_graph.Snapshot,
+    base: u64,
+    entity: [u8; 16],
+    tag: [u8]
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> {
+    let downloaded = download(engine, input)?
+    let slot_list = slots.clone()
+    ensure_material_slots(
+        mut scene,
+        mut slot_list,
+        downloaded.materials,
+        base,
+        entity,
+        tag
+    )?
+    let corner_normals = match source {
+        .Some(s) => s.mesh.corner_normals
+        .None => false
+    }
+    let out = lower_parts(
+        downloaded.positions,
+        downloaded.normals,
+        downloaded.uvs,
+        input.topology,
+        downloaded.materials,
+        downloaded.smooth,
+        slot_list,
+        corner_normals
+    )?
+    if source is .Some(s) {
+        let orig = s.mesh.clone()
+        let original_vertex = s.original_vertex.clone()
+        let base_vertex_count = s.base_vertex_count
+        let base_triangles = s.base_triangles.clone()
+        let topology_same = out.positions.len() == base_vertex_count && out.indices == base_triangles
+        if topology_same && orig.tri_flags.len() == out.tri_flags.len() {
+            let fi = 0u64
+            while fi < out.tri_flags.len() {
+                out.tri_flags[fi] = (orig.tri_flags[fi] & 254u8) | (out.tri_flags[fi] & 1u8)
+                fi = fi + 1u64
+            }
+        }
+        let uv_all_zero = true
+        let uvi = 0u64
+        while uvi < downloaded.uvs.len() {
+            let uv = downloaded.uvs[uvi]
+            if uv.x != 0.0f32 || uv.y != 0.0f32 {
+                uv_all_zero = false
+                break
+            }
+            uvi = uvi + 1u64
+        }
+        if orig.uv.is_empty() && uv_all_zero {
+            out.uv.clear()
+        }
+        // Collapse only the artificial seam splits whose evaluated positions
+        // still agree. A displacement along split normals can separate them.
+        if topology_same && original_vertex.len() != orig.positions.len() {
+            let restored = Vec.with_capacity<Option<[f32; 3]>>(orig.positions.len())
+            let rsi = 0u64
+            while rsi < orig.positions.len() {
+                restored.push(Option<[f32; 3]>.None)
+                rsi = rsi + 1u64
+            }
+            let consistent = true
+            let count = if original_vertex.len() < out.positions.len() {
+                original_vertex.len()
+            } else {
+                out.positions.len()
+            }
+            let i = 0u64
+            while i < count {
+                let index = original_vertex[i]
+                let p = out.positions[i]
+                match restored[index] {
+                    .Some(old) => {
+                        if old != p {
+                            consistent = false
+                            break
+                        }
+                    }
+                    .None => {
+                        restored[index] = Option<[f32; 3]>.Some(p)
+                    }
+                }
+                i = i + 1u64
+            }
+            if consistent {
+                let positions = Vec.with_capacity<[f32; 3]>(restored.len())
+                let all_present = true
+                let ri = 0u64
+                while ri < restored.len() {
+                    match restored[ri] {
+                        .Some(p) => positions.push(p)
+                        .None => {
+                            all_present = false
+                            break
+                        }
+                    }
+                    ri = ri + 1u64
+                }
+                if !all_present {
+                    return ba_core.bail("missing original vertex")
+                }
+                out.positions = positions
+                out.indices = orig.indices.clone()
+                if !orig.corner_normals && !out.normals.is_empty() {
+                    let welded = Vec.with_capacity<Option<[f32; 3]>>(orig.positions.len())
+                    let wsi = 0u64
+                    while wsi < orig.positions.len() {
+                        welded.push(Option<[f32; 3]>.None)
+                        wsi = wsi + 1u64
+                    }
+                    let agree = true
+                    let ncount = if original_vertex.len() < out.normals.len() {
+                        original_vertex.len()
+                    } else {
+                        out.normals.len()
+                    }
+                    let ni = 0u64
+                    while ni < ncount {
+                        let index = original_vertex[ni]
+                        let normal = out.normals[ni]
+                        match welded[index] {
+                            .Some(old) => {
+                                if old != normal {
+                                    agree = false
+                                    break
+                                }
+                            }
+                            .None => {
+                                welded[index] = Option<[f32; 3]>.Some(normal)
+                            }
+                        }
+                        ni = ni + 1u64
+                    }
+                    if agree {
+                        let normals = Vec.with_capacity<[f32; 3]>(welded.len())
+                        let all_normals = true
+                        let wi = 0u64
+                        while wi < welded.len() {
+                            match welded[wi] {
+                                .Some(n) => normals.push(n)
+                                .None => {
+                                    all_normals = false
+                                    break
+                                }
+                            }
+                            wi = wi + 1u64
+                        }
+                        if !all_normals {
+                            return ba_core.bail("missing seam normal")
+                        }
+                        out.normals = normals
+                    } else {
+                        // UV islands are not hard edges. Recompute on the
+                        // welded connectivity, not on disconnected islands.
+                        let points = Vec.with_capacity<math.Vec3>(out.positions.len())
+                        let pi = 0u64
+                        while pi < out.positions.len() {
+                            let p = out.positions[pi]
+                            points.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+                            pi = pi + 1u64
+                        }
+                        let flat_indices = Vec.with_capacity<u32>(
+                            std.u64.saturating_mul(out.indices.len(), 3u64)
+                        )
+                        let ti = 0u64
+                        while ti < out.indices.len() {
+                            let t = out.indices[ti]
+                            flat_indices.push(t[0u64])
+                            flat_indices.push(t[1u64])
+                            flat_indices.push(t[2u64])
+                            ti = ti + 1u64
+                        }
+                        let face_offsets = Vec.with_capacity<u32>(out.indices.len() + 1u64)
+                        let oi = 0u64
+                        while oi <= out.indices.len() {
+                            face_offsets.push(ba_core.wrap_mul_u32(oi.to_u32(), 3u32))
+                            oi = oi + 1u64
+                        }
+                        let topology = ba_core.geonodes.Topology.from_parts(
+                            flat_indices,
+                            face_offsets
+                        )
+                        let no_uvs: [math.Vec2] = []
+                        let rebuilt = ba_core.geonodes.Mesh.new(
+                            ba_core.geonodes.Engine.cpu(),
+                            points,
+                            topology,
+                            no_uvs
+                        )?
+                        let normals = Vec.with_capacity<[f32; 3]>(rebuilt.normals.len())
+                        let ni2 = 0u64
+                        while ni2 < rebuilt.normals.len() {
+                            let v = rebuilt.normals[ni2]
+                            let t = v.truncate()
+                            normals.push(unit([t.x, t.y, t.z]))
+                            ni2 = ni2 + 1u64
+                        }
+                        out.normals = normals
+                    }
+                }
+            }
+        }
+        if topology_same && out.positions == orig.positions && out.tri_flags == orig.tri_flags {
+            out.normals = orig.normals.clone()
+            out.corner_normals = orig.corner_normals
+        }
+        if topology_same && out.positions.len() == orig.positions.len() {
+            out.attrs = orig.attrs.clone()
+            return .Ok(out)
+        }
+        preserve_attributes(
+            mut out,
+            orig,
+            original_vertex,
+            topology_same,
+            mut scene,
+            snapshot
+        )?
+    }
+    .Ok(out)
+}
+
+priv fn affine_to_mat4(affine: [f32; 12]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(affine[0u64], affine[4u64], affine[8u64], 0.0f32),
+        math.Vec4.new(affine[1u64], affine[5u64], affine[9u64], 0.0f32),
+        math.Vec4.new(affine[2u64], affine[6u64], affine[10u64], 0.0f32),
+        math.Vec4.new(affine[3u64], affine[7u64], affine[11u64], 1.0f32)
+    )
+}
+
+priv fn mat4_to_affine(matrix: math.Mat4) -> [f32; 12] {
+    [
+        matrix.x_axis.x,
+        matrix.y_axis.x,
+        matrix.z_axis.x,
+        matrix.w_axis.x,
+        matrix.x_axis.y,
+        matrix.y_axis.y,
+        matrix.z_axis.y,
+        matrix.w_axis.y,
+        matrix.x_axis.z,
+        matrix.y_axis.z,
+        matrix.z_axis.z,
+        matrix.w_axis.z
+    ]
+}
+
+priv fn evaluate_with(
+    mut store: ba_core.store.SceneStore,
+    base: u64,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    evaluate: (ba_core.geonodes.Mesh, Source) -> Result<Outcome, ba_core.Error>
+) -> Result<ba_scene_graph.CommitReceipt, ba_core.Error> {
+    let snapshot = match store.pin(base) {
+        .Some(s) => s
+        .None => return ba_core.bail("base revision ${base} is not pinned")
+    }
+    let scene = match ba_core.scene.rebuild(snapshot) {
+        .Ok(s) => s
+        .Err(e) => return .Err(ba_core.ctx(e, "rebuilding pinned scene"))
+    }
+    let entity_key = ba_scene_graph.id_to_key(entity)
+    let overlay = match scene.entities.get_cloned(entity_key) {
+        .Some(e) => e
+        .None => return ba_core.bail("entity is not present in revision ${base}")
+    }
+    ba_core.ensure(overlay.geometry != [0u8; 16], "entity has no geometry")?
+    let geometry_id = overlay.geometry
+    let original = match scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry_id)) {
+        .Some(m) => m
+        .None => return ba_core.bail("entity geometry is missing")
+    }
+    // The planner may need a host prefix for merge/bisect. It performs
+    // the single upload at the first resident operation.
+    let uploaded = match upper_mesh(ba_core.geonodes.Engine.cpu(), original) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.ctx(e, "uploading geometry ${ba_core.id_to_hex(geometry_id)}"))
+    }
+    let base_mesh = uploaded.0
+    let original_vertex = uploaded.1
+    let base_vertex_count = base_mesh.vertex_count()
+    let base_triangles = triangle_list(base_mesh.topology)?
+    let source = Source {
+        mesh: original.clone()
+        original_vertex: original_vertex
+        base_vertex_count: base_vertex_count
+        base_triangles: base_triangles
+    }
+    let effective_slots = match snapshot.bytes(overlay.override_slots) {
+        .Some(raw) => {
+            let out = Vec.with_capacity<[u8; 16]>(raw.len() / 16u64)
+            let i = 0u64
+            while i + 16u64 <= raw.len() {
+                let chunk: [u8; 16] = [0u8; 16]
+                let k = 0u64
+                while k < 16u64 {
+                    chunk[k] = raw[i + k]
+                    k = k + 1u64
+                }
+                out.push(chunk)
+                i = i + 16u64
+            }
+            out
+        }
+        .None => original.slots.clone()
+    }
+    let outcome = evaluate(base_mesh, source)?
+    match outcome {
+        .Mesh(evaluated) => {
+            let new_mesh = lower_evaluated(
+                engine,
+                evaluated,
+                Option<Source>.Some(source),
+                original.slots.clone(),
+                mut scene,
+                snapshot,
+                base,
+                entity,
+                geometry_id
+            )?
+            if !ba_scene_graph.h_is_null(overlay.override_slots)
+                && new_mesh.slots.len() > effective_slots.len()
+            {
+                let extended_bytes = Vec.new<u8>()
+                let ei = 0u64
+                while ei < effective_slots.len() {
+                    extended_bytes.push_bytes(effective_slots[ei])
+                    ei = ei + 1u64
+                }
+                let si = effective_slots.len()
+                while si < new_mesh.slots.len() {
+                    extended_bytes.push_bytes(new_mesh.slots[si])
+                    si = si + 1u64
+                }
+                let slot_hash = ba_core.lift_bsg(
+                    scene.resources.raw(1u16, move extended_bytes)
+                )?
+                let entity_opt = scene.entities.get_cloned(entity_key)
+                match entity_opt {
+                    .Some(ent) => {
+                        let target = ent
+                        target.override_slots = slot_hash
+                        let _old = scene.entities.replace(entity_key, move target)
+                    }
+                    .None => return ba_core.bail("missing entity during override slot update")
+                }
+            }
+            let entities_snapshot = scene.entities.values()
+            let shared = false
+            let ci = 0u64
+            while ci < entities_snapshot.len() {
+                let candidate = entities_snapshot[ci]
+                if candidate.id != entity && candidate.geometry == geometry_id {
+                    shared = true
+                    break
+                }
+                ci = ci + 1u64
+            }
+            if shared {
+                let new_id = fresh_id(scene, b"geometry", base, entity, geometry_id)?
+                scene.meshes.insert(ba_scene_graph.id_to_key(new_id), move new_mesh)
+                let entity_opt2 = scene.entities.get_cloned(entity_key)
+                match entity_opt2 {
+                    .Some(ent) => {
+                        let target = ent
+                        target.geometry = new_id
+                        let _old = scene.entities.replace(entity_key, move target)
+                    }
+                    .None => {}
+                }
+            } else {
+                scene.meshes.insert(ba_scene_graph.id_to_key(geometry_id), move new_mesh)
+            }
+        }
+        .Instances(instances) => {
+            let transforms = engine.download(instances.transforms)?
+            // An instance socket represents the instances, not a union
+            // with its point emitter. Retain the input for authoring only.
+            let emitter_opt = scene.entities.get_cloned(entity_key)
+            match emitter_opt {
+                .Some(emitter) => {
+                    let target = emitter
+                    target.visibility = 0u32
+                    target.flags = target.flags & (ba_scene_graph.ENTITY_AUTHORED_HIDDEN ^ 0xffffffffu32)
+                    let _old = scene.entities.replace(entity_key, move target)
+                }
+                .None => return ba_core.bail("missing emitter entity")
+            }
+            if transforms.is_empty() {
+                let built = ba_core.lift_bsg(scene.build())?
+                return store.publish(base, "geonodes", built)
+            }
+            let prototype = lower_evaluated(
+                engine,
+                instances.prototype,
+                Option<Source>.None,
+                effective_slots,
+                mut scene,
+                snapshot,
+                base,
+                entity,
+                b"prototype"
+            )?
+            let prototype_id = fresh_id(scene, b"prototype", base, entity, geometry_id)?
+            scene.meshes.insert(ba_scene_graph.id_to_key(prototype_id), move prototype)
+            let parent_world = affine_to_mat4(overlay.transform)
+            let index = 0u64
+            while index < transforms.len() {
+                let transform = transforms[index]
+                let tag = Vec.with_capacity<u8>(8u64)
+                tag.push_u64_le(index)
+                let id = fresh_id(scene, b"instance", base, entity, tag.view_of())?
+                let instance = ba_scene_graph.Entity.new(id)
+                // The worker requires flattened world-space instances.
+                // The source ID is already part of the stable derived ID.
+                instance.geometry = prototype_id
+                instance.visibility = overlay.visibility
+                instance.transform = mat4_to_affine(parent_world.mul(transform))
+                scene.entities.insert(ba_scene_graph.id_to_key(id), move instance)
+                index = index + 1u64
+            }
+        }
+    }
+    let next = match ba_core.lift_bsg(scene.build()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.ctx(e, "building evaluated scene"))
+    }
+    store.publish(base, "geonodes", next)
+}
+
+priv fn preserves_vertices(op: ba_core.geonodes.Modifier) -> bool {
+    match op {
+        .Armature(_) | .Displace(_) => true
+        .Subsurf(s) => s.levels == 0u32
+        .Mirror(m) => !(m.axes[0u64] || m.axes[1u64] || m.axes[2u64])
+        .Array(a) => a.count == 1u32 && (a.merge is .None)
+        _ => false
+    }
+}
+
+priv fn remap_skin(
+    op: ba_core.geonodes.Modifier,
+    source: Source
+) -> ba_core.geonodes.Modifier {
+    if op is .Armature(arm) {
+        if arm.weights.len() == source.mesh.positions.len() {
+            let weights = Vec.with_capacity<Vec<(u32, f32)>>(source.original_vertex.len())
+            let i = 0u64
+            while i < source.original_vertex.len() {
+                let idx = source.original_vertex[i]
+                weights.push(arm.weights[idx].clone())
+                i = i + 1u64
+            }
+            return ba_core.geonodes.Modifier.Armature(ba_core.geonodes.Armature {
+                bones: arm.bones.clone()
+                weights: weights
+                dual_quaternion: arm.dual_quaternion
+            })
+        }
+    }
+    op.clone()
+}
+
+// Follow vertex-preserving input edges, including forward references.
+// NodeGraph.compile has already validated every index and ruled out cycles.
+priv fn base_domain(
+    nodes: [ba_core.geonodes.Node],
+    mut id: u64,
+    base: ba_core.geonodes.Mesh
+) -> bool {
+    loop {
+        let node = nodes[id]
+        match node {
+            .Input(m) => {
+                return m.topology.id == base.topology.id
+                    && m.positions.len() == base.positions.len()
+            }
+            .TransformGeometry { input, .. } => id = input
+            .SetPosition { input, .. } => id = input
+            .SetMaterial { input, .. } => id = input
+            .SetShadeSmooth { input, .. } => id = input
+            .SubdivideMesh { input, levels } => {
+                if levels == 0u32 {
+                    id = input
+                } else {
+                    return false
+                }
+            }
+            .Modifier { input, modifier } => {
+                if preserves_vertices(modifier) {
+                    id = input
+                } else {
+                    return false
+                }
+            }
+            .MergeByDistance { input, distance } => {
+                if distance == 0.0f32 {
+                    id = input
+                } else {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+}
+
+priv fn host_mesh(
+    engine: ba_core.geonodes.Engine,
+    mesh: ba_core.geonodes.Mesh
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let data = download(engine, mesh)?
+    let cpu = ba_core.geonodes.Engine.cpu()
+    let positions = cpu.upload(data.positions)?
+    let normals = cpu.upload(data.normals)?
+    let uvs = cpu.upload(data.uvs)?
+    let materials = cpu.upload(data.materials)?
+    let smooth = cpu.upload(data.smooth)?
+    let indices = cpu.upload(mesh.topology.indices)?
+    let face_offsets = cpu.upload(mesh.topology.face_offsets)?
+    .Ok(ba_core.geonodes.Mesh {
+        positions: positions
+        normals: normals
+        uvs: uvs
+        materials: materials
+        smooth: smooth
+        topology: mesh.topology.clone()
+        indices: indices
+        face_offsets: face_offsets
+    })
+}
+
+/// Evaluate a GPU/CPU modifier stack on the mesh of the entity at base and
+/// publish the resulting scene revision.
+pub fn evaluate_stack(
+    mut store: ba_core.store.SceneStore,
+    base: u64,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    stack: [ba_core.geonodes.Modifier]
+) -> Result<ba_scene_graph.CommitReceipt, ba_core.Error> {
+    evaluate_with(
+        mut store,
+        base,
+        entity,
+        engine,
+        { mesh, source => {
+            // UV or normal seams introduce additional resident vertices. Skin
+            // weights supplied by callers are indexed by the pinned BSG1 vertices.
+            let planned = stack.to_vec()
+            if source.original_vertex.len() != source.mesh.positions.len() {
+                let index = 0u64
+                while index < stack.len() {
+                    if !preserves_vertices(stack[index]) {
+                        break
+                    }
+                    if stack[index] is .Armature(_) {
+                        planned[index] = remap_skin(stack[index], source)
+                    }
+                    index = index + 1u64
+                }
+            }
+            let evaluated = ba_core.geonodes.evaluate_stack(engine, mesh, planned)?
+            .Ok(Outcome.Mesh(evaluated))
+        } }
+    )
+}
+
+/// Build and evaluate an arbitrary geometry-node graph from the mesh of the
+/// entity at base and publish either the resulting mesh or generated instance
+/// entities.
+pub fn evaluate_graph(
+    mut store: ba_core.store.SceneStore,
+    base: u64,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    build: (ba_core.geonodes.Mesh) -> ba_core.geonodes.NodeGraph
+) -> Result<ba_scene_graph.CommitReceipt, ba_core.Error> {
+    try_evaluate_graph(
+        mut store,
+        base,
+        entity,
+        engine,
+        { mesh => .Ok(build(mesh)) }
+    )
+}
+
+/// Fallible graph construction allows a device-resident density batch or
+/// other geometry fields to feed the graph without an intermediate commit.
+pub fn try_evaluate_graph(
+    mut store: ba_core.store.SceneStore,
+    base: u64,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    build: (ba_core.geonodes.Mesh) -> Result<ba_core.geonodes.NodeGraph, ba_core.Error>
+) -> Result<ba_scene_graph.CommitReceipt, ba_core.Error> {
+    evaluate_with(
+        mut store,
+        base,
+        entity,
+        engine,
+        { mesh, source => {
+            let graph = build(mesh.resident(engine)?)?
+            let compiled = graph.compile()?
+            let host = compiled.host_nodes()
+            let hi = 0u64
+            while hi < host.len() {
+                let index = host[hi]
+                let node_opt = graph.nodes.get_cloned(index)
+                match node_opt {
+                    .Some(node) => {
+                        match node {
+                            .Input(m) => {
+                                let converted = host_mesh(engine, m)?
+                                graph.nodes[index] = ba_core.geonodes.Node.Input(converted)
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+                hi = hi + 1u64
+            }
+            if source.original_vertex.len() != source.mesh.positions.len() {
+                let index = 0u64
+                while index < graph.nodes.len() {
+                    let node_opt = graph.nodes.get_cloned(index)
+                    match node_opt {
+                        .Some(node) => {
+                            match node {
+                                .Modifier { input, modifier } => {
+                                    let input_id = input
+                                    if (modifier is .Armature(_)) &&
+                                        base_domain(graph.nodes, mut input_id, mesh)
+                                    {
+                                        let updated = remap_skin(modifier, source)
+                                        graph.nodes[index] = ba_core.geonodes.Node.Modifier {
+                                            input: input
+                                            modifier: updated
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    index = index + 1u64
+                }
+            }
+            match graph.evaluate(engine)? {
+                .Mesh(evaluated) => .Ok(Outcome.Mesh(evaluated))
+                .Instances(instances) => .Ok(Outcome.Instances(instances))
+            }
+        } }
+    )
+}

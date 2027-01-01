@@ -1,0 +1,946 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Strict single-hop HTTPS-only HTTP/1.1 JSON POST client.
+// Rejects non-HTTPS URLs, follows zero redirects, never includes the bearer
+// token in diagnostics, and reads the full Content-Length or chunked body
+// without an arbitrary response-size cap.
+
+priv struct HcUrl {
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+@derive(Copy)
+priv struct HcHead {
+    pub status: u16,
+    pub chunked: bool,
+    pub content_length: Option<u64>,
+}
+
+priv fn hc_find_byte(s: str, needle: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn hc_find_byte_range(data: [u8], needle: u8, from: u64, to: u64) -> i64 {
+    let i = from
+    while i < to {
+        if data[i] == needle {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn hc_find_crlf(data: [u8], from: u64) -> i64 {
+    let i = from
+    while i + 1u64 < data.len() {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn hc_find_crlfcrlf(data: [u8]) -> i64 {
+    let i: u64 = 0u64
+    while i + 4u64 <= data.len() {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8
+            && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return (i + 4u64).to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn hc_parse_port(text: str) -> u16 fails { ChaosError } {
+    if text.len() == 0u64 {
+        fail cerr("HTTPS URL has an empty port")
+    }
+    let port: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail cerr("invalid port in HTTPS URL")
+        }
+        let d = (b - '0').to_u64()
+        if port > (std.u64.MAX - d) / 10u64 {
+            fail cerr("invalid port in HTTPS URL")
+        }
+        port = port * 10u64 + d
+        i = i + 1u64
+    }
+    if port < 1u64 || port > 65535u64 {
+        fail cerr("port in HTTPS URL is out of range")
+    }
+    port.to_u16()
+}
+
+priv fn hc_host_valid(host: str) -> bool {
+    if host.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < host.len() {
+        let b = host.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 {
+            return false
+        }
+        if b == '/' || b == '@' || b == '?' || b == '#' || b == '\\' {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn hc_path_valid(path: str) -> bool {
+    if path.len() == 0u64 || path.byte(0) != '/' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 || b == '#' {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn hc_parse_url(url: str) -> HcUrl fails { ChaosError } {
+    if !url.starts_with("https://") {
+        fail cerr("URL must use https://")
+    }
+    let rest = url[8u64..url.len()].clone()
+    if rest.len() == 0u64 {
+        fail cerr("HTTPS URL is missing a host")
+    }
+    let slash = hc_find_byte(rest, '/', 0u64)
+    let authority = if slash >= 0i64 {
+        rest[0u64..slash.to_u64()].clone()
+    } else {
+        rest.clone()
+    }
+    let path = if slash >= 0i64 {
+        rest[slash.to_u64()..rest.len()].clone()
+    } else {
+        "/"
+    }
+    if authority.len() == 0u64 {
+        fail cerr("HTTPS URL is missing a host")
+    }
+    if authority.contains("@") {
+        fail cerr("HTTPS URL must not contain userinfo")
+    }
+    if authority.contains("?") || authority.contains("#") {
+        fail cerr("invalid authority in HTTPS URL")
+    }
+    let host = ""
+    let port: u16 = 443u16
+    if authority.starts_with("[") {
+        let close_i = hc_find_byte(authority, ']', 0u64)
+        if close_i < 0i64 {
+            fail cerr("invalid bracketed host in HTTPS URL")
+        }
+        let close = close_i.to_u64()
+        host = authority[1u64..close].clone()
+        if close + 1u64 < authority.len() {
+            if authority.byte(close + 1u64) != ':' {
+                fail cerr("invalid authority in HTTPS URL")
+            }
+            let ptext = authority[close + 2u64..authority.len()].clone()
+            port = hc_parse_port(ptext)?
+        }
+    } else {
+        let colon_i = hc_find_byte(authority, ':', 0u64)
+        if colon_i >= 0i64 {
+            let colon = colon_i.to_u64()
+            host = authority[0u64..colon].clone()
+            if hc_find_byte(host, ':', 0u64) >= 0i64 {
+                fail cerr("invalid host in HTTPS URL")
+            }
+            let ptext = authority[colon + 1u64..authority.len()].clone()
+            port = hc_parse_port(ptext)?
+        } else {
+            host = authority.clone()
+        }
+    }
+    if !hc_host_valid(host) {
+        fail cerr("invalid host in HTTPS URL")
+    }
+    if !hc_path_valid(path) {
+        fail cerr("invalid path in HTTPS URL")
+    }
+    HcUrl { host: host.clone(), port: port, path: path.clone() }
+}
+
+priv fn hc_token_valid(token: str) -> bool {
+    if token.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < token.len() {
+        let b = token.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn hc_host_header(url: HcUrl) -> str {
+    let host = if url.host.contains(":") {
+        "[${url.host}]"
+    } else {
+        url.host.clone()
+    }
+    if url.port == 443u16 {
+        host
+    } else {
+        "${host}:${url.port.to_u64()}"
+    }
+}
+
+priv fn hc_build_request(url: HcUrl, bearer_token: str, body_json: str) -> Vec<u8> fails { ChaosError } {
+    if !hc_token_valid(bearer_token) {
+        fail cerr("invalid bearer token")
+    }
+    let host_header = hc_host_header(url)
+    let out = std.bytes.Bytes.new()
+    out.push_str("POST ${url.path} HTTP/1.1\r\n")
+    out.push_str("Host: ${host_header}\r\n")
+    out.push_str("Authorization: Bearer ${bearer_token}\r\n")
+    out.push_str("Content-Type: application/json\r\n")
+    out.push_str("Accept: application/json\r\n")
+    out.push_str("Content-Length: ${body_json.len()}\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("\r\n")
+    out.push_str(body_json)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hc_is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+        || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+        || b == '`' || b == '|' || b == '~'
+}
+
+priv fn hc_name_eq(name: [u8], lower: str) -> bool {
+    if name.len() != lower.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != lower.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn hc_parse_head(head: [u8]) -> HcHead fails { ChaosError } {
+    let n = head.len()
+    if n < 4u64 || head[n - 4u64] != 13u8 || head[n - 3u64] != 10u8
+        || head[n - 2u64] != 13u8 || head[n - 1u64] != 10u8 {
+        fail cerr("invalid HTTPS response headers")
+    }
+    let line_end_i = hc_find_crlf(head, 0u64)
+    if line_end_i < 0i64 {
+        fail cerr("invalid HTTPS status line")
+    }
+    let line_end = line_end_i.to_u64()
+    if line_end < 12u64 {
+        fail cerr("invalid HTTPS status line")
+    }
+    if head[0] != 'H' || head[1] != 'T' || head[2] != 'T' || head[3] != 'P'
+        || head[4] != '/' || head[5] != '1' || head[6] != '.' || head[7] != '1'
+        || head[8] != ' ' {
+        fail cerr("HTTPS response must use HTTP/1.1")
+    }
+    let status: u16 = 0u16
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let b = head[9u64 + si]
+        if b < '0' || b > '9' {
+            fail cerr("invalid HTTPS status line")
+        }
+        status = status * 10u16 + (b - '0').to_u16()
+        si = si + 1u64
+    }
+    if line_end > 12u64 && head[12u64] != ' ' {
+        fail cerr("invalid HTTPS status line")
+    }
+    if status >= 300u16 && status <= 399u16 {
+        fail cerr("HTTPS redirects are not allowed")
+    }
+    if status < 200u16 || status > 299u16 {
+        fail cerr("HTTPS request failed with status ${status.to_u64()}")
+    }
+    let chunked = false
+    let te_seen = false
+    let content_length: Option<u64> = .None
+    let pos = line_end + 2u64
+    while pos < n - 2u64 {
+        let crlf_i = hc_find_crlf(head, pos)
+        if crlf_i < 0i64 {
+            fail cerr("invalid HTTPS response header")
+        }
+        let crlf = crlf_i.to_u64()
+        if crlf >= n - 2u64 || crlf == pos {
+            fail cerr("invalid HTTPS response header")
+        }
+        let colon_i = hc_find_byte_range(head, ':', pos, crlf)
+        if colon_i <= pos.to_i64() {
+            fail cerr("invalid HTTPS response header")
+        }
+        let colon = colon_i.to_u64()
+        let ni = pos
+        while ni < colon {
+            if !hc_is_token_byte(head[ni]) {
+                fail cerr("invalid HTTPS response header")
+            }
+            ni = ni + 1u64
+        }
+        let vstart = colon + 1u64
+        let vend = crlf
+        while vstart < vend && (head[vstart] == ' ' || head[vstart] == '\t') {
+            vstart = vstart + 1u64
+        }
+        while vend > vstart && (head[vend - 1u64] == ' ' || head[vend - 1u64] == '\t') {
+            vend = vend - 1u64
+        }
+        let vi = vstart
+        while vi < vend {
+            let b = head[vi]
+            if !(b == 9u8 || (b >= 0x20u8 && b <= 0x7eu8)) {
+                fail cerr("invalid HTTPS response header")
+            }
+            vi = vi + 1u64
+        }
+        if hc_name_eq(head[pos..colon], "transfer-encoding") {
+            if te_seen {
+                fail cerr("duplicate Transfer-Encoding header")
+            }
+            te_seen = true
+            if !hc_name_eq(head[vstart..vend], "chunked") {
+                fail cerr("unsupported HTTPS Transfer-Encoding")
+            }
+            chunked = true
+        } else if hc_name_eq(head[pos..colon], "content-length") {
+            if content_length is .Some(_) {
+                fail cerr("duplicate Content-Length header")
+            }
+            if vstart >= vend {
+                fail cerr("invalid Content-Length header")
+            }
+            let cl: u64 = 0u64
+            let ci = vstart
+            while ci < vend {
+                let b = head[ci]
+                if b < '0' || b > '9' {
+                    fail cerr("invalid Content-Length header")
+                }
+                let d = (b - '0').to_u64()
+                if cl > (std.u64.MAX - d) / 10u64 {
+                    fail cerr("invalid Content-Length header")
+                }
+                cl = cl * 10u64 + d
+                ci = ci + 1u64
+            }
+            content_length = .Some(cl)
+        }
+        pos = crlf + 2u64
+    }
+    if te_seen && content_length is .Some(_) {
+        fail cerr("conflicting HTTPS response framing")
+    }
+    HcHead { status: status, chunked: chunked, content_length: content_length }
+}
+
+priv fn hc_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_i32() + 10i32
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_i32() + 10i32
+    }
+    -1i32
+}
+
+priv fn hc_parse_chunk_size(line: [u8]) -> u64 fails { ChaosError } {
+    if line.len() == 0u64 {
+        fail cerr("invalid chunked HTTPS response")
+    }
+    let size_end = line.len()
+    let i: u64 = 0u64
+    while i < line.len() {
+        if line[i] == ';' {
+            size_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    if size_end == 0u64 {
+        fail cerr("invalid chunked HTTPS response")
+    }
+    let size: u64 = 0u64
+    let k: u64 = 0u64
+    while k < size_end {
+        let d = hc_hex_val(line[k])
+        if d < 0i32 {
+            fail cerr("invalid chunked HTTPS response")
+        }
+        let du = d.to_u64()
+        if size > (std.u64.MAX - du) / 16u64 {
+            fail cerr("chunk size overflows")
+        }
+        size = size * 16u64 + du
+        k = k + 1u64
+    }
+    size
+}
+
+priv fn hc_validate_trailer(line: [u8]) fails { ChaosError } {
+    let colon_i = hc_find_byte_range(line, ':', 0u64, line.len())
+    if colon_i <= 0i64 {
+        fail cerr("invalid chunked HTTPS response trailer")
+    }
+    let colon = colon_i.to_u64()
+    let ni: u64 = 0u64
+    while ni < colon {
+        if !hc_is_token_byte(line[ni]) {
+            fail cerr("invalid chunked HTTPS response trailer")
+        }
+        ni = ni + 1u64
+    }
+    let vi = colon + 1u64
+    while vi < line.len() {
+        let b = line[vi]
+        if !(b == 9u8 || (b >= 0x20u8 && b <= 0x7eu8)) {
+            fail cerr("invalid chunked HTTPS response trailer")
+        }
+        vi = vi + 1u64
+    }
+}
+
+priv fn hc_poll_wait(fd: i32, want_write: bool, timeout_ms: u64) -> bool
+    needs { std.sys.Poll, ChaosOs } {
+    if timeout_ms == 0u64 {
+        return false
+    }
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
+    let token = std.sys.Token { raw: 1u64 }
+    let interest = if want_write {
+        std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !registered {
+        let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { std.sys.IoError { .. } => 0i32 }
+        return false
+    }
+    let start = now_mono_ms()
+    let deadline = if timeout_ms > std.u64.MAX - start { std.u64.MAX } else { start + timeout_ms }
+    let out = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let ready = false
+    loop {
+        let now = now_mono_ms()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let slice = if rem > 100u64 { 100u64 } else { rem }
+        out.clear()
+        let wait_ns = slice * 1000000u64
+        let failed = false
+        let n = try {
+            std.sys.Poll.wait(mut p, mut out, .Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                0u64
+            }
+        }
+        if failed {
+            break
+        }
+        if n > 0u64 {
+            ready = true
+            break
+        }
+    }
+    let _ = try { std.sys.Poll.deregister(mut p, fd)?; 0i32 } catch { std.sys.IoError { .. } => 0i32 }
+    let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { std.sys.IoError { .. } => 0i32 }
+    ready
+}
+
+priv fn hc_remaining(deadline_ms: u64, now_ms: u64) -> u64 {
+    if deadline_ms > now_ms {
+        deadline_ms - now_ms
+    } else {
+        0u64
+    }
+}
+
+priv fn hc_socket_addr(ip_text: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let r: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(ip_text, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    r
+}
+
+priv fn hc_resolve_hosts(host: str, port: u16) -> Vec<str> needs { std.sys.Dns } fails { ChaosError } {
+    let res: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host)
+    let resolved = match res {
+        .Ok(v) => v
+        .Err(_) => Vec.new<str>()
+    }
+    if resolved.len() > 0u64 {
+        return resolved
+    }
+    let ip_opt = hc_socket_addr(host, port)
+    if ip_opt is .Some(_) {
+        let out = Vec.new<str>()
+        out.push(host.clone())
+        return out
+    }
+    fail cerr("DNS resolution failed for HTTPS host")
+}
+
+priv fn hc_connect_one(sa: std.sys.SocketAddr, timeout_ms: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let ms = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let secs = (ms / 1000u64).to_i64()
+    let nsecs = ((ms % 1000u64) * 1000000u64).to_i64()
+    let ts = std.os.Timespec { sec: secs, nsec: nsecs }
+    let r: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(sa, .Some(ts))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    r
+}
+
+priv fn hc_connect_any(addrs: Vec<str>, port: u16, deadline_ms: u64) -> std.os.Fd
+    needs { std.sys.Net, ChaosOs } fails { ChaosError } {
+    for a in addrs {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            fail cerr_io(.TimedOut, "HTTPS connection timed out")
+        }
+        let rem = deadline_ms - now
+        let sa_opt = hc_socket_addr(a, port)
+        match sa_opt {
+            .Some(sa) => {
+                let fd_opt = hc_connect_one(sa, rem)
+                match fd_opt {
+                    .Some(fd) => {
+                        let nb = try {
+                            std.sys.Net.set_nonblocking(fd, true)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if nb {
+                            return fd
+                        }
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    fail cerr("HTTPS connection failed")
+}
+
+priv fn hc_random_seed() -> [u8; 32] needs { std.sys.Random } fails { ChaosError } {
+    let raw = try { std.sys.Random.bytes(32u64)? } catch {
+        _ => fail cerr("OS random source unavailable for TLS")
+    }
+    if raw.len() != 32u64 {
+        fail cerr("OS random source returned an unexpected length")
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        seed[i] = raw[i]
+        i = i + 1u64
+    }
+    seed
+}
+
+priv fn hc_tls_flush(move s: tls.io.Stream, deadline_ms: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, ChaosOs, tls.Tls } fails { ChaosError } {
+    loop (cur: tls.io.Stream = s) {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            tls.io.Stream.close(move cur)
+            fail cerr_io(.TimedOut, "HTTPS request timed out")
+        }
+        let fl = tls.io.Stream.flush(mut cur)
+        match fl {
+            .Done => return cur,
+            .Pending => {
+                let b = tls.io.Stream.borrow_fd(cur)
+                let raw = b.raw_fd()
+                let rem = hc_remaining(deadline_ms, now)
+                let slice = if rem > 100u64 { 100u64 } else { rem }
+                let _ = hc_poll_wait(raw, true, slice)
+                continue(cur)
+            }
+            .Failed { error } => {
+                let _ = error
+                tls.io.Stream.close(move cur)
+                fail cerr("HTTPS TLS flush failed")
+            }
+        }
+    }
+    fail cerr("HTTPS TLS flush failed")
+}
+
+priv fn hc_write_request(move s: tls.io.Stream, request: [u8], deadline_ms: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, ChaosOs, tls.Tls } fails { ChaosError } {
+    let req_len = request.len()
+    loop (cur: tls.io.Stream = s, sent: bool = false) {
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            tls.io.Stream.close(move cur)
+            fail cerr_io(.TimedOut, "HTTPS request timed out")
+        }
+        if !sent {
+            let (s2, flow) = tls.io.Stream.write(move cur, request)
+            match flow {
+                .Moved { n } => {
+                    if n != req_len {
+                        tls.io.Stream.close(move s2)
+                        fail cerr("HTTPS request write failed")
+                    }
+                    let s3 = hc_tls_flush(s2, deadline_ms)?
+                    continue(s3, true)
+                }
+                .Blocked => {
+                    let s3 = hc_tls_flush(s2, deadline_ms)?
+                    continue(s3, false)
+                }
+                .Ended => {
+                    tls.io.Stream.close(move s2)
+                    fail cerr("HTTPS connection closed while writing request")
+                }
+                .Failed { error } => {
+                    let _ = error
+                    tls.io.Stream.close(move s2)
+                    fail cerr("HTTPS request write failed")
+                }
+            }
+        } else {
+            return cur
+        }
+    }
+    fail cerr("HTTPS request write failed")
+}
+
+priv fn hc_read_response(move s: tls.io.Stream, request: [u8], deadline_ms: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, ChaosOs, tls.Tls } fails { ChaosError } {
+    let sent = hc_write_request(move s, request, deadline_ms)?
+    let pending = std.bytes.Bytes.new()
+    let out = Vec.new<u8>()
+    let phase: u32 = 0u32
+    let cl_remaining: u64 = 0u64
+    let chunk_remaining: u64 = 0u64
+    loop (cur: tls.io.Stream = sent) {
+        let need_read = false
+        while !need_read && phase != 7u32 {
+            if phase == 0u32 {
+                let view = pending.view_of()
+                let he_i = hc_find_crlfcrlf(view)
+                if he_i < 0i64 {
+                    need_read = true
+                } else {
+                    let end = he_i.to_u64()
+                    let head_res: Result<HcHead, ChaosError> = try {
+                        .Ok(hc_parse_head(view[0u64..end].to_vec())?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    let head = match head_res {
+                        .Ok(h) => h
+                        .Err(e) => {
+                            tls.io.Stream.close(move cur)
+                            fail e
+                        }
+                    }
+                    pending.consume(end)
+                    if head.chunked {
+                        phase = 2u32
+                    } else if head.content_length is .Some(cl) {
+                        if cl == 0u64 {
+                            phase = 7u32
+                        } else {
+                            cl_remaining = cl
+                            phase = 1u32
+                        }
+                    } else {
+                        phase = 6u32
+                    }
+                }
+            } else if phase == 1u32 {
+                if pending.len() == 0u64 {
+                    need_read = true
+                } else {
+                    let avail = pending.len()
+                    let take = if avail < cl_remaining { avail } else { cl_remaining }
+                    out.push_bytes(pending.view_of()[0u64..take])
+                    pending.consume(take)
+                    cl_remaining = cl_remaining - take
+                    if cl_remaining == 0u64 {
+                        phase = 7u32
+                    }
+                }
+            } else if phase == 2u32 {
+                let view = pending.view_of()
+                let crlf_i = hc_find_crlf(view, 0u64)
+                if crlf_i < 0i64 {
+                    need_read = true
+                } else {
+                    let line_end = crlf_i.to_u64()
+                    let size_res: Result<u64, ChaosError> = try {
+                        .Ok(hc_parse_chunk_size(view[0u64..line_end].to_vec())?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    let size = match size_res {
+                        .Ok(v) => v
+                        .Err(e) => {
+                            tls.io.Stream.close(move cur)
+                            fail e
+                        }
+                    }
+                    pending.consume(line_end + 2u64)
+                    if size == 0u64 {
+                        phase = 5u32
+                    } else {
+                        chunk_remaining = size
+                        phase = 3u32
+                    }
+                }
+            } else if phase == 3u32 {
+                if pending.len() == 0u64 {
+                    need_read = true
+                } else {
+                    let avail = pending.len()
+                    let take = if avail < chunk_remaining { avail } else { chunk_remaining }
+                    out.push_bytes(pending.view_of()[0u64..take])
+                    pending.consume(take)
+                    chunk_remaining = chunk_remaining - take
+                    if chunk_remaining == 0u64 {
+                        phase = 4u32
+                    }
+                }
+            } else if phase == 4u32 {
+                if pending.len() < 2u64 {
+                    need_read = true
+                } else {
+                    let v = pending.view_of()
+                    if v[0] != 13u8 || v[1] != 10u8 {
+                        tls.io.Stream.close(move cur)
+                        fail cerr("invalid chunked HTTPS response")
+                    }
+                    pending.consume(2u64)
+                    phase = 2u32
+                }
+            } else if phase == 5u32 {
+                let view = pending.view_of()
+                if view.len() >= 2u64 && view[0] == 13u8 && view[1] == 10u8 {
+                    pending.consume(2u64)
+                    phase = 7u32
+                } else {
+                    let crlf_i = hc_find_crlf(view, 0u64)
+                    if crlf_i < 0i64 {
+                        need_read = true
+                    } else {
+                        let line_end = crlf_i.to_u64()
+                        if line_end == 0u64 {
+                            pending.consume(2u64)
+                            phase = 7u32
+                        } else {
+                            let tr_res: Result<(), ChaosError> = try {
+                                hc_validate_trailer(view[0u64..line_end].to_vec())?
+                                .Ok(())
+                            } catch {
+                                e => .Err(e)
+                            }
+                            match tr_res {
+                                .Ok(_) => {}
+                                .Err(e) => {
+                                    tls.io.Stream.close(move cur)
+                                    fail e
+                                }
+                            }
+                            pending.consume(line_end + 2u64)
+                        }
+                    }
+                }
+            } else {
+                if pending.len() > 0u64 {
+                    out.push_bytes(pending.view_of())
+                    pending.consume(pending.len())
+                }
+                need_read = true
+            }
+        }
+        if phase == 7u32 {
+            tls.io.Stream.close(move cur)
+            return out
+        }
+        let now = now_mono_ms()
+        if now >= deadline_ms {
+            tls.io.Stream.close(move cur)
+            fail cerr_io(.TimedOut, "HTTPS request timed out")
+        }
+        let (s2, flow) = tls.io.Stream.read(move cur, mut pending)
+        match flow {
+            .Moved { n } => {
+                let _ = n
+                continue(s2)
+            }
+            .Blocked => {
+                let b = tls.io.Stream.borrow_fd(s2)
+                let raw = b.raw_fd()
+                let rem = hc_remaining(deadline_ms, now)
+                let slice = if rem > 100u64 { 100u64 } else { rem }
+                let _ = hc_poll_wait(raw, false, slice)
+                continue(s2)
+            }
+            .Ended => {
+                if phase == 6u32 {
+                    if pending.len() > 0u64 {
+                        out.push_bytes(pending.view_of())
+                        pending.consume(pending.len())
+                    }
+                    tls.io.Stream.close(move s2)
+                    return out
+                }
+                tls.io.Stream.close(move s2)
+                fail cerr("incomplete HTTPS response body")
+            }
+            .Failed { error } => {
+                let _ = error
+                tls.io.Stream.close(move s2)
+                fail cerr("HTTPS response read failed")
+            }
+        }
+    }
+    fail cerr("HTTPS response read failed")
+}
+
+priv fn hc_tls_exchange(move fd: std.os.Fd, move config: tls.ClientConfig, seed: [u8; 32],
+    request: [u8], deadline_ms: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ChaosOs, tls.Tls } fails { ChaosError } {
+    let now_ms = now_mono_ms()
+    if now_ms >= deadline_ms {
+        std.sys.Net.close_quiet(move fd)
+        fail cerr_io(.TimedOut, "HTTPS request timed out")
+    }
+    let now_ts = std.sys.Clock.wall()
+    let remaining = deadline_ms - now_ms
+    let hs_res: Result<tls.io.Handshake, tls.Error> = try {
+        .Ok(tls.io.Handshake.client(move config, move fd, seed, now_ts, now_ms, remaining)?)
+    } catch {
+        e => .Err(e)
+    }
+    let hs = match hs_res {
+        .Ok(h) => h
+        .Err(_) => fail cerr("HTTPS TLS handshake failed")
+    }
+    loop (state: tls.io.Handshake = hs) {
+        let t = now_mono_ms()
+        if t >= deadline_ms {
+            tls.io.Handshake.close(move state)
+            fail cerr_io(.TimedOut, "HTTPS request timed out")
+        }
+        let drive: tls.io.Drive = try {
+            tls.io.Handshake.drive(move state, t)?
+        } catch {
+            _ => fail cerr("HTTPS TLS handshake failed")
+        }
+        match drive {
+            .Open { stream } => {
+                return hc_read_response(move stream, request, deadline_ms)?
+            }
+            .Waiting { hs: next } => {
+                let b = tls.io.Handshake.borrow_fd(next)
+                let raw = b.raw_fd()
+                let write = tls.io.Handshake.wants_write(next)
+                let rem = hc_remaining(deadline_ms, t)
+                let slice = if rem > 100u64 { 100u64 } else { rem }
+                let _ = hc_poll_wait(raw, write, slice)
+                continue(next)
+            }
+        }
+    }
+    fail cerr("HTTPS TLS handshake failed")
+}
+
+pub fn https_post_json(url: str, bearer_token: str, body_json: str, timeout_ms: u64) -> Vec<u8>
+    needs { ChaosOs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { ChaosError } {
+    let parsed = hc_parse_url(url)?
+    let request = hc_build_request(parsed, bearer_token, body_json)?
+    let now = now_mono_ms()
+    let deadline = if timeout_ms > std.u64.MAX - now { std.u64.MAX } else { now + timeout_ms }
+    if now >= deadline {
+        fail cerr_io(.TimedOut, "HTTPS request timed out")
+    }
+    let sn = try {
+        tls.ServerName.parse(parsed.host)?
+    } catch {
+        _ => fail cerr("invalid TLS server name")
+    }
+    let roots = try {
+        tls.TrustStore.system()?
+    } catch {
+        _ => fail cerr("TLS trust store unavailable")
+    }
+    let config = tls.ClientConfig {
+        server_name: sn,
+        roots: roots,
+        alpn: Vec.new<str>(),
+        sig_schemes: Vec.new<tls.SigScheme>(),
+        groups: Vec.new<tls.Group>(),
+    }
+    let seed = hc_random_seed()?
+    let addrs = hc_resolve_hosts(parsed.host, parsed.port)?
+    let fd = hc_connect_any(addrs, parsed.port, deadline)?
+    hc_tls_exchange(move fd, move config, seed, request.view_of(), deadline)?
+}

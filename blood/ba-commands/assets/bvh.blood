@@ -1,0 +1,1836 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.bvh
+
+@derive(Copy, Eq)
+pub enum Channel {
+    XPos,
+    YPos,
+    ZPos,
+    XRot,
+    YRot,
+    ZRot,
+}
+
+pub fn Channel.bvh_name(c: Channel) -> str {
+    match c {
+        .XPos => "Xposition",
+        .YPos => "Yposition",
+        .ZPos => "Zposition",
+        .XRot => "Xrotation",
+        .YRot => "Yrotation",
+        .ZRot => "Zrotation",
+    }
+}
+
+pub fn Channel.from_bvh_name(name: str) -> Option<Channel> {
+    if ba_commands.jv.eq_ci(name, "xposition") {
+        return .Some(Channel.XPos)
+    }
+    if ba_commands.jv.eq_ci(name, "yposition") {
+        return .Some(Channel.YPos)
+    }
+    if ba_commands.jv.eq_ci(name, "zposition") {
+        return .Some(Channel.ZPos)
+    }
+    if ba_commands.jv.eq_ci(name, "xrotation") {
+        return .Some(Channel.XRot)
+    }
+    if ba_commands.jv.eq_ci(name, "yrotation") {
+        return .Some(Channel.YRot)
+    }
+    if ba_commands.jv.eq_ci(name, "zrotation") {
+        return .Some(Channel.ZRot)
+    }
+    .None
+}
+
+pub fn Channel.is_position(c: Channel) -> bool {
+    match c {
+        .XPos => true,
+        .YPos => true,
+        .ZPos => true,
+        _ => false,
+    }
+}
+
+pub struct BvhNode {
+    pub name: str,
+    pub parent: Option<u64>,
+    pub offset: ba_commands.math.Vec3,
+    pub end_site: Option<ba_commands.math.Vec3>,
+    pub channels: Vec<Channel>,
+    pub children: Vec<u64>,
+}
+
+pub struct BvhFile {
+    pub nodes: Vec<BvhNode>,
+    pub frame_time: f64,
+    pub frames: Vec<Vec<f64>>,
+}
+
+pub struct BvhImportOptions {
+    pub name: str,
+    pub global_scale: f64,
+    pub frame_start: i32,
+    pub axis_forward: str,
+    pub axis_up: str,
+    pub update_scene_fps: bool,
+    pub update_scene_duration: bool,
+}
+
+pub fn BvhImportOptions.default_options() -> BvhImportOptions {
+    BvhImportOptions {
+        name: "Armature",
+        global_scale: 1.0,
+        frame_start: 1i32,
+        axis_forward: "-Z",
+        axis_up: "Y",
+        update_scene_fps: false,
+        update_scene_duration: false,
+    }
+}
+
+@derive(Copy)
+pub struct BvhExportOptions {
+    pub frame_start: i32,
+    pub frame_end: i32,
+    pub global_scale: f64,
+    pub root_transform_only: bool,
+}
+
+pub fn BvhExportOptions.default_options() -> BvhExportOptions {
+    BvhExportOptions {
+        frame_start: 1i32,
+        frame_end: 250i32,
+        global_scale: 1.0,
+        root_transform_only: false,
+    }
+}
+
+priv struct BvhParser {
+    priv tokens: Vec<str>,
+    priv pos: u64,
+}
+
+priv fn BvhParser.new(move tokens: Vec<str>) -> BvhParser {
+    BvhParser { tokens: tokens, pos: 0u64 }
+}
+
+priv fn BvhParser.next_token(mut p: BvhParser) -> Result<str, ba_protocol.CommandError> {
+    if p.pos >= p.tokens.len() {
+        return .Err(bvh_err("unexpected end of BVH file"))
+    }
+    let t = p.tokens[p.pos].clone()
+    p.pos += 1u64
+    .Ok(t)
+}
+
+priv fn BvhParser.expect(mut p: BvhParser, word: str) -> Result<(), ba_protocol.CommandError> {
+    let t = p.next_token()?
+    if !ba_commands.jv.eq_ci(t, word) {
+        let msg = "BVH: expected '${word}', got '${t}'"
+        return .Err(bvh_err(msg))
+    }
+    .Ok(())
+}
+
+priv fn BvhParser.parse_f64_token(mut p: BvhParser) -> Result<f64, ba_protocol.CommandError> {
+    let t = p.next_token()?
+    let opt = ba_commands.jv.parse_f64_opt(t)
+    match opt {
+        .Some(v) => {
+            if std.f64.is_finite(v) {
+                .Ok(v)
+            } else {
+                let msg = "BVH: invalid number '${t}'"
+                .Err(bvh_err(msg))
+            }
+        },
+        .None => {
+            let msg = "BVH: invalid number '${t}'"
+            .Err(bvh_err(msg))
+        },
+    }
+}
+
+priv fn BvhParser.parse_u64_token(mut p: BvhParser, what: str) -> Result<u64, ba_protocol.CommandError> {
+    let t = p.next_token()?
+    let opt = ba_commands.jv.parse_u64_opt(t)
+    match opt {
+        .Some(v) => .Ok(v),
+        .None => {
+            let msg = "BVH: invalid ${what}"
+            .Err(bvh_err(msg))
+        },
+    }
+}
+
+priv struct ExpBone {
+    priv name: str,
+    priv head: ba_commands.math.Vec3,
+    priv tail: ba_commands.math.Vec3,
+    priv parent: Option<u64>,
+    priv children: Vec<u64>,
+    priv rest_mat: ba_commands.math.Mat4,
+}
+
+@derive(Copy)
+priv struct BoneCurves {
+    priv loc: [Option<u64>; 3],
+    priv rot: [Option<u64>; 4],
+    priv euler: [Option<u64>; 3],
+    priv axis: [Option<u64>; 4],
+    priv scale: [Option<u64>; 3],
+}
+
+@derive(Copy)
+priv struct PoseNumeric {
+    priv loc: [f64; 3],
+    priv quat: [f64; 4],
+    priv euler: [f64; 3],
+    priv axis_angle: [f64; 4],
+    priv scale: [f64; 3],
+}
+
+priv struct BvhTextWriter {
+    priv out: str,
+    priv order: Vec<u64>,
+}
+
+priv fn bvh_err(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_blender(msg)
+}
+
+priv fn fmt6(x: f64) -> str {
+    ba_commands.jv.fmt_f64_fixed(x, 6u64)
+}
+
+priv fn repeat_tabs(depth: u64) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < depth {
+        s.push("\t")
+        i += 1u64
+    }
+    s
+}
+
+priv fn escape_quotes(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    let len = s.len()
+    let i: u64 = 0u64
+    while i < len {
+        if s.byte(i) == 34u8 {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push(r#"\""#)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < len {
+        out.push(s[start..len])
+    }
+    out
+}
+
+priv fn replace_spaces(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    let len = s.len()
+    let i: u64 = 0u64
+    while i < len {
+        if s.byte(i) == 32u8 {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push("_")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < len {
+        out.push(s[start..len])
+    }
+    out
+}
+
+priv fn unique_name(taken: [str], base: str) -> str {
+    if !ba_commands.jv.contains_str(taken, base) {
+        return base.clone()
+    }
+    let n: u64 = 1u64
+    loop {
+        let pad = ba_commands.jv.fmt_u64_pad(n, 3u64)
+        let cand = "${base}.${pad}"
+        if !ba_commands.jv.contains_str(taken, cand) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+priv fn mat4_inv_or_id(m: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    match ba_commands.math.Mat4.inv(m) {
+        .Some(x) => x,
+        .None => ba_commands.math.Mat4.identity(),
+    }
+}
+
+priv fn mat4_from_rot_transl(rot: ba_commands.math.Mat3, t: ba_commands.math.Vec3) -> ba_commands.math.Mat4 {
+    let c = ba_commands.math.Mat3.to_cols(rot)
+    ba_commands.math.Mat4.from_cols(
+        ba_commands.math.Vec4.new(c[0], c[1], c[2], 0.0),
+        ba_commands.math.Vec4.new(c[3], c[4], c[5], 0.0),
+        ba_commands.math.Vec4.new(c[6], c[7], c[8], 0.0),
+        ba_commands.math.Vec4.new(t.x, t.y, t.z, 1.0),
+    )
+}
+
+priv fn vec_roll_to_mat3_zero(dir: ba_commands.math.Vec3) -> ba_commands.math.Mat3 {
+    let len = ba_commands.math.Vec3.len(dir)
+    let x0 = dir.x
+    let y0 = dir.y
+    let z0 = dir.z
+    let x: f64 = if len > 1e-12 { x0 / len } else { 0.0 }
+    let y: f64 = if len > 1e-12 { y0 / len } else { 1.0 }
+    let z: f64 = if len > 1e-12 { z0 / len } else { 0.0 }
+    let theta = 1.0 + y
+    if theta <= 1e-9 {
+        return ba_commands.math.Mat3.from_rows_arr([
+            1.0, 0.0, 0.0,
+            0.0, -1.0, 0.0,
+            0.0, 0.0, -1.0,
+        ])
+    }
+    let b = 1.0 / theta
+    let r00 = y + b * z * z
+    let r01 = x
+    let r02 = -b * z * x
+    let r10 = -x
+    let r11 = y
+    let r12 = -z
+    let r20 = -b * z * x
+    let r21 = z
+    let r22 = y + b * x * x
+    ba_commands.math.Mat3.from_rows_arr([
+        r00, r01, r02,
+        r10, r11, r12,
+        r20, r21, r22,
+    ])
+}
+
+priv fn rest_bone_matrix(head: ba_commands.math.Vec3, tail: ba_commands.math.Vec3) -> ba_commands.math.Mat4 {
+    let dir = ba_commands.math.Vec3.sub(tail, head)
+    let rot = vec_roll_to_mat3_zero(dir)
+    mat4_from_rot_transl(rot, head)
+}
+
+priv fn parse_axis(s: str) -> Result<(u64, f64), str> {
+    let len = s.len()
+    let sign: f64 = 1.0
+    let ch: u8 = 0u8
+    if len == 1u64 {
+        ch = s.byte(0u64)
+    } else if len == 2u64 {
+        if s.byte(0u64) != 45u8 {
+            let msg = "invalid axis '${s}'"
+            return .Err(msg)
+        }
+        sign = -1.0
+        ch = s.byte(1u64)
+    } else {
+        let msg = "invalid axis '${s}'"
+        return .Err(msg)
+    }
+    let idx: u64 = match ch {
+        88u8 => 0u64,
+        89u8 => 1u64,
+        90u8 => 2u64,
+        _ => {
+            let msg = "invalid axis '${s}'"
+            return .Err(msg)
+        },
+    }
+    .Ok((idx, sign))
+}
+
+/// Axis conversion matrix from source (forward, up) into Blender (+Y forward, +Z up).
+pub fn axis_conversion(forward: str, up: str) -> Result<ba_commands.math.Mat3, str> {
+    let fparsed = parse_axis(forward)?
+    let uparsed = parse_axis(up)?
+    let fa = fparsed.0
+    let fs = fparsed.1
+    let ua = uparsed.0
+    let us = uparsed.1
+    if fa == ua {
+        let msg = "axis_forward and axis_up cannot be the same axis"
+        return .Err(msg)
+    }
+    let cols: [ba_commands.math.Vec3; 3] = [
+        ba_commands.math.Vec3.zero(),
+        ba_commands.math.Vec3.zero(),
+        ba_commands.math.Vec3.zero(),
+    ]
+    cols[fa] = ba_commands.math.Vec3.new(0.0, fs, 0.0)
+    cols[ua] = ba_commands.math.Vec3.new(0.0, 0.0, us)
+    let rem = 3u64 - fa - ua
+    let rem_plus = (rem + 1u64) % 3u64
+    let j: u64 = if rem_plus == fa { fa } else { ua }
+    let k: u64 = if rem_plus == fa { ua } else { fa }
+    let cr = ba_commands.math.Vec3.cross(cols[j], cols[k])
+    cols[rem] = cr
+    .Ok(ba_commands.math.Mat3.from_cols(cols[0], cols[1], cols[2]))
+}
+
+priv fn rotation_x(angle: f64) -> ba_commands.math.Mat3 {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    ba_commands.math.Mat3.from_rows_arr([
+        1.0, 0.0, 0.0,
+        0.0, c, -s,
+        0.0, s, c,
+    ])
+}
+
+priv fn rotation_y(angle: f64) -> ba_commands.math.Mat3 {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    ba_commands.math.Mat3.from_rows_arr([
+        c, 0.0, s,
+        0.0, 1.0, 0.0,
+        -s, 0.0, c,
+    ])
+}
+
+priv fn rotation_z(angle: f64) -> ba_commands.math.Mat3 {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    ba_commands.math.Mat3.from_rows_arr([
+        c, -s, 0.0,
+        s, c, 0.0,
+        0.0, 0.0, 1.0,
+    ])
+}
+
+priv fn channel_rotation_matrix(channels: [Channel], values: [f64]) -> (ba_commands.math.Vec3, ba_commands.math.Mat3) {
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let tz: f64 = 0.0
+    let rot = ba_commands.math.Mat3.identity()
+    let nc = channels.len()
+    let nv = values.len()
+    let count = if nc < nv { nc } else { nv }
+    let i: u64 = 0u64
+    while i < count {
+        let ch = channels[i]
+        let val = values[i]
+        match ch {
+            .XPos => tx = val,
+            .YPos => ty = val,
+            .ZPos => tz = val,
+            .XRot => rot = ba_commands.math.Mat3.mul(rot, rotation_x(ba_commands.math.deg_to_rad(val))),
+            .YRot => rot = ba_commands.math.Mat3.mul(rot, rotation_y(ba_commands.math.deg_to_rad(val))),
+            .ZRot => rot = ba_commands.math.Mat3.mul(rot, rotation_z(ba_commands.math.deg_to_rad(val))),
+        }
+        i += 1u64
+    }
+    (ba_commands.math.Vec3.new(tx, ty, tz), rot)
+}
+
+priv fn node_has_position(channels: [Channel]) -> bool {
+    let i: u64 = 0u64
+    while i < channels.len() {
+        if Channel.is_position(channels[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mat3_to_euler_zxy(m: ba_commands.math.Mat3) -> ba_commands.math.Vec3 {
+    let rows = ba_commands.math.Mat3.to_rows(m)
+    let m00 = rows[0]
+    let m01 = rows[1]
+    let m10 = rows[3]
+    let m11 = rows[4]
+    let m20 = rows[6]
+    let m21 = rows[7]
+    let m22 = rows[8]
+    let clamped = ba_commands.math.clamp_f64(m21, -1.0, 1.0)
+    let rx = std.f64.asin(clamped)
+    let cb = std.f64.cos(rx)
+    let rz: f64 = if std.f64.abs(cb) > 1e-9 {
+        std.f64.atan2(-m01, m11)
+    } else {
+        std.f64.atan2(m10, m00)
+    }
+    let ry: f64 = if std.f64.abs(cb) > 1e-9 {
+        std.f64.atan2(-m20, m22)
+    } else {
+        0.0
+    }
+    ba_commands.math.Vec3.new(rz, rx, ry)
+}
+
+priv fn quat_is_finite(w: f64, x: f64, y: f64, z: f64) -> bool {
+    std.f64.is_finite(w) && std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z)
+}
+
+priv fn normalize_quat_f64(w: f64, x: f64, y: f64, z: f64) -> [f64; 4] {
+    if !quat_is_finite(w, x, y, z) {
+        return [1.0, 0.0, 0.0, 0.0]
+    }
+    let len2 = w * w + x * x + y * y + z * z
+    if len2 <= 1e-30 {
+        return [1.0, 0.0, 0.0, 0.0]
+    }
+    let inv = 1.0 / std.f64.sqrt(len2)
+    [w * inv, x * inv, y * inv, z * inv]
+}
+
+priv fn quat_norm_f64(w: f64, x: f64, y: f64, z: f64) -> ba_commands.math.Quat {
+    let nq = normalize_quat_f64(w, x, y, z)
+    ba_commands.math.Quat.from_wxyz_f32([
+        nq[0].to_f32(),
+        nq[1].to_f32(),
+        nq[2].to_f32(),
+        nq[3].to_f32(),
+    ])
+}
+
+priv fn rotation_mode_code(s: str, empty_code: u8) -> u8 {
+    if s.len() == 0u64 {
+        return empty_code
+    }
+    if s == "QUATERNION" {
+        return 0u8
+    }
+    if s == "AXIS_ANGLE" {
+        return 1u8
+    }
+    if s == "XZY" {
+        return 3u8
+    }
+    if s == "YXZ" {
+        return 4u8
+    }
+    if s == "YZX" {
+        return 5u8
+    }
+    if s == "ZXY" {
+        return 6u8
+    }
+    if s == "ZYX" {
+        return 7u8
+    }
+    2u8
+}
+
+priv fn pose_mode_code(s: str) -> u8 {
+    rotation_mode_code(s, 0u8)
+}
+
+priv fn object_mode_code(s: str) -> u8 {
+    rotation_mode_code(s, 2u8)
+}
+
+priv fn euler_order_from_code(code: u8) -> str {
+    match code {
+        3u8 => "XZY",
+        4u8 => "YXZ",
+        5u8 => "YZX",
+        6u8 => "ZXY",
+        7u8 => "ZYX",
+        _ => "XYZ",
+    }
+}
+
+priv fn default_bone_curves() -> BoneCurves {
+    BoneCurves {
+        loc: [.None, .None, .None],
+        rot: [.None, .None, .None, .None],
+        euler: [.None, .None, .None],
+        axis: [.None, .None, .None, .None],
+        scale: [.None, .None, .None],
+    }
+}
+
+priv fn default_pose_numeric() -> PoseNumeric {
+    PoseNumeric {
+        loc: [0.0, 0.0, 0.0],
+        quat: [1.0, 0.0, 0.0, 0.0],
+        euler: [0.0, 0.0, 0.0],
+        axis_angle: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+    }
+}
+
+priv fn pose_numeric_from_pb(pb: ba_commands.dom.PoseBoneData) -> PoseNumeric {
+    PoseNumeric {
+        loc: [
+            pb.location[0].to_f64(),
+            pb.location[1].to_f64(),
+            pb.location[2].to_f64(),
+        ],
+        quat: [
+            pb.rotation_quaternion[0].to_f64(),
+            pb.rotation_quaternion[1].to_f64(),
+            pb.rotation_quaternion[2].to_f64(),
+            pb.rotation_quaternion[3].to_f64(),
+        ],
+        euler: [
+            pb.rotation_euler[0].to_f64(),
+            pb.rotation_euler[1].to_f64(),
+            pb.rotation_euler[2].to_f64(),
+        ],
+        axis_angle: [
+            pb.rotation_axis_angle[0].to_f64(),
+            pb.rotation_axis_angle[1].to_f64(),
+            pb.rotation_axis_angle[2].to_f64(),
+            pb.rotation_axis_angle[3].to_f64(),
+        ],
+        scale: [
+            pb.scale[0].to_f64(),
+            pb.scale[1].to_f64(),
+            pb.scale[2].to_f64(),
+        ],
+    }
+}
+
+priv fn object_world_matrix(obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let t = ba_commands.math.Vec3.new(
+        obj.location[0].to_f64(),
+        obj.location[1].to_f64(),
+        obj.location[2].to_f64(),
+    )
+    let s = ba_commands.math.Vec3.new(
+        obj.scale[0].to_f64(),
+        obj.scale[1].to_f64(),
+        obj.scale[2].to_f64(),
+    )
+    let mode = object_mode_code(obj.rotation_mode)
+    let q: ba_commands.math.Quat = if mode == 0u8 {
+        quat_norm_f64(
+            obj.rotation_quaternion[0].to_f64(),
+            obj.rotation_quaternion[1].to_f64(),
+            obj.rotation_quaternion[2].to_f64(),
+            obj.rotation_quaternion[3].to_f64(),
+        )
+    } else if mode == 1u8 {
+        let angle = obj.rotation_axis_angle[0].to_f64()
+        let axis = ba_commands.math.Vec3.new(
+            obj.rotation_axis_angle[1].to_f64(),
+            obj.rotation_axis_angle[2].to_f64(),
+            obj.rotation_axis_angle[3].to_f64(),
+        )
+        let alen = ba_commands.math.Vec3.len(axis)
+        if alen <= 1e-12 {
+            ba_commands.math.Quat.identity()
+        } else {
+            ba_commands.math.Quat.from_axis_angle(ba_commands.math.Vec3.scale(axis, 1.0 / alen), angle)
+        }
+    } else {
+        ba_commands.math.Quat.from_euler(
+            ba_commands.math.Vec3.new(
+                obj.rotation_euler[0].to_f64(),
+                obj.rotation_euler[1].to_f64(),
+                obj.rotation_euler[2].to_f64(),
+            ),
+            euler_order_from_code(mode),
+        )
+    }
+    ba_commands.math.Mat4.from_trs(t, q, s)
+}
+
+pub fn parse_bvh(text: str) -> Result<BvhFile, ba_protocol.CommandError> {
+    let tokens = ba_commands.jv.split_ws(text)
+    let p = BvhParser.new(move tokens)
+    p.expect("HIERARCHY")?
+    let nodes: Vec<BvhNode> = Vec.new<BvhNode>()
+    let stack: Vec<u64> = Vec.new<u64>()
+    let total_channels: u64 = 0u64
+    while p.pos < p.tokens.len() {
+        let kw = p.tokens[p.pos].clone()
+        if ba_commands.jv.eq_ci(kw, "MOTION") {
+            p.pos += 1u64
+            break
+        }
+        if ba_commands.jv.eq_ci(kw, "ROOT") || ba_commands.jv.eq_ci(kw, "JOINT") {
+            p.pos += 1u64
+            let name = p.next_token()?
+            p.expect("{")?
+            let parent: Option<u64> = if stack.len() == 0u64 {
+                .None
+            } else {
+                .Some(stack[stack.len() - 1u64])
+            }
+            let idx = nodes.len()
+            nodes.push(BvhNode {
+                name: name,
+                parent: parent,
+                offset: ba_commands.math.Vec3.zero(),
+                end_site: .None,
+                channels: Vec.new<Channel>(),
+                children: Vec.new<u64>(),
+            })
+            if parent is .Some(pidx) {
+                nodes[pidx].children.push(idx)
+            }
+            stack.push(idx)
+        } else if ba_commands.jv.eq_ci(kw, "OFFSET") {
+            p.pos += 1u64
+            let x = p.parse_f64_token()?
+            let y = p.parse_f64_token()?
+            let z = p.parse_f64_token()?
+            let cur = if stack.len() == 0u64 {
+                return .Err(bvh_err("BVH: OFFSET outside joint"))
+            } else {
+                stack[stack.len() - 1u64]
+            }
+            nodes[cur].offset = ba_commands.math.Vec3.new(x, y, z)
+        } else if ba_commands.jv.eq_ci(kw, "CHANNELS") {
+            p.pos += 1u64
+            let count = p.parse_u64_token("CHANNELS count")?
+            let cur = if stack.len() == 0u64 {
+                return .Err(bvh_err("BVH: CHANNELS outside joint"))
+            } else {
+                stack[stack.len() - 1u64]
+            }
+            if count > p.tokens.len() - p.pos {
+                return .Err(bvh_err("BVH: CHANNELS count exceeds file"))
+            }
+            for _ in 0..count {
+                let cname = p.next_token()?
+                let ch_opt = Channel.from_bvh_name(cname)
+                let ch = match ch_opt {
+                    .Some(c) => c,
+                    .None => {
+                        let msg = "BVH: unknown channel '${cname}'"
+                        return .Err(bvh_err(msg))
+                    },
+                }
+                nodes[cur].channels.push(ch)
+            }
+            total_channels += count
+        } else if ba_commands.jv.eq_ci(kw, "End") {
+            p.pos += 1u64
+            p.expect("Site")?
+            p.expect("{")?
+            p.expect("OFFSET")?
+            let x = p.parse_f64_token()?
+            let y = p.parse_f64_token()?
+            let z = p.parse_f64_token()?
+            p.expect("}")?
+            let cur = if stack.len() == 0u64 {
+                return .Err(bvh_err("BVH: End Site outside joint"))
+            } else {
+                stack[stack.len() - 1u64]
+            }
+            nodes[cur].end_site = .Some(ba_commands.math.Vec3.new(x, y, z))
+        } else if kw == "}" {
+            p.pos += 1u64
+            if stack.len() == 0u64 {
+                return .Err(bvh_err("BVH: unmatched '}'"))
+            }
+            stack.truncate(stack.len() - 1u64)
+        } else {
+            let msg = "BVH: unexpected token '${kw}' in HIERARCHY"
+            return .Err(bvh_err(msg))
+        }
+    }
+    if nodes.len() == 0u64 {
+        return .Err(bvh_err("BVH: no joints found"))
+    }
+    let frame_count: u64 = 0u64
+    let frame_time: f64 = 1.0 / 24.0
+    if p.pos < p.tokens.len() {
+        let tok = p.next_token()?
+        if ba_commands.jv.eq_ci(tok, "Frames:") {
+            frame_count = p.parse_u64_token("Frames count")?
+        } else if ba_commands.jv.strip_prefix(tok, "Frames:") is .Some(rest) {
+            let opt = ba_commands.jv.parse_u64_opt(rest)
+            match opt {
+                .Some(v) => frame_count = v,
+                .None => return .Err(bvh_err("BVH: invalid Frames count")),
+            }
+        }
+    }
+    if p.pos < p.tokens.len() {
+        if ba_commands.jv.eq_ci(p.tokens[p.pos], "Frame") {
+            p.pos += 1u64
+            let tok2 = p.next_token()?
+            if ba_commands.jv.eq_ci(tok2, "Time:") {
+                frame_time = p.parse_f64_token()?
+            }
+        }
+    }
+    if total_channels == 0u64 {
+        frame_count = 0u64
+    }
+    let cap = if frame_count > p.tokens.len() { p.tokens.len() } else { frame_count }
+    let frames: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(cap)
+    for _ in 0..frame_count {
+        if total_channels > p.tokens.len() - p.pos {
+            break
+        }
+        let row: Vec<f64> = Vec.with_capacity<f64>(total_channels)
+        for _ in 0..total_channels {
+            row.push(p.parse_f64_token()?)
+        }
+        frames.push(row)
+    }
+    .Ok(BvhFile {
+        nodes: nodes,
+        frame_time: frame_time,
+        frames: frames,
+    })
+}
+
+priv fn BvhTextWriter.emit_node(mut w: BvhTextWriter, file: BvhFile, idx: u64, depth: u64, is_root: bool) {
+    let indent = repeat_tabs(depth)
+    let nm = replace_spaces(file.nodes[idx].name)
+    let kw: str = if is_root { "ROOT" } else { "JOINT" }
+    w.out.push("${indent}${kw} ${nm}\n")
+    w.out.push(indent)
+    w.out.push("{\n")
+    let ox = fmt6(file.nodes[idx].offset.x)
+    let oy = fmt6(file.nodes[idx].offset.y)
+    let oz = fmt6(file.nodes[idx].offset.z)
+    w.out.push("${indent}\tOFFSET ${ox} ${oy} ${oz}\n")
+    let chl: str = "CHANNELS "
+    chl.push("${file.nodes[idx].channels.len()}")
+    let ci: u64 = 0u64
+    while ci < file.nodes[idx].channels.len() {
+        chl.push(" ")
+        chl.push(Channel.bvh_name(file.nodes[idx].channels[ci]))
+        ci += 1u64
+    }
+    w.out.push("${indent}\t${chl}\n")
+    let end_opt = file.nodes[idx].end_site
+    if end_opt is .Some(es) {
+        let ex = fmt6(es.x)
+        let ey = fmt6(es.y)
+        let ez = fmt6(es.z)
+        w.out.push(indent)
+        w.out.push("\tEnd Site\n")
+        w.out.push(indent)
+        w.out.push("\t{\n")
+        w.out.push("${indent}\t\tOFFSET ${ex} ${ey} ${ez}\n")
+        w.out.push(indent)
+        w.out.push("\t}\n")
+    }
+    let ki: u64 = 0u64
+    while ki < file.nodes[idx].children.len() {
+        let child = file.nodes[idx].children[ki]
+        w.emit_node(file, child, depth + 1u64, false)
+        ki += 1u64
+    }
+    w.out.push(indent)
+    w.out.push("}\n")
+}
+
+pub fn write_bvh(file: BvhFile) -> str {
+    let initial_out: str = ""
+    initial_out.push("HIERARCHY\n")
+    let w = BvhTextWriter { out: initial_out, order: Vec.new<u64>() }
+    let ri: u64 = 0u64
+    while ri < file.nodes.len() {
+        if file.nodes[ri].parent is .None {
+            w.emit_node(file, ri, 0u64, true)
+        }
+        ri += 1u64
+    }
+    w.out.push("MOTION\n")
+    w.out.push("Frames: ${file.frames.len()}\n")
+    w.out.push("Frame Time: ${fmt6(file.frame_time)}\n")
+    let fi: u64 = 0u64
+    while fi < file.frames.len() {
+        let line: str = ""
+        let k: u64 = 0u64
+        while k < file.frames[fi].len() {
+            if k > 0u64 {
+                line.push(" ")
+            }
+            line.push(fmt6(file.frames[fi][k]))
+            k += 1u64
+        }
+        w.out.push(line)
+        w.out.push("\n")
+        fi += 1u64
+    }
+    w.out.clone()
+}
+
+priv fn active_scene_index(e: ba_commands.dom.NativeEngine) -> Option<u64> {
+    let name = e.doc.active_scene_name.clone()
+    let i: u64 = 0u64
+    while i < e.doc.scenes.len() {
+        if e.doc.scenes[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if e.doc.scenes.len() > 0u64 {
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn find_collection_index(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.collections.len() {
+        if e.doc.collections[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn object_is_armature(e: ba_commands.dom.NativeEngine, oi: u64) -> bool {
+    let id = e.doc.objects[oi].data_id
+    let i: u64 = 0u64
+    while i < e.doc.armatures.len() {
+        if e.doc.armatures[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_armature_data_index(e: ba_commands.dom.NativeEngine, arm_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.armatures.len() {
+        if e.doc.armatures[i].id == arm_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_armature_object_index(e: ba_commands.dom.NativeEngine, obj_name: str) -> Option<u64> {
+    if obj_name.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < e.doc.objects.len() {
+            if e.doc.objects[i].name == obj_name && object_is_armature(e, i) {
+                return .Some(i)
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let active_opt = e.doc.active_object.clone()
+    if active_opt is .Some(an) {
+        let i: u64 = 0u64
+        while i < e.doc.objects.len() {
+            if e.doc.objects[i].name == an && object_is_armature(e, i) {
+                return .Some(i)
+            }
+            i += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < e.doc.objects.len() {
+        if object_is_armature(e, j) {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Import BVH text directly into `engine` as a rigged, animated Armature.
+pub fn import_bvh_str(mut e: ba_commands.dom.NativeEngine, text: str, opts: BvhImportOptions) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let bvh = parse_bvh(text)?
+    let axis_fwd = opts.axis_forward.clone()
+    let axis_up = opts.axis_up.clone()
+    let conv3 = match axis_conversion(axis_fwd, axis_up) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err(ba_commands.jv.err_val(msg)),
+    }
+    let n = bvh.nodes.len()
+    let rest_heads: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(n)
+    for i in 0..n {
+        let off = ba_commands.math.Mat3.mul_vec(
+            conv3,
+            ba_commands.math.Vec3.scale(bvh.nodes[i].offset, opts.global_scale),
+        )
+        let head: ba_commands.math.Vec3 = if bvh.nodes[i].parent is .Some(p) {
+            ba_commands.math.Vec3.add(rest_heads[p], off)
+        } else {
+            off
+        }
+        rest_heads.push(head)
+    }
+    let rest_tails: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(n)
+    for i in 0..n {
+        let head = rest_heads[i]
+        let tail: ba_commands.math.Vec3 = if bvh.nodes[i].end_site is .Some(end) {
+            ba_commands.math.Vec3.add(
+                head,
+                ba_commands.math.Mat3.mul_vec(
+                    conv3,
+                    ba_commands.math.Vec3.scale(end, opts.global_scale),
+                ),
+            )
+        } else if bvh.nodes[i].children.len() > 0u64 {
+            let acc = ba_commands.math.Vec3.zero()
+            let ci: u64 = 0u64
+            while ci < bvh.nodes[i].children.len() {
+                let child = bvh.nodes[i].children[ci]
+                acc = ba_commands.math.Vec3.add(acc, rest_heads[child])
+                ci += 1u64
+            }
+            let count_f = bvh.nodes[i].children.len().to_f64()
+            ba_commands.math.Vec3.div_s(acc, count_f)
+        } else {
+            let gs = opts.global_scale
+            let mg = if gs > 0.1 { gs } else { 0.1 }
+            ba_commands.math.Vec3.add(head, ba_commands.math.Vec3.new(0.0, 0.1 * mg, 0.0))
+        }
+        let dist = ba_commands.math.Vec3.dist(head, tail)
+        if dist < 1e-5 {
+            rest_tails.push(ba_commands.math.Vec3.add(head, ba_commands.math.Vec3.new(0.0, 0.05, 0.0)))
+        } else {
+            rest_tails.push(tail)
+        }
+    }
+    let ch_offsets: Vec<u64> = Vec.with_capacity<u64>(n)
+    let cursor: u64 = 0u64
+    for i in 0..n {
+        ch_offsets.push(cursor)
+        cursor += bvh.nodes[i].channels.len()
+    }
+    let rest_mats: Vec<ba_commands.math.Mat4> = Vec.with_capacity<ba_commands.math.Mat4>(n)
+    for i in 0..n {
+        rest_mats.push(rest_bone_matrix(rest_heads[i], rest_tails[i]))
+    }
+
+    let loc_values: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(n)
+    let rot_values: Vec<Vec<[f32; 4]>> = Vec.with_capacity<Vec<[f32; 4]>>(n)
+    for _ in 0..n {
+        loc_values.push(Vec.new<[f32; 3]>())
+        rot_values.push(Vec.new<[f32; 4]>())
+    }
+    let prev_quats: Vec<Option<[f64; 4]>> = Vec.with_capacity<Option<[f64; 4]>>(n)
+    for _ in 0..n {
+        prev_quats.push(.None)
+    }
+
+    if bvh.frames.len() > 0u64 {
+        let frames_view = bvh.frames.view_of()
+        for fi in 0..frames_view.len() {
+            let row_view = frames_view[fi].view_of()
+            let world_pose: Vec<ba_commands.math.Mat4> = Vec.with_capacity<ba_commands.math.Mat4>(n)
+            for _ in 0..n {
+                world_pose.push(ba_commands.math.Mat4.identity())
+            }
+            for i in 0..n {
+                let c0 = ch_offsets[i]
+                let clen = bvh.nodes[i].channels.len()
+                let t_raw: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+                let r_raw: ba_commands.math.Mat3 = ba_commands.math.Mat3.identity()
+                if c0 + clen <= row_view.len() {
+                    let ch_slice = bvh.nodes[i].channels.view_of()
+                    let res = channel_rotation_matrix(ch_slice, row_view[c0..c0 + clen])
+                    t_raw = res.0
+                    r_raw = res.1
+                }
+                let has_pos = node_has_position(bvh.nodes[i].channels.view_of())
+                let off_src: ba_commands.math.Vec3 = if has_pos { t_raw } else { bvh.nodes[i].offset }
+                let off_bl = ba_commands.math.Mat3.mul_vec(
+                    conv3,
+                    ba_commands.math.Vec3.scale(off_src, opts.global_scale),
+                )
+                let rot_bl = ba_commands.math.Mat3.mul(
+                    ba_commands.math.Mat3.mul(conv3, r_raw),
+                    ba_commands.math.Mat3.transpose(conv3),
+                )
+                let local_bvh = mat4_from_rot_transl(rot_bl, off_bl)
+                let parent_opt = bvh.nodes[i].parent
+                let parent_w: ba_commands.math.Mat4 = match parent_opt {
+                    .Some(p) => world_pose[p],
+                    .None => ba_commands.math.Mat4.identity(),
+                }
+                world_pose[i] = ba_commands.math.Mat4.mul(parent_w, local_bvh)
+
+                let rest_local: ba_commands.math.Mat4 = match parent_opt {
+                    .Some(p) => ba_commands.math.Mat4.mul(mat4_inv_or_id(rest_mats[p]), rest_mats[i]),
+                    .None => rest_mats[i],
+                }
+                let parent_rest_rot: ba_commands.math.Mat3 = match parent_opt {
+                    .Some(p) => ba_commands.math.Mat4.upper3(rest_mats[p]),
+                    .None => ba_commands.math.Mat3.identity(),
+                }
+                let bone_rest_rot = ba_commands.math.Mat4.upper3(rest_mats[i])
+                let pose_rot_world = ba_commands.math.Mat3.mul(ba_commands.math.Mat4.upper3(world_pose[i]), bone_rest_rot)
+                let pose_world_bl = mat4_from_rot_transl(pose_rot_world, ba_commands.math.Mat4.translation(world_pose[i]))
+                let parent_world_bl: ba_commands.math.Mat4 = match parent_opt {
+                    .Some(p) => {
+                        let pr = ba_commands.math.Mat3.mul(ba_commands.math.Mat4.upper3(world_pose[p]), parent_rest_rot)
+                        mat4_from_rot_transl(pr, ba_commands.math.Mat4.translation(world_pose[p]))
+                    },
+                    .None => ba_commands.math.Mat4.identity(),
+                }
+                let basis = ba_commands.math.Mat4.mul(
+                    mat4_inv_or_id(rest_local),
+                    ba_commands.math.Mat4.mul(mat4_inv_or_id(parent_world_bl), pose_world_bl),
+                )
+                let dec = ba_commands.math.Mat4.decompose(basis)
+                let q0 = dec.1
+                let trans = dec.2
+                let qarr = ba_commands.math.Quat.to_wxyz_f32(q0)
+                let normq = normalize_quat_f64(
+                    qarr[0].to_f64(),
+                    qarr[1].to_f64(),
+                    qarr[2].to_f64(),
+                    qarr[3].to_f64(),
+                )
+                let qw = normq[0]
+                let qx = normq[1]
+                let qy = normq[2]
+                let qz = normq[3]
+                if prev_quats[i] is .Some(pq) {
+                    let dot = qw * pq[0] + qx * pq[1] + qy * pq[2] + qz * pq[3]
+                    if dot < 0.0 {
+                        qw = -qw
+                        qx = -qx
+                        qy = -qy
+                        qz = -qz
+                    }
+                }
+                prev_quats[i] = .Some([qw, qx, qy, qz])
+                rot_values[i].push([
+                    qw.to_f32(),
+                    qx.to_f32(),
+                    qy.to_f32(),
+                    qz.to_f32(),
+                ])
+                if has_pos {
+                    loc_values[i].push(ba_commands.math.Vec3.to_f32(trans))
+                }
+            }
+        }
+    }
+
+    let bone_names: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        let bname = unique_name(bone_names.view_of(), bvh.nodes[i].name)
+        bone_names.push(bname)
+    }
+
+    let taken_arms: Vec<str> = Vec.with_capacity<str>(e.doc.armatures.len())
+    for i in 0..e.doc.armatures.len() {
+        taken_arms.push(e.doc.armatures[i].name.clone())
+    }
+    let arm_name = unique_name(taken_arms.view_of(), opts.name)
+
+    let taken_objs: Vec<str> = Vec.with_capacity<str>(e.doc.objects.len())
+    for i in 0..e.doc.objects.len() {
+        taken_objs.push(e.doc.objects[i].name.clone())
+    }
+    let obj_name = unique_name(taken_objs.view_of(), opts.name)
+
+    let taken_actions: Vec<str> = Vec.with_capacity<str>(e.doc.actions.len())
+    for i in 0..e.doc.actions.len() {
+        taken_actions.push(e.doc.actions[i].name.clone())
+    }
+    let base_action_name = "${opts.name}Action"
+    let action_name = unique_name(taken_actions.view_of(), base_action_name)
+
+    let scene_idx = active_scene_index(e)
+    let master_name: str = if scene_idx is .Some(sidx) {
+        e.doc.scenes[sidx].master_collection.clone()
+    } else {
+        ""
+    }
+    let coll_idx = find_collection_index(e, master_name)
+
+    let next_id: u64 = e.doc.next_id
+    let arm_id = next_id
+    next_id += 1u64
+    let obj_id = next_id
+    next_id += 1u64
+    let has_action = bvh.frames.len() > 0u64
+    let action_id: u64 = if has_action {
+        let aid = next_id
+        next_id += 1u64
+        aid
+    } else {
+        0u64
+    }
+
+    let arm_data = ba_commands.dom.ArmatureData.new(arm_id, arm_name)
+    arm_data.pose_position = "POSE"
+    let pose_bones: Vec<ba_commands.dom.PoseBoneData> = Vec.with_capacity<ba_commands.dom.PoseBoneData>(n)
+    for i in 0..n {
+        let head_a = ba_commands.math.Vec3.to_f32(rest_heads[i])
+        let tail_a = ba_commands.math.Vec3.to_f32(rest_tails[i])
+        let bone = ba_commands.dom.BoneData.new(bone_names[i], head_a, tail_a)
+        if bvh.nodes[i].parent is .Some(p) {
+            bone.parent = .Some(bone_names[p].clone())
+        }
+        bone.use_deform = true
+        bone.use_connect = false
+        bone.roll = 0.0f32
+        bone.matrix_local = ba_commands.math.Mat4.to_rows_f32(rest_mats[i])
+        bone.length = ba_commands.math.Vec3.dist(rest_heads[i], rest_tails[i]).to_f32()
+        arm_data.bones.push(bone)
+
+        let pb = ba_commands.dom.PoseBoneData.new(bone_names[i])
+        pb.location = [0.0f32, 0.0f32, 0.0f32]
+        pb.rotation_mode = "QUATERNION"
+        pb.rotation_quaternion = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        pb.rotation_euler = [0.0f32, 0.0f32, 0.0f32]
+        pb.scale = [1.0f32, 1.0f32, 1.0f32]
+        pb.matrix_basis = ba_commands.math.Mat4.to_rows_f32(ba_commands.math.Mat4.identity())
+        pb.matrix = ba_commands.math.Mat4.to_rows_f32(rest_mats[i])
+        pose_bones.push(pb)
+    }
+
+    let action = ba_commands.dom.ActionData.new(action_id, action_name)
+    let slot = ba_commands.dom.ActionSlotData.new(0i32, action_name)
+    slot.target_id_type = "OBJECT"
+    action.slots.push(slot)
+    if has_action {
+        for i in 0..n {
+            let escaped = escape_quotes_safe(bone_names[i])
+            if loc_values[i].len() > 0u64 {
+                let path = "pose.bones[\"${escaped}\"].location"
+                for k in 0..3u64 {
+                    let fc = ba_commands.dom.FCurveData.new(next_id, path, k.to_i32())
+                    next_id += 1u64
+                    fc.group = bone_names[i].clone()
+                    fc.slot = 0i32
+                    fc.extrapolation = "CONSTANT"
+                    for fi in 0..loc_values[i].len() {
+                        let frame_f32 = (opts.frame_start.to_f64() + fi.to_f64()).to_f32()
+                        let kf = ba_commands.dom.KeyframeData.new(frame_f32, loc_values[i][fi][k])
+                        kf.interpolation = "LINEAR"
+                        fc.keyframes.push(kf)
+                    }
+                    action.fcurves.push(fc)
+                }
+            }
+            if rot_values[i].len() > 0u64 {
+                let path = "pose.bones[\"${escaped}\"].rotation_quaternion"
+                for k in 0..4u64 {
+                    let fc = ba_commands.dom.FCurveData.new(next_id, path, k.to_i32())
+                    next_id += 1u64
+                    fc.group = bone_names[i].clone()
+                    fc.slot = 0i32
+                    fc.extrapolation = "CONSTANT"
+                    for fi in 0..rot_values[i].len() {
+                        let frame_f32 = (opts.frame_start.to_f64() + fi.to_f64()).to_f32()
+                        let kf = ba_commands.dom.KeyframeData.new(frame_f32, rot_values[i][fi][k])
+                        kf.interpolation = "LINEAR"
+                        fc.keyframes.push(kf)
+                    }
+                    action.fcurves.push(fc)
+                }
+            }
+        }
+        action.frame_start = opts.frame_start.to_f64().to_f32()
+        let end_f = opts.frame_start.to_i64() + bvh.frames.len().to_i64() - 1i64
+        action.frame_end = end_f.to_f64().to_f32()
+        action.use_frame_range = true
+    }
+
+    let obj = ba_commands.dom.ObjectData.new(obj_id, obj_name, "ARMATURE")
+    obj.data_id = arm_id
+    obj.data_kind = ba_commands.dom.Kind.Armature
+    obj.location = [0.0f32, 0.0f32, 0.0f32]
+    obj.rotation_mode = "QUATERNION"
+    obj.rotation_quaternion = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    obj.rotation_euler = [0.0f32, 0.0f32, 0.0f32]
+    obj.scale = [1.0f32, 1.0f32, 1.0f32]
+    obj.pose_bones = pose_bones
+    if has_action {
+        let handle = ba_commands.dom.Handle {
+            id: action_id,
+            kind: ba_commands.dom.Kind.Action,
+            generation: 0u64,
+            owner_id: obj_id,
+        }
+        obj.action = .Some(ba_commands.dom.BoundAction.new(handle, 0i32))
+    }
+
+    e.doc.next_id = next_id
+    e.doc.generation = e.doc.generation + 1u64
+    e.doc.armatures.push(arm_data)
+    e.doc.objects.push(obj)
+    if has_action {
+        e.doc.actions.push(action)
+    }
+    if scene_idx is .Some(sidx) {
+        if opts.update_scene_fps && bvh.frame_time > 1e-6 {
+            let raw_fps = std.f64.round(1.0 / bvh.frame_time)
+            let clamped = ba_commands.math.clamp_f64(raw_fps, 1.0, 32767.0)
+            let fps_i = clamped.to_i64()
+            e.doc.scenes[sidx].render.fps = fps_i.to_i32()
+        }
+        if opts.update_scene_duration && bvh.frames.len() > 0u64 {
+            e.doc.scenes[sidx].frame_start = opts.frame_start
+            let end_i64 = opts.frame_start.to_i64() + bvh.frames.len().to_i64() - 1i64
+            e.doc.scenes[sidx].frame_end = end_i64.to_i32()
+        }
+    }
+    if coll_idx is .Some(cidx) {
+        e.doc.collections[cidx].objects.push(obj_name.clone())
+    }
+    e.doc.selected = Vec.new<str>()
+    e.doc.selected.push(obj_name.clone())
+    e.doc.active_object = .Some(obj_name.clone())
+    e.doc_gen = e.doc_gen + 1u64
+    e.authored_rev_val = e.authored_rev_val + 1u64
+    e.snap_rev = e.snap_rev + 1u64
+    e.eval_dirty = true
+
+    let out = ba_commands.jv.obj()
+    let v_obj = ba_commands.jv.str_v(obj_name)
+    ba_commands.jv.set(mut out, "object", move v_obj)
+    let v_arm = ba_commands.jv.str_v(arm_name)
+    ba_commands.jv.set(mut out, "armature", move v_arm)
+    let v_bones = ba_commands.jv.u64_v(n)
+    ba_commands.jv.set(mut out, "bones", move v_bones)
+    let v_frames = ba_commands.jv.u64_v(bvh.frames.len())
+    ba_commands.jv.set(mut out, "frames", move v_frames)
+    let v_fs = ba_commands.jv.i32_v(opts.frame_start)
+    ba_commands.jv.set(mut out, "frame_start", move v_fs)
+    let fps_val = if bvh.frame_time > 1e-9 { 1.0 / bvh.frame_time } else { 24.0 }
+    let v_fps = ba_commands.jv.f64_v(fps_val)
+    ba_commands.jv.set(mut out, "fps", move v_fps)
+    .Ok(out)
+}
+
+priv fn escape_quotes_safe(s: str) -> str {
+    escape_quotes(s)
+}
+
+priv fn split_pose_path(path: str) -> Option<(str, str)> {
+    let prefix = "pose.bones[\""
+    let rest_opt = ba_commands.jv.strip_prefix(path, prefix)
+    let rest = match rest_opt {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let rlen = rest.len()
+    let i: u64 = 0u64
+    while i + 1u64 < rlen {
+        if rest.byte(i) == 34u8 && rest.byte(i + 1u64) == 93u8 {
+            let name = rest[0u64..i].clone()
+            let prop_start = i + 2u64
+            if prop_start < rlen && rest.byte(prop_start) == 46u8 {
+                let prop = rest[prop_start + 1u64..rlen].clone()
+                return .Some((name, prop))
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sample_fcurve(fc: ba_commands.dom.FCurveData, frame: f64) -> Option<f64> {
+    if fc.keyframes.len() == 0u64 {
+        return .None
+    }
+    let has_exact: bool = false
+    let exact_val: f64 = 0.0
+    let has_prev: bool = false
+    let prev_f: f64 = 0.0
+    let prev_v: f64 = 0.0
+    let has_next: bool = false
+    let next_f: f64 = 0.0
+    let next_v: f64 = 0.0
+    let ki: u64 = 0u64
+    while ki < fc.keyframes.len() {
+        let kf_f = fc.keyframes[ki].frame.to_f64()
+        let kf_v = fc.keyframes[ki].value.to_f64()
+        if std.f64.abs(kf_f - frame) < 1e-4 {
+            has_exact = true
+            exact_val = kf_v
+            break
+        }
+        if kf_f < frame {
+            if !has_prev || kf_f > prev_f {
+                has_prev = true
+                prev_f = kf_f
+                prev_v = kf_v
+            }
+        } else {
+            if !has_next || kf_f < next_f {
+                has_next = true
+                next_f = kf_f
+                next_v = kf_v
+            }
+        }
+        ki += 1u64
+    }
+    if has_exact {
+        return .Some(exact_val)
+    }
+    if has_prev && has_next {
+        let denom = next_f - prev_f
+        if std.f64.abs(denom) > 1e-12 {
+            let t = (frame - prev_f) / denom
+            return .Some(prev_v + (next_v - prev_v) * t)
+        }
+        return .Some(prev_v)
+    }
+    if has_prev {
+        return .Some(prev_v)
+    }
+    if has_next {
+        return .Some(next_v)
+    }
+    .None
+}
+
+priv fn eval_curve(e: ba_commands.dom.NativeEngine, action_idx: Option<u64>, curve_idx: Option<u64>, frame: f64) -> Option<f64> {
+    if action_idx is .Some(ai) {
+        if curve_idx is .Some(ci) {
+            if ai < e.doc.actions.len() && ci < e.doc.actions[ai].fcurves.len() {
+                return sample_fcurve(e.doc.actions[ai].fcurves[ci], frame)
+            }
+        }
+    }
+    .None
+}
+
+priv fn BvhTextWriter.emit_joint(mut w: BvhTextWriter, bones: [ExpBone], idx: u64, depth: u64, is_root: bool, to_bvh: ba_commands.math.Mat3, scale: f64, root_transform_only: bool) {
+    w.order.push(idx)
+    let indent = repeat_tabs(depth)
+    let nm = replace_spaces(bones[idx].name)
+    let kw: str = if is_root { "ROOT" } else { "JOINT" }
+    w.out.push("${indent}${kw} ${nm}\n")
+    w.out.push(indent)
+    w.out.push("{\n")
+    let off: ba_commands.math.Vec3 = match bones[idx].parent {
+        .Some(p) => ba_commands.math.Vec3.sub(bones[idx].head, bones[p].head),
+        .None => bones[idx].head,
+    }
+    let off_bvh = ba_commands.math.Mat3.mul_vec(to_bvh, ba_commands.math.Vec3.scale(off, scale))
+    let sx = fmt6(off_bvh.x)
+    let sy = fmt6(off_bvh.y)
+    let sz = fmt6(off_bvh.z)
+    w.out.push("${indent}\tOFFSET ${sx} ${sy} ${sz}\n")
+    if is_root || !root_transform_only {
+        w.out.push("${indent}\tCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n")
+    } else {
+        w.out.push("${indent}\tCHANNELS 3 Zrotation Xrotation Yrotation\n")
+    }
+    if bones[idx].children.len() == 0u64 {
+        let end_v = ba_commands.math.Vec3.sub(bones[idx].tail, bones[idx].head)
+        let end_bvh = ba_commands.math.Mat3.mul_vec(to_bvh, ba_commands.math.Vec3.scale(end_v, scale))
+        let ex = fmt6(end_bvh.x)
+        let ey = fmt6(end_bvh.y)
+        let ez = fmt6(end_bvh.z)
+        w.out.push(indent)
+        w.out.push("\tEnd Site\n")
+        w.out.push(indent)
+        w.out.push("\t{\n")
+        w.out.push("${indent}\t\tOFFSET ${ex} ${ey} ${ez}\n")
+        w.out.push(indent)
+        w.out.push("\t}\n")
+    } else {
+        let ci: u64 = 0u64
+        while ci < bones[idx].children.len() {
+            let ch = bones[idx].children[ci]
+            w.emit_joint(bones, ch, depth + 1u64, false, to_bvh, scale, root_transform_only)
+            ci += 1u64
+        }
+    }
+    w.out.push(indent)
+    w.out.push("}\n")
+}
+
+/// Export the Armature object in `engine` as a BVH string.
+pub fn export_bvh_str(e: ba_commands.dom.NativeEngine, obj_name: str, opts: BvhExportOptions) -> Result<str, ba_protocol.CommandError> {
+    let obj_opt = find_armature_object_index(e, obj_name)
+    let obj_idx = match obj_opt {
+        .Some(i) => i,
+        .None => return .Err(ba_commands.jv.err_val("export_anim.bvh requires an active Armature object")),
+    }
+    let data_id = e.doc.objects[obj_idx].data_id
+    let arm_opt = find_armature_data_index(e, data_id)
+    let arm_idx = match arm_opt {
+        .Some(i) => i,
+        .None => return .Err(ba_commands.jv.err_val("Armature has no data")),
+    }
+    let bone_count = e.doc.armatures[arm_idx].bones.len()
+    if bone_count == 0u64 {
+        return .Err(ba_commands.jv.err_val("Armature has no bones"))
+    }
+
+    let bones: Vec<ExpBone> = Vec.with_capacity<ExpBone>(bone_count)
+    for i in 0..bone_count {
+        let head = ba_commands.math.Vec3.new(
+            e.doc.armatures[arm_idx].bones[i].head[0].to_f64(),
+            e.doc.armatures[arm_idx].bones[i].head[1].to_f64(),
+            e.doc.armatures[arm_idx].bones[i].head[2].to_f64(),
+        )
+        let tail = ba_commands.math.Vec3.new(
+            e.doc.armatures[arm_idx].bones[i].tail[0].to_f64(),
+            e.doc.armatures[arm_idx].bones[i].tail[1].to_f64(),
+            e.doc.armatures[arm_idx].bones[i].tail[2].to_f64(),
+        )
+        let parent_idx: Option<u64> = .None
+        let parent_opt = e.doc.armatures[arm_idx].bones[i].parent.clone()
+        if parent_opt is .Some(pn) {
+            for j in 0..bone_count {
+                if e.doc.armatures[arm_idx].bones[j].name == pn {
+                    parent_idx = .Some(j)
+                    break
+                }
+            }
+        }
+        let rest_mat = rest_bone_matrix(head, tail)
+        bones.push(ExpBone {
+            name: e.doc.armatures[arm_idx].bones[i].name.clone(),
+            head: head,
+            tail: tail,
+            parent: parent_idx,
+            children: Vec.new<u64>(),
+            rest_mat: rest_mat,
+        })
+    }
+    for i in 0..bone_count {
+        let p_opt = bones[i].parent
+        if p_opt is .Some(p) {
+            bones[p].children.push(i)
+        }
+    }
+    let roots: Vec<u64> = Vec.with_capacity<u64>(bone_count)
+    for i in 0..bone_count {
+        if bones[i].parent is .None {
+            roots.push(i)
+        }
+    }
+
+    let initial_out: str = ""
+    initial_out.push("HIERARCHY\n")
+    let w = BvhTextWriter { out: initial_out, order: Vec.new<u64>() }
+    let to_bvh = ba_commands.math.Mat3.from_cols(
+        ba_commands.math.Vec3.new(1.0, 0.0, 0.0),
+        ba_commands.math.Vec3.new(0.0, 0.0, -1.0),
+        ba_commands.math.Vec3.new(0.0, 1.0, 0.0),
+    )
+    let to_bvh_t = ba_commands.math.Mat3.transpose(to_bvh)
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        w.emit_joint(
+            bones.view_of(),
+            roots[ri],
+            0u64,
+            true,
+            to_bvh,
+            opts.global_scale,
+            opts.root_transform_only,
+        )
+        ri += 1u64
+    }
+
+    let scene_opt = active_scene_index(e)
+    let fps: f64 = if scene_opt is .Some(si) {
+        let f = e.doc.scenes[si].render.fps.to_f64()
+        let fb = e.doc.scenes[si].render.fps_base.to_f64()
+        let denom = if fb > 0.0 { fb } else { 1.0 }
+        f / denom
+    } else {
+        24.0
+    }
+    let safe_fps = if fps > 1e-6 { fps } else { 1e-6 }
+    let frame_time = 1.0 / safe_fps
+    let delta = opts.frame_end.to_i64() - opts.frame_start.to_i64() + 1i64
+    let num_frames = if delta < 1i64 { 1u64 } else { delta.to_u64() }
+    w.out.push("MOTION\n")
+    w.out.push("Frames: ${num_frames}\n")
+    w.out.push("Frame Time: ${fmt6(frame_time)}\n")
+
+    let action_idx: Option<u64> = .None
+    let act_opt = e.doc.objects[obj_idx].action
+    if act_opt is .Some(ba) {
+        let aid = ba.action.id
+        for ai in 0..e.doc.actions.len() {
+            if e.doc.actions[ai].id == aid {
+                action_idx = .Some(ai)
+                break
+            }
+        }
+    }
+
+    let escaped_map = std.BTreeMap.new<str, u64>()
+    for i in 0..bones.len() {
+        let key = escape_quotes(bones[i].name)
+        let iv = i
+        escaped_map.insert(move key, move iv)
+    }
+    let curves: Vec<BoneCurves> = Vec.with_capacity<BoneCurves>(bones.len())
+    for _ in 0..bones.len() {
+        curves.push(default_bone_curves())
+    }
+    if action_idx is .Some(ai) {
+        let fc_len = e.doc.actions[ai].fcurves.len()
+        for fi in 0..fc_len {
+            let path = e.doc.actions[ai].fcurves[fi].data_path.clone()
+            let arr_i = e.doc.actions[ai].fcurves[fi].array_index
+            let parsed_opt = split_pose_path(path)
+            if parsed_opt is .Some(parsed) {
+                let bname = parsed.0
+                let prop = parsed.1
+                if escaped_map.get_cloned(bname) is .Some(bi) {
+                    if prop == "location" {
+                        if arr_i >= 0i32 && arr_i < 3i32 {
+                            curves[bi].loc[arr_i.to_u64()] = .Some(fi)
+                        }
+                    } else if prop == "rotation_quaternion" {
+                        if arr_i >= 0i32 && arr_i < 4i32 {
+                            curves[bi].rot[arr_i.to_u64()] = .Some(fi)
+                        }
+                    } else if prop == "scale" {
+                        if arr_i >= 0i32 && arr_i < 3i32 {
+                            curves[bi].scale[arr_i.to_u64()] = .Some(fi)
+                        }
+                    } else if prop == "rotation_euler" {
+                        if arr_i >= 0i32 && arr_i < 3i32 {
+                            curves[bi].euler[arr_i.to_u64()] = .Some(fi)
+                        }
+                    } else if prop == "rotation_axis_angle" {
+                        if arr_i >= 0i32 && arr_i < 4i32 {
+                            curves[bi].axis[arr_i.to_u64()] = .Some(fi)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pb_map = std.BTreeMap.new<str, u64>()
+    let pb_len = e.doc.objects[obj_idx].pose_bones.len()
+    for pi in 0..pb_len {
+        let key = e.doc.objects[obj_idx].pose_bones[pi].name.clone()
+        let pv = pi
+        pb_map.insert(move key, move pv)
+    }
+    let pose_numeric: Vec<PoseNumeric> = Vec.with_capacity<PoseNumeric>(bones.len())
+    let pose_modes: Vec<u8> = Vec.with_capacity<u8>(bones.len())
+    for i in 0..bones.len() {
+        if pb_map.get_cloned(bones[i].name) is .Some(pi) {
+            pose_numeric.push(pose_numeric_from_pb(e.doc.objects[obj_idx].pose_bones[pi]))
+            pose_modes.push(pose_mode_code(e.doc.objects[obj_idx].pose_bones[pi].rotation_mode))
+        } else {
+            pose_numeric.push(default_pose_numeric())
+            pose_modes.push(0u8)
+        }
+    }
+
+    let rest_locals: Vec<ba_commands.math.Mat4> = Vec.with_capacity<ba_commands.math.Mat4>(bones.len())
+    for i in 0..bones.len() {
+        let p_opt = bones[i].parent
+        let rl: ba_commands.math.Mat4 = match p_opt {
+            .Some(p) => ba_commands.math.Mat4.mul(mat4_inv_or_id(bones[p].rest_mat), bones[i].rest_mat),
+            .None => bones[i].rest_mat,
+        }
+        rest_locals.push(rl)
+    }
+    let obj_world = object_world_matrix(e.doc.objects[obj_idx])
+
+    let order_len = w.order.len()
+    let fi: i64 = opts.frame_start.to_i64()
+    let end_i64 = opts.frame_end.to_i64()
+    while fi <= end_i64 {
+        let frame_f = fi.to_f64()
+        let pose_world: Vec<ba_commands.math.Mat4> = Vec.with_capacity<ba_commands.math.Mat4>(bones.len())
+        let world_mats: Vec<ba_commands.math.Mat4> = Vec.with_capacity<ba_commands.math.Mat4>(bones.len())
+        for _ in 0..bones.len() {
+            pose_world.push(ba_commands.math.Mat4.identity())
+            world_mats.push(ba_commands.math.Mat4.identity())
+        }
+        for oi in 0..order_len {
+            let idx = w.order[oi]
+            let pd = pose_numeric[idx]
+            let bc = curves[idx]
+            let mode_code = pose_modes[idx]
+            let lx = match eval_curve(e, action_idx, bc.loc[0], frame_f) {
+                .Some(v) => v,
+                .None => pd.loc[0],
+            }
+            let ly = match eval_curve(e, action_idx, bc.loc[1], frame_f) {
+                .Some(v) => v,
+                .None => pd.loc[1],
+            }
+            let lz = match eval_curve(e, action_idx, bc.loc[2], frame_f) {
+                .Some(v) => v,
+                .None => pd.loc[2],
+            }
+            let q: ba_commands.math.Quat = if mode_code == 0u8 {
+                let qw = match eval_curve(e, action_idx, bc.rot[0], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.quat[0],
+                }
+                let qx = match eval_curve(e, action_idx, bc.rot[1], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.quat[1],
+                }
+                let qy = match eval_curve(e, action_idx, bc.rot[2], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.quat[2],
+                }
+                let qz = match eval_curve(e, action_idx, bc.rot[3], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.quat[3],
+                }
+                quat_norm_f64(qw, qx, qy, qz)
+            } else if mode_code == 1u8 {
+                let angle = match eval_curve(e, action_idx, bc.axis[0], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.axis_angle[0],
+                }
+                let ax = match eval_curve(e, action_idx, bc.axis[1], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.axis_angle[1],
+                }
+                let ay = match eval_curve(e, action_idx, bc.axis[2], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.axis_angle[2],
+                }
+                let az = match eval_curve(e, action_idx, bc.axis[3], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.axis_angle[3],
+                }
+                let axis = ba_commands.math.Vec3.new(ax, ay, az)
+                let alen = ba_commands.math.Vec3.len(axis)
+                if alen <= 1e-12 {
+                    ba_commands.math.Quat.identity()
+                } else {
+                    ba_commands.math.Quat.from_axis_angle(
+                        ba_commands.math.Vec3.scale(axis, 1.0 / alen),
+                        angle,
+                    )
+                }
+            } else {
+                let ex = match eval_curve(e, action_idx, bc.euler[0], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.euler[0],
+                }
+                let ey = match eval_curve(e, action_idx, bc.euler[1], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.euler[1],
+                }
+                let ez = match eval_curve(e, action_idx, bc.euler[2], frame_f) {
+                    .Some(v) => v,
+                    .None => pd.euler[2],
+                }
+                ba_commands.math.Quat.from_euler(
+                    ba_commands.math.Vec3.new(ex, ey, ez),
+                    euler_order_from_code(mode_code),
+                )
+            }
+            let sx = match eval_curve(e, action_idx, bc.scale[0], frame_f) {
+                .Some(v) => v,
+                .None => pd.scale[0],
+            }
+            let sy = match eval_curve(e, action_idx, bc.scale[1], frame_f) {
+                .Some(v) => v,
+                .None => pd.scale[1],
+            }
+            let sz = match eval_curve(e, action_idx, bc.scale[2], frame_f) {
+                .Some(v) => v,
+                .None => pd.scale[2],
+            }
+            let basis = ba_commands.math.Mat4.from_trs(
+                ba_commands.math.Vec3.new(lx, ly, lz),
+                q,
+                ba_commands.math.Vec3.new(sx, sy, sz),
+            )
+            let p_opt = bones[idx].parent
+            let parent_pose: ba_commands.math.Mat4 = match p_opt {
+                .Some(p) => pose_world[p],
+                .None => ba_commands.math.Mat4.identity(),
+            }
+            let pw = ba_commands.math.Mat4.mul(
+                ba_commands.math.Mat4.mul(parent_pose, rest_locals[idx]),
+                basis,
+            )
+            pose_world[idx] = pw
+            world_mats[idx] = ba_commands.math.Mat4.mul(obj_world, pw)
+        }
+        let line: str = ""
+        for oi in 0..order_len {
+            let idx = w.order[oi]
+            let p_opt = bones[idx].parent
+            let is_root = match p_opt {
+                .None => true,
+                .Some(_) => false,
+            }
+            let cur_w = world_mats[idx]
+            let parent_w: ba_commands.math.Mat4 = match p_opt {
+                .Some(p) => world_mats[p],
+                .None => ba_commands.math.Mat4.identity(),
+            }
+            let cur_rot = ba_commands.math.Mat3.mul(
+                ba_commands.math.Mat4.upper3(cur_w),
+                ba_commands.math.Mat3.transpose(ba_commands.math.Mat4.upper3(bones[idx].rest_mat)),
+            )
+            let parent_rot: ba_commands.math.Mat3 = match p_opt {
+                .Some(p) => ba_commands.math.Mat3.mul(
+                    ba_commands.math.Mat4.upper3(parent_w),
+                    ba_commands.math.Mat3.transpose(ba_commands.math.Mat4.upper3(bones[p].rest_mat)),
+                ),
+                .None => ba_commands.math.Mat3.identity(),
+            }
+            let local_rot_bl = ba_commands.math.Mat3.mul(ba_commands.math.Mat3.transpose(parent_rot), cur_rot)
+            let local_rot_bvh = ba_commands.math.Mat3.mul(
+                ba_commands.math.Mat3.mul(to_bvh, local_rot_bl),
+                to_bvh_t,
+            )
+            let eul = mat3_to_euler_zxy(local_rot_bvh)
+            let rz_deg = ba_commands.math.rad_to_deg(eul.x)
+            let rx_deg = ba_commands.math.rad_to_deg(eul.y)
+            let ry_deg = ba_commands.math.rad_to_deg(eul.z)
+            if is_root || !opts.root_transform_only {
+                let pos_bl: ba_commands.math.Vec3 = match p_opt {
+                    .Some(p) => {
+                        let shift = ba_commands.math.Vec3.sub(
+                            ba_commands.math.Mat4.translation(cur_w),
+                            ba_commands.math.Mat4.translation(parent_w),
+                        )
+                        ba_commands.math.Mat3.mul_vec(ba_commands.math.Mat3.transpose(parent_rot), shift)
+                    },
+                    .None => ba_commands.math.Mat4.translation(cur_w),
+                }
+                let pos_bvh = ba_commands.math.Mat3.mul_vec(
+                    to_bvh,
+                    ba_commands.math.Vec3.scale(pos_bl, opts.global_scale),
+                )
+                if line.len() > 0u64 {
+                    line.push(" ")
+                }
+                line.push(fmt6(pos_bvh.x))
+                line.push(" ")
+                line.push(fmt6(pos_bvh.y))
+                line.push(" ")
+                line.push(fmt6(pos_bvh.z))
+            }
+            if line.len() > 0u64 {
+                line.push(" ")
+            }
+            line.push(fmt6(rz_deg))
+            line.push(" ")
+            line.push(fmt6(rx_deg))
+            line.push(" ")
+            line.push(fmt6(ry_deg))
+        }
+        w.out.push(line)
+        w.out.push("\n")
+        fi += 1i64
+    }
+    .Ok(w.out.clone())
+}

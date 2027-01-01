@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.pipeline
+
+pub fn frame_png_path(stage: str, frame: i32) -> str {
+    let padded = ba_commands.jv.fmt_i32_pad(frame, 4u64)
+    ba_commands.path.join(stage, "frame_${padded}.png")
+}
+
+pub fn compress_staged(
+    path: str,
+    size: [u32; 2],
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let w: u32 = size[0u64]
+    let h: u32 = size[1u64]
+    if w == 0u32 || h == 0u32 {
+        return .Err(ba_commands.jv.err_val("staged frame dimensions must be positive"))
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let wh = ba_commands.jv.mul_u64(w64, h64)
+    let wh_v: u64 = match wh {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("staged frame dimensions overflow")),
+    }
+    let total = ba_commands.jv.mul_u64(wh_v, 4u64)
+    let expected: u64 = match total {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("staged frame size overflow")),
+    }
+    let read_res = ba_commands.path.read_bytes(path)
+    let data: Vec<u8> = match read_res {
+        .Ok(bytes) => bytes,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read staged frame", path, e)),
+    }
+    let actual: u64 = data.len()
+    if actual != expected {
+        return .Err(ba_commands.jv.err_val("staged frame ${path}: expected ${expected} RGBA bytes, found ${actual}"))
+    }
+    let img = ba_commands.codec.img.Rgba8.new(w, h)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let base: u64 = (y.to_u64() * w64 + x.to_u64()) * 4u64
+            let r = byte_or_err(data, base, "R")?
+            let g = byte_or_err(data, base + 1u64, "G")?
+            let b = byte_or_err(data, base + 2u64, "B")?
+            let a = byte_or_err(data, base + 3u64, "A")?
+            img.set_px(x, y, [r, g, b, a])
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let png: Vec<u8> = match ba_commands.codec.img.encode_png_rgba8(img) {
+        .Ok(bytes) => bytes,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal("PNG encode failed: ${msg}")),
+    }
+    let write_res = ba_commands.path.write_atomic(path, png.view_of(), "png")
+    if write_res is .Err(e) {
+        return .Err(ba_commands.jv.err_io("write compressed PNG", path, e))
+    }
+    .Ok(())
+}
+
+priv fn byte_or_err(
+    data: Vec<u8>,
+    at: u64,
+    what: str,
+) -> Result<u8, ba_protocol.CommandError> {
+    let opt = data.get_cloned(at)
+    match opt {
+        .Some(v) => .Ok(v),
+        .None => .Err(ba_commands.jv.err_internal("staged frame byte access out of bounds: ${what} at ${at}")),
+    }
+}
+
+pub struct StagePipeline {
+    pub stage: str
+    pub size: [u32; 2]
+    pub pending: Vec<i32>
+    pub cancelled: bool
+}
+
+pub fn StagePipeline.new(stage: str, size: [u32; 2]) -> StagePipeline {
+    StagePipeline {
+        stage: stage.clone(),
+        size: size,
+        pending: Vec.new<i32>(),
+        cancelled: false,
+    }
+}
+
+pub fn StagePipeline.push(
+    mut p: StagePipeline,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> {
+    if p.cancelled {
+        return .Err(ba_commands.jv.err_cancelled("render cancelled"))
+    }
+    p.pending.push(frame)
+    .Ok(())
+}
+
+pub fn StagePipeline.cancel(mut p: StagePipeline) {
+    p.cancelled = true
+}
+
+pub fn StagePipeline.pending_count(p: StagePipeline) -> u64 {
+    p.pending.len()
+}
+
+pub fn StagePipeline.flush(
+    mut p: StagePipeline,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let empty: Vec<i32> = Vec.new<i32>()
+    let frames: Vec<i32> = std.mem.replace(mut p.pending, move empty)
+    let n: u64 = frames.len()
+    let i: u64 = 0u64
+    while i < n {
+        if p.cancelled {
+            return .Err(ba_commands.jv.err_cancelled("render cancelled"))
+        }
+        let f_opt = frames.get_cloned(i)
+        let f: i32 = match f_opt {
+            .Some(v) => v,
+            .None => {
+                p.cancelled = true
+                return .Err(ba_commands.jv.err_internal("pipeline frame queue index out of bounds"))
+            }
+        }
+        let path = frame_png_path(p.stage, f)
+        let res = compress_staged(path, p.size)
+        if res is .Err(e) {
+            p.cancelled = true
+            return .Err(e)
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+pub fn run(
+    stage: str,
+    size: [u32; 2],
+    frames: Vec<i32>,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let p = StagePipeline.new(stage, size)
+    let n: u64 = frames.len()
+    let i: u64 = 0u64
+    while i < n {
+        let f_opt = frames.get_cloned(i)
+        let f: i32 = match f_opt {
+            .Some(v) => v,
+            .None => return .Err(ba_commands.jv.err_internal("frame list index out of bounds")),
+        }
+        let pr = p.push(f)
+        if pr is .Err(e) {
+            return .Err(e)
+        }
+        i = i + 1u64
+    }
+    p.flush()
+}
+
+pub fn eligible(
+    eng: ba_commands.dom.NativeEngine,
+    width: i32,
+    height: i32,
+    percentage: i32,
+) -> Option<[u32; 2]> {
+    let scene: ba_commands.dom.SceneData = match active_scene(eng) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let r = scene.render.clone()
+    if r.engine != "CYCLES" {
+        return .None
+    }
+    if !cycles_uses_gpu(eng, r) {
+        return .None
+    }
+    if r.use_multiview {
+        return .None
+    }
+    if r.use_border {
+        return .None
+    }
+    if r.color_depth != "8" {
+        return .None
+    }
+    if !(r.color_mode == "RGB" || r.color_mode == "RGBA") {
+        return .None
+    }
+    let pct: i32 = if percentage > 0i32 { percentage } else { r.resolution_percentage }
+    if pct != 100i32 {
+        return .None
+    }
+    let w_i: i32 = if width > 0i32 { width } else { r.resolution_x }
+    let h_i: i32 = if height > 0i32 { height } else { r.resolution_y }
+    if w_i <= 0i32 || h_i <= 0i32 {
+        return .None
+    }
+    let w: u32 = w_i.to_u32()
+    let h: u32 = h_i.to_u32()
+    let area: u64 = w.to_u64() * h.to_u64()
+    let min_area: u64 = 512u64 * 512u64
+    let max_area: u64 = 4096u64 * 2160u64
+    if area < min_area || area > max_area {
+        return .None
+    }
+    .Some([w, h])
+}
+
+priv fn active_scene(eng: ba_commands.dom.NativeEngine) -> Option<ba_commands.dom.SceneData> {
+    let name = eng.doc.active_scene_name
+    let n: u64 = eng.doc.scenes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let s_opt = eng.doc.scenes.get_cloned(i)
+        if s_opt is .Some(s) {
+            if s.name == name {
+                return .Some(s)
+            }
+        }
+        i = i + 1u64
+    }
+    if n > 0u64 {
+        let first = eng.doc.scenes.get_cloned(0u64)
+        if first is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn cycles_uses_gpu(
+    eng: ba_commands.dom.NativeEngine,
+    r: ba_commands.dom.RenderSettings,
+) -> bool {
+    let active = eng.cycles_device_active
+    if active == "CPU" {
+        return false
+    }
+    if active == "GPU" || active == "CUDA" || active == "OPTIX" || active == "HIP" || active == "METAL" || active == "ONEAPI" {
+        return true
+    }
+    if active != "" {
+        return true
+    }
+    let dev = r.cycles_device
+    if dev == "CPU" {
+        return false
+    }
+    if dev == "GPU" {
+        return true
+    }
+    let devs = eng.cycles_devices_available
+    let n: u64 = devs.len()
+    let i: u64 = 0u64
+    let found = false
+    while i < n {
+        let d_opt = devs.get_cloned(i)
+        if d_opt is .Some(d) {
+            if d != "CPU" && d != "" {
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+    found
+}

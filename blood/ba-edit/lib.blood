@@ -1,0 +1,200 @@
+namespace ba_edit
+
+// Shared error, checked arithmetic, endian, hashing, and cross-platform path
+// helpers for pure-Blood ba_edit.
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+pub fn err_ctx(ctx: str, cause: Error) -> Error {
+    Error { message: "${ctx}: ${cause.message}" }
+}
+
+pub fn img_err(e: ba_imaging.Error) -> Error {
+    Error { message: e.message.clone() }
+}
+
+pub fn io_err(e: std.sys.IoError) -> Error {
+    Error { message: "${e.path}: ${e.kind}" }
+}
+
+pub fn io_err_ctx(ctx: str, e: std.sys.IoError) -> Error {
+    Error { message: "${ctx}: ${e.path}: ${e.kind}" }
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a > std.u64.MAX - b {
+        fail err("integer overflow")
+    }
+    a + b
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail err("integer overflow")
+    }
+    a * b
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> i64 fails { Error } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail err("integer overflow")
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail err("integer overflow")
+    }
+    a + b
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> i64 fails { Error } {
+    if b < 0 && a > std.i64.MAX + b {
+        fail err("integer overflow")
+    }
+    if b > 0 && a < std.i64.MIN + b {
+        fail err("integer overflow")
+    }
+    a - b
+}
+
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0 && a > std.i64.MAX + b { return std.i64.MAX }
+    if b > 0 && a < std.i64.MIN + b { return std.i64.MIN }
+    a - b
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn blake3_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(data))
+}
+
+pub fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn is_lower_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+// ---- Cross-platform host-flavor path helpers (never POSIX-only std.path) ----
+
+pub fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    if std.path.parent_view_in(std.path.host_flavor(), p) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn path_file_name(p: str) -> Option<str> {
+    if std.path.file_name_view_in(std.path.host_flavor(), p) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn path_ext(p: str) -> Option<str> {
+    if std.path.extension_view_in(std.path.host_flavor(), p) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn path_file_stem(p: str) -> Option<str> {
+    ba_imaging.path_file_stem(p)
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+pub fn path_normalize(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+pub fn path_relative(base: str, p: str) -> str {
+    std.path.relative_in(std.path.host_flavor(), base, p)
+}
+
+pub fn path_is_under(p: str, dir: str) -> bool {
+    std.path.is_under_in(std.path.host_flavor(), p, dir)
+}
+
+pub fn path_is_sep(c: u8) -> bool {
+    std.path.is_sep_in(std.path.host_flavor(), c)
+}
+
+pub fn path_with_ext(p: str, ext: str) -> Option<str> {
+    let r = try std.path.with_extension_in(std.path.host_flavor(), p, ext)
+    r.ok()
+}
+
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    if path_parent(path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail io_err(e)
+            }
+        }
+    }
+}
+
+pub fn read_u16_le(b: [u8], at: u64) -> u16 { ba_imaging.read_u16_le(b, at) }
+pub fn read_u32_le(b: [u8], at: u64) -> u32 { ba_imaging.read_u32_le(b, at) }
+pub fn read_i32_le(b: [u8], at: u64) -> i32 { ba_imaging.read_i32_le(b, at) }
+pub fn read_u64_le(b: [u8], at: u64) -> u64 { ba_imaging.read_u64_le(b, at) }
+pub fn read_f32_le(b: [u8], at: u64) -> f32 { ba_imaging.read_f32_le(b, at) }
+pub fn read_u16_be(b: [u8], at: u64) -> u16 { ba_imaging.read_u16_be(b, at) }
+pub fn read_u32_be(b: [u8], at: u64) -> u32 { ba_imaging.read_u32_be(b, at) }
+pub fn read_u64_be(b: [u8], at: u64) -> u64 {
+    (read_u32_be(b, at).to_u64() << 32) | read_u32_be(b, at + 4).to_u64()
+}
+pub fn read_i64_be(b: [u8], at: u64) -> i64 { read_u64_be(b, at).to_i64() }
+pub fn read_i32_be(b: [u8], at: u64) -> i32 { read_u32_be(b, at).to_i32() }
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) { ba_imaging.push_u16_le(mut out, v) }
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) { ba_imaging.push_u32_le(mut out, v) }
+pub fn push_i32_le(mut out: Vec<u8>, v: i32) { ba_imaging.push_i32_le(mut out, v) }
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) { ba_imaging.push_u64_le(mut out, v) }
+pub fn push_f32_le(mut out: Vec<u8>, v: f32) { ba_imaging.push_f32_le(mut out, v) }
+pub fn push_u16_be(mut out: Vec<u8>, v: u16) { ba_imaging.push_u16_be(mut out, v) }
+pub fn push_u32_be(mut out: Vec<u8>, v: u32) { ba_imaging.push_u32_be(mut out, v) }
+
+pub fn f16_to_f32(bits: u16) -> f32 { ba_imaging.f16_to_f32(bits) }
+pub fn f32_to_f16(v: f32) -> u16 { ba_imaging.f32_to_f16(v) }

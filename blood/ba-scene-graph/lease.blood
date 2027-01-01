@@ -1,0 +1,577 @@
+namespace ba_scene_graph
+
+// Pure-Blood BSG1 lease transport: private immutable region backing,
+// canonical lease descriptors, and epoch publication. Matches
+// crates/ba-scene-graph/src/{lease.rs,region_unix.rs,region_windows.rs}.
+
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    Cpu,
+    Metal,
+    Windows,
+}
+
+pub fn Alignment.bytes(rec: Alignment) -> u64 {
+    match rec {
+        .Cpu => 64u64
+        .Metal => 16384u64
+        .Windows => 65536u64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Locator {
+    pub hash: [u8; 32]
+    pub region_slot: u32
+    pub flags: u32
+    pub offset: u64
+    pub allocation_len: u64
+}
+
+pub struct LeaseDescriptor {
+    pub lease_id: u64
+    pub revision: u64
+    pub root: [u8; 32]
+    pub entries: Vec<Locator>
+}
+
+@derive(Copy, Eq)
+pub struct LeaseRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy)
+pub struct Region {
+    pub handle: u64
+}
+
+@derive(Copy)
+priv struct LseLeaseEntry {
+    hash: [u8; 32]
+    start: u64
+    end: u64
+}
+
+pub struct ReadLease {
+    read_ptr: u64
+    read_size: u64
+    read_root: [u8; 32]
+    read_revision: u64
+    read_entries: Vec<LseLeaseEntry>
+}
+
+pub struct LeaseGuard {
+    guard_region: Region
+    guard_ticket: LeaseDescriptor
+    guard_wire: Vec<u8>
+    guard_align: Alignment
+}
+
+pub struct EpochState {
+    pub published: Option<ReadLease>
+    pub lease_count: u64
+    pub region_count: u64
+}
+
+pub extern service BsgOs {
+    fn last_error() -> i32 = "ba_bsg_last_error";
+    fn error_len() -> u64 = "ba_bsg_error_len";
+    fn error_copy(mut dst: [u8]) -> u64 = "ba_bsg_error_copy";
+    fn clear_error() = "ba_bsg_clear_error";
+    fn next_lease_id() -> u64 = "ba_bsg_next_lease_id";
+
+    fn region_begin(len: u64) -> u64 = "ba_bsg_region_begin";
+    fn region_writable_ptr(handle: u64) -> u64 = "ba_bsg_region_writable_ptr";
+    fn region_commit(handle: u64) -> i32 = "ba_bsg_region_commit";
+    fn region_from_fd(fd: i64) -> u64 = "ba_bsg_region_from_fd";
+    fn region_from_handle(raw: u64) -> u64 = "ba_bsg_region_from_handle";
+    fn region_map_ro(handle: u64, len: u64) -> u64 = "ba_bsg_region_map_ro";
+    fn unmap_ro(ptr: u64, len: u64) -> i32 = "ba_bsg_unmap_ro";
+    fn close_region(handle: u64) -> i32 = "ba_bsg_close_region";
+    fn dup_fd(handle: u64) -> i64 = "ba_bsg_dup_fd";
+    fn win_dup_to_proc(handle: u64, proc_handle: u64) -> u64 = "ba_bsg_win_dup_to_proc";
+    fn copy_from_ptr(dst: u64, dst_len: u64, at: u64, src: [u8]) -> i32 = "ba_bsg_copy_from_ptr";
+    fn read_bytes(src: u64, src_len: u64, at: u64, mut dst: [u8], n: u64) -> i32 = "ba_bsg_read_bytes";
+}
+
+priv fn lse_io_error() -> BsgError needs { BsgOs } {
+    let n = BsgOs.error_len()
+    if n == 0u64 {
+        return BsgError.Io { msg: "private region operation failed" }
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = BsgOs.error_copy(mut buf)
+    let len = if got < n { got } else { n }
+    let msg: str = try {
+        std.text.from_utf8_slice(buf[0u64..len])?
+    } catch {
+        std.Malformed { .. } => "invalid operating system error text",
+    }
+    BsgError.Io { msg: msg }
+}
+
+priv fn lse_add(a: u64, b: u64) -> Result<u64, BsgError> {
+    let s: u64 = try {
+        std.u64.checked_add(a, b)?
+    } catch {
+        std.Overflow { .. } => return .Err(BsgError.Size),
+    }
+    .Ok(s)
+}
+
+priv fn lse_mul(a: u64, b: u64) -> Result<u64, BsgError> {
+    let s: u64 = try {
+        std.u64.checked_mul(a, b)?
+    } catch {
+        std.Overflow { .. } => return .Err(BsgError.Size),
+    }
+    .Ok(s)
+}
+
+priv fn lse_h_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+
+
+priv fn lse_read_u32(b: [u8], at: u64) -> Result<u32, BsgError> {
+    if at > b.len() || b.len() - at < 4u64 {
+        return .Err(BsgError.Size)
+    }
+    .Ok(std.bytes.load_u32_le(b, at))
+}
+
+priv fn lse_read_u64(b: [u8], at: u64) -> Result<u64, BsgError> {
+    if at > b.len() || b.len() - at < 8u64 {
+        return .Err(BsgError.Size)
+    }
+    .Ok(std.bytes.load_u64_le(b, at))
+}
+
+priv fn lse_read_h(b: [u8], at: u64) -> Result<[u8; 32], BsgError> {
+    if at > b.len() || b.len() - at < 32u64 {
+        return .Err(BsgError.Size)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = b[at + i]
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn lse_rounded(n: u64, align: u64) -> Result<u64, BsgError> {
+    let base = if n < 1u64 { 1u64 } else { n }
+    let rem = base % align
+    if rem == 0u64 {
+        return .Ok(base)
+    }
+    lse_add(base, align - rem)
+}
+
+pub fn LeaseDescriptor.encode(rec: LeaseDescriptor) -> Result<Vec<u8>, BsgError> {
+    let n = rec.entries.len()
+    if n > MAX_ENTRIES {
+        return .Err(BsgError.Size)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(rec.lease_id)
+    b.push_u64_le(rec.revision)
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        b.push_byte(rec.root[hi])
+        hi = hi + 1u64
+    }
+    b.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let e = rec.entries[i]
+        let hj: u64 = 0u64
+        while hj < 32u64 {
+            b.push_byte(e.hash[hj])
+            hj = hj + 1u64
+        }
+        b.push_u32_le(e.region_slot)
+        b.push_u32_le(e.flags)
+        b.push_u64_le(e.offset)
+        b.push_u64_le(e.allocation_len)
+        i = i + 1u64
+    }
+    .Ok(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn LeaseDescriptor.decode(b: [u8]) -> Result<LeaseDescriptor, BsgError> {
+    let lease_id = lse_read_u64(b, 0u64)?
+    let revision = lse_read_u64(b, 8u64)?
+    let root = lse_read_h(b, 16u64)?
+    let n32 = lse_read_u32(b, 48u64)?
+    let n = n32.to_u64()
+    if n > MAX_ENTRIES {
+        return .Err(BsgError.Size)
+    }
+    let body = lse_mul(56u64, n)?
+    let expected = lse_add(52u64, body)?
+    if b.len() != expected {
+        return .Err(BsgError.Size)
+    }
+    let entries = Vec.with_capacity<Locator>(n)
+    let at: u64 = 52u64
+    let i: u64 = 0u64
+    while i < n {
+        let base = lse_add(at, lse_mul(56u64, i)?)?
+        let hash = lse_read_h(b, base)?
+        let region_slot = lse_read_u32(b, base + 32u64)?
+        let flags = lse_read_u32(b, base + 36u64)?
+        let offset = lse_read_u64(b, base + 40u64)?
+        let allocation_len = lse_read_u64(b, base + 48u64)?
+        entries.push(Locator {
+            hash: hash,
+            region_slot: region_slot,
+            flags: flags,
+            offset: offset,
+            allocation_len: allocation_len,
+        })
+        i = i + 1u64
+    }
+    .Ok(LeaseDescriptor {
+        lease_id: lease_id,
+        revision: revision,
+        root: root,
+        entries: entries,
+    })
+}
+
+pub fn LeaseDescriptor.ranges(rec: LeaseDescriptor, wire: [u8], align: Alignment) -> Result<(u64, Vec<LeaseRange>), BsgError> {
+    let (rev, hroot, table) = wire_parse(wire)?
+    bsg_require(
+        rec.lease_id != 0u64
+            && rec.revision == rev
+            && lse_h_eq(rec.root, hroot)
+            && table.len() == rec.entries.len(),
+        "lease identity/count",
+    )?
+    let block = align.bytes()
+    let offset: u64 = 0u64
+    let ranges = Vec.with_capacity<LeaseRange>(table.len())
+    let i: u64 = 0u64
+    while i < table.len() {
+        let e = table[i]
+        let l = rec.entries[i]
+        let len = lse_rounded(e.byte_len, block)?
+        bsg_require(
+            lse_h_eq(l.hash, e.hash)
+                && l.region_slot == 0u32
+                && l.flags == 0u32
+                && l.offset == offset
+                && l.allocation_len == len,
+            "lease range",
+        )?
+        let end = lse_add(offset, e.byte_len)?
+        offset = lse_add(offset, len)?
+        if offset > 9223372036854775807u64 {
+            return .Err(BsgError.Size)
+        }
+        ranges.push(LeaseRange { start: l.offset, end: end })
+        i = i + 1u64
+    }
+    .Ok((offset, ranges))
+}
+
+pub fn Region.begin(len: u64) -> Result<Region, BsgError> needs { BsgOs } {
+    let handle = BsgOs.region_begin(len)
+    if handle == 0u64 {
+        return .Err(lse_io_error())
+    }
+    .Ok(Region { handle: handle })
+}
+
+pub fn Region.from_fd(fd: i64) -> Result<Region, BsgError> needs { BsgOs } {
+    let handle = BsgOs.region_from_fd(fd)
+    if handle == 0u64 {
+        return .Err(lse_io_error())
+    }
+    .Ok(Region { handle: handle })
+}
+
+pub fn Region.from_handle(raw: u64) -> Result<Region, BsgError> needs { BsgOs } {
+    let handle = BsgOs.region_from_handle(raw)
+    if handle == 0u64 {
+        return .Err(lse_io_error())
+    }
+    .Ok(Region { handle: handle })
+}
+
+pub fn Region.writable_ptr(rec: Region) -> Result<u64, BsgError> needs { BsgOs } {
+    let ptr = BsgOs.region_writable_ptr(rec.handle)
+    if ptr == 0u64 {
+        return .Err(lse_io_error())
+    }
+    .Ok(ptr)
+}
+
+pub fn Region.commit(rec: Region) -> Result<(), BsgError> needs { BsgOs } {
+    if BsgOs.region_commit(rec.handle) != 0i32 {
+        return .Err(lse_io_error())
+    }
+    .Ok(())
+}
+
+pub fn Region.map_ro(rec: Region, len: u64) -> Result<u64, BsgError> needs { BsgOs } {
+    let ptr = BsgOs.region_map_ro(rec.handle, len)
+    if ptr == 0u64 {
+        return .Err(lse_io_error())
+    }
+    .Ok(ptr)
+}
+
+pub fn Region.dup_fd(rec: Region) -> Result<i64, BsgError> needs { BsgOs } {
+    let fd = BsgOs.dup_fd(rec.handle)
+    if fd < 0i64 {
+        return .Err(lse_io_error())
+    }
+    .Ok(fd)
+}
+
+pub fn Region.win_dup_to_proc(rec: Region, proc_handle: u64) -> Result<u64, BsgError> needs { BsgOs } {
+    let out = BsgOs.win_dup_to_proc(rec.handle, proc_handle)
+    if out == 0u64 {
+        return .Err(lse_io_error())
+    }
+    .Ok(out)
+}
+
+pub fn Region.close(rec: Region) needs { BsgOs } {
+    let _ = BsgOs.close_region(rec.handle)
+}
+
+pub fn ReadLease.map(reg: Region, ticket: LeaseDescriptor, wire: [u8], align: Alignment) -> Result<ReadLease, BsgError> needs { BsgOs } {
+    let (size, ranges) = ticket.ranges(wire, align)?
+    let ptr = reg.map_ro(size)?
+    if ptr % 64u64 != 0u64 {
+        let _ = BsgOs.unmap_ro(ptr, size)
+        return .Err(BsgError.Invalid { msg: "mapping alignment/length" })
+    }
+    let offsets = Vec.with_capacity<u64>(ranges.len())
+    let lens = Vec.with_capacity<u64>(ranges.len())
+    let entries = Vec.with_capacity<LseLeaseEntry>(ticket.entries.len())
+    let i: u64 = 0u64
+    while i < ticket.entries.len() {
+        let l = ticket.entries[i]
+        let r = ranges[i]
+        offsets.push(r.start)
+        lens.push(r.end - r.start)
+        entries.push(LseLeaseEntry { hash: l.hash, start: r.start, end: r.end })
+        i = i + 1u64
+    }
+    let arena = Vec.filled<u8>(size, 0u8)
+    if size > 0u64 {
+        if BsgOs.read_bytes(ptr, size, 0u64, mut arena, size) != 0i32 {
+            let err = lse_io_error()
+            let _ = BsgOs.unmap_ro(ptr, size)
+            return .Err(err)
+        }
+    }
+    match validate_packed(wire, arena, offsets, lens) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = BsgOs.unmap_ro(ptr, size)
+            return .Err(e)
+        }
+    }
+    .Ok(ReadLease {
+        read_ptr: ptr,
+        read_size: size,
+        read_root: ticket.root,
+        read_revision: ticket.revision,
+        read_entries: entries,
+    })
+}
+
+pub fn ReadLease.root(rec: ReadLease) -> [u8; 32] {
+    rec.read_root
+}
+
+pub fn ReadLease.revision(rec: ReadLease) -> u64 {
+    rec.read_revision
+}
+
+pub fn ReadLease.ptr(rec: ReadLease) -> u64 {
+    rec.read_ptr
+}
+
+pub fn ReadLease.size(rec: ReadLease) -> u64 {
+    rec.read_size
+}
+
+pub fn ReadLease.range(rec: ReadLease, hash: [u8; 32]) -> Option<LeaseRange> {
+    let i: u64 = 0u64
+    while i < rec.read_entries.len() {
+        let e = rec.read_entries[i]
+        if lse_h_eq(e.hash, hash) {
+            return .Some(LeaseRange { start: e.start, end: e.end })
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn ReadLease.bytes(rec: ReadLease, hash: [u8; 32]) -> Option<Vec<u8>> needs { BsgOs } {
+    let found = rec.range(hash)
+    let r = match found {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if r.end < r.start {
+        return .None
+    }
+    let len = r.end - r.start
+    let buf = Vec.filled<u8>(len, 0u8)
+    if len > 0u64 {
+        if BsgOs.read_bytes(rec.read_ptr, rec.read_size, r.start, mut buf, len) != 0i32 {
+            return .None
+        }
+    }
+    .Some(move buf)
+}
+
+pub fn ReadLease.close(mut rec: ReadLease) needs { BsgOs } {
+    if rec.read_ptr != 0u64 {
+        let _ = BsgOs.unmap_ro(rec.read_ptr, rec.read_size)
+        rec.read_ptr = 0u64
+    }
+}
+
+pub fn EpochState.new() -> EpochState {
+    EpochState { published: .None, lease_count: 0u64, region_count: 0u64 }
+}
+
+pub fn EpochState.lease(mut rec: EpochState, s: Snapshot, align: Alignment) -> Result<LeaseGuard, BsgError> needs { BsgOs } {
+    let slabs = s.slabs()
+    let entries = Vec.with_capacity<Locator>(slabs.len())
+    let block = align.bytes()
+    let offset: u64 = 0u64
+    for slab in slabs {
+        let allocation_len = lse_rounded(slab.entry.byte_len, block)?
+        entries.push(Locator {
+            hash: slab.entry.hash,
+            region_slot: 0u32,
+            flags: 0u32,
+            offset: offset,
+            allocation_len: allocation_len,
+        })
+        offset = lse_add(offset, allocation_len)?
+        if offset > 9223372036854775807u64 {
+            return .Err(BsgError.Size)
+        }
+    }
+    let lease_id = BsgOs.next_lease_id()
+    if lease_id == 0u64 {
+        return .Err(lse_io_error())
+    }
+    let ticket = LeaseDescriptor {
+        lease_id: lease_id,
+        revision: s.revision(),
+        root: s.root(),
+        entries: entries,
+    }
+    let reg = Region.begin(offset)?
+    let ptr = match reg.writable_ptr() {
+        .Ok(p) => p,
+        .Err(e) => {
+            reg.close()
+            return .Err(e)
+        }
+    }
+    let i: u64 = 0u64
+    for slab in slabs {
+        let l = ticket.entries[i]
+        let src = slab.bytes()
+        if src.len() > l.allocation_len {
+            reg.close()
+            return .Err(BsgError.Size)
+        }
+        if BsgOs.copy_from_ptr(ptr, offset, l.offset, src) != 0i32 {
+            let err = lse_io_error()
+            reg.close()
+            return .Err(err)
+        }
+        i = i + 1u64
+    }
+    match reg.commit() {
+        .Ok(_) => {}
+        .Err(e) => {
+            reg.close()
+            return .Err(e)
+        }
+    }
+    rec.lease_count = rec.lease_count + 1u64
+    rec.region_count = rec.region_count + 1u64
+    .Ok(LeaseGuard {
+        guard_region: reg,
+        guard_ticket: ticket,
+        guard_wire: s.descriptor(),
+        guard_align: align,
+    })
+}
+
+pub fn EpochState.publish(mut rec: EpochState, move reader: ReadLease) -> bool {
+    let newer = false
+    if rec.published is .Some(cur) {
+        if cur.revision() >= reader.revision() {
+            return false
+        }
+        newer = true
+    }
+    let _ = newer
+    rec.published = .Some(move reader)
+    true
+}
+
+pub fn EpochState.pin(rec: EpochState) -> Option<ReadLease> {
+    let p = rec.published.clone()
+    match p {
+        .Some(r) => .Some(move r),
+        .None => .None,
+    }
+}
+
+pub fn EpochState.retire(mut rec: EpochState) {
+    rec.published = .None
+}
+
+pub fn EpochState.live_leases(rec: EpochState) -> u64 {
+    rec.lease_count
+}
+
+pub fn EpochState.live_regions(rec: EpochState) -> u64 {
+    rec.region_count
+}
+
+pub fn LeaseGuard.region(rec: LeaseGuard) -> Region {
+    rec.guard_region
+}
+
+pub fn LeaseGuard.ticket(rec: LeaseGuard) -> LeaseDescriptor {
+    rec.guard_ticket.clone()
+}
+
+pub fn LeaseGuard.descriptor(rec: LeaseGuard) -> [u8] from { rec } {
+    rec.guard_wire.view_of()
+}
+
+pub fn LeaseGuard.map(rec: LeaseGuard) -> Result<ReadLease, BsgError> needs { BsgOs } {
+    ReadLease.map(rec.guard_region, rec.guard_ticket, rec.guard_wire, rec.guard_align)
+}
+
+pub fn LeaseGuard.close(rec: LeaseGuard) needs { BsgOs } {
+    rec.guard_region.close()
+}

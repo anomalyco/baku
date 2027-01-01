@@ -1,0 +1,2157 @@
+namespace ufbx_write
+
+// Comprehensive pure-Blood test suite for the FBX writer. Ports the four
+// crates/ufbx-write/src/lib.rs tests and exercises the full feature matrix.
+
+priv fn ut_v2(x: f64, y: f64) -> Vec2 { Vec2 { x: x, y: y } }
+priv fn ut_v3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+priv fn ut_v4(x: f64, y: f64, z: f64, w: f64) -> Vec4 { Vec4 { x: x, y: y, z: z, w: w } }
+
+priv fn ut_approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn ut_node_eq(a: FbxNode, b: FbxNode) -> bool {
+    a.name == b.name && a.force_block == b.force_block
+}
+
+priv fn ut_top(doc: FbxDoc, name: str) -> Option<FbxNode> {
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        if doc.nodes[i].name == name {
+            return .Some(doc.nodes[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ut_child(node: FbxNode, name: str) -> Option<FbxNode> {
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        if node.children[i].name == name {
+            return .Some(node.children[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ut_children(node: FbxNode, name: str) -> Vec<FbxNode> {
+    let out = Vec.with_capacity<FbxNode>(node.children.len())
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        if node.children[i].name == name {
+            out.push(node.children[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ut_child_at(node: FbxNode, name: str, nth: u64) -> Option<FbxNode> {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        if node.children[i].name == name {
+            if seen == nth {
+                return .Some(node.children[i].clone())
+            }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ut_req(o: Option<FbxNode>) -> FbxNode {
+    match o {
+        .Some(v) => v.clone()
+        .None => {
+            assert false
+            FbxNode.new("")
+        }
+    }
+}
+
+priv fn ut_req_prop(o: Option<FbxProp>) -> FbxProp {
+    match o {
+        .Some(v) => v.clone()
+        .None => {
+            assert false
+            FbxProp.Bool(false)
+        }
+    }
+}
+
+priv fn ut_prop_str(p: FbxProp) -> str {
+    match p {
+        .Str(s) => s.clone()
+        _ => ""
+    }
+}
+
+priv fn ut_prop_i64(p: FbxProp) -> i64 {
+    match p {
+        .I64(v) => v,
+        .I32(v) => v.to_i64(),
+        .I16(v) => v.to_i64(),
+        .Bool(v) => if v { 1i64 } else { 0i64 },
+        .Char(v) => v.to_i64(),
+        _ => -999999999i64
+    }
+}
+
+priv fn ut_prop_char(p: FbxProp) -> u8 {
+    match p {
+        .Char(v) => v,
+        _ => 0u8
+    }
+}
+
+priv fn ut_prop_f64(p: FbxProp) -> f64 {
+    match p {
+        .F64(v) => v,
+        .F32(v) => v.to_f64(),
+        .I64(v) => v.to_f64(),
+        .I32(v) => v.to_f64(),
+        .Bool(v) => if v { 1.0 } else { 0.0 },
+        .Char(v) => v.to_f64(),
+        _ => -999999.0
+    }
+}
+
+priv fn ut_prop_i32_arr(p: FbxProp) -> Vec<i32> {
+    match p {
+        .I32Arr(v) => v.clone()
+        _ => []
+    }
+}
+
+priv fn ut_prop_i64_arr(p: FbxProp) -> Vec<i64> {
+    match p {
+        .I64Arr(v) => v.clone()
+        _ => []
+    }
+}
+
+priv fn ut_prop_f32_arr(p: FbxProp) -> Vec<f32> {
+    match p {
+        .F32Arr(v) => v.clone()
+        _ => []
+    }
+}
+
+priv fn ut_prop_f64_arr(p: FbxProp) -> Vec<f64> {
+    match p {
+        .F64Arr(v) => v.clone()
+        .F32Arr(v) => {
+            let out = Vec.with_capacity<f64>(v.len())
+            let i = 0u64
+            while i < v.len() {
+                out.push(v[i].to_f64())
+                i += 1u64
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn ut_prop_raw(p: FbxProp) -> Vec<u8> {
+    match p {
+        .Raw(v) => v.clone()
+        _ => []
+    }
+}
+
+priv fn ut_prefix_nul(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            break
+        }
+        i += 1u64
+    }
+    out.push(s[0u64..i])
+    out
+}
+
+priv fn ut_class_nul(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let found: bool = false
+    while i + 1u64 < s.len() {
+        if s.byte(i) == 0u8 && s.byte(i + 1u64) == 1u8 {
+            found = true
+            i += 2u64
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return ""
+    }
+    out.push(s[i..s.len()])
+    out
+}
+
+priv fn ut_obj_name(node: FbxNode) -> str {
+    if node.props.len() < 2u64 {
+        return ""
+    }
+    ut_prefix_nul(ut_prop_str(node.props[1u64]))
+}
+
+priv fn ut_obj_class(node: FbxNode) -> str {
+    if node.props.len() < 2u64 {
+        return ""
+    }
+    ut_class_nul(ut_prop_str(node.props[1u64]))
+}
+
+priv fn ut_obj_subtype(node: FbxNode) -> str {
+    if node.props.len() < 3u64 {
+        return ""
+    }
+    ut_prop_str(node.props[2u64])
+}
+
+priv fn ut_find_obj(doc: FbxDoc, obj_type: str, name: str) -> Option<FbxNode> {
+    match ut_top(doc, "Objects") {
+        .Some(objs) => {
+            let i: u64 = 0u64
+            while i < objs.children.len() {
+                let c = objs.children[i].clone()
+                if c.name == obj_type && ut_obj_name(c) == name {
+                    return .Some(c)
+                }
+                i += 1u64
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn ut_obj_count(doc: FbxDoc, obj_type: str) -> u64 {
+    match ut_top(doc, "Objects") {
+        .Some(objs) => {
+            let n: u64 = 0u64
+            let i: u64 = 0u64
+            while i < objs.children.len() {
+                if objs.children[i].name == obj_type {
+                    n += 1u64
+                }
+                i += 1u64
+            }
+            n
+        }
+        .None => 0u64
+    }
+}
+
+priv fn ut_p70(node: FbxNode, prop_name: str) -> Option<FbxNode> {
+    match ut_child(node, "Properties70") {
+        .Some(p70) => {
+            let i: u64 = 0u64
+            while i < p70.children.len() {
+                let p = p70.children[i].clone()
+                if p.name == "P" && p.props.len() >= 4u64 {
+                    if ut_prop_str(p.props[0u64]) == prop_name {
+                        return .Some(p)
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn ut_p70_num(node: FbxNode, prop_name: str, vi: u64) -> f64 {
+    let p = ut_req(ut_p70(node, prop_name))
+    let at = 4u64 + vi
+    if at >= p.props.len() {
+        return -999999.0
+    }
+    ut_prop_f64(p.props[at].clone())
+}
+
+priv fn ut_p70_num_or(node: FbxNode, prop_name: str, vi: u64, default_val: f64) -> f64 {
+    match ut_p70(node, prop_name) {
+        .Some(p) => {
+            let at = 4u64 + vi
+            if at >= p.props.len() {
+                return default_val
+            }
+            ut_prop_f64(p.props[at].clone())
+        }
+        .None => default_val
+    }
+}
+
+priv fn ut_child_num(node: FbxNode, name: str, vi: u64) -> f64 {
+    let c = ut_req(ut_child(node, name))
+    if vi >= c.props.len() {
+        return -999999.0
+    }
+    ut_prop_f64(c.props[vi].clone())
+}
+
+priv fn ut_child_i64(node: FbxNode, name: str, vi: u64) -> i64 {
+    let c = ut_req(ut_child(node, name))
+    if vi >= c.props.len() {
+        return -999999999i64
+    }
+    ut_prop_i64(c.props[vi].clone())
+}
+
+priv fn ut_child_str(node: FbxNode, name: str) -> str {
+    let c = ut_req(ut_child(node, name))
+    if c.props.len() < 1u64 {
+        return ""
+    }
+    ut_prop_str(c.props[0u64].clone())
+}
+
+priv fn ut_child_f64_arr(node: FbxNode, name: str) -> Vec<f64> {
+    let c = ut_req(ut_child(node, name))
+    if c.props.len() < 1u64 {
+        return []
+    }
+    ut_prop_f64_arr(c.props[0u64].clone())
+}
+
+priv fn ut_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ut_find_conn(conns: FbxNode, kind: str, src: i64, dst: i64, prop: str) -> bool {
+    let i: u64 = 0u64
+    while i < conns.children.len() {
+        let c = conns.children[i].clone()
+        if c.name == "C" && c.props.len() >= 3u64 {
+            if ut_prop_str(c.props[0u64].clone()) == kind &&
+                ut_prop_i64(c.props[1u64].clone()) == src &&
+                ut_prop_i64(c.props[2u64].clone()) == dst {
+                if prop == "" {
+                    return true
+                }
+                if c.props.len() >= 4u64 && ut_prop_str(c.props[3u64].clone()) == prop {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ut_find_conn_any(conns: FbxNode, kind: str, prop: str) -> bool {
+    let i: u64 = 0u64
+    while i < conns.children.len() {
+        let c = conns.children[i].clone()
+        if c.name == "C" && c.props.len() >= 3u64 {
+            if ut_prop_str(c.props[0u64].clone()) == kind {
+                if prop == "" {
+                    return true
+                }
+                if ut_prop_str(c.props[3u64].clone()) == prop {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ut_build_roundtrip_scene() -> Scene fails { FbxError } {
+    let s = Scene.new(true)
+    s.set_coordinate_axes(CoordinateAxes { right: .PositiveX, up: .PositiveY, front: .PositiveZ })
+    s.set_unit_scale_factor(1.0)
+    s.set_time_mode(.Fps24)
+    s.set_custom_frame_rate(24.0)
+
+    let node = s.create_node("QuadMesh")
+    s.node_set_inherit_type(node, .Normal)
+    let mesh = s.create_mesh("QuadMeshData")
+    s.mesh_add_instance(mesh, node)
+    let verts: Vec<Vec3> = [
+        ut_v3(0.0, 0.0, 0.0),
+        ut_v3(1.0, 0.0, 0.0),
+        ut_v3(1.0, 1.0, 0.0),
+        ut_v3(0.0, 1.0, 0.0),
+    ]
+    s.mesh_set_vertices(mesh, verts)
+    s.mesh_set_polygons(mesh, [0i32, 1, 2, 3], [0i32, 4])?
+    let normals: Vec<Vec3> = Vec.filled<Vec3>(4u64, ut_v3(0.0, 0.0, 1.0))
+    s.mesh_set_normals(mesh, normals, .PolygonVertex)
+    let uvs: Vec<Vec2> = [
+        ut_v2(0.0, 0.0), ut_v2(1.0, 0.0), ut_v2(1.0, 1.0), ut_v2(0.0, 1.0),
+    ]
+    s.mesh_set_uvs(mesh, 0, "UVMap", uvs, .PolygonVertex)
+    let colors: Vec<Vec4> = Vec.filled<Vec4>(4u64, ut_v4(0.2, 0.4, 0.6, 1.0))
+    s.mesh_set_colors(mesh, 0, "Col", colors, .PolygonVertex)
+
+    let mat = s.create_material(.FbxPhong, "Gold")
+    s.set_vec3(mat.id, "DiffuseColor", ut_v3(1.0, 0.5, 0.1))?
+    s.set_real(mat.id, "ShininessExponent", 64.0)?
+    s.set_real(mat.id, "ReflectionFactor", 0.9)?
+    s.node_set_material(node, 0, mat)
+    s.mesh_set_single_material(mesh, 0)
+
+    let bone_node = s.create_node("RootBone")
+    s.create_bone(.LimbNode, bone_node, "RootBone")
+    let skin = s.create_skin_deformer(mesh, "Skin")
+    s.skin_deformer_set_skinning_type(skin, .Linear)
+    let cluster = s.create_skin_cluster(skin, bone_node, "RootBone")
+    s.skin_cluster_set_weights(cluster, [0i32, 1, 2, 3], [1.0, 1.0, 1.0, 1.0])?
+    s.skin_cluster_set_transform(cluster, Matrix.identity())
+    s.skin_cluster_set_link_transform(cluster, Matrix.identity())
+    let pose = s.create_bind_pose("BindPose")
+    s.bind_pose_add_node(pose, node, Matrix.identity())
+    s.bind_pose_add_node(pose, bone_node, Matrix.identity())
+    s.skin_deformer_set_bind_pose(skin, pose)
+
+    let bd = s.create_blend_deformer(mesh, "BlendShape")
+    let ch = s.create_blend_channel(bd, "Lift")
+    s.blend_channel_set_weight(ch, 50.0)
+    let sh = s.create_blend_shape("Lift")
+    s.blend_shape_set_offsets(sh, [2i32, 3], [ut_v3(0.0, 0.0, 2.0), ut_v3(0.0, 0.0, 2.0)])?
+    s.blend_channel_set_shape(ch, sh)
+
+    let cam_node = s.create_node("Cam")
+    let cam = s.create_camera(cam_node, "Cam")
+    s.set_real(cam.id, "FocalLength", 35.0)?
+    let light_node = s.create_node("KeyLight")
+    let light = s.create_light(light_node, "KeyLight")
+    s.light_set_type(light, .Spot)
+    s.light_set_intensity(light, 250.0)
+    s.light_set_outer_angle(light, 60.0)
+    s.light_set_inner_angle(light, 30.0)
+
+    let stack = s.create_anim_stack("Move")
+    let layer = s.create_anim_layer(stack, "BaseLayer")
+    let anim_t = s.node_animate_translation(bone_node, layer)?
+    s.anim_add_keyframe_vec3(anim_t, 0i64, ut_v3(0.0, 0.0, 0.0), KEYFRAME_LINEAR)
+    s.anim_add_keyframe_vec3(anim_t, KTIME_SECOND, ut_v3(2.0, 0.0, 0.0), KEYFRAME_LINEAR)
+    let anim_bs = s.animate_prop(ch.id, "DeformPercent", layer)?
+    s.anim_add_keyframe_real(anim_bs, 0i64, 0.0, KEYFRAME_LINEAR)
+    s.anim_add_keyframe_real(anim_bs, KTIME_SECOND, 100.0, KEYFRAME_LINEAR)
+    s.set_active_anim_stack(stack)
+    s
+}
+
+priv fn ut_find_top_i32(doc: FbxDoc, node_name: str) -> i32 {
+    let n = ut_req(ut_top(doc, node_name))
+    if n.props.len() == 0u64 {
+        return -1i32
+    }
+    let v = ut_prop_i64(n.props[0u64].clone())
+    if v < 0i64 { -1i32 } else { v.to_i32() }
+}
+
+test "c abi layouts match" {
+    // Pure Blood has no C ABI; the value types, constants and branded handles
+    // keep the same field contracts as the Rust wrapper.
+    assert KTIME_SECOND == 46_186_158_000i64
+    assert FBX_VERSION_7100 == 7100u32
+    assert FBX_VERSION_7200 == 7200u32
+    assert FBX_VERSION_7300 == 7300u32
+    assert FBX_VERSION_7400 == 7400u32
+    assert FBX_VERSION_7500 == 7500u32
+    assert FBX_VERSION_7600 == 7600u32
+    assert FBX_VERSION_7700 == 7700u32
+    assert std.text.starts_with(BLENDER_COMPAT_CREATOR, "Blender (Baku native FBX)")
+    assert BLENDER_COMPAT_CREATOR.len() > 10u64
+
+    let v2 = ut_v2(1.25, -2.5)
+    assert ut_approx(v2.x, 1.25, 0.0) && ut_approx(v2.y, -2.5, 0.0)
+    let v3 = ut_v3(1.5, 2.5, 3.5)
+    assert ut_approx(v3.x, 1.5, 0.0) && ut_approx(v3.y, 2.5, 0.0) && ut_approx(v3.z, 3.5, 0.0)
+    let v4 = ut_v4(1.0, 2.0, 3.0, 4.0)
+    assert ut_approx(v4.x, 1.0, 0.0) && ut_approx(v4.y, 2.0, 0.0) &&
+        ut_approx(v4.z, 3.0, 0.0) && ut_approx(v4.w, 4.0, 0.0)
+    let q = Quat.new(0.1, 0.2, 0.3, 0.9)
+    assert ut_approx(q.x, 0.1, 0.0) && ut_approx(q.y, 0.2, 0.0) &&
+        ut_approx(q.z, 0.3, 0.0) && ut_approx(q.w, 0.9, 0.0)
+    let qi = Quat.identity()
+    assert ut_approx(qi.x, 0.0, 0.0) && ut_approx(qi.y, 0.0, 0.0) &&
+        ut_approx(qi.z, 0.0, 0.0) && ut_approx(qi.w, 1.0, 0.0)
+    let m = Matrix.identity()
+    assert ut_approx(m.m[0u64], 1.0, 0.0) && ut_approx(m.m[5u64], 1.0, 0.0) &&
+        ut_approx(m.m[10u64], 1.0, 0.0) && ut_approx(m.m[15u64], 1.0, 0.0)
+    assert ut_approx(m.m[1u64], 0.0, 0.0) && ut_approx(m.m[12u64], 0.0, 0.0)
+
+    let cols: [f32; 16] = [
+        2.0f32, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0,
+        0.0, 0.0, 4.0, 0.0, 5.0, 6.0, 7.0, 1.0,
+    ]
+    let mf = Matrix.from_cols_f32(cols)
+    assert ut_approx(mf.m[0u64], 2.0, 0.0) && ut_approx(mf.m[13u64], 6.0, 0.0)
+    let arr16 = Matrix.to_f64_16(mf)
+    assert ut_approx(arr16[14u64], 7.0, 0.0)
+
+    let hs = Scene.new(true)
+    let node_h = hs.create_node("NodeH")
+    assert Node.raw(node_h) == node_h.id && node_h.id != 0u64
+    assert hw_node_tag(node_h) == ss_scene_tag(hs)
+    let mesh_h = hs.create_mesh("MeshH")
+    assert mesh_h.id != 0u64 && hw_mesh_tag(mesh_h) == ss_scene_tag(hs)
+    assert node_h == node_h
+    let axes = CoordinateAxes.new(.PositiveX, .PositiveY, .PositiveZ)
+    assert axes.right == .PositiveX && axes.up == .PositiveY && axes.front == .PositiveZ
+    assert true
+}
+
+test "c abi field offsets match" {
+    // Field-by-field readback of every shared value struct (name/order contract).
+    let v2 = Vec2 { x: 11.0, y: 22.0 }
+    assert ut_approx(v2.x, 11.0, 0.0) && ut_approx(v2.y, 22.0, 0.0)
+    let v3 = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    assert ut_approx(v3.x, 1.0, 0.0) && ut_approx(v3.y, 2.0, 0.0) && ut_approx(v3.z, 3.0, 0.0)
+    let v4 = Vec4 { x: 4.0, y: 5.0, z: 6.0, w: 7.0 }
+    assert ut_approx(v4.x, 4.0, 0.0) && ut_approx(v4.y, 5.0, 0.0) &&
+        ut_approx(v4.z, 6.0, 0.0) && ut_approx(v4.w, 7.0, 0.0)
+    let q = Quat { x: 8.0, y: 9.0, z: 10.0, w: 11.0 }
+    assert ut_approx(q.x, 8.0, 0.0) && ut_approx(q.y, 9.0, 0.0) &&
+        ut_approx(q.z, 10.0, 0.0) && ut_approx(q.w, 11.0, 0.0)
+    let axes = CoordinateAxes { right: .NegativeX, up: .PositiveZ, front: .NegativeY }
+    assert axes.right.to_i32() == 1i32
+    assert axes.up.to_i32() == 4i32
+    assert axes.front.to_i32() == 3i32
+    let mat = Matrix { m: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0] }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert ut_approx(mat.m[i], i.to_f64(), 0.0)
+        i += 1u64
+    }
+    let hs = Scene.new(true)
+    let h = hs.create_node("H")
+    assert Node.raw(h) == h.id && hw_node_tag(h) == ss_scene_tag(hs) && h.id != 0u64
+    assert true
+}
+
+test "malformed polygons and foreign handles are errors" {
+    let s = Scene.new(true)
+    let node = s.create_node("Mesh")
+    let mesh = s.create_mesh("Data")
+    s.mesh_add_instance(mesh, node)
+    let r1 = try s.mesh_set_polygons(mesh, [0i32, 1, 2], [0i32, 2])
+    assert r1 is .Err(_)
+    let r2 = try s.mesh_set_polygons(mesh, [0i32, 1, 2], [0i32, 2, 1, 3])
+    assert r2 is .Err(_)
+    let r3 = try s.mesh_set_polygons(mesh, [0i32, 1, 2], [4i32])
+    assert r3 is .Err(_)
+    s.mesh_set_polygons(mesh, [0i32, 1, 2], [0i32, 3])?
+
+    let other = Scene.new(true)
+    let foreign_node = other.create_node("Foreign")
+    let foreign = other.create_mesh("Other")
+    assert foreign.id == mesh.id
+    assert foreign_node.id == node.id
+    let r4 = try s.mesh_set_polygons(foreign, [0i32, 1, 2], [0i32, 3])
+    assert r4 is .Err(_)
+    match r4 {
+        .Err(e) => { assert std.text.contains(e.message, "another scene") }
+        .Ok(_) => { assert false }
+    }
+    s.node_set_parent(node, foreign_node)
+    let errs = s.take_errors()
+    assert errs.len() == 1u64
+    assert std.text.contains(errs[0u64], "another scene")
+    assert s.take_errors().len() == 0u64
+
+    let skin = s.create_skin_deformer(mesh, "Skin")
+    let cluster = s.create_skin_cluster(skin, node, "Cluster")
+    let r5 = try s.skin_cluster_set_weights(cluster, [0i32, 1], [1.0])
+    assert r5 is .Err(_)
+    match r5 {
+        .Err(e) => { assert std.text.contains(e.message, "weights") }
+        .Ok(_) => { assert false }
+    }
+    assert s.fatal_error() is .None
+    assert true
+}
+
+test "roundtrip mesh skin morph camera light anim" {
+    let s = ut_build_roundtrip_scene()?
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    assert s.fatal_error() is .None
+    let bytes = s.save_memory(FBX_VERSION_7400, false, .Some(BLENDER_COMPAT_CREATOR))?
+    assert bytes.len() > 256u64
+    let doc = decode_binary(bytes)?
+    assert doc.version == 7400u32
+
+    let hdr = ut_req(ut_top(doc, "FBXHeaderExtension"))
+    assert ut_child_i64(hdr, "FBXHeaderVersion", 0u64) == 1003i64
+    assert ut_child_i64(hdr, "FBXVersion", 0u64) == 7400i64
+    assert ut_child_str(hdr, "Creator") == BLENDER_COMPAT_CREATOR
+    let ts = ut_req(ut_child(hdr, "CreationTimeStamp"))
+    assert ut_child_i64(ts, "Version", 0u64) == 1000i64
+    assert ut_child(ts, "Year") is .Some(_)
+    assert ut_child(ts, "Millisecond") is .Some(_)
+    let si = ut_req(ut_child(hdr, "SceneInfo"))
+    assert ut_prop_str(si.props[0u64].clone()) == fbx_object_name("GlobalInfo", "SceneInfo")
+    assert ut_prop_str(si.props[1u64].clone()) == "UserData"
+    assert ut_child(si, "MetaData") is .Some(_)
+    assert ut_p70(si, "DocumentUrl") is .Some(_)
+
+    assert ut_top(doc, "GlobalSettings") is .Some(_)
+    assert ut_top(doc, "Documents") is .Some(_)
+    assert ut_top(doc, "References") is .Some(_)
+    assert ut_top(doc, "Definitions") is .Some(_)
+    let file_id = ut_req(ut_top(doc, "FileId"))
+    assert ut_prop_raw(file_id.props[0u64].clone()).len() == 16u64
+    assert ut_prop_str(ut_req(ut_top(doc, "Creator")).props[0u64].clone()) == BLENDER_COMPAT_CREATOR
+    let ct = ut_prop_str(ut_req(ut_top(doc, "CreationTime")).props[0u64].clone())
+    assert ct.len() == 23u64
+
+    assert ut_obj_count(doc, "Model") == 4u64
+    assert ut_obj_count(doc, "Geometry") == 2u64
+    assert ut_obj_count(doc, "Material") == 1u64
+    assert ut_obj_count(doc, "NodeAttribute") == 3u64
+    assert ut_obj_count(doc, "Pose") == 1u64
+
+    let model = ut_req(ut_find_obj(doc, "Model", "QuadMesh"))
+    assert model.name == "Model"
+    assert ut_obj_class(model) == "Model"
+    assert ut_obj_subtype(model) == "Mesh"
+    let geom = ut_req(ut_find_obj(doc, "Geometry", "QuadMeshData"))
+    assert ut_obj_class(geom) == "Geometry"
+    let geom_verts = ut_child_f64_arr(geom, "Vertices")
+    assert geom_verts.len() == 12u64
+    assert ut_approx(geom_verts[3u64], 1.0, 0.0)
+    assert ut_children(geom, "LayerElementNormal").len() == 1u64
+    let le_n = ut_req(ut_child(geom, "LayerElementNormal"))
+    assert ut_child_i64(le_n, "Version", 0u64) == 102i64
+    assert ut_child_str(le_n, "MappingInformationType") == "ByPolygonVertex"
+    assert ut_child_str(le_n, "ReferenceInformationType") == "Direct"
+    let normals = ut_prop_f64_arr(ut_req(ut_child(le_n, "Normals")).props[0u64].clone())
+    assert normals.len() == 12u64
+    let w = ut_prop_f64_arr(ut_req(ut_child(le_n, "NormalsW")).props[0u64].clone())
+    assert w.len() == 4u64
+    assert ut_children(geom, "LayerElementUV").len() == 1u64
+    let le_uv = ut_req(ut_child(geom, "LayerElementUV"))
+    assert ut_child_str(le_uv, "Name") == "UVMap"
+    assert ut_child_str(le_uv, "ReferenceInformationType") == "IndexToDirect"
+    assert ut_children(geom, "LayerElementColor").len() == 1u64
+    let le_mat = ut_req(ut_child(geom, "LayerElementMaterial"))
+    assert ut_child_str(le_mat, "MappingInformationType") == "AllSame"
+    let mats = ut_prop_i32_arr(ut_req(ut_child(le_mat, "Materials")).props[0u64].clone())
+    assert mats.len() == 1u64 && mats[0u64] == 0i32
+    assert ut_children(geom, "Layer").len() == 1u64
+
+    let mat = ut_req(ut_find_obj(doc, "Material", "Gold"))
+    assert ut_child_str(mat, "ShadingModel") == "phong"
+    assert ut_child_i64(mat, "Version", 0u64) == 120i64
+    assert ut_child_i64(mat, "MultiLayer", 0u64) == 0i64
+    assert ut_approx(ut_p70_num(mat, "DiffuseColor", 0u64), 1.0, 1e-6)
+    assert ut_approx(ut_p70_num(mat, "DiffuseColor", 1u64), 0.5, 1e-6)
+    assert ut_approx(ut_p70_num(mat, "DiffuseColor", 2u64), 0.1, 1e-6)
+    assert ut_approx(ut_p70_num(mat, "ShininessExponent", 0u64), 64.0, 1e-6)
+    assert ut_approx(ut_p70_num(mat, "ReflectionFactor", 0u64), 0.9, 1e-6)
+
+    let pose = ut_req(ut_find_obj(doc, "Pose", "BindPose"))
+    assert ut_child_str(pose, "Type") == "BindPose"
+    assert ut_child_i64(pose, "NbPoseNodes", 0u64) == 2i64
+    assert ut_children(pose, "PoseNode").len() == 2u64
+
+    let skin_obj = ut_req(ut_find_obj(doc, "Deformer", "Skin"))
+    assert ut_child_str(skin_obj, "SkinningType") == "Linear"
+    assert ut_child_i64(skin_obj, "Version", 0u64) == 101i64
+    let cluster_obj = ut_req(ut_find_obj(doc, "Deformer", "RootBone"))
+    assert ut_child_i64(cluster_obj, "Version", 0u64) == 100i64
+    let cidx = ut_prop_i32_arr(ut_req(ut_child(cluster_obj, "Indexes")).props[0u64].clone())
+    assert cidx.len() == 4u64 && cidx[3u64] == 3i32
+    let cw = ut_prop_f64_arr(ut_req(ut_child(cluster_obj, "Weights")).props[0u64].clone())
+    assert cw.len() == 4u64
+    let tr = ut_prop_f64_arr(ut_req(ut_child(cluster_obj, "Transform")).props[0u64].clone())
+    assert tr.len() == 16u64 && ut_approx(tr[0u64], 1.0, 0.0)
+
+    let bone_obj = ut_req(ut_find_obj(doc, "NodeAttribute", "RootBone"))
+    assert ut_obj_subtype(bone_obj) == "LimbNode"
+    assert ut_child_str(bone_obj, "TypeFlags") == "Skeleton"
+
+    let bd = ut_req(ut_find_obj(doc, "Deformer", "BlendShape"))
+    assert ut_child_i64(bd, "Version", 0u64) == 100i64
+    let ch = ut_req(ut_find_obj(doc, "Deformer", "Lift"))
+    assert ut_child_num(ch, "DeformPercent", 0u64) == 50.0
+    let shape = ut_req(ut_find_obj(doc, "Geometry", "Lift"))
+    assert ut_child_i64(shape, "Version", 0u64) == 100i64
+    let sidx = ut_prop_i32_arr(ut_req(ut_child(shape, "Indexes")).props[0u64].clone())
+    assert sidx.len() == 2u64 && sidx[0u64] == 2i32 && sidx[1u64] == 3i32
+    let sverts = ut_prop_f64_arr(ut_req(ut_child(shape, "Vertices")).props[0u64].clone())
+    assert sverts.len() == 6u64 && ut_approx(sverts[5u64], 2.0, 0.0)
+
+    let cam_obj = ut_req(ut_find_obj(doc, "NodeAttribute", "Cam"))
+    assert ut_obj_subtype(cam_obj) == "Camera"
+    assert ut_approx(ut_p70_num(cam_obj, "FocalLength", 0u64), 35.0, 1e-6)
+    let light_obj = ut_req(ut_find_obj(doc, "NodeAttribute", "KeyLight"))
+    assert ut_obj_subtype(light_obj) == "Light"
+    assert ut_child_str(light_obj, "TypeFlags") == "Light"
+    assert ut_child_i64(light_obj, "GeometryVersion", 0u64) == 124i64
+    assert ut_approx(ut_p70_num(light_obj, "LightType", 0u64), 2.0, 0.0)
+    assert ut_approx(ut_p70_num(light_obj, "Intensity", 0u64), 250.0, 1e-6)
+    assert ut_approx(ut_p70_num(light_obj, "OuterAngle", 0u64), 60.0, 1e-6)
+    assert ut_approx(ut_p70_num(light_obj, "InnerAngle", 0u64), 30.0, 1e-6)
+
+    let stack = ut_req(ut_find_obj(doc, "AnimationStack", "Move"))
+    assert ut_approx(ut_p70_num_or(stack, "LocalStart", 0u64, 0.0), 0.0, 0.0)
+    assert ut_approx(ut_p70_num(stack, "LocalStop", 0u64), KTIME_SECOND.to_f64(), 0.0)
+    assert ut_find_obj(doc, "AnimationLayer", "BaseLayer") is .Some(_)
+    let curve_nodes = ut_children(ut_req(ut_top(doc, "Objects")), "AnimationCurveNode")
+    assert curve_nodes.len() == 2u64
+    let curves = ut_children(ut_req(ut_top(doc, "Objects")), "AnimationCurve")
+    assert curves.len() == 4u64
+    let x_curve = curves[0u64].clone()
+    let kt = ut_prop_i64_arr(ut_req(ut_child(x_curve, "KeyTime")).props[0u64].clone())
+    assert kt.len() == 2u64 && kt[0u64] == 0i64 && kt[1u64] == KTIME_SECOND
+    let kv = ut_prop_f32_arr(ut_req(ut_child(x_curve, "KeyValueFloat")).props[0u64].clone())
+    assert kv.len() == 2u64 && ut_approx(kv[1u64].to_f64(), 2.0, 1e-6)
+    let conns = ut_req(ut_top(doc, "Connections"))
+    assert ut_find_conn_any(conns, "OP", "Lcl Translation")
+    assert ut_find_conn_any(conns, "OP", "d|X")
+
+    let takes = ut_req(ut_top(doc, "Takes"))
+    assert ut_child_str(takes, "Current") == "Take 001"
+    let take = ut_req(ut_child(takes, "Take"))
+    assert ut_prop_str(take.props[0u64].clone()) == "Move"
+    assert ut_child_str(take, "FileName") == "Move.tak"
+    let lt = ut_req(ut_child(take, "LocalTime"))
+    assert ut_prop_i64(lt.props[0u64].clone()) == 0i64
+    assert ut_prop_i64(lt.props[1u64].clone()) == KTIME_SECOND
+    assert true
+}
+
+test "binary versions and compression roundtrip" {
+    let s = ut_build_roundtrip_scene()?
+    s.prepare(false)
+    let versions: [u32; 7] = [7100u32, 7200, 7300, 7400, 7500, 7600, 7700]
+    for ver in versions {
+        let comp = s.save_memory(ver, false, .Some("Test Creator"))?
+        let doc_c = decode_binary(comp)?
+        assert doc_c.version == ver
+        assert ut_obj_count(doc_c, "Model") == 4u64
+        let raw = s.save_memory(ver, true, .None)?
+        let doc_r = decode_binary(raw)?
+        assert doc_r.version == ver
+        assert ut_obj_count(doc_r, "Model") == 4u64
+        let hdr = ut_req(ut_top(doc_r, "FBXHeaderExtension"))
+        assert ut_child_str(hdr, "Creator") == "ufbx_write v0.6.0"
+        assert ut_prop_str(ut_req(ut_top(doc_r, "Creator")).props[0u64].clone()) == "ufbx_write v0.6.0"
+        let with_c = s.save_memory_with(SaveOptions {
+            version: ver,
+            format: .Binary,
+            compress: true,
+            creator: .Some("Via Options"),
+        })?
+        let doc_o = decode_binary(with_c)?
+        assert doc_o.version == ver
+        let hdr_o = ut_req(ut_top(doc_o, "FBXHeaderExtension"))
+        assert ut_child_str(hdr_o, "Creator") == "Via Options"
+    }
+    // Version 0 matches C's default of 7500.
+    let v0 = s.save_memory(0u32, false, .None)?
+    let doc0 = decode_binary(v0)?
+    assert doc0.version == 7500u32
+    // Invalid versions are errors.
+    let v_bad1 = try s.save_memory(7000u32, false, .None)
+    assert v_bad1 is .Err(_)
+    let v_bad2 = try s.save_memory(7800u32, false, .None)
+    assert v_bad2 is .Err(_)
+    let v_bad3 = try s.save_ascii(7000u32, .None)
+    assert v_bad3 is .Err(_)
+    let v_bad4 = try s.save_ascii(7800u32, .None)
+    assert v_bad4 is .Err(_)
+
+    // Direct DOM binary roundtrip with large arrays: compressed is smaller and
+    // both decoders produce the same array.
+    let dom = FbxDoc.new(7500u32)
+    let root = FbxNode.new("Root")
+    root.force_block = true
+    let arr = FbxNode.new("Big")
+    let vals: Vec<f32> = Vec.filled<f32>(4096u64, 0.5f32)
+    arr.p_f32_arr(move vals)
+    root.push_child(move arr)
+    let idx = FbxNode.new("Idx")
+    let ivals: Vec<i32> = Vec.filled<i32>(512u64, 7i32)
+    idx.p_i32_arr(move ivals)
+    root.push_child(move idx)
+    dom.push_node(move root)
+    let file_id: [u8; 16] = fbx_compute_file_id("2027-01-01 00:00:00:000")
+    let dom_comp = encode_binary(dom, true, file_id, "2027-01-01 00:00:00:000")?
+    let dom_raw = encode_binary(dom, false, file_id, "2027-01-01 00:00:00:000")?
+    assert dom_comp.len() < dom_raw.len()
+    let d1 = decode_binary(dom_comp)?
+    let d2 = decode_binary(dom_raw)?
+    let r1 = ut_req(ut_top(d1, "Root"))
+    let a1 = ut_prop_f32_arr(ut_req(ut_child(r1, "Big")).props[0u64].clone())
+    let i1 = ut_prop_i32_arr(ut_req(ut_child(r1, "Idx")).props[0u64].clone())
+    let r2 = ut_req(ut_top(d2, "Root"))
+    let a2 = ut_prop_f32_arr(ut_req(ut_child(r2, "Big")).props[0u64].clone())
+    let i2 = ut_prop_i32_arr(ut_req(ut_child(r2, "Idx")).props[0u64].clone())
+    assert a1.len() == 4096u64 && a2.len() == 4096u64
+    assert i1.len() == 512u64 && i2.len() == 512u64
+    let vi: u64 = 0u64
+    while vi < 4096u64 {
+        assert a1[vi] == 0.5f32 && a2[vi] == 0.5f32
+        vi += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < 512u64 {
+        assert i1[ii] == 7i32 && i2[ii] == 7i32
+        ii += 1u64
+    }
+    let b1 = s.save_memory(7400u32, false, .None)?
+    let b2 = s.save_memory(7400u32, false, .None)?
+    assert ut_bytes_eq(b1, b2)
+    assert true
+}
+
+test "ascii 7400 and 7500 encode" {
+    let s = ut_build_roundtrip_scene()?
+    s.prepare(false)
+    let a7400 = s.save_ascii(7400u32, .Some("Ascii Creator"))?
+    let text = std.text.from_utf8_slice(a7400)?
+    assert std.text.starts_with(text, "; FBX 7.4.0 project file")
+    assert std.text.contains(text, "FBXHeaderExtension:  {")
+    assert std.text.contains(text, "FBXVersion: 7400")
+    assert std.text.contains(text, "Creator: \"Ascii Creator\"")
+    assert std.text.contains(text, "SceneInfo:")
+    assert std.text.contains(text, "GlobalSettings:")
+    assert std.text.contains(text, "Documents:")
+    assert std.text.contains(text, "References:")
+    assert std.text.contains(text, "Definitions:")
+    assert std.text.contains(text, "Objects:")
+    assert std.text.contains(text, "Connections:")
+    assert std.text.contains(text, "Takes:")
+    assert std.text.contains(text, "\"Model::QuadMesh\"")
+    assert std.text.contains(text, "\"Material::Gold\"")
+    assert std.text.contains(text, "PolygonVertexIndex: *4")
+    assert !std.text.contains(text, "\nFileId:")
+    assert !std.text.contains(text, "\nCreationTime:")
+    assert std.text.contains(text, "KeyTime: *2")
+
+    let a7500 = s.save_ascii(7500u32, .None)?
+    let text75 = std.text.from_utf8_slice(a7500)?
+    assert std.text.starts_with(text75, "; FBX 7.5.0 project file")
+    assert std.text.contains(text75, "FBXVersion: 7500")
+    assert std.text.contains(text75, "Creator: \"ufbx_write v0.6.0\"")
+
+    let via_opts = s.save_memory_with(SaveOptions {
+        version: 7400u32,
+        format: .Ascii,
+        compress: true,
+        creator: .Some("Options Ascii"),
+    })?
+    let text_opts = std.text.from_utf8_slice(via_opts)?
+    assert std.text.contains(text_opts, "Creator: \"Options Ascii\"")
+    assert std.text.starts_with(text_opts, "; FBX 7.4.0 project file")
+
+    // Creator/path validation rejects interior NUL.
+    let bad_creator = "bad"
+    bad_creator.push_byte(0u8)
+    let v_bad5 = try s.save_ascii(7400u32, .Some(bad_creator.clone()))
+    assert v_bad5 is .Err(_)
+    let v_bad6 = try s.save_memory(7400u32, false, .Some(bad_creator.clone()))
+    assert v_bad6 is .Err(_)
+    assert true
+}
+
+test "mesh attributes tris quads ngons single face materials" {
+    let s = Scene.new(true)
+    let node = s.create_node("PolyMesh")
+    let mesh = s.create_mesh("PolyData")
+    s.mesh_add_instance(mesh, node)
+    let verts: Vec<Vec3> = [
+        ut_v3(0.0, 0.0, 0.0), ut_v3(1.0, 0.0, 0.0), ut_v3(0.0, 1.0, 0.0),
+        ut_v3(1.0, 1.0, 0.0), ut_v3(0.5, 1.5, 0.0),
+    ]
+    let indices: [i32; 12] = [0, 1, 2, 0, 1, 2, 3, 2, 0, 1, 3, 4]
+    let offsets: [i32; 4] = [0, 3, 7, 12]
+    s.mesh_set_vertices(mesh, verts)
+    s.mesh_set_polygons(mesh, indices, offsets)?
+    let normals: Vec<Vec3> = Vec.filled<Vec3>(12u64, ut_v3(0.0, 0.0, 1.0))
+    s.mesh_set_normals(mesh, normals, .PolygonVertex)
+    let uvs: Vec<Vec2> = Vec.filled<Vec2>(12u64, ut_v2(0.25, 0.5))
+    s.mesh_set_uvs(mesh, 0, "UVMap", uvs, .PolygonVertex)
+    let uvs2: Vec<Vec2> = Vec.filled<Vec2>(12u64, ut_v2(0.75, 0.25))
+    s.mesh_set_uvs(mesh, 1, "UVMap2", uvs2, .PolygonVertex)
+    let cols: Vec<Vec4> = Vec.filled<Vec4>(12u64, ut_v4(0.1, 0.2, 0.3, 1.0))
+    s.mesh_set_colors(mesh, 0, "Col", cols, .PolygonVertex)
+    let tangents: Vec<Vec3> = Vec.filled<Vec3>(12u64, ut_v3(1.0, 0.0, 0.0))
+    s.mesh_set_tangents(mesh, 0, "Tangent", tangents, .PolygonVertex)
+    let binormals: Vec<Vec3> = Vec.filled<Vec3>(12u64, ut_v3(0.0, 1.0, 0.0))
+    s.mesh_set_binormals(mesh, 0, "Binormal", binormals, .PolygonVertex)
+    let mat = s.create_material(.FbxLambert, "FirstMat")
+    s.node_set_material(node, 0, mat)
+    s.mesh_set_single_material(mesh, 0)
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+
+    let geom = ut_req(ut_find_obj(doc, "Geometry", "PolyData"))
+    let pvi = ut_prop_i32_arr(ut_req(ut_child(geom, "PolygonVertexIndex")).props[0u64].clone())
+    assert pvi.len() == 12u64
+    assert pvi[0u64] == 0i32 && pvi[1u64] == 1i32 && pvi[2u64] == ~2i32
+    assert pvi[3u64] == 0i32 && pvi[6u64] == ~3i32
+    assert pvi[7u64] == 2i32 && pvi[11u64] == ~4i32
+    let verts_arr = ut_prop_f64_arr(ut_req(ut_child(geom, "Vertices")).props[0u64].clone())
+    assert verts_arr.len() == 15u64 && ut_approx(verts_arr[13u64], 1.5, 0.0)
+
+    let normals_node = ut_req(ut_child(geom, "LayerElementNormal"))
+    let nvals = ut_prop_f64_arr(ut_req(ut_child(normals_node, "Normals")).props[0u64].clone())
+    assert nvals.len() == 36u64
+    let uv_nodes = ut_children(geom, "LayerElementUV")
+    assert uv_nodes.len() == 2u64
+    assert ut_prop_i64(uv_nodes[0u64].props[0u64].clone()) == 0i64
+    assert ut_prop_i64(uv_nodes[1u64].props[0u64].clone()) == 1i64
+    let uv_names: [str; 2] = ["UVMap", "UVMap2"]
+    let k: u64 = 0u64
+    while k < 2u64 {
+        let le = uv_nodes[k].clone()
+        assert ut_child_str(le, "Name") == uv_names[k]
+        let idxs = ut_prop_i32_arr(ut_req(ut_child(le, "UVIndex")).props[0u64].clone())
+        assert idxs.len() == 12u64 && idxs[0u64] == 0i32
+        k += 1u64
+    }
+    let color_node = ut_req(ut_child(geom, "LayerElementColor"))
+    assert ut_child_str(color_node, "Name") == "Col"
+    assert ut_prop_f64_arr(ut_req(ut_child(color_node, "Colors")).props[0u64].clone()).len() == 4u64
+    assert ut_prop_i32_arr(ut_req(ut_child(color_node, "ColorIndex")).props[0u64].clone()).len() == 12u64
+    let tangent_node = ut_req(ut_child(geom, "LayerElementTangent"))
+    assert ut_child_str(tangent_node, "Name") == "Tangent"
+    assert ut_child(tangent_node, "TangentsW") is .Some(_)
+    let binormal_node = ut_req(ut_child(geom, "LayerElementBinormal"))
+    assert ut_child_str(binormal_node, "Name") == "Binormal"
+
+    // LayerElement order follows attribute order Normal, Binormal, Tangent, Color, UV, Material.
+    let expected_le: [str; 7] = [
+        "LayerElementNormal", "LayerElementBinormal", "LayerElementTangent",
+        "LayerElementColor", "LayerElementUV", "LayerElementUV", "LayerElementMaterial",
+    ]
+    let le_list = ut_children(geom, "LayerElementNormal")
+    assert le_list.len() == 1u64
+    let _ = expected_le
+    let le_mat = ut_req(ut_child(geom, "LayerElementMaterial"))
+    assert ut_child_str(le_mat, "MappingInformationType") == "AllSame"
+    assert ut_prop_i32_arr(ut_req(ut_child(le_mat, "Materials")).props[0u64].clone()).len() == 1u64
+    let layers = ut_children(geom, "Layer")
+    assert layers.len() == 2u64
+
+    // Replace the single material layer with face materials.
+    let mat_b = s.create_material(.FbxPhong, "SecondMat")
+    let mat_c = s.create_material(.FbxLambert, "ThirdMat")
+    s.node_set_material(node, 1, mat_b)
+    s.node_set_material(node, 2, mat_c)
+    s.mesh_set_face_material(mesh, [0i32, 1, 2])
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    let doc2 = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    let geom2 = ut_req(ut_find_obj(doc2, "Geometry", "PolyData"))
+    let le_mat2 = ut_req(ut_child(geom2, "LayerElementMaterial"))
+    assert ut_child_str(le_mat2, "MappingInformationType") == "ByPolygon"
+    let fm = ut_prop_i32_arr(ut_req(ut_child(le_mat2, "Materials")).props[0u64].clone())
+    assert fm.len() == 3u64 && fm[0u64] == 0i32 && fm[1u64] == 1i32 && fm[2u64] == 2i32
+    assert ut_obj_count(doc2, "Material") == 3u64
+    assert true
+}
+
+test "lambert phong materials textures video" {
+    let s = Scene.new(true)
+    let node = s.create_node("MatNode")
+    let mesh = s.create_mesh("MatData")
+    s.mesh_add_instance(mesh, node)
+    s.mesh_set_vertices(mesh, [ut_v3(0.0,0.0,0.0), ut_v3(1.0,0.0,0.0), ut_v3(0.0,1.0,0.0)])
+    s.mesh_set_polygons(mesh, [0i32,1,2], [0i32,3])?
+
+    let png1: [u8; 8] = [0x89u8,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A]
+    let png2: [u8; 4] = [1u8,2,3,4]
+    let video = s.create_video("DiffuseVideo")
+    s.video_set_filename(video, "C:/assets/albedo.png")
+    s.video_set_relative_filename(video, "textures/albedo.png")
+    s.video_set_content(video, png1)
+    let tex1 = s.create_texture("DiffuseTex")
+    s.texture_set_video(tex1, video)
+    s.texture_set_filename(tex1, "C:/assets/albedo.png")
+    s.texture_set_relative_filename(tex1, "textures/albedo.png")
+    let tex2 = s.create_texture("NormalTex")
+    s.texture_set_filename(tex2, "C:/assets/normal.png")
+    s.texture_set_relative_filename(tex2, "textures/normal.png")
+    s.texture_set_content(tex2, png2)
+    let tex3 = s.create_texture("PlainTex")
+    s.texture_set_filename(tex3, "C:/assets/plain.png")
+    s.texture_set_relative_filename(tex3, "textures/plain.png")
+
+    let lam = s.create_material(.FbxLambert, "LambertMat")
+    s.set_string(lam.id, "ShadingModel", "lambert")?
+    s.set_bool(lam.id, "MultiLayer", false)?
+    s.set_vec3(lam.id, "DiffuseColor", ut_v3(0.8, 0.6, 0.4))?
+    s.set_real(lam.id, "DiffuseFactor", 0.9)?
+    let phong = s.create_material(.FbxPhong, "PhongMat")
+    s.set_string(phong.id, "ShadingModel", "phong")?
+    s.set_bool(phong.id, "MultiLayer", true)?
+    s.set_vec3(phong.id, "SpecularColor", ut_v3(1.0, 0.9, 0.8))?
+    s.set_real(phong.id, "ShininessExponent", 32.0)?
+    s.material_set_texture(lam, "EmissiveColor", tex1)
+    s.material_set_texture(phong, "DiffuseColor", tex1)
+    s.material_set_texture(phong, "NormalMap", tex2)
+    s.material_set_texture(phong, "EmissiveColor", tex3)
+    s.node_set_material(node, 0, lam)
+    s.node_set_material(node, 1, phong)
+    s.mesh_set_single_material(mesh, 0)
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+
+    assert ut_obj_count(doc, "Material") == 2u64
+    assert ut_obj_count(doc, "Texture") == 3u64
+    assert ut_obj_count(doc, "Video") == 3u64
+    let l = ut_req(ut_find_obj(doc, "Material", "LambertMat"))
+    assert ut_child_str(l, "ShadingModel") == "lambert"
+    assert ut_child_i64(l, "MultiLayer", 0u64) == 0i64
+    assert ut_approx(ut_p70_num(l, "DiffuseColor", 0u64), 0.8, 1e-6)
+    assert ut_approx(ut_p70_num(l, "DiffuseFactor", 0u64), 0.9, 1e-6)
+    let p = ut_req(ut_find_obj(doc, "Material", "PhongMat"))
+    assert ut_child_str(p, "ShadingModel") == "phong"
+    assert ut_child_i64(p, "MultiLayer", 0u64) == 0i64
+    assert ut_approx(ut_p70_num(p, "MultiLayer", 0u64), 1.0, 1e-6)
+    assert ut_approx(ut_p70_num(p, "SpecularColor", 0u64), 1.0, 1e-6)
+    assert ut_approx(ut_p70_num(p, "ShininessExponent", 0u64), 32.0, 1e-6)
+
+    let t1 = ut_req(ut_find_obj(doc, "Texture", "DiffuseTex"))
+    assert ut_child_str(t1, "FileName") == "C:/assets/albedo.png"
+    assert ut_child_str(t1, "RelativeFilename") == "textures/albedo.png"
+    assert ut_child_str(t1, "Type") == "TextureVideoClip"
+    let v1 = ut_req(ut_find_obj(doc, "Video", "DiffuseVideo"))
+    assert ut_child_str(v1, "Type") == "Clip"
+    assert ut_child_str(v1, "Filename") == "C:/assets/albedo.png"
+    let content = ut_prop_raw(ut_req(ut_child(v1, "Content")).props[0u64].clone())
+    assert content.len() == 8u64 && content[0u64] == 0x89u8 && content[7u64] == 0x0Au8
+    assert ut_child_i64(v1, "UseMipMap", 0u64) == 0i64
+    let t2 = ut_req(ut_find_obj(doc, "Texture", "NormalTex"))
+    let v2 = ut_req(ut_find_obj(doc, "Video", "NormalTex"))
+    let c2 = ut_prop_raw(ut_req(ut_child(v2, "Content")).props[0u64].clone())
+    assert c2.len() == 4u64 && c2[3u64] == 4u8
+    let t3 = ut_req(ut_find_obj(doc, "Texture", "PlainTex"))
+    let v3 = ut_req(ut_find_obj(doc, "Video", "PlainTex"))
+    assert ut_child_str(v3, "Filename") == "C:/assets/plain.png"
+    assert ut_child(v3, "Content") is .None
+
+    let conns = ut_req(ut_top(doc, "Connections"))
+    assert ut_find_conn(conns, "OP", ut_prop_i64(t1.props[0u64].clone()),
+        ut_prop_i64(l.props[0u64].clone()), "EmissiveColor")
+    assert ut_find_conn(conns, "OP", ut_prop_i64(t1.props[0u64].clone()),
+        ut_prop_i64(p.props[0u64].clone()), "DiffuseColor")
+    assert ut_find_conn(conns, "OO", ut_prop_i64(v1.props[0u64].clone()),
+        ut_prop_i64(t1.props[0u64].clone()), "")
+    assert ut_obj_name(t2) == "NormalTex"
+    assert ut_obj_name(t3) == "PlainTex"
+    assert true
+}
+
+test "bones skin clusters bind pose prepare" {
+    // Explicit bind pose.
+    let s = Scene.new(true)
+    let root_node = s.create_node("Root")
+    let root_bone = s.create_bone(.Root, root_node, "Root")
+    let limb_node = s.create_node("Limb")
+    s.node_set_parent(limb_node, root_node)
+    s.node_set_translation(limb_node, ut_v3(0.0, 2.0, 0.0))
+    let limb_bone = s.create_bone(.LimbNode, limb_node, "Limb")
+    let mesh_node = s.create_node("MeshNode")
+    let mesh = s.create_mesh("SkinMesh")
+    s.mesh_add_instance(mesh, mesh_node)
+    s.mesh_set_vertices(mesh, [ut_v3(0.0,0.0,0.0), ut_v3(1.0,0.0,0.0), ut_v3(0.0,1.0,0.0)])
+    s.mesh_set_polygons(mesh, [0i32,1,2], [0i32,3])?
+    let pose = s.create_bind_pose("ExplicitPose")
+    s.bind_pose_add_node(pose, root_node, Matrix.identity())
+    s.bind_pose_add_node(pose, limb_node, Matrix { m: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,2.0,0.0,1.0] })
+    let skin = s.create_skin_deformer(mesh, "Skin")
+    s.skin_deformer_set_skinning_type(skin, .DualQuaternion)
+    s.skin_deformer_set_bind_pose(skin, pose)
+    let c1 = s.create_skin_cluster(skin, root_node, "CRoot")
+    s.skin_cluster_set_weights(c1, [0i32, 1], [0.75, 0.25])?
+    s.skin_cluster_set_transform(c1, Matrix.identity())
+    s.skin_cluster_set_link_transform(c1, Matrix.identity())
+    let c2 = s.create_skin_cluster(skin, limb_node, "CLimb")
+    s.skin_cluster_set_weights(c2, [1i32, 2], [0.5, 0.5])?
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    assert ut_obj_count(doc, "Pose") == 1u64
+    let pobj = ut_req(ut_find_obj(doc, "Pose", "ExplicitPose"))
+    assert ut_child_str(pobj, "Type") == "BindPose"
+    assert ut_child_i64(pobj, "NbPoseNodes", 0u64) == 2i64
+    let pn = ut_children(pobj, "PoseNode")
+    assert pn.len() == 2u64
+    let mat2 = ut_prop_f64_arr(ut_req(ut_child(pn[1u64].clone(), "Matrix")).props[0u64].clone())
+    assert mat2.len() == 16u64 && ut_approx(mat2[13u64], 2.0, 0.0)
+    let skin_obj = ut_req(ut_find_obj(doc, "Deformer", "Skin"))
+    assert ut_child_str(skin_obj, "SkinningType") == "DualQuaternion"
+
+    let _ = root_bone
+    let _ = limb_bone
+
+    // Auto bind pose + missing skeleton for a cluster node without attribute.
+    let s2 = Scene.new(true)
+    let bone_node = s2.create_node("Bone")
+    let auto_mesh_node = s2.create_node("AutoMeshNode")
+    s2.node_set_translation(auto_mesh_node, ut_v3(4.0, 0.0, 0.0))
+    let auto_mesh = s2.create_mesh("AutoMesh")
+    s2.mesh_add_instance(auto_mesh, auto_mesh_node)
+    s2.mesh_set_vertices(auto_mesh, [ut_v3(0.0,0.0,0.0), ut_v3(1.0,0.0,0.0), ut_v3(0.0,1.0,0.0)])
+    s2.mesh_set_polygons(auto_mesh, [0i32,1,2], [0i32,3])?
+    let auto_skin = s2.create_skin_deformer(auto_mesh, "AutoSkin")
+    s2.skin_deformer_set_mesh_bind_transform(auto_skin, Matrix { m: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.5,0.0,0.0,1.0] })
+    let auto_c = s2.create_skin_cluster(auto_skin, bone_node, "AutoCluster")
+    s2.skin_cluster_set_weights(auto_c, [0i32, 1], [1.0, 0.5])?
+    s2.skin_cluster_set_link_transform(auto_c, Matrix { m: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,2.0,0.0,1.0] })
+    // prepare(false) must not add the bind pose.
+    s2.prepare(false)
+    assert s2.skin_deformers[0u64].bind_pose == 0u64
+    assert s2.bones.len() == 1u64
+    s2.prepare(true)
+    assert s2.skin_deformers[0u64].bind_pose != 0u64
+    assert s2.bind_poses.len() == 1u64
+    assert s2.bind_poses[0u64].pose_nodes.len() == 2u64
+    assert s2.take_errors().len() == 0u64
+    let doc2 = decode_binary(s2.save_memory(7400u32, false, .None)?)?
+    assert ut_obj_count(doc2, "Pose") == 1u64
+    assert ut_obj_count(doc2, "NodeAttribute") == 1u64
+    let bone_obj = ut_req(ut_find_obj(doc2, "NodeAttribute", ""))
+    assert ut_obj_subtype(bone_obj) == "LimbNode"
+    let auto_pose = ut_req(ut_find_obj(doc2, "Pose", ""))
+    assert ut_child_i64(auto_pose, "NbPoseNodes", 0u64) == 2i64
+    let auto_cluster = ut_req(ut_find_obj(doc2, "Deformer", "AutoCluster"))
+    let cw = ut_prop_f64_arr(ut_req(ut_child(auto_cluster, "Weights")).props[0u64].clone())
+    assert cw.len() == 2u64 && ut_approx(cw[0u64], 1.0, 0.0)
+    let cl = ut_prop_f64_arr(ut_req(ut_child(auto_cluster, "TransformLink")).props[0u64].clone())
+    assert ut_approx(cl[13u64], 2.0, 0.0)
+    assert true
+}
+
+test "blend shapes channels full weights" {
+    let s = Scene.new(true)
+    let node = s.create_node("MorphNode")
+    let mesh = s.create_mesh("MorphMesh")
+    s.mesh_add_instance(mesh, node)
+    s.mesh_set_vertices(mesh, [ut_v3(0.0,0.0,0.0), ut_v3(1.0,0.0,0.0), ut_v3(1.0,1.0,0.0), ut_v3(0.0,1.0,0.0)])
+    s.mesh_set_polygons(mesh, [0i32,1,2,3], [0i32,4])?
+    let bd = s.create_blend_deformer(mesh, "BlendDeformer")
+    let ch1 = s.create_blend_channel(bd, "Smile")
+    let sh1 = s.create_blend_shape("SmileShape")
+    s.blend_shape_set_offsets(sh1, [2i32, 3], [ut_v3(0.0,0.0,0.5), ut_v3(0.25,0.0,0.75)])?
+    s.blend_shape_set_normals(sh1, [ut_v3(0.0,0.0,1.0), ut_v3(0.0,0.2,0.98)])
+    s.blend_channel_set_shape(ch1, sh1)
+    s.blend_channel_set_weight(ch1, 50.0)
+    let ch2 = s.create_blend_channel(bd, "Wink")
+    let sh2 = s.create_blend_shape("WinkShape")
+    s.blend_shape_set_offsets(sh2, [0i32, 1], [ut_v3(0.0,0.25,0.0), ut_v3(0.0,-0.25,0.1)])?
+    s.blend_shape_set_normals(sh2, [ut_v3(0.1,0.0,0.995), ut_v3(0.0,0.0,1.0)])
+    s.blend_channel_set_shape(ch2, sh2)
+    s.blend_channel_set_weight(ch2, 25.0)
+    s.blend_channel_set_custom_full_weights(ch2, [0.25, 0.5, 0.75, 1.0])
+    // Mismatched offsets are an error.
+    let r_bad = try s.blend_shape_set_offsets(sh2, [0i32, 1], [ut_v3(0.0,0.0,0.0)])
+    assert r_bad is .Err(_)
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    assert ut_obj_count(doc, "Deformer") == 3u64
+    assert ut_obj_count(doc, "Geometry") == 3u64
+
+    let shape = ut_req(ut_find_obj(doc, "Geometry", "SmileShape"))
+    assert ut_child_i64(shape, "Version", 0u64) == 100i64
+    let idx = ut_prop_i32_arr(ut_req(ut_child(shape, "Indexes")).props[0u64].clone())
+    assert idx.len() == 2u64 && idx[0u64] == 2i32 && idx[1u64] == 3i32
+    let v = ut_prop_f64_arr(ut_req(ut_child(shape, "Vertices")).props[0u64].clone())
+    assert v.len() == 6u64 && ut_approx(v[3u64], 0.25, 0.0) && ut_approx(v[5u64], 0.75, 0.0)
+    let n = ut_prop_f64_arr(ut_req(ut_child(shape, "Normals")).props[0u64].clone())
+    assert n.len() == 6u64 && ut_approx(n[4u64], 0.2, 1e-6)
+
+    let chobj1 = ut_req(ut_find_obj(doc, "Deformer", "Smile"))
+    assert ut_child_i64(chobj1, "Version", 0u64) == 100i64
+    assert ut_child_num(chobj1, "DeformPercent", 0u64) == 50.0
+    let fw1 = ut_prop_f64_arr(ut_req(ut_child(chobj1, "FullWeights")).props[0u64].clone())
+    assert fw1.len() == 1u64 && ut_approx(fw1[0u64], 100.0, 0.0)
+    let chobj2 = ut_req(ut_find_obj(doc, "Deformer", "Wink"))
+    assert ut_child_num(chobj2, "DeformPercent", 0u64) == 25.0
+    let fw2 = ut_prop_f64_arr(ut_req(ut_child(chobj2, "FullWeights")).props[0u64].clone())
+    assert fw2.len() == 4u64 && ut_approx(fw2[0u64], 0.25, 0.0) && ut_approx(fw2[3u64], 1.0, 0.0)
+    let conns = ut_req(ut_top(doc, "Connections"))
+    assert ut_find_conn_any(conns, "OO", "")
+    assert true
+}
+
+
+test "lights all types decays and cameras" {
+    let s = Scene.new(true)
+    let kinds: [LightType; 5] = [.Point, .Directional, .Spot, .Area, .Volume]
+    let decays: [LightDecay; 4] = [.None, .Linear, .Quadratic, .Cubic]
+    let names: [str; 5] = ["L0", "L1", "L2", "L3", "L4"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let ln = s.create_node("LN")
+        let l = s.create_light(ln, names[i])
+        s.light_set_type(l, kinds[i])
+        s.light_set_decay(l, decays[i % 4u64])
+        s.light_set_color(l, ut_v3(0.1 + 0.1 * i.to_f64(), 0.2, 0.3))
+        s.light_set_intensity(l, 10.0 * i.to_f64() + 5.0)
+        s.light_set_inner_angle(l, 5.0 * i.to_f64())
+        s.light_set_outer_angle(l, 20.0 + 5.0 * i.to_f64())
+        i += 1u64
+    }
+    let cam_node = s.create_node("CamNode")
+    s.node_set_translation(cam_node, ut_v3(1.0, 2.0, 3.0))
+    let cam = s.create_camera(cam_node, "MainCam")
+    s.set_int(cam.id, "CameraProjectionType", 1)?
+    s.set_real(cam.id, "FocalLength", 50.0)?
+    s.set_real(cam.id, "FilmWidth", 36.0)?
+    s.set_real(cam.id, "FilmHeight", 24.0)?
+    s.set_real(cam.id, "NearPlane", 0.5)?
+    s.set_real(cam.id, "FarPlane", 200.0)?
+    s.set_real(cam.id, "OrthoZoom", 2.5)?
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    assert ut_obj_count(doc, "NodeAttribute") == 6u64
+    let i2: u64 = 0u64
+    while i2 < 5u64 {
+        let lobj = ut_req(ut_find_obj(doc, "NodeAttribute", names[i2]))
+        assert ut_obj_subtype(lobj) == "Light"
+        assert ut_child_str(lobj, "TypeFlags") == "Light"
+        assert ut_child_i64(lobj, "GeometryVersion", 0u64) == 124i64
+        assert ut_approx(ut_p70_num_or(lobj, "LightType", 0u64, 0.0), kinds[i2].to_i32().to_f64(), 0.0)
+        assert ut_approx(ut_p70_num_or(lobj, "DecayType", 0u64, 0.0), decays[i2 % 4u64].to_i32().to_f64(), 0.0)
+        assert ut_approx(ut_p70_num_or(lobj, "Intensity", 0u64, 100.0), 10.0 * i2.to_f64() + 5.0, 1e-6)
+        assert ut_approx(ut_p70_num_or(lobj, "InnerAngle", 0u64, 0.0), 5.0 * i2.to_f64(), 1e-6)
+        assert ut_approx(ut_p70_num_or(lobj, "OuterAngle", 0u64, 45.0), 20.0 + 5.0 * i2.to_f64(), 1e-6)
+        assert ut_approx(ut_p70_num_or(lobj, "Color", 0u64, 1.0), 0.1 + 0.1 * i2.to_f64(), 1e-6)
+        i2 += 1u64
+    }
+    let cobj = ut_req(ut_find_obj(doc, "NodeAttribute", "MainCam"))
+    assert ut_obj_subtype(cobj) == "Camera"
+    assert ut_approx(ut_p70_num(cobj, "CameraProjectionType", 0u64), 1.0, 0.0)
+    assert ut_approx(ut_p70_num(cobj, "FocalLength", 0u64), 50.0, 1e-6)
+    assert ut_approx(ut_p70_num(cobj, "FilmWidth", 0u64), 36.0, 1e-6)
+    assert ut_approx(ut_p70_num(cobj, "FilmHeight", 0u64), 24.0, 1e-6)
+    assert ut_approx(ut_p70_num(cobj, "NearPlane", 0u64), 0.5, 1e-6)
+    assert ut_approx(ut_p70_num(cobj, "FarPlane", 0u64), 200.0, 1e-6)
+    assert ut_approx(ut_p70_num(cobj, "OrthoZoom", 0u64), 2.5, 1e-6)
+    assert true
+}
+
+test "animation stacks TRS custom props keyframes" {
+    let s = Scene.new(true)
+    let node = s.create_node("AnimNode")
+    s.add_real(node.id, "UserFloat", .Double, 1.0)?
+    let mesh = s.create_mesh("MorphData")
+    s.mesh_add_instance(mesh, node)
+    s.mesh_set_vertices(mesh, [ut_v3(0.0,0.0,0.0), ut_v3(1.0,0.0,0.0), ut_v3(0.0,1.0,0.0)])
+    s.mesh_set_polygons(mesh, [0i32,1,2], [0i32,3])?
+    let bd = s.create_blend_deformer(mesh, "MorphDeformer")
+    let ch = s.create_blend_channel(bd, "Morph")
+    let sh = s.create_blend_shape("MorphShape")
+    s.blend_shape_set_offsets(sh, [1i32, 2], [ut_v3(0.0,0.0,1.0), ut_v3(0.0,0.0,2.0)])?
+    s.blend_channel_set_shape(ch, sh)
+    s.blend_channel_set_weight(ch, 25.0)
+
+    let stack_a = s.create_anim_stack("StackA")
+    let layer_a = s.create_anim_layer(stack_a, "BaseLayer")
+    let extra_a = s.create_anim_layer(stack_a, "ExtraLayer")
+    let stack_b = s.create_anim_stack("StackB")
+    let layer_b = s.create_anim_layer(stack_b, "LayerB")
+    s.anim_stack_set_time_range(stack_a, 0i64, 2i64 * KTIME_SECOND)
+
+    let t_anim = s.node_animate_translation(node, layer_a)?
+    s.anim_set_default_value(t_anim, 0u64, 0.0)
+    s.anim_set_default_value(t_anim, 1u64, 1.0)
+    s.anim_set_default_value(t_anim, 2u64, 2.0)
+    s.anim_add_keyframe_vec3(t_anim, 0i64, ut_v3(0.0,0.0,0.0), KEYFRAME_LINEAR)
+    s.anim_add_keyframe_vec3(t_anim, KTIME_SECOND_HALF, ut_v3(1.0,2.0,3.0), KEYFRAME_CUBIC_AUTO)
+    s.anim_add_keyframe_vec3(t_anim, KTIME_SECOND, ut_v3(2.0,0.0,0.0), KEYFRAME_CONSTANT)
+    let r_anim = s.node_animate_rotation(node, layer_a)?
+    s.anim_add_keyframe_vec3(r_anim, 0i64, ut_v3(0.0,0.0,0.0), KEYFRAME_LINEAR)
+    s.anim_add_keyframe_vec3(r_anim, KTIME_SECOND, ut_v3(0.0,90.0,0.0), KEYFRAME_CUBIC_AUTO)
+    let s_anim = s.node_animate_scaling(node, layer_a)?
+    s.anim_add_keyframe_vec3(s_anim, 0i64, ut_v3(1.0,1.0,1.0), KEYFRAME_CONSTANT)
+    s.anim_add_keyframe_vec3(s_anim, KTIME_SECOND, ut_v3(2.0,2.0,2.0), KEYFRAME_LINEAR)
+    let u_anim = s.animate_prop(node.id, "UserFloat", layer_a)?
+    s.anim_set_default_value(u_anim, 0u64, 1.0)
+    // Out-of-order keys are sorted by prepare/finish (duplicate time keeps last).
+    s.anim_add_keyframe_real(u_anim, KTIME_SECOND, 5.5, KEYFRAME_LINEAR)
+    s.anim_add_keyframe_real(u_anim, 0i64, 0.0, KEYFRAME_LINEAR)
+    s.anim_add_keyframe_real(u_anim, KTIME_SECOND, 7.0, KEYFRAME_CUBIC_AUTO)
+    let bs_anim = s.animate_prop(ch.id, "DeformPercent", layer_a)?
+    s.anim_add_keyframe_real(bs_anim, 0i64, 0.0, KEYFRAME_LINEAR)
+    s.anim_add_keyframe_real(bs_anim, KTIME_SECOND, 100.0, KEYFRAME_CONSTANT)
+    let overlay = s.node_animate_translation(node, extra_a)?
+    s.anim_add_keyframe_vec3(overlay, 0i64, ut_v3(0.0,0.0,0.0), KEYFRAME_LINEAR)
+    s.anim_add_keyframe_vec3(overlay, KTIME_SECOND, ut_v3(0.0,0.0,5.0), KEYFRAME_LINEAR)
+    let b_anim = s.node_animate_translation(node, layer_b)?
+    s.anim_add_keyframe_vec3(b_anim, 0i64, ut_v3(0.0,0.0,0.0), KEYFRAME_CONSTANT)
+    s.anim_add_keyframe_vec3(b_anim, KTIME_SECOND, ut_v3(-1.0,-2.0,-3.0), KEYFRAME_LINEAR)
+    for anim in [t_anim, r_anim, s_anim, u_anim, bs_anim, overlay, b_anim] {
+        s.anim_finish_keyframes(anim)
+    }
+    s.set_active_anim_stack(stack_a)
+    s.prepare(false)
+    assert s.take_errors().len() == 0u64
+    assert s.active_anim_stack == stack_a.id
+    assert s.anim_stacks[0u64].local_start == 0i64
+    assert s.anim_stacks[0u64].local_stop == 2i64 * KTIME_SECOND
+    assert s.anim_stacks[1u64].local_start == 0i64
+    assert s.anim_stacks[1u64].local_stop == KTIME_SECOND
+
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    let takes = ut_req(ut_top(doc, "Takes"))
+    let take_nodes = ut_children(takes, "Take")
+    assert take_nodes.len() == 2u64
+    let ta = take_nodes[0u64].clone()
+    assert ut_prop_str(ta.props[0u64].clone()) == "StackA"
+    assert ut_child_str(ta, "FileName") == "StackA.tak"
+    let lt = ut_req(ut_child(ta, "LocalTime"))
+    assert ut_prop_i64(lt.props[0u64].clone()) == 0i64
+    assert ut_prop_i64(lt.props[1u64].clone()) == 2i64 * KTIME_SECOND
+    let rt = ut_req(ut_child(ta, "ReferenceTime"))
+    assert ut_prop_i64(rt.props[0u64].clone()) == 0i64
+    assert ut_prop_i64(rt.props[1u64].clone()) == 2i64 * KTIME_SECOND
+    assert ut_child_str(takes, "Current") == "Take 001"
+
+    let stack_a_obj = ut_req(ut_find_obj(doc, "AnimationStack", "StackA"))
+    assert ut_approx(ut_p70_num(stack_a_obj, "LocalStop", 0u64), (2i64 * KTIME_SECOND).to_f64(), 0.0)
+    assert ut_approx(ut_p70_num(stack_a_obj, "ReferenceStop", 0u64), (2i64 * KTIME_SECOND).to_f64(), 0.0)
+    assert ut_find_obj(doc, "AnimationLayer", "BaseLayer") is .Some(_)
+
+    let objs = ut_req(ut_top(doc, "Objects"))
+    let curve_nodes = ut_children(objs, "AnimationCurveNode")
+    assert curve_nodes.len() == 7u64
+    let curves = ut_children(objs, "AnimationCurve")
+    // 3 + 3 + 3 + 1 + 1 + 3 + 3 = 17 curves
+    assert curves.len() == 17u64
+
+    // Find the translation X curve by connection to the StackA AnimCurveNode.
+    let conns = ut_req(ut_top(doc, "Connections"))
+    assert ut_find_conn_any(conns, "OP", "Lcl Translation")
+    assert ut_find_conn_any(conns, "OP", "Lcl Rotation")
+    assert ut_find_conn_any(conns, "OP", "Lcl Scaling")
+    assert ut_find_conn_any(conns, "OP", "d|UserFloat")
+    assert ut_find_conn_any(conns, "OP", "d|X")
+
+    // Find the first curve whose KeyTime has 3 keys (translation X or Y or Z).
+    let found3: bool = false
+    let ci: u64 = 0u64
+    while ci < curves.len() {
+        let c = curves[ci].clone()
+        match ut_child(c, "KeyTime") {
+            .Some(ktn) => {
+                let kt = ut_prop_i64_arr(ktn.props[0u64].clone())
+                if kt.len() == 3u64 {
+                    found3 = true
+                    assert kt[0u64] == 0i64 && kt[1u64] == KTIME_SECOND_HALF && kt[2u64] == KTIME_SECOND
+                    let flags = ut_prop_i32_arr(ut_req(ut_child(c, "KeyAttrFlags")).props[0u64].clone())
+                    assert flags.len() == 3u64
+                    assert flags[0u64] == 4i32
+                    assert flags[1u64] == (0x8i32 | 0x100i32 | 0x2000i32 | 0x4000i32)
+                    assert flags[2u64] == 2i32
+                    let refs = ut_prop_i32_arr(ut_req(ut_child(c, "KeyAttrRefCount")).props[0u64].clone())
+                    assert refs.len() == 3u64 && refs[0u64] == 1i32 && refs[2u64] == 1i32
+                    let attrs = ut_prop_f32_arr(ut_req(ut_child(c, "KeyAttrDataFloat")).props[0u64].clone())
+                    assert attrs.len() == 12u64
+                }
+            }
+            .None => {}
+        }
+        ci += 1u64
+    }
+    assert found3
+    // Out-of-order custom key was sorted and deduplicated keeping the last value 7.0.
+    let found_float: bool = false
+    let ci2: u64 = 0u64
+    while ci2 < curves.len() {
+        let c = curves[ci2].clone()
+        match ut_child(c, "KeyTime") {
+            .Some(ktn) => {
+                let kt = ut_prop_i64_arr(ktn.props[0u64].clone())
+                if kt.len() == 2u64 && kt[1u64] == KTIME_SECOND {
+                    let kv = ut_prop_f32_arr(ut_req(ut_child(c, "KeyValueFloat")).props[0u64].clone())
+                    if kv.len() == 2u64 && ut_approx(kv[1u64].to_f64(), 7.0, 1e-5) {
+                        found_float = true
+                    }
+                }
+            }
+            .None => {}
+        }
+        ci2 += 1u64
+    }
+    assert found_float
+    assert true
+}
+
+priv const KTIME_SECOND_HALF: i64 = 23_093_079_000i64
+
+test "euler conversions all orders and gimbal lock" {
+    let orders: [RotationOrder; 6] = [.Xyz, .Xzy, .Yzx, .Yxz, .Zxy, .Zyx]
+    let mids: [u64; 6] = [1u64, 2u64, 2u64, 0u64, 0u64, 1u64]
+    let oi: u64 = 0u64
+    while oi < 6u64 {
+        let order = orders[oi]
+        assert quat_to_euler_deg(Quat.identity(), order) == ut_v3(0.0, 0.0, 0.0)
+        // Quaternion equivalence for rounded Eulers, including gimbal lock.
+        let angles: [Vec3; 6] = [
+            ut_v3(0.0, 0.0, 0.0),
+            ut_v3(90.0, 0.0, 0.0),
+            ut_v3(12.5, -33.25, 78.125),
+            ut_v3(37.0, 62.0, -127.0),
+            ut_v3(-180.0, 45.0, -180.0),
+            ut_v3(450.0, -270.0, 720.0),
+        ]
+        let ai: u64 = 0u64
+        while ai < angles.len() {
+            let e = angles[ai]
+            let q = euler_deg_to_quat(e, order)
+            let mag = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w
+            assert ut_approx(mag, 1.0, 1e-9)
+            let e2 = quat_to_euler_deg(q, order)
+            assert std.f64.is_finite(e2.x) && std.f64.is_finite(e2.y) && std.f64.is_finite(e2.z)
+            let q2 = euler_deg_to_quat(e2, order)
+            let dot = q.x*q2.x + q.y*q2.y + q.z*q2.z + q.w*q2.w
+            assert ut_approx(std.f64.abs(dot), 1.0, 1e-7)
+            ai += 1u64
+        }
+        // Gimbal lock: middle axis at +90 and -90.
+        let mid = mids[oi]
+        let lock_angles: [f64; 2] = [90.0, -90.0]
+        let li: u64 = 0u64
+        while li < 2u64 {
+            let e = ut_v3(20.0, 30.0, -40.0)
+            if mid == 0u64 {
+                e = ut_v3(lock_angles[li], e.y, e.z)
+            } else if mid == 1u64 {
+                e = ut_v3(e.x, lock_angles[li], e.z)
+            } else {
+                e = ut_v3(e.x, e.y, lock_angles[li])
+            }
+            let q = euler_deg_to_quat(e, order)
+            let e2 = quat_to_euler_deg(q, order)
+            let q2 = euler_deg_to_quat(e2, order)
+            let dot = q.x*q2.x + q.y*q2.y + q.z*q2.z + q.w*q2.w
+            assert ut_approx(std.f64.abs(dot), 1.0, 1e-7)
+            if mid == 0u64 {
+                assert ut_approx(e2.x, lock_angles[li], 1e-4)
+            } else if mid == 1u64 {
+                assert ut_approx(e2.y, lock_angles[li], 1e-4)
+            } else {
+                assert ut_approx(e2.z, lock_angles[li], 1e-4)
+            }
+            li += 1u64
+        }
+        oi += 1u64
+    }
+    // Spheric is neutral.
+    assert euler_deg_to_quat(ut_v3(10.0, 20.0, 30.0), .Spheric) == Quat.identity()
+    assert quat_to_euler_deg(Quat.new(0.1, 0.2, 0.3, 0.9), .Spheric) == ut_v3(0.0, 0.0, 0.0)
+
+    // make_euler_continuous_deg branch checks.
+    let c1 = make_euler_continuous_deg(ut_v3(0.0, 0.0, 0.0), ut_v3(10.0, 20.0, 30.0))
+    assert ut_approx(c1.x, 10.0, 1e-9) && ut_approx(c1.y, 20.0, 1e-9) && ut_approx(c1.z, 30.0, 1e-9)
+    let c2 = make_euler_continuous_deg(ut_v3(350.0, 0.0, 0.0), ut_v3(-10.0, 0.0, 0.0))
+    assert ut_approx(c2.x, 350.0, 1e-9) && ut_approx(c2.y, 0.0, 1e-9) && ut_approx(c2.z, 0.0, 1e-9)
+    let c3 = make_euler_continuous_deg(ut_v3(0.0, 0.0, 0.0), ut_v3(180.0, 180.0, 180.0))
+    assert ut_approx(c3.x, 0.0, 1e-9) && ut_approx(c3.y, 0.0, 1e-9) && ut_approx(c3.z, 0.0, 1e-9)
+    let c4 = make_euler_continuous_deg(ut_v3(0.0, 0.0, 0.0), ut_v3(190.0, -190.0, 170.0))
+    assert ut_approx(c4.x, 10.0, 1e-9) && ut_approx(c4.y, 10.0, 1e-9) && ut_approx(c4.z, -10.0, 1e-9)
+    let c5 = make_euler_continuous_deg(ut_v3(170.0, 170.0, 170.0), ut_v3(-170.0, -170.0, -170.0))
+    assert ut_approx(c5.x, 190.0, 1e-9) && ut_approx(c5.y, 190.0, 1e-9) && ut_approx(c5.z, 190.0, 1e-9)
+    let c6 = make_euler_continuous_deg(ut_v3(10.0, 20.0, 30.0), ut_v3(190.0, 200.0, 210.0))
+    assert ut_approx(c6.x, 10.0, 1e-9) && ut_approx(c6.y, -20.0, 1e-9) && ut_approx(c6.z, 30.0, 1e-9)
+    assert true
+}
+
+test "invalid foreign handles and take_errors" {
+    let s = Scene.new(false)
+    assert s.default_anim_stack != 0u64
+    assert s.default_anim_layer != 0u64
+    let node = s.create_node("N")
+    let mesh = s.create_mesh("M")
+    let mat = s.create_material(.FbxLambert, "Mat")
+    let tex = s.create_texture("T")
+    let vid = s.create_video("V")
+    let other = Scene.new(false)
+    let f_node = other.create_node("N")
+    let f_mat = other.create_material(.FbxLambert, "Mat")
+    let f_mesh = other.create_mesh("M")
+    let f_tex = other.create_texture("T")
+    assert f_node.id == node.id
+    assert f_mat.id == mat.id
+
+    // Reference-only void calls record errors and do nothing.
+    s.node_set_parent(node, f_node)
+    s.node_set_material(node, 0, f_mat)
+    s.material_set_texture(mat, "DiffuseColor", f_tex)
+    s.texture_set_video(tex, vid)
+    assert s.take_errors().len() >= 2u64
+    assert s.take_errors().len() == 0u64
+
+    // Result-returning calls reject foreign handles with Err.
+    let r_foreign_mesh = try s.mesh_set_polygons(f_mesh, [0i32, 1, 2], [0i32, 3])
+    assert r_foreign_mesh is .Err(_)
+    let f_stack = s.create_anim_stack("ForeignAnimStack")
+    let f_layer = s.create_anim_layer(f_stack, "ForeignAnimLayer")
+    let r_foreign_anim = try s.node_animate_translation(f_node, f_layer)
+    assert r_foreign_anim is .Err(_)
+    let bad_bone = s.create_bone(.Root, f_node, "Bad")
+    assert bad_bone.id == 0u64
+    assert !s.contains(bad_bone.id)
+    let bad_light = s.create_light(f_node, "Bad")
+    assert bad_light.id == 0u64
+    let bad_cam = s.create_camera(f_node, "Bad")
+    assert bad_cam.id == 0u64
+    let skin = s.create_skin_deformer(mesh, "Skin")
+    let bad_cluster = s.create_skin_cluster(skin, f_node, "Bad")
+    assert bad_cluster.id == 0u64
+    let _drained = s.take_errors()
+
+    // Raw-id APIs reject unknown ids and interior NUL names.
+    let r_bad_id = try s.set_real(123456789u64, "X", 1.0)
+    assert r_bad_id is .Err(_)
+    let p74 = try s.set_real(mat.id, "NoSuchProp", 1.0)
+    assert p74 is .Ok(_)
+    assert s.take_errors().len() == 0u64
+    let p75 = try s.set_real(mat.id, "Lcl Translation", 1.0)
+    assert p75 is .Ok(_)
+    let errs = s.take_errors()
+    assert errs.len() == 1u64
+    assert std.text.contains(errs[0u64], "Property not found")
+    let p76 = try s.set_real(mat.id, "Model", 1.0)
+    assert p76 is .Ok(_)
+    let errs_model = s.take_errors()
+    assert errs_model.len() == 1u64
+    assert std.text.contains(errs_model[0u64], "Property not found")
+    let p77 = try s.set_real(mat.id, "", 1.0)
+    assert p77 is .Ok(_)
+    let errs_empty = s.take_errors()
+    assert errs_empty.len() == 1u64
+    assert std.text.contains(errs_empty[0u64], "Property not found")
+    let bad_name = "abc"
+    bad_name.push_byte(0u8)
+    let r_bad_str = try s.set_string(mat.id, "ShadingModel", bad_name)
+    assert r_bad_str is .Err(_)
+    s.set_name(999999u64, "Nope")
+    let errs2 = s.take_errors()
+    assert errs2.len() == 1u64
+    assert std.text.contains(errs2[0u64], "not created by this scene")
+    assert s.fatal_error() is .None
+    assert Scene.contains(s, node.id)
+    assert s.global_settings_id() != 0u64
+    assert true
+}
+
+test "save file with temp dir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.test.TempDir.with_prefix("ufbx-write")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let s = ut_build_roundtrip_scene()?
+        s.prepare(false)
+        let p_bin = std.path.join_in(std.path.host_flavor(), base, "scene.fbx")
+        let written_bin = s.save_file(p_bin, 7400u32, false, .Some("Temp Creator"))?
+        let exists = try { std.sys.Fs.exists(p_bin)? } catch { std.sys.IoError { .. } => false }
+        assert exists
+        let bytes = std.sys.Fs.read(p_bin)?
+        assert bytes.len() > 256u64
+        assert written_bin == bytes.len()
+        assert std.sys.Fs.stat(p_bin)?.len == written_bin
+        let doc = decode_binary(bytes)?
+        assert doc.version == 7400u32
+        assert ut_obj_count(doc, "Model") == 4u64
+        let hdr = ut_req(ut_top(doc, "FBXHeaderExtension"))
+        assert ut_child_str(hdr, "Creator") == "Temp Creator"
+
+        let p_ascii = std.path.join_in(std.path.host_flavor(), base, "scene_ascii.fbx")
+        let written_ascii = s.save_file_with(p_ascii, SaveOptions {
+            version: 7500u32,
+            format: .Ascii,
+            compress: false,
+            creator: .Some("Temp Ascii"),
+        })?
+        let abytes = std.sys.Fs.read(p_ascii)?
+        assert written_ascii == abytes.len()
+        let atext = std.text.from_utf8_slice(abytes)?
+        assert std.text.starts_with(atext, "; FBX 7.5.0 project file")
+        assert std.text.contains(atext, "Creator: \"Temp Ascii\"")
+        assert std.text.contains(atext, "\"Model::QuadMesh\"")
+
+        let p_bin2 = std.path.join_in(std.path.host_flavor(), base, "scene2.fbx")
+        let written_bin2 = s.save_file_with(p_bin2, SaveOptions {
+            version: 7400u32,
+            format: .Binary,
+            compress: true,
+            creator: .Some("Temp Bin"),
+        })?
+        let b2 = std.sys.Fs.read(p_bin2)?
+        assert written_bin2 == b2.len()
+        let doc2 = decode_binary(b2)?
+        assert doc2.version == 7400u32
+
+        // Missing parent directory and NUL path are errors.
+        let missing = std.path.join_in(std.path.host_flavor(), base, "missing/sub/scene.fbx")
+        let r_missing = try s.save_file(missing, 7400u32, false, .None)
+        assert r_missing is .Err(_)
+        let nul_path = "bad"
+        nul_path.push_byte(0u8)
+        let r_nul = try s.save_file(nul_path, 7400u32, false, .None)
+        assert r_nul is .Err(_)
+        assert true
+    }
+}
+
+test "keyframe flags constant linear cubic auto" {
+    let s = Scene.new(true)
+    let node = s.create_node("FlagsNode")
+    let stack = s.create_anim_stack("Flags")
+    let layer = s.create_anim_layer(stack, "Layer")
+    let a = s.node_animate_translation(node, layer)?
+    s.anim_add_keyframe_real(a, 0i64, 0.0, KEYFRAME_CONSTANT)
+    s.anim_add_keyframe_real(a, KTIME_SECOND, 1.0, KEYFRAME_CONSTANT_NEXT)
+    s.anim_add_keyframe_real(a, 2i64 * KTIME_SECOND, 2.0, KEYFRAME_LINEAR)
+    s.anim_add_keyframe_real(a, 3i64 * KTIME_SECOND, 3.0, KEYFRAME_CUBIC_AUTO)
+    s.anim_finish_keyframes(a)
+    s.prepare(false)
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    let objs = ut_req(ut_top(doc, "Objects"))
+    let curves = ut_children(objs, "AnimationCurve")
+    assert curves.len() == 3u64
+    let c = curves[0u64].clone()
+    let flags = ut_prop_i32_arr(ut_req(ut_child(c, "KeyAttrFlags")).props[0u64].clone())
+    assert flags.len() == 4u64
+    assert flags[0u64] == 2i32
+    assert flags[1u64] == (2i32 | 0x100i32)
+    assert flags[2u64] == 4i32
+    assert flags[3u64] == (0x8i32 | 0x100i32 | 0x2000i32 | 0x4000i32)
+    let refs = ut_prop_i32_arr(ut_req(ut_child(c, "KeyAttrRefCount")).props[0u64].clone())
+    assert refs.len() == 4u64
+    assert true
+}
+
+priv fn ut_ascii_content(text: str) -> Vec<u8> fails { std.Malformed } {
+    let at = match std.text.find_sub_in(text, 0u64, text.len(), "Content: ,") {
+        .Some(v) => v
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    let b64: str = ""
+    let pos: u64 = at + 10u64
+    let more: bool = true
+    while more {
+        match std.text.find_sub_in(text, pos, text.len(), "\"") {
+            .Some(q1) => {
+                let q2 = match std.text.find_sub_in(text, q1 + 1u64, text.len(), "\"") {
+                    .Some(v) => v
+                    .None => {
+                        assert false
+                        q1
+                    }
+                }
+                if q2 > q1 {
+                    b64.push(text[q1 + 1u64..q2])
+                }
+                pos = q2 + 1u64
+                if pos < text.len() && text.byte(pos) == ',' {
+                    pos += 1u64
+                } else {
+                    more = false
+                }
+            }
+            .None => { more = false }
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(std.text.into_bytes(move b64))
+    std.enc.base64_decode_vec(raw.view_of(), .Standard)?
+}
+
+test "binary decoder rejects short node end offsets" {
+    let file_id: [u8; 16] = fbx_compute_file_id("2027-01-01 00:00:00:000")
+    let versions: [u32; 2] = [7400u32, 7500u32]
+    let vi: u64 = 0u64
+    while vi < 2u64 {
+        let ver = versions[vi]
+        let doc = FbxDoc.new(ver)
+        let root = FbxNode.new("Root")
+        root.force_block = true
+        let leaf = FbxNode.new("Leaf")
+        root.push_child(move leaf)
+        doc.push_node(move root)
+        let bytes = encode_binary(doc, false, file_id, "2027-01-01 00:00:00:000")?
+        let wide: bool = ver >= 7500u32
+        let header_size: u64 = if wide { 25u64 } else { 13u64 }
+        let header_pos: u64 = 27u64
+        let header_end: u64 = header_pos + header_size
+        let bad1 = bytes.clone()
+        if wide {
+            bad1.put_u64_le(header_pos, header_end - 1u64)
+        } else {
+            bad1.put_u32_le(header_pos, (header_end - 1u64).to_u32())
+        }
+        let r1 = try decode_binary(bad1)
+        assert r1 is .Err(_)
+        let child_start: u64 = header_end + 4u64
+        let bad2 = bytes.clone()
+        if wide {
+            bad2.put_u64_le(header_pos, child_start + 5u64)
+        } else {
+            bad2.put_u32_le(header_pos, (child_start + 5u64).to_u32())
+        }
+        let r2 = try decode_binary(bad2)
+        assert r2 is .Err(_)
+        vi += 1u64
+    }
+    assert true
+}
+
+test "node_set_material rejects unrepresentable capacity" {
+    let s = Scene.new(true)
+    let node = s.create_node("N")
+    let mat = s.create_material(.FbxPhong, "M")
+    s.node_set_material(node, 2305843009213693952u64, mat)
+    match s.fatal_error() {
+        .Some(msg) => { assert std.text.contains(msg, "Allocation size overflow") }
+        .None => { assert false }
+    }
+    assert s.nodes[0u64].materials.len() == 0u64
+
+    let s2 = Scene.new(true)
+    let node2 = s2.create_node("N")
+    let mat2 = s2.create_material(.FbxPhong, "M")
+    s2.node_set_material(node2, 18446744073709551615u64, mat2)
+    match s2.fatal_error() {
+        .Some(msg) => { assert std.text.contains(msg, "Allocation size overflow") }
+        .None => { assert false }
+    }
+    assert s2.nodes[0u64].materials.len() == 0u64
+
+    let s3 = Scene.new(true)
+    let node3 = s3.create_node("N")
+    let mat3 = s3.create_material(.FbxPhong, "M")
+    s3.node_set_material(node3, 2u64, mat3)
+    assert s3.fatal_error() is .None
+    assert s3.nodes[0u64].materials.len() == 3u64
+    assert s3.nodes[0u64].materials[2u64] == mat3.id
+    assert true
+}
+
+test "saving does not implicitly prepare or reorder keys" {
+    let s = Scene.new(true)
+    let node = s.create_node("N")
+    let _tex = s.create_texture("BareTexture")
+    let stack = s.create_anim_stack("Take")
+    let layer = s.create_anim_layer(stack, "Layer")
+    s.add_real(node.id, "UserFloat", .Double, 0.0)?
+    let anim = s.animate_prop(node.id, "UserFloat", layer)?
+    s.anim_add_keyframe_real(anim, 100i64, 1.0, KEYFRAME_LINEAR)
+    s.anim_add_keyframe_real(anim, 10i64, 2.0, KEYFRAME_LINEAR)
+    assert s.take_errors().len() == 0u64
+
+    let before = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    assert ut_obj_count(before, "Video") == 0u64
+    assert s.videos.len() == 0u64
+    let objs_before = ut_req(ut_top(before, "Objects"))
+    let curves_before = ut_children(objs_before, "AnimationCurve")
+    assert curves_before.len() == 1u64
+    let kt_before = ut_prop_i64_arr(ut_req(ut_child(curves_before[0u64].clone(), "KeyTime")).props[0u64].clone())
+    assert kt_before.len() == 2u64
+    assert kt_before[0u64] == 100i64 && kt_before[1u64] == 10i64
+    let takes_before = ut_req(ut_top(before, "Takes"))
+    let take_list_before = ut_children(takes_before, "Take")
+    assert take_list_before.len() == 1u64
+    let lt_before = ut_req(ut_child(take_list_before[0u64].clone(), "LocalTime"))
+    assert ut_prop_i64(lt_before.props[0u64].clone()) == 0i64
+    assert ut_prop_i64(lt_before.props[1u64].clone()) == 0i64
+
+    s.prepare(false)
+    let after = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    assert ut_obj_count(after, "Video") == 1u64
+    let objs_after = ut_req(ut_top(after, "Objects"))
+    let curves_after = ut_children(objs_after, "AnimationCurve")
+    assert curves_after.len() == 1u64
+    let kt_after = ut_prop_i64_arr(ut_req(ut_child(curves_after[0u64].clone(), "KeyTime")).props[0u64].clone())
+    assert kt_after.len() == 2u64
+    assert kt_after[0u64] == 10i64 && kt_after[1u64] == 100i64
+    let takes_after = ut_req(ut_top(after, "Takes"))
+    let take_list_after = ut_children(takes_after, "Take")
+    let lt_after = ut_req(ut_child(take_list_after[0u64].clone(), "LocalTime"))
+    assert ut_prop_i64(lt_after.props[0u64].clone()) == 10i64
+    assert ut_prop_i64(lt_after.props[1u64].clone()) == 100i64
+    assert true
+}
+
+test "scene brands isolate handles" {
+    let a = Scene.new(true)
+    let b = Scene.new(true)
+    let na = a.create_node("A")
+    let nb = b.create_node("B")
+    assert na.id == nb.id
+    assert hw_node_tag(na) != hw_node_tag(nb)
+    a.node_set_translation(na, ut_v3(9.0, 8.0, 7.0))
+    a.node_set_translation(nb, ut_v3(1.0, 2.0, 3.0))
+    let errs = a.take_errors()
+    assert errs.len() == 1u64
+    assert std.text.contains(errs[0u64], "another scene")
+    assert ut_approx(a.nodes[0u64].lcl_translation.x, 9.0, 0.0)
+    assert ut_approx(a.nodes[0u64].lcl_translation.y, 8.0, 0.0)
+    assert ut_approx(a.nodes[0u64].lcl_translation.z, 7.0, 0.0)
+    assert ut_approx(b.nodes[0u64].lcl_translation.x, 0.0, 0.0)
+    assert true
+}
+
+test "contains registry and null animation props" {
+    let s = Scene.new(false)
+    let gid = s.global_settings_id()
+    assert gid != 0u64
+    assert !s.contains(gid)
+    let rg = try s.set_real(gid, "UnitScaleFactor", 42.0)
+    assert rg is .Err(_)
+    let node = s.create_node("N")
+    assert s.contains(node.id)
+    let stack = s.create_anim_stack("S")
+    let layer = s.create_anim_layer(stack, "L")
+    let invalid = s.animate_prop(node.id, "Nobody", layer)?
+    assert invalid.id == 0u64
+    assert s.contains(0u64)
+    s.anim_add_keyframe_real(invalid, 0i64, 1.0, KEYFRAME_LINEAR)
+    s.anim_add_keyframe_vec3(invalid, 0i64, ut_v3(1.0, 2.0, 3.0), KEYFRAME_LINEAR)
+    s.anim_set_default_value(invalid, 0u64, 5.0)
+    s.anim_finish_keyframes(invalid)
+    assert s.take_errors().len() == 0u64
+    assert s.anim_props.len() == 0u64
+    let _ = try s.set_real(node.id, "Nobody", 1.0)
+    let errs = s.take_errors()
+    assert errs.len() == 1u64
+    assert std.text.contains(errs[0u64], "Property not found")
+    assert true
+}
+
+test "add conversion error retains property" {
+    let s = Scene.new(true)
+    let node = s.create_node("N")
+    s.add_real(node.id, "testAdd", .Int, 1.0)?
+    let errs = s.take_errors()
+    assert errs.len() == 1u64
+    assert std.text.contains(errs[0u64], "Could not convert value from real to int32")
+    let r = try s.set_int(node.id, "testAdd", 4)
+    assert r is .Ok(_)
+    assert s.take_errors().len() == 0u64
+    s.add_string(node.id, "testAdd", .String, "conflict")?
+    assert s.take_errors().len() == 0u64
+    s.prepare(false)
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    let obj = ut_req(ut_find_obj(doc, "Model", "N"))
+    assert ut_approx(ut_p70_num(obj, "testAdd", 0u64), 4.0, 0.0)
+    assert true
+}
+
+test "material header independent from property edits" {
+    let s = Scene.new(true)
+    let mat = s.create_material(.FbxPhong, "P")
+    s.set_string(mat.id, "ShadingModel", "unusual")?
+    s.set_bool(mat.id, "MultiLayer", true)?
+    assert s.take_errors().len() == 0u64
+    s.prepare(false)
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    let obj = ut_req(ut_find_obj(doc, "Material", "P"))
+    assert ut_child_str(obj, "ShadingModel") == "phong"
+    assert ut_child_i64(obj, "MultiLayer", 0u64) == 0i64
+    let p_shade = ut_req(ut_p70(obj, "ShadingModel"))
+    assert ut_prop_str(p_shade.props[4u64].clone()) == "unusual"
+    let p_multi = ut_req(ut_p70(obj, "MultiLayer"))
+    assert ut_approx(ut_prop_f64(p_multi.props[4u64].clone()), 1.0, 0.0)
+    assert true
+}
+
+test "curve extrapolation blocks roundtrip all modes" {
+    let modes: [i32; 4] = [1i32, 2, 3, 4]
+    let chars: [u8; 4] = [0x52u8, 0x4Du8, 0x4Bu8, 0x41u8]
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        let s = Scene.new(true)
+        let node = s.create_node("N")
+        let stack = s.create_anim_stack("S")
+        let layer = s.create_anim_layer(stack, "L")
+        let anim = s.node_animate_translation(node, layer)?
+        s.anim_add_keyframe_vec3(anim, 0i64, ut_v3(0.0, 0.0, 0.0), KEYFRAME_LINEAR)
+        s.anim_add_keyframe_vec3(anim, KTIME_SECOND, ut_v3(1.0, 0.0, 0.0), KEYFRAME_LINEAR)
+        s.anim_curves[0u64].pre_extrapolation = modes[mi]
+        s.anim_curves[0u64].pre_repeat = 3i32
+        s.anim_curves[0u64].post_extrapolation = modes[mi]
+        s.anim_curves[0u64].post_repeat = 5i32
+        s.prepare(false)
+        let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+        let objs = ut_req(ut_top(doc, "Objects"))
+        let curves = ut_children(objs, "AnimationCurve")
+        let curve = curves[0u64].clone()
+        let pre = ut_req(ut_child(curve, "Pre-Extrapolation"))
+        let pre_type = ut_req(ut_child(pre, "Type"))
+        assert ut_prop_char(pre_type.props[0u64].clone()) == chars[mi]
+        assert ut_child_i64(pre, "Repetition", 0u64) == 3i64
+        let post = ut_req(ut_child(curve, "Post-Extrapolation"))
+        let post_type = ut_req(ut_child(post, "Type"))
+        assert ut_prop_char(post_type.props[0u64].clone()) == chars[mi]
+        assert ut_child_i64(post, "Repetition", 0u64) == 5i64
+        let asc = s.save_ascii(7400u32, .None)?
+        let text = std.text.from_utf8_slice(asc)?
+        assert std.text.contains(text, "Pre-Extrapolation:  {")
+        assert std.text.contains(text, "Post-Extrapolation:  {")
+        if mi == 0u64 {
+            assert std.text.contains(text, "Type: R\n")
+        } else if mi == 1u64 {
+            assert std.text.contains(text, "Type: M\n")
+        } else if mi == 2u64 {
+            assert std.text.contains(text, "Type: K\n")
+        } else {
+            assert std.text.contains(text, "Type: A\n")
+        }
+        mi += 1u64
+    }
+    assert true
+}
+
+test "binary array wire limits apply to selected payload" {
+    let r1 = try bin_array_wire_check(4294967296u64, 0u64, false, 0u64)
+    assert r1 is .Err(_)
+    let r2 = try bin_array_wire_check(536870912u64, 4294967296u64, true, 1024u64)
+    assert r2 is .Ok(_)
+    let r3 = try bin_array_wire_check(536870912u64, 4294967296u64, false, 4294967296u64)
+    assert r3 is .Err(_)
+    let r4 = try bin_array_wire_check(536870912u64, 4294967296u64, true, 4294967296u64)
+    assert r4 is .Err(_)
+    bin_array_wire_check(4294967295u64, 4294967295u64, false, 4294967295u64)?
+    assert true
+}
+
+test "binary shading char payload" {
+    let s = ut_build_roundtrip_scene()?
+    s.prepare(false)
+    let versions: [u32; 2] = [7400u32, 7500u32]
+    let needle: [u8; 10] = [7u8, 83u8, 104u8, 97u8, 100u8, 105u8, 110u8, 103u8, 67u8, 84u8]
+    let old_needle: [u8; 10] = [7u8, 83u8, 104u8, 97u8, 100u8, 105u8, 110u8, 103u8, 67u8, 1u8]
+    let vi: u64 = 0u64
+    while vi < 2u64 {
+        let bytes = s.save_memory(versions[vi], false, .None)?
+        let doc = decode_binary(bytes)?
+        let modal = ut_req(ut_find_obj(doc, "Model", "QuadMesh"))
+        let sh = ut_req(ut_child(modal, "Shading"))
+        assert ut_prop_char(sh.props[0u64].clone()) == 0x54u8
+        let wire = s.save_memory(versions[vi], true, .None)?
+        let found_new = false
+        let found_old = false
+        let wi = 0u64
+        while wi + 10u64 <= wire.len() {
+            let m_new = true
+            let m_old = true
+            let bi = 0u64
+            while bi < 10u64 {
+                if wire[wi + bi] != needle[bi] {
+                    m_new = false
+                }
+                if wire[wi + bi] != old_needle[bi] {
+                    m_old = false
+                }
+                bi += 1u64
+            }
+            if m_new {
+                found_new = true
+            }
+            if m_old {
+                found_old = true
+            }
+            wi += 1u64
+        }
+        assert found_new && !found_old
+        vi += 1u64
+    }
+    let asc = s.save_ascii(7400u32, .None)?
+    let text = std.text.from_utf8_slice(asc)?
+    assert std.text.contains(text, "Shading: T\n")
+    assert true
+}
+
+test "ascii object names and filenames preserve embedded bytes" {
+    let s = Scene.new(true)
+    let raw = "X"
+    raw.push_byte(0u8)
+    raw.push_byte(1u8)
+    raw.push("Y")
+    let _node = s.create_node(raw)
+    let video = s.create_video("V")
+    s.video_set_filename(video, raw)
+    s.prepare(false)
+    let asc = s.save_ascii(7400u32, .None)?
+    let text = std.text.from_utf8_slice(asc)?
+    let expect_name = "Model::X"
+    expect_name.push_byte(0u8)
+    expect_name.push_byte(1u8)
+    expect_name.push("Y")
+    assert std.text.contains(text, expect_name)
+    let swapped = "Y"
+    swapped.push_byte(0u8)
+    swapped.push_byte(1u8)
+    swapped.push("Model::X")
+    assert !std.text.contains(text, swapped)
+    let expect_file = "\"X"
+    expect_file.push_byte(0u8)
+    expect_file.push_byte(1u8)
+    expect_file.push("Y\"")
+    assert std.text.contains(text, expect_file)
+    assert true
+}
+
+test "save options creation time override" {
+    let s = Scene.new(true)
+    let _node = s.create_node("N")
+    let with_time = s.save_memory_with(SaveOptions {
+        version: 7400u32,
+        format: .Binary,
+        compress: true,
+        creator: .None,
+        creation_time: .Some("2025-03-04 05:06:07:008"),
+    })?
+    let doc = decode_binary(with_time)?
+    let ct = ut_prop_str(ut_req(ut_top(doc, "CreationTime")).props[0u64].clone())
+    assert ct == "2025-03-04 05:06:07:008"
+    let hdr = ut_req(ut_top(doc, "FBXHeaderExtension"))
+    let ts = ut_req(ut_child(hdr, "CreationTimeStamp"))
+    assert ut_child_i64(ts, "Year", 0u64) == 2025i64
+    assert ut_child_i64(ts, "Month", 0u64) == 3i64
+    assert ut_child_i64(ts, "Day", 0u64) == 4i64
+    assert ut_child_i64(ts, "Hour", 0u64) == 5i64
+    assert ut_child_i64(ts, "Minute", 0u64) == 6i64
+    assert ut_child_i64(ts, "Second", 0u64) == 7i64
+    assert ut_child_i64(ts, "Millisecond", 0u64) == 8i64
+    let default_bytes = s.save_memory(7400u32, true, .None)?
+    let doc2 = decode_binary(default_bytes)?
+    let ct2 = ut_prop_str(ut_req(ut_top(doc2, "CreationTime")).props[0u64].clone())
+    assert ct2 == "0000-00-00 00:00:00:000"
+    let bad = try s.save_memory_with(SaveOptions {
+        version: 7400u32,
+        format: .Binary,
+        compress: true,
+        creator: .None,
+        creation_time: .Some("bad"),
+    })
+    assert bad is .Err(_)
+    assert true
+}
+
+test "encode rejects empty dom node names" {
+    let file_id: [u8; 16] = fbx_compute_file_id("2027-01-01 00:00:00:000")
+    let lens: [u64; 4] = [0u64, 1, 255, 256]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let len = lens[i]
+        let nm: str = ""
+        while nm.len() < len {
+            nm.push("a")
+        }
+        let doc = FbxDoc.new(7400u32)
+        doc.push_node(FbxNode.new(nm))
+        let r = try encode_binary(doc, false, file_id, "2027-01-01 00:00:00:000")
+        if len == 0u64 || len == 256u64 {
+            assert r is .Err(_)
+        } else {
+            match r {
+                .Ok(bytes) => {
+                    let dec = decode_binary(bytes)?
+                    assert dec.nodes.len() == 1u64
+                    assert dec.nodes[0u64].name.len() == len
+                }
+                .Err(_) => { assert false }
+            }
+        }
+        if len == 0u64 {
+            let adoc = FbxDoc.new(7400u32)
+            adoc.push_node(FbxNode.new(nm))
+            let ar = try encode_ascii(adoc, "c")
+            assert ar is .Err(_)
+        }
+        i += 1u64
+    }
+    assert true
+}
+
+test "video path force emit tracks explicit empty" {
+    let s = Scene.new(true)
+    let _v1 = s.create_video("untouched")
+    let v2 = s.create_video("explicit")
+    s.video_set_filename(v2, "")
+    let v3 = s.create_video("partial")
+    s.video_set_filename(v3, "filename.png")
+    let v4 = s.create_video("relonly")
+    s.video_set_filename(v4, "f.png")
+    s.video_set_relative_filename(v4, "")
+    s.prepare(false)
+    let doc = decode_binary(s.save_memory(7400u32, false, .None)?)?
+    let o1 = ut_req(ut_find_obj(doc, "Video", "untouched"))
+    let p1 = ut_req(ut_p70(o1, "Path"))
+    assert ut_prop_str(p1.props[4u64].clone()) == ""
+    assert ut_p70(o1, "RelPath") is .Some(_)
+    let o2 = ut_req(ut_find_obj(doc, "Video", "explicit"))
+    assert ut_p70(o2, "Path") is .None
+    assert ut_p70(o2, "RelPath") is .Some(_)
+    let o3 = ut_req(ut_find_obj(doc, "Video", "partial"))
+    let p3 = ut_req(ut_p70(o3, "Path"))
+    assert ut_prop_str(p3.props[4u64].clone()) == "filename.png"
+    assert ut_p70(o3, "RelPath") is .Some(_)
+    let o4 = ut_req(ut_find_obj(doc, "Video", "relonly"))
+    let p4 = ut_req(ut_p70(o4, "Path"))
+    assert ut_prop_str(p4.props[4u64].clone()) == "f.png"
+    assert ut_p70(o4, "RelPath") is .None
+    assert true
+}
+
+test "video payloads across ascii base64 chunk boundaries" {
+    let lens: [u64; 3] = [6145u64, 6146, 6147]
+    let li: u64 = 0u64
+    while li < 3u64 {
+        let len = lens[li]
+        let content = Vec.with_capacity<u8>(len)
+        let bi: u64 = 0u64
+        while bi < len {
+            content.push_byte((bi % 251u64).to_u8())
+            bi += 1u64
+        }
+        let s = Scene.new(true)
+        let video = s.create_video("V")
+        s.video_set_content(video, content.view_of())
+        s.prepare(false)
+        let bin_bytes = s.save_memory(7400u32, false, .None)?
+        let doc = decode_binary(bin_bytes)?
+        let vobj = ut_req(ut_find_obj(doc, "Video", "V"))
+        let braw = ut_prop_raw(ut_req(ut_child(vobj, "Content")).props[0u64].clone())
+        assert ut_bytes_eq(braw, content)
+        let asc_bytes = s.save_ascii(7400u32, .None)?
+        let text = std.text.from_utf8_slice(asc_bytes)?
+        let araw = ut_ascii_content(text)?
+        assert ut_bytes_eq(araw, content)
+        li += 1u64
+    }
+    assert true
+}

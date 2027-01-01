@@ -1,0 +1,2082 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.jv
+
+// JSON value construction, access, parameter validation, error helpers, hashing,
+// half-float conversion and packed binary readers/writers.
+
+// ---------------------------------------------------------------------------
+// JSON value constructors
+// ---------------------------------------------------------------------------
+
+pub fn null_v() -> std.json.Value {
+    .Null
+}
+
+pub fn bool_v(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn str_v(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn i64_v(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn i32_v(n: i32) -> std.json.Value {
+    std.json.Value.from_i64(n.to_i64())
+}
+
+pub fn u64_v(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn u32_v(n: u32) -> std.json.Value {
+    std.json.Value.from_u64(n.to_u64())
+}
+
+pub fn f64_v(x: f64) -> std.json.Value {
+    if std.f64.is_finite(x) {
+        std.json.Value.from_f64(x)
+    } else {
+        .Null
+    }
+}
+
+pub fn f32_v(x: f32) -> std.json.Value {
+    if std.f32.is_finite(x) {
+        .Number { value: std.json.Number { text: std.json.encode(x) } }
+    } else {
+        .Null
+    }
+}
+
+pub fn opt_str_v(o: Option<str>) -> std.json.Value {
+    match o {
+        .Some(s) => .Str { value: s.clone() },
+        .None => .Null
+    }
+}
+
+pub fn opt_u64_v(o: Option<u64>) -> std.json.Value {
+    match o {
+        .Some(n) => std.json.Value.from_u64(n),
+        .None => .Null
+    }
+}
+
+pub fn opt_i64_v(o: Option<i64>) -> std.json.Value {
+    match o {
+        .Some(n) => std.json.Value.from_i64(n),
+        .None => .Null
+    }
+}
+
+pub fn opt_f64_v(o: Option<f64>) -> std.json.Value {
+    match o {
+        .Some(x) => f64_v(x),
+        .None => .Null
+    }
+}
+
+pub fn opt_bool_v(o: Option<bool>) -> std.json.Value {
+    match o {
+        .Some(b) => .Bool { value: b },
+        .None => .Null
+    }
+}
+
+pub fn obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn arr() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn list_v(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut out, items[i].clone())
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn str_list_v(items: [str]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut out, .Str { value: items[i].clone() })
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f64_list_v(items: [f64]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut out, f64_v(items[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f32_list_v(items: [f32]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut out, f32_v(items[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn i32_list_v(items: [i32]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut out, i32_v(items[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn u32_list_v(items: [u32]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut out, u32_v(items[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f32_2_v(a: [f32; 2]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < 2u64 {
+        std.buf.push(mut out, f32_v(a[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f32_3_v(a: [f32; 3]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < 3u64 {
+        std.buf.push(mut out, f32_v(a[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f32_4_v(a: [f32; 4]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < 4u64 {
+        std.buf.push(mut out, f32_v(a[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f64_2_v(a: [f64; 2]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < 2u64 {
+        std.buf.push(mut out, f64_v(a[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f64_3_v(a: [f64; 3]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < 3u64 {
+        std.buf.push(mut out, f64_v(a[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn f64_4_v(a: [f64; 4]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < 4u64 {
+        std.buf.push(mut out, f64_v(a[i]))
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+pub fn parse(text: str) -> Result<std.json.Value, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid JSON")
+    }
+}
+
+pub fn parse_bytes(bytes: [u8]) -> Result<std.json.Value, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    match parsed {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid JSON")
+    }
+}
+
+pub fn encode(v: std.json.Value) -> str {
+    std.json.encode(v)
+}
+
+pub fn encode_sorted(v: std.json.Value) -> str {
+    ba_protocol.json_encode_sorted(v)
+}
+
+pub fn encode_pretty(v: std.json.Value) -> str {
+    ba_protocol.json_encode_pretty(v)
+}
+
+// ---------------------------------------------------------------------------
+// JSON readers and mutators
+// ---------------------------------------------------------------------------
+
+pub fn get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    ba_protocol.json_obj_get(v, k)
+}
+
+pub fn get_or_null(v: std.json.Value, k: str) -> std.json.Value {
+    match ba_protocol.json_obj_get(v, k) {
+        .Some(x) => x,
+        .None => .Null
+    }
+}
+
+pub fn has(v: std.json.Value, k: str) -> bool {
+    match v.get_view(k) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+pub fn has_non_null(v: std.json.Value, k: str) -> bool {
+    match v.get_view(k) {
+        .Some(x) => !x.is_null(),
+        .None => false
+    }
+}
+
+pub fn set(mut v: std.json.Value, k: str, move val: std.json.Value) {
+    ba_protocol.json_obj_set(mut v, k, val)
+}
+
+pub fn set_opt(mut v: std.json.Value, k: str, move val: Option<std.json.Value>) {
+    match val {
+        .Some(x) => ba_protocol.json_obj_set(mut v, k, x),
+        .None => ba_protocol.json_obj_remove(mut v, k)
+    }
+}
+
+pub fn remove(mut v: std.json.Value, k: str) {
+    ba_protocol.json_obj_remove(mut v, k)
+}
+
+pub fn push(mut v: std.json.Value, move item: std.json.Value) {
+    ba_protocol.json_arr_push(mut v, item)
+}
+
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    ba_protocol.json_obj_keys(v)
+}
+
+pub fn keys_sorted(v: std.json.Value) -> Vec<str> {
+    let ks = ba_protocol.json_obj_keys(v)
+    sort_strs(mut ks)
+    ks
+}
+
+pub fn entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    if v is .Object { keys, values } {
+        let n: u64 = keys.len()
+        if values.len() < n {
+            n = values.len()
+        }
+        let i: u64 = 0
+        while i < n {
+            out.push((keys[i].clone(), values[i].clone()))
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            out.push(items[i].clone())
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn str_at(v: std.json.Value, k: str) -> Option<str> {
+    ba_protocol.json_str(v, k)
+}
+
+pub fn bool_at(v: std.json.Value, k: str) -> Option<bool> {
+    ba_protocol.json_bool(v, k)
+}
+
+pub fn bool_or(v: std.json.Value, k: str, fallback: bool) -> bool {
+    match bool_at(v, k) {
+        .Some(x) => x,
+        .None => fallback
+    }
+}
+
+pub fn i64_at(v: std.json.Value, k: str) -> Option<i64> {
+    ba_protocol.json_i64(v, k)
+}
+
+pub fn i64_or(v: std.json.Value, k: str, fallback: i64) -> i64 {
+    match i64_at(v, k) {
+        .Some(x) => x,
+        .None => fallback
+    }
+}
+
+pub fn i32_at(v: std.json.Value, k: str) -> Option<i32> {
+    match ba_protocol.json_i64(v, k) {
+        .Some(n) => {
+            if n >= -2147483648i64 && n <= 2147483647i64 {
+                .Some(n.to_i32())
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+pub fn i32_or(v: std.json.Value, k: str, fallback: i32) -> i32 {
+    match i32_at(v, k) {
+        .Some(x) => x,
+        .None => fallback
+    }
+}
+
+pub fn u64_at(v: std.json.Value, k: str) -> Option<u64> {
+    ba_protocol.json_u64(v, k)
+}
+
+pub fn u64_or(v: std.json.Value, k: str, fallback: u64) -> u64 {
+    match u64_at(v, k) {
+        .Some(x) => x,
+        .None => fallback
+    }
+}
+
+pub fn u32_at(v: std.json.Value, k: str) -> Option<u32> {
+    match ba_protocol.json_u64(v, k) {
+        .Some(n) => {
+            if n <= 4294967295u64 {
+                .Some(n.to_u32())
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+pub fn u32_or(v: std.json.Value, k: str, fallback: u32) -> u32 {
+    match u32_at(v, k) {
+        .Some(x) => x,
+        .None => fallback
+    }
+}
+
+pub fn f64_at(v: std.json.Value, k: str) -> Option<f64> {
+    match ba_protocol.json_f64(v, k) {
+        .Some(x) => {
+            if std.f64.is_finite(x) {
+                .Some(x)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+pub fn f64_or(v: std.json.Value, k: str, fallback: f64) -> f64 {
+    match f64_at(v, k) {
+        .Some(x) => x,
+        .None => fallback
+    }
+}
+
+pub fn f32_at(v: std.json.Value, k: str) -> Option<f32> {
+    match f64_at(v, k) {
+        .Some(x) => {
+            let y: f32 = x.to_f32()
+            if std.f32.is_finite(y) {
+                .Some(y)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+pub fn f32_or(v: std.json.Value, k: str, fallback: f32) -> f32 {
+    match f32_at(v, k) {
+        .Some(x) => x,
+        .None => fallback
+    }
+}
+
+pub fn str_or(v: std.json.Value, k: str, fallback: str) -> str {
+    match str_at(v, k) {
+        .Some(s) => s,
+        .None => fallback.clone()
+    }
+}
+
+pub fn eq_val(a: std.json.Value, b: std.json.Value) -> bool {
+    std.Eq.eq(a, b)
+}
+
+pub fn deep_merge(mut dst: std.json.Value, src: std.json.Value) {
+    ba_protocol.json_deep_merge(mut dst, src)
+}
+
+// ---------------------------------------------------------------------------
+// CommandError constructors
+// ---------------------------------------------------------------------------
+
+pub fn err(code: ba_protocol.ErrorCode, msg: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(code, msg)
+}
+
+pub fn err_hint(code: ba_protocol.ErrorCode, msg: str, hint: str) -> ba_protocol.CommandError {
+    let e = ba_protocol.CommandError.new(code, msg)
+    e.with_hint(hint)
+}
+
+pub fn err_val(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.ValidationError, msg)
+}
+
+pub fn err_val_hint(msg: str, hint: str) -> ba_protocol.CommandError {
+    err_hint(ba_protocol.ErrorCode.ValidationError, msg, hint)
+}
+
+pub fn err_not_found(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.NotFound, msg)
+}
+
+pub fn err_not_found_hint(msg: str, hint: str) -> ba_protocol.CommandError {
+    err_hint(ba_protocol.ErrorCode.NotFound, msg, hint)
+}
+
+pub fn err_state(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.InvalidState, msg)
+}
+
+pub fn err_state_hint(msg: str, hint: str) -> ba_protocol.CommandError {
+    err_hint(ba_protocol.ErrorCode.InvalidState, msg, hint)
+}
+
+pub fn err_blender(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.BlenderError, msg)
+}
+
+pub fn err_blender_hint(msg: str, hint: str) -> ba_protocol.CommandError {
+    err_hint(ba_protocol.ErrorCode.BlenderError, msg, hint)
+}
+
+pub fn err_internal(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.InternalError, msg)
+}
+
+pub fn err_cancelled(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.JobCancelled, msg)
+}
+
+pub fn err_script(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.ScriptError, msg)
+}
+
+pub fn err_script_hint(msg: str, hint: str) -> ba_protocol.CommandError {
+    err_hint(ba_protocol.ErrorCode.ScriptError, msg, hint)
+}
+
+pub fn err_driver(msg: str) -> ba_protocol.CommandError {
+    err(ba_protocol.ErrorCode.DriverUnsafe, msg)
+}
+
+pub fn err_unknown_cmd(cmd: str) -> ba_protocol.CommandError {
+    err_hint(
+        ba_protocol.ErrorCode.UnknownCommand,
+        "Unknown command '${cmd}'",
+        "Run 'ba commands' to list commands or 'ba search <term>' to find one by description."
+    )
+}
+
+pub fn err_not_registered(cmd: str) -> ba_protocol.CommandError {
+    err_hint(
+        ba_protocol.ErrorCode.UnknownCommand,
+        "Command '${cmd}' is not registered",
+        "Run 'ba commands' to list available commands."
+    )
+}
+
+pub fn io_kind_str(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .NotEmpty => "Directory not empty (os error 39)",
+        .TimedOut => "Timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "Unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error 11)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Other { code } => "Operation failed (os error ${code})"
+    }
+}
+
+pub fn err_io(what: str, path: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    err_internal("${what} '${path}': ${io_kind_str(e.kind)}")
+}
+
+pub fn with_rollback_error(move e: ba_protocol.CommandError, rollback: str) -> ba_protocol.CommandError {
+    if rollback.len() == 0u64 {
+        return e
+    }
+    let msg: str = if e.message.len() == 0u64 {
+        "rollback failed: ${rollback}"
+    } else {
+        "${e.message}; rollback failed: ${rollback}"
+    }
+    ba_protocol.CommandError {
+        code: e.code,
+        message: msg,
+        fix_hint: e.fix_hint,
+        details: e.details
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validated parameter extractors
+// ---------------------------------------------------------------------------
+
+pub fn text_opt(p: std.json.Value, k: str) -> Result<Option<str>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<str> = .None
+        return .Ok(out)
+    }
+    match str_at(p, k) {
+        .Some(s) => {
+            let t: str = std.text.trim(s)
+            if t.len() == 0u64 {
+                let out: Option<str> = .None
+                .Ok(out)
+            } else {
+                let out: Option<str> = .Some(t)
+                .Ok(out)
+            }
+        },
+        .None => .Err(err_val("params.${k}: expected a string"))
+    }
+}
+
+pub fn text_req(p: std.json.Value, k: str, hint: str) -> Result<str, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val_hint("params.${k}: missing required parameter", hint))
+    }
+    match str_at(p, k) {
+        .Some(s) => {
+            let t: str = std.text.trim(s)
+            if t.len() == 0u64 {
+                return .Err(err_val_hint("params.${k}: must not be empty", hint))
+            }
+            .Ok(t)
+        },
+        .None => .Err(err_val_hint("params.${k}: expected a string", hint))
+    }
+}
+
+pub fn name_req(p: std.json.Value, k: str, hint: str) -> Result<str, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val_hint("params.${k}: missing required parameter", hint))
+    }
+    match str_at(p, k) {
+        .Some(s) => {
+            let t: str = std.text.trim(s)
+            if t.len() == 0u64 {
+                return .Err(err_val_hint("params.${k}: must not be blank", hint))
+            }
+            .Ok(s)
+        },
+        .None => .Err(err_val_hint("params.${k}: expected a string", hint))
+    }
+}
+
+pub fn flag(p: std.json.Value, k: str, fallback: bool) -> Result<bool, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Ok(fallback)
+    }
+    match bool_at(p, k) {
+        .Some(b) => .Ok(b),
+        .None => .Err(err_val("params.${k}: expected a boolean"))
+    }
+}
+
+pub fn names(p: std.json.Value, k: str) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let out = Vec.new<str>()
+    if !has_non_null(p, k) {
+        return .Ok(out)
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => {
+            return .Ok(out)
+        }
+    }
+    if v is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            match items[i].as_str() {
+                .Some(s) => {
+                    let t: str = std.text.trim(s)
+                    if t.len() == 0u64 {
+                        return .Err(err_val("params.${k}: names must not be blank"))
+                    }
+                    out.push(s)
+                },
+                .None => return .Err(err_val("params.${k}: expected an array of non-empty strings"))
+            }
+            i = i + 1u64
+        }
+        return .Ok(out)
+    }
+    .Err(err_val("params.${k}: expected an array of strings"))
+}
+
+pub fn req_i32(p: std.json.Value, k: str) -> Result<i32, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val("params.${k}: missing required parameter"))
+    }
+    match i32_at(p, k) {
+        .Some(n) => .Ok(n),
+        .None => .Err(err_val("params.${k}: expected a 32-bit integer"))
+    }
+}
+
+pub fn opt_i32(p: std.json.Value, k: str) -> Result<Option<i32>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<i32> = .None
+        return .Ok(out)
+    }
+    match i32_at(p, k) {
+        .Some(n) => {
+            let out: Option<i32> = .Some(n)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected a 32-bit integer"))
+    }
+}
+
+pub fn req_i64(p: std.json.Value, k: str) -> Result<i64, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val("params.${k}: missing required parameter"))
+    }
+    match i64_at(p, k) {
+        .Some(n) => .Ok(n),
+        .None => .Err(err_val("params.${k}: expected a 64-bit integer"))
+    }
+}
+
+pub fn opt_i64(p: std.json.Value, k: str) -> Result<Option<i64>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<i64> = .None
+        return .Ok(out)
+    }
+    match i64_at(p, k) {
+        .Some(n) => {
+            let out: Option<i64> = .Some(n)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected a 64-bit integer"))
+    }
+}
+
+pub fn opt_u32(p: std.json.Value, k: str) -> Result<Option<u32>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<u32> = .None
+        return .Ok(out)
+    }
+    match u32_at(p, k) {
+        .Some(n) => {
+            let out: Option<u32> = .Some(n)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected a 32-bit unsigned integer"))
+    }
+}
+
+pub fn opt_u64(p: std.json.Value, k: str) -> Result<Option<u64>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<u64> = .None
+        return .Ok(out)
+    }
+    match u64_at(p, k) {
+        .Some(n) => {
+            let out: Option<u64> = .Some(n)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected a 64-bit unsigned integer"))
+    }
+}
+
+pub fn req_f64(p: std.json.Value, k: str) -> Result<f64, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val("params.${k}: missing required parameter"))
+    }
+    match f64_at(p, k) {
+        .Some(x) => .Ok(x),
+        .None => .Err(err_val("params.${k}: expected a finite number"))
+    }
+}
+
+pub fn opt_f64(p: std.json.Value, k: str) -> Result<Option<f64>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<f64> = .None
+        return .Ok(out)
+    }
+    match f64_at(p, k) {
+        .Some(x) => {
+            let out: Option<f64> = .Some(x)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected a finite number"))
+    }
+}
+
+pub fn opt_f32(p: std.json.Value, k: str) -> Result<Option<f32>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<f32> = .None
+        return .Ok(out)
+    }
+    match f32_at(p, k) {
+        .Some(x) => {
+            let out: Option<f32> = .Some(x)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected a finite number"))
+    }
+}
+
+priv fn jv_f64_triple(v: std.json.Value) -> Option<[f64; 3]> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                return .None
+            }
+            let out: [f64; 3] = [0.0f64; 3]
+            let i: u64 = 0
+            while i < 3u64 {
+                match items[i].as_f64() {
+                    .Some(x) => {
+                        if !std.f64.is_finite(x) {
+                            return .None
+                        }
+                        out[i] = x
+                    },
+                    .None => return .None
+                }
+                i = i + 1u64
+            }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+priv fn jv_f32_triple(v: std.json.Value) -> Option<[f32; 3]> {
+    match jv_f64_triple(v) {
+        .Some(a) => {
+            let out: [f32; 3] = [0.0f32; 3]
+            let i: u64 = 0
+            while i < 3u64 {
+                let y: f32 = a[i].to_f32()
+                if !std.f32.is_finite(y) {
+                    return .None
+                }
+                out[i] = y
+                i = i + 1u64
+            }
+            .Some(out)
+        },
+        .None => .None
+    }
+}
+
+pub fn opt_f64_3(p: std.json.Value, k: str) -> Result<Option<[f64; 3]>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<[f64; 3]> = .None
+        return .Ok(out)
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => {
+            let out: Option<[f64; 3]> = .None
+            return .Ok(out)
+        }
+    }
+    match jv_f64_triple(v) {
+        .Some(a) => {
+            let out: Option<[f64; 3]> = .Some(a)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected an array of 3 finite numbers"))
+    }
+}
+
+pub fn opt_f32_3(p: std.json.Value, k: str) -> Result<Option<[f32; 3]>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<[f32; 3]> = .None
+        return .Ok(out)
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => {
+            let out: Option<[f32; 3]> = .None
+            return .Ok(out)
+        }
+    }
+    match jv_f32_triple(v) {
+        .Some(a) => {
+            let out: Option<[f32; 3]> = .Some(a)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected an array of 3 finite numbers"))
+    }
+}
+
+pub fn req_f64_3(p: std.json.Value, k: str) -> Result<[f64; 3], ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val("params.${k}: missing required parameter"))
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => return .Err(err_val("params.${k}: missing required parameter"))
+    }
+    match jv_f64_triple(v) {
+        .Some(a) => .Ok(a),
+        .None => .Err(err_val("params.${k}: expected an array of 3 finite numbers"))
+    }
+}
+
+pub fn opt_i32_list(p: std.json.Value, k: str) -> Result<Option<Vec<i32>>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<Vec<i32>> = .None
+        return .Ok(out)
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => {
+            let out: Option<Vec<i32>> = .None
+            return .Ok(out)
+        }
+    }
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<i32>(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                match items[i].as_i64() {
+                    .Some(n) => {
+                        if n < -2147483648i64 || n > 2147483647i64 {
+                            return .Err(err_val("params.${k}: expected an array of 32-bit integers"))
+                        }
+                        out.push(n.to_i32())
+                    },
+                    .None => return .Err(err_val("params.${k}: expected an array of 32-bit integers"))
+                }
+                i = i + 1u64
+            }
+            let res: Option<Vec<i32>> = .Some(out)
+            .Ok(res)
+        },
+        _ => .Err(err_val("params.${k}: expected an array of 32-bit integers"))
+    }
+}
+
+priv fn jv_f64_list_from(v: std.json.Value) -> Option<Vec<f64>> {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<f64>(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                match items[i].as_f64() {
+                    .Some(x) => {
+                        if !std.f64.is_finite(x) {
+                            return .None
+                        }
+                        out.push(x)
+                    },
+                    .None => return .None
+                }
+                i = i + 1u64
+            }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+pub fn opt_f64_list(p: std.json.Value, k: str) -> Result<Option<Vec<f64>>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<Vec<f64>> = .None
+        return .Ok(out)
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => {
+            let out: Option<Vec<f64>> = .None
+            return .Ok(out)
+        }
+    }
+    match jv_f64_list_from(v) {
+        .Some(xs) => {
+            let out: Option<Vec<f64>> = .Some(xs)
+            .Ok(out)
+        },
+        .None => .Err(err_val("params.${k}: expected an array of finite numbers"))
+    }
+}
+
+pub fn opt_f32_list(p: std.json.Value, k: str) -> Result<Option<Vec<f32>>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<Vec<f32>> = .None
+        return .Ok(out)
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => {
+            let out: Option<Vec<f32>> = .None
+            return .Ok(out)
+        }
+    }
+    match jv_f64_list_from(v) {
+        .Some(xs) => {
+            let out = Vec.with_capacity<f32>(xs.len())
+            let i: u64 = 0
+            while i < xs.len() {
+                let y: f32 = xs[i].to_f32()
+                if !std.f32.is_finite(y) {
+                    return .Err(err_val("params.${k}: expected an array of finite numbers"))
+                }
+                out.push(y)
+                i = i + 1u64
+            }
+            let res: Option<Vec<f32>> = .Some(out)
+            .Ok(res)
+        },
+        .None => .Err(err_val("params.${k}: expected an array of finite numbers"))
+    }
+}
+
+pub fn opt_str_list(p: std.json.Value, k: str) -> Result<Option<Vec<str>>, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        let out: Option<Vec<str>> = .None
+        return .Ok(out)
+    }
+    let v = match get(p, k) {
+        .Some(x) => x,
+        .None => {
+            let out: Option<Vec<str>> = .None
+            return .Ok(out)
+        }
+    }
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<str>(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                match items[i].as_str() {
+                    .Some(s) => out.push(s),
+                    .None => return .Err(err_val("params.${k}: expected an array of strings"))
+                }
+                i = i + 1u64
+            }
+            let res: Option<Vec<str>> = .Some(out)
+            .Ok(res)
+        },
+        _ => .Err(err_val("params.${k}: expected an array of strings"))
+    }
+}
+
+pub fn req_obj(p: std.json.Value, k: str) -> Result<std.json.Value, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val("params.${k}: missing required parameter"))
+    }
+    match get(p, k) {
+        .Some(v) => {
+            if v.is_object() {
+                .Ok(v)
+            } else {
+                .Err(err_val("params.${k}: expected an object"))
+            }
+        },
+        .None => .Err(err_val("params.${k}: missing required parameter"))
+    }
+}
+
+pub fn req_arr(p: std.json.Value, k: str) -> Result<std.json.Value, ba_protocol.CommandError> {
+    if !has_non_null(p, k) {
+        return .Err(err_val("params.${k}: missing required parameter"))
+    }
+    match get(p, k) {
+        .Some(v) => {
+            if v.is_array() {
+                .Ok(v)
+            } else {
+                .Err(err_val("params.${k}: expected an array"))
+            }
+        },
+        .None => .Err(err_val("params.${k}: missing required parameter"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rounding and timing
+// ---------------------------------------------------------------------------
+
+priv fn jv_round_scale(x: f64, scale: f64) -> f64 {
+    let rounded: f64 = std.f64.round(x * scale) / scale
+    if !std.f64.is_finite(rounded) {
+        return x
+    }
+    if rounded == 0.0f64 {
+        return 0.0f64
+    }
+    rounded
+}
+
+pub fn round2(x: f64) -> f64 {
+    jv_round_scale(x, 100.0f64)
+}
+
+pub fn round3(x: f64) -> f64 {
+    jv_round_scale(x, 1000.0f64)
+}
+
+pub fn round4(x: f64) -> f64 {
+    jv_round_scale(x, 10000.0f64)
+}
+
+pub fn round6(x: f64) -> f64 {
+    jv_round_scale(x, 1000000.0f64)
+}
+
+pub fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1000000.0f64
+}
+
+pub fn ns_to_ms_round2(ns: u64) -> f64 {
+    round2(ns_to_ms(ns))
+}
+
+pub fn ns_to_ms_round3(ns: u64) -> f64 {
+    round3(ns_to_ms(ns))
+}
+
+pub fn elapsed_ns(started: u64, now: u64) -> u64 {
+    std.u64.saturating_sub(now, started)
+}
+
+pub fn fmt_f64(x: f64) -> str {
+    let out: str = std.text.with_capacity(32u64)
+    std.text.push_f64_shortest(mut out, x)
+    out
+}
+
+pub fn fmt_f64_fixed(x: f64, decimals: u64) -> str {
+    let out: str = std.text.with_capacity(32u64)
+    if decimals <= 18u64 {
+        std.text.push_f64(mut out, x, decimals.to_u8())
+    } else {
+        std.text.push_f64_shortest(mut out, x)
+    }
+    out
+}
+
+pub fn fmt_u64_pad(n: u64, width: u64) -> str {
+    let digits: str = ""
+    std.text.push_u64(mut digits, n)
+    if digits.len() >= width {
+        return digits
+    }
+    let out: str = ""
+    let pad: u64 = width - digits.len()
+    let i: u64 = 0
+    while i < pad {
+        std.text.push_byte(mut out, 48u8)
+        i = i + 1u64
+    }
+    out.push(digits)
+    out
+}
+
+pub fn fmt_i32_pad(n: i32, width: u64) -> str {
+    let neg: bool = n < 0i32
+    let digits: str = ""
+    std.text.push_i64(mut digits, n.to_i64())
+    if digits.len() >= width {
+        return digits
+    }
+    let body: str = ""
+    if neg {
+        std.text.push_i64(mut body, -(n.to_i64()))
+    } else {
+        std.text.push_i64(mut body, n.to_i64())
+    }
+    let total: u64 = body.len() + (if neg { 1u64 } else { 0u64 })
+    if total >= width {
+        return digits
+    }
+    let out: str = ""
+    if neg {
+        out.push("-")
+    }
+    let pad: u64 = width - total
+    let i: u64 = 0
+    while i < pad {
+        std.text.push_byte(mut out, 48u8)
+        i = i + 1u64
+    }
+    out.push(body)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Strings and sorting
+// ---------------------------------------------------------------------------
+
+pub fn cmp_str(a: str, b: str) -> Ordering {
+    std.text.cmp(a, b)
+}
+
+pub fn sort_strs(mut xs: Vec<str>) {
+    xs.sort_by { a, b => cmp_str(a, b) }
+}
+
+pub fn dedup_sorted_strs(mut xs: Vec<str>) {
+    let out = Vec.with_capacity<str>(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        let keep: bool = if i == 0u64 {
+            true
+        } else {
+            xs[i] != xs[i - 1u64]
+        }
+        if keep {
+            out.push(xs[i].clone())
+        }
+        i = i + 1u64
+    }
+    xs = out
+}
+
+pub fn contains_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn lower(s: str) -> str {
+    std.text.lower(s)
+}
+
+pub fn upper(s: str) -> str {
+    std.text.upper(s)
+}
+
+pub fn eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    std.text.split_whitespace(s)
+}
+
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let r: Option<std.text.Pair> = try { .Some(std.text.split_once(s, sep)?) } catch { std.NotFound => .None }
+    match r {
+        .Some(p) => .Some((p.before, p.after)),
+        .None => .None
+    }
+}
+
+pub fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let r: Option<std.text.Pair> = try { .Some(std.text.rsplit_once(s, sep)?) } catch { std.NotFound => .None }
+    match r {
+        .Some(p) => .Some((p.before, p.after)),
+        .None => .None
+    }
+}
+
+pub fn strip_prefix(s: str, p: str) -> Option<str> {
+    try { .Some(std.text.strip_prefix(s, p)?) } catch { std.NotFound => .None }
+}
+
+pub fn strip_suffix(s: str, p: str) -> Option<str> {
+    try { .Some(std.text.strip_suffix(s, p)?) } catch { std.NotFound => .None }
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    let r: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+    match r {
+        .Some(x) => {
+            if std.f64.is_finite(x) {
+                .Some(x)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.text.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn bytes_starts_with(a: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > a.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if a[i] != prefix[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn sort_i32(mut xs: Vec<i32>) {
+    xs.sort()
+}
+
+pub fn sort_u32(mut xs: Vec<u32>) {
+    xs.sort()
+}
+
+pub fn sort_u64(mut xs: Vec<u64>) {
+    xs.sort()
+}
+
+priv fn jv_cmp_f64(a: f64, b: f64) -> Ordering {
+    let an: bool = std.f64.is_nan(a)
+    let bn: bool = std.f64.is_nan(b)
+    if an && bn {
+        return .Equal
+    }
+    if an {
+        return .Greater
+    }
+    if bn {
+        return .Less
+    }
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+pub fn sort_f64(mut xs: Vec<f64>) {
+    xs.sort_by { a, b => jv_cmp_f64(a, b) }
+}
+
+pub fn dedup_sorted_i32(mut xs: Vec<i32>) {
+    let out = Vec.with_capacity<i32>(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        let keep: bool = if i == 0u64 {
+            true
+        } else {
+            xs[i] != xs[i - 1u64]
+        }
+        if keep {
+            out.push(xs[i])
+        }
+        i = i + 1u64
+    }
+    xs = out
+}
+
+pub fn dedup_sorted_u32(mut xs: Vec<u32>) {
+    let out = Vec.with_capacity<u32>(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        let keep: bool = if i == 0u64 {
+            true
+        } else {
+            xs[i] != xs[i - 1u64]
+        }
+        if keep {
+            out.push(xs[i])
+        }
+        i = i + 1u64
+    }
+    xs = out
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, hashing and PRNG
+// ---------------------------------------------------------------------------
+
+pub fn add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+pub fn mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > std.u64.MAX / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
+pub fn sub_u64(a: u64, b: u64) -> Option<u64> {
+    if b > a {
+        return .None
+    }
+    .Some(a - b)
+}
+
+@overflow(wrap)
+pub fn fnv1a64_from(seed: u64, data: [u8]) -> u64 {
+    let h: u64 = seed
+    let i: u64 = 0
+    while i < data.len() {
+        let x: u64 = h ^ data[i].to_u64()
+        h = std.u64.wrapping_mul(x, 0x100000001b3u64)
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a64(data: [u8]) -> u64 {
+    fnv1a64_from(0xcbf29ce484222325u64, data)
+}
+
+@overflow(wrap)
+pub fn fnv1a64_u64(seed: u64, v: u64) -> u64 {
+    let h: u64 = seed
+    let i: u64 = 0
+    while i < 8u64 {
+        let b: u64 = (v >> (i * 8u64)) & 0xffu64
+        h = std.u64.wrapping_mul(h ^ b, 0x100000001b3u64)
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a64_str(seed: u64, s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    fnv1a64_from(seed, bytes.view_of())
+}
+
+@overflow(wrap)
+pub fn splitmix64(mut state: u64) -> u64 {
+    state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let z0: u64 = state
+    let z1: u64 = std.u64.wrapping_mul(z0 ^ (z0 >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z2: u64 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94d049bb133111ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+@derive(Copy, Eq)
+pub struct Rng {
+    pub state: u64,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = std.u64.wrapping_add(r.state, 0x9e3779b97f4a7c15u64)
+    let z0: u64 = r.state
+    let z1: u64 = std.u64.wrapping_mul(z0 ^ (z0 >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z2: u64 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94d049bb133111ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+pub fn Rng.next_u32(mut r: Rng) -> u32 {
+    (r.next_u64() >> 32u64).to_u32()
+}
+
+pub fn Rng.next_f64(mut r: Rng) -> f64 {
+    let v: u64 = r.next_u64() >> 11u64
+    v.to_f64() / 9007199254740992.0f64
+}
+
+pub fn Rng.next_f32(mut r: Rng) -> f32 {
+    let v: u64 = r.next_u64() >> 40u64
+    v.to_f32() / 16777216.0f32
+}
+
+pub fn Rng.range_f64(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    if hi <= lo {
+        return lo
+    }
+    lo + (hi - lo) * r.next_f64()
+}
+
+pub fn crc32_ieee_from(crc: u32, data: [u8]) -> u32 {
+    let c: u32 = ~crc
+    let i: u64 = 0
+    while i < data.len() {
+        c = c ^ data[i].to_u32()
+        let k: u32 = 0
+        while k < 8u32 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xedb88320u32
+            } else {
+                c = c >> 1u32
+            }
+            k = k + 1u32
+        }
+        i = i + 1u64
+    }
+    ~c
+}
+
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    crc32_ieee_from(0u32, data)
+}
+
+pub fn blake3_bytes(data: [u8]) -> [u8; 32] {
+    std.hash.blake3(data)
+}
+
+pub fn blake3_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(data))
+}
+
+pub fn blake3_split(a: [u8], b: [u8]) -> [u8; 32] {
+    let total: u64 = std.u64.saturating_add(a.len(), b.len())
+    let joined = Vec.with_capacity<u8>(total)
+    joined.push_bytes(a)
+    joined.push_bytes(b)
+    std.hash.blake3(joined.view_of())
+}
+
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn hex_lower(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+pub fn hex_32(data: [u8; 32]) -> str {
+    std.enc.hex_32(data)
+}
+
+pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+    let r: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(s)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid hex string")
+    }
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.Standard)
+}
+
+pub fn base64_decode(s: str) -> Result<Vec<u8>, str> {
+    let raw = std.bytes.of_str(s)
+    let r: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid base64 string")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEEE 754 half-float conversion and unaligned loads
+// ---------------------------------------------------------------------------
+
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(x)
+    let sign: u16 = ((bits >> 16u32) & 0x8000u32).to_u16()
+    let exp: u32 = (bits >> 23u32) & 0xffu32
+    let mant: u32 = bits & 0x7fffffu32
+    if exp == 0xffu32 {
+        if mant == 0u32 {
+            return sign | 0x7c00u16
+        }
+        let payload: u16 = ((mant >> 13u32) | 0x200u32).to_u16()
+        return sign | 0x7c00u16 | payload
+    }
+    if exp == 0u32 {
+        return sign
+    }
+    let e: i32 = exp.to_i32() - 127i32
+    if e > 15i32 {
+        return sign | 0x7c00u16
+    }
+    if e >= -14i32 {
+        let he: u32 = (e + 15i32).to_u32()
+        let hm0: u32 = mant >> 13u32
+        let rem: u32 = mant & 0x1fffu32
+        let hm: u32 = if rem > 0x1000u32 || (rem == 0x1000u32 && (hm0 & 1u32) != 0u32) { hm0 + 1u32 } else { hm0 }
+        let carry: bool = hm >= 0x400u32
+        let he2: u32 = if carry { he + 1u32 } else { he }
+        let hm2: u32 = if carry { 0u32 } else { hm }
+        if he2 >= 31u32 {
+            return sign | 0x7c00u16
+        }
+        return (sign.to_u32() | (he2 << 10u32) | hm2).to_u16()
+    }
+    if e < -25i32 {
+        return sign
+    }
+    let shift: u32 = (-e - 1i32).to_u32()
+    let full: u32 = (1u32 << 23u32) | mant
+    let k0: u32 = full >> shift
+    let mask: u32 = (1u32 << shift) - 1u32
+    let rem: u32 = full & mask
+    let half: u32 = 1u32 << (shift - 1u32)
+    let k: u32 = if rem > half || (rem == half && (k0 & 1u32) != 0u32) { k0 + 1u32 } else { k0 }
+    (sign.to_u32() | k).to_u16()
+}
+
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let hu: u32 = h.to_u32()
+    let sign: u32 = (hu & 0x8000u32) << 16u32
+    let exp: u32 = (hu >> 10u32) & 0x1fu32
+    let mant: u32 = hu & 0x3ffu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let m: u32 = mant
+        let e: i32 = -14i32
+        while (m & 0x400u32) == 0u32 {
+            m = m << 1u32
+            e = e - 1i32
+        }
+        let bits: u32 = sign | ((e + 127i32).to_u32() << 23u32) | ((m & 0x3ffu32) << 13u32)
+        return std.f32.from_bits(bits)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7f800000u32)
+        }
+        return std.f32.from_bits(sign | 0x7fc00000u32 | (mant << 13u32))
+    }
+    let bits: u32 = sign | ((exp + 112u32) << 23u32) | (mant << 13u32)
+    std.f32.from_bits(bits)
+}
+
+pub fn f32_to_f16_checked(x: f32) -> Option<u16> {
+    if !std.f32.is_finite(x) {
+        return .None
+    }
+    let h: u16 = f32_to_f16_bits(x)
+    if (h & 0x7c00u16) == 0x7c00u16 {
+        return .None
+    }
+    .Some(h)
+}
+
+pub fn load_f32_le(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(b, at))
+}
+
+pub fn load_f64_le(b: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(b, at))
+}
+
+pub fn load_f32_be(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(b, at))
+}
+
+pub fn load_f64_be(b: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(b, at))
+}
+
+// ---------------------------------------------------------------------------
+// Packed little-endian binary writer and cursor
+// ---------------------------------------------------------------------------
+
+pub struct BinWriter {
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn BinWriter.new() -> BinWriter {
+    BinWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn BinWriter.with_capacity(cap: u64) -> BinWriter {
+    BinWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn BinWriter.len(w: BinWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn BinWriter.put_u8(mut w: BinWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn BinWriter.put_i8(mut w: BinWriter, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+pub fn BinWriter.put_bool_v(mut w: BinWriter, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn BinWriter.put_bool(mut w: BinWriter, v: bool) {
+    BinWriter.put_bool_v(mut w, v)
+}
+
+pub fn BinWriter.put_u16_le(mut w: BinWriter, v: u16) {
+    w.buf.push_u16_le(v)
+}
+
+pub fn BinWriter.put_i16_le(mut w: BinWriter, v: i16) {
+    w.buf.push_u16_le(v.to_u16())
+}
+
+pub fn BinWriter.put_u32_le(mut w: BinWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+pub fn BinWriter.put_i32_le(mut w: BinWriter, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+pub fn BinWriter.put_u64_le(mut w: BinWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+pub fn BinWriter.put_i64_le(mut w: BinWriter, v: i64) {
+    w.buf.push_u64_le(v.to_u64())
+}
+
+pub fn BinWriter.put_u16_be(mut w: BinWriter, v: u16) {
+    w.buf.push_u16_be(v)
+}
+
+pub fn BinWriter.put_u32_be(mut w: BinWriter, v: u32) {
+    w.buf.push_u32_be(v)
+}
+
+pub fn BinWriter.put_u64_be(mut w: BinWriter, v: u64) {
+    w.buf.push_u64_be(v)
+}
+
+pub fn BinWriter.put_f32_le(mut w: BinWriter, v: f32) {
+    w.buf.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn BinWriter.put_f64_le(mut w: BinWriter, v: f64) {
+    w.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn BinWriter.put_f32_3_le(mut w: BinWriter, a: [f32; 3]) {
+    let i: u64 = 0
+    while i < 3u64 {
+        w.buf.push_u32_le(std.f32.to_bits(a[i]))
+        i = i + 1u64
+    }
+}
+
+pub fn BinWriter.put_f32_4_le(mut w: BinWriter, a: [f32; 4]) {
+    let i: u64 = 0
+    while i < 4u64 {
+        w.buf.push_u32_le(std.f32.to_bits(a[i]))
+        i = i + 1u64
+    }
+}
+
+pub fn BinWriter.raw(mut w: BinWriter, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.put_raw(mut w: BinWriter, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.zeros(mut w: BinWriter, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        w.buf.push_byte(0u8)
+        i = i + 1u64
+    }
+}
+
+pub fn BinWriter.pad_align(mut w: BinWriter, align: u64, byte: u8) {
+    if align <= 1u64 {
+        return
+    }
+    let rem: u64 = w.buf.len() % align
+    if rem == 0u64 {
+        return
+    }
+    let need: u64 = align - rem
+    let i: u64 = 0
+    while i < need {
+        w.buf.push_byte(byte)
+        i = i + 1u64
+    }
+}
+
+pub fn BinWriter.lp_bytes(mut w: BinWriter, data: [u8]) {
+    w.buf.push_u32_le(data.len().to_u32())
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.lp_str(mut w: BinWriter, s: str) {
+    w.buf.push_u32_le(s.len().to_u32())
+    w.buf.push_str(s)
+}
+
+pub fn BinWriter.lp_bytes_u64(mut w: BinWriter, data: [u8]) {
+    w.buf.push_u64_le(data.len())
+    w.buf.push_bytes(data)
+}
+
+pub fn BinWriter.opt_str(mut w: BinWriter, s: Option<str>) {
+    match s {
+        .None => w.buf.push_byte(0u8),
+        .Some(v) => {
+            w.buf.push_byte(1u8)
+            w.buf.push_u32_le(v.len().to_u32())
+            w.buf.push_str(v)
+        }
+    }
+}
+
+pub fn BinWriter.str_list(mut w: BinWriter, items: [str]) {
+    w.buf.push_u32_le(items.len().to_u32())
+    let i: u64 = 0
+    while i < items.len() {
+        w.buf.push_u32_le(items[i].len().to_u32())
+        w.buf.push_str(items[i])
+        i = i + 1u64
+    }
+}
+
+pub fn BinWriter.into_vec(move w: BinWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn BinWriter.view_of(w: BinWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+@derive(Copy, Eq)
+pub struct BinCursor {
+    pub pos: u64,
+}
+
+pub fn BinCursor.new() -> BinCursor {
+    BinCursor { pos: 0u64 }
+}
+
+pub fn BinCursor.remaining(c: BinCursor, data: [u8]) -> u64 {
+    if c.pos >= data.len() {
+        0u64
+    } else {
+        data.len() - c.pos
+    }
+}
+
+pub fn BinCursor.at_end(c: BinCursor, data: [u8]) -> bool {
+    c.pos >= data.len()
+}
+
+priv fn jv_take(mut c: BinCursor, data: [u8], n: u64) -> Result<u64, str> {
+    let rem: u64 = BinCursor.remaining(c, data)
+    if n > rem {
+        return .Err("unexpected end of binary data")
+    }
+    let at: u64 = c.pos
+    c.pos = at + n
+    .Ok(at)
+}
+
+pub fn BinCursor.read_u8(mut c: BinCursor, data: [u8]) -> Result<u8, str> {
+    let at: u64 = jv_take(mut c, data, 1u64)?
+    .Ok(data[at])
+}
+
+pub fn BinCursor.read_i8(mut c: BinCursor, data: [u8]) -> Result<i8, str> {
+    let at: u64 = jv_take(mut c, data, 1u64)?
+    .Ok(data[at].to_i8())
+}
+
+pub fn BinCursor.read_bool_v(mut c: BinCursor, data: [u8]) -> Result<bool, str> {
+    let at: u64 = jv_take(mut c, data, 1u64)?
+    .Ok(data[at] != 0u8)
+}
+
+pub fn BinCursor.read_bool(mut c: BinCursor, data: [u8]) -> Result<bool, str> {
+    let at: u64 = jv_take(mut c, data, 1u64)?
+    .Ok(data[at] != 0u8)
+}
+
+pub fn BinCursor.read_u16_le(mut c: BinCursor, data: [u8]) -> Result<u16, str> {
+    let at: u64 = jv_take(mut c, data, 2u64)?
+    .Ok(std.bytes.load_u16_le(data, at))
+}
+
+pub fn BinCursor.read_i16_le(mut c: BinCursor, data: [u8]) -> Result<i16, str> {
+    let at: u64 = jv_take(mut c, data, 2u64)?
+    .Ok(std.bytes.load_i16_le(data, at))
+}
+
+pub fn BinCursor.read_u32_le(mut c: BinCursor, data: [u8]) -> Result<u32, str> {
+    let at: u64 = jv_take(mut c, data, 4u64)?
+    .Ok(std.bytes.load_u32_le(data, at))
+}
+
+pub fn BinCursor.read_i32_le(mut c: BinCursor, data: [u8]) -> Result<i32, str> {
+    let at: u64 = jv_take(mut c, data, 4u64)?
+    .Ok(std.bytes.load_i32_le(data, at))
+}
+
+pub fn BinCursor.read_u64_le(mut c: BinCursor, data: [u8]) -> Result<u64, str> {
+    let at: u64 = jv_take(mut c, data, 8u64)?
+    .Ok(std.bytes.load_u64_le(data, at))
+}
+
+pub fn BinCursor.read_i64_le(mut c: BinCursor, data: [u8]) -> Result<i64, str> {
+    let at: u64 = jv_take(mut c, data, 8u64)?
+    .Ok(std.bytes.load_i64_le(data, at))
+}
+
+pub fn BinCursor.read_u16_be(mut c: BinCursor, data: [u8]) -> Result<u16, str> {
+    let at: u64 = jv_take(mut c, data, 2u64)?
+    .Ok(std.bytes.load_u16_be(data, at))
+}
+
+pub fn BinCursor.read_u32_be(mut c: BinCursor, data: [u8]) -> Result<u32, str> {
+    let at: u64 = jv_take(mut c, data, 4u64)?
+    .Ok(std.bytes.load_u32_be(data, at))
+}
+
+pub fn BinCursor.read_u64_be(mut c: BinCursor, data: [u8]) -> Result<u64, str> {
+    let at: u64 = jv_take(mut c, data, 8u64)?
+    .Ok(std.bytes.load_u64_be(data, at))
+}
+
+pub fn BinCursor.read_f32_le(mut c: BinCursor, data: [u8]) -> Result<f32, str> {
+    let at: u64 = jv_take(mut c, data, 4u64)?
+    .Ok(std.f32.from_bits(std.bytes.load_u32_le(data, at)))
+}
+
+pub fn BinCursor.read_f64_le(mut c: BinCursor, data: [u8]) -> Result<f64, str> {
+    let at: u64 = jv_take(mut c, data, 8u64)?
+    .Ok(std.f64.from_bits(std.bytes.load_u64_le(data, at)))
+}
+pub fn BinCursor.read_f32_3_le(mut c: BinCursor, data: [u8]) -> Result<[f32; 3], str> {
+    let at: u64 = jv_take(mut c, data, 12u64)?
+    let out: [f32; 3] = [0.0f32; 3]
+    let i: u64 = 0
+    while i < 3u64 {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(data, at + i * 4u64))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn BinCursor.read_f32_4_le(mut c: BinCursor, data: [u8]) -> Result<[f32; 4], str> {
+    let at: u64 = jv_take(mut c, data, 16u64)?
+    let out: [f32; 4] = [0.0f32; 4]
+    let i: u64 = 0
+    while i < 4u64 {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(data, at + i * 4u64))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn BinCursor.bytes(mut c: BinCursor, data: [u8], n: u64) -> Result<Vec<u8>, str> {
+    let start: u64 = jv_take(mut c, data, n)?
+    let out = Vec.with_capacity<u8>(n)
+    out.push_bytes(data[start..start + n])
+    .Ok(out)
+}
+
+pub fn BinCursor.arr4(mut c: BinCursor, data: [u8]) -> Result<[u8; 4], str> {
+    let at: u64 = jv_take(mut c, data, 4u64)?
+    let out: [u8; 4] = [0u8; 4]
+    let i: u64 = 0
+    while i < 4u64 {
+        out[i] = data[at + i]
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn BinCursor.arr8(mut c: BinCursor, data: [u8]) -> Result<[u8; 8], str> {
+    let at: u64 = jv_take(mut c, data, 8u64)?
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0
+    while i < 8u64 {
+        out[i] = data[at + i]
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn BinCursor.arr16(mut c: BinCursor, data: [u8]) -> Result<[u8; 16], str> {
+    let at: u64 = jv_take(mut c, data, 16u64)?
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0
+    while i < 16u64 {
+        out[i] = data[at + i]
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn BinCursor.arr32(mut c: BinCursor, data: [u8]) -> Result<[u8; 32], str> {
+    let at: u64 = jv_take(mut c, data, 32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32u64 {
+        out[i] = data[at + i]
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn BinCursor.skip(mut c: BinCursor, data: [u8], n: u64) -> Result<(), str> {
+    let _at: u64 = jv_take(mut c, data, n)?
+    .Ok(())
+}
+
+pub fn BinCursor.lp_bytes(mut c: BinCursor, data: [u8]) -> Result<Vec<u8>, str> {
+    let n: u32 = c.read_u32_le(data)?
+    c.bytes(data, n.to_u64())
+}
+
+pub fn BinCursor.lp_str(mut c: BinCursor, data: [u8]) -> Result<str, str> {
+    let raw: Vec<u8> = c.lp_bytes(data)?
+    let r: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+    match r {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid UTF-8 string")
+    }
+}
+
+pub fn BinCursor.opt_str(mut c: BinCursor, data: [u8]) -> Result<Option<str>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<str> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let s: str = c.lp_str(data)?
+        let out: Option<str> = .Some(s)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+pub fn BinCursor.count(mut c: BinCursor, data: [u8], min_elem_bytes: u64) -> Result<u64, str> {
+    let cur: BinCursor = c
+    let n: u32 = cur.read_u32_le(data)?
+    let count64: u64 = n.to_u64()
+    let rem: u64 = cur.remaining(data)
+    if min_elem_bytes > 0u64 {
+        if count64 > rem / min_elem_bytes {
+            return .Err("element count exceeds remaining bytes")
+        }
+    }
+    c.pos = cur.pos
+    .Ok(count64)
+}
+
+pub fn BinCursor.expect_magic(mut c: BinCursor, data: [u8], magic: [u8]) -> Result<(), str> {
+    let got: Vec<u8> = c.bytes(data, magic.len())?
+    if bytes_eq(got.view_of(), magic) {
+        return .Ok(())
+    }
+    .Err("invalid magic bytes")
+}
+
+pub fn BinCursor.expect_end(mut c: BinCursor, data: [u8]) -> Result<(), str> {
+    if c.at_end(data) {
+        return .Ok(())
+    }
+    .Err("trailing bytes after binary data")
+}

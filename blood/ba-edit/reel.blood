@@ -1,0 +1,403 @@
+namespace ba_edit
+
+// Seal directory-backed plates into immutable, content-addressed reels. A
+// reel is metadata only: verified receipts plus blob pointers, never pixels,
+// so undo, redo and page reads stay small.
+
+/// One immutable take: the shared dependency proof and its pinned frames.
+pub struct Reel {
+    pub frozen: ba_edit.frames.Frozen,
+    pub frames: std.BTreeMap<i32, PinnedFrame>
+}
+
+/// Pixels live once in media/blobs; the receipt is the verified description.
+pub struct PinnedFrame {
+    pub receipt: ba_edit.frames.Receipt,
+    pub blob: Blob
+}
+
+impl PageDecode for Reel {
+    fn page_from_json(v: std.json.Value) -> Self fails { Error } {
+        Reel.from_json(v)?
+    }
+}
+
+impl PageEncode for Reel {
+    fn page_to_json(x: Self) -> std.json.Value {
+        Reel.to_json(x)
+    }
+}
+
+pub fn PinnedFrame.to_json(pf: PinnedFrame) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("receipt", ba_edit.frames.Receipt.to_json_f32(pf.receipt)))
+    pairs.push(("blob", Blob.to_json(pf.blob)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn PinnedFrame.from_json(v: std.json.Value) -> PinnedFrame fails { Error } {
+    ba_edit.j_deny_unknown(v, ["receipt", "blob"], "pinned frame")?
+    let receipt = ba_edit.frames.Receipt.from_json(ba_edit.j_req(v, "receipt")?)?
+    let blob = Blob.from_json(ba_edit.j_req(v, "blob")?)?
+    PinnedFrame { receipt: receipt, blob: blob }
+}
+
+pub fn Reel.to_json(r: Reel) -> std.json.Value {
+    let entries = r.frames.entries_cloned()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key: str = "${entries[i].0}"
+        let pf = entries[i].1.clone()
+        pairs.push((key, PinnedFrame.to_json(pf)))
+        i += 1u64
+    }
+    let out = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    let frozen_v = ba_edit.frames.Frozen.to_json(r.frozen.clone())
+    out.push(("frozen", frozen_v))
+    out.push(("frames", ba_edit.j_obj(move pairs)))
+    ba_edit.j_obj(move out)
+}
+
+pub fn Reel.from_json(v: std.json.Value) -> Reel fails { Error } {
+    ba_edit.j_deny_unknown(v, ["frozen", "frames"], "reel")?
+    let frozen = ba_edit.frames.Frozen.from_json(ba_edit.j_req(v, "frozen")?)?
+    let fobj = ba_edit.j_as_obj(ba_edit.j_req(v, "frames")?)?
+    let frames = std.BTreeMap.new<i32, PinnedFrame>()
+    let i: u64 = 0u64
+    while i < fobj.len() {
+        let pair = fobj[i].clone()
+        let f = std.num.parse_i32(pair.0) catch {
+            _ => fail ba_edit.err("invalid frame number")
+        }
+        let pf = PinnedFrame.from_json(pair.1)?
+        frames.insert(f, pf)
+        i += 1u64
+    }
+    Reel { frozen: frozen, frames: frames }
+}
+
+priv fn rl_receipt_eq(a: ba_edit.frames.Receipt, b: ba_edit.frames.Receipt) -> bool {
+    a.frame == b.frame
+        && a.key == b.key
+        && a.blob == b.blob
+        && a.pixels == b.pixels
+        && a.bytes == b.bytes
+        && a.depth == b.depth
+        && a.alpha == b.alpha
+        && a.format == b.format
+        && ba_imaging.ImageStats.eq(a.stats, b.stats)
+}
+
+/// Re-check a metadata page without reading any blob bytes.
+pub fn Reel.validate(r: Reel, ab: [i32; 2], size: [u32; 2]) -> () fails { Error } {
+    let a = ab[0]
+    let b = ab[1]
+    if !(a < b && r.frozen.size == size) {
+        fail ba_edit.err("reel does not cover the take")
+    }
+    let expected_count: u64 = (b.to_i64() - a.to_i64()).to_u64()
+    let keys = r.frames.keys_cloned()
+    if keys.len() != expected_count {
+        fail ba_edit.err("reel does not cover the take")
+    }
+    let expected: i32 = a
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        if keys[ki] != expected {
+            fail ba_edit.err("reel does not cover the take")
+        }
+        expected += 1i32
+        ki += 1u64
+    }
+    let frozen = r.frozen.clone()
+    let entries = r.frames.entries_cloned()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let f: i32 = entries[ei].0
+        let pf = entries[ei].1.clone()
+        let receipt = pf.receipt.clone()
+        let blob = pf.blob.clone()
+        let ok: bool = receipt.frame == f
+        if ok {
+            let fk = ba_edit.frames.Frozen.frame_key(frozen, f)?
+            ok = receipt.key == fk
+                && ba_edit.is_hex64(receipt.blob)
+                && ba_edit.is_hex64(receipt.pixels)
+                && ba_edit.is_hex64(blob.blake3)
+                && ba_edit.is_hex64(blob.sha256)
+                && receipt.stats.width == size[0]
+                && receipt.stats.height == size[1]
+                && receipt.blob == blob.sha256
+                && receipt.bytes == blob.bytes
+                && blob.path == "media/blobs/${blob.blake3}"
+        }
+        if !ok {
+            fail ba_edit.err("invalid reel frame ${f}")
+        }
+        ei += 1u64
+    }
+}
+
+/// Window a sealed delivery, including its handles. A host can resolve
+/// each project-relative blob with check_blob before decoding it.
+pub fn Project.take_frames(
+    p: Project,
+    take: Take,
+    range: [i32; 2]
+) -> Vec<PinnedFrame> needs { std.sys.Fs, EditOs } fails { Error } {
+    let idx_opt: Option<str> = match take.source {
+        .Reel { index } => .Some(index.clone()),
+        _ => .None
+    }
+    let index = match idx_opt {
+        .Some(v) => v,
+        .None => fail ba_edit.err("take is not a sealed PNG reel")
+    }
+    let start = range[0]
+    let end = range[1]
+    if !(take.available[0] <= start && start < end && end <= take.available[1]) {
+        fail ba_edit.err("invalid frame window")
+    }
+    let reel: Reel = p.get_page("reels", index)?
+    let out = Vec.with_capacity<PinnedFrame>((end.to_i64() - start.to_i64()).to_u64())
+    let f: i32 = start
+    while f < end {
+        let pf = match reel.frames.get_cloned(f) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing pinned frame")
+        }
+        out.push(pf)
+        f += 1i32
+    }
+    out
+}
+
+/// Replace a directory-backed plate with one immutable reel; other source
+/// kinds are left untouched.
+pub fn Project.seal_reel(
+    p: Project,
+    size: [u32; 2],
+    mut take: Take
+) -> () needs { std.sys.Fs, EditOs } fails { Error } {
+    let src = take.source.clone()
+    let reel = match src {
+        .Frames { directory, hashes } => {
+            if !rl_list_ok(take.available, hashes) {
+                fail ba_edit.err("unsealed PNG list")
+            }
+            let a = take.available[0]
+            let b = take.available[1]
+            let paths = Vec.new<str>()
+            let f: i32 = a
+            while f < b {
+                paths.push("${directory}/frame_${rl_pad_frame(f)}.png")
+                f += 1i32
+            }
+            rl_reel_frames(p, size, take.available, hashes, paths)?
+        },
+        .Png { images, range } => {
+            let paths = ba_edit.PngImages.paths(images.clone(), p, range)?
+            let a = take.available[0]
+            let b = take.available[1]
+            if paths.len().to_i64() != b.to_i64() - a.to_i64() {
+                fail ba_edit.err("PNG count must match take.available")
+            }
+            let hashes = Vec.new<str>()
+            rl_reel_frames(p, size, take.available, hashes, paths)?
+        },
+        .Sequence { directory, sha256 } => {
+            rl_reel_sequence(p, size, take.available, directory, sha256)?
+        },
+        _ => return
+    }
+    let index = p.put_page("reels", Reel.to_json(reel))?
+    take.source = Source.Reel { index: index }
+}
+
+priv fn rl_pad_frame(f: i32) -> str {
+    let out: str = ""
+    let neg: bool = f < 0i32
+    if neg {
+        out.push("-")
+    }
+    let mag: u64 = if neg {
+        (0i64 - f.to_i64()).to_u64()
+    } else {
+        f.to_i64().to_u64()
+    }
+    let digits = std.text.show(mag)
+    let width: u64 = if neg { 3u64 } else { 4u64 }
+    let pad: u64 = if digits.len() < width { width - digits.len() } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn rl_frozen_json(size: [u32; 2], mapped: std.json.Value) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push((
+        "scene",
+        ba_edit.j_str(ba_edit.j_key("scene:v1", ba_edit.j_str("sealed-images")))
+    ))
+    pairs.push((
+        "renderer",
+        ba_edit.j_str(ba_edit.j_key("renderer:v1", ba_edit.j_str("png-srgb:v1")))
+    ))
+    pairs.push(("size", ba_edit.j_u32_pair(size)))
+    pairs.push(("mapped", mapped.clone()))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn rl_mapped_one(f: i32, hash: str) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    pairs.push(("${f}", ba_edit.j_str(hash)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn rl_list_ok(ab: [i32; 2], hashes: Vec<str>) -> bool {
+    let a = ab[0]
+    let b = ab[1]
+    if !(a < b) {
+        return false
+    }
+    let count: i64 = b.to_i64() - a.to_i64()
+    if !(hashes.len() == 0u64 || hashes.len().to_i64() == count) {
+        return false
+    }
+    let hi: u64 = 0u64
+    while hi < hashes.len() {
+        if !ba_edit.is_hex64(hashes[hi].clone()) {
+            return false
+        }
+        hi += 1u64
+    }
+    true
+}
+
+priv fn rl_reel_frames(
+    p: Project,
+    size: [u32; 2],
+    ab: [i32; 2],
+    hashes: Vec<str>,
+    paths: Vec<str>
+) -> Reel needs { std.sys.Fs, EditOs } fails { Error } {
+    let a = ab[0]
+    let b = ab[1]
+    if !rl_list_ok(ab, hashes) {
+        fail ba_edit.err("unsealed PNG list")
+    }
+    let frames_map = std.BTreeMap.new<i32, PinnedFrame>()
+    let mapped_pairs = Vec.new<(str, std.json.Value)>()
+    let f: i32 = a
+    while f < b {
+        let off: u64 = (f.to_i64() - a.to_i64()).to_u64()
+        let hint = paths[off].clone()
+        let file = p.media(hint.clone())?
+        let meta = ba_edit.os_stat(file.clone())?
+        if !meta.is_file {
+            fail ba_edit.err("not a PNG file: ${hint}")
+        }
+        let bytes = p.read_local(file.clone(), std.u64.MAX)?
+        let digest = ba_edit.sha256_hex(bytes.view_of())
+        let hash: str = digest.clone()
+        if hashes.len() > 0u64 {
+            let expected = hashes[off].clone()
+            if digest != expected {
+                fail ba_edit.err("changed plate ${hint}")
+            }
+            hash = expected
+        }
+        let temp_json = rl_frozen_json(size, rl_mapped_one(f, hash.clone()))
+        let temp_frozen = ba_edit.frames.Frozen.from_json(temp_json)?
+        let receipt = ba_edit.frames.verify(temp_frozen, f, bytes.view_of()) catch {
+            e => fail ba_edit.err_ctx("invalid plate ${hint}", e)
+        }
+        mapped_pairs.push(("${f}", ba_edit.j_str(hash.clone())))
+        let pinned = rl_ingest_frame(p, receipt, hint.clone())?
+        frames_map.insert(f, pinned)
+        f += 1i32
+    }
+    let mapped = ba_edit.j_obj(move mapped_pairs)
+    let final_json = rl_frozen_json(size, mapped)
+    let frozen = ba_edit.frames.Frozen.from_json(final_json)?
+    Reel { frozen: frozen, frames: frames_map }
+}
+
+priv fn rl_reel_sequence(
+    p: Project,
+    size: [u32; 2],
+    ab: [i32; 2],
+    directory: str,
+    pin: str
+) -> Reel needs { std.sys.Fs, EditOs } fails { Error } {
+    let hint = "${directory}/frames.json"
+    let file = p.media(hint.clone())?
+    let bytes = p.read_local(file, std.u64.MAX)?
+    let digest = ba_edit.sha256_hex(bytes.view_of())
+    let pin_used: str = if pin.is_empty() { digest.clone() } else { pin.clone() }
+    let a = ab[0]
+    let b = ab[1]
+    if !(a < b && ba_edit.is_hex64(pin_used.clone()) && digest == pin_used) {
+        fail ba_edit.err("changed sequence manifest ${hint}")
+    }
+    let mv = ba_edit.j_parse_bytes(bytes.view_of())?
+    ba_edit.j_deny_unknown(mv, ["frozen", "frames"], "manifest")?
+    let manifest_frozen = ba_edit.frames.Frozen.from_json(ba_edit.j_req(mv, "frozen")?)?
+    if manifest_frozen.size != size {
+        fail ba_edit.err("wrong sequence proof")
+    }
+    let rvals = ba_edit.j_as_arr(ba_edit.j_req(mv, "frames")?)?
+    let pinned = std.BTreeMap.new<i32, ba_edit.frames.Receipt>()
+    let ri: u64 = 0u64
+    while ri < rvals.len() {
+        let r = ba_edit.frames.Receipt.from_json(rvals[ri].clone())?
+        if pinned.contains(r.frame) {
+            fail ba_edit.err("duplicate frame")
+        }
+        pinned.insert(r.frame, r)
+        ri += 1u64
+    }
+    let frames_map = std.BTreeMap.new<i32, PinnedFrame>()
+    let f: i32 = a
+    while f < b {
+        let receipt = match pinned.remove(f) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("${directory} missing frame ${f}")
+        }
+        let fhint = "${directory}/frame_${rl_pad_frame(f)}.png"
+        let ffile = p.media(fhint.clone())?
+        let fbytes = p.read_local(ffile, std.u64.MAX)?
+        let verified = ba_edit.frames.verify(manifest_frozen, f, fbytes.view_of())?
+        if !rl_receipt_eq(verified, receipt.clone()) {
+            fail ba_edit.err("receipt mismatch at ${fhint}")
+        }
+        let pf = rl_ingest_frame(p, receipt, fhint.clone())?
+        frames_map.insert(f, pf)
+        f += 1i32
+    }
+    Reel { frozen: manifest_frozen, frames: frames_map }
+}
+
+/// Content-address one verified frame and keep only its page-sized pointer.
+priv fn rl_ingest_frame(
+    p: Project,
+    receipt: ba_edit.frames.Receipt,
+    hint: str
+) -> PinnedFrame needs { std.sys.Fs, EditOs } fails { Error } {
+    let blob = p.ingest(hint.clone())?
+    let ok = ba_edit.is_hex64(blob.blake3)
+        && ba_edit.is_hex64(blob.sha256)
+        && blob.path == "media/blobs/${blob.blake3}"
+        && blob.sha256 == receipt.blob
+        && blob.bytes == receipt.bytes
+    if !ok {
+        fail ba_edit.err("ingested blob does not match frame receipt")
+    }
+    let _ = p.check_blob(blob.clone())?
+    PinnedFrame { receipt: receipt.clone(), blob: blob }
+}

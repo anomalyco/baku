@@ -1,0 +1,368 @@
+namespace ba_anim.constraints
+
+/// Constraint type code for Stretch To.
+pub const STRETCH_TO_KIND: i32 = 15i32
+
+priv const st_USE_BULGE_MIN: i32 = 1i32
+priv const st_USE_BULGE_MAX: i32 = 2i32
+
+priv const st_VOLUME_XZ: i32 = 0i32
+priv const st_VOLUME_X: i32 = 1i32
+priv const st_VOLUME_Z: i32 = 2i32
+priv const st_NO_VOLUME: i32 = 3i32
+
+priv const st_PLANE_X: i32 = 0i32
+priv const st_SWING_Y: i32 = 1i32
+priv const st_PLANE_Z: i32 = 2i32
+
+priv const st_TRACK_Y: i32 = 1i32
+
+/// Type-specific fields of the stretch constraint data block.
+@derive(Copy, Eq, Show)
+pub struct StretchTo {
+    pub flag: i32
+    pub volmode: i32
+    pub plane: i32
+    pub orglength: f32
+    pub bulge: f32
+    pub bulge_min: f32
+    pub bulge_max: f32
+    pub bulge_smooth: f32
+}
+
+pub fn StretchTo.default() -> StretchTo {
+    StretchTo {
+        flag: 0i32,
+        volmode: st_VOLUME_XZ,
+        plane: st_SWING_Y,
+        orglength: 0.0f32,
+        bulge: 1.0f32,
+        bulge_min: 1.0f32,
+        bulge_max: 1.0f32,
+        bulge_smooth: 0.0f32,
+    }
+}
+
+/// One decoded Stretch To constraint in pose-channel order.
+pub struct StretchToDecoded {
+    /// Serialized target object address from the constraint data block.
+    pub target: u64
+    /// Target bone or object name.
+    pub subtarget: str
+    pub stretch: StretchTo
+}
+
+priv fn st_int_value(field: ba_anim.blend.Value, what: str) -> i32 fails { ba_anim.AnimError } {
+    let ty_ok = field.ty == "char"
+        || field.ty == "uchar"
+        || field.ty == "short"
+        || field.ty == "ushort"
+        || field.ty == "int"
+    let n = ba_anim.blend.Value.bytes(field).len()
+    if !ty_ok || !(n == 1u64 || n == 2u64 || n == 4u64) {
+        fail ba_anim.err("invalid stretch constraint field ${what}")
+    }
+    let value = ba_anim.blend.Value.int(field, "")
+    if value < -2147483648i64 || value > 2147483647i64 {
+        fail ba_anim.err("invalid stretch constraint field ${what}")
+    }
+    return value.to_i32()
+}
+
+priv fn st_int_field(data: ba_anim.blend.Value, name: str) -> i32 fails { ba_anim.AnimError } {
+    let field = match data.field(name) {
+        .Some(v) => v
+        .None => fail ba_anim.err("missing stretch constraint field ${name}")
+    }
+    return st_int_value(field, name)?
+}
+
+priv fn st_float_field(data: ba_anim.blend.Value, name: str) -> f32 fails { ba_anim.AnimError } {
+    let field = match data.field(name) {
+        .Some(v) => v
+        .None => fail ba_anim.err("missing stretch constraint field ${name}")
+    }
+    let n = ba_anim.blend.Value.bytes(field).len()
+    if !(field.ty == "float" && n == 4u64) {
+        fail ba_anim.err("invalid stretch constraint field ${name}")
+    }
+    let value = data.float(name)
+    if !std.f32.is_finite(value) {
+        fail ba_anim.err("non-finite stretch constraint field ${name}")
+    }
+    return value
+}
+
+priv fn st_decode_one(raw: ba_anim.blend.Value, c: ba_anim.blend.Constraint) -> StretchToDecoded fails { ba_anim.AnimError } {
+    if c.kind != STRETCH_TO_KIND {
+        fail ba_anim.err("not a Stretch To constraint")
+    }
+    let data = match raw.follow("data") {
+        .Some(v) => v
+        .None => fail ba_anim.err("missing stretch constraint data")
+    }
+    if data.ty != "bStretchToConstraint" {
+        fail ba_anim.err("wrong data type")
+    }
+    if !(data.field("tar").is_some() && data.field("subtarget").is_some()) {
+        fail ba_anim.err("missing stretch constraint target")
+    }
+    let flag = if data.field("flag").is_some() {
+        st_int_field(data, "flag")?
+    } else {
+        0i32
+    }
+    let volmode = st_int_field(data, "volmode")?
+    if volmode < st_VOLUME_XZ || volmode > st_NO_VOLUME {
+        fail ba_anim.err("invalid stretch volume mode ${volmode}")
+    }
+    let plane = st_int_field(data, "plane")?
+    if plane < st_PLANE_X || plane > st_PLANE_Z {
+        fail ba_anim.err("invalid stretch plane mode ${plane}")
+    }
+    let orglength = st_float_field(data, "orglength")?
+    if orglength < 0.0f32 {
+        fail ba_anim.err("invalid stretch original length")
+    }
+    let bulge = st_float_field(data, "bulge")?
+    let bulge_min = if flag & st_USE_BULGE_MIN != 0i32 {
+        st_float_field(data, "bulge_min")?
+    } else {
+        1.0f32
+    }
+    let bulge_max = if flag & st_USE_BULGE_MAX != 0i32 {
+        st_float_field(data, "bulge_max")?
+    } else {
+        1.0f32
+    }
+    let bulge_smooth = if flag & 3i32 != 0i32 {
+        st_float_field(data, "bulge_smooth")?
+    } else {
+        0.0f32
+    }
+    return StretchToDecoded {
+        target: data.ptr("tar"),
+        subtarget: data.string("subtarget").clone(),
+        stretch: StretchTo {
+            flag: flag,
+            volmode: volmode,
+            plane: plane,
+            orglength: orglength,
+            bulge: bulge,
+            bulge_min: bulge_min,
+            bulge_max: bulge_max,
+            bulge_smooth: bulge_smooth,
+        },
+    }
+}
+
+/// Decode all Stretch To constraints of a pose, aligned with the pose channels
+/// and each channel's constraint list. Other constraints map to none.
+pub fn stretch_to_decode_pose(owner: ba_anim.blend.Value, pose: ba_anim.blend.Pose) -> Vec<Vec<Option<StretchToDecoded>>> fails { ba_anim.AnimError } {
+    let has_kind = false
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        if pose.channels.get_view(ci) is .Some(channel) {
+            let cj = 0u64
+            while cj < channel.constraints.len() {
+                if channel.constraints.get_cloned(cj) is .Some(c) {
+                    if c.kind == STRETCH_TO_KIND {
+                        has_kind = true
+                    }
+                }
+                cj = cj + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    if !has_kind {
+        return []
+    }
+    let pose_raw = match owner.follow("pose") {
+        .Some(v) => v
+        .None => fail ba_anim.err("missing pose block for stretch constraint decoding")
+    }
+    if pose_raw.ty != "bPose" {
+        fail ba_anim.err("not a pose block")
+    }
+    let raw_channels = pose_raw.list("chanbase")
+    if raw_channels.len() != pose.channels.len() {
+        fail ba_anim.err("pose channel list mismatch")
+    }
+    let out = Vec.with_capacity<Vec<Option<StretchToDecoded>>>(pose.channels.len())
+    let i = 0u64
+    while i < pose.channels.len() {
+        let raw_channel = raw_channels[i]
+        if pose.channels.get_view(i) is .Some(channel) {
+            if raw_channel.string("name") != channel.name {
+                fail ba_anim.err("pose channel order mismatch")
+            }
+            let raw_constraints = raw_channel.list("constraints")
+            if raw_constraints.len() != channel.constraints.len() {
+                fail ba_anim.err("constraint list mismatch for ${channel.name}")
+            }
+            let row = Vec.with_capacity<Option<StretchToDecoded>>(channel.constraints.len())
+            let j = 0u64
+            while j < channel.constraints.len() {
+                let raw = raw_constraints[j]
+                if channel.constraints.get_cloned(j) is .Some(c) {
+                    if c.kind == STRETCH_TO_KIND && (c.flags & 516i32) == 0i32 {
+                        row.push(.Some(st_decode_one(raw, c)?))
+                    } else {
+                        row.push(.None)
+                    }
+                }
+                j = j + 1u64
+            }
+            out.push(row)
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn st_normalize_m4_ex(m: math.Mat4) -> (math.Mat4, math.Vec3) {
+    let cols = [m.x_axis, m.y_axis, m.z_axis]
+    let size = [0.0f32, 0.0f32, 0.0f32]
+    let i = 0u64
+    while i < 3u64 {
+        let axis = cols[i]
+        let t = math.Vec4.truncate(axis)
+        let len = math.Vec3.length(t)
+        size[i] = len
+        if len > 0.0f32 {
+            let inv = 1.0f32 / len
+            cols[i] = math.Vec4.new(t.x * inv, t.y * inv, t.z * inv, axis.w)
+        }
+        i = i + 1u64
+    }
+    let mat = math.Mat4.from_cols(cols[0], cols[1], cols[2], m.w_axis)
+    return (mat, math.Vec3.new(size[0], size[1], size[2]))
+}
+
+priv fn st_interpf(a: f32, b: f32, t: f32) -> f32 {
+    return t * a + (1.0f32 - t) * b
+}
+
+/// Evaluate Stretch To in the constraint's owner/target spaces.
+pub fn evaluate_raw(owner: math.Mat4, target: Option<math.Mat4>, data: StretchTo) -> math.Mat4 fails { ba_anim.AnimError } {
+    let target_mat = match target {
+        .Some(v) => v
+        .None => fail ba_anim.err("missing Stretch To target")
+    }
+    if !math.Mat4.is_finite(owner) {
+        fail ba_anim.err("non-finite Stretch To owner")
+    }
+    if !math.Mat4.is_finite(target_mat) {
+        fail ba_anim.err("non-finite Stretch To target")
+    }
+    if data.volmode < st_VOLUME_XZ || data.volmode > st_NO_VOLUME {
+        fail ba_anim.err("invalid stretch volume mode ${data.volmode}")
+    }
+    if data.plane < st_PLANE_X || data.plane > st_PLANE_Z {
+        fail ba_anim.err("invalid stretch plane mode ${data.plane}")
+    }
+    if !std.f32.is_finite(data.bulge) {
+        fail ba_anim.err("non-finite stretch bulge")
+    }
+    let owner_mat = owner
+    if data.plane == st_SWING_Y {
+        owner_mat = cs_orthogonalize_m4_stable(owner_mat, 1u64, false)
+    }
+    let norm = st_normalize_m4_ex(owner_mat)
+    owner_mat = norm.0
+    let size = norm.1
+    let xx = math.Vec4.truncate(owner_mat.x_axis)
+    let zz = math.Vec4.truncate(owner_mat.z_axis)
+    let ow = math.Vec4.truncate(owner_mat.w_axis)
+    let tw = math.Vec4.truncate(target_mat.w_axis)
+    let direction = math.Vec3.sub(tw, ow)
+    let distance = math.Vec3.length(direction)
+    if distance > 0.0f32 {
+        direction = math.Vec3.scale(direction, 1.0f32 / distance)
+    }
+    if !(std.f32.is_finite(size.y) && std.f32.abs(size.y) > 1.0e-20f32) {
+        fail ba_anim.err("degenerate Stretch To owner scale")
+    }
+    let dist = distance / size.y
+    let orglength = data.orglength
+    if !(std.f32.is_finite(orglength) && orglength > 0.0f32 && dist > 0.0f32 && std.f32.is_finite(dist)) {
+        fail ba_anim.err("unbound or degenerate Stretch To length")
+    }
+    let scale = math.Vec3.new(1.0f32, dist / orglength, 1.0f32)
+    let bulge = std.f32.pow(orglength / dist, data.bulge)
+    if bulge > 1.0f32 && data.flag & st_USE_BULGE_MAX != 0i32 {
+        let bulge_max = std.f32.max(data.bulge_max, 1.0f32)
+        let hard = std.f32.min(bulge, bulge_max)
+        let range = bulge_max - 1.0f32
+        let scale_fac = if range > 0.0f32 { 1.0f32 / range } else { 0.0f32 }
+        let soft = 1.0f32 + range * std.f32.atan((bulge - 1.0f32) * scale_fac) / std.f32.HALF_PI
+        bulge = st_interpf(soft, hard, data.bulge_smooth)
+    }
+    if bulge < 1.0f32 && data.flag & st_USE_BULGE_MIN != 0i32 {
+        let bulge_min = std.f32.clamp(data.bulge_min, 0.0f32, 1.0f32)
+        let hard = std.f32.max(bulge, bulge_min)
+        let range = 1.0f32 - bulge_min
+        let scale_fac = if range > 0.0f32 { 1.0f32 / range } else { 0.0f32 }
+        let soft = 1.0f32 - range * std.f32.atan((1.0f32 - bulge) * scale_fac) / std.f32.HALF_PI
+        bulge = st_interpf(soft, hard, data.bulge_smooth)
+    }
+    if data.volmode == st_VOLUME_XZ {
+        let s = std.f32.sqrt(bulge)
+        scale = math.Vec3.new(s, scale.y, s)
+    } else if data.volmode == st_VOLUME_X {
+        scale = math.Vec3.new(bulge, scale.y, 1.0f32)
+    } else if data.volmode == st_VOLUME_Z {
+        scale = math.Vec3.new(1.0f32, scale.y, bulge)
+    } else if data.volmode == st_NO_VOLUME {
+        scale = math.Vec3.new(1.0f32, scale.y, 1.0f32)
+    } else {
+        fail ba_anim.err("invalid stretch volume mode ${data.volmode}")
+    }
+    if !math.Vec3.is_finite(scale) {
+        fail ba_anim.err("invalid Stretch To scale")
+    }
+    size = math.Vec3.mul(size, scale)
+    if data.plane == st_SWING_Y {
+        owner_mat = cs_damptrack_do_transform(owner_mat, direction, st_TRACK_Y)
+    } else if data.plane == st_PLANE_X {
+        let v = math.Vec3.cross(xx, direction)
+        let len = math.Vec3.length(v)
+        if !(len > 1.0e-20f32) {
+            fail ba_anim.err("degenerate Stretch To plane X")
+        }
+        let orth = math.Vec3.scale(v, 1.0f32 / len)
+        owner_mat.y_axis = math.Vec3.extend(direction, 0.0f32)
+        owner_mat.z_axis = math.Vec3.extend(orth, 0.0f32)
+        let v2 = math.Vec3.cross(direction, orth)
+        let len2 = math.Vec3.length(v2)
+        if !(len2 > 1.0e-20f32) {
+            fail ba_anim.err("degenerate Stretch To plane X")
+        }
+        let x = math.Vec3.scale(v2, 1.0f32 / len2)
+        owner_mat.x_axis = math.Vec3.extend(x, 0.0f32)
+    } else if data.plane == st_PLANE_Z {
+        let v = math.Vec3.cross(zz, direction)
+        let len = math.Vec3.length(v)
+        if !(len > 1.0e-20f32) {
+            fail ba_anim.err("degenerate Stretch To plane Z")
+        }
+        let orth = math.Vec3.scale(v, 1.0f32 / len)
+        owner_mat.y_axis = math.Vec3.extend(direction, 0.0f32)
+        owner_mat.x_axis = math.Vec3.extend(math.Vec3.neg(orth), 0.0f32)
+        let v2 = math.Vec3.cross(direction, orth)
+        let len2 = math.Vec3.length(v2)
+        if !(len2 > 1.0e-20f32) {
+            fail ba_anim.err("degenerate Stretch To plane Z")
+        }
+        let z = math.Vec3.scale(v2, 1.0f32 / len2)
+        owner_mat.z_axis = math.Vec3.extend(z, 0.0f32)
+    } else {
+        fail ba_anim.err("invalid stretch plane mode ${data.plane}")
+    }
+    owner_mat = cs_rescale_m4(owner_mat, size)
+    if !math.Mat4.is_finite(owner_mat) {
+        fail ba_anim.err("Stretch To produced a non-finite transform")
+    }
+    return owner_mat
+}

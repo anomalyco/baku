@@ -1,0 +1,1846 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.mocap_ops
+
+// ============================================================================
+// 1. mocap.import_bvh  —  read BVH, build BMOT v1 clip, optionally write & apply
+// ============================================================================
+
+pub fn handle_import_bvh(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let bvh_path_opt = ba_commands.jv.text_opt(params, "bvh_path")?;
+    let bvh_text_opt = ba_commands.jv.text_opt(params, "bvh_text")?;
+    let out_path_opt = ba_commands.jv.text_opt(params, "out_path")?;
+    let apply = ba_commands.jv.flag(params, "apply", false)?;
+    let looping = ba_commands.jv.flag(params, "looping", false)?;
+    let unit_scale_opt = ba_commands.jv.opt_f32(params, "unit_scale")?;
+
+    match unit_scale_opt {
+        .Some(s) => {
+            if !s.is_finite() || s <= 0.0 {
+                return .Err(ba_commands.jv.err_val("unit_scale must be finite and > 0"));
+            }
+        },
+        .None => {},
+    }
+
+    let has_bvh_path = match bvh_path_opt {
+        .Some(p) => p.len() > 0u64,
+        .None => false,
+    };
+    let has_bvh_text = match bvh_text_opt {
+        .Some(t) => t.len() > 0u64,
+        .None => false,
+    };
+    if !has_bvh_path && !has_bvh_text {
+        return .Err(ba_commands.jv.err_val(
+            "mocap.import_bvh requires either 'bvh_path' or 'bvh_text'",
+        ));
+    }
+    if !apply {
+        let has_out = match out_path_opt {
+            .Some(o) => o.len() > 0u64,
+            .None => false,
+        };
+        if !has_out {
+            return .Err(ba_commands.jv.err_val(
+                "mocap.import_bvh requires 'out_path' when 'apply' is false",
+            ));
+        }
+    }
+
+    let bvh_text: str = if has_bvh_text {
+        match bvh_text_opt {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+    } else {
+        match bvh_path_opt {
+            .Some(p) => read_file_text("BVH file", p)?,
+            .None => return .Err(ba_commands.jv.err_val("missing BVH source")),
+        }
+    };
+
+    let clip_res = ba_commands.handlers.mocap.bvh_to_bmot(bvh_text, unit_scale_opt, looping);
+    let clip = match clip_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err(ba_commands.jv.err_val("BVH import failed: $e")),
+    };
+
+    let encoded_res = ba_commands.handlers.mocap.encode_bmot_v1(clip);
+    let encoded = match encoded_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_internal("encoding .bmot v1 failed: $e")),
+    };
+    let file_hash = ba_commands.jv.blake3_hex(encoded.view_of());
+
+    let written_path: Option<str> = .None;
+    match out_path_opt {
+        .Some(out) => {
+            if out.len() > 0u64 {
+                write_tracked_file(mut ctx, out, encoded.view_of())?;
+                written_path = .Some(out.clone());
+            }
+        },
+        .None => {},
+    }
+
+    let applied_val: std.json.Value = ba_commands.jv.null_v();
+    if apply {
+        let default_stem: str = match bvh_path_opt {
+            .Some(p) => match ba_commands.path.file_stem(p) {
+                .Some(s) => s.clone(),
+                .None => "bvh_clip",
+            },
+            .None => "bvh_clip",
+        };
+        let applied = apply_clip_to_scene(mut ctx, clip, params, default_stem)?;
+        applied_val = applied;
+    }
+
+    let out = ba_commands.jv.obj();
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true));
+    match written_path {
+        .Some(p) => ba_commands.jv.set(mut out, "out_path", ba_commands.jv.str_v(p)),
+        .None => ba_commands.jv.set(mut out, "out_path", ba_commands.jv.null_v()),
+    }
+    ba_commands.jv.set(
+        mut out,
+        "rig_kind",
+        ba_commands.jv.str_v(ba_commands.handlers.mocap.RigKind.as_str(clip.rig_kind)),
+    );
+    ba_commands.jv.set(mut out, "fps", ba_commands.jv.f32_v(clip.fps));
+    ba_commands.jv.set(
+        mut out,
+        "frame_count",
+        ba_commands.jv.u64_v(ba_commands.handlers.mocap.BmotClip.frame_count(clip)),
+    );
+    ba_commands.jv.set(
+        mut out,
+        "joint_count",
+        ba_commands.jv.u64_v(ba_commands.handlers.mocap.BmotClip.joint_count(clip)),
+    );
+    ba_commands.jv.set(mut out, "bytes", ba_commands.jv.u64_v(encoded.len()));
+    ba_commands.jv.set(mut out, "blake3", ba_commands.jv.str_v(file_hash));
+    ba_commands.jv.set(mut out, "applied", applied_val);
+    .Ok(out)
+}
+
+// ============================================================================
+// 2. mocap.import_smpl  —  parse NPZ/NPY or JSON SMPL clip, build BMOT v1
+// ============================================================================
+
+pub fn handle_import_smpl(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let smpl_path = match ba_commands.jv.text_opt(params, "smpl_path")? {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.jv.err_val(
+            "mocap.import_smpl requires non-empty 'smpl_path'",
+        )),
+    };
+    if smpl_path.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val(
+            "mocap.import_smpl requires non-empty 'smpl_path'",
+        ));
+    }
+    let out_path_opt = ba_commands.jv.text_opt(params, "out_path")?;
+    let apply = ba_commands.jv.flag(params, "apply", false)?;
+    if !apply {
+        let has_out = match out_path_opt {
+            .Some(o) => o.len() > 0u64,
+            .None => false,
+        };
+        if !has_out {
+            return .Err(ba_commands.jv.err_val(
+                "mocap.import_smpl requires 'out_path' when 'apply' is false",
+            ));
+        }
+    }
+
+    let source_fps: f32 = ba_commands.jv.f32_or(params, "source_fps", 30.0);
+    if !source_fps.is_finite() || source_fps <= 0.0 {
+        return .Err(ba_commands.jv.err_val("source_fps must be finite and > 0"));
+    }
+    let has_trans = ba_commands.jv.flag(params, "has_trans", true)?;
+    let z_up = ba_commands.jv.flag(params, "z_up", false)?;
+    let looping = ba_commands.jv.flag(params, "looping", false)?;
+
+    let raw_bytes = read_file_bytes("SMPL file", smpl_path)?;
+    let clip_res = parse_smpl_bytes(raw_bytes.view_of(), source_fps, has_trans, z_up, looping);
+    let clip = match clip_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err(ba_commands.jv.err_val("SMPL import failed: $e")),
+    };
+
+    let encoded_res = ba_commands.handlers.mocap.encode_bmot_v1(clip);
+    let encoded = match encoded_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_internal("encoding .bmot v1 failed: $e")),
+    };
+    let file_hash = ba_commands.jv.blake3_hex(encoded.view_of());
+
+    let written_path: Option<str> = .None;
+    match out_path_opt {
+        .Some(out) => {
+            if out.len() > 0u64 {
+                write_tracked_file(mut ctx, out, encoded.view_of())?;
+                written_path = .Some(out.clone());
+            }
+        },
+        .None => {},
+    }
+
+    let applied_val: std.json.Value = ba_commands.jv.null_v();
+    if apply {
+        let stem_opt = ba_commands.path.file_stem(smpl_path);
+        let default_stem: str = match stem_opt {
+            .Some(s) => s.clone(),
+            .None => "smpl_clip",
+        };
+        let applied = apply_clip_to_scene(mut ctx, clip, params, default_stem)?;
+        applied_val = applied;
+    }
+
+    let out = ba_commands.jv.obj();
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true));
+    match written_path {
+        .Some(p) => ba_commands.jv.set(mut out, "out_path", ba_commands.jv.str_v(p)),
+        .None => ba_commands.jv.set(mut out, "out_path", ba_commands.jv.null_v()),
+    }
+    ba_commands.jv.set(
+        mut out,
+        "rig_kind",
+        ba_commands.jv.str_v(ba_commands.handlers.mocap.RigKind.as_str(clip.rig_kind)),
+    );
+    ba_commands.jv.set(mut out, "fps", ba_commands.jv.f32_v(clip.fps));
+    ba_commands.jv.set(
+        mut out,
+        "frame_count",
+        ba_commands.jv.u64_v(ba_commands.handlers.mocap.BmotClip.frame_count(clip)),
+    );
+    ba_commands.jv.set(
+        mut out,
+        "joint_count",
+        ba_commands.jv.u64_v(ba_commands.handlers.mocap.BmotClip.joint_count(clip)),
+    );
+    ba_commands.jv.set(mut out, "bytes", ba_commands.jv.u64_v(encoded.len()));
+    ba_commands.jv.set(mut out, "blake3", ba_commands.jv.str_v(file_hash));
+    ba_commands.jv.set(mut out, "applied", applied_val);
+    .Ok(out)
+}
+
+// ============================================================================
+// 3. mocap.apply_bmot  —  decode BMOT v1 and bind to scene actor
+// ============================================================================
+
+pub fn handle_apply_bmot(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let path_str = match ba_commands.jv.text_opt(params, "path")? {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.jv.err_val(
+            "mocap.apply_bmot requires non-empty 'path'",
+        )),
+    };
+    if path_str.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val(
+            "mocap.apply_bmot requires non-empty 'path'",
+        ));
+    }
+    let bytes = read_file_bytes("mocap.apply_bmot", path_str)?;
+    let clip_res = ba_commands.handlers.mocap.decode_bmot_v1(bytes.view_of());
+    let clip = match clip_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err(ba_commands.jv.err_val("invalid .bmot file: $e")),
+    };
+    let stem_opt = ba_commands.path.file_stem(path_str);
+    let stem: str = match stem_opt {
+        .Some(s) => s.clone(),
+        .None => "clip",
+    };
+    apply_clip_to_scene(mut ctx, clip, params, stem)
+}
+
+// ============================================================================
+// 4. mocap.export_bmot  —  re-encode BMOT v1 with optional metadata overrides
+// ============================================================================
+
+priv fn sample_action_curve(curves: [ba_commands.dom.FCurveData], path: str, index: i32, frame: f64) -> Option<f64> {
+    let i: u64 = 0u64
+    while i < curves.len() {
+        if curves[i].data_path == path && curves[i].array_index == index {
+            let fc = curves[i].clone()
+            return .Some(ba_commands.dom.eval_fcurve(fc, frame))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn sample_curve_or(curves: [ba_commands.dom.FCurveData], path: str, index: i32, frame: f64, fallback: f32) -> f32 {
+    match sample_action_curve(curves, path, index, frame) {
+        .Some(v) => v.to_f32(),
+        .None => fallback,
+    }
+}
+
+pub fn handle_export_bmot(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let path_str = match ba_commands.jv.text_opt(params, "path")? {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.jv.err_val(
+            "mocap.export_bmot requires non-empty 'path'",
+        )),
+    };
+    if path_str.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val(
+            "mocap.export_bmot requires non-empty 'path'",
+        ));
+    }
+    let requested_actor = ba_commands.jv.text_opt(params, "actor")?;
+    let actor = resolve_target_actor(ctx.engine, requested_actor)?;
+    let obj = match ctx.engine.object_data_by_handle(actor.rig_handle) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(ba_commands.jv.err_internal("reading actor '${actor.rig_name}': ${e.message}")),
+    };
+    let arm_opt: Option<ba_commands.dom.ArmatureData> = .None
+    let ai_search: u64 = 0u64
+    while ai_search < ctx.engine.doc.armatures.len() {
+        if ctx.engine.doc.armatures[ai_search].id == obj.data_id {
+            arm_opt = .Some(ctx.engine.doc.armatures[ai_search].clone())
+            break
+        }
+        ai_search = ai_search + 1u64
+    }
+    let arm = match arm_opt {
+        .Some(a) => a,
+        .None => return .Err(ba_commands.jv.err_state("actor has no armature data")),
+    };
+    let jc = arm.bones.len()
+    if jc == 0u64 {
+        return .Err(ba_commands.jv.err_state("armature has no bones to export"))
+    }
+    let joint_names = Vec.with_capacity<str>(jc)
+    let parent_indices = Vec.with_capacity<i16>(jc)
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(jc)
+    let root_idx: i32 = -1i32
+    let bi: u64 = 0u64
+    while bi < jc {
+        let bone = arm.bones[bi]
+        joint_names.push(bone.name.clone())
+        match bone.parent {
+            .Some(pname) => {
+                let pi: i32 = -1i32
+                let pj: u64 = 0u64
+                while pj < jc {
+                    if arm.bones[pj].name == pname {
+                        pi = pj.to_i32()
+                        break
+                    }
+                    pj = pj + 1u64
+                }
+                parent_indices.push(pi.to_i16())
+            }
+            .None => {
+                parent_indices.push(-1i16)
+                if root_idx < 0i32 {
+                    root_idx = bi.to_i32()
+                }
+            }
+        }
+        rest_offsets.push(bone.head)
+        bi = bi + 1u64
+    }
+    let action_idx_opt: Option<u64> = .None
+    let action_name: str = ""
+    match obj.action {
+        .Some(bound) => {
+            let ai: u64 = 0u64
+            while ai < ctx.engine.doc.actions.len() {
+                if ctx.engine.doc.actions[ai].id == bound.action.id {
+                    action_idx_opt = .Some(ai)
+                    action_name = ctx.engine.doc.actions[ai].name.clone()
+                    break
+                }
+                ai = ai + 1u64
+            }
+        }
+        .None => {}
+    }
+    let curves: Vec<ba_commands.dom.FCurveData> = match action_idx_opt {
+        .Some(ai) => ctx.engine.doc.actions[ai].fcurves.clone(),
+        .None => Vec.new<ba_commands.dom.FCurveData>(),
+    }
+
+    let def_start: i32 = 1i32
+    let def_end: i32 = 1i32
+    let def_fps: f32 = 24.0f32
+    match ctx.engine.active_scene_data() {
+        .Ok(sc) => {
+            def_start = sc.frame_start
+            def_end = sc.frame_end
+        }
+        .Err(_) => {}
+    }
+    match action_idx_opt {
+        .Some(ai) => {
+            let afs = std.f32.round(ctx.engine.doc.actions[ai].frame_start).to_i32()
+            let afe = std.f32.round(ctx.engine.doc.actions[ai].frame_end).to_i32()
+            if afe > afs {
+                def_start = afs
+                def_end = afe
+            }
+        }
+        .None => {}
+    }
+    let frame_start = ba_commands.jv.i32_at(params, "frame_start") ?? def_start
+    let frame_end = ba_commands.jv.i32_at(params, "frame_end") ?? def_end
+    if frame_end < frame_start {
+        return .Err(ba_commands.jv.err_val("frame_end must be >= frame_start"))
+    }
+    let fps = ba_commands.jv.f32_at(params, "fps") ?? def_fps
+    if !fps.is_finite() || fps <= 0.0 {
+        return .Err(ba_commands.jv.err_val("fps must be finite and > 0"))
+    }
+    let looping = ba_commands.jv.flag(params, "looping", false)?;
+    let frame_count = (frame_end - frame_start + 1i32).to_u64()
+    let root_path = if root_idx >= 0i32 {
+        "pose.bones[\"${joint_names[root_idx.to_u64()]}\"].location"
+    } else {
+        ""
+    };
+    let root_pos = Vec.with_capacity<[f32; 3]>(frame_count)
+    let joint_rot = Vec.with_capacity<[f32; 4]>(frame_count * jc)
+    let fi: u64 = 0u64
+    while fi < frame_count {
+        let frame = (frame_start.to_i64() + fi.to_i64()).to_f64()
+        if root_idx >= 0i32 {
+            let rx = sample_curve_or(curves.view_of(), root_path, 0i32, frame, 0.0f32)
+            let ry = sample_curve_or(curves.view_of(), root_path, 1i32, frame, 0.0f32)
+            let rz = sample_curve_or(curves.view_of(), root_path, 2i32, frame, 0.0f32)
+            root_pos.push([rx, ry, rz])
+        } else {
+            root_pos.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        let j: u64 = 0u64
+        while j < jc {
+            let qpath = "pose.bones[\"${joint_names[j]}\"].rotation_quaternion"
+            let qw = sample_curve_or(curves.view_of(), qpath, 0i32, frame, 1.0f32)
+            let qx = sample_curve_or(curves.view_of(), qpath, 1i32, frame, 0.0f32)
+            let qy = sample_curve_or(curves.view_of(), qpath, 2i32, frame, 0.0f32)
+            let qz = sample_curve_or(curves.view_of(), qpath, 3i32, frame, 0.0f32)
+            let qn = ba_commands.math.Quat.norm(ba_commands.math.Quat.from_wxyz_f32([qw, qx, qy, qz]))
+            joint_rot.push(ba_commands.math.Quat.to_xyzw_f32(qn))
+            j = j + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let clip = ba_commands.handlers.mocap.BmotClip {
+        fps: fps,
+        rig_kind: .Mhr,
+        looping: looping,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: Vec.new<str>(),
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .None,
+        key_author: .None,
+        blendshapes: Vec.new<f32>(),
+    };
+    let encoded_res = ba_commands.handlers.mocap.encode_bmot_v1(clip);
+    let encoded = match encoded_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_internal("encoding .bmot v1 failed: $e")),
+    };
+    let file_hash = ba_commands.jv.blake3_hex(encoded.view_of());
+    write_tracked_file(mut ctx, path_str, encoded.view_of())?;
+
+    let out = ba_commands.jv.obj();
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true));
+    ba_commands.jv.set(mut out, "path", ba_commands.jv.str_v(path_str));
+    ba_commands.jv.set(mut out, "actor", ba_commands.jv.str_v(actor.actor_name));
+    ba_commands.jv.set(mut out, "armature", ba_commands.jv.str_v(actor.rig_name));
+    ba_commands.jv.set(mut out, "action_name", ba_commands.jv.str_v(action_name));
+    ba_commands.jv.set(mut out, "version", ba_commands.jv.u32_v(ba_commands.handlers.mocap.BMOT_VERSION));
+    ba_commands.jv.set(mut out, "rig_kind", ba_commands.jv.str_v("mhr"));
+    ba_commands.jv.set(mut out, "fps", ba_commands.jv.f32_v(fps));
+    ba_commands.jv.set(mut out, "frame_start", ba_commands.jv.i32_v(frame_start));
+    ba_commands.jv.set(mut out, "frame_end", ba_commands.jv.i32_v(frame_end));
+    ba_commands.jv.set(mut out, "frame_count", ba_commands.jv.u64_v(frame_count));
+    ba_commands.jv.set(mut out, "joint_count", ba_commands.jv.u64_v(jc));
+    ba_commands.jv.set(mut out, "bytes", ba_commands.jv.u64_v(encoded.len()));
+    ba_commands.jv.set(mut out, "blake3", ba_commands.jv.str_v(file_hash));
+    ba_commands.jv.set(mut out, "agent_frames", ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut out, "animator_frames", ba_commands.jv.u64_v(0u64));
+    .Ok(out)
+}
+
+// ============================================================================
+// 5. mocap.info  —  inspect a .bmot file
+// ============================================================================
+
+pub fn handle_info(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let path_str = match ba_commands.jv.text_opt(params, "path")? {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.jv.err_val("mocap.info requires non-empty 'path'")),
+    };
+    if path_str.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val("mocap.info requires non-empty 'path'"));
+    }
+    let bytes = read_file_bytes("mocap.info", path_str)?;
+
+    let header_res = ba_commands.handlers.mocap.parse_bmot_header(bytes.view_of());
+    let header = match header_res {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ba_commands.jv.err_val("invalid .bmot file: $e")),
+    };
+    let clip_res = ba_commands.handlers.mocap.decode_bmot_v1(bytes.view_of());
+    let clip = match clip_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err(ba_commands.jv.err_val("invalid .bmot body: $e")),
+    };
+
+    let frame_count = header.frame_count;
+    let fps = header.fps;
+    let duration_s: f64 = if frame_count <= 1u64 || fps <= 0.0 {
+        0.0
+    } else {
+        (frame_count - 1u64).to_f64() / fps.to_f64()
+    };
+    let duration_r = ba_commands.jv.round4(duration_s);
+
+    let has_contacts = (header.flags & ba_commands.handlers.mocap.BMOT_FLAG_CONTACTS) != 0u32;
+    let has_author = (header.flags & ba_commands.handlers.mocap.BMOT_FLAG_AUTHOR) != 0u32;
+    let looping = (header.flags & ba_commands.handlers.mocap.BMOT_FLAG_LOOPING) != 0u32;
+
+    let jn_arr = Vec.new<std.json.Value>();
+    let i = 0u64;
+    while i < clip.joint_names.len() {
+        jn_arr.push(ba_commands.jv.str_v(clip.joint_names[i]));
+        i = i + 1u64;
+    }
+    let jn_val = ba_commands.jv.list_v(move jn_arr);
+
+    let bn_arr = Vec.new<std.json.Value>();
+    let i2 = 0u64;
+    while i2 < clip.blendshape_names.len() {
+        bn_arr.push(ba_commands.jv.str_v(clip.blendshape_names[i2]));
+        i2 = i2 + 1u64;
+    }
+    let bn_val = ba_commands.jv.list_v(move bn_arr);
+
+    let agent_frames: u64 = 0u64;
+    let animator_frames: u64 = 0u64;
+    match clip.key_author {
+        .Some(authors) => {
+            let ai = 0u64;
+            while ai < authors.len() {
+                let a = authors[ai];
+                let s = ba_commands.handlers.mocap.KeyProvenance.as_str(a);
+                if s == "agent" {
+                    agent_frames = agent_frames + 1u64;
+                } else if s == "animator" {
+                    animator_frames = animator_frames + 1u64;
+                }
+                ai = ai + 1u64;
+            }
+        },
+        .None => {},
+    }
+
+    let file_hash = ba_commands.jv.blake3_hex(bytes.view_of());
+    let payload_hash_hex = ba_commands.jv.hex_32(header.payload_hash);
+
+    let out = ba_commands.jv.obj();
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true));
+    ba_commands.jv.set(mut out, "path", ba_commands.jv.str_v(path_str));
+    ba_commands.jv.set(mut out, "version", ba_commands.jv.u32_v(header.version));
+    ba_commands.jv.set(
+        mut out,
+        "rig_kind",
+        ba_commands.jv.str_v(ba_commands.handlers.mocap.RigKind.as_str(header.rig_kind)),
+    );
+    ba_commands.jv.set(mut out, "fps", ba_commands.jv.f32_v(header.fps));
+    ba_commands.jv.set(mut out, "frame_count", ba_commands.jv.u64_v(header.frame_count));
+    ba_commands.jv.set(mut out, "joint_count", ba_commands.jv.u64_v(header.joint_count));
+    ba_commands.jv.set(
+        mut out,
+        "blendshape_count",
+        ba_commands.jv.u64_v(header.blendshape_count),
+    );
+    ba_commands.jv.set(mut out, "has_contacts", ba_commands.jv.bool_v(has_contacts));
+    ba_commands.jv.set(mut out, "has_author", ba_commands.jv.bool_v(has_author));
+    ba_commands.jv.set(mut out, "looping", ba_commands.jv.bool_v(looping));
+    ba_commands.jv.set(mut out, "duration_s", ba_commands.jv.f64_v(duration_r));
+    ba_commands.jv.set(mut out, "bytes", ba_commands.jv.u64_v(bytes.len()));
+    ba_commands.jv.set(mut out, "blake3", ba_commands.jv.str_v(file_hash));
+    ba_commands.jv.set(mut out, "payload_blake3", ba_commands.jv.str_v(payload_hash_hex));
+    ba_commands.jv.set(mut out, "joint_names", jn_val);
+    ba_commands.jv.set(mut out, "blendshape_names", bn_val);
+    ba_commands.jv.set(mut out, "agent_frames", ba_commands.jv.u64_v(agent_frames));
+    ba_commands.jv.set(mut out, "animator_frames", ba_commands.jv.u64_v(animator_frames));
+    .Ok(out)
+}
+
+// ============================================================================
+// File helpers
+// ============================================================================
+
+priv fn read_file_bytes(what: str, path: str) -> Result<Vec<u8>, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let r = ba_commands.path.read_bytes(path);
+    match r {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(ba_commands.jv.err_io("reading", path, e)),
+    }
+}
+
+priv fn read_file_text(what: str, path: str) -> Result<str, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let r = ba_commands.path.read_text(path);
+    match r {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(ba_commands.jv.err_val("cannot read $what '$path': $e")),
+    }
+}
+
+priv fn write_tracked_file(
+    mut ctx: ba_commands.state.CommandContext,
+    path: str,
+    bytes: [u8],
+) -> Result<(), ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    ba_commands.path.ensure_parent(path)?;
+    let cap: u64 = ctx.config.file_rollback_max_bytes;
+    let tracked_opt = ctx.state.before_file_write(path, cap)?;
+    let wr = ba_commands.path.write_bytes(path, bytes);
+    match tracked_opt {
+        .Some(key) => {
+            ctx.state.after_file_write(key);
+        },
+        .None => {},
+    }
+    match wr {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("writing", path, e)),
+    }
+}
+
+// ============================================================================
+// Actor resolution
+// ============================================================================
+
+priv fn resolve_target_actor(
+    engine: ba_commands.dom.NativeEngine,
+    requested: Option<str>,
+) -> Result<ba_commands.handlers.mocap.ResolvedActor, ba_protocol.CommandError> {
+    match requested {
+        .Some(req_name) => {
+            if req_name.len() == 0u64 {
+                return resolve_auto_actor(engine);
+            }
+            let direct_res = engine.find(ba_commands.dom.Kind.Object, req_name);
+            match direct_res {
+                .Ok(h) => {
+                    let eng = engine.clone();
+                    let pose_res = eng.ensure_object_pose(h);
+                    match pose_res {
+                        .Ok(.Some(arm_h)) => {
+                            return .Ok(ba_commands.handlers.mocap.ResolvedActor {
+                                rig_handle: h,
+                                arm_handle: arm_h,
+                                rig_name: req_name.clone(),
+                                actor_name: req_name.clone(),
+                            });
+                        },
+                        .Ok(.None) => {},
+                        .Err(_) => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+            let rig_name = "$req_name.Rig";
+            let rig_res = engine.find(ba_commands.dom.Kind.Object, rig_name);
+            match rig_res {
+                .Ok(h) => {
+                    let eng = engine.clone();
+                    let pose_res = eng.ensure_object_pose(h);
+                    match pose_res {
+                        .Ok(.Some(arm_h)) => {
+                            return .Ok(ba_commands.handlers.mocap.ResolvedActor {
+                                rig_handle: h,
+                                arm_handle: arm_h,
+                                rig_name: rig_name.clone(),
+                                actor_name: req_name.clone(),
+                            });
+                        },
+                        .Ok(.None) => {},
+                        .Err(_) => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+            return .Err(ba_commands.jv.err_state(
+                "No MHR armature found for actor '$req_name'",
+            ));
+        },
+        .None => resolve_auto_actor(engine),
+    }
+}
+
+priv fn resolve_auto_actor(
+    engine: ba_commands.dom.NativeEngine,
+) -> Result<ba_commands.handlers.mocap.ResolvedActor, ba_protocol.CommandError> {
+    match engine.active_object() {
+        .Some(h) => {
+            let eng = engine.clone();
+            let pose_res = eng.ensure_object_pose(h);
+            match pose_res {
+                .Ok(.Some(arm_h)) => {
+                    return .Ok(ba_commands.handlers.mocap.ResolvedActor {
+                        rig_handle: h,
+                        arm_handle: arm_h,
+                        rig_name: "active",
+                        actor_name: "active",
+                    });
+                },
+                .Ok(.None) => {},
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    return .Err(ba_commands.jv.err_state(
+        "Scene contains no armature object to target",
+    ));
+}
+
+// ============================================================================
+// Scene application
+// ============================================================================
+
+priv fn guess_root_bone(
+    clip: ba_commands.handlers.mocap.BmotClip,
+    arm_handle: ba_commands.dom.Handle,
+    engine: ba_commands.dom.NativeEngine,
+) -> Option<str> {
+    let cands = ["pelvis", "root", "hips", "Hips", "skeleton_root"];
+    let ci = 0u64;
+    while ci < 5u64 {
+        let name = cands[ci];
+        let r = engine.find_bone(arm_handle, name);
+        match r {
+            .Ok(_) => {
+                return .Some(name.clone());
+            },
+            .Err(_) => {},
+        }
+        ci = ci + 1u64;
+    }
+    if clip.joint_names.len() > 0u64 {
+        let n = clip.joint_names[0];
+        let r = engine.find_bone(arm_handle, n);
+        match r {
+            .Ok(_) => {
+                return .Some(n.clone());
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+priv fn apply_clip_to_scene(
+    mut ctx: ba_commands.state.CommandContext,
+    clip: ba_commands.handlers.mocap.BmotClip,
+    params: std.json.Value,
+    default_clip_stem: str,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv }
+{
+    let requested_actor = ba_commands.jv.text_opt(params, "actor")?;
+    let start_frame = ba_commands.jv.i32_or(params, "start_frame", 1i32);
+
+    match ba_commands.jv.opt_f32(params, "fps")? {
+        .Some(f) => {
+            if !f.is_finite() || f <= 0.0 {
+                return .Err(ba_commands.jv.err_val("fps must be finite and > 0"));
+            }
+        },
+        .None => {},
+    }
+    let floor_z: f32 = ba_commands.jv.f32_or(params, "floor_z", 0.0);
+    if !floor_z.is_finite() {
+        return .Err(ba_commands.jv.err_val("floor_z must be finite"));
+    }
+
+    let actor = resolve_target_actor(ctx.engine, requested_actor)?;
+
+    let frames = ba_commands.handlers.mocap.BmotClip.frame_count(clip);
+    let joints = ba_commands.handlers.mocap.BmotClip.joint_count(clip);
+    if frames == 0u64 || joints == 0u64 {
+        return .Err(ba_commands.jv.err_val("clip has no frames or joints"));
+    }
+
+    let channels = Vec.new<(str, Vec<(f64, Vec<f32>)>)>();
+    let channel_count: u64 = 0u64;
+
+    let j = 0u64;
+    while j < joints {
+        let jname = clip.joint_names[j];
+        let chk = ctx.engine.find_bone(actor.arm_handle, jname);
+        match chk {
+            .Ok(_) => {
+                let path = "pose.bones[\"$jname\"].rotation_quaternion";
+                let keys = Vec.new<(f64, Vec<f32>)>();
+                let fi = 0u64;
+                while fi < frames {
+                    let idx = fi * joints + j;
+                    if idx < clip.joint_rot.len() {
+                        let q = clip.joint_rot[idx];
+                        let qv = Vec.new<f32>();
+                        qv.push(q[3]);
+                        qv.push(q[0]);
+                        qv.push(q[1]);
+                        qv.push(q[2]);
+                        let f = (start_frame.to_i64() + fi.to_i64()).to_f64();
+                        keys.push((f, qv));
+                    }
+                    fi = fi + 1u64;
+                }
+                if keys.len() > 0u64 {
+                    channels.push((path, keys));
+                    channel_count = channel_count + 1u64;
+                }
+            },
+            .Err(_) => {},
+        }
+        j = j + 1u64;
+    }
+
+    match guess_root_bone(clip, actor.arm_handle, ctx.engine) {
+        .Some(rname) => {
+            let path = "pose.bones[\"$rname\"].location";
+            let keys = Vec.new<(f64, Vec<f32>)>();
+            let fi = 0u64;
+            while fi < frames {
+                if fi < clip.root_pos.len() {
+                    let pos = clip.root_pos[fi];
+                    let pv = Vec.new<f32>();
+                    pv.push(pos[0]);
+                    pv.push(pos[1]);
+                    pv.push(pos[2]);
+                    let f = (start_frame.to_i64() + fi.to_i64()).to_f64();
+                    keys.push((f, pv));
+                }
+                fi = fi + 1u64;
+            }
+            if keys.len() > 0u64 {
+                channels.push((path, keys));
+                channel_count = channel_count + 1u64;
+            }
+        },
+        .None => {},
+    }
+
+    if channel_count > 0u64 {
+        let ins_res = ctx.engine.keyframes_insert_batch(actor.rig_handle, channels);
+        match ins_res {
+            .Ok(_) => {},
+            .Err(e) => return .Err(ba_commands.jv.err_state(
+                "inserting keyframes failed: $e",
+            )),
+        }
+    }
+
+    let dg = ctx.engine.depsgraph_update();
+    match dg {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+
+    let applied = ba_commands.jv.obj();
+    ba_commands.jv.set(mut applied, "applied", ba_commands.jv.bool_v(true));
+    ba_commands.jv.set(mut applied, "actor", ba_commands.jv.str_v(actor.actor_name));
+    ba_commands.jv.set(mut applied, "rig", ba_commands.jv.str_v(actor.rig_name));
+    ba_commands.jv.set(mut applied, "start_frame", ba_commands.jv.i32_v(start_frame));
+    ba_commands.jv.set(mut applied, "clip_name", ba_commands.jv.str_v(default_clip_stem));
+    ba_commands.jv.set(mut applied, "channels", ba_commands.jv.u64_v(channel_count));
+    ba_commands.jv.set(mut applied, "frames", ba_commands.jv.u64_v(frames));
+    .Ok(applied)
+}
+
+// ============================================================================
+// SMPL parsing (NPZ / ZIP / NPY + JSON)
+// ============================================================================
+
+priv fn parse_smpl_bytes(
+    raw: [u8],
+    source_fps: f32,
+    has_trans: bool,
+    z_up: bool,
+    looping: bool,
+) -> Result<ba_commands.handlers.mocap.BmotClip, str> {
+    if raw.len() < 4u64 {
+        return .Err("smpl file too short");
+    }
+    let is_zip = raw[0] == 'P' && raw[1] == 'K' && raw[2] == 0x03u8 && raw[3] == 0x04u8;
+    let first_nonws: u8 = 0u8;
+    let i = 0u64;
+    while i < raw.len() {
+        let b = raw[i];
+        if b != 0x20u8 && b != 0x09u8 && b != 0x0au8 && b != 0x0du8 {
+            first_nonws = b;
+            break;
+        }
+        i = i + 1u64;
+    }
+    let is_json = first_nonws == 0x7bu8 || first_nonws == 0x5bu8;
+
+    if is_zip {
+        let arrays_res = parse_smpl_npz(raw);
+        let arrays = match arrays_res {
+            .Ok(a) => a,
+            .Err(e) => return .Err("npz parse: $e"),
+        };
+        return build_bmot_from_arrays(arrays, source_fps, has_trans, z_up, looping);
+    } else if is_json {
+        let text = utf8_bytes_to_str(raw)?;
+        let arrays_res = parse_smpl_json(text);
+        let arrays = match arrays_res {
+            .Ok(a) => a,
+            .Err(e) => return .Err("json parse: $e"),
+        };
+        return build_bmot_from_arrays(arrays, source_fps, has_trans, z_up, looping);
+    }
+    return .Err("unrecognized SMPL file format (expected .npz/.zip or JSON)");
+}
+
+priv fn parse_smpl_json(
+    text: str,
+) -> Result<std.BTreeMap<str, ba_commands.handlers.mocap.NpyArray>, str> {
+    let parsed_res = ba_commands.jv.parse(text);
+    let parsed = match parsed_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err("JSON parse failed: $e"),
+    };
+    let result = std.BTreeMap.new<str, ba_commands.handlers.mocap.NpyArray>();
+
+    let keys = ["poses", "root_orient", "pose_body", "trans"];
+    let ki = 0u64;
+    while ki < 4u64 {
+        let key = keys[ki];
+        match ba_commands.jv.get(parsed, key) {
+            .Some(v) => {
+                match json_to_npy(v) {
+                    .Some(arr) => {
+                        result.insert(key.clone(), arr);
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        ki = ki + 1u64;
+    }
+
+    let scalar_keys = ["mocap_framerate", "fps"];
+    let si = 0u64;
+    while si < 2u64 {
+        let key = scalar_keys[si];
+        match ba_commands.jv.get(parsed, key) {
+            .Some(v) => {
+                match json_to_npy(v) {
+                    .Some(arr) => {
+                        result.insert(key.clone(), arr);
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        si = si + 1u64;
+    }
+
+    return .Ok(result);
+}
+
+priv fn json_to_npy(v: std.json.Value) -> Option<ba_commands.handlers.mocap.NpyArray> {
+    let shape = json_shape_of(v);
+    if shape.len() == 0u64 {
+        // Scalar number
+        let data = Vec.new<f64>();
+        let txt = ba_commands.jv.encode(v);
+        match ba_commands.jv.parse_f64_opt(txt) {
+            .Some(f) => { data.push(f); },
+            .None => {},
+        }
+        return .Some(ba_commands.handlers.mocap.NpyArray {
+            shape: Vec.new<u64>(),
+            data: data,
+            fortran: false,
+        });
+    }
+    let data = Vec.new<f64>();
+    collect_nums(v, mut data);
+    .Some(ba_commands.handlers.mocap.NpyArray {
+        shape: shape,
+        data: data,
+        fortran: false,
+    })
+}
+
+priv fn json_shape_of(v: std.json.Value) -> Vec<u64> {
+    let shape = Vec.new<u64>();
+    let iv = ba_commands.jv.items(v);
+    if iv.len() == 0u64 {
+        return shape;
+    }
+    // Only treat as list if it came from a List; if Number, items() returns empty
+    shape.push(iv.len());
+    let first = iv[0];
+    let iv2 = ba_commands.jv.items(first);
+    if iv2.len() > 0u64 {
+        shape.push(iv2.len());
+        let first2 = iv2[0];
+        let iv3 = ba_commands.jv.items(first2);
+        if iv3.len() > 0u64 {
+            shape.push(iv3.len());
+        }
+    }
+    shape
+}
+
+priv fn collect_nums(v: std.json.Value, mut data: Vec<f64>) {
+    let iv = ba_commands.jv.items(v);
+    if iv.len() > 0u64 {
+        let i = 0u64;
+        while i < iv.len() {
+            collect_nums(iv[i], mut data);
+            i = i + 1u64;
+        }
+        return;
+    }
+    // Leaf - parse as number
+    let txt = ba_commands.jv.encode(v);
+    match ba_commands.jv.parse_f64_opt(txt) {
+        .Some(f) => {
+            data.push(f);
+        },
+        .None => {
+            data.push(0.0);
+        },
+    }
+}
+
+priv fn parse_smpl_npz(
+    data: [u8],
+) -> Result<std.BTreeMap<str, ba_commands.handlers.mocap.NpyArray>, str> {
+    let result = std.BTreeMap.new<str, ba_commands.handlers.mocap.NpyArray>();
+    let total = data.len();
+    let pos: u64 = 0u64;
+    let entry_count: u64 = 0u64;
+
+    while pos + 4u64 <= total {
+        if data[pos] != 'P' || data[pos + 1u64] != 'K' {
+            break;
+        }
+        if data[pos + 2u64] != 0x03u8 || data[pos + 3u64] != 0x04u8 {
+            break;
+        }
+        if pos + 30u64 > total {
+            return .Err("zip truncated");
+        }
+        let method: u64 = data[pos + 8u64].to_u64()
+            | (data[pos + 9u64].to_u64() << 8u64);
+        let comp_size: u64 = data[pos + 18u64].to_u64()
+            | (data[pos + 19u64].to_u64() << 8u64)
+            | (data[pos + 20u64].to_u64() << 16u64)
+            | (data[pos + 21u64].to_u64() << 24u64);
+        let uncomp_size: u64 = data[pos + 22u64].to_u64()
+            | (data[pos + 23u64].to_u64() << 8u64)
+            | (data[pos + 24u64].to_u64() << 16u64)
+            | (data[pos + 25u64].to_u64() << 24u64);
+        let name_len: u64 = data[pos + 26u64].to_u64()
+            | (data[pos + 27u64].to_u64() << 8u64);
+        let extra_len: u64 = data[pos + 28u64].to_u64()
+            | (data[pos + 29u64].to_u64() << 8u64);
+
+        let name_start = pos + 30u64;
+        let name_end = name_start + name_len;
+        if name_end > total {
+            return .Err("zip name out of bounds");
+        }
+        let name_str = ascii_bytes_to_str(data, name_start, name_len)?;
+
+        let data_start = name_end + extra_len;
+        let data_end = data_start + comp_size;
+        if data_end > total {
+            return .Err("zip data out of bounds");
+        }
+
+        if is_dir_name(name_str) {
+            pos = data_end;
+            continue;
+        }
+
+        let content: Vec<u8> = if method == 0u64 {
+            let v = Vec.new<u8>();
+            let i = data_start;
+            while i < data_end {
+                v.push(data[i]);
+                i = i + 1u64;
+            }
+            v
+        } else if method == 8u64 {
+            if uncomp_size == 0u64 {
+                return .Err("zip deflate needs uncompressed size hint");
+            }
+            let max_out: u64 = uncomp_size + 16u64;
+            try {
+                std.compress.deflate.inflate_raw(data[data_start..data_end], max_out)?
+            } catch {
+                _ => return .Err("zip deflate failed"),
+            }
+        } else {
+            return .Err("zip method $method unsupported");
+        };
+
+        if has_npy_suffix(name_str) {
+            let npy_res = parse_npy(content.view_of());
+            match npy_res {
+                .Ok(arr) => {
+                    let stem = strip_npy_suffix(name_str);
+                    result.insert(stem, arr);
+                },
+                .Err(e) => {
+                    return .Err("npy parse for '$name_str': $e");
+                },
+            }
+        }
+
+        entry_count = entry_count + 1u64;
+        pos = data_end;
+    }
+
+    if entry_count == 0u64 {
+        return .Err("empty zip archive (no local entries found)");
+    }
+    .Ok(result)
+}
+
+priv fn is_dir_name(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false;
+    }
+    name.byte(name.len() - 1u64) == '/'
+}
+
+priv fn has_npy_suffix(name: str) -> bool {
+    let n = name.len();
+    if n < 4u64 {
+        return false;
+    }
+    let off = n - 4u64;
+    name.byte(off) == '.'
+        && name.byte(off + 1u64) == 'n'
+        && name.byte(off + 2u64) == 'p'
+        && name.byte(off + 3u64) == 'y'
+}
+
+priv fn strip_npy_suffix(name: str) -> str {
+    if !has_npy_suffix(name) {
+        return name.clone();
+    }
+    let n = name.len();
+    return name[0u64..n - 4u64].clone();
+}
+
+// ============================================================================
+// NPY parsing
+// ============================================================================
+
+priv fn parse_npy(bytes: [u8]) -> Result<ba_commands.handlers.mocap.NpyArray, str> {
+    if bytes.len() < 10u64 {
+        return .Err("npy too short");
+    }
+    if bytes[0] != 0x93u8 || bytes[1] != 'N' || bytes[2] != 'U'
+        || bytes[3] != 'M' || bytes[4] != 'P' || bytes[5] != 'Y'
+    {
+        return .Err("npy bad magic");
+    }
+    let major = bytes[6];
+    let header_len: u64 = 0u64
+    let header_start: u64 = 0u64
+    if major == 1u8 {
+        header_len = bytes[8].to_u64() | (bytes[9].to_u64() << 8u64);
+        header_start = 10u64;
+    } else if major == 2u8 {
+        if bytes.len() < 12u64 {
+            return .Err("npy too short for v2");
+        }
+        header_len = bytes[8].to_u64()
+            | (bytes[9].to_u64() << 8u64)
+            | (bytes[10].to_u64() << 16u64)
+            | (bytes[11].to_u64() << 24u64);
+        header_start = 12u64;
+    } else {
+        return .Err("npy version $major unsupported");
+    }
+    let header_end = header_start + header_len;
+    if header_end > bytes.len() {
+        return .Err("npy header exceeds file");
+    }
+
+    let header_str = "";
+    let i = header_start;
+    while i < header_end {
+        let b = bytes[i];
+        if b >= 128u8 {
+            return .Err("npy header contains non-ASCII byte");
+        }
+        std.text.push_byte(mut header_str, b);
+        i = i + 1u64;
+    }
+
+    let descr_str = extract_hdr_descr(header_str)?;
+    let shape = extract_hdr_shape(header_str)?;
+    let fortran = extract_hdr_fortran(header_str)?;
+
+    if descr_str.len() < 2u64 {
+        return .Err("descr string too short");
+    }
+    let endian_b = descr_str.byte(0u64);
+    let kind_b = descr_str.byte(1u64);
+    let width_code_b: u8 = if descr_str.len() >= 3u64 {
+        descr_str.byte(2u64)
+    } else {
+        '0'
+    };
+    let width: u64 = match width_code_b {
+        '1' => 1u64,
+        '2' => 2u64,
+        '4' => 4u64,
+        '8' => 8u64,
+        _ => return .Err("unrecognised dtype width"),
+    };
+
+    let count: u64 = 1u64;
+    let si = 0u64;
+    while si < shape.len() {
+        count = count * shape[si];
+        si = si + 1u64;
+    }
+
+    let data_len = count * width;
+    if header_end + data_len > bytes.len() {
+        return .Err("npy data extends past end");
+    }
+
+    let arr_data = Vec.new<f64>();
+    let data_start = header_end;
+    let ei = 0u64;
+    while ei < count {
+        let off = data_start + ei * width;
+        let f: f64 = match kind_b {
+            'f' => {
+                if width == 4u64 {
+                    let bits: u32 = read_u32_endian(bytes, off, endian_b);
+                    std.f32.from_bits(bits).to_f64()
+                } else if width == 8u64 {
+                    let bits: u64 = read_u64_endian(bytes, off, endian_b);
+                    std.f64.from_bits(bits)
+                } else {
+                    return .Err("unsupported float width $width");
+                }
+            },
+            'i' | 'u' => {
+                let v: u64 = read_uint_endian(bytes, off, width, endian_b);
+                v.to_f64()
+            },
+            _ => return .Err("unsupported dtype kind"),
+        };
+        arr_data.push(f);
+        ei = ei + 1u64;
+    }
+
+    return .Ok(ba_commands.handlers.mocap.NpyArray {
+        shape: shape,
+        data: arr_data,
+        fortran: fortran,
+    });
+}
+
+priv fn read_u32_endian(bytes: [u8], off: u64, endian_b: u8) -> u32 {
+    if endian_b == '>' {
+        return (bytes[off].to_u32() << 24u32)
+            | (bytes[off + 1u64].to_u32() << 16u32)
+            | (bytes[off + 2u64].to_u32() << 8u32)
+            | bytes[off + 3u64].to_u32();
+    }
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_endian(bytes: [u8], off: u64, endian_b: u8) -> u64 {
+    if endian_b == '>' {
+        return (bytes[off].to_u64() << 56u64)
+            | (bytes[off + 1u64].to_u64() << 48u64)
+            | (bytes[off + 2u64].to_u64() << 40u64)
+            | (bytes[off + 3u64].to_u64() << 32u64)
+            | (bytes[off + 4u64].to_u64() << 24u64)
+            | (bytes[off + 5u64].to_u64() << 16u64)
+            | (bytes[off + 6u64].to_u64() << 8u64)
+            | bytes[off + 7u64].to_u64();
+    }
+    bytes[off].to_u64()
+        | (bytes[off + 1u64].to_u64() << 8u64)
+        | (bytes[off + 2u64].to_u64() << 16u64)
+        | (bytes[off + 3u64].to_u64() << 24u64)
+        | (bytes[off + 4u64].to_u64() << 32u64)
+        | (bytes[off + 5u64].to_u64() << 40u64)
+        | (bytes[off + 6u64].to_u64() << 48u64)
+        | (bytes[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn read_uint_endian(bytes: [u8], off: u64, width: u64, endian_b: u8) -> u64 {
+    let v: u64 = 0u64;
+    let k = 0u64;
+    while k < width {
+        let b = bytes[off + k];
+        if endian_b == '>' {
+            let shift = (width - 1u64 - k) * 8u64;
+            v = v | (b.to_u64() << shift);
+        } else {
+            v = v | (b.to_u64() << (k * 8u64));
+        }
+        k = k + 1u64;
+    }
+    v
+}
+
+priv fn extract_hdr_descr(header: str) -> Result<str, str> {
+    match hdr_find_sub(header, "'descr'", 0u64) {
+        .Some(pos) => {
+            let i = pos + 7u64;
+            while i < header.len() && header.byte(i) != ':' {
+                i = i + 1u64;
+            }
+            if i >= header.len() {
+                return .Err("descr missing colon");
+            }
+            i = i + 1u64;
+            while i < header.len() && (header.byte(i) == ' ' || header.byte(i) == '\t') {
+                i = i + 1u64;
+            }
+            if i >= header.len() || header.byte(i) != '\'' {
+                return .Err("descr missing opening quote");
+            }
+            let start = i + 1u64;
+            i = start;
+            while i < header.len() && header.byte(i) != '\'' {
+                i = i + 1u64;
+            }
+            if i >= header.len() {
+                return .Err("descr missing closing quote");
+            }
+            return .Ok(header[start..i].clone());
+        },
+        .None => return .Err("descr field not found"),
+    }
+}
+
+priv fn extract_hdr_shape(header: str) -> Result<Vec<u64>, str> {
+    match hdr_find_sub(header, "'shape'", 0u64) {
+        .Some(pos) => {
+            let i = pos + 7u64;
+            while i < header.len() && header.byte(i) != ':' {
+                i = i + 1u64;
+            }
+            if i >= header.len() {
+                return .Err("shape missing colon");
+            }
+            i = i + 1u64;
+            while i < header.len() && (header.byte(i) == ' ' || header.byte(i) == '\t') {
+                i = i + 1u64;
+            }
+            if i >= header.len() || header.byte(i) != '(' {
+                return .Err("shape missing opening paren");
+            }
+            i = i + 1u64;
+            let result = Vec.new<u64>();
+            while i < header.len() {
+                let b = header.byte(i);
+                if b == ')' {
+                    break;
+                }
+                if b >= '0' && b <= '9' {
+                    let num: u64 = 0u64;
+                    while i < header.len() {
+                        let bb = header.byte(i);
+                        if bb < '0' || bb > '9' {
+                            break;
+                        }
+                        num = num * 10u64 + (bb - '0').to_u64();
+                        i = i + 1u64;
+                    }
+                    result.push(num);
+                } else {
+                    i = i + 1u64;
+                }
+            }
+            return .Ok(result);
+        },
+        .None => return .Err("shape field not found"),
+    }
+}
+
+priv fn extract_hdr_fortran(header: str) -> Result<bool, str> {
+    match hdr_find_sub(header, "'fortran_order'", 0u64) {
+        .Some(pos) => {
+            let i = pos + 15u64;
+            while i < header.len() && header.byte(i) != ':' {
+                i = i + 1u64;
+            }
+            if i >= header.len() {
+                return .Err("fortran_order missing colon");
+            }
+            i = i + 1u64;
+            while i < header.len() && (header.byte(i) == ' ' || header.byte(i) == '\t') {
+                i = i + 1u64;
+            }
+            if i + 4u64 <= header.len() && header.byte(i) == 'T' {
+                return .Ok(true);
+            }
+            return .Ok(false);
+        },
+        .None => return .Ok(false),
+    }
+}
+
+priv fn hdr_find_sub(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let hlen = haystack.len();
+    let nlen = needle.len();
+    if nlen == 0u64 {
+        return .Some(start);
+    }
+    if nlen > hlen {
+        return .None;
+    }
+    let last_start = hlen - nlen;
+    let i = start;
+    while i <= last_start {
+        let matched = true;
+        let j = 0u64;
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false;
+                break;
+            }
+            j = j + 1u64;
+        }
+        if matched {
+            return .Some(i);
+        }
+        i = i + 1u64;
+    }
+    .None
+}
+
+priv fn ascii_bytes_to_str(bytes: [u8], start: u64, len: u64) -> Result<str, str> {
+    let s = "";
+    let i = 0u64;
+    while i < len {
+        let b = bytes[start + i];
+        if b >= 128u8 {
+            return .Err("ascii string has non-ASCII byte");
+        }
+        std.text.push_byte(mut s, b);
+        i = i + 1u64;
+    }
+    .Ok(s)
+}
+
+priv fn utf8_bytes_to_str(bytes: [u8]) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new();
+    let i = 0u64;
+    while i < bytes.len() {
+        buf.push_byte(bytes[i]);
+        i = i + 1u64;
+    }
+    .Ok(buf.into_str_lossy())
+}
+
+// ============================================================================
+// SMPL skeleton layout
+// ============================================================================
+
+priv fn smpl_joint_name(i: u64) -> str {
+    match i {
+        0u64 => "pelvis",
+        1u64 => "left_hip",
+        2u64 => "right_hip",
+        3u64 => "spine1",
+        4u64 => "left_knee",
+        5u64 => "right_knee",
+        6u64 => "spine2",
+        7u64 => "left_ankle",
+        8u64 => "right_ankle",
+        9u64 => "spine3",
+        10u64 => "left_foot",
+        11u64 => "right_foot",
+        12u64 => "neck",
+        13u64 => "left_collar",
+        14u64 => "right_collar",
+        15u64 => "head",
+        16u64 => "left_shoulder",
+        17u64 => "right_shoulder",
+        18u64 => "left_elbow",
+        19u64 => "right_elbow",
+        20u64 => "left_wrist",
+        21u64 => "right_wrist",
+        22u64 => "left_hand",
+        23u64 => "right_hand",
+        _ => "j",
+    }
+}
+
+priv fn smpl_joint_parent(i: u64) -> i16 {
+    match i {
+        0u64 => 0i16 - 1i16,
+        1u64 => 0i16,
+        2u64 => 0i16,
+        3u64 => 0i16,
+        4u64 => 1i16,
+        5u64 => 2i16,
+        6u64 => 3i16,
+        7u64 => 4i16,
+        8u64 => 5i16,
+        9u64 => 6i16,
+        10u64 => 7i16,
+        11u64 => 8i16,
+        12u64 => 9i16,
+        13u64 => 9i16,
+        14u64 => 9i16,
+        15u64 => 12i16,
+        16u64 => 13i16,
+        17u64 => 14i16,
+        18u64 => 16i16,
+        19u64 => 17i16,
+        20u64 => 18i16,
+        21u64 => 19i16,
+        22u64 => 20i16,
+        23u64 => 21i16,
+        _ => 0i16 - 1i16,
+    }
+}
+
+priv fn smpl_rest_offset(i: u64) -> [f32; 3] {
+    match i {
+        0u64 => [0.0, 0.0, 0.0],
+        1u64 => [0.0 - 0.07, 0.0, 0.0],
+        2u64 => [0.07, 0.0, 0.0],
+        3u64 => [0.0, 0.11, 0.0],
+        4u64 => [0.0, 0.0 - 0.42, 0.0],
+        5u64 => [0.0, 0.0 - 0.42, 0.0],
+        6u64 => [0.0, 0.18, 0.0],
+        7u64 => [0.0, 0.0 - 0.42, 0.0],
+        8u64 => [0.0, 0.0 - 0.42, 0.0],
+        9u64 => [0.0, 0.15, 0.0],
+        10u64 => [0.0, 0.0 - 0.09, 0.09],
+        11u64 => [0.0, 0.0 - 0.09, 0.09],
+        12u64 => [0.0, 0.23, 0.0],
+        13u64 => [0.0 - 0.08, 0.02, 0.0],
+        14u64 => [0.08, 0.02, 0.0],
+        15u64 => [0.0, 0.13, 0.0],
+        16u64 => [0.0 - 0.11, 0.0, 0.0],
+        17u64 => [0.11, 0.0, 0.0],
+        18u64 => [0.0, 0.0 - 0.26, 0.0],
+        19u64 => [0.0, 0.0 - 0.26, 0.0],
+        20u64 => [0.0, 0.0 - 0.24, 0.0],
+        21u64 => [0.0, 0.0 - 0.24, 0.0],
+        22u64 => [0.0, 0.0 - 0.08, 0.0],
+        23u64 => [0.0, 0.0 - 0.08, 0.0],
+        _ => [0.0, 0.0, 0.0],
+    }
+}
+
+priv fn generic_joint_name(i: u64) -> str {
+    return "joint_$i";
+}
+
+priv fn axis_angle_to_quat(ax: f32, ay: f32, az: f32) -> [f32; 4] {
+    let x2 = ax * ax;
+    let y2 = ay * ay;
+    let z2 = az * az;
+    let angle_sq = x2 + y2 + z2;
+    if !angle_sq_finite_check(angle_sq) {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    if angle_sq < 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let angle = std.f64.sqrt(angle_sq.to_f64()).to_f32();
+    let half = angle * 0.5;
+    let s = std.f64.sin(half.to_f64()).to_f32();
+    let c = std.f64.cos(half.to_f64()).to_f32();
+    let inv_angle = 1.0 / angle;
+    return [ax * inv_angle * s, ay * inv_angle * s, az * inv_angle * s, c];
+}
+
+priv fn angle_sq_finite_check(a: f32) -> bool {
+    return a.is_finite();
+}
+
+// ============================================================================
+// SMPL arrays -> BmotClip
+// ============================================================================
+
+priv fn build_bmot_from_arrays(
+    arrays: std.BTreeMap<str, ba_commands.handlers.mocap.NpyArray>,
+    source_fps: f32,
+    has_trans: bool,
+    z_up: bool,
+    looping: bool,
+) -> Result<ba_commands.handlers.mocap.BmotClip, str> {
+    let fps: f32 = source_fps;
+    match arrays.get_cloned("mocap_framerate") {
+        .Some(mf) => {
+            if mf.data.len() > 0u64 {
+                let f = mf.data[0].to_f32();
+                if f.is_finite() && f > 0.0 {
+                    fps = f;
+                }
+            }
+        },
+        .None => {},
+    }
+    match arrays.get_cloned("fps") {
+        .Some(fa) => {
+            if fa.data.len() > 0u64 {
+                let f = fa.data[0].to_f32();
+                if f.is_finite() && f > 0.0 {
+                    fps = f;
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let frames: u64 = 0u64;
+    let joint_count: u64 = 0u64;
+    let aa_flat = Vec.new<[f32; 3]>();
+
+    let poses_opt = arrays.get_cloned("poses");
+    match poses_opt {
+        .Some(poses) => {
+            match poses.shape.len() {
+                2u64 => {
+                    frames = poses.shape[0];
+                    let cols = poses.shape[1];
+                    joint_count = cols / 3u64;
+                    if cols != joint_count * 3u64 {
+                        return .Err("poses width not divisible by 3");
+                    }
+                },
+                3u64 => {
+                    frames = poses.shape[0];
+                    joint_count = poses.shape[1];
+                },
+                _ => return .Err("poses array has unexpected rank"),
+            }
+            let total = frames * joint_count;
+            if poses.data.len() < total * 3u64 {
+                return .Err("poses array too small");
+            }
+            let f = 0u64;
+            while f < frames {
+                let j = 0u64;
+                while j < joint_count {
+                    let idx = (f * joint_count + j) * 3u64;
+                    aa_flat.push([
+                        poses.data[idx].to_f32(),
+                        poses.data[idx + 1u64].to_f32(),
+                        poses.data[idx + 2u64].to_f32(),
+                    ]);
+                    j = j + 1u64;
+                }
+                f = f + 1u64;
+            }
+        },
+        .None => {
+            let root_orient_opt = arrays.get_cloned("root_orient");
+            let pose_body_opt = arrays.get_cloned("pose_body");
+            let root_orient = match root_orient_opt {
+                .Some(ro) => ro,
+                .None => return .Err("no poses or root_orient in SMPL file"),
+            };
+            let pose_body = match pose_body_opt {
+                .Some(pb) => pb,
+                .None => return .Err("no pose_body in SMPL file"),
+            };
+            if root_orient.shape.len() < 1u64 {
+                return .Err("root_orient has no shape");
+            }
+            frames = root_orient.shape[0];
+            if pose_body.shape.len() < 2u64 {
+                return .Err("pose_body has unexpected shape");
+            }
+            let body_cols = pose_body.shape[1];
+            let body_joints = body_cols / 3u64;
+            if body_cols != body_joints * 3u64 {
+                return .Err("pose_body width not divisible by 3");
+            }
+            joint_count = 1u64 + body_joints;
+            if root_orient.data.len() < frames * 3u64 {
+                return .Err("root_orient data too small");
+            }
+            if pose_body.data.len() < frames * body_cols {
+                return .Err("pose_body data too small");
+            }
+            let f = 0u64;
+            while f < frames {
+                let rbase = f * 3u64;
+                aa_flat.push([
+                    root_orient.data[rbase].to_f32(),
+                    root_orient.data[rbase + 1u64].to_f32(),
+                    root_orient.data[rbase + 2u64].to_f32(),
+                ]);
+                let j = 0u64;
+                while j < body_joints {
+                    let idx = (f * body_joints + j) * 3u64;
+                    aa_flat.push([
+                        pose_body.data[idx].to_f32(),
+                        pose_body.data[idx + 1u64].to_f32(),
+                        pose_body.data[idx + 2u64].to_f32(),
+                    ]);
+                    j = j + 1u64;
+                }
+                f = f + 1u64;
+            }
+        },
+    }
+
+    let root_pos = Vec.new<[f32; 3]>();
+    if has_trans {
+        match arrays.get_cloned("trans") {
+            .Some(tr) => {
+                if tr.shape.len() >= 2u64 && tr.shape[1] >= 3u64 {
+                    let stride = tr.shape[1];
+                    if tr.data.len() < frames * stride {
+                        return .Err("trans data too small");
+                    }
+                    let f = 0u64;
+                    while f < frames {
+                        let base = f * stride;
+                        let x = tr.data[base].to_f32();
+                        let y = tr.data[base + 1u64].to_f32();
+                        let z = tr.data[base + 2u64].to_f32();
+                        if z_up {
+                            root_pos.push([x, 0.0 - z, y]);
+                        } else {
+                            root_pos.push([x, y, z]);
+                        }
+                        f = f + 1u64;
+                    }
+                } else {
+                    let f = 0u64;
+                    while f < frames {
+                        root_pos.push([0.0, 0.0, 0.0]);
+                        f = f + 1u64;
+                    }
+                }
+            },
+            .None => {
+                let f = 0u64;
+                while f < frames {
+                    root_pos.push([0.0, 0.0, 0.0]);
+                    f = f + 1u64;
+                }
+            },
+        }
+    } else {
+        let f = 0u64;
+        while f < frames {
+            root_pos.push([0.0, 0.0, 0.0]);
+            f = f + 1u64;
+        }
+    }
+
+    let joint_rot = Vec.new<[f32; 4]>();
+    let ai = 0u64;
+    while ai < aa_flat.len() {
+        let aa = aa_flat[ai];
+        let q = axis_angle_to_quat(aa[0], aa[1], aa[2]);
+        joint_rot.push(q);
+        ai = ai + 1u64;
+    }
+
+    let joint_names = Vec.new<str>();
+    let parent_indices = Vec.new<i16>();
+    let rest_offsets = Vec.new<[f32; 3]>();
+
+    if joint_count == 24u64 {
+        let j = 0u64;
+        while j < 24u64 {
+            joint_names.push(smpl_joint_name(j).clone());
+            parent_indices.push(smpl_joint_parent(j));
+            rest_offsets.push(smpl_rest_offset(j));
+            j = j + 1u64;
+        }
+    } else {
+        let j = 0u64;
+        while j < joint_count {
+            joint_names.push(generic_joint_name(j));
+            if j == 0u64 {
+                parent_indices.push(0i16 - 1i16);
+            } else {
+                parent_indices.push((j - 1u64).to_i16());
+            }
+            rest_offsets.push([0.0, 0.0, 0.0]);
+            j = j + 1u64;
+        }
+    }
+
+    let clip = ba_commands.handlers.mocap.BmotClip {
+        fps: fps,
+        rig_kind: ba_commands.handlers.mocap.RigKind.Smpl,
+        looping: looping,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: Vec.new<str>(),
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .None,
+        key_author: .None,
+        blendshapes: Vec.new<f32>(),
+    };
+    .Ok(clip)
+}

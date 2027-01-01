@@ -1,0 +1,1674 @@
+//! Signed clearance between two triangle surfaces: the exact gap where they are apart, a
+//! witnessed interior depth where one reaches into the other.
+
+namespace ba_core.dom.geom
+
+/// An evaluated world-space triangle mesh whose vertices are identified by position: the
+/// evaluated surface splits a vertex along UV and normal seams, and gaps, sections and
+/// closedness are about the sheet those copies form together.
+pub struct Welded {
+    pub points: Vec<math.DVec3>
+    /// The triangles with three different vertices.
+    pub faces: Vec<[u64; 3]>
+    /// The triangles with corners in one place: the segment between the two vertices left,
+    /// or a point when both are one. They have no area and join nothing, but they are where
+    /// the mesh is: a mesh scaled to nothing is made of them.
+    pub slivers: Vec<[u64; 2]>
+}
+
+priv fn gs_dv(a: [f64; 3]) -> math.DVec3 {
+    math.DVec3.new(a[0u64], a[1u64], a[2u64])
+}
+
+priv fn gs_arr(v: math.DVec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+priv fn gs_total_cmp(a: f64, b: f64) -> Ordering {
+    let ka = 0u64
+    let kb = 0u64
+    let ba = std.f64.to_bits(a)
+    if (ba & 0x8000000000000000u64) != 0u64 {
+        ka = ~ba
+    } else {
+        ka = ba ^ 0x8000000000000000u64
+    }
+    let bb = std.f64.to_bits(b)
+    if (bb & 0x8000000000000000u64) != 0u64 {
+        kb = ~bb
+    } else {
+        kb = bb ^ 0x8000000000000000u64
+    }
+    if ka < kb {
+        return .Less
+    }
+    if ka > kb {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn gs_cmp_pair(a: [u64; 2], b: [u64; 2]) -> Ordering {
+    if a[0u64] < b[0u64] {
+        return .Less
+    }
+    if a[0u64] > b[0u64] {
+        return .Greater
+    }
+    if a[1u64] < b[1u64] {
+        return .Less
+    }
+    if a[1u64] > b[1u64] {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn gs_pair(u: u64, v: u64) -> ba_core.U64Pair {
+    if u <= v {
+        return ba_core.U64Pair { a: u, b: v }
+    }
+    ba_core.U64Pair { a: v, b: u }
+}
+
+priv fn gs_min3(a: math.DVec3, b: math.DVec3) -> math.DVec3 {
+    math.DVec3.new(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z))
+}
+
+priv fn gs_max3(a: math.DVec3, b: math.DVec3) -> math.DVec3 {
+    math.DVec3.new(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z))
+}
+
+priv fn gs_max_element(v: math.DVec3) -> f64 {
+    std.f64.max(std.f64.max(v.x, v.y), v.z)
+}
+
+priv fn gs_min_element(v: math.DVec3) -> f64 {
+    std.f64.min(std.f64.min(v.x, v.y), v.z)
+}
+
+priv fn gs_cmple(a: math.DVec3, b: math.DVec3) -> bool {
+    a.x <= b.x && a.y <= b.y && a.z <= b.z
+}
+
+priv fn gs_cmplt(a: math.DVec3, b: math.DVec3) -> bool {
+    a.x < b.x && a.y < b.y && a.z < b.z
+}
+
+priv fn gs_cmpge(a: math.DVec3, b: math.DVec3) -> bool {
+    a.x >= b.x && a.y >= b.y && a.z >= b.z
+}
+
+priv fn gs_cmpgt(a: math.DVec3, b: math.DVec3) -> bool {
+    a.x > b.x && a.y > b.y && a.z > b.z
+}
+
+priv fn gs_dv_max() -> math.DVec3 {
+    math.DVec3.new(std.f64.MAX, std.f64.MAX, std.f64.MAX)
+}
+
+priv fn gs_dv_min() -> math.DVec3 {
+    math.DVec3.new(-std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
+}
+
+priv fn gs_dv_eq(a: math.DVec3, b: math.DVec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Joins triangle corners at one position into one vertex.
+pub struct Welder {
+    ids: Map<ba_core.U64Triple, u64>
+    points: Vec<math.DVec3>
+    faces: Vec<[u64; 3]>
+    slivers: Vec<[u64; 2]>
+    /// The slivers so far, each kept once.
+    listed: Set<ba_core.U64Pair>
+}
+
+pub fn Welder.new() -> Welder {
+    Welder {
+        ids: Map.new<ba_core.U64Triple, u64>(),
+        points: Vec.new<math.DVec3>(),
+        faces: Vec.new<[u64; 3]>(),
+        slivers: Vec.new<[u64; 2]>(),
+        listed: Set.new<ba_core.U64Pair>(),
+    }
+}
+
+/// Adds triangles over `positions`. A triangle with two corners at one position is kept
+/// as the segment or the point it is. False when a triangle names a vertex that is not
+/// there.
+pub fn Welder.add(mut w: Welder, positions: [[f64; 3]], triangles: [[u32; 3]]) -> bool {
+    let ti = 0u64
+    while ti < triangles.len() {
+        let triangle = triangles[ti]
+        let face = [0u64; 3]
+        let corner = 0u64
+        while corner < 3u64 {
+            let vertex = triangle[corner].to_u64()
+            if vertex >= positions.len() {
+                return false
+            }
+            let p = positions[vertex]
+            // Adding zero folds -0.0 into 0.0, which are one position.
+            let px = p[0u64] + 0.0f64
+            let py = p[1u64] + 0.0f64
+            let pz = p[2u64] + 0.0f64
+            let key = ba_core.U64Triple {
+                a: std.f64.to_bits(px),
+                b: std.f64.to_bits(py),
+                c: std.f64.to_bits(pz),
+            }
+            let idx: u64 = match w.ids.lookup(key) {
+                .Some(v) => v,
+                .None => {
+                    w.points.push(math.DVec3.new(px, py, pz))
+                    let next = w.points.len() - 1u64
+                    w.ids.insert(key, next)
+                    next
+                }
+            }
+            face[corner] = idx
+            corner = corner + 1u64
+        }
+        let a = face[0u64]
+        let b = face[1u64]
+        let c = face[2u64]
+        if a != b && b != c && c != a {
+            w.faces.push(face)
+            ti = ti + 1u64
+            continue
+        }
+        // Two corners are one vertex: what is left is the other one, if any.
+        let other = if a == b { c } else { b }
+        let sliver = [std.num.min(a, other), std.num.max(a, other)]
+        if w.listed.insert(gs_pair(sliver[0u64], sliver[1u64])) {
+            w.slivers.push(sliver)
+        }
+        ti = ti + 1u64
+    }
+    true
+}
+
+/// The mesh, when it has triangles and every vertex is finite.
+pub fn Welder.finish(move w: Welder) -> Option<Welded> {
+    let any = !w.faces.is_empty() || !w.slivers.is_empty()
+    let finite = true
+    for p in w.points {
+        if !p.is_finite() {
+            finite = false
+        }
+    }
+    if !(any && finite) {
+        return .None
+    }
+    .Some(Welded {
+        points: w.points,
+        faces: w.faces,
+        slivers: w.slivers,
+    })
+}
+
+@derive(Copy)
+priv struct gs_Bounds {
+    lo: math.DVec3
+    hi: math.DVec3
+}
+
+priv fn gs_bounds_of(points: [math.DVec3]) -> gs_Bounds {
+    let lo = gs_dv_max()
+    let hi = gs_dv_min()
+    let i = 0u64
+    while i < points.len() {
+        let p = points[i]
+        lo = gs_min3(lo, p)
+        hi = gs_max3(hi, p)
+        i = i + 1u64
+    }
+    gs_Bounds { lo: lo, hi: hi }
+}
+
+priv fn gs_bounds_overlaps(b: gs_Bounds, other: gs_Bounds) -> bool {
+    gs_cmple(b.lo, other.hi) && gs_cmpge(b.hi, other.lo)
+}
+
+priv fn gs_bounds_holds(b: gs_Bounds, p: math.DVec3) -> bool {
+    gs_bounds_overlaps(b, gs_Bounds { lo: p, hi: p })
+}
+
+priv fn gs_bounds_extent(b: gs_Bounds) -> f64 {
+    gs_max_element(b.hi.sub(b.lo))
+}
+
+/// The box widened by `margin` on every side.
+priv fn gs_bounds_grown(b: gs_Bounds, margin: f64) -> gs_Bounds {
+    gs_Bounds {
+        lo: b.lo.sub(math.DVec3.splat(margin)),
+        hi: b.hi.add(math.DVec3.splat(margin)),
+    }
+}
+
+priv fn gs_edges(tri: [math.DVec3; 3]) -> [(math.DVec3, math.DVec3); 3] {
+    [(tri[0u64], tri[1u64]), (tri[1u64], tri[2u64]), (tri[2u64], tri[0u64])]
+}
+
+priv fn gs_normal(tri: [math.DVec3; 3]) -> math.DVec3 {
+    tri[1u64].sub(tri[0u64]).cross(tri[2u64].sub(tri[0u64]))
+}
+
+/// One object's evaluated surface, indexed for distance and containment queries.
+pub struct Solid {
+    points: Vec<math.DVec3>
+    /// Every face with three corners apart, those on one line too: they have no area but
+    /// still join their neighbours.
+    faces: Vec<[u64; 3]>
+    /// What the faces without area cover where no face with area does: segments between
+    /// two vertices, and points where both ends are one vertex. A mesh scaled to nothing
+    /// along an axis or two is made of these.
+    slivers: Vec<[u64; 2]>
+    /// The mesh's faces with two or three corners in one place, as it gave them.
+    given: Vec<[u64; 2]>
+    /// The faces with area.
+    bvh: TriBvh
+    bounds: gs_Bounds
+    /// The surface encloses a volume: see encloses.
+    closed: bool
+    face_tree: Option<BoxTree>
+    sliver_tree: Option<BoxTree>
+}
+
+/// Three points on one line as the two segments between them: end, middle, end.
+priv fn gs_spanned(face: [u64; 3], points: Vec<math.DVec3>) -> [u64; 3] {
+    let a = face[0u64]
+    let b = face[1u64]
+    let c = face[2u64]
+    let ab = points[a].distance_sq(points[b])
+    let bc = points[b].distance_sq(points[c])
+    let ca = points[c].distance_sq(points[a])
+    if ab >= bc && ab >= ca {
+        return [a, c, b]
+    }
+    if bc >= ca {
+        return [b, a, c]
+    }
+    [c, b, a]
+}
+
+/// The segments and points of `found` that no face with area has as an edge or a corner,
+/// each once: segments first, then the points no segment ends at.
+priv fn gs_uncovered(move found: Vec<[u64; 2]>, faces: Vec<[u64; 3]>, bvh: TriBvh, points: u64) -> Vec<[u64; 2]> {
+    if found.is_empty() {
+        return found
+    }
+    let corners = Vec.filled<bool>(points, false)
+    let edges = Set.new<ba_core.U64Pair>()
+    let fi = 0u64
+    while fi < faces.len() {
+        if bvh.triangle(fi.to_u32()) is .Some(_) {
+            let f = faces[fi]
+            let pairs = [[f[0u64], f[1u64]], [f[1u64], f[2u64]], [f[2u64], f[0u64]]]
+            let k = 0u64
+            while k < 3u64 {
+                let u = pairs[k][0u64]
+                let v = pairs[k][1u64]
+                corners[u] = true
+                let _ = edges.insert(gs_pair(u, v))
+                k = k + 1u64
+            }
+        }
+        fi = fi + 1u64
+    }
+    let kept = Vec.new<[u64; 2]>()
+    let i = 0u64
+    while i < found.len() {
+        let u = found[i][0u64]
+        let v = found[i][1u64]
+        if u != v && edges.insert(gs_pair(u, v)) {
+            corners[u] = true
+            corners[v] = true
+            kept.push([std.num.min(u, v), std.num.max(u, v)])
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < found.len() {
+        let u = found[i][0u64]
+        let v = found[i][1u64]
+        if u == v {
+            let prev = corners[u]
+            corners[u] = true
+            if !prev {
+                kept.push([u, u])
+            }
+        }
+        i = i + 1u64
+    }
+    kept
+}
+
+/// Slivers that lie along one line, as the fewest segments covering them. A mesh scaled to
+/// nothing along two axes is every one of its edges laid along that line, end to end and
+/// over each other.
+priv fn gs_merged(move slivers: Vec<[u64; 2]>, points: Vec<math.DVec3>, scale: f64) -> Vec<[u64; 2]> {
+    if slivers.len() <= 1u64 {
+        return slivers
+    }
+    let first = slivers[0u64][0u64]
+    let origin = points[first]
+    let far_len = -1.0f64
+    let far = origin
+    let si = 0u64
+    while si < slivers.len() {
+        let k = 0u64
+        while k < 2u64 {
+            let r = points[slivers[si][k]].sub(origin)
+            let len = r.length_sq()
+            if len > far_len {
+                far_len = len
+                far = r
+            }
+            k = k + 1u64
+        }
+        si = si + 1u64
+    }
+    let along = match far.try_normalize() {
+        .Some(v) => v,
+        .None => return slivers,
+    }
+    let tolerance = 64.0f64 * std.f64.EPSILON * scale
+    let si = 0u64
+    let all_on = true
+    while si < slivers.len() && all_on {
+        let k = 0u64
+        while k < 2u64 {
+            let r = points[slivers[si][k]].sub(origin)
+            let off = r.sub(along.scale(r.dot(along)))
+            if off.length() > tolerance {
+                all_on = false
+            }
+            k = k + 1u64
+        }
+        si = si + 1u64
+    }
+    if !all_on {
+        return slivers
+    }
+    let spans = Vec.with_capacity<[u64; 2]>(slivers.len())
+    for s in slivers {
+        let u = s[0u64]
+        let v = s[1u64]
+        let au = points[u].sub(origin).dot(along)
+        let av = points[v].sub(origin).dot(along)
+        if au <= av {
+            spans.push([u, v])
+        } else {
+            spans.push([v, u])
+        }
+    }
+    spans.sort_by { a, b =>
+        gs_total_cmp(
+            points[a[0u64]].sub(origin).dot(along),
+            points[b[0u64]].sub(origin).dot(along),
+        ).then(gs_cmp_pair(a, b))
+    }
+    let runs = Vec.new<[u64; 2]>()
+    for s in spans {
+        let start = s[0u64]
+        let end = s[1u64]
+        let astart = points[start].sub(origin).dot(along)
+        let aend = points[end].sub(origin).dot(along)
+        let merged_here = false
+        if runs.len() > 0u64 {
+            let last = runs.len() - 1u64
+            let run_end = runs[last][1u64]
+            let arun_end = points[run_end].sub(origin).dot(along)
+            if astart <= arun_end {
+                if aend > arun_end {
+                    runs[last][1u64] = end
+                }
+                merged_here = true
+            }
+        }
+        if !merged_here {
+            runs.push([start, end])
+        }
+    }
+    // Which way along the line they were read is of no account.
+    for run in mut runs {
+        if run[0u64] > run[1u64] {
+            let t = run[0u64]
+            run[0u64] = run[1u64]
+            run[1u64] = t
+        }
+    }
+    runs.sort_by { a, b => gs_cmp_pair(a, b) }
+    runs
+}
+
+/// Whether every edge joins exactly two faces.
+priv fn gs_watertight(faces: Vec<[u64; 3]>) -> bool {
+    let keys = Vec.with_capacity<ba_core.U64Pair>(faces.len() * 3u64)
+    for f in faces {
+        keys.push(gs_pair(f[0u64], f[1u64]))
+        keys.push(gs_pair(f[1u64], f[2u64]))
+        keys.push(gs_pair(f[2u64], f[0u64]))
+    }
+    keys.sort_by { a, b =>
+        if a.a < b.a { return .Less }
+        if a.a > b.a { return .Greater }
+        if a.b < b.b { return .Less }
+        if a.b > b.b { return .Greater }
+        .Equal
+    }
+    let i = 0u64
+    while i < keys.len() {
+        let j = i + 1u64
+        while j < keys.len() && keys[j].a == keys[i].a && keys[j].b == keys[i].b {
+            j = j + 1u64
+        }
+        if j - i != 2u64 {
+            return false
+        }
+        i = j
+    }
+    true
+}
+
+/// The vertex that stands for the connected part `i` is in.
+priv fn gs_root(mut parents: Vec<u64>, i: u64) -> u64 {
+    let cur = i
+    while parents[cur] != cur {
+        parents[cur] = parents[parents[cur]]
+        cur = parents[cur]
+    }
+    cur
+}
+
+/// Joins the connected parts of the vertices of `linked`, each to the lowest vertex.
+priv fn gs_join(mut parents: Vec<u64>, linked: [u64]) {
+    if linked.is_empty() {
+        return
+    }
+    let first = linked[0u64]
+    let r = gs_root(mut parents, first)
+    let i = 1u64
+    while i < linked.len() {
+        let t = gs_root(mut parents, linked[i])
+        parents[std.num.max(r, t)] = std.num.min(r, t)
+        r = std.num.min(r, t)
+        i = i + 1u64
+    }
+}
+
+/// Whether the vertices `part` lie in one plane, as far as coordinates of size `scale` can
+/// tell. The plane is the one through three of them that are far apart, so that a part of
+/// many small faces is judged by its whole extent.
+priv fn gs_flat(points: Vec<math.DVec3>, part: Vec<u64>, scale: f64) -> bool {
+    if part.is_empty() {
+        return true
+    }
+    let origin = points[part[0u64]]
+    let along_len = -1.0f64
+    let along = origin
+    let i = 0u64
+    while i < part.len() {
+        let v = points[part[i]].sub(origin)
+        let len = v.length_sq()
+        if len > along_len {
+            along_len = len
+            along = v
+        }
+        i = i + 1u64
+    }
+    let across_len = -1.0f64
+    let across = math.DVec3.ZERO
+    let i = 0u64
+    while i < part.len() {
+        let v = points[part[i]].sub(origin)
+        let c = along.cross(v)
+        let len = c.length_sq()
+        if len > across_len {
+            across_len = len
+            across = c
+        }
+        i = i + 1u64
+    }
+    let n = match along.cross(across).try_normalize() {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let tolerance = 64.0f64 * std.f64.EPSILON * scale
+    let i = 0u64
+    while i < part.len() {
+        if std.f64.abs(points[part[i]].sub(origin).dot(n)) > tolerance {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether the faces enclose a volume: every edge joins exactly two of them, and some
+/// connected part of them is not flat. A flat part is both sides of one sheet, what a solid
+/// scaled to nothing along one axis becomes: it encloses nothing, and since a ray passes
+/// both sides or neither it takes nothing from what the parts beside it enclose. `scale`
+/// is the size of the coordinates, which bounds their rounding.
+priv fn gs_encloses(points: Vec<math.DVec3>, faces: Vec<[u64; 3]>, scale: f64) -> bool {
+    if faces.is_empty() || !gs_watertight(faces) {
+        return false
+    }
+    let parents = Vec.with_capacity<u64>(points.len())
+    let i = 0u64
+    while i < points.len() {
+        parents.push(i)
+        i = i + 1u64
+    }
+    for face in faces {
+        gs_join(mut parents, face)
+    }
+    let roots = Vec.new<u64>()
+    let parts = Vec.new<Vec<u64>>()
+    let listed = Vec.filled<bool>(points.len(), false)
+    for face in faces {
+        let k = 0u64
+        while k < 3u64 {
+            let vertex = face[k]
+            if !listed[vertex] {
+                listed[vertex] = true
+                let r = gs_root(mut parents, vertex)
+                let found = false
+                let pi = 0u64
+                while pi < roots.len() {
+                    if roots[pi] == r {
+                        parts[pi].push(vertex)
+                        found = true
+                        break
+                    }
+                    pi = pi + 1u64
+                }
+                if !found {
+                    roots.push(r)
+                    let list = Vec.new<u64>()
+                    list.push(vertex)
+                    parts.push(list)
+                }
+            }
+            k = k + 1u64
+        }
+    }
+    let pi = 0u64
+    while pi < parts.len() {
+        if !gs_flat(points, parts[pi], scale) {
+            return true
+        }
+        pi = pi + 1u64
+    }
+    false
+}
+
+/// Broad phase rejection before a pairwise intersection query.
+pub fn Solid.bounds_overlap(s: Solid, other: Solid) -> bool {
+    gs_bounds_overlaps(s.bounds, other.bounds)
+}
+
+/// None when the mesh has nothing to measure.
+pub fn Solid.new(move mesh: Welded) -> Option<Solid> {
+    let points = mesh.points
+    let faces = mesh.faces
+    let found = mesh.slivers
+    let positions = Vec.with_capacity<[f64; 3]>(points.len())
+    let triangles = Vec.with_capacity<[u32; 3]>(faces.len())
+    for p in points {
+        positions.push(gs_arr(p))
+    }
+    for f in faces {
+        triangles.push([f[0u64].to_u32(), f[1u64].to_u32(), f[2u64].to_u32()])
+    }
+    let bvh = TriBvh.build(positions, triangles)
+    let given = found.clone()
+    // A face on one line is the segments between its corners.
+    let index = 0u64
+    while index < faces.len() {
+        if bvh.triangle(index.to_u32()) is .None {
+            let sp = gs_spanned(faces[index], points)
+            found.push([sp[0u64], sp[1u64]])
+            found.push([sp[1u64], sp[2u64]])
+        }
+        index = index + 1u64
+    }
+    let bounds = gs_bounds_of(points)
+    // Rounding grows with how far from the origin the coordinates are.
+    let scale = gs_max_element(gs_max3(bounds.lo.abs(), bounds.hi.abs()))
+    let uncovered = gs_uncovered(move found, faces, bvh, points.len())
+    let slivers = gs_merged(move uncovered, points, scale)
+    if bvh.is_empty() && slivers.is_empty() {
+        return .None
+    }
+    let out = Solid {
+        bounds: bounds,
+        closed: !bvh.is_empty() && gs_encloses(points, faces, scale),
+        bvh: bvh,
+        given: given,
+        points: points,
+        faces: faces,
+        slivers: slivers,
+        face_tree: .None,
+        sliver_tree: .None,
+    }
+    out.ensure_trees()
+    .Some(out)
+}
+
+/// Builds the face and sliver box trees on first use, without interior mutability.
+pub fn Solid.ensure_trees(mut s: Solid) {
+    if s.face_tree is .None {
+        let boxes = Vec.with_capacity<gs_Bounds>(s.faces.len())
+        let fi = 0u64
+        while fi < s.faces.len() {
+            let f = s.faces[fi]
+            let tri = [s.points[f[0u64]], s.points[f[1u64]], s.points[f[2u64]]]
+            boxes.push(gs_bounds_of([tri[0u64], tri[1u64], tri[2u64]]))
+            fi = fi + 1u64
+        }
+        s.face_tree = .Some(gs_box_tree_over(boxes))
+    }
+    if s.sliver_tree is .None {
+        let boxes = Vec.with_capacity<gs_Bounds>(s.slivers.len())
+        let si = 0u64
+        while si < s.slivers.len() {
+            let sl = s.slivers[si]
+            let p = s.points[sl[0u64]]
+            let q = s.points[sl[1u64]]
+            boxes.push(gs_bounds_of([p, q]))
+            si = si + 1u64
+        }
+        s.sliver_tree = .Some(gs_box_tree_over(boxes))
+    }
+}
+
+/// Whether this was built from exactly this mesh.
+pub fn Solid.is(s: Solid, mesh: Welded) -> bool {
+    if s.faces.len() != mesh.faces.len() || s.points.len() != mesh.points.len() {
+        return false
+    }
+    let i = 0u64
+    while i < s.points.len() {
+        if !gs_dv_eq(s.points[i], mesh.points[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < s.faces.len() {
+        let a = s.faces[i]
+        let b = mesh.faces[i]
+        if a[0u64] != b[0u64] || a[1u64] != b[1u64] || a[2u64] != b[2u64] {
+            return false
+        }
+        i = i + 1u64
+    }
+    if s.given.len() != mesh.slivers.len() {
+        return false
+    }
+    let i = 0u64
+    while i < s.given.len() {
+        let a = s.given[i]
+        let b = mesh.slivers[i]
+        if a[0u64] != b[0u64] || a[1u64] != b[1u64] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// The ends of a sliver.
+priv fn Solid.segment(s: Solid, sliver: [u64; 2]) -> [math.DVec3; 2] {
+    [s.points[sliver[0u64]], s.points[sliver[1u64]]]
+}
+
+priv fn gs_reach_faces(s: Solid, bounds: gs_Bounds, mut out: Vec<u64>) {
+    if s.face_tree is .Some(tree) {
+        tree.reach(bounds, mut out)
+        return
+    }
+    assert false
+}
+
+priv fn gs_reach_slivers(s: Solid, bounds: gs_Bounds, mut out: Vec<u64>) {
+    if s.sliver_tree is .Some(tree) {
+        tree.reach(bounds, mut out)
+        return
+    }
+    assert false
+}
+
+/// The closest points of the segment `p`-`q` and this surface, when they are nearer
+/// than `limit`: the distance, the point of the segment and the point of the surface.
+/// `slivers` tells whether this surface's own slivers count.
+priv fn Solid.nearest_to_segment(s: Solid, seg: [math.DVec3; 2], limit_in: f64, slivers: bool) -> Option<(f64, math.DVec3, math.DVec3)> {
+    let p = seg[0u64]
+    let q = seg[1u64]
+    let limit = limit_in
+    let found: Option<(f64, math.DVec3, math.DVec3)> = .None
+    let near = Vec.new<u64>()
+    if !s.bvh.is_empty() {
+        // One end of the segment bounds how far the faces worth a look can be.
+        let hit_opt = s.bvh.closest_point(gs_arr(p))
+        if hit_opt is .Some(hit) {
+            if hit.distance < limit {
+                limit = hit.distance
+                found = .Some((limit, p, gs_dv(hit.point)))
+            }
+        }
+        if limit > 0.0f64 && std.f64.is_finite(limit) {
+            gs_reach_faces(s, gs_bounds_grown(gs_bounds_of([p, q]), limit), mut near)
+            for face in near {
+                let res = gs_segment_triangle(p, q, s.tri(face))
+                if res.0 < limit {
+                    limit = res.0
+                    found = .Some(res)
+                }
+            }
+        }
+    }
+    if slivers && limit > 0.0f64 {
+        near.clear()
+        if std.f64.is_finite(limit) {
+            gs_reach_slivers(s, gs_bounds_grown(gs_bounds_of([p, q]), limit), mut near)
+        } else {
+            let si = 0u64
+            while si < s.slivers.len() {
+                near.push(si)
+                si = si + 1u64
+            }
+        }
+        for sliver in near {
+            let ends = s.segment(s.slivers[sliver])
+            let res = segment_segment_closest(gs_arr(p), gs_arr(q), gs_arr(ends[0u64]), gs_arr(ends[1u64]))
+            let on_segment = gs_dv(res.0)
+            let on_sliver = gs_dv(res.1)
+            let distance = on_segment.distance(on_sliver)
+            if distance < limit {
+                limit = distance
+                found = .Some((distance, on_segment, on_sliver))
+            }
+        }
+    }
+    found
+}
+
+priv fn Solid.tri(s: Solid, face: u64) -> [math.DVec3; 3] {
+    let f = s.faces[face]
+    [s.points[f[0u64]], s.points[f[1u64]], s.points[f[2u64]]]
+}
+
+priv fn Solid.nearest(s: Solid, p: math.DVec3) -> f64 {
+    match s.bvh.closest_point(gs_arr(p)) {
+        .Some(hit) => hit.distance,
+        .None => std.f64.INFINITY,
+    }
+}
+
+/// How far inside this closed surface `p` lies: None outside it, on it, or when the
+/// surface is open. The nearest point is only looked for once `p` is known to be inside.
+priv fn Solid.interior_depth(s: Solid, p: math.DVec3) -> Option<f64> {
+    if !s.closed || !gs_bounds_holds(s.bounds, p) || !s.bvh.contains(gs_arr(p)) {
+        return .None
+    }
+    let depth = s.nearest(p)
+    if depth > 0.0f64 {
+        return .Some(depth)
+    }
+    .None
+}
+
+priv fn gs_project(s: Solid, n: math.DVec3) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let i = 0u64
+    while i < s.points.len() {
+        let d = s.points[i].dot(n)
+        lo = std.f64.min(lo, d)
+        hi = std.f64.max(hi, d)
+        i = i + 1u64
+    }
+    (lo, hi)
+}
+
+/// The separating axes of two convex polyhedra are their face normals and pairwise edge
+/// cross products. Each projection takes the nearer of both exits: interval overlap alone
+/// underestimates the depth of a contained solid. None unless both are small and convex.
+priv fn gs_convex_depth(a: Solid, b: Solid) -> Option<f64> {
+    if !a.closed || !b.closed || std.num.max(a.faces.len(), b.faces.len()) > 64u64 {
+        return .None
+    }
+    let depth = std.f64.INFINITY
+    let pair_i = 0u64
+    while pair_i < 2u64 {
+        let s = if pair_i == 0u64 { a } else { b }
+        let t = if pair_i == 0u64 { b } else { a }
+        let fi = 0u64
+        while fi < s.faces.len() {
+            let tri = s.tri(fi)
+            let n = match gs_normal(tri).try_normalize() {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let proj = gs_project(s, n)
+            let lo = proj.0
+            let hi = proj.1
+            let d = tri[0u64].dot(n)
+            let eps = 64.0f64 * std.f64.EPSILON * (std.f64.abs(lo) + std.f64.abs(hi) + hi - lo)
+            // A face with the solid on both sides of it, or with no thickness behind it.
+            if hi - lo <= eps || (d - lo > eps && hi - d > eps) {
+                return .None
+            }
+            let pt = gs_project(t, n)
+            depth = std.f64.min(depth, std.f64.min(hi - pt.0, pt.1 - lo))
+            fi = fi + 1u64
+        }
+        pair_i = pair_i + 1u64
+    }
+    let ai = 0u64
+    while ai < a.faces.len() {
+        let ta = a.tri(ai)
+        let ea = gs_edges(ta)
+        let eai = 0u64
+        while eai < 3u64 {
+            let p = ea[eai].0
+            let q = ea[eai].1
+            let bi = 0u64
+            while bi < b.faces.len() {
+                let tb = b.tri(bi)
+                let eb = gs_edges(tb)
+                let ebi = 0u64
+                while ebi < 3u64 {
+                    let x = eb[ebi].0
+                    let y = eb[ebi].1
+                    let cross = q.sub(p).cross(y.sub(x))
+                    if cross.try_normalize() is .Some(n) {
+                        let pa = gs_project(a, n)
+                        let pb = gs_project(b, n)
+                        depth = std.f64.min(depth, std.f64.min(pa.1 - pb.0, pb.1 - pa.0))
+                    }
+                    ebi = ebi + 1u64
+                }
+                bi = bi + 1u64
+            }
+            eai = eai + 1u64
+        }
+        ai = ai + 1u64
+    }
+    .Some(std.f64.max(depth, 0.0f64))
+}
+
+/// The distance between the segment `p`-`q` and a triangle, with the closest point of each:
+/// zero where the segment passes through the triangle, else the least over the segment's
+/// ends against the triangle and the segment against the triangle's edges.
+priv fn gs_segment_triangle(p: math.DVec3, q: math.DVec3, tri: [math.DVec3; 3]) -> (f64, math.DVec3, math.DVec3) {
+    let n = gs_normal(tri)
+    if n.length_sq() > 0.0f64 {
+        let side_p = p.sub(tri[0u64]).dot(n)
+        let side_q = q.sub(tri[0u64]).dot(n)
+        if (side_p < 0.0f64) != (side_q < 0.0f64) {
+            let x = p.lerp(q, side_p / (side_p - side_q))
+            let ed = gs_edges(tri)
+            let all_in = true
+            let k = 0u64
+            while k < 3u64 {
+                let u = ed[k].0
+                let v = ed[k].1
+                if v.sub(u).cross(x.sub(u)).dot(n) < 0.0f64 {
+                    all_in = false
+                }
+                k = k + 1u64
+            }
+            if all_in {
+                return (0.0f64, x, x)
+            }
+        }
+    }
+    let corners = [gs_arr(tri[0u64]), gs_arr(tri[1u64]), gs_arr(tri[2u64])]
+    let best_d = std.f64.INFINITY
+    let best_seg = p
+    let best_face = tri[0u64]
+    let ends = [p, q]
+    let ei = 0u64
+    while ei < 2u64 {
+        let end = ends[ei]
+        let on_face = gs_dv(closest_point_on_triangle(gs_arr(end), corners))
+        let d = end.distance(on_face)
+        if d < best_d {
+            best_d = d
+            best_seg = end
+            best_face = on_face
+        }
+        ei = ei + 1u64
+    }
+    let ed = gs_edges(tri)
+    let k = 0u64
+    while k < 3u64 {
+        let u = ed[k].0
+        let v = ed[k].1
+        let res = segment_segment_closest(gs_arr(p), gs_arr(q), gs_arr(u), gs_arr(v))
+        let on_segment = gs_dv(res.0)
+        let on_edge = gs_dv(res.1)
+        let d = on_segment.distance(on_edge)
+        if d < best_d {
+            best_d = d
+            best_seg = on_segment
+            best_face = on_edge
+        }
+        k = k + 1u64
+    }
+    (best_d, best_seg, best_face)
+}
+
+/// The closest points of two surfaces, slivers included: the distance, the point of `a`
+/// and the point of `b`. None when a surface has nothing to measure.
+priv fn gs_closest(a: Solid, b: Solid) -> Option<(f64, math.DVec3, math.DVec3)> {
+    let best: Option<(f64, math.DVec3, math.DVec3)> = match closest_pair(a.bvh, b.bvh) {
+        .Some(hit) => .Some((hit.distance, gs_dv(hit.point_a), gs_dv(hit.point_b))),
+        .None => .None,
+    }
+    let limit = match best {
+        .Some(found) => found.0,
+        .None => std.f64.INFINITY,
+    }
+    for sliver in a.slivers {
+        let nearer = b.nearest_to_segment(a.segment(sliver), limit, true)
+        if nearer is .Some(v) {
+            best = .Some(v)
+            limit = v.0
+        }
+    }
+    // Sliver against sliver is done; what is left is these against the faces of `a`.
+    for sliver in b.slivers {
+        let nearer = a.nearest_to_segment(b.segment(sliver), limit, false)
+        if nearer is .Some(v) {
+            best = .Some((v.0, v.2, v.1))
+            limit = v.0
+        }
+    }
+    best
+}
+
+/// How deep `mesh` lies inside `solid` when their surfaces are apart: then each connected
+/// part is wholly inside or outside, so one vertex per part decides, also when only a small
+/// separate island is inside.
+priv fn gs_contained(mesh: Solid, solid: Solid) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let parents = Vec.with_capacity<u64>(mesh.points.len())
+    let i = 0u64
+    while i < mesh.points.len() {
+        parents.push(i)
+        i = i + 1u64
+    }
+    for face in mesh.faces {
+        gs_join(mut parents, face)
+    }
+    for sliver in mesh.slivers {
+        gs_join(mut parents, sliver)
+    }
+    let i = 0u64
+    while i < parents.len() {
+        if parents[i] == i {
+            let depth = solid.interior_depth(mesh.points[i])
+            if depth is .Some(d) {
+                return .Some(d)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Where the surfaces pass through each other: the middle of one shared segment and the two
+/// triangles that share it.
+priv fn gs_crossing(a: Solid, b: Solid) -> Option<(math.DVec3, [math.DVec3; 3], [math.DVec3; 3])> {
+    let pairs = intersecting_pairs(a.bvh, b.bvh, 1u64)
+    if pairs.is_empty() {
+        return .None
+    }
+    let pair = pairs[0u64]
+    let ta_opt = a.bvh.triangle(pair.0)
+    let tb_opt = b.bvh.triangle(pair.1)
+    if ta_opt is .None || tb_opt is .None {
+        return .None
+    }
+    let ta = ta_opt ?? [[0.0f64; 3]; 3]
+    let tb = tb_opt ?? [[0.0f64; 3]; 3]
+    let seg_opt = tri_tri_crossing(ta, tb)
+    if seg_opt is .None {
+        return .None
+    }
+    let seg = seg_opt ?? [[0.0f64; 3]; 2]
+    let lo = gs_dv(seg[0u64])
+    let hi = gs_dv(seg[1u64])
+    let middle = lo.add(hi).scale(0.5f64)
+    let tri_a = [gs_dv(ta[0u64]), gs_dv(ta[1u64]), gs_dv(ta[2u64])]
+    let tri_b = [gs_dv(tb[0u64]), gs_dv(tb[1u64]), gs_dv(tb[2u64])]
+    .Some((middle, tri_a, tri_b))
+}
+
+priv fn gs_common_probe(a: Solid, b: Solid, lo: math.DVec3, hi: math.DVec3, eps: f64, p: math.DVec3) -> Option<f64> {
+    if !gs_cmpgt(p, lo) || !gs_cmplt(p, hi) {
+        return .None
+    }
+    let da = a.interior_depth(p)
+    if da is .None {
+        return .None
+    }
+    let da_v = da ?? 0.0f64
+    if !(da_v > eps) {
+        return .None
+    }
+    let db = b.interior_depth(p)
+    if db is .None {
+        return .None
+    }
+    let db_v = db ?? 0.0f64
+    let depth = std.f64.min(da_v, db_v)
+    if depth > eps {
+        return .Some(depth)
+    }
+    .None
+}
+
+/// A depth both closed solids share. Identical shells need not enclose the centre of their
+/// common box (a torus, separate islands), and a face centre on a shared boundary is inside
+/// neither, so such centres are stepped off the face to both sides.
+priv fn gs_common_interior(a: Solid, b: Solid, eps: f64) -> Option<f64> {
+    if !a.closed || !b.closed {
+        return .None
+    }
+    let lo = gs_max3(a.bounds.lo, b.bounds.lo)
+    let hi = gs_min3(a.bounds.hi, b.bounds.hi)
+    if !gs_cmplt(lo, hi) {
+        return .None
+    }
+    let first = gs_common_probe(a, b, lo, hi, eps, lo.add(hi).scale(0.5f64))
+    if first is .Some(d) {
+        return .Some(d)
+    }
+    let fi = 0u64
+    while fi < a.faces.len() {
+        let tri = a.tri(fi)
+        let n_opt = gs_normal(tri).try_normalize()
+        if n_opt is .None {
+            fi = fi + 1u64
+            continue
+        }
+        let n = n_opt ?? math.DVec3.ZERO
+        let p = tri[0u64]
+        let q = tri[1u64]
+        let r = tri[2u64]
+        let centre = p.add(q).add(r).scale(1.0f64 / 3.0f64)
+        let step0 = std.f64.min(p.distance(q), std.f64.min(q.distance(r), r.distance(p))) * 1e-6f64
+        let step = step0
+        if !gs_cmpge(centre, lo) || !gs_cmple(centre, hi) || b.nearest(centre) > step {
+            fi = fi + 1u64
+            continue
+        }
+        // Walls thinner than the first offset need a shorter step.
+        while step > eps {
+            let probe_a = gs_common_probe(a, b, lo, hi, eps, centre.sub(n.scale(step)))
+            if probe_a is .Some(d) {
+                return .Some(d)
+            }
+            let probe_b = gs_common_probe(a, b, lo, hi, eps, centre.add(n.scale(step)))
+            if probe_b is .Some(d) {
+                return .Some(d)
+            }
+            step = step * 0.125f64
+        }
+        fi = fi + 1u64
+    }
+    .None
+}
+
+/// The first value `probe` gives for a sample point of `mesh`: face by face its corners,
+/// its centre and its edge middles, a corner or an edge shared by several faces once.
+priv fn gs_sample<T>(mesh: Solid, probe: (math.DVec3) -> Option<T>) -> Option<T> {
+    let corners = Vec.filled<bool>(mesh.points.len(), false)
+    let edges = Set.new<ba_core.U64Pair>()
+    for face in mesh.faces {
+        let a = mesh.points[face[0u64]]
+        let b = mesh.points[face[1u64]]
+        let c = mesh.points[face[2u64]]
+        let ci = 0u64
+        while ci < 3u64 {
+            let v = face[ci]
+            let p = if ci == 0u64 { a } else if ci == 1u64 { b } else { c }
+            if !corners[v] {
+                corners[v] = true
+                let found = probe(p)
+                if found is .Some(_) {
+                    return found
+                }
+            }
+            ci = ci + 1u64
+        }
+        let middle_found = probe(a.add(b).add(c).scale(1.0f64 / 3.0f64))
+        if middle_found is .Some(_) {
+            return middle_found
+        }
+        let i = face[0u64]
+        let j = face[1u64]
+        let k = face[2u64]
+        let pairs = [[i, j], [j, k], [k, i]]
+        let mids = [a.add(b).scale(0.5f64), b.add(c).scale(0.5f64), c.add(a).scale(0.5f64)]
+        let ei = 0u64
+        while ei < 3u64 {
+            let u = pairs[ei][0u64]
+            let v = pairs[ei][1u64]
+            let pair = gs_pair(u, v)
+            if edges.insert(pair) {
+                let found = probe(mids[ei])
+                if found is .Some(_) {
+                    return found
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+    .None
+}
+
+/// Where along the segment `p`-`q`, from 0 at `p` to 1 at `q`, it passes through a
+/// triangle or ends on it. A segment lying in the triangle's plane passes nowhere.
+priv fn gs_cut(p: math.DVec3, q: math.DVec3, tri: [math.DVec3; 3]) -> Option<f64> {
+    let n = gs_normal(tri)
+    let side_p = p.sub(tri[0u64]).dot(n)
+    let side_q = q.sub(tri[0u64]).dot(n)
+    if side_p * side_q > 0.0f64 || side_p == side_q {
+        return .None
+    }
+    let t = side_p / (side_p - side_q)
+    // Two ends a hair off the plane on one side can multiply to nothing.
+    if !(t >= 0.0f64 && t <= 1.0f64) {
+        return .None
+    }
+    let x = p.lerp(q, t)
+    // A little outside counts: a cut too many only splits a stretch in two, a cut missed
+    // where two faces share an edge would join the inside to the outside.
+    let slack = -1e-9f64 * n.length_sq()
+    let ed = gs_edges(tri)
+    let k = 0u64
+    while k < 3u64 {
+        let u = ed[k].0
+        let v = ed[k].1
+        if v.sub(u).cross(x.sub(u)).dot(n) < slack {
+            return .None
+        }
+        k = k + 1u64
+    }
+    .Some(t)
+}
+
+/// How deep the slivers of `mesh` reach into `solid`. The solid's faces cut a sliver into
+/// stretches, each wholly inside or outside it; the depth is the greatest found at the
+/// middle of a stretch or at an end of the sliver, wherever those ends are.
+priv fn gs_sliver_depth(mesh: Solid, solid: Solid, eps: f64) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let deepest: Option<f64> = .None
+    let near = Vec.new<u64>()
+    let cuts = Vec.new<f64>()
+    for sliver in mesh.slivers {
+        let ends = mesh.segment(sliver)
+        let p = ends[0u64]
+        let q = ends[1u64]
+        let reach = gs_bounds_of([p, q])
+        if !gs_bounds_overlaps(reach, solid.bounds) {
+            continue
+        }
+        near.clear()
+        gs_reach_faces(solid, reach, mut near)
+        cuts.clear()
+        cuts.push(0.0f64)
+        cuts.push(1.0f64)
+        for face in near {
+            let c = gs_cut(p, q, solid.tri(face))
+            if c is .Some(v) {
+                cuts.push(v)
+            }
+        }
+        cuts.sort_by { a, b => gs_total_cmp(a, b) }
+        let probe_points = Vec.new<math.DVec3>()
+        probe_points.push(p)
+        probe_points.push(q)
+        let wi = 0u64
+        while wi + 1u64 < cuts.len() {
+            if cuts[wi + 1u64] > cuts[wi] {
+                probe_points.push(p.lerp(q, (cuts[wi] + cuts[wi + 1u64]) * 0.5f64))
+            }
+            wi = wi + 1u64
+        }
+        for probe in probe_points {
+            let d = solid.interior_depth(probe)
+            if d is .Some(v) {
+                if v > eps {
+                    let better = match deepest {
+                        .Some(found) => v > found,
+                        .None => true,
+                    }
+                    if better {
+                        deepest = .Some(v)
+                    }
+                }
+            }
+        }
+    }
+    deepest
+}
+
+/// How deep some sample point of `mesh` lies inside `solid`, whichever part of the mesh
+/// the closest pair belongs to.
+priv fn gs_inside_witness(mesh: Solid, solid: Solid, eps: f64) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    gs_sample(mesh, { p =>
+        if gs_cmpgt(p, solid.bounds.lo) && gs_cmplt(p, solid.bounds.hi) {
+            let d = solid.interior_depth(p)
+            match d {
+                .Some(v) => if v > eps { .Some(v) } else { Option<f64>.None },
+                .None => Option<f64>.None,
+            }
+        } else {
+            Option<f64>.None
+        }
+    })
+}
+
+/// Boxes in a median-split tree, answering which of them reach into a box.
+priv struct BoxTree {
+    nodes: Vec<gs_BoxNode>
+    order: Vec<u64>
+}
+
+priv struct gs_BoxNode {
+    bounds: gs_Bounds
+    start: u64
+    end: u64
+    /// The second child; the first follows its parent. 0 for a leaf.
+    right: u64
+}
+
+priv fn gs_box_tree_over(boxes: Vec<gs_Bounds>) -> BoxTree {
+    let tree = BoxTree {
+        nodes: Vec.new<gs_BoxNode>(),
+        order: Vec.with_capacity<u64>(boxes.len()),
+    }
+    let i = 0u64
+    while i < boxes.len() {
+        tree.order.push(i)
+        i = i + 1u64
+    }
+    gs_box_tree_split(mut tree, boxes, 0u64, boxes.len())
+    tree
+}
+
+priv fn gs_comp(v: math.DVec3, axis: u64) -> f64 {
+    if axis == 0u64 {
+        return v.x
+    }
+    if axis == 1u64 {
+        return v.y
+    }
+    v.z
+}
+
+priv fn gs_box_tree_split(mut tree: BoxTree, boxes: Vec<gs_Bounds>, start: u64, end: u64) {
+    let bounds = gs_Bounds { lo: gs_dv_max(), hi: gs_dv_min() }
+    let oi = start
+    while oi < end {
+        let i = tree.order[oi]
+        let b = boxes[i]
+        bounds = gs_Bounds { lo: gs_min3(bounds.lo, b.lo), hi: gs_max3(bounds.hi, b.hi) }
+        oi = oi + 1u64
+    }
+    let index = tree.nodes.len()
+    tree.nodes.push(gs_BoxNode {
+        bounds: bounds,
+        start: start,
+        end: end,
+        right: 0u64,
+    })
+    if end - start <= 8u64 {
+        return
+    }
+    let diff = bounds.hi.sub(bounds.lo)
+    let axis = if diff.x >= diff.y && diff.x >= diff.z {
+        0u64
+    } else if diff.y >= diff.z {
+        1u64
+    } else {
+        2u64
+    }
+    let mid = (start + end) / 2u64
+    let tmp = Vec.with_capacity<u64>(end - start)
+    let k = start
+    while k < end {
+        tmp.push(tree.order[k])
+        k = k + 1u64
+    }
+    tmp.sort_by { x, y =>
+        let bx = boxes[x]
+        let by = boxes[y]
+        let kx = gs_comp(bx.lo, axis) + gs_comp(bx.hi, axis)
+        let ky = gs_comp(by.lo, axis) + gs_comp(by.hi, axis)
+        gs_total_cmp(kx, ky).then(x.cmp(y))
+    }
+    let k = 0u64
+    while k < tmp.len() {
+        tree.order[start + k] = tmp[k]
+        k = k + 1u64
+    }
+    gs_box_tree_split(mut tree, boxes, start, mid)
+    tree.nodes[index].right = tree.nodes.len()
+    gs_box_tree_split(mut tree, boxes, mid, end)
+}
+
+/// The boxes of every leaf that meets `bounds`, by index.
+priv fn BoxTree.reach(tree: BoxTree, bounds: gs_Bounds, mut out: Vec<u64>) {
+    let stack = Vec.new<u64>()
+    stack.push(0u64)
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let index = stack[top]
+        stack.truncate(top)
+        if index >= tree.nodes.len() {
+            continue
+        }
+        let node = tree.nodes[index]
+        if !gs_bounds_overlaps(node.bounds, bounds) {
+            continue
+        }
+        if node.right == 0u64 {
+            let k = node.start
+            while k < node.end {
+                out.push(tree.order[k])
+                k = k + 1u64
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(index + 1u64)
+        }
+    }
+}
+
+/// The stretch of a mesh edge covered by a triangle lying in a plane through that edge: the
+/// triangle clipped to the edge's line and to the edge's length, with the side(s) of the line
+/// that hold triangle interior.
+priv fn gs_clip_edge(
+    tri: [math.DVec3; 3],
+    p: math.DVec3,
+    axis: math.DVec3,
+    side: math.DVec3,
+    length: f64,
+    eps: f64,
+) -> Option<(f64, f64, bool, bool)> {
+    let d = [0.0f64; 3]
+    let t = [0.0f64; 3]
+    let i = 0u64
+    while i < 3u64 {
+        let x = tri[i]
+        let sv = x.sub(p).dot(side)
+        if std.f64.abs(sv) <= eps {
+            d[i] = 0.0f64
+        } else {
+            d[i] = sv
+        }
+        t[i] = x.sub(p).dot(axis)
+        i = i + 1u64
+    }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let i = 0u64
+    while i < 3u64 {
+        let j = (i + 1u64) % 3u64
+        if d[i] == 0.0f64 {
+            let x = t[i]
+            lo = std.f64.min(lo, x)
+            hi = std.f64.max(hi, x)
+        } else if d[i] * d[j] < 0.0f64 {
+            let x = t[i] + (t[j] - t[i]) * d[i] / (d[i] - d[j])
+            lo = std.f64.min(lo, x)
+            hi = std.f64.max(hi, x)
+        }
+        i = i + 1u64
+    }
+    lo = std.f64.max(lo, 0.0f64)
+    hi = std.f64.min(hi, length)
+    let positive = d[0u64] > 0.0f64 || d[1u64] > 0.0f64 || d[2u64] > 0.0f64
+    let negative = d[0u64] < 0.0f64 || d[1u64] < 0.0f64 || d[2u64] < 0.0f64
+    if hi - lo > eps && (positive || negative) {
+        return .Some((lo, hi, positive, negative))
+    }
+    .None
+}
+
+priv fn gs_angle_around(r: math.DVec3, side: math.DVec3, radial: math.DVec3) -> f64 {
+    std.f64.rem_euclid(std.f64.atan2(r.dot(radial), r.dot(side)), ba_core.TAU_F64)
+}
+
+/// A point where an inner edge of `mesh` passes through `other` while lying in the plane of
+/// its triangles there, which no single triangle straddles. The two faces at the edge are
+/// read as one fold: it crosses a face whose interior spans the edge when its wings end on
+/// opposite sides, and it crosses another fold along a shared edge when their wings
+/// alternate around it. A border edge has one face and proves nothing.
+priv fn gs_transverse_edge(mesh: Solid, other: Solid, eps: f64) -> Option<math.DVec3> {
+    let first = Map.new<ba_core.U64Pair, u64>()
+    let near = Vec.new<u64>()
+    for face in mesh.faces {
+        let a = face[0u64]
+        let b = face[1u64]
+        let c = face[2u64]
+        let ordered = [[a, b, c], [b, c, a], [c, a, b]]
+        let oi = 0u64
+        while oi < 3u64 {
+            let i = ordered[oi][0u64]
+            let j = ordered[oi][1u64]
+            let k = ordered[oi][2u64]
+            let p = mesh.points[i]
+            let q = mesh.points[j]
+            let bounds = gs_bounds_of([p, q])
+            if !gs_bounds_overlaps(bounds, other.bounds) {
+                oi = oi + 1u64
+                continue
+            }
+            let key = gs_pair(i, j)
+            let l: u64 = match first.lookup(key) {
+                .Some(v) => v,
+                .None => {
+                    first.insert(key, k)
+                    oi = oi + 1u64
+                    continue
+                }
+            }
+            let axis_opt = q.sub(p).try_normalize()
+            if axis_opt is .None {
+                oi = oi + 1u64
+                continue
+            }
+            let axis = axis_opt ?? math.DVec3.ZERO
+            let wing = mesh.points[k].sub(p)
+            let mate = mesh.points[l].sub(p)
+            let side_opt = axis.cross(wing).try_normalize()
+            if side_opt is .None {
+                oi = oi + 1u64
+                continue
+            }
+            let side = side_opt ?? math.DVec3.ZERO
+            // Angles around the edge, from the first wing.
+            let radial = side.cross(axis)
+            let split = gs_angle_around(mate, side, radial)
+            let length = p.distance(q)
+            let spans = Vec.new<(bool, f64, f64)>()
+            near.clear()
+            gs_reach_faces(other, bounds, mut near)
+            for face_i in near {
+                let tri = other.tri(face_i)
+                let n_opt = gs_normal(tri).try_normalize()
+                if n_opt is .None {
+                    continue
+                }
+                let n = n_opt ?? math.DVec3.ZERO
+                if std.f64.abs(p.sub(tri[0u64]).dot(n)) > eps || std.f64.abs(q.sub(tri[0u64]).dot(n)) > eps {
+                    continue
+                }
+                let across = axis.cross(n)
+                let clip_opt = gs_clip_edge(tri, p, axis, across, length, eps)
+                if clip_opt is .None {
+                    continue
+                }
+                let clip = clip_opt ?? (0.0f64, 0.0f64, false, false)
+                let lo = clip.0
+                let hi = clip.1
+                let positive = clip.2
+                let negative = clip.3
+                let u = wing.dot(n)
+                let v = mate.dot(n)
+                if positive && negative {
+                    if std.f64.min(u, v) < -eps && std.f64.max(u, v) > eps {
+                        return .Some(p.add(axis.scale((lo + hi) * 0.5f64)))
+                    }
+                    continue
+                }
+                // Coincident wings are contact, not an alternation.
+                let ray = if positive { across } else { across.neg() }
+                if (std.f64.abs(u) <= eps && wing.dot(ray) > 0.0f64) || (std.f64.abs(v) <= eps && mate.dot(ray) > 0.0f64) {
+                    continue
+                }
+                let sector = gs_angle_around(ray, side, radial) < split
+                let si = 0u64
+                while si < spans.len() {
+                    let sp = spans[si]
+                    let left = std.f64.max(lo, sp.1)
+                    let right = std.f64.min(hi, sp.2)
+                    if sp.0 != sector && right - left > eps {
+                        return .Some(p.add(axis.scale((left + right) * 0.5f64)))
+                    }
+                    si = si + 1u64
+                }
+                spans.push((sector, lo, hi))
+            }
+            oi = oi + 1u64
+        }
+    }
+    .None
+}
+
+priv fn gs_probe_crossing(p: math.DVec3, tri: [math.DVec3; 3], solid: Solid, eps: f64) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let vi = 0u64
+    while vi < 3u64 {
+        let v = tri[vi]
+        let t = 0.5f64
+        while t > std.f64.EPSILON {
+            let d = solid.interior_depth(p.lerp(v, t))
+            if d is .Some(depth) {
+                if depth > eps {
+                    return .Some(depth)
+                }
+            }
+            t = t * 0.5f64
+        }
+        vi = vi + 1u64
+    }
+    .None
+}
+
+/// The signed distance between two surfaces with a witness on each. Apart, it is the exact
+/// minimum distance between their triangles. Crossing surfaces and a closed solid holding
+/// (part of) the other intersect: the distance is then minus a depth found inside, or zero
+/// for open sheets, which cross without a depth.
+pub fn measure(a: Solid, b: Solid) -> (f64, math.DVec3, math.DVec3, bool) {
+    let cl = gs_closest(a, b)
+    if cl is .None {
+        return (std.f64.INFINITY, math.DVec3.ZERO, math.DVec3.ZERO, false)
+    }
+    let clv = cl ?? (0.0f64, math.DVec3.ZERO, math.DVec3.ZERO)
+    let distance0 = clv.0
+    let on_a = clv.1
+    let on_b = clv.2
+    let eps = 64.0f64 * std.f64.EPSILON * std.f64.max(gs_bounds_extent(a.bounds), gs_bounds_extent(b.bounds))
+    let gap = if distance0 <= eps { 0.0f64 } else { distance0 }
+    let separate = (gap, on_a, on_b, false)
+    if !gs_bounds_overlaps(a.bounds, b.bounds) {
+        return separate
+    }
+    let convex = gs_convex_depth(a, b)
+    if convex is .Some(depth) {
+        if depth > eps {
+            return (-depth, on_a, on_b, true)
+        }
+        return separate
+    }
+    if gap > 0.0f64 {
+        let contained = gs_contained(a, b)
+        if contained is .Some(depth) {
+            return (-depth, on_a, on_b, true)
+        }
+        let contained_b = gs_contained(b, a)
+        if contained_b is .Some(depth) {
+            return (-depth, on_a, on_b, true)
+        }
+        return separate
+    }
+    let crossing = gs_crossing(a, b)
+    if crossing is .Some(cr) {
+        let p = cr.0
+        let ta = cr.1
+        let tb = cr.2
+        let da = gs_probe_crossing(p, ta, b, eps)
+        if da is .Some(depth) {
+            return (-depth, p, p, true)
+        }
+        let db = gs_probe_crossing(p, tb, a, eps)
+        if db is .Some(depth) {
+            return (-depth, p, p, true)
+        }
+    }
+    let common = gs_common_interior(a, b, eps)
+    if common is .Some(depth) {
+        return (-depth, on_a, on_b, true)
+    }
+    if crossing is .Some(cr) {
+        let p = cr.0
+        return (0.0f64, p, p, true)
+    }
+    let sd = gs_sliver_depth(a, b, eps)
+    if sd is .Some(depth) {
+        return (-depth, on_a, on_b, true)
+    }
+    let sd_b = gs_sliver_depth(b, a, eps)
+    if sd_b is .Some(depth) {
+        return (-depth, on_a, on_b, true)
+    }
+    let iw = gs_inside_witness(a, b, eps)
+    if iw is .Some(depth) {
+        return (-depth, on_a, on_b, true)
+    }
+    let iw_b = gs_inside_witness(b, a, eps)
+    if iw_b is .Some(depth) {
+        return (-depth, on_a, on_b, true)
+    }
+    let te = gs_transverse_edge(a, b, eps)
+    if te is .Some(p) {
+        return (0.0f64, p, p, true)
+    }
+    let te_b = gs_transverse_edge(b, a, eps)
+    if te_b is .Some(p) {
+        return (0.0f64, p, p, true)
+    }
+    separate
+}

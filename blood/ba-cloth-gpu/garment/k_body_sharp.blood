@@ -1,0 +1,42 @@
+namespace ba_cloth_gpu.garment
+
+// body_sharp.wgsl: per-ridge sharpness taken once per frame.
+// Slots: body RO_F32(0), ridges RW_WORD(0), spokes RO_U32(0).
+// PrParams: words 0..15 Substep, 16..19 EdgeParams
+// (16 count u32, 17 reach_max f32, 18 min_gap f32, 19 pad u32).
+
+pub const PW_BODY_SHARP_SHARPEN: u32 = 20u32
+
+pub fn prog_body_sharp_sharpen() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(kbs_edge_count()))
+        let r = kbs_ridge_load_rw_word(0u32, id)
+        graphics.shaders.return_if(r.b.eq(su(kbs_NONE)))
+        let s = kbs_edge_sharpness(0u32, r)
+        kbs_ridge_set_sharp_rw_word(0u32, id, s.x, s.y)
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BODY_SHARP_SHARPEN_CORNERS: u32 = 20u32
+
+pub fn prog_body_sharp_sharpen_corners() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(kbs_edge_count()))
+        let r = kbs_ridge_load_rw_word(0u32, id)
+        graphics.shaders.return_if(r.b.eq(su(kbs_NONE)).not())
+        let best = l2_new(s2(sf(0.0f32), sf(0.0f32)))
+        let end = r.left.add(r.right)
+        let k = graphics.shaders.begin_for_hint(r.left, end, std.u32.MAX, .Loop)
+        let spoke = ro_u(0u32, k)
+        let e = kbs_ridge_load_rw_word(0u32, spoke)
+        let bv = l2_get(best)
+        l2_set(best, S2 { x: bv.x.max(e.sharp_x), y: bv.y.max(e.sharp_y) })
+        graphics.shaders.end_for()
+        let bf = l2_get(best)
+        kbs_ridge_set_sharp_rw_word(0u32, id, bf.x, bf.y)
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}

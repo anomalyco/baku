@@ -1,0 +1,1004 @@
+namespace ba_core.blend_bridge.surface_geometry
+
+// Saved-frame surface scatter. Recognize the connected geometry chain,
+// including the two material branches, rather than node names or layout.
+
+struct Field {
+    materials: [u64; 2]
+    seed: u32
+    density: f32
+    radius: f32
+    min: [f32; 3]
+    max: [f32; 3]
+    scale_seed: u32
+    offset: [f32; 3]
+}
+
+struct ScatterInstance {
+    origin: [f32; 3]
+    rotation: [f32; 4]
+    scale: [f32; 3]
+}
+
+priv const SG_IDENTITY_QUAT: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+// Blender's level-one Ico Sphere uses a polar BMesh seed scaled by r/200.
+// The stored precision and order are observable after Realize Instances.
+pub const ICO: [[f32; 3]; 12] = [
+    [0.0f32, 0.0f32, -200.0f32],
+    [144.72f32, -105.144f32, -89.443f32],
+    [-55.277f32, -170.128f32, -89.443f32],
+    [-178.885f32, 0.0f32, -89.443f32],
+    [-55.277f32, 170.128f32, -89.443f32],
+    [144.72f32, 105.144f32, -89.443f32],
+    [55.277f32, -170.128f32, 89.443f32],
+    [-144.72f32, -105.144f32, 89.443f32],
+    [-144.72f32, 105.144f32, 89.443f32],
+    [55.277f32, 170.128f32, 89.443f32],
+    [178.885f32, 0.0f32, 89.443f32],
+    [0.0f32, 0.0f32, 200.0f32]
+]
+
+pub const FACES: [[i32; 3]; 20] = [
+    [0i32, 1i32, 2i32],
+    [1i32, 0i32, 5i32],
+    [0i32, 2i32, 3i32],
+    [0i32, 3i32, 4i32],
+    [0i32, 4i32, 5i32],
+    [1i32, 5i32, 10i32],
+    [2i32, 1i32, 6i32],
+    [3i32, 2i32, 7i32],
+    [4i32, 3i32, 8i32],
+    [5i32, 4i32, 9i32],
+    [1i32, 10i32, 6i32],
+    [2i32, 6i32, 7i32],
+    [3i32, 7i32, 8i32],
+    [4i32, 8i32, 9i32],
+    [5i32, 9i32, 10i32],
+    [6i32, 10i32, 11i32],
+    [7i32, 6i32, 11i32],
+    [8i32, 7i32, 11i32],
+    [9i32, 8i32, 11i32],
+    [10i32, 9i32, 11i32]
+]
+
+priv fn sg_v3_is_zero(a: [f32; 3]) -> bool {
+    a[0] == 0.0f32 && a[1] == 0.0f32 && a[2] == 0.0f32
+}
+
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    ]
+}
+
+priv fn cross_high_precision(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        (std.f32.to_f64(a[1]) * std.f32.to_f64(b[2])
+            - std.f32.to_f64(a[2]) * std.f32.to_f64(b[1])).to_f32(),
+        (std.f32.to_f64(a[2]) * std.f32.to_f64(b[0])
+            - std.f32.to_f64(a[0]) * std.f32.to_f64(b[2])).to_f32(),
+        (std.f32.to_f64(a[0]) * std.f32.to_f64(b[1])
+            - std.f32.to_f64(a[1]) * std.f32.to_f64(b[0])).to_f32()
+    ]
+}
+
+priv fn length(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(dot(a, a))
+}
+
+// math::normalize: vector / length.
+priv fn normalize_div(a: [f32; 3]) -> [f32; 3] {
+    let d = dot(a, a)
+    if d > 1.0e-35f32 {
+        let l = std.f32.sqrt(d)
+        [a[0] / l, a[1] / l, a[2] / l]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+// normalize_v3: vector * (1 / length).
+priv fn normalize_mul(a: [f32; 3]) -> [f32; 3] {
+    let d = dot(a, a)
+    if d > 1.0e-35f32 {
+        let mul = 1.0f32 / std.f32.sqrt(d)
+        [a[0] * mul, a[1] * mul, a[2] * mul]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+// bke::mesh::face_normal_calc.
+priv fn face_normal(positions: [[f32; 3]], face: [i32]) -> [f32; 3] {
+    let normal = match face.len() {
+        4u64 => normalize_mul(cross(
+            sub(positions[face[0u64].to_u64()], positions[face[2u64].to_u64()]),
+            sub(positions[face[1u64].to_u64()], positions[face[3u64].to_u64()])
+        ))
+        3u64 => normalize_div(cross(
+            sub(positions[face[0u64].to_u64()], positions[face[1u64].to_u64()]),
+            sub(positions[face[1u64].to_u64()], positions[face[2u64].to_u64()])
+        ))
+        n => {
+            let acc = [0.0f32, 0.0f32, 0.0f32]
+            let prev = positions[face[n - 1u64].to_u64()]
+            let i = 0u64
+            while i < n {
+                let curr = positions[face[i].to_u64()]
+                acc[0] = acc[0] + (prev[1] - curr[1]) * (prev[2] + curr[2])
+                acc[1] = acc[1] + (prev[2] - curr[2]) * (prev[0] + curr[0])
+                acc[2] = acc[2] + (prev[0] - curr[0]) * (prev[1] + curr[1])
+                prev = curr
+                i += 1u64
+            }
+            let nn = normalize_mul(acc)
+            if sg_v3_is_zero(nn) {
+                [0.0f32, 0.0f32, 1.0f32]
+            } else {
+                nn
+            }
+        }
+    }
+    if sg_v3_is_zero(normal) {
+        return [0.0f32, 0.0f32, 1.0f32]
+    }
+    normal
+}
+
+priv fn safe_asinf(x: f32) -> f32 {
+    std.f32.asin(std.f32.clamp(x, -1.0f32, 1.0f32))
+}
+
+// angle_normalized_v3v3.
+priv fn angle_normalized_v3v3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    if dot(a, b) >= 0.0f32 {
+        2.0f32 * safe_asinf(length(sub(a, b)) / 2.0f32)
+    } else {
+        let neg = [-b[0], -b[1], -b[2]]
+        std.f32.PI - 2.0f32 * safe_asinf(length(sub(a, neg)) / 2.0f32)
+    }
+}
+
+priv fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let t0 = ((a[0] * b[0] - a[1] * b[1]) - a[2] * b[2]) - a[3] * b[3]
+    let t1 = ((a[0] * b[1] + a[1] * b[0]) + a[2] * b[3]) - a[3] * b[2]
+    let t2 = ((a[0] * b[2] + a[2] * b[0]) + a[3] * b[1]) - a[1] * b[3]
+    let t3 = ((a[0] * b[3] + a[3] * b[0]) + a[1] * b[2]) - a[2] * b[1]
+    [t0, t1, t2, t3]
+}
+
+// FunctionNodeAlignRotationToVector, axis Z, pivot AUTO, factor 1,
+// with the default identity input rotation.
+priv fn align_rotation_to_vector(vector: [f32; 3]) -> [f32; 4] {
+    if sg_v3_is_zero(vector) {
+        return SG_IDENTITY_QUAT
+    }
+    let old_axis = [0.0f32, 0.0f32, 1.0f32]
+    let new_axis = normalize_div(vector)
+    let rotation_axis = cross_high_precision(old_axis, new_axis)
+    if sg_v3_is_zero(rotation_axis) {
+        rotation_axis = cross_high_precision(old_axis, [1.0f32, 0.0f32, 0.0f32])
+        if sg_v3_is_zero(rotation_axis) {
+            rotation_axis = cross_high_precision(old_axis, [0.0f32, 1.0f32, 0.0f32])
+        }
+    }
+    let angle = 1.0f32 * angle_normalized_v3v3(old_axis, new_axis)
+    let axis = normalize_div(rotation_axis)
+    let phi = 0.5f32 * angle
+    let si = std.f32.sin(phi)
+    let co = std.f32.cos(phi)
+    let aligned = [co, axis[0] * si, axis[1] * si, axis[2] * si]
+    quat_mul(aligned, SG_IDENTITY_QUAT)
+}
+
+// math::from_rotation<float4x4>(Quaternion), computed in double precision
+// before the final float cast. Columns are x, y, z, location.
+priv fn rotation_matrix(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let s = 1.4142135623730951f64
+    let q0 = s * std.f32.to_f64(q[0])
+    let q1 = s * std.f32.to_f64(q[1])
+    let q2 = s * std.f32.to_f64(q[2])
+    let q3 = s * std.f32.to_f64(q[3])
+    let qda = q0 * q1
+    let qdb = q0 * q2
+    let qdc = q0 * q3
+    let qaa = q1 * q1
+    let qab = q1 * q2
+    let qac = q1 * q3
+    let qbb = q2 * q2
+    let qbc = q2 * q3
+    let qcc = q3 * q3
+    [
+        [
+            (1.0f64 - qbb - qcc).to_f32(),
+            (qdc + qab).to_f32(),
+            (-qdb + qac).to_f32()
+        ],
+        [
+            (-qdc + qab).to_f32(),
+            (1.0f64 - qaa - qcc).to_f32(),
+            (qda + qbc).to_f32()
+        ],
+        [
+            (qdb + qac).to_f32(),
+            (-qda + qbc).to_f32(),
+            (1.0f64 - qaa - qbb).to_f32()
+        ]
+    ]
+}
+
+// math::from_loc_rot_scale: from_rotation(quat) * from_scale(scale) with
+// location placed in the last column.
+priv fn from_loc_rot_scale(
+    location: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+) -> [[f32; 3]; 4] {
+    let r = rotation_matrix(rotation)
+    let c0 = [r[0][0] * scale[0], r[0][1] * scale[0], r[0][2] * scale[0]]
+    let c1 = [r[1][0] * scale[1], r[1][1] * scale[1], r[1][2] * scale[1]]
+    let c2 = [r[2][0] * scale[2], r[2][1] * scale[2], r[2][2] * scale[2]]
+    [c0, c1, c2, location]
+}
+
+// math::transform_point(float4x4, float3): mat * point + location.
+priv fn transform_point(matrix: [[f32; 3]; 4], point: [f32; 3]) -> [f32; 3] {
+    let result = [0.0f32, 0.0f32, 0.0f32]
+    let c = 0u64
+    while c < 3u64 {
+        result[0] = result[0] + point[c] * matrix[c][0]
+        result[1] = result[1] + point[c] * matrix[c][1]
+        result[2] = result[2] + point[c] * matrix[c][2]
+        c += 1u64
+    }
+    [
+        result[0] + matrix[3][0],
+        result[1] + matrix[3][1],
+        result[2] + matrix[3][2]
+    ]
+}
+
+priv fn mix3(weights: [f32; 3], v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> [f32; 3] {
+    [
+        v0[0] * weights[0] + v1[0] * weights[1] + v2[0] * weights[2],
+        v0[1] * weights[0] + v1[1] * weights[1] + v2[1] * weights[2],
+        v0[2] * weights[0] + v1[2] * weights[1] + v2[2] * weights[2]
+    ]
+}
+
+priv fn material(node: ba_blend.Node) -> Option<u64> {
+    let .Some(inp) = node.input("Material") else {
+        return .None
+    }
+    let dv = inp.default.clone()
+    match dv {
+        .Material(id) => {
+            if id != 0u64 {
+                return .Some(id)
+            }
+            return .None
+        }
+        _ => return .None
+    }
+}
+
+priv fn sg_find_node(tree: ba_blend.NodeTree, kind: str) -> Option<u64> {
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].idname == kind {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sg_find_link(
+    tree: ba_blend.NodeTree,
+    to_node: u64,
+    to_socket: u64,
+    index: i32,
+) -> Option<u64> {
+    let i = 0u64
+    while i < tree.links.len() {
+        if tree.links[i].to_node == to_node
+            && tree.links[i].to_socket == to_socket
+            && tree.links[i].multi_input_index == index
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sg_source(
+    tree: ba_blend.NodeTree,
+    dest_idx: u64,
+    socket: str,
+    kind: str,
+    output: str,
+    index: i32,
+) -> Option<u64> {
+    let .Some(inp) = tree.nodes[dest_idx].input(socket) else {
+        return .None
+    }
+    let id = inp.old
+    let .Some(link_idx) = sg_find_link(tree, tree.nodes[dest_idx].old, id, index) else {
+        return .None
+    }
+    let from_node = tree.links[link_idx].from_node
+    let from_socket = tree.links[link_idx].from_socket
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].old == from_node && tree.nodes[ni].idname == kind {
+            let out_opt = tree.nodes[ni].output(output)
+            if out_opt is .Some(sock) {
+                if sock.old == from_socket {
+                    return .Some(ni)
+                }
+            }
+        }
+        ni += 1u64
+    }
+    .None
+}
+
+priv fn sg_float(tree: ba_blend.NodeTree, node_idx: u64, s: str) -> Option<f32> {
+    let .Some(sock) = tree.nodes[node_idx].input(s) else {
+        return .None
+    }
+    let .Some(v) = ba_blend.SocketValue.as_f32(sock.default.clone()) else {
+        return .None
+    }
+    if std.f32.is_finite(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn sg_seed(tree: ba_blend.NodeTree, node_idx: u64) -> Option<u32> {
+    let .Some(sock) = tree.nodes[node_idx].input("Seed") else {
+        return .None
+    }
+    let .Some(v) = ba_blend.SocketValue.as_int(sock.default.clone()) else {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn sg_vector(tree: ba_blend.NodeTree, node_idx: u64, s: str) -> Option<[f32; 3]> {
+    let .Some(sock) = tree.nodes[node_idx].input(s) else {
+        return .None
+    }
+    let .Some(v) = ba_blend.SocketValue.as_vector(sock.default.clone()) else {
+        return .None
+    }
+    if std.f32.is_finite(v[0])
+        && std.f32.is_finite(v[1])
+        && std.f32.is_finite(v[2])
+    {
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn sg_bool_socket(
+    tree: ba_blend.NodeTree,
+    node_idx: u64,
+    socket: str,
+    want: bool,
+) -> Option<bool> {
+    let .Some(sock) = tree.nodes[node_idx].input(socket) else {
+        return .None
+    }
+    let dv = sock.default.clone()
+    match dv {
+        .Bool(b) => {
+            if b == want {
+                return .Some(true)
+            }
+            return .Some(false)
+        }
+        _ => return .Some(false)
+    }
+}
+
+priv fn decode(file: ba_blend.Blend, old: u64) -> Option<Field> {
+    let .Some(old_val) = file.get(old) else {
+        return .None
+    }
+    let .Some(group) = old_val.follow("node_group") else {
+        return .None
+    }
+    if group.ty != "bNodeTree" || group.ptr("adt") != 0u64 {
+        return .None
+    }
+    let tree = ba_blend.NodeTree.from_value(group)
+    if tree.nodes.len() != 13u64 || tree.links.len() != 14u64 {
+        return .None
+    }
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        if (tree.nodes[ni].flag & 512i32) != 0i32 {
+            return .None
+        }
+        ni += 1u64
+    }
+    let li = 0u64
+    while li < tree.links.len() {
+        if tree.links[li].muted {
+            return .None
+        }
+        li += 1u64
+    }
+    let .Some(output_idx) = sg_find_node(tree, "NodeGroupOutput") else {
+        return .None
+    }
+    let .Some(join_idx) = sg_source(
+        tree,
+        output_idx,
+        "Geometry",
+        "GeometryNodeJoinGeometry",
+        "Geometry",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(base_idx) = sg_source(
+        tree,
+        join_idx,
+        "Geometry",
+        "GeometryNodeSetMaterial",
+        "Geometry",
+        1i32
+    ) else {
+        return .None
+    }
+    let .Some(input_idx) = sg_source(
+        tree,
+        base_idx,
+        "Geometry",
+        "NodeGroupInput",
+        "Geometry",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(shift_idx) = sg_source(
+        tree,
+        join_idx,
+        "Geometry",
+        "GeometryNodeSetPosition",
+        "Geometry",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(xyz_idx) = sg_source(
+        tree,
+        shift_idx,
+        "Offset",
+        "ShaderNodeCombineXYZ",
+        "Vector",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(realize_idx) = sg_source(
+        tree,
+        shift_idx,
+        "Geometry",
+        "GeometryNodeRealizeInstances",
+        "Geometry",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(instances_idx) = sg_source(
+        tree,
+        realize_idx,
+        "Geometry",
+        "GeometryNodeInstanceOnPoints",
+        "Instances",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(proto_idx) = sg_source(
+        tree,
+        instances_idx,
+        "Instance",
+        "GeometryNodeSetMaterial",
+        "Geometry",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(ico_idx) = sg_source(
+        tree,
+        proto_idx,
+        "Geometry",
+        "GeometryNodeMeshIcoSphere",
+        "Mesh",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(scale_idx) = sg_source(
+        tree,
+        instances_idx,
+        "Scale",
+        "FunctionNodeRandomValue",
+        "Value",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(rotation_idx) = sg_source(
+        tree,
+        instances_idx,
+        "Rotation",
+        "FunctionNodeAlignRotationToVector",
+        "Rotation",
+        0i32
+    ) else {
+        return .None
+    }
+    let .Some(dist_idx) = sg_source(
+        tree,
+        instances_idx,
+        "Points",
+        "GeometryNodeDistributePointsOnFaces",
+        "Points",
+        0i32
+    ) else {
+        return .None
+    }
+    if tree.nodes[base_idx].old == tree.nodes[proto_idx].old {
+        return .None
+    }
+    let .Some(rot_dist_idx) = sg_source(
+        tree,
+        rotation_idx,
+        "Vector",
+        "GeometryNodeDistributePointsOnFaces",
+        "Normal",
+        0i32
+    ) else {
+        return .None
+    }
+    if tree.nodes[rot_dist_idx].old != tree.nodes[dist_idx].old {
+        return .None
+    }
+    let .Some(dist_input_idx) = sg_source(
+        tree,
+        dist_idx,
+        "Mesh",
+        "NodeGroupInput",
+        "Geometry",
+        0i32
+    ) else {
+        return .None
+    }
+    if tree.nodes[dist_input_idx].old != tree.nodes[input_idx].old {
+        return .None
+    }
+    let check_nodes = [dist_idx, base_idx, proto_idx, shift_idx, realize_idx, instances_idx]
+    let ci = 0u64
+    while ci < 6u64 {
+        let .Some(ok) = sg_bool_socket(tree, check_nodes[ci], "Selection", true) else {
+            return .None
+        }
+        if !ok {
+            return .None
+        }
+        ci += 1u64
+    }
+    let .Some(rot_sock) = tree.nodes[rotation_idx].input("Rotation") else {
+        return .None
+    }
+    let .Some(rot_val) = file.get(rot_sock.old) else {
+        return .None
+    }
+    let .Some(initial) = rot_val.follow("default_value") else {
+        return .None
+    }
+    if tree.nodes[dist_idx].custom1 != 0i16
+        || tree.nodes[rotation_idx].custom1 != 2i16
+        || tree.nodes[rotation_idx].custom2 != 0i16
+    {
+        return .None
+    }
+    let .Some(factor) = sg_float(tree, rotation_idx, "Factor") else {
+        return .None
+    }
+    if factor != 1.0f32 {
+        return .None
+    }
+    if initial.ty != "bNodeSocketValueRotation" {
+        return .None
+    }
+    let init_vals = initial.floats3("value")
+    if init_vals[0] != 0.0f32 || init_vals[1] != 0.0f32 || init_vals[2] != 0.0f32 {
+        return .None
+    }
+    let .Some(sub_sock) = tree.nodes[ico_idx].input("Subdivisions") else {
+        return .None
+    }
+    let .Some(sub_val) = ba_blend.SocketValue.as_int(sub_sock.default.clone()) else {
+        return .None
+    }
+    if sub_val != 1i64 {
+        return .None
+    }
+    let .Some(scale_val) = file.get(tree.nodes[scale_idx].old) else {
+        return .None
+    }
+    let .Some(storage) = scale_val.follow("storage") else {
+        return .None
+    }
+    if storage.int("data_type") != 48i64 {
+        return .None
+    }
+    let .Some(pick_ok) = sg_bool_socket(tree, instances_idx, "Pick Instance", false) else {
+        return .None
+    }
+    if !pick_ok {
+        return .None
+    }
+    let .Some(realize_ok) = sg_bool_socket(tree, realize_idx, "Realize All", true) else {
+        return .None
+    }
+    if !realize_ok {
+        return .None
+    }
+    let .Some(mat_base) = material(tree.nodes[base_idx]) else {
+        return .None
+    }
+    let .Some(mat_proto) = material(tree.nodes[proto_idx]) else {
+        return .None
+    }
+    let materials = [mat_base, mat_proto]
+    let mi = 0u64
+    while mi < 2u64 {
+        let id = materials[mi]
+        let .Some(mv) = file.get(id) else {
+            return .None
+        }
+        if mv.ty != "Material" {
+            return .None
+        }
+        mi += 1u64
+    }
+    let .Some(seed_v) = sg_seed(tree, dist_idx) else {
+        return .None
+    }
+    let .Some(density) = sg_float(tree, dist_idx, "Density") else {
+        return .None
+    }
+    let .Some(radius) = sg_float(tree, ico_idx, "Radius") else {
+        return .None
+    }
+    let .Some(min_v) = sg_vector(tree, scale_idx, "Min") else {
+        return .None
+    }
+    let .Some(max_v) = sg_vector(tree, scale_idx, "Max") else {
+        return .None
+    }
+    let .Some(scale_seed) = sg_seed(tree, scale_idx) else {
+        return .None
+    }
+    let .Some(off_x) = sg_float(tree, xyz_idx, "X") else {
+        return .None
+    }
+    let .Some(off_y) = sg_float(tree, xyz_idx, "Y") else {
+        return .None
+    }
+    let .Some(off_z) = sg_float(tree, xyz_idx, "Z") else {
+        return .None
+    }
+    .Some(Field {
+        materials: materials,
+        seed: seed_v,
+        density: density,
+        radius: radius,
+        min: min_v,
+        max: max_v,
+        scale_seed: scale_seed,
+        offset: [off_x, off_y, off_z]
+    })
+}
+
+priv fn sg_bind_one(file: ba_blend.Blend, object: ba_blend.Object) -> ba_blend.Object {
+    let o = object.clone()
+    let first_idx: u64 = 0u64
+    let show_count = 0u64
+    let mi = 0u64
+    while mi < o.modifiers.len() {
+        if o.modifiers[mi].show_render {
+            if show_count == 0u64 {
+                first_idx = mi
+            }
+            show_count += 1u64
+        }
+        mi += 1u64
+    }
+    if show_count == 1u64 && o.modifiers[first_idx].kind == "NODES" {
+        let m_old = o.modifiers[first_idx].old
+        let field_opt = decode(file, m_old)
+        if field_opt is .Some(field) {
+            let base_id = field.materials[0]
+            let proto_id = field.materials[1]
+            let ids = [base_id, proto_id]
+            let ii = 0u64
+            while ii < 2u64 {
+                let id = ids[ii]
+                let has_id = false
+                let si = 0u64
+                while si < o.material_slots.len() {
+                    if o.material_slots[si].material == id {
+                        has_id = true
+                        break
+                    }
+                    si += 1u64
+                }
+                if !has_id {
+                    if id == proto_id {
+                        let has_empty = false
+                        let sj = 0u64
+                        while sj < o.material_slots.len() {
+                            if o.material_slots[sj].material == 0u64 {
+                                has_empty = true
+                                break
+                            }
+                            sj += 1u64
+                        }
+                        if !has_empty {
+                            // The generated icosphere starts with Blender's default empty
+                            // material slot. Joining it after the base branch keeps the
+                            // scatter faces on material index 2, as in the depsgraph mesh.
+                            let idx = o.material_slots.len()
+                            o.material_slots.push(ba_blend.MaterialSlot {
+                                index: idx,
+                                material: 0u64,
+                                name: "",
+                                linked_to_object: true
+                            })
+                        }
+                    }
+                    let idx2 = o.material_slots.len()
+                    o.material_slots.push(ba_blend.MaterialSlot {
+                        index: idx2,
+                        material: id,
+                        name: "",
+                        linked_to_object: true
+                    })
+                }
+                ii += 1u64
+            }
+        }
+    }
+    o
+}
+
+pub fn bind(file: ba_blend.Blend, mut objects: [ba_blend.Object]) {
+    let oi = 0u64
+    while oi < objects.len() {
+        let current = objects[oi].clone()
+        objects[oi] = sg_bind_one(file, current)
+        oi += 1u64
+    }
+}
+
+priv fn sg_slot(object: ba_blend.Object, id: u64) -> Option<i32> {
+    let i = 0u64
+    while i < object.material_slots.len() {
+        if object.material_slots[i].material == id {
+            return .Some(i.to_i32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sg_point(mesh: ba_blend.Mesh, i: i32) -> [f32; 3] {
+    let p = mesh.positions[i.to_u64()]
+    [p[0], p[1], p[2]]
+}
+
+pub fn evaluate(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    old: u64,
+    mesh: ba_blend.Mesh,
+    mut remaining: u64,
+) -> Option<ba_blend.Mesh> {
+    let .Some(field) = decode(file, old) else {
+        return .None
+    }
+    let .Some(base) = sg_slot(object, field.materials[0]) else {
+        return .None
+    }
+    let .Some(material_idx) = sg_slot(object, field.materials[1]) else {
+        return .None
+    }
+    if field.min[0] <= 0.0f32
+        || field.min[1] <= 0.0f32
+        || field.min[2] <= 0.0f32
+        || field.max[0] <= 0.0f32
+        || field.max[1] <= 0.0f32
+        || field.max[2] <= 0.0f32
+        || field.radius <= 0.0f32
+        || field.density < 0.0f32
+        || mesh.custom_normals is .Some(_)
+        || !mesh.uvs.is_empty()
+        || !mesh.colors.is_empty()
+    {
+        return .None
+    }
+    let charge_cost = mesh.corner_verts.len()
+    if mesh.positions.len() > charge_cost {
+        charge_cost = mesh.positions.len()
+    }
+    let c_res = ba_core.blend_bridge.eval.charge(mut remaining, charge_cost)
+    if c_res.is_err() {
+        return .None
+    }
+    let out = ba_blend.Mesh.empty()
+    out.positions = mesh.positions.clone()
+    out.corner_verts = mesh.corner_verts.clone()
+    out.face_offsets = mesh.face_offsets.clone()
+    let fc = mesh.face_count()
+    let mat_indices = Vec.filled<i32>(fc, base)
+    out.material_indices = move mat_indices
+    let sharp = Vec.filled<bool>(fc, true)
+    out.sharp_face = move sharp
+    let normals = Vec.new<[f32; 3]>()
+    let triangles = Vec.new<[u64; 3]>()
+    let index = 0u32
+    let radius_div = field.radius / 200.0f32
+    let proto = Vec.with_capacity<[f32; 3]>(12u64)
+    let pci = 0u64
+    while pci < 12u64 {
+        let p = ICO[pci]
+        proto.push([p[0] * radius_div, p[1] * radius_div, p[2] * radius_div])
+        pci += 1u64
+    }
+    let instances = Vec.new<ScatterInstance>()
+    let f = 0u64
+    while f < mesh.face_count() {
+        let .Some(face) = mesh.face_verts(f) else {
+            return .None
+        }
+        let flen = face.len()
+        if !(flen == 3u64 || flen == 4u64) {
+            return .None
+        }
+        let sharp_ok = false
+        if f < mesh.sharp_face.len() {
+            sharp_ok = mesh.sharp_face[f]
+        }
+        if !sharp_ok {
+            return .None
+        }
+        let tri_res = ba_core.triangulate.checked_triangles(flen, { i => {
+            let pp = sg_point(mesh, face[i])
+            [pp[0], pp[1], pp[2]]
+        } }, mut triangles)
+        if tri_res.is_err() {
+            return .None
+        }
+        let normal = face_normal(mesh.positions.view_of(), face)
+        normals.push(normal)
+        let rotation = align_rotation_to_vector(normal)
+        let ti = 0u64
+        while ti < triangles.len() {
+            let tri = triangles[ti]
+            let a = sg_point(mesh, face[tri[0u64]])
+            let b = sg_point(mesh, face[tri[1u64]])
+            let c = sg_point(mesh, face[tri[2u64]])
+            let cr = cross(sub(a, b), sub(b, c))
+            if dot(normalize_div(cr), normal) < 0.999999f32 {
+                return .None
+            }
+            let area = length(cr) * 0.5f32
+            let .Some(points) = ba_core.geonodes.face_points(
+                index,
+                field.seed,
+                area * field.density
+            ) else {
+                return .None
+            }
+            index = ba_core.wrap_add_u32(index, 1u32)
+            let .Some(cost) = ba_core.checked_mul_u64(points.len(), 60u64) else {
+                return .None
+            }
+            let c_res2 = ba_core.blend_bridge.eval.charge(mut remaining, cost)
+            if c_res2.is_err() {
+                return .None
+            }
+            let spi = 0u64
+            while spi < points.len() {
+                let sample = points[spi]
+                let wv = sample.weights
+                let weights = [wv.x, wv.y, wv.z]
+                let origin = mix3(weights, a, b, c)
+                let rvec = sample.random_vector(field.scale_seed)
+                let random = [rvec.x, rvec.y, rvec.z]
+                let scale = [
+                    random[0] * (field.max[0] - field.min[0]) + field.min[0],
+                    random[1] * (field.max[1] - field.min[1]) + field.min[1],
+                    random[2] * (field.max[2] - field.min[2]) + field.min[2]
+                ]
+                instances.push(ScatterInstance {
+                    origin: origin,
+                    rotation: rotation,
+                    scale: scale
+                })
+                spi += 1u64
+            }
+            ti += 1u64
+        }
+        f += 1u64
+    }
+    let ii = 0u64
+    while ii < instances.len() {
+        let inst = instances[ii]
+        let start = out.positions.len().to_i32()
+        let matrix = from_loc_rot_scale(inst.origin, inst.rotation, inst.scale)
+        let vertices = Vec.with_capacity<[f32; 3]>(proto.len())
+        let pi = 0u64
+        while pi < proto.len() {
+            let p = proto[pi]
+            let q = transform_point(matrix, p)
+            vertices.push([
+                q[0] + field.offset[0],
+                q[1] + field.offset[1],
+                q[2] + field.offset[2]
+            ])
+            pi += 1u64
+        }
+        let vpi = 0u64
+        while vpi < vertices.len() {
+            out.positions.push(vertices[vpi])
+            vpi += 1u64
+        }
+        let fi = 0u64
+        while fi < FACES.len() {
+            let tri = FACES[fi]
+            let a = vertices[tri[0u64].to_u64()]
+            let b = vertices[tri[1u64].to_u64()]
+            let c = vertices[tri[2u64].to_u64()]
+            let normal = normalize_div(cross(sub(a, b), sub(b, c)))
+            if sg_v3_is_zero(normal) {
+                return .None
+            }
+            normals.push(normal)
+            out.corner_verts.push(tri[0u64] + start)
+            out.corner_verts.push(tri[1u64] + start)
+            out.corner_verts.push(tri[2u64] + start)
+            out.face_offsets.push(out.corner_verts.len().to_i32())
+            out.material_indices.push(material_idx)
+            out.sharp_face.push(true)
+            fi += 1u64
+        }
+        ii += 1u64
+    }
+    out.custom_normals = .Some(ba_blend.CustomNormals.Float {
+        domain: ba_blend.MeshDomain.Face,
+        values: move normals
+    })
+    .Some(out)
+}

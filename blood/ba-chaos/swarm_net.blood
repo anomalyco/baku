@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// G13 (udp_loss_jitter_and_cut_chaos) and G3 (high_rtt_bdp_and_ttl_renewal)
+// ported from crates/ba-chaos/src/scenarios/swarm_cloud.rs lines 2587-3165.
+
+priv fn swn_join_u16_comma(xs: [u16]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("${xs[i].to_u64()}")
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn swn_snapshot_opt(env: IsolatedHome) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let r: Result<std.json.Value, ChaosError> = try env.status_snapshot()
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None
+    }
+}
+
+priv fn swn_worker_list(snap: std.json.Value) -> Vec<std.json.Value> {
+    match j_get(snap, "workers") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+}
+
+priv fn swn_job_list(snap: std.json.Value) -> Vec<std.json.Value> {
+    match j_get(snap, "jobs") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+}
+
+priv fn swn_worker_state_by_id(ws: [std.json.Value], id: str) -> str {
+    for w in ws {
+        if j_str_at(w, "id") is .Some(wid) {
+            if wid == id {
+                return j_str_at(w, "state") ?? "missing"
+            }
+        }
+    }
+    "missing"
+}
+
+priv fn swn_elapsed_ms_to_s(start_ms: u64) -> f64 needs { ChaosOs } {
+    let now = now_mono_ms()
+    let dt = if now >= start_ms { now - start_ms } else { 0u64 }
+    dt.to_f64() / 1000.0
+}
+
+priv fn swn_restart_home_with_nat(mut env: IsolatedHome, home_port: u16, upstream: [u16], label: str) -> (bool, ChildProc) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let dummy = ChildProc { handle: -1i64, pid: 0u32, exited: false, exit_code: 0i32, kill_group: false }
+    let so_opt = swm_build_linux_udp_nat_guard(path_join(env.base.clone(), "nat"))
+    if so_opt is .Some(nat_so) {
+        let ports_csv = swn_join_u16_comma(upstream)
+        proc_stop_broker(env.rt.clone(), "TERM")?
+        let port_file = path_join3(env.base.clone(), "state", "farm", "home.port")
+        let port_text = std.bytes.of_str("${home_port}")
+        swm_write_private_file(port_file, port_text.view_of())?
+        let envs = Vec.new<(str, str)>()
+        envs.push(("LD_PRELOAD", nat_so.clone()))
+        envs.push(("BA_CHAOS_PROXY_UPSTREAM_PORTS", ports_csv))
+        let spec = env.command(env.daemon_bin.clone(), envs)
+        spec.args.push("--farm-home")
+        spec.args.push("--resume")
+        spec.stdout_mode = IO_NULL
+        spec.stderr_mode = IO_NULL
+        let restart_ms = now_unix_ms()
+        while status_published_at_ms(env.rt) is .Some(ts) && ts >= restart_ms {
+            sleep_ms(1u64)
+            restart_ms = now_unix_ms()
+        }
+        let child = os_spawn(spec)?
+        let ready_res: Result<bool, ChaosError> = try {
+            let wait_home = now_mono_ms() + 30000u64
+            let ready = false
+            while !ready {
+                let exited = child.try_wait()?
+                ensure_ok(exited is .None, "${label} NAT-guarded Home broker exited unexpectedly")?
+                let published = match status_published_at_ms(env.rt) {
+                    .Some(ts) => ts >= restart_ms,
+                    .None => false
+                }
+                if published {
+                    ready = true
+                } else {
+                    ensure_ok(now_mono_ms() < wait_home, "${label} NAT-guarded Home broker startup timeout")?
+                    env.pause(80u64)?
+                }
+            }
+            .Ok(ready)
+        } catch {
+            e => .Err(e)
+        }
+        match ready_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                child.kill()
+                child.close()
+                fail e
+            }
+        }
+        return (true, child)
+    }
+    (false, dummy)
+}
+
+priv fn swn_send_main_child_signal(child: ChildProc) needs { ChaosOs } {
+    if child.handle >= 0i64 {
+        let c = child
+        c.kill()
+        c.close()
+    }
+}
+
+pub fn scen_udp_loss_jitter_and_cut_chaos(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g13-", "CPU", false, false)?
+    defer { env.close() }
+    let frames = 8u32
+    let width = 192u32
+    let height = 128u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "g13-scene")
+    let blend_res = swm_build_textured_blend(mut env, "chaos", scene_dir.clone(), 3u32, 1024u32, frames)?
+    let blend_bytes = blend_res.1
+
+    let worker = swm_local_cpu_worker_spec(env.ba_bin.clone(), "g13-lossy")
+    let lane = Lane.prepare(worker, true, env.deadline)?
+    defer {
+        let _ = try {
+            lane.cleanup()?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+
+    let ticket = env.ba_ok("chaos", ["worker", "host", lane.id.clone()], Vec.new<(str, str)>())?
+    lane.join(ticket.trim())?
+    let one_id = Vec.new<str>()
+    one_id.push(lane.id.clone())
+    env.wait_workers_idle(one_id.clone(), 30000u64)?
+    lane.signal("KILL")?
+
+    let home_port: Option<u16> = .None
+    let port_file = path_join3(env.base.clone(), "state", "farm", "home.port")
+    if fs_is_file(port_file.clone()) {
+        let txt_res: Result<str, ChaosError> = try fs_read_text(port_file.clone())
+        match txt_res {
+            .Ok(text) => {
+                if parse_u16_opt(std.text.trim(text)) is .Some(p) {
+                    home_port = .Some(p)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if home_port is .None {
+        let wp = path_join3(lane.root_path(), "config", "baku", "workers.json")
+        if fs_is_file(wp.clone()) {
+            let raw_res: Result<Vec<u8>, ChaosError> = try fs_read(wp.clone())
+            match raw_res {
+                .Ok(raw) => {
+                    let doc_res: Result<std.json.Value, ChaosError> = try j_parse_bytes(raw.view_of())
+                    match doc_res {
+                        .Ok(doc) => {
+                            home_port = swm_rewrite_loopback_strings(mut doc, 1u16, .None)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    let home_port_val = match home_port {
+        .Some(p) => p,
+        .None => fail cerr("determine Home UDP port for G13")
+    }
+    let proxy = UdpDelayProxy.start(home_port_val, 20u64, .Some(2000000u64))?
+    defer { proxy.stop() }
+    proxy.set_loss_permille(30u32)
+    proxy.set_jitter_ms(25u64)
+
+    let upstream = proxy.upstream_ports()
+    let nat = swn_restart_home_with_nat(mut env, home_port_val, upstream.view_of(), "G13")?
+    let nat_enforced = nat.0
+    let nat_child = nat.1
+    defer { swn_send_main_child_signal(nat_child) }
+
+    let _ = swm_rewrite_worker_routes_to_proxy(path_join3(lane.root_path(), "config", "baku", "workers.json"), proxy.local_port())?
+    lane.restart()?
+    env.wait_workers_idle(one_id.clone(), 45000u64)?
+
+    let out_dir = path_join(h.root.clone(), "g13-out")
+    let args = Vec.new<str>()
+    args.push("render.sequence")
+    args.push("--worker")
+    args.push(lane.id.clone())
+    args.push("--frame_start")
+    args.push("1")
+    args.push("--frame_end")
+    args.push("${frames}")
+    args.push("--width")
+    args.push("${width}")
+    args.push("--height")
+    args.push("${height}")
+    args.push("--samples")
+    args.push("4")
+    args.push("--out_dir")
+    args.push(out_dir.clone())
+    let bg = env.spawn_render("chaos", args, Vec.new<(str, str)>())?
+    defer { bg.close() }
+
+    let cut_injected = false
+    let base_bytes = proxy.bytes_up() + proxy.bytes_down()
+    while !bg.finished()? {
+        let cur = proxy.bytes_up() + proxy.bytes_down()
+        if !cut_injected && cur > base_bytes + 524288u64 {
+            proxy.set_cut(true)
+            env.pause(2000u64)?
+            proxy.set_cut(false)
+            cut_injected = true
+        }
+        env.pause(50u64)?
+    }
+    let receipt = bg.wait_json()?
+    let rendered_opt = j_u64_at(receipt, "frames_rendered")
+    ensure_ok(rendered_opt == .Some(frames.to_u64()), "G13 did not render all ${frames} frames: ${j_encode(receipt.clone())}")?
+    let hashes = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    let dropped = proxy.packets_dropped()
+    ensure_ok(dropped > 0u64, "G13 proxy dropped 0 packets (loss/cut was not exercised)")?
+    if nat_enforced {
+        ensure_ok(cut_injected, "G13 did not inject mid-transfer link cut (bytes_up=${proxy.bytes_up()} bytes_down=${proxy.bytes_down()})")?
+    }
+    env.wait_workers_idle(one_id, 30000u64)?
+
+    let out = j_obj()
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "blend_bytes", j_u64(blend_bytes))
+    j_set(mut out, "nat_enforced", j_bool(nat_enforced))
+    j_set(mut out, "cut_injected", j_bool(cut_injected))
+    j_set(mut out, "packets_up", j_u64(proxy.packets_up()))
+    j_set(mut out, "packets_down", j_u64(proxy.packets_down()))
+    j_set(mut out, "packets_dropped", j_u64(dropped))
+    j_set(mut out, "bytes_up", j_u64(proxy.bytes_up()))
+    j_set(mut out, "bytes_down", j_u64(proxy.bytes_down()))
+    out
+}
+
+pub fn scen_high_rtt_bdp_and_ttl_renewal(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g3-", "CPU", false, false)?
+    defer { env.close() }
+    let nightmare = match h.cfg.run.profile {
+        .Nightmare => true,
+        _ => false
+    }
+    let tex_count = if nightmare { 7u32 } else { 6u32 }
+    let total_frames = if nightmare { 420u32 } else { 96u32 }
+    let width = 1024u32
+    let height = 768u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "g3-scene")
+    let blend_res = swm_build_textured_blend(mut env, "chaos", scene_dir.clone(), tex_count, 1024u32, total_frames)?
+    let blend_bytes = blend_res.1
+    ensure_ok(blend_bytes >= 16777216u64, "expected >= 16 MiB multi-leaf scene for 6 MiB/64 MiB QUIC BDP test, got ${blend_bytes}")?
+
+    let renewal_target_ms: u64 = if nightmare { 183000u64 } else { 13000u64 }
+    let target_frame_ms: f64 = if nightmare { 2800.0f64 } else { 1500.0f64 }
+    let samples = swm_calibrate_cpu_samples(mut env, "chaos", path_join(scene_dir.clone(), "probe"), width, height, target_frame_ms, 262144u32)?
+
+    let lanes = Vec.new<Lane>()
+    defer {
+        let ci: u64 = 0u64
+        while ci < lanes.len() {
+            let _ = try {
+                lanes[ci].cleanup()?
+                true
+            } catch {
+                ChaosError { .. } => false
+            }
+            ci = ci + 1u64
+        }
+    }
+    lanes.push(Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "g3-seed-a"), true, env.deadline)?)
+    lanes.push(Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "g3-seed-b"), true, env.deadline)?)
+    lanes.push(Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin.clone(), "g3-late-c"), true, env.deadline)?)
+
+    let li: u64 = 0u64
+    while li < lanes.len() {
+        let ticket = env.ba_ok("chaos", ["worker", "host", lanes[li].id.clone()], Vec.new<(str, str)>())?
+        lanes[li].join(ticket.trim())?
+        li = li + 1u64
+    }
+    let all_ids = Vec.new<str>()
+    li = 0u64
+    while li < lanes.len() {
+        all_ids.push(lanes[li].id.clone())
+        li = li + 1u64
+    }
+    env.wait_workers_idle(all_ids.clone(), 30000u64)?
+    li = 0u64
+    while li < lanes.len() {
+        lanes[li].signal("KILL")?
+        li = li + 1u64
+    }
+
+    let home_port: Option<u16> = .None
+    let port_file = path_join3(env.base.clone(), "state", "farm", "home.port")
+    if fs_is_file(port_file.clone()) {
+        let txt_res: Result<str, ChaosError> = try fs_read_text(port_file.clone())
+        match txt_res {
+            .Ok(text) => {
+                if parse_u16_opt(std.text.trim(text)) is .Some(p) {
+                    home_port = .Some(p)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if home_port is .None {
+        let wp = path_join3(lanes[0].root_path(), "config", "baku", "workers.json")
+        let raw = fs_read(wp.clone())?
+        let doc = j_parse_bytes(raw.view_of())?
+        home_port = swm_rewrite_loopback_strings(mut doc, 1u16, .None)
+    }
+    let home_port_val = match home_port {
+        .Some(p) => p,
+        .None => fail cerr("could not determine Home UDP port")
+    }
+
+    let proxy_a = UdpDelayProxy.start(home_port_val, 190u64, .None)?
+    defer { proxy_a.stop() }
+    let proxy_b = UdpDelayProxy.start(home_port_val, 190u64, .Some(2500000u64))?
+    defer { proxy_b.stop() }
+    let proxy_c = UdpDelayProxy.start(home_port_val, 190u64, .Some(2500000u64))?
+    defer { proxy_c.stop() }
+
+    let upstream = Vec.new<u16>()
+    for p in proxy_a.upstream_ports() {
+        upstream.push(p)
+    }
+    for p in proxy_b.upstream_ports() {
+        upstream.push(p)
+    }
+    for p in proxy_c.upstream_ports() {
+        upstream.push(p)
+    }
+    let nat = swn_restart_home_with_nat(mut env, home_port_val, upstream.view_of(), "G3")?
+    let nat_enforced = nat.0
+    let nat_child = nat.1
+    defer { swn_send_main_child_signal(nat_child) }
+
+    let _ = swm_rewrite_worker_routes_to_proxy(path_join3(lanes[0].root_path(), "config", "baku", "workers.json"), proxy_a.local_port())?
+    let _ = swm_rewrite_worker_routes_to_proxy(path_join3(lanes[1].root_path(), "config", "baku", "workers.json"), proxy_b.local_port())?
+    let _ = swm_rewrite_worker_routes_to_proxy(path_join3(lanes[2].root_path(), "config", "baku", "workers.json"), proxy_c.local_port())?
+
+    lanes[0].restart()?
+    lanes[1].restart()?
+    let first_two = Vec.new<str>()
+    first_two.push(all_ids[0].clone())
+    first_two.push(all_ids[1].clone())
+    env.wait_workers_idle(first_two.clone(), 45000u64)?
+
+    let out_dir = path_join(h.root.clone(), "g3-high-rtt-out")
+    let render_args = Vec.new<str>()
+    render_args.push("render.sequence")
+    render_args.push("--out_dir")
+    render_args.push(out_dir.clone())
+    render_args.push("--frame_start")
+    render_args.push("1")
+    render_args.push("--frame_end")
+    render_args.push("${total_frames}")
+    render_args.push("--width")
+    render_args.push("${width}")
+    render_args.push("--height")
+    render_args.push("${height}")
+    render_args.push("--samples")
+    render_args.push("${samples}")
+    render_args.push("--device")
+    render_args.push("CPU")
+    render_args.push("--farm_calibration")
+    render_args.push("off")
+    render_args.push("--detail")
+    let run_started_ms = now_mono_ms()
+    let render = env.spawn_render("chaos", render_args, Vec.new<(str, str)>())?
+    defer { render.close() }
+
+    let observed_rtt_ms: f64 = 0.0
+    let stage_elapsed_s: Option<f64> = .None
+    let pre_renewal_peer_bytes: u64 = 0u64
+    let last_pb: u64 = 0u64
+    let last_both_rendering = false
+    let last_states = ""
+    let stage_deadline_ms = now_mono_ms() + 60000u64
+    while now_mono_ms() < stage_deadline_ms {
+        env.check()?
+        let snap_opt = swn_snapshot_opt(env)
+        if snap_opt is .Some(snap) {
+            let ws = swn_worker_list(snap.clone())
+            for w in ws {
+                if j_f64_at(w, "rtt_ms") is .Some(rtt) {
+                    if rtt > observed_rtt_ms {
+                        observed_rtt_ms = rtt
+                    }
+                }
+            }
+            let both_rendering = true
+            let si: u64 = 0u64
+            while si < 2u64 {
+                let st = swn_worker_state_by_id(ws.view_of(), all_ids[si].clone())
+                if st != "rendering" {
+                    both_rendering = false
+                }
+                si = si + 1u64
+            }
+            let pb = 0u64
+            let jobs = swn_job_list(snap.clone())
+            if jobs.len() > 0u64 {
+                pb = j_u64_at(jobs[0u64], "peer_bytes_transferred") ?? 0u64
+            }
+            last_both_rendering = both_rendering
+            if pb > last_pb {
+                last_pb = pb
+            }
+            let states_out = ""
+            let sj: u64 = 0u64
+            while sj < 2u64 {
+                if sj > 0u64 {
+                    states_out.push(",")
+                }
+                let st = swn_worker_state_by_id(ws.view_of(), all_ids[sj].clone())
+                states_out.push("s${sj}=${st}")
+                sj = sj + 1u64
+            }
+            last_states = states_out
+            if both_rendering && pb >= blend_bytes / 2u64 {
+                pre_renewal_peer_bytes = pb
+                stage_elapsed_s = .Some(swn_elapsed_ms_to_s(run_started_ms))
+                break
+            }
+        }
+        if render.finished()? {
+            let proxy_bytes = proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down()
+            let elapsed = swn_elapsed_ms_to_s(run_started_ms)
+            fail cerr("G3 render finished at ${fmt_f64(elapsed, 1u8)}s before high-RTT cohort finished initial P2P staging (observed_rtt_ms=${fmt_f64(observed_rtt_ms, 1u8)}, pb=${last_pb}, blend_bytes=${blend_bytes}, both_rendering=${last_both_rendering}, states=[${last_states}], proxy_bytes=${proxy_bytes}, samples=${samples})")
+        }
+        env.pause(60u64)?
+    }
+    let bdp_stage_s = match stage_elapsed_s {
+        .Some(v) => v,
+        .None => {
+            let proxy_bytes = proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down()
+            fail cerr("high-RTT cohort did not complete initial staging within 60s (observed_rtt_ms=${fmt_f64(observed_rtt_ms, 1u8)}, pb=${last_pb}, blend_bytes=${blend_bytes}, both_rendering=${last_both_rendering}, states=[${last_states}], proxy_bytes=${proxy_bytes}, samples=${samples})")
+        }
+    }
+    let proxy_a_bytes = proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down()
+    let proxy_a_packets = proxy_a.packets_up() + proxy_a.packets_down() + proxy_b.packets_up() + proxy_b.packets_down()
+    ensure_ok(proxy_a_packets >= 20u64, "expected delayed UDP packets through proxy, got ${proxy_a_packets}")?
+    if nat_enforced {
+        ensure_ok(proxy_a_bytes >= (blend_bytes * 4u64) / 5u64, "NAT-enforced high-RTT UDP proxies carried only ${proxy_a_bytes} bytes (< 80% of scene ${blend_bytes}); rtt=${observed_rtt_ms}")?
+        ensure_ok(observed_rtt_ms >= 320.0f64, "expected QUIC RTT >= 320 ms through 380 ms delay proxy, observed ${fmt_f64(observed_rtt_ms, 1u8)} ms")?
+    }
+
+    while swn_elapsed_ms_to_s(run_started_ms) * 1000.0 < renewal_target_ms.to_f64() {
+        let elapsed = swn_elapsed_ms_to_s(run_started_ms)
+        ensure_ok(!render.finished()?, "G3 render finished at ${fmt_f64(elapsed, 1u8)}s before ${fmt_f64(renewal_target_ms.to_f64() / 1000.0, 1u8)}s TTL renewal target")?
+        env.pause(250u64)?
+    }
+
+    let late_join_at_s = swn_elapsed_ms_to_s(run_started_ms)
+    lanes[2].restart()?
+
+    while !render.finished()? {
+        env.pause(120u64)?
+    }
+    let receipt = render.wait_json()?
+    env.pause(200u64)?
+    let _ = swm_audit_png_sequence(out_dir.clone(), total_frames, width, height)?
+
+    let post_renewal_peer_bytes = swm_receipt_metric(receipt.clone(), "peer_bytes_transferred") ?? 0u64
+    let seed_a_frames: u64 = 0u64
+    let seed_b_frames: u64 = 0u64
+    let late_c_frames: u64 = 0u64
+    let post_final = post_renewal_peer_bytes
+    let snap_res: Result<std.json.Value, ChaosError> = try env.status_snapshot()
+    match snap_res {
+        .Ok(snap) => {
+            let jobs = swn_job_list(snap)
+            if jobs.len() > 0u64 {
+                let job = jobs[0u64].clone()
+                let cand = j_u64_at(job, "peer_bytes_transferred") ?? 0u64
+                if cand > post_final {
+                    post_final = cand
+                }
+                seed_a_frames = swm_lane_verified_frames(job.clone(), lanes[0].id.clone())
+                seed_b_frames = swm_lane_verified_frames(job.clone(), lanes[1].id.clone())
+                late_c_frames = swm_lane_verified_frames(job, lanes[2].id.clone())
+            }
+        }
+        .Err(_) => {}
+    }
+    post_renewal_peer_bytes = post_final
+    let total_proxy_bytes = proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down() + proxy_c.bytes_up() + proxy_c.bytes_down()
+
+    ensure_ok(post_renewal_peer_bytes >= pre_renewal_peer_bytes + blend_bytes / 2u64, "post-renewal late peer did not pull full P2P scene (before=${pre_renewal_peer_bytes}, after=${post_renewal_peer_bytes})")?
+    ensure_ok(seed_a_frames > 0u64 && seed_b_frames > 0u64 && late_c_frames > 0u64, "expected all 3 high-RTT workers to commit frames (a=${seed_a_frames}, b=${seed_b_frames}, c=${late_c_frames})")?
+
+    let worker_frames = j_obj()
+    j_set(mut worker_frames, "seed_a", j_u64(seed_a_frames))
+    j_set(mut worker_frames, "seed_b", j_u64(seed_b_frames))
+    j_set(mut worker_frames, "late_c", j_u64(late_c_frames))
+    let mb_per_s = (blend_bytes.to_f64() / 1000000.0) / std.num.max(bdp_stage_s, 0.001f64)
+    let out = j_obj()
+    j_set(mut out, "simulated_rtt_target_ms", j_u64(380u64))
+    j_set(mut out, "observed_quic_rtt_ms", j_f64(observed_rtt_ms))
+    j_set(mut out, "scene_blend_bytes", j_u64(blend_bytes))
+    j_set(mut out, "bdp_primary_stage_s", j_f64(bdp_stage_s))
+    j_set(mut out, "bdp_primary_mb_per_s", j_f64(mb_per_s))
+    j_set(mut out, "bdp_proxy_a_bytes", j_u64(proxy_a_bytes))
+    j_set(mut out, "bdp_proxy_a_packets", j_u64(proxy_a_packets))
+    j_set(mut out, "total_proxy_bytes", j_u64(total_proxy_bytes))
+    j_set(mut out, "ttl_renewal_window_s", j_f64(late_join_at_s))
+    j_set(mut out, "exceeded_legacy_180s_ttl", j_bool(late_join_at_s > 180.0f64))
+    j_set(mut out, "pre_renewal_peer_bytes", j_u64(pre_renewal_peer_bytes))
+    j_set(mut out, "post_renewal_peer_bytes", j_u64(post_renewal_peer_bytes))
+    j_set(mut out, "worker_frames", move worker_frames)
+    j_set(mut out, "samples", j_u64(samples.to_u64()))
+    out
+}

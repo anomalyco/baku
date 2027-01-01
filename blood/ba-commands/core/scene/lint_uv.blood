@@ -1,0 +1,2330 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.lint.uv
+
+pub const SEV_ERROR: str = "error"
+pub const SEV_WARNING: str = "warning"
+pub const SEV_INFO: str = "info"
+pub const SQRT_2: f64 = 1.4142135623730951
+pub const BOUND_EPS: f64 = 0.000001
+pub const MAX_DECODED: u64 = 4194304
+
+pub struct UvFinding {
+    pub rule: str
+    pub category: str
+    pub severity: str
+    pub message: str
+    pub object: str
+    pub other: str
+    pub value: f64
+    pub threshold: f64
+    pub details: std.json.Value
+}
+
+pub fn UvFinding.new(rule: str, category: str, severity: str, message: str, object: str, other: str, value: f64, threshold: f64, move details: std.json.Value) -> UvFinding {
+    UvFinding {
+        rule: rule.clone(),
+        category: category.clone(),
+        severity: severity.clone(),
+        message: message.clone(),
+        object: object.clone(),
+        other: other.clone(),
+        value: value,
+        threshold: threshold,
+        details: details,
+    }
+}
+
+pub fn jset_str(mut obj: std.json.Value, key: str, value: str) {
+    let v = ba_commands.jv.str_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+pub fn jset_u64(mut obj: std.json.Value, key: str, value: u64) {
+    let v = ba_commands.jv.u64_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+pub fn jset_i64(mut obj: std.json.Value, key: str, value: i64) {
+    let v = ba_commands.jv.i64_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+pub fn jset_f64(mut obj: std.json.Value, key: str, value: f64) {
+    let v = ba_commands.jv.f64_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+pub fn jset_bool(mut obj: std.json.Value, key: str, value: bool) {
+    let v = ba_commands.jv.bool_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+pub fn emit(mut findings: Vec<UvFinding>, rule: str, category: str, severity: str, message: str, object: str, other: str, value: f64, threshold: f64, move details: std.json.Value) {
+    let f = UvFinding.new(rule, category, severity, message, object, other, value, threshold, move details)
+    findings.push(move f)
+}
+
+@derive(Copy, Eq)
+pub enum IssueKind {
+    Collapsed,
+    Flipped,
+    Anisotropy,
+    Density,
+}
+
+@derive(Copy)
+pub struct Issue {
+    pub samples: u64
+    pub kind: IssueKind
+    pub triangle: u64
+    pub value: f64
+    pub error: bool,
+}
+
+pub fn issue_kind_rule(k: IssueKind) -> str {
+    match k {
+        .Collapsed => "uv_collapsed",
+        .Flipped => "uv_flipped",
+        .Anisotropy => "uv_anisotropy",
+        .Density => "uv_density",
+    }
+}
+
+pub fn issue_kind_threshold(k: IssueKind) -> f64 {
+    match k {
+        .Anisotropy => 1.5,
+        .Density => SQRT_2,
+        _ => 0.0,
+    }
+}
+
+pub fn variable_kind(k: IssueKind) -> Option<u64> {
+    match k {
+        .Anisotropy => .Some(0u64),
+        .Density => .Some(1u64),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct Metrics {
+    pub ratio: f64
+    pub density: f64,
+}
+
+@derive(Copy, Eq)
+pub struct SockRef {
+    pub tree: u64
+    pub node: u64
+    pub index: u64,
+}
+
+@derive(Copy, Eq)
+pub struct GroupInst {
+    pub tree: u64
+    pub node: u64,
+}
+
+@derive(Copy, Eq, Ord)
+pub struct IslandKey {
+    pub slot: u32
+    pub vertex: u64
+    pub u: u32
+    pub v: u32,
+}
+
+@derive(Eq, Ord)
+pub struct LinkKey {
+    pub node: u64
+    pub socket: str,
+}
+
+@derive(Copy)
+pub struct TriUv {
+    pub p0: [f64; 3]
+    pub p1: [f64; 3]
+    pub p2: [f64; 3]
+    pub uv0: [f64; 2]
+    pub uv1: [f64; 2]
+    pub uv2: [f64; 2],
+}
+
+@derive(Copy)
+pub struct TriRecord {
+    pub tri: TriUv
+    pub vids: [u64; 3]
+    pub face: u64
+    pub slot: u32
+    pub uv_in_bounds: bool,
+}
+
+@derive(Copy)
+pub struct Tri2 {
+    pub a: [f64; 2]
+    pub b: [f64; 2]
+    pub c: [f64; 2],
+}
+
+@derive(Copy)
+pub struct BBox2 {
+    pub idx: u64
+    pub min_u: f64
+    pub max_u: f64
+    pub min_v: f64
+    pub max_v: f64,
+}
+
+pub struct FollowRec {
+    pub tree: u64
+    pub node_id: u64
+    pub sock_id: u64
+    pub index: u64
+    pub insts: Vec<u64>,
+}
+
+pub struct SeenOut {
+    pub tree: u64
+    pub node_id: u64
+    pub sock_id: u64
+    pub insts: Vec<u64>,
+}
+
+pub fn is_above(value: f64, limit: f64) -> bool {
+    value - limit > 32.0 * std.f64.EPSILON
+}
+
+pub fn min3(a: f64, b: f64, c: f64) -> f64 {
+    let m = a
+    if b < m {
+        m = b
+    }
+    if c < m {
+        m = c
+    }
+    m
+}
+
+pub fn max3(a: f64, b: f64, c: f64) -> f64 {
+    let m = a
+    if b > m {
+        m = b
+    }
+    if c > m {
+        m = c
+    }
+    m
+}
+
+pub fn signed_density(area: f64, det: f64) -> f64 {
+    if area != 0.0 && std.f64.is_finite(area) && std.f64.is_finite(det) {
+        let mag = std.f64.sqrt(std.f64.abs(det))
+        std.f64.copysign(mag, det)
+    } else {
+        std.f64.NAN
+    }
+}
+
+pub fn metrics_for(t: TriUv) -> Metrics {
+    let ax = t.p1[0] - t.p0[0]
+    let ay = t.p1[1] - t.p0[1]
+    let az = t.p1[2] - t.p0[2]
+    let bx = t.p2[0] - t.p0[0]
+    let by = t.p2[1] - t.p0[1]
+    let bz = t.p2[2] - t.p0[2]
+    let du = t.uv1[0] - t.uv0[0]
+    let dv = t.uv1[1] - t.uv0[1]
+    let eu = t.uv2[0] - t.uv0[0]
+    let ev = t.uv2[1] - t.uv0[1]
+    let nx = ay * bz - az * by
+    let ny = az * bx - ax * bz
+    let nz = ax * by - ay * bx
+    let area = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    let len = std.f64.sqrt(ax * ax + ay * ay + az * az)
+    let dot = ax * bx + ay * by + az * bz
+    let x = du / len
+    let y = dv / len
+    let s = (eu * len - x * dot) / area
+    let tv = (ev * len - y * dot) / area
+    let det = (du * ev - dv * eu) / area
+    let trace = (x * x + y * y) + (s * s + tv * tv)
+    let disc_arg = trace * trace - 4.0 * det * det
+    let disc = if disc_arg > 0.0 {
+        std.f64.sqrt(disc_arg)
+    } else {
+        0.0
+    }
+    let ratio = (trace + disc) * 0.5 / std.f64.abs(det)
+    Metrics { ratio: ratio, density: signed_density(area, det) }
+}
+
+pub fn sift_down_f64(mut xs: Vec<f64>, mut root: u64, end: u64) {
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_i = root
+        if xs[swap_i] < xs[left] {
+            swap_i = left
+        }
+        let right = left + 1u64
+        if right < end && xs[swap_i] < xs[right] {
+            swap_i = right
+        }
+        if swap_i == root {
+            break
+        }
+        let tmp = xs[root]
+        xs[root] = xs[swap_i]
+        xs[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+pub fn sort_f64s(mut xs: Vec<f64>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_f64(mut xs, mut start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[0]
+        xs[0] = xs[end]
+        xs[end] = tmp
+        let zero = 0u64
+        sift_down_f64(mut xs, mut zero, end)
+    }
+}
+
+pub fn median_of_densities(mut xs: Vec<f64>) -> f64 {
+    let n = xs.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    sort_f64s(mut xs)
+    if n % 2u64 == 0u64 {
+        let a = xs[n / 2u64 - 1u64]
+        let b = xs[n / 2u64]
+        (a + b) * 0.5
+    } else {
+        xs[n / 2u64]
+    }
+}
+
+pub fn uf_root(mut parent: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while parent[i] != i {
+        let p = parent[i]
+        let gp = parent[p]
+        parent[i] = gp
+        i = p
+    }
+    i
+}
+
+pub fn union_faces(mut parent: Vec<u64>, a0: u64, b0: u64) {
+    let a = uf_root(mut parent, a0)
+    let b = uf_root(mut parent, b0)
+    if a == b {
+        return
+    }
+    let hi = if a > b { a } else { b }
+    let lo = if a < b { a } else { b }
+    parent[hi] = lo
+}
+
+pub fn compute_islands(vids: Vec<[u64; 3]>, tris: Vec<TriUv>, slots: Vec<u32>, textured: Vec<bool>, exempt: Vec<bool>) -> Vec<u64> {
+    let n = vids.len()
+    let parent = Vec.new<u64>()
+    for i in 0..n {
+        let j = i
+        parent.push(move j)
+    }
+    let seen = std.BTreeMap.new<IslandKey, u64>()
+    for i in 0..n {
+        let ex = if i < exempt.len() { exempt[i] } else { false }
+        if ex {
+            continue
+        }
+        let slot = if i < slots.len() { slots[i] } else { 0u32 }
+        let slot_u = slot.to_u64()
+        let is_tex = if slot_u < textured.len() { textured[slot_u] } else { false }
+        if !is_tex {
+            let key = IslandKey { slot: slot, vertex: std.u64.MAX, u: 0u32, v: 0u32 }
+            let prev_opt = seen.get_cloned(key)
+            if prev_opt is .Some(first) {
+                union_faces(mut parent, i, first)
+            } else {
+                let face_copy = i
+                seen.insert(move key, move face_copy)
+            }
+            continue
+        }
+        let uv_tri = tris[i]
+        let v = vids[i]
+        for k in 0..3u64 {
+            let uv = if k == 0u64 {
+                uv_tri.uv0
+            } else if k == 1u64 {
+                uv_tri.uv1
+            } else {
+                uv_tri.uv2
+            }
+            let vertex = v[k]
+            let bu = std.f32.to_bits(uv[0].to_f32())
+            let bv = std.f32.to_bits(uv[1].to_f32())
+            let key = IslandKey { slot: slot, vertex: vertex, u: bu, v: bv }
+            let prev_opt = seen.get_cloned(key)
+            if prev_opt is .Some(other) {
+                union_faces(mut parent, i, other)
+            } else {
+                let face_copy = i
+                seen.insert(move key, move face_copy)
+            }
+        }
+    }
+    let next = 0u64
+    for i in 0..parent.len() {
+        let ex = if i < exempt.len() { exempt[i] } else { false }
+        if ex {
+            parent[i] = 0u64
+        } else if parent[i] == i {
+            next += 1u64
+            parent[i] = next - 1u64
+        } else {
+            let p = parent[i]
+            parent[i] = parent[p]
+        }
+    }
+    parent
+}
+
+pub fn record_issue(mut issues: Vec<Issue>, mut peaks: [f64; 2], mut discarded: [u64; 2], compact: bool, kind: IssueKind, triangle: u64, value: f64, error: bool) {
+    if compact {
+        let k_opt = variable_kind(kind)
+        if k_opt is .Some(k) {
+            if value < peaks[k] {
+                discarded[k] = discarded[k] + 1u64
+                return
+            }
+            peaks[k] = value
+        }
+    }
+    let issue = Issue { samples: 1u64, kind: kind, triangle: triangle, value: value, error: error }
+    issues.push(move issue)
+}
+
+pub fn analyze_uv(tris: Vec<TriUv>, vids: Vec<[u64; 3]>, slots: Vec<u32>, textured: Vec<bool>, exempt: Vec<bool>, compact: bool) -> Vec<Issue> {
+    let n = tris.len()
+    let charts = compute_islands(vids, tris, slots, textured, exempt)
+    let metrics = Vec.new<Metrics>()
+    for i in 0..n {
+        let ex = if i < exempt.len() { exempt[i] } else { false }
+        if ex {
+            let m = Metrics { ratio: std.f64.NAN, density: std.f64.NAN }
+            metrics.push(move m)
+        } else {
+            let m = metrics_for(tris[i])
+            metrics.push(move m)
+        }
+    }
+    let max_c = 0u64
+    for i in 0..charts.len() {
+        if charts[i] > max_c {
+            max_c = charts[i]
+        }
+    }
+    let groups = Vec.new<Vec<f64>>()
+    let ng = max_c + 1u64
+    for _ in 0..ng {
+        let g = Vec.new<f64>()
+        groups.push(move g)
+    }
+    for i in 0..n {
+        let d = metrics[i].density
+        if std.f64.is_nan(d) {
+            continue
+        }
+        let ad = std.f64.abs(d)
+        if ad > 0.0 {
+            let c = if i < charts.len() { charts[i] } else { 0u64 }
+            if c < groups.len() {
+                let val = ad
+                groups[c].push(move val)
+            }
+        }
+    }
+    let medians = Vec.new<f64>()
+    for gi in 0..groups.len() {
+        let g = groups[gi].clone()
+        let m = median_of_densities(mut g)
+        medians.push(move m)
+    }
+    let issues = Vec.new<Issue>()
+    let peaks = [0.0f64; 2]
+    let discarded = [0u64; 2]
+    for i in 0..n {
+        let m = metrics[i]
+        let signed = m.density
+        if std.f64.is_nan(signed) {
+            continue
+        }
+        let density = std.f64.abs(signed)
+        let ratio = m.ratio
+        if density == 0.0 {
+            record_issue(mut issues, mut peaks, mut discarded, compact, IssueKind.Collapsed, i, 1.0, true)
+            continue
+        }
+        if signed < 0.0 {
+            record_issue(mut issues, mut peaks, mut discarded, compact, IssueKind.Flipped, i, 1.0, false)
+        }
+        if std.f64.is_finite(ratio) && is_above(ratio, 1.5) {
+            let err = is_above(ratio, 2.5)
+            record_issue(mut issues, mut peaks, mut discarded, compact, IssueKind.Anisotropy, i, ratio, err)
+        }
+        let chart = if i < charts.len() { charts[i] } else { 0u64 }
+        let median = if chart < medians.len() { medians[chart] } else { 0.0 }
+        let deviation = if density >= median {
+            density / median
+        } else {
+            median / density
+        }
+        if std.f64.is_finite(deviation) && is_above(deviation, SQRT_2) {
+            let err = is_above(deviation, 2.0)
+            record_issue(mut issues, mut peaks, mut discarded, compact, IssueKind.Density, i, deviation, err)
+        }
+    }
+    if compact {
+        let new_issues = Vec.new<Issue>()
+        for i in 0..issues.len() {
+            let issue = issues[i]
+            let k_opt = variable_kind(issue.kind)
+            if k_opt is .Some(k) {
+                if issue.value < peaks[k] {
+                    discarded[k] = discarded[k] + 1u64
+                    continue
+                }
+            }
+            new_issues.push(move issue)
+        }
+        let remaining = [discarded[0], discarded[1]]
+        for i in 0..new_issues.len() {
+            let k_opt = variable_kind(new_issues[i].kind)
+            if k_opt is .Some(k) {
+                let take = remaining[k]
+                new_issues[i].samples = new_issues[i].samples + take
+                remaining[k] = 0u64
+            }
+        }
+        issues = new_issues
+    }
+    issues
+}
+
+pub fn tri2_from_record(r: TriRecord) -> Tri2 {
+    Tri2 {
+        a: [r.tri.uv0[0], r.tri.uv0[1]],
+        b: [r.tri.uv1[0], r.tri.uv1[1]],
+        c: [r.tri.uv2[0], r.tri.uv2[1]],
+    }
+}
+
+pub fn tri2_area2(t: Tri2) -> f64 {
+    let ux = t.b[0] - t.a[0]
+    let uy = t.b[1] - t.a[1]
+    let vx = t.c[0] - t.a[0]
+    let vy = t.c[1] - t.a[1]
+    std.f64.abs(ux * vy - uy * vx)
+}
+
+pub fn tri2_project(t: Tri2, ax: f64, ay: f64) -> (f64, f64) {
+    let pa = t.a[0] * ax + t.a[1] * ay
+    let pb = t.b[0] * ax + t.b[1] * ay
+    let pc = t.c[0] * ax + t.c[1] * ay
+    (min3(pa, pb, pc), max3(pa, pb, pc))
+}
+
+pub fn tri2_axis_separates(t1: Tri2, t2: Tri2, ex: f64, ey: f64) -> bool {
+    let ax = -ey
+    let ay = ex
+    let len = std.f64.sqrt(ax * ax + ay * ay)
+    if len < 0.000000000000001 {
+        return false
+    }
+    let nx = ax / len
+    let ny = ay / len
+    let p1 = tri2_project(t1, nx, ny)
+    let p2 = tri2_project(t2, nx, ny)
+    let eps = 0.000000000001
+    p1.1 <= p2.0 + eps || p2.1 <= p1.0 + eps
+}
+
+pub fn tri2_overlap_positive(t1: Tri2, t2: Tri2) -> bool {
+    let a1 = tri2_area2(t1)
+    let a2 = tri2_area2(t2)
+    if a1 <= 0.000000000001 || a2 <= 0.000000000001 {
+        return false
+    }
+    let e1 = [t1.a, t1.b, t1.c]
+    for i in 0..3u64 {
+        let j = (i + 1u64) % 3u64
+        let ex = e1[j][0] - e1[i][0]
+        let ey = e1[j][1] - e1[i][1]
+        if tri2_axis_separates(t1, t2, ex, ey) {
+            return false
+        }
+    }
+    let e2 = [t2.a, t2.b, t2.c]
+    for i in 0..3u64 {
+        let j = (i + 1u64) % 3u64
+        let ex = e2[j][0] - e2[i][0]
+        let ey = e2[j][1] - e2[i][1]
+        if tri2_axis_separates(t1, t2, ex, ey) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn uv_finite(r: TriRecord) -> bool {
+    std.f64.is_finite(r.tri.uv0[0]) && std.f64.is_finite(r.tri.uv0[1]) && std.f64.is_finite(r.tri.uv1[0]) && std.f64.is_finite(r.tri.uv1[1]) && std.f64.is_finite(r.tri.uv2[0]) && std.f64.is_finite(r.tri.uv2[1])
+}
+
+pub fn bbox_for_record(r: TriRecord, idx: u64) -> BBox2 {
+    let u0 = r.tri.uv0[0]
+    let u1 = r.tri.uv1[0]
+    let u2 = r.tri.uv2[0]
+    let v0 = r.tri.uv0[1]
+    let v1 = r.tri.uv1[1]
+    let v2 = r.tri.uv2[1]
+    BBox2 {
+        idx: idx,
+        min_u: min3(u0, u1, u2),
+        max_u: max3(u0, u1, u2),
+        min_v: min3(v0, v1, v2),
+        max_v: max3(v0, v1, v2),
+    }
+}
+
+pub fn sift_down_bbox(mut xs: Vec<BBox2>, mut root: u64, end: u64) {
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_i = root
+        if xs[swap_i].min_u < xs[left].min_u {
+            swap_i = left
+        }
+        let right = left + 1u64
+        if right < end && xs[swap_i].min_u < xs[right].min_u {
+            swap_i = right
+        }
+        if swap_i == root {
+            break
+        }
+        let tmp = xs[root]
+        xs[root] = xs[swap_i]
+        xs[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+pub fn sort_bboxes(mut xs: Vec<BBox2>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_bbox(mut xs, mut start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[0]
+        xs[0] = xs[end]
+        xs[end] = tmp
+        let zero = 0u64
+        sift_down_bbox(mut xs, mut zero, end)
+    }
+}
+
+pub fn detect_overlaps(records: Vec<TriRecord>, exempt: Vec<bool>) -> Vec<(u64, u64)> {
+    let n = records.len()
+    let bboxes = Vec.new<BBox2>()
+    for i in 0..n {
+        let ex = if i < exempt.len() { exempt[i] } else { false }
+        if ex {
+            continue
+        }
+        let r = records[i]
+        if !uv_finite(r) {
+            continue
+        }
+        let bb = bbox_for_record(r, i)
+        bboxes.push(move bb)
+    }
+    sort_bboxes(mut bboxes)
+    let reported = Vec.filled<bool>(n, false)
+    let active = Vec.new<u64>()
+    let pairs = Vec.new<(u64, u64)>()
+    for i in 0..bboxes.len() {
+        let cur = bboxes[i]
+        let next_active = Vec.new<u64>()
+        for ai in 0..active.len() {
+            let prev_idx = active[ai]
+            let prev = bboxes[prev_idx]
+            if prev.max_u > cur.min_u {
+                let keep_idx = prev_idx
+                next_active.push(move keep_idx)
+                if prev.max_v > cur.min_v && prev.min_v < cur.max_v {
+                    let a = prev.idx
+                    let b = cur.idx
+                    if !reported[a] && !reported[b] {
+                        let t1 = tri2_from_record(records[a])
+                        let t2 = tri2_from_record(records[b])
+                        if tri2_overlap_positive(t1, t2) {
+                            let pair = (b, a)
+                            pairs.push(move pair)
+                            reported[a] = true
+                            reported[b] = true
+                        }
+                    }
+                }
+            }
+        }
+        let cur_idx = i
+        next_active.push(move cur_idx)
+        active = next_active
+    }
+    pairs
+}
+
+pub struct Atlas {
+    pub top_down: bool
+    pub width: u64
+    pub height: u64
+    pub tiles: Vec<[u64; 2]>,
+    pub mixed: Vec<u32>,
+}
+
+pub fn atlas_tw(width: u64) -> u64 {
+    (width + 7u64) / 8u64
+}
+
+pub fn atlas_th(height: u64) -> u64 {
+    (height + 7u64) / 8u64
+}
+
+pub fn Atlas.new(width: u64, height: u64) -> Option<Atlas> {
+    if width == 0u64 || height == 0u64 {
+        return .None
+    }
+    let area_opt = try std.u64.checked_mul(width, height)
+    let _area = match area_opt {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let tw = atlas_tw(width)
+    let th = atlas_th(height)
+    let len_opt = try std.u64.checked_mul(tw, th)
+    let len = match len_opt {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let tiles = Vec.filled<[u64; 2]>(len, [0u64; 2])
+    let mixed = Vec.new<u32>()
+    .Some(Atlas { top_down: false, width: width, height: height, tiles: tiles, mixed: mixed })
+}
+
+pub fn Atlas.mark(mut a: Atlas, x: u64, y: u64, diff_left: bool, diff_up: bool) {
+    let tw = atlas_tw(a.width)
+    let tidx = (y / 8u64) * tw + (x / 8u64)
+    let bit_pos = (y % 8u64) * 8u64 + (x % 8u64)
+    let bit = 1u64 << bit_pos
+    if diff_left {
+        let t = a.tiles[tidx]
+        t[0] = t[0] | bit
+        a.tiles[tidx] = t
+    }
+    if diff_up {
+        let t = a.tiles[tidx]
+        t[1] = t[1] | bit
+        a.tiles[tidx] = t
+    }
+}
+
+pub fn Atlas.finish(move a: Atlas) -> Atlas {
+    let tw = atlas_tw(a.width)
+    let th = atlas_th(a.height)
+    let stride = tw + 1u64
+    let rows = th + 1u64
+    let total_opt = try std.u64.checked_mul(stride, rows)
+    let total = match total_opt {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    let mixed = Vec.filled<u32>(total, 0u32)
+    if total > 0u64 {
+        for y in 0..th {
+            let sum = 0u32
+            for x in 0..tw {
+                let t = a.tiles[y * tw + x]
+                if t[0] != 0u64 || t[1] != 0u64 {
+                    sum = sum + 1u32
+                }
+                let i = (y + 1u64) * stride + x + 1u64
+                mixed[i] = mixed[i - stride] + sum
+            }
+        }
+    }
+    a.mixed = mixed
+    a
+}
+
+pub fn atlas_range(uv0: [f64; 2], uv1: [f64; 2], uv2: [f64; 2], axis: u64, n: u64, nearest: bool) -> Option<(u64, u64)> {
+    let nf = n.to_f64()
+    let a = uv0[axis] * nf
+    let b = uv1[axis] * nf
+    let c = uv2[axis] * nf
+    let lo = min3(a, b, c)
+    let hi = max3(a, b, c)
+    let lo2 = if nearest {
+        std.f64.floor(lo)
+    } else {
+        std.f64.floor(lo - 0.5)
+    }
+    let hi2 = if nearest {
+        std.f64.floor(hi)
+    } else {
+        std.f64.ceil(hi - 0.5)
+    }
+    if lo2 < 0.0 || hi2 >= nf {
+        return .None
+    }
+    let l = lo2.to_u64()
+    let h = hi2.to_u64()
+    if l == h {
+        let l2 = if l > 0u64 { l - 1u64 } else { 0u64 }
+        let h2 = if h + 1u64 < n { h + 1u64 } else { n - 1u64 }
+        .Some((l2, h2))
+    } else {
+        .Some((l, h))
+    }
+}
+
+pub fn atlas_sum(a: Atlas, x: u64, y: u64, stride: u64) -> u32 {
+    a.mixed[y * (stride + 1u64) + x]
+}
+
+pub fn atlas_mixed_region(a: Atlas, x: u64, y: u64, u: u64, v: u64, stride: u64) -> bool {
+    let s1 = atlas_sum(a, x, y, stride)
+    let s2 = atlas_sum(a, u, v, stride)
+    let s3 = atlas_sum(a, x, v, stride)
+    let s4 = atlas_sum(a, u, y, stride)
+    s1 + s2 != s3 + s4
+}
+
+pub fn bit_mask(start: u64, end: u64, base: u64) -> u64 {
+    let lo = std.u64.saturating_sub(start, base)
+    let hi0 = std.u64.saturating_sub(end + 1u64, base)
+    let lo2 = if lo > 8u64 { 8u64 } else { lo }
+    let hi = if hi0 > 8u64 { 8u64 } else { hi0 }
+    if hi < lo2 {
+        return 0u64
+    }
+    (1u64 << hi) - (1u64 << lo2)
+}
+
+pub fn ones_mask(n: u64) -> u64 {
+    if n == 0u64 {
+        0u64
+    } else if n >= 8u64 {
+        std.u64.MAX
+    } else {
+        (1u64 << (8u64 * n)) - 1u64
+    }
+}
+
+pub fn row_mask_bits(start_row: u64, ty: u64, y1: u64) -> u64 {
+    let base = ty * 8u64
+    let lo0 = std.u64.saturating_sub(start_row, base)
+    let hi0 = std.u64.saturating_sub(y1 + 1u64, base)
+    let lo = if lo0 > 8u64 { 8u64 } else { lo0 }
+    let hi = if hi0 > 8u64 { 8u64 } else { hi0 }
+    ones_mask(hi) ^ ones_mask(lo)
+}
+
+pub fn atlas_tile_ok(a: Atlas, tx: u64, ty: u64, x0: u64, x1: u64, y0: u64, y1: u64, stride: u64) -> bool {
+    let t = a.tiles[ty * atlas_tw(a.width) + tx]
+    let dx = t[0]
+    let dy = t[1]
+    if (dx | dy) == 0u64 {
+        return true
+    }
+    let xs = bit_mask(x0, x1, tx * 8u64)
+    let xs_left = bit_mask(x0 + 1u64, x1, tx * 8u64)
+    let cols_xs = std.u64.wrapping_mul(xs, 0x0101010101010101u64)
+    let cols_left = std.u64.wrapping_mul(xs_left, 0x0101010101010101u64)
+    let rm_y0 = row_mask_bits(y0, ty, y1)
+    let rm_y0p = row_mask_bits(y0 + 1u64, ty, y1)
+    let left_ok = (dx & cols_left & rm_y0) == 0u64
+    let up_ok = (dy & cols_xs & rm_y0p) == 0u64
+    left_ok && up_ok
+}
+
+pub fn Atlas.uniform(a: Atlas, uv0: [f64; 2], uv1: [f64; 2], uv2: [f64; 2], nearest: bool) -> bool {
+    let rx = atlas_range(uv0, uv1, uv2, 0u64, a.width, nearest)
+    let .Some(xr) = rx else { return false }
+    let ry = atlas_range(uv0, uv1, uv2, 1u64, a.height, nearest)
+    let .Some(y0y1) = ry else { return false }
+    let x0 = xr.0
+    let x1 = xr.1
+    let ry0 = y0y1.0
+    let ry1 = y0y1.1
+    let y0 = if a.top_down { a.height - 1u64 - ry1 } else { ry0 }
+    let y1 = if a.top_down { a.height - 1u64 - ry0 } else { ry1 }
+    let stride = atlas_tw(a.width)
+    let l = x0 / 8u64
+    let r = x1 / 8u64
+    let b = y0 / 8u64
+    let t = y1 / 8u64
+    if !atlas_mixed_region(a, l, b, r + 1u64, t + 1u64, stride) {
+        return true
+    }
+    if r > l + 1u64 && t > b + 1u64 && atlas_mixed_region(a, l + 1u64, b + 1u64, r, t, stride) {
+        return false
+    }
+    for x in l..(r + 1u64) {
+        if !atlas_tile_ok(a, x, b, x0, x1, y0, y1, stride) {
+            return false
+        }
+        if !atlas_tile_ok(a, x, t, x0, x1, y0, y1, stride) {
+            return false
+        }
+    }
+    for y in (b + 1u64)..t {
+        if !atlas_tile_ok(a, l, y, x0, x1, y0, y1, stride) {
+            return false
+        }
+        if !atlas_tile_ok(a, r, y, x0, x1, y0, y1, stride) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn atlas_from_pixels(pixels: ba_commands.dom.ImagePixels) -> Option<Atlas> {
+    if pixels.width == 0u32 || pixels.height == 0u32 {
+        return .None
+    }
+    let w = pixels.width.to_u64()
+    let h = pixels.height.to_u64()
+    let area_opt = try std.u64.checked_mul(w, h)
+    let area = match area_opt {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if area > MAX_DECODED {
+        return .None
+    }
+    let expected_opt = try std.u64.checked_mul(area, 4u64)
+    let expected = match expected_opt {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if pixels.rgba.len() != expected {
+        return .None
+    }
+    let a_opt = Atlas.new(w, h)
+    let .Some(a) = a_opt else { return .None }
+    let rgba = pixels.rgba.view_of()
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4u64
+            let diff_left = false
+            if x > 0u64 {
+                for c in 0..4u64 {
+                    if rgba[idx + c] != rgba[idx - 4u64 + c] {
+                        diff_left = true
+                    }
+                }
+            }
+            let diff_up = false
+            if y > 0u64 {
+                let up_idx = idx - w * 4u64
+                for c in 0..4u64 {
+                    if rgba[idx + c] != rgba[up_idx + c] {
+                        diff_up = true
+                    }
+                }
+            }
+            a.mark(x, y, diff_left, diff_up)
+        }
+    }
+    .Some(Atlas.finish(move a))
+}
+
+pub fn atlas_from_rgba8(img: ba_commands.codec.img.Rgba8, w: u64, h: u64) -> Option<Atlas> {
+    let area_opt = try std.u64.checked_mul(w, h)
+    let area = match area_opt {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if area > MAX_DECODED {
+        return .None
+    }
+    let a_opt = Atlas.new(w, h)
+    let .Some(a) = a_opt else { return .None }
+    for y in 0..h {
+        for x in 0..w {
+            let px = img.get_px(x.to_u32(), y.to_u32())
+            let diff_left = false
+            if x > 0u64 {
+                let lp = img.get_px((x - 1u64).to_u32(), y.to_u32())
+                for c in 0..4u64 {
+                    if px[c] != lp[c] {
+                        diff_left = true
+                    }
+                }
+            }
+            let diff_up = false
+            if y > 0u64 {
+                let up = img.get_px(x.to_u32(), (y - 1u64).to_u32())
+                for c in 0..4u64 {
+                    if px[c] != up[c] {
+                        diff_up = true
+                    }
+                }
+            }
+            a.mark(x, y, diff_left, diff_up)
+        }
+    }
+    .Some(Atlas.finish(move a))
+}
+
+pub fn atlas_from_image(doc: ba_commands.dom.MemDoc, image_id: u64) -> Option<Atlas> {
+    let found: Option<u64> = .None
+    for i in 0..doc.images.len() {
+        if doc.images[i].id == image_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = found else { return .None }
+    let source = doc.images[ix].source.clone()
+    let is_file = ba_commands.jv.eq_ci(source, "FILE")
+    let is_gen = ba_commands.jv.eq_ci(source, "GENERATED")
+    if !is_file && !is_gen {
+        return .None
+    }
+    if doc.images[ix].pixels is .Some(pixels) {
+        return atlas_from_pixels(pixels)
+    }
+    if is_file {
+        if doc.images[ix].packed && doc.images[ix].packed_bytes.len() > 0u64 {
+            let bytes = doc.images[ix].packed_bytes.view_of()
+            let dims_res = ba_commands.codec.img.image_dims(bytes)
+            let dims = match dims_res {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            let w = dims.0.to_u64()
+            let h = dims.1.to_u64()
+            let area_opt = try std.u64.checked_mul(w, h)
+            let area = match area_opt {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if area > MAX_DECODED {
+                return .None
+            }
+            let dec_res = ba_commands.codec.img.decode_any_rgba8(bytes)
+            let dec = match dec_res {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            return atlas_from_rgba8(dec, w, h)
+        }
+    }
+    .None
+}
+
+pub struct AtlasCache {
+    pub ids: Vec<u64>
+    pub atlases: Vec<Atlas>
+    pub failed: Vec<u64>,
+}
+
+pub fn AtlasCache.new() -> AtlasCache {
+    AtlasCache { ids: Vec.new<u64>(), atlases: Vec.new<Atlas>(), failed: Vec.new<u64>() }
+}
+
+pub fn vec_u64_contains(xs: Vec<u64>, needle: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AtlasCache.ensure(mut cache: AtlasCache, doc: ba_commands.dom.MemDoc, id: u64) -> Option<u64> {
+    for i in 0..cache.ids.len() {
+        if cache.ids[i] == id {
+            return .Some(i)
+        }
+    }
+    if vec_u64_contains(cache.failed, id) {
+        return .None
+    }
+    let built = atlas_from_image(doc, id)
+    if built is .Some(atlas) {
+        let idx = cache.ids.len()
+        let id_copy = id
+        cache.ids.push(move id_copy)
+        cache.atlases.push(move atlas)
+        .Some(idx)
+    } else {
+        let id_copy = id
+        cache.failed.push(move id_copy)
+        .None
+    }
+}
+
+pub struct GraphTree {
+    pub dom_id: u64
+    pub name: str
+    pub nodes: Vec<ba_commands.dom.ShaderNode>
+    pub links: Vec<ba_commands.dom.ShaderLink>
+    pub node_at: std.BTreeMap<u64, u64>
+    pub link_to: std.BTreeMap<LinkKey, u64>,
+}
+
+pub fn GraphTree.from_tree(tree: ba_commands.dom.NodeTreeData) -> GraphTree {
+    let nodes = tree.nodes.clone()
+    let links = tree.links.clone()
+    let node_at = std.BTreeMap.new<u64, u64>()
+    for i in 0..nodes.len() {
+        let id = nodes[i].id
+        if !node_at.contains(id) {
+            let id_copy = id
+            let i_copy = i
+            node_at.insert(move id_copy, move i_copy)
+        }
+    }
+    let link_to = std.BTreeMap.new<LinkKey, u64>()
+    for i in 0..links.len() {
+        let key = LinkKey { node: links[i].dst_node, socket: links[i].dst_socket.clone() }
+        if !link_to.contains(key) {
+            let i_copy = i
+            link_to.insert(move key, move i_copy)
+        }
+    }
+    GraphTree {
+        dom_id: tree.id,
+        name: tree.name.clone(),
+        nodes: nodes,
+        links: links,
+        node_at: node_at,
+        link_to: link_to,
+    }
+}
+
+pub struct Graph {
+    pub trees: Vec<GraphTree>
+    pub group_by_name: std.BTreeMap<str, u64>
+    pub image_ids: std.BTreeMap<str, u64>
+    pub image_known_ids: Vec<u64>
+    pub missing_groups: Vec<str>,
+}
+
+pub fn add_unique_str(mut xs: Vec<str>, s: str) {
+    for i in 0..xs.len() {
+        if xs[i] == s {
+            return
+        }
+    }
+    let copy = s.clone()
+    xs.push(move copy)
+}
+
+pub fn vec_str_contains(xs: Vec<str>, s: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Graph.build(doc: ba_commands.dom.MemDoc, root: ba_commands.dom.NodeTreeData) -> Graph {
+    let trees = Vec.new<GraphTree>()
+    let root_tree = GraphTree.from_tree(root)
+    trees.push(move root_tree)
+    let group_by_name = std.BTreeMap.new<str, u64>()
+    let image_ids = std.BTreeMap.new<str, u64>()
+    let image_known_ids = Vec.new<u64>()
+    for i in 0..doc.images.len() {
+        let id = doc.images[i].id
+        let id_copy = id
+        image_known_ids.push(move id_copy)
+        let name = doc.images[i].name.clone()
+        if !name.is_empty() && !image_ids.contains(name) {
+            let id_copy2 = id
+            image_ids.insert(move name, move id_copy2)
+        }
+    }
+    let missing_groups = Vec.new<str>()
+    let idx = 0u64
+    while idx < trees.len() {
+        let n_nodes = trees[idx].nodes.len()
+        let ni = 0u64
+        while ni < n_nodes {
+            let is_group = trees[idx].nodes[ni].bl_idname == "ShaderNodeGroup"
+            let gname_opt: Option<str> = .None
+            if is_group {
+                let nt = trees[idx].nodes[ni].node_tree.clone()
+                if nt is .Some(s) {
+                    if !s.is_empty() {
+                        gname_opt = .Some(s)
+                    }
+                }
+            }
+            if gname_opt is .Some(gname) {
+                if !group_by_name.contains(gname) {
+                    let found: Option<u64> = .None
+                    for gi in 0..doc.node_groups.len() {
+                        if doc.node_groups[gi].name == gname {
+                            found = .Some(gi)
+                            break
+                        }
+                    }
+                    if found is .Some(gi) {
+                        let key = trees.len()
+                        let gt = GraphTree.from_tree(doc.node_groups[gi])
+                        trees.push(move gt)
+                        let gname_move = gname
+                        let key_copy = key
+                        group_by_name.insert(move gname_move, move key_copy)
+                    } else {
+                        add_unique_str(mut missing_groups, gname)
+                    }
+                }
+            }
+            ni += 1u64
+        }
+        idx += 1u64
+    }
+    Graph {
+        trees: trees,
+        group_by_name: group_by_name,
+        image_ids: image_ids,
+        image_known_ids: image_known_ids,
+        missing_groups: missing_groups,
+    }
+}
+
+pub fn graph_linked(g: Graph, input: SockRef) -> bool {
+    if input.tree >= g.trees.len() {
+        return false
+    }
+    if input.node >= g.trees[input.tree].nodes.len() {
+        return false
+    }
+    if input.index >= g.trees[input.tree].nodes[input.node].inputs.len() {
+        return false
+    }
+    let node_id = g.trees[input.tree].nodes[input.node].id
+    let sock_ident = g.trees[input.tree].nodes[input.node].inputs[input.index].identifier.clone()
+    let key = LinkKey { node: node_id, socket: sock_ident }
+    g.trees[input.tree].link_to.contains(key)
+}
+
+pub fn socket_is_shader(s: ba_commands.dom.ShaderSocket) -> bool {
+    ba_commands.jv.eq_ci(s.socket_type, "SHADER") || ba_commands.jv.eq_ci(s.socket_type, "NodeSocketShader")
+}
+
+pub fn graph_instances(g: Graph, path: Vec<GroupInst>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..path.len() {
+        let gi = path[i]
+        if gi.tree < g.trees.len() && gi.node < g.trees[gi.tree].nodes.len() {
+            let nid = g.trees[gi.tree].nodes[gi.node].id
+            out.push(move nid)
+        } else {
+            out.push(0u64)
+        }
+    }
+    out
+}
+
+pub fn vec_u64_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn follow_present(recs: Vec<FollowRec>, tree: u64, node_id: u64, sock_id: u64, index: u64, insts: Vec<u64>) -> bool {
+    for i in 0..recs.len() {
+        let r = recs[i]
+        if r.tree == tree && r.node_id == node_id && r.sock_id == sock_id && r.index == index && vec_u64_eq(r.insts, insts) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn seen_out_present(recs: Vec<SeenOut>, tree: u64, node_id: u64, sock_id: u64, insts: Vec<u64>) -> bool {
+    for i in 0..recs.len() {
+        let r = recs[i]
+        if r.tree == tree && r.node_id == node_id && r.sock_id == sock_id && vec_u64_eq(r.insts, insts) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn prop_bool_opt(props: std.BTreeMap<str, std.json.Value>, key: str) -> Option<bool> {
+    let v_opt = props.get_cloned(key)
+    let .Some(v) = v_opt else { return .None }
+    let t = ba_commands.jv.encode(v)
+    if t == "true" {
+        .Some(true)
+    } else if t == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+pub fn prop_i64(props: std.BTreeMap<str, std.json.Value>, key: str, fallback: i64) -> i64 {
+    let v_opt = props.get_cloned(key)
+    let .Some(v) = v_opt else { return fallback }
+    let t = ba_commands.jv.encode(v)
+    let n_opt = ba_commands.jv.parse_i64_opt(t)
+    match n_opt {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+pub fn prop_str(props: std.BTreeMap<str, std.json.Value>, key: str) -> str {
+    let v_opt = props.get_cloned(key)
+    match v_opt {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn node_is_active_output(node: ba_commands.dom.ShaderNode) -> bool {
+    let explicit = prop_bool_opt(node.props, "is_active_output")
+    if explicit is .Some(b) {
+        return b
+    }
+    let flag = prop_i64(node.props, "flag", 0i64)
+    (flag & 64i64) != 0i64
+}
+
+pub fn find_group_output(g: Graph, tree_key: u64) -> Option<u64> {
+    let n = g.trees[tree_key].nodes.len()
+    let first: Option<u64> = .None
+    for i in 0..n {
+        if g.trees[tree_key].nodes[i].bl_idname == "NodeGroupOutput" {
+            if first is .None {
+                first = .Some(i)
+            }
+            if node_is_active_output(g.trees[tree_key].nodes[i]) {
+                return .Some(i)
+            }
+        }
+    }
+    first
+}
+
+pub fn active_output_nodes(g: Graph, tree_key: u64, idname: str) -> Vec<u64> {
+    let active = Vec.new<u64>()
+    let all = Vec.new<u64>()
+    let n = g.trees[tree_key].nodes.len()
+    for i in 0..n {
+        let node = g.trees[tree_key].nodes[i]
+        if node.bl_idname == idname && !node.mute {
+            let i_copy = i
+            all.push(move i_copy)
+            if node_is_active_output(node) {
+                let i_copy2 = i
+                active.push(move i_copy2)
+            }
+        }
+    }
+    if active.len() > 0u64 {
+        return active
+    }
+    all
+}
+
+pub fn graph_trace_in(g: Graph, start: SockRef, mut path: Vec<GroupInst>) -> Option<SockRef> {
+    let input = start
+    let followed = Vec.new<FollowRec>()
+    loop {
+        if input.tree >= g.trees.len() {
+            return .None
+        }
+        if input.node >= g.trees[input.tree].nodes.len() {
+            return .None
+        }
+        if input.index >= g.trees[input.tree].nodes[input.node].inputs.len() {
+            return .None
+        }
+        let node_id = g.trees[input.tree].nodes[input.node].id
+        let sock_id = g.trees[input.tree].nodes[input.node].inputs[input.index].id
+        let sock_ident = g.trees[input.tree].nodes[input.node].inputs[input.index].identifier.clone()
+        let insts = graph_instances(g, path)
+        if follow_present(followed, input.tree, node_id, sock_id, input.index, insts) {
+            return .None
+        }
+        let rec = FollowRec { tree: input.tree, node_id: node_id, sock_id: sock_id, index: input.index, insts: insts }
+        followed.push(move rec)
+        let key = LinkKey { node: node_id, socket: sock_ident }
+        let link_idx_opt = g.trees[input.tree].link_to.get_cloned(key)
+        let .Some(link_idx) = link_idx_opt else { return .None }
+        let src_node_id = g.trees[input.tree].links[link_idx].src_node
+        let src_sock_ident = g.trees[input.tree].links[link_idx].src_socket.clone()
+        let src_sock_index = g.trees[input.tree].links[link_idx].src_index.to_u64()
+        let src_idx_opt = g.trees[input.tree].node_at.get_cloned(src_node_id)
+        let .Some(src_idx) = src_idx_opt else { return .None }
+        let nout = g.trees[input.tree].nodes[src_idx].outputs.len()
+        let out_idx_opt: Option<u64> = .None
+        for oi in 0..nout {
+            if g.trees[input.tree].nodes[src_idx].outputs[oi].identifier == src_sock_ident {
+                out_idx_opt = .Some(oi)
+                break
+            }
+        }
+        if out_idx_opt is .None {
+            if src_sock_index < nout {
+                out_idx_opt = .Some(src_sock_index)
+            }
+        }
+        let .Some(out_idx) = out_idx_opt else { return .None }
+        let src_kind = g.trees[input.tree].nodes[src_idx].bl_idname.clone()
+        if src_kind == "NodeReroute" {
+            if g.trees[input.tree].nodes[src_idx].inputs.len() == 0u64 {
+                return .None
+            }
+            input = SockRef { tree: input.tree, node: src_idx, index: 0u64 }
+        } else if src_kind == "ShaderNodeGroup" {
+            let gname_opt = g.trees[input.tree].nodes[src_idx].node_tree.clone()
+            let .Some(gname) = gname_opt else { return .None }
+            if gname.is_empty() {
+                return .None
+            }
+            let gkey_opt = g.group_by_name.get_cloned(gname)
+            let .Some(gkey) = gkey_opt else { return .None }
+            let inner_dom = g.trees[gkey].dom_id
+            if g.trees[input.tree].dom_id == inner_dom {
+                return .None
+            }
+            for pi in 0..path.len() {
+                let outer_key = path[pi].tree
+                if outer_key < g.trees.len() && g.trees[outer_key].dom_id == inner_dom {
+                    return .None
+                }
+            }
+            let out_node_opt = find_group_output(g, gkey)
+            let .Some(out_node) = out_node_opt else { return .None }
+            let gi = GroupInst { tree: input.tree, node: src_idx }
+            path.push(move gi)
+            input = SockRef { tree: gkey, node: out_node, index: out_idx }
+        } else if src_kind == "NodeGroupInput" {
+            let popped_res: Result<GroupInst, std.NotFound> = try path.pop()
+            let gi = match popped_res {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            input = SockRef { tree: gi.tree, node: gi.node, index: out_idx }
+        } else {
+            return .Some(SockRef { tree: input.tree, node: src_idx, index: out_idx })
+        }
+    }
+}
+
+pub fn graph_vector_sources(g: Graph, vector: SockRef, path: Vec<GroupInst>, mut names: Vec<str>) {
+    if !graph_linked(g, vector) {
+        add_unique_str(mut names, "")
+        return
+    }
+    let pending = Vec.new<(SockRef, Vec<GroupInst>)>()
+    let start_item = (vector, path.clone())
+    pending.push(move start_item)
+    let seen = Vec.new<SeenOut>()
+    while pending.len() > 0u64 {
+        let top_res: Result<(SockRef, Vec<GroupInst>), std.NotFound> = try pending.pop()
+        let pair = match top_res {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        let input = pair.0
+        let p = pair.1
+        let feed_opt = graph_trace_in(g, input, mut p)
+        let .Some(feed) = feed_opt else { continue }
+        let node_id = g.trees[feed.tree].nodes[feed.node].id
+        let sock_id = g.trees[feed.tree].nodes[feed.node].outputs[feed.index].id
+        let insts = graph_instances(g, p)
+        if seen_out_present(seen, feed.tree, node_id, sock_id, insts) {
+            continue
+        }
+        let rec = SeenOut { tree: feed.tree, node_id: node_id, sock_id: sock_id, insts: insts }
+        seen.push(move rec)
+        let kind = g.trees[feed.tree].nodes[feed.node].bl_idname.clone()
+        if kind == "ShaderNodeUVMap" {
+            let nm = prop_str(g.trees[feed.tree].nodes[feed.node].props, "uv_map")
+            add_unique_str(mut names, nm)
+        } else if kind == "ShaderNodeTexCoord" {
+            let out_name = g.trees[feed.tree].nodes[feed.node].outputs[feed.index].name.clone()
+            if out_name == "UV" {
+                add_unique_str(mut names, "")
+            }
+        } else {
+            let n_in = g.trees[feed.tree].nodes[feed.node].inputs.len()
+            for ii in 0..n_in {
+                let inp = SockRef { tree: feed.tree, node: feed.node, index: ii }
+                let is_sh = socket_is_shader(g.trees[feed.tree].nodes[feed.node].inputs[ii])
+                if !is_sh && graph_linked(g, inp) {
+                    let item = (inp, p.clone())
+                    pending.push(move item)
+                }
+            }
+        }
+    }
+}
+
+pub fn json_f64(v: std.json.Value) -> Option<f64> {
+    let t = ba_commands.jv.encode(v)
+    ba_commands.jv.parse_f64_opt(t)
+}
+
+pub fn json_arr3_is(v: std.json.Value, key: str, want: f64) -> bool {
+    let item_opt = ba_commands.jv.get(v, key)
+    let .Some(item) = item_opt else { return false }
+    let xs = ba_commands.jv.items(item)
+    if xs.len() != 3u64 {
+        return false
+    }
+    for i in 0..3u64 {
+        let val_opt = json_f64(xs[i])
+        let .Some(y) = val_opt else { return false }
+        if y != want {
+            return false
+        }
+    }
+    true
+}
+
+pub fn tex_mapping_identity(v: std.json.Value) -> bool {
+    if ba_commands.jv.i64_or(v, "type", 0i64) != 0i64 {
+        return false
+    }
+    if ba_commands.jv.i64_or(v, "mapping", 0i64) != 0i64 {
+        return false
+    }
+    if !json_arr3_is(v, "size", 1.0) {
+        return false
+    }
+    if !json_arr3_is(v, "loc", 0.0) {
+        return false
+    }
+    if !json_arr3_is(v, "rot", 0.0) {
+        return false
+    }
+    let flag = ba_commands.jv.i64_or(v, "flag", 0i64)
+    if (flag & 3i64) != 0i64 {
+        return false
+    }
+    if ba_commands.jv.i64_or(v, "projx", 0i64) != 1i64 {
+        return false
+    }
+    if ba_commands.jv.i64_or(v, "projy", 0i64) != 2i64 {
+        return false
+    }
+    if ba_commands.jv.i64_or(v, "projz", 0i64) != 3i64 {
+        return false
+    }
+    true
+}
+
+pub fn identity_mapping(node: ba_commands.dom.ShaderNode) -> bool {
+    if node.props.contains("tex_mapping") {
+        let v_opt = node.props.get_cloned("tex_mapping")
+        let .Some(v) = v_opt else { return true }
+        return tex_mapping_identity(v)
+    }
+    if node.props.contains("base.tex_mapping") {
+        let v_opt = node.props.get_cloned("base.tex_mapping")
+        let .Some(v) = v_opt else { return true }
+        return tex_mapping_identity(v)
+    }
+    true
+}
+
+pub fn image_ref_to_id(g: Graph, image_ref: str) -> Option<u64> {
+    let mapped = g.image_ids.get_cloned(image_ref)
+    if mapped is .Some(id) {
+        return .Some(id)
+    }
+    let parsed = ba_commands.jv.parse_u64_opt(image_ref)
+    if parsed is .Some(id) {
+        if vec_u64_contains(g.image_known_ids, id) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub struct TexRef {
+    pub uv_name: str
+    pub image_id: Option<u64>
+    pub nearest: bool,
+}
+
+pub struct ShaderResult {
+    pub required: Vec<str>
+    pub textures: Vec<TexRef>
+    pub uv_procedural: bool
+    pub attributes: Vec<str>,
+}
+
+pub fn ShaderResult.empty() -> ShaderResult {
+    ShaderResult {
+        required: Vec.new<str>(),
+        textures: Vec.new<TexRef>(),
+        uv_procedural: false,
+        attributes: Vec.new<str>(),
+    }
+}
+
+pub fn group_children(doc: ba_commands.dom.MemDoc, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for gi in 0..doc.node_groups.len() {
+        if doc.node_groups[gi].name == name {
+            let grp = doc.node_groups[gi]
+            for ni in 0..grp.nodes.len() {
+                if grp.nodes[ni].bl_idname == "ShaderNodeGroup" {
+                    let nt = grp.nodes[ni].node_tree.clone()
+                    if nt is .Some(child) {
+                        if !child.is_empty() {
+                            add_unique_str(mut out, child)
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+pub fn group_reaches_self(doc: ba_commands.dom.MemDoc, start: str) -> bool {
+    let children = group_children(doc, start)
+    if children.len() == 0u64 {
+        return false
+    }
+    let queue = Vec.new<str>()
+    let seen = Vec.new<str>()
+    for i in 0..children.len() {
+        if children[i] == start {
+            return true
+        }
+        let ch = children[i].clone()
+        queue.push(move ch)
+    }
+    while queue.len() > 0u64 {
+        let pop_res: Result<str, std.NotFound> = try queue.pop()
+        let cur = match pop_res {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if vec_str_contains(seen, cur) {
+            continue
+        }
+        let cur_copy = cur.clone()
+        seen.push(move cur_copy)
+        let kids = group_children(doc, cur)
+        for ki in 0..kids.len() {
+            if kids[ki] == start {
+                return true
+            }
+            let kid = kids[ki].clone()
+            queue.push(move kid)
+        }
+    }
+    false
+}
+
+pub fn shader_check_broken_links(g: Graph, mat_name: str, mut findings: Vec<UvFinding>) {
+    for ti in 0..g.trees.len() {
+        let nlinks = g.trees[ti].links.len()
+        for li in 0..nlinks {
+            let link = g.trees[ti].links[li]
+            let src_id = link.src_node
+            let dst_id = link.dst_node
+            let src_exists = g.trees[ti].node_at.contains(src_id)
+            let dst_exists = g.trees[ti].node_at.contains(dst_id)
+            let broken = !src_exists || !dst_exists
+            if !broken {
+                let src_idx = match g.trees[ti].node_at.get_cloned(src_id) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                let dst_idx = match g.trees[ti].node_at.get_cloned(dst_id) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                let src_ok = false
+                for oi in 0..g.trees[ti].nodes[src_idx].outputs.len() {
+                    if g.trees[ti].nodes[src_idx].outputs[oi].identifier == link.src_socket {
+                        src_ok = true
+                        break
+                    }
+                }
+                let dst_ok = false
+                for ii in 0..g.trees[ti].nodes[dst_idx].inputs.len() {
+                    if g.trees[ti].nodes[dst_idx].inputs[ii].identifier == link.dst_socket {
+                        dst_ok = true
+                        break
+                    }
+                }
+                broken = !src_ok || !dst_ok
+            }
+            if broken {
+                let d = ba_commands.jv.obj()
+                jset_str(mut d, "tree", g.trees[ti].name)
+                jset_u64(mut d, "link_index", li)
+                jset_u64(mut d, "src_node", link.src_node)
+                jset_u64(mut d, "dst_node", link.dst_node)
+                jset_str(mut d, "src_socket", link.src_socket)
+                jset_str(mut d, "dst_socket", link.dst_socket)
+                let msg = "broken shader link in ${mat_name} (${g.trees[ti].name})"
+                emit(mut findings, "shader_broken_link", "shader", SEV_ERROR, msg, mat_name, g.trees[ti].name, 1.0, 0.0, move d)
+            }
+        }
+    }
+}
+pub fn shader_check_images(g: Graph, mat_name: str, mut findings: Vec<UvFinding>) {
+    for ti in 0..g.trees.len() {
+        let n = g.trees[ti].nodes.len()
+        for ni in 0..n {
+            let node = g.trees[ti].nodes[ni]
+            if node.bl_idname == "ShaderNodeTexImage" {
+                let img_opt = node.image.clone()
+                let missing = false
+                let image_name = ""
+                if img_opt is .Some(img_ref) {
+                    image_name = img_ref
+                    if image_name.is_empty() || image_ref_to_id(g, image_name) is .None {
+                        missing = true
+                    }
+                } else {
+                    missing = true
+                }
+                if missing {
+                    let d = ba_commands.jv.obj()
+                    jset_str(mut d, "node", node.name)
+                    jset_str(mut d, "image", image_name)
+                    let msg = "image texture node has no valid image in ${mat_name}"
+                    emit(mut findings, "shader_missing_image", "shader", SEV_ERROR, msg, mat_name, node.name, 1.0, 0.0, move d)
+                }
+            }
+        }
+    }
+}
+
+pub fn shader_check_cycles(doc: ba_commands.dom.MemDoc, g: Graph, mat_name: str, mut findings: Vec<UvFinding>) {
+    let names = g.group_by_name.keys_cloned()
+    for i in 0..names.len() {
+        if group_reaches_self(doc, names[i]) {
+            let d = ba_commands.jv.obj()
+            jset_str(mut d, "group", names[i])
+            let msg = "node group cycle in ${mat_name}: ${names[i]}"
+            emit(mut findings, "shader_stack_limit", "shader", SEV_ERROR, msg, mat_name, names[i], 1.0, 0.0, move d)
+        }
+    }
+}
+
+pub fn shader_check_outputs(g: Graph, mat_name: str, mat_use_nodes: bool, node_count: u64, mut findings: Vec<UvFinding>) {
+    let outs = active_output_nodes(g, 0u64, "ShaderNodeOutputMaterial")
+    if outs.len() == 0u64 {
+        if mat_use_nodes && node_count > 0u64 {
+            let d = ba_commands.jv.obj()
+            let msg = "material has no active output node in ${mat_name}"
+            emit(mut findings, "shader_unlinked", "shader", SEV_ERROR, msg, mat_name, "", 1.0, 0.0, move d)
+        }
+        return
+    }
+    for oi in 0..outs.len() {
+        let out_idx = outs[oi]
+        let n_in = g.trees[0u64].nodes[out_idx].inputs.len()
+        let surface_idx_opt: Option<u64> = .None
+        for ii in 0..n_in {
+            let sock = g.trees[0u64].nodes[out_idx].inputs[ii]
+            if sock.name == "Surface" || sock.identifier == "Surface" {
+                surface_idx_opt = .Some(ii)
+                break
+            }
+        }
+        let .Some(surface_idx) = surface_idx_opt else {
+            let d = ba_commands.jv.obj()
+            jset_str(mut d, "node", g.trees[0u64].nodes[out_idx].name)
+            let msg = "material output has no Surface input in ${mat_name}"
+            emit(mut findings, "shader_unlinked", "shader", SEV_ERROR, msg, mat_name, g.trees[0u64].nodes[out_idx].name, 1.0, 0.0, move d)
+            continue
+        }
+        let sock_ref = SockRef { tree: 0u64, node: out_idx, index: surface_idx }
+        if !graph_linked(g, sock_ref) {
+            let d = ba_commands.jv.obj()
+            jset_str(mut d, "node", g.trees[0u64].nodes[out_idx].name)
+            let msg = "material output Surface is unlinked in ${mat_name}"
+            emit(mut findings, "shader_unlinked", "shader", SEV_ERROR, msg, mat_name, g.trees[0u64].nodes[out_idx].name, 1.0, 0.0, move d)
+            continue
+        }
+        let path = Vec.new<GroupInst>()
+        let src_opt = graph_trace_in(g, sock_ref, mut path)
+        if src_opt is .Some(src) {
+            let s_sock = g.trees[src.tree].nodes[src.node].outputs[src.index]
+            if !socket_is_shader(s_sock) {
+                let d = ba_commands.jv.obj()
+                jset_str(mut d, "source_node", g.trees[src.tree].nodes[src.node].name)
+                jset_str(mut d, "socket_type", s_sock.socket_type)
+                let msg = "material Surface is driven by a non-closure shader in ${mat_name}"
+                emit(mut findings, "shader_closure", "shader", SEV_WARNING, msg, mat_name, g.trees[src.tree].nodes[src.node].name, 1.0, 0.0, move d)
+            }
+        }
+    }
+}
+
+pub fn analyze_material(doc: ba_commands.dom.MemDoc, mat: ba_commands.dom.MaterialData, mut findings: Vec<UvFinding>) -> ShaderResult {
+    let shader = ShaderResult.empty()
+    if mat.node_tree.nodes.len() == 0u64 && !mat.use_nodes {
+        return shader
+    }
+    let g = Graph.build(doc, mat.node_tree)
+    let mat_name = mat.name.clone()
+    for i in 0..g.missing_groups.len() {
+        let d = ba_commands.jv.obj()
+        jset_str(mut d, "group", g.missing_groups[i])
+        let msg = "missing node group in ${mat_name}: ${g.missing_groups[i]}"
+        emit(mut findings, "shader_broken_link", "shader", SEV_ERROR, msg, mat_name, g.missing_groups[i], 1.0, 0.0, move d)
+    }
+    shader_check_broken_links(g, mat_name, mut findings)
+    shader_check_images(g, mat_name, mut findings)
+    shader_check_cycles(doc, g, mat_name, mut findings)
+    shader_check_outputs(g, mat_name, mat.use_nodes, mat.node_tree.nodes.len(), mut findings)
+    let outs = active_output_nodes(g, 0u64, "ShaderNodeOutputMaterial")
+    let pending = Vec.new<(SockRef, Vec<GroupInst>)>()
+    for oi in 0..outs.len() {
+        let out_idx = outs[oi]
+        let n_in = g.trees[0u64].nodes[out_idx].inputs.len()
+        for ii in 0..n_in {
+            let sref = SockRef { tree: 0u64, node: out_idx, index: ii }
+            let p = Vec.new<GroupInst>()
+            let item = (sref, p)
+            pending.push(move item)
+        }
+    }
+    let seen = Vec.new<SeenOut>()
+    while pending.len() > 0u64 {
+        let top_res: Result<(SockRef, Vec<GroupInst>), std.NotFound> = try pending.pop()
+        let pair = match top_res {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        let input = pair.0
+        let path = pair.1
+        let feed_opt = graph_trace_in(g, input, mut path)
+        let .Some(feed) = feed_opt else { continue }
+        let node_id = g.trees[feed.tree].nodes[feed.node].id
+        let sock_id = g.trees[feed.tree].nodes[feed.node].outputs[feed.index].id
+        let insts = graph_instances(g, path)
+        if seen_out_present(seen, feed.tree, node_id, sock_id, insts) {
+            continue
+        }
+        let rec = SeenOut { tree: feed.tree, node_id: node_id, sock_id: sock_id, insts: insts }
+        seen.push(move rec)
+        if g.trees[feed.tree].nodes[feed.node].mute {
+            continue
+        }
+        let kind = g.trees[feed.tree].nodes[feed.node].bl_idname.clone()
+        if kind == "ShaderNodeUVMap" || (kind == "ShaderNodeTexCoord" && g.trees[feed.tree].nodes[feed.node].outputs[feed.index].name == "UV") {
+            shader.uv_procedural = true
+        } else if kind == "ShaderNodeAttribute" {
+            let nm = prop_str(g.trees[feed.tree].nodes[feed.node].props, "name")
+            shader.attributes.push(move nm)
+        }
+        let continued = false
+        if kind == "ShaderNodeTexImage" {
+            let img_opt = g.trees[feed.tree].nodes[feed.node].image.clone()
+            if img_opt is .Some(img_ref) {
+                if !img_ref.is_empty() {
+                    let n_in = g.trees[feed.tree].nodes[feed.node].inputs.len()
+                    let vec_idx_opt: Option<u64> = .None
+                    for ii in 0..n_in {
+                        if g.trees[feed.tree].nodes[feed.node].inputs[ii].name == "Vector" {
+                            vec_idx_opt = .Some(ii)
+                            break
+                        }
+                    }
+                    if vec_idx_opt is .Some(vec_idx) {
+                        let vector = SockRef { tree: feed.tree, node: feed.node, index: vec_idx }
+                        let names = Vec.new<str>()
+                        graph_vector_sources(g, vector, path, mut names)
+                        let direct = !graph_linked(g, vector)
+                        if !direct {
+                            let src_opt = graph_trace_in(g, vector, mut path.clone())
+                            if src_opt is .Some(src) {
+                                let skind = g.trees[src.tree].nodes[src.node].bl_idname
+                                if skind == "ShaderNodeUVMap" || skind == "ShaderNodeTexCoord" {
+                                    direct = true
+                                }
+                            }
+                        }
+                        let projection = prop_i64(g.trees[feed.tree].nodes[feed.node].props, "projection", 0i64)
+                        let interpolation = prop_i64(g.trees[feed.tree].nodes[feed.node].props, "interpolation", 0i64)
+                        let img_id_opt = image_ref_to_id(g, img_ref)
+                        let can_sample = direct && projection == 0i64 && identity_mapping(g.trees[feed.tree].nodes[feed.node]) && (interpolation == 0i64 || interpolation == 1i64)
+                        for ni in 0..names.len() {
+                            let nm = names[ni].clone()
+                            add_unique_str(mut shader.required, nm)
+                            let tex_img: Option<u64> = if can_sample { img_id_opt } else { Option.None }
+                            let tex = TexRef { uv_name: names[ni].clone(), image_id: tex_img, nearest: interpolation == 1i64 }
+                            shader.textures.push(move tex)
+                        }
+                        if direct {
+                            continued = true
+                        }
+                    }
+                }
+            }
+        }
+        if continued {
+            continue
+        }
+        let n_in = g.trees[feed.tree].nodes[feed.node].inputs.len()
+        for ii in 0..n_in {
+            let inp = SockRef { tree: feed.tree, node: feed.node, index: ii }
+            let item = (inp, path.clone())
+            pending.push(move item)
+        }
+    }
+    shader
+}
+
+pub struct MaterialInfo {
+    pub id: u64
+    pub name: str
+    pub shader: ShaderResult,
+}
+
+pub fn corner_uv(mesh: ba_commands.dom.MeshData, use_layer: bool, li: u64, corner: u64) -> [f32; 2] {
+    if use_layer {
+        if li < mesh.uv_layers.len() && corner < mesh.uv_layers[li].uvs.len() {
+            return mesh.uv_layers[li].uvs[corner]
+        }
+    } else {
+        if corner < mesh.geom.uvs.len() {
+            return mesh.geom.uvs[corner]
+        }
+    }
+    [0.0f32, 0.0f32]
+}
+
+pub fn collect_tris(mesh: ba_commands.dom.MeshData, layer_idx: i64) -> Vec<TriRecord> {
+    let out = Vec.new<TriRecord>()
+    let n_off = mesh.geom.face_offsets.len()
+    if n_off < 2u64 {
+        return out
+    }
+    let use_layer = layer_idx >= 0i64
+    let li = if use_layer { layer_idx.to_u64() } else { 0u64 }
+    let n_faces = n_off - 1u64
+    for f in 0..n_faces {
+        let s_i = mesh.geom.face_offsets[f]
+        let e_i = mesh.geom.face_offsets[f + 1u64]
+        if s_i < 0i32 || e_i < 0i32 {
+            continue
+        }
+        let start = s_i.to_u64()
+        let end = e_i.to_u64()
+        if end <= start || end > mesh.geom.corner_verts.len() {
+            continue
+        }
+        let n_corners = end - start
+        if n_corners < 3u64 {
+            continue
+        }
+        let mat_idx = if f < mesh.geom.material_indices.len() {
+            mesh.geom.material_indices[f]
+        } else {
+            0i32
+        }
+        let slot = if mat_idx < 0i32 { 0u32 } else { mat_idx.to_u32() }
+        for k in 1..(n_corners - 1u64) {
+            let c0 = start
+            let c1 = start + k
+            let c2 = start + k + 1u64
+            let v0i = mesh.geom.corner_verts[c0]
+            let v1i = mesh.geom.corner_verts[c1]
+            let v2i = mesh.geom.corner_verts[c2]
+            if v0i < 0i32 || v1i < 0i32 || v2i < 0i32 {
+                continue
+            }
+            let v0 = v0i.to_u64()
+            let v1 = v1i.to_u64()
+            let v2 = v2i.to_u64()
+            if v0 >= mesh.geom.positions.len() || v1 >= mesh.geom.positions.len() || v2 >= mesh.geom.positions.len() {
+                continue
+            }
+            let p0f = mesh.geom.positions[v0]
+            let p1f = mesh.geom.positions[v1]
+            let p2f = mesh.geom.positions[v2]
+            let u0f = corner_uv(mesh, use_layer, li, c0)
+            let u1f = corner_uv(mesh, use_layer, li, c1)
+            let u2f = corner_uv(mesh, use_layer, li, c2)
+            let p0 = [p0f[0].to_f64(), p0f[1].to_f64(), p0f[2].to_f64()]
+            let p1 = [p1f[0].to_f64(), p1f[1].to_f64(), p1f[2].to_f64()]
+            let p2 = [p2f[0].to_f64(), p2f[1].to_f64(), p2f[2].to_f64()]
+            let uv0 = [u0f[0].to_f64(), u0f[1].to_f64()]
+            let uv1 = [u1f[0].to_f64(), u1f[1].to_f64()]
+            let uv2 = [u2f[0].to_f64(), u2f[1].to_f64()]
+            let in_bounds = uv0[0] >= -BOUND_EPS && uv0[0] <= 1.0 + BOUND_EPS && uv0[1] >= -BOUND_EPS && uv0[1] <= 1.0 + BOUND_EPS && uv1[0] >= -BOUND_EPS && uv1[0] <= 1.0 + BOUND_EPS && uv1[1] >= -BOUND_EPS && uv1[1] <= 1.0 + BOUND_EPS && uv2[0] >= -BOUND_EPS && uv2[0] <= 1.0 + BOUND_EPS && uv2[1] >= -BOUND_EPS && uv2[1] <= 1.0 + BOUND_EPS
+            let tri = TriUv { p0: p0, p1: p1, p2: p2, uv0: uv0, uv1: uv1, uv2: uv2 }
+            let rec = TriRecord { tri: tri, vids: [v0, v1, v2], face: f, slot: slot, uv_in_bounds: in_bounds }
+            out.push(move rec)
+        }
+    }
+    out
+}
+
+pub fn mesh_has_uv(mesh: ba_commands.dom.MeshData, req: str) -> bool {
+    if req.is_empty() {
+        return mesh.uv_layers.len() > 0u64 || mesh.geom.uvs.len() > 0u64
+    }
+    for i in 0..mesh.uv_layers.len() {
+        if mesh.uv_layers[i].name == req {
+            return true
+        }
+    }
+    false
+}
+
+pub fn uv_overflow_amount(tri: TriUv) -> f64 {
+    let m = 0.0
+    let coords = [tri.uv0, tri.uv1, tri.uv2]
+    for i in 0..3u64 {
+        let u = coords[i][0]
+        let v = coords[i][1]
+        if u < 0.0 {
+            let d = -u
+            if d > m {
+                m = d
+            }
+        }
+        if u > 1.0 {
+            let d = u - 1.0
+            if d > m {
+                m = d
+            }
+        }
+        if v < 0.0 {
+            let d = -v
+            if d > m {
+                m = d
+            }
+        }
+        if v > 1.0 {
+            let d = v - 1.0
+            if d > m {
+                m = d
+            }
+        }
+    }
+    m
+}
+
+pub fn tex_relevant(tex: TexRef, layer_name: str, is_active: bool) -> bool {
+    if tex.uv_name == layer_name {
+        return true
+    }
+    if tex.uv_name.is_empty() && is_active {
+        return true
+    }
+    false
+}
+
+pub fn process_uv_layer(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData, mesh: ba_commands.dom.MeshData, layer_idx: i64, layer_name: str, is_active: bool, slot_info_idx: Vec<Option<u64>>, infos: Vec<MaterialInfo>, mut atlases: AtlasCache, compact: bool, mut findings: Vec<UvFinding>) {
+    let records = collect_tris(mesh, layer_idx)
+    let n = records.len()
+    if n == 0u64 {
+        return
+    }
+    let uv_tris = Vec.new<TriUv>()
+    let vids = Vec.new<[u64; 3]>()
+    let slots = Vec.new<u32>()
+    let exempt = Vec.new<bool>()
+    let out_of_bounds_count = 0u64
+    let out_of_bounds_max = 0.0
+    for i in 0..n {
+        let r = records[i]
+        let tri = r.tri
+        uv_tris.push(move tri)
+        let vv = r.vids
+        vids.push(move vv)
+        let sl = r.slot
+        slots.push(move sl)
+        let slot_u = r.slot.to_u64()
+        let has_atlas = false
+        let all_uniform = true
+        let has_sample_tex = false
+        if slot_u < slot_info_idx.len() {
+            let info_opt = slot_info_idx[slot_u]
+            if info_opt is .Some(info_idx) {
+                let shader = infos[info_idx].shader
+                for ti in 0..shader.textures.len() {
+                    let tex = shader.textures[ti]
+                    if tex_relevant(tex, layer_name, is_active) {
+                        if tex.image_id is .Some(img_id) {
+                            has_sample_tex = true
+                            let aidx_opt = atlases.ensure(doc, img_id)
+                            if aidx_opt is .Some(aidx) {
+                                has_atlas = true
+                                if !atlases.atlases[aidx].uniform(tri.uv0, tri.uv1, tri.uv2, tex.nearest) {
+                                    all_uniform = false
+                                }
+                            } else {
+                                all_uniform = false
+                            }
+                        } else {
+                            all_uniform = false
+                        }
+                    }
+                }
+            }
+        }
+        if has_sample_tex && !r.uv_in_bounds {
+            out_of_bounds_count += 1u64
+            let ov = uv_overflow_amount(tri)
+            if ov > out_of_bounds_max {
+                out_of_bounds_max = ov
+            }
+        }
+        let ex = has_atlas && all_uniform
+        exempt.push(move ex)
+    }
+    if out_of_bounds_count > 0u64 {
+        let d = ba_commands.jv.obj()
+        jset_str(mut d, "layer", layer_name)
+        jset_u64(mut d, "triangles", out_of_bounds_count)
+        let msg = "UV coordinates outside [0,1] on ${obj.name} (${layer_name})"
+        emit(mut findings, "uv_out_of_bounds", "atlas", SEV_WARNING, msg, obj.name, layer_name, out_of_bounds_max, 1.0, move d)
+    }
+    let overlap_pairs = detect_overlaps(records, exempt)
+    for pi in 0..overlap_pairs.len() {
+        let a = overlap_pairs[pi].0
+        let b = overlap_pairs[pi].1
+        let ra = records[a]
+        let rb = records[b]
+        let d = ba_commands.jv.obj()
+        jset_u64(mut d, "triangle_a", a)
+        jset_u64(mut d, "triangle_b", b)
+        jset_u64(mut d, "face_a", ra.face)
+        jset_u64(mut d, "face_b", rb.face)
+        jset_str(mut d, "layer", layer_name)
+        let msg = "UV triangles overlap on ${obj.name} (${layer_name})"
+        let other = layer_name
+        emit(mut findings, "uv_overlap", "uv", SEV_WARNING, msg, obj.name, other, 1.0, 0.0, move d)
+    }
+    let slot_textured = Vec.new<bool>()
+    for s in 0..slot_info_idx.len() {
+        let texd = false
+        if slot_info_idx[s] is .Some(info_idx) {
+            texd = infos[info_idx].shader.textures.len() > 0u64
+        }
+        slot_textured.push(move texd)
+    }
+    let issues = analyze_uv(uv_tris, vids, slots, slot_textured, exempt, compact)
+    for ii in 0..issues.len() {
+        let issue = issues[ii]
+        let rule = issue_kind_rule(issue.kind)
+        let sev = if issue.error { SEV_ERROR } else { SEV_WARNING }
+        let threshold = issue_kind_threshold(issue.kind)
+        let face = 0u64
+        let slot = 0u32
+        if issue.triangle < records.len() {
+            face = records[issue.triangle].face
+            slot = records[issue.triangle].slot
+        }
+        let d = ba_commands.jv.obj()
+        jset_u64(mut d, "triangle", issue.triangle)
+        jset_u64(mut d, "face", face)
+        jset_u64(mut d, "samples", issue.samples)
+        jset_u64(mut d, "slot", slot.to_u64())
+        jset_str(mut d, "layer", layer_name)
+        let msg = "${rule} on ${obj.name} (${layer_name})"
+        emit(mut findings, rule, "uv", sev, msg, obj.name, layer_name, issue.value, threshold, move d)
+    }
+}
+
+pub fn process_mesh_object(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData, mesh: ba_commands.dom.MeshData, infos: Vec<MaterialInfo>, mat_index: std.BTreeMap<str, u64>, mut atlases: AtlasCache, compact: bool, mut findings: Vec<UvFinding>) {
+    let slot_names = Vec.new<str>()
+    if obj.material_slots.len() > 0u64 {
+        for i in 0..obj.material_slots.len() {
+            let nm = obj.material_slots[i].clone()
+            slot_names.push(move nm)
+        }
+    } else if mesh.materials.len() > 0u64 {
+        for i in 0..mesh.materials.len() {
+            let nm = mesh.materials[i].clone()
+            slot_names.push(move nm)
+        }
+    }
+    if slot_names.len() == 0u64 {
+        slot_names.push("")
+    }
+    let slot_count = slot_names.len()
+    let slot_info_idx = Vec.new<Option<u64>>()
+    for s in 0..slot_count {
+        let idx_opt = mat_index.get_cloned(slot_names[s])
+        slot_info_idx.push(move idx_opt)
+    }
+    let used = Vec.filled<bool>(slot_count, false)
+    if mesh.geom.material_indices.len() == 0u64 {
+        used[0] = true
+    } else {
+        for i in 0..mesh.geom.material_indices.len() {
+            let m = mesh.geom.material_indices[i]
+            let s = if m < 0i32 { 0u64 } else { m.to_u64() }
+            if s < used.len() {
+                used[s] = true
+            } else {
+                used[0] = true
+            }
+        }
+    }
+    for s in 0..slot_count {
+        if !used[s] {
+            continue
+        }
+        let info_opt = slot_info_idx[s]
+        if info_opt is .Some(info_idx) {
+            let shader = infos[info_idx].shader
+            for ri in 0..shader.required.len() {
+                let req = shader.required[ri].clone()
+                if !mesh_has_uv(mesh, req) {
+                    let d = ba_commands.jv.obj()
+                    jset_u64(mut d, "slot", s)
+                    jset_str(mut d, "uv_map", req)
+                    let msg = "missing UV map '${req}' on ${obj.name}"
+                    emit(mut findings, "uv_missing", "uv", SEV_ERROR, msg, obj.name, req, 1.0, 0.0, move d)
+                }
+            }
+        }
+    }
+    if mesh.uv_layers.len() > 0u64 {
+        let active_idx = 0u64
+        let found_render = false
+        for i in 0..mesh.uv_layers.len() {
+            if mesh.uv_layers[i].active_render {
+                active_idx = i
+                found_render = true
+                break
+            }
+        }
+        if !found_render {
+            let found_active = false
+            for i in 0..mesh.uv_layers.len() {
+                if mesh.uv_layers[i].active {
+                    active_idx = i
+                    found_active = true
+                    break
+                }
+            }
+            if !found_active {
+                active_idx = 0u64
+            }
+        }
+        for li in 0..mesh.uv_layers.len() {
+            let layer_name = mesh.uv_layers[li].name.clone()
+            let is_active = li == active_idx
+            process_uv_layer(doc, obj, mesh, li.to_i64(), layer_name, is_active, slot_info_idx, infos, mut atlases, compact, mut findings)
+        }
+    } else if mesh.geom.uvs.len() > 0u64 {
+        let layer_name = ""
+        process_uv_layer(doc, obj, mesh, -1i64, layer_name, true, slot_info_idx, infos, mut atlases, compact, mut findings)
+    }
+}
+
+pub fn lint_doc(engine: ba_commands.dom.NativeEngine, compact: bool) -> Vec<UvFinding> {
+    let findings = Vec.new<UvFinding>()
+    let infos = Vec.new<MaterialInfo>()
+    let mat_index = std.BTreeMap.new<str, u64>()
+    for mi in 0..engine.doc.materials.len() {
+        let shader = analyze_material(engine.doc, engine.doc.materials[mi], mut findings)
+        let info = MaterialInfo { id: engine.doc.materials[mi].id, name: engine.doc.materials[mi].name.clone(), shader: shader }
+        let idx = infos.len()
+        infos.push(move info)
+        let nm = engine.doc.materials[mi].name.clone()
+        if !nm.is_empty() && !mat_index.contains(nm) {
+            let idx_copy = idx
+            mat_index.insert(move nm, move idx_copy)
+        }
+    }
+    let atlases = AtlasCache.new()
+    for oi in 0..engine.doc.objects.len() {
+        let obj = engine.doc.objects[oi]
+        if !ba_commands.jv.eq_ci(obj.obj_type, "MESH") {
+            continue
+        }
+        let mesh_idx_opt: Option<u64> = .None
+        for mi in 0..engine.doc.meshes.len() {
+            if engine.doc.meshes[mi].id == obj.data_id {
+                mesh_idx_opt = .Some(mi)
+                break
+            }
+        }
+        let .Some(mesh_idx) = mesh_idx_opt else { continue }
+        process_mesh_object(engine.doc, obj, engine.doc.meshes[mesh_idx], infos, mat_index, mut atlases, compact, mut findings)
+    }
+    findings
+}
+
+pub fn lint_with_compact(engine: ba_commands.dom.NativeEngine, compact: bool) -> Vec<UvFinding> {
+    lint_doc(engine, compact)
+}
+
+pub fn lint(engine: ba_commands.dom.NativeEngine) -> Vec<UvFinding> {
+    lint_doc(engine, true)
+}
+
+pub fn run(engine: ba_commands.dom.NativeEngine) -> Vec<UvFinding> {
+    lint_doc(engine, true)
+}
+
+pub fn collect(engine: ba_commands.dom.NativeEngine) -> Vec<UvFinding> {
+    lint_doc(engine, true)
+}

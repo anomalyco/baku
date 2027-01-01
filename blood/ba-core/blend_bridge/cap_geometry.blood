@@ -1,0 +1,310 @@
+namespace ba_core.blend_bridge.cap_geometry
+
+// Blender's polyfill advances two corners after cutting an ear. On
+// encountering a reflex corner it steps past it and reverses the sweep.
+// Preserve the polygon's normal and face attributes through this final
+// triangulation. No modifier may see the artificial diagonals.
+
+priv fn cap_point(mesh: ba_blend.Mesh, face: [i32], i: u64) -> math.DVec3 {
+    let p = mesh.positions[face[i].to_u64()]
+    math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64())
+}
+
+priv fn cap_turn(mesh: ba_blend.Mesh, face: [i32], normal: math.DVec3, a: u64, b: u64, c: u64) -> f64 {
+    let pa = cap_point(mesh, face, a)
+    let pb = cap_point(mesh, face, b)
+    let pc = cap_point(mesh, face, c)
+    let ab = pb.sub(pa)
+    let ac = pc.sub(pa)
+    math.DVec3.cross(ab, ac).dot(normal)
+}
+
+priv fn ears(mesh: ba_blend.Mesh, face: [i32]) -> Option<Vec<[u64; 3]>> {
+    let n = face.len()
+    if n < 2u64 {
+        return .None
+    }
+    let origin = cap_point(mesh, face, 0u64)
+    let sum = math.DVec3.ZERO
+    for i in 1u64..n - 1u64 {
+        let a = cap_point(mesh, face, i).sub(origin)
+        let b = cap_point(mesh, face, i + 1u64).sub(origin)
+        sum = sum.add(math.DVec3.cross(a, b))
+    }
+    let .Some(normal) = sum.try_normalize() else {
+        return .None
+    }
+    for i in 1u64..n {
+        let d = cap_point(mesh, face, i).sub(origin)
+        if std.f64.abs(d.dot(normal)) > 1.0e-6f64 * d.length() + 4.0f64 * std.f32.EPSILON.to_f64() * origin.length() {
+            return .None
+        }
+    }
+    let ring: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        ring.push(i)
+    }
+    let result: Vec<[u64; 3]> = Vec.with_capacity(n - 2u64)
+    let cursor = 0u64
+    let reverse = false
+    while ring.len() > 3u64 {
+        let len = ring.len()
+        let step = if reverse { len - 1u64 } else { 1u64 }
+        let found: Option<u64> = .None
+        for j in 0u64..len {
+            let idx = (cursor + j * step) % len
+            let a = ring[(idx + len - 1u64) % len]
+            let b = ring[idx]
+            let c = ring[(idx + 1u64) % len]
+            if cap_turn(mesh, face, normal, a, b, c) > 0.0f64 {
+                let blocked = false
+                for qi in 0u64..ring.len() {
+                    let q = ring[qi]
+                    if q != a && q != b && q != c
+                        && cap_turn(mesh, face, normal, a, b, q) >= 0.0f64
+                        && cap_turn(mesh, face, normal, b, c, q) >= 0.0f64
+                        && cap_turn(mesh, face, normal, c, a, q) >= 0.0f64
+                    {
+                        blocked = true
+                        break
+                    }
+                }
+                if !blocked {
+                    found = .Some(idx)
+                    break
+                }
+            }
+        }
+        let .Some(i) = found else {
+            return .None
+        }
+        result.push([ring[(i + len - 1u64) % len], ring[i], ring[(i + 1u64) % len]])
+        let next_ring: Vec<u64> = Vec.with_capacity(len - 1u64)
+        for rj in 0u64..len {
+            if rj != i {
+                next_ring.push(ring[rj])
+            }
+        }
+        ring = next_ring
+        let m = ring.len()
+        if reverse {
+            cursor = (i + m - 2u64) % m
+        } else {
+            cursor = (i + 1u64) % m
+        }
+        if cap_turn(
+            mesh,
+            face,
+            normal,
+            ring[(cursor + m - 1u64) % m],
+            ring[cursor],
+            ring[(cursor + 1u64) % m]
+        ) <= 0.0f64 {
+            if reverse {
+                cursor = (cursor + m - 1u64) % m
+            } else {
+                cursor = (cursor + 1u64) % m
+            }
+            reverse = !reverse
+        }
+    }
+    if cap_turn(mesh, face, normal, ring[0u64], ring[1u64], ring[2u64]) <= 0.0f64 {
+        return .None
+    }
+    result.push([ring[0u64], ring[1u64], ring[2u64]])
+    .Some(result)
+}
+
+priv fn cap_emit_loops(
+    mut out: ba_blend.Mesh,
+    mut normals: Vec<[f32; 3]>,
+    mut diagonals: Vec<[i32; 2]>,
+    mut indices: Map<ba_core.U64Pair, i32>,
+    mesh: ba_blend.Mesh,
+    face: [i32],
+    loops: [u64],
+    flat: bool,
+    normal: Option<[f32; 3]>,
+    f: u64,
+    start: u64
+) {
+    let n = face.len()
+    let ln = loops.len()
+    for j in 0u64..ln {
+        let a = loops[j]
+        out.corner_verts.push(face[a])
+        if !flat {
+            let b = loops[(j + 1u64) % ln]
+            let edge: i32 = 0i32
+            if (a + 1u64) % n == b {
+                edge = mesh.corner_edges[start + a]
+            } else {
+                let key = ba_core.U64Pair.ordered(a, b)
+                if indices.lookup(key) is .Some(existing) {
+                    edge = existing
+                } else {
+                    let id = (mesh.edges.len() + diagonals.len()).to_i32()
+                    diagonals.push([face[a], face[b]])
+                    indices.insert(key, id)
+                    edge = id
+                }
+            }
+            out.corner_edges.push(edge)
+        }
+    }
+    out.face_offsets.push(out.corner_verts.len().to_i32())
+    out.material_indices.push(if f < mesh.material_indices.len() { mesh.material_indices[f] } else { 0i32 })
+    out.sharp_face.push(if f < mesh.sharp_face.len() { mesh.sharp_face[f] } else { false })
+    if normal is .Some(nrm) {
+        normals.push(nrm)
+    }
+}
+
+pub fn split(mut mesh: ba_blend.Mesh) {
+    let sharp = mesh.sharp_edge.contains(true)
+    let flat = mesh.sharp_face.len() == mesh.face_count()
+    if flat {
+        for fi in 0u64..mesh.sharp_face.len() {
+            if !mesh.sharp_face[fi] {
+                flat = false
+                break
+            }
+        }
+    }
+    let has_ngon = false
+    if mesh.face_offsets.len() >= 2u64 {
+        for wi in 0u64..mesh.face_offsets.len() - 1u64 {
+            if mesh.face_offsets[wi + 1u64] - mesh.face_offsets[wi] > 4i32 {
+                has_ngon = true
+                break
+            }
+        }
+    }
+    if !has_ngon
+        || !mesh.uvs.is_empty()
+        || !mesh.colors.is_empty()
+        || mesh.custom_normals is .Some(_)
+        || !(flat || (sharp && mesh.corner_edges.len() == mesh.corner_verts.len()))
+    {
+        return
+    }
+    let out = ba_blend.Mesh.empty()
+    let fo: Vec<i32> = Vec.new<i32>()
+    fo.push(0i32)
+    out.face_offsets = fo
+    let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let diagonals: Vec<[i32; 2]> = Vec.new<[i32; 2]>()
+    let indices: Map<ba_core.U64Pair, i32> = Map.new<ba_core.U64Pair, i32>()
+    let f = 0u64
+    while f + 1u64 < mesh.face_offsets.len() {
+        let start = mesh.face_offsets[f].to_u64()
+        let end = mesh.face_offsets[f + 1u64].to_u64()
+        let face = mesh.corner_verts[start..end]
+        let n = face.len()
+        let normal: Option<[f32; 3]> = if flat {
+            .Some(ba_core.blend_bridge.polygon_caps.normal(mesh, face))
+        } else {
+            .None
+        }
+        let triangles_opt: Option<Vec<[u64; 3]>> = .None
+        if n >= 5u64 {
+            triangles_opt = ears(mesh, face)
+        }
+        if triangles_opt is .Some(triangles) {
+            for ti in 0u64..triangles.len() {
+                let tri = triangles[ti]
+                let tri_loops: Vec<u64> = Vec.with_capacity<u64>(3u64)
+                tri_loops.push(tri[0u64])
+                tri_loops.push(tri[1u64])
+                tri_loops.push(tri[2u64])
+                cap_emit_loops(
+                    mut out,
+                    mut normals,
+                    mut diagonals,
+                    mut indices,
+                    mesh,
+                    face,
+                    tri_loops.view_of(),
+                    flat,
+                    normal,
+                    f,
+                    start
+                )
+            }
+        } else {
+            let loops: Vec<u64> = Vec.with_capacity<u64>(n)
+            for k in 0u64..n {
+                loops.push(k)
+            }
+            cap_emit_loops(
+                mut out,
+                mut normals,
+                mut diagonals,
+                mut indices,
+                mesh,
+                face,
+                loops.view_of(),
+                flat,
+                normal,
+                f,
+                start
+            )
+        }
+        f += 1u64
+    }
+    if out.face_count() == mesh.face_count() {
+        return
+    }
+    if flat {
+        mesh.custom_normals = .Some(ba_blend.CustomNormals.Float { domain: ba_blend.MeshDomain.Face, values: normals })
+        mesh.edges.clear()
+        mesh.sharp_edge.clear()
+    } else {
+        for di in 0u64..diagonals.len() {
+            mesh.edges.push(diagonals[di])
+        }
+        while mesh.sharp_edge.len() < mesh.edges.len() {
+            mesh.sharp_edge.push(false)
+        }
+        if mesh.sharp_edge.len() > mesh.edges.len() {
+            mesh.sharp_edge.truncate(mesh.edges.len())
+        }
+    }
+    mesh.corner_edges = out.corner_edges
+    mesh.corner_verts = out.corner_verts
+    mesh.face_offsets = out.face_offsets
+    mesh.material_indices = out.material_indices
+    mesh.sharp_face = out.sharp_face
+}
+
+/// A flat, untextured polygon already has identical normal and material
+/// at every corner. Retessellate its indices after lowering so even tiny
+/// roundoff between triangles cannot introduce new normal seams.
+pub fn flat_caps(mesh: ba_blend.Mesh, mut output: ba_scene_graph.Mesh) {
+    if mesh.custom_normals is .Some(_) || !mesh.uvs.is_empty() || !mesh.colors.is_empty() {
+        return
+    }
+    let offset = 0u64
+    let f = 0u64
+    while f + 1u64 < mesh.face_offsets.len() {
+        let start = mesh.face_offsets[f].to_u64()
+        let end = mesh.face_offsets[f + 1u64].to_u64()
+        let face = mesh.corner_verts[start..end]
+        let n = face.len()
+        if n >= 5u64 && f < mesh.sharp_face.len() && mesh.sharp_face[f] {
+            if ears(mesh, face) is .Some(triangles) {
+                let span = n - 2u64
+                let count = if span < triangles.len() { span } else { triangles.len() }
+                for k in 0u64..count {
+                    let tri = triangles[k]
+                    let t0 = face[tri[0u64]].to_u32()
+                    let t1 = face[tri[1u64]].to_u32()
+                    let t2 = face[tri[2u64]].to_u32()
+                    output.indices[offset + k] = [t0, t1, t2]
+                }
+            }
+        }
+        offset += n - 2u64
+        f += 1u64
+    }
+}

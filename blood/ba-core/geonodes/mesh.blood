@@ -1,0 +1,460 @@
+/// SoA polygon mesh representation, topology validation and normal computation.
+namespace ba_core.geonodes
+
+/// Polygon connectivity with a unique identity preserved across mesh views.
+@derive(Eq, Show)
+pub struct Topology {
+    pub indices: Vec<u32>
+    pub face_offsets: Vec<u32>
+    pub id: u64 = ba_core.next_id()
+}
+
+pub fn Topology.default() -> Topology {
+    Topology {
+        indices: Vec.new<u32>()
+        face_offsets: [0u32].to_vec()
+    }
+}
+
+pub fn Topology.empty() -> Topology {
+    Topology.default()
+}
+
+pub fn Topology.from_parts(indices: [u32], face_offsets: [u32]) -> Topology {
+    Topology {
+        indices: indices.to_vec()
+        face_offsets: face_offsets.to_vec()
+    }
+}
+
+pub fn Topology.face_count(t: Topology) -> u64 {
+    if t.face_offsets.is_empty() {
+        return 0u64
+    }
+    t.face_offsets.len() - 1u64
+}
+
+pub fn Topology.corner_count(t: Topology) -> u64 {
+    t.indices.len()
+}
+
+pub fn Topology.face(t: Topology, fi: u64) -> [u32] from { t } {
+    if fi + 1u64 >= t.face_offsets.len() {
+        return t.indices.view_of()[0u64..0u64]
+    }
+    let start = t.face_offsets[fi].to_u64()
+    let end = t.face_offsets[fi + 1u64].to_u64()
+    if start > end || end > t.indices.len() {
+        return t.indices.view_of()[0u64..0u64]
+    }
+    t.indices.view_of()[start..end]
+}
+
+/// Owned copy of every face's vertex indices, in face order.
+pub fn Topology.faces(t: Topology) -> Vec<Vec<u32>> {
+    let out = Vec.with_capacity<Vec<u32>>(t.face_count())
+    let fi = 0u64
+    while fi < t.face_count() {
+        let verts: [u32] = t.face(fi)
+        out.push(verts.to_vec())
+        fi += 1u64
+    }
+    out
+}
+
+/// Append one face's vertex indices and final offset.
+pub fn Topology.push(mut t: Topology, face: [u32]) {
+    if t.face_offsets.is_empty() {
+        t.face_offsets.push(0u32)
+    }
+    for id in face {
+        t.indices.push(id)
+    }
+    let end: u32 = if t.indices.len() > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        t.indices.len().to_u32()
+    }
+    t.face_offsets.push(end)
+}
+
+pub fn Topology.validate(t: Topology, vertex_count: u64) -> Result<(), ba_core.Error> {
+    gnm_validate_topology(t, vertex_count)
+}
+
+priv fn gnm_max_element(v: math.Vec3) -> f32 {
+    std.f32.max(std.f32.abs(v.x), std.f32.max(std.f32.abs(v.y), std.f32.abs(v.z)))
+}
+
+// Rescale before squaring: an otherwise normalizable vector can have a
+// squared length of zero or infinity. Keep the usual path for unit meshes.
+priv fn gnm_unit_normal(v: math.Vec3) -> math.Vec3 {
+    let max = gnm_max_element(v)
+    if max == 0.0f32 {
+        return math.Vec3.ZERO
+    }
+    if !(max >= 1.0e-8f32 && max <= 1.0e8f32) {
+        return v.div(math.Vec3.splat(max)).normalize_or_zero()
+    }
+    v.normalize_or_zero()
+}
+
+priv fn gnm_point(positions: [math.Vec4], index: u32) -> math.Vec3 {
+    positions[index.to_u64()].truncate().scale(0.5f32)
+}
+
+priv fn gnm_validate_topology(topology: Topology, vertex_count: u64) -> Result<(), ba_core.Error> {
+    check_size(topology.indices.len())?
+    ba_core.ensure(!topology.face_offsets.is_empty(), "topology face offsets must not be empty")?
+    ba_core.ensure(topology.face_offsets[0u64] == 0u32, "topology face offsets must start at 0")?
+    check_size(topology.face_count())?
+
+    let last = topology.face_offsets[topology.face_offsets.len() - 1u64]
+    ba_core.ensure(
+        last.to_u64() == topology.indices.len(),
+        "topology final face offset ${last} must equal index count ${topology.indices.len()}"
+    )?
+
+    let i = 0u64
+    while i + 1u64 < topology.face_offsets.len() {
+        let start = topology.face_offsets[i].to_u64()
+        let end = topology.face_offsets[i + 1u64].to_u64()
+        ba_core.ensure(start <= end, "topology face offsets must be nondecreasing")?
+        ba_core.ensure(end <= topology.indices.len(), "topology face offset out of range")?
+        ba_core.ensure(end - start >= 3u64, "topology faces must have at least 3 vertices")?
+        i += 1u64
+    }
+
+    for index in topology.indices {
+        ba_core.ensure(
+            index.to_u64() < vertex_count,
+            "topology index ${index} out of range for ${vertex_count} vertices"
+        )?
+    }
+    .Ok(())
+}
+
+/// SoA polygon mesh with resident host buffers.
+pub struct Mesh {
+    pub positions: Vec<math.Vec4>
+    pub normals: Vec<math.Vec4>
+    pub uvs: Vec<math.Vec2>
+    pub topology: Topology
+    pub indices: Vec<u32>
+    pub face_offsets: Vec<u32>
+    pub materials: Vec<u32>
+    pub smooth: Vec<u32>
+}
+
+// Store actual corner neighbors, not just incident face IDs. This keeps
+// normals linear in corner count even on large n-gons.
+priv fn gnm_compute_normals(positions: [math.Vec4], topology: Topology) -> Result<Vec<math.Vec4>, ba_core.Error> {
+    let n = positions.len()
+    let f = topology.face_count()
+    check_size(f)?
+    let out = Vec.filled<math.Vec4>(n, math.Vec4.ZERO)
+    let incidence = Vec.filled<u32>(n, 0u32)
+    for id in topology.indices {
+        let vi = id.to_u64()
+        incidence[vi] = incidence[vi] + 1u32
+    }
+    let fi = 0u64
+    while fi < f {
+        let start = topology.face_offsets[fi].to_u64()
+        let end = topology.face_offsets[fi + 1u64].to_u64()
+        let face_len = end - start
+        // Halve both endpoints before subtraction, even at opposite f32 limits.
+        let origin = gnm_point(positions, topology.indices[start])
+        // A common scale keeps cross products finite without changing
+        // the relative areas of a polygon's fan triangles.
+        let extent = 0.0f32
+        let j = start + 1u64
+        while j < end {
+            let off = gnm_point(positions, topology.indices[j]).sub(origin)
+            extent = std.f32.max(extent, gnm_max_element(off))
+            j += 1u64
+        }
+        let factor = if extent > 1.0e30f32 {
+            1.0e-30f32
+        } else if extent > 1.0e8f32 {
+            1.0e6f32 / extent
+        } else if extent > 0.0f32 && extent < 1.0e-8f32 {
+            1.0f32 / std.f32.max(extent, std.f32.MIN_POSITIVE)
+        } else {
+            1.0f32
+        }
+        let acc = math.Vec3.ZERO
+        let k = start + 1u64
+        while k + 1u64 < end {
+            let a = gnm_point(positions, topology.indices[k]).sub(origin)
+            let b = gnm_point(positions, topology.indices[k + 1u64]).sub(origin)
+            acc = acc.add(a.scale(factor).cross(b.scale(factor)))
+            k += 1u64
+        }
+        let normal = gnm_unit_normal(acc)
+        let ci = 0u64
+        while ci < face_len {
+            let id = topology.indices[start + ci]
+            let v = id.to_u64()
+            // A single face determines its own vertex normal even if the
+            // angle at an extremely narrow corner underflows to zero.
+            if incidence[v] == 1u32 {
+                out[v] = normal.extend(0.0f32)
+            } else {
+                let prev_pos = (ci + face_len - 1u64) % face_len
+                let next_pos = (ci + 1u64) % face_len
+                let base_pt = gnm_point(positions, id)
+                let u = gnm_unit_normal(gnm_point(positions, topology.indices[start + prev_pos]).sub(base_pt))
+                let v_next = gnm_unit_normal(gnm_point(positions, topology.indices[start + next_pos]).sub(base_pt))
+                let dot = u.dot(v_next)
+                let m = 1.0f32 - (1.0f32 - std.f32.min(std.f32.abs(dot), 1.0f32))
+                // For nearly parallel unit vectors subtracting their dot
+                // from one destroys precision. The half-chord is stable.
+                let half_chord = if m > 0.9f32 {
+                    let d = u.sub(v_next.scale(std.f32.signum(dot)))
+                    let dm = gnm_max_element(d)
+                    let dl = if dm > 0.0f32 && dm < 1.0e-8f32 {
+                        d.div(math.Vec3.splat(dm)).length() * dm
+                    } else {
+                        d.length()
+                    }
+                    dl * 0.707_106_77f32
+                } else {
+                    std.f32.sqrt(1.0f32 - m)
+                }
+                let a_ang = half_chord * (ba_core.FRAC_PI_2_F32 + m * (-0.213_300_99f32 + m * (0.077_980_48f32 - m * 0.021_640_95f32)))
+                let angle = if dot < 0.0f32 {
+                    ba_core.PI_F32 - a_ang
+                } else {
+                    a_ang
+                }
+                out[v] = out[v].add(normal.scale(angle).extend(0.0f32))
+            }
+            ci += 1u64
+        }
+        fi += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        let cur: math.Vec4 = if incidence[i] == 0u32 {
+            positions[i].truncate().extend(0.0f32)
+        } else {
+            out[i]
+        }
+        out[i] = gnm_unit_normal(cur.truncate()).extend(0.0f32)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn Mesh.new(e: Engine, positions: [math.Vec3], topology: Topology, uvs: [math.Vec2]) -> Result<Mesh, ba_core.Error> {
+    let vertex_count = positions.len()
+    for p in positions {
+        ba_core.ensure(p.is_finite(), "non-finite mesh data")?
+    }
+    for v in uvs {
+        ba_core.ensure(v.is_finite(), "non-finite mesh data")?
+    }
+    check_size(vertex_count)?
+    ba_core.ensure(
+        uvs.is_empty() || uvs.len() == vertex_count,
+        "uv count ${uvs.len()} must be 0 or match vertex count ${vertex_count}"
+    )?
+    gnm_validate_topology(topology, vertex_count)?
+
+    let position_data = Vec.with_capacity<math.Vec4>(vertex_count)
+    for p in positions {
+        position_data.push(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+    }
+    let uv_data: Vec<math.Vec2> = if uvs.is_empty() {
+        Vec.filled<math.Vec2>(vertex_count, math.Vec2.ZERO)
+    } else {
+        uvs.to_vec()
+    }
+
+    let normals = gnm_compute_normals(position_data, topology)?
+    let positions_buf = e.upload_owned(move position_data)?
+    let uvs_buf = e.upload_owned(move uv_data)?
+    let indices_buf = e.upload(topology.indices)?
+    let face_offsets_buf = e.upload(topology.face_offsets)?
+
+    let face_count = topology.face_count()
+    let materials = e.upload_owned(Vec.filled<u32>(face_count, 0u32))?
+    let smooth = e.upload_owned(Vec.filled<u32>(face_count, 1u32))?
+
+    let out = Mesh {
+        positions: positions_buf
+        normals
+        uvs: uvs_buf
+        topology: topology.clone()
+        indices: indices_buf
+        face_offsets: face_offsets_buf
+        materials
+        smooth
+    }
+    .Ok(out)
+}
+
+pub fn Mesh.from_parts(
+    e: Engine,
+    positions: [math.Vec4],
+    uvs: [math.Vec2],
+    topology: Topology,
+    materials: [u32],
+    smooth: [u32]
+) -> Result<Mesh, ba_core.Error> {
+    let vertex_count = positions.len()
+    check_size(vertex_count)?
+    gnm_validate_topology(topology, vertex_count)?
+
+    let uv_buf: Vec<math.Vec2> = if vertex_count > 0u64 && uvs.is_empty() {
+        Vec.filled<math.Vec2>(vertex_count, math.Vec2.ZERO)
+    } else {
+        ba_core.ensure(
+            uvs.len() == vertex_count,
+            "uv count ${uvs.len()} must match vertex count ${vertex_count}"
+        )?
+        uvs.to_vec()
+    }
+
+    let face_count = topology.face_count()
+    ba_core.ensure(
+        materials.len() == face_count,
+        "material count ${materials.len()} must match face count ${face_count}"
+    )?
+    ba_core.ensure(
+        smooth.len() == face_count,
+        "smooth count ${smooth.len()} must match face count ${face_count}"
+    )?
+
+    let normals = gnm_compute_normals(positions, topology)?
+    let positions_buf = e.upload(positions)?
+    let uvs_buf = e.upload_owned(move uv_buf)?
+    let indices_buf = e.upload(topology.indices)?
+    let face_offsets_buf = e.upload(topology.face_offsets)?
+    let materials_buf = e.upload(materials)?
+    let smooth_buf = e.upload(smooth)?
+
+    let out = Mesh {
+        positions: positions_buf
+        normals
+        uvs: uvs_buf
+        topology: topology.clone()
+        indices: indices_buf
+        face_offsets: face_offsets_buf
+        materials: materials_buf
+        smooth: smooth_buf
+    }
+    .Ok(out)
+}
+
+pub fn Mesh.with_positions(m: Mesh, e: Engine, positions: [math.Vec4]) -> Result<Mesh, ba_core.Error> {
+    m.validate()?
+    let vertex_count = m.vertex_count()
+    ba_core.ensure(
+        positions.len() == vertex_count,
+        "positions length ${positions.len()} must match vertex count ${vertex_count}"
+    )?
+
+    let normals = gnm_compute_normals(positions, m.topology)?
+    let positions_buf = e.upload(positions)?
+    let out = Mesh {
+        positions: positions_buf
+        normals
+        uvs: m.uvs.clone()
+        topology: m.topology.clone()
+        indices: m.indices.clone()
+        face_offsets: m.face_offsets.clone()
+        materials: m.materials.clone()
+        smooth: m.smooth.clone()
+    }
+    .Ok(out)
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 {
+    m.positions.len()
+}
+
+pub fn Mesh.face_count(m: Mesh) -> u64 {
+    m.topology.face_count()
+}
+
+pub fn Mesh.corner_count(m: Mesh) -> u64 {
+    m.topology.corner_count()
+}
+
+pub fn Mesh.topology_id(m: Mesh) -> u64 {
+    m.topology.id
+}
+
+pub fn Mesh.same_topology(a: Mesh, b: Mesh) -> bool {
+    a.topology.id == b.topology.id
+}
+
+pub fn Mesh.validate(m: Mesh) -> Result<(), ba_core.Error> {
+    let vertex_count = m.vertex_count()
+    check_size(vertex_count)?
+    gnm_validate_topology(m.topology, vertex_count)?
+
+    ba_core.ensure(
+        m.normals.len() == vertex_count,
+        "normal count ${m.normals.len()} must match vertex count ${vertex_count}"
+    )?
+    ba_core.ensure(
+        m.uvs.len() == vertex_count,
+        "uv count ${m.uvs.len()} must match vertex count ${vertex_count}"
+    )?
+    ba_core.ensure(
+        m.indices.len() == m.topology.indices.len(),
+        "index buffer length ${m.indices.len()} must match topology index count ${m.topology.indices.len()}"
+    )?
+    ba_core.ensure(
+        m.face_offsets.len() == m.topology.face_offsets.len(),
+        "face offset buffer length ${m.face_offsets.len()} must match topology offset count ${m.topology.face_offsets.len()}"
+    )?
+
+    let face_count = m.topology.face_count()
+    ba_core.ensure(
+        m.materials.len() == face_count,
+        "material count ${m.materials.len()} must match face count ${face_count}"
+    )?
+    ba_core.ensure(
+        m.smooth.len() == face_count,
+        "smooth count ${m.smooth.len()} must match face count ${face_count}"
+    )?
+    .Ok(())
+}
+
+/// Upload a host mesh once; resident inputs never travel back to the CPU.
+pub fn Mesh.resident(m: Mesh, _e: Engine) -> Result<Mesh, ba_core.Error> {
+    m.validate()?
+    .Ok(m.clone())
+}
+
+pub fn Mesh.download_positions(m: Mesh, e: Engine) -> Result<Vec<math.Vec4>, ba_core.Error> {
+    e.download(m.positions)
+}
+
+pub fn Mesh.download_normals(m: Mesh, e: Engine) -> Result<Vec<math.Vec4>, ba_core.Error> {
+    e.download(m.normals)
+}
+
+pub fn Mesh.download_uvs(m: Mesh, e: Engine) -> Result<Vec<math.Vec2>, ba_core.Error> {
+    e.download(m.uvs)
+}
+
+pub fn Mesh.download_indices(m: Mesh, e: Engine) -> Result<Vec<u32>, ba_core.Error> {
+    e.download(m.indices)
+}
+
+pub fn Mesh.download_face_offsets(m: Mesh, e: Engine) -> Result<Vec<u32>, ba_core.Error> {
+    e.download(m.face_offsets)
+}
+
+pub fn Mesh.download_materials(m: Mesh, e: Engine) -> Result<Vec<u32>, ba_core.Error> {
+    e.download(m.materials)
+}
+
+pub fn Mesh.download_smooth(m: Mesh, e: Engine) -> Result<Vec<u32>, ba_core.Error> {
+    e.download(m.smooth)
+}

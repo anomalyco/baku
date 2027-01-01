@@ -1,0 +1,99 @@
+namespace ba_anim.rig
+
+// Blender's single-precision 4x4 product and inverse in its operation
+// order. Deform matrices built any other way differ in their last bits.
+
+priv fn rm_col(a: math.Mat4, v: math.Vec4) -> math.Vec4 {
+    let p0 = math.Vec4.add(
+        math.Vec4.scale(a.x_axis, v.x),
+        math.Vec4.scale(a.y_axis, v.y)
+    )
+    let p1 = math.Vec4.add(
+        math.Vec4.scale(a.z_axis, v.z),
+        math.Vec4.scale(a.w_axis, v.w)
+    )
+    return math.Vec4.add(p0, p1)
+}
+
+/// mul_m4_m4m4: every column adds its four products as two pairs.
+pub fn mul_m4_m4m4(a: math.Mat4, b: math.Mat4) -> math.Mat4 {
+    return math.Mat4.from_cols(
+        rm_col(a, b.x_axis),
+        rm_col(a, b.y_axis),
+        rm_col(a, b.z_axis),
+        rm_col(a, b.w_axis)
+    )
+}
+
+priv fn rm_lane(v: math.Vec4, i: u64) -> f32 {
+    match i {
+        0u64 => v.x,
+        1u64 => v.y,
+        2u64 => v.z,
+        _ => v.w,
+    }
+}
+
+priv fn rm_pick(a: math.Vec4, b: math.Vec4, l0: u64, l1: u64, l2: u64, l3: u64) -> math.Vec4 {
+    return math.Vec4.new(rm_lane(a, l0), rm_lane(a, l1), rm_lane(b, l2), rm_lane(b, l3))
+}
+
+priv fn rm_same(v: math.Vec4, l0: u64, l1: u64, l2: u64, l3: u64) -> math.Vec4 {
+    return rm_pick(v, v, l0, l1, l2, l3)
+}
+
+priv fn rm_det2(v: math.Vec4) -> f32 {
+    return v.w * v.x - v.y * v.z
+}
+
+/// invert_m4_m4: the cofactor inverse by 2x2 blocks. None when the determinant
+/// is zero or the result overflows.
+pub fn invert_m4_m4(m: math.Mat4) -> Option<math.Mat4> {
+    // [[A, B], [C, D]], each block in column order.
+    let a = rm_pick(m.x_axis, m.y_axis, 0u64, 1u64, 0u64, 1u64)
+    let b = rm_pick(m.x_axis, m.y_axis, 2u64, 3u64, 2u64, 3u64)
+    let c = rm_pick(m.z_axis, m.w_axis, 0u64, 1u64, 0u64, 1u64)
+    let d = rm_pick(m.z_axis, m.w_axis, 2u64, 3u64, 2u64, 3u64)
+    // adj(A) B and adj(D) C.
+    let ab_l = math.Vec4.mul(rm_same(a, 3u64, 3u64, 0u64, 0u64), b)
+    let ab_r = math.Vec4.mul(rm_same(a, 1u64, 1u64, 2u64, 2u64), rm_same(b, 2u64, 3u64, 0u64, 1u64))
+    let ab = math.Vec4.sub(ab_l, ab_r)
+    let dc_l = math.Vec4.mul(rm_same(d, 3u64, 3u64, 0u64, 0u64), c)
+    let dc_r = math.Vec4.mul(rm_same(d, 1u64, 1u64, 2u64, 2u64), rm_same(c, 2u64, 3u64, 0u64, 1u64))
+    let dc = math.Vec4.sub(dc_l, dc_r)
+    let da = rm_det2(a)
+    let db = rm_det2(b)
+    let dc2 = rm_det2(c)
+    let dd = rm_det2(d)
+    let trace_v = math.Vec4.mul(rm_same(dc, 0u64, 2u64, 1u64, 3u64), ab)
+    let trace = (trace_v.x + trace_v.z) + (trace_v.y + trace_v.w)
+    let det = (da * dd + db * dc2) - trace
+    let rd = 1.0f32 / det
+    let rd4 = math.Vec4.new(rd, -rd, -rd, rd)
+    let id_l = math.Vec4.mul(rm_same(c, 0u64, 0u64, 2u64, 2u64), rm_same(ab, 0u64, 1u64, 0u64, 1u64))
+    let id_r = math.Vec4.mul(rm_same(c, 1u64, 1u64, 3u64, 3u64), rm_same(ab, 2u64, 3u64, 2u64, 3u64))
+    let id_sum = math.Vec4.add(id_l, id_r)
+    let id = math.Vec4.mul(math.Vec4.sub(math.Vec4.scale(d, da), id_sum), rd4)
+    let ia_l = math.Vec4.mul(rm_same(b, 0u64, 0u64, 2u64, 2u64), rm_same(dc, 0u64, 1u64, 0u64, 1u64))
+    let ia_r = math.Vec4.mul(rm_same(b, 1u64, 1u64, 3u64, 3u64), rm_same(dc, 2u64, 3u64, 2u64, 3u64))
+    let ia_sum = math.Vec4.add(ia_l, ia_r)
+    let ia = math.Vec4.mul(math.Vec4.sub(math.Vec4.scale(a, dd), ia_sum), rd4)
+    let ib_l = math.Vec4.mul(d, rm_same(ab, 3u64, 0u64, 3u64, 0u64))
+    let ib_r = math.Vec4.mul(rm_same(d, 1u64, 0u64, 3u64, 2u64), rm_same(ab, 2u64, 1u64, 2u64, 1u64))
+    let ib_raw = math.Vec4.sub(ib_l, ib_r)
+    let ib = math.Vec4.mul(math.Vec4.sub(math.Vec4.scale(c, db), ib_raw), rd4)
+    let ic_l = math.Vec4.mul(a, rm_same(dc, 3u64, 0u64, 3u64, 0u64))
+    let ic_r = math.Vec4.mul(rm_same(a, 1u64, 0u64, 3u64, 2u64), rm_same(dc, 2u64, 1u64, 2u64, 1u64))
+    let ic_raw = math.Vec4.sub(ic_l, ic_r)
+    let ic = math.Vec4.mul(math.Vec4.sub(math.Vec4.scale(b, dc2), ic_raw), rd4)
+    let inverse = math.Mat4.from_cols(
+        rm_pick(ia, ib, 3u64, 1u64, 3u64, 1u64),
+        rm_pick(ia, ib, 2u64, 0u64, 2u64, 0u64),
+        rm_pick(ic, id, 3u64, 1u64, 3u64, 1u64),
+        rm_pick(ic, id, 2u64, 0u64, 2u64, 0u64)
+    )
+    if det != 0.0f32 && math.Mat4.is_finite(inverse) {
+        return .Some(inverse)
+    }
+    return .None
+}

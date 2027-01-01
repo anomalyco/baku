@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.camera.project
+
+pub const NEAR_PLANE_NOTE: str = "Crosses the near plane: part of it is behind the camera, so bounds and pixels extend past the frame; use visible_fraction and frame_coverage."
+
+pub struct Row {
+    pub name: str
+    pub kind: str
+    pub proj: ba_commands.core.camera.project_helpers.Projection
+    pub distance: Option<f64>
+    pub source: str
+    pub included: Option<u64>
+}
+
+pub struct Summary {
+    pub kind: str
+    pub source: str
+    pub included: Option<u64>
+    pub frames_in_frame: u64
+    pub frames_behind: u64
+    pub visible: Option<(f64, f64)>
+    pub coverage: Option<(f64, f64)>
+    pub distance: Option<(f64, f64)>
+    pub depth: Option<(f64, f64)>
+    pub bounds: Option<[f64; 4]>
+    pub cropped: Vec<str>
+    pub clipped: Vec<str>
+    pub near_note: bool
+}
+
+pub fn Summary.default_s() -> Summary {
+    Summary {
+        kind: "",
+        source: "",
+        included: .None,
+        frames_in_frame: 0u64,
+        frames_behind: 0u64,
+        visible: .None,
+        coverage: .None,
+        distance: .None,
+        depth: .None,
+        bounds: .None,
+        cropped: Vec.new<str>(),
+        clipped: Vec.new<str>(),
+        near_note: false,
+    }
+}
+
+pub fn somewhere(corners: Vec<ba_commands.math.Vec3>) -> Vec<ba_commands.math.Vec3> {
+    let out: Vec<ba_commands.math.Vec3> = Vec.new()
+    let i: u64 = 0u64
+    while i < corners.len() {
+        let c: ba_commands.math.Vec3 = corners[i]
+        if ba_commands.core.camera.project_helpers.finite_vec3(c) {
+            out.push(c)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn centre(points: Vec<ba_commands.math.Vec3>) -> Option<ba_commands.math.Vec3> {
+    let n: u64 = points.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+    let i: u64 = 0u64
+    while i < n {
+        acc = ba_commands.math.Vec3.add(acc, points[i])
+        i = i + 1u64
+    }
+    .Some(ba_commands.math.Vec3.scale(acc, 1.0 / n.to_f64()))
+}
+
+priv fn distance_from_camera(cam: ba_commands.core.camera.project_helpers.Camera, point: Option<ba_commands.math.Vec3>) -> Option<f64> {
+    if point is .Some(p) {
+        let loc: ba_commands.math.Vec3 = ba_commands.core.camera.project_helpers.Camera.location(cam)
+        let d: f64 = ba_commands.math.Vec3.len(ba_commands.math.Vec3.sub(p, loc))
+        if d.is_finite() {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+priv fn project_object(cam: ba_commands.core.camera.project_helpers.Camera, obj: ba_commands.core.camera.project_helpers.Obj) -> Row {
+    let r: (ba_commands.core.camera.project_helpers.Projection, str) = ba_commands.core.camera.project_helpers.measure(cam, obj, true)
+    let proj: ba_commands.core.camera.project_helpers.Projection = r.0
+    let source: str = r.1
+    let corners: Vec<ba_commands.math.Vec3> = ba_commands.core.camera.project_helpers.Obj.corners(obj)
+    let cs: Vec<ba_commands.math.Vec3> = somewhere(corners)
+    let dist: Option<f64> = distance_from_camera(cam, centre(cs))
+    Row {
+        name: obj.name.clone(),
+        kind: obj.kind.clone(),
+        proj: proj,
+        distance: dist,
+        source: source,
+        included: .None,
+    }
+}
+
+priv fn project_group(cam: ba_commands.core.camera.project_helpers.Camera, name: str, kind: str, members: [ba_commands.core.camera.project_helpers.Obj], exact: bool) -> Row {
+    let n: u64 = members.len()
+    let parts: Vec<ba_commands.core.camera.project_helpers.Projection> = Vec.new()
+    let corners: Vec<ba_commands.math.Vec3> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        let m_r: (ba_commands.core.camera.project_helpers.Projection, str) = ba_commands.core.camera.project_helpers.measure(cam, members[i], true)
+        parts.push(m_r.0)
+        let oc: Vec<ba_commands.math.Vec3> = ba_commands.core.camera.project_helpers.Obj.corners(members[i])
+        let j: u64 = 0u64
+        while j < oc.len() {
+            corners.push(oc[j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let cs: Vec<ba_commands.math.Vec3> = somewhere(corners)
+    let a_box: ba_commands.math.Aabb = ba_commands.math.Aabb.from_points(cs.view_of())
+    let middle: Option<ba_commands.math.Vec3> = if ba_commands.math.Aabb.is_empty(a_box) {
+        .None
+    } else {
+        .Some(ba_commands.math.Aabb.center(a_box))
+    }
+    let src_str: str = if exact { "hierarchy_exact" } else { "hierarchy_bounds" }
+    let proj_union: ba_commands.core.camera.project_helpers.Projection = ba_commands.core.camera.project_helpers.Projection.union(cam, parts.view_of())
+    let dist: Option<f64> = distance_from_camera(cam, middle)
+    Row {
+        name: name.clone(),
+        kind: kind.clone(),
+        proj: proj_union,
+        distance: dist,
+        source: src_str,
+        included: .Some(n),
+    }
+}
+
+priv fn pixels(b: [f64; 4], width: i64, height: i64) -> std.json.Value {
+    let w: f64 = width.to_f64()
+    let h: f64 = height.to_f64()
+    let arr: [f64; 4] = [b[0] * w, (1.0 - b[3]) * h, b[2] * w, (1.0 - b[1]) * h]
+    ba_commands.core.camera.project_helpers.rounded(arr)
+}
+
+priv fn row_json(row: Row, width: i64, height: i64) -> std.json.Value {
+    let p: ba_commands.core.camera.project_helpers.Projection = row.proj
+    let vis: f64 = ba_commands.core.camera.project_helpers.Projection.visible_fraction(p)
+    let cov: f64 = ba_commands.core.camera.project_helpers.Projection.coverage(p)
+    let out: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "name", move ba_commands.jv.str_v(row.name))
+    ba_commands.jv.set(mut out, "type", move ba_commands.jv.str_v(row.kind))
+    ba_commands.jv.set(mut out, "in_frame", move ba_commands.jv.bool_v(vis > 0.0))
+    ba_commands.jv.set(mut out, "visible_fraction", move ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(vis)))
+    ba_commands.jv.set(mut out, "frame_coverage", move ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(cov)))
+    if p.bounds is .Some(b) {
+        ba_commands.jv.set(mut out, "bounds", move ba_commands.core.camera.project_helpers.rounded(b))
+        ba_commands.jv.set(mut out, "pixels", move pixels(b, width, height))
+    } else {
+        ba_commands.jv.set(mut out, "bounds", move ba_commands.jv.null_v())
+        ba_commands.jv.set(mut out, "pixels", move ba_commands.jv.null_v())
+    }
+    let cr: Vec<str> = ba_commands.core.camera.project_helpers.Projection.cropped(p)
+    let cr_v: [str] = cr.view_of()
+    ba_commands.jv.set(mut out, "cropped", move ba_commands.jv.str_list_v(cr_v))
+    if row.distance is .Some(d) {
+        ba_commands.jv.set(mut out, "distance", move ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(d)))
+    } else {
+        ba_commands.jv.set(mut out, "distance", move ba_commands.jv.null_v())
+    }
+    if p.depth is .Some(d) {
+        ba_commands.jv.set(mut out, "depth", move ba_commands.core.camera.project_helpers.rounded([d.0, d.1]))
+    } else {
+        ba_commands.jv.set(mut out, "depth", move ba_commands.jv.null_v())
+    }
+    ba_commands.jv.set(mut out, "behind_camera", move ba_commands.jv.bool_v(p.behind))
+    let cl: Vec<str> = ba_commands.core.camera.project_helpers.Projection.clipped(p)
+    let cl_v: [str] = cl.view_of()
+    ba_commands.jv.set(mut out, "clipped", move ba_commands.jv.str_list_v(cl_v))
+    ba_commands.jv.set(mut out, "source", move ba_commands.jv.str_v(row.source))
+    if row.included is .Some(n) {
+        ba_commands.jv.set(mut out, "included_count", move ba_commands.jv.u64_v(n))
+    }
+    if ba_commands.core.camera.project_helpers.Projection.near_bounds_unbounded(p) {
+        ba_commands.jv.set(mut out, "note", move ba_commands.jv.str_v(NEAR_PLANE_NOTE))
+    }
+    out
+}
+
+priv fn append_unique(mut into: Vec<str>, items: [str]) {
+    let n: u64 = items.len()
+    let i: u64 = 0u64
+    while i < n {
+        let item: str = items[i].clone()
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < into.len() {
+            if into[j] == item {
+                found = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !found {
+            into.push(item)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn Summary.add(mut s: Summary, row: Row) {
+    let p: ba_commands.core.camera.project_helpers.Projection = row.proj
+    s.kind = row.kind.clone()
+    s.source = row.source.clone()
+    s.included = row.included
+    let vis: f64 = ba_commands.core.camera.project_helpers.Projection.visible_fraction(p)
+    let in_frame_u: u64 = if vis > 0.0 { 1u64 } else { 0u64 }
+    s.frames_in_frame = s.frames_in_frame + in_frame_u
+    let behind_u: u64 = if p.behind { 1u64 } else { 0u64 }
+    s.frames_behind = s.frames_behind + behind_u
+    s.visible = ba_commands.core.camera.project_helpers.widen(s.visible, vis, vis)
+    let cov: f64 = ba_commands.core.camera.project_helpers.Projection.coverage(p)
+    s.coverage = ba_commands.core.camera.project_helpers.widen(s.coverage, cov, cov)
+    if row.distance is .Some(d) {
+        s.distance = ba_commands.core.camera.project_helpers.widen(s.distance, d, d)
+    }
+    if p.depth is .Some(d) {
+        s.depth = ba_commands.core.camera.project_helpers.widen(s.depth, d.0, d.1)
+    }
+    if p.bounds is .Some(b) {
+        s.bounds = ba_commands.core.camera.project_helpers.union_bounds(s.bounds, b)
+    }
+    let cr: Vec<str> = ba_commands.core.camera.project_helpers.Projection.cropped(p)
+    let cr_v: [str] = cr.view_of()
+    append_unique(mut s.cropped, cr_v)
+    let cl: Vec<str> = ba_commands.core.camera.project_helpers.Projection.clipped(p)
+    let cl_v: [str] = cl.view_of()
+    append_unique(mut s.clipped, cl_v)
+    if ba_commands.core.camera.project_helpers.Projection.near_bounds_unbounded(p) {
+        s.near_note = true
+    }
+}
+
+pub fn Summary.json(s: Summary, name: str, width: i64, height: i64) -> std.json.Value {
+    let out: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "name", move ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut out, "type", move ba_commands.jv.str_v(s.kind))
+    ba_commands.jv.set(mut out, "in_frame", move ba_commands.jv.bool_v(s.frames_in_frame > 0u64))
+    ba_commands.jv.set(mut out, "frames_in_frame", move ba_commands.jv.u64_v(s.frames_in_frame))
+    ba_commands.jv.set(mut out, "frames_behind", move ba_commands.jv.u64_v(s.frames_behind))
+    ba_commands.jv.set(mut out, "visible_fraction", move ba_commands.core.camera.project_helpers.range_json(s.visible))
+    ba_commands.jv.set(mut out, "frame_coverage", move ba_commands.core.camera.project_helpers.range_json(s.coverage))
+    if s.bounds is .Some(b) {
+        ba_commands.jv.set(mut out, "bounds", move ba_commands.core.camera.project_helpers.rounded(b))
+        ba_commands.jv.set(mut out, "pixels", move pixels(b, width, height))
+    } else {
+        ba_commands.jv.set(mut out, "bounds", move ba_commands.jv.null_v())
+        ba_commands.jv.set(mut out, "pixels", move ba_commands.jv.null_v())
+    }
+    let cr: Vec<str> = s.cropped.clone()
+    let cr_v: [str] = cr.view_of()
+    ba_commands.jv.set(mut out, "cropped", move ba_commands.jv.str_list_v(cr_v))
+    ba_commands.jv.set(mut out, "distance", move ba_commands.core.camera.project_helpers.range_json(s.distance))
+    if s.depth is .Some(d) {
+        ba_commands.jv.set(mut out, "depth", move ba_commands.core.camera.project_helpers.rounded([d.0, d.1]))
+    } else {
+        ba_commands.jv.set(mut out, "depth", move ba_commands.jv.null_v())
+    }
+    let cl: Vec<str> = s.clipped.clone()
+    let cl_v: [str] = cl.view_of()
+    ba_commands.jv.set(mut out, "clipped", move ba_commands.jv.str_list_v(cl_v))
+    ba_commands.jv.set(mut out, "source", move ba_commands.jv.str_v(s.source))
+    if s.included is .Some(n) {
+        ba_commands.jv.set(mut out, "included_count", move ba_commands.jv.u64_v(n))
+    }
+    if s.near_note {
+        ba_commands.jv.set(mut out, "note", move ba_commands.jv.str_v(NEAR_PLANE_NOTE))
+    }
+    out
+}
+
+priv fn shot_value_of(row: std.json.Value, key: str, end: str) -> f64 {
+    match ba_commands.jv.f64_at(row, key) {
+        .Some(d) => d,
+        .None => match ba_commands.jv.get(row, key) {
+            .Some(vv) => match ba_commands.jv.f64_at(vv, end) {
+                .Some(d) => d,
+                .None => 0.0,
+            },
+            .None => 0.0,
+        },
+    }
+}
+
+priv fn sort_rows_by_shot(mut rows: Vec<std.json.Value>) {
+    let n: u64 = rows.len()
+    if n <= 1u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let cur: std.json.Value = rows[i].clone()
+        let cur_cov: f64 = shot_value_of(cur, "frame_coverage", "max")
+        let cur_dist: f64 = shot_value_of(cur, "distance", "min")
+        let ins: u64 = i
+        let k: u64 = i
+        while k > 0u64 {
+            k = k - 1u64
+            let prev: std.json.Value = rows[k].clone()
+            let prev_cov: f64 = shot_value_of(prev, "frame_coverage", "max")
+            let prev_dist: f64 = shot_value_of(prev, "distance", "min")
+            let cur_before: bool = cur_cov > prev_cov || (cur_cov == prev_cov && cur_dist < prev_dist)
+            if cur_before {
+                ins = k
+            } else {
+                break
+            }
+        }
+        let k2: u64 = i
+        while k2 > ins {
+            rows[k2] = rows[k2 - 1u64].clone()
+            k2 = k2 - 1u64
+        }
+        rows[ins] = cur
+        i = i + 1u64
+    }
+}
+
+pub fn in_shot(mut rows: Vec<std.json.Value>, params: std.json.Value) -> u64 {
+    let min_cov: f64 = match ba_commands.jv.f64_at(params, "min_coverage") {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+    let kept: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row: std.json.Value = rows[i].clone()
+        let inf: bool = ba_commands.jv.bool_or(row, "in_frame", false)
+        let fc: f64 = shot_value_of(row, "frame_coverage", "max")
+        if inf && fc >= min_cov {
+            kept.push(row)
+        }
+        i = i + 1u64
+    }
+    sort_rows_by_shot(mut kept)
+    let visible: u64 = kept.len()
+    if ba_commands.core.support.i64_param(params, "limit") is .Some(lim) {
+        if lim <= 0i64 {
+            kept.clear()
+        } else {
+            let lim_u: u64 = lim.to_u64()
+            if kept.len() > lim_u {
+                kept.truncate(lim_u)
+            }
+        }
+    }
+    rows.clear()
+    let k: u64 = 0u64
+    while k < kept.len() {
+        rows.push(kept[k].clone())
+        k = k + 1u64
+    }
+    visible
+}
+
+pub fn handle_project(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let listed: Option<Vec<str>> = ba_commands.core.support.str_list(params, "objects")
+    let groups: Vec<(str, str, Vec<str>)> = Vec.new()
+    let wanted: Option<Vec<str>> = listed.clone()
+    let include_children: bool = ba_commands.core.support.bool_param(params, "include_children", false)
+    if include_children {
+        match listed.clone() {
+            .Some(l) => {
+                if l.len() == 0u64 {
+                    return .Err(ba_commands.core.support.validation("include_children needs the objects to project in 'objects'"))
+                }
+                let h: ba_commands.core.geom.select.Hierarchy = ba_commands.core.geom.select.Hierarchy.gather(ctx.engine)?
+                let li: u64 = 0u64
+                while li < l.len() {
+                    let n: str = l[li].clone()
+                    let kind: str = match ba_commands.core.geom.select.Hierarchy.kind(h, n) {
+                        .Some(k) => k.clone(),
+                        .None => "",
+                    }
+                    let mem: Vec<str> = ba_commands.core.geom.select.Hierarchy.members(h, n)
+                    groups.push((n, kind, mem))
+                    li = li + 1u64
+                }
+                wanted = .Some(ba_commands.core.geom.select.expand_members(h, l.view_of()))
+            }
+            .None => {
+                return .Err(ba_commands.core.support.validation("include_children needs the objects to project in 'objects'"))
+            }
+        }
+    }
+
+    let frames: Option<Vec<i64>> = ba_commands.core.geom.select.frames_param(ctx.engine, params)?
+    let exact: bool = ba_commands.core.support.bool_param(params, "exact", false)
+    let per_frame: bool = ba_commands.core.support.bool_param(params, "per_frame", false)
+    let camera: Option<str> = ba_commands.jv.str_at(params, "camera")
+    let evaluated: Vec<i64> = match frames.clone() {
+        .Some(f) => f,
+        .None => {
+            let v: Vec<i64> = Vec.new()
+            v.push(ba_commands.core.camera.project_helpers.current_frame(ctx.engine))
+            v
+        }
+    }
+    let plan: ba_commands.core.camera.project_helpers.Plan = match ba_commands.core.camera.project_helpers.marker_cameras(ctx.engine, params, evaluated.view_of()) {
+        .Some(switches) => ba_commands.core.camera.project_helpers.Plan.switching(switches),
+        .None => ba_commands.core.camera.project_helpers.Plan.single(ctx.engine, camera, frames),
+    }
+    let occ_flag: bool = ba_commands.core.support.bool_param(params, "occlusion", false)
+    let occlusion: Option<i64> = if occ_flag {
+        let occ_res: i64 = match ba_commands.core.support.i64_param(params, "occlusion_resolution") {
+            .Some(r) => r,
+            .None => ba_commands.core.camera.project_helpers.OCCLUSION_RESOLUTION,
+        }
+        .Some(occ_res)
+    } else {
+        .None
+    }
+    let buffer: [u64; 2] = [0u64, 0u64]
+    let range: bool = ba_commands.core.camera.project_helpers.Plan.len(plan) > 1u64
+    let occ_summaries: Vec<ba_commands.core.camera.project_helpers.OccSummary> = Vec.new()
+    let summaries: Vec<(str, Summary)> = Vec.new()
+    let objects: Vec<std.json.Value> = Vec.new()
+    let frame_rows: Vec<std.json.Value> = Vec.new()
+    let cameras: Vec<(str, i64, i64)> = Vec.new()
+
+    let g: ba_commands.core.camera.project_helpers.Gathered = ba_commands.core.camera.project_helpers.gather(
+        mut ctx.engine,
+        plan,
+        wanted,
+        exact,
+        ba_commands.core.camera.project_helpers.Hold.Nothing,
+        { engine, frame =>
+            let name: str = frame.camera_name
+            let cam: ba_commands.core.camera.project_helpers.Camera = frame.camera
+            ba_commands.core.camera.project_helpers.Camera.check_flat(cam, name)?
+            let updated_cams: bool = false
+            if cameras.len() > 0u64 {
+                let li: u64 = cameras.len() - 1u64
+                if cameras[li].0 == name {
+                    let kept_name: str = cameras[li].0.clone()
+                    let kept_start: i64 = cameras[li].1
+                    cameras[li] = (kept_name, kept_start, frame.frame)
+                    updated_cams = true
+                }
+            }
+            if !updated_cams {
+                cameras.push((name.clone(), frame.frame, frame.frame))
+            }
+
+            let projected: Vec<Row> = Vec.new()
+            if groups.len() == 0u64 {
+                let oi: u64 = 0u64
+                while oi < frame.objects.len() {
+                    projected.push(project_object(cam, frame.objects[oi]))
+                    oi = oi + 1u64
+                }
+            } else {
+                let gi: u64 = 0u64
+                while gi < groups.len() {
+                    let gname: str = groups[gi].0.clone()
+                    let gkind: str = groups[gi].1.clone()
+                    let gmem: Vec<str> = groups[gi].2.clone()
+                    let objs: Vec<ba_commands.core.camera.project_helpers.Obj> = Vec.new()
+                    let oi: u64 = 0u64
+                    while oi < frame.objects.len() {
+                        let oname: str = frame.objects[oi].name
+                        let in_g: bool = false
+                        let ki: u64 = 0u64
+                        while ki < gmem.len() {
+                            if gmem[ki] == oname {
+                                in_g = true
+                                break
+                            }
+                            ki = ki + 1u64
+                        }
+                        if in_g {
+                            objs.push(frame.objects[oi].clone())
+                        }
+                        oi = oi + 1u64
+                    }
+                    let objs_v: [ba_commands.core.camera.project_helpers.Obj] = objs.view_of()
+                    projected.push(project_group(cam, gname, gkind, objs_v, exact))
+                    gi = gi + 1u64
+                }
+            }
+
+            let occ_rows: Vec<ba_commands.core.camera.project_helpers.OccRow> = Vec.new()
+            if occlusion is .Some(long_side) {
+                buffer = ba_commands.core.camera.project_helpers.buffer_size(frame.aspect, long_side)
+                let targets: Vec<Vec<str>> = Vec.new()
+                if groups.len() == 0u64 {
+                    let oi: u64 = 0u64
+                    while oi < frame.objects.len() {
+                        let t: Vec<str> = Vec.new()
+                        t.push(frame.objects[oi].name.clone())
+                        targets.push(t)
+                        oi = oi + 1u64
+                    }
+                } else {
+                    let gi: u64 = 0u64
+                    while gi < groups.len() {
+                        targets.push(groups[gi].2.clone())
+                        gi = gi + 1u64
+                    }
+                }
+                let occ_r: Result<Vec<ba_commands.core.camera.project_helpers.OccRow>, ba_protocol.CommandError> = ba_commands.core.camera.project_helpers.measure_occlusion(engine, cam, buffer, targets)
+                match occ_r {
+                    .Ok(v) => occ_rows = v,
+                    .Err(e) => return .Err(e),
+                }
+            }
+
+            let width: i64 = frame.size[0]
+            let height: i64 = frame.size[1]
+            let rows: Vec<std.json.Value> = Vec.new()
+            let i: u64 = 0u64
+            while i < projected.len() {
+                let row: Row = projected[i].clone()
+                let occ_row_opt: Option<ba_commands.core.camera.project_helpers.OccRow> = if i < occ_rows.len() {
+                    .Some(occ_rows[i].clone())
+                } else {
+                    .None
+                }
+                if range {
+                    if summaries.len() <= i {
+                        summaries.push((row.name.clone(), Summary.default_s()))
+                        occ_summaries.push(ba_commands.core.camera.project_helpers.OccSummary.new())
+                    }
+                    let sum_now: Summary = summaries[i].1.clone()
+                    Summary.add(mut sum_now, row)
+                    let sname: str = summaries[i].0.clone()
+                    summaries[i] = (sname, sum_now)
+                    if occ_row_opt is .Some(o) {
+                        let occ_now: ba_commands.core.camera.project_helpers.OccSummary = occ_summaries[i].clone()
+                        ba_commands.core.camera.project_helpers.OccSummary.add(mut occ_now, frame.frame, o)
+                        occ_summaries[i] = occ_now
+                    }
+                }
+                if per_frame || !range {
+                    let j: std.json.Value = row_json(row, width, height)
+                    if occlusion is .Some {
+                        if occ_row_opt is .Some(o) {
+                            ba_commands.jv.set(mut j, "occlusion", move ba_commands.core.camera.project_helpers.OccRow.json(o))
+                        } else {
+                            ba_commands.jv.set(mut j, "occlusion", move ba_commands.jv.null_v())
+                        }
+                    }
+                    rows.push(j)
+                }
+                i = i + 1u64
+            }
+            if per_frame {
+                let entry: std.json.Value = ba_commands.jv.obj()
+                ba_commands.jv.set(mut entry, "frame", move ba_commands.jv.i64_v(frame.frame))
+                ba_commands.jv.set(mut entry, "camera", move ba_commands.jv.str_v(name))
+                let rows_c: Vec<std.json.Value> = rows.clone()
+                ba_commands.jv.set(mut entry, "objects", move ba_commands.jv.list_v(move rows_c))
+                frame_rows.push(entry)
+            }
+            if !range {
+                objects = rows
+            }
+            .Ok(())
+        },
+    )?
+
+    if range {
+        let new_objects: Vec<std.json.Value> = Vec.new()
+        let i: u64 = 0u64
+        while i < summaries.len() && i < occ_summaries.len() {
+            let name: str = summaries[i].0.clone()
+            let s_val: Summary = summaries[i].1.clone()
+            let j: std.json.Value = Summary.json(s_val, name, g.width, g.height)
+            if occlusion is .Some {
+                let occ_now: ba_commands.core.camera.project_helpers.OccSummary = occ_summaries[i].clone()
+                ba_commands.jv.set(mut j, "occlusion", move ba_commands.core.camera.project_helpers.OccSummary.json(occ_now))
+            }
+            new_objects.push(j)
+            i = i + 1u64
+        }
+        objects = new_objects
+    }
+
+    let has_shot: bool = listed is .None
+    let shot_candidates: u64 = 0u64
+    let shot_visible: u64 = 0u64
+    if has_shot {
+        shot_candidates = objects.len()
+        shot_visible = in_shot(mut objects, params)
+        let fi: u64 = 0u64
+        while fi < frame_rows.len() {
+            let fr: std.json.Value = frame_rows[fi].clone()
+            let objs_opt: Option<std.json.Value> = ba_commands.jv.get(fr, "objects")
+            if objs_opt is .Some(objs_v) {
+                let rows_vec: Vec<std.json.Value> = ba_commands.jv.items(objs_v)
+                let _sub: u64 = in_shot(mut rows_vec, params)
+                let fr2: std.json.Value = fr.clone()
+                ba_commands.jv.set(mut fr2, "objects", move ba_commands.jv.list_v(move rows_vec))
+                frame_rows[fi] = fr2
+            }
+            fi = fi + 1u64
+        }
+    }
+
+    let out: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "camera", move ba_commands.jv.str_v(g.camera))
+    let res: Vec<std.json.Value> = Vec.new()
+    res.push(ba_commands.jv.i64_v(g.width))
+    res.push(ba_commands.jv.i64_v(g.height))
+    ba_commands.jv.set(mut out, "resolution", move ba_commands.jv.list_v(move res))
+    let frame_start: i64 = if g.frames.len() > 0u64 { g.frames[0u64].frame } else { 0i64 }
+    let frame_end: i64 = if g.frames.len() > 0u64 { g.frames[g.frames.len() - 1u64].frame } else { 0i64 }
+    ba_commands.jv.set(mut out, "frame_start", move ba_commands.jv.i64_v(frame_start))
+    ba_commands.jv.set(mut out, "frame_end", move ba_commands.jv.i64_v(frame_end))
+    ba_commands.jv.set(mut out, "frame_count", move ba_commands.jv.u64_v(g.frames.len()))
+    ba_commands.jv.set(mut out, "objects", move ba_commands.jv.list_v(move objects))
+
+    if g.frames.len() > 0u64 {
+        let ci: std.json.Value = g.frames[0u64].camera_info.clone()
+        ba_commands.jv.set(mut out, "camera_info", move ci)
+    }
+    if has_shot {
+        ba_commands.jv.set(mut out, "candidates", move ba_commands.jv.u64_v(shot_candidates))
+        ba_commands.jv.set(mut out, "visible_count", move ba_commands.jv.u64_v(shot_visible))
+    }
+    if cameras.len() > 1u64 {
+        let cam_arr: Vec<std.json.Value> = Vec.new()
+        let ci: u64 = 0u64
+        while ci < cameras.len() {
+            let o: std.json.Value = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "camera", move ba_commands.jv.str_v(cameras[ci].0.clone()))
+            ba_commands.jv.set(mut o, "frame_start", move ba_commands.jv.i64_v(cameras[ci].1))
+            ba_commands.jv.set(mut o, "frame_end", move ba_commands.jv.i64_v(cameras[ci].2))
+            cam_arr.push(o)
+            ci = ci + 1u64
+        }
+        ba_commands.jv.set(mut out, "cameras", move ba_commands.jv.list_v(move cam_arr))
+    }
+    if per_frame {
+        ba_commands.jv.set(mut out, "per_frame", move ba_commands.jv.list_v(move frame_rows))
+    }
+    if occlusion is .Some {
+        let buf_arr: Vec<std.json.Value> = Vec.new()
+        buf_arr.push(ba_commands.jv.u64_v(buffer[0]))
+        buf_arr.push(ba_commands.jv.u64_v(buffer[1]))
+        ba_commands.jv.set(mut out, "occlusion_buffer", move ba_commands.jv.list_v(move buf_arr))
+    }
+    if !exact {
+        let objs_v: Option<std.json.Value> = ba_commands.jv.get(out, "objects")
+        if objs_v is .Some(ov) {
+            let items: Vec<std.json.Value> = ba_commands.jv.items(ov)
+            if items.len() > 0u64 {
+                ba_commands.jv.set(mut out, "hint", move ba_commands.jv.str_v("Bounding-box corners: exact=true projects the evaluated mesh vertices for tight bounds (as camera.fit exact=true measures)."))
+            }
+        }
+    }
+    .Ok(out)
+}

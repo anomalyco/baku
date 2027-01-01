@@ -1,0 +1,359 @@
+namespace ba_scene_graph
+
+// Same read API on persistent CAS and validated snapshots. Numeric streams
+// remain little-endian. Mirrors crates/ba-scene-graph/src/view.rs.
+
+pub struct MeshView {
+    pub record: MeshRecord = MeshRecord {}
+    pub positions: Vec<[u8; 12]> = Vec.new<[u8; 12]>()
+    pub indices: Vec<[u8; 12]> = Vec.new<[u8; 12]>()
+    pub normals: Option<Vec<[u8; 12]>> = .None
+    pub uv: Option<Vec<[u8; 8]>> = .None
+    pub tri_material: Vec<[u8; 4]> = Vec.new<[u8; 4]>()
+    pub tri_flags: Vec<u8> = Vec.new<u8>()
+    pub slots: Vec<[u8; 16]> = Vec.new<[u8; 16]>()
+}
+
+priv fn vw_decode_f32_at(bs: [u8], at: u64) -> Option<f32> {
+    if at + 4u64 > bs.len() {
+        return .None
+    }
+    let bits = std.bytes.load_u32_le(bs, at)
+    if bits == 0x80000000u32 {
+        return .None
+    }
+    let f = std.f32.from_bits(bits)
+    if !std.f32.is_finite(f) {
+        return .None
+    }
+    .Some(f)
+}
+
+pub fn MeshView.position(v: MeshView, index: u64) -> Option<[f32; 3]> {
+    if index >= v.positions.len() {
+        return .None
+    }
+    let row = v.positions[index]
+    let x = match vw_decode_f32_at(row, 0u64) { .Some(x) => x, .None => return .None }
+    let y = match vw_decode_f32_at(row, 4u64) { .Some(x) => x, .None => return .None }
+    let z = match vw_decode_f32_at(row, 8u64) { .Some(x) => x, .None => return .None }
+    .Some([x, y, z])
+}
+
+pub fn MeshView.triangle(v: MeshView, index: u64) -> Option<[u32; 3]> {
+    if index >= v.indices.len() {
+        return .None
+    }
+    let row = v.indices[index]
+    .Some([std.bytes.load_u32_le(row, 0u64), std.bytes.load_u32_le(row, 4u64), std.bytes.load_u32_le(row, 8u64)])
+}
+
+priv fn vw_rows12(bs: [u8]) -> Option<Vec<[u8; 12]>> {
+    if bs.len() % 12u64 != 0u64 {
+        return .None
+    }
+    let n = bs.len() / 12u64
+    let out = Vec.with_capacity<[u8; 12]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let row: [u8; 12] = [0u8; 12]
+        let j: u64 = 0u64
+        while j < 12u64 {
+            row[j] = bs[i * 12u64 + j]
+            j = j + 1u64
+        }
+        out.push(row)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn vw_rows8(bs: [u8]) -> Option<Vec<[u8; 8]>> {
+    if bs.len() % 8u64 != 0u64 {
+        return .None
+    }
+    let n = bs.len() / 8u64
+    let out = Vec.with_capacity<[u8; 8]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let row: [u8; 8] = [0u8; 8]
+        let j: u64 = 0u64
+        while j < 8u64 {
+            row[j] = bs[i * 8u64 + j]
+            j = j + 1u64
+        }
+        out.push(row)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn vw_rows4(bs: [u8]) -> Option<Vec<[u8; 4]>> {
+    if bs.len() % 4u64 != 0u64 {
+        return .None
+    }
+    let n = bs.len() / 4u64
+    let out = Vec.with_capacity<[u8; 4]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let row: [u8; 4] = [0u8; 4]
+        let j: u64 = 0u64
+        while j < 4u64 {
+            row[j] = bs[i * 4u64 + j]
+            j = j + 1u64
+        }
+        out.push(row)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn vw_rows16(bs: [u8]) -> Option<Vec<[u8; 16]>> {
+    if bs.len() % 16u64 != 0u64 {
+        return .None
+    }
+    let n = bs.len() / 16u64
+    let out = Vec.with_capacity<[u8; 16]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let row: [u8; 16] = [0u8; 16]
+        let j: u64 = 0u64
+        while j < 16u64 {
+            row[j] = bs[i * 16u64 + j]
+            j = j + 1u64
+        }
+        out.push(row)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn vw_lookup(bytes: [u8], id: [u8; 16]) -> Option<[u8; 32]> {
+    if bytes.len() % 48u64 != 0u64 {
+        return .None
+    }
+    let rows = bytes.len() / 48u64
+    let i: u64 = 0u64
+    while i < rows {
+        let same = true
+        let j: u64 = 0u64
+        while j < 16u64 {
+            if bytes[i * 48u64 + j] != id[j] {
+                same = false
+                break
+            }
+            j = j + 1u64
+        }
+        if same {
+            let out: [u8; 32] = [0u8; 32]
+            let k: u64 = 0u64
+            while k < 32u64 {
+                out[k] = bytes[i * 48u64 + 16u64 + k]
+                k = k + 1u64
+            }
+            return .Some(out)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn vw_trap_root() -> Root {
+    let xs: Vec<Root> = []
+    xs[0u64]
+}
+
+priv fn vw_trap_world() -> World {
+    let xs: Vec<World> = []
+    xs[0u64]
+}
+
+priv fn vw_trap_render() -> RenderSettings {
+    let xs: Vec<RenderSettings> = []
+    xs[0u64]
+}
+
+priv fn vw_trap_color() -> ColorConfig {
+    let xs: Vec<ColorConfig> = []
+    xs[0u64]
+}
+
+pub fn Snapshot.root_record(s: Snapshot) -> Root {
+    let bytes = match s.bytes(s.root) {
+        .Some(v) => v,
+        .None => return vw_trap_root(),
+    }
+    match Root.decode(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => vw_trap_root(),
+    }
+}
+
+pub fn Snapshot.entity(s: Snapshot, id: [u8; 16]) -> Option<Entity> {
+    let root = s.root_record()
+    let pages = s.bytes(root.pages)?
+    if pages.len() < 8192u64 {
+        return .None
+    }
+    let off = id[0].to_u64() * 32u64
+    let dh: [u8; 32] = [0u8; 32]
+    let k: u64 = 0u64
+    while k < 32u64 {
+        dh[k] = pages[off + k]
+        k = k + 1u64
+    }
+    let dir = s.bytes(dh)?
+    let eh = vw_lookup(dir.view_of(), id)?
+    let eb = s.bytes(eh)?
+    match Entity.decode(eb.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Snapshot.mesh(s: Snapshot, id: [u8; 16]) -> Option<MeshRecord> {
+    let root = s.root_record()
+    let geom = s.bytes(root.geometry)?
+    let mh = vw_lookup(geom.view_of(), id)?
+    let mb = s.bytes(mh)?
+    match MeshRecord.decode(mb.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Snapshot.mesh_view(s: Snapshot, id: [u8; 16]) -> Option<MeshView> {
+    let m = s.mesh(id)?
+    let pb = s.bytes(m.positions)?
+    let ib = s.bytes(m.indices)?
+    let tmb = s.bytes(m.tri_material)?
+    let tfb = s.bytes(m.tri_flags)?
+    let slb = s.bytes(m.slots)?
+    let positions = match vw_rows12(pb.view_of()) { .Some(v) => v, .None => return .None }
+    let indices = match vw_rows12(ib.view_of()) { .Some(v) => v, .None => return .None }
+    let tri_material = match vw_rows4(tmb.view_of()) { .Some(v) => v, .None => return .None }
+    let tri_flags = tfb
+    let slots = match vw_rows16(slb.view_of()) { .Some(v) => v, .None => return .None }
+    let normals: Option<Vec<[u8; 12]>> = .None
+    match s.bytes(m.normals) {
+        .Some(nb) => {
+            normals = match vw_rows12(nb.view_of()) {
+                .Some(v) => .Some(v),
+                .None => return .None,
+            }
+        }
+        .None => {}
+    }
+    let uv: Option<Vec<[u8; 8]>> = .None
+    match s.bytes(m.uv) {
+        .Some(ub) => {
+            uv = match vw_rows8(ub.view_of()) {
+                .Some(v) => .Some(v),
+                .None => return .None,
+            }
+        }
+        .None => {}
+    }
+    .Some(MeshView {
+        record: m,
+        positions: positions,
+        indices: indices,
+        normals: normals,
+        uv: uv,
+        tri_material: tri_material,
+        tri_flags: tri_flags,
+        slots: slots,
+    })
+}
+
+pub fn Snapshot.material(s: Snapshot, id: [u8; 16]) -> Option<MaterialGraph> {
+    let root = s.root_record()
+    let dir = s.bytes(root.materials)?
+    let mh = vw_lookup(dir.view_of(), id)?
+    let graph = s.bytes(mh)?
+    if graph.len() < 64u64 {
+        return .None
+    }
+    let sh: [u8; 32] = [0u8; 32]
+    let k: u64 = 0u64
+    while k < 32u64 {
+        sh[k] = graph[32u64 + k]
+        k = k + 1u64
+    }
+    let strings = s.bytes(sh)?
+    match MaterialGraph.decode(graph.view_of(), strings.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Snapshot.camera(s: Snapshot, id: [u8; 16]) -> Option<Camera> {
+    let root = s.root_record()
+    let dir = s.bytes(root.cameras)?
+    let ch = vw_lookup(dir.view_of(), id)?
+    let cb = s.bytes(ch)?
+    match Camera.decode(cb.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Snapshot.light(s: Snapshot, id: [u8; 16]) -> Option<Light> {
+    let root = s.root_record()
+    let dir = s.bytes(root.lights)?
+    let lh = vw_lookup(dir.view_of(), id)?
+    let lb = s.bytes(lh)?
+    match Light.decode(lb.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Snapshot.world(s: Snapshot) -> World {
+    let root = s.root_record()
+    let bytes = match s.bytes(root.world) {
+        .Some(v) => v,
+        .None => return vw_trap_world(),
+    }
+    match World.decode(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => vw_trap_world(),
+    }
+}
+
+pub fn Snapshot.render_settings(s: Snapshot) -> RenderSettings {
+    let root = s.root_record()
+    let bytes = match s.bytes(root.render) {
+        .Some(v) => v,
+        .None => return vw_trap_render(),
+    }
+    match RenderSettings.decode(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => vw_trap_render(),
+    }
+}
+
+pub fn Snapshot.color_config(s: Snapshot) -> ColorConfig {
+    let root = s.root_record()
+    let bytes = match s.bytes(root.color) {
+        .Some(v) => v,
+        .None => return vw_trap_color(),
+    }
+    match ColorConfig.decode(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => vw_trap_color(),
+    }
+}
+
+pub fn Snapshot.asset(s: Snapshot, id: [u8; 16]) -> Option<Vec<u8>> {
+    let root = s.root_record()
+    let dir = s.bytes(root.assets)?
+    let ah = vw_lookup(dir.view_of(), id)?
+    s.bytes(ah)
+}
+
+pub fn Snapshot.with_revision(s: Snapshot, revision: u64) -> Result<Snapshot, BsgError> {
+    let empty: Vec<SceneOp> = []
+    let triple = s.apply(revision, empty.view_of())?
+    .Ok(triple.0)
+}

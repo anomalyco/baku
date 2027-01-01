@@ -1,0 +1,1580 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/mod.rs: on-demand Baku Agent
+// Eval Suite CLI parsing, remote/local binary resolution, suite execution,
+// concurrent trial scheduling and Judge Pack generation.
+
+@derive(Copy, Eq, Show)
+pub enum EvalMode {
+    Agent
+    OpenCode
+    OracleSmoke
+}
+
+pub fn EvalMode.as_str(m: EvalMode) -> str {
+    match m {
+        .Agent => "agent",
+        .OpenCode => "opencode",
+        .OracleSmoke => "oracle-smoke",
+    }
+}
+
+pub struct EvalArgs {
+    pub list: bool
+    pub all: bool
+    pub tasks: Vec<str>
+    pub mode: Option<EvalMode>
+    pub matrix_path: Option<str>
+    pub models: Vec<str>
+    pub trials: Option<u64>
+    pub n_concurrent: Option<u64>
+    pub agent_cmd: Option<str>
+    pub opencode_bin: Option<str>
+    pub compare: Option<(str, str)>
+    pub out_md: Option<str>
+    pub out_dir: Option<str>
+    pub stage_out: Option<str>
+    pub ba_bin: Option<str>
+    pub daemon_bin: Option<str>
+    pub skill_path: Option<str>
+    pub device: str
+    pub device_explicit: bool
+    pub timeout_secs: u64
+    pub timeout_explicit: bool
+    pub label: Option<str>
+    pub keep: bool
+    pub help: bool
+}
+
+pub fn EvalArgs.default() -> EvalArgs {
+    EvalArgs {
+        list: false,
+        all: false,
+        tasks: Vec.new<str>(),
+        mode: .None,
+        matrix_path: .None,
+        models: Vec.new<str>(),
+        trials: .None,
+        n_concurrent: .None,
+        agent_cmd: .None,
+        opencode_bin: .None,
+        compare: .None,
+        out_md: .None,
+        out_dir: .None,
+        stage_out: .None,
+        ba_bin: .None,
+        daemon_bin: .None,
+        skill_path: .None,
+        device: "CPU",
+        device_explicit: false,
+        timeout_secs: 600u64,
+        timeout_explicit: false,
+        label: .None,
+        keep: false,
+        help: false,
+    }
+}
+
+pub fn eval_usage() -> str {
+    r#"ba-bench eval - on-demand Baku Agent Eval Suite (TOML + Markdown + Stage HTML, zero JSON)
+
+USAGE:
+    ba-bench eval --list
+    ba-bench eval (--task <id> | --all) --mode oracle-smoke [OPTIONS]
+    ba-bench eval (--task <id> | --all) --matrix <matrix.toml> [--trials N] [OPTIONS]
+    ba-bench eval (--task <id> | --all) --model <provider/model#variant> [--model ...] [--trials N] [OPTIONS]
+    ba-bench eval (--task <id> | --all) --mode agent --agent-cmd CMD [OPTIONS]
+    ba-bench eval --compare <baseline.toml> <candidate.toml> [--out-md PATH]
+
+OPTIONS:
+    --list                 list all 21 available eval tasks and exit
+    --task ID              run one task (repeatable)
+    --all                  run all 21 eval tasks
+    --mode MODE            `oracle-smoke`, `opencode`, or `agent`
+                           (defaults to `opencode` when --model or --matrix is given)
+    --matrix PATH          TOML model matrix (see crates/ba-bench/eval-matrix.toml)
+    --model ID             OpenCode `provider/model#variant` (repeatable; extends --matrix)
+    --trials N             trials per (model, task) for pass@k / pass^k (default: 1 or matrix)
+    --n-concurrent N       parallel trials on CPU (default: 1; forced to 1 on GPU)
+    --opencode PATH        path to `opencode` binary (default: $OPENCODE_BIN, PATH, ~/.opencode/bin/opencode)
+    --agent-cmd CMD        custom shell command for `--mode agent` (receives PROMPT.md on stdin;
+                           supports {prompt_file}, {work_dir}, {task}, {model}, {trial})
+    --compare BASE CAND    diff two TOML scorecards side-by-side (Markdown)
+    --out-md PATH          also write --compare Markdown output to PATH
+    --out-dir DIR          Judge Pack output dir (scorecard.toml, summary.md, judge_brief.md, proof/)
+    --stage-out DIR        also write the Stage HTML proof sheet (index.html + media/) to DIR
+    --ba PATH              path to `ba` binary (default: $BAKU_BIN or `ba` on PATH)
+    --daemon PATH          path to `ba-daemon` (default: $BAKU_DAEMON_BIN or sibling of `ba`)
+    --skill PATH           path to SKILL.md copied into each workspace
+    --device DEV           Cycles device: CPU or GPU (default: CPU)
+    --timeout-secs N       per-trial timeout in seconds (default: 600)
+    --label NAME           label recorded in scorecard.toml
+    --keep                 keep isolated BAKU_RUNTIME_DIR and TMPDIR after cleanup
+    -h, --help             show this help
+"#
+}
+
+priv fn em_write_out(s: str) -> () needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    let _ = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn em_write_text_ignore(path: str, text: str) -> () needs { std.sys.Fs } {
+    let _ = try {
+        fs_write_text(path, text)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+priv fn em_remove_tree_ignore(path: str) -> () needs { std.sys.Fs } {
+    fs_remove_tree(path)
+}
+
+priv fn em_mkdir_ignore(path: str) -> () needs { std.sys.Fs } {
+    let _ = try {
+        fs_mkdir_all(path)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+priv fn em_split_eq(arg: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    let found = false
+    while i < arg.len() {
+        if arg.byte(i) == 61u8 {
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .None
+    }
+    .Some((arg[0u64..i].clone(), arg[i + 1u64..arg.len()].clone()))
+}
+
+priv fn em_is_value_flag(arg: str) -> bool {
+    if arg == "--task" { return true }
+    if arg == "--mode" { return true }
+    if arg == "--matrix" { return true }
+    if arg == "--model" { return true }
+    if arg == "--trials" { return true }
+    if arg == "--n-concurrent" { return true }
+    if arg == "--agent-cmd" { return true }
+    if arg == "--opencode" { return true }
+    if arg == "--out-md" { return true }
+    if arg == "--out-dir" { return true }
+    if arg == "--stage-out" { return true }
+    if arg == "--ba" { return true }
+    if arg == "--daemon" { return true }
+    if arg == "--skill" { return true }
+    if arg == "--device" { return true }
+    if arg == "--timeout-secs" { return true }
+    if arg == "--label" { return true }
+    false
+}
+
+priv fn em_parse_mode(s: str) -> EvalMode fails { BenchError } {
+    if s == "agent" {
+        return EvalMode.Agent
+    }
+    if s == "opencode" {
+        return EvalMode.OpenCode
+    }
+    if s == "oracle-smoke" {
+        return EvalMode.OracleSmoke
+    }
+    fail berr("--mode expects `oracle-smoke`, `opencode`, or `agent`, got ${str_debug(s)}")
+}
+
+priv fn em_parse_timeout(s: str) -> u64 fails { BenchError } {
+    let n_opt = parse_u64_opt(s)
+    if n_opt is .None {
+        fail berr("--timeout-secs expects a positive integer, got ${str_debug(s)}")
+    }
+    let n: u64 = n_opt ?? 0u64
+    if n == 0u64 {
+        fail berr("--timeout-secs must be >= 1")
+    }
+    n
+}
+
+priv fn em_parse_pos_u64(flag: str, s: str) -> u64 fails { BenchError } {
+    let n_opt = parse_u64_opt(s)
+    if n_opt is .None {
+        fail berr("${flag} expects a positive integer, got ${str_debug(s)}")
+    }
+    let n: u64 = n_opt ?? 0u64
+    if n == 0u64 {
+        fail berr("${flag} must be >= 1")
+    }
+    n
+}
+
+priv fn em_apply_kv(mut args: EvalArgs, key: str, val: str) -> () fails { BenchError } {
+    if key == "--task" {
+        args.tasks.push(val.clone())
+    } else if key == "--mode" {
+        args.mode = .Some(em_parse_mode(val)?)
+    } else if key == "--matrix" {
+        args.matrix_path = .Some(val.clone())
+    } else if key == "--model" {
+        let t = std.text.trim(val)
+        if t.len() == 0u64 {
+            fail berr("--model must not be empty")
+        }
+        args.models.push(t.clone())
+    } else if key == "--trials" {
+        args.trials = .Some(em_parse_pos_u64("--trials", val)?)
+    } else if key == "--n-concurrent" {
+        args.n_concurrent = .Some(em_parse_pos_u64("--n-concurrent", val)?)
+    } else if key == "--agent-cmd" {
+        args.agent_cmd = .Some(val.clone())
+    } else if key == "--opencode" {
+        args.opencode_bin = .Some(val.clone())
+    } else if key == "--out-md" {
+        args.out_md = .Some(val.clone())
+    } else if key == "--out-dir" {
+        args.out_dir = .Some(val.clone())
+    } else if key == "--stage-out" {
+        args.stage_out = .Some(val.clone())
+    } else if key == "--ba" {
+        args.ba_bin = .Some(val.clone())
+    } else if key == "--daemon" {
+        args.daemon_bin = .Some(val.clone())
+    } else if key == "--skill" {
+        args.skill_path = .Some(val.clone())
+    } else if key == "--device" {
+        args.device = std.text.ascii_upper_str(val)
+        args.device_explicit = true
+    } else if key == "--timeout-secs" {
+        args.timeout_secs = em_parse_timeout(val)?
+        args.timeout_explicit = true
+    } else if key == "--label" {
+        args.label = .Some(val.clone())
+    } else {
+        fail berr("unknown eval argument ${str_debug(key)}; run `ba-bench eval --help`")
+    }
+}
+
+pub fn eval_parse(raw: [str]) -> EvalArgs fails { BenchError } {
+    let args = EvalArgs.default()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i].clone()
+        let eqp = em_split_eq(arg)
+        let handled_kv = false
+        if eqp is .Some(pair) {
+            let (k, v) = pair
+            if std.text.starts_with(k, "--") {
+                em_apply_kv(mut args, k, v)?
+                i = i + 1u64
+                handled_kv = true
+            }
+        }
+        if handled_kv {
+            continue
+        }
+        if arg == "--help" || arg == "-h" {
+            args.help = true
+        } else if arg == "--list" {
+            args.list = true
+        } else if arg == "--all" {
+            args.all = true
+        } else if arg == "--keep" {
+            args.keep = true
+        } else if arg == "--compare" {
+            if i + 1u64 >= raw.len() {
+                fail berr("--compare needs <baseline.toml> <candidate.toml>")
+            }
+            if i + 2u64 >= raw.len() {
+                fail berr("--compare needs <baseline.toml> <candidate.toml>")
+            }
+            let base: str = raw[i + 1u64].clone()
+            let cand: str = raw[i + 2u64].clone()
+            args.compare = .Some((base, cand))
+            i = i + 2u64
+        } else if em_is_value_flag(arg) {
+            if i + 1u64 >= raw.len() {
+                fail berr("${arg} needs a value")
+            }
+            let v: str = raw[i + 1u64].clone()
+            em_apply_kv(mut args, arg, v)?
+            i = i + 1u64
+        } else {
+            fail berr("unknown eval argument ${str_debug(arg)}; run `ba-bench eval --help`")
+        }
+        i = i + 1u64
+    }
+
+    if args.help || args.list || args.compare.is_some() {
+        return args
+    }
+    if !args.all && args.tasks.len() == 0u64 {
+        fail berr("specify --task <id>, --all, --list, or --compare")
+    }
+    if args.all && args.tasks.len() > 0u64 {
+        fail berr("--all and --task are mutually exclusive")
+    }
+    for id in args.tasks {
+        if find_task(id) is .None {
+            fail berr("unknown task ${str_debug(id)}; run `ba-bench eval --list`")
+        }
+    }
+    if args.mode is .None && (args.matrix_path.is_some() || args.models.len() > 0u64) {
+        args.mode = .Some(EvalMode.OpenCode)
+    }
+    if args.mode is .None {
+        fail berr("--mode <oracle-smoke|opencode|agent> (or --model / --matrix) is required")
+    }
+    let mode: EvalMode = args.mode ?? EvalMode.Agent
+    if mode == EvalMode.Agent {
+        let has_agent_cmd = false
+        if args.agent_cmd is .Some(s) {
+            if std.text.trim(s).len() > 0u64 {
+                has_agent_cmd = true
+            }
+        }
+        if !has_agent_cmd {
+            fail berr("--mode agent requires --agent-cmd \"...\"")
+        }
+    }
+    if mode == EvalMode.OpenCode && args.matrix_path.is_none() && args.models.len() == 0u64 {
+        fail berr("--mode opencode requires --model <id> or --matrix <file.toml>")
+    }
+    args
+}
+
+priv fn em_rel_to(base: str, p: str) -> str {
+    path_rel(base, p)
+}
+
+priv fn em_u32_vec_debug(xs: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${xs[i]}")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn em_sort_dedup_u32(mut xs: Vec<u32>) -> Vec<u32> {
+    let n = xs.len()
+    let k: u64 = 1u64
+    while k < n {
+        let key = xs[k]
+        let j: u64 = k
+        let go = true
+        while j > 0u64 && go {
+            if xs[j - 1u64] > key {
+                xs[j] = xs[j - 1u64]
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        xs[j] = key
+        k = k + 1u64
+    }
+    let out = Vec.new<u32>()
+    for x in xs {
+        if out.len() == 0u64 || out[out.len() - 1u64] != x {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn em_sort_dedup_str(mut xs: Vec<str>) -> Vec<str> {
+    sort_strings(mut xs)
+    let out = Vec.new<str>()
+    for s in xs {
+        if out.len() == 0u64 || out[out.len() - 1u64] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn em_merge_leaks(a: DaemonLeakSummary, b: DaemonLeakSummary) -> DaemonLeakSummary {
+    let pids = Vec.new<u32>()
+    for p in a.leaked_pids {
+        pids.push(p)
+    }
+    for p in b.leaked_pids {
+        pids.push(p)
+    }
+    let workers = Vec.new<u32>()
+    for p in a.leaked_worker_pids {
+        workers.push(p)
+    }
+    for p in b.leaked_worker_pids {
+        workers.push(p)
+    }
+    let sockets = Vec.new<str>()
+    for s in a.leaked_sockets {
+        sockets.push(s.clone())
+    }
+    for s in b.leaked_sockets {
+        sockets.push(s.clone())
+    }
+    let sp = em_sort_dedup_u32(mut pids)
+    let sw = em_sort_dedup_u32(mut workers)
+    let ss = em_sort_dedup_str(mut sockets)
+    let clean = sp.len() == 0u64 && sw.len() == 0u64 && ss.len() == 0u64
+    DaemonLeakSummary {
+        clean: clean,
+        leaked_pids: sp,
+        leaked_worker_pids: sw,
+        leaked_sockets: ss,
+    }
+}
+
+priv fn em_find_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if env_var("PATH") is .Some(path_var) {
+        for dir in path_split_list(path_var) {
+            let cand = path_join(dir, name)
+            if fs_is_file(cand.clone()) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+priv fn em_abs_bin_path(p: str) -> str needs { std.sys.Fs, BenchOs } {
+    if path_is_abs(p) {
+        return p.clone()
+    }
+    let canon = try {
+        path_canonical(p)?
+    } catch {
+        BenchError { .. } => path_join(fs_cwd(), p)
+    }
+    canon
+}
+
+priv fn em_resolve_ba_bin(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, BenchOs } fails { BenchError } {
+    if explicit is .Some(p) {
+        if fs_is_file(p) {
+            return em_abs_bin_path(p)
+        }
+        fail berr("--ba binary not found: ${p}")
+    }
+    if env_var_non_empty("BAKU_BIN") is .Some(ep) {
+        if fs_is_file(ep) {
+            return em_abs_bin_path(ep)
+        }
+    }
+    let ba_name = "ba${exe_suffix()}"
+    if em_find_on_path(ba_name) is .Some(p) {
+        return em_abs_bin_path(p)
+    }
+    fail berr("could not find `ba` on PATH (pass --ba PATH)")
+}
+
+priv fn em_resolve_daemon_bin(explicit: Option<str>, ba_bin: str) -> str needs { std.sys.Env, std.sys.Fs, BenchOs } fails { BenchError } {
+    if explicit is .Some(p) {
+        if fs_is_file(p) {
+            return em_abs_bin_path(p)
+        }
+        fail berr("--daemon binary not found: ${p}")
+    }
+    if env_var_non_empty("BAKU_DAEMON_BIN") is .Some(ep) {
+        if fs_is_file(ep) {
+            return em_abs_bin_path(ep)
+        }
+    }
+    let canon = try {
+        path_canonical(ba_bin)?
+    } catch {
+        BenchError { .. } => ba_bin.clone()
+    }
+    let daemon_name = "ba-daemon${exe_suffix()}"
+    if path_parent(canon) is .Some(dir) {
+        let sibling = path_join(dir, daemon_name)
+        if fs_is_file(sibling) {
+            return em_abs_bin_path(sibling)
+        }
+    }
+    if em_find_on_path(daemon_name) is .Some(p) {
+        return em_abs_bin_path(p)
+    }
+    fail berr("could not find `ba-daemon` beside `ba` or on PATH (pass --daemon PATH)")
+}
+
+priv fn em_resolve_skill_path(explicit: Option<str>, ba_bin: str) -> Option<str> needs { std.sys.Fs } {
+    if explicit is .Some(p) {
+        if fs_is_file(p) {
+            return .Some(p.clone())
+        }
+        return .None
+    }
+    let canon = try {
+        path_canonical(ba_bin)?
+    } catch {
+        BenchError { .. } => ba_bin.clone()
+    }
+    if path_parent(canon) is .Some(p1) {
+        if path_parent(p1) is .Some(prefix) {
+            let c1 = path_join(prefix.clone(), "skills/baku/SKILL.md")
+            if fs_is_file(c1.clone()) {
+                return .Some(c1)
+            }
+            let c2 = path_join(prefix, "bindings/blood/SKILL.md")
+            if fs_is_file(c2.clone()) {
+                return .Some(c2)
+            }
+        }
+    }
+    let r1 = "bindings/blood/SKILL.md"
+    if fs_is_file(r1.clone()) {
+        return .Some(r1)
+    }
+    let r2 = ".opencode/skills/baku/SKILL.md"
+    if fs_is_file(r2.clone()) {
+        return .Some(r2)
+    }
+    .None
+}
+
+priv fn em_query_ba_version(ba_bin: str) -> str needs { BenchOs } {
+    let spec = CmdSpec.new(ba_bin).arg("--version")
+    let out = try {
+        os_run_output(spec, .None)?
+    } catch {
+        BenchError { .. } => return "unknown"
+    }
+    let (code, out_b, _err_b) = out
+    if code == 0i32 {
+        let text = std.text.from_utf8_lossy(out_b.view_of())
+        let trimmed = std.text.trim(text)
+        if trimmed.len() > 0u64 {
+            return trimmed.clone()
+        }
+    }
+    "unknown"
+}
+
+priv struct EmPrepared {
+    pub ok: bool
+    pub error_kind: str
+    pub error_msg: str
+    pub ctx: TaskContext
+    pub guard: FixtureGuard
+    pub transcript_path: str
+    pub prompt_file: str
+    pub prompt_text: str
+    pub archived_work_dir: str
+    pub runtime_dir: str
+    pub tmp_dir: str
+}
+
+priv struct EmTrialExec {
+    pub job: TrialJob
+    pub prepared: EmPrepared
+    pub outcome: AgentRunOutcome
+    pub wall_ms: u64
+    pub efficiency: EfficiencyMetrics
+    pub friction: Vec<FrictionEvent>
+    pub daemon_leak: DaemonLeakSummary
+    pub extra_oracles: Vec<OracleCheck>
+}
+
+priv struct EmWorkerOutcome {
+    pub efficiency: EfficiencyMetrics
+    pub friction: Vec<FrictionEvent>
+    pub daemon_leak: DaemonLeakSummary
+    pub extra_oracles: Vec<OracleCheck>
+}
+
+priv struct TrialJob {
+    pub job_idx: u64
+    pub model: ModelSpec
+    pub spec: TaskSpec
+    pub trial: u64
+}
+
+priv struct SuiteEnv {
+    pub mode: EvalMode
+    pub run_dir: str
+    pub relocate_work: bool
+    pub ba_bin: str
+    pub daemon_bin: str
+    pub opencode_bin: Option<str>
+    pub skill_path: Option<str>
+    pub agent_cmd: Option<str>
+    pub device: str
+    pub default_timeout_secs: u64
+    pub keep: bool
+}
+
+priv fn em_empty_outcome() -> AgentRunOutcome {
+    AgentRunOutcome {
+        exit_code: .None,
+        timed_out: false,
+        transcript: "",
+        telemetry: .None,
+        opencode_jsonl_path: .None,
+        pgid: .None,
+        child: .None,
+    }
+}
+
+priv fn em_prepare_trial(job: TrialJob, env: SuiteEnv) -> EmPrepared needs { std.sys.Env, std.sys.Fs, BenchOs } {
+    let mslug = slugify(job.model.id)
+    let trials_dir = path_join(env.run_dir.clone(), "trials")
+    let model_dir = path_join(trials_dir, mslug)
+    let spec_dir = path_join(model_dir, job.spec.id)
+    let task_dir = path_join(spec_dir, "t${job.trial}")
+    let archived_work_dir = path_join(task_dir.clone(), "work")
+    let pid = os_getpid()
+    let temp_base = fs_temp_dir()
+    let exec_work_dir = if env.relocate_work {
+        path_join(temp_base.clone(), "ba-ew-${pid}-${job.job_idx}")
+    } else {
+        archived_work_dir.clone()
+    }
+    let runtime_dir = path_join(temp_base.clone(), "ba-ev-${pid}-${job.job_idx}")
+    let tmp_dir = path_join(temp_base, "ba-et-${pid}-${job.job_idx}")
+    em_remove_tree_ignore(runtime_dir.clone())
+    em_remove_tree_ignore(tmp_dir.clone())
+    if env.relocate_work {
+        em_remove_tree_ignore(exec_work_dir.clone())
+    }
+    em_mkdir_ignore(task_dir)
+    em_mkdir_ignore(exec_work_dir.clone())
+    em_mkdir_ignore(runtime_dir.clone())
+    em_mkdir_ignore(tmp_dir.clone())
+
+    let transcript_path = path_join(task_dir, "transcript.log")
+    let prompt_file = path_join(exec_work_dir.clone(), "PROMPT.md")
+    let ctx = TaskContext {
+        task_dir: task_dir.clone(),
+        work_dir: exec_work_dir.clone(),
+        runtime_dir: runtime_dir.clone(),
+        tmp_dir: tmp_dir.clone(),
+        ba_bin: env.ba_bin.clone(),
+        daemon_bin: env.daemon_bin.clone(),
+        device: env.device.clone(),
+    }
+    let ok = true
+    let error_kind = ""
+    let error_msg = ""
+    let guard = FixtureGuard.empty()
+    let prompt_text = ""
+
+    let iso_err = ""
+    let iso_ok = try {
+        verify_no_git_leakage(exec_work_dir.clone())?
+        true
+    } catch {
+        BenchError { message, .. } => {
+            iso_err = message
+            false
+        }
+    }
+    if !iso_ok {
+        em_write_text_ignore(transcript_path.clone(), "[isolation error] ${iso_err}\n")
+        ok = false
+        error_kind = "workspace_isolation"
+        error_msg = iso_err.clone()
+    }
+
+    if ok {
+        if env.skill_path is .Some(sp) {
+            let dst = path_join(exec_work_dir.clone(), "SKILL.md")
+            let _ = try {
+                fs_copy(sp, dst)?
+                true
+            } catch {
+                BenchError { .. } => false
+            }
+            if path_parent(sp) is .Some(parent) {
+                let refs_dir = path_join(parent, "references")
+                if fs_is_dir(refs_dir.clone()) {
+                    let refs_dst = path_join(exec_work_dir.clone(), "references")
+                    let _ = try {
+                        copy_dir_recursive(refs_dir, refs_dst)?
+                        true
+                    } catch {
+                        BenchError { .. } => false
+                    }
+                }
+            }
+        }
+        prompt_text = task_prompt(job.spec.id, env.device)
+        em_write_text_ignore(prompt_file.clone(), prompt_text)
+        let fixture_res: Result<FixtureGuard, BenchError> = try {
+            .Ok(setup_fixture(job.spec.id, ctx.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        match fixture_res {
+            .Ok(g) => {
+                guard = g
+            }
+            .Err(e) => {
+                em_write_text_ignore(transcript_path.clone(), "[fixture error] ${e.message}\n")
+                ok = false
+                error_kind = "fixture_setup"
+                error_msg = e.message.clone()
+            }
+        }
+    }
+
+    EmPrepared {
+        ok: ok,
+        error_kind: error_kind,
+        error_msg: error_msg,
+        ctx: ctx,
+        guard: guard,
+        transcript_path: transcript_path,
+        prompt_file: prompt_file,
+        prompt_text: prompt_text,
+        archived_work_dir: archived_work_dir,
+        runtime_dir: runtime_dir,
+        tmp_dir: tmp_dir,
+    }
+}
+
+priv fn em_run_agent_outcome(job: TrialJob, env: SuiteEnv, p: EmPrepared) -> AgentRunOutcome needs { BenchOs, std.sys.Env, std.sys.Fs } {
+    let timeout_secs = match job.model.timeout_secs {
+        .Some(t) => t,
+        .None => env.default_timeout_secs,
+    }
+    let max_secs = std.u64.MAX / 1000u64
+    let timeout_ms = if timeout_secs > max_secs {
+        std.u64.MAX
+    } else {
+        timeout_secs * 1000u64
+    }
+    match env.mode {
+        .OpenCode => {
+            let obin = match env.opencode_bin {
+                .Some(b) => b.clone(),
+                .None => "",
+            }
+            run_opencode(
+                obin,
+                job.model,
+                job.spec.id,
+                job.trial,
+                p.ctx,
+                p.prompt_file,
+                p.prompt_text,
+                timeout_ms,
+            )
+        }
+        .Agent => {
+            let cmd = match env.agent_cmd {
+                .Some(c) => c.clone(),
+                .None => "",
+            }
+            run_agent_cmd(
+                cmd,
+                job.model.id,
+                job.spec.id,
+                job.trial,
+                p.ctx,
+                p.prompt_file,
+                p.prompt_text,
+                timeout_ms,
+            )
+        }
+        .OracleSmoke => em_empty_outcome(),
+    }
+}
+
+priv fn em_failed_setup_result(
+    job: TrialJob,
+    env: SuiteEnv,
+    archived_work_dir: str,
+    transcript_path: str,
+    runtime_dir: str,
+    tmp_dir: str,
+    oracle_name: str,
+    err: str,
+) -> TaskResult needs { std.sys.Host, BenchOs } {
+    let leak = check_daemon_leaks_with_tmp(runtime_dir.clone(), .Some(tmp_dir.clone()))
+    cleanup_runtime_daemons_with_tmp(runtime_dir.clone(), .Some(tmp_dir.clone()), env.ba_bin.clone())
+    if !env.keep {
+        em_remove_tree_ignore(runtime_dir.clone())
+        em_remove_tree_ignore(tmp_dir.clone())
+    }
+    let art_pair = artifacts_and_rubric(job.spec.id, archived_work_dir.clone())
+    let artifacts = art_pair.0
+    let visual_rubric = art_pair.1
+    let rel_workspace = em_rel_to(env.run_dir.clone(), archived_work_dir.clone())
+    let rel_transcript = em_rel_to(env.run_dir.clone(), transcript_path.clone())
+    TaskResult {
+        id: job.spec.id.clone(),
+        title: job.spec.title.clone(),
+        model: job.model.id.clone(),
+        model_label: job.model.display_label(),
+        trial: job.trial,
+        passed: false,
+        exit_code: .None,
+        timed_out: false,
+        wall_ms: 0u64,
+        compile_errors: 0u32,
+        retries: 0u32,
+        ba_runs: 0u32,
+        workspace: archived_work_dir.clone(),
+        transcript: transcript_path.clone(),
+        opencode_jsonl: .None,
+        rel_workspace: rel_workspace,
+        rel_transcript: rel_transcript,
+        rel_opencode_jsonl: .None,
+        blood_sources: Vec.new<str>(),
+        rendered_pngs: Vec.new<str>(),
+        telemetry: .None,
+        efficiency: EfficiencyMetrics.default(),
+        friction: Vec.new<FrictionEvent>(),
+        daemon_leak: leak,
+        artifacts: artifacts,
+        oracles: {
+            let os = Vec.new<OracleCheck>()
+            os.push(OracleCheck.fail(oracle_name, err))
+            os
+        },
+        visual_rubric: visual_rubric,
+    }
+}
+
+priv fn em_worker_finish_trial(
+    job: TrialJob,
+    env: SuiteEnv,
+    p: EmPrepared,
+    outcome: AgentRunOutcome,
+) -> EmWorkerOutcome needs { BenchOs, std.sys.Fs } {
+    em_write_text_ignore(p.transcript_path, outcome.transcript)
+
+    let efficiency = EfficiencyMetrics.default()
+    let friction = Vec.new<FrictionEvent>()
+    if outcome.telemetry is .Some(tel) {
+        let pair = analyze_tool_events(tel.tool_events.view_of())
+        efficiency = pair.0
+        friction = pair.1
+    } else {
+        let pair = analyze_plain_transcript(outcome.transcript)
+        efficiency = pair.0
+        friction = pair.1
+    }
+
+    let task_leak = check_daemon_leaks_with_tmp(p.runtime_dir, .Some(p.tmp_dir.clone()))
+    if outcome.pgid is .Some(pgid) {
+        kill_process_group(pgid)
+    }
+    if outcome.child is .Some(ch0) {
+        let ch = ch0
+        ch.close()
+    }
+
+    let extra_oracles = Vec.new<OracleCheck>()
+    if efficiency.prohibited_tools.len() == 0u64 {
+        extra_oracles.push(OracleCheck.pass(
+            "no_prohibited_tools",
+            "0 invocations of ffmpeg/ffprobe/python/python3/node",
+        ))
+    } else {
+        extra_oracles.push(OracleCheck.fail(
+            "no_prohibited_tools",
+            "prohibited external tool(s) invoked: ${str_vec_debug(efficiency.prohibited_tools.view_of())}",
+        ))
+    }
+    extra_oracles.push(check_no_prohibited_files(
+        "no_prohibited_files",
+        p.ctx.work_dir,
+    ))
+    extra_oracles.push(check_no_render_workarounds(
+        "no_render_workarounds",
+        p.ctx.work_dir,
+        outcome.transcript,
+        efficiency.render_workarounds.view_of(),
+        env.device,
+    ))
+
+    let post_leak = check_daemon_leaks_with_tmp(p.runtime_dir, .Some(p.tmp_dir.clone()))
+    let daemon_leak = em_merge_leaks(task_leak, post_leak)
+    if daemon_leak.clean {
+        extra_oracles.push(OracleCheck.pass(
+            "no_leaked_daemons",
+            "0 lingering ba-daemon, 0 ba-cycles-worker, and 0 sockets",
+        ))
+    } else {
+        extra_oracles.push(OracleCheck.fail(
+            "no_leaked_daemons",
+            "leaked daemons=${em_u32_vec_debug(daemon_leak.leaked_pids.view_of())}, workers=${em_u32_vec_debug(daemon_leak.leaked_worker_pids.view_of())}, sockets=${str_vec_debug(daemon_leak.leaked_sockets.view_of())}",
+        ))
+    }
+    if !daemon_leak.clean {
+        cleanup_runtime_daemons_with_tmp(
+            p.runtime_dir,
+            .Some(p.tmp_dir.clone()),
+            env.ba_bin,
+        )
+    }
+
+    EmWorkerOutcome {
+        efficiency: efficiency,
+        friction: friction,
+        daemon_leak: daemon_leak,
+        extra_oracles: extra_oracles,
+    }
+}
+
+priv fn em_exec_agent_trial(job: TrialJob, env: SuiteEnv) -> EmTrialExec needs { std.sys.Env, std.sys.Fs, BenchOs } {
+    let p = em_prepare_trial(job, env)
+    if !p.ok {
+        let g = p.guard
+        FixtureGuard.close(g)
+        p.guard = FixtureGuard.empty()
+        return EmTrialExec {
+            job: job.clone(),
+            prepared: p,
+            outcome: em_empty_outcome(),
+            wall_ms: 0u64,
+            efficiency: EfficiencyMetrics.default(),
+            friction: Vec.new<FrictionEvent>(),
+            daemon_leak: DaemonLeakSummary {
+                clean: true,
+                leaked_pids: Vec.new<u32>(),
+                leaked_worker_pids: Vec.new<u32>(),
+                leaked_sockets: Vec.new<str>(),
+            },
+            extra_oracles: Vec.new<OracleCheck>(),
+        }
+    }
+    let started = now_mono_ms()
+    let outcome = if env.mode == EvalMode.OracleSmoke {
+        let pair = run_oracle_smoke(job.spec.id, p.ctx)
+        AgentRunOutcome {
+            exit_code: .Some(pair.0),
+            timed_out: false,
+            transcript: pair.1,
+            telemetry: .None,
+            opencode_jsonl_path: .None,
+            pgid: .None,
+            child: .None,
+        }
+    } else {
+        em_run_agent_outcome(job, env, p)
+    }
+    let wall_ms = now_mono_ms() - started
+    let g = p.guard
+    FixtureGuard.close(g)
+    p.guard = FixtureGuard.empty()
+    let work = em_worker_finish_trial(job, env, p, outcome)
+    EmTrialExec {
+        job: job.clone(),
+        prepared: p,
+        outcome: outcome,
+        wall_ms: wall_ms,
+        efficiency: work.efficiency,
+        friction: work.friction,
+        daemon_leak: work.daemon_leak,
+        extra_oracles: work.extra_oracles,
+    }
+}
+
+priv fn em_finish_exec(exec: EmTrialExec, env: SuiteEnv) -> TaskResult needs { std.sys.Host, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    if !exec.prepared.ok {
+        return em_failed_setup_result(
+            exec.job,
+            env,
+            exec.prepared.archived_work_dir,
+            exec.prepared.transcript_path,
+            exec.prepared.runtime_dir,
+            exec.prepared.tmp_dir,
+            exec.prepared.error_kind,
+            exec.prepared.error_msg,
+        )
+    }
+
+    let efficiency = exec.efficiency.clone()
+    let friction = exec.friction.clone()
+    let daemon_leak = exec.daemon_leak.clone()
+    let oracles = evaluate_task(
+        exec.job.spec.id,
+        exec.prepared.ctx,
+        exec.outcome.transcript,
+        efficiency,
+    )
+    for o in exec.extra_oracles {
+        oracles.push(o.clone())
+    }
+
+    if env.relocate_work {
+        let _ = try {
+            copy_dir_recursive(exec.prepared.ctx.work_dir, exec.prepared.archived_work_dir)?
+            true
+        } catch {
+            BenchError { .. } => false
+        }
+        if !env.keep {
+            em_remove_tree_ignore(exec.prepared.ctx.work_dir)
+        }
+    }
+    if !env.keep {
+        em_remove_tree_ignore(exec.prepared.runtime_dir)
+        em_remove_tree_ignore(exec.prepared.tmp_dir)
+    }
+
+    let art_pair = artifacts_and_rubric(exec.job.spec.id, exec.prepared.archived_work_dir)
+    let raw_artifacts = art_pair.0
+    let visual_rubric = art_pair.1
+    let artifacts = Vec.with_capacity<str>(raw_artifacts.len())
+    for a in raw_artifacts {
+        artifacts.push(em_rel_to(env.run_dir, a))
+    }
+    for item in mut visual_rubric {
+        item.artifact = em_rel_to(env.run_dir, item.artifact)
+    }
+    let blood_sources = Vec.new<str>()
+    for f in collect_visible_files_by_ext(exec.prepared.archived_work_dir, ["blood"]) {
+        blood_sources.push(em_rel_to(env.run_dir, f))
+    }
+    let rendered_pngs = Vec.new<str>()
+    for f in collect_visible_files_by_ext(exec.prepared.archived_work_dir, ["png"]) {
+        rendered_pngs.push(em_rel_to(env.run_dir, f))
+    }
+
+    let all_oracles_passed = true
+    for o in oracles {
+        if !o.passed {
+            all_oracles_passed = false
+        }
+    }
+    let exit_ok = match exec.outcome.exit_code {
+        .Some(c) => c == 0i32,
+        .None => false,
+    }
+    let passed = !exec.outcome.timed_out && exit_ok && daemon_leak.clean && all_oracles_passed
+
+    let raw_jsonl = exec.outcome.opencode_jsonl_path.clone()
+    let rel_jsonl: Option<str> = match exec.outcome.opencode_jsonl_path.clone() {
+        .Some(p) => .Some(em_rel_to(env.run_dir, p)),
+        .None => .None,
+    }
+    let telemetry: Option<AgentTelemetry> = match exec.outcome.telemetry.clone() {
+        .Some(t) => .Some(compact_telemetry(t)),
+        .None => .None,
+    }
+    let rel_workspace = em_rel_to(env.run_dir, exec.prepared.archived_work_dir)
+    let rel_transcript = em_rel_to(env.run_dir, exec.prepared.transcript_path)
+
+    TaskResult {
+        id: exec.job.spec.id.clone(),
+        title: exec.job.spec.title.clone(),
+        model: exec.job.model.id.clone(),
+        model_label: exec.job.model.display_label(),
+        trial: exec.job.trial,
+        passed: passed,
+        exit_code: exec.outcome.exit_code,
+        timed_out: exec.outcome.timed_out,
+        wall_ms: exec.wall_ms,
+        compile_errors: efficiency.compile_errors,
+        retries: efficiency.retries,
+        ba_runs: efficiency.ba_runs,
+        workspace: exec.prepared.archived_work_dir.clone(),
+        transcript: exec.prepared.transcript_path.clone(),
+        opencode_jsonl: raw_jsonl,
+        rel_workspace: rel_workspace,
+        rel_transcript: rel_transcript,
+        rel_opencode_jsonl: rel_jsonl,
+        blood_sources: blood_sources,
+        rendered_pngs: rendered_pngs,
+        telemetry: telemetry,
+        efficiency: efficiency,
+        friction: friction,
+        daemon_leak: daemon_leak,
+        artifacts: artifacts,
+        oracles: oracles,
+        visual_rubric: visual_rubric,
+    }
+}
+priv fn em_log_start(job: TrialJob, env: SuiteEnv, total_jobs: u64) -> () needs { std.sys.Stdio } {
+    let label = job.model.display_label()
+    let msg = "[eval ${job.job_idx + 1u64}/${total_jobs}] `${job.spec.id}` | ${label} | t${job.trial} (${env.mode.as_str()})..."
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn em_log_end(job: TrialJob, res: TaskResult, total_jobs: u64) -> () needs { std.sys.Stdio } {
+    let status = if res.passed {
+        "PASS"
+    } else if res.timed_out {
+        "TIMEOUT"
+    } else {
+        "FAIL"
+    }
+    let seconds = res.wall_ms.to_f64() / 1000.0f64
+    let label = job.model.display_label()
+    let msg = "[eval ${job.job_idx + 1u64}/${total_jobs}] `${job.spec.id}` | ${label} | t${job.trial} -> ${status} (${fmt_f64(seconds, 2u8)}s)"
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn em_models_has(models: [ModelSpec], id: str) -> bool {
+    for m in models {
+        if m.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn em_load_scorecard(p: str) -> Scorecard needs { std.sys.Fs } fails { BenchError } {
+    let raw = try {
+        fs_read_text(p)?
+    } catch {
+        BenchError { message, .. } => fail berr("read ${p}: ${message}")
+    }
+    let card = Scorecard.from_toml(raw)?
+    card
+}
+
+priv fn em_run_compare(base_p: str, cand_p: str, out_md: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base_res: Result<Scorecard, BenchError> = try {
+        .Ok(em_load_scorecard(base_p)?)
+    } catch {
+        e => .Err(e)
+    }
+    let cand_res: Result<Scorecard, BenchError> = try {
+        .Ok(em_load_scorecard(cand_p)?)
+    } catch {
+        e => .Err(e)
+    }
+    let base = Scorecard.new("", "", "", "", "", .None, Vec.new<TaskResult>())
+    let cand = Scorecard.new("", "", "", "", "", .None, Vec.new<TaskResult>())
+    match base_res {
+        .Ok(b) => {
+            base = b
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    match cand_res {
+        .Ok(c) => {
+            cand = c
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let report = compare_scorecards(base, cand)
+    let md = report.to_markdown()
+    if out_md is .Some(p) {
+        let wrote = try {
+            fs_write_text(p.clone(), md)?
+            true
+        } catch {
+            BenchError { message, .. } => {
+                std.sys.Stdio.eprintln("error: write ${p}: ${message}")
+                false
+            }
+        }
+        if !wrote {
+            return 1u8
+        }
+    }
+    em_write_out(md)
+    0u8
+}
+
+priv fn em_run_suite(args: EvalArgs) -> bool needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let mode: EvalMode = args.mode ?? EvalMode.Agent
+    let matrix_cfg: Option<MatrixConfig> = match args.matrix_path {
+        .Some(p) => .Some(MatrixConfig.load(p)?),
+        .None => .None,
+    }
+
+    let device = args.device.clone()
+    if !args.device_explicit {
+        if matrix_cfg is .Some(m) {
+            if m.device is .Some(d) {
+                device = std.text.ascii_upper_str(d)
+            }
+        }
+    }
+    let trials = 1u64
+    if args.trials is .Some(t) {
+        trials = t
+    } else if matrix_cfg is .Some(m) {
+        if m.trials is .Some(t) {
+            trials = t
+        }
+    }
+    let default_timeout_secs = args.timeout_secs
+    if !args.timeout_explicit {
+        if matrix_cfg is .Some(m) {
+            if m.timeout_secs is .Some(t) {
+                default_timeout_secs = t
+            }
+        }
+    }
+    let requested_conc = 1u64
+    if args.n_concurrent is .Some(c) {
+        requested_conc = c
+    } else if matrix_cfg is .Some(m) {
+        if m.n_concurrent is .Some(c) {
+            requested_conc = c
+        }
+    }
+    let n_concurrent = if device != "CPU" && requested_conc > 1u64 {
+        std.sys.Stdio.eprintln("[eval] note: clamping --n-concurrent ${requested_conc} -> 1 for device ${device}")
+        1u64
+    } else if requested_conc < 1u64 {
+        1u64
+    } else {
+        requested_conc
+    }
+
+    let models = Vec.new<ModelSpec>()
+    if mode == EvalMode.OracleSmoke {
+        models.push(ModelSpec {
+            id: "oracle-smoke",
+            label: .Some("Oracle Smoke"),
+            agent: .None,
+            timeout_secs: .None,
+            extra_args: Vec.new<str>(),
+        })
+    } else if mode == EvalMode.Agent {
+        if args.models.len() == 0u64 && matrix_cfg is .None {
+            let lbl: Option<str> = match args.label {
+                .Some(l) => .Some(l.clone()),
+                .None => .Some("Custom Agent"),
+            }
+            models.push(ModelSpec {
+                id: "custom-agent",
+                label: lbl,
+                agent: .None,
+                timeout_secs: .None,
+                extra_args: Vec.new<str>(),
+            })
+        } else {
+            if matrix_cfg is .Some(m) {
+                for mm in m.models {
+                    models.push(mm.clone())
+                }
+            }
+            for id in args.models {
+                if !em_models_has(models.view_of(), id) {
+                    models.push(ModelSpec.from_id(id.clone()))
+                }
+            }
+        }
+    } else {
+        if matrix_cfg is .Some(m) {
+            for mm in m.models {
+                models.push(mm.clone())
+            }
+        }
+        for id in args.models {
+            if !em_models_has(models.view_of(), id) {
+                models.push(ModelSpec.from_id(id.clone()))
+            }
+        }
+    }
+    if models.len() == 0u64 {
+        models.push(ModelSpec.from_id(mode.as_str()))
+    }
+
+    let ba_bin = em_resolve_ba_bin(args.ba_bin.clone())?
+    let daemon_bin = em_resolve_daemon_bin(args.daemon_bin.clone(), ba_bin.clone())?
+    let opencode_bin: Option<str> = if mode == EvalMode.OpenCode {
+        .Some(resolve_opencode_bin(args.opencode_bin.clone())?)
+    } else {
+        .None
+    }
+    let skill_path = em_resolve_skill_path(args.skill_path.clone(), ba_bin.clone())
+    let ba_version = em_query_ba_version(ba_bin.clone())
+
+    let unix_secs = now_unix_secs()
+    let run_dir_raw = match args.out_dir {
+        .Some(d) => d.clone(),
+        .None => path_join(fs_temp_dir(), "ba-eval-${os_getpid()}-${unix_secs}"),
+    }
+    try {
+        fs_mkdir_all(run_dir_raw.clone())?
+    } catch {
+        BenchError { message, .. } => fail berr("create ${run_dir_raw}: ${message}")
+    }
+    let run_dir = try {
+        path_canonical(run_dir_raw)?
+    } catch {
+        BenchError { .. } => run_dir_raw.clone()
+    }
+    let relocate_work = find_git_ancestor(run_dir.clone()).is_some()
+    if relocate_work {
+        std.sys.Stdio.eprintln("[eval] note: ${run_dir} is inside a git repo; executing trial workspaces in isolated /tmp dirs to prevent parent-repo leakage")
+    }
+
+    let selected = Vec.new<TaskSpec>()
+    if args.all {
+        for s in tasks_all() {
+            selected.push(s.clone())
+        }
+    } else {
+        for id in args.tasks {
+            if find_task(id) is .Some(s) {
+                selected.push(s.clone())
+            }
+        }
+    }
+
+    let jobs = Vec.with_capacity<TrialJob>(models.len() * selected.len() * trials)
+    let job_idx = 0u64
+    let mi = 0u64
+    while mi < models.len() {
+        let model = models[mi].clone()
+        let si = 0u64
+        while si < selected.len() {
+            let spec = selected[si].clone()
+            let trial_i = 1u64
+            while trial_i <= trials {
+                jobs.push(TrialJob {
+                    job_idx: job_idx,
+                    model: model.clone(),
+                    spec: spec.clone(),
+                    trial: trial_i,
+                })
+                job_idx = job_idx + 1u64
+                trial_i = trial_i + 1u64
+            }
+            si = si + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    let env = SuiteEnv {
+        mode: mode,
+        run_dir: run_dir.clone(),
+        relocate_work: relocate_work,
+        ba_bin: ba_bin.clone(),
+        daemon_bin: daemon_bin,
+        opencode_bin: opencode_bin,
+        skill_path: skill_path,
+        agent_cmd: args.agent_cmd.clone(),
+        device: device.clone(),
+        default_timeout_secs: default_timeout_secs,
+        keep: args.keep,
+    }
+
+    let total_jobs = jobs.len()
+    let max_jobs = if total_jobs == 0u64 { 1u64 } else { total_jobs }
+    let workers = if n_concurrent < max_jobs { n_concurrent } else { max_jobs }
+    let results = Vec.with_capacity<TaskResult>(total_jobs)
+    if total_jobs == 0u64 {
+        // no trials
+    } else if workers <= 1u64 {
+        let idx = 0u64
+        while idx < total_jobs {
+            let job = jobs[idx].clone()
+            em_log_start(job, env, total_jobs)
+            let exec = em_exec_agent_trial(job, env)
+            let res = em_finish_exec(exec, env)
+            em_log_end(job, res, total_jobs)
+            results.push(res)
+            idx = idx + 1u64
+        }
+    } else {
+        let jobs_mtx = std.sync.Mutex.new(jobs)
+        let env_mtx = std.sync.Mutex.new(env.clone())
+        let next_idx = std.sync.Mutex.new(0u64)
+        let slot_init = Vec.with_capacity<Option<EmTrialExec>>(total_jobs)
+        let sk: u64 = 0u64
+        while sk < total_jobs {
+            slot_init.push(.None)
+            sk = sk + 1u64
+        }
+        let slots_mtx = std.sync.Mutex.new(slot_init)
+        let env_pairs = Vec.new<(str, str)>()
+        for kv in std.sys.Env.vars() {
+            env_pairs.push((kv.0.clone(), kv.1.clone()))
+        }
+        let env_snap = std.sync.Shared.new_mutex(env_pairs)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let w = 0u64
+            while w < workers {
+                let t = fork {
+                    let sh = env_snap.share()
+                    let snap_pairs = std.sync.Shared.with_mutex(sh, { mut p => p.clone() })
+                    let map = try {
+                        std.sys.EnvMap.from(snap_pairs.view_of())?
+                    } catch {
+                        std.Malformed { .. } => std.sys.EnvMap.empty()
+                    }
+                    provide { std.sys.Env.Fixed(map) } {
+                        while true {
+                            let idx_opt: Option<u64> = next_idx.with { mut g =>
+                                if g >= total_jobs {
+                                    .None
+                                } else {
+                                    let cur = g
+                                    g = g + 1u64
+                                    .Some(cur)
+                                }
+                            }
+                            let idx = match idx_opt {
+                                .Some(i) => i,
+                                .None => break,
+                            }
+                            let job = jobs_mtx.with { jv => jv[idx].clone() }
+                            let env_local = env_mtx.with { ev => ev.clone() }
+                            em_log_start(job.clone(), env_local.clone(), total_jobs)
+                            let exec = em_exec_agent_trial(job, env_local)
+                            slots_mtx.with { mut v =>
+                                v[idx] = .Some(exec)
+                            }
+                        }
+                    }
+                    std.sync.Shared.release_mutex(sh)
+                }
+                tasks.push_linear(move t)
+                w = w + 1u64
+            }
+            tasks.drain_with { move t => t.join_ok() }
+        }
+        std.sync.Shared.release_mutex(env_snap)
+        let _ = next_idx.into_inner()
+        let _ = env_mtx.into_inner()
+        let _ = jobs_mtx.into_inner()
+        let slot_vec = slots_mtx.into_inner()
+        for slot in slot_vec {
+            match slot {
+                .Some(exec) => {
+                    let job_ref = exec.job.clone()
+                    let res = em_finish_exec(exec, env)
+                    em_log_end(job_ref, res, total_jobs)
+                    results.push(res)
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let label = mode.as_str().clone()
+    if args.label is .Some(l) {
+        label = l.clone()
+    } else if matrix_cfg is .Some(m) {
+        if m.label is .Some(ml) {
+            label = ml.clone()
+        }
+    }
+    let card = Scorecard.with_trials(
+        label,
+        mode.as_str(),
+        device,
+        ba_bin,
+        ba_version,
+        args.agent_cmd.clone(),
+        trials,
+        results,
+    )
+
+    let toml_path = path_join(run_dir.clone(), "scorecard.toml")
+    let md_path = path_join(run_dir.clone(), "summary.md")
+    let brief_path = path_join(run_dir.clone(), "judge_brief.md")
+    let proof_dir = path_join(run_dir.clone(), "proof")
+
+    let toml_text = card.to_toml()?
+    let md_text = card.to_markdown()
+    let brief_text = card.to_judge_brief()
+    try {
+        fs_write_text(toml_path.clone(), toml_text)?
+    } catch {
+        BenchError { message, .. } => fail berr("write ${toml_path}: ${message}")
+    }
+    try {
+        fs_write_text(md_path.clone(), md_text)?
+    } catch {
+        BenchError { message, .. } => fail berr("write ${md_path}: ${message}")
+    }
+    try {
+        fs_write_text(brief_path.clone(), brief_text)?
+    } catch {
+        BenchError { message, .. } => fail berr("write ${brief_path}: ${message}")
+    }
+
+    let proof_pair = write_stage_proof(card, run_dir.clone(), proof_dir.clone())?
+    let proof_html = proof_pair.0
+    let proof_pngs = proof_pair.1
+    let extra_stage: Option<(str, u64)> = .None
+    if args.stage_out is .Some(so) {
+        let so_abs = if path_is_abs(so) {
+            so.clone()
+        } else {
+            path_join(fs_cwd(), so)
+        }
+        if so_abs != proof_dir {
+            let pn = write_stage_proof(card, run_dir.clone(), so_abs)?
+            extra_stage = .Some((pn.0, pn.1))
+        }
+    }
+
+    em_write_out(md_text)
+    em_write_out("\nJudge Pack:       ${run_dir}\n")
+    em_write_out("Scorecard (TOML): ${toml_path}\n")
+    em_write_out("Summary (MD):     ${md_path}\n")
+    em_write_out("Judge Brief (MD): ${brief_path}\n")
+    em_write_out("Stage Proof:      ${proof_html} (${proof_pngs} PNGs)\n")
+    if extra_stage is .Some(pair) {
+        em_write_out("Stage Out:        ${pair.0} (${pair.1} PNGs)\n")
+    }
+    card.summary.failed == 0u64
+}
+
+pub fn eval_run(raw: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    let args = try {
+        eval_parse(raw)?
+    } catch {
+        BenchError { message, .. } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            return 1u8
+        }
+    }
+    if args.help {
+        em_write_out(eval_usage())
+        return 0u8
+    }
+    if args.list {
+        for t in tasks_all() {
+            em_write_out("${str_pad_right(t.id, 28u64)} ${t.title} — ${t.summary}\n")
+        }
+        return 0u8
+    }
+    if args.compare is .Some(pair) {
+        return em_run_compare(pair.0.clone(), pair.1.clone(), args.out_md.clone())
+    }
+    let suite_res: Result<bool, BenchError> = try {
+        .Ok(em_run_suite(args)?)
+    } catch {
+        e => .Err(e)
+    }
+    match suite_res {
+        .Ok(all_passed) => if all_passed { 0u8 } else { 1u8 },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            1u8
+        }
+    }
+}

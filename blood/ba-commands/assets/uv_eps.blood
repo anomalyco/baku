@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.uv_layout.eps
+
+pub const BLENDER_VERSION: str = "5.3.0"
+
+pub struct UvFace {
+    pub uvs: Vec<[f64; 2]>
+    pub color: [f32; 4]
+}
+
+pub fn UvFace.new(uvs: Vec<[f64; 2]>, color: [f32; 4]) -> UvFace {
+    UvFace { uvs: uvs.clone(), color: color }
+}
+
+pub fn write(faces: [UvFace], width: u32, height: u32, opacity: f64) -> Vec<u8> {
+    let colors: Vec<[f64; 3]> = collect_colors(faces)
+    render([0i32, 0i32], faces, colors.view_of(), width, height, opacity)
+}
+
+pub fn write_tiled(tile: [i32; 2], faces: [UvFace], width: u32, height: u32, opacity: f64) -> Vec<u8> {
+    let colors: Vec<[f64; 3]> = collect_colors(faces)
+    render(tile, faces, colors.view_of(), width, height, opacity)
+}
+
+pub fn render(
+    tile: [i32; 2],
+    faces: [UvFace],
+    different_colors: [[f64; 3]],
+    width: u32,
+    height: u32,
+    opacity: f64,
+) -> Vec<u8> {
+    let out: str = ""
+    header(mut out, width, height)
+    if opacity > 0.0 {
+        let ci: u64 = 0u64
+        while ci < different_colors.len() {
+            let cr: f64 = different_colors[ci][0]
+            let cg: f64 = different_colors[ci][1]
+            let cb: f64 = different_colors[ci][2]
+            let sr: str = py_g(cr, 3u64)
+            let sg: str = py_g(cg, 3u64)
+            let sb: str = py_g(cb, 3u64)
+            out.push("/COLOR_${ci} {")
+            out.push("gsave\n")
+            out.push("${sr} ${sg} ${sb} setrgbcolor\n")
+            out.push("fill\n")
+            out.push("grestore\n")
+            out.push("0 setgray\n")
+            out.push("} def\n")
+            ci = ci + 1u64
+        }
+        for face in faces {
+            draw_polygon_path(mut out, tile, face.uvs.view_of(), width, height)
+            out.push("closepath\n")
+            let target: [f64; 3] = rgb_of(face.color)
+            let tr: f64 = target[0]
+            let tg: f64 = target[1]
+            let tb: f64 = target[2]
+            let found: u64 = 0u64
+            let idx: u64 = 0u64
+            while idx < different_colors.len() {
+                let r0: f64 = different_colors[idx][0]
+                let g0: f64 = different_colors[idx][1]
+                let b0: f64 = different_colors[idx][2]
+                if r0 == tr && g0 == tg && b0 == tb {
+                    found = idx
+                    break
+                }
+                idx = idx + 1u64
+            }
+            out.push("COLOR_${found}\n")
+        }
+    }
+    for face in faces {
+        draw_polygon_path(mut out, tile, face.uvs.view_of(), width, height)
+        out.push("closepath\n")
+        out.push("stroke\n")
+    }
+    footer(mut out)
+    str_bytes(out)
+}
+
+priv fn collect_colors(faces: [UvFace]) -> Vec<[f64; 3]> {
+    let colors: Vec<[f64; 3]> = Vec.new<[f64; 3]>()
+    for face in faces {
+        let c: [f64; 3] = rgb_of(face.color)
+        let cr: f64 = c[0]
+        let cg: f64 = c[1]
+        let cb: f64 = c[2]
+        let exists: bool = false
+        let i: u64 = 0u64
+        while i < colors.len() {
+            let r0: f64 = colors[i][0]
+            let g0: f64 = colors[i][1]
+            let b0: f64 = colors[i][2]
+            if r0 == cr && g0 == cg && b0 == cb {
+                exists = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !exists {
+            colors.push(rgb_of(face.color))
+        }
+    }
+    colors
+}
+
+priv fn rgb_of(color: [f32; 4]) -> [f64; 3] {
+    [color[0].to_f64(), color[1].to_f64(), color[2].to_f64()]
+}
+
+priv fn header(mut out: str, width: u32, height: u32) {
+    out.push("%!PS-Adobe-3.0 EPSF-3.0\n")
+    out.push("%%Creator: Blender ${BLENDER_VERSION}\n")
+    out.push("%%Pages: 1\n")
+    out.push("%%Orientation: Portrait\n")
+    out.push("%%BoundingBox: 0 0 ${width} ${height}\n")
+    let w4: str = ba_commands.jv.fmt_f64_fixed(width.to_f64(), 4u64)
+    let h4: str = ba_commands.jv.fmt_f64_fixed(height.to_f64(), 4u64)
+    out.push("%%HiResBoundingBox: 0.0 0.0 ${w4} ${h4}\n")
+    out.push("%%EndComments\n")
+    out.push("%%Page: 1 1\n")
+    out.push("0 0 translate\n")
+    out.push("1.0 1.0 scale\n")
+    out.push("0 0 0 setrgbcolor\n")
+    out.push("[] 0 setdash\n")
+    out.push("1 setlinewidth\n")
+    out.push("1 setlinejoin\n")
+    out.push("1 setlinecap\n")
+}
+
+priv fn draw_polygon_path(
+    mut out: str,
+    tile: [i32; 2],
+    uvs: [[f64; 2]],
+    width: u32,
+    height: u32,
+) {
+    out.push("newpath\n")
+    let t0: i32 = tile[0]
+    let t1: i32 = tile[1]
+    let tx: f64 = t0.to_f64()
+    let ty: f64 = t1.to_f64()
+    let w: f64 = width.to_f64()
+    let h: f64 = height.to_f64()
+    let i: u64 = 0u64
+    while i < uvs.len() {
+        let ux: f64 = uvs[i][0]
+        let uy: f64 = uvs[i][1]
+        let x: f64 = (ux - tx) * w
+        let y: f64 = (uy - ty) * h
+        let sx: str = ba_commands.jv.fmt_f64_fixed(x, 5u64)
+        let sy: str = ba_commands.jv.fmt_f64_fixed(y, 5u64)
+        if i == 0u64 {
+            out.push("${sx} ${sy} moveto\n")
+        } else {
+            out.push("${sx} ${sy} lineto\n")
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn footer(mut out: str) {
+    out.push("showpage\n")
+    out.push("%%EOF\n")
+}
+
+priv fn trim_end(s: str, start: u64) -> u64 {
+    let end: u64 = s.len()
+    while end > start && s.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    end
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        v.push(s.byte(i))
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn py_g(x: f64, precision: u64) -> str {
+    if std.f64.is_nan(x) {
+        return "nan"
+    }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 {
+            return "-inf"
+        }
+        return "inf"
+    }
+    if x == 0.0 {
+        let bits: u64 = std.f64.to_bits(x)
+        if (bits >> 63u64) != 0u64 {
+            return "-0"
+        }
+        return "0"
+    }
+
+    let p: i32 = if precision == 0u64 { 1i32 } else { precision.to_i32() }
+    let dec: u64 = (p - 1i32).to_u64()
+    let neg: bool = x < 0.0
+    let ax: f64 = std.f64.abs(x)
+
+    let exp: i32 = std.f64.floor(std.f64.log10(ax)).to_i32()
+    let scale: f64 = std.f64.pow(10.0, exp.to_f64())
+    let mant: f64 = ax / scale
+    if mant < 1.0 {
+        exp = exp - 1i32
+        mant = mant * 10.0
+    } else if mant >= 10.0 {
+        exp = exp + 1i32
+        mant = mant / 10.0
+    }
+
+    let mstr: str = ba_commands.jv.fmt_f64_fixed(mant, dec)
+    if mstr.len() >= 2u64 && mstr.byte(0u64) == 49u8 && mstr.byte(1u64) == 48u8 {
+        exp = exp + 1i32
+        mstr = ba_commands.jv.fmt_f64_fixed(1.0, dec)
+    }
+
+    let digits: str = ""
+    if dec == 0u64 {
+        digits.push(mstr)
+    } else {
+        digits.push(mstr[0u64..1u64])
+        digits.push(mstr[2u64..mstr.len()])
+    }
+
+    let sci: bool = (exp < -4i32) || (exp >= p)
+    let res: str = ""
+    if neg {
+        res.push("-")
+    }
+    if sci {
+        let end: u64 = trim_end(digits, 1u64)
+        res.push(digits[0u64..1u64])
+        if end > 1u64 {
+            res.push(".")
+            res.push(digits[1u64..end])
+        }
+        res.push("e")
+        if exp < 0i32 {
+            res.push("-")
+        } else {
+            res.push("+")
+        }
+        let abs_exp: i32 = if exp < 0i32 { 0i32 - exp } else { exp }
+        if abs_exp < 10i32 {
+            res.push("0${abs_exp}")
+        } else {
+            res.push("${abs_exp}")
+        }
+    } else {
+        let dec_pos: i32 = exp + 1i32
+        if dec_pos <= 0i32 {
+            let zeros: u64 = (0i32 - dec_pos).to_u64()
+            let frac: str = ""
+            let z: u64 = 0u64
+            while z < zeros {
+                frac.push("0")
+                z = z + 1u64
+            }
+            frac.push(digits)
+            let frac_end: u64 = trim_end(frac, 0u64)
+            res.push("0")
+            if frac_end > 0u64 {
+                res.push(".")
+                res.push(frac[0u64..frac_end])
+            }
+        } else {
+            let int_len: u64 = dec_pos.to_u64()
+            let frac_end: u64 = trim_end(digits, int_len)
+            res.push(digits[0u64..int_len])
+            if frac_end > int_len {
+                res.push(".")
+                res.push(digits[int_len..frac_end])
+            }
+        }
+    }
+    res
+}

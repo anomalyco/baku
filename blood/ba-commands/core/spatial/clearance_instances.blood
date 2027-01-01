@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.spatial.clearance_instances
+
+pub const SHARED_NAME: str = "more than one object of the scene is named"
+
+@derive(Eq)
+pub struct Named {
+    pub name: str
+    pub old: u64
+}
+
+pub struct Member {
+    pub name: str
+    pub world: ba_commands.math.Mat4
+}
+
+priv struct Entry {
+    priv name: str
+    priv world: ba_commands.math.Mat4
+    priv in_scene: bool
+    priv mesh: bool
+    priv hide_render: bool
+    priv instancer: bool
+    priv collection: Option<u64>
+}
+
+priv struct Instanced {
+    priv objects: Vec<u64>
+    priv offset: [f64; 3]
+}
+
+pub struct Instances {
+    priv objects: std.BTreeMap<u64, Entry>
+    priv shared: std.BTreeMap<str, bool>
+    priv collections_cache: std.BTreeMap<u64, Instanced>
+    priv doc_collections: Vec<ba_commands.dom.CollectionData>
+    priv name_to_id: std.BTreeMap<str, u64>
+    priv collection_name_to_id: std.BTreeMap<str, u64>
+    priv follows_map: std.BTreeMap<u64, Vec<u64>>
+}
+
+pub struct Placed {
+    pub members: Vec<Member>
+    pub outside: Vec<Named>
+    priv read: Vec<u64>
+    priv collections: Vec<u64>
+}
+
+priv struct Walk {
+    priv expanding: Vec<u64>
+    priv seen: std.BTreeMap<u64, bool>
+    priv out: Placed
+}
+
+@derive(Eq)
+pub struct Linking {
+    pub collections: Vec<(Named, Vec<Named>)>
+    pub objects: Vec<Named>
+}
+
+pub fn Placed.empty() -> Placed {
+    Placed {
+        members: Vec.new<Member>(),
+        outside: Vec.new<Named>(),
+        read: Vec.new<u64>(),
+        collections: Vec.new<u64>()
+    }
+}
+
+pub fn Linking.empty() -> Linking {
+    Linking {
+        collections: Vec.new<(Named, Vec<Named>)>(),
+        objects: Vec.new<Named>()
+    }
+}
+
+pub fn Linking.is_empty(l: Linking) -> bool {
+    l.collections.len() == 0u64 && l.objects.len() == 0u64
+}
+
+pub fn instances_collection(object: ba_commands.dom.ObjectData) -> bool {
+    if object.obj_type != "EMPTY" {
+        return false
+    }
+    if object.instance_type == "COLLECTION" {
+        return true
+    }
+    if object.instance_type == "" || object.instance_type == "NONE" || object.instance_type == "0" {
+        let coll_opt = object.instance_collection.clone()
+        if coll_opt is .Some(name) {
+            if name.len() > 0u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn described(e: ba_commands.dom.NativeEngine) -> Result<Vec<(ba_commands.dom.ObjectData, ba_commands.core.geom.capture.ObjectInfo)>, ba_protocol.CommandError> {
+    let infos = ba_commands.core.geom.capture.objects(e)?
+    let out = Vec.new<(ba_commands.dom.ObjectData, ba_commands.core.geom.capture.ObjectInfo)>()
+    for i in 0..e.doc.objects.len() {
+        if i >= infos.len() {
+            return .Err(ba_commands.jv.err_internal("the scene's objects could not be told apart"))
+        }
+        if infos[i].name != e.doc.objects[i].name {
+            return .Err(ba_commands.jv.err_internal("the scene's objects could not be told apart"))
+        }
+        out.push((e.doc.objects[i].clone(), infos[i].clone()))
+    }
+    .Ok(out)
+}
+
+priv fn contains_u64(xs: Vec<u64>, needle: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_collection_by_id(cols: Vec<ba_commands.dom.CollectionData>, id: u64) -> Option<ba_commands.dom.CollectionData> {
+    if id == 0u64 {
+        return .None
+    }
+    for i in 0..cols.len() {
+        if cols[i].id == id {
+            return .Some(cols[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn instance_offset(c: ba_commands.dom.CollectionData) -> [f64; 3] {
+    let o = c.instance_offset
+    let x = o[0].to_f64()
+    let y = o[1].to_f64()
+    let z = o[2].to_f64()
+    if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z) {
+        [x, y, z]
+    } else {
+        [0.0f64, 0.0f64, 0.0f64]
+    }
+}
+
+priv fn follows_ids(object: ba_commands.dom.ObjectData, name_to_id: std.BTreeMap<str, u64>, self_id: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let parent_opt = object.parent.clone()
+    if parent_opt is .Some(parent_name) {
+        if parent_name.len() > 0u64 {
+            if name_to_id.get_cloned(parent_name) is .Some(pid) {
+                if pid != self_id {
+                    out.push(pid)
+                }
+            }
+        }
+    }
+    for i in 0..object.constraints.len() {
+        let target_opt = object.constraints[i].target.clone()
+        if target_opt is .Some(target_name) {
+            if target_name.len() > 0u64 {
+                if name_to_id.get_cloned(target_name) is .Some(tid) {
+                    if tid != self_id {
+                        out.push(tid)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..object.modifiers.len() {
+        let obj_opt = object.modifiers[i].object.clone()
+        if obj_opt is .Some(obj_name) {
+            if obj_name.len() > 0u64 {
+                if name_to_id.get_cloned(obj_name) is .Some(oid) {
+                    if oid != self_id {
+                        out.push(oid)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Instances.read(e: ba_commands.dom.NativeEngine) -> Result<Instances, ba_protocol.CommandError> {
+    let pairs = described(e)?
+    let doc_collections = e.doc.collections.clone()
+    let collection_name_to_id: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for i in 0..doc_collections.len() {
+        let cname = doc_collections[i].name.clone()
+        let cid = doc_collections[i].id
+        if !collection_name_to_id.contains(cname) {
+            collection_name_to_id.insert(cname.clone(), cid)
+        }
+    }
+    let name_to_id: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for i in 0..pairs.len() {
+        let oname = pairs[i].0.name.clone()
+        let oid = pairs[i].0.id
+        if !name_to_id.contains(oname) {
+            name_to_id.insert(oname.clone(), oid)
+        }
+    }
+    let objects: std.BTreeMap<u64, Entry> = std.BTreeMap.new<u64, Entry>()
+    let shared: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let follows_map: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new<u64, Vec<u64>>()
+    let names_in_scene: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0..pairs.len() {
+        let oid = pairs[i].0.id
+        let oname = pairs[i].0.name.clone()
+        let in_scene = pairs[i].1.in_scene
+        let world = pairs[i].1.matrix_world
+        if in_scene {
+            if names_in_scene.contains(oname) {
+                shared.insert(oname.clone(), true)
+            } else {
+                names_in_scene.insert(oname.clone(), true)
+            }
+        }
+        let mesh = pairs[i].0.obj_type == "MESH"
+        let hide_render = pairs[i].0.hide_render
+        let instancer = instances_collection(pairs[i].0)
+        let collection_opt: Option<u64> = match pairs[i].0.instance_collection.clone() {
+            .Some(cname) => {
+                if cname.len() == 0u64 {
+                    .None
+                } else {
+                    match collection_name_to_id.get_cloned(cname) {
+                        .Some(cid) => .Some(cid),
+                        .None => .Some(0u64)
+                    }
+                }
+            },
+            .None => .None
+        }
+        let follows = follows_ids(pairs[i].0, name_to_id, oid)
+        follows_map.insert(oid, follows.clone())
+        objects.insert(oid, Entry {
+            name: oname.clone(),
+            world: world,
+            in_scene: in_scene,
+            mesh: mesh,
+            hide_render: hide_render,
+            instancer: instancer,
+            collection: collection_opt
+        })
+    }
+    .Ok(Instances {
+        objects: objects,
+        shared: shared,
+        collections_cache: std.BTreeMap.new<u64, Instanced>(),
+        doc_collections: doc_collections,
+        name_to_id: name_to_id,
+        collection_name_to_id: collection_name_to_id,
+        follows_map: follows_map
+    })
+}
+
+pub fn Instances.shared(s: Instances, name: str) -> bool {
+    s.shared.contains(name)
+}
+
+pub fn Instances.collection(mut s: Instances, old: u64) -> Option<Instanced> {
+    if s.collections_cache.get_cloned(old) is .Some(known) {
+        return .Some(known)
+    }
+    let root = match find_collection_by_id(s.doc_collections, old) {
+        .Some(c) => c,
+        .None => return .None
+    }
+    let objects = Vec.new<u64>()
+    let visited: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let listed: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let pending = Vec.new<u64>()
+    pending.push(old)
+    while !pending.is_empty() {
+        let cur = pending[pending.len() - 1u64]
+        pending.truncate(pending.len() - 1u64)
+        if visited.contains(cur) {
+            continue
+        }
+        let col = match find_collection_by_id(s.doc_collections, cur) {
+            .Some(c) => c,
+            .None => continue
+        }
+        visited.insert(cur, true)
+        for i in 0..col.objects.len() {
+            let obj_name = col.objects[i].clone()
+            if s.name_to_id.get_cloned(obj_name) is .Some(obj_id) {
+                if obj_id != 0u64 {
+                    if !listed.contains(obj_id) {
+                        listed.insert(obj_id, true)
+                        objects.push(obj_id)
+                    }
+                }
+            }
+        }
+        let first = pending.len()
+        for i in 0..col.children.len() {
+            let child_name = col.children[i].clone()
+            if s.collection_name_to_id.get_cloned(child_name) is .Some(child_id) {
+                pending.push(child_id)
+            }
+        }
+        let l = first
+        let r = pending.len()
+        while l + 1u64 < r {
+            let a = pending[l]
+            let b = pending[r - 1u64]
+            pending[l] = b
+            pending[r - 1u64] = a
+            l = l + 1u64
+            r = r - 1u64
+        }
+    }
+    let instanced = Instanced {
+        objects: objects,
+        offset: instance_offset(root)
+    }
+    s.collections_cache.insert(old, instanced.clone())
+    .Some(instanced)
+}
+
+priv fn Instances.collection_clashes(s: Instances, instanced: Instanced, scene_names: std.BTreeMap<str, bool>) -> bool {
+    let brought: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0..instanced.objects.len() {
+        let old = instanced.objects[i]
+        if s.objects.get_cloned(old) is .Some(entry) {
+            if !entry.in_scene {
+                if scene_names.contains(entry.name) {
+                    return true
+                }
+                if brought.contains(entry.name) {
+                    return true
+                }
+                brought.insert(entry.name.clone(), true)
+            }
+        }
+    }
+    false
+}
+
+priv fn walk_object(
+    mut scene: Instances,
+    mut walk: Walk,
+    old: u64,
+    parent: ba_commands.math.Mat4,
+    root: bool
+) -> Result<(), str> {
+    let entry = match scene.objects.get_cloned(old) {
+        .Some(e) => e,
+        .None => return .Err("an object of the instanced collection is not in this file")
+    }
+    if !root && (entry.instancer || entry.mesh) && !walk.seen.contains(old) {
+        walk.seen.insert(old, true)
+        walk.out.read.push(old)
+        if !entry.in_scene {
+            walk.out.outside.push(Named {
+                name: entry.name.clone(),
+                old: old
+            })
+        }
+    }
+    if (entry.instancer || entry.mesh) && entry.in_scene && scene.shared.contains(entry.name) {
+        return .Err("${SHARED_NAME} '${entry.name}'")
+    }
+    let world = ba_commands.math.Mat4.mul(parent, entry.world)
+    if entry.instancer {
+        if contains_u64(walk.expanding, old) {
+            return .Err("Recursive collection instance")
+        }
+        let coll_id = match entry.collection {
+            .Some(c) => c,
+            .None => return .Err("collection instance '${entry.name}' has no collection")
+        }
+        let instanced = match scene.collection(coll_id) {
+            .Some(inst) => inst,
+            .None => return .Err("collection instance '${entry.name}' has no collection")
+        }
+        if !contains_u64(walk.out.collections, coll_id) {
+            walk.out.collections.push(coll_id)
+        }
+        let offset: [f64; 3] = [
+            0.0f64 - instanced.offset[0],
+            0.0f64 - instanced.offset[1],
+            0.0f64 - instanced.offset[2]
+        ]
+        let tr = ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(offset[0], offset[1], offset[2]))
+        let space = ba_commands.math.Mat4.mul(world, tr)
+        walk.expanding.push(old)
+        for i in 0..instanced.objects.len() {
+            let child = instanced.objects[i]
+            let hidden = match scene.objects.get_view(child) {
+                .Some(c) => c.hide_render,
+                .None => false
+            }
+            if !hidden {
+                walk_object(mut scene, mut walk, child, space, false)?
+            }
+        }
+        walk.expanding.truncate(walk.expanding.len() - 1u64)
+    } else if entry.mesh {
+        walk.out.members.push(Member {
+            name: entry.name.clone(),
+            world: world
+        })
+    } else if root {
+        return .Err("Expected a mesh or collection instance")
+    }
+    .Ok(())
+}
+
+pub fn Instances.members(mut s: Instances, root: u64) -> Result<Placed, str> {
+    let walk = Walk {
+        expanding: Vec.new<u64>(),
+        seen: std.BTreeMap.new<u64, bool>(),
+        out: Placed.empty()
+    }
+    walk_object(mut s, mut walk, root, ba_commands.math.Mat4.identity(), true)?
+    let out = walk.out
+    .Ok(out)
+}
+
+priv fn cover_collection(
+    mut inc: Instances,
+    mut covered: std.BTreeMap<u64, bool>,
+    mut linking: Linking,
+    listed: std.BTreeMap<u64, bool>,
+    scene_names: std.BTreeMap<str, bool>,
+    collection: u64
+) {
+    let instanced = match inc.collection(collection) {
+        .Some(v) => v,
+        .None => return
+    }
+    let col_data = match find_collection_by_id(inc.doc_collections, collection) {
+        .Some(c) => c,
+        .None => return
+    }
+    if inc.collection_clashes(instanced, scene_names) {
+        return
+    }
+    let needs = Vec.new<Named>()
+    for i in 0..instanced.objects.len() {
+        let oid = instanced.objects[i]
+        if listed.contains(oid) {
+            if !covered.contains(oid) {
+                covered.insert(oid, true)
+                if inc.objects.get_cloned(oid) is .Some(entry) {
+                    needs.push(Named {
+                        name: entry.name.clone(),
+                        old: oid
+                    })
+                }
+            }
+        }
+    }
+    if !needs.is_empty() {
+        linking.collections.push((
+            Named {
+                name: col_data.name.clone(),
+                old: collection
+            },
+            needs.clone()
+        ))
+    }
+}
+
+pub fn Instances.linking(mut s: Instances, roots: [u64]) -> Linking {
+    let outside = Vec.new<u64>()
+    let listed: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let collections = Vec.new<u64>()
+    let pending = Vec.new<u64>()
+    for i in 0..roots.len() {
+        let root = roots[i]
+        let placed = match s.members(root) {
+            .Ok(p) => p,
+            .Err(_) => continue
+        }
+        for j in 0..placed.collections.len() {
+            let coll = placed.collections[j]
+            if !contains_u64(collections, coll) {
+                collections.push(coll)
+            }
+        }
+        for j in 0..placed.read.len() {
+            pending.push(placed.read[j])
+        }
+    }
+    let followed: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    while !pending.is_empty() {
+        let old = pending[pending.len() - 1u64]
+        pending.truncate(pending.len() - 1u64)
+        let entry = match s.objects.get_cloned(old) {
+            .Some(e) => e,
+            .None => continue
+        }
+        if followed.contains(old) {
+            continue
+        }
+        followed.insert(old, true)
+        if !entry.in_scene && !listed.contains(old) {
+            listed.insert(old, true)
+            outside.push(old)
+        }
+        let fol = match s.follows_map.get_cloned(old) {
+            .Some(v) => v,
+            .None => Vec.new<u64>()
+        }
+        for k in 0..fol.len() {
+            let target = fol[k]
+            if s.objects.get_cloned(target) is .Some(t) {
+                if !t.in_scene {
+                    pending.push(target)
+                }
+            }
+        }
+    }
+    ba_commands.jv.sort_u64(mut outside)
+    let scene_names: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let obj_keys = s.objects.keys_cloned()
+    for i in 0..obj_keys.len() {
+        let old = obj_keys[i]
+        if s.objects.get_cloned(old) is .Some(entry) {
+            if entry.in_scene {
+                scene_names.insert(entry.name.clone(), true)
+            }
+        }
+    }
+    let covered: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let linking = Linking.empty()
+    for i in 0..collections.len() {
+        let coll = collections[i]
+        cover_collection(mut s, mut covered, mut linking, listed, scene_names, coll)
+    }
+    let brought: u64 = 0u64
+    for i in 0..linking.collections.len() {
+        let n = linking.collections[i].1.len()
+        brought = std.u64.saturating_add(brought, n)
+    }
+    if outside.len() > brought {
+        let holders: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+        for i in 0..s.doc_collections.len() {
+            let col_id = s.doc_collections[i].id
+            let obj_count = s.doc_collections[i].objects.len()
+            for j in 0..obj_count {
+                let obj_name = s.doc_collections[i].objects[j].clone()
+                if s.name_to_id.get_cloned(obj_name) is .Some(oid) {
+                    if !holders.contains(oid) {
+                        holders.insert(oid, col_id)
+                    }
+                }
+            }
+        }
+        let held = Vec.new<u64>()
+        for i in 0..outside.len() {
+            let old = outside[i]
+            if holders.get_cloned(old) is .Some(cid) {
+                held.push(cid)
+            }
+        }
+        for i in 0..held.len() {
+            let coll = held[i]
+            cover_collection(mut s, mut covered, mut linking, listed, scene_names, coll)
+        }
+    }
+    let unlinked = Vec.new<Named>()
+    for i in 0..outside.len() {
+        let old = outside[i]
+        if !covered.contains(old) {
+            if s.objects.get_cloned(old) is .Some(entry) {
+                unlinked.push(Named {
+                    name: entry.name.clone(),
+                    old: old
+                })
+            }
+        }
+    }
+    linking.objects = unlinked
+    linking
+}
+
+pub fn linking(e: ba_commands.dom.NativeEngine, roots: [u64]) -> Result<Linking, ba_protocol.CommandError> {
+    let inst = Instances.read(e)?
+    .Ok(inst.linking(roots))
+}

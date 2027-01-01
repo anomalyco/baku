@@ -1,0 +1,1099 @@
+/// Portable `graphics.shaders` compute kernels and runners for hot compositor
+/// passes (separable blur, alpha over, exposure/gamma, mix/blend, glare threshold).
+namespace ba_core.compositor
+
+pub const CG_ACC_BLUR_H: str = "comp_blur_h"
+pub const CG_ACC_BLUR_V: str = "comp_blur_v"
+pub const CG_ACC_ALPHA_OVER: str = "comp_alpha_over"
+pub const CG_ACC_EXPOSURE_GAMMA: str = "comp_exposure_gamma"
+pub const CG_ACC_MIX: str = "comp_mix"
+pub const CG_ACC_GLARE_THRESHOLD: str = "comp_glare_threshold"
+
+priv const CG_MAX_LOOP: u32 = 4294967295u32
+priv const CG_MAX_GROUPS: u32 = 65535u32
+
+priv fn cgpu_sel(cond: graphics.shaders.Bool, yes: graphics.shaders.Scalar, no: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    cond.select(yes, no)
+}
+
+priv fn cgpu_filter_value(kind: graphics.shaders.Uint, x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let ax = x.abs()
+    let scale = graphics.shaders.f(1.6)
+    let q = ax.mul(scale)
+    let box = ax.le(graphics.shaders.f(1.0)).select(graphics.shaders.f(1.0), graphics.shaders.f(0.0))
+    let tent = ax.le(graphics.shaders.f(1.0)).select(graphics.shaders.f(1.0).sub(ax), graphics.shaders.f(0.0))
+    let q2 = q.mul(q)
+    let quad_in = graphics.shaders.f(0.75).sub(q2)
+    let qt = q.sub(graphics.shaders.f(1.5))
+    let quad_out = graphics.shaders.f(0.5).mul(qt).mul(qt)
+    let quad = q.lt(graphics.shaders.f(0.5)).select(quad_in, q.lt(graphics.shaders.f(1.5)).select(quad_out, graphics.shaders.f(0.0)))
+    let cubic_in = graphics.shaders.f(0.5).mul(q2).mul(q).sub(q2).add(graphics.shaders.f(2.0).div(graphics.shaders.f(3.0)))
+    let ct = graphics.shaders.f(2.0).sub(q)
+    let cubic_out = ct.mul(ct).mul(ct).div(graphics.shaders.f(6.0))
+    let cubic = q.lt(graphics.shaders.f(1.0)).select(cubic_in, q.lt(graphics.shaders.f(2.0)).select(cubic_out, graphics.shaders.f(0.0)))
+    let cat_in = graphics.shaders.f(1.5).mul(q2).mul(q).sub(graphics.shaders.f(2.5).mul(q2)).add(graphics.shaders.f(1.0))
+    let cat_out = graphics.shaders.f(-0.5).mul(q2).mul(q).add(graphics.shaders.f(2.5).mul(q2)).sub(graphics.shaders.f(4.0).mul(q)).add(graphics.shaders.f(2.0))
+    let catrom = q.lt(graphics.shaders.f(1.0)).select(cat_in, q.lt(graphics.shaders.f(2.0)).select(cat_out, graphics.shaders.f(0.0)))
+    let b = graphics.shaders.f(1.0).div(graphics.shaders.f(3.0))
+    let c = b
+    let p0 = graphics.shaders.f(6.0).sub(graphics.shaders.f(2.0).mul(b)).div(graphics.shaders.f(6.0))
+    let p2 = graphics.shaders.f(-18.0).add(graphics.shaders.f(12.0).mul(b)).add(graphics.shaders.f(6.0).mul(c)).div(graphics.shaders.f(6.0))
+    let p3 = graphics.shaders.f(12.0).sub(graphics.shaders.f(9.0).mul(b)).sub(graphics.shaders.f(6.0).mul(c)).div(graphics.shaders.f(6.0))
+    let q0 = graphics.shaders.f(8.0).mul(b).add(graphics.shaders.f(24.0).mul(c)).div(graphics.shaders.f(6.0))
+    let q1 = graphics.shaders.f(-12.0).mul(b).sub(graphics.shaders.f(48.0).mul(c)).div(graphics.shaders.f(6.0))
+    let q2c = graphics.shaders.f(6.0).mul(b).add(graphics.shaders.f(30.0).mul(c)).div(graphics.shaders.f(6.0))
+    let q3 = b.neg().sub(graphics.shaders.f(6.0).mul(c)).div(graphics.shaders.f(6.0))
+    let mit_in = p0.add(q2.mul(p2.add(q.mul(p3))))
+    let mit_out = q0.add(q.mul(q1.add(q.mul(q2c.add(q.mul(q3))))))
+    let mitch = q.lt(graphics.shaders.f(1.0)).select(mit_in, q.lt(graphics.shaders.f(2.0)).select(mit_out, graphics.shaders.f(0.0)))
+    let two_s2 = graphics.shaders.f(2.0).mul(scale).mul(scale)
+    let sx = ax.mul(graphics.shaders.f(3.0)).mul(scale)
+    let inv_s = graphics.shaders.f(1.0).div(graphics.shaders.f(3.1415927).mul(two_s2).max(graphics.shaders.f(1.0e-30)).sqrt())
+    let gauss = inv_s.mul(sx.mul(sx).div(two_s2).neg().exp())
+    let r1 = kind.eq(graphics.shaders.u(1u32)).select(tent, box)
+    let r2 = kind.eq(graphics.shaders.u(2u32)).select(quad, r1)
+    let r3 = kind.eq(graphics.shaders.u(3u32)).select(cubic, r2)
+    let r4 = kind.eq(graphics.shaders.u(4u32)).select(catrom, r3)
+    let r5 = kind.eq(graphics.shaders.u(6u32)).select(mitch, r4)
+    kind.eq(graphics.shaders.u(5u32)).or(kind.eq(graphics.shaders.u(7u32))).select(gauss, r5)
+}
+
+priv fn cgpu_load_px(slot: u32, x: graphics.shaders.Uint, y: graphics.shaders.Uint, w: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    let idx = y.mul(w).add(x).mul(graphics.shaders.u(4u32))
+    let r = graphics.shaders.load_at(slot, idx)
+    let g = graphics.shaders.load_at(slot, idx.add(graphics.shaders.u(1u32)))
+    let b = graphics.shaders.load_at(slot, idx.add(graphics.shaders.u(2u32)))
+    let a = graphics.shaders.load_at(slot, idx.add(graphics.shaders.u(3u32)))
+    graphics.shaders.vec4(r, g, b, a)
+}
+
+priv fn cgpu_blur_sample(slot: u32, x: graphics.shaders.Uint, y: graphics.shaders.Uint, k: graphics.shaders.Uint, w: graphics.shaders.Uint, h: graphics.shaders.Uint, horizontal: graphics.shaders.Bool, positive: graphics.shaders.Bool, zero_border: graphics.shaders.Bool) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    let xneg = x.ge(k).select_uint(x.sub(k), graphics.shaders.u(0u32))
+    let xpos_sum = x.add(k)
+    let xpos = xpos_sum.lt(w).select_uint(xpos_sum, w.sub(graphics.shaders.u(1u32)))
+    let yneg = y.ge(k).select_uint(y.sub(k), graphics.shaders.u(0u32))
+    let ypos_sum = y.add(k)
+    let ypos = ypos_sum.lt(h).select_uint(ypos_sum, h.sub(graphics.shaders.u(1u32)))
+    let cx_h = positive.select_uint(xpos, xneg)
+    let cy_v = positive.select_uint(ypos, yneg)
+    let cx = horizontal.select_uint(cx_h, x)
+    let cy = horizontal.select_uint(y, cy_v)
+    let valid_h = positive.and(x.add(k).lt(w)).or(positive.not().and(x.ge(k)))
+    let valid_v = positive.and(y.add(k).lt(h)).or(positive.not().and(y.ge(k)))
+    let valid = horizontal.and(valid_h).or(horizontal.not().and(valid_v))
+    let p = cgpu_load_px(slot, cx, cy, w)
+    let z4 = graphics.shaders.splat4(graphics.shaders.f(0.0))
+    valid.select_vec4(p, zero_border.select_vec4(z4, p))
+}
+
+priv fn cgpu_blur_kernel(horizontal: bool) -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = graphics.shaders.dispatch_id()
+        let width = graphics.shaders.u_input(0u32)
+        let height = graphics.shaders.u_input(1u32)
+        let radius = graphics.shaders.input(2u32)
+        let kind = graphics.shaders.u_input(3u32)
+        let zero_border = graphics.shaders.u_input(4u32).gt(graphics.shaders.u(0u32))
+        let x = gid.x.add(graphics.shaders.u_input(5u32))
+        let y = gid.y.add(graphics.shaders.u_input(6u32))
+        let hor = graphics.shaders.b(horizontal)
+        graphics.shaders.begin_if(x.lt(width).and(y.lt(height)))
+            let out = graphics.shaders.rw_buffer_f32(0)
+            let center = cgpu_load_px(0, x, y, width)
+            let r = radius.max(graphics.shaders.f(0.0))
+            let kcount = r.ceil().to_uint()
+            let acc_r = graphics.shaders.local_f32(center.x)
+            let acc_g = graphics.shaders.local_f32(center.y)
+            let acc_b = graphics.shaders.local_f32(center.z)
+            let acc_a = graphics.shaders.local_f32(center.w)
+            let sum = graphics.shaders.local_f32(graphics.shaders.f(1.0))
+            graphics.shaders.begin_if(r.gt(graphics.shaders.f(0.0)))
+                let w0 = cgpu_filter_value(kind, graphics.shaders.f(0.0))
+                acc_r.set(center.x.mul(w0))
+                acc_g.set(center.y.mul(w0))
+                acc_b.set(center.z.mul(w0))
+                acc_a.set(center.w.mul(w0))
+                sum.set(w0)
+                let end_k = kcount.add(graphics.shaders.u(1u32))
+                let k = graphics.shaders.begin_for(graphics.shaders.u(1u32), end_k, CG_MAX_LOOP)
+                    let wk = cgpu_filter_value(kind, k.to_f32().div(r))
+                    let pl = cgpu_blur_sample(0, x, y, k, width, height, hor, graphics.shaders.b(false), zero_border)
+                    let pr = cgpu_blur_sample(0, x, y, k, width, height, hor, graphics.shaders.b(true), zero_border)
+                    acc_r.set(acc_r.get().add(pl.x.add(pr.x).mul(wk)))
+                    acc_g.set(acc_g.get().add(pl.y.add(pr.y).mul(wk)))
+                    acc_b.set(acc_b.get().add(pl.z.add(pr.z).mul(wk)))
+                    acc_a.set(acc_a.get().add(pl.w.add(pr.w).mul(wk)))
+                    sum.set(sum.get().add(wk.mul(graphics.shaders.f(2.0))))
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+            let use_acc = r.gt(graphics.shaders.f(0.0)).and(sum.get().gt(graphics.shaders.f(0.0)))
+            let inv_s = cgpu_sel(sum.get().gt(graphics.shaders.f(0.0)), graphics.shaders.f(1.0).div(sum.get()), graphics.shaders.f(1.0))
+            let fr = use_acc.select(acc_r.get().mul(inv_s), center.x)
+            let fg = use_acc.select(acc_g.get().mul(inv_s), center.y)
+            let fb = use_acc.select(acc_b.get().mul(inv_s), center.z)
+            let fa = use_acc.select(acc_a.get().mul(inv_s), center.w)
+            let ob = y.mul(width).add(x).mul(graphics.shaders.u(4u32))
+            out.store(ob, fr)
+            out.store(ob.add(graphics.shaders.u(1u32)), fg)
+            out.store(ob.add(graphics.shaders.u(2u32)), fb)
+            out.store(ob.add(graphics.shaders.u(3u32)), fa)
+        graphics.shaders.end_if()
+        graphics.shaders.finish_compute(8, 8, 1)
+    }
+}
+
+pub fn prog_comp_blur_h() -> graphics.shaders.ComputeProgram {
+    cgpu_blur_kernel(true)
+}
+
+pub fn prog_comp_blur_v() -> graphics.shaders.ComputeProgram {
+    cgpu_blur_kernel(false)
+}
+
+pub fn prog_comp_alpha_over() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = graphics.shaders.dispatch_id()
+        let width = graphics.shaders.u_input(0u32)
+        let height = graphics.shaders.u_input(1u32)
+        let factor = graphics.shaders.input(2u32)
+        let op_type = graphics.shaders.u_input(3u32)
+        let straight = graphics.shaders.u_input(4u32).gt(graphics.shaders.u(0u32))
+        let x = gid.x.add(graphics.shaders.u_input(5u32))
+        let y = gid.y.add(graphics.shaders.u_input(6u32))
+        graphics.shaders.begin_if(x.lt(width).and(y.lt(height)))
+            let b = cgpu_load_px(0, x, y, width)
+            let f = cgpu_load_px(1, x, y, width)
+            let fa = f.w.clamp(graphics.shaders.f(0.0), graphics.shaders.f(1.0))
+            let fc = straight.select_vec4(f.times(fa), f)
+            let ba = b.w.clamp(graphics.shaders.f(0.0), graphics.shaders.f(1.0))
+            let inv_fa = graphics.shaders.f(1.0).sub(fa)
+            let jd_lt = fa.add(ba).lt(graphics.shaders.f(1.0))
+            let disjoint = jd_lt.select_vec4(fc.add(b), fc.add(b.div(graphics.shaders.splat4(ba.max(graphics.shaders.f(1.0e-30)))).times(inv_fa)))
+            let conj = fa.gt(ba).select_vec4(fc, fc.add(b.times(graphics.shaders.f(1.0).sub(cgpu_sdiv(fa, ba)))))
+            let over = fc.add(b.times(inv_fa))
+            let m1 = op_type.eq(graphics.shaders.u(1u32)).select_vec4(disjoint, over)
+            let mixed = op_type.eq(graphics.shaders.u(2u32)).select_vec4(conj, m1)
+            let out = b.times(graphics.shaders.f(1.0).sub(factor)).add(mixed.times(factor))
+            let ob = y.mul(width).add(x).mul(graphics.shaders.u(4u32))
+            let dst = graphics.shaders.rw_buffer_f32(0)
+            dst.store(ob, out.x)
+            dst.store(ob.add(graphics.shaders.u(1u32)), out.y)
+            dst.store(ob.add(graphics.shaders.u(2u32)), out.z)
+            dst.store(ob.add(graphics.shaders.u(3u32)), out.w)
+        graphics.shaders.end_if()
+        graphics.shaders.finish_compute(8, 8, 1)
+    }
+}
+
+pub fn prog_comp_exposure_gamma() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = graphics.shaders.dispatch_id()
+        let width = graphics.shaders.u_input(0u32)
+        let height = graphics.shaders.u_input(1u32)
+        let exposure = graphics.shaders.input(2u32)
+        let gamma = graphics.shaders.input(3u32)
+        let x = gid.x.add(graphics.shaders.u_input(4u32))
+        let y = gid.y.add(graphics.shaders.u_input(5u32))
+        graphics.shaders.begin_if(x.lt(width).and(y.lt(height)))
+            let c = cgpu_load_px(0, x, y, width)
+            let sc = exposure.exp2()
+            let r0 = c.x.mul(sc)
+            let g0 = c.y.mul(sc)
+            let b0 = c.z.mul(sc)
+            let r = r0.gt(graphics.shaders.f(0.0)).select(r0.pow(gamma), r0)
+            let g = g0.gt(graphics.shaders.f(0.0)).select(g0.pow(gamma), g0)
+            let b = b0.gt(graphics.shaders.f(0.0)).select(b0.pow(gamma), b0)
+            let ob = y.mul(width).add(x).mul(graphics.shaders.u(4u32))
+            let dst = graphics.shaders.rw_buffer_f32(0)
+            dst.store(ob, r)
+            dst.store(ob.add(graphics.shaders.u(1u32)), g)
+            dst.store(ob.add(graphics.shaders.u(2u32)), b)
+            dst.store(ob.add(graphics.shaders.u(3u32)), c.w)
+        graphics.shaders.end_if()
+        graphics.shaders.finish_compute(8, 8, 1)
+    }
+}
+
+priv fn cgpu_sdiv(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    cgpu_sel(b.eq(graphics.shaders.f(0.0)), graphics.shaders.f(0.0), a.div(b))
+}
+
+priv fn cgpu_rgb_to_hsv(r: graphics.shaders.Scalar, g: graphics.shaders.Scalar, b: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let cmax = r.max(g).max(b)
+    let cmin = r.min(g).min(b)
+    let v = cmax
+    let d = cmax.sub(cmin)
+    let zero = cmax.eq(graphics.shaders.f(0.0)).or(d.eq(graphics.shaders.f(0.0)))
+    let s = cgpu_sdiv(d, cmax.max(graphics.shaders.f(1.0e-30)))
+    let dd = d.max(graphics.shaders.f(1.0e-30))
+    let h_r = cgpu_sdiv(g.sub(b), dd)
+    let h_g = graphics.shaders.f(2.0).add(cgpu_sdiv(b.sub(r), dd))
+    let h_b = graphics.shaders.f(4.0).add(cgpu_sdiv(r.sub(g), dd))
+    let h0 = r.eq(cmax).select(h_r, g.eq(cmax).select(h_g, h_b))
+    let h1 = h0.div(graphics.shaders.f(6.0))
+    let h = h1.lt(graphics.shaders.f(0.0)).select(h1.add(graphics.shaders.f(1.0)), h1)
+    zero.select_vec3(graphics.shaders.vec(graphics.shaders.f(0.0), graphics.shaders.f(0.0), v), graphics.shaders.vec(h, s, v))
+}
+
+priv fn cgpu_hsv_to_rgb(h: graphics.shaders.Scalar, s: graphics.shaders.Scalar, v: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let hh0 = h.sub(h.floor()).mul(graphics.shaders.f(6.0))
+    let hh = hh0.ge(graphics.shaders.f(6.0)).select(graphics.shaders.f(0.0), hh0)
+    let fl = hh.floor()
+    let i = fl.to_uint()
+    let fr = hh.sub(fl)
+    let p = v.mul(graphics.shaders.f(1.0).sub(s))
+    let q = v.mul(graphics.shaders.f(1.0).sub(s.mul(fr)))
+    let t = v.mul(graphics.shaders.f(1.0).sub(s.mul(graphics.shaders.f(1.0).sub(fr))))
+    let c0 = graphics.shaders.vec(v, t, p)
+    let c1 = graphics.shaders.vec(q, v, p)
+    let c2 = graphics.shaders.vec(p, v, t)
+    let c3 = graphics.shaders.vec(p, q, v)
+    let c4 = graphics.shaders.vec(t, p, v)
+    let c5 = graphics.shaders.vec(v, p, q)
+    let s5 = i.eq(graphics.shaders.u(5u32)).select_vec3(c5, c4)
+    let s4 = i.eq(graphics.shaders.u(4u32)).select_vec3(c4, s5)
+    let s3 = i.eq(graphics.shaders.u(3u32)).select_vec3(c3, s4)
+    let s2 = i.eq(graphics.shaders.u(2u32)).select_vec3(c2, s3)
+    let s1 = i.eq(graphics.shaders.u(1u32)).select_vec3(c1, s2)
+    let sel = i.eq(graphics.shaders.u(0u32)).select_vec3(c0, s1)
+    s.eq(graphics.shaders.f(0.0)).select_vec3(graphics.shaders.vec(v, v, v), sel)
+}
+
+priv fn cgpu_blend_scalar(mode: graphics.shaders.Uint, a: graphics.shaders.Scalar, b: graphics.shaders.Scalar, fac: graphics.shaders.Scalar, facm: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let mixv = facm.mul(a).add(fac.mul(b))
+    let addv = a.add(fac.mul(b))
+    let mulv = a.mul(facm.add(fac.mul(b)))
+    let subv = a.sub(fac.mul(b))
+    let screen = graphics.shaders.f(1.0).sub(facm.add(fac.mul(graphics.shaders.f(1.0).sub(b))).mul(graphics.shaders.f(1.0).sub(a)))
+    let divv = cgpu_sel(b.eq(graphics.shaders.f(0.0)), a, facm.mul(a).add(fac.mul(cgpu_sdiv(a, b))))
+    let diff = facm.mul(a).add(fac.mul(a.sub(b).abs()))
+    let excl = facm.mul(a).add(fac.mul(a.add(b).sub(graphics.shaders.f(2.0).mul(a).mul(b)))).max(graphics.shaders.f(0.0))
+    let dark = a.min(b).mul(fac).add(a.mul(facm))
+    let light = a.max(b).mul(fac).add(a.mul(facm))
+    let ov_lo = a.mul(facm.add(graphics.shaders.f(2.0).mul(fac).mul(b)))
+    let ov_hi = graphics.shaders.f(1.0).sub(facm.add(graphics.shaders.f(2.0).mul(fac).mul(graphics.shaders.f(1.0).sub(b))).mul(graphics.shaders.f(1.0).sub(a)))
+    let overlay = a.lt(graphics.shaders.f(0.5)).select(ov_lo, ov_hi)
+    let dod_den = graphics.shaders.f(1.0).sub(fac.mul(b))
+    let dod_val = dod_den.le(graphics.shaders.f(0.0)).select(graphics.shaders.f(1.0), cgpu_sdiv(a, dod_den).min(graphics.shaders.f(1.0)))
+    let dodge = cgpu_sel(a.eq(graphics.shaders.f(0.0)), a, dod_val)
+    let burn_den = facm.add(fac.mul(b))
+    let burn_val = burn_den.le(graphics.shaders.f(0.0)).select(graphics.shaders.f(0.0), graphics.shaders.f(1.0).sub(cgpu_sdiv(graphics.shaders.f(1.0).sub(a), burn_den)).clamp(graphics.shaders.f(0.0), graphics.shaders.f(1.0)))
+    let scr = graphics.shaders.f(1.0).sub(graphics.shaders.f(1.0).sub(b).mul(graphics.shaders.f(1.0).sub(a)))
+    let soft = facm.mul(a).add(fac.mul(graphics.shaders.f(1.0).sub(a).mul(b).mul(a).add(a.mul(scr))))
+    let lin_hi = a.add(fac.mul(graphics.shaders.f(2.0).mul(b.sub(graphics.shaders.f(0.5)))))
+    let lin_lo = a.add(fac.mul(graphics.shaders.f(2.0).mul(b).sub(graphics.shaders.f(1.0))))
+    let lin = b.gt(graphics.shaders.f(0.5)).select(lin_hi, lin_lo)
+    let hl_lo = graphics.shaders.f(2.0).mul(a).mul(b)
+    let hl_hi = graphics.shaders.f(1.0).sub(graphics.shaders.f(2.0).mul(graphics.shaders.f(1.0).sub(a)).mul(graphics.shaders.f(1.0).sub(b)))
+    let hl = b.lt(graphics.shaders.f(0.5)).select(hl_lo, hl_hi)
+    let hard = facm.mul(a).add(fac.mul(hl))
+    let m0 = mode.eq(graphics.shaders.u(0u32)).select(mixv, a)
+    let m1 = mode.eq(graphics.shaders.u(1u32)).select(addv, m0)
+    let m2 = mode.eq(graphics.shaders.u(2u32)).select(mulv, m1)
+    let m3 = mode.eq(graphics.shaders.u(3u32)).select(subv, m2)
+    let m4 = mode.eq(graphics.shaders.u(4u32)).select(screen, m3)
+    let m5 = mode.eq(graphics.shaders.u(5u32)).select(divv, m4)
+    let m6 = mode.eq(graphics.shaders.u(6u32)).select(diff, m5)
+    let m7 = mode.eq(graphics.shaders.u(7u32)).select(dark, m6)
+    let m8 = mode.eq(graphics.shaders.u(8u32)).select(light, m7)
+    let m9 = mode.eq(graphics.shaders.u(9u32)).select(overlay, m8)
+    let m10 = mode.eq(graphics.shaders.u(10u32)).select(dodge, m9)
+    let m11 = mode.eq(graphics.shaders.u(11u32)).select(burn_val, m10)
+    let m16 = mode.eq(graphics.shaders.u(16u32)).select(soft, m11)
+    let m17 = mode.eq(graphics.shaders.u(17u32)).select(lin, m16)
+    let m18 = mode.eq(graphics.shaders.u(18u32)).select(excl, m17)
+    mode.eq(graphics.shaders.u(19u32)).select(hard, m18)
+}
+
+priv fn cgpu_blend_rgb(mode: graphics.shaders.Uint, a: graphics.shaders.Vec3, b: graphics.shaders.Vec3, fac: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let facm = graphics.shaders.f(1.0).sub(fac)
+    let scalar = graphics.shaders.vec(
+        cgpu_blend_scalar(mode, a.x, b.x, fac, facm),
+        cgpu_blend_scalar(mode, a.y, b.y, fac, facm),
+        cgpu_blend_scalar(mode, a.z, b.z, fac, facm),
+    )
+    let hsv_a = cgpu_rgb_to_hsv(a.x, a.y, a.z)
+    let hsv_b = cgpu_rgb_to_hsv(b.x, b.y, b.z)
+    let hue_cond = hsv_b.y.eq(graphics.shaders.f(0.0)).not()
+    let hue_tmp = cgpu_hsv_to_rgb(hsv_b.x, hsv_a.y, hsv_a.z)
+    let hue = hue_cond.select_vec3(a.times(facm).add(hue_tmp.times(fac)), a)
+    let sat_cond = hsv_a.y.eq(graphics.shaders.f(0.0)).not()
+    let sat_tmp = cgpu_hsv_to_rgb(hsv_a.x, facm.mul(hsv_a.y).add(fac.mul(hsv_b.y)), hsv_a.z)
+    let sat = sat_cond.select_vec3(sat_tmp, a)
+    let val_tmp = cgpu_hsv_to_rgb(hsv_a.x, hsv_a.y, facm.mul(hsv_a.z).add(fac.mul(hsv_b.z)))
+    let col_cond = hsv_b.y.eq(graphics.shaders.f(0.0)).not()
+    let col_tmp = cgpu_hsv_to_rgb(hsv_b.x, hsv_b.y, hsv_a.z)
+    let col = col_cond.select_vec3(a.times(facm).add(col_tmp.times(fac)), a)
+    let out0 = mode.eq(graphics.shaders.u(12u32)).select_vec3(hue, scalar)
+    let out1 = mode.eq(graphics.shaders.u(13u32)).select_vec3(sat, out0)
+    let out2 = mode.eq(graphics.shaders.u(14u32)).select_vec3(val_tmp, out1)
+    mode.eq(graphics.shaders.u(15u32)).select_vec3(col, out2)
+}
+
+pub fn prog_comp_mix() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = graphics.shaders.dispatch_id()
+        let width = graphics.shaders.u_input(0u32)
+        let height = graphics.shaders.u_input(1u32)
+        let fac_in = graphics.shaders.input(2u32)
+        let mode = graphics.shaders.u_input(3u32)
+        let use_alpha = graphics.shaders.u_input(4u32).gt(graphics.shaders.u(0u32))
+        let clamp_factor = graphics.shaders.u_input(5u32).gt(graphics.shaders.u(0u32))
+        let clamp_result = graphics.shaders.u_input(6u32).gt(graphics.shaders.u(0u32))
+        let preserve_alpha = graphics.shaders.u_input(7u32).gt(graphics.shaders.u(0u32))
+        let x = gid.x.add(graphics.shaders.u_input(8u32))
+        let y = gid.y.add(graphics.shaders.u_input(9u32))
+        graphics.shaders.begin_if(x.lt(width).and(y.lt(height)))
+            let a = cgpu_load_px(0, x, y, width)
+            let b = cgpu_load_px(1, x, y, width)
+            let f0 = clamp_factor.select(fac_in.clamp(graphics.shaders.f(0.0), graphics.shaders.f(1.0)), fac_in)
+            let ff = use_alpha.select(f0.mul(b.w), f0)
+            let av = graphics.shaders.vec(a.x, a.y, a.z)
+            let bv = graphics.shaders.vec(b.x, b.y, b.z)
+            let rgb = cgpu_blend_rgb(mode, av, bv, ff)
+            let facm = graphics.shaders.f(1.0).sub(ff)
+            let alpha_mix = facm.mul(a.w).add(ff.mul(b.w))
+            let alpha = mode.eq(graphics.shaders.u(0u32)).select(alpha_mix, a.w)
+            let vout = graphics.shaders.vec4(rgb.x, rgb.y, rgb.z, alpha)
+            let out = preserve_alpha.select_vec4(graphics.shaders.vec4(rgb.x, rgb.y, rgb.z, a.w), vout)
+            let lo = graphics.shaders.splat4(graphics.shaders.f(0.0))
+            let hi = graphics.shaders.splat4(graphics.shaders.f(1.0))
+            let clamped = clamp_result.select_vec4(out.clamp(lo, hi), out)
+            let ob = y.mul(width).add(x).mul(graphics.shaders.u(4u32))
+            let dst = graphics.shaders.rw_buffer_f32(0)
+            dst.store(ob, clamped.x)
+            dst.store(ob.add(graphics.shaders.u(1u32)), clamped.y)
+            dst.store(ob.add(graphics.shaders.u(2u32)), clamped.z)
+            dst.store(ob.add(graphics.shaders.u(3u32)), clamped.w)
+        graphics.shaders.end_if()
+        graphics.shaders.finish_compute(8, 8, 1)
+    }
+}
+
+priv fn cgpu_smooth_min(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar, s: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let h = s.sub(a.sub(b).abs()).max(graphics.shaders.f(0.0)).div(s.max(graphics.shaders.f(1.0e-30)))
+    let soft = a.min(b).sub(h.mul(h).mul(s).mul(graphics.shaders.f(0.25)))
+    s.eq(graphics.shaders.f(0.0)).select(a.min(b), soft)
+}
+
+priv fn cgpu_smooth_max(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar, s: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    cgpu_smooth_min(a.neg(), b.neg(), s).neg()
+}
+
+priv fn cgpu_adaptive_clamp(x: graphics.shaders.Scalar, min_v: graphics.shaders.Scalar, max_v: graphics.shaders.Scalar, smoothness: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let range = max_v.sub(min_v).abs()
+    let min_s = smoothness.min(min_v.abs().min(range))
+    let max_s = smoothness.min(max_v.abs().min(range))
+    cgpu_smooth_min(max_v, cgpu_smooth_max(min_v, x, min_s), max_s)
+}
+
+pub fn prog_comp_glare_threshold() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = graphics.shaders.dispatch_id()
+        let width = graphics.shaders.u_input(0u32)
+        let height = graphics.shaders.u_input(1u32)
+        let threshold = graphics.shaders.input(2u32)
+        let smoothness = graphics.shaders.input(3u32)
+        let max_b = graphics.shaders.input(4u32)
+        let x = gid.x.add(graphics.shaders.u_input(5u32))
+        let y = gid.y.add(graphics.shaders.u_input(6u32))
+        graphics.shaders.begin_if(x.lt(width).and(y.lt(height)))
+            let c = cgpu_load_px(0, x, y, width)
+            let r = c.x.max(graphics.shaders.f(0.0))
+            let g = c.y.max(graphics.shaders.f(0.0))
+            let b = c.z.max(graphics.shaders.f(0.0))
+            let hsv = cgpu_rgb_to_hsv(r, g, b)
+            let clamped = cgpu_adaptive_clamp(hsv.z, threshold, max_b, smoothness)
+            let vv = clamped.sub(threshold).max(graphics.shaders.f(0.0))
+            let rgb = cgpu_hsv_to_rgb(hsv.x, hsv.y, vv)
+            let ob = y.mul(width).add(x).mul(graphics.shaders.u(4u32))
+            let dst = graphics.shaders.rw_buffer_f32(0)
+            dst.store(ob, rgb.x)
+            dst.store(ob.add(graphics.shaders.u(1u32)), rgb.y)
+            dst.store(ob.add(graphics.shaders.u(2u32)), rgb.z)
+            dst.store(ob.add(graphics.shaders.u(3u32)), graphics.shaders.f(1.0))
+        graphics.shaders.end_if()
+        graphics.shaders.finish_compute(8, 8, 1)
+    }
+}
+
+priv fn cgpu_emit(name: str, p: graphics.shaders.ComputeProgram, float_mask: u32) -> (str, str, str) {
+    let src = try {
+        ba_core.preview_raster.wrap_uniform_slang(p, ba_core.preview_raster.kernel_param_words(name), float_mask)?
+    } catch {
+        graphics.shaders.MissingInput { index: _ } => { return (name.clone(), "", "") }
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(src)
+    let hex = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    (name.clone(), src, hex)
+}
+
+pub fn emit_comp_slang() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    out.push(cgpu_emit("comp_blur_h", prog_comp_blur_h(), 4u32))
+    out.push(cgpu_emit("comp_blur_v", prog_comp_blur_v(), 4u32))
+    out.push(cgpu_emit("comp_alpha_over", prog_comp_alpha_over(), 4u32))
+    out.push(cgpu_emit("comp_exposure_gamma", prog_comp_exposure_gamma(), 12u32))
+    out.push(cgpu_emit("comp_mix", prog_comp_mix(), 4u32))
+    out.push(cgpu_emit("comp_glare_threshold", prog_comp_glare_threshold(), 28u32))
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Host runners (GPU + CPU dispatch parity)
+// ---------------------------------------------------------------------------
+
+priv fn cgpu_pack_img(img: FloatImage) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(img.pixels.len() * 4u64)
+    for p in img.pixels {
+        out.push(std.f32.to_bits(p[0u64]))
+        out.push(std.f32.to_bits(p[1u64]))
+        out.push(std.f32.to_bits(p[2u64]))
+        out.push(std.f32.to_bits(p[3u64]))
+    }
+    move out
+}
+
+priv fn cgpu_unpack_img(width: u64, height: u64, words: Vec<u32>) -> FloatImage {
+    let n = width * height
+    let pixels: Vec<[f32; 4]> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = i * 4u64
+        pixels.push([
+            std.f32.from_bits(words[b]),
+            std.f32.from_bits(words[b + 1u64]),
+            std.f32.from_bits(words[b + 2u64]),
+            std.f32.from_bits(words[b + 3u64]),
+        ])
+        i += 1u64
+    }
+    FloatImage.from_pixels(width, height, move pixels)
+}
+
+priv fn cgpu_image_bytes(w: u64, h: u64) -> Result<u64, ba_core.Error> {
+    let px = match ba_core.checked_mul_u64(w, h) {
+        .Some(v) => v
+        .None => { return ba_core.bail("compositor image size overflow") }
+    }
+    let words = match ba_core.checked_mul_u64(px, 4u64) {
+        .Some(v) => v
+        .None => { return ba_core.bail("compositor image word size overflow") }
+    }
+    let bytes = match ba_core.checked_mul_u64(px, 16u64) {
+        .Some(v) => v
+        .None => { return ba_core.bail("compositor image byte size overflow") }
+    }
+    if bytes > 9223372036854775807u64 || words > std.u32.MAX.to_u64() {
+        return ba_core.bail("compositor image exceeds buffer indexing range")
+    }
+    .Ok(bytes)
+}
+
+priv fn cgpu_dims(img: FloatImage) -> Result<(u32, u32), ba_core.Error> {
+    if img.width > std.u32.MAX.to_u64() || img.height > std.u32.MAX.to_u64() {
+        return ba_core.bail("compositor image dimensions exceed u32")
+    }
+    let _ = cgpu_image_bytes(img.width, img.height)?
+    .Ok((img.width.to_u32(), img.height.to_u32()))
+}
+
+pub struct CgpuKernelSig {
+    pub name: str = ""
+    pub kernel: graphics.dispatch.Kernel
+}
+
+pub struct CgpuKernelSet {
+    pub items: Vec<CgpuKernelSig> = []
+}
+
+priv fn cgpu_declare(mut list: graphics.dispatch.List, kset: CgpuKernelSet, name: str) -> Result<(), ba_core.Error> {
+    let i = 0u64
+    while i < kset.items.len() {
+        if kset.items[i].name == name {
+            list.declare(kset.items[i].kernel.clone())
+            return .Ok(())
+        }
+        i += 1u64
+    }
+    ba_core.bail("missing registered compositor kernel")
+}
+
+priv fn cgpu_gpu_set(mut r: graphics.dispatch.gpu.Runner, mut kset: CgpuKernelSet, name: str, p: graphics.shaders.ComputeProgram, use_spirv: bool) -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu } {
+    let module = ba_core.preview_raster.kernel_module(name, use_spirv)?
+    let k = r.set_kernel(name, p, module) catch {
+        graphics.dispatch.gpu.Error { .. } => { return .Err(ba_core.err("compositor kernel registration failed")) }
+    }
+    kset.items.push(CgpuKernelSig { name: name.clone(), kernel: k })
+    .Ok(())
+}
+
+priv fn cgpu_gpu_run(mut r: graphics.dispatch.gpu.Runner, list: graphics.dispatch.List) -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu } {
+    let _ = r.run(list) catch {
+        graphics.dispatch.gpu.Error { .. } => { return .Err(ba_core.err("compositor GPU dispatch failed")) }
+        graphics.dispatch.Error { .. } => { return .Err(ba_core.err("compositor dispatch list invalid")) }
+    }
+    .Ok(())
+}
+
+priv fn cgpu_gpu_read(r: graphics.dispatch.gpu.Runner, name: str) -> Result<Vec<u32>, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let words = r.read(name) catch {
+        graphics.dispatch.gpu.Error { .. } => { return .Err(ba_core.err("compositor GPU readback failed: ${name}")) }
+    }
+    .Ok(words)
+}
+
+priv fn cgpu_cpu_set(mut r: graphics.dispatch.cpu.Runner, mut kset: CgpuKernelSet, name: str, move p: graphics.shaders.ComputeProgram) -> Result<(), ba_core.Error> {
+    let k = r.set_kernel(name, move p) catch {
+        graphics.dispatch.cpu.Error { .. } => { return .Err(ba_core.err("compositor CPU kernel registration failed")) }
+    }
+    kset.items.push(CgpuKernelSig { name: name.clone(), kernel: k })
+    .Ok(())
+}
+
+priv fn cgpu_cpu_run(mut r: graphics.dispatch.cpu.Runner, list: graphics.dispatch.List) -> Result<(), ba_core.Error> {
+    let _ = r.run(list) catch {
+        graphics.dispatch.cpu.Error { .. } => { return .Err(ba_core.err("compositor CPU dispatch failed")) }
+        graphics.dispatch.Error { .. } => { return .Err(ba_core.err("compositor dispatch list invalid")) }
+    }
+    .Ok(())
+}
+
+priv fn cgpu_cpu_read(r: graphics.dispatch.cpu.Runner, name: str) -> Result<Vec<u32>, ba_core.Error> {
+    let words = r.read(name) catch {
+        graphics.dispatch.cpu.Error { .. } => { return .Err(ba_core.err("compositor CPU readback failed: ${name}")) }
+    }
+    .Ok(words)
+}
+
+priv fn cgpu_cpu_register_all(mut r: graphics.dispatch.cpu.Runner) -> Result<CgpuKernelSet, ba_core.Error> {
+    let kset = CgpuKernelSet {}
+    cgpu_cpu_set(mut r, mut kset, CG_ACC_BLUR_H, move prog_comp_blur_h())?
+    cgpu_cpu_set(mut r, mut kset, CG_ACC_BLUR_V, move prog_comp_blur_v())?
+    cgpu_cpu_set(mut r, mut kset, CG_ACC_ALPHA_OVER, move prog_comp_alpha_over())?
+    cgpu_cpu_set(mut r, mut kset, CG_ACC_EXPOSURE_GAMMA, move prog_comp_exposure_gamma())?
+    cgpu_cpu_set(mut r, mut kset, CG_ACC_MIX, move prog_comp_mix())?
+    cgpu_cpu_set(mut r, mut kset, CG_ACC_GLARE_THRESHOLD, move prog_comp_glare_threshold())?
+    .Ok(kset)
+}
+
+priv fn cgpu_blur_kind(kind: BlurType) -> u32 {
+    match kind {
+        .Box => 0u32
+        .Tent => 1u32
+        .Quad => 2u32
+        .Cubic => 3u32
+        .Catrom => 4u32
+        .Gauss => 5u32
+        .Mitch => 6u32
+        .FastGauss => 7u32
+    }
+}
+
+priv fn cgpu_blend_mode(mode: BlendMode) -> u32 {
+    match mode {
+        .Mix => 0u32
+        .Add => 1u32
+        .Multiply => 2u32
+        .Subtract => 3u32
+        .Screen => 4u32
+        .Divide => 5u32
+        .Difference => 6u32
+        .Darken => 7u32
+        .Lighten => 8u32
+        .Overlay => 9u32
+        .Dodge => 10u32
+        .Burn => 11u32
+        .Hue => 12u32
+        .Saturation => 13u32
+        .Value => 14u32
+        .Color => 15u32
+        .SoftLight => 16u32
+        .LinearLight => 17u32
+        .Exclusion => 18u32
+        .HardLight => 19u32
+    }
+}
+
+priv fn cgpu_xtiles(w: u32) -> u32 {
+    let gx = (w + 7u32) / 8u32
+    (gx + CG_MAX_GROUPS - 1u32) / CG_MAX_GROUPS
+}
+
+priv fn cgpu_ytiles(h: u32) -> u32 {
+    let gy = (h + 7u32) / 8u32
+    (gy + CG_MAX_GROUPS - 1u32) / CG_MAX_GROUPS
+}
+
+priv fn cgpu_tile_groups(w: u32, h: u32, cx: u32, cy: u32) -> (u32, u32, u32, u32) {
+    let gxtotal = (w + 7u32) / 8u32
+    let gytotal = (h + 7u32) / 8u32
+    let x0 = cx * CG_MAX_GROUPS
+    let y0 = cy * CG_MAX_GROUPS
+    let rx = gxtotal - x0
+    let ry = gytotal - y0
+    let gx = if rx > CG_MAX_GROUPS { CG_MAX_GROUPS } else { rx }
+    let gy = if ry > CG_MAX_GROUPS { CG_MAX_GROUPS } else { ry }
+    (gx, gy, x0 * 8u32, y0 * 8u32)
+}
+
+priv fn cgpu_blur_list(w: u32, h: u32, rx: f32, ry: f32, kind_u: u32, zero_u: u32, kset: CgpuKernelSet) -> Result<graphics.dispatch.List, ba_core.Error> {
+    let list = graphics.dispatch.List {}
+    cgpu_declare(mut list, kset, CG_ACC_BLUR_H)?
+    cgpu_declare(mut list, kset, CG_ACC_BLUR_V)?
+    let bytes = cgpu_image_bytes(w.to_u64(), h.to_u64())?
+    let src = list.push_resource("comp/src", bytes, .Input)
+    let tmp = list.push_resource("comp/tmp", bytes, .Scratch)
+    let dst = list.push_resource("comp/out", bytes, .Output)
+    let xt = cgpu_xtiles(w)
+    let yt = cgpu_ytiles(h)
+    let cy = 0u32
+    while cy < yt {
+        let cx = 0u32
+        while cx < xt {
+            let (gx, gy, xb, yb) = cgpu_tile_groups(w, h, cx, cy)
+            let words: Vec<u32> = [w, h, std.f32.to_bits(rx), kind_u, zero_u, xb, yb]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: CG_ACC_BLUR_H
+                extent: .Groups { x: gx, y: gy }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, src)
+                    graphics.dispatch.Binding.read_write(3, 16, tmp)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    cy = 0u32
+    while cy < yt {
+        let cx2 = 0u32
+        while cx2 < xt {
+            let (gx2, gy2, xb2, yb2) = cgpu_tile_groups(w, h, cx2, cy)
+            let words2: Vec<u32> = [w, h, std.f32.to_bits(ry), kind_u, zero_u, xb2, yb2]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: CG_ACC_BLUR_V
+                extent: .Groups { x: gx2, y: gy2 }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, tmp)
+                    graphics.dispatch.Binding.read_write(3, 16, dst)
+                ]
+                params: .Some(.Inline { words: move words2 })
+            })
+            cx2 += 1u32
+        }
+        cy += 1u32
+    }
+    .Ok(list)
+}
+
+priv fn cgpu_alpha_list(w: u32, h: u32, fac: f32, op_type: u32, straight: u32, kset: CgpuKernelSet) -> Result<graphics.dispatch.List, ba_core.Error> {
+    let list = graphics.dispatch.List {}
+    cgpu_declare(mut list, kset, CG_ACC_ALPHA_OVER)?
+    let bytes = cgpu_image_bytes(w.to_u64(), h.to_u64())?
+    let bg = list.push_resource("comp/bg", bytes, .Input)
+    let fg = list.push_resource("comp/fg", bytes, .Input)
+    let out = list.push_resource("comp/out", bytes, .Output)
+    let xt = cgpu_xtiles(w)
+    let yt = cgpu_ytiles(h)
+    let cy = 0u32
+    while cy < yt {
+        let cx = 0u32
+        while cx < xt {
+            let (gx, gy, xb, yb) = cgpu_tile_groups(w, h, cx, cy)
+            let words: Vec<u32> = [w, h, std.f32.to_bits(fac), op_type, straight, xb, yb]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: CG_ACC_ALPHA_OVER
+                extent: .Groups { x: gx, y: gy }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, bg)
+                    graphics.dispatch.Binding.read(0, 2, fg)
+                    graphics.dispatch.Binding.read_write(3, 16, out)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    .Ok(list)
+}
+
+priv fn cgpu_exposure_list(w: u32, h: u32, exposure: f32, gamma: f32, kset: CgpuKernelSet) -> Result<graphics.dispatch.List, ba_core.Error> {
+    let list = graphics.dispatch.List {}
+    cgpu_declare(mut list, kset, CG_ACC_EXPOSURE_GAMMA)?
+    let bytes = cgpu_image_bytes(w.to_u64(), h.to_u64())?
+    let src = list.push_resource("comp/src", bytes, .Input)
+    let out = list.push_resource("comp/out", bytes, .Output)
+    let xt = cgpu_xtiles(w)
+    let yt = cgpu_ytiles(h)
+    let cy = 0u32
+    while cy < yt {
+        let cx = 0u32
+        while cx < xt {
+            let (gx, gy, xb, yb) = cgpu_tile_groups(w, h, cx, cy)
+            let words: Vec<u32> = [w, h, std.f32.to_bits(exposure), std.f32.to_bits(gamma), xb, yb]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: CG_ACC_EXPOSURE_GAMMA
+                extent: .Groups { x: gx, y: gy }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, src)
+                    graphics.dispatch.Binding.read_write(3, 16, out)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    .Ok(list)
+}
+
+priv fn cgpu_mix_list(w: u32, h: u32, fac: f32, mode_u: u32, use_alpha: u32, clamp_factor: u32, clamp_result: u32, preserve_alpha: u32, kset: CgpuKernelSet) -> Result<graphics.dispatch.List, ba_core.Error> {
+    let list = graphics.dispatch.List {}
+    cgpu_declare(mut list, kset, CG_ACC_MIX)?
+    let bytes = cgpu_image_bytes(w.to_u64(), h.to_u64())?
+    let ra = list.push_resource("comp/a", bytes, .Input)
+    let rb = list.push_resource("comp/b", bytes, .Input)
+    let out = list.push_resource("comp/out", bytes, .Output)
+    let xt = cgpu_xtiles(w)
+    let yt = cgpu_ytiles(h)
+    let cy = 0u32
+    while cy < yt {
+        let cx = 0u32
+        while cx < xt {
+            let (gx, gy, xb, yb) = cgpu_tile_groups(w, h, cx, cy)
+            let words: Vec<u32> = [w, h, std.f32.to_bits(fac), mode_u, use_alpha, clamp_factor, clamp_result, preserve_alpha, xb, yb]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: CG_ACC_MIX
+                extent: .Groups { x: gx, y: gy }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, ra)
+                    graphics.dispatch.Binding.read(0, 2, rb)
+                    graphics.dispatch.Binding.read_write(3, 16, out)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    .Ok(list)
+}
+
+priv fn cgpu_glare_list(w: u32, h: u32, threshold: f32, smoothness: f32, max_b: f32, kset: CgpuKernelSet) -> Result<graphics.dispatch.List, ba_core.Error> {
+    let list = graphics.dispatch.List {}
+    cgpu_declare(mut list, kset, CG_ACC_GLARE_THRESHOLD)?
+    let bytes = cgpu_image_bytes(w.to_u64(), h.to_u64())?
+    let src = list.push_resource("comp/src", bytes, .Input)
+    let out = list.push_resource("comp/out", bytes, .Output)
+    let xt = cgpu_xtiles(w)
+    let yt = cgpu_ytiles(h)
+    let cy = 0u32
+    while cy < yt {
+        let cx = 0u32
+        while cx < xt {
+            let (gx, gy, xb, yb) = cgpu_tile_groups(w, h, cx, cy)
+            let words: Vec<u32> = [w, h, std.f32.to_bits(threshold), std.f32.to_bits(smoothness), std.f32.to_bits(max_b), xb, yb]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: CG_ACC_GLARE_THRESHOLD
+                extent: .Groups { x: gx, y: gy }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, src)
+                    graphics.dispatch.Binding.read_write(3, 16, out)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    .Ok(list)
+}
+
+pub linear struct GpuCompositor {
+    priv runner: graphics.dispatch.gpu.Runner
+    priv kernels: CgpuKernelSet
+    priv use_spirv: bool
+}
+
+pub fn GpuCompositor.new() -> Result<GpuCompositor, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    if caps.backend is .Sim || caps.backend is .D3d12 || caps.backend is .WebGpu {
+        return .Err(ba_core.err("compositor GPU runner requires Vulkan or Metal"))
+    }
+    let use_spirv = caps.backend is .Vulkan
+    let runner = graphics.dispatch.gpu.Runner.new()
+    let kset = CgpuKernelSet {}
+    match cgpu_gpu_set(mut runner, mut kset, CG_ACC_BLUR_H, prog_comp_blur_h(), use_spirv) {
+        .Ok(_) => {}
+        .Err(e) => {
+            runner.destroy()
+            return .Err(e)
+        }
+    }
+    match cgpu_gpu_set(mut runner, mut kset, CG_ACC_BLUR_V, prog_comp_blur_v(), use_spirv) {
+        .Ok(_) => {}
+        .Err(e) => {
+            runner.destroy()
+            return .Err(e)
+        }
+    }
+    match cgpu_gpu_set(mut runner, mut kset, CG_ACC_ALPHA_OVER, prog_comp_alpha_over(), use_spirv) {
+        .Ok(_) => {}
+        .Err(e) => {
+            runner.destroy()
+            return .Err(e)
+        }
+    }
+    match cgpu_gpu_set(mut runner, mut kset, CG_ACC_EXPOSURE_GAMMA, prog_comp_exposure_gamma(), use_spirv) {
+        .Ok(_) => {}
+        .Err(e) => {
+            runner.destroy()
+            return .Err(e)
+        }
+    }
+    match cgpu_gpu_set(mut runner, mut kset, CG_ACC_MIX, prog_comp_mix(), use_spirv) {
+        .Ok(_) => {}
+        .Err(e) => {
+            runner.destroy()
+            return .Err(e)
+        }
+    }
+    match cgpu_gpu_set(mut runner, mut kset, CG_ACC_GLARE_THRESHOLD, prog_comp_glare_threshold(), use_spirv) {
+        .Ok(_) => {}
+        .Err(e) => {
+            runner.destroy()
+            return .Err(e)
+        }
+    }
+    .Ok(GpuCompositor { runner: runner, kernels: kset, use_spirv: use_spirv })
+}
+
+pub fn GpuCompositor.destroy(move c: GpuCompositor) needs { graphics.gpu.Gpu } {
+    let GpuCompositor { runner, kernels: _, use_spirv: _ } = move c
+    runner.destroy()
+}
+
+pub fn GpuCompositor.blur(mut c: GpuCompositor, src: FloatImage, rx: f32, ry: f32, kind: BlurType, extend_bounds: bool) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    if src.width == 0u64 || src.height == 0u64 || (rx <= 0.0f32 && ry <= 0.0f32) {
+        return .Ok(src.clone())
+    }
+    let (w, h) = cgpu_dims(src)?
+    let r0x = if rx > 0.0f32 { rx } else { 0.0f32 }
+    let r0y = if ry > 0.0f32 { ry } else { 0.0f32 }
+    let zero_u = if extend_bounds { 1u32 } else { 0u32 }
+    let list = cgpu_blur_list(w, h, r0x, r0y, cgpu_blur_kind(kind), zero_u, c.kernels)?
+    c.runner.write("comp/src", cgpu_pack_img(src))
+    cgpu_gpu_run(mut c.runner, list)?
+    let words = cgpu_gpu_read(c.runner, "comp/out")?
+    .Ok(cgpu_unpack_img(src.width, src.height, words))
+}
+
+pub fn GpuCompositor.alpha_over(mut c: GpuCompositor, bg: FloatImage, fg: FloatImage, fac: f32, op_type: i32, straight_alpha: bool) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    if bg.width != fg.width || bg.height != fg.height {
+        return ba_core.bail("alpha_over images must have equal dimensions")
+    }
+    if bg.width == 0u64 || bg.height == 0u64 {
+        return .Ok(bg.clone())
+    }
+    let (w, h) = cgpu_dims(bg)?
+    let op_u = if op_type == 1i32 { 1u32 } else if op_type == 2i32 { 2u32 } else { 0u32 }
+    let su = if straight_alpha { 1u32 } else { 0u32 }
+    let list = cgpu_alpha_list(w, h, fac, op_u, su, c.kernels)?
+    c.runner.write("comp/bg", cgpu_pack_img(bg))
+    c.runner.write("comp/fg", cgpu_pack_img(fg))
+    cgpu_gpu_run(mut c.runner, list)?
+    let words = cgpu_gpu_read(c.runner, "comp/out")?
+    .Ok(cgpu_unpack_img(bg.width, bg.height, words))
+}
+
+pub fn GpuCompositor.exposure_gamma(mut c: GpuCompositor, src: FloatImage, exposure: f32, gamma: f32) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    if src.width == 0u64 || src.height == 0u64 {
+        return .Ok(src.clone())
+    }
+    let (w, h) = cgpu_dims(src)?
+    let list = cgpu_exposure_list(w, h, exposure, gamma, c.kernels)?
+    c.runner.write("comp/src", cgpu_pack_img(src))
+    cgpu_gpu_run(mut c.runner, list)?
+    let words = cgpu_gpu_read(c.runner, "comp/out")?
+    .Ok(cgpu_unpack_img(src.width, src.height, words))
+}
+
+pub fn GpuCompositor.mix_ex(mut c: GpuCompositor, a: FloatImage, b: FloatImage, fac: f32, mode: BlendMode, use_alpha: bool, clamp_factor: bool, clamp_result: bool, preserve_alpha: bool) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    if a.width != b.width || a.height != b.height {
+        return ba_core.bail("mix images must have equal dimensions")
+    }
+    if a.width == 0u64 || a.height == 0u64 {
+        return .Ok(a.clone())
+    }
+    let (w, h) = cgpu_dims(a)?
+    let ua = if use_alpha { 1u32 } else { 0u32 }
+    let cf = if clamp_factor { 1u32 } else { 0u32 }
+    let cr = if clamp_result { 1u32 } else { 0u32 }
+    let pa = if preserve_alpha { 1u32 } else { 0u32 }
+    let list = cgpu_mix_list(w, h, fac, cgpu_blend_mode(mode), ua, cf, cr, pa, c.kernels)?
+    c.runner.write("comp/a", cgpu_pack_img(a))
+    c.runner.write("comp/b", cgpu_pack_img(b))
+    cgpu_gpu_run(mut c.runner, list)?
+    let words = cgpu_gpu_read(c.runner, "comp/out")?
+    .Ok(cgpu_unpack_img(a.width, a.height, words))
+}
+
+pub fn GpuCompositor.mix(mut c: GpuCompositor, a: FloatImage, b: FloatImage, fac: f32, mode: BlendMode) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    c.mix_ex(a, b, fac, mode, false, true, true, false)
+}
+
+pub fn GpuCompositor.glare_threshold(mut c: GpuCompositor, src: FloatImage, threshold: f32, smoothness: f32, clamp_highlights: bool, max_highlights: f32) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    if src.width == 0u64 || src.height == 0u64 {
+        return .Ok(src.clone())
+    }
+    let (w, h) = cgpu_dims(src)?
+    let thr = if threshold > 0.0f32 { threshold } else { 0.0f32 }
+    let max_b = if clamp_highlights {
+        if max_highlights > thr { max_highlights } else { thr }
+    } else {
+        8.507059e37f32
+    }
+    let sm = if smoothness > 0.0f32 { smoothness } else { 0.0f32 }
+    let list = cgpu_glare_list(w, h, thr, sm, max_b, c.kernels)?
+    c.runner.write("comp/src", cgpu_pack_img(src))
+    cgpu_gpu_run(mut c.runner, list)?
+    let words = cgpu_gpu_read(c.runner, "comp/out")?
+    .Ok(cgpu_unpack_img(src.width, src.height, words))
+}
+
+pub fn comp_blur_gpu(src: FloatImage, rx: f32, ry: f32, kind: BlurType, extend_bounds: bool) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let comp = GpuCompositor.new()?
+    defer comp.destroy()
+    comp.blur(src, rx, ry, kind, extend_bounds)
+}
+
+pub fn comp_alpha_over_gpu(bg: FloatImage, fg: FloatImage, fac: f32, op_type: i32, straight_alpha: bool) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let comp = GpuCompositor.new()?
+    defer comp.destroy()
+    comp.alpha_over(bg, fg, fac, op_type, straight_alpha)
+}
+
+pub fn comp_exposure_gamma_gpu(src: FloatImage, exposure: f32, gamma: f32) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let comp = GpuCompositor.new()?
+    defer comp.destroy()
+    comp.exposure_gamma(src, exposure, gamma)
+}
+
+pub fn comp_mix_gpu(a: FloatImage, b: FloatImage, fac: f32, mode: BlendMode) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let comp = GpuCompositor.new()?
+    defer comp.destroy()
+    comp.mix(a, b, fac, mode)
+}
+
+pub fn comp_mix_ex_gpu(a: FloatImage, b: FloatImage, fac: f32, mode: BlendMode, use_alpha: bool, clamp_factor: bool, clamp_result: bool, preserve_alpha: bool) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let comp = GpuCompositor.new()?
+    defer comp.destroy()
+    comp.mix_ex(a, b, fac, mode, use_alpha, clamp_factor, clamp_result, preserve_alpha)
+}
+
+pub fn comp_glare_threshold_gpu(src: FloatImage, threshold: f32, smoothness: f32, clamp_highlights: bool, max_highlights: f32) -> Result<FloatImage, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let comp = GpuCompositor.new()?
+    defer comp.destroy()
+    comp.glare_threshold(src, threshold, smoothness, clamp_highlights, max_highlights)
+}
+
+pub fn comp_blur_dispatch_cpu(src: FloatImage, rx: f32, ry: f32, kind: BlurType, extend_bounds: bool) -> Result<FloatImage, ba_core.Error> {
+    if src.width == 0u64 || src.height == 0u64 || (rx <= 0.0f32 && ry <= 0.0f32) {
+        return .Ok(src.clone())
+    }
+    let (w, h) = cgpu_dims(src)?
+    let r0x = if rx > 0.0f32 { rx } else { 0.0f32 }
+    let r0y = if ry > 0.0f32 { ry } else { 0.0f32 }
+    let zero_u = if extend_bounds { 1u32 } else { 0u32 }
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let kset = cgpu_cpu_register_all(mut runner)?
+    let list = cgpu_blur_list(w, h, r0x, r0y, cgpu_blur_kind(kind), zero_u, kset)?
+    runner.write("comp/src", cgpu_pack_img(src))
+    cgpu_cpu_run(mut runner, list)?
+    let words = cgpu_cpu_read(runner, "comp/out")?
+    .Ok(cgpu_unpack_img(src.width, src.height, words))
+}
+
+pub fn comp_alpha_over_dispatch_cpu(bg: FloatImage, fg: FloatImage, fac: f32, op_type: i32, straight_alpha: bool) -> Result<FloatImage, ba_core.Error> {
+    if bg.width != fg.width || bg.height != fg.height {
+        return ba_core.bail("alpha_over images must have equal dimensions")
+    }
+    if bg.width == 0u64 || bg.height == 0u64 {
+        return .Ok(bg.clone())
+    }
+    let (w, h) = cgpu_dims(bg)?
+    let op_u = if op_type == 1i32 { 1u32 } else if op_type == 2i32 { 2u32 } else { 0u32 }
+    let su = if straight_alpha { 1u32 } else { 0u32 }
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let kset = cgpu_cpu_register_all(mut runner)?
+    let list = cgpu_alpha_list(w, h, fac, op_u, su, kset)?
+    runner.write("comp/bg", cgpu_pack_img(bg))
+    runner.write("comp/fg", cgpu_pack_img(fg))
+    cgpu_cpu_run(mut runner, list)?
+    let words = cgpu_cpu_read(runner, "comp/out")?
+    .Ok(cgpu_unpack_img(bg.width, bg.height, words))
+}
+
+pub fn comp_exposure_gamma_dispatch_cpu(src: FloatImage, exposure: f32, gamma: f32) -> Result<FloatImage, ba_core.Error> {
+    if src.width == 0u64 || src.height == 0u64 {
+        return .Ok(src.clone())
+    }
+    let (w, h) = cgpu_dims(src)?
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let kset = cgpu_cpu_register_all(mut runner)?
+    let list = cgpu_exposure_list(w, h, exposure, gamma, kset)?
+    runner.write("comp/src", cgpu_pack_img(src))
+    cgpu_cpu_run(mut runner, list)?
+    let words = cgpu_cpu_read(runner, "comp/out")?
+    .Ok(cgpu_unpack_img(src.width, src.height, words))
+}
+
+pub fn comp_mix_ex_dispatch_cpu(a: FloatImage, b: FloatImage, fac: f32, mode: BlendMode, use_alpha: bool, clamp_factor: bool, clamp_result: bool, preserve_alpha: bool) -> Result<FloatImage, ba_core.Error> {
+    if a.width != b.width || a.height != b.height {
+        return ba_core.bail("mix images must have equal dimensions")
+    }
+    if a.width == 0u64 || a.height == 0u64 {
+        return .Ok(a.clone())
+    }
+    let (w, h) = cgpu_dims(a)?
+    let ua = if use_alpha { 1u32 } else { 0u32 }
+    let cf = if clamp_factor { 1u32 } else { 0u32 }
+    let cr = if clamp_result { 1u32 } else { 0u32 }
+    let pa = if preserve_alpha { 1u32 } else { 0u32 }
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let kset = cgpu_cpu_register_all(mut runner)?
+    let list = cgpu_mix_list(w, h, fac, cgpu_blend_mode(mode), ua, cf, cr, pa, kset)?
+    runner.write("comp/a", cgpu_pack_img(a))
+    runner.write("comp/b", cgpu_pack_img(b))
+    cgpu_cpu_run(mut runner, list)?
+    let words = cgpu_cpu_read(runner, "comp/out")?
+    .Ok(cgpu_unpack_img(a.width, a.height, words))
+}
+
+pub fn comp_mix_dispatch_cpu(a: FloatImage, b: FloatImage, fac: f32, mode: BlendMode) -> Result<FloatImage, ba_core.Error> {
+    comp_mix_ex_dispatch_cpu(a, b, fac, mode, false, true, true, false)
+}
+
+pub fn comp_glare_threshold_dispatch_cpu(src: FloatImage, threshold: f32, smoothness: f32, clamp_highlights: bool, max_highlights: f32) -> Result<FloatImage, ba_core.Error> {
+    if src.width == 0u64 || src.height == 0u64 {
+        return .Ok(src.clone())
+    }
+    let (w, h) = cgpu_dims(src)?
+    let thr = if threshold > 0.0f32 { threshold } else { 0.0f32 }
+    let max_b = if clamp_highlights {
+        if max_highlights > thr { max_highlights } else { thr }
+    } else {
+        8.507059e37f32
+    }
+    let sm = if smoothness > 0.0f32 { smoothness } else { 0.0f32 }
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let kset = cgpu_cpu_register_all(mut runner)?
+    let list = cgpu_glare_list(w, h, thr, sm, max_b, kset)?
+    runner.write("comp/src", cgpu_pack_img(src))
+    cgpu_cpu_run(mut runner, list)?
+    let words = cgpu_cpu_read(runner, "comp/out")?
+    .Ok(cgpu_unpack_img(src.width, src.height, words))
+}

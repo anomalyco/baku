@@ -1,0 +1,294 @@
+namespace ba_edit
+
+// Signed 128-bit integer in sign-magnitude form built on uint.U128, plus exact
+// 64-bit rational helpers used by timeline and media timing math.
+
+@derive(Copy, Eq, Show)
+pub struct I128 {
+    pub neg: bool,
+    pub mag: uint.U128
+}
+
+priv fn i128_make(neg: bool, mag: uint.U128) -> I128 {
+    if mag.is_zero() {
+        I128 { neg: false, mag: mag }
+    } else {
+        I128 { neg: neg, mag: mag }
+    }
+}
+
+@overflow(wrap)
+priv fn i128_abs_u64(v: i64) -> u64 {
+    if v < 0i64 {
+        0u64 - v.to_u64()
+    } else {
+        v.to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn i128_neg_bits_i64(mag: u64) -> i64 {
+    (0u64 - mag).to_i64()
+}
+
+priv fn i128_to_twos(a: I128) -> uint.U128 {
+    if a.neg && !a.mag.is_zero() {
+        uint.U128.wrapping_neg(a.mag)
+    } else {
+        a.mag
+    }
+}
+
+priv fn i128_from_twos(x: uint.U128) -> I128 {
+    if (x.high_u64() >> 63u64) != 0u64 {
+        I128 { neg: true, mag: uint.U128.wrapping_neg(x) }
+    } else {
+        I128 { neg: false, mag: x }
+    }
+}
+
+pub fn I128.zero() -> I128 {
+    I128 { neg: false, mag: uint.U128.ZERO }
+}
+
+pub fn I128.from_u128(v: uint.U128) -> I128 {
+    I128 { neg: false, mag: v }
+}
+
+pub fn I128.from_u64(v: u64) -> I128 {
+    I128 { neg: false, mag: uint.U128.from_u64(v) }
+}
+
+pub fn I128.from_i64(v: i64) -> I128 {
+    if v < 0i64 {
+        I128 { neg: true, mag: uint.U128.from_u64(i128_abs_u64(v)) }
+    } else {
+        I128 { neg: false, mag: uint.U128.from_u64(v.to_u64()) }
+    }
+}
+
+pub fn I128.mul_u64(a: u64, b: u64) -> uint.U128 {
+    uint.U128.wrapping_mul(uint.U128.from_u64(a), uint.U128.from_u64(b))
+}
+
+pub fn I128.mul_i64(a: i64, b: i64) -> I128 {
+    let ma = i128_abs_u64(a)
+    let mb = i128_abs_u64(b)
+    let mag = I128.mul_u64(ma, mb)
+    let neg = ((a < 0i64) != (b < 0i64)) && !mag.is_zero()
+    i128_make(neg, mag)
+}
+
+pub fn I128.add(a: I128, b: I128) -> I128 {
+    i128_from_twos(uint.U128.wrapping_add(i128_to_twos(a), i128_to_twos(b)))
+}
+
+pub fn I128.sub(a: I128, b: I128) -> I128 {
+    i128_from_twos(uint.U128.wrapping_sub(i128_to_twos(a), i128_to_twos(b)))
+}
+
+pub fn I128.neg(a: I128) -> I128 {
+    if a.mag.is_zero() {
+        I128.zero()
+    } else {
+        I128 { neg: !a.neg, mag: a.mag }
+    }
+}
+
+pub fn I128.mul(a: I128, b: I128) -> I128 fails { Error } {
+    if a.mag.is_zero() || b.mag.is_zero() {
+        return I128.zero()
+    }
+    let wide = uint.U128.mul_wide(a.mag, b.mag)
+    if !wide.high_u128().is_zero() {
+        fail err("128-bit integer overflow")
+    }
+    let mag = wide.low_u128()
+    let neg = (a.neg != b.neg) && !mag.is_zero()
+    i128_make(neg, mag)
+}
+
+pub fn I128.is_zero(a: I128) -> bool {
+    a.mag.is_zero()
+}
+
+pub fn I128.is_neg(a: I128) -> bool {
+    a.neg && !a.mag.is_zero()
+}
+
+pub fn I128.cmp(a: I128, b: I128) -> std.Ordering {
+    let an = a.neg && !a.mag.is_zero()
+    let bn = b.neg && !b.mag.is_zero()
+    if an != bn {
+        return if an { .Less } else { .Greater }
+    }
+    if an {
+        if uint.U128.gt(a.mag, b.mag) { return .Less }
+        if uint.U128.lt(a.mag, b.mag) { return .Greater }
+        return .Equal
+    }
+    uint.U128.cmp(a.mag, b.mag)
+}
+
+pub fn I128.div_rem(a: I128, b: I128) -> (I128, I128) fails { Error } {
+    if b.mag.is_zero() {
+        fail err("integer division by zero")
+    }
+    let (qm, rm) = uint.U128.div_rem(a.mag, b.mag) catch {
+        _ => fail err("integer division by zero")
+    }
+    let qneg = (a.neg != b.neg) && !qm.is_zero()
+    let rneg = a.neg && !rm.is_zero()
+    (i128_make(qneg, qm), i128_make(rneg, rm))
+}
+
+pub fn I128.div_euclid(a: I128, b: I128) -> I128 fails { Error } {
+    let (q, r) = I128.div_rem(a, b)?
+    if I128.is_neg(r) {
+        if I128.is_neg(b) {
+            return I128.add(q, I128.from_u64(1u64))
+        }
+        return I128.sub(q, I128.from_u64(1u64))
+    }
+    q
+}
+
+pub fn I128.div_floor(a: I128, b: I128) -> I128 fails { Error } {
+    let (q, r) = I128.div_rem(a, b)?
+    if !I128.is_zero(r) && (I128.is_neg(r) != I128.is_neg(b)) {
+        return I128.sub(q, I128.from_u64(1u64))
+    }
+    q
+}
+
+pub fn I128.div_round_ties_away(n: I128, d: I128) -> i64 fails { Error } {
+    if I128.is_neg(d) || I128.is_zero(d) {
+        fail err("divisor must be positive")
+    }
+    let (q, r) = I128.div_rem(n, d)?
+    let amag = r.mag
+    let rest = uint.U128.wrapping_sub(d.mag, amag)
+    let rounded = if uint.U128.ge(amag, rest) {
+        let step = if I128.is_zero(n) {
+            I128.zero()
+        } else if I128.is_neg(n) {
+            I128 { neg: true, mag: uint.U128.from_u64(1u64) }
+        } else {
+            I128.from_u64(1u64)
+        }
+        I128.add(q, step)
+    } else {
+        q
+    }
+    I128.to_i64_checked(rounded) catch {
+        _ => fail err("rounded value overflows i64")
+    }
+}
+
+pub fn I128.to_i64_checked(a: I128) -> i64 fails { Error } {
+    if a.mag.high_u64() != 0u64 {
+        fail err("integer overflow")
+    }
+    let mag = a.mag.low_u64()
+    if !a.neg || mag == 0u64 {
+        if mag > 9223372036854775807u64 {
+            fail err("integer overflow")
+        }
+        return mag.to_i64()
+    }
+    if mag > 9223372036854775808u64 {
+        fail err("integer overflow")
+    }
+    i128_neg_bits_i64(mag)
+}
+
+pub fn I128.to_i64_sat(a: I128) -> i64 {
+    if a.mag.high_u64() != 0u64 {
+        return if a.neg && !a.mag.is_zero() { std.i64.MIN } else { std.i64.MAX }
+    }
+    let mag = a.mag.low_u64()
+    if !a.neg || mag == 0u64 {
+        if mag > 9223372036854775807u64 {
+            return std.i64.MAX
+        }
+        return mag.to_i64()
+    }
+    if mag > 9223372036854775808u64 {
+        return std.i64.MIN
+    }
+    i128_neg_bits_i64(mag)
+}
+
+pub fn I128.to_u64_checked(a: I128) -> u64 fails { Error } {
+    if a.neg && !a.mag.is_zero() {
+        fail err("integer overflow")
+    }
+    if a.mag.high_u64() != 0u64 {
+        fail err("integer overflow")
+    }
+    a.mag.low_u64()
+}
+
+pub fn u128_mul_div_round_half_up(a: u64, b: u64, d: u64) -> u64 fails { Error } {
+    if d == 0u64 {
+        fail err("division by zero")
+    }
+    let prod = I128.mul_u64(a, b)
+    let dd = uint.U128.from_u64(d)
+    let (q, r) = uint.U128.div_rem(prod, dd) catch {
+        _ => fail err("division by zero")
+    }
+    let twice = uint.U128.wrapping_add(r, r)
+    let out = if uint.U128.ge(twice, dd) {
+        uint.U128.wrapping_add(q, uint.U128.from_u64(1u64))
+    } else {
+        q
+    }
+    uint.U128.to_u64_checked(out) catch {
+        _ => fail err("integer overflow")
+    }
+}
+
+pub fn u128_mul_div_floor(a: u64, b: u64, d: u64) -> u64 fails { Error } {
+    if d == 0u64 {
+        fail err("division by zero")
+    }
+    let prod = I128.mul_u64(a, b)
+    let dd = uint.U128.from_u64(d)
+    let (q, _) = uint.U128.div_rem(prod, dd) catch {
+        _ => fail err("division by zero")
+    }
+    uint.U128.to_u64_checked(q) catch {
+        _ => fail err("integer overflow")
+    }
+}
+
+pub fn u128_mul_div_ceil(a: u64, b: u64, d: u64) -> u64 fails { Error } {
+    if d == 0u64 {
+        fail err("division by zero")
+    }
+    let prod = I128.mul_u64(a, b)
+    let dd = uint.U128.from_u64(d)
+    let (q, r) = uint.U128.div_rem(prod, dd) catch {
+        _ => fail err("division by zero")
+    }
+    let out = if r.is_zero() {
+        q
+    } else {
+        uint.U128.wrapping_add(q, uint.U128.from_u64(1u64))
+    }
+    uint.U128.to_u64_checked(out) catch {
+        _ => fail err("integer overflow")
+    }
+}
+
+pub fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}

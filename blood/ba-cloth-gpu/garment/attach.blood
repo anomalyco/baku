@@ -1,0 +1,562 @@
+namespace ba_cloth_gpu.garment
+
+// Generic body-triangle attachments and cross-garment vertex/edge ties.
+//
+// Attachments anchor cloth vertices to barycentric points on moving body
+// triangles with separate normal and tangent stiffnesses. Ties connect a
+// cloth vertex to a vertex or edge point of the same or another garment.
+// Both share one bind group and one pose state; the pre-tension part applies
+// the isotropic attachment springs before bending and tension, and the
+// post-seam part applies the anisotropic remainder and the colored ties.
+
+@derive(Copy)
+priv struct att_AttachVertex {
+    priv vertex: u32
+    priv first: u32
+    priv count: u32
+    priv pad: u32
+}
+
+@derive(Copy)
+priv struct att_Anchor {
+    priv tri: [u32; 3]
+    priv offset: f32
+    priv bary: [f32; 3]
+    priv k_n: f32
+    priv k_t: f32
+    priv pad: [f32; 3]
+}
+
+@derive(Copy)
+priv struct att_TieItem {
+    priv a: u32
+    priv b0: u32
+    priv b1: u32
+    priv t: f32
+    priv rest: f32
+    priv compliance: f32
+}
+
+@derive(Copy)
+priv struct att_Entry {
+    priv vertex: u32
+    priv order: u64
+    priv anchor: att_Anchor
+}
+
+@derive(Copy)
+priv struct att_TieColor {
+    priv first: u32
+    priv count: u64
+}
+
+/// One unified attachment stage. has_pre runs the isotropic solve before the
+/// cloth stages and has_post runs the anisotropic solve and tie colors after
+/// the seams.
+pub struct Attachments {
+    pub has_pre: bool
+    pub has_post: bool
+    priv owns_pose: bool
+    priv body_start: GpuBuf
+    priv body_end: GpuBuf
+    priv pose_points: Vec<[f32; 3]>
+    priv pose_prev: Vec<[f32; 3]>
+    priv copy_end: bool
+    priv solve_attach: Option<graphics.dispatch.Kernel>
+    priv solve_ties: Option<graphics.dispatch.Kernel>
+    priv verts: GpuBuf
+    priv anchors: GpuBuf
+    priv ties: GpuBuf
+    priv attach_count: u64
+    priv has_iso: bool
+    priv has_aniso: bool
+    priv tie_colors: Vec<att_TieColor>
+}
+
+priv fn att_entry_cmp(a: att_Entry, b: att_Entry) -> std.Ordering {
+    if a.vertex < b.vertex {
+        return std.Ordering.Less
+    }
+    if a.vertex > b.vertex {
+        return std.Ordering.Greater
+    }
+    if a.order < b.order {
+        return std.Ordering.Less
+    }
+    if a.order > b.order {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn att_to_v(points: [[f32; 3]]) -> Vec<u32> {
+    if points.len() == 0u64 {
+        let zero = Vec.with_capacity<u32>(4u64)
+        zero.push(0u32)
+        zero.push(0u32)
+        zero.push(0u32)
+        zero.push(0u32)
+        return zero
+    }
+    let out = Vec.with_capacity<u32>(points.len() * 4u64)
+    for p in points {
+        out.push(std.f32.to_bits(p[0u64]))
+        out.push(std.f32.to_bits(p[1u64]))
+        out.push(std.f32.to_bits(p[2u64]))
+        out.push(0u32)
+    }
+    out
+}
+
+priv fn att_push_anchor(mut out: Vec<u32>, a: att_Anchor) {
+    out.push(a.tri[0u64])
+    out.push(a.tri[1u64])
+    out.push(a.tri[2u64])
+    out.push(std.f32.to_bits(a.offset))
+    out.push(std.f32.to_bits(a.bary[0u64]))
+    out.push(std.f32.to_bits(a.bary[1u64]))
+    out.push(std.f32.to_bits(a.bary[2u64]))
+    out.push(std.f32.to_bits(a.k_n))
+    out.push(std.f32.to_bits(a.k_t))
+    out.push(std.f32.to_bits(a.pad[0u64]))
+    out.push(std.f32.to_bits(a.pad[1u64]))
+    out.push(std.f32.to_bits(a.pad[2u64]))
+}
+
+priv fn att_push_tie(mut out: Vec<u32>, item: att_TieItem) {
+    out.push(item.a)
+    out.push(item.b0)
+    out.push(item.b1)
+    out.push(std.f32.to_bits(item.t))
+    out.push(std.f32.to_bits(item.rest))
+    out.push(std.f32.to_bits(item.compliance))
+    out.push(0u32)
+    out.push(0u32)
+}
+
+/// Resolves Config.ties into assembled vertex indices.
+priv fn att_resolved_ties(
+    config: Config,
+    cloth: Assembly,
+) -> Vec<([u32; 3], f32, f32, f32)> {
+    let out = Vec.with_capacity<([u32; 3], f32, f32, f32)>(config.ties.len())
+    for tie in config.ties {
+        if !(tie.stiffness > 0.0f32) {
+            continue
+        }
+        let base_a = cloth.given_starts[tie.garment_a.to_u64()]
+        let a = cloth.vertex_of[base_a + tie.vertex_a.to_u64()]
+        let base_b = cloth.given_starts[tie.garment_b.to_u64()]
+        let b0 = cloth.vertex_of[base_b + tie.vertex_b[0u64].to_u64()]
+        let b1 = cloth.vertex_of[base_b + tie.vertex_b[1u64].to_u64()]
+        let keep_b0 = b0
+        let keep_b1 = b1
+        let keep_t = tie.t
+        if b0 == b1 || tie.t == 0.0f32 {
+            keep_b0 = b0
+            keep_b1 = b0
+            keep_t = 0.0f32
+        } else if tie.t == 1.0f32 {
+            keep_b0 = b1
+            keep_b1 = b1
+            keep_t = 0.0f32
+        } else {
+            keep_b0 = b0
+            keep_b1 = b1
+            keep_t = tie.t
+        }
+        if a == keep_b0 && (keep_b0 == keep_b1 || keep_t == 0.0f32) {
+            continue
+        }
+        if a == keep_b0 || a == keep_b1 {
+            continue
+        }
+        let compliance = if std.f32.is_infinite(tie.stiffness) {
+            0.0f32
+        } else {
+            1.0f32 / tie.stiffness
+        }
+        out.push(([a, keep_b0, keep_b1], keep_t, tie.rest_length, compliance))
+    }
+    out
+}
+
+priv fn att_ensure_solve_attach(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.attach.solve_attach"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_attach_solve_attach(),
+        ba_cloth_gpu.garment.PW_ATTACH_SOLVE_ATTACH,
+        ba_cloth_gpu.MSL_ATTACH_SOLVE_ATTACH,
+        ba_cloth_gpu.SPV_ATTACH_SOLVE_ATTACH_B64,
+    )?
+}
+
+priv fn att_ensure_solve_ties(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.attach.solve_ties"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_attach_solve_ties(),
+        ba_cloth_gpu.garment.PW_ATTACH_SOLVE_TIES,
+        ba_cloth_gpu.MSL_ATTACH_SOLVE_TIES,
+        ba_cloth_gpu.SPV_ATTACH_SOLVE_TIES_B64,
+    )?
+}
+
+priv fn att_empty(core: Core) -> Attachments {
+    Attachments {
+        has_pre: false
+        has_post: false
+        owns_pose: false
+        body_start: gb_new(core.scope, "attach.unused.start", 4u64, 0u64)
+        body_end: gb_new(core.scope, "attach.unused.end", 4u64, 0u64)
+        pose_points: Vec.new<[f32; 3]>()
+        pose_prev: Vec.new<[f32; 3]>()
+        copy_end: false
+        solve_attach: .None
+        solve_ties: .None
+        verts: gb_new(core.scope, "attach.unused.verts", 4u64, 0u64)
+        anchors: gb_new(core.scope, "attach.unused.anchors", 4u64, 0u64)
+        ties: gb_new(core.scope, "attach.unused.ties", 4u64, 0u64)
+        attach_count: 0u64
+        has_iso: false
+        has_aniso: false
+        tie_colors: Vec.new<att_TieColor>()
+    }
+}
+
+/// Builds the single attachment stage state from the config, cloth and bodies.
+priv fn att_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    config: Config,
+    cloth: Assembly,
+    bodies: [Body],
+) -> Attachments needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let raw_ties = att_resolved_ties(config, cloth)
+    if cloth.attachments.len() == 0u64 && raw_ties.len() == 0u64 {
+        return att_empty(core)
+    }
+    let body_base = Vec.with_capacity<u32>(bodies.len())
+    let points = Vec.new<[f32; 3]>()
+    for b in bodies {
+        body_base.push(points.len().to_u32())
+        for p in b.positions {
+            points.push(p)
+        }
+    }
+    let has_iso = false
+    let has_aniso = false
+    let entries = Vec.new<att_Entry>()
+    for a in cloth.attachments {
+        if a.normal_stiffness == 0.0f32 && a.tangent_stiffness == 0.0f32 {
+            continue
+        }
+        let k_iso = std.f32.min(a.normal_stiffness, a.tangent_stiffness)
+        if k_iso > 0.0f32 {
+            has_iso = true
+        }
+        if a.normal_stiffness > k_iso || a.tangent_stiffness > k_iso {
+            has_aniso = true
+        }
+        let base = body_base[a.body.to_u64()]
+        let face = bodies[a.body.to_u64()].triangles[a.triangle.to_u64()]
+        let tri = [base + face[0u64], base + face[1u64], base + face[2u64]]
+        let order = entries.len()
+        entries.push(att_Entry {
+            vertex: a.vertex
+            order: order
+            anchor: att_Anchor {
+                tri: tri
+                offset: a.offset
+                bary: a.barycentric
+                k_n: a.normal_stiffness
+                k_t: a.tangent_stiffness
+                pad: [0.0f32, 0.0f32, 0.0f32]
+            }
+        })
+    }
+    entries.sort_by { x, y => att_entry_cmp(x, y) }
+    let verts_words = Vec.new<u32>()
+    let anchors_words = Vec.new<u32>()
+    let attach_count = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        let vertex = entries[i].vertex
+        let first = i.to_u32()
+        let j = i
+        while j < entries.len() {
+            if entries[j].vertex != vertex {
+                break
+            }
+            att_push_anchor(mut anchors_words, entries[j].anchor)
+            j = j + 1u64
+        }
+        let count = j - i
+        verts_words.push(vertex)
+        verts_words.push(first)
+        verts_words.push(count.to_u32())
+        verts_words.push(0u32)
+        attach_count = attach_count + 1u64
+        i = j
+    }
+
+    // Deterministic greedy graph coloring over tie endpoints.
+    let colors = Vec.new<Vec<att_TieItem>>()
+    let used = Vec.new<Set<u32>>()
+    for ti in 0u64..raw_ties.len() {
+        let ids = raw_ties[ti].0
+        let a = ids[0u64]
+        let b0 = ids[1u64]
+        let b1 = ids[2u64]
+        let item = att_TieItem {
+            a: a
+            b0: b0
+            b1: b1
+            t: raw_ties[ti].1
+            rest: raw_ties[ti].2
+            compliance: raw_ties[ti].3
+        }
+        let slot: Option<u64> = .None
+        let c = 0u64
+        while c < used.len() {
+            if !used[c].contains(a) && !used[c].contains(b0) && !used[c].contains(b1) {
+                slot = .Some(c)
+                break
+            }
+            c = c + 1u64
+        }
+        let color = 0u64
+        if slot is .Some(found) {
+            color = found
+        } else {
+            color = colors.len()
+            colors.push(Vec.new<att_TieItem>())
+            used.push(Set.new<u32>())
+        }
+        let _ = used[color].insert(a)
+        let _ = used[color].insert(b0)
+        let _ = used[color].insert(b1)
+        colors[color].push(item)
+    }
+    let ties_words = Vec.new<u32>()
+    let tie_colors = Vec.with_capacity<att_TieColor>(colors.len())
+    for ci in 0u64..colors.len() {
+        let count = colors[ci].len()
+        let first = ties_words.len() / 8u64
+        for gi in 0u64..count {
+            att_push_tie(mut ties_words, colors[ci][gi])
+        }
+        tie_colors.push(att_TieColor {
+            first: first.to_u32()
+            count: count
+        })
+    }
+    if !has_iso && !has_aniso && tie_colors.len() == 0u64 {
+        return att_empty(core)
+    }
+    if verts_words.len() == 0u64 {
+        for _ in 0u64..4u64 {
+            verts_words.push(0u32)
+        }
+    }
+    if anchors_words.len() == 0u64 {
+        for _ in 0u64..12u64 {
+            anchors_words.push(0u32)
+        }
+    }
+    if ties_words.len() == 0u64 {
+        for _ in 0u64..8u64 {
+            ties_words.push(0u32)
+        }
+    }
+
+    let still_words = att_to_v(points.view_of())
+    let body_start = gb_upload(mut runner, core.scope, "attach.body_start", still_words.view_of())
+    let body_end = gb_upload(mut runner, core.scope, "attach.body_end", still_words.view_of())
+    let verts_buf = gb_upload(mut runner, core.scope, "attach.vertices", verts_words.view_of())
+    let anchors_buf = gb_upload(mut runner, core.scope, "attach.anchors", anchors_words.view_of())
+    let ties_buf = gb_upload(mut runner, core.scope, "attach.ties", ties_words.view_of())
+    let solve_attach = att_ensure_solve_attach(mut cache, mut runner)?
+    let solve_ties = att_ensure_solve_ties(mut cache, mut runner)?
+    let has_pre = has_iso
+    let has_post = has_aniso || tie_colors.len() > 0u64
+    let owns_pose = !has_iso && has_aniso
+    let pose_prev = points.clone()
+    Attachments {
+        has_pre: has_pre
+        has_post: has_post
+        owns_pose: owns_pose
+        body_start: body_start
+        body_end: body_end
+        pose_points: points
+        pose_prev: pose_prev
+        copy_end: false
+        solve_attach: .Some(solve_attach)
+        solve_ties: .Some(solve_ties)
+        verts: verts_buf
+        anchors: anchors_buf
+        ties: ties_buf
+        attach_count: attach_count
+        has_iso: has_iso
+        has_aniso: has_aniso
+        tie_colors: tie_colors
+    }
+}
+
+/// Uploads the frame's body pose; the previous pose stays in GPU memory as the
+/// start of the substep interpolation and on the CPU for rollback.
+priv fn att_begin_frame(
+    mut s: Attachments,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    frame: Frame,
+    _dt: f32,
+    _seconds: f32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if s.attach_count == 0u64 {
+        return
+    }
+    if !(s.has_pre || s.owns_pose) {
+        return
+    }
+    s.pose_prev = s.pose_points.clone()
+    if frame.bodies.len() > 0u64 {
+        let start = att_to_v(s.pose_points.view_of())
+        gb_write(mut runner, s.body_start, start.view_of())
+        s.pose_points = frame.bodies.clone()
+        let end = att_to_v(s.pose_points.view_of())
+        gb_write(mut runner, s.body_end, end.view_of())
+        s.copy_end = false
+    } else {
+        s.copy_end = true
+    }
+}
+
+/// When the body held still, the end of the previous frame is already the
+/// start of this one; copy it on the GPU before the first run of the frame.
+priv fn att_prepare(mut s: Attachments, mut list: graphics.dispatch.List) {
+    if s.attach_count == 0u64 {
+        return
+    }
+    if !(s.has_pre || s.owns_pose) {
+        return
+    }
+    if s.copy_end {
+        g_copy(mut list, s.body_end, 0u64, s.body_start, 0u64, s.body_end.bytes)
+    }
+}
+
+priv fn att_slots(
+    s: Attachments,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let verts_id = gb_id(mut list, s.verts)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, verts_id))
+    let anchors_id = gb_id(mut list, s.anchors)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, anchors_id))
+    let body_start_id = gb_id(mut list, s.body_start)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, body_start_id))
+    let body_end_id = gb_id(mut list, s.body_end)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, body_end_id))
+    let ties_id = gb_id(mut list, s.ties)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, ties_id))
+    slots
+}
+
+/// Isotropic attachment solve before bending and tension.
+priv fn att_encode_pre(
+    s: Attachments,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    if !s.has_iso {
+        return
+    }
+    match s.solve_attach {
+        .Some(sig) => {
+            let slots = att_slots(s, mut list, core)
+            let extra: Vec<u32> = [0u32, s.attach_count.to_u32(), 0u32, 0u32]
+            let params = tick_params(tick, extra.view_of())
+            g_dispatch(mut list, sig, s.attach_count, 64u32, params.view_of(), slots.view_of())?
+        }
+        .None => {
+            fail ba_cloth_gpu.err("attach solve_attach kernel is not registered")
+        }
+    }
+}
+
+/// Anisotropic attachment remainder and colored ties after the seams.
+priv fn att_encode_post(
+    s: Attachments,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    if s.has_aniso {
+        match s.solve_attach {
+            .Some(sig) => {
+                let slots = att_slots(s, mut list, core)
+                let extra: Vec<u32> = [0u32, s.attach_count.to_u32(), 1u32, 0u32]
+                let params = tick_params(tick, extra.view_of())
+                g_dispatch(mut list, sig, s.attach_count, 64u32, params.view_of(), slots.view_of())?
+            }
+            .None => {
+                fail ba_cloth_gpu.err("attach solve_attach kernel is not registered")
+            }
+        }
+    }
+    if s.tie_colors.len() > 0u64 {
+        match s.solve_ties {
+            .Some(sig) => {
+                let slots = att_slots(s, mut list, core)
+                for ci in 0u64..s.tie_colors.len() {
+                    let color = s.tie_colors[ci]
+                    let extra: Vec<u32> = [color.first, color.count.to_u32(), 0u32, 0u32]
+                    let params = tick_params(tick, extra.view_of())
+                    g_dispatch(mut list, sig, color.count, 64u32, params.view_of(), slots.view_of())?
+                }
+            }
+            .None => {
+                fail ba_cloth_gpu.err("attach solve_ties kernel is not registered")
+            }
+        }
+    }
+}
+
+priv fn att_rollback(
+    mut s: Attachments,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if s.attach_count == 0u64 {
+        return
+    }
+    if !(s.has_pre || s.owns_pose) {
+        return
+    }
+    let prev = s.pose_prev.clone()
+    s.pose_points = prev.clone()
+    let end = att_to_v(prev.view_of())
+    gb_write(mut runner, s.body_end, end.view_of())
+}

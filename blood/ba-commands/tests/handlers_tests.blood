@@ -1,0 +1,1097 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.handlers
+
+priv fn mk_tmp(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn cleanup(dir: str) needs { std.sys.Fs } {
+    ba_commands.path.remove_tree_quiet(dir)
+}
+
+priv fn make_dir(p: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(p)) {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn write_text_file(p: str, text: str) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.write_text(p, text) {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn blood_cache_key(src: str, module: str, abi: str) -> str {
+    let mods: [(str, str)] = [(module.clone(), "1")]
+    ba_commands.blood_compile.compute_cache_key(src, mods, "sdk", [], "0.0.30", abi)
+}
+
+priv fn is_err_code(r: Result<std.json.Value, ba_protocol.CommandError>, code: ba_protocol.ErrorCode) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => e.code == code
+    }
+}
+
+priv fn trust_ok(r: Result<str, str>) -> bool {
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn dispatch_cmd(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let reg = ba_commands.HandlerRegistry.new()
+    ba_commands.HandlerRegistry.dispatch_ctx(reg, cmd, params, mut ctx)
+}
+
+priv fn object_exists(ctx: ba_commands.state.CommandContext, name: str) -> bool {
+    match ctx.engine.object_data(name) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn plugin_effect(mut e: ba_commands.dom.NativeEngine, name: str) {
+    let .Ok(mh) = e.create(.Mesh, "${name}Mesh") else { return }
+    let geom = ba_commands.dom.MeshGeometry.make_cube(1.0)
+    match e.mesh_replace(mh, geom) {
+        .Ok(_) => {}
+        .Err(_) => { return }
+    }
+    let .Ok(_) = e.create_object(name, .Some(mh)) else { return }
+}
+
+pub layer MockPluginOk: ba_commands.svc.host.PluginSvc {
+    fn supports_dlopen() -> bool { true }
+    fn direct_abi_tag() -> str { "mock-plugin-ok" }
+    fn exec_plugin(mut e: ba_commands.dom.NativeEngine, _req: ba_commands.svc.types.PluginExecReq) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
+        plugin_effect(mut e, "FromPlugin")
+        .Ok(ba_commands.svc.types.PluginExecResp { ok: true, payload: Vec.new<u8>(), state_bytes: .None, warnings: Vec.new<str>() })
+    }
+}
+
+pub layer MockPluginFail: ba_commands.svc.host.PluginSvc {
+    fn supports_dlopen() -> bool { false }
+    fn direct_abi_tag() -> str { "mock-plugin-fail" }
+    fn exec_plugin(mut e: ba_commands.dom.NativeEngine, _req: ba_commands.svc.types.PluginExecReq) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
+        plugin_effect(mut e, "Leaked")
+        .Err(ba_commands.jv.err_internal("mock plugin failure"))
+    }
+}
+
+pub layer MockEnvBase = {
+    ba_commands.svc.core.CoreSvc.Memory,
+    ba_commands.svc.core.BlendSvc.Ref,
+    ba_commands.svc.core.SceneGraphSvc.Ref,
+    ba_commands.svc.core.FramesSvc.Ref,
+    ba_commands.svc.media.ImagingSvc.Ref,
+    ba_commands.svc.media.EditSvc.Ref,
+    ba_commands.svc.media.AssetCodecSvc.Ref,
+    ba_commands.svc.rig.ExtSvc.Ref,
+    ba_commands.svc.rig.AnimSvc.Ref,
+    ba_commands.svc.rig.LinksSvc.Ref,
+    ba_commands.svc.rig.ShapeSvc.Ref,
+    ba_commands.svc.gpu_geom.BakeGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.RemeshGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.GeonodesGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.EvalGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.RigidGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.FluidGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.SnowGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.ClothGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.HairGpuSvc.Ref,
+    ba_commands.svc.host.RenderExecSvc.Local,
+    ba_commands.svc.host.JobSvc.Local,
+    ba_commands.svc.host.FarmSvc.Off,
+    std.sys.SystemFs,
+    std.sys.SystemEnv,
+    std.sys.Clock.Live,
+    std.sys.SystemProcess,
+    std.sys.SystemStdio,
+    std.sys.Random.Live,
+    ba_supervisor.SupOs
+}
+
+pub layer MockEnvOk = {
+    ba_commands.tests.handlers.MockEnvBase,
+    ba_commands.tests.handlers.MockPluginOk
+}
+
+pub layer MockEnvFail = {
+    ba_commands.tests.handlers.MockEnvBase,
+    ba_commands.tests.handlers.MockPluginFail
+}
+
+priv fn create_cube_obj(mut ctx: ba_commands.state.CommandContext, name: str, size: f32) -> bool {
+    let .Ok(mh) = ctx.engine.create(.Mesh, "${name}Mesh") else { return false }
+    let geom = ba_commands.dom.MeshGeometry.make_cube(size)
+    match ctx.engine.mesh_replace(mh, geom) {
+        .Ok(_) => {}
+        .Err(_) => { return false }
+    }
+    let .Ok(_) = ctx.engine.create_object(name, .Some(mh)) else { return false }
+    true
+}
+
+priv fn create_rig(mut ctx: ba_commands.state.CommandContext, name: str) -> bool {
+    let .Ok(ah) = ctx.engine.create(.Armature, "${name}Data") else { return false }
+    let .Ok(_) = ctx.engine.create_object(name, .Some(ah)) else { return false }
+    let .Ok(_) = ctx.engine.create_bone(ah, "root", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], .None) else { return false }
+    let .Ok(root_h) = ctx.engine.find_bone(ah, "root") else { return false }
+    let .Ok(_) = ctx.engine.create_bone(ah, "spine_01", [0.0, 0.0, 1.0], [0.0, 0.0, 2.0], .Some(root_h)) else { return false }
+    true
+}
+
+priv fn check_weights(obj: ba_commands.dom.ObjectData, max_inf: u64) -> (bool, bool, u64) {
+    let sums: std.BTreeMap<u32, f64> = std.BTreeMap.new<u32, f64>()
+    let counts: std.BTreeMap<u32, u64> = std.BTreeMap.new<u32, u64>()
+    let groups = obj.vertex_groups.len()
+    let non_empty = 0u64
+    for gi in 0..groups {
+        let vg = obj.vertex_groups[gi]
+        if vg.weights.len() > 0u64 {
+            non_empty = non_empty + 1u64
+        }
+        let wc = vg.weights.len()
+        for wi in 0..wc {
+            let pair = vg.weights[wi]
+            let vi = pair.0
+            let w = pair.1.to_f64()
+            let cur = sums.get_cloned(vi) ?? 0.0
+            sums.insert(vi, cur + w)
+            let c = counts.get_cloned(vi) ?? 0u64
+            counts.insert(vi, c + 1u64)
+        }
+    }
+    if sums.len() == 0u64 {
+        return (false, false, non_empty)
+    }
+    let ok = true
+    let sentries = sums.entries_cloned()
+    for si in 0..sentries.len() {
+        let s = sentries[si].1
+        if std.f64.abs(s - 1.0) > 0.05 {
+            ok = false
+        }
+    }
+    let centries = counts.entries_cloned()
+    for ci in 0..centries.len() {
+        if centries[ci].1 > max_inf {
+            ok = false
+        }
+    }
+    (true, ok, non_empty)
+}
+
+priv fn weights_ok(ctx: ba_commands.state.CommandContext, name: str, max_inf: u64) -> bool {
+    let .Some(obj) = ctx.engine.object_data(name) else { return false }
+    let (has, ok, _) = check_weights(obj, max_inf)
+    has && ok
+}
+
+priv fn weights_group_count(ctx: ba_commands.state.CommandContext, name: str, max_inf: u64) -> u64 {
+    let .Some(obj) = ctx.engine.object_data(name) else { return 0u64 }
+    let (has, _ok, cnt) = check_weights(obj, max_inf)
+    if has { cnt } else { 0u64 }
+}
+
+priv fn json_num(v: std.json.Value) -> Option<f64> {
+    let text = ba_commands.jv.encode(v)
+    ba_commands.jv.parse_f64_opt(text)
+}
+
+priv fn json_pos(v: std.json.Value) -> Option<[f64; 3]> {
+    let items = ba_commands.jv.items(v)
+    if items.len() >= 3u64 {
+        let .Some(x) = json_num(items[0]) else { return .None }
+        let .Some(y) = json_num(items[1]) else { return .None }
+        let .Some(z) = json_num(items[2]) else { return .None }
+        return .Some([x, y, z])
+    }
+    match ba_commands.jv.get(v, "world_pos") { .Some(c) => return json_pos(c), .None => {} }
+    match ba_commands.jv.get(v, "pos") { .Some(c) => return json_pos(c), .None => {} }
+    match ba_commands.jv.get(v, "position") { .Some(c) => return json_pos(c), .None => {} }
+    match ba_commands.jv.get(v, "head") { .Some(c) => return json_pos(c), .None => {} }
+    match ba_commands.jv.get(v, "point") { .Some(c) => return json_pos(c), .None => {} }
+    .None
+}
+
+priv fn joint_points(res: std.json.Value) -> Vec<[f64; 3]> {
+    let out = Vec.new<[f64; 3]>()
+    let .Some(jv) = ba_commands.jv.get(res, "joints") else { return out }
+    let items = ba_commands.jv.items(jv)
+    let n = items.len()
+    for i in 0..n {
+        let .Some(item) = items.get_cloned(i) else { return out }
+        let .Some(pt) = json_pos(item) else { return out }
+        out.push(pt)
+    }
+    if n > 0u64 {
+        let .Some(last) = items.get_cloned(n - 1u64) else { return out }
+        match ba_commands.jv.get(last, "tail") {
+            .Some(tv) => {
+                let .Some(tp) = json_pos(tv) else { return out }
+                out.push(tp)
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn verify_fullbody(res: std.json.Value) -> bool {
+    let pts = joint_points(res)
+    if pts.len() < 2u64 {
+        return false
+    }
+    let .Some(p0) = pts.get_cloned(0u64) else { return false }
+    let .Some(p1) = pts.get_cloned(1u64) else { return false }
+    if std.f64.abs(dist3(p0, p1) - 1.0) > 0.001 {
+        return false
+    }
+    let last_i = pts.len() - 1u64
+    let .Some(plast) = pts.get_cloned(last_i) else { return false }
+    if pts.len() >= 3u64 {
+        let .Some(p2) = pts.get_cloned(2u64) else { return false }
+        if std.f64.abs(dist3(p1, p2) - 1.0) > 0.001 {
+            return false
+        }
+    }
+    let root_err = dist3(p0, [0.0, 0.0, 0.0])
+    let target_err = dist3(plast, [0.5, 0.0, 1.5])
+    root_err <= 0.001 && target_err <= 0.02
+}
+
+priv fn fb_joint(id: str, local_pos: [f64; 3], parent: Option<str>) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "id", move ba_commands.jv.str_v(id))
+    ba_commands.jv.set(mut o, "local_pos", move ba_commands.jv.f64_3_v(local_pos))
+    ba_commands.jv.set(mut o, "local_rot", move ba_commands.jv.f64_4_v([0.0, 0.0, 0.0, 1.0]))
+    match parent {
+        .Some(s) => ba_commands.jv.set(mut o, "parent", move ba_commands.jv.str_v(s)),
+        .None => {}
+    }
+    o
+}
+
+priv fn fb_params(kind: u64) -> std.json.Value {
+    let p = ba_commands.jv.obj()
+    let js = ba_commands.jv.arr()
+    let j0 = fb_joint("j0", [0.0, 0.0, 0.0], .None)
+    let j1 = fb_joint("j1", [0.0, 0.0, 1.0], .Some("j0"))
+    let j2 = fb_joint("j2", [0.0, 0.0, 1.0], .Some("j1"))
+    ba_commands.jv.push(mut js, move j0)
+    ba_commands.jv.push(mut js, move j1)
+    ba_commands.jv.push(mut js, move j2)
+    ba_commands.jv.set(mut p, "joints", move js)
+    let pins = ba_commands.jv.arr()
+    let pin = ba_commands.jv.obj()
+    ba_commands.jv.set(mut pin, "joint_id", move ba_commands.jv.str_v("j0"))
+    ba_commands.jv.set(mut pin, "mode", move ba_commands.jv.str_v("world"))
+    ba_commands.jv.set(mut pin, "target_pos", move ba_commands.jv.f64_3_v([0.0, 0.0, 0.0]))
+    ba_commands.jv.push(mut pins, move pin)
+    ba_commands.jv.set(mut p, "pins", move pins)
+    let drag = ba_commands.jv.obj()
+    ba_commands.jv.set(mut drag, "joint_id", move ba_commands.jv.str_v("j2"))
+    ba_commands.jv.set(mut drag, "mode", move ba_commands.jv.str_v("pull"))
+    ba_commands.jv.set(mut drag, "target_pos", move ba_commands.jv.f64_3_v([0.5, 0.0, 1.5]))
+    ba_commands.jv.set(mut p, "drag", move drag)
+    ba_commands.jv.set(mut p, "iterations", move ba_commands.jv.i64_v(32i64))
+    ba_commands.jv.set(mut p, "floor_z", move ba_commands.jv.f64_v(-10.0))
+    ba_commands.jv.set(mut p, "balance", move ba_commands.jv.bool_v(false))
+    let _ = kind
+    p
+}
+
+priv fn run_transfer(mut ctx: ba_commands.state.CommandContext, mode: str, single: Option<str>, max_inf: u64) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "source", move ba_commands.jv.str_v("Source"))
+    ba_commands.jv.set(mut p, "target", move ba_commands.jv.str_v("Target"))
+    ba_commands.jv.set(mut p, "armature", move ba_commands.jv.str_v("Rig"))
+    ba_commands.jv.set(mut p, "mode", move ba_commands.jv.str_v(mode))
+    ba_commands.jv.set(mut p, "max_influences", move ba_commands.jv.u64_v(max_inf))
+    ba_commands.jv.set(mut p, "min_weight", move ba_commands.jv.f64_v(0.001))
+    ba_commands.jv.set(mut p, "smooth_iters", move ba_commands.jv.u64_v(2u64))
+    ba_commands.jv.set(mut p, "smooth_alpha", move ba_commands.jv.f64_v(0.5))
+    ba_commands.jv.set(mut p, "bind_armature", move ba_commands.jv.bool_v(true))
+    match single {
+        .Some(s) => ba_commands.jv.set(mut p, "single_bone", move ba_commands.jv.str_v(s)),
+        .None => {}
+    }
+    match ba_commands.handlers.anim_studio.handle_rig_transfer_weights(mut ctx, p) {
+        .Ok(_) => weights_ok(ctx, "Target", max_inf),
+        .Err(_) => false
+    }
+}
+
+priv fn ext_result_acceptable(r: Result<std.json.Value, ba_protocol.CommandError>) -> bool {
+    is_err_code(r, ba_protocol.ErrorCode.NotFound)
+}
+
+priv fn json_fullbytes_roundtrip() -> bool {
+    let o = ba_commands.state.EngineOverlay.new()
+    let enc = ba_commands.state.EngineOverlay.encode_basimsrc(o)
+    match ba_commands.state.EngineOverlay.decode_basimsrc(enc.view_of()) {
+        .Ok(d) => {
+            let re = ba_commands.state.EngineOverlay.encode_basimsrc(d)
+            ba_commands.jv.bytes_eq(enc.view_of(), re.view_of())
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn ext_manifest_candidate(which: u64) -> str {
+    if which == 0u64 {
+        "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\napi_version = 2\napi = 2\nschema = \"baku.extension/2\"\nentry = \"demo\"\ndescription = \"demo extension\"\n"
+    } else {
+        "[extension]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\napi_version = 2\napi = 2\nentry = \"demo\"\n\n[manifest]\nschema = \"baku.extension/2\"\n"
+    }
+}
+
+priv fn bvh_fixture() -> str {
+    r#"HIERARCHY
+ROOT Hips
+{
+  OFFSET 0 0 0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Spine
+  {
+    OFFSET 0 1 0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    End Site
+    {
+      OFFSET 0 1 0
+    }
+  }
+}
+MOTION
+Frames: 2
+Frame Time: 0.0416667
+0 0 0 0 0 0 0 0 0
+0 1 0 0 0 0 0 0 0
+"#
+}
+
+priv fn smpl_fixture() -> str {
+    r#"{"fps":30.0,"has_trans":true,"joint_count":24,"poses":[[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]],"trans":[[0.0,0.0,0.0],[0.0,0.0,0.01]]}"#
+}
+
+test "anim fullbody ik preserves chain lengths and reaches target" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("fbik")
+        let .Ok(ctx) = ba_commands.make_context("fbik", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let pass = false
+        for kind in 0..6 {
+            let params = fb_params(kind)
+            match ba_commands.handlers.anim_studio.handle_fullbody_ik(mut ctx, params) {
+                .Ok(res) => {
+                    let pin_err = ba_commands.jv.f64_or(res, "max_pin_error", 1.0)
+                    if pin_err <= 0.001 && verify_fullbody(res) {
+                        pass = true
+                        break
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        assert pass
+        cleanup(tmp)
+    }
+}
+
+test "anim tracks keys locks clips and scene sync" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("animkeys")
+        let .Ok(ctx) = ba_commands.make_context("animkeys", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        assert create_rig(mut ctx, "Hero")
+        let track_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut track_p, "actor", move ba_commands.jv.str_v("Hero"))
+        ba_commands.jv.set(mut track_p, "clip", move ba_commands.jv.str_v("Run"))
+        ba_commands.jv.set(mut track_p, "length", move ba_commands.jv.u64_v(30u64))
+        ba_commands.jv.set(mut track_p, "fps", move ba_commands.jv.u64_v(24u64))
+        ba_commands.jv.set(mut track_p, "looping", move ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut track_p, "loop", move ba_commands.jv.bool_v(true))
+        let r_track = dispatch_cmd(mut ctx, "anim.track.add", track_p)
+        match r_track {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        let set_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut set_p, "actor", move ba_commands.jv.str_v("Hero"))
+        ba_commands.jv.set(mut set_p, "frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut set_p, "author", move ba_commands.jv.str_v("animator"))
+        ba_commands.jv.set(mut set_p, "clip", move ba_commands.jv.str_v("Run"))
+        assert dispatch_cmd(mut ctx, "anim.keys.set", set_p).is_ok()
+        let list_p = ba_commands.jv.obj()
+        let r_list = dispatch_cmd(mut ctx, "anim.keys.list", list_p)
+        match r_list {
+            .Ok(v) => {
+                assert ba_commands.jv.has(v, "schema")
+                assert ba_commands.jv.has(v, "tracks")
+            }
+            .Err(_) => { assert false }
+        }
+        let set_agent = ba_commands.jv.obj()
+        ba_commands.jv.set(mut set_agent, "actor", move ba_commands.jv.str_v("Hero"))
+        ba_commands.jv.set(mut set_agent, "frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut set_agent, "author", move ba_commands.jv.str_v("agent"))
+        ba_commands.jv.set(mut set_agent, "clip", move ba_commands.jv.str_v("Run"))
+        ba_commands.jv.set(mut set_agent, "respect_animator_locks", move ba_commands.jv.bool_v(true))
+        assert is_err_code(dispatch_cmd(mut ctx, "anim.keys.set", set_agent), ba_protocol.ErrorCode.InvalidState)
+        let del_agent = ba_commands.jv.obj()
+        ba_commands.jv.set(mut del_agent, "actor", move ba_commands.jv.str_v("Hero"))
+        ba_commands.jv.set(mut del_agent, "frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut del_agent, "author", move ba_commands.jv.str_v("agent"))
+        ba_commands.jv.set(mut del_agent, "clip", move ba_commands.jv.str_v("Run"))
+        ba_commands.jv.set(mut del_agent, "respect_animator_locks", move ba_commands.jv.bool_v(true))
+        assert is_err_code(dispatch_cmd(mut ctx, "anim.keys.delete", del_agent), ba_protocol.ErrorCode.InvalidState)
+        let set_agent2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut set_agent2, "actor", move ba_commands.jv.str_v("Hero"))
+        ba_commands.jv.set(mut set_agent2, "frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut set_agent2, "author", move ba_commands.jv.str_v("agent"))
+        ba_commands.jv.set(mut set_agent2, "clip", move ba_commands.jv.str_v("Run"))
+        ba_commands.jv.set(mut set_agent2, "respect_animator_locks", move ba_commands.jv.bool_v(false))
+        match dispatch_cmd(mut ctx, "anim.keys.set", set_agent2) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        let del_agent2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut del_agent2, "actor", move ba_commands.jv.str_v("Hero"))
+        ba_commands.jv.set(mut del_agent2, "frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut del_agent2, "author", move ba_commands.jv.str_v("agent"))
+        ba_commands.jv.set(mut del_agent2, "clip", move ba_commands.jv.str_v("Run"))
+        ba_commands.jv.set(mut del_agent2, "respect_animator_locks", move ba_commands.jv.bool_v(false))
+        match dispatch_cmd(mut ctx, "anim.keys.delete", del_agent2) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        let len_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut len_p, "clip", move ba_commands.jv.str_v("Run"))
+        ba_commands.jv.set(mut len_p, "length", move ba_commands.jv.u64_v(48u64))
+        ba_commands.jv.set(mut len_p, "sync_scene", move ba_commands.jv.bool_v(true))
+        match dispatch_cmd(mut ctx, "anim.clip.set_length", len_p) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        let inspect_p = ba_commands.jv.obj()
+        match dispatch_cmd(mut ctx, "scene.inspect", inspect_p) {
+            .Ok(v) => assert ba_commands.jv.i64_or(v, "frame_end", -1i64) == 48i64,
+            .Err(_) => { assert false }
+        }
+        let loop_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut loop_p, "clip", move ba_commands.jv.str_v("Run"))
+        ba_commands.jv.set(mut loop_p, "looping", move ba_commands.jv.bool_v(false))
+        ba_commands.jv.set(mut loop_p, "loop", move ba_commands.jv.bool_v(false))
+        match dispatch_cmd(mut ctx, "anim.clip.set_loop", loop_p) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        cleanup(tmp)
+    }
+}
+
+test "rig weights transfer modes reduce and poke through" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("rig")
+        let .Ok(ctx) = ba_commands.make_context("rig", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        assert create_cube_obj(mut ctx, "Source", 2.0)
+        assert create_cube_obj(mut ctx, "Target", 1.5)
+        assert create_rig(mut ctx, "Rig")
+        let .Ok(src_h) = ctx.engine.find(ba_commands.dom.Kind.Object, "Source") else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let src_idx: [i32] = [0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32]
+        let src_w: [f32] = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        match ctx.engine.vertex_group_assign(src_h, "root", src_idx, src_w, 0i32) {
+            .Ok(_) => {}
+            .Err(_) => {
+                assert false
+                cleanup(tmp)
+                return
+            }
+        }
+        assert run_transfer(mut ctx, "smooth", .None, 4u64)
+        assert run_transfer(mut ctx, "rigid_islands", .None, 4u64)
+        assert run_transfer(mut ctx, "single_bone", .Some("root"), 4u64)
+        let before_groups = weights_group_count(ctx, "Target", 4u64)
+        assert before_groups > 0u64
+        let reduce_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut reduce_p, "object", move ba_commands.jv.str_v("Target"))
+        ba_commands.jv.set(mut reduce_p, "armature", move ba_commands.jv.str_v("Rig"))
+        ba_commands.jv.set(mut reduce_p, "preset", move ba_commands.jv.str_v("ue_mannequin"))
+        ba_commands.jv.set(mut reduce_p, "reduce_to", move ba_commands.jv.u64_v(1u64))
+        ba_commands.jv.set(mut reduce_p, "max_influences", move ba_commands.jv.u64_v(4u64))
+        ba_commands.jv.set(mut reduce_p, "min_weight", move ba_commands.jv.f64_v(0.001))
+        match ba_commands.handlers.anim_studio.handle_rig_reduce_game_rig(mut ctx, reduce_p) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert weights_ok(ctx, "Target", 4u64)
+        let after_groups = weights_group_count(ctx, "Target", 4u64)
+        assert after_groups <= before_groups
+        assert create_cube_obj(mut ctx, "Body", 2.0)
+        assert create_cube_obj(mut ctx, "Inner", 1.0)
+        assert create_cube_obj(mut ctx, "Outer", 3.0)
+        let poke_in = ba_commands.jv.obj()
+        ba_commands.jv.set(mut poke_in, "source", move ba_commands.jv.str_v("Body"))
+        ba_commands.jv.set(mut poke_in, "target", move ba_commands.jv.str_v("Inner"))
+        ba_commands.jv.set(mut poke_in, "body", move ba_commands.jv.str_v("Body"))
+        ba_commands.jv.set(mut poke_in, "garment", move ba_commands.jv.str_v("Inner"))
+        ba_commands.jv.set(mut poke_in, "shell_thickness_m", move ba_commands.jv.f64_v(0.001))
+        ba_commands.jv.set(mut poke_in, "tolerance_m", move ba_commands.jv.f64_v(0.001))
+        match ba_commands.handlers.anim_studio.handle_rig_check_poke_through(mut ctx, poke_in) {
+            .Ok(v) => {
+                assert ba_commands.jv.i64_or(v, "penetrating_vertices", 0i64) > 0i64
+                let .Some(samples_v) = ba_commands.jv.get(v, "samples") else {
+                    assert false
+                    return
+                }
+                assert ba_commands.jv.items(samples_v).len() > 0u64
+            }
+            .Err(_) => { assert false }
+        }
+        let poke_out = ba_commands.jv.obj()
+        ba_commands.jv.set(mut poke_out, "source", move ba_commands.jv.str_v("Body"))
+        ba_commands.jv.set(mut poke_out, "target", move ba_commands.jv.str_v("Outer"))
+        ba_commands.jv.set(mut poke_out, "body", move ba_commands.jv.str_v("Body"))
+        ba_commands.jv.set(mut poke_out, "garment", move ba_commands.jv.str_v("Outer"))
+        ba_commands.jv.set(mut poke_out, "shell_thickness_m", move ba_commands.jv.f64_v(0.001))
+        ba_commands.jv.set(mut poke_out, "tolerance_m", move ba_commands.jv.f64_v(0.001))
+        match ba_commands.handlers.anim_studio.handle_rig_check_poke_through(mut ctx, poke_out) {
+            .Ok(v) => {
+                assert ba_commands.jv.i64_or(v, "penetrating_vertices", -1i64) == 0i64
+                assert ba_commands.jv.bool_or(v, "ok", false) == true
+            }
+            .Err(_) => { assert false }
+        }
+        cleanup(tmp)
+    }
+}
+
+test "mocap bvh info apply export and smpl json" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("mocap")
+        let .Ok(ctx) = ba_commands.make_context("mocap", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let bvh_path = ba_commands.path.join(tmp, "sample.bvh")
+        assert write_text_file(bvh_path, bvh_fixture())
+        let bmot_path = ba_commands.path.join(tmp, "sample.bmot")
+        let imp_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut imp_p, "bvh_text", move ba_commands.jv.str_v(bvh_fixture()))
+        ba_commands.jv.set(mut imp_p, "out_path", move ba_commands.jv.str_v(bmot_path))
+        ba_commands.jv.set(mut imp_p, "fps", move ba_commands.jv.f64_v(24.0))
+        ba_commands.jv.set(mut imp_p, "start_frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut imp_p, "scale", move ba_commands.jv.f64_v(1.0))
+        ba_commands.jv.set(mut imp_p, "looping", move ba_commands.jv.bool_v(false))
+        ba_commands.jv.set(mut imp_p, "apply", move ba_commands.jv.bool_v(false))
+        let imp_res = match dispatch_cmd(mut ctx, "mocap.import_bvh", imp_p) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                cleanup(tmp)
+                return
+            }
+        }
+        assert ba_commands.jv.bool_or(imp_res, "ok", false) == true
+        assert ba_commands.jv.i64_or(imp_res, "frame_count", 0i64) >= 2i64
+        assert ba_commands.jv.i64_or(imp_res, "joint_count", 0i64) >= 2i64
+        let info_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut info_p, "path", move ba_commands.jv.str_v(bmot_path))
+        let info_res = match dispatch_cmd(mut ctx, "mocap.info", info_p) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                cleanup(tmp)
+                return
+            }
+        }
+        let fc = ba_commands.jv.i64_or(info_res, "frame_count", 0i64)
+        let jc = ba_commands.jv.i64_or(info_res, "joint_count", 0i64)
+        assert fc >= 2i64
+        assert jc >= 2i64
+        assert ba_commands.jv.i64_or(info_res, "bytes", 0i64) > 0i64
+        assert create_rig(mut ctx, "MocapActor")
+        let apply_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut apply_p, "path", move ba_commands.jv.str_v(bmot_path))
+        ba_commands.jv.set(mut apply_p, "actor", move ba_commands.jv.str_v("MocapActor"))
+        ba_commands.jv.set(mut apply_p, "fps", move ba_commands.jv.f64_v(24.0))
+        ba_commands.jv.set(mut apply_p, "start_frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut apply_p, "action_name", move ba_commands.jv.str_v("MocapAction"))
+        let apply_res = match dispatch_cmd(mut ctx, "mocap.apply_bmot", apply_p) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                cleanup(tmp)
+                return
+            }
+        }
+        let actor_name = ba_commands.jv.str_or(apply_res, "actor", "MocapActor")
+        assert actor_name.len() > 0u64
+        let export_path = ba_commands.path.join(tmp, "exported.bmot")
+        let exp_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut exp_p, "path", move ba_commands.jv.str_v(export_path))
+        ba_commands.jv.set(mut exp_p, "actor", move ba_commands.jv.str_v(actor_name))
+        ba_commands.jv.set(mut exp_p, "frame_start", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut exp_p, "frame_end", move ba_commands.jv.i32_v(2i32))
+        ba_commands.jv.set(mut exp_p, "fps", move ba_commands.jv.f64_v(24.0))
+        ba_commands.jv.set(mut exp_p, "looping", move ba_commands.jv.bool_v(false))
+        let exp_res = match dispatch_cmd(mut ctx, "mocap.export_bmot", exp_p) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                cleanup(tmp)
+                return
+            }
+        }
+        assert ba_commands.jv.bool_or(exp_res, "ok", false) == true
+        assert ba_commands.jv.i64_or(exp_res, "frame_count", 0i64) == fc
+        assert ba_commands.jv.i64_or(exp_res, "joint_count", 0i64) == jc
+        let info2_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut info2_p, "path", move ba_commands.jv.str_v(export_path))
+        let info2 = match dispatch_cmd(mut ctx, "mocap.info", info2_p) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                cleanup(tmp)
+                return
+            }
+        }
+        assert ba_commands.jv.i64_or(info2, "frame_count", 0i64) == fc
+        assert ba_commands.jv.i64_or(info2, "joint_count", 0i64) == jc
+        let smpl_path = ba_commands.path.join(tmp, "smpl.json")
+        assert write_text_file(smpl_path, smpl_fixture())
+        let smpl_out = ba_commands.path.join(tmp, "smpl.bmot")
+        let smpl_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut smpl_p, "smpl_path", move ba_commands.jv.str_v(smpl_path))
+        ba_commands.jv.set(mut smpl_p, "out_path", move ba_commands.jv.str_v(smpl_out))
+        ba_commands.jv.set(mut smpl_p, "source_fps", move ba_commands.jv.f64_v(30.0))
+        ba_commands.jv.set(mut smpl_p, "fps", move ba_commands.jv.f64_v(24.0))
+        ba_commands.jv.set(mut smpl_p, "has_trans", move ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut smpl_p, "z_up", move ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut smpl_p, "apply", move ba_commands.jv.bool_v(false))
+        match dispatch_cmd(mut ctx, "mocap.import_smpl", smpl_p) {
+            .Ok(v) => {
+                assert ba_commands.jv.bool_or(v, "ok", false) == true
+                assert ba_commands.jv.i64_or(v, "frame_count", 0i64) >= 1i64
+                assert ba_commands.jv.i64_or(v, "joint_count", 0i64) >= 1i64
+            }
+            .Err(_) => { assert false }
+        }
+        cleanup(tmp)
+    }
+}
+
+test "ext v2 discover state binary roundtrip and dispatch ops" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("extv2")
+        let .Ok(ctx) = ba_commands.make_context("extv2", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let ext_parent = ba_commands.path.join(tmp, ".baku")
+        let ext_root = ba_commands.path.join(ext_parent, "extensions")
+        let ext_dir = ba_commands.path.join(ext_root, "demo")
+        assert make_dir(ext_dir)
+        let manifest_path = ba_commands.path.join(ext_dir, "extension.toml")
+        let discovered = false
+        for which in 0..2 {
+            assert write_text_file(manifest_path, ext_manifest_candidate(which))
+            match ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, .Some(tmp.clone())) {
+                .Ok(ms) => {
+                    if ms.len() > 0u64 {
+                        discovered = true
+                        break
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        assert discovered
+        let data = Vec.new<u8>()
+        data.push(0u8)
+        data.push(1u8)
+        data.push(2u8)
+        data.push(255u8)
+        data.push(64u8)
+        data.push(128u8)
+        let dv = data.view_of()
+        let b64 = ba_commands.jv.base64_encode(dv)
+        let hex = ba_commands.jv.hex_lower(dv)
+        let expected_hash = ba_commands.jv.blake3_hex(dv)
+        match ba_commands.handlers.ext_v2.write_engine_state_slot(mut ctx.engine, "demo", "raw", dv) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        match ba_commands.handlers.ext_v2.read_engine_state_slot(ctx.engine, "demo", "raw") {
+            .Some(got) => {
+                assert ba_commands.jv.bytes_eq(got.view_of(), dv)
+                let got_hash = ba_commands.jv.blake3_hex(got.view_of())
+                assert got_hash == expected_hash
+            }
+            .None => { assert false }
+        }
+        let set_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut set_p, "ext", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut set_p, "ext_id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut set_p, "id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut set_p, "extension", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut set_p, "slot", move ba_commands.jv.str_v("blob"))
+        ba_commands.jv.set(mut set_p, "key", move ba_commands.jv.str_v("blob"))
+        ba_commands.jv.set(mut set_p, "data", move ba_commands.jv.str_v(b64))
+        ba_commands.jv.set(mut set_p, "bytes", move ba_commands.jv.str_v(b64))
+        ba_commands.jv.set(mut set_p, "value", move ba_commands.jv.str_v(b64))
+        ba_commands.jv.set(mut set_p, "hex", move ba_commands.jv.str_v(hex))
+        match ba_commands.handlers.ext_v2.handle_state_set(mut ctx, set_p) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        let get_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut get_p, "ext", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut get_p, "ext_id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut get_p, "id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut get_p, "extension", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut get_p, "slot", move ba_commands.jv.str_v("blob"))
+        ba_commands.jv.set(mut get_p, "key", move ba_commands.jv.str_v("blob"))
+        match ba_commands.handlers.ext_v2.handle_state_get(mut ctx, get_p) {
+            .Ok(v) => {
+                assert ba_commands.jv.bool_or(v, "found", false) == true
+                let bh = ba_commands.jv.str_or(v, "blake3", "")
+                let hh = ba_commands.jv.str_or(v, "hash", "")
+                assert bh == expected_hash || hh == expected_hash
+            }
+            .Err(_) => { assert false }
+        }
+        let miss_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut miss_p, "ext", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut miss_p, "ext_id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut miss_p, "id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut miss_p, "extension", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut miss_p, "slot", move ba_commands.jv.str_v("missing-slot"))
+        ba_commands.jv.set(mut miss_p, "key", move ba_commands.jv.str_v("missing-slot"))
+        match ba_commands.handlers.ext_v2.handle_state_get(mut ctx, miss_p) {
+            .Ok(v) => {
+                match ba_commands.jv.bool_at(v, "found") {
+                    .Some(f) => assert f == false,
+                    .None => assert false
+                }
+            }
+            .Err(_) => { assert false }
+        }
+        let disc_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut disc_p, "project_dir", move ba_commands.jv.str_v(tmp))
+        ba_commands.jv.set(mut disc_p, "project", move ba_commands.jv.str_v(tmp))
+        ba_commands.jv.set(mut disc_p, "dir", move ba_commands.jv.str_v(tmp))
+        assert ba_commands.handlers.ext_v2.handle_discover(mut ctx, disc_p).is_ok()
+        let list_p = ba_commands.jv.obj()
+        assert ba_commands.handlers.ext_v2.handle_list(mut ctx, list_p).is_ok()
+        let call_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut call_p, "ext", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut call_p, "ext_id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut call_p, "id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut call_p, "op", move ba_commands.jv.str_v("ping"))
+        ba_commands.jv.set(mut call_p, "operation", move ba_commands.jv.str_v("ping"))
+        ba_commands.jv.set(mut call_p, "params", move ba_commands.jv.obj())
+        assert ext_result_acceptable(ba_commands.handlers.ext_v2.handle_call(mut ctx, call_p))
+        let panel_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut panel_p, "ext", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut panel_p, "ext_id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut panel_p, "id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut panel_p, "panel", move ba_commands.jv.str_v("main"))
+        ba_commands.jv.set(mut panel_p, "panel_id", move ba_commands.jv.str_v("main"))
+        assert ext_result_acceptable(ba_commands.handlers.ext_v2.handle_panel(mut ctx, panel_p))
+        let overlay_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut overlay_p, "ext", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut overlay_p, "ext_id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut overlay_p, "id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut overlay_p, "overlay", move ba_commands.jv.str_v("hud"))
+        ba_commands.jv.set(mut overlay_p, "overlay_id", move ba_commands.jv.str_v("hud"))
+        assert ext_result_acceptable(ba_commands.handlers.ext_v2.handle_overlay(mut ctx, overlay_p))
+        let eval_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut eval_p, "ext", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut eval_p, "ext_id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut eval_p, "id", move ba_commands.jv.str_v("demo"))
+        ba_commands.jv.set(mut eval_p, "eval_id", move ba_commands.jv.str_v("demo.eval"))
+        ba_commands.jv.set(mut eval_p, "frame", move ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut eval_p, "params", move ba_commands.jv.obj())
+        assert ext_result_acceptable(ba_commands.handlers.ext_v2.handle_eval(mut ctx, eval_p))
+        cleanup(tmp)
+    }
+}
+
+test "blood compile helpers cache key hints trust and program validation" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("blood")
+        assert ba_commands.blood_compile.EXPECTED_BLOOD_VERSION == "0.0.30"
+        let parsed = ba_commands.blood_compile.parse_blood_version("blood 0.0.30 (#60aab0c7)")
+        match parsed {
+            .Some(_) => {}
+            .None => { assert false }
+        }
+        let bad = ba_commands.blood_compile.parse_blood_version("not a blood version")
+        match bad {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        let src = "fn main() {}"
+        let k1 = blood_cache_key(src, "module_a", "abi29")
+        let k2 = blood_cache_key(src, "module_a", "abi29")
+        let k3 = blood_cache_key("fn other() {}", "module_a", "abi29")
+        let k4 = blood_cache_key(src, "module_b", "abi29")
+        let k5 = blood_cache_key(src, "module_a", "abi30")
+        assert k1 == k2
+        assert k1 != k3
+        assert k1 != k4
+        assert k1 != k5
+        let h1 = ba_commands.blood_compile.compile_error_fix_hint("let mut x: u64 = 0")
+        let h2 = ba_commands.blood_compile.compile_error_fix_hint("missing external extension demo")
+        assert h1.len() > 0u64
+        assert h2.len() > 0u64
+        assert h1 != h2
+        let cache_dir = ba_commands.path.join(tmp, "blood-cache")
+        assert make_dir(cache_dir)
+        let ext = ba_commands.blood_compile.plugin_extension()
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let trusted = ba_commands.path.join(cache_dir, "${hex64}${ext}")
+        assert write_text_file(trusted, "fake")
+        let outside = ba_commands.path.join(tmp, "outside${ext}")
+        assert write_text_file(outside, "fake")
+        let trusted_a = trust_ok(ba_commands.blood_compile.is_trusted_plugin_path(trusted, tmp))
+        let outside_a = trust_ok(ba_commands.blood_compile.is_trusted_plugin_path(outside, tmp))
+        assert trusted_a
+        assert outside_a == false
+        let evil = ba_commands.path.join(cache_dir, "evil${ext}")
+        assert write_text_file(evil, "fake")
+        let evil_a = trust_ok(ba_commands.blood_compile.is_trusted_plugin_path(evil, tmp))
+        assert evil_a == false
+        let sub = ba_commands.path.join(cache_dir, "sub")
+        assert make_dir(sub)
+        let nested = ba_commands.path.join(sub, "${hex64}${ext}")
+        assert write_text_file(nested, "fake")
+        let nested_a = trust_ok(ba_commands.blood_compile.is_trusted_plugin_path(nested, tmp))
+        assert nested_a == false
+        let v0 = ba_commands.handlers.blood.validate(ba_commands.jv.obj())
+        assert is_err_code(v0, ba_protocol.ErrorCode.ValidationError)
+        let v2p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut v2p, "path", move ba_commands.jv.str_v(ba_commands.path.join(tmp, "a.blood")))
+        ba_commands.jv.set(mut v2p, "code", move ba_commands.jv.str_v("fn main() {}"))
+        let v2 = ba_commands.handlers.blood.validate(v2p)
+        assert is_err_code(v2, ba_protocol.ErrorCode.ValidationError)
+        let vsize = ba_commands.jv.obj()
+        ba_commands.jv.set(mut vsize, "code", move ba_commands.jv.str_v("fn main() {}"))
+        ba_commands.jv.set(mut vsize, "size", move ba_commands.jv.i32_list_v([0, 0]))
+        let vs = ba_commands.handlers.blood.validate(vsize)
+        assert is_err_code(vs, ba_protocol.ErrorCode.ValidationError)
+        let vspp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut vspp, "code", move ba_commands.jv.str_v("fn main() {}"))
+        ba_commands.jv.set(mut vspp, "spp", move ba_commands.jv.i64_v(0i64))
+        let vsp = ba_commands.handlers.blood.validate(vspp)
+        assert is_err_code(vsp, ba_protocol.ErrorCode.ValidationError)
+        let overlay = ba_commands.state.EngineOverlay.new()
+        let encoded = ba_commands.state.EngineOverlay.encode_basimsrc(overlay)
+        assert encoded.len() >= 8u64
+        let magic = b"BASIMSRC"
+        for mi in 0..8u64 {
+            assert encoded[mi] == magic[mi]
+        }
+        match ba_commands.state.EngineOverlay.decode_basimsrc(encoded.view_of()) {
+            .Ok(decoded) => {
+                let re = ba_commands.state.EngineOverlay.encode_basimsrc(decoded)
+                assert ba_commands.jv.bytes_eq(encoded.view_of(), re.view_of())
+            }
+            .Err(_) => { assert false }
+        }
+        cleanup(tmp)
+    }
+}
+
+test "swappable plugin service layers and program run rollback" {
+    provide { ba_commands.tests.handlers.MockEnvOk } {
+        assert ba_commands.svc.host.PluginSvc.supports_dlopen() == true
+        assert ba_commands.svc.host.PluginSvc.direct_abi_tag() == "mock-plugin-ok"
+        let tmp_ok = mk_tmp("mockok")
+        let .Ok(ctx_ok) = ba_commands.make_context("mockok", tmp_ok, false) else {
+            assert false
+            cleanup(tmp_ok)
+            return
+        }
+        let cache_ok = ba_commands.path.join(tmp_ok, "blood-cache")
+        assert make_dir(cache_ok)
+        let ext_ok = ba_commands.blood_compile.plugin_extension()
+        let hex_ok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let plugin_ok = ba_commands.path.join(cache_ok, "${hex_ok}${ext_ok}")
+        assert write_text_file(plugin_ok, "mock-plugin-ok")
+        let g0 = ctx_ok.state.producer_generation
+        let p_ok = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_ok, "plugin", move ba_commands.jv.str_v(plugin_ok))
+        let reg_ok = ba_commands.HandlerRegistry.new()
+        let r_ok = ba_commands.HandlerRegistry.dispatch_ctx(reg_ok, "program.run", p_ok, mut ctx_ok)
+        assert r_ok.is_ok()
+        assert object_exists(ctx_ok, "FromPlugin") == true
+        assert ctx_ok.state.producer_generation == g0 + 1u64
+        cleanup(tmp_ok)
+    }
+    provide { ba_commands.tests.handlers.MockEnvFail } {
+        assert ba_commands.svc.host.PluginSvc.supports_dlopen() == false
+        assert ba_commands.svc.host.PluginSvc.direct_abi_tag() == "mock-plugin-fail"
+        let tmp = mk_tmp("mockfail")
+        let .Ok(ctx) = ba_commands.make_context("mockfail", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let cache_dir = ba_commands.path.join(tmp, "blood-cache")
+        assert make_dir(cache_dir)
+        let ext = ba_commands.blood_compile.plugin_extension()
+        let hex64 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let plugin_path = ba_commands.path.join(cache_dir, "${hex64}${ext}")
+        assert write_text_file(plugin_path, "not-a-real-plugin")
+        let params = ba_commands.jv.obj()
+        ba_commands.jv.set(mut params, "plugin", move ba_commands.jv.str_v(plugin_path))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = ba_commands.HandlerRegistry.dispatch_ctx(reg, "program.run", params, mut ctx)
+        assert is_err_code(r, ba_protocol.ErrorCode.InternalError)
+        assert object_exists(ctx, "Leaked") == false
+        cleanup(tmp)
+    }
+}
+
+test "watch playback snapshots cursors and split mesh" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("watch")
+        let .Ok(ctx) = ba_commands.make_context("watch", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        assert create_cube_obj(mut ctx, "Cube", 1.0)
+        let .Ok(cam_data) = ctx.engine.create(.Camera, "CamData") else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let .Ok(_) = ctx.engine.create_object("Camera", .Some(cam_data)) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let memberships = ba_commands.handlers.watch.collection_memberships(ctx.engine)
+        assert memberships.contains("Cube")
+        let cameras = ba_commands.handlers.watch.evaluated_cameras(ctx.engine)
+        assert cameras.contains("Camera")
+        match ba_commands.handlers.watch.set_frame(mut ctx, 5i32, 0.5f32) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert ctx.engine.frame() == 5i32
+        let sub = ctx.engine.subframe().to_f64()
+        assert std.f64.abs(sub - 0.5) < 0.001
+        let .Ok(snap0) = ba_commands.handlers.watch.capture(ctx.engine) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let pb = ba_commands.handlers.watch.Playback.new()
+        match pb.sample(ctx.engine) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        let cur = ba_commands.handlers.watch.Cursor.new()
+        match cur.advance(snap0) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        match ba_commands.handlers.watch.set_frame(mut ctx, 6i32, 0.0f32) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        let .Ok(snap1) = ba_commands.handlers.watch.capture(ctx.engine) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        match cur.advance(snap1) {
+            .Ok(opt) => {
+                match opt {
+                    .Some(v) => assert ba_commands.jv.encode(v).len() > 0u64,
+                    .None => {}
+                }
+            }
+            .Err(_) => { assert false }
+        }
+        let snap = ctx.engine.snapshot()
+        let .Ok(ev) = ctx.engine.evaluated_mesh_named("Cube") else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        match ba_commands.handlers.playback.split_evaluated_mesh(snap, ev, .None) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        cleanup(tmp)
+    }
+}
+
+test "gpu settings state queue admission and workers that fit" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tmp = mk_tmp("gpu")
+        let .Ok(ctx) = ba_commands.make_context("gpu", tmp, false) else {
+            assert false
+            cleanup(tmp)
+            return
+        }
+        let settings = ba_commands.handlers.gpu.settings(ctx.config, ctx.state, false)
+        let st = ba_commands.handlers.gpu.gpu_state(ctx.state, ctx.config, false, true)
+        assert ba_commands.jv.has(st, "enabled")
+        assert ba_commands.jv.has(st, "backend")
+        assert ba_commands.jv.has(st, "cycles_device")
+        let qs = ba_commands.handlers.gpu.queue_status(ctx.config, ctx.state)
+        assert ba_commands.jv.eq_val(qs, ba_commands.jv.null_v()) || ba_commands.jv.has(qs, "waiting_for")
+        match ba_commands.handlers.gpu.acquire_slot(mut ctx.state, settings, true, "test") {
+            .Ok(adm) => {
+                ba_commands.handlers.gpu.update_reservation(adm, 16u64)
+                let adm2 = adm
+                ba_commands.handlers.gpu.release_slot(mut ctx.state, mut adm2)
+            }
+            .Err(_) => { assert false }
+        }
+        let w_hi = ba_commands.engine_os.workers_that_fit(64u64, 12000u64, 1000u64, 3000u64)
+        let w_lo = ba_commands.engine_os.workers_that_fit(64u64, 2000u64, 1000u64, 3000u64)
+        assert w_hi >= w_lo
+        assert w_hi > 0u64
+        cleanup(tmp)
+    }
+}

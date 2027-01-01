@@ -1,0 +1,1722 @@
+//! Core glTF metallic-roughness mapping. Only a direct, active-UV image link
+//! is representable here. Never export an arbitrary node from a mixed DAG.
+namespace ba_core.glb
+
+/// A KHR_texture_transform payload: only fields differing from identity are set.
+@derive(Eq)
+pub struct TextureTransform {
+    pub offset: Option<[f32; 2]> = .None
+    pub rotation: Option<f32> = .None
+    pub scale: Option<[f32; 2]> = .None
+}
+
+pub fn TextureTransform.default() -> TextureTransform {
+    TextureTransform {}
+}
+
+priv fn glbmt_show_opt_f32_2(v: Option<[f32; 2]>, mut s: str) {
+    match v {
+        .Some(a) => {
+            s.push("Some([")
+            s.push(std.text.show(a[0u64]))
+            s.push(", ")
+            s.push(std.text.show(a[1u64]))
+            s.push("])")
+        }
+        .None => s.push("None")
+    }
+}
+
+priv fn glbmt_show_opt_f32_3(v: Option<[f32; 3]>, mut s: str) {
+    match v {
+        .Some(a) => {
+            s.push("Some([")
+            s.push(std.text.show(a[0u64]))
+            s.push(", ")
+            s.push(std.text.show(a[1u64]))
+            s.push(", ")
+            s.push(std.text.show(a[2u64]))
+            s.push("])")
+        }
+        .None => s.push("None")
+    }
+}
+
+priv fn glbmt_show_opt_f32_4(v: Option<[f32; 4]>, mut s: str) {
+    match v {
+        .Some(a) => {
+            s.push("Some([")
+            s.push(std.text.show(a[0u64]))
+            s.push(", ")
+            s.push(std.text.show(a[1u64]))
+            s.push(", ")
+            s.push(std.text.show(a[2u64]))
+            s.push(", ")
+            s.push(std.text.show(a[3u64]))
+            s.push("])")
+        }
+        .None => s.push("None")
+    }
+}
+
+impl Show for TextureTransform {
+    fn show(t: TextureTransform, mut s: str) {
+        s.push("TextureTransform { offset: ")
+        glbmt_show_opt_f32_2(t.offset, mut s)
+        s.push(", rotation: ")
+        s.push(std.text.show(t.rotation))
+        s.push(", scale: ")
+        glbmt_show_opt_f32_2(t.scale, mut s)
+        s.push(" }")
+    }
+}
+
+pub fn TextureTransform.is_empty(t: TextureTransform) -> bool {
+    t.offset.is_none() && t.rotation.is_none() && t.scale.is_none()
+}
+
+/// glTF 2.0 texture sampler parameters (filter & wrap modes).
+@derive(Copy, Eq, Show)
+pub struct SamplerNote {
+    pub mag_filter: Option<u32> = .Some(9729u32)
+    pub min_filter: Option<u32> = .Some(9987u32)
+    pub wrap_s: u32 = 10497u32
+    pub wrap_t: u32 = 10497u32
+}
+
+pub fn SamplerNote.default() -> SamplerNote {
+    SamplerNote {}
+}
+
+priv fn glbmt_cmp_opt_u32(a: Option<u32>, b: Option<u32>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => Ordering.Equal
+            .Some(_) => Ordering.Less
+        }
+        .Some(av) => match b {
+            .None => Ordering.Greater
+            .Some(bv) => {
+                if av < bv { Ordering.Less }
+                else if av > bv { Ordering.Greater }
+                else { Ordering.Equal }
+            }
+        }
+    }
+}
+
+impl Ord for SamplerNote {
+    fn cmp(a: SamplerNote, b: SamplerNote) -> Ordering {
+        let c0 = glbmt_cmp_opt_u32(a.mag_filter, b.mag_filter)
+        if c0 != Ordering.Equal { return c0 }
+        let c1 = glbmt_cmp_opt_u32(a.min_filter, b.min_filter)
+        if c1 != Ordering.Equal { return c1 }
+        if a.wrap_s < b.wrap_s { return Ordering.Less }
+        if a.wrap_s > b.wrap_s { return Ordering.Greater }
+        if a.wrap_t < b.wrap_t { return Ordering.Less }
+        if a.wrap_t > b.wrap_t { return Ordering.Greater }
+        Ordering.Equal
+    }
+    fn unordered(_v: SamplerNote) -> bool { false }
+}
+
+impl Hash for SamplerNote {
+    fn hash(v: SamplerNote) -> u64 {
+        let h0: u64 = match v.mag_filter {
+            .Some(x) => ba_core.wrap_add_u64(x.to_u64(), 1u64)
+            .None => 0u64
+        }
+        let h1: u64 = match v.min_filter {
+            .Some(x) => ba_core.wrap_add_u64(x.to_u64(), 1u64)
+            .None => 0u64
+        }
+        let a = std.hash.mix64(ba_core.wrap_add_u64(
+            h0,
+            ba_core.wrap_mul_u64(h1, 0x9e37_79b9_7f4a_7c15u64),
+        ))
+        let b = std.hash.mix64(ba_core.wrap_add_u64(
+            v.wrap_s.to_u64(),
+            ba_core.wrap_mul_u64(v.wrap_t.to_u64(), 0x9e37_79b9_7f4a_7c15u64),
+        ))
+        std.hash.mix64(a ^ b)
+    }
+}
+
+/// What the authored document knows of one glTF texture: encoded PNG, JPEG, WebP or KTX2
+/// bytes, the UV set it reads, optional sampler and optional KHR_texture_transform.
+@derive(Show)
+pub struct TextureNote {
+    pub bytes: Option<Vec<u8>> = .None
+    /// Index of the mesh's TEXCOORD_n set (0 when omitted).
+    pub tex_coord: u32 = 0u32
+    pub transform: Option<TextureTransform> = .None
+    pub sampler: Option<SamplerNote> = .None
+    /// Normal map strength/scale.
+    pub scale: Option<f32> = .None
+    /// Occlusion strength.
+    pub strength: Option<f32> = .None
+}
+
+pub fn TextureNote.default() -> TextureNote {
+    TextureNote {}
+}
+
+/// What the authored document knows of a material that the frame does not
+/// carry: its name, the images of the inputs a glTF material samples, and the
+/// factors and extensions the node graph held.
+pub struct MaterialNote {
+    pub name: str = ""
+    pub base_color: Option<TextureNote> = .None
+    /// Roughness in green, metallic in blue.
+    pub metallic_roughness: Option<TextureNote> = .None
+    /// The tangent-space normal map and its scale/UV set.
+    pub normal: Option<TextureNote> = .None
+    /// Ambient occlusion in red.
+    pub occlusion: Option<TextureNote> = .None
+    pub emissive: Option<TextureNote> = .None
+    pub base_color_factor: Option<[f32; 4]> = .None
+    pub metallic_factor: Option<f32> = .None
+    pub roughness_factor: Option<f32> = .None
+    pub emissive_factor: Option<[f32; 3]> = .None
+    /// KHR_materials_emissive_strength when greater than 1.
+    pub emissive_strength: Option<f32> = .None
+    /// KHR_materials_clearcoat parameters.
+    pub clearcoat_factor: Option<f32> = .None
+    pub clearcoat_roughness_factor: Option<f32> = .None
+    pub clearcoat_texture: Option<TextureNote> = .None
+    pub clearcoat_roughness_texture: Option<TextureNote> = .None
+    pub clearcoat_normal_texture: Option<TextureNote> = .None
+    /// KHR_materials_transmission parameters.
+    pub transmission_factor: Option<f32> = .None
+    pub transmission_texture: Option<TextureNote> = .None
+    /// KHR_materials_sheen parameters.
+    pub sheen_color_factor: Option<[f32; 3]> = .None
+    pub sheen_roughness_factor: Option<f32> = .None
+    pub sheen_color_texture: Option<TextureNote> = .None
+    pub sheen_roughness_texture: Option<TextureNote> = .None
+    /// KHR_materials_unlit
+    pub unlit: bool = false
+    /// KHR_materials_ior
+    pub ior: Option<f32> = .None
+    /// KHR_materials_specular
+    pub specular_factor: Option<f32> = .None
+    pub specular_color_factor: Option<[f32; 3]> = .None
+    pub specular_texture: Option<TextureNote> = .None
+    pub specular_color_texture: Option<TextureNote> = .None
+    /// KHR_materials_volume
+    pub volume_thickness_factor: Option<f32> = .None
+    pub volume_thickness_texture: Option<TextureNote> = .None
+    pub volume_attenuation_distance: Option<f32> = .None
+    pub volume_attenuation_color: Option<[f32; 3]> = .None
+    /// KHR_materials_anisotropy
+    pub anisotropy_strength: Option<f32> = .None
+    pub anisotropy_rotation: Option<f32> = .None
+    pub anisotropy_texture: Option<TextureNote> = .None
+    /// KHR_materials_iridescence
+    pub iridescence_factor: Option<f32> = .None
+    pub iridescence_ior: Option<f32> = .None
+    pub iridescence_thickness_min: Option<f32> = .None
+    pub iridescence_thickness_max: Option<f32> = .None
+    pub iridescence_texture: Option<TextureNote> = .None
+    pub iridescence_thickness_texture: Option<TextureNote> = .None
+    /// KHR_materials_dispersion
+    pub dispersion: Option<f32> = .None
+    pub alpha_mode: Option<str> = .None
+    pub alpha_cutoff: Option<f32> = .None
+    pub double_sided: Option<bool> = .None
+    pub extras: Option<std.json.Value> = .None
+}
+
+pub fn MaterialNote.default() -> MaterialNote {
+    MaterialNote {}
+}
+
+impl Show for MaterialNote {
+    fn show(n: MaterialNote, mut s: str) {
+        s.push("MaterialNote { name: ")
+        s.push(std.text.show(n.name.clone()))
+        s.push(", base_color: ")
+        s.push(std.text.show(n.base_color.clone()))
+        s.push(", metallic_roughness: ")
+        s.push(std.text.show(n.metallic_roughness.clone()))
+        s.push(", normal: ")
+        s.push(std.text.show(n.normal.clone()))
+        s.push(", occlusion: ")
+        s.push(std.text.show(n.occlusion.clone()))
+        s.push(", emissive: ")
+        s.push(std.text.show(n.emissive.clone()))
+        s.push(", base_color_factor: ")
+        glbmt_show_opt_f32_4(n.base_color_factor, mut s)
+        s.push(", metallic_factor: ")
+        s.push(std.text.show(n.metallic_factor))
+        s.push(", roughness_factor: ")
+        s.push(std.text.show(n.roughness_factor))
+        s.push(", emissive_factor: ")
+        glbmt_show_opt_f32_3(n.emissive_factor, mut s)
+        s.push(", emissive_strength: ")
+        s.push(std.text.show(n.emissive_strength))
+        s.push(", clearcoat_factor: ")
+        s.push(std.text.show(n.clearcoat_factor))
+        s.push(", clearcoat_roughness_factor: ")
+        s.push(std.text.show(n.clearcoat_roughness_factor))
+        s.push(", clearcoat_texture: ")
+        s.push(std.text.show(n.clearcoat_texture.clone()))
+        s.push(", clearcoat_roughness_texture: ")
+        s.push(std.text.show(n.clearcoat_roughness_texture.clone()))
+        s.push(", clearcoat_normal_texture: ")
+        s.push(std.text.show(n.clearcoat_normal_texture.clone()))
+        s.push(", transmission_factor: ")
+        s.push(std.text.show(n.transmission_factor))
+        s.push(", transmission_texture: ")
+        s.push(std.text.show(n.transmission_texture.clone()))
+        s.push(", sheen_color_factor: ")
+        glbmt_show_opt_f32_3(n.sheen_color_factor, mut s)
+        s.push(", sheen_roughness_factor: ")
+        s.push(std.text.show(n.sheen_roughness_factor))
+        s.push(", sheen_color_texture: ")
+        s.push(std.text.show(n.sheen_color_texture.clone()))
+        s.push(", sheen_roughness_texture: ")
+        s.push(std.text.show(n.sheen_roughness_texture.clone()))
+        s.push(", unlit: ")
+        s.push(std.text.show(n.unlit))
+        s.push(", ior: ")
+        s.push(std.text.show(n.ior))
+        s.push(", specular_factor: ")
+        s.push(std.text.show(n.specular_factor))
+        s.push(", specular_color_factor: ")
+        glbmt_show_opt_f32_3(n.specular_color_factor, mut s)
+        s.push(", specular_texture: ")
+        s.push(std.text.show(n.specular_texture.clone()))
+        s.push(", specular_color_texture: ")
+        s.push(std.text.show(n.specular_color_texture.clone()))
+        s.push(", volume_thickness_factor: ")
+        s.push(std.text.show(n.volume_thickness_factor))
+        s.push(", volume_thickness_texture: ")
+        s.push(std.text.show(n.volume_thickness_texture.clone()))
+        s.push(", volume_attenuation_distance: ")
+        s.push(std.text.show(n.volume_attenuation_distance))
+        s.push(", volume_attenuation_color: ")
+        glbmt_show_opt_f32_3(n.volume_attenuation_color, mut s)
+        s.push(", anisotropy_strength: ")
+        s.push(std.text.show(n.anisotropy_strength))
+        s.push(", anisotropy_rotation: ")
+        s.push(std.text.show(n.anisotropy_rotation))
+        s.push(", anisotropy_texture: ")
+        s.push(std.text.show(n.anisotropy_texture.clone()))
+        s.push(", iridescence_factor: ")
+        s.push(std.text.show(n.iridescence_factor))
+        s.push(", iridescence_ior: ")
+        s.push(std.text.show(n.iridescence_ior))
+        s.push(", iridescence_thickness_min: ")
+        s.push(std.text.show(n.iridescence_thickness_min))
+        s.push(", iridescence_thickness_max: ")
+        s.push(std.text.show(n.iridescence_thickness_max))
+        s.push(", iridescence_texture: ")
+        s.push(std.text.show(n.iridescence_texture.clone()))
+        s.push(", iridescence_thickness_texture: ")
+        s.push(std.text.show(n.iridescence_thickness_texture.clone()))
+        s.push(", dispersion: ")
+        s.push(std.text.show(n.dispersion))
+        s.push(", alpha_mode: ")
+        s.push(std.text.show(n.alpha_mode.clone()))
+        s.push(", alpha_cutoff: ")
+        s.push(std.text.show(n.alpha_cutoff))
+        s.push(", double_sided: ")
+        s.push(std.text.show(n.double_sided))
+        s.push(", extras: ")
+        s.push(std.text.show(n.extras.clone()))
+        s.push(" }")
+    }
+}
+
+priv fn glbmt_tex_present(tex: Option<TextureNote>) -> bool {
+    match tex {
+        .Some(t) => t.bytes.is_some()
+        .None => false
+    }
+}
+
+pub fn MaterialNote.textured(n: MaterialNote) -> bool {
+    glbmt_tex_present(n.base_color)
+        || glbmt_tex_present(n.metallic_roughness)
+        || glbmt_tex_present(n.normal)
+        || glbmt_tex_present(n.occlusion)
+        || glbmt_tex_present(n.emissive)
+        || glbmt_tex_present(n.clearcoat_texture)
+        || glbmt_tex_present(n.clearcoat_roughness_texture)
+        || glbmt_tex_present(n.clearcoat_normal_texture)
+        || glbmt_tex_present(n.transmission_texture)
+        || glbmt_tex_present(n.sheen_color_texture)
+        || glbmt_tex_present(n.sheen_roughness_texture)
+        || glbmt_tex_present(n.specular_texture)
+        || glbmt_tex_present(n.specular_color_texture)
+        || glbmt_tex_present(n.volume_thickness_texture)
+        || glbmt_tex_present(n.anisotropy_texture)
+        || glbmt_tex_present(n.iridescence_texture)
+        || glbmt_tex_present(n.iridescence_thickness_texture)
+}
+
+/// Notes by the material's id in the frame.
+pub struct MaterialNotes {
+    pub raw: std.BTreeMap<ba_core.OrdId16, MaterialNote> = std.BTreeMap.new<ba_core.OrdId16, MaterialNote>()
+}
+
+pub fn MaterialNotes.default() -> MaterialNotes {
+    MaterialNotes {}
+}
+
+priv fn glbmt_texture_transform_to_json(
+    t: TextureTransform,
+) -> Result<std.json.Value, ba_core.Error> {
+    let finite: bool = true
+    let offset_opt = t.offset
+    match offset_opt {
+        .Some(o) => {
+            if !std.f32.is_finite(o[0u64]) || !std.f32.is_finite(o[1u64]) {
+                finite = false
+            }
+        }
+        .None => {}
+    }
+    let rotation_opt = t.rotation
+    match rotation_opt {
+        .Some(r) => {
+            if !std.f32.is_finite(r) {
+                finite = false
+            }
+        }
+        .None => {}
+    }
+    let scale_opt = t.scale
+    match scale_opt {
+        .Some(s) => {
+            if !std.f32.is_finite(s[0u64]) || !std.f32.is_finite(s[1u64]) {
+                finite = false
+            }
+        }
+        .None => {}
+    }
+    ba_core.ensure(finite, "non-finite texture transform")?
+    let fields = Vec.new<(str, std.json.Value)>()
+    match offset_opt {
+        .Some(offset) => fields.push(("offset", ba_core.j_f32_2(offset)))
+        .None => {}
+    }
+    match rotation_opt {
+        .Some(rotation) => fields.push(("rotation", ba_core.j_f32(rotation)))
+        .None => {}
+    }
+    match scale_opt {
+        .Some(scale) => fields.push(("scale", ba_core.j_f32_2(scale)))
+        .None => {}
+    }
+    .Ok(ba_core.j_obj(move fields))
+}
+
+priv fn glbmt_input(
+    graph: ba_scene_graph.MaterialGraph,
+    dst: u32,
+    inlet: str,
+) -> Option<(u32, ba_scene_graph.ShaderNode, str)> {
+    let src: Option<u32> = .None
+    let out: Option<str> = .None
+    let i: u64 = 0u64
+    while i < graph.links.len() {
+        let link = graph.links[i]
+        if link.dst == dst && link.inlet == inlet {
+            src = .Some(link.src)
+            out = .Some(link.out.clone())
+            break
+        }
+        i = i + 1u64
+    }
+    if src is .None {
+        return .None
+    }
+    let src_id = match src {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out_str = match out {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let node_opt: Option<ba_scene_graph.ShaderNode> = .None
+    let ni: u64 = 0u64
+    while ni < graph.nodes.len() {
+        let entry = graph.nodes[ni]
+        if entry.0 == src_id {
+            node_opt = .Some(entry.1.clone())
+            break
+        }
+        ni = ni + 1u64
+    }
+    let node = match node_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((src_id, node, out_str))
+}
+
+priv fn glbmt_node_param(
+    node: ba_scene_graph.ShaderNode,
+    key: str,
+) -> Option<ba_scene_graph.ShaderValue> {
+    node.params.get_cloned(key)
+}
+
+priv fn glbmt_param(
+    node: Option<ba_scene_graph.ShaderNode>,
+    key: str,
+) -> Option<ba_scene_graph.ShaderValue> {
+    match node {
+        .Some(n) => n.params.get_cloned(key)
+        .None => .None
+    }
+}
+
+priv fn glbmt_scalar(
+    node: Option<ba_scene_graph.ShaderNode>,
+    key: str,
+    default: f32,
+) -> f32 {
+    match glbmt_param(node, key) {
+        .Some(v) => match v {
+            .F32(x) => x
+            _ => default
+        }
+        .None => default
+    }
+}
+
+priv fn glbmt_param_f3(
+    node: Option<ba_scene_graph.ShaderNode>,
+    key: str,
+) -> Option<[f32; 3]> {
+    match glbmt_param(node, key) {
+        .Some(v) => match v {
+            .F3(rgb) => .Some(rgb)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn glbmt_unit(v: f32) -> f32 {
+    std.f32.clamp(v, 0.0f32, 1.0f32)
+}
+
+priv fn glbmt_base_image(
+    graph: ba_scene_graph.MaterialGraph,
+    id: u32,
+) -> Option<([u8; 32], bool)> {
+    let inp = match glbmt_input(graph, id, "base_color") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let src = inp.0
+    let node = inp.1
+    let out = inp.2
+    if out != "color" {
+        return .None
+    }
+    if node.ty != "image_texture" {
+        return .None
+    }
+    match glbmt_node_param(node, "projection") {
+        .Some(v) => {
+            match v {
+                .Enum(s) => {
+                    if s != "flat" {
+                        return .None
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    match glbmt_node_param(node, "colorspace") {
+        .Some(v) => {
+            match v {
+                .Str(s) => {
+                    if s != "sRGB" {
+                        return .None
+                    }
+                }
+                .Enum(s) => {
+                    if s != "sRGB" {
+                        return .None
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    match glbmt_node_param(node, "extension") {
+        .Some(v) => {
+            match v {
+                .Enum(s) => {
+                    if s != "periodic" {
+                        return .None
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    let vec_in = glbmt_input(graph, src, "vector")
+    match vec_in {
+        .Some((_, coords, output)) => {
+            if coords.ty != "texture_coordinate" || output != "UV" {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    let hash = match glbmt_node_param(node, "filename") {
+        .Some(v) => match v {
+            .Asset(h) => h
+            _ => return .None,
+        }
+        .None => return .None,
+    }
+    let uses_alpha: bool = false
+    match glbmt_input(graph, id, "alpha") {
+        .Some(v) => {
+            if v.0 == src && v.2 == "alpha" {
+                uses_alpha = true
+            }
+        }
+        .None => {}
+    }
+    .Some((hash, uses_alpha))
+}
+
+priv fn glbmt_set_material_extension(
+    mut material: std.json.Value,
+    name: str,
+    move ext: std.json.Value,
+) {
+    let ex0 = match ba_core.j_get(material, "extensions") {
+        .Some(v) => v,
+        .None => ba_core.j_obj_empty(),
+    }
+    let extensions = if ex0.is_object() {
+        ex0
+    } else {
+        ba_core.j_obj_empty()
+    }
+    ba_core.j_set(mut extensions, name, move ext)
+    ba_core.j_set(mut material, "extensions", move extensions)
+}
+
+priv fn glbmt_detect_mime(bytes: [u8]) -> Option<str> {
+    if std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") {
+        return .Some("image/png")
+    }
+    if std.bytes.starts_with(bytes, b"\xff\xd8\xff") {
+        return .Some("image/jpeg")
+    }
+    if bytes.len() >= 12u64
+        && std.bytes.eq(bytes[0u64..4u64], b"RIFF")
+        && std.bytes.eq(bytes[8u64..12u64], b"WEBP")
+    {
+        return .Some("image/webp")
+    }
+    if std.bytes.starts_with(bytes, b"\xABKTX 20\xBB\r\n\x1A\n") {
+        return .Some("image/ktx2")
+    }
+    .None
+}
+
+priv fn glbmt_id_gt(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] > b[i] {
+            return true
+        }
+        if a[i] < b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn Document.glbmt_image(
+    mut doc: Document,
+    scene: ba_scene_graph.Scene,
+    hash: [u8; 32],
+) -> Result<Option<u64>, ba_core.Error> {
+    let cached = doc.image_ids.get_cloned(ba_core.hash_key(hash))
+    match cached {
+        .Some(i) => return .Ok(.Some(i)),
+        .None => {}
+    }
+    // Asset IDs need not be derived from their slab hashes. A rebuilt
+    // scene already has bytes by hash; index a raw Scene just once.
+    let bytes_res = scene.resources.bytes(hash)
+    let has_res = bytes_res.is_some()
+    let bytes = if has_res {
+        match bytes_res {
+            .Some(b) => b,
+            .None => return .Err(ba_core.err("missing GLB image asset")),
+        }
+    } else {
+        let keys = scene.assets.map.keys_view()
+        let found_id: Option<[u8; 16]> = .None
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let key = keys[ki]
+            let id = ba_core.key_id(key)
+            let entry_opt = scene.assets.map.get_view(key)
+            match entry_opt {
+                .Some(entry) => {
+                    let computed = ba_scene_graph.slab_hash(
+                        13u16, 1u16, 1u32, entry.len(), entry.view_of(),
+                    )
+                    if ba_scene_graph.h_eq(computed, hash) {
+                        let take = match found_id {
+                            .Some(old) => glbmt_id_gt(id, old)
+                            .None => true,
+                        }
+                        if take {
+                            found_id = .Some(id)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            ki = ki + 1u64
+        }
+        let id = match found_id {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("missing GLB image asset")),
+        }
+        match scene.assets.map.get_cloned(ba_core.id_key(id)) {
+            .Some(b) => b,
+            .None => return .Err(ba_core.err("missing GLB image asset")),
+        }
+    }
+    let mime: str = if std.bytes.starts_with(bytes.view_of(), b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if std.bytes.starts_with(bytes.view_of(), b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else {
+        return .Ok(.None)
+    }
+    let index = doc.glbmt_embed(bytes.view_of(), mime)?
+    doc.image_ids.insert(ba_core.hash_key(hash), index)
+    .Ok(.Some(index))
+}
+
+priv fn Document.glbmt_embed(
+    mut doc: Document,
+    bytes: [u8],
+    mime: str,
+) -> Result<u64, ba_core.Error> {
+    let bv = doc.view(bytes.len(), Option<u32>.None)?
+    ba_core.push_bytes(mut doc.bin, bytes)
+    let rem = bytes.len() % 4u64
+    let pad = if rem == 0u64 { 0u64 } else { 4u64 - rem }
+    ba_core.push_zeros(mut doc.bin, pad)
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("bufferView", ba_core.j_u64(bv)))
+    fields.push(("mimeType", ba_core.j_str(mime)))
+    doc.images.push(ba_core.j_obj(move fields))
+    .Ok(doc.images.len() - 1u64)
+}
+
+/// A noted image, written once however many materials sample it.
+priv fn Document.glbmt_noted_image(
+    mut doc: Document,
+    bytes: [u8],
+) -> Result<Option<(u64, str)>, ba_core.Error> {
+    let mime_opt = glbmt_detect_mime(bytes)
+    let mime = match mime_opt {
+        .Some(m) => m,
+        .None => return .Ok(.None),
+    }
+    let hash = std.hash.blake3(bytes)
+    let cached = doc.image_ids.get_cloned(ba_core.hash_key(hash))
+    match cached {
+        .Some(i) => return .Ok(.Some((i, mime))),
+        .None => {}
+    }
+    let index = doc.glbmt_embed(bytes, mime)?
+    doc.image_ids.insert(ba_core.hash_key(hash), index)
+    .Ok(.Some((index, mime)))
+}
+
+priv fn Document.glbmt_sampler_index(
+    mut doc: Document,
+    sampler: SamplerNote,
+) -> u64 {
+    let cached = doc.sampler_ids.get_cloned(sampler)
+    match cached {
+        .Some(idx) => return idx,
+        .None => {}
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    match sampler.mag_filter {
+        .Some(mag) => fields.push(("magFilter", ba_core.j_u32(mag)))
+        .None => {}
+    }
+    match sampler.min_filter {
+        .Some(minf) => fields.push(("minFilter", ba_core.j_u32(minf)))
+        .None => {}
+    }
+    fields.push(("wrapS", ba_core.j_u32(sampler.wrap_s)))
+    fields.push(("wrapT", ba_core.j_u32(sampler.wrap_t)))
+    let obj = ba_core.j_obj(move fields)
+    let idx = doc.samplers.len()
+    doc.samplers.push(move obj)
+    doc.sampler_ids.insert(sampler, idx)
+    idx
+}
+
+pub fn Document.texture_for(
+    mut doc: Document,
+    image_idx: u64,
+    mime: str,
+    sampler: Option<SamplerNote>,
+) -> u64 {
+    let sampler_idx: Option<u64> = match sampler {
+        .Some(s) => .Some(doc.glbmt_sampler_index(s))
+        .None => .None
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    if mime == "image/webp" {
+        let inner_fields = Vec.new<(str, std.json.Value)>()
+        inner_fields.push(("source", ba_core.j_u64(image_idx)))
+        let inner = ba_core.j_obj(move inner_fields)
+        let ext_fields = Vec.new<(str, std.json.Value)>()
+        ext_fields.push(("EXT_texture_webp", inner))
+        let exts = ba_core.j_obj(move ext_fields)
+        fields.push(("extensions", exts))
+        let _ = doc.extensions_used.insert("EXT_texture_webp")
+    } else if mime == "image/ktx2" {
+        let inner_fields = Vec.new<(str, std.json.Value)>()
+        inner_fields.push(("source", ba_core.j_u64(image_idx)))
+        let inner = ba_core.j_obj(move inner_fields)
+        let ext_fields = Vec.new<(str, std.json.Value)>()
+        ext_fields.push(("KHR_texture_basisu", inner))
+        let exts = ba_core.j_obj(move ext_fields)
+        fields.push(("extensions", exts))
+        let _ = doc.extensions_used.insert("KHR_texture_basisu")
+    } else {
+        fields.push(("source", ba_core.j_u64(image_idx)))
+    }
+    match sampler_idx {
+        .Some(s) => fields.push(("sampler", ba_core.j_u64(s)))
+        .None => {}
+    }
+    let tex = ba_core.j_obj(move fields)
+    let ti: u64 = 0u64
+    while ti < doc.textures.len() {
+        if ba_core.j_eq(doc.textures[ti], tex) {
+            return ti
+        }
+        ti = ti + 1u64
+    }
+    let tex_idx = doc.textures.len()
+    doc.textures.push(move tex)
+    tex_idx
+}
+
+priv fn Document.glbmt_texture_info(
+    mut doc: Document,
+    note: TextureNote,
+) -> Result<Option<std.json.Value>, ba_core.Error> {
+    if note.bytes.is_none() {
+        return .Ok(.None)
+    }
+    let bytes_opt = note.bytes.clone()
+    let found = match bytes_opt {
+        .Some(bytes) => doc.glbmt_noted_image(bytes.view_of())?,
+        .None => return .Ok(.None),
+    }
+    let pair = match found {
+        .Some(p) => p,
+        .None => return .Ok(.None),
+    }
+    let image_idx = pair.0
+    let mime = pair.1
+    let sampler_opt = note.sampler
+    let index = doc.texture_for(image_idx, mime, sampler_opt)
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("index", ba_core.j_u64(index)))
+    if note.tex_coord != 0u32 {
+        fields.push(("texCoord", ba_core.j_u32(note.tex_coord)))
+    }
+    let info = ba_core.j_obj(move fields)
+    let transform_opt = note.transform.clone()
+    match transform_opt {
+        .Some(transform) => {
+            if !transform.is_empty() {
+                let tf = glbmt_texture_transform_to_json(transform)?
+                let ext_fields = Vec.new<(str, std.json.Value)>()
+                ext_fields.push(("KHR_texture_transform", tf))
+                let exts = ba_core.j_obj(move ext_fields)
+                ba_core.j_set(mut info, "extensions", move exts)
+                let _ = doc.extensions_used.insert("KHR_texture_transform")
+            }
+        }
+        .None => {}
+    }
+    .Ok(.Some(info))
+}
+
+priv fn Document.glbmt_opt_texture_info(
+    mut doc: Document,
+    tex: Option<TextureNote>,
+    uv: bool,
+) -> Result<Option<std.json.Value>, ba_core.Error> {
+    if !uv {
+        return .Ok(.None)
+    }
+    let owned = match tex.clone() {
+        .Some(t) => t,
+        .None => return .Ok(.None),
+    }
+    if owned.bytes.is_none() {
+        return .Ok(.None)
+    }
+    doc.glbmt_texture_info(owned)
+}
+
+priv fn glbmt_tex_scale(tex: Option<TextureNote>) -> Option<f32> {
+    match tex {
+        .Some(t) => t.scale
+        .None => .None
+    }
+}
+
+priv fn glbmt_tex_strength(tex: Option<TextureNote>) -> Option<f32> {
+    match tex {
+        .Some(t) => t.strength
+        .None => .None
+    }
+}
+
+priv fn glbmt_surface_is_emission(node: Option<ba_scene_graph.ShaderNode>) -> bool {
+    match node {
+        .Some(n) => n.ty == "emission"
+        .None => false
+    }
+}
+
+pub fn Document.material(
+    mut doc: Document,
+    scene: ba_scene_graph.Scene,
+    id: [u8; 16],
+    uv: bool,
+) -> Result<u64, ba_core.Error> {
+    let graph = match scene.materials.get_cloned(ba_core.id_key(id)) {
+        .Some(g) => g,
+        .None => return .Err(ba_core.err("missing GLB material")),
+    }
+    let surf = glbmt_input(graph, 0u32, "surface")
+    let surf_src: Option<u32> = .None
+    let surf_node: Option<ba_scene_graph.ShaderNode> = .None
+    match surf {
+        .Some((s0, n0, _)) => {
+            surf_src = .Some(s0)
+            surf_node = .Some(n0)
+        }
+        .None => {}
+    }
+    let graph_image: Option<([u8; 32], bool)> = match surf_src {
+        .Some(src) => glbmt_base_image(graph, src)
+        .None => .None,
+    }
+    let note: MaterialNote = match doc.notes.get_cloned(ba_core.OrdId16.from_id(id)) {
+        .Some(n) => n
+        .None => MaterialNote.default(),
+    }
+    let has_texture = graph_image.is_some() || note.textured()
+    let binding = (ba_core.OrdId16.from_id(id), uv && has_texture)
+    let cached_idx = doc.bindings.get_cloned(binding)
+    match cached_idx {
+        .Some(i) => return .Ok(i),
+        .None => {}
+    }
+    let color: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    match note.base_color_factor.clone() {
+        .Some(factor) => {
+            color[0u64] = factor[0u64]
+            color[1u64] = factor[1u64]
+            color[2u64] = factor[2u64]
+        }
+        .None => {
+            let p_opt0 = glbmt_param(surf_node, "base_color")
+            let p_opt = if p_opt0 is .None {
+                glbmt_param(surf_node, "color")
+            } else {
+                p_opt0
+            }
+            match p_opt {
+                .Some(v) => {
+                    match v {
+                        .F3(rgb) => {
+                            color[0u64] = rgb[0u64]
+                            color[1u64] = rgb[1u64]
+                            color[2u64] = rgb[2u64]
+                        }
+                        _ => {
+                            color[0u64] = 0.8f32
+                            color[1u64] = 0.8f32
+                            color[2u64] = 0.8f32
+                        }
+                    }
+                }
+                .None => {
+                    color[0u64] = 0.8f32
+                    color[1u64] = 0.8f32
+                    color[2u64] = 0.8f32
+                }
+            }
+        }
+    }
+    let alpha: f32 = match note.base_color_factor.clone() {
+        .Some(factor) => factor[3u64]
+        .None => glbmt_scalar(surf_node, "alpha", 1.0f32),
+    }
+    let pure_emission = glbmt_surface_is_emission(surf_node)
+    if pure_emission && note.base_color_factor.is_none() {
+        color[0u64] = 0.0f32
+        color[1u64] = 0.0f32
+        color[2u64] = 0.0f32
+    }
+    let metallic: f32 = match note.metallic_factor.clone() {
+        .Some(v) => v
+        .None => glbmt_scalar(surf_node, "metallic", 0.0f32),
+    }
+    let roughness: f32 = match note.roughness_factor.clone() {
+        .Some(v) => v
+        .None => glbmt_scalar(surf_node, "roughness", 0.5f32),
+    }
+    ba_core.ensure(
+        std.f32.is_finite(color[0u64])
+            && std.f32.is_finite(color[1u64])
+            && std.f32.is_finite(color[2u64])
+            && std.f32.is_finite(alpha)
+            && std.f32.is_finite(metallic)
+            && std.f32.is_finite(roughness),
+        "non-finite PBR parameter",
+    )?
+    let pbr_fields = Vec.new<(str, std.json.Value)>()
+    pbr_fields.push(("metallicFactor", ba_core.j_f32(glbmt_unit(metallic))))
+    pbr_fields.push(("roughnessFactor", ba_core.j_f32(glbmt_unit(roughness))))
+    let pbr = ba_core.j_obj(move pbr_fields)
+    let linked_alpha: bool = false
+    if uv {
+        let wrote_base: bool = false
+        let base_info = doc.glbmt_opt_texture_info(note.base_color, uv)?
+        match base_info {
+            .Some(info) => {
+                ba_core.j_set(mut pbr, "baseColorTexture", move info)
+                if note.base_color_factor.is_none() {
+                    color[0u64] = 1.0f32
+                    color[1u64] = 1.0f32
+                    color[2u64] = 1.0f32
+                }
+                wrote_base = true
+            }
+            .None => {}
+        }
+        if !wrote_base {
+            match graph_image {
+                .Some(gi) => {
+                    let hash = gi.0
+                    let uses_alpha = gi.1
+                    let img_opt = doc.glbmt_image(scene, hash)?
+                    match img_opt {
+                        .Some(img_index) => {
+                            let tex_idx = doc.texture_for(
+                                img_index, "image/png", Option<SamplerNote>.None,
+                            )
+                            let tf = Vec.new<(str, std.json.Value)>()
+                            tf.push(("index", ba_core.j_u64(tex_idx)))
+                            let tex_json = ba_core.j_obj(move tf)
+                            ba_core.j_set(mut pbr, "baseColorTexture", move tex_json)
+                            color[0u64] = 1.0f32
+                            color[1u64] = 1.0f32
+                            color[2u64] = 1.0f32
+                            linked_alpha = uses_alpha
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let r_ch = glbmt_unit(color[0u64])
+    let g_ch = glbmt_unit(color[1u64])
+    let b_ch = glbmt_unit(color[2u64])
+    ba_core.j_set(
+        mut pbr,
+        "baseColorFactor",
+        move ba_core.j_f32_4([r_ch, g_ch, b_ch, glbmt_unit(alpha)]),
+    )
+    let ds = match note.double_sided.clone() {
+        .Some(v) => v
+        .None => true,
+    }
+    let mat_fields = Vec.new<(str, std.json.Value)>()
+    mat_fields.push(("pbrMetallicRoughness", pbr))
+    mat_fields.push(("doubleSided", ba_core.j_bool(ds)))
+    let material = ba_core.j_obj(move mat_fields)
+    match note.alpha_mode.clone() {
+        .Some(mode) => {
+            ba_core.j_set(mut material, "alphaMode", move ba_core.j_str(mode))
+            match note.alpha_cutoff.clone() {
+                .Some(cutoff) => {
+                    ba_core.ensure(std.f32.is_finite(cutoff), "non-finite alpha cutoff")?
+                    ba_core.j_set(mut material, "alphaCutoff", move ba_core.j_f32(cutoff))
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            if alpha < 1.0f32 || linked_alpha {
+                ba_core.j_set(mut material, "alphaMode", move ba_core.j_str("BLEND"))
+            }
+        }
+    }
+
+    // Emissive radiance: authored notes carry the final factor and strength;
+    // a standalone graph is read from its BSG1 parameters.
+    let extension_strength: Option<f32> = .None
+    let emissive_factor: Option<[f32; 3]> = .None
+    let has_emissive_note = note.emissive_factor.is_some()
+        || note.emissive_strength.is_some()
+        || note.emissive.is_some()
+    if has_emissive_note {
+        let factor: [f32; 3] = match note.emissive_factor.clone() {
+            .Some(f) => [f[0u64], f[1u64], f[2u64]]
+            .None => [0.0f32, 0.0f32, 0.0f32],
+        }
+        let strength: f32 = match note.emissive_strength.clone() {
+            .Some(s) => s
+            .None => 1.0f32,
+        }
+        ba_core.ensure(
+            std.f32.is_finite(factor[0u64])
+                && std.f32.is_finite(factor[1u64])
+                && std.f32.is_finite(factor[2u64])
+                && std.f32.is_finite(strength),
+            "non-finite emission",
+        )?
+        if factor[0u64] > 0.0f32 || factor[1u64] > 0.0f32 || factor[2u64] > 0.0f32 {
+            emissive_factor = .Some([
+                glbmt_unit(factor[0u64]),
+                glbmt_unit(factor[1u64]),
+                glbmt_unit(factor[2u64]),
+            ])
+        }
+        if strength > 1.0f32 {
+            extension_strength = .Some(strength)
+        }
+        let em_info = doc.glbmt_opt_texture_info(note.emissive, uv)?
+        match em_info {
+            .Some(info) => {
+                ba_core.j_set(mut material, "emissiveTexture", move info)
+                if emissive_factor.is_none() {
+                    emissive_factor = .Some([1.0f32, 1.0f32, 1.0f32])
+                }
+            }
+            .None => {}
+        }
+    } else {
+        let emission: Option<ba_scene_graph.ShaderValue> = if pure_emission {
+            glbmt_param(surf_node, "color")
+        } else {
+            glbmt_param(surf_node, "emission_color")
+        }
+        let strength: f32 = if pure_emission {
+            glbmt_scalar(surf_node, "strength", 1.0f32)
+        } else {
+            glbmt_scalar(surf_node, "emission_strength", 0.0f32)
+        }
+        match emission {
+            .Some(v) => {
+                match v {
+                    .F3(rgb) => {
+                        ba_core.ensure(
+                            std.f32.is_finite(strength)
+                                && std.f32.is_finite(rgb[0u64])
+                                && std.f32.is_finite(rgb[1u64])
+                                && std.f32.is_finite(rgb[2u64]),
+                            "non-finite emission",
+                        )?
+                        if strength > 0.0f32 {
+                            let sf = strength.to_f64()
+                            let radiance: [f64; 3] = [
+                                std.f32.max(rgb[0u64], 0.0f32).to_f64() * sf,
+                                std.f32.max(rgb[1u64], 0.0f32).to_f64() * sf,
+                                std.f32.max(rgb[2u64], 0.0f32).to_f64() * sf,
+                            ]
+                            let peak: f64 = 1.0f64
+                            if radiance[0u64] > peak { peak = radiance[0u64] }
+                            if radiance[1u64] > peak { peak = radiance[1u64] }
+                            if radiance[2u64] > peak { peak = radiance[2u64] }
+                            emissive_factor = .Some([
+                                (radiance[0u64] / peak).to_f32(),
+                                (radiance[1u64] / peak).to_f32(),
+                                (radiance[2u64] / peak).to_f32(),
+                            ])
+                            if peak > 1.0f64 {
+                                extension_strength = .Some(peak.to_f32())
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    match emissive_factor {
+        .Some(factor) => {
+            ba_core.j_set(mut material, "emissiveFactor", move ba_core.j_f32_3(factor))
+        }
+        .None => {}
+    }
+    match extension_strength {
+        .Some(strength) => {
+            let ef = Vec.new<(str, std.json.Value)>()
+            ef.push(("emissiveStrength", ba_core.j_f32(strength)))
+            let ext = ba_core.j_obj(move ef)
+            glbmt_set_material_extension(
+                mut material, "KHR_materials_emissive_strength", move ext,
+            )
+            let _ = doc.extensions_used.insert("KHR_materials_emissive_strength")
+        }
+        .None => {}
+    }
+    // KHR_materials_clearcoat
+    let clearcoat_factor: Option<f32> = match note.clearcoat_factor.clone() {
+        .Some(v) => .Some(v)
+        .None => {
+            let w = glbmt_scalar(surf_node, "coat_weight", 0.0f32)
+            if w > 0.0f32 { .Some(w) } else { .None }
+        }
+    }
+    let clearcoat_roughness: f32 = match note.clearcoat_roughness_factor.clone() {
+        .Some(v) => v
+        .None => glbmt_scalar(surf_node, "coat_roughness", 0.03f32),
+    }
+    let clearcoat_tex = doc.glbmt_opt_texture_info(note.clearcoat_texture, uv)?
+    let clearcoat_rough_tex = doc.glbmt_opt_texture_info(
+        note.clearcoat_roughness_texture, uv,
+    )?
+    let clearcoat_norm_tex: Option<std.json.Value> = .None
+    if uv {
+        let cn_opt = doc.glbmt_opt_texture_info(note.clearcoat_normal_texture, uv)?
+        match cn_opt {
+            .Some(info0) => {
+                let info = info0
+                match glbmt_tex_scale(note.clearcoat_normal_texture) {
+                    .Some(scale) => {
+                        ba_core.ensure(
+                            std.f32.is_finite(scale),
+                            "non-finite clearcoat normal scale",
+                        )?
+                        ba_core.j_set(mut info, "scale", move ba_core.j_f32(scale))
+                    }
+                    .None => {}
+                }
+                clearcoat_norm_tex = .Some(info)
+            }
+            .None => {}
+        }
+    }
+    let cc_on = match clearcoat_factor {
+        .Some(v) => v > 0.0f32
+        .None => false,
+    }
+    if cc_on || clearcoat_tex.is_some() {
+        let factor = match clearcoat_factor {
+            .Some(v) => v
+            .None => 1.0f32,
+        }
+        ba_core.ensure(
+            std.f32.is_finite(factor) && std.f32.is_finite(clearcoat_roughness),
+            "non-finite clearcoat parameter",
+        )?
+        let ef = Vec.new<(str, std.json.Value)>()
+        ef.push(("clearcoatFactor", ba_core.j_f32(glbmt_unit(factor))))
+        ef.push((
+            "clearcoatRoughnessFactor",
+            ba_core.j_f32(glbmt_unit(clearcoat_roughness)),
+        ))
+        let ext = ba_core.j_obj(move ef)
+        match clearcoat_tex {
+            .Some(info) => ba_core.j_set(mut ext, "clearcoatTexture", move info)
+            .None => {}
+        }
+        match clearcoat_rough_tex {
+            .Some(info) => {
+                ba_core.j_set(mut ext, "clearcoatRoughnessTexture", move info)
+            }
+            .None => {}
+        }
+        match clearcoat_norm_tex {
+            .Some(info) => {
+                ba_core.j_set(mut ext, "clearcoatNormalTexture", move info)
+            }
+            .None => {}
+        }
+        glbmt_set_material_extension(mut material, "KHR_materials_clearcoat", move ext)
+        let _ = doc.extensions_used.insert("KHR_materials_clearcoat")
+    }
+
+    // KHR_materials_transmission
+    let transmission_factor: Option<f32> = match note.transmission_factor.clone() {
+        .Some(v) => .Some(v)
+        .None => {
+            let t = glbmt_scalar(surf_node, "transmission", 0.0f32)
+            if t > 0.0f32 { .Some(t) } else { .None }
+        }
+    }
+    let transmission_tex = doc.glbmt_opt_texture_info(note.transmission_texture, uv)?
+    let tr_on = match transmission_factor {
+        .Some(v) => v > 0.0f32
+        .None => false,
+    }
+    if tr_on || transmission_tex.is_some() {
+        let factor = match transmission_factor {
+            .Some(v) => v
+            .None => 1.0f32,
+        }
+        ba_core.ensure(std.f32.is_finite(factor), "non-finite transmission parameter")?
+        let ef = Vec.new<(str, std.json.Value)>()
+        ef.push(("transmissionFactor", ba_core.j_f32(glbmt_unit(factor))))
+        let ext = ba_core.j_obj(move ef)
+        match transmission_tex {
+            .Some(info) => {
+                ba_core.j_set(mut ext, "transmissionTexture", move info)
+            }
+            .None => {}
+        }
+        glbmt_set_material_extension(mut material, "KHR_materials_transmission", move ext)
+        let _ = doc.extensions_used.insert("KHR_materials_transmission")
+    }
+
+    // KHR_materials_sheen
+    let sheen_color: Option<[f32; 3]> = match note.sheen_color_factor.clone() {
+        .Some(f) => .Some(f)
+        .None => {
+            let w = glbmt_scalar(surf_node, "sheen_weight", 0.0f32)
+            if w > 0.0f32 {
+                let tint: [f32; 3] = match glbmt_param_f3(surf_node, "sheen_tint") {
+                    .Some(rgb) => rgb
+                    .None => [1.0f32, 1.0f32, 1.0f32],
+                }
+                .Some([
+                    tint[0u64] * w,
+                    tint[1u64] * w,
+                    tint[2u64] * w,
+                ])
+            } else {
+                .None
+            }
+        }
+    }
+    let sheen_roughness: f32 = match note.sheen_roughness_factor.clone() {
+        .Some(v) => v
+        .None => glbmt_scalar(surf_node, "sheen_roughness", 0.5f32),
+    }
+    let sheen_color_tex = doc.glbmt_opt_texture_info(note.sheen_color_texture, uv)?
+    let sheen_rough_tex = doc.glbmt_opt_texture_info(
+        note.sheen_roughness_texture, uv,
+    )?
+    let sheen_on = match sheen_color {
+        .Some(c) => c[0u64] > 0.0f32 || c[1u64] > 0.0f32 || c[2u64] > 0.0f32
+        .None => false,
+    }
+    if sheen_on || sheen_color_tex.is_some() {
+        let color = match sheen_color {
+            .Some(c) => c
+            .None => [1.0f32, 1.0f32, 1.0f32],
+        }
+        ba_core.ensure(
+            std.f32.is_finite(color[0u64])
+                && std.f32.is_finite(color[1u64])
+                && std.f32.is_finite(color[2u64])
+                && std.f32.is_finite(sheen_roughness),
+            "non-finite sheen parameter",
+        )?
+        let ef = Vec.new<(str, std.json.Value)>()
+        ef.push((
+            "sheenColorFactor",
+            ba_core.j_f32_3([
+                glbmt_unit(color[0u64]),
+                glbmt_unit(color[1u64]),
+                glbmt_unit(color[2u64]),
+            ]),
+        ))
+        ef.push((
+            "sheenRoughnessFactor",
+            ba_core.j_f32(glbmt_unit(sheen_roughness)),
+        ))
+        let ext = ba_core.j_obj(move ef)
+        match sheen_color_tex {
+            .Some(info) => ba_core.j_set(mut ext, "sheenColorTexture", move info)
+            .None => {}
+        }
+        match sheen_rough_tex {
+            .Some(info) => {
+                ba_core.j_set(mut ext, "sheenRoughnessTexture", move info)
+            }
+            .None => {}
+        }
+        glbmt_set_material_extension(mut material, "KHR_materials_sheen", move ext)
+        let _ = doc.extensions_used.insert("KHR_materials_sheen")
+    }
+
+    // KHR_materials_unlit
+    if note.unlit {
+        glbmt_set_material_extension(
+            mut material, "KHR_materials_unlit", move ba_core.j_obj_empty(),
+        )
+        let _ = doc.extensions_used.insert("KHR_materials_unlit")
+    }
+
+    // KHR_materials_ior
+    match note.ior.clone() {
+        .Some(ior) => {
+            if std.f32.is_finite(ior) && std.f32.abs(ior - 1.5f32) > 1e-4f32 {
+                let ef = Vec.new<(str, std.json.Value)>()
+                ef.push(("ior", ba_core.j_f32(std.f32.max(ior, 1.0f32))))
+                let ext = ba_core.j_obj(move ef)
+                glbmt_set_material_extension(mut material, "KHR_materials_ior", move ext)
+                let _ = doc.extensions_used.insert("KHR_materials_ior")
+            }
+        }
+        .None => {}
+    }
+
+    // KHR_materials_specular
+    let spec_tex = doc.glbmt_opt_texture_info(note.specular_texture, uv)?
+    let spec_col_tex = doc.glbmt_opt_texture_info(note.specular_color_texture, uv)?
+    let spec_has_factor = match note.specular_factor.clone() {
+        .Some(v) => std.f32.is_finite(v) && std.f32.abs(v - 1.0f32) > 1e-4f32
+        .None => false,
+    }
+    let spec_has_color = match note.specular_color_factor.clone() {
+        .Some(c) => {
+            std.f32.abs(c[0u64] - 1.0f32) > 1e-4f32
+                || std.f32.abs(c[1u64] - 1.0f32) > 1e-4f32
+                || std.f32.abs(c[2u64] - 1.0f32) > 1e-4f32
+        }
+        .None => false,
+    }
+    let has_specular = spec_has_factor || spec_has_color
+        || spec_tex.is_some() || spec_col_tex.is_some()
+    if has_specular {
+        let ef = Vec.new<(str, std.json.Value)>()
+        match note.specular_factor.clone() {
+            .Some(f) => {
+                if std.f32.is_finite(f) && std.f32.abs(f - 1.0f32) > 1e-4f32 {
+                    ef.push(("specularFactor", ba_core.j_f32(glbmt_unit(f))))
+                }
+            }
+            .None => {}
+        }
+        match note.specular_color_factor.clone() {
+            .Some(c) => {
+                let finite = std.f32.is_finite(c[0u64])
+                    && std.f32.is_finite(c[1u64])
+                    && std.f32.is_finite(c[2u64])
+                let diff = std.f32.abs(c[0u64] - 1.0f32) > 1e-4f32
+                    || std.f32.abs(c[1u64] - 1.0f32) > 1e-4f32
+                    || std.f32.abs(c[2u64] - 1.0f32) > 1e-4f32
+                if finite && diff {
+                    ef.push((
+                        "specularColorFactor",
+                        ba_core.j_f32_3([
+                            std.f32.max(c[0u64], 0.0f32),
+                            std.f32.max(c[1u64], 0.0f32),
+                            std.f32.max(c[2u64], 0.0f32),
+                        ]),
+                    ))
+                }
+            }
+            .None => {}
+        }
+        match spec_tex {
+            .Some(info) => ef.push(("specularTexture", info))
+            .None => {}
+        }
+        match spec_col_tex {
+            .Some(info) => ef.push(("specularColorTexture", info))
+            .None => {}
+        }
+        if ef.len() > 0u64 {
+            let ext = ba_core.j_obj(move ef)
+            glbmt_set_material_extension(mut material, "KHR_materials_specular", move ext)
+            let _ = doc.extensions_used.insert("KHR_materials_specular")
+        }
+    }
+
+    // KHR_materials_volume
+    let vol_thick_tex = doc.glbmt_opt_texture_info(note.volume_thickness_texture, uv)?
+    let vol_thick_on = match note.volume_thickness_factor.clone() {
+        .Some(v) => v > 0.0f32
+        .None => false,
+    }
+    let vol_dist_on = match note.volume_attenuation_distance.clone() {
+        .Some(v) => std.f32.is_finite(v) && v > 0.0f32
+        .None => false,
+    }
+    let vol_col_on = match note.volume_attenuation_color.clone() {
+        .Some(c) => {
+            std.f32.abs(c[0u64] - 1.0f32) > 1e-4f32
+                || std.f32.abs(c[1u64] - 1.0f32) > 1e-4f32
+                || std.f32.abs(c[2u64] - 1.0f32) > 1e-4f32
+        }
+        .None => false,
+    }
+    let has_volume = vol_thick_on || vol_thick_tex.is_some()
+        || vol_dist_on || vol_col_on
+    if has_volume {
+        let ef = Vec.new<(str, std.json.Value)>()
+        match note.volume_thickness_factor.clone() {
+            .Some(t) => {
+                if std.f32.is_finite(t) && t > 0.0f32 {
+                    ef.push(("thicknessFactor", ba_core.j_f32(t)))
+                }
+            }
+            .None => {}
+        }
+        match vol_thick_tex {
+            .Some(info) => ef.push(("thicknessTexture", info))
+            .None => {}
+        }
+        match note.volume_attenuation_distance.clone() {
+            .Some(d) => {
+                if std.f32.is_finite(d) && d > 0.0f32 {
+                    ef.push(("attenuationDistance", ba_core.j_f32(d)))
+                }
+            }
+            .None => {}
+        }
+        match note.volume_attenuation_color.clone() {
+            .Some(c) => {
+                let finite = std.f32.is_finite(c[0u64])
+                    && std.f32.is_finite(c[1u64])
+                    && std.f32.is_finite(c[2u64])
+                let diff = std.f32.abs(c[0u64] - 1.0f32) > 1e-4f32
+                    || std.f32.abs(c[1u64] - 1.0f32) > 1e-4f32
+                    || std.f32.abs(c[2u64] - 1.0f32) > 1e-4f32
+                if finite && diff {
+                    ef.push((
+                        "attenuationColor",
+                        ba_core.j_f32_3([
+                            glbmt_unit(c[0u64]),
+                            glbmt_unit(c[1u64]),
+                            glbmt_unit(c[2u64]),
+                        ]),
+                    ))
+                }
+            }
+            .None => {}
+        }
+        if ef.len() > 0u64 {
+            let ext = ba_core.j_obj(move ef)
+            glbmt_set_material_extension(mut material, "KHR_materials_volume", move ext)
+            let _ = doc.extensions_used.insert("KHR_materials_volume")
+        }
+    }
+
+    // KHR_materials_anisotropy
+    let aniso_tex = doc.glbmt_opt_texture_info(note.anisotropy_texture, uv)?
+    let aniso_strength_on = match note.anisotropy_strength.clone() {
+        .Some(v) => v > 0.0f32
+        .None => false,
+    }
+    if aniso_strength_on || aniso_tex.is_some() {
+        let ef = Vec.new<(str, std.json.Value)>()
+        match note.anisotropy_strength.clone() {
+            .Some(s) => {
+                if std.f32.is_finite(s) {
+                    ef.push(("anisotropyStrength", ba_core.j_f32(glbmt_unit(s))))
+                }
+            }
+            .None => {}
+        }
+        match note.anisotropy_rotation.clone() {
+            .Some(r) => {
+                if std.f32.is_finite(r) && r != 0.0f32 {
+                    ef.push(("anisotropyRotation", ba_core.j_f32(r)))
+                }
+            }
+            .None => {}
+        }
+        match aniso_tex {
+            .Some(info) => ef.push(("anisotropyTexture", info))
+            .None => {}
+        }
+        let ext = ba_core.j_obj(move ef)
+        glbmt_set_material_extension(mut material, "KHR_materials_anisotropy", move ext)
+        let _ = doc.extensions_used.insert("KHR_materials_anisotropy")
+    }
+
+    // KHR_materials_iridescence
+    let irid_tex = doc.glbmt_opt_texture_info(note.iridescence_texture, uv)?
+    let irid_thick_tex = doc.glbmt_opt_texture_info(
+        note.iridescence_thickness_texture, uv,
+    )?
+    let irid_on = match note.iridescence_factor.clone() {
+        .Some(v) => v > 0.0f32
+        .None => false,
+    }
+    if irid_on || irid_tex.is_some() {
+        let ef = Vec.new<(str, std.json.Value)>()
+        match note.iridescence_factor.clone() {
+            .Some(f) => {
+                if std.f32.is_finite(f) {
+                    ef.push(("iridescenceFactor", ba_core.j_f32(glbmt_unit(f))))
+                }
+            }
+            .None => {}
+        }
+        match note.iridescence_ior.clone() {
+            .Some(ior) => {
+                if std.f32.is_finite(ior) {
+                    ef.push((
+                        "iridescenceIor",
+                        ba_core.j_f32(std.f32.max(ior, 1.0f32)),
+                    ))
+                }
+            }
+            .None => {}
+        }
+        match note.iridescence_thickness_min.clone() {
+            .Some(minv) => {
+                if std.f32.is_finite(minv) {
+                    ef.push((
+                        "iridescenceThicknessMinimum",
+                        ba_core.j_f32(std.f32.max(minv, 0.0f32)),
+                    ))
+                }
+            }
+            .None => {}
+        }
+        match note.iridescence_thickness_max.clone() {
+            .Some(maxv) => {
+                if std.f32.is_finite(maxv) {
+                    ef.push((
+                        "iridescenceThicknessMaximum",
+                        ba_core.j_f32(std.f32.max(maxv, 0.0f32)),
+                    ))
+                }
+            }
+            .None => {}
+        }
+        match irid_tex {
+            .Some(info) => ef.push(("iridescenceTexture", info))
+            .None => {}
+        }
+        match irid_thick_tex {
+            .Some(info) => ef.push(("iridescenceThicknessTexture", info))
+            .None => {}
+        }
+        let ext = ba_core.j_obj(move ef)
+        glbmt_set_material_extension(mut material, "KHR_materials_iridescence", move ext)
+        let _ = doc.extensions_used.insert("KHR_materials_iridescence")
+    }
+
+    // KHR_materials_dispersion
+    match note.dispersion.clone() {
+        .Some(disp) => {
+            if std.f32.is_finite(disp) && disp > 0.0f32 {
+                let ef = Vec.new<(str, std.json.Value)>()
+                ef.push(("dispersion", ba_core.j_f32(disp)))
+                let ext = ba_core.j_obj(move ef)
+                glbmt_set_material_extension(
+                    mut material, "KHR_materials_dispersion", move ext,
+                )
+                let _ = doc.extensions_used.insert("KHR_materials_dispersion")
+            }
+        }
+        .None => {}
+    }
+
+    if note.name.len() > 0u64 {
+        ba_core.j_set(mut material, "name", move ba_core.j_str(note.name))
+    }
+    match note.extras.clone() {
+        .Some(extras) => ba_core.j_set(mut material, "extras", move extras)
+        .None => {}
+    }
+    if uv {
+        let mr_info = doc.glbmt_opt_texture_info(note.metallic_roughness, uv)?
+        match mr_info {
+            .Some(info) => {
+                let pbr0 = match ba_core.j_get(material, "pbrMetallicRoughness") {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("material object")),
+                }
+                let pbr2 = pbr0
+                ba_core.j_set(mut pbr2, "metallicRoughnessTexture", move info)
+                if note.metallic_factor.is_none() {
+                    ba_core.j_set(
+                        mut pbr2, "metallicFactor", move ba_core.j_f32(1.0f32),
+                    )
+                }
+                if note.roughness_factor.is_none() {
+                    ba_core.j_set(
+                        mut pbr2, "roughnessFactor", move ba_core.j_f32(1.0f32),
+                    )
+                }
+                ba_core.j_set(mut material, "pbrMetallicRoughness", move pbr2)
+            }
+            .None => {}
+        }
+        let normal_info = doc.glbmt_opt_texture_info(note.normal, uv)?
+        match normal_info {
+            .Some(info0) => {
+                let info = info0
+                let scale: f32 = match glbmt_tex_scale(note.normal) {
+                    .Some(v) => v
+                    .None => 1.0f32,
+                }
+                ba_core.ensure(
+                    std.f32.is_finite(scale), "non-finite normal scale",
+                )?
+                ba_core.j_set(mut info, "scale", move ba_core.j_f32(scale))
+                ba_core.j_set(mut material, "normalTexture", move info)
+            }
+            .None => {}
+        }
+        let occ_info = doc.glbmt_opt_texture_info(note.occlusion, uv)?
+        match occ_info {
+            .Some(info0) => {
+                let info = info0
+                match glbmt_tex_strength(note.occlusion) {
+                    .Some(strength) => {
+                        ba_core.ensure(
+                            std.f32.is_finite(strength),
+                            "non-finite occlusion strength",
+                        )?
+                        ba_core.j_set(mut info, "strength", move ba_core.j_f32(strength))
+                    }
+                    .None => {}
+                }
+                ba_core.j_set(mut material, "occlusionTexture", move info)
+            }
+            .None => {}
+        }
+    }
+    let index = doc.materials.len()
+    doc.materials.push(move material)
+    doc.bindings.insert((ba_core.OrdId16.from_id(id), uv && has_texture), index)
+    .Ok(index)
+}

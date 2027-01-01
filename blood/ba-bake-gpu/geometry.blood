@@ -1,0 +1,837 @@
+namespace ba_bake_gpu
+
+// CPU-side bake scene preparation: validation, 12-bin SAH BVH with DFS
+// miss-link linearization, curvature one-ring encoding, smooth cage normal
+// welding, MikkTSpace tangents, packed Low/High buffers, and 8x8 UV tile
+// binning. Pure computation: no GPU or FFI work.
+
+@derive(Copy)
+priv struct GeomBounds {
+    priv min: V3
+    priv max: V3
+}
+
+@derive(Copy)
+priv struct GeomPrim {
+    priv b: GeomBounds
+    priv center: V3
+    priv face: u32
+}
+
+@derive(Copy)
+priv struct GeomUvTri {
+    priv x0: u32
+    priv x1: u32
+    priv y0: u32
+    priv y1: u32
+}
+
+@derive(Copy)
+priv struct GeomFieldSlot {
+    priv key: PosKey
+    priv value: V3
+    priv used: bool
+}
+
+priv struct GeomFieldTable {
+    priv slots: Vec<GeomFieldSlot>
+    priv mask: u64
+}
+
+@derive(Copy)
+priv struct GeomCurv {
+    priv sum: f32
+    priv count: u32
+}
+
+@derive(Copy)
+priv struct GeomCurvSlot {
+    priv key: PosKey
+    priv value: GeomCurv
+    priv used: bool
+}
+
+priv struct GeomCurvTable {
+    priv slots: Vec<GeomCurvSlot>
+    priv mask: u64
+}
+
+priv fn geom_fit_u32(n: u64, msg: str) -> u32 fails { Error } {
+    if n > 4294967295u64 {
+        fail err(msg)
+    }
+    n.to_u32()
+}
+
+priv fn geom_f32_max_glam(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn geom_f32_min_glam(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn geom_v3_min(a: V3, b: V3) -> V3 {
+    V3 {
+        x: geom_f32_min_glam(a.x, b.x),
+        y: geom_f32_min_glam(a.y, b.y),
+        z: geom_f32_min_glam(a.z, b.z),
+    }
+}
+
+priv fn geom_v3_max(a: V3, b: V3) -> V3 {
+    V3 {
+        x: geom_f32_max_glam(a.x, b.x),
+        y: geom_f32_max_glam(a.y, b.y),
+        z: geom_f32_max_glam(a.z, b.z),
+    }
+}
+
+priv fn geom_v2_min(a: V2, b: V2) -> V2 {
+    V2 {
+        x: geom_f32_min_glam(a.x, b.x),
+        y: geom_f32_min_glam(a.y, b.y),
+    }
+}
+
+priv fn geom_v2_max(a: V2, b: V2) -> V2 {
+    V2 {
+        x: geom_f32_max_glam(a.x, b.x),
+        y: geom_f32_max_glam(a.y, b.y),
+    }
+}
+
+priv fn geom_v3_axis(v: V3, axis: u64) -> f32 {
+    if axis == 0u64 {
+        v.x
+    } else if axis == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+priv fn geom_v3_max_position(v: V3) -> u64 {
+    let best = v.x
+    let index = 0u64
+    if v.y > best {
+        best = v.y
+        index = 1u64
+    }
+    if v.z > best {
+        index = 2u64
+    }
+    index
+}
+
+priv fn geom_max_element(v: V3) -> f32 {
+    geom_f32_max_glam(v.x, geom_f32_max_glam(v.y, v.z))
+}
+
+priv fn geom_length_recip(v: V3) -> f32 {
+    1.0f32 / std.f32.sqrt(V3.dot(v, v))
+}
+
+priv fn geom_try_normalize(v: V3) -> Option<V3> {
+    let rcp = geom_length_recip(v)
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        Option<V3>.Some(V3.scale(v, rcp))
+    } else {
+        Option<V3>.None
+    }
+}
+
+priv fn geom_normalize(v: V3) -> V3 {
+    V3.scale(v, geom_length_recip(v))
+}
+
+priv fn geom_normalize_or_zero(v: V3) -> V3 {
+    let rcp = geom_length_recip(v)
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        V3.scale(v, rcp)
+    } else {
+        V3.zero()
+    }
+}
+
+priv fn geom_vec3_try_normalize_ok(x: f32, y: f32, z: f32) -> bool {
+    let len_sq = (x * x + y * y) + z * z
+    let rcp = 1.0f32 / std.f32.sqrt(len_sq)
+    std.f32.is_finite(rcp) && rcp > 0.0f32
+}
+
+priv fn geom_bounds_empty() -> GeomBounds {
+    GeomBounds {
+        min: V3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
+        max: V3.new(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY),
+    }
+}
+
+priv fn geom_bounds_union(a: GeomBounds, b: GeomBounds) -> GeomBounds {
+    GeomBounds { min: geom_v3_min(a.min, b.min), max: geom_v3_max(a.max, b.max) }
+}
+
+priv fn geom_bounds_add(b: GeomBounds, p: V3) -> GeomBounds {
+    geom_bounds_union(b, GeomBounds { min: p, max: p })
+}
+
+priv fn geom_bounds_area(b: GeomBounds) -> f32 {
+    let dx = geom_f32_max_glam(b.max.x - b.min.x, 0.0f32)
+    let dy = geom_f32_max_glam(b.max.y - b.min.y, 0.0f32)
+    let dz = geom_f32_max_glam(b.max.z - b.min.z, 0.0f32)
+    dx * dy + dy * dz + dz * dx
+}
+
+priv fn geom_bin_index(p: GeomPrim, bounds: GeomBounds, axis: u64, extent: f32) -> u32 {
+    let c = geom_v3_axis(p.center, axis)
+    let lo = geom_v3_axis(bounds.min, axis)
+    let raw = (c - lo) / extent * 12.0f32
+    let idx = std.f32.to_u32(raw)
+    if idx > 11u32 { 11u32 } else { idx }
+}
+
+priv fn geom_key(c: Corner) -> PosKey {
+    let x = if c.position[0] == 0.0f32 { 0u32 } else { std.f32.to_bits(c.position[0]) }
+    let y = if c.position[1] == 0.0f32 { 0u32 } else { std.f32.to_bits(c.position[1]) }
+    let z = if c.position[2] == 0.0f32 { 0u32 } else { std.f32.to_bits(c.position[2]) }
+    PosKey.new(x, y, z)
+}
+
+@overflow(wrap)
+priv fn geom_hash_key(x: u32, y: u32, z: u32) -> u64 {
+    let h = 0x9e3779b97f4a7c15u64
+    h = (h ^ x.to_u64()) * 0xbf58476d1ce4e5b9u64
+    h = (h ^ y.to_u64()) * 0x94d049bb133111ebu64
+    h = (h ^ z.to_u64()) * 0xbf58476d1ce4e5b9u64
+    h ^ (h >> 31u64)
+}
+
+priv fn geom_field_new(expected: u64) -> GeomFieldTable fails { Error } {
+    let target = checked_mul_u64(expected, 2u64, "mesh is too large")?
+    let cap = 16u64
+    while cap < target {
+        cap = checked_mul_u64(cap, 2u64, "mesh is too large")?
+    }
+    let empty = GeomFieldSlot {
+        key: PosKey.new(0u32, 0u32, 0u32),
+        value: V3.zero(),
+        used: false,
+    }
+    let slots = Vec.with_capacity<GeomFieldSlot>(cap)
+    let i = 0u64
+    while i < cap {
+        slots.push(empty)
+        i += 1u64
+    }
+    GeomFieldTable { slots: slots, mask: cap - 1u64 }
+}
+
+priv fn geom_field_add(mut t: GeomFieldTable, k: PosKey, v: V3) {
+    let h = geom_hash_key(k.x, k.y, k.z)
+    let i = h & t.mask
+    while t.slots[i].used && !(t.slots[i].key == k) {
+        i = (i + 1u64) & t.mask
+    }
+    let s = t.slots[i]
+    if s.used {
+        s.value = V3.add(s.value, v)
+        t.slots[i] = s
+    } else {
+        s.used = true
+        s.key = k
+        s.value = v
+        t.slots[i] = s
+    }
+}
+
+priv fn geom_field_get(t: GeomFieldTable, k: PosKey) -> V3 {
+    let h = geom_hash_key(k.x, k.y, k.z)
+    let i = h & t.mask
+    while t.slots[i].used {
+        if t.slots[i].key == k {
+            return t.slots[i].value
+        }
+        i = (i + 1u64) & t.mask
+    }
+    V3.zero()
+}
+
+priv fn geom_field_normalize_all(mut t: GeomFieldTable) {
+    let i = 0u64
+    while i < t.slots.len() {
+        let s = t.slots[i]
+        if s.used {
+            s.value = geom_normalize_or_zero(s.value)
+            t.slots[i] = s
+        }
+        i += 1u64
+    }
+}
+
+priv fn geom_curv_new(expected: u64) -> GeomCurvTable fails { Error } {
+    let target = checked_mul_u64(expected, 2u64, "mesh is too large")?
+    let cap = 16u64
+    while cap < target {
+        cap = checked_mul_u64(cap, 2u64, "mesh is too large")?
+    }
+    let empty = GeomCurvSlot {
+        key: PosKey.new(0u32, 0u32, 0u32),
+        value: GeomCurv { sum: 0.0f32, count: 0u32 },
+        used: false,
+    }
+    let slots = Vec.with_capacity<GeomCurvSlot>(cap)
+    let i = 0u64
+    while i < cap {
+        slots.push(empty)
+        i += 1u64
+    }
+    GeomCurvTable { slots: slots, mask: cap - 1u64 }
+}
+
+priv fn geom_curv_ensure(mut t: GeomCurvTable, k: PosKey) {
+    let h = geom_hash_key(k.x, k.y, k.z)
+    let i = h & t.mask
+    while t.slots[i].used && !(t.slots[i].key == k) {
+        i = (i + 1u64) & t.mask
+    }
+    let s = t.slots[i]
+    if !s.used {
+        s.used = true
+        s.key = k
+        s.value = GeomCurv { sum: 0.0f32, count: 0u32 }
+        t.slots[i] = s
+    }
+}
+
+priv fn geom_curv_add(mut t: GeomCurvTable, k: PosKey, v: f32) {
+    let h = geom_hash_key(k.x, k.y, k.z)
+    let i = h & t.mask
+    while t.slots[i].used && !(t.slots[i].key == k) {
+        i = (i + 1u64) & t.mask
+    }
+    let s = t.slots[i]
+    let cv = s.value
+    if s.used {
+        s.value = GeomCurv { sum: cv.sum + v, count: cv.count + 1u32 }
+        t.slots[i] = s
+    } else {
+        s.used = true
+        s.key = k
+        s.value = GeomCurv { sum: v, count: 1u32 }
+        t.slots[i] = s
+    }
+}
+
+priv fn geom_curv_get(t: GeomCurvTable, k: PosKey) -> GeomCurv {
+    let h = geom_hash_key(k.x, k.y, k.z)
+    let i = h & t.mask
+    while t.slots[i].used {
+        if t.slots[i].key == k {
+            return t.slots[i].value
+        }
+        i = (i + 1u64) & t.mask
+    }
+    GeomCurv { sum: 0.0f32, count: 0u32 }
+}
+
+priv fn geom_validate(mesh: [Triangle]) fails { Error } {
+    if mesh.len() == 0u64 || mesh.len() > 650000u64 {
+        fail err("expected 1..650000 triangles per mesh")
+    }
+    let i = 0u64
+    while i < mesh.len() {
+        let tri = mesh[i]
+        if tri.material >= 16777216u32 {
+            fail err("material index exceeds RGB24")
+        }
+        let c = 0u64
+        while c < 3u64 {
+            let v = tri.corners[c]
+            let finite = std.f32.is_finite(v.position[0])
+                && std.f32.is_finite(v.position[1])
+                && std.f32.is_finite(v.position[2])
+                && std.f32.is_finite(v.normal[0])
+                && std.f32.is_finite(v.normal[1])
+                && std.f32.is_finite(v.normal[2])
+                && std.f32.is_finite(v.uv[0])
+                && std.f32.is_finite(v.uv[1])
+                && std.f32.is_finite(v.color[0])
+                && std.f32.is_finite(v.color[1])
+                && std.f32.is_finite(v.color[2])
+            if !finite || !geom_vec3_try_normalize_ok(v.normal[0], v.normal[1], v.normal[2]) {
+                fail err("invalid corner or zero normal")
+            }
+            c += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// Depth-first linearization: the miss link of an interior node is the first
+// node after its right subtree. Node words: min.xyz, index, max.xyz, count.
+priv fn geom_build(
+    mut nodes: Vec<u32>,
+    mut prims: Vec<GeomPrim>,
+    start: u64,
+    end: u64,
+    base: u64,
+    depth: u32,
+) -> () fails { Error } {
+    let node_index = nodes.len() / 8u64
+    if node_index >= 4294967295u64 {
+        fail err("BVH node count exceeds u32 range")
+    }
+    let b = geom_bounds_empty()
+    let i = start
+    while i < end {
+        b = geom_bounds_union(b, prims[i].b)
+        i += 1u64
+    }
+    let base_u32 = geom_fit_u32(base, "BVH primitive index exceeds u32 range")?
+    let count = end - start
+    let count_u32 = geom_fit_u32(count, "BVH leaf count exceeds u32 range")?
+    let at = nodes.len()
+    nodes.push(std.f32.to_bits(b.min.x))
+    nodes.push(std.f32.to_bits(b.min.y))
+    nodes.push(std.f32.to_bits(b.min.z))
+    nodes.push(base_u32)
+    nodes.push(std.f32.to_bits(b.max.x))
+    nodes.push(std.f32.to_bits(b.max.y))
+    nodes.push(std.f32.to_bits(b.max.z))
+    nodes.push(count_u32)
+    if count <= 4u64 || depth >= 48u32 {
+        return
+    }
+    let bounds = geom_bounds_empty()
+    let ci = start
+    while ci < end {
+        bounds = geom_bounds_add(bounds, prims[ci].center)
+        ci += 1u64
+    }
+    let diff = V3.sub(bounds.max, bounds.min)
+    let axis = geom_v3_max_position(diff)
+    let extent = geom_v3_axis(diff, axis)
+    if extent <= 0.0f32 {
+        return
+    }
+    let bin_bounds: [GeomBounds; 12] = [GeomBounds { min: V3.zero(), max: V3.zero() }; 12]
+    let bin_counts: [u64; 12] = [0u64; 12]
+    let bi = 0u64
+    while bi < 12u64 {
+        bin_bounds[bi] = geom_bounds_empty()
+        bi += 1u64
+    }
+    let pi = start
+    while pi < end {
+        let p = prims[pi]
+        let slot = geom_bin_index(p, bounds, axis, extent).to_u64()
+        bin_bounds[slot] = geom_bounds_union(bin_bounds[slot], p.b)
+        bin_counts[slot] = bin_counts[slot] + 1u64
+        pi += 1u64
+    }
+    let right: [f32; 12] = [0.0f32; 12]
+    let bb = geom_bounds_empty()
+    let n = 0u64
+    let ri = 12u64
+    while ri > 1u64 {
+        ri -= 1u64
+        bb = geom_bounds_union(bb, bin_bounds[ri])
+        n = n + bin_counts[ri]
+        right[ri] = geom_bounds_area(bb) * std.u64.to_f32(n)
+    }
+    let cost = std.f32.INFINITY
+    let cut = 0u64
+    let lb = geom_bounds_empty()
+    let ln = 0u64
+    let li = 0u64
+    while li < 11u64 {
+        lb = geom_bounds_union(lb, bin_bounds[li])
+        ln = ln + bin_counts[li]
+        let c = geom_bounds_area(lb) * std.u64.to_f32(ln) + right[li + 1u64]
+        if c < cost {
+            cost = c
+            cut = li
+        }
+        li += 1u64
+    }
+    let mid = start
+    let qi = start
+    while qi < end {
+        if geom_bin_index(prims[qi], bounds, axis, extent).to_u64() <= cut {
+            let tmp = prims[qi]
+            prims[qi] = prims[mid]
+            prims[mid] = tmp
+            mid += 1u64
+        }
+        qi += 1u64
+    }
+    if mid == start || mid == end {
+        return
+    }
+    let rel = mid - start
+    geom_build(mut nodes, mut prims, start, mid, base, depth + 1u32)?
+    geom_build(mut nodes, mut prims, mid, end, base + rel, depth + 1u32)?
+    nodes[at + 3u64] = (nodes.len() / 8u64).to_u32()
+    nodes[at + 7u64] = 0u32
+    ()
+}
+
+priv fn geom_maps_contains(maps: Vec<MapKind>, target: MapKind) -> bool {
+    let i = 0u64
+    while i < maps.len() {
+        if maps[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn prepare_bake(
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> PreparedBake fails { Error } {
+    settings.validate()?
+    let started = std.perf.now_ns()
+    geom_validate(low)?
+    let has_high = false
+    let source: [Triangle] = low
+    match high {
+        .Some(h) => {
+            geom_validate(h)?
+            has_high = true
+            source = h
+        }
+        .None => {}
+    }
+    let has_cage = false
+    let cage_tris: [Triangle] = low
+    match cage {
+        .Some(c) => {
+            if !has_high || c.len() != low.len() {
+                fail err("cage requires high and matching low topology")
+            }
+            let ci = 0u64
+            while ci < c.len() {
+                let ct = c[ci]
+                let k = 0u64
+                while k < 3u64 {
+                    let p = ct.corners[k].position
+                    if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+                        fail err("invalid cage positions")
+                    }
+                    k += 1u64
+                }
+                ci += 1u64
+            }
+            has_cage = true
+            cage_tris = c
+        }
+        .None => {}
+    }
+    let source_len = source.len()
+    let source_corners = checked_mul_u64(source_len, 3u64, "mesh is too large")?
+    let prims = Vec.with_capacity<GeomPrim>(source_len)
+    let sf = 0u64
+    while sf < source_len {
+        let t = source[sf]
+        let p0 = V3.from_arr(t.corners[0].position)
+        let p1 = V3.from_arr(t.corners[1].position)
+        let p2 = V3.from_arr(t.corners[2].position)
+        let b = geom_bounds_add(geom_bounds_add(geom_bounds_add(geom_bounds_empty(), p0), p1), p2)
+        let center = V3.scale(V3.add(b.min, b.max), 0.5f32)
+        prims.push(GeomPrim { b: b, center: center, face: sf.to_u32() })
+        sf += 1u64
+    }
+    let nodes = Vec.new<u32>()
+    geom_build(mut nodes, mut prims, 0u64, source_len, 0u64, 0u32)?
+    let root_min = V3.new(
+        std.f32.from_bits(nodes[0u64]),
+        std.f32.from_bits(nodes[1u64]),
+        std.f32.from_bits(nodes[2u64]),
+    )
+    let root_max = V3.new(
+        std.f32.from_bits(nodes[4u64]),
+        std.f32.from_bits(nodes[5u64]),
+        std.f32.from_bits(nodes[6u64]),
+    )
+    let size = geom_max_element(V3.sub(root_max, root_min))
+    if !std.f32.is_finite(size) || size <= 0.0f32 {
+        fail err("source has zero or non-finite extent")
+    }
+    let bias = size * 1.0e-6f32
+    let indices = Vec.filled<u32>(source_len, 0u32)
+    let has_curvature = geom_maps_contains(settings.maps, MapKind.Curvature)
+    let table_expected = if has_curvature {
+        source_corners
+    } else {
+        0u64
+    }
+    let field_table = geom_field_new(table_expected)?
+    let curv_table = geom_curv_new(table_expected)?
+    if has_curvature {
+        let ti = 0u64
+        while ti < source_len {
+            let tri = source[ti]
+            let ci = 0u64
+            while ci < 3u64 {
+                let v = tri.corners[ci]
+                geom_field_add(mut field_table, geom_key(v), V3.from_arr(v.normal))
+                ci += 1u64
+            }
+            ti += 1u64
+        }
+        geom_field_normalize_all(mut field_table)
+        let ti2 = 0u64
+        while ti2 < source_len {
+            let tri = source[ti2]
+            let ci = 0u64
+            while ci < 3u64 {
+                let v = tri.corners[ci]
+                let kv = geom_key(v)
+                geom_curv_ensure(mut curv_table, kv)
+                let vp = V3.from_arr(v.position)
+                let cj = 0u64
+                while cj < 3u64 {
+                    let w = tri.corners[cj]
+                    let wp = V3.from_arr(w.position)
+                    match geom_try_normalize(V3.sub(wp, vp)) {
+                        .Some(d) => {
+                            let fw = geom_field_get(field_table, geom_key(w))
+                            let fv = geom_field_get(field_table, kv)
+                            let dotv = V3.dot(d, V3.sub(fw, fv))
+                            geom_curv_add(mut curv_table, kv, dotv)
+                        }
+                        .None => {}
+                    }
+                    cj += 1u64
+                }
+                ci += 1u64
+            }
+            ti2 += 1u64
+        }
+    }
+    let high_words = checked_mul_u64(checked_mul_u64(source_corners, 4u64, "high buffer overflow")?, 3u64, "high buffer overflow")?
+    geom_fit_u32(high_words, "high buffer exceeds u32 word range")?
+    let high_data = Vec.with_capacity<u32>(high_words)
+    let pi = 0u64
+    while pi < prims.len() {
+        let p = prims[pi]
+        let face = p.face.to_u64()
+        indices[face] = pi.to_u32()
+        let tri = source[face]
+        let material_f = std.u32.to_f32(tri.material)
+        let ci = 0u64
+        while ci < 3u64 {
+            let v = tri.corners[ci]
+            let k = if has_curvature {
+                let cv = geom_curv_get(curv_table, geom_key(v))
+                let denom = if cv.count > 1u32 {
+                    std.u32.to_f32(cv.count)
+                } else {
+                    1.0f32
+                }
+                cv.sum / denom
+            } else {
+                0.0f32
+            }
+            let n = geom_normalize(V3.from_arr(v.normal))
+            let nw = std.f32.clamp(0.5f32 + k * 2.0f32, 0.0f32, 1.0f32)
+            high_data.push(std.f32.to_bits(v.position[0]))
+            high_data.push(std.f32.to_bits(v.position[1]))
+            high_data.push(std.f32.to_bits(v.position[2]))
+            high_data.push(std.f32.to_bits(material_f))
+            high_data.push(std.f32.to_bits(n.x))
+            high_data.push(std.f32.to_bits(n.y))
+            high_data.push(std.f32.to_bits(n.z))
+            high_data.push(std.f32.to_bits(nw))
+            high_data.push(std.f32.to_bits(v.color[0]))
+            high_data.push(std.f32.to_bits(v.color[1]))
+            high_data.push(std.f32.to_bits(v.color[2]))
+            high_data.push(std.f32.to_bits(0.0f32))
+            ci += 1u64
+        }
+        pi += 1u64
+    }
+    let tangents = generate_mikktspace_tangents(low)
+    let low_corners = checked_mul_u64(low.len(), 3u64, "mesh is too large")?
+    let smooth_expected = if has_high && !has_cage {
+        low_corners
+    } else {
+        0u64
+    }
+    let smooth_table = geom_field_new(smooth_expected)?
+    if has_high && !has_cage {
+        let li = 0u64
+        while li < low.len() {
+            let tri = low[li]
+            let ci = 0u64
+            while ci < 3u64 {
+                let v = tri.corners[ci]
+                geom_field_add(mut smooth_table, geom_key(v), V3.from_arr(v.normal))
+                ci += 1u64
+            }
+            li += 1u64
+        }
+    }
+    let tiles_u32 = div_ceil_u32(settings.resolution, 8u32)
+    let tiles = tiles_u32.to_u64()
+    let total_tiles = checked_mul_u64(tiles, tiles, "resolution tile count overflow")?
+    let tile_counts = Vec.filled<u32>(total_tiles, 0u32)
+    let low_words = checked_mul_u64(low.len(), 48u64, "low buffer overflow")?
+    geom_fit_u32(low_words, "low buffer exceeds u32 word range")?
+    let low_data = Vec.with_capacity<u32>(low_words)
+    let uv_tris = Vec.with_capacity<GeomUvTri>(low.len())
+    let res_f = std.u32.to_f32(settings.resolution)
+    let refs = 0u64
+    let f = 0u64
+    while f < low.len() {
+        let t = low[f]
+        let uv0 = V2.scale(V2.new(t.corners[0].uv[0], 1.0f32 - t.corners[0].uv[1]), res_f)
+        let uv1 = V2.scale(V2.new(t.corners[1].uv[0], 1.0f32 - t.corners[1].uv[1]), res_f)
+        let uv2 = V2.scale(V2.new(t.corners[2].uv[0], 1.0f32 - t.corners[2].uv[1]), res_f)
+        let perp = V2.cross(V2.sub(uv1, uv0), V2.sub(uv2, uv0))
+        if perp != 0.0f32 {
+            let uv_arr: [V2; 3] = [uv0, uv1, uv2]
+            let min = geom_v2_max(geom_v2_min(geom_v2_min(uv0, uv1), uv2), V2.zero())
+            let max = geom_v2_min(geom_v2_max(geom_v2_max(uv0, uv1), uv2), V2.splat(res_f))
+            if min.x < max.x && min.y < max.y {
+                let x0 = std.f32.to_u32(min.x) / 8u32
+                let x1 = div_ceil_u32(std.f32.to_u32(std.f32.ceil(max.x)), 8u32)
+                let y0 = std.f32.to_u32(min.y) / 8u32
+                let y1 = div_ceil_u32(std.f32.to_u32(std.f32.ceil(max.y)), 8u32)
+                let y = y0
+                while y < y1 {
+                    let x = x0
+                    while x < x1 {
+                        refs += 1u64
+                        if refs >= 16000000u64 {
+                            fail err("excessive UV overlap")
+                        }
+                        let tile = y.to_u64() * tiles + x.to_u64()
+                        tile_counts[tile] = tile_counts[tile] + 1u32
+                        x += 1u32
+                    }
+                    y += 1u32
+                }
+                uv_tris.push(GeomUvTri { x0: x0, x1: x1, y0: y0, y1: y1 })
+                let ci = 0u64
+                while ci < 3u64 {
+                    let v = t.corners[ci]
+                    let p = V3.from_arr(v.position)
+                    let n = geom_normalize(V3.from_arr(v.normal))
+                    let kv = geom_key(v)
+                    let dir = match geom_try_normalize(geom_field_get(smooth_table, kv)) {
+                        .Some(d) => d,
+                        .None => n,
+                    }
+                    let delta = if has_cage {
+                        let cp = cage_tris[f].corners[ci].position
+                        V3.sub(V3.from_arr(cp), p)
+                    } else {
+                        V3.scale(dir, settings.cage_extrusion)
+                    }
+                    let skip = if has_high {
+                        0.0f32
+                    } else {
+                        std.u32.to_f32(indices[f])
+                    }
+                    let uvp = uv_arr[ci]
+                    let tv = tangents[f][ci]
+                    low_data.push(std.f32.to_bits(p.x))
+                    low_data.push(std.f32.to_bits(p.y))
+                    low_data.push(std.f32.to_bits(p.z))
+                    low_data.push(std.f32.to_bits(uvp.x))
+                    low_data.push(std.f32.to_bits(n.x))
+                    low_data.push(std.f32.to_bits(n.y))
+                    low_data.push(std.f32.to_bits(n.z))
+                    low_data.push(std.f32.to_bits(uvp.y))
+                    low_data.push(std.f32.to_bits(tv[0]))
+                    low_data.push(std.f32.to_bits(tv[1]))
+                    low_data.push(std.f32.to_bits(tv[2]))
+                    low_data.push(std.f32.to_bits(tv[3]))
+                    low_data.push(std.f32.to_bits(delta.x))
+                    low_data.push(std.f32.to_bits(delta.y))
+                    low_data.push(std.f32.to_bits(delta.z))
+                    low_data.push(std.f32.to_bits(skip))
+                    ci += 1u64
+                }
+            }
+        }
+        f += 1u64
+    }
+    if uv_tris.len() == 0u64 {
+        fail err("no nondegenerate UV triangles in [0,1]")
+    }
+    let active = Vec.with_capacity<u32>(total_tiles)
+    let bins_words = checked_add_u64(checked_add_u64(total_tiles, 1u64, "tile table overflow")?, refs, "tile table overflow")?
+    geom_fit_u32(bins_words, "tile table exceeds u32 word range")?
+    let bins = Vec.filled<u32>(bins_words, 0u32)
+    let cursor = Vec.filled<u32>(total_tiles, 0u32)
+    let offset = total_tiles + 1u64
+    let ti = 0u64
+    while ti < total_tiles {
+        let cnt = tile_counts[ti].to_u64()
+        if cnt != 0u64 {
+            active.push(ti.to_u32())
+        }
+        let start_word = geom_fit_u32(offset, "tile table exceeds u32 word range")?
+        bins[ti] = start_word
+        cursor[ti] = start_word
+        offset += cnt
+        ti += 1u64
+    }
+    bins[total_tiles] = geom_fit_u32(offset, "tile table exceeds u32 word range")?
+    let r = 0u64
+    let low_id = 0u32
+    while r < uv_tris.len() {
+        let rec = uv_tris[r]
+        let y = rec.y0
+        while y < rec.y1 {
+            let x = rec.x0
+            while x < rec.x1 {
+                let tile = y.to_u64() * tiles + x.to_u64()
+                let pos = cursor[tile].to_u64()
+                bins[pos] = low_id
+                cursor[tile] = cursor[tile] + 1u32
+                x += 1u32
+            }
+            y += 1u32
+        }
+        low_id += 1u32
+        r += 1u64
+    }
+    let lookup = Vec.filled<u32>(total_tiles, 0u32)
+    let ai = 0u64
+    while ai < active.len() {
+        lookup[active[ai].to_u64()] = ai.to_u32()
+        ai += 1u64
+    }
+    geom_fit_u32(nodes.len(), "BVH buffer exceeds u32 word range")?
+    let node_count = geom_fit_u32(nodes.len() / 8u64, "BVH node count exceeds u32 range")?
+    let active_tiles = geom_fit_u32(active.len(), "active tile count exceeds u32 range")?
+    let scale = if settings.max_ray_distance > settings.cage_extrusion {
+        settings.max_ray_distance
+    } else {
+        settings.cage_extrusion
+    }
+    let scene = Scene {
+        low: move low_data
+        high: move high_data
+        nodes: move nodes
+        node_count: node_count
+        bins: move bins
+        tiles: move active
+        lookup: move lookup
+        active_tiles: active_tiles
+        bias: bias
+        self_bake: !has_high
+        scale: scale
+    }
+    let ended = std.perf.now_ns()
+    let build_ms = (ended - started).to_f64() / 1000000.0f64
+    PreparedBake { scene: scene, settings: settings.clone(), build_ms: build_ms }
+}
+

@@ -1,0 +1,739 @@
+namespace ba_shape.topology
+
+// Mesh topology inspection and inline buffer decoding for the pure-Blood
+// geometry kernel. Ported from crates/ba-shape/src/topology.rs.
+
+@derive(Copy)
+priv struct TpEdgeRef {
+    key: u64,
+    corner: u64,
+}
+
+priv struct TpDisjointSet {
+    parent: Vec<u64>,
+    size: Vec<u64>,
+}
+
+priv fn tp_ds_new(n: u64) -> TpDisjointSet {
+    let parent = Vec.with_capacity<u64>(n)
+    let size = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        parent.push(i)
+        size.push(1u64)
+    }
+    TpDisjointSet { parent: parent, size: size }
+}
+
+priv fn tp_ds_find(mut s: TpDisjointSet, start: u64) -> u64 {
+    let x = start
+    while s.parent[x] != x {
+        let p = s.parent[x]
+        s.parent[x] = s.parent[p]
+        x = p
+    }
+    x
+}
+
+priv fn tp_ds_union(mut s: TpDisjointSet, a: u64, b: u64) {
+    let ra = tp_ds_find(mut s, a)
+    let rb = tp_ds_find(mut s, b)
+    if ra == rb {
+        return
+    }
+    let root_a = ra
+    let root_b = rb
+    if s.size[root_a] < s.size[root_b] {
+        root_a = rb
+        root_b = ra
+    }
+    s.parent[root_b] = root_a
+    s.size[root_a] = s.size[root_a] + s.size[root_b]
+}
+
+priv fn tp_degenerate_triangle(points: Vec<math.DVec3>, a: u64, b: u64, c: u64) -> bool {
+    let pa = points[a]
+    let pb = points[b]
+    let pc = points[c]
+    let ab = math.DVec3.sub(pb, pa)
+    let ac = math.DVec3.sub(pc, pa)
+    let bc = math.DVec3.sub(pc, pb)
+    let scale = std.f64.max(
+        std.f64.max(math.DVec3.length_sq(ab), math.DVec3.length_sq(ac)),
+        math.DVec3.length_sq(bc),
+    )
+    let normal = math.DVec3.cross(ab, ac)
+    !math.DVec3.is_finite(normal) || math.DVec3.length(normal) <= 64.0f64 * std.f64.EPSILON * scale
+}
+
+priv fn tp_forward(faces: Vec<[u32; 3]>, corner: u64) -> bool {
+    let face = faces[corner / 3u64]
+    let k = corner % 3u64
+    face[k] < face[(k + 1u64) % 3u64]
+}
+
+priv fn tp_cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn tp_sort_triple(t: [u32; 3]) -> [u32; 3] {
+    let a = t[0]
+    let b = t[1]
+    let c = t[2]
+    if a > b {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    if b > c {
+        let tmp = b
+        b = c
+        c = tmp
+    }
+    if a > b {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    [a, b, c]
+}
+
+priv fn tp_cmp_triple(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
+    if a[0] != b[0] {
+        if a[0] < b[0] { std.Ordering.Less } else { std.Ordering.Greater }
+    } else if a[1] != b[1] {
+        if a[1] < b[1] { std.Ordering.Less } else { std.Ordering.Greater }
+    } else if a[2] != b[2] {
+        if a[2] < b[2] { std.Ordering.Less } else { std.Ordering.Greater }
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+@derive(Eq)
+pub struct TopologyReport {
+    pub object: str = ""
+    pub vertices: u64 = 0
+    pub triangles: u64 = 0
+    pub edges: u64 = 0
+    pub boundary_edges: u64 = 0
+    pub non_manifold_edges: u64 = 0
+    pub watertight: bool = false
+    pub consistent_winding: bool = false
+    pub degenerate_triangles: u64 = 0
+    pub duplicate_triangles: u64 = 0
+    pub components: u64 = 0
+    pub connected_components: u64 = 0
+    pub euler: i64 = 0
+    pub genus: Option<i64> = .None
+    pub signed_volume: Option<f64> = .None
+    pub surface_area: f64 = 0.0
+    pub bounds_min: [f64; 3] = [0.0, 0.0, 0.0]
+    pub bounds_max: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+priv fn tp_show_arr(a: [f64; 3], mut out: str) {
+    out.push("[")
+    out.push(std.text.show(a[0]))
+    out.push(", ")
+    out.push(std.text.show(a[1]))
+    out.push(", ")
+    out.push(std.text.show(a[2]))
+    out.push("]")
+}
+
+impl std.Show for TopologyReport {
+    fn show(r: TopologyReport, mut out: str) {
+        out.push("TopologyReport { object: ")
+        out.push(std.text.fmt_quoted(r.object))
+        out.push(", vertices: ")
+        out.push(std.text.show(r.vertices))
+        out.push(", triangles: ")
+        out.push(std.text.show(r.triangles))
+        out.push(", edges: ")
+        out.push(std.text.show(r.edges))
+        out.push(", boundary_edges: ")
+        out.push(std.text.show(r.boundary_edges))
+        out.push(", non_manifold_edges: ")
+        out.push(std.text.show(r.non_manifold_edges))
+        out.push(", watertight: ")
+        out.push(std.text.show(r.watertight))
+        out.push(", consistent_winding: ")
+        out.push(std.text.show(r.consistent_winding))
+        out.push(", degenerate_triangles: ")
+        out.push(std.text.show(r.degenerate_triangles))
+        out.push(", duplicate_triangles: ")
+        out.push(std.text.show(r.duplicate_triangles))
+        out.push(", components: ")
+        out.push(std.text.show(r.components))
+        out.push(", connected_components: ")
+        out.push(std.text.show(r.connected_components))
+        out.push(", euler: ")
+        out.push(std.text.show(r.euler))
+        out.push(", genus: ")
+        out.push(std.text.show(r.genus))
+        out.push(", signed_volume: ")
+        out.push(std.text.show(r.signed_volume))
+        out.push(", surface_area: ")
+        out.push(std.text.show(r.surface_area))
+        out.push(", bounds_min: ")
+        tp_show_arr(r.bounds_min, mut out)
+        out.push(", bounds_max: ")
+        tp_show_arr(r.bounds_max, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn tp_inspect_object(obj: ba_shape.Object) -> TopologyReport {
+    let matrix = ba_shape.Transform.matrix(obj.transform)
+    let raw_positions = obj.geometry.positions
+    let points = Vec.with_capacity<math.DVec3>(raw_positions.len())
+    for pi in 0u64..raw_positions.len() {
+        let p = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(raw_positions[pi]))
+        points.push(ba_shape.dv3_from_f32(p))
+    }
+    let faces = obj.geometry.indices
+    let vertex_count = points.len()
+    let degenerate = faces.len() == 0u64
+    let degenerate_triangles = 0u64
+    let used = Vec.filled<bool>(vertex_count, false)
+    let sets = tp_ds_new(vertex_count)
+    let edges = Vec.with_capacity<TpEdgeRef>(faces.len().saturating_mul(3u64) / 2u64 + 1u64)
+
+    for face_index in 0u64..faces.len() {
+        let face = faces[face_index]
+        let out_of_range = false
+        if face[0].to_u64() >= vertex_count || face[1].to_u64() >= vertex_count || face[2].to_u64() >= vertex_count {
+            out_of_range = true
+        }
+        if out_of_range {
+            degenerate = true
+            degenerate_triangles += 1u64
+            continue
+        }
+        let repeated = face[0] == face[1] || face[1] == face[2] || face[2] == face[0]
+        if repeated || tp_degenerate_triangle(points, face[0].to_u64(), face[1].to_u64(), face[2].to_u64()) {
+            degenerate = true
+            degenerate_triangles += 1u64
+        }
+        used[face[0].to_u64()] = true
+        used[face[1].to_u64()] = true
+        used[face[2].to_u64()] = true
+        tp_ds_union(mut sets, face[0].to_u64(), face[1].to_u64())
+        tp_ds_union(mut sets, face[1].to_u64(), face[2].to_u64())
+
+        let local_u: [u32; 3] = [0u32, 0u32, 0u32]
+        let local_v: [u32; 3] = [0u32, 0u32, 0u32]
+        let local_count = 0u64
+        for k in 0u64..3u64 {
+            let u = face[k]
+            let v = face[(k + 1u64) % 3u64]
+            if u == v {
+                continue
+            }
+            let pa = if u < v { u } else { v }
+            let pb = if u < v { v } else { u }
+            let seen_local = false
+            for li in 0u64..local_count {
+                if local_u[li] == pa && local_v[li] == pb {
+                    seen_local = true
+                }
+            }
+            if seen_local {
+                continue
+            }
+            local_u[local_count] = pa
+            local_v[local_count] = pb
+            local_count += 1u64
+            let key = (pa.to_u64() << 32u64) | pb.to_u64()
+            edges.push(TpEdgeRef { key: key, corner: face_index * 3u64 + k })
+        }
+    }
+
+    edges.sort_by { a, b => tp_cmp_u64(a.key, b.key) }
+    let boundary_edges = 0u64
+    let non_manifold_edges = 0u64
+    let bad_winding = false
+    let edge_count = 0u64
+    let i = 0u64
+    while i < edges.len() {
+        let key = edges[i].key
+        let j = i + 1u64
+        while j < edges.len() && edges[j].key == key {
+            j += 1u64
+        }
+        edge_count += 1u64
+        let incidence = j - i
+        if incidence == 1u64 {
+            boundary_edges += 1u64
+        } else if incidence == 2u64 {
+            if tp_forward(faces, edges[i].corner) == tp_forward(faces, edges[i + 1u64].corner) {
+                bad_winding = true
+            }
+        } else {
+            non_manifold_edges += 1u64
+        }
+        i = j
+    }
+
+    let connected_components = 0u64
+    for ui in 0u64..used.len() {
+        if used[ui] && tp_ds_find(mut sets, ui) == ui {
+            connected_components += 1u64
+        }
+    }
+
+    let consistent = !degenerate && boundary_edges == 0u64 && non_manifold_edges == 0u64 && !bad_winding
+    let pinched = false
+    if consistent {
+        let corner_count = faces.len() * 3u64
+        let opposite = Vec.filled<u64>(corner_count, u64.MAX)
+        let ei = 0u64
+        while ei + 1u64 < edges.len() {
+            let a = edges[ei].corner
+            let b = edges[ei + 1u64].corner
+            opposite[a] = b
+            opposite[b] = a
+            ei += 2u64
+        }
+        let visited = Vec.filled<bool>(corner_count, false)
+        let cycle_at = Vec.filled<bool>(vertex_count, false)
+        for start in 0u64..corner_count {
+            if visited[start] {
+                continue
+            }
+            let vertex = faces[start / 3u64][start % 3u64].to_u64()
+            if cycle_at[vertex] {
+                pinched = true
+                break
+            }
+            cycle_at[vertex] = true
+            let corner = start
+            loop {
+                visited[corner] = true
+                let across = opposite[corner]
+                if across == u64.MAX {
+                    pinched = true
+                    break
+                }
+                let base = across - (across % 3u64)
+                corner = base + ((across % 3u64 + 1u64) % 3u64)
+                if corner == start {
+                    break
+                }
+                if visited[corner] {
+                    pinched = true
+                    break
+                }
+            }
+            if pinched {
+                break
+            }
+        }
+    }
+
+    let all_used = true
+    for ui in 0u64..used.len() {
+        if !used[ui] {
+            all_used = false
+        }
+    }
+    let watertight = !degenerate
+        && !bad_winding
+        && !pinched
+        && boundary_edges == 0u64
+        && non_manifold_edges == 0u64
+        && all_used
+    let euler = vertex_count.to_i64() - edge_count.to_i64() + faces.len().to_i64()
+    let genus: Option<i64> = .None
+    if watertight {
+        let numerator = 2i64 * connected_components.to_i64() - euler
+        if numerator >= 0i64 && numerator % 2i64 == 0i64 {
+            genus = .Some(numerator / 2i64)
+        }
+    }
+
+    let min = math.DVec3.splat(std.f64.INFINITY)
+    let max = math.DVec3.splat(std.f64.NEG_INFINITY)
+    for pi in 0u64..points.len() {
+        min = math.DVec3.min(min, points[pi])
+        max = math.DVec3.max(max, points[pi])
+    }
+    if points.len() == 0u64 {
+        min = math.DVec3.ZERO
+        max = math.DVec3.ZERO
+    }
+    let origin = math.DVec3.scale(math.DVec3.add(min, max), 0.5f64)
+    let six_volume = 0.0f64
+    let surface_area = 0.0f64
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        if face[0].to_u64() < vertex_count && face[1].to_u64() < vertex_count && face[2].to_u64() < vertex_count {
+            let pa = points[face[0].to_u64()]
+            let pb = points[face[1].to_u64()]
+            let pc = points[face[2].to_u64()]
+            let a = math.DVec3.sub(pa, origin)
+            let b = math.DVec3.sub(pb, origin)
+            let c = math.DVec3.sub(pc, origin)
+            six_volume = six_volume + math.DVec3.dot(a, math.DVec3.cross(b, c))
+            let ab = math.DVec3.sub(pb, pa)
+            let ac = math.DVec3.sub(pc, pa)
+            surface_area = surface_area + 0.5f64 * math.DVec3.length(math.DVec3.cross(ab, ac))
+        }
+    }
+
+    let triples = Vec.new<[u32; 3]>()
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        if face[0].to_u64() < vertex_count && face[1].to_u64() < vertex_count && face[2].to_u64() < vertex_count {
+            triples.push(tp_sort_triple(face))
+        }
+    }
+    triples.sort_by { a, b => tp_cmp_triple(a, b) }
+    let duplicate_triangles = 0u64
+    for ti in 1u64..triples.len() {
+        if triples[ti] == triples[ti - 1u64] {
+            duplicate_triangles += 1u64
+        }
+    }
+
+    let volume = six_volume / 6.0f64
+    TopologyReport {
+        object: obj.name.clone(),
+        vertices: vertex_count,
+        triangles: faces.len(),
+        edges: edge_count,
+        boundary_edges: boundary_edges,
+        non_manifold_edges: non_manifold_edges,
+        watertight: watertight,
+        consistent_winding: !bad_winding,
+        degenerate_triangles: degenerate_triangles,
+        duplicate_triangles: duplicate_triangles,
+        components: connected_components,
+        connected_components: connected_components,
+        euler: euler,
+        genus: genus,
+        signed_volume: .Some(volume),
+        surface_area: surface_area,
+        bounds_min: [min.x, min.y, min.z],
+        bounds_max: [max.x, max.y, max.z],
+    }
+}
+
+
+pub fn inspect_typed(obj: ba_shape.Object) -> TopologyReport fails { ba_shape.ShapeError } {
+    ba_shape.ensure_ok(true, "topology inspection cannot fail")?
+    tp_inspect_object(obj)
+}
+
+pub fn inspect_geometry(g: ba_shape.Geometry) -> TopologyReport fails { ba_shape.ShapeError } {
+    let obj = ba_shape.Object.with_geometry("", g.clone())
+    inspect_typed(obj)?
+}
+
+pub fn inspect(obj: ba_shape.Object) -> ba_shape.Value fails { ba_shape.ShapeError } {
+    let report = inspect_typed(obj)?
+    let bbox = ba_shape.Value.obj()
+    bbox.set("min", ba_shape.Value.dvec3(report.bounds_min))
+    bbox.set("max", ba_shape.Value.dvec3(report.bounds_max))
+    let out = ba_shape.Value.obj()
+    out.set("object", ba_shape.Value.str(report.object))
+    out.set("vertices", ba_shape.Value.uint(report.vertices))
+    out.set("triangles", ba_shape.Value.uint(report.triangles))
+    out.set("watertight", ba_shape.Value.bool(report.watertight))
+    out.set("non_manifold_edges", ba_shape.Value.uint(report.non_manifold_edges))
+    out.set("boundary_edges", ba_shape.Value.uint(report.boundary_edges))
+    out.set("connected_components", ba_shape.Value.uint(report.connected_components))
+    match report.genus {
+        .Some(g) => out.set("genus", ba_shape.Value.int(g)),
+        .None => out.set("genus", ba_shape.Value.null()),
+    }
+    match report.signed_volume {
+        .Some(v) => out.set("signed_volume", ba_shape.Value.float(v)),
+        .None => out.set("signed_volume", ba_shape.Value.null()),
+    }
+    out.set("bbox", bbox)
+    out
+}
+
+priv fn tp_float(value: ba_shape.Value, key: str) -> f32 fails { ba_shape.ShapeError } {
+    let number = match value.as_f64() {
+        .Some(x) => x,
+        .None => fail ba_shape.err("${key} must contain numbers"),
+    }
+    let narrowed = number.to_f32()
+    if !std.f32.is_finite(narrowed) {
+        fail ba_shape.err("${key} must contain finite numbers")
+    }
+    narrowed
+}
+
+priv fn tp_entry_value(entries: Vec<ba_shape.Entry>, key: str) -> Option<ba_shape.Value> {
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn tp_component(entries: Vec<ba_shape.Entry>, key: str, index: u64, owner: str) -> f32 fails { ba_shape.ShapeError } {
+    let value = match tp_entry_value(entries, key) {
+        .Some(x) => x,
+        .None => fail ba_shape.err("${owner}[${index}] needs x, y and z"),
+    }
+    tp_float(value, owner)?
+}
+
+priv fn tp_non_null_entry(entries: Vec<ba_shape.Entry>, key: str) -> Option<ba_shape.Value> {
+    match tp_entry_value(entries, key) {
+        .Some(v) => {
+            if v.is_null() {
+                Option.None
+            } else {
+                Option.Some(v)
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn tp_parse_positions(value: ba_shape.Value, key: str) -> Vec<[f32; 3]> fails { ba_shape.ShapeError } {
+    let array = match value {
+        .Array(xs) => xs,
+        _ => fail ba_shape.err("${key} must be an array"),
+    }
+    if array.len() == 0u64 {
+        fail ba_shape.err("${key} must not be empty")
+    }
+    let out = Vec.new<[f32; 3]>()
+    if array[0].is_array() {
+        for index in 0u64..array.len() {
+            let item = array[index]
+            let triple = match item {
+                .Array(ts) => ts,
+                _ => fail ba_shape.err("${key}[${index}] must be an XYZ triple"),
+            }
+            if triple.len() != 3u64 {
+                fail ba_shape.err("${key}[${index}] must have 3 components")
+            }
+            out.push([
+                tp_float(triple[0], key)?,
+                tp_float(triple[1], key)?,
+                tp_float(triple[2], key)?,
+            ])
+        }
+    } else if array[0].is_object() {
+        for index in 0u64..array.len() {
+            let item = array[index]
+            let point = match item {
+                .Object(es) => es,
+                _ => fail ba_shape.err("${key}[${index}] must be an XYZ point"),
+            }
+            let owner = "${key}[${index}]"
+            let x = tp_component(point, "x", index, owner)?
+            let y = tp_component(point, "y", index, owner)?
+            let z = tp_component(point, "z", index, owner)?
+            out.push([x, y, z])
+        }
+    } else {
+        if array.len() % 3u64 != 0u64 {
+            fail ba_shape.err("${key} must contain XYZ triples")
+        }
+        let i = 0u64
+        while i < array.len() {
+            out.push([
+                tp_float(array[i], key)?,
+                tp_float(array[i + 1u64], key)?,
+                tp_float(array[i + 2u64], key)?,
+            ])
+            i += 3u64
+        }
+    }
+    out
+}
+
+priv fn tp_parse_index(value: ba_shape.Value) -> u32 fails { ba_shape.ShapeError } {
+    let number = match value.as_f64() {
+        .Some(x) => x,
+        .None => fail ba_shape.err("indices must be non-negative integers"),
+    }
+    if !(std.f64.is_finite(number)
+        && std.f64.fract(number) == 0.0f64
+        && number >= 0.0f64
+        && number <= std.u32.MAX.to_f64()) {
+        fail ba_shape.err("indices must be non-negative integers")
+    }
+    number.to_u32()
+}
+
+priv fn tp_parse_triangles(value: ba_shape.Value, key: str) -> Vec<[u32; 3]> fails { ba_shape.ShapeError } {
+    let array = match value {
+        .Array(xs) => xs,
+        _ => fail ba_shape.err("${key} must be an array"),
+    }
+    if array.len() == 0u64 {
+        fail ba_shape.err("${key} must not be empty")
+    }
+    let out = Vec.new<[u32; 3]>()
+    if array[0].is_array() {
+        for index in 0u64..array.len() {
+            let item = array[index]
+            let face = match item {
+                .Array(fs) => fs,
+                _ => fail ba_shape.err("${key}[${index}] must be an array of indices"),
+            }
+            if face.len() < 3u64 {
+                fail ba_shape.err("${key}[${index}] must have at least 3 indices")
+            }
+            let polygon = Vec.with_capacity<u32>(face.len())
+            for fi in 0u64..face.len() {
+                polygon.push(tp_parse_index(face[fi])?)
+            }
+            let seen = Set.new<u32>()
+            let unique = true
+            for pi in 0u64..polygon.len() {
+                if !seen.insert(polygon[pi]) {
+                    unique = false
+                }
+            }
+            if !unique {
+                fail ba_shape.err("${key}[${index}] repeats a vertex index")
+            }
+            let j = 1u64
+            while j + 1u64 < polygon.len() {
+                out.push([polygon[0], polygon[j], polygon[j + 1u64]])
+                j += 1u64
+            }
+        }
+    } else {
+        if array.len() % 3u64 != 0u64 {
+            fail ba_shape.err("${key} must contain triangle triples")
+        }
+        let i = 0u64
+        while i < array.len() {
+            out.push([
+                tp_parse_index(array[i])?,
+                tp_parse_index(array[i + 1u64])?,
+                tp_parse_index(array[i + 2u64])?,
+            ])
+            i += 3u64
+        }
+    }
+    out
+}
+
+pub fn from_buffers(p: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let entries = match p {
+        .Object(es) => es,
+        _ => fail ba_shape.err("mesh.from_buffers expects an object"),
+    }
+    for e in entries {
+        match e.key {
+            "name" | "material" | "up_axis" | "positions" | "vertices" | "indices" | "faces" | "triangles" => {}
+            other => fail ba_shape.fallback("mesh.from_buffers option '${other}' is not supported natively"),
+        }
+    }
+
+    let pos_src = tp_non_null_entry(entries, "positions")
+    let vert_src = tp_non_null_entry(entries, "vertices")
+    let positions: Vec<[f32; 3]> = []
+    let source_key: str = ""
+    let source_value: ba_shape.Value = ba_shape.Value.null()
+    match pos_src {
+        .Some(v) => match vert_src {
+            .Some(_) => fail ba_shape.err("provide either positions or vertices, not both"),
+            .None => {
+                source_key = "positions"
+                source_value = v
+            }
+        },
+        .None => match vert_src {
+            .Some(v) => {
+                source_key = "vertices"
+                source_value = v
+            }
+            .None => fail ba_shape.err("mesh.from_buffers requires positions"),
+        },
+    }
+    positions = tp_parse_positions(source_value, source_key)?
+
+    let found_key: Option<str> = .None
+    let found_value: ba_shape.Value = ba_shape.Value.null()
+    let found_count = 0u64
+    for key in ["indices", "faces", "triangles"] {
+        let candidate = tp_non_null_entry(entries, key)
+        match candidate {
+            .Some(v) => {
+                found_count += 1u64
+                if found_count == 1u64 {
+                    found_key = .Some(key.clone())
+                    found_value = v
+                }
+            }
+            .None => {}
+        }
+    }
+    if found_count > 1u64 {
+        fail ba_shape.err("provide only one of indices, faces or triangles")
+    }
+    let indices: Vec<[u32; 3]> = []
+    match found_key {
+        .Some(key) => {
+            indices = tp_parse_triangles(found_value, key)?
+        }
+        .None => {
+            if positions.len() % 3u64 != 0u64 {
+                fail ba_shape.err("positions must contain XYZ triples when indices are omitted")
+            }
+            let count = positions.len() / 3u64
+            for triangle in 0u64..count {
+                let base = (triangle * 3u64).to_u32()
+                indices.push([base, base + 1u32, base + 2u32])
+            }
+        }
+    }
+
+    let vertex_count = positions.len()
+    for index in 0u64..indices.len() {
+        let triangle = indices[index]
+        if triangle[0].to_u64() >= vertex_count || triangle[1].to_u64() >= vertex_count || triangle[2].to_u64() >= vertex_count {
+            fail ba_shape.err("triangle ${index} has an index outside positions")
+        }
+        if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[2] == triangle[0] {
+            fail ba_shape.err("triangle ${index} has repeated vertex indices")
+        }
+    }
+
+    let up_axis = tp_entry_value(entries, "up_axis")
+    match up_axis {
+        .None => {}
+        .Some(axis_val) => match axis_val {
+            .Null => {}
+            .Str(axis) => {
+                if axis == "Z" {
+                } else if axis == "Y" {
+                    for pi in 0u64..positions.len() {
+                        let point = positions[pi]
+                        let x = point[0]
+                        let y = point[1]
+                        let z = point[2]
+                        positions[pi] = [x, -z, y]
+                    }
+                } else {
+                    fail ba_shape.err("up_axis must be \"Z\" or \"Y\"")
+                }
+            }
+            _ => fail ba_shape.err("up_axis must be \"Z\" or \"Y\""),
+        },
+    }
+
+    ba_shape.Geometry { positions: positions, indices: indices }
+}

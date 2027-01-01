@@ -1,0 +1,121 @@
+// Blender BLI_space_transform_from_matrices port with the exact evaluation order
+// used by the reference inverse and transform columns.
+namespace ba_eval_gpu
+
+priv fn spc_mat2_block(x: f32, y: f32, z: f32, w: f32) -> Mat2 {
+    Mat2 { x_axis: Vec2.new(x, z), y_axis: Vec2.new(y, w) }
+}
+
+priv fn spc_adj(v: Mat2) -> Mat2 {
+    spc_mat2_block(v.y_axis.y, -v.y_axis.x, -v.x_axis.y, v.x_axis.x)
+}
+
+priv fn spc_vec2_at(v: Vec2, i: u64) -> f32 {
+    if i == 0u64 { v.x } else { v.y }
+}
+
+priv fn spc_row(l: Mat2, r: Mat2, i: u64) -> Vec4 {
+    Vec4.new(
+        spc_vec2_at(l.x_axis, i),
+        spc_vec2_at(l.y_axis, i),
+        spc_vec2_at(r.x_axis, i),
+        spc_vec2_at(r.y_axis, i)
+    )
+}
+
+priv fn spc_column(inv: Mat4, c: Vec4) -> Vec4 {
+    let left = inv.x_axis.scale(c.x).add(inv.y_axis.scale(c.y))
+    let right = inv.z_axis.scale(c.z).add(inv.w_axis.scale(c.w))
+    left.add(right)
+}
+
+priv fn spc_inverse(m: Mat4) -> Mat4 {
+    let cols = Mat4.to_cols_array_2d(m)
+    let x = cols[0u64]
+    let y = cols[1u64]
+    let z = cols[2u64]
+    let w = cols[3u64]
+    let a = spc_mat2_block(x[0u64], x[1u64], y[0u64], y[1u64])
+    let b = spc_mat2_block(x[2u64], x[3u64], y[2u64], y[3u64])
+    let c = spc_mat2_block(z[0u64], z[1u64], w[0u64], w[1u64])
+    let d = spc_mat2_block(z[2u64], z[3u64], w[2u64], w[3u64])
+    let ab = spc_adj(a).mul(b)
+    let dc = spc_adj(d).mul(c)
+    let da = a.determinant()
+    let db = b.determinant()
+    let dc_det = c.determinant()
+    let dd = d.determinant()
+    let t1 = dc.x_axis.x * ab.x_axis.x + dc.y_axis.x * ab.x_axis.y
+    let t2 = dc.x_axis.y * ab.y_axis.x + dc.y_axis.y * ab.y_axis.y
+    let trace = t1 + t2
+    let scale = 1.0f32 / (da * dd + db * dc_det - trace)
+    let ia = spc_adj(a.scale(dd).sub(b.mul(dc))).scale(scale)
+    let ib = spc_adj(c.scale(db).sub(d.mul(spc_adj(ab)))).scale(scale)
+    let ic = spc_adj(b.scale(dc_det).sub(a.mul(spc_adj(dc)))).scale(scale)
+    let id = spc_adj(d.scale(da).sub(c.mul(ab))).scale(scale)
+    Mat4.from_cols(
+        spc_row(ia, ib, 0u64),
+        spc_row(ia, ib, 1u64),
+        spc_row(ic, id, 0u64),
+        spc_row(ic, id, 1u64)
+    )
+}
+
+pub fn TargetSpace.from_world(mesh: Mat4, target: Mat4) -> TargetSpace {
+    let inv = spc_inverse(target)
+    let to_target = Mat4.from_cols(
+        spc_column(inv, mesh.x_axis),
+        spc_column(inv, mesh.y_axis),
+        spc_column(inv, mesh.z_axis),
+        spc_column(inv, mesh.w_axis)
+    )
+    let to_mesh = spc_inverse(to_target)
+    let world_magnitude = mesh.w_axis.abs().max(target.w_axis.abs()).max_element()
+    TargetSpace { to_target, to_mesh, world_magnitude }
+}
+
+pub fn TargetSpace.from_pair(mesh: Mat4, target: Mat4) -> TargetSpace {
+    TargetSpace.from_world(mesh, target)
+}
+
+pub fn TargetSpace.from_mat4(to_mesh: Mat4) -> TargetSpace {
+    TargetSpace {
+        to_target: spc_inverse(to_mesh)
+        to_mesh
+        world_magnitude: 0.0f32
+    }
+}
+
+pub fn TargetSpace.new(to_mesh: Mat4) -> TargetSpace {
+    TargetSpace.from_mat4(to_mesh)
+}
+
+pub fn TargetSpace.to_target(s: TargetSpace) -> Mat4 {
+    s.to_target
+}
+
+pub fn TargetSpace.to_mesh(s: TargetSpace) -> Mat4 {
+    s.to_mesh
+}
+
+pub fn TargetSpace.world_magnitude(s: TargetSpace) -> f32 {
+    s.world_magnitude
+}
+
+pub fn TargetSpace.pack(space: TargetSpace) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(32u64)
+    let forward = Mat4.to_cols_array(space.to_target)
+    forward[15u64] = space.world_magnitude
+    let backward = Mat4.to_cols_array(space.to_mesh)
+    let i = 0u64
+    while i < 16u64 {
+        out.push(std.f32.to_bits(forward[i]))
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < 16u64 {
+        out.push(std.f32.to_bits(backward[j]))
+        j = j + 1u64
+    }
+    out
+}

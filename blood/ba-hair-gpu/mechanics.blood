@@ -1,0 +1,555 @@
+namespace ba_hair_gpu
+
+// Slipping circular fibres, SI units. The number of render children is not
+// the radius of a solid elastic rod. Multiplicity scales mass and rigidity
+// together, so it enters the interaction model, not the isolated response.
+
+priv fn mec_bounded(p: [f32; 3], limit: f32) -> bool {
+    std.f32.is_finite(p[0]) && std.f32.abs(p[0]) <= limit
+        && std.f32.is_finite(p[1]) && std.f32.abs(p[1]) <= limit
+        && std.f32.is_finite(p[2]) && std.f32.abs(p[2]) <= limit
+}
+
+priv fn mec_quat_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    let c = std.f32.cos(half)
+    [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+priv fn mec_d3_from_v3(p: [f32; 3]) -> [f64; 3] {
+    [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+}
+
+@derive(Copy)
+pub struct Fibre {
+    pub diameter: f64
+    pub young: f64
+    pub density: f64
+    pub poisson: f64
+}
+
+pub fn Fibre.default() -> Fibre {
+    Fibre {
+        diameter: 70.0e-6f64
+        young: 3.0e9f64
+        density: 1300.0f64
+        poisson: 0.35f64
+    }
+}
+
+pub fn Fibre.mass_per_metre(f: Fibre) -> f64 {
+    let d2 = f.diameter * f.diameter
+    f.density * std.f64.PI * d2 * 0.25f64
+}
+
+pub fn Fibre.ei(f: Fibre) -> f64 {
+    let d2 = f.diameter * f.diameter
+    let d4 = d2 * d2
+    f.young * std.f64.PI * d4 / 64.0f64
+}
+
+pub fn Fibre.gj(f: Fibre) -> f64 {
+    f.ei() / (1.0f64 + f.poisson)
+}
+
+pub fn Fibre.ea(f: Fibre) -> f64 {
+    let d2 = f.diameter * f.diameter
+    f.young * std.f64.PI * d2 / 4.0f64
+}
+
+pub fn Fibre.hinge(f: Fibre, length: f64) -> f64 {
+    0.55f64 * std.f64.sqrt(f.ei() * f.mass_per_metre() * 9.81f64 * length)
+}
+
+pub fn Fibre.validate(f: Fibre) fails { Error } {
+    if !(f.diameter >= 1.0e-5f64 && f.diameter <= 3.0e-4f64)
+        || !(f.young >= 1.0e7f64 && f.young <= 1.0e11f64)
+        || !(f.density >= 400.0f64 && f.density <= 3000.0f64)
+        || !(f.poisson >= 0.0f64 && f.poisson < 0.5f64)
+    {
+        fail err_invalid("invalid fibre diameter, modulus, density or Poisson ratio")
+    }
+}
+
+@derive(Copy)
+pub enum Binding {
+    /// Anchor point only. No moment.
+    Swivel
+    /// Band-local unit tangent and rotational stiffness (N m / rad).
+    Hinge { axis: [f32; 3], stiffness: f32 }
+    /// Fixed tangent at the boundary, not a fixed first segment.
+    Clamp { axis: [f32; 3] }
+}
+
+pub fn Binding.default() -> Binding {
+    Binding.Swivel
+}
+
+pub fn Binding.axis(b: Binding) -> [f32; 3] {
+    match b {
+        .Swivel => [0.0f32, 0.0f32, 0.0f32]
+        .Hinge { axis, .. } => axis
+        .Clamp { axis } => axis
+    }
+}
+
+pub fn Binding.rotational_stiffness(b: Binding, f: Fibre, first_length: f64) -> f64 {
+    let half = first_length / (2.0f64 * f.ei())
+    match b {
+        .Swivel => 0.0f64
+        .Hinge { stiffness, .. } => 1.0f64 / (half + 1.0f64 / stiffness.to_f64())
+        .Clamp { .. } => 1.0f64 / half
+    }
+}
+
+pub struct Rod {
+    /// Initial head-local points. Distinct from the intrinsic curvature.
+    pub points: Vec<[f32; 3]>
+    /// Rest tangents. Empty means a naturally straight shaft.
+    pub rest: Vec<[f32; 3]>
+    /// Additional intrinsic roll per edge, in radians (not absolute angles).
+    pub roll: Vec<f32>
+    pub binding: Binding
+    /// Physical fibres represented in crossflow.
+    pub population: f32
+    pub velocity: [f32; 3]
+}
+
+pub fn Rod.from_guide(g: Guide) -> Rod {
+    let points: Vec<[f32; 3]> = Vec.with_capacity(33u64)
+    for i in 0u64..33u64 {
+        points.push(g.points[i])
+    }
+    let rest: Vec<[f32; 3]> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        rest.push(v3_normalize(v3_sub(g.points[i + 1u64], g.points[i])))
+    }
+    let roll: Vec<f32> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        roll.push(g.roll[i])
+    }
+    Rod {
+        points: points
+        rest: rest
+        roll: roll
+        binding: Binding.Swivel
+        population: 1.0f32
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn Rod.straight(move points: Vec<[f32; 3]>) -> Rod {
+    Rod {
+        points: points
+        rest: Vec.new<[f32; 3]>()
+        roll: Vec.new<f32>()
+        binding: Binding.Swivel
+        population: 1.0f32
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn Rod.lengths(r: Rod) -> Vec<f64> {
+    let n = r.points.len()
+    let cap = if n > 0u64 { n - 1u64 } else { 0u64 }
+    let out: Vec<f64> = Vec.with_capacity(cap)
+    if n >= 2u64 {
+        for i in 0u64..n - 1u64 {
+            let a = mec_d3_from_v3(r.points[i])
+            let b = mec_d3_from_v3(r.points[i + 1u64])
+            out.push(d3_len(d3_sub(b, a)))
+        }
+    }
+    out
+}
+
+pub fn Rod.validate(r: Rod) fails { Error } {
+    let n = r.points.len()
+    let bad = !(n == 17u64 || n == 33u64 || n == 65u64 || n == 129u64)
+    for i in 0u64..n {
+        if !mec_bounded(r.points[i], 4.0f32) {
+            bad = true
+        }
+    }
+    let lens = r.lengths()
+    for i in 0u64..lens.len() {
+        let x = lens[i]
+        if !(x >= 0.0001f64 && x <= 0.25f64) {
+            bad = true
+        }
+    }
+    if r.rest.len() != 0u64 {
+        if r.rest.len() + 1u64 != n {
+            bad = true
+        }
+        for i in 0u64..r.rest.len() {
+            let l2 = v3_len_sq(r.rest[i])
+            if !(l2 >= 0.999f32 && l2 <= 1.001f32) {
+                bad = true
+            }
+        }
+    }
+    if r.roll.len() != 0u64 {
+        if r.roll.len() + 1u64 != n {
+            bad = true
+        }
+        for i in 0u64..r.roll.len() {
+            let roll = r.roll[i]
+            if !std.f32.is_finite(roll) || std.f32.abs(roll) > std.f32.PI {
+                bad = true
+            }
+        }
+    }
+    if !(r.population >= 0.01f32 && r.population <= 100000.0f32) {
+        bad = true
+    }
+    if !mec_bounded(r.velocity, 150.0f32) {
+        bad = true
+    }
+    if bad {
+        fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity")
+    }
+    match r.binding {
+        .Swivel => {}
+        .Hinge { axis, stiffness } => {
+            let n2 = v3_len_sq(axis)
+            if !(n2 >= 0.999f32 && n2 <= 1.001f32) {
+                fail err_invalid("unit boundary axis required")
+            }
+            if !(stiffness >= 0.0f32 && stiffness <= 0.01f32) {
+                fail err_invalid("invalid hinge")
+            }
+        }
+        .Clamp { axis } => {
+            let n2 = v3_len_sq(axis)
+            if !(n2 >= 0.999f32 && n2 <= 1.001f32) {
+                fail err_invalid("unit boundary axis required")
+            }
+        }
+    }
+}
+
+/// The roll of a circular shaft is quasistatic. Balance the end torque
+/// across *each* element; do not wrap its accumulated angle at a full turn.
+pub fn axial_phase(rod: Rod, f: Fibre, end_torque: f64) -> Vec<f64> {
+    let phi = 0.0f64
+    let lens = rod.lengths()
+    let out: Vec<f64> = Vec.with_capacity(lens.len())
+    for i in 0u64..lens.len() {
+        let l = lens[i]
+        let roll_f = if i < rod.roll.len() { rod.roll[i] } else { 0.0f32 }
+        phi += roll_f.to_f64() + l * end_torque / f.gj()
+        out.push(phi)
+    }
+    out
+}
+
+/// Smallest swing, with an explicit material-normal continuation at a reversal.
+/// The result maps the previous +Z onto t and preserves the transverse frame.
+pub fn transport(prev: [f32; 4], t: [f32; 3]) -> [f32; 4] {
+    let z = q_mul_v3(prev, [0.0f32, 0.0f32, 1.0f32])
+    let axis = v3_cross(z, t)
+    let d = v3_dot(z, t)
+    let r: [f32; 4] = if v3_len_sq(axis) > 1.0e-14f32 {
+        mec_quat_from_axis_angle(v3_normalize(axis), std.f32.atan2(v3_len(axis), d))
+    } else if d < 0.0f32 {
+        mec_quat_from_axis_angle(q_mul_v3(prev, [1.0f32, 0.0f32, 0.0f32]), std.f32.PI)
+    } else {
+        q_identity()
+    }
+    let q = q_norm(q_mul(r, prev))
+    if q_dot(q, prev) < 0.0f32 { q_neg(q) } else { q }
+}
+
+pub fn directors(points: [[f32; 3]], root: [f32; 4], phase: [f64]) -> Vec<[f32; 4]> fails { Error } {
+    if points.len() != phase.len() + 1u64
+        || !(std.f32.abs(q_len2(root) - 1.0f32) <= 2.0e-4f32)
+    {
+        fail err_invalid("invalid director shape")
+    }
+    let bishop = root
+    let out: Vec<[f32; 4]> = Vec.with_capacity(phase.len())
+    for i in 0u64..phase.len() {
+        let d = v3_sub(points[i + 1u64], points[i])
+        let len = v3_len(d)
+        let inv = 1.0f32 / len
+        if !(std.f32.is_finite(inv) && inv > 0.0f32) {
+            fail err_invalid("degenerate tangent")
+        }
+        let t = v3_scale(d, inv)
+        let roll = phase[i]
+        if !std.f64.is_finite(roll) {
+            fail err_invalid("non-finite twist")
+        }
+        bishop = transport(bishop, t)
+        let rot = q_from_rot_z(roll.to_f32())
+        out.push(q_norm(q_mul(bishop, rot)))
+    }
+    out
+}
+
+/// Integrate transported *edge* detail, not world-space offsets. Equivalent
+/// to a per-curve prefix sum of R_current R_rest^T e_child in Geometry Nodes.
+pub fn follow(root: [f32; 3], edges: [[f32; 3]], rotations: [[f32; 4]]) -> Vec<[f32; 3]> fails { Error } {
+    if edges.len() != rotations.len() || !v3_is_finite(root) {
+        fail err_invalid("bad follower")
+    }
+    let p = root
+    let out: Vec<[f32; 3]> = Vec.with_capacity(edges.len() + 1u64)
+    out.push(p)
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        let q = rotations[i]
+        if !v3_is_finite(e) || !(std.f32.abs(q_len2(q) - 1.0f32) <= 2.0e-4f32) {
+            fail err_invalid("bad follower frame")
+        }
+        p = v3_add(p, q_mul_v3(q, e))
+        out.push(p)
+    }
+    out
+}
+
+pub struct Settings {
+    pub fps: f32
+    pub substeps: u32
+    /// Maximum number of nonlinear length/contact iterations per substep.
+    pub iterations: u32
+    pub fibre: Fibre
+    pub gravity: [f32; 3]
+    pub tip_force: [f32; 3]
+    pub end_torque: f64
+    /// Relative viscous relaxation rate (s^-1).
+    pub viscosity: f32
+    pub air_density: f32
+    pub cross_drag: f32
+    pub axial_drag: f32
+    /// Fractional external exposure, additionally attenuated by local optical depth.
+    pub exposure: f32
+    pub friction: f32
+    pub kinetic: f32
+    pub margin: f32
+    pub elastic: bool
+    pub coupling: f32
+    pub pressure: f32
+    pub pitch: f32
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        fps: 24.0f32
+        substeps: 8u32
+        iterations: 6u32
+        fibre: Fibre.default()
+        gravity: [0.0f32, 0.0f32, -9.81f32]
+        tip_force: [0.0f32, 0.0f32, 0.0f32]
+        end_torque: 0.0f64
+        viscosity: 1.7f32
+        air_density: 1.2f32
+        cross_drag: 1.2f32
+        axial_drag: 0.06f32
+        exposure: 1.0f32
+        friction: 0.30f32
+        kinetic: 0.20f32
+        margin: 0.0018f32
+        elastic: false
+        coupling: 0.0f32
+        pressure: 0.0f32
+        pitch: 0.012f32
+    }
+}
+
+pub fn Settings.validate(s: Settings) fails { Error } {
+    let fibre = s.fibre
+    fibre.validate()?
+    if !std.f32.is_finite(s.fps)
+        || s.fps <= 0.0f32
+        || s.substeps < 1u32
+        || s.iterations < 1u32
+        || !mec_bounded(s.gravity, 200.0f32)
+        || !mec_bounded(s.tip_force, 0.1f32)
+        || !std.f64.is_finite(s.end_torque)
+        || std.f64.abs(s.end_torque) > 0.01f64
+        || !(s.viscosity >= 0.0f32 && s.viscosity <= 100.0f32)
+        || !(s.air_density >= 0.0f32 && s.air_density <= 10.0f32)
+        || !(s.cross_drag >= 0.0f32 && s.cross_drag <= 10.0f32)
+        || !(s.axial_drag >= 0.0f32 && s.axial_drag <= 10.0f32)
+        || !(s.exposure >= 0.0f32 && s.exposure <= 1.0f32)
+        || !(s.friction >= 0.0f32 && s.friction <= 2.0f32)
+        || !(s.kinetic >= 0.0f32 && s.kinetic <= s.friction)
+        || !(s.margin >= 0.0f32 && s.margin <= 0.05f32)
+        || !(s.coupling >= 0.0f32 && s.coupling <= 200.0f32)
+        || !(s.pressure >= 0.0f32 && s.pressure <= 500.0f32)
+        || !(s.pitch >= 0.004f32 && s.pitch <= 0.12f32)
+    {
+        fail err_invalid("invalid clock, material or contact settings")
+    }
+}
+
+pub fn shelter(optical_depth: f64) -> f64 {
+    if optical_depth == 0.0f64 {
+        1.0f64
+    } else {
+        -std.f64.expm1(-optical_depth) / optical_depth
+    }
+}
+
+pub fn drag_force(
+    s: Settings,
+    relative: [f64; 3],
+    tangent: [f64; 3],
+    length: f64,
+    population: f64,
+    depth: f64,
+) -> [f64; 3] {
+    let a = d3_scale(tangent, d3_dot(tangent, relative))
+    let b = d3_sub(relative, a)
+    let drag_a = d3_scale(a, d3_len(a) * s.axial_drag.to_f64())
+    let drag_b = d3_scale(b, d3_len(b) * s.cross_drag.to_f64())
+    let coeff = 0.5f64
+        * s.air_density.to_f64()
+        * s.fibre.diameter
+        * length
+        * population
+        * s.exposure.to_f64()
+        * shelter(depth)
+    d3_scale(d3_add(drag_a, drag_b), coeff)
+}
+
+pub fn implicit_slip(u: f64, h: f64, beta: f64) -> f64 {
+    2.0f64 * u / (1.0f64 + std.f64.sqrt(1.0f64 + 4.0f64 * h * beta * std.f64.abs(u)))
+}
+
+/// Exact block elimination of the compliant bending subsystem:
+/// x = (M+h² Jᵀ diag(EI/L) J)^-1 (M y+h² Jᵀ diag(EI/L) C⁰).
+/// C_i=e_i/l_i-e_{i-1}/l_{i-1} is the chordal curvature increment. This
+/// is equivalent (Woodbury) to solving the full coupled XPBD multiplier
+/// system J M^-1 Jᵀ + diag(L/EI)/h². Boundary x0 is eliminated. Precompute
+/// in f64 so a short hinge does not require hundreds of local iterations.
+pub struct Bending {
+    pub mass: Vec<f64>
+    pub inverse: Vec<f64>
+    pub influence: Vec<f64>
+    pub hinge: f64
+    pub lengths: Vec<f64>
+}
+
+pub fn Bending.new(rod: Rod, s: Settings) -> Bending fails { Error } {
+    rod.validate()?
+    s.validate()?
+    let l = rod.lengths()
+    let n = l.len()
+    let f = s.fibre
+    let h = 1.0f64 / (s.fps * s.substeps.to_f32()).to_f64()
+    let mass: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let next = if i + 1u64 < n { l[i + 1u64] } else { 0.0f64 }
+        mass.push(0.5f64 * f.mass_per_metre() * (l[i] + next))
+    }
+    let count = n * n
+    let a: Vec<f64> = Vec.filled(count, 0.0f64)
+    let inv: Vec<f64> = Vec.filled(count, 0.0f64)
+    let binding = rod.binding
+    let kh = binding.rotational_stiffness(f, l[0u64])
+    let op: Vec<f64> = Vec.filled(count, 0.0f64)
+    for i in 0u64..n {
+        a[i * n + i] += mass[i]
+        inv[i * n + i] = 1.0f64
+        let stiff = if i == 0u64 {
+            kh
+        } else {
+            2.0f64 * f.ei() / (l[i] + l[i - 1u64])
+        }
+        let row_i: [u64; 3] = [i, 0u64, 0u64]
+        let row_x: [f64; 3] = [1.0f64 / l[i], 0.0f64, 0.0f64]
+        if i > 0u64 {
+            row_i[1u64] = i - 1u64
+            row_x[1u64] = -1.0f64 / l[i] - 1.0f64 / l[i - 1u64]
+        }
+        if i > 1u64 {
+            row_i[2u64] = i - 2u64
+            row_x[2u64] = 1.0f64 / l[i - 1u64]
+        }
+        for r in 0u64..3u64 {
+            let j = row_i[r]
+            let x = row_x[r]
+            op[j * n + i] += x * h * h * stiff
+            for c in 0u64..3u64 {
+                let k = row_i[c]
+                let y = row_x[c]
+                a[j * n + k] += x * y * h * h * stiff
+            }
+        }
+    }
+    // Symmetric positive definite, no pivot permutation necessary.
+    for j in 0u64..n {
+        let diag = a[j * n + j]
+        if !std.f64.is_finite(diag) || diag <= 0.0f64 {
+            fail err_invalid("ill-conditioned bending matrix")
+        }
+        for k in 0u64..n {
+            a[j * n + k] /= diag
+            inv[j * n + k] /= diag
+        }
+        for i in 0u64..n {
+            if i != j {
+                let w = a[i * n + j]
+                if w != 0.0f64 {
+                    for k in 0u64..n {
+                        a[i * n + k] -= w * a[j * n + k]
+                        inv[i * n + k] -= w * inv[j * n + k]
+                    }
+                }
+            }
+        }
+    }
+    let inf: Vec<f64> = Vec.filled(count, 0.0f64)
+    for i in 0u64..n {
+        for j in 0u64..n {
+            let start = if j >= 2u64 { j - 2u64 } else { 0u64 }
+            for k in start..=j {
+                inf[i * n + j] += inv[i * n + k] * op[k * n + j]
+            }
+        }
+        for j in 0u64..n {
+            inv[i * n + j] *= mass[j]
+        }
+    }
+    Bending {
+        mass: mass
+        inverse: inv
+        influence: inf
+        hinge: kh
+        lengths: l
+    }
+}
+
+/// A closed two-population stencil, including its reaction. Used to
+/// calibrate viscosity against the conservative grid limit.
+pub fn exchange(
+    a: ([f64; 3], f64),
+    b: ([f64; 3], f64),
+    rate: f64,
+    h: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let total = a.1 + b.1
+    let num = d3_add(d3_scale(a.0, a.1), d3_scale(b.0, b.1))
+    let mean = d3_div(num, d3_splat(total))
+    let blend = -std.f64.expm1(-rate * h)
+    let one_minus = 1.0f64 - blend
+    (
+        d3_add(d3_scale(a.0, one_minus), d3_scale(mean, blend)),
+        d3_add(d3_scale(b.0, one_minus), d3_scale(mean, blend)),
+    )
+}
+
+/// Loading envelope for an elliptical band with half axes a and b.
+pub fn aperture(offset: [f64; 2], half: [f64; 2], radius: f64) -> bool {
+    if !std.f64.is_finite(radius) || radius < 0.0f64
+        || !(std.f64.is_finite(half[0]) && half[0] > radius)
+        || !(std.f64.is_finite(half[1]) && half[1] > radius)
+    {
+        return false
+    }
+    std.f64.hypot(offset[0] / (half[0] - radius), offset[1] / (half[1] - radius)) <= 1.0f64
+}

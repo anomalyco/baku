@@ -1,0 +1,3976 @@
+// SPDX-License-Identifier: MIT
+// Cloth, soft-body, rigid-body, hair/fur geometry diagnostics and raw buffer
+// dynamics exported through the pure-Blood ba_ffi ABI. Port of
+// crates/ba-ffi/src/dynamics.rs.
+namespace ba_ffi
+
+priv const dynamics_HAIR_GROOM_V1_SIZE: u32 = 144u32
+priv const dynamics_HAIR_GROOM_V2_SIZE: u32 = 164u32
+priv const dynamics_HAIR_GROOM_SIZE: u32 = 176u32
+priv const dynamics_HAIR_RAW_INPUT_V1_SIZE: u32 = 224u32
+priv const dynamics_HAIR_RAW_INPUT_SIZE: u32 = 256u32
+priv const dynamics_DEFAULT_HAIR_RADIUS: f32 = 35e-6f32
+priv const dynamics_MESH_PENETRATION_DEPTH: f32 = 0.025f32
+priv const dynamics_HAIR_RAW_ALL_FLAGS: u32 = 15u32
+priv const dynamics_TAU_F32: f32 = 6.2831853f32
+
+// ---- Small private value structs ----
+
+@derive(Copy)
+priv struct dynamics_RigidFrame {
+    pub origin: [f32; 3],
+    pub rotation: [f32; 4],
+}
+
+@derive(Copy)
+priv struct dynamics_Aabb {
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub valid: bool,
+}
+
+@derive(Copy)
+priv struct dynamics_GroomSettings {
+    pub fps: f32,
+    pub substeps: u32,
+    pub iterations: u32,
+    pub gravity: [f32; 3],
+    pub wind: [f32; 3],
+    pub density: f32,
+    pub gravity_compensation: bool,
+    pub contact_radius: f32,
+    pub double_sided: bool,
+}
+
+@derive(Copy)
+priv struct dynamics_SettleParams {
+    pub max_steps: u32,
+    pub dt: f32,
+    pub tolerance: f32,
+    pub damping: f32,
+}
+
+priv struct dynamics_MeshCollider {
+    pub prev: Vec<[f32; 3]>,
+    pub curr: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub tris: Vec<[u32; 3]>,
+    pub flags: Vec<u32>,
+    pub max_depth: f32,
+}
+
+priv struct dynamics_RawHair {
+    pub flags: u32,
+    pub offsets: Vec<u32>,
+    pub strand_count: u64,
+    pub point_count: u64,
+    pub rest: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub clump_ids: Vec<u32>,
+    pub part_ids: Vec<u32>,
+    pub stiffness_scale: Vec<f32>,
+    pub rest_darboux: Vec<[f32; 3]>,
+    pub initial_positions: Option<Vec<[f32; 3]>>,
+    pub initial_velocities: Option<Vec<[f32; 3]>>,
+    pub initial_orientations: Option<Vec<[f32; 4]>>,
+    pub out_orientations: u64,
+    pub out_rest_darboux: u64,
+    pub prev_rigid: dynamics_RigidFrame,
+    pub curr_rigid: dynamics_RigidFrame,
+    pub skin_verts: Option<Vec<[f32; 3]>>,
+    pub skin_prev_verts: Option<Vec<[f32; 3]>>,
+    pub skin_tris: Option<Vec<[u32; 3]>>,
+    pub skin_clamp: Option<dynamics_MeshCollider>,
+    pub colliders_mesh: Option<dynamics_MeshCollider>,
+    pub sphere_count: u64,
+    pub capsule_count: u64,
+}
+
+priv struct dynamics_FurLayer {
+    pub kind: u32,
+    pub count: u32,
+    pub segments: u32,
+    pub max_guides: u32,
+    pub length_scale: f32,
+    pub length_jitter: f32,
+    pub root_radius: f32,
+    pub tip_radius: f32,
+    pub taper_power: f32,
+    pub clump: f32,
+    pub clump_power: f32,
+    pub curl_amplitude: f32,
+    pub curl_frequency: f32,
+    pub kink_amplitude: f32,
+    pub kink_frequency: f32,
+    pub frizz: f32,
+    pub seed: u64,
+}
+
+priv struct dynamics_ChildCurves {
+    pub offsets: Vec<u32>,
+    pub points: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub surface_uv: Vec<[f32; 2]>,
+    pub layer_ids: Vec<u32>,
+    pub random: Vec<f32>,
+}
+
+@derive(Copy)
+priv enum dynamics_CullMode {
+    None,
+    Settle { gravity: [f32; 3], dt: f32, steps: u32, contact_radius: f32 },
+    Step { gravity: [f32; 3], dt: f32, frames: u32, contact_radius: f32 },
+}
+
+// ---- General helpers ----
+
+priv fn dynamics_vec3(v: [f32; 3]) -> Vec3 {
+    Vec3.new(v[0u64], v[1u64], v[2u64])
+}
+
+priv fn dynamics_arr3(v: Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+priv fn dynamics_safe_unit(v: Vec3, fallback: Vec3) -> Vec3 {
+    let d2 = v.len_sq()
+    if d2 > 1e-18f32 {
+        let inv = 1.0f32 / std.f32.sqrt(d2)
+        v.scale(inv)
+    } else {
+        fallback
+    }
+}
+
+priv fn dynamics_finite3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+priv fn dynamics_sanitize3(v: [f32; 3]) -> Vec3 {
+    let x = if std.f32.is_finite(v[0u64]) { v[0u64] } else { 0.0f32 }
+    let y = if std.f32.is_finite(v[1u64]) { v[1u64] } else { 0.0f32 }
+    let z = if std.f32.is_finite(v[2u64]) { v[2u64] } else { 0.0f32 }
+    Vec3.new(x, y, z)
+}
+
+priv fn dynamics_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn dynamics_combine_force_fields(
+    fields: [BaForceField],
+    base_gravity: [f32; 3],
+    base_wind: [f32; 3],
+    frame: u32,
+) -> ([f32; 3], [f32; 3], f32) {
+    let gravity = dynamics_vec3(base_gravity)
+    let wind = dynamics_vec3(base_wind)
+    let vortex: f32 = 0.0f32
+    let t = frame.to_f32() * 0.17f32
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let dir = dynamics_vec3(f.direction)
+        if f.kind == BA_FORCE_WIND {
+            let d = if dir.len_sq() > 1e-8f32 { dir.normalize_or(Vec3.unit_x()) } else { Vec3.unit_x() }
+            wind = wind.add(d.scale(f.strength))
+        } else if f.kind == BA_FORCE_GRAVITY {
+            let d = if dir.len_sq() > 1e-8f32 {
+                dir.normalize_or(Vec3.neg(Vec3.unit_z()))
+            } else {
+                Vec3.neg(Vec3.unit_z())
+            }
+            gravity = gravity.add(d.scale(f.strength))
+        } else if f.kind == BA_FORCE_TURBULENCE {
+            let freq = std.f32.max(f.noise_scale, 0.1f32)
+            let turb = Vec3.new(
+                std.f32.sin(t * freq + f.origin[0u64]),
+                std.f32.cos(t * freq * 1.37f32 + f.origin[1u64] + 1.1f32),
+                std.f32.sin(t * freq * 0.83f32 + f.origin[2u64] + 2.3f32),
+            )
+            wind = wind.add(turb.scale(f.strength))
+        } else if f.kind == BA_FORCE_VORTEX {
+            vortex = vortex + f.strength
+        }
+    }
+    ([gravity.x, gravity.y, gravity.z], [wind.x, wind.y, wind.z], vortex)
+}
+
+priv fn dynamics_read_vec3_list(addr: u64, count: u64) -> Vec<[f32; 3]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 12u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 12u64
+        out.push([
+            raw_read_f32(base),
+            raw_read_f32(base + 4u64),
+            raw_read_f32(base + 8u64),
+        ])
+    }
+    out
+}
+
+priv fn dynamics_read_vec4_list(addr: u64, count: u64) -> Vec<[f32; 4]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 16u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 16u64
+        out.push([
+            raw_read_f32(base),
+            raw_read_f32(base + 4u64),
+            raw_read_f32(base + 8u64),
+            raw_read_f32(base + 12u64),
+        ])
+    }
+    out
+}
+
+priv fn dynamics_read_vec2_list(addr: u64, count: u64) -> Vec<[f32; 2]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 8u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 2]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 8u64
+        out.push([raw_read_f32(base), raw_read_f32(base + 4u64)])
+    }
+    out
+}
+
+priv fn dynamics_read_f32_flat(addr: u64, count: u64) -> Vec<f32> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 4u64, 4u64)?
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        out.push(raw_read_f32(addr + i * 4u64))
+    }
+    out
+}
+
+priv fn dynamics_read_u32_triples(addr: u64, count: u64) -> Vec<[u32; 3]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 12u64, 4u64)?
+    let out = Vec.with_capacity<[u32; 3]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 12u64
+        out.push([
+            raw_read_u32(base),
+            raw_read_u32(base + 4u64),
+            raw_read_u32(base + 8u64),
+        ])
+    }
+    out
+}
+
+priv fn dynamics_read_hair_groom(addr: u64) -> BaHairGroom needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 4u64)?
+    let sz = raw_read_u32(addr)
+    if sz == 0u32 || sz == dynamics_HAIR_GROOM_SIZE {
+        return read_BaHairGroom(addr)?
+    }
+    if sz != dynamics_HAIR_GROOM_V1_SIZE && sz != dynamics_HAIR_GROOM_V2_SIZE {
+        fail err_invalid("BaHairGroom struct_size mismatch")
+    }
+    let out = dynamics_default_groom_cfg()
+    out.struct_size = dynamics_HAIR_GROOM_SIZE
+    out.frames = raw_read_u32(addr + 4u64)
+    out.fps = raw_read_f32(addr + 8u64)
+    out.substeps = raw_read_u32(addr + 12u64)
+    out.iterations = raw_read_u32(addr + 16u64)
+    out.gravity = [raw_read_f32(addr + 20u64), raw_read_f32(addr + 24u64), raw_read_f32(addr + 28u64)]
+    out.wind = [raw_read_f32(addr + 32u64), raw_read_f32(addr + 36u64), raw_read_f32(addr + 40u64)]
+    out.wind_turbulence = raw_read_f32(addr + 44u64)
+    out.wind_frequency = raw_read_f32(addr + 48u64)
+    out.wind_speed = raw_read_f32(addr + 52u64)
+    out.bend_compliance = raw_read_f32(addr + 56u64)
+    out.twist_compliance = raw_read_f32(addr + 60u64)
+    out.root_stiffness = raw_read_f32(addr + 64u64)
+    out.stiffness_taper = raw_read_f32(addr + 68u64)
+    out.damping = raw_read_f32(addr + 72u64)
+    out.angular_damping = raw_read_f32(addr + 76u64)
+    out.air_density = raw_read_f32(addr + 80u64)
+    out.normal_drag = raw_read_f32(addr + 84u64)
+    out.tangent_drag = raw_read_f32(addr + 88u64)
+    out.density = raw_read_f32(addr + 92u64)
+    out.margin = raw_read_f32(addr + 96u64)
+    out.static_friction = raw_read_f32(addr + 100u64)
+    out.kinetic_friction = raw_read_f32(addr + 104u64)
+    out.cell_size = raw_read_f32(addr + 108u64)
+    out.repulsion = raw_read_f32(addr + 112u64)
+    out.target_density = raw_read_f32(addr + 116u64)
+    out.inter_friction = raw_read_f32(addr + 120u64)
+    out.clump = raw_read_f32(addr + 124u64)
+    out.cohesion = raw_read_f32(addr + 128u64)
+    out.settle_steps = raw_read_u32(addr + 132u64)
+    out.settle_tol = raw_read_f32(addr + 136u64)
+    out.double_sided = raw_read_u32(addr + 140u64)
+    if sz >= dynamics_HAIR_GROOM_V2_SIZE {
+        out.young_modulus = raw_read_f32(addr + 144u64)
+        out.poisson = raw_read_f32(addr + 148u64)
+        out.gravity_compensation = raw_read_u32(addr + 152u64)
+        out.self_contact = raw_read_u32(addr + 156u64)
+        out.contact_radius = raw_read_f32(addr + 160u64)
+    }
+    out
+}
+
+priv fn dynamics_default_groom_cfg() -> BaHairGroom {
+    BaHairGroom {
+        struct_size: dynamics_HAIR_GROOM_SIZE,
+        frames: 1u32,
+        fps: 24.0f32,
+        substeps: 8u32,
+        iterations: 6u32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+        wind_turbulence: 0.0f32,
+        wind_frequency: 2.5f32,
+        wind_speed: 3.0f32,
+        bend_compliance: 2e-3f32,
+        twist_compliance: 2e-3f32,
+        root_stiffness: 0.35f32,
+        stiffness_taper: 0.35f32,
+        damping: 1.5f32,
+        angular_damping: 2.5f32,
+        air_density: 1.2f32,
+        normal_drag: 1.2f32,
+        tangent_drag: 0.06f32,
+        density: 1300.0f32,
+        margin: 0.001f32,
+        static_friction: 0.35f32,
+        kinetic_friction: 0.22f32,
+        cell_size: 0.015f32,
+        repulsion: 0.0f32,
+        target_density: 1.0f32,
+        inter_friction: 0.0f32,
+        clump: 0.0f32,
+        cohesion: 0.0f32,
+        settle_steps: 0u32,
+        settle_tol: 1e-4f32,
+        double_sided: 0u32,
+        young_modulus: 0.0f32,
+        poisson: 0.35f32,
+        gravity_compensation: 0u32,
+        self_contact: 0u32,
+        contact_radius: 0.0f32,
+        styled_gravity: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn dynamics_read_hair_raw_input(addr: u64) -> BaHairRawInput needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 8u64)?
+    let sz = raw_read_u32(addr)
+    if sz == 0u32 || sz == dynamics_HAIR_RAW_INPUT_SIZE {
+        return read_BaHairRawInput(addr)?
+    }
+    if sz != dynamics_HAIR_RAW_INPUT_V1_SIZE {
+        fail err_invalid("BaHairRawInput struct_size mismatch")
+    }
+    let out = BaHairRawInput {
+        struct_size: dynamics_HAIR_RAW_INPUT_SIZE,
+        flags: raw_read_u32(addr + 4u64),
+        offsets: raw_read_u64(addr + 8u64),
+        strand_count: raw_read_u64(addr + 16u64),
+        rest_positions: raw_read_u64(addr + 24u64),
+        initial_positions: raw_read_u64(addr + 32u64),
+        initial_velocities: raw_read_u64(addr + 40u64),
+        radii: raw_read_u64(addr + 48u64),
+        point_count: raw_read_u64(addr + 56u64),
+        clump_ids: raw_read_u64(addr + 64u64),
+        part_ids: raw_read_u64(addr + 72u64),
+        stiffness_scale: raw_read_u64(addr + 80u64),
+        prev_rigid: raw_read_u64(addr + 88u64),
+        curr_rigid: raw_read_u64(addr + 96u64),
+        skin_verts: raw_read_u64(addr + 104u64),
+        skin_prev_verts: raw_read_u64(addr + 112u64),
+        skin_vert_count: raw_read_u64(addr + 120u64),
+        skin_tris: raw_read_u64(addr + 128u64),
+        skin_tri_count: raw_read_u64(addr + 136u64),
+        spheres: raw_read_u64(addr + 144u64),
+        sphere_count: raw_read_u64(addr + 152u64),
+        capsules: raw_read_u64(addr + 160u64),
+        capsule_count: raw_read_u64(addr + 168u64),
+        collider_verts: raw_read_u64(addr + 176u64),
+        collider_prev_verts: raw_read_u64(addr + 184u64),
+        collider_vert_count: raw_read_u64(addr + 192u64),
+        collider_tris: raw_read_u64(addr + 200u64),
+        collider_tri_count: raw_read_u64(addr + 208u64),
+        collider_tri_flags: raw_read_u64(addr + 216u64),
+        rest_darboux: 0u64,
+        initial_orientations: 0u64,
+        out_orientations: 0u64,
+        out_rest_darboux: 0u64,
+    }
+    out
+}
+
+// ---- Groom configuration validation ----
+
+priv fn dynamics_groom_settings(cfg: BaHairGroom) -> dynamics_GroomSettings fails { FfiError } {
+    if cfg.struct_size != 0u32 && cfg.struct_size != dynamics_HAIR_GROOM_SIZE {
+        fail err_invalid("BaHairGroom struct_size mismatch")
+    }
+    if cfg.double_sided > 1u32 {
+        fail err_invalid("BaHairGroom double_sided must be 0 or 1")
+    }
+    if cfg.gravity_compensation > 1u32 {
+        fail err_invalid("BaHairGroom gravity_compensation must be 0 or 1")
+    }
+    if cfg.self_contact > 1u32 {
+        fail err_invalid("BaHairGroom self_contact must be 0 or 1")
+    }
+    let fps = if cfg.fps == 0.0f32 { 24.0f32 } else { cfg.fps }
+    let substeps = if cfg.substeps == 0u32 { 1u32 } else { cfg.substeps }
+    let iterations = if cfg.iterations == 0u32 { 1u32 } else { cfg.iterations }
+    let density = if cfg.density == 0.0f32 { 1300.0f32 } else { cfg.density }
+    let cell_size = if cfg.cell_size == 0.0f32 { 0.015f32 } else { cfg.cell_size }
+    if !std.f32.is_finite(fps) || fps <= 0.0f32
+        || !dynamics_finite3(cfg.gravity)
+        || !dynamics_finite3(cfg.wind)
+        || !dynamics_finite3(cfg.styled_gravity)
+        || !std.f32.is_finite(cfg.wind_turbulence) || cfg.wind_turbulence < 0.0f32
+        || !std.f32.is_finite(cfg.wind_frequency) || cfg.wind_frequency < 0.0f32
+        || !std.f32.is_finite(cfg.wind_speed)
+        || !std.f32.is_finite(cfg.bend_compliance) || cfg.bend_compliance < 0.0f32
+        || !std.f32.is_finite(cfg.twist_compliance) || cfg.twist_compliance < 0.0f32
+        || !std.f32.is_finite(cfg.root_stiffness)
+        || cfg.root_stiffness < 0.0f32 || cfg.root_stiffness > 1.0f32
+        || !std.f32.is_finite(cfg.stiffness_taper) || cfg.stiffness_taper < 0.0f32
+        || !std.f32.is_finite(cfg.damping) || cfg.damping < 0.0f32
+        || !std.f32.is_finite(cfg.angular_damping) || cfg.angular_damping < 0.0f32
+        || !std.f32.is_finite(cfg.air_density) || cfg.air_density < 0.0f32
+        || !std.f32.is_finite(cfg.normal_drag) || cfg.normal_drag < 0.0f32
+        || !std.f32.is_finite(cfg.tangent_drag) || cfg.tangent_drag < 0.0f32
+        || !std.f32.is_finite(density) || density <= 0.0f32
+        || !std.f32.is_finite(cfg.margin) || cfg.margin < 0.0f32
+        || !std.f32.is_finite(cfg.static_friction) || cfg.static_friction < 0.0f32
+        || !std.f32.is_finite(cfg.kinetic_friction) || cfg.kinetic_friction < 0.0f32
+        || cfg.kinetic_friction > cfg.static_friction + 1e-6f32
+        || !std.f32.is_finite(cfg.young_modulus) || cfg.young_modulus < 0.0f32
+        || !std.f32.is_finite(cfg.poisson)
+        || cfg.poisson < 0.0f32 || cfg.poisson >= 0.5f32
+    {
+        fail err_invalid("invalid groom simulation settings")
+    }
+    if !std.f32.is_finite(cell_size) || cell_size <= 1e-5f32
+        || !std.f32.is_finite(cfg.repulsion) || cfg.repulsion < 0.0f32
+        || !std.f32.is_finite(cfg.target_density) || cfg.target_density < 0.0f32
+        || !std.f32.is_finite(cfg.inter_friction) || cfg.inter_friction < 0.0f32
+        || !std.f32.is_finite(cfg.clump) || cfg.clump < 0.0f32
+        || !std.f32.is_finite(cfg.cohesion) || cfg.cohesion < 0.0f32
+        || !std.f32.is_finite(cfg.contact_radius) || cfg.contact_radius < 0.0f32
+    {
+        fail err_invalid("invalid strand interaction parameters")
+    }
+    dynamics_GroomSettings {
+        fps: fps,
+        substeps: substeps,
+        iterations: iterations,
+        gravity: cfg.gravity,
+        wind: cfg.wind,
+        density: density,
+        gravity_compensation: cfg.gravity_compensation != 0u32,
+        contact_radius: cfg.contact_radius,
+        double_sided: cfg.double_sided != 0u32,
+    }
+}
+
+priv fn dynamics_groom_settle_params(cfg: BaHairGroom) -> dynamics_SettleParams fails { FfiError } {
+    let fps = if cfg.fps > 0.0f32 { cfg.fps } else { 30.0f32 }
+    let dt = 1.0f32 / fps
+    let damping = if cfg.damping > 0.0f32 {
+        std.f32.clamp(cfg.damping, 6.0f32, 14.0f32)
+    } else {
+        10.0f32
+    }
+    let max_steps = if cfg.settle_steps == 0u32 { 1000u32 } else { cfg.settle_steps }
+    let tolerance = if cfg.settle_tol > 0.0f32 { cfg.settle_tol } else { 1e-4f32 }
+    if max_steps == 0u32 || !std.f32.is_finite(dt) || dt <= 0.0f32
+        || !std.f32.is_finite(damping) || damping < 0.0f32
+        || !std.f32.is_finite(tolerance) || tolerance <= 0.0f32
+    {
+        fail err_invalid("invalid settle parameters")
+    }
+    dynamics_SettleParams { max_steps: max_steps, dt: dt, tolerance: tolerance, damping: damping }
+}
+
+// ---- Fur layer validation ----
+
+priv fn dynamics_fur_layer_from(raw: BaFurLayer) -> dynamics_FurLayer fails { FfiError } {
+    if raw.kind > 3u32 {
+        fail err_invalid("BaFurLayer kind must be 0..=3")
+    }
+    let max_guides = if raw.max_guides == 0u32 { 3u32 } else { raw.max_guides }
+    if !std.f32.is_finite(raw.length_scale) || raw.length_scale <= 0.0f32
+        || !std.f32.is_finite(raw.length_jitter) || raw.length_jitter < 0.0f32 || raw.length_jitter >= 1.0f32
+        || !std.f32.is_finite(raw.root_radius) || raw.root_radius <= 0.0f32
+        || !std.f32.is_finite(raw.tip_radius) || raw.tip_radius <= 0.0f32
+        || !std.f32.is_finite(raw.taper_power) || raw.taper_power <= 0.0f32
+        || !std.f32.is_finite(raw.clump) || raw.clump < 0.0f32 || raw.clump > 1.0f32
+        || !std.f32.is_finite(raw.clump_power) || raw.clump_power <= 0.0f32
+        || !std.f32.is_finite(raw.curl_amplitude) || raw.curl_amplitude < 0.0f32
+        || !std.f32.is_finite(raw.curl_frequency) || raw.curl_frequency < 0.0f32
+        || !std.f32.is_finite(raw.kink_amplitude) || raw.kink_amplitude < 0.0f32
+        || !std.f32.is_finite(raw.kink_frequency) || raw.kink_frequency < 0.0f32
+        || !std.f32.is_finite(raw.frizz) || raw.frizz < 0.0f32
+        || max_guides < 1u32 || max_guides > 4u32
+    {
+        fail err_invalid("invalid fur layer parameters")
+    }
+    dynamics_FurLayer {
+        kind: raw.kind,
+        count: raw.count,
+        segments: raw.segments,
+        max_guides: max_guides,
+        length_scale: raw.length_scale,
+        length_jitter: raw.length_jitter,
+        root_radius: raw.root_radius,
+        tip_radius: raw.tip_radius,
+        taper_power: raw.taper_power,
+        clump: raw.clump,
+        clump_power: raw.clump_power,
+        curl_amplitude: raw.curl_amplitude,
+        curl_frequency: raw.curl_frequency,
+        kink_amplitude: raw.kink_amplitude,
+        kink_frequency: raw.kink_frequency,
+        frizz: raw.frizz,
+        seed: raw.seed,
+    }
+}
+
+// ---- AABB / collider helpers ----
+
+priv fn dynamics_aabb_from_sets(a: [[f32; 3]], b: [[f32; 3]], c: [[f32; 3]]) -> Option<dynamics_Aabb> {
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let any = false
+    for i in 0u64..a.len() {
+        let p = a[i]
+        if std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64]) {
+            any = true
+            for k in 0u64..3u64 {
+                lo[k] = std.f32.min(lo[k], p[k])
+                hi[k] = std.f32.max(hi[k], p[k])
+            }
+        }
+    }
+    for i in 0u64..b.len() {
+        let p = b[i]
+        if std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64]) {
+            any = true
+            for k in 0u64..3u64 {
+                lo[k] = std.f32.min(lo[k], p[k])
+                hi[k] = std.f32.max(hi[k], p[k])
+            }
+        }
+    }
+    for i in 0u64..c.len() {
+        let p = c[i]
+        if std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64]) {
+            any = true
+            for k in 0u64..3u64 {
+                lo[k] = std.f32.min(lo[k], p[k])
+                hi[k] = std.f32.max(hi[k], p[k])
+            }
+        }
+    }
+    if !any { return .None }
+    .Some(dynamics_Aabb { lo: lo, hi: hi, valid: true })
+}
+
+priv fn dynamics_aabb_inflated(a: dynamics_Aabb, margin: f32) -> dynamics_Aabb {
+    let m = std.f32.max(margin, 0.0f32)
+    dynamics_Aabb {
+        lo: [a.lo[0u64] - m, a.lo[1u64] - m, a.lo[2u64] - m],
+        hi: [a.hi[0u64] + m, a.hi[1u64] + m, a.hi[2u64] + m],
+        valid: a.valid,
+    }
+}
+
+priv fn dynamics_aabb_overlaps_box(a: dynamics_Aabb, lo: [f32; 3], hi: [f32; 3]) -> bool {
+    lo[0u64] <= a.hi[0u64] && lo[1u64] <= a.hi[1u64] && lo[2u64] <= a.hi[2u64]
+        && hi[0u64] >= a.lo[0u64] && hi[1u64] >= a.lo[1u64] && hi[2u64] >= a.lo[2u64]
+}
+
+priv fn dynamics_max_strand_extent(offsets: [u32], points: [[f32; 3]]) -> f32 {
+    let best: f32 = 0.0f32
+    for i in 0u64..offsets.len() {
+        if i + 1u64 >= offsets.len() { break }
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1u64].to_u64()
+        let mut_len: f32 = 0.0f32
+        let j0 = if a + 1u64 < b { a + 1u64 } else { b }
+        let end = if b < points.len() { b } else { points.len() }
+        for j in j0..end {
+            let p0 = points[j - 1u64]
+            let p1 = points[j]
+            let dx = p1[0u64] - p0[0u64]
+            let dy = p1[1u64] - p0[1u64]
+            let dz = p1[2u64] - p0[2u64]
+            mut_len += std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        }
+        best = std.f32.max(best, mut_len)
+    }
+    best
+}
+
+priv fn dynamics_compute_normals(positions: [[f32; 3]], tris: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let acc = Vec.with_capacity<Vec3>(positions.len())
+    for i in 0u64..positions.len() {
+        acc.push(Vec3.zero())
+    }
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let i0 = t[0u64].to_u64()
+        let i1 = t[1u64].to_u64()
+        let i2 = t[2u64].to_u64()
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() { continue }
+        let a = dynamics_vec3(positions[i0])
+        let b = dynamics_vec3(positions[i1])
+        let c = dynamics_vec3(positions[i2])
+        let n = b.sub(a).cross(c.sub(a))
+        acc[i0] = acc[i0].add(n)
+        acc[i1] = acc[i1].add(n)
+        acc[i2] = acc[i2].add(n)
+    }
+    let keys = Vec.with_capacity<[f64; 3]>(positions.len())
+    let sums = Vec.with_capacity<Vec3>(positions.len())
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        let key: [f64; 3] = [
+            std.f32.round(p[0u64] * 1000000.0f32).to_f64(),
+            std.f32.round(p[1u64] * 1000000.0f32).to_f64(),
+            std.f32.round(p[2u64] * 1000000.0f32).to_f64(),
+        ]
+        let found: i64 = -1i64
+        for j in 0u64..keys.len() {
+            let k = keys[j]
+            if k[0u64] == key[0u64] && k[1u64] == key[1u64] && k[2u64] == key[2u64] {
+                found = j.to_i64()
+                break
+            }
+        }
+        if found >= 0i64 {
+            let idx = found.to_u64()
+            sums[idx] = sums[idx].add(acc[i])
+        } else {
+            keys.push(key)
+            sums.push(acc[i])
+        }
+    }
+    let out = Vec.with_capacity<[f32; 3]>(positions.len())
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        let key: [f64; 3] = [
+            std.f32.round(p[0u64] * 1000000.0f32).to_f64(),
+            std.f32.round(p[1u64] * 1000000.0f32).to_f64(),
+            std.f32.round(p[2u64] * 1000000.0f32).to_f64(),
+        ]
+        let sum = Vec3.zero()
+        for j in 0u64..keys.len() {
+            let k = keys[j]
+            if k[0u64] == key[0u64] && k[1u64] == key[1u64] && k[2u64] == key[2u64] {
+                sum = sums[j]
+                break
+            }
+        }
+        out.push(dynamics_safe_unit(sum, Vec3.zero()).to_arr())
+    }
+    out
+}
+
+priv fn dynamics_mesh_collider_new(
+    move prev: Vec<[f32; 3]>,
+    move curr: Vec<[f32; 3]>,
+    move tris: Vec<[u32; 3]>,
+    move flags: Vec<u32>,
+) -> dynamics_MeshCollider fails { FfiError } {
+    if prev.len() != curr.len() || flags.len() != tris.len() {
+        fail err_invalid("mesh collider buffer length mismatch")
+    }
+    for i in 0u64..curr.len() {
+        if !dynamics_finite3(prev[i]) || !dynamics_finite3(curr[i]) {
+            fail err_invalid("non-finite mesh collider vertex")
+        }
+    }
+    if curr.len() > std.u32.MAX.to_u64() || tris.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("mesh collider index overflow")
+    }
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        if t[0u64].to_u64() >= curr.len() || t[1u64].to_u64() >= curr.len() || t[2u64].to_u64() >= curr.len() {
+            fail err_invalid("mesh collider triangle index out of bounds")
+        }
+    }
+    let normals = dynamics_compute_normals(curr.view_of(), tris.view_of())
+    dynamics_MeshCollider {
+        prev: prev,
+        curr: curr,
+        normals: normals,
+        tris: tris,
+        flags: flags,
+        max_depth: dynamics_MESH_PENETRATION_DEPTH,
+    }
+}
+
+priv fn dynamics_cull_mesh(
+    move prev: Vec<[f32; 3]>,
+    move curr: Vec<[f32; 3]>,
+    move tris: Vec<[u32; 3]>,
+    move flags: Vec<u32>,
+    bounds: Option<dynamics_Aabb>,
+) -> dynamics_MeshCollider fails { FfiError } {
+    if prev.len() != curr.len() || flags.len() != tris.len() {
+        fail err_invalid("mesh collider buffer length mismatch")
+    }
+    let vlen = curr.len()
+    let remap = Vec.filled<u32>(vlen, 0xFFFFFFFFu32)
+    let out_prev = Vec.with_capacity<[f32; 3]>(vlen)
+    let out_curr = Vec.with_capacity<[f32; 3]>(vlen)
+    let out_tris = Vec.with_capacity<[u32; 3]>(tris.len())
+    let out_flags = Vec.with_capacity<u32>(flags.len())
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let f = flags[ti]
+        let idx: [u64; 3] = [t[0u64].to_u64(), t[1u64].to_u64(), t[2u64].to_u64()]
+        if idx[0u64] >= vlen || idx[1u64] >= vlen || idx[2u64] >= vlen {
+            fail err_invalid("mesh collider triangle index out of bounds")
+        }
+        if idx[0u64] == idx[1u64] || idx[1u64] == idx[2u64] || idx[0u64] == idx[2u64] {
+            continue
+        }
+        if bounds is .Some(b) {
+            let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+            let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+            for s in 0u64..3u64 {
+                let vi = idx[s]
+                for k in 0u64..3u64 {
+                    let a = prev[vi]
+                    let c = curr[vi]
+                    lo[k] = std.f32.min(lo[k], std.f32.min(a[k], c[k]))
+                    hi[k] = std.f32.max(hi[k], std.f32.max(a[k], c[k]))
+                }
+            }
+            if !dynamics_aabb_overlaps_box(b, lo, hi) { continue }
+        }
+        let ni = [0u32, 0u32, 0u32]
+        for s in 0u64..3u64 {
+            let old = idx[s]
+            if remap[old] == 0xFFFFFFFFu32 {
+                if out_curr.len() >= std.u32.MAX.to_u64() {
+                    fail err_invalid("mesh collider vertex overflow")
+                }
+                let mapped = out_curr.len().to_u32()
+                remap[old] = mapped
+                out_prev.push(prev[old])
+                out_curr.push(curr[old])
+            }
+            ni[s] = remap[old]
+        }
+        out_tris.push(ni)
+        out_flags.push(f)
+    }
+    dynamics_mesh_collider_new(move out_prev, move out_curr, move out_tris, move out_flags)?
+}
+
+priv fn dynamics_raw_cull_aabb(
+    mode: dynamics_CullMode,
+    offsets: [u32],
+    rest: [[f32; 3]],
+    rest_world: [[f32; 3]],
+    initial: [[f32; 3]],
+    velocities: [[f32; 3]],
+    radii: [f32],
+    flags: u32,
+) -> Option<dynamics_Aabb> {
+    let is_none = match mode {
+        .None => true,
+        _ => false,
+    }
+    if is_none { return .None }
+    let empty_points = Vec.new<[f32; 3]>()
+    let init_slice = if (flags & 1u32) != 0u32 { initial } else { empty_points.view_of() }
+    let aabb_opt = dynamics_aabb_from_sets(rest, rest_world, init_slice)
+    let .Some(aabb) = aabb_opt else { return .None }
+    let max_len_rest = dynamics_max_strand_extent(offsets, rest)
+    let max_len_init = if (flags & 1u32) != 0u32 {
+        dynamics_max_strand_extent(offsets, initial)
+    } else {
+        0.0f32
+    }
+    let max_len = std.f32.max(max_len_rest, max_len_init)
+    let base = std.f32.clamp(max_len, 0.10f32, 0.25f32) + 0.15f32
+    let max_r: f32 = 0.0f32
+    for i in 0u64..radii.len() {
+        if std.f32.is_finite(radii[i]) {
+            max_r = std.f32.max(max_r, radii[i])
+        }
+    }
+    let max_vel: f32 = 0.0f32
+    if (flags & 2u32) != 0u32 {
+        for i in 0u64..velocities.len() {
+            let v = dynamics_sanitize3(velocities[i])
+            max_vel = std.f32.max(max_vel, v.length())
+        }
+    }
+    let margin = match mode {
+        .None => return .None,
+        .Settle { gravity, dt, steps, contact_radius } => {
+            let g = dynamics_sanitize3(gravity).length()
+            let t = std.f32.max(dt, 0.0f32) * steps.to_f32()
+            let drop = std.f32.min(0.5f32 * g * t * t, 0.5f32)
+            base + max_r + contact_radius + drop
+        },
+        .Step { gravity, dt, frames, contact_radius } => {
+            let g = dynamics_sanitize3(gravity).length()
+            let t = std.f32.max(dt, 0.0f32) * frames.to_f32()
+            let drop = std.f32.min(0.5f32 * g * t * t, 0.5f32)
+            base + max_r + contact_radius + std.f32.min(max_vel * t, 2.0f32) + drop
+        },
+    }
+    .Some(dynamics_aabb_inflated(aabb, margin))
+}
+
+// ---- Triangle-mesh clamping geometry ----
+
+priv fn dynamics_closest_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32, f32) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (a, 1.0f32, 0.0f32, 0.0f32)
+    }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (b, 0.0f32, 1.0f32, 0.0f32)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let v = d1 / std.f32.max(d1 - d3, 1e-20f32)
+        return (a.add(ab.scale(v)), 1.0f32 - v, v, 0.0f32)
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (c, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let w = d2 / std.f32.max(d2 - d6, 1e-20f32)
+        return (a.add(ac.scale(w)), 1.0f32 - w, 0.0f32, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let w = (d4 - d3) / std.f32.max((d4 - d3) + (d5 - d6), 1e-20f32)
+        return (b.add(c.sub(b).scale(w)), 0.0f32, 1.0f32 - w, w)
+    }
+    let denom = 1.0f32 / std.f32.max(va + vb + vc, 1e-30f32)
+    let u = vb * denom
+    let v = vc * denom
+    let w = 1.0f32 - u - v
+    (a.add(ab.scale(u)).add(ac.scale(v)), w, u, v)
+}
+
+priv fn dynamics_query_mesh_closest(
+    mesh: dynamics_MeshCollider,
+    p: Vec3,
+    max_search: f32,
+) -> Option<(Vec3, Vec3, f32)> {
+    if mesh.curr.is_empty() || mesh.tris.is_empty() || !Vec3.is_finite(p)
+        || !std.f32.is_finite(max_search) || max_search < 0.0f32
+    {
+        return .None
+    }
+    let best_dist2 = max_search * max_search
+    let found = false
+    let best_ti: u64 = 0u64
+    let best_q = Vec3.zero()
+    let best_w: f32 = 0.0f32
+    let best_u: f32 = 0.0f32
+    let best_v: f32 = 0.0f32
+    let best_face_n = Vec3.zero()
+    for ti in 0u64..mesh.tris.len() {
+        let t = mesh.tris[ti]
+        let i0 = t[0u64].to_u64()
+        let i1 = t[1u64].to_u64()
+        let i2 = t[2u64].to_u64()
+        if i0 >= mesh.curr.len() || i1 >= mesh.curr.len() || i2 >= mesh.curr.len() { continue }
+        let a = dynamics_vec3(mesh.curr[i0])
+        let b = dynamics_vec3(mesh.curr[i1])
+        let c = dynamics_vec3(mesh.curr[i2])
+        let raw_n = b.sub(a).cross(c.sub(a))
+        let n2 = raw_n.len_sq()
+        if n2 < 1e-24f32 { continue }
+        let face_n = raw_n.scale(1.0f32 / std.f32.sqrt(n2))
+        let (q, w, u, v) = dynamics_closest_point_triangle(p, a, b, c)
+        let dist2 = p.sub(q).len_sq()
+        let take = if !found {
+            dist2 <= best_dist2
+        } else {
+            dist2 < best_dist2 || (dist2 == best_dist2 && ti < best_ti)
+        }
+        if take {
+            best_dist2 = dist2
+            found = true
+            best_ti = ti
+            best_q = q
+            best_w = w
+            best_u = u
+            best_v = v
+            best_face_n = face_n
+        }
+    }
+    if !found { return .None }
+    let t = mesh.tris[best_ti]
+    let i0 = t[0u64].to_u64()
+    let i1 = t[1u64].to_u64()
+    let i2 = t[2u64].to_u64()
+    let n0 = if i0 < mesh.normals.len() { dynamics_vec3(mesh.normals[i0]) } else { best_face_n }
+    let n1 = if i1 < mesh.normals.len() { dynamics_vec3(mesh.normals[i1]) } else { best_face_n }
+    let n2v = if i2 < mesh.normals.len() { dynamics_vec3(mesh.normals[i2]) } else { best_face_n }
+    let smooth_raw = n0.scale(best_w).add(n1.scale(best_u)).add(n2v.scale(best_v))
+    let sl2 = smooth_raw.len_sq()
+    let smooth = if sl2 > 1e-12f32 {
+        let s = smooth_raw.scale(1.0f32 / std.f32.sqrt(sl2))
+        if s.dot(best_face_n) < 0.0f32 { Vec3.neg(s) } else { s }
+    } else {
+        best_face_n
+    }
+    let diff = p.sub(best_q)
+    let dist = diff.length()
+    let signed = if diff.dot(best_face_n) < 0.0f32 { -dist } else { dist }
+    .Some((best_q, smooth, signed))
+}
+
+priv fn dynamics_lift_point(
+    mesh: dynamics_MeshCollider,
+    point: [f32; 3],
+    radius: f32,
+    clearance: f32,
+    max_depth: f32,
+) -> ([f32; 3], bool) {
+    let p = dynamics_vec3(point)
+    let need = std.f32.max(radius + clearance, 0.0f32)
+    let search = max_depth + need
+    let hit_opt = dynamics_query_mesh_closest(mesh, p, search)
+    if hit_opt is .Some(hit) {
+        let signed = hit.2
+        if signed < need && signed > -max_depth {
+            let target = hit.0.add(hit.1.scale(need))
+            if Vec3.is_finite(target) && target.sub(p).len_sq() > 1e-24f32 {
+                return (target.to_arr(), true)
+            }
+        }
+    }
+    (point, false)
+}
+
+priv fn dynamics_radius_at(radii: [f32], index: u64) -> f32 {
+    if index < radii.len() {
+        let r = radii[index]
+        if std.f32.is_finite(r) && r >= 0.0f32 { r } else { dynamics_DEFAULT_HAIR_RADIUS }
+    } else {
+        dynamics_DEFAULT_HAIR_RADIUS
+    }
+}
+
+priv fn dynamics_clamp_points(
+    offsets: [u32],
+    move points: Vec<[f32; 3]>,
+    radii: [f32],
+    mesh: dynamics_MeshCollider,
+    clearance: f32,
+    max_depth: f32,
+    flags: u32,
+) -> (Vec<[f32; 3]>, u64) {
+    if offsets.len() < 2u64 || points.is_empty() || mesh.curr.is_empty() {
+        return (move points, 0u64)
+    }
+    if !std.f32.is_finite(clearance) || !std.f32.is_finite(max_depth) || clearance < 0.0f32 || max_depth < 0.0f32 {
+        return (move points, 0u64)
+    }
+    let total = points.len()
+    if offsets[0u64] != 0u32 {
+        return (move points, 0u64)
+    }
+    for i in 0u64..offsets.len() {
+        if offsets[i].to_u64() > total {
+            return (move points, 0u64)
+        }
+        if i > 0u64 && offsets[i] < offsets[i - 1u64] {
+            return (move points, 0u64)
+        }
+    }
+    if offsets[offsets.len() - 1u64].to_u64() != total {
+        return (move points, 0u64)
+    }
+    let keep_roots = (flags & 1u32) != 0u32
+    let preserve = (flags & 2u32) != 0u32
+    let strand_count = offsets.len() - 1u64
+    let lifted_total: u64 = 0u64
+    for s in 0u64..strand_count {
+        let start = offsets[s].to_u64()
+        let end = offsets[s + 1u64].to_u64()
+        let n = end - start
+        if n == 0u64 { continue }
+        let first: u64 = if keep_roots && n > 1u64 { 1u64 } else { 0u64 }
+        let orig_len = Vec.with_capacity<f32>(n)
+        let orig_dir = Vec.with_capacity<Vec3>(n)
+        if preserve {
+            for j in 1u64..n {
+                let d = dynamics_vec3(points[start + j]).sub(dynamics_vec3(points[start + j - 1u64]))
+                let len = d.length()
+                orig_len.push(if std.f32.is_finite(len) { len } else { 0.0f32 })
+                orig_dir.push(dynamics_safe_unit(d, Vec3.unit_y()))
+            }
+        }
+        let lifted_flags = Vec.filled<bool>(n, false)
+        let lifted: u64 = 0u64
+        for j in first..n {
+            let res = dynamics_lift_point(
+                mesh,
+                points[start + j],
+                dynamics_radius_at(radii, start + j),
+                clearance,
+                max_depth,
+            )
+            if res.1 {
+                points[start + j] = res.0
+                if preserve {
+                    if !lifted_flags[j] {
+                        lifted_flags[j] = true
+                        lifted += 1u64
+                    }
+                } else {
+                    lifted += 1u64
+                }
+            }
+        }
+        if preserve {
+            let prev_dir = Vec3.zero()
+            let have_prev = false
+            let prev_clamped = dynamics_vec3(points[start])
+            for j in 1u64..n {
+                let cur_clamped = dynamics_vec3(points[start + j])
+                let raw = cur_clamped.sub(prev_clamped)
+                prev_clamped = cur_clamped
+                let prev_p = dynamics_vec3(points[start + j - 1u64])
+                let raw_len = raw.length()
+                let dir = if raw_len > 1e-9f32 {
+                    raw.scale(1.0f32 / raw_len)
+                } else if have_prev {
+                    prev_dir
+                } else {
+                    orig_dir[j - 1u64]
+                }
+                if !Vec3.is_finite(dir) || dir.len_sq() < 1e-18f32 {
+                    dir = orig_dir[j - 1u64]
+                }
+                if !Vec3.is_finite(dir) || dir.len_sq() < 1e-18f32 {
+                    dir = Vec3.unit_y()
+                }
+                prev_dir = dir
+                have_prev = true
+                let target_len = orig_len[j - 1u64]
+                if std.f32.is_finite(target_len) && target_len >= 0.0f32 {
+                    points[start + j] = prev_p.add(dir.scale(target_len)).to_arr()
+                }
+            }
+            for j in first..n {
+                let res = dynamics_lift_point(
+                    mesh,
+                    points[start + j],
+                    dynamics_radius_at(radii, start + j),
+                    clearance,
+                    max_depth,
+                )
+                if res.1 {
+                    points[start + j] = res.0
+                    if !lifted_flags[j] {
+                        lifted_flags[j] = true
+                        lifted += 1u64
+                    }
+                }
+            }
+        }
+        lifted_total += lifted
+    }
+    (move points, lifted_total)
+}
+
+priv fn dynamics_mesh_collider_merge(a: dynamics_MeshCollider, b: dynamics_MeshCollider) -> dynamics_MeshCollider fails { FfiError } {
+    let base = a.curr.len()
+    let prev = Vec.with_capacity<[f32; 3]>(a.prev.len() + b.prev.len())
+    let curr = Vec.with_capacity<[f32; 3]>(a.curr.len() + b.curr.len())
+    let tris = Vec.with_capacity<[u32; 3]>(a.tris.len() + b.tris.len())
+    let flags = Vec.with_capacity<u32>(a.flags.len() + b.flags.len())
+    for i in 0u64..a.prev.len() {
+        prev.push(a.prev[i])
+        curr.push(a.curr[i])
+    }
+    for i in 0u64..b.prev.len() {
+        prev.push(b.prev[i])
+        curr.push(b.curr[i])
+    }
+    for i in 0u64..a.tris.len() {
+        tris.push(a.tris[i])
+        flags.push(a.flags[i])
+    }
+    if base > std.u32.MAX.to_u64() {
+        fail err_invalid("mesh collider index overflow")
+    }
+    let base_u32 = base.to_u32()
+    for i in 0u64..b.tris.len() {
+        let t = b.tris[i]
+        if t[0u64] > std.u32.MAX - base_u32 || t[1u64] > std.u32.MAX - base_u32 || t[2u64] > std.u32.MAX - base_u32 {
+            fail err_invalid("mesh collider vertex overflow")
+        }
+        tris.push([t[0u64] + base_u32, t[1u64] + base_u32, t[2u64] + base_u32])
+        flags.push(b.flags[i])
+    }
+    let merged = dynamics_mesh_collider_new(move prev, move curr, move tris, move flags)?
+    merged.max_depth = std.f32.max(a.max_depth, b.max_depth)
+    merged
+}
+
+// ---- Raw hair input parsing & validation ----
+
+priv fn dynamics_skin_validate(pos: [[f32; 3]], tris: [[u32; 3]]) fails { FfiError } {
+    if pos.is_empty() || tris.is_empty() {
+        fail err_invalid("skin mesh must have vertices and triangles")
+    }
+    for i in 0u64..pos.len() {
+        if !dynamics_finite3(pos[i]) {
+            fail err_invalid("non-finite skin mesh attribute")
+        }
+    }
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        if t[0u64].to_u64() >= pos.len() || t[1u64].to_u64() >= pos.len() || t[2u64].to_u64() >= pos.len() {
+            fail err_invalid("skin mesh triangle index out of bounds")
+        }
+    }
+}
+
+priv fn dynamics_prim_validate(
+    spheres: [f32],
+    sphere_count: u64,
+    capsules: [f32],
+    capsule_count: u64,
+) fails { FfiError } {
+    for i in 0u64..sphere_count {
+        let base = i * 4u64
+        let cx = spheres[base]
+        let cy = spheres[base + 1u64]
+        let cz = spheres[base + 2u64]
+        let r = spheres[base + 3u64]
+        if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) || !std.f32.is_finite(cz)
+            || !std.f32.is_finite(r) || r <= 0.0f32
+        {
+            fail err_invalid("invalid sphere collider")
+        }
+    }
+    for i in 0u64..capsule_count {
+        let base = i * 7u64
+        let ok = true
+        for k in 0u64..6u64 {
+            if !std.f32.is_finite(capsules[base + k]) { ok = false }
+        }
+        let r = capsules[base + 6u64]
+        if !ok || !std.f32.is_finite(r) || r <= 0.0f32 {
+            fail err_invalid("invalid capsule collider")
+        }
+    }
+}
+
+priv fn dynamics_parse_rigid_opt(ptr: u64) -> Option<dynamics_RigidFrame> needs { std.Unsafe } fails { FfiError } {
+    if ptr == 0u64 { return .None }
+    let a = read_f32_slice(ptr, 7u64)?
+    let origin = [a[0u64], a[1u64], a[2u64]]
+    let rotation = [a[3u64], a[4u64], a[5u64], a[6u64]]
+    let q = Quat.from_xyzw(rotation)
+    if !dynamics_finite3(origin) || !Quat.is_finite(q) || std.f32.abs(q.dot(q) - 1.0f32) > 1e-2f32 {
+        fail err_invalid("invalid rigid frame")
+    }
+    .Some(dynamics_RigidFrame { origin: origin, rotation: rotation })
+}
+
+priv fn dynamics_rigid_world_point(rf: dynamics_RigidFrame, p: [f32; 3]) -> [f32; 3] {
+    let q = Quat.from_xyzw(rf.rotation).normalize()
+    let local = q.rotate(dynamics_vec3(p))
+    local.add(dynamics_vec3(rf.origin)).to_arr()
+}
+
+priv fn dynamics_parse_raw_hair(
+    input_addr: u64,
+    double_sided: bool,
+    cull_mode: dynamics_CullMode,
+) -> dynamics_RawHair needs { std.Unsafe } fails { FfiError } {
+    let inp = dynamics_read_hair_raw_input(input_addr)?
+    if (inp.flags & (0xFFFFFFFFu32 ^ dynamics_HAIR_RAW_ALL_FLAGS)) != 0u32 {
+        fail err_invalid("unknown BaHairRawInput flags")
+    }
+    if inp.strand_count == 0u64 || inp.point_count == 0u64 {
+        fail err_invalid("BaHairRawInput requires non-empty strands and points")
+    }
+    let off_len = checked_add_u64(inp.strand_count, 1u64)?
+    let offsets = read_u32_slice(inp.offsets, off_len)?
+    let rest = dynamics_read_vec3_list(inp.rest_positions, inp.point_count)?
+    let radii: Vec<f32> = if inp.radii == 0u64 {
+        Vec.filled<f32>(inp.point_count, dynamics_DEFAULT_HAIR_RADIUS)
+    } else {
+        dynamics_read_f32_flat(inp.radii, inp.point_count)?
+    }
+    if offsets.len() < 2u64 || offsets[0u64] != 0u32 {
+        fail err_invalid("groom offsets must start at 0 with >= 1 strand")
+    }
+    if offsets[offsets.len() - 1u64].to_u64() != inp.point_count {
+        fail err_invalid("groom offsets tail must equal point count")
+    }
+    if radii.len() != inp.point_count {
+        fail err_invalid("groom radii length must equal point count")
+    }
+    for i in 0u64..inp.point_count {
+        if !dynamics_finite3(rest[i]) {
+            fail err_invalid("non-finite groom point")
+        }
+    }
+    for i in 0u64..radii.len() {
+        if !std.f32.is_finite(radii[i]) || radii[i] <= 0.0f32 {
+            fail err_invalid("groom radii must be finite and positive")
+        }
+    }
+    for s in 0u64..inp.strand_count {
+        let a = offsets[s].to_u64()
+        let b = offsets[s + 1u64].to_u64()
+        if b < a || b - a < 2u64 {
+            fail err_invalid("each strand needs at least 2 points")
+        }
+        for j in a + 1u64..b {
+            let p0 = dynamics_vec3(rest[j - 1u64])
+            let p1 = dynamics_vec3(rest[j])
+            let d = p1.sub(p0).length()
+            if !std.f32.is_finite(d) || d <= 1e-7f32 {
+                fail err_invalid("degenerate zero-length strand segment")
+            }
+        }
+    }
+    let clump_ids: Vec<u32> = if inp.clump_ids == 0u64 {
+        Vec.new<u32>()
+    } else {
+        read_u32_slice(inp.clump_ids, inp.strand_count)?
+    }
+    let part_ids: Vec<u32> = if inp.part_ids == 0u64 {
+        Vec.new<u32>()
+    } else {
+        read_u32_slice(inp.part_ids, inp.strand_count)?
+    }
+    let stiffness_scale: Vec<f32> = if inp.stiffness_scale == 0u64 {
+        Vec.new<f32>()
+    } else {
+        let ss = dynamics_read_f32_flat(inp.stiffness_scale, inp.strand_count)?
+        for i in 0u64..ss.len() {
+            if !std.f32.is_finite(ss[i]) || ss[i] < 0.0f32 {
+                fail err_invalid("invalid groom stiffness_scale")
+            }
+        }
+        ss
+    }
+    let edge_count = inp.point_count - inp.strand_count
+    let rest_darboux: Vec<[f32; 3]> = if inp.rest_darboux == 0u64 {
+        Vec.new<[f32; 3]>()
+    } else {
+        let rd = dynamics_read_vec3_list(inp.rest_darboux, edge_count)?
+        for i in 0u64..rd.len() {
+            if !dynamics_finite3(rd[i]) {
+                fail err_invalid("invalid groom rest_darboux")
+            }
+        }
+        rd
+    }
+    let initial_positions: Option<Vec<[f32; 3]>> = if inp.initial_positions == 0u64 {
+        .None
+    } else {
+        let ip = dynamics_read_vec3_list(inp.initial_positions, inp.point_count)?
+        for i in 0u64..ip.len() {
+            if !dynamics_finite3(ip[i]) {
+                fail err_invalid("non-finite initial positions")
+            }
+        }
+        .Some(ip)
+    }
+    let initial_velocities: Option<Vec<[f32; 3]>> = if inp.initial_velocities == 0u64 {
+        .None
+    } else {
+        let iv = dynamics_read_vec3_list(inp.initial_velocities, inp.point_count)?
+        for i in 0u64..iv.len() {
+            if !dynamics_finite3(iv[i]) {
+                fail err_invalid("non-finite initial velocities")
+            }
+        }
+        .Some(iv)
+    }
+    let initial_orientations: Option<Vec<[f32; 4]>> = if inp.initial_orientations == 0u64 {
+        .None
+    } else {
+        let io = dynamics_read_vec4_list(inp.initial_orientations, edge_count)?
+        for i in 0u64..io.len() {
+            let a = io[i]
+            if !std.f32.is_finite(a[0u64]) || !std.f32.is_finite(a[1u64]) || !std.f32.is_finite(a[2u64]) || !std.f32.is_finite(a[3u64]) {
+                fail err_invalid("non-finite initial orientations")
+            }
+        }
+        .Some(io)
+    }
+    let default_rf = dynamics_RigidFrame { origin: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let curr_opt = dynamics_parse_rigid_opt(inp.curr_rigid)?
+    let curr_rigid = match curr_opt {
+        .Some(v) => v,
+        .None => default_rf,
+    }
+    let prev_opt = dynamics_parse_rigid_opt(inp.prev_rigid)?
+    let prev_rigid = match prev_opt {
+        .Some(v) => v,
+        .None => curr_rigid,
+    }
+    let same_prev_curr = curr_rigid.origin[0u64] == prev_rigid.origin[0u64]
+        && curr_rigid.origin[1u64] == prev_rigid.origin[1u64]
+        && curr_rigid.origin[2u64] == prev_rigid.origin[2u64]
+        && curr_rigid.rotation[0u64] == prev_rigid.rotation[0u64]
+        && curr_rigid.rotation[1u64] == prev_rigid.rotation[1u64]
+        && curr_rigid.rotation[2u64] == prev_rigid.rotation[2u64]
+        && curr_rigid.rotation[3u64] == prev_rigid.rotation[3u64]
+    let is_default_curr = curr_rigid.origin[0u64] == 0.0f32 && curr_rigid.origin[1u64] == 0.0f32 && curr_rigid.origin[2u64] == 0.0f32
+        && curr_rigid.rotation[0u64] == 0.0f32 && curr_rigid.rotation[1u64] == 0.0f32 && curr_rigid.rotation[2u64] == 0.0f32 && curr_rigid.rotation[3u64] == 1.0f32
+    let is_default_prev = prev_rigid.origin[0u64] == 0.0f32 && prev_rigid.origin[1u64] == 0.0f32 && prev_rigid.origin[2u64] == 0.0f32
+        && prev_rigid.rotation[0u64] == 0.0f32 && prev_rigid.rotation[1u64] == 0.0f32 && prev_rigid.rotation[2u64] == 0.0f32 && prev_rigid.rotation[3u64] == 1.0f32
+    let rest_world = Vec.new<[f32; 3]>()
+    if !(is_default_curr && is_default_prev) {
+        for i in 0u64..rest.len() {
+            rest_world.push(dynamics_rigid_world_point(curr_rigid, rest[i]))
+        }
+        if !same_prev_curr {
+            for i in 0u64..rest.len() {
+                rest_world.push(dynamics_rigid_world_point(prev_rigid, rest[i]))
+            }
+        }
+    }
+    let empty3 = Vec.new<[f32; 3]>()
+    let initial_slice = match initial_positions {
+        .Some(v) => v.view_of(),
+        .None => empty3.view_of(),
+    }
+    let velocity_slice = match initial_velocities {
+        .Some(v) => v.view_of(),
+        .None => empty3.view_of(),
+    }
+    let cull_flags: u32 = (if initial_positions is .Some(_) { 1u32 } else { 0u32 })
+        | (if initial_velocities is .Some(_) { 2u32 } else { 0u32 })
+    let cull = dynamics_raw_cull_aabb(
+        cull_mode,
+        offsets.view_of(),
+        rest.view_of(),
+        rest_world.view_of(),
+        initial_slice,
+        velocity_slice,
+        radii.view_of(),
+        cull_flags,
+    )
+
+    let skin_verts_opt: Option<Vec<[f32; 3]>> = if inp.skin_tri_count > 0u64 {
+        let sv = dynamics_read_vec3_list(inp.skin_verts, inp.skin_vert_count)?
+        let st = dynamics_read_u32_triples(inp.skin_tris, inp.skin_tri_count)?
+        dynamics_skin_validate(sv.view_of(), st.view_of())?
+        if inp.skin_prev_verts != 0u64 {
+            let spv = dynamics_read_vec3_list(inp.skin_prev_verts, inp.skin_vert_count)?
+            dynamics_skin_validate(spv.view_of(), st.view_of())?
+            .Some(sv)
+        } else {
+            .Some(sv)
+        }
+    } else {
+        .None
+    }
+    let skin_prev_opt: Option<Vec<[f32; 3]>> = if inp.skin_tri_count > 0u64 && inp.skin_prev_verts != 0u64 {
+        .Some(dynamics_read_vec3_list(inp.skin_prev_verts, inp.skin_vert_count)?)
+    } else {
+        .None
+    }
+    let skin_tris_opt: Option<Vec<[u32; 3]>> = if inp.skin_tri_count > 0u64 {
+        .Some(dynamics_read_u32_triples(inp.skin_tris, inp.skin_tri_count)?)
+    } else {
+        .None
+    }
+
+    let sphere_elems = checked_mul_u64(inp.sphere_count, 4u64)?
+    let sphere_flat = dynamics_read_f32_flat(inp.spheres, sphere_elems)?
+    let capsule_elems = checked_mul_u64(inp.capsule_count, 7u64)?
+    let capsule_flat = dynamics_read_f32_flat(inp.capsules, capsule_elems)?
+    dynamics_prim_validate(sphere_flat.view_of(), inp.sphere_count, capsule_flat.view_of(), inp.capsule_count)?
+    let _ = sphere_flat
+    let _ = capsule_flat
+
+    let colliders_mesh: Option<dynamics_MeshCollider> = if inp.collider_tri_count > 0u64 {
+        let cv = dynamics_read_vec3_list(inp.collider_verts, inp.collider_vert_count)?
+        let cpv: Vec<[f32; 3]> = if inp.collider_prev_verts == 0u64 {
+            cv.clone()
+        } else {
+            dynamics_read_vec3_list(inp.collider_prev_verts, inp.collider_vert_count)?
+        }
+        let ct = dynamics_read_u32_triples(inp.collider_tris, inp.collider_tri_count)?
+        let tf: Vec<u32> = if inp.collider_tri_flags == 0u64 {
+            Vec.filled<u32>(inp.collider_tri_count, if double_sided { 1u32 } else { 0u32 })
+        } else {
+            read_u32_slice(inp.collider_tri_flags, inp.collider_tri_count)?
+        }
+        .Some(dynamics_cull_mesh(move cpv, move cv, move ct, move tf, cull)?)
+    } else {
+        .None
+    }
+    let skin_collide = (inp.flags & BA_HAIR_RAW_SKIN_COLLIDE) != 0u32
+    let skin_clamp: Option<dynamics_MeshCollider> = .None
+    let colliders_mesh = colliders_mesh
+    if skin_collide && skin_verts_opt is .Some(sv_cur) {
+        let prev_pos: Vec<[f32; 3]> = match skin_prev_opt {
+            .Some(v) => v.clone(),
+            .None => sv_cur.clone(),
+        }
+        let sw_cur: Vec<[f32; 3]> = sv_cur.clone()
+        let st_cur: Vec<[u32; 3]> = match skin_tris_opt {
+            .Some(v) => v.clone(),
+            .None => Vec.new<[u32; 3]>(),
+        }
+        let skin_flags = Vec.filled<u32>(st_cur.len(), 0u32)
+        let culled_skin = dynamics_cull_mesh(move prev_pos, move sw_cur, move st_cur, move skin_flags, cull)?
+        skin_clamp = .Some(culled_skin.clone())
+        if colliders_mesh is .Some(existing) {
+            colliders_mesh = .Some(dynamics_mesh_collider_merge(existing, culled_skin)?)
+        } else {
+            colliders_mesh = .Some(culled_skin)
+        }
+    }
+    dynamics_RawHair {
+        flags: inp.flags,
+        offsets: offsets,
+        strand_count: inp.strand_count,
+        point_count: inp.point_count,
+        rest: rest,
+        radii: radii,
+        clump_ids: clump_ids,
+        part_ids: part_ids,
+        stiffness_scale: stiffness_scale,
+        rest_darboux: rest_darboux,
+        initial_positions: initial_positions,
+        initial_velocities: initial_velocities,
+        initial_orientations: initial_orientations,
+        out_orientations: inp.out_orientations,
+        out_rest_darboux: inp.out_rest_darboux,
+        prev_rigid: prev_rigid,
+        curr_rigid: curr_rigid,
+        skin_verts: skin_verts_opt,
+        skin_prev_verts: skin_prev_opt,
+        skin_tris: skin_tris_opt,
+        skin_clamp: skin_clamp,
+        colliders_mesh: colliders_mesh,
+        sphere_count: inp.sphere_count,
+        capsule_count: inp.capsule_count,
+    }
+}
+
+// ---- Pure-CPU multi-layer fur/hair child interpolation ----
+
+@overflow(wrap)
+priv fn dynamics_hash_u32(x_in: u32) -> u32 {
+    let x = x_in
+    x = x ^ (x >> 16u32)
+    x = x.wrapping_mul(0x7feb352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846ca68bu32)
+    x ^ (x >> 16u32)
+}
+
+@overflow(wrap)
+priv fn dynamics_hash_u64(x_in: u64) -> u64 {
+    let x = x_in
+    x = x.wrapping_add(0x9e3779b97f4a7c15u64)
+    x = x ^ (x >> 30u64)
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9u64)
+    x = x ^ (x >> 27u64)
+    x = x.wrapping_mul(0x94d049bb133111ebu64)
+    x ^ (x >> 31u64)
+}
+
+priv fn dynamics_rand01(seed: u64) -> f32 {
+    let v = ((dynamics_hash_u64(seed) >> 40u64) & 0xFFFFFFu64).to_f32()
+    v / 16777216.0f32
+}
+
+priv fn dynamics_rand_signed(seed: u32) -> f32 {
+    let v = (dynamics_hash_u32(seed) & 0x00FFFFFFu32).to_f32()
+    v / 8388608.0f32 - 1.0f32
+}
+
+priv fn dynamics_halton(index_in: u64, base: u64) -> f64 {
+    let index = index_in
+    let f: f64 = 1.0f64
+    let r: f64 = 0.0f64
+    let inv = 1.0f64 / base.to_f64()
+    while index > 0u64 {
+        f = f * inv
+        r = r + f * (index % base).to_f64()
+        index = index / base
+    }
+    r
+}
+
+priv fn dynamics_fur_sample_guide(guide_offsets: [u32], guide_points: [[f32; 3]], gid: u32, u: f32) -> Vec3 {
+    let start = guide_offsets[gid.to_u64()].to_u64()
+    let end = guide_offsets[gid.to_u64() + 1u64].to_u64()
+    let segs = if end > start { end - start - 1u64 } else { 0u64 }
+    if segs == 0u64 { return dynamics_vec3(guide_points[start]) }
+    let clamped = std.f32.clamp(u, 0.0f32, 1.0f32)
+    let f = clamped * segs.to_f32()
+    let mut_i = std.f32.floor(f).to_u64()
+    if mut_i >= segs { mut_i = segs - 1u64 }
+    let t = f - mut_i.to_f32()
+    let p0 = dynamics_vec3(guide_points[start + mut_i])
+    let p1 = dynamics_vec3(guide_points[start + mut_i + 1u64])
+    p0.lerp(p1, t)
+}
+
+priv fn dynamics_k_nearest_guides(
+    root: Vec3,
+    pid: u32,
+    guide_parts: [u32],
+    guide_roots: [Vec3],
+    k: u64,
+) -> ([u32; 4], [f32; 4]) {
+    let guides = [0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32]
+    let weights = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let matched: u64 = 0u64
+    let first_id = 0xFFFFFFFFu32
+    for i in 0u64..guide_parts.len() {
+        if guide_parts[i] == pid {
+            if first_id == 0xFFFFFFFFu32 { first_id = i.to_u32() }
+            matched += 1u64
+        }
+    }
+    let kk0 = if k > 4u64 { 4u64 } else { k }
+    let kk = if matched < kk0 { matched } else { kk0 }
+    if kk == 0u64 { return (guides, weights) }
+    let best_d2 = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let best_id = [0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32]
+    for i in 0u64..guide_parts.len() {
+        if guide_parts[i] != pid { continue }
+        let d2 = root.sub(guide_roots[i]).len_sq()
+        let gid = i.to_u32()
+        if d2 < best_d2[kk - 1u64] || (d2 == best_d2[kk - 1u64] && gid < best_id[kk - 1u64]) {
+            let pos: u64 = kk - 1u64
+            while pos > 0u64 && (d2 < best_d2[pos - 1u64] || (d2 == best_d2[pos - 1u64] && gid < best_id[pos - 1u64])) {
+                best_d2[pos] = best_d2[pos - 1u64]
+                best_id[pos] = best_id[pos - 1u64]
+                pos -= 1u64
+            }
+            best_d2[pos] = d2
+            best_id[pos] = gid
+        }
+    }
+    if best_id[0u64] == 0xFFFFFFFFu32 {
+        guides[0u64] = first_id
+        weights[0u64] = 1.0f32
+        return (guides, weights)
+    }
+    if best_d2[0u64] <= 1e-12f32 {
+        guides[0u64] = best_id[0u64]
+        weights[0u64] = 1.0f32
+        return (guides, weights)
+    }
+    let wsum: f32 = 0.0f32
+    for i in 0u64..kk {
+        if best_id[i] != 0xFFFFFFFFu32 {
+            guides[i] = best_id[i]
+            let w = 1.0f32 / (best_d2[i] + 1e-10f32)
+            weights[i] = w
+            wsum += w
+        }
+    }
+    if wsum > 0.0f32 {
+        for i in 0u64..kk {
+            weights[i] = weights[i] / wsum
+        }
+    } else {
+        guides[0u64] = first_id
+        weights[0u64] = 1.0f32
+    }
+    (guides, weights)
+}
+
+priv fn dynamics_fur_child_points(
+    guide_offsets: [u32],
+    guide_points: [[f32; 3]],
+    guides: [u32; 4],
+    weights: [f32; 4],
+    root: Vec3,
+    len_mult: f32,
+    layer: dynamics_FurLayer,
+    exact: bool,
+    r0: f32,
+    r1: f32,
+    seed32: u32,
+    out_len: u64,
+) -> (Vec<[f32; 3]>, Vec<f32>) fails { FfiError } {
+    if out_len < 2u64 {
+        fail err_invalid("child strand needs at least 2 points")
+    }
+    let points = Vec.with_capacity<[f32; 3]>(out_len)
+    let radii = Vec.with_capacity<f32>(out_len)
+    let clump = std.f32.clamp(layer.clump, 0.0f32, 1.0f32)
+    let clump_pow = std.f32.max(layer.clump_power, 0.05f32)
+    let curl_amp = layer.curl_amplitude
+    let curl_freq = layer.curl_frequency
+    let kink_amp = layer.kink_amplitude
+    let kink_freq = layer.kink_frequency
+    let frizz = layer.frizz
+    let phase = r0 * dynamics_TAU_F32
+    let kink_phase = r1 * dynamics_TAU_F32
+    let g0 = guides[0u64]
+    let g0_root = dynamics_vec3(guide_points[guide_offsets[g0.to_u64()].to_u64()])
+    let prev_base = root
+    let prev_n = Vec3.unit_x()
+    for i in 0u64..out_len {
+        let u = i.to_f32() / (out_len - 1u64).to_f32()
+        let gu = std.f32.clamp(u * len_mult, 0.0f32, 1.0f32)
+        let disp_scale = if len_mult > 1.0f32 { len_mult } else { 1.0f32 }
+        let disp = Vec3.zero()
+        for k in 0u64..4u64 {
+            let w = weights[k]
+            let gid = guides[k]
+            if w > 0.0f32 && gid != 0xFFFFFFFFu32 {
+                let gr = dynamics_vec3(guide_points[guide_offsets[gid.to_u64()].to_u64()])
+                let gp = dynamics_fur_sample_guide(guide_offsets, guide_points, gid, gu)
+                disp = disp.add(gp.sub(gr).scale(w * disp_scale))
+            }
+        }
+        let p = root.add(disp)
+        let mut_p = p
+        if !exact && i > 0u64 {
+            if clump > 0.0f32 {
+                let target = g0_root.add(
+                    dynamics_fur_sample_guide(guide_offsets, guide_points, g0, gu).sub(g0_root).scale(disp_scale),
+                )
+                let blend = clump * std.f32.pow(u, clump_pow)
+                mut_p = mut_p.lerp(target, blend)
+            }
+            let base_p = mut_p
+            let tang = dynamics_safe_unit(base_p.sub(prev_base), Vec3.unit_z())
+            let n_raw = prev_n.sub(tang.scale(prev_n.dot(tang)))
+            let mut_n = n_raw
+            if n_raw.len_sq() < 1e-10f32 {
+                let alt = if std.f32.abs(tang.x) < 0.9f32 { Vec3.unit_x() } else { Vec3.unit_y() }
+                mut_n = tang.cross(alt)
+            }
+            mut_n = dynamics_safe_unit(mut_n, Vec3.unit_x())
+            let b_vec = dynamics_safe_unit(tang.cross(mut_n), Vec3.unit_y())
+            prev_n = mut_n
+            prev_base = base_p
+            let env = dynamics_smoothstep(0.0f32, 0.15f32, u)
+            if curl_amp > 0.0f32 {
+                let a = u * curl_freq * dynamics_TAU_F32 + phase
+                let off = mut_n.scale(std.f32.cos(a)).add(b_vec.scale(std.f32.sin(a))).scale(curl_amp * env)
+                mut_p = mut_p.add(off)
+            }
+            if kink_amp > 0.0f32 {
+                let ka = u * kink_freq * dynamics_TAU_F32 + kink_phase
+                let off = mut_n.scale(std.f32.sin(ka))
+                    .add(b_vec.scale(std.f32.sin(ka * 1.7f32 + 1.1f32) * 0.5f32))
+                    .scale(kink_amp * env)
+                mut_p = mut_p.add(off)
+            }
+            if frizz > 0.0f32 {
+                let iu = i.to_u32().wrapping_mul(0x9e3779b1u32)
+                let fx = dynamics_rand_signed(seed32 ^ iu ^ 1u32)
+                let fy = dynamics_rand_signed(seed32 ^ iu ^ 2u32)
+                let fz = dynamics_rand_signed(seed32 ^ iu ^ 3u32)
+                let off = Vec3.new(fx, fy, fz).scale(frizz * u)
+                mut_p = mut_p.add(off)
+            }
+        } else {
+            prev_base = mut_p
+        }
+        let t_rad = std.f32.pow(u, std.f32.max(layer.taper_power, 0.05f32))
+        let r = std.f32.max(layer.root_radius + (layer.tip_radius - layer.root_radius) * t_rad, 1e-7f32)
+        points.push(mut_p.to_arr())
+        radii.push(r)
+    }
+    (points, radii)
+}
+
+priv fn dynamics_fur_eval(
+    offsets: [u32],
+    guide_points: [[f32; 3]],
+    guide_part_ids: [u32],
+    skin_positions: [[f32; 3]],
+    skin_tris: [[u32; 3]],
+    skin_uvs: [[f32; 2]],
+    density: [f32],
+    triangle_part_ids: [u32],
+    layers: [dynamics_FurLayer],
+) -> dynamics_ChildCurves fails { FfiError } {
+    let nv = skin_positions.len()
+    let nt = skin_tris.len()
+    if !density.is_empty() && density.len() != nv && density.len() != nt {
+        fail err_invalid("density map must be per-vertex or per-triangle")
+    }
+    for i in 0u64..density.len() {
+        if !std.f32.is_finite(density[i]) || density[i] < 0.0f32 {
+            fail err_invalid("density map must be finite and non-negative")
+        }
+    }
+    if !triangle_part_ids.is_empty() && triangle_part_ids.len() != nt {
+        fail err_invalid("part_ids map must be per-triangle")
+    }
+    if !skin_uvs.is_empty() && skin_uvs.len() != nv {
+        fail err_invalid("skin mesh uvs length mismatch")
+    }
+    for i in 0u64..skin_uvs.len() {
+        if !std.f32.is_finite(skin_uvs[i][0u64]) || !std.f32.is_finite(skin_uvs[i][1u64]) {
+            fail err_invalid("non-finite skin mesh attribute")
+        }
+    }
+    if layers.is_empty() {
+        fail err_invalid("at least one fur layer is required")
+    }
+    if guide_points.len() != offsets[offsets.len() - 1u64].to_u64() {
+        fail err_invalid("invalid guide_points for child interpolation")
+    }
+    let strand_count = offsets.len() - 1u64
+    let guide_parts = Vec.with_capacity<u32>(strand_count)
+    let guide_roots = Vec.with_capacity<Vec3>(strand_count)
+    for s in 0u64..strand_count {
+        guide_parts.push(if s < guide_part_ids.len() { guide_part_ids[s] } else { 0u32 })
+        guide_roots.push(dynamics_vec3(guide_points[offsets[s].to_u64()]))
+    }
+    let per_tri_density = density.len() == nt && nt != nv
+    let cdf = Vec.with_capacity<f64>(nt)
+    let total_w: f64 = 0.0f64
+    for ti in 0u64..nt {
+        let t = skin_tris[ti]
+        let pid = if triangle_part_ids.is_empty() { 0u32 } else { triangle_part_ids[ti] }
+        let has_guide = false
+        for s in 0u64..guide_parts.len() {
+            if guide_parts[s] == pid { has_guide = true }
+        }
+        let i0 = t[0u64].to_u64()
+        let i1 = t[1u64].to_u64()
+        let i2 = t[2u64].to_u64()
+        let a = dynamics_vec3(skin_positions[i0])
+        let b = dynamics_vec3(skin_positions[i1])
+        let c = dynamics_vec3(skin_positions[i2])
+        let area = (0.5f32 * b.sub(a).cross(c.sub(a)).length()).to_f64()
+        let dw: f64 = if !has_guide {
+            0.0f64
+        } else if density.is_empty() {
+            1.0f64
+        } else if per_tri_density {
+            density[ti].to_f64()
+        } else {
+            ((density[i0] + density[i1] + density[i2]) / 3.0f32).to_f64()
+        }
+        total_w += area * dw
+        cdf.push(total_w)
+    }
+    let needs_scatter = false
+    for li in 0u64..layers.len() {
+        let ly = layers[li]
+        if !(ly.kind == 2u32 && ly.count == 0u32) && ly.count > 0u32 {
+            needs_scatter = true
+        }
+    }
+    if needs_scatter && total_w <= 0.0f64 {
+        fail err_invalid("skin mesh has zero weighted area matching guide parting regions")
+    }
+    let out_offsets = Vec.new<u32>()
+    out_offsets.push(0u32)
+    let points = Vec.new<[f32; 3]>()
+    let radii = Vec.new<f32>()
+    let surface_uv = Vec.new<[f32; 2]>()
+    let layer_ids = Vec.new<u32>()
+    let random = Vec.new<f32>()
+    let total_points: u64 = 0u64
+    for li in 0u64..layers.len() {
+        let ly = layers[li]
+        let exact_whisker = ly.kind == 2u32
+        if exact_whisker && ly.count == 0u32 {
+            for s in 0u64..strand_count {
+                let gs = offsets[s].to_u64()
+                let ge = offsets[s + 1u64].to_u64()
+                let out_len = if ly.segments == 0u32 { ge - gs } else { ly.segments.to_u64() + 1u64 }
+                let root = dynamics_vec3(guide_points[gs])
+                let r0 = dynamics_rand01(ly.seed ^ s.wrapping_mul(0x9e3779b9u64))
+                let new_total = checked_add_u64(total_points, out_len)?
+                if new_total > std.u32.MAX.to_u64() {
+                    fail err_invalid("child point count overflow")
+                }
+                let guides = [s.to_u32(), 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32]
+                let weights = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                let seed32 = (ly.seed & 0xFFFFFFFFu64).to_u32() ^ s.to_u32()
+                let res = dynamics_fur_child_points(
+                    offsets,
+                    guide_points,
+                    guides,
+                    weights,
+                    root,
+                    1.0f32,
+                    ly,
+                    true,
+                    r0,
+                    0.0f32,
+                    seed32,
+                    out_len,
+                )?
+                let cp = res.0
+                let cr = res.1
+                for i in 0u64..cp.len() {
+                    points.push(cp[i])
+                    radii.push(cr[i])
+                }
+                out_offsets.push(new_total.to_u32())
+                total_points = new_total
+                surface_uv.push([0.0f32, 0.0f32])
+                layer_ids.push(li.to_u32())
+                random.push(r0)
+            }
+            continue
+        }
+        let shift0 = dynamics_rand01(ly.seed ^ 0x1111u64).to_f64()
+        let shift1 = dynamics_rand01(ly.seed ^ 0x2222u64).to_f64()
+        let shift2 = dynamics_rand01(ly.seed ^ 0x3333u64).to_f64()
+        let k_guides = if exact_whisker { 1u64 } else { ly.max_guides.to_u64() }
+        for ci in 0u64..ly.count.to_u64() {
+            let h_idx = ci + 1u64
+            let x0 = dynamics_halton(h_idx, 2u64) + shift0
+            let u0 = if x0 >= 1.0f64 { x0 - 1.0f64 } else { x0 }
+            let x1 = dynamics_halton(h_idx, 3u64) + shift1
+            let u1 = (if x1 >= 1.0f64 { x1 - 1.0f64 } else { x1 }).to_f32()
+            let x2 = dynamics_halton(h_idx, 5u64) + shift2
+            let u2 = (if x2 >= 1.0f64 { x2 - 1.0f64 } else { x2 }).to_f32()
+            let target = u0 * total_w
+            let ti: u64 = nt - 1u64
+            for j in 0u64..nt {
+                if cdf[j] >= target {
+                    ti = j
+                    break
+                }
+            }
+            let t = skin_tris[ti]
+            let i0 = t[0u64].to_u64()
+            let i1 = t[1u64].to_u64()
+            let i2 = t[2u64].to_u64()
+            let su = std.f32.sqrt(u1)
+            let bu = 1.0f32 - su
+            let bv = u2 * su
+            let bw = 1.0f32 - bu - bv
+            let root = dynamics_vec3(skin_positions[i0]).scale(bw)
+                .add(dynamics_vec3(skin_positions[i1]).scale(bu))
+                .add(dynamics_vec3(skin_positions[i2]).scale(bv))
+            let pid = if triangle_part_ids.is_empty() { 0u32 } else { triangle_part_ids[ti] }
+            let kn = dynamics_k_nearest_guides(root, pid, guide_parts.view_of(), guide_roots.view_of(), k_guides)
+            let guides = kn.0
+            let weights = kn.1
+            let g0 = guides[0u64]
+            let out_len = if ly.segments == 0u32 {
+                if g0 == 0xFFFFFFFFu32 { 2u64 } else { offsets[g0.to_u64() + 1u64].to_u64() - offsets[g0.to_u64()].to_u64() }
+            } else {
+                ly.segments.to_u64() + 1u64
+            }
+            let cseed64 = dynamics_hash_u64(ly.seed ^ ci.wrapping_mul(0x9e3779b97f4a7c15u64))
+            let r0 = dynamics_rand01(cseed64)
+            let r1 = dynamics_rand01(cseed64 ^ 0xA5A55A5Au64)
+            let r2 = dynamics_rand01(cseed64 ^ 0x5A5AA5A5u64)
+            let jitter = 1.0f32 + (r2 * 2.0f32 - 1.0f32) * ly.length_jitter
+            let len_mult = std.f32.max(ly.length_scale * jitter, 1e-3f32)
+            let seed32 = (cseed64 & 0xFFFFFFFFu64).to_u32()
+            let uv: [f32; 2] = if skin_uvs.is_empty() {
+                [0.0f32, 0.0f32]
+            } else {
+                let a = skin_uvs[i0]
+                let b = skin_uvs[i1]
+                let c = skin_uvs[i2]
+                [
+                    bw * a[0u64] + bu * b[0u64] + bv * c[0u64],
+                    bw * a[1u64] + bu * b[1u64] + bv * c[1u64],
+                ]
+            }
+            let new_total = checked_add_u64(total_points, out_len)?
+            if new_total > std.u32.MAX.to_u64() {
+                fail err_invalid("child point count overflow")
+            }
+            let guides_eff = guides
+            let weights_eff = weights
+            if guides_eff[0u64] == 0xFFFFFFFFu32 {
+                guides_eff[0u64] = 0u32
+                weights_eff[0u64] = 1.0f32
+            }
+            let res = dynamics_fur_child_points(
+                offsets,
+                guide_points,
+                guides_eff,
+                weights_eff,
+                root,
+                len_mult,
+                ly,
+                exact_whisker,
+                r0,
+                r1,
+                seed32,
+                out_len,
+            )?
+            let cp = res.0
+            let cr = res.1
+            for i in 0u64..cp.len() {
+                points.push(cp[i])
+                radii.push(cr[i])
+            }
+            out_offsets.push(new_total.to_u32())
+            total_points = new_total
+            surface_uv.push(uv)
+            layer_ids.push(li.to_u32())
+            random.push(r0)
+        }
+    }
+    dynamics_ChildCurves {
+        offsets: out_offsets,
+        points: points,
+        radii: radii,
+        surface_uv: surface_uv,
+        layer_ids: layer_ids,
+        random: random,
+    }
+}
+
+// ---- Output buffer allocation helpers ----
+
+priv fn dynamics_free_all(ptrs: [u64]) needs { FfiOs } {
+    for i in 0u64..ptrs.len() {
+        if ptrs[i] != 0u64 { FfiOs.free(ptrs[i]) }
+    }
+}
+
+priv fn dynamics_alloc_f32_values(vals: [f32], mut ptrs: Vec<u64>) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if vals.is_empty() { return 0u64 }
+    let bytes = checked_mul_u64(vals.len(), 4u64)?
+    let addr = FfiOs.alloc(bytes)
+    if addr == 0u64 { fail err_engine("out of memory allocating dynamics buffer") }
+    for i in 0u64..vals.len() {
+        raw_write_f32(addr + i * 4u64, vals[i])
+    }
+    ptrs.push(addr)
+    addr
+}
+
+priv fn dynamics_alloc_u32_values(vals: [u32], mut ptrs: Vec<u64>) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if vals.is_empty() { return 0u64 }
+    let bytes = checked_mul_u64(vals.len(), 4u64)?
+    let addr = FfiOs.alloc(bytes)
+    if addr == 0u64 { fail err_engine("out of memory allocating dynamics buffer") }
+    for i in 0u64..vals.len() {
+        raw_write_u32(addr + i * 4u64, vals[i])
+    }
+    ptrs.push(addr)
+    addr
+}
+
+priv fn dynamics_alloc_vec3_values(vals: [[f32; 3]], mut ptrs: Vec<u64>) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if vals.is_empty() { return 0u64 }
+    let bytes = checked_mul_u64(vals.len(), 12u64)?
+    let addr = FfiOs.alloc(bytes)
+    if addr == 0u64 { fail err_engine("out of memory allocating dynamics buffer") }
+    for i in 0u64..vals.len() {
+        let base = addr + i * 12u64
+        raw_write_f32(base, vals[i][0u64])
+        raw_write_f32(base + 4u64, vals[i][1u64])
+        raw_write_f32(base + 8u64, vals[i][2u64])
+    }
+    ptrs.push(addr)
+    addr
+}
+
+priv fn dynamics_alloc_vec2_values(vals: [[f32; 2]], mut ptrs: Vec<u64>) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if vals.is_empty() { return 0u64 }
+    let bytes = checked_mul_u64(vals.len(), 8u64)?
+    let addr = FfiOs.alloc(bytes)
+    if addr == 0u64 { fail err_engine("out of memory allocating dynamics buffer") }
+    for i in 0u64..vals.len() {
+        let base = addr + i * 8u64
+        raw_write_f32(base, vals[i][0u64])
+        raw_write_f32(base + 4u64, vals[i][1u64])
+    }
+    ptrs.push(addr)
+    addr
+}
+
+priv fn dynamics_write_vec3_result(addr: u64, points: [[f32; 3]]) needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, points.len(), 12u64, 4u64)?
+    for i in 0u64..points.len() {
+        let base = addr + i * 12u64
+        raw_write_f32(base, points[i][0u64])
+        raw_write_f32(base + 4u64, points[i][1u64])
+        raw_write_f32(base + 8u64, points[i][2u64])
+    }
+}
+
+// ---- Force fields ----
+
+priv fn dynamics_add_force_field_inner(mut st: SceneState, cfg: u64) -> () needs { std.Unsafe } fails { FfiError } {
+    let f = read_BaForceField(cfg)?
+    if f.kind > BA_FORCE_VORTEX
+        || !std.f32.is_finite(f.strength)
+        || !std.f32.is_finite(f.noise_scale)
+        || !std.f32.is_finite(f.falloff)
+        || !dynamics_finite3(f.direction)
+        || !dynamics_finite3(f.origin)
+    {
+        fail err_invalid("invalid force field parameters")
+    }
+    st.force_fields.push(f)
+    st.edited = true
+}
+
+pub fn impl_ba_scene_add_force_field(scene: u64, cfg: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_add_force_field_inner(mut st, cfg)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn dynamics_clear_force_fields_inner(mut st: SceneState) -> () {
+    st.force_fields = Vec.new<BaForceField>()
+    st.edited = true
+}
+
+pub fn impl_ba_scene_clear_force_fields(scene: u64) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    dynamics_clear_force_fields_inner(mut st)
+    scene_put(s_idx, s_bid, move st)
+}
+
+// ---- Raw fur children ----
+
+pub fn impl_ba_fur_children_raw(
+    input: u64,
+    skin_uvs: u64,
+    layers: u64,
+    layer_count: u64,
+    density_weights: u64,
+    density_count: u64,
+    part_ids: u64,
+    part_count: u64,
+    out: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let parsed = dynamics_parse_raw_hair(input, false, dynamics_CullMode.None)?
+    let skin_pos = match parsed.skin_verts.clone() {
+        .Some(v) => v,
+        .None => fail err_invalid("ba_fur_children_raw requires a skin mesh"),
+    }
+    let skin_tris = match parsed.skin_tris.clone() {
+        .Some(v) => v,
+        .None => fail err_invalid("ba_fur_children_raw requires a skin mesh"),
+    }
+    let uvs_vec: Vec<[f32; 2]> = if skin_uvs == 0u64 {
+        Vec.new<[f32; 2]>()
+    } else {
+        dynamics_read_vec2_list(skin_uvs, skin_pos.len())?
+    }
+    let raw_layers = read_BaFurLayer_slice(layers, layer_count)?
+    let fur_layers = Vec.with_capacity<dynamics_FurLayer>(raw_layers.len())
+    for i in 0u64..raw_layers.len() {
+        fur_layers.push(dynamics_fur_layer_from(raw_layers[i])?)
+    }
+    let density = read_f32_slice(density_weights, density_count)?
+    let parts = read_u32_slice(part_ids, part_count)?
+    let guide_pts = match parsed.initial_positions.clone() {
+        .Some(v) => v,
+        .None => parsed.rest.clone(),
+    }
+    let guide_parts = parsed.part_ids.clone()
+    let child = dynamics_fur_eval(
+        parsed.offsets.view_of(),
+        guide_pts.view_of(),
+        guide_parts.view_of(),
+        skin_pos.view_of(),
+        skin_tris.view_of(),
+        uvs_vec.view_of(),
+        density.view_of(),
+        parts.view_of(),
+        fur_layers.view_of(),
+    )?
+    let strand_count = child.offsets.len() - 1u64
+    let point_count = child.points.len()
+    let ptrs = Vec.new<u64>()
+    let res: Result<(), FfiError> = try {
+        let offsets_ptr = dynamics_alloc_u32_values(child.offsets.view_of(), mut ptrs)?
+        let points_ptr = dynamics_alloc_vec3_values(child.points.view_of(), mut ptrs)?
+        let radii_ptr = dynamics_alloc_f32_values(child.radii.view_of(), mut ptrs)?
+        let uv_ptr = dynamics_alloc_vec2_values(child.surface_uv.view_of(), mut ptrs)?
+        let layer_ptr = dynamics_alloc_u32_values(child.layer_ids.view_of(), mut ptrs)?
+        let random_ptr = dynamics_alloc_f32_values(child.random.view_of(), mut ptrs)?
+        let raw_out = BaFurChildrenRaw {
+            offsets: offsets_ptr,
+            points: points_ptr,
+            radii: radii_ptr,
+            surface_uv: uv_ptr,
+            layer_ids: layer_ptr,
+            random: random_ptr,
+            strand_count: strand_count,
+            point_count: point_count,
+        }
+        write_BaFurChildrenRaw(out, raw_out)?
+        .Ok(())
+    } catch {
+        e => {
+            dynamics_free_all(ptrs.view_of())
+            .Err(e)
+        }
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_fur_children_raw_free(out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if out == 0u64 { return }
+    let v = read_BaFurChildrenRaw(out)?
+    if v.offsets != 0u64 { FfiOs.free(v.offsets) }
+    if v.points != 0u64 { FfiOs.free(v.points) }
+    if v.radii != 0u64 { FfiOs.free(v.radii) }
+    if v.surface_uv != 0u64 { FfiOs.free(v.surface_uv) }
+    if v.layer_ids != 0u64 { FfiOs.free(v.layer_ids) }
+    if v.random != 0u64 { FfiOs.free(v.random) }
+    write_BaFurChildrenRaw(out, BaFurChildrenRaw {
+        offsets: 0u64,
+        points: 0u64,
+        radii: 0u64,
+        surface_uv: 0u64,
+        layer_ids: 0u64,
+        random: 0u64,
+        strand_count: 0u64,
+        point_count: 0u64,
+    })?
+}
+
+// ---- Raw hair under-skin clamp ----
+
+pub fn impl_ba_hair_clamp_raw(
+    offsets: u64,
+    strand_count: u64,
+    positions: u64,
+    radii: u64,
+    point_count: u64,
+    skin_verts: u64,
+    skin_vert_count: u64,
+    skin_tris: u64,
+    skin_tri_count: u64,
+    clearance: f32,
+    max_depth: f32,
+    flags: u32,
+    out_positions: u64,
+    out_lifted: u64,
+) needs { std.Unsafe } fails { FfiError } {
+    if strand_count == 0u64 || point_count == 0u64 {
+        fail err_invalid("ba_hair_clamp_raw requires non-empty strands and points")
+    }
+    if skin_vert_count < 3u64 || skin_tri_count == 0u64 {
+        fail err_invalid("ba_hair_clamp_raw requires a skin mesh")
+    }
+    if (flags & (0xFFFFFFFFu32 ^ 3u32)) != 0u32 {
+        fail err_invalid("unknown ba_hair_clamp_raw flags")
+    }
+    if !std.f32.is_finite(clearance) || clearance < 0.0f32 {
+        fail err_invalid("invalid clearance")
+    }
+    if !std.f32.is_finite(max_depth) || max_depth < 0.0f32 {
+        fail err_invalid("invalid max_depth")
+    }
+    if offsets == 0u64 || positions == 0u64 || radii == 0u64 || skin_verts == 0u64
+        || skin_tris == 0u64 || out_positions == 0u64
+    {
+        fail err_invalid("null pointer")
+    }
+    let off_len = checked_add_u64(strand_count, 1u64)?
+    let offsets_v = read_u32_slice(offsets, off_len)?
+    if offsets_v[0u64] != 0u32 || offsets_v[strand_count].to_u64() != point_count {
+        fail err_invalid("offsets must start at 0 and end at point_count")
+    }
+    for i in 1u64..offsets_v.len() {
+        if offsets_v[i] < offsets_v[i - 1u64] {
+            fail err_invalid("offsets must be monotonic")
+        }
+    }
+    let input_positions = dynamics_read_vec3_list(positions, point_count)?
+    for i in 0u64..input_positions.len() {
+        if !dynamics_finite3(input_positions[i]) {
+            fail err_invalid("non-finite hair position")
+        }
+    }
+    let radii_v = read_f32_slice(radii, point_count)?
+    for i in 0u64..radii_v.len() {
+        if !std.f32.is_finite(radii_v[i]) || radii_v[i] < 0.0f32 {
+            fail err_invalid("invalid hair radius")
+        }
+    }
+    let sv = dynamics_read_vec3_list(skin_verts, skin_vert_count)?
+    for i in 0u64..sv.len() {
+        if !dynamics_finite3(sv[i]) {
+            fail err_invalid("non-finite skin vertex")
+        }
+    }
+    let st = dynamics_read_u32_triples(skin_tris, skin_tri_count)?
+    let max_r: f32 = 0.0f32
+    for i in 0u64..radii_v.len() {
+        if std.f32.is_finite(radii_v[i]) {
+            max_r = std.f32.max(max_r, radii_v[i])
+        }
+    }
+    let empty_pts = Vec.new<[f32; 3]>()
+    let bounds_opt = dynamics_aabb_from_sets(input_positions.view_of(), empty_pts.view_of(), empty_pts.view_of())
+    let bounds: Option<dynamics_Aabb> = match bounds_opt {
+        .Some(a) => .Some(dynamics_aabb_inflated(a, max_depth + clearance + max_r + 0.01f32)),
+        .None => .None,
+    }
+    let tri_flags = Vec.filled<u32>(st.len(), 0u32)
+    let mesh = dynamics_cull_mesh(sv.clone(), sv, st, tri_flags, bounds)?
+    let clamped = dynamics_clamp_points(
+        offsets_v.view_of(),
+        move input_positions,
+        radii_v.view_of(),
+        mesh,
+        clearance,
+        max_depth,
+        flags,
+    )
+    dynamics_write_vec3_result(out_positions, clamped.0.view_of())?
+    if out_lifted != 0u64 {
+        check_ptr(out_lifted, 4u64)?
+        let lifted_u32 = if clamped.1 > std.u32.MAX.to_u64() { std.u32.MAX } else { clamped.1.to_u32() }
+        raw_write_u32(out_lifted, lifted_u32)
+    }
+}
+
+// ---- Raw hair settle / step ----
+
+priv fn dynamics_write_f32_values(
+    ptr: u64,
+    vals: [f32],
+    expected: u64,
+    what: str,
+) needs { std.Unsafe } fails { FfiError } {
+    if ptr == 0u64 { return }
+    if vals.len() != expected {
+        fail err_engine("ba_hair_gpu solver returned wrong $what count")
+    }
+    check_slice(ptr, expected, 4u64, 4u64)?
+    for i in 0u64..expected {
+        raw_write_f32(ptr + i * 4u64, vals[i])
+    }
+}
+
+priv fn dynamics_clamp_raw_skin(parsed: dynamics_RawHair, move points: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    if (parsed.flags & BA_HAIR_RAW_SKIN_COLLIDE) == 0u32 {
+        return points
+    }
+    if parsed.skin_clamp is .Some(mesh) {
+        let res = dynamics_clamp_points(
+            parsed.offsets.view_of(),
+            move points,
+            parsed.radii.view_of(),
+            mesh,
+            0.0f32,
+            mesh.max_depth,
+            3u32,
+        )
+        return res.0
+    }
+    points
+}
+
+priv fn dynamics_flat_to_points(flat: [f32], count: u64) -> Vec<[f32; 3]> fails { FfiError } {
+    if flat.len() != count * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong point count")
+    }
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let p = [flat[i * 3u64], flat[i * 3u64 + 1u64], flat[i * 3u64 + 2u64]]
+        if !dynamics_finite3(p) {
+            fail err_engine("ba_hair_gpu solver returned non-finite point")
+        }
+        out.push(p)
+    }
+    out
+}
+
+pub fn impl_ba_hair_settle_raw(
+    cfg: u64,
+    input: u64,
+    out_positions: u64,
+    out_stats: u64,
+) needs { std.Unsafe, SimBackend } fails { FfiError } {
+    let c = dynamics_read_hair_groom(cfg)?
+    let settings = dynamics_groom_settings(c)?
+    let sp_cfg = dynamics_groom_settle_params(c)?
+    let parsed = dynamics_parse_raw_hair(
+        input,
+        settings.double_sided,
+        dynamics_CullMode.Settle {
+            gravity: settings.gravity,
+            dt: sp_cfg.dt,
+            steps: sp_cfg.max_steps,
+            contact_radius: settings.contact_radius,
+        },
+    )?
+    let np = parsed.point_count
+    let ne = np - parsed.strand_count
+    let rest_only = (parsed.flags & BA_HAIR_RAW_REST_ONLY) != 0u32
+    if !rest_only {
+        check_ptr(out_positions, 4u64)?
+        if (parsed.flags & BA_HAIR_RAW_REQUIRE_GPU) != 0u32 && !SimBackend.gpu_available() {
+            fail err_engine("BA_HAIR_RAW_REQUIRE_GPU: GPU solver unavailable")
+        }
+    }
+    let raw_in = dynamics_read_hair_raw_input(input)?
+    let mode = if rest_only { HairSolveMode.RestOnly } else { HairSolveMode.Settle }
+    let req = HairSolveRequest {
+        mode: mode,
+        input: raw_in,
+        groom: Option<BaHairGroom>.Some(c),
+        hair: Option<BaHair>.None,
+        dt: sp_cfg.dt,
+        substeps: settings.substeps,
+    }
+    let solved = try SimBackend.solve_hair_op(req)
+    let res: HairSolveResult = match solved {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if res.positions.len() != np * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong point count")
+    }
+    if !res.velocities.is_empty() && res.velocities.len() != np * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong velocity count")
+    }
+    if !res.orientations.is_empty() && res.orientations.len() != ne * 4u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong orientation count")
+    }
+    if !res.rest_darboux.is_empty() && res.rest_darboux.len() != ne * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong rest darboux count")
+    }
+    if out_positions != 0u64 {
+        let points = dynamics_flat_to_points(res.positions.view_of(), np)?
+        dynamics_write_vec3_result(out_positions, points.view_of())?
+    }
+    if parsed.out_orientations != 0u64 {
+        dynamics_write_f32_values(parsed.out_orientations, res.orientations.view_of(), ne * 4u64, "orientation")?
+    }
+    if parsed.out_rest_darboux != 0u64 {
+        dynamics_write_f32_values(parsed.out_rest_darboux, res.rest_darboux.view_of(), ne * 3u64, "rest darboux")?
+    }
+    if out_stats != 0u64 {
+        write_BaHairSettleStats(out_stats, res.stats)?
+    }
+}
+
+pub fn impl_ba_hair_step_raw(
+    cfg: u64,
+    input: u64,
+    out_positions: u64,
+    out_velocities: u64,
+    out_stats: u64,
+) needs { std.Unsafe, SimBackend } fails { FfiError } {
+    let c = dynamics_read_hair_groom(cfg)?
+    let settings = dynamics_groom_settings(c)?
+    let n_frames = if c.frames == 0u32 { 1u32 } else { c.frames }
+    let dt = 1.0f32 / std.f32.max(settings.fps, 1e-6f32)
+    let parsed = dynamics_parse_raw_hair(
+        input,
+        settings.double_sided,
+        dynamics_CullMode.Step {
+            gravity: settings.gravity,
+            dt: dt,
+            frames: n_frames,
+            contact_radius: settings.contact_radius,
+        },
+    )?
+    let np = parsed.point_count
+    let ne = np - parsed.strand_count
+    check_ptr(out_positions, 4u64)?
+    if out_velocities != 0u64 {
+        check_slice(out_velocities, np * 3u64, 4u64, 4u64)?
+    }
+    if (parsed.flags & BA_HAIR_RAW_REQUIRE_GPU) != 0u32 && !SimBackend.gpu_available() {
+        fail err_engine("BA_HAIR_RAW_REQUIRE_GPU: GPU solver unavailable")
+    }
+    let raw_in = dynamics_read_hair_raw_input(input)?
+    let req = HairSolveRequest {
+        mode: HairSolveMode.Step,
+        input: raw_in,
+        groom: Option<BaHairGroom>.Some(c),
+        hair: Option<BaHair>.None,
+        dt: dt,
+        substeps: settings.substeps,
+    }
+    let solved = try SimBackend.solve_hair_op(req)
+    let res: HairSolveResult = match solved {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if res.positions.len() != np * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong point count")
+    }
+    if out_velocities != 0u64 && res.velocities.len() != np * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong velocity count")
+    }
+    if !res.velocities.is_empty() && res.velocities.len() != np * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong velocity count")
+    }
+    if !res.orientations.is_empty() && res.orientations.len() != ne * 4u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong orientation count")
+    }
+    if !res.rest_darboux.is_empty() && res.rest_darboux.len() != ne * 3u64 {
+        fail err_engine("ba_hair_gpu solver returned wrong rest darboux count")
+    }
+    let points = dynamics_flat_to_points(res.positions.view_of(), np)?
+    dynamics_write_vec3_result(out_positions, points.view_of())?
+    if out_velocities != 0u64 {
+        dynamics_write_f32_values(out_velocities, res.velocities.view_of(), np * 3u64, "velocity")?
+    }
+    if parsed.out_orientations != 0u64 {
+        dynamics_write_f32_values(parsed.out_orientations, res.orientations.view_of(), ne * 4u64, "orientation")?
+    }
+    if parsed.out_rest_darboux != 0u64 {
+        dynamics_write_f32_values(parsed.out_rest_darboux, res.rest_darboux.view_of(), ne * 3u64, "rest darboux")?
+    }
+    if out_stats != 0u64 {
+        write_BaHairSettleStats(out_stats, res.stats)?
+    }
+}
+
+// ---- Scene mesh / curve resolution helpers ----
+
+priv fn dynamics_object_for_data_idx(st: SceneState, data_id: u32) -> Option<u64> {
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].data_id is .Some(did) {
+            if did == data_id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn dynamics_object_index(st: SceneState, id: u32) -> Option<u64> {
+    if st.find_object_idx(id) is .Some(oi) { return .Some(oi) }
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].data_id is .Some(did) {
+            if did == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn dynamics_find_mesh_any(st: SceneState, id: u32) -> Option<(Option<u64>, u64)> {
+    if st.find_object_idx(id) is .Some(oi) {
+        if st.objects[oi].kind != BA_OBJ_MESH { return .None }
+        if st.objects[oi].data_id is .Some(did) {
+            if st.find_mesh_idx(did) is .Some(mi) {
+                return .Some((.Some(oi), mi))
+            }
+        }
+        return .None
+    }
+    if st.find_mesh_idx(id) is .Some(mi) {
+        return .Some((dynamics_object_for_data_idx(st, id), mi))
+    }
+    .None
+}
+
+priv fn dynamics_resolve_mesh_any(st: SceneState, id: u32) -> (Option<u64>, u64) fails { FfiError } {
+    if st.find_object_idx(id) is .Some(_) {
+        let (oi, mi) = st.resolve_mesh_obj(id)?
+        return (.Some(oi), mi)
+    }
+    if st.find_mesh_idx(id) is .Some(mi) {
+        return (dynamics_object_for_data_idx(st, id), mi)
+    }
+    fail err_invalid("unknown mesh object id $id")
+}
+
+priv fn dynamics_curve_index(st: SceneState, id: u32) -> Option<u64> {
+    if st.find_object_idx(id) is .Some(oi) {
+        let kind = st.objects[oi].kind
+        if kind == BA_OBJ_CURVE || kind == BA_OBJ_CURVES {
+            if st.objects[oi].data_id is .Some(did) {
+                if st.find_curve_idx(did) is .Some(ci) { return .Some(ci) }
+            }
+        }
+    }
+    if st.find_curve_idx(id) is .Some(ci) { return .Some(ci) }
+    if dynamics_object_for_data_idx(st, id) is .Some(oi) {
+        if st.objects[oi].data_id is .Some(did) {
+            if st.find_curve_idx(did) is .Some(ci) { return .Some(ci) }
+        }
+    }
+    .None
+}
+
+priv fn dynamics_curve_object_idx(st: SceneState, ci: u64) -> Option<u64> {
+    let cid = st.curves[ci].id
+    for i in 0u64..st.objects.len() {
+        let kind = st.objects[i].kind
+        if kind == BA_OBJ_CURVE || kind == BA_OBJ_CURVES {
+            if st.objects[i].data_id is .Some(did) {
+                if did == cid { return .Some(i) }
+            }
+        }
+    }
+    if st.find_object_idx(cid) is .Some(oi) { return .Some(oi) }
+    .None
+}
+
+priv fn dynamics_object_matrix(st: SceneState, oi_opt: Option<u64>) -> Mat4 fails { FfiError } {
+    if oi_opt is .Some(oi) {
+        return st.world_matrix(st.objects[oi].id)?
+    }
+    Mat4.identity()
+}
+
+priv fn dynamics_valid_new_name(st: SceneState, requested: str) -> str fails { FfiError } {
+    let used = false
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].name == requested { used = true }
+    }
+    if !st.is_engine {
+        if requested == "Camera" || requested == "Light" {
+            fail err_invalid("invalid or duplicate mesh name")
+        }
+        if used { fail err_invalid("invalid or duplicate mesh name") }
+        return requested.clone()
+    }
+    if !used { return requested.clone() }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(requested, n)
+        let taken = false
+        for i in 0u64..st.objects.len() {
+            if st.objects[i].name == cand { taken = true }
+        }
+        if !taken { return cand }
+        n += 1u32
+    }
+    requested.clone()
+}
+
+priv fn dynamics_material_id(st: SceneState, mat: u32) -> u32 fails { FfiError } {
+    if st.find_material_idx(mat) is .Some(_) { return mat }
+    if mat.to_u64() < st.materials.len() {
+        return st.materials[mat.to_u64()].id
+    }
+    fail err_invalid("material index")
+}
+
+priv fn dynamics_validate_groom_topology(offsets: [u32], points: [[f32; 3]], radii: [f32]) fails { FfiError } {
+    if offsets.len() < 2u64 || offsets[0u64] != 0u32 {
+        fail err_invalid("groom offsets must start at 0 with >= 1 strand")
+    }
+    if offsets[offsets.len() - 1u64].to_u64() != points.len() {
+        fail err_invalid("groom offsets tail must equal point count")
+    }
+    if radii.len() != points.len() {
+        fail err_invalid("groom radii length must equal point count")
+    }
+    for i in 0u64..points.len() {
+        if !dynamics_finite3(points[i]) { fail err_invalid("non-finite groom point") }
+    }
+    for i in 0u64..radii.len() {
+        if !std.f32.is_finite(radii[i]) || radii[i] <= 0.0f32 {
+            fail err_invalid("groom radii must be finite and positive")
+        }
+    }
+    for s in 0u64..offsets.len() - 1u64 {
+        let a = offsets[s].to_u64()
+        let b = offsets[s + 1u64].to_u64()
+        if b < a || b - a < 2u64 { fail err_invalid("each strand needs at least 2 points") }
+        for j in a + 1u64..b {
+            let d = dynamics_vec3(points[j]).sub(dynamics_vec3(points[j - 1u64])).length()
+            if !std.f32.is_finite(d) || d <= 1e-7f32 {
+                fail err_invalid("degenerate zero-length strand segment")
+            }
+        }
+    }
+}
+
+// ---- Scene rigid bake ----
+
+priv fn dynamics_has_tracks(st: SceneState, id: u32) -> bool {
+    if dynamics_object_index(st, id) is .Some(oi) {
+        return !st.objects[oi].keys_loc.is_empty() || !st.objects[oi].keys_rot.is_empty() || !st.objects[oi].keys_scale.is_empty()
+    }
+    false
+}
+
+priv fn dynamics_rigid_inner(mut st: SceneState, scene: u64, cfg: BaRigid, bodies: [BaBody]) -> () needs { SimBackend } fails { FfiError } {
+    let seen_ids = Vec.new<u32>()
+    for i in 0u64..bodies.len() {
+        let b = bodies[i]
+        if b.scene != scene { fail err_handle() }
+        let dup = true
+        for j in 0u64..seen_ids.len() {
+            if seen_ids[j] == b.id { dup = false }
+        }
+        if !dup {
+            fail err_invalid("dynamic bodies require distinct unparented meshes without pose keys")
+        }
+        if b.mass != 0.0f32 {
+            if dynamics_has_tracks(st, b.id) || st.find_curve_idx(b.id) is .Some(_) {
+                fail err_invalid("dynamic bodies require distinct unparented meshes without pose keys")
+            }
+            if st.is_engine {
+                if dynamics_object_index(st, b.id) is .Some(oi) {
+                    if st.objects[oi].parent is .Some(_) || !st.objects[oi].constraints.is_empty() {
+                        fail err_invalid("dynamic rigid body must have no parent, constraints or keys")
+                    }
+                }
+            }
+        }
+        seen_ids.push(b.id)
+        if dynamics_find_mesh_any(st, b.id) is .None {
+            fail err_invalid("rigid mesh")
+        }
+        if b.shape > 4u32 { fail err_invalid("rigid shape") }
+    }
+    let solved = try SimBackend.solve_rigid(cfg, bodies)
+    match solved {
+        .Ok(tracks) => {
+            for i in 0u64..bodies.len() {
+                let b = bodies[i]
+                if b.mass <= 0.0f32 { continue }
+                let .Some(oi) = dynamics_object_index(st, b.id) else { continue }
+                let track_i: i64 = -1i64
+                for ti in 0u64..tracks.len() {
+                    if tracks[ti].0 == b.id { track_i = ti.to_i64() }
+                }
+                if track_i < 0i64 { continue }
+                let ti = track_i.to_u64()
+                let entries_len = tracks[ti].1.len()
+                let last_pos = [0.0f32, 0.0f32, 0.0f32]
+                let last_rot = [0.0f32, 0.0f32, 0.0f32]
+                for fi in 0u64..entries_len {
+                    let e = tracks[ti].1[fi]
+                    let frame = e.0
+                    let pos = e.1
+                    let rot = Quat.from_xyzw(e.2).to_euler_xyz()
+                    st.objects[oi].keys_loc.push(Keyframe3 { frame: frame, value: pos, interp: 1u32 })
+                    st.objects[oi].keys_rot.push(Keyframe3 { frame: frame, value: rot, interp: 1u32 })
+                    last_pos = pos
+                    last_rot = rot
+                }
+                if entries_len > 0u64 {
+                    st.objects[oi].transform.location = last_pos
+                    st.objects[oi].transform.rotation = last_rot
+                }
+            }
+            st.edited = true
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_rigid(scene: u64, cfg: u64, bodies: u64, count: u64) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = read_BaRigid(cfg)?
+    let specs = read_BaBody_slice(bodies, count)?
+    if specs.is_empty() || c.frames == 0u32 {
+        fail err_invalid("rigid bake needs bodies and frames")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_rigid_inner(mut st, scene, c, specs.view_of())
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Scene cloth & soft body ----
+
+priv fn dynamics_resolve_pin_group(ptr: u64) -> Option<str> needs { FfiOs } fails { FfiError } {
+    if ptr == 0u64 { return .None }
+    let s = read_cstr(ptr)?
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn dynamics_vertex_group_pins(st: SceneState, mi: u64, group: Option<str>) -> Vec<f32> fails { FfiError } {
+    let n = st.meshes[mi].positions.len()
+    let out = Vec.filled<f32>(n, 0.0f32)
+    if group is .Some(g) {
+        let found: i64 = -1i64
+        for gi in 0u64..st.meshes[mi].vertex_groups.len() {
+            if st.meshes[mi].vertex_groups[gi].name == g { found = gi.to_i64() }
+        }
+        if found < 0i64 { fail err_invalid("unknown pin vertex group") }
+        let vg = st.meshes[mi].vertex_groups[found.to_u64()].clone()
+        for wi in 0u64..vg.weights.len() {
+            let pair = vg.weights[wi]
+            let idx = pair.0.to_u64()
+            if idx < n { out[idx] = pair.1 }
+        }
+    }
+    out
+}
+
+priv fn dynamics_validate_pins(pins: [f32], n: u64) fails { FfiError } {
+    if pins.len() != n {
+        fail err_invalid("invalid cloth dimensions, weights or fabric")
+    }
+    for i in 0u64..pins.len() {
+        if !std.f32.is_finite(pins[i]) || pins[i] < 0.0f32 || pins[i] > 1.0f32 {
+            fail err_invalid("invalid cloth dimensions, weights or fabric")
+        }
+    }
+}
+
+priv fn dynamics_validate_cloth_settings(cfg: BaCloth, solid: bool) fails { FfiError } {
+    let max_iterations: u32 = if solid { 8u32 } else { 2u32 }
+    let follow: f32 = if solid { 1.0f32 } else { 0.0f32 }
+    let mut_ok = true
+    for k in 0u64..3u64 {
+        if std.f32.abs(cfg.gravity[k]) > 1e4f32 || std.f32.abs(cfg.wind[k]) > 1e4f32 { mut_ok = false }
+    }
+    if !mut_ok
+        || cfg.substeps < 8u32 || cfg.substeps > 20u32
+        || cfg.iterations < 1u32 || cfg.iterations > max_iterations
+        || !std.f32.is_finite(cfg.fps) || cfg.fps < 1.0f32 || cfg.fps > 1000.0f32
+        || !std.f32.is_finite(cfg.thickness) || cfg.thickness < 0.00001f32 || cfg.thickness > 10.0f32
+        || !std.f32.is_finite(cfg.self_distance) || cfg.self_distance < 0.0f32 || cfg.self_distance > 10.0f32
+        || !std.f32.is_finite(cfg.speed_limit) || cfg.speed_limit < 0.001f32 || cfg.speed_limit > 1000.0f32
+        || follow < 0.0f32 || follow > 1.0f32
+        || !std.f32.is_finite(cfg.pin_compliance) || cfg.pin_compliance < 0.0f32 || cfg.pin_compliance > 1e6f32
+        || !std.f32.is_finite(cfg.damping) || cfg.damping < 0.0f32 || cfg.damping > 1e6f32
+    {
+        fail err_invalid("invalid XPBD settings")
+    }
+}
+
+priv fn dynamics_validate_cloth_fabric(cfg: BaCloth) fails { FfiError } {
+    if cfg.fabric == BA_CUSTOM_FABRIC {
+        if !std.f32.is_finite(cfg.kg_m2) || cfg.kg_m2 < 1e-6f32 || cfg.kg_m2 > 1e5f32
+            || !std.f32.is_finite(cfg.stretch) || cfg.stretch < 0.0f32 || cfg.stretch > 1e9f32
+            || !std.f32.is_finite(cfg.shear) || cfg.shear < 0.0f32 || cfg.shear > 1e9f32
+            || !std.f32.is_finite(cfg.bend) || cfg.bend < 0.0f32 || cfg.bend > 1e9f32
+            || !std.f32.is_finite(cfg.drag) || cfg.drag < 0.0f32 || cfg.drag > 1e9f32
+            || !std.f32.is_finite(cfg.lift) || cfg.lift < 0.0f32 || cfg.lift > 1e9f32
+            || !std.f32.is_finite(cfg.friction) || cfg.friction < 0.0f32 || cfg.friction > 1e9f32
+        {
+            fail err_invalid("invalid cloth dimensions, weights or fabric")
+        }
+    } else if cfg.fabric.to_u64() >= 7u64 {
+        fail err_invalid("cloth fabric")
+    }
+}
+
+priv fn dynamics_validate_cloth_mesh(st: SceneState, mi: u64) fails { FfiError } {
+    let n = st.meshes[mi].positions.len()
+    let ic = st.meshes[mi].indices.len()
+    if n == 0u64 || ic < 3u64 || (ic % 3u64) != 0u64 {
+        fail err_invalid("invalid cloth dimensions, weights or fabric")
+    }
+    if n > std.u32.MAX.to_u64() || ic / 3u64 > std.u32.MAX.to_u64() {
+        fail err_invalid("invalid cloth dimensions, weights or fabric")
+    }
+    for i in 0u64..n {
+        let p = st.meshes[mi].positions[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64])
+            || std.f32.abs(p[0u64]) > 1e6f32 || std.f32.abs(p[1u64]) > 1e6f32 || std.f32.abs(p[2u64]) > 1e6f32
+        {
+            fail err_invalid("invalid positions or changing topology")
+        }
+    }
+    for ti in 0u64..ic / 3u64 {
+        let a = st.meshes[mi].indices[ti * 3u64]
+        let b = st.meshes[mi].indices[ti * 3u64 + 1u64]
+        let c = st.meshes[mi].indices[ti * 3u64 + 2u64]
+        if a.to_u64() >= n || b.to_u64() >= n || c.to_u64() >= n {
+            fail err_invalid("triangle index out of range")
+        }
+        let pa = dynamics_vec3(st.meshes[mi].positions[a.to_u64()])
+        let pb = dynamics_vec3(st.meshes[mi].positions[b.to_u64()])
+        let pc = dynamics_vec3(st.meshes[mi].positions[c.to_u64()])
+        let area = 0.5f32 * pb.sub(pa).cross(pc.sub(pa)).length()
+        if area < 1e-12f32 {
+            fail err_invalid("degenerate cloth triangle")
+        }
+    }
+}
+
+priv fn dynamics_validate_colliders(st: SceneState, colliders: [u32]) fails { FfiError } {
+    for i in 0u64..colliders.len() {
+        if dynamics_find_mesh_any(st, colliders[i]) is .None {
+            fail err_invalid("cloth collider mesh")
+        }
+    }
+}
+
+priv fn dynamics_validate_soft_solid(st: SceneState, mi: u64, solid: BaSoftBody) fails { FfiError } {
+    if solid.resolution < 1u32 || solid.resolution > 40u32 {
+        fail err_invalid("softbody cage resolution must be between 1 and 40")
+    }
+    let n = st.meshes[mi].positions.len()
+    let ic = st.meshes[mi].indices.len()
+    if n == 0u64 || ic < 3u64 {
+        fail err_invalid("softbody cage needs a non-empty closed mesh")
+    }
+    let mut_lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let mut_hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..n {
+        let p = st.meshes[mi].positions[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64])
+            || std.f32.abs(p[0u64]) > 1e6f32 || std.f32.abs(p[1u64]) > 1e6f32 || std.f32.abs(p[2u64]) > 1e6f32
+        {
+            fail err_invalid("invalid softbody cage positions")
+        }
+        for k in 0u64..3u64 {
+            mut_lo[k] = std.f32.min(mut_lo[k], p[k])
+            mut_hi[k] = std.f32.max(mut_hi[k], p[k])
+        }
+    }
+    for ti in 0u64..ic / 3u64 {
+        let a = st.meshes[mi].indices[ti * 3u64]
+        let b = st.meshes[mi].indices[ti * 3u64 + 1u64]
+        let c = st.meshes[mi].indices[ti * 3u64 + 2u64]
+        if a.to_u64() >= n || b.to_u64() >= n || c.to_u64() >= n {
+            fail err_invalid("softbody cage face index out of range")
+        }
+    }
+    let longest = std.f32.max(
+        mut_hi[0u64] - mut_lo[0u64],
+        std.f32.max(mut_hi[1u64] - mut_lo[1u64], mut_hi[2u64] - mut_lo[2u64]),
+    )
+    if longest <= 0.0f32 || !std.f32.is_finite(longest) {
+        fail err_invalid("softbody cage mesh has no volume")
+    }
+    if solid.material == std.u32.MAX {
+        if !(solid.poisson >= 0.0f32 && solid.poisson < 0.5f32)
+            || !(solid.young >= 1.0f32 && solid.young <= 1e10f32)
+            || !(solid.density >= 0.001f32 && solid.density <= 1e6f32)
+            || !(solid.damping >= 0.0f32 && solid.damping <= 1e4f32)
+            || !(solid.friction >= 0.0f32 && solid.friction <= 10.0f32)
+        {
+            fail err_invalid("invalid soft-body material")
+        }
+    } else if solid.material.to_u64() >= 6u64 {
+        fail err_invalid("soft-body material")
+    }
+}
+
+priv fn dynamics_cloth_resolve_colliders(
+    st: SceneState,
+    colliders: [u32],
+    cloth_inv: Mat4,
+    scene_handle: u64,
+) -> (Vec<BaCollider>, Vec<MeshData>) fails { FfiError } {
+    let out_colliders = Vec.with_capacity<BaCollider>(colliders.len())
+    let out_meshes = Vec.with_capacity<MeshData>(colliders.len())
+    for i in 0u64..colliders.len() {
+        let id = colliders[i]
+        let (oi, mi) = dynamics_resolve_mesh_any(st, id)?
+        let mesh = st.meshes[mi].clone()
+        let cid = id
+        let world = Mat4.identity()
+        if oi is .Some(o) {
+            let obj = st.objects[o].clone()
+            cid = obj.id
+            world = st.world_matrix(obj.id)?
+        }
+        let rel = cloth_inv.mul(world)
+        let mut_mesh = mesh
+        for pi in 0u64..mut_mesh.positions.len() {
+            let p = rel.transform_point(dynamics_vec3(mut_mesh.positions[pi]))
+            if !p.is_finite() {
+                fail err_invalid("cloth collider mesh position is not finite")
+            }
+            mut_mesh.positions[pi] = p.to_arr()
+        }
+        let bb = Aabb.empty()
+        for pi in 0u64..mut_mesh.positions.len() {
+            bb.include(dynamics_vec3(mut_mesh.positions[pi]))
+        }
+        let center = if bb.valid { bb.min.add(bb.max).scale(0.5f32) } else { Vec3.zero() }
+        let half_extents = if bb.valid { bb.max.sub(bb.min).scale(0.5f32) } else { Vec3.zero() }
+        out_colliders.push(BaCollider {
+            scene: scene_handle,
+            id: cid,
+            sticky: 0u32,
+            center: center.to_arr(),
+            half_extents: half_extents.to_arr(),
+        })
+        out_meshes.push(mut_mesh)
+    }
+    (out_colliders, out_meshes)
+}
+
+priv fn dynamics_cloth_solve_backend(
+    st: SceneState,
+    oi_opt: Option<u64>,
+    mi: u64,
+    scene_handle: u64,
+    cfg: BaCloth,
+    pins: [f32],
+    colliders: [u32],
+    solid_opt: Option<BaSoftBody>,
+) -> Vec<[f32; 3]> needs { SimBackend } fails { FfiError } {
+    let n = st.meshes[mi].positions.len()
+    let mesh = st.meshes[mi].clone()
+    let cloth_world = Mat4.identity()
+    if oi_opt is .Some(o) {
+        let obj = st.objects[o].clone()
+        cloth_world = st.world_matrix(obj.id)?
+    }
+    let cloth_inv = cloth_world.inverse_affine() ?? Mat4.identity()
+    let (req_colliders, req_meshes) = dynamics_cloth_resolve_colliders(st, colliders, cloth_inv, scene_handle)?
+    let solved: Result<Vec<(u32, Vec<[f32; 3]>)>, FfiError> = match solid_opt {
+        .Some(solid) => try SimBackend.solve_scene_soft(SceneSoftRequest {
+            mesh: mesh,
+            cloth: cfg.clone(),
+            soft: solid,
+            pins: pins.to_vec(),
+            colliders: req_colliders,
+            collider_meshes: req_meshes,
+        }),
+        .None => try SimBackend.solve_scene_cloth(SceneClothRequest {
+            mesh: mesh,
+            config: cfg.clone(),
+            pins: pins.to_vec(),
+            colliders: req_colliders,
+            collider_meshes: req_meshes,
+        }),
+    }
+    let frames = match solved {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if frames.is_empty() {
+        fail err_engine("cloth solver returned no frames")
+    }
+    for i in 0u64..frames.len() {
+        let pts = frames[i].1.clone()
+        if pts.len() != n {
+            fail err_engine("cloth solver returned wrong vertex count")
+        }
+        for pi in 0u64..pts.len() {
+            if !dynamics_finite3(pts[pi]) {
+                fail err_engine("cloth solver returned non-finite point")
+            }
+        }
+    }
+    let best_idx = 0u64
+    let best_frame = frames[0u64].0
+    for i in 1u64..frames.len() {
+        if frames[i].0 >= best_frame {
+            best_frame = frames[i].0
+            best_idx = i
+        }
+    }
+    frames[best_idx].1.clone()
+}
+
+priv fn dynamics_cloth_apply(
+    mut st: SceneState,
+    scene_handle: u64,
+    mesh_id: u32,
+    cfg: BaCloth,
+    pins: Vec<f32>,
+    colliders: [u32],
+    solid_opt: Option<BaSoftBody>,
+) -> () needs { SimBackend } fails { FfiError } {
+    let (oi, mi) = dynamics_resolve_mesh_any(st, mesh_id)?
+    let n = st.meshes[mi].positions.len()
+    dynamics_validate_pins(pins.view_of(), n)?
+    dynamics_validate_cloth_mesh(st, mi)?
+    dynamics_validate_colliders(st, colliders)?
+    dynamics_validate_cloth_settings(cfg, solid_opt is .Some(_))?
+    if solid_opt is .None {
+        dynamics_validate_cloth_fabric(cfg)?
+    }
+    if solid_opt is .Some(solid) {
+        dynamics_validate_soft_solid(st, mi, solid)?
+    }
+    let pts = dynamics_cloth_solve_backend(st, oi, mi, scene_handle, cfg, pins.view_of(), colliders, solid_opt)?
+    st.meshes[mi].positions = pts
+    st.edited = true
+}
+
+priv fn dynamics_bake_cloth_inner(
+    mut st: SceneState,
+    scene_handle: u64,
+    mesh_id: u32,
+    cfg: BaCloth,
+    pins: Vec<f32>,
+    colliders: [u32],
+    solid_opt: Option<BaSoftBody>,
+) -> () needs { SimBackend } fails { FfiError } {
+    if cfg.frames == 0u32 || cfg.relax_pins > 1u32 {
+        fail err_invalid("cloth needs frames and a mesh that is no collider")
+    }
+    for i in 0u64..colliders.len() {
+        if colliders[i] == mesh_id {
+            fail err_invalid("cloth needs frames and a mesh that is no collider")
+        }
+    }
+    dynamics_cloth_apply(mut st, scene_handle, mesh_id, cfg, pins, colliders, solid_opt)?
+}
+
+priv fn dynamics_bake_cloth_group_inner(
+    mut st: SceneState,
+    scene_handle: u64,
+    mesh_id: u32,
+    cfg: BaCloth,
+    group: Option<str>,
+    colliders: [u32],
+    solid_opt: Option<BaSoftBody>,
+) -> () needs { SimBackend } fails { FfiError } {
+    if cfg.frames == 0u32 || cfg.relax_pins > 1u32 {
+        fail err_invalid("cloth needs frames and a mesh that is no collider")
+    }
+    for i in 0u64..colliders.len() {
+        if colliders[i] == mesh_id {
+            fail err_invalid("cloth needs frames and a mesh that is no collider")
+        }
+    }
+    let (_oi, mi) = dynamics_resolve_mesh_any(st, mesh_id)?
+    let pins = dynamics_vertex_group_pins(st, mi, group)?
+    dynamics_cloth_apply(mut st, scene_handle, mesh_id, cfg, pins, colliders, solid_opt)?
+}
+
+pub fn impl_ba_scene_cloth(
+    p0: u64,
+    mesh: u32,
+    p2: u64,
+    pins: u64,
+    count: u64,
+    colliders: u64,
+    collider_count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = read_BaCloth(p2)?
+    let pins_v = read_f32_slice(pins, count)?
+    let cols = read_u32_slice(colliders, collider_count)?
+    if c.frames == 0u32 || c.relax_pins > 1u32 {
+        fail err_invalid("cloth needs frames and a mesh that is no collider")
+    }
+    for i in 0u64..cols.len() {
+        if cols[i] == mesh { fail err_invalid("cloth needs frames and a mesh that is no collider") }
+    }
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try dynamics_bake_cloth_inner(mut st, p0, mesh, c, pins_v, cols.view_of(), .None)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_soft_body(
+    p0: u64,
+    mesh: u32,
+    p2: u64,
+    p3: u64,
+    pins: u64,
+    count: u64,
+    colliders: u64,
+    collider_count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = read_BaCloth(p2)?
+    let solid = read_BaSoftBody(p3)?
+    let pins_v = read_f32_slice(pins, count)?
+    let cols = read_u32_slice(colliders, collider_count)?
+    if c.frames == 0u32 || c.relax_pins > 1u32 {
+        fail err_invalid("cloth needs frames and a mesh that is no collider")
+    }
+    for i in 0u64..cols.len() {
+        if cols[i] == mesh { fail err_invalid("cloth needs frames and a mesh that is no collider") }
+    }
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try dynamics_bake_cloth_inner(mut st, p0, mesh, c, pins_v, cols.view_of(), .Some(solid))
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_cloth_vgroup(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    pin_group: u64,
+    colliders: u64,
+    count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = read_BaCloth(cfg)?
+    let cols = read_u32_slice(colliders, count)?
+    let group = dynamics_resolve_pin_group(pin_group)?
+    if c.frames == 0u32 || c.relax_pins > 1u32 {
+        fail err_invalid("cloth needs frames and a mesh that is no collider")
+    }
+    for i in 0u64..cols.len() {
+        if cols[i] == id { fail err_invalid("cloth needs frames and a mesh that is no collider") }
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_bake_cloth_group_inner(mut st, scene, id, c, group, cols.view_of(), .None)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_cloth_ex(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    pins: u64,
+    pin_count: u64,
+    colliders: u64,
+    collider_count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let mut_cfg = read_BaCloth(cfg)?
+    let pins_v = read_f32_slice(pins, pin_count)?
+    let col_specs = read_BaColliderConfig_slice(colliders, collider_count)?
+    let col_ids = Vec.with_capacity<u32>(col_specs.len())
+    let max_fric = mut_cfg.friction
+    let max_sticky: f32 = 0.0f32
+    let max_thick = mut_cfg.thickness
+    for i in 0u64..col_specs.len() {
+        let cs = col_specs[i]
+        if !std.f32.is_finite(cs.friction) || cs.friction < 0.0f32
+            || !std.f32.is_finite(cs.sticky) || cs.sticky < 0.0f32
+            || !std.f32.is_finite(cs.thickness) || cs.thickness < 0.0f32
+        {
+            fail err_invalid("invalid collider friction/sticky/thickness")
+        }
+        col_ids.push(cs.mesh_id)
+        max_fric = std.f32.max(max_fric, cs.friction)
+        max_sticky = std.f32.max(max_sticky, cs.sticky)
+        if cs.thickness > 0.0f32 { max_thick = std.f32.max(max_thick, cs.thickness) }
+    }
+    mut_cfg.friction = std.f32.min(max_fric, 1.0f32)
+    mut_cfg.damping = std.f32.min(mut_cfg.damping + max_sticky * 0.5f32, 10.0f32)
+    mut_cfg.thickness = max_thick
+    if mut_cfg.frames == 0u32 || mut_cfg.relax_pins > 1u32 {
+        fail err_invalid("cloth needs frames and a mesh that is no collider")
+    }
+    for i in 0u64..col_ids.len() {
+        if col_ids[i] == id { fail err_invalid("cloth needs frames and a mesh that is no collider") }
+    }
+    let c2 = mut_cfg
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_bake_cloth_inner(mut st, scene, id, c2, pins_v, col_ids.view_of(), .None)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_soft_body_vgroup(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    solid: u64,
+    pin_group: u64,
+    colliders: u64,
+    count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = read_BaCloth(cfg)?
+    let s = read_BaSoftBody(solid)?
+    let cols = read_u32_slice(colliders, count)?
+    let group = dynamics_resolve_pin_group(pin_group)?
+    if c.frames == 0u32 || c.relax_pins > 1u32 {
+        fail err_invalid("cloth needs frames and a mesh that is no collider")
+    }
+    for i in 0u64..cols.len() {
+        if cols[i] == id { fail err_invalid("cloth needs frames and a mesh that is no collider") }
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_bake_cloth_group_inner(mut st, scene, id, c, group, cols.view_of(), .Some(s))
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+// ---- Scene hair rod dynamics ----
+
+priv fn dynamics_validate_hair_settings(c: BaHair, spheres: [f32], sphere_count: u64) fails { FfiError } {
+    if !(c.diameter >= 1e-5f32 && c.diameter <= 3e-4f32)
+        || !(c.young >= 1e7f32 && c.young <= 1e11f32)
+        || !(c.density >= 400.0f32 && c.density <= 3000.0f32)
+        || !(c.poisson >= 0.0f32 && c.poisson < 0.5f32)
+    {
+        fail err_invalid("invalid fibre diameter, modulus, density or Poisson ratio")
+    }
+    let bounds_ok = true
+    for k in 0u64..3u64 {
+        if std.f32.abs(c.gravity[k]) > 200.0f32 || std.f32.abs(c.tip_force[k]) > 0.1f32 { bounds_ok = false }
+    }
+    if !std.f32.is_finite(c.fps) || c.fps <= 0.0f32 || c.substeps < 1u32 || c.iterations < 1u32
+        || !bounds_ok || !std.f32.is_finite(c.end_torque) || std.f32.abs(c.end_torque) > 0.01f32
+        || !(c.viscosity >= 0.0f32 && c.viscosity <= 100.0f32)
+        || !(c.air_density >= 0.0f32 && c.air_density <= 10.0f32)
+        || !(c.cross_drag >= 0.0f32 && c.cross_drag <= 10.0f32)
+        || !(c.axial_drag >= 0.0f32 && c.axial_drag <= 10.0f32)
+        || !(c.exposure >= 0.0f32 && c.exposure <= 1.0f32)
+        || !(c.friction >= 0.0f32 && c.friction <= 2.0f32)
+        || !(c.kinetic >= 0.0f32 && c.kinetic <= c.friction)
+        || !(c.margin >= 0.0f32 && c.margin <= 0.05f32)
+        || !(c.coupling >= 0.0f32 && c.coupling <= 200.0f32)
+        || !(c.pressure >= 0.0f32 && c.pressure <= 500.0f32)
+        || !(c.pitch >= 0.004f32 && c.pitch <= 0.12f32)
+    {
+        fail err_invalid("invalid clock, material or contact settings")
+    }
+    for i in 0u64..sphere_count {
+        let base = i * 4u64
+        let x = spheres[base]
+        let y = spheres[base + 1u64]
+        let z = spheres[base + 2u64]
+        let r = spheres[base + 3u64]
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z)
+            || std.f32.abs(x) > 100.0f32 || std.f32.abs(y) > 100.0f32 || std.f32.abs(z) > 100.0f32
+            || !std.f32.is_finite(r) || r < 0.002f32 || r > 3.0f32
+        {
+            fail err_invalid("invalid sphere set")
+        }
+    }
+}
+
+priv fn dynamics_validate_hair_curve(curve: CurveData) fails { FfiError } {
+    if curve.offsets.len() < 2u64 || curve.offsets[0u64] != 0u32 {
+        fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity")
+    }
+    if curve.offsets[curve.offsets.len() - 1u64].to_u64() != curve.points.len() {
+        fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity")
+    }
+    for s in 0u64..curve.offsets.len() - 1u64 {
+        let a = curve.offsets[s].to_u64()
+        let b = curve.offsets[s + 1u64].to_u64()
+        if b < a { fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity") }
+        let count = b - a
+        if !(count == 17u64 || count == 33u64 || count == 65u64 || count == 129u64) {
+            fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity")
+        }
+        for j in a..b {
+            let p = curve.points[j]
+            if !dynamics_finite3(p) || std.f32.abs(p[0u64]) > 4.0f32 || std.f32.abs(p[1u64]) > 4.0f32 || std.f32.abs(p[2u64]) > 4.0f32 {
+                fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity")
+            }
+        }
+        for j in a + 1u64..b {
+            let d = dynamics_vec3(curve.points[j]).sub(dynamics_vec3(curve.points[j - 1u64])).length()
+            if !(d >= 0.0001f32 && d <= 0.25f32) {
+                fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity")
+            }
+        }
+    }
+}
+
+priv fn dynamics_hair_inner(
+    mut st: SceneState,
+    id: u32,
+    c: BaHair,
+    spheres_flat: [f32],
+    sphere_count: u64,
+    col_meshes: [u32],
+) -> () needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let ci = match dynamics_curve_index(st, id) {
+        .Some(v) => v,
+        .None => fail err_invalid("hair needs a curves object"),
+    }
+    let curve = st.curves[ci].clone()
+    dynamics_validate_hair_curve(curve)?
+    dynamics_validate_hair_settings(c, spheres_flat, sphere_count)?
+    for i in 0u64..col_meshes.len() {
+        let _ = dynamics_resolve_mesh_any(st, col_meshes[i])?
+    }
+    let oi_opt = dynamics_curve_object_idx(st, ci)
+    if oi_opt is .Some(oi) {
+        let tr = st.objects[oi].transform
+        for k in 0u64..3u64 {
+            if !std.f32.is_finite(tr.scale[k]) || std.f32.abs(tr.scale[k] - 1.0f32) > 1e-5f32 {
+                fail err_invalid("hair dynamics require unit world scale")
+            }
+            if !std.f32.is_finite(tr.location[k]) || std.f32.abs(tr.location[k]) > 100.0f32 {
+                fail err_invalid("non-finite/out-of-range pose or non-unit orientation")
+            }
+            if !std.f32.is_finite(tr.rotation[k]) {
+                fail err_invalid("non-finite/out-of-range pose or non-unit orientation")
+            }
+        }
+    }
+    let n = curve.points.len()
+    let strand_count = curve.offsets.len() - 1u64
+    let rest_flat = Vec.with_capacity<f32>(n * 3u64)
+    for i in 0u64..n {
+        let p = curve.points[i]
+        rest_flat.push(p[0u64])
+        rest_flat.push(p[1u64])
+        rest_flat.push(p[2u64])
+    }
+    let radii_v = Vec.filled<f32>(n, std.f32.max(c.diameter * 0.5f32, 1e-5f32))
+    let ptrs = Vec.new<u64>()
+    let raw_res: Result<BaHairRawInput, FfiError> = try {
+        let offsets_ptr = dynamics_alloc_u32_values(curve.offsets.view_of(), mut ptrs)?
+        let rest_ptr = dynamics_alloc_f32_values(rest_flat.view_of(), mut ptrs)?
+        let radii_ptr = dynamics_alloc_f32_values(radii_v.view_of(), mut ptrs)?
+        let spheres_ptr = if sphere_count > 0u64 {
+            dynamics_alloc_f32_values(spheres_flat, mut ptrs)?
+        } else {
+            0u64
+        }
+        .Ok(BaHairRawInput {
+            struct_size: dynamics_HAIR_RAW_INPUT_SIZE,
+            flags: 0u32,
+            offsets: offsets_ptr,
+            strand_count: strand_count,
+            rest_positions: rest_ptr,
+            initial_positions: 0u64,
+            initial_velocities: 0u64,
+            radii: radii_ptr,
+            point_count: n,
+            clump_ids: 0u64,
+            part_ids: 0u64,
+            stiffness_scale: 0u64,
+            prev_rigid: 0u64,
+            curr_rigid: 0u64,
+            skin_verts: 0u64,
+            skin_prev_verts: 0u64,
+            skin_vert_count: 0u64,
+            skin_tris: 0u64,
+            skin_tri_count: 0u64,
+            spheres: spheres_ptr,
+            sphere_count: sphere_count,
+            capsules: 0u64,
+            capsule_count: 0u64,
+            collider_verts: 0u64,
+            collider_prev_verts: 0u64,
+            collider_vert_count: 0u64,
+            collider_tris: 0u64,
+            collider_tri_count: 0u64,
+            collider_tri_flags: 0u64,
+            rest_darboux: 0u64,
+            initial_orientations: 0u64,
+            out_orientations: 0u64,
+            out_rest_darboux: 0u64,
+        })
+    } catch {
+        e => {
+            dynamics_free_all(ptrs.view_of())
+            .Err(e)
+        }
+    }
+    let raw_in = match raw_res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let res = try SimBackend.solve_hair_raw(raw_in)
+    dynamics_free_all(ptrs.view_of())
+    match res {
+        .Ok(sol) => {
+            let solved = dynamics_flat_to_points(sol.0.view_of(), n)?
+            let frames = Map.new<u32, Vec<[f32; 3]>>()
+            frames.insert(0u32, curve.points.clone())
+            for f in 0u32..c.frames {
+                frames.insert(f + 1u32, solved.clone())
+            }
+            st.curves[ci].frames = frames
+            st.edited = true
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_hair(
+    p0: u64,
+    mesh: u32,
+    p2: u64,
+    spheres: u64,
+    count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = read_BaHair(p2)?
+    let sphere_elems = checked_mul_u64(count, 4u64)?
+    let spheres_flat = dynamics_read_f32_flat(spheres, sphere_elems)?
+    if c.frames == 0u32 || c.elastic > 1u32 {
+        fail err_invalid("hair frames or elasticity")
+    }
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try dynamics_hair_inner(mut st, mesh, c, spheres_flat.view_of(), count, Vec.new<u32>().view_of())
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_hair_ex(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    spheres: u64,
+    sphere_count: u64,
+    collider_meshes: u64,
+    mesh_count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = read_BaHair(cfg)?
+    let sphere_elems = checked_mul_u64(sphere_count, 4u64)?
+    let spheres_flat = dynamics_read_f32_flat(spheres, sphere_elems)?
+    let col_meshes = read_u32_slice(collider_meshes, mesh_count)?
+    if c.frames == 0u32 || c.elastic > 1u32 {
+        fail err_invalid("hair frames or elasticity")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_hair_inner(mut st, id, c, spheres_flat.view_of(), sphere_count, col_meshes.view_of())
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Scene hair groom / settle ----
+
+priv fn dynamics_groom_scene_inner(
+    mut st: SceneState,
+    id: u32,
+    cfg: BaHairGroom,
+    skin_mesh_id: u32,
+    spheres_flat: [f32],
+    sphere_count: u64,
+    capsules_flat: [f32],
+    capsule_count: u64,
+    col_meshes: [u32],
+    initial_positions: Option<Vec<[f32; 3]>>,
+    settle_only: bool,
+) -> BaHairSettleStats needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let ci = match dynamics_curve_index(st, id) {
+        .Some(v) => v,
+        .None => fail err_invalid("hair groom needs a curves object"),
+    }
+    let curve = st.curves[ci].clone()
+    if initial_positions is .Some(init) {
+        if init.len() != curve.points.len() {
+            fail err_invalid("initial_positions count must match curve point count")
+        }
+    }
+    let settings = dynamics_groom_settings(cfg)?
+    dynamics_prim_validate(spheres_flat, sphere_count, capsules_flat, capsule_count)?
+    let _ = settings
+    dynamics_validate_groom_topology(curve.offsets.view_of(), curve.points.view_of(), curve.radii.view_of())?
+    let oi_opt = dynamics_curve_object_idx(st, ci)
+    if oi_opt is .Some(oi) {
+        let tr = st.objects[oi].transform
+        for k in 0u64..3u64 {
+            if !std.f32.is_finite(tr.location[k])
+                || std.f32.abs(tr.location[k]) > 100.0f32
+                || !std.f32.is_finite(tr.rotation[k])
+                || !std.f32.is_finite(tr.scale[k])
+                || std.f32.abs(tr.scale[k] - 1.0f32) > 1e-4f32
+            {
+                fail err_invalid("hair groom dynamics require unit world scale")
+            }
+        }
+    }
+    let skin_positions = Vec.new<[f32; 3]>()
+    let skin_triangles = Vec.new<[u32; 3]>()
+    if skin_mesh_id != std.u32.MAX {
+        let (soi, smi) = dynamics_resolve_mesh_any(st, skin_mesh_id)?
+        let wm = dynamics_object_matrix(st, soi)?
+        let sv = st.meshes[smi].positions.clone()
+        for i in 0u64..sv.len() {
+            skin_positions.push(wm.transform_point(dynamics_vec3(sv[i])).to_arr())
+        }
+        let si = st.meshes[smi].indices.clone()
+        if (si.len() % 3u64) != 0u64 { fail err_invalid("skin mesh triangle index out of bounds") }
+        for ti in 0u64..si.len() / 3u64 {
+            skin_triangles.push([si[ti * 3u64], si[ti * 3u64 + 1u64], si[ti * 3u64 + 2u64]])
+        }
+        dynamics_skin_validate(skin_positions.view_of(), skin_triangles.view_of())?
+    }
+    for i in 0u64..col_meshes.len() {
+        let _ = dynamics_resolve_mesh_any(st, col_meshes[i])?
+    }
+    let n = curve.points.len()
+    let strand_count = curve.offsets.len() - 1u64
+    let rest_flat = Vec.with_capacity<f32>(n * 3u64)
+    for i in 0u64..n {
+        let p = curve.points[i]
+        rest_flat.push(p[0u64])
+        rest_flat.push(p[1u64])
+        rest_flat.push(p[2u64])
+    }
+    let ptrs = Vec.new<u64>()
+    let raw_res: Result<BaHairRawInput, FfiError> = try {
+        let offsets_ptr = dynamics_alloc_u32_values(curve.offsets.view_of(), mut ptrs)?
+        let rest_ptr = dynamics_alloc_f32_values(rest_flat.view_of(), mut ptrs)?
+        let radii_ptr = dynamics_alloc_f32_values(curve.radii.view_of(), mut ptrs)?
+        let spheres_ptr = if sphere_count > 0u64 { dynamics_alloc_f32_values(spheres_flat, mut ptrs)? } else { 0u64 }
+        let capsules_ptr = if capsule_count > 0u64 { dynamics_alloc_f32_values(capsules_flat, mut ptrs)? } else { 0u64 }
+        let skin_verts_ptr = if skin_positions.is_empty() {
+            0u64
+        } else {
+            dynamics_alloc_vec3_values(skin_positions.view_of(), mut ptrs)?
+        }
+        let skin_tris_ptr = if skin_triangles.is_empty() {
+            0u64
+        } else {
+            let flat_tris = Vec.with_capacity<u32>(skin_triangles.len() * 3u64)
+            for i in 0u64..skin_triangles.len() {
+                flat_tris.push(skin_triangles[i][0u64])
+                flat_tris.push(skin_triangles[i][1u64])
+                flat_tris.push(skin_triangles[i][2u64])
+            }
+            dynamics_alloc_u32_values(flat_tris.view_of(), mut ptrs)?
+        }
+        let init_ptr = if initial_positions is .Some(init) {
+            dynamics_alloc_vec3_values(init.view_of(), mut ptrs)?
+        } else {
+            0u64
+        }
+        .Ok(BaHairRawInput {
+            struct_size: dynamics_HAIR_RAW_INPUT_SIZE,
+            flags: 0u32,
+            offsets: offsets_ptr,
+            strand_count: strand_count,
+            rest_positions: rest_ptr,
+            initial_positions: init_ptr,
+            initial_velocities: 0u64,
+            radii: radii_ptr,
+            point_count: n,
+            clump_ids: 0u64,
+            part_ids: 0u64,
+            stiffness_scale: 0u64,
+            prev_rigid: 0u64,
+            curr_rigid: 0u64,
+            skin_verts: skin_verts_ptr,
+            skin_prev_verts: 0u64,
+            skin_vert_count: skin_positions.len(),
+            skin_tris: skin_tris_ptr,
+            skin_tri_count: skin_triangles.len(),
+            spheres: spheres_ptr,
+            sphere_count: sphere_count,
+            capsules: capsules_ptr,
+            capsule_count: capsule_count,
+            collider_verts: 0u64,
+            collider_prev_verts: 0u64,
+            collider_vert_count: 0u64,
+            collider_tris: 0u64,
+            collider_tri_count: 0u64,
+            collider_tri_flags: 0u64,
+            rest_darboux: 0u64,
+            initial_orientations: 0u64,
+            out_orientations: 0u64,
+            out_rest_darboux: 0u64,
+        })
+    } catch {
+        e => {
+            dynamics_free_all(ptrs.view_of())
+            .Err(e)
+        }
+    }
+    let raw_in = match raw_res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let res = try SimBackend.solve_hair_raw(raw_in)
+    dynamics_free_all(ptrs.view_of())
+    match res {
+        .Ok(sol) => {
+            let solved = dynamics_flat_to_points(sol.0.view_of(), n)?
+            if settle_only {
+                st.curves[ci].points = solved
+                st.curves[ci].frames = Map.new<u32, Vec<[f32; 3]>>()
+                st.edited = true
+            } else {
+                let frames = Map.new<u32, Vec<[f32; 3]>>()
+                frames.insert(0u32, curve.points.clone())
+                if cfg.frames > 1u32 {
+                    for f in 1u32..cfg.frames {
+                        frames.insert(f, solved.clone())
+                    }
+                }
+                st.curves[ci].frames = frames
+                st.edited = true
+            }
+            sol.1
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_hair_groom(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    skin_mesh_id: u32,
+    spheres: u64,
+    sphere_count: u64,
+    capsules: u64,
+    capsule_count: u64,
+    collider_meshes: u64,
+    mesh_count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = dynamics_read_hair_groom(cfg)?
+    let sphere_elems = checked_mul_u64(sphere_count, 4u64)?
+    let spheres_flat = dynamics_read_f32_flat(spheres, sphere_elems)?
+    let capsule_elems = checked_mul_u64(capsule_count, 7u64)?
+    let capsules_flat = dynamics_read_f32_flat(capsules, capsule_elems)?
+    let col_meshes = read_u32_slice(collider_meshes, mesh_count)?
+    if c.frames == 0u32 { fail err_invalid("hair groom frames must be >= 1") }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_groom_scene_inner(
+        mut st,
+        id,
+        c,
+        skin_mesh_id,
+        spheres_flat.view_of(),
+        sphere_count,
+        capsules_flat.view_of(),
+        capsule_count,
+        col_meshes.view_of(),
+        .None,
+        false,
+    )
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_hair_settle(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    skin_mesh_id: u32,
+    spheres: u64,
+    sphere_count: u64,
+    capsules: u64,
+    capsule_count: u64,
+    collider_meshes: u64,
+    mesh_count: u64,
+    out_stats: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = dynamics_read_hair_groom(cfg)?
+    let sphere_elems = checked_mul_u64(sphere_count, 4u64)?
+    let spheres_flat = dynamics_read_f32_flat(spheres, sphere_elems)?
+    let capsule_elems = checked_mul_u64(capsule_count, 7u64)?
+    let capsules_flat = dynamics_read_f32_flat(capsules, capsule_elems)?
+    let col_meshes = read_u32_slice(collider_meshes, mesh_count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_groom_scene_inner(
+        mut st,
+        id,
+        c,
+        skin_mesh_id,
+        spheres_flat.view_of(),
+        sphere_count,
+        capsules_flat.view_of(),
+        capsule_count,
+        col_meshes.view_of(),
+        .None,
+        true,
+    )
+    scene_put(s_idx, s_bid, move st)
+    let stats = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if out_stats != 0u64 {
+        write_BaHairSettleStats(out_stats, stats)?
+    }
+}
+
+pub fn impl_ba_scene_hair_groom_ex(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    skin_mesh_id: u32,
+    spheres: u64,
+    sphere_count: u64,
+    capsules: u64,
+    capsule_count: u64,
+    collider_meshes: u64,
+    mesh_count: u64,
+    initial_positions: u64,
+    initial_point_count: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = dynamics_read_hair_groom(cfg)?
+    let sphere_elems = checked_mul_u64(sphere_count, 4u64)?
+    let spheres_flat = dynamics_read_f32_flat(spheres, sphere_elems)?
+    let capsule_elems = checked_mul_u64(capsule_count, 7u64)?
+    let capsules_flat = dynamics_read_f32_flat(capsules, capsule_elems)?
+    let col_meshes = read_u32_slice(collider_meshes, mesh_count)?
+    let init_opt: Option<Vec<[f32; 3]>> = if initial_point_count == 0u64 {
+        .None
+    } else {
+        .Some(dynamics_read_vec3_list(initial_positions, initial_point_count)?)
+    }
+    if c.frames == 0u32 { fail err_invalid("hair groom frames must be >= 1") }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_groom_scene_inner(
+        mut st,
+        id,
+        c,
+        skin_mesh_id,
+        spheres_flat.view_of(),
+        sphere_count,
+        capsules_flat.view_of(),
+        capsule_count,
+        col_meshes.view_of(),
+        init_opt,
+        false,
+    )
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_hair_settle_ex(
+    scene: u64,
+    id: u32,
+    cfg: u64,
+    skin_mesh_id: u32,
+    spheres: u64,
+    sphere_count: u64,
+    capsules: u64,
+    capsule_count: u64,
+    collider_meshes: u64,
+    mesh_count: u64,
+    initial_positions: u64,
+    initial_point_count: u64,
+    out_stats: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    let c = dynamics_read_hair_groom(cfg)?
+    let sphere_elems = checked_mul_u64(sphere_count, 4u64)?
+    let spheres_flat = dynamics_read_f32_flat(spheres, sphere_elems)?
+    let capsule_elems = checked_mul_u64(capsule_count, 7u64)?
+    let capsules_flat = dynamics_read_f32_flat(capsules, capsule_elems)?
+    let col_meshes = read_u32_slice(collider_meshes, mesh_count)?
+    let init_opt: Option<Vec<[f32; 3]>> = if initial_point_count == 0u64 {
+        .None
+    } else {
+        .Some(dynamics_read_vec3_list(initial_positions, initial_point_count)?)
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_groom_scene_inner(
+        mut st,
+        id,
+        c,
+        skin_mesh_id,
+        spheres_flat.view_of(),
+        sphere_count,
+        capsules_flat.view_of(),
+        capsule_count,
+        col_meshes.view_of(),
+        init_opt,
+        true,
+    )
+    scene_put(s_idx, s_bid, move st)
+    let stats = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if out_stats != 0u64 {
+        write_BaHairSettleStats(out_stats, stats)?
+    }
+}
+
+// ---- Scene fur children ----
+
+priv fn dynamics_scene_fur_inner(
+    mut st: SceneState,
+    guides_id: u32,
+    skin_mesh_id: u32,
+    material_id: u32,
+    obj_name: str,
+    layers: [dynamics_FurLayer],
+    density: [f32],
+    parts: [u32],
+) -> u32 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let ci = match dynamics_curve_index(st, guides_id) {
+        .Some(v) => v,
+        .None => fail err_invalid("fur_children needs a guide curves object"),
+    }
+    let curve = st.curves[ci].clone()
+    let goi_opt = dynamics_curve_object_idx(st, ci)
+    let gm = dynamics_object_matrix(st, goi_opt)?
+    let frame_u32: u32 = if st.frame_current < 0i32 { 0u32 } else { st.frame_current.to_u32() }
+    let src_opt = curve.frames.get_cloned(frame_u32)
+    let src = match src_opt {
+        .Some(v) => v,
+        .None => curve.points.clone(),
+    }
+    let world_pts = Vec.with_capacity<[f32; 3]>(src.len())
+    for i in 0u64..src.len() {
+        world_pts.push(gm.transform_point(dynamics_vec3(src[i])).to_arr())
+    }
+    let (soi, smi) = dynamics_resolve_mesh_any(st, skin_mesh_id)?
+    let sm = dynamics_object_matrix(st, soi)?
+    let sv_local = st.meshes[smi].positions.clone()
+    let skin_positions = Vec.with_capacity<[f32; 3]>(sv_local.len())
+    for i in 0u64..sv_local.len() {
+        skin_positions.push(sm.transform_point(dynamics_vec3(sv_local[i])).to_arr())
+    }
+    let si = st.meshes[smi].indices.clone()
+    if (si.len() % 3u64) != 0u64 {
+        fail err_invalid("skin mesh triangle index out of bounds")
+    }
+    let skin_triangles = Vec.with_capacity<[u32; 3]>(si.len() / 3u64)
+    for ti in 0u64..si.len() / 3u64 {
+        skin_triangles.push([si[ti * 3u64], si[ti * 3u64 + 1u64], si[ti * 3u64 + 2u64]])
+    }
+    dynamics_skin_validate(skin_positions.view_of(), skin_triangles.view_of())?
+    dynamics_validate_groom_topology(curve.offsets.view_of(), world_pts.view_of(), curve.radii.view_of())?
+    let empty_parts = Vec.new<u32>()
+    let empty_uv = Vec.new<[f32; 2]>()
+    let child = dynamics_fur_eval(
+        curve.offsets.view_of(),
+        world_pts.view_of(),
+        empty_parts.view_of(),
+        skin_positions.view_of(),
+        skin_triangles.view_of(),
+        empty_uv.view_of(),
+        density,
+        parts,
+        layers,
+    )?
+    let mat_id = dynamics_material_id(st, material_id)?
+    let curve_name = dynamics_valid_new_name(st, obj_name)?
+    let attrs = Vec.new<MeshAttr>()
+    let uv_flat = Vec.with_capacity<f32>(child.surface_uv.len() * 2u64)
+    for i in 0u64..child.surface_uv.len() {
+        uv_flat.push(child.surface_uv[i][0u64])
+        uv_flat.push(child.surface_uv[i][1u64])
+    }
+    attrs.push(MeshAttr {
+        name: "surface_uv_coordinate",
+        domain: 1u32,
+        width: 2u32,
+        data_type: 0u32,
+        floats: uv_flat,
+        ints: Vec.new<i32>(),
+    })
+    let layer_flat = Vec.with_capacity<f32>(child.layer_ids.len())
+    for i in 0u64..child.layer_ids.len() {
+        layer_flat.push(child.layer_ids[i].to_f32())
+    }
+    attrs.push(MeshAttr {
+        name: "fur_layer",
+        domain: 1u32,
+        width: 1u32,
+        data_type: 0u32,
+        floats: layer_flat,
+        ints: Vec.new<i32>(),
+    })
+    let random_flat = Vec.with_capacity<f32>(child.random.len())
+    for i in 0u64..child.random.len() {
+        random_flat.push(child.random[i])
+    }
+    attrs.push(MeshAttr {
+        name: "fur_random",
+        domain: 1u32,
+        width: 1u32,
+        data_type: 0u32,
+        floats: random_flat,
+        ints: Vec.new<i32>(),
+    })
+    let cid = st.alloc_id()?
+    let curve_new = CurveData {
+        id: cid,
+        name: curve_name.clone(),
+        points: child.points.clone(),
+        radii: child.radii.clone(),
+        offsets: child.offsets.clone(),
+        material: mat_id,
+        kind: 0u32,
+        cyclic: false,
+        bevel_depth: 0.0f32,
+        bevel_resolution: 0u32,
+        attrs: attrs,
+        frames: Map.new<u32, Vec<[f32; 3]>>(),
+        idprops: Map.new<str, IdProp>(),
+    }
+    st.curves.push(curve_new)
+    let oid = st.alloc_obj_id()?
+    let obj = SceneObject.new(oid, curve_name, BA_OBJ_CURVES, .Some(cid))
+    obj.materials.push(mat_id)
+    st.objects.push(obj)
+    st.edited = true
+    oid
+}
+
+pub fn impl_ba_scene_fur_children(
+    scene: u64,
+    guides_id: u32,
+    skin_mesh_id: u32,
+    material_id: u32,
+    name: u64,
+    layers: u64,
+    layer_count: u64,
+    density_weights: u64,
+    density_count: u64,
+    part_ids: u64,
+    part_count: u64,
+    out_id: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    let obj_name = read_text(name)?
+    let raw_layers = read_BaFurLayer_slice(layers, layer_count)?
+    let density = read_f32_slice(density_weights, density_count)?
+    let parts = read_u32_slice(part_ids, part_count)?
+    let fur_layers = Vec.with_capacity<dynamics_FurLayer>(raw_layers.len())
+    for i in 0u64..raw_layers.len() {
+        fur_layers.push(dynamics_fur_layer_from(raw_layers[i])?)
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try dynamics_scene_fur_inner(
+        mut st,
+        guides_id,
+        skin_mesh_id,
+        material_id,
+        obj_name,
+        fur_layers.view_of(),
+        density.view_of(),
+        parts.view_of(),
+    )
+    scene_put(s_idx, s_bid, move st)
+    let new_id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, new_id)?
+}
+
+// __DYN_END__
+
+
+
+
+
+
+
+
+
+
+

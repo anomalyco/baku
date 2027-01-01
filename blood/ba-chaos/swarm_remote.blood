@@ -1,0 +1,900 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// G11 (remote_run_p2p_kill_telemetry) and G12 (url_ext_and_multi_cluster_p2p)
+// ported from crates/ba-chaos/src/scenarios/swarm_cloud.rs lines 1727-2586.
+
+@derive(Copy)
+pub struct LoopbackHttpServer {
+    pub handle: i64
+    pub port: u16
+}
+
+pub fn LoopbackHttpServer.start(path: str, body: Vec<u8>) -> LoopbackHttpServer needs { ChaosOs } fails { ChaosError } {
+    let (h, port) = os_http_srv_start(path, body.view_of(), "")?
+    LoopbackHttpServer { handle: h, port: port }
+}
+
+pub fn LoopbackHttpServer.addr(s: LoopbackHttpServer) -> str {
+    "127.0.0.1:${s.port}"
+}
+
+pub fn LoopbackHttpServer.gets(s: LoopbackHttpServer) -> u64 needs { ChaosOs } {
+    if s.handle < 0i64 {
+        return 0u64
+    }
+    os_http_srv_gets(s.handle)
+}
+
+pub fn LoopbackHttpServer.stop(mut s: LoopbackHttpServer) needs { ChaosOs } {
+    if s.handle >= 0i64 {
+        os_http_srv_stop(s.handle)
+        s.handle = -1i64
+    }
+}
+
+priv fn swr_vec_has(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn swr_join_comma(xs: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn swr_fmt_list(xs: [str]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"")
+        out.push(xs[i].clone())
+        out.push("\"")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn swr_starts_with_bytes(hay: [u8], needle: [u8]) -> bool {
+    if hay.len() < needle.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if hay[i] != needle[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn swr_snapshot_opt(env: IsolatedHome) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let r: Result<std.json.Value, ChaosError> = try env.status_snapshot()
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None
+    }
+}
+
+priv fn swr_active_remote_state(s: str) -> bool {
+    s == "unpacking" || s == "compiling" || s == "executing" || s == "sealing" || s == "indexing" || s == "pulling"
+}
+
+priv fn swr_issue_cloud_invite(mut env: IsolatedHome) -> (str, str) needs { ChaosOs } fails { ChaosError } {
+    let raw = env.admin_ok(["invite", "chaos", "600"])?
+    let parsed = j_parse(std.text.trim(raw.clone()))?
+    let id = match j_str_at(parsed, "id") {
+        .Some(v) => v.clone(),
+        .None => fail cerr("invite missing id")
+    }
+    let token = match j_str_at(parsed, "token") {
+        .Some(v) => v.clone(),
+        .None => fail cerr("invite missing token")
+    }
+    (id, token)
+}
+
+priv fn swr_parse_invite(raw: str) -> (str, str) fails { ChaosError } {
+    let parsed = j_parse(std.text.trim(raw))?
+    let id = match j_str_at(parsed, "id") {
+        .Some(v) => v.clone(),
+        .None => fail cerr("invite id")
+    }
+    let token = match j_str_at(parsed, "token") {
+        .Some(v) => v.clone(),
+        .None => fail cerr("invite token")
+    }
+    (id, token)
+}
+
+priv fn swr_wait_invite_idle(mut env: IsolatedHome, invite_id: str) -> () needs { ChaosOs } fails { ChaosError } {
+    let until = now_mono_ms() + 30000u64
+    loop {
+        env.check()?
+        let state = std.text.trim(env.admin_ok(["inspect", invite_id.clone()])?)
+        if state == "idle" {
+            return
+        }
+        ensure_ok(now_mono_ms() < until, "ephemeral cloud invite ${invite_id} stayed ${state}")?
+        env.pause(100u64)?
+    }
+}
+
+priv fn swr_write_ext_files(ext_dir: str) -> () needs { std.sys.Fs } fails { ChaosError } {
+    fs_write_text(path_join(ext_dir.clone(), "extension.toml"), r##"[extension]
+schema = "baku.extension/2"
+id = "baku.pure_ext"
+version = "1.0.0"
+name = "Pure Blood Chaos Extension"
+summary = "Minimal pure-Blood ABI v3 extension with duplicate-chunk asset payload"
+
+[native]
+abi_version = 3
+library = "baku_pure_ext"
+
+[capabilities]
+ops = ["baku.pure_ext.marker"]
+
+[blood]
+package = "baku_pure_ext"
+path = "blood"
+"##)?
+    fs_write_text(path_join(ext_dir.clone(), "package.blood"), r#"Package {
+    name: "baku_pure_ext"
+    version: "1.0.0"
+    toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["@indirect", "ba_ext_init_blood", "baku_pure_ext_marker"] }
+}
+"#)?
+    fs_write_text(path_join2(ext_dir.clone(), "src", "lib.blood"), r##"namespace baku_pure_ext
+
+pub const OK: i32 = 0i32
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32
+    @indirect fn reg_op(fp: u64, reg_ctx: u64, name: [u8], doc: [u8], req_schema_tag: u32, resp_schema_tag: u32, flags: u32, call: u64) -> i32
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32
+}
+
+pub extern service SelfSyms {
+    @c_symbol("baku_pure_ext_marker")
+    fn marker_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_write: u64
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn get_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<Addrs, Addrs>(ctx, { (a: Addrs) -> Addrs => a })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 1000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn marker_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = get_addrs(ctx) ?? return 2i32
+    let st = HostRaw.buf_clear(a.buf_clear, out)
+    if st != OK { return st }
+    let marker: [u8] = [69u8, 120u8, 116u8, 66u8, 108u8, 111u8, 111u8, 100u8, 66u8, 111u8, 120u8]
+    HostRaw.buf_write(a.buf_write, out, marker)
+}
+
+@export("baku_pure_ext_marker")
+pub fn baku_pure_ext_marker(ctx: u64, _scene: u64, _req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            marker_impl(ctx, out)
+        }
+    }
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, _assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            if abi_version != 3u32 { return 1i32 }
+            let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+            let f_op = lookup_addr(host_lookup, "ba_ext_reg_op")
+            let f_clear = lookup_addr(host_lookup, "ba_ext_buf_clear")
+            let f_write = lookup_addr(host_lookup, "ba_ext_buf_write")
+            if f_meta == 0u64 || f_op == 0u64 || f_clear == 0u64 || f_write == 0u64 { return 1i32 }
+            let h = 0u64
+            match move std.hot.try_box_new_shared<Addrs>(Addrs { buf_clear: f_clear, buf_write: f_write }) {
+                .Ok(v) => { h = v },
+                .Err(_b) => { return 2i32 }
+            }
+            let st = HostRaw.reg_meta(f_meta, reg_ctx, "baku.pure_ext", "1.0.0", "Pure Blood Chaos Extension", "Minimal pure-Blood ABI v3 extension", h)
+            if st != OK { return st }
+            let st = HostRaw.reg_op(f_op, reg_ctx, "baku.pure_ext.marker", "Return ExtBloodBox marker bytes.", 0u32, 0u32, 0u32, SelfSyms.marker_sym().raw())
+            if st != OK { return st }
+            OK
+        }
+    }
+}
+"##)?
+    fs_write_text(path_join2(ext_dir.clone(), "blood", "package.blood"), "Package {\n    name: \"baku_pure_ext\"\n    version: \"1.0.0\"\n    toolchain: \"0.0.30\"\n}\n")?
+    fs_write_text(path_join3(ext_dir.clone(), "blood", "src", "lib.blood"), "namespace baku_pure_ext\n\npub fn marker_len() -> u32 {\n    11u32\n}\n")?
+}
+
+pub fn build_pure_blood_abi_v3_ext(work: str, ext_dir: str, dup_blocks: u64) -> u64 needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    fs_mkdir_all(path_join(ext_dir.clone(), "src"))?
+    fs_mkdir_all(path_join2(ext_dir.clone(), "blood", "src"))?
+    fs_mkdir_all(path_join(ext_dir.clone(), "assets"))?
+    swr_write_ext_files(ext_dir.clone())?
+
+    let block_len: u64 = 4u64 * 1024u64 * 1024u64
+    let payload_len: u64 = block_len * dup_blocks
+    let payload = Vec.filled(payload_len, 0u8)
+    fs_write(path_join(ext_dir.clone(), "assets/dup_payload.bin"), payload.view_of())?
+
+    let host = "${os_host_os_str()}-${os_host_arch_str()}"
+    let lib_name = "${dll_prefix()}baku_pure_ext.${dll_ext()}"
+    let lib_dir = path_join2(ext_dir.clone(), "lib", host)
+    fs_mkdir_all(lib_dir.clone())?
+    let lib_path = path_join(lib_dir, lib_name)
+    let cache = path_join(work.clone(), "ext-blood-cache")
+    fs_mkdir_all(cache.clone())?
+    let _ = ChaosOs.chmod(std.bytes.of_str(cache.clone()), 0o700u32)
+    let blood = env_var("BLOOD_BIN") ?? "blood"
+    let spec = CmdSpec.new(blood)
+    spec.args.push("--no-color")
+    spec.args.push("build")
+    spec.args.push("baku_pure_ext")
+    spec.args.push("--release")
+    spec.args.push("--emit")
+    spec.args.push("cdylib")
+    spec.args.push("-o")
+    spec.args.push(lib_path.clone())
+    spec.cwd = ext_dir.clone()
+    spec = spec.env("BLOOD_TOOLCHAIN", "local")
+    spec = spec.env("BLOOD_CACHE_DIR", cache)
+    let out = os_run_output(spec, .None)?
+    let code = out.0
+    let stdout_s = std.text.from_utf8_lossy(out.1.view_of())
+    let stderr_s = std.text.from_utf8_lossy(out.2.view_of())
+    ensure_ok(code == 0i32 && fs_is_file(lib_path.clone()), "blood build pure-Blood ABI v3 extension failed: ${swm_redact_diagnostic(stdout_s, stderr_s)}")?
+    payload_len
+}
+
+priv fn swr_g11_script(frames: u32) -> str {
+    let out = r##"use baku
+use baku_pure_ext
+
+pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt, std.sys.Stdio } fails { baku.BaError } {
+    s.render_engine("CYCLES")?
+    s.frame_range(1i32, "##
+    out.push("${frames}i32)?\n")
+    out.push(r##"    s.sky(0.06, 0.08, 0.12)?
+    let _ = s.light(baku.point(900.0, 0.25).at(3.0, -2.0, 4.0))?
+    let floor_mat = s.material("Floor", baku.pbr(0.32, 0.33, 0.36, 0.0, 0.7))?
+    let box_mat = s.material("HeroMat", baku.pbr(0.78, 0.24, 0.14, 0.1, 0.38))?
+    let _ = s.plane("Floor", 10.0, 10.0)?.at(0.0, 0.0, -0.7)?.mat(floor_mat)?
+    let n = baku_pure_ext.marker_len()
+    let req: Vec<u8> = Vec.new<u8>()
+    let marker = s.ext_call("baku.pure_ext.marker", req.view_of())?
+    let name = std.text.from_utf8_lossy(marker.view_of())
+    std.sys.Stdio.write_out(std.bytes.of_str("EXT_MARKER=${name} LEN=${n}\n")) ?? ()
+    let hero = s.box(name, 1.4, 1.4, 1.4)?.at(-0.8, 0.0, 0.0)?.mat(box_mat)?
+    let _ = hero.key_loc(1u32, -0.8, 0.0, 0.0)?
+    let _ = hero.key_loc("##)
+    out.push("${frames}")
+    out.push(r##"u32, 0.8, 0.0, 0.0)?
+    let cam_cfg = baku.camera(35.0).at(4.0, -4.0, 3.0).look_at(0.0, 0.0, 0.0)
+    let _ = s.add_camera("Camera", cam_cfg)?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Main",
+        camera: cam_cfg,
+    })?
+    s.frame(1u32)?
+}
+"##)
+    out
+}
+
+pub fn scen_remote_run_p2p_kill_telemetry(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g11-", "CPU", false, false)?
+    defer { env.close() }
+    let frames = 12u32
+    let width = 160u32
+    let height = 120u32
+    let studio = path_join2(env.base.clone(), "assets", "g11")
+    let ext_dir = path_join3(studio.clone(), ".baku", "extensions", "baku_pure_ext")
+    let dup_payload_bytes = build_pure_blood_abi_v3_ext(env.base.clone(), ext_dir.clone(), 3u64)?
+    let script = path_join(studio.clone(), "remote_ext_scene.blood")
+    fs_write_text(script.clone(), swr_g11_script(frames))?
+
+    let ids = Vec.new<str>()
+    let peer_ids = Vec.new<str>()
+    let workers = Vec.new<EphemeralCloudWorker>()
+    defer swp_close_workers_quiet(mut workers)
+    let known_peers = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let (id, token) = swr_issue_cloud_invite(mut env)?
+        let worker_state_parent = path_join(env.base.clone(), "wstate")
+        fs_mkdir_all(worker_state_parent.clone())?
+        let worker = EphemeralCloudWorker.spawn_with_env(env.daemon_bin.clone(), "CPU", id.clone(), token.clone(), .Some(worker_state_parent), Vec.new<(str, str)>())?
+        workers.push(worker)
+        swr_wait_invite_idle(mut env, id.clone())?
+        let until = now_mono_ms() + 10000u64
+        let peer_id = ""
+        let found_peer = false
+        while !found_peer {
+            env.check()?
+            let snap_opt = swr_snapshot_opt(env)
+            if snap_opt is .Some(snap) {
+                let ws = match j_get(snap, "workers") {
+                    .Some(v) => j_arr_items(v),
+                    .None => Vec.new<std.json.Value>()
+                }
+                for w in ws {
+                    if j_str_at(w, "id") is .Some(wid) {
+                        if wid != "home" && !swr_vec_has(known_peers, wid) {
+                            peer_id = wid.clone()
+                            found_peer = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !found_peer {
+                ensure_ok(now_mono_ms() < until, "worker ${id} missing from status snapshot")?
+                env.pause(50u64)?
+            }
+        }
+        known_peers.push(peer_id.clone())
+        peer_ids.push(peer_id)
+        ids.push(id)
+        k = k + 1u64
+    }
+
+    let spec = env.command(env.ba_bin.clone(), Vec.new<(str, str)>())
+    spec.args.push("status")
+    let status_res = swm_run_cmd(spec, .None, env.deadline)?
+    ensure_ok(status_res.success, "ba status failed: ${swm_redact_diagnostic(status_res.stdout, status_res.stderr)}")?
+    let init_snap = env.status_snapshot()?
+    let min_cache_budget: u64 = std.u64.MAX
+    for pid in peer_ids {
+        let budget = 0u64
+        let ws = match j_get(init_snap, "workers") {
+            .Some(v) => j_arr_items(v),
+            .None => Vec.new<std.json.Value>()
+        }
+        for w in ws {
+            if j_str_at(w, "id") is .Some(wid) {
+                if wid == pid {
+                    budget = j_u64_at(w, "cache_budget_bytes") ?? 0u64
+                }
+            }
+        }
+        ensure_ok(budget > 0u64, "connected worker ${pid} reported cache_budget_bytes=0 in status snapshot: ${j_encode(init_snap)}")?
+        if budget < min_cache_budget {
+            min_cache_budget = budget
+        }
+    }
+
+    let (dead_boot_id, _dead_boot_tok) = swr_issue_cloud_invite(mut env)?
+    let _ = env.admin_ok(["health", dead_boot_id.clone(), "terminated"])?
+    let invite_list = ids.clone()
+    invite_list.push(dead_boot_id)
+
+    let out_dir = path_join(h.root.clone(), "g11-out")
+    let pulled_scene = path_join(env.base.clone(), "g11-pulled.blend")
+    let args = Vec.new<str>()
+    args.push("run")
+    args.push(script.clone())
+    args.push("--root")
+    args.push(studio.clone())
+    args.push("--invite")
+    args.push(swr_join_comma(invite_list.view_of()))
+    args.push("--cloud-only")
+    args.push("--pull-scene")
+    args.push(pulled_scene.clone())
+    args.push("--frame_start")
+    args.push("1")
+    args.push("--frame_end")
+    args.push("${frames}")
+    args.push("--width")
+    args.push("${width}")
+    args.push("--height")
+    args.push("${height}")
+    args.push("--samples")
+    args.push("12")
+    args.push("--out_dir")
+    args.push(out_dir.clone())
+    let studio_str = studio.clone()
+    let envs = Vec.new<(str, str)>()
+    envs.push(("BAKU_FARM_ASSET_ROOT", studio_str))
+    let bg = env.spawn_render("chaos", args, envs)?
+    defer { bg.close() }
+
+    let seen_states = Vec.new<str>()
+    let max_input_bytes_sent: u64 = 0u64
+    let max_home_tx_bps: u64 = 0u64
+    let solver_peer: Option<str> = .None
+    let killed_idx: Option<u64> = .None
+    let killed_at_verified: u64 = 0u64
+
+    while !bg.finished()? {
+        let snap_opt = swr_snapshot_opt(env)
+        if snap_opt is .Some(snap) {
+            let ws = match j_get(snap, "workers") {
+                .Some(v) => j_arr_items(v),
+                .None => Vec.new<std.json.Value>()
+            }
+            for w in ws {
+                if j_str_at(w, "id") is .Some(wid) {
+                    if wid == "home" {
+                        let tx = j_u64_at(w, "tx_bps") ?? 0u64
+                        if tx > max_home_tx_bps {
+                            max_home_tx_bps = tx
+                        }
+                    } else {
+                        if j_str_at(w, "state") is .Some(st) {
+                            if !swr_vec_has(seen_states, st) {
+                                seen_states.push(st.clone())
+                            }
+                        }
+                        let sent = j_u64_at(w, "input_bytes_sent") ?? 0u64
+                        if sent > max_input_bytes_sent {
+                            max_input_bytes_sent = sent
+                            solver_peer = .Some(wid.clone())
+                        }
+                    }
+                }
+            }
+            if killed_idx is .None {
+                let jobs = match j_get(snap, "jobs") {
+                    .Some(v) => j_arr_items(v),
+                    .None => Vec.new<std.json.Value>()
+                }
+                for job in jobs {
+                    let sess = j_str_at(job, "session") ?? ""
+                    let total = j_u64_at(job, "total") ?? 0u64
+                    if sess == "chaos" && total == frames.to_u64() {
+                        let stage = j_str_at(job, "stage") ?? ""
+                        let verified = j_u64_at(job, "verified") ?? 0u64
+                        let p2p_ok = j_u64_at(job, "p2p_succeeded") ?? 0u64
+                        let peer_bytes = j_u64_at(job, "peer_bytes_transferred") ?? 0u64
+                        if stage == "render" && p2p_ok > 0u64 && peer_bytes > 0u64 && verified >= 1u64 && verified + 2u64 < frames.to_u64() {
+                            let victim = 0u64
+                            let chosen = false
+                            let i: u64 = 0u64
+                            while i < workers.len() {
+                                let matches_solver = match solver_peer {
+                                    .Some(sp) => sp == peer_ids[i],
+                                    .None => false
+                                }
+                                if !matches_solver {
+                                    victim = i
+                                    chosen = true
+                                    break
+                                }
+                                i = i + 1u64
+                            }
+                            if !chosen {
+                                victim = workers.len() - 1u64
+                            }
+                            workers[victim].kill_abruptly()
+                            let health_res: Result<str, ChaosError> = try env.admin_ok(["health", ids[victim].clone(), "terminated"])
+                            match health_res {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                            killed_idx = .Some(victim)
+                            killed_at_verified = verified
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        env.pause(50u64)?
+    }
+
+    let run_json = bg.wait_json()?
+    let ok_flag = j_bool_at(run_json, "ok") ?? false
+    let remote_flag = j_bool_at(run_json, "remote") ?? false
+    ensure_ok(ok_flag && remote_flag, "G11 remote ba run receipt not ok/remote: ${j_encode(run_json.clone())}")?
+    let stdout = j_str_at(run_json, "stdout") ?? ""
+    ensure_ok(std.text.contains(stdout, "EXT_MARKER=ExtBloodBox LEN=11"), "pure-Blood ABI v3 extension did not execute cleanly: stdout=${stdout}")?
+    let frames_rendered_opt: Option<u64> = match j_ptr(run_json, "/sequence/frames_rendered") {
+        .Some(v) => v.as_u64(),
+        .None => .None
+    }
+    ensure_ok(frames_rendered_opt == .Some(frames.to_u64()), "G11 did not render all ${frames} frames: ${j_encode(run_json.clone())}")?
+    ensure_ok(killed_idx is .Some(_), "G11 render finished before a mid-render worker SIGKILL could be injected")?
+
+    let hashes = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    let idx: u32 = 1u32
+    while idx <= frames {
+        let frame_path = path_join(out_dir, "frame_${fmt_u64_pad(idx.to_u64(), 4u64)}.png")
+        let data = fs_read(frame_path)?
+        let img = png_decode_rgba(data.view_of())?
+        let pixels: u64 = img.w.to_u64() * img.h.to_u64()
+        let nonblack = false
+        let pi: u64 = 0u64
+        while pi < pixels {
+            let base = pi * 4u64
+            let r = img.pixels[base]
+            let g = img.pixels[base + 1u64]
+            let b = img.pixels[base + 2u64]
+            let m = std.num.max(std.num.max(r, g), b)
+            if m > 8u8 {
+                nonblack = true
+                break
+            }
+            pi = pi + 1u64
+        }
+        ensure_ok(nonblack, "G11 frame ${idx} is black")?
+        idx = idx + 1u32
+    }
+
+    let home_bake_bytes_sent = match j_u64_at(run_json, "home_bake_bytes_sent") {
+        .Some(n) => n,
+        .None => fail cerr("receipt missing home_bake_bytes_sent")
+    }
+    ensure_ok(home_bake_bytes_sent == 0u64, "expected home_bake_bytes_sent == 0, got ${home_bake_bytes_sent}")?
+
+    env.pause(250u64)?
+    let final_snap = env.status_snapshot()?
+    let jobs = match j_get(final_snap, "jobs") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+    let job_found = false
+    let job = j_obj()
+    for j in jobs {
+        let sess = j_str_at(j, "session") ?? ""
+        let total = j_u64_at(j, "total") ?? 0u64
+        let stage = j_str_at(j, "stage") ?? ""
+        if sess == "chaos" && total == frames.to_u64() && stage == "complete" {
+            job = j.clone()
+            job_found = true
+            break
+        }
+    }
+    ensure_ok(job_found, "missing completed G11 job in status snapshot: ${j_encode(final_snap.clone())}")?
+    let p2p_succeeded = j_u64_at(job, "p2p_succeeded") ?? 0u64
+    let peer_bytes_transferred = j_u64_at(job, "peer_bytes_transferred") ?? 0u64
+    let home_scene_bytes_sent = j_u64_at(job, "home_scene_bytes_sent") ?? 0u64
+    ensure_ok(p2p_succeeded > 0u64, "expected p2p_succeeded > 0, got ${j_encode(job.clone())}")?
+    ensure_ok(peer_bytes_transferred > 0u64, "expected peer_bytes_transferred > 0, got ${j_encode(job.clone())}")?
+    ensure_ok(home_scene_bytes_sent == 0u64, "expected home_scene_bytes_sent == 0, got ${home_scene_bytes_sent}")?
+    let fallback_reasons = match j_get(job, "p2p_fallback_reasons") {
+        .Some(v) => j_encode(v),
+        .None => "null"
+    }
+    ensure_ok(!std.text.contains(fallback_reasons, "remote_seeder_unreachable"), "unexpected remote_seeder_unreachable in G11: ${fallback_reasons}")?
+
+    let leftover_sealed: u64 = 0u64
+    for w in workers {
+        let rr_out = path_join2(w.root.clone(), "state", "remote-run-out")
+        if fs_is_dir(rr_out.clone()) {
+            let entries = fs_list(rr_out)?
+            leftover_sealed = leftover_sealed + entries.len()
+        }
+    }
+    ensure_ok(leftover_sealed == 0u64, "expected 0 leftover sealed_scene_path files in remote-run-out, found ${leftover_sealed}")?
+
+    let pulled_bytes = fs_read(pulled_scene.clone())?
+    let is_zstd = swr_starts_with_bytes(pulled_bytes.view_of(), [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8])
+    let is_raw_blend = swr_starts_with_bytes(pulled_bytes.view_of(), [0x42u8, 0x4cu8, 0x45u8, 0x4eu8, 0x44u8, 0x45u8, 0x52u8])
+    ensure_ok(is_zstd || is_raw_blend, "pulled remote scene is neither zstd nor raw BLENDER (len=${pulled_bytes.len()})")?
+    let logical_bytes = j_u64_at(run_json, "logical_bytes") ?? 0u64
+    let cas_new_bytes = j_u64_at(run_json, "cas_new_bytes") ?? 0u64
+    ensure_ok(cas_new_bytes <= logical_bytes, "CAS indexing duplicated bytes: cas_new_bytes=${cas_new_bytes} > logical_bytes=${logical_bytes}")?
+    let exceeds_legacy_32g = min_cache_budget > 34359738368u64
+    ensure_ok(max_input_bytes_sent > 0u64, "expected live non-zero input_bytes_sent during remote_run, got 0")?
+
+    let active_remote_states = Vec.new<str>()
+    for s in seen_states {
+        if swr_active_remote_state(s) {
+            active_remote_states.push(s.clone())
+        }
+    }
+    ensure_ok(active_remote_states.len() > 0u64, "expected live non-staging remote_run stage transitions in status snapshot, saw ${swr_fmt_list(seen_states.view_of())}")?
+
+    let wi: u64 = 0u64
+    while wi < ids.len() {
+        let skipped = match killed_idx {
+            .Some(kv) => kv == wi,
+            .None => false
+        }
+        if !skipped {
+            let one = Vec.new<str>()
+            one.push(ids[wi].clone())
+            env.wait_workers_idle(one, 30000u64)?
+        }
+        wi = wi + 1u64
+    }
+
+    let solver_cache_used: u64 = 0u64
+    if solver_peer is .Some(sp) {
+        let ws = match j_get(final_snap, "workers") {
+            .Some(v) => j_arr_items(v),
+            .None => Vec.new<std.json.Value>()
+        }
+        for w in ws {
+            if j_str_at(w, "id") is .Some(wid) {
+                if wid == sp {
+                    solver_cache_used = j_u64_at(w, "cache_used_bytes") ?? 0u64
+                }
+            }
+        }
+    }
+
+    for w in mut workers {
+        w.kill_abruptly()
+    }
+    for id in ids {
+        let health_res: Result<str, ChaosError> = try env.admin_ok(["health", id.clone(), "terminated"])
+        match health_res {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    for w in mut workers {
+        w.close()
+    }
+
+    let sorted_states = seen_states.clone()
+    sort_strings(mut sorted_states)
+    let out = j_obj()
+    j_set(mut out, "workers", j_u64(ids.len()))
+    j_set(mut out, "killed_worker_index", match killed_idx {
+        .Some(v) => j_u64(v),
+        .None => j_null()
+    })
+    j_set(mut out, "killed_at_verified", j_u64(killed_at_verified))
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "dup_payload_bytes", j_u64(dup_payload_bytes))
+    j_set(mut out, "seen_states", j_str_vec(sorted_states.view_of()))
+    j_set(mut out, "active_remote_states", j_str_vec(active_remote_states.view_of()))
+    j_set(mut out, "max_input_bytes_sent", j_u64(max_input_bytes_sent))
+    j_set(mut out, "max_home_tx_bps", j_u64(max_home_tx_bps))
+    j_set(mut out, "min_cache_budget_bytes", j_u64(min_cache_budget))
+    j_set(mut out, "solver_cache_used_bytes", j_u64(solver_cache_used))
+    j_set(mut out, "p2p_succeeded", j_u64(p2p_succeeded))
+    j_set(mut out, "peer_bytes_transferred", j_u64(peer_bytes_transferred))
+    j_set(mut out, "home_bake_bytes_sent", j_u64(home_bake_bytes_sent))
+    j_set(mut out, "home_scene_bytes_sent", j_u64(home_scene_bytes_sent))
+    j_set(mut out, "partial_boot_dropped_dead", j_u64(1u64))
+    j_set(mut out, "leftover_sealed_files", j_u64(leftover_sealed))
+    j_set(mut out, "pulled_scene_zstd", j_bool(is_zstd))
+    j_set(mut out, "logical_bytes", j_u64(logical_bytes))
+    j_set(mut out, "cas_new_bytes", j_u64(cas_new_bytes))
+    j_set(mut out, "exceeds_legacy_32gib_cap", j_bool(exceeds_legacy_32g))
+    out
+}
+
+priv fn swr_g12_script(label: str, x_off: f64) -> str {
+    let out = r##"use baku
+use baku_pure_ext
+
+pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt, std.sys.Stdio } fails { baku.BaError } {
+    s.render_engine("CYCLES")?
+    let req: Vec<u8> = Vec.new<u8>()
+    let marker = s.ext_call("baku.pure_ext.marker", req.view_of())?
+    let name = std.text.from_utf8_lossy(marker.view_of())
+    std.sys.Stdio.write_out(std.bytes.of_str("SHOT="##
+    out.push(label.clone())
+    out.push(r##" MARKER=${name}\n")) ?? ()
+    let _ = s.box(name, 0.5, 0.5, 0.5)?.at("##)
+    out.push(fmt_f64(x_off, 2u8))
+    out.push(r##", 0.0, 0.5)?
+    let cam = baku.camera(35.0).at(2.0, -3.0, 2.0).look_at(0.0, 0.0, 0.5)
+    let _ = s.add_camera("Cam", cam)?
+    s.shot(baku.Shot { frame: 1u32, name: "Main", camera: cam })?
+}
+"##)
+    out
+}
+
+pub fn scen_url_ext_and_multi_cluster_p2p(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g12-", "CPU", false, false)?
+    defer { env.close() }
+    let ext_src = path_join(env.base.clone(), "url-ext-src")
+    let _ = build_pure_blood_abi_v3_ext(env.base.clone(), ext_src.clone(), 1u64)?
+    fs_remove_tree(path_join(ext_src.clone(), "lib"))
+    let tar_path = path_join(env.base.clone(), "baku_pure_ext.tar.gz")
+    let tar_spec = CmdSpec.new("tar")
+    tar_spec.args.push("-czf")
+    tar_spec.args.push(tar_path.clone())
+    tar_spec.args.push("-C")
+    tar_spec.args.push(ext_src.clone())
+    tar_spec.args.push(".")
+    let tar_out = swm_run_cmd(tar_spec, .None, env.deadline)?
+    ensure_ok(tar_out.success, "tar -czf URL extension failed")?
+    let tar_bytes = fs_read(tar_path.clone())?
+    let tar_sha = sha256_hex(tar_bytes.view_of())
+    let http = LoopbackHttpServer.start("/baku_pure_ext.tar.gz", tar_bytes)?
+    defer { http.stop() }
+    let ext_url = "baku.pure_ext=http://${http.addr()}/baku_pure_ext.tar.gz#sha256=${tar_sha}"
+
+    let studio = path_join2(env.base.clone(), "assets", "g12")
+    let shared_dir = path_join(studio.clone(), "shared")
+    let blend_res = swm_build_textured_blend(mut env, "g12-seed", shared_dir.clone(), 2u32, 1024u32, 2u32)?
+    let shared_blend = blend_res.0
+    let shared_bytes = blend_res.1
+    ensure_ok(shared_bytes >= 4194304u64, "expected >= 4 MiB shared asset for single-upload test, got ${shared_bytes}")?
+    let shared_rel = path_rel(studio.clone(), shared_blend.clone())
+
+    let labels = Vec.new<str>()
+    let clusters_env = Vec.new<str>()
+    labels.push("a0")
+    clusters_env.push("cloud:runpod:us-east")
+    labels.push("a1")
+    clusters_env.push("cloud:runpod:us-east")
+    labels.push("b0")
+    clusters_env.push("cloud:voyager:eu-west")
+    labels.push("b1")
+    clusters_env.push("cloud:voyager:eu-west")
+
+    let sess_ids = Vec.new<str>()
+    let worker_ids = Vec.new<str>()
+    let workers = Vec.new<EphemeralCloudWorker>()
+    defer swp_close_workers_quiet(mut workers)
+    let ci: u64 = 0u64
+    while ci < labels.len() {
+        let label = labels[ci].clone()
+        let cluster = clusters_env[ci].clone()
+        let sess = "g12-${label}"
+        let raw = env.admin_ok(["invite", sess.clone(), "600"])?
+        let parsed = swr_parse_invite(raw)?
+        let id = parsed.0
+        let token = parsed.1
+        let extra = Vec.new<(str, str)>()
+        extra.push(("BAKU_CLUSTER_ID", cluster))
+        extra.push(("BAKU_EXT_ALLOW_LOOPBACK", "1"))
+        let worker = EphemeralCloudWorker.spawn_with_env(env.daemon_bin.clone(), "CPU", id.clone(), token.clone(), .None, extra)?
+        workers.push(worker)
+        let until = now_mono_ms() + 30000u64
+        let idle = false
+        while !idle {
+            env.check()?
+            if std.text.trim(env.admin_ok(["inspect", id.clone()])?) == "idle" {
+                idle = true
+            } else {
+                ensure_ok(now_mono_ms() < until, "G12 worker ${label} did not reach idle")?
+                env.pause(100u64)?
+            }
+        }
+        sess_ids.push(sess)
+        worker_ids.push(id)
+        ci = ci + 1u64
+    }
+
+    let studio_str = studio.clone()
+    let uploads_labels = Vec.new<str>()
+    let uploads_bytes = Vec.new<u64>()
+    let loop_envs = Vec.new<(str, str)>()
+    loop_envs.push(("BAKU_FARM_ASSET_ROOT", studio_str.clone()))
+    loop_envs.push(("BAKU_EXT_ALLOW_LOOPBACK", "1"))
+    let ui: u64 = 0u64
+    while ui < labels.len() {
+        let label = labels[ui].clone()
+        let sess = sess_ids[ui].clone()
+        let id = worker_ids[ui].clone()
+        let script = path_join(studio, "shot_${label}.blood")
+        let x_off = ui.to_f64() * 0.25f64
+        fs_write_text(script.clone(), swr_g12_script(label.clone(), x_off))?
+        let args = Vec.new<str>()
+        args.push("run")
+        args.push(script.clone())
+        args.push("--root")
+        args.push(studio_str.clone())
+        args.push("--in")
+        args.push(shared_rel.clone())
+        args.push("--ext-source")
+        args.push(ext_url.clone())
+        args.push("--invite")
+        args.push(id)
+        args.push("--cloud-only")
+        args.push("--no-qa")
+        let res = env.ba_session(sess, args, loop_envs)?
+        ensure_ok(res.success, "G12 shot ${label} failed (${swm_fmt_status(res.status_code)}): ${swm_redact_diagnostic(res.stdout, res.stderr)}")?
+        let doc = j_parse(std.text.trim(res.stdout.clone()))?
+        let out = j_str_at(doc, "stdout") ?? ""
+        ensure_ok(std.text.contains(out, "SHOT=${label} MARKER=ExtBloodBox"), "G12 shot ${label} missing extension marker: ${out}")?
+        let uploaded = j_u64_at(doc, "input_bytes_uploaded") ?? 0u64
+        uploads_labels.push(label.clone())
+        uploads_bytes.push(uploaded)
+        ui = ui + 1u64
+    }
+
+    let http_gets = http.gets()
+    ensure_ok(http_gets == 1u64, "expected URL extension to be fetched ONCE across 4 workers in 2 clusters, got ${http_gets} HTTP GETs")?
+    let shot0_up = uploads_bytes[0u64]
+    let followup_max: u64 = 0u64
+    let fi: u64 = 1u64
+    while fi < uploads_bytes.len() {
+        if uploads_bytes[fi] > followup_max {
+            followup_max = uploads_bytes[fi]
+        }
+        fi = fi + 1u64
+    }
+    ensure_ok(shot0_up >= 4194304u64, "expected Shot 1 to upload shared asset (>= 4 MiB), got ${shot0_up}")?
+    ensure_ok(followup_max < shot0_up / 2u64, "expected follow-up shots (a1/b0/b1) to reuse shared input CAS via P2P (shot0=${shot0_up})")?
+
+    let snap = env.status_snapshot()?
+    let total_peer_bytes: u64 = 0u64
+    let ws = match j_get(snap, "workers") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+    for w in ws {
+        if j_str_at(w, "id") is .Some(wid) {
+            if wid != "home" {
+                total_peer_bytes = total_peer_bytes + (j_u64_at(w, "peer_bytes_transferred") ?? 0u64)
+            }
+        }
+    }
+    ensure_ok(total_peer_bytes > 0u64, "expected positive cross-worker peer_bytes_transferred in G12, got 0")?
+
+    for w in mut workers {
+        w.kill_abruptly()
+    }
+    for id in worker_ids {
+        let health_res: Result<str, ChaosError> = try env.admin_ok(["health", id.clone(), "terminated"])
+        match health_res {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    for w in mut workers {
+        w.close()
+    }
+
+    let uploads_json = j_arr()
+    let uj: u64 = 0u64
+    while uj < uploads_labels.len() {
+        let pair = j_arr()
+        j_push(mut pair, j_str(uploads_labels[uj].clone()))
+        j_push(mut pair, j_u64(uploads_bytes[uj]))
+        j_push(mut uploads_json, move pair)
+        uj = uj + 1u64
+    }
+    let out = j_obj()
+    j_set(mut out, "clusters", j_u64(2u64))
+    j_set(mut out, "workers", j_u64(labels.len()))
+    j_set(mut out, "http_gets", j_u64(http_gets))
+    j_set(mut out, "shared_asset_bytes", j_u64(shared_bytes))
+    j_set(mut out, "uploads_by_shot", move uploads_json)
+    j_set(mut out, "total_peer_bytes_transferred", j_u64(total_peer_bytes))
+    out
+}

@@ -1,0 +1,760 @@
+/// Linear-float32 RGBA image buffers, constant-or-image values, sampling, and
+/// scanline helpers for the compositor evaluator.
+///
+/// Pixels are stored top-left-first (`y = 0` is the top scanline) to match
+/// `RenderOutput` with zero flip overhead on entry and exit. Operations whose
+/// semantics depend on Blender's bottom-left-first compositor coordinate system
+/// convert `by = height - 1 - y` explicitly.
+namespace ba_core.compositor
+
+/// Rec.709 scene-linear luminance weights matching Blender's default OCIO config.
+pub const LUMA_REC709: [f32; 3] = [0.2126f32, 0.7152f32, 0.0722f32]
+
+/// Compute Rec.709 luminance of a linear RGB(A) value.
+pub fn luminance(c: [f32; 4]) -> f32 {
+    c[0] * LUMA_REC709[0] + c[1] * LUMA_REC709[1] + c[2] * LUMA_REC709[2]
+}
+
+/// Safe division matching Blender's `math::safe_divide` (returns 0 on zero divisor).
+pub fn safe_div(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 { a / b } else { 0.0f32 }
+}
+
+/// Linear interpolation matching Blender's `math::interpolate`.
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+/// Component-wise linear interpolation of RGBA.
+pub fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let inv = 1.0f32 - t
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+        a[3] * inv + b[3] * t,
+    ]
+}
+
+/// Convert a single sRGB-encoded channel in `[0, 1]` to scene-linear.
+pub fn srgb_to_linear_f32(c: f32) -> f32 {
+    if c <= 0.0f32 {
+        0.0f32
+    } else if c <= 0.04045f32 {
+        c / 12.92f32
+    } else {
+        ((c + 0.055f32) / 1.055f32).pow(2.4f32)
+    }
+}
+
+/// Convert a single scene-linear channel to sRGB encoding.
+pub fn linear_to_srgb_f32(c: f32) -> f32 {
+    if c <= 0.0f32 {
+        0.0f32
+    } else if c <= 0.003_130_8f32 {
+        c * 12.92f32
+    } else {
+        1.055f32 * c.pow(1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+/// Boundary extension mode matching `CMPExtensionMode`.
+@derive(Copy, Eq, Show, Default)
+pub enum ExtensionMode {
+    @std.Default(default)
+    Clip
+    Extend
+    Repeat
+}
+
+pub fn ExtensionMode.from_i32(v: i32) -> ExtensionMode {
+    match v {
+        1i32 => .Extend
+        2i32 => .Repeat
+        _ => .Clip
+    }
+}
+
+/// Sampling interpolation mode matching `CMPNodeInterpolation`.
+@derive(Copy, Eq, Show, Default)
+pub enum Interpolation {
+    Nearest
+    @std.Default(default)
+    Bilinear
+    Bicubic
+    Anisotropic
+}
+
+pub fn Interpolation.from_i32(v: i32) -> Interpolation {
+    match v {
+        0i32 => .Nearest
+        2i32 => .Bicubic
+        3i32 => .Anisotropic
+        _ => .Bilinear
+    }
+}
+
+/// Logical socket data kind used for Blender's implicit link conversions.
+@derive(Copy, Eq, Show, Default)
+pub enum SocketKind {
+    Float
+    Vector
+    @std.Default(default)
+    Color
+    Int
+    Bool
+    Menu
+    Other
+}
+
+pub fn SocketKind.from_type_code(code: i32) -> SocketKind {
+    match code {
+        0i32 => .Float
+        1i32 => .Vector
+        2i32 => .Color
+        4i32 => .Bool
+        5i32 => .Int
+        15i32 => .Menu
+        _ => .Other
+    }
+}
+
+pub fn SocketKind.from_idname(idname: str, code: i32) -> SocketKind {
+    if idname.starts_with("NodeSocketColor") {
+        .Color
+    } else if idname.starts_with("NodeSocketVector") || idname.starts_with("NodeSocketIntVector") {
+        .Vector
+    } else if idname.starts_with("NodeSocketFloat") {
+        .Float
+    } else if idname.starts_with("NodeSocketBool") {
+        .Bool
+    } else if idname.starts_with("NodeSocketInt") {
+        .Int
+    } else if idname.starts_with("NodeSocketMenu") {
+        .Menu
+    } else {
+        SocketKind.from_type_code(code)
+    }
+}
+
+/// Convert one `[f32; 4]` pixel from `from` socket kind to `to` socket kind
+/// following Blender's compositor implicit conversion rules.
+pub fn convert_pixel(v: [f32; 4], from: SocketKind, to: SocketKind) -> [f32; 4] {
+    if from == to {
+        return v
+    }
+    if from == SocketKind.Color && (to == SocketKind.Float || to == SocketKind.Int || to == SocketKind.Bool) {
+        let l = luminance(v)
+        let out = if to == SocketKind.Int {
+            std.f32.trunc(l)
+        } else if to == SocketKind.Bool {
+            if l > 0.0f32 { 1.0f32 } else { 0.0f32 }
+        } else {
+            l
+        }
+        return [out, out, out, 1.0f32]
+    }
+    if from == SocketKind.Vector && (to == SocketKind.Float || to == SocketKind.Int || to == SocketKind.Bool) {
+        let avg = (v[0] + v[1] + v[2]) * (1.0f32 / 3.0f32)
+        let out = if to == SocketKind.Int {
+            std.f32.trunc(avg)
+        } else if to == SocketKind.Bool {
+            if v[0] != 0.0f32 || v[1] != 0.0f32 || v[2] != 0.0f32 { 1.0f32 } else { 0.0f32 }
+        } else {
+            avg
+        }
+        return [out, out, out, 1.0f32]
+    }
+    let from_scalar = from == SocketKind.Float || from == SocketKind.Int || from == SocketKind.Bool
+    if from_scalar && to == SocketKind.Color {
+        return [v[0], v[0], v[0], 1.0f32]
+    }
+    if from_scalar && to == SocketKind.Vector {
+        return [v[0], v[0], v[0], 0.0f32]
+    }
+    if from == SocketKind.Vector && to == SocketKind.Color {
+        return [v[0], v[1], v[2], 1.0f32]
+    }
+    if from == SocketKind.Color && to == SocketKind.Vector {
+        return [v[0], v[1], v[2], 0.0f32]
+    }
+    if from == SocketKind.Float && to == SocketKind.Int {
+        let x = std.f32.trunc(v[0])
+        return [x, x, x, 1.0f32]
+    }
+    if (from == SocketKind.Float || from == SocketKind.Int) && to == SocketKind.Bool {
+        let x = if v[0] > 0.0f32 { 1.0f32 } else { 0.0f32 }
+        return [x, x, x, 1.0f32]
+    }
+    v
+}
+
+/// Top-left-first linear-float32 RGBA image buffer.
+@derive(Eq)
+pub struct FloatImage {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub pixels: Vec<[f32; 4]> = []
+}
+
+/// Allocate a zero-filled image.
+pub fn FloatImage.new(width: u64, height: u64) -> FloatImage {
+    let count = width * height
+    let pixels: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, [0.0f32; 4])
+    FloatImage { width: width, height: height, pixels: pixels }
+}
+
+/// Allocate an image filled with a constant RGBA pixel.
+pub fn FloatImage.filled(width: u64, height: u64, value: [f32; 4]) -> FloatImage {
+    let count = width * height
+    let pixels: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, value)
+    FloatImage { width: width, height: height, pixels: pixels }
+}
+
+/// Construct from an existing pixel slice, checking length.
+pub fn FloatImage.from_pixels(width: u64, height: u64, move pixels: Vec<[f32; 4]>) -> FloatImage {
+    assert pixels.len() == width * height
+    FloatImage { width: width, height: height, pixels: pixels }
+}
+
+/// Construct a scalar (float) image stored as `[v, v, v, 1.0]`.
+pub fn FloatImage.from_scalar(width: u64, height: u64, values: [f32]) -> FloatImage {
+    assert values.len() == width * height
+    let pixels: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(values.len())
+    for v in values {
+        pixels.push([v, v, v, 1.0f32])
+    }
+    FloatImage { width: width, height: height, pixels: pixels }
+}
+
+/// Construct from top-left-first straight sRGB RGBA8 bytes, converting to
+/// premultiplied scene-linear RGBA32F.
+pub fn FloatImage.from_srgb_rgba8(width: u64, height: u64, rgba: [u8]) -> FloatImage {
+    let count = width * height
+    let pixels: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(count, [0.0f32; 4])
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        if base + 3u64 < rgba.len() {
+            let a = rgba[base + 3u64].to_f32() / 255.0f32
+            let r = srgb_to_linear_f32(rgba[base].to_f32() / 255.0f32) * a
+            let g = srgb_to_linear_f32(rgba[base + 1u64].to_f32() / 255.0f32) * a
+            let b = srgb_to_linear_f32(rgba[base + 2u64].to_f32() / 255.0f32) * a
+            pixels[i] = [r, g, b, a]
+        }
+        i += 1u64
+    }
+    FloatImage { width: width, height: height, pixels: pixels }
+}
+
+pub fn FloatImage.is_empty(img: FloatImage) -> bool {
+    img.width == 0u64 || img.height == 0u64 || img.pixels.len() == 0u64
+}
+
+pub fn FloatImage.get(img: FloatImage, x: u64, y: u64) -> [f32; 4] {
+    img.pixels[y * img.width + x]
+}
+
+priv fn ci_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn FloatImage.load_extended(img: FloatImage, x: i64, y: i64) -> [f32; 4] {
+    let cx = ci_clamp_i64(x, 0i64, img.width.to_i64() - 1i64).to_u64()
+    let cy = ci_clamp_i64(y, 0i64, img.height.to_i64() - 1i64).to_u64()
+    img.pixels[cy * img.width + cx]
+}
+
+pub fn FloatImage.load_zero(img: FloatImage, x: i64, y: i64) -> [f32; 4] {
+    if x < 0i64 || y < 0i64 || x >= img.width.to_i64() || y >= img.height.to_i64() {
+        [0.0f32; 4]
+    } else {
+        img.pixels[y.to_u64() * img.width + x.to_u64()]
+    }
+}
+
+pub fn FloatImage.load_ext(img: FloatImage, x: i64, y: i64, ext_x: ExtensionMode, ext_y: ExtensionMode) -> [f32; 4] {
+    let w = img.width.to_i64()
+    let h = img.height.to_i64()
+    if w == 0i64 || h == 0i64 {
+        return [0.0f32; 4]
+    }
+    let ix: u64 = match ext_x {
+        .Clip => {
+            if x < 0i64 || x >= w {
+                return [0.0f32; 4]
+            }
+            x.to_u64()
+        }
+        .Extend => ci_clamp_i64(x, 0i64, w - 1i64).to_u64()
+        .Repeat => std.i64.rem_floor(x, w).to_u64()
+    }
+    let iy: u64 = match ext_y {
+        .Clip => {
+            if y < 0i64 || y >= h {
+                return [0.0f32; 4]
+            }
+            y.to_u64()
+        }
+        .Extend => ci_clamp_i64(y, 0i64, h - 1i64).to_u64()
+        .Repeat => std.i64.rem_floor(y, h).to_u64()
+    }
+    img.pixels[iy * img.width + ix]
+}
+
+/// Sample at normalized `[0, 1]` top-left-first coordinates using bilinear
+/// filtering with edge clamping.
+pub fn FloatImage.sample_bilinear_extended(img: FloatImage, u: f32, v: f32) -> [f32; 4] {
+    if img.is_empty() {
+        return [0.0f32; 4]
+    }
+    let fx = std.f32.clamp(u * img.width.to_f32() - 0.5f32, 0.0f32, (img.width - 1u64).to_f32())
+    let fy = std.f32.clamp(v * img.height.to_f32() - 0.5f32, 0.0f32, (img.height - 1u64).to_f32())
+    let x0 = std.f32.floor(fx).to_u64()
+    let y0 = std.f32.floor(fy).to_u64()
+    let x1 = if x0 + 1u64 < img.width { x0 + 1u64 } else { img.width - 1u64 }
+    let y1 = if y0 + 1u64 < img.height { y0 + 1u64 } else { img.height - 1u64 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let r0 = y0 * img.width
+    let r1 = y1 * img.width
+    let p00 = img.pixels[r0 + x0]
+    let p10 = img.pixels[r0 + x1]
+    let p01 = img.pixels[r1 + x0]
+    let p11 = img.pixels[r1 + x1]
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty)
+    let w10 = tx * (1.0f32 - ty)
+    let w01 = (1.0f32 - tx) * ty
+    let w11 = tx * ty
+    [
+        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+        p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+    ]
+}
+
+/// Sample at normalized `[0, 1]` top-left-first coordinates using bilinear
+/// filtering with zero border.
+pub fn FloatImage.sample_bilinear_zero(img: FloatImage, u: f32, v: f32) -> [f32; 4] {
+    img.sample_uv(u, v, Interpolation.Bilinear, ExtensionMode.Clip, ExtensionMode.Clip)
+}
+
+/// Sample at normalized `[0, 1]` top-left-first coordinates with arbitrary
+/// interpolation and per-axis extension mode.
+pub fn FloatImage.sample_uv(
+    img: FloatImage,
+    u: f32,
+    v: f32,
+    interp: Interpolation,
+    ext_x: ExtensionMode,
+    ext_y: ExtensionMode,
+) -> [f32; 4] {
+    if img.is_empty() {
+        return [0.0f32; 4]
+    }
+    let px = u * img.width.to_f32() - 0.5f32
+    let py = v * img.height.to_f32() - 0.5f32
+    img.sample_pixel(px, py, interp, ext_x, ext_y)
+}
+
+/// Sample at pixel-center coordinates `(px, py)` where `(0.0, 0.0)` is the
+/// center of the top-left pixel.
+pub fn FloatImage.sample_pixel(
+    img: FloatImage,
+    px: f32,
+    py: f32,
+    interp: Interpolation,
+    ext_x: ExtensionMode,
+    ext_y: ExtensionMode,
+) -> [f32; 4] {
+    if img.is_empty() {
+        return [0.0f32; 4]
+    }
+    if interp == Interpolation.Nearest {
+        return img.load_ext(std.f32.round(px).to_i64(), std.f32.round(py).to_i64(), ext_x, ext_y)
+    }
+    if interp == Interpolation.Bicubic {
+        let x0 = std.f32.floor(px).to_i64()
+        let y0 = std.f32.floor(py).to_i64()
+        let fx = px - x0.to_f32()
+        let fy = py - y0.to_f32()
+        let wx = ci_cubic_bspline_weights(fx)
+        let wy = ci_cubic_bspline_weights(fy)
+        let acc: [f32; 4] = [0.0f32; 4]
+        let j: u64 = 0u64
+        while j < 4u64 {
+            let wyj = wy[j]
+            let yy = y0 + j.to_i64() - 1i64
+            let i: u64 = 0u64
+            while i < 4u64 {
+                let w = wx[i] * wyj
+                let p = img.load_ext(x0 + i.to_i64() - 1i64, yy, ext_x, ext_y)
+                acc[0] += p[0] * w
+                acc[1] += p[1] * w
+                acc[2] += p[2] * w
+                acc[3] += p[3] * w
+                i += 1u64
+            }
+            j += 1u64
+        }
+        return acc
+    }
+    let x0 = std.f32.floor(px).to_i64()
+    let y0 = std.f32.floor(py).to_i64()
+    let tx = px - x0.to_f32()
+    let ty = py - y0.to_f32()
+    let p00 = img.load_ext(x0, y0, ext_x, ext_y)
+    let p10 = img.load_ext(x0 + 1i64, y0, ext_x, ext_y)
+    let p01 = img.load_ext(x0, y0 + 1i64, ext_x, ext_y)
+    let p11 = img.load_ext(x0 + 1i64, y0 + 1i64, ext_x, ext_y)
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty)
+    let w10 = tx * (1.0f32 - ty)
+    let w01 = (1.0f32 - tx) * ty
+    let w11 = tx * ty
+    [
+        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+        p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+    ]
+}
+
+/// Center-align and realize this image into `(width, height)` with zero
+/// padding, matching Blender's compositor domain realization when two
+/// images have different sizes.
+pub fn FloatImage.realize_to(img: FloatImage, width: u64, height: u64) -> FloatImage {
+    if img.width == width && img.height == height {
+        return img.clone()
+    }
+    let ox = (width.to_i64() - img.width.to_i64()) / 2i64
+    let oy = (height.to_i64() - img.height.to_i64()) / 2i64
+    let out = FloatImage.new(width, height)
+    let y: u64 = 0u64
+    while y < height {
+        let sy = y.to_i64() - oy
+        if sy >= 0i64 && sy < img.height.to_i64() {
+            let x: u64 = 0u64
+            while x < width {
+                let sx = x.to_i64() - ox
+                if sx >= 0i64 && sx < img.width.to_i64() {
+                    out.pixels[y * width + x] = img.pixels[sy.to_u64() * img.width + sx.to_u64()]
+                }
+                x += 1u64
+            }
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Resize using bilinear interpolation.
+pub fn FloatImage.resize_bilinear(img: FloatImage, width: u64, height: u64) -> FloatImage {
+    if img.width == width && img.height == height {
+        return img.clone()
+    }
+    let out = FloatImage.new(width, height)
+    let mw = if width > 1u64 { width } else { 1u64 }
+    let mh = if height > 1u64 { height } else { 1u64 }
+    let inv_w = 1.0f32 / mw.to_f32()
+    let inv_h = 1.0f32 / mh.to_f32()
+    let y: u64 = 0u64
+    while y < height {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        let x: u64 = 0u64
+        while x < width {
+            let u = (x.to_f32() + 0.5f32) * inv_w
+            out.pixels[y * width + x] = img.sample_bilinear_extended(u, v)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn ci_cubic_bspline_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    [
+        (1.0f32 - 3.0f32 * t + 3.0f32 * t2 - t3) * (1.0f32 / 6.0f32),
+        (4.0f32 - 6.0f32 * t2 + 3.0f32 * t3) * (1.0f32 / 6.0f32),
+        (1.0f32 + 3.0f32 * t + 3.0f32 * t2 - 3.0f32 * t3) * (1.0f32 / 6.0f32),
+        t3 * (1.0f32 / 6.0f32),
+    ]
+}
+
+/// Either a broadcast single value (zero buffer allocation) or a full-resolution
+/// linear RGBA32F image.
+@derive(Eq)
+pub enum CompValue {
+    Single([f32; 4])
+    Image(FloatImage)
+}
+
+pub fn CompValue.scalar(v: f32) -> CompValue {
+    CompValue.Single([v, v, v, 1.0f32])
+}
+
+pub fn CompValue.color(c: [f32; 4]) -> CompValue {
+    CompValue.Single(c)
+}
+
+pub fn CompValue.vector(v: [f32; 3]) -> CompValue {
+    CompValue.Single([v[0], v[1], v[2], 0.0f32])
+}
+
+pub fn CompValue.image(move img: FloatImage) -> CompValue {
+    CompValue.Image(move img)
+}
+
+pub fn CompValue.is_single(v: CompValue) -> bool {
+    match v {
+        .Single(_) => true
+        .Image(_) => false
+    }
+}
+
+pub fn CompValue.dims(v: CompValue) -> Option<(u64, u64)> {
+    match v {
+        .Single(_) => .None
+        .Image(img) => .Some((img.width, img.height))
+    }
+}
+
+/// Return the single value, or the first pixel (or zero) if this is an image.
+pub fn CompValue.as_single(v: CompValue) -> [f32; 4] {
+    match v {
+        .Single(x) => x
+        .Image(img) => if img.pixels.len() > 0u64 { img.pixels[0] } else { [0.0f32; 4] }
+    }
+}
+
+pub fn CompValue.as_f32(v: CompValue) -> f32 {
+    v.as_single()[0]
+}
+
+pub fn CompValue.as_i32(v: CompValue) -> i32 {
+    std.f32.round(v.as_single()[0]).to_i32()
+}
+
+pub fn CompValue.as_bool(v: CompValue) -> bool {
+    v.as_single()[0] > 0.5f32
+}
+
+/// Sample at pixel `(x, y)` in a domain of size `(w, h)`, center-aligning
+/// mismatched image sizes with zero border (matching Blender).
+pub fn CompValue.at(v: CompValue, x: u64, y: u64, w: u64, h: u64) -> [f32; 4] {
+    match v {
+        .Single(c) => c
+        .Image(img) => {
+            if img.width == w && img.height == h {
+                img.pixels[y * w + x]
+            } else {
+                let ox = (w.to_i64() - img.width.to_i64()) / 2i64
+                let oy = (h.to_i64() - img.height.to_i64()) / 2i64
+                img.load_zero(x.to_i64() - ox, y.to_i64() - oy)
+            }
+        }
+    }
+}
+
+/// Materialize into an owned `FloatImage` of size `(w, h)`.
+pub fn CompValue.to_image(v: CompValue, w: u64, h: u64) -> FloatImage {
+    match v {
+        .Single(c) => FloatImage.filled(w, h, c)
+        .Image(img) => img.realize_to(w, h)
+    }
+}
+
+/// Materialize as an owned `FloatImage` matching `(w, h)`.
+pub fn CompValue.to_arc_image(v: CompValue, w: u64, h: u64) -> FloatImage {
+    v.to_image(w, h)
+}
+
+/// Apply implicit Blender socket conversion.
+pub fn CompValue.convert(v: CompValue, from: SocketKind, to: SocketKind) -> CompValue {
+    if from == to {
+        return v.clone()
+    }
+    if ((from == SocketKind.Int || from == SocketKind.Bool) && to == SocketKind.Float)
+        || (from == SocketKind.Bool && to == SocketKind.Int)
+        || from == SocketKind.Other
+        || to == SocketKind.Other {
+        return v.clone()
+    }
+    map1(v, { p => convert_pixel(p, from, to) })
+}
+
+/// Pick the output domain `(width, height)` from a slice of inputs, returning
+/// the first image input's dimensions (matching Blender's default domain
+/// priority), or `None` if all inputs are single values.
+pub fn common_domain(inputs: [view CompValue]) -> Option<(u64, u64)> {
+    for v in inputs {
+        if v.dims() is .Some(d) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// Pointwise unary map preserving `Single` when the input is constant.
+pub fn map1(a: CompValue, f: ([f32; 4]) -> [f32; 4]) -> CompValue {
+    match a {
+        .Single(v) => CompValue.Single(f(v))
+        .Image(img) => {
+            let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(img.pixels.len(), [0.0f32; 4])
+            let i: u64 = 0u64
+            while i < img.pixels.len() {
+                out[i] = f(img.pixels[i])
+                i += 1u64
+            }
+            CompValue.Image(FloatImage.from_pixels(img.width, img.height, move out))
+        }
+    }
+}
+
+/// Pointwise binary map preserving `Single` when both inputs are constant.
+pub fn map2(a: CompValue, b: CompValue, f: ([f32; 4], [f32; 4]) -> [f32; 4]) -> CompValue {
+    match (a, b) {
+        (.Single(va), .Single(vb)) => CompValue.Single(f(va, vb)),
+        (.Image(ia), .Single(vb)) => {
+            let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(ia.pixels.len(), [0.0f32; 4])
+            let i: u64 = 0u64
+            while i < ia.pixels.len() {
+                out[i] = f(ia.pixels[i], vb)
+                i += 1u64
+            }
+            CompValue.Image(FloatImage.from_pixels(ia.width, ia.height, move out))
+        }
+        (.Single(va), .Image(ib)) => {
+            let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(ib.pixels.len(), [0.0f32; 4])
+            let i: u64 = 0u64
+            while i < ib.pixels.len() {
+                out[i] = f(va, ib.pixels[i])
+                i += 1u64
+            }
+            CompValue.Image(FloatImage.from_pixels(ib.width, ib.height, move out))
+        }
+        (.Image(ia), .Image(ib)) => {
+            if ia.width == ib.width && ia.height == ib.height {
+                let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(ia.pixels.len(), [0.0f32; 4])
+                let i: u64 = 0u64
+                while i < ia.pixels.len() {
+                    out[i] = f(ia.pixels[i], ib.pixels[i])
+                    i += 1u64
+                }
+                CompValue.Image(FloatImage.from_pixels(ia.width, ia.height, move out))
+            } else {
+                let w = ia.width
+                let h = ia.height
+                let out = FloatImage.new(w, h)
+                let y: u64 = 0u64
+                while y < h {
+                    let x: u64 = 0u64
+                    while x < w {
+                        out.pixels[y * w + x] = f(ia.pixels[y * w + x], b.at(x, y, w, h))
+                        x += 1u64
+                    }
+                    y += 1u64
+                }
+                CompValue.Image(out)
+            }
+        }
+    }
+}
+
+/// Pointwise ternary map preserving `Single` when all inputs are constant.
+pub fn map3(a: CompValue, b: CompValue, c: CompValue, f: ([f32; 4], [f32; 4], [f32; 4]) -> [f32; 4]) -> CompValue {
+    match common_domain([a, b, c]) {
+        .None => CompValue.Single(f(a.as_single(), b.as_single(), c.as_single())),
+        .Some((w, h)) => {
+            match (a, b, c) {
+                (.Image(ia), .Image(ib), .Single(vc)) => {
+                    if ia.width == w && ia.height == h && ib.width == w && ib.height == h {
+                        let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(w * h, [0.0f32; 4])
+                        let i: u64 = 0u64
+                        while i < out.len() {
+                            out[i] = f(ia.pixels[i], ib.pixels[i], vc)
+                            i += 1u64
+                        }
+                        return CompValue.Image(FloatImage.from_pixels(w, h, move out))
+                    }
+                }
+                _ => {}
+            }
+            let out = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let x: u64 = 0u64
+                while x < w {
+                    out.pixels[y * w + x] = f(a.at(x, y, w, h), b.at(x, y, w, h), c.at(x, y, w, h))
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            CompValue.Image(out)
+        }
+    }
+}
+
+/// Decode an encoded image (PNG/JPEG/EXR/HDR/TIFF/TGA/BMP/WEBP) into a
+/// top-left-first scene-linear premultiplied `FloatImage`.
+pub fn decode_image_bytes(
+    bytes: [u8],
+    colorspace: str,
+    alpha_mode: i32,
+) -> Result<FloatImage, ba_core.Error> {
+    let is_hdr_fmt = match ba_core.img_io.guess_format(bytes) {
+        .Some(ba_core.img_io.ImgFormat.Exr) => true
+        .Some(ba_core.img_io.ImgFormat.Hdr) => true
+        _ => false
+    }
+    let cs_lower = std.text.ascii_lower_str(std.text.trim(colorspace))
+    let is_linear = if cs_lower.is_empty() {
+        is_hdr_fmt
+    } else if cs_lower == "srgb" || cs_lower.starts_with("srgb_") || cs_lower == "display p3" {
+        false
+    } else {
+        is_hdr_fmt
+            || cs_lower.contains("linear")
+            || cs_lower.contains("non-color")
+            || cs_lower == "raw"
+            || cs_lower.contains("aces")
+            || cs_lower.contains("xyz")
+    }
+    // Blender IMA_ALPHA_STRAIGHT = 0, IMA_ALPHA_PREMUL = 1, IMA_ALPHA_CHANNEL_PACKED = 2, IMA_ALPHA_IGNORE = 3.
+    let premul = !is_hdr_fmt && alpha_mode == 0i32
+    let ignore_alpha = alpha_mode == 3i32
+    let img = ba_core.img_io.decode_rgba32f(bytes, false)?
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let pixels: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(w * h, [0.0f32; 4])
+    let i: u64 = 0u64
+    while i < img.pixels.len() {
+        let raw = img.pixels[i]
+        let r_in = if is_linear { raw[0] } else { srgb_to_linear_f32(raw[0]) }
+        let g_in = if is_linear { raw[1] } else { srgb_to_linear_f32(raw[1]) }
+        let b_in = if is_linear { raw[2] } else { srgb_to_linear_f32(raw[2]) }
+        let a = if ignore_alpha { 1.0f32 } else { raw[3] }
+        let r = if premul { r_in * a } else { r_in }
+        let g = if premul { g_in * a } else { g_in }
+        let b = if premul { b_in * a } else { b_in }
+        pixels[i] = [r, g, b, a]
+        i += 1u64
+    }
+    .Ok(FloatImage.from_pixels(w, h, move pixels))
+}
+
+/// Resolve a Blender `//`-prefixed path relative to `blend_dir`.
+pub fn resolve_blender_path(raw: str, blend_dir: Option<str>) -> str {
+    match ba_core.str_strip_prefix(raw, "//") {
+        .Some(rest) => {
+            let normalized = std.text.replace_ascii_byte(rest, 92u8, 47u8)
+            match blend_dir {
+                .Some(dir) => ba_core.path_join(dir, normalized)
+                .None => normalized
+            }
+        }
+        .None => raw.clone()
+    }
+}

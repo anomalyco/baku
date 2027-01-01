@@ -1,0 +1,360 @@
+/// Headless, deterministic workbench previews. Right-handed, Y up, camera
+/// looking down -Z. Inputs are world-space polygons (including smooth flags).
+/// Pixels are top-left first, straight sRGB RGBA; depth is positive axial
+/// camera distance, or infinity for background.
+namespace ba_core.preview_raster
+
+@derive(Copy)
+pub enum Projection {
+    Perspective { vertical_fov: f32 }
+    Orthographic { height: f32 }
+}
+
+@derive(Copy)
+pub struct Camera {
+    pub eye: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 5.0f32 }
+    pub target: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub up: math.Vec3 = math.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    pub projection: Projection = .Perspective { vertical_fov: 0.7853982f32 }
+    pub near: f32 = 0.01f32
+    pub far: f32 = 10000.0f32
+    /// Normalized sensor shift in viewport fractions (Blender `shift_x` /
+    /// `shift_y` scaled by `viewfac / pixel_dim`).
+    pub shift: math.Vec2 = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    /// Pixel aspect ratio (`pixel_aspect_x / pixel_aspect_y`, default 1.0).
+    pub pixel_aspect: f32 = 1.0f32
+}
+
+pub fn Camera.default() -> Camera {
+    Camera {
+        eye: math.Vec3 { x: 0.0f32, y: 0.0f32, z: 5.0f32 }
+        target: math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+        up: math.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+        projection: .Perspective { vertical_fov: ba_core.to_radians_f32(45.0f32) }
+        near: 0.01f32
+        far: 10000.0f32
+        shift: math.Vec2 { x: 0.0f32, y: 0.0f32 }
+        pixel_aspect: 1.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    Workbench
+    Wireframe
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shading {
+    /// Use the mesh's per-polygon smooth flags.
+    Clay
+    Flat
+    Smooth
+    /// Analytic studio matcap with specular lobe and rim.
+    Matcap
+}
+
+/// Requested execution device for preview rasterization.
+@derive(Copy, Eq, Show)
+pub enum Device {
+    Auto
+    Cpu
+    Gpu
+}
+
+/// Actual backend that produced a rendered preview frame.
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    Cpu
+    Gpu
+}
+
+/// Persistent GPU preview buffer cache counters.
+@derive(Copy, Eq, Show)
+pub struct GpuCacheStats {
+    pub uploads: u64 = 0u64
+    pub hits: u64 = 0u64
+    pub frames: u64 = 0u64
+    pub cached_meshes: u64 = 0u64
+}
+
+pub fn GpuCacheStats.default() -> GpuCacheStats {
+    GpuCacheStats { uploads: 0u64, hits: 0u64, frames: 0u64, cached_meshes: 0u64 }
+}
+
+@derive(Copy)
+pub struct Settings {
+    pub width: u64 = 512u64
+    pub height: u64 = 512u64
+    pub preset: Preset = .Workbench
+    pub shading: Shading = .Clay
+    pub background: [u8; 4] = [48u8, 50u8, 55u8, 255u8]
+    pub clay: [u8; 3] = [215u8, 210u8, 202u8]
+    pub ink: [u8; 3] = [14u8, 15u8, 17u8]
+    /// 2x2 ordered supersampling, resolved per tile.
+    pub ssaa: bool = false
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        width: 512u64
+        height: 512u64
+        preset: .Workbench
+        shading: .Clay
+        background: [48u8, 50u8, 55u8, 255u8]
+        clay: [215u8, 210u8, 202u8]
+        ink: [14u8, 15u8, 17u8]
+        ssaa: false
+    }
+}
+
+pub struct Frame {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<[u8; 4]>
+    pub depth: Vec<f32>
+}
+
+impl Eq for Frame {
+    fn eq(a: Frame, b: Frame) -> bool {
+        if a.width != b.width || a.height != b.height {
+            return false
+        }
+        if a.rgba.len() != b.rgba.len() || a.depth.len() != b.depth.len() {
+            return false
+        }
+        let i = 0u64
+        while i < a.rgba.len() {
+            let pa = a.rgba[i]
+            let pb = b.rgba[i]
+            if pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2] || pa[3] != pb[3] {
+                return false
+            }
+            i = i + 1u64
+        }
+        let j = 0u64
+        while j < a.depth.len() {
+            if a.depth[j] != b.depth[j] {
+                return false
+            }
+            j = j + 1u64
+        }
+        true
+    }
+}
+
+pub struct View {
+    pub world_to_view: math.Mat4
+    pub half: math.Vec2
+    pub scale: math.Vec2
+    pub shift_ndc: math.Vec2
+    pub perspective: bool
+    pub near: f32
+    pub far: f32
+}
+
+pub fn View.new(c: Camera, w: u64, h: u64) -> Result<View, ba_core.Error> {
+    let extent: f32 = match c.projection {
+        .Perspective { vertical_fov } => {
+            if !(vertical_fov > 0.0f32 && vertical_fov < std.f32.PI) {
+                return ba_core.bail("invalid FOV (radians)")
+            }
+            (vertical_fov * 0.5f32).tan()
+        }
+        .Orthographic { height } => height * 0.5f32
+    }
+    let dir = c.target.sub(c.eye)
+    let basis_cross = dir.normalize_or_zero().cross(c.up.normalize_or_zero())
+    if !(basis_cross.length_sq() > 0.000000000001f32) {
+        return ba_core.bail("invalid camera basis")
+    }
+    let pixel_aspect = if c.pixel_aspect.is_finite() && c.pixel_aspect > 0.0f32 {
+        c.pixel_aspect
+    } else {
+        1.0f32
+    }
+    let shift_ndc = if c.shift.is_finite() {
+        c.shift.scale(2.0f32)
+    } else {
+        math.Vec2.ZERO
+    }
+    let world_to_view = math.Mat4.look_at_rh(c.eye, c.target, c.up.normalize_or_zero())
+    let half = math.Vec2.new(w.to_f32(), h.to_f32()).scale(0.5f32)
+    let sx = h.to_f32() / (w.to_f32() * pixel_aspect)
+    let scale = math.Vec2.new(sx / extent, 1.0f32 / extent)
+    if !(world_to_view.is_finite() &&
+        extent > 0.0f32 &&
+        extent.is_finite() &&
+        scale.is_finite() &&
+        shift_ndc.is_finite() &&
+        c.near > 0.0f32 &&
+        c.far.is_finite() &&
+        c.far > c.near) {
+        return ba_core.bail("invalid camera frustum")
+    }
+    let perspective = match c.projection {
+        .Perspective { .. } => true
+        .Orthographic { .. } => false
+    }
+    .Ok(View {
+        world_to_view,
+        half,
+        scale,
+        shift_ndc,
+        perspective,
+        near: c.near,
+        far: c.far,
+    })
+}
+
+pub fn View.transform(v: View, p: math.Vec3) -> math.Vec3 {
+    let vp = v.world_to_view.transform_point3(p)
+    let z = -vp.z
+    let w = if v.perspective { z } else { 1.0f32 }
+    let xy = math.Vec2.new(vp.x, vp.y).mul(v.scale).sub(v.shift_ndc.scale(w))
+    math.Vec3.new(xy.x, xy.y, z)
+}
+
+pub fn View.w(v: View, p: math.Vec3) -> f32 {
+    if v.perspective { p.z } else { 1.0f32 }
+}
+
+pub fn View.project(v: View, p: math.Vec3) -> math.Vec2 {
+    let w = v.w(p)
+    let q = math.Vec2.new(p.x / w, -p.y / w)
+    math.Vec2.new((1.0f32 + q.x) * v.half.x, (1.0f32 + q.y) * v.half.y)
+}
+
+pub fn Camera.project(c: Camera, point: math.Vec3, width: u64, height: u64) -> Result<Option<math.Vec3>, ba_core.Error> {
+    if !(width > 0u64 && height > 0u64) {
+        return ba_core.bail("empty frame")
+    }
+    let view = View.new(c, width, height)?
+    let p = view.transform(point)
+    if p.is_finite() && p.z >= view.near && p.z <= view.far {
+        let max_xy = p.x.abs().max(p.y.abs())
+        if max_xy <= view.w(p) {
+            let q = view.project(p)
+            return .Ok(.Some(math.Vec3.new(q.x, q.y, p.z)))
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn prm_pixels(w: u64, h: u64, ssaa: bool) -> Result<(u64, u64, u64), ba_core.Error> {
+    let factor = if ssaa { 2u64 } else { 1u64 }
+    let .Some(sw) = ba_core.checked_mul_u64(w, factor) else {
+        return ba_core.bail("invalid frame dimensions")
+    }
+    let .Some(sh) = ba_core.checked_mul_u64(h, factor) else {
+        return ba_core.bail("invalid frame dimensions")
+    }
+    let .Some(n) = ba_core.checked_mul_u64(w, h) else {
+        return ba_core.bail("invalid frame dimensions")
+    }
+    if !(w > 0u64 && h > 0u64 && sw <= std.u32.MAX.to_u64() && sh <= std.u32.MAX.to_u64()) {
+        return ba_core.bail("invalid frame dimensions")
+    }
+    let .Some(bytes) = ba_core.checked_mul_u64(n, 4u64) else {
+        return ba_core.bail("invalid frame dimensions")
+    }
+    if !(bytes <= 9223372036854775807u64) {
+        return ba_core.bail("invalid frame dimensions")
+    }
+    .Ok((n, sw, sh))
+}
+
+/// Exact IEC 61966-2-1 sRGB-to-linear conversion for an 8-bit channel value.
+pub fn srgb_to_linear_u8(u: u8) -> f32 {
+    let s = u.to_f32() / 255.0f32
+    if s <= 0.04045f32 {
+        s / 12.92f32
+    } else {
+        std.f32.pow((s + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+/// Deterministic CPU-only preview render of a `bmesh::Mesh`.
+pub fn render(mesh: ba_core.bmesh.Mesh, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> {
+    let (_, sw, sh) = prm_pixels(settings.width, settings.height, settings.ssaa)?
+    let view = View.new(camera, sw, sh)?
+    let (chunks, grid) = prc_prepare_bmesh(mesh, view, settings, sw, sh)?
+    .Ok(prd_rasterize(move chunks, grid, settings, view.perspective, true))
+}
+
+/// Render a `PreparedScene` deterministically on CPU with depth output.
+pub fn render_scene_cpu(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> {
+    render_scene_cpu_opts(scene, camera, settings, true)
+}
+
+/// Render a `PreparedScene` on CPU. When `need_depth` is `false`, `Frame::depth`
+/// is left empty to skip depth allocation and conversion.
+pub fn render_scene_cpu_opts(scene: PreparedScene, camera: Camera, settings: Settings, need_depth: bool) -> Result<Frame, ba_core.Error> {
+    let (_, sw, sh) = prm_pixels(settings.width, settings.height, settings.ssaa)?
+    let view = View.new(camera, sw, sh)?
+    let (chunks, grid) = prc_prepare_scene(scene, view, settings, sw, sh)?
+    .Ok(prd_rasterize(move chunks, grid, settings, view.perspective, need_depth))
+}
+
+/// Render a `PreparedScene` deterministically on CPU (no GPU backend selection).
+pub fn render_scene(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> {
+    render_scene_cpu(scene, camera, settings)
+}
+
+/// Render a `PreparedScene` on CPU and report the backend that produced the frame.
+pub fn render_scene_with_backend(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<(Frame, Backend), ba_core.Error> {
+    render_scene_with_backend_opts(scene, camera, settings, true)
+}
+
+/// Render a `PreparedScene` on CPU with optional depth and report the backend.
+pub fn render_scene_with_backend_opts(scene: PreparedScene, camera: Camera, settings: Settings, need_depth: bool) -> Result<(Frame, Backend), ba_core.Error> {
+    let frame = render_scene_cpu_opts(scene, camera, settings, need_depth)?
+    .Ok((frame, Backend.Cpu))
+}
+
+/// Row-major contact sheet; unused cells retain the background. Prepares the
+/// mesh once and renders all cameras deterministically on CPU.
+pub fn contact_sheet(mesh: ba_core.bmesh.Mesh, cameras: [Camera], columns: u64, settings: Settings) -> Result<Frame, ba_core.Error> {
+    if !(columns > 0u64 && cameras.len() > 0u64) {
+        return ba_core.bail("empty contact sheet")
+    }
+    let width = match ba_core.checked_mul_u64(settings.width, columns) {
+        .Some(v) => v
+        .None => 0u64
+    }
+    let rows = ba_core.div_ceil_u64(cameras.len(), columns)
+    let height = match ba_core.checked_mul_u64(settings.height, rows) {
+        .Some(v) => v
+        .None => 0u64
+    }
+    let (n, _, _) = prm_pixels(width, height, false)?
+    let _ = prm_pixels(settings.width, settings.height, settings.ssaa)?
+    let scene = PreparedScene.from_mesh(PreparedMesh.from_bmesh(mesh)?)
+    let sheet = Frame {
+        width,
+        height,
+        rgba: Vec.filled(n, settings.background),
+        depth: Vec.filled(n, std.f32.INFINITY),
+    }
+    let i = 0u64
+    while i < cameras.len() {
+        let camera = cameras[i]
+        let cell = render_scene_cpu_opts(scene, camera, settings, true)?
+        let col = i % columns
+        let row = i / columns
+        let y = 0u64
+        while y < cell.height {
+            let dst = (row * cell.height + y) * width + col * cell.width
+            let src = y * cell.width
+            let x = 0u64
+            while x < cell.width {
+                sheet.rgba[dst + x] = cell.rgba[src + x]
+                sheet.depth[dst + x] = cell.depth[src + x]
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+        i = i + 1u64
+    }
+    .Ok(sheet)
+}

@@ -1,0 +1,1531 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.usd
+
+pub fn is_usdc(bytes: [u8]) -> bool {
+    starts_with_usdc_magic(bytes)
+}
+
+pub fn is_usdz(bytes: [u8]) -> bool {
+    starts_with_usdz_magic(bytes)
+}
+
+priv fn starts_with_usdc_magic(bytes: [u8]) -> bool {
+    if bytes.len < 8u64 {
+        return false
+    }
+    bytes[0u64] == 80u8 && bytes[1u64] == 88u8 && bytes[2u64] == 82u8 && bytes[3u64] == 45u8 && bytes[4u64] == 85u8 && bytes[5u64] == 83u8 && bytes[6u64] == 68u8 && bytes[7u64] == 67u8
+}
+
+priv fn starts_with_usdz_magic(bytes: [u8]) -> bool {
+    if bytes.len < 4u64 {
+        return false
+    }
+    bytes[0u64] == 80u8 && bytes[1u64] == 75u8 && bytes[2u64] == 3u8 && bytes[3u64] == 4u8
+}
+
+pub fn write(model: ba_commands.assets.model.Model) -> Result<Vec<u8>, str> {
+    let out: str = "#usda 1.0\n(\n    defaultPrim = \"World\"\n    metersPerUnit = 1\n    upAxis = \"Z\"\n)\n\ndef Xform \"World\"\n{\n"
+    let mat_paths: Vec<str> = Vec.new<str>()
+
+    if model.materials.len() > 0u64 {
+        out.push("    def Scope \"Materials\"\n    {\n")
+        let used_names: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+        for mat in model.materials {
+            let base: str = usd_ident(mat.name)
+            let count: u64 = match used_names.get_cloned(base) {
+                .Some(c) => c,
+                .None => 0u64,
+            }
+            let mname: str = if count == 0u64 {
+                base.clone()
+            } else {
+                "${base}_${count}"
+            }
+            used_names.insert(move base, count + 1u64)
+            let mpath: str = "/World/Materials/${mname}"
+            mat_paths.push(mpath.clone())
+            let r: f32 = mat.base_color[0u64]
+            let g: f32 = mat.base_color[1u64]
+            let b: f32 = mat.base_color[2u64]
+            let a: f32 = mat.base_color[3u64]
+            let er: f32 = mat.emissive[0u64]
+            let eg: f32 = mat.emissive[1u64]
+            let eb: f32 = mat.emissive[2u64]
+            let met: f32 = mat.metallic
+            let rough: f32 = mat.roughness
+            out.push("        def Material \"${mname}\"\n        {\n            token outputs:surface.connect = <${mpath}/PreviewSurface.outputs:surface>\n            def Shader \"PreviewSurface\"\n            {\n                uniform token info:id = \"UsdPreviewSurface\"\n                color3f inputs:diffuseColor = (${r}, ${g}, ${b})\n                color3f inputs:emissiveColor = (${er}, ${eg}, ${eb})\n                float inputs:metallic = ${met}\n                float inputs:roughness = ${rough}\n                float inputs:opacity = ${a}\n                token outputs:surface\n            }\n        }\n")
+        }
+        out.push("    }\n")
+    }
+
+    let used_prims: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+
+    for source in model.meshes {
+        let mesh: ba_commands.assets.model.Mesh = source.clone()
+        mesh.bake()
+        if mesh.positions.len() > 0u64 {
+            let pname: str = unique_prim_name(mut used_prims, mesh.name)
+            push_mesh(mut out, mat_paths, mesh, pname)
+        }
+    }
+
+    for cam in model.cameras {
+        let cname: str = unique_prim_name(mut used_prims, cam.name)
+        push_camera(mut out, cam, cname)
+    }
+
+    for light in model.lights {
+        let lname: str = unique_prim_name(mut used_prims, light.name)
+        push_light(mut out, light, lname)
+    }
+
+    out.push("}\n")
+    let data: Vec<u8> = Vec.new<u8>()
+    append_str(mut data, out)
+    .Ok(data)
+}
+
+priv fn usd_ident(name: str) -> str {
+    let out: str = ""
+    let n: u64 = name.len()
+    let i: u64 = 0u64
+    let char_index: u64 = 0u64
+    while i < n {
+        let ch: u8 = name.byte(i)
+        if ch < 128u8 {
+            let is_alpha: bool = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8
+            let is_digit: bool = ch >= 48u8 && ch <= 57u8
+            if is_alpha || is_digit {
+                if char_index == 0u64 && is_digit {
+                    std.text.push_byte(mut out, 95u8)
+                }
+                std.text.push_byte(mut out, ch)
+            } else {
+                std.text.push_byte(mut out, 95u8)
+            }
+            char_index = char_index + 1u64
+            i = i + 1u64
+        } else {
+            std.text.push_byte(mut out, 95u8)
+            char_index = char_index + 1u64
+            if ch >= 240u8 {
+                if i + 4u64 > n {
+                    i = n
+                } else {
+                    i = i + 4u64
+                }
+            } else if ch >= 224u8 {
+                if i + 3u64 > n {
+                    i = n
+                } else {
+                    i = i + 3u64
+                }
+            } else {
+                if i + 2u64 > n {
+                    i = n
+                } else {
+                    i = i + 2u64
+                }
+            }
+        }
+    }
+    if char_index == 0u64 {
+        "Prim"
+    } else {
+        out
+    }
+}
+
+priv fn append_str(mut out: Vec<u8>, s: str) {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn unique_prim_name(mut used: std.BTreeMap<str, u64>, raw: str) -> str {
+    let base: str = usd_ident(raw)
+    let count: u64 = match used.get_cloned(base) {
+        .Some(c) => c,
+        .None => 0u64,
+    }
+    let res: str = if count == 0u64 {
+        base.clone()
+    } else {
+        "${base}_${count}"
+    }
+    used.insert(move base, count + 1u64)
+    res
+}
+
+priv fn mat4_cols_text(m: ba_commands.math.Mat4) -> str {
+    let c: [f64; 16] = ba_commands.math.Mat4.to_cols(m)
+    let out: str = "("
+    let row: u64 = 0u64
+    while row < 4u64 {
+        if row > 0u64 {
+            out.push(", ")
+        }
+        out.push("(")
+        let col: u64 = 0u64
+        while col < 4u64 {
+            if col > 0u64 {
+                out.push(", ")
+            }
+            let idx: u64 = row * 4u64 + col
+            let v: f64 = c[idx]
+            out.push("${v}")
+            col = col + 1u64
+        }
+        out.push(")")
+        row = row + 1u64
+    }
+    out.push(")")
+    out
+}
+
+priv fn push_mesh(mut out: str, mat_paths: Vec<str>, mesh: ba_commands.assets.model.Mesh, pname: str) {
+    out.push("    def Mesh \"${pname}\"\n    {\n")
+    let fc: u64 = mesh.face_count()
+
+    let counts: str = ""
+    let fi: u64 = 0u64
+    while fi < fc {
+        let start: u64 = match mesh.face_offsets.get_cloned(fi) {
+            .Some(v) => v.to_u64(),
+            .None => 0u64,
+        }
+        let end: u64 = if fi + 1u64 < fc {
+            match mesh.face_offsets.get_cloned(fi + 1u64) {
+                .Some(v) => v.to_u64(),
+                .None => mesh.corners.len(),
+            }
+        } else {
+            mesh.corners.len()
+        }
+        let width: u64 = if end >= start {
+            end - start
+        } else {
+            0u64
+        }
+        if fi > 0u64 {
+            counts.push(", ")
+        }
+        counts.push("${width}")
+        fi = fi + 1u64
+    }
+    out.push("        int[] faceVertexCounts = [${counts}]\n")
+
+    let indices: str = ""
+    let ci: u64 = 0u64
+    while ci < mesh.corners.len() {
+        if ci > 0u64 {
+            indices.push(", ")
+        }
+        let v: u32 = match mesh.corners.get_cloned(ci) {
+            .Some(x) => x,
+            .None => 0u32,
+        }
+        indices.push("${v}")
+        ci = ci + 1u64
+    }
+    out.push("        int[] faceVertexIndices = [${indices}]\n")
+
+    let pts: str = ""
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        if pi > 0u64 {
+            pts.push(", ")
+        }
+        let p: [f32; 3] = match mesh.positions.get_cloned(pi) {
+            .Some(x) => x,
+            .None => [0.0f32; 3],
+        }
+        let px: f32 = p[0u64]
+        let py: f32 = p[1u64]
+        let pz: f32 = p[2u64]
+        pts.push("(${px}, ${py}, ${pz})")
+        pi = pi + 1u64
+    }
+    out.push("        point3f[] points = [${pts}]\n")
+
+    if mesh.normals.len() > 0u64 {
+        let ns: str = ""
+        let ni: u64 = 0u64
+        while ni < mesh.normals.len() {
+            if ni > 0u64 {
+                ns.push(", ")
+            }
+            let nv: [f32; 3] = match mesh.normals.get_cloned(ni) {
+                .Some(x) => x,
+                .None => [0.0f32; 3],
+            }
+            let nx: f32 = nv[0u64]
+            let ny: f32 = nv[1u64]
+            let nz: f32 = nv[2u64]
+            ns.push("(${nx}, ${ny}, ${nz})")
+            ni = ni + 1u64
+        }
+        out.push("        normal3f[] normals = [${ns}] (\n            interpolation = \"faceVarying\"\n        )\n")
+    }
+
+    if mesh.uvs.len() > 0u64 {
+        let st: str = ""
+        let ui: u64 = 0u64
+        while ui < mesh.uvs.len() {
+            if ui > 0u64 {
+                st.push(", ")
+            }
+            let uv: [f32; 2] = match mesh.uvs.get_cloned(ui) {
+                .Some(x) => x,
+                .None => [0.0f32; 2],
+            }
+            let u: f32 = uv[0u64]
+            let v: f32 = uv[1u64]
+            st.push("(${u}, ${v})")
+            ui = ui + 1u64
+        }
+        out.push("        texCoord2f[] primvars:st = [${st}] (\n            interpolation = \"faceVarying\"\n        )\n")
+    }
+
+    if mesh.colors.len() > 0u64 {
+        if mesh.colors.get_view(0u64) is .Some(entry) {
+            let cols = entry.1
+            if cols.len() > 0u64 {
+                let cs: str = ""
+                let ci2: u64 = 0u64
+                while ci2 < cols.len() {
+                    if ci2 > 0u64 {
+                        cs.push(", ")
+                    }
+                    let c: [f32; 4] = match cols.get_cloned(ci2) {
+                        .Some(x) => x,
+                        .None => [0.0f32; 4],
+                    }
+                    let cr: f32 = c[0u64]
+                    let cg: f32 = c[1u64]
+                    let cb: f32 = c[2u64]
+                    cs.push("(${cr}, ${cg}, ${cb})")
+                    ci2 = ci2 + 1u64
+                }
+                out.push("        color3f[] primvars:displayColor = [${cs}] (\n            interpolation = \"faceVarying\"\n        )\n")
+            }
+        }
+    }
+
+    if mesh.slots.len() > 0u64 {
+        if mesh.slots.get_cloned(0u64) is .Some(slot_opt) {
+            if slot_opt is .Some(m_idx) {
+                if m_idx < mat_paths.len() {
+                    if mat_paths.get_view(m_idx) is .Some(mp) {
+                        out.push("        rel material:binding = <${mp}>\n")
+                    }
+                }
+            }
+        }
+    }
+
+    out.push("    }\n")
+}
+
+priv fn push_camera(mut out: str, cam: ba_commands.assets.model.Camera, cname: str) {
+    out.push("    def Camera \"${cname}\"\n    {\n")
+    let m: ba_commands.math.Mat4 = ba_commands.assets.model.matrix(cam.transform)
+    let xf: str = mat4_cols_text(m)
+    out.push("        matrix4d xformOp:transform = ${xf}\n")
+    out.push("        uniform token[] xformOpOrder = [\"xformOp:transform\"]\n")
+    match cam.projection {
+        .Perspective { yfov } => {
+            let y64: f64 = yfov.to_f64()
+            let denom: f64 = 2.0f64 * std.f64.tan(y64 * 0.5f64)
+            let raw: f64 = 24.0f64 / denom
+            let fl: f64 = if raw > 1.0f64 { raw } else { 1.0f64 }
+            out.push("        token projection = \"perspective\"\n")
+            out.push("        float focalLength = ${fl}\n")
+            out.push("        float verticalAperture = 24\n")
+            out.push("        float horizontalAperture = 36\n")
+        },
+        .Orthographic { xmag, ymag } => {
+            let ha: f32 = xmag * 20.0f32
+            let va: f32 = ymag * 20.0f32
+            out.push("        token projection = \"orthographic\"\n")
+            out.push("        float horizontalAperture = ${ha}\n")
+            out.push("        float verticalAperture = ${va}\n")
+        }
+    }
+    let far_v: f32 = match cam.far {
+        .Some(v) => v,
+        .None => 1000.0f32,
+    }
+    let near_v: f32 = cam.near
+    out.push("        float2 clippingRange = (${near_v}, ${far_v})\n")
+    out.push("    }\n")
+}
+
+priv fn push_light(mut out: str, light: ba_commands.assets.model.Light, lname: str) {
+    let ty: str = match light.kind {
+        .Sun => "DistantLight",
+        .Area => "RectLight",
+        _ => "SphereLight",
+    }
+    out.push("    def ${ty} \"${lname}\"\n    {\n")
+    let m: ba_commands.math.Mat4 = ba_commands.assets.model.matrix(light.transform)
+    let xf: str = mat4_cols_text(m)
+    out.push("        matrix4d xformOp:transform = ${xf}\n")
+    out.push("        uniform token[] xformOpOrder = [\"xformOp:transform\"]\n")
+    let cr: f32 = light.color[0u64]
+    let cg: f32 = light.color[1u64]
+    let cb: f32 = light.color[2u64]
+    let intensity: f32 = light.intensity
+    out.push("        color3f inputs:color = (${cr}, ${cg}, ${cb})\n")
+    out.push("        float inputs:intensity = ${intensity}\n")
+    out.push("    }\n")
+}
+
+pub fn read(bytes: [u8], _name: str) -> Result<ba_commands.assets.model.Model, str> {
+    if starts_with_usdc_magic(bytes) {
+        return .Err("binary USDC crate files are not supported by the native reader; convert to ASCII .usda or .glb")
+    }
+    if starts_with_usdz_magic(bytes) {
+        return .Err("USDZ package archives are not supported by the native reader; unpack or convert to .usda or .glb")
+    }
+
+    let n: u64 = bytes.len
+    if !is_valid_utf8(bytes, n) {
+        return .Err("USD file is not valid UTF-8 ASCII (.usda)")
+    }
+
+    let trim: u64 = skip_ws_start(bytes, 0u64, n)
+    if !starts_with_text_at(bytes, trim, n, "#usda") {
+        return .Err("not a valid USDA file (missing '#usda' header)")
+    }
+
+    let up_y: bool = true
+    let mpu: f64 = 0.01f64
+
+    if find_byte(bytes, trim, n, 10u8) is .Some(nl_idx) {
+        let after_start: u64 = skip_ws_start(bytes, nl_idx + 1u64, n)
+        if after_start < n && bytes[after_start] == 40u8 {
+            if find_byte(bytes, after_start + 1u64, n, 41u8) is .Some(meta_end) {
+                let mut_pos: u64 = after_start + 1u64
+                while mut_pos < meta_end {
+                    let line_end: u64 = match find_byte(bytes, mut_pos, meta_end, 10u8) {
+                        .Some(x) => x,
+                        .None => meta_end,
+                    }
+                    let mut_line_end: u64 = line_end
+                    if find_byte(bytes, mut_pos, line_end, 35u8) is .Some(hash_idx) {
+                        mut_line_end = hash_idx
+                    }
+                    let line_r: [u64; 2] = trim_ws_range(bytes, mut_pos, mut_line_end)
+                    if line_r[0] < line_r[1] {
+                        if find_byte(bytes, line_r[0], line_r[1], 61u8) is .Some(eq_idx) {
+                            let kr: [u64; 2] = trim_ws_range(bytes, line_r[0], eq_idx)
+                            let vr: [u64; 2] = trim_ws_range(bytes, eq_idx + 1u64, line_r[1])
+                            if range_eq_str(bytes, kr[0], kr[1], "upAxis") {
+                                let token_r: [u64; 2] = trimmed_token_range(bytes, vr[0], vr[1])
+                                let axis: str = range_to_str(bytes, token_r[0], token_r[1])
+                                if ba_commands.jv.eq_ci(axis, "Z") {
+                                    up_y = false
+                                } else {
+                                    up_y = true
+                                }
+                            } else if range_eq_str(bytes, kr[0], kr[1], "metersPerUnit") {
+                                let val_s: str = range_to_str(bytes, vr[0], vr[1])
+                                if ba_commands.jv.parse_f64_opt(val_s) is .Some(parsed) {
+                                    if std.f64.is_finite(parsed) && parsed > 0.0f64 {
+                                        mpu = parsed
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if line_end >= meta_end {
+                        mut_pos = meta_end
+                    } else {
+                        mut_pos = line_end + 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    let unit_scale: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_scale(ba_commands.math.Vec3.new(mpu, mpu, mpu))
+    let inv_mpu: f64 = 1.0f64 / mpu
+    let unit_inverse: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_scale(ba_commands.math.Vec3.new(inv_mpu, inv_mpu, inv_mpu))
+    let axis_mat: ba_commands.math.Mat4 = if up_y {
+        ba_commands.assets.model.y_up_to_z_up()
+    } else {
+        ba_commands.math.Mat4.identity()
+    }
+    let world_fix: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(axis_mat, unit_scale)
+    let world_back: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(unit_inverse, ba_commands.math.Mat4.transpose(axis_mat))
+
+    let model: ba_commands.assets.model.Model = ba_commands.assets.model.Model.new()
+    let mat_by_path: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+
+    let cursor: u64 = 0u64
+    let brace_depth: u64 = 0u64
+    let stack_names: Vec<str> = Vec.new<str>()
+    let stack_depths: Vec<u64> = Vec.new<u64>()
+    let stack_mats: Vec<ba_commands.math.Mat4> = Vec.new<ba_commands.math.Mat4>()
+
+    while cursor < n {
+        if find_sub_range(bytes, cursor, n, "def ") is .Some(def_start) {
+            let k: u64 = cursor
+            while k < def_start {
+                let bb: u8 = bytes[k]
+                if bb == 123u8 {
+                    brace_depth = brace_depth + 1u64
+                } else if bb == 125u8 {
+                    if brace_depth > 0u64 {
+                        brace_depth = brace_depth - 1u64
+                    }
+                    while stack_depths.len() > 0u64 {
+                        let last_i: u64 = stack_depths.len() - 1u64
+                        let d: u64 = match stack_depths.get_cloned(last_i) {
+                            .Some(v) => v,
+                            .None => 0u64,
+                        }
+                        if d >= brace_depth {
+                            if stack_names.len() > 0u64 {
+                                stack_names.truncate(stack_names.len() - 1u64)
+                            }
+                            if stack_depths.len() > 0u64 {
+                                stack_depths.truncate(stack_depths.len() - 1u64)
+                            }
+                            if stack_mats.len() > 0u64 {
+                                stack_mats.truncate(stack_mats.len() - 1u64)
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+                k = k + 1u64
+            }
+
+            let line_end: u64 = match find_byte(bytes, def_start, n, 10u8) {
+                .Some(x) => x,
+                .None => n,
+            }
+            let hdr: [u64; 2] = trim_ws_range(bytes, def_start, line_end)
+            let prim_type: str = match nth_ws_token_range(bytes, hdr[0], hdr[1], 1u64) {
+                .Some(tr) => range_to_str(bytes, tr[0], tr[1]),
+                .None => "",
+            }
+            let prim_name: str = match extract_quoted_range(bytes, hdr[0], hdr[1]) {
+                .Some(qr) => range_to_str(bytes, qr[0], qr[1]),
+                .None => "Prim",
+            }
+            if find_byte(bytes, def_start, n, 123u8) is .Some(open_brace) {
+                if find_matching_brace(bytes, open_brace, n) is .Some(close_brace) {
+                    let body_start: u64 = open_brace + 1u64
+                    let body_end: u64 = close_brace
+                    let parent_xform: ba_commands.math.Mat4 = if stack_mats.len() > 0u64 {
+                        let last_m: u64 = stack_mats.len() - 1u64
+                        match stack_mats.get_cloned(last_m) {
+                            .Some(m) => m,
+                            .None => ba_commands.math.Mat4.identity(),
+                        }
+                    } else {
+                        ba_commands.math.Mat4.identity()
+                    }
+                    match prim_type {
+                        "Material" => {
+                            let mat: ba_commands.assets.model.Material = ba_commands.assets.model.Material.default_mat(prim_name)
+                            if extract_bracket_range(bytes, body_start, body_end, "inputs:diffuseColor") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.len() >= 3u64 {
+                                    mat.base_color[0u64] = vec_f64_at(f, 0u64, 0.0f64).to_f32()
+                                    mat.base_color[1u64] = vec_f64_at(f, 1u64, 0.0f64).to_f32()
+                                    mat.base_color[2u64] = vec_f64_at(f, 2u64, 0.0f64).to_f32()
+                                }
+                            }
+                            if extract_bracket_range(bytes, body_start, body_end, "inputs:emissiveColor") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.len() >= 3u64 {
+                                    mat.emissive[0u64] = vec_f64_at(f, 0u64, 0.0f64).to_f32()
+                                    mat.emissive[1u64] = vec_f64_at(f, 1u64, 0.0f64).to_f32()
+                                    mat.emissive[2u64] = vec_f64_at(f, 2u64, 0.0f64).to_f32()
+                                }
+                            }
+                            if extract_bracket_range(bytes, body_start, body_end, "inputs:metallic") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.get_cloned(0u64) is .Some(x) {
+                                    mat.metallic = x.to_f32()
+                                }
+                            }
+                            if extract_bracket_range(bytes, body_start, body_end, "inputs:roughness") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.get_cloned(0u64) is .Some(x) {
+                                    mat.roughness = x.to_f32()
+                                }
+                            }
+                            if extract_bracket_range(bytes, body_start, body_end, "inputs:opacity") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.get_cloned(0u64) is .Some(x) {
+                                    mat.base_color[3u64] = x.to_f32()
+                                }
+                            }
+                            let prefix: str = ""
+                            let si: u64 = 0u64
+                            while si < stack_names.len() {
+                                if stack_names.get_cloned(si) is .Some(nm) {
+                                    prefix.push("/${nm}")
+                                }
+                                si = si + 1u64
+                            }
+                            let full_path: str = if stack_names.len() == 0u64 {
+                                "/${prim_name}"
+                            } else {
+                                "${prefix}/${prim_name}"
+                            }
+                            let idx: u64 = model.materials.len()
+                            model.materials.push(mat)
+                            mat_by_path.insert(move full_path, idx)
+                            cursor = close_brace + 1u64
+                        },
+                        "Mesh" => {
+                            let mesh: ba_commands.assets.model.Mesh = ba_commands.assets.model.Mesh.new(prim_name)
+                            if extract_bracket_top_range(bytes, body_start, body_end, "points") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                let i: u64 = 0u64
+                                while i + 2u64 < f.len() {
+                                    let x: f32 = vec_f64_at(f, i, 0.0f64).to_f32()
+                                    let y: f32 = vec_f64_at(f, i + 1u64, 0.0f64).to_f32()
+                                    let z: f32 = vec_f64_at(f, i + 2u64, 0.0f64).to_f32()
+                                    mesh.positions.push([x, y, z])
+                                    i = i + 3u64
+                                }
+                            }
+                            let fc_range: Option<[u64; 2]> = extract_bracket_top_range(bytes, body_start, body_end, "faceVertexCounts")
+                            let fi_range: Option<[u64; 2]> = extract_bracket_top_range(bytes, body_start, body_end, "faceVertexIndices")
+                            if fc_range is .Some(cnt_r) {
+                                if fi_range is .Some(idx_r) {
+                                    let counts: Vec<i64> = parse_ints_range(bytes, cnt_r[0], cnt_r[1])
+                                    let indices: Vec<i64> = parse_ints_range(bytes, idx_r[0], idx_r[1])
+                                    let widths: Vec<u64> = Vec.new<u64>()
+                                    let total: u64 = 0u64
+                                    let ci: u64 = 0u64
+                                    while ci < counts.len() {
+                                        let cnt: i64 = match counts.get_cloned(ci) {
+                                            .Some(v) => v,
+                                            .None => 0i64,
+                                        }
+                                        if cnt < 3i64 {
+                                            return .Err("USD Mesh '${prim_name}' has faceVertexCount ${cnt} (at least 3 required)")
+                                        }
+                                        let width: u64 = cnt.to_u64()
+                                        match ba_commands.jv.add_u64(total, width) {
+                                            .Some(v) => {
+                                                total = v
+                                            },
+                                            .None => return .Err("USD Mesh '${prim_name}' faceVertexCounts sum overflows"),
+                                        }
+                                        widths.push(width)
+                                        ci = ci + 1u64
+                                    }
+                                    if total != indices.len() {
+                                        return .Err("USD Mesh '${prim_name}' faceVertexCounts sum (${total}) != faceVertexIndices length (${indices.len()})")
+                                    }
+                                    let nverts: u64 = mesh.positions.len()
+                                    let off: u64 = 0u64
+                                    let wi: u64 = 0u64
+                                    while wi < widths.len() {
+                                        let width: u64 = match widths.get_cloned(wi) {
+                                            .Some(v) => v,
+                                            .None => 0u64,
+                                        }
+                                        let ring: Vec<u32> = Vec.with_capacity<u32>(width)
+                                        let j: u64 = 0u64
+                                        while j < width {
+                                            let raw: i64 = match indices.get_cloned(off + j) {
+                                                .Some(v) => v,
+                                                .None => -1i64,
+                                            }
+                                            if raw < 0i64 {
+                                                return .Err("USD Mesh '${prim_name}' vertex index ${raw} out of range (verts=${nverts})")
+                                            }
+                                            let rv: u64 = raw.to_u64()
+                                            if rv >= nverts || rv > 4294967295u64 {
+                                                return .Err("USD Mesh '${prim_name}' vertex index ${raw} out of range (verts=${nverts})")
+                                            }
+                                            ring.push(rv.to_u32())
+                                            j = j + 1u64
+                                        }
+                                        mesh.push_face(ring.view_of())
+                                        off = off + width
+                                        wi = wi + 1u64
+                                    }
+                                }
+                            }
+                            if extract_bracket_top_range(bytes, body_start, body_end, "normals") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                let ns: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+                                let i: u64 = 0u64
+                                while i + 2u64 < f.len() {
+                                    let x: f32 = vec_f64_at(f, i, 0.0f64).to_f32()
+                                    let y: f32 = vec_f64_at(f, i + 1u64, 0.0f64).to_f32()
+                                    let z: f32 = vec_f64_at(f, i + 2u64, 0.0f64).to_f32()
+                                    ns.push([x, y, z])
+                                    i = i + 3u64
+                                }
+                                if ns.len() == mesh.corners.len() {
+                                    mesh.normals = ns
+                                } else if ns.len() == mesh.positions.len() {
+                                    let expanded: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+                                    let c: u64 = 0u64
+                                    while c < mesh.corners.len() {
+                                        let vi_u: u32 = match mesh.corners.get_cloned(c) {
+                                            .Some(v) => v,
+                                            .None => 0u32,
+                                        }
+                                        let vi: u64 = vi_u.to_u64()
+                                        let val: [f32; 3] = if vi < ns.len() {
+                                            match ns.get_cloned(vi) {
+                                                .Some(x) => x,
+                                                .None => [0.0f32; 3],
+                                            }
+                                        } else {
+                                            [0.0f32; 3]
+                                        }
+                                        expanded.push(val)
+                                        c = c + 1u64
+                                    }
+                                    mesh.normals = expanded
+                                }
+                            }
+                            if extract_bracket_top_range(bytes, body_start, body_end, "primvars:st") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                let uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+                                let i: u64 = 0u64
+                                while i + 1u64 < f.len() {
+                                    let u: f32 = vec_f64_at(f, i, 0.0f64).to_f32()
+                                    let v: f32 = vec_f64_at(f, i + 1u64, 0.0f64).to_f32()
+                                    uvs.push([u, v])
+                                    i = i + 2u64
+                                }
+                                if uvs.len() == mesh.corners.len() {
+                                    mesh.uvs = uvs
+                                } else if uvs.len() == mesh.positions.len() {
+                                    let expanded: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+                                    let c: u64 = 0u64
+                                    while c < mesh.corners.len() {
+                                        let vi_u: u32 = match mesh.corners.get_cloned(c) {
+                                            .Some(v) => v,
+                                            .None => 0u32,
+                                        }
+                                        let vi: u64 = vi_u.to_u64()
+                                        let val: [f32; 2] = if vi < uvs.len() {
+                                            match uvs.get_cloned(vi) {
+                                                .Some(x) => x,
+                                                .None => [0.0f32; 2],
+                                            }
+                                        } else {
+                                            [0.0f32; 2]
+                                        }
+                                        expanded.push(val)
+                                        c = c + 1u64
+                                    }
+                                    mesh.uvs = expanded
+                                }
+                            }
+                            if extract_bracket_top_range(bytes, body_start, body_end, "primvars:displayColor") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                let cols: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+                                let i: u64 = 0u64
+                                while i + 2u64 < f.len() {
+                                    let r: f32 = vec_f64_at(f, i, 0.0f64).to_f32()
+                                    let g: f32 = vec_f64_at(f, i + 1u64, 0.0f64).to_f32()
+                                    let b: f32 = vec_f64_at(f, i + 2u64, 0.0f64).to_f32()
+                                    cols.push([r, g, b, 1.0f32])
+                                    i = i + 3u64
+                                }
+                                if cols.len() == mesh.corners.len() {
+                                    mesh.colors.push(("displayColor", cols))
+                                } else if cols.len() == mesh.positions.len() {
+                                    let expanded: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+                                    let c: u64 = 0u64
+                                    while c < mesh.corners.len() {
+                                        let vi_u: u32 = match mesh.corners.get_cloned(c) {
+                                            .Some(v) => v,
+                                            .None => 0u32,
+                                        }
+                                        let vi: u64 = vi_u.to_u64()
+                                        let val: [f32; 4] = if vi < cols.len() {
+                                            match cols.get_cloned(vi) {
+                                                .Some(x) => x,
+                                                .None => [0.0f32; 4],
+                                            }
+                                        } else {
+                                            [0.0f32; 4]
+                                        }
+                                        expanded.push(val)
+                                        c = c + 1u64
+                                    }
+                                    mesh.colors.push(("displayColor", expanded))
+                                }
+                            }
+                            let mesh_slot: Option<u64> = .None
+                            if extract_bracket_top_range(bytes, body_start, body_end, "material:binding") is .Some(br) {
+                                if binding_target_range(bytes, br[0], br[1]) is .Some(tr) {
+                                    let target: str = range_to_str(bytes, tr[0], tr[1])
+                                    if mat_by_path.get_cloned(target) is .Some(m_idx) {
+                                        mesh_slot = .Some(m_idx)
+                                    }
+                                }
+                            }
+                            let face_count: u64 = mesh.face_count()
+                            let slots: Vec<Option<u64>> = Vec.new<Option<u64>>()
+                            let face_slots: Vec<Option<u32>> = Vec.new<Option<u32>>()
+                            if mesh_slot is .Some(material) {
+                                let slot: u32 = slot_for_material(mut slots, material)
+                                let fi: u64 = 0u64
+                                while fi < face_count {
+                                    face_slots.push(.Some(slot))
+                                    fi = fi + 1u64
+                                }
+                            }
+                            let subsets: Vec<[u64; 2]> = child_blocks_ranges(bytes, body_start, body_end, "GeomSubset")
+                            let si: u64 = 0u64
+                            while si < subsets.len() {
+                                let sr: [u64; 2] = match subsets.get_cloned(si) {
+                                    .Some(v) => v,
+                                    .None => [0u64, 0u64],
+                                }
+                                let sa: u64 = sr[0u64]
+                                let sb: u64 = sr[1u64]
+                                let is_face: bool = match extract_token_range(bytes, sa, sb, "elementType") {
+                                    .Some(er) => range_eq_str(bytes, er[0], er[1], "face"),
+                                    .None => true,
+                                }
+                                if is_face {
+                                    let is_family: bool = match extract_token_range(bytes, sa, sb, "familyName") {
+                                        .Some(fr) => range_eq_str(bytes, fr[0], fr[1], "materialBind"),
+                                        .None => true,
+                                    }
+                                    if is_family {
+                                        let target_opt: Option<[u64; 2]> = .None
+                                        if extract_bracket_range(bytes, sa, sb, "material:binding") is .Some(br) {
+                                            target_opt = binding_target_range(bytes, br[0], br[1])
+                                        }
+                                        if target_opt is .Some(tr) {
+                                            let target: str = range_to_str(bytes, tr[0], tr[1])
+                                            if mat_by_path.get_cloned(target) is .Some(material) {
+                                                if extract_bracket_range(bytes, sa, sb, "indices") is .Some(ir) {
+                                                    let raw_indices: Vec<i64> = parse_ints_range(bytes, ir[0], ir[1])
+                                                    let faces: Vec<u64> = Vec.new<u64>()
+                                                    let ri: u64 = 0u64
+                                                    while ri < raw_indices.len() {
+                                                        let raw: i64 = match raw_indices.get_cloned(ri) {
+                                                            .Some(v) => v,
+                                                            .None => -1i64,
+                                                        }
+                                                        if raw >= 0i64 {
+                                                            let u: u64 = raw.to_u64()
+                                                            if u < face_count {
+                                                                faces.push(u)
+                                                            }
+                                                        }
+                                                        ri = ri + 1u64
+                                                    }
+                                                    if faces.len() > 0u64 {
+                                                        let slot: u32 = slot_for_material(mut slots, material)
+                                                        if face_slots.len() == 0u64 {
+                                                            let fi0: u64 = 0u64
+                                                            while fi0 < face_count {
+                                                                face_slots.push(.None)
+                                                                fi0 = fi0 + 1u64
+                                                            }
+                                                        }
+                                                        let f_i: u64 = 0u64
+                                                        while f_i < faces.len() {
+                                                            let face: u64 = match faces.get_cloned(f_i) {
+                                                                .Some(v) => v,
+                                                                .None => 0u64,
+                                                            }
+                                                            if face < face_slots.len() {
+                                                                face_slots[face] = .Some(slot)
+                                                            }
+                                                            f_i = f_i + 1u64
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                si = si + 1u64
+                            }
+                            if slots.len() > 0u64 && face_count > 0u64 && face_slots.len() > 0u64 {
+                                let any_none: bool = false
+                                let fi1: u64 = 0u64
+                                while fi1 < face_slots.len() {
+                                    if face_slots.get_cloned(fi1) is .Some(opt) {
+                                        if opt is .None {
+                                            any_none = true
+                                        }
+                                    }
+                                    fi1 = fi1 + 1u64
+                                }
+                                let blank_slot: u32 = 0u32
+                                if any_none {
+                                    slots.push(.None)
+                                    blank_slot = (slots.len() - 1u64).to_u32()
+                                } else {
+                                    blank_slot = 0u32
+                                }
+                                let fs_out: Vec<u32> = Vec.new<u32>()
+                                let fi2: u64 = 0u64
+                                while fi2 < face_slots.len() {
+                                    if face_slots.get_cloned(fi2) is .Some(opt) {
+                                        match opt {
+                                            .Some(s) => fs_out.push(s),
+                                            .None => fs_out.push(blank_slot),
+                                        }
+                                    }
+                                    fi2 = fi2 + 1u64
+                                }
+                                mesh.slots = slots
+                                mesh.face_slots = fs_out
+                            }
+                            let stage: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(parent_xform, xform_of(bytes, body_start, body_end))
+                            mesh.apply(world_fix)
+                            let transform: ba_commands.math.Mat4 = if mat4_is_identity(stage) {
+                                ba_commands.math.Mat4.identity()
+                            } else {
+                                ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(world_fix, stage), world_back)
+                            }
+                            mesh.set_matrix(transform)
+                            if mesh.positions.len() > 0u64 && mesh.face_count() > 0u64 {
+                                model.meshes.push(mesh)
+                            }
+                            cursor = close_brace + 1u64
+                        },
+                        "Camera" => {
+                            let stage: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(parent_xform, xform_of(bytes, body_start, body_end))
+                            let fl: f64 = 50.0f64
+                            if extract_bracket_top_range(bytes, body_start, body_end, "focalLength") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.get_cloned(0u64) is .Some(x) {
+                                    fl = x
+                                }
+                            }
+                            let vap: f64 = 24.0f64
+                            if extract_bracket_top_range(bytes, body_start, body_end, "verticalAperture") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.get_cloned(0u64) is .Some(x) {
+                                    vap = x
+                                }
+                            }
+                            let fl_m: f64 = if fl > 1.0f64 { fl } else { 1.0f64 }
+                            let yfov64: f64 = 2.0f64 * std.f64.atan(vap / (2.0f64 * fl_m))
+                            let yfov: f32 = yfov64.to_f32()
+                            let near_v: f32 = 0.1f32
+                            let far_v: Option<f32> = .Some(1000.0f32)
+                            if extract_bracket_top_range(bytes, body_start, body_end, "clippingRange") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                match f.get_cloned(0u64) {
+                                    .Some(x) => {
+                                        near_v = x.to_f32()
+                                    },
+                                    .None => {
+                                        near_v = 0.1f32
+                                    },
+                                }
+                                match f.get_cloned(1u64) {
+                                    .Some(x) => {
+                                        far_v = .Some(x.to_f32())
+                                    },
+                                    .None => {
+                                        far_v = .None
+                                    },
+                                }
+                            }
+                            let proj: ba_commands.assets.model.Projection = ba_commands.assets.model.Projection.Perspective { yfov: yfov }
+                            let transform_arr: [f32; 12] = ba_commands.assets.model.rows(ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(world_fix, stage), unit_inverse))
+                            model.cameras.push(ba_commands.assets.model.Camera {
+                                name: prim_name.clone(),
+                                transform: transform_arr,
+                                projection: proj,
+                                near: near_v,
+                                far: far_v,
+                            })
+                            cursor = close_brace + 1u64
+                        },
+                        "DistantLight" | "SphereLight" | "RectLight" => {
+                            let stage: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(parent_xform, xform_of(bytes, body_start, body_end))
+                            let color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+                            if extract_bracket_top_range(bytes, body_start, body_end, "inputs:color") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.len() >= 3u64 {
+                                    color[0u64] = vec_f64_at(f, 0u64, 1.0f64).to_f32()
+                                    color[1u64] = vec_f64_at(f, 1u64, 1.0f64).to_f32()
+                                    color[2u64] = vec_f64_at(f, 2u64, 1.0f64).to_f32()
+                                }
+                            }
+                            let intensity: f32 = 1.0f32
+                            if extract_bracket_top_range(bytes, body_start, body_end, "inputs:intensity") is .Some(vr) {
+                                let f: Vec<f64> = parse_floats_range(bytes, vr[0], vr[1])
+                                if f.get_cloned(0u64) is .Some(x) {
+                                    intensity = x.to_f32()
+                                }
+                            }
+                            let kind: ba_commands.assets.model.LightKind = match prim_type {
+                                "DistantLight" => ba_commands.assets.model.LightKind.Sun,
+                                "RectLight" => ba_commands.assets.model.LightKind.Area,
+                                _ => ba_commands.assets.model.LightKind.Point,
+                            }
+                            let transform_arr: [f32; 12] = ba_commands.assets.model.rows(ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(world_fix, stage), unit_inverse))
+                            model.lights.push(ba_commands.assets.model.Light {
+                                name: prim_name.clone(),
+                                transform: transform_arr,
+                                kind: kind,
+                                color: color,
+                                intensity: intensity,
+                                range: .None,
+                            })
+                            cursor = close_brace + 1u64
+                        }
+                        _ => {
+                            let stage: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(parent_xform, xform_of(bytes, body_start, body_end))
+                            stack_names.push(prim_name.clone())
+                            stack_depths.push(brace_depth)
+                            stack_mats.push(stage)
+                            brace_depth = brace_depth + 1u64
+                            cursor = open_brace + 1u64
+                        },
+                    }
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+
+    if model.sanitize() is .Err(e) {
+        return .Err(e)
+    }
+    if model.meshes.len() == 0u64 && model.cameras.len() == 0u64 && model.lights.len() == 0u64 {
+        return .Err("the USDA file contains no meshes, cameras or lights")
+    }
+    .Ok(model)
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn utf8_cont(b: u8) -> bool {
+    b >= 128u8 && b <= 191u8
+}
+
+priv fn is_valid_utf8(bytes: [u8], n: u64) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 < 128u8 {
+            i = i + 1u64
+        } else if b0 >= 194u8 && b0 <= 223u8 {
+            if i + 1u64 >= n {
+                return false
+            }
+            if !utf8_cont(bytes[i + 1u64]) {
+                return false
+            }
+            i = i + 2u64
+        } else if b0 == 224u8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            if b1 < 160u8 || b1 > 191u8 || !utf8_cont(b2) {
+                return false
+            }
+            i = i + 3u64
+        } else if (b0 >= 225u8 && b0 <= 236u8) || b0 == 238u8 || b0 == 239u8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            if !utf8_cont(bytes[i + 1u64]) || !utf8_cont(bytes[i + 2u64]) {
+                return false
+            }
+            i = i + 3u64
+        } else if b0 == 237u8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 128u8 || b1 > 159u8 || !utf8_cont(bytes[i + 2u64]) {
+                return false
+            }
+            i = i + 3u64
+        } else if b0 == 240u8 {
+            if i + 3u64 >= n {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 144u8 || b1 > 191u8 || !utf8_cont(bytes[i + 2u64]) || !utf8_cont(bytes[i + 3u64]) {
+                return false
+            }
+            i = i + 4u64
+        } else if b0 >= 241u8 && b0 <= 243u8 {
+            if i + 3u64 >= n {
+                return false
+            }
+            if !utf8_cont(bytes[i + 1u64]) || !utf8_cont(bytes[i + 2u64]) || !utf8_cont(bytes[i + 3u64]) {
+                return false
+            }
+            i = i + 4u64
+        } else if b0 == 244u8 {
+            if i + 3u64 >= n {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 128u8 || b1 > 143u8 || !utf8_cont(bytes[i + 2u64]) || !utf8_cont(bytes[i + 3u64]) {
+                return false
+            }
+            i = i + 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_ws_start(b: [u8], start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end && is_ws_byte(b[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn trim_ws_range(b: [u8], start: u64, end: u64) -> [u64; 2] {
+    if start >= end {
+        return [start, start]
+    }
+    let a: u64 = skip_ws_start(b, start, end)
+    let e: u64 = end
+    while e > a && is_ws_byte(b[e - 1u64]) {
+        e = e - 1u64
+    }
+    [a, e]
+}
+
+priv fn find_byte(b: [u8], start: u64, end: u64, target: u8) -> Option<u64> {
+    let i: u64 = start
+    while i < end {
+        if b[i] == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_sub_range(b: [u8], start: u64, end: u64, needle: str) -> Option<u64> {
+    let m: u64 = needle.len()
+    if m == 0u64 {
+        return .Some(start)
+    }
+    if start > end || m > end - start {
+        return .None
+    }
+    let i: u64 = start
+    while i + m <= end {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < m {
+            if b[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_sub_top_range(b: [u8], start: u64, end: u64, needle: str) -> Option<u64> {
+    let m: u64 = needle.len()
+    if m == 0u64 {
+        return .Some(start)
+    }
+    if start > end {
+        return .None
+    }
+    let i: u64 = start
+    let depth: u64 = 0u64
+    while i < end {
+        if depth == 0u64 && i + m <= end {
+            let ok: bool = true
+            let j: u64 = 0u64
+            while j < m {
+                if b[i + j] != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                j = j + 1u64
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        let ch: u8 = b[i]
+        if ch == 123u8 {
+            depth = depth + 1u64
+        } else if ch == 125u8 {
+            if depth > 0u64 {
+                depth = depth - 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn starts_with_text_at(b: [u8], pos: u64, end: u64, lit: str) -> bool {
+    let m: u64 = lit.len()
+    if pos > end || m > end - pos {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < m {
+        if b[pos + j] != lit.byte(j) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn range_eq_str(b: [u8], start: u64, end: u64, lit: str) -> bool {
+    if start > end {
+        return false
+    }
+    let len: u64 = end - start
+    if len != lit.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < len {
+        if b[start + j] != lit.byte(j) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn range_to_str(b: [u8], start: u64, end: u64) -> str {
+    let out: str = ""
+    let i: u64 = start
+    while i < end {
+        let ch: u8 = b[i]
+        if ch < 128u8 {
+            std.text.push_byte(mut out, ch)
+        } else {
+            std.text.push_byte(mut out, 95u8)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn nth_ws_token_range(b: [u8], start: u64, end: u64, idx: u64) -> Option<[u64; 2]> {
+    let i: u64 = start
+    let count: u64 = 0u64
+    while i < end {
+        while i < end && is_ws_byte(b[i]) {
+            i = i + 1u64
+        }
+        if i >= end {
+            break
+        }
+        let ts: u64 = i
+        while i < end && !is_ws_byte(b[i]) {
+            i = i + 1u64
+        }
+        let te: u64 = i
+        if count == idx {
+            return .Some([ts, te])
+        }
+        count = count + 1u64
+    }
+    .None
+}
+
+priv fn extract_quoted_range(b: [u8], start: u64, end: u64) -> Option<[u64; 2]> {
+    if find_byte(b, start, end, 34u8) is .Some(q1) {
+        let inner_start: u64 = q1 + 1u64
+        if find_byte(b, inner_start, end, 34u8) is .Some(q2) {
+            return .Some([inner_start, q2])
+        }
+    }
+    .None
+}
+
+priv fn trimmed_token_range(b: [u8], start: u64, end: u64) -> [u64; 2] {
+    let tr: [u64; 2] = trim_ws_range(b, start, end)
+    let a: u64 = tr[0]
+    let e: u64 = tr[1]
+    let mut_a: u64 = a
+    let mut_e: u64 = e
+    while mut_a < mut_e && (b[mut_a] == 34u8 || b[mut_a] == 39u8) {
+        mut_a = mut_a + 1u64
+    }
+    while mut_e > mut_a && (b[mut_e - 1u64] == 34u8 || b[mut_e - 1u64] == 39u8) {
+        mut_e = mut_e - 1u64
+    }
+    [mut_a, mut_e]
+}
+
+priv fn extract_value_after_key(b: [u8], key_pos: u64, key_len: u64, end: u64) -> Option<[u64; 2]> {
+    let search_start: u64 = key_pos + key_len
+    if find_byte(b, search_start, end, 61u8) is .Some(eq_pos) {
+        let raw_start: u64 = eq_pos + 1u64
+        let a: u64 = skip_ws_start(b, raw_start, end)
+        if a >= end {
+            return .Some([end, end])
+        }
+        let ch: u8 = b[a]
+        if ch == 91u8 {
+            if find_byte(b, a + 1u64, end, 93u8) is .Some(close_b) {
+                return .Some([a + 1u64, close_b])
+            }
+            return .None
+        } else if ch == 40u8 {
+            let inner_start: u64 = a + 1u64
+            let depth: u64 = 1u64
+            let i: u64 = inner_start
+            while i < end {
+                let cc: u8 = b[i]
+                if cc == 40u8 {
+                    depth = depth + 1u64
+                } else if cc == 41u8 {
+                    depth = depth - 1u64
+                    if depth == 0u64 {
+                        return .Some([inner_start, i])
+                    }
+                }
+                i = i + 1u64
+            }
+            return .None
+        } else {
+            let line_end: u64 = match find_byte(b, a, end, 10u8) {
+                .Some(x) => x,
+                .None => end,
+            }
+            return .Some(trim_ws_range(b, a, line_end))
+        }
+    }
+    .None
+}
+
+priv fn extract_bracket_range(b: [u8], start: u64, end: u64, key: str) -> Option<[u64; 2]> {
+    if find_sub_range(b, start, end, key) is .Some(kp) {
+        return extract_value_after_key(b, kp, key.len(), end)
+    }
+    .None
+}
+
+priv fn extract_bracket_top_range(b: [u8], start: u64, end: u64, key: str) -> Option<[u64; 2]> {
+    if find_sub_top_range(b, start, end, key) is .Some(kp) {
+        return extract_value_after_key(b, kp, key.len(), end)
+    }
+    .None
+}
+
+priv fn extract_token_range(b: [u8], start: u64, end: u64, key: str) -> Option<[u64; 2]> {
+    if extract_bracket_range(b, start, end, key) is .Some(vr) {
+        if extract_quoted_range(b, vr[0], vr[1]) is .Some(qr) {
+            return .Some(qr)
+        }
+        return .Some(trimmed_token_range(b, vr[0], vr[1]))
+    }
+    .None
+}
+
+priv fn binding_target_range(b: [u8], start: u64, end: u64) -> Option<[u64; 2]> {
+    if find_byte(b, start, end, 60u8) is .Some(lt) {
+        if find_byte(b, lt + 1u64, end, 62u8) is .Some(gt) {
+            return .Some([lt + 1u64, gt])
+        }
+    }
+    .None
+}
+
+priv fn find_matching_brace(b: [u8], open: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i: u64 = open
+    while i < end {
+        let ch: u8 = b[i]
+        if ch == 123u8 {
+            depth = depth + 1u64
+        } else if ch == 125u8 {
+            if depth > 0u64 {
+                depth = depth - 1u64
+                if depth == 0u64 {
+                    return .Some(i)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn child_blocks_ranges(b: [u8], start: u64, end: u64, prim_type: str) -> Vec<[u64; 2]> {
+    let blocks: Vec<[u64; 2]> = Vec.new<[u64; 2]>()
+    let cursor: u64 = start
+    while cursor < end {
+        if find_sub_range(b, cursor, end, "def ") is .Some(def_start) {
+            let line_end: u64 = match find_byte(b, def_start, end, 10u8) {
+                .Some(x) => x,
+                .None => end,
+            }
+            let hdr: [u64; 2] = trim_ws_range(b, def_start, line_end)
+            let kind_ok: bool = match nth_ws_token_range(b, hdr[0], hdr[1], 1u64) {
+                .Some(kr) => range_eq_str(b, kr[0], kr[1], prim_type),
+                .None => false,
+            }
+            if find_byte(b, def_start, end, 123u8) is .Some(open) {
+                if find_matching_brace(b, open, end) is .Some(close) {
+                    if kind_ok {
+                        blocks.push([open + 1u64, close])
+                    }
+                    cursor = close + 1u64
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    blocks
+}
+
+priv fn is_float_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 || b == 43u8 || b == 101u8 || b == 69u8
+}
+
+priv fn is_int_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 45u8
+}
+
+priv fn parse_floats_range(b: [u8], start: u64, end: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new<f64>()
+    let i: u64 = start
+    while i < end {
+        while i < end && !is_float_char(b[i]) {
+            i = i + 1u64
+        }
+        let ts: u64 = i
+        while i < end && is_float_char(b[i]) {
+            i = i + 1u64
+        }
+        if i > ts {
+            let tok: str = range_to_str(b, ts, i)
+            if ba_commands.jv.parse_f64_opt(tok) is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_ints_range(b: [u8], start: u64, end: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    let i: u64 = start
+    while i < end {
+        while i < end && !is_int_char(b[i]) {
+            i = i + 1u64
+        }
+        let ts: u64 = i
+        while i < end && is_int_char(b[i]) {
+            i = i + 1u64
+        }
+        if i > ts {
+            let tok: str = range_to_str(b, ts, i)
+            if ba_commands.jv.parse_i64_opt(tok) is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn vec_f64_at(v: Vec<f64>, i: u64, fallback: f64) -> f64 {
+    match v.get_cloned(i) {
+        .Some(x) => x,
+        .None => fallback,
+    }
+}
+
+priv fn slot_for_material(mut slots: Vec<Option<u64>>, material: u64) -> u32 {
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        if slots.get_cloned(i) is .Some(slot_opt) {
+            if slot_opt is .Some(m) {
+                if m == material {
+                    return i.to_u32()
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    slots.push(.Some(material))
+    (slots.len() - 1u64).to_u32()
+}
+
+priv fn xform_of(b: [u8], body_start: u64, body_end: u64) -> ba_commands.math.Mat4 {
+    if extract_bracket_top_range(b, body_start, body_end, "xformOp:transform") is .Some(vr) {
+        let f: Vec<f64> = parse_floats_range(b, vr[0], vr[1])
+        if f.len() != 16u64 {
+            return ba_commands.math.Mat4.identity()
+        }
+        let arr: [f64; 16] = [0.0f64; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            arr[i] = vec_f64_at(f, i, 0.0f64)
+            i = i + 1u64
+        }
+        return ba_commands.math.Mat4.from_cols_arr(arr)
+    }
+    ba_commands.math.Mat4.identity()
+}
+
+priv fn mat4_is_identity(m: ba_commands.math.Mat4) -> bool {
+    let a: [f64; 16] = ba_commands.math.Mat4.to_rows(m)
+    let id: [f64; 16] = [
+        1.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 1.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 1.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 1.0f64,
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != id[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}

@@ -1,0 +1,3715 @@
+// Runtime, geometric and GPU parity tests for ba_eval_gpu.
+namespace ba_eval_gpu
+
+priv const evt_FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const evt_FNV_PRIME: u64 = 0x100000001b3u64
+
+priv fn evt_mat4(c0: [f32; 4], c1: [f32; 4], c2: [f32; 4], c3: [f32; 4]) -> Mat4 {
+    Mat4.from_cols(
+        Vec4.from_array(c0),
+        Vec4.from_array(c1),
+        Vec4.from_array(c2),
+        Vec4.from_array(c3)
+    )
+}
+
+priv fn evt_face3(a: u32, b: u32, c: u32) -> Vec<u32> {
+    let f = Vec.with_capacity<u32>(3u64)
+    f.push(a)
+    f.push(b)
+    f.push(c)
+    f
+}
+
+priv fn evt_face4(a: u32, b: u32, c: u32, d: u32) -> Vec<u32> {
+    let f = Vec.with_capacity<u32>(4u64)
+    f.push(a)
+    f.push(b)
+    f.push(c)
+    f.push(d)
+    f
+}
+
+priv fn evt_face5(a: u32, b: u32, c: u32, d: u32, e: u32) -> Vec<u32> {
+    let f = Vec.with_capacity<u32>(5u64)
+    f.push(a)
+    f.push(b)
+    f.push(c)
+    f.push(d)
+    f.push(e)
+    f
+}
+
+priv fn evt_w1(bone: u32, weight: f32) -> Vec<(u32, f32)> {
+    let w = Vec.with_capacity<(u32, f32)>(1u64)
+    w.push((bone, weight))
+    w
+}
+
+priv fn evt_make_mesh(
+    positions: Vec<[f32; 3]>,
+    faces: Vec<Vec<u32>>,
+    loose: Vec<[u32; 2]>
+) -> Mesh {
+    let edges = Vec.new<[u32; 2]>()
+    let seen = Set.new<u64>()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let flen = face.len()
+        let ci = 0u64
+        while ci < flen {
+            let a = face[ci]
+            let b = face[(ci + 1u64) % flen]
+            let lo = if a < b { a } else { b }
+            let hi = if a > b { a } else { b }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            if seen.insert(move key) {
+                edges.push([lo, hi])
+            }
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let li = 0u64
+    while li < loose.len() {
+        let e = loose[li]
+        let a = e[0u64]
+        let b = e[1u64]
+        let lo = if a < b { a } else { b }
+        let hi = if a > b { a } else { b }
+        let key = (lo.to_u64() << 32u64) | hi.to_u64()
+        if seen.insert(move key) {
+            edges.push([lo, hi])
+        }
+        li = li + 1u64
+    }
+    Mesh { positions: positions.clone(), faces: faces.clone(), edges: move edges }
+}
+
+priv fn evt_point_mesh(p: [f32; 3]) -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(1u64)
+    positions.push(p)
+    Mesh {
+        positions: move positions
+        faces: Vec.new<Vec<u32>>()
+        edges: Vec.new<[u32; 2]>()
+    }
+}
+
+priv fn evt_quad() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<Vec<u32>>(1u64)
+    faces.push(evt_face4(0u32, 1u32, 2u32, 3u32))
+    let edges = Vec.with_capacity<[u32; 2]>(4u64)
+    edges.push([0u32, 1u32])
+    edges.push([1u32, 2u32])
+    edges.push([2u32, 3u32])
+    edges.push([3u32, 0u32])
+    Mesh { positions: move positions, faces: move faces, edges: move edges }
+}
+
+priv fn evt_tri() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let faces = Vec.with_capacity<Vec<u32>>(1u64)
+    faces.push(evt_face3(0u32, 1u32, 2u32))
+    let edges = Vec.with_capacity<[u32; 2]>(3u64)
+    edges.push([0u32, 1u32])
+    edges.push([1u32, 2u32])
+    edges.push([2u32, 0u32])
+    Mesh { positions: move positions, faces: move faces, edges: move edges }
+}
+
+priv fn evt_tetra() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    let faces = Vec.with_capacity<Vec<u32>>(4u64)
+    faces.push(evt_face3(0u32, 1u32, 2u32))
+    faces.push(evt_face3(0u32, 1u32, 3u32))
+    faces.push(evt_face3(1u32, 2u32, 3u32))
+    faces.push(evt_face3(2u32, 0u32, 3u32))
+    let edges = Vec.with_capacity<[u32; 2]>(6u64)
+    edges.push([0u32, 1u32])
+    edges.push([1u32, 2u32])
+    edges.push([2u32, 0u32])
+    edges.push([0u32, 3u32])
+    edges.push([1u32, 3u32])
+    edges.push([2u32, 3u32])
+    Mesh { positions: move positions, faces: move faces, edges: move edges }
+}
+
+priv fn evt_cube() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    positions.push([-1.0f32, -1.0f32, -1.0f32])
+    positions.push([1.0f32, -1.0f32, -1.0f32])
+    positions.push([1.0f32, 1.0f32, -1.0f32])
+    positions.push([-1.0f32, 1.0f32, -1.0f32])
+    positions.push([-1.0f32, -1.0f32, 1.0f32])
+    positions.push([1.0f32, -1.0f32, 1.0f32])
+    positions.push([1.0f32, 1.0f32, 1.0f32])
+    positions.push([-1.0f32, 1.0f32, 1.0f32])
+    let faces = Vec.with_capacity<Vec<u32>>(6u64)
+    faces.push(evt_face4(0u32, 3u32, 2u32, 1u32))
+    faces.push(evt_face4(4u32, 5u32, 6u32, 7u32))
+    faces.push(evt_face4(0u32, 1u32, 5u32, 4u32))
+    faces.push(evt_face4(1u32, 2u32, 6u32, 5u32))
+    faces.push(evt_face4(2u32, 3u32, 7u32, 6u32))
+    faces.push(evt_face4(3u32, 0u32, 4u32, 7u32))
+    let edges = Vec.with_capacity<[u32; 2]>(12u64)
+    edges.push([0u32, 1u32])
+    edges.push([1u32, 2u32])
+    edges.push([2u32, 3u32])
+    edges.push([3u32, 0u32])
+    edges.push([4u32, 5u32])
+    edges.push([5u32, 6u32])
+    edges.push([6u32, 7u32])
+    edges.push([7u32, 4u32])
+    edges.push([0u32, 4u32])
+    edges.push([1u32, 5u32])
+    edges.push([2u32, 6u32])
+    edges.push([3u32, 7u32])
+    Mesh { positions: move positions, faces: move faces, edges: move edges }
+}
+
+priv fn evt_quad_nonplanar() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.2f32, 0.1f32, 0.2f32])
+    positions.push([1.1f32, 1.3f32, -0.15f32])
+    positions.push([-0.1f32, 0.9f32, 0.3f32])
+    let faces = Vec.with_capacity<Vec<u32>>(1u64)
+    faces.push(evt_face4(0u32, 1u32, 2u32, 3u32))
+    evt_make_mesh(positions, faces, Vec.new<[u32; 2]>())
+}
+
+priv fn evt_grid4() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(16u64)
+    let r = 0i32
+    while r < 4i32 {
+        let c = 0i32
+        while c < 4i32 {
+            let z = (((r * 3i32 + c * 5i32) % 7i32).to_f32()) * 0.05f32 - 0.1f32
+            positions.push([c.to_f32() * 0.5f32, r.to_f32() * 0.5f32, z])
+            c = c + 1i32
+        }
+        r = r + 1i32
+    }
+    let faces = Vec.with_capacity<Vec<u32>>(9u64)
+    let fr = 0u32
+    while fr < 3u32 {
+        let fc = 0u32
+        while fc < 3u32 {
+            let a = fr * 4u32 + fc
+            faces.push(evt_face4(a, a + 1u32, (fr + 1u32) * 4u32 + fc + 1u32, (fr + 1u32) * 4u32 + fc))
+            fc = fc + 1u32
+        }
+        fr = fr + 1u32
+    }
+    evt_make_mesh(positions, faces, Vec.new<[u32; 2]>())
+}
+
+priv fn evt_wedge_ps() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(6u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    positions.push([0.5f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 0.5f32])
+    let faces = Vec.with_capacity<Vec<u32>>(2u64)
+    faces.push(evt_face4(0u32, 1u32, 2u32, 3u32))
+    faces.push(evt_face3(0u32, 5u32, 4u32))
+    evt_make_mesh(positions, faces, Vec.new<[u32; 2]>())
+}
+
+priv fn evt_res_mesh() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([50.001f32, 0.25f32, 0.001f32])
+    positions.push([50.0f32, 0.25f32, -0.25f32])
+    positions.push([3.0f32, 4.0f32, 0.0f32])
+    let faces = Vec.with_capacity<Vec<u32>>(1u64)
+    faces.push(evt_face3(0u32, 1u32, 2u32))
+    evt_make_mesh(positions, faces, Vec.new<[u32; 2]>())
+}
+
+priv fn evt_transform_mesh(mesh: Mesh, m: Mat4) -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        let q = Mat4.transform_point3(m, Vec3.from_array(p))
+        positions.push([q.x, q.y, q.z])
+        i = i + 1u64
+    }
+    Mesh {
+        positions: move positions
+        faces: mesh.faces.clone()
+        edges: mesh.edges.clone()
+    }
+}
+
+priv fn evt_close3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    std.f32.abs(a[0u64] - b[0u64]) <= tol
+        && std.f32.abs(a[1u64] - b[1u64]) <= tol
+        && std.f32.abs(a[2u64] - b[2u64]) <= tol
+}
+
+priv fn evt_is_unit(v: [f32; 3], tol: f32) -> bool {
+    let d = v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]
+    std.f32.abs(std.f32.sqrt(d) - 1.0f32) <= tol
+}
+
+priv fn evt_pairs_equal(a: [(u64, u64)], b: [(u64, u64)]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        let pa = a[i]
+        let pb = b[i]
+        if pa.0 != pb.0 || pa.1 != pb.1 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn evt_flatten_positions(positions: [[f32; 3]]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(positions.len() * 3u64)
+    let i = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        out.push(p[0u64])
+        out.push(p[1u64])
+        out.push(p[2u64])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn evt_require_gpu_value(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1" || std.text.eq_ignore_ascii_case(s, "true")
+        .None => false
+    }
+}
+
+priv fn evt_plan_ok(mesh: Mesh, stack: [Modifier], mode: Mode, budget: u64) -> bool {
+    let ok = try {
+        let _ = Plan.compile(mesh, stack, mode, budget)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_subsurf_mod(levels: u32, keep_corners: bool, limit: bool) -> Modifier {
+    Modifier.Subsurf { levels: levels, keep_corners: keep_corners, limit: limit }
+}
+
+priv fn evt_smooth_mod(
+    factor: f32,
+    iterations: u32,
+    axes: [bool; 3],
+    corrective: bool,
+    only_smooth: bool
+) -> Modifier {
+    Modifier.Smooth {
+        factor: factor
+        iterations: iterations
+        axes: axes
+        corrective: corrective
+        only_smooth: only_smooth
+    }
+}
+
+priv fn evt_weighted_mod(weight: u32, threshold: f32, mode: u32) -> Modifier {
+    Modifier.WeightedNormal { weight: weight, threshold: threshold, mode: mode }
+}
+
+priv fn evt_displace_axis_mod(axis: [f32; 3], distance: f32) -> Modifier {
+    Modifier.Displace { axis: .Some(axis), distance: distance }
+}
+
+priv fn evt_displace_normal_mod(distance: f32) -> Modifier {
+    Modifier.Displace { axis: .None, distance: distance }
+}
+
+priv fn evt_shrink_mod(triangles: Vec<[[f32; 3]; 3]>, offset: f32) -> Modifier {
+    Modifier.Shrinkwrap { triangles: triangles.clone(), offset: offset }
+}
+
+priv fn evt_armature_mod(
+    weights: Vec<Vec<(u32, f32)>>,
+    poses: Vec<Vec<Mat4>>,
+    rig_to_mesh: Vec<Mat4>,
+    preserve_volume: bool
+) -> Modifier {
+    Modifier.Armature {
+        weights: weights.clone()
+        poses: poses.clone()
+        rig_to_mesh: rig_to_mesh.clone()
+        preserve_volume: preserve_volume
+    }
+}
+
+priv fn evt_validate_ok(mesh: Mesh) -> bool {
+    let ok = try {
+        Mesh.validate(mesh)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_hardware_stack() -> Vec<Modifier> {
+    let stack = Vec.with_capacity<Modifier>(9u64)
+    stack.push(evt_armature_mod(
+        {
+            let w = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+            let i = 0u64
+            while i < 4u64 {
+                w.push(evt_w1(0u32, 1.0f32))
+                i = i + 1u64
+            }
+            w
+        },
+        {
+            let ps = Vec.with_capacity<Vec<Mat4>>(2u64)
+            let f0 = Vec.with_capacity<Mat4>(1u64)
+            f0.push(Mat4.IDENTITY)
+            ps.push(move f0)
+            let f1 = Vec.with_capacity<Mat4>(1u64)
+            f1.push(Mat4.from_rotation_z(0.3f32))
+            ps.push(move f1)
+            ps
+        },
+        Vec.new<Mat4>(),
+        false
+    ))
+    stack.push(evt_armature_mod(
+        {
+            let w = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+            let i = 0u64
+            while i < 4u64 {
+                w.push(evt_w1(0u32, 1.0f32))
+                i = i + 1u64
+            }
+            w
+        },
+        {
+            let ps = Vec.with_capacity<Vec<Mat4>>(2u64)
+            let f0 = Vec.with_capacity<Mat4>(1u64)
+            f0.push(Mat4.IDENTITY)
+            ps.push(move f0)
+            let f1 = Vec.with_capacity<Mat4>(1u64)
+            f1.push(Mat4.from_rotation_z(0.3f32))
+            ps.push(move f1)
+            ps
+        },
+        Vec.new<Mat4>(),
+        true
+    ))
+    stack.push(evt_displace_axis_mod([0.0f32, 0.0f32, 1.0f32], 0.1f32))
+    stack.push(evt_smooth_mod(0.3f32, 2u32, [true, true, true], true, false))
+    stack.push(evt_subsurf_mod(2u32, true, false))
+    {
+        let tris = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+        tris.push([
+            [-5.0f32, -5.0f32, 1.0f32],
+            [5.0f32, -5.0f32, 1.0f32],
+            [0.0f32, 5.0f32, 1.0f32]
+        ])
+        stack.push(evt_shrink_mod(tris, 0.0f32))
+    }
+    stack.push(evt_smooth_mod(0.25f32, 2u32, [true, true, true], false, false))
+    stack.push(evt_displace_normal_mod(0.125f32))
+    stack.push(evt_weighted_mod(50u32, 0.01f32, 2u32))
+    stack
+}
+
+priv fn evt_check_math() {
+    assert std.f32.to_bits(f32_next_up(0.0f32)) == 1u32
+    assert std.f32.to_bits(f32_next_up(-0.0f32)) == 1u32
+    assert std.f32.to_bits(f32_next_down(0.0f32)) == 0x80000001u32
+    assert std.f32.to_bits(f32_next_down(-0.0f32)) == 0x80000001u32
+    assert std.f32.to_bits(f32_next_up(1.0f32)) == 0x3f800001u32
+    assert std.f32.to_bits(f32_next_down(1.0f32)) == 0x3f7fffffu32
+    let tiny = std.f32.from_bits(1u32)
+    assert std.f32.to_bits(f32_next_up(tiny)) == 2u32
+    assert std.f32.to_bits(f32_next_down(tiny)) == 0u32
+    let neg_tiny = std.f32.from_bits(0x80000001u32)
+    assert std.f32.to_bits(f32_next_up(neg_tiny)) == 0x80000000u32
+    assert std.f32.to_bits(f32_next_down(neg_tiny)) == 0x80000002u32
+    let maxv = std.f32.MAX
+    assert std.f32.to_bits(f32_next_up(maxv)) == 0x7f800000u32
+    assert std.f32.to_bits(f32_next_down(maxv)) == 0x7f7ffffeu32
+    let negmax = std.f32.from_bits(0xff7fffffu32)
+    assert std.f32.to_bits(f32_next_up(negmax)) == 0xff7ffffeu32
+    assert std.f32.to_bits(f32_next_down(negmax)) == 0xff800000u32
+    assert std.f32.to_bits(f32_next_up(std.f32.INFINITY)) == 0x7f800000u32
+    assert std.f32.to_bits(f32_next_down(std.f32.INFINITY)) == 0x7f7fffffu32
+    assert std.f32.to_bits(f32_next_up(std.f32.NEG_INFINITY)) == 0xff7fffffu32
+    assert std.f32.to_bits(f32_next_down(std.f32.NEG_INFINITY)) == 0xff800000u32
+    let nan = std.f32.from_bits(0x7fc00001u32)
+    assert std.f32.to_bits(f32_next_up(nan)) == 0x7fc00001u32
+    assert std.f32.to_bits(f32_next_down(nan)) == 0x7fc00001u32
+
+    assert f32_order_key(std.f32.NEG_INFINITY) == 0x007fffffu32
+    assert f32_order_key(-1.0f32) == 0x407fffffu32
+    assert f32_order_key(-0.0f32) == 0x7fffffffu32
+    assert f32_order_key(0.0f32) == 0x80000000u32
+    assert f32_order_key(1.0f32) == 0xbf800000u32
+    assert f32_order_key(std.f32.INFINITY) == 0xff800000u32
+    let vals = Vec.with_capacity<f32>(11u64)
+    vals.push(std.f32.NEG_INFINITY)
+    vals.push(-100.0f32)
+    vals.push(-1.0f32)
+    vals.push(-tiny)
+    vals.push(-0.0f32)
+    vals.push(0.0f32)
+    vals.push(tiny)
+    vals.push(0.5f32)
+    vals.push(1.0f32)
+    vals.push(maxv)
+    vals.push(std.f32.INFINITY)
+    let i = 1u64
+    while i < vals.len() {
+        assert f32_order_key(vals[i - 1u64]) < f32_order_key(vals[i])
+        i = i + 1u64
+    }
+    assert f32_total_cmp(-1.0f32, 1.0f32) == std.Ordering.Less
+    assert f32_total_cmp(1.0f32, -1.0f32) == std.Ordering.Greater
+    assert f32_total_cmp(1.0f32, 1.0f32) == std.Ordering.Equal
+    assert std.f32.to_bits(f32_next_down(f32_next_up(0.5f32))) == std.f32.to_bits(0.5f32)
+
+    let e0 = extent_2d(0u64, 128u32, 65535u32) ?? (1u32, 1u32)
+    assert e0.0 == 0u32 && e0.1 == 0u32
+    let e1 = extent_2d(1u64, 128u32, 65535u32) ?? (0u32, 0u32)
+    assert e1.0 == 1u32 && e1.1 == 1u32
+    let e2 = extent_2d(128u64, 128u32, 65535u32) ?? (0u32, 0u32)
+    assert e2.0 == 1u32 && e2.1 == 1u32
+    let e3 = extent_2d(129u64, 128u32, 65535u32) ?? (0u32, 0u32)
+    assert e3.0 == 2u32 && e3.1 == 1u32
+    let e4 = extent_2d(65535u64 * 128u64, 128u32, 65535u32) ?? (0u32, 0u32)
+    assert e4.0 == 65535u32 && e4.1 == 1u32
+    let e5 = extent_2d(65535u64 * 128u64 + 1u64, 128u32, 65535u32) ?? (0u32, 0u32)
+    assert e5.0 == 65535u32 && e5.1 == 2u32
+    let e6 = extent_2d(4294967295u64, 128u32, 65535u32) ?? (0u32, 0u32)
+    assert e6.0 == 65535u32 && e6.1 == 513u32
+    let e7 = extent_2d(1000u64, 128u32, 4u32) ?? (0u32, 0u32)
+    assert e7.0 == 4u32 && e7.1 == 2u32
+    let e7_over = try {
+        let _ = extent_2d(1000u64, 128u32, 2u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert e7_over
+    let bad = try {
+        let _ = extent_2d(4294967296u64, 128u32, 65535u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad
+    let bad_wg = try {
+        let _ = extent_2d(10u64, 0u32, 65535u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_wg
+    let bad_dim = try {
+        let _ = extent_2d(10u64, 128u32, 0u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_dim
+
+    let m = Mat4.from_translation(Vec3.new(1.5f32, -2.0f32, 0.5f32))
+        .mul(Mat4.from_rotation_z(0.5f32))
+        .mul(Mat4.from_scale(Vec3.new(2.0f32, 3.0f32, 4.0f32)))
+    assert std.f32.abs(m.determinant() - 24.0f32) < 1e-4f32
+    let inv = m.inverse()
+    let ident = m.mul(inv)
+    let cols = Mat4.to_cols_array(ident)
+    let expected = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32
+    ]
+    let ci = 0u64
+    while ci < 16u64 {
+        assert std.f32.abs(cols[ci] - expected[ci]) < 1e-4f32
+        ci = ci + 1u64
+    }
+    let p = Vec3.new(1.5f32, -2.0f32, 0.75f32)
+    let q = m.transform_point3(p)
+    let r = inv.transform_point3(q)
+    assert std.f32.abs(r.x - p.x) < 1e-4f32
+    assert std.f32.abs(r.y - p.y) < 1e-4f32
+    assert std.f32.abs(r.z - p.z) < 1e-4f32
+    let m2 = Mat4.from_rotation_z(0.5f32).mul(Mat4.from_translation(Vec3.new(1.5f32, -2.0f32, 0.5f32)))
+    let a = m.transform_point3(p)
+    let b = m2.transform_point3(p)
+    assert Vec3.distance(a, b) > 0.1f32
+}
+
+priv fn evt_check_space() {
+    let mesh = Mat4.from_scale(Vec3.splat(std.f32.from_bits(0x3f8a6057u32)))
+    mesh.w_axis = Vec4.new(
+        std.f32.from_bits(0x37c2977au32),
+        std.f32.from_bits(0x3e06dbd0u32),
+        std.f32.from_bits(0x3c31d780u32),
+        1.0f32
+    )
+    let target = Mat4.from_cols(
+        Vec4.new(std.f32.from_bits(0x3f8321d0u32), std.f32.from_bits(0xbeb0be4au32), 0.0f32, 0.0f32),
+        Vec4.new(std.f32.from_bits(0x3eb0be4au32), std.f32.from_bits(0x3f8321d0u32), 0.0f32, 0.0f32),
+        mesh.z_axis,
+        Vec4.new(std.f32.from_bits(0x3d2c5720u32), std.f32.from_bits(0x3dff94f8u32), std.f32.from_bits(0x3c31d780u32), 1.0f32)
+    )
+    let space = TargetSpace.from_world(mesh, target)
+    assert std.f32.to_bits(space.to_target.x_axis.x) == 0x3f729911u32
+    assert std.f32.to_bits(space.to_target.x_axis.y) == 0x3ea37d6fu32
+    assert std.f32.to_bits(space.to_target.w_axis.x) == 0xbd1f56a8u32
+    assert std.f32.to_bits(space.to_target.w_axis.y) == 0xbbd0c1c0u32
+    assert std.f32.to_bits(space.to_mesh.x_axis.x) == 0x3f729913u32
+    assert std.f32.to_bits(space.to_mesh.x_axis.y) == 0xbea37d70u32
+    assert std.f32.to_bits(space.to_mesh.w_axis.x) == 0x3d1f544bu32
+    assert std.f32.to_bits(space.to_mesh.w_axis.y) == 0xbbd13507u32
+}
+
+priv fn evt_check_plan_compile() fails { Error } {
+    let quad = evt_quad()
+    let budget = 67108864u64
+    let empty = Vec.new<Modifier>()
+    let long = Plan.compile(quad, empty.view_of(), .Batch(300u64), budget)?
+    assert Mode.frames(long.mode) == 300u64
+    let sub = Vec.with_capacity<Modifier>(1u64)
+    sub.push(evt_subsurf_mod(4u32, false, false))
+    let sub_plan = Plan.compile(quad, sub.view_of(), .Batch(1u64), budget)?
+    if sub_plan.topology is .Some(t) {
+        assert t.faces.len() == 256u64
+        assert t.positions.len() == 289u64
+    } else {
+        assert false
+    }
+    let smooth = Vec.with_capacity<Modifier>(1u64)
+    smooth.push(evt_smooth_mod(0.5f32, 1500u32, [true, true, true], false, false))
+    let smooth_plan = Plan.compile(quad, smooth.view_of(), .Batch(1u64), budget)?
+    let repeats = 0u64
+    let pi = 0u64
+    while pi < smooth_plan.passes.len() {
+        repeats = repeats + smooth_plan.passes[pi].repeats
+        pi = pi + 1u64
+    }
+    assert repeats == 1501u64
+
+    let l0 = Vec.with_capacity<Modifier>(1u64)
+    l0.push(evt_subsurf_mod(0u32, false, false))
+    assert !evt_plan_ok(quad, l0.view_of(), .Batch(1u64), budget)
+    let l12 = Vec.with_capacity<Modifier>(1u64)
+    l12.push(evt_subsurf_mod(12u32, false, false))
+    assert !evt_plan_ok(quad, l12.view_of(), .Batch(1u64), budget)
+
+    let n = 1025u64
+    let polygon_positions = Vec.with_capacity<[f32; 3]>(n)
+    let i = 0u64
+    while i < n {
+        let a = i.to_f32() * std.f32.TAU / n.to_f32()
+        polygon_positions.push([std.f32.cos(a), std.f32.sin(a), 0.0f32])
+        i = i + 1u64
+    }
+    let poly_face = Vec.with_capacity<u32>(n)
+    let k = 0u32
+    while k < 1025u32 {
+        poly_face.push(k)
+        k = k + 1u32
+    }
+    let polygon_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    polygon_faces.push(poly_face)
+    let polygon_edges = Vec.with_capacity<[u32; 2]>(n)
+    let e = 0u32
+    while e < 1025u32 {
+        let next = (e + 1u32) % 1025u32
+        polygon_edges.push([e, next])
+        e = e + 1u32
+    }
+    let polygon = Mesh {
+        positions: move polygon_positions
+        faces: move polygon_faces
+        edges: move polygon_edges
+    }
+    let _ = Plan.compile(polygon, empty.view_of(), .Batch(1u64), budget)?
+
+    let fan_n = 300u32
+    let fan_positions = Vec.with_capacity<[f32; 3]>(301u64)
+    fan_positions.push([0.0f32, 0.0f32, 0.0f32])
+    let fi = 0u32
+    while fi < fan_n {
+        let a = fi.to_f32() * std.f32.TAU / fan_n.to_f32()
+        fan_positions.push([std.f32.cos(a), std.f32.sin(a), 0.0f32])
+        fi = fi + 1u32
+    }
+    let fan_faces = Vec.with_capacity<Vec<u32>>(300u64)
+    let fan_edges = Vec.with_capacity<[u32; 2]>(600u64)
+    let fj = 0u32
+    while fj < fan_n {
+        let a = fj + 1u32
+        let b = (fj + 1u32) % fan_n + 1u32
+        fan_faces.push(evt_face3(0u32, a, b))
+        fan_edges.push([0u32, a])
+        fan_edges.push([a, b])
+        fj = fj + 1u32
+    }
+    let fan = Mesh {
+        positions: move fan_positions
+        faces: move fan_faces
+        edges: move fan_edges
+    }
+    let wfan = Vec.with_capacity<Modifier>(1u64)
+    wfan.push(evt_weighted_mod(50u32, 0.01f32, 0u32))
+    let _ = Plan.compile(fan, wfan.view_of(), .Batch(1u64), budget)?
+
+    let bad_order = Vec.with_capacity<Modifier>(2u64)
+    bad_order.push(evt_weighted_mod(50u32, 0.01f32, 0u32))
+    bad_order.push(evt_displace_axis_mod([0.0f32, 0.0f32, 1.0f32], 0.1f32))
+    assert !evt_plan_ok(quad, bad_order.view_of(), .Batch(1u64), budget)
+    let good_order = Vec.with_capacity<Modifier>(2u64)
+    good_order.push(evt_displace_axis_mod([0.0f32, 0.0f32, 1.0f32], 0.1f32))
+    good_order.push(evt_weighted_mod(50u32, 0.01f32, 0u32))
+    assert evt_plan_ok(quad, good_order.view_of(), .Batch(1u64), budget)
+    let two_w = Vec.with_capacity<Modifier>(2u64)
+    two_w.push(evt_weighted_mod(50u32, 0.01f32, 0u32))
+    two_w.push(evt_weighted_mod(50u32, 0.01f32, 0u32))
+    assert !evt_plan_ok(quad, two_w.view_of(), .Batch(1u64), budget)
+
+    let corr_bad = Vec.with_capacity<Modifier>(2u64)
+    corr_bad.push(evt_subsurf_mod(1u32, false, false))
+    corr_bad.push(evt_smooth_mod(0.5f32, 2u32, [true, true, true], true, false))
+    assert !evt_plan_ok(quad, corr_bad.view_of(), .Batch(1u64), budget)
+    let corr_ok = Vec.with_capacity<Modifier>(2u64)
+    corr_ok.push(evt_subsurf_mod(1u32, false, false))
+    corr_ok.push(evt_smooth_mod(0.5f32, 2u32, [true, true, true], true, true))
+    assert evt_plan_ok(quad, corr_ok.view_of(), .Batch(1u64), budget)
+
+    assert !evt_plan_ok(quad, empty.view_of(), .Batch(1u64), 0u64)
+    assert !evt_plan_ok(quad, empty.view_of(), .Batch(1u64), 1u64)
+    assert !evt_plan_ok(quad, empty.view_of(), .Batch(0u64), budget)
+
+    let good_mesh = evt_tri()
+    assert evt_validate_ok(good_mesh)
+    assert !evt_validate_ok(Mesh {
+        positions: Vec.new<[f32; 3]>()
+        faces: Vec.new<Vec<u32>>()
+        edges: Vec.new<[u32; 2]>()
+    })
+    {
+        let positions = Vec.with_capacity<[f32; 3]>(3u64)
+        positions.push([std.f32.NAN, 0.0f32, 0.0f32])
+        positions.push([1.0f32, 0.0f32, 0.0f32])
+        positions.push([0.0f32, 1.0f32, 0.0f32])
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evt_face3(0u32, 1u32, 2u32))
+        let edges = Vec.with_capacity<[u32; 2]>(3u64)
+        edges.push([0u32, 1u32])
+        edges.push([1u32, 2u32])
+        edges.push([2u32, 0u32])
+        assert !evt_validate_ok(Mesh {
+            positions: move positions
+            faces: move faces
+            edges: move edges
+        })
+    }
+    {
+        let dup_edges = Vec.with_capacity<[u32; 2]>(5u64)
+        dup_edges.push([0u32, 1u32])
+        dup_edges.push([1u32, 2u32])
+        dup_edges.push([2u32, 3u32])
+        dup_edges.push([3u32, 0u32])
+        dup_edges.push([1u32, 0u32])
+        let q = evt_quad()
+        assert !evt_validate_ok(Mesh {
+            positions: q.positions.clone()
+            faces: q.faces.clone()
+            edges: move dup_edges
+        })
+    }
+    {
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evt_face3(0u32, 1u32, 2u32))
+        let edges = Vec.with_capacity<[u32; 2]>(2u64)
+        edges.push([0u32, 1u32])
+        edges.push([1u32, 2u32])
+        let tri = evt_tri()
+        assert !evt_validate_ok(Mesh {
+            positions: tri.positions.clone()
+            faces: move faces
+            edges: move edges
+        })
+    }
+    {
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        let f = Vec.with_capacity<u32>(2u64)
+        f.push(0u32)
+        f.push(1u32)
+        faces.push(f)
+        let edges = Vec.with_capacity<[u32; 2]>(1u64)
+        edges.push([0u32, 1u32])
+        let tri = evt_tri()
+        assert !evt_validate_ok(Mesh {
+            positions: tri.positions.clone()
+            faces: move faces
+            edges: move edges
+        })
+    }
+}
+
+priv fn evt_frames1(m: Mat4) -> Vec<Vec<Mat4>> {
+    let ps = Vec.with_capacity<Vec<Mat4>>(1u64)
+    let f = Vec.with_capacity<Mat4>(1u64)
+    f.push(m)
+    ps.push(move f)
+    ps
+}
+
+priv fn evt_frames2(a: Mat4, b: Mat4) -> Vec<Vec<Mat4>> {
+    let ps = Vec.with_capacity<Vec<Mat4>>(2u64)
+    let f = Vec.with_capacity<Mat4>(1u64)
+    f.push(a)
+    ps.push(move f)
+    let g = Vec.with_capacity<Mat4>(1u64)
+    g.push(b)
+    ps.push(move g)
+    ps
+}
+
+priv fn evt_subdiv_ok(mesh: Mesh, levels: u32, kc: bool, lim: bool) -> bool {
+    let ok = try {
+        let _ = subdiv_build(mesh, levels, kc, lim)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_check_subdiv_basic() fails { Error } {
+    let cube = evt_cube()
+    let (pass, out) = subdiv_build(cube, 1u32, false, false)?
+    assert pass.count == 26u64
+    assert pass.repeats == 1u64
+    assert out.positions.len() == 26u64
+    assert out.edges.len() == 48u64
+    assert out.faces.len() == 24u64
+    assert out.faces[0u64][0u64] == 0u32
+    assert out.faces[0u64][1u64] == 11u32
+    assert out.faces[0u64][2u64] == 20u32
+    assert out.faces[0u64][3u64] == 8u32
+    assert out.faces[1u64][0u64] == 11u32
+    assert out.faces[1u64][1u64] == 3u32
+    assert out.faces[1u64][2u64] == 10u32
+    assert out.faces[1u64][3u64] == 20u32
+    assert out.edges[0u64][0u64] == 0u32 && out.edges[0u64][1u64] == 8u32
+    assert out.edges[24u64][0u64] == 11u32 && out.edges[24u64][1u64] == 20u32
+    let flat_cube = evt_flatten_positions(cube.positions.view_of())
+    let got = pass.interpolate_points(flat_cube.view_of(), 3u64)?
+    assert got.len() == 26u64 * 3u64
+    assert evt_close3([got[0u64], got[1u64], got[2u64]], [-5.0f32 / 9.0f32, -5.0f32 / 9.0f32, -5.0f32 / 9.0f32], 2e-5f32)
+    assert evt_close3([got[24u64], got[25u64], got[26u64]], [0.0f32, -0.75f32, -0.75f32], 2e-5f32)
+    assert evt_close3([got[60u64], got[61u64], got[62u64]], [0.0f32, 0.0f32, -1.0f32], 2e-5f32)
+
+    let (pass_l, _out_l) = subdiv_build(cube, 1u32, false, true)?
+    let got_l = pass_l.interpolate_points(flat_cube.view_of(), 3u64)?
+    assert evt_close3([got_l[0u64], got_l[1u64], got_l[2u64]], [-0.5f32, -0.5f32, -0.5f32], 2e-5f32)
+    assert evt_close3([got_l[24u64], got_l[25u64], got_l[26u64]], [0.0f32, -0.6095679f32, -0.6095679f32], 2e-5f32)
+    assert evt_close3([got_l[60u64], got_l[61u64], got_l[62u64]], [0.0f32, 0.0f32, -0.8395062f32], 2e-5f32)
+
+    let tri = evt_tri()
+    let (pass_t, out_t) = subdiv_build(tri, 1u32, false, true)?
+    assert pass_t.count == 7u64
+    assert out_t.positions.len() == 7u64 && out_t.edges.len() == 9u64 && out_t.faces.len() == 3u64
+    assert out_t.faces[0u64][0u64] == 0u32 && out_t.faces[0u64][1u64] == 3u32 && out_t.faces[0u64][2u64] == 6u32 && out_t.faces[0u64][3u64] == 5u32
+    assert out_t.faces[1u64][0u64] == 1u32 && out_t.faces[1u64][1u64] == 4u32 && out_t.faces[1u64][2u64] == 6u32 && out_t.faces[1u64][3u64] == 3u32
+    assert out_t.faces[2u64][0u64] == 2u32 && out_t.faces[2u64][1u64] == 5u32 && out_t.faces[2u64][2u64] == 6u32 && out_t.faces[2u64][3u64] == 4u32
+    let tri_edges = [
+        [0u32, 3u32], [3u32, 1u32], [1u32, 4u32], [4u32, 2u32],
+        [2u32, 5u32], [5u32, 0u32], [3u32, 6u32], [4u32, 6u32], [5u32, 6u32]
+    ]
+    let te = 0u64
+    while te < 9u64 {
+        assert out_t.edges[te][0u64] == tri_edges[te][0u64]
+        assert out_t.edges[te][1u64] == tri_edges[te][1u64]
+        te = te + 1u64
+    }
+    let flat_tri = evt_flatten_positions(tri.positions.view_of())
+    let got_t = pass_t.interpolate_points(flat_tri.view_of(), 3u64)?
+    assert evt_close3([got_t[0u64], got_t[1u64], got_t[2u64]], [0.1640625f32, 0.1640625f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got_t[18u64], got_t[19u64], got_t[20u64]], [1.0f32 / 3.0f32, 1.0f32 / 3.0f32, 0.0f32], 2e-5f32)
+
+    let quad = evt_quad()
+    let flat_quad = evt_flatten_positions(quad.positions.view_of())
+    let (pass_q, out_q) = subdiv_build(quad, 2u32, false, true)?
+    assert out_q.positions.len() == 25u64 && out_q.edges.len() == 40u64 && out_q.faces.len() == 16u64
+    assert out_q.faces[6u64][0u64] == 5u32 && out_q.faces[6u64][1u64] == 6u32 && out_q.faces[6u64][2u64] == 18u32 && out_q.faces[6u64][3u64] == 17u32
+    let got_q = pass_q.interpolate_points(flat_quad.view_of(), 3u64)?
+    assert evt_close3([got_q[0u64], got_q[1u64], got_q[2u64]], [0.1640625f32, 0.1640625f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got_q[48u64], got_q[49u64], got_q[50u64]], [0.28472224f32, 0.28472227f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got_q[60u64], got_q[61u64], got_q[62u64]], [0.5f32, 0.5f32, 0.0f32], 2e-5f32)
+
+    let (pass_kc, _out_kc) = subdiv_build(quad, 2u32, true, true)?
+    let got_kc = pass_kc.interpolate_points(flat_quad.view_of(), 3u64)?
+    assert evt_close3([got_kc[0u64], got_kc[1u64], got_kc[2u64]], [0.0f32, 0.0f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got_kc[12u64], got_kc[13u64], got_kc[14u64]], [0.25f32, 0.0f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got_kc[48u64], got_kc[49u64], got_kc[50u64]], [0.25f32, 0.25f32, 0.0f32], 2e-5f32)
+    let (pass_kc2, _out_kc2) = subdiv_build(quad, 2u32, true, false)?
+    let got_kc2 = pass_kc2.interpolate_points(flat_quad.view_of(), 3u64)?
+    assert evt_close3([got_kc2[0u64], got_kc2[1u64], got_kc2[2u64]], [0.0f32, 0.0f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got_kc2[48u64], got_kc2[49u64], got_kc2[50u64]], [0.25f32, 0.25f32, 0.0f32], 2e-5f32)
+    let (pass_l1, _o1) = subdiv_build(quad, 1u32, false, false)?
+    let got_l1 = pass_l1.interpolate_points(flat_quad.view_of(), 3u64)?
+    assert evt_close3([got_l1[24u64], got_l1[25u64], got_l1[26u64]], [0.5f32, 0.5f32, 0.0f32], 2e-5f32)
+}
+
+priv fn evt_check_subdiv_loose_and_reject() fails { Error } {
+    let chain_positions = Vec.with_capacity<[f32; 3]>(4u64)
+    chain_positions.push([0.0f32, 0.0f32, 0.0f32])
+    chain_positions.push([1.0f32, 0.5f32, 0.0f32])
+    chain_positions.push([2.0f32, 0.0f32, 0.0f32])
+    chain_positions.push([3.0f32, 1.0f32, 0.0f32])
+    let chain_edges = Vec.with_capacity<[u32; 2]>(3u64)
+    chain_edges.push([0u32, 1u32])
+    chain_edges.push([1u32, 2u32])
+    chain_edges.push([2u32, 3u32])
+    let chain = Mesh {
+        positions: move chain_positions
+        faces: Vec.new<Vec<u32>>()
+        edges: move chain_edges
+    }
+    let (pass, out) = subdiv_build(chain, 1u32, false, true)?
+    assert out.positions.len() == 7u64 && out.edges.len() == 6u64 && out.faces.len() == 0u64
+    let chain_expected = [
+        [0u32, 4u32], [4u32, 1u32], [1u32, 5u32],
+        [5u32, 2u32], [2u32, 6u32], [6u32, 3u32]
+    ]
+    let ce = 0u64
+    while ce < 6u64 {
+        assert out.edges[ce][0u64] == chain_expected[ce][0u64]
+        assert out.edges[ce][1u64] == chain_expected[ce][1u64]
+        ce = ce + 1u64
+    }
+    let flat_chain = evt_flatten_positions(chain.positions.view_of())
+    let got = pass.interpolate_points(flat_chain.view_of(), 3u64)?
+    assert evt_close3([got[3u64], got[4u64], got[5u64]], [1.0f32, 1.0f32 / 3.0f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got[12u64], got[13u64], got[14u64]], [0.5f32, 0.229167f32, 0.0f32], 2e-5f32)
+    assert evt_close3([got[15u64], got[16u64], got[17u64]], [1.5f32, 0.260417f32, 0.0f32], 2e-5f32)
+
+    let iso = evt_point_mesh([1.0f32, 2.0f32, 3.0f32])
+    let (iso_pass, iso_out) = subdiv_build(iso, 2u32, false, true)?
+    assert iso_out.positions.len() == 1u64
+    let flat_iso = evt_flatten_positions(iso.positions.view_of())
+    let got_iso = iso_pass.interpolate_points(flat_iso.view_of(), 3u64)?
+    assert got_iso.len() == 3u64
+    assert evt_close3([got_iso[0u64], got_iso[1u64], got_iso[2u64]], [1.0f32, 2.0f32, 3.0f32], 0.0f32)
+
+    let rep_pos = Vec.with_capacity<[f32; 3]>(3u64)
+    rep_pos.push([0.0f32, 0.0f32, 0.0f32])
+    rep_pos.push([1.0f32, 0.0f32, 0.0f32])
+    rep_pos.push([0.0f32, 1.0f32, 0.0f32])
+    let rep_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    let rf = Vec.with_capacity<u32>(4u64)
+    rf.push(0u32)
+    rf.push(1u32)
+    rf.push(2u32)
+    rf.push(1u32)
+    rep_faces.push(rf)
+    let rep_edges = Vec.with_capacity<[u32; 2]>(2u64)
+    rep_edges.push([0u32, 1u32])
+    rep_edges.push([1u32, 2u32])
+    let repeated = Mesh {
+        positions: move rep_pos
+        faces: move rep_faces
+        edges: move rep_edges
+    }
+    let (rep_pass, rep_out) = subdiv_build(repeated, 1u32, false, false)?
+    assert rep_pass.count == 7u64 && rep_out.positions.len() == 7u64 && rep_out.faces.len() == 3u64
+    let attr_bad = try {
+        let _ = SubdivAttributes.from_mesh(repeated, 1u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert attr_bad
+
+    let bad_pos = Vec.with_capacity<[f32; 3]>(4u64)
+    bad_pos.push([0.0f32, 0.0f32, 0.0f32])
+    bad_pos.push([1.0f32, 0.0f32, 0.0f32])
+    bad_pos.push([0.0f32, 1.0f32, 0.0f32])
+    bad_pos.push([0.0f32, -1.0f32, 0.0f32])
+    let bad_faces = Vec.with_capacity<Vec<u32>>(3u64)
+    bad_faces.push(evt_face3(0u32, 1u32, 2u32))
+    bad_faces.push(evt_face3(1u32, 0u32, 3u32))
+    bad_faces.push(evt_face3(0u32, 1u32, 2u32))
+    let bad_edges = Vec.with_capacity<[u32; 2]>(5u64)
+    bad_edges.push([0u32, 1u32])
+    bad_edges.push([1u32, 2u32])
+    bad_edges.push([2u32, 0u32])
+    bad_edges.push([1u32, 3u32])
+    bad_edges.push([3u32, 0u32])
+    assert !evt_subdiv_ok(Mesh { positions: move bad_pos, faces: move bad_faces, edges: move bad_edges }, 1u32, false, false)
+
+    let bt_pos = Vec.with_capacity<[f32; 3]>(5u64)
+    bt_pos.push([0.0f32, 0.0f32, 0.0f32])
+    bt_pos.push([1.0f32, 0.0f32, 0.0f32])
+    bt_pos.push([0.0f32, 1.0f32, 0.0f32])
+    bt_pos.push([-1.0f32, 0.0f32, 0.0f32])
+    bt_pos.push([0.0f32, -1.0f32, 0.0f32])
+    let bt_faces = Vec.with_capacity<Vec<u32>>(2u64)
+    bt_faces.push(evt_face3(0u32, 1u32, 2u32))
+    bt_faces.push(evt_face3(0u32, 3u32, 4u32))
+    let bt_edges = Vec.with_capacity<[u32; 2]>(6u64)
+    bt_edges.push([0u32, 1u32])
+    bt_edges.push([1u32, 2u32])
+    bt_edges.push([2u32, 0u32])
+    bt_edges.push([0u32, 3u32])
+    bt_edges.push([3u32, 4u32])
+    bt_edges.push([4u32, 0u32])
+    assert !evt_subdiv_ok(Mesh { positions: move bt_pos, faces: move bt_faces, edges: move bt_edges }, 1u32, false, false)
+
+    let mix_pos = Vec.with_capacity<[f32; 3]>(4u64)
+    mix_pos.push([0.0f32, 0.0f32, 0.0f32])
+    mix_pos.push([1.0f32, 0.0f32, 0.0f32])
+    mix_pos.push([0.0f32, 1.0f32, 0.0f32])
+    mix_pos.push([2.0f32, 0.0f32, 0.0f32])
+    let mix_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    mix_faces.push(evt_face3(0u32, 1u32, 2u32))
+    let mix_edges = Vec.with_capacity<[u32; 2]>(4u64)
+    mix_edges.push([0u32, 1u32])
+    mix_edges.push([1u32, 2u32])
+    mix_edges.push([2u32, 0u32])
+    mix_edges.push([0u32, 3u32])
+    assert !evt_subdiv_ok(Mesh { positions: move mix_pos, faces: move mix_faces, edges: move mix_edges }, 1u32, false, false)
+
+    let win_pos = Vec.with_capacity<[f32; 3]>(4u64)
+    win_pos.push([0.0f32, 0.0f32, 0.0f32])
+    win_pos.push([1.0f32, 0.0f32, 0.0f32])
+    win_pos.push([0.0f32, 1.0f32, 0.0f32])
+    win_pos.push([1.0f32, 1.0f32, 0.0f32])
+    let win_faces = Vec.with_capacity<Vec<u32>>(2u64)
+    win_faces.push(evt_face3(0u32, 1u32, 2u32))
+    win_faces.push(evt_face3(0u32, 1u32, 3u32))
+    let win_edges = Vec.with_capacity<[u32; 2]>(5u64)
+    win_edges.push([0u32, 1u32])
+    win_edges.push([1u32, 2u32])
+    win_edges.push([2u32, 0u32])
+    win_edges.push([1u32, 3u32])
+    win_edges.push([3u32, 0u32])
+    assert !evt_subdiv_ok(Mesh { positions: move win_pos, faces: move win_faces, edges: move win_edges }, 1u32, false, false)
+
+    let nan_pos = Vec.with_capacity<[f32; 3]>(3u64)
+    nan_pos.push([std.f32.NAN, 0.0f32, 0.0f32])
+    nan_pos.push([1.0f32, 0.0f32, 0.0f32])
+    nan_pos.push([0.0f32, 1.0f32, 0.0f32])
+    let nan_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    nan_faces.push(evt_face3(0u32, 1u32, 2u32))
+    let nan_edges = Vec.with_capacity<[u32; 2]>(3u64)
+    nan_edges.push([0u32, 1u32])
+    nan_edges.push([1u32, 2u32])
+    nan_edges.push([2u32, 0u32])
+    let nonfinite = Mesh { positions: move nan_pos, faces: move nan_faces, edges: move nan_edges }
+    assert !evt_subdiv_ok(nonfinite, 1u32, false, false)
+    let empty = Mesh {
+        positions: Vec.new<[f32; 3]>()
+        faces: Vec.new<Vec<u32>>()
+        edges: Vec.new<[u32; 2]>()
+    }
+    assert !evt_subdiv_ok(empty, 1u32, false, false)
+    let q = evt_quad()
+    assert !evt_subdiv_ok(q, 0u32, false, false)
+    assert evt_subdiv_ok(q, 4u32, false, false)
+    assert !evt_subdiv_ok(q, 12u32, false, false)
+}
+
+priv fn evt_check_subdiv_attrs() fails { Error } {
+    let quad = evt_quad()
+    let attrs = SubdivAttributes.from_mesh(quad, 1u32)?
+    let owner = attrs.face_owner()
+    assert owner.len() == 4u64
+    let oi = 0u64
+    while oi < owner.len() {
+        assert owner[oi] == 0u32
+        oi = oi + 1u64
+    }
+    let face_vals = Vec.with_capacity<f32>(1u64)
+    face_vals.push(7.5f32)
+    let mapped = attrs.interpolate_faces(face_vals.view_of(), 1u64)?
+    assert mapped.len() == 4u64
+    let mi = 0u64
+    while mi < mapped.len() {
+        assert std.f32.abs(mapped[mi] - 7.5f32) < 1e-6f32
+        mi = mi + 1u64
+    }
+    let corners = Vec.with_capacity<f32>(4u64)
+    corners.push(0.0f32)
+    corners.push(1.0f32)
+    corners.push(2.0f32)
+    corners.push(3.0f32)
+    let got = attrs.interpolate_corners(corners.view_of(), 1u64)?
+    assert got.len() == 16u64
+    let expected = [
+        0.0f32, 0.5f32, 1.5f32, 1.5f32,
+        0.5f32, 1.0f32, 1.5f32, 1.5f32,
+        1.5f32, 1.5f32, 2.0f32, 2.5f32,
+        1.5f32, 1.5f32, 2.5f32, 3.0f32
+    ]
+    let gi = 0u64
+    while gi < 16u64 {
+        assert std.f32.abs(got[gi] - expected[gi]) < 1e-5f32
+        gi = gi + 1u64
+    }
+    let const_corners = Vec.filled<f32>(4u64, 3.25f32)
+    let got_const = attrs.interpolate_corners(const_corners.view_of(), 1u64)?
+    let ci = 0u64
+    while ci < got_const.len() {
+        assert std.f32.abs(got_const[ci] - 3.25f32) < 1e-6f32
+        ci = ci + 1u64
+    }
+
+    let pent_pos = Vec.with_capacity<[f32; 3]>(5u64)
+    pent_pos.push([0.0f32, 0.0f32, 0.0f32])
+    pent_pos.push([2.0f32, 0.0f32, 0.0f32])
+    pent_pos.push([2.0f32, 2.0f32, 0.0f32])
+    pent_pos.push([1.0f32, 3.0f32, 0.0f32])
+    pent_pos.push([0.0f32, 2.0f32, 0.0f32])
+    let pent_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    pent_faces.push(evt_face5(0u32, 1u32, 2u32, 3u32, 4u32))
+    let pent = evt_make_mesh(pent_pos, pent_faces, Vec.new<[u32; 2]>())
+    let attrs_p1 = SubdivAttributes.from_mesh(pent, 1u32)?
+    assert attrs_p1.face_owner().len() == 5u64
+    let const_pent = Vec.filled<f32>(5u64, 3.25f32)
+    let got_pent = attrs_p1.interpolate_corners(const_pent.view_of(), 1u64)?
+    let pi = 0u64
+    while pi < got_pent.len() {
+        assert std.f32.abs(got_pent[pi] - 3.25f32) < 1e-6f32
+        pi = pi + 1u64
+    }
+    let mapped_pent = attrs_p1.interpolate_faces(face_vals.view_of(), 1u64)?
+    assert mapped_pent.len() == 5u64
+
+    let attrs2 = SubdivAttributes.from_mesh(quad, 2u32)?
+    assert attrs2.face_owner().len() == 16u64
+    let const2 = Vec.filled<f32>(4u64, 3.25f32)
+    let got_const2 = attrs2.interpolate_corners(const2.view_of(), 1u64)?
+    let c2i = 0u64
+    while c2i < got_const2.len() {
+        assert std.f32.abs(got_const2[c2i] - 3.25f32) < 1e-6f32
+        c2i = c2i + 1u64
+    }
+    let got2 = attrs2.interpolate_corners(corners.view_of(), 1u64)?
+    assert got2.len() == 64u64
+    let g2i = 0u64
+    while g2i < got2.len() {
+        assert got2[g2i] >= -1e-5f32 && got2[g2i] <= 3.00001f32
+        g2i = g2i + 1u64
+    }
+    let mapped2 = attrs2.interpolate_faces(face_vals.view_of(), 1u64)?
+    assert mapped2.len() == 16u64
+    let m2i = 0u64
+    while m2i < mapped2.len() {
+        assert std.f32.abs(mapped2[m2i] - 7.5f32) < 1e-6f32
+        m2i = m2i + 1u64
+    }
+    let bad_corners = Vec.with_capacity<f32>(3u64)
+    bad_corners.push(0.0f32)
+    bad_corners.push(1.0f32)
+    bad_corners.push(2.0f32)
+    let bad_len = try {
+        let _ = attrs.interpolate_corners(bad_corners.view_of(), 1u64)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_len
+    let empty_vals = Vec.new<f32>()
+    let bad_faces_vals = try {
+        let _ = attrs.interpolate_faces(empty_vals.view_of(), 1u64)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_faces_vals
+}
+
+priv fn evt_check_ptex_key() fails { Error } {
+    let key = PtexKey { face: 0u32, patch: 0u32, ix: 512u16, iy: 513u16 }
+    assert key.face == 0u32 && key.patch == 0u32
+    assert key.ix == 512u16 && key.iy == 513u16
+    assert key.ix.to_u32() > 255u32
+    let (pass, out) = subdiv_build(evt_quad(), 9u32, false, false)?
+    assert pass.count == 263169u64
+    assert out.positions.len() == 263169u64
+    assert out.faces.len() == 262144u64
+}
+
+priv fn evt_armature_ok(nverts: u64, weights: [Vec<(u32, f32)>], poses: [Vec<Mat4>], preserve: bool) -> bool {
+    let ok = try {
+        let _ = armature_build(nverts, weights, poses, preserve)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_armature_pose_ok(m: Mat4, preserve: bool) -> bool {
+    let w = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w.push(evt_w1(0u32, 1.0f32))
+    let ps = evt_frames1(m)
+    evt_armature_ok(1u64, w.view_of(), ps.view_of(), preserve)
+}
+
+priv fn evt_check_armature_pack() fails { Error } {
+    let w = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w.push(evt_w1(0u32, 1.0f32))
+    let frames1 = evt_frames1(Mat4.from_translation(Vec3.new(10.0f32, -4.0f32, 0.5f32)))
+    let pass = armature_build(1u64, w.view_of(), frames1.view_of(), false)?
+    assert pass.count == 1u64 && pass.repeats == 1u64
+    assert pass.data[0u64] == 1u32 && pass.data[1u64] == 1u32
+    assert pass.data[2u64] == 6u32
+    assert pass.data[3u64] == 10u32 && pass.data[4u64] == 0u32
+    assert pass.data.len() == 22u64
+    let pass_dq = armature_build(1u64, w.view_of(), frames1.view_of(), true)?
+    assert pass_dq.data[4u64] == 1u32
+    assert pass_dq.data[3u64] == 10u32
+    assert pass_dq.data.len() == 18u64
+
+    let w_dup = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    let dup = Vec.with_capacity<(u32, f32)>(2u64)
+    dup.push((0u32, 1.0f32))
+    dup.push((0u32, 1.0f32))
+    w_dup.push(move dup)
+    assert !evt_armature_ok(1u64, w_dup.view_of(), frames1.view_of(), false)
+    let w_oob = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w_oob.push(evt_w1(1u32, 1.0f32))
+    assert !evt_armature_ok(1u64, w_oob.view_of(), frames1.view_of(), false)
+    let w_neg = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w_neg.push(evt_w1(0u32, -1.0f32))
+    assert !evt_armature_ok(1u64, w_neg.view_of(), frames1.view_of(), false)
+    let w_nan = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w_nan.push(evt_w1(0u32, std.f32.NAN))
+    assert !evt_armature_ok(1u64, w_nan.view_of(), frames1.view_of(), false)
+    let w_inf = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w_inf.push(evt_w1(0u32, std.f32.INFINITY))
+    assert !evt_armature_ok(1u64, w_inf.view_of(), frames1.view_of(), false)
+    let w_short = Vec.new<Vec<(u32, f32)>>()
+    assert !evt_armature_ok(2u64, w_short.view_of(), frames1.view_of(), false)
+    let no_poses = Vec.new<Vec<Mat4>>()
+    assert !evt_armature_ok(1u64, w.view_of(), no_poses.view_of(), false)
+    let zero_poses = Vec.with_capacity<Vec<Mat4>>(1u64)
+    zero_poses.push(Vec.new<Mat4>())
+    assert !evt_armature_ok(1u64, w.view_of(), zero_poses.view_of(), false)
+    let mismatch = Vec.with_capacity<Vec<Mat4>>(2u64)
+    let mf0 = Vec.with_capacity<Mat4>(1u64)
+    mf0.push(Mat4.IDENTITY)
+    mismatch.push(move mf0)
+    let mf1 = Vec.with_capacity<Mat4>(2u64)
+    mf1.push(Mat4.IDENTITY)
+    mf1.push(Mat4.IDENTITY)
+    mismatch.push(move mf1)
+    assert !evt_armature_ok(1u64, w.view_of(), mismatch.view_of(), false)
+}
+
+priv fn evt_check_armature_rigid() fails { Error } {
+    let scale2 = Mat4.from_scale(Vec3.new(2.0f32, 1.0f32, 1.0f32))
+    let shear = evt_mat4(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.5f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let reflect = Mat4.from_scale(Vec3.new(-1.0f32, 1.0f32, 1.0f32))
+    let nonaff = evt_mat4(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 2.0f32]
+    )
+    let nanm = Mat4.from_translation(Vec3.new(std.f32.NAN, 0.0f32, 0.0f32))
+    assert !evt_armature_pose_ok(scale2, true)
+    assert !evt_armature_pose_ok(shear, true)
+    assert !evt_armature_pose_ok(reflect, true)
+    assert evt_armature_pose_ok(scale2, false)
+    assert evt_armature_pose_ok(shear, false)
+    assert !evt_armature_pose_ok(nonaff, false)
+    assert !evt_armature_pose_ok(nonaff, true)
+    assert !evt_armature_pose_ok(nanm, false)
+    assert !evt_armature_pose_ok(nanm, true)
+    let near_id = Mat4.from_scale(Vec3.splat(1.00001f32))
+    let frac_id = Mat4.from_scale(Vec3.splat(1.001f32))
+    assert evt_armature_pose_ok(near_id, true)
+    assert !evt_armature_pose_ok(frac_id, true)
+    assert evt_armature_pose_ok(Mat4.from_rotation_z(0.5f32), true)
+
+    let w = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w.push(evt_w1(0u32, 1.0f32))
+    let frames2 = evt_frames2(
+        Mat4.IDENTITY,
+        Mat4.from_translation(Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    )
+    let one_space = Vec.with_capacity<Mat4>(1u64)
+    one_space.push(Mat4.IDENTITY)
+    let bind_bad = try {
+        let p = armature_build(1u64, w.view_of(), frames2.view_of(), false)?
+        armature_bind_spaces(mut p, one_space.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bind_bad
+    let spaces2 = Vec.with_capacity<Mat4>(2u64)
+    spaces2.push(Mat4.IDENTITY)
+    spaces2.push(Mat4.from_translation(Vec3.new(1.0f32, 0.0f32, 0.0f32)))
+    let p_bind = armature_build(1u64, w.view_of(), frames2.view_of(), false)?
+    let before_len = p_bind.data.len()
+    armature_bind_spaces(mut p_bind, spaces2.view_of())?
+    assert p_bind.data[5u64] == before_len.to_u32()
+    assert p_bind.data.len() == before_len + 64u64
+}
+
+priv fn evt_check_armature_palette() fails { Error } {
+    let w = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w.push(evt_w1(0u32, 1.0f32))
+    let frames1 = evt_frames1(Mat4.from_rotation_z(0.3f32))
+    let frames2 = evt_frames2(Mat4.IDENTITY, Mat4.from_translation(Vec3.new(1.0f32, 0.0f32, 0.0f32)))
+    let empty_spaces = Vec.new<Mat4>()
+    let p_pal = armature_build(1u64, w.view_of(), frames1.view_of(), false)?
+    let palette = armature_palette_new(mut p_pal, empty_spaces.view_of())?
+    assert palette.bones == 1u64
+    assert !palette.preserve_volume
+    assert palette.pose_offset == 4u64 * p_pal.data[3u64].to_u64()
+    assert palette.space_offset == 4u64 * p_pal.data[5u64].to_u64()
+    let bones = Vec.with_capacity<Mat4>(1u64)
+    bones.push(Mat4.from_rotation_z(0.3f32))
+    let updates = armature_palette_pack(palette, bones.view_of(), Mat4.IDENTITY)?
+    assert updates.len() == 2u64
+    let up0 = updates[0u64]
+    let up1 = updates[1u64]
+    assert up0.0 == palette.pose_offset
+    assert up0.1.len() == 12u64
+    assert up1.0 == palette.space_offset
+    assert up1.1.len() == 32u64
+    let bad_pack = try {
+        let two = Vec.with_capacity<Mat4>(2u64)
+        two.push(Mat4.IDENTITY)
+        two.push(Mat4.IDENTITY)
+        let _ = armature_palette_pack(palette, two.view_of(), Mat4.IDENTITY)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_pack
+    let pal_bad = try {
+        let p_f2 = armature_build(1u64, w.view_of(), frames2.view_of(), false)?
+        let _ = armature_palette_new(mut p_f2, empty_spaces.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert pal_bad
+    let p_dq = armature_build(1u64, w.view_of(), frames1.view_of(), true)?
+    let pal_dq = armature_palette_new(mut p_dq, empty_spaces.view_of())?
+    assert pal_dq.preserve_volume
+    let updates_dq = armature_palette_pack(pal_dq, bones.view_of(), Mat4.IDENTITY)?
+    let dq0 = updates_dq[0u64]
+    assert dq0.1.len() == 8u64
+}
+
+priv fn evt_weighted_ok(weight: u32, threshold: f32, mode: u32) -> bool {
+    let ok = try {
+        normals_validate_weighted(weight, threshold, mode)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_normals_build_ok(mesh: Mesh, weighted: Option<(u32, f32, u32)>) -> bool {
+    let ok = try {
+        let _ = normals_build(mesh, weighted)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_normals_displace_ok(mesh: Mesh, distance: f32) -> bool {
+    let ok = try {
+        let _ = normals_displace(mesh, distance)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_check_normals_packing() fails { Error } {
+    assert evt_weighted_ok(1u32, 0.0f32, 0u32)
+    assert evt_weighted_ok(100u32, 0.01f32, 1u32)
+    assert evt_weighted_ok(50u32, 1.0f32, 2u32)
+    assert !evt_weighted_ok(0u32, 0.01f32, 0u32)
+    assert !evt_weighted_ok(101u32, 0.01f32, 0u32)
+    assert !evt_weighted_ok(50u32, 0.01f32, 3u32)
+    assert !evt_weighted_ok(50u32, -0.1f32, 0u32)
+    assert !evt_weighted_ok(50u32, std.f32.NAN, 0u32)
+    assert !evt_weighted_ok(50u32, std.f32.INFINITY, 0u32)
+
+    let tri = evt_tri()
+    let p = normals_build(tri, .None)?
+    assert p.count == 3u64 && p.repeats == 1u64
+    assert p.data[0u64] == 0u32
+    assert p.data[5u64] == 7u32 && p.data[6u64] == 11u32
+    assert p.data.len() == 23u64
+    let wp = normals_build(tri, .Some((53u32, 0.01f32, 0u32)))?
+    assert wp.data[0u64] == 1u32 && wp.data[1u64] == 0u32
+    let wf = std.f32.from_bits(wp.data[2u64])
+    assert std.f32.abs(wf - 1.5f32) < 1e-5f32
+    assert wp.data[3u64] == std.f32.to_bits(0.01f32)
+    let cube = evt_cube()
+    let weights = [50u32, 100u32, 1u32, 49u32, 53u32]
+    let factors = [1.0f32, 32767.0f32, 1.0f32 / 32767.0f32, 0.98f32, 1.5f32]
+    let wi = 0u64
+    while wi < 5u64 {
+        let cp = normals_build(cube, .Some((weights[wi], 0.01f32, 0u32)))?
+        let got = std.f32.from_bits(cp.data[2u64])
+        assert std.f32.abs(got - factors[wi]) < 1e-4f32
+        wi = wi + 1u64
+    }
+    let disp = normals_displace(tri, 0.5f32)?
+    assert disp.count == 3u64 && disp.repeats == 1u64
+    assert disp.data[4u64] == std.f32.to_bits(0.5f32)
+    let disp_neg = normals_displace(tri, -0.25f32)?
+    assert disp_neg.data[4u64] == std.f32.to_bits(-0.25f32)
+    assert !evt_normals_displace_ok(tri, std.f32.NAN)
+    assert !evt_normals_displace_ok(tri, std.f32.INFINITY)
+
+    let empty = Mesh {
+        positions: Vec.new<[f32; 3]>()
+        faces: Vec.new<Vec<u32>>()
+        edges: Vec.new<[u32; 2]>()
+    }
+    let pe = normals_build(empty, .None)?
+    assert pe.count == 0u64 && pe.data.len() == 8u64
+    let pde = normals_displace(empty, 1.0f32)?
+    assert pde.count == 0u64
+    let iso = evt_point_mesh([0.0f32, 0.0f32, 2.0f32])
+    let pw = normals_build(iso, .Some((50u32, 0.01f32, 0u32)))?
+    assert pw.count == 1u64 && pw.data.len() == 9u64
+}
+
+priv fn evt_check_normals_reject() {
+    let tri = evt_tri()
+    let bad_len_pos = Vec.with_capacity<[f32; 3]>(2u64)
+    bad_len_pos.push([0.0f32, 0.0f32, 0.0f32])
+    bad_len_pos.push([1.0f32, 0.0f32, 0.0f32])
+    let bad_len_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    let bf = Vec.with_capacity<u32>(2u64)
+    bf.push(0u32)
+    bf.push(1u32)
+    bad_len_faces.push(bf)
+    let bad_len = Mesh {
+        positions: move bad_len_pos
+        faces: move bad_len_faces
+        edges: Vec.new<[u32; 2]>()
+    }
+    assert !evt_normals_build_ok(bad_len, .None)
+    let oob_pos = Vec.with_capacity<[f32; 3]>(3u64)
+    oob_pos.push([0.0f32, 0.0f32, 0.0f32])
+    oob_pos.push([1.0f32, 0.0f32, 0.0f32])
+    oob_pos.push([0.0f32, 1.0f32, 0.0f32])
+    let oob_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    oob_faces.push(evt_face3(0u32, 1u32, 3u32))
+    let oob = Mesh {
+        positions: move oob_pos
+        faces: move oob_faces
+        edges: Vec.new<[u32; 2]>()
+    }
+    assert !evt_normals_build_ok(oob, .None)
+    let nan_pos = Vec.with_capacity<[f32; 3]>(3u64)
+    nan_pos.push([0.0f32, std.f32.NAN, 0.0f32])
+    nan_pos.push([1.0f32, 0.0f32, 0.0f32])
+    nan_pos.push([0.0f32, 1.0f32, 0.0f32])
+    let nan_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    nan_faces.push(evt_face3(0u32, 1u32, 2u32))
+    let nonfinite = Mesh {
+        positions: move nan_pos
+        faces: move nan_faces
+        edges: Vec.new<[u32; 2]>()
+    }
+    assert !evt_normals_build_ok(nonfinite, .None)
+    let repeated_pos = Vec.with_capacity<[f32; 3]>(3u64)
+    repeated_pos.push([0.0f32, 0.0f32, 0.0f32])
+    repeated_pos.push([1.0f32, 0.0f32, 0.0f32])
+    repeated_pos.push([0.0f32, 1.0f32, 0.0f32])
+    let rep_faces = Vec.with_capacity<Vec<u32>>(1u64)
+    rep_faces.push(evt_face3(0u32, 1u32, 1u32))
+    let repeated = Mesh {
+        positions: move repeated_pos
+        faces: move rep_faces
+        edges: Vec.new<[u32; 2]>()
+    }
+    assert evt_normals_build_ok(repeated, .None)
+    assert !evt_normals_build_ok(tri, .Some((0u32, 0.01f32, 0u32)))
+    assert !evt_normals_build_ok(tri, .Some((101u32, 0.01f32, 0u32)))
+    assert !evt_normals_build_ok(tri, .Some((50u32, 0.01f32, 3u32)))
+}
+
+// EVT_END
+
+priv fn evt_shrink_ok(nverts: u64, tris: [[[f32; 3]; 3]], offset: f32) -> bool {
+    let ok = try {
+        let _ = shrink_build(nverts, tris, offset)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_plane_tri() -> Vec<[[f32; 3]; 3]> {
+    let tris = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    tris.push([
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32]
+    ])
+    tris
+}
+
+priv fn evt_check_shrink() fails { Error } {
+    let empty_tris = Vec.new<[[f32; 3]; 3]>()
+    assert !evt_shrink_ok(3u64, empty_tris.view_of(), 0.0f32)
+    let plane = evt_plane_tri()
+    assert !evt_shrink_ok(3u64, plane.view_of(), std.f32.NAN)
+    assert !evt_shrink_ok(3u64, plane.view_of(), std.f32.INFINITY)
+    let bad_tris = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    bad_tris.push([
+        [std.f32.NAN, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32]
+    ])
+    assert !evt_shrink_ok(3u64, bad_tris.view_of(), 0.0f32)
+    let bad_tris2 = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    bad_tris2.push([
+        [0.0f32, 0.0f32, 0.0f32],
+        [std.f32.INFINITY, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32]
+    ])
+    assert !evt_shrink_ok(3u64, bad_tris2.view_of(), 0.0f32)
+
+    let pass = shrink_build(7u64, plane.view_of(), 0.125f32)?
+    assert pass.count == 7u64 && pass.repeats == 1u64
+    assert pass.data[0u64] == 1u32
+    let nodes = pass.data[1u64].to_u64()
+    assert nodes >= 1u64 && nodes < 2u64
+    assert pass.data[2u64] == std.f32.to_bits(0.125f32)
+    assert pass.data.len() == 4u64 + 9u64 + nodes * 8u64
+
+    let before_len = pass.data.len()
+    let off = shrink_add_transform(mut pass)?
+    assert pass.data[3u64] == before_len.to_u32()
+    assert pass.data.len() == before_len + 32u64
+    assert off == before_len * 4u64
+
+    let dup = Vec.with_capacity<[[f32; 3]; 3]>(3u64)
+    dup.push([[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32]])
+    dup.push([[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32]])
+    dup.push([[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]])
+    let dp = shrink_build(2u64, dup.view_of(), 0.2f32)?
+    assert dp.count == 2u64 && dp.data[0u64] == 3u32
+
+    let sp = TargetSpace.from_mat4(Mat4.from_translation(Vec3.new(2.0f32, 0.0f32, 0.0f32)))
+    let packed = shrink_pack_transform(sp)
+    assert packed.len() == 32u64
+    let fwd = Mat4.to_cols_array(sp.to_target)
+    let bwd = Mat4.to_cols_array(sp.to_mesh)
+    let fi = 0u64
+    while fi < 16u64 {
+        let expected = if fi == 15u64 { std.f32.to_bits(sp.world_magnitude) } else { std.f32.to_bits(fwd[fi]) }
+        assert packed[fi] == expected
+        fi = fi + 1u64
+    }
+    let bi = 0u64
+    while bi < 16u64 {
+        assert packed[16u64 + bi] == std.f32.to_bits(bwd[bi])
+        bi = bi + 1u64
+    }
+    let world = TargetSpace.from_world(
+        Mat4.from_translation(Vec3.new(2.0f32, 0.0f32, 0.0f32)),
+        Mat4.IDENTITY
+    )
+    assert std.f32.abs(world.world_magnitude - 2.0f32) < 1e-6f32
+    let wp = shrink_pack_transform(world)
+    assert wp[15u64] == std.f32.to_bits(2.0f32)
+    assert wp[12u64] == std.f32.to_bits(2.0f32)
+}
+
+priv fn evt_smooth_build_ok(
+    mesh: Mesh,
+    factor: f32,
+    iterations: u32,
+    axes: [bool; 3],
+    corrective: bool,
+    only_smooth: bool
+) -> bool {
+    let ok = try {
+        let _ = smooth_build(mesh, factor, iterations, axes, corrective, only_smooth)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_check_smooth() fails { Error } {
+    let tetra = evt_tetra()
+    let axes_mix = [true, false, true]
+    let axes_all = [true, true, true]
+    let axes_none = [false, false, false]
+
+    let passes = smooth_build(tetra, 0.5f32, 3u32, axes_mix, false, false)?
+    assert passes.len() == 1u64
+    assert passes[0u64].repeats == 3u64
+    assert passes[0u64].data[0u64] == std.f32.to_bits(0.5f32)
+    assert passes[0u64].data[1u64] == std.f32.to_bits(0.5f32)
+    assert passes[0u64].data[2u64] == 5u32
+    let p0_smooth = match passes[0u64].kernel {
+        .Smooth => true
+        _ => false
+    }
+    assert p0_smooth
+
+    let neg = smooth_build(tetra, -0.25f32, 2u32, axes_all, false, false)?
+    assert neg.len() == 1u64 && neg[0u64].repeats == 2u64
+    assert neg[0u64].data[0u64] == std.f32.to_bits(-0.25f32)
+
+    let only = smooth_build(tetra, 0.4f32, 4u32, axes_all, true, true)?
+    assert only.len() == 1u64 && only[0u64].repeats == 4u64
+    let kind_only = match only[0u64].kernel {
+        .SmoothCorrective => true
+        _ => false
+    }
+    assert kind_only
+
+    let full = smooth_build(tetra, 0.35f32, 3u32, axes_all, true, false)?
+    assert full.len() == 2u64
+    assert full[0u64].repeats == 3u64 && full[1u64].repeats == 1u64
+    let kind_full0 = match full[0u64].kernel {
+        .SmoothCorrective => true
+        _ => false
+    }
+    let kind_full1 = match full[1u64].kernel {
+        .SmoothReconstruct => true
+        _ => false
+    }
+    assert kind_full0 && kind_full1
+
+    assert smooth_build(tetra, 0.5f32, 0u32, axes_all, true, false)?.len() == 0u64
+    assert smooth_build(tetra, 0.0f32, 5u32, axes_all, false, false)?.len() == 0u64
+    assert smooth_build(tetra, 0.5f32, 5u32, axes_none, false, false)?.len() == 0u64
+    let empty = Mesh {
+        positions: Vec.new<[f32; 3]>()
+        faces: Vec.new<Vec<u32>>()
+        edges: Vec.new<[u32; 2]>()
+    }
+    assert smooth_build(empty, 0.5f32, 1u32, axes_all, false, false)?.len() == 0u64
+
+    assert !evt_smooth_build_ok(tetra, std.f32.NAN, 1u32, axes_all, false, false)
+    assert !evt_smooth_build_ok(tetra, std.f32.INFINITY, 1u32, axes_all, false, false)
+    assert !evt_smooth_build_ok(tetra, 0.5f32, 1u32, axes_mix, true, false)
+    assert !evt_smooth_build_ok(tetra, 0.5f32, 1u32, axes_all, false, true)
+    let bad_edges = tetra.edges.clone()
+    bad_edges.push([0u32, 9u32])
+    let broken = Mesh {
+        positions: tetra.positions.clone()
+        faces: tetra.faces.clone()
+        edges: move bad_edges
+    }
+    assert !evt_smooth_build_ok(broken, 0.5f32, 1u32, axes_all, false, false)
+    assert !evt_smooth_build_ok(broken, 0.5f32, 1u32, axes_all, true, false)
+    let bad_faces = tetra.faces.clone()
+    let two = Vec.with_capacity<u32>(2u64)
+    two.push(0u32)
+    two.push(1u32)
+    bad_faces.push(two)
+    let bad_face_mesh = Mesh {
+        positions: tetra.positions.clone()
+        faces: move bad_faces
+        edges: tetra.edges.clone()
+    }
+    assert !evt_smooth_build_ok(bad_face_mesh, 0.5f32, 1u32, axes_all, true, false)
+}
+
+priv fn evt_sample_bounds(count: u64, seed: u64) -> Vec<[[f32; 3]; 2]> {
+    let state = seed
+    let out = Vec.with_capacity<[[f32; 3]; 2]>(count)
+    let k = 0u64
+    while k < count {
+        if k % 7u64 == 0u64 {
+            let x = (k % 19u64).to_f32() * 0.5f32 - 4.0f32
+            out.push([[x, -1.0f32, 0.0f32], [x + 1.0f32, 0.0f32, 1.0f32]])
+        } else {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let cx = ((state >> 32u64).to_u32().to_f32() / 4294967296.0f32) * 8.0f32 - 4.0f32
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let cy = ((state >> 32u64).to_u32().to_f32() / 4294967296.0f32) * 8.0f32 - 4.0f32
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let cz = ((state >> 32u64).to_u32().to_f32() / 4294967296.0f32) * 8.0f32 - 4.0f32
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let hx = ((state >> 32u64).to_u32().to_f32() / 4294967296.0f32) * 0.8f32
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let hy = ((state >> 32u64).to_u32().to_f32() / 4294967296.0f32) * 0.8f32
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let hz = ((state >> 32u64).to_u32().to_f32() / 4294967296.0f32) * 0.8f32
+            out.push([
+                [cx - hx, cy - hy, cz - hz],
+                [cx + hx, cy + hy, cz + hz]
+            ])
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn evt_check_overlap_cpu() fails { Error } {
+    let small = Vec.with_capacity<[[f32; 3]; 2]>(4u64)
+    small.push([[0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32]])
+    small.push([[1.0f32, 0.0f32, 0.0f32], [2.0f32, 1.0f32, 1.0f32]])
+    small.push([[2.0f32, 0.0f32, 0.0f32], [3.0f32, 1.0f32, 1.0f32]])
+    small.push([[0.5f32, 0.5f32, 0.5f32], [0.75f32, 0.75f32, 0.75f32]])
+    let got = cpu_pairs(small.view_of())
+    assert got.len() == 3u64
+    assert got[0u64].0 == 0u64 && got[0u64].1 == 1u64
+    assert got[1u64].0 == 0u64 && got[1u64].1 == 3u64
+    assert got[2u64].0 == 1u64 && got[2u64].1 == 2u64
+    assert overlap_overlaps(small[0u64], small[1u64])
+    let afar_lo = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32]]
+    let afar_hi = [[1.5f32, 0.0f32, 0.0f32], [2.0f32, 1.0f32, 1.0f32]]
+    assert !overlap_overlaps(afar_lo, afar_hi)
+    let empty = Vec.new<[[f32; 3]; 2]>()
+    assert cpu_pairs(empty.view_of()).len() == 0u64
+    assert cpu_pairs(small.view_of()[0..1]).len() == 0u64
+
+    let b70 = evt_sample_bounds(70u64, 7u64)
+    let cpu70 = cpu_pairs(b70.view_of())
+    let sim70 = gpu_pairs_cpu_sim(b70.view_of())?
+    assert evt_pairs_equal(cpu70.view_of(), sim70.view_of())
+    let pi = 0u64
+    while pi < cpu70.len() {
+        let p = cpu70[pi]
+        assert p.0 < p.1
+        if pi > 0u64 {
+            let prev = cpu70[pi - 1u64]
+            assert p.0 > prev.0 || (p.0 == prev.0 && p.1 > prev.1)
+        }
+        pi = pi + 1u64
+    }
+    let b128 = evt_sample_bounds(128u64, 3u64)
+    let cpu128 = cpu_pairs(b128.view_of())
+    let sim128 = gpu_pairs_cpu_sim(b128.view_of())?
+    assert evt_pairs_equal(cpu128.view_of(), sim128.view_of())
+
+    let widened = overlap_widen(small.view_of())
+    let w0 = widened[0u64]
+    assert std.f32.to_bits(w0[0u64][0u64]) == 0x80000001u32
+    assert std.f32.to_bits(w0[0u64][2u64]) == 0x80000001u32
+    assert std.f32.to_bits(w0[1u64][0u64]) == 0x3f800001u32
+}
+
+priv fn evt_ref_smooth(
+    positions: [[f32; 3]],
+    edges: [[u32; 2]],
+    factor: f32,
+    iterations: u32,
+    axes: [bool; 3]
+) -> Vec<[f32; 3]> {
+    let coords = Vec.with_capacity<[f32; 3]>(positions.len())
+    let i0 = 0u64
+    while i0 < positions.len() {
+        coords.push(positions[i0])
+        i0 = i0 + 1u64
+    }
+    let fac_orig = 1.0f32 - factor
+    let it = 0u32
+    while it < iterations {
+        let accum = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+        let counts = Vec.filled<u32>(positions.len(), 0u32)
+        let ei = 0u64
+        while ei < edges.len() {
+            let e = edges[ei]
+            let a = e[0u64].to_u64()
+            let b = e[1u64].to_u64()
+            let pa = coords[a]
+            let pb = coords[b]
+            let mid = [
+                0.5f32 * (pa[0u64] + pb[0u64]),
+                0.5f32 * (pa[1u64] + pb[1u64]),
+                0.5f32 * (pa[2u64] + pb[2u64])
+            ]
+            counts[a] = counts[a] + 1u32
+            counts[b] = counts[b] + 1u32
+            let aa = accum[a]
+            accum[a] = [aa[0u64] + mid[0u64], aa[1u64] + mid[1u64], aa[2u64] + mid[2u64]]
+            let ab = accum[b]
+            accum[b] = [ab[0u64] + mid[0u64], ab[1u64] + mid[1u64], ab[2u64] + mid[2u64]]
+            ei = ei + 1u64
+        }
+        let vi = 0u64
+        while vi < coords.len() {
+            let c = counts[vi]
+            let inv = if c > 0u32 { 1.0f32 / c.to_f32() } else { 1.0f32 }
+            let av = accum[vi]
+            let p = coords[vi]
+            let ax = if axes[0u64] { fac_orig * p[0u64] + factor * av[0u64] * inv } else { p[0u64] }
+            let ay = if axes[1u64] { fac_orig * p[1u64] + factor * av[1u64] * inv } else { p[1u64] }
+            let az = if axes[2u64] { fac_orig * p[2u64] + factor * av[2u64] * inv } else { p[2u64] }
+            coords[vi] = [ax, ay, az]
+            vi = vi + 1u64
+        }
+        it = it + 1u32
+    }
+    coords
+}
+
+priv fn evt_ref_corrective(
+    positions: [[f32; 3]],
+    edges: [[u32; 2]],
+    lambda: f32,
+    iterations: u32
+) -> Vec<[f32; 3]> {
+    let coords = Vec.with_capacity<[f32; 3]>(positions.len())
+    let i0 = 0u64
+    while i0 < positions.len() {
+        coords.push(positions[i0])
+        i0 = i0 + 1u64
+    }
+    let degrees = Vec.filled<u32>(positions.len(), 0u32)
+    let ei = 0u64
+    while ei < edges.len() {
+        let e = edges[ei]
+        degrees[e[0u64].to_u64()] = degrees[e[0u64].to_u64()] + 1u32
+        degrees[e[1u64].to_u64()] = degrees[e[1u64].to_u64()] + 1u32
+        ei = ei + 1u64
+    }
+    let divisors = Vec.with_capacity<f32>(positions.len())
+    let di = 0u64
+    while di < positions.len() {
+        let c = degrees[di]
+        let inv = if c > 0u32 { 1.0f32 / c.to_f32() } else { 1.0f32 }
+        divisors.push(lambda * inv)
+        di = di + 1u64
+    }
+    let it = 0u32
+    while it < iterations {
+        let deltas = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+        let ei2 = 0u64
+        while ei2 < edges.len() {
+            let e = edges[ei2]
+            let a = e[0u64].to_u64()
+            let b = e[1u64].to_u64()
+            let pa = coords[a]
+            let pb = coords[b]
+            let dir = [pb[0u64] - pa[0u64], pb[1u64] - pa[1u64], pb[2u64] - pa[2u64]]
+            let da = deltas[a]
+            deltas[a] = [da[0u64] + dir[0u64], da[1u64] + dir[1u64], da[2u64] + dir[2u64]]
+            let db = deltas[b]
+            deltas[b] = [db[0u64] - dir[0u64], db[1u64] - dir[1u64], db[2u64] - dir[2u64]]
+            ei2 = ei2 + 1u64
+        }
+        let vi = 0u64
+        while vi < coords.len() {
+            let d = deltas[vi]
+            let p = coords[vi]
+            let dv = divisors[vi]
+            coords[vi] = [p[0u64] + d[0u64] * dv, p[1u64] + d[1u64] * dv, p[2u64] + d[2u64] * dv]
+            vi = vi + 1u64
+        }
+        it = it + 1u32
+    }
+    coords
+}
+
+priv fn evt_eval_cpu_ok(mesh: Mesh, stack: [Modifier], frames: u64) -> bool {
+    let ok = try {
+        let _ = evaluate_cpu(mesh, stack, frames, DEFAULT_BUDGET)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_arm_stack(
+    weights: Vec<Vec<(u32, f32)>>,
+    poses: Vec<Vec<Mat4>>,
+    preserve: bool
+) -> Vec<Modifier> {
+    let stack = Vec.with_capacity<Modifier>(1u64)
+    stack.push(evt_armature_mod(weights, poses, Vec.new<Mat4>(), preserve))
+    stack
+}
+
+priv fn evt_check_eval_cpu_hardware() fails { Error } {
+    let stack = evt_hardware_stack()
+    let out = evaluate_cpu(evt_quad(), stack.view_of(), 2u64, DEFAULT_BUDGET)?
+    assert out.adapter == "CPU"
+    assert out.positions.len() == 50u64
+    assert out.normals.len() == 50u64
+    assert out.faces.len() == 16u64
+    let p0 = out.positions[0u64]
+    let p25 = out.positions[25u64]
+    assert std.f32.abs(p0[0u64] - p25[0u64]) > 1e-4f32 || std.f32.abs(p0[1u64] - p25[1u64]) > 1e-4f32
+    let pi = 0u64
+    while pi < out.positions.len() {
+        let p = out.positions[pi]
+        assert std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+        assert std.f32.abs(p[2u64] - 1.125f32) < 1e-4f32
+        pi = pi + 1u64
+    }
+    let ni = 0u64
+    while ni < out.normals.len() {
+        let n = out.normals[ni]
+        assert std.f32.abs(n[2u64] - 1.0f32) < 1e-4f32
+        ni = ni + 1u64
+    }
+}
+
+priv fn evt_check_eval_cpu_lbs() fails { Error } {
+    let m1 = evt_point_mesh([1.0f32, 2.0f32, 3.0f32])
+    let weights1 = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    weights1.push(evt_w1(0u32, 1.0f32))
+    let poses1 = evt_frames1(Mat4.from_translation(Vec3.new(10.0f32, -4.0f32, 0.5f32)))
+    let stack1 = evt_arm_stack(weights1, poses1, false)
+    let out1 = evaluate_cpu(m1, stack1.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out1.positions[0u64], [11.0f32, -2.0f32, 3.5f32], 1e-5f32)
+
+    let m2 = evt_point_mesh([0.0f32, 0.0f32, 0.0f32])
+    let weights2 = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    let blend = Vec.with_capacity<(u32, f32)>(2u64)
+    blend.push((0u32, 0.25f32))
+    blend.push((1u32, 0.75f32))
+    weights2.push(blend)
+    let pf2 = Vec.with_capacity<Mat4>(2u64)
+    pf2.push(Mat4.from_translation(Vec3.new(10.0f32, 0.0f32, 0.0f32)))
+    pf2.push(Mat4.from_translation(Vec3.new(20.0f32, 0.0f32, 0.0f32)))
+    let poses2 = Vec.with_capacity<Vec<Mat4>>(1u64)
+    poses2.push(pf2)
+    let stack2 = evt_arm_stack(weights2, poses2, false)
+    let out2 = evaluate_cpu(m2, stack2.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out2.positions[0u64], [17.5f32, 0.0f32, 0.0f32], 1e-5f32)
+
+    let small_w = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    small_w.push(evt_w1(0u32, 0.00005f32))
+    let stack_small = evt_arm_stack(
+        small_w,
+        evt_frames1(Mat4.from_translation(Vec3.new(10.0f32, 0.0f32, 0.0f32))),
+        false
+    )
+    let out_small = evaluate_cpu(evt_point_mesh([1.0f32, 1.0f32, 1.0f32]), stack_small.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out_small.positions[0u64], [1.0f32, 1.0f32, 1.0f32], 1e-6f32)
+    let enough_w = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    enough_w.push(evt_w1(0u32, 0.0002f32))
+    let stack_enough = evt_arm_stack(
+        enough_w,
+        evt_frames1(Mat4.from_translation(Vec3.new(10.0f32, 0.0f32, 0.0f32))),
+        false
+    )
+    let out_enough = evaluate_cpu(evt_point_mesh([0.0f32, 0.0f32, 0.0f32]), stack_enough.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out_enough.positions[0u64], [10.0f32, 0.0f32, 0.0f32], 1e-5f32)
+
+    let shear = evt_mat4(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.5f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let m3_pos = Vec.with_capacity<[f32; 3]>(2u64)
+    m3_pos.push([1.0f32, 2.0f32, 3.0f32])
+    m3_pos.push([1.0f32, 2.0f32, 3.0f32])
+    let m3 = Mesh {
+        positions: move m3_pos
+        faces: Vec.new<Vec<u32>>()
+        edges: Vec.new<[u32; 2]>()
+    }
+    let weights3 = Vec.with_capacity<Vec<(u32, f32)>>(2u64)
+    weights3.push(evt_w1(0u32, 1.0f32))
+    weights3.push(evt_w1(1u32, 1.0f32))
+    let pf3 = Vec.with_capacity<Mat4>(2u64)
+    pf3.push(Mat4.from_scale(Vec3.new(2.0f32, 3.0f32, 4.0f32)))
+    pf3.push(shear)
+    let poses3 = Vec.with_capacity<Vec<Mat4>>(1u64)
+    poses3.push(pf3)
+    let stack3 = evt_arm_stack(weights3, poses3, false)
+    let out3 = evaluate_cpu(m3, stack3.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out3.positions[0u64], [2.0f32, 6.0f32, 12.0f32], 1e-4f32)
+    assert evt_close3(out3.positions[1u64], [2.0f32, 2.0f32, 3.0f32], 1e-4f32)
+}
+
+priv fn evt_check_eval_cpu_dq() fails { Error } {
+    let m = evt_point_mesh([1.0f32, 0.0f32, 0.0f32])
+    let w = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w.push(evt_w1(0u32, 1.0f32))
+    let rot = Mat4.from_rotation_z(std.f32.PI / 2.0f32)
+    let m0 = Mat4.from_translation(Vec3.new(2.0f32, 3.0f32, -1.0f32)).mul(rot)
+    let m1 = Mat4.from_translation(Vec3.new(-5.0f32, 0.0f32, 0.0f32)).mul(rot)
+    let stack = evt_arm_stack(w, evt_frames2(m0, m1), true)
+    let out = evaluate_cpu(m, stack.view_of(), 2u64, DEFAULT_BUDGET)?
+    let p = Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let e0 = m0.transform_point3(p)
+    let e1 = m1.transform_point3(p)
+    assert evt_close3(out.positions[0u64], [e0.x, e0.y, e0.z], 1e-4f32)
+    assert evt_close3(out.positions[1u64], [e1.x, e1.y, e1.z], 1e-4f32)
+
+    let w2 = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    let pair = Vec.with_capacity<(u32, f32)>(2u64)
+    pair.push((0u32, 0.5f32))
+    pair.push((1u32, 0.5f32))
+    w2.push(pair)
+    let angle = std.f32.PI * 170.0f32 / 180.0f32
+    let pf = Vec.with_capacity<Mat4>(2u64)
+    pf.push(Mat4.from_rotation_z(angle))
+    pf.push(Mat4.from_rotation_z(-angle))
+    let poses = Vec.with_capacity<Vec<Mat4>>(1u64)
+    poses.push(pf)
+    let stack2 = evt_arm_stack(w2, poses, true)
+    let out2 = evaluate_cpu(m, stack2.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out2.positions[0u64], [-1.0f32, 0.0f32, 0.0f32], 1e-4f32)
+
+    let w3 = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w3.push(evt_w1(0u32, 1.0f32))
+    let bad_stack = evt_arm_stack(w3, evt_frames1(Mat4.from_scale(Vec3.new(2.0f32, 1.0f32, 1.0f32))), true)
+    assert !evt_eval_cpu_ok(m, bad_stack.view_of(), 1u64)
+}
+
+priv fn evt_check_eval_cpu_smooth() fails { Error } {
+    let tetra = evt_tetra()
+    let axes_mix = [true, false, true]
+    let axes_all = [true, true, true]
+    let stack = Vec.with_capacity<Modifier>(1u64)
+    stack.push(evt_smooth_mod(0.5f32, 3u32, axes_mix, false, false))
+    let out = evaluate_cpu(tetra, stack.view_of(), 1u64, DEFAULT_BUDGET)?
+    let expected = evt_ref_smooth(tetra.positions.view_of(), tetra.edges.view_of(), 0.5f32, 3u32, axes_mix)
+    let i = 0u64
+    while i < out.positions.len() {
+        assert evt_close3(out.positions[i], expected[i], 1e-5f32)
+        assert std.f32.to_bits(out.positions[i][1u64]) == std.f32.to_bits(tetra.positions[i][1u64])
+        i = i + 1u64
+    }
+
+    let iso_pos = tetra.positions.clone()
+    iso_pos.push([2.0f32, 3.0f32, 4.0f32])
+    let iso_mesh = Mesh {
+        positions: move iso_pos
+        faces: tetra.faces.clone()
+        edges: tetra.edges.clone()
+    }
+    let stack_iso = Vec.with_capacity<Modifier>(1u64)
+    stack_iso.push(evt_smooth_mod(0.5f32, 3u32, axes_all, false, false))
+    let out_iso = evaluate_cpu(iso_mesh, stack_iso.view_of(), 1u64, DEFAULT_BUDGET)?
+    let expected_iso = evt_ref_smooth(iso_mesh.positions.view_of(), iso_mesh.edges.view_of(), 0.5f32, 3u32, axes_all)
+    let ii = 0u64
+    while ii < out_iso.positions.len() {
+        assert evt_close3(out_iso.positions[ii], expected_iso[ii], 1e-5f32)
+        ii = ii + 1u64
+    }
+    assert evt_close3(out_iso.positions[4u64], [0.25f32, 0.375f32, 0.5f32], 1e-5f32)
+
+    let stack_neg = Vec.with_capacity<Modifier>(1u64)
+    stack_neg.push(evt_smooth_mod(-0.25f32, 2u32, axes_all, false, false))
+    let out_neg = evaluate_cpu(tetra, stack_neg.view_of(), 1u64, DEFAULT_BUDGET)?
+    let expected_neg = evt_ref_smooth(tetra.positions.view_of(), tetra.edges.view_of(), -0.25f32, 2u32, axes_all)
+    let ni = 0u64
+    while ni < out_neg.positions.len() {
+        assert evt_close3(out_neg.positions[ni], expected_neg[ni], 1e-5f32)
+        ni = ni + 1u64
+    }
+
+    let stack_only = Vec.with_capacity<Modifier>(1u64)
+    stack_only.push(evt_smooth_mod(0.4f32, 4u32, axes_all, true, true))
+    let out_only = evaluate_cpu(tetra, stack_only.view_of(), 1u64, DEFAULT_BUDGET)?
+    let expected_only = evt_ref_corrective(tetra.positions.view_of(), tetra.edges.view_of(), 0.4f32, 4u32)
+    let oi = 0u64
+    while oi < out_only.positions.len() {
+        assert evt_close3(out_only.positions[oi], expected_only[oi], 1e-5f32)
+        oi = oi + 1u64
+    }
+    let stack_full = Vec.with_capacity<Modifier>(1u64)
+    stack_full.push(evt_smooth_mod(0.5f32, 5u32, axes_all, true, false))
+    let out_full = evaluate_cpu(tetra, stack_full.view_of(), 1u64, DEFAULT_BUDGET)?
+    let fi = 0u64
+    while fi < out_full.positions.len() {
+        assert evt_close3(out_full.positions[fi], tetra.positions[fi], 1e-5f32)
+        fi = fi + 1u64
+    }
+}
+
+priv fn evt_shrink_points_mesh() -> Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.25f32, 0.25f32, 2.0f32])
+    positions.push([-1.0f32, -1.0f32, 0.5f32])
+    positions.push([0.5f32, -0.5f32, 1.0f32])
+    positions.push([0.2f32, 0.3f32, 0.0f32])
+    Mesh {
+        positions: move positions
+        faces: Vec.new<Vec<u32>>()
+        edges: Vec.new<[u32; 2]>()
+    }
+}
+
+priv fn evt_check_eval_cpu_shrink() fails { Error } {
+    let mesh = evt_shrink_points_mesh()
+    let plane = evt_plane_tri()
+    let offsets = [0.0f32, 0.5f32, -0.25f32]
+    let k = 0u64
+    while k < 3u64 {
+        let off = offsets[k]
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(evt_shrink_mod(plane, off))
+        let out = evaluate_cpu(mesh, stack.view_of(), 1u64, DEFAULT_BUDGET)?
+        assert out.positions.len() == 4u64
+        if k == 0u64 {
+            assert evt_close3(out.positions[0u64], [0.25f32, 0.25f32, 0.0f32], 1e-5f32)
+            assert evt_close3(out.positions[1u64], [0.0f32, 0.0f32, 0.0f32], 1e-5f32)
+            assert evt_close3(out.positions[2u64], [0.5f32, 0.0f32, 0.0f32], 1e-5f32)
+            assert evt_close3(out.positions[3u64], [0.2f32, 0.3f32, 0.0f32], 1e-5f32)
+        } else {
+            if k == 1u64 {
+                assert evt_close3(out.positions[0u64], [0.25f32, 0.25f32, 0.5f32], 1e-5f32)
+            } else {
+                assert evt_close3(out.positions[0u64], [0.25f32, 0.25f32, -0.25f32], 1e-5f32)
+            }
+            assert evt_close3(out.positions[3u64], [0.2f32, 0.3f32, 0.0f32], 1e-5f32)
+        }
+        k = k + 1u64
+    }
+}
+
+priv fn evt_check_eval_cpu_normals() fails { Error } {
+    let wedge = evt_wedge_ps()
+    let stack100 = Vec.with_capacity<Modifier>(1u64)
+    stack100.push(evt_weighted_mod(100u32, 0.01f32, 0u32))
+    let out100 = evaluate_cpu(wedge, stack100.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out100.normals[0u64], [0.0f32, 0.0f32, 1.0f32], 1e-4f32)
+    let stack1 = Vec.with_capacity<Modifier>(1u64)
+    stack1.push(evt_weighted_mod(1u32, 0.01f32, 0u32))
+    let out1 = evaluate_cpu(wedge, stack1.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(out1.normals[0u64], [0.0f32, 1.0f32, 1.0f32 / 4095.875f32], 1e-5f32)
+    assert evt_is_unit(out1.normals[0u64], 1e-4f32)
+
+    let tri = evt_tri()
+    let mode = 0u32
+    while mode < 3u32 {
+        let st = Vec.with_capacity<Modifier>(1u64)
+        st.push(evt_weighted_mod(50u32, 0.01f32, mode))
+        let o = evaluate_cpu(tri, st.view_of(), 1u64, DEFAULT_BUDGET)?
+        let vi = 0u64
+        while vi < 3u64 {
+            assert evt_close3(o.normals[vi], [0.0f32, 0.0f32, 1.0f32], 1e-5f32)
+            vi = vi + 1u64
+        }
+        mode = mode + 1u32
+    }
+    let cube = evt_cube()
+    let cm = 0u32
+    while cm < 3u32 {
+        let st = Vec.with_capacity<Modifier>(1u64)
+        st.push(evt_weighted_mod(50u32, 0.01f32, cm))
+        let o = evaluate_cpu(cube, st.view_of(), 1u64, DEFAULT_BUDGET)?
+        let vi = 0u64
+        while vi < 8u64 {
+            let n = o.normals[vi]
+            let p = cube.positions[vi]
+            assert evt_is_unit(n, 1e-4f32)
+            let d = n[0u64] * p[0u64] + n[1u64] * p[1u64] + n[2u64] * p[2u64]
+            assert d > 0.1f32
+            vi = vi + 1u64
+        }
+        cm = cm + 1u32
+    }
+}
+
+priv fn evt_check_eval_cpu_subdiv() fails { Error } {
+    let quad = evt_quad()
+    let levels = [1u32, 2u32]
+    let li = 0u64
+    while li < 2u64 {
+        let lev = levels[li]
+        let lim_i = 0u64
+        while lim_i < 2u64 {
+            let lim = lim_i == 1u64
+            let stack = Vec.with_capacity<Modifier>(1u64)
+            stack.push(evt_subsurf_mod(lev, false, lim))
+            let out = evaluate_cpu(quad, stack.view_of(), 1u64, DEFAULT_BUDGET)?
+            let res = (1u64 << lev.to_u64()) + 1u64
+            assert out.positions.len() == res * res
+            assert out.normals.len() == res * res
+            let fcount = 1u64 << (2u32 * lev).to_u64()
+            assert out.faces.len() == fcount
+            let pi = 0u64
+            while pi < out.positions.len() {
+                let p = out.positions[pi]
+                assert std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+                assert p[0u64] >= -1e-4f32 && p[0u64] <= 1.0001f32
+                assert p[1u64] >= -1e-4f32 && p[1u64] <= 1.0001f32
+                assert std.f32.abs(p[2u64]) <= 1e-4f32
+                pi = pi + 1u64
+            }
+            let ni = 0u64
+            while ni < out.normals.len() {
+                let n = out.normals[ni]
+                assert evt_is_unit(n, 1e-4f32)
+                assert n[2u64] > 0.99f32
+                ni = ni + 1u64
+            }
+            if lim {
+                assert evt_close3(out.positions[0u64], [0.1640625f32, 0.1640625f32, 0.0f32], 2e-5f32)
+            }
+            lim_i = lim_i + 1u64
+        }
+        li = li + 1u64
+    }
+    let kc_stack = Vec.with_capacity<Modifier>(1u64)
+    kc_stack.push(evt_subsurf_mod(2u32, true, false))
+    let kc_out = evaluate_cpu(quad, kc_stack.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(kc_out.positions[0u64], [0.0f32, 0.0f32, 0.0f32], 2e-5f32)
+    assert evt_close3(kc_out.positions[16u64], [0.25f32, 0.25f32, 0.0f32], 2e-5f32)
+}
+
+priv fn evt_check_eval_cpu_address_overflow() {
+    let stack = Vec.new<Modifier>()
+    let rejected = try {
+        let _ = evaluate_cpu(evt_quad(), stack.view_of(), 268435457u64, std.u64.MAX)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert rejected
+}
+
+priv fn evt_check_interpolate_reject() fails { Error } {
+    let (pass, _out) = subdiv_build(evt_quad(), 1u32, false, false)?
+    let empty = Vec.new<f32>()
+    let rejected_empty = try {
+        let _ = pass.interpolate_points(empty.view_of(), std.u64.MAX)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert rejected_empty
+    let values = Vec.filled<f32>(13u64, 0.0f32)
+    let rejected_shape = try {
+        let _ = pass.interpolate_points(values.view_of(), 3u64)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert rejected_shape
+}
+
+priv fn evt_check_packed_pass_guards() {
+    let data = Vec.with_capacity<u32>(3u64)
+    data.push(1u32)
+    data.push(0u32)
+    data.push(0u32)
+    let pass = Pass {
+        kernel: .DisplaceAxis
+        data: move data
+        count: 1u64
+        repeats: 1u64
+    }
+    let shrink_rejected = try {
+        let _ = shrink_add_transform(mut pass)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert shrink_rejected
+    assert pass.kernel is .DisplaceAxis
+    let spaces = Vec.new<Mat4>()
+    let palette_rejected = try {
+        let _ = armature_palette_new(mut pass, spaces.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert palette_rejected
+    assert pass.kernel is .DisplaceAxis
+}
+
+test "math f32_next_up f32_next_down order_key extent_2d and Mat4" {
+    evt_check_math()
+}
+
+test "space TargetSpace preserves BLI bit patterns" {
+    evt_check_space()
+}
+
+test "plan compile accepts long batches high subdiv smooth repeats and fans" {
+    let ok = try {
+        evt_check_plan_compile()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "subdiv exact cube tri quad limit and keep_corners topology" {
+    let ok = try {
+        evt_check_subdiv_basic()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "subdiv loose edges repeated vertices and rejected topology" {
+    let ok = try {
+        evt_check_subdiv_loose_and_reject()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "subdiv attributes interpolate faces and corners" {
+    let ok = try {
+        evt_check_subdiv_attrs()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "subdiv ptex key u16 covers level 9 resolution 513" {
+    let ok = try {
+        evt_check_ptex_key()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "armature validation packing rigid tolerance pack and palette" {
+    let ok = try {
+        evt_check_armature_pack()?
+        evt_check_armature_rigid()?
+        evt_check_armature_palette()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "normals validation packing weight factors and rejection" {
+    let ok = try {
+        evt_check_normals_packing()?
+        evt_check_normals_reject()
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "shrink validation packing and invalid inputs" {
+    let ok = try {
+        evt_check_shrink()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "smooth validation packing and invalid inputs" {
+    let ok = try {
+        evt_check_smooth()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "overlap cpu pairs touching sorted and cpu sim parity" {
+    let ok = try {
+        evt_check_overlap_cpu()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "evaluate_cpu hardware stack LBS and DQ" {
+    let ok = try {
+        evt_check_eval_cpu_hardware()?
+        evt_check_eval_cpu_lbs()?
+        evt_check_eval_cpu_dq()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "evaluate_cpu smooth shrinkwrap weighted normals and subdiv" {
+    let ok = try {
+        evt_check_eval_cpu_smooth()?
+        evt_check_eval_cpu_shrink()?
+        evt_check_eval_cpu_normals()?
+        evt_check_eval_cpu_subdiv()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "evaluate_cpu rejects scalar addressing overflow without allocating" {
+    evt_check_eval_cpu_address_overflow()
+}
+
+test "subdiv interpolate_points rejects malformed component shapes" {
+    let ok = try {
+        evt_check_interpolate_reject()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+test "packed pass helpers reject mismatched kernels without trapping" {
+    evt_check_packed_pass_guards()
+}
+
+test "sim evaluator rejects evaluate without hardware adapter" {
+    provide { graphics.gpu.Gpu.Sim } {
+        let rejected = try {
+            let stack = Vec.new<Modifier>()
+            let _ = evaluate(evt_quad(), stack.view_of(), 1u64, DEFAULT_BUDGET)?
+            false
+        } catch {
+            Error { .. } => true
+        }
+        assert rejected
+        let stack_cpu = Vec.new<Modifier>()
+        let cpu_out = evaluate_cpu(evt_quad(), stack_cpu.view_of(), 1u64, DEFAULT_BUDGET) ?? Output {
+            positions: Vec.new<[f32; 3]>()
+            normals: Vec.new<[f32; 3]>()
+            faces: Vec.new<Vec<u32>>()
+            adapter: ""
+        }
+        assert cpu_out.positions.len() == 4u64
+    }
+}
+
+priv fn evt_fnv_u32(h: u64, v: u32) -> u64 {
+    let hh = h
+    let b = 0u32
+    while b < 4u32 {
+        let byte = (v >> (b * 8u32)) & 0xffu32
+        hh = (hh ^ byte.to_u64()).wrapping_mul(evt_FNV_PRIME)
+        b = b + 1u32
+    }
+    hh
+}
+
+priv fn evt_topology_hash(faces: [Vec<u32>]) -> u64 {
+    let h = evt_FNV_OFFSET
+    let off = 0u32
+    h = evt_fnv_u32(h, off)
+    let i = 0u64
+    while i < faces.len() {
+        off = off.wrapping_add(faces[i].len().to_u32())
+        h = evt_fnv_u32(h, off)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < faces.len() {
+        let face = faces[i]
+        let ci = 0u64
+        while ci < face.len() {
+            h = evt_fnv_u32(h, face[ci])
+            ci = ci + 1u64
+        }
+        i = i + 1u64
+    }
+    h
+}
+
+priv fn evt_check_parity(mesh: Mesh, stack: [Modifier], frames: u64) needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu_out = evaluate_cpu(mesh, stack, frames, DEFAULT_BUDGET)?
+    let gpu_out = evaluate(mesh, stack, frames, DEFAULT_BUDGET)?
+    assert cpu_out.positions.len() == gpu_out.positions.len()
+    assert cpu_out.normals.len() == gpu_out.normals.len()
+    assert cpu_out.faces.len() == gpu_out.faces.len()
+    let tol = 1e-5f32
+    let pi = 0u64
+    while pi < cpu_out.positions.len() {
+        let a = cpu_out.positions[pi]
+        let b = gpu_out.positions[pi]
+        let ok = std.f32.abs(a[0u64] - b[0u64]) <= tol
+            && std.f32.abs(a[1u64] - b[1u64]) <= tol
+            && std.f32.abs(a[2u64] - b[2u64]) <= tol
+        if !ok {
+            fail err("CPU/GPU position parity mismatch")
+        }
+        pi = pi + 1u64
+    }
+    let ni = 0u64
+    while ni < cpu_out.normals.len() {
+        let a = cpu_out.normals[ni]
+        let b = gpu_out.normals[ni]
+        let ok = std.f32.abs(a[0u64] - b[0u64]) <= tol
+            && std.f32.abs(a[1u64] - b[1u64]) <= tol
+            && std.f32.abs(a[2u64] - b[2u64]) <= tol
+        if !ok {
+            fail err("CPU/GPU normal parity mismatch")
+        }
+        ni = ni + 1u64
+    }
+    let fi = 0u64
+    while fi < cpu_out.faces.len() {
+        let fa = cpu_out.faces[fi]
+        let fb = gpu_out.faces[fi]
+        assert fa.len() == fb.len()
+        let ci = 0u64
+        while ci < fa.len() {
+            assert fa[ci] == fb[ci]
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+}
+
+priv fn evt_owned_new_ok(mesh: Mesh, stack: [Modifier], budget: u64) -> bool needs { graphics.gpu.Gpu } {
+    let ok = try {
+        let r = OwnedResident.new(mesh, stack, budget)?
+        r.destroy()
+        true
+    } catch {
+        Error { .. } => false
+    }
+    ok
+}
+
+priv fn evt_runner_run(
+    mut runner: graphics.dispatch.gpu.Runner,
+    list: graphics.dispatch.List
+) needs { graphics.gpu.Gpu } fails { Error } {
+    let outcome: Result<(), Error> = try {
+        runner.run(list)?
+        .Ok(())
+    } catch {
+        graphics.dispatch.Error { .. } => .Err(err("dispatch error"))
+        graphics.dispatch.gpu.Error { .. } => .Err(err("GPU dispatch error"))
+    }
+    outcome?
+}
+
+priv fn evt_runner_read_range(
+    runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    offset: u64,
+    size: u64
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    let outcome: Result<Vec<u32>, Error> = try {
+        let words = runner.read_range(name, offset, size)?
+        .Ok(move words)
+    } catch {
+        graphics.dispatch.gpu.Error { .. } => .Err(err("runner read failed"))
+    }
+    outcome?
+}
+
+priv fn evt_res_stack() -> Vec<Modifier> {
+    let stack = Vec.with_capacity<Modifier>(2u64)
+    let tris = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    tris.push([
+        [0.0f32, 0.0f32, 0.0f32],
+        [16.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 16.0f32, 0.0f32]
+    ])
+    stack.push(evt_shrink_mod(tris, 0.1f32))
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(3u64)
+    weights.push(evt_w1(0u32, 1.0f32))
+    weights.push(evt_w1(0u32, 1.0f32))
+    weights.push(evt_w1(0u32, 1.0f32))
+    let poses = evt_frames1(Mat4.IDENTITY)
+    let rig = Vec.with_capacity<Mat4>(1u64)
+    rig.push(Mat4.IDENTITY)
+    stack.push(evt_armature_mod(weights, poses, rig, true))
+    stack
+}
+
+priv fn evt_res_pose(bone: Mat4, rig: Mat4, target_mesh: Mat4) -> Pose {
+    let arms = Vec.with_capacity<(Vec<Mat4>, Mat4)>(1u64)
+    let bones = Vec.with_capacity<Mat4>(1u64)
+    bones.push(bone)
+    arms.push((move bones, rig))
+    let targets = Vec.with_capacity<TargetSpace>(1u64)
+    targets.push(TargetSpace.from_mat4(target_mesh))
+    Pose { armatures: move arms, targets: move targets }
+}
+
+priv fn evt_arm_quad_stack(preserve: bool) -> Vec<Modifier> {
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+    let i = 0u64
+    while i < 4u64 {
+        weights.push(evt_w1(0u32, 1.0f32))
+        i = i + 1u64
+    }
+    let poses = evt_frames2(Mat4.IDENTITY, Mat4.from_rotation_z(0.3f32))
+    let stack = Vec.with_capacity<Modifier>(1u64)
+    stack.push(evt_armature_mod(weights, poses, Vec.new<Mat4>(), preserve))
+    stack
+}
+
+priv fn evt_gpu_hardware_evaluator() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_quad()
+    let stack = evt_hardware_stack()
+    let out = evaluate(mesh, stack.view_of(), 2u64, DEFAULT_BUDGET)?
+    assert out.positions.len() == 50u64
+    assert out.normals.len() == 50u64
+    assert out.faces.len() == 16u64
+    let p0 = out.positions[0u64]
+    let p25 = out.positions[25u64]
+    assert std.f32.abs(p0[0u64] - p25[0u64]) > 1e-4f32 || std.f32.abs(p0[1u64] - p25[1u64]) > 1e-4f32
+    let pi = 0u64
+    while pi < out.positions.len() {
+        let p = out.positions[pi]
+        assert std.f32.abs(p[2u64] - 1.125f32) < 1e-5f32
+        pi = pi + 1u64
+    }
+    let ni = 0u64
+    while ni < out.normals.len() {
+        let n = out.normals[ni]
+        assert std.f32.abs(n[2u64] - 1.0f32) < 1e-5f32
+        ni = ni + 1u64
+    }
+    let ev = Evaluator.new(mesh, stack.view_of(), 2u64, DEFAULT_BUDGET)?
+    defer ev.destroy()
+    assert ev.bytes() > 0u64
+    let run_out = ev.run()?
+    let f0 = ev.run_frame(0u32)?
+    let f1 = ev.run_frame(1u32)?
+    assert run_out.positions.len() == 50u64
+    assert f0.positions.len() == 25u64 && f1.positions.len() == 25u64
+    assert f0.faces.len() == 16u64 && f1.faces.len() == 16u64
+    let i = 0u64
+    while i < 25u64 {
+        assert evt_close3(f0.positions[i], run_out.positions[i], 1e-5f32)
+        assert evt_close3(f1.positions[i], run_out.positions[25u64 + i], 1e-5f32)
+        assert evt_close3(f0.normals[i], run_out.normals[i], 1e-5f32)
+        assert evt_close3(f1.normals[i], run_out.normals[25u64 + i], 1e-5f32)
+        assert evt_close3(run_out.positions[i], out.positions[i], 1e-5f32)
+        i = i + 1u64
+    }
+}
+
+priv fn evt_gpu_parity_cases() needs { graphics.gpu.Gpu } fails { Error } {
+    let hw = evt_hardware_stack()
+    evt_check_parity(evt_quad(), hw.view_of(), 2u64)?
+    let lbs = evt_arm_quad_stack(false)
+    evt_check_parity(evt_quad(), lbs.view_of(), 2u64)?
+    let dq = evt_arm_quad_stack(true)
+    evt_check_parity(evt_quad(), dq.view_of(), 2u64)?
+
+    let cube = evt_cube()
+    let stack_displace_axis = Vec.with_capacity<Modifier>(1u64)
+    stack_displace_axis.push(evt_displace_axis_mod([0.25f32, -0.5f32, 0.75f32], 0.4f32))
+    evt_check_parity(cube, stack_displace_axis.view_of(), 1u64)?
+    let stack_displace_normal = Vec.with_capacity<Modifier>(1u64)
+    stack_displace_normal.push(evt_displace_normal_mod(0.2f32))
+    evt_check_parity(cube, stack_displace_normal.view_of(), 1u64)?
+
+    // The cube spans z = -1 and z = +1; a target plane at z = 0.25 puts vertices
+    // on both sides while staying away from the zero-distance discontinuity at z = 1.
+    let targets = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    targets.push([
+        [-5.0f32, -5.0f32, 0.25f32],
+        [5.0f32, -5.0f32, 0.25f32],
+        [0.0f32, 5.0f32, 0.25f32]
+    ])
+    let offsets = [0.0f32, 0.1f32, -0.1f32]
+    let oi = 0u64
+    while oi < 3u64 {
+        let st = Vec.with_capacity<Modifier>(1u64)
+        st.push(evt_shrink_mod(targets, offsets[oi]))
+        evt_check_parity(cube, st.view_of(), 1u64)?
+        oi = oi + 1u64
+    }
+    let coplanar = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    coplanar.push([
+        [-5.0f32, -5.0f32, 1.0f32],
+        [5.0f32, -5.0f32, 1.0f32],
+        [0.0f32, 5.0f32, 1.0f32]
+    ])
+    let st_coplanar = Vec.with_capacity<Modifier>(1u64)
+    st_coplanar.push(evt_shrink_mod(coplanar, 0.0f32))
+    evt_check_parity(cube, st_coplanar.view_of(), 1u64)?
+
+    let grid = evt_grid4()
+    let st_plain = Vec.with_capacity<Modifier>(1u64)
+    st_plain.push(evt_smooth_mod(0.5f32, 2u32, [true, true, true], false, false))
+    evt_check_parity(grid, st_plain.view_of(), 1u64)?
+    let st_xz = Vec.with_capacity<Modifier>(1u64)
+    st_xz.push(evt_smooth_mod(0.4f32, 3u32, [true, false, true], false, false))
+    evt_check_parity(grid, st_xz.view_of(), 1u64)?
+    let st_corr = Vec.with_capacity<Modifier>(1u64)
+    st_corr.push(evt_smooth_mod(0.5f32, 2u32, [true, true, true], true, false))
+    evt_check_parity(grid, st_corr.view_of(), 1u64)?
+    let st_only = Vec.with_capacity<Modifier>(1u64)
+    st_only.push(evt_smooth_mod(0.5f32, 2u32, [true, true, true], true, true))
+    evt_check_parity(grid, st_only.view_of(), 1u64)?
+
+    let quad = evt_quad()
+    let st_s1 = Vec.with_capacity<Modifier>(1u64)
+    st_s1.push(evt_subsurf_mod(1u32, false, false))
+    evt_check_parity(quad, st_s1.view_of(), 1u64)?
+    let st_s2 = Vec.with_capacity<Modifier>(1u64)
+    st_s2.push(evt_subsurf_mod(2u32, false, true))
+    evt_check_parity(quad, st_s2.view_of(), 1u64)?
+    let st_s3 = Vec.with_capacity<Modifier>(1u64)
+    st_s3.push(evt_subsurf_mod(2u32, true, false))
+    evt_check_parity(quad, st_s3.view_of(), 1u64)?
+
+    let wedge = evt_wedge_ps()
+    let st_w1 = Vec.with_capacity<Modifier>(1u64)
+    st_w1.push(evt_weighted_mod(1u32, 0.01f32, 0u32))
+    evt_check_parity(wedge, st_w1.view_of(), 1u64)?
+    let st_w100 = Vec.with_capacity<Modifier>(1u64)
+    st_w100.push(evt_weighted_mod(100u32, 0.01f32, 0u32))
+    evt_check_parity(wedge, st_w100.view_of(), 1u64)?
+    let st_wm1 = Vec.with_capacity<Modifier>(1u64)
+    st_wm1.push(evt_weighted_mod(50u32, 0.01f32, 1u32))
+    evt_check_parity(evt_tri(), st_wm1.view_of(), 1u64)?
+    let st_wm2 = Vec.with_capacity<Modifier>(1u64)
+    st_wm2.push(evt_weighted_mod(50u32, 0.01f32, 2u32))
+    evt_check_parity(evt_cube(), st_wm2.view_of(), 1u64)?
+}
+
+priv fn evt_tetra_volume(positions: [[f32; 3]]) -> f32 {
+    let p0 = positions[0u64]
+    let p1 = positions[1u64]
+    let p2 = positions[2u64]
+    let p3 = positions[3u64]
+    let ax = p1[0u64] - p0[0u64]
+    let ay = p1[1u64] - p0[1u64]
+    let az = p1[2u64] - p0[2u64]
+    let bx = p2[0u64] - p0[0u64]
+    let by = p2[1u64] - p0[1u64]
+    let bz = p2[2u64] - p0[2u64]
+    let cx = p3[0u64] - p0[0u64]
+    let cy = p3[1u64] - p0[1u64]
+    let cz = p3[2u64] - p0[2u64]
+    let crx = by * cz - bz * cy
+    let cry = bz * cx - bx * cz
+    let crz = bx * cy - by * cx
+    (ax * crx + ay * cry + az * crz) / 6.0f32
+}
+
+priv fn evt_gpu_p1_weighted_normals() needs { graphics.gpu.Gpu } fails { Error } {
+    let wedge = evt_wedge_ps()
+    let st100 = Vec.with_capacity<Modifier>(1u64)
+    st100.push(evt_weighted_mod(100u32, 0.01f32, 0u32))
+    let o100 = evaluate(wedge, st100.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(o100.normals[0u64], [0.0f32, 0.0f32, 1.0f32], 1e-4f32)
+    let st1 = Vec.with_capacity<Modifier>(1u64)
+    st1.push(evt_weighted_mod(1u32, 0.01f32, 0u32))
+    let o1 = evaluate(wedge, st1.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(o1.normals[0u64], [0.0f32, 1.0f32, 1.0f32 / 4095.875f32], 1e-5f32)
+    assert evt_is_unit(o1.normals[0u64], 1e-4f32)
+
+    let cube = evt_cube()
+    let mode = 0u32
+    while mode < 3u32 {
+        let st = Vec.with_capacity<Modifier>(1u64)
+        st.push(evt_weighted_mod(50u32, 0.01f32, mode))
+        let o = evaluate(cube, st.view_of(), 1u64, DEFAULT_BUDGET)?
+        let vi = 0u64
+        while vi < 8u64 {
+            let n = o.normals[vi]
+            let p = cube.positions[vi]
+            assert evt_is_unit(n, 1e-4f32)
+            let d = n[0u64] * p[0u64] + n[1u64] * p[1u64] + n[2u64] * p[2u64]
+            assert d > 0.1f32
+            vi = vi + 1u64
+        }
+        mode = mode + 1u32
+    }
+    let rot = Mat4.from_rotation_z(0.4f32)
+    let rot_cube = evt_transform_mesh(cube, rot)
+    let st_rot = Vec.with_capacity<Modifier>(1u64)
+    st_rot.push(evt_weighted_mod(50u32, 0.01f32, 2u32))
+    let base = evaluate(cube, st_rot.view_of(), 1u64, DEFAULT_BUDGET)?
+    let turned = evaluate(rot_cube, st_rot.view_of(), 1u64, DEFAULT_BUDGET)?
+    let ri = 0u64
+    while ri < 8u64 {
+        let rn = Mat4.transform_vector3(rot, Vec3.from_array(base.normals[ri]))
+        let expected = [rn.x, rn.y, rn.z]
+        assert evt_close3(turned.normals[ri], expected, 1e-4f32)
+        ri = ri + 1u64
+    }
+}
+
+priv fn evt_gpu_p2_lbs() needs { graphics.gpu.Gpu } fails { Error } {
+    let w1 = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w1.push(evt_w1(0u32, 1.0f32))
+    let st1 = evt_arm_stack(
+        w1,
+        evt_frames1(Mat4.from_translation(Vec3.new(10.0f32, -4.0f32, 0.5f32))),
+        false
+    )
+    let o1 = evaluate(evt_point_mesh([1.0f32, 2.0f32, 3.0f32]), st1.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(o1.positions[0u64], [11.0f32, -2.0f32, 3.5f32], 1e-5f32)
+
+    let w2 = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    let pair = Vec.with_capacity<(u32, f32)>(2u64)
+    pair.push((0u32, 0.25f32))
+    pair.push((1u32, 0.75f32))
+    w2.push(pair)
+    let pf = Vec.with_capacity<Mat4>(2u64)
+    pf.push(Mat4.from_translation(Vec3.new(10.0f32, 0.0f32, 0.0f32)))
+    pf.push(Mat4.from_translation(Vec3.new(20.0f32, 0.0f32, 0.0f32)))
+    let poses = Vec.with_capacity<Vec<Mat4>>(1u64)
+    poses.push(pf)
+    let st2 = evt_arm_stack(w2, poses, false)
+    let o2 = evaluate(evt_point_mesh([0.0f32, 0.0f32, 0.0f32]), st2.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(o2.positions[0u64], [17.5f32, 0.0f32, 0.0f32], 1e-5f32)
+
+    let w_small = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w_small.push(evt_w1(0u32, 0.00005f32))
+    let st_small = evt_arm_stack(
+        w_small,
+        evt_frames1(Mat4.from_translation(Vec3.new(10.0f32, 0.0f32, 0.0f32))),
+        false
+    )
+    let os = evaluate(evt_point_mesh([1.0f32, 1.0f32, 1.0f32]), st_small.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(os.positions[0u64], [1.0f32, 1.0f32, 1.0f32], 1e-6f32)
+    let w_big = Vec.with_capacity<Vec<(u32, f32)>>(1u64)
+    w_big.push(evt_w1(0u32, 0.0002f32))
+    let st_big = evt_arm_stack(
+        w_big,
+        evt_frames1(Mat4.from_translation(Vec3.new(10.0f32, 0.0f32, 0.0f32))),
+        false
+    )
+    let ob = evaluate(evt_point_mesh([0.0f32, 0.0f32, 0.0f32]), st_big.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(ob.positions[0u64], [10.0f32, 0.0f32, 0.0f32], 1e-5f32)
+}
+
+priv fn evt_gpu_p3_dq() needs { graphics.gpu.Gpu } fails { Error } {
+    let tetra = evt_tetra()
+    let w_one = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+    let ti = 0u64
+    while ti < 4u64 {
+        w_one.push(evt_w1(0u32, 1.0f32))
+        ti = ti + 1u64
+    }
+    let rigid = Mat4.from_translation(Vec3.new(2.0f32, 3.0f32, -1.0f32))
+        .mul(Mat4.from_rotation_z(std.f32.PI / 2.0f32))
+    let st_rigid = evt_arm_stack(w_one, evt_frames1(rigid), true)
+    let o_rigid = evaluate(tetra, st_rigid.view_of(), 1u64, DEFAULT_BUDGET)?
+    let vi = 0u64
+    while vi < 4u64 {
+        let p = tetra.positions[vi]
+        let e = rigid.transform_point3(Vec3.from_array(p))
+        assert evt_close3(o_rigid.positions[vi], [e.x, e.y, e.z], 1e-5f32)
+        vi = vi + 1u64
+    }
+
+    let theta = std.f32.PI / 3.0f32
+    let theta_cos = std.f32.cos(theta)
+    let w_pair = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+    let wi = 0u64
+    while wi < 4u64 {
+        let pair = Vec.with_capacity<(u32, f32)>(2u64)
+        pair.push((0u32, 0.5f32))
+        pair.push((1u32, 0.5f32))
+        w_pair.push(pair)
+        wi = wi + 1u64
+    }
+    let pf = Vec.with_capacity<Mat4>(2u64)
+    pf.push(Mat4.from_rotation_z(theta))
+    pf.push(Mat4.from_rotation_z(-theta))
+    let poses = Vec.with_capacity<Vec<Mat4>>(1u64)
+    poses.push(pf)
+    let st_lbs = evt_arm_stack(w_pair, poses, false)
+    let st_dq = evt_arm_stack(w_pair, poses, true)
+    let o_lbs = evaluate(tetra, st_lbs.view_of(), 1u64, DEFAULT_BUDGET)?
+    let o_dq = evaluate(tetra, st_dq.view_of(), 1u64, DEFAULT_BUDGET)?
+    assert evt_close3(o_lbs.positions[1u64], [theta_cos, 0.0f32, 0.0f32], 1e-4f32)
+    assert evt_close3(o_dq.positions[1u64], [1.0f32, 0.0f32, 0.0f32], 1e-4f32)
+    let rest_vol = evt_tetra_volume(tetra.positions.view_of())
+    let lbs_vol = evt_tetra_volume(o_lbs.positions.view_of())
+    let dq_vol = evt_tetra_volume(o_dq.positions.view_of())
+    assert std.f32.abs(rest_vol) > 1e-6f32
+    let lbs_ratio = std.f32.abs(lbs_vol / rest_vol)
+    let dq_ratio = std.f32.abs(dq_vol / rest_vol)
+    assert std.f32.abs(lbs_ratio - theta_cos * theta_cos) < 1e-4f32
+    assert std.f32.abs(dq_ratio - 1.0f32) < 1e-4f32
+}
+
+priv fn evt_gpu_p4_shrink() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_shrink_points_mesh()
+    let plane = evt_plane_tri()
+    let offsets = [0.0f32, 0.5f32, -0.25f32]
+    let k = 0u64
+    while k < 3u64 {
+        let st = Vec.with_capacity<Modifier>(1u64)
+        st.push(evt_shrink_mod(plane, offsets[k]))
+        let out = evaluate(mesh, st.view_of(), 1u64, DEFAULT_BUDGET)?
+        if k == 0u64 {
+            assert evt_close3(out.positions[0u64], [0.25f32, 0.25f32, 0.0f32], 1e-5f32)
+            assert evt_close3(out.positions[1u64], [0.0f32, 0.0f32, 0.0f32], 1e-5f32)
+            assert evt_close3(out.positions[2u64], [0.5f32, 0.0f32, 0.0f32], 1e-5f32)
+            assert evt_close3(out.positions[3u64], [0.2f32, 0.3f32, 0.0f32], 1e-5f32)
+        } else {
+            if k == 1u64 {
+                assert evt_close3(out.positions[0u64], [0.25f32, 0.25f32, 0.5f32], 1e-5f32)
+            } else {
+                assert evt_close3(out.positions[0u64], [0.25f32, 0.25f32, -0.25f32], 1e-5f32)
+            }
+            assert evt_close3(out.positions[3u64], [0.2f32, 0.3f32, 0.0f32], 1e-5f32)
+        }
+        k = k + 1u64
+    }
+}
+
+priv fn evt_gpu_p5_subsurf() needs { graphics.gpu.Gpu } fails { Error } {
+    let quad = evt_quad()
+    let levels = [1u32, 2u32, 3u32]
+    let li = 0u64
+    while li < 3u64 {
+        let lev = levels[li]
+        let res = (1u64 << lev.to_u64()) + 1u64
+        let fcount = 1u64 << (2u32 * lev).to_u64()
+        let lim_i = 0u64
+        while lim_i < 2u64 {
+            let lim = lim_i == 1u64
+            let st = Vec.with_capacity<Modifier>(1u64)
+            st.push(evt_subsurf_mod(lev, false, lim))
+            let out = evaluate(quad, st.view_of(), 1u64, DEFAULT_BUDGET)?
+            assert out.positions.len() == res * res
+            assert out.faces.len() == fcount
+            assert out.normals.len() == res * res
+            let sx = 0.0f32
+            let sy = 0.0f32
+            let pi = 0u64
+            while pi < out.positions.len() {
+                let p = out.positions[pi]
+                assert std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+                assert p[0u64] >= -1e-4f32 && p[0u64] <= 1.0001f32
+                assert p[1u64] >= -1e-4f32 && p[1u64] <= 1.0001f32
+                assert std.f32.abs(p[2u64]) <= 1e-4f32
+                sx = sx + p[0u64]
+                sy = sy + p[1u64]
+                pi = pi + 1u64
+            }
+            let cnt = out.positions.len().to_f32()
+            assert std.f32.abs(sx / cnt - 0.5f32) < 1e-4f32
+            assert std.f32.abs(sy / cnt - 0.5f32) < 1e-4f32
+            let ni = 0u64
+            while ni < out.normals.len() {
+                let n = out.normals[ni]
+                assert evt_is_unit(n, 1e-4f32)
+                assert n[2u64] > 0.99f32
+                ni = ni + 1u64
+            }
+            if !lim {
+                let rot = Mat4.from_rotation_x(0.3f32).mul(Mat4.from_rotation_z(0.4f32))
+                let rigid = Mat4.from_translation(Vec3.new(0.3f32, -0.2f32, 0.1f32)).mul(rot)
+                let moved = evt_transform_mesh(quad, rigid)
+                let out_m = evaluate(moved, st.view_of(), 1u64, DEFAULT_BUDGET)?
+                let mi = 0u64
+                while mi < out.positions.len() {
+                    let expected = Mat4.transform_point3(rigid, Vec3.from_array(out.positions[mi]))
+                    assert evt_close3(out_m.positions[mi], [expected.x, expected.y, expected.z], 2e-4f32)
+                    let rn = Mat4.transform_vector3(rot, Vec3.from_array(out.normals[mi]))
+                    assert evt_close3(out_m.normals[mi], [rn.x, rn.y, rn.z], 1e-4f32)
+                    mi = mi + 1u64
+                }
+            }
+            lim_i = lim_i + 1u64
+        }
+        li = li + 1u64
+    }
+}
+
+priv fn evt_gpu_p6_determinism() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_quad()
+    let stack = evt_hardware_stack()
+    let a = evaluate(mesh, stack.view_of(), 2u64, DEFAULT_BUDGET)?
+    let b = evaluate(mesh, stack.view_of(), 2u64, DEFAULT_BUDGET)?
+    assert a.positions.len() == b.positions.len()
+    assert a.normals.len() == b.normals.len()
+    let pi = 0u64
+    while pi < a.positions.len() {
+        assert std.f32.to_bits(a.positions[pi][0u64]) == std.f32.to_bits(b.positions[pi][0u64])
+        assert std.f32.to_bits(a.positions[pi][1u64]) == std.f32.to_bits(b.positions[pi][1u64])
+        assert std.f32.to_bits(a.positions[pi][2u64]) == std.f32.to_bits(b.positions[pi][2u64])
+        pi = pi + 1u64
+    }
+    let ni = 0u64
+    while ni < a.normals.len() {
+        assert std.f32.to_bits(a.normals[ni][0u64]) == std.f32.to_bits(b.normals[ni][0u64])
+        assert std.f32.to_bits(a.normals[ni][1u64]) == std.f32.to_bits(b.normals[ni][1u64])
+        assert std.f32.to_bits(a.normals[ni][2u64]) == std.f32.to_bits(b.normals[ni][2u64])
+        ni = ni + 1u64
+    }
+    let ev = Evaluator.new(mesh, stack.view_of(), 2u64, DEFAULT_BUDGET)?
+    defer ev.destroy()
+    let r0 = ev.run()?
+    let r1 = ev.run()?
+    let ri = 0u64
+    while ri < a.positions.len() {
+        assert std.f32.to_bits(r0.positions[ri][0u64]) == std.f32.to_bits(a.positions[ri][0u64])
+        assert std.f32.to_bits(r1.positions[ri][1u64]) == std.f32.to_bits(a.positions[ri][1u64])
+        ri = ri + 1u64
+    }
+}
+
+priv fn evt_gpu_p7_budget() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_quad()
+    let st = Vec.with_capacity<Modifier>(1u64)
+    st.push(evt_displace_axis_mod([0.0f32, 0.0f32, 1.0f32], 0.5f32))
+    let ev = Evaluator.new(mesh, st.view_of(), 1u64, DEFAULT_BUDGET)?
+    let bytes = ev.bytes()
+    ev.destroy()
+    assert bytes > 0u64
+    let tiny_failed = try {
+        let _ = evaluate(mesh, st.view_of(), 1u64, bytes - 1u64)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert tiny_failed
+    let out = evaluate(mesh, st.view_of(), 1u64, bytes)?
+    assert out.positions.len() == 4u64
+    let pi = 0u64
+    while pi < 4u64 {
+        assert std.f32.abs(out.positions[pi][2u64] - 0.5f32) < 1e-5f32
+        pi = pi + 1u64
+    }
+}
+
+priv fn evt_gpu_subdiv_level(
+    mesh: Mesh,
+    levels: u32,
+    budget: u64,
+    expected_hash: u64
+) needs { graphics.gpu.Gpu } fails { Error } {
+    let st = Vec.with_capacity<Modifier>(1u64)
+    st.push(evt_subsurf_mod(levels, false, false))
+    let out = evaluate(mesh, st.view_of(), 1u64, budget)?
+    let res = (1u64 << levels.to_u64()) + 1u64
+    let verts = res * res
+    let fcount = 1u64
+    let l = 0u32
+    while l < levels {
+        fcount = fcount * 4u64
+        l = l + 1u32
+    }
+    assert out.positions.len() == verts
+    assert out.normals.len() == verts
+    assert out.faces.len() == fcount
+    let pi = 0u64
+    while pi < out.positions.len() {
+        let p = out.positions[pi]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err("subdiv position not finite")
+        }
+        let n = out.normals[pi]
+        if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+            fail err("subdiv normal not finite")
+        }
+        if !evt_is_unit(n, 1e-4f32) {
+            fail err("subdiv normal not unit")
+        }
+        pi = pi + 1u64
+    }
+    let corners = 0u64
+    let fi = 0u64
+    while fi < out.faces.len() {
+        let flen = out.faces[fi].len()
+        if flen != 4u64 {
+            fail err("subdiv output face not a quad")
+        }
+        corners = corners + flen
+        fi = fi + 1u64
+    }
+    assert corners == fcount * 4u64
+    let h = evt_topology_hash(out.faces.view_of())
+    if expected_hash != 0u64 {
+        if h != expected_hash {
+            fail err("subdiv topology hash mismatch")
+        }
+    }
+}
+
+priv fn evt_gpu_subdiv_levels_1_to_8() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_quad_nonplanar()
+    let level = 1u32
+    while level <= 8u32 {
+        let expected = if level == 6u32 {
+            0x200ab4afb7a14ccdu64
+        } else {
+            if level == 7u32 {
+                0xcff2aa90ef64effcu64
+            } else {
+                if level == 8u32 { 0x2814c848d4a8ed81u64 } else { 0u64 }
+            }
+        }
+        evt_gpu_subdiv_level(mesh, level, DEFAULT_BUDGET, expected)?
+        level = level + 1u32
+    }
+}
+
+priv fn evt_gpu_subdiv_levels_9_to_11() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_quad_nonplanar()
+    let budget = 2147483648u64
+    evt_gpu_subdiv_level(mesh, 9u32, budget, 0x2bc161cb74073cedu64)?
+    evt_gpu_subdiv_level(mesh, 10u32, budget, 0xc43c3c06c660d6a5u64)?
+    evt_gpu_subdiv_level(mesh, 11u32, budget, 0x42159aee3dd60f4au64)?
+}
+
+priv fn evt_gpu_chunking() needs { graphics.gpu.Gpu } fails { Error } {
+    let tri = evt_tri()
+    let frames = 65540u64
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(3u64)
+    weights.push(evt_w1(0u32, 1.0f32))
+    weights.push(evt_w1(0u32, 1.0f32))
+    weights.push(evt_w1(0u32, 1.0f32))
+    let poses = Vec.with_capacity<Vec<Mat4>>(frames)
+    let fi = 0u64
+    while fi < frames {
+        let f = Vec.with_capacity<Mat4>(1u64)
+        f.push(Mat4.from_translation(Vec3.new(fi.to_f32(), 0.0f32, 0.0f32)))
+        poses.push(move f)
+        fi = fi + 1u64
+    }
+    let stack = Vec.with_capacity<Modifier>(1u64)
+    stack.push(evt_armature_mod(weights, poses, Vec.new<Mat4>(), false))
+    let out = evaluate(tri, stack.view_of(), frames, DEFAULT_BUDGET)?
+    assert out.positions.len() == frames * 3u64
+    assert out.normals.len() == frames * 3u64
+    assert out.faces.len() == 1u64
+    let f = 0u64
+    while f < frames {
+        let ff = f.to_f32()
+        let v0 = out.positions[f * 3u64]
+        let v1 = out.positions[f * 3u64 + 1u64]
+        let v2 = out.positions[f * 3u64 + 2u64]
+        if std.f32.abs(v0[0u64] - ff) > 1e-3f32 {
+            fail err("chunk frame x mismatch")
+        }
+        if std.f32.abs(v0[1u64]) > 1e-3f32 || std.f32.abs(v0[2u64]) > 1e-3f32 {
+            fail err("chunk frame yz mismatch")
+        }
+        if std.f32.abs(v1[0u64] - (ff + 1.0f32)) > 1e-3f32 {
+            fail err("chunk vertex 1 mismatch")
+        }
+        if std.f32.abs(v2[1u64] - 1.0f32) > 1e-3f32 {
+            fail err("chunk vertex 2 mismatch")
+        }
+        f = f + 1u64
+    }
+}
+
+priv fn evt_positions_close(a: [[f32; 3]], b: [[f32; 3]], tol: f32) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if !evt_close3(a[i], b[i], tol) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn evt_expected_resident_pose(
+    mesh: Mesh,
+    bone: Mat4,
+    rig: Mat4,
+    target_mesh: Mat4
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { Error } {
+    let inv = Mat4.inverse(target_mesh)
+    let local_pos = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i = 0u64
+    while i < mesh.positions.len() {
+        let q = inv.transform_point3(Vec3.from_array(mesh.positions[i]))
+        local_pos.push([q.x, q.y, q.z])
+        i = i + 1u64
+    }
+    let local_mesh = Mesh {
+        positions: move local_pos
+        faces: mesh.faces.clone()
+        edges: mesh.edges.clone()
+    }
+    let s_stack = Vec.with_capacity<Modifier>(1u64)
+    let tris = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    tris.push([
+        [0.0f32, 0.0f32, 0.0f32],
+        [16.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 16.0f32, 0.0f32]
+    ])
+    s_stack.push(evt_shrink_mod(tris, 0.1f32))
+    let shrunk = evaluate(local_mesh, s_stack.view_of(), 1u64, DEFAULT_BUDGET)?
+    let mapped = Vec.with_capacity<[f32; 3]>(shrunk.positions.len())
+    let k = 0u64
+    while k < shrunk.positions.len() {
+        let q = target_mesh.transform_point3(Vec3.from_array(shrunk.positions[k]))
+        mapped.push([q.x, q.y, q.z])
+        k = k + 1u64
+    }
+    let mapped_mesh = Mesh {
+        positions: move mapped
+        faces: mesh.faces.clone()
+        edges: mesh.edges.clone()
+    }
+    let a_stack = Vec.with_capacity<Modifier>(1u64)
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(3u64)
+    weights.push(evt_w1(0u32, 1.0f32))
+    weights.push(evt_w1(0u32, 1.0f32))
+    weights.push(evt_w1(0u32, 1.0f32))
+    let poses = evt_frames1(bone)
+    let rig_vec = Vec.with_capacity<Mat4>(1u64)
+    rig_vec.push(rig)
+    a_stack.push(evt_armature_mod(weights, poses, rig_vec, true))
+    let out = evaluate(mapped_mesh, a_stack.view_of(), 1u64, DEFAULT_BUDGET)?
+    out.positions
+}
+
+priv fn evt_gpu_resident_bytes() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_res_mesh()
+    let empty = Vec.new<Modifier>()
+    let fr = OwnedResident.new(mesh, empty.view_of(), DEFAULT_BUDGET)?
+    let static_bytes = fr.bytes()
+    assert static_bytes == 48u64
+    assert fr.len() == 3u64
+    assert !fr.is_empty()
+    assert fr.positions_bytes() == 48u64
+    assert fr.positions_name().len() > 0u64
+    let no_amb = match fr.ambiguity_status_name() {
+        .Some(n) => {
+            let _ = n
+            false
+        }
+        .None => true
+    }
+    assert no_amb
+    fr.destroy()
+    assert !evt_owned_new_ok(mesh, empty.view_of(), static_bytes - 1u64)
+    assert evt_owned_new_ok(mesh, empty.view_of(), static_bytes)
+
+    let stack = evt_res_stack()
+    let mr = OwnedResident.new(mesh, stack.view_of(), DEFAULT_BUDGET)?
+    let moving_bytes = mr.bytes()
+    assert moving_bytes > static_bytes
+    let has_amb = match mr.ambiguity_status_name() {
+        .Some(n) => n.len() > 0u64
+        .None => false
+    }
+    assert has_amb
+    mr.destroy()
+    assert !evt_owned_new_ok(mesh, stack.view_of(), moving_bytes - 1u64)
+    assert evt_owned_new_ok(mesh, stack.view_of(), moving_bytes)
+}
+
+priv fn evt_gpu_resident_poses() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_res_mesh()
+    let stack = evt_res_stack()
+    let resident = OwnedResident.new(mesh, stack.view_of(), DEFAULT_BUDGET)?
+    defer resident.destroy()
+    let id = Mat4.IDENTITY
+    let motion = evt_mat4(
+        [0.0f32, 0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [50.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let trans = Mat4.from_translation(Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    let scale2 = Mat4.from_scale(Vec3.splat(2.0f32))
+    let rz = evt_mat4(
+        [0.8f32, 0.6f32, 0.0f32, 0.0f32],
+        [-0.6f32, 0.8f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let ry = evt_mat4(
+        [0.8f32, 0.0f32, -0.6f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.6f32, 0.0f32, 0.8f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let e0 = evt_expected_resident_pose(mesh, id, id, id)?
+    resident.encode(evt_res_pose(id, id, id))?
+    let g0 = resident.read_positions()?
+    assert evt_positions_close(g0.view_of(), e0.view_of(), 1e-5f32)
+
+    let e1 = evt_expected_resident_pose(mesh, trans, scale2, motion)?
+    resident.encode(evt_res_pose(trans, scale2, motion))?
+    let g1 = resident.read_positions()?
+    assert evt_positions_close(g1.view_of(), e1.view_of(), 1e-5f32)
+
+    let e2 = evt_expected_resident_pose(mesh, rz, id, rz)?
+    resident.encode(evt_res_pose(rz, id, rz))?
+    let g2 = resident.read_positions()?
+    assert evt_positions_close(g2.view_of(), e2.view_of(), 1e-5f32)
+
+    let e3 = evt_expected_resident_pose(mesh, ry, id, id)?
+    resident.encode(evt_res_pose(ry, id, id))?
+    let g3 = resident.read_positions()?
+    assert evt_positions_close(g3.view_of(), e3.view_of(), 1e-5f32)
+
+    let before = resident.read_positions()?
+    let bad_target = try {
+        resident.encode(evt_res_pose(id, id, scale2))?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_target
+    let after1 = resident.read_positions()?
+    assert evt_positions_close(before.view_of(), after1.view_of(), 0.0f32)
+    let bad_bone = try {
+        resident.encode(evt_res_pose(scale2, id, id))?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_bone
+    let after2 = resident.read_positions()?
+    assert evt_positions_close(before.view_of(), after2.view_of(), 0.0f32)
+    let bad_count = try {
+        resident.encode(Pose.new())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_count
+    let after3 = resident.read_positions()?
+    assert evt_positions_close(before.view_of(), after3.view_of(), 0.0f32)
+}
+
+priv fn evt_gpu_resident_ambiguity() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_res_mesh()
+    let stack = evt_res_stack()
+    let resident = OwnedResident.new(mesh, stack.view_of(), DEFAULT_BUDGET)?
+    defer resident.destroy()
+    let id = Mat4.IDENTITY
+    let far = Mat4.from_translation(Vec3.new(0.0f32, 0.0f32, 100.0f32))
+    resident.encode(evt_res_pose(id, id, id))?
+    assert resident.read_ambiguity()? == 1u32
+    resident.encode(evt_res_pose(id, id, far))?
+    assert resident.read_ambiguity()? == 0u32
+    resident.encode(evt_res_pose(id, id, id))?
+    assert resident.read_ambiguity()? == 1u32
+    resident.encode_accumulating(evt_res_pose(id, id, far))?
+    assert resident.read_ambiguity()? == 1u32
+    resident.encode_accumulating(evt_res_pose(id, id, far))?
+    assert resident.read_ambiguity()? == 1u32
+    resident.encode(evt_res_pose(id, id, far))?
+    assert resident.read_ambiguity()? == 0u32
+}
+
+priv fn evt_gpu_resident_record() needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = evt_res_mesh()
+    let stack = evt_res_stack()
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let resident = Resident.new_with_runner(
+        mut runner,
+        mut cache,
+        "evt_res_record/",
+        mesh,
+        stack.view_of(),
+        DEFAULT_BUDGET
+    )?
+    assert Resident.len(resident) == 3u64
+    assert Resident.positions_bytes(resident) == 48u64
+    let id = Mat4.IDENTITY
+    let list = graphics.dispatch.List {}
+    Resident.record(resident, mut runner, mut list, evt_res_pose(id, id, id), true)?
+    let src_name = Resident.positions_name(resident)
+    let src_id = match list.find(src_name) {
+        .Some(rid) => rid
+        .None => fail err("missing resident positions resource")
+    }
+    let down_name = "evt_down_out"
+    let down_id = list.push(graphics.dispatch.Resource {
+        name: down_name.clone()
+        kind: .Buffer { size: 3u64 * 16u64 }
+        lifetime: .Persistent
+        seed: .Zero
+    })
+    let tab_name = "evt_down_tab"
+    let tab_id = list.push(graphics.dispatch.Resource {
+        name: tab_name.clone()
+        kind: .Buffer { size: 12u64 }
+        lifetime: .Persistent
+        seed: .Zero
+    })
+    let tab = Vec.with_capacity<u32>(3u64)
+    tab.push(std.f32.to_bits(0.0f32))
+    tab.push(std.f32.to_bits(0.0f32))
+    tab.push(std.f32.to_bits(5.0f32))
+    runner.write(tab_name, tab.view_of())
+    let caps = graphics.gpu.Gpu.capabilities()
+    let kcache = KernelCache.new()
+    let dk = ensure_kernel(mut runner, mut kcache, KernelKind.DisplaceAxis, caps)?
+    list.declare(move dk)
+    let bindings = Vec.with_capacity<graphics.dispatch.Binding>(3u64)
+    bindings.push(graphics.dispatch.Binding.read(0u32, 1u32, src_id))
+    bindings.push(graphics.dispatch.Binding.read_write(3u32, 16u32, down_id))
+    bindings.push(graphics.dispatch.Binding.read(0u32, 8u32, tab_id))
+    let params = Vec.with_capacity<u32>(4u64)
+    params.push(3u32)
+    params.push(3u32)
+    params.push(1u32)
+    params.push(0u32)
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: "eval.displace_axis"
+        extent: .Groups { x: 1u32, y: 1u32, z: 1u32 }
+        bindings: move bindings
+        params: .Some(graphics.dispatch.Params.Inline { words: move params })
+        barrier: true
+    })
+    evt_runner_run(mut runner, list)?
+    let resident_pos = Resident.read_positions(resident, runner)?
+    let down_words = evt_runner_read_range(runner, down_name, 0u64, 48u64)?
+    assert down_words.len() == 12u64
+    let di = 0u64
+    while di < 3u64 {
+        let gx = std.f32.from_bits(down_words[di * 4u64])
+        let gy = std.f32.from_bits(down_words[di * 4u64 + 1u64])
+        let gz = std.f32.from_bits(down_words[di * 4u64 + 2u64])
+        let gw = std.f32.from_bits(down_words[di * 4u64 + 3u64])
+        let p = resident_pos[di]
+        assert std.f32.abs(gx - p[0u64]) < 1e-4f32
+        assert std.f32.abs(gy - p[1u64]) < 1e-4f32
+        assert std.f32.abs(gz - (p[2u64] + 5.0f32)) < 1e-4f32
+        assert std.f32.abs(gw - 1.0f32) < 1e-5f32
+        di = di + 1u64
+    }
+    Resident.destroy(move resident, mut runner)
+}
+
+priv fn evt_gpu_resident_prefix_isolation() needs { graphics.gpu.Gpu } fails { Error } {
+    let id = Mat4.IDENTITY
+    let expected = evt_expected_resident_pose(evt_res_mesh(), id, id, id)?
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let stack = evt_res_stack()
+    let r1 = Resident.new_with_runner(
+        mut runner,
+        mut cache,
+        "res/1",
+        evt_res_mesh(),
+        stack.view_of(),
+        DEFAULT_BUDGET
+    )?
+    let r2 = Resident.new_with_runner(
+        mut runner,
+        mut cache,
+        "res/10",
+        evt_res_mesh(),
+        stack.view_of(),
+        DEFAULT_BUDGET
+    )?
+    Resident.encode(r2, mut runner, evt_res_pose(id, id, id))?
+    let before = Resident.read_positions(r2, runner)?
+    Resident.destroy(move r1, mut runner)
+    Resident.encode(r2, mut runner, evt_res_pose(id, id, id))?
+    let after = Resident.read_positions(r2, runner)?
+    assert evt_positions_close(after.view_of(), before.view_of(), 0.0f32)
+    assert evt_positions_close(after.view_of(), expected.view_of(), 1e-5f32)
+    Resident.destroy(move r2, mut runner)
+}
+
+priv fn evt_gpu_resident_uniform_budget() needs { graphics.gpu.Gpu } fails { Error } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let align_uniform = if caps.min_uniform_offset_align > 0u32 {
+        caps.min_uniform_offset_align.to_u64()
+    } else {
+        1u64
+    }
+    let ubo_align = std.num.max(graphics.gpu.UNIFORM_OFFSET_ALIGN, align_uniform)
+    let expected = 16u64 + 32u64 + 24u64 + (ubo_align + 16u64)
+    let stack = Vec.with_capacity<Modifier>(2u64)
+    stack.push(evt_displace_axis_mod([0.0f32, 0.0f32, 1.0f32], 0.5f32))
+    stack.push(evt_displace_axis_mod([0.0f32, 0.0f32, 1.0f32], 0.5f32))
+    let resident = OwnedResident.new(
+        evt_point_mesh([0.0f32, 0.0f32, 0.0f32]),
+        stack.view_of(),
+        expected
+    )?
+    let got = resident.bytes()
+    resident.destroy()
+    assert got == expected
+    assert !evt_owned_new_ok(
+        evt_point_mesh([0.0f32, 0.0f32, 0.0f32]),
+        stack.view_of(),
+        expected - 1u64
+    )
+}
+
+priv fn evt_gpu_overlap() needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let counts = [70u64, 256u64, 513u64, 4096u64, 4200u64]
+    let seeds = [7u64, 11u64, 9u64, 17u64, 23u64]
+    let ki = 0u64
+    while ki < 5u64 {
+        let bounds = evt_sample_bounds(counts[ki], seeds[ki])
+        let cpu = cpu_pairs(bounds.view_of())
+        let gpu = gpu_pairs_with_runner(mut runner, mut cache, bounds.view_of())?
+        assert evt_pairs_equal(cpu.view_of(), gpu.view_of())
+        if ki < 2u64 {
+            let pub_pairs = overlap_pairs(bounds.view_of())
+            assert evt_pairs_equal(cpu.view_of(), pub_pairs.view_of())
+        }
+        ki = ki + 1u64
+    }
+    let small = Vec.with_capacity<[[f32; 3]; 2]>(4u64)
+    small.push([[0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32]])
+    small.push([[1.0f32, 0.0f32, 0.0f32], [2.0f32, 1.0f32, 1.0f32]])
+    small.push([[2.0f32, 0.0f32, 0.0f32], [3.0f32, 1.0f32, 1.0f32]])
+    small.push([[0.5f32, 0.5f32, 0.5f32], [0.75f32, 0.75f32, 0.75f32]])
+    let small_gpu = overlap_pairs_with_runner(mut runner, mut cache, small.view_of())
+    let small_cpu = cpu_pairs(small.view_of())
+    assert evt_pairs_equal(small_gpu.view_of(), small_cpu.view_of())
+    assert small_gpu.len() == 3u64
+
+    let bad = evt_sample_bounds(70u64, 5u64)
+    let b0 = bad[0u64]
+    let lo0 = b0[0u64]
+    lo0[0u64] = std.f32.NAN
+    b0[0u64] = lo0
+    bad[0u64] = b0
+    let b1 = bad[1u64]
+    let hi1 = b1[1u64]
+    hi1[1u64] = std.f32.INFINITY
+    b1[1u64] = hi1
+    bad[1u64] = b1
+    let fallback = overlap_pairs_with_runner(mut runner, mut cache, bad.view_of())
+    let bad_cpu = cpu_pairs(bad.view_of())
+    assert evt_pairs_equal(fallback.view_of(), bad_cpu.view_of())
+}
+
+priv fn evt_run_gpu_suite() needs { graphics.gpu.Gpu } fails { Error } {
+    evt_gpu_hardware_evaluator()?
+    evt_gpu_parity_cases()?
+    evt_gpu_p1_weighted_normals()?
+    evt_gpu_p2_lbs()?
+    evt_gpu_p3_dq()?
+    evt_gpu_p4_shrink()?
+    evt_gpu_p5_subsurf()?
+    evt_gpu_p6_determinism()?
+    evt_gpu_p7_budget()?
+    evt_gpu_subdiv_levels_1_to_8()?
+    evt_gpu_chunking()?
+    evt_gpu_resident_bytes()?
+    evt_gpu_resident_poses()?
+    evt_gpu_resident_ambiguity()?
+    evt_gpu_resident_record()?
+    evt_gpu_resident_prefix_isolation()?
+    evt_gpu_resident_uniform_budget()?
+    evt_gpu_overlap()?
+}
+
+priv fn evt_gpu_suite_entry() needs { graphics.gpu.Gpu } {
+    let ok = try {
+        evt_run_gpu_suite()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+priv fn evt_run_subdiv_high_suite() needs { graphics.gpu.Gpu } fails { Error } {
+    evt_gpu_subdiv_levels_9_to_11()?
+}
+
+priv fn evt_subdiv_high_entry() needs { graphics.gpu.Gpu } {
+    let ok = try {
+        evt_run_subdiv_high_suite()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert ok
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu eval suite (Metal)" {
+    let require_gpu = provide { std.sys.SystemEnv } { evt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal } {
+        evt_gpu_suite_entry()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu eval suite (Vulkan linux)" {
+    let require_gpu = provide { std.sys.SystemEnv } { evt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            evt_gpu_suite_entry()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu eval suite (Vulkan windows)" {
+    let require_gpu = provide { std.sys.SystemEnv } { evt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            evt_gpu_suite_entry()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu eval subdiv levels 9 to 11 (Metal)" {
+    let require_gpu = provide { std.sys.SystemEnv } { evt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal } {
+        evt_subdiv_high_entry()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu eval subdiv levels 9 to 11 (Vulkan linux)" {
+    let require_gpu = provide { std.sys.SystemEnv } { evt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            evt_subdiv_high_entry()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu eval subdiv levels 9 to 11 (Vulkan windows)" {
+    let require_gpu = provide { std.sys.SystemEnv } { evt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            evt_subdiv_high_entry()
+        }
+    }
+}
+
+test "overlap non-finite and small fallback matches cpu pairs in sim" {
+    provide { graphics.gpu.Gpu.Sim } {
+        let runner = graphics.dispatch.gpu.Runner.new()
+        let cache = KernelCache.new()
+        let bad = evt_sample_bounds(70u64, 5u64)
+        let b0 = bad[0u64]
+        let lo0 = b0[0u64]
+        lo0[0u64] = std.f32.NAN
+        b0[0u64] = lo0
+        bad[0u64] = b0
+        let b1 = bad[1u64]
+        let hi1 = b1[1u64]
+        hi1[1u64] = std.f32.INFINITY
+        b1[1u64] = hi1
+        bad[1u64] = b1
+        let got = overlap_pairs_with_runner(mut runner, mut cache, bad.view_of())
+        let want = cpu_pairs(bad.view_of())
+        assert evt_pairs_equal(got.view_of(), want.view_of())
+        let small = Vec.with_capacity<[[f32; 3]; 2]>(4u64)
+        small.push([[0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32]])
+        small.push([[1.0f32, 0.0f32, 0.0f32], [2.0f32, 1.0f32, 1.0f32]])
+        small.push([[2.0f32, 0.0f32, 0.0f32], [3.0f32, 1.0f32, 1.0f32]])
+        small.push([[0.5f32, 0.5f32, 0.5f32], [0.75f32, 0.75f32, 0.75f32]])
+        let got_small = overlap_pairs_with_runner(mut runner, mut cache, small.view_of())
+        let want_small = cpu_pairs(small.view_of())
+        assert evt_pairs_equal(got_small.view_of(), want_small.view_of())
+        runner.destroy()
+    }
+}

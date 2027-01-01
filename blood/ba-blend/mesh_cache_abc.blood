@@ -1,0 +1,2829 @@
+namespace ba_blend
+
+// Alembic Ogawa PolyMesh/SubD reader.
+// Supports constant and varying topology, UVs, colors, normals, velocities,
+// SubD creases, FaceSets, arbitrary geometry parameters, time sampling and
+// optional sample interpolation. Alembic is Y-up; positions/normals/vectors
+// are converted to Blender Z-up and polygon winding is reversed from CW to CCW.
+
+priv const abc_pod_bool: u32 = 0u32
+priv const abc_pod_uint8: u32 = 1u32
+priv const abc_pod_int8: u32 = 2u32
+priv const abc_pod_uint16: u32 = 3u32
+priv const abc_pod_int16: u32 = 4u32
+priv const abc_pod_uint32: u32 = 5u32
+priv const abc_pod_int32: u32 = 6u32
+priv const abc_pod_float16: u32 = 9u32
+priv const abc_pod_float32: u32 = 10u32
+priv const abc_pod_float64: u32 = 11u32
+
+@derive(Copy, Eq, Show)
+priv enum abc_AbcScope {
+    Constant,
+    Uniform,
+    Varying,
+    Vertex,
+    FaceVarying,
+    Unknown,
+}
+
+priv struct abc_TimeSampling {
+    tpc: f64,
+    times: Vec<f64>,
+}
+
+@derive(Copy)
+priv struct abc_Span {
+    off: u64,
+    len: u64,
+    count: u64,
+}
+
+priv struct abc_PropHeader {
+    ptype: u32,
+    pod: u32,
+    extent: u32,
+    samples: u64,
+    has_changes: bool,
+    ch_first: u64,
+    ch_last: u64,
+    time_sampling: u64,
+    name: str,
+    meta: str,
+}
+
+priv struct abc_PropRef {
+    group: u64,
+    header: abc_PropHeader,
+}
+
+priv struct abc_GeomParamRef {
+    name: str,
+    source_name: Option<str>,
+    scope: abc_AbcScope,
+    interpretation: str,
+    vals: abc_PropRef,
+    indices: Option<abc_PropRef>,
+}
+
+priv struct abc_FaceSetRef {
+    name: str,
+    faces: abc_PropRef,
+}
+
+priv struct abc_MeshHandle {
+    path: str,
+    positions: abc_PropRef,
+    face_counts: Option<abc_PropRef>,
+    face_indices: Option<abc_PropRef>,
+    velocities: Option<abc_PropRef>,
+    uv: Option<abc_GeomParamRef>,
+    normals: Option<abc_GeomParamRef>,
+    crease_indices: Option<abc_PropRef>,
+    crease_lengths: Option<abc_PropRef>,
+    crease_sharpnesses: Option<abc_PropRef>,
+    corner_indices: Option<abc_PropRef>,
+    corner_sharpnesses: Option<abc_PropRef>,
+    arb_params: Vec<abc_GeomParamRef>,
+    extra_geom_props: Vec<abc_PropRef>,
+    face_sets: Vec<abc_FaceSetRef>,
+    topology_varying: bool,
+}
+
+priv struct abc_ChildObject {
+    name: str,
+    meta: str,
+    group: u64,
+}
+
+priv struct abc_Job {
+    group: u64,
+    path: str,
+    emit: bool,
+}
+
+/// Summary of a constant-topology Alembic mesh used by callers to decide
+/// whether the positions-only fast path preserves all authored attributes.
+@derive(Copy, Eq, Show)
+pub struct AlembicFixedTopoInfo {
+    pub face_count: u64,
+    pub corner_count: u64,
+    pub has_extra_layers: bool,
+    pub has_varying_extra_layers: bool,
+    pub has_velocities: bool,
+}
+
+/// One evaluated frame of an Alembic Ogawa PolyMesh or SubD primitive.
+pub struct AlembicMeshFrame {
+    pub mesh: Mesh,
+    pub generic_attributes: Vec<GenericAttribute>,
+    /// Per-vertex velocities in Z-up object-local units/second (scaled by
+    /// MeshSeqReadOptions velocity_factor).
+    pub velocities: Option<Vec<[f32; 3]>>,
+    /// True when .faceCounts or .faceIndices vary across samples in the archive.
+    pub topology_varying: bool,
+}
+
+/// Parsed, reusable index of an Alembic Ogawa archive.
+pub struct AlembicArchive {
+    top: u64,
+    times: Vec<abc_TimeSampling>,
+    indexed_meta: Vec<str>,
+}
+
+priv fn abc_read_u64(data: [u8], pos: u64) -> Option<u64> {
+    let .Some(end) = bl_checked_add(pos, 8u64) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    return .Some(std.bytes.load_u64_le(data, pos))
+}
+
+priv fn abc_read_u32(data: [u8], pos: u64) -> Option<u32> {
+    let .Some(end) = bl_checked_add(pos, 4u64) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    return .Some(std.bytes.load_u32_le(data, pos))
+}
+
+priv fn abc_read_f64(data: [u8], pos: u64) -> Option<f64> {
+    let .Some(end) = bl_checked_add(pos, 8u64) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    return .Some(std.f64.from_bits(std.bytes.load_u64_le(data, pos)))
+}
+
+priv fn abc_group_count(data: [u8], group: u64) -> Option<u64> {
+    if group == 0u64 {
+        return .Some(0u64)
+    }
+    let n = abc_read_u64(data, group)?
+    let .Some(bytes) = bl_checked_mul(n, 8u64) else {
+        return .None
+    }
+    let .Some(start) = bl_checked_add(group, 8u64) else {
+        return .None
+    }
+    let .Some(end) = bl_checked_add(start, bytes) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    return .Some(n)
+}
+
+priv fn abc_child_handle(data: [u8], group: u64, index: u64) -> Option<u64> {
+    let n = abc_group_count(data, group)?
+    if index >= n {
+        return .None
+    }
+    let .Some(base) = bl_checked_add(group, 8u64) else {
+        return .None
+    }
+    let .Some(off) = bl_checked_mul(index, 8u64) else {
+        return .None
+    }
+    let .Some(at) = bl_checked_add(base, off) else {
+        return .None
+    }
+    return abc_read_u64(data, at)
+}
+
+priv fn abc_is_data_handle(handle: u64) -> bool {
+    return (handle & 0x8000_0000_0000_0000u64) != 0u64
+}
+
+priv fn abc_data_child_span(data: [u8], group: u64, index: u64) -> Option<(u64, u64)> {
+    let handle = abc_child_handle(data, group, index)?
+    if !abc_is_data_handle(handle) {
+        return .None
+    }
+    let pos = handle & 0x7fff_ffff_ffff_ffffu64
+    if pos == 0u64 {
+        return .Some((0u64, 0u64))
+    }
+    let len = abc_read_u64(data, pos)?
+    let .Some(start) = bl_checked_add(pos, 8u64) else {
+        return .None
+    }
+    let .Some(end) = bl_checked_add(start, len) else {
+        return .None
+    }
+    if end > data.len() {
+        return .None
+    }
+    return .Some((start, len))
+}
+
+priv fn abc_group_child(data: [u8], group: u64, index: u64) -> Option<u64> {
+    let handle = abc_child_handle(data, group, index)?
+    if handle == 0u64 || abc_is_data_handle(handle) {
+        return .None
+    }
+    let _head = abc_read_u64(data, handle)?
+    return .Some(handle)
+}
+
+priv fn abc_read_hint(buf: [u8], pos: u64, hint: u32) -> Option<(u32, u64)> {
+    if hint == 0u32 {
+        if pos >= buf.len() {
+            return .None
+        }
+        return .Some((buf[pos].to_u32(), pos + 1u64))
+    }
+    if hint == 1u32 {
+        let .Some(end) = bl_checked_add(pos, 2u64) else {
+            return .None
+        }
+        if end > buf.len() {
+            return .None
+        }
+        return .Some((std.bytes.load_u16_le(buf, pos).to_u32(), end))
+    }
+    let .Some(end) = bl_checked_add(pos, 4u64) else {
+        return .None
+    }
+    if end > buf.len() {
+        return .None
+    }
+    return .Some((std.bytes.load_u32_le(buf, pos), end))
+}
+
+priv fn abc_meta_value(meta: str, key: str) -> Option<str> {
+    for part in meta.split(";") {
+        let eq: Option<u64> = .None
+        let i = 0u64
+        while i < part.len() {
+            if part.byte(i) == 61u8 {
+                eq = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        if eq is .Some(e) {
+            let k = part[0u64..e]
+            if k == key {
+                let v = part[e + 1u64..part.len()]
+                return .Some(v.clone())
+            }
+        }
+    }
+    return .None
+}
+
+priv fn abc_scope_from_meta(meta: str) -> abc_AbcScope {
+    let found = abc_meta_value(meta, "geoScope")
+    if found is .Some(v) {
+        if v == "con" {
+            return .Constant
+        }
+        if v == "uni" {
+            return .Uniform
+        }
+        if v == "vry" {
+            return .Varying
+        }
+        if v == "vtx" {
+            return .Vertex
+        }
+        if v == "fvr" {
+            return .FaceVarying
+        }
+    }
+    return .Unknown
+}
+
+priv fn abc_ph_is_array(h: abc_PropHeader) -> bool {
+    return h.ptype == 2u32 || h.ptype == 3u32
+}
+
+priv fn abc_ph_is_constant(h: abc_PropHeader) -> bool {
+    return h.samples <= 1u64 || (h.has_changes && h.ch_last == 0u64)
+}
+
+priv fn abc_ph_stored_index(h: abc_PropHeader, index: u64) -> Option<u64> {
+    if h.has_changes {
+        if index < h.ch_first || h.ch_last == 0u64 {
+            return .Some(0u64)
+        }
+        let capped = if index < h.ch_last { index } else { h.ch_last }
+        let .Some(sub) = bl_checked_sub(capped, h.ch_first) else {
+            return .None
+        }
+        return bl_checked_add(sub, 1u64)
+    }
+    return .Some(index)
+}
+
+priv fn abc_gp_is_constant(gp: abc_GeomParamRef) -> bool {
+    if !abc_ph_is_constant(gp.vals.header) {
+        return false
+    }
+    let idx_opt = gp.indices.clone()
+    if idx_opt is .Some(idx) {
+        return abc_ph_is_constant(idx.header)
+    }
+    return true
+}
+
+priv fn abc_utf8_opt(bytes: [u8]) -> Option<str> {
+    let parsed = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            return .None
+        }
+    }
+    return .Some(parsed.clone())
+}
+
+priv fn abc_lossy_str(bytes: [u8]) -> str {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push(b)
+            i += 1u64
+            continue
+        }
+        let need = 0u64
+        if b >= 0xc2u8 && b <= 0xdfu8 {
+            need = 2u64
+        } else if b >= 0xe0u8 && b <= 0xefu8 {
+            need = 3u64
+        } else if b >= 0xf0u8 && b <= 0xf4u8 {
+            need = 4u64
+        }
+        let ok = false
+        if need > 0u64 {
+            if bl_checked_add(i, need) is .Some(end) {
+                if end <= bytes.len() {
+                    let parsed = abc_utf8_opt(bytes[i..end])
+                    if parsed is .Some(_v) {
+                        ok = true
+                        for k in i..end {
+                            out.push(bytes[k])
+                        }
+                        i = end
+                    }
+                }
+            }
+        }
+        if !ok {
+            out.push(0xefu8)
+            out.push(0xbfu8)
+            out.push(0xbdu8)
+            i += 1u64
+        }
+    }
+    let s = std.text.from_utf8_slice(out.view_of()) ?? ""
+    return s.clone()
+}
+
+priv fn abc_pod_byte_size(pod: u32) -> Option<u64> {
+    if pod == abc_pod_bool || pod == abc_pod_uint8 || pod == abc_pod_int8 {
+        return .Some(1u64)
+    }
+    if pod == abc_pod_uint16 || pod == abc_pod_int16 || pod == abc_pod_float16 {
+        return .Some(2u64)
+    }
+    if pod == abc_pod_uint32 || pod == abc_pod_int32 || pod == abc_pod_float32 {
+        return .Some(4u64)
+    }
+    if pod == abc_pod_float64 {
+        return .Some(8u64)
+    }
+    return .None
+}
+
+priv fn abc_parse_property_headers(buf: [u8], indexed_meta: [str]) -> Option<Vec<abc_PropHeader>> {
+    let out = Vec.new<abc_PropHeader>()
+    let pos = 0u64
+    while pos < buf.len() {
+        let info = abc_read_u32(buf, pos)?
+        pos += 4u64
+        let ptype = info & 3u32
+        let hint = (info & 0xcu32) >> 2u32
+        let pod = 0u32
+        let extent = 0u32
+        let samples = 0u64
+        let has_changes = false
+        let ch_first = 0u64
+        let ch_last = 0u64
+        let time_sampling = 0u64
+        if ptype != 0u32 {
+            pod = (info & 0xf0u32) >> 4u32
+            extent = (info & 0xff000u32) >> 12u32
+            let hp0 = abc_read_hint(buf, pos, hint)?
+            pos = hp0.1
+            samples = hp0.0.to_u64()
+            if (info & 0x200u32) != 0u32 {
+                let hp1 = abc_read_hint(buf, pos, hint)?
+                pos = hp1.1
+                let hp2 = abc_read_hint(buf, pos, hint)?
+                pos = hp2.1
+                if hp1.0 > hp2.0 || hp2.0.to_u64() >= samples {
+                    return .None
+                }
+                has_changes = true
+                ch_first = hp1.0.to_u64()
+                ch_last = hp2.0.to_u64()
+            }
+            if (info & 0x800u32) != 0u32 {
+                has_changes = true
+                ch_first = 0u64
+                ch_last = 0u64
+            }
+            if (info & 0x100u32) != 0u32 {
+                let hp3 = abc_read_hint(buf, pos, hint)?
+                pos = hp3.1
+                time_sampling = hp3.0.to_u64()
+            }
+        }
+        let hpn = abc_read_hint(buf, pos, hint)?
+        pos = hpn.1
+        let name_len = hpn.0.to_u64()
+        let .Some(nend) = bl_checked_add(pos, name_len) else {
+            return .None
+        }
+        if nend > buf.len() {
+            return .None
+        }
+        let name_opt = abc_utf8_opt(buf[pos..nend])
+        let .Some(name) = name_opt else {
+            return .None
+        }
+        pos = nend
+        let meta_idx = (info >> 20u32) & 0xffu32
+        let meta = ""
+        if meta_idx == 0xffu32 {
+            let hpm = abc_read_hint(buf, pos, hint)?
+            pos = hpm.1
+            let .Some(mend) = bl_checked_add(pos, hpm.0.to_u64()) else {
+                return .None
+            }
+            if mend > buf.len() {
+                return .None
+            }
+            meta = abc_lossy_str(buf[pos..mend])
+            pos = mend
+        } else if meta_idx > 0u32 {
+            let midx = (meta_idx - 1u32).to_u64()
+            if midx < indexed_meta.len() {
+                meta = indexed_meta[midx].clone()
+            }
+        }
+        out.push(abc_PropHeader {
+            ptype: ptype,
+            pod: pod,
+            extent: extent,
+            samples: samples,
+            has_changes: has_changes,
+            ch_first: ch_first,
+            ch_last: ch_last,
+            time_sampling: time_sampling,
+            name: name,
+            meta: meta,
+        })
+    }
+    return .Some(out)
+}
+
+priv fn abc_property_group(data: [u8], group: u64, indexed_meta: [str]) -> Option<Vec<abc_PropHeader>> {
+    let n = abc_group_count(data, group)?
+    if n == 0u64 {
+        return .None
+    }
+    let last = abc_child_handle(data, group, n - 1u64)?
+    if !abc_is_data_handle(last) {
+        return .None
+    }
+    let span = abc_data_child_span(data, group, n - 1u64)?
+    let buf = data[span.0..span.0 + span.1]
+    let headers = abc_parse_property_headers(buf, indexed_meta)?
+    if headers.len() + 1u64 != n {
+        return .None
+    }
+    return .Some(headers)
+}
+
+priv fn abc_list_child_objects(data: [u8], group: u64, indexed_meta: [str]) -> Vec<abc_ChildObject> {
+    let out = Vec.new<abc_ChildObject>()
+    let n_opt = abc_group_count(data, group)
+    let .Some(n) = n_opt else {
+        return out
+    }
+    if n == 0u64 {
+        return out
+    }
+    let last_opt = abc_child_handle(data, group, n - 1u64)
+    let .Some(last) = last_opt else {
+        return out
+    }
+    if !abc_is_data_handle(last) {
+        return out
+    }
+    let span_opt = abc_data_child_span(data, group, n - 1u64)
+    let .Some(span) = span_opt else {
+        return out
+    }
+    if span.1 <= 32u64 {
+        return out
+    }
+    let headers = data[span.0..span.0 + span.1 - 32u64]
+    let pos = 0u64
+    let child = 0u64
+    while pos < headers.len() {
+        let len_opt = abc_read_u32(headers, pos)
+        let .Some(nraw) = len_opt else {
+            break
+        }
+        let name_len = nraw.to_u64()
+        pos += 4u64
+        let .Some(nend) = bl_checked_add(pos, name_len) else {
+            break
+        }
+        if nend > headers.len() {
+            break
+        }
+        let name_opt = abc_utf8_opt(headers[pos..nend])
+        let .Some(child_name) = name_opt else {
+            break
+        }
+        pos = nend
+        if pos >= headers.len() {
+            break
+        }
+        let meta_byte = headers[pos]
+        pos += 1u64
+        let meta = ""
+        if meta_byte == 0xffu8 {
+            let mlen_opt = abc_read_u32(headers, pos)
+            let .Some(mraw) = mlen_opt else {
+                break
+            }
+            pos += 4u64
+            let .Some(mend) = bl_checked_add(pos, mraw.to_u64()) else {
+                break
+            }
+            if mend > headers.len() {
+                break
+            }
+            meta = abc_lossy_str(headers[pos..mend])
+            pos = mend
+        } else if meta_byte > 0u8 {
+            let midx = meta_byte.to_u64() - 1u64
+            if midx < indexed_meta.len() {
+                meta = indexed_meta[midx].clone()
+            }
+        }
+        let cg_opt = abc_group_child(data, group, child + 1u64)
+        if cg_opt is .Some(cg) {
+            out.push(abc_ChildObject {
+                name: child_name,
+                meta: meta,
+                group: cg,
+            })
+        }
+        child += 1u64
+    }
+    return out
+}
+
+priv fn abc_find_child_group(data: [u8], group: u64, name: str) -> Option<u64> {
+    let n = abc_group_count(data, group)?
+    if n == 0u64 {
+        return .None
+    }
+    let last = abc_child_handle(data, group, n - 1u64)?
+    if !abc_is_data_handle(last) {
+        return .None
+    }
+    let span = abc_data_child_span(data, group, n - 1u64)?
+    if span.1 <= 32u64 {
+        return .None
+    }
+    let headers = data[span.0..span.0 + span.1 - 32u64]
+    let pos = 0u64
+    let child = 0u64
+    while pos < headers.len() {
+        let nraw = abc_read_u32(headers, pos)?
+        let name_len = nraw.to_u64()
+        pos += 4u64
+        let .Some(nend) = bl_checked_add(pos, name_len) else {
+            return .None
+        }
+        if nend > headers.len() {
+            return .None
+        }
+        let cname_opt = abc_utf8_opt(headers[pos..nend])
+        let .Some(child_name) = cname_opt else {
+            return .None
+        }
+        pos = nend
+        if pos >= headers.len() {
+            return .None
+        }
+        let meta = headers[pos]
+        pos += 1u64
+        if meta == 0xffu8 {
+            let mraw = abc_read_u32(headers, pos)?
+            pos += 4u64
+            let .Some(mend) = bl_checked_add(pos, mraw.to_u64()) else {
+                return .None
+            }
+            if mend > headers.len() {
+                return .None
+            }
+            pos = mend
+        }
+        if child_name == name {
+            return abc_group_child(data, group, child + 1u64)
+        }
+        child += 1u64
+    }
+    return .None
+}
+
+priv fn abc_find_object(data: [u8], top: u64, path: str) -> Option<u64> {
+    let current = top
+    for part in path.split("/") {
+        if !part.is_empty() {
+            let next_opt = abc_find_child_group(data, current, part)
+            let .Some(next) = next_opt else {
+                return .None
+            }
+            current = next
+        }
+    }
+    return .Some(current)
+}
+
+priv fn abc_try_prop(data: [u8], group: u64, index: u64, h: abc_PropHeader) -> Option<abc_PropRef> {
+    if !abc_ph_is_array(h) {
+        return .None
+    }
+    let g = abc_group_child(data, group, index)?
+    return .Some(abc_PropRef {
+        group: g,
+        header: h.clone(),
+    })
+}
+
+priv fn abc_parse_geom_param(data: [u8], parent_group: u64, index: u64, header: abc_PropHeader, indexed_meta: [str]) -> Option<abc_GeomParamRef> {
+    let group = abc_group_child(data, parent_group, index)?
+    if header.ptype == 0u32 {
+        let sub_opt = abc_property_group(data, group, indexed_meta)
+        let .Some(sub) = sub_opt else {
+            return .None
+        }
+        let vals_idx_opt: Option<u64> = .None
+        for i in 0u64..sub.len() {
+            if sub[i].name == ".vals" {
+                vals_idx_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(vals_idx) = vals_idx_opt else {
+            return .None
+        }
+        let vals_header = sub[vals_idx].clone()
+        if !abc_ph_is_array(vals_header) {
+            return .None
+        }
+        let vals_group = abc_group_child(data, group, vals_idx)?
+        let indices: Option<abc_PropRef> = .None
+        let idx_idx: Option<u64> = .None
+        for i in 0u64..sub.len() {
+            if sub[i].name == ".indices" {
+                idx_idx = .Some(i)
+                break
+            }
+        }
+        if idx_idx is .Some(ii) {
+            let ih = sub[ii].clone()
+            if abc_ph_is_array(ih) {
+                let ig_opt = abc_group_child(data, group, ii)
+                if ig_opt is .Some(ig) {
+                    indices = .Some(abc_PropRef {
+                        group: ig,
+                        header: ih.clone(),
+                    })
+                }
+            }
+        }
+        let meta = ""
+        if header.meta.is_empty() {
+            meta = vals_header.meta.clone()
+        } else {
+            meta = header.meta.clone()
+        }
+        let scope = abc_scope_from_meta(meta)
+        let scope2 = abc_scope_from_meta(vals_header.meta)
+        let scope_final = if scope == abc_AbcScope.Unknown { scope2 } else { scope }
+        let interp_opt = abc_meta_value(meta, "interpretation")
+        let interp2 = abc_meta_value(vals_header.meta, "interpretation")
+        let interp_final = ""
+        if interp_opt is .Some(s) {
+            interp_final = s
+        } else if interp2 is .Some(s) {
+            interp_final = s
+        }
+        let source_name: Option<str> = .None
+        let src_opt = abc_meta_value(meta, "sourceName")
+        let src2 = abc_meta_value(vals_header.meta, "sourceName")
+        if src_opt is .Some(s) {
+            if !s.is_empty() {
+                source_name = .Some(s)
+            }
+        } else if src2 is .Some(s) {
+            if !s.is_empty() {
+                source_name = .Some(s)
+            }
+        }
+        return .Some(abc_GeomParamRef {
+            name: header.name.clone(),
+            source_name: source_name,
+            scope: scope_final,
+            interpretation: interp_final,
+            vals: abc_PropRef {
+                group: vals_group,
+                header: vals_header,
+            },
+            indices: indices,
+        })
+    } else if abc_ph_is_array(header) {
+        let source_name: Option<str> = .None
+        let src_opt = abc_meta_value(header.meta, "sourceName")
+        if src_opt is .Some(s) {
+            if !s.is_empty() {
+                source_name = .Some(s)
+            }
+        }
+        let interp_opt = abc_meta_value(header.meta, "interpretation")
+        let interp_final = ""
+        if interp_opt is .Some(s) {
+            interp_final = s
+        }
+        return .Some(abc_GeomParamRef {
+            name: header.name.clone(),
+            source_name: source_name,
+            scope: abc_scope_from_meta(header.meta),
+            interpretation: interp_final,
+            vals: abc_PropRef {
+                group: group,
+                header: header.clone(),
+            },
+            indices: .None,
+        })
+    }
+    return .None
+}
+
+priv fn abc_raw_array_sample(data: [u8], prop: abc_PropRef, index: u64) -> Option<abc_Span> {
+    let header = prop.header
+    if !abc_ph_is_array(header) || header.extent == 0u32 {
+        return .None
+    }
+    let elem_bytes = abc_pod_byte_size(header.pod)?
+    let stored = abc_ph_stored_index(header, index)?
+    let .Some(sample_slot) = bl_checked_mul(stored, 2u64) else {
+        return .None
+    }
+    let s_opt = abc_data_child_span(data, prop.group, sample_slot)
+    let .Some(span) = s_opt else {
+        return .None
+    }
+    if span.1 == 0u64 {
+        return .Some(abc_Span {
+            off: 0u64,
+            len: 0u64,
+            count: 0u64,
+        })
+    }
+    if span.1 < 16u64 {
+        return .None
+    }
+    let .Some(dims_slot) = bl_checked_add(sample_slot, 1u64) else {
+        return .None
+    }
+    let d_opt = abc_data_child_span(data, prop.group, dims_slot)
+    let .Some(dims) = d_opt else {
+        return .None
+    }
+    let extent = header.extent.to_u64()
+    let .Some(stride) = bl_checked_mul(elem_bytes, extent) else {
+        return .None
+    }
+    let count = 1u64
+    if dims.1 >= 8u64 {
+        if dims.1 % 8u64 != 0u64 {
+            return .None
+        }
+        let chunks = dims.1 / 8u64
+        for ci in 0u64..chunks {
+            let off = dims.0 + ci * 8u64
+            let v = std.bytes.load_u64_le(data, off)
+            let .Some(c2) = bl_checked_mul(count, v) else {
+                return .None
+            }
+            count = c2
+        }
+    } else {
+        if stride == 0u64 {
+            return .None
+        }
+        count = (span.1 - 16u64) / stride
+    }
+    let .Some(byte_len) = bl_checked_mul(count, stride) else {
+        return .None
+    }
+    let .Some(need) = bl_checked_add(16u64, byte_len) else {
+        return .None
+    }
+    if need > span.1 {
+        return .None
+    }
+    let .Some(payload_off) = bl_checked_add(span.0, 16u64) else {
+        return .None
+    }
+    return .Some(abc_Span {
+        off: payload_off,
+        len: byte_len,
+        count: count,
+    })
+}
+
+priv fn abc_array_samples_equal(data: [u8], prop: abc_PropRef, a: u64, b: u64) -> bool {
+    let header = prop.header
+    let sa_opt = abc_ph_stored_index(header, a)
+    let .Some(sa) = sa_opt else {
+        return false
+    }
+    let sb_opt = abc_ph_stored_index(header, b)
+    let .Some(sb) = sb_opt else {
+        return false
+    }
+    if sa == sb {
+        return true
+    }
+    let .Some(sa_slot) = bl_checked_mul(sa, 2u64) else {
+        return false
+    }
+    let .Some(sb_slot) = bl_checked_mul(sb, 2u64) else {
+        return false
+    }
+    let da_opt = abc_data_child_span(data, prop.group, sa_slot)
+    let .Some(da) = da_opt else {
+        return false
+    }
+    let db_opt = abc_data_child_span(data, prop.group, sb_slot)
+    let .Some(db) = db_opt else {
+        return false
+    }
+    if da.1 != db.1 {
+        return false
+    }
+    if da.1 == 0u64 {
+        return true
+    }
+    let a_bytes = data[da.0..da.0 + da.1]
+    let b_bytes = data[db.0..db.0 + db.1]
+    let cmp_len = if da.1 >= 16u64 { 16u64 } else { da.1 }
+    for i in 0u64..cmp_len {
+        if a_bytes[i] != b_bytes[i] {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn abc_decode_f32_scalars(payload: [u8], pod: u32, total_scalars: u64) -> Option<Vec<f32>> {
+    let out = Vec.new<f32>()
+    if pod == abc_pod_float32 {
+        let .Some(need) = bl_checked_mul(total_scalars, 4u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            let at = i * 4u64
+            out.push(std.f32.from_bits(std.bytes.load_u32_le(payload, at)))
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_float64 {
+        let .Some(need) = bl_checked_mul(total_scalars, 8u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            let at = i * 8u64
+            let v = std.f64.from_bits(std.bytes.load_u64_le(payload, at))
+            out.push(v.to_f32())
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_float16 {
+        let .Some(need) = bl_checked_mul(total_scalars, 2u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            let at = i * 2u64
+            out.push(mcc_f16_to_f32(std.bytes.load_u16_le(payload, at)))
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_uint8 {
+        if total_scalars > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            out.push(payload[i].to_f32() * (1.0f32 / 255.0f32))
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+priv fn abc_decode_i32_scalars(payload: [u8], pod: u32, total_scalars: u64) -> Option<Vec<i32>> {
+    let out = Vec.new<i32>()
+    if pod == abc_pod_int32 {
+        let .Some(need) = bl_checked_mul(total_scalars, 4u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            out.push(std.bytes.load_i32_le(payload, i * 4u64))
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_uint32 {
+        let .Some(need) = bl_checked_mul(total_scalars, 4u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            let v = std.bytes.load_u32_le(payload, i * 4u64)
+            if v > 2147483647u32 {
+                return .None
+            }
+            out.push(v.to_i32())
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_int16 {
+        let .Some(need) = bl_checked_mul(total_scalars, 2u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            out.push(std.bytes.load_i16_le(payload, i * 2u64).to_i32())
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_uint16 {
+        let .Some(need) = bl_checked_mul(total_scalars, 2u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            out.push(std.bytes.load_u16_le(payload, i * 2u64).to_i32())
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_int8 {
+        if total_scalars > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            out.push(payload[i].to_i8().to_i32())
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_uint8 {
+        if total_scalars > payload.len() {
+            return .None
+        }
+        for i in 0u64..total_scalars {
+            out.push(payload[i].to_i32())
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+priv fn abc_decode_u32_indices(data: [u8], prop: abc_PropRef, index: u64) -> Option<Vec<u32>> {
+    if prop.header.extent != 1u32 {
+        return .None
+    }
+    let sp_opt = abc_raw_array_sample(data, prop, index)
+    let .Some(sp) = sp_opt else {
+        return .None
+    }
+    let payload = data[sp.off..sp.off + sp.len]
+    let count = sp.count
+    let pod = prop.header.pod
+    let out = Vec.new<u32>()
+    if pod == abc_pod_uint32 {
+        let .Some(need) = bl_checked_mul(count, 4u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..count {
+            out.push(std.bytes.load_u32_le(payload, i * 4u64))
+        }
+        return .Some(out)
+    }
+    if pod == abc_pod_int32 {
+        let .Some(need) = bl_checked_mul(count, 4u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..count {
+            let v = std.bytes.load_i32_le(payload, i * 4u64)
+            if v < 0i32 {
+                return .None
+            }
+            out.push(v.to_u32())
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+priv fn abc_decode_vec3_sample(data: [u8], prop: abc_PropRef, index: u64) -> Option<Vec<[f32; 3]>> {
+    if prop.header.extent != 3u32 {
+        return .None
+    }
+    let sp_opt = abc_raw_array_sample(data, prop, index)
+    let .Some(sp) = sp_opt else {
+        return .None
+    }
+    let payload = data[sp.off..sp.off + sp.len]
+    let count = sp.count
+    let out = Vec.new<[f32; 3]>()
+    if prop.header.pod == abc_pod_float32 {
+        let .Some(need) = bl_checked_mul(count, 12u64) else {
+            return .None
+        }
+        if need > payload.len() {
+            return .None
+        }
+        for i in 0u64..count {
+            let at = i * 12u64
+            let x = std.f32.from_bits(std.bytes.load_u32_le(payload, at))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(payload, at + 4u64))
+            let z = std.f32.from_bits(std.bytes.load_u32_le(payload, at + 8u64))
+            out.push([x, y, z])
+        }
+        return .Some(out)
+    }
+    let .Some(total) = bl_checked_mul(count, 3u64) else {
+        return .None
+    }
+    let flat_opt = abc_decode_f32_scalars(payload, prop.header.pod, total)
+    let .Some(flat) = flat_opt else {
+        return .None
+    }
+    for i in 0u64..count {
+        let at = i * 3u64
+        out.push([flat[at], flat[at + 1u64], flat[at + 2u64]])
+    }
+    return .Some(out)
+}
+
+priv fn abc_decode_i32_sample(data: [u8], prop: abc_PropRef, index: u64) -> Option<Vec<i32>> {
+    if prop.header.extent != 1u32 {
+        return .None
+    }
+    let sp_opt = abc_raw_array_sample(data, prop, index)
+    let .Some(sp) = sp_opt else {
+        return .None
+    }
+    let payload = data[sp.off..sp.off + sp.len]
+    return abc_decode_i32_scalars(payload, prop.header.pod, sp.count)
+}
+
+priv fn abc_decode_f32_sample(data: [u8], prop: abc_PropRef, index: u64) -> Option<Vec<f32>> {
+    if prop.header.extent != 1u32 {
+        return .None
+    }
+    let sp_opt = abc_raw_array_sample(data, prop, index)
+    let .Some(sp) = sp_opt else {
+        return .None
+    }
+    let payload = data[sp.off..sp.off + sp.len]
+    return abc_decode_f32_scalars(payload, prop.header.pod, sp.count)
+}
+
+priv fn abc_expand_v2(vals: [[f32; 2]], indices: [u32]) -> Option<Vec<[f32; 2]>> {
+    let out = Vec.new<[f32; 2]>()
+    for idx in indices {
+        let u = idx.to_u64()
+        if u >= vals.len() {
+            return .None
+        }
+        out.push(vals[u])
+    }
+    return .Some(out)
+}
+
+priv fn abc_expand_v3(vals: [[f32; 3]], indices: [u32]) -> Option<Vec<[f32; 3]>> {
+    let out = Vec.new<[f32; 3]>()
+    for idx in indices {
+        let u = idx.to_u64()
+        if u >= vals.len() {
+            return .None
+        }
+        out.push(vals[u])
+    }
+    return .Some(out)
+}
+
+priv fn abc_expand_v4(vals: [[f32; 4]], indices: [u32]) -> Option<Vec<[f32; 4]>> {
+    let out = Vec.new<[f32; 4]>()
+    for idx in indices {
+        let u = idx.to_u64()
+        if u >= vals.len() {
+            return .None
+        }
+        out.push(vals[u])
+    }
+    return .Some(out)
+}
+
+priv fn abc_expand_f32(vals: [f32], indices: [u32]) -> Option<Vec<f32>> {
+    let out = Vec.new<f32>()
+    for idx in indices {
+        let u = idx.to_u64()
+        if u >= vals.len() {
+            return .None
+        }
+        out.push(vals[u])
+    }
+    return .Some(out)
+}
+
+priv fn abc_expand_bool(vals: [bool], indices: [u32]) -> Option<Vec<bool>> {
+    let out = Vec.new<bool>()
+    for idx in indices {
+        let u = idx.to_u64()
+        if u >= vals.len() {
+            return .None
+        }
+        out.push(vals[u])
+    }
+    return .Some(out)
+}
+
+priv fn abc_expand_i32(vals: [i32], indices: [u32]) -> Option<Vec<i32>> {
+    let out = Vec.new<i32>()
+    for idx in indices {
+        let u = idx.to_u64()
+        if u >= vals.len() {
+            return .None
+        }
+        out.push(vals[u])
+    }
+    return .Some(out)
+}
+
+priv fn abc_resolve_scope_domain(scope: abc_AbcScope, len: u64, nverts: u64, face_count: u64, corner_count: u64) -> Option<(MeshDomain, u64, bool)> {
+    if scope == abc_AbcScope.Constant {
+        return .Some((MeshDomain.Point, nverts, true))
+    }
+    if scope == abc_AbcScope.Uniform {
+        if len == face_count {
+            return .Some((MeshDomain.Face, face_count, false))
+        }
+        return .None
+    }
+    if scope == abc_AbcScope.Vertex || scope == abc_AbcScope.Varying {
+        if len == nverts {
+            return .Some((MeshDomain.Point, nverts, false))
+        }
+        return .None
+    }
+    if scope == abc_AbcScope.FaceVarying {
+        if len == corner_count {
+            return .Some((MeshDomain.Corner, corner_count, false))
+        }
+        return .None
+    }
+    if len == nverts {
+        return .Some((MeshDomain.Point, nverts, false))
+    }
+    if len == corner_count {
+        return .Some((MeshDomain.Corner, corner_count, false))
+    }
+    if len == face_count {
+        return .Some((MeshDomain.Face, face_count, false))
+    }
+    if len == 1u64 {
+        return .Some((MeshDomain.Point, nverts, true))
+    }
+    return .None
+}
+
+priv fn abc_resolve_normal_domain(scope: abc_AbcScope, len: u64, nverts: u64, face_count: u64, corner_count: u64) -> Option<MeshDomain> {
+    if scope == abc_AbcScope.FaceVarying && len == corner_count {
+        return .Some(MeshDomain.Corner)
+    }
+    if (scope == abc_AbcScope.Vertex || scope == abc_AbcScope.Varying) && len == nverts {
+        return .Some(MeshDomain.Point)
+    }
+    if scope == abc_AbcScope.Uniform && len == face_count {
+        return .Some(MeshDomain.Face)
+    }
+    if scope == abc_AbcScope.Unknown {
+        if len == corner_count {
+            return .Some(MeshDomain.Corner)
+        }
+        if len == nverts {
+            return .Some(MeshDomain.Point)
+        }
+        if len == face_count {
+            return .Some(MeshDomain.Face)
+        }
+    }
+    return .None
+}
+
+priv fn abc_meta_eq(meta: str, key: str, value: str) -> bool {
+    let found = abc_meta_value(meta, key)
+    if found is .Some(s) {
+        return s == value
+    }
+    return false
+}
+
+priv fn abc_is_mesh_schema(meta: str) -> bool {
+    return abc_meta_eq(meta, "schema", "AbcGeom_PolyMesh_v1") || abc_meta_eq(meta, "schema", "AbcGeom_SubD_v1")
+}
+
+priv fn abc_is_faceset_schema(meta: str) -> bool {
+    return abc_meta_eq(meta, "schema", "AbcGeom_FaceSet_v1")
+}
+
+priv fn abc_is_ws(c: u32) -> bool {
+    if c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32) {
+        return true
+    }
+    if c < 0x85u32 || c > 0x3000u32 {
+        return false
+    }
+    return c == 0x85u32
+        || c == 0xA0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+priv fn abc_trim(path: str) -> str {
+    let start = 0u64
+    let end = 0u64
+    let seen = false
+    let pos = 0u64
+    while pos < path.len() {
+        let d: std.text.Decoded = std.text.decode_char(path, pos)
+        let c: u32 = d.c
+        let next = pos + d.len
+        if !abc_is_ws(c) {
+            if !seen {
+                start = pos
+                seen = true
+            }
+            end = next
+        }
+        pos = next
+    }
+    if !seen {
+        return ""
+    }
+    return path[start..end].clone()
+}
+
+priv fn abc_normalize_path(path: str) -> str {
+    let t = abc_trim(path)
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let trimmed = t[0u64..end]
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.byte(0u64) == 47u8 {
+        return trimmed.clone()
+    }
+    let out = Vec.new<u8>()
+    out.push(47u8)
+    out.push_bytes(std.bytes.of_str(trimmed))
+    let s = std.text.from_utf8_slice(out.view_of()) ?? ""
+    return s.clone()
+}
+
+priv fn abc_join_path(prefix: str, name: str) -> str {
+    let out = Vec.new<u8>()
+    out.push_bytes(std.bytes.of_str(prefix))
+    out.push(47u8)
+    out.push_bytes(std.bytes.of_str(name))
+    let s = std.text.from_utf8_slice(out.view_of()) ?? ""
+    return s.clone()
+}
+
+priv fn abc_leaf(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            return path[i + 1u64..path.len()].clone()
+        }
+    }
+    return path.clone()
+}
+
+priv fn abc_ts_sample_time(ts: abc_TimeSampling, index: u64) -> Option<f64> {
+    if ts.times.is_empty() {
+        return .None
+    }
+    if !(ts.tpc > 0.0f64 && ts.tpc < 1.0e300f64) {
+        return ts.times.get_cloned(index)
+    }
+    let cycle = ts.times.len()
+    let q = index / cycle
+    let k = index % cycle
+    let tv_opt = ts.times.get_cloned(k)
+    let .Some(tv) = tv_opt else {
+        return .None
+    }
+    return .Some(tv + q.to_f64() * ts.tpc)
+}
+
+priv fn abc_ts_bracket(ts: abc_TimeSampling, n: u64, time: f64) -> Option<(u64, u64, f64)> {
+    if n == 0u64 {
+        return .None
+    }
+    if n == 1u64 {
+        return .Some((0u64, 0u64, 0.0f64))
+    }
+    let last = n - 1u64
+    let t0_opt = abc_ts_sample_time(ts, 0u64)
+    let .Some(t0) = t0_opt else {
+        return .None
+    }
+    let tlast_opt = abc_ts_sample_time(ts, last)
+    let .Some(tlast) = tlast_opt else {
+        return .None
+    }
+    if time <= t0 {
+        return .Some((0u64, 0u64, 0.0f64))
+    }
+    if time >= tlast {
+        return .Some((last, last, 0.0f64))
+    }
+    let lo = 0u64
+    let hi = last
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        let tm_opt = abc_ts_sample_time(ts, mid)
+        let .Some(tm) = tm_opt else {
+            return .None
+        }
+        if tm <= time {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let tf_opt = abc_ts_sample_time(ts, lo)
+    let .Some(tf) = tf_opt else {
+        return .None
+    }
+    let tc_opt = abc_ts_sample_time(ts, hi)
+    let .Some(tc) = tc_opt else {
+        return .None
+    }
+    if std.f64.abs(time - tf) < 0.0001f64 {
+        return .Some((lo, lo, 0.0f64))
+    }
+    if std.f64.abs(time - tc) < 0.0001f64 {
+        return .Some((hi, hi, 0.0f64))
+    }
+    if tc > tf {
+        return .Some((lo, hi, (time - tf) / (tc - tf)))
+    }
+    return .Some((lo, lo, 0.0f64))
+}
+
+priv fn abc_collect_meshes(a: AlembicArchive, data: [u8], start_group: u64, start_prefix: str, mut out: Vec<(str, u64)>) {
+    let stack = Vec.new<abc_Job>()
+    stack.push(abc_Job {
+        group: start_group,
+        path: start_prefix.clone(),
+        emit: false,
+    })
+    while !stack.is_empty() {
+        let job = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => { break }
+        }
+        if job.emit {
+            out.push((job.path.clone(), job.group))
+            continue
+        }
+        let children = abc_list_child_objects(data, job.group, a.indexed_meta)
+        let n = children.len()
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            let child_opt = children.get_view(i)
+            let .Some(child) = child_opt else {
+                continue
+            }
+            let path = abc_join_path(job.path, child.name)
+            stack.push(abc_Job {
+                group: child.group,
+                path: path.clone(),
+                emit: false,
+            })
+            if abc_is_mesh_schema(child.meta) {
+                stack.push(abc_Job {
+                    group: child.group,
+                    path: path.clone(),
+                    emit: true,
+                })
+            }
+        }
+    }
+}
+
+pub fn AlembicArchive.parse(data: [u8]) -> Result<AlembicArchive, str> {
+    if data.len() < 16u64 || data[0u64] != 79u8 || data[1u64] != 103u8 || data[2u64] != 97u8 || data[3u64] != 119u8 || data[4u64] != 97u8 {
+        return .Err("not an Alembic Ogawa archive (HDF5 is not supported)")
+    }
+    let root_opt = abc_read_u64(data, 8u64)
+    let .Some(root) = root_opt else {
+        return .Err("truncated Ogawa root offset")
+    }
+    let count_opt = abc_group_count(data, root)
+    let .Some(count) = count_opt else {
+        return .Err("invalid Ogawa root group")
+    }
+    if count < 6u64 {
+        return .Err("incomplete Ogawa root group")
+    }
+    let top_opt = abc_group_child(data, root, 2u64)
+    let .Some(top) = top_opt else {
+        return .Err("missing Ogawa top object")
+    }
+    let time_span_opt = abc_data_child_span(data, root, 4u64)
+    let .Some(time_span) = time_span_opt else {
+        return .Err("missing Ogawa time samplings")
+    }
+    let time_data = data[time_span.0..time_span.0 + time_span.1]
+    let times = Vec.new<abc_TimeSampling>()
+    let pos = 0u64
+    while pos < time_data.len() {
+        let max_opt = abc_read_u32(time_data, pos)
+        let .Some(_max) = max_opt else {
+            return .Err("truncated Ogawa time sampling")
+        }
+        pos += 4u64
+        let tpc_opt = abc_read_f64(time_data, pos)
+        let .Some(tpc) = tpc_opt else {
+            return .Err("truncated Ogawa time sampling tpc")
+        }
+        pos += 8u64
+        let num_opt = abc_read_u32(time_data, pos)
+        let .Some(num_raw) = num_opt else {
+            return .Err("truncated Ogawa time sampling count")
+        }
+        pos += 4u64
+        let num = num_raw.to_u64()
+        let .Some(bytes) = bl_checked_mul(num, 8u64) else {
+            return .Err("Ogawa time sampling overflow")
+        }
+        let .Some(end) = bl_checked_add(pos, bytes) else {
+            return .Err("Ogawa time sampling overflow")
+        }
+        if end > time_data.len() {
+            return .Err("truncated Ogawa time sampling values")
+        }
+        let samples = Vec.new<f64>()
+        for i in 0u64..num {
+            let v_opt = abc_read_f64(time_data, pos + i * 8u64)
+            let .Some(v) = v_opt else {
+                return .Err("truncated Ogawa time sampling value")
+            }
+            samples.push(v)
+        }
+        pos = end
+        times.push(abc_TimeSampling {
+            tpc: tpc,
+            times: samples,
+        })
+    }
+    if times.is_empty() {
+        return .Err("Ogawa archive has no time samplings")
+    }
+    let indexed_meta = Vec.new<str>()
+    let meta_span_opt = abc_data_child_span(data, root, 5u64)
+    if meta_span_opt is .Some(meta_span) {
+        let meta_data = data[meta_span.0..meta_span.0 + meta_span.1]
+        let mpos = 0u64
+        while mpos < meta_data.len() {
+            let len = meta_data[mpos].to_u64()
+            mpos += 1u64
+            let .Some(mend) = bl_checked_add(mpos, len) else {
+                break
+            }
+            if mend > meta_data.len() {
+                break
+            }
+            indexed_meta.push(abc_lossy_str(meta_data[mpos..mend]))
+            mpos = mend
+        }
+    }
+    return .Ok(AlembicArchive {
+        top: top,
+        times: times,
+        indexed_meta: indexed_meta,
+    })
+}
+
+pub fn AlembicArchive.mesh_paths(a: AlembicArchive, data: [u8]) -> Vec<str> {
+    let found = Vec.new<(str, u64)>()
+    abc_collect_meshes(a, data, a.top, "", mut found)
+    let out = Vec.new<str>()
+    for item in found {
+        out.push(item.0.clone())
+    }
+    return out
+}
+
+priv fn abc_build_handle(a: AlembicArchive, data: [u8], path: str, object: u64) -> Option<abc_MeshHandle> {
+    let props_group = abc_group_child(data, object, 0u64)?
+    let props_opt = abc_property_group(data, props_group, a.indexed_meta)
+    let .Some(props) = props_opt else {
+        return .None
+    }
+    let geom_idx_opt: Option<u64> = .None
+    for i in 0u64..props.len() {
+        if props[i].name == ".geom" {
+            geom_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(geom_index) = geom_idx_opt else {
+        return .None
+    }
+    let geom_group = abc_group_child(data, props_group, geom_index)?
+    let geom_props_opt = abc_property_group(data, geom_group, a.indexed_meta)
+    let .Some(geom_props) = geom_props_opt else {
+        return .None
+    }
+    let positions: Option<abc_PropRef> = .None
+    let face_counts: Option<abc_PropRef> = .None
+    let face_indices: Option<abc_PropRef> = .None
+    let velocities: Option<abc_PropRef> = .None
+    let uv: Option<abc_GeomParamRef> = .None
+    let normals: Option<abc_GeomParamRef> = .None
+    let crease_indices: Option<abc_PropRef> = .None
+    let crease_lengths: Option<abc_PropRef> = .None
+    let crease_sharpnesses: Option<abc_PropRef> = .None
+    let corner_indices: Option<abc_PropRef> = .None
+    let corner_sharpnesses: Option<abc_PropRef> = .None
+    let arb_params = Vec.new<abc_GeomParamRef>()
+    let extra_geom_props = Vec.new<abc_PropRef>()
+    for i in 0u64..geom_props.len() {
+        let h = geom_props[i].clone()
+        if h.name == "P" {
+            positions = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".faceCounts" {
+            face_counts = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".faceIndices" {
+            face_indices = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".velocities" {
+            velocities = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == "uv" {
+            uv = abc_parse_geom_param(data, geom_group, i, h, a.indexed_meta)
+        } else if h.name == "N" {
+            normals = abc_parse_geom_param(data, geom_group, i, h, a.indexed_meta)
+        } else if h.name == ".creaseIndices" {
+            crease_indices = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".creaseLengths" {
+            crease_lengths = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".creaseSharpnesses" {
+            crease_sharpnesses = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".cornerIndices" {
+            corner_indices = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".cornerSharpnesses" {
+            corner_sharpnesses = abc_try_prop(data, geom_group, i, h)
+        } else if h.name == ".arbGeomParams" && h.ptype == 0u32 {
+            let arb_group_opt = abc_group_child(data, geom_group, i)
+            if arb_group_opt is .Some(arb_group) {
+                let arb_headers_opt = abc_property_group(data, arb_group, a.indexed_meta)
+                if arb_headers_opt is .Some(arb_headers) {
+                    for ai in 0u64..arb_headers.len() {
+                        let ah = arb_headers[ai].clone()
+                        let gp_opt = abc_parse_geom_param(data, arb_group, ai, ah, a.indexed_meta)
+                        if gp_opt is .Some(gp) {
+                            arb_params.push(gp)
+                        }
+                    }
+                }
+            }
+        } else {
+            let pr_opt = abc_try_prop(data, geom_group, i, h)
+            if pr_opt is .Some(pr) {
+                extra_geom_props.push(pr)
+            }
+        }
+    }
+    let pos_opt = positions.clone()
+    let .Some(pos_prop) = pos_opt else {
+        return .None
+    }
+    let face_sets = Vec.new<abc_FaceSetRef>()
+    let children = abc_list_child_objects(data, object, a.indexed_meta)
+    for child in children {
+        let cp_group_opt = abc_group_child(data, child.group, 0u64)
+        let .Some(cp_group) = cp_group_opt else {
+            continue
+        }
+        let cp_headers_opt = abc_property_group(data, cp_group, a.indexed_meta)
+        let .Some(cp_headers) = cp_headers_opt else {
+            continue
+        }
+        let fs_idx_opt: Option<u64> = .None
+        for i in 0u64..cp_headers.len() {
+            if cp_headers[i].name == ".faceset" {
+                fs_idx_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(fs_idx) = fs_idx_opt else {
+            continue
+        }
+        let fs_group_opt = abc_group_child(data, cp_group, fs_idx)
+        let .Some(fs_group) = fs_group_opt else {
+            continue
+        }
+        let fs_headers_opt = abc_property_group(data, fs_group, a.indexed_meta)
+        let .Some(fs_headers) = fs_headers_opt else {
+            continue
+        }
+        let fi_opt: Option<u64> = .None
+        for i in 0u64..fs_headers.len() {
+            if fs_headers[i].name == ".faces" {
+                fi_opt = .Some(i)
+                break
+            }
+        }
+        if fi_opt is .Some(fi) {
+            if abc_ph_is_array(fs_headers[fi]) {
+                let fg_opt = abc_group_child(data, fs_group, fi)
+                if fg_opt is .Some(fg) {
+                    face_sets.push(abc_FaceSetRef {
+                        name: child.name.clone(),
+                        faces: abc_PropRef {
+                            group: fg,
+                            header: fs_headers[fi].clone(),
+                        },
+                    })
+                }
+            }
+        }
+    }
+    let topology_varying = false
+    let fc_chk = face_counts.clone()
+    if fc_chk is .Some(fc) {
+        if !abc_ph_is_constant(fc.header) {
+            topology_varying = true
+        }
+    }
+    let fi_chk = face_indices.clone()
+    if fi_chk is .Some(fi) {
+        if !abc_ph_is_constant(fi.header) {
+            topology_varying = true
+        }
+    }
+    return .Some(abc_MeshHandle {
+        path: path.clone(),
+        positions: pos_prop,
+        face_counts: face_counts,
+        face_indices: face_indices,
+        velocities: velocities,
+        uv: uv,
+        normals: normals,
+        crease_indices: crease_indices,
+        crease_lengths: crease_lengths,
+        crease_sharpnesses: crease_sharpnesses,
+        corner_indices: corner_indices,
+        corner_sharpnesses: corner_sharpnesses,
+        arb_params: arb_params,
+        extra_geom_props: extra_geom_props,
+        face_sets: face_sets,
+        topology_varying: topology_varying,
+    })
+}
+
+priv fn abc_resolve_handle(a: AlembicArchive, data: [u8], object_path: str) -> Option<abc_MeshHandle> {
+    let wanted = abc_normalize_path(object_path)
+    let resolved: Option<abc_MeshHandle> = .None
+    if !wanted.is_empty() {
+        let obj_opt = abc_find_object(data, a.top, wanted)
+        if obj_opt is .Some(obj) {
+            resolved = abc_build_handle(a, data, wanted.clone(), obj)
+        }
+    }
+    if resolved is .None {
+        let meshes = Vec.new<(str, u64)>()
+        abc_collect_meshes(a, data, a.top, "", mut meshes)
+        let picked: Option<(str, u64)> = .None
+        if wanted.is_empty() {
+            if meshes.len() == 1u64 {
+                picked = meshes.get_cloned(0u64)
+            }
+        } else {
+            for i in 0u64..meshes.len() {
+                let m_opt = meshes.get_view(i)
+                let .Some(item) = m_opt else {
+                    continue
+                }
+                if item.0.ends_with(wanted) {
+                    picked = .Some((item.0.clone(), item.1))
+                    break
+                }
+            }
+            if picked is .None {
+                let prefix = abc_join_path(wanted, "")
+                let children = Vec.new<(str, u64)>()
+                for i in 0u64..meshes.len() {
+                    let m_opt = meshes.get_view(i)
+                    let .Some(item) = m_opt else {
+                        continue
+                    }
+                    if item.0.starts_with(prefix) || item.0.contains(prefix) {
+                        children.push((item.0.clone(), item.1))
+                    }
+                }
+                if children.len() == 1u64 {
+                    picked = children.get_cloned(0u64)
+                }
+            }
+            if picked is .None {
+                let leaf = abc_leaf(wanted)
+                if !leaf.is_empty() {
+                    let by_leaf = Vec.new<(str, u64)>()
+                    for i in 0u64..meshes.len() {
+                        let m_opt = meshes.get_view(i)
+                        let .Some(item) = m_opt else {
+                            continue
+                        }
+                        if abc_leaf(item.0) == leaf {
+                            by_leaf.push((item.0.clone(), item.1))
+                        }
+                    }
+                    if by_leaf.len() == 1u64 {
+                        picked = by_leaf.get_cloned(0u64)
+                    }
+                }
+            }
+        }
+        if picked is .Some(p) {
+            resolved = abc_build_handle(a, data, p.0, p.1)
+        }
+    }
+    return resolved
+}
+
+priv fn abc_bracket_prop(a: AlembicArchive, prop: abc_PropRef, time: f64) -> Option<(u64, u64, f64)> {
+    let ts_opt = a.times.get_view(prop.header.time_sampling)
+    let .Some(ts) = ts_opt else {
+        return .None
+    }
+    return abc_ts_bracket(ts, prop.header.samples, time)
+}
+
+priv fn abc_sample_vec3_prop(a: AlembicArchive, data: [u8], prop: abc_PropRef, time: f64, interpolate: bool) -> Option<Vec<[f32; 3]>> {
+    let br_opt = abc_bracket_prop(a, prop, time)
+    let .Some(br) = br_opt else {
+        return .None
+    }
+    let floor = br.0
+    let ceil = br.1
+    let weight = br.2
+    let first_opt = abc_decode_vec3_sample(data, prop, floor)
+    let .Some(first) = first_opt else {
+        return .None
+    }
+    if interpolate && ceil != floor {
+        let second_opt = abc_decode_vec3_sample(data, prop, ceil)
+        if second_opt is .Some(second) {
+            if second.len() == first.len() {
+                let w = weight.to_f32()
+                for i in 0u64..first.len() {
+                    let va = first[i]
+                    let vb = second[i]
+                    first[i] = [va[0] + (vb[0] - va[0]) * w, va[1] + (vb[1] - va[1]) * w, va[2] + (vb[2] - va[2]) * w]
+                }
+            }
+        }
+    }
+    return .Some(first)
+}
+
+priv fn abc_sample_f32_flat_prop(a: AlembicArchive, data: [u8], prop: abc_PropRef, time: f64, interpolate: bool) -> Option<(Vec<f32>, u64)> {
+    let br_opt = abc_bracket_prop(a, prop, time)
+    let .Some(br) = br_opt else {
+        return .None
+    }
+    let floor = br.0
+    let ceil = br.1
+    let weight = br.2
+    let extent = prop.header.extent.to_u64()
+    let sp_opt = abc_raw_array_sample(data, prop, floor)
+    let .Some(sp) = sp_opt else {
+        return .None
+    }
+    let payload = data[sp.off..sp.off + sp.len]
+    let count = sp.count
+    let .Some(total) = bl_checked_mul(count, extent) else {
+        return .None
+    }
+    let first_opt = abc_decode_f32_scalars(payload, prop.header.pod, total)
+    let .Some(first) = first_opt else {
+        return .None
+    }
+    if interpolate && ceil != floor {
+        let sp2_opt = abc_raw_array_sample(data, prop, ceil)
+        if sp2_opt is .Some(sp2) {
+            if sp2.count == count {
+                let p2 = data[sp2.off..sp2.off + sp2.len]
+                let .Some(total2) = bl_checked_mul(sp2.count, extent) else {
+                    return .Some((first, count))
+                }
+                let second_opt = abc_decode_f32_scalars(p2, prop.header.pod, total2)
+                if second_opt is .Some(second) {
+                    let w = weight.to_f32()
+                    for i in 0u64..first.len() {
+                        first[i] += (second[i] - first[i]) * w
+                    }
+                }
+            }
+        }
+    }
+    return .Some((first, count))
+}
+
+priv fn abc_sample_geom_param_indices(a: AlembicArchive, data: [u8], gp: abc_GeomParamRef, time: f64) -> Option<Vec<u32>> {
+    let idx_opt = gp.indices.clone()
+    let .Some(idx_prop) = idx_opt else {
+        return .None
+    }
+    let br_opt = abc_bracket_prop(a, idx_prop, time)
+    let .Some(br) = br_opt else {
+        return .None
+    }
+    return abc_decode_u32_indices(data, idx_prop, br.0)
+}
+
+priv fn abc_topology_static_at(a: AlembicArchive, data: [u8], h: abc_MeshHandle, time: f64) -> bool {
+    if !h.topology_varying {
+        return true
+    }
+    let fc_opt = h.face_counts.clone()
+    if fc_opt is .Some(prop) {
+        let br_opt = abc_bracket_prop(a, prop, time)
+        let .Some(br) = br_opt else {
+            return false
+        }
+        if br.0 != br.1 && !abc_array_samples_equal(data, prop, br.0, br.1) {
+            return false
+        }
+    }
+    let fi_opt = h.face_indices.clone()
+    if fi_opt is .Some(prop) {
+        let br_opt = abc_bracket_prop(a, prop, time)
+        let .Some(br) = br_opt else {
+            return false
+        }
+        if br.0 != br.1 && !abc_array_samples_equal(data, prop, br.0, br.1) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn AlembicArchive.fixed_topology_info(a: AlembicArchive, data: [u8], object_path: str) -> Option<AlembicFixedTopoInfo> {
+    let h_opt = abc_resolve_handle(a, data, object_path)
+    let .Some(h) = h_opt else {
+        return .None
+    }
+    if h.topology_varying {
+        return .None
+    }
+    let face_count = 0u64
+    let fc_opt = h.face_counts.clone()
+    if fc_opt is .Some(fc) {
+        let sp_opt = abc_raw_array_sample(data, fc, 0u64)
+        let .Some(sp) = sp_opt else {
+            return .None
+        }
+        face_count = sp.count
+    }
+    let corner_count = 0u64
+    let fi_opt = h.face_indices.clone()
+    if fi_opt is .Some(fi) {
+        let sp_opt = abc_raw_array_sample(data, fi, 0u64)
+        let .Some(sp) = sp_opt else {
+            return .None
+        }
+        corner_count = sp.count
+    }
+    let has_extra_layers = h.uv.is_some() || h.normals.is_some() || !h.arb_params.is_empty() || !h.face_sets.is_empty() || h.crease_indices.is_some() || h.corner_indices.is_some()
+    let has_varying = false
+    let uv_opt = h.uv.clone()
+    if uv_opt is .Some(p) {
+        if !abc_gp_is_constant(p) {
+            has_varying = true
+        }
+    }
+    let n_opt = h.normals.clone()
+    if n_opt is .Some(p) {
+        if !abc_gp_is_constant(p) {
+            has_varying = true
+        }
+    }
+    for i in 0u64..h.arb_params.len() {
+        let gp = h.arb_params[i].clone()
+        if !abc_gp_is_constant(gp) {
+            has_varying = true
+        }
+    }
+    for i in 0u64..h.face_sets.len() {
+        let fs = h.face_sets[i].clone()
+        if !abc_ph_is_constant(fs.faces.header) {
+            has_varying = true
+        }
+    }
+    let cs_opt = h.crease_sharpnesses.clone()
+    if cs_opt is .Some(p) {
+        if !abc_ph_is_constant(p.header) {
+            has_varying = true
+        }
+    }
+    let cns_opt = h.corner_sharpnesses.clone()
+    if cns_opt is .Some(p) {
+        if !abc_ph_is_constant(p.header) {
+            has_varying = true
+        }
+    }
+    return .Some(AlembicFixedTopoInfo {
+        face_count: face_count,
+        corner_count: corner_count,
+        has_extra_layers: has_extra_layers,
+        has_varying_extra_layers: has_varying,
+        has_velocities: h.velocities.is_some(),
+    })
+}
+
+pub fn AlembicArchive.positions_at(a: AlembicArchive, data: [u8], object_path: str, time: f64, interpolate: bool) -> Option<Vec<[f32; 3]>> {
+    if !std.f64.is_finite(time) {
+        return .None
+    }
+    let h_opt = abc_resolve_handle(a, data, object_path)
+    let .Some(h) = h_opt else {
+        return .None
+    }
+    let allow_interp = interpolate && abc_topology_static_at(a, data, h, time)
+    let pos_opt = abc_sample_vec3_prop(a, data, h.positions, time, allow_interp)
+    let .Some(points) = pos_opt else {
+        return .None
+    }
+    for i in 0u64..points.len() {
+        let p = points[i]
+        points[i] = [p[0], -p[2], p[1]]
+    }
+    return .Some(points)
+}
+
+priv fn abc_v3s_finite(vs: [[f32; 3]]) -> bool {
+    for v in vs {
+        if !(std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])) {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn abc_v2s_finite(vs: [[f32; 2]]) -> bool {
+    for v in vs {
+        if !(std.f32.is_finite(v[0]) && std.f32.is_finite(v[1])) {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn abc_sample_i32_opt(a: AlembicArchive, data: [u8], move prop: Option<abc_PropRef>, time: f64) -> Option<Vec<i32>> {
+    let .Some(p) = prop else {
+        return .None
+    }
+    let br_opt = abc_bracket_prop(a, p, time)
+    let .Some(br) = br_opt else {
+        return .None
+    }
+    return abc_decode_i32_sample(data, p, br.0)
+}
+
+priv fn abc_sample_f32_opt(a: AlembicArchive, data: [u8], move prop: Option<abc_PropRef>, time: f64) -> Option<Vec<f32>> {
+    let .Some(p) = prop else {
+        return .None
+    }
+    let br_opt = abc_bracket_prop(a, p, time)
+    let .Some(br) = br_opt else {
+        return .None
+    }
+    return abc_decode_f32_sample(data, p, br.0)
+}
+
+priv fn abc_i32_or_empty(move v: Option<Vec<i32>>) -> Vec<i32> {
+    let .Some(x) = v else {
+        return Vec.new<i32>()
+    }
+    return x
+}
+
+priv fn abc_f32_or_empty(move v: Option<Vec<f32>>) -> Vec<f32> {
+    let .Some(x) = v else {
+        return Vec.new<f32>()
+    }
+    return x
+}
+
+pub fn AlembicArchive.read_mesh(a: AlembicArchive, data: [u8], object_path: str, time: f64, opts: MeshSeqReadOptions) -> Result<AlembicMeshFrame, str> {
+    if !std.f64.is_finite(time) {
+        return .Err("non-finite Alembic sample time")
+    }
+    let h_opt = abc_resolve_handle(a, data, object_path)
+    if h_opt is .None {
+        let available = a.mesh_paths(data)
+        if available.is_empty() {
+            return .Err("object_path '${object_path}' not found (archive has no PolyMesh/SubD)")
+        }
+        let names = std.text.join(available, ", ")
+        return .Err("object_path '${object_path}' not found in Alembic archive (available meshes: ${names})")
+    }
+    let h = match h_opt {
+        .Some(v) => v,
+        .None => { return .Err("internal Alembic handle error") },
+    }
+    let fc_opt = h.face_counts.clone()
+    let fc_prop = match fc_opt {
+        .Some(v) => v,
+        .None => { return .Err("Alembic mesh '${h.path}' missing .faceCounts") },
+    }
+    let fi_opt = h.face_indices.clone()
+    let fi_prop = match fi_opt {
+        .Some(v) => v,
+        .None => { return .Err("Alembic mesh '${h.path}' missing .faceIndices") },
+    }
+    let fc_br_opt = abc_bracket_prop(a, fc_prop, time)
+    let fc_br = match fc_br_opt {
+        .Some(v) => v,
+        .None => { return .Err("Alembic mesh '${h.path}' has empty .faceCounts") },
+    }
+    let fi_br_opt = abc_bracket_prop(a, fi_prop, time)
+    let fi_br = match fi_br_opt {
+        .Some(v) => v,
+        .None => { return .Err("Alembic mesh '${h.path}' has empty .faceIndices") },
+    }
+    let counts_opt = abc_decode_i32_sample(data, fc_prop, fc_br.0)
+    let counts = match counts_opt {
+        .Some(v) => v,
+        .None => { return .Err("Alembic mesh '${h.path}' failed to decode .faceCounts") },
+    }
+    let cv_opt = abc_decode_i32_sample(data, fi_prop, fi_br.0)
+    let corner_verts = match cv_opt {
+        .Some(v) => v,
+        .None => { return .Err("Alembic mesh '${h.path}' failed to decode .faceIndices") },
+    }
+    let allow_interp = opts.interpolate && abc_topology_static_at(a, data, h, time)
+    let pos_opt = abc_sample_vec3_prop(a, data, h.positions, time, allow_interp)
+    let positions = match pos_opt {
+        .Some(v) => v,
+        .None => { return .Err("Alembic mesh '${h.path}' failed to decode P") },
+    }
+    let s = if std.f32.is_finite(opts.scale) && opts.scale > 0.0f32 {
+        opts.scale
+    } else {
+        1.0f32
+    }
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        if !(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])) {
+            return .Err("Alembic mesh '${h.path}' has non-finite point")
+        }
+        positions[i] = [p[0] * s, -p[2] * s, p[1] * s]
+    }
+    let nverts = positions.len()
+    let face_offsets = Vec.new<i32>()
+    face_offsets.push(0i32)
+    let running = 0i32
+    for i in 0u64..counts.len() {
+        let c = counts[i]
+        if c < 3i32 {
+            return .Err("Alembic mesh '${h.path}' has face with fewer than 3 vertices (${c})")
+        }
+        let next = std.i32.wrapping_add(running, c)
+        if next < running {
+            return .Err("Alembic mesh face corner count overflow")
+        }
+        running = next
+        face_offsets.push(running)
+    }
+    if running.to_u64() != corner_verts.len() {
+        return .Err("Alembic mesh '${h.path}' .faceCounts sum (${running}) != .faceIndices length (${corner_verts.len()})")
+    }
+    for i in 0u64..corner_verts.len() {
+        let vi = corner_verts[i]
+        if vi < 0i32 || vi.to_u64() >= nverts {
+            return .Err("Alembic mesh '${h.path}' vertex index ${vi} out of range (verts=${nverts})")
+        }
+    }
+    mcc_reverse_per_face(mut corner_verts, face_offsets)
+    let face_count = counts.len()
+    let corner_count = corner_verts.len()
+    let edge_out = mcc_build_edges_from_faces(face_offsets, corner_verts)
+    let edges = edge_out.0
+    let corner_edges = edge_out.1
+    let edge_map = edge_out.2
+    let material_indices = Vec.new<i32>()
+    for _k in 0u64..face_count {
+        material_indices.push(0i32)
+    }
+    for k in 0u64..h.face_sets.len() {
+        let fs = h.face_sets[k].clone()
+        let slot_opt = mcc_resolve_material_slot(fs.name, .None, k, opts.material_names)
+        let slot = match slot_opt {
+            .Some(v) => v,
+            .None => { continue },
+        }
+        let fs_br_opt = abc_bracket_prop(a, fs.faces, time)
+        let .Some(fs_br) = fs_br_opt else {
+            continue
+        }
+        let faces_opt = abc_decode_i32_sample(data, fs.faces, fs_br.0)
+        let .Some(faces) = faces_opt else {
+            continue
+        }
+        for i in 0u64..faces.len() {
+            let fi = faces[i]
+            if fi >= 0i32 {
+                let u = fi.to_u64()
+                if u < face_count {
+                    material_indices[u] = slot
+                }
+            }
+        }
+    }
+    let custom_normals: Option<CustomNormals> = .None
+    let sharp_face = Vec.new<bool>()
+    let normals_opt = h.normals.clone()
+    if normals_opt is .Some(n_gp) {
+        let raw_opt = abc_sample_vec3_prop(a, data, n_gp.vals.clone(), time, allow_interp)
+        if raw_opt is .Some(raw_n) {
+            let expanded: Option<Vec<[f32; 3]>> = .None
+            if n_gp.indices.is_some() {
+                let idx_opt = abc_sample_geom_param_indices(a, data, n_gp.clone(), time)
+                if idx_opt is .Some(idx) {
+                    expanded = abc_expand_v3(raw_n, idx)
+                }
+            } else {
+                expanded = .Some(raw_n)
+            }
+            if expanded is .Some(vals) {
+                if abc_v3s_finite(vals) {
+                    let dom_opt = abc_resolve_normal_domain(n_gp.scope, vals.len(), nverts, face_count, corner_count)
+                    if dom_opt is .Some(domain) {
+                        if !vals.is_empty() {
+                            for i in 0u64..vals.len() {
+                                let n = vals[i]
+                                vals[i] = [n[0], -n[2], n[1]]
+                            }
+                            if domain == MeshDomain.Corner {
+                                mcc_reverse_per_face(mut vals, face_offsets)
+                            } else if domain == MeshDomain.Face {
+                                for _k in 0u64..face_count {
+                                    sharp_face.push(true)
+                                }
+                            }
+                            custom_normals = .Some(CustomNormals.Float {
+                                domain: domain,
+                                values: vals,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let uv_maps = Vec.new<Float2Attribute>()
+    let float2_attributes = Vec.new<Float2Attribute>()
+    let colors = Vec.new<ColorAttribute>()
+    let generic_attributes = Vec.new<GenericAttribute>()
+    if opts.read_uv {
+        let uv_opt = h.uv.clone()
+        if uv_opt is .Some(uv_gp) {
+            if uv_gp.vals.header.extent == 2u32 {
+                let flat_opt = abc_sample_f32_flat_prop(a, data, uv_gp.vals.clone(), time, allow_interp)
+                if flat_opt is .Some(flat) {
+                    let pairs = Vec.new<[f32; 2]>()
+                    let npairs = flat.0.len() / 2u64
+                    for i in 0u64..npairs {
+                        let b = i * 2u64
+                        pairs.push([flat.0[b], flat.0[b + 1u64]])
+                    }
+                    let expanded: Option<Vec<[f32; 2]>> = .None
+                    if uv_gp.indices.is_some() {
+                        let idx_opt = abc_sample_geom_param_indices(a, data, uv_gp.clone(), time)
+                        if idx_opt is .Some(idx) {
+                            expanded = abc_expand_v2(pairs, idx)
+                        }
+                    } else {
+                        expanded = .Some(pairs)
+                    }
+                    if expanded is .Some(vals) {
+                        if abc_v2s_finite(vals) {
+                            let corner_uvs: Option<Vec<[f32; 2]>> = .None
+                            if vals.len() == corner_count && (uv_gp.scope == abc_AbcScope.FaceVarying || uv_gp.scope == abc_AbcScope.Unknown) {
+                                mcc_reverse_per_face(mut vals, face_offsets)
+                                corner_uvs = .Some(vals)
+                            } else if vals.len() == nverts && (uv_gp.scope == abc_AbcScope.Vertex || uv_gp.scope == abc_AbcScope.Varying || uv_gp.scope == abc_AbcScope.Unknown) {
+                                let cuv = Vec.new<[f32; 2]>()
+                                for i in 0u64..corner_verts.len() {
+                                    let vi = corner_verts[i].to_u64()
+                                    cuv.push(vals[vi])
+                                }
+                                corner_uvs = .Some(cuv)
+                            }
+                            if corner_uvs is .Some(cuv) {
+                                let src_opt = uv_gp.source_name.clone()
+                                let name = match src_opt {
+                                    .Some(v) => v,
+                                    .None => "UVMap",
+                                }
+                                let layer = Float2Attribute {
+                                    name: name,
+                                    domain: MeshDomain.Corner,
+                                    values: cuv,
+                                }
+                                uv_maps.push(layer.clone())
+                                float2_attributes.push(layer)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for gpi in 0u64..h.arb_params.len() {
+        let gp = h.arb_params[gpi].clone()
+        let ext = gp.vals.header.extent.to_u64()
+        let pod = gp.vals.header.pod
+        let is_rgb = ext == 3u64 && gp.interpretation == "rgb"
+        let is_rgba = ext == 4u64 && (gp.interpretation == "rgba" || gp.interpretation.is_empty())
+        let is_color = is_rgb || is_rgba
+        let is_uv_like = ext == 2u64 && (pod == abc_pod_float16 || pod == abc_pod_float32 || pod == abc_pod_float64)
+        let is_cd = ext == 3u64 && gp.name == "Cd"
+        let skip = false
+        if is_color {
+            if !opts.read_color {
+                skip = true
+            }
+        } else if is_uv_like {
+            if !opts.read_uv && !opts.read_attributes {
+                skip = true
+            }
+        } else if !opts.read_attributes && !(is_cd && opts.read_color) {
+            skip = true
+        }
+        if skip {
+            continue
+        }
+        let out_name = match gp.source_name.clone() {
+            .Some(v) => v,
+            .None => gp.name.clone(),
+        }
+        if is_color {
+            let flat_opt = abc_sample_f32_flat_prop(a, data, gp.vals.clone(), time, allow_interp)
+            let .Some(flat) = flat_opt else {
+                continue
+            }
+            let rgba = Vec.new<[f32; 4]>()
+            if ext == 3u64 {
+                let n3 = flat.0.len() / 3u64
+                for i in 0u64..n3 {
+                    let b = i * 3u64
+                    rgba.push([flat.0[b], flat.0[b + 1u64], flat.0[b + 2u64], 1.0f32])
+                }
+            } else {
+                let n4 = flat.0.len() / 4u64
+                for i in 0u64..n4 {
+                    let b = i * 4u64
+                    rgba.push([flat.0[b], flat.0[b + 1u64], flat.0[b + 2u64], flat.0[b + 3u64]])
+                }
+            }
+            let vals: Vec<[f32; 4]> = rgba
+            if gp.indices.is_some() {
+                let idx_opt = abc_sample_geom_param_indices(a, data, gp.clone(), time)
+                let .Some(idx) = idx_opt else {
+                    continue
+                }
+                let exp_opt = abc_expand_v4(vals, idx)
+                let .Some(exp) = exp_opt else {
+                    continue
+                }
+                vals = exp
+            }
+            let dom_opt = abc_resolve_scope_domain(gp.scope, vals.len(), nverts, face_count, corner_count)
+            let .Some(dom) = dom_opt else {
+                continue
+            }
+            let domain = dom.0
+            let expected = dom.1
+            let broadcast = dom.2
+            if broadcast {
+                if vals.is_empty() {
+                    continue
+                }
+                let first = vals[0]
+                let filled = Vec.new<[f32; 4]>()
+                for _k in 0u64..expected {
+                    filled.push(first)
+                }
+                vals = filled
+            }
+            if domain == MeshDomain.Corner {
+                mcc_reverse_per_face(mut vals, face_offsets)
+            }
+            colors.push(ColorAttribute {
+                name: out_name,
+                domain: domain,
+                values: vals,
+            })
+        } else if is_uv_like {
+            let flat_opt = abc_sample_f32_flat_prop(a, data, gp.vals.clone(), time, allow_interp)
+            let .Some(flat) = flat_opt else {
+                continue
+            }
+            let vals = Vec.new<[f32; 2]>()
+            let n2 = flat.0.len() / 2u64
+            for i in 0u64..n2 {
+                let b = i * 2u64
+                vals.push([flat.0[b], flat.0[b + 1u64]])
+            }
+            if gp.indices.is_some() {
+                let idx_opt = abc_sample_geom_param_indices(a, data, gp.clone(), time)
+                let .Some(idx) = idx_opt else {
+                    continue
+                }
+                let exp_opt = abc_expand_v2(vals, idx)
+                let .Some(exp) = exp_opt else {
+                    continue
+                }
+                vals = exp
+            }
+            let dom_opt = abc_resolve_scope_domain(gp.scope, vals.len(), nverts, face_count, corner_count)
+            let .Some(dom) = dom_opt else {
+                continue
+            }
+            let domain = dom.0
+            let expected = dom.1
+            let broadcast = dom.2
+            if broadcast {
+                if vals.is_empty() {
+                    continue
+                }
+                let first = vals[0]
+                let filled = Vec.new<[f32; 2]>()
+                for _k in 0u64..expected {
+                    filled.push(first)
+                }
+                vals = filled
+            }
+            if domain == MeshDomain.Corner {
+                mcc_reverse_per_face(mut vals, face_offsets)
+            }
+            let layer = Float2Attribute {
+                name: out_name.clone(),
+                domain: domain,
+                values: vals,
+            }
+            if domain == MeshDomain.Corner && opts.read_uv {
+                uv_maps.push(layer.clone())
+            }
+            if opts.read_uv || opts.read_attributes {
+                float2_attributes.push(layer)
+            }
+        } else if ext == 3u64 && (pod == abc_pod_float16 || pod == abc_pod_float32 || pod == abc_pod_float64) {
+            let v3_opt = abc_sample_vec3_prop(a, data, gp.vals.clone(), time, allow_interp)
+            let .Some(vals) = v3_opt else {
+                continue
+            }
+            if gp.indices.is_some() {
+                let idx_opt = abc_sample_geom_param_indices(a, data, gp.clone(), time)
+                let .Some(idx) = idx_opt else {
+                    continue
+                }
+                let exp_opt = abc_expand_v3(vals, idx)
+                let .Some(exp) = exp_opt else {
+                    continue
+                }
+                vals = exp
+            }
+            let dom_opt = abc_resolve_scope_domain(gp.scope, vals.len(), nverts, face_count, corner_count)
+            let .Some(dom) = dom_opt else {
+                continue
+            }
+            let domain = dom.0
+            let expected = dom.1
+            let broadcast = dom.2
+            if broadcast {
+                if vals.is_empty() {
+                    continue
+                }
+                let first = vals[0]
+                let filled = Vec.new<[f32; 3]>()
+                for _k in 0u64..expected {
+                    filled.push(first)
+                }
+                vals = filled
+            }
+            if domain == MeshDomain.Corner {
+                mcc_reverse_per_face(mut vals, face_offsets)
+            }
+            if is_cd && opts.read_color {
+                let cvals = Vec.new<[f32; 4]>()
+                for i in 0u64..vals.len() {
+                    let v = vals[i]
+                    cvals.push([v[0], v[1], v[2], 1.0f32])
+                }
+                colors.push(ColorAttribute {
+                    name: out_name.clone(),
+                    domain: domain,
+                    values: cvals,
+                })
+            }
+            if opts.read_attributes {
+                if !is_cd && (gp.interpretation == "point" || gp.interpretation == "vector" || gp.interpretation == "normal") {
+                    for i in 0u64..vals.len() {
+                        let v = vals[i]
+                        vals[i] = [v[0], -v[2], v[1]]
+                    }
+                }
+                generic_attributes.push(GenericAttribute {
+                    name: out_name,
+                    domain: domain,
+                    values: AttributeValues.Vector(vals),
+                    single: false,
+                })
+            }
+        } else if ext == 1u64 && (pod == abc_pod_float16 || pod == abc_pod_float32 || pod == abc_pod_float64) {
+            let flat_opt = abc_sample_f32_flat_prop(a, data, gp.vals.clone(), time, allow_interp)
+            let .Some(flat) = flat_opt else {
+                continue
+            }
+            let vals = flat.0.clone()
+            if gp.indices.is_some() {
+                let idx_opt = abc_sample_geom_param_indices(a, data, gp.clone(), time)
+                let .Some(idx) = idx_opt else {
+                    continue
+                }
+                let exp_opt = abc_expand_f32(vals, idx)
+                let .Some(exp) = exp_opt else {
+                    continue
+                }
+                vals = exp
+            }
+            let dom_opt = abc_resolve_scope_domain(gp.scope, vals.len(), nverts, face_count, corner_count)
+            let .Some(dom) = dom_opt else {
+                continue
+            }
+            let domain = dom.0
+            let expected = dom.1
+            let broadcast = dom.2
+            if broadcast {
+                if vals.is_empty() {
+                    continue
+                }
+                let first = vals[0]
+                let filled = Vec.new<f32>()
+                for _k in 0u64..expected {
+                    filled.push(first)
+                }
+                vals = filled
+            }
+            if domain == MeshDomain.Corner {
+                mcc_reverse_per_face(mut vals, face_offsets)
+            }
+            generic_attributes.push(GenericAttribute {
+                name: out_name,
+                domain: domain,
+                values: AttributeValues.Float(vals),
+                single: false,
+            })
+        } else if ext == 1u64 && pod == abc_pod_bool {
+            let br_opt = abc_bracket_prop(a, gp.vals.clone(), time)
+            let .Some(br) = br_opt else {
+                continue
+            }
+            let sp_opt = abc_raw_array_sample(data, gp.vals.clone(), br.0)
+            let .Some(sp) = sp_opt else {
+                continue
+            }
+            let payload = data[sp.off..sp.off + sp.len]
+            let count = sp.count
+            let vals = Vec.new<bool>()
+            if count > payload.len() {
+                continue
+            }
+            for i in 0u64..count {
+                vals.push(payload[i] != 0u8)
+            }
+            if gp.indices.is_some() {
+                let idx_opt = abc_sample_geom_param_indices(a, data, gp.clone(), time)
+                let .Some(idx) = idx_opt else {
+                    continue
+                }
+                let exp_opt = abc_expand_bool(vals, idx)
+                let .Some(exp) = exp_opt else {
+                    continue
+                }
+                vals = exp
+            }
+            let dom_opt = abc_resolve_scope_domain(gp.scope, vals.len(), nverts, face_count, corner_count)
+            let .Some(dom) = dom_opt else {
+                continue
+            }
+            let domain = dom.0
+            let expected = dom.1
+            let broadcast = dom.2
+            if broadcast {
+                if vals.is_empty() {
+                    continue
+                }
+                let first = vals[0]
+                let filled = Vec.new<bool>()
+                for _k in 0u64..expected {
+                    filled.push(first)
+                }
+                vals = filled
+            }
+            if domain == MeshDomain.Corner {
+                mcc_reverse_per_face(mut vals, face_offsets)
+            }
+            generic_attributes.push(GenericAttribute {
+                name: out_name,
+                domain: domain,
+                values: AttributeValues.Bool(vals),
+                single: false,
+            })
+        } else if ext == 1u64 && (pod == abc_pod_int8 || pod == abc_pod_uint8 || pod == abc_pod_int16 || pod == abc_pod_uint16 || pod == abc_pod_int32 || pod == abc_pod_uint32) {
+            let br_opt = abc_bracket_prop(a, gp.vals.clone(), time)
+            let .Some(br) = br_opt else {
+                continue
+            }
+            let vals_opt = abc_decode_i32_sample(data, gp.vals.clone(), br.0)
+            let .Some(vals) = vals_opt else {
+                continue
+            }
+            if gp.indices.is_some() {
+                let idx_opt = abc_sample_geom_param_indices(a, data, gp.clone(), time)
+                let .Some(idx) = idx_opt else {
+                    continue
+                }
+                let exp_opt = abc_expand_i32(vals, idx)
+                let .Some(exp) = exp_opt else {
+                    continue
+                }
+                vals = exp
+            }
+            let dom_opt = abc_resolve_scope_domain(gp.scope, vals.len(), nverts, face_count, corner_count)
+            let .Some(dom) = dom_opt else {
+                continue
+            }
+            let domain = dom.0
+            let expected = dom.1
+            let broadcast = dom.2
+            if broadcast {
+                if vals.is_empty() {
+                    continue
+                }
+                let first = vals[0]
+                let filled = Vec.new<i32>()
+                for _k in 0u64..expected {
+                    filled.push(first)
+                }
+                vals = filled
+            }
+            if domain == MeshDomain.Corner {
+                mcc_reverse_per_face(mut vals, face_offsets)
+            }
+            generic_attributes.push(GenericAttribute {
+                name: out_name,
+                domain: domain,
+                values: AttributeValues.Int(vals),
+                single: false,
+            })
+        }
+    }
+    let ci = abc_sample_i32_opt(a, data, h.crease_indices.clone(), time)
+    let cl = abc_sample_i32_opt(a, data, h.crease_lengths.clone(), time)
+    let cs = abc_sample_f32_opt(a, data, h.crease_sharpnesses.clone(), time)
+    let cni = abc_sample_i32_opt(a, data, h.corner_indices.clone(), time)
+    let cns = abc_sample_f32_opt(a, data, h.corner_sharpnesses.clone(), time)
+    let ci_v = abc_i32_or_empty(ci)
+    let cl_v = abc_i32_or_empty(cl)
+    let cs_v = abc_f32_or_empty(cs)
+    let cni_v = abc_i32_or_empty(cni)
+    let cns_v = abc_f32_or_empty(cns)
+    mcc_append_crease_attributes(edges.len(), nverts, edge_map, .Some(ci_v.view_of()), .Some(cl_v.view_of()), .Some(cs_v.view_of()), .Some(cni_v.view_of()), .Some(cns_v.view_of()), mut generic_attributes)
+    let vel_prop: Option<abc_PropRef> = .None
+    if opts.velocity_name.is_empty() {
+        let hv_opt = h.velocities.clone()
+        if hv_opt is .Some(hv) {
+            vel_prop = .Some(hv)
+        }
+        if vel_prop is .None {
+            for i in 0u64..h.arb_params.len() {
+                let gp = h.arb_params[i].clone()
+                if gp.name == "v" || gp.name == "velocity" {
+                    vel_prop = .Some(gp.vals.clone())
+                    break
+                }
+            }
+        }
+    } else if opts.velocity_name == ".velocities" {
+        let hv_opt = h.velocities.clone()
+        if hv_opt is .Some(hv) {
+            vel_prop = .Some(hv)
+        }
+    } else {
+        for i in 0u64..h.arb_params.len() {
+            let gp = h.arb_params[i].clone()
+            if gp.name == opts.velocity_name {
+                vel_prop = .Some(gp.vals.clone())
+                break
+            }
+        }
+        if vel_prop is .None {
+            for i in 0u64..h.extra_geom_props.len() {
+                let ep = h.extra_geom_props[i].clone()
+                if ep.header.name == opts.velocity_name {
+                    vel_prop = .Some(ep)
+                    break
+                }
+            }
+        }
+    }
+    let velocities: Option<Vec<[f32; 3]>> = .None
+    if vel_prop is .Some(vp) {
+        if std.f32.is_finite(opts.velocity_factor) {
+            let vels_opt = abc_sample_vec3_prop(a, data, vp, time, allow_interp)
+            if vels_opt is .Some(vels) {
+                if vels.len() == nverts && abc_v3s_finite(vels) {
+                    let vf = opts.velocity_factor * s
+                    for i in 0u64..vels.len() {
+                        let v = vels[i]
+                        vels[i] = [v[0] * vf, -v[2] * vf, v[1] * vf]
+                    }
+                    if abc_v3s_finite(vels) {
+                        let kept = Vec.new<GenericAttribute>()
+                        let old_attrs = generic_attributes
+                        generic_attributes = kept
+                        for attr in old_attrs {
+                            if attr.name != "velocity" {
+                                generic_attributes.push(attr.clone())
+                            }
+                        }
+                        generic_attributes.push(GenericAttribute {
+                            name: "velocity",
+                            domain: MeshDomain.Point,
+                            values: AttributeValues.Vector(vels.clone()),
+                            single: false,
+                        })
+                        velocities = .Some(vels)
+                    }
+                }
+            }
+        }
+    }
+    let uvs: Vec<[f32; 2]> = []
+    let active_uv_index: Option<u64> = .None
+    for i in 0u64..uv_maps.len() {
+        let m_opt = uv_maps.get_view(i)
+        let .Some(m) = m_opt else {
+            continue
+        }
+        if m.name == "UVMap" || m.name == "st" || m.name == "uv" {
+            uvs = m.values.clone()
+            active_uv_index = .Some(i)
+            break
+        }
+    }
+    if active_uv_index is .None && !uv_maps.is_empty() {
+        let m0_opt = uv_maps.get_view(0u64)
+        if m0_opt is .Some(m0) {
+            uvs = m0.values.clone()
+            active_uv_index = .Some(0u64)
+        }
+    }
+    let name = abc_leaf(h.path)
+    let mesh = Mesh {
+        old: 0u64,
+        name: name,
+        positions: positions,
+        edges: edges,
+        corner_verts: corner_verts,
+        corner_edges: corner_edges,
+        face_offsets: face_offsets,
+        uvs: uvs,
+        active_uv_index: active_uv_index,
+        uv_maps: uv_maps,
+        float2_attributes: float2_attributes,
+        material_indices: material_indices,
+        sharp_face: sharp_face,
+        sharp_edge: [],
+        vertex_groups: [],
+        weights: [],
+        custom_normals: custom_normals,
+        normals: [],
+        colors: colors,
+    }
+    return .Ok(AlembicMeshFrame {
+        mesh: mesh,
+        generic_attributes: generic_attributes,
+        velocities: velocities,
+        topology_varying: h.topology_varying,
+    })
+}
+
+/// Read a complete PolyMesh or SubD frame from an Ogawa Alembic archive at time.
+pub fn read_alembic_mesh(data: [u8], object_path: str, time: f64, opts: MeshSeqReadOptions) -> Result<AlembicMeshFrame, str> {
+    let parsed = AlembicArchive.parse(data)
+    let a = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) },
+    }
+    return a.read_mesh(data, object_path, time, opts)
+}
+
+/// Read cached PolyMesh "P" positions from an Ogawa Alembic archive at time.
+pub fn alembic_positions(data: [u8], object_path: str, time: f64, interpolate: bool) -> Option<Vec<[f32; 3]>> {
+    if !std.f64.is_finite(time) {
+        return .None
+    }
+    let parsed = AlembicArchive.parse(data)
+    let .Ok(a) = parsed else {
+        return .None
+    }
+    return a.positions_at(data, object_path, time, interpolate)
+}

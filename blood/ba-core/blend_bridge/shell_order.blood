@@ -1,0 +1,259 @@
+//! Reconstruct the edge domain between Solidify and Subsurf. The topology
+//! planner only carries polygon loops; OpenSubdiv numbers its limit samples
+//! by coarse edge ID and uses the first corner as the face grid origin.
+namespace ba_core.blend_bridge.shell_order
+
+priv fn so_key(a: i32, b: i32) -> ba_core.I32Pair {
+    if a < b {
+        return ba_core.I32Pair { a: a, b: b }
+    }
+    ba_core.I32Pair { a: b, b: a }
+}
+
+pub fn restore(source: ba_blend.Mesh, mut shell: ba_blend.Mesh) -> Option<()> {
+    let n_raw = source.positions.len()
+    if n_raw > std.i32.MAX.to_u64() {
+        return .None
+    }
+    let n = n_raw.to_i32()
+    let sides = 2u64 * source.face_count()
+    let corners = source.corner_verts.len()
+    if shell.positions.len() != 2u64 * n.to_u64() {
+        return .None
+    }
+    let side_off_opt = shell.face_offsets.get_cloned(sides)
+    if side_off_opt is .None {
+        return .None
+    }
+    let .Some(side_off) = side_off_opt else {
+        return .None
+    }
+    if side_off < 0i32
+        || side_off.to_u64() != corners * 2u64
+        || source.edges.len() > corners
+        || source.edges.is_empty()
+        || shell.material_indices.len() != shell.face_count()
+        || shell.sharp_face.len() != shell.face_count()
+        || !(shell.uvs.is_empty() || shell.uvs.len() == shell.corner_verts.len())
+    {
+        return .None
+    }
+    let ids: Map<ba_core.I32Pair, i32> = Map.new<ba_core.I32Pair, i32>()
+    let edges = Vec.with_capacity<[i32; 2]>(source.edges.len() * 2u64)
+    let layers = [0i32, n]
+    let li = 0u64
+    while li < 2u64 {
+        let lyr = layers[li]
+        let ei = 0u64
+        while ei < source.edges.len() {
+            let edge_pair = source.edges[ei]
+            let a = edge_pair[0u64]
+            let b = edge_pair[1u64]
+            if a < 0i32 || a >= n || b < 0i32 || b >= n || a == b {
+                return .None
+            }
+            let edge = [a + lyr, b + lyr]
+            if ids.replace(so_key(edge[0u64], edge[1u64]), edges.len().to_i32()).is_some() {
+                return .None
+            }
+            edges.push(edge)
+            ei += 1u64
+        }
+        li += 1u64
+    }
+    // MOD_solidify_extrude appends the rim faces in source edge order
+    // and their cross-layer edges in source vertex order.
+    let rim = Vec.new<(i32, u64)>()
+    let boundary = Vec.filled<bool>(n.to_u64(), false)
+    let shell_face_count = shell.face_count()
+    let f = sides
+    while f < shell_face_count {
+        let face_opt = shell.face_verts(f)
+        if face_opt is .None {
+            return .None
+        }
+        let .Some(face) = face_opt else {
+            return .None
+        }
+        if face.len() != 4u64 {
+            return .None
+        }
+        let a = face[0u64]
+        let c = face[1u64]
+        let d = face[2u64]
+        let b = face[3u64]
+        if a < 0i32 || a >= n || b < 0i32 || b >= n || c != a + n || d != b + n {
+            return .None
+        }
+        boundary[a.to_u64()] = true
+        boundary[b.to_u64()] = true
+        let id_opt = ids.lookup(so_key(a, b))
+        if id_opt is .None {
+            return .None
+        }
+        let .Some(id) = id_opt else {
+            return .None
+        }
+        rim.push((id, f))
+        f += 1u64
+    }
+    rim.sort_by({ x, y => {
+        if x.0 < y.0 {
+            return Ordering.Less
+        }
+        if x.0 > y.0 {
+            return Ordering.Greater
+        }
+        if x.1 < y.1 {
+            return Ordering.Less
+        }
+        if x.1 > y.1 {
+            return Ordering.Greater
+        }
+        Ordering.Equal
+    } })
+    let bi = 0u64
+    while bi < boundary.len() {
+        if boundary[bi] {
+            let edge = [bi.to_i32(), bi.to_i32() + n]
+            ids.replace(so_key(edge[0u64], edge[1u64]), edges.len().to_i32())
+            edges.push(edge)
+        }
+        bi += 1u64
+    }
+    let corners_len = shell.corner_verts.len()
+    let order = Vec.with_capacity<u64>(corners_len)
+    let verts = Vec.with_capacity<i32>(corners_len)
+    let corner_edges = Vec.with_capacity<i32>(corners_len)
+    let uvs = Vec.with_capacity<[f32; 2]>(shell.uvs.len())
+    let materials = Vec.with_capacity<i32>(shell_face_count)
+    let sharp = Vec.with_capacity<bool>(shell_face_count)
+    let face_order = Vec.with_capacity<u64>(sides + rim.len())
+    let f0 = 0u64
+    while f0 < sides {
+        face_order.push(f0)
+        f0 += 1u64
+    }
+    let rf = 0u64
+    while rf < rim.len() {
+        face_order.push(rim[rf].1)
+        rf += 1u64
+    }
+    let foi = 0u64
+    while foi < face_order.len() {
+        let f = face_order[foi]
+        let face_opt = shell.face_verts(f)
+        if face_opt is .None {
+            return .None
+        }
+        let .Some(face) = face_opt else {
+            return .None
+        }
+        let start = shell.face_offsets[f].to_u64()
+        // The reversed shell keeps corner zero. The rim starts at the
+        // end of the boundary edge and runs back along the outer face.
+        let shift = if f < source.face_count() { 0u64 } else { face.len() - 1u64 }
+        let face_len = face.len()
+        let i = 0u64
+        while i < face_len {
+            let j = (i + shift) % face_len
+            let a = face[j]
+            let b = face[(j + 1u64) % face_len]
+            verts.push(a)
+            let edge_id_opt = ids.lookup(so_key(a, b))
+            if edge_id_opt is .None {
+                return .None
+            }
+            let .Some(edge_id) = edge_id_opt else {
+                return .None
+            }
+            corner_edges.push(edge_id)
+            order.push(start + j)
+            if !shell.uvs.is_empty() {
+                uvs.push(shell.uvs[start + j])
+            }
+            i += 1u64
+        }
+        materials.push(shell.material_indices[f])
+        sharp.push(shell.sharp_face[f])
+        foi += 1u64
+    }
+    let active_idx = shell.active_uv_index
+    shell.edges = edges
+    shell.corner_edges = corner_edges
+    shell.corner_verts = verts
+    shell.uvs = uvs
+    let ui = 0u64
+    while ui < shell.uv_maps.len() {
+        if shell.uv_maps[ui].domain == ba_blend.MeshDomain.Corner
+            && shell.uv_maps[ui].values.len() == corners_len
+        {
+            let is_active = match active_idx {
+                .Some(ai) => ai == ui,
+                .None => false,
+            }
+            if is_active {
+                shell.uv_maps[ui].values = shell.uvs.clone()
+            } else {
+                let old_vals = shell.uv_maps[ui].values.clone()
+                let new_vals = Vec.with_capacity<[f32; 2]>(order.len())
+                let oi = 0u64
+                while oi < order.len() {
+                    new_vals.push(old_vals[order[oi]])
+                    oi += 1u64
+                }
+                shell.uv_maps[ui].values = new_vals
+            }
+        }
+        ui += 1u64
+    }
+    let fai = 0u64
+    while fai < shell.float2_attributes.len() {
+        if shell.float2_attributes[fai].domain == ba_blend.MeshDomain.Corner
+            && shell.float2_attributes[fai].values.len() == corners_len
+        {
+            let attr_name = shell.float2_attributes[fai].name.clone()
+            let found = u64.MAX
+            let ui2 = 0u64
+            while ui2 < shell.uv_maps.len() {
+                if shell.uv_maps[ui2].name == attr_name {
+                    found = ui2
+                    break
+                }
+                ui2 += 1u64
+            }
+            if found != u64.MAX {
+                shell.float2_attributes[fai].values = shell.uv_maps[found].values.clone()
+            } else {
+                let old_vals = shell.float2_attributes[fai].values.clone()
+                let new_vals = Vec.with_capacity<[f32; 2]>(order.len())
+                let oi = 0u64
+                while oi < order.len() {
+                    new_vals.push(old_vals[order[oi]])
+                    oi += 1u64
+                }
+                shell.float2_attributes[fai].values = new_vals
+            }
+        }
+        fai += 1u64
+    }
+    let coli = 0u64
+    while coli < shell.colors.len() {
+        if shell.colors[coli].domain == ba_blend.MeshDomain.Corner
+            && shell.colors[coli].values.len() == corners_len
+        {
+            let old_vals = shell.colors[coli].values.clone()
+            let new_vals = Vec.with_capacity<[f32; 4]>(order.len())
+            let oi = 0u64
+            while oi < order.len() {
+                new_vals.push(old_vals[order[oi]])
+                oi += 1u64
+            }
+            shell.colors[coli].values = new_vals
+        }
+        coli += 1u64
+    }
+    shell.material_indices = materials
+    shell.sharp_face = sharp
+    .Some(())
+}

@@ -1,0 +1,124 @@
+//! Which objects a light reaches and which cast its shadows.
+
+namespace ba_core.dom
+
+/// The two halves of light linking.
+@derive(Copy, Eq, Show)
+pub enum LightLink {
+    /// The objects the light shines on.
+    Receivers
+    /// The objects that cast a shadow in its light.
+    Blockers
+}
+
+pub fn LightLink.field(l: LightLink) -> str {
+    return match l {
+        .Receivers => "receiver_collection",
+        .Blockers => "blocker_collection",
+    }
+}
+
+/// Links `light` to `objects` alone, or with `exclude` to everything but them, in place
+/// of what it was linked to. Excluding nothing links it to everything again.
+///
+/// As in Blender, the objects sit in a collection of their own, "Receivers for Key" or
+/// "Blockers for Key", outside every scene. A collection the light was given by other
+/// means is let go and stays as it is.
+pub fn NativeEngine.link_light(
+    mut eng: NativeEngine,
+    light: Handle,
+    link: LightLink,
+    objects: [Handle],
+    exclude: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if objects.is_empty() && !exclude {
+        return .Err(ShimError.invalid("a light needs an object to be linked to"))
+    }
+    let field = link.field()
+    let wanted = Vec.with_capacity<(u64, i64)>(objects.len())
+    let oi = 0u64
+    while oi < objects.len() {
+        let state: i64 = if exclude { 1i64 } else { 0i64 }
+        wanted.push((objects[oi].old(), state))
+        oi += 1u64
+    }
+    wanted.sort_unstable()
+    wanted.dedup()
+    let old_opt = eng.ptr(light, field)?
+    let current = dll_linked_to(eng, old_opt)?
+    if std.slice.eq(current.view_of(), wanted.view_of()) {
+        return .Ok(())
+    }
+    let prefix: str = match link {
+        .Receivers => "Receivers for ",
+        .Blockers => "Blockers for ",
+    }
+    return eng.transaction({ mut engine => {
+        engine.set_ptr(light, field, .None)?
+        match old_opt {
+            .Some(old) => {
+                let named = false
+                let old_name_val = engine.get_json(old, "name")?
+                if old_name_val.as_str() is .Some(n) && std.text.starts_with(n, prefix) {
+                    named = true
+                }
+                let users_zero = ba_core.j_eq(engine.get_json(old, "users")?, ba_core.j_i64(0i64))
+                if named && users_zero {
+                    engine.remove(old)?
+                }
+            }
+            .None => {}
+        }
+        if wanted.is_empty() {
+            return .Ok(())
+        }
+        let light_name_val = engine.get_json(light, "name")?
+        let light_name: str = match light_name_val.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        }
+        let name = "${prefix}${light_name}"
+        let collection = engine.create(Kind.Collection, name)?
+        engine.edit({ mut e => {
+            let wi = 0u64
+            while wi < wanted.len() {
+                let object = wanted[wi].0
+                let state = wanted[wi].1
+                wi += 1u64
+                let item = e.add(collection.old(), "CollectionObject", 1u64)?
+                e.ptr(item, "ob", object)?
+                e.int(item, "light_linking.link_state", state)?
+                e.push(collection.key, "gobject", item)?
+                e.note_collection_link_added(collection.key, item.old, object)
+            }
+            return .Ok(())
+        }})?
+        engine.set_ptr(light, field, .Some(collection))?
+        return match ba_core.blend_bridge.check_light_links(engine.document()) {
+            .Ok(_) => .Ok(()),
+            .Err(msg) => .Err(ShimError.invalid(msg)),
+        }
+    }})
+}
+
+/// The objects right in a linking collection with their states, in order. A collection
+/// that holds others matches no list.
+priv fn dll_linked_to(eng: NativeEngine, collection: Option<Handle>) -> Result<Vec<(u64, i64)>, ShimError> {
+    let linked = Vec.new<(u64, i64)>()
+    let collection_handle = match collection {
+        .Some(h) => h,
+        .None => return .Ok(linked),
+    }
+    let value = eng.value(collection_handle)?
+    for item in value.list("gobject") {
+        linked.push((item.ptr("ob"), item.int("light_linking.link_state")))
+    }
+    for child in value.list("children") {
+        linked.push((0u64, child.int("light_linking.link_state")))
+    }
+    linked.sort_unstable()
+    if linked.is_empty() {
+        linked.push((0u64, 0i64))
+    }
+    return .Ok(linked)
+}

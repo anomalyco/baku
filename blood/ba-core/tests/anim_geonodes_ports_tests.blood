@@ -1,0 +1,2215 @@
+/// Behavioral tests for animation curves, driver VM, shape keys, armature,
+/// constraints and IK; geometry-node modifiers, node graphs and subdivision
+/// junctions; the BSG1 bridge; and the typed core service ports.
+namespace ba_core.t_anim_gn_ports
+
+priv fn agp_id(n: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0u64] = n
+    out[15u64] = 15u8
+    out
+}
+
+priv fn agp_near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn agp_near64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn agp_vec3_near(a: math.Vec3, x: f32, y: f32, z: f32, tol: f32) -> bool {
+    agp_near(a.x, x, tol) && agp_near(a.y, y, tol) && agp_near(a.z, z, tol)
+}
+
+priv fn agp_vec4_near(a: math.Vec4, x: f32, y: f32, z: f32, w: f32, tol: f32) -> bool {
+    agp_near(a.x, x, tol) && agp_near(a.y, y, tol) && agp_near(a.z, z, tol) && agp_near(a.w, w, tol)
+}
+
+priv fn agp_translation(m: math.Mat4) -> math.Vec3 {
+    math.Vec3.new(m.w_axis.x, m.w_axis.y, m.w_axis.z)
+}
+
+priv fn agp_mat4_near(a: math.Mat4, b: math.Mat4, tol: f32) -> bool {
+    agp_vec4_near(a.x_axis, b.x_axis.x, b.x_axis.y, b.x_axis.z, b.x_axis.w, tol) &&
+        agp_vec4_near(a.y_axis, b.y_axis.x, b.y_axis.y, b.y_axis.z, b.y_axis.w, tol) &&
+        agp_vec4_near(a.z_axis, b.z_axis.x, b.z_axis.y, b.z_axis.z, b.z_axis.w, tol) &&
+        agp_vec4_near(a.w_axis, b.w_axis.x, b.w_axis.y, b.w_axis.z, b.w_axis.w, tol)
+}
+
+priv fn agp_identity4() -> [[f32; 4]; 4] {
+    [
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    ]
+}
+
+priv fn agp_identity3() -> [[f32; 3]; 3] {
+    [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    ]
+}
+
+priv fn agp_bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn agp_err<T: ?Discard>(move r: Result<T, ba_core.Error>) -> ba_core.Error {
+    match r {
+        .Ok(_v) => {
+            assert false
+            return ba_core.err("expected an error")
+        }
+        .Err(e) => return e
+    }
+}
+
+priv fn agp_kf(frame: f32, value: f32, interp: u8) -> ba_blend.Keyframe {
+    let k = ba_blend.Keyframe {}
+    k.frame = frame
+    k.value = value
+    k.co = [frame, value]
+    k.interpolation = interp
+    k
+}
+
+priv fn agp_bezier_kf(
+    frame: f32,
+    value: f32,
+    left: [f32; 2],
+    right: [f32; 2],
+) -> ba_blend.Keyframe {
+    let k = ba_blend.Keyframe {}
+    k.frame = frame
+    k.value = value
+    k.co = [frame, value]
+    k.interpolation = 2u8
+    k.handle_left = left
+    k.handle_right = right
+    k
+}
+
+priv fn agp_block(
+    name: str,
+    move positions: Vec<[f32; 3]>,
+    relative: u64,
+    muted: bool,
+    vgroup: str,
+    position: f32,
+    interpolation: i32,
+) -> ba_blend.KeyBlock {
+    ba_blend.KeyBlock {
+        name: name.clone()
+        positions: positions
+        relative: relative
+        value: 0.0f32
+        slider_min: 0.0f32
+        slider_max: 1.0f32
+        position: position
+        interpolation: interpolation
+        muted: muted
+        vertex_group: vgroup.clone()
+    }
+}
+
+priv fn agp_shape_keys(
+    relative: bool,
+    time: f32,
+    basis: u64,
+    move blocks: Vec<ba_blend.KeyBlock>,
+) -> ba_blend.ShapeKeys {
+    ba_blend.ShapeKeys {
+        old: 0u64
+        name: "Key"
+        relative: relative
+        time: time
+        basis: basis
+        blocks: blocks
+    }
+}
+
+priv fn agp_compiled(expression: str, names: [str]) -> Result<ba_core.anim.CompiledExpr, ba_core.Error> {
+    match ba_core.anim.CompiledExpr.compile(expression, names) {
+        .Ok(e) => return .Ok(e),
+        .Err(err) => return .Err(ba_core.err(ba_core.anim.CompileError.format(err))),
+    }
+}
+
+priv fn agp_driver_eval(
+    expr: ba_core.anim.CompiledExpr,
+    frame: f64,
+    vars: [f64],
+) -> Result<f64, ba_core.Error> needs { ba_core.CoreOs } {
+    match expr.eval(frame, vars) {
+        .Ok(v) => return .Ok(v),
+        .Err(_) => return .Err(ba_core.err("driver evaluation failed")),
+    }
+}
+
+priv fn agp_compile_error(expression: str, names: [str]) -> ba_core.anim.CompileError {
+    match ba_core.anim.CompiledExpr.compile(expression, names) {
+        .Ok(_) => {
+            assert false
+            return .Syntax("expected compile failure")
+        }
+        .Err(err) => return err
+    }
+}
+
+priv fn agp_socket_path(
+    path: str,
+) -> Result<(str, bool, ba_core.anim.SocketSelector), ba_core.Error> {
+    match ba_core.anim.parse_node_socket_default_path(path)? {
+        .Some(v) => return .Ok(v),
+        .None => return .Err(ba_core.err("expected a socket default path")),
+    }
+}
+
+priv fn agp_gn_cube(e: ba_core.geonodes.Engine) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    ba_core.geonodes.MeshPrimitive.build(
+        ba_core.geonodes.MeshPrimitive.Cube { size: math.Vec3.new(2.0f32, 2.0f32, 2.0f32) },
+        e
+    )
+}
+
+priv fn agp_gn_quad(e: ba_core.geonodes.Engine) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let topo = ba_core.geonodes.Topology.default()
+    topo.push([0u32, 1u32, 2u32, 3u32])
+    let positions: [math.Vec3] = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ]
+    ba_core.geonodes.Mesh.new(e, positions, topo, [])
+}
+
+priv fn agp_bounds(positions: [math.Vec4]) -> (math.Vec3, math.Vec3) {
+    let first = positions[0u64].truncate()
+    let min_v = math.Vec3.new(first.x, first.y, first.z)
+    let max_v = math.Vec3.new(first.x, first.y, first.z)
+    let i = 1u64
+    while i < positions.len() {
+        let p = positions[i].truncate()
+        min_v.x = std.f32.min(min_v.x, p.x)
+        min_v.y = std.f32.min(min_v.y, p.y)
+        min_v.z = std.f32.min(min_v.z, p.z)
+        max_v.x = std.f32.max(max_v.x, p.x)
+        max_v.y = std.f32.max(max_v.y, p.y)
+        max_v.z = std.f32.max(max_v.z, p.z)
+        i += 1u64
+    }
+    (min_v, max_v)
+}
+
+priv fn agp_bounds_pair(
+    o: Option<(math.Vec3, math.Vec3)>
+) -> Result<(math.Vec3, math.Vec3), ba_core.Error> {
+    match o {
+        .Some(v) => return .Ok(v),
+        .None => return .Err(ba_core.err("mesh has no bounds"))
+    }
+}
+
+priv fn agp_ik_links() -> Vec<ba_core.ports.IkLink> {
+    let links = Vec.new<ba_core.ports.IkLink>()
+    links.push(ba_core.ports.IkLink { bone_id: 0u32, length: 1.0f32 })
+    links.push(ba_core.ports.IkLink { bone_id: 1u32, length: 1.0f32 })
+    links
+}
+
+priv fn agp_tri_shape() -> ba_core.ports.ShapeMesh {
+    ba_core.ports.ShapeMesh {
+        positions: [
+            [0.0f32, 0.0f32, 0.0f32],
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+        ].to_vec()
+        normals: Vec.new<[f32; 3]>()
+        uvs: Vec.new<[f32; 2]>()
+        indices: [0u32, 1u32, 2u32].to_vec()
+    }
+}
+
+priv fn agp_empty_snapshot() -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    ba_core.lift_bsg(ba_scene_graph.Scene.build(scene))
+}
+
+priv fn agp_bsg_cube_mesh() -> ba_scene_graph.Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([-1.0f32, -1.0f32, -1.0f32])
+    positions.push([1.0f32, -1.0f32, -1.0f32])
+    positions.push([1.0f32, 1.0f32, -1.0f32])
+    positions.push([-1.0f32, 1.0f32, -1.0f32])
+    positions.push([-1.0f32, -1.0f32, 1.0f32])
+    positions.push([1.0f32, -1.0f32, 1.0f32])
+    positions.push([1.0f32, 1.0f32, 1.0f32])
+    positions.push([-1.0f32, 1.0f32, 1.0f32])
+    let indices = Vec.new<[u32; 3]>()
+    indices.push([4u32, 5u32, 6u32])
+    indices.push([4u32, 6u32, 7u32])
+    indices.push([0u32, 3u32, 2u32])
+    indices.push([0u32, 2u32, 1u32])
+    indices.push([1u32, 6u32, 5u32])
+    indices.push([1u32, 2u32, 6u32])
+    indices.push([0u32, 7u32, 3u32])
+    indices.push([0u32, 4u32, 7u32])
+    indices.push([3u32, 7u32, 6u32])
+    indices.push([3u32, 6u32, 2u32])
+    indices.push([0u32, 1u32, 5u32])
+    indices.push([0u32, 5u32, 4u32])
+    let mesh = ba_scene_graph.Mesh {}
+    mesh.positions = positions
+    mesh.indices = indices
+    mesh.tri_material = Vec.filled<u32>(12u64, 0u32)
+    mesh.tri_flags = Vec.filled<u8>(12u64, 1u8)
+    mesh
+}
+
+priv fn agp_cube_snapshot() -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let entity_id = agp_id(1u8)
+    let mesh_id = agp_id(2u8)
+    let material_id = agp_id(3u8)
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    let material = ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32])
+    scene.materials.insert(ba_scene_graph.id_to_key(material_id), move material)
+    let ent = ba_scene_graph.Entity.new(entity_id)
+    ent.geometry = mesh_id
+    scene.entities.insert(ba_scene_graph.id_to_key(entity_id), move ent)
+    let mesh = agp_bsg_cube_mesh()
+    mesh.slots.push(material_id)
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh_id), move mesh)
+    ba_core.lift_bsg(ba_scene_graph.Scene.build(scene))
+}
+
+priv fn agp_host_lease(status: ba_core.ports.LeaseStatus) -> ba_core.ports.ExternalLease {
+    ba_core.ports.ExternalLease {
+        lease_id: 7u64
+        generation: 1u64
+        byte_len: 16u64
+        element_count: 4u64
+        element_stride: 4u32
+        usage_flags: 0u32
+        backing: ba_core.ports.LeaseBacking.HostMemory { address: 1u64, length: 32u64 }
+        event_value: 0u64
+        status: status
+    }
+}
+
+layer TestSolverOverride: ba_core.ports.SolverPort needs { ba_core.ports.SolverPort } {
+    fn describe(_kind: ba_core.ports.SolverKind) -> Option<ba_core.ports.SolverDescriptor> {
+        .None
+    }
+    ..
+}
+
+// ---------------------------------------------------------------------------
+// Animation: F-curves, modifiers, drivers, shape keys, armature, constraints, IK
+// ---------------------------------------------------------------------------
+
+test "fcurve constant linear bezier and easing interpolation" {
+    let c = ba_blend.FCurve {}
+    c.keyframes.push(agp_kf(0.0f32, 1.0f32, 0u8))
+    c.keyframes.push(agp_kf(10.0f32, 5.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(c, 5.0f32)?, 1.0f32, 1.0e-5f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(c, 10.0f32)?, 5.0f32, 1.0e-5f32)
+
+    let lin = ba_blend.FCurve {}
+    lin.keyframes.push(agp_kf(0.0f32, 0.0f32, 1u8))
+    lin.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(lin, 5.0f32)?, 5.0f32, 1.0e-5f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(lin, 2.5f32)?, 2.5f32, 1.0e-5f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(lin, 7.5f32)?, 7.5f32, 1.0e-5f32)
+
+    let bez = ba_blend.FCurve {}
+    bez.keyframes.push(agp_bezier_kf(0.0f32, 0.0f32, [0.0f32, 0.0f32], [3.333333f32, 3.333333f32]))
+    bez.keyframes.push(agp_bezier_kf(10.0f32, 10.0f32, [6.666667f32, 6.666667f32], [10.0f32, 10.0f32]))
+    assert agp_near(ba_core.anim.fcurve_evaluate(bez, 5.0f32)?, 5.0f32, 1.0e-3f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(bez, 2.0f32)?, 2.0f32, 1.0e-3f32)
+
+    let qin = ba_blend.FCurve {}
+    let qin0 = agp_kf(0.0f32, 0.0f32, 9u8)
+    qin0.easing = 1u8
+    qin.keyframes.push(qin0)
+    qin.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(qin, 5.0f32)?, 2.5f32, 1.0e-5f32)
+
+    let qout = ba_blend.FCurve {}
+    let qout0 = agp_kf(0.0f32, 0.0f32, 9u8)
+    qout0.easing = 2u8
+    qout.keyframes.push(qout0)
+    qout.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(qout, 5.0f32)?, 7.5f32, 1.0e-5f32)
+
+    let back = ba_blend.FCurve {}
+    let back0 = agp_kf(0.0f32, 0.0f32, 3u8)
+    back0.easing = 2u8
+    back0.back = 1.0f32
+    back.keyframes.push(back0)
+    back.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert ba_core.anim.fcurve_evaluate(back, 9.0f32)? > 10.0f32
+
+    let cubic = ba_blend.FCurve {}
+    let cub0 = agp_kf(0.0f32, 0.0f32, 6u8)
+    cub0.easing = 1u8
+    cubic.keyframes.push(cub0)
+    cubic.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(cubic, 5.0f32)?, 1.25f32, 1.0e-5f32)
+}
+
+test "fcurve extrapolation constant linear and cycles offset" {
+    let lin = ba_blend.FCurve {}
+    lin.extend = 1i32
+    lin.keyframes.push(agp_kf(0.0f32, 0.0f32, 1u8))
+    lin.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(lin, -5.0f32)?, -5.0f32, 1.0e-4f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(lin, 15.0f32)?, 15.0f32, 1.0e-4f32)
+
+    let con = ba_blend.FCurve {}
+    con.extend = 0i32
+    con.keyframes.push(agp_kf(0.0f32, 0.0f32, 1u8))
+    con.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(con, -5.0f32)?, 0.0f32, 1.0e-4f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(con, 15.0f32)?, 10.0f32, 1.0e-4f32)
+
+    let cyc = ba_blend.Cycles {}
+    cyc.before_mode = 2i32
+    cyc.after_mode = 2i32
+    let cyclic = ba_blend.FCurve {}
+    cyclic.cycles = .Some(cyc)
+    cyclic.keyframes.push(agp_kf(0.0f32, 0.0f32, 1u8))
+    cyclic.keyframes.push(agp_kf(10.0f32, 10.0f32, 1u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(cyclic, 15.0f32)?, 15.0f32, 1.0e-3f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(cyclic, -5.0f32)?, -5.0f32, 1.0e-3f32)
+}
+
+test "fcurve noise modifiers and stacks affect values with flags and influence" {
+    let n = ba_core.anim.Noise.default()
+    n.size = 10.0f32
+    n.strength = 2.0f32
+    n.depth = 0i16
+    n.roughness = 0.5f32
+    n.lacunarity = 2.0f32
+    n.phase = 0.3f32
+    n.modification = 1i16
+    let at = 3.0f32
+    let nval = ba_core.anim.Noise.value(n, 1.0f32, at)
+    assert !agp_near(nval, 1.0f32, 1.0e-6f32)
+
+    let fc = ba_blend.FCurve {}
+    fc.keyframes.push(agp_kf(0.0f32, 1.0f32, 0u8))
+    let with_noise = ba_core.anim.fcurve_evaluate_with(fc, at, [n])?
+    assert agp_near(with_noise, nval, 1.0e-5f32)
+    assert agp_near(ba_core.anim.fcurve_evaluate(fc, at)?, 1.0f32, 1.0e-5f32)
+
+    fc.flag = 64i32
+    assert agp_near(ba_core.anim.fcurve_evaluate_with(fc, at, [n])?, 1.0f32, 1.0e-5f32)
+    let int_curve = ba_blend.FCurve {}
+    int_curve.flag = 2048i32
+    int_curve.keyframes.push(agp_kf(0.0f32, 1.6f32, 0u8))
+    assert agp_near(ba_core.anim.fcurve_evaluate(int_curve, 0.0f32)?, 2.0f32, 1.0e-5f32)
+
+    let ns = Vec.new<ba_core.anim.Noise>()
+    ns.push(n)
+    let stack = ba_core.anim.ModifierStack.from_noise(ns)
+    assert stack.as_noise().is_some()
+    let st = ba_core.anim.Stacks.new()
+    assert st.is_empty() && st.len() == 0u64 && !st.contains(9u64)
+    st.insert(9u64, move stack)
+    assert st.contains(9u64) && st.len() == 1u64 && !st.is_empty()
+    assert st.get_view(9u64).is_some()
+
+    let plain = ba_blend.FCurve {}
+    plain.keyframes.push(agp_kf(0.0f32, 1.0f32, 0u8))
+    let eval_stack = ba_core.anim.ModifierStack.from_noise(ns)
+    assert agp_near(eval_stack.evaluate(plain, at)?, nval, 1.0e-5f32)
+}
+
+test "fmodifier noise value modes and range restriction" {
+    let n = ba_core.anim.Noise.default()
+    n.size = 8.0f32
+    n.strength = 3.0f32
+    n.depth = 0i16
+    n.roughness = 0.5f32
+    n.lacunarity = 2.0f32
+    n.phase = 0.1f32
+    n.modification = 1i16
+    let t = 2.5f32
+    let base = 4.0f32
+    let add_v = ba_core.anim.Noise.value(n, base, t)
+    assert !agp_near(add_v, base, 1.0e-6f32)
+
+    let sub = n
+    sub.modification = 2i16
+    let sub_v = ba_core.anim.Noise.value(sub, base, t)
+    assert agp_near(add_v + sub_v, base * 2.0f32, 1.0e-5f32)
+
+    let mul = n
+    mul.modification = 3i16
+    assert ba_core.anim.Noise.value(mul, base, t) != base
+
+    let disabled = n
+    disabled.flag = 1i32
+    assert agp_near(ba_core.anim.evaluate_value([disabled], 5.0f32, t), 5.0f32, 1.0e-6f32)
+
+    let ranged = n
+    ranged.flag = 16i32
+    ranged.sfra = 0.0f32
+    ranged.efra = 1.0f32
+    assert agp_near(ba_core.anim.evaluate_value([ranged], 5.0f32, t), 5.0f32, 1.0e-6f32)
+    let in_range = ba_core.anim.evaluate_value([ranged], 5.0f32, 0.5f32)
+    assert !agp_near(in_range, 5.0f32, 1.0e-6f32)
+
+    let infl = n
+    infl.flag = 32i32
+    infl.influence = 0.5f32
+    let mixed = ba_core.anim.evaluate_value([infl], 5.0f32, t)
+    let expected = 0.5f32 * ba_core.anim.Noise.value(n, 5.0f32, t) + 0.5f32 * 5.0f32
+    assert agp_near(mixed, expected, 1.0e-5f32)
+}
+
+test "driver vm arithmetic precedence and operators" {
+    provide { ba_core.CoreOs } {
+        assert agp_near64(agp_driver_eval(agp_compiled("2 + 3 * 4", [])?, 0.0f64, [])?, 14.0f64, 1.0e-9f64)
+        assert agp_near64(agp_driver_eval(agp_compiled("(2 + 3) * 4", [])?, 0.0f64, [])?, 20.0f64, 1.0e-9f64)
+        assert agp_near64(agp_driver_eval(agp_compiled("2 ** 3 ** 2", [])?, 0.0f64, [])?, 512.0f64, 1.0e-9f64)
+        assert agp_near64(agp_driver_eval(agp_compiled("7 // 2", [])?, 0.0f64, [])?, 3.0f64, 1.0e-9f64)
+        assert agp_near64(agp_driver_eval(agp_compiled("7 % 3", [])?, 0.0f64, [])?, 1.0f64, 1.0e-9f64)
+        assert agp_near64(agp_driver_eval(agp_compiled("-5 + 2", [])?, 0.0f64, [])?, -3.0f64, 1.0e-9f64)
+        assert agp_near64(agp_driver_eval(agp_compiled("2 * (3 + 4) - 1", [])?, 0.0f64, [])?, 13.0f64, 1.0e-9f64)
+        assert agp_near64(agp_driver_eval(agp_compiled("1 / 4", [])?, 0.0f64, [])?, 0.25f64, 1.0e-12f64)
+    }
+}
+
+test "driver vm trig min max clamp ternary and variables" {
+    provide { ba_core.CoreOs } {
+        let names: [str] = ["frame", "x", "y"]
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("sin(radians(30)) + cos(radians(60))", names)?, 0.0f64, [1.0f64, 1.0f64])?,
+            1.0f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("atan2(1, 1)", names)?, 0.0f64, [1.0f64, 1.0f64])?,
+            std.f64.PI * 0.25f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("min(3, 1, 2) + max(4, 6) + clamp(5, 0, 2)", names)?, 0.0f64, [1.0f64, 1.0f64])?,
+            9.0f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("smoothstep(0, 1, 0.5)", names)?, 0.0f64, [1.0f64, 1.0f64])?,
+            0.5f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("lerp(2, 4, 0.25)", names)?, 0.0f64, [1.0f64, 1.0f64])?,
+            2.5f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("floor(2.7) + ceil(2.1) + fabs(-3)", names)?, 0.0f64, [1.0f64, 1.0f64])?,
+            8.0f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("10 if x > y else 20", names)?, 0.0f64, [3.0f64, 1.0f64])?,
+            10.0f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("10 if x > y else 20", names)?, 0.0f64, [1.0f64, 3.0f64])?,
+            20.0f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("frame * 2 + x - y", names)?, 10.0f64, [3.0f64, 1.0f64])?,
+            22.0f64,
+            1.0e-9f64
+        )
+        assert agp_near64(
+            agp_driver_eval(agp_compiled("(x > 1 and y < 5) * 4", names)?, 0.0f64, [3.0f64, 1.0f64])?,
+            4.0f64,
+            1.0e-9f64
+        )
+        let expr = agp_compiled("2 + x", names)?
+        assert expr.is_scalar_only()
+        assert expr.op_count() > 0u64
+        assert agp_near64(expr.eval_f32(0.0f64, [4.0f64, 0.0f64], []).to_f64(), 6.0f64, 1.0e-5f64)
+    }
+}
+
+test "driver vm frame and noise primitives match core noise" {
+    provide { ba_core.CoreOs } {
+        let names: [str] = ["frame"]
+        let frame_expr = agp_compiled("frame * 3 + 1", names)?
+        assert agp_near64(agp_driver_eval(frame_expr, 4.0f64, [])?, 13.0f64, 1.0e-9f64)
+
+        let noise_expr = agp_compiled("noise.noise((0.0, 0.0, 0.0))", names)?
+        let got = agp_driver_eval(noise_expr, 0.0f64, [])?
+        let want = ba_core.anim.noise([0.0f32, 0.0f32, 0.0f32], ba_core.anim.NoiseBasis.default())
+        assert agp_near64(got, want, 1.0e-6f64)
+
+        let noise_expr2 = agp_compiled("noise.noise((1.0, 2.0, 3.0))", names)?
+        let got2 = agp_driver_eval(noise_expr2, 0.0f64, [])?
+        let want2 = ba_core.anim.noise([1.0f32, 2.0f32, 3.0f32], ba_core.anim.NoiseBasis.default())
+        assert agp_near64(got2, want2, 1.0e-6f64)
+
+        let fractal_expr = agp_compiled("noise.fractal((0.5, 0.5, 0.5), 0.5, 2.0, 3.0)", names)?
+        let frac = agp_driver_eval(fractal_expr, 0.0f64, [])?
+        let frac_want = ba_core.anim.fractal(
+            [0.5f32, 0.5f32, 0.5f32],
+            0.5f32,
+            2.0f32,
+            3.0f32,
+            ba_core.anim.NoiseBasis.default()
+        )
+        assert agp_near64(frac, frac_want, 1.0e-4f64)
+
+        let random_expr = agp_compiled("noise.random()", names)?
+        let rv = agp_driver_eval(random_expr, 0.0f64, [])?
+        assert rv >= 0.0f64 && rv <= 1.0f64
+    }
+}
+
+test "driver vm rejects invalid syntax limits and eval errors" {
+    provide { ba_core.CoreOs } {
+        match agp_compile_error("1 +", []) {
+            .Syntax(_) => {}
+            .RequiresPython(_) => assert false
+        }
+        match agp_compile_error("bogus_name + 1", []) {
+            .Syntax(_) => {}
+            .RequiresPython(_) => assert false
+        }
+        match agp_compile_error("import os", []) {
+            .RequiresPython(_) => {}
+            .Syntax(_) => assert false
+        }
+        assert ba_core.anim.CompiledExpr.compile("x = 1", []).is_err()
+        match agp_compile_error("1; 2", []) {
+            .RequiresPython(_) => {}
+            .Syntax(_) => assert false
+        }
+        let long = "1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1"
+        assert long.len() > ba_core.anim.MAX_EXPRESSION_BYTES
+        match agp_compile_error(long, []) {
+            .Syntax(_) => {}
+            .RequiresPython(_) => assert false
+        }
+        assert ba_core.anim.CompiledExpr.compile_with_options(long, [], false, false).is_ok()
+        let div = agp_compiled("1 / 0", [])?
+        match div.eval(0.0f64, []) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                match err {
+                    .Math => {}
+                    _ => assert false
+                }
+            }
+        }
+        let sqrt_expr = agp_compiled("sqrt(-1)", [])?
+        match sqrt_expr.eval(0.0f64, []) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                match err {
+                    .Math => {}
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+test "parse node socket default path inputs outputs and malformed" {
+    let p1 = agp_socket_path("nodes['Body'].inputs[0].default_value")?
+    assert p1.0 == "Body" && !p1.1
+    match p1.2 {
+        .Index(i) => assert i == 0u64,
+        .Name(_) => assert false
+    }
+    let p2 = agp_socket_path("node_tree.nodes['Mat'].outputs['Value'].default_value")?
+    assert p2.0 == "Mat" && p2.1
+    match p2.2 {
+        .Name(n) => assert n == "Value",
+        .Index(_) => assert false
+    }
+    let p3 = agp_socket_path("nodetree.nodes['Mix'].inputs['Strength'].default_value")?
+    assert p3.0 == "Mix" && !p3.1
+    match p3.2 {
+        .Name(n) => assert n == "Strength",
+        .Index(_) => assert false
+    }
+    assert ba_core.anim.parse_node_socket_default_path("location")?.is_none()
+    assert ba_core.anim.parse_node_socket_default_path("nodes['Body'].inputs[0].min_value")?.is_none()
+    assert ba_core.anim.parse_node_socket_default_path("nodes['Body'].color")?.is_none()
+    assert ba_core.anim.parse_node_socket_default_path("nodes['Body'].inputs[0.default_value").is_err()
+    assert ba_core.anim.parse_node_socket_default_path("nodes['Body'].inputs['Bad].default_value").is_err()
+    assert ba_core.anim.parse_node_socket_default_path("nodes['Body'].inputs[abc].default_value").is_err()
+}
+
+test "shape key relative coefficients masking and absolute interpolation" {
+    let p0 = Vec.new<[f32; 3]>()
+    p0.push([0.0f32, 0.0f32, 0.0f32])
+    p0.push([1.0f32, 0.0f32, 0.0f32])
+    let p1 = Vec.new<[f32; 3]>()
+    p1.push([2.0f32, 0.0f32, 0.0f32])
+    p1.push([3.0f32, 0.0f32, 0.0f32])
+    let p2 = Vec.new<[f32; 3]>()
+    p2.push([0.0f32, 4.0f32, 0.0f32])
+    p2.push([1.0f32, 4.0f32, 0.0f32])
+    let p3 = Vec.new<[f32; 3]>()
+    p3.push([9.0f32, 9.0f32, 9.0f32])
+    p3.push([9.0f32, 9.0f32, 9.0f32])
+    let blocks = Vec.new<ba_blend.KeyBlock>()
+    blocks.push(agp_block("Basis", move p0, 0u64, false, "", 0.0f32, 0i32))
+    blocks.push(agp_block("Shift", move p1, 0u64, false, "", 0.0f32, 0i32))
+    blocks.push(agp_block("Masked", move p2, 0u64, false, "Mask", 0.0f32, 0i32))
+    blocks.push(agp_block("Muted", move p3, 0u64, true, "", 0.0f32, 0i32))
+    let keys = agp_shape_keys(true, 0.0f32, 0u64, move blocks)
+
+    let mesh = ba_blend.Mesh {}
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    mesh.positions = positions
+    let groups = Vec.new<str>()
+    groups.push("Mask")
+    mesh.vertex_groups = groups
+    let w0 = Vec.new<(u32, f32)>()
+    w0.push((0u32, 0.5f32))
+    let w1 = Vec.new<(u32, f32)>()
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    weights.push(w0)
+    weights.push(w1)
+    mesh.weights = weights
+
+    let coeffs = ba_core.anim.coefficients(keys, [0.0f32, 0.5f32, 2.0f32, 0.7f32], 0.0f32)?
+    assert coeffs.len() == 4u64
+    assert agp_near(coeffs[0u64], 0.0f32, 1.0e-6f32)
+    assert agp_near(coeffs[1u64], 0.5f32, 1.0e-6f32)
+    assert agp_near(coeffs[2u64], 1.0f32, 1.0e-6f32)
+    assert agp_near(coeffs[3u64], 0.0f32, 1.0e-6f32)
+
+    let shapes = ba_core.anim.prepare(keys, mesh)?
+    let out = ba_core.anim.blend(shapes, coeffs.view_of())?
+    assert out.len() == 2u64
+    assert agp_vec3_near(out[0u64], 1.0f32, 2.0f32, 0.0f32, 1.0e-5f32)
+    assert agp_vec3_near(out[1u64], 2.0f32, 0.0f32, 0.0f32, 1.0e-5f32)
+
+    let a0 = Vec.new<[f32; 3]>()
+    a0.push([0.0f32, 0.0f32, 0.0f32])
+    a0.push([0.0f32, 0.0f32, 0.0f32])
+    let a1 = Vec.new<[f32; 3]>()
+    a1.push([1.0f32, 0.0f32, 0.0f32])
+    a1.push([0.0f32, 2.0f32, 0.0f32])
+    let abs_blocks = Vec.new<ba_blend.KeyBlock>()
+    abs_blocks.push(agp_block("A", move a0, 0u64, false, "", 0.0f32, 0i32))
+    abs_blocks.push(agp_block("B", move a1, 0u64, false, "", 1.0f32, 0i32))
+    let abs_keys = agp_shape_keys(false, 50.0f32, 0u64, move abs_blocks)
+    let abs_coeffs = ba_core.anim.coefficients(abs_keys, [], 50.0f32)?
+    assert abs_coeffs.len() == 2u64
+    assert agp_near(abs_coeffs[0u64], 0.5f32, 1.0e-5f32)
+    assert agp_near(abs_coeffs[1u64], 0.5f32, 1.0e-5f32)
+    let abs_shapes = ba_core.anim.prepare(abs_keys, mesh)?
+    let abs_out = ba_core.anim.blend(abs_shapes, abs_coeffs.view_of())?
+    assert agp_vec3_near(abs_out[0u64], 0.5f32, 0.0f32, 0.0f32, 1.0e-5f32)
+    assert agp_vec3_near(abs_out[1u64], 0.0f32, 1.0f32, 0.0f32, 1.0e-5f32)
+
+    let short = Vec.new<[f32; 3]>()
+    short.push([0.0f32, 0.0f32, 0.0f32])
+    let bad_blocks = Vec.new<ba_blend.KeyBlock>()
+    bad_blocks.push(agp_block("Basis", move short, 0u64, false, "", 0.0f32, 0i32))
+    let bad_keys = agp_shape_keys(true, 0.0f32, 0u64, move bad_blocks)
+    assert ba_core.anim.prepare(bad_keys, mesh).is_err()
+}
+
+test "transform matrix modes and errors" {
+    let t = ba_core.anim.Transform.default()
+    assert agp_mat4_near(t.matrix()?, math.Mat4.IDENTITY, 1.0e-6f32)
+
+    let trs = ba_core.anim.Transform.default()
+    trs.location = math.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    trs.scale = math.Vec3.new(2.0f32, 3.0f32, 4.0f32)
+    let m = trs.matrix()?
+    assert agp_vec3_near(agp_translation(m), 1.0f32, 2.0f32, 3.0f32, 1.0e-5f32)
+    assert agp_near(math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z).length(), 2.0f32, 1.0e-5f32)
+    assert agp_near(math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z).length(), 3.0f32, 1.0e-5f32)
+    assert agp_near(math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z).length(), 4.0f32, 1.0e-5f32)
+
+    let eul = ba_core.anim.Transform.default()
+    eul.rotation_mode = 1i32
+    eul.rotation_euler = math.Vec3.new(0.0f32, 0.0f32, 1.5707963267948966f32)
+    let me = eul.matrix()?
+    assert std.f32.abs(me.x_axis.y) > 0.999f32
+    assert std.f32.abs(me.x_axis.x) < 1.0e-4f32
+
+    let axi = ba_core.anim.Transform.default()
+    axi.rotation_mode = -1i32
+    axi.axis = math.Vec3.Z
+    axi.angle = 1.5707963267948966f32
+    let ma = axi.matrix()?
+    assert std.f32.abs(ma.x_axis.y) > 0.999f32
+
+    let bad = ba_core.anim.Transform.default()
+    bad.rotation_mode = 99i32
+    let _e1 = agp_err(bad.matrix())
+    let nan_t = ba_core.anim.Transform.default()
+    nan_t.location = math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32)
+    let _e2 = agp_err(nan_t.matrix())
+
+    let ch = ba_blend.PoseChannel {}
+    ch.location = [1.0f32, 2.0f32, 3.0f32]
+    ch.scale = [2.0f32, 3.0f32, 4.0f32]
+    ch.rotation_quaternion = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let from = ba_core.anim.Transform.from_channel(ch)
+    assert agp_vec3_near(from.location, 1.0f32, 2.0f32, 3.0f32, 1.0e-6f32)
+    assert agp_vec3_near(from.scale, 2.0f32, 3.0f32, 4.0f32, 1.0e-6f32)
+    assert agp_near(from.rotation_quaternion.w, 1.0f32, 1.0e-6f32)
+}
+
+test "armature solve root child world and local conversion" {
+    let b0 = ba_blend.Bone {}
+    b0.name = "root"
+    b0.rest = agp_identity4()
+    b0.bone_mat = agp_identity3()
+    b0.length = 1.0f32
+    let b1 = ba_blend.Bone {}
+    b1.name = "child"
+    b1.rest = agp_identity4()
+    b1.bone_mat = agp_identity3()
+    b1.parent = .Some(0u64)
+    b1.length = 1.0f32
+    let arm = ba_blend.Armature {}
+    arm.bones.push(b0)
+    arm.bones.push(b1)
+    arm.roots.push(0u64)
+
+    let t0 = ba_core.anim.Transform.default()
+    t0.location = math.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let m0 = ba_core.anim.solve_bone(arm, 0u64, t0, Option<math.Mat4>.None)?
+    assert agp_vec3_near(agp_translation(m0), 1.0f32, 2.0f32, 3.0f32, 1.0e-5f32)
+
+    let t1 = ba_core.anim.Transform.default()
+    t1.location = math.Vec3.new(0.5f32, 0.0f32, 0.0f32)
+    let m1 = ba_core.anim.solve_bone(arm, 1u64, t1, .Some(m0))?
+    assert agp_vec3_near(agp_translation(m1), 1.5f32, 3.0f32, 3.0f32, 1.0e-5f32)
+
+    let locals = Vec.new<ba_core.anim.Transform>()
+    locals.push(t0.clone())
+    locals.push(t1)
+    let world = math.Mat4.from_translation(math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+    let posed = ba_core.anim.solve(arm, locals, world)?
+    assert posed.len() == 2u64
+    assert agp_vec3_near(agp_translation(posed[0u64]), 11.0f32, 2.0f32, 3.0f32, 1.0e-5f32)
+    assert agp_vec3_near(agp_translation(posed[1u64]), 11.5f32, 3.0f32, 3.0f32, 1.0e-5f32)
+
+    let back = ba_core.anim.convert_local(arm, 0u64, [math.Mat4.IDENTITY], m0, true)?
+    assert agp_mat4_near(back, m0, 1.0e-4f32)
+    let forward = ba_core.anim.convert_local(arm, 0u64, [math.Mat4.IDENTITY], m0, false)?
+    assert agp_mat4_near(forward, m0, 1.0e-4f32)
+    let _e1 = agp_err(ba_core.anim.solve_bone(arm, 9u64, t0, Option<math.Mat4>.None))
+    let bad_locals = Vec.new<ba_core.anim.Transform>()
+    bad_locals.push(t0)
+    let _e2 = agp_err(ba_core.anim.solve(arm, bad_locals, math.Mat4.IDENTITY))
+}
+
+test "constraints copy location scale rotation limit transforms and influence" {
+    let owner = math.Mat4.from_translation(math.Vec3.new(1.0f32, 1.0f32, 1.0f32))
+    let target = math.Mat4.from_translation(math.Vec3.new(5.0f32, 2.0f32, 1.0f32))
+    let c = ba_blend.Constraint {}
+    c.kind = ba_core.anim.CONSTRAINT_KIND_COPY_LOCATION
+    c.data_flags = 7i32
+    let r = ba_core.anim.constraint_apply(c, owner, Option<math.Mat4>.Some(target))?
+    assert agp_vec3_near(agp_translation(r), 5.0f32, 2.0f32, 1.0f32, 1.0e-5f32)
+
+    c.influence = 0.5f32
+    let half = ba_core.anim.constraint_apply(c, owner, Option<math.Mat4>.Some(target))?
+    assert agp_vec3_near(agp_translation(half), 3.0f32, 1.5f32, 1.0f32, 1.0e-4f32)
+
+    let disabled = ba_blend.Constraint {}
+    disabled.kind = ba_core.anim.CONSTRAINT_KIND_COPY_LOCATION
+    disabled.data_flags = 7i32
+    disabled.flags = 4i32
+    let same = ba_core.anim.constraint_apply(disabled, owner, Option<math.Mat4>.Some(target))?
+    assert agp_mat4_near(same, owner, 1.0e-6f32)
+
+    let xinv = ba_blend.Constraint {}
+    xinv.kind = ba_core.anim.CONSTRAINT_KIND_COPY_LOCATION
+    xinv.data_flags = 17i32
+    let rx = ba_core.anim.constraint_apply(xinv, owner, Option<math.Mat4>.Some(target))?
+    assert agp_vec3_near(agp_translation(rx), -5.0f32, 1.0f32, 1.0f32, 1.0e-5f32)
+
+    let scale_target = math.Mat4.from_scale(math.Vec3.new(2.0f32, 3.0f32, 4.0f32))
+    let cs = ba_blend.Constraint {}
+    cs.kind = ba_core.anim.CONSTRAINT_KIND_COPY_SCALE
+    cs.data_flags = 7i32
+    let rs = ba_core.anim.constraint_apply(cs, math.Mat4.IDENTITY, Option<math.Mat4>.Some(scale_target))?
+    assert agp_near(math.Vec3.new(rs.x_axis.x, rs.x_axis.y, rs.x_axis.z).length(), 2.0f32, 1.0e-5f32)
+    assert agp_near(math.Vec3.new(rs.y_axis.x, rs.y_axis.y, rs.y_axis.z).length(), 3.0f32, 1.0e-5f32)
+    assert agp_near(math.Vec3.new(rs.z_axis.x, rs.z_axis.y, rs.z_axis.z).length(), 4.0f32, 1.0e-5f32)
+    cs.power = 2.0f32
+    let rp = ba_core.anim.constraint_apply(cs, math.Mat4.IDENTITY, Option<math.Mat4>.Some(scale_target))?
+    assert agp_near(math.Vec3.new(rp.x_axis.x, rp.x_axis.y, rp.x_axis.z).length(), 4.0f32, 1.0e-4f32)
+    assert agp_near(math.Vec3.new(rp.y_axis.x, rp.y_axis.y, rp.y_axis.z).length(), 9.0f32, 1.0e-4f32)
+
+    let cl = ba_blend.Constraint {}
+    cl.kind = ba_core.anim.CONSTRAINT_KIND_LIMIT_LOCATION
+    cl.data_flags = 9i32
+    cl.min = [0.0f32, -100.0f32, -100.0f32]
+    cl.max = [100.0f32, 2.0f32, 100.0f32]
+    let rown = math.Mat4.from_translation(math.Vec3.new(5.0f32, 7.0f32, 0.0f32))
+    let rl = ba_core.anim.constraint_apply(cl, rown, Option<math.Mat4>.None)?
+    assert agp_vec3_near(agp_translation(rl), 5.0f32, 2.0f32, 0.0f32, 1.0e-5f32)
+
+    let ct = ba_blend.Constraint {}
+    ct.kind = ba_core.anim.CONSTRAINT_KIND_COPY_TRANSFORMS
+    ct.mix_mode = 0i32
+    let full = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(2.0f32, 2.0f32, 2.0f32),
+        math.Quat.from_rotation_z(1.5707963267948966f32),
+        math.Vec3.new(4.0f32, 5.0f32, 6.0f32)
+    )
+    let rt = ba_core.anim.constraint_apply(ct, math.Mat4.IDENTITY, Option<math.Mat4>.Some(full))?
+    assert agp_mat4_near(rt, full, 1.0e-4f32)
+
+    let cr = ba_blend.Constraint {}
+    cr.kind = ba_core.anim.CONSTRAINT_KIND_COPY_ROTATION
+    cr.data_flags = 7i32
+    cr.mix_mode = 0i32
+    cr.euler_order = 1i32
+    let rot_target = math.Mat4.from_rotation_z(1.5707963267948966f32)
+    let rr = ba_core.anim.constraint_apply(cr, math.Mat4.IDENTITY, Option<math.Mat4>.Some(rot_target))?
+    assert std.f32.abs(rr.x_axis.y) > 0.999f32
+    assert std.f32.abs(rr.x_axis.x) < 1.0e-4f32
+
+    let a = math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    let b = math.Mat4.from_translation(math.Vec3.new(10.0f32, 20.0f32, 30.0f32))
+    let mid = ba_core.anim.constraint_interp_m4_m4m4(a, b, 0.25f32)
+    assert agp_vec3_near(agp_translation(mid), 2.5f32, 5.0f32, 7.5f32, 1.0e-4f32)
+
+    let badinfl = ba_blend.Constraint {}
+    badinfl.kind = ba_core.anim.CONSTRAINT_KIND_COPY_LOCATION
+    badinfl.data_flags = 7i32
+    badinfl.influence = 1.5f32
+    let _e1 = agp_err(ba_core.anim.constraint_apply(badinfl, owner, Option<math.Mat4>.Some(target)))
+    let nan_owner = math.Mat4.from_translation(math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32))
+    let _e2 = agp_err(ba_core.anim.constraint_apply(c, nan_owner, Option<math.Mat4>.Some(target)))
+}
+
+test "ik solve two bone reachable and unreachable plus validation" {
+    let lens: [f32] = [1.0f32, 1.0f32]
+    let reachable_target = math.Vec3.new(1.0f32, 0.0f32, 1.0f32)
+    let chain: [math.Mat4; 2] = [
+        math.Mat4.IDENTITY,
+        math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+    ]
+    ba_core.anim.ik_solve(mut chain, lens, reachable_target, Option<(math.Vec3, f32)>.None, 32u64)?
+    let root = agp_translation(chain[0u64])
+    let joint = agp_translation(chain[1u64])
+    assert agp_vec3_near(root, 0.0f32, 0.0f32, 0.0f32, 1.0e-4f32)
+    assert agp_near(root.distance(joint), 1.0f32, 1.0e-3f32)
+    let tip = chain[1u64].transform_point3(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    assert root.distance(tip) <= 2.0001f32
+    assert tip.distance(reachable_target) <= 2.0e-3f32
+    assert agp_near(joint.distance(tip), 1.0f32, 1.0e-3f32)
+
+    let far_target = math.Vec3.new(10.0f32, 0.0f32, 0.0f32)
+    let chain2: [math.Mat4; 2] = [
+        math.Mat4.IDENTITY,
+        math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+    ]
+    ba_core.anim.ik_solve(mut chain2, lens, far_target, Option<(math.Vec3, f32)>.None, 32u64)?
+    let tip2 = chain2[1u64].transform_point3(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    assert agp_vec3_near(tip2, 2.0f32, 0.0f32, 0.0f32, 2.0e-3f32)
+    assert agp_near(tip2.distance(far_target), 8.0f32, 2.0e-3f32)
+
+    let empty: [math.Mat4; 0] = []
+    let no_lens: [f32] = []
+    let _e1 = agp_err(ba_core.anim.ik_solve(mut empty, no_lens, far_target, Option<(math.Vec3, f32)>.None, 8u64))
+    let bad_lens: [f32] = [1.0f32, 1.0f32]
+    let one_chain: [math.Mat4; 1] = [math.Mat4.IDENTITY]
+    let _e2 = agp_err(ba_core.anim.ik_solve(mut one_chain, bad_lens, far_target, Option<(math.Vec3, f32)>.None, 8u64))
+    let zero_lens: [f32] = [0.0f32, 1.0f32]
+    let chain3: [math.Mat4; 2] = [math.Mat4.IDENTITY, math.Mat4.IDENTITY]
+    let _e3 = agp_err(ba_core.anim.ik_solve(mut chain3, zero_lens, far_target, Option<(math.Vec3, f32)>.None, 8u64))
+}
+
+// ---------------------------------------------------------------------------
+// Geometry nodes: modifiers, node graph and subdivision junctions
+// ---------------------------------------------------------------------------
+
+test "subsurf catmull clark and simple on cube" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let cube = agp_gn_cube(e)?
+    assert cube.vertex_count() == 8u64 && cube.face_count() == 6u64
+
+    let cat = ba_core.geonodes.Subsurf { levels: 1u32, simple: false }
+    let smooth = cat.apply(e, cube)?
+    assert smooth.vertex_count() == 26u64
+    assert smooth.face_count() == 24u64
+    assert smooth.corner_count() == 96u64
+    assert smooth.validate().is_ok()
+    let faces = smooth.topology.faces()
+    let fi = 0u64
+    while fi < faces.len() {
+        assert faces[fi].len() == 4u64
+        fi += 1u64
+    }
+    let (_mn, mx) = agp_bounds(smooth.positions)
+    assert agp_near(mx.x, 1.0f32, 1.0e-5f32)
+    assert agp_near(mx.x, mx.y, 1.0e-5f32) && agp_near(mx.y, mx.z, 1.0e-5f32)
+    let corner_max = 0.0f32
+    let ci = 0u64
+    while ci < 8u64 {
+        let p = smooth.positions[ci]
+        let m = std.f32.max(std.f32.abs(p.x), std.f32.max(std.f32.abs(p.y), std.f32.abs(p.z)))
+        if m > corner_max {
+            corner_max = m
+        }
+        ci += 1u64
+    }
+    assert corner_max < 0.99f32 && corner_max > 0.2f32
+
+    let simple_op = ba_core.geonodes.Subsurf { levels: 1u32, simple: true }
+    let simple = simple_op.apply(e, cube)?
+    assert simple.vertex_count() == 26u64
+    assert simple.face_count() == 24u64
+    assert simple.validate().is_ok()
+    let (_smn, smx) = agp_bounds(simple.positions)
+    assert agp_near(smx.x, 1.0f32, 1.0e-5f32)
+    assert agp_near(smx.y, 1.0f32, 1.0e-5f32)
+    assert agp_near(smx.z, 1.0f32, 1.0e-5f32)
+    let orig = cube.positions[0u64]
+    let simp = simple.positions[0u64]
+    assert agp_vec4_near(simp, orig.x, orig.y, orig.z, 1.0f32, 1.0e-5f32)
+
+    let zero = ba_core.geonodes.Subsurf { levels: 0u32, simple: false }
+    let unchanged = zero.apply(e, cube)?
+    assert unchanged.vertex_count() == 8u64 && unchanged.face_count() == 6u64
+    let refined_quad = ba_core.geonodes.Subsurf { levels: 1u32, simple: false }.apply(e, agp_gn_quad(e)?)?
+    assert refined_quad.vertex_count() == 9u64
+    assert refined_quad.face_count() == 4u64
+    assert refined_quad.validate().is_ok()
+}
+
+test "mirror array and solidify geometry counts and bounds" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let quad = agp_gn_quad(e)?
+    let mirror = ba_core.geonodes.Mirror {
+        axes: [true, false, false]
+        bisect: false
+        merge: Option<f32>.None
+    }
+    assert !mirror.requires_coordinates()
+    let merged_spec = ba_core.geonodes.Mirror {
+        axes: [true, false, false]
+        bisect: false
+        merge: .Some(0.001f32)
+    }
+    assert merged_spec.requires_coordinates()
+    let mirrored = mirror.apply(e, quad)?
+    assert mirrored.vertex_count() == 8u64
+    assert mirrored.face_count() == 2u64
+    assert mirrored.validate().is_ok()
+    let (mmn, mmx) = agp_bounds(mirrored.positions)
+    assert agp_near(mmn.x, -1.0f32, 1.0e-5f32)
+    assert agp_near(mmx.x, 1.0f32, 1.0e-5f32)
+    let welded = merged_spec.apply(e, quad)?
+    assert welded.vertex_count() == 6u64
+    assert welded.face_count() == 2u64
+
+    let cube = agp_gn_cube(e)?
+    let arr = ba_core.geonodes.Array {
+        count: 3u32
+        constant: math.Vec3.new(2.0f32, 0.0f32, 0.0f32)
+        relative: math.Vec3.ZERO
+        object: math.Mat4.IDENTITY
+        merge: Option<f32>.None
+    }
+    assert !arr.requires_coordinates()
+    let copied = arr.apply(e, cube)?
+    assert copied.vertex_count() == 24u64
+    assert copied.face_count() == 18u64
+    assert copied.validate().is_ok()
+    let (_amn, amx) = agp_bounds(copied.positions)
+    assert agp_near(amx.x, 5.0f32, 1.0e-5f32)
+    let _e1 = agp_err(ba_core.geonodes.Array {
+        count: 0u32
+        constant: math.Vec3.ZERO
+        relative: math.Vec3.ZERO
+        object: math.Mat4.IDENTITY
+        merge: Option<f32>.None
+    }.apply(e, cube))
+
+    let solid = ba_core.geonodes.Solidify { thickness: 0.2f32, offset: 0.0f32, rim: true }
+    let shell = solid.apply(e, cube)?
+    assert shell.vertex_count() == 16u64
+    assert shell.face_count() == 12u64
+    assert shell.validate().is_ok()
+    let (smn, smx) = agp_bounds(shell.positions)
+    assert smx.x > 1.0f32 && smx.y > 1.0f32 && smx.z > 1.0f32
+    assert smn.x < -1.0f32 && smn.y < -1.0f32 && smn.z < -1.0f32
+    let p0 = shell.positions[0u64].truncate()
+    let p8 = shell.positions[8u64].truncate()
+    assert agp_near(p0.distance(p8), 0.2f32, 1.0e-4f32)
+
+    let open = ba_core.geonodes.Solidify { thickness: 0.1f32, offset: 0.0f32, rim: true }
+    let open_shell = open.apply(e, quad)?
+    assert open_shell.vertex_count() == 8u64
+    assert open_shell.face_count() == 6u64
+    let no_rim = ba_core.geonodes.Solidify { thickness: 0.1f32, offset: 0.0f32, rim: false }
+    let plate = no_rim.apply(e, quad)?
+    assert plate.vertex_count() == 8u64 && plate.face_count() == 2u64
+    let flipped = no_rim.apply_flipped(e, quad)?
+    assert flipped.face_count() == 2u64
+    let _e2 = agp_err(ba_core.geonodes.Solidify { thickness: std.f32.NAN, offset: 0.0f32, rim: true }.apply(e, cube))
+}
+
+test "bevel and displace geometry invariants" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let cube = agp_gn_cube(e)?
+    let bevel = ba_core.geonodes.Bevel.edges(0.1f32, 1u32)
+    let bev = bevel.apply(e, cube)?
+    assert bev.vertex_count() == 24u64
+    assert bev.face_count() == 26u64
+    assert bev.validate().is_ok()
+    let (_bmn, bmx) = agp_bounds(bev.positions)
+    assert bmx.x <= 1.001f32 && bmx.y <= 1.001f32 && bmx.z <= 1.001f32
+    let bfaces = bev.topology.faces()
+    let triangles = 0u64
+    let quads = 0u64
+    let fi = 0u64
+    while fi < bfaces.len() {
+        if bfaces[fi].len() == 3u64 { triangles += 1u64 }
+        if bfaces[fi].len() == 4u64 { quads += 1u64 }
+        fi += 1u64
+    }
+    assert triangles == 8u64 && quads == 18u64
+    let vbev = ba_core.geonodes.Bevel.vertices(0.1f32, 1u32).apply(e, cube)?
+    assert vbev.validate().is_ok() && vbev.face_count() > cube.face_count()
+    let _e1 = agp_err(ba_core.geonodes.Bevel.edges(0.0f32, 1u32).apply(e, cube))
+    let _e2 = agp_err(ba_core.geonodes.Bevel.edges(0.1f32, 0u32).apply(e, cube))
+
+    let tex = ba_core.geonodes.Texture.Wave { scale: 1.0f32, distortion: 0.0f32, phase: 0.0f32 }
+    let disp = ba_core.geonodes.Displace {
+        texture: tex.clone()
+        direction: ba_core.geonodes.Direction.Z
+        strength: 2.0f32
+        midlevel: 0.5f32
+    }
+    let moved = disp.apply(e, cube)?
+    assert moved.vertex_count() == cube.vertex_count()
+    assert moved.face_count() == cube.face_count()
+    let vi = 0u64
+    while vi < moved.vertex_count() {
+        let p = cube.positions[vi].truncate()
+        let uv = cube.uvs[vi]
+        let sample = tex.sample(p, uv)
+        let expect_z = p.z + 2.0f32 * (sample - 0.5f32)
+        let q = moved.positions[vi].truncate()
+        assert agp_near(q.x, p.x, 1.0e-5f32)
+        assert agp_near(q.y, p.y, 1.0e-5f32)
+        assert agp_near(q.z, expect_z, 1.0e-5f32)
+        vi += 1u64
+    }
+    assert agp_near(
+        tex.sample(math.Vec3.ZERO, math.Vec2.ZERO),
+        0.5f32,
+        1.0e-6f32
+    )
+}
+
+test "armature lbs and dqs skinning" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let topo = ba_core.geonodes.Topology.default()
+    topo.push([0u32, 1u32, 2u32])
+    let positions: [math.Vec3] = [
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ]
+    let mesh = ba_core.geonodes.Mesh.new(e, positions, topo, [])?
+
+    let shift_bones = Vec.new<math.Mat4>()
+    shift_bones.push(math.Mat4.from_translation(math.Vec3.new(1.0f32, 0.0f32, 0.0f32)))
+    let shift_weights = Vec.new<Vec<(u32, f32)>>()
+    let sw0 = Vec.new<(u32, f32)>()
+    sw0.push((0u32, 1.0f32))
+    shift_weights.push(sw0)
+    let sw1 = Vec.new<(u32, f32)>()
+    sw1.push((0u32, 1.0f32))
+    shift_weights.push(sw1)
+    let sw2 = Vec.new<(u32, f32)>()
+    sw2.push((0u32, 1.0f32))
+    shift_weights.push(sw2)
+    let rigid = ba_core.geonodes.Armature {
+        bones: shift_bones
+        weights: shift_weights
+        dual_quaternion: false
+    }
+    let shifted = rigid.apply(e, mesh)?
+    assert agp_vec3_near(shifted.positions[0u64].truncate(), 2.0f32, 0.0f32, 0.0f32, 1.0e-5f32)
+    assert agp_vec3_near(shifted.positions[2u64].truncate(), 1.0f32, 1.0f32, 0.0f32, 1.0e-5f32)
+
+    let bones = Vec.new<math.Mat4>()
+    bones.push(math.Mat4.IDENTITY)
+    bones.push(math.Mat4.from_rotation_z(1.5707963267948966f32))
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    let vw0 = Vec.new<(u32, f32)>()
+    vw0.push((0u32, 0.5f32))
+    vw0.push((1u32, 0.5f32))
+    let vw1 = Vec.new<(u32, f32)>()
+    vw1.push((0u32, 1.0f32))
+    let vw2 = Vec.new<(u32, f32)>()
+    vw2.push((0u32, 1.0f32))
+    weights.push(vw0)
+    weights.push(vw1)
+    weights.push(vw2)
+    let lbs = ba_core.geonodes.Armature { bones: bones.clone(), weights: weights.clone(), dual_quaternion: false }
+    let dqs = ba_core.geonodes.Armature { bones: bones.clone(), weights: weights.clone(), dual_quaternion: true }
+    let lbs_out = lbs.apply(e, mesh)?
+    let dqs_out = dqs.apply(e, mesh)?
+    let lb = lbs_out.positions[0u64].truncate()
+    let dq = dqs_out.positions[0u64].truncate()
+    assert agp_vec3_near(lb, 0.5f32, 0.5f32, 0.0f32, 1.0e-4f32)
+    assert agp_near(lb.length(), 0.70710677f32, 1.0e-4f32)
+    assert agp_vec3_near(dq, 0.70710677f32, 0.70710677f32, 0.0f32, 1.0e-4f32)
+    assert agp_near(dq.length(), 1.0f32, 1.0e-4f32)
+    assert lbs_out.validate().is_ok() && dqs_out.validate().is_ok()
+    let _e1 = agp_err(ba_core.geonodes.Armature {
+        bones: bones
+        weights: weights
+        dual_quaternion: false
+    }.prepare_weights(e, 2u64))
+}
+
+test "node graph evaluates primitive modifier transform and material" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let nodes = Vec.new<ba_core.geonodes.Node>()
+    nodes.push(ba_core.geonodes.Node.MeshPrimitive(
+        ba_core.geonodes.MeshPrimitive.Cube { size: math.Vec3.new(2.0f32, 2.0f32, 2.0f32) }
+    ))
+    nodes.push(ba_core.geonodes.Node.Modifier {
+        input: 0u64
+        modifier: ba_core.geonodes.Modifier.Subsurf(ba_core.geonodes.Subsurf { levels: 1u32, simple: false })
+    })
+    let graph = ba_core.geonodes.NodeGraph { nodes: nodes, output: 1u64 }
+    let compiled = graph.compile()?
+    let result = compiled.evaluate(e)?
+    let mesh = result.mesh()?
+    assert mesh.vertex_count() == 26u64 && mesh.face_count() == 24u64
+    let direct = graph.evaluate(e)?
+    let direct_mesh = direct.mesh()?
+    assert direct_mesh.vertex_count() == 26u64
+
+    let nodes2 = Vec.new<ba_core.geonodes.Node>()
+    nodes2.push(ba_core.geonodes.Node.MeshPrimitive(
+        ba_core.geonodes.MeshPrimitive.Cube { size: math.Vec3.new(2.0f32, 2.0f32, 2.0f32) }
+    ))
+    nodes2.push(ba_core.geonodes.Node.TransformGeometry {
+        input: 0u64
+        transform: math.Mat4.from_translation(math.Vec3.new(3.0f32, 0.0f32, 0.0f32))
+    })
+    nodes2.push(ba_core.geonodes.Node.SetMaterial { input: 1u64, material: 2u32 })
+    let g2 = ba_core.geonodes.NodeGraph { nodes: nodes2, output: 2u64 }
+    let compiled2 = g2.compile()?
+    let res2 = compiled2.evaluate(e)?
+    let m2 = res2.mesh()?
+    assert m2.vertex_count() == 8u64 && m2.face_count() == 6u64
+    let (mn, mx) = agp_bounds(m2.positions)
+    assert agp_near(mn.x, 2.0f32, 1.0e-5f32)
+    assert agp_near(mx.x, 4.0f32, 1.0e-5f32)
+    let fi = 0u64
+    while fi < m2.materials.len() {
+        assert m2.materials[fi] == 2u32
+        fi += 1u64
+    }
+    let bad = Vec.new<ba_core.geonodes.Node>()
+    bad.push(ba_core.geonodes.Node.TransformGeometry {
+        input: 7u64
+        transform: math.Mat4.IDENTITY
+    })
+    assert ba_core.geonodes.NodeGraph { nodes: bad, output: 0u64 }.compile().is_err()
+}
+
+test "subdivision junctions detects bowtie pin and flat cube" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let cube = agp_gn_cube(e)?
+    let cube_j = ba_core.geonodes.subdivision_junctions(cube)?
+    assert cube_j.len() == 8u64
+    let ci = 0u64
+    while ci < cube_j.len() {
+        assert !cube_j[ci]
+        ci += 1u64
+    }
+    let topo = ba_core.geonodes.Topology.default()
+    topo.push([0u32, 1u32, 2u32])
+    topo.push([0u32, 3u32, 4u32])
+    let positions: [math.Vec3] = [
+        math.Vec3.ZERO,
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+    ]
+    let bowtie = ba_core.geonodes.Mesh.new(e, positions, topo, [])?
+    let junctions = ba_core.geonodes.subdivision_junctions(bowtie)?
+    assert junctions.len() == 5u64
+    assert junctions[0u64]
+    assert !junctions[1u64] && !junctions[2u64] && !junctions[3u64] && !junctions[4u64]
+}
+
+// ---------------------------------------------------------------------------
+// Geometry nodes bridge against BSG1 scene store and snapshot
+// ---------------------------------------------------------------------------
+
+test "bridge evaluate stack publishes subdivided bsg1 mesh" {
+    let snap = agp_cube_snapshot()?
+    let base = snap.revision()
+    let store = ba_core.store.SceneStore.new(snap)
+    let entity = agp_id(1u8)
+    let sub = ba_core.geonodes.Modifier.Subsurf(ba_core.geonodes.Subsurf { levels: 1u32, simple: false })
+    let receipt = ba_core.geonodes_bridge.evaluate_stack(
+        mut store,
+        base,
+        entity,
+        ba_core.geonodes.Engine.cpu(),
+        [sub]
+    )?
+    assert receipt.revision == base + 1u64
+    let next = match store.pin(receipt.revision) {
+        .Some(s) => s,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let ent = match next.entity(entity) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let view = match next.mesh_view(ent.geometry) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert view.positions.len() == 38u64
+    assert view.indices.len() == 72u64
+    assert view.record.vertices == 38u32
+    assert view.record.triangles == 72u32
+    let max_abs = 0.0f32
+    let corner_max = 0.0f32
+    let i = 0u64
+    while i < view.positions.len() {
+        match view.position(i) {
+            .Some(p) => {
+                let m = std.f32.max(std.f32.abs(p[0u64]), std.f32.max(std.f32.abs(p[1u64]), std.f32.abs(p[2u64])))
+                if m > max_abs {
+                    max_abs = m
+                }
+                if i < 8u64 && m > corner_max {
+                    corner_max = m
+                }
+            }
+            .None => {
+                assert false
+                return
+            }
+        }
+        i += 1u64
+    }
+    assert agp_near(max_abs, 1.0f32, 1.0e-5f32)
+    assert corner_max < 0.99f32 && corner_max > 0.2f32
+}
+
+test "bridge evaluate graph array and lower_mesh triangulate bsg1" {
+    let snap = agp_cube_snapshot()?
+    let base = snap.revision()
+    let store = ba_core.store.SceneStore.new(snap)
+    let entity = agp_id(1u8)
+    let receipt = ba_core.geonodes_bridge.evaluate_graph(
+        mut store,
+        base,
+        entity,
+        ba_core.geonodes.Engine.cpu(),
+        { mesh =>
+            let nodes = Vec.new<ba_core.geonodes.Node>()
+            nodes.push(ba_core.geonodes.Node.Input(mesh.clone()))
+            let arr = ba_core.geonodes.Array {
+                count: 2u32
+                constant: math.Vec3.new(2.0f32, 0.0f32, 0.0f32)
+                relative: math.Vec3.ZERO
+                object: math.Mat4.IDENTITY
+                merge: Option<f32>.None
+            }
+            nodes.push(ba_core.geonodes.Node.Modifier {
+                input: 0u64
+                modifier: ba_core.geonodes.Modifier.Array(arr)
+            })
+            ba_core.geonodes.NodeGraph { nodes: nodes, output: 1u64 }
+        }
+    )?
+    assert receipt.revision == base + 1u64
+    let next = match store.pin(receipt.revision) {
+        .Some(s) => s,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let ent = match next.entity(entity) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let view = match next.mesh_view(ent.geometry) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert view.positions.len() == 16u64
+    assert view.indices.len() == 24u64
+    assert view.record.vertices == 16u32
+    assert view.record.triangles == 24u32
+    let max_x = -100.0f32
+    let min_x = 100.0f32
+    let i = 0u64
+    while i < view.positions.len() {
+        match view.position(i) {
+            .Some(p) => {
+                max_x = std.f32.max(max_x, p[0u64])
+                min_x = std.f32.min(min_x, p[0u64])
+            }
+            .None => {
+                assert false
+                return
+            }
+        }
+        i += 1u64
+    }
+    assert agp_near(min_x, -1.0f32, 1.0e-5f32)
+    assert agp_near(max_x, 3.0f32, 1.0e-5f32)
+
+    let e = ba_core.geonodes.Engine.cpu()
+    let cube = agp_gn_cube(e)?
+    let slots = Vec.new<[u8; 16]>()
+    slots.push(agp_id(9u8))
+    let lowered = ba_core.geonodes_bridge.lower_mesh(cube, slots)?
+    assert lowered.positions.len() == 8u64
+    assert lowered.indices.len() == 12u64
+    assert lowered.tri_flags.len() == 12u64
+
+    let failed = ba_core.geonodes_bridge.try_evaluate_graph(
+        mut store,
+        receipt.revision,
+        agp_id(77u8),
+        e,
+        { _m =>
+            let res: Result<ba_core.geonodes.NodeGraph, ba_core.Error> = .Err(ba_core.err("no"))
+            res
+        }
+    )
+    assert failed.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Typed core ports: builtin layers and a custom single-port override
+// ---------------------------------------------------------------------------
+
+test "ports builtin anim action driver ik and bmot" {
+    provide { ba_core.ports.BuiltinPorts } {
+        let snap = agp_empty_snapshot()?
+        let keys = Vec.new<ba_core.ports.Keyframe>()
+        keys.push(ba_core.ports.Keyframe { frame: 0i32, value: [0.0f32, 0.0f32, 0.0f32, 0.0f32], interp: .Linear })
+        keys.push(ba_core.ports.Keyframe { frame: 10i32, value: [10.0f32, 10.0f32, 10.0f32, 10.0f32], interp: .Linear })
+        let channels = Vec.new<ba_core.ports.ActionChannel>()
+        channels.push(ba_core.ports.ActionChannel {
+            bone_id: 1u32
+            path: "location"
+            kind: .Location
+            keys: keys
+            cyclic: true
+        })
+        let action_desc = ba_core.ports.ActionEvalDesc {
+            action_id: agp_id(3u8)
+            frame: 15i32
+            subframe: 0.0f32
+            blend_weight: 0.5f32
+            channels: channels
+        }
+        let action = ba_core.ports.AnimPort.eval_action(snap, action_desc)?
+        assert action.samples.len() == 1u64
+        assert agp_near(action.evaluated_frame, 15.0f32, 1.0e-5f32)
+        assert agp_near(action.samples[0u64].value[0u64], 2.5f32, 1.0e-4f32)
+        assert agp_near(action.samples[0u64].value[1u64], 2.5f32, 1.0e-4f32)
+        assert action.revision == snap.revision()
+
+        let dvars = Vec.new<ba_core.ports.DriverVar>()
+        dvars.push(ba_core.ports.DriverVar { name: "x", value: 2.0f32 })
+        dvars.push(ba_core.ports.DriverVar { name: "y", value: 5.0f32 })
+        let ops = Vec.new<ba_core.ports.DriverOp>()
+        ops.push(ba_core.ports.DriverOp { target: "sum", kind: .Add, a: "x", b: "y", low: 0.0f32, high: 0.0f32 })
+        ops.push(ba_core.ports.DriverOp { target: "prod", kind: .Multiply, a: "sum", b: "x", low: 0.0f32, high: 0.0f32 })
+        ops.push(ba_core.ports.DriverOp { target: "clamped", kind: .Clamp, a: "prod", b: "x", low: 0.0f32, high: 10.0f32 })
+        ops.push(ba_core.ports.DriverOp { target: "sine", kind: .Sine, a: "x", b: "y", low: 0.0f32, high: 0.0f32 })
+        let ddesc = ba_core.ports.DriverEvalDesc {
+            target_id: 4u32
+            frame: 0i32
+            variables: dvars
+            operations: ops
+        }
+        let dres = ba_core.ports.AnimPort.eval_driver(snap, ddesc)?
+        assert dres.values.len() == 6u64
+        assert agp_near(dres.values[2u64].value, 7.0f32, 1.0e-5f32)
+        assert agp_near(dres.values[3u64].value, 14.0f32, 1.0e-5f32)
+        assert agp_near(dres.values[4u64].value, 10.0f32, 1.0e-5f32)
+        assert agp_near(dres.values[5u64].value, std.f32.sin(2.0f32), 1.0e-5f32)
+        let badops = Vec.new<ba_core.ports.DriverOp>()
+        badops.push(ba_core.ports.DriverOp { target: "z", kind: .Divide, a: "x", b: "y", low: 0.0f32, high: 0.0f32 })
+        let badvars = Vec.new<ba_core.ports.DriverVar>()
+        badvars.push(ba_core.ports.DriverVar { name: "x", value: 1.0f32 })
+        badvars.push(ba_core.ports.DriverVar { name: "y", value: 0.0f32 })
+        let _e = agp_err(ba_core.ports.AnimPort.eval_driver(snap, ba_core.ports.DriverEvalDesc {
+            target_id: 1u32
+            frame: 0i32
+            variables: badvars
+            operations: badops
+        }))
+
+        let ik_desc = ba_core.ports.RigIkDesc {
+            root: math.Vec3.ZERO
+            links: agp_ik_links()
+            target: math.Vec3.new(0.0f32, 0.0f32, 10.0f32)
+            solver: .Fabrik
+            iterations: 16u32
+            tolerance: 0.001f32
+        }
+        let pose = ba_core.ports.AnimPort.solve_rig_ik(ik_desc)?
+        assert pose.bones.len() == 2u64
+        assert agp_vec3_near(pose.bones[0u64].translation, 0.0f32, 0.0f32, 0.0f32, 1.0e-4f32)
+        assert agp_vec3_near(pose.bones[1u64].translation, 0.0f32, 0.0f32, 1.0f32, 1.0e-4f32)
+        let reach_desc = ba_core.ports.RigIkDesc {
+            root: math.Vec3.ZERO
+            links: agp_ik_links()
+            target: math.Vec3.new(1.0f32, 0.0f32, 1.0f32)
+            solver: .Fabrik
+            iterations: 64u32
+            tolerance: 0.0001f32
+        }
+        let pose2 = ba_core.ports.AnimPort.solve_rig_ik(reach_desc)?
+        assert pose2.bones.len() == 2u64
+        let j0 = pose2.bones[0u64].translation
+        let j1 = pose2.bones[1u64].translation
+        assert agp_near(j0.distance(j1), 1.0f32, 1.0e-3f32)
+        let dir = pose2.bones[1u64].rotation.mul_vec3(math.Vec3.Z)
+        assert j1.add(dir).distance(math.Vec3.new(1.0f32, 0.0f32, 1.0f32)) < 5.0e-3f32
+
+        let anim_keys = Vec.new<ba_core.ports.Keyframe>()
+        anim_keys.push(ba_core.ports.Keyframe {
+            frame: 1i32
+            value: [1.0f32, 2.0f32, 3.0f32, 1.0f32]
+            interp: .Linear
+        })
+        anim_keys.push(ba_core.ports.Keyframe {
+            frame: 10i32
+            value: [4.0f32, 5.0f32, 6.0f32, 1.0f32]
+            interp: .Bezier
+        })
+        let tracks = Vec.new<ba_core.ports.BmotTrack>()
+        tracks.push(ba_core.ports.BmotTrack {
+            bone_id: 2u32
+            kind: .Location
+            keys: anim_keys
+        })
+        let markers = Vec.new<ba_core.ports.BmotMarker>()
+        markers.push(ba_core.ports.BmotMarker { frame: 5i32, name: "hit" })
+        let anim = ba_core.ports.BmotAnimation {
+            frame_rate: 24.0f32
+            frame_start: 1i32
+            frame_end: 10i32
+            tracks: tracks
+            markers: markers
+        }
+        let bytes = ba_core.ports.AnimPort.bmot_encode(anim)?
+        assert bytes.len() > 32u64
+        assert bytes[0u64] == 66u8 && bytes[1u64] == 65u8 && bytes[2u64] == 77u8
+        let decoded = ba_core.ports.AnimPort.bmot_decode(bytes)?
+        assert agp_near(decoded.frame_rate, 24.0f32, 1.0e-5f32)
+        assert decoded.frame_start == 1i32 && decoded.frame_end == 10i32
+        assert decoded.tracks.len() == 1u64
+        assert decoded.tracks[0u64].bone_id == 2u32
+        assert decoded.tracks[0u64].keys.len() == 2u64
+        assert agp_near(decoded.tracks[0u64].keys[1u64].value[2u64], 6.0f32, 1.0e-5f32)
+        assert decoded.markers.len() == 1u64 && decoded.markers[0u64].name == "hit"
+        let bad = ba_core.ports.AnimPort.bmot_decode([0u8, 1u8, 2u8])
+        assert bad.is_err()
+    }
+}
+
+test "ports builtin shape procedural sdf boolean sculpt and uv unwrap" {
+    provide { ba_core.ports.BuiltinPorts } {
+        let cube_desc = ba_core.ports.ProceduralShapeDesc {
+            kind: .Cube
+            size: math.Vec3.new(2.0f32, 2.0f32, 2.0f32)
+            radius: 0.0f32
+            height: 0.0f32
+            segments: 0u32
+            rings: 0u32
+            major_radius: 0.0f32
+            minor_radius: 0.0f32
+        }
+        let cube = ba_core.ports.ShapePort.eval_procedural(cube_desc)?
+        assert cube.validate().is_ok()
+        assert cube.vertex_count() == 8u64
+        assert cube.triangle_count() == 12u64
+        let (cmin, cmax) = agp_bounds_pair(ba_core.ports.ShapeMesh.bounds(cube))?
+        assert agp_vec3_near(cmin, -1.0f32, -1.0f32, -1.0f32, 1.0e-4f32)
+        assert agp_vec3_near(cmax, 1.0f32, 1.0f32, 1.0f32, 1.0e-4f32)
+
+        let ops = Vec.new<ba_core.ports.SdfOp>()
+        ops.push(ba_core.ports.SdfOp {
+            kind: .Sphere
+            a: -1i32
+            b: -1i32
+            params: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        })
+        let field = ba_core.ports.ShapePort.eval_sdf(ba_core.ports.SdfEvalDesc {
+            ops: ops
+            min: math.Vec3.new(-2.0f32, -2.0f32, -2.0f32)
+            max: math.Vec3.new(2.0f32, 2.0f32, 2.0f32)
+            resolution: [3u32, 3u32, 3u32]
+        })?
+        assert field.values.len() == 27u64
+        assert agp_near(field.values[13u64], -1.0f32, 1.0e-5f32)
+        assert agp_near(field.values[0u64], std.f32.sqrt(12.0f32) - 1.0f32, 1.0e-4f32)
+
+        let bar_desc = ba_core.ports.ProceduralShapeDesc {
+            kind: .Box
+            size: math.Vec3.new(0.5f32, 0.5f32, 4.0f32)
+            radius: 0.0f32
+            height: 0.0f32
+            segments: 0u32
+            rings: 0u32
+            major_radius: 0.0f32
+            minor_radius: 0.0f32
+        }
+        let bar = ba_core.ports.ShapePort.eval_procedural(bar_desc)?
+        let cube_a = ba_core.ports.ShapePort.eval_procedural(cube_desc)?
+        let joined = ba_core.ports.ShapePort.boolean(ba_core.ports.ShapeBooleanDesc {
+            a: cube_a
+            b: bar
+            op: .Union
+        })?
+        assert joined.validate().is_ok()
+        let (jmn, jmx) = agp_bounds_pair(ba_core.ports.ShapeMesh.bounds(joined))?
+        assert agp_near(jmx.z, 2.0f32, 1.0e-3f32)
+        assert agp_near(jmn.z, -2.0f32, 1.0e-3f32)
+        assert agp_near(jmx.x, 1.0f32, 1.0e-3f32)
+
+        let cube_s = ba_core.ports.ShapePort.eval_procedural(cube_desc)?
+        let sculpted = ba_core.ports.ShapePort.sculpt(ba_core.ports.SculptDesc {
+            mesh: cube_s
+            center: math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+            radius: 1.5f32
+            strength: 1.0f32
+            direction: math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+            falloff: .Constant
+            apply_along_normal: false
+        })?
+        assert sculpted.validate().is_ok()
+        let (_smn, smx) = agp_bounds_pair(ba_core.ports.ShapeMesh.bounds(sculpted))?
+        assert smx.x > 1.5f32
+        assert sculpted.positions.len() == cube.positions.len()
+
+        let cube_u = ba_core.ports.ShapePort.eval_procedural(cube_desc)?
+        let unwrapped = ba_core.ports.ShapePort.uv_unwrap(ba_core.ports.UvUnwrapDesc {
+            mesh: cube_u
+            projection: .Planar
+            scale: 2.0f32
+            offset: [0.5f32, -0.25f32]
+        })?
+        assert unwrapped.uvs.len() == cube.positions.len()
+        assert unwrapped.validate().is_ok()
+        let ui = 0u64
+        while ui < unwrapped.uvs.len() {
+            let p = unwrapped.positions[ui]
+            let uv = unwrapped.uvs[ui]
+            assert agp_near(uv[0u64], p[0u64] * 2.0f32 + 0.5f32, 1.0e-4f32)
+            assert agp_near(uv[1u64], p[1u64] * 2.0f32 - 0.25f32, 1.0e-4f32)
+            ui += 1u64
+        }
+    }
+}
+
+test "ports builtin imaging transform color lut encode decode probe" {
+    provide { ba_core.ports.BuiltinPorts } {
+        let pixel: [f32] = [0.21404114f32, 0.21404114f32, 0.21404114f32, 1.0f32]
+        let std_desc = ba_core.ports.DisplayTransformDesc {
+            kind: .Standard
+            exposure: 0.0f32
+            gamma: 1.0f32
+            contrast: 1.0f32
+            saturation: 1.0f32
+            look: ""
+            ocio_config: ""
+            ocio_display: ""
+            ocio_view: ""
+        }
+        let shown = ba_core.ports.ImagingPort.display_transform(std_desc, pixel)?
+        assert shown.len() == 4u64
+        assert agp_near(shown[0u64], 0.5f32, 1.0e-3f32)
+        assert agp_near(shown[1u64], 0.5f32, 1.0e-3f32)
+        assert agp_near(shown[2u64], 0.5f32, 1.0e-3f32)
+        assert agp_near(shown[3u64], 1.0f32, 1.0e-6f32)
+
+        let raw_desc = ba_core.ports.DisplayTransformDesc {
+            kind: .Raw
+            exposure: 1.0f32
+            gamma: 1.0f32
+            contrast: 1.0f32
+            saturation: 1.0f32
+            look: ""
+            ocio_config: ""
+            ocio_display: ""
+            ocio_view: ""
+        }
+        let raw = ba_core.ports.ImagingPort.display_transform(raw_desc, pixel)?
+        assert agp_near(raw[0u64], 0.42808228f32, 1.0e-4f32)
+        let bad_desc = ba_core.ports.DisplayTransformDesc {
+            kind: .Ocio
+            exposure: 0.0f32
+            gamma: 1.0f32
+            contrast: 1.0f32
+            saturation: 1.0f32
+            look: ""
+            ocio_config: ""
+            ocio_display: ""
+            ocio_view: ""
+        }
+        assert ba_core.ports.ImagingPort.display_transform(bad_desc, pixel).is_err()
+
+        let rgb: [f32] = [0.2f32, 0.4f32, 0.6f32, 1.0f32]
+        let xyz = ba_core.ports.ImagingPort.convert_color(ba_core.ports.ColorTransformDesc {
+            source: .LinearRec709
+            destination: .XyzD65
+        }, rgb)?
+        let back = ba_core.ports.ImagingPort.convert_color(ba_core.ports.ColorTransformDesc {
+            source: .XyzD65
+            destination: .LinearRec709
+        }, xyz)?
+        assert agp_near(back[0u64], 0.2f32, 1.0e-4f32)
+        assert agp_near(back[1u64], 0.4f32, 1.0e-4f32)
+        assert agp_near(back[2u64], 0.6f32, 1.0e-4f32)
+        assert agp_near(back[3u64], 1.0f32, 1.0e-6f32)
+        let srgb = ba_core.ports.ImagingPort.convert_color(ba_core.ports.ColorTransformDesc {
+            source: .LinearRec709
+            destination: .Srgb
+        }, pixel)?
+        assert agp_near(srgb[0u64], 0.5f32, 1.0e-3f32)
+
+        let lut_data = Vec.new<f32>()
+        let li = 0u64
+        while li < 24u64 {
+            lut_data.push(1.0f32)
+            li += 1u64
+        }
+        let lut_out = ba_core.ports.ImagingPort.apply_lut(ba_core.ports.LutApplyDesc {
+            lut: ba_core.ports.ColorLut {
+                size: 2u32
+                data: lut_data
+                domain_min: [0.0f32, 0.0f32, 0.0f32]
+                domain_max: [1.0f32, 1.0f32, 1.0f32]
+            }
+            intensity: 1.0f32
+        }, rgb)?
+        assert agp_near(lut_out[0u64], 1.0f32, 1.0e-5f32)
+        assert agp_near(lut_out[1u64], 1.0f32, 1.0e-5f32)
+        assert agp_near(lut_out[2u64], 1.0f32, 1.0e-5f32)
+        assert agp_near(lut_out[3u64], 1.0f32, 1.0e-5f32)
+
+        let dn = ba_core.ports.ImagingPort.denoise(ba_core.ports.DenoiseDesc {
+            width: 2u32
+            height: 1u32
+            channels: 1u32
+            radius: 1u32
+            strength: 0.0f32
+            hdr: false
+            pixels: [0.0f32, 1.0f32].to_vec()
+        })?
+        assert dn.pixels.len() == 2u64
+        assert agp_near(dn.pixels[0u64], 0.5f32, 1.0e-5f32)
+        assert agp_near(dn.pixels[1u64], 0.5f32, 1.0e-5f32)
+
+        let enc_desc = ba_core.ports.ImageEncodeDesc {
+            format: .Png
+            width: 1u32
+            height: 1u32
+            channels: 4u32
+            srgb: false
+            zip_exr: false
+            jpeg_quality: 90u32
+        }
+        let img = ba_core.ports.ImageBuffer {
+            width: 1u32
+            height: 1u32
+            channels: 4u32
+            pixels: [1.0f32, 0.0f32, 0.0f32, 1.0f32].to_vec()
+            is_float: false
+            format: .Png
+        }
+        let png = ba_core.ports.ImagingPort.encode_image(enc_desc, img)?
+        assert png.len() > 16u64
+        let probed = ba_core.ports.ImagingPort.probe_image(png)?
+        match probed.format {
+            .Png => {}
+            _ => assert false
+        }
+        assert probed.width == 1u32 && probed.height == 1u32
+        assert probed.channels == 4u8
+        assert probed.has_alpha && !probed.is_float
+        let decoded = ba_core.ports.ImagingPort.decode_image(ba_core.ports.ImageDecodeDesc {
+            format: .Some(.Png)
+            is_srgb: false
+        }, png)?
+        assert decoded.width == 1u32 && decoded.height == 1u32 && decoded.channels == 4u32
+        assert agp_near(decoded.pixels[0u64], 1.0f32, 1.0e-5f32)
+        assert agp_near(decoded.pixels[1u64], 0.0f32, 1.0e-5f32)
+        assert agp_near(decoded.pixels[3u64], 1.0f32, 1.0e-5f32)
+        let caps = ba_core.ports.ImagingPort.capabilities()
+        assert caps.exr && caps.hdr && caps.lut3d && caps.agx && caps.filmic
+    }
+}
+
+test "ports builtin gpu probe lease wait release and errors" {
+    provide { ba_core.ports.BuiltinPorts } {
+        let devices = ba_core.ports.GpuPort.probe_devices()?
+        assert devices.len() == 1u64
+        assert devices[0u64].name == "sim"
+
+        let ready = agp_host_lease(.Ready)
+        ready.validate()?
+        assert ba_core.ports.GpuPort.wait_external(ready).is_ok()
+        assert ba_core.ports.GpuPort.release_external(42u64).is_ok()
+        assert ba_core.ports.GpuPort.release_external(0u64).is_err()
+        let pending = agp_host_lease(.Pending)
+        assert ba_core.ports.GpuPort.wait_external(pending).is_err()
+        let failed = agp_host_lease(.Failed)
+        assert ba_core.ports.GpuPort.wait_external(failed).is_err()
+
+        let zero_export = ba_core.ports.GpuPort.export_buffer(ba_core.ports.GpuBufferExportDesc {
+            backend: .Sim
+            byte_len: 0u64
+            element_count: 0u64
+            element_stride: 0u32
+            usage_flags: 0u32
+            prefer_opaque_fd: false
+            prefer_metal_shared: false
+            event_value: 0u64
+        })
+        assert zero_export.is_err()
+        let bake = ba_core.ports.GpuPort.bake(ba_core.ports.GpuBakeDesc {
+            backend: .Sim
+            mesh: ba_core.ports.ShapeMesh {
+                positions: Vec.new<[f32; 3]>()
+                normals: Vec.new<[f32; 3]>()
+                uvs: Vec.new<[f32; 2]>()
+                indices: Vec.new<u32>()
+            }
+            channels: Vec.new<str>()
+            resolution: [1u32, 1u32, 1u32]
+            sample_count: 1u32
+        })
+        assert bake.is_err()
+        let rigid = ba_core.ports.GpuPort.rigid(ba_core.ports.GpuRigidDesc {
+            backend: .Sim
+            body_count: 1u64
+            constraint_count: 0u64
+            dt: 0.016f32
+            substeps: 2u32
+            frame: 0i32
+            gravity: math.Vec3.new(0.0f32, -9.81f32, 0.0f32)
+        })
+        assert rigid.is_err()
+        let rigid_bad = ba_core.ports.GpuPort.rigid(ba_core.ports.GpuRigidDesc {
+            backend: .Sim
+            body_count: 1u64
+            constraint_count: 0u64
+            dt: 0.0f32
+            substeps: 0u32
+            frame: 0i32
+            gravity: math.Vec3.ZERO
+        })
+        assert rigid_bad.is_err()
+        let remesh_bad = ba_core.ports.GpuPort.remesh(ba_core.ports.GpuRemeshDesc {
+            backend: .Sim
+            mesh: ba_core.ports.ShapeMesh {
+                positions: Vec.new<[f32; 3]>()
+                normals: Vec.new<[f32; 3]>()
+                uvs: Vec.new<[f32; 2]>()
+                indices: Vec.new<u32>()
+            }
+            voxel_size: 0.0f32
+            target_edge_length: 0.1f32
+        })
+        assert remesh_bad.is_err()
+    }
+}
+
+test "ports builtin geonodes modifier stack graph validate and cache key" {
+    provide { ba_core.ports.BuiltinPorts } {
+        let snap = agp_empty_snapshot()?
+        let mods = Vec.new<ba_core.ports.ModifierDesc>()
+        let tparams = Vec.new<ba_core.ports.GeoNodeParam>()
+        tparams.push(ba_core.ports.GeoNodeParam {
+            name: "translation"
+            value: ba_core.ports.GeoValue.Vector { value: [1.0f32, 2.0f32, 3.0f32] }
+        })
+        mods.push(ba_core.ports.ModifierDesc {
+            name: "move"
+            kind: "translate"
+            values: tparams
+            enabled: true
+        })
+        let sparams = Vec.new<ba_core.ports.GeoNodeParam>()
+        sparams.push(ba_core.ports.GeoNodeParam {
+            name: "scale"
+            value: ba_core.ports.GeoValue.Float { value: 4.0f32 }
+        })
+        mods.push(ba_core.ports.ModifierDesc {
+            name: "skip"
+            kind: "scale"
+            values: sparams
+            enabled: false
+        })
+        let stack_res = ba_core.ports.GeoNodesPort.eval_modifier_stack(snap, ba_core.ports.ModifierStackDesc {
+            object_id: agp_id(5u8)
+            input_mesh: agp_tri_shape()
+            modifiers: mods
+            frame: 3i32
+            use_gpu: false
+        })?
+        assert stack_res.evaluated_nodes == 1u32
+        assert stack_res.revision == snap.revision()
+        assert agp_vec3_near(
+            math.Vec3.new(
+                stack_res.mesh.positions[0u64][0u64],
+                stack_res.mesh.positions[0u64][1u64],
+                stack_res.mesh.positions[0u64][2u64]
+            ),
+            1.0f32,
+            2.0f32,
+            3.0f32,
+            1.0e-5f32
+        )
+        assert stack_res.mesh.normals.len() == 3u64
+
+        let inputs = Vec.new<ba_core.ports.GeoNodeInput>()
+        inputs.push(ba_core.ports.GeoNodeInput {
+            socket: "mesh"
+            value: ba_core.ports.GeoValue.Geometry { mesh: agp_tri_shape() }
+        })
+        inputs.push(ba_core.ports.GeoNodeInput {
+            socket: "translation"
+            value: ba_core.ports.GeoValue.Vector { value: [0.0f32, 1.0f32, 0.0f32] }
+        })
+        let nodes = Vec.new<ba_core.ports.GeoNodeDesc>()
+        nodes.push(ba_core.ports.GeoNodeDesc {
+            id: 7u32
+            kind: "translate_mesh"
+            op: ""
+            inputs: inputs
+            params: Vec.new<ba_core.ports.GeoNodeParam>()
+        })
+        let graph_desc = ba_core.ports.GeoNodeGraphDesc {
+            nodes: nodes
+            links: Vec.new<ba_core.ports.GeoNodeLink>()
+            output_node: 7u32
+            frame: 0i32
+            use_gpu: false
+        }
+        ba_core.ports.GeoNodesPort.validate_graph(graph_desc)?
+        let eval = ba_core.ports.GeoNodesPort.eval_graph(snap, graph_desc)?
+        assert eval.evaluated_nodes == 1u32
+        assert agp_vec3_near(
+            math.Vec3.new(
+                eval.mesh.positions[0u64][0u64],
+                eval.mesh.positions[0u64][1u64],
+                eval.mesh.positions[0u64][2u64]
+            ),
+            0.0f32,
+            1.0f32,
+            0.0f32,
+            1.0e-5f32
+        )
+        let key1 = ba_core.ports.GeoNodesPort.cache_key(graph_desc)?
+        let key2 = ba_core.ports.GeoNodesPort.cache_key(graph_desc)?
+        assert agp_bytes32_eq(key1, key2)
+
+        let inputs2 = Vec.new<ba_core.ports.GeoNodeInput>()
+        inputs2.push(ba_core.ports.GeoNodeInput {
+            socket: "mesh"
+            value: ba_core.ports.GeoValue.Geometry { mesh: agp_tri_shape() }
+        })
+        inputs2.push(ba_core.ports.GeoNodeInput {
+            socket: "translation"
+            value: ba_core.ports.GeoValue.Vector { value: [0.0f32, 1.0f32, 0.0f32] }
+        })
+        let nodes2 = Vec.new<ba_core.ports.GeoNodeDesc>()
+        nodes2.push(ba_core.ports.GeoNodeDesc {
+            id: 7u32
+            kind: "translate_mesh"
+            op: ""
+            inputs: inputs2
+            params: Vec.new<ba_core.ports.GeoNodeParam>()
+        })
+        let changed_desc = ba_core.ports.GeoNodeGraphDesc {
+            nodes: nodes2
+            links: Vec.new<ba_core.ports.GeoNodeLink>()
+            output_node: 7u32
+            frame: 1i32
+            use_gpu: false
+        }
+        let key3 = ba_core.ports.GeoNodesPort.cache_key(changed_desc)?
+        assert !agp_bytes32_eq(key1, key3)
+
+        let empty = ba_core.ports.GeoNodeGraphDesc {
+            nodes: Vec.new<ba_core.ports.GeoNodeDesc>()
+            links: Vec.new<ba_core.ports.GeoNodeLink>()
+            output_node: 0u32
+            frame: 0i32
+            use_gpu: false
+        }
+        assert ba_core.ports.GeoNodesPort.validate_graph(empty).is_err()
+        let dup_nodes = Vec.new<ba_core.ports.GeoNodeDesc>()
+        dup_nodes.push(ba_core.ports.GeoNodeDesc {
+            id: 1u32
+            kind: "translate_mesh"
+            op: ""
+            inputs: Vec.new<ba_core.ports.GeoNodeInput>()
+            params: Vec.new<ba_core.ports.GeoNodeParam>()
+        })
+        dup_nodes.push(ba_core.ports.GeoNodeDesc {
+            id: 1u32
+            kind: "translate_mesh"
+            op: ""
+            inputs: Vec.new<ba_core.ports.GeoNodeInput>()
+            params: Vec.new<ba_core.ports.GeoNodeParam>()
+        })
+        let dup_graph = ba_core.ports.GeoNodeGraphDesc {
+            nodes: dup_nodes
+            links: Vec.new<ba_core.ports.GeoNodeLink>()
+            output_node: 1u32
+            frame: 0i32
+            use_gpu: false
+        }
+        assert ba_core.ports.GeoNodesPort.validate_graph(dup_graph).is_err()
+    }
+}
+
+test "ports builtin solver describe step bake sample and leases" {
+    provide { ba_core.ports.BuiltinPorts } {
+        let solvers = ba_core.ports.SolverPort.supported_solvers()
+        assert solvers.len() == 7u64
+        match solvers[0u64] {
+            .FluidFlip => {}
+            _ => assert false
+        }
+        let desc = ba_core.ports.SolverPort.describe(.SoftBodyFem)
+        assert desc.is_some()
+        match desc {
+            .Some(d) => {
+                assert d.name == "soft_body_fem"
+                assert !d.particle_based
+                assert d.supports_zero_copy_lease && d.supports_bake
+                assert d.backends.len() == 2u64
+            }
+            .None => assert false
+        }
+        assert ba_core.ports.SolverPort.describe(.RigidBody).is_some()
+
+        let radii = Vec.new<f32>()
+        let state = ba_core.ports.SolverState {
+            kind: .ClothXpbd
+            frame: 0i32
+            time: 0.0f32
+            particles: ba_core.ports.SolverParticleSet {
+                positions: [0.0f32, 1.0f32, 0.0f32].to_vec()
+                velocities: [0.0f32, 0.0f32, 0.0f32].to_vec()
+                inv_masses: [1.0f32].to_vec()
+                radii: radii
+            }
+            mesh: ba_core.ports.ShapeMesh {
+                positions: Vec.new<[f32; 3]>()
+                normals: Vec.new<[f32; 3]>()
+                uvs: Vec.new<[f32; 2]>()
+                indices: Vec.new<u32>()
+            }
+            constraints: Vec.new<f32>()
+            rest_volume: 0.0f32
+            generation: 0u64
+        }
+        let step_desc = ba_core.ports.SolverStepDesc {
+            dt: 1.0f32
+            substeps: 1u32
+            gravity: math.Vec3.new(0.0f32, -10.0f32, 0.0f32)
+            damping: 0.0f32
+            floor_height: 0.0f32
+            restitution: 0.5f32
+            use_gpu: false
+        }
+        let stepped = ba_core.ports.SolverPort.step(state, step_desc)?
+        assert stepped.active_count == 1u64
+        assert stepped.substeps_done == 1u32
+        assert stepped.state.frame == 1i32
+        assert agp_near(stepped.state.time, 1.0f32, 1.0e-6f32)
+        assert stepped.state.generation == 1u64
+        assert agp_near(stepped.state.particles.positions[1u64], 0.0f32, 1.0e-6f32)
+        assert agp_near(stepped.state.particles.velocities[1u64], 5.0f32, 1.0e-5f32)
+        assert agp_near(stepped.state.particles.positions[0u64], 0.0f32, 1.0e-6f32)
+
+        let bad_dt = ba_core.ports.SolverStepDesc {
+            dt: 0.0f32
+            substeps: 1u32
+            gravity: math.Vec3.ZERO
+            damping: 0.0f32
+            floor_height: 0.0f32
+            restitution: 0.0f32
+            use_gpu: false
+        }
+        assert ba_core.ports.SolverPort.step(state, bad_dt).is_err()
+        let zero_sub = ba_core.ports.SolverStepDesc {
+            dt: 0.1f32
+            substeps: 0u32
+            gravity: math.Vec3.ZERO
+            damping: 0.0f32
+            floor_height: 0.0f32
+            restitution: 0.0f32
+            use_gpu: false
+        }
+        assert ba_core.ports.SolverPort.step(state, zero_sub).is_err()
+
+        let baked = ba_core.ports.SolverPort.bake(state, ba_core.ports.SolverBakeRequest {
+            frames: ba_core.ports.FrameSpan { start: 1i32, end: 3i32, step: 1i32 }
+            dt: 0.5f32
+            substeps: 1u32
+            gravity: math.Vec3.new(0.0f32, -10.0f32, 0.0f32)
+            damping: 0.0f32
+            floor_height: 0.0f32
+            restitution: 0.0f32
+            stream_leases: false
+        })?
+        assert baked.frames_evaluated == 3u64
+        assert baked.samples.len() == 3u64
+        assert baked.final_state.frame == 3i32
+        assert baked.leases.len() == 0u64
+        assert baked.samples[0u64].particle_positions.len() == 3u64
+        let lease_bake = ba_core.ports.SolverPort.bake(state, ba_core.ports.SolverBakeRequest {
+            frames: ba_core.ports.FrameSpan { start: 1i32, end: 2i32, step: 1i32 }
+            dt: 0.5f32
+            substeps: 1u32
+            gravity: math.Vec3.ZERO
+            damping: 0.0f32
+            floor_height: 0.0f32
+            restitution: 0.0f32
+            stream_leases: true
+        })
+        assert lease_bake.is_err()
+        let bad_step = ba_core.ports.SolverPort.bake(state, ba_core.ports.SolverBakeRequest {
+            frames: ba_core.ports.FrameSpan { start: 1i32, end: 2i32, step: 0i32 }
+            dt: 0.5f32
+            substeps: 1u32
+            gravity: math.Vec3.ZERO
+            damping: 0.0f32
+            floor_height: 0.0f32
+            restitution: 0.0f32
+            stream_leases: false
+        })
+        assert bad_step.is_err()
+
+        let sample = ba_core.ports.SolverPort.sample_frame(state, ba_core.ports.SolverSampleDesc {
+            frame: 2i32
+            subframe: 0.5f32
+            include_mesh: true
+            include_particles: true
+            acquire_lease: false
+        })?
+        assert sample.frame == 2i32
+        assert agp_near(sample.subframe, 0.5f32, 1.0e-6f32)
+        assert sample.particle_positions.len() == 3u64
+        assert sample.particle_velocities.len() == 3u64
+        match sample.lease {
+            .None => {}
+            .Some(_) => assert false
+        }
+        let no_particles = ba_core.ports.SolverPort.sample_frame(state, ba_core.ports.SolverSampleDesc {
+            frame: 2i32
+            subframe: 0.0f32
+            include_mesh: false
+            include_particles: false
+            acquire_lease: false
+        })?
+        assert no_particles.particle_positions.len() == 0u64
+        let lease_sample = ba_core.ports.SolverPort.sample_frame(state, ba_core.ports.SolverSampleDesc {
+            frame: 0i32
+            subframe: 0.0f32
+            include_mesh: false
+            include_particles: false
+            acquire_lease: true
+        })
+        assert lease_sample.is_err()
+        assert ba_core.ports.SolverPort.release_mesh_lease(9u64).is_ok()
+        assert ba_core.ports.SolverPort.release_mesh_lease(0u64).is_err()
+        let acquire = ba_core.ports.SolverPort.acquire_mesh_lease(state, ba_core.ports.SolverLeaseDesc {
+            frame: 0i32
+            subframe: 0.0f32
+            element_stride: 12u32
+            include_attributes: false
+            prefer_opaque_fd: false
+            prefer_metal_shared: false
+            event_value: 0u64
+        })
+        assert acquire.is_err()
+    }
+}
+
+test "ports custom layer overrides single solver port and forwards rest" {
+    provide { ba_core.ports.BuiltinPorts, TestSolverOverride } {
+        assert ba_core.ports.SolverPort.describe(.Hair).is_none()
+        let solvers = ba_core.ports.SolverPort.supported_solvers()
+        assert solvers.len() == 7u64
+        assert ba_core.ports.SolverPort.release_mesh_lease(9u64).is_ok()
+        assert ba_core.ports.SolverPort.release_mesh_lease(0u64).is_err()
+        let desc = ba_core.ports.SolverPort.describe(.RigidBody)
+        assert desc.is_none()
+    }
+}

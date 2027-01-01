@@ -1,0 +1,2526 @@
+//! ID creation, removal, linking, unlinking and name/default setup on the native DOM.
+//!
+//! Create writes Blender 5.3 defaults for every creatable ID type, links objects
+//! and collections into collections, view layers and bases, and removes IDs while
+//! refusing IDs that are still referenced.
+
+namespace ba_core.dom
+
+priv const did_base_flag: i64 = 726i64
+priv const did_base_flag_from_collection: i64 = 214i64
+priv const did_ident4: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32,
+]
+
+priv fn did_has_field(e: Edit, ty: str, path: str) -> bool {
+    let dna = e.owned.dna
+    let sdna_opt = dna.find(ty)
+    if sdna_opt is .None {
+        return false
+    }
+    let .Some(sdna_start) = sdna_opt else {
+        return false
+    }
+    let cur_sdna = sdna_start
+    let parts = path.split(".")
+    let pi = 0u64
+    while pi < parts.len() {
+        let name = parts[pi]
+        let field_opt = dna.field(cur_sdna, name)
+        if field_opt is .None {
+            return false
+        }
+        let .Some(field) = field_opt else {
+            return false
+        }
+        if pi + 1u64 == parts.len() {
+            return true
+        }
+        if field.pointer {
+            return false
+        }
+        let next_opt = dna.find(dna.type_name(field.ty))
+        if next_opt is .None {
+            return false
+        }
+        let .Some(next) = next_opt else {
+            return false
+        }
+        cur_sdna = next
+        pi += 1u64
+    }
+    return false
+}
+
+priv fn did_field_offset(dna: ba_blend.Dna, ty: str, path: str) -> Option<u64> {
+    let parts = path.split(".")
+    let root_opt = dna.find(ty)
+    if root_opt is .None {
+        return .None
+    }
+    let .Some(root) = root_opt else {
+        return .None
+    }
+    let cur = root
+    let start = 0u64
+    let pi = 0u64
+    while pi < parts.len() {
+        let name = parts[pi]
+        let field_opt = dna.field(cur, name)
+        if field_opt is .None {
+            return .None
+        }
+        let .Some(field) = field_opt else {
+            return .None
+        }
+        start += field.offset
+        if pi + 1u64 == parts.len() {
+            return .Some(start)
+        }
+        if field.pointer {
+            return .None
+        }
+        let next_opt = dna.find(dna.type_name(field.ty))
+        if next_opt is .None {
+            return .None
+        }
+        let .Some(next) = next_opt else {
+            return .None
+        }
+        cur = next
+        pi += 1u64
+    }
+    return .None
+}
+
+priv fn did_int_if(
+    mut e: Edit,
+    key: Key,
+    ty: str,
+    field: str,
+    value: i64,
+) -> Result<(), ShimError> {
+    if did_has_field(e, ty, field) {
+        e.int(key, field, value)?
+    }
+    return .Ok(())
+}
+
+priv fn did_floats_if(
+    mut e: Edit,
+    key: Key,
+    ty: str,
+    field: str,
+    values: [f32],
+) -> Result<(), ShimError> {
+    if did_has_field(e, ty, field) {
+        e.floats(key, field, values)?
+    }
+    return .Ok(())
+}
+
+priv fn did_ptr_if(
+    mut e: Edit,
+    key: Key,
+    ty: str,
+    field: str,
+    value: u64,
+) -> Result<(), ShimError> {
+    if did_has_field(e, ty, field) {
+        e.ptr(key, field, value)?
+    }
+    return .Ok(())
+}
+
+priv fn did_collection_target(
+    eng: NativeEngine,
+    handle: Handle,
+) -> Result<Handle, ShimError> {
+    let value = eng.value(handle)?
+    let ty = value.ty_str()
+    if ty == "Collection" {
+        return .Ok(handle)
+    }
+    if ty == "Scene" {
+        let master_opt = eng.ptr(handle, "master_collection")?
+        if master_opt is .Some(master) {
+            return .Ok(master)
+        }
+        return .Err(ShimError.missing("scene has no master collection"))
+    }
+    return .Err(ShimError.invalid("expected Collection or Scene, got ${ty}"))
+}
+
+priv fn did_object_target(eng: NativeEngine, handle: Handle) -> Result<u64, ShimError> {
+    let value = eng.value(handle)?
+    if value.ty != "Object" {
+        let ty = value.ty_str()
+        return .Err(ShimError.invalid("expected Object, got ${ty}"))
+    }
+    return .Ok(handle.old())
+}
+
+priv fn did_read_pointer(
+    endian: ba_blend.Endian,
+    pointer_size: u64,
+    bytes: [u8],
+    at: u64,
+) -> Option<u64> {
+    if pointer_size == 4u64 {
+        let end_opt = ba_core.checked_add_u64(at, 4u64)
+        if end_opt is .None {
+            return .None
+        }
+        let .Some(end) = end_opt else {
+            return .None
+        }
+        if end > bytes.len() {
+            return .None
+        }
+        let raw = [bytes[at], bytes[at + 1u64], bytes[at + 2u64], bytes[at + 3u64]]
+        return .Some(ba_blend.Endian.u32(endian, raw).to_u64())
+    }
+    if pointer_size != 8u64 {
+        return .None
+    }
+    let end_opt = ba_core.checked_add_u64(at, 8u64)
+    if end_opt is .None {
+        return .None
+    }
+    let .Some(end) = end_opt else {
+        return .None
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    let raw = [
+        bytes[at],
+        bytes[at + 1u64],
+        bytes[at + 2u64],
+        bytes[at + 3u64],
+        bytes[at + 4u64],
+        bytes[at + 5u64],
+        bytes[at + 6u64],
+        bytes[at + 7u64],
+    ]
+    return .Some(ba_blend.Endian.u64(endian, raw))
+}
+
+priv struct did_SceneInfo {
+    pub scene: Key
+    pub master: Option<Key>
+    pub view_layers: Vec<Key>
+}
+
+priv fn did_scene_infos_from_blend(file: ba_blend.Blend) -> Vec<did_SceneInfo> {
+    let out = Vec.new<did_SceneInfo>()
+    for value in file.ids("SC") {
+        let scene = Key.id(value.old)
+        let master_old = value.ptr("master_collection")
+        let master: Option<Key> = .None
+        if master_old != 0u64 {
+            master = .Some(Key.data(scene.owner, master_old))
+        }
+        let view_layers = Vec.new<Key>()
+        for layer in value.list("view_layers") {
+            view_layers.push(Key.data(scene.owner, layer.old))
+        }
+        out.push(did_SceneInfo {
+            scene: scene
+            master: master
+            view_layers: view_layers
+        })
+    }
+    return out
+}
+
+priv fn did_scene_infos(e: Edit) -> Result<Vec<did_SceneInfo>, ShimError> {
+    return .Ok(did_scene_infos_from_blend(e.file()))
+}
+
+priv fn did_scene_view_layers(e: Edit, scene: Key) -> Result<Vec<Key>, ShimError> {
+    let value = e.value(scene)?
+    let out = Vec.new<Key>()
+    for layer in value.list("view_layers") {
+        out.push(Key.data(scene.owner, layer.old))
+    }
+    return .Ok(out)
+}
+
+priv fn did_all_collection_keys(e: Edit) -> Result<Vec<Key>, ShimError> {
+    let seen = Set.new<Key>()
+    let out = Vec.new<Key>()
+    for value in e.file().ids("GR") {
+        let key = Key.id(value.old)
+        if seen.insert(key) {
+            out.push(key)
+        }
+    }
+    for value in e.file().ids("SC") {
+        let master = value.ptr("master_collection")
+        if master != 0u64 {
+            let key = Key.data(value.old, master)
+            if seen.insert(key) {
+                out.push(key)
+            }
+        }
+    }
+    return .Ok(out)
+}
+
+priv fn did_collection_child_links(
+    e: Edit,
+    parent: Key,
+    child: u64,
+) -> Result<Vec<Key>, ShimError> {
+    let value = e.value(parent)?
+    let out = Vec.new<Key>()
+    for link in value.list("children") {
+        let target = link.ptr("collection")
+        if target == child {
+            out.push(Key.data(parent.owner, link.old))
+        }
+    }
+    return .Ok(out)
+}
+
+priv fn did_collection_object_links(
+    e: Edit,
+    collection: Key,
+    object: u64,
+) -> Result<Vec<Key>, ShimError> {
+    let value = e.value(collection)?
+    let out = Vec.new<Key>()
+    if object == 0u64 {
+        return .Ok(out)
+    }
+    for link in value.list("gobject") {
+        let target = link.ptr("ob")
+        if target != 0u64 && target == object {
+            out.push(Key.data(collection.owner, link.old))
+        }
+    }
+    return .Ok(out)
+}
+
+priv struct did_LcInfo {
+    pub key: Key
+    pub collection: u64
+    pub children: Vec<u64>
+}
+
+priv struct did_LcRemove {
+    pub parent: Key
+    pub node: u64
+}
+
+priv struct did_CollInfo {
+    pub old: u64
+    pub objects: Vec<u64>
+    pub children: Vec<u64>
+}
+
+priv fn did_lc_tree_from_list(
+    e: Edit,
+    owner: Key,
+    list: str,
+    mut seen: Set<Key>,
+    mut arena: Vec<did_LcInfo>,
+) -> Result<Vec<u64>, ShimError> {
+    let value = e.value(owner)?
+    let out = Vec.new<u64>()
+    for item in value.list(list) {
+        let key = Key.data(owner.owner, item.old)
+        let collection = item.ptr("collection")
+        let children = Vec.new<u64>()
+        if seen.insert(key) {
+            let nested = did_lc_tree_from_list(
+                e,
+                key,
+                "layer_collections",
+                mut seen,
+                mut arena,
+            )?
+            let ci = 0u64
+            while ci < nested.len() {
+                children.push(nested[ci])
+                ci += 1u64
+            }
+        }
+        let idx = arena.len()
+        arena.push(did_LcInfo {
+            key: key
+            collection: collection
+            children: children
+        })
+        out.push(idx)
+    }
+    return .Ok(out)
+}
+
+priv fn did_find_lc_keys(
+    arena: [did_LcInfo],
+    roots: [u64],
+    collection: u64,
+    mut out: Vec<Key>,
+) {
+    let ri = 0u64
+    while ri < roots.len() {
+        let idx = roots[ri]
+        if arena[idx].collection == collection {
+            out.push(arena[idx].key)
+        }
+        did_find_lc_keys(arena, arena[idx].children.view_of(), collection, mut out)
+        ri += 1u64
+    }
+}
+
+priv fn did_collect_lc_removals(
+    arena: [did_LcInfo],
+    roots: [u64],
+    target: u64,
+    parent: Key,
+    mut out: Vec<did_LcRemove>,
+) {
+    let ri = 0u64
+    while ri < roots.len() {
+        let idx = roots[ri]
+        if arena[idx].collection == target {
+            out.push(did_LcRemove { parent: parent, node: idx })
+        } else {
+            let node_key = arena[idx].key
+            did_collect_lc_removals(
+                arena,
+                arena[idx].children.view_of(),
+                target,
+                node_key,
+                mut out,
+            )
+        }
+        ri += 1u64
+    }
+}
+
+priv fn did_collect_child_lc_removals(
+    arena: [did_LcInfo],
+    roots: [u64],
+    parent_collection: u64,
+    child_collection: u64,
+    mut out: Vec<did_LcRemove>,
+) {
+    let ri = 0u64
+    while ri < roots.len() {
+        let idx = roots[ri]
+        if arena[idx].collection == parent_collection {
+            let node_key = arena[idx].key
+            let kids = arena[idx].children.view_of()
+            let ci = 0u64
+            while ci < kids.len() {
+                let child_idx = kids[ci]
+                if arena[child_idx].collection == child_collection {
+                    out.push(did_LcRemove { parent: node_key, node: child_idx })
+                }
+                ci += 1u64
+            }
+        }
+        did_collect_child_lc_removals(
+            arena,
+            arena[idx].children.view_of(),
+            parent_collection,
+            child_collection,
+            mut out,
+        )
+        ri += 1u64
+    }
+}
+
+priv fn did_collect_lc_keys(
+    arena: [did_LcInfo],
+    idx: u64,
+    mut out: Set<Key>,
+) {
+    let _ = out.insert(arena[idx].key)
+    let kids = arena[idx].children.view_of()
+    let ri = 0u64
+    while ri < kids.len() {
+        did_collect_lc_keys(arena, kids[ri], mut out)
+        ri += 1u64
+    }
+}
+
+priv fn did_delete_lc_node(
+    mut e: Edit,
+    arena: [did_LcInfo],
+    idx: u64,
+) -> Result<(), ShimError> {
+    let node_key = arena[idx].key
+    let kids = arena[idx].children.view_of()
+    let ri = 0u64
+    while ri < kids.len() {
+        let child_idx = kids[ri]
+        let child_key = arena[child_idx].key
+        e.unlink(node_key, "layer_collections", child_key)?
+        did_delete_lc_node(mut e, arena, child_idx)?
+        ri += 1u64
+    }
+    e.delete(node_key)?
+    return .Ok(())
+}
+
+priv fn did_remove_lc_removals(
+    mut e: Edit,
+    arena: [did_LcInfo],
+    removals: [did_LcRemove],
+    mut removed_keys: Set<Key>,
+) -> Result<(), ShimError> {
+    let ri = 0u64
+    while ri < removals.len() {
+        let parent = removals[ri].parent
+        let node_idx = removals[ri].node
+        let node_key = arena[node_idx].key
+        e.unlink(parent, "layer_collections", node_key)?
+        did_collect_lc_keys(arena, node_idx, mut removed_keys)
+        did_delete_lc_node(mut e, arena, node_idx)?
+        ri += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn did_clear_removed_active_collections(
+    mut e: Edit,
+    scenes: [did_SceneInfo],
+    removed_keys: Set<Key>,
+) -> Result<(), ShimError> {
+    let si = 0u64
+    while si < scenes.len() {
+        let vi = 0u64
+        while vi < scenes[si].view_layers.len() {
+            let view_layer = scenes[si].view_layers[vi]
+            let active = {
+                let vl = e.value(view_layer)?
+                vl.ptr("active_collection")
+            }
+            let root = {
+                let vl = e.value(view_layer)?
+                let roots = vl.list("layer_collections")
+                if roots.len() > 0u64 {
+                    roots[0].old
+                } else {
+                    0u64
+                }
+            }
+            if active != 0u64 && removed_keys.contains(Key.data(view_layer.owner, active)) {
+                let fallback = if root != 0u64
+                    && !removed_keys.contains(Key.data(view_layer.owner, root))
+                {
+                    root
+                } else {
+                    0u64
+                }
+                e.ptr(view_layer, "active_collection", fallback)?
+            }
+            vi += 1u64
+        }
+        si += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn did_scene_collections(
+    e: Edit,
+    master: Key,
+    removed_collections: Set<u64>,
+) -> Result<Set<u64>, ShimError> {
+    let collections = Set.new<u64>()
+    let stack = Vec.new<Key>()
+    stack.push(master)
+    let seen = Set.new<Key>()
+    while stack.len() > 0u64 {
+        let .Some(key) = stack.try_pop() else {
+            break
+        }
+        if !seen.insert(key) || removed_collections.contains(key.old) {
+            continue
+        }
+        let val_res = e.value(key)
+        if val_res is .Ok(value) {
+            if value.ty != "Collection" {
+                continue
+            }
+            let _ = collections.insert(key.old)
+            for link in value.list("children") {
+                let child = link.ptr("collection")
+                if child != 0u64 && !removed_collections.contains(child) {
+                    stack.push(Key.id(child))
+                }
+            }
+        }
+    }
+    return .Ok(collections)
+}
+
+priv fn did_scene_reachable(
+    e: Edit,
+    master: Key,
+    skip_links: Set<Key>,
+    removed_collections: Set<u64>,
+) -> Result<(Set<u64>, Set<u64>), ShimError> {
+    let collections = Set.new<u64>()
+    let objects = Set.new<u64>()
+    let stack = Vec.new<Key>()
+    stack.push(master)
+    let seen = Set.new<Key>()
+    while stack.len() > 0u64 {
+        let .Some(key) = stack.try_pop() else {
+            break
+        }
+        if !seen.insert(key) || removed_collections.contains(key.old) {
+            continue
+        }
+        let val_res = e.value(key)
+        if val_res is .Ok(value) {
+            if value.ty != "Collection" {
+                continue
+            }
+            let _ = collections.insert(key.old)
+            for link in value.list("gobject") {
+                let link_key = Key.data(key.owner, link.old)
+                if skip_links.contains(link_key) {
+                    continue
+                }
+                let object = link.ptr("ob")
+                if object != 0u64 {
+                    let _ = objects.insert(object)
+                }
+            }
+            for link in value.list("children") {
+                let link_key = Key.data(key.owner, link.old)
+                if skip_links.contains(link_key) {
+                    continue
+                }
+                let child = link.ptr("collection")
+                if child != 0u64 && !removed_collections.contains(child) {
+                    stack.push(Key.id(child))
+                }
+            }
+        }
+    }
+    return .Ok((collections, objects))
+}
+
+priv fn did_collection_reaches(
+    e: Edit,
+    start: Key,
+    target: u64,
+) -> Result<bool, ShimError> {
+    let stack = Vec.new<Key>()
+    stack.push(start)
+    let seen = Set.new<Key>()
+    while stack.len() > 0u64 {
+        let .Some(key) = stack.try_pop() else {
+            break
+        }
+        if !seen.insert(key) {
+            continue
+        }
+        if key.old == target {
+            return .Ok(true)
+        }
+        let val_res = e.value(key)
+        if val_res is .Ok(value) {
+            for link in value.list("children") {
+                let child = link.ptr("collection")
+                if child != 0u64 {
+                    stack.push(Key.id(child))
+                }
+            }
+        }
+    }
+    return .Ok(false)
+}
+
+priv fn did_collect_coll_info(
+    e: Edit,
+    key: Key,
+    mut path: Vec<Key>,
+    mut arena: Vec<did_CollInfo>,
+) -> Result<u64, ShimError> {
+    if path.len() >= 64u64 {
+        return .Err(ShimError.invalid("collection nesting limit exceeded"))
+    }
+    let value = e.value(key)?
+    let objects = Vec.new<u64>()
+    for link in value.list("gobject") {
+        let object = link.ptr("ob")
+        if object != 0u64 {
+            objects.push(object)
+        }
+    }
+    path.push(key)
+    let children = Vec.new<u64>()
+    for link in value.list("children") {
+        let child = link.ptr("collection")
+        if child == 0u64 {
+            continue
+        }
+        let child_key = Key.id(child)
+        if path.contains(child_key) {
+            continue
+        }
+        let ci = did_collect_coll_info(e, child_key, mut path, mut arena)?
+        children.push(ci)
+    }
+    let _ = path.try_pop()
+    let idx = arena.len()
+    arena.push(did_CollInfo {
+        old: key.old
+        objects: objects
+        children: children
+    })
+    return .Ok(idx)
+}
+
+priv fn did_coll_info_objects(
+    arena: [did_CollInfo],
+    root: u64,
+    mut out: Set<u64>,
+) {
+    let objects = arena[root].objects.view_of()
+    let oi = 0u64
+    while oi < objects.len() {
+        let _ = out.insert(objects[oi])
+        oi += 1u64
+    }
+    let children = arena[root].children.view_of()
+    let ci = 0u64
+    while ci < children.len() {
+        did_coll_info_objects(arena, children[ci], mut out)
+        ci += 1u64
+    }
+}
+
+priv fn did_create_lc_tree(
+    mut e: Edit,
+    scene_owner: u64,
+    parent: Key,
+    arena: [did_CollInfo],
+    idx: u64,
+) -> Result<(), ShimError> {
+    let lc = e.add(scene_owner, "LayerCollection", 1u64)?
+    let old = arena[idx].old
+    e.ptr(lc, "collection", old)?
+    e.int(lc, "local_collections_bits", -1i64)?
+    e.push(parent, "layer_collections", lc)?
+    let children = arena[idx].children.view_of()
+    let ci = 0u64
+    while ci < children.len() {
+        let child_idx = children[ci]
+        did_create_lc_tree(mut e, scene_owner, lc, arena, child_idx)?
+        ci += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn did_add_bases_to_views(
+    mut e: Edit,
+    scene_owner: u64,
+    view_layers: [Key],
+    objects: Set<u64>,
+) -> Result<(), ShimError> {
+    let vi = 0u64
+    while vi < view_layers.len() {
+        let view_layer = view_layers[vi]
+        let existing = {
+            let out = Set.new<u64>()
+            let vl = e.value(view_layer)?
+            for base in vl.list("object_bases") {
+                let object = base.ptr("object")
+                if object != 0u64 {
+                    let _ = out.insert(object)
+                }
+            }
+            out
+        }
+        let ordered = objects.items()
+        ordered.sort_unstable()
+        let oi = 0u64
+        while oi < ordered.len() {
+            let object = ordered[oi]
+            oi += 1u64
+            if existing.contains(object) {
+                continue
+            }
+            let base = e.add(scene_owner, "Base", 1u64)?
+            e.ptr(base, "object", object)?
+            e.int(base, "flag", did_base_flag)?
+            e.int(base, "flag_from_collection", did_base_flag_from_collection)?
+            e.push(view_layer, "object_bases", base)?
+            e.note_view_base_added(view_layer, base.old, object)
+        }
+        vi += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn did_remove_bases_from_scene(
+    mut e: Edit,
+    scene_key: Key,
+    view_layers: [Key],
+    objects: Set<u64>,
+) -> Result<Vec<Key>, ShimError> {
+    let removed = Vec.new<Key>()
+    let removed_olds = Set.new<u64>()
+    let vi = 0u64
+    while vi < view_layers.len() {
+        let view_layer = view_layers[vi]
+        let bases = {
+            let out = Vec.new<(u64, u64)>()
+            let vl = e.value(view_layer)?
+            for base in vl.list("object_bases") {
+                let object = base.ptr("object")
+                if object != 0u64 && objects.contains(object) {
+                    out.push((base.old, object))
+                }
+            }
+            out
+        }
+        bases.sort_unstable()
+        bases.dedup()
+        let active = e.value(view_layer)?.ptr("basact")
+        let clear_active = false
+        let bi = 0u64
+        while bi < bases.len() {
+            let pair = bases[bi]
+            let base_old = pair.0
+            let object = pair.1
+            let base_key = Key.data(view_layer.owner, base_old)
+            if active == base_old {
+                clear_active = true
+            }
+            e.unlink(view_layer, "object_bases", base_key)?
+            e.delete(base_key)?
+            e.note_view_base_removed(view_layer, base_old, object)
+            removed.push(base_key)
+            let _ = removed_olds.insert(base_old)
+            bi += 1u64
+        }
+        if clear_active {
+            e.ptr(view_layer, "basact", 0u64)?
+        }
+        vi += 1u64
+    }
+    let scene_basact = e.value(scene_key)?.ptr("basact")
+    if removed_olds.len() > 0u64 && removed_olds.contains(scene_basact) {
+        e.ptr(scene_key, "basact", 0u64)?
+    }
+    return .Ok(removed)
+}
+
+priv fn did_scan_pointer_struct(
+    dna: view ba_blend.Dna,
+    endian: ba_blend.Endian,
+    pointer_size: u64,
+    bytes: [u8],
+    sdna: u64,
+    struct_name: str,
+    target: u64,
+    depth: u64,
+) -> Option<str> {
+    if depth > 24u64 {
+        return .None
+    }
+    let structure_opt = dna.structure(sdna)
+    if structure_opt is .None {
+        return .None
+    }
+    let .Some(structure) = structure_opt else {
+        return .None
+    }
+    let in_id = structure.name == "ID"
+    let fi = 0u64
+    while fi < structure.fields.len() {
+        let field = structure.fields[fi]
+        fi += 1u64
+        let full_name = dna.member_name(field.name)
+        if field.pointer {
+            if in_id && (full_name == "*next" || full_name == "*prev") {
+                continue
+            }
+            let index = 0u64
+            while index < field.count {
+                let off_opt = ba_blend.bl_checked_mul(index, pointer_size)
+                if off_opt is .None {
+                    return .None
+                }
+                let .Some(off) = off_opt else {
+                    return .None
+                }
+                let at_opt = ba_blend.bl_checked_add(field.offset, off)
+                if at_opt is .None {
+                    return .None
+                }
+                let .Some(at) = at_opt else {
+                    return .None
+                }
+                let ptr_opt = did_read_pointer(endian, pointer_size, bytes, at)
+                if ptr_opt is .None {
+                    return .None
+                }
+                let .Some(pointer) = ptr_opt else {
+                    return .None
+                }
+                if pointer == target {
+                    return .Some("${struct_name}.${full_name}")
+                }
+                index += 1u64
+            }
+        } else {
+            let type_name = dna.type_name(field.ty)
+            let child_opt = dna.find(type_name)
+            if child_opt is .Some(child) {
+                let size_opt = dna.structure(child)
+                if size_opt is .None {
+                    return .None
+                }
+                let .Some(child_struct) = size_opt else {
+                    return .None
+                }
+                let child_size = child_struct.size
+                if child_size == 0u64 {
+                    continue
+                }
+                let index = 0u64
+                while index < field.count {
+                    let off_opt = ba_blend.bl_checked_mul(index, child_size)
+                    if off_opt is .None {
+                        return .None
+                    }
+                    let .Some(off) = off_opt else {
+                        return .None
+                    }
+                    let at_opt = ba_blend.bl_checked_add(field.offset, off)
+                    if at_opt is .None {
+                        return .None
+                    }
+                    let .Some(at) = at_opt else {
+                        return .None
+                    }
+                    let end_opt = ba_blend.bl_checked_add(at, child_size)
+                    if end_opt is .None {
+                        return .None
+                    }
+                    let .Some(end) = end_opt else {
+                        return .None
+                    }
+                    if end > bytes.len() {
+                        index += 1u64
+                        continue
+                    }
+                    let slice = bytes[at..end]
+                    let found_opt = did_scan_pointer_struct(
+                        dna,
+                        endian,
+                        pointer_size,
+                        slice,
+                        child,
+                        type_name,
+                        target,
+                        depth + 1u64,
+                    )
+                    if found_opt is .Some(found) {
+                        return .Some("${struct_name}.${full_name}->${found}")
+                    }
+                    index += 1u64
+                }
+            }
+        }
+    }
+    return .None
+}
+
+priv fn did_find_pointer_reference(
+    file: ba_blend.Blend,
+    target: u64,
+    skip_owner: u64,
+    skip_entries: Set<(u64, u64)>,
+) -> Result<Option<str>, ShimError> {
+    let dna = file.dna
+    let header = file.header
+    let owner = 0u64
+    for block in file.blocks_vec() {
+        let is_data = ba_blend.bl_code_eq(block.code, 'D', 'A', 'T', 'A')
+        if is_data {
+            if owner == skip_owner || skip_entries.contains((owner, block.old)) {
+                continue
+            }
+        } else {
+            owner = block.old
+            if owner == skip_owner || skip_entries.contains((block.old, block.old)) {
+                continue
+            }
+        }
+        if block.sdna == 0u64 {
+            continue
+        }
+        let structure_opt = dna.structure(block.sdna)
+        if structure_opt is .None {
+            continue
+        }
+        let .Some(structure) = structure_opt else {
+            continue
+        }
+        let struct_size = structure.size
+        if struct_size == 0u64 || block.count == 0u64 {
+            continue
+        }
+        let payload = file.payload_raw(block)
+        let index = 0u64
+        while index < block.count {
+            let start_opt = ba_blend.bl_checked_mul(index, struct_size)
+            if start_opt is .None {
+                break
+            }
+            let .Some(start) = start_opt else {
+                break
+            }
+            let end_opt = ba_blend.bl_checked_add(start, struct_size)
+            if end_opt is .None {
+                break
+            }
+            let .Some(end) = end_opt else {
+                break
+            }
+            if end > payload.len() {
+                break
+            }
+            let element = payload[start..end]
+            let found_opt = did_scan_pointer_struct(
+                dna,
+                header.endian,
+                header.pointer_size,
+                element,
+                block.sdna,
+                structure.name,
+                target,
+                0u64,
+            )
+            if found_opt is .Some(path) {
+                return .Ok(.Some(path))
+            }
+            index += 1u64
+        }
+    }
+    return .Ok(.None)
+}
+
+priv fn did_material_slot_reference(file: ba_blend.Blend, target: u64) -> Option<str> {
+    let header = file.header
+    let pointer_size = header.pointer_size
+    let codes: [str; 6] = ["OB", "ME", "CU", "CV", "VO", "MB"]
+    for code in codes {
+        for value in file.ids(code) {
+            let count = value.int("totcol")
+            if count <= 0i64 {
+                continue
+            }
+            let mat_opt = value.data_bytes("mat")
+            if mat_opt is .None {
+                continue
+            }
+            let .Some(bytes) = mat_opt else {
+                continue
+            }
+            let count_u = count.to_u64()
+            let div = pointer_size
+            if div == 0u64 {
+                continue
+            }
+            let max_slots = bytes.len() / div
+            let slots = if count_u < max_slots {
+                count_u
+            } else {
+                max_slots
+            }
+            let index = 0u64
+            while index < slots {
+                let at = index * pointer_size
+                let ptr_opt = did_read_pointer(header.endian, pointer_size, bytes, at)
+                if ptr_opt is .None {
+                    return .None
+                }
+                let .Some(pointer) = ptr_opt else {
+                    return .None
+                }
+                if pointer == target {
+                    let ty = value.ty_str()
+                    let name = value.id_name()
+                    return .Some("${ty} '${name}' material slot")
+                }
+                index += 1u64
+            }
+        }
+    }
+    return .None
+}
+
+priv fn did_set_object_defaults(mut e: Edit, key: Key) -> Result<(), ShimError> {
+    if did_has_field(e, "Object", "scale") {
+        e.floats(key, "scale", [1.0f32, 1.0f32, 1.0f32])?
+    } else if did_has_field(e, "Object", "size") {
+        e.floats(key, "size", [1.0f32, 1.0f32, 1.0f32])?
+    }
+    did_floats_if(mut e, key, "Object", "dsize", [0.0f32, 0.0f32, 0.0f32])?
+    did_floats_if(mut e, key, "Object", "dscale", [1.0f32, 1.0f32, 1.0f32])?
+    did_floats_if(mut e, key, "Object", "ima_ofs", [-0.5f32, -0.5f32])?
+    did_floats_if(mut e, key, "Object", "dupfacesca", [1.0f32])?
+    e.floats(key, "quat", [1.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    e.floats(key, "dquat", [1.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    e.floats(key, "rotAxis", [0.0f32, 1.0f32, 0.0f32])?
+    e.floats(key, "drotAxis", [0.0f32, 1.0f32, 0.0f32])?
+    e.floats(key, "parentinv", did_ident4)?
+    e.floats(key, "constinv", did_ident4)?
+    e.int(key, "rotmode", 1i64)?
+    e.floats(key, "col", [1.0f32, 1.0f32, 1.0f32, 1.0f32])?
+    e.floats(key, "empty_drawsize", [1.0f32])?
+    e.int(key, "empty_drawtype", 1i64)?
+    did_int_if(mut e, key, "Object", "dt", 5i64)?
+    did_int_if(mut e, key, "Object", "duplicator_visibility_flag", 3i64)?
+    e.int(key, "trackflag", 1i64)?
+    e.int(key, "upflag", 2i64)?
+    e.int(key, "lay", 1i64)?
+    return .Ok(())
+}
+
+priv fn did_init_scene(mut e: Edit, scene: Key) -> Result<(), ShimError> {
+    let owner = scene.owner
+    let master = e.add(owner, "Collection", 1u64)?
+    e.string(master, "id.name", "GRScene Collection")?
+    e.int(master, "id.flag", 1024i64)?
+    e.int(master, "id.us", 1i64)?
+    did_ptr_if(mut e, master, "Collection", "owner_id", scene.old)?
+    e.int(master, "flag", 32i64)?
+    e.int(master, "color_tag", -1i64)?
+    e.ptr(scene, "master_collection", master.old)?
+
+    let view_layer = e.add(owner, "ViewLayer", 1u64)?
+    e.string(view_layer, "name", "ViewLayer")?
+    e.int(view_layer, "flag", 5i64)?
+    e.int(view_layer, "layflag", 32767i64)?
+    e.int(view_layer, "passflag", 1i64)?
+    e.floats(view_layer, "pass_alpha_threshold", [0.5f32])?
+    e.int(view_layer, "cryptomatte_flag", 8i64)?
+    e.int(view_layer, "cryptomatte_levels", 6i64)?
+
+    let layer_collection = e.add(owner, "LayerCollection", 1u64)?
+    e.ptr(layer_collection, "collection", master.old)?
+    e.int(layer_collection, "local_collections_bits", -1i64)?
+    e.push(view_layer, "layer_collections", layer_collection)?
+    e.ptr(view_layer, "active_collection", layer_collection.old)?
+    e.push(scene, "view_layers", view_layer)?
+
+    let tools = e.add(owner, "ToolSettings", 1u64)?
+    e.ptr(scene, "toolsettings", tools.old)?
+    return .Ok(())
+}
+
+priv fn did_set_defaults(
+    mut e: Edit,
+    kind: Kind,
+    key: Key,
+    name: str,
+) -> Result<(), ShimError> {
+    if kind == Kind.Object {
+        did_set_object_defaults(mut e, key)?
+    } else if kind == Kind.Mesh {
+        e.int(key, "act_face", -1i64)?
+        e.int(key, "flag", 16640i64)?
+        e.int(key, "texflag", 1i64)?
+        e.floats(key, "size", [1.0f32, 1.0f32, 1.0f32])?
+        e.floats(key, "smoothresh", [0.5235988f32])?
+        e.floats(key, "remesh_voxel_size", [0.1f32])?
+        e.int(key, "face_sets_color_default", 1i64)?
+        e.int(key, "subdiv", 1i64)?
+        e.int(key, "subdivr", 1i64)?
+    } else if kind == Kind.Material {
+        e.floats(key, "r", [0.8f32])?
+        e.floats(key, "g", [0.8f32])?
+        e.floats(key, "b", [0.8f32])?
+        e.floats(key, "a", [1.0f32])?
+        e.floats(key, "alpha", [1.0f32])?
+        e.floats(key, "specr", [1.0f32])?
+        e.floats(key, "specg", [1.0f32])?
+        e.floats(key, "specb", [1.0f32])?
+        e.floats(key, "spec", [0.5f32])?
+        e.floats(key, "gloss_mir", [1.0f32])?
+        e.floats(key, "roughness", [0.4f32])?
+        e.floats(key, "metallic", [0.0f32])?
+        did_floats_if(mut e, key, "Material", "alpha_threshold", [0.5f32])?
+        e.floats(key, "line_col", [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+        e.int(key, "pr_type", 1i64)?
+        e.int(key, "blend_method", 0i64)?
+        e.int(key, "blend_shadow", 1i64)?
+        // Transparent shadows, as in Blender's own new materials: clear surfaces let light through.
+        did_int_if(mut e, key, "Material", "blend_flag", 64i64)?
+        e.int(key, "flag", 0i64)?
+        if e.owned.dna.find("bNodeTree") is .Some(_) {
+            let tree = write_shader_tree(
+                mut e,
+                key.old,
+                [0.8f32, 0.8f32, 0.8f32, 1.0f32],
+                0.5f32,
+                0.0f32,
+            )?
+            e.ptr(key, "nodetree", tree.old)?
+            did_int_if(mut e, key, "Material", "use_nodes", 1i64)?
+        }
+    } else if kind == Kind.ShaderNodeTree {
+        e.string(key, "idname", "ShaderNodeTree")?
+        did_int_if(mut e, key, "bNodeTree", "next_node_identifier_seed", 1i64)?
+        did_int_if(mut e, key, "bNodeTree", "default_group_node_width", 140i64)?
+    } else if kind == Kind.Camera {
+        e.int(key, "flag", 4i64)?
+        e.floats(key, "passepartalpha", [0.5f32])?
+        e.floats(key, "clipsta", [0.1f32])?
+        e.floats(key, "clipend", [1000.0f32])?
+        e.floats(key, "lens", [50.0f32])?
+        e.floats(key, "ortho_scale", [6.0f32])?
+        e.floats(key, "drawsize", [1.0f32])?
+        e.floats(key, "sensor_x", [36.0f32])?
+        e.floats(key, "sensor_y", [24.0f32])?
+        did_floats_if(mut e, key, "Camera", "dof.focus_distance", [10.0f32])?
+        did_floats_if(mut e, key, "Camera", "dof.aperture_fstop", [2.8f32])?
+        did_floats_if(mut e, key, "Camera", "dof.aperture_ratio", [1.0f32])?
+        let has_panorama = {
+            let dna = e.owned.dna
+            let cam_opt = dna.find("Camera")
+            if cam_opt is .Some(cam_sdna) {
+                dna.field(cam_sdna, "panorama_type") is .Some(_)
+            } else {
+                false
+            }
+        }
+        if has_panorama {
+            e.int(key, "panorama_type", 2i64)?
+            e.floats(key, "fisheye_fov", [ba_core.PI_F32])?
+            e.floats(key, "fisheye_lens", [10.5f32])?
+        }
+        let has_guide_color = {
+            let dna = e.owned.dna
+            let cam_opt = dna.find("Camera")
+            if cam_opt is .Some(cam_sdna) {
+                dna.field(cam_sdna, "composition_guide_color") is .Some(_)
+            } else {
+                false
+            }
+        }
+        if has_guide_color {
+            e.floats(
+                key,
+                "composition_guide_color",
+                [0.5f32, 0.5f32, 0.5f32, 1.0f32],
+            )?
+        }
+    } else if kind == Kind.Light {
+        e.int(key, "type", 0i64)?
+        e.floats(key, "r", [1.0f32])?
+        e.floats(key, "g", [1.0f32])?
+        e.floats(key, "b", [1.0f32])?
+        did_floats_if(mut e, key, "Lamp", "temperature", [6500.0f32])?
+        did_floats_if(mut e, key, "Lamp", "energy_new", [10.0f32])?
+        e.floats(key, "energy", [10.0f32])?
+        e.int(key, "mode", 2097153i64)?
+        did_floats_if(mut e, key, "Lamp", "radius", [0.0f32])?
+        e.floats(key, "spotsize", [ba_core.FRAC_PI_4_F32])?
+        e.floats(key, "spotblend", [0.15f32])?
+        e.int(key, "area_shape", 0i64)?
+        e.floats(key, "area_size", [0.25f32])?
+        e.floats(key, "area_sizey", [0.25f32])?
+        e.floats(key, "area_sizez", [0.25f32])?
+        e.floats(key, "area_spread", [ba_core.PI_F32])?
+        e.floats(key, "sun_angle", [0.009180433f32])?
+        e.floats(key, "clipsta", [0.05f32])?
+        e.floats(key, "clipend", [30.002f32])?
+        e.floats(key, "att_dist", [40.0f32])?
+        did_floats_if(mut e, key, "Lamp", "diff_fac", [1.0f32])?
+        did_floats_if(mut e, key, "Lamp", "spec_fac", [1.0f32])?
+        did_floats_if(mut e, key, "Lamp", "transmission_fac", [1.0f32])?
+        did_floats_if(mut e, key, "Lamp", "volume_fac", [1.0f32])?
+        did_floats_if(mut e, key, "Lamp", "shadow_jitter_overblur", [10.0f32])?
+        did_floats_if(mut e, key, "Lamp", "shadow_filter_radius", [1.0f32])?
+        did_floats_if(mut e, key, "Lamp", "shadow_maximum_resolution", [0.001f32])?
+    } else if kind == Kind.Collection {
+        e.int(key, "flag", 0i64)?
+        e.int(key, "color_tag", -1i64)?
+    } else if kind == Kind.Armature {
+        e.floats(key, "axes_position", [0.0f32])?
+    } else if kind == Kind.Action {
+    } else if kind == Kind.Image {
+        e.int(key, "source", 4i64)?
+        e.int(key, "gen_x", 1024i64)?
+        e.int(key, "gen_y", 1024i64)?
+        e.int(key, "gen_depth", 32i64)?
+        e.floats(key, "gen_color", [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+        e.floats(key, "aspx", [1.0f32])?
+        e.floats(key, "aspy", [1.0f32])?
+        e.string(key, "colorspace_settings.name", "sRGB")?
+        // Blender reads the first tile of every image without checking for one.
+        if e.owned.dna.find("ImageTile") is .Some(_) {
+            let tile = e.add(key.old, "ImageTile", 1u64)?
+            e.int(tile, "tile_number", 1001i64)?
+            e.push(key, "tiles", tile)?
+        }
+    } else if kind == Kind.World {
+        e.floats(key, "horr", [0.05f32])?
+        e.floats(key, "horg", [0.05f32])?
+        e.floats(key, "horb", [0.05f32])?
+        e.floats(key, "exposure", [1.0f32])?
+        e.floats(key, "range", [1.0f32])?
+        e.int(key, "mode", 32i64)?
+        e.int(key, "flag", 16i64)?
+        e.floats(key, "miststa", [5.0f32])?
+        e.floats(key, "mistdist", [25.0f32])?
+        e.floats(key, "aodist", [10.0f32])?
+        e.floats(key, "aoenergy", [1.0f32])?
+        did_int_if(mut e, key, "World", "probe_resolution", 10i64)?
+        did_floats_if(mut e, key, "World", "sun_threshold", [10.0f32])?
+        did_floats_if(mut e, key, "World", "sun_angle", [0.009180433f32])?
+        did_floats_if(mut e, key, "World", "sun_shadow_maximum_resolution", [0.001f32])?
+        did_floats_if(mut e, key, "World", "sun_shadow_filter_radius", [1.0f32])?
+    } else if kind == Kind.Text || kind == Kind.Font {
+    } else if kind == Kind.Volume {
+        did_int_if(mut e, key, "Volume", "frame_start", 1i64)?
+        did_int_if(mut e, key, "Volume", "frame_duration", 1i64)?
+        did_floats_if(mut e, key, "Volume", "velocity_scale", [1.0f32])?
+    } else if kind == Kind.CacheFile {
+        did_floats_if(mut e, key, "CacheFile", "scale", [1.0f32])?
+        did_int_if(mut e, key, "CacheFile", "velocity_unit", 1i64)?
+        let has_velocity_name = {
+            let dna = e.owned.dna
+            let cf_opt = dna.find("CacheFile")
+            if cf_opt is .Some(cf_sdna) {
+                dna.field(cf_sdna, "velocity_name") is .Some(_)
+            } else {
+                false
+            }
+        }
+        if has_velocity_name {
+            e.string(key, "velocity_name", ".velocities")?
+        }
+    } else if kind == Kind.Library {
+        e.string(key, "name", name)?
+    } else if kind == Kind.Scene {
+        e.int(key, "r.cfra", 1i64)?
+        e.int(key, "r.sfra", 1i64)?
+        e.int(key, "r.efra", 250i64)?
+        e.int(key, "r.psfra", 1i64)?
+        e.int(key, "r.pefra", 250i64)?
+        e.int(key, "r.xsch", 1920i64)?
+        e.int(key, "r.ysch", 1080i64)?
+        e.int(key, "r.size", 100i64)?
+        e.int(key, "r.frs_sec", 24i64)?
+        e.floats(key, "r.frs_sec_base", [1.0f32])?
+        e.floats(key, "r.xasp", [1.0f32])?
+        e.floats(key, "r.yasp", [1.0f32])?
+        e.string(key, "r.engine", "BLENDER_EEVEE")?
+        e.int(key, "r.frame_step", 1i64)?
+        e.int(key, "r.framapto", 100i64)?
+        e.int(key, "r.images", 100i64)?
+        e.int(key, "r.scemode", 4194385i64)?
+        e.int(key, "r.mode", 268435456i64)?
+        e.floats(key, "r.gauss", [1.5f32])?
+        e.floats(key, "r.dither_intensity", [1.0f32])?
+        e.floats(key, "r.blurfac", [0.5f32])?
+        e.floats(key, "r.border.xmin", [0.0f32])?
+        e.floats(key, "r.border.ymin", [0.0f32])?
+        e.floats(key, "r.border.xmax", [1.0f32])?
+        e.floats(key, "r.border.ymax", [1.0f32])?
+        e.int(key, "r.im_format.imtype", 17i64)?
+        e.int(key, "r.im_format.planes", 32i64)?
+        e.int(key, "r.im_format.depth", 2i64)?
+        e.int(key, "r.im_format.quality", 90i64)?
+        e.int(key, "r.im_format.compress", 15i64)?
+        if did_has_field(e, "Scene", "r.mblur_shutter_curve.flag") {
+            let pt_size_opt: Option<u64> = {
+                let dna = e.owned.dna
+                let pt_sdna_opt = dna.find("CurveMapPoint")
+                if pt_sdna_opt is .Some(pt_sdna) {
+                    let st_opt = dna.structure(pt_sdna)
+                    if st_opt is .Some(pt_st) {
+                        .Some(pt_st.size)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            if pt_size_opt is .Some(pt_size) {
+                e.int(key, "r.mblur_shutter_curve.flag", 17i64)?
+                e.floats(key, "r.mblur_shutter_curve.curr.xmax", [1.0f32])?
+                e.floats(key, "r.mblur_shutter_curve.curr.ymax", [1.0f32])?
+                e.floats(key, "r.mblur_shutter_curve.clipr.xmax", [1.0f32])?
+                e.floats(key, "r.mblur_shutter_curve.clipr.ymax", [1.0f32])?
+                e.floats(key, "r.mblur_shutter_curve.white", [1.0f32, 1.0f32, 1.0f32])?
+                e.floats(key, "r.mblur_shutter_curve.bwmul", [1.0f32, 1.0f32, 1.0f32])?
+                let pts = e.add(key.owner, "CurveMapPoint", 3u64)?
+                let _ = {
+                    let raw = e.bytes_mut(pts)?
+                    let xs: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+                    let pi = 0u64
+                    while pi < 3u64 {
+                        let off = pi * pt_size
+                        if off + 8u64 <= raw.len() {
+                            ba_core.store_f32_le(mut raw, off, xs[pi])
+                            ba_core.store_f32_le(mut raw, off + 4u64, 1.0f32)
+                        }
+                        pi += 1u64
+                    }
+                    true
+                }
+                e.int(key, "r.mblur_shutter_curve.cm.totpoint", 3i64)?
+                e.ptr(key, "r.mblur_shutter_curve.cm.curve", pts.old)?
+            }
+        }
+        did_int_if(mut e, key, "Scene", "simulation_frame_start", 1i64)?
+        did_int_if(mut e, key, "Scene", "simulation_frame_end", 250i64)?
+        e.int(key, "lay", 1i64)?
+        e.int(key, "unit.system", 1i64)?
+        e.floats(key, "unit.scale_length", [1.0f32])?
+        did_int_if(mut e, key, "Scene", "eevee.taa_samples", 16i64)?
+        did_int_if(mut e, key, "Scene", "eevee.taa_render_samples", 64i64)?
+        // The view Blender gives a new scene.
+        e.string(key, "display_settings.display_device", "sRGB")?
+        e.string(key, "view_settings.view_transform", "AgX")?
+        e.string(key, "view_settings.look", "None")?
+        e.floats(key, "view_settings.exposure", [0.0f32])?
+        e.floats(key, "view_settings.gamma", [1.0f32])?
+        did_floats_if(mut e, key, "Scene", "view_settings.temperature", [6500.0f32])?
+        did_floats_if(mut e, key, "Scene", "view_settings.tint", [10.0f32])?
+        if e.owned.dna.find("BakeData") is .Some(_) {
+            e.int(key, "r.bake.margin", 16i64)?
+            e.int(key, "r.bake.width", 512i64)?
+            e.int(key, "r.bake.height", 512i64)?
+            e.int(key, "r.bake.flag", 1i64)?
+            e.int(key, "r.bake.pass_filter", 478i64)?
+            e.int(key, "r.bake.normal_space", 3i64)?
+            e.int(key, "r.bake.displacement_space", 2i64)?
+            let off_opt = did_field_offset(e.owned.dna, "Scene", "r.bake.normal_swizzle")
+            if off_opt is .Some(off) {
+                let swizzle = e.bytes_mut(key)?
+                if off + 3u64 <= swizzle.len() {
+                    swizzle[off] = 0u8
+                    swizzle[off + 1u64] = 1u8
+                    swizzle[off + 2u64] = 2u8
+                }
+            }
+            e.string(key, "r.bake.filepath", "//")?
+        }
+        did_init_scene(mut e, key)?
+    }
+    return .Ok(())
+}
+
+priv fn did_creatable(kind: Kind) -> bool {
+    return kind == Kind.Scene
+        || kind == Kind.Object
+        || kind == Kind.Mesh
+        || kind == Kind.Material
+        || kind == Kind.ShaderNodeTree
+        || kind == Kind.Camera
+        || kind == Kind.Light
+        || kind == Kind.Collection
+        || kind == Kind.Armature
+        || kind == Kind.Action
+        || kind == Kind.Image
+        || kind == Kind.World
+        || kind == Kind.Text
+        || kind == Kind.Font
+        || kind == Kind.Volume
+        || kind == Kind.CacheFile
+        || kind == Kind.Curves
+        || kind == Kind.PointCloud
+        || kind == Kind.Library
+}
+
+priv fn did_object_type_for_ty(ty: str) -> Option<i64> {
+    if ty == "Mesh" {
+        return .Some(1i64)
+    }
+    if ty == "Curve" {
+        return .Some(2i64)
+    }
+    if ty == "Surface" {
+        return .Some(3i64)
+    }
+    if ty == "Font" {
+        return .Some(4i64)
+    }
+    if ty == "MetaBall" || ty == "Metaball" {
+        return .Some(5i64)
+    }
+    if ty == "Lamp" {
+        return .Some(10i64)
+    }
+    if ty == "Camera" {
+        return .Some(11i64)
+    }
+    if ty == "Speaker" {
+        return .Some(12i64)
+    }
+    if ty == "LightProbe" {
+        return .Some(13i64)
+    }
+    if ty == "Lattice" {
+        return .Some(22i64)
+    }
+    if ty == "bArmature" {
+        return .Some(25i64)
+    }
+    if ty == "Curves" {
+        return .Some(27i64)
+    }
+    if ty == "PointCloud" {
+        return .Some(28i64)
+    }
+    if ty == "Volume" {
+        return .Some(29i64)
+    }
+    return .None
+}
+
+priv fn did_object_type_for_value(value: ba_blend.Value) -> Option<i64> {
+    if value.ty == "Curve" {
+        let curve_type = value.int("type")
+        if curve_type == 3i64 {
+            return .Some(3i64)
+        }
+        if curve_type == 4i64 {
+            return .Some(4i64)
+        }
+        return .Some(2i64)
+    }
+    return did_object_type_for_ty(value.ty)
+}
+
+priv fn did_init_object_material_slots(
+    mut e: Edit,
+    object: Key,
+    data_old: u64,
+) -> Result<(), ShimError> {
+    let has_totcol = {
+        let val_res = e.value(Key.id(data_old))
+        if val_res is .Ok(data_val) {
+            data_val.field("totcol") is .Some(_)
+        } else {
+            false
+        }
+    }
+    if !has_totcol {
+        return .Ok(())
+    }
+    let count = {
+        let val_res = e.value(Key.id(data_old))
+        if val_res is .Ok(data_val) {
+            let raw = data_val.int("totcol")
+            if raw > 0i64 {
+                raw.to_u64()
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+    }
+    if count == 0u64 {
+        return .Ok(())
+    }
+    let ptr_size = e.owned.header.pointer_size
+    let mat_len_opt = ba_core.checked_mul_u64(count, ptr_size)
+    if mat_len_opt is .None {
+        return .Err(ShimError.range("block size overflow"))
+    }
+    let .Some(mat_len) = mat_len_opt else {
+        return .Err(ShimError.range("block size overflow"))
+    }
+    let mat_bytes = Vec.filled<u8>(mat_len, 0u8)
+    let mat = e.raw(object.old, mat_bytes.view_of())?
+    let bits_bytes = Vec.filled<u8>(count, 0u8)
+    let bits = e.raw(object.old, bits_bytes.view_of())?
+    e.ptr(object, "mat", mat.old)?
+    e.ptr(object, "matbits", bits.old)?
+    e.int(object, "totcol", count.to_i64())?
+    e.int(object, "actcol", 1i64)?
+    return .Ok(())
+}
+
+pub fn NativeEngine.create(
+    mut eng: NativeEngine,
+    kind: Kind,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !did_creatable(kind) {
+        return .Err(ShimError.unsupported("cannot create ${kind.sdna()}"))
+    }
+    let key: Key = eng.edit({ mut e => {
+        let unique = unique_name(e.file(), kind, name)?
+        let key = e.add_id(kind, unique)?
+        did_set_defaults(mut e, kind, key, unique)?
+        return .Ok(key)
+    }})?
+    let handle = eng.handle(key)?
+    let has_node_tree_type = {
+        let file = eng.document()
+        file.dna.find("bNodeTree") is .Some(_)
+    }
+    if kind == Kind.World && has_node_tree_type {
+        eng.enable_world_nodes(handle)?
+    }
+    return .Ok(handle)
+}
+
+pub fn NativeEngine.create_unlinked_object(
+    mut eng: NativeEngine,
+    name: str,
+    data: Option<Handle>,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let scene = eng.active_scene()?
+    eng.writable(scene)?
+    let object_type = 0i64
+    let data_old = 0u64
+    if data is .Some(data_h) {
+        let value = eng.value(data_h)?
+        let ty = value.ty_str()
+        let ot_opt = did_object_type_for_value(value)
+        if ot_opt is .Some(ot) {
+            object_type = ot
+        } else {
+            return .Err(ShimError.invalid("cannot use ${ty} as object data"))
+        }
+        data_old = data_h.old()
+    }
+    let key: Key = eng.edit({ mut e => {
+        let unique = unique_name(e.file(), Kind.Object, name)?
+        let object = e.add_id(Kind.Object, unique)?
+        e.note_object_created(object.old)
+        did_set_object_defaults(mut e, object)?
+        e.int(object, "type", object_type)?
+        if data_old != 0u64 {
+            e.ptr(object, "data", data_old)?
+            let data_key = Key.id(data_old)
+            let next_us_opt: Option<i64> = {
+                let val_res = e.value(data_key)
+                if val_res is .Ok(data_val) {
+                    if data_val.field("id.us") is .Some(_) {
+                        .Some(std.i64.saturating_add(data_val.int("id.us"), 1i64))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            if next_us_opt is .Some(next_us) {
+                e.int(data_key, "id.us", next_us)?
+            }
+            did_init_object_material_slots(mut e, object, data_old)?
+        }
+        return .Ok(object)
+    }})?
+    return eng.handle(key)
+}
+
+pub fn NativeEngine.create_object(
+    mut eng: NativeEngine,
+    name: str,
+    data: Option<Handle>,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let scene = eng.active_scene()?
+    let master_opt = eng.ptr(scene, "master_collection")?
+    let master: Handle = if master_opt is .Some(m) {
+        m
+    } else {
+        return .Err(ShimError.missing("active scene has no master collection"))
+    }
+    eng.writable(scene)?
+    eng.writable(master)?
+    let object_type = 0i64
+    let data_old = 0u64
+    if data is .Some(data_h) {
+        let value = eng.value(data_h)?
+        let ty = value.ty_str()
+        let ot_opt = did_object_type_for_value(value)
+        if ot_opt is .Some(ot) {
+            object_type = ot
+        } else {
+            return .Err(ShimError.invalid("cannot use ${ty} as object data"))
+        }
+        data_old = data_h.old()
+    }
+    let master_key = master.key
+    let scene_key = scene.key
+    let deferred = eng.in_transaction && (eng.transaction_base is .Some(_))
+    let key: Key = eng.edit({ mut e => {
+        let unique = unique_name(e.file(), Kind.Object, name)?
+        let object = e.add_id(Kind.Object, unique)?
+        e.note_object_created(object.old)
+        did_set_object_defaults(mut e, object)?
+        e.int(object, "type", object_type)?
+        if data_old != 0u64 {
+            e.ptr(object, "data", data_old)?
+            let data_key = Key.id(data_old)
+            let next_us_opt: Option<i64> = {
+                let val_res = e.value(data_key)
+                if val_res is .Ok(data_val) {
+                    if data_val.field("id.us") is .Some(_) {
+                        .Some(std.i64.saturating_add(data_val.int("id.us"), 1i64))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            if next_us_opt is .Some(next_us) {
+                e.int(data_key, "id.us", next_us)?
+            }
+            did_init_object_material_slots(mut e, object, data_old)?
+        }
+        if !deferred {
+            let view_layers = did_scene_view_layers(e, scene_key)?
+            let link = e.add(master_key.owner, "CollectionObject", 1u64)?
+            e.ptr(link, "ob", object.old)?
+            did_int_if(mut e, link, "CollectionObject", "sort_index", -1i64)?
+            did_int_if(mut e, link, "CollectionObject", "parented_sort_index", -1i64)?
+            e.push(master_key, "gobject", link)?
+            e.note_collection_link_added(master_key, link.old, object.old)
+            let objects = Set.new<u64>()
+            let _ = objects.insert(object.old)
+            did_add_bases_to_views(
+                mut e,
+                scene_key.owner,
+                view_layers.view_of(),
+                objects,
+            )?
+        }
+        return .Ok(object)
+    }})?
+    if deferred {
+        eng.transaction_pending_link = .Some(PendingLink {
+            collection: master_key
+            scene: scene_key
+            object: key.old
+        })
+    } else if eng.in_transaction {
+        eng.transaction_created = .Some(key.old)
+    }
+    return eng.handle(key)
+}
+
+pub fn NativeEngine.materialize_pending_link(
+    mut eng: NativeEngine,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let pending_opt = std.Option.take(mut eng.transaction_pending_link)
+    if pending_opt is .None {
+        return .Ok(())
+    }
+    let .Some(pending) = pending_opt else {
+        return .Ok(())
+    }
+    let collection = pending.collection
+    let scene = pending.scene
+    let object = pending.object
+    let result: Result<(), ShimError> = eng.edit({ mut e => {
+        let view_layers = did_scene_view_layers(e, scene)?
+        let link = e.add(collection.owner, "CollectionObject", 1u64)?
+        e.ptr(link, "ob", object)?
+        did_int_if(mut e, link, "CollectionObject", "sort_index", -1i64)?
+        did_int_if(mut e, link, "CollectionObject", "parented_sort_index", -1i64)?
+        e.push(collection, "gobject", link)?
+        e.note_collection_link_added(collection, link.old, object)
+        let objects = Set.new<u64>()
+        let _ = objects.insert(object)
+        did_add_bases_to_views(
+            mut e,
+            scene.owner,
+            view_layers.view_of(),
+            objects,
+        )?
+        return .Ok(())
+    }})
+    match result {
+        .Ok(_) => {
+            return .Ok(())
+        }
+        .Err(error) => {
+            eng.transaction_pending_link = .Some(pending)
+            return .Err(error)
+        }
+    }
+}
+
+priv fn did_try_unlink_created_in_transaction(
+    mut eng: NativeEngine,
+    collection_key: Key,
+    object_old: u64,
+) -> Result<bool, ShimError> {
+    if !eng.in_transaction || eng.transaction_edits != 1u64 {
+        return .Ok(false)
+    }
+    let created_match = match eng.transaction_created {
+        .Some(created) => created == object_old
+        .None => false
+    }
+    if !created_match {
+        return .Ok(false)
+    }
+    let base_opt = eng.transaction_base.clone()
+    if base_opt is .None {
+        return .Ok(false)
+    }
+    let .Some(base_doc_copy) = base_opt else {
+        return .Ok(false)
+    }
+    let base_doc = base_doc_copy.clone()
+    if base_doc.next_addr != object_old {
+        return .Ok(false)
+    }
+    let block_opt = eng.document().id_block_meta(object_old)
+    let block_valid = match block_opt {
+        .Some(block) => {
+            ba_blend.bl_code_eq(block.code, 'O', 'B', 0u8, 0u8) && block.old == object_old
+        }
+        .None => false
+    }
+    if !block_valid {
+        return .Ok(false)
+    }
+    let .Some(block) = block_opt else {
+        return .Ok(false)
+    }
+    let link_olds = Vec.new<u64>()
+    {
+        let file = eng.document()
+        let val_res = collection_key.value(file)
+        if val_res is .Ok(value) {
+            for link in value.list("gobject") {
+                let ob = link.ptr("ob")
+                if ob != 0u64 && ob == object_old {
+                    link_olds.push(link.old)
+                }
+            }
+        } else {
+            return .Ok(false)
+        }
+    }
+    if link_olds.len() != 1u64 {
+        return .Ok(false)
+    }
+    let scenes = did_scene_infos_from_blend(eng.document())
+    let is_master = false
+    let si = 0u64
+    while si < scenes.len() {
+        if scenes[si].master is .Some(m) {
+            if m == collection_key {
+                is_master = true
+                break
+            }
+        }
+        si += 1u64
+    }
+    if !is_master {
+        return .Ok(false)
+    }
+    let generation_opt = eng.doc.lifetimes.lookup(Key.id(object_old))
+    let payload_opt: Option<Vec<u8>> = {
+        let file = eng.document()
+        match file.id_payload(object_old) {
+            .Some(payload) => .Some(payload.to_vec())
+            .None => .None
+        }
+    }
+    if payload_opt is .None {
+        return .Ok(false)
+    }
+    let .Some(payload) = payload_opt else {
+        return .Ok(false)
+    }
+    let base_cache = base_doc.cache.clone()
+    let base_next = base_doc.next_addr
+    let editor = Edit.with_cache(ba_blend.BlendOwned.as_view(base_doc.file.blend_owned), base_cache, base_next)
+    let key = editor.add_raw_id(
+        block.code,
+        block.sdna,
+        block.count,
+        block.len,
+        payload.view_of(),
+    )?
+    if key.old != object_old {
+        return .Ok(false)
+    }
+    let finished = editor.finish_meta()?
+    let doc = Document.parse_edit(move finished, base_doc, false, false)?
+    if generation_opt is .Some(generation) {
+        doc.lifetimes.insert(Key.id(object_old), generation)
+    }
+    eng.doc = doc
+    eng.transaction_edits = eng.transaction_edits.saturating_add(1u64)
+    eng.transaction_created = .None
+    return .Ok(true)
+}
+
+pub fn NativeEngine.link_object(
+    mut eng: NativeEngine,
+    collection: Handle,
+    object: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let collection = did_collection_target(eng, collection)?
+    eng.writable(collection)?
+    let object_old = did_object_target(eng, object)?
+    let collection_key = collection.key
+    return eng.edit({ mut e => {
+        let existing = did_collection_object_links(e, collection_key, object_old)?
+        if existing.len() != 0u64 {
+            return .Err(ShimError.invalid("object is already linked to the collection"))
+        }
+        let link = e.add(collection_key.owner, "CollectionObject", 1u64)?
+        e.ptr(link, "ob", object_old)?
+        did_int_if(mut e, link, "CollectionObject", "sort_index", -1i64)?
+        did_int_if(mut e, link, "CollectionObject", "parented_sort_index", -1i64)?
+        e.push(collection_key, "gobject", link)?
+        e.note_collection_link_added(collection_key, link.old, object_old)
+
+        let empty_removed = Set.new<u64>()
+        let objects = Set.new<u64>()
+        let _ = objects.insert(object_old)
+        for scene in did_scene_infos(e)? {
+            if scene.master is .Some(master) {
+                let collections = did_scene_collections(e, master, empty_removed)?
+                if collections.contains(collection_key.old) {
+                    did_add_bases_to_views(
+                        mut e,
+                        scene.scene.owner,
+                        scene.view_layers.view_of(),
+                        objects,
+                    )?
+                }
+            }
+        }
+        return .Ok(())
+    }})
+}
+
+pub fn NativeEngine.unlink_object(
+    mut eng: NativeEngine,
+    collection: Handle,
+    object: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let collection = did_collection_target(eng, collection)?
+    eng.writable(collection)?
+    let object_old = did_object_target(eng, object)?
+    let collection_key = collection.key
+    let pending_opt = std.Option.take(mut eng.transaction_pending_link)
+    if pending_opt is .Some(pending) {
+        if pending.object == object_old && pending.collection == collection_key {
+            return .Ok(())
+        }
+        eng.transaction_pending_link = .Some(pending)
+    }
+    if did_try_unlink_created_in_transaction(mut eng, collection_key, object_old)? {
+        return .Ok(())
+    }
+    return eng.edit({ mut e => {
+        let links = did_collection_object_links(e, collection_key, object_old)?
+        if links.len() == 0u64 {
+            return .Err(ShimError.invalid("object is not linked to the collection"))
+        }
+        let skip_links = Set.new<Key>()
+        let li = 0u64
+        while li < links.len() {
+            let _ = skip_links.insert(links[li])
+            li += 1u64
+        }
+        li = 0u64
+        while li < links.len() {
+            let link = links[li]
+            e.unlink(collection_key, "gobject", link)?
+            e.delete(link)?
+            e.note_collection_link_removed(collection_key, link.old, object_old)
+            li += 1u64
+        }
+        let empty_removed = Set.new<u64>()
+        let objects = Set.new<u64>()
+        let _ = objects.insert(object_old)
+        for scene in did_scene_infos(e)? {
+            if scene.master is .Some(master) {
+                let reach_res = did_scene_reachable(
+                    e,
+                    master,
+                    skip_links,
+                    empty_removed,
+                )?
+                let reachable = reach_res.1
+                if !reachable.contains(object_old) {
+                    let _ = did_remove_bases_from_scene(
+                        mut e,
+                        scene.scene,
+                        scene.view_layers.view_of(),
+                        objects,
+                    )?
+                }
+            }
+        }
+        return .Ok(())
+    }})
+}
+
+pub fn NativeEngine.link_child(
+    mut eng: NativeEngine,
+    parent: Handle,
+    child: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let parent = did_collection_target(eng, parent)?
+    let child = did_collection_target(eng, child)?
+    eng.writable(parent)?
+    if child.key.owner != child.key.old {
+        return .Err(ShimError.unsupported("cannot link an embedded collection as a child"))
+    }
+    if parent.old() == child.old() {
+        return .Err(ShimError.invalid("a collection cannot be its own child"))
+    }
+    let parent_key = parent.key
+    let child_key = child.key
+    return eng.edit({ mut e => {
+        let existing = did_collection_child_links(e, parent_key, child.old())?
+        if existing.len() != 0u64 {
+            return .Err(ShimError.invalid("collection is already a child of parent"))
+        }
+        if did_collection_reaches(e, child_key, parent.old())? {
+            return .Err(ShimError.invalid("collection link would create a cycle"))
+        }
+        let link = e.add(parent_key.owner, "CollectionChild", 1u64)?
+        e.ptr(link, "collection", child.old())?
+        e.push(parent_key, "children", link)?
+        e.note_collection_child_added(parent_key, link.old, child.old())
+
+        let child_arena = Vec.new<did_CollInfo>()
+        let path = Vec.new<Key>()
+        let child_root = did_collect_coll_info(e, child_key, mut path, mut child_arena)?
+        let child_objects = Set.new<u64>()
+        did_coll_info_objects(child_arena.view_of(), child_root, mut child_objects)
+
+        let empty_removed = Set.new<u64>()
+        for scene in did_scene_infos(e)? {
+            if scene.master is .Some(master) {
+                let collections = did_scene_collections(e, master, empty_removed)?
+                if !collections.contains(parent_key.old) {
+                    continue
+                }
+                let vl_i = 0u64
+                while vl_i < scene.view_layers.len() {
+                    let view_layer = scene.view_layers[vl_i]
+                    let seen = Set.new<Key>()
+                    let lc_arena = Vec.new<did_LcInfo>()
+                    let roots = did_lc_tree_from_list(
+                        e,
+                        view_layer,
+                        "layer_collections",
+                        mut seen,
+                        mut lc_arena,
+                    )?
+                    let parents = Vec.new<Key>()
+                    did_find_lc_keys(
+                        lc_arena.view_of(),
+                        roots.view_of(),
+                        parent_key.old,
+                        mut parents,
+                    )
+                    let pi = 0u64
+                    while pi < parents.len() {
+                        let parent_lc = parents[pi]
+                        did_create_lc_tree(
+                            mut e,
+                            scene.scene.owner,
+                            parent_lc,
+                            child_arena.view_of(),
+                            child_root,
+                        )?
+                        pi += 1u64
+                    }
+                    vl_i += 1u64
+                }
+                did_add_bases_to_views(
+                    mut e,
+                    scene.scene.owner,
+                    scene.view_layers.view_of(),
+                    child_objects,
+                )?
+            }
+        }
+        return .Ok(())
+    }})
+}
+
+pub fn NativeEngine.unlink_child(
+    mut eng: NativeEngine,
+    parent: Handle,
+    child: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let parent = did_collection_target(eng, parent)?
+    let child = did_collection_target(eng, child)?
+    eng.writable(parent)?
+    if child.key.owner != child.key.old {
+        return .Err(ShimError.unsupported("cannot unlink an embedded collection as a child"))
+    }
+    let parent_key = parent.key
+    let child_key = child.key
+    return eng.edit({ mut e => {
+        let links = did_collection_child_links(e, parent_key, child.old())?
+        if links.len() == 0u64 {
+            return .Err(ShimError.invalid("collection is not a child of parent"))
+        }
+        let skip_links = Set.new<Key>()
+        let li = 0u64
+        while li < links.len() {
+            let _ = skip_links.insert(links[li])
+            li += 1u64
+        }
+        let child_arena = Vec.new<did_CollInfo>()
+        let path = Vec.new<Key>()
+        let child_root = did_collect_coll_info(e, child_key, mut path, mut child_arena)?
+        let child_objects = Set.new<u64>()
+        did_coll_info_objects(child_arena.view_of(), child_root, mut child_objects)
+
+        let scenes = did_scene_infos(e)?
+        let lc_arena = Vec.new<did_LcInfo>()
+        let lc_removals = Vec.new<did_LcRemove>()
+        let si = 0u64
+        while si < scenes.len() {
+            let vl_i = 0u64
+            while vl_i < scenes[si].view_layers.len() {
+                let view_layer = scenes[si].view_layers[vl_i]
+                let seen = Set.new<Key>()
+                let roots = did_lc_tree_from_list(
+                    e,
+                    view_layer,
+                    "layer_collections",
+                    mut seen,
+                    mut lc_arena,
+                )?
+                did_collect_child_lc_removals(
+                    lc_arena.view_of(),
+                    roots.view_of(),
+                    parent_key.old,
+                    child.old(),
+                    mut lc_removals,
+                )
+                vl_i += 1u64
+            }
+            si += 1u64
+        }
+
+        let empty_removed = Set.new<u64>()
+        si = 0u64
+        while si < scenes.len() {
+            if scenes[si].master is .Some(master) {
+                let reach_res = did_scene_reachable(
+                    e,
+                    master,
+                    skip_links,
+                    empty_removed,
+                )?
+                let reachable = reach_res.1
+                let drop = Set.new<u64>()
+                for object in child_objects.items_view() {
+                    if !reachable.contains(object) {
+                        let _ = drop.insert(object)
+                    }
+                }
+                if drop.len() > 0u64 {
+                    let _ = did_remove_bases_from_scene(
+                        mut e,
+                        scenes[si].scene,
+                        scenes[si].view_layers.view_of(),
+                        drop,
+                    )?
+                }
+            }
+            si += 1u64
+        }
+
+        let removed_lcs = Set.new<Key>()
+        did_remove_lc_removals(
+            mut e,
+            lc_arena.view_of(),
+            lc_removals.view_of(),
+            mut removed_lcs,
+        )?
+        did_clear_removed_active_collections(
+            mut e,
+            scenes.view_of(),
+            removed_lcs,
+        )?
+        li = 0u64
+        while li < links.len() {
+            let link = links[li]
+            e.unlink(parent_key, "children", link)?
+            e.delete(link)?
+            e.note_collection_child_removed(parent_key, link.old, child.old())
+            li += 1u64
+        }
+        return .Ok(())
+    }})
+}
+
+pub fn NativeEngine.remove(
+    mut eng: NativeEngine,
+    handle: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.writable(handle)?
+    let kind = eng.kind(handle)?
+    if handle.key.owner != handle.key.old {
+        return .Err(ShimError.unsupported("cannot remove embedded ${kind.sdna()} data"))
+    }
+    if !did_creatable(kind) {
+        return .Err(ShimError.unsupported("cannot remove ${kind.sdna()}"))
+    }
+    let old = handle.old()
+    let key = handle.key
+    let replacement_scene = 0u64
+    if kind == Kind.Scene {
+        let other: Option<u64> = {
+            let found_other: Option<u64> = .None
+            let file = eng.document()
+            for sc in file.ids("SC") {
+                if sc.old != old {
+                    found_other = .Some(sc.old)
+                    break
+                }
+            }
+            found_other
+        }
+        if other is .Some(next_sc) {
+            let active_is_old = match eng.active_scene() {
+                .Ok(active) => active.old() == old
+                .Err(_) => false
+            }
+            if active_is_old {
+                replacement_scene = next_sc
+            }
+        } else {
+            return .Err(ShimError.invalid("cannot remove the last scene"))
+        }
+    }
+    if kind == Kind.Collection {
+        let is_master = {
+            let found_master = false
+            let file = eng.document()
+            for scene in file.ids("SC") {
+                if scene.ptr("master_collection") == old {
+                    found_master = true
+                    break
+                }
+            }
+            found_master
+        }
+        if is_master {
+            return .Err(ShimError.unsupported("cannot remove a scene master collection"))
+        }
+    }
+    return eng.edit({ mut e => {
+        let skip_entries = Set.new<(u64, u64)>()
+        if replacement_scene != 0u64 {
+            let glob_old_opt: Option<u64> = {
+                let globs = e.file().ids("GLOB")
+                if globs.len() > 0u64 {
+                    .Some(globs[0].old)
+                } else {
+                    .None
+                }
+            }
+            if glob_old_opt is .Some(g_old) {
+                e.ptr(Key.id(g_old), "curscene", replacement_scene)?
+                let next_vl = {
+                    let rep_opt = e.file().get(replacement_scene)
+                    if rep_opt is .Some(rep) {
+                        let layers = rep.list("view_layers")
+                        if layers.len() > 0u64 {
+                            layers[0].old
+                        } else {
+                            0u64
+                        }
+                    } else {
+                        0u64
+                    }
+                }
+                let has_cur_view_layer = {
+                    let g_res = e.value(Key.id(g_old))
+                    if g_res is .Ok(g_val) {
+                        g_val.field("cur_view_layer") is .Some(_)
+                    } else {
+                        false
+                    }
+                }
+                if has_cur_view_layer {
+                    e.ptr(Key.id(g_old), "cur_view_layer", next_vl)?
+                }
+                let _ = skip_entries.insert((g_old, g_old))
+            }
+        }
+        if kind == Kind.Mesh {
+            let key_ptr = {
+                let mesh_res = e.value(key)
+                if mesh_res is .Ok(mesh_val) {
+                    mesh_val.ptr("key")
+                } else {
+                    0u64
+                }
+            }
+            if key_ptr != 0u64 {
+                let _ = skip_entries.insert((key_ptr, key_ptr))
+            }
+        } else if kind == Kind.Object {
+            let data_ptr = {
+                let obj_res = e.value(key)
+                if obj_res is .Ok(obj_val) {
+                    obj_val.ptr("data")
+                } else {
+                    0u64
+                }
+            }
+            if data_ptr != 0u64 {
+                let data_key = Key.id(data_ptr)
+                let next_us_opt: Option<i64> = {
+                    let data_res = e.value(data_key)
+                    if data_res is .Ok(data_val) {
+                        if data_val.field("id.us") is .Some(_) {
+                            let min_us = if (data_val.int("id.flag") & 512i64) != 0i64 {
+                                1i64
+                            } else {
+                                0i64
+                            }
+                            let sub = std.i64.saturating_sub(data_val.int("id.us"), 1i64)
+                            if sub > min_us {
+                                .Some(sub)
+                            } else {
+                                .Some(min_us)
+                            }
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                if next_us_opt is .Some(next_us) {
+                    e.int(data_key, "id.us", next_us)?
+                }
+            }
+            let collections = did_all_collection_keys(e)?
+            let links = Vec.new<(Key, Key)>()
+            let ci = 0u64
+            while ci < collections.len() {
+                let collection = collections[ci]
+                let found = did_collection_object_links(e, collection, old)?
+                let li2 = 0u64
+                while li2 < found.len() {
+                    links.push((collection, found[li2]))
+                    li2 += 1u64
+                }
+                ci += 1u64
+            }
+            let li = 0u64
+            while li < links.len() {
+                let pair = links[li]
+                let collection = pair.0
+                let link = pair.1
+                e.unlink(collection, "gobject", link)?
+                e.delete(link)?
+                e.note_collection_link_removed(collection, link.old, old)
+                let _ = skip_entries.insert((link.owner, link.old))
+                li += 1u64
+            }
+            let objects = Set.new<u64>()
+            let _ = objects.insert(old)
+            let scenes = did_scene_infos(e)?
+            let si = 0u64
+            while si < scenes.len() {
+                let bases = did_remove_bases_from_scene(
+                    mut e,
+                    scenes[si].scene,
+                    scenes[si].view_layers.view_of(),
+                    objects,
+                )?
+                let bi = 0u64
+                while bi < bases.len() {
+                    let base = bases[bi]
+                    let _ = skip_entries.insert((base.owner, base.old))
+                    bi += 1u64
+                }
+                si += 1u64
+            }
+            e.note_object_deleted(old)
+        } else if kind == Kind.Collection {
+            let collections = did_all_collection_keys(e)?
+            let parent_links = Vec.new<(Key, Key)>()
+            let ci = 0u64
+            while ci < collections.len() {
+                let parent = collections[ci]
+                if parent == key {
+                    ci += 1u64
+                    continue
+                }
+                let found = did_collection_child_links(e, parent, old)?
+                let li2 = 0u64
+                while li2 < found.len() {
+                    parent_links.push((parent, found[li2]))
+                    li2 += 1u64
+                }
+                ci += 1u64
+            }
+            let scenes = did_scene_infos(e)?
+            let lc_arena = Vec.new<did_LcInfo>()
+            let lc_removals = Vec.new<did_LcRemove>()
+            let si = 0u64
+            while si < scenes.len() {
+                if scenes[si].master is .Some(master) {
+                    let empty_links = Set.new<Key>()
+                    let empty_removed = Set.new<u64>()
+                    let reach_res = did_scene_reachable(
+                        e,
+                        master,
+                        empty_links,
+                        empty_removed,
+                    )?
+                    let reachable = reach_res.0
+                    if reachable.contains(old) {
+                        let info_arena = Vec.new<did_CollInfo>()
+                        let path = Vec.new<Key>()
+                        let info_root = did_collect_coll_info(
+                            e,
+                            key,
+                            mut path,
+                            mut info_arena,
+                        )?
+                        let objects = Set.new<u64>()
+                        did_coll_info_objects(
+                            info_arena.view_of(),
+                            info_root,
+                            mut objects,
+                        )
+                        let removed = Set.new<u64>()
+                        let _ = removed.insert(old)
+                        let remaining_res = did_scene_reachable(
+                            e,
+                            master,
+                            empty_links,
+                            removed,
+                        )?
+                        let remaining = remaining_res.1
+                        let drop = Set.new<u64>()
+                        for object in objects.items_view() {
+                            if !remaining.contains(object) {
+                                let _ = drop.insert(object)
+                            }
+                        }
+                        if drop.len() > 0u64 {
+                            let _ = did_remove_bases_from_scene(
+                                mut e,
+                                scenes[si].scene,
+                                scenes[si].view_layers.view_of(),
+                                drop,
+                            )?
+                        }
+                    }
+                }
+                let vl_i = 0u64
+                while vl_i < scenes[si].view_layers.len() {
+                    let view_layer = scenes[si].view_layers[vl_i]
+                    let seen = Set.new<Key>()
+                    let roots = did_lc_tree_from_list(
+                        e,
+                        view_layer,
+                        "layer_collections",
+                        mut seen,
+                        mut lc_arena,
+                    )?
+                    did_collect_lc_removals(
+                        lc_arena.view_of(),
+                        roots.view_of(),
+                        old,
+                        view_layer,
+                        mut lc_removals,
+                    )
+                    vl_i += 1u64
+                }
+                si += 1u64
+            }
+            let pi = 0u64
+            while pi < parent_links.len() {
+                let pair = parent_links[pi]
+                let parent = pair.0
+                let link = pair.1
+                e.unlink(parent, "children", link)?
+                e.delete(link)?
+                e.note_collection_child_removed(parent, link.old, old)
+                let _ = skip_entries.insert((link.owner, link.old))
+                pi += 1u64
+            }
+            let removed_lcs = Set.new<Key>()
+            did_remove_lc_removals(
+                mut e,
+                lc_arena.view_of(),
+                lc_removals.view_of(),
+                mut removed_lcs,
+            )?
+            did_clear_removed_active_collections(
+                mut e,
+                scenes.view_of(),
+                removed_lcs,
+            )?
+            for lc in removed_lcs.items_view() {
+                let _ = skip_entries.insert((lc.owner, lc.old))
+            }
+        }
+
+        if kind == Kind.Material {
+            let slot_opt = did_material_slot_reference(e.file(), old)
+            if slot_opt is .Some(slot) {
+                return .Err(ShimError.invalid("cannot remove material: still used by ${slot}"))
+            }
+        }
+        let ref_opt = did_find_pointer_reference(e.file(), old, key.owner, skip_entries)?
+        if ref_opt is .Some(reference) {
+            return .Err(ShimError.invalid(
+                "cannot remove ${kind.sdna()}: still referenced by ${reference}",
+            ))
+        }
+        if kind == Kind.Mesh {
+            let key_ptr = {
+                let mesh_res = e.value(key)
+                if mesh_res is .Ok(mesh_val) {
+                    mesh_val.ptr("key")
+                } else {
+                    0u64
+                }
+            }
+            if key_ptr != 0u64 {
+                let shape_key = Key.id(key_ptr)
+                let exists = {
+                    let sk_res = e.value(shape_key)
+                    sk_res is .Ok(_)
+                }
+                if exists {
+                    e.delete(shape_key)?
+                }
+            }
+        }
+        if kind == Kind.Collection {
+            e.note_collection_deleted(key)
+        }
+        e.delete(key)?
+        return .Ok(())
+    }})
+}

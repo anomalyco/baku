@@ -1,0 +1,447 @@
+namespace ba_anim.ik
+
+// Unit tests for analytic two-bone IK, FABRIK multi-bone IK, pole handling,
+// scale preservation, validation, and saved-constraint SDLS behavior.
+
+priv fn ikt_truncate(v: math.Vec4) -> math.Vec3 {
+    math.Vec3.new(v.x, v.y, v.z)
+}
+
+priv fn ikt_close(actual: math.Vec3, expected: math.Vec3, tolerance: f32) {
+    let dist = math.Vec3.distance(actual, expected)
+    assert dist <= tolerance
+}
+
+priv fn ikt_tail(chain: [math.Mat4], lengths: [f32]) -> math.Vec3 {
+    let last = chain[chain.len() - 1u64]
+    let direction_raw = ikt_truncate(last.y_axis)
+    let direction = match ik_unit(direction_raw) {
+        .Some(value) => value
+        .None => {
+            assert false
+            math.Vec3.Y
+        }
+    }
+    math.Vec3.add(
+        ikt_truncate(last.w_axis),
+        math.Vec3.scale(direction, lengths[lengths.len() - 1u64]),
+    )
+}
+
+priv fn ikt_assert_orthonormal(chain: [math.Mat4]) {
+    for index in 0u64..chain.len() {
+        let matrix = chain[index]
+        let x = ikt_truncate(matrix.x_axis)
+        let y = ikt_truncate(matrix.y_axis)
+        let z = ikt_truncate(matrix.z_axis)
+        assert std.f32.abs(math.Vec3.length(x) - 1.0f32) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.length(y) - 1.0f32) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.length(z) - 1.0f32) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.dot(x, y)) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.dot(x, z)) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.dot(y, z)) < 1.0e-4f32
+        assert math.Vec3.dot(math.Vec3.cross(x, y), z) > 0.0f32
+    }
+}
+
+priv fn ikt_connected_chain(lengths: [f32]) -> Vec<math.Mat4> {
+    let chain: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(lengths.len())
+    let head = math.Vec3.ZERO
+    for index in 0u64..lengths.len() {
+        chain.push(math.Mat4.from_translation(head))
+        head = math.Vec3.add(head, math.Vec3.scale(math.Vec3.Y, lengths[index]))
+    }
+    chain
+}
+
+priv fn ikt_norm(v: math.Vec3) -> math.Vec3 {
+    let len = math.Vec3.length(v)
+    math.Vec3.div(v, math.Vec3.splat(len))
+}
+
+priv fn ikt_ok(res: Result<(), ba_anim.AnimError>) {
+    match res {
+        .Ok(_) => {}
+        .Err(_) => { assert false }
+    }
+}
+
+priv fn ikt_is_err(res: Result<(), ba_anim.AnimError>) -> bool {
+    match res {
+        .Err(_) => true
+        .Ok(_) => false,
+    }
+}
+
+priv fn ikt_m4_exact_eq(a: math.Mat4, b: math.Mat4) -> bool {
+    let ac = [a.x_axis, a.y_axis, a.z_axis, a.w_axis]
+    let bc = [b.x_axis, b.y_axis, b.z_axis, b.w_axis]
+    for index in 0u64..4u64 {
+        if ac[index].x != bc[index].x
+            || ac[index].y != bc[index].y
+            || ac[index].z != bc[index].z
+            || ac[index].w != bc[index].w {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ikt_chain_exact_eq(a: [math.Mat4], b: [math.Mat4]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for index in 0u64..a.len() {
+        if !ikt_m4_exact_eq(a[index], b[index]) {
+            return false
+        }
+    }
+    true
+}
+
+test "two_bone_reaches_target_with_pole" {
+    let lengths = [1.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    let root = chain[0]
+    let target = math.Vec3.new(0.0f32, 1.6f32, 0.0f32)
+    ikt_ok(try solve(mut chain, lengths, target, .Some((math.Vec3.Z, 0.0f32)), 16u64))
+
+    ikt_close(ikt_tail(chain, lengths), target, 1.0e-4f32)
+    assert chain[0].w_axis.x == root.w_axis.x
+    assert chain[0].w_axis.y == root.w_axis.y
+    assert chain[0].w_axis.z == root.w_axis.z
+    assert chain[0].w_axis.w == root.w_axis.w
+    ikt_close(
+        ikt_truncate(chain[1].w_axis),
+        math.Vec3.new(0.0f32, 0.8f32, 0.6f32),
+        1.0e-4f32,
+    )
+    ikt_close(
+        math.Vec3.add(
+            ikt_truncate(chain[0].w_axis),
+            math.Vec3.scale(ikt_truncate(chain[0].y_axis), lengths[0]),
+        ),
+        ikt_truncate(chain[1].w_axis),
+        1.0e-4f32,
+    )
+    ikt_assert_orthonormal(chain)
+}
+
+test "pole_angle_follows_bone_x_convention" {
+    let lengths = [1.0f32, 1.0f32]
+    let target = math.Vec3.new(0.0f32, 1.6f32, 0.0f32)
+
+    // Pole at +Z, zero angle: root +Z reference points at the pole, so the
+    // elbow bends toward +Z and the root +X axis carries positive Z.
+    let chain = ikt_connected_chain(lengths)
+    ikt_ok(try solve(mut chain, lengths, target, .Some((math.Vec3.Z, 0.0f32)), 8u64))
+    assert chain[1].w_axis.z > 0.1f32
+    assert chain[0].x_axis.z > 0.1f32
+
+    // A +90 degree pole offset rotates the effective pole around +Y from
+    // +Z to +X, matching the X*cos(angle) + Z*sin(angle) basis.
+    let chain2 = ikt_connected_chain(lengths)
+    ikt_ok(try solve(
+        mut chain2,
+        lengths,
+        target,
+        .Some((math.Vec3.Z, std.f32.PI / 2.0f32)),
+        8u64,
+    ))
+    assert chain2[1].w_axis.x > 0.1f32
+    assert std.f32.abs(chain2[1].w_axis.z) < 1.0e-4f32
+
+    // Pole at +X with +90 degrees gives the -Z bend side.
+    let chain3 = ikt_connected_chain(lengths)
+    ikt_ok(try solve(
+        mut chain3,
+        lengths,
+        target,
+        .Some((math.Vec3.X, std.f32.PI / 2.0f32)),
+        8u64,
+    ))
+    assert chain3[1].w_axis.z < -0.1f32
+    assert std.f32.abs(chain3[1].w_axis.x) < 1.0e-4f32
+}
+
+test "unreachable_straight_chain_aligns_bone_x_to_pole" {
+    let lengths = [1.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    let target = math.Vec3.new(0.0f32, 3.0f32, 0.0f32)
+    ikt_ok(try solve(mut chain, lengths, target, .Some((math.Vec3.Z, 0.0f32)), 8u64))
+
+    ikt_close(ikt_tail(chain, lengths), math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 1.0e-4f32)
+    // Pole reference X*cos(0)+Z*sin(0) is rotated to +Z at the root.
+    ikt_close(ikt_truncate(chain[0].x_axis), math.Vec3.Z, 1.0e-4f32)
+    ikt_close(ikt_truncate(chain[0].y_axis), math.Vec3.Y, 1.0e-4f32)
+    ikt_assert_orthonormal(chain)
+}
+
+test "two_bone_clamps_minimum_and_maximum_reach" {
+    let lengths = [2.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    let target_min = math.Vec3.new(0.0f32, 0.2f32, 0.0f32)
+    ikt_ok(try solve(mut chain, lengths, target_min, .None, 8u64))
+    ikt_close(ikt_tail(chain, lengths), math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1.0e-4f32)
+    ikt_close(
+        math.Vec3.add(
+            ikt_truncate(chain[0].w_axis),
+            math.Vec3.scale(ikt_truncate(chain[0].y_axis), lengths[0]),
+        ),
+        ikt_truncate(chain[1].w_axis),
+        1.0e-4f32,
+    )
+
+    let chain2 = ikt_connected_chain(lengths)
+    let target_max = math.Vec3.new(0.0f32, 10.0f32, 0.0f32)
+    ikt_ok(try solve(mut chain2, lengths, target_max, .None, 8u64))
+    ikt_close(ikt_tail(chain2, lengths), math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 1.0e-4f32)
+    ikt_close(ikt_truncate(chain2[1].y_axis), math.Vec3.Y, 1.0e-4f32)
+}
+
+test "two_bone_folds_to_root_at_zero_reach" {
+    let lengths = [1.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    ikt_ok(try solve(mut chain, lengths, math.Vec3.ZERO, .None, 8u64))
+    ikt_close(ikt_tail(chain, lengths), math.Vec3.ZERO, 1.0e-4f32)
+    ikt_close(
+        ikt_truncate(chain[1].w_axis),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        1.0e-4f32,
+    )
+    ikt_close(ikt_truncate(chain[1].y_axis), math.Vec3.NEG_Y, 1.0e-4f32)
+    for index in 0u64..chain.len() {
+        assert ik_matrix_is_finite(chain[index])
+    }
+}
+
+test "single_bone_aims_and_handles_zero_target" {
+    let chain = Vec.with_capacity<math.Mat4>(1u64)
+    chain.push(math.Mat4.from_translation(math.Vec3.new(1.0f32, 2.0f32, 3.0f32)))
+    let lengths = [0.5f32]
+    let target = math.Vec3.new(2.0f32, 2.0f32, 3.0f32)
+    ikt_ok(try solve(mut chain, lengths, target, .None, 4u64))
+    ikt_close(ikt_truncate(chain[0].y_axis), math.Vec3.X, 1.0e-4f32)
+    ikt_close(
+        ikt_truncate(chain[0].w_axis),
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        1.0e-4f32,
+    )
+
+    let before = chain[0]
+    ikt_ok(try solve(
+        mut chain,
+        lengths,
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        .Some((math.Vec3.Z, 0.5f32)),
+        4u64,
+    ))
+    ikt_close(
+        ikt_truncate(chain[0].y_axis),
+        ikt_truncate(before.y_axis),
+        1.0e-4f32,
+    )
+}
+
+test "fabrik_three_bones_reaches_target_and_pole_plane" {
+    let lengths = [1.0f32, 1.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    let target = math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    ikt_ok(try solve(mut chain, lengths, target, .Some((math.Vec3.Z, 0.0f32)), 96u64))
+
+    ikt_close(ikt_tail(chain, lengths), target, 1.0e-3f32)
+    ikt_close(ikt_truncate(chain[0].w_axis), math.Vec3.ZERO, 1.0e-5f32)
+    for index in 0u64..3u64 {
+        let head = ikt_truncate(chain[index].w_axis)
+        let raw_dir = ikt_truncate(chain[index].y_axis)
+        let direction = match ik_unit(raw_dir) {
+            .Some(value) => value
+            .None => {
+                assert false
+                math.Vec3.Y
+            }
+        }
+        let next_head = if index + 1u64 < 3u64 {
+            ikt_truncate(chain[index + 1u64].w_axis)
+        } else {
+            ikt_tail(chain, lengths)
+        }
+        ikt_close(
+            math.Vec3.add(head, math.Vec3.scale(direction, lengths[index])),
+            next_head,
+            1.0e-3f32,
+        )
+    }
+    assert chain[1].w_axis.z > 0.1f32 || chain[2].w_axis.z > 0.1f32
+    for index in 0u64..chain.len() {
+        assert ik_matrix_is_finite(chain[index])
+    }
+    ikt_assert_orthonormal(chain)
+}
+
+test "fabrik_unreachable_is_straight" {
+    let lengths = [1.0f32, 1.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    let target = math.Vec3.new(10.0f32, 0.0f32, 0.0f32)
+    ikt_ok(try solve(mut chain, lengths, target, .None, 32u64))
+    ikt_close(ikt_tail(chain, lengths), math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 1.0e-4f32)
+    for index in 0u64..chain.len() {
+        ikt_close(ikt_truncate(chain[index].y_axis), math.Vec3.X, 1.0e-4f32)
+    }
+    ikt_assert_orthonormal(chain)
+}
+
+test "fabrik_folds_at_minimum_reach" {
+    let lengths = [1.0f32, 1.0f32, 3.0f32]
+    let chain = ikt_connected_chain(lengths)
+    ikt_ok(try solve(mut chain, lengths, math.Vec3.ZERO, .None, 32u64))
+    // min reach = 2*3 - 5 = 1 along the initial chain axis (+Y).
+    ikt_close(ikt_tail(chain, lengths), math.Vec3.Y, 1.0e-4f32)
+    ikt_close(ikt_truncate(chain[2].y_axis), math.Vec3.Y, 1.0e-4f32)
+    ikt_close(ikt_truncate(chain[0].y_axis), math.Vec3.NEG_Y, 1.0e-4f32)
+    ikt_assert_orthonormal(chain)
+}
+
+test "degenerate_pole_on_axis_is_finite" {
+    let lengths = [1.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    let target = math.Vec3.new(0.0f32, 1.6f32, 0.0f32)
+    ikt_ok(try solve(mut chain, lengths, target, .Some((math.Vec3.ZERO, 0.7f32)), 8u64))
+    ikt_close(ikt_tail(chain, lengths), target, 1.0e-4f32)
+    for index in 0u64..chain.len() {
+        assert ik_matrix_is_finite(chain[index])
+    }
+
+    let lengths3 = [1.0f32, 1.0f32, 1.0f32]
+    let chain3 = ikt_connected_chain(lengths3)
+    ikt_ok(try solve(
+        mut chain3,
+        lengths3,
+        math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        .Some((math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.0f32)),
+        64u64,
+    ))
+    ikt_close(ikt_tail(chain3, lengths3), math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 1.0e-3f32)
+    for index in 0u64..chain3.len() {
+        assert ik_matrix_is_finite(chain3[index])
+    }
+}
+
+test "malformed_inputs_error_without_modification" {
+    let lengths = [1.0f32, 1.0f32]
+    let chain = ikt_connected_chain(lengths)
+    let before = ikt_connected_chain(lengths)
+
+    let res1 = try solve(mut chain, [1.0f32], math.Vec3.ZERO, .None, 8u64)
+    assert ikt_is_err(res1)
+    assert ikt_chain_exact_eq(chain, before)
+
+    let res2 = try solve(mut chain, [1.0f32, -1.0f32], math.Vec3.ZERO, .None, 8u64)
+    assert ikt_is_err(res2)
+    assert ikt_chain_exact_eq(chain, before)
+
+    let nan_lengths = [1.0f32, std.f32.NAN]
+    let res3 = try solve(mut chain, nan_lengths, math.Vec3.ZERO, .None, 8u64)
+    assert ikt_is_err(res3)
+    assert ikt_chain_exact_eq(chain, before)
+
+    let nan_target = math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32)
+    let res4 = try solve(mut chain, lengths, nan_target, .None, 8u64)
+    assert ikt_is_err(res4)
+    assert ikt_chain_exact_eq(chain, before)
+
+    let res5 = try solve(
+        mut chain,
+        lengths,
+        math.Vec3.ZERO,
+        .Some((math.Vec3.ZERO, std.f32.INFINITY)),
+        8u64,
+    )
+    assert ikt_is_err(res5)
+    assert ikt_chain_exact_eq(chain, before)
+
+    let empty: Vec<math.Mat4> = Vec.new<math.Mat4>()
+    let empty_lengths: Vec<f32> = Vec.new<f32>()
+    let res6 = try solve(mut empty, empty_lengths, math.Vec3.ZERO, .None, 8u64)
+    assert ikt_is_err(res6)
+
+    let degenerate = Vec.with_capacity<math.Mat4>(2u64)
+    degenerate.push(math.Mat4.ZERO)
+    degenerate.push(math.Mat4.IDENTITY)
+    let res7 = try solve(
+        mut degenerate,
+        lengths,
+        math.Vec3.ZERO,
+        .None,
+        8u64,
+    )
+    assert ikt_is_err(res7)
+    assert ikt_m4_exact_eq(degenerate[1], math.Mat4.IDENTITY)
+}
+
+test "preserves_local_axis_scales" {
+    let scale = math.Vec3.new(2.0f32, 3.0f32, 4.0f32)
+    let root = math.Mat4.from_scale_rotation_translation(
+        scale,
+        math.Quat.IDENTITY,
+        math.Vec3.ZERO,
+    )
+    let child = math.Mat4.from_scale_rotation_translation(
+        scale,
+        math.Quat.IDENTITY,
+        math.Vec3.new(0.0f32, 3.0f32, 0.0f32),
+    )
+    let chain = Vec.with_capacity<math.Mat4>(2u64)
+    chain.push(root)
+    chain.push(child)
+    let lengths = [3.0f32, 3.0f32]
+    ikt_ok(try solve(
+        mut chain,
+        lengths,
+        math.Vec3.new(0.0f32, 4.0f32, 0.0f32),
+        .Some((math.Vec3.Z, 0.0f32)),
+        8u64,
+    ))
+    for index in 0u64..chain.len() {
+        let matrix = chain[index]
+        let xr = ikt_truncate(matrix.x_axis)
+        let yr = ikt_truncate(matrix.y_axis)
+        let zr = ikt_truncate(matrix.z_axis)
+        assert std.f32.abs(math.Vec3.length(xr) - scale.x) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.length(yr) - scale.y) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.length(zr) - scale.z) < 1.0e-4f32
+        let x = ikt_norm(xr)
+        let y = ikt_norm(yr)
+        let z = ikt_norm(zr)
+        assert std.f32.abs(math.Vec3.dot(x, y)) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.dot(x, z)) < 1.0e-4f32
+        assert std.f32.abs(math.Vec3.dot(y, z)) < 1.0e-4f32
+    }
+    ikt_close(ikt_tail(chain, lengths), math.Vec3.new(0.0f32, 4.0f32, 0.0f32), 1.0e-3f32)
+}
+
+test "three_link_position_task_matches_saved_constraint" {
+    let chain = Vec.with_capacity<math.Mat4>(3u64)
+    chain.push(math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.0f32, 0.0f32)))
+    chain.push(math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)))
+    chain.push(math.Mat4.from_translation(math.Vec3.new(0.0f32, 2.0f32, 0.0f32)))
+    let lengths = [1.0f32, 1.0f32, 1.0f32]
+    ikt_ok(try solve_saved(
+        mut chain,
+        lengths,
+        math.Vec3.new(1.6f32, 1.7f32, 0.7f32),
+        .None,
+        32u64,
+    ))
+    let expected = [
+        [0.01353049f32, 0.9998909f32, 0.00591959f32],
+        [0.6841261f32, 1.6812326f32, 0.2993051f32],
+        [1.6001204f32, 1.700094f32, 0.7000526f32],
+    ]
+    for index in 0u64..3u64 {
+        let actual = math.Mat4.transform_point3(chain[index], math.Vec3.Y)
+        let expected_tail = math.Vec3.new(expected[index][0], expected[index][1], expected[index][2])
+        let diff = math.Vec3.abs(math.Vec3.sub(actual, expected_tail))
+        assert diff.x <= 1.0e-5f32 && diff.y <= 1.0e-5f32 && diff.z <= 1.0e-5f32
+    }
+}

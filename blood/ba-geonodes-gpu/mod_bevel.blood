@@ -1,0 +1,731 @@
+// Bevel modifier: edge and vertex bevels with per-vertex cap tracing.
+// Faithful port of crates/ba-geonodes-gpu/src/modifiers/bevel.rs.
+
+namespace ba_geonodes_gpu
+
+priv const mbv_NONE_INDEX: u32 = 0xffffffffu32
+
+@derive(Copy, Eq, Show)
+pub enum BevelMode {
+    Edges
+    Vertices
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bevel {
+    pub width: f32
+    pub segments: u32
+    pub mode: BevelMode
+}
+
+pub fn Bevel.default() -> Bevel {
+    Bevel { width: 0.1f32, segments: 1u32, mode: BevelMode.Edges }
+}
+
+pub fn Bevel.edges(width: f32, segments: u32) -> Bevel {
+    Bevel { width: width, segments: segments, mode: BevelMode.Edges }
+}
+
+pub fn Bevel.vertices(width: f32, segments: u32) -> Bevel {
+    Bevel { width: width, segments: segments, mode: BevelMode.Vertices }
+}
+
+@derive(Copy, Eq, Show)
+priv struct mbv_Inst {
+    a0: u32
+    a1: u32
+    a2: u32
+    b0: u32
+    b1: u32
+    b2: u32
+    t: f32
+    w: f32
+    p0: u32
+    p1: u32
+}
+
+priv struct mbv_Build {
+    insts: Vec<mbv_Inst>
+    faces: Vec<Vec<u32>>
+    src: Vec<u32>
+}
+
+priv fn mbv_inst_single(prev: u32, cur: u32, next: u32, width: f32) -> mbv_Inst {
+    mbv_Inst {
+        a0: prev
+        a1: cur
+        a2: next
+        b0: mbv_NONE_INDEX
+        b1: 0u32
+        b2: 0u32
+        t: 0.0f32
+        w: width
+        p0: 0u32
+        p1: 0u32
+    }
+}
+
+priv fn mbv_inst_row(ca: (u32, u32, u32), cb: (u32, u32, u32), t: f32, width: f32) -> mbv_Inst {
+    let (ap, ac, an) = ca
+    let (bp, bc, bn) = cb
+    mbv_Inst {
+        a0: ap
+        a1: ac
+        a2: an
+        b0: bp
+        b1: bc
+        b2: bn
+        t: t
+        w: width
+        p0: 0u32
+        p1: 0u32
+    }
+}
+
+priv fn mbv_inst_vertex_point(v: u32, neighbor: u32, width: f32) -> mbv_Inst {
+    mbv_Inst {
+        a0: v
+        a1: neighbor
+        a2: 0u32
+        b0: mbv_NONE_INDEX
+        b1: 0u32
+        b2: 0u32
+        t: 0.0f32
+        w: width
+        p0: 0u32
+        p1: 0u32
+    }
+}
+
+priv fn mbv_corner_info(face: [u32], v: u32) -> (u32, u32, u32) fails { Error } {
+    let n = face.len()
+    let found = false
+    let prev = v
+    let next = v
+    let i = 0u64
+    while i < n {
+        if face[i] == v {
+            prev = face[(i + n - 1u64) % n]
+            next = face[(i + 1u64) % n]
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        fail err("bevel corner lookup failed")
+    }
+    (prev, v, next)
+}
+
+priv fn mbv_cap(mut faces: Vec<Vec<u32>>, mut src: Vec<u32>) fails { Error } {
+    let edge_map: Map<u64, u32> = Map.new<u64, u32>()
+    let edge_keys: Vec<u64> = Vec.new<u64>()
+    let total_faces = faces.len()
+    let fi = 0u64
+    while fi < total_faces {
+        let face = faces[fi].view_of()
+        let owner = src[fi]
+        let n = face.len()
+        let i = 0u64
+        while i < n {
+            let a = face[i]
+            let b = face[(i + 1u64) % n]
+            let rev = (b.to_u64() << 32u64) | a.to_u64()
+            let fwd = (a.to_u64() << 32u64) | b.to_u64()
+            let removed = edge_map.remove(rev)
+            if removed is .None {
+                if edge_map.contains(fwd) {
+                    fail err("inconsistent bevel winding")
+                }
+                edge_map.insert(fwd, owner)
+                edge_keys.push(fwd)
+            }
+            i = i + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    edge_keys.sort()
+    let next_map: Map<u32, u64> = Map.new<u32, u64>()
+    let next_keys: Vec<u32> = Vec.new<u32>()
+    let ei = 0u64
+    while ei < edge_keys.len() {
+        let k = edge_keys[ei]
+        let fresh = ei == 0u64 || edge_keys[ei - 1u64] != k
+        if fresh {
+            if edge_map.lookup(k) is .Some(owner) {
+                let a = ((k >> 32u64) & 0xffffffffu64).to_u32()
+                let b = (k & 0xffffffffu64).to_u32()
+                if next_map.contains(b) {
+                    fail err("non-manifold bevel vertex")
+                }
+                next_map.insert(b, (a.to_u64() << 32u64) | owner.to_u64())
+                next_keys.push(b)
+            }
+        }
+        ei = ei + 1u64
+    }
+
+    next_keys.sort()
+    let ki = 0u64
+    while ki < next_keys.len() {
+        let first = next_keys[ki]
+        if next_map.lookup(first) is .Some(packed0) {
+            let owner = (packed0 & 0xffffffffu64).to_u32()
+            let poly: Vec<u32> = Vec.new<u32>()
+            let v = first
+            let closed = false
+            while !closed {
+                poly.push(v)
+                match next_map.remove(v) {
+                    .Some(packed) => {
+                        v = ((packed >> 32u64) & 0xffffffffu64).to_u32()
+                    }
+                    .None => {
+                        fail err("open bevel boundary")
+                    }
+                }
+                if v == first {
+                    closed = true
+                }
+            }
+            if poly.len() < 3u64 {
+                fail err("degenerate bevel cap")
+            }
+            faces.push(poly)
+            src.push(owner)
+        }
+        ki = ki + 1u64
+    }
+}
+
+priv fn mbv_build_edge_mode(
+    faces: Vec<Vec<u32>>,
+    vertex_count: u64,
+    width: f32,
+    segments: u32,
+) -> mbv_Build fails { Error } {
+    let edge_occ: Map<u64, Vec<(u64, u32, u32)>> = Map.new<u64, Vec<(u64, u32, u32)>>()
+    let occ_keys: Vec<u64> = Vec.new<u64>()
+    let seen: Vec<u32> = Vec.filled(vertex_count, 0u32)
+    let generation = 0u32
+    let fi = 0u64
+    while fi < faces.len() {
+        generation = generation.wrapping_add(1u32)
+        let face = faces[fi].view_of()
+        let n = face.len()
+        let i = 0u64
+        while i < n {
+            let a = face[i]
+            if seen[a.to_u64()] == generation {
+                fail err("bevel requires simple faces without repeated vertices")
+            }
+            seen[a.to_u64()] = generation
+            let b = face[(i + 1u64) % n]
+            let key = if a < b {
+                (a.to_u64() << 32u64) | b.to_u64()
+            } else {
+                (b.to_u64() << 32u64) | a.to_u64()
+            }
+            if !edge_occ.contains(key) {
+                occ_keys.push(key)
+            }
+            edge_occ.push_entry(key, (fi, a, b))
+            i = i + 1u64
+        }
+        fi = fi + 1u64
+    }
+    occ_keys.sort()
+
+    let mci = 0u64
+    while mci < occ_keys.len() {
+        let k = occ_keys[mci]
+        let occ = match edge_occ.lookup(k) {
+            .Some(v) => v
+            .None => fail err("bevel edge mode requires manifold edges")
+        }
+        if occ.len() != 2u64 {
+            fail err("bevel edge mode requires manifold edges")
+        }
+        let (_o0, a, b) = occ[0u64]
+        let (_o1, c, d) = occ[1u64]
+        if a != d || b != c {
+            fail err("bevel requires consistently oriented manifold edges")
+        }
+        mci = mci + 1u64
+    }
+
+    let corner_id: Map<u64, u32> = Map.new<u64, u32>()
+    let insts: Vec<mbv_Inst> = Vec.new<mbv_Inst>()
+    let faces_out: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+    let face_src: Vec<u32> = Vec.new<u32>()
+    let cfi = 0u64
+    while cfi < faces.len() {
+        let face = faces[cfi].view_of()
+        let n = face.len()
+        let inset_face: Vec<u32> = Vec.with_capacity(n)
+        let i = 0u64
+        while i < n {
+            let prev = face[(i + n - 1u64) % n]
+            let cur = face[i]
+            let next = face[(i + 1u64) % n]
+            let id = insts.len().to_u32()
+            insts.push(mbv_inst_single(prev, cur, next, width))
+            let ckey = (cfi << 32u64) | cur.to_u64()
+            if corner_id.contains(ckey) {
+                fail err("bevel requires simple faces")
+            }
+            corner_id.insert(ckey, id)
+            inset_face.push(id)
+            i = i + 1u64
+        }
+        faces_out.push(inset_face)
+        face_src.push(cfi.to_u32())
+        cfi = cfi + 1u64
+    }
+
+    let seg_u64 = segments.to_u64()
+    let oi = 0u64
+    while oi < occ_keys.len() {
+        let k = occ_keys[oi]
+        let occ = match edge_occ.lookup(k) {
+            .Some(v) => v
+            .None => fail err("bevel edge mode requires manifold edges")
+        }
+        let (fa, u, v) = occ[0u64]
+        let (fb, _ou, _ov) = occ[1u64]
+
+        let a_u = match corner_id.lookup((fa << 32u64) | u.to_u64()) {
+            .Some(id) => id
+            .None => fail err("bevel corner lookup failed")
+        }
+        let a_v = match corner_id.lookup((fa << 32u64) | v.to_u64()) {
+            .Some(id) => id
+            .None => fail err("bevel corner lookup failed")
+        }
+        let b_v = match corner_id.lookup((fb << 32u64) | v.to_u64()) {
+            .Some(id) => id
+            .None => fail err("bevel corner lookup failed")
+        }
+        let b_u = match corner_id.lookup((fb << 32u64) | u.to_u64()) {
+            .Some(id) => id
+            .None => fail err("bevel corner lookup failed")
+        }
+
+        let urow: Vec<u32> = Vec.with_capacity(seg_u64 + 1u64)
+        let vrow: Vec<u32> = Vec.with_capacity(seg_u64 + 1u64)
+        urow.push(a_u)
+        vrow.push(a_v)
+
+        let ca_u = mbv_corner_info(faces[fa].view_of(), u)?
+        let cb_u = mbv_corner_info(faces[fb].view_of(), u)?
+        let ca_v = mbv_corner_info(faces[fa].view_of(), v)?
+        let cb_v = mbv_corner_info(faces[fb].view_of(), v)?
+
+        let r = 1u32
+        while r < segments {
+            let t = r.to_f32() / segments.to_f32()
+            let iu = insts.len().to_u32()
+            insts.push(mbv_inst_row(ca_u, cb_u, t, width))
+            let iv = insts.len().to_u32()
+            insts.push(mbv_inst_row(ca_v, cb_v, t, width))
+            urow.push(iu)
+            vrow.push(iv)
+            r = r + 1u32
+        }
+
+        urow.push(b_u)
+        vrow.push(b_v)
+
+        let rr = 0u64
+        while rr < seg_u64 {
+            let quad: Vec<u32> = Vec.with_capacity(4u64)
+            quad.push(vrow[rr])
+            quad.push(urow[rr])
+            quad.push(urow[rr + 1u64])
+            quad.push(vrow[rr + 1u64])
+            faces_out.push(quad)
+            face_src.push(fa.to_u32())
+            rr = rr + 1u64
+        }
+        oi = oi + 1u64
+    }
+
+    mbv_cap(mut faces_out, mut face_src)?
+    mbv_Build { insts: insts, faces: faces_out, src: face_src }
+}
+
+priv fn mbv_build_vertex_mode(
+    faces: Vec<Vec<u32>>,
+    width: f32,
+    segments: u32,
+) -> mbv_Build fails { Error } {
+    let point_id: Map<u64, u32> = Map.new<u64, u32>()
+    let insts: Vec<mbv_Inst> = Vec.new<mbv_Inst>()
+    let faces_out: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+    let face_src: Vec<u32> = Vec.new<u32>()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi].view_of()
+        let n = face.len()
+        let poly: Vec<u32> = Vec.new<u32>()
+        let i = 0u64
+        while i < n {
+            let a = face[i]
+            let prev = face[(i + n - 1u64) % n]
+            let next = face[(i + 1u64) % n]
+            let s = 0u32
+            while s <= segments {
+                let id = if s == 0u32 || s == segments {
+                    let neighbor = if s == 0u32 { prev } else { next }
+                    let key = (a.to_u64() << 32u64) | neighbor.to_u64()
+                    if point_id.lookup(key) is .Some(existing) {
+                        existing
+                    } else {
+                        let new_id = insts.len().to_u32()
+                        insts.push(mbv_inst_vertex_point(a, neighbor, width))
+                        point_id.insert(key, new_id)
+                        new_id
+                    }
+                } else {
+                    let inst = mbv_inst_vertex_point(a, prev, width)
+                    inst.b0 = next
+                    inst.t = s.to_f32() / segments.to_f32()
+                    let new_id = insts.len().to_u32()
+                    insts.push(inst)
+                    new_id
+                }
+                poly.push(id)
+                s = s + 1u32
+            }
+            i = i + 1u64
+        }
+        faces_out.push(poly)
+        face_src.push(fi.to_u32())
+        fi = fi + 1u64
+    }
+    mbv_cap(mut faces_out, mut face_src)?
+    mbv_Build { insts: insts, faces: faces_out, src: face_src }
+}
+
+priv fn mbv_inset_cpu(prev: Vec3, cur: Vec3, next: Vec3, width: f32) -> Vec3 {
+    let e_in = cur.sub(prev)
+    let e_out = next.sub(cur)
+    let face_n = e_in.cross(e_out)
+    let fn_len = face_n.length()
+    if fn_len < 1.0e-8f32 {
+        return cur
+    }
+    let unit_n = face_n.div_scalar(fn_len)
+    let l1 = e_in.length()
+    let l2 = e_out.length()
+    if l1 < 1.0e-8f32 || l2 < 1.0e-8f32 {
+        return cur
+    }
+    let d1 = e_in.div_scalar(l1)
+    let d2 = e_out.div_scalar(l2)
+    let n1 = unit_n.cross(d1).normalize()
+    let n2 = unit_n.cross(d2).normalize()
+    let p1 = cur.add(n1.scale(width))
+    let p2 = cur.add(n2.scale(width))
+    let denom = d1.cross(d2).dot(unit_n)
+    let out = cur
+    if std.f32.abs(denom) > 1.0e-6f32 {
+        let tval = p2.sub(p1).cross(d2).dot(unit_n) / denom
+        out = p1.add(d1.scale(tval))
+    } else {
+        out = cur.add(n1.add(n2).scale(width))
+    }
+    let delta = out.sub(cur)
+    let max_len = std.f32.max(width * 4.0f32, 1.0e-6f32)
+    let dl = delta.length()
+    if dl > max_len {
+        out = cur.add(delta.scale(max_len / dl))
+    }
+    out
+}
+
+priv fn mbv_eval_edge_pos(inst: mbv_Inst, src: [Vec4]) -> Vec4 {
+    let pa = mbv_inset_cpu(
+        src[inst.a0.to_u64()].truncate(),
+        src[inst.a1.to_u64()].truncate(),
+        src[inst.a2.to_u64()].truncate(),
+        inst.w
+    )
+    let p = pa
+    if inst.b0 != mbv_NONE_INDEX {
+        let pb = mbv_inset_cpu(
+            src[inst.b0.to_u64()].truncate(),
+            src[inst.b1.to_u64()].truncate(),
+            src[inst.b2.to_u64()].truncate(),
+            inst.w
+        )
+        let ctrl = src[inst.a1.to_u64()].truncate()
+        p = pa.lerp(ctrl, inst.t).lerp(ctrl.lerp(pb, inst.t), inst.t)
+    }
+    Vec4.new(p.x, p.y, p.z, 1.0f32)
+}
+
+priv fn mbv_eval_vertex_pos(inst: mbv_Inst, src: [Vec4]) -> Vec4 {
+    let a = src[inst.a0.to_u64()].truncate()
+    let b = src[inst.a1.to_u64()].truncate()
+    let d = b.sub(a)
+    let len = d.length()
+    let f = if len > 1.0e-7f32 {
+        std.f32.min(std.f32.max(inst.w / len, 0.0f32), 0.45f32)
+    } else {
+        0.0f32
+    }
+    let p = a.add(d.scale(f))
+    if inst.b0 != mbv_NONE_INDEX {
+        let delta = src[inst.b0.to_u64()].truncate().sub(a)
+        let dl = std.f32.max(delta.length(), 1.0e-7f32)
+        let end = a.add(delta.scale(std.f32.min(inst.w / dl, 0.45f32)))
+        p = p.lerp(a, inst.t).lerp(a.lerp(end, inst.t), inst.t)
+    }
+    Vec4.new(p.x, p.y, p.z, 1.0f32)
+}
+
+priv fn mbv_lerp2(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    a.add(b.sub(a).scale(t))
+}
+
+priv fn mbv_eval_edge_uv(inst: mbv_Inst, uv: [Vec2]) -> Vec2 {
+    let base = uv[inst.a1.to_u64()]
+    if inst.b0 != mbv_NONE_INDEX {
+        let other = uv[inst.b1.to_u64()]
+        base.add(other.sub(base).scale(inst.t))
+    } else {
+        base
+    }
+}
+
+priv fn mbv_eval_vertex_uv(inst: mbv_Inst, pos: [Vec4], uv: [Vec2]) -> Vec2 {
+    let a3 = pos[inst.a0.to_u64()].truncate()
+    let b3 = pos[inst.a1.to_u64()].truncate()
+    let len = b3.sub(a3).length()
+    let f = if len > 1.0e-7f32 {
+        std.f32.min(std.f32.max(inst.w / len, 0.0f32), 0.45f32)
+    } else {
+        0.0f32
+    }
+    let a = uv[inst.a0.to_u64()]
+    let b = uv[inst.a1.to_u64()]
+    let start = a.add(b.sub(a).scale(f))
+    if inst.b0 == mbv_NONE_INDEX {
+        return start
+    }
+    let dl = std.f32.max(pos[inst.b0.to_u64()].truncate().sub(a3).length(), 1.0e-7f32)
+    let end = mbv_lerp2(a, uv[inst.b0.to_u64()], std.f32.min(inst.w / dl, 0.45f32))
+    let inner = mbv_lerp2(start, a, inst.t)
+    let tail = mbv_lerp2(a, end, inst.t)
+    mbv_lerp2(inner, tail, inst.t)
+}
+
+priv fn mbv_eval_gpu(
+    mut e: Engine,
+    m: Mesh,
+    insts: [mbv_Inst],
+    orig_n: u64,
+    mode: BevelMode,
+) -> (Buf, Buf) needs { graphics.gpu.Gpu } fails { Error } {
+    let n = insts.len()
+    let inst_count = check_size(n)?
+    let src_verts = check_size(orig_n)?
+    let words: Vec<u32> = Vec.with_capacity(n * 10u64)
+    let ii = 0u64
+    while ii < n {
+        let inst = insts[ii]
+        words.push(inst.a0)
+        words.push(inst.a1)
+        words.push(inst.a2)
+        words.push(inst.b0)
+        words.push(inst.b1)
+        words.push(inst.b2)
+        words.push(std.f32.to_bits(inst.t))
+        words.push(std.f32.to_bits(inst.w))
+        words.push(inst.p0)
+        words.push(inst.p1)
+        ii = ii + 1u64
+    }
+    let inst_buf = e.upload_u32(words.view_of())?
+    defer { e.release(inst_buf) }
+    let positions = e.alloc(n, 4u32)?
+    let pos_kind = if mode is .Edges {
+        KernelId.BevelEdgePos
+    } else {
+        KernelId.BevelVertexPos
+    }
+    e.dispatch(
+        pos_kind,
+        n,
+        [
+            BufBind.ro_f32(0u32, m.positions.clone())
+            BufBind.ro_u32(0u32, inst_buf.clone())
+            BufBind.rw_f32(0u32, positions.clone())
+        ],
+        [inst_count, 0u32, src_verts, 0u32],
+    )?
+    let uvs = e.alloc(n, 2u32)?
+    if mode is .Edges {
+        e.dispatch(
+            KernelId.BevelEdgeUv,
+            n,
+            [
+                BufBind.ro_f32(1u32, m.uvs.clone())
+                BufBind.ro_u32(0u32, inst_buf.clone())
+                BufBind.rw_f32(0u32, uvs.clone())
+            ],
+            [inst_count, 0u32, src_verts, 0u32],
+        )?
+    } else {
+        e.dispatch(
+            KernelId.BevelVertexUv,
+            n,
+            [
+                BufBind.ro_f32(0u32, m.positions.clone())
+                BufBind.ro_f32(1u32, m.uvs.clone())
+                BufBind.ro_u32(0u32, inst_buf.clone())
+                BufBind.rw_f32(0u32, uvs.clone())
+            ],
+            [inst_count, 0u32, src_verts, 0u32],
+        )?
+    }
+    (positions, uvs)
+}
+
+priv fn mbv_eval_cpu(
+    mut e: Engine,
+    m: Mesh,
+    insts: [mbv_Inst],
+    mode: BevelMode,
+) -> (Buf, Buf) needs { graphics.gpu.Gpu } fails { Error } {
+    let src_pos = m.positions.cpu_vec4()?
+    let src_uv = m.uvs.cpu_vec2()?
+    let n = insts.len()
+    let pos: Vec<Vec4> = Vec.with_capacity(n)
+    let uvs_out: Vec<Vec2> = Vec.with_capacity(n)
+    if mode is .Edges {
+        let ii = 0u64
+        while ii < n {
+            let inst = insts[ii]
+            pos.push(mbv_eval_edge_pos(inst, src_pos.view_of()))
+            uvs_out.push(mbv_eval_edge_uv(inst, src_uv.view_of()))
+            ii = ii + 1u64
+        }
+    } else {
+        let ii = 0u64
+        while ii < n {
+            let inst = insts[ii]
+            pos.push(mbv_eval_vertex_pos(inst, src_pos.view_of()))
+            uvs_out.push(mbv_eval_vertex_uv(inst, src_pos.view_of(), src_uv.view_of()))
+            ii = ii + 1u64
+        }
+    }
+    let pbuf = e.upload_vec4(pos.view_of())?
+    let ubuf = e.upload_vec2(uvs_out.view_of())?
+    (pbuf, ubuf)
+}
+
+pub fn Bevel.apply(op: Bevel, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if !(std.f32.is_finite(op.width) && op.width > 0.0f32) {
+        fail err("bevel width must be finite and positive")
+    }
+    if !(op.segments >= 1u32 && op.segments <= 1000u32) {
+        fail err("bevel segments must be between 1 and 1000")
+    }
+
+    let orig_n = m.vertex_count()
+    let face_count = m.topology.face_count()
+    if orig_n == 0u64 || face_count == 0u64 {
+        return m.clone()
+    }
+
+    if m.uvs.len() != orig_n {
+        fail err("bevel requires a full-length uv buffer")
+    }
+    if !(m.materials.len() == face_count && m.smooth.len() == face_count) {
+        fail err("bevel requires per-face material and smooth buffers")
+    }
+
+    let faces: Vec<Vec<u32>> = Vec.with_capacity(face_count)
+    let fi = 0u64
+    while fi < face_count {
+        faces.push(m.topology.face(fi).to_vec())
+        fi = fi + 1u64
+    }
+    if faces.len() != face_count {
+        fail err("inconsistent topology")
+    }
+    let fci = 0u64
+    while fci < faces.len() {
+        let face = faces[fci].view_of()
+        if face.len() < 3u64 {
+            fail err("bevel requires faces with at least three vertices")
+        }
+        let k = 0u64
+        while k < face.len() {
+            if face[k].to_u64() >= orig_n {
+                fail err("bevel topology index out of range")
+            }
+            k = k + 1u64
+        }
+        fci = fci + 1u64
+    }
+
+    let size_mul = chk_mul_u64(m.topology.indices.len(), op.segments.to_u64() + 1u64, "bevel index count overflow")?
+    let _ = check_size(size_mul)?
+
+    let built = if op.mode is .Edges {
+        mbv_build_edge_mode(faces, orig_n, op.width, op.segments)?
+    } else {
+        mbv_build_vertex_mode(faces, op.width, op.segments)?
+    }
+    let insts = built.insts
+    let faces_out = built.faces
+    let face_src = built.src
+
+    if insts.is_empty() || faces_out.is_empty() {
+        fail err("bevel produced no geometry")
+    }
+    let _ = check_size(insts.len())?
+
+    let total_indices = 0u64
+    let fwi = 0u64
+    while fwi < faces_out.len() {
+        let flen = faces_out[fwi].len()
+        if flen > std.u64.MAX - total_indices {
+            fail err("bevel topology index count overflow")
+        }
+        total_indices = total_indices + flen
+        fwi = fwi + 1u64
+    }
+    let _ = check_size(total_indices)?
+
+    let pair = if e.is_gpu() {
+        mbv_eval_gpu(mut e, m, insts.view_of(), orig_n, op.mode)?
+    } else {
+        mbv_eval_cpu(mut e, m, insts.view_of(), op.mode)?
+    }
+    let (positions, uvs) = pair
+
+    let topo = Topology.empty()
+    let ti = 0u64
+    while ti < faces_out.len() {
+        let face = faces_out[ti].view_of()
+        topo.push(face)?
+        ti = ti + 1u64
+    }
+    let materials = gather(mut e, m.materials, face_src.view_of())?
+    let smooth = gather(mut e, m.smooth, face_src.view_of())?
+    Mesh.from_parts(mut e, move positions, move uvs, move topo, move materials, move smooth)?
+}
+
+pub fn Bevel.apply_cpu(op: Bevel, m: Mesh) -> Mesh fails { Error } {
+    provide { graphics.gpu.Gpu.Sim } {
+        let e = Engine.cpu()
+        defer e.destroy()
+        op.apply(mut e, m)?
+    }
+}

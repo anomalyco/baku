@@ -154,7 +154,7 @@ trap cleanup EXIT
 
 if [[ "$skip_blood" -eq 0 ]]; then
   pinned_blood_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/tools/blood-toolchain.toml" 2>/dev/null | head -n 1)"
-  pinned_blood_ver="${pinned_blood_ver:-0.0.28}"
+  pinned_blood_ver="${pinned_blood_ver:-0.0.30}"
   if [[ -z "$blood_bin" ]]; then
     if [[ -x "$HOME/.local/share/blood-$pinned_blood_ver/blood" ]]; then
       blood_bin="$HOME/.local/share/blood-$pinned_blood_ver/blood"
@@ -184,7 +184,7 @@ if [[ "$skip_blood" -eq 0 ]]; then
       done
     fi
     if [[ -n "$real_cc" ]]; then
-      # Blood 0.0.28 rejects $ORIGIN in package.blood ld_flags. Inject the
+      # Blood 0.0.30 rejects $ORIGIN in package.blood ld_flags. Inject the
       # relative DT_RUNPATH at link time so staged binaries resolve
       # ../lib/libba_ffi.so from any working directory without requiring
       # patchelf or LD_LIBRARY_PATH, and without post-strip ELF relocation.

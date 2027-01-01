@@ -1,0 +1,614 @@
+namespace ba_imaging.texture
+
+// Local, CPU-only swatch rectification, illumination separation and UV baking.
+// RGB inputs and albedo are sRGB; masks, tangent normals and scalars are data.
+// Port of crates/ba-imaging/src/texture/mod.rs.
+
+@derive(Eq)
+pub struct GrayImage {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<u8>
+}
+
+pub fn GrayImage.new(width: u32, height: u32) -> GrayImage fails { ba_imaging.Error } {
+    let n = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    GrayImage { width, height, data: Vec.filled(n, 0u8) }
+}
+
+pub fn GrayImage.from_raw(width: u32, height: u32, move data: Vec<u8>) -> GrayImage fails { ba_imaging.Error } {
+    let n = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    if data.len() != n {
+        fail ba_imaging.err("gray buffer length ${data.len()} does not match ${width}x${height}")
+    }
+    GrayImage { width, height, data }
+}
+
+pub fn GrayImage.dimensions(g: GrayImage) -> (u32, u32) {
+    (g.width, g.height)
+}
+
+pub fn GrayImage.as_raw(g: GrayImage) -> [u8] {
+    g.data.view_of()
+}
+
+/// Decoded RGBA8 image with its EXIF orientation already applied.
+pub struct Decoded {
+    pub image: ba_imaging.RgbaImage
+    pub exif_orientation: u8
+}
+
+priv fn tmod_bytes_eq(b: [u8], at: u64, pat: [u8]) -> bool {
+    if at > b.len() || pat.len() > b.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat.len() {
+        if b[at + i] != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tmod_read_u16(b: [u8], at: u64, big: bool) -> u16 {
+    if big { ba_imaging.read_u16_be(b, at) } else { ba_imaging.read_u16_le(b, at) }
+}
+
+priv fn tmod_read_u32(b: [u8], at: u64, big: bool) -> u32 {
+    if big { ba_imaging.read_u32_be(b, at) } else { ba_imaging.read_u32_le(b, at) }
+}
+
+// Parse the Orientation tag (0x0112) from a TIFF/EXIF IFD block.
+priv fn tmod_orientation_from_tiff(t: [u8]) -> u8 {
+    if t.len() < 8u64 {
+        return 1u8
+    }
+    let big: bool = if t[0] == 0x4du8 && t[1] == 0x4du8 {
+        true
+    } else if t[0] == 0x49u8 && t[1] == 0x49u8 {
+        false
+    } else {
+        return 1u8
+    }
+    let magic = tmod_read_u16(t, 2u64, big)
+    if magic != 42u16 {
+        return 1u8
+    }
+    let off = tmod_read_u32(t, 4u64, big).to_u64()
+    if off > t.len() {
+        return 1u8
+    }
+    if off + 2u64 > t.len() {
+        return 1u8
+    }
+    let count = tmod_read_u16(t, off, big).to_u64()
+    let k: u64 = 0u64
+    while k < count {
+        let e = off + 2u64 + k * 12u64
+        if e + 12u64 > t.len() {
+            return 1u8
+        }
+        let tag = tmod_read_u16(t, e, big)
+        if tag == 0x0112u16 {
+            let ty = tmod_read_u16(t, e + 2u64, big)
+            let cnt = tmod_read_u32(t, e + 4u64, big)
+            if ty == 3u16 && cnt >= 1u32 {
+                let val = tmod_read_u16(t, e + 8u64, big)
+                if val >= 1u16 && val <= 8u16 {
+                    return val.to_u8()
+                }
+            }
+            return 1u8
+        }
+        k += 1u64
+    }
+    1u8
+}
+
+priv fn tmod_orientation_from_png(b: [u8]) -> u8 {
+    let p: u64 = 8u64
+    while p + 8u64 <= b.len() {
+        let clen = ba_imaging.read_u32_be(b, p).to_u64()
+        let rem = b.len() - p - 8u64
+        if clen > rem || rem - clen < 4u64 {
+            return 1u8
+        }
+        if tmod_bytes_eq(b, p + 4u64, b"eXIf") {
+            let start = p + 8u64
+            let end = start + clen
+            let s = start
+            if clen >= 6u64 && tmod_bytes_eq(b, start, b"Exif\x00\x00") {
+                s = start + 6u64
+            }
+            return tmod_orientation_from_tiff(b[s..end])
+        }
+        if tmod_bytes_eq(b, p + 4u64, b"IEND") {
+            break
+        }
+        p = p + 8u64 + clen + 4u64
+    }
+    1u8
+}
+
+priv fn tmod_orientation_from_jpeg(b: [u8]) -> u8 {
+    if b.len() < 2u64 || b[0] != 0xffu8 || b[1] != 0xd8u8 {
+        return 1u8
+    }
+    let p: u64 = 2u64
+    while p + 1u64 < b.len() {
+        if b[p] != 0xffu8 {
+            p += 1u64
+            continue
+        }
+        while p < b.len() && b[p] == 0xffu8 {
+            p += 1u64
+        }
+        if p >= b.len() {
+            break
+        }
+        let marker = b[p]
+        p += 1u64
+        if marker == 0xd9u8 || marker == 0xdau8 {
+            break
+        }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
+            continue
+        }
+        if p + 2u64 > b.len() {
+            break
+        }
+        let seglen = ba_imaging.read_u16_be(b, p).to_u64()
+        if seglen < 2u64 || p + seglen > b.len() {
+            break
+        }
+        let payload_start = p + 2u64
+        let payload_len = seglen - 2u64
+        if marker == 0xe1u8 && payload_len >= 6u64 && tmod_bytes_eq(b, payload_start, b"Exif\x00\x00") {
+            let s = payload_start + 6u64
+            let end = payload_start + payload_len
+            return tmod_orientation_from_tiff(b[s..end])
+        }
+        p = p + seglen
+    }
+    1u8
+}
+
+priv fn tmod_orientation_from_webp(b: [u8]) -> u8 {
+    if b.len() < 12u64 || !tmod_bytes_eq(b, 0u64, b"RIFF") || !tmod_bytes_eq(b, 8u64, b"WEBP") {
+        return 1u8
+    }
+    let p: u64 = 12u64
+    while p + 8u64 <= b.len() {
+        let size = ba_imaging.read_u32_le(b, p + 4u64).to_u64()
+        let rem = b.len() - p - 8u64
+        if size > rem {
+            break
+        }
+        if tmod_bytes_eq(b, p, b"EXIF") {
+            let start = p + 8u64
+            let end = start + size
+            let s = start
+            if size >= 6u64 && tmod_bytes_eq(b, start, b"Exif\x00\x00") {
+                s = start + 6u64
+            }
+            return tmod_orientation_from_tiff(b[s..end])
+        }
+        p = p + 8u64 + size + (size & 1u64)
+    }
+    1u8
+}
+
+priv fn tmod_exif_orientation(b: [u8]) -> u8 {
+    if b.len() >= 8u64 && tmod_bytes_eq(b, 0u64, b"\x89PNG\r\n\x1a\n") {
+        return tmod_orientation_from_png(b)
+    }
+    if b.len() >= 2u64 && b[0] == 0xffu8 && b[1] == 0xd8u8 {
+        return tmod_orientation_from_jpeg(b)
+    }
+    if b.len() >= 12u64 && tmod_bytes_eq(b, 0u64, b"RIFF") && tmod_bytes_eq(b, 8u64, b"WEBP") {
+        return tmod_orientation_from_webp(b)
+    }
+    if b.len() >= 8u64 && ((b[0] == 0x49u8 && b[1] == 0x49u8) || (b[0] == 0x4du8 && b[1] == 0x4du8)) {
+        return tmod_orientation_from_tiff(b)
+    }
+    1u8
+}
+
+priv fn tmod_apply_orientation(
+    width: u32,
+    height: u32,
+    move data: Vec<u8>,
+    orient: u8
+) -> ba_imaging.RgbaImage fails { ba_imaging.Error } {
+    if orient <= 1u8 || orient > 8u8 {
+        return ba_imaging.RgbaImage { width, height, data }
+    }
+    let rotated = orient >= 5u8
+    let new_w = if rotated { height } else { width }
+    let new_h = if rotated { width } else { height }
+    let n = ba_imaging.checked_mul3_u64(new_w.to_u64(), new_h.to_u64(), 4u64)?
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let wu = width.to_u64()
+    let nwu = new_w.to_u64()
+    let y: u32 = 0u32
+    while y < new_h {
+        let x: u32 = 0u32
+        while x < new_w {
+            let ox: u32 = 0u32
+            let oy: u32 = 0u32
+            if orient == 2u8 {
+                ox = width - 1u32 - x
+                oy = y
+            } else if orient == 3u8 {
+                ox = width - 1u32 - x
+                oy = height - 1u32 - y
+            } else if orient == 4u8 {
+                ox = x
+                oy = height - 1u32 - y
+            } else if orient == 5u8 {
+                ox = y
+                oy = x
+            } else if orient == 6u8 {
+                ox = y
+                oy = height - 1u32 - x
+            } else if orient == 7u8 {
+                ox = width - 1u32 - y
+                oy = height - 1u32 - x
+            } else {
+                ox = width - 1u32 - y
+                oy = x
+            }
+            let si = (oy.to_u64() * wu + ox.to_u64()) * 4u64
+            let di = (y.to_u64() * nwu + x.to_u64()) * 4u64
+            out[di] = data[si]
+            out[di + 1u64] = data[si + 1u64]
+            out[di + 2u64] = data[si + 2u64]
+            out[di + 3u64] = data[si + 3u64]
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbaImage { width: new_w, height: new_h, data: out }
+}
+
+pub fn load_oriented(path: str) -> Decoded needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail ba_imaging.io_err(e) }
+    decode_oriented(bytes)?
+}
+
+pub fn load(path: str) -> ba_imaging.RgbaImage needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let d = load_oriented(path)?
+    d.image
+}
+
+pub fn dimensions(bytes: [u8]) -> (u32, u32) fails { ba_imaging.Error } {
+    let d = ba_imaging.image_dimensions_from_bytes(bytes)?
+    let w = d.0
+    let h = d.1
+    if w == 0u32 || h == 0u32 {
+        fail ba_imaging.err("invalid image dimensions")
+    }
+    let product = ba_imaging.checked_mul_u64(w.to_u64(), h.to_u64())?
+    let total = ba_imaging.checked_mul_u64(product, 4u64)?
+    if total > (std.u64.MAX >> 1u64) {
+        fail ba_imaging.err("invalid image dimensions")
+    }
+    let orient = tmod_exif_orientation(bytes)
+    if orient >= 5u8 && orient <= 8u8 {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+priv fn tmod_exr_channel_u8(v: f32) -> u8 {
+    let clamped: f32 = if !(v < 1.0f32) {
+        1.0f32
+    } else if v < 0.0f32 {
+        0.0f32
+    } else {
+        v
+    }
+    std.f32.round(clamped * 255.0f32).to_u8()
+}
+
+pub fn decode_oriented(bytes: [u8]) -> Decoded fails { ba_imaging.Error } {
+    let decoded_dims = dimensions(bytes)?
+    let ddw = decoded_dims.0
+    let ddh = decoded_dims.1
+    if ddw == 0u32 || ddh == 0u32 {
+        fail ba_imaging.err("invalid image dimensions")
+    }
+    let orient = tmod_exif_orientation(bytes)
+    if ba_imaging.exr_io.is_exr_bytes(bytes) {
+        let exr = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, .None)?
+        if exr.width == 0u32 || exr.height == 0u32 {
+            fail ba_imaging.err("invalid image dimensions")
+        }
+        let product = ba_imaging.checked_mul_u64(exr.width.to_u64(), exr.height.to_u64())?
+        let total = ba_imaging.checked_mul_u64(product, 4u64)?
+        if total > (std.u64.MAX >> 1u64) || exr.pixels.len() != product {
+            fail ba_imaging.err("invalid image dimensions")
+        }
+        let rgba = Vec.with_capacity<u8>(total)
+        let i: u64 = 0u64
+        while i < product {
+            let p = exr.pixels[i]
+            rgba.push(tmod_exr_channel_u8(p[0]))
+            rgba.push(tmod_exr_channel_u8(p[1]))
+            rgba.push(tmod_exr_channel_u8(p[2]))
+            rgba.push(tmod_exr_channel_u8(p[3]))
+            i = i + 1u64
+        }
+        let image = tmod_apply_orientation(exr.width, exr.height, rgba, orient)?
+        return Decoded { image, exif_orientation: orient }
+    }
+    let (w, h, rgba) = ba_imaging.decode_rgba8(bytes)?
+    if w == 0u32 || h == 0u32 {
+        fail ba_imaging.err("invalid image dimensions")
+    }
+    let product = ba_imaging.checked_mul_u64(w.to_u64(), h.to_u64())?
+    let total = ba_imaging.checked_mul_u64(product, 4u64)?
+    if total > (std.u64.MAX >> 1u64) {
+        fail ba_imaging.err("invalid image dimensions")
+    }
+    let image = tmod_apply_orientation(w, h, rgba, orient)?
+    Decoded { image, exif_orientation: orient }
+}
+
+pub fn decode(bytes: [u8]) -> ba_imaging.RgbaImage fails { ba_imaging.Error } {
+    let d = decode_oriented(bytes)?
+    d.image
+}
+
+priv fn tmod_luma_clamp_u8(v: f32) -> u8 {
+    let scaled = std.f32.round(v * 255.0f32)
+    if !(scaled > 0.0f32) {
+        0u8
+    } else if scaled >= 255.0f32 {
+        255u8
+    } else {
+        scaled.to_u8()
+    }
+}
+
+priv fn tmod_luma_u8_channels(r: u8, g: u8, b: u8) -> u8 {
+    let inv: f32 = 1.0f32 / 255.0f32
+    let l0 = 0.2126f32 * (r.to_f32() * inv)
+    let l1 = l0 + 0.7152f32 * (g.to_f32() * inv)
+    let l2 = l1 + 0.0722f32 * (b.to_f32() * inv)
+    tmod_luma_clamp_u8(l2)
+}
+
+priv fn tmod_luma_u16_channels(r: u16, g: u16, b: u16) -> u8 {
+    let inv: f32 = 1.0f32 / 65535.0f32
+    let l0 = 0.2126f32 * (r.to_f32() * inv)
+    let l1 = l0 + 0.7152f32 * (g.to_f32() * inv)
+    let l2 = l1 + 0.0722f32 * (b.to_f32() * inv)
+    tmod_luma_clamp_u8(l2)
+}
+
+priv fn tmod_luma_f32_channels(r: f32, g: f32, b: f32) -> u8 {
+    let l0 = 0.2126f32 * r
+    let l1 = l0 + 0.7152f32 * g
+    let l2 = l1 + 0.0722f32 * b
+    tmod_luma_clamp_u8(l2)
+}
+
+priv fn tmod_u16_luma8(v: u16) -> u8 {
+    ((v.to_u64() + 128u64) / 257u64).to_u8()
+}
+
+priv fn tmod_apply_orientation_gray(
+    width: u32,
+    height: u32,
+    move data: Vec<u8>,
+    orient: u8
+) -> GrayImage fails { ba_imaging.Error } {
+    if orient <= 1u8 || orient > 8u8 {
+        return GrayImage { width, height, data }
+    }
+    let rotated = orient >= 5u8
+    let new_w = if rotated { height } else { width }
+    let new_h = if rotated { width } else { height }
+    let n = ba_imaging.checked_mul_u64(new_w.to_u64(), new_h.to_u64())?
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let wu = width.to_u64()
+    let nwu = new_w.to_u64()
+    let y: u32 = 0u32
+    while y < new_h {
+        let x: u32 = 0u32
+        while x < new_w {
+            let ox: u32 = 0u32
+            let oy: u32 = 0u32
+            if orient == 2u8 {
+                ox = width - 1u32 - x
+                oy = y
+            } else if orient == 3u8 {
+                ox = width - 1u32 - x
+                oy = height - 1u32 - y
+            } else if orient == 4u8 {
+                ox = x
+                oy = height - 1u32 - y
+            } else if orient == 5u8 {
+                ox = y
+                oy = x
+            } else if orient == 6u8 {
+                ox = y
+                oy = height - 1u32 - x
+            } else if orient == 7u8 {
+                ox = width - 1u32 - y
+                oy = height - 1u32 - x
+            } else {
+                ox = width - 1u32 - y
+                oy = x
+            }
+            out[y.to_u64() * nwu + x.to_u64()] = data[oy.to_u64() * wu + ox.to_u64()]
+            x += 1u32
+        }
+        y += 1u32
+    }
+    GrayImage { width: new_w, height: new_h, data: out }
+}
+
+pub fn decode_luma(bytes: [u8], expected: (u32, u32)) -> GrayImage fails { ba_imaging.Error } {
+    let d = dimensions(bytes)?
+    let dw = d.0
+    let dh = d.1
+    if dw != expected.0 || dh != expected.1 {
+        fail ba_imaging.err("mask dimensions must match")
+    }
+    let orient = tmod_exif_orientation(bytes)
+    if ba_imaging.exr_io.is_exr_bytes(bytes) {
+        let exr = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, .None)?
+        let count = ba_imaging.checked_mul_u64(exr.width.to_u64(), exr.height.to_u64())?
+        if exr.pixels.len() != count {
+            fail ba_imaging.err("invalid image dimensions")
+        }
+        let data = Vec.with_capacity<u8>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let p = exr.pixels[i]
+            data.push(tmod_luma_f32_channels(p[0], p[1], p[2]))
+            i += 1u64
+        }
+        return tmod_apply_orientation_gray(exr.width, exr.height, data, orient)?
+    }
+    let img = ba_imaging.decode_image(bytes)?
+    if img.width == 0u32 || img.height == 0u32 {
+        fail ba_imaging.err("invalid image dimensions")
+    }
+    let count = ba_imaging.checked_mul_u64(img.width.to_u64(), img.height.to_u64())?
+    let rgba_len = ba_imaging.checked_mul_u64(count, 4u64)?
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let kind = img.kind
+    if kind == ba_imaging.DecodedKind.Luma16 || kind == ba_imaging.DecodedKind.LumaA16 {
+        let .Some(rgba16) = img.rgba16 else { fail ba_imaging.err("missing 16-bit samples") }
+        if rgba16.len() < rgba_len {
+            fail ba_imaging.err("invalid image buffer length")
+        }
+        let i: u64 = 0u64
+        while i < count {
+            out.push(tmod_u16_luma8(rgba16[i * 4u64]))
+            i += 1u64
+        }
+    } else if kind == ba_imaging.DecodedKind.Rgb16 || kind == ba_imaging.DecodedKind.Rgba16 {
+        let .Some(rgba16) = img.rgba16 else { fail ba_imaging.err("missing 16-bit samples") }
+        if rgba16.len() < rgba_len {
+            fail ba_imaging.err("invalid image buffer length")
+        }
+        let i: u64 = 0u64
+        while i < count {
+            let base = i * 4u64
+            out.push(tmod_luma_u16_channels(rgba16[base], rgba16[base + 1u64], rgba16[base + 2u64]))
+            i += 1u64
+        }
+    } else if kind == ba_imaging.DecodedKind.Luma8 || kind == ba_imaging.DecodedKind.LumaA8 {
+        if img.rgba8.len() < rgba_len {
+            fail ba_imaging.err("invalid image buffer length")
+        }
+        let i: u64 = 0u64
+        while i < count {
+            out.push(img.rgba8[i * 4u64])
+            i += 1u64
+        }
+    } else {
+        if img.rgba8.len() < rgba_len {
+            fail ba_imaging.err("invalid image buffer length")
+        }
+        let i: u64 = 0u64
+        while i < count {
+            let base = i * 4u64
+            out.push(tmod_luma_u8_channels(img.rgba8[base], img.rgba8[base + 1u64], img.rgba8[base + 2u64]))
+            i += 1u64
+        }
+    }
+    tmod_apply_orientation_gray(img.width, img.height, out, orient)?
+}
+
+/// Alpha-weighted mean sRGB albedo in 0..=1 over visible pixels (alpha > 0).
+pub fn mean_srgb(image: ba_imaging.RgbaImage) -> [f64; 3] {
+    let s0: f64 = 0.0f64
+    let s1: f64 = 0.0f64
+    let s2: f64 = 0.0f64
+    let weight: f64 = 0.0f64
+    let count = image.width.to_u64() * image.height.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let a8 = image.data[base + 3u64]
+        if a8 > 0u8 {
+            let a = a8.to_f64()
+            s0 += image.data[base].to_f64() * a
+            s1 += image.data[base + 1u64].to_f64() * a
+            s2 += image.data[base + 2u64].to_f64() * a
+            weight += a
+        }
+        i += 1u64
+    }
+    if weight == 0.0f64 {
+        return [0.0f64, 0.0f64, 0.0f64]
+    }
+    let inv = 1.0f64 / (weight * 255.0f64)
+    [s0 * inv, s1 * inv, s2 * inv]
+}
+
+priv fn tmod_encode_png(w: u32, h: u32, color: ba_imaging.PngColorType, bytes: [u8]) -> Vec<u8> fails { ba_imaging.Error } {
+    ba_imaging.png_encode_raw(
+        w,
+        h,
+        8u8,
+        color,
+        bytes,
+        ba_imaging.PngFilter.Sub,
+        ba_imaging.PngCompression.Fast,
+        false,
+    )?
+}
+
+/// Encode in parallel without touching the filesystem, for journalled command writes.
+pub fn png_maps(
+    image: ba_imaging.RgbaImage,
+    coverage: Option<GrayImage>,
+    pbr: bool,
+    periodic: bool
+) -> Vec<(str, Vec<u8>)> fails { ba_imaging.Error } {
+    let w = image.width
+    let h = image.height
+    if w == 0u32 || h == 0u32 {
+        fail ba_imaging.err("empty image")
+    }
+    let n = ba_imaging.checked_mul_u64(w.to_u64(), h.to_u64())?
+    let albedo_len = ba_imaging.checked_mul_u64(n, 4u64)?
+    if image.data.len() < albedo_len {
+        fail ba_imaging.err("RGBA buffer has ${image.data.len()} bytes for a ${w}x${h} image")
+    }
+    let maps: Option<Maps> = if pbr {
+        .Some(detail(image, periodic))
+    } else {
+        .None
+    }
+    let out: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    let albedo_bytes = tmod_encode_png(w, h, ba_imaging.PngColorType.Rgba, image.data[0..albedo_len])?
+    out.push(("albedo.png", albedo_bytes))
+    if coverage is .Some(c) {
+        if c.width != w || c.height != h || c.data.len() < n {
+            fail ba_imaging.err("coverage size mismatch")
+        }
+        let cov_bytes = tmod_encode_png(w, h, ba_imaging.PngColorType.Grey, c.data[0..n])?
+        out.push(("coverage.png", cov_bytes))
+    }
+    if maps is .Some(m) {
+        let normal_bytes = tmod_encode_png(w, h, ba_imaging.PngColorType.Rgb, m.normal.view_of())?
+        out.push(("normal.png", normal_bytes))
+        let height_bytes = tmod_encode_png(w, h, ba_imaging.PngColorType.Grey, m.height.view_of())?
+        out.push(("height.png", height_bytes))
+        let rough_bytes = tmod_encode_png(w, h, ba_imaging.PngColorType.Grey, m.roughness.view_of())?
+        out.push(("roughness.png", rough_bytes))
+        let cavity_bytes = tmod_encode_png(w, h, ba_imaging.PngColorType.Grey, m.cavity.view_of())?
+        out.push(("cavity.png", cavity_bytes))
+    }
+    out
+}

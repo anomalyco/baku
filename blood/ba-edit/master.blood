@@ -1,0 +1,284 @@
+namespace ba_edit.master
+
+// Offline, stereo-linked mastering. The detector runs ahead of the gain stage,
+// never delaying the presentation. Delivery is gated again after AAC.
+
+priv const MST_MS: u64 = 48u64
+priv const MST_LOOKAHEAD: u64 = 5u64
+
+pub struct Mastering {
+    pub loudness_lufs: Option<f64>,
+    pub true_peak_dbtp: Option<f64>,
+    pub gain_ratio: [u32; 2],
+    pub ceiling_mdbtp: i32,
+}
+
+pub fn Mastering.default() -> Mastering {
+    Mastering {
+        loudness_lufs: .None,
+        true_peak_dbtp: .None,
+        gain_ratio: [1u32, 1u32],
+        ceiling_mdbtp: -1000i32,
+    }
+}
+
+pub fn Mastering.ceiling(s: Mastering) -> f64 {
+    match s.true_peak_dbtp {
+        .Some(v) => v,
+        .None => s.ceiling_mdbtp.to_f64() / 1000.0f64,
+    }
+}
+
+pub fn Mastering.limiter(s: Mastering) -> bool {
+    s.loudness_lufs.is_some() || s.true_peak_dbtp.is_some()
+}
+
+// AAC is lossy: peaks can grow and integrated level can shift. Pin the
+// actual compensation used for a print so verify and seeking reproduce it.
+@derive(Copy)
+pub struct Calibration {
+    pub margin_db: f32,
+    pub offset_lu: f32,
+}
+
+pub fn Calibration.default() -> Calibration {
+    Calibration { margin_db: 0.0f32, offset_lu: 0.0f32 }
+}
+
+pub fn Calibration.to_json(c: Calibration) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("margin_db", ba_edit.j_f32(c.margin_db)))
+    pairs.push(("offset_lu", ba_edit.j_f32(c.offset_lu)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Calibration.from_json(v: std.json.Value) -> Calibration fails { ba_edit.Error } {
+    let margin: f32 = ba_edit.j_req_f32(v, "margin_db")?
+    let offset: f32 = ba_edit.j_req_f32(v, "offset_lu")?
+    Calibration { margin_db: margin, offset_lu: offset }
+}
+
+pub fn Calibration.adjust(
+    mut c: Calibration,
+    m: ba_edit.meter.Meter,
+    settings: Mastering,
+) -> bool fails { ba_edit.Error } {
+    let ceiling: f64 = Mastering.ceiling(settings)
+    let excess: f64 = match m.true_peak_dbtp {
+        .Some(p) => p - ceiling,
+        .None => 0.0f64,
+    }
+    let error: f64 = match settings.loudness_lufs {
+        .Some(target) => match m.lufs {
+            .Some(v) => target - v,
+            .None => fail ba_edit.err("AAC has no measurable integrated loudness"),
+        },
+        .None => 0.0f64,
+    }
+    if excess <= 0.0f64 && std.f64.abs(error) <= 0.2f64 {
+        return false
+    }
+    if !Mastering.limiter(settings) {
+        fail ba_edit.err("AAC true peak exceeds ${ceiling} dBTP; set mastering.true_peak_dbtp to enable limiting")
+    }
+    let margin_add: f32 = if excess > 0.0f64 {
+        excess.to_f32() + 0.35f32
+    } else {
+        0.0f32
+    }
+    c.margin_db = c.margin_db + margin_add
+    c.offset_lu = c.offset_lu + error.to_f32()
+    true
+}
+
+priv fn mst_ratio(db: f64) -> f64 {
+    std.f64.pow(10.0f64, db / 20.0f64)
+}
+
+priv fn mst_peaks(pcm: [f32]) -> Vec<f64> fails { ba_edit.Error } {
+    let detector = ba_edit.meter.EbuR128.new(2u32, 48000u32, false, true)?
+    let zeros: Vec<f32> = Vec.filled(2u64 * MST_MS, 0.0f32)
+    let peaks = Vec.new<f64>()
+    let chunk_start: u64 = 0u64
+    while chunk_start < pcm.len() {
+        let end: u64 = if pcm.len() - chunk_start < 2u64 * MST_MS {
+            pcm.len()
+        } else {
+            chunk_start + 2u64 * MST_MS
+        }
+        ba_edit.meter.EbuR128.add_frames_f32(mut detector, pcm[chunk_start..end])?
+        let p0: f64 = ba_edit.meter.EbuR128.prev_true_peak(detector, 0u32)?
+        let p1: f64 = ba_edit.meter.EbuR128.prev_true_peak(detector, 1u32)?
+        peaks.push(std.f64.max(p0, p1))
+        chunk_start = end
+    }
+    ba_edit.meter.EbuR128.add_frames_f32(mut detector, zeros.view_of())?
+    let q0: f64 = ba_edit.meter.EbuR128.prev_true_peak(detector, 0u32)?
+    let q1: f64 = ba_edit.meter.EbuR128.prev_true_peak(detector, 1u32)?
+    peaks.push(std.f64.max(q0, q1))
+    peaks
+}
+
+priv fn mst_limit(mut pcm: Vec<f32>, peaks: [f64], gain: f64, ceiling: f64) -> f64 {
+    let envelope: Vec<f64> = Vec.filled(peaks.len(), 1.0f64)
+    let i: u64 = 0u64
+    while i < peaks.len() {
+        let peak: f64 = peaks[i]
+        if peak * gain > ceiling {
+            let bound: f64 = ceiling / (peak * gain)
+            let start: u64 = if i > MST_LOOKAHEAD + 1u64 { i - (MST_LOOKAHEAD + 1u64) } else { 0u64 }
+            let end0: u64 = i + 3u64
+            let end: u64 = if end0 < envelope.len() { end0 } else { envelope.len() }
+            let j: u64 = start
+            while j < end {
+                let diff: u64 = if i > j + 1u64 { i - (j + 1u64) } else { 0u64 }
+                let ramp: f64 = diff.to_f64() / MST_LOOKAHEAD.to_f64()
+                let cand: f64 = bound + (1.0f64 - bound) * ramp
+                envelope[j] = std.f64.min(envelope[j], cand)
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let release: f64 = std.f64.exp(-1.0f64 / 60.0f64)
+    let from: f64 = envelope[0]
+    let min: f64 = from
+    let chunk_start: u64 = 0u64
+    let next_idx: u64 = 1u64
+    while chunk_start < pcm.len() && next_idx < envelope.len() {
+        let chunk_end: u64 = if pcm.len() - chunk_start < 2u64 * MST_MS {
+            pcm.len()
+        } else {
+            chunk_start + 2u64 * MST_MS
+        }
+        let next: f64 = envelope[next_idx]
+        let to: f64 = std.f64.min(next, 1.0f64 - (1.0f64 - from) * release)
+        min = std.f64.min(min, to)
+        let frames: u64 = (chunk_end - chunk_start) / 2u64
+        let fi: u64 = 0u64
+        while fi < frames {
+            let pos: f64 = from + ((to - from) * fi.to_f64()) / MST_MS.to_f64()
+            let g: f32 = (gain * pos).to_f32()
+            let base: u64 = chunk_start + 2u64 * fi
+            pcm[base] = pcm[base] * g
+            pcm[base + 1u64] = pcm[base + 1u64] * g
+            fi += 1u64
+        }
+        from = to
+        chunk_start = chunk_end
+        next_idx += 1u64
+    }
+    -20.0f64 * std.f64.log10(min)
+}
+
+pub struct Print {
+    pub meter: ba_edit.meter.Meter,
+    pub reduction_db: f64,
+    pub gain_db: Option<f64>,
+}
+
+priv fn mst_opt_debug(o: Option<f64>) -> str {
+    match o {
+        .Some(v) => "Some(${v})",
+        .None => "None",
+    }
+}
+
+pub fn process(
+    mut pcm: Vec<f32>,
+    settings: Mastering,
+    calibration: Calibration,
+) -> Print fails { ba_edit.Error } {
+    let num: u32 = settings.gain_ratio[0]
+    let den: u32 = settings.gain_ratio[1]
+    let master: f32 = num.to_f32() / den.to_f32()
+    if master != 1.0f32 {
+        let i: u64 = 0u64
+        while i < pcm.len() {
+            pcm[i] = pcm[i] * master
+            i += 1u64
+        }
+    }
+    let m = ba_edit.meter.measure(pcm.view_of())?
+    let trim: f64 = 20.0f64 * std.f64.log10(master.to_f64())
+    let ceiling: f64 = Mastering.ceiling(settings) - 0.5f64 - calibration.margin_db.to_f64()
+    if !Mastering.limiter(settings) {
+        let reduction_db: f64 = match m.true_peak_dbtp {
+            .Some(p) => std.f64.max(p - ceiling, 0.0f64),
+            .None => 0.0f64,
+        }
+        if reduction_db > 0.0f64 {
+            let gain: f32 = mst_ratio(-reduction_db).to_f32()
+            let i: u64 = 0u64
+            while i < pcm.len() {
+                pcm[i] = pcm[i] * gain
+                i += 1u64
+            }
+            m = ba_edit.meter.measure(pcm.view_of())?
+        }
+        let gain_db: Option<f64> = if std.f64.is_finite(trim) {
+            .Some(trim - reduction_db)
+        } else {
+            .None
+        }
+        return Print { meter: m, reduction_db: reduction_db, gain_db: gain_db }
+    }
+    let target: Option<f64> = match settings.loudness_lufs {
+        .Some(l) => .Some(l + calibration.offset_lu.to_f64()),
+        .None => .None,
+    }
+    let boost: f64 = match target {
+        .Some(l) => match m.lufs {
+            .Some(v) => l - v,
+            .None => fail ba_edit.err("loudness_lufs needs at least 400 ms and measurable, non-silent audio"),
+        },
+        .None => 0.0f64,
+    }
+    let input: Vec<f32> = pcm.clone()
+    let peaks: Vec<f64> = mst_peaks(input.view_of())?
+    let reduction_db: f64 = 0.0f64
+    let iteration: u64 = 0u64
+    while iteration < 10u64 {
+        let ci: u64 = 0u64
+        while ci < pcm.len() {
+            pcm[ci] = input[ci]
+            ci += 1u64
+        }
+        reduction_db = mst_limit(mut pcm, peaks.view_of(), mst_ratio(boost), mst_ratio(ceiling))
+        m = ba_edit.meter.measure(pcm.view_of())?
+        if target is .Some(want) {
+            let lufs_now: f64 = match m.lufs {
+                .Some(v) => v,
+                .None => fail ba_edit.err("limited audio below loudness gate"),
+            }
+            let error: f64 = want - lufs_now
+            if std.f64.abs(error) <= 0.04f64 || iteration == 9u64 {
+                break
+            }
+            boost += error
+        } else {
+            break
+        }
+        iteration += 1u64
+    }
+    let peak_ok: bool = match m.true_peak_dbtp {
+        .Some(p) => p <= Mastering.ceiling(settings),
+        .None => true,
+    }
+    let loud_ok: bool = match target {
+        .Some(l) => match m.lufs {
+            .Some(p) => std.f64.abs(p - l) <= 0.2f64,
+            .None => false,
+        },
+        .None => true,
+    }
+    if !(peak_ok && loud_ok) {
+        fail ba_edit.err("unreachable loudness/peak combination: measured ${mst_opt_debug(m.lufs)} LUFS, ${mst_opt_debug(m.true_peak_dbtp)} dBTP")
+    }
+    let gain_db: Option<f64> = if std.f64.is_finite(trim) {
+        .Some(trim + boost)
+    } else {
+        .None
+    }
+    Print { meter: m, reduction_db: reduction_db, gain_db: gain_db }
+}

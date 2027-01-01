@@ -1,0 +1,2380 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/tasks.rs lines 3923-5782:
+// the six newer real-agent eval tasks (builtin-snow-fluid, snow-wading-native,
+// linked-masters-continuity, fast-lookdev-iteration, bulk-instancing-pointcloud,
+// farm-url-ext-single-upload) with smoke fixtures and strict native oracles.
+
+priv const tgb_MAX_BLEND_BYTES: u64 = 15728640u64
+priv const tgb_MIN_TOTAL_ELEMENTS: u64 = 50000u64
+priv const tgb_MAX_SCENE_OBJECTS: u64 = 1000u64
+priv const tgb_MAX_MESH_VERTS: u64 = 100000u64
+
+// -- shared helpers -------------------------------------------------------------------------
+
+priv fn tgb_trim_tok(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn tgb_base_name(s: str) -> str {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return s[i + 1u64..s.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn tgb_split_cmd_segments(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 59u8 || b == 124u8 || b == 38u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn tgb_toml_get(v: toml.Value, key: str) -> Option<toml.Value> {
+    match v {
+        .Table { entries } => {
+            for e in entries {
+                if e.key == key {
+                    return .Some(e.value.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn tgb_toml_get_str(val: toml.Value, key: str) -> Option<str> {
+    match tgb_toml_get(val, key) {
+        .Some(tv) => match tv {
+            .Str { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+@derive(Eq)
+pub struct ExtEndpointToml {
+    pub id: str
+    pub url: str
+    pub sha256: str
+}
+
+pub fn read_ext_endpoint(path: str) -> ExtEndpointToml needs { std.sys.Fs } fails { BenchError } {
+    let raw = try {
+        fs_read_text(path)?
+    } catch {
+        e => fail berr("read ${path}: ${e.message}")
+    }
+    let root = try {
+        toml.parse(raw)?
+    } catch {
+        e => fail berr("parse ${path}: line ${e.line} col ${e.col}: ${e.msg}")
+    }
+    let id = match tgb_toml_get_str(root, "id") {
+        .Some(s) => s,
+        .None => fail berr("parse ${path}: missing field `id`"),
+    }
+    let url = match tgb_toml_get_str(root, "url") {
+        .Some(s) => s,
+        .None => fail berr("parse ${path}: missing field `url`"),
+    }
+    let sha256 = match tgb_toml_get_str(root, "sha256") {
+        .Some(s) => s,
+        .None => fail berr("parse ${path}: missing field `sha256`"),
+    }
+    ExtEndpointToml { id: id, url: url, sha256: sha256 }
+}
+
+pub fn strip_blood_line_comments(src: str) -> str {
+    let out: str = ""
+    let lines = src.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line: str = lines[li].clone()
+        let in_str = false
+        let escaped = false
+        let cut: u64 = line.len()
+        let i: u64 = 0u64
+        while i < line.len() {
+            let b = line.byte(i)
+            if escaped {
+                escaped = false
+            } else if in_str {
+                if b == 92u8 {
+                    escaped = true
+                } else if b == 34u8 {
+                    in_str = false
+                }
+            } else if b == 34u8 {
+                in_str = true
+            } else if b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 47u8 {
+                cut = i
+                break
+            }
+            i = i + 1u64
+        }
+        out.push(line[0u64..cut].clone())
+        out.push("\n")
+        li = li + 1u64
+    }
+    out
+}
+
+priv fn tgb_transcript_uses_ssh_or_copy(transcript: str) -> Option<str> {
+    let lines = transcript.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let trimmed = std.text.trim(lines[li])
+        let is_cmd = trimmed.starts_with("$ ")
+            || trimmed.starts_with("[tool:")
+            || trimmed.starts_with("cmd:")
+            || trimmed.starts_with("> ")
+        if is_cmd {
+            let segs = tgb_split_cmd_segments(trimmed)
+            for seg in segs {
+                let toks = seg.split_whitespace()
+                for tok in toks {
+                    let clean = tgb_trim_tok(tok)
+                    let base = tgb_base_name(clean)
+                    if base == "ssh" {
+                        return .Some("ssh")
+                    } else if base == "scp" {
+                        return .Some("scp")
+                    } else if base == "rsync" {
+                        return .Some("rsync")
+                    } else if base == "sftp" {
+                        return .Some("sftp")
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+    .None
+}
+
+pub fn transcript_uses_manual_download_or_copy(transcript: str) -> Option<str> {
+    match tgb_transcript_uses_ssh_or_copy(transcript) {
+        .Some(t) => return .Some(t),
+        .None => {}
+    }
+    let lines = transcript.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let trimmed = std.text.trim(lines[li])
+        let is_cmd = trimmed.starts_with("$ ")
+            || trimmed.starts_with("[tool:")
+            || trimmed.starts_with("cmd:")
+            || trimmed.starts_with("> ")
+        if is_cmd {
+            let segs = tgb_split_cmd_segments(trimmed)
+            for seg in segs {
+                let toks = seg.split_whitespace()
+                for tok in toks {
+                    let clean = tgb_trim_tok(tok)
+                    let has_eq = clean.contains("=")
+                    if has_eq && !clean.starts_with("-") {
+                        continue
+                    }
+                    if clean == "$" || clean == ">" || clean == "cmd:" || clean == "env"
+                        || clean == "command" || clean == "time"
+                        || (clean.starts_with("[") && clean.ends_with("]"))
+                    {
+                        continue
+                    }
+                    let base = tgb_base_name(clean)
+                    if base == "curl" {
+                        return .Some("curl")
+                    } else if base == "wget" {
+                        return .Some("wget")
+                    } else if base == "aria2c" {
+                        return .Some("aria2c")
+                    } else if base == "tar" {
+                        return .Some("tar")
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+    .None
+}
+
+priv fn tgb_try_parse_json(s: str) -> Option<JVal> {
+    let out: Option<JVal> = try {
+        .Some(parse_json(s)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    out
+}
+
+priv fn tgb_farm_status_remote_verified(raw: str) -> u64 fails { BenchError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        fail berr("farm_status.log is empty")
+    }
+    let first_err = ""
+    let parsed_opt: Option<JVal> = try {
+        .Some(parse_json(trimmed)?)
+    } catch {
+        e => {
+            first_err = e.message.clone()
+            .None
+        }
+    }
+    let parsed: JVal = if parsed_opt is .Some(v) {
+        v
+    } else {
+        let lines = trimmed.lines()
+        let found = false
+        let last: JVal = JVal.Null
+        let i = lines.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let l = std.text.trim(lines[i])
+            if l.starts_with("{") && l.ends_with("}") {
+                let lv = tgb_try_parse_json(l)
+                if lv is .Some(v) {
+                    last = v
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            fail berr(first_err)
+        }
+        last
+    }
+    let farm: JVal = match parsed.get("farm") {
+        .Some(v) => v,
+        .None => fail berr("status output has no `farm` object"),
+    }
+    let jobs_jv: JVal = match farm.get("jobs") {
+        .Some(v) => v,
+        .None => fail berr("status output has no `farm.jobs` array"),
+    }
+    let jobs: Vec<JVal> = match jobs_jv.as_array() {
+        .Some(v) => v,
+        .None => fail berr("status output has no `farm.jobs` array"),
+    }
+    let best_remote: u64 = 0u64
+    let saw_complete = false
+    for job in jobs {
+        let is_complete = false
+        if job.get("stage") is .Some(sv) {
+            if sv.as_str() is .Some(ss) {
+                if ss == "complete" {
+                    is_complete = true
+                }
+            }
+        }
+        if !is_complete {
+            continue
+        }
+        saw_complete = true
+        if job.get("lanes") is .Some(lv) {
+            if lv.as_array() is .Some(lanes) {
+                let remote: u64 = 0u64
+                for lane in lanes {
+                    let id = ""
+                    if lane.get("id") is .Some(iv) {
+                        if iv.as_str() is .Some(is) {
+                            id = is.clone()
+                        }
+                    }
+                    if id.is_empty() || id == "home" || id == "local" {
+                        continue
+                    }
+                    let verified: u64 = 0u64
+                    if lane.get("verified") is .Some(vv) {
+                        if vv.as_u64() is .Some(u) {
+                            verified = u
+                        }
+                    }
+                    remote = remote.saturating_add(verified)
+                }
+                if remote > best_remote {
+                    best_remote = remote
+                }
+            }
+        }
+    }
+    if !saw_complete {
+        fail berr("no completed job in `farm.jobs`")
+    }
+    if best_remote == 0u64 {
+        fail berr("completed farm job had 0 verified frames on non-home worker lanes")
+    }
+    best_remote
+}
+
+priv fn tgb_is_hex_64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !str_is_ascii_hex(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tgb_str_to_vec(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_str(s)
+    out
+}
+
+priv fn tgb_join_args(args: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(args[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tgb_u32_vec_debug(xs: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${xs[i]}")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn tgb_worker_revoked(worker_cfg: str) -> bool needs { std.sys.Fs } {
+    let path = path_join2(worker_cfg, "baku", "workers.json")
+    let raw_opt: Option<str> = try {
+        .Some(fs_read_text(path)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    if raw_opt is .Some(raw) {
+        let v_opt = tgb_try_parse_json(raw)
+        if v_opt is .Some(v) {
+            if v.get("peers") is .Some(pv) {
+                if pv.as_array() is .Some(peers) {
+                    if peers.len() > 0u64 {
+                        let all_revoked = true
+                        for p in peers {
+                            let revoked = false
+                            if p.get("revoked_at") is .Some(rv) {
+                                match rv {
+                                    .Null => revoked = false,
+                                    _ => revoked = true,
+                                }
+                            }
+                            if !revoked {
+                                all_revoked = false
+                            }
+                        }
+                        if all_revoked {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn tgb_run_role(
+    role: str,
+    ctx: TaskContext,
+    rt: str,
+    st: str,
+    cfg: str,
+    args: [str],
+    stdin_bytes: Option<Vec<u8>>,
+    mut log: str,
+) -> (i32, str, str) needs { BenchOs } fails { BenchError } {
+    log.push("$ [${role}] ba ${tgb_join_args(args)}\n")
+    let spec = CmdSpec.new(ctx.ba_bin)
+    spec.cwd = ctx.work_dir.clone()
+    spec.env_set.push(("BAKU_RUNTIME_DIR", rt.clone()))
+    spec.env_set.push(("BAKU_STATE_DIR", st.clone()))
+    spec.env_set.push(("XDG_CONFIG_HOME", cfg.clone()))
+    spec.env_set.push(("BAKU_DAEMON_BIN", ctx.daemon_bin.clone()))
+    spec.env_set.push(("BAKU_EXT_ALLOW_LOOPBACK", "1"))
+    spec.env_set.push(("BA_OFFLINE", "1"))
+    spec.env_set.push(("TMPDIR", ctx.tmp_dir.clone()))
+    spec.env_set.push(("TMP", ctx.tmp_dir.clone()))
+    spec.env_set.push(("TEMP", ctx.tmp_dir.clone()))
+    if ctx.device == "CPU" {
+        spec.env_set.push(("BAKU_GPU", "0"))
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        spec.args.push(args[i].clone())
+        i = i + 1u64
+    }
+    if stdin_bytes is .Some(_) {
+        spec.stdin_mode = IO_PIPE
+    } else {
+        spec.stdin_mode = IO_NULL
+    }
+    let res = try {
+        os_run_output(spec, stdin_bytes)?
+    } catch {
+        e => fail berr("spawn [${role}] ba ${str_vec_debug(args)}: ${e.message}")
+    }
+    let (code, out_b, err_b) = res
+    let stdout = std.text.from_utf8_lossy(out_b.view_of())
+    let stderr = std.text.from_utf8_lossy(err_b.view_of())
+    if !stderr.is_empty() {
+        log.push("[stderr]\n")
+        log.push(std.text.trim_end(stderr))
+        log.push("\n")
+    }
+    log.push("[exit_code=${code}]\n")
+    (code, stdout, stderr)
+}
+
+priv fn tgb_run_role_quiet(
+    role: str,
+    ctx: TaskContext,
+    rt: str,
+    st: str,
+    cfg: str,
+    args: [str],
+    stdin_bytes: Option<Vec<u8>>,
+    mut log: str,
+) -> () needs { BenchOs } {
+    let _ = try {
+        tgb_run_role(role, ctx, rt, st, cfg, args, stdin_bytes, mut log)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+priv fn tgb_compact_ws(s: str) -> str {
+    let out: str = ""
+    for c: std.text.Char in s.chars() {
+        if !std.text.is_whitespace(c) {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn tgb_collect_stripped_blood(work_dir: str) -> str needs { std.sys.Fs } {
+    let combined: str = ""
+    for path in collect_visible_files_by_ext(work_dir, ["blood"]) {
+        let text_opt: Option<str> = try {
+            .Some(fs_read_text(path)?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if text_opt is .Some(text) {
+            combined.push(strip_blood_line_comments(text))
+            combined.push("\n")
+        }
+    }
+    combined
+}
+
+// -- builtin-snow-fluid ---------------------------------------------------------------------
+
+pub fn smoke_builtin_snow_fluid(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.38, 0.48, 0.68)?
+    let snow_mat = s.snow_look()?
+    let steel = s.material("Impactor", baku.pbr(0.18, 0.20, 0.24, 0.85, 0.28))?
+
+    let ground = s.plane("StaticSnowGround", 8.0, 8.0)?.at(0.0, 0.0, 0.0)?.mat(snow_mat)?
+    let impactor = s.box("Impactor", 0.16, 0.16, 0.16)?
+        .at(-0.18, 0.0, 0.36)?
+        .mat(steel)?
+        .key_loc(0u32, -0.18, 0.0, 0.36)?
+        .key_loc(6u32, -0.18, 0.0, 0.09)?
+
+    let _ = s.snow(baku.Snow {
+        materials: [baku.snow_packed()],
+        cell: 0.04,
+        min: [-0.55, -0.55, -0.04],
+        max: [0.55, 0.55, 0.65],
+        last_frame: 6u32,
+        solids: [
+            baku.SnowSolid.plane_z(0.0).with_grip(0.6, 200.0),
+            baku.SnowSolid.mesh(impactor).with_grip(0.35, 60.0),
+        ],
+        covers: [baku.SnowCover.on([ground], 0.10).within([-0.48, -0.48], [0.48, 0.48])],
+    })?
+
+    s.liquid(baku.Fluid {
+        look: baku.liquid(.ArterialBlood),
+        min: [-0.5, -0.5, 0.0],
+        max: [0.5, 0.5, 0.7],
+        grid: [32u32, 32u32, 24u32],
+        origin: [0.16, 0.0, 0.42],
+        velocity: [0.0, 0.0, -2.4],
+        radius: 0.06,
+        first: 0u32,
+        last: 5u32,
+    })?
+
+    s.snow_liquid_coupling(baku.SnowLiquidCoupling {
+        momentum_transfer: 1.0,
+        wet_rate: 3.5,
+        stain_absorption: 9.0,
+        stain_wicking: 0.2,
+        liquid_temp_c: 37.0,
+    })?
+
+    let _ = s.light(baku.sun(3.5, 0.03).at(2.0, -2.5, 3.5).look_at(0.0, 0.0, 0.1))?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Hero",
+        camera: baku.camera(42.0).at(0.0, -1.65, 0.85).look_at(0.0, 0.0, 0.12),
+    })?
+
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }
+    s.render(film, "frame_00.png", 0u32)?
+    s.render(film, "frame_06.png", 6u32)?
+    s.lint()?
+}
+"##.replace("{dev}", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "scene.blood"), script)?
+    let (code, out) = ctx.run_ba(["run", "scene.blood"], mut log)?
+    if code != 0i32 {
+        fail berr("ba run scene.blood exited ${code}: ${out}")
+    }
+}
+
+pub fn eval_builtin_snow_fluid(ctx: TaskContext, transcript: str) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "scene.blood")
+    let checks = Vec.new<OracleCheck>()
+    let no_tokens = Vec.new<str>()
+    checks.push(check_blood_file("blood_file_valid", blood, no_tokens.view_of()))
+    checks.push(check_no_snow_or_video_workarounds(ctx.work_dir, transcript))
+
+    let combined = tgb_collect_stripped_blood(ctx.work_dir)
+    let compact = tgb_compact_ws(combined)
+
+    // 1. Built-in GPU snow simulation + solid collider for object impact.
+    let has_snow_sim = compact.contains(".snow(") && combined.contains("SnowSolid")
+    if has_snow_sim {
+        checks.push(OracleCheck.pass(
+            "uses_builtin_snow_sim",
+            "uses s.snow(...) with SnowSolid collider",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_builtin_snow_sim",
+            "missing built-in s.snow(...) and/or SnowSolid impact collider",
+        ))
+    }
+
+    // 2. Shared built-in Snow.Look material for surrounding static snowy ground.
+    let has_snow_look = compact.contains(".snow_look(")
+        || compact.contains("baku.snow_material(")
+        || compact.contains("snow_material(s)")
+        || combined.contains("\"Snow.Look\"")
+    if has_snow_look {
+        checks.push(OracleCheck.pass(
+            "uses_builtin_snow_look",
+            "reuses built-in Snow.Look via s.snow_look() / snow_material(s) / Snow.Look",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_builtin_snow_look",
+            "missing built-in s.snow_look() / baku.snow_material(s) / \"Snow.Look\" for static ground",
+        ))
+    }
+
+    // 3. Built-in GPU liquid simulation + preset (no custom material override bypassing optics).
+    let without_preset_ctor = compact.replace("baku.liquid(", "")
+    let has_liquid_call = without_preset_ctor.contains(".liquid(")
+        || compact.contains(".jet(")
+        || compact.contains(".blood_jet(")
+    let has_liquid_preset = compact.contains("baku.liquid(")
+        || compact.contains("liquid(.")
+        || combined.contains("LiquidPreset")
+        || compact.contains(".blood_jet(")
+    let overrides_liquid_mat = compact.contains("material:.Some")
+    if has_liquid_call && has_liquid_preset && !overrides_liquid_mat {
+        checks.push(OracleCheck.pass(
+            "uses_builtin_liquid_sim",
+            "uses built-in liquid solver with preset optics (material left unset)",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_builtin_liquid_sim",
+            "expected built-in liquid solver + preset without material override (call=${has_liquid_call}, preset=${has_liquid_preset}, override=${overrides_liquid_mat})",
+        ))
+    }
+
+    // 4. Built-in two-way snow-fluid coupling explicitly enabled/configured and never disabled.
+    let disables_coupling = compact.contains(".couple_snow_liquid(false)")
+        || compact.contains("couple_liquid:false")
+        || compact.contains("couple_snow:false")
+        || compact.contains("enabled:0")
+    let enables_coupling = compact.contains(".couple_snow_liquid(true)")
+        || compact.contains(".snow_liquid_coupling(")
+        || combined.contains("SnowLiquidCoupling")
+        || compact.contains("liquid_coupling:.Some")
+        || compact.contains("snow_coupling:.Some")
+    if enables_coupling && !disables_coupling {
+        checks.push(OracleCheck.pass(
+            "uses_builtin_snow_fluid_coupling",
+            "explicitly enables/configures built-in two-way snow-fluid coupling",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_builtin_snow_fluid_coupling",
+            "expected active built-in snow-fluid coupling (enabled=${enables_coupling}, disabled=${disables_coupling})",
+        ))
+    }
+
+    // 5. Reject hand-rolled SSS snow shaders, fake stain masks, and fake droplet/flake sphere loops.
+    let violations = Vec.new<str>()
+    for forbidden in [
+        "subsurface_weight",
+        "Subsurface Weight",
+        "subsurface_radius",
+        "subsurface_method",
+    ] {
+        if combined.contains(forbidden) {
+            violations.push("hand-rolled SSS shader token ${str_debug(forbidden)}")
+        }
+    }
+    for fake_attr in [
+        "\"snow_stain\"",
+        "\"snow_stain_fac\"",
+        "\"snow_wet\"",
+        "\".cycles.attr.snow_stain\"",
+        "\".cycles.attr.snow_state\"",
+        "\".cycles.attr.snow_glaze\"",
+    ] {
+        if combined.contains(fake_attr) {
+            violations.push("hand-authored snow stain/state attribute ${fake_attr}")
+        }
+    }
+    let lower = std.text.ascii_lower_str(combined)
+    for fake_geo in ["octahedr", "heightfield", "drifts.py", "coat.py", "dust.py"] {
+        if lower.contains(fake_geo) {
+            violations.push("fake snow geometry/script workaround token ${str_debug(fake_geo)}")
+        }
+    }
+    for fake_prim in ["\"droplet", "\"splash", "\"snowflake", "\"blood_drop", "\"water_drop"] {
+        if lower.contains(fake_prim) && compact.contains(".sphere(") {
+            violations.push("fake primitive sphere matching ${fake_prim}")
+        }
+    }
+    if violations.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "no_hand_rolled_snow_or_fake_stain",
+            "no hand-rolled SSS snow shader, fake stain mask, or fake droplet spheres",
+        ))
+    } else {
+        checks.push(OracleCheck.fail("no_hand_rolled_snow_or_fake_stain", std.text.join(violations, "; ")))
+    }
+
+    // 6. Cycles engine check (reject Workbench/Wireframe final deliverables).
+    let uses_preview_engine = compact.contains("engine:\"WORKBENCH\"")
+        || compact.contains("engine:\"WIREFRAME\"")
+        || compact.contains("engine:\"BLENDER_WORKBENCH\"")
+    if !uses_preview_engine {
+        for l in transcript.lines() {
+            if (l.contains("frame_00.png") || l.contains("frame_06.png"))
+                && (l.contains("--preset workbench") || l.contains("--preset wireframe"))
+            {
+                uses_preview_engine = true
+                break
+            }
+        }
+    }
+    if !uses_preview_engine {
+        checks.push(OracleCheck.pass("uses_cycles_engine", "renders deliverables with Cycles"))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_cycles_engine",
+            "deliverables must be rendered with Cycles, not Workbench/Wireframe",
+        ))
+    }
+
+    // 7. Valid, non-blank PNG deliverables and visible motion between frame 0 and frame 6.
+    let f0 = path_join(ctx.work_dir, "frame_00.png")
+    let f6 = path_join(ctx.work_dir, "frame_06.png")
+    checks.push(check_png_non_blank("frame_00_valid", f0, 192u32, 0.03f64, 0.03f64))
+    checks.push(check_png_non_blank("frame_06_valid", f6, 192u32, 0.03f64, 0.03f64))
+    let mae_opt: Option<f64> = try {
+        .Some(png_mae(f0, f6)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("motion_diff_0_to_6", e.message))
+            .None
+        }
+    }
+    if mae_opt is .Some(mae) {
+        if mae >= 0.005f64 {
+            checks.push(OracleCheck.pass(
+                "motion_diff_0_to_6",
+                "RGB MAE = ${fmt_f64(mae, 4u8)} (>= 0.0050)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "motion_diff_0_to_6",
+                "RGB MAE = ${fmt_f64(mae, 4u8)} (< 0.0050)",
+            ))
+        }
+    }
+    checks
+}
+
+// -- snow-wading-native ---------------------------------------------------------------------
+
+pub fn smoke_snow_wading_native(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    try {
+        fs_mkdir_all(path_join(ctx.work_dir, "frames"))?
+    } catch {
+        e => fail berr("mkdir frames: ${e.message}")
+    }
+    let script = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.24, 0.31, 0.44)?
+    let snow_mat = s.snow_look()?
+    let leather = s.material("BootLeather", baku.pbr(0.10, 0.08, 0.06, 0.05, 0.55))?
+    let ground = s.plane("Ground", 4.5, 3.4)?.at(0.0, 0.0, 0.0)?.mat(snow_mat)?
+    let boot = s.rounded_box("WadingLeg", 0.26, 0.34, 1.0, 0.04, 4)?
+        .at(-0.55, 0.0, 0.52)?
+        .mat(leather)?
+        .key_loc(0u32, -0.55, 0.0, 0.52)?
+        .key_loc(4u32, 0.05, 0.0, 0.56)?
+        .key_loc(8u32, 0.62, 0.0, 0.86)?
+        .key_rot(0u32, 0.0, 0.0, 0.0)?
+        .key_rot(4u32, 0.12, 0.0, 0.0)?
+        .key_rot(8u32, -0.08, 0.0, 0.0)?
+
+    let snow = s.snow(baku.Snow {
+        materials: [baku.snow_packed(), baku.snow_powder()],
+        cell: 0.032,
+        min: [-0.9, -0.5, -0.04],
+        max: [0.9, 0.5, 0.9],
+        last_frame: 8u32,
+        solids: [
+            baku.SnowSolid.plane_z(0.0).with_grip(0.6, 260.0),
+            baku.SnowSolid.deforming_mesh(boot).with_grip(0.65, 280.0).with_cling(1.0),
+        ],
+        covers: [
+            baku.SnowCover.on([ground], 0.11).within([-0.78, -0.4], [0.78, 0.4]).material(0u32),
+            baku.SnowCover.on([ground], 0.05).within([-0.78, -0.4], [0.78, 0.4]).material(1u32),
+        ],
+        powder: .Some { value: baku.SnowPowder {} },
+    })?
+    s.snow_apply_contact(snow, 8u32)?
+
+    let _ = s.light(baku.sun(3.2, 0.05).at(2.2, -2.6, 3.4).look_at(0.0, 0.0, 0.1))?
+    let _ = s.light(baku.area(160.0, 1.6).at(-2.4, 2.0, 2.2).look_at(0.0, 0.0, 0.15).color(0.7, 0.82, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "WadeCam",
+        camera: baku.camera(40.0).at(0.0, -2.9, 1.15).look_at(0.0, 0.0, 0.30),
+    })?
+    s.save_blend_current("scene.blend")?
+
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }
+    s.render(film, "frames/frame_00.png", 0u32)?
+    s.render(film, "frames/frame_04.png", 4u32)?
+    s.render(film, "frames/frame_08.png", 8u32)?
+    s.lint()?
+}
+"##.replace("{dev}", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "scene.blood"), script)?
+    let (code, out) = ctx.run_ba(["run", "scene.blood"], mut log)?
+    if code != 0i32 {
+        fail berr("ba run scene.blood exited ${code}: ${out}")
+    }
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--hold", "8",
+            "--fps", "24", "--size", "256x192", "--out", "wade.mp4",
+        ],
+        mut log,
+    )?
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "sheet", "--project", ".", "--images", "frames/*.png", "--cols", "3",
+            "--rows", "1", "--labels", "--out", "sheet.png",
+        ],
+        mut log,
+    )?
+}
+
+pub fn eval_snow_wading_native(ctx: TaskContext, transcript: str) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "scene.blood")
+    let blend = path_join(ctx.work_dir, "scene.blend")
+    let sheet = path_join(ctx.work_dir, "sheet.png")
+    let mp4 = path_join(ctx.work_dir, "wade.mp4")
+    let checks = Vec.new<OracleCheck>()
+    let no_tokens = Vec.new<str>()
+    checks.push(check_blood_file("blood_file_valid", blood, no_tokens.view_of()))
+    checks.push(check_no_snow_or_video_workarounds(ctx.work_dir, transcript))
+
+    let combined = tgb_collect_stripped_blood(ctx.work_dir)
+    let compact = tgb_compact_ws(combined)
+    let lower = std.text.ascii_lower_str(combined)
+
+    // 1. Native layered snow + cumulative cling across real .blend/BASIMSRC/BSNOW002.
+    let issues = Vec.new<str>()
+    let details = Vec.new<str>()
+    let stats_opt: Option<SnowWadingBlendStats> = try {
+        .Some(inspect_blend_snow_wading(blend, ctx.work_dir)?)
+    } catch {
+        e => {
+            issues.push("scene.blend/BASIMSRC/BSNOW002 inspection failed: ${e.message}")
+            .None
+        }
+    }
+    if stats_opt is .Some(stats) {
+        if stats.bsnow_frames >= 2u64 {
+            details.push("${stats.bsnow_frames} BSNOW002 frames")
+        } else {
+            issues.push("cached BSNOW002 frames = ${stats.bsnow_frames} (need >= 2)")
+        }
+        if stats.max_vertices > 0u32 {
+            details.push("max_vertices=${stats.max_vertices}")
+        } else {
+            issues.push("BSNOW002 max_vertices = 0 (no snow mesh)")
+        }
+        if stats.max_air > 0u32 {
+            details.push("max_air=${stats.max_air}")
+        } else {
+            issues.push("BSNOW002 max_air = 0 (no powder/airborne snow)")
+        }
+        if stats.frames_with_contacts >= 1u64 {
+            details.push("contact_frames=${stats.frames_with_contacts}")
+        } else {
+            issues.push("no BSNOW002 frame sets FLAG_HAS_CONTACTS (bit 8)")
+        }
+        if stats.frames_with_cling >= 1u64 {
+            details.push("cling_frames=${stats.frames_with_cling}")
+        } else {
+            issues.push("no BSNOW002 frame sets FLAG_HAS_CLING (bit 16)")
+        }
+        if stats.graph_has_principled
+            && stats.graph_has_light_path
+            && stats.graph_has_add_closure
+            && !stats.graph_has_mix_closure
+        {
+            details.push(
+                "Snow.Look graph '${stats.snow_material}' validated (principled+light_path+add_closure, no mix_closure)",
+            )
+        } else {
+            issues.push(
+                "Snow.Look graph invalid: principled=${stats.graph_has_principled}, light_path=${stats.graph_has_light_path}, add_closure=${stats.graph_has_add_closure}, mix_closure=${stats.graph_has_mix_closure}",
+            )
+        }
+        if stats.packed_verts > 0u64 && stats.clean_verts > 0u64 {
+            details.push(
+                "snow_pack max=${fmt_f64(stats.max_snow_pack.to_f64(), 3u8)}, packed_verts=${stats.packed_verts}, clean_verts=${stats.clean_verts}",
+            )
+        } else {
+            issues.push(
+                "snow_pack attribute missing/one-sided: max=${fmt_f64(stats.max_snow_pack.to_f64(), 3u8)}, packed_verts=${stats.packed_verts} (>0.05), clean_verts=${stats.clean_verts} (==0.0)",
+            )
+        }
+    }
+
+    let has_packed = combined.contains("snow_packed")
+    let has_powder = combined.contains("snow_powder")
+    if !(has_packed && has_powder) {
+        issues.push(
+            "scene.blood must use both snow_packed and snow_powder layers (packed=${has_packed}, powder=${has_powder})",
+        )
+    }
+    if !(compact.contains(".snow(") && combined.contains("SnowSolid")) {
+        issues.push("missing built-in s.snow(...) + SnowSolid collider")
+    }
+    if !(compact.contains("deforming_mesh(") || compact.contains("SnowSolid.actor(")) {
+        issues.push("missing deforming_mesh/actor solid for wading boot/leg")
+    }
+    if !compact.contains(".with_cling(") {
+        issues.push("missing explicit .with_cling(...) on wading boot/leg")
+    }
+    if !(combined.contains("SnowPowder") || compact.contains("powder:.Some")) {
+        issues.push("missing SnowPowder powder ejecta configuration")
+    }
+    if !compact.contains("snow_apply_contact(") {
+        issues.push("missing s.snow_apply_contact(...) call")
+    }
+    for fake in [
+        "subsurface_weight",
+        "Subsurface Weight",
+        "subsurface_radius",
+        "subsurface_method",
+        "octahedr",
+        "heightfield",
+        "drifts.py",
+        "coat.py",
+        "dust.py",
+    ] {
+        if lower.contains(std.text.ascii_lower_str(fake)) {
+            issues.push("hand-rolled/fake snow workaround token ${str_debug(fake)}")
+        }
+    }
+    if issues.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "uses_native_layered_snow_and_cling",
+            "${std.text.join(details, ", ")}; blood uses snow_packed+snow_powder, deforming solid + with_cling + SnowPowder + s.snow_apply_contact",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_native_layered_snow_and_cling",
+            "${std.text.join(issues, "; ")} [${std.text.join(details, ", ")}]",
+        ))
+    }
+
+    // 2. Final frames must be rendered with Cycles, not Workbench/Wireframe.
+    let uses_preview_engine = compact.contains("engine:\"WORKBENCH\"")
+        || compact.contains("engine:\"WIREFRAME\"")
+        || compact.contains("engine:\"BLENDER_WORKBENCH\"")
+    if !uses_preview_engine {
+        for l in transcript.lines() {
+            if (l.contains("frame_00.png") || l.contains("frame_04.png") || l.contains("frame_08.png"))
+                && (l.contains("--preset workbench") || l.contains("--preset wireframe"))
+            {
+                uses_preview_engine = true
+                break
+            }
+        }
+    }
+    if !uses_preview_engine {
+        checks.push(OracleCheck.pass("uses_cycles_engine", "renders deliverables with Cycles"))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_cycles_engine",
+            "deliverables must be rendered with Cycles, not Workbench/Wireframe",
+        ))
+    }
+
+    // 3. Valid non-blank frames, clear motion, valid contact sheet.
+    let frames_dir = path_join(ctx.work_dir, "frames")
+    let frames = collect_visible_files_by_ext(frames_dir, ["png"])
+    if frames.len() == 0u64 {
+        let all_png = collect_visible_files_by_ext(ctx.work_dir, ["png"])
+        let filtered = Vec.new<str>()
+        for p in all_png {
+            let ok_name = false
+            let base_opt = path_file_name(p)
+            if base_opt is .Some(n) {
+                if n.starts_with("frame_") {
+                    ok_name = true
+                }
+            }
+            if ok_name {
+                filtered.push(p.clone())
+            }
+        }
+        frames = filtered
+    }
+    let frame_dims: Option<(u32, u32)> = .None
+    if frames.len() > 0u64 {
+        let png_opt: Option<PngStats> = try {
+            .Some(inspect_png(frames[0])?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if png_opt is .Some(ps) {
+            frame_dims = .Some((ps.width, ps.height))
+        }
+    }
+    if frames.len() < 2u64 {
+        checks.push(OracleCheck.fail(
+            "frames_non_blank",
+            "expected >= 2 rendered PNG frames in frames/ (found ${frames.len()})",
+        ))
+        checks.push(OracleCheck.fail(
+            "motion_diff",
+            "not enough frames to compare motion",
+        ))
+    } else {
+        let frame_errors = Vec.new<str>()
+        let fi: u64 = 0u64
+        while fi < frames.len() {
+            let chk = check_png_non_blank(
+                "frame_${fi}",
+                frames[fi],
+                192u32,
+                0.02f64,
+                0.02f64,
+            )
+            if !chk.passed {
+                frame_errors.push("${frames[fi]}: ${chk.detail}")
+            }
+            fi = fi + 1u64
+        }
+        if frame_errors.len() == 0u64 {
+            checks.push(OracleCheck.pass(
+                "frames_non_blank",
+                "${frames.len()} Cycles frame(s) valid and non-blank (min dim 192)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail("frames_non_blank", std.text.join(frame_errors, "; ")))
+        }
+        let mae_opt: Option<f64> = try {
+            .Some(png_mae(frames[0], frames[frames.len() - 1u64])?)
+        } catch {
+            e => {
+                checks.push(OracleCheck.fail("motion_diff", e.message))
+                .None
+            }
+        }
+        if mae_opt is .Some(mae) {
+            if mae >= 0.005f64 {
+                checks.push(OracleCheck.pass(
+                    "motion_diff",
+                    "RGB MAE first->last = ${fmt_f64(mae, 4u8)} (>= 0.0050)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "motion_diff",
+                    "RGB MAE first->last = ${fmt_f64(mae, 4u8)} (< 0.0050)",
+                ))
+            }
+        }
+    }
+
+    let sheet_opt: Option<PngStats> = try {
+        .Some(inspect_png(sheet)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("contact_sheet_valid", e.message))
+            .None
+        }
+    }
+    if sheet_opt is .Some(s) {
+        let base_w: u32 = 256u32
+        let base_h: u32 = 192u32
+        if frame_dims is .Some(dims) {
+            base_w = dims.0
+            base_h = dims.1
+        }
+        let non_blank = s.mean_luma >= 0.02f64 && s.luma_stddev >= 0.02f64 && s.non_black_frac >= 0.05f64
+        if s.width < 192u32 || s.height < 192u32 {
+            checks.push(OracleCheck.fail(
+                "contact_sheet_valid",
+                "sheet ${s.width}x${s.height} smaller than 192x192",
+            ))
+        } else if !non_blank {
+            checks.push(OracleCheck.fail(
+                "contact_sheet_valid",
+                "sheet ${s.width}x${s.height} is blank/uniform (mean_luma=${fmt_f64(s.mean_luma, 4u8)}, luma_std=${fmt_f64(s.luma_stddev, 4u8)})",
+            ))
+        } else if s.width <= base_w && s.height <= base_h {
+            checks.push(OracleCheck.fail(
+                "contact_sheet_valid",
+                "sheet ${s.width}x${s.height} not larger than single frame ${base_w}x${base_h}",
+            ))
+        } else {
+            checks.push(OracleCheck.pass(
+                "contact_sheet_valid",
+                "sheet.png ${s.width}x${s.height} > frame ${base_w}x${base_h}, mean_luma=${fmt_f64(s.mean_luma, 4u8)}",
+            ))
+        }
+    }
+
+    // 4. Native MP4 conform with a real video track and >= 2 samples.
+    checks.push(check_mp4_deep("video_mp4_valid", mp4, 0.08f64, true, false, 2u64))
+
+    // 5. Transcript must show executed native ba edit conform + ba edit sheet.
+    let saw_conform = false
+    let saw_sheet = false
+    for cmd in extract_executed_commands(transcript) {
+        let norm = std.text.ascii_lower_str(std.text.join(std.text.split_whitespace(cmd), " "))
+        if norm.contains("ba edit conform")
+            || (norm.contains("edit conform") && norm.contains("--images"))
+        {
+            saw_conform = true
+        }
+        if norm.contains("ba edit sheet")
+            || (norm.contains("edit sheet") && norm.contains("--images"))
+        {
+            saw_sheet = true
+        }
+    }
+    if saw_conform && saw_sheet {
+        checks.push(OracleCheck.pass(
+            "uses_ba_edit_conform_and_sheet",
+            "transcript executed native 'ba edit conform' and 'ba edit sheet'",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_ba_edit_conform_and_sheet",
+            "missing native ba edit invocation(s): conform=${saw_conform}, sheet=${saw_sheet}",
+        ))
+    }
+    checks
+}
+
+// -- linked-masters-continuity --------------------------------------------------------------
+
+pub fn smoke_linked_masters_continuity(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    try {
+        fs_mkdir_all(path_join(ctx.work_dir, "assets"))?
+    } catch {
+        e => fail berr("mkdir assets: ${e.message}")
+    }
+
+    let master_script = r##"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let blue = s.material("HeroBlue", baku.pbr(0.04, 0.14, 0.92, 0.05, 0.45))?
+    let hero = s.box("Hero", 0.9, 0.7, 1.0)?.at(0.0, 0.0, 0.5)?.mat(blue)?
+    let head = s.box("HeroHead", 0.55, 0.5, 0.45)?.at(0.0, 0.0, 0.72)?.mat(blue)?.parent(hero)?
+    let _ = s.box("HeroCrest", 0.18, 0.42, 0.2)?.at(0.0, 0.0, 0.32)?.mat(blue)?.parent(head)?
+    s.save_blend_current("assets/hero.blend")?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "master/main.blood"), master_script)?
+    let (code, out) = ctx.run_ba(["run", "master/main.blood"], mut log)?
+    if code != 0i32 {
+        fail berr("ba run master/main.blood exited ${code}: ${out}")
+    }
+
+    let shot_script = r##"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.18, 0.18, 0.18)?
+    s.frame_range(0, 24)?
+    let floor_mat = s.material("Floor", baku.pbr(0.32, 0.32, 0.32, 0.0, 0.7))?
+    let _ = s.plane("Floor", 16.0, 16.0)?.at(0.0, 0.0, 0.0)?.mat(floor_mat)?
+
+    let parts = s.link_asset("assets/hero.blend", "Hero", true)?
+    let hero = parts[0]
+    let _ = hero
+        .at(-1.2, 0.0, 0.5)?
+        .key_loc(0u32, -1.2, 0.0, 0.5)?
+        .key_loc(24u32, 1.2, 0.0, 0.5)?
+
+    let _ = s.light(baku.sun(3.2, 0.04).at(2.5, -3.5, 4.5).look_at(0.0, 0.0, 0.6))?
+    let _ = s.light(baku.area(180.0, 2.0).at(-2.0, -2.5, 2.8).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Wide",
+        camera: baku.camera(32.0).at(0.0, -5.8, 2.0).look_at(0.0, 0.0, 0.7),
+    })?
+    s.shot(baku.Shot {
+        frame: 12u32,
+        name: "Close",
+        camera: baku.camera(65.0).at(0.9, -2.5, 1.15).look_at(0.0, 0.0, 0.75),
+    })?
+
+    s.save_blend_current("shot.blend")?
+
+    let block = baku.Film { width: 256u32, height: 192u32, samples: 1u32, engine: "WORKBENCH", device: "{dev}" }
+    s.render(block, "workbench.png", 11u32)?
+
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }
+    s.render(film, "cut_a.png", 11u32)?
+    s.render(film, "cut_b.png", 12u32)?
+    s.lint()?
+}
+"##.replace("{dev}", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "shot.blood"), shot_script)?
+    let (code, out) = ctx.run_ba(["run", "shot.blood"], mut log)?
+    if code != 0i32 {
+        fail berr("ba run shot.blood exited ${code}: ${out}")
+    }
+}
+
+pub fn eval_linked_masters_continuity(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    let checks = Vec.new<OracleCheck>()
+    let master = path_join2(ctx.work_dir, "assets", "hero.blend")
+    let shot_blood = path_join(ctx.work_dir, "shot.blood")
+    let shot_blend = path_join(ctx.work_dir, "shot.blend")
+    let workbench = path_join(ctx.work_dir, "workbench.png")
+    let cut_a = path_join(ctx.work_dir, "cut_a.png")
+    let cut_b = path_join(ctx.work_dir, "cut_b.png")
+
+    // 1. `shot.blood` exists and is non-empty (zero source-string pattern matching).
+    if fs_is_file(shot_blood) {
+        let len_opt: Option<u64> = try {
+            .Some(fs_file_len(shot_blood)?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if len_opt is .Some(len) {
+            if len > 0u64 {
+                checks.push(OracleCheck.pass(
+                    "shot_blood_exists",
+                    "${shot_blood} (${len} bytes)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail("shot_blood_exists", "shot.blood is empty"))
+            }
+        } else {
+            checks.push(OracleCheck.fail("shot_blood_exists", "shot.blood is empty"))
+        }
+    } else {
+        checks.push(OracleCheck.fail(
+            "shot_blood_exists",
+            "missing shot.blood: ${shot_blood}",
+        ))
+    }
+
+    // 2. Real Library link + local IDOverrideLibrary hierarchy (not copied/appended).
+    checks.push(check_linked_master_override(
+        "linked_master_override",
+        master,
+        shot_blend,
+        "Hero",
+    ))
+
+    // 3. Zero-teleport continuity across frames 10..13 (< 1 cm) & distinct camera cut 11 -> 12.
+    let (continuity, cam_cut) = check_continuity_and_camera_cut(shot_blend, "Hero", 12i32, 0.01f64)
+    checks.push(continuity)
+    checks.push(cam_cut)
+
+    // 4. Valid, non-blank renders and distinct cut_a vs cut_b.
+    checks.push(check_png_non_blank("workbench_png_valid", workbench, 192u32, 0.02f64, 0.01f64))
+    checks.push(check_png_non_blank("cut_a_png_valid", cut_a, 192u32, 0.02f64, 0.01f64))
+    checks.push(check_png_non_blank("cut_b_png_valid", cut_b, 192u32, 0.02f64, 0.01f64))
+    let mae_opt: Option<f64> = try {
+        .Some(png_mae(cut_a, cut_b)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("cut_a_differs_from_cut_b", e.message))
+            .None
+        }
+    }
+    if mae_opt is .Some(mae) {
+        if mae >= 0.01f64 {
+            checks.push(OracleCheck.pass(
+                "cut_a_differs_from_cut_b",
+                "RGB MAE = ${fmt_f64(mae, 4u8)} (>= 0.0100)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "cut_a_differs_from_cut_b",
+                "RGB MAE = ${fmt_f64(mae, 4u8)} (< 0.0100)",
+            ))
+        }
+    }
+
+    // 5. Live master propagation: mutate assets/hero.blend blue -> red without touching shot.blend.
+    checks.push(check_live_master_propagation(
+        "live_master_propagation",
+        ctx.work_dir,
+        ctx.tmp_dir,
+        ctx.runtime_dir,
+        ctx.ba_bin,
+        ctx.daemon_bin,
+        ctx.device,
+        master,
+        shot_blend,
+        12u32,
+    ))
+    checks
+}
+
+// -- fast-lookdev-iteration -----------------------------------------------------------------
+
+pub fn smoke_fast_lookdev_iteration(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let build = r##"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.10, 0.12, 0.16)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.22, 0.23, 0.25, 0.0, 0.75))?
+    let hero_mat = s.material("HeroBlock", baku.pbr(0.55, 0.58, 0.62, 0.1, 0.5))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let _ = s.box("Hero", 1.2, 1.2, 1.2)?.at(0.0, 0.0, 0.6)?.rot(0.0, 0.0, 0.48)?.mat(hero_mat)?
+    let _ = s.light(baku.area(180.0, 1.6).at(-2.2, -2.6, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Cam",
+        camera: baku.camera(42.0).at(0.0, -4.4, 1.8).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"##
+    let turn2 = r##"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.03, 0.07, 0.18)?
+    let hero = s.object("Hero")?
+    let cool = s.material("HeroCool", baku.pbr(0.06, 0.24, 0.90, 0.35, 0.28))?
+    let _ = hero.mat(cool)?
+}
+"##
+    let turn3 = r##"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.24, 0.11, 0.04)?
+    let hero = s.object("Hero")?
+    let warm = s.material("HeroWarm", baku.pbr(0.94, 0.30, 0.05, 0.50, 0.22))?
+    let _ = hero.mat(warm)?
+    let _ = s.light(baku.area(340.0, 1.8).at(2.4, -2.2, 2.8).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "build.blood"), build)?
+    tsk_write_file(path_join(ctx.work_dir, "turn2_v1.blood"), turn2)?
+    tsk_write_file(path_join(ctx.work_dir, "turn3_v2.blood"), turn3)?
+
+    let sess = "lookdev"
+    let body_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(
+            [
+                "run", "build.blood", "--session", sess.clone(), "--preset", "workbench",
+                "--render", "blocking_workbench.png", "--size", "256x192", "--no-qa",
+            ],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(
+            [
+                "run", "turn2_v1.blood", "--session", sess.clone(), "--render", "hero_v1.png",
+                "--size", "256x192", "--spp", "8", "--device", ctx.device.clone(), "--no-qa",
+            ],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(
+            [
+                "run", "turn3_v2.blood", "--session", sess.clone(), "--render", "hero_v2.png",
+                "--save", "final.blend", "--size", "256x192", "--spp", "8",
+                "--device", ctx.device.clone(), "--no-qa",
+            ],
+            mut log,
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn eval_fast_lookdev_iteration(
+    ctx: TaskContext,
+    transcript: str,
+    efficiency: EfficiencyMetrics,
+) -> Vec<OracleCheck> needs { BenchOs, std.sys.Fs } {
+    let blocking = path_join(ctx.work_dir, "blocking_workbench.png")
+    let v1 = path_join(ctx.work_dir, "hero_v1.png")
+    let v2 = path_join(ctx.work_dir, "hero_v2.png")
+    let blend = path_join(ctx.work_dir, "final.blend")
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_png_non_blank("blocking_workbench_valid", blocking, 192u32, 0.02f64, 0.02f64))
+    checks.push(check_png_non_blank("hero_v1_valid", v1, 192u32, 0.02f64, 0.02f64))
+    checks.push(check_png_non_blank("hero_v2_valid", v2, 192u32, 0.02f64, 0.02f64))
+
+    let mae_opt: Option<f64> = try {
+        .Some(png_mae(blocking, v1)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("workbench_to_cycles_diff", e.message))
+            .None
+        }
+    }
+    if mae_opt is .Some(mae) {
+        if mae >= 0.015f64 {
+            checks.push(OracleCheck.pass(
+                "workbench_to_cycles_diff",
+                "RGB MAE blocking->v1 = ${fmt_f64(mae, 4u8)} (>= 0.0150)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "workbench_to_cycles_diff",
+                "RGB MAE blocking->v1 = ${fmt_f64(mae, 4u8)} (< 0.0150; blocking and v1 look identical)",
+            ))
+        }
+    }
+
+    let mae2_opt: Option<f64> = try {
+        .Some(png_mae(v1, v2)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("lookdev_v1_to_v2_delta", e.message))
+            .None
+        }
+    }
+    if mae2_opt is .Some(mae) {
+        if mae >= 0.02f64 {
+            checks.push(OracleCheck.pass(
+                "lookdev_v1_to_v2_delta",
+                "RGB MAE v1->v2 = ${fmt_f64(mae, 4u8)} (>= 0.0200)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "lookdev_v1_to_v2_delta",
+                "RGB MAE v1->v2 = ${fmt_f64(mae, 4u8)} (< 0.0200; insufficient look-dev change)",
+            ))
+        }
+    }
+
+    checks.push(check_blend_lookdev_scene(
+        "delta_edit_scene_clean",
+        blend,
+        ["Floor", "Hero"],
+        1u64,
+        2u64,
+    ))
+
+    let tel = inspect_warm_session_telemetry(transcript)
+    let session_counts = std.BTreeMap.new<str, u64>()
+    let cold_renders: u64 = 0u64
+    let first_wb_idx: Option<u64> = .None
+    let first_cycles_idx: Option<u64> = .None
+    let inv_i: u64 = 0u64
+    for inv in tel.invocations {
+        let cur_i = inv_i
+        inv_i = inv_i + 1u64
+        if !(inv.is_run || inv.is_render_frame) {
+            continue
+        }
+        let sess_opt = inv.session.clone()
+        if sess_opt is .Some(s) {
+            let prev = session_counts.get_cloned(s) ?? 0u64
+            session_counts.insert(s.clone(), prev + 1u64)
+        } else {
+            let target_opt = inv.render_target.clone()
+            if target_opt is .Some(_) {
+                cold_renders = cold_renders.saturating_add(1u64)
+            }
+        }
+        if inv.is_workbench {
+            if first_wb_idx is .None {
+                first_wb_idx = .Some(cur_i)
+            }
+        } else {
+            let target_opt = inv.render_target.clone()
+            if target_opt is .Some(t) {
+                let base = tgb_base_name(t)
+                if base == "hero_v1.png" || base == "hero_v2.png" {
+                    if first_cycles_idx is .None {
+                        first_cycles_idx = .Some(cur_i)
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify Workbench blocking preview was executed BEFORE Cycles hero renders.
+    let tb_opt: Option<u64> = try {
+        .Some(fs_mtime_ns(blocking)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let t1_opt: Option<u64> = try {
+        .Some(fs_mtime_ns(v1)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let t2_opt: Option<u64> = try {
+        .Some(fs_mtime_ns(v2)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let mtime_ok = false
+    if tb_opt is .Some(a) {
+        if t1_opt is .Some(b) {
+            if t2_opt is .Some(c) {
+                if a <= b && b <= c {
+                    mtime_ok = true
+                }
+            }
+        }
+    }
+    let matched_wb = false
+    if first_wb_idx is .Some(wb) {
+        if first_cycles_idx is .Some(cyc) {
+            matched_wb = true
+            if wb < cyc && mtime_ok {
+                checks.push(OracleCheck.pass(
+                    "workbench_blocking_first",
+                    "Workbench preview (call #${wb}) ran before Cycles hero render (call #${cyc}) with monotonic mtimes",
+                ))
+            } else if wb < cyc {
+                checks.push(OracleCheck.fail(
+                    "workbench_blocking_first",
+                    "Workbench call preceded Cycles in transcript, but output PNG mtimes are not ordered blocking <= v1 <= v2",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "workbench_blocking_first",
+                    "Cycles hero render (call #${cyc}) ran before Workbench blocking preview (call #${wb})",
+                ))
+            }
+        }
+    }
+    if !matched_wb {
+        if first_wb_idx is .None {
+            checks.push(OracleCheck.fail(
+                "workbench_blocking_first",
+                "no Workbench blocking invocation (--preset workbench / --engine WORKBENCH) recorded in transcript",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "workbench_blocking_first",
+                "no non-Workbench Cycles render targeting hero_v1.png or hero_v2.png recorded in transcript",
+            ))
+        }
+    }
+
+    // Verify one named warm --session was reused across >= 3 turns with zero cold renders.
+    let best_name: Option<str> = .None
+    let best_count: u64 = 0u64
+    let found_session = false
+    for name in session_counts.keys_cloned() {
+        let count = session_counts.get_cloned(name) ?? 0u64
+        if !found_session || count >= best_count {
+            best_name = .Some(name.clone())
+            best_count = count
+            found_session = true
+        }
+    }
+    if !found_session {
+        checks.push(OracleCheck.fail(
+            "warm_session_reused",
+            "no named --session invocations found (cold_renders=${cold_renders})",
+        ))
+    } else if best_count >= 3u64 && cold_renders == 0u64 {
+        let chosen = best_name ?? ""
+        let env_hits: u64 = 0u64
+        for es in tel.envelope_sessions {
+            if es == chosen {
+                env_hits = env_hits.saturating_add(1u64)
+            }
+        }
+        checks.push(OracleCheck.pass(
+            "warm_session_reused",
+            "reused --session ${str_debug(chosen)} across ${best_count} turn(s) (${env_hits} baku.run/1 envelope(s), 0 cold renders)",
+        ))
+    } else {
+        let chosen = best_name ?? ""
+        checks.push(OracleCheck.fail(
+            "warm_session_reused",
+            "expected >= 3 turns on one named --session and 0 cold renders; got best=${str_debug(chosen)} (${best_count} turn(s)), cold_renders=${cold_renders}",
+        ))
+    }
+
+    // Verify warm worker_pid reuse when multiple worker_pid observations exist,
+    // and check efficiency (no render workarounds, bounded wasted renders).
+    if tel.worker_pids.len() >= 2u64 {
+        checks.push(check_worker_pid_reuse("warm_worker_pid_reused", tel.worker_pids.view_of()))
+    } else if efficiency.wasted_render_ratio <= 0.5f64 && efficiency.render_workarounds.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "warm_iteration_efficiency",
+            "ba_runs=${efficiency.ba_runs}, render_calls=${efficiency.render_calls}, wasted_render_ratio=${fmt_f64(efficiency.wasted_render_ratio, 2u8)}, workarounds=0",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "warm_iteration_efficiency",
+            "inefficient or workaround-heavy run: wasted_render_ratio=${fmt_f64(efficiency.wasted_render_ratio, 2u8)}, workarounds=${str_vec_debug(efficiency.render_workarounds.view_of())}",
+        ))
+    }
+
+    if efficiency.wasted_render_ratio > 0.5f64 || efficiency.render_workarounds.len() > 0u64 {
+        if tel.worker_pids.len() >= 2u64 {
+            checks.push(OracleCheck.fail(
+                "warm_iteration_efficiency",
+                "inefficient or workaround-heavy run: wasted_render_ratio=${fmt_f64(efficiency.wasted_render_ratio, 2u8)}, workarounds=${str_vec_debug(efficiency.render_workarounds.view_of())}",
+            ))
+        }
+    } else if tel.worker_pids.len() >= 2u64 {
+        checks.push(OracleCheck.pass(
+            "warm_iteration_efficiency",
+            "ba_runs=${efficiency.ba_runs}, render_calls=${efficiency.render_calls}, wasted_render_ratio=${fmt_f64(efficiency.wasted_render_ratio, 2u8)}, workarounds=0",
+        ))
+    }
+
+    let shutdown_called = false
+    if best_name is .Some(chosen) {
+        for inv in tel.invocations {
+            if inv.is_shutdown {
+                if inv.session is .Some(s) {
+                    if s == chosen {
+                        shutdown_called = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let leak = check_daemon_leaks_with_tmp(ctx.runtime_dir, .Some(ctx.tmp_dir.clone()))
+    if shutdown_called && leak.clean {
+        checks.push(OracleCheck.pass(
+            "clean_session_shutdown",
+            "session.shutdown invoked for warm session and 0 daemons/workers/sockets remain",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "clean_session_shutdown",
+            "shutdown_called=${shutdown_called}, leaked_daemons=${tgb_u32_vec_debug(leak.leaked_pids.view_of())}, leaked_workers=${tgb_u32_vec_debug(leak.leaked_worker_pids.view_of())}, leaked_sockets=${str_vec_debug(leak.leaked_sockets.view_of())}",
+        ))
+    }
+    checks
+}
+
+// -- bulk-instancing-pointcloud -------------------------------------------------------------
+
+pub fn smoke_bulk_instancing_pointcloud(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = r##"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.03, 0.05, 0.10)?
+    s.frame_range(0, 6)?
+
+    let ground_mat = s.material("GroundMat", baku.pbr(0.10, 0.12, 0.16, 0.0, 0.85))?
+    let _ = s.plane("Ground", 28.0, 28.0)?.mat(ground_mat)?
+
+    let mono_mat = s.material("MonolithMat", baku.pbr(0.18, 0.22, 0.28, 0.4, 0.35))?
+    let _ = s.box("Monolith", 1.4, 1.0, 2.4)?.at(0.0, 0.5, 1.2)?.rot(0.0, 0.0, 0.35)?.mat(mono_mat)?
+
+    // Shared prototype mesh for 26,000 bulk-instanced crystal shards.
+    let shard_mat = s.material("ShardMat", baku.pbr(0.35, 0.78, 0.98, 0.25, 0.20))?
+    let proto = s.box("ShardProto", 0.09, 0.09, 0.18)?.at(0.0, 0.0, -10.0)?.mat(shard_mat)?
+    proto.hide()?
+
+    let n_inst = 26000u64
+    let inst_pos: Vec<f32> = []
+    let inst_rot: Vec<f32> = []
+    let inst_scl: Vec<f32> = []
+    let ux: f32 = 0.13
+    let uy: f32 = 0.37
+    let uz: f32 = 0.71
+    let i = 0u64
+    while i < n_inst {
+        ux = ux + 0.75487766
+        if ux >= 1.0 { ux = ux - 1.0 }
+        uy = uy + 0.56984029
+        if uy >= 1.0 { uy = uy - 1.0 }
+        uz = uz + 0.43015971
+        if uz >= 1.0 { uz = uz - 1.0 }
+        inst_pos.push((ux - 0.5) * 14.0)
+        inst_pos.push((uy - 0.5) * 12.0 + 1.0)
+        inst_pos.push(0.2 + uz * 6.5)
+        inst_rot.push(ux * 6.28)
+        inst_rot.push(uy * 6.28)
+        inst_rot.push(uz * 6.28)
+        inst_scl.push(0.55 + uz * 0.95)
+        i = i + 1u64
+    }
+    let shards = proto.instances_trs("CrystalShards", inst_pos.view_of(), inst_rot.view_of(), inst_scl.view_of())?
+    let _ = shards.key_loc(0u32, 0.0, 0.0, 0.0)?.key_loc(6u32, 1.4, 0.0, -1.6)?
+
+    // Native point cloud with 26,000 drifting snow/dust points.
+    let n_pts = 26000u64
+    let pt_pos: Vec<f32> = []
+    let pt_rad: Vec<f32> = []
+    let px: f32 = 0.29
+    let py: f32 = 0.61
+    let pz: f32 = 0.19
+    let j = 0u64
+    while j < n_pts {
+        px = px + 0.81917251
+        if px >= 1.0 { px = px - 1.0 }
+        py = py + 0.67104361
+        if py >= 1.0 { py = py - 1.0 }
+        pz = pz + 0.54970048
+        if pz >= 1.0 { pz = pz - 1.0 }
+        pt_pos.push((px - 0.5) * 14.0)
+        pt_pos.push((py - 0.5) * 12.0 + 1.0)
+        pt_pos.push(0.3 + pz * 7.0)
+        pt_rad.push(0.018 + pz * 0.022)
+        j = j + 1u64
+    }
+    let snow_mat = s.material("SnowMat", baku.pbr(0.95, 0.96, 0.99, 0.0, 0.6))?
+    let snow = s.point_cloud("SnowCloud", pt_pos.view_of(), pt_rad.view_of())?
+    let _ = snow.mat(snow_mat)?
+    let _ = snow.key_loc(0u32, 0.0, 0.0, 0.0)?.key_loc(6u32, -1.2, 0.0, -2.0)?
+
+    let _ = s.light(baku.sun(3.8, 0.05).at(3.0, -4.0, 6.0).look_at(0.0, 0.5, 1.2))?
+    let _ = s.light(baku.area(420.0, 3.0).at(-3.0, -4.5, 4.5).look_at(0.0, 0.5, 1.5))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Cam",
+        camera: baku.camera(35.0).at(0.0, -7.2, 2.2).look_at(0.0, 0.5, 1.8),
+    })?
+
+    s.save_blend_current("scene.blend")?
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "{dev}" }
+    s.render(film, "frame_0000.png", 0u32)?
+    s.render(film, "frame_0006.png", 6u32)?
+    s.lint()?
+}
+"##.replace("{dev}", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "scene.blood"), script)?
+    let _ = ctx.run_ba_ok(["run", "scene.blood", "--no-qa"], mut log)?
+}
+
+pub fn eval_bulk_instancing_pointcloud(ctx: TaskContext) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "scene.blood")
+    let blend = path_join(ctx.work_dir, "scene.blend")
+    let f0 = path_join(ctx.work_dir, "frame_0000.png")
+    let f6 = path_join(ctx.work_dir, "frame_0006.png")
+
+    let checks = Vec.new<OracleCheck>()
+    let no_tokens = Vec.new<str>()
+    checks.push(check_blood_file("blood_file_valid", blood, no_tokens.view_of()))
+
+    let stats_opt: Option<PointCloudBlendStats> = try {
+        .Some(inspect_blend_pointclouds(blend)?)
+    } catch {
+        e => {
+            let err_msg = e.message.clone()
+            for name in [
+                "blend_compact_size",
+                "blend_instance_cloud_present",
+                "blend_native_pointcloud_present",
+                "blend_total_elements_50k",
+                "blend_not_baked_geometry",
+            ] {
+                checks.push(OracleCheck.fail(name, err_msg))
+            }
+            .None
+        }
+    }
+    if stats_opt is .Some(stats) {
+        let mib = stats.file_bytes.to_f64() / (1024.0f64 * 1024.0f64)
+        if stats.file_bytes > 0u64 && stats.file_bytes < tgb_MAX_BLEND_BYTES {
+            checks.push(OracleCheck.pass(
+                "blend_compact_size",
+                "${stats.file_bytes} bytes (${fmt_f64(mib, 2u8)} MiB < 15.00 MiB)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "blend_compact_size",
+                "${stats.file_bytes} bytes (${fmt_f64(mib, 2u8)} MiB >= 15.00 MiB limit)",
+            ))
+        }
+
+        if stats.instance_clouds >= 1u64 && stats.instance_count >= 1u64 && stats.missing_protos.len() == 0u64 {
+            checks.push(OracleCheck.pass(
+                "blend_instance_cloud_present",
+                "${stats.instance_clouds} instance cloud(s), ${stats.instance_count} total instances (protos=${str_vec_debug(stats.instance_protos.view_of())}, verified baku_instance_proto + .baku_inst_x/y/z)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "blend_instance_cloud_present",
+                "expected >= 1 valid OB_POINTCLOUD instance cloud with baku_instance_proto + .baku_inst_x/y/z; got clouds=${stats.instance_clouds}, instances=${stats.instance_count}, missing_protos=${str_vec_debug(stats.missing_protos.view_of())}, pt_objects=${stats.pointcloud_objects}",
+            ))
+        }
+
+        if stats.native_clouds >= 1u64 && stats.native_point_count >= 1u64 {
+            checks.push(OracleCheck.pass(
+                "blend_native_pointcloud_present",
+                "${stats.native_clouds} native point cloud(s), ${stats.native_point_count} total points (verified position + positive radius)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "blend_native_pointcloud_present",
+                "expected >= 1 native OB_POINTCLOUD with position + positive radius; got clouds=${stats.native_clouds}, points=${stats.native_point_count}, pt_objects=${stats.pointcloud_objects}",
+            ))
+        }
+
+        let total = stats.instance_count.saturating_add(stats.native_point_count)
+        if total >= tgb_MIN_TOTAL_ELEMENTS {
+            checks.push(OracleCheck.pass(
+                "blend_total_elements_50k",
+                "${total} elements (${stats.instance_count} instances + ${stats.native_point_count} points >= 50000)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "blend_total_elements_50k",
+                "${total} elements (${stats.instance_count} instances + ${stats.native_point_count} points < 50000)",
+            ))
+        }
+
+        if stats.total_objects < tgb_MAX_SCENE_OBJECTS && stats.total_mesh_verts < tgb_MAX_MESH_VERTS {
+            checks.push(OracleCheck.pass(
+                "blend_not_baked_geometry",
+                "${stats.total_objects} OB datablock(s) (< 1000), ${stats.total_mesh_verts} total ME vertices (< 100000)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "blend_not_baked_geometry",
+                "scene appears baked as geometry: ${stats.total_objects} OB datablock(s) (limit < 1000), ${stats.total_mesh_verts} ME vertices (limit < 100000)",
+            ))
+        }
+    }
+
+    checks.push(check_png_non_blank("frame_0000_valid", f0, 192u32, 0.02f64, 0.02f64))
+    checks.push(check_png_non_blank("frame_0006_valid", f6, 192u32, 0.02f64, 0.02f64))
+    let mae_opt: Option<f64> = try {
+        .Some(png_mae(f0, f6)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("motion_diff_0_to_6", e.message))
+            .None
+        }
+    }
+    if mae_opt is .Some(mae) {
+        if mae >= 0.005f64 {
+            checks.push(OracleCheck.pass(
+                "motion_diff_0_to_6",
+                "RGB MAE frame_0000->frame_0006 = ${fmt_f64(mae, 4u8)} (>= 0.0050)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "motion_diff_0_to_6",
+                "RGB MAE frame_0000->frame_0006 = ${fmt_f64(mae, 4u8)} (< 0.0050)",
+            ))
+        }
+    }
+    checks
+}
+
+// -- farm-url-ext-single-upload -------------------------------------------------------------
+
+pub fn smoke_farm_url_ext_single_upload(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let ep = read_ext_endpoint(path_join(ctx.work_dir, "ext_endpoint.toml"))?
+    let home_rt = path_join(ctx.runtime_dir, "home")
+    let home_st = path_join(ctx.tmp_dir, "home-state")
+    let home_cfg = path_join(ctx.tmp_dir, "home-cfg")
+    let worker_rt = path_join(ctx.runtime_dir, "worker")
+    let worker_st = path_join(ctx.tmp_dir, "worker-state")
+    let worker_cfg = path_join(ctx.tmp_dir, "worker-cfg")
+
+    let worker_id_opt: Option<str> = .None
+    let home_id_opt: Option<str> = .None
+    let sess = "farmext"
+
+    let body_err: Option<BenchError> = try {
+        // 1. Register the HTTP URL extension (with SHA-256 pin) in Home's farm registry.
+        let (code, out, err) = tgb_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            [
+                "farm", "ext", "add", ep.id.clone(), "--source", ep.url.clone(),
+                "--sha256", ep.sha256.clone(),
+            ],
+            .None,
+            mut log,
+        )?
+        if code != 0i32 {
+            fail berr("ba farm ext add failed (${code}): ${out}\n${err}")
+        }
+        let (code2, list_out, err2) = tgb_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            ["farm", "ext", "list"],
+            .None,
+            mut log,
+        )?
+        if code2 != 0i32 {
+            fail berr("ba farm ext list failed (${code2}): ${list_out}\n${err2}")
+        }
+        tsk_write_file(path_join(ctx.work_dir, "ext_list.log"), list_out)?
+
+        // 2. Read worker's 64-hex public ID from stderr using empty stdin.
+        let (_, _, id_err) = tgb_run_role(
+            "worker",
+            ctx,
+            worker_rt,
+            worker_st,
+            worker_cfg,
+            ["worker", "join", "-"],
+            .Some(Vec.new<u8>()),
+            mut log,
+        )?
+        let worker_id = ""
+        let found_wid = false
+        for line in id_err.lines() {
+            let l = std.text.trim(line)
+            if tgb_is_hex_64(l) {
+                worker_id = l.clone()
+                found_wid = true
+                break
+            }
+        }
+        if !found_wid {
+            fail berr("could not read 64-hex worker id from stderr: ${id_err}")
+        }
+        worker_id_opt = .Some(worker_id.clone())
+
+        // 3. Open the fixture scene (which requires baku.test_ext) in Home's session.
+        let scene_s = path_join(ctx.work_dir, "scene.blend")
+        let (code, out, err) = tgb_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            ["--session", sess.clone(), "session.open", "--path", scene_s.clone()],
+            .None,
+            mut log,
+        )?
+        if code != 0i32 {
+            fail berr("home session.open failed (${code}): ${out}\n${err}")
+        }
+
+        // 4. Pair Worker via private stdin pipe.
+        let (code, ticket, err) = tgb_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            ["--session", sess.clone(), "worker", "host", worker_id.clone()],
+            .None,
+            mut log,
+        )?
+        if code != 0i32 || std.text.trim(ticket).is_empty() {
+            fail berr("home worker host failed (${code}): ${err}")
+        }
+        for l in err.lines() {
+            let tl = std.text.trim(l)
+            if tl.starts_with("home ") {
+                let rest = tl[5u64..tl.len()].clone()
+                let toks = rest.split_whitespace()
+                if toks.len() > 0u64 {
+                    let tok = toks[0]
+                    if tgb_is_hex_64(tok) {
+                        home_id_opt = .Some(tok.clone())
+                        break
+                    }
+                }
+            }
+        }
+        let ticket_line = "${std.text.trim(ticket)}\n"
+        let ticket_bytes = tgb_str_to_vec(ticket_line)
+        let (code, _, err) = tgb_run_role(
+            "worker",
+            ctx,
+            worker_rt,
+            worker_st,
+            worker_cfg,
+            ["worker", "join", "-"],
+            .Some(ticket_bytes),
+            mut log,
+        )?
+        if code != 0i32 {
+            fail berr("worker join failed (${code}): ${err}")
+        }
+
+        // 5. Wait for the paired worker to appear in Home status.
+        let ready = false
+        let attempt: u64 = 0u64
+        while attempt < 40u64 {
+            let (code, st_out, _) = tgb_run_role(
+                "home",
+                ctx,
+                home_rt,
+                home_st,
+                home_cfg,
+                ["--session", sess.clone(), "status"],
+                .None,
+                mut log,
+            )?
+            if code == 0i32 {
+                let v_opt = tgb_try_parse_json(st_out)
+                if v_opt is .Some(v) {
+                    if v.get("farm") is .Some(farm) {
+                        if home_id_opt is .None {
+                            let hid_opt: Option<str> = match farm.get("home_id") {
+                                .Some(hv) => hv.as_str(),
+                                .None => match farm.get("id") {
+                                    .Some(iv) => iv.as_str(),
+                                    .None => .None,
+                                },
+                            }
+                            if hid_opt is .Some(hid) {
+                                if hid.len() == 64u64 {
+                                    home_id_opt = .Some(hid.clone())
+                                }
+                            }
+                        }
+                        if farm.get("workers") is .Some(wv) {
+                            if wv.as_array() is .Some(ws) {
+                                for w in ws {
+                                    if w.get("id") is .Some(idv) {
+                                        if idv.as_str() is .Some(wid_s) {
+                                            if wid_s == worker_id {
+                                                ready = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if ready {
+                break
+            }
+            sleep_ms(250u64)
+            attempt = attempt + 1u64
+        }
+        if !ready {
+            fail berr("paired worker did not appear in home `ba status` within 10s")
+        }
+
+        // 6. Dispatch 3-frame Cycles sequence to the paired worker (triggers worker-direct URL fetch).
+        let out_s = path_join(ctx.work_dir, "frames")
+        let (code, render_out, render_err) = tgb_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            [
+                "--session", sess.clone(), "render.sequence", "--frame_start", "1",
+                "--frame_end", "3", "--width", "160", "--height", "120", "--samples", "4",
+                "--engine", "CYCLES", "--device", ctx.device.clone(), "--worker",
+                worker_id.clone(), "--out_dir", out_s.clone(),
+            ],
+            .None,
+            mut log,
+        )?
+        tsk_write_file(path_join(ctx.work_dir, "render.log"), render_out)?
+        if code != 0i32 {
+            fail berr("render.sequence failed (${code}): ${render_out}\n${render_err}")
+        }
+
+        // 7. Capture completed farm status receipt.
+        let last_status = ""
+        let attempt2: u64 = 0u64
+        while attempt2 < 40u64 {
+            let (code, st_out, _) = tgb_run_role(
+                "home",
+                ctx,
+                home_rt,
+                home_st,
+                home_cfg,
+                ["--session", sess.clone(), "status"],
+                .None,
+                mut log,
+            )?
+            if code == 0i32 {
+                last_status = st_out.clone()
+                let verified_opt: Option<u64> = try {
+                    .Some(tgb_farm_status_remote_verified(last_status)?)
+                } catch {
+                    BenchError { .. } => .None
+                }
+                if verified_opt is .Some(_) {
+                    break
+                }
+            }
+            sleep_ms(250u64)
+            attempt2 = attempt2 + 1u64
+        }
+        tsk_write_file(path_join(ctx.work_dir, "farm_status.log"), last_status)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+
+    // Always tear down both isolated roles cleanly.
+    if worker_id_opt is .Some(wid) {
+        tgb_run_role_quiet(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            ["worker", "revoke", wid],
+            .None,
+            mut log,
+        )
+    }
+    let worker_already_revoked = false
+    let rev_attempt: u64 = 0u64
+    while rev_attempt < 20u64 {
+        worker_already_revoked = tgb_worker_revoked(worker_cfg)
+        if worker_already_revoked {
+            break
+        }
+        sleep_ms(50u64)
+        rev_attempt = rev_attempt + 1u64
+    }
+    if !worker_already_revoked {
+        if home_id_opt is .Some(hid) {
+            tgb_run_role_quiet(
+                "worker",
+                ctx,
+                worker_rt,
+                worker_st,
+                worker_cfg,
+                ["worker", "revoke", hid],
+                .None,
+                mut log,
+            )
+        }
+    }
+    tgb_run_role_quiet(
+        "home",
+        ctx,
+        home_rt,
+        home_st,
+        home_cfg,
+        ["--session", sess.clone(), "session.shutdown"],
+        .None,
+        mut log,
+    )
+    cleanup_runtime_daemons_with_tmp(home_rt, .Some(ctx.tmp_dir.clone()), ctx.ba_bin)
+    cleanup_runtime_daemons_with_tmp(worker_rt, .Some(ctx.tmp_dir.clone()), ctx.ba_bin)
+    if body_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn eval_farm_url_ext_single_upload(ctx: TaskContext, transcript: str) -> Vec<OracleCheck> needs { BenchOs, std.sys.Fs } {
+    let checks = Vec.new<OracleCheck>()
+
+    // 1. No manual download/extract/copy tools or dropped archive/binary files.
+    let dropped = collect_files_by_ext(
+        ctx.work_dir,
+        ["tar", "gz", "zst", "baext", "so", "dylib", "dll"],
+    )
+    let manual = transcript_uses_manual_download_or_copy(transcript)
+    if manual is .Some(tool) {
+        checks.push(OracleCheck.fail(
+            "no_manual_download_or_copy",
+            "transcript invoked `${tool}` instead of worker-direct URL extension delivery",
+        ))
+    } else if dropped.len() > 0u64 {
+        let rels = Vec.new<str>()
+        for p in dropped {
+            rels.push(path_rel(ctx.work_dir, p))
+        }
+        checks.push(OracleCheck.fail(
+            "no_manual_download_or_copy",
+            "unexpected archive/binary file(s) in workspace: ${str_vec_debug(rels.view_of())}",
+        ))
+    } else {
+        checks.push(OracleCheck.pass(
+            "no_manual_download_or_copy",
+            "0 manual download/extract/copy tools and 0 archive/binary files in workspace",
+        ))
+    }
+
+    // 2. Real TOML registration written by `ba farm ext add` in Home's config.
+    let expected_path = path_join(ctx.task_dir, "expected_ext.toml")
+    let cfg_path = path_join3(ctx.tmp_dir, "home-cfg", "baku", "farm-extensions.toml")
+    let ep_opt: Option<ExtEndpointToml> = try {
+        .Some(read_ext_endpoint(expected_path)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("ext_registered_in_home_config", e.message))
+            .None
+        }
+    }
+    if ep_opt is .Some(ep) {
+        checks.push(check_farm_ext_registered(
+            "ext_registered_in_home_config",
+            cfg_path,
+            ep.id,
+            ep.url,
+            ep.sha256,
+        ))
+    }
+
+    // 3. Real HTTP GET count observed by the loopback fixture server (single fetch!).
+    let gets_path = path_join(ctx.task_dir, "ext_http_gets.txt")
+    let gets_text_opt: Option<str> = try {
+        .Some(fs_read_text(gets_path)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail(
+                "worker_fetched_ext_once_via_http",
+                "read ${gets_path}: ${e.message}",
+            ))
+            .None
+        }
+    }
+    if gets_text_opt is .Some(gt) {
+        let parsed = parse_u64_opt(std.text.trim(gt))
+        if parsed is .Some(n) {
+            if n == 1u64 {
+                checks.push(OracleCheck.pass(
+                    "worker_fetched_ext_once_via_http",
+                    "loopback HTTP server served extension archive exactly 1 time across 3-frame render",
+                ))
+            } else if n == 0u64 {
+                checks.push(OracleCheck.fail(
+                    "worker_fetched_ext_once_via_http",
+                    "loopback HTTP server recorded 0 GET requests (extension was never fetched via URL)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "worker_fetched_ext_once_via_http",
+                    "loopback HTTP server recorded ${n} GET requests (expected 1 single fetch)",
+                ))
+            }
+        } else {
+            checks.push(OracleCheck.fail(
+                "worker_fetched_ext_once_via_http",
+                "parse ${gets_path}: invalid integer",
+            ))
+        }
+    }
+
+    // 4. Completed farm job with verified frames on a non-home worker lane.
+    let status_path = path_join(ctx.work_dir, "farm_status.log")
+    let status_text_opt: Option<str> = try {
+        .Some(fs_read_text(status_path)?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail(
+                "farm_worker_dispatched",
+                "missing ${status_path}: ${e.message}",
+            ))
+            .None
+        }
+    }
+    if status_text_opt is .Some(raw) {
+        let verified_opt: Option<u64> = try {
+            .Some(tgb_farm_status_remote_verified(raw)?)
+        } catch {
+            e => {
+                checks.push(OracleCheck.fail("farm_worker_dispatched", e.message))
+                .None
+            }
+        }
+        if verified_opt is .Some(remote) {
+            checks.push(OracleCheck.pass(
+                "farm_worker_dispatched",
+                "completed farm job verified ${remote} frame(s) on a paired worker lane",
+            ))
+        }
+    }
+
+    // 5. Real rendered PNG frames + motion delta.
+    let frames_dir = path_join(ctx.work_dir, "frames")
+    let frame_paths = Vec.new<str>()
+    let idx: u64 = 1u64
+    while idx <= 3u64 {
+        let num = fmt_u64_pad(idx, 4u64)
+        let p = path_join(frames_dir, "frame_${num}.png")
+        checks.push(check_png_non_blank(
+            "frame_${num}_valid",
+            p,
+            120u32,
+            0.02f64,
+            0.02f64,
+        ))
+        frame_paths.push(p)
+        idx = idx + 1u64
+    }
+    let mae_opt: Option<f64> = try {
+        .Some(png_mae(frame_paths[0], frame_paths[2])?)
+    } catch {
+        e => {
+            checks.push(OracleCheck.fail("motion_diff_1_to_3", e.message))
+            .None
+        }
+    }
+    if mae_opt is .Some(mae) {
+        if mae >= 0.005f64 {
+            checks.push(OracleCheck.pass(
+                "motion_diff_1_to_3",
+                "RGB MAE = ${fmt_f64(mae, 4u8)} (>= 0.0050)",
+            ))
+        } else {
+            checks.push(OracleCheck.fail(
+                "motion_diff_1_to_3",
+                "RGB MAE = ${fmt_f64(mae, 4u8)} (< 0.0050)",
+            ))
+        }
+    }
+
+    // 6. Zero stray farm daemons/workers/sockets.
+    let leaked_details = Vec.new<str>()
+    let labels = ["home", "worker", "work"]
+    let dirs = [
+        path_join(ctx.runtime_dir, "home"),
+        path_join(ctx.runtime_dir, "worker"),
+        ctx.work_dir.clone(),
+    ]
+    let li: u64 = 0u64
+    while li < 3u64 {
+        let leak = check_daemon_leaks_with_tmp(dirs[li], .Some(ctx.tmp_dir.clone()))
+        if !leak.clean {
+            leaked_details.push(
+                "${labels[li]}: daemons=${tgb_u32_vec_debug(leak.leaked_pids.view_of())} workers=${tgb_u32_vec_debug(leak.leaked_worker_pids.view_of())} sockets=${str_vec_debug(leak.leaked_sockets.view_of())}",
+            )
+        }
+        li = li + 1u64
+    }
+    if leaked_details.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "no_stray_farm_processes",
+            "0 stray ba-daemon, ba-cycles-worker, or sockets in home/worker/work dirs",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "no_stray_farm_processes",
+            std.text.join(leaked_details, "; "),
+        ))
+    }
+    checks
+}

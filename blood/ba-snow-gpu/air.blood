@@ -1,0 +1,592 @@
+namespace ba_snow_gpu
+
+// Everything airborne: wind, falling crystals and powder torn off the snow.
+// Mirrors crates/ba-snow-gpu/src/air.rs on top of gpu.blood, wind.blood and
+// the combined AIR_UBO (76 words = 304 B).
+
+priv const af_SLOT_UBO: u32 = 0u32
+priv const af_SLOT_POOL: u32 = 1u32
+priv const af_SLOT_POOL_NEXT: u32 = 2u32
+priv const af_SLOT_DEPOSITS: u32 = 3u32
+priv const af_SLOT_TALLY: u32 = 4u32
+priv const af_SLOT_COUNT: u32 = 5u32
+
+priv const af_STEPS: u32 = 4u32
+priv const af_PREROLL: f32 = 2.5f32
+
+priv const af_K_SEED: u64 = 0u64
+priv const af_K_FLAKES: u64 = 1u64
+priv const af_K_SHED: u64 = 2u64
+priv const af_K_GRAINS: u64 = 3u64
+priv const af_K_KEEP: u64 = 4u64
+priv const af_K_FINISH: u64 = 5u64
+priv const af_K_DEPOSIT: u64 = 6u64
+
+// AIR_UBO Sky block (words 28..55).
+priv struct af_Sky {
+    priv count: [u32; 4]
+    priv time: [f32; 4]
+    priv size: [f32; 4]
+    priv mix_to: [f32; 4]
+    priv shed: [f32; 4]
+    priv lo: [f32; 4]
+    priv hi: [f32; 4]
+}
+
+pub linear struct AirField {
+    pub wind: Wind
+    pub fall: Option<SnowfallConfig>
+    pub powder: Option<PowderConfig>
+    pub flakes: u32
+    pub grain_capacity: u32
+    pub pool: GpuBufPool
+    priv kernels: Vec<GpuKernel>
+    pub grains: u32
+    pub started: bool
+}
+
+// ---------------------------------------------------------------------------
+// Bind-spec helpers
+// ---------------------------------------------------------------------------
+
+priv fn af_dual(binding: u32, source: u8, slot: u32) -> DualBind {
+    DualBind {
+        binding: binding
+        source: source
+        slot: slot
+        offset: 0u64
+        size: 0u64
+        dynamic: false
+    }
+}
+
+priv fn af_dual_ubo() -> DualBind {
+    DualBind {
+        binding: 0u32
+        source: 1u8
+        slot: af_SLOT_UBO
+        offset: 0u64
+        size: AIR_UBO_WORDS.to_u64() * 4u64
+        dynamic: false
+    }
+}
+
+priv fn af_binds(kind: u64, p: u8, coupled: bool) -> Vec<DualBind> {
+    if kind == af_K_FINISH {
+        let finish_out = Vec.with_capacity<DualBind>(1u64)
+        finish_out.push(af_dual(25u32, 1u8, af_SLOT_TALLY))
+        return move finish_out
+    }
+    let out = Vec.with_capacity<DualBind>(18u64)
+    out.push(af_dual_ubo())
+    if kind == af_K_SEED {
+        out.push(af_dual(16u32, 1u8, af_SLOT_POOL))
+        return move out
+    }
+    if kind == af_K_KEEP {
+        out.push(af_dual(16u32, 1u8, af_SLOT_POOL))
+        out.push(af_dual(17u32, 1u8, af_SLOT_POOL_NEXT))
+        out.push(af_dual(25u32, 1u8, af_SLOT_TALLY))
+        return move out
+    }
+    let wet_slot: u32 = if coupled { slot_wet_stain(p) } else { SLOT_LOAD }
+    out.push(af_dual(1u32, 0u8, SLOT_MATERIALS))
+    if kind == af_K_FLAKES || kind == af_K_GRAINS {
+        out.push(af_dual(2u32, 2u8, WIND_SLOT_FIELD_0))
+        out.push(af_dual(8u32, 0u8, SLOT_FULL_PAGES))
+        out.push(af_dual(9u32, 0u8, SLOT_CELLS))
+    }
+    if kind != af_K_DEPOSIT {
+        out.push(af_dual(13u32, 0u8, SLOT_SHAPES))
+        out.push(af_dual(14u32, 0u8, SLOT_POSES))
+        out.push(af_dual(15u32, 0u8, SLOT_LATTICE))
+    }
+    out.push(af_dual(16u32, 1u8, af_SLOT_POOL))
+    if kind == af_K_GRAINS {
+        out.push(af_dual(17u32, 1u8, af_SLOT_POOL_NEXT))
+    }
+    out.push(af_dual(18u32, 0u8, slot_place(p)))
+    out.push(af_dual(19u32, 0u8, slot_strain_a(p)))
+    out.push(af_dual(20u32, 0u8, slot_strain_b(p)))
+    out.push(af_dual(21u32, 0u8, slot_motion(p)))
+    out.push(af_dual(22u32, 0u8, wet_slot))
+    out.push(af_dual(24u32, 0u8, SLOT_COUNTERS))
+    out.push(af_dual(25u32, 1u8, af_SLOT_TALLY))
+    if kind == af_K_GRAINS || kind == af_K_DEPOSIT {
+        out.push(af_dual(26u32, 1u8, af_SLOT_DEPOSITS))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Allocation, kernel compilation and cleanup helpers
+// ---------------------------------------------------------------------------
+
+priv fn af_alloc_pool(total: u64, grain_capacity: u32) -> GpuBufPool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pool = GpuBufPool.new(af_SLOT_COUNT.to_u64())
+    errdefer GpuBufPool.destroy(move pool)
+    let ubo_bytes: u64 = AIR_UBO_WORDS.to_u64() * 4u64
+    let ubo = gpu_create_uniform(ubo_bytes)?
+    pool.set(af_SLOT_UBO, move ubo)
+    let pool_bytes: u64 = total * 64u64
+    let pool_buf = gpu_create_storage("airborne snow", pool_bytes, gpu_usage_empty())?
+    pool.set(af_SLOT_POOL, move pool_buf)
+    let next_bytes: u64 = if grain_capacity > 0u32 { total * 64u64 } else { 64u64 }
+    let next_buf = gpu_create_storage("airborne snow", next_bytes, gpu_usage_empty())?
+    pool.set(af_SLOT_POOL_NEXT, move next_buf)
+    let dep_bytes: u64 = grain_capacity.to_u64() * 16u64
+    let dep_buf = gpu_create_storage("snow deposits", dep_bytes, gpu_usage_empty())?
+    pool.set(af_SLOT_DEPOSITS, move dep_buf)
+    let tally_buf = gpu_create_storage("airborne count", 16u64, gpu_usage_empty())?
+    pool.set(af_SLOT_TALLY, move tally_buf)
+    move pool
+}
+
+priv fn af_destroy_kernels(move ks: Vec<GpuKernel>) needs { graphics.gpu.Gpu } {
+    ks.drain_with { move k => GpuKernel.destroy(move k) }
+}
+
+priv fn af_compile_kernels() -> Vec<GpuKernel> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ks = Vec.new_linear<GpuKernel>()
+    errdefer af_destroy_kernels(move ks)
+    let k0 = compile_named_kernel("air_seed_flakes")?
+    ks.push_linear(move k0)
+    let k1 = compile_named_kernel("air_flakes")?
+    ks.push_linear(move k1)
+    let k2 = compile_named_kernel("air_shed")?
+    ks.push_linear(move k2)
+    let k3 = compile_named_kernel("air_grains")?
+    ks.push_linear(move k3)
+    let k4 = compile_named_kernel("air_keep")?
+    ks.push_linear(move k4)
+    let k5 = compile_named_kernel("air_finish")?
+    ks.push_linear(move k5)
+    let k6 = compile_named_kernel("air_deposit")?
+    ks.push_linear(move k6)
+    move ks
+}
+
+priv fn af_default_wind() -> WindConfig {
+    let d: WindConfig = WindConfig.default()
+    d.gust = 0.0f32
+    d.turbulence = 0.04f32
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Sky block and AIR_UBO packing
+// ---------------------------------------------------------------------------
+
+priv fn af_make_sky(
+    fall: Option<SnowfallConfig>,
+    powder: Option<PowderConfig>,
+    flakes: u32,
+    grain_capacity: u32,
+    cfg: SnowConfig,
+    coupled: bool,
+    frame: u32,
+    preroll: bool,
+) -> af_Sky {
+    let fc: SnowfallConfig = match fall {
+        .Some(f) => f
+        .None => SnowfallConfig.default()
+    }
+    let pc: PowderConfig = match powder {
+        .Some(p) => p
+        .None => PowderConfig.default()
+    }
+    let sum: f32 = 0.0f32 + fc.mix[0] + fc.mix[1] + fc.mix[2] + fc.mix[3]
+    let mix_to: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let acc = 0.0f32
+    let i = 0u64
+    while i < 4u64 {
+        acc += fc.mix[i] / sum
+        mix_to[i] = acc
+        i += 1u64
+    }
+    let extent_x: f32 = cfg.max[0] - cfg.min[0]
+    let extent_y: f32 = cfg.max[1] - cfg.min[1]
+    let extent_z: f32 = cfg.max[2] - cfg.min[2]
+    let flux: f32 = flakes.to_f32() * 0.9f32 / extent_z
+    let density: f32 = cfg.materials[fc.material.to_u64()].density
+    let landing: f32 = fc.accumulation * 1.0e-3f32 * density * extent_x * extent_y
+        / std.f32.max(flux, 1.0e-9f32)
+    let grav: f32 = v3_len(cfg.gravity)
+    let seedmix: u32 = fc.seed ^ pc.seed.rotate_left(16u32)
+    let preroll_f: f32 = if preroll { 1.0f32 } else { 0.0f32 }
+    let coupled_f: f32 = if coupled { 1.0f32 } else { 0.0f32 }
+    af_Sky {
+        count: [flakes, grain_capacity, frame, seedmix]
+        time: [1.0f32 / cfg.fps, af_STEPS.to_f32(), landing, grav]
+        size: [fc.size[0], fc.size[1], pc.radius[0], pc.radius[1]]
+        mix_to: mix_to
+        shed: [pc.threshold, pc.rate, fc.material.to_f32(), preroll_f]
+        lo: [cfg.min[0], cfg.min[1], cfg.min[2], coupled_f]
+        hi: [cfg.max[0], cfg.max[1], cfg.max[2], 0.0f32]
+    }
+}
+
+priv fn af_sky_words(sky: af_Sky) -> [u32; 28] {
+    [
+        sky.count[0],
+        sky.count[1],
+        sky.count[2],
+        sky.count[3],
+        std.f32.to_bits(sky.time[0]),
+        std.f32.to_bits(sky.time[1]),
+        std.f32.to_bits(sky.time[2]),
+        std.f32.to_bits(sky.time[3]),
+        std.f32.to_bits(sky.size[0]),
+        std.f32.to_bits(sky.size[1]),
+        std.f32.to_bits(sky.size[2]),
+        std.f32.to_bits(sky.size[3]),
+        std.f32.to_bits(sky.mix_to[0]),
+        std.f32.to_bits(sky.mix_to[1]),
+        std.f32.to_bits(sky.mix_to[2]),
+        std.f32.to_bits(sky.mix_to[3]),
+        std.f32.to_bits(sky.shed[0]),
+        std.f32.to_bits(sky.shed[1]),
+        std.f32.to_bits(sky.shed[2]),
+        std.f32.to_bits(sky.shed[3]),
+        std.f32.to_bits(sky.lo[0]),
+        std.f32.to_bits(sky.lo[1]),
+        std.f32.to_bits(sky.lo[2]),
+        std.f32.to_bits(sky.lo[3]),
+        std.f32.to_bits(sky.hi[0]),
+        std.f32.to_bits(sky.hi[1]),
+        std.f32.to_bits(sky.hi[2]),
+        std.f32.to_bits(sky.hi[3]),
+    ]
+}
+
+priv fn af_write_ubo(
+    mut a: AirField,
+    solver: SnowSolver,
+    frame: u32,
+    preroll: bool,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let coupled: bool = solver.is_coupled()
+    let sky = af_make_sky(
+        a.fall,
+        a.powder,
+        a.flakes,
+        a.grain_capacity,
+        solver.config,
+        coupled,
+        frame,
+        preroll,
+    )
+    let frame_words: [u32; 28] = solver.last_now_frame.to_words()
+    let sky_words: [u32; 28] = af_sky_words(sky)
+    let wind_words: [u32; 16] = a.wind.data.to_words()
+    let p: u8 = solver.particle_side
+    let cap_place: u32 = (solver.buffers.size(slot_place(p)) / 16u64).to_u32()
+    let ubo: Vec<u32> = Vec.with_capacity<u32>(AIR_UBO_WORDS.to_u64())
+    for i in 0u64..28u64 {
+        ubo.push(frame_words[i])
+    }
+    for i in 0u64..28u64 {
+        ubo.push(sky_words[i])
+    }
+    for i in 0u64..16u64 {
+        ubo.push(wind_words[i])
+    }
+    ubo.push(cap_place)
+    ubo.push(0u32)
+    ubo.push(0u32)
+    ubo.push(0u32)
+    a.pool.write_words(af_SLOT_UBO, 0u64, ubo.view_of())?
+}
+
+priv fn af_write_ubo_enc(
+    move enc: graphics.gpu.Encoder,
+    mut a: AirField,
+    solver: SnowSolver,
+    frame: u32,
+    preroll: bool,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    af_write_ubo(mut a, solver, frame, preroll) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail err
+        }
+    }
+    move enc
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch helper
+// ---------------------------------------------------------------------------
+
+priv fn af_run_one(
+    move enc: graphics.gpu.Encoder,
+    a: AirField,
+    solver: SnowSolver,
+    kind: u64,
+    groups: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if groups == 0u32 {
+        return move enc
+    }
+    let binds_v: Vec<DualBind> = af_binds(kind, solver.particle_side, solver.is_coupled())
+    let b: GpuBinds = gpu_bind_three_pools(
+        a.kernels.view_linear()[kind],
+        solver.buffers,
+        a.pool,
+        a.wind.pool,
+        binds_v.view_of(),
+    ) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail err
+        }
+    }
+    let out: graphics.gpu.Encoder = try {
+        gpu_pass_dispatch(
+            move enc,
+            a.kernels.view_linear()[kind],
+            b,
+            .None,
+            groups,
+        )?
+    } catch {
+        err => {
+            trash.push(move b)
+            fail err
+        }
+    }
+    trash.push(move b)
+    move out
+}
+
+priv fn af_pre_roll_round(
+    mut a: AirField,
+    solver: SnowSolver,
+    round: u32,
+    rounds: u32,
+    flakes_groups: u32,
+    frame: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "snow air preroll encoder")
+    }
+    let fnum: u32 = round.wrapping_sub(rounds)
+    if round == 0u32 {
+        let wind_enc = a.wind.encode(
+            solver.buffers,
+            solver.last_now_frame,
+            solver.config.fps,
+            solver.substeps(),
+            frame,
+            move enc0,
+            mut trash,
+        )?
+        let ubo_enc = af_write_ubo_enc(move wind_enc, mut a, solver, fnum, true)?
+        let seed_enc = af_run_one(move ubo_enc, a, solver, af_K_SEED, flakes_groups, mut trash)?
+        let _ = gpu_submit_wait(move seed_enc)?
+    } else {
+        let ubo_enc = af_write_ubo_enc(move enc0, mut a, solver, fnum, true)?
+        let fl_enc = af_run_one(move ubo_enc, a, solver, af_K_FLAKES, flakes_groups, mut trash)?
+        let _ = gpu_submit_wait(move fl_enc)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn air_field_maybe_new(
+    mut solver: SnowSolver,
+    wind: Option<WindConfig>,
+    fall: Option<SnowfallConfig>,
+    powder: Option<PowderConfig>,
+) -> Vec<AirField> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if fall is .None {
+        if powder is .None {
+            return Vec.new_linear<AirField>()
+        }
+    }
+    if fall is .Some(f) {
+        if f.flakes == 0u32 {
+            fail err_config("snowfall needs at least one flake")
+        }
+        if !(f.size[0] > 0.0f32 && f.size[1] >= f.size[0] && std.f32.is_finite(f.size[1])) {
+            fail err_config("flake sizes must be positive and ordered")
+        }
+        let mix_sum: f32 = 0.0f32 + f.mix[0] + f.mix[1] + f.mix[2] + f.mix[3]
+        let mix_ok: bool = std.f32.is_finite(f.mix[0]) && f.mix[0] >= 0.0f32
+            && std.f32.is_finite(f.mix[1]) && f.mix[1] >= 0.0f32
+            && std.f32.is_finite(f.mix[2]) && f.mix[2] >= 0.0f32
+            && std.f32.is_finite(f.mix[3]) && f.mix[3] >= 0.0f32
+        if !mix_ok || !(mix_sum > 0.0f32) {
+            fail err_config("flake mix must have a positive share")
+        }
+        if !(std.f32.is_finite(f.accumulation) && f.accumulation >= 0.0f32) {
+            fail err_config("accumulation must be zero or more")
+        }
+        if f.material.to_u64() >= solver.config.materials.len() {
+            fail err_config("snowfall uses a missing material")
+        }
+    }
+    if powder is .Some(p) {
+        if p.capacity == 0u32 {
+            fail err_config("powder needs capacity")
+        }
+        if !(p.threshold > 0.0f32 && p.rate >= 0.0f32 && std.f32.is_finite(p.rate)) {
+            fail err_config("powder threshold must be positive and rate zero or more")
+        }
+        if !(p.radius[0] > 0.0f32 && p.radius[1] >= p.radius[0] && std.f32.is_finite(p.radius[1])) {
+            fail err_config("grain radii must be positive and ordered")
+        }
+    }
+    solver.prepare_air(0u32)?
+    let wind_cfg: WindConfig = match wind {
+        .Some(w) => w
+        .None => af_default_wind()
+    }
+    let wind_obj = Wind.new(solver.config, wind_cfg)?
+    errdefer Wind.destroy(move wind_obj)
+    let flakes: u32 = match fall {
+        .Some(f) => f.flakes
+        .None => 0u32
+    }
+    let grain_capacity: u32 = match powder {
+        .Some(p) => p.capacity
+        .None => 0u32
+    }
+    let total: u64 = flakes.to_u64() + grain_capacity.to_u64()
+    let saved_fall: Option<SnowfallConfig> = match fall {
+        .Some(f) => .Some(f)
+        .None => .None
+    }
+    let saved_powder: Option<PowderConfig> = match powder {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+    let pool = af_alloc_pool(total, grain_capacity)?
+    errdefer GpuBufPool.destroy(move pool)
+    let kernels = af_compile_kernels()?
+    errdefer af_destroy_kernels(move kernels)
+    let out = Vec.new_linear<AirField>()
+    out.push_linear(AirField {
+        wind: move wind_obj
+        fall: saved_fall
+        powder: saved_powder
+        flakes: flakes
+        grain_capacity: grain_capacity
+        pool: move pool
+        kernels: move kernels
+        grains: 0u32
+        started: false
+    })
+    move out
+}
+
+pub fn AirField.destroy(move a: AirField) needs { graphics.gpu.Gpu } {
+    let AirField { wind, fall: _, powder: _, flakes: _, grain_capacity: _, pool, kernels, grains: _, started: _ } = move a
+    wind.destroy()
+    GpuBufPool.destroy(move pool)
+    af_destroy_kernels(move kernels)
+}
+
+pub fn AirField.grains(a: AirField) -> u32 {
+    a.grains
+}
+
+pub fn AirField.step(mut a: AirField, mut solver: SnowSolver) needs { graphics.gpu.Gpu } fails { SnowError } {
+    solver.prepare_air(a.flakes / 8u32 + a.grain_capacity / 4u32)?
+    let frame: u32 = solver.frame
+    let flakes_groups: u32 = div_ceil_u32(a.flakes, 64u32)
+    if !a.started {
+        a.started = true
+        let rounds: u32 = if a.flakes > 0u32 {
+            std.f32.ceil(af_PREROLL * solver.config.fps).to_u32()
+        } else {
+            0u32
+        }
+        let round = 0u32
+        while round < rounds {
+            af_pre_roll_round(mut a, solver, round, rounds, flakes_groups, frame)?
+            round += 1u32
+        }
+    }
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "snow air encoder")
+    }
+    let wind_enc = a.wind.encode(
+        solver.buffers,
+        solver.last_now_frame,
+        solver.config.fps,
+        solver.substeps(),
+        frame,
+        move enc0,
+        mut trash,
+    )?
+    let enc: graphics.gpu.Encoder = af_write_ubo_enc(move wind_enc, mut a, solver, frame, false)?
+    if a.flakes > 0u32 {
+        let next_enc = af_run_one(move enc, a, solver, af_K_FLAKES, flakes_groups, mut trash)?
+        enc = move next_enc
+    }
+    if a.powder is .Some(_) {
+        let points_raw: u32 = div_ceil_u32(solver.stats.active, 256u32)
+        let points: u32 = if points_raw < 1u32 { 1u32 } else { points_raw }
+        let grains_groups: u32 = div_ceil_u32(a.grain_capacity, 64u32)
+        let dep_size: u64 = a.pool.size(af_SLOT_DEPOSITS)
+        a.pool.fill_enc(mut enc, af_SLOT_DEPOSITS, 0u64, dep_size, 0u32) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail err
+            }
+        }
+        let e_shed = af_run_one(move enc, a, solver, af_K_SHED, points, mut trash)?
+        enc = move e_shed
+        let e_grains = af_run_one(move enc, a, solver, af_K_GRAINS, grains_groups, mut trash)?
+        enc = move e_grains
+        let e_deposit = af_run_one(move enc, a, solver, af_K_DEPOSIT, grains_groups, mut trash)?
+        enc = move e_deposit
+        let e_keep = af_run_one(move enc, a, solver, af_K_KEEP, grains_groups, mut trash)?
+        enc = move e_keep
+        let e_finish = af_run_one(move enc, a, solver, af_K_FINISH, 1u32, mut trash)?
+        enc = move e_finish
+    }
+    let _ = gpu_submit_wait(move enc)?
+    let tpos: u64 = a.pool.pos(af_SLOT_TALLY)
+    if tpos == GPU_NO_SLOT {
+        fail err_gpu("airborne count buffer is not allocated")
+    }
+    let raw: Vec<u8> = gpu_read_bytes(a.pool.entries.view_linear()[tpos].buf, 0u64, 16u64)?
+    let view = raw.view_of()
+    let t0: u32 = std.bytes.load_u32_le(view, 0u64)
+    let t2: u32 = std.bytes.load_u32_le(view, 8u64)
+    a.grains = t0
+    if t2 > 0u32 {
+        let parts: u32 = solver.stats.particles
+        fail err_overflow("settling snow", t2.to_u64() + parts.to_u64(), parts.to_u64())
+    }
+    solver.sort_all()?
+}
+
+pub fn AirField.read(a: AirField) -> Vec<AirborneSnow> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let n: u64 = a.flakes.to_u64() + a.grains.to_u64()
+    if n == 0u64 || !a.started {
+        return Vec.new<AirborneSnow>()
+    }
+    let pos: u64 = a.pool.pos(af_SLOT_POOL)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("airborne snow buffer is not allocated")
+    }
+    let raw: Vec<u8> = gpu_read_bytes(a.pool.entries.view_linear()[pos].buf, 0u64, n * 64u64)?
+    let view = raw.view_of()
+    let out: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(n)
+    let i = 0u64
+    while i < n {
+        out.push(AirborneSnow.unpack_at(view, i * 64u64))
+        i += 1u64
+    }
+    move out
+}

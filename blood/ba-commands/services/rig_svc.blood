@@ -1,0 +1,3709 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.svc.rig
+
+priv const RIG_EPS: f32 = 0.000001f32
+
+priv struct RigPoly {
+    pub verts: Vec<[f32; 3]>
+    pub normal: [f32; 3]
+    pub w: f32
+}
+
+priv struct RigPolyPair {
+    pub front: Vec<RigPoly>
+    pub back: Vec<RigPoly>
+}
+
+priv struct RigWork {
+    pub idx: u64
+    pub polys: Vec<RigPoly>
+}
+
+priv struct RigBspNode {
+    pub has_plane: bool
+    pub normal: [f32; 3]
+    pub w: f32
+    pub front: u64
+    pub back: u64
+    pub polys: Vec<RigPoly>
+}
+
+pub service ExtSvc default ExtSvc.Ref {
+    fn discover(project_dir: Option<str>, extra_dirs: [str]) -> Result<Vec<ba_commands.svc.types.ExtManifest>, ba_protocol.CommandError>;
+    fn load(manifest: ba_commands.svc.types.ExtManifest) -> Result<ba_commands.svc.types.ExtManifest, ba_protocol.CommandError>;
+    fn call(ext_id: str, op: str, params: std.json.Value, state_bytes: Option<Vec<u8>>) -> Result<ba_commands.svc.types.ExtCallResult, ba_protocol.CommandError>;
+    fn panel(ext_id: str, panel_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError>;
+    fn overlay(ext_id: str, overlay_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError>;
+    fn eval(ext_id: str, frame: i32, state_bytes: Option<Vec<u8>>, params: std.json.Value) -> Result<ba_commands.svc.types.ExtCallResult, ba_protocol.CommandError>;
+    fn blood_packages(manifests: [ba_commands.svc.types.ExtManifest]) -> Vec<ba_commands.svc.types.BloodPackageSpec>;
+}
+
+pub service AnimSvc default AnimSvc.Ref {
+    fn solve_fullbody_ik(req: ba_commands.svc.types.FullBodyIkReq) -> Result<ba_commands.svc.types.FullBodyIkResp, ba_protocol.CommandError>;
+    fn transfer_weights(req: ba_commands.svc.types.WeightTransferReq) -> Result<ba_commands.svc.types.WeightTransferResp, ba_protocol.CommandError>;
+    fn reduce_game_rig(req: ba_commands.svc.types.GameRigReduceReq) -> Result<ba_commands.svc.types.GameRigReduceResp, ba_protocol.CommandError>;
+    fn check_poke_through(req: ba_commands.svc.types.PokeThroughReq) -> Result<ba_commands.svc.types.PokeThroughResp, ba_protocol.CommandError>;
+}
+
+pub service LinksSvc default LinksSvc.Ref {
+    fn step(req: ba_commands.svc.types.LinksStepReq) -> Result<ba_commands.svc.types.LinksStepResp, ba_protocol.CommandError>;
+    fn validate(req: ba_commands.svc.types.LinksStepReq) -> Result<(), ba_protocol.CommandError>;
+}
+
+pub service ShapeSvc default ShapeSvc.Ref {
+    fn boolean_csg(req: ba_commands.svc.types.BooleanReq) -> Result<ba_commands.svc.types.BooleanResp, ba_protocol.CommandError>;
+    fn primitive(kind: str, size: f32, segments: u32) -> Result<ba_commands.svc.types.TriMesh, ba_protocol.CommandError>;
+    fn validate_solid(mesh: ba_commands.svc.types.TriMesh) -> (bool, f64, f64);
+}
+
+priv fn rig_is_ws(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn rig_trim_ws(s: str) -> str {
+    std.text.trim(s)
+}
+
+priv fn rig_strip_comment(s: str) -> str {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let quote: u8 = 0u8
+    let escape: bool = false
+    while i < n {
+        let c: u8 = s.byte(i)
+        if quote != 0u8 {
+            if escape {
+                escape = false
+            } else if c == '\\' {
+                escape = true
+            } else if c == quote {
+                quote = 0u8
+            }
+        } else {
+            if c == '"' || c == '\'' {
+                quote = c
+            } else if c == '#' {
+                return s[0u64..i]
+            }
+        }
+        i = i + 1u64
+    }
+    return s.clone()
+}
+
+priv fn rig_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let n: u64 = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == '\n' {
+            lines.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start <= n {
+        lines.push(text[start..n].clone())
+    }
+    return lines
+}
+
+priv fn rig_toml_unquote(v: str) -> str {
+    let n: u64 = v.len()
+    if n < 2u64 {
+        return v.clone()
+    }
+    let first: u8 = v.byte(0u64)
+    let last: u8 = v.byte(n - 1u64)
+    if !((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+        return v.clone()
+    }
+    let inner: str = v[1u64..(n - 1u64)]
+    let inn: u64 = inner.len()
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < inn {
+        let c: u8 = inner.byte(i)
+        if c == '\\' && i + 1u64 < inn {
+            let e: u8 = inner.byte(i + 1u64)
+            if e == 'n' {
+                std.text.push_byte(mut out, '\n')
+            } else if e == 't' {
+                std.text.push_byte(mut out, '\t')
+            } else if e == 'r' {
+                std.text.push_byte(mut out, '\r')
+            } else if e == '\\' {
+                std.text.push_byte(mut out, '\\')
+            } else if e == '"' {
+                std.text.push_byte(mut out, '"')
+            } else if e == '\'' {
+                std.text.push_byte(mut out, '\'')
+            } else if e < 128u8 {
+                std.text.push_byte(mut out, e)
+            }
+            i = i + 2u64
+        } else {
+            if c < 128u8 {
+                std.text.push_byte(mut out, c)
+            }
+            i = i + 1u64
+        }
+    }
+    return out
+}
+
+priv fn rig_toml_value_str(v: str) -> str {
+    return rig_toml_unquote(rig_trim_ws(v).clone()).clone()
+}
+
+priv fn rig_toml_str_list(v: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let tv: str = rig_trim_ws(v).clone()
+    let nv: u64 = tv.len()
+    if nv == 0u64 {
+        return out
+    }
+    if !(nv >= 2u64 && tv.byte(0u64) == '[' && tv.byte(nv - 1u64) == ']') {
+        let one: str = rig_toml_unquote(tv).clone()
+        if one.len() > 0u64 {
+            out.push(one)
+        }
+        return out
+    }
+    let inner: str = tv[1u64..(nv - 1u64)]
+    let n: u64 = inner.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (rig_is_ws(inner.byte(i)) || inner.byte(i) == ',') {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let c: u8 = inner.byte(i)
+        if c == '"' || c == '\'' {
+            let q: u8 = c
+            let start: u64 = i
+            i = i + 1u64
+            let esc: bool = false
+            while i < n {
+                let d: u8 = inner.byte(i)
+                if esc {
+                    esc = false
+                } else if d == '\\' {
+                    esc = true
+                } else if d == q {
+                    i = i + 1u64
+                    break
+                }
+                i = i + 1u64
+            }
+            let tok: str = inner[start..i].clone()
+            out.push(rig_toml_unquote(tok).clone())
+        } else {
+            let start: u64 = i
+            while i < n && inner.byte(i) != ',' {
+                i = i + 1u64
+            }
+            let tok: str = rig_trim_ws(inner[start..i]).clone()
+            if tok.len() > 0u64 {
+                out.push(rig_toml_unquote(tok).clone())
+            }
+        }
+    }
+    return out
+}
+
+priv fn rig_ext_parse_toml(text: str, dir: str, manifest_path: str) -> ba_commands.svc.types.ExtManifest {
+    let id: str = ""
+    let name: str = ""
+    let version: str = ""
+    let description: str = ""
+    let library_path: str = ""
+    let api_version: u32 = 1u32
+    let capabilities: Vec<str> = Vec.new<str>()
+    let commands: Vec<str> = Vec.new<str>()
+    let panels: Vec<str> = Vec.new<str>()
+    let overlays: Vec<str> = Vec.new<str>()
+    let blood_name: str = ""
+    let blood_dir: str = ""
+    let blood_entry: str = ""
+    let blood_version: str = ""
+    let has_blood: bool = false
+    let section: str = ""
+    let lines: Vec<str> = rig_lines(text)
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw_line: str = lines[li]
+        let no_comment: str = rig_strip_comment(raw_line)
+        let line: str = rig_trim_ws(no_comment)
+        li = li + 1u64
+        let ln: u64 = line.len()
+        if ln == 0u64 {
+            continue
+        }
+        if ln >= 2u64 && line.byte(0u64) == '[' && line.byte(ln - 1u64) == ']' {
+            let inner: str = rig_trim_ws(line[1u64..(ln - 1u64)])
+            section = ba_commands.jv.lower(inner)
+            continue
+        }
+        if ba_commands.jv.split_once(line, "=") is .Some(kv) {
+            let key_raw: str = rig_trim_ws(kv.0).clone()
+            let val_raw: str = rig_trim_ws(kv.1).clone()
+            let key_l: str = ba_commands.jv.lower(key_raw)
+            let val_s: str = rig_toml_value_str(val_raw).clone()
+            let is_ext_sec: bool = section == "extension" || section == "" || section == "manifest"
+            let is_blood_sec: bool = section == "blood" || section == "blood_pkg" || section == "package" || section == "bloodpackage"
+            if is_ext_sec {
+                if key_l == "id" {
+                    id = val_s.clone()
+                } else if key_l == "name" {
+                    name = val_s.clone()
+                } else if key_l == "version" {
+                    version = val_s.clone()
+                } else if key_l == "description" {
+                    description = val_s.clone()
+                } else if key_l == "library_path" || key_l == "library" {
+                    library_path = val_s.clone()
+                } else if key_l == "api_version" {
+                    if ba_commands.jv.parse_u64_opt(val_s) is .Some(v) {
+                        if v <= 4294967295u64 {
+                            api_version = v.to_u32()
+                        }
+                    }
+                } else if key_l == "capabilities" {
+                    let vals: Vec<str> = rig_toml_str_list(val_raw)
+                    let vi: u64 = 0u64
+                    while vi < vals.len() {
+                        capabilities.push(vals[vi].clone())
+                        vi = vi + 1u64
+                    }
+                } else if key_l == "commands" {
+                    let vals: Vec<str> = rig_toml_str_list(val_raw)
+                    let vi: u64 = 0u64
+                    while vi < vals.len() {
+                        commands.push(vals[vi].clone())
+                        vi = vi + 1u64
+                    }
+                } else if key_l == "panels" {
+                    let vals: Vec<str> = rig_toml_str_list(val_raw)
+                    let vi: u64 = 0u64
+                    while vi < vals.len() {
+                        panels.push(vals[vi].clone())
+                        vi = vi + 1u64
+                    }
+                } else if key_l == "overlays" {
+                    let vals: Vec<str> = rig_toml_str_list(val_raw)
+                    let vi: u64 = 0u64
+                    while vi < vals.len() {
+                        overlays.push(vals[vi].clone())
+                        vi = vi + 1u64
+                    }
+                } else if ba_commands.jv.strip_prefix(key_l, "blood.") is .Some(sub) {
+                    has_blood = true
+                    if sub == "name" {
+                        blood_name = val_s.clone()
+                    } else if sub == "dir" {
+                        blood_dir = val_s.clone()
+                    } else if sub == "entry" {
+                        blood_entry = val_s.clone()
+                    } else if sub == "version" {
+                        blood_version = val_s.clone()
+                    }
+                }
+            } else if is_blood_sec {
+                if key_l == "name" {
+                    has_blood = true
+                    blood_name = val_s.clone()
+                } else if key_l == "dir" {
+                    has_blood = true
+                    blood_dir = val_s.clone()
+                } else if key_l == "entry" {
+                    has_blood = true
+                    blood_entry = val_s.clone()
+                } else if key_l == "version" {
+                    has_blood = true
+                    blood_version = val_s.clone()
+                }
+            }
+        }
+    }
+    if id.len() == 0u64 {
+        if name.len() > 0u64 {
+            id = name.clone()
+        } else {
+            if ba_commands.path.file_name(dir) is .Some(base) {
+                id = base.clone()
+            } else {
+                id = "extension"
+            }
+        }
+    }
+    if name.len() == 0u64 {
+        name = id.clone()
+    }
+    if version.len() == 0u64 {
+        version = "0.0.0"
+    }
+    if library_path.len() == 0u64 {
+        if has_blood && blood_entry.len() > 0u64 {
+            library_path = ba_commands.path.join(dir, blood_entry)
+        } else {
+            library_path = manifest_path.clone()
+        }
+    }
+    let bp: Option<ba_commands.svc.types.BloodPackageSpec> = .None
+    if has_blood {
+        let pkg_name: str = if blood_name.len() > 0u64 { blood_name.clone() } else { id.clone() }
+        let pkg_dir: str = if blood_dir.len() > 0u64 { blood_dir.clone() } else { "." }
+        let pkg_entry: str = if blood_entry.len() > 0u64 { blood_entry.clone() } else { "src/main.blood" }
+        let pkg_version: str = if blood_version.len() > 0u64 { blood_version.clone() } else { version.clone() }
+        bp = .Some(ba_commands.svc.types.BloodPackageSpec {
+            name: pkg_name,
+            dir: pkg_dir,
+            entry: pkg_entry,
+            version: pkg_version,
+        })
+    }
+    return ba_commands.svc.types.ExtManifest {
+        id: id.clone(),
+        name: name.clone(),
+        version: version.clone(),
+        api_version: api_version,
+        dir: dir.clone(),
+        library_path: library_path.clone(),
+        description: description.clone(),
+        blood_pkg: bp,
+        capabilities: capabilities,
+        commands: commands,
+        panels: panels,
+        overlays: overlays,
+        loaded: false,
+    }
+}
+
+priv fn rig_ext_parse_file(path: str, dir: str) -> Option<ba_commands.svc.types.ExtManifest> needs { std.sys.Fs } {
+    let res: Result<str, str> = ba_commands.path.read_text(path)
+    if res is .Ok(text) {
+        return .Some(rig_ext_parse_toml(text, dir, path))
+    }
+    return .None
+}
+
+priv fn rig_manifest_has_id(list: [ba_commands.svc.types.ExtManifest], id: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn rig_manifest_find(list: [ba_commands.svc.types.ExtManifest], id: str) -> Option<ba_commands.svc.types.ExtManifest> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id {
+            return .Some(list[i].clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn rig_roots_add(mut roots: Vec<str>, p: str) {
+    if p.len() == 0u64 {
+        return
+    }
+    if !ba_commands.jv.contains_str(roots.view_of(), p) {
+        roots.push(p.clone())
+    }
+}
+
+priv fn rig_ext_discover_impl(project_dir: Option<str>, extra_dirs: [str]) -> Result<Vec<ba_commands.svc.types.ExtManifest>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<str> = Vec.new<str>()
+    let env_res: Result<str, ba_protocol.CommandError> = ba_commands.path.expand_path(r#"$BA_EXTENSIONS_DIR"#, "")
+    if env_res is .Ok(raw) {
+        if raw.len() > 0u64 && raw != r#"$BA_EXTENSIONS_DIR"# {
+            let parts: Vec<str> = ba_commands.path.split_paths(raw)
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                rig_roots_add(mut roots, parts[pi])
+                pi = pi + 1u64
+            }
+        }
+    }
+    let pd_opt: Option<str> = project_dir.clone()
+    if pd_opt is .Some(pd) {
+        if pd.len() > 0u64 {
+            let p1: str = ba_commands.path.join(pd, ".baku")
+            let p2: str = ba_commands.path.join(p1, "extensions")
+            rig_roots_add(mut roots, p2)
+        }
+    }
+    let home_res: Result<str, ba_protocol.CommandError> = ba_commands.path.expand_path("~/.local/share/baku/extensions", "")
+    if home_res is .Ok(hp) {
+        rig_roots_add(mut roots, hp)
+    }
+    let ei: u64 = 0u64
+    while ei < extra_dirs.len() {
+        rig_roots_add(mut roots, extra_dirs[ei])
+        ei = ei + 1u64
+    }
+    let manifests: Vec<ba_commands.svc.types.ExtManifest> = Vec.new<ba_commands.svc.types.ExtManifest>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let root: str = roots[ri]
+        ri = ri + 1u64
+        if !ba_commands.path.is_dir(root) {
+            continue
+        }
+        let direct: str = ba_commands.path.join(root, "extension.toml")
+        if ba_commands.path.is_file(direct) {
+            if rig_ext_parse_file(direct, root) is .Some(m) {
+                if !rig_manifest_has_id(manifests.view_of(), m.id) {
+                    manifests.push(m)
+                }
+            }
+        }
+        let dir_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = ba_commands.path.list_dir(root)
+        if dir_res is .Ok(entries) {
+            let di: u64 = 0u64
+            while di < entries.len() {
+                let ent_name: str = entries[di].name
+                let sub: str = ba_commands.path.join(root, ent_name)
+                di = di + 1u64
+                if ba_commands.path.is_dir(sub) {
+                    let mp: str = ba_commands.path.join(sub, "extension.toml")
+                    if ba_commands.path.is_file(mp) {
+                        if rig_ext_parse_file(mp, sub) is .Some(m) {
+                            if !rig_manifest_has_id(manifests.view_of(), m.id) {
+                                manifests.push(m)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return .Ok(manifests)
+}
+
+priv fn rig_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x.is_nan() {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+priv fn rig_float_abs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+priv fn rig_dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx: f32 = b[0] - a[0]
+    let dy: f32 = b[1] - a[1]
+    let dz: f32 = b[2] - a[2]
+    return std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn rig_dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx: f32 = b[0] - a[0]
+    let dy: f32 = b[1] - a[1]
+    let dz: f32 = b[2] - a[2]
+    return dx * dx + dy * dy + dz * dz
+}
+
+priv fn rig_ik_find_joint(joints: [ba_commands.svc.types.IkJoint], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < joints.len() {
+        if joints[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn rig_solve_edge(mut pos: Vec<[f32; 3]>, a: u64, b: u64, len: f32, pa: bool, pb: bool) {
+    if pa && pb {
+        return
+    }
+    let x: [f32; 3] = pos[a]
+    let y: [f32; 3] = pos[b]
+    let dx: f32 = y[0] - x[0]
+    let dy: f32 = y[1] - x[1]
+    let dz: f32 = y[2] - x[2]
+    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist <= 0.0000001f32 {
+        return
+    }
+    let err: f32 = dist - len
+    let cx: f32 = dx * (err / dist)
+    let cy: f32 = dy * (err / dist)
+    let cz: f32 = dz * (err / dist)
+    if pa {
+        pos[b] = [y[0] - cx, y[1] - cy, y[2] - cz]
+    } else if pb {
+        pos[a] = [x[0] + cx, x[1] + cy, x[2] + cz]
+    } else {
+        pos[a] = [x[0] + cx * 0.5f32, x[1] + cy * 0.5f32, x[2] + cz * 0.5f32]
+        pos[b] = [y[0] - cx * 0.5f32, y[1] - cy * 0.5f32, y[2] - cz * 0.5f32]
+    }
+}
+
+priv fn rig_ik_balance(mut pos: Vec<[f32; 3]>, parents: [i32], pinned: [bool], floor_z: f32, floor_on: bool) {
+    let n: u64 = pos.len()
+    if n == 0u64 {
+        return
+    }
+    let has_support: bool = false
+    let min_x: f32 = 0.0f32
+    let max_x: f32 = 0.0f32
+    let min_y: f32 = 0.0f32
+    let max_y: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        if pinned[i] {
+            let p: [f32; 3] = pos[i]
+            if !has_support {
+                has_support = true
+                min_x = p[0]
+                max_x = p[0]
+                min_y = p[1]
+                max_y = p[1]
+            } else {
+                if p[0] < min_x { min_x = p[0] }
+                if p[0] > max_x { max_x = p[0] }
+                if p[1] < min_y { min_y = p[1] }
+                if p[1] > max_y { max_y = p[1] }
+            }
+        }
+        i = i + 1u64
+    }
+    if !has_support {
+        i = 0u64
+        while i < n {
+            if parents[i] < 0i32 {
+                let p: [f32; 3] = pos[i]
+                if !has_support {
+                    has_support = true
+                    min_x = p[0]
+                    max_x = p[0]
+                    min_y = p[1]
+                    max_y = p[1]
+                } else {
+                    if p[0] < min_x { min_x = p[0] }
+                    if p[0] > max_x { max_x = p[0] }
+                    if p[1] < min_y { min_y = p[1] }
+                    if p[1] > max_y { max_y = p[1] }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    if !has_support {
+        return
+    }
+    let cx: f32 = 0.0f32
+    let cy: f32 = 0.0f32
+    i = 0u64
+    while i < n {
+        let p: [f32; 3] = pos[i]
+        cx = cx + p[0]
+        cy = cy + p[1]
+        i = i + 1u64
+    }
+    let inv: f32 = 1.0f32 / n.to_f32()
+    cx = cx * inv
+    cy = cy * inv
+    let tx: f32 = rig_clamp_f32(cx, min_x, max_x)
+    let ty: f32 = rig_clamp_f32(cy, min_y, max_y)
+    let dx: f32 = tx - cx
+    let dy: f32 = ty - cy
+    if rig_float_abs(dx) + rig_float_abs(dy) <= 0.0000001f32 {
+        return
+    }
+    i = 0u64
+    while i < n {
+        if !pinned[i] {
+            let p: [f32; 3] = pos[i]
+            let nz: f32 = p[2]
+            if floor_on && nz < floor_z {
+                nz = floor_z
+            }
+            pos[i] = [p[0] + dx, p[1] + dy, nz]
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn rig_ik_error(
+    pos: Vec<[f32; 3]>,
+    rest: Vec<f32>,
+    parents: [i32],
+    pin_indices: Vec<u64>,
+    pin_pos: Vec<[f32; 3]>,
+    drag_idx: Option<u64>,
+    drag_pos: [f32; 3],
+    drag_weight: f32,
+    floor_z: f32,
+    floor_on: bool,
+) -> f32 {
+    let err: f32 = 0.0f32
+    let n: u64 = pos.len()
+    let i: u64 = 0u64
+    while i < pin_indices.len() {
+        let d: f32 = rig_dist3(pos[pin_indices[i]], pin_pos[i])
+        if d > err { err = d }
+        i = i + 1u64
+    }
+    if drag_idx is .Some(di) {
+        if drag_weight > 0.0f32 {
+            let d2: f32 = rig_dist3(pos[di], drag_pos)
+            if d2 > err { err = d2 }
+        }
+    }
+    i = 0u64
+    while i < n {
+        let p: i32 = parents[i]
+        if p >= 0i32 {
+            let d3: f32 = rig_dist3(pos[i], pos[p.to_u64()])
+            let e3: f32 = rig_float_abs(d3 - rest[i])
+            if e3 > err { err = e3 }
+        }
+        if floor_on {
+            let z: f32 = pos[i][2]
+            if z < floor_z {
+                let ef: f32 = floor_z - z
+                if ef > err { err = ef }
+            }
+        }
+        i = i + 1u64
+    }
+    return err
+}
+
+priv fn rig_w_add(mut acc: Vec<(u32, f32)>, bone: u32, w: f32) {
+    let n: u64 = acc.len()
+    let i: u64 = 0u64
+    while i < n {
+        let pair: (u32, f32) = acc[i]
+        if pair.0 == bone {
+            acc[i] = (bone, pair.1 + w)
+            return
+        }
+        i = i + 1u64
+    }
+    acc.push((bone, w))
+}
+
+priv fn rig_prune_weights(weights: Vec<(u32, f32)>, min_w: f32, max_inf: u32) -> Vec<(u32, f32)> {
+    let filtered: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+    let i: u64 = 0u64
+    while i < weights.len() {
+        let pair: (u32, f32) = weights[i]
+        let w: f32 = pair.1
+        if w.is_finite() && w > 0.0f32 && w >= min_w {
+            filtered.push(pair)
+        }
+        i = i + 1u64
+    }
+    let fnr: u64 = filtered.len()
+    if fnr == 0u64 {
+        return Vec.new<(u32, f32)>()
+    }
+    let used: Vec<bool> = Vec.filled<bool>(fnr, false)
+    let sorted: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+    let k: u64 = 0u64
+    while k < fnr {
+        let best: u64 = 0u64
+        let best_w: f32 = -1.0f32
+        let have: bool = false
+        let j: u64 = 0u64
+        while j < fnr {
+            if !used[j] {
+                let w: f32 = filtered[j].1
+                if !have || w > best_w {
+                    have = true
+                    best = j
+                    best_w = w
+                }
+            }
+            j = j + 1u64
+        }
+        used[best] = true
+        sorted.push(filtered[best])
+        k = k + 1u64
+    }
+    let limit: u64 = if max_inf > 0u32 && sorted.len() > max_inf.to_u64() {
+        max_inf.to_u64()
+    } else {
+        sorted.len()
+    }
+    let top: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+    let ti: u64 = 0u64
+    let sum: f32 = 0.0f32
+    while ti < limit {
+        let pair: (u32, f32) = sorted[ti]
+        sum = sum + pair.1
+        top.push(pair)
+        ti = ti + 1u64
+    }
+    if sum <= 0.0f32 || !sum.is_finite() {
+        return Vec.new<(u32, f32)>()
+    }
+    let out: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+    ti = 0u64
+    while ti < top.len() {
+        let pair: (u32, f32) = top[ti]
+        out.push((pair.0, pair.1 / sum))
+        ti = ti + 1u64
+    }
+    return out
+}
+
+priv fn rig_validate_tris(pos_len: u64, tris: [[u32; 3]]) -> Result<(), ba_protocol.CommandError> {
+    let i: u64 = 0u64
+    while i < tris.len() {
+        let t: [u32; 3] = tris[i]
+        if t[0].to_u64() >= pos_len || t[1].to_u64() >= pos_len || t[2].to_u64() >= pos_len {
+            return .Err(ba_commands.jv.err_val("mesh triangle index out of bounds"))
+        }
+        i = i + 1u64
+    }
+    return .Ok(())
+}
+
+priv fn rig_compute_normals(positions: [[f32; 3]], tris: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let n: u64 = positions.len()
+    let acc: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let i: u64 = 0u64
+    while i < tris.len() {
+        let t: [u32; 3] = tris[i]
+        let ia: u64 = t[0].to_u64()
+        let ib: u64 = t[1].to_u64()
+        let ic: u64 = t[2].to_u64()
+        let a: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(positions[ia])
+        let b: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(positions[ib])
+        let c: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(positions[ic])
+        let nn: [f32; 3] = ba_commands.math.Vec3.to_f32(ba_commands.math.Vec3.cross(ba_commands.math.Vec3.sub(b, a), ba_commands.math.Vec3.sub(c, a)))
+        let pa: [f32; 3] = acc[ia]
+        let pb: [f32; 3] = acc[ib]
+        let pc: [f32; 3] = acc[ic]
+        acc[ia] = [pa[0] + nn[0], pa[1] + nn[1], pa[2] + nn[2]]
+        acc[ib] = [pb[0] + nn[0], pb[1] + nn[1], pb[2] + nn[2]]
+        acc[ic] = [pc[0] + nn[0], pc[1] + nn[1], pc[2] + nn[2]]
+        i = i + 1u64
+    }
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    i = 0u64
+    while i < n {
+        let v: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(acc[i])
+        let nrm: ba_commands.math.Vec3 = ba_commands.math.Vec3.norm_or(v, ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+        out.push(ba_commands.math.Vec3.to_f32(nrm))
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn rig_find_tri_with_vertex(tris: [[u32; 3]], vi: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < tris.len() {
+        let t: [u32; 3] = tris[i]
+        if t[0].to_u64() == vi || t[1].to_u64() == vi || t[2].to_u64() == vi {
+            return i
+        }
+        i = i + 1u64
+    }
+    return 0u64
+}
+
+priv fn rig_norm_bone(s: str) -> str {
+    let out: str = ""
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            std.text.push_byte(mut out, b + 32u8)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn rig_side_base(norm: str) -> str {
+    let n: u64 = norm.len()
+    if n >= 2u64 {
+        let last: u8 = norm.byte(n - 1u64)
+        if last == 'l' || last == 'r' {
+            return norm[0u64..(n - 1u64)]
+        }
+    }
+    return ""
+}
+
+priv fn rig_ue_keep(norm: str) -> bool {
+    if norm == "root" || norm == "pelvis" || norm == "neck01" || norm == "neck02" || norm == "head" {
+        return true
+    }
+    if norm == "spine01" || norm == "spine02" || norm == "spine03" || norm == "spine04" || norm == "spine05" {
+        return true
+    }
+    let base: str = rig_side_base(norm)
+    if base.len() > 0u64 {
+        if base == "clavicle" || base == "upperarm" || base == "lowerarm" || base == "hand"
+            || base == "thigh" || base == "calf" || base == "foot" || base == "ball" {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn rig_unity_keep(norm: str) -> bool {
+    if norm == "hips" || norm == "spine" || norm == "chest" || norm == "upperchest" || norm == "neck" || norm == "head" {
+        return true
+    }
+    if norm == "leftshoulder" || norm == "rightshoulder" { return true }
+    if norm == "leftupperarm" || norm == "rightupperarm" { return true }
+    if norm == "leftlowerarm" || norm == "rightlowerarm" { return true }
+    if norm == "lefthand" || norm == "righthand" { return true }
+    if norm == "leftupperleg" || norm == "rightupperleg" { return true }
+    if norm == "leftlowerleg" || norm == "rightlowerleg" { return true }
+    if norm == "leftfoot" || norm == "rightfoot" { return true }
+    if norm == "lefttoes" || norm == "righttoes" { return true }
+    let base: str = rig_side_base(norm)
+    if base.len() > 0u64 {
+        if base == "shoulder" || base == "upperarm" || base == "lowerarm" || base == "hand"
+            || base == "upperleg" || base == "lowerleg" || base == "foot" || base == "toes" {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn rig_mixamo_keep(norm: str) -> bool {
+    let base: str = match ba_commands.jv.strip_prefix(norm, "mixamorig") {
+        .Some(x) => x,
+        .None => norm,
+    }
+    if base == "hips" || base == "spine" || base == "spine1" || base == "spine2" || base == "neck" || base == "head" {
+        return true
+    }
+    if base == "leftshoulder" || base == "rightshoulder" { return true }
+    if base == "leftarm" || base == "rightarm" { return true }
+    if base == "leftforearm" || base == "rightforearm" { return true }
+    if base == "lefthand" || base == "righthand" { return true }
+    if base == "leftupleg" || base == "rightupleg" { return true }
+    if base == "leftleg" || base == "rightleg" { return true }
+    if base == "leftfoot" || base == "rightfoot" { return true }
+    if base == "lefttoebase" || base == "righttoebase" { return true }
+    return false
+}
+
+priv fn rig_minimal_keep(norm: str) -> bool {
+    if norm == "root" || norm == "hips" || norm == "pelvis" || norm == "spine" || norm == "head" {
+        return true
+    }
+    if norm == "leftupperarm" || norm == "rightupperarm" { return true }
+    if norm == "leftlowerarm" || norm == "rightlowerarm" { return true }
+    if norm == "lefthand" || norm == "righthand" { return true }
+    if norm == "leftupperleg" || norm == "rightupperleg" { return true }
+    if norm == "leftlowerleg" || norm == "rightlowerleg" { return true }
+    if norm == "leftfoot" || norm == "rightfoot" { return true }
+    if norm == "leftarm" || norm == "rightarm" { return true }
+    if norm == "leftforearm" || norm == "rightforearm" { return true }
+    if norm == "leftupleg" || norm == "rightupleg" { return true }
+    if norm == "leftleg" || norm == "rightleg" { return true }
+    let base: str = rig_side_base(norm)
+    if base.len() > 0u64 {
+        if base == "upperarm" || base == "lowerarm" || base == "hand"
+            || base == "thigh" || base == "calf" || base == "foot" {
+            return true
+        }
+        if base == "upperleg" || base == "lowerleg" || base == "leg" || base == "arm" || base == "forearm" || base == "upleg" {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn rig_preset_keeps(preset_l: str, bone: str) -> bool {
+    let norm: str = rig_norm_bone(bone)
+    if preset_l == "ue_mannequin" {
+        return rig_ue_keep(norm)
+    }
+    if preset_l == "unity_humanoid" {
+        return rig_unity_keep(norm)
+    }
+    if preset_l == "mixamo" {
+        return rig_mixamo_keep(norm)
+    }
+    if preset_l == "minimal" {
+        return rig_minimal_keep(norm)
+    }
+    return false
+}
+
+priv fn rig_reduce_game_rig_impl(req: ba_commands.svc.types.GameRigReduceReq) -> Result<ba_commands.svc.types.GameRigReduceResp, ba_protocol.CommandError> {
+    let n: u64 = req.bone_names.len()
+    let preset_l: str = ba_commands.jv.lower(req.preset)
+    if !(preset_l == "ue_mannequin" || preset_l == "unity_humanoid" || preset_l == "mixamo" || preset_l == "minimal") {
+        return .Err(ba_commands.jv.err_val("unknown rig preset: $preset_l"))
+    }
+    let wvi: u64 = 0u64
+    while wvi < req.vertex_weights.len() {
+        let pairs: Vec<(u32, f32)> = req.vertex_weights[wvi].clone()
+        let pi: u64 = 0u64
+        while pi < pairs.len() {
+            let pair: (u32, f32) = pairs[pi]
+            if pair.0.to_u64() >= n {
+                return .Err(ba_commands.jv.err_val("vertex weight bone index out of bounds"))
+            }
+            pi = pi + 1u64
+        }
+        wvi = wvi + 1u64
+    }
+    let pars: Vec<i32> = Vec.filled<i32>(n, -1i32)
+    let has_parents: bool = false
+    let parents_opt: Option<Vec<i32>> = req.bone_parents.clone()
+    if parents_opt is .Some(ps) {
+        if ps.len() != n {
+            return .Err(ba_commands.jv.err_val("bone_parents length does not match bone_names"))
+        }
+        has_parents = true
+        let i: u64 = 0u64
+        while i < n {
+            let p: i32 = ps[i]
+            if p < -1i32 {
+                return .Err(ba_commands.jv.err_val("bone parent index is invalid"))
+            }
+            if p >= 0i32 && p.to_u64() >= n {
+                return .Err(ba_commands.jv.err_val("bone parent index is out of bounds"))
+            }
+            pars[i] = p
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < n {
+            let cur: i32 = pars[i]
+            let steps: u64 = 0u64
+            while cur >= 0i32 {
+                steps = steps + 1u64
+                if steps > n {
+                    return .Err(ba_commands.jv.err_val("bone parent hierarchy contains a cycle"))
+                }
+                cur = pars[cur.to_u64()]
+            }
+            i = i + 1u64
+        }
+    }
+    let kept: Vec<bool> = Vec.filled<bool>(n, false)
+    let i: u64 = 0u64
+    while i < n {
+        kept[i] = rig_preset_keeps(preset_l, req.bone_names[i])
+        i = i + 1u64
+    }
+    let new_index: Vec<i32> = Vec.filled<i32>(n, -1i32)
+    let out_names: Vec<str> = Vec.new<str>()
+    i = 0u64
+    while i < n {
+        if kept[i] {
+            let idx: u64 = out_names.len()
+            new_index[i] = idx.to_i32()
+            out_names.push(req.bone_names[i].clone())
+        }
+        i = i + 1u64
+    }
+    let redirect: Vec<i32> = Vec.filled<i32>(n, -1i32)
+    i = 0u64
+    while i < n {
+        if kept[i] {
+            redirect[i] = new_index[i]
+        } else if has_parents {
+            let cur: i32 = pars[i]
+            let steps: u64 = 0u64
+            while cur >= 0i32 && steps <= n {
+                let cu: u64 = cur.to_u64()
+                if kept[cu] {
+                    redirect[i] = new_index[cu]
+                    break
+                }
+                cur = pars[cu]
+                steps = steps + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let out_weights: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(req.vertex_weights.len())
+    let vi: u64 = 0u64
+    while vi < req.vertex_weights.len() {
+        let acc: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+        let src: Vec<(u32, f32)> = req.vertex_weights[vi].clone()
+        let pi: u64 = 0u64
+        while pi < src.len() {
+            let pair: (u32, f32) = src[pi]
+            let old_b: u64 = pair.0.to_u64()
+            if old_b < n {
+                let nb: i32 = redirect[old_b]
+                if nb >= 0i32 {
+                    rig_w_add(mut acc, nb.to_u32(), pair.1)
+                }
+            }
+            pi = pi + 1u64
+        }
+        let pruned: Vec<(u32, f32)> = rig_prune_weights(acc, req.min_weight, req.max_influences)
+        out_weights.push(pruned)
+        vi = vi + 1u64
+    }
+    let removed: u64 = n - out_names.len()
+    let warnings: Vec<str> = Vec.new<str>()
+    if !has_parents && removed > 0u64 {
+        warnings.push("bone parent hierarchy missing; removed bone weights were dropped")
+    }
+    return .Ok(ba_commands.svc.types.GameRigReduceResp {
+        bone_names: out_names,
+        vertex_weights: out_weights,
+        removed_bones: removed,
+        warnings: warnings,
+    })
+}
+
+priv fn rig_finite3(v: [f32; 3]) -> bool {
+    return v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+priv fn rig_add_checked(a: u64, b: u64, what: str) -> Result<u64, ba_protocol.CommandError> {
+    let r: Option<u64> = ba_commands.jv.add_u64(a, b)
+    if r is .Some(s) {
+        return .Ok(s)
+    }
+    return .Err(ba_commands.jv.err_val("$what overflow"))
+}
+
+priv fn rig_links_kind_ok(kind: u32, idx: u32, nodes_n: u64, bodies_n: u64) -> bool {
+    if kind == 0u32 {
+        return idx.to_u64() < nodes_n
+    }
+    if kind == 1u32 {
+        return idx.to_u64() < bodies_n
+    }
+    return false
+}
+
+priv fn rig_links_validate_impl(req: ba_commands.svc.types.LinksStepReq) -> Result<(), ba_protocol.CommandError> {
+    let nn: u64 = req.nodes.len()
+    let bn: u64 = req.bodies.len()
+    let bpn: u64 = req.body_points.len()
+    let vn: u64 = req.vertices.len()
+    let tn: u64 = req.triangles.len()
+    if !(req.dt.is_finite() && req.dt > 0.0f32) {
+        return .Err(ba_commands.jv.err_val("links dt must be positive and finite"))
+    }
+    if !rig_finite3(req.gravity) {
+        return .Err(ba_commands.jv.err_val("links gravity must be finite"))
+    }
+    if !rig_finite3(req.wind) {
+        return .Err(ba_commands.jv.err_val("links wind must be finite"))
+    }
+    let ri: u64 = 0u64
+    while ri < req.rods.len() {
+        let r: ba_commands.svc.types.LinksRod = req.rods[ri]
+        ri = ri + 1u64
+        if r.count < 2u32 {
+            return .Err(ba_commands.jv.err_val("rod must contain at least two nodes"))
+        }
+        let end: u64 = match rig_add_checked(r.first.to_u64(), r.count.to_u64(), "rod node range") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if end > nn {
+            return .Err(ba_commands.jv.err_val("rod node range exceeds nodes"))
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < req.bodies.len() {
+        let b: ba_commands.svc.types.LinksBody = req.bodies[bi]
+        bi = bi + 1u64
+        if b.point_count == 0u32 {
+            return .Err(ba_commands.jv.err_val("body must contain at least one point"))
+        }
+        if !(b.mass.is_finite() && b.mass >= 0.0f32) {
+            return .Err(ba_commands.jv.err_val("body mass must be non-negative and finite"))
+        }
+        let endp: u64 = match rig_add_checked(b.first_point.to_u64(), b.point_count.to_u64(), "body point range") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if endp > bpn {
+            return .Err(ba_commands.jv.err_val("body point range exceeds body_points"))
+        }
+    }
+    let ji: u64 = 0u64
+    while ji < req.joints.len() {
+        let j: ba_commands.svc.types.LinksJoint = req.joints[ji]
+        ji = ji + 1u64
+        if !rig_links_kind_ok(j.a_kind, j.a, nn, bn) || !rig_links_kind_ok(j.b_kind, j.b, nn, bn) {
+            return .Err(ba_commands.jv.err_val("joint references an out-of-bounds node or body"))
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < req.colliders.len() {
+        let c: ba_commands.svc.types.LinksCollider = req.colliders[ci]
+        ci = ci + 1u64
+        let ev: u64 = match rig_add_checked(c.first_vertex.to_u64(), c.vertex_count.to_u64(), "collider vertex range") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if ev > vn {
+            return .Err(ba_commands.jv.err_val("collider vertex range exceeds vertices"))
+        }
+        let et: u64 = match rig_add_checked(c.first_triangle.to_u64(), c.triangle_count.to_u64(), "collider triangle range") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if et > tn {
+            return .Err(ba_commands.jv.err_val("collider triangle range exceeds triangles"))
+        }
+        let t0: u64 = c.first_triangle.to_u64()
+        let t1: u64 = et
+        let tu: u64 = t0
+        while tu < t1 {
+            let tv: [u32; 3] = req.triangles[tu]
+            if tv[0].to_u64() >= vn || tv[1].to_u64() >= vn || tv[2].to_u64() >= vn {
+                return .Err(ba_commands.jv.err_val("collider triangle index out of bounds"))
+            }
+            tu = tu + 1u64
+        }
+    }
+    if req.targets.len() > bn {
+        return .Err(ba_commands.jv.err_val("targets length exceeds bodies length"))
+    }
+    return .Ok(())
+}
+
+priv fn rig_rod_k(stretch_n: f32, h: f32) -> f32 {
+    let hh: f32 = h * h
+    if hh <= 0.0f32 {
+        return 0.5f32
+    }
+    let alpha_tilde: f32 = if stretch_n.is_finite() && stretch_n > 0.0f32 {
+        (1.0f32 / stretch_n) / hh
+    } else {
+        0.0f32
+    }
+    return 0.5f32 / (1.0f32 + alpha_tilde)
+}
+
+priv fn rig_links_stretch(rods: [ba_commands.svc.types.LinksRod], rest_nodes: [[f32; 3]], pos: [[f32; 3]]) -> f32 {
+    let best: f32 = 0.0f32
+    let ri: u64 = 0u64
+    while ri < rods.len() {
+        let r: ba_commands.svc.types.LinksRod = rods[ri]
+        ri = ri + 1u64
+        let first: u64 = r.first.to_u64()
+        let count: u64 = r.count.to_u64()
+        let j: u64 = 0u64
+        while j + 1u64 < count {
+            let a: u64 = first + j
+            let b: u64 = a + 1u64
+            let rl: f32 = rig_dist3(rest_nodes[a], rest_nodes[b])
+            let dl: f32 = rig_dist3(pos[a], pos[b])
+            let denom: f32 = if rl > 0.000001f32 { rl } else { 0.000001f32 }
+            let st: f32 = rig_float_abs(dl - rl) / denom
+            if st > best { best = st }
+            j = j + 1u64
+        }
+        if r.closed != 0u32 && count >= 2u64 {
+            let a: u64 = first + count - 1u64
+            let b: u64 = first
+            let rl: f32 = rig_dist3(rest_nodes[a], rest_nodes[b])
+            let dl: f32 = rig_dist3(pos[a], pos[b])
+            let denom: f32 = if rl > 0.000001f32 { rl } else { 0.000001f32 }
+            let st: f32 = rig_float_abs(dl - rl) / denom
+            if st > best { best = st }
+        }
+    }
+    return best
+}
+
+priv fn rig_saturate_u32(v: u64) -> u32 {
+    if v > 4294967295u64 {
+        return 4294967295u32
+    }
+    return v.to_u32()
+}
+
+priv fn rig_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn rig_poly_from_tri(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<RigPoly> {
+    let va: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(a)
+    let vb: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(b)
+    let vc: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(c)
+    let n0: ba_commands.math.Vec3 = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.sub(vb, va), ba_commands.math.Vec3.sub(vc, va))
+    let len: f64 = ba_commands.math.Vec3.len(n0)
+    if !(len > 1.0e-12) {
+        return .None
+    }
+    let nn: ba_commands.math.Vec3 = ba_commands.math.Vec3.div_s(n0, len)
+    let nf: [f32; 3] = ba_commands.math.Vec3.to_f32(nn)
+    let verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    verts.push(a)
+    verts.push(b)
+    verts.push(c)
+    return .Some(RigPoly {
+        verts: verts,
+        normal: nf,
+        w: rig_dot3(nf, a),
+    })
+}
+
+priv fn rig_polys_from_mesh(mesh: ba_commands.svc.types.TriMesh) -> Vec<RigPoly> {
+    let out: Vec<RigPoly> = Vec.new<RigPoly>()
+    let i: u64 = 0u64
+    while i < mesh.triangles.len() {
+        let t: [u32; 3] = mesh.triangles[i]
+        let a: [f32; 3] = mesh.positions[t[0].to_u64()]
+        let b: [f32; 3] = mesh.positions[t[1].to_u64()]
+        let c: [f32; 3] = mesh.positions[t[2].to_u64()]
+        if rig_poly_from_tri(a, b, c) is .Some(p) {
+            out.push(p)
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn rig_poly_side(poly: RigPoly, n: [f32; 3], w: f32) -> i32 {
+    let has_pos: bool = false
+    let has_neg: bool = false
+    let i: u64 = 0u64
+    while i < poly.verts.len() {
+        let d: f32 = rig_dot3(n, poly.verts[i]) - w
+        if d > RIG_EPS { has_pos = true }
+        if d < -RIG_EPS { has_neg = true }
+        i = i + 1u64
+    }
+    if has_pos && has_neg {
+        return 4i32
+    }
+    if has_pos {
+        return 2i32
+    }
+    if has_neg {
+        return 3i32
+    }
+    if rig_dot3(poly.normal, n) >= 0.0f32 {
+        return 0i32
+    }
+    return 1i32
+}
+
+priv fn rig_clean_ring(verts: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let i: u64 = 0u64
+    while i < verts.len() {
+        let p: [f32; 3] = verts[i]
+        let add: bool = true
+        if out.len() > 0u64 {
+            let last: [f32; 3] = out[out.len() - 1u64]
+            if rig_dist_sq3(last, p) <= 1.0e-12f32 {
+                add = false
+            }
+        }
+        if add {
+            out.push(p)
+        }
+        i = i + 1u64
+    }
+    if out.len() > 1u64 {
+        let first: [f32; 3] = out[0u64]
+        let last2: [f32; 3] = out[out.len() - 1u64]
+        if rig_dist_sq3(first, last2) <= 1.0e-12f32 {
+            let _ = out.pop() ?? [0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+    return out
+}
+
+priv fn rig_poly_split(move poly: RigPoly, n: [f32; 3], w: f32) -> RigPolyPair {
+    let pn: [f32; 3] = poly.normal
+    let pw: f32 = poly.w
+    let count: u64 = poly.verts.len()
+    let fv: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let bv: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    if count < 3u64 {
+        return RigPolyPair { front: Vec.new<RigPoly>(), back: Vec.new<RigPoly>() }
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let next: u64 = if i + 1u64 >= count { 0u64 } else { i + 1u64 }
+        let a: [f32; 3] = poly.verts[i]
+        let b: [f32; 3] = poly.verts[next]
+        let da: f32 = rig_dot3(n, a) - w
+        let db: f32 = rig_dot3(n, b) - w
+        if da >= -RIG_EPS {
+            fv.push(a)
+        }
+        if da <= RIG_EPS {
+            bv.push(a)
+        }
+        if (da > RIG_EPS && db < -RIG_EPS) || (da < -RIG_EPS && db > RIG_EPS) {
+            let denom: f32 = da - db
+            let t: f32 = if denom != 0.0f32 { da / denom } else { 0.0f32 }
+            let p: [f32; 3] = [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+            fv.push(p)
+            bv.push(p)
+        }
+        i = i + 1u64
+    }
+    let front_ring: Vec<[f32; 3]> = rig_clean_ring(fv)
+    let back_ring: Vec<[f32; 3]> = rig_clean_ring(bv)
+    let front: Vec<RigPoly> = Vec.new<RigPoly>()
+    let back: Vec<RigPoly> = Vec.new<RigPoly>()
+    if front_ring.len() >= 3u64 {
+        front.push(RigPoly { verts: front_ring, normal: pn, w: pw })
+    }
+    if back_ring.len() >= 3u64 {
+        back.push(RigPoly { verts: back_ring, normal: pn, w: pw })
+    }
+    return RigPolyPair { front: front, back: back }
+}
+
+priv fn rig_empty_node() -> RigBspNode {
+    return RigBspNode {
+        has_plane: false,
+        normal: [0.0f32, 0.0f32, 0.0f32],
+        w: 0.0f32,
+        front: std.u64.MAX,
+        back: std.u64.MAX,
+        polys: Vec.new<RigPoly>(),
+    }
+}
+
+priv fn rig_bsp_add_polys(mut nodes: Vec<RigBspNode>, root: u64, move polys: Vec<RigPoly>) {
+    if polys.len() == 0u64 {
+        return
+    }
+    let stack: Vec<RigWork> = Vec.new<RigWork>()
+    stack.push(RigWork { idx: root, polys: polys })
+    while stack.len() > 0u64 {
+        let popped: Option<RigWork> = .Some(stack.pop() ?? RigWork { idx: root, polys: Vec.new<RigPoly>() })
+        if popped is .Some(work) {
+            let idx: u64 = work.idx
+            let batch: Vec<RigPoly> = work.polys
+            if batch.len() == 0u64 {
+                continue
+            }
+            let pn: [f32; 3] = if nodes[idx].has_plane {
+                nodes[idx].normal
+            } else {
+                let np: [f32; 3] = batch[0].normal
+                let nw: f32 = batch[0].w
+                nodes[idx].has_plane = true
+                nodes[idx].normal = np
+                nodes[idx].w = nw
+                np
+            }
+            let pw: f32 = nodes[idx].w
+            let front_list: Vec<RigPoly> = Vec.new<RigPoly>()
+            let back_list: Vec<RigPoly> = Vec.new<RigPoly>()
+            let bi: u64 = 0u64
+            while bi < batch.len() {
+                let poly: RigPoly = batch[bi].clone()
+                bi = bi + 1u64
+                let side: i32 = rig_poly_side(poly, pn, pw)
+                if side == 0i32 || side == 1i32 {
+                    nodes[idx].polys.push(poly)
+                } else if side == 2i32 {
+                    front_list.push(poly)
+                } else if side == 3i32 {
+                    back_list.push(poly)
+                } else {
+                    let sp: RigPolyPair = rig_poly_split(move poly, pn, pw)
+                    let fi: u64 = 0u64
+                    while fi < sp.front.len() {
+                        front_list.push(sp.front[fi].clone())
+                        fi = fi + 1u64
+                    }
+                    let bj: u64 = 0u64
+                    while bj < sp.back.len() {
+                        back_list.push(sp.back[bj].clone())
+                        bj = bj + 1u64
+                    }
+                }
+            }
+            if front_list.len() > 0u64 {
+                let fidx: u64 = nodes[idx].front
+                if fidx != std.u64.MAX {
+                    stack.push(RigWork { idx: fidx, polys: front_list })
+                } else {
+                    let new_idx: u64 = nodes.len()
+                    nodes.push(rig_empty_node())
+                    nodes[idx].front = new_idx
+                    stack.push(RigWork { idx: new_idx, polys: front_list })
+                }
+            }
+            if back_list.len() > 0u64 {
+                let bidx: u64 = nodes[idx].back
+                if bidx != std.u64.MAX {
+                    stack.push(RigWork { idx: bidx, polys: back_list })
+                } else {
+                    let new_idx2: u64 = nodes.len()
+                    nodes.push(rig_empty_node())
+                    nodes[idx].back = new_idx2
+                    stack.push(RigWork { idx: new_idx2, polys: back_list })
+                }
+            }
+        }
+    }
+}
+
+priv fn rig_bsp_clip(nodes: Vec<RigBspNode>, idx: u64, move polys: Vec<RigPoly>) -> Vec<RigPoly> {
+    if idx == std.u64.MAX {
+        return polys
+    }
+    if !nodes[idx].has_plane {
+        return polys
+    }
+    let pn: [f32; 3] = nodes[idx].normal
+    let pw: f32 = nodes[idx].w
+    let _fidx: u32 = 0u32
+    let fidx64: u64 = nodes[idx].front
+    let bidx64: u64 = nodes[idx].back
+    let front: Vec<RigPoly> = Vec.new<RigPoly>()
+    let back: Vec<RigPoly> = Vec.new<RigPoly>()
+    let pi: u64 = 0u64
+    while pi < polys.len() {
+        let poly: RigPoly = polys[pi].clone()
+        pi = pi + 1u64
+        let side: i32 = rig_poly_side(poly, pn, pw)
+        if side == 2i32 || side == 0i32 {
+            front.push(poly)
+        } else if side == 3i32 || side == 1i32 {
+            back.push(poly)
+        } else {
+            let sp: RigPolyPair = rig_poly_split(move poly, pn, pw)
+            let fi: u64 = 0u64
+            while fi < sp.front.len() {
+                front.push(sp.front[fi].clone())
+                fi = fi + 1u64
+            }
+            let bi: u64 = 0u64
+            while bi < sp.back.len() {
+                back.push(sp.back[bi].clone())
+                bi = bi + 1u64
+            }
+        }
+    }
+    let out_front: Vec<RigPoly> = if fidx64 != std.u64.MAX {
+        rig_bsp_clip(nodes, fidx64, move front)
+    } else {
+        front
+    }
+    let out_back: Vec<RigPoly> = if bidx64 != std.u64.MAX {
+        rig_bsp_clip(nodes, bidx64, move back)
+    } else {
+        Vec.new<RigPoly>()
+    }
+    let bi2: u64 = 0u64
+    while bi2 < out_back.len() {
+        out_front.push(out_back[bi2].clone())
+        bi2 = bi2 + 1u64
+    }
+    return out_front
+}
+
+priv fn rig_bsp_clip_to(mut nodes_a: Vec<RigBspNode>, root_a: u64, nodes_b: Vec<RigBspNode>, root_b: u64) {
+    let stack: Vec<u64> = Vec.new<u64>()
+    stack.push(root_a)
+    while stack.len() > 0u64 {
+        let pop: Option<u64> = .Some(stack.pop() ?? root_a)
+        if pop is .Some(idx) {
+            let old: Vec<RigPoly> = nodes_a[idx].polys.clone()
+            nodes_a[idx].polys = Vec.new<RigPoly>()
+            let clipped: Vec<RigPoly> = rig_bsp_clip(nodes_b, root_b, move old)
+            nodes_a[idx].polys = clipped
+            let fidx: u64 = nodes_a[idx].front
+            let bidx: u64 = nodes_a[idx].back
+            if fidx != std.u64.MAX {
+                stack.push(fidx)
+            }
+            if bidx != std.u64.MAX {
+                stack.push(bidx)
+            }
+        }
+    }
+}
+
+priv fn rig_bsp_invert(mut nodes: Vec<RigBspNode>) {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].has_plane {
+            let n: [f32; 3] = nodes[i].normal
+            nodes[i].normal = [-n[0], -n[1], -n[2]]
+            nodes[i].w = -nodes[i].w
+        }
+        let f: u64 = nodes[i].front
+        let b: u64 = nodes[i].back
+        nodes[i].front = b
+        nodes[i].back = f
+        let pi: u64 = 0u64
+        while pi < nodes[i].polys.len() {
+            let pn: [f32; 3] = nodes[i].polys[pi].normal
+            nodes[i].polys[pi].normal = [-pn[0], -pn[1], -pn[2]]
+            nodes[i].polys[pi].w = -nodes[i].polys[pi].w
+            nodes[i].polys[pi].verts.reverse()
+            pi = pi + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn rig_bsp_all_polys(move nodes: Vec<RigBspNode>) -> Vec<RigPoly> {
+    let out: Vec<RigPoly> = Vec.new<RigPoly>()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let node: RigBspNode = nodes[i].clone()
+        let pi: u64 = 0u64
+        while pi < node.polys.len() {
+            out.push(node.polys[pi].clone())
+            pi = pi + 1u64
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn rig_bsp_new_tree(move polys: Vec<RigPoly>) -> Vec<RigBspNode> {
+    let nodes: Vec<RigBspNode> = Vec.new<RigBspNode>()
+    nodes.push(rig_empty_node())
+    rig_bsp_add_polys(mut nodes, 0u64, move polys)
+    return nodes
+}
+
+priv fn rig_weld_add(mut verts: Vec<[f32; 3]>, p: [f32; 3]) -> u64 {
+    let i: u64 = 0u64
+    while i < verts.len() {
+        if rig_dist_sq3(verts[i], p) <= 1.0e-10f32 {
+            return i
+        }
+        i = i + 1u64
+    }
+    verts.push(p)
+    return verts.len() - 1u64
+}
+
+priv fn rig_mesh_finish(positions: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> ba_commands.svc.types.TriMesh {
+    let normals: Vec<[f32; 3]> = rig_compute_normals(positions.view_of(), triangles.view_of())
+    let uvs: Vec<[f32; 2]> = Vec.filled<[f32; 2]>(positions.len(), [0.0f32, 0.0f32])
+    let mats: Vec<u32> = Vec.filled<u32>(triangles.len(), 0u32)
+    return ba_commands.svc.types.TriMesh {
+        positions: positions.clone(),
+        triangles: triangles.clone(),
+        normals: normals,
+        uvs: uvs,
+        material_indices: mats,
+    }
+}
+
+priv fn rig_empty_mesh() -> ba_commands.svc.types.TriMesh {
+    return ba_commands.svc.types.TriMesh {
+        positions: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        uvs: Vec.new<[f32; 2]>(),
+        material_indices: Vec.new<u32>(),
+    }
+}
+
+priv fn rig_mesh_ensure(mesh: ba_commands.svc.types.TriMesh) -> ba_commands.svc.types.TriMesh {
+    if mesh.normals.len() == mesh.positions.len() && mesh.uvs.len() == mesh.positions.len() && mesh.material_indices.len() == mesh.triangles.len() {
+        return mesh.clone()
+    }
+    return rig_mesh_finish(mesh.positions, mesh.triangles)
+}
+
+priv fn rig_bool_polys_to_mesh(polys: Vec<RigPoly>) -> ba_commands.svc.types.TriMesh {
+    let verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let pi: u64 = 0u64
+    while pi < polys.len() {
+        let poly: RigPoly = polys[pi].clone()
+        pi = pi + 1u64
+        if poly.verts.len() < 3u64 {
+            continue
+        }
+        let idxs: Vec<u32> = Vec.new<u32>()
+        let vi: u64 = 0u64
+        while vi < poly.verts.len() {
+            let p: [f32; 3] = poly.verts[vi]
+            let idx: u64 = rig_weld_add(mut verts, p)
+            idxs.push(idx.to_u32())
+            vi = vi + 1u64
+        }
+        let ti: u64 = 1u64
+        while ti + 1u64 < idxs.len() {
+            let a: [f32; 3] = verts[idxs[0].to_u64()]
+            let b: [f32; 3] = verts[idxs[ti].to_u64()]
+            let c: [f32; 3] = verts[idxs[ti + 1u64].to_u64()]
+            let va: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(a)
+            let vb: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(b)
+            let vc: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(c)
+            let nn: ba_commands.math.Vec3 = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.sub(vb, va), ba_commands.math.Vec3.sub(vc, va))
+            if ba_commands.math.Vec3.len(nn) > 1.0e-12 {
+                tris.push([idxs[0], idxs[ti], idxs[ti + 1u64]])
+            }
+            ti = ti + 1u64
+        }
+    }
+    let fixed_tris: Vec<[u32; 3]> = rig_split_t_junctions(verts.view_of(), move tris)
+    return rig_mesh_finish(verts, fixed_tris)
+}
+
+priv fn rig_find_edge_t_vert(verts: [[f32; 3]], ia: u32, ib: u32, ic: u32) -> Option<u32> {
+    let a = ba_commands.math.Vec3.from_f32(verts[ia.to_u64()])
+    let b = ba_commands.math.Vec3.from_f32(verts[ib.to_u64()])
+    let ab = ba_commands.math.Vec3.sub(b, a)
+    let len_sq = ba_commands.math.Vec3.len_sq(ab)
+    if len_sq <= 1.0e-12 {
+        return .None
+    }
+    let eps: f64 = 1.0e-5
+    let eps_sq: f64 = eps * eps
+    let best_v: Option<u32> = .None
+    let best_mid: f64 = 1.0
+    let vi: u64 = 0u64
+    while vi < verts.len() {
+        let vu: u32 = vi.to_u32()
+        if vu != ia && vu != ib && vu != ic {
+            let p = ba_commands.math.Vec3.from_f32(verts[vi])
+            let ap = ba_commands.math.Vec3.sub(p, a)
+            let t = ba_commands.math.Vec3.dot(ap, ab) / len_sq
+            if t > 1.0e-5 && t < 1.0 - 1.0e-5 {
+                let proj = ba_commands.math.Vec3.add(a, ba_commands.math.Vec3.scale(ab, t))
+                let d_sq = ba_commands.math.Vec3.dist_sq(p, proj)
+                if d_sq <= eps_sq {
+                    let da_sq = ba_commands.math.Vec3.dist_sq(p, a)
+                    let db_sq = ba_commands.math.Vec3.dist_sq(p, b)
+                    if da_sq > eps_sq && db_sq > eps_sq {
+                        let mid = std.f64.abs(t - 0.5)
+                        if mid < best_mid {
+                            best_mid = mid
+                            best_v = .Some(vu)
+                        }
+                    }
+                }
+            }
+        }
+        vi = vi + 1u64
+    }
+    best_v
+}
+
+priv fn rig_split_t_junctions(verts: [[f32; 3]], move tris_in: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+    let work: Vec<[u32; 3]> = tris_in
+    let out: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(work.len())
+    let idx: u64 = 0u64
+    while idx < work.len() {
+        let tr = work[idx]
+        idx = idx + 1u64
+        let a = tr[0]
+        let b = tr[1]
+        let c = tr[2]
+        if a == b || b == c || c == a {
+            continue
+        }
+        if rig_find_edge_t_vert(verts, a, b, c) is .Some(m) {
+            work.push([a, m, c])
+            work.push([m, b, c])
+            continue
+        }
+        if rig_find_edge_t_vert(verts, b, c, a) is .Some(m) {
+            work.push([a, b, m])
+            work.push([a, m, c])
+            continue
+        }
+        if rig_find_edge_t_vert(verts, c, a, b) is .Some(m) {
+            work.push([a, b, m])
+            work.push([m, b, c])
+            continue
+        }
+        let va = ba_commands.math.Vec3.from_f32(verts[a.to_u64()])
+        let vb = ba_commands.math.Vec3.from_f32(verts[b.to_u64()])
+        let vc = ba_commands.math.Vec3.from_f32(verts[c.to_u64()])
+        let nn = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.sub(vb, va), ba_commands.math.Vec3.sub(vc, va))
+        if ba_commands.math.Vec3.len(nn) > 1.0e-12 {
+            out.push(tr)
+        }
+    }
+    out
+}
+
+priv fn rig_boolean_exact(a: ba_commands.svc.types.TriMesh, b: ba_commands.svc.types.TriMesh, op: ba_commands.svc.types.BoolOp) -> ba_commands.svc.types.TriMesh {
+    let ap: Vec<RigPoly> = rig_polys_from_mesh(a)
+    let bp: Vec<RigPoly> = rig_polys_from_mesh(b)
+    let nodes_a: Vec<RigBspNode> = rig_bsp_new_tree(move ap)
+    let nodes_b: Vec<RigBspNode> = rig_bsp_new_tree(move bp)
+    let result_polys: Vec<RigPoly> = match op {
+        .Union => {
+            rig_bsp_clip_to(mut nodes_a, 0u64, nodes_b, 0u64)
+            rig_bsp_clip_to(mut nodes_b, 0u64, nodes_a, 0u64)
+            rig_bsp_invert(mut nodes_b)
+            rig_bsp_clip_to(mut nodes_b, 0u64, nodes_a, 0u64)
+            rig_bsp_invert(mut nodes_b)
+            let b_all: Vec<RigPoly> = rig_bsp_all_polys(move nodes_b)
+            rig_bsp_add_polys(mut nodes_a, 0u64, move b_all)
+            rig_bsp_all_polys(move nodes_a)
+        },
+        .Difference => {
+            rig_bsp_invert(mut nodes_a)
+            rig_bsp_clip_to(mut nodes_a, 0u64, nodes_b, 0u64)
+            rig_bsp_clip_to(mut nodes_b, 0u64, nodes_a, 0u64)
+            rig_bsp_invert(mut nodes_b)
+            rig_bsp_clip_to(mut nodes_b, 0u64, nodes_a, 0u64)
+            rig_bsp_invert(mut nodes_b)
+            let b_all2: Vec<RigPoly> = rig_bsp_all_polys(move nodes_b)
+            rig_bsp_add_polys(mut nodes_a, 0u64, move b_all2)
+            rig_bsp_invert(mut nodes_a)
+            rig_bsp_all_polys(move nodes_a)
+        },
+        .Intersect => {
+            rig_bsp_invert(mut nodes_a)
+            rig_bsp_clip_to(mut nodes_b, 0u64, nodes_a, 0u64)
+            rig_bsp_invert(mut nodes_b)
+            rig_bsp_clip_to(mut nodes_a, 0u64, nodes_b, 0u64)
+            rig_bsp_clip_to(mut nodes_b, 0u64, nodes_a, 0u64)
+            let b_all3: Vec<RigPoly> = rig_bsp_all_polys(move nodes_b)
+            rig_bsp_add_polys(mut nodes_a, 0u64, move b_all3)
+            rig_bsp_invert(mut nodes_a)
+            rig_bsp_all_polys(move nodes_a)
+        },
+    }
+    return rig_bool_polys_to_mesh(result_polys)
+}
+
+priv fn rig_sn_edge_cross(pa: [f32; 3], va: f32, pb: [f32; 3], vb: f32) -> Option<[f32; 3]> {
+    let inside_a: bool = va <= 0.0f32
+    let inside_b: bool = vb <= 0.0f32
+    if inside_a == inside_b {
+        return .None
+    }
+    let denom: f32 = va - vb
+    let t: f32 = if denom != 0.0f32 { va / denom } else { 0.5f32 }
+    return .Some([
+        pa[0] + (pb[0] - pa[0]) * t,
+        pa[1] + (pb[1] - pa[1]) * t,
+        pa[2] + (pb[2] - pa[2]) * t,
+    ])
+}
+
+priv fn rig_sn_quad(c0: u64, c1: u64, c2: u64, c3: u64, cell_vert: Vec<u64>, flip: bool, mut tris: Vec<[u32; 3]>) {
+    if c0 == std.u64.MAX || c1 == std.u64.MAX || c2 == std.u64.MAX || c3 == std.u64.MAX {
+        return
+    }
+    let v0: u64 = cell_vert[c0]
+    let v1: u64 = cell_vert[c1]
+    let v2: u64 = cell_vert[c2]
+    let v3: u64 = cell_vert[c3]
+    if v0 == std.u64.MAX || v1 == std.u64.MAX || v2 == std.u64.MAX || v3 == std.u64.MAX {
+        return
+    }
+    let a: u32 = v0.to_u32()
+    let b: u32 = v1.to_u32()
+    let c: u32 = v2.to_u32()
+    let d: u32 = v3.to_u32()
+    if flip {
+        tris.push([a, d, c])
+        tris.push([a, c, b])
+    } else {
+        tris.push([a, b, c])
+        tris.push([a, c, d])
+    }
+}
+
+priv fn rig_mul_checked(a: u64, b: u64, what: str) -> Result<u64, ba_protocol.CommandError> {
+    let r: Option<u64> = ba_commands.jv.mul_u64(a, b)
+    if r is .Some(s) {
+        return .Ok(s)
+    }
+    return .Err(ba_commands.jv.err_val("$what overflow"))
+}
+
+priv fn rig_voxel_boolean(a: ba_commands.svc.types.TriMesh, b: ba_commands.svc.types.TriMesh, op: ba_commands.svc.types.BoolOp, voxel_size: f32) -> Result<ba_commands.svc.types.TriMesh, ba_protocol.CommandError> {
+    let has_any: bool = false
+    let mn: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let mx: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let ai: u64 = 0u64
+    while ai < a.positions.len() {
+        let p: [f32; 3] = a.positions[ai]
+        ai = ai + 1u64
+        if !has_any {
+            has_any = true
+            mn = p
+            mx = p
+        } else {
+            if p[0] < mn[0] { mn[0] = p[0] }
+            if p[1] < mn[1] { mn[1] = p[1] }
+            if p[2] < mn[2] { mn[2] = p[2] }
+            if p[0] > mx[0] { mx[0] = p[0] }
+            if p[1] > mx[1] { mx[1] = p[1] }
+            if p[2] > mx[2] { mx[2] = p[2] }
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < b.positions.len() {
+        let p: [f32; 3] = b.positions[bi]
+        bi = bi + 1u64
+        if !has_any {
+            has_any = true
+            mn = p
+            mx = p
+        } else {
+            if p[0] < mn[0] { mn[0] = p[0] }
+            if p[1] < mn[1] { mn[1] = p[1] }
+            if p[2] < mn[2] { mn[2] = p[2] }
+            if p[0] > mx[0] { mx[0] = p[0] }
+            if p[1] > mx[1] { mx[1] = p[1] }
+            if p[2] > mx[2] { mx[2] = p[2] }
+        }
+    }
+    if !has_any {
+        return .Ok(rig_empty_mesh())
+    }
+    let dx: f64 = (mx[0] - mn[0]).to_f64()
+    let dy: f64 = (mx[1] - mn[1]).to_f64()
+    let dz: f64 = (mx[2] - mn[2]).to_f64()
+    let diag: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let vs: f32 = if voxel_size.is_finite() && voxel_size > 0.0f32 {
+        voxel_size
+    } else {
+        let auto: f64 = diag / 32.0f64
+        if auto > 1.0e-4f64 { auto.to_f32() } else { 1.0e-4f32 }
+    }
+    let pad: f32 = vs
+    mn = [mn[0] - pad, mn[1] - pad, mn[2] - pad]
+    mx = [mx[0] + pad, mx[1] + pad, mx[2] + pad]
+    let nxf: f64 = ((mx[0] - mn[0]).to_f64() / vs.to_f64()).ceil()
+    let nyf: f64 = ((mx[1] - mn[1]).to_f64() / vs.to_f64()).ceil()
+    let nzf: f64 = ((mx[2] - mn[2]).to_f64() / vs.to_f64()).ceil()
+    let nx0: u64 = nxf.to_u64() + 1u64
+    let ny0: u64 = nyf.to_u64() + 1u64
+    let nz0: u64 = nzf.to_u64() + 1u64
+    let nx: u64 = if nx0 < 2u64 { 2u64 } else { nx0 }
+    let ny: u64 = if ny0 < 2u64 { 2u64 } else { ny0 }
+    let nz: u64 = if nz0 < 2u64 { 2u64 } else { nz0 }
+    let total: u64 = match rig_mul_checked(nx, ny, "voxel grid x*y") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let total2: u64 = match rig_mul_checked(total, nz, "voxel grid x*y*z") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let bvh_a: ba_commands.math.Bvh = ba_commands.math.Bvh.build_f32(a.positions.view_of(), a.triangles.view_of())
+    let bvh_b: ba_commands.math.Bvh = ba_commands.math.Bvh.build_f32(b.positions.view_of(), b.triangles.view_of())
+    let vals: Vec<f32> = Vec.with_capacity<f32>(total2)
+    let k0: u64 = 0u64
+    let j0: u64 = 0u64
+    let i0: u64 = 0u64
+    let k: u64 = k0
+    while k < nz {
+        let j: u64 = j0
+        while j < ny {
+            let i: u64 = i0
+            while i < nx {
+                let p: [f32; 3] = [
+                    mn[0] + (i.to_f32() * vs),
+                    mn[1] + (j.to_f32() * vs),
+                    mn[2] + (k.to_f32() * vs),
+                ]
+                let pv: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(p)
+                let da: f32 = ba_commands.math.Bvh.signed_distance(bvh_a, pv).to_f32()
+                let db: f32 = ba_commands.math.Bvh.signed_distance(bvh_b, pv).to_f32()
+                let v: f32 = match op {
+                    .Union => if da < db { da } else { db },
+                    .Difference => {
+                        let nb: f32 = -db
+                        if da > nb { da } else { nb }
+                    },
+                    .Intersect => if da > db { da } else { db },
+                }
+                vals.push(v)
+                i = i + 1u64
+            }
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+    let cx: u64 = nx - 1u64
+    let cy: u64 = ny - 1u64
+    let cz: u64 = nz - 1u64
+    let ctot: u64 = match rig_mul_checked(cx, cy, "voxel cell x*y") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let ctot2: u64 = match rig_mul_checked(ctot, cz, "voxel cell x*y*z") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let cell_vert: Vec<u64> = Vec.filled<u64>(ctot2, std.u64.MAX)
+    let verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let ci: u64 = 0u64
+    let cj: u64 = 0u64
+    let ck: u64 = 0u64
+    let kk: u64 = ck
+    while kk < cz {
+        let jj: u64 = cj
+        while jj < cy {
+            let ii: u64 = ci
+            while ii < cx {
+                let x0: f32 = mn[0] + (ii.to_f32() * vs)
+                let x1: f32 = x0 + vs
+                let y0: f32 = mn[1] + (jj.to_f32() * vs)
+                let y1: f32 = y0 + vs
+                let z0: f32 = mn[2] + (kk.to_f32() * vs)
+                let z1: f32 = z0 + vs
+                let p0: [f32; 3] = [x0, y0, z0]
+                let p1: [f32; 3] = [x1, y0, z0]
+                let p2: [f32; 3] = [x0, y1, z0]
+                let p3: [f32; 3] = [x1, y1, z0]
+                let p4: [f32; 3] = [x0, y0, z1]
+                let p5: [f32; 3] = [x1, y0, z1]
+                let p6: [f32; 3] = [x0, y1, z1]
+                let p7: [f32; 3] = [x1, y1, z1]
+                let g000: u64 = (kk * ny + jj) * nx + ii
+                let g100: u64 = g000 + 1u64
+                let g010: u64 = g000 + nx
+                let g110: u64 = g010 + 1u64
+                let g001: u64 = g000 + nx * ny
+                let g101: u64 = g001 + 1u64
+                let g011: u64 = g001 + nx
+                let g111: u64 = g011 + 1u64
+                let v0: f32 = vals[g000]
+                let v1: f32 = vals[g100]
+                let v2: f32 = vals[g010]
+                let v3: f32 = vals[g110]
+                let v4: f32 = vals[g001]
+                let v5: f32 = vals[g101]
+                let v6: f32 = vals[g011]
+                let v7: f32 = vals[g111]
+                let inside_cnt: u32 = 0u32
+                if v0 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if v1 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if v2 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if v3 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if v4 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if v5 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if v6 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if v7 <= 0.0f32 { inside_cnt = inside_cnt + 1u32 }
+                if inside_cnt > 0u32 && inside_cnt < 8u32 {
+                    let sx: f32 = 0.0f32
+                    let sy: f32 = 0.0f32
+                    let sz: f32 = 0.0f32
+                    let ecnt: u64 = 0u64
+                    if rig_sn_edge_cross(p0, v0, p1, v1) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p2, v2, p3, v3) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[1] * 0.0f32 + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p4, v4, p5, v5) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p6, v6, p7, v7) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p0, v0, p2, v2) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p1, v1, p3, v3) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p4, v4, p6, v6) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p5, v5, p7, v7) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p0, v0, p4, v4) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p1, v1, p5, v5) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p2, v2, p6, v6) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if rig_sn_edge_cross(p3, v3, p7, v7) is .Some(cp) { sx = sx + cp[0]; sy = sy + cp[1]; sz = sz + cp[2]; ecnt = ecnt + 1u64 }
+                    if ecnt > 0u64 {
+                        let inv: f32 = 1.0f32 / ecnt.to_f32()
+                        verts.push([sx * inv, sy * inv, sz * inv])
+                        let vid: u64 = verts.len() - 1u64
+                        let cell_i: u64 = (kk * cy + jj) * cx + ii
+                        cell_vert[cell_i] = vid
+                    }
+                }
+                ii = ii + 1u64
+            }
+            jj = jj + 1u64
+        }
+        kk = kk + 1u64
+    }
+    let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let xx: u64 = 0u64
+    let _yy: u64 = 0u64
+    let _zz: u64 = 0u64
+    let qy: u64 = 1u64
+    let qz: u64 = 1u64
+    while qz + 1u64 < ny {
+        let qyy: u64 = qy
+        while qyy + 1u64 < nz {
+            let qxx: u64 = xx
+            while qxx < cx {
+                let a0: u64 = (qyy * ny + qyy) * 0u64
+                let _ = a0
+                qxx = qxx + 1u64
+            }
+            qyy = qyy + 1u64
+        }
+        qz = qz + 1u64
+    }
+    let ix: u64 = 0u64
+    while ix < cx {
+        let jy: u64 = 1u64
+        while jy < cy {
+            let kz: u64 = 1u64
+            while kz < cz {
+                let va0: u64 = (kz * ny + jy) * nx + ix
+                let vb0: u64 = va0 + 1u64
+                let v0: f32 = vals[va0]
+                let v1: f32 = vals[vb0]
+                if (v0 <= 0.0f32) != (v1 <= 0.0f32) {
+                    let c0: u64 = ((kz - 1u64) * cy + (jy - 1u64)) * cx + ix
+                    let c1: u64 = ((kz - 1u64) * cy + jy) * cx + ix
+                    let c2: u64 = (kz * cy + jy) * cx + ix
+                    let c3: u64 = (kz * cy + (jy - 1u64)) * cx + ix
+                    let flip: bool = !(v0 <= 0.0f32 && v1 > 0.0f32)
+                    rig_sn_quad(c0, c1, c2, c3, cell_vert, flip, mut tris)
+                }
+                kz = kz + 1u64
+            }
+            jy = jy + 1u64
+        }
+        ix = ix + 1u64
+    }
+    let iy: u64 = 1u64
+    while iy < cx {
+        let jz: u64 = 0u64
+        while jz < cy {
+            let kx: u64 = 1u64
+            while kx < cz {
+                let va1: u64 = (kx * ny + jz) * nx + iy
+                let vb1: u64 = va1 + nx
+                let v0: f32 = vals[va1]
+                let v1: f32 = vals[vb1]
+                if (v0 <= 0.0f32) != (v1 <= 0.0f32) {
+                    let c0: u64 = ((kx - 1u64) * cy + jz) * cx + (iy - 1u64)
+                    let c1: u64 = (kx * cy + jz) * cx + (iy - 1u64)
+                    let c2: u64 = (kx * cy + jz) * cx + iy
+                    let c3: u64 = ((kx - 1u64) * cy + jz) * cx + iy
+                    let flip: bool = !(v0 <= 0.0f32 && v1 > 0.0f32)
+                    rig_sn_quad(c0, c1, c2, c3, cell_vert, flip, mut tris)
+                }
+                kx = kx + 1u64
+            }
+            jz = jz + 1u64
+        }
+        iy = iy + 1u64
+    }
+    let iz: u64 = 1u64
+    while iz < cx {
+        let jy2: u64 = 1u64
+        while jy2 < cy {
+            let kz2: u64 = 0u64
+            while kz2 < cz {
+                let va2: u64 = (kz2 * ny + jy2) * nx + iz
+                let vb2: u64 = va2 + nx * ny
+                let v0: f32 = vals[va2]
+                let v1: f32 = vals[vb2]
+                if (v0 <= 0.0f32) != (v1 <= 0.0f32) {
+                    let c0: u64 = (kz2 * cy + (jy2 - 1u64)) * cx + (iz - 1u64)
+                    let c1: u64 = (kz2 * cy + (jy2 - 1u64)) * cx + iz
+                    let c2: u64 = (kz2 * cy + jy2) * cx + iz
+                    let c3: u64 = (kz2 * cy + jy2) * cx + (iz - 1u64)
+                    let flip: bool = !(v0 <= 0.0f32 && v1 > 0.0f32)
+                    rig_sn_quad(c0, c1, c2, c3, cell_vert, flip, mut tris)
+                }
+                kz2 = kz2 + 1u64
+            }
+            jy2 = jy2 + 1u64
+        }
+        iz = iz + 1u64
+    }
+    return .Ok(rig_mesh_finish(verts, tris))
+}
+
+priv fn rig_ico_mid(mut verts: Vec<[f32; 3]>, mut mids: Vec<(u32, u32, u32)>, a: u32, b: u32, radius: f32) -> u32 {
+    let lo: u32 = if a < b { a } else { b }
+    let hi: u32 = if a < b { b } else { a }
+    let i: u64 = 0u64
+    while i < mids.len() {
+        let m: (u32, u32, u32) = mids[i]
+        if m.0 == lo && m.1 == hi {
+            return m.2
+        }
+        i = i + 1u64
+    }
+    let pa: [f32; 3] = verts[a.to_u64()]
+    let pb: [f32; 3] = verts[b.to_u64()]
+    let mid: [f32; 3] = [
+        (pa[0] + pb[0]) * 0.5f32,
+        (pa[1] + pb[1]) * 0.5f32,
+        (pa[2] + pb[2]) * 0.5f32,
+    ]
+    let vv: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(mid)
+    let nn: ba_commands.math.Vec3 = ba_commands.math.Vec3.norm_or(vv, ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+    let sp: [f32; 3] = ba_commands.math.Vec3.to_f32(ba_commands.math.Vec3.scale(nn, radius.to_f64()))
+    verts.push(sp)
+    let idx: u64 = verts.len() - 1u64
+    let out: u32 = idx.to_u32()
+    mids.push((lo, hi, out))
+    return out
+}
+
+priv fn rig_primitive_impl(kind: str, size: f32, segments: u32) -> Result<ba_commands.svc.types.TriMesh, ba_protocol.CommandError> {
+    let k: str = ba_commands.jv.lower(kind)
+    if !(size.is_finite() && size > 0.0f32) {
+        return .Err(ba_commands.jv.err_val("primitive size must be positive and finite"))
+    }
+    if k == "cube" {
+        let h: f32 = size * 0.5f32
+        let pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        pos.push([-h, -h, -h])
+        pos.push([h, -h, -h])
+        pos.push([h, h, -h])
+        pos.push([-h, h, -h])
+        pos.push([-h, -h, h])
+        pos.push([h, -h, h])
+        pos.push([h, h, h])
+        pos.push([-h, h, h])
+        let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+        tris.push([0u32, 3u32, 2u32])
+        tris.push([0u32, 2u32, 1u32])
+        tris.push([4u32, 5u32, 6u32])
+        tris.push([4u32, 6u32, 7u32])
+        tris.push([0u32, 1u32, 5u32])
+        tris.push([0u32, 5u32, 4u32])
+        tris.push([3u32, 7u32, 6u32])
+        tris.push([3u32, 6u32, 2u32])
+        tris.push([0u32, 4u32, 7u32])
+        tris.push([0u32, 7u32, 3u32])
+        tris.push([1u32, 2u32, 6u32])
+        tris.push([1u32, 6u32, 5u32])
+        return .Ok(rig_mesh_finish(pos, tris))
+    }
+    if k == "plane" {
+        let h: f32 = size * 0.5f32
+        let pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        pos.push([-h, -h, 0.0f32])
+        pos.push([h, -h, 0.0f32])
+        pos.push([h, h, 0.0f32])
+        pos.push([-h, h, 0.0f32])
+        let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+        tris.push([0u32, 1u32, 2u32])
+        tris.push([0u32, 2u32, 3u32])
+        return .Ok(rig_mesh_finish(pos, tris))
+    }
+    if k == "sphere" {
+        let segs: u32 = if segments == 0u32 {
+            16u32
+        } else if segments < 3u32 {
+            return .Err(ba_commands.jv.err_val("sphere segments must be >= 3"))
+        } else {
+            segments
+        }
+        let stacks: u32 = if segs >= 4u32 { segs / 2u32 } else { 2u32 }
+        let r: f64 = (size * 0.5f32).to_f64()
+        let pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        pos.push([0.0f32, 0.0f32, r.to_f32()])
+        let row_i: u32 = 1u32
+        while row_i < stacks {
+            let theta: f64 = std.f64.PI * row_i.to_f64() / stacks.to_f64()
+            let st: f64 = std.f64.sin(theta)
+            let ct: f64 = std.f64.cos(theta)
+            let j: u32 = 0u32
+            while j < segs {
+                let phi: f64 = std.f64.TAU * j.to_f64() / segs.to_f64()
+                let x: f64 = r * st * std.f64.cos(phi)
+                let y: f64 = r * st * std.f64.sin(phi)
+                let z: f64 = r * ct
+                pos.push([x.to_f32(), y.to_f32(), z.to_f32()])
+                j = j + 1u32
+            }
+            row_i = row_i + 1u32
+        }
+        pos.push([0.0f32, 0.0f32, (-r).to_f32()])
+        let bottom: u32 = (pos.len() - 1u64).to_u32()
+        let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+        let j0: u32 = 0u32
+        while j0 < segs {
+            let jn: u32 = if j0 + 1u32 >= segs { 0u32 } else { j0 + 1u32 }
+            let a: u32 = 1u32 + j0
+            let b: u32 = 1u32 + jn
+            tris.push([0u32, a, b])
+            j0 = j0 + 1u32
+        }
+        let r0: u32 = 0u32
+        while r0 + 1u32 < stacks - 1u32 {
+            let base0: u32 = 1u32 + r0 * segs
+            let base1: u32 = 1u32 + (r0 + 1u32) * segs
+            let j: u32 = 0u32
+            while j < segs {
+                let jn: u32 = if j + 1u32 >= segs { 0u32 } else { j + 1u32 }
+                let a: u32 = base0 + j
+                let b: u32 = base0 + jn
+                let c: u32 = base1 + j
+                let d: u32 = base1 + jn
+                tris.push([a, c, b])
+                tris.push([b, c, d])
+                j = j + 1u32
+            }
+            r0 = r0 + 1u32
+        }
+        let last_base: u32 = 1u32 + (stacks - 2u32) * segs
+        let j2: u32 = 0u32
+        while j2 < segs {
+            let jn: u32 = if j2 + 1u32 >= segs { 0u32 } else { j2 + 1u32 }
+            let a: u32 = last_base + j2
+            let b: u32 = last_base + jn
+            tris.push([a, bottom, b])
+            j2 = j2 + 1u32
+        }
+        return .Ok(rig_mesh_finish(pos, tris))
+    }
+    if k == "cylinder" {
+        let segs: u32 = if segments == 0u32 {
+            16u32
+        } else if segments < 3u32 {
+            return .Err(ba_commands.jv.err_val("cylinder segments must be >= 3"))
+        } else {
+            segments
+        }
+        let r: f64 = (size * 0.5f32).to_f64()
+        let hz: f64 = (size * 0.5f32).to_f64()
+        let pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        pos.push([0.0f32, 0.0f32, hz.to_f32()])
+        pos.push([0.0f32, 0.0f32, (-hz).to_f32()])
+        let j: u32 = 0u32
+        while j < segs {
+            let phi: f64 = std.f64.TAU * j.to_f64() / segs.to_f64()
+            let x: f64 = r * std.f64.cos(phi)
+            let y: f64 = r * std.f64.sin(phi)
+            pos.push([x.to_f32(), y.to_f32(), hz.to_f32()])
+            pos.push([x.to_f32(), y.to_f32(), (-hz).to_f32()])
+            j = j + 1u32
+        }
+        let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+        let ja: u32 = 0u32
+        while ja < segs {
+            let jn: u32 = if ja + 1u32 >= segs { 0u32 } else { ja + 1u32 }
+            let tj: u32 = 2u32 + ja * 2u32
+            let bj: u32 = tj + 1u32
+            let tjn: u32 = 2u32 + jn * 2u32
+            let bjn: u32 = tjn + 1u32
+            tris.push([0u32, tj, tjn])
+            tris.push([1u32, bjn, bj])
+            tris.push([tj, bj, tjn])
+            tris.push([tjn, bj, bjn])
+            ja = ja + 1u32
+        }
+        return .Ok(rig_mesh_finish(pos, tris))
+    }
+    if k == "cone" {
+        let segs: u32 = if segments == 0u32 {
+            16u32
+        } else if segments < 3u32 {
+            return .Err(ba_commands.jv.err_val("cone segments must be >= 3"))
+        } else {
+            segments
+        }
+        let r: f64 = (size * 0.5f32).to_f64()
+        let hz: f64 = (size * 0.5f32).to_f64()
+        let pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        pos.push([0.0f32, 0.0f32, hz.to_f32()])
+        pos.push([0.0f32, 0.0f32, (-hz).to_f32()])
+        let j: u32 = 0u32
+        while j < segs {
+            let phi: f64 = std.f64.TAU * j.to_f64() / segs.to_f64()
+            let x: f64 = r * std.f64.cos(phi)
+            let y: f64 = r * std.f64.sin(phi)
+            pos.push([x.to_f32(), y.to_f32(), (-hz).to_f32()])
+            j = j + 1u32
+        }
+        let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+        let ja: u32 = 0u32
+        while ja < segs {
+            let jn: u32 = if ja + 1u32 >= segs { 0u32 } else { ja + 1u32 }
+            let a: u32 = 2u32 + ja
+            let b: u32 = 2u32 + jn
+            tris.push([0u32, a, b])
+            tris.push([1u32, b, a])
+            ja = ja + 1u32
+        }
+        return .Ok(rig_mesh_finish(pos, tris))
+    }
+    if k == "icosphere" {
+        let subdiv: u32 = if segments == 0u32 { 1u32 } else { segments }
+        let radius: f32 = size * 0.5f32
+        let t: f64 = (1.0f64 + std.f64.sqrt(5.0f64)) * 0.5f64
+        let raw: Vec<[f64; 3]> = Vec.new<[f64; 3]>()
+        raw.push([-1.0, t, 0.0])
+        raw.push([1.0, t, 0.0])
+        raw.push([-1.0, -t, 0.0])
+        raw.push([1.0, -t, 0.0])
+        raw.push([0.0, -1.0, t])
+        raw.push([0.0, 1.0, t])
+        raw.push([0.0, -1.0, -t])
+        raw.push([0.0, 1.0, -t])
+        raw.push([t, 0.0, -1.0])
+        raw.push([t, 0.0, 1.0])
+        raw.push([-t, 0.0, -1.0])
+        raw.push([-t, 0.0, 1.0])
+        let verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        let ri: u64 = 0u64
+        while ri < raw.len() {
+            let v: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_arr(raw[ri])
+            let nn: ba_commands.math.Vec3 = ba_commands.math.Vec3.norm_or(v, ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+            verts.push(ba_commands.math.Vec3.to_f32(ba_commands.math.Vec3.scale(nn, radius.to_f64())))
+            ri = ri + 1u64
+        }
+        let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+        tris.push([0u32, 11u32, 5u32])
+        tris.push([0u32, 5u32, 1u32])
+        tris.push([0u32, 1u32, 7u32])
+        tris.push([0u32, 7u32, 10u32])
+        tris.push([0u32, 10u32, 11u32])
+        tris.push([1u32, 5u32, 9u32])
+        tris.push([5u32, 11u32, 4u32])
+        tris.push([11u32, 10u32, 2u32])
+        tris.push([10u32, 7u32, 6u32])
+        tris.push([7u32, 1u32, 8u32])
+        tris.push([3u32, 9u32, 4u32])
+        tris.push([3u32, 4u32, 2u32])
+        tris.push([3u32, 2u32, 6u32])
+        tris.push([3u32, 6u32, 8u32])
+        tris.push([3u32, 8u32, 9u32])
+        tris.push([4u32, 9u32, 5u32])
+        tris.push([2u32, 4u32, 11u32])
+        tris.push([6u32, 2u32, 10u32])
+        tris.push([8u32, 6u32, 7u32])
+        tris.push([9u32, 8u32, 1u32])
+        let mids: Vec<(u32, u32, u32)> = Vec.new<(u32, u32, u32)>()
+        let si: u32 = 0u32
+        while si < subdiv {
+            let nt: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+            let ti: u64 = 0u64
+            while ti < tris.len() {
+                let tr: [u32; 3] = tris[ti]
+                ti = ti + 1u64
+                let a: u32 = tr[0]
+                let b: u32 = tr[1]
+                let c: u32 = tr[2]
+                let ab: u32 = rig_ico_mid(mut verts, mut mids, a, b, radius)
+                let bc: u32 = rig_ico_mid(mut verts, mut mids, b, c, radius)
+                let ca: u32 = rig_ico_mid(mut verts, mut mids, c, a, radius)
+                nt.push([a, ab, ca])
+                nt.push([b, bc, ab])
+                nt.push([c, ca, bc])
+                nt.push([ab, bc, ca])
+            }
+            tris = nt
+            si = si + 1u32
+        }
+        return .Ok(rig_mesh_finish(verts, tris))
+    }
+    return .Err(ba_commands.jv.err_val("unsupported primitive kind: $kind"))
+}
+
+priv fn rig_validate_solid_impl(mesh: ba_commands.svc.types.TriMesh) -> (bool, f64, f64) {
+    let npos: u64 = mesh.positions.len()
+    let i: u64 = 0u64
+    while i < mesh.triangles.len() {
+        let t: [u32; 3] = mesh.triangles[i]
+        if t[0].to_u64() >= npos || t[1].to_u64() >= npos || t[2].to_u64() >= npos {
+            return (false, 0.0f64, 0.0f64)
+        }
+        i = i + 1u64
+    }
+    let pts: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(npos)
+    i = 0u64
+    while i < npos {
+        pts.push(ba_commands.math.Vec3.from_f32(mesh.positions[i]))
+        i = i + 1u64
+    }
+    let tris_v: [[u32; 3]] = mesh.triangles.view_of()
+    let closed: bool = ba_commands.math.mesh_is_closed_manifold(npos, tris_v)
+    let vol: f64 = ba_commands.math.mesh_signed_volume(pts.view_of(), tris_v)
+    let area: f64 = ba_commands.math.mesh_surface_area(pts.view_of(), tris_v)
+    return (closed, vol, area)
+}
+
+pub layer ExtSvc.Ref: ExtSvc needs { std.sys.Fs, std.sys.Env } {
+    fn discover(project_dir: Option<str>, extra_dirs: [str]) -> Result<Vec<ba_commands.svc.types.ExtManifest>, ba_protocol.CommandError> {
+        return rig_ext_discover_impl(project_dir, extra_dirs)
+    }
+
+    fn load(manifest: ba_commands.svc.types.ExtManifest) -> Result<ba_commands.svc.types.ExtManifest, ba_protocol.CommandError> {
+        if manifest.id.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("extension manifest id is empty"))
+        }
+        let out: ba_commands.svc.types.ExtManifest = manifest.clone()
+        out.loaded = true
+        return .Ok(out)
+    }
+
+    fn call(ext_id: str, op: str, params: std.json.Value, state_bytes: Option<Vec<u8>>) -> Result<ba_commands.svc.types.ExtCallResult, ba_protocol.CommandError> {
+        if ext_id.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("extension id is empty"))
+        }
+        if op.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("extension op is empty"))
+        }
+        let extras: Vec<str> = Vec.new<str>()
+        let manifests: Vec<ba_commands.svc.types.ExtManifest> = match (rig_ext_discover_impl(.None, extras.view_of())) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let mfind: Option<ba_commands.svc.types.ExtManifest> = rig_manifest_find(manifests.view_of(), ext_id)
+        if mfind is .Some(m) {
+            if !ba_commands.jv.contains_str(m.commands.view_of(), op) {
+                return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' does not declare command '$op'", "check extension.toml commands"))
+            }
+            let payload: std.json.Value = ba_commands.jv.obj()
+            let vext: std.json.Value = ba_commands.jv.str_v(ext_id)
+            ba_commands.jv.set(mut payload, "extension", move vext)
+            let vop: std.json.Value = ba_commands.jv.str_v(op)
+            ba_commands.jv.set(mut payload, "op", move vop)
+            let vparams: std.json.Value = params.clone()
+            ba_commands.jv.set(mut payload, "params", move vparams)
+            let sb: Option<Vec<u8>> = state_bytes.clone()
+            let warnings: Vec<str> = Vec.new<str>()
+            return .Ok(ba_commands.svc.types.ExtCallResult {
+                ok: true,
+                payload: payload,
+                state_bytes: sb,
+                warnings: warnings,
+            })
+        }
+        return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' was not found", "check installed extensions and BA_EXTENSIONS_DIR"))
+    }
+
+    fn panel(ext_id: str, panel_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
+        let extras: Vec<str> = Vec.new<str>()
+        let manifests: Vec<ba_commands.svc.types.ExtManifest> = match (rig_ext_discover_impl(.None, extras.view_of())) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let mfind: Option<ba_commands.svc.types.ExtManifest> = rig_manifest_find(manifests.view_of(), ext_id)
+        if mfind is .Some(m) {
+            if !ba_commands.jv.contains_str(m.panels.view_of(), panel_id) {
+                return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' does not declare panel '$panel_id'", "check extension.toml panels"))
+            }
+            let slen: u64 = if state_bytes is .Some(b) { b.len() } else { 0u64 }
+            let payload: std.json.Value = ba_commands.jv.obj()
+            let vext: std.json.Value = ba_commands.jv.str_v(ext_id)
+            ba_commands.jv.set(mut payload, "extension", move vext)
+            let vpanel: std.json.Value = ba_commands.jv.str_v(panel_id)
+            ba_commands.jv.set(mut payload, "panel", move vpanel)
+            let vvis: std.json.Value = ba_commands.jv.bool_v(true)
+            ba_commands.jv.set(mut payload, "visible", move vvis)
+            let vlen: std.json.Value = ba_commands.jv.u64_v(slen)
+            ba_commands.jv.set(mut payload, "state_bytes", move vlen)
+            return .Ok(payload)
+        }
+        return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' was not found", "check installed extensions"))
+    }
+
+    fn overlay(ext_id: str, overlay_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
+        let extras: Vec<str> = Vec.new<str>()
+        let manifests: Vec<ba_commands.svc.types.ExtManifest> = rig_ext_discover_impl(.None, extras.view_of())?
+        let mfind: Option<ba_commands.svc.types.ExtManifest> = rig_manifest_find(manifests.view_of(), ext_id)
+        if mfind is .Some(m) {
+            if !ba_commands.jv.contains_str(m.overlays.view_of(), overlay_id) {
+                return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' does not declare overlay '$overlay_id'", "check extension.toml overlays"))
+            }
+            let slen: u64 = if state_bytes is .Some(b) { b.len() } else { 0u64 }
+            let payload: std.json.Value = ba_commands.jv.obj()
+            let vext: std.json.Value = ba_commands.jv.str_v(ext_id)
+            ba_commands.jv.set(mut payload, "extension", move vext)
+            let vov: std.json.Value = ba_commands.jv.str_v(overlay_id)
+            ba_commands.jv.set(mut payload, "overlay", move vov)
+            let vvis: std.json.Value = ba_commands.jv.bool_v(true)
+            ba_commands.jv.set(mut payload, "visible", move vvis)
+            let vlen: std.json.Value = ba_commands.jv.u64_v(slen)
+            ba_commands.jv.set(mut payload, "state_bytes", move vlen)
+            return .Ok(payload)
+        }
+        return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' was not found", "check installed extensions"))
+    }
+
+    fn eval(ext_id: str, frame: i32, state_bytes: Option<Vec<u8>>, params: std.json.Value) -> Result<ba_commands.svc.types.ExtCallResult, ba_protocol.CommandError> {
+        let extras: Vec<str> = Vec.new<str>()
+        let manifests: Vec<ba_commands.svc.types.ExtManifest> = rig_ext_discover_impl(.None, extras.view_of())?
+        let mfind: Option<ba_commands.svc.types.ExtManifest> = rig_manifest_find(manifests.view_of(), ext_id)
+        if mfind is .Some(m) {
+            let _ = m
+            let payload: std.json.Value = ba_commands.jv.obj()
+            let vext: std.json.Value = ba_commands.jv.str_v(ext_id)
+            ba_commands.jv.set(mut payload, "extension", move vext)
+            let vfr: std.json.Value = ba_commands.jv.i32_v(frame)
+            ba_commands.jv.set(mut payload, "frame", move vfr)
+            let vp: std.json.Value = params.clone()
+            ba_commands.jv.set(mut payload, "params", move vp)
+            let sb: Option<Vec<u8>> = state_bytes.clone()
+            return .Ok(ba_commands.svc.types.ExtCallResult {
+                ok: true,
+                payload: payload,
+                state_bytes: sb,
+                warnings: Vec.new<str>(),
+            })
+        }
+        return .Err(ba_commands.jv.err_not_found_hint("extension '$ext_id' was not found", "check installed extensions"))
+    }
+
+    fn blood_packages(manifests: [ba_commands.svc.types.ExtManifest]) -> Vec<ba_commands.svc.types.BloodPackageSpec> {
+        let out: Vec<ba_commands.svc.types.BloodPackageSpec> = Vec.new<ba_commands.svc.types.BloodPackageSpec>()
+        let i: u64 = 0u64
+        while i < manifests.len() {
+            let bp: Option<ba_commands.svc.types.BloodPackageSpec> = manifests[i].blood_pkg.clone()
+            if bp is .Some(pkg) {
+                out.push(pkg)
+            }
+            i = i + 1u64
+        }
+        return out
+    }
+}
+
+pub layer AnimSvc.Ref: AnimSvc {
+    fn solve_fullbody_ik(req: ba_commands.svc.types.FullBodyIkReq) -> Result<ba_commands.svc.types.FullBodyIkResp, ba_protocol.CommandError> {
+        let n: u64 = req.joints.len()
+        let drag_opt: Option<ba_commands.svc.types.IkTarget> = req.drag.clone()
+        if n == 0u64 {
+            if drag_opt is .Some(_) || req.pins.len() > 0u64 {
+                return .Err(ba_commands.jv.err_val("fullbody IK has no joints"))
+            }
+            return .Ok(ba_commands.svc.types.FullBodyIkResp {
+                joints: Vec.new<ba_commands.svc.types.IkJoint>(),
+                converged: true,
+                iterations: 0u32,
+                error_m: 0.0f32,
+                com: [0.0f32, 0.0f32, 0.0f32],
+            })
+        }
+        let parents: Vec<i32> = Vec.with_capacity<i32>(n)
+        let pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+        let rot: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+        let orig_pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+        let orig_rot: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+        let i: u64 = 0u64
+        let ii: u64 = i
+        while ii < n {
+            let p: i32 = req.joints[ii].parent
+            if p < -1i32 {
+                return .Err(ba_commands.jv.err_val("joint parent index is invalid"))
+            }
+            if p >= 0i32 && p.to_u64() >= n {
+                return .Err(ba_commands.jv.err_val("joint parent index is out of bounds"))
+            }
+            parents.push(p)
+            pos.push(req.joints[ii].position)
+            rot.push(req.joints[ii].rotation)
+            orig_pos.push(req.joints[ii].position)
+            orig_rot.push(req.joints[ii].rotation)
+            ii = ii + 1u64
+        }
+        ii = 0u64
+        while ii < n {
+            let cur: i32 = parents[ii]
+            let steps: u64 = 0u64
+            while cur >= 0i32 {
+                steps = steps + 1u64
+                if steps > n {
+                    return .Err(ba_commands.jv.err_val("joint parent hierarchy contains a cycle"))
+                }
+                cur = parents[cur.to_u64()]
+            }
+            ii = ii + 1u64
+        }
+        let rest: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+        let rest_dir: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        ii = 0u64
+        while ii < n {
+            let p: i32 = parents[ii]
+            if p >= 0i32 {
+                let pu: u64 = p.to_u64()
+                let a: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(orig_pos[ii])
+                let b: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(orig_pos[pu])
+                rest[ii] = ba_commands.math.Vec3.dist(a, b).to_f32()
+                let dir: ba_commands.math.Vec3 = ba_commands.math.Vec3.norm_or(ba_commands.math.Vec3.sub(a, b), ba_commands.math.Vec3.new(0.0, 1.0, 0.0))
+                rest_dir[ii] = ba_commands.math.Vec3.to_f32(dir)
+            }
+            ii = ii + 1u64
+        }
+        let pin_indices: Vec<u64> = Vec.new<u64>()
+        let pin_pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        let pin_rots: Vec<Option<[f32; 4]>> = Vec.new<Option<[f32; 4]>>()
+        let pin_lock: Vec<bool> = Vec.new<bool>()
+        let pinned: Vec<bool> = Vec.filled<bool>(n, false)
+        let pi: u64 = 0u64
+        while pi < req.pins.len() {
+            let pin: ba_commands.svc.types.IkPin = req.pins[pi].clone()
+            pi = pi + 1u64
+            let find: Option<u64> = rig_ik_find_joint(req.joints.view_of(), pin.joint)
+            if find is .None {
+                return .Err(ba_commands.jv.err_not_found("pin joint '${pin.joint}' was not found"))
+            }
+            let idx: u64 = match find {
+                .Some(x) => x,
+                .None => 0u64,
+            }
+            pin_indices.push(idx)
+            pin_pos.push(pin.position)
+            pin_rots.push(pin.rotation)
+            pin_lock.push(pin.lock_rotation)
+            pinned[idx] = true
+        }
+        let drag_idx: Option<u64> = .None
+        let drag_pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let drag_rot: Option<[f32; 4]> = .None
+        let drag_weight: f32 = 0.0f32
+        if drag_opt is .Some(t) {
+            let find2: Option<u64> = rig_ik_find_joint(req.joints.view_of(), t.joint)
+            if find2 is .None {
+                return .Err(ba_commands.jv.err_not_found("drag joint '${t.joint}' was not found"))
+            }
+            drag_idx = find2
+            drag_pos = t.position
+            drag_rot = t.rotation
+            drag_weight = if t.weight.is_finite() { rig_clamp_f32(t.weight, 0.0f32, 1.0f32) } else { 0.0f32 }
+        }
+        let tol: f32 = if req.tolerance.is_finite() && req.tolerance > 0.0f32 { req.tolerance } else { 0.00001f32 }
+        let floor_on: bool = req.floor_z.is_finite()
+        let iter: u32 = 0u32
+        let converged: bool = false
+        let last_err: f32 = 0.0f32
+        loop {
+            if iter >= req.iterations {
+                break
+            }
+            let pj: u64 = 0u64
+            while pj < pin_indices.len() {
+                pos[pin_indices[pj]] = pin_pos[pj]
+                pj = pj + 1u64
+            }
+            if drag_idx is .Some(di) {
+                let cur: [f32; 3] = pos[di]
+                pos[di] = [
+                    cur[0] + (drag_pos[0] - cur[0]) * drag_weight,
+                    cur[1] + (drag_pos[1] - cur[1]) * drag_weight,
+                    cur[2] + (drag_pos[2] - cur[2]) * drag_weight,
+                ]
+            }
+            if floor_on {
+                let fi: u64 = 0u64
+                while fi < n {
+                    if !pinned[fi] {
+                        let fp: [f32; 3] = pos[fi]
+                        if fp[2] < req.floor_z {
+                            pos[fi] = [fp[0], fp[1], req.floor_z]
+                        }
+                    }
+                    fi = fi + 1u64
+                }
+            }
+            let pass: u64 = 0u64
+            while pass < 4u64 {
+                let ei: u64 = 0u64
+                while ei < n {
+                    let pp: i32 = parents[ei]
+                    if pp >= 0i32 {
+                        let pu: u64 = pp.to_u64()
+                        rig_solve_edge(mut pos, ei, pu, rest[ei], pinned[ei], pinned[pu])
+                    }
+                    ei = ei + 1u64
+                }
+                let pj2: u64 = 0u64
+                while pj2 < pin_indices.len() {
+                    pos[pin_indices[pj2]] = pin_pos[pj2]
+                    pj2 = pj2 + 1u64
+                }
+                if floor_on {
+                    let fi2: u64 = 0u64
+                    while fi2 < n {
+                        if !pinned[fi2] {
+                            let fp2: [f32; 3] = pos[fi2]
+                            if fp2[2] < req.floor_z {
+                                pos[fi2] = [fp2[0], fp2[1], req.floor_z]
+                            }
+                        }
+                        fi2 = fi2 + 1u64
+                    }
+                }
+                pass = pass + 1u64
+            }
+            if req.balance {
+                rig_ik_balance(mut pos, parents.view_of(), pinned.view_of(), req.floor_z, floor_on)
+            }
+            iter = iter + 1u32
+            last_err = rig_ik_error(pos, rest, parents.view_of(), pin_indices, pin_pos, drag_idx, drag_pos, drag_weight, req.floor_z, floor_on)
+            if last_err <= tol {
+                converged = true
+                break
+            }
+        }
+        let pjf: u64 = 0u64
+        while pjf < pin_indices.len() {
+            pos[pin_indices[pjf]] = pin_pos[pjf]
+            pjf = pjf + 1u64
+        }
+        if floor_on {
+            let fif: u64 = 0u64
+            while fif < n {
+                if !pinned[fif] {
+                    let fpf: [f32; 3] = pos[fif]
+                    if fpf[2] < req.floor_z {
+                        pos[fif] = [fpf[0], fpf[1], req.floor_z]
+                    }
+                }
+                fif = fif + 1u64
+            }
+        }
+        if req.balance {
+            rig_ik_balance(mut pos, parents.view_of(), pinned.view_of(), req.floor_z, floor_on)
+        }
+        let final_err: f32 = rig_ik_error(pos, rest, parents.view_of(), pin_indices, pin_pos, drag_idx, drag_pos, drag_weight, req.floor_z, floor_on)
+        let final_conv: bool = final_err <= tol
+        let _ = converged
+        let _ = last_err
+        let out_rot: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+        ii = 0u64
+        while ii < n {
+            let q0: ba_commands.math.Quat = ba_commands.math.Quat.from_wxyz_f32(orig_rot[ii])
+            let p: i32 = parents[ii]
+            let qn: ba_commands.math.Quat = q0
+            if p >= 0i32 {
+                let pa: [f32; 3] = pos[p.to_u64()]
+                let ca: [f32; 3] = pos[ii]
+                let dir_new: ba_commands.math.Vec3 = ba_commands.math.Vec3.norm_or(
+                    ba_commands.math.Vec3.from_f32([ca[0] - pa[0], ca[1] - pa[1], ca[2] - pa[2]]),
+                    ba_commands.math.Vec3.new(0.0, 1.0, 0.0),
+                )
+                let dir_old: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(rest_dir[ii])
+                let dq: ba_commands.math.Quat = ba_commands.math.Quat.from_rotation_arc(dir_old, dir_new)
+                qn = ba_commands.math.Quat.mul(dq, q0)
+            }
+            out_rot.push(ba_commands.math.Quat.to_wxyz_f32(qn))
+            ii = ii + 1u64
+        }
+        if drag_idx is .Some(di) && drag_rot is .Some(dr) {
+            if drag_weight > 0.0f32 {
+                let curq: ba_commands.math.Quat = ba_commands.math.Quat.from_wxyz_f32(out_rot[di])
+                let tgt: ba_commands.math.Quat = ba_commands.math.Quat.from_wxyz_f32(dr)
+                let sl: ba_commands.math.Quat = ba_commands.math.Quat.slerp(curq, tgt, drag_weight.to_f64())
+                out_rot[di] = ba_commands.math.Quat.to_wxyz_f32(sl)
+            }
+        }
+        let pjr: u64 = 0u64
+        while pjr < pin_indices.len() {
+            if pin_lock[pjr] && pin_rots[pjr] is .Some(pr) {
+                out_rot[pin_indices[pjr]] = pr
+            }
+            pjr = pjr + 1u64
+        }
+        let out_joints: Vec<ba_commands.svc.types.IkJoint> = Vec.with_capacity<ba_commands.svc.types.IkJoint>(n)
+        ii = 0u64
+        while ii < n {
+            let j: ba_commands.svc.types.IkJoint = req.joints[ii].clone()
+            j.position = pos[ii]
+            j.rotation = out_rot[ii]
+            out_joints.push(j)
+            ii = ii + 1u64
+        }
+        let cx: f32 = 0.0f32
+        let cy: f32 = 0.0f32
+        let cz: f32 = 0.0f32
+        ii = 0u64
+        while ii < n {
+            cx = cx + pos[ii][0]
+            cy = cy + pos[ii][1]
+            cz = cz + pos[ii][2]
+            ii = ii + 1u64
+        }
+        let inv: f32 = 1.0f32 / n.to_f32()
+        return .Ok(ba_commands.svc.types.FullBodyIkResp {
+            joints: out_joints,
+            converged: final_conv,
+            iterations: iter,
+            error_m: final_err,
+            com: [cx * inv, cy * inv, cz * inv],
+        })
+    }
+
+    fn transfer_weights(req: ba_commands.svc.types.WeightTransferReq) -> Result<ba_commands.svc.types.WeightTransferResp, ba_protocol.CommandError> {
+        let sp_n: u64 = req.source_positions.len()
+        let tp_n: u64 = req.target_positions.len()
+        if sp_n == 0u64 && tp_n > 0u64 {
+            return .Err(ba_commands.jv.err_val("source mesh is empty"))
+        }
+        if req.source_weights.len() != sp_n {
+            return .Err(ba_commands.jv.err_val("source_weights length must match source_positions"))
+        }
+        if rig_validate_tris(sp_n, req.source_triangles.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+        if rig_validate_tris(tp_n, req.target_triangles.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+        let mode: str = if req.mode.len() == 0u64 { "smooth" } else { ba_commands.jv.lower(req.mode) }
+        if !(mode == "smooth" || mode == "rigid_islands" || mode == "single_bone") {
+            return .Err(ba_commands.jv.err_val("unknown weight transfer mode: $mode"))
+        }
+        let single_name_idx: i32 = -1i32
+        if req.single_bone is .Some(sb_name) {
+            let bi: u64 = 0u64
+            let found: bool = false
+            while bi < req.source_bone_names.len() {
+                if req.source_bone_names[bi] == sb_name {
+                    single_name_idx = bi.to_i32()
+                    found = true
+                    break
+                }
+                bi = bi + 1u64
+            }
+            if !found {
+                return .Err(ba_commands.jv.err_not_found("single_bone '$sb_name' was not found in source_bone_names"))
+            }
+        }
+        let src_bvh: ba_commands.math.Bvh = ba_commands.math.Bvh.build_f32(req.source_positions.view_of(), req.source_triangles.view_of())
+        let has_src_tris: bool = req.source_triangles.len() > 0u64
+        let t_normals: Vec<[f32; 3]> = rig_compute_normals(req.target_positions.view_of(), req.target_triangles.view_of())
+        let raw_weights: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(tp_n)
+        let fallback_count: u64 = 0u64
+        let max_dist: f32 = 0.0f32
+        let ti: u64 = 0u64
+        while ti < tp_n {
+            let p: [f32; 3] = req.target_positions[ti]
+            let p3: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(p)
+            let acc: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+            let used_fb: bool = false
+            let vdist: f32 = 0.0f32
+            let done: bool = false
+            if has_src_tris {
+                let hit_opt: Option<ba_commands.math.ClosestHit> = ba_commands.math.Bvh.closest_point(src_bvh, p3, std.f64.MAX)
+                if hit_opt is .Some(hit) {
+                    let tri_u: u64 = hit.tri.to_u64()
+                    if tri_u < req.source_triangles.len() {
+                        let st: [u32; 3] = req.source_triangles[tri_u]
+                        let ia: u64 = st[0].to_u64()
+                        let ib: u64 = st[1].to_u64()
+                        let ic: u64 = st[2].to_u64()
+                        let a3: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(req.source_positions[ia])
+                        let b3: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(req.source_positions[ib])
+                        let c3: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(req.source_positions[ic])
+                        let cp: (ba_commands.math.Vec3, f64, f64, f64) = ba_commands.math.closest_point_on_tri(p3, a3, b3, c3)
+                        let sn: ba_commands.math.Vec3 = ba_commands.math.tri_normal(a3, b3, c3)
+                        let tn: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(t_normals[ti])
+                        let ok_hit: bool = true
+                        if ba_commands.math.Vec3.len(sn) > 1.0e-12 {
+                            let dot: f64 = ba_commands.math.Vec3.dot(sn, tn)
+                            if dot < req.min_normal_dot.to_f64() {
+                                ok_hit = false
+                            }
+                        }
+                        if ok_hit {
+                            let bu: f32 = cp.1.to_f32()
+                            let bv: f32 = cp.2.to_f32()
+                            let bw: f32 = cp.3.to_f32()
+                            let ai: u64 = 0u64
+                            if bu > 0.0f32 {
+                                let sw: Vec<(u32, f32)> = req.source_weights[ia].clone()
+                                ai = 0u64
+                                while ai < sw.len() {
+                                    let pr: (u32, f32) = sw[ai]
+                                    rig_w_add(mut acc, pr.0, pr.1 * bu)
+                                    ai = ai + 1u64
+                                }
+                            }
+                            if bv > 0.0f32 {
+                                let sw2: Vec<(u32, f32)> = req.source_weights[ib].clone()
+                                ai = 0u64
+                                while ai < sw2.len() {
+                                    let pr2: (u32, f32) = sw2[ai]
+                                    rig_w_add(mut acc, pr2.0, pr2.1 * bv)
+                                    ai = ai + 1u64
+                                }
+                            }
+                            if bw > 0.0f32 {
+                                let sw3: Vec<(u32, f32)> = req.source_weights[ic].clone()
+                                ai = 0u64
+                                while ai < sw3.len() {
+                                    let pr3: (u32, f32) = sw3[ai]
+                                    rig_w_add(mut acc, pr3.0, pr3.1 * bw)
+                                    ai = ai + 1u64
+                                }
+                            }
+                            vdist = ba_commands.math.Vec3.dist(p3, cp.0).to_f32()
+                            if vdist > max_dist { max_dist = vdist }
+                            done = true
+                        }
+                    }
+                }
+            }
+            if !done {
+                used_fb = true
+                fallback_count = fallback_count + 1u64
+                let best: u64 = 0u64
+                let best_d2: f32 = 0.0f32
+                let have: bool = false
+                let si: u64 = 0u64
+                while si < sp_n {
+                    let d2: f32 = rig_dist_sq3(req.source_positions[si], p)
+                    if !have || d2 < best_d2 {
+                        have = true
+                        best = si
+                        best_d2 = d2
+                    }
+                    si = si + 1u64
+                }
+                if have {
+                    vdist = std.f32.sqrt(best_d2)
+                    if vdist > max_dist { max_dist = vdist }
+                    let sw4: Vec<(u32, f32)> = req.source_weights[best].clone()
+                    let ai4: u64 = 0u64
+                    while ai4 < sw4.len() {
+                        let pr4: (u32, f32) = sw4[ai4]
+                        rig_w_add(mut acc, pr4.0, pr4.1)
+                        ai4 = ai4 + 1u64
+                    }
+                }
+            }
+            let _ = used_fb
+            raw_weights.push(acc)
+            ti = ti + 1u64
+        }
+        let weights_now: Vec<Vec<(u32, f32)>> = raw_weights
+        let smooth_iters: u32 = req.smooth_iters
+        if smooth_iters > 0u32 && (mode == "smooth" || mode == "rigid_islands") && req.target_triangles.len() > 0u64 {
+            let adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(tp_n)
+            let _ai0: u64 = 0u64
+            let aj0: u64 = 0u64
+            let _ = aj0
+            let init_i: u64 = 0u64
+            let ii0: u64 = init_i
+            while ii0 < tp_n {
+                adj.push(Vec.new<u64>())
+                ii0 = ii0 + 1u64
+            }
+            let tri_i: u64 = 0u64
+            let tii: u64 = tri_i
+            while tii < req.target_triangles.len() {
+                let tt: [u32; 3] = req.target_triangles[tii]
+                tii = tii + 1u64
+                let a: u64 = tt[0].to_u64()
+                let b: u64 = tt[1].to_u64()
+                let c: u64 = tt[2].to_u64()
+                adj[a].push(b)
+                adj[a].push(c)
+                adj[b].push(a)
+                adj[b].push(c)
+                adj[c].push(a)
+                adj[c].push(b)
+            }
+            let alpha: f32 = if req.smooth_alpha.is_finite() { rig_clamp_f32(req.smooth_alpha, 0.0f32, 1.0f32) } else { 0.0f32 }
+            let one_minus: f32 = 1.0f32 - alpha
+            let sit: u32 = 0u32
+            while sit < smooth_iters {
+                let next_w: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(tp_n)
+                let vi: u64 = 0u64
+                let vv: u64 = vi
+                while vv < tp_n {
+                    let avg: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                    let ncnt: u64 = adj[vv].len()
+                    let nj: u64 = 0u64
+                    let njj: u64 = nj
+                    while njj < ncnt {
+                        let nb: u64 = adj[vv][njj]
+                        let wv: Vec<(u32, f32)> = weights_now[nb].clone()
+                        let k: u64 = 0u64
+                        let kk2: u64 = k
+                        while kk2 < wv.len() {
+                            let pr: (u32, f32) = wv[kk2]
+                            rig_w_add(mut avg, pr.0, pr.1)
+                            kk2 = kk2 + 1u64
+                        }
+                        njj = njj + 1u64
+                    }
+                    let acc2: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                    let own: Vec<(u32, f32)> = weights_now[vv].clone()
+                    let oi: u64 = 0u64
+                    let oii: u64 = oi
+                    while oii < own.len() {
+                        let pr2: (u32, f32) = own[oii]
+                        rig_w_add(mut acc2, pr2.0, pr2.1 * one_minus)
+                        oii = oii + 1u64
+                    }
+                    if ncnt > 0u64 {
+                        let invn: f32 = alpha / ncnt.to_f32()
+                        let aij: u64 = 0u64
+                        let aijj: u64 = aij
+                        while aijj < avg.len() {
+                            let pr3: (u32, f32) = avg[aijj]
+                            rig_w_add(mut acc2, pr3.0, pr3.1 * invn)
+                            aijj = aijj + 1u64
+                        }
+                    }
+                    next_w.push(acc2)
+                    vv = vv + 1u64
+                }
+                weights_now = next_w
+                sit = sit + 1u32
+            }
+        }
+        let island_count: u64 = 0u64
+        if mode == "rigid_islands" {
+            let uf: Vec<u32> = Vec.with_capacity<u32>(tp_n)
+            let ui0: u64 = 0u64
+            let ui: u64 = ui0
+            while ui < tp_n {
+                uf.push(ui.to_u32())
+                ui = ui + 1u64
+            }
+            let tii2: u64 = 0u64
+            let ti2: u64 = tii2
+            while ti2 < req.target_triangles.len() {
+                let tt: [u32; 3] = req.target_triangles[ti2]
+                ti2 = ti2 + 1u64
+                let a: u32 = tt[0]
+                let b: u32 = tt[1]
+                let c: u32 = tt[2]
+                let ra: u32 = a
+                while uf[ra.to_u64()] != ra {
+                    ra = uf[ra.to_u64()]
+                }
+                let rb: u32 = b
+                while uf[rb.to_u64()] != rb {
+                    rb = uf[rb.to_u64()]
+                }
+                let rc: u32 = c
+                while uf[rc.to_u64()] != rc {
+                    rc = uf[rc.to_u64()]
+                }
+                if rb != ra {
+                    uf[rb.to_u64()] = ra
+                }
+                if rc != ra {
+                    uf[rc.to_u64()] = ra
+                }
+            }
+            let root_id: Vec<i32> = Vec.filled<i32>(tp_n, -1i32)
+            let comp: Vec<i32> = Vec.filled<i32>(tp_n, -1i32)
+            let next_cid: u64 = 0u64
+            ui = 0u64
+            while ui < tp_n {
+                let r: u32 = ui.to_u32()
+                while uf[r.to_u64()] != r {
+                    r = uf[r.to_u64()]
+                }
+                let ru: u64 = r.to_u64()
+                if root_id[ru] < 0i32 {
+                    root_id[ru] = next_cid.to_i32()
+                    next_cid = next_cid + 1u64
+                }
+                comp[ui] = root_id[ru]
+                ui = ui + 1u64
+            }
+            island_count = next_cid
+            let counts: Vec<u64> = Vec.filled<u64>(island_count, 0u64)
+            ui = 0u64
+            while ui < tp_n {
+                let ci: i32 = comp[ui]
+                if ci >= 0i32 {
+                    let cu: u64 = ci.to_u64()
+                    counts[cu] = counts[cu] + 1u64
+                }
+                ui = ui + 1u64
+            }
+            let island_w: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(island_count)
+            let ic: u64 = 0u64
+            while ic < island_count {
+                let acc3: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                let vi2: u64 = 0u64
+                let vi2i: u64 = vi2
+                while vi2i < tp_n {
+                    if comp[vi2i].to_u64() == ic {
+                        let wv2: Vec<(u32, f32)> = weights_now[vi2i].clone()
+                        let k2: u64 = 0u64
+                        let k2i: u64 = k2
+                        while k2i < wv2.len() {
+                            let pr4: (u32, f32) = wv2[k2i]
+                            rig_w_add(mut acc3, pr4.0, pr4.1)
+                            k2i = k2i + 1u64
+                        }
+                    }
+                    vi2i = vi2i + 1u64
+                }
+                let cnt: u64 = counts[ic]
+                let scaled: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                if cnt > 0u64 {
+                    let invc: f32 = 1.0f32 / cnt.to_f32()
+                    let k3: u64 = 0u64
+                    let k3i: u64 = k3
+                    while k3i < acc3.len() {
+                        let pr5: (u32, f32) = acc3[k3i]
+                        scaled.push((pr5.0, pr5.1 * invc))
+                        k3i = k3i + 1u64
+                    }
+                }
+                island_w.push(scaled)
+                ic = ic + 1u64
+            }
+            let new_w: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(tp_n)
+            ui = 0u64
+            while ui < tp_n {
+                let ci2: i32 = comp[ui]
+                if ci2 >= 0i32 {
+                    new_w.push(island_w[ci2.to_u64()].clone())
+                } else {
+                    new_w.push(Vec.new<(u32, f32)>())
+                }
+                ui = ui + 1u64
+            }
+            weights_now = new_w
+        }
+        if mode == "single_bone" {
+            let new_w2: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(tp_n)
+            let vi3: u64 = 0u64
+            let vi3i: u64 = vi3
+            while vi3i < tp_n {
+                let src: Vec<(u32, f32)> = weights_now[vi3i].clone()
+                let one: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                if single_name_idx >= 0i32 {
+                    let target_b: u32 = single_name_idx.to_u32()
+                    let found_w: bool = false
+                    let si: u64 = 0u64
+                    let sii: u64 = si
+                    while sii < src.len() {
+                        let pr6: (u32, f32) = src[sii]
+                        if pr6.0 == target_b {
+                            found_w = true
+                            break
+                        }
+                        sii = sii + 1u64
+                    }
+                    if found_w {
+                        one.push((target_b, 1.0f32))
+                    } else {
+                        let best_b: u32 = 0u32
+                        let best_w: f32 = -1.0f32
+                        let have_b: bool = false
+                        let sj: u64 = 0u64
+                        let sjj: u64 = sj
+                        while sjj < src.len() {
+                            let pr7: (u32, f32) = src[sjj]
+                            if !have_b || pr7.1 > best_w {
+                                have_b = true
+                                best_b = pr7.0
+                                best_w = pr7.1
+                            }
+                            sjj = sjj + 1u64
+                        }
+                        if have_b {
+                            one.push((best_b, 1.0f32))
+                        }
+                    }
+                } else {
+                    let best_b2: u32 = 0u32
+                    let best_w2: f32 = -1.0f32
+                    let have_b2: bool = false
+                    let sj2: u64 = 0u64
+                    let sjj2: u64 = sj2
+                    while sjj2 < src.len() {
+                        let pr8: (u32, f32) = src[sjj2]
+                        if !have_b2 || pr8.1 > best_w2 {
+                            have_b2 = true
+                            best_b2 = pr8.0
+                            best_w2 = pr8.1
+                        }
+                        sjj2 = sjj2 + 1u64
+                    }
+                    if have_b2 {
+                        one.push((best_b2, 1.0f32))
+                    }
+                }
+                new_w2.push(one)
+                vi3i = vi3i + 1u64
+            }
+            weights_now = new_w2
+        }
+        let out_bones: Vec<str> = req.source_bone_names.clone()
+        let out_weights: Vec<Vec<(u32, f32)>> = weights_now
+        let reduce_opt: Option<str> = req.reduce_to.clone()
+        if reduce_opt is .Some(preset) {
+            if preset.len() > 0u64 {
+                let rr: ba_commands.svc.types.GameRigReduceReq = ba_commands.svc.types.GameRigReduceReq {
+                    bone_names: out_bones.clone(),
+                    bone_parents: req.source_bone_parents.clone(),
+                    vertex_weights: out_weights.clone(),
+                    preset: preset,
+                    max_influences: req.max_influences,
+                    min_weight: req.min_weight,
+                }
+                let rresp: ba_commands.svc.types.GameRigReduceResp = match rig_reduce_game_rig_impl(rr) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                out_bones = rresp.bone_names
+                out_weights = rresp.vertex_weights
+            }
+        }
+        let final_w: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(tp_n)
+        let vi4: u64 = 0u64
+        let vi4i: u64 = vi4
+        while vi4i < tp_n {
+            let max_i: u32 = if mode == "single_bone" { 1u32 } else { req.max_influences }
+            let pr: Vec<(u32, f32)> = rig_prune_weights(out_weights[vi4i].clone(), req.min_weight, max_i)
+            final_w.push(pr)
+            vi4i = vi4i + 1u64
+        }
+        out_weights = final_w
+        let covered_body_vertices: Vec<i32> = Vec.new<i32>()
+        if req.mask_covered_body && req.target_triangles.len() > 0u64 {
+            let tbvh: ba_commands.math.Bvh = ba_commands.math.Bvh.build_f32(req.target_positions.view_of(), req.target_triangles.view_of())
+            let margin: f32 = rig_float_abs(req.mask_margin_m)
+            let margin_sq: f64 = margin.to_f64() * margin.to_f64()
+            let si2: u64 = 0u64
+            let sii2: u64 = si2
+            while sii2 < sp_n {
+                let sp3: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(req.source_positions[sii2])
+                if ba_commands.math.Bvh.closest_point(tbvh, sp3, margin_sq) is .Some(_) {
+                    covered_body_vertices.push(sii2.to_i32())
+                }
+                sii2 = sii2 + 1u64
+            }
+        }
+        return .Ok(ba_commands.svc.types.WeightTransferResp {
+            bone_names: out_bones,
+            vertex_weights: out_weights,
+            covered_body_vertices: covered_body_vertices,
+            island_count: island_count,
+            fallback_vertices: fallback_count,
+            max_projection_distance_m: max_dist,
+            transfer_us: 0u64,
+            warnings: Vec.new<str>(),
+        })
+    }
+
+    fn reduce_game_rig(req: ba_commands.svc.types.GameRigReduceReq) -> Result<ba_commands.svc.types.GameRigReduceResp, ba_protocol.CommandError> {
+        return rig_reduce_game_rig_impl(req)
+    }
+
+    fn check_poke_through(req: ba_commands.svc.types.PokeThroughReq) -> Result<ba_commands.svc.types.PokeThroughResp, ba_protocol.CommandError> {
+        if req.garment_positions.len() == 0u64 {
+            return .Ok(ba_commands.svc.types.PokeThroughResp {
+                ok: true,
+                penetrating_triangles: 0u64,
+                penetrating_vertices: 0u64,
+                max_penetration_mm: 0.0f32,
+                samples: Vec.new<ba_commands.svc.types.PokeThroughHit>(),
+                check_us: 0u64,
+            })
+        }
+        let bp_n: u64 = req.body_positions.len()
+        if bp_n == 0u64 || req.body_triangles.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("body mesh is empty"))
+        }
+        rig_validate_tris(bp_n, req.body_triangles.view_of())?
+        rig_validate_tris(req.garment_positions.len(), req.garment_triangles.view_of())?
+        let body_bvh: ba_commands.math.Bvh = ba_commands.math.Bvh.build_f32(req.body_positions.view_of(), req.body_triangles.view_of())
+        let gv_n: u64 = req.garment_positions.len()
+        let g_pen: Vec<bool> = Vec.filled<bool>(gv_n, false)
+        let samples: Vec<ba_commands.svc.types.PokeThroughHit> = Vec.new<ba_commands.svc.types.PokeThroughHit>()
+        let pen_verts: u64 = 0u64
+        let max_mm: f32 = 0.0f32
+        let threshold: f64 = req.shell_thickness_m.to_f64() - req.tolerance_m.to_f64()
+        let gi: u64 = 0u64
+        let gii: u64 = gi
+        while gii < gv_n {
+            let p: [f32; 3] = req.garment_positions[gii]
+            let p3: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(p)
+            let sd: f64 = ba_commands.math.Bvh.signed_distance(body_bvh, p3)
+            if sd < threshold {
+                let pen_m: f64 = threshold - sd
+                let pen_mm: f32 = (pen_m * 1000.0f64).to_f32()
+                pen_verts = pen_verts + 1u64
+                g_pen[gii] = true
+                if pen_mm > max_mm { max_mm = pen_mm }
+                let body_tri: u64 = 0u64
+                if ba_commands.math.Bvh.closest_point(body_bvh, p3, std.f64.MAX) is .Some(hit) {
+                    body_tri = hit.tri.to_u64()
+                }
+                let gtri: u64 = rig_find_tri_with_vertex(req.garment_triangles.view_of(), gii)
+                samples.push(ba_commands.svc.types.PokeThroughHit {
+                    body_triangle: body_tri,
+                    garment_triangle: gtri,
+                    penetration_mm: pen_mm,
+                    position: p,
+                })
+            }
+            gii = gii + 1u64
+        }
+        let pen_tris: u64 = 0u64
+        let gti: u64 = 0u64
+        let gtii: u64 = gti
+        while gtii < req.garment_triangles.len() {
+            let tr: [u32; 3] = req.garment_triangles[gtii]
+            gtii = gtii + 1u64
+            let a: u64 = tr[0].to_u64()
+            let b: u64 = tr[1].to_u64()
+            let c: u64 = tr[2].to_u64()
+            if g_pen[a] || g_pen[b] || g_pen[c] {
+                pen_tris = pen_tris + 1u64
+            }
+        }
+        return .Ok(ba_commands.svc.types.PokeThroughResp {
+            ok: pen_tris == 0u64 && pen_verts == 0u64,
+            penetrating_triangles: pen_tris,
+            penetrating_vertices: pen_verts,
+            max_penetration_mm: max_mm,
+            samples: samples,
+            check_us: 0u64,
+        })
+    }
+}
+
+pub layer LinksSvc.Ref: LinksSvc {
+    fn validate(req: ba_commands.svc.types.LinksStepReq) -> Result<(), ba_protocol.CommandError> {
+        return rig_links_validate_impl(req)
+    }
+
+    fn step(req: ba_commands.svc.types.LinksStepReq) -> Result<ba_commands.svc.types.LinksStepResp, ba_protocol.CommandError> {
+        if rig_links_validate_impl(req) is .Err(e) {
+            return .Err(e)
+        }
+        let n: u64 = req.nodes.len()
+        let pos: Vec<[f32; 3]> = req.nodes.clone()
+        let prev: Vec<[f32; 3]> = req.nodes.clone()
+        let rest_nodes: Vec<[f32; 3]> = req.nodes.clone()
+        let bp: Vec<[f32; 3]> = req.body_points.clone()
+        let bp_prev: Vec<[f32; 3]> = req.body_points.clone()
+        let bp_rest: Vec<[f32; 3]> = req.body_points.clone()
+        let damp: f32 = 0.0f32
+        let ri0: u64 = 0u64
+        let ri: u64 = ri0
+        while ri < req.rods.len() {
+            let d: f32 = rig_clamp_f32(req.rods[ri].damping, 0.0f32, 1.0f32)
+            if d > damp { damp = d }
+            ri = ri + 1u64
+        }
+        let sub: u32 = req.substeps
+        let iters: u32 = if req.settle > 0u32 { req.settle } else { 4u32 }
+        let solve_total: u64 = 0u64
+        let speed: f32 = 0.0f32
+        if sub > 0u32 {
+            let h: f32 = req.dt / sub.to_f32()
+            let hh: f32 = h * h
+            let acc: [f32; 3] = [
+                req.gravity[0] + req.wind[0],
+                req.gravity[1] + req.wind[1],
+                req.gravity[2] + req.wind[2],
+            ]
+            let vel_scale: f32 = 1.0f32 - damp
+            let si: u32 = 0u32
+            while si < sub {
+                let ii: u64 = 0u64
+                let iii: u64 = ii
+                while iii < n {
+                    let p: [f32; 3] = pos[iii]
+                    let q: [f32; 3] = prev[iii]
+                    let vx: f32 = p[0] - q[0]
+                    let vy: f32 = p[1] - q[1]
+                    let vz: f32 = p[2] - q[2]
+                    prev[iii] = p
+                    pos[iii] = [
+                        p[0] + vx * vel_scale + acc[0] * hh,
+                        p[1] + vy * vel_scale + acc[1] * hh,
+                        p[2] + vz * vel_scale + acc[2] * hh,
+                    ]
+                    iii = iii + 1u64
+                }
+                let bi: u64 = 0u64
+                let bii: u64 = bi
+                while bii < bp.len() {
+                    let p: [f32; 3] = bp[bii]
+                    let q: [f32; 3] = bp_prev[bii]
+                    let vx: f32 = p[0] - q[0]
+                    let vy: f32 = p[1] - q[1]
+                    let vz: f32 = p[2] - q[2]
+                    bp_prev[bii] = p
+                    bp[bii] = [
+                        p[0] + vx * vel_scale + acc[0] * hh,
+                        p[1] + vy * vel_scale + acc[1] * hh,
+                        p[2] + vz * vel_scale + acc[2] * hh,
+                    ]
+                    bii = bii + 1u64
+                }
+                let bj: u64 = 0u64
+                let bji: u64 = bj
+                while bji < req.bodies.len() {
+                    let b: ba_commands.svc.types.LinksBody = req.bodies[bji]
+                    if b.kinematic != 0u32 && bji < req.targets.len() {
+                        let mat: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_affine(req.targets[bji])
+                        let first: u64 = b.first_point.to_u64()
+                        let k: u64 = 0u64
+                        let ki: u64 = k
+                        while ki < b.point_count.to_u64() {
+                            let idx: u64 = first + ki
+                            let restp: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(bp_rest[idx])
+                            let np: ba_commands.math.Vec3 = ba_commands.math.Mat4.transform_point(mat, restp)
+                            let arr: [f32; 3] = ba_commands.math.Vec3.to_f32(np)
+                            bp[idx] = arr
+                            bp_prev[idx] = arr
+                            ki = ki + 1u64
+                        }
+                    }
+                    bji = bji + 1u64
+                }
+                let it: u32 = 0u32
+                while it < iters {
+                    let rd: u64 = 0u64
+                    let rdi: u64 = rd
+                    while rdi < req.rods.len() {
+                        let r: ba_commands.svc.types.LinksRod = req.rods[rdi]
+                        rdi = rdi + 1u64
+                        let first: u64 = r.first.to_u64()
+                        let count: u64 = r.count.to_u64()
+                        let kf: f32 = rig_rod_k(r.stretch_n, h)
+                        let j: u64 = 0u64
+                        while j + 1u64 < count {
+                            let a: u64 = first + j
+                            let b2: u64 = a + 1u64
+                            let rl: f32 = rig_dist3(rest_nodes[a], rest_nodes[b2])
+                            rig_solve_edge(mut pos, a, b2, rl, false, false)
+                            let x: [f32; 3] = pos[a]
+                            let y: [f32; 3] = pos[b2]
+                            let dx: f32 = y[0] - x[0]
+                            let dy: f32 = y[1] - x[1]
+                            let dz: f32 = y[2] - x[2]
+                            let dl: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                            if dl > 0.0000001f32 {
+                                let err: f32 = dl - rl
+                                let cx: f32 = dx * (err / dl) * kf
+                                let cy: f32 = dy * (err / dl) * kf
+                                let cz: f32 = dz * (err / dl) * kf
+                                pos[a] = [x[0] + cx, x[1] + cy, x[2] + cz]
+                                pos[b2] = [y[0] - cx, y[1] - cy, y[2] - cz]
+                            }
+                            j = j + 1u64
+                        }
+                        if r.closed != 0u32 && count >= 2u64 {
+                            let a: u64 = first + count - 1u64
+                            let b3: u64 = first
+                            let rl: f32 = rig_dist3(rest_nodes[a], rest_nodes[b3])
+                            let x: [f32; 3] = pos[a]
+                            let y: [f32; 3] = pos[b3]
+                            let dx: f32 = y[0] - x[0]
+                            let dy: f32 = y[1] - x[1]
+                            let dz: f32 = y[2] - x[2]
+                            let dl: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                            if dl > 0.0000001f32 {
+                                let err: f32 = dl - rl
+                                let cx: f32 = dx * (err / dl) * kf
+                                let cy: f32 = dy * (err / dl) * kf
+                                let cz: f32 = dz * (err / dl) * kf
+                                pos[a] = [x[0] + cx, x[1] + cy, x[2] + cz]
+                                pos[b3] = [y[0] - cx, y[1] - cy, y[2] - cz]
+                            }
+                        }
+                    }
+                    let ji: u64 = 0u64
+                    let jii: u64 = ji
+                    while jii < req.joints.len() {
+                        let jt: ba_commands.svc.types.LinksJoint = req.joints[jii]
+                        jii = jii + 1u64
+                        if jt.a_kind == 0u32 && jt.b_kind == 0u32 {
+                            let ia: u64 = jt.a.to_u64()
+                            let ib: u64 = jt.b.to_u64()
+                            let pa: [f32; 3] = [
+                                pos[ia][0] + jt.a_at[0],
+                                pos[ia][1] + jt.a_at[1],
+                                pos[ia][2] + jt.a_at[2],
+                            ]
+                            let pb: [f32; 3] = [
+                                pos[ib][0] + jt.b_at[0],
+                                pos[ib][1] + jt.b_at[1],
+                                pos[ib][2] + jt.b_at[2],
+                            ]
+                            let dx: f32 = pb[0] - pa[0]
+                            let dy: f32 = pb[1] - pa[1]
+                            let dz: f32 = pb[2] - pa[2]
+                            let comp: f32 = if jt.compliance.is_finite() && jt.compliance > 0.0f32 { jt.compliance } else { 0.0f32 }
+                            let factor: f32 = 0.5f32 / (1.0f32 + comp / hh)
+                            pos[ia] = [pos[ia][0] + dx * factor, pos[ia][1] + dy * factor, pos[ia][2] + dz * factor]
+                            pos[ib] = [pos[ib][0] - dx * factor, pos[ib][1] - dy * factor, pos[ib][2] - dz * factor]
+                        }
+                    }
+                    solve_total = solve_total + 1u64
+                    it = it + 1u32
+                }
+                let maxd: f32 = 0.0f32
+                let di: u64 = 0u64
+                let dii: u64 = di
+                while dii < n {
+                    let d: f32 = rig_dist3(pos[dii], prev[dii])
+                    if d > maxd { maxd = d }
+                    dii = dii + 1u64
+                }
+                speed = maxd / h
+                si = si + 1u32
+            }
+        }
+        let stretch: f32 = rig_links_stretch(req.rods.view_of(), rest_nodes.view_of(), pos.view_of())
+        let node_quats: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(n, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let poses: Vec<[f32; 7]> = Vec.with_capacity<[f32; 7]>(req.bodies.len())
+        let bj2: u64 = 0u64
+        let bjji: u64 = bj2
+        while bjji < req.bodies.len() {
+            let b: ba_commands.svc.types.LinksBody = req.bodies[bjji]
+            if b.kinematic != 0u32 && bjji < req.targets.len() {
+                let mat: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_affine(req.targets[bjji])
+                let dec: (ba_commands.math.Vec3, ba_commands.math.Quat, ba_commands.math.Vec3) = ba_commands.math.Mat4.decompose(mat)
+                let tarr: [f32; 3] = ba_commands.math.Vec3.to_f32(dec.0)
+                let qarr: [f32; 4] = ba_commands.math.Quat.to_wxyz_f32(dec.1)
+                poses.push([tarr[0], tarr[1], tarr[2], qarr[0], qarr[1], qarr[2], qarr[3]])
+            } else {
+                let first: u64 = b.first_point.to_u64()
+                let sx: f32 = 0.0f32
+                let sy: f32 = 0.0f32
+                let sz: f32 = 0.0f32
+                let cnt: u64 = b.point_count.to_u64()
+                let k: u64 = 0u64
+                let ki: u64 = k
+                while ki < cnt {
+                    let idx: u64 = first + ki
+                    sx = sx + bp[idx][0]
+                    sy = sy + bp[idx][1]
+                    sz = sz + bp[idx][2]
+                    ki = ki + 1u64
+                }
+                if cnt > 0u64 {
+                    let inv: f32 = 1.0f32 / cnt.to_f32()
+                    poses.push([sx * inv, sy * inv, sz * inv, 1.0f32, 0.0f32, 0.0f32, 0.0f32])
+                } else {
+                    poses.push([0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32])
+                }
+            }
+            bjji = bjji + 1u64
+        }
+        return .Ok(ba_commands.svc.types.LinksStepResp {
+            nodes: pos,
+            node_quats: node_quats,
+            poses: poses,
+            substeps: sub,
+            solves: rig_saturate_u32(solve_total),
+            contacts: 0u32,
+            stretch: stretch,
+            penetration: 0.0f32,
+            speed: speed,
+            ms: 0.0f32,
+        })
+    }
+}
+
+pub layer ShapeSvc.Ref: ShapeSvc {
+    fn boolean_csg(req: ba_commands.svc.types.BooleanReq) -> Result<ba_commands.svc.types.BooleanResp, ba_protocol.CommandError> {
+        let an: u64 = req.a.positions.len()
+        let bn: u64 = req.b.positions.len()
+        if rig_validate_tris(an, req.a.triangles.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+        if rig_validate_tris(bn, req.b.triangles.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+        let a_empty: bool = req.a.triangles.len() == 0u64
+        let b_empty: bool = req.b.triangles.len() == 0u64
+        let use_voxel: bool = ba_commands.jv.eq_ci(req.solver, "voxel") || req.voxel_size > 0.0f32
+        if a_empty && b_empty {
+            let em: ba_commands.svc.types.TriMesh = rig_empty_mesh()
+            let (closed, _v, _a) = rig_validate_solid_impl(em)
+            return .Ok(ba_commands.svc.types.BooleanResp {
+                mesh: em,
+                solver_used: if use_voxel { "voxel" } else { "exact" },
+                manifold: closed,
+                warnings: Vec.new<str>(),
+            })
+        }
+        if a_empty {
+            let out_mesh: ba_commands.svc.types.TriMesh = match req.op {
+                .Union => rig_mesh_ensure(req.b),
+                .Difference => rig_empty_mesh(),
+                .Intersect => rig_empty_mesh(),
+            }
+            let (closed, _v, _a) = rig_validate_solid_impl(out_mesh)
+            let warnings: Vec<str> = Vec.new<str>()
+            if !closed && out_mesh.triangles.len() > 0u64 {
+                warnings.push("boolean result is not a closed manifold")
+            }
+            return .Ok(ba_commands.svc.types.BooleanResp {
+                mesh: out_mesh,
+                solver_used: if use_voxel { "voxel" } else { "exact" },
+                manifold: closed,
+                warnings: warnings,
+            })
+        }
+        if b_empty {
+            let out_mesh2: ba_commands.svc.types.TriMesh = match req.op {
+                .Union => rig_mesh_ensure(req.a),
+                .Difference => rig_mesh_ensure(req.a),
+                .Intersect => rig_empty_mesh(),
+            }
+            let (closed2, _v2, _a2) = rig_validate_solid_impl(out_mesh2)
+            let warnings2: Vec<str> = Vec.new<str>()
+            if !closed2 && out_mesh2.triangles.len() > 0u64 {
+                warnings2.push("boolean result is not a closed manifold")
+            }
+            return .Ok(ba_commands.svc.types.BooleanResp {
+                mesh: out_mesh2,
+                solver_used: if use_voxel { "voxel" } else { "exact" },
+                manifold: closed2,
+                warnings: warnings2,
+            })
+        }
+        let out_mesh3: ba_commands.svc.types.TriMesh = if use_voxel {
+            match rig_voxel_boolean(req.a, req.b, req.op, req.voxel_size) {
+                .Ok(vm) => vm,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            rig_boolean_exact(req.a, req.b, req.op)
+        }
+        let (closed3, _v3, _a3) = rig_validate_solid_impl(out_mesh3)
+        let warnings3: Vec<str> = Vec.new<str>()
+        if !closed3 && out_mesh3.triangles.len() > 0u64 {
+            warnings3.push("boolean result is not a closed manifold")
+        }
+        return .Ok(ba_commands.svc.types.BooleanResp {
+            mesh: out_mesh3,
+            solver_used: if use_voxel { "voxel" } else { "exact" },
+            manifold: closed3,
+            warnings: warnings3,
+        })
+    }
+
+    fn primitive(kind: str, size: f32, segments: u32) -> Result<ba_commands.svc.types.TriMesh, ba_protocol.CommandError> {
+        return rig_primitive_impl(kind, size, segments)
+    }
+
+    fn validate_solid(mesh: ba_commands.svc.types.TriMesh) -> (bool, f64, f64) {
+        return rig_validate_solid_impl(mesh)
+    }
+}

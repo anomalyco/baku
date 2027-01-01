@@ -15,7 +15,7 @@ use glam::{DMat4, DVec3};
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 
-const DRIVER_BLEND: &[u8] = include_bytes!("../../../../crates/ba-anim/tests/driver_parity.blend");
+const DRIVER_BLEND: &[u8] = include_bytes!("../fixtures/driver_parity.blend");
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]

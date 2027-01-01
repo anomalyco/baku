@@ -1,0 +1,1195 @@
+/// Array and Mirror modifiers with CPU topology planning, welding and bisect.
+namespace ba_core.geonodes
+
+pub struct Array {
+    pub count: u32
+    pub constant: math.Vec3
+    pub relative: math.Vec3
+    pub object: math.Mat4
+    pub merge: Option<f32>
+}
+
+@derive(Copy)
+pub struct Mirror {
+    pub axes: [bool; 3]
+    pub bisect: bool
+    pub merge: Option<f32>
+}
+
+priv fn gnmr_affine(m: math.Mat4) -> Result<math.Mat4, ba_core.Error> {
+    if !m.is_finite() {
+        return ba_core.bail("expected finite affine matrix")
+    }
+    let row3 = math.Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+    let diff = row3.sub(math.Vec4.W).abs()
+    let maxd = std.f32.max(std.f32.max(diff.x, diff.y), std.f32.max(diff.z, diff.w))
+    if !(maxd <= 1.0e-5f32) {
+        return ba_core.bail("expected finite affine matrix")
+    }
+    .Ok(math.Mat4.from_cols(
+        math.Vec4.new(m.x_axis.x, m.x_axis.y, m.x_axis.z, 0.0f32),
+        math.Vec4.new(m.y_axis.x, m.y_axis.y, m.y_axis.z, 0.0f32),
+        math.Vec4.new(m.z_axis.x, m.z_axis.y, m.z_axis.z, 0.0f32),
+        math.Vec4.new(m.w_axis.x, m.w_axis.y, m.w_axis.z, 1.0f32),
+    ))
+}
+
+priv fn gnmr_repeat_ids(len: u64, count: u64) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(std.u64.saturating_mul(len, count))
+    if len == 0u64 || count == 0u64 {
+        return ids
+    }
+    let c = 0u64
+    while c < count {
+        let i = 0u64
+        while i < len {
+            ids.push(i.to_u32())
+            i += 1u64
+        }
+        c += 1u64
+    }
+    ids
+}
+
+priv fn gnmr_gather_u32(attr: [u32], ids: [u32]) -> Result<Vec<u32>, ba_core.Error> {
+    gnmt_check_size(ids.len())?
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i].to_u64()
+        if id >= attr.len() {
+            return ba_core.bail("gather index out of range")
+        }
+        out.push(attr[id])
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn gnmr_topo_push(mut topo: Topology, face: [u32]) {
+    if topo.face_offsets.is_empty() {
+        topo.face_offsets.push(0u32)
+    }
+    let i = 0u64
+    while i < face.len() {
+        topo.indices.push(face[i])
+        i += 1u64
+    }
+    let end = std.num.min(topo.indices.len(), 4294967295u64).to_u32()
+    topo.face_offsets.push(end)
+}
+
+priv fn gnmr_topo_new() -> Topology {
+    Topology { indices: Vec.new<u32>(), face_offsets: [0u32].to_vec() }
+}
+
+priv fn gnmr_topo_face_count(t: Topology) -> u64 {
+    if t.face_offsets.is_empty() {
+        0u64
+    } else {
+        t.face_offsets.len() - 1u64
+    }
+}
+
+pub fn Array.requires_coordinates(slf: Array) -> bool {
+    slf.merge is .Some(_)
+}
+
+pub fn Array.apply(slf: Array, _e: Engine, m: Mesh) -> Result<Mesh, ba_core.Error> {
+    if slf.count < 1u32 {
+        return ba_core.bail("array count must be at least 1")
+    }
+    if !slf.constant.is_finite() {
+        return ba_core.bail("array constant offset must be finite")
+    }
+    if !slf.relative.is_finite() {
+        return ba_core.bail("array relative offset must be finite")
+    }
+    let object = gnmr_affine(slf.object)?
+    match slf.merge {
+        .Some(merge) => {
+            if !(merge.is_finite() && merge > 0.0f32) {
+                return ba_core.bail("array merge threshold must be positive and finite")
+            }
+        }
+        .None => {}
+    }
+    gnmt_mesh_validate(m)?
+    let n = m.positions.len()
+    let count = slf.count.to_u64()
+    let total_vertices = match ba_core.checked_mul_u64(n, count) {
+        .Some(v) => v
+        .None => return ba_core.bail("array vertex count overflow")
+    }
+    gnmt_check_size(total_vertices)?
+
+    let f_count = gnmr_topo_face_count(m.topology)
+    let orig_indices = m.topology.indices.clone()
+    let orig_offsets = m.topology.face_offsets.clone()
+    if orig_offsets.is_empty() {
+        return ba_core.bail("topology has no face offsets")
+    }
+    if orig_offsets[0u64] != 0u32 {
+        return ba_core.bail("topology face offsets must start at 0")
+    }
+    if orig_offsets[orig_offsets.len() - 1u64].to_u64() > orig_indices.len() {
+        return ba_core.bail("topology face offsets exceed index buffer")
+    }
+    let oi = 0u64
+    while oi + 1u64 < orig_offsets.len() {
+        if orig_offsets[oi + 1u64] < orig_offsets[oi] {
+            return ba_core.bail("topology face offsets must be monotonic")
+        }
+        oi += 1u64
+    }
+    let ii = 0u64
+    while ii < orig_indices.len() {
+        if orig_indices[ii].to_u64() >= n {
+            return ba_core.bail("topology index out of bounds")
+        }
+        ii += 1u64
+    }
+
+    if n == 0u64 {
+        if f_count != 0u64 {
+            return ba_core.bail("mesh has faces without vertices")
+        }
+        return .Ok(m.clone())
+    }
+
+    let total_indices = match ba_core.checked_mul_u64(orig_indices.len(), count) {
+        .Some(v) => v
+        .None => return ba_core.bail("array index count overflow")
+    }
+    gnmt_check_size(total_indices)?
+    let total_faces = match ba_core.checked_mul_u64(f_count, count) {
+        .Some(v) => v
+        .None => return ba_core.bail("array face count overflow")
+    }
+    gnmt_check_size(total_faces)?
+
+    if f_count > 0u64 {
+        if m.materials.len() != f_count {
+            return ba_core.bail("material count mismatch")
+        }
+        if m.smooth.len() != f_count {
+            return ba_core.bail("smooth count mismatch")
+        }
+    } else {
+        if !m.materials.is_empty() {
+            return ba_core.bail("material count mismatch")
+        }
+        if !m.smooth.is_empty() {
+            return ba_core.bail("smooth count mismatch")
+        }
+    }
+    if !m.uvs.is_empty() && m.uvs.len() != n {
+        return ba_core.bail("uv count mismatch")
+    }
+
+    let topology = gnmr_topo_new()
+    if f_count > 0u64 {
+        let indices: Vec<u32> = Vec.with_capacity(total_indices)
+        let offsets: Vec<u32> = Vec.with_capacity(total_faces + 1u64)
+        offsets.push(0u32)
+        let det_neg = object.determinant() < 0.0f32
+        let copy = 0u64
+        while copy < count {
+            let v_off = (copy * n).to_u32()
+            let f = 0u64
+            while f < f_count {
+                let start = orig_offsets[f].to_u64()
+                let end = orig_offsets[f + 1u64].to_u64()
+                let k = start
+                while k < end {
+                    indices.push(orig_indices[k] + v_off)
+                    k += 1u64
+                }
+                if (copy % 2u64) == 1u64 && det_neg {
+                    let begin = indices.len() - (end - start)
+                    let l = begin
+                    let r = indices.len() - 1u64
+                    while l < r {
+                        std.Vec.swap(mut indices, l, r)
+                        l += 1u64
+                        r -= 1u64
+                    }
+                }
+                offsets.push(indices.len().to_u32())
+                f += 1u64
+            }
+            copy += 1u64
+        }
+        topology.indices = indices
+        topology.face_offsets = offsets
+    }
+
+    let positions = m.positions.clone()
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let rel_zero = slf.relative.x == 0.0f32 && slf.relative.y == 0.0f32 && slf.relative.z == 0.0f32
+    let size = if rel_zero {
+        math.Vec3.ZERO
+    } else {
+        let pi = 0u64
+        while pi < positions.len() {
+            let v = positions[pi].truncate()
+            lo = lo.min(v)
+            hi = hi.max(v)
+            pi += 1u64
+        }
+        hi.sub(lo)
+    }
+    let base_offset = math.Vec3.new(
+        slf.constant.x + slf.relative.x * size.x,
+        slf.constant.y + slf.relative.y * size.y,
+        slf.constant.z + slf.relative.z * size.z,
+    )
+    let out_positions: Vec<math.Vec4> = Vec.with_capacity(total_vertices)
+    let step = math.Mat4.from_translation(base_offset).mul(object)
+    let xf = math.Mat4.IDENTITY
+    let copy2 = 0u64
+    while copy2 < count {
+        let pi = 0u64
+        while pi < positions.len() {
+            out_positions.push(xf.mul_vec4(positions[pi]))
+            pi += 1u64
+        }
+        xf = xf.mul(step)
+        copy2 += 1u64
+    }
+
+    let uvs_present = !m.uvs.is_empty()
+    let out_uvs: Vec<math.Vec2> = Vec.with_capacity(if uvs_present { total_vertices } else { 0u64 })
+    if uvs_present {
+        let copy3 = 0u64
+        while copy3 < count {
+            let ui = 0u64
+            while ui < m.uvs.len() {
+                out_uvs.push(m.uvs[ui])
+                ui += 1u64
+            }
+            copy3 += 1u64
+        }
+    }
+
+    let owners: Vec<u32> = Vec.new<u32>()
+    let topo_final = topology
+    if slf.merge is .Some(_) {
+        let threshold = slf.merge ?? 0.0f32
+        let (welded_pos, welded_uvs, remap) = gnmr_weld_adjacent(n, count, out_positions, out_uvs, uvs_present, threshold)?
+        out_positions = welded_pos
+        out_uvs = welded_uvs
+        let compact = gnmr_topo_new()
+        let seen: Vec<u32> = Vec.filled(out_positions.len(), 0u32)
+        let generation = 0u32
+        let total_f = gnmr_topo_face_count(topo_final)
+        let fi = 0u64
+        while fi < total_f {
+            generation = ba_core.wrap_add_u32(generation, 1u32)
+            let start = topo_final.face_offsets[fi].to_u64()
+            let end = topo_final.face_offsets[fi + 1u64].to_u64()
+            let mapped: Vec<u32> = Vec.with_capacity(end - start)
+            let ki = start
+            while ki < end {
+                let r = remap[topo_final.indices[ki].to_u64()]
+                if seen[r.to_u64()] != generation {
+                    seen[r.to_u64()] = generation
+                    mapped.push(r)
+                }
+                ki += 1u64
+            }
+            if mapped.len() >= 3u64 {
+                gnmr_topo_push(mut compact, mapped)
+                owners.push((fi % f_count).to_u32())
+            }
+            fi += 1u64
+        }
+        topology = compact
+    } else {
+        owners = gnmr_repeat_ids(f_count, count)
+        topology = topo_final
+    }
+
+    let out_materials = gnmr_gather_u32(m.materials, owners)?
+    let out_smooth = gnmr_gather_u32(m.smooth, owners)?
+    gnmt_mesh_from_parts(out_positions, out_uvs, topology, out_materials, out_smooth)
+}
+
+priv fn gnmr_norm_bits(x: f32) -> u32 {
+    if x == 0.0f32 {
+        0.0f32.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+priv fn gnmr_order_le(x: u32, y: u32, pos: Vec<math.Vec4>, axis: u64) -> bool {
+    let px = pos[x.to_u64()]
+    let py = pos[y.to_u64()]
+    let cx = if axis == 0u64 { px.x } else if axis == 1u64 { px.y } else { px.z }
+    let cy = if axis == 0u64 { py.x } else if axis == 1u64 { py.y } else { py.z }
+    let ord = ba_core.cmp_f32(cx, cy)
+    if ord is .Less {
+        true
+    } else if ord is .Greater {
+        false
+    } else {
+        x <= y
+    }
+}
+
+priv fn gnmr_sort_order(order_in: Vec<u32>, pos: Vec<math.Vec4>, axis: u64) -> Vec<u32> {
+    let n = order_in.len()
+    if n <= 1u64 {
+        return order_in.clone()
+    }
+    let a = order_in.clone()
+    let b: Vec<u32> = Vec.filled(n, 0u32)
+    let width = 1u64
+    while width < n {
+        let i = 0u64
+        while i < n {
+            let mid = std.num.min(i + width, n)
+            let hi = std.num.min(i + width * 2u64, n)
+            let p = i
+            let q = mid
+            let k = i
+            while k < hi {
+                if p < mid && (q >= hi || gnmr_order_le(a[p], a[q], pos, axis)) {
+                    b[k] = a[p]
+                    p += 1u64
+                } else {
+                    b[k] = a[q]
+                    q += 1u64
+                }
+                k += 1u64
+            }
+            i += width * 2u64
+        }
+        std.mem.swap(mut a, mut b)
+        width *= 2u64
+    }
+    return a
+}
+
+priv struct gnmr_WeldGroups {
+    pos: Vec<math.Vec4>
+    starts: Vec<u32>
+    members: Vec<u32>
+    parent: Vec<u32>
+    rank: Vec<u8>
+    unified: Vec<bool>
+    threshold_sq: f32
+    skip_sq: f64
+    complete_sq: f64
+}
+
+priv fn gnmr_WeldGroups.wg_bounds(slf: gnmr_WeldGroups, list: [u32]) -> ([f32; 3], [f32; 3]) {
+    let p = slf.pos[list[0u64].to_u64()]
+    let lo = [p.x, p.y, p.z]
+    let hi = [p.x, p.y, p.z]
+    let i = 1u64
+    while i < list.len() {
+        let q = slf.pos[list[i].to_u64()]
+        lo[0u64] = std.f32.min(lo[0u64], q.x)
+        lo[1u64] = std.f32.min(lo[1u64], q.y)
+        lo[2u64] = std.f32.min(lo[2u64], q.z)
+        hi[0u64] = std.f32.max(hi[0u64], q.x)
+        hi[1u64] = std.f32.max(hi[1u64], q.y)
+        hi[2u64] = std.f32.max(hi[2u64], q.z)
+        i += 1u64
+    }
+    (lo, hi)
+}
+
+priv fn gnmr_WeldGroups.wg_split(slf: gnmr_WeldGroups, list: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let (lo, hi) = slf.wg_bounds(list)
+    let axis = 0u64
+    let extent = hi[0u64] - lo[0u64]
+    let ax = 1u64
+    while ax < 3u64 {
+        let e = hi[ax] - lo[ax]
+        if e > extent {
+            extent = e
+            axis = ax
+        }
+        ax += 1u64
+    }
+    let order = gnmr_sort_order(list.to_vec(), slf.pos, axis)
+    let mid = order.len() / 2u64
+    let right = order.slice(mid, order.len())
+    order.truncate(mid)
+    (order, right)
+}
+
+priv fn gnmr_WeldGroups.wg_find(mut slf: gnmr_WeldGroups, x_in: u32) -> u32 {
+    let x = x_in
+    while slf.parent[x.to_u64()] != x {
+        let p = slf.parent[x.to_u64()]
+        slf.parent[x.to_u64()] = slf.parent[p.to_u64()]
+        x = p
+    }
+    x
+}
+
+priv fn gnmr_WeldGroups.wg_union(mut slf: gnmr_WeldGroups, a: u32, b: u32) {
+    let ra = slf.wg_find(a)
+    let rb = slf.wg_find(b)
+    if ra == rb {
+        return
+    }
+    let ia = ra.to_u64()
+    let ib = rb.to_u64()
+    let ra2 = ra
+    let rb2 = rb
+    if slf.rank[ia] < slf.rank[ib] {
+        let t = ra2
+        ra2 = rb2
+        rb2 = t
+    }
+    slf.parent[rb2.to_u64()] = ra2
+    let ia2 = ra2.to_u64()
+    let ib2 = rb2.to_u64()
+    if slf.rank[ia2] == slf.rank[ib2] {
+        slf.rank[ia2] = std.u8.saturating_add(slf.rank[ia2], 1u8)
+    }
+}
+
+priv fn gnmr_WeldGroups.unite_group(mut slf: gnmr_WeldGroups, g: u32) {
+    if slf.unified[g.to_u64()] {
+        return
+    }
+    let start = slf.starts[g.to_u64()].to_u64()
+    let end = slf.starts[g.to_u64() + 1u64].to_u64()
+    let rep = slf.members[start]
+    let i = start + 1u64
+    while i < end {
+        let member = slf.members[i]
+        slf.wg_union(rep, member)
+        i += 1u64
+    }
+    slf.unified[g.to_u64()] = true
+}
+
+priv fn gnmr_WeldGroups.union_groups(mut slf: gnmr_WeldGroups, a: u32, b: u32) {
+    if a == b {
+        slf.unite_group(a)
+        return
+    }
+    slf.unite_group(a)
+    slf.unite_group(b)
+    let ra = slf.members[slf.starts[a.to_u64()].to_u64()]
+    let rb = slf.members[slf.starts[b.to_u64()].to_u64()]
+    slf.wg_union(ra, rb)
+}
+
+priv fn gnmr_WeldGroups.wg_link_complete(mut slf: gnmr_WeldGroups, left: [u32], right: [u32]) {
+    if left.len() == 0u64 && right.len() == 0u64 {
+        return
+    }
+    let first = if left.len() > 0u64 { left[0u64] } else { right[0u64] }
+    slf.unite_group(first)
+    let i = 0u64
+    while i < left.len() {
+        let g = left[i]
+        slf.union_groups(first, g)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < right.len() {
+        let g = right[j]
+        slf.union_groups(first, g)
+        j += 1u64
+    }
+}
+
+priv fn gnmr_WeldGroups.wg_link(mut slf: gnmr_WeldGroups, left: [u32], right: [u32]) {
+    if left.len() == 0u64 || right.len() == 0u64 {
+        return
+    }
+    let (alo, ahi) = slf.wg_bounds(left)
+    let (blo, bhi) = slf.wg_bounds(right)
+    let min_sq = 0.0f64
+    let ax = 0u64
+    while ax < 3u64 {
+        let gap = if ahi[ax] < blo[ax] {
+            blo[ax].to_f64() - ahi[ax].to_f64()
+        } else if bhi[ax] < alo[ax] {
+            alo[ax].to_f64() - bhi[ax].to_f64()
+        } else {
+            0.0f64
+        }
+        min_sq += gap * gap
+        ax += 1u64
+    }
+    if min_sq > slf.skip_sq {
+        return
+    }
+    let max_sq = 0.0f64
+    let ax2 = 0u64
+    while ax2 < 3u64 {
+        let d1 = (ahi[ax2].to_f64() - blo[ax2].to_f64()).abs()
+        let d2 = (bhi[ax2].to_f64() - alo[ax2].to_f64()).abs()
+        let d = std.f64.max(d1, d2)
+        max_sq += d * d
+        ax2 += 1u64
+    }
+    if max_sq <= slf.complete_sq {
+        slf.wg_link_complete(left, right)
+        return
+    }
+    if std.u64.saturating_mul(left.len(), right.len()) <= 64u64 {
+        let i = 0u64
+        while i < left.len() {
+            let a = left[i]
+            let p = slf.pos[a.to_u64()]
+            let j = 0u64
+            while j < right.len() {
+                let b = right[j]
+                let q = slf.pos[b.to_u64()]
+                let ox = q.x - p.x
+                let oy = q.y - p.y
+                let oz = q.z - p.z
+                let d2 = ox * ox + oy * oy + oz * oz
+                if d2 <= slf.threshold_sq {
+                    slf.union_groups(a, b)
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return
+    }
+    if left.len() >= right.len() {
+        let (l0, l1) = slf.wg_split(left)
+        slf.wg_link(l0, right)
+        slf.wg_link(l1, right)
+    } else {
+        let (r0, r1) = slf.wg_split(right)
+        slf.wg_link(left, r0)
+        slf.wg_link(left, r1)
+    }
+}
+
+priv fn gnmr_build_grid(
+    start: u64,
+    end: u64,
+    positions: Vec<math.Vec4>,
+    threshold: f32,
+) -> Map<ba_core.I64Triple, Vec<u32>> {
+    let grid: Map<ba_core.I64Triple, Vec<u32>> = Map.new()
+    let gid = start
+    while gid < end {
+        let p = positions[gid]
+        let key = ba_core.I64Triple {
+            a: (p.x / threshold).floor().to_i64()
+            b: (p.y / threshold).floor().to_i64()
+            c: (p.z / threshold).floor().to_i64()
+        }
+        grid.push_entry(key, gid.to_u32())
+        gid += 1u64
+    }
+    grid
+}
+
+priv fn gnmr_weld_adjacent(
+    n: u64,
+    count: u64,
+    positions: Vec<math.Vec4>,
+    uvs: Vec<math.Vec2>,
+    has_uvs: bool,
+    threshold: f32,
+) -> Result<(Vec<math.Vec4>, Vec<math.Vec2>, Vec<u32>), ba_core.Error> {
+    let total = positions.len()
+    let pi = 0u64
+    while pi < total {
+        if !positions[pi].is_finite() {
+            return ba_core.bail("non-finite array weld position")
+        }
+        pi += 1u64
+    }
+    if has_uvs && uvs.len() != total {
+        return ba_core.bail("uv buffer length mismatch during merge")
+    }
+    let parent: Vec<u32> = Vec.with_capacity(total)
+    let i = 0u64
+    while i < total {
+        parent.push(i.to_u32())
+        i += 1u64
+    }
+    if count <= 1u64 {
+        let remap: Vec<u32> = Vec.with_capacity(total)
+        let j = 0u64
+        while j < total {
+            remap.push(j.to_u32())
+            j += 1u64
+        }
+        return .Ok((positions.clone(), if has_uvs { uvs.clone() } else { Vec.new<math.Vec2>() }, remap))
+    }
+    let rank: Vec<u8> = Vec.filled(total, 0u8)
+
+    let group_pos: Vec<math.Vec4> = Vec.new()
+    let vertex_group: Vec<u32> = Vec.filled(total, 0u32)
+    let copy_groups: Vec<ba_core.U64Pair> = Vec.with_capacity(count)
+    let lookup: Map<ba_core.U32Triple, u32> = Map.new()
+    let copy = 0u64
+    while copy < count {
+        lookup.clear()
+        let start = group_pos.len()
+        let base = copy * n
+        let j = 0u64
+        while j < n {
+            let p = positions[base + j]
+            let key = ba_core.U32Triple { a: gnmr_norm_bits(p.x), b: gnmr_norm_bits(p.y), c: gnmr_norm_bits(p.z) }
+            match lookup.lookup(key) {
+                .Some(gid) => {
+                    vertex_group[base + j] = gid
+                }
+                .None => {
+                    if group_pos.len() > 4294967295u64 {
+                        return ba_core.bail("welded group count exceeds u32")
+                    }
+                    let gid = group_pos.len().to_u32()
+                    group_pos.push(p)
+                    lookup.insert(key, gid)
+                    vertex_group[base + j] = gid
+                }
+            }
+            j += 1u64
+        }
+        copy_groups.push(ba_core.U64Pair { a: start, b: group_pos.len() })
+        copy += 1u64
+    }
+
+    let group_count = group_pos.len()
+    let group_starts: Vec<u32> = Vec.filled(group_count + 1u64, 0u32)
+    let gi = 0u64
+    while gi < vertex_group.len() {
+        let g = vertex_group[gi].to_u64()
+        group_starts[g + 1u64] = group_starts[g + 1u64] + 1u32
+        gi += 1u64
+    }
+    let gs = 0u64
+    while gs < group_count {
+        group_starts[gs + 1u64] = group_starts[gs + 1u64] + group_starts[gs]
+        gs += 1u64
+    }
+    let cursor: Vec<u32> = Vec.with_capacity(group_count)
+    let ci = 0u64
+    while ci < group_count {
+        cursor.push(group_starts[ci])
+        ci += 1u64
+    }
+    let members: Vec<u32> = Vec.filled(total, 0u32)
+    let old = 0u64
+    while old < total {
+        let g = vertex_group[old].to_u64()
+        let dst = cursor[g].to_u64()
+        members[dst] = old.to_u32()
+        cursor[g] = cursor[g] + 1u32
+        old += 1u64
+    }
+
+    let th2 = threshold * threshold
+    let unified: Vec<bool> = Vec.filled(group_count, false)
+    let skip_sq = th2.to_f64() * 1.0001f64 + 1.0e-30f64
+    let complete_sq = th2.to_f64() * 0.9999f64
+    let ctx = gnmr_WeldGroups {
+        pos: group_pos
+        starts: group_starts
+        members: members
+        parent: parent
+        rank: rank
+        unified: unified
+        threshold_sq: th2
+        skip_sq: skip_sq
+        complete_sq: complete_sq
+    }
+    let prev_grid = gnmr_build_grid(copy_groups[0u64].a, copy_groups[0u64].b, ctx.pos, threshold)
+    let copy_i = 0u64
+    while copy_i < count - 1u64 {
+        let cur_grid = gnmr_build_grid(copy_groups[copy_i + 1u64].a, copy_groups[copy_i + 1u64].b, ctx.pos, threshold)
+        let keys = cur_grid.keys()
+        keys.sort()
+        let ki = 0u64
+        while ki < keys.len() {
+            let key = keys[ki]
+            let right = cur_grid.lookup(key) ?? Vec.new<u32>()
+            let dx = -1i64
+            while dx <= 1i64 {
+                let dy = -1i64
+                while dy <= 1i64 {
+                    let dz = -1i64
+                    while dz <= 1i64 {
+                        let neighbor = ba_core.I64Triple {
+                            a: std.i64.saturating_add(key.a, dx)
+                            b: std.i64.saturating_add(key.b, dy)
+                            c: std.i64.saturating_add(key.c, dz)
+                        }
+                        match prev_grid.lookup(neighbor) {
+                            .Some(left) => {
+                                ctx.wg_link(left, right)
+                            }
+                            .None => {}
+                        }
+                        dz += 1i64
+                    }
+                    dy += 1i64
+                }
+                dx += 1i64
+            }
+            ki += 1u64
+        }
+        prev_grid = cur_grid
+        copy_i += 1u64
+    }
+
+    let remap: Vec<u32> = Vec.filled(total, 0u32)
+    let root_to_new: Vec<u32> = Vec.filled(total, 4294967295u32)
+    let out_positions: Vec<math.Vec4> = Vec.with_capacity(total)
+    let out_uvs: Vec<math.Vec2> = Vec.with_capacity(if has_uvs { total } else { 0u64 })
+    let oi = 0u64
+    while oi < total {
+        let root = ctx.wg_find(oi.to_u32()).to_u64()
+        let new_id = if root_to_new[root] != 4294967295u32 {
+            root_to_new[root]
+        } else {
+            let id = out_positions.len().to_u32()
+            out_positions.push(positions[oi])
+            if has_uvs {
+                out_uvs.push(uvs[oi])
+            }
+            root_to_new[root] = id
+            id
+        }
+        remap[oi] = new_id
+        oi += 1u64
+    }
+    .Ok((out_positions, out_uvs, remap))
+}
+
+pub fn Mirror.requires_coordinates(slf: Mirror) -> bool {
+    let any_axis = slf.axes[0u64] || slf.axes[1u64] || slf.axes[2u64]
+    any_axis && (slf.bisect || slf.merge is .Some(_))
+}
+
+pub fn Mirror.apply(slf: Mirror, _e: Engine, m: Mesh) -> Result<Mesh, ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    match slf.merge {
+        .Some(t) => {
+            if !(t.is_finite() && t >= 0.0f32) {
+                return ba_core.bail("mirror merge threshold must be finite and non-negative")
+            }
+        }
+        .None => {}
+    }
+    let active: Vec<u64> = Vec.new()
+    let ai = 0u64
+    while ai < 3u64 {
+        if slf.axes[ai] {
+            active.push(ai)
+        }
+        ai += 1u64
+    }
+    if active.is_empty() {
+        return .Ok(m.clone())
+    }
+    if m.positions.len() == 0u64 {
+        return .Ok(m.clone())
+    }
+    let ncopies = 1u64 << active.len()
+    gnmr_mirror_cpu_planned(slf, m, active, ncopies)
+}
+
+priv fn gnmr_mirror_cpu_planned(
+    slf: Mirror,
+    m: Mesh,
+    active: Vec<u64>,
+    ncopies: u64,
+) -> Result<Mesh, ba_core.Error> {
+    let pos = m.positions.clone()
+    let uv = m.uvs.clone()
+    let faces: Vec<Vec<u32>> = Vec.with_capacity(gnmr_topo_face_count(m.topology))
+    let fi = 0u64
+    while fi < gnmr_topo_face_count(m.topology) {
+        let start = m.topology.face_offsets[fi].to_u64()
+        let end = m.topology.face_offsets[fi + 1u64].to_u64()
+        let f: Vec<u32> = Vec.with_capacity(end - start)
+        let k = start
+        while k < end {
+            f.push(m.topology.indices[k])
+            k += 1u64
+        }
+        faces.push(f)
+        fi += 1u64
+    }
+    let mats = m.materials.clone()
+    let smooth = m.smooth.clone()
+
+    if uv.len() != pos.len() {
+        return ba_core.bail("mirror input UV count does not match vertices")
+    }
+    if mats.len() != faces.len() || smooth.len() != faces.len() {
+        return ba_core.bail("mirror input face attributes do not match faces")
+    }
+
+    if slf.bisect {
+        let ax_i = 0u64
+        while ax_i < active.len() {
+            let ax = active[ax_i]
+            let (nf, nm, ns) = gnmr_clip_axis(mut pos, mut uv, faces, mats, smooth, ax)
+            faces = nf
+            mats = nm
+            smooth = ns
+            ax_i += 1u64
+        }
+    }
+
+    if slf.bisect {
+        let remap: Vec<u32> = Vec.filled(pos.len(), 4294967295u32)
+        let compact: Vec<math.Vec4> = Vec.new()
+        let compact_uv: Vec<math.Vec2> = Vec.new()
+        let i = 0u64
+        while i < pos.len() {
+            let p = pos[i]
+            let keep = true
+            let ai = 0u64
+            while ai < active.len() {
+                if gnmr_coord(p, active[ai]) < 0.0f32 {
+                    keep = false
+                    break
+                }
+                ai += 1u64
+            }
+            if keep {
+                remap[i] = compact.len().to_u32()
+                compact.push(p)
+                compact_uv.push(uv[i])
+            }
+            i += 1u64
+        }
+        let f = 0u64
+        while f < faces.len() {
+            let n = faces[f].len()
+            let k = 0u64
+            while k < n {
+                let v = faces[f][k].to_u64()
+                faces[f][k] = remap[v]
+                k += 1u64
+            }
+            f += 1u64
+        }
+        pos = compact
+        uv = compact_uv
+    }
+    let base_v = pos.len()
+    let total = match ba_core.checked_mul_u64(base_v, ncopies) {
+        .Some(v) => v
+        .None => return ba_core.bail("mirror vertex count overflow")
+    }
+    gnmt_check_size(total)?
+    let base_idx = 0u64
+    let f0 = 0u64
+    while f0 < faces.len() {
+        base_idx += faces[f0].len()
+        f0 += 1u64
+    }
+    let idx_len = match ba_core.checked_mul_u64(base_idx, ncopies) {
+        .Some(v) => v
+        .None => return ba_core.bail("mirror index count overflow")
+    }
+    gnmt_check_size(idx_len)?
+
+    let out_pos: Vec<math.Vec4> = Vec.with_capacity(total)
+    let out_uv: Vec<math.Vec2> = Vec.with_capacity(total)
+    let out_faces: Vec<Vec<u32>> = Vec.with_capacity(std.u64.saturating_mul(faces.len(), ncopies))
+    let out_mats: Vec<u32> = Vec.with_capacity(std.u64.saturating_mul(mats.len(), ncopies))
+    let out_smooth: Vec<u32> = Vec.with_capacity(std.u64.saturating_mul(smooth.len(), ncopies))
+
+    let copy = 0u64
+    while copy < ncopies {
+        let signs = [1.0f32, 1.0f32, 1.0f32]
+        let bit = 0u64
+        while bit < active.len() {
+            if ((copy >> bit) & 1u64) == 1u64 {
+                signs[active[bit]] = -1.0f32
+            }
+            bit += 1u64
+        }
+        let pi = 0u64
+        while pi < pos.len() {
+            let p = pos[pi]
+            out_pos.push(math.Vec4.new(p.x * signs[0u64], p.y * signs[1u64], p.z * signs[2u64], p.w))
+            pi += 1u64
+        }
+        let ui = 0u64
+        while ui < uv.len() {
+            out_uv.push(uv[ui])
+            ui += 1u64
+        }
+        let odd = (std.u64.popcount(copy) % 2u64) == 1u64
+        let base = (copy * base_v).to_u32()
+        let fi2 = 0u64
+        while fi2 < faces.len() {
+            let face = faces[fi2]
+            let n = face.len()
+            let mapped: Vec<u32> = Vec.with_capacity(n)
+            if odd {
+                let k = 0u64
+                while k < n {
+                    mapped.push(base + face[n - 1u64 - k])
+                    k += 1u64
+                }
+            } else {
+                let k = 0u64
+                while k < n {
+                    mapped.push(base + face[k])
+                    k += 1u64
+                }
+            }
+            out_faces.push(mapped)
+            out_mats.push(mats[fi2])
+            out_smooth.push(smooth[fi2])
+            fi2 += 1u64
+        }
+        copy += 1u64
+    }
+
+    match slf.merge {
+        .Some(threshold) => {
+            gnmr_snap_and_weld(mut out_pos, mut out_uv, mut out_faces, mut out_mats, mut out_smooth, active, threshold)
+        }
+        .None => {}
+    }
+
+    let topo = gnmr_topo_new()
+    let fi3 = 0u64
+    while fi3 < out_faces.len() {
+        gnmr_topo_push(mut topo, out_faces[fi3])
+        fi3 += 1u64
+    }
+
+    if out_pos.is_empty() {
+        return gnmt_mesh_from_parts(Vec.new<math.Vec4>(), Vec.new<math.Vec2>(), topo, Vec.new<u32>(), Vec.new<u32>())
+    }
+    gnmt_mesh_from_parts(out_pos, out_uv, topo, out_mats, out_smooth)
+}
+
+priv fn gnmr_coord(p: math.Vec4, axis: u64) -> f32 {
+    if axis == 0u64 {
+        p.x
+    } else if axis == 1u64 {
+        p.y
+    } else {
+        p.z
+    }
+}
+
+priv fn gnmr_with_coord(p: math.Vec4, axis: u64, v: f32) -> math.Vec4 {
+    math.Vec4.new(
+        if axis == 0u64 { v } else { p.x },
+        if axis == 1u64 { v } else { p.y },
+        if axis == 2u64 { v } else { p.z },
+        p.w,
+    )
+}
+
+priv fn gnmr_clip_axis(
+    mut pos: Vec<math.Vec4>,
+    mut uv: Vec<math.Vec2>,
+    faces: [Vec<u32>],
+    mats: [u32],
+    smooth: [u32],
+    axis: u64,
+) -> (Vec<Vec<u32>>, Vec<u32>, Vec<u32>) {
+    let edge_map: Map<ba_core.U32Pair, u32> = Map.new()
+    let out_faces: Vec<Vec<u32>> = Vec.with_capacity(faces.len())
+    let out_mats: Vec<u32> = Vec.with_capacity(mats.len())
+    let out_smooth: Vec<u32> = Vec.with_capacity(smooth.len())
+
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let n = face.len()
+        if n < 3u64 {
+            fi += 1u64
+            continue
+        }
+        let poly: Vec<u32> = Vec.with_capacity(n + 2u64)
+        let i = 0u64
+        while i < n {
+            let a = face[i]
+            let b = face[(i + 1u64) % n]
+            let da = gnmr_coord(pos[a.to_u64()], axis)
+            let db = gnmr_coord(pos[b.to_u64()], axis)
+            if da >= 0.0f32 {
+                poly.push(a)
+            }
+            if (da > 0.0f32 && db < 0.0f32) || (da < 0.0f32 && db > 0.0f32) {
+                let key = ba_core.U32Pair.ordered(a, b)
+                match edge_map.lookup(key) {
+                    .Some(id) => {
+                        poly.push(id)
+                    }
+                    .None => {
+                        let lo = key.a
+                        let hi = key.b
+                        let pl = pos[lo.to_u64()]
+                        let ph = pos[hi.to_u64()]
+                        let dl = gnmr_coord(pl, axis)
+                        let dh = gnmr_coord(ph, axis)
+                        let t = dl / (dl - dh)
+                        let p = gnmr_with_coord(pl.add(ph.sub(pl).scale(t)), axis, 0.0f32)
+                        let u = uv[lo.to_u64()].add(uv[hi.to_u64()].sub(uv[lo.to_u64()]).scale(t))
+                        let new_id = pos.len().to_u32()
+                        pos.push(p)
+                        uv.push(u)
+                        edge_map.insert(ba_core.U32Pair { a: lo, b: hi }, new_id)
+                        poly.push(new_id)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        let cleaned: Vec<u32> = Vec.with_capacity(poly.len())
+        let k = 0u64
+        while k < poly.len() {
+            let v = poly[k]
+            if cleaned.len() == 0u64 || cleaned[cleaned.len() - 1u64] != v {
+                cleaned.push(v)
+            }
+            k += 1u64
+        }
+        if cleaned.len() > 1u64 && cleaned[0u64] == cleaned[cleaned.len() - 1u64] {
+            cleaned.truncate(cleaned.len() - 1u64)
+        }
+        if cleaned.len() >= 3u64 {
+            out_faces.push(cleaned)
+            out_mats.push(mats[fi])
+            out_smooth.push(smooth[fi])
+        }
+        fi += 1u64
+    }
+    (out_faces, out_mats, out_smooth)
+}
+
+priv fn gnmr_pos_key(p: math.Vec4) -> ba_core.U64Pair {
+    let nx = gnmr_norm_bits(p.x).to_u64()
+    let ny = gnmr_norm_bits(p.y).to_u64()
+    let nz = gnmr_norm_bits(p.z).to_u64()
+    let nw = gnmr_norm_bits(p.w).to_u64()
+    ba_core.U64Pair { a: (nx << 32u64) | ny, b: (nz << 32u64) | nw }
+}
+
+priv fn gnmr_snap_and_weld(
+    mut pos: Vec<math.Vec4>,
+    mut uv: Vec<math.Vec2>,
+    mut faces: Vec<Vec<u32>>,
+    mut mats: Vec<u32>,
+    mut smooth: Vec<u32>,
+    active: Vec<u64>,
+    threshold: f32,
+) {
+    let seam: Vec<bool> = Vec.filled(pos.len(), false)
+    let i = 0u64
+    while i < pos.len() {
+        let p = pos[i]
+        let is_seam = false
+        let ai = 0u64
+        while ai < active.len() {
+            let ax = active[ai]
+            if gnmr_coord(p, ax).abs() <= threshold {
+                p = gnmr_with_coord(p, ax, 0.0f32)
+                is_seam = true
+            }
+            ai += 1u64
+        }
+        pos[i] = p
+        seam[i] = is_seam
+        i += 1u64
+    }
+
+    let key_map: Map<ba_core.U64Pair, u32> = Map.new()
+    let remap: Vec<u32> = Vec.with_capacity(pos.len())
+    let j = 0u64
+    while j < pos.len() {
+        remap.push(j.to_u32())
+        j += 1u64
+    }
+    let k = 0u64
+    while k < pos.len() {
+        if seam[k] {
+            let key = gnmr_pos_key(pos[k])
+            match key_map.lookup(key) {
+                .Some(r) => {
+                    remap[k] = r
+                }
+                .None => {
+                    key_map.insert(key, k.to_u32())
+                }
+            }
+        }
+        k += 1u64
+    }
+
+    let new_faces: Vec<Vec<u32>> = Vec.with_capacity(faces.len())
+    let new_mats: Vec<u32> = Vec.with_capacity(mats.len())
+    let new_smooth: Vec<u32> = Vec.with_capacity(smooth.len())
+    let seen: Vec<u32> = Vec.filled(pos.len(), 0u32)
+    let generation = 0u32
+    let fi = 0u64
+    while fi < faces.len() {
+        generation = ba_core.wrap_add_u32(generation, 1u32)
+        let face = faces[fi]
+        let out: Vec<u32> = Vec.with_capacity(face.len())
+        let vi = 0u64
+        while vi < face.len() {
+            let r = remap[face[vi].to_u64()]
+            if seen[r.to_u64()] != generation {
+                seen[r.to_u64()] = generation
+                out.push(r)
+            }
+            vi += 1u64
+        }
+        if out.len() > 1u64 && out[0u64] == out[out.len() - 1u64] {
+            out.truncate(out.len() - 1u64)
+        }
+        if out.len() >= 3u64 {
+            new_faces.push(out)
+            new_mats.push(mats[fi])
+            new_smooth.push(smooth[fi])
+        }
+        fi += 1u64
+    }
+
+    let used: Vec<u32> = Vec.filled(pos.len(), 4294967295u32)
+    let new_pos: Vec<math.Vec4> = Vec.new()
+    let new_uv: Vec<math.Vec2> = Vec.new()
+    let old = 0u64
+    while old < remap.len() {
+        let root = remap[old].to_u64()
+        if old == root {
+            used[old] = new_pos.len().to_u32()
+            new_pos.push(pos[old])
+            new_uv.push(uv[old])
+        }
+        old += 1u64
+    }
+    let f = 0u64
+    while f < new_faces.len() {
+        let n = new_faces[f].len()
+        let k2 = 0u64
+        while k2 < n {
+            let v = new_faces[f][k2].to_u64()
+            new_faces[f][k2] = used[v]
+            k2 += 1u64
+        }
+        f += 1u64
+    }
+    pos = new_pos
+    uv = new_uv
+    faces = new_faces
+    mats = new_mats
+    smooth = new_smooth
+}

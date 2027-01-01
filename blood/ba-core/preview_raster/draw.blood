@@ -1,0 +1,849 @@
+/// Deterministic, tile-binned CPU rasterizer with 8x8 block Hi-Z.
+namespace ba_core.preview_raster
+
+/// Samples per tile side.
+pub const PRD_SAMPLE_TILE: u64 = 64u64
+priv const PRD_SAMPLE_TILE_SHIFT: u32 = 6u32
+priv const PRD_BLOCK: u64 = 8u64
+priv const PRD_BLOCKS_PER_SIDE: u64 = 8u64
+priv const PRD_EDGE_EPS: f32 = -0.000001f32
+priv const PRD_REJECT_EPS: f32 = -0.000002f32
+priv const PRD_ACCEPT_EPS: f32 = 0.0f32
+priv const PRD_FLAT_FLAG: u32 = 2147483648u32
+pub const PRD_MAX_DENSE_BIN_CELLS: u64 = 2000000u64
+
+pub fn prd_umax_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn prd_umin_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn prd_umin_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// Two-sided Clay / Matcap workbench shading for one normal.
+pub fn prd_shade(n_in: math.Vec3, clay: [f32; 3], matcap: bool) -> [u8; 4] {
+    let n = n_in.normalize_or_zero()
+    if n.z < 0.0f32 {
+        n = n.neg()
+    }
+    let light = n.dot(math.Vec3.new(-0.39f32, 0.62f32, 0.68f32)).max(0.0f32)
+    let value = 0.43f32 + 0.51f32 * light + 0.06f32 * n.y
+    let vout = value
+    if matcap {
+        let gloss = n.dot(math.Vec3.new(-0.21f32, 0.32f32, 0.923f32)).max(0.0f32)
+        let g2 = gloss * gloss
+        let g4 = g2 * g2
+        let g8 = g4 * g4
+        let g16 = g8 * g8
+        let g32 = g16 * g16
+        let rim = 1.0f32 - n.z
+        vout = value + 0.36f32 * g32 + 0.25f32 * (rim * rim * rim)
+    }
+    [
+        (clay[0] * vout + 0.5f32).to_u8(),
+        (clay[1] * vout + 0.5f32).to_u8(),
+        (clay[2] * vout + 0.5f32).to_u8(),
+        255u8,
+    ]
+}
+
+pub fn prd_shade_settings(n: math.Vec3, s: Settings) -> [u8; 4] {
+    let clay = [s.clay[0].to_f32(), s.clay[1].to_f32(), s.clay[2].to_f32()]
+    if s.shading == Shading.Matcap {
+        prd_shade(n, clay, true)
+    } else {
+        prd_shade(n, clay, false)
+    }
+}
+
+pub fn prd_encode_rgba_le(rgba: [u8; 4]) -> u32 {
+    rgba[0].to_u32() | (rgba[1].to_u32() << 8u32) | (rgba[2].to_u32() << 16u32) | (rgba[3].to_u32() << 24u32)
+}
+
+pub fn prd_decode_rgba_le(payload: u32) -> [u8; 4] {
+    [
+        (payload & 255u32).to_u8(),
+        ((payload >> 8u32) & 255u32).to_u8(),
+        ((payload >> 16u32) & 255u32).to_u8(),
+        ((payload >> 24u32) & 255u32).to_u8(),
+    ]
+}
+
+pub fn prd_perp_dot(a: math.Vec2, b: math.Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn prd_perp(a: math.Vec2) -> math.Vec2 {
+    math.Vec2.new(-a.y, a.x)
+}
+
+/// Compact hot triangle record. Smooth normals and wireframe thresholds live
+/// in cold side-arrays on `TriChunk`.
+pub struct TriHot {
+    pub min_x: u32 = 0u32
+    pub min_y: u32 = 0u32
+    pub max_x: u32 = 0u32
+    pub max_y: u32 = 0u32
+    pub dx: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub dy: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub base: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub z_base: f32 = 0.0f32
+    pub z_dx: f32 = 0.0f32
+    pub z_dy: f32 = 0.0f32
+    pub z_max: f32 = 0.0f32
+    /// When bit 31 is set: little-endian `[r, g, b, 255]` flat color. Otherwise:
+    /// index into `TriChunk::normals`.
+    pub payload: u32 = 0u32
+}
+
+@derive(Copy)
+pub struct TileGrid {
+    pub sample_w: u32 = 0u32
+    pub sample_h: u32 = 0u32
+    pub tiles_x: u64 = 0u64
+    pub num_tiles: u64 = 0u64
+    pub dense_counts: bool = false
+}
+
+pub fn TileGrid.new(sample_w: u64, sample_h: u64, est_chunks: u64) -> TileGrid {
+    let tiles_x = ba_core.div_ceil_u64(sample_w, 64u64)
+    let tiles_y = ba_core.div_ceil_u64(sample_h, 64u64)
+    let num_tiles = match ba_core.checked_mul_u64(tiles_x, tiles_y) {
+        .Some(v) => v
+        .None => std.u64.MAX
+    }
+    let est = if est_chunks > 1u64 { est_chunks } else { 1u64 }
+    let dense_counts = match ba_core.checked_mul_u64(est, num_tiles) {
+        .Some(cells) => cells <= PRD_MAX_DENSE_BIN_CELLS
+        .None => false
+    }
+    TileGrid {
+        sample_w: sample_w.to_u32(),
+        sample_h: sample_h.to_u32(),
+        tiles_x,
+        num_tiles,
+        dense_counts,
+    }
+}
+
+/// Output of one triangle-setup chunk.
+pub struct TriChunk {
+    pub tris: Vec<TriHot> = []
+    pub normals: Vec<[math.Vec3; 3]> = []
+    /// Parallel to `tris` when `preset == Preset::Wireframe`; empty otherwise.
+    pub thresholds: Vec<[f32; 3]> = []
+    /// Per-tile triangle counts when `grid.dense_counts` is true; empty otherwise.
+    pub tile_counts: Vec<u32> = []
+}
+
+pub fn TriChunk.new(grid: TileGrid, cap_hint: u64, wire: bool, smooth_hint: bool) -> TriChunk {
+    let normals: Vec<[math.Vec3; 3]> = if smooth_hint { Vec.with_capacity(cap_hint) } else { Vec.new() }
+    let thresholds: Vec<[f32; 3]> = if wire { Vec.with_capacity(cap_hint) } else { Vec.new() }
+    let tile_counts: Vec<u32> = if grid.dense_counts { Vec.filled(grid.num_tiles, 0u32) } else { Vec.new() }
+    TriChunk {
+        tris: Vec.with_capacity(cap_hint),
+        normals,
+        thresholds,
+        tile_counts,
+    }
+}
+
+/// Set up and append a screen-space triangle (already clipped to frustum).
+pub fn TriChunk.push_tri(mut c: TriChunk, p: [math.Vec2; 3], z: [f32; 3], flat_normal: math.Vec3, smooth_normals: Option<[math.Vec3; 3]>, wire: [bool; 3], grid: TileGrid, s: Settings) {
+    let area = prd_perp_dot(p[1].sub(p[0]), p[2].sub(p[0]))
+    if !area.is_finite() || area.abs() < 0.00000001f32 {
+        return
+    }
+    let pmin = p[0].min(p[1]).min(p[2])
+    let pmax = p[0].max(p[1]).max(p[2])
+    let min_x = prd_umin_u32(pmin.x.floor().max(0.0f32).to_u32(), grid.sample_w)
+    let min_y = prd_umin_u32(pmin.y.floor().max(0.0f32).to_u32(), grid.sample_h)
+    let max_x = prd_umin_u32(pmax.x.ceil().max(0.0f32).to_u32(), grid.sample_w)
+    let max_y = prd_umin_u32(pmax.y.ceil().max(0.0f32).to_u32(), grid.sample_h)
+    if min_x >= max_x || min_y >= max_y {
+        return
+    }
+    let inv_area = 1.0f32 / area
+    let g0 = prd_perp(p[2].sub(p[1])).scale(inv_area)
+    let g1 = prd_perp(p[0].sub(p[2])).scale(inv_area)
+    let g2 = prd_perp(p[1].sub(p[0])).scale(inv_area)
+    let dx = [g0.x, g1.x, g2.x]
+    let dy = [g0.y, g1.y, g2.y]
+    let half = math.Vec2.splat(0.5f32)
+    let base = [
+        g0.dot(half.sub(p[1])),
+        g1.dot(half.sub(p[2])),
+        g2.dot(half.sub(p[0])),
+    ]
+    if max_x == min_x + 1u32 && max_y == min_y + 1u32 {
+        let fx = min_x.to_f32()
+        let fy = min_y.to_f32()
+        if (base[0] + dy[0] * fy) + dx[0] * fx < PRD_EDGE_EPS ||
+            (base[1] + dy[1] * fy) + dx[1] * fx < PRD_EDGE_EPS ||
+            (base[2] + dy[2] * fy) + dx[2] * fx < PRD_EDGE_EPS {
+            return
+        }
+    }
+    let dz0 = z[0] - z[2]
+    let dz1 = z[1] - z[2]
+    let z_dx = dx[0] * dz0 + dx[1] * dz1
+    let z_dy = dy[0] * dz0 + dy[1] * dz1
+    let z_base = z[2] + base[0] * dz0 + base[1] * dz1
+    let z_hi = z[0].max(z[1]).max(z[2])
+    let z_lo = z[0].min(z[1]).min(z[2])
+    let z_max = z_hi + (z_hi - z_lo) * 0.000004f32 + std.f32.EPSILON * z_hi.abs()
+    let payload = match smooth_normals {
+        .Some(ns) => {
+            let idx = c.normals.len().to_u32()
+            let arr: [math.Vec3; 3] = [ns[0], ns[1], ns[2]]
+            c.normals.push(arr)
+            idx
+        }
+        .None => {
+            let rgba = prd_shade_settings(flat_normal, s)
+            prd_encode_rgba_le(rgba)
+        }
+    }
+    if s.preset == Preset.Wireframe {
+        let width = if s.ssaa { 2.5f32 } else { 1.25f32 }
+        c.thresholds.push([
+            if wire[0] { g0.length() * width } else { -1.0f32 },
+            if wire[1] { g1.length() * width } else { -1.0f32 },
+            if wire[2] { g2.length() * width } else { -1.0f32 },
+        ])
+    }
+    let tri = TriHot {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        dx,
+        dy,
+        base,
+        z_base,
+        z_dx,
+        z_dy,
+        z_max,
+        payload,
+    }
+    if !c.tile_counts.is_empty() {
+        prd_tri_tile_count_u32(tri, grid.tiles_x, mut c.tile_counts)
+    }
+    c.tris.push(tri)
+}
+
+/// Conservative 3-edge trivial-reject test of `t` against inclusive sample rect
+/// `[x0..=x1] x [y0..=y1]`. Returns `false` if definitely outside.
+pub fn prd_rect_overlaps_tri(t: TriHot, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    let i = 0u64
+    while i < 3u64 {
+        let dx = t.dx[i]
+        let dy = t.dy[i]
+        let base = t.base[i]
+        let rx = if dx >= 0.0f32 { x1 } else { x0 }
+        let ry = if dy >= 0.0f32 { y1 } else { y0 }
+        if (base + dy * ry) + dx * rx < PRD_REJECT_EPS {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Returns `true` if every sample in inclusive rect `[x0..=x1] x [y0..=y1]`
+/// is guaranteed inside all 3 edges of `t`.
+pub fn prd_rect_inside_tri(t: TriHot, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    let i = 0u64
+    while i < 3u64 {
+        let dx = t.dx[i]
+        let dy = t.dy[i]
+        let base = t.base[i]
+        let ax = if dx >= 0.0f32 { x0 } else { x1 }
+        let ay = if dy >= 0.0f32 { y0 } else { y1 }
+        if (base + dy * ay) + dx * ax < PRD_ACCEPT_EPS {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn prd_tri_tile_count_u32(t: TriHot, tiles_x: u64, mut counts: Vec<u32>) {
+    let tx0 = (t.min_x >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let tx1 = ((t.max_x - 1u32) >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let ty0 = (t.min_y >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let ty1 = ((t.max_y - 1u32) >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    if tx0 == tx1 && ty0 == ty1 {
+        let tile = ty0 * tiles_x + tx0
+        counts[tile] = ba_core.sat_add_u32(counts[tile], 1u32)
+        return
+    }
+    let ty = ty0
+    while ty <= ty1 {
+        let sy0 = prd_umax_u64(ty * 64u64, t.min_y.to_u64()).to_f32()
+        let sy1 = (prd_umin_u64((ty + 1u64) * 64u64, t.max_y.to_u64()) - 1u64).to_f32()
+        let row = ty * tiles_x
+        let tx = tx0
+        while tx <= tx1 {
+            let sx0 = prd_umax_u64(tx * 64u64, t.min_x.to_u64()).to_f32()
+            let sx1 = (prd_umin_u64((tx + 1u64) * 64u64, t.max_x.to_u64()) - 1u64).to_f32()
+            if prd_rect_overlaps_tri(t, sx0, sy0, sx1, sy1) {
+                let tile = row + tx
+                counts[tile] = ba_core.sat_add_u32(counts[tile], 1u32)
+            }
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+}
+
+priv fn prd_tri_tile_count_u64(t: TriHot, tiles_x: u64, mut counts: Vec<u64>) {
+    let tx0 = (t.min_x >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let tx1 = ((t.max_x - 1u32) >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let ty0 = (t.min_y >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let ty1 = ((t.max_y - 1u32) >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    if tx0 == tx1 && ty0 == ty1 {
+        let tile = ty0 * tiles_x + tx0
+        counts[tile] = ba_core.sat_add_u64(counts[tile], 1u64)
+        return
+    }
+    let ty = ty0
+    while ty <= ty1 {
+        let sy0 = prd_umax_u64(ty * 64u64, t.min_y.to_u64()).to_f32()
+        let sy1 = (prd_umin_u64((ty + 1u64) * 64u64, t.max_y.to_u64()) - 1u64).to_f32()
+        let row = ty * tiles_x
+        let tx = tx0
+        while tx <= tx1 {
+            let sx0 = prd_umax_u64(tx * 64u64, t.min_x.to_u64()).to_f32()
+            let sx1 = (prd_umin_u64((tx + 1u64) * 64u64, t.max_x.to_u64()) - 1u64).to_f32()
+            if prd_rect_overlaps_tri(t, sx0, sy0, sx1, sy1) {
+                let tile = row + tx
+                counts[tile] = ba_core.sat_add_u64(counts[tile], 1u64)
+            }
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+}
+
+priv fn prd_tri_tile_scatter(t: TriHot, tiles_x: u64, r: TriRef, mut refs: Vec<TriRef>, mut cursors: Vec<u64>) {
+    let tx0 = (t.min_x >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let tx1 = ((t.max_x - 1u32) >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let ty0 = (t.min_y >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    let ty1 = ((t.max_y - 1u32) >> PRD_SAMPLE_TILE_SHIFT).to_u64()
+    if tx0 == tx1 && ty0 == ty1 {
+        let tile = ty0 * tiles_x + tx0
+        let dst = cursors[tile]
+        refs[dst] = r
+        cursors[tile] = dst + 1u64
+        return
+    }
+    let ty = ty0
+    while ty <= ty1 {
+        let sy0 = prd_umax_u64(ty * 64u64, t.min_y.to_u64()).to_f32()
+        let sy1 = (prd_umin_u64((ty + 1u64) * 64u64, t.max_y.to_u64()) - 1u64).to_f32()
+        let row = ty * tiles_x
+        let tx = tx0
+        while tx <= tx1 {
+            let sx0 = prd_umax_u64(tx * 64u64, t.min_x.to_u64()).to_f32()
+            let sx1 = (prd_umin_u64((tx + 1u64) * 64u64, t.max_x.to_u64()) - 1u64).to_f32()
+            if prd_rect_overlaps_tri(t, sx0, sy0, sx1, sy1) {
+                let tile = row + tx
+                let dst = cursors[tile]
+                refs[dst] = r
+                cursors[tile] = dst + 1u64
+            }
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+}
+
+@derive(Copy)
+pub struct TriRef {
+    pub chunk: u32 = 0u32
+    pub tri: u32 = 0u32
+}
+
+/// Build deterministic CSR tile bins preserving exact `(chunk, tri)` order.
+pub fn prd_bin_triangles(chunks: [TriChunk], grid: TileGrid) -> (Vec<u64>, Vec<TriRef>) {
+    let num_tiles = grid.num_tiles
+    let total_tris = 0u64
+    for c in chunks {
+        total_tris = ba_core.sat_add_u64(total_tris, c.tris.len())
+    }
+    if total_tris == 0u64 || num_tiles == 0u64 {
+        return (Vec.filled(num_tiles + 1u64, 0u64), Vec.new())
+    }
+    let all_dense = true
+    for c in chunks {
+        if c.tile_counts.len() != num_tiles {
+            all_dense = false
+            break
+        }
+    }
+    let tile_totals: Vec<u64> = Vec.filled(num_tiles, 0u64)
+    if all_dense {
+        for c in chunks {
+            let t = 0u64
+            while t < num_tiles {
+                let k = c.tile_counts[t].to_u64()
+                if k != 0u64 {
+                    tile_totals[t] = ba_core.sat_add_u64(tile_totals[t], k)
+                }
+                t = t + 1u64
+            }
+        }
+    } else {
+        for c in chunks {
+            for tri in c.tris {
+                prd_tri_tile_count_u64(tri, grid.tiles_x, mut tile_totals)
+            }
+        }
+    }
+    let tile_offsets: Vec<u64> = Vec.with_capacity(num_tiles + 1u64)
+    let running = 0u64
+    let t = 0u64
+    while t < num_tiles {
+        tile_offsets.push(running)
+        running = ba_core.sat_add_u64(running, tile_totals[t])
+        t = t + 1u64
+    }
+    tile_offsets.push(running)
+    let cursors: Vec<u64> = Vec.with_capacity(num_tiles)
+    let t2 = 0u64
+    while t2 < num_tiles {
+        cursors.push(tile_offsets[t2])
+        t2 = t2 + 1u64
+    }
+    let bin_refs: Vec<TriRef> = Vec.filled(running, TriRef { chunk: 0u32, tri: 0u32 })
+    let ci = 0u64
+    while ci < chunks.len() {
+        let c = chunks[ci]
+        let chunk_id = ci.to_u32()
+        let ti = 0u64
+        while ti < c.tris.len() {
+            let r = TriRef { chunk: chunk_id, tri: ti.to_u32() }
+            prd_tri_tile_scatter(c.tris[ti], grid.tiles_x, r, mut bin_refs, mut cursors)
+            ti = ti + 1u64
+        }
+        ci = ci + 1u64
+    }
+    (tile_offsets, bin_refs)
+}
+
+pub struct TileScratch {
+    pub rgba: [[u8; 4]; 4096]
+    pub z: [f32; 4096]
+    pub block_min_z: [f32; 64]
+}
+
+pub fn TileScratch.new() -> TileScratch {
+    TileScratch {
+        rgba: [[0u8; 4]; 4096]
+        z: [std.f32.NEG_INFINITY; 4096]
+        block_min_z: [std.f32.NEG_INFINITY; 64]
+    }
+}
+
+pub fn TileScratch.clear(mut sc: TileScratch, bg: [u8; 4]) {
+    let i = 0u64
+    while i < 4096u64 {
+        sc.rgba[i] = bg
+        sc.z[i] = std.f32.NEG_INFINITY
+        i = i + 1u64
+    }
+    let b = 0u64
+    while b < 64u64 {
+        sc.block_min_z[b] = std.f32.NEG_INFINITY
+        b = b + 1u64
+    }
+}
+
+/// Shade one sample honoring wireframe ink masking and smooth/flat payload.
+pub fn prd_shade_pixel(b0: f32, b1: f32, b2: f32, flat: [u8; 4], normals: Option<[math.Vec3; 3]>, thresh: [f32; 3], ink: [u8; 4], clay: [f32; 3], wire: bool, matcap: bool) -> [u8; 4] {
+    if wire && (b0 < thresh[0] || b1 < thresh[1] || b2 < thresh[2]) {
+        return ink
+    }
+    match normals {
+        .Some(ns) => {
+            let n = ns[0].scale(b0).add(ns[1].scale(b1)).add(ns[2].scale(b2))
+            prd_shade(n, clay, matcap)
+        }
+        .None => flat
+    }
+}
+
+priv fn prd_recompute_block_min_z(z: [f32], bx: u64, by: u64) -> f32 {
+    let m = std.f32.INFINITY
+    let base_y = by * 8u64
+    let base_x = bx * 8u64
+    let dy = 0u64
+    while dy < 8u64 {
+        let row = (base_y + dy) * 64u64 + base_x
+        let dx = 0u64
+        while dx < 8u64 {
+            m = m.min(z[row + dx])
+            dx = dx + 1u64
+        }
+        dy = dy + 1u64
+    }
+    m
+}
+
+priv fn prd_min_block(bm: [f32]) -> f32 {
+    let m = std.f32.INFINITY
+    let i = 0u64
+    while i < 64u64 {
+        m = m.min(bm[i])
+        i = i + 1u64
+    }
+    m
+}
+
+pub fn prd_raster_tile(tx: u64, ty: u64, refs: [TriRef], chunks: [TriChunk], mut scratch: TileScratch, grid: TileGrid, s: Settings, clay: [f32; 3], ink: [u8; 4], wire: bool, matcap: bool) {
+    scratch.clear(s.background)
+    let tile_x0 = tx * 64u64
+    let tile_y0 = ty * 64u64
+    let tile_x1 = prd_umin_u64(tile_x0 + 64u64, grid.sample_w.to_u64())
+    let tile_y1 = prd_umin_u64(tile_y0 + 64u64, grid.sample_h.to_u64())
+    let full_tile = (tile_x1 - tile_x0) == 64u64 && (tile_y1 - tile_y0) == 64u64
+    let tile_min_z = std.f32.NEG_INFINITY
+    let covered_blocks = 0u64
+    for r in refs {
+        let chunk = chunks[r.chunk.to_u64()]
+        let ti = r.tri.to_u64()
+        let t = chunk.tris[ti]
+        if t.z_max <= tile_min_z {
+            continue
+        }
+        let x0 = prd_umax_u64(t.min_x.to_u64(), tile_x0)
+        let y0 = prd_umax_u64(t.min_y.to_u64(), tile_y0)
+        let x1 = prd_umin_u64(t.max_x.to_u64(), tile_x1)
+        let y1 = prd_umin_u64(t.max_y.to_u64(), tile_y1)
+        if x0 >= x1 || y0 >= y1 {
+            continue
+        }
+        let payload = t.payload
+        let is_flat = (payload & PRD_FLAT_FLAG) != 0u32
+        let flat: [u8; 4] = if is_flat { prd_decode_rgba_le(payload) } else { [0u8, 0u8, 0u8, 0u8] }
+        let normals_opt: Option<[math.Vec3; 3]> = if is_flat {
+            .None
+        } else {
+            let src = chunk.normals[payload.to_u64()]
+            let arr: [math.Vec3; 3] = [src[0], src[1], src[2]]
+            .Some(arr)
+        }
+        let thresh: [f32; 3] = if wire { chunk.thresholds[ti] } else { [-1.0f32, -1.0f32, -1.0f32] }
+        let w = x1 - x0
+        let h = y1 - y0
+        if w <= 4u64 && h <= 4u64 {
+            let lx0 = x0 - tile_x0
+            let ly0 = y0 - tile_y0
+            let lx1 = x1 - 1u64 - tile_x0
+            let ly1 = y1 - 1u64 - tile_y0
+            if (lx0 >> 3u64) == (lx1 >> 3u64) && (ly0 >> 3u64) == (ly1 >> 3u64) {
+                let bi = (ly0 >> 3u64) * 8u64 + (lx0 >> 3u64)
+                if t.z_max <= scratch.block_min_z[bi] {
+                    continue
+                }
+            }
+            let y = y0
+            while y < y1 {
+                let fy = y.to_f32()
+                let rb0 = t.base[0] + t.dy[0] * fy
+                let rb1 = t.base[1] + t.dy[1] * fy
+                let rb2 = t.base[2] + t.dy[2] * fy
+                let rz = t.z_base + t.z_dy * fy
+                let row = (y - tile_y0) * 64u64
+                let x = x0
+                while x < x1 {
+                    let fx = x.to_f32()
+                    let b0 = rb0 + t.dx[0] * fx
+                    let b1 = rb1 + t.dx[1] * fx
+                    let b2 = rb2 + t.dx[2] * fx
+                    if b0 < PRD_EDGE_EPS || b1 < PRD_EDGE_EPS || b2 < PRD_EDGE_EPS {
+                        x = x + 1u64
+                        continue
+                    }
+                    let d = rz + t.z_dx * fx
+                    let idx = row + (x - tile_x0)
+                    if d <= scratch.z[idx] {
+                        x = x + 1u64
+                        continue
+                    }
+                    scratch.z[idx] = d
+                    scratch.rgba[idx] = prd_shade_pixel(b0, b1, b2, flat, normals_opt, thresh, ink, clay, wire, matcap)
+                    x = x + 1u64
+                }
+                y = y + 1u64
+            }
+            continue
+        }
+        let bx0 = (x0 - tile_x0) >> 3u64
+        let by0 = (y0 - tile_y0) >> 3u64
+        let bx1 = (x1 - 1u64 - tile_x0) >> 3u64
+        let by1 = (y1 - 1u64 - tile_y0) >> 3u64
+        let by = by0
+        while by <= by1 {
+            let sy0 = prd_umax_u64(tile_y0 + by * 8u64, y0)
+            let sy1 = prd_umin_u64(tile_y0 + (by + 1u64) * 8u64, y1)
+            let fy0 = sy0.to_f32()
+            let fy1 = (sy1 - 1u64).to_f32()
+            let bx = bx0
+            while bx <= bx1 {
+                let bi = by * 8u64 + bx
+                let old_bmin = scratch.block_min_z[bi]
+                if t.z_max <= old_bmin {
+                    bx = bx + 1u64
+                    continue
+                }
+                let sx0 = prd_umax_u64(tile_x0 + bx * 8u64, x0)
+                let sx1 = prd_umin_u64(tile_x0 + (bx + 1u64) * 8u64, x1)
+                let fx0 = sx0.to_f32()
+                let fx1 = (sx1 - 1u64).to_f32()
+                if !prd_rect_overlaps_tri(t, fx0, fy0, fx1, fy1) {
+                    bx = bx + 1u64
+                    continue
+                }
+                let full_block = (sx1 - sx0) == 8u64 && (sy1 - sy0) == 8u64
+                let wrote = false
+                if prd_rect_inside_tri(t, fx0, fy0, fx1, fy1) {
+                    let new_min = std.f32.INFINITY
+                    if !wire && is_flat {
+                        let y = sy0
+                        while y < sy1 {
+                            let rz = t.z_base + t.z_dy * y.to_f32()
+                            let row = (y - tile_y0) * 64u64
+                            let x = sx0
+                            while x < sx1 {
+                                let d = rz + t.z_dx * x.to_f32()
+                                let idx = row + (x - tile_x0)
+                                let cur = scratch.z[idx]
+                                if d > cur {
+                                    scratch.z[idx] = d
+                                    scratch.rgba[idx] = flat
+                                    new_min = new_min.min(d)
+                                    wrote = true
+                                } else {
+                                    new_min = new_min.min(cur)
+                                }
+                                x = x + 1u64
+                            }
+                            y = y + 1u64
+                        }
+                    } else {
+                        let y = sy0
+                        while y < sy1 {
+                            let fy = y.to_f32()
+                            let rb0 = t.base[0] + t.dy[0] * fy
+                            let rb1 = t.base[1] + t.dy[1] * fy
+                            let rb2 = t.base[2] + t.dy[2] * fy
+                            let rz = t.z_base + t.z_dy * fy
+                            let row = (y - tile_y0) * 64u64
+                            let x = sx0
+                            while x < sx1 {
+                                let fx = x.to_f32()
+                                let d = rz + t.z_dx * fx
+                                let idx = row + (x - tile_x0)
+                                let cur = scratch.z[idx]
+                                if d > cur {
+                                    scratch.z[idx] = d
+                                    let b0 = rb0 + t.dx[0] * fx
+                                    let b1 = rb1 + t.dx[1] * fx
+                                    let b2 = rb2 + t.dx[2] * fx
+                                    scratch.rgba[idx] = prd_shade_pixel(b0, b1, b2, flat, normals_opt, thresh, ink, clay, wire, matcap)
+                                    new_min = new_min.min(d)
+                                    wrote = true
+                                } else {
+                                    new_min = new_min.min(cur)
+                                }
+                                x = x + 1u64
+                            }
+                            y = y + 1u64
+                        }
+                    }
+                    if full_block && wrote && new_min > old_bmin {
+                        scratch.block_min_z[bi] = new_min
+                        covered_blocks = covered_blocks | (1u64 << bi)
+                        if full_tile && covered_blocks == std.u64.MAX && old_bmin <= tile_min_z {
+                            tile_min_z = prd_min_block(scratch.block_min_z)
+                        }
+                    }
+                } else {
+                    let y = sy0
+                    while y < sy1 {
+                        let fy = y.to_f32()
+                        let rb0 = t.base[0] + t.dy[0] * fy
+                        let rb1 = t.base[1] + t.dy[1] * fy
+                        let rb2 = t.base[2] + t.dy[2] * fy
+                        let rz = t.z_base + t.z_dy * fy
+                        let row = (y - tile_y0) * 64u64
+                        let x = sx0
+                        while x < sx1 {
+                            let fx = x.to_f32()
+                            let b0 = rb0 + t.dx[0] * fx
+                            let b1 = rb1 + t.dx[1] * fx
+                            let b2 = rb2 + t.dx[2] * fx
+                            if b0 < PRD_EDGE_EPS || b1 < PRD_EDGE_EPS || b2 < PRD_EDGE_EPS {
+                                x = x + 1u64
+                                continue
+                            }
+                            let d = rz + t.z_dx * fx
+                            let idx = row + (x - tile_x0)
+                            if d <= scratch.z[idx] {
+                                x = x + 1u64
+                                continue
+                            }
+                            scratch.z[idx] = d
+                            scratch.rgba[idx] = prd_shade_pixel(b0, b1, b2, flat, normals_opt, thresh, ink, clay, wire, matcap)
+                            wrote = true
+                            x = x + 1u64
+                        }
+                        y = y + 1u64
+                    }
+                    if full_block && wrote {
+                        let new_min = prd_recompute_block_min_z(scratch.z, bx, by)
+                        if new_min > old_bmin {
+                            scratch.block_min_z[bi] = new_min
+                            covered_blocks = covered_blocks | (1u64 << bi)
+                            if full_tile && covered_blocks == std.u64.MAX && old_bmin <= tile_min_z {
+                                tile_min_z = prd_min_block(scratch.block_min_z)
+                            }
+                        }
+                    }
+                }
+                bx = bx + 1u64
+            }
+            by = by + 1u64
+        }
+    }
+}
+
+priv fn prd_flush_1x(mut rgba: Vec<[u8; 4]>, mut depth: Vec<f32>, width: u64, ox0: u64, oy0: u64, ow: u64, oh: u64, scratch: TileScratch, perspective: bool, need_depth: bool) {
+    let ly = 0u64
+    while ly < oh {
+        let src_row = ly * 64u64
+        let dst_row = (oy0 + ly) * width + ox0
+        let lx = 0u64
+        while lx < ow {
+            let idx = dst_row + lx
+            rgba[idx] = scratch.rgba[src_row + lx]
+            if need_depth {
+                let z = scratch.z[src_row + lx]
+                if z == std.f32.NEG_INFINITY {
+                    depth[idx] = std.f32.INFINITY
+                } else if perspective {
+                    depth[idx] = 1.0f32 / z
+                } else {
+                    depth[idx] = -z
+                }
+            }
+            lx = lx + 1u64
+        }
+        ly = ly + 1u64
+    }
+}
+
+priv fn prd_flush_ssaa_2x2(mut rgba: Vec<[u8; 4]>, mut depth: Vec<f32>, width: u64, ox0: u64, oy0: u64, ow: u64, oh: u64, scratch: TileScratch, bg: [u8; 4], perspective: bool, need_depth: bool) {
+    let ly = 0u64
+    while ly < oh {
+        let srow0 = (ly * 2u64) * 64u64
+        let srow1 = srow0 + 64u64
+        let dst_row = (oy0 + ly) * width + ox0
+        let lx = 0u64
+        while lx < ow {
+            let sx = lx * 2u64
+            let ids: [u64; 4] = [srow0 + sx, srow0 + sx + 1u64, srow1 + sx, srow1 + sx + 1u64]
+            let alpha = 0u32
+            let r = 0u32
+            let g = 0u32
+            let b = 0u32
+            let best = std.f32.NEG_INFINITY
+            let j = 0u64
+            while j < 4u64 {
+                let jj = ids[j]
+                best = best.max(scratch.z[jj])
+                let px = scratch.rgba[jj]
+                let a = px[3].to_u32()
+                alpha = alpha + a
+                r = r + a * px[0].to_u32()
+                g = g + a * px[1].to_u32()
+                b = b + a * px[2].to_u32()
+                j = j + 1u64
+            }
+            let out_px: [u8; 4] = if alpha > 0u32 {
+                let half_a = alpha / 2u32
+                [
+                    ((r + half_a) / alpha).to_u8(),
+                    ((g + half_a) / alpha).to_u8(),
+                    ((b + half_a) / alpha).to_u8(),
+                    ((alpha + 2u32) / 4u32).to_u8(),
+                ]
+            } else {
+                bg
+            }
+            let idx = dst_row + lx
+            rgba[idx] = out_px
+            if need_depth {
+                if best == std.f32.NEG_INFINITY {
+                    depth[idx] = std.f32.INFINITY
+                } else if perspective {
+                    depth[idx] = 1.0f32 / best
+                } else {
+                    depth[idx] = -best
+                }
+            }
+            lx = lx + 1u64
+        }
+        ly = ly + 1u64
+    }
+}
+
+/// Bin all `chunks` deterministically into `64x64` sample tiles and rasterize
+/// into a freshly allocated `Frame`.
+pub fn prd_rasterize(move chunks: Vec<TriChunk>, grid: TileGrid, s: Settings, perspective: bool, need_depth: bool) -> Frame {
+    let width = s.width
+    let height = s.height
+    let n = width * height
+    let (tile_offsets, bin_refs) = prd_bin_triangles(chunks, grid)
+    let rgba: Vec<[u8; 4]> = Vec.filled(n, s.background)
+    let depth: Vec<f32> = if need_depth { Vec.filled(n, std.f32.INFINITY) } else { Vec.new() }
+    let out_tile = if s.ssaa { 32u64 } else { 64u64 }
+    let clay = [s.clay[0].to_f32(), s.clay[1].to_f32(), s.clay[2].to_f32()]
+    let ink = [s.ink[0], s.ink[1], s.ink[2], 255u8]
+    let wire = s.preset == Preset.Wireframe
+    let matcap = s.shading == Shading.Matcap
+    let scratch = TileScratch.new()
+    let tile = 0u64
+    while tile < grid.num_tiles {
+        let tx = tile % grid.tiles_x
+        let ty = tile / grid.tiles_x
+        let ox0 = tx * out_tile
+        let oy0 = ty * out_tile
+        let ow = prd_umin_u64(ox0 + out_tile, width) - ox0
+        let oh = prd_umin_u64(oy0 + out_tile, height) - oy0
+        let start = tile_offsets[tile]
+        let end = tile_offsets[tile + 1u64]
+        if start != end {
+            let refs = bin_refs[start..end]
+            prd_raster_tile(tx, ty, refs, chunks, mut scratch, grid, s, clay, ink, wire, matcap)
+            if s.ssaa {
+                prd_flush_ssaa_2x2(mut rgba, mut depth, width, ox0, oy0, ow, oh, scratch, s.background, perspective, need_depth)
+            } else {
+                prd_flush_1x(mut rgba, mut depth, width, ox0, oy0, ow, oh, scratch, perspective, need_depth)
+            }
+        }
+        tile = tile + 1u64
+    }
+    Frame {
+        width,
+        height,
+        rgba,
+        depth,
+    }
+}

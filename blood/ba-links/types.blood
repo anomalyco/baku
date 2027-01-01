@@ -1,0 +1,713 @@
+namespace ba_links
+
+// Shared constants, C-ABI descriptors, errors, and double-precision math helpers
+// for the pure-Blood link/rod/body solver.
+
+pub const LINK_WORLD: u32 = 0u32
+pub const LINK_NODE: u32 = 1u32
+pub const LINK_BODY: u32 = 2u32
+pub const LINK_SURFACE: u32 = 3u32
+
+pub const JOINT_POINT: u32 = 0u32
+pub const JOINT_HINGE: u32 = 1u32
+pub const JOINT_WELD: u32 = 2u32
+pub const JOINT_CONE: u32 = 3u32
+
+priv const lt_FRICTION_EPS_V: f64 = 1e-4
+priv const lt_DEFAULT_SUBSTEPS: u32 = 12u32
+priv const lt_MAX_NEWTON: u64 = 8u64
+priv const lt_DEFAULT_SETTLE_STEPS: u32 = 120u32
+
+@derive(Eq, Show)
+pub enum LinksError {
+    Invalid(str)
+}
+
+pub fn LinksError.message(e: LinksError) -> str {
+    match e {
+        .Invalid(msg) => msg.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub enum SolidError {
+    Invalid(str)
+}
+
+pub fn SolidError.message(e: SolidError) -> str {
+    match e {
+        .Invalid(msg) => msg.clone(),
+    }
+}
+
+// Rod descriptor (64 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct LinksRod {
+    pub first: u32
+    pub count: u32
+    pub closed: u32
+    pub collide: u32
+    pub radius: f32
+    pub half_width: f32
+    pub bridge: f32
+    pub kg_m: f32
+    pub stretch_n: f32
+    pub bend: f32
+    pub bend_flat: f32
+    pub twist: f32
+    pub friction: [f32; 2]
+    pub damping: f32
+    pub layer: i32
+}
+
+pub fn LinksRod.default() -> LinksRod {
+    LinksRod {
+        first: 0u32,
+        count: 0u32,
+        closed: 0u32,
+        collide: 0u32,
+        radius: 0.0f32,
+        half_width: 0.0f32,
+        bridge: 0.0f32,
+        kg_m: 0.0f32,
+        stretch_n: 0.0f32,
+        bend: 0.0f32,
+        bend_flat: 0.0f32,
+        twist: 0.0f32,
+        friction: [0.0f32, 0.0f32],
+        damping: 0.0f32,
+        layer: 0i32,
+    }
+}
+
+// Rigid body descriptor (80 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct LinksBody {
+    pub mass: f32
+    pub com: [f32; 3]
+    pub inertia: [f32; 6]
+    pub first_point: u32
+    pub point_count: u32
+    pub collide: u32
+    pub layer: i32
+    pub friction: [f32; 2]
+    pub damping: [f32; 2]
+    pub radius: f32
+    pub kinematic: u32
+}
+
+pub fn LinksBody.default() -> LinksBody {
+    LinksBody {
+        mass: 0.0f32,
+        com: [0.0f32, 0.0f32, 0.0f32],
+        inertia: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        first_point: 0u32,
+        point_count: 0u32,
+        collide: 0u32,
+        layer: 0i32,
+        friction: [0.0f32, 0.0f32],
+        damping: [0.0f32, 0.0f32],
+        radius: 0.0f32,
+        kinematic: 0u32,
+    }
+}
+
+// Joint descriptor (84 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct LinksJoint {
+    pub kind: u32
+    pub a_kind: u32
+    pub a: u32
+    pub b_kind: u32
+    pub b: u32
+    pub a_at: [f32; 3]
+    pub b_at: [f32; 3]
+    pub a_axis: [f32; 3]
+    pub b_axis: [f32; 3]
+    pub limit: [f32; 2]
+    pub compliance: f32
+    pub damping: f32
+}
+
+pub fn LinksJoint.default() -> LinksJoint {
+    LinksJoint {
+        kind: 0u32,
+        a_kind: 0u32,
+        a: 0u32,
+        b_kind: 0u32,
+        b: 0u32,
+        a_at: [0.0f32, 0.0f32, 0.0f32],
+        b_at: [0.0f32, 0.0f32, 0.0f32],
+        a_axis: [0.0f32, 0.0f32, 0.0f32],
+        b_axis: [0.0f32, 0.0f32, 0.0f32],
+        limit: [0.0f32, 0.0f32],
+        compliance: 0.0f32,
+        damping: 0.0f32,
+    }
+}
+
+// Named body-body contact pair (16 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct LinksPair {
+    pub a: u32
+    pub b: u32
+    pub friction: [f32; 2]
+}
+
+// Animated triangle-mesh collider descriptor (40 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct LinksCollider {
+    pub first_vertex: u32
+    pub vertex_count: u32
+    pub first_triangle: u32
+    pub triangle_count: u32
+    pub group: u32
+    pub layer: i32
+    pub thickness: f32
+    pub friction: f32
+    pub depth: f32
+    pub face_groups: u32
+}
+
+pub fn LinksCollider.default() -> LinksCollider {
+    LinksCollider {
+        first_vertex: 0u32,
+        vertex_count: 0u32,
+        first_triangle: 0u32,
+        triangle_count: 0u32,
+        group: 0u32,
+        layer: 0i32,
+        thickness: 0.0f32,
+        friction: 0.0f32,
+        depth: 0.0f32,
+        face_groups: 0u32,
+    }
+}
+
+// Step parameters (40 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct LinksStep {
+    pub struct_size: u32
+    pub substeps: u32
+    pub settle: u32
+    pub dt: f32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+}
+
+pub fn LinksStep.default() -> LinksStep {
+    LinksStep {
+        struct_size: std.mem.size_of<LinksStep>().to_u32(),
+        substeps: lt_DEFAULT_SUBSTEPS,
+        settle: 0u32,
+        dt: 1.0f32 / 24.0f32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+// Step diagnostics (32 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct LinksStats {
+    pub struct_size: u32
+    pub substeps: u32
+    pub solves: u32
+    pub contacts: u32
+    pub stretch: f32
+    pub penetration: f32
+    pub speed: f32
+    pub ms: f32
+}
+
+pub fn LinksStats.default() -> LinksStats {
+    LinksStats {
+        struct_size: 0u32,
+        substeps: 0u32,
+        solves: 0u32,
+        contacts: 0u32,
+        stretch: 0.0f32,
+        penetration: 0.0f32,
+        speed: 0.0f32,
+        ms: 0.0f32,
+    }
+}
+
+// Shared math helpers (sibling files in namespace ba_links call these directly).
+
+priv fn lt_v3_from_arr(a: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(a[0], a[1], a[2])
+}
+
+priv fn lt_v3_to_arr(v: math.Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+priv fn lt_dv3_from_f32(v: math.Vec3) -> math.DVec3 {
+    math.DVec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+priv fn lt_dv3_to_f32(v: math.DVec3) -> math.Vec3 {
+    math.Vec3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+priv fn lt_dv3_from_arr(a: [f32; 3]) -> math.DVec3 {
+    math.DVec3.new(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
+}
+
+priv fn lt_dv3_to_arr(v: math.DVec3) -> [f32; 3] {
+    [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+}
+
+priv fn lt_dv3_at(v: math.DVec3, i: u64) -> f64 requires i < 3u64 {
+    if i == 0u64 {
+        v.x
+    } else if i == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+priv fn lt_dmat3_add(a: math.DMat3, b: math.DMat3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.add(a.x_axis, b.x_axis),
+        math.DVec3.add(a.y_axis, b.y_axis),
+        math.DVec3.add(a.z_axis, b.z_axis),
+    )
+}
+
+priv fn lt_dmat3_sub(a: math.DMat3, b: math.DMat3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.sub(a.x_axis, b.x_axis),
+        math.DVec3.sub(a.y_axis, b.y_axis),
+        math.DVec3.sub(a.z_axis, b.z_axis),
+    )
+}
+
+priv fn lt_dmat3_scale(m: math.DMat3, s: f64) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.scale(m.x_axis, s),
+        math.DVec3.scale(m.y_axis, s),
+        math.DVec3.scale(m.z_axis, s),
+    )
+}
+
+priv fn lt_dmat3_outer(a: math.DVec3, b: math.DVec3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.scale(a, b.x),
+        math.DVec3.scale(a, b.y),
+        math.DVec3.scale(a, b.z),
+    )
+}
+
+priv fn lt_dmat3_skew(r: math.DVec3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.new(0.0, r.z, -r.y),
+        math.DVec3.new(-r.z, 0.0, r.x),
+        math.DVec3.new(r.y, -r.x, 0.0),
+    )
+}
+
+priv fn lt_dmat3_from_sym6(s: [f64; 6]) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.new(s[0], s[3], s[4]),
+        math.DVec3.new(s[3], s[1], s[5]),
+        math.DVec3.new(s[4], s[5], s[2]),
+    )
+}
+
+priv fn lt_dmat3_from_sym6_f32(s: [f32; 6]) -> math.DMat3 {
+    lt_dmat3_from_sym6([
+        s[0].to_f64(),
+        s[1].to_f64(),
+        s[2].to_f64(),
+        s[3].to_f64(),
+        s[4].to_f64(),
+        s[5].to_f64(),
+    ])
+}
+
+priv fn lt_dmat3_at(m: math.DMat3, r: u64, c: u64) -> f64 requires r < 3u64 && c < 3u64 {
+    let col = if c == 0u64 {
+        m.x_axis
+    } else if c == 1u64 {
+        m.y_axis
+    } else {
+        m.z_axis
+    }
+    lt_dv3_at(col, r)
+}
+
+priv fn lt_dmat3_is_spd(m: math.DMat3) -> bool {
+    if !math.DMat3.is_finite(m) {
+        return false
+    }
+    let m00 = m.x_axis.x
+    let m01 = m.y_axis.x
+    let m10 = m.x_axis.y
+    let m11 = m.y_axis.y
+    let minor1 = m00
+    let minor2 = m00 * m11 - m01 * m10
+    let det = math.DMat3.determinant(m)
+    std.f64.is_finite(minor1)
+        && minor1 > 0.0
+        && std.f64.is_finite(minor2)
+        && minor2 > 0.0
+        && std.f64.is_finite(det)
+        && det > 0.0
+}
+
+priv fn lt_dquat_from_f32_xyzw(x: f32, y: f32, z: f32, w: f32) -> math.DQuat {
+    math.DQuat.from_xyzw(x.to_f64(), y.to_f64(), z.to_f64(), w.to_f64())
+}
+
+priv fn lt_dquat_from_arr(a: [f32; 4]) -> math.DQuat {
+    math.DQuat.from_xyzw(a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64())
+}
+
+priv fn lt_dquat_to_f32_xyzw(q: math.DQuat) -> [f32; 4] {
+    [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]
+}
+
+priv fn lt_quat_exp(v: math.DVec3) -> math.DQuat {
+    let ang = math.DVec3.length(v)
+    if ang < 1e-10 {
+        let q = math.DQuat.from_xyzw(0.5 * v.x, 0.5 * v.y, 0.5 * v.z, 1.0)
+        return math.DQuat.normalize_or_identity(q)
+    }
+    let axis = math.DVec3.new(v.x / ang, v.y / ang, v.z / ang)
+    math.DQuat.from_axis_angle(axis, ang)
+}
+
+priv fn lt_quat_log(q: math.DQuat) -> math.DVec3 {
+    let neg = q.w < 0.0
+    let qx = if neg { -q.x } else { q.x }
+    let qy = if neg { -q.y } else { q.y }
+    let qz = if neg { -q.z } else { q.z }
+    let qw = if neg { -q.w } else { q.w }
+    let v = math.DVec3.new(qx, qy, qz)
+    let sin_half = math.DVec3.length(v)
+    if sin_half < 1e-10 {
+        math.DVec3.scale(v, 2.0)
+    } else {
+        let half = std.f64.atan2(sin_half, qw)
+        math.DVec3.scale(v, 2.0 * half / sin_half)
+    }
+}
+
+priv fn lt_any_perp(u: math.DVec3) -> math.DVec3 {
+    let c = if std.f64.abs(u.x) < 0.8 {
+        math.DVec3.X
+    } else {
+        math.DVec3.Y
+    }
+    match math.DVec3.try_normalize(math.DVec3.cross(u, c)) {
+        .Some(n) => n,
+        .None => math.DVec3.X,
+    }
+}
+
+priv fn lt_dq_normalize(q: math.DQuat) -> Option<math.DQuat> {
+    if !math.DQuat.is_finite(q) {
+        return Option.None
+    }
+    let d = (q.x * q.x + q.y * q.y + q.z * q.z) + q.w * q.w
+    let len = std.f64.sqrt(d)
+    let rcp = 1.0 / len
+    if !std.f64.is_finite(rcp) || !(rcp > 0.0) {
+        return Option.None
+    }
+    let out = math.DQuat.from_xyzw(q.x * rcp, q.y * rcp, q.z * rcp, q.w * rcp)
+    if math.DQuat.is_finite(out) {
+        .Some(out)
+    } else {
+        Option.None
+    }
+}
+
+priv fn lt_any_orthonormal(u: math.DVec3) -> math.DVec3 {
+    let sign = std.f64.signum(u.z)
+    let a = -1.0 / (sign + u.z)
+    let b = u.x * u.y * a
+    math.DVec3.new(b, sign + u.y * u.y * a, -u.y)
+}
+
+priv fn lt_q_from_axis_angle(axis: math.DVec3, angle: f64) -> math.DQuat {
+    if !std.f64.is_finite(angle) || !math.DVec3.is_finite(axis) {
+        return math.DQuat.IDENTITY
+    }
+    let sc = std.f64.sin_cos(angle * 0.5)
+    let s = sc.0
+    let c = sc.1
+    let v = math.DVec3.scale(axis, s)
+    math.DQuat.from_xyzw(v.x, v.y, v.z, c)
+}
+
+priv fn lt_q_from_rotation_arc(from: math.DVec3, to: math.DVec3) -> math.DQuat {
+    if !math.DVec3.is_finite(from) || !math.DVec3.is_finite(to) {
+        return math.DQuat.IDENTITY
+    }
+    let one_minus_eps = 1.0 - 2.0 * std.f64.EPSILON
+    let dot = math.DVec3.dot(from, to)
+    if dot > one_minus_eps {
+        math.DQuat.IDENTITY
+    } else if dot < -one_minus_eps {
+        let ax = lt_any_orthonormal(from)
+        if !math.DVec3.is_finite(ax) {
+            math.DQuat.IDENTITY
+        } else {
+            lt_q_from_axis_angle(ax, std.f64.PI)
+        }
+    } else {
+        let c = math.DVec3.cross(from, to)
+        let raw = math.DQuat.from_xyzw(c.x, c.y, c.z, 1.0 + dot)
+        match lt_dq_normalize(raw) {
+            .Some(q) => q,
+            .None => math.DQuat.IDENTITY,
+        }
+    }
+}
+
+priv fn lt_qfrom_mat3(m: math.DMat3) -> math.DQuat {
+    if !math.DMat3.is_finite(m) {
+        return math.DQuat.IDENTITY
+    }
+    let m00 = m.x_axis.x
+    let m01 = m.x_axis.y
+    let m02 = m.x_axis.z
+    let m10 = m.y_axis.x
+    let m11 = m.y_axis.y
+    let m12 = m.y_axis.z
+    let m20 = m.z_axis.x
+    let m21 = m.z_axis.y
+    let m22 = m.z_axis.z
+    if m22 <= 0.0 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0 - m22
+        if dif10 <= 0.0 {
+            let four_xsq = omm22 - dif10
+            if !(four_xsq > 0.0) || !std.f64.is_finite(four_xsq) {
+                return math.DQuat.IDENTITY
+            }
+            let inv4x = 0.5 / std.f64.sqrt(four_xsq)
+            math.DQuat.from_xyzw(
+                four_xsq * inv4x,
+                (m01 + m10) * inv4x,
+                (m02 + m20) * inv4x,
+                (m12 - m21) * inv4x,
+            )
+        } else {
+            let four_ysq = omm22 + dif10
+            if !(four_ysq > 0.0) || !std.f64.is_finite(four_ysq) {
+                return math.DQuat.IDENTITY
+            }
+            let inv4y = 0.5 / std.f64.sqrt(four_ysq)
+            math.DQuat.from_xyzw(
+                (m01 + m10) * inv4y,
+                four_ysq * inv4y,
+                (m12 + m21) * inv4y,
+                (m20 - m02) * inv4y,
+            )
+        }
+    } else {
+        let sum10 = m11 + m00
+        let opm22 = 1.0 + m22
+        if sum10 <= 0.0 {
+            let four_zsq = opm22 - sum10
+            if !(four_zsq > 0.0) || !std.f64.is_finite(four_zsq) {
+                return math.DQuat.IDENTITY
+            }
+            let inv4z = 0.5 / std.f64.sqrt(four_zsq)
+            math.DQuat.from_xyzw(
+                (m02 + m20) * inv4z,
+                (m12 + m21) * inv4z,
+                four_zsq * inv4z,
+                (m01 - m10) * inv4z,
+            )
+        } else {
+            let four_wsq = opm22 + sum10
+            if !(four_wsq > 0.0) || !std.f64.is_finite(four_wsq) {
+                return math.DQuat.IDENTITY
+            }
+            let inv4w = 0.5 / std.f64.sqrt(four_wsq)
+            math.DQuat.from_xyzw(
+                (m12 - m21) * inv4w,
+                (m20 - m02) * inv4w,
+                (m01 - m10) * inv4w,
+                four_wsq * inv4w,
+            )
+        }
+    }
+}
+
+priv fn lt_safe_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if std.f64.is_nan(lo) || std.f64.is_nan(hi) || lo > hi {
+        return x
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn lt_safe_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(lo) || std.f32.is_nan(hi) || lo > hi {
+        return x
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn lt_f32_total_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0xffff_ffffu32
+    } else {
+        bits | 0x8000_0000u32
+    }
+}
+
+priv fn lt_f64_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        bits ^ 0xffff_ffff_ffff_ffffu64
+    } else {
+        bits | 0x8000_0000_0000_0000u64
+    }
+}
+
+priv fn lt_f32_total_cmp(a: f32, b: f32) -> std.Ordering {
+    let ka = lt_f32_total_key(a)
+    let kb = lt_f32_total_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn lt_f64_total_cmp(a: f64, b: f64) -> std.Ordering {
+    let ka = lt_f64_total_key(a)
+    let kb = lt_f64_total_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn lt_hinge_angle(
+    qa: math.DQuat,
+    qb: math.DQuat,
+    ua: math.DVec3,
+    ref_a: math.DVec3,
+    ref_b: math.DVec3,
+) -> f64 {
+    let ra = math.DQuat.mul_vec3(qa, ref_a)
+    let rb = math.DQuat.mul_vec3(qb, ref_b)
+    let proj = math.DVec3.sub(rb, math.DVec3.scale(ua, math.DVec3.dot(rb, ua)))
+    let rb_p = match math.DVec3.try_normalize(proj) {
+        .Some(n) => n,
+        .None => ra,
+    }
+    let sin_p = math.DVec3.dot(math.DVec3.cross(ra, rb_p), ua)
+    let cos_p = math.DVec3.dot(ra, rb_p)
+    std.f64.atan2(sin_p, cos_p)
+}
+
+priv fn lt_cone_twist_angle(qa: math.DQuat, qb: math.DQuat, axis_a: math.DVec3) -> f64 {
+    let q0 = math.DQuat.mul(math.DQuat.conjugate(qa), qb)
+    let qn = math.DQuat.normalize_or_identity(q0)
+    let neg = qn.w < 0.0
+    let qw = if neg { -qn.w } else { qn.w }
+    let qx = if neg { -qn.x } else { qn.x }
+    let qy = if neg { -qn.y } else { qn.y }
+    let qz = if neg { -qn.z } else { qn.z }
+    let p = math.DVec3.dot(math.DVec3.new(qx, qy, qz), axis_a)
+    2.0 * std.f64.atan2(p, qw)
+}
+
+priv fn lt_cone_twist_angle_grad(
+    qa: math.DQuat,
+    qb: math.DQuat,
+    axis_a: math.DVec3,
+) -> (f64, math.DVec3) {
+    let q0 = math.DQuat.mul(math.DQuat.conjugate(qa), qb)
+    let qn = math.DQuat.normalize_or_identity(q0)
+    let neg = qn.w < 0.0
+    let w = if neg { -qn.w } else { qn.w }
+    let qx = if neg { -qn.x } else { qn.x }
+    let qy = if neg { -qn.y } else { qn.y }
+    let qz = if neg { -qn.z } else { qn.z }
+    let v = math.DVec3.new(qx, qy, qz)
+    let p = math.DVec3.dot(v, axis_a)
+    let phi = 2.0 * std.f64.atan2(p, w)
+    let s = math.DVec3.sub(v, math.DVec3.scale(axis_a, p))
+    let d = w * w + p * p
+    let g_local = if d > 1e-24 {
+        let numer = math.DVec3.add(
+            math.DVec3.scale(s, p),
+            math.DVec3.scale(math.DVec3.cross(s, axis_a), w),
+        )
+        math.DVec3.add(axis_a, math.DVec3.div(numer, math.DVec3.splat(d)))
+    } else {
+        axis_a
+    }
+    (phi, math.DQuat.mul_vec3(qa, g_local))
+}
+
+priv fn lt_mat3x4_to_tq(m: [f32; 12]) -> (math.DVec3, math.DQuat) {
+    let rot = math.DMat3.from_cols(
+        math.DVec3.new(m[0].to_f64(), m[4].to_f64(), m[8].to_f64()),
+        math.DVec3.new(m[1].to_f64(), m[5].to_f64(), m[9].to_f64()),
+        math.DVec3.new(m[2].to_f64(), m[6].to_f64(), m[10].to_f64()),
+    )
+    let t = math.DVec3.new(m[3].to_f64(), m[7].to_f64(), m[11].to_f64())
+    let raw = lt_qfrom_mat3(rot)
+    let q = match math.DQuat.try_normalize(raw) {
+        .Some(n) => n,
+        .None => math.DQuat.IDENTITY,
+    }
+    (t, if math.DQuat.is_finite(q) { q } else { math.DQuat.IDENTITY })
+}
+
+priv fn lt_sample_target(
+    t0: [[f32; 12]],
+    t1: [[f32; 12]],
+    idx: u32,
+    alpha: f32,
+) -> (math.DVec3, math.DQuat) {
+    if idx == std.u32.MAX || t1.len() == 0u64 {
+        return (math.DVec3.ZERO, math.DQuat.IDENTITY)
+    }
+    let i = idx.to_u64()
+    if i >= t1.len() {
+        return (math.DVec3.ZERO, math.DQuat.IDENTITY)
+    }
+    let (p1, q1) = lt_mat3x4_to_tq(t1[i])
+    if alpha >= 1.0f32 || t0.len() <= i {
+        return (p1, q1)
+    }
+    let (p0, q0) = lt_mat3x4_to_tq(t0[i])
+    let a = alpha.to_f64()
+    (math.DVec3.lerp(p0, p1, a), math.DQuat.slerp(q0, q1, a))
+}

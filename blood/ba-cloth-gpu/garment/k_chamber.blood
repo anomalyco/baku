@@ -1,0 +1,148 @@
+namespace ba_cloth_gpu.garment
+
+// Overpressure in closed pockets. Every wall is pushed out by p A n, a third at
+// each corner, which is the slope of the volume by its vertices.
+// Word layouts (chamber.rs): Pocket { amount f32, is_sealed u32, anchor u32,
+// first_part u32, parts u32 } (5 words), Wall { ids [3]u32, pocket u32 } (4),
+// Node { vertex, pocket, start, end } (4), Part { wall, wall_end, node, node_end }
+// (4), Skin { vertex, start, end } (3), Size { area vec4f, volume vec4f } (8).
+// PrParams: words 0..15 Substep (dt at word 3), words 16..23 Counts
+// (16 walls, 17 nodes, 18 parts, 19 pockets, 20 skins). Workgroup 64.
+
+pub const PW_CHAMBER_MEASURE: u32 = 24u32
+
+pub fn prog_chamber_measure() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(16u32)))
+        let wall_base = id.mul(su(4u32))
+        let id0 = ro_u(1u32, wall_base)
+        let id1 = ro_u(1u32, wall_base.add(su(1u32)))
+        let id2 = ro_u(1u32, wall_base.add(su(2u32)))
+        let pocket_idx = ro_u(1u32, wall_base.add(su(3u32)))
+        let anchor_idx = ro_u(0u32, pocket_idx.mul(su(5u32)).add(su(2u32)))
+        let anchor = rw_f_s3(0u32, anchor_idx.mul(su(4u32)))
+        let a = s3_sub(rw_f_s3(0u32, id0.mul(su(4u32))), anchor)
+        let b = s3_sub(rw_f_s3(0u32, id1.mul(su(4u32))), anchor)
+        let c = s3_sub(rw_f_s3(0u32, id2.mul(su(4u32))), anchor)
+        let area = s3_div_s(s3_cross(s3_sub(b, a), s3_sub(c, a)), sf(6.0f32))
+        let va = rw_f_s3(2u32, id0.mul(su(4u32)))
+        let vb = rw_f_s3(2u32, id1.mul(su(4u32)))
+        let vc = rw_f_s3(2u32, id2.mul(su(4u32)))
+        let rate = s3_dot(area, s3_add(s3_add(va, vb), vc))
+        let out_base = id.mul(su(8u32))
+        rw_f_set_s4(4u32, out_base, s4_from3_w(area, sf(0.0f32)))
+        rw_f_set_s4(4u32, out_base.add(su(4u32)), s4(s3_dot(area, a), rate, sf(0.0f32), sf(0.0f32)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_CHAMBER_GATHER: u32 = 24u32
+
+pub fn prog_chamber_gather() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(17u32)))
+        let node_base = id.mul(su(4u32))
+        let vertex = ro_u(2u32, node_base)
+        let start = ro_u(2u32, node_base.add(su(2u32)))
+        let end = ro_u(2u32, node_base.add(su(3u32)))
+        let acc = l3_new(s3_zero())
+        let k = graphics.shaders.begin_for_hint(start, end, std.u32.MAX, .Loop)
+        let corner = ro_u(3u32, k)
+        let area = rw_f_s3(4u32, corner.mul(su(8u32)))
+        l3_set(acc, s3_add(l3_get(acc), area))
+        graphics.shaders.end_for()
+        let slope = l3_get(acc)
+        let mass = rw_f(0u32, vertex.mul(su(4u32)).add(su(3u32)))
+        let out_base = id.mul(su(4u32))
+        rw_f_set_s3(5u32, out_base, slope)
+        rw_f_set(5u32, out_base.add(su(3u32)), mass.mul(s3_dot(slope, slope)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_CHAMBER_ADD: u32 = 24u32
+
+pub fn prog_chamber_add() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(18u32)))
+        let part_base = id.mul(su(4u32))
+        let wall_start = ro_u(4u32, part_base)
+        let wall_end = ro_u(4u32, part_base.add(su(1u32)))
+        let node_start = ro_u(4u32, part_base.add(su(2u32)))
+        let node_end = ro_u(4u32, part_base.add(su(3u32)))
+        let acc = l4_new(s4_zero())
+        let kw = graphics.shaders.begin_for_hint(wall_start, wall_end, std.u32.MAX, .Loop)
+        let vol_base = kw.mul(su(8u32)).add(su(4u32))
+        let cur_w = l4_get(acc)
+        let next_wx = cur_w.x.add(rw_f(4u32, vol_base))
+        let next_wy = cur_w.y.add(rw_f(4u32, vol_base.add(su(1u32))))
+        l4_set(acc, s4(next_wx, next_wy, cur_w.z, cur_w.w))
+        graphics.shaders.end_for()
+        let kn = graphics.shaders.begin_for_hint(node_start, node_end, std.u32.MAX, .Loop)
+        let cur_n = l4_get(acc)
+        let next_nz = cur_n.z.add(rw_f(5u32, kn.mul(su(4u32)).add(su(3u32))))
+        l4_set(acc, s4(cur_n.x, cur_n.y, next_nz, cur_n.w))
+        graphics.shaders.end_for()
+        rw_f_set_s4(6u32, id.mul(su(4u32)), l4_get(acc))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_CHAMBER_BALANCE: u32 = 24u32
+
+pub fn prog_chamber_balance() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(19u32)))
+        let pocket_base = id.mul(su(5u32))
+        let amount = ro_uf(0u32, pocket_base)
+        let sealed = ro_u(0u32, pocket_base.add(su(1u32)))
+        graphics.shaders.return_if(sealed.eq(su(0u32)))
+        let first_part = ro_u(0u32, pocket_base.add(su(3u32)))
+        let part_count = ro_u(0u32, pocket_base.add(su(4u32)))
+        let acc = l4_new(s4_zero())
+        let k = graphics.shaders.begin_for_hint(su(0u32), part_count, std.u32.MAX, .Loop)
+        let sum_base = first_part.add(k).mul(su(4u32))
+        l4_set(acc, s4_add(l4_get(acc), rw_f_s4(6u32, sum_base)))
+        graphics.shaders.end_for()
+        let sum = l4_get(acc)
+        let dt = p_f(3u32)
+        let volume = sum.x.add(dt.mul(sum.y))
+        let give = dt.mul(dt).mul(sum.z)
+        let radicand = volume.mul(volume).add(sf(4.0f32).mul(give).mul(amount))
+        let denom = volume.add(radicand.sqrt())
+        rw_f_set(7u32, id, amount.mul(sf(2.0f32)).div(denom))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_CHAMBER_INFLATE: u32 = 24u32
+
+pub fn prog_chamber_inflate() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(20u32)))
+        let skin_base = id.mul(su(3u32))
+        let vertex = ro_u(5u32, skin_base)
+        let start = ro_u(5u32, skin_base.add(su(1u32)))
+        let end = ro_u(5u32, skin_base.add(su(2u32)))
+        let acc = l3_new(s3_zero())
+        let k = graphics.shaders.begin_for_hint(start, end, std.u32.MAX, .Loop)
+        let n = ro_u(6u32, k)
+        let pocket_idx = ro_u(2u32, n.mul(su(4u32)).add(su(1u32)))
+        let p = rw_f(7u32, pocket_idx)
+        let slope = rw_f_s3(5u32, n.mul(su(4u32)))
+        l3_set(acc, s3_add(l3_get(acc), s3_scale(slope, p)))
+        graphics.shaders.end_for()
+        let force = l3_get(acc)
+        let vi_base = vertex.mul(su(4u32))
+        let v_xyz = rw_f_s3(2u32, vi_base)
+        let x_w = rw_f(0u32, vi_base.add(su(3u32)))
+        let moved = s3_add(v_xyz, s3_scale(force, p_f(3u32).mul(x_w)))
+        rw_f_set_s4(2u32, vi_base, s4_from3_w(moved, sf(0.0f32)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}

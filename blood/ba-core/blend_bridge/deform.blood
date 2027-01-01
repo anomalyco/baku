@@ -1,0 +1,1694 @@
+namespace ba_core.blend_bridge.deform
+
+//! Bounded native Edge Split and Simple Deform modifiers.
+//!
+//! Both handlers translate the saved modifier options into the authored cage
+//! representation without depending on GPU state or modifying the source file.
+//! Unsupported options return None so the caller can fall back to the stack
+//! instead of applying a partial or silently different modifier.
+
+const PI: f32 = 3.141_592_7f32
+const EDGE_SPLIT_FROM_ANGLE: i64 = 1i64 << 1i64
+const EDGE_SPLIT_FROM_FLAG: i64 = 1i64 << 2i64
+const BEND_EPS: f32 = 0.000001f32
+
+const TWIST: i64 = 1i64
+const BEND: i64 = 2i64
+const TAPER: i64 = 3i64
+const STRETCH: i64 = 4i64
+
+const WAVE_INVERT: i64 = 1i64
+const WAVE_X: i64 = 1i64 << 1i64
+const WAVE_Y: i64 = 1i64 << 2i64
+const WAVE_XY: i64 = WAVE_X | WAVE_Y
+const WAVE_CYCL: i64 = 1i64 << 3i64
+const WAVE_NORM: i64 = 1i64 << 4i64
+const WAVE_NORM_X: i64 = 1i64 << 5i64
+const WAVE_NORM_Y: i64 = 1i64 << 6i64
+const WAVE_NORM_Z: i64 = 1i64 << 7i64
+
+@derive(Copy)
+pub struct EdgeSplit {
+    pub from_angle: bool
+    pub from_flag: bool
+    pub split_angle: f32
+}
+
+@derive(Copy)
+struct SimpleDeform {
+    mode: i64
+    deform_axis: u64
+    lock_axis: i64
+    factor: f32
+    limits: [f32; 2]
+}
+
+priv struct DeCreated {
+    source: u64
+    loops: std.VecDeque<u64>
+    slot: u64
+}
+
+priv struct DeGroup {
+    key: u64
+    root: u64
+    wire: u64
+}
+
+priv fn de_positions_bad(positions: [[f32; 3]]) -> bool {
+    let i = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn de_front(mut d: std.VecDeque<u64>) -> Option<u64> {
+    let f = d.pop_front()
+    match f {
+        .Some(c) => {
+            d.push_front(c)
+            .Some(c)
+        }
+        .None => .None
+    }
+}
+
+/// Evaluate a Wave modifier as a pure vertex-position deformation.
+pub fn apply_wave(
+    file: ba_blend.Blend,
+    modifier: u64,
+    mesh: ba_blend.Mesh,
+    owner_old: u64,
+    nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Option<ba_blend.Mesh> {
+    let .Some(raw) = file.get(modifier) else { return .None }
+    let .Some(wave) = ba_core.blend_bridge.modifiers.decode_wave(raw) else { return .None }
+    if de_positions_bad(mesh.positions.view_of()) {
+        return .None
+    }
+    if mesh.positions.is_empty() {
+        return .Some(mesh.clone())
+    }
+    let ctime = match ba_core.blend_bridge.nodes_mesh.saved_frame(file) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let minfac = 1.0f32 / std.f32.exp(wave.width * wave.narrow * wave.width * wave.narrow)
+    let lifefac = wave.height
+    let axis = wave.flag & (WAVE_X | WAVE_Y)
+    let falloff = wave.falloff
+    let invert = (wave.flag & WAVE_INVERT) != 0i64
+    let startx = wave.startx
+    let starty = wave.starty
+    if wave.objectcenter != 0u64 {
+        let owner = if nodes.worlds.lookup(owner_old) is .Some(w) {
+            w
+        } else if file.object_world(owner_old) is .Some(m) {
+            ba_core.mat4_from_cols_arr(m)
+        } else {
+            return .None
+        }
+        let center = if nodes.worlds.lookup(wave.objectcenter) is .Some(w) {
+            w
+        } else if file.object_world(wave.objectcenter) is .Some(m) {
+            ba_core.mat4_from_cols_arr(m)
+        } else {
+            return .None
+        }
+        let owner_inv = match owner.try_inverse() {
+            .Some(inv) => inv
+            .None => math.Mat4.ZERO
+        }
+        let local = owner_inv.mul(center)
+        startx = local.w_axis.x
+        starty = local.w_axis.y
+    }
+    let group: Option<u32> = .None
+    if wave.defgrp_name.len() != 0u64 {
+        let gi = 0u64
+        while gi < mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == wave.defgrp_name {
+                if gi <= std.u32.MAX.to_u64() {
+                    group = .Some(gi.to_u32())
+                }
+                break
+            }
+            gi += 1u64
+        }
+    }
+    let use_dvert = group is .Some(_) && !mesh.weights.is_empty()
+    let damp = if wave.damp == 0.0f32 { 10.0f32 } else { wave.damp }
+    if wave.lifetime != 0.0f32 {
+        let x = ctime - wave.timeoffs
+        if x > wave.lifetime {
+            let life = x - wave.lifetime
+            lifefac = if life > damp {
+                0.0f32
+            } else {
+                wave.height * (1.0f32 - std.f32.sqrt(life / damp))
+            }
+        }
+    }
+    let has_normals = (wave.flag & WAVE_NORM) != 0i64
+    let normals = Vec.new<[f32; 3]>()
+    if has_normals {
+        let computed = match vertex_normals(
+            mesh.positions.view_of(),
+            mesh.corner_verts.view_of(),
+            mesh.face_offsets.view_of(),
+        ) {
+            .Some(v) => v
+            .None => return .None
+        }
+        normals = computed
+    }
+    let out = mesh.clone()
+    out.custom_normals = .None
+    if lifefac != 0.0f32 {
+        let falloff_inv = if falloff != 0.0f32 { 1.0f32 / falloff } else { 1.0f32 }
+        let pi = 0u64
+        while pi < out.positions.len() {
+            let x = out.positions[pi][0] - startx
+            let y = out.positions[pi][1] - starty
+            let weight = 1.0f32
+            if use_dvert {
+                if group is .Some(group_id) {
+                    let raw_weight = 0.0f32
+                    if pi < mesh.weights.len() {
+                        let list = mesh.weights[pi]
+                        let wi = 0u64
+                        while wi < list.len() {
+                            if list[wi].0 == group_id {
+                                raw_weight = list[wi].1
+                                break
+                            }
+                            wi += 1u64
+                        }
+                    }
+                    weight = if invert { 1.0f32 - raw_weight } else { raw_weight }
+                    if weight == 0.0f32 {
+                        pi += 1u64
+                        continue
+                    }
+                }
+            }
+            let amplit = if axis == WAVE_XY {
+                std.f32.sqrt(x * x + y * y)
+            } else if axis == WAVE_X {
+                x
+            } else if axis == WAVE_Y {
+                y
+            } else {
+                0.0f32
+            }
+            amplit = amplit - (ctime - wave.timeoffs) * wave.speed
+            if (wave.flag & WAVE_CYCL) != 0i64 {
+                amplit = (amplit - wave.width) % (2.0f32 * wave.width) + wave.width
+            }
+            let falloff_fac = 1.0f32
+            if falloff != 0.0f32 {
+                let dist = if axis == WAVE_XY {
+                    std.f32.sqrt(x * x + y * y)
+                } else if axis == WAVE_X {
+                    std.f32.abs(x)
+                } else if axis == WAVE_Y {
+                    std.f32.abs(y)
+                } else {
+                    0.0f32
+                }
+                falloff_fac = std.f32.clamp(1.0f32 - dist * falloff_inv, 0.0f32, 1.0f32)
+            }
+            if falloff_fac != 0.0f32 && amplit > -wave.width && amplit < wave.width {
+                let scaled = amplit * wave.narrow
+                let value = 1.0f32 / std.f32.exp(scaled * scaled) - minfac
+                value *= weight * falloff_fac
+                let delta = lifefac * value
+                if has_normals {
+                    if pi >= normals.len() {
+                        return .None
+                    }
+                    let normal = normals[pi]
+                    if (wave.flag & WAVE_NORM_X) != 0i64 {
+                        out.positions[pi][0] = out.positions[pi][0] + delta * normal[0]
+                    }
+                    if (wave.flag & WAVE_NORM_Y) != 0i64 {
+                        out.positions[pi][1] = out.positions[pi][1] + delta * normal[1]
+                    }
+                    if (wave.flag & WAVE_NORM_Z) != 0i64 {
+                        out.positions[pi][2] = out.positions[pi][2] + delta * normal[2]
+                    }
+                } else {
+                    out.positions[pi][2] = out.positions[pi][2] + delta
+                }
+            }
+            pi += 1u64
+        }
+    }
+    if de_positions_bad(out.positions.view_of()) {
+        return .None
+    }
+    out.normals = match vertex_normals(
+        out.positions.view_of(),
+        out.corner_verts.view_of(),
+        out.face_offsets.view_of(),
+    ) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(out)
+}
+
+/// Apply a supported first modifier to an authored mesh.
+///
+/// Supported modifiers are Edge Split (angle and/or sharp edges) and Simple
+/// Deform (twist, bend, taper, stretch) with no origin object or vertex group.
+pub fn apply(file: ba_blend.Blend, modifier: u64, mesh: ba_blend.Mesh) -> Option<ba_blend.Mesh> {
+    let .Some(value) = file.get(modifier) else { return .None }
+    let ty = value.ty_str()
+    if ty == "EdgeSplitModifierData" {
+        let .Some(settings) = decode_edge_split(value) else { return .None }
+        return split_edges(settings, mesh)
+    }
+    if ty == "SimpleDeformModifierData" {
+        let .Some(settings) = decode_simple_deform(value) else { return .None }
+        return deform(mesh, settings)
+    }
+    .None
+}
+
+priv fn decode_edge_split(v: ba_blend.Value) -> Option<EdgeSplit> {
+    if v.ty_str() != "EdgeSplitModifierData" {
+        return .None
+    }
+    let flags = v.int("flags")
+    if (flags & ~(EDGE_SPLIT_FROM_ANGLE | EDGE_SPLIT_FROM_FLAG)) != 0i64 {
+        return .None
+    }
+    let split_angle = v.float("split_angle")
+    if !std.f32.is_finite(split_angle) {
+        return .None
+    }
+    .Some(EdgeSplit {
+        from_angle: (flags & EDGE_SPLIT_FROM_ANGLE) != 0i64
+        from_flag: (flags & EDGE_SPLIT_FROM_FLAG) != 0i64
+        split_angle: split_angle
+    })
+}
+
+priv fn decode_simple_deform(v: ba_blend.Value) -> Option<SimpleDeform> {
+    if v.ty_str() != "SimpleDeformModifierData" {
+        return .None
+    }
+    if v.ptr("origin") != 0u64 || v.string("vgroup_name").len() != 0u64 || v.int("flag") != 0i64 {
+        return .None
+    }
+    let mode = v.int("mode")
+    if mode < TWIST || mode > STRETCH {
+        return .None
+    }
+    let factor = v.float("factor")
+    let limits = v.floats2("limit")
+    if !std.f32.is_finite(factor)
+        || !std.f32.is_finite(limits[0])
+        || !std.f32.is_finite(limits[1])
+    {
+        return .None
+    }
+    let axis = v.int("axis")
+    if axis < 0i64 || axis > 7i64 {
+        return .None
+    }
+    let deform_axis = v.int("deform_axis")
+    if deform_axis < 0i64 {
+        deform_axis = 0i64
+    } else if deform_axis > 2i64 {
+        deform_axis = 2i64
+    }
+    .Some(SimpleDeform {
+        mode: mode
+        deform_axis: deform_axis.to_u64()
+        lock_axis: axis
+        factor: factor
+        limits: limits
+    })
+}
+
+priv fn fan_root(mut parent: [u64], index_in: u64) -> u64 {
+    let index = index_in
+    while parent[index] != index {
+        parent[index] = parent[parent[index]]
+        index = parent[index]
+    }
+    index
+}
+
+priv fn de_ends_from_front(
+    front: u64,
+    vertex: u64,
+    verts: [i32],
+    next_corner: [u64],
+    corner_verts: [i32],
+) -> [i32; 2] {
+    let next = next_corner[front]
+    if corner_verts[front].to_u64() == vertex {
+        return [verts[front], verts[next]]
+    }
+    [verts[next], verts[front]]
+}
+
+pub fn split_edges(settings: EdgeSplit, mesh: ba_blend.Mesh) -> Option<ba_blend.Mesh> {
+    if !settings.from_angle && !settings.from_flag {
+        return .Some(mesh.clone())
+    }
+    if !std.f32.is_finite(settings.split_angle) {
+        return .None
+    }
+    let vertex_count = mesh.positions.len()
+    let corner_count = mesh.corner_verts.len()
+    let edge_count = mesh.edges.len()
+    if corner_count != 0u64 && mesh.corner_edges.len() != corner_count {
+        return .None
+    }
+    let face_offsets = mesh.face_offsets.view_of()
+    if face_offsets.is_empty() {
+        if corner_count != 0u64 {
+            return .None
+        }
+    } else {
+        if face_offsets[0] != 0i32
+            || face_offsets[face_offsets.len() - 1u64].to_u64() != corner_count
+        {
+            return .None
+        }
+    }
+    let ofi = 0u64
+    while ofi + 1u64 < face_offsets.len() {
+        let a = face_offsets[ofi]
+        let b = face_offsets[ofi + 1u64]
+        if b < a || b - a < 3i32 {
+            return .None
+        }
+        ofi += 1u64
+    }
+    let face_count = mesh.face_count()
+    let next_corner = Vec.filled<u64>(corner_count, 0u64)
+    let face_of_corner = Vec.filled<u64>(corner_count, 0u64)
+    let face = 0u64
+    while face < face_count {
+        let start = face_offsets[face].to_u64()
+        let end = face_offsets[face + 1u64].to_u64()
+        let corner = start
+        while corner < end {
+            next_corner[corner] = if corner + 1u64 == end { start } else { corner + 1u64 }
+            face_of_corner[corner] = face
+            corner += 1u64
+        }
+        face += 1u64
+    }
+    let ci = 0u64
+    while ci < corner_count {
+        let vertex = mesh.corner_verts[ci]
+        let edge = mesh.corner_edges[ci]
+        if vertex < 0i32
+            || vertex.to_u64() >= vertex_count
+            || edge < 0i32
+            || edge.to_u64() >= edge_count
+        {
+            return .None
+        }
+        ci += 1u64
+    }
+    let ei = 0u64
+    while ei < mesh.edges.len() {
+        let edge = mesh.edges[ei]
+        if edge[0] < 0i32
+            || edge[1] < 0i32
+            || edge[0].to_u64() >= vertex_count
+            || edge[1].to_u64() >= vertex_count
+        {
+            return .None
+        }
+        ei += 1u64
+    }
+    if mesh.sharp_edge.len() > edge_count || mesh.sharp_face.len() > face_count {
+        return .None
+    }
+
+    let edge_loops = Vec.with_capacity<Vec<u64>>(edge_count)
+    let eli = 0u64
+    while eli < edge_count {
+        edge_loops.push(Vec.new<u64>())
+        eli += 1u64
+    }
+    let ec = 0u64
+    while ec < corner_count {
+        edge_loops[mesh.corner_edges[ec].to_u64()].push(ec)
+        ec += 1u64
+    }
+
+    let do_split_angle = settings.from_angle && settings.split_angle < PI
+    let do_split_all = do_split_angle && settings.split_angle < std.f32.EPSILON
+    let threshold = std.f32.cos(settings.split_angle + 0.000000175f32)
+    let face_normals = Vec.new<[f32; 3]>()
+    if do_split_angle && !do_split_all {
+        let fnorm = Vec.with_capacity<[f32; 3]>(face_count)
+        let fi = 0u64
+        while fi < face_count {
+            let start = face_offsets[fi].to_u64()
+            let end = face_offsets[fi + 1u64].to_u64()
+            let verts = Vec.with_capacity<u64>(end - start)
+            let k = start
+            while k < end {
+                verts.push(mesh.corner_verts[k].to_u64())
+                k += 1u64
+            }
+            let normal = match blender_face_normal(mesh.positions.view_of(), verts.view_of()) {
+                .Some(v) => v
+                .None => return .None
+            }
+            fnorm.push(normal)
+            fi += 1u64
+        }
+        face_normals = fnorm
+    }
+
+    let tagged = Vec.filled<bool>(edge_count, false)
+    let vertex_touched = Vec.filled<bool>(vertex_count, false)
+    let edge = 0u64
+    while edge < edge_count {
+        let loops = edge_loops[edge]
+        if loops.is_empty() {
+            edge += 1u64
+            continue
+        }
+        let angle = if do_split_angle && loops.len() >= 2u64 {
+            if loops.len() >= 3u64 || do_split_all {
+                true
+            } else {
+                let a = loops[0u64]
+                let b = loops[1u64]
+                if a >= face_of_corner.len() || b >= face_of_corner.len() {
+                    return .None
+                }
+                let fa = face_of_corner[a]
+                let fb = face_of_corner[b]
+                if fa >= face_normals.len() || fb >= face_normals.len() {
+                    return .None
+                }
+                dot(face_normals[fa], face_normals[fb]) < threshold
+            }
+        } else {
+            false
+        }
+        let flag = settings.from_flag
+            && edge < mesh.sharp_edge.len()
+            && mesh.sharp_edge[edge]
+        if angle || flag {
+            tagged[edge] = true
+            let li = 0u64
+            while li < loops.len() {
+                let corner = loops[li]
+                vertex_touched[mesh.corner_verts[corner].to_u64()] = true
+                vertex_touched[mesh.corner_verts[next_corner[corner]].to_u64()] = true
+                li += 1u64
+            }
+        }
+        edge += 1u64
+    }
+    let any_tagged = false
+    let ti = 0u64
+    while ti < tagged.len() {
+        if tagged[ti] {
+            any_tagged = true
+            break
+        }
+        ti += 1u64
+    }
+    if !any_tagged {
+        return .Some(mesh.clone())
+    }
+
+    // BM_mesh_edgesplit with tag_only, literally. Tagged edges are visited
+    // in mesh order, v1 before v2. A visit first moves all but one loop of
+    // every tagged edge at the vertex onto new edges. It then walks the
+    // vertex's disk cycle: the fan found from the first remaining edge
+    // leaves on a new vertex, and the last fan keeps the original. Loops
+    // that still share both end points afterwards are spliced back.
+    let prev_corner = Vec.filled<u64>(corner_count, 0u64)
+    let pc = 0u64
+    while pc < corner_count {
+        prev_corner[next_corner[pc]] = pc
+        pc += 1u64
+    }
+    let edge_start = Vec.filled<u64>(vertex_count + 1u64, 0u64)
+    let corner_start = Vec.filled<u64>(vertex_count + 1u64, 0u64)
+    let esi = 0u64
+    while esi < mesh.edges.len() {
+        let e = mesh.edges[esi]
+        edge_start[e[0].to_u64() + 1u64] += 1u64
+        if e[0] != e[1] {
+            edge_start[e[1].to_u64() + 1u64] += 1u64
+        }
+        esi += 1u64
+    }
+    let csi = 0u64
+    while csi < mesh.corner_verts.len() {
+        corner_start[mesh.corner_verts[csi].to_u64() + 1u64] += 1u64
+        csi += 1u64
+    }
+    let vi = 0u64
+    while vi < vertex_count {
+        edge_start[vi + 1u64] += edge_start[vi]
+        corner_start[vi + 1u64] += corner_start[vi]
+        vi += 1u64
+    }
+    // A disk cycle lists the original edges in mesh order, then the new
+    // edges in creation order.
+    let incident = Vec.filled<u64>(edge_start[vertex_count], 0u64)
+    let around = Vec.filled<u64>(corner_count, 0u64)
+    let fill_e = edge_start.clone()
+    let mi = 0u64
+    while mi < mesh.edges.len() {
+        let e = mesh.edges[mi]
+        let side = 0u64
+        while side < 2u64 {
+            let vertex = e[side].to_u64()
+            if side == 0u64 || e[0] != e[1] {
+                incident[fill_e[vertex]] = mi
+                fill_e[vertex] += 1u64
+            }
+            side += 1u64
+        }
+        mi += 1u64
+    }
+    let fill_c = corner_start.clone()
+    let cj = 0u64
+    while cj < mesh.corner_verts.len() {
+        let vertex = mesh.corner_verts[cj].to_u64()
+        around[fill_c[vertex]] = cj
+        fill_c[vertex] += 1u64
+        cj += 1u64
+    }
+    // The radial cycle of an edge, ending at its first loop pointer. A
+    // holder below edge_count is an original edge, otherwise a new one.
+    let radial = Vec.with_capacity<std.VecDeque<u64>>(edge_count)
+    let ri = 0u64
+    while ri < edge_count {
+        let dq = std.VecDeque.new<u64>()
+        let k = 0u64
+        while k < edge_loops[ri].len() {
+            dq.push_back(edge_loops[ri][k])
+            k += 1u64
+        }
+        radial.push(move dq)
+        ri += 1u64
+    }
+    let holder = Vec.with_capacity<u64>(mesh.corner_edges.len())
+    let hi = 0u64
+    while hi < mesh.corner_edges.len() {
+        holder.push(mesh.corner_edges[hi].to_u64())
+        hi += 1u64
+    }
+    let created = Vec.new<DeCreated>()
+    // Blender's edge pool hands out the slot it freed last.
+    let slots = Vec.new<Option<u64>>()
+    let free = Vec.new<u64>()
+    let wire_ends = mesh.edges.clone()
+    let new_corner_verts = mesh.corner_verts.clone()
+    let vertices_orig = Vec.with_capacity<u64>(vertex_count)
+    let oi = 0u64
+    while oi < vertex_count {
+        vertices_orig.push(oi)
+        oi += 1u64
+    }
+    let groups = Vec.new<DeGroup>()
+    let seen = Map.new<u64, u64>()
+    // New edges that came to carry more than one loop, filed under both
+    // end points of their source edge.
+    let shared = Vec.with_capacity<Vec<u64>>(vertex_count)
+    let shi = 0u64
+    while shi < vertex_count {
+        shared.push(Vec.new<u64>())
+        shi += 1u64
+    }
+    let buckets = Vec.new<Vec<u64>>()
+    let pairs = Map.new<ba_core.U64Pair, u64>()
+    let index = 0u64
+    while index < mesh.edges.len() {
+        if !tagged[index] {
+            index += 1u64
+            continue
+        }
+        let e = mesh.edges[index]
+        let side = 0u64
+        while side < 2u64 {
+            let vertex = e[side].to_u64()
+            let touched = vertex_touched[vertex]
+            vertex_touched[vertex] = false
+            if !touched {
+                side += 1u64
+                continue
+            }
+            let e_start = edge_start[vertex]
+            let e_end = edge_start[vertex + 1u64]
+            let c_start = corner_start[vertex]
+            let c_end = corner_start[vertex + 1u64]
+            // A new edge copies the tag of its source and sits later in
+            // the disk cycle. It needs separating again when an earlier
+            // visit spliced several loops onto it.
+            let candidates = Vec.new<u64>()
+            let ek = e_start
+            while ek < e_end {
+                let other = incident[ek]
+                if tagged[other] {
+                    candidates.push(other)
+                }
+                ek += 1u64
+            }
+            let again_taken: Vec<u64> = std.mem.take(mut shared[vertex])
+            let again = Vec.with_capacity<u64>(again_taken.len())
+            let ak = 0u64
+            while ak < again_taken.len() {
+                let id = again_taken[ak]
+                if created[id].loops.len() >= 2u64 {
+                    again.push(id)
+                }
+                ak += 1u64
+            }
+            again.sort_unstable()
+            again.dedup()
+            let ak2 = 0u64
+            while ak2 < again.len() {
+                candidates.push(again[ak2])
+                ak2 += 1u64
+            }
+            let lists = Vec.new<Vec<u64>>()
+            let cand_i = 0u64
+            while cand_i < candidates.len() {
+                let other = candidates[cand_i]
+                let source = if other < edge_count {
+                    other
+                } else {
+                    created[other - edge_count].source
+                }
+                let list = Vec.new<u64>()
+                list.push(other)
+                loop {
+                    let ring_len = if other < edge_count {
+                        radial[other].len()
+                    } else {
+                        created[other - edge_count].loops.len()
+                    }
+                    if ring_len < 2u64 {
+                        break
+                    }
+                    let moved = if other < edge_count {
+                        let popped = match radial[other].pop_back() {
+                            .Some(v) => v
+                            .None => return .None
+                        }
+                        let front = match radial[other].pop_front() {
+                            .Some(v) => v
+                            .None => return .None
+                        }
+                        radial[other].push_back(front)
+                        popped
+                    } else {
+                        let popped = match created[other - edge_count].loops.pop_back() {
+                            .Some(v) => v
+                            .None => return .None
+                        }
+                        let front = match created[other - edge_count].loops.pop_front() {
+                            .Some(v) => v
+                            .None => return .None
+                        }
+                        created[other - edge_count].loops.push_back(front)
+                        popped
+                    }
+                    let id = created.len()
+                    holder[moved] = edge_count + id
+                    let slot = match free.try_pop() {
+                        .Some(s) => s
+                        .None => {
+                            slots.push(.None)
+                            slots.len() - 1u64
+                        }
+                    }
+                    slots[slot] = .Some(id)
+                    let new_ring = std.VecDeque.new<u64>()
+                    new_ring.push_back(moved)
+                    created.push(DeCreated { source: source, loops: new_ring, slot: slot })
+                    list.push(edge_count + id)
+                }
+                if list.len() > 1u64 {
+                    // Blender prepends each new edge behind the first.
+                    let rev = Vec.with_capacity<u64>(list.len())
+                    rev.push(list[0u64])
+                    let rk = list.len()
+                    while rk > 1u64 {
+                        rk -= 1u64
+                        rev.push(list[rk])
+                    }
+                    lists.push(rev)
+                }
+                cand_i += 1u64
+            }
+            // Fans are the corners joined through a shared edge. Each is
+            // found from its first edge in the disk cycle.
+            let corners_len = c_end - c_start
+            let parent = Vec.with_capacity<u64>(corners_len)
+            let pi = 0u64
+            while pi < corners_len {
+                parent.push(pi)
+                pi += 1u64
+            }
+            // Clearing a map costs its capacity, so one large fan must not
+            // tax every later vertex.
+            let cap_base = if corners_len > 16u64 { corners_len } else { 16u64 }
+            if seen.capacity() > 4u64 * cap_base {
+                seen = Map.new<u64, u64>()
+            } else {
+                seen.clear()
+            }
+            let i = 0u64
+            while i < corners_len {
+                let corner = around[c_start + i]
+                let edges_two = [holder[corner], holder[prev_corner[corner]]]
+                let t = 0u64
+                while t < 2u64 {
+                    let edge_h = edges_two[t]
+                    match seen.lookup(edge_h) {
+                        .Some(j) => {
+                            let a = fan_root(mut parent, i)
+                            let b = fan_root(mut parent, j)
+                            let mx = if a > b { a } else { b }
+                            let mn = if a < b { a } else { b }
+                            parent[mx] = mn
+                        }
+                        .None => {
+                            seen.insert(edge_h, i)
+                        }
+                    }
+                    t += 1u64
+                }
+                i += 1u64
+            }
+            groups.clear()
+            let group_of = Vec.filled<u64>(corners_len, std.u64.MAX)
+            let gi = 0u64
+            while gi < corners_len {
+                let corner = around[c_start + gi]
+                let root = fan_root(mut parent, gi)
+                let h1 = holder[corner]
+                let h2 = holder[prev_corner[corner]]
+                let key = if h1 < h2 { h1 } else { h2 }
+                if group_of[root] == std.u64.MAX {
+                    group_of[root] = groups.len()
+                    groups.push(DeGroup { key: key, root: root, wire: std.u64.MAX })
+                } else {
+                    let idx = group_of[root]
+                    let old_key = groups[idx].key
+                    groups[idx].key = if key < old_key { key } else { old_key }
+                }
+                gi += 1u64
+            }
+            // An edge without faces is a fan of its own.
+            let ek2 = e_start
+            while ek2 < e_end {
+                let other = incident[ek2]
+                if radial[other].is_empty() {
+                    groups.push(DeGroup { key: other, root: std.u64.MAX, wire: other })
+                }
+                ek2 += 1u64
+            }
+            groups.sort_by { a, b => a.key.cmp(b.key).then(a.root.cmp(b.root)).then(a.wire.cmp(b.wire)) }
+            let copy = Vec.filled<i32>(corners_len, -1i32)
+            let ggi = 0u64
+            while ggi + 1u64 < groups.len() {
+                let grp = groups[ggi]
+                let id = vertices_orig.len()
+                if id >= 2147483647u64 {
+                    return .None
+                }
+                vertices_orig.push(vertex)
+                if grp.wire == std.u64.MAX {
+                    copy[grp.root] = id.to_i32()
+                } else {
+                    let wire = grp.wire
+                    let found = false
+                    let ws = 0u64
+                    while ws < 2u64 {
+                        if wire_ends[wire][ws].to_u64() == vertex {
+                            wire_ends[wire][ws] = id.to_i32()
+                            found = true
+                            break
+                        }
+                        ws += 1u64
+                    }
+                    if !found {
+                        return .None
+                    }
+                }
+                ggi += 1u64
+            }
+            let ci2 = 0u64
+            while ci2 < corners_len {
+                let corner = around[c_start + ci2]
+                let root = fan_root(mut parent, ci2)
+                let id = copy[root]
+                if id >= 0i32 {
+                    new_corner_verts[corner] = id
+                }
+                ci2 += 1u64
+            }
+            // Blender prepends each list, so the last edge is cleaned first.
+            // Edges with the same end points join the first of them, one
+            // set of end points after another in the order first met.
+            let li = lists.len()
+            while li > 0u64 {
+                li -= 1u64
+                let list = lists[li]
+                let cap_base2 = if list.len() > 16u64 { list.len() } else { 16u64 }
+                if pairs.capacity() > 4u64 * cap_base2 {
+                    pairs = Map.new<ba_core.U64Pair, u64>()
+                } else {
+                    pairs.clear()
+                }
+                let used = 0u64
+                let lei = 0u64
+                while lei < list.len() {
+                    let edge_l = list[lei]
+                    let front_opt: Option<u64> = if edge_l < edge_count {
+                        de_front(mut radial[edge_l])
+                    } else {
+                        de_front(mut created[edge_l - edge_count].loops)
+                    }
+                    let .Some(front) = front_opt else { return .None }
+                    let ends_pair = de_ends_from_front(
+                        front,
+                        vertex,
+                        new_corner_verts.view_of(),
+                        next_corner.view_of(),
+                        mesh.corner_verts.view_of(),
+                    )
+                    let pair_key = ba_core.U64Pair {
+                        a: ends_pair[0].to_u32().to_u64(),
+                        b: ends_pair[1].to_u32().to_u64(),
+                    }
+                    let at = match pairs.lookup(pair_key) {
+                        .Some(v) => v
+                        .None => {
+                            pairs.insert(pair_key, used)
+                            used
+                        }
+                    }
+                    if at == used {
+                        if buckets.len() == used {
+                            buckets.push(Vec.new<u64>())
+                        }
+                        buckets[used].clear()
+                        used += 1u64
+                    }
+                    buckets[at].push(edge_l)
+                    lei += 1u64
+                }
+                let bi = 0u64
+                while bi < used {
+                    let bucket = buckets[bi]
+                    let target = bucket[0u64]
+                    let bj = 1u64
+                    while bj < bucket.len() {
+                        let edge_b = bucket[bj]
+                        let source = edge_b - edge_count
+                        let loops = std.mem.take(mut created[source].loops)
+                        slots[created[source].slot] = .None
+                        free.push(created[source].slot)
+                        if target < edge_count {
+                            loop {
+                                match loops.pop_front() {
+                                    .Some(corner) => {
+                                        holder[corner] = target
+                                        radial[target].push_back(corner)
+                                    }
+                                    .None => break
+                                }
+                            }
+                        } else {
+                            let tgt = target - edge_count
+                            let src_edge = created[tgt].source
+                            loop {
+                                match loops.pop_front() {
+                                    .Some(corner) => {
+                                        holder[corner] = target
+                                        created[tgt].loops.push_back(corner)
+                                    }
+                                    .None => break
+                                }
+                            }
+                            let mesh_e = mesh.edges[src_edge]
+                            let side2 = 0u64
+                            while side2 < 2u64 {
+                                shared[mesh_e[side2].to_u64()].push(tgt)
+                                side2 += 1u64
+                            }
+                        }
+                        bj += 1u64
+                    }
+                    bi += 1u64
+                }
+            }
+            side += 1u64
+        }
+        index += 1u64
+    }
+
+    let total = edge_count + created.len()
+    let new_edges = Vec.with_capacity<[i32; 2]>(total)
+    let edge_source = Vec.with_capacity<u64>(total)
+    let new_sharp = Vec.with_capacity<bool>(total)
+    let edge_index = Vec.filled<u64>(created.len(), 0u64)
+    let source = 0u64
+    while source < edge_count {
+        let stored = mesh.edges[source][0u64].to_u64()
+        let front_opt = de_front(mut radial[source])
+        let points = match front_opt {
+            .Some(front) => {
+                let p = de_ends_from_front(
+                    front,
+                    stored,
+                    new_corner_verts.view_of(),
+                    next_corner.view_of(),
+                    mesh.corner_verts.view_of(),
+                )
+                if p[0] != p[1] {
+                    p
+                } else {
+                    return .None
+                }
+            }
+            .None => wire_ends[source]
+        }
+        new_edges.push(points)
+        edge_source.push(source)
+        new_sharp.push(if source < mesh.sharp_edge.len() {
+            mesh.sharp_edge[source]
+        } else {
+            false
+        })
+        source += 1u64
+    }
+    let sidx = 0u64
+    while sidx < slots.len() {
+        if slots[sidx] is .Some(id) {
+            let source_s = created[id].source
+            let stored = mesh.edges[source_s][0u64].to_u64()
+            let front_opt = de_front(mut created[id].loops)
+            let .Some(front) = front_opt else { return .None }
+            let p = de_ends_from_front(
+                front,
+                stored,
+                new_corner_verts.view_of(),
+                next_corner.view_of(),
+                mesh.corner_verts.view_of(),
+            )
+            if p[0] == p[1] {
+                return .None
+            }
+            edge_index[id] = new_edges.len()
+            new_edges.push(p)
+            edge_source.push(source_s)
+            new_sharp.push(if source_s < mesh.sharp_edge.len() {
+                mesh.sharp_edge[source_s]
+            } else {
+                false
+            })
+        }
+        sidx += 1u64
+    }
+    let new_corner_edges = Vec.with_capacity<i32>(holder.len())
+    let hi2 = 0u64
+    while hi2 < holder.len() {
+        let e = holder[hi2]
+        if e < edge_count {
+            new_corner_edges.push(e.to_i32())
+        } else {
+            new_corner_edges.push(edge_index[e - edge_count].to_i32())
+        }
+        hi2 += 1u64
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(vertices_orig.len())
+    let pli = 0u64
+    while pli < vertices_orig.len() {
+        positions.push(mesh.positions[vertices_orig[pli]])
+        pli += 1u64
+    }
+    let old = [vertex_count, edge_count, face_count, corner_count]
+    let uv_maps = match remap_float2_layers(
+        mesh.uv_maps.view_of(),
+        old,
+        vertices_orig.view_of(),
+        edge_source.view_of(),
+    ) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let float2_attributes = match remap_float2_layers(
+        mesh.float2_attributes.view_of(),
+        old,
+        vertices_orig.view_of(),
+        edge_source.view_of(),
+    ) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let colors = match remap_colors(
+        mesh.colors.view_of(),
+        old,
+        vertices_orig.view_of(),
+        edge_source.view_of(),
+    ) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    if !mesh.weights.is_empty() {
+        if mesh.weights.len() != vertex_count {
+            return .None
+        }
+        let wi = 0u64
+        while wi < vertices_orig.len() {
+            weights.push(mesh.weights[vertices_orig[wi]].clone())
+            wi += 1u64
+        }
+    }
+    let custom_normals: Option<ba_blend.CustomNormals> = .None
+    if mesh.custom_normals is .Some(custom) {
+        let remapped = match remap_custom_normals(
+            custom,
+            old,
+            vertices_orig.view_of(),
+            edge_source.view_of(),
+        ) {
+            .Some(v) => v
+            .None => return .None
+        }
+        custom_normals = .Some(remapped)
+    }
+    let normals = Vec.new<[f32; 3]>()
+    let use_custom_normals = false
+    if custom_normals is .Some(cn) {
+        match cn {
+            .Float { domain, values } => {
+                if domain == ba_blend.MeshDomain.Point {
+                    let nv = Vec.with_capacity<[f32; 3]>(values.len())
+                    let vi = 0u64
+                    while vi < values.len() {
+                        nv.push(values[vi])
+                        vi += 1u64
+                    }
+                    normals = nv
+                    use_custom_normals = true
+                }
+            }
+            .Encoded { domain: _, values: _ } => {}
+        }
+    }
+    if !use_custom_normals {
+        normals = match vertex_normals(
+            positions.view_of(),
+            new_corner_verts.view_of(),
+            mesh.face_offsets.view_of(),
+        ) {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+
+    .Some(ba_blend.Mesh {
+        old: mesh.old
+        name: mesh.name.clone()
+        positions: positions
+        edges: new_edges
+        corner_verts: new_corner_verts
+        corner_edges: new_corner_edges
+        face_offsets: mesh.face_offsets.clone()
+        uvs: mesh.uvs.clone()
+        active_uv_index: mesh.active_uv_index
+        uv_maps: uv_maps
+        float2_attributes: float2_attributes
+        material_indices: mesh.material_indices.clone()
+        sharp_face: mesh.sharp_face.clone()
+        sharp_edge: new_sharp
+        vertex_groups: mesh.vertex_groups.clone()
+        weights: weights
+        custom_normals: custom_normals
+        normals: normals
+        colors: colors
+    })
+}
+
+priv fn remap_values<T: std.Clone>(
+    values: [T],
+    domain: ba_blend.MeshDomain,
+    old: [u64; 4],
+    vertices_orig: [u64],
+    edge_source: [u64],
+) -> Option<Vec<T>> {
+    let points = old[0u64]
+    let edges = old[1u64]
+    let faces = old[2u64]
+    let corners = old[3u64]
+    match domain {
+        .Point => {
+            if values.len() != points {
+                return .None
+            }
+            let out = Vec.with_capacity<T>(vertices_orig.len())
+            let i = 0u64
+            while i < vertices_orig.len() {
+                out.push(values[vertices_orig[i]].clone())
+                i += 1u64
+            }
+            .Some(out)
+        }
+        .Edge => {
+            if values.len() != edges {
+                return .None
+            }
+            let out = Vec.with_capacity<T>(edge_source.len())
+            let i = 0u64
+            while i < edge_source.len() {
+                out.push(values[edge_source[i]].clone())
+                i += 1u64
+            }
+            .Some(out)
+        }
+        .Face => {
+            if values.len() != faces {
+                return .None
+            }
+            .Some(values.to_vec())
+        }
+        .Corner => {
+            if values.len() != corners {
+                return .None
+            }
+            .Some(values.to_vec())
+        }
+        .Other => .None
+    }
+}
+
+priv fn remap_float2_layers(
+    layers: [ba_blend.Float2Attribute],
+    old: [u64; 4],
+    vertices_orig: [u64],
+    edge_source: [u64],
+) -> Option<Vec<ba_blend.Float2Attribute>> {
+    let out = Vec.with_capacity<ba_blend.Float2Attribute>(layers.len())
+    let li = 0u64
+    while li < layers.len() {
+        let layer = layers[li]
+        let values = match remap_values(
+            layer.values.view_of(),
+            layer.domain,
+            old,
+            vertices_orig,
+            edge_source,
+        ) {
+            .Some(v) => v
+            .None => return .None
+        }
+        out.push(ba_blend.Float2Attribute {
+            name: layer.name.clone()
+            domain: layer.domain
+            values: values
+        })
+        li += 1u64
+    }
+    .Some(out)
+}
+
+priv fn remap_colors(
+    layers: [ba_blend.ColorAttribute],
+    old: [u64; 4],
+    vertices_orig: [u64],
+    edge_source: [u64],
+) -> Option<Vec<ba_blend.ColorAttribute>> {
+    let out = Vec.with_capacity<ba_blend.ColorAttribute>(layers.len())
+    let li = 0u64
+    while li < layers.len() {
+        let layer = layers[li]
+        let values = match remap_values(
+            layer.values.view_of(),
+            layer.domain,
+            old,
+            vertices_orig,
+            edge_source,
+        ) {
+            .Some(v) => v
+            .None => return .None
+        }
+        out.push(ba_blend.ColorAttribute {
+            name: layer.name.clone()
+            domain: layer.domain
+            values: values
+        })
+        li += 1u64
+    }
+    .Some(out)
+}
+
+priv fn remap_custom_normals(
+    custom: ba_blend.CustomNormals,
+    old: [u64; 4],
+    vertices_orig: [u64],
+    edge_source: [u64],
+) -> Option<ba_blend.CustomNormals> {
+    match custom {
+        .Float { domain, values } => {
+            let remapped = match remap_values(
+                values.view_of(),
+                domain,
+                old,
+                vertices_orig,
+                edge_source,
+            ) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some(ba_blend.CustomNormals.Float { domain: domain, values: remapped })
+        }
+        .Encoded { domain, values } => {
+            let remapped = match remap_values(
+                values.view_of(),
+                domain,
+                old,
+                vertices_orig,
+                edge_source,
+            ) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some(ba_blend.CustomNormals.Encoded { domain: domain, values: remapped })
+        }
+    }
+}
+
+priv fn deform(mesh: ba_blend.Mesh, settings: SimpleDeform) -> Option<ba_blend.Mesh> {
+    if mesh.positions.is_empty() {
+        return .Some(mesh.clone())
+    }
+    if de_positions_bad(mesh.positions.view_of()) {
+        return .None
+    }
+    let mode = settings.mode
+    let deform_axis = settings.deform_axis
+    if deform_axis > 2u64 {
+        return .None
+    }
+    let lock_axis = if mode == BEND { 0i64 } else { settings.lock_axis }
+    if mode != BEND {
+        lock_axis = lock_axis & ~(1i64 << deform_axis.to_i64())
+    }
+    let limit_axis = if mode == BEND {
+        if deform_axis == 0u64 || deform_axis == 1u64 { 2u64 } else { 0u64 }
+    } else {
+        deform_axis
+    }
+    let lower = std.f32.MAX
+    let upper = -std.f32.MAX
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let value = mesh.positions[pi][limit_axis]
+        lower = std.f32.min(lower, value)
+        upper = std.f32.max(upper, value)
+        pi += 1u64
+    }
+    let limit0 = std.f32.clamp(settings.limits[0u64], 0.0f32, 1.0f32)
+    limit0 = std.f32.min(limit0, settings.limits[1u64])
+    let lower_limit = lower + (upper - lower) * limit0
+    let upper_limit = lower + (upper - lower) * settings.limits[1u64]
+    let factor = settings.factor / std.f32.max(upper_limit - lower_limit, std.f32.EPSILON)
+    if !std.f32.is_finite(factor) {
+        return .None
+    }
+    if mode == BEND && std.f32.abs(factor) < BEND_EPS {
+        return .Some(mesh.clone())
+    }
+    let map: [u64; 3] = if mode == BEND {
+        [0u64, 1u64, 2u64]
+    } else if deform_axis == 0u64 {
+        [1u64, 2u64, 0u64]
+    } else if deform_axis == 1u64 {
+        [2u64, 0u64, 1u64]
+    } else {
+        [0u64, 1u64, 2u64]
+    }
+    let limits = [lower_limit, upper_limit]
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let pj = 0u64
+    while pj < mesh.positions.len() {
+        let co = [mesh.positions[pj][0u64], mesh.positions[pj][1u64], mesh.positions[pj][2u64]]
+        let dcut = [0.0f32, 0.0f32, 0.0f32]
+        if (lock_axis & 1i64) != 0i64 {
+            axis_limit(0u64, [0.0f32, 0.0f32], mut co, mut dcut)
+        }
+        if (lock_axis & 2i64) != 0i64 {
+            axis_limit(1u64, [0.0f32, 0.0f32], mut co, mut dcut)
+        }
+        if (lock_axis & 4i64) != 0i64 {
+            axis_limit(2u64, [0.0f32, 0.0f32], mut co, mut dcut)
+        }
+        axis_limit(limit_axis, limits, mut co, mut dcut)
+        let mapped = [co[map[0u64]], co[map[1u64]], co[map[2u64]]]
+        let cut = [dcut[map[0u64]], dcut[map[1u64]], dcut[map[2u64]]]
+        if mode == TWIST {
+            deform_twist(factor, cut, mut mapped)
+        } else if mode == BEND {
+            deform_bend(factor, deform_axis, cut, mut mapped)
+        } else if mode == TAPER {
+            deform_taper(factor, cut, mut mapped)
+        } else if mode == STRETCH {
+            deform_stretch(factor, cut, mut mapped)
+        } else {
+            return .None
+        }
+        let out = [0.0f32, 0.0f32, 0.0f32]
+        out[map[0u64]] = mapped[0u64]
+        out[map[1u64]] = mapped[1u64]
+        out[map[2u64]] = mapped[2u64]
+        if !std.f32.is_finite(out[0u64])
+            || !std.f32.is_finite(out[1u64])
+            || !std.f32.is_finite(out[2u64])
+        {
+            return .None
+        }
+        positions.push(out)
+        pj += 1u64
+    }
+    let out = mesh.clone()
+    out.positions = positions
+    out.custom_normals = .None
+    out.normals = match vertex_normals(
+        out.positions.view_of(),
+        out.corner_verts.view_of(),
+        out.face_offsets.view_of(),
+    ) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(out)
+}
+
+priv fn axis_limit(axis: u64, limits: [f32; 2], mut co: [f32; 3], mut dcut: [f32; 3]) {
+    let value = std.f32.min(std.f32.max(co[axis], limits[0u64]), limits[1u64])
+    dcut[axis] = co[axis] - value
+    co[axis] = value
+}
+
+priv fn deform_taper(factor: f32, dcut: [f32; 3], mut co: [f32; 3]) {
+    let x = co[0u64]
+    let y = co[1u64]
+    let z = co[2u64]
+    let scale = z * factor
+    co[0u64] = x + x * scale
+    co[1u64] = y + y * scale
+    co[2u64] = z
+    add3(mut co, dcut)
+}
+
+priv fn deform_stretch(factor: f32, dcut: [f32; 3], mut co: [f32; 3]) {
+    let x = co[0u64]
+    let y = co[1u64]
+    let z = co[2u64]
+    let scale = z * z * factor - factor + 1.0f32
+    co[0u64] = x * scale
+    co[1u64] = y * scale
+    co[2u64] = z * (1.0f32 + factor)
+    add3(mut co, dcut)
+}
+
+priv fn deform_twist(factor: f32, dcut: [f32; 3], mut co: [f32; 3]) {
+    let x = co[0u64]
+    let y = co[1u64]
+    let z = co[2u64]
+    let theta = z * factor
+    let sint = std.f32.sin(theta)
+    let cost = std.f32.cos(theta)
+    co[0u64] = x * cost - y * sint
+    co[1u64] = x * sint + y * cost
+    co[2u64] = z
+    add3(mut co, dcut)
+}
+
+priv fn deform_bend(factor: f32, axis: u64, dcut: [f32; 3], mut co: [f32; 3]) {
+    let x = co[0u64]
+    let y = co[1u64]
+    let z = co[2u64]
+    let theta = if axis == 0u64 || axis == 1u64 { z * factor } else { x * factor }
+    let sint = std.f32.sin(theta)
+    let cost = std.f32.cos(theta)
+    if axis == 0u64 {
+        co[0u64] = x
+        co[1u64] = y * cost + (1.0f32 - cost) / factor
+        co[2u64] = -(y - 1.0f32 / factor) * sint
+        co[0u64] = co[0u64] + dcut[0u64]
+        co[1u64] = co[1u64] + sint * dcut[2u64]
+        co[2u64] = co[2u64] + cost * dcut[2u64]
+    } else if axis == 1u64 {
+        co[0u64] = x * cost + (1.0f32 - cost) / factor
+        co[1u64] = y
+        co[2u64] = -(x - 1.0f32 / factor) * sint
+        co[0u64] = co[0u64] + sint * dcut[2u64]
+        co[1u64] = co[1u64] + dcut[1u64]
+        co[2u64] = co[2u64] + cost * dcut[2u64]
+    } else {
+        co[0u64] = -(y - 1.0f32 / factor) * sint
+        co[1u64] = y * cost + (1.0f32 - cost) / factor
+        co[2u64] = z
+        co[0u64] = co[0u64] + cost * dcut[0u64]
+        co[1u64] = co[1u64] + sint * dcut[0u64]
+        co[2u64] = co[2u64] + dcut[2u64]
+    }
+}
+
+priv fn add3(mut co: [f32; 3], dcut: [f32; 3]) {
+    let i = 0u64
+    while i < 3u64 {
+        co[i] += dcut[i]
+        i += 1u64
+    }
+}
+
+priv fn blender_face_normal(positions: [[f32; 3]], verts: [u64]) -> Option<[f32; 3]> {
+    let normal = [0.0f32, 0.0f32, 0.0f32]
+    if verts.len() == 3u64 {
+        if verts[0u64] >= positions.len()
+            || verts[1u64] >= positions.len()
+            || verts[2u64] >= positions.len()
+        {
+            return .None
+        }
+        let v1 = positions[verts[0u64]]
+        let v2 = positions[verts[1u64]]
+        let v3 = positions[verts[2u64]]
+        let n1 = sub(v1, v2)
+        let n2 = sub(v2, v3)
+        normal = cross(n1, n2)
+    } else if verts.len() == 4u64 {
+        if verts[0u64] >= positions.len()
+            || verts[1u64] >= positions.len()
+            || verts[2u64] >= positions.len()
+            || verts[3u64] >= positions.len()
+        {
+            return .None
+        }
+        let v1 = positions[verts[0u64]]
+        let v2 = positions[verts[1u64]]
+        let v3 = positions[verts[2u64]]
+        let v4 = positions[verts[3u64]]
+        normal = cross(sub(v1, v3), sub(v2, v4))
+    } else {
+        if verts.len() == 0u64 {
+            return .None
+        }
+        let last = verts[verts.len() - 1u64]
+        if last >= positions.len() {
+            return .None
+        }
+        let a = positions[last]
+        let vi = 0u64
+        while vi < verts.len() {
+            let vidx = verts[vi]
+            if vidx >= positions.len() {
+                return .None
+            }
+            let b = positions[vidx]
+            normal[0u64] += (a[1u64] - b[1u64]) * (a[2u64] + b[2u64])
+            normal[1u64] += (a[2u64] - b[2u64]) * (a[0u64] + b[0u64])
+            normal[2u64] += (a[0u64] - b[0u64]) * (a[1u64] + b[1u64])
+            a = b
+            vi += 1u64
+        }
+    }
+    .Some(normalize(normal))
+}
+
+priv fn vertex_normals(
+    positions: [[f32; 3]],
+    corner_verts: [i32],
+    face_offsets: [i32],
+) -> Option<Vec<[f32; 3]>> {
+    if face_offsets.is_empty() {
+        if !corner_verts.is_empty() {
+            return .None
+        }
+        let out = Vec.with_capacity<[f32; 3]>(positions.len())
+        let i = 0u64
+        while i < positions.len() {
+            out.push(normalize(positions[i]))
+            i += 1u64
+        }
+        return .Some(out)
+    }
+    if face_offsets[0u64] != 0i32
+        || face_offsets[face_offsets.len() - 1u64].to_u64() != corner_verts.len()
+    {
+        return .None
+    }
+    let ci = 0u64
+    while ci < corner_verts.len() {
+        let vertex = corner_verts[ci]
+        if vertex < 0i32 || vertex.to_u64() >= positions.len() {
+            return .None
+        }
+        ci += 1u64
+    }
+    let sums = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    let used = Vec.filled<bool>(positions.len(), false)
+    let fi = 0u64
+    while fi + 1u64 < face_offsets.len() {
+        let start = face_offsets[fi].to_u64()
+        let end = face_offsets[fi + 1u64].to_u64()
+        if end < start || end - start < 3u64 {
+            return .None
+        }
+        let verts = corner_verts[start..end]
+        let normal = match polygon_normal(positions, verts) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let i = 0u64
+        while i < verts.len() {
+            let vertex = verts[i]
+            let index = vertex.to_u64()
+            let p = positions[index]
+            let prev = positions[verts[(i + verts.len() - 1u64) % verts.len()].to_u64()]
+            let next = positions[verts[(i + 1u64) % verts.len()].to_u64()]
+            let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))))
+            used[index] = true
+            let k = 0u64
+            while k < 3u64 {
+                sums[index][k] += normal[k] * angle
+                k += 1u64
+            }
+            i += 1u64
+        }
+        fi += 1u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(positions.len())
+    let index = 0u64
+    while index < positions.len() {
+        let sum = sums[index]
+        let normal = if used[index] {
+            normalize(sum)
+        } else {
+            normalize(positions[index])
+        }
+        if dot(normal, normal) > 0.0f32 {
+            out.push(normal)
+        } else {
+            out.push([0.0f32, 0.0f32, 1.0f32])
+        }
+        index += 1u64
+    }
+    .Some(out)
+}
+
+priv fn polygon_normal(positions: [[f32; 3]], verts: [i32]) -> Option<[f32; 3]> {
+    if verts.len() == 0u64 {
+        return .None
+    }
+    let normal = [0.0f32, 0.0f32, 0.0f32]
+    let last = verts[verts.len() - 1u64].to_u64()
+    if last >= positions.len() {
+        return .None
+    }
+    let a = positions[last]
+    let vi = 0u64
+    while vi < verts.len() {
+        let vidx = verts[vi].to_u64()
+        if vidx >= positions.len() {
+            return .None
+        }
+        let b = positions[vidx]
+        normal[0u64] += (a[1u64] - b[1u64]) * (a[2u64] + b[2u64])
+        normal[1u64] += (a[2u64] - b[2u64]) * (a[0u64] + b[0u64])
+        normal[2u64] += (a[0u64] - b[0u64]) * (a[1u64] + b[1u64])
+        a = b
+        vi += 1u64
+    }
+    let d = dot(normal, normal)
+    if d > 1.0e-35f32 && std.f32.is_finite(d) {
+        let scale = 1.0f32 / std.f32.sqrt(d)
+        let result = [normal[0u64] * scale, normal[1u64] * scale, normal[2u64] * scale]
+        if std.f32.is_finite(result[0u64])
+            && std.f32.is_finite(result[1u64])
+            && std.f32.is_finite(result[2u64])
+        {
+            return .Some(result)
+        }
+    }
+    .Some([0.0f32, 0.0f32, 1.0f32])
+}
+
+priv fn corner_angle(dot_v: f32) -> f32 {
+    let m = 1.0f32 - (1.0f32 - std.f32.min(std.f32.abs(dot_v), 1.0f32))
+    let angle = std.f32.sqrt(1.0f32 - m)
+        * (std.f32.HALF_PI + m * (-0.213_300_99f32 + m * (0.077_980_48f32 - m * 0.021_640_95f32)))
+    if dot_v < 0.0f32 {
+        PI - angle
+    } else {
+        angle
+    }
+}
+
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64]
+        a[2u64] * b[0u64] - a[0u64] * b[2u64]
+        a[0u64] * b[1u64] - a[1u64] * b[0u64]
+    ]
+}
+
+priv fn normalize(vector: [f32; 3]) -> [f32; 3] {
+    let length = std.f32.sqrt(dot(vector, vector))
+    if length > 0.0f32 && std.f32.is_finite(length) {
+        return [vector[0u64] / length, vector[1u64] / length, vector[2u64] / length]
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}

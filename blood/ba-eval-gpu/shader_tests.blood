@@ -1,0 +1,56 @@
+namespace ba_eval_gpu
+
+priv fn esh_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn esh_run_shader_sources() needs { std.sys.Env, std.sys.Fs } {
+    let sources: Vec<(str, str, str)> = try {
+        shader_sources()?
+    } catch {
+        Error { .. } => {
+            assert false
+            Vec.new<(str, str, str)>()
+        }
+    }
+    assert sources.len() == 10u64
+    if std.sys.Env.var("BAKU_EMIT_SLANG_DIR") is .Some(dir) {
+        if dir.len() > 0u64 {
+            let made = try {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert made
+            let flavor = std.path.host_flavor()
+            for entry in sources {
+                let (kernel, slang, _expected) = entry
+                let base = "eval__${kernel}"
+                esh_write_text(std.path.join_in(flavor, dir, "${base}.slang"), slang)
+                esh_write_text(std.path.join_in(flavor, dir, "${base}.hash"), blake3_hex(slang))
+            }
+            return
+        }
+    }
+    for entry in sources {
+        let (kernel, slang, hash) = entry
+        assert kernel.len() > 0u64
+        assert slang.len() > 0u64
+        assert hash.len() == 64u64
+        assert blake3_hex(slang) == hash
+    }
+}
+
+test "shader_sources freshness and emitter for ba_eval_gpu" {
+    provide { std.sys.Host } {
+        esh_run_shader_sources()
+    }
+}

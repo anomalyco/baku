@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.session
+
+priv fn round_ms(x: f64) -> f64 {
+    std.f64.round(x * 1000.0f64) / 1000.0f64
+}
+
+/// Note that the session last finished work for a client: a command ran on the actor
+/// or a job finished. The daemon's idle shutdown and `idle_seconds` measure from here.
+pub fn mark_work(mut state: ba_commands.state.SessionState) needs { std.sys.Clock } {
+    state.last_work_ns = std.sys.Clock.now()
+}
+
+/// Work started for a client: a command or a job. `idle_seconds` reads 0 for as
+/// long as it runs, and after it finishes the idle window starts at that moment.
+pub fn work_started(mut state: ba_commands.state.SessionState) needs { std.sys.Clock } {
+    state.work_depth = std.u64.saturating_add(state.work_depth, 1u64)
+}
+
+/// The work `work_started` announced finished.
+pub fn work_finished(mut state: ba_commands.state.SessionState) needs { std.sys.Clock } {
+    mark_work(mut state)
+    state.work_depth = std.u64.saturating_sub(state.work_depth, 1u64)
+}
+
+/// Whether a command or job is currently running.
+pub fn working(state: ba_commands.state.SessionState) -> bool {
+    state.work_depth > 0u64
+}
+
+/// How long this session has been idle: no command and no job since then, and 0 while
+/// one is running. Rounded to milliseconds like `uptime_s`.
+pub fn idle_seconds(state: ba_commands.state.SessionState) -> f64 needs { std.sys.Clock } {
+    if state.work_depth > 0u64 {
+        return 0.0f64
+    }
+    let now: u64 = std.sys.Clock.now()
+    let elapsed_ns: u64 = now.saturating_sub(state.last_work_ns)
+    let secs: f64 = elapsed_ns.to_f64() / 1000000000.0f64
+    round_ms(secs)
+}
+
+/// Record the network filesystem the runtime folder is on (None: a local one), for session.info.
+pub fn set_runtime_fs(mut state: ba_commands.state.SessionState, fs: Option<str>) {
+    state.runtime_fs = fs.clone()
+}
+
+/// The network filesystem recorded for the runtime folder, if it is one.
+pub fn runtime_fs(state: ba_commands.state.SessionState) -> Option<str> {
+    state.runtime_fs.clone()
+}
+
+/// Record where the cache moved when the primary location was not usable, for session.info.
+pub fn set_cache_fallback(mut state: ba_commands.state.SessionState, p: Option<str>) {
+    state.cache_fallback = p.clone()
+}
+
+/// The cache fallback recorded by `set_cache_fallback`.
+pub fn cache_fallback(state: ba_commands.state.SessionState) -> Option<str> {
+    state.cache_fallback.clone()
+}
+
+/// Map a native engine error to the protocol error type.
+pub fn map_shim_err(e: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.dom.ShimError.to_command_error(e, "session")
+}
+
+/// Point the fresh scene's Cycles device at the GPU when this session has one
+/// ready or a lazy Metal renderer is configured on macOS.
+pub fn init_scene_device(mut e: ba_commands.dom.NativeEngine, cfg: ba_protocol.BaConfig) -> Result<(), ba_protocol.CommandError> {
+    ba_commands.handlers.session.init_scene_device(mut e, cfg)
+}
+
+/// Name of the active scene, if the engine has one.
+pub fn active_scene_name(e: ba_commands.dom.NativeEngine) -> Option<str> {
+    match e.active_scene_data() {
+        .Ok(sc) => .Some(sc.name.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn gpu_mode_name(m: ba_protocol.GpuMode) -> str {
+    match m {
+        .Auto => "auto",
+        .On => "on",
+        .Off => "off",
+    }
+}
+
+/// The status facts the daemon records about itself for `session.info` and the
+/// control plane: identity, clocks, workload, document counts, GPU state and file.
+pub fn capture_status_snapshot(ctx: ba_commands.state.CommandContext) -> std.json.Value needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let elapsed_ns: u64 = now.saturating_sub(ctx.state.started_at_ns)
+    let uptime_s: f64 = round_ms(elapsed_ns.to_f64() / 1000000000.0f64)
+    let idle_s: f64 = idle_seconds(ctx.state)
+
+    let o = ba_commands.jv.obj()
+
+    let v_session = ba_commands.jv.str_v(ctx.state.session_id)
+    ba_commands.jv.set(mut o, "session_id", move v_session)
+
+    let v_started = ba_commands.jv.u64_v(ctx.state.started_at_ns)
+    ba_commands.jv.set(mut o, "started_at_ns", move v_started)
+
+    let v_last_work = ba_commands.jv.u64_v(ctx.state.last_work_ns)
+    ba_commands.jv.set(mut o, "last_work_ns", move v_last_work)
+
+    let v_uptime = ba_commands.jv.f64_v(uptime_s)
+    ba_commands.jv.set(mut o, "uptime_s", move v_uptime)
+
+    let v_idle = ba_commands.jv.f64_v(idle_s)
+    ba_commands.jv.set(mut o, "idle_s", move v_idle)
+
+    let v_working = ba_commands.jv.bool_v(working(ctx.state))
+    ba_commands.jv.set(mut o, "working", move v_working)
+
+    let v_commands = ba_commands.jv.u64_v(ctx.state.command_count)
+    ba_commands.jv.set(mut o, "command_count", move v_commands)
+
+    let v_dirty = ba_commands.jv.bool_v(ctx.state.dirty)
+    ba_commands.jv.set(mut o, "dirty", move v_dirty)
+
+    let v_cancelled = ba_commands.jv.bool_v(ctx.state.cancelled)
+    ba_commands.jv.set(mut o, "cancelled", move v_cancelled)
+
+    let v_replica = ba_commands.jv.bool_v(ctx.state.render_replica)
+    ba_commands.jv.set(mut o, "render_replica", move v_replica)
+
+    let v_direct = ba_commands.jv.bool_v(ctx.state.direct_host_enabled)
+    ba_commands.jv.set(mut o, "direct_host_enabled", move v_direct)
+
+    let file_name: str = ctx.engine.file_path()
+    let v_file = ba_commands.jv.str_v(file_name)
+    ba_commands.jv.set(mut o, "file", move v_file)
+
+    let scene_name: Option<str> = active_scene_name(ctx.engine)
+    let v_scene = ba_commands.jv.opt_str_v(scene_name)
+    ba_commands.jv.set(mut o, "scene", move v_scene)
+
+    let v_frame = ba_commands.jv.i32_v(ctx.engine.frame())
+    ba_commands.jv.set(mut o, "frame", move v_frame)
+
+    let v_objects = ba_commands.jv.u64_v(ctx.engine.doc.objects.len())
+    ba_commands.jv.set(mut o, "objects", move v_objects)
+
+    let v_meshes = ba_commands.jv.u64_v(ctx.engine.doc.meshes.len())
+    ba_commands.jv.set(mut o, "meshes", move v_meshes)
+
+    let v_materials = ba_commands.jv.u64_v(ctx.engine.doc.materials.len())
+    ba_commands.jv.set(mut o, "materials", move v_materials)
+
+    let v_images = ba_commands.jv.u64_v(ctx.engine.doc.images.len())
+    ba_commands.jv.set(mut o, "images", move v_images)
+
+    let v_lights = ba_commands.jv.u64_v(ctx.engine.doc.lights.len())
+    ba_commands.jv.set(mut o, "lights", move v_lights)
+
+    let v_cameras = ba_commands.jv.u64_v(ctx.engine.doc.cameras.len())
+    ba_commands.jv.set(mut o, "cameras", move v_cameras)
+
+    let v_collections = ba_commands.jv.u64_v(ctx.engine.doc.collections.len())
+    ba_commands.jv.set(mut o, "collections", move v_collections)
+
+    let v_actions = ba_commands.jv.u64_v(ctx.engine.doc.actions.len())
+    ba_commands.jv.set(mut o, "actions", move v_actions)
+
+    let v_armatures = ba_commands.jv.u64_v(ctx.engine.doc.armatures.len())
+    ba_commands.jv.set(mut o, "armatures", move v_armatures)
+
+    let v_texts = ba_commands.jv.u64_v(ctx.engine.doc.texts.len())
+    ba_commands.jv.set(mut o, "texts", move v_texts)
+
+    let v_volumes = ba_commands.jv.u64_v(ctx.engine.doc.volumes.len())
+    ba_commands.jv.set(mut o, "volumes", move v_volumes)
+
+    let v_pointclouds = ba_commands.jv.u64_v(ctx.engine.doc.pointclouds.len())
+    ba_commands.jv.set(mut o, "pointclouds", move v_pointclouds)
+
+    let v_curves = ba_commands.jv.u64_v(ctx.engine.doc.curves.len())
+    ba_commands.jv.set(mut o, "curves", move v_curves)
+
+    let v_libraries = ba_commands.jv.u64_v(ctx.engine.doc.libraries.len())
+    ba_commands.jv.set(mut o, "libraries", move v_libraries)
+
+    let v_scenes = ba_commands.jv.u64_v(ctx.engine.doc.scenes.len())
+    ba_commands.jv.set(mut o, "scenes", move v_scenes)
+
+    let gpu = ba_commands.jv.obj()
+    let v_gpu_on = ba_commands.jv.bool_v(ctx.engine.gpu_on)
+    ba_commands.jv.set(mut gpu, "enabled", move v_gpu_on)
+    let v_device = ba_commands.jv.str_v(ctx.engine.cycles_device_active)
+    ba_commands.jv.set(mut gpu, "device", move v_device)
+    let mode_s: str = gpu_mode_name(ctx.config.gpu)
+    let v_mode = ba_commands.jv.str_v(mode_s)
+    ba_commands.jv.set(mut gpu, "mode", move v_mode)
+    let available_vec: Vec<str> = ctx.engine.cycles_devices_available.clone()
+    let v_available = ba_commands.jv.str_list_v(available_vec.view_of())
+    ba_commands.jv.set(mut gpu, "available", move v_available)
+    let v_renderer = ba_commands.jv.bool_v(ctx.engine.renderer_on)
+    ba_commands.jv.set(mut gpu, "renderer_running", move v_renderer)
+    ba_commands.jv.set(mut o, "gpu", move gpu)
+
+    let warnings_vec: Vec<str> = ctx.engine.warnings()
+    let v_warnings = ba_commands.jv.str_list_v(warnings_vec.view_of())
+    ba_commands.jv.set(mut o, "warnings", move v_warnings)
+
+    let version_text: str = ctx.engine.version()
+    let v_version = ba_commands.jv.str_v(version_text)
+    ba_commands.jv.set(mut o, "version", move v_version)
+
+    let v_runtime_fs = ba_commands.jv.opt_str_v(ctx.state.runtime_fs)
+    ba_commands.jv.set(mut o, "runtime_fs", move v_runtime_fs)
+
+    let v_cache_fallback = ba_commands.jv.opt_str_v(ctx.state.cache_fallback)
+    ba_commands.jv.set(mut o, "cache_fallback", move v_cache_fallback)
+
+    let v_jobs = ba_commands.jv.u64_v(ctx.state.jobs.len())
+    ba_commands.jv.set(mut o, "jobs", move v_jobs)
+
+    let v_current_job = ba_commands.jv.opt_str_v(ctx.state.current_job_id)
+    ba_commands.jv.set(mut o, "current_job", move v_current_job)
+
+    o
+}
+
+priv fn issue_rank(issue: std.json.Value) -> u64 {
+    match ba_commands.jv.str_at(issue, "severity") {
+        .Some(sev) => {
+            if sev == "error" {
+                0u64
+            } else if sev == "warning" {
+                1u64
+            } else {
+                2u64
+            }
+        }
+        .None => 2u64,
+    }
+}
+
+priv fn issue_before(a: std.json.Value, b: std.json.Value) -> bool {
+    let ra: u64 = issue_rank(a)
+    let rb: u64 = issue_rank(b)
+    if ra != rb {
+        return ra < rb
+    }
+    let af: bool = ba_commands.jv.has(a, "fix_hint")
+    let bf: bool = ba_commands.jv.has(b, "fix_hint")
+    if af != bf {
+        return af
+    }
+    false
+}
+
+priv fn push_sorted(mut top: Vec<std.json.Value>, move item: std.json.Value) {
+    let pos: u64 = top.len()
+    let i: u64 = 0u64
+    while i < top.len() {
+        if issue_before(item, top[i]) {
+            pos = i
+            break
+        }
+        i = i + 1u64
+    }
+    match (try top.insert(pos, move item)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if top.len() > 3u64 {
+        match (try top.remove(3u64)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+/// The `problems` block of a result: counts by severity and up to 3 of the most severe, those
+/// with a fix first; None when there are none.
+pub fn problems(issues: Vec<std.json.Value>, more: Option<str>) -> Option<std.json.Value> {
+    if issues.is_empty() {
+        return .None
+    }
+
+    let errors: u64 = 0u64
+    let warnings: u64 = 0u64
+    let info: u64 = 0u64
+    let top: Vec<std.json.Value> = Vec.new<std.json.Value>()
+
+    let i: u64 = 0u64
+    while i < issues.len() {
+        let r: u64 = issue_rank(issues[i])
+        if r == 0u64 {
+            errors = std.u64.saturating_add(errors, 1u64)
+        } else if r == 1u64 {
+            warnings = std.u64.saturating_add(warnings, 1u64)
+        } else {
+            info = std.u64.saturating_add(info, 1u64)
+        }
+
+        if top.len() < 3u64 {
+            let copy = issues[i].clone()
+            push_sorted(mut top, move copy)
+        } else if issue_before(issues[i], top[2u64]) {
+            let copy = issues[i].clone()
+            push_sorted(mut top, move copy)
+        }
+        i = i + 1u64
+    }
+
+    let worse: u64 = std.u64.saturating_add(errors, warnings)
+    let shown: u64 = if worse > 0u64 {
+        worse
+    } else {
+        info
+    }
+    let limit: u64 = if shown < 3u64 {
+        shown
+    } else {
+        3u64
+    }
+    while top.len() > limit {
+        match (try top.pop()) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+
+    let block = ba_commands.jv.obj()
+    let v_errors = ba_commands.jv.u64_v(errors)
+    ba_commands.jv.set(mut block, "errors", move v_errors)
+    let v_warnings = ba_commands.jv.u64_v(warnings)
+    ba_commands.jv.set(mut block, "warnings", move v_warnings)
+    let v_info = ba_commands.jv.u64_v(info)
+    ba_commands.jv.set(mut block, "info", move v_info)
+    let v_top = ba_commands.jv.list_v(move top)
+    ba_commands.jv.set(mut block, "top", move v_top)
+
+    if more is .Some(m) {
+        let v_more = ba_commands.jv.str_v(m)
+        ba_commands.jv.set(mut block, "more", move v_more)
+    }
+
+    .Some(block)
+}
+
+/// Validate the scene-level preconditions a command names before it mutates or
+/// inspects the document: an active scene must exist, and any named `scene` or
+/// `object` parameter must resolve.
+pub fn scene_guard(e: ba_commands.dom.NativeEngine, params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match e.active_scene() {
+        .Ok(_) => {}
+        .Err(err) => {
+            return .Err(ba_commands.dom.ShimError.to_command_error(err, "scene"))
+        }
+    }
+
+    let scene_opt: Option<str> = ba_commands.jv.str_at(params, "scene")
+    if scene_opt is .Some(scene_name) {
+        let scene_found = e.find(ba_commands.dom.Kind.Scene, scene_name)
+        if scene_found is .Err(_) {
+            let msg = "scene '${scene_name}' does not exist"
+            return .Err(ba_commands.jv.err_not_found_hint(msg, "List scenes with scene.list or omit 'scene' to use the active scene."))
+        }
+    }
+
+    let object_opt: Option<str> = ba_commands.jv.str_at(params, "object")
+    if object_opt is .Some(object_name) {
+        let object_found = e.find(ba_commands.dom.Kind.Object, object_name)
+        if object_found is .Err(_) {
+            let msg = "object '${object_name}' does not exist"
+            return .Err(ba_commands.jv.err_not_found_hint(msg, "List objects with object.list or inspect the scene with scene.inspect."))
+        }
+    }
+
+    .Ok(())
+}

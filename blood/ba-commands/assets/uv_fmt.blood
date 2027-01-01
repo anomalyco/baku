@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.uv_layout.fmt
+
+priv const MINSIZE: u64 = 8u64
+priv const LINEAR_PROBES: u64 = 9u64
+priv const PERTURB_SHIFT: u64 = 5u64
+priv const MODULUS: u64 = 2305843009213693951u64
+priv const HASH_BITS: u64 = 61u64
+
+priv const XXPRIME_1: u64 = 11400714785074694791u64
+priv const XXPRIME_2: u64 = 14029467366897019727u64
+priv const XXPRIME_5: u64 = 2870177450012600261u64
+
+@derive(Copy)
+priv struct Slot {
+    priv used: bool
+    priv key: [f64; 3]
+    priv hash: u64
+}
+
+priv struct ColorSet {
+    priv table: Vec<Slot>
+    priv used: u64
+    priv fill: u64
+}
+
+priv fn empty_slot() -> Slot {
+    Slot { used: false, key: [0.0f64; 3], hash: 0u64 }
+}
+
+priv fn push_digits(mut out: str, digits: str, start: u64, end: u64) {
+    if start < end {
+        out.push(digits[start..end])
+    }
+}
+
+/// Python's "%.*f" and ":.3f": correctly rounded to the given number of decimals, ties to even.
+pub fn py_fixed(value: f64, digits: u64) -> str {
+    ba_commands.jv.fmt_f64_fixed(value, digits)
+}
+
+/// Python's "round(value)": the nearest integer, ties to even.
+pub fn py_round(value: f64) -> i64 {
+    if std.f64.is_nan(value) {
+        return 0i64
+    }
+    if value >= 9223372036854775808.0f64 {
+        return std.i64.MAX
+    }
+    if value < -9223372036854775808.0f64 {
+        return std.i64.MIN
+    }
+    let lower_f: f64 = std.f64.floor(value)
+    let frac: f64 = value - lower_f
+    if frac > 0.5f64 {
+        return (lower_f + 1.0f64).to_i64()
+    }
+    if frac < 0.5f64 {
+        return lower_f.to_i64()
+    }
+    let lower_i: i64 = lower_f.to_i64()
+    if (lower_i % 2i64) == 0i64 {
+        lower_i
+    } else {
+        lower_i + 1i64
+    }
+}
+
+/// Python's "format(value, '.<precision>g')" and "%<precision>g".
+pub fn py_g(value: f64, precision: u64) -> str {
+    let p: u64 = if precision < 1u64 { 1u64 } else { precision }
+    if value == 0.0f64 {
+        let bits: u64 = std.f64.to_bits(value)
+        if (bits >> 63u64) != 0u64 {
+            return "-0"
+        }
+        return "0"
+    }
+    if !std.f64.is_finite(value) {
+        if std.f64.is_nan(value) {
+            return "nan"
+        }
+        if value > 0.0f64 {
+            return "inf"
+        }
+        return "-inf"
+    }
+
+    let negative: bool = value < 0.0f64
+    let abs_v: f64 = std.f64.abs(value)
+    let m: f64 = abs_v
+    let e: i32 = 0i32
+    while m >= 10.0f64 {
+        m = m / 10.0f64
+        e = e + 1i32
+    }
+    while m < 1.0f64 {
+        m = m * 10.0f64
+        e = e - 1i32
+    }
+
+    let rounded: str = ba_commands.jv.fmt_f64_fixed(m, p - 1u64)
+    let digits_raw: str = ""
+    let int_len: i32 = 0i32
+    let seen_dot: bool = false
+    let i: u64 = 0u64
+    while i < rounded.len() {
+        let b: u8 = rounded.byte(i)
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            std.text.push_byte(mut digits_raw, b)
+            if !seen_dot {
+                int_len = int_len + 1i32
+            }
+        }
+        i = i + 1u64
+    }
+
+    let end: u64 = digits_raw.len()
+    while end > 0u64 {
+        if digits_raw.byte(end - 1u64) != '0' {
+            break
+        }
+        end = end - 1u64
+    }
+
+    let digits: str = ""
+    if end == 0u64 {
+        digits.push("0")
+    } else {
+        digits.push(digits_raw[0u64..end])
+    }
+
+    let decpt: i32 = e + int_len
+    let out: str = ""
+    if negative {
+        out.push("-")
+    }
+    if decpt <= -4i32 || decpt > p.to_i32() {
+        push_digits(mut out, digits, 0u64, 1u64)
+        if digits.len() > 1u64 {
+            out.push(".")
+            push_digits(mut out, digits, 1u64, digits.len())
+        }
+        out.push("e")
+        let exponent: i32 = decpt - 1i32
+        if exponent < 0i32 {
+            out.push("-")
+        } else {
+            out.push("+")
+        }
+        let exp_abs: u64 = if exponent < 0i32 {
+            (0i32 - exponent).to_u64()
+        } else {
+            exponent.to_u64()
+        }
+        let exp_str: str = "${exp_abs}"
+        if exp_str.len() < 2u64 {
+            out.push("0")
+        }
+        out.push(exp_str)
+    } else if decpt <= 0i32 {
+        out.push("0.")
+        let zeros: u64 = (0i32 - decpt).to_u64()
+        let z: u64 = 0u64
+        while z < zeros {
+            out.push("0")
+            z = z + 1u64
+        }
+        push_digits(mut out, digits, 0u64, digits.len())
+    } else {
+        let dp: u64 = decpt.to_u64()
+        if dp >= digits.len() {
+            push_digits(mut out, digits, 0u64, digits.len())
+            let extra: u64 = dp - digits.len()
+            let z: u64 = 0u64
+            while z < extra {
+                out.push("0")
+                z = z + 1u64
+            }
+        } else {
+            push_digits(mut out, digits, 0u64, dp)
+            out.push(".")
+            push_digits(mut out, digits, dp, digits.len())
+        }
+    }
+    out
+}
+
+/// xml.sax.saxutils.escape: &, < and > become entities, nothing else.
+pub fn escape_xml(text: str) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == '&' || b == '<' || b == '>' {
+            if i > start {
+                out.push(text[start..i])
+            }
+            if b == '&' {
+                out.push("&amp;")
+            } else if b == '<' {
+                out.push("&lt;")
+            } else {
+                out.push("&gt;")
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()])
+    }
+    out
+}
+
+/// CPython's float hash (Objects/object.c _Py_HashDouble), modulo its 61-bit hash space.
+priv fn hash_float(value: f64) -> u64 {
+    if value == 0.0f64 {
+        return 0u64
+    }
+    if !std.f64.is_finite(value) {
+        if value > 0.0f64 {
+            return 314159u64
+        }
+        if value < 0.0f64 {
+            return std.u64.wrapping_sub(0u64, 314159u64)
+        }
+        return 0u64
+    }
+    let bits: u64 = std.f64.to_bits(value)
+    let negative: bool = (bits >> 63u64) != 0u64
+    let raw_exponent: i32 = ((bits >> 52u64) & 0x7ffu64).to_i32()
+    let fraction: u64 = bits & ((1u64 << 52u64) - 1u64)
+    let denom: f64 = (1u64 << 52u64).to_f64()
+    let mantissa: f64 = 0.0f64
+    let exponent: i32 = 0i32
+    if raw_exponent == 0i32 {
+        mantissa = (fraction.to_f64() / denom) * 0.5f64
+        exponent = -1021i32
+    } else {
+        mantissa = (1.0f64 + fraction.to_f64() / denom) * 0.5f64
+        exponent = raw_exponent - 1022i32
+    }
+    let x: u64 = 0u64
+    while mantissa != 0.0f64 {
+        mantissa = mantissa * 268435456.0f64
+        exponent = exponent - 28i32
+        let y: u64 = mantissa.to_u64()
+        mantissa = mantissa - y.to_f64()
+        x = std.u64.wrapping_mul(x, 268435456u64)
+        x = std.u64.wrapping_add(x, y)
+        if x >= MODULUS {
+            x = x % MODULUS
+        }
+    }
+    let shift: u64 = if exponent >= 0i32 {
+        exponent.to_u64() % HASH_BITS
+    } else {
+        let comp: i32 = 0i32 - exponent - 1i32
+        HASH_BITS - 1u64 - (comp.to_u64() % HASH_BITS)
+    }
+    let shifted: u64 = ((x << shift) & MODULUS) | (x >> (HASH_BITS - shift))
+    let signed: u64 = if negative {
+        std.u64.wrapping_sub(0u64, shifted)
+    } else {
+        shifted
+    }
+    if signed == std.u64.MAX {
+        std.u64.MAX - 1u64
+    } else {
+        signed
+    }
+}
+
+/// CPython's tuple hash of three floats (Objects/tupleobject.c tuplehash).
+priv fn hash_color(color: [f64; 3]) -> u64 {
+    let acc: u64 = XXPRIME_5
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let lane: u64 = hash_float(color[i])
+        acc = std.u64.wrapping_add(acc, std.u64.wrapping_mul(lane, XXPRIME_2))
+        acc = (acc << 31u64) | (acc >> 33u64)
+        acc = std.u64.wrapping_mul(acc, XXPRIME_1)
+        i = i + 1u64
+    }
+    acc = std.u64.wrapping_add(acc, 3u64 ^ (XXPRIME_5 ^ 3527539u64))
+    if acc == std.u64.MAX {
+        1546275798u64
+    } else {
+        acc
+    }
+}
+
+priv fn insert_clean(mut table: Vec<Slot>, color: [f64; 3], hash: u64) {
+    let mask: u64 = table.len() - 1u64
+    let perturb: u64 = hash
+    let index: u64 = hash & mask
+    loop {
+        if !table[index].used {
+            table[index] = Slot { used: true, key: color, hash: hash }
+            return
+        }
+        if index + LINEAR_PROBES <= mask {
+            let probe: u64 = index
+            let p: u64 = 0u64
+            while p < LINEAR_PROBES {
+                probe = probe + 1u64
+                if !table[probe].used {
+                    table[probe] = Slot { used: true, key: color, hash: hash }
+                    return
+                }
+                p = p + 1u64
+            }
+        }
+        perturb = perturb >> PERTURB_SHIFT
+        index = (index * 5u64 + 1u64 + perturb) & mask
+    }
+}
+
+priv fn ColorSet.new() -> ColorSet {
+    let table: Vec<Slot> = Vec.filled<Slot>(MINSIZE, empty_slot())
+    ColorSet { table: table, used: 0u64, fill: 0u64 }
+}
+
+priv fn ColorSet.add_entry(mut s: ColorSet, color: [f64; 3], hash: u64) -> bool {
+    let mask: u64 = s.table.len() - 1u64
+    let perturb: u64 = hash
+    let index: u64 = hash & mask
+    loop {
+        let entry: u64 = index
+        let probes: u64 = if index + LINEAR_PROBES <= mask {
+            LINEAR_PROBES
+        } else {
+            0u64
+        }
+        loop {
+            if !s.table[entry].used {
+                s.table[entry] = Slot { used: true, key: color, hash: hash }
+                s.used = s.used + 1u64
+                s.fill = s.fill + 1u64
+                if (s.fill * 5u64) < (mask * 3u64) {
+                    return true
+                }
+                let target: u64 = if s.used > 50000u64 {
+                    s.used * 2u64
+                } else {
+                    s.used * 4u64
+                }
+                s.resize(target)
+                return true
+            }
+            if s.table[entry].hash == hash &&
+                s.table[entry].key[0] == color[0] &&
+                s.table[entry].key[1] == color[1] &&
+                s.table[entry].key[2] == color[2] {
+                return false
+            }
+            if probes == 0u64 {
+                break
+            }
+            probes = probes - 1u64
+            entry = entry + 1u64
+        }
+        perturb = perturb >> PERTURB_SHIFT
+        index = (index * 5u64 + 1u64 + perturb) & mask
+    }
+}
+
+priv fn ColorSet.resize(mut s: ColorSet, min_used: u64) {
+    let size: u64 = MINSIZE
+    while size <= min_used {
+        size = size << 1u64
+    }
+    let table: Vec<Slot> = Vec.filled<Slot>(size, empty_slot())
+    let i: u64 = 0u64
+    while i < s.table.len() {
+        if s.table[i].used {
+            insert_clean(mut table, s.table[i].key, s.table[i].hash)
+        }
+        i = i + 1u64
+    }
+    s.table = table
+    s.fill = s.used
+}
+
+/// The distinct fill colours in the order stock's set of colour tuples iterates them.
+pub fn distinct_colors(faces: [ba_commands.assets.uv_layout.Face]) -> Vec<[f64; 3]> {
+    let set: ColorSet = ColorSet.new()
+    let i: u64 = 0u64
+    while i < faces.len() {
+        let src: [f32; 4] = faces[i].color
+        let color: [f64; 3] = [src[0].to_f64(), src[1].to_f64(), src[2].to_f64()]
+        let hash: u64 = hash_color(color)
+        set.add_entry(color, hash)
+        i = i + 1u64
+    }
+    let result: Vec<[f64; 3]> = Vec.new<[f64; 3]>()
+    let j: u64 = 0u64
+    while j < set.table.len() {
+        if set.table[j].used {
+            result.push(set.table[j].key)
+        }
+        j = j + 1u64
+    }
+    result
+}

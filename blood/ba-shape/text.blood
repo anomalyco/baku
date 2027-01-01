@@ -1,0 +1,479 @@
+namespace ba_shape.text
+
+// Clean-room extruded 3D text geometry builder. The built-in 5x7 bitmap font is
+// stored as a cell mask; extracting the filled cell complex yields closed,
+// consistently wound solids whose holes (O, A, B, 8) are real topological
+// handles. Ported from crates/ba-shape/src/text.rs.
+
+@derive(Copy, Eq, Show)
+pub enum TextAlignX {
+    Left,
+    Center,
+    Right,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlignY {
+    TopBaseline,
+    Top,
+    Center,
+    BottomBaseline,
+    Bottom,
+}
+
+@derive(Eq, Show)
+pub struct TextOptions {
+    pub body: str = "Text",
+    pub extrude: f64 = 0.0,
+    pub size: f64 = 1.0,
+    pub align_x: TextAlignX = TextAlignX.Left,
+    pub align_y: TextAlignY = TextAlignY.TopBaseline,
+    pub space_character: f64 = 1.0,
+}
+
+pub fn TextOptions.default() -> TextOptions {
+    TextOptions {
+        body: "Text",
+        extrude: 0.0,
+        size: 1.0,
+        align_x: TextAlignX.Left,
+        align_y: TextAlignY.TopBaseline,
+        space_character: 1.0,
+    }
+}
+
+priv const TX_SIDES: [[i32; 4]; 4] = [
+    [0i32, 1i32, 0i32, -1i32],
+    [1i32, 2i32, 1i32, 0i32],
+    [2i32, 3i32, 0i32, 1i32],
+    [3i32, 0i32, -1i32, 0i32],
+]
+
+priv fn txt_glyph(ch: u32) -> Option<[u8; 7]> {
+    match ch {
+        ' ' => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+        '!' => .Some([0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0u8, 0b00100u8]),
+        '"' => .Some([0b01010u8, 0b01010u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+        '#' => .Some([0b01010u8, 0b01010u8, 0b11111u8, 0b01010u8, 0b11111u8, 0b01010u8, 0b01010u8]),
+        '$' => .Some([0b00100u8, 0b01111u8, 0b10100u8, 0b01110u8, 0b00101u8, 0b11110u8, 0b00100u8]),
+        '%' => .Some([0b11000u8, 0b11001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b10011u8, 0b00011u8]),
+        '&' => .Some([0b01100u8, 0b10010u8, 0b10100u8, 0b01000u8, 0b10101u8, 0b10010u8, 0b01101u8]),
+        '\'' => .Some([0b00100u8, 0b00100u8, 0b01000u8, 0u8, 0u8, 0u8, 0u8]),
+        '(' => .Some([0b00010u8, 0b00100u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b00100u8, 0b00010u8]),
+        ')' => .Some([0b01000u8, 0b00100u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00100u8, 0b01000u8]),
+        '*' => .Some([0u8, 0b00100u8, 0b10101u8, 0b01110u8, 0b10101u8, 0b00100u8, 0u8]),
+        '+' => .Some([0u8, 0b00100u8, 0b00100u8, 0b11111u8, 0b00100u8, 0b00100u8, 0u8]),
+        ',' => .Some([0u8, 0u8, 0u8, 0u8, 0b01100u8, 0b00100u8, 0b01000u8]),
+        '-' => .Some([0u8, 0u8, 0u8, 0b11111u8, 0u8, 0u8, 0u8]),
+        '.' => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0b01100u8, 0b01100u8]),
+        '/' => .Some([0b00001u8, 0b00010u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b01000u8, 0b10000u8]),
+        '0' => .Some([0b01110u8, 0b10001u8, 0b10011u8, 0b10101u8, 0b11001u8, 0b10001u8, 0b01110u8]),
+        '1' => .Some([0b00100u8, 0b01100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b01110u8]),
+        '2' => .Some([0b01110u8, 0b10001u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b11111u8]),
+        '3' => .Some([0b11110u8, 0b00001u8, 0b00001u8, 0b01110u8, 0b00001u8, 0b00001u8, 0b11110u8]),
+        '4' => .Some([0b00010u8, 0b00110u8, 0b01010u8, 0b10010u8, 0b11111u8, 0b00010u8, 0b00010u8]),
+        '5' => .Some([0b11111u8, 0b10000u8, 0b11110u8, 0b00001u8, 0b00001u8, 0b10001u8, 0b01110u8]),
+        '6' => .Some([0b00110u8, 0b01000u8, 0b10000u8, 0b11110u8, 0b10001u8, 0b10001u8, 0b01110u8]),
+        '7' => .Some([0b11111u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b01000u8, 0b01000u8]),
+        '8' => .Some([0b11111u8, 0b10001u8, 0b10001u8, 0b11111u8, 0b10001u8, 0b10001u8, 0b11111u8]),
+        '9' => .Some([0b01110u8, 0b10001u8, 0b10001u8, 0b01111u8, 0b00001u8, 0b00010u8, 0b01100u8]),
+        ':' => .Some([0u8, 0b01100u8, 0b01100u8, 0u8, 0b01100u8, 0b01100u8, 0u8]),
+        ';' => .Some([0u8, 0b01100u8, 0b01100u8, 0u8, 0b01100u8, 0b00100u8, 0b01000u8]),
+        '<' => .Some([0b00010u8, 0b00100u8, 0b01000u8, 0b10000u8, 0b01000u8, 0b00100u8, 0b00010u8]),
+        '=' => .Some([0u8, 0u8, 0b11111u8, 0u8, 0b11111u8, 0u8, 0u8]),
+        '>' => .Some([0b01000u8, 0b00100u8, 0b00010u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8]),
+        '?' => .Some([0b01110u8, 0b10001u8, 0b00001u8, 0b00010u8, 0b00100u8, 0u8, 0b00100u8]),
+        '@' => .Some([0b01110u8, 0b10001u8, 0b10111u8, 0b10101u8, 0b10111u8, 0b10000u8, 0b01110u8]),
+        'A' => .Some([0b11111u8, 0b10001u8, 0b10001u8, 0b11111u8, 0b10001u8, 0b10001u8, 0b10001u8]),
+        'B' => .Some([0b11111u8, 0b10001u8, 0b10001u8, 0b11111u8, 0b10001u8, 0b10001u8, 0b11111u8]),
+        'C' => .Some([0b01110u8, 0b10001u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b10001u8, 0b01110u8]),
+        'D' => .Some([0b11100u8, 0b10010u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10010u8, 0b11100u8]),
+        'E' => .Some([0b11111u8, 0b10000u8, 0b10000u8, 0b11110u8, 0b10000u8, 0b10000u8, 0b11111u8]),
+        'F' => .Some([0b11111u8, 0b10000u8, 0b10000u8, 0b11110u8, 0b10000u8, 0b10000u8, 0b10000u8]),
+        'G' => .Some([0b01110u8, 0b10001u8, 0b10000u8, 0b10111u8, 0b10001u8, 0b10001u8, 0b01111u8]),
+        'H' => .Some([0b10001u8, 0b10001u8, 0b10001u8, 0b11111u8, 0b10001u8, 0b10001u8, 0b10001u8]),
+        'I' => .Some([0b01110u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b01110u8]),
+        'J' => .Some([0b00111u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b10010u8, 0b01100u8]),
+        'K' => .Some([0b10001u8, 0b10010u8, 0b10100u8, 0b11000u8, 0b10100u8, 0b10010u8, 0b10001u8]),
+        'L' => .Some([0b10000u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b11111u8]),
+        'M' => .Some([0b10001u8, 0b11011u8, 0b10101u8, 0b10101u8, 0b10001u8, 0b10001u8, 0b10001u8]),
+        'N' => .Some([0b10001u8, 0b10001u8, 0b11001u8, 0b10101u8, 0b10011u8, 0b10001u8, 0b10001u8]),
+        'O' => .Some([0b11111u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b11111u8]),
+        'P' => .Some([0b11110u8, 0b10001u8, 0b10001u8, 0b11110u8, 0b10000u8, 0b10000u8, 0b10000u8]),
+        'Q' => .Some([0b01110u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10101u8, 0b10010u8, 0b01101u8]),
+        'R' => .Some([0b11110u8, 0b10001u8, 0b10001u8, 0b11110u8, 0b10100u8, 0b10010u8, 0b10001u8]),
+        'S' => .Some([0b01111u8, 0b10000u8, 0b10000u8, 0b01110u8, 0b00001u8, 0b00001u8, 0b11110u8]),
+        'T' => .Some([0b11111u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8]),
+        'U' => .Some([0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b01110u8]),
+        'V' => .Some([0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b01010u8, 0b00100u8]),
+        'W' => .Some([0b10001u8, 0b10001u8, 0b10001u8, 0b10101u8, 0b10101u8, 0b10101u8, 0b01010u8]),
+        'X' => .Some([0b10001u8, 0b10001u8, 0b01010u8, 0b00100u8, 0b01010u8, 0b10001u8, 0b10001u8]),
+        'Y' => .Some([0b10001u8, 0b10001u8, 0b10001u8, 0b01010u8, 0b00100u8, 0b00100u8, 0b00100u8]),
+        'Z' => .Some([0b11111u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b10000u8, 0b11111u8]),
+        '[' => .Some([0b01110u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b01110u8]),
+        '\\' => .Some([0b10000u8, 0b01000u8, 0b01000u8, 0b00100u8, 0b00010u8, 0b00010u8, 0b00001u8]),
+        ']' => .Some([0b01110u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b01110u8]),
+        '^' => .Some([0b00100u8, 0b01010u8, 0b10001u8, 0u8, 0u8, 0u8, 0u8]),
+        '_' => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0b11111u8]),
+        '`' => .Some([0b01000u8, 0b00100u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+        'a' => .Some([0u8, 0u8, 0b01110u8, 0b00001u8, 0b01111u8, 0b10001u8, 0b01111u8]),
+        'b' => .Some([0b10000u8, 0b10000u8, 0b10110u8, 0b11001u8, 0b10001u8, 0b10001u8, 0b11110u8]),
+        'c' => .Some([0u8, 0u8, 0b01110u8, 0b10000u8, 0b10000u8, 0b10001u8, 0b01110u8]),
+        'd' => .Some([0b00001u8, 0b00001u8, 0b01101u8, 0b10011u8, 0b10001u8, 0b10001u8, 0b01111u8]),
+        'e' => .Some([0u8, 0u8, 0b01110u8, 0b10001u8, 0b11111u8, 0b10000u8, 0b01110u8]),
+        'f' => .Some([0b00110u8, 0b01001u8, 0b01000u8, 0b11100u8, 0b01000u8, 0b01000u8, 0b01000u8]),
+        'g' => .Some([0u8, 0b01111u8, 0b10001u8, 0b10001u8, 0b01111u8, 0b00001u8, 0b01110u8]),
+        'h' => .Some([0b10000u8, 0b10000u8, 0b10110u8, 0b11001u8, 0b10001u8, 0b10001u8, 0b10001u8]),
+        'i' => .Some([0b00100u8, 0u8, 0b01100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b01110u8]),
+        'j' => .Some([0b00010u8, 0u8, 0b00110u8, 0b00010u8, 0b00010u8, 0b10010u8, 0b01100u8]),
+        'k' => .Some([0b10000u8, 0b10000u8, 0b10010u8, 0b10100u8, 0b11000u8, 0b10100u8, 0b10010u8]),
+        'l' => .Some([0b01100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b01110u8]),
+        'm' => .Some([0u8, 0u8, 0b11010u8, 0b10101u8, 0b10101u8, 0b10001u8, 0b10001u8]),
+        'n' => .Some([0u8, 0u8, 0b10110u8, 0b11001u8, 0b10001u8, 0b10001u8, 0b10001u8]),
+        'o' => .Some([0u8, 0u8, 0b11111u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b11111u8]),
+        'p' => .Some([0u8, 0u8, 0b11110u8, 0b10001u8, 0b11110u8, 0b10000u8, 0b10000u8]),
+        'q' => .Some([0u8, 0u8, 0b01101u8, 0b10011u8, 0b01111u8, 0b00001u8, 0b00001u8]),
+        'r' => .Some([0u8, 0u8, 0b10110u8, 0b11001u8, 0b10000u8, 0b10000u8, 0b10000u8]),
+        's' => .Some([0u8, 0u8, 0b01110u8, 0b10000u8, 0b01110u8, 0b00001u8, 0b11110u8]),
+        't' => .Some([0b01000u8, 0b01000u8, 0b11100u8, 0b01000u8, 0b01000u8, 0b01001u8, 0b00110u8]),
+        'u' => .Some([0u8, 0u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10011u8, 0b01101u8]),
+        'v' => .Some([0u8, 0u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b01010u8, 0b00100u8]),
+        'w' => .Some([0u8, 0u8, 0b10001u8, 0b10001u8, 0b10101u8, 0b10101u8, 0b01010u8]),
+        'x' => .Some([0u8, 0u8, 0b10001u8, 0b01010u8, 0b00100u8, 0b01010u8, 0b10001u8]),
+        'y' => .Some([0u8, 0u8, 0b10001u8, 0b10001u8, 0b01111u8, 0b00001u8, 0b01110u8]),
+        'z' => .Some([0u8, 0u8, 0b11111u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b11111u8]),
+        '{' => .Some([0b00110u8, 0b01000u8, 0b01000u8, 0b10000u8, 0b01000u8, 0b01000u8, 0b00110u8]),
+        '|' => .Some([0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8]),
+        '}' => .Some([0b01100u8, 0b00010u8, 0b00010u8, 0b00001u8, 0b00010u8, 0b00010u8, 0b01100u8]),
+        '~' => .Some([0u8, 0u8, 0b01000u8, 0b10101u8, 0b00010u8, 0u8, 0u8]),
+        _ => .None,
+    }
+}
+
+priv fn txt_known_key(key: str) -> bool {
+    key == "body"
+        || key == "extrude"
+        || key == "size"
+        || key == "align_x"
+        || key == "align_y"
+        || key == "space_character"
+}
+
+priv fn txt_option_string(p: ba_shape.Value, key: str, default: str) -> str fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default.clone(),
+        .Some(value) => match ba_shape.Value.as_str(value) {
+            .Some(s) => s,
+            .None => fail ba_shape.fallback("text ${key} must be a string"),
+        },
+    }
+}
+
+priv fn txt_option_number(p: ba_shape.Value, key: str, default: f64) -> f64 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default,
+        .Some(value) => match ba_shape.Value.as_f64(value) {
+            .Some(number) => {
+                if !std.f64.is_finite(number) {
+                    fail ba_shape.err("text ${key} must be a finite number")
+                }
+                number
+            }
+            .None => fail ba_shape.fallback("text ${key} must be a number"),
+        },
+    }
+}
+
+priv fn txt_align_x(value: str) -> TextAlignX fails { ba_shape.ShapeError } {
+    let upper = std.text.ascii_upper_str(value)
+    if upper == "LEFT" { return TextAlignX.Left }
+    if upper == "CENTER" { return TextAlignX.Center }
+    if upper == "RIGHT" { return TextAlignX.Right }
+    fail ba_shape.fallback("unsupported text align_x: ${upper}")
+}
+
+priv fn txt_align_y(value: str) -> TextAlignY fails { ba_shape.ShapeError } {
+    let upper = std.text.ascii_upper_str(value)
+    if upper == "TOP_BASELINE" { return TextAlignY.TopBaseline }
+    if upper == "TOP" { return TextAlignY.Top }
+    if upper == "CENTER" { return TextAlignY.Center }
+    if upper == "BOTTOM_BASELINE" { return TextAlignY.BottomBaseline }
+    if upper == "BOTTOM" { return TextAlignY.Bottom }
+    fail ba_shape.fallback("unsupported text align_y: ${upper}")
+}
+
+priv fn txt_find(mut parent: [u64], start: u64) -> u64 {
+    let node: u64 = start
+    while parent[node] != node {
+        parent[node] = parent[parent[node]]
+        node = parent[node]
+    }
+    node
+}
+
+priv fn txt_union(mut parent: [u64], a: u64, b: u64) {
+    let ra = txt_find(mut parent, a)
+    let rb = txt_find(mut parent, b)
+    if ra != rb {
+        parent[rb] = ra
+    }
+}
+
+priv fn txt_cell_key(x: i32, y: i32) -> u64 {
+    let xu = (x + 16i32).to_u64()
+    let yu = (y + 16i32).to_u64()
+    (xu << 32u64) | yu
+}
+
+priv fn txt_corner_node(ix: i32, iy: i32, corner: u64) -> (i32, i32) {
+    match corner {
+        0u64 => (ix, iy),
+        1u64 => (ix + 1i32, iy),
+        2u64 => (ix + 1i32, iy + 1i32),
+        _ => (ix, iy + 1i32),
+    }
+}
+
+priv fn txt_glyph_cells(rows: [u8; 7]) -> Vec<(i32, i32)> {
+    let cells = Vec.filled<bool>(35u64, false)
+    for row in 0u64..7u64 {
+        let bits = rows[row]
+        for col in 0u64..5u64 {
+            if (bits & (0b10000u8 >> col.to_u8())) != 0u8 {
+                cells[col * 7u64 + (6u64 - row)] = true
+            }
+        }
+    }
+    loop {
+        let additions = Vec.new<(i32, i32)>()
+        for x in 0u64..4u64 {
+            for y in 0u64..6u64 {
+                let a = cells[x * 7u64 + y]
+                let b = cells[(x + 1u64) * 7u64 + y]
+                let c = cells[x * 7u64 + y + 1u64]
+                let d = cells[(x + 1u64) * 7u64 + y + 1u64]
+                if a && d && !b && !c {
+                    additions.push((x.to_i32(), (y + 1u64).to_i32()))
+                } else if b && c && !a && !d {
+                    additions.push(((x + 1u64).to_i32(), (y + 1u64).to_i32()))
+                }
+            }
+        }
+        if additions.is_empty() {
+            break
+        }
+        for pos in additions {
+            let px = pos.0
+            let py = pos.1
+            cells[px.to_u64() * 7u64 + py.to_u64()] = true
+        }
+    }
+    let out = Vec.new<(i32, i32)>()
+    for x in 0u64..5u64 {
+        for y in 0u64..7u64 {
+            if cells[x * 7u64 + y] {
+                out.push((x.to_i32(), y.to_i32()))
+            }
+        }
+    }
+    out
+}
+
+priv fn txt_append_glyph(mut out: ba_shape.Geometry, cells: [(i32, i32)], origin_x: f64, cell: f64, extrude: f32) -> () fails { ba_shape.ShapeError } {
+    if cells.len() == 0u64 {
+        return
+    }
+    let extruded = extrude > 0.0f32
+    let index = std.Map.with_capacity<u64, u64>(cells.len())
+    for i in 0u64..cells.len() {
+        let pos = cells[i]
+        index.insert(txt_cell_key(pos.0, pos.1), i)
+    }
+    let total_nodes = cells.len() * 4u64
+    let parent = Vec.with_capacity<u64>(total_nodes)
+    for i in 0u64..total_nodes {
+        parent.push(i)
+    }
+    for i in 0u64..cells.len() {
+        let pos = cells[i]
+        let ix = pos.0
+        let iy = pos.1
+        if index.get_cloned(txt_cell_key(ix + 1i32, iy)) is .Some(j) {
+            txt_union(mut parent, i * 4u64 + 1u64, j * 4u64)
+            txt_union(mut parent, i * 4u64 + 2u64, j * 4u64 + 3u64)
+        }
+        if index.get_cloned(txt_cell_key(ix, iy + 1i32)) is .Some(j) {
+            txt_union(mut parent, i * 4u64 + 3u64, j * 4u64)
+            txt_union(mut parent, i * 4u64 + 2u64, j * 4u64 + 1u64)
+        }
+    }
+
+    let vertex_map = std.Map.with_capacity<u64, [u32; 2]>(cells.len() * 4u64)
+    for cell_index in 0u64..cells.len() {
+        let pos = cells[cell_index]
+        let ix = pos.0
+        let iy = pos.1
+        let front = [0u32; 4]
+        let back = [0u32; 4]
+        for corner in 0u64..4u64 {
+            let root = txt_find(mut parent, cell_index * 4u64 + corner)
+            let pair = match vertex_map.get_cloned(root) {
+                .Some(p) => p,
+                .None => {
+                    let node = txt_corner_node(ix, iy, corner)
+                    let x = origin_x + node.0.to_f64() * cell
+                    let y = node.1.to_f64() * cell
+                    let x32 = x.to_f32()
+                    let y32 = y.to_f32()
+                    if !std.f32.is_finite(x32) || !std.f32.is_finite(y32) {
+                        fail ba_shape.fallback("text exceeds mesh precision")
+                    }
+                    if out.positions.len() > std.u32.MAX.to_u64() {
+                        fail ba_shape.fallback("text geometry exceeds 32-bit indices")
+                    }
+                    let front_index = out.positions.len().to_u32()
+                    let zfront: f32 = if extruded { extrude } else { 0.0f32 }
+                    out.positions.push([x32, y32, zfront])
+                    let back_index = if extruded {
+                        if out.positions.len() > std.u32.MAX.to_u64() {
+                            fail ba_shape.fallback("text geometry exceeds 32-bit indices")
+                        }
+                        let bi = out.positions.len().to_u32()
+                        out.positions.push([x32, y32, -extrude])
+                        bi
+                    } else {
+                        front_index
+                    }
+                    let created = [front_index, back_index]
+                    vertex_map.insert(root, created)
+                    created
+                }
+            }
+            front[corner] = pair[0]
+            back[corner] = pair[1]
+        }
+        out.indices.push([front[0], front[1], front[2]])
+        out.indices.push([front[0], front[2], front[3]])
+        if extruded {
+            out.indices.push([back[0], back[2], back[1]])
+            out.indices.push([back[0], back[3], back[2]])
+            for side in TX_SIDES {
+                let p = side[0].to_u64()
+                let q = side[1].to_u64()
+                if !index.contains(txt_cell_key(ix + side[2], iy + side[3])) {
+                    out.indices.push([back[p], back[q], front[q]])
+                    out.indices.push([back[p], front[q], front[p]])
+                }
+            }
+        }
+    }
+}
+
+pub fn build(opts: TextOptions) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let size_f64 = opts.size
+    let extrude_f64 = opts.extrude
+    let space_character = opts.space_character
+    if !std.f64.is_finite(size_f64) || size_f64 <= 0.0 {
+        fail ba_shape.fallback("text size must be positive and finite")
+    }
+    if !std.f64.is_finite(extrude_f64) || extrude_f64 < 0.0 {
+        fail ba_shape.fallback("text extrude must be non-negative and finite")
+    }
+    if !std.f64.is_finite(space_character) || space_character < 0.0 {
+        fail ba_shape.fallback("text space_character must be non-negative and finite")
+    }
+    let size = size_f64.to_f32()
+    if !std.f32.is_finite(size) || size <= 0.0 {
+        fail ba_shape.fallback("text size exceeds mesh precision")
+    }
+    let extrude = extrude_f64.to_f32()
+    if !std.f32.is_finite(extrude) || (extrude_f64 > 0.0 && extrude == 0.0) {
+        fail ba_shape.fallback("text extrude exceeds mesh precision")
+    }
+    let cell = size.to_f64() / 7.0
+    let advance = 6.0 * space_character * cell
+    let out = ba_shape.Geometry.new()
+    let cursor: f64 = 0.0
+    for ch in std.text.chars(opts.body) {
+        let rows = match txt_glyph(ch) {
+            .Some(r) => r,
+            .None => {
+                let cs = std.text.from_scalar(ch)
+                fail ba_shape.fallback("unsupported text character: '${cs}'")
+            }
+        }
+        let cells = txt_glyph_cells(rows)
+        txt_append_glyph(mut out, cells, cursor, cell, extrude)?
+        cursor += advance
+        if !std.f64.is_finite(cursor) {
+            fail ba_shape.fallback("text exceeds mesh precision")
+        }
+    }
+    if out.positions.len() == 0u64 {
+        return out
+    }
+    let min_x: f32 = std.f32.INFINITY
+    let max_x: f32 = std.f32.NEG_INFINITY
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+    for position in out.positions {
+        if position[0] < min_x { min_x = position[0] }
+        if position[0] > max_x { max_x = position[0] }
+        if position[1] < min_y { min_y = position[1] }
+        if position[1] > max_y { max_y = position[1] }
+    }
+    let min_xd = min_x.to_f64()
+    let max_xd = max_x.to_f64()
+    let min_yd = min_y.to_f64()
+    let max_yd = max_y.to_f64()
+    let shift_x: f64 = match opts.align_x {
+        .Left => -min_xd,
+        .Center => -(min_xd + max_xd) * 0.5,
+        .Right => -max_xd,
+    }
+    let shift_y: f64 = match opts.align_y {
+        .TopBaseline => 0.0,
+        .BottomBaseline => 0.0,
+        .Top => -max_yd,
+        .Center => -(min_yd + max_yd) * 0.5,
+        .Bottom => -min_yd,
+    }
+    for i in 0u64..out.positions.len() {
+        let position = out.positions[i]
+        out.positions[i] = [
+            (position[0].to_f64() + shift_x).to_f32(),
+            (position[1].to_f64() + shift_y).to_f32(),
+            position[2],
+        ]
+    }
+    out
+}
+
+pub fn geometry(p: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let entries = match ba_shape.Value.as_object_view(p) {
+        .Some(es) => es,
+        .None => fail ba_shape.err("text expects an options object"),
+    }
+    for entry in entries {
+        if !txt_known_key(entry.key) {
+            fail ba_shape.fallback("unsupported text attribute: ${entry.key}")
+        }
+    }
+    let body = txt_option_string(p, "body", "Text")?
+    let extrude_f64 = txt_option_number(p, "extrude", 0.0)?
+    let size_f64 = txt_option_number(p, "size", 1.0)?
+    let space_character = txt_option_number(p, "space_character", 1.0)?
+    let align_x_str = txt_option_string(p, "align_x", "LEFT")?
+    let align_x = txt_align_x(align_x_str)?
+    let align_y_str = txt_option_string(p, "align_y", "TOP_BASELINE")?
+    let align_y = txt_align_y(align_y_str)?
+    let opts = TextOptions {
+        body: body,
+        extrude: extrude_f64,
+        size: size_f64,
+        align_x: align_x,
+        align_y: align_y,
+        space_character: space_character,
+    }
+    build(opts)?
+}

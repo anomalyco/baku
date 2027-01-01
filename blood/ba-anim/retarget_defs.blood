@@ -1,0 +1,669 @@
+namespace ba_anim.retarget
+
+// MHR 127-bone canonical skeleton table + 6 optional palm metacarpals, target
+// skeleton representation, rest-orientation alignment and SO(3) quaternion
+// temporal filtering primitives.
+
+priv const DEG_TO_RAD: f32 = std.f32.PI / 180.0f32
+priv const RAD_TO_DEG: f32 = 180.0f32 / std.f32.PI
+priv const TAU: f32 = std.f32.TAU
+
+pub struct MhrRestBoneDef {
+    pub name: str
+    pub parent: i16
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+}
+
+pub const MHR_127_DEFS: [MhrRestBoneDef; 127] = [
+    MhrRestBoneDef { name: "body_world", parent: -1i16, head: [0.0f32, 0.0f32, 0.0f32], tail: [0.0f32, 0.0f32, 0.923987f32] },
+    MhrRestBoneDef { name: "root", parent: 0i16, head: [0.0f32, 0.0f32, 0.923987f32], tail: [0.082047f32, -0.005326f32, 0.905581f32] },
+    MhrRestBoneDef { name: "l_upleg", parent: 1i16, head: [0.082047f32, -0.005326f32, 0.905581f32], tail: [0.13211f32, 0.018896f32, 0.489517f32] },
+    MhrRestBoneDef { name: "l_lowleg", parent: 2i16, head: [0.13211f32, 0.018896f32, 0.489517f32], tail: [0.18f32, 0.061884f32, 0.073886f32] },
+    MhrRestBoneDef { name: "l_foot", parent: 3i16, head: [0.18f32, 0.061884f32, 0.073886f32], tail: [0.18f32, 0.061884f32, 0.083886f32] },
+    MhrRestBoneDef { name: "l_talocrural", parent: 4i16, head: [0.18f32, 0.061884f32, 0.073886f32], tail: [0.188788f32, 0.056507f32, 0.039972f32] },
+    MhrRestBoneDef { name: "l_subtalar", parent: 5i16, head: [0.188788f32, 0.056507f32, 0.039972f32], tail: [0.189457f32, -0.003674f32, 0.05048f32] },
+    MhrRestBoneDef { name: "l_transversetarsal", parent: 6i16, head: [0.189457f32, -0.003674f32, 0.05048f32], tail: [0.19465f32, -0.075406f32, 0.020821f32] },
+    MhrRestBoneDef { name: "l_ball", parent: 7i16, head: [0.19465f32, -0.075406f32, 0.020821f32], tail: [0.19465f32, -0.075406f32, 0.030821f32] },
+    MhrRestBoneDef { name: "l_lowleg_twist1_proc", parent: 3i16, head: [0.141688f32, 0.027494f32, 0.406391f32], tail: [0.141688f32, 0.027494f32, 0.416391f32] },
+    MhrRestBoneDef { name: "l_lowleg_twist2_proc", parent: 3i16, head: [0.151266f32, 0.036091f32, 0.323265f32], tail: [0.151266f32, 0.036091f32, 0.333265f32] },
+    MhrRestBoneDef { name: "l_lowleg_twist3_proc", parent: 3i16, head: [0.160844f32, 0.044689f32, 0.240139f32], tail: [0.160844f32, 0.044689f32, 0.250139f32] },
+    MhrRestBoneDef { name: "l_lowleg_twist4_proc", parent: 3i16, head: [0.170422f32, 0.053287f32, 0.157012f32], tail: [0.170422f32, 0.053287f32, 0.167012f32] },
+    MhrRestBoneDef { name: "l_upleg_twist0_proc", parent: 2i16, head: [0.082047f32, -0.005326f32, 0.905581f32], tail: [0.082047f32, -0.005326f32, 0.915581f32] },
+    MhrRestBoneDef { name: "l_upleg_twist1_proc", parent: 2i16, head: [0.094563f32, 0.00073f32, 0.801565f32], tail: [0.094563f32, 0.00073f32, 0.811565f32] },
+    MhrRestBoneDef { name: "l_upleg_twist2_proc", parent: 2i16, head: [0.107078f32, 0.006785f32, 0.697549f32], tail: [0.107078f32, 0.006785f32, 0.707549f32] },
+    MhrRestBoneDef { name: "l_upleg_twist3_proc", parent: 2i16, head: [0.119594f32, 0.01284f32, 0.593533f32], tail: [0.119594f32, 0.01284f32, 0.603533f32] },
+    MhrRestBoneDef { name: "l_upleg_twist4_proc", parent: 2i16, head: [0.13211f32, 0.018896f32, 0.489517f32], tail: [0.13211f32, 0.018896f32, 0.499517f32] },
+    MhrRestBoneDef { name: "r_upleg", parent: 1i16, head: [-0.082047f32, -0.005326f32, 0.905581f32], tail: [-0.13211f32, 0.018896f32, 0.489517f32] },
+    MhrRestBoneDef { name: "r_lowleg", parent: 18i16, head: [-0.13211f32, 0.018896f32, 0.489517f32], tail: [-0.18f32, 0.061884f32, 0.073886f32] },
+    MhrRestBoneDef { name: "r_foot", parent: 19i16, head: [-0.18f32, 0.061884f32, 0.073886f32], tail: [-0.18f32, 0.061884f32, 0.083886f32] },
+    MhrRestBoneDef { name: "r_talocrural", parent: 20i16, head: [-0.18f32, 0.061884f32, 0.073886f32], tail: [-0.188788f32, 0.056507f32, 0.039972f32] },
+    MhrRestBoneDef { name: "r_subtalar", parent: 21i16, head: [-0.188788f32, 0.056507f32, 0.039972f32], tail: [-0.189457f32, -0.003675f32, 0.05048f32] },
+    MhrRestBoneDef { name: "r_transversetarsal", parent: 22i16, head: [-0.189457f32, -0.003675f32, 0.05048f32], tail: [-0.19465f32, -0.075406f32, 0.020821f32] },
+    MhrRestBoneDef { name: "r_ball", parent: 23i16, head: [-0.19465f32, -0.075406f32, 0.020821f32], tail: [-0.19465f32, -0.075406f32, 0.030821f32] },
+    MhrRestBoneDef { name: "r_lowleg_twist1_proc", parent: 19i16, head: [-0.141688f32, 0.027494f32, 0.406391f32], tail: [-0.141688f32, 0.027494f32, 0.416391f32] },
+    MhrRestBoneDef { name: "r_lowleg_twist2_proc", parent: 19i16, head: [-0.151266f32, 0.036091f32, 0.323265f32], tail: [-0.151266f32, 0.036091f32, 0.333265f32] },
+    MhrRestBoneDef { name: "r_lowleg_twist3_proc", parent: 19i16, head: [-0.160844f32, 0.044689f32, 0.240139f32], tail: [-0.160844f32, 0.044689f32, 0.250139f32] },
+    MhrRestBoneDef { name: "r_lowleg_twist4_proc", parent: 19i16, head: [-0.170422f32, 0.053287f32, 0.157012f32], tail: [-0.170422f32, 0.053287f32, 0.167012f32] },
+    MhrRestBoneDef { name: "r_upleg_twist0_proc", parent: 18i16, head: [-0.082047f32, -0.005326f32, 0.905581f32], tail: [-0.082047f32, -0.005326f32, 0.915581f32] },
+    MhrRestBoneDef { name: "r_upleg_twist1_proc", parent: 18i16, head: [-0.094563f32, 0.00073f32, 0.801565f32], tail: [-0.094563f32, 0.00073f32, 0.811565f32] },
+    MhrRestBoneDef { name: "r_upleg_twist2_proc", parent: 18i16, head: [-0.107078f32, 0.006785f32, 0.697549f32], tail: [-0.107078f32, 0.006785f32, 0.707549f32] },
+    MhrRestBoneDef { name: "r_upleg_twist3_proc", parent: 18i16, head: [-0.119594f32, 0.01284f32, 0.593533f32], tail: [-0.119594f32, 0.01284f32, 0.603533f32] },
+    MhrRestBoneDef { name: "r_upleg_twist4_proc", parent: 18i16, head: [-0.13211f32, 0.018896f32, 0.489517f32], tail: [-0.13211f32, 0.018896f32, 0.499517f32] },
+    MhrRestBoneDef { name: "c_spine0", parent: 1i16, head: [0.0f32, 0.032535f32, 0.944207f32], tail: [0.0f32, 0.021497f32, 1.054619f32] },
+    MhrRestBoneDef { name: "c_spine1", parent: 34i16, head: [0.0f32, 0.021497f32, 1.054619f32], tail: [0.0f32, 0.04745f32, 1.163986f32] },
+    MhrRestBoneDef { name: "c_spine2", parent: 35i16, head: [0.0f32, 0.04745f32, 1.163986f32], tail: [0.0f32, 0.03713f32, 1.348317f32] },
+    MhrRestBoneDef { name: "c_spine3", parent: 36i16, head: [0.0f32, 0.03713f32, 1.348317f32], tail: [-0.028218f32, -0.063562f32, 1.40551f32] },
+    MhrRestBoneDef { name: "r_clavicle", parent: 37i16, head: [-0.028218f32, -0.063562f32, 1.40551f32], tail: [-0.175861f32, 0.03216f32, 1.4194f32] },
+    MhrRestBoneDef { name: "r_uparm", parent: 38i16, head: [-0.175861f32, 0.03216f32, 1.4194f32], tail: [-0.347897f32, 0.018525f32, 1.22923f32] },
+    MhrRestBoneDef { name: "r_lowarm", parent: 39i16, head: [-0.347897f32, 0.018525f32, 1.22923f32], tail: [-0.539864f32, -0.131848f32, 1.113313f32] },
+    MhrRestBoneDef { name: "r_wrist_twist", parent: 40i16, head: [-0.539864f32, -0.131848f32, 1.113313f32], tail: [-0.539864f32, -0.131848f32, 1.123313f32] },
+    MhrRestBoneDef { name: "r_wrist", parent: 41i16, head: [-0.539864f32, -0.131848f32, 1.113313f32], tail: [-0.55563f32, -0.126185f32, 1.0857f32] },
+    MhrRestBoneDef { name: "r_pinky0", parent: 42i16, head: [-0.55563f32, -0.126185f32, 1.0857f32], tail: [-0.586131f32, -0.142422f32, 1.055867f32] },
+    MhrRestBoneDef { name: "r_pinky1", parent: 43i16, head: [-0.586131f32, -0.142422f32, 1.055867f32], tail: [-0.605337f32, -0.154096f32, 1.03492f32] },
+    MhrRestBoneDef { name: "r_pinky2", parent: 44i16, head: [-0.605337f32, -0.154096f32, 1.03492f32], tail: [-0.618491f32, -0.160098f32, 1.02066f32] },
+    MhrRestBoneDef { name: "r_pinky3", parent: 45i16, head: [-0.618491f32, -0.160098f32, 1.02066f32], tail: [-0.632432f32, -0.167625f32, 1.00781f32] },
+    MhrRestBoneDef { name: "r_pinky_null", parent: 46i16, head: [-0.632432f32, -0.167625f32, 1.00781f32], tail: [-0.632432f32, -0.167625f32, 1.01781f32] },
+    MhrRestBoneDef { name: "r_ring1", parent: 42i16, head: [-0.590273f32, -0.162535f32, 1.06332f32], tail: [-0.615573f32, -0.177366f32, 1.03762f32] },
+    MhrRestBoneDef { name: "r_ring2", parent: 48i16, head: [-0.615573f32, -0.177366f32, 1.03762f32], tail: [-0.632612f32, -0.187377f32, 1.01985f32] },
+    MhrRestBoneDef { name: "r_ring3", parent: 49i16, head: [-0.632612f32, -0.187377f32, 1.01985f32], tail: [-0.647448f32, -0.196695f32, 1.00629f32] },
+    MhrRestBoneDef { name: "r_ring_null", parent: 50i16, head: [-0.647448f32, -0.196695f32, 1.00629f32], tail: [-0.647448f32, -0.196695f32, 1.01629f32] },
+    MhrRestBoneDef { name: "r_middle1", parent: 42i16, head: [-0.589236f32, -0.181875f32, 1.0709f32], tail: [-0.615504f32, -0.203539f32, 1.04476f32] },
+    MhrRestBoneDef { name: "r_middle2", parent: 52i16, head: [-0.615504f32, -0.203539f32, 1.04476f32], tail: [-0.63252f32, -0.217231f32, 1.02797f32] },
+    MhrRestBoneDef { name: "r_middle3", parent: 53i16, head: [-0.63252f32, -0.217231f32, 1.02797f32], tail: [-0.650009f32, -0.228214f32, 1.01678f32] },
+    MhrRestBoneDef { name: "r_middle_null", parent: 54i16, head: [-0.650009f32, -0.228214f32, 1.01678f32], tail: [-0.650009f32, -0.228214f32, 1.02678f32] },
+    MhrRestBoneDef { name: "r_index1", parent: 42i16, head: [-0.577236f32, -0.199988f32, 1.07611f32], tail: [-0.600082f32, -0.221105f32, 1.05442f32] },
+    MhrRestBoneDef { name: "r_index2", parent: 56i16, head: [-0.600082f32, -0.221105f32, 1.05442f32], tail: [-0.614755f32, -0.234344f32, 1.04027f32] },
+    MhrRestBoneDef { name: "r_index3", parent: 57i16, head: [-0.614755f32, -0.234344f32, 1.04027f32], tail: [-0.629991f32, -0.244768f32, 1.0298f32] },
+    MhrRestBoneDef { name: "r_index_null", parent: 58i16, head: [-0.629991f32, -0.244768f32, 1.0298f32], tail: [-0.629991f32, -0.244768f32, 1.0398f32] },
+    MhrRestBoneDef { name: "r_thumb0", parent: 42i16, head: [-0.531192f32, -0.145141f32, 1.10483f32], tail: [-0.529173f32, -0.169075f32, 1.09845f32] },
+    MhrRestBoneDef { name: "r_thumb1", parent: 60i16, head: [-0.529173f32, -0.169075f32, 1.09845f32], tail: [-0.527313f32, -0.197296f32, 1.08241f32] },
+    MhrRestBoneDef { name: "r_thumb2", parent: 61i16, head: [-0.527313f32, -0.197296f32, 1.08241f32], tail: [-0.527436f32, -0.229615f32, 1.07254f32] },
+    MhrRestBoneDef { name: "r_thumb3", parent: 62i16, head: [-0.527436f32, -0.229615f32, 1.07254f32], tail: [-0.523247f32, -0.253941f32, 1.0663f32] },
+    MhrRestBoneDef { name: "r_thumb_null", parent: 63i16, head: [-0.523247f32, -0.253941f32, 1.0663f32], tail: [-0.523247f32, -0.253941f32, 1.0763f32] },
+    MhrRestBoneDef { name: "r_lowarm_twist1_proc", parent: 40i16, head: [-0.38629f32, -0.01155f32, 1.206047f32], tail: [-0.38629f32, -0.01155f32, 1.216047f32] },
+    MhrRestBoneDef { name: "r_lowarm_twist2_proc", parent: 40i16, head: [-0.424684f32, -0.041625f32, 1.182863f32], tail: [-0.424684f32, -0.041625f32, 1.192863f32] },
+    MhrRestBoneDef { name: "r_lowarm_twist3_proc", parent: 40i16, head: [-0.463077f32, -0.071699f32, 1.15968f32], tail: [-0.463077f32, -0.071699f32, 1.16968f32] },
+    MhrRestBoneDef { name: "r_lowarm_twist4_proc", parent: 40i16, head: [-0.501471f32, -0.101774f32, 1.136497f32], tail: [-0.501471f32, -0.101774f32, 1.146497f32] },
+    MhrRestBoneDef { name: "r_uparm_twist0_proc", parent: 39i16, head: [-0.175861f32, 0.03216f32, 1.4194f32], tail: [-0.175861f32, 0.03216f32, 1.4294f32] },
+    MhrRestBoneDef { name: "r_uparm_twist1_proc", parent: 39i16, head: [-0.21887f32, 0.028751f32, 1.371858f32], tail: [-0.21887f32, 0.028751f32, 1.381858f32] },
+    MhrRestBoneDef { name: "r_uparm_twist2_proc", parent: 39i16, head: [-0.261879f32, 0.025342f32, 1.324315f32], tail: [-0.261879f32, 0.025342f32, 1.334315f32] },
+    MhrRestBoneDef { name: "r_uparm_twist3_proc", parent: 39i16, head: [-0.304888f32, 0.021933f32, 1.276772f32], tail: [-0.304888f32, 0.021933f32, 1.286772f32] },
+    MhrRestBoneDef { name: "r_uparm_twist4_proc", parent: 39i16, head: [-0.347897f32, 0.018524f32, 1.22923f32], tail: [-0.347897f32, 0.018524f32, 1.23923f32] },
+    MhrRestBoneDef { name: "l_clavicle", parent: 37i16, head: [0.028218f32, -0.063562f32, 1.40551f32], tail: [0.175861f32, 0.03216f32, 1.4194f32] },
+    MhrRestBoneDef { name: "l_uparm", parent: 74i16, head: [0.175861f32, 0.03216f32, 1.4194f32], tail: [0.347897f32, 0.018525f32, 1.22923f32] },
+    MhrRestBoneDef { name: "l_lowarm", parent: 75i16, head: [0.347897f32, 0.018525f32, 1.22923f32], tail: [0.539864f32, -0.131848f32, 1.113313f32] },
+    MhrRestBoneDef { name: "l_wrist_twist", parent: 76i16, head: [0.539864f32, -0.131848f32, 1.113313f32], tail: [0.539864f32, -0.131848f32, 1.123313f32] },
+    MhrRestBoneDef { name: "l_wrist", parent: 77i16, head: [0.539864f32, -0.131848f32, 1.113313f32], tail: [0.55563f32, -0.126185f32, 1.0857f32] },
+    MhrRestBoneDef { name: "l_pinky0", parent: 78i16, head: [0.55563f32, -0.126185f32, 1.0857f32], tail: [0.586131f32, -0.142422f32, 1.055867f32] },
+    MhrRestBoneDef { name: "l_pinky1", parent: 79i16, head: [0.586131f32, -0.142422f32, 1.055867f32], tail: [0.605337f32, -0.154097f32, 1.034925f32] },
+    MhrRestBoneDef { name: "l_pinky2", parent: 80i16, head: [0.605337f32, -0.154097f32, 1.034925f32], tail: [0.618491f32, -0.160098f32, 1.020659f32] },
+    MhrRestBoneDef { name: "l_pinky3", parent: 81i16, head: [0.618491f32, -0.160098f32, 1.020659f32], tail: [0.632432f32, -0.167625f32, 1.007813f32] },
+    MhrRestBoneDef { name: "l_pinky_null", parent: 82i16, head: [0.632432f32, -0.167625f32, 1.007813f32], tail: [0.632432f32, -0.167625f32, 1.017813f32] },
+    MhrRestBoneDef { name: "l_ring1", parent: 78i16, head: [0.590273f32, -0.162535f32, 1.06332f32], tail: [0.615573f32, -0.177366f32, 1.037617f32] },
+    MhrRestBoneDef { name: "l_ring2", parent: 84i16, head: [0.615573f32, -0.177366f32, 1.037617f32], tail: [0.632612f32, -0.187377f32, 1.019852f32] },
+    MhrRestBoneDef { name: "l_ring3", parent: 85i16, head: [0.632612f32, -0.187377f32, 1.019852f32], tail: [0.647448f32, -0.196695f32, 1.006289f32] },
+    MhrRestBoneDef { name: "l_ring_null", parent: 86i16, head: [0.647448f32, -0.196695f32, 1.006289f32], tail: [0.647448f32, -0.196695f32, 1.016289f32] },
+    MhrRestBoneDef { name: "l_middle1", parent: 78i16, head: [0.589236f32, -0.181875f32, 1.070898f32], tail: [0.615504f32, -0.203539f32, 1.044757f32] },
+    MhrRestBoneDef { name: "l_middle2", parent: 88i16, head: [0.615504f32, -0.203539f32, 1.044757f32], tail: [0.632521f32, -0.217231f32, 1.027965f32] },
+    MhrRestBoneDef { name: "l_middle3", parent: 89i16, head: [0.632521f32, -0.217231f32, 1.027965f32], tail: [0.650009f32, -0.228214f32, 1.016776f32] },
+    MhrRestBoneDef { name: "l_middle_null", parent: 90i16, head: [0.650009f32, -0.228214f32, 1.016776f32], tail: [0.650009f32, -0.228214f32, 1.026776f32] },
+    MhrRestBoneDef { name: "l_index1", parent: 78i16, head: [0.577236f32, -0.199988f32, 1.076111f32], tail: [0.600081f32, -0.221105f32, 1.054416f32] },
+    MhrRestBoneDef { name: "l_index2", parent: 92i16, head: [0.600081f32, -0.221105f32, 1.054416f32], tail: [0.614755f32, -0.234344f32, 1.040272f32] },
+    MhrRestBoneDef { name: "l_index3", parent: 93i16, head: [0.614755f32, -0.234344f32, 1.040272f32], tail: [0.629991f32, -0.244768f32, 1.029795f32] },
+    MhrRestBoneDef { name: "l_index_null", parent: 94i16, head: [0.629991f32, -0.244768f32, 1.029795f32], tail: [0.629991f32, -0.244768f32, 1.039795f32] },
+    MhrRestBoneDef { name: "l_thumb0", parent: 78i16, head: [0.531192f32, -0.14514f32, 1.104833f32], tail: [0.529173f32, -0.169075f32, 1.098452f32] },
+    MhrRestBoneDef { name: "l_thumb1", parent: 96i16, head: [0.529173f32, -0.169075f32, 1.098452f32], tail: [0.527313f32, -0.197296f32, 1.082414f32] },
+    MhrRestBoneDef { name: "l_thumb2", parent: 97i16, head: [0.527313f32, -0.197296f32, 1.082414f32], tail: [0.527436f32, -0.229615f32, 1.072542f32] },
+    MhrRestBoneDef { name: "l_thumb3", parent: 98i16, head: [0.527436f32, -0.229615f32, 1.072542f32], tail: [0.523247f32, -0.253941f32, 1.066303f32] },
+    MhrRestBoneDef { name: "l_thumb_null", parent: 99i16, head: [0.523247f32, -0.253941f32, 1.066303f32], tail: [0.523247f32, -0.253941f32, 1.076303f32] },
+    MhrRestBoneDef { name: "l_lowarm_twist1_proc", parent: 76i16, head: [0.38629f32, -0.01155f32, 1.206047f32], tail: [0.38629f32, -0.01155f32, 1.216047f32] },
+    MhrRestBoneDef { name: "l_lowarm_twist2_proc", parent: 76i16, head: [0.424684f32, -0.041625f32, 1.182863f32], tail: [0.424684f32, -0.041625f32, 1.192863f32] },
+    MhrRestBoneDef { name: "l_lowarm_twist3_proc", parent: 76i16, head: [0.463077f32, -0.071699f32, 1.15968f32], tail: [0.463077f32, -0.071699f32, 1.16968f32] },
+    MhrRestBoneDef { name: "l_lowarm_twist4_proc", parent: 76i16, head: [0.501471f32, -0.101774f32, 1.136497f32], tail: [0.501471f32, -0.101774f32, 1.146497f32] },
+    MhrRestBoneDef { name: "l_uparm_twist0_proc", parent: 75i16, head: [0.175861f32, 0.03216f32, 1.4194f32], tail: [0.175861f32, 0.03216f32, 1.4294f32] },
+    MhrRestBoneDef { name: "l_uparm_twist1_proc", parent: 75i16, head: [0.21887f32, 0.028751f32, 1.371858f32], tail: [0.21887f32, 0.028751f32, 1.381858f32] },
+    MhrRestBoneDef { name: "l_uparm_twist2_proc", parent: 75i16, head: [0.261879f32, 0.025342f32, 1.324315f32], tail: [0.261879f32, 0.025342f32, 1.334315f32] },
+    MhrRestBoneDef { name: "l_uparm_twist3_proc", parent: 75i16, head: [0.304888f32, 0.021933f32, 1.276772f32], tail: [0.304888f32, 0.021933f32, 1.286772f32] },
+    MhrRestBoneDef { name: "l_uparm_twist4_proc", parent: 75i16, head: [0.347897f32, 0.018525f32, 1.22923f32], tail: [0.347897f32, 0.018525f32, 1.23923f32] },
+    MhrRestBoneDef { name: "c_neck", parent: 37i16, head: [0.0f32, -0.006828f32, 1.441911f32], tail: [0.0f32, -0.021138f32, 1.48945f32] },
+    MhrRestBoneDef { name: "c_neck_twist1_proc", parent: 110i16, head: [0.0f32, -0.021138f32, 1.48945f32], tail: [0.0f32, -0.021138f32, 1.49945f32] },
+    MhrRestBoneDef { name: "c_neck_twist0_proc", parent: 110i16, head: [0.0f32, -0.006828f32, 1.441911f32], tail: [0.0f32, -0.006828f32, 1.451911f32] },
+    MhrRestBoneDef { name: "c_head", parent: 110i16, head: [0.0f32, -0.035448f32, 1.536989f32], tail: [0.0f32, -0.054342f32, 1.554983f32] },
+    MhrRestBoneDef { name: "c_jaw", parent: 113i16, head: [0.0f32, -0.054342f32, 1.554983f32], tail: [0.0f32, -0.078092f32, 1.54601f32] },
+    MhrRestBoneDef { name: "c_teeth", parent: 114i16, head: [0.0f32, -0.078092f32, 1.54601f32], tail: [0.0f32, -0.078092f32, 1.55601f32] },
+    MhrRestBoneDef { name: "c_jaw_null", parent: 114i16, head: [0.0f32, -0.133137f32, 1.512013f32], tail: [0.0f32, -0.133137f32, 1.522013f32] },
+    MhrRestBoneDef { name: "c_tongue0", parent: 114i16, head: [0.0f32, -0.05481f32, 1.54601f32], tail: [0.0f32, -0.064648f32, 1.550883f32] },
+    MhrRestBoneDef { name: "c_tongue1", parent: 117i16, head: [0.0f32, -0.064648f32, 1.550883f32], tail: [0.0f32, -0.084933f32, 1.558536f32] },
+    MhrRestBoneDef { name: "c_tongue2", parent: 118i16, head: [0.0f32, -0.084933f32, 1.558536f32], tail: [0.0f32, -0.10317f32, 1.556086f32] },
+    MhrRestBoneDef { name: "c_tongue3", parent: 119i16, head: [0.0f32, -0.10317f32, 1.556086f32], tail: [0.0f32, -0.113034f32, 1.551715f32] },
+    MhrRestBoneDef { name: "c_tongue4", parent: 120i16, head: [0.0f32, -0.113034f32, 1.551715f32], tail: [0.0f32, -0.113034f32, 1.561715f32] },
+    MhrRestBoneDef { name: "r_eye", parent: 113i16, head: [-0.032078f32, -0.105327f32, 1.62532f32], tail: [-0.033718f32, -0.122212f32, 1.62532f32] },
+    MhrRestBoneDef { name: "r_eye_null", parent: 122i16, head: [-0.033718f32, -0.122212f32, 1.62532f32], tail: [-0.033718f32, -0.122212f32, 1.63532f32] },
+    MhrRestBoneDef { name: "l_eye", parent: 113i16, head: [0.03208f32, -0.10533f32, 1.62532f32], tail: [0.033722f32, -0.122216f32, 1.62532f32] },
+    MhrRestBoneDef { name: "l_eye_null", parent: 124i16, head: [0.033722f32, -0.122216f32, 1.62532f32], tail: [0.033722f32, -0.122216f32, 1.63532f32] },
+    MhrRestBoneDef { name: "c_head_null", parent: 113i16, head: [0.0f32, -0.035448f32, 1.727752f32], tail: [0.0f32, -0.035448f32, 1.737752f32] },
+]
+
+pub struct MhrMetacarpalDef {
+    pub name: str
+    pub wrist_index: u64
+    pub child_index: u64
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+}
+
+pub const MHR_PLUS6_METACARPALS: [MhrMetacarpalDef; 6] = [
+    MhrMetacarpalDef { name: "r_index0", wrist_index: 42u64, child_index: 56u64, head: [-0.546002f32, -0.156506f32, 1.110096f32], tail: [-0.577236f32, -0.199988f32, 1.07611f32] },
+    MhrMetacarpalDef { name: "r_middle0", wrist_index: 42u64, child_index: 52u64, head: [-0.552722f32, -0.143586f32, 1.103469f32], tail: [-0.589236f32, -0.181875f32, 1.0709f32] },
+    MhrMetacarpalDef { name: "r_ring0", wrist_index: 42u64, child_index: 48u64, head: [-0.558182f32, -0.133088f32, 1.098084f32], tail: [-0.590273f32, -0.162535f32, 1.06332f32] },
+    MhrMetacarpalDef { name: "l_index0", wrist_index: 78u64, child_index: 92u64, head: [0.546002f32, -0.156506f32, 1.110096f32], tail: [0.577236f32, -0.199988f32, 1.076111f32] },
+    MhrMetacarpalDef { name: "l_middle0", wrist_index: 78u64, child_index: 88u64, head: [0.552722f32, -0.143586f32, 1.103469f32], tail: [0.589236f32, -0.181875f32, 1.070898f32] },
+    MhrMetacarpalDef { name: "l_ring0", wrist_index: 78u64, child_index: 84u64, head: [0.558182f32, -0.133088f32, 1.098084f32], tail: [0.590273f32, -0.162535f32, 1.06332f32] },
+]
+
+// Target MHR skeleton representation (127 native MHR + 6 optional metacarpals).
+
+/// One bone in a target retargeting skeleton (armature rest space, meters, Z-up).
+pub struct TargetBone {
+    pub name: str
+    pub parent: Option<u64>
+    pub arm_head: math.Vec3
+    pub arm_tail: math.Vec3
+    pub rest_rot: math.Mat3
+}
+
+/// Complete target skeleton calibrated for MHR retargeting.
+pub struct TargetSkeleton {
+    pub bones: Vec<TargetBone>
+    pub by_name: Map<str, u64>
+}
+
+pub fn TargetSkeleton.canonical_mhr(include_metacarpals: bool) -> TargetSkeleton {
+    let cap = if include_metacarpals { 133u64 } else { 127u64 }
+    let bones = Vec.with_capacity<TargetBone>(cap)
+    for i in 0u64..127u64 {
+        let def = MHR_127_DEFS[i]
+        let head = math.Vec3.new(def.head[0], def.head[1], def.head[2])
+        let tail = math.Vec3.new(def.tail[0], def.tail[1], def.tail[2])
+        let rest_rot = vec_roll_to_mat3(math.Vec3.sub(tail, head), 0.0f32)
+        let parent: Option<u64> = if def.parent >= 0i16 {
+            .Some(def.parent.to_u64())
+        } else {
+            .None
+        }
+        bones.push(TargetBone {
+            name: def.name.clone(),
+            parent: parent,
+            arm_head: head,
+            arm_tail: tail,
+            rest_rot: rest_rot,
+        })
+    }
+    if include_metacarpals {
+        for i in 0u64..6u64 {
+            let meta_idx = bones.len()
+            let meta = MHR_PLUS6_METACARPALS[i]
+            let head = math.Vec3.new(meta.head[0], meta.head[1], meta.head[2])
+            let tail = math.Vec3.new(meta.tail[0], meta.tail[1], meta.tail[2])
+            let rest_rot = vec_roll_to_mat3(math.Vec3.sub(tail, head), 0.0f32)
+            let wrist_index = meta.wrist_index
+            let child_index = meta.child_index
+            bones.push(TargetBone {
+                name: meta.name.clone(),
+                parent: .Some(wrist_index),
+                arm_head: head,
+                arm_tail: tail,
+                rest_rot: rest_rot,
+            })
+            if child_index < bones.len() {
+                bones[child_index].parent = .Some(meta_idx)
+            }
+        }
+    }
+    TargetSkeleton.from_bones(move bones)
+}
+
+pub fn TargetSkeleton.from_armature(armature: ba_anim.blend.Armature) -> TargetSkeleton fails { ba_anim.AnimError } {
+    if armature.bones.len() == 0u64 {
+        fail ba_anim.err("target armature has 0 bones")
+    }
+    let bones = Vec.with_capacity<TargetBone>(armature.bones.len())
+    for b in armature.bones {
+        let raw = math.Mat3.from_cols(
+            math.Vec3.new(b.rest[0][0], b.rest[0][1], b.rest[0][2]),
+            math.Vec3.new(b.rest[1][0], b.rest[1][1], b.rest[1][2]),
+            math.Vec3.new(b.rest[2][0], b.rest[2][1], b.rest[2][2]),
+        )
+        let parent: Option<u64> = match b.parent {
+            .Some(p) => .Some(p),
+            .None => .None,
+        }
+        bones.push(TargetBone {
+            name: b.name.clone(),
+            parent: parent,
+            arm_head: ba_anim.v3_from_arr(b.arm_head),
+            arm_tail: ba_anim.v3_from_arr(b.arm_tail),
+            rest_rot: ortho_mat3(raw),
+        })
+    }
+    TargetSkeleton.from_bones(move bones)
+}
+
+pub fn TargetSkeleton.from_bones(move bones: Vec<TargetBone>) -> TargetSkeleton {
+    let by_name = Map.new<str, u64>()
+    for i in 0u64..bones.len() {
+        by_name.insert(bones[i].name.clone(), i)
+    }
+    TargetSkeleton { bones: bones, by_name: by_name }
+}
+
+pub fn TargetSkeleton.index_of(skel: TargetSkeleton, candidates: [str]) -> Option<u64> {
+    let n = skel.bones.len()
+    for c in candidates {
+        if skel.by_name.lookup(c) is .Some(idx) {
+            if idx < n {
+                return .Some(idx)
+            }
+        }
+    }
+    .None
+}
+
+/// Validate the target skeleton for BMOT representability and return a
+/// parent-first topological order. Rejects empty skeletons, bone counts above
+/// the BMOT i16 parent limit, out-of-range parents or by_name indices, and
+/// parent cycles; parents stored after their children are accepted.
+pub fn TargetSkeleton.validate_topo_order(skel: TargetSkeleton) -> Vec<u64> fails { ba_anim.AnimError } {
+    let n = skel.bones.len()
+    if n == 0u64 {
+        fail ba_anim.err("target MHR skeleton has 0 bones")
+    }
+    if n > 32767u64 {
+        fail ba_anim.err("target MHR skeleton has ${n} bones (exceeds BMOT limit 32767)")
+    }
+    for i in 0u64..n {
+        match skel.bones[i].parent {
+            .Some(p) => {
+                if p >= n {
+                    fail ba_anim.err("target bone ${i} parent ${p} out of range (bone count ${n})")
+                }
+            }
+            .None => {}
+        }
+    }
+    for key in skel.by_name.keys_view() {
+        if skel.by_name.lookup(key) is .Some(idx) {
+            if idx >= n {
+                fail ba_anim.err("target by_name index ${idx} out of range (bone count ${n})")
+            }
+        }
+    }
+    let state = Vec.filled<u8>(n, 0u8)
+    let order = Vec.with_capacity<u64>(n)
+    for start in 0u64..n {
+        if state[start] != 0u8 {
+            continue
+        }
+        let chain = Vec.with_capacity<u64>(n)
+        let cur = start
+        while state[cur] == 0u8 {
+            state[cur] = 1u8
+            chain.push(cur)
+            match skel.bones[cur].parent {
+                .Some(p) => {
+                    if state[p] == 1u8 {
+                        fail ba_anim.err("target skeleton parent hierarchy contains a cycle at bone ${p}")
+                    }
+                    if state[p] == 2u8 {
+                        break
+                    }
+                    cur = p
+                }
+                .None => break,
+            }
+        }
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            let node = chain[k]
+            state[node] = 2u8
+            order.push(node)
+        }
+    }
+    order
+}
+
+/// Topological order ensuring every parent is visited before its children.
+/// Returns an empty vector when the skeleton fails validation; callers that
+/// need the error should use `validate_topo_order`.
+pub fn TargetSkeleton.topo_order(skel: TargetSkeleton) -> Vec<u64> {
+    let res = try skel.validate_topo_order()
+    match res {
+        .Ok(order) => order,
+        .Err(_) => Vec.new<u64>(),
+    }
+}
+
+/// Align local +Y along `vec` with `roll` radians (Blender parity thresholds).
+pub fn vec_roll_to_mat3(vec: math.Vec3, roll: f32) -> math.Mat3 {
+    let len = math.Vec3.length(vec)
+    if !std.f32.is_finite(len) || len <= 1.0e-12f32 {
+        return math.Mat3.IDENTITY
+    }
+    let nor = math.Vec3.div(vec, math.Vec3.splat(len))
+    let x = nor.x
+    let y = nor.y
+    let z = nor.z
+    let safe_threshold: f32 = 6.1e-3f32
+    let critical_threshold: f32 = 2.5e-4f32
+    let threshold_squared: f32 = critical_threshold * critical_threshold
+
+    let theta = 1.0f32 + y
+    let theta_alt = x * x + z * z
+    let b_mat = if theta > safe_threshold || theta_alt > threshold_squared {
+        let th = if theta <= safe_threshold {
+            theta_alt * 0.5f32 + theta_alt * theta_alt * 0.125f32
+        } else {
+            theta
+        }
+        math.Mat3.from_cols(
+            math.Vec3.new(1.0f32 - (x * x) / th, -x, (-x * z) / th),
+            math.Vec3.new(x, y, z),
+            math.Vec3.new((-x * z) / th, -z, 1.0f32 - (z * z) / th),
+        )
+    } else {
+        math.Mat3.from_cols(
+            math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        )
+    }
+    if std.f32.abs(roll) <= 1.0e-12f32 {
+        return ortho_mat3(b_mat)
+    }
+    let r_mat = math.Mat3.from_axis_angle(nor, roll)
+    ortho_mat3(math.Mat3.mul(r_mat, b_mat))
+}
+
+priv fn ortho_mat3(m: math.Mat3) -> math.Mat3 {
+    let cx = match math.Vec3.try_normalize(m.x_axis) {
+        .Some(v) => v,
+        .None => math.Vec3.X,
+    }
+    let cy_raw = math.Vec3.sub(m.y_axis, math.Vec3.scale(cx, math.Vec3.dot(m.y_axis, cx)))
+    let cy = match math.Vec3.try_normalize(cy_raw) {
+        .Some(v) => v,
+        .None => {
+            let alt = if std.f32.abs(cx.z) < 0.9f32 { math.Vec3.Z } else { math.Vec3.Y }
+            let alt_orth = math.Vec3.sub(alt, math.Vec3.scale(cx, math.Vec3.dot(alt, cx)))
+            let alt_len = math.Vec3.length(alt_orth)
+            if alt_len > 0.0f32 {
+                math.Vec3.div(alt_orth, math.Vec3.splat(alt_len))
+            } else {
+                math.Vec3.Y
+            }
+        }
+    }
+    let cz_cross = math.Vec3.cross(cx, cy)
+    let cz_len = math.Vec3.length(cz_cross)
+    let cz = if cz_len > 0.0f32 {
+        math.Vec3.div(cz_cross, math.Vec3.splat(cz_len))
+    } else {
+        math.Vec3.Z
+    }
+    math.Mat3.from_cols(cx, cy, cz)
+}
+
+/// Minimal-arc rotation taking unit vector `from` to unit vector `to`.
+priv fn swing_mat3(from: math.Vec3, to: math.Vec3) -> math.Mat3 {
+    let a = match math.Vec3.try_normalize(from) {
+        .Some(v) => v,
+        .None => { return math.Mat3.IDENTITY }
+    }
+    let b = match math.Vec3.try_normalize(to) {
+        .Some(v) => v,
+        .None => { return math.Mat3.IDENTITY }
+    }
+    let d = ba_anim.safe_clamp_f32(math.Vec3.dot(a, b), -1.0f32, 1.0f32)
+    let c = math.Vec3.cross(a, b)
+    let c_len = math.Vec3.length(c)
+    if c_len < 1.0e-6f32 {
+        if d > 0.0f32 {
+            return math.Mat3.IDENTITY
+        }
+        let alt = if std.f32.abs(a.z) < 0.9f32 { math.Vec3.Z } else { math.Vec3.X }
+        let axis_raw = math.Vec3.cross(a, alt)
+        let axis = math.Vec3.normalize_or_zero(axis_raw)
+        return math.Mat3.from_axis_angle(axis, std.f32.PI)
+    }
+    math.Mat3.from_axis_angle(math.Vec3.div(c, math.Vec3.splat(c_len)), std.f32.atan2(c_len, d))
+}
+
+priv fn quat_from_mat3_clean(m: math.Mat3) -> math.Quat {
+    ba_anim.q_normalize(ba_anim.q_from_mat3(ortho_mat3(m)))
+}
+
+priv fn axis_angle_to_mat3(aa: math.Vec3) -> math.Mat3 {
+    let ang = math.Vec3.length(aa)
+    if !std.f32.is_finite(ang) || ang < 1.0e-8f32 {
+        return math.Mat3.IDENTITY
+    }
+    math.Mat3.from_axis_angle(math.Vec3.div(aa, math.Vec3.splat(ang)), ang)
+}
+
+priv fn mat3_log(m: math.Mat3) -> math.Vec3 {
+    quat_log(quat_from_mat3_clean(m))
+}
+
+priv fn mat3_exp(rv: math.Vec3) -> math.Mat3 {
+    math.Mat3.from_quat(quat_exp(rv))
+}
+
+priv fn resample_chain_mat3(mats: [math.Mat3], s_at: f32) -> math.Mat3 {
+    if mats.len() == 0u64 {
+        return math.Mat3.IDENTITY
+    }
+    if mats.len() == 1u64 {
+        return mats[0]
+    }
+    let n = mats.len() - 1u64
+    let arc = Vec.filled<f32>(n + 1u64, 0.0f32)
+    for k in 1u64..(n + 1u64) {
+        let rel = math.Mat3.mul(math.Mat3.transpose(mats[k - 1u64]), mats[k])
+        arc[k] = arc[k - 1u64] + math.Vec3.length(mat3_log(rel))
+    }
+    if arc[n] < 1.0e-7f32 {
+        return mats[n]
+    }
+    let target = ba_anim.safe_clamp_f32(s_at, 0.0f32, 1.0f32) * arc[n]
+    let k = 0u64
+    while k + 1u64 < n && arc[k + 1u64] < target {
+        k += 1u64
+    }
+    let denom = std.f32.max(arc[k + 1u64] - arc[k], 1.0e-9f32)
+    let t = ba_anim.safe_clamp_f32((target - arc[k]) / denom, 0.0f32, 1.0f32)
+    let rel2 = math.Mat3.mul(math.Mat3.transpose(mats[k]), mats[k + 1u64])
+    math.Mat3.mul(mats[k], mat3_exp(math.Vec3.scale(mat3_log(rel2), t)))
+}
+
+priv fn wrap_pi(angle: f32) -> f32 {
+    angle - TAU * std.f32.round(angle / TAU)
+}
+
+priv fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ba_anim.safe_clamp_f32((x - edge0) / std.f32.max(edge1 - edge0, 1.0e-9f32), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+// SO(3) quaternion primitives + Savitzky-Golay (SG5) + One-Euro smoothing.
+
+pub fn quat_align(q: math.Quat, q_ref: math.Quat) -> math.Quat {
+    if math.Quat.dot(q, q_ref) < 0.0f32 {
+        math.Quat.neg(q)
+    } else {
+        q
+    }
+}
+
+priv fn quat_log(q_in: math.Quat) -> math.Vec3 {
+    let q = if q_in.w < 0.0f32 {
+        math.Quat.neg(q_in)
+    } else {
+        q_in
+    }
+    let v = math.Vec3.new(q.x, q.y, q.z)
+    let s = math.Vec3.length(v)
+    if s < 1.0e-7f32 {
+        return math.Vec3.scale(v, 2.0f32)
+    }
+    let ang = 2.0f32 * std.f32.atan2(s, ba_anim.safe_clamp_f32(q.w, -1.0f32, 1.0f32))
+    math.Vec3.scale(v, ang / s)
+}
+
+priv fn quat_exp(v: math.Vec3) -> math.Quat {
+    let ang = math.Vec3.length(v)
+    if ang < 1.0e-7f32 {
+        return ba_anim.q_normalize(math.Quat.from_xyzw(0.5f32 * v.x, 0.5f32 * v.y, 0.5f32 * v.z, 1.0f32))
+    }
+    let ha = 0.5f32 * ang
+    let k = std.f32.sin(ha) / ang
+    ba_anim.q_normalize(math.Quat.from_xyzw(v.x * k, v.y * k, v.z * k, std.f32.cos(ha)))
+}
+
+priv fn rtd_reflect(idx: i64, n: u64) -> u64 {
+    if idx < 0i64 {
+        (-idx).to_u64()
+    } else {
+        let u = idx.to_u64()
+        if u >= n {
+            2u64 * (n - 1u64) - u
+        } else {
+            u
+        }
+    }
+}
+
+/// 5-point quadratic Savitzky-Golay filter on SO(3).
+pub fn sg5_filter_quats(qs: [math.Quat]) -> Vec<math.Quat> {
+    let n = qs.len()
+    if n < 5u64 {
+        let out = Vec.with_capacity<math.Quat>(n)
+        for q in qs {
+            out.push(q)
+        }
+        return out
+    }
+    let w: [f32; 5] = [
+        -3.0f32 / 35.0f32,
+        12.0f32 / 35.0f32,
+        17.0f32 / 35.0f32,
+        12.0f32 / 35.0f32,
+        -3.0f32 / 35.0f32,
+    ]
+    let aligned = Vec.with_capacity<math.Quat>(n)
+    aligned.push(ba_anim.q_normalize(qs[0]))
+    for i in 1u64..n {
+        aligned.push(quat_align(ba_anim.q_normalize(qs[i]), aligned[i - 1u64]))
+    }
+    let out = Vec.with_capacity<math.Quat>(n)
+    for i in 0u64..n {
+        let qi = aligned[i]
+        let qi_inv = math.Quat.conjugate(qi)
+        let acc = math.Vec3.ZERO
+        for k_idx in 0u64..5u64 {
+            let offset = k_idx.to_i64() - 2i64
+            let ridx = rtd_reflect(i.to_i64() + offset, n)
+            let qk = quat_align(aligned[ridx], qi)
+            let term = math.Vec3.scale(quat_log(math.Quat.mul(qi_inv, qk)), w[k_idx])
+            acc = math.Vec3.add(acc, term)
+        }
+        let q_new = ba_anim.q_normalize(math.Quat.mul(qi, quat_exp(acc)))
+        if i > 0u64 {
+            out.push(quat_align(q_new, out[i - 1u64]))
+        } else {
+            out.push(q_new)
+        }
+    }
+    out
+}
+
+/// Adaptive SO(3) One-Euro filter on a quaternion series.
+pub fn one_euro_filter_quats(qs: [math.Quat], fps: f32, f_min: f32, beta: f32, f_d: f32) -> Vec<math.Quat> {
+    let n = qs.len()
+    if n <= 2u64 {
+        let out = Vec.with_capacity<math.Quat>(n)
+        for q in qs {
+            out.push(q)
+        }
+        return out
+    }
+    let dt = 1.0f32 / std.f32.max(fps, 1.0f32)
+    let alpha_d = 1.0f32 - std.f32.exp(-(TAU * f_d * dt))
+    let out = Vec.with_capacity<math.Quat>(n)
+    let q0 = ba_anim.q_normalize(qs[0])
+    out.push(q0)
+    let prev_raw = q0
+    let omega_hat = math.Vec3.ZERO
+
+    for i in 1u64..n {
+        let raw = quat_align(ba_anim.q_normalize(qs[i]), prev_raw)
+        let omega = math.Vec3.div(
+            quat_log(math.Quat.mul(math.Quat.conjugate(prev_raw), raw)),
+            math.Vec3.splat(dt),
+        )
+        omega_hat = math.Vec3.add(
+            math.Vec3.scale(omega_hat, 1.0f32 - alpha_d),
+            math.Vec3.scale(omega, alpha_d),
+        )
+        let fc = f_min + beta * math.Vec3.length(omega_hat)
+        let alpha = 1.0f32 - std.f32.exp(-(TAU * fc * dt))
+        let prev_out = out[out.len() - 1u64]
+        let aligned_to_hat = quat_align(raw, prev_out)
+        let delta = quat_log(math.Quat.mul(math.Quat.conjugate(prev_out), aligned_to_hat))
+        let filtered = ba_anim.q_normalize(math.Quat.mul(prev_out, quat_exp(math.Vec3.scale(delta, alpha))))
+        out.push(quat_align(filtered, prev_out))
+        prev_raw = raw
+    }
+    out
+}
+
+/// Zero-phase SG5 + forward/backward One-Euro SO(3) smoothing.
+pub fn polish_quat_series(qs: [math.Quat], fps: f32, f_min: f32, beta: f32) -> Vec<math.Quat> {
+    if qs.len() < 5u64 {
+        return one_euro_filter_quats(qs, fps, f_min, beta, 1.5f32)
+    }
+    let sg = sg5_filter_quats(qs)
+    let fw = one_euro_filter_quats(sg, fps, f_min, beta, 2.0f32)
+    let rev = Vec.with_capacity<math.Quat>(sg.len())
+    for k in 0u64..sg.len() {
+        rev.push(sg[sg.len() - 1u64 - k])
+    }
+    let bw_rev = one_euro_filter_quats(rev, fps, f_min, beta, 2.0f32)
+    let bw = Vec.with_capacity<math.Quat>(sg.len())
+    for k in 0u64..sg.len() {
+        bw.push(bw_rev[sg.len() - 1u64 - k])
+    }
+
+    let out = Vec.with_capacity<math.Quat>(qs.len())
+    for i in 0u64..sg.len() {
+        let q = sg[i]
+        let bw_aligned = quat_align(bw[i], fw[i])
+        let mid = ba_anim.q_normalize(math.Quat.slerp(fw[i], bw_aligned, 0.5f32))
+        let rate = if i > 0u64 {
+            let d = std.f32.abs(math.Quat.dot(q, sg[i - 1u64]))
+            2.0f32 * std.f32.acos(ba_anim.safe_clamp_f32(d, 0.0f32, 1.0f32)) * fps
+        } else {
+            0.0f32
+        }
+        let smooth_fast = smoothstep(0.8f32, 6.0f32, rate)
+        let low = 0.65f32 - 0.50f32 * smooth_fast
+        let blended = ba_anim.q_normalize(math.Quat.slerp(q, quat_align(mid, q), low))
+        if i > 0u64 {
+            out.push(quat_align(blended, out[i - 1u64]))
+        } else {
+            out.push(blended)
+        }
+    }
+    out
+}

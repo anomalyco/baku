@@ -1,0 +1,314 @@
+namespace ba_blend
+
+// Borrowed Blender 5.0+ AttributeStorage mesh buffers for streaming consumers.
+// File payloads are not necessarily aligned, even for 32-bit scalars; buffers
+// expose packed little-endian item bytes rather than misaligned typed slices.
+
+@derive(Copy)
+pub struct Buffer {
+    pub items: [u8],
+    pub width: u64,
+    pub len: u64,
+    pub count: u64,
+}
+
+pub fn Buffer.get(b: Buffer, i: u64) -> Option<[u8]> from { b } {
+    if i >= b.len {
+        return .None
+    }
+    let slot = if b.count == 1u64 { 0u64 } else { i }
+    if slot >= b.count {
+        return .None
+    }
+    let .Some(start) = bl_checked_mul(slot, b.width) else {
+        return .None
+    }
+    let .Some(end) = bl_checked_add(start, b.width) else {
+        return .None
+    }
+    if end > b.items.len() {
+        return .None
+    }
+    return .Some(b.items[start..end])
+}
+
+/// Raw position and topology views from Blender 5.0+ AttributeStorage.
+pub struct MeshBuffers {
+    pub name: str,
+    pub old: u64,
+    pub endian: Endian,
+    pub positions: Buffer,
+    pub edges: Buffer,
+    pub corner_verts: Buffer,
+    pub corner_edges: Buffer,
+    pub face_offsets: Buffer,
+    pub uvs: Option<Buffer>,
+    pub material_indices: Option<Buffer>,
+    pub sharp_faces: Option<Buffer>,
+}
+
+/// Borrow essential mesh arrays and the first corner float2 layer without copying.
+pub fn Blend.mesh_buffers(f: Blend) -> Vec<Result<MeshBuffers, BlendError>> from { f } {
+    let out = Vec.new<Result<MeshBuffers, BlendError>>()
+    let olds = f.id_olds("ME")
+    for old in olds {
+        if f.get(old) is .Some(_) {
+            out.push(buf_mesh_read(f, old))
+        }
+    }
+    return out
+}
+
+priv fn buf_empty(width: u64) -> Buffer {
+    let empty: [u8] = []
+    return Buffer {
+        items: empty,
+        width: width,
+        len: 0u64,
+        count: 0u64,
+    }
+}
+
+priv fn buf_read(data: [u8], len: u64, has_expected: bool, expected: u64, single: bool, width: u64) -> Result<Buffer, BlendError> from { data } {
+    if !single && has_expected && expected != len {
+        return .Err(err_invalid("attribute size mismatch"))
+    }
+    let count = if single && len > 0u64 { 1u64 } else { len }
+    let .Some(total) = bl_checked_mul(count, width) else {
+        return .Err(err_invalid("short mesh buffer"))
+    }
+    if total > data.len() {
+        return .Err(err_invalid("short mesh buffer"))
+    }
+    let items = data[0u64..total]
+    return .Ok(Buffer {
+        items: items,
+        width: width,
+        len: len,
+        count: count,
+    })
+}
+
+priv fn buf_get_from(file: Blend, from_raw: u64, old: u64) -> Option<Value> from { file } {
+    let .Some(b) = file.resolve_raw(from_raw, old) else {
+        return .None
+    }
+    return Value.from_raw(file, b, 0u64)
+}
+
+priv fn buf_follow_from(file: Blend, v: Value, name: str) -> Option<Value> from { file } {
+    let .Some(field) = v.field(name) else {
+        return .None
+    }
+    let old = field.ptr("")
+    let gb = file.global_raw(old)
+    if gb is .Some(b) {
+        let target = Value.from_raw(file, b, 0u64)
+        if target is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                return .Some(t)
+            }
+        }
+    }
+    return buf_get_from(file, v.start, old)
+}
+
+priv fn buf_data_from(file: Blend, v: Value, name: str) -> Option<[u8]> from { file } {
+    let old = v.ptr(name)
+    let .Some(b) = file.local_data_raw(v.start, old) else {
+        return .None
+    }
+    return .Some(file.payload_raw(b))
+}
+
+priv fn buf_mesh_read(file: Blend, old: u64) -> Result<MeshBuffers, BlendError> from { file } {
+    let .Some(mesh) = file.get(old) else {
+        return .Err(err_invalid("missing mesh buffer"))
+    }
+    let nv_raw_opt = mesh.field("verts_num")
+    if nv_raw_opt is .None {
+        nv_raw_opt = mesh.field("totvert")
+    }
+    let nv_raw = if nv_raw_opt is .Some(f) { f.int("") } else { 0i64 }
+    if nv_raw < 0i64 {
+        return .Err(err_invalid("negative mesh count"))
+    }
+    let nv = nv_raw.to_u64()
+    let ne_raw_opt = mesh.field("edges_num")
+    if ne_raw_opt is .None {
+        ne_raw_opt = mesh.field("totedge")
+    }
+    let ne_raw = if ne_raw_opt is .Some(f) { f.int("") } else { 0i64 }
+    if ne_raw < 0i64 {
+        return .Err(err_invalid("negative mesh count"))
+    }
+    let ne = ne_raw.to_u64()
+    let nf_raw_opt = mesh.field("faces_num")
+    if nf_raw_opt is .None {
+        nf_raw_opt = mesh.field("totpoly")
+    }
+    let nf_raw = if nf_raw_opt is .Some(f) { f.int("") } else { 0i64 }
+    if nf_raw < 0i64 {
+        return .Err(err_invalid("negative mesh count"))
+    }
+    let nf = nf_raw.to_u64()
+    let nc_raw_opt = mesh.field("corners_num")
+    if nc_raw_opt is .None {
+        nc_raw_opt = mesh.field("totloop")
+    }
+    let nc_raw = if nc_raw_opt is .Some(f) { f.int("") } else { 0i64 }
+    if nc_raw < 0i64 {
+        return .Err(err_invalid("negative mesh count"))
+    }
+    let nc = nc_raw.to_u64()
+    let positions: Option<Buffer> = .None
+    let edges: Option<Buffer> = .None
+    let verts: Option<Buffer> = .None
+    let corners: Option<Buffer> = .None
+    let uvs: Option<Buffer> = .None
+    let indices: Option<Buffer> = .None
+    let sharp: Option<Buffer> = .None
+    let attr_count_raw = mesh.int("attribute_storage.dna_attributes_num")
+    let attr_count = if attr_count_raw < 0i64 { 0u64 } else { attr_count_raw.to_u64() }
+    let attrs = mesh.array("attribute_storage.dna_attributes")
+    let attr_total = attrs.len()
+    let attr_limit = if attr_count < attr_total { attr_count } else { attr_total }
+    for ai in 0u64..attr_limit {
+        let attr = attrs[ai]
+        let name = attr.string("name")
+        let storage = attr.int("storage_type")
+        if storage != 0i64 && storage != 1i64 {
+            continue
+        }
+        let bytes: [u8] = []
+        let has_expected = false
+        let expected = 0u64
+        let single = false
+        if storage == 0i64 {
+            let a_opt = buf_follow_from(file, attr, "data")
+            if a_opt is .None {
+                continue
+            }
+            let .Some(array) = a_opt else {
+                continue
+            }
+            if array.ty != "AttributeArray" {
+                continue
+            }
+            let count_i = array.int("size")
+            if count_i < 0i64 {
+                return .Err(err_invalid("negative attribute size"))
+            }
+            expected = count_i.to_u64()
+            has_expected = true
+            let d_opt = buf_data_from(file, array, "data")
+            if d_opt is .Some(d) {
+                bytes = d
+            }
+            single = array.int("is_single") != 0i64 && expected > 0u64
+        } else {
+            let s_opt = buf_follow_from(file, attr, "data")
+            if s_opt is .None {
+                continue
+            }
+            let .Some(single_v) = s_opt else {
+                continue
+            }
+            if single_v.ty != "AttributeSingle" {
+                continue
+            }
+            let d_opt = buf_data_from(file, single_v, "data")
+            if d_opt is .Some(d) {
+                bytes = d
+            }
+            single = true
+        }
+        let domain = attr.int("domain")
+        let kind = attr.int("data_type")
+        if domain == 0i64 && kind == 7i64 && name == "position" && positions is .None {
+            let b = buf_read(bytes, nv, has_expected, expected, single, 12u64)?
+            positions = .Some(b)
+        } else if domain == 1i64 && kind == 4i64 && name == ".edge_verts" && edges is .None {
+            let b = buf_read(bytes, ne, has_expected, expected, single, 8u64)?
+            edges = .Some(b)
+        } else if domain == 3i64 && kind == 3i64 && name == ".corner_vert" && verts is .None {
+            let b = buf_read(bytes, nc, has_expected, expected, single, 4u64)?
+            verts = .Some(b)
+        } else if domain == 3i64 && kind == 3i64 && name == ".corner_edge" && corners is .None {
+            let b = buf_read(bytes, nc, has_expected, expected, single, 4u64)?
+            corners = .Some(b)
+        } else if domain == 3i64 && kind == 6i64 && !name.is_empty() && uvs is .None {
+            let b = buf_read(bytes, nc, has_expected, expected, single, 8u64)?
+            uvs = .Some(b)
+        } else if domain == 2i64 && kind == 3i64 && name == "material_index" && indices is .None {
+            let b = buf_read(bytes, nf, has_expected, expected, single, 4u64)?
+            indices = .Some(b)
+        } else if domain == 2i64 && kind == 0i64 && name == "sharp_face" && sharp is .None {
+            let b = buf_read(bytes, nf, has_expected, expected, single, 1u64)?
+            sharp = .Some(b)
+        }
+    }
+    let face_len = 0u64
+    if nf != 0u64 {
+        let .Some(added) = bl_checked_add(nf, 1u64) else {
+            return .Err(err_invalid("face count"))
+        }
+        face_len = added
+    }
+    let offsets: [u8] = []
+    let off_opt = buf_data_from(file, mesh, "poly_offset_indices")
+    if off_opt is .Some(d) {
+        offsets = d
+    } else {
+        let alt_opt = buf_data_from(file, mesh, "face_offset_indices")
+        if alt_opt is .Some(d2) {
+            offsets = d2
+        }
+    }
+    let face_offsets = buf_read(offsets, face_len, false, 0u64, false, 4u64)?
+    let positions_b = buf_empty(12u64)
+    if nv != 0u64 {
+        if positions is .Some(b) {
+            positions_b = b
+        } else {
+            return .Err(err_invalid("missing mesh buffer"))
+        }
+    }
+    let edges_b = buf_empty(8u64)
+    if ne != 0u64 {
+        if edges is .Some(b) {
+            edges_b = b
+        } else {
+            return .Err(err_invalid("missing mesh buffer"))
+        }
+    }
+    let verts_b = buf_empty(4u64)
+    if nc != 0u64 {
+        if verts is .Some(b) {
+            verts_b = b
+        } else {
+            return .Err(err_invalid("missing mesh buffer"))
+        }
+    }
+    let corners_b = buf_empty(4u64)
+    if nc != 0u64 {
+        if corners is .Some(b) {
+            corners_b = b
+        } else {
+            return .Err(err_invalid("missing mesh buffer"))
+        }
+    }
+    return .Ok(MeshBuffers {
+        name: mesh.id_name(),
+        old: mesh.old,
+        endian: Endian.Little,
+        positions: positions_b,
+        edges: edges_b,
+        corner_verts: verts_b,
+        corner_edges: corners_b,
+        face_offsets: face_offsets,
+        uvs: uvs,
+        material_indices: indices,
+        sharp_faces: sharp,
+    })
+}

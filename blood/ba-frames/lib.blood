@@ -1,0 +1,1017 @@
+namespace ba_frames
+
+// Shared frame proof, cache keys, receipts/manifests/reports, and legacy JSON
+// serialization for ba-frames. Pure Blood 0.0.30.
+
+@derive(Copy, Show)
+pub struct ImageStats {
+    pub width: u32
+    pub height: u32
+    pub mean_luma: f32
+    pub min_luma: f32
+    pub max_luma: f32
+    pub std_luma: f32
+    pub clipped_pct: f32
+    pub is_blank: bool
+}
+
+pub fn ImageStats.eq(a: ImageStats, b: ImageStats) -> bool {
+    a.width == b.width &&
+        a.height == b.height &&
+        a.mean_luma == b.mean_luma &&
+        a.min_luma == b.min_luma &&
+        a.max_luma == b.max_luma &&
+        a.std_luma == b.std_luma &&
+        a.clipped_pct == b.clipped_pct &&
+        a.is_blank == b.is_blank
+}
+
+@derive(Show)
+pub struct VerifiedExr {
+    pub depth: u8
+    pub alpha: bool
+    pub has_named_layers: bool
+    pub pixels_hex: str
+    pub stats: ImageStats
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameFormat {
+    Png
+    OpenExr
+    OpenExrMultilayer
+}
+
+pub fn FrameFormat.parse(name: str) -> Result<FrameFormat, str> {
+    if name == "PNG" {
+        return .Ok(.Png)
+    }
+    if name == "OPEN_EXR" {
+        return .Ok(.OpenExr)
+    }
+    if name == "OPEN_EXR_MULTILAYER" {
+        return .Ok(.OpenExrMultilayer)
+    }
+    .Err("unsupported frame format '${name}'")
+}
+
+pub fn FrameFormat.as_str(f: FrameFormat) -> str {
+    match f {
+        .Png => "PNG"
+        .OpenExr => "OPEN_EXR"
+        .OpenExrMultilayer => "OPEN_EXR_MULTILAYER"
+    }
+}
+
+pub fn FrameFormat.extension(f: FrameFormat) -> str {
+    match f {
+        .Png => "png"
+        .OpenExr => "exr"
+        .OpenExrMultilayer => "exr"
+    }
+}
+
+pub fn FrameFormat.tag(f: FrameFormat) -> u8 {
+    match f {
+        .Png => 0u8
+        .OpenExr => 1u8
+        .OpenExrMultilayer => 2u8
+    }
+}
+
+pub fn FrameFormat.from_tag(tag: u8) -> Result<FrameFormat, str> {
+    if tag == 0u8 {
+        return .Ok(.Png)
+    }
+    if tag == 1u8 {
+        return .Ok(.OpenExr)
+    }
+    if tag == 2u8 {
+        return .Ok(.OpenExrMultilayer)
+    }
+    .Err("unknown frame format tag ${tag}")
+}
+
+pub fn FrameFormat.is_png(f: FrameFormat) -> bool {
+    f == .Png
+}
+
+pub fn FrameFormat.is_exr(f: FrameFormat) -> bool {
+    f == .OpenExr || f == .OpenExrMultilayer
+}
+
+pub fn FrameFormat.is_default(f: FrameFormat) -> bool {
+    f == .Png
+}
+
+@derive(Copy, Eq, Show)
+pub enum Provenance {
+    Exact
+    Mixed
+}
+
+@derive(Eq, Show)
+pub struct Frozen {
+    pub scene: str
+    pub renderer: str
+    pub size: [u32; 2]
+    pub file_format: FrameFormat
+    pub camera: Option<str>
+    pub passes: Vec<str>
+    pub mapped: Map<i32, str>
+}
+
+pub fn Frozen.from_digests(size: [u32; 2], scene: str, renderer: str) -> Frozen {
+    Frozen {
+        scene: scene.clone(),
+        renderer: renderer.clone(),
+        size: size,
+        file_format: .Png,
+        camera: .None,
+        passes: Vec.new<str>(),
+        mapped: Map.new<i32, str>(),
+    }
+}
+
+pub fn Frozen.with_format(move f: Frozen, file_format: FrameFormat) -> Frozen {
+    f.file_format = file_format
+    f
+}
+
+pub fn Frozen.with_camera(move f: Frozen, camera: Option<str>) -> Frozen {
+    f.camera = camera.clone()
+    f
+}
+
+pub fn Frozen.with_passes(move f: Frozen, passes: [str]) -> Frozen {
+    let sorted = Vec.with_capacity<str>(passes.len())
+    let i: u64 = 0u64
+    while i < passes.len() {
+        sorted.push(passes[i].clone())
+        i = i + 1u64
+    }
+    sorted.sort()
+    sorted.dedup()
+    f.passes = sorted
+    f
+}
+
+pub fn Frozen.is_legacy_png(f: Frozen) -> bool {
+    f.file_format == .Png && f.camera is .None && f.passes.len() == 0u64
+}
+
+pub fn Frozen.passes_digest(f: Frozen) -> Option<str> needs { FramesOs } {
+    if f.passes.len() == 0u64 {
+        return .None
+    }
+    let sorted = Vec.with_capacity<str>(f.passes.len())
+    let i: u64 = 0u64
+    while i < f.passes.len() {
+        sorted.push(f.passes[i].clone())
+        i = i + 1u64
+    }
+    sorted.sort()
+    sorted.dedup()
+    let h = KeyHasher.new("passes:v1")
+    h.u32(sorted.len().to_u32())
+    let j: u64 = 0u64
+    while j < sorted.len() {
+        h.str(sorted[j].clone())
+        j = j + 1u64
+    }
+    .Some(h.finish_hex())
+}
+
+pub fn Frozen.take_id(f: Frozen) -> Result<str, str> needs { FramesOs } {
+    if Frozen.is_legacy_png(f) {
+        let json_bytes = std.bytes.of_str(frm_frozen_take_json(f))
+        return .Ok(frm_key_raw("take:v1", json_bytes))
+    }
+    let pd = Frozen.passes_digest(f)
+    let h = KeyHasher.new("take:v2")
+    h.str(f.scene.clone())
+    h.str(f.renderer.clone())
+    h.u32(f.size[0])
+    h.u32(f.size[1])
+    h.u8(FrameFormat.tag(f.file_format))
+    h.opt_str(f.camera.clone())
+    h.opt_str(pd)
+    .Ok(h.finish_hex())
+}
+
+pub fn Frozen.frame_key(f: Frozen, frame: i32) -> Result<str, str> needs { FramesOs } {
+    if Frozen.is_legacy_png(f) {
+        let mapped_opt: Option<str> = f.mapped.lookup(frame)
+        let json_bytes = std.bytes.of_str(frm_frozen_frame_json(f, frame, mapped_opt))
+        return .Ok(frm_key_raw("baku.source.png:v1", json_bytes))
+    }
+    let domain = match f.file_format {
+        .Png => "baku.source.png:v2"
+        .OpenExr => "baku.source.exr:v1"
+        .OpenExrMultilayer => "baku.source.exr_multilayer:v1"
+    }
+    let pd = Frozen.passes_digest(f)
+    let mapped_opt: Option<str> = f.mapped.lookup(frame)
+    let h = KeyHasher.new(domain)
+    h.str(f.scene.clone())
+    h.str(f.renderer.clone())
+    h.u32(f.size[0])
+    h.u32(f.size[1])
+    h.u8(FrameFormat.tag(f.file_format))
+    h.opt_str(f.camera.clone())
+    h.opt_str(pd)
+    h.i32(frame)
+    h.opt_str(mapped_opt)
+    .Ok(h.finish_hex())
+}
+
+pub struct Receipt {
+    pub frame: i32
+    pub key: str
+    pub blob: str
+    pub pixels: str
+    pub bytes: u64
+    pub depth: u8
+    pub alpha: bool
+    pub format: FrameFormat
+    pub stats: ImageStats
+}
+
+pub struct Manifest {
+    pub frozen: Frozen
+    pub frames: Vec<Receipt>
+}
+
+@derive(Eq)
+pub struct Report {
+    pub requested: u64
+    pub hit_verified: u64
+    pub rematerialized: u64
+    pub rendered: u64
+    pub rejected: u64
+    pub runs: Vec<[i32; 3]>
+}
+
+pub fn frm_sha256_hex(bytes: [u8]) -> str needs { FramesOs } {
+    fos_hash_inc()
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn frm_file_hash(path: str) -> Result<str, str> needs { FramesOs, std.sys.Fs } {
+    fos_hash_inc()
+    let fd = try {
+        std.sys.Fs.open(path.clone(), .Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+        }
+        if n == 0u64 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    .Ok(std.enc.hex_32(h.finish()))
+}
+
+pub fn frm_key_raw(domain: str, json_bytes: [u8]) -> str needs { FramesOs } {
+    fos_hash_inc()
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(domain.clone()))
+    let z = Vec.filled(1u64, 0u8)
+    h.update(z)
+    h.update(json_bytes)
+    std.enc.hex_32(h.finish())
+}
+
+pub fn frm_sync_dir(dir: str) -> Result<(), str> needs { FramesOs } {
+    fos_sync_dir(dir.clone())
+}
+
+pub fn frm_atomic_write(path: str, bytes: [u8]) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    let parent: str = try {
+        std.path.parent_in(std.path.host_flavor(), path.clone())?
+    } catch {
+        std.NotFound { .. } => { return .Err("missing parent") }
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    fos_atomic_write(path.clone(), bytes, true)?
+    fos_sync_dir(parent)
+}
+
+pub fn frm_frame_path(dir: str, frame: i32) -> str {
+    frm_frame_path_for(dir, frame, .Png)
+}
+
+pub fn frm_frame_path_for(dir: str, frame: i32, format: FrameFormat) -> str {
+    let num = frm_frame_num(frame)
+    let ext = FrameFormat.extension(format)
+    let name = "frame_${num}.${ext}"
+    std.path.join_in(std.path.host_flavor(), dir.clone(), name)
+}
+
+priv fn frm_frame_num(frame: i32) -> str {
+    let v = frame.to_i64()
+    let neg = v < 0i64
+    let mag: i64 = if neg { -v } else { v }
+    let digits = "${mag}"
+    let used = if neg { digits.len() + 1u64 } else { digits.len() }
+    let zeros: u64 = if used < 4u64 { 4u64 - used } else { 0u64 }
+    let out = std.text.with_capacity(16u64)
+    if neg {
+        out.push("-")
+    }
+    let i: u64 = 0u64
+    while i < zeros {
+        out.push("0")
+        i = i + 1u64
+    }
+    out.push(digits)
+    out
+}
+
+pub fn frm_frame_runs(frames: [i32], step: i32, limit: u64) -> Vec<Vec<i32>> {
+    let out = Vec.new<Vec<i32>>()
+    let n = frames.len()
+    if n == 0u64 {
+        return out
+    }
+    let chunk: u64 = if limit == 0u64 { 1u64 } else { limit }
+    let current = Vec.new<i32>()
+    let i: u64 = 0u64
+    while i < n {
+        if i == 0u64 {
+            current.push(frames[0])
+        } else {
+            let prev64 = frames[i - 1u64].to_i64()
+            let step64 = step.to_i64()
+            let sum = prev64 + step64
+            let cont = sum >= -2147483648i64 && sum <= 2147483647i64 && sum.to_i32() == frames[i]
+            if !cont {
+                frm_push_chunks(mut out, current, chunk)
+                current.clear()
+            }
+            current.push(frames[i])
+        }
+        i = i + 1u64
+    }
+    frm_push_chunks(mut out, current, chunk)
+    out
+}
+
+priv fn frm_push_chunks(mut out: Vec<Vec<i32>>, run: Vec<i32>, chunk: u64) {
+    let n = run.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rem = n - i
+        let take: u64 = if rem < chunk { rem } else { chunk }
+        let part = Vec.with_capacity<i32>(take)
+        let j: u64 = 0u64
+        while j < take {
+            part.push(run[i + j])
+            j = j + 1u64
+        }
+        out.push(move part)
+        i = i + take
+    }
+}
+
+// --- Legacy serde_json-compatible compact key payloads -----------------------
+
+priv fn frm_jquote(s: str) -> str {
+    std.json.encode(std.json.Value.Str { value: s.clone() })
+}
+
+pub fn frm_frozen_take_json(f: Frozen) -> str {
+    let out = std.text.with_capacity(128u64)
+    out.push("[")
+    out.push(frm_jquote(f.scene.clone()))
+    out.push(",")
+    out.push(frm_jquote(f.renderer.clone()))
+    out.push(",[")
+    out.push("${f.size[0]}")
+    out.push(",")
+    out.push("${f.size[1]}")
+    out.push("]]")
+    out
+}
+
+pub fn frm_frozen_frame_json(f: Frozen, frame: i32, mapped: Option<str>) -> str {
+    let out = std.text.with_capacity(160u64)
+    out.push("[")
+    out.push(frm_jquote(f.scene.clone()))
+    out.push(",")
+    out.push(frm_jquote(f.renderer.clone()))
+    out.push(",[")
+    out.push("${f.size[0]}")
+    out.push(",")
+    out.push("${f.size[1]}")
+    out.push("],")
+    out.push("${frame}")
+    out.push(",")
+    match mapped {
+        .Some(h) => out.push(frm_jquote(h)),
+        .None => out.push("null")
+    }
+    out.push("]")
+    out
+}
+
+// --- Legacy JSON value builders (exact serde_json field order) ---------------
+
+priv fn frm_jnum_u64(v: u64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: "${v}" } }
+}
+
+priv fn frm_jnum_i32(v: i32) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: "${v}" } }
+}
+
+priv fn frm_jnum_f32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) {
+        return std.json.Value.Null
+    }
+    std.json.Value.Number { value: std.json.Number { text: std.json.encode(v) } }
+}
+
+priv fn frm_jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn frm_jstats(s: ImageStats) -> std.json.Value {
+    let o = std.json.object()
+    o.push("width", frm_jnum_u64(s.width.to_u64()))
+    o.push("height", frm_jnum_u64(s.height.to_u64()))
+    o.push("mean_luma", frm_jnum_f32(s.mean_luma))
+    o.push("min_luma", frm_jnum_f32(s.min_luma))
+    o.push("max_luma", frm_jnum_f32(s.max_luma))
+    o.push("std_luma", frm_jnum_f32(s.std_luma))
+    o.push("clipped_pct", frm_jnum_f32(s.clipped_pct))
+    o.push("is_blank", std.json.Value.Bool { value: s.is_blank })
+    o.finish()
+}
+
+priv fn frm_frozen_value(f: Frozen) -> std.json.Value {
+    let o = std.json.object()
+    o.push("scene", frm_jstr(f.scene.clone()))
+    o.push("renderer", frm_jstr(f.renderer.clone()))
+    let sz = std.buf.new<std.json.Value>()
+    std.buf.push(mut sz, frm_jnum_u64(f.size[0].to_u64()))
+    std.buf.push(mut sz, frm_jnum_u64(f.size[1].to_u64()))
+    o.push("size", std.json.Value.List { items: sz })
+    if f.file_format != .Png {
+        o.push("file_format", frm_jstr(FrameFormat.as_str(f.file_format)))
+    }
+    match f.camera.clone() {
+        .Some(cam) => o.push("camera", frm_jstr(cam)),
+        .None => {}
+    }
+    if f.passes.len() > 0u64 {
+        let arr = std.buf.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < f.passes.len() {
+            std.buf.push(mut arr, frm_jstr(f.passes[i].clone()))
+            i = i + 1u64
+        }
+        o.push("passes", std.json.Value.List { items: arr })
+    }
+    if f.mapped.len() > 0u64 {
+        let sorted = Vec.new<i32>()
+        for k in f.mapped.keys_view() {
+            sorted.push(k)
+        }
+        sorted.sort()
+        let keys = std.buf.new<str>()
+        let vals = std.buf.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < sorted.len() {
+            let frame: i32 = sorted[i]
+            std.buf.push(mut keys, "${frame}")
+            let hash = f.mapped.lookup(frame) ?? ""
+            std.buf.push(mut vals, frm_jstr(hash))
+            i = i + 1u64
+        }
+        o.push("mapped", std.json.Value.Object { keys: keys, values: vals })
+    }
+    o.finish()
+}
+
+priv fn frm_receipt_value(r: Receipt) -> std.json.Value {
+    let o = std.json.object()
+    o.push("frame", frm_jnum_i32(r.frame))
+    o.push("key", frm_jstr(r.key.clone()))
+    o.push("blob", frm_jstr(r.blob.clone()))
+    o.push("pixels", frm_jstr(r.pixels.clone()))
+    o.push("bytes", frm_jnum_u64(r.bytes))
+    o.push("depth", frm_jnum_u64(r.depth.to_u64()))
+    o.push("alpha", std.json.Value.Bool { value: r.alpha })
+    if r.format != .Png {
+        o.push("format", frm_jstr(FrameFormat.as_str(r.format)))
+    }
+    o.push("stats", frm_jstats(r.stats))
+    o.finish()
+}
+
+priv fn frm_manifest_value(m: Manifest) -> std.json.Value {
+    let o = std.json.object()
+    o.push("frozen", frm_frozen_value(m.frozen.clone()))
+    let frames = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < m.frames.len() {
+        std.buf.push(mut frames, frm_receipt_value(m.frames[i].clone()))
+        i = i + 1u64
+    }
+    o.push("frames", std.json.Value.List { items: frames })
+    o.finish()
+}
+
+priv fn frm_report_value(r: Report) -> std.json.Value {
+    let o = std.json.object()
+    o.push("requested", frm_jnum_u64(r.requested))
+    o.push("hit_verified", frm_jnum_u64(r.hit_verified))
+    o.push("rematerialized", frm_jnum_u64(r.rematerialized))
+    o.push("rendered", frm_jnum_u64(r.rendered))
+    o.push("rejected", frm_jnum_u64(r.rejected))
+    let runs = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < r.runs.len() {
+        let tri = r.runs[i]
+        let item = std.buf.new<std.json.Value>()
+        std.buf.push(mut item, frm_jnum_i32(tri[0]))
+        std.buf.push(mut item, frm_jnum_i32(tri[1]))
+        std.buf.push(mut item, frm_jnum_i32(tri[2]))
+        std.buf.push(mut runs, std.json.Value.List { items: item })
+        i = i + 1u64
+    }
+    o.push("runs", std.json.Value.List { items: runs })
+    o.finish()
+}
+
+priv fn frm_jindent(mut out: str, level: u64) {
+    let i: u64 = 0u64
+    while i < level {
+        out.push("  ")
+        i = i + 1u64
+    }
+}
+
+priv fn frm_jencode_pretty(v: std.json.Value, mut out: str, level: u64) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => { if value { out.push("true") } else { out.push("false") } }
+        .Str { value } => {
+            out.push(std.json.encode(std.json.Value.Str { value: value.clone() }))
+        }
+        .Number { value } => {
+            if value.text.len() > 0u64 {
+                out.push(value.text.clone())
+            } else {
+                out.push(std.json.encode(std.json.Value.Number { value: value.clone() }))
+            }
+        }
+        .List { items } => {
+            if items.len() == 0u64 {
+                out.push("[]")
+                return
+            }
+            out.push("[\n")
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(",\n")
+                }
+                frm_jindent(mut out, level + 1u64)
+                frm_jencode_pretty(items[i].clone(), mut out, level + 1u64)
+                i = i + 1u64
+            }
+            out.push("\n")
+            frm_jindent(mut out, level)
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0u64 {
+                out.push("{}")
+                return
+            }
+            out.push("{\n")
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if i > 0u64 {
+                    out.push(",\n")
+                }
+                frm_jindent(mut out, level + 1u64)
+                out.push(std.json.encode(std.json.Value.Str { value: keys[i].clone() }))
+                out.push(": ")
+                frm_jencode_pretty(values[i].clone(), mut out, level + 1u64)
+                i = i + 1u64
+            }
+            out.push("\n")
+            frm_jindent(mut out, level)
+            out.push("}")
+        }
+    }
+}
+
+pub fn frm_frozen_to_json(f: Frozen) -> str {
+    let out = std.text.with_capacity(256u64)
+    frm_jencode_pretty(frm_frozen_value(f), mut out, 0u64)
+    out
+}
+
+pub fn frm_receipt_to_json(r: Receipt) -> str {
+    let out = std.text.with_capacity(512u64)
+    frm_jencode_pretty(frm_receipt_value(r), mut out, 0u64)
+    out
+}
+
+pub fn frm_manifest_to_json(m: Manifest) -> str {
+    let out = std.text.with_capacity(1024u64)
+    frm_jencode_pretty(frm_manifest_value(m), mut out, 0u64)
+    out
+}
+
+pub fn frm_report_to_json(r: Report) -> str {
+    let out = std.text.with_capacity(512u64)
+    frm_jencode_pretty(frm_report_value(r), mut out, 0u64)
+    out
+}
+
+// --- Legacy JSON decoders ----------------------------------------------------
+
+priv fn frm_jparse(bytes: [u8]) -> Result<std.json.Value, str> {
+    try {
+        let v = std.json.Value.parse_bytes(bytes)?
+        .Ok(v)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid JSON"),
+    }
+}
+
+priv fn frm_jcheck_object(v: std.json.Value, allowed: [str], deny_unknown: bool) -> Result<(), str> {
+    if v is .Object { keys, .. } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let j: u64 = 0u64
+            while j < keys.len() {
+                if j != i && keys[j] == keys[i] {
+                    return .Err("duplicate field `${keys[i]}`")
+                }
+                j = j + 1u64
+            }
+            let known = false
+            let k: u64 = 0u64
+            while k < allowed.len() {
+                if keys[i] == allowed[k] {
+                    known = true
+                }
+                k = k + 1u64
+            }
+            if deny_unknown && !known {
+                return .Err("unknown field `${keys[i]}`")
+            }
+            i = i + 1u64
+        }
+        return .Ok(())
+    }
+    .Err("invalid type: expected object")
+}
+
+priv fn frm_jfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn frm_jreq(v: std.json.Value, key: str) -> Result<std.json.Value, str> {
+    match frm_jfield(v, key.clone()) {
+        .Some(x) => .Ok(x),
+        .None => .Err("missing field `${key}`")
+    }
+}
+
+priv fn frm_as_str(x: std.json.Value) -> Result<str, str> {
+    match x {
+        .Str { value } => .Ok(value.clone()),
+        _ => .Err("invalid type: expected string")
+    }
+}
+
+priv fn frm_as_bool(x: std.json.Value) -> Result<bool, str> {
+    match x {
+        .Bool { value } => .Ok(value),
+        _ => .Err("invalid type: expected boolean")
+    }
+}
+
+priv fn frm_parse_u64(raw: str) -> Option<u64> {
+    try {
+        let v = std.text.parse_u64(raw)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn frm_parse_i64(raw: str) -> Option<i64> {
+    try {
+        let v = std.text.parse_i64(raw)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn frm_parse_f64(raw: str) -> Option<f64> {
+    try {
+        let v = std.num.parse_f64(raw)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn frm_as_u64(x: std.json.Value) -> Result<u64, str> {
+    match x {
+        .Number { value } => match frm_parse_u64(value.text.clone()) {
+            .Some(v) => .Ok(v),
+            .None => .Err("invalid type: expected u64")
+        }
+        _ => .Err("invalid type: expected u64")
+    }
+}
+
+priv fn frm_as_u32(x: std.json.Value) -> Result<u32, str> {
+    let v = frm_as_u64(x)?
+    if v > 4294967295u64 {
+        return .Err("number out of range for u32")
+    }
+    .Ok(v.to_u32())
+}
+
+priv fn frm_as_u8(x: std.json.Value) -> Result<u8, str> {
+    let v = frm_as_u64(x)?
+    if v > 255u64 {
+        return .Err("number out of range for u8")
+    }
+    .Ok(v.to_u8())
+}
+
+priv fn frm_as_i32(x: std.json.Value) -> Result<i32, str> {
+    match x {
+        .Number { value } => match frm_parse_i64(value.text.clone()) {
+            .Some(v) => {
+                if v < -2147483648i64 || v > 2147483647i64 {
+                    return .Err("number out of range for i32")
+                }
+                .Ok(v.to_i32())
+            }
+            .None => .Err("invalid type: expected i32")
+        }
+        _ => .Err("invalid type: expected i32")
+    }
+}
+
+priv fn frm_as_f32(x: std.json.Value) -> Result<f32, str> {
+    match x {
+        .Number { value } => match frm_parse_f64(value.text.clone()) {
+            .Some(v) => .Ok(v.to_f32()),
+            .None => .Err("invalid type: expected f32")
+        }
+        _ => .Err("invalid type: expected f32")
+    }
+}
+
+priv fn frm_as_list(x: std.json.Value) -> Result<Vec<std.json.Value>, str> {
+    match x {
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i = i + 1u64
+            }
+            .Ok(out)
+        }
+        _ => .Err("invalid type: expected array")
+    }
+}
+
+priv fn frm_req_str(v: std.json.Value, key: str) -> Result<str, str> {
+    frm_as_str(frm_jreq(v, key)?)
+}
+
+priv fn frm_req_bool(v: std.json.Value, key: str) -> Result<bool, str> {
+    frm_as_bool(frm_jreq(v, key)?)
+}
+
+priv fn frm_req_u64(v: std.json.Value, key: str) -> Result<u64, str> {
+    frm_as_u64(frm_jreq(v, key)?)
+}
+
+priv fn frm_req_i32(v: std.json.Value, key: str) -> Result<i32, str> {
+    frm_as_i32(frm_jreq(v, key)?)
+}
+
+priv fn frm_req_u8(v: std.json.Value, key: str) -> Result<u8, str> {
+    frm_as_u8(frm_jreq(v, key)?)
+}
+
+priv fn frm_req_u32(v: std.json.Value, key: str) -> Result<u32, str> {
+    frm_as_u32(frm_jreq(v, key)?)
+}
+
+priv fn frm_req_f32(v: std.json.Value, key: str) -> Result<f32, str> {
+    frm_as_f32(frm_jreq(v, key)?)
+}
+
+priv fn frm_stats_from_value(v: std.json.Value) -> Result<ImageStats, str> {
+    frm_jcheck_object(v, ["width", "height", "mean_luma", "min_luma", "max_luma", "std_luma", "clipped_pct", "is_blank"], false)?
+    let stats = ImageStats {
+        width: frm_req_u32(v, "width")?,
+        height: frm_req_u32(v, "height")?,
+        mean_luma: frm_req_f32(v, "mean_luma")?,
+        min_luma: frm_req_f32(v, "min_luma")?,
+        max_luma: frm_req_f32(v, "max_luma")?,
+        std_luma: frm_req_f32(v, "std_luma")?,
+        clipped_pct: frm_req_f32(v, "clipped_pct")?,
+        is_blank: frm_req_bool(v, "is_blank")?,
+    }
+    .Ok(stats)
+}
+
+priv fn frm_frozen_from_value(v: std.json.Value) -> Result<Frozen, str> {
+    frm_jcheck_object(v, ["scene", "renderer", "size", "file_format", "camera", "passes", "mapped"], true)?
+    let scene = frm_req_str(v, "scene")?
+    let renderer = frm_req_str(v, "renderer")?
+    let size_list = frm_as_list(frm_jreq(v, "size")?)?
+    if size_list.len() != 2u64 {
+        return .Err("invalid length for `size`")
+    }
+    let w = frm_as_u32(size_list[0].clone())?
+    let h = frm_as_u32(size_list[1].clone())?
+    let file_format: FrameFormat = match frm_jfield(v, "file_format") {
+        .Some(x) => FrameFormat.parse(frm_as_str(x)?)?
+        .None => .Png
+    }
+    let camera: Option<str> = match frm_jfield(v, "camera") {
+        .Some(x) => match x {
+            .Null => .None
+            .Str { value } => .Some(value.clone())
+            _ => { return .Err("invalid type for `camera`") }
+        }
+        .None => .None
+    }
+    let passes = Vec.new<str>()
+    match frm_jfield(v, "passes") {
+        .Some(x) => {
+            let list = frm_as_list(x)?
+            let i: u64 = 0u64
+            while i < list.len() {
+                passes.push(frm_as_str(list[i].clone())?)
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    let mapped = Map.new<i32, str>()
+    match frm_jfield(v, "mapped") {
+        .Some(x) => {
+            match x {
+                .Object { keys, values } => {
+                    let i: u64 = 0u64
+                    while i < keys.len() {
+                        let name = keys[i].clone()
+                        let frame = match frm_parse_i64(name.clone()) {
+                            .Some(vl) => {
+                                if vl < -2147483648i64 || vl > 2147483647i64 {
+                                    return .Err("noncanonical frame number")
+                                }
+                                vl.to_i32()
+                            }
+                            .None => { return .Err("invalid frame number") }
+                        }
+                        if name != "${frame}" {
+                            return .Err("noncanonical frame number")
+                        }
+                        let hash = match values[i] {
+                            .Str { value } => value.clone(),
+                            _ => { return .Err("invalid type for `mapped`") }
+                        }
+                        mapped.insert(frame, hash)
+                        i = i + 1u64
+                    }
+                }
+                _ => { return .Err("invalid type for `mapped`") }
+            }
+        }
+        .None => {}
+    }
+    .Ok(Frozen {
+        scene: scene,
+        renderer: renderer,
+        size: [w, h],
+        file_format: file_format,
+        camera: camera,
+        passes: passes,
+        mapped: mapped,
+    })
+}
+
+priv fn frm_receipt_from_value(v: std.json.Value) -> Result<Receipt, str> {
+    frm_jcheck_object(v, ["frame", "key", "blob", "pixels", "bytes", "depth", "alpha", "format", "stats"], true)?
+    let format: FrameFormat = match frm_jfield(v, "format") {
+        .Some(x) => FrameFormat.parse(frm_as_str(x)?)?
+        .None => .Png
+    }
+    let stats = frm_stats_from_value(frm_jreq(v, "stats")?)?
+    .Ok(Receipt {
+        frame: frm_req_i32(v, "frame")?,
+        key: frm_req_str(v, "key")?,
+        blob: frm_req_str(v, "blob")?,
+        pixels: frm_req_str(v, "pixels")?,
+        bytes: frm_req_u64(v, "bytes")?,
+        depth: frm_req_u8(v, "depth")?,
+        alpha: frm_req_bool(v, "alpha")?,
+        format: format,
+        stats: stats,
+    })
+}
+
+priv fn frm_manifest_from_value(v: std.json.Value) -> Result<Manifest, str> {
+    frm_jcheck_object(v, ["frozen", "frames"], true)?
+    let frozen = frm_frozen_from_value(frm_jreq(v, "frozen")?)?
+    let frames = Vec.new<Receipt>()
+    let list = frm_as_list(frm_jreq(v, "frames")?)?
+    let i: u64 = 0u64
+    while i < list.len() {
+        frames.push(frm_receipt_from_value(list[i].clone())?)
+        i = i + 1u64
+    }
+    .Ok(Manifest { frozen: frozen, frames: frames })
+}
+
+priv fn frm_report_from_value(v: std.json.Value) -> Result<Report, str> {
+    frm_jcheck_object(v, ["requested", "hit_verified", "rematerialized", "rendered", "rejected", "runs"], false)?
+    let runs = Vec.new<[i32; 3]>()
+    let list = frm_as_list(frm_jreq(v, "runs")?)?
+    let i: u64 = 0u64
+    while i < list.len() {
+        let tri = frm_as_list(list[i].clone())?
+        if tri.len() != 3u64 {
+            return .Err("invalid run length")
+        }
+        let a = frm_as_i32(tri[0].clone())?
+        let b = frm_as_i32(tri[1].clone())?
+        let s = frm_as_i32(tri[2].clone())?
+        runs.push([a, b, s])
+        i = i + 1u64
+    }
+    .Ok(Report {
+        requested: frm_req_u64(v, "requested")?,
+        hit_verified: frm_req_u64(v, "hit_verified")?,
+        rematerialized: frm_req_u64(v, "rematerialized")?,
+        rendered: frm_req_u64(v, "rendered")?,
+        rejected: frm_req_u64(v, "rejected")?,
+        runs: runs,
+    })
+}
+
+pub fn frm_frozen_from_json(bytes: [u8]) -> Result<Frozen, str> {
+    let v = frm_jparse(bytes)?
+    frm_frozen_from_value(v)
+}
+
+pub fn frm_receipt_from_json(bytes: [u8]) -> Result<Receipt, str> {
+    let v = frm_jparse(bytes)?
+    frm_receipt_from_value(v)
+}
+
+pub fn frm_manifest_from_json(bytes: [u8]) -> Result<Manifest, str> {
+    let v = frm_jparse(bytes)?
+    frm_manifest_from_value(v)
+}
+
+pub fn frm_report_from_json(bytes: [u8]) -> Result<Report, str> {
+    let v = frm_jparse(bytes)?
+    frm_report_from_value(v)
+}
+
+pub fn frm_encode_receipt_for(f: Frozen, r: Receipt) -> Result<Vec<u8>, str> {
+    if Frozen.is_legacy_png(f) {
+        return .Ok(std.bytes.of_str(frm_receipt_to_json(r)))
+    }
+    bin_encode_receipt(r)
+}

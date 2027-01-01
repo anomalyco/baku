@@ -1,0 +1,240 @@
+namespace ba_edit.cache
+
+// Derivative cache. The envelope binds payload and recipe, so a swapped block
+// is a miss even when it has a valid digest for a different key.
+
+pub struct Artifact<T: Discard> {
+    pub value: T
+    pub digest: str
+    pub hit: bool
+}
+
+pub trait Payload {
+    fn pack(x: Self) -> Vec<u8> fails { ba_edit.Error }
+    fn unpack(bytes: [u8]) -> Self from {} fails { ba_edit.Error }
+}
+
+priv fn cch_signature(id: str, hash: str) -> str {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str(id))
+    items.push(ba_edit.j_str(hash))
+    ba_edit.j_key("cache:v1", ba_edit.j_arr(move items))
+}
+
+priv fn cch_is_hex_id(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9')
+            || (c >= 'a' && c <= 'f')
+            || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cch_proof_matches(sig: str, proof: [u8]) -> bool {
+    if sig.len() != proof.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < proof.len() {
+        if sig.byte(i) != proof[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cch_read_quiet(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.read(path)
+    r.ok()
+}
+
+priv fn cch_decode<T: Payload>(id: str, data: [u8]) -> Option<(T, str)> {
+    if data.len() < 64u64 {
+        return .None
+    }
+    let proof = data[0u64..64u64]
+    let payload = data[64u64..]
+    let digest = ba_edit.sha256_hex(payload)
+    if !cch_proof_matches(cch_signature(id, digest.clone()), proof) {
+        return .None
+    }
+    let r: Result<T, ba_edit.Error> = try Payload.unpack<T>(payload)
+    match move r {
+        .Ok(value) => .Some((value, digest)),
+        .Err(_) => .None
+    }
+}
+
+/// Read one cached object envelope from objects/<id>.
+pub fn get(root: str, id: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    let dir = ba_edit.path_join(root, "objects")
+    let file = ba_edit.path_join(dir, id)
+    std.sys.Fs.read(file) catch {
+        e => fail ba_edit.io_err(e)
+    }
+}
+
+/// Publish one cached object envelope under objects/<id>. Disposable derived
+/// bytes, not originals or history: published atomically without a device
+/// flush for every half-second. Any power-loss damage is detected by the
+/// recipe + payload signature on the next read.
+pub fn put(root: str, id: str, digest: str, payload: [u8]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let dir = ba_edit.path_join(root, "objects")
+    std.sys.Fs.make_dir_all(dir.clone()) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let sig = cch_signature(id, digest)
+    let cap = ba_edit.checked_add_u64(64u64, payload.len())?
+    let data = Vec.with_capacity<u8>(cap)
+    data.push_bytes(std.bytes.of_str(sig))
+    data.push_bytes(payload)
+    let file = ba_edit.path_join(dir, id)
+    std.sys.Fs.write_atomic(file, data) catch {
+        e => fail ba_edit.io_err(e)
+    }
+}
+
+pub fn append(mut dst: Vec<u8>, block: [u8]) -> () fails { ba_edit.Error } {
+    if block.len() > std.u32.MAX.to_u64() {
+        fail ba_edit.err("out of range integral type conversion attempted")
+    }
+    ba_edit.push_u32_le(mut dst, block.len().to_u32())
+    dst.push_bytes(block)
+}
+
+/// Read one u32 little-endian length-prefixed block at `at`, answering the
+/// block bytes and the offset just past the block.
+pub fn split(src: [u8], at: u64) -> (Vec<u8>, u64) fails { ba_edit.Error } {
+    if at > src.len() || src.len() - at < 4u64 {
+        fail ba_edit.err("missing block length")
+    }
+    let count = ba_edit.read_u32_le(src, at).to_u64()
+    let start = at + 4u64
+    if count > src.len() - start {
+        fail ba_edit.err("truncated block")
+    }
+    let end = start + count
+    (src[start..end].to_vec(), end)
+}
+
+pub fn take(src: [u8], at: u64) -> (Vec<u8>, u64) fails { ba_edit.Error } {
+    split(src, at)?
+}
+
+/// Split a cache envelope into its 64-byte proof and payload views.
+pub fn split_envelope(data: [u8]) -> (Vec<u8>, Vec<u8>) fails { ba_edit.Error } {
+    if data.len() < 64u64 {
+        fail ba_edit.err("short artifact")
+    }
+    (data[0u64..64u64].to_vec(), data[64u64..].to_vec())
+}
+
+/// A warm build still owes the caller usable seek blocks, checkpoints, AAC
+/// and GOPs. Check exact payloads without deserializing the DSP state.
+pub fn check(root: str, id: str, digest: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    if !cch_is_hex_id(id) {
+        fail ba_edit.err("bad object key")
+    }
+    let data = get(root, id.clone())?
+    if data.len() < 64u64 {
+        fail ba_edit.err("short artifact")
+    }
+    let proof = data[0u64..64u64]
+    let payload = data[64u64..]
+    if !cch_proof_matches(cch_signature(id, digest.clone()), proof) || ba_edit.sha256_hex(payload) != digest {
+        fail ba_edit.err("changed artifact")
+    }
+}
+
+pub fn cached<T: Payload + std.Clone>(root: str, id: str, make: () -> Result<T, ba_edit.Error>) -> Artifact<T> needs { std.sys.Fs } fails { ba_edit.Error } {
+    let file = ba_edit.path_join(ba_edit.path_join(root, "objects"), id)
+    let cached_opt = cch_read_quiet(file)
+    match move cached_opt {
+        .Some(data) => {
+            let found: Option<(T, str)> = cch_decode<T>(id, data.view_of())
+            match move found {
+                .Some((value, digest)) => {
+                    return Artifact { value: value, digest: digest, hit: true }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let value = make()?
+    let payload = Payload.pack(value.clone())?
+    let digest = ba_edit.sha256_hex(payload.view_of())
+    put(root, id, digest.clone(), payload.view_of())?
+    Artifact { value: value, digest: digest, hit: false }
+}
+
+pub fn audio<T: Payload + std.Clone>(p: ba_edit.Project, id: str, make: () -> Result<T, ba_edit.Error>) -> Artifact<T> needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    if p.meter_budget.is_none() {
+        return cached(p.state.clone(), id, make)?
+    }
+    let file = ba_edit.path_join(ba_edit.path_join(p.state.clone(), "objects"), id)
+    let cached_opt: Option<Vec<u8>> = {
+        let r: Result<Vec<u8>, ba_edit.Error> = try p.read_local(file, 67108864u64)
+        r.ok()
+    }
+    match move cached_opt {
+        .Some(data) => {
+            let found: Option<(T, str)> = cch_decode<T>(id, data.view_of())
+            match move found {
+                .Some((value, digest)) => {
+                    return Artifact { value: value, digest: digest, hit: true }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let value = make()?
+    let payload = Payload.pack(value.clone())?
+    let digest = ba_edit.sha256_hex(payload.view_of())
+    Artifact { value: value, digest: digest, hit: false }
+}
+
+impl Payload for ba_edit.codec.Packets {
+    fn pack(x: Self) -> Vec<u8> fails { ba_edit.Error } {
+        let out = Vec.new<u8>()
+        ba_edit.push_i32_le(mut out, x.priming)
+        append(mut out, x.header)?
+        let i: u64 = 0u64
+        while i < x.units.len() {
+            append(mut out, x.units[i])?
+            i += 1u64
+        }
+        out
+    }
+
+    fn unpack(bytes: [u8]) -> Self fails { ba_edit.Error } {
+        if bytes.len() < 4u64 {
+            fail ba_edit.err("missing codec header")
+        }
+        let priming = ba_edit.read_i32_le(bytes, 0u64)
+        let h = split(bytes, 4u64)?
+        let header: Vec<u8> = h.0
+        let at: u64 = h.1
+        let units = Vec.new<Vec<u8>>()
+        while at < bytes.len() {
+            let (unit, next) = split(bytes, at)?
+            if unit.is_empty() {
+                fail ba_edit.err("empty packet")
+            }
+            units.push(move unit)
+            at = next
+        }
+        ba_edit.codec.Packets { priming: priming, header: header, units: units }
+    }
+}

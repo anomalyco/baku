@@ -1,0 +1,329 @@
+// CONTRACT: capillary
+// WGSL source: crates/ba-fluid-gpu/shaders/capillary.wgsl
+// Namespace: ba_fluid_gpu.k.capillary
+//
+// Uniform struct (WGSL Sheet, 32 words = 128 bytes) + trailing arrayLength:
+//   pr_params layout (PARAM_WORDS = 36 words, multiple of 4):
+//     word  0..3  : dims    (u32) nx, ny, film_mode, wave_substeps
+//     word  4..7  : grid    (f32) origin_x, origin_y, pitch_x, pitch_y
+//     word  8..11 : physics (f32) gravity, sigma/rho, effective_depth, damping
+//     word 12..15 : time    (f32) wave_dt, bulk_dt, time_back_from_pose, wake_coupling
+//     word 16..19 : body    (f32) centre_x, centre_y, cos, sin
+//     word 20..23 : tool    (f32) half_ext_x, half_ext_y, bottom_rel_bed, omega
+//     word 24..27 : motion  (f32) vel_x, vel_y, enabled, vel_z
+//     word 28..31 : kick    (f32) deposits_pending, twice_kinematic_viscosity, 0, 0
+//     word 32     : bulk_len = arrayLength(&bulk) in elements (u32, vec4 cell count)
+//     word 33..35 : _pad
+//
+// BulkClock (WGSL storage struct, read-only, word offsets):
+//   word 0 = fastest (u32), word 1 = remaining (f32), word 2 = dt (f32),
+//   word 3 = peak_cfl (f32), word 4 = steps (u32).
+//
+// Slots (per entry point, ONLY referenced slots are bound):
+//   drive_sheet: workgroup_size (128,1,1), param_words = 36
+//     rw_f(0) = bulk        (SLOT_BULK = 0)      reads bulk[i].x/w, writes bulk[i].x/w
+//     rw_f(1) = wave_in     (SLOT_WAVE_IN = 1)   reads/writes wave_in[i].y
+//     rw_f(3) = forcing     (SLOT_FORCING = 3)   reads forcing[i].xy, writes forcing[i]
+//     rw_f(6) = residual    (SLOT_RESIDUAL = 6)  reads/writes residual[i]
+//     ro_f(4) = bed         (SLOT_BED = 4)       reads bed[i]
+//     ro_u(0) = bulk_clock  (SLOT_BULK_CLOCK = 0) reads steps (word 4), remaining (word 1), dt (word 2)
+//   sheet_laplacian: workgroup_size (128,1,1), param_words = 36
+//     ro_f(1) = wave_in     (SLOT_WAVE_IN = 1)   reads wave_in[i].x and neighbour .x
+//     rw_f(2) = lap         (SLOT_LAP = 2)       writes lap[i]
+//   step_sheet: workgroup_size (128,1,1), param_words = 36
+//     ro_f(0) = bulk        (SLOT_BULK = 0)      reads bulk[i].x
+//     ro_f(1) = wave_in     (SLOT_WAVE_IN = 1)   reads wave_in[i] and neighbour .y
+//     ro_f(2) = lap         (SLOT_LAP = 2)       reads lap[i] and neighbour lap
+//     ro_f(3) = forcing     (SLOT_FORCING = 3)   reads forcing[i]
+//     ro_f(4) = bed         (SLOT_BED = 4)       reads bed[i]
+//     rw_f(5) = wave_out    (SLOT_WAVE_OUT = 5)  writes wave_out[i]
+//     ro_u(0) = bulk_clock  (SLOT_BULK_CLOCK = 0) reads dt (word 2)
+//
+// Dispatch: 1D, count = bulk_len, wg_x = 128, thread index kc.flat_id(128u32)
+// matching ba_fluid_gpu.dispatch_1d(bulk_len, 128). Tail guarded by bulk_len.
+
+namespace ba_fluid_gpu.k.capillary
+
+pub const PARAM_WORDS: u32 = 36u32
+pub const SLOT_BULK: u32 = 0u32
+pub const SLOT_WAVE_IN: u32 = 1u32
+pub const SLOT_LAP: u32 = 2u32
+pub const SLOT_FORCING: u32 = 3u32
+pub const SLOT_BED: u32 = 4u32
+pub const SLOT_WAVE_OUT: u32 = 5u32
+pub const SLOT_RESIDUAL: u32 = 6u32
+pub const SLOT_BULK_CLOCK: u32 = 0u32
+
+priv fn adaptive_driver() -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let dz = ba_fluid_gpu.kc.pu(2u32)
+    let mz = ba_fluid_gpu.kc.pf(26u32)
+    dz.eq(ba_fluid_gpu.kc.u(0u32)).and(mz.gt(ba_fluid_gpu.kc.f(0.0f32)))
+}
+
+priv fn neighbours(i: graphics.shaders.Uint) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    let n = ba_fluid_gpu.kc.pu(0u32)
+    let ny = ba_fluid_gpu.kc.pu(1u32)
+    let x = i.rem(n)
+    let im1 = i.sub(ba_fluid_gpu.kc.u(1u32))
+    let ip1 = i.add(ba_fluid_gpu.kc.u(1u32))
+    let wx = ba_fluid_gpu.kc.wsel_u(im1, i, x.eq(ba_fluid_gpu.kc.u(0u32)))
+    let wy = ba_fluid_gpu.kc.wsel_u(ip1, i, ip1.eq(n))
+    let wz = ba_fluid_gpu.kc.wsel_u(i.sub(n), i, i.lt(n))
+    let ww = ba_fluid_gpu.kc.wsel_u(ip1, i, ip1.ge(n.mul(ny)))
+    graphics.shaders.uvec4(wx, wy, wz, ww)
+}
+
+priv fn laplacian(fv: graphics.shaders.Scalar, adjacent: graphics.shaders.Vec4) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let h = ba_fluid_gpu.kc.pf2(6u32)
+    let two_f = ba_fluid_gpu.kc.f(2.0f32).mul(fv)
+    let xterm = adjacent.x.sub(two_f).add(adjacent.y).div(h.x.mul(h.x))
+    let yterm = adjacent.z.sub(two_f).add(adjacent.w).div(h.y.mul(h.y))
+    xterm.add(yterm)
+}
+
+// Inverse rigid motion at t seconds before the keyed end pose.
+priv fn contact(p: graphics.shaders.Vec2, t: graphics.shaders.Scalar, pitch: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let body_xy = ba_fluid_gpu.kc.pf2(16u32)
+    let motion_xy = ba_fluid_gpu.kc.pf2(24u32)
+    let body_z = ba_fluid_gpu.kc.pf(18u32)
+    let body_w = ba_fluid_gpu.kc.pf(19u32)
+    let tool_x = ba_fluid_gpu.kc.pf(20u32)
+    let tool_y = ba_fluid_gpu.kc.pf(21u32)
+    let tool_w = ba_fluid_gpu.kc.pf(23u32)
+    let q = p.sub(body_xy).add(motion_xy.times(t))
+    let a = t.mul(tool_w)
+    let ca = a.cos()
+    let sa = a.sin()
+    let ux = ca.mul(body_z).add(sa.mul(body_w))
+    let uy = ca.mul(body_w).sub(sa.mul(body_z))
+    let perp_x = uy.neg()
+    let perp_y = ux
+    let lx = q.x.mul(ux).add(q.y.mul(uy))
+    let ly = q.x.mul(perp_x).add(q.y.mul(perp_y))
+    let cond = tool_y.gt(tool_x)
+    let along = ba_fluid_gpu.kc.wsel_f(lx, ly, cond).div(ba_fluid_gpu.kc.f(9.0f32).mul(pitch))
+    let fl = along.floor()
+    let kx = fl.add(ba_fluid_gpu.kc.f(0.0f32))
+    let ky = fl.add(ba_fluid_gpu.kc.f(1.0f32))
+    let nx = kx.mul(ba_fluid_gpu.kc.f(12.9898f32)).sin().mul(ba_fluid_gpu.kc.f(43758.5453f32)).fract()
+    let ny = ky.mul(ba_fluid_gpu.kc.f(12.9898f32)).sin().mul(ba_fluid_gpu.kc.f(43758.5453f32)).fract()
+    let c01 = ba_fluid_gpu.kc.smoothstep(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32), along.fract())
+    let jitter = nx.mix(ny, c01).sub(ba_fluid_gpu.kc.f(0.5f32)).mul(ba_fluid_gpu.kc.f(0.32f32)).mul(pitch)
+    let r = ba_fluid_gpu.kc.f(3.6f32).mul(pitch)
+    let nr = r.neg()
+    let cov_x = ba_fluid_gpu.kc.smoothstep(nr, r, tool_x.add(jitter).sub(lx.abs()))
+    let cov_y = ba_fluid_gpu.kc.smoothstep(nr, r, tool_y.add(jitter).sub(ly.abs()))
+    cov_x.mul(cov_y)
+}
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("drive_sheet")
+    out.push("sheet_laplacian")
+    out.push("step_sheet")
+    move out
+}
+
+pub fn drive_sheet_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let bulk_len = ba_fluid_gpu.kc.pu(32u32)
+        graphics.shaders.return_if(i.ge(bulk_len))
+        let nx = ba_fluid_gpu.kc.pu(0u32)
+        let loc_x = i.rem(nx)
+        let loc_y = i.div(nx)
+        let grid_xy = ba_fluid_gpu.kc.pf2(4u32)
+        let grid_zw = ba_fluid_gpu.kc.pf2(6u32)
+        let locf = graphics.shaders.vec2(loc_x.to_f32(), loc_y.to_f32())
+        let half2 = graphics.shaders.vec2(ba_fluid_gpu.kc.f(0.5f32), ba_fluid_gpu.kc.f(0.5f32))
+        let p = grid_xy.add(locf.add(half2).mul(grid_zw))
+
+        let rbulk = graphics.shaders.rw_buffer_f32(SLOT_BULK)
+        let rwave_in = graphics.shaders.rw_buffer_f32(SLOT_WAVE_IN)
+        let rforcing = graphics.shaders.rw_buffer_f32(SLOT_FORCING)
+        let rresidual = graphics.shaders.rw_buffer_f32(SLOT_RESIDUAL)
+        let base4 = i.mul(ba_fluid_gpu.kc.u(4u32))
+        let depth_cur = graphics.shaders.local_f32(rbulk.load(base4))
+        let impulse = graphics.shaders.local_f32(ba_fluid_gpu.kc.f(0.0f32))
+
+        let kick_x = ba_fluid_gpu.kc.pf(28u32)
+        let ad = adaptive_driver()
+        let steps = graphics.shaders.load_raw_u32(SLOT_BULK_CLOCK, ba_fluid_gpu.kc.u(4u32))
+        graphics.shaders.begin_if(kick_x.gt(ba_fluid_gpu.kc.f(0.0f32)).and(ad.not().or(steps.eq(ba_fluid_gpu.kc.u(0u32)))))
+            let deposit_x = rforcing.load(base4)
+            let deposit_y = rforcing.load(base4.add(ba_fluid_gpu.kc.u(1u32)))
+            let old_depth = depth_cur.get()
+            let incoming = deposit_x.add(rresidual.load(i))
+            let next_depth = old_depth.add(incoming).max(ba_fluid_gpu.kc.f(0.0f32))
+            let added = next_depth.sub(old_depth)
+            let keep_incoming = next_depth.eq(old_depth)
+            rresidual.store(i, ba_fluid_gpu.kc.wsel_f(incoming.sub(added), incoming, keep_incoming))
+            rbulk.store(base4, next_depth)
+            depth_cur.set(next_depth)
+            let film_is_zero = ba_fluid_gpu.kc.pu(2u32).eq(ba_fluid_gpu.kc.u(0u32))
+            graphics.shaders.begin_if(deposit_x.gt(ba_fluid_gpu.kc.f(0.0f32)).and(film_is_zero.not()))
+                rbulk.store(base4.add(ba_fluid_gpu.kc.u(3u32)), ba_fluid_gpu.kc.f(1.0f32))
+            graphics.shaders.end_if()
+            impulse.set(deposit_y)
+        graphics.shaders.end_if()
+
+        let drive = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(
+            ba_fluid_gpu.kc.f(0.0f32),
+            ba_fluid_gpu.kc.f(0.0f32),
+            ba_fluid_gpu.kc.f(0.0f32),
+            ba_fluid_gpu.kc.f(0.0f32),
+        ))
+        let motion_z = ba_fluid_gpu.kc.pf(26u32)
+        let clock_dt = graphics.shaders.load_raw_u32(SLOT_BULK_CLOCK, ba_fluid_gpu.kc.u(2u32)).as_f32()
+        let active = motion_z.gt(ba_fluid_gpu.kc.f(0.0f32))
+            .and(depth_cur.get().gt(ba_fluid_gpu.kc.f(0.0f32)))
+            .and(ad.not().or(clock_dt.gt(ba_fluid_gpu.kc.f(0.0f32))))
+        graphics.shaders.begin_if(active)
+            let pitch = grid_zw.x.max(grid_zw.y)
+            let time_y = ba_fluid_gpu.kc.pf(13u32)
+            let dt = ba_fluid_gpu.kc.wsel_f(time_y, clock_dt, ad)
+            let clock_rem = graphics.shaders.load_raw_u32(SLOT_BULK_CLOCK, ba_fluid_gpu.kc.u(1u32)).as_f32()
+            let time_z = ba_fluid_gpu.kc.pf(14u32)
+            let t = ba_fluid_gpu.kc.wsel_f(time_z, clock_rem, ad)
+            let mid = t.add(ba_fluid_gpu.kc.f(0.5f32).mul(dt))
+            let body_xy = ba_fluid_gpu.kc.pf2(16u32)
+            let motion_xy = ba_fluid_gpu.kc.pf2(24u32)
+            let q = p.sub(body_xy).add(motion_xy.times(mid))
+            let tool_w = ba_fluid_gpu.kc.pf(23u32)
+            let rot = graphics.shaders.vec2(q.y.neg(), q.x)
+            let velocity = motion_xy.add(rot.times(tool_w))
+            let tool_z = ba_fluid_gpu.kc.pf(22u32)
+            let motion_w = ba_fluid_gpu.kc.pf(27u32)
+            let bed_i = graphics.shaders.load_at(SLOT_BED, i)
+            let buried = tool_z.sub(mid.mul(motion_w)).sub(bed_i).max(ba_fluid_gpu.kc.f(0.0f32))
+            let bx = depth_cur.get()
+            let depth = bx.sub(buried).max(ba_fluid_gpu.kc.f(0.0f32))
+            let top = bx.max(ba_fluid_gpu.kc.f(0.001f32))
+            let immersed = ba_fluid_gpu.kc.smoothstep(ba_fluid_gpu.kc.f(0.0f32), top, depth)
+            let start_c = contact(p, t.add(dt), pitch)
+            let end_c = contact(p, t, pitch)
+            let mid_c = contact(p, mid, pitch)
+            let cover = start_c.add(ba_fluid_gpu.kc.f(4.0f32).mul(mid_c)).add(end_c).div(ba_fluid_gpu.kc.f(6.0f32))
+            let time_w = ba_fluid_gpu.kc.pf(15u32)
+            let kick_add = time_w.mul(immersed).mul(end_c.sub(start_c)).mul(ba_fluid_gpu.kc.f(4.8f32).mul(pitch))
+            impulse.set(impulse.get().add(kick_add))
+            drive.set(graphics.shaders.vec4(
+                velocity.x.mul(immersed),
+                velocity.y.mul(immersed),
+                depth.mul(cover),
+                cover.mul(immersed),
+            ))
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.rw_f_store_v4(rforcing, i, drive.get())
+        let wy_word = base4.add(ba_fluid_gpu.kc.u(1u32))
+        let wy = rwave_in.load(wy_word)
+        rwave_in.store(wy_word, wy.add(impulse.get()))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "capillary.drive_sheet")?
+    }
+}
+
+pub fn sheet_laplacian_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let bulk_len = ba_fluid_gpu.kc.pu(32u32)
+        graphics.shaders.return_if(i.ge(bulk_len))
+        let j = neighbours(i)
+        let base4 = i.mul(ba_fluid_gpu.kc.u(4u32))
+        let f = graphics.shaders.load_at(SLOT_WAVE_IN, base4)
+        let w4 = ba_fluid_gpu.kc.u(4u32)
+        let adj = graphics.shaders.vec4(
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.x.mul(w4)),
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.y.mul(w4)),
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.z.mul(w4)),
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.w.mul(w4)),
+        )
+        let lv = laplacian(f, adj)
+        let rlap = graphics.shaders.rw_buffer_f32(SLOT_LAP)
+        rlap.store(i, lv)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "capillary.sheet_laplacian")?
+    }
+}
+
+pub fn step_sheet_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let bulk_len = ba_fluid_gpu.kc.pu(32u32)
+        graphics.shaders.return_if(i.ge(bulk_len))
+        let rwave_out = graphics.shaders.rw_buffer_f32(SLOT_WAVE_OUT)
+        let w4 = ba_fluid_gpu.kc.u(4u32)
+        let w1 = ba_fluid_gpu.kc.u(1u32)
+        let ibase = i.mul(w4)
+        let depth = graphics.shaders.load_at(SLOT_BULK, ibase).max(ba_fluid_gpu.kc.f(0.0f32))
+        let old = ba_fluid_gpu.kc.ro_f_v4(SLOT_WAVE_IN, i)
+        let j = neighbours(i)
+        let lap_i = graphics.shaders.load_at(SLOT_LAP, i)
+        let adj_lap = graphics.shaders.vec4(
+            graphics.shaders.load_at(SLOT_LAP, j.x),
+            graphics.shaders.load_at(SLOT_LAP, j.y),
+            graphics.shaders.load_at(SLOT_LAP, j.z),
+            graphics.shaders.load_at(SLOT_LAP, j.w),
+        )
+        let bend = laplacian(lap_i, adj_lap)
+        let h = depth.min(ba_fluid_gpu.kc.pf(10u32))
+        let ad = adaptive_driver()
+        let clock_dt = graphics.shaders.load_raw_u32(SLOT_BULK_CLOCK, ba_fluid_gpu.kc.u(2u32)).as_f32()
+        let dims_w = ba_fluid_gpu.kc.pu(3u32).to_f32()
+        let dt_adaptive = clock_dt.div(dims_w)
+        let time_x = ba_fluid_gpu.kc.pf(12u32)
+        let dt = ba_fluid_gpu.kc.wsel_f(time_x, dt_adaptive, ad)
+        graphics.shaders.begin_if(dt.eq(ba_fluid_gpu.kc.f(0.0f32)))
+            ba_fluid_gpu.kc.rw_f_store_v4(rwave_out, i, old)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let adj_wave_y = graphics.shaders.vec4(
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.x.mul(w4).add(w1)),
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.y.mul(w4).add(w1)),
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.z.mul(w4).add(w1)),
+            graphics.shaders.load_at(SLOT_WAVE_IN, j.w.mul(w4).add(w1)),
+        )
+        let v_lap = laplacian(old.y, adj_wave_y)
+        let gzw = ba_fluid_gpu.kc.pf2(6u32)
+        let inv = graphics.shaders.vec2(
+            ba_fluid_gpu.kc.f(1.0f32).div(gzw.x),
+            ba_fluid_gpu.kc.f(1.0f32).div(gzw.y),
+        )
+        let k = ba_fluid_gpu.kc.f(4.0f32).mul(inv.dot(inv))
+        let fc = ba_fluid_gpu.kc.ro_f_v4(SLOT_FORCING, i)
+        let fxy = graphics.shaders.vec2(fc.x, fc.y)
+        let shear = ba_fluid_gpu.kc.f(0.12f32).mul(gzw.x.min(gzw.y)).mul(fxy.length()).mul(fc.w)
+        let px = ba_fluid_gpu.kc.pf(8u32)
+        let py = ba_fluid_gpu.kc.pf(9u32)
+        let pw = ba_fluid_gpu.kc.pf(11u32)
+        let kick_y = ba_fluid_gpu.kc.pf(29u32)
+        let acc_h = px.mul(lap_i).sub(py.mul(bend))
+        let damp = kick_y.add(shear).min(ba_fluid_gpu.kc.f(0.3f32).div(dt.mul(k)))
+        let accel = h.mul(acc_h).add(damp.mul(v_lap))
+        let edge = ba_fluid_gpu.kc.smoothstep(ba_fluid_gpu.kc.f(0.00001f32), ba_fluid_gpu.kc.f(0.0004f32), depth)
+        let rate_arg = pw.add(ba_fluid_gpu.kc.f(40.0f32).mul(ba_fluid_gpu.kc.f(1.0f32).sub(edge)))
+        let rate = old.y.add(dt.mul(accel)).mul(dt.neg().mul(rate_arg).exp()).mul(edge)
+        let limit = ba_fluid_gpu.kc.f(0.45f32).mul(h)
+        let eta_arg = old.x.mul(dt.neg().mul(pw).mul(ba_fluid_gpu.kc.f(0.38f32)).exp()).add(dt.mul(rate))
+        let eta = eta_arg.clamp(limit.neg(), limit).mul(edge)
+        let crest = ba_fluid_gpu.kc.smoothstep(ba_fluid_gpu.kc.f(0.03f32), ba_fluid_gpu.kc.f(0.19f32), rate.abs())
+            .mul(ba_fluid_gpu.kc.smoothstep(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(0.0005f32), eta))
+        let decay = old.z.mul(dt.neg().mul(ba_fluid_gpu.kc.f(4.0f32)).exp())
+        let crest_out = crest.max(decay)
+        let bed_i = graphics.shaders.load_at(SLOT_BED, i)
+        ba_fluid_gpu.kc.rw_f_store_v4(rwave_out, i, graphics.shaders.vec4(eta, rate, crest_out, bed_i))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "capillary.step_sheet")?
+    }
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "drive_sheet" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "capillary", name: "drive_sheet", param_words: PARAM_WORDS, program: drive_sheet_program()? })
+    }
+    if name == "sheet_laplacian" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "capillary", name: "sheet_laplacian", param_words: PARAM_WORDS, program: sheet_laplacian_program()? })
+    }
+    if name == "step_sheet" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "capillary", name: "step_sheet", param_words: PARAM_WORDS, program: step_sheet_program()? })
+    }
+    .None
+}

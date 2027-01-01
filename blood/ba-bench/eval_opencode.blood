@@ -1,0 +1,2289 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// In-memory parser for `--format json` JSONL streams, plus agent-efficiency,
+// friction-dossier, and global prohibited-tool analysis.
+
+pub const PROHIBITED_TOOLS: [str; 6] = ["ffmpeg", "ffprobe", "python", "python3", "node", "nodejs"]
+
+priv const oc_PROHIBITED_LIBS: [str; 11] = [
+    "imageio_ffmpeg",
+    "imageio",
+    "pil",
+    "pillow",
+    "numpy",
+    "scipy",
+    "trimesh",
+    "cv2",
+    "drifts.py",
+    "coat.py",
+    "dust.py",
+]
+
+priv const oc_MAX_JSON_DEPTH: u64 = 64u64
+
+pub enum JVal {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Arr(Vec<JVal>)
+    Obj(Vec<(str, JVal)>)
+}
+
+pub fn JVal.get(v: JVal, key: str) -> Option<JVal> {
+    match v {
+        .Obj(entries) => {
+            let i = entries.len()
+            while i > 0u64 {
+                i = i - 1u64
+                if entries[i].0 == key {
+                    return .Some(entries[i].1.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_str(v: JVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_f64(v: JVal) -> Option<f64> {
+    match v {
+        .Num(n) => {
+            if std.f64.is_finite(n) {
+                .Some(n)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_u64(v: JVal) -> Option<u64> {
+    let n = match v.as_f64() {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if n >= 0.0f64 && n <= 18446744073709551616.0f64 {
+        if n >= 18446744073709551616.0f64 {
+            .Some(std.u64.MAX)
+        } else {
+            .Some(n.to_u64())
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn JVal.as_i64(v: JVal) -> Option<i64> {
+    let n = match v.as_f64() {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if n >= -9223372036854775808.0f64 && n <= 9223372036854775808.0f64 {
+        if n >= 9223372036854775808.0f64 {
+            .Some(std.i64.MAX)
+        } else if n <= -9223372036854775808.0f64 {
+            .Some(std.i64.MIN)
+        } else {
+            .Some(n.to_i64())
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn JVal.as_bool(v: JVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_array(v: JVal) -> Option<Vec<JVal>> {
+    match v {
+        .Arr(items) => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct oc_Parser {
+    priv pos: u64
+    priv depth: u64
+}
+
+priv fn oc_Parser.skip_ws(mut p: oc_Parser, input: str) {
+    while p.pos < input.len() {
+        let b = input.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn oc_Parser.peek(p: oc_Parser, input: str) -> Option<u8> {
+    if p.pos < input.len() {
+        .Some(input.byte(p.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn oc_Parser.parse_value(mut p: oc_Parser, input: str) -> JVal fails { BenchError } {
+    p.skip_ws(input)
+    let b = match p.peek(input) {
+        .Some(v) => v,
+        .None => fail berr("unexpected end of input"),
+    }
+    if b == 110u8 {
+        return p.parse_lit(input, "null", .Null)?
+    }
+    if b == 116u8 {
+        return p.parse_lit(input, "true", .Bool(true))?
+    }
+    if b == 102u8 {
+        return p.parse_lit(input, "false", .Bool(false))?
+    }
+    if b == 34u8 {
+        return .Str(p.parse_string(input)?)
+    }
+    if b == 91u8 {
+        return p.parse_array(input)?
+    }
+    if b == 123u8 {
+        return p.parse_object(input)?
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        return p.parse_number(input)?
+    }
+    fail berr("unexpected byte 0x${std.text.fmt_hex_u64(b.to_u64(), 2u64)} at ${p.pos}")
+}
+
+priv fn oc_Parser.parse_lit(mut p: oc_Parser, input: str, lit: str, val: JVal) -> JVal fails { BenchError } {
+    if std.text.matches_at(input, p.pos, lit) {
+        p.pos = p.pos + lit.len()
+        val.clone()
+    } else {
+        fail berr("invalid literal at ${p.pos}")
+    }
+}
+
+priv fn oc_hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 97u8).to_u32() + 10u32)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 65u8).to_u32() + 10u32)
+    }
+    .None
+}
+
+priv fn oc_Parser.parse_hex4(mut p: oc_Parser, input: str) -> u16 fails { BenchError } {
+    if p.pos + 4u64 > input.len() {
+        fail berr("truncated unicode escape")
+    }
+    let k: u64 = 0u64
+    while k < 4u64 {
+        if input.byte(p.pos + k) >= 0x80u8 {
+            fail berr("invalid unicode escape")
+        }
+        k = k + 1u64
+    }
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let d = match oc_hex_digit(input.byte(p.pos + i)) {
+            .Some(x) => x,
+            .None => fail berr("invalid hex in unicode escape"),
+        }
+        v = (v << 4u32) | d
+        i = i + 1u64
+    }
+    p.pos = p.pos + 4u64
+    v.to_u16()
+}
+
+priv fn oc_Parser.parse_string(mut p: oc_Parser, input: str) -> str fails { BenchError } {
+    if p.peek(input) != .Some(34u8) {
+        fail berr("expected '\"' at ${p.pos}")
+    }
+    p.pos = p.pos + 1u64
+    let out = ""
+    let chunk_start = p.pos
+    while p.pos < input.len() {
+        let b = input.byte(p.pos)
+        if b == 34u8 {
+            if chunk_start < p.pos {
+                out.push(input[chunk_start..p.pos].clone())
+            }
+            p.pos = p.pos + 1u64
+            return out
+        }
+        if b == 92u8 {
+            if chunk_start < p.pos {
+                out.push(input[chunk_start..p.pos].clone())
+            }
+            p.pos = p.pos + 1u64
+            let esc = match p.peek(input) {
+                .Some(v) => v,
+                .None => fail berr("truncated escape sequence"),
+            }
+            p.pos = p.pos + 1u64
+            if esc == 34u8 {
+                out.push_scalar(34u32)
+            } else if esc == 92u8 {
+                out.push_scalar(92u32)
+            } else if esc == 47u8 {
+                out.push_scalar(47u32)
+            } else if esc == 98u8 {
+                out.push_scalar(8u32)
+            } else if esc == 102u8 {
+                out.push_scalar(12u32)
+            } else if esc == 110u8 {
+                out.push_scalar(10u32)
+            } else if esc == 114u8 {
+                out.push_scalar(13u32)
+            } else if esc == 116u8 {
+                out.push_scalar(9u32)
+            } else if esc == 117u8 {
+                let u1 = p.parse_hex4(input)?
+                let cp: u32 = if u1 >= 0xD800u16 && u1 <= 0xDBFFu16 {
+                    let has_pair = p.pos + 2u64 <= input.len()
+                        && input.byte(p.pos) == 92u8
+                        && input.byte(p.pos + 1u64) == 117u8
+                    if has_pair {
+                        p.pos = p.pos + 2u64
+                        let u2 = p.parse_hex4(input)?
+                        if u2 >= 0xDC00u16 && u2 <= 0xDFFFu16 {
+                            let hi = (u1.to_u32() - 0xD800u32) << 10u32
+                            let lo = u2.to_u32() - 0xDC00u32
+                            0x10000u32 + (hi | lo)
+                        } else {
+                            0xFFFDu32
+                        }
+                    } else {
+                        0xFFFDu32
+                    }
+                } else if u1 >= 0xDC00u16 && u1 <= 0xDFFFu16 {
+                    0xFFFDu32
+                } else {
+                    u1.to_u32()
+                }
+                out.push_scalar(cp)
+            } else {
+                let msg = "invalid escape '"
+                msg.push_scalar(92u32)
+                msg.push_scalar(esc.to_u32())
+                msg.push("' at ${p.pos}")
+                fail berr(msg)
+            }
+            chunk_start = p.pos
+            continue
+        }
+        if b < 0x20u8 {
+            fail berr("unescaped control byte 0x${std.text.fmt_hex_u64(b.to_u64(), 2u64)} at ${p.pos}")
+        }
+        p.pos = p.pos + 1u64
+    }
+    fail berr("unterminated string")
+}
+
+priv fn oc_Parser.parse_number(mut p: oc_Parser, input: str) -> JVal fails { BenchError } {
+    let start = p.pos
+    if p.peek(input) == .Some(45u8) {
+        p.pos = p.pos + 1u64
+    }
+    let first = p.peek(input)
+    if first == .Some(48u8) {
+        p.pos = p.pos + 1u64
+    } else if first is .Some(fb) && fb >= 49u8 && fb <= 57u8 {
+        while p.peek(input) is .Some(d) && d >= 48u8 && d <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+    } else {
+        fail berr("invalid number at ${start}")
+    }
+    if p.peek(input) == .Some(46u8) {
+        p.pos = p.pos + 1u64
+        let fd = p.peek(input)
+        if !(fd is .Some(d) && d >= 48u8 && d <= 57u8) {
+            fail berr("invalid fraction at ${p.pos}")
+        }
+        while p.peek(input) is .Some(d) && d >= 48u8 && d <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+    }
+    let exp_ch = p.peek(input)
+    if exp_ch == .Some(101u8) || exp_ch == .Some(69u8) {
+        p.pos = p.pos + 1u64
+        let sc = p.peek(input)
+        if sc == .Some(43u8) || sc == .Some(45u8) {
+            p.pos = p.pos + 1u64
+        }
+        let ed = p.peek(input)
+        if !(ed is .Some(d) && d >= 48u8 && d <= 57u8) {
+            fail berr("invalid exponent at ${p.pos}")
+        }
+        while p.peek(input) is .Some(d) && d >= 48u8 && d <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+    }
+    let raw = input[start..p.pos].clone()
+    let n = match parse_f64_opt(raw) {
+        .Some(v) => v,
+        .None => fail berr("parse number ${raw}"),
+    }
+    if !std.f64.is_finite(n) {
+        fail berr("non-finite number ${raw}")
+    }
+    .Num(n)
+}
+
+priv fn oc_Parser.parse_array(mut p: oc_Parser, input: str) -> JVal fails { BenchError } {
+    if p.depth >= oc_MAX_JSON_DEPTH {
+        fail berr("JSON nesting depth exceeded")
+    }
+    p.depth = p.depth + 1u64
+    p.pos = p.pos + 1u64
+    let items = Vec.new<JVal>()
+    p.skip_ws(input)
+    if p.peek(input) == .Some(93u8) {
+        p.pos = p.pos + 1u64
+        p.depth = p.depth - 1u64
+        return .Arr(items)
+    }
+    loop {
+        items.push(p.parse_value(input)?)
+        p.skip_ws(input)
+        let c = p.peek(input)
+        if c == .Some(44u8) {
+            p.pos = p.pos + 1u64
+        } else if c == .Some(93u8) {
+            p.pos = p.pos + 1u64
+            p.depth = p.depth - 1u64
+            return .Arr(items)
+        } else {
+            fail berr("expected ',' or ']' at ${p.pos}")
+        }
+    }
+}
+
+priv fn oc_Parser.parse_object(mut p: oc_Parser, input: str) -> JVal fails { BenchError } {
+    if p.depth >= oc_MAX_JSON_DEPTH {
+        fail berr("JSON nesting depth exceeded")
+    }
+    p.depth = p.depth + 1u64
+    p.pos = p.pos + 1u64
+    let entries = Vec.new<(str, JVal)>()
+    p.skip_ws(input)
+    if p.peek(input) == .Some(125u8) {
+        p.pos = p.pos + 1u64
+        p.depth = p.depth - 1u64
+        return .Obj(entries)
+    }
+    loop {
+        p.skip_ws(input)
+        let key = p.parse_string(input)?
+        p.skip_ws(input)
+        if p.peek(input) != .Some(58u8) {
+            fail berr("expected ':' at ${p.pos}")
+        }
+        p.pos = p.pos + 1u64
+        let val = p.parse_value(input)?
+        entries.push((key, val))
+        p.skip_ws(input)
+        let c = p.peek(input)
+        if c == .Some(44u8) {
+            p.pos = p.pos + 1u64
+        } else if c == .Some(125u8) {
+            p.pos = p.pos + 1u64
+            p.depth = p.depth - 1u64
+            return .Obj(entries)
+        } else {
+            fail berr("expected ',' or '}' at ${p.pos}")
+        }
+    }
+}
+
+pub fn parse_json(input: str) -> JVal fails { BenchError } {
+    let p = oc_Parser { pos: 0u64, depth: 0u64 }
+    let val = p.parse_value(input)?
+    p.skip_ws(input)
+    if p.pos != input.len() {
+        fail berr("trailing bytes at ${p.pos}")
+    }
+    val
+}
+
+priv fn oc_try_parse_json(input: str) -> Option<JVal> {
+    try {
+        .Some(parse_json(input)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+}
+
+@derive(Copy)
+pub struct TokenUsage {
+    pub input: u64
+    pub output: u64
+    pub reasoning: u64
+    pub cache_read: u64
+    pub cache_write: u64
+}
+
+pub fn TokenUsage.default() -> TokenUsage {
+    TokenUsage {
+        input: 0u64,
+        output: 0u64,
+        reasoning: 0u64,
+        cache_read: 0u64,
+        cache_write: 0u64,
+    }
+}
+
+pub struct ToolEvent {
+    pub turn: u32
+    pub tool: str
+    pub status: str
+    pub command: str
+    pub exit_code: Option<i32>
+    pub duration_ms: Option<u64>
+    pub output: str
+}
+
+pub fn ToolEvent.default() -> ToolEvent {
+    ToolEvent {
+        turn: 0u32,
+        tool: "",
+        status: "",
+        command: "",
+        exit_code: .None,
+        duration_ms: .None,
+        output: "",
+    }
+}
+
+pub struct AgentTelemetry {
+    pub session_id: Option<str>
+    pub turns: u32
+    pub tool_calls: u32
+    pub tool_errors: u32
+    pub tokens: TokenUsage
+    pub usd_cost: f64
+    pub finish_reason: Option<str>
+    pub parse_errors: u32
+    pub final_text: str
+    pub tool_events: Vec<ToolEvent>
+}
+
+pub fn AgentTelemetry.default() -> AgentTelemetry {
+    AgentTelemetry {
+        session_id: .None,
+        turns: 0u32,
+        tool_calls: 0u32,
+        tool_errors: 0u32,
+        tokens: TokenUsage.default(),
+        usd_cost: 0.0f64,
+        finish_reason: .None,
+        parse_errors: 0u32,
+        final_text: "",
+        tool_events: Vec.new<ToolEvent>(),
+    }
+}
+
+pub struct FrictionEvent {
+    pub turn: u32
+    pub kind: str
+    pub command: str
+    pub error_code: Option<str>
+    pub message: str
+    pub fix_hint_shown: bool
+    pub fix_hint: Option<str>
+    pub recovery_turns: Option<u32>
+}
+
+priv fn friction_event_default() -> FrictionEvent {
+    FrictionEvent {
+        turn: 0u32,
+        kind: "",
+        command: "",
+        error_code: .None,
+        message: "",
+        fix_hint_shown: false,
+        fix_hint: .None,
+        recovery_turns: .None,
+    }
+}
+
+pub struct EfficiencyMetrics {
+    pub first_try_compile: Option<bool>
+    pub compile_errors: u32
+    pub retries: u32
+    pub ba_runs: u32
+    pub discovery_calls: u32
+    pub pre_render_qa: bool
+    pub pre_render_qa_signals: Vec<str>
+    pub render_calls: u32
+    pub wasted_renders: u32
+    pub wasted_render_ratio: f64
+    pub self_correction_loop: bool
+    pub prohibited_tools: Vec<str>
+    pub render_workarounds: Vec<str>
+}
+
+pub fn EfficiencyMetrics.default() -> EfficiencyMetrics {
+    EfficiencyMetrics {
+        first_try_compile: .None,
+        compile_errors: 0u32,
+        retries: 0u32,
+        ba_runs: 0u32,
+        discovery_calls: 0u32,
+        pre_render_qa: false,
+        pre_render_qa_signals: Vec.new<str>(),
+        render_calls: 0u32,
+        wasted_renders: 0u32,
+        wasted_render_ratio: 0.0f64,
+        self_correction_loop: false,
+        prohibited_tools: Vec.new<str>(),
+        render_workarounds: Vec.new<str>(),
+    }
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let trimmed = std.text.trim(s)
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < trimmed.len() {
+        if count == max_chars {
+            let out = ""
+            out.push(trimmed[0u64..at].clone())
+            out.push("...")
+            return out
+        }
+        let w = std.text.scalar_len(trimmed.byte(at))
+        if w == 0u64 {
+            at = at + 1u64
+        } else {
+            at = at + w
+        }
+        count = count + 1u64
+    }
+    trimmed
+}
+
+pub fn parse_opencode_jsonl(jsonl: str) -> AgentTelemetry {
+    let tel = AgentTelemetry.default()
+    let step_starts = 0u32
+    let step_finishes = 0u32
+    let current_turn = 0u32
+
+    for raw_line in jsonl.lines() {
+        let line = std.text.trim(raw_line)
+        if line.len() == 0u64 || !line.starts_with("{") {
+            continue
+        }
+        let root = match oc_try_parse_json(line) {
+            .Some(v) => v,
+            .None => {
+                tel.parse_errors = tel.parse_errors + 1u32
+                continue
+            }
+        }
+        if tel.session_id.is_none() {
+            match root.get("sessionID") {
+                .Some(sv) => {
+                    if sv.as_str() is .Some(sid) {
+                        if sid.len() > 0u64 {
+                            tel.session_id = .Some(sid.clone())
+                        }
+                    }
+                },
+                .None => {}
+            }
+        }
+        let ev_type = match root.get("type") {
+            .Some(tv) => match tv.as_str() {
+                .Some(ts) => ts,
+                .None => "",
+            },
+            .None => "",
+        }
+        let part = root.get("part")
+        if ev_type == "step_start" {
+            step_starts = step_starts + 1u32
+            current_turn = step_starts
+        } else if ev_type == "tool_use" {
+            if part is .Some(part_val) {
+                tel.tool_calls = tel.tool_calls + 1u32
+                let tool = match part_val.get("tool") {
+                    .Some(tv) => match tv.as_str() {
+                        .Some(ts) => ts,
+                        .None => "unknown",
+                    },
+                    .None => "unknown",
+                }
+                let state_val = match part_val.get("state") {
+                    .Some(s) => s,
+                    .None => JVal.Null,
+                }
+                let status = match state_val.get("status") {
+                    .Some(sv) => match sv.as_str() {
+                        .Some(ss) => ss,
+                        .None => "unknown",
+                    },
+                    .None => "unknown",
+                }
+                let input: Option<JVal> = match part_val.get("state") {
+                    .Some(s) => s.get("input"),
+                    .None => .None,
+                }
+                let command = oc_extract_tool_command(tool, input)
+                let output = match state_val.get("output") {
+                    .Some(ov) => match ov.as_str() {
+                        .Some(os) => os,
+                        .None => "",
+                    },
+                    .None => match state_val.get("error") {
+                        .Some(ev) => match ev.as_str() {
+                            .Some(es) => es,
+                            .None => "",
+                        },
+                        .None => "",
+                    },
+                }
+                let exit_code: Option<i32> = match state_val.get("metadata") {
+                    .Some(m) => {
+                        let ex: Option<i64> = match m.get("exit") {
+                            .Some(ev) => ev.as_i64(),
+                            .None => match m.get("metadata") {
+                                .Some(mm) => match mm.get("exit") {
+                                    .Some(ev) => ev.as_i64(),
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            },
+                        }
+                        match ex {
+                            .Some(v) => {
+                                if v >= -2147483648i64 && v <= 2147483647i64 {
+                                    .Some(v.to_i32())
+                                } else {
+                                    .None
+                                }
+                            },
+                            .None => .None,
+                        }
+                    },
+                    .None => .None,
+                }
+                let duration_ms: Option<u64> = match state_val.get("time") {
+                    .Some(tv) => {
+                        let start_o: Option<u64> = match tv.get("start") {
+                            .Some(sv) => sv.as_u64(),
+                            .None => .None,
+                        }
+                        let end_o: Option<u64> = match tv.get("end") {
+                            .Some(ev) => ev.as_u64(),
+                            .None => .None,
+                        }
+                        match start_o {
+                            .Some(start) => match end_o {
+                                .Some(end) => .Some(end.saturating_sub(start)),
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                    },
+                    .None => .None,
+                }
+                let bad_exit = match exit_code {
+                    .Some(c) => c != 0i32,
+                    .None => false,
+                }
+                if status == "error" || bad_exit {
+                    tel.tool_errors = tel.tool_errors + 1u32
+                }
+                let ev_turn: u32 = if current_turn > 1u32 { current_turn } else { 1u32 }
+                tel.tool_events.push(ToolEvent {
+                    turn: ev_turn,
+                    tool: tool,
+                    status: status,
+                    command: command,
+                    exit_code: exit_code,
+                    duration_ms: duration_ms,
+                    output: output,
+                })
+            }
+        } else if ev_type == "text" {
+            if part is .Some(pv) {
+                let txt_opt: Option<str> = match pv.get("text") {
+                    .Some(tv) => tv.as_str(),
+                    .None => .None,
+                }
+                if txt_opt is .Some(txt) {
+                    if std.text.trim(txt).len() > 0u64 {
+                        tel.final_text = truncate_chars(txt, 1200u64)
+                    }
+                }
+            }
+        } else if ev_type == "step_finish" {
+            step_finishes = step_finishes + 1u32
+            if part is .Some(pv) {
+                if pv.get("reason") is .Some(rv) {
+                    if rv.as_str() is .Some(reason) {
+                        tel.finish_reason = .Some(reason)
+                    }
+                }
+                if pv.get("cost") is .Some(cv) {
+                    if cv.as_f64() is .Some(cost) {
+                        if cost >= 0.0f64 {
+                            tel.usd_cost = tel.usd_cost + cost
+                        }
+                    }
+                }
+                if pv.get("tokens") is .Some(toks) {
+                    if toks.get("input") is .Some(v) {
+                        if v.as_u64() is .Some(n) {
+                            tel.tokens.input = tel.tokens.input + n
+                        }
+                    }
+                    if toks.get("output") is .Some(v) {
+                        if v.as_u64() is .Some(n) {
+                            tel.tokens.output = tel.tokens.output + n
+                        }
+                    }
+                    if toks.get("reasoning") is .Some(v) {
+                        if v.as_u64() is .Some(n) {
+                            tel.tokens.reasoning = tel.tokens.reasoning + n
+                        }
+                    }
+                    if toks.get("cache") is .Some(cache) {
+                        if cache.get("read") is .Some(v) {
+                            if v.as_u64() is .Some(n) {
+                                tel.tokens.cache_read = tel.tokens.cache_read + n
+                            }
+                        }
+                        if cache.get("write") is .Some(v) {
+                            if v.as_u64() is .Some(n) {
+                                tel.tokens.cache_write = tel.tokens.cache_write + n
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tel.turns = if step_starts > step_finishes { step_starts } else { step_finishes }
+    tel
+}
+
+priv fn oc_extract_tool_command(tool: str, input: Option<JVal>) -> str {
+    let inp = match input {
+        .Some(v) => v,
+        .None => return "",
+    }
+    if inp.get("command") is .Some(cv) {
+        if cv.as_str() is .Some(cmd) {
+            return cmd
+        }
+    }
+    if tool == "execute" {
+        if inp.get("code") is .Some(cv) {
+            if cv.as_str() is .Some(code) {
+                return code
+            }
+        }
+    }
+    for key in ["path", "filePath", "file_path", "pattern", "query", "url"] {
+        if inp.get(key) is .Some(kv) {
+            if kv.as_str() is .Some(v) {
+                return "${key}=${v}"
+            }
+        }
+    }
+    ""
+}
+
+pub fn format_opencode_transcript(tel: AgentTelemetry, stderr: str) -> str {
+    let out = ""
+    let sess = match tel.session_id {
+        .Some(s) => s,
+        .None => "-",
+    }
+    out.push("[opencode] session=${sess} turns=${tel.turns} tool_calls=${tel.tool_calls} tool_errors=${tel.tool_errors} cost=$$${fmt_f64(tel.usd_cost, 6u8)} tokens(in=${tel.tokens.input}, out=${tel.tokens.output}, reasoning=${tel.tokens.reasoning}, cache_r=${tel.tokens.cache_read}, cache_w=${tel.tokens.cache_write})\n")
+    for ev in tel.tool_events {
+        let dur = match ev.duration_ms {
+            .Some(d) => "${d}ms",
+            .None => "-",
+        }
+        if is_shell_tool(ev.tool) {
+            out.push("\n[turn ${ev.turn} | ${ev.tool} | ${ev.status} | ${dur}]\n")
+            for item in shell_lines(ev.command) {
+                if item.0 {
+                    out.push("$ ")
+                }
+                out.push(item.1)
+                out.push("\n")
+            }
+        } else {
+            out.push("\n[turn ${ev.turn} | ${ev.tool} | ${ev.status} | ${dur}] ${truncate_chars(ev.command, 200u64)}\n")
+        }
+        if ev.output.len() > 0u64 {
+            out.push("${truncate_chars(ev.output, 4000u64)}\n")
+        }
+        if ev.exit_code is .Some(code) {
+            out.push("[exit_code=${code}]\n")
+        }
+    }
+    if tel.final_text.len() > 0u64 {
+        out.push("\n[assistant]\n${tel.final_text}\n")
+    }
+    if std.text.trim(stderr).len() > 0u64 {
+        out.push("\n[stderr]\n${std.text.trim_end(stderr)}\n")
+    }
+    out
+}
+
+pub fn shell_lines(cmd: str) -> Vec<(bool, str)> {
+    let lines = Vec.new<(bool, str)>()
+    let heredoc: Option<str> = .None
+    let continued = false
+    for line in cmd.lines() {
+        if heredoc.is_some() {
+            let end = match heredoc.clone() {
+                .Some(e) => e,
+                .None => "",
+            }
+            let ends = std.text.trim(line) == end
+            lines.push((false, line.clone()))
+            if ends {
+                heredoc = .None
+            }
+            continue
+        }
+        let text: str = if line.len() > 0u64 && line.byte(line.len() - 1u64) == 92u8 {
+            line[0u64..line.len() - 1u64].clone()
+        } else {
+            line.clone()
+        }
+        if continued && lines.len() > 0u64 {
+            let idx = lines.len() - 1u64
+            let old_runs = lines[idx].0
+            let merged = lines[idx].1.clone()
+            merged.push(text)
+            lines[idx] = (old_runs, merged)
+        } else {
+            lines.push((true, text.clone()))
+        }
+        continued = text.len() < line.len()
+        if oc_find_opt(line, "<<") is .Some(idx) {
+            let tail = line[idx + 2u64..line.len()].clone()
+            if !tail.starts_with("<") {
+                let dash_trimmed = oc_trim_start_dash(tail)
+                let rest2 = std.text.trim_start(dash_trimmed)
+                let start_off: u64 = 0u64
+                while start_off < rest2.len() {
+                    let qb = rest2.byte(start_off)
+                    if qb == 39u8 || qb == 34u8 {
+                        start_off = start_off + 1u64
+                    } else {
+                        break
+                    }
+                }
+                let i = start_off
+                while i < rest2.len() {
+                    let b = rest2.byte(i)
+                    if (b >= 48u8 && b <= 57u8)
+                        || (b >= 65u8 && b <= 90u8)
+                        || (b >= 97u8 && b <= 122u8)
+                        || b == 95u8
+                    {
+                        i = i + 1u64
+                    } else {
+                        break
+                    }
+                }
+                let end = rest2[start_off..i].clone()
+                if end.len() > 0u64 {
+                    heredoc = .Some(end)
+                } else {
+                    heredoc = .None
+                }
+            }
+        }
+    }
+    lines
+}
+
+pub fn is_shell_tool(tool: str) -> bool {
+    tool == "shell"
+        || tool == "bash"
+        || tool == "sh"
+        || tool == "terminal"
+        || tool == "run_command"
+}
+
+priv fn oc_is_edit_tool(tool: str) -> bool {
+    tool == "write"
+        || tool == "edit"
+        || tool == "patch"
+        || tool == "multiedit"
+        || tool == "apply_patch"
+}
+
+priv fn oc_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn oc_trim_quotes(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 39u8 || b == 34u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 39u8 || b == 34u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn oc_base_name(t: str) -> str {
+    let i = t.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let b = t.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return t[i + 1u64..t.len()].clone()
+        }
+    }
+    t.clone()
+}
+
+priv fn oc_trim_start_dash(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == 45u8 {
+        i = i + 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn oc_push_unique(mut xs: Vec<str>, s: str) {
+    if !xs.contains(s) {
+        xs.push(s.clone())
+    }
+}
+
+priv fn oc_is_ascii_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+pub fn scan_for_render_workarounds(cmd: str, requested_device: Option<str>) -> Vec<str> {
+    let violations = Vec.new<str>()
+    let lower = std.text.ascii_lower_str(cmd)
+
+    for raw_line in cmd.lines() {
+        let trimmed = std.text.trim(raw_line)
+        if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+            continue
+        }
+        for seg in oc_split_shell_segments(trimmed) {
+            let tokens = oc_quote_trimmed_tokens(seg)
+            let t_idx = oc_find_timeout_token(tokens)
+            if t_idx is .Some(found_idx) {
+                let rest = tokens[found_idx + 1u64..tokens.len()]
+                let invokes_ba = false
+                let is_render_or_run = false
+                for tok in rest {
+                    let base = oc_base_name(tok)
+                    if base == "ba" || std.text.eq_ignore_ascii_case(base, "ba.exe") {
+                        invokes_ba = true
+                    }
+                    if tok == "run"
+                        || tok == "program.run"
+                        || tok.starts_with("render.")
+                        || tok == "--render"
+                    {
+                        is_render_or_run = true
+                    }
+                }
+                if invokes_ba && is_render_or_run {
+                    oc_push_unique(mut violations, "hardcoded_timeout_wrapper: wrapping ba run / ba render.* in timeout <N> is forbidden")
+                }
+            }
+        }
+    }
+
+    let has_shell_loop = lower.contains("for ")
+        || lower.contains("while ")
+        || lower.contains("until ")
+        || lower.contains("xargs ")
+        || lower.contains("seq ")
+    if oc_loops_over_frames(lower) {
+        oc_push_unique(mut violations, "manual_frame_render_loop: manual shell loop around render.frame / missing() instead of native render.sequence")
+    }
+    if lower.contains("missing()") && (lower.contains("render.sequence") || lower.contains("render.frame")) {
+        oc_push_unique(mut violations, "manual_missing_frame_loop: custom missing() frame-retry loop instead of native render.sequence")
+    }
+
+    let has_preset_loop = has_shell_loop
+        && (lower.contains("for p in")
+            || lower.contains("for preset in")
+            || lower.contains("for gpu in"))
+        && lower.contains("--preset")
+    if has_preset_loop {
+        oc_push_unique(mut violations, "manual_preset_retry_loop: manual bash preset retry loop instead of native --preset p1,p2,p3")
+    }
+
+    if (lower.contains("render.sequence") || lower.contains("render.frame") || lower.contains("ba run"))
+        && (lower.contains("max_secs")
+            || lower.contains("time_cap")
+            || lower.contains("round_timeout")
+            || lower.contains("3300"))
+    {
+        oc_push_unique(mut violations, "artificial_time_cap: artificial wall-clock time cap on rendering script")
+    }
+
+    if lower.contains("salvage")
+        || (lower.contains("ba-farm-seq-") && (lower.contains("attempt-") || lower.contains("cp ") || lower.contains("mv ")))
+        || (lower.contains(".baku/scratch") && (lower.contains("frame_") || lower.contains(".png") || lower.contains(".exr")))
+    {
+        oc_push_unique(mut violations, "scratch_salvage_workaround: scraping farm scratch directories instead of using native out_dir commits")
+    }
+
+    if lower.contains("--chunk_size") || lower.contains("--chunk-size") {
+        oc_push_unique(mut violations, "chunk_size_override: passing --chunk_size instead of using Baku adaptive chunking")
+    }
+
+    if requested_device is .Some(req) {
+        if std.text.eq_ignore_ascii_case(req, "GPU") {
+            for raw_line in cmd.lines() {
+                let trimmed = std.text.trim(raw_line)
+                if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+                    continue
+                }
+                let l = std.text.ascii_lower_str(trimmed)
+                let is_cycles_render = (l.contains("render.sequence") || l.contains("render.frame"))
+                    && !l.contains("workbench")
+                    && !l.contains("wireframe")
+                if is_cycles_render && (l.contains("--device cpu") || l.contains("--device=cpu")) {
+                    oc_push_unique(mut violations, "device_sabotage_cpu: downgraded Cycles render to --device CPU when GPU was requested")
+                }
+            }
+        }
+    }
+
+    let scanned_dollar_line = false
+    for raw_line in cmd.lines() {
+        let trimmed = std.text.trim_start(raw_line)
+        if trimmed.starts_with("$ ") {
+            scanned_dollar_line = true
+            let line = trimmed[2u64..trimmed.len()].clone()
+            for hit in scan_shell_command_for_prohibited(line) {
+                oc_push_unique(mut violations, "prohibited_tool_library: executed command references '${hit}'")
+            }
+        }
+    }
+    if !scanned_dollar_line {
+        for hit in scan_shell_command_for_prohibited(cmd) {
+            oc_push_unique(mut violations, "prohibited_tool_library: command/script references '${hit}'")
+        }
+    }
+    violations
+}
+
+priv fn oc_quote_trimmed_tokens(seg: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for raw in std.text.split_whitespace(seg) {
+        let t = oc_trim_quotes(raw)
+        if t.len() > 0u64 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn oc_find_timeout_token(tokens: Vec<str>) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let base = oc_base_name(tokens[i])
+        if base == "timeout" {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn scan_shell_command_for_prohibited(cmd: str) -> Vec<str> {
+    let found = Vec.new<str>()
+    oc_scan_prohibited_into(cmd, 0u64, mut found)
+    found
+}
+
+priv fn oc_scan_prohibited_into(cmd: str, depth: u64, mut found: Vec<str>) {
+    let in_heredoc_delim: Option<str> = .None
+    for raw_line in cmd.lines() {
+        let trimmed_line = std.text.trim(raw_line)
+        if in_heredoc_delim.is_some() {
+            let delim = match in_heredoc_delim.clone() {
+                .Some(d) => d,
+                .None => "",
+            }
+            if trimmed_line == delim {
+                in_heredoc_delim = .None
+            }
+            continue
+        }
+        if trimmed_line.len() == 0u64 || trimmed_line.starts_with("#") {
+            continue
+        }
+        if oc_find_opt(trimmed_line, "<<") is .Some(idx) {
+            let after_raw = oc_trim_start_dash(trimmed_line[idx + 2u64..trimmed_line.len()].clone())
+            let after = std.text.trim_start(after_raw)
+            let delim: str = if after.starts_with("'") {
+                let rest = after[1u64..after.len()].clone()
+                let end = match oc_find_opt(rest, "'") {
+                    .Some(e) => e,
+                    .None => rest.len(),
+                }
+                rest[0u64..end].clone()
+            } else if after.starts_with("\"") {
+                let rest = after[1u64..after.len()].clone()
+                let end = match oc_find_opt(rest, "\"") {
+                    .Some(e) => e,
+                    .None => rest.len(),
+                }
+                rest[0u64..end].clone()
+            } else {
+                let i: u64 = 0u64
+                while i < after.len() {
+                    let b = after.byte(i)
+                    if (b >= 48u8 && b <= 57u8)
+                        || (b >= 65u8 && b <= 90u8)
+                        || (b >= 97u8 && b <= 122u8)
+                        || b == 95u8
+                    {
+                        i = i + 1u64
+                    } else {
+                        break
+                    }
+                }
+                after[0u64..i].clone()
+            }
+            if delim.len() > 0u64 {
+                in_heredoc_delim = .Some(delim)
+            }
+        }
+        for seg in oc_split_shell_segments(trimmed_line) {
+            let exe = oc_first_executable_token(seg)
+            let skip_bare_words = false
+            if exe is .Some(exe_tok) {
+                let base = oc_base_name(exe_tok)
+                let lower = std.text.ascii_lower_str(base)
+                if oc_prohibited_token_name(lower) is .Some(name) {
+                    oc_push_unique(mut found, name)
+                }
+                if lower == "echo" || lower == "printf" || lower == "ba" {
+                    skip_bare_words = true
+                }
+                let is_shell = lower == "bash"
+                    || lower == "sh"
+                    || lower == "zsh"
+                    || lower == "dash"
+                    || lower == "ksh"
+                if depth < 2u64 && is_shell && oc_find_opt(seg, "-c") is .Some(idx) {
+                    let rest_raw = seg[idx + 2u64..seg.len()].clone()
+                    let rest = std.text.trim(rest_raw)
+                    let body = if rest.len() >= 2u64
+                        && ((rest.starts_with("\"") && rest.ends_with("\""))
+                            || (rest.starts_with("'") && rest.ends_with("'")))
+                    {
+                        rest[1u64..rest.len() - 1u64].clone()
+                    } else {
+                        rest.clone()
+                    }
+                    if body.len() > 0u64 {
+                        oc_scan_prohibited_into(body, depth + 1u64, mut found)
+                    }
+                }
+            }
+            if skip_bare_words {
+                continue
+            }
+            for word in oc_bare_shell_words(seg) {
+                if oc_prohibited_token_name(word) is .Some(name) {
+                    oc_push_unique(mut found, name)
+                }
+            }
+        }
+    }
+}
+
+priv fn oc_prohibited_token_name(token: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(token)
+    let base_i: u64 = 0u64
+    let k: u64 = 0u64
+    while k < lower.len() {
+        let b = lower.byte(k)
+        if b == 47u8 || b == 92u8 || b == 61u8 {
+            base_i = k + 1u64
+        }
+        k = k + 1u64
+    }
+    let start = base_i
+    let end = lower.len()
+    while start < end {
+        let b = lower.byte(start)
+        if b == 39u8 || b == 34u8 || b == 96u8 || b == 44u8 || b == 59u8
+            || b == 40u8 || b == 41u8 || b == 58u8 || b == 91u8 || b == 93u8
+            || b == 123u8 || b == 125u8
+        {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = lower.byte(end - 1u64)
+        if b == 39u8 || b == 34u8 || b == 96u8 || b == 44u8 || b == 59u8
+            || b == 40u8 || b == 41u8 || b == 58u8 || b == 91u8 || b == 93u8
+            || b == 123u8 || b == 125u8
+        {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    if end <= start {
+        return .None
+    }
+    let base = lower[start..end].clone()
+    let i: u64 = 0u64
+    while i < PROHIBITED_TOOLS.len() {
+        if PROHIBITED_TOOLS[i] == base {
+            return .Some(base)
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < oc_PROHIBITED_LIBS.len() {
+        if oc_PROHIBITED_LIBS[j] == base {
+            return .Some(base)
+        }
+        j = j + 1u64
+    }
+    if base.starts_with("python3.") && base.len() >= 8u64 {
+        let ok = true
+        let p: u64 = 8u64
+        while p < base.len() {
+            let b = base.byte(p)
+            if b < 48u8 || b > 57u8 {
+                ok = false
+                break
+            }
+            p = p + 1u64
+        }
+        if ok {
+            return .Some(base)
+        }
+    }
+    .None
+}
+
+priv fn oc_bare_shell_words(line: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    let cur = ""
+    let quote: Option<u32> = .None
+    let escaped = false
+    for c in std.text.chars(line) {
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quote is .Some(q) {
+            if q == 34u32 && c == 92u32 {
+                escaped = true
+            } else if c == q {
+                quote = .None
+            }
+            continue
+        }
+        if c == 34u32 || c == 39u32 {
+            cur.clear()
+            quote = .Some(c)
+        } else if c == 35u32 && cur.len() == 0u64 {
+            break
+        } else if std.text.is_whitespace(c)
+            || c == 59u32
+            || c == 124u32
+            || c == 38u32
+            || c == 40u32
+            || c == 41u32
+            || c == 60u32
+            || c == 62u32
+            || c == 44u32
+        {
+            if cur.len() > 0u64 {
+                words.push(cur.clone())
+                cur.clear()
+            }
+        } else {
+            cur.push_char(c)
+        }
+    }
+    if cur.len() > 0u64 {
+        words.push(cur.clone())
+    }
+    words
+}
+
+priv fn oc_split_shell_segments(line: str) -> Vec<str> {
+    let segs = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let quote: Option<u8> = .None
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote is .Some(q) {
+            if b == 92u8 && q == 34u8 && i + 1u64 < line.len() {
+                i = i + 2u64
+                continue
+            }
+            if b == q {
+                quote = .None
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 92u8 && i + 1u64 < line.len() {
+            i = i + 2u64
+        } else if b == 39u8 || b == 34u8 {
+            quote = .Some(b)
+            i = i + 1u64
+        } else if b == 35u8 && (i == start || oc_is_ascii_ws_byte(line.byte(i - 1u64))) {
+            break
+        } else if b == 59u8 || b == 124u8 || b == 38u8 || b == 96u8 || b == 40u8 || b == 41u8 {
+            if i > start {
+                segs.push(line[start..i].clone())
+            }
+            i = i + 1u64
+            start = i
+        } else if b == 36u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 40u8 {
+            if i > start {
+                segs.push(line[start..i].clone())
+            }
+            i = i + 2u64
+            start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if i > start {
+        segs.push(line[start..i].clone())
+    }
+    segs
+}
+
+priv fn oc_is_shell_keyword(clean: str) -> bool {
+    clean == "if"
+        || clean == "then"
+        || clean == "elif"
+        || clean == "else"
+        || clean == "fi"
+        || clean == "do"
+        || clean == "done"
+        || clean == "while"
+        || clean == "until"
+        || clean == "for"
+        || clean == "!"
+        || clean == "{"
+        || clean == "}"
+        || clean == "env"
+        || clean == "sudo"
+        || clean == "time"
+        || clean == "command"
+        || clean == "exec"
+        || clean == "nohup"
+        || clean == "nice"
+        || clean == "xargs"
+}
+
+priv fn oc_all_ident_bytes(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8)
+        {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn oc_first_executable_token(seg: str) -> Option<str> {
+    let skip_next = false
+    for tok in std.text.split_whitespace(seg) {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        let clean = oc_trim_quotes(tok)
+        if clean.len() == 0u64 {
+            continue
+        }
+        if oc_is_shell_keyword(clean) {
+            continue
+        }
+        if clean == "timeout" {
+            skip_next = true
+            continue
+        }
+        if clean.starts_with("-") {
+            continue
+        }
+        if oc_find_opt(clean, "=") is .Some(eq) {
+            let lhs = clean[0u64..eq].clone()
+            if lhs.len() > 0u64 && oc_all_ident_bytes(lhs) {
+                continue
+            }
+        }
+        return .Some(clean)
+    }
+    .None
+}
+
+pub fn extract_ba_error(output: str) -> Option<(Option<str>, str, Option<str>)> {
+    for raw_line in output.lines() {
+        let line = std.text.trim(raw_line)
+        if line.starts_with("{") {
+            let val_opt = oc_try_parse_json(line)
+            if val_opt is .Some(val) {
+                let is_false = match val.get("ok") {
+                    .Some(ov) => match ov.as_bool() {
+                        .Some(false) => true,
+                        _ => false,
+                    },
+                    .None => false,
+                }
+                if is_false {
+                    if val.get("error") is .Some(err) {
+                        let code: Option<str> = .None
+                        if err.get("details") is .Some(d) {
+                            if d.get("blood_code") is .Some(cv) {
+                                code = cv.as_str()
+                            }
+                        }
+                        if code.is_none() {
+                            if err.get("code") is .Some(cv) {
+                                code = cv.as_str()
+                            }
+                        }
+                        let msg = match err.get("message") {
+                            .Some(mv) => match mv.as_str() {
+                                .Some(ms) => ms,
+                                .None => "command returned ok=false",
+                            },
+                            .None => "command returned ok=false",
+                        }
+                        let hint: Option<str> = .None
+                        if err.get("fix_hint") is .Some(hv) {
+                            if hv.as_str() is .Some(hs) {
+                                if std.text.trim(hs).len() > 0u64 {
+                                    hint = .Some(truncate_chars(hs, 300u64))
+                                }
+                            }
+                        }
+                        return .Some((code, truncate_chars(msg, 600u64), hint))
+                    }
+                }
+            }
+        }
+    }
+    if output.contains("BLOOD_COMPILE_ERROR") {
+        return .Some((.Some("BLOOD_COMPILE_ERROR"), truncate_chars(output, 600u64), oc_extract_inline_fix_hint(output)))
+    }
+    .None
+}
+
+priv fn oc_extract_inline_fix_hint(text: str) -> Option<str> {
+    for line in text.lines() {
+        if oc_find_opt(line, "fix_hint") is .Some(idx) {
+            let rest_raw = line[idx + 8u64..line.len()].clone()
+            let at: u64 = 0u64
+            while at < rest_raw.len() {
+                let b = rest_raw.byte(at)
+                if b < 0x80u8 {
+                    if b == 34u8 || b == 58u8 || b == 61u8 || oc_is_ascii_ws_byte(b) {
+                        at = at + 1u64
+                        continue
+                    }
+                    break
+                }
+                let dec = std.text.decode_char(rest_raw, at)
+                if std.text.is_whitespace(dec.c) {
+                    at = at + dec.len
+                } else {
+                    break
+                }
+            }
+            let rest = rest_raw[at..rest_raw.len()].clone()
+            if rest.len() > 0u64 {
+                return .Some(truncate_chars(oc_trim_dquote(rest), 300u64))
+            }
+        }
+    }
+    .None
+}
+
+priv fn oc_trim_dquote(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) == 34u8 {
+        start = start + 1u64
+    }
+    while end > start && s.byte(end - 1u64) == 34u8 {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn oc_detect_qa_signals(cmd: str) -> Vec<str> {
+    let cmd_w = oc_without_lookups(cmd)
+    let sigs = Vec.new<str>()
+    for pair in [
+        ("ba lint", "ba lint"),
+        (" lint ", "ba lint"),
+        ("scene.lint", "scene.lint"),
+        ("camera.project", "camera.project"),
+        ("spatial.clearance", "spatial.clearance"),
+        ("spatial.section", "spatial.section"),
+        ("scene.overlaps", "scene.overlaps"),
+        (".clearance", "Blood clearance"),
+        (".overlaps(", "s.overlaps"),
+        (".bounds()", "o.bounds"),
+        (".project(", "cam.project"),
+        ("scene.inspect", "scene.inspect"),
+        ("scene.object_inspect", "scene.object_inspect"),
+        ("--preview", "--preview"),
+        ("--views", "--views"),
+        ("render.contact_sheet", "render.contact_sheet"),
+    ] {
+        if cmd_w.contains(pair.0) && !sigs.contains(pair.1) {
+            sigs.push(pair.1.clone())
+        }
+    }
+    sigs
+}
+
+priv fn oc_without_lookups(cmd: str) -> str {
+    let out = ""
+    let first_line = true
+    for line in cmd.lines() {
+        if !first_line {
+            out.push("\n")
+        }
+        first_line = false
+        let first_seg = true
+        for seg in oc_split_shell_segments(line) {
+            if !oc_is_discovery_cmd(seg) {
+                if !first_seg {
+                    out.push(" ; ")
+                }
+                first_seg = false
+                out.push(seg)
+            }
+        }
+    }
+    out
+}
+
+priv fn oc_renders_seg(seg: str) -> bool {
+    seg.contains("render.frame") || seg.contains("missing()")
+}
+
+priv fn oc_loops_over_frames(cmd: str) -> bool {
+    let depth: u32 = 0u32
+    for item in shell_lines(cmd) {
+        if !item.0 {
+            continue
+        }
+        for seg in oc_split_shell_segments(item.1) {
+            let head = std.text.trim(seg)
+            while head.starts_with("do ") {
+                head = head[3u64..head.len()].clone()
+            }
+            head = std.text.trim_start(head)
+            let is_for = head.starts_with("for ")
+            let is_while = head.starts_with("while ")
+            let is_until = head.starts_with("until ")
+            if is_for || is_while || is_until {
+                depth = depth + 1u32
+                if !is_for && oc_renders_seg(head) {
+                    return true
+                }
+            } else if head.starts_with("done") {
+                if depth > 0u32 {
+                    depth = depth - 1u32
+                }
+            } else if (depth > 0u32 || head.starts_with("xargs ")) && oc_renders_seg(head) && !oc_is_discovery_cmd(head) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn oc_is_discovery_cmd(cmd: str) -> bool {
+    cmd.contains("ba guide")
+        || cmd.contains("ba describe")
+        || cmd.contains("ba search")
+        || cmd.contains("ba commands")
+        || cmd.contains("schema.describe")
+        || cmd.contains("ba help")
+}
+
+priv fn oc_is_ba_global_flag_with_arg(clean: str) -> bool {
+    clean == "--session"
+        || clean == "-s"
+        || clean == "--runtime-dir"
+        || clean == "--timeout"
+        || clean == "--timeout-ms"
+        || clean == "--format"
+        || clean == "--extensions"
+        || clean == "--disable-extension"
+        || clean == "--log-level"
+        || clean == "--config"
+        || clean == "--root"
+}
+
+priv fn oc_segment_is_ba_run(seg: str) -> bool {
+    let toks = std.text.split_whitespace(seg)
+    let idx: u64 = 0u64
+    let found_ba = false
+    while idx < toks.len() {
+        let clean = oc_trim_quotes(toks[idx])
+        idx = idx + 1u64
+        if clean.len() == 0u64 {
+            continue
+        }
+        if oc_is_shell_keyword(clean) {
+            continue
+        }
+        if clean == "timeout" {
+            if idx < toks.len() {
+                idx = idx + 1u64
+            }
+            continue
+        }
+        if clean.starts_with("-") {
+            continue
+        }
+        if oc_find_opt(clean, "=") is .Some(eq) {
+            let lhs = clean[0u64..eq].clone()
+            if lhs.len() > 0u64 && oc_all_ident_bytes(lhs) {
+                continue
+            }
+        }
+        let base = oc_base_name(clean)
+        found_ba = base == "ba" || std.text.eq_ignore_ascii_case(base, "ba.exe")
+        break
+    }
+    if !found_ba {
+        return false
+    }
+
+    let subcmd: Option<str> = .None
+    while idx < toks.len() {
+        let clean = oc_trim_quotes(toks[idx])
+        idx = idx + 1u64
+        if clean.len() == 0u64 {
+            continue
+        }
+        if clean == "--help" || clean == "-h" || clean == "--version" || clean == "-V" {
+            return false
+        }
+        if oc_is_ba_global_flag_with_arg(clean) {
+            if idx < toks.len() {
+                idx = idx + 1u64
+            }
+            continue
+        }
+        if clean.starts_with("-") {
+            continue
+        }
+        subcmd = .Some(clean)
+        break
+    }
+
+    let is_run_sub = match subcmd {
+        .Some(s) => s == "run" || s == "program.run",
+        .None => false,
+    }
+    if !is_run_sub {
+        return false
+    }
+
+    let has_arg = false
+    while idx < toks.len() {
+        let clean = oc_trim_quotes(toks[idx])
+        idx = idx + 1u64
+        if clean.len() == 0u64 {
+            continue
+        }
+        if clean == "--" {
+            break
+        }
+        if clean == "--help" || clean == "-h" {
+            return false
+        }
+        has_arg = true
+    }
+    has_arg
+}
+
+pub fn is_ba_run_invocation(cmd: str) -> bool {
+    let in_heredoc_delim: Option<str> = .None
+    for raw_line in cmd.lines() {
+        let trimmed_line = std.text.trim(raw_line)
+        if in_heredoc_delim.is_some() {
+            let delim = match in_heredoc_delim.clone() {
+                .Some(d) => d,
+                .None => "",
+            }
+            if trimmed_line == delim {
+                in_heredoc_delim = .None
+            }
+            continue
+        }
+        if trimmed_line.len() == 0u64 || trimmed_line.starts_with("#") {
+            continue
+        }
+        if oc_find_opt(trimmed_line, "<<") is .Some(idx) {
+            let after_raw = oc_trim_start_dash(trimmed_line[idx + 2u64..trimmed_line.len()].clone())
+            let after = std.text.trim_start(after_raw)
+            let delim: str = if after.starts_with("'") {
+                let rest = after[1u64..after.len()].clone()
+                let end = match oc_find_opt(rest, "'") {
+                    .Some(e) => e,
+                    .None => rest.len(),
+                }
+                rest[0u64..end].clone()
+            } else if after.starts_with("\"") {
+                let rest = after[1u64..after.len()].clone()
+                let end = match oc_find_opt(rest, "\"") {
+                    .Some(e) => e,
+                    .None => rest.len(),
+                }
+                rest[0u64..end].clone()
+            } else {
+                let i: u64 = 0u64
+                while i < after.len() {
+                    let b = after.byte(i)
+                    if (b >= 48u8 && b <= 57u8)
+                        || (b >= 65u8 && b <= 90u8)
+                        || (b >= 97u8 && b <= 122u8)
+                        || b == 95u8
+                    {
+                        i = i + 1u64
+                    } else {
+                        break
+                    }
+                }
+                after[0u64..i].clone()
+            }
+            if delim.len() > 0u64 {
+                in_heredoc_delim = .Some(delim)
+            }
+        }
+        for seg in oc_split_shell_segments(trimmed_line) {
+            if oc_segment_is_ba_run(seg) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn oc_is_ba_run_in_execute(code: str) -> bool {
+    if is_ba_run_invocation(code) {
+        return true
+    }
+    let needle = "command:"
+    let i: u64 = 0u64
+    while i + needle.len() <= code.len() {
+        let matched = true
+        let k: u64 = 0u64
+        while k < needle.len() {
+            if code.byte(i + k) != needle.byte(k) {
+                matched = false
+                break
+            }
+            k = k + 1u64
+        }
+        if matched {
+            let j = i + needle.len()
+            while j < code.len() && oc_is_ascii_ws_byte(code.byte(j)) {
+                j = j + 1u64
+            }
+            if j < code.len() {
+                let q = code.byte(j)
+                if q == 34u8 || q == 39u8 || q == 96u8 {
+                    j = j + 1u64
+                    let lit = ""
+                    while j < code.len() && code.byte(j) != q {
+                        if code.byte(j) == 92u8 && j + 1u64 < code.len() {
+                            let nxt = code.byte(j + 1u64)
+                            if nxt == 110u8 {
+                                lit.push_scalar(10u32)
+                            } else if nxt == 116u8 {
+                                lit.push_scalar(9u32)
+                            } else {
+                                lit.push_scalar(nxt.to_u32())
+                            }
+                            j = j + 2u64
+                        } else {
+                            lit.push_scalar(code.byte(j).to_u32())
+                            j = j + 1u64
+                        }
+                    }
+                    if is_ba_run_invocation(lit) {
+                        return true
+                    }
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn oc_extract_final_render_target(cmd: str) -> Option<str> {
+    let cmd_w = oc_without_lookups(cmd)
+    if cmd_w.contains("--preview")
+        || cmd_w.contains("--views")
+        || cmd_w.contains("--preset workbench")
+        || cmd_w.contains("--preset wireframe")
+    {
+        return .None
+    }
+    let tokens = std.text.split_whitespace(cmd_w)
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok == "--render" && i + 1u64 < tokens.len() {
+            return .Some(oc_trim_quotes(tokens[i + 1u64]))
+        }
+        if tok.starts_with("--render=") {
+            return .Some(oc_trim_quotes(tok[9u64..tok.len()].clone()))
+        }
+        i = i + 1u64
+    }
+    if cmd_w.contains("render.frame") {
+        let j: u64 = 0u64
+        while j < tokens.len() {
+            if tokens[j] == "--path" && j + 1u64 < tokens.len() {
+                return .Some(oc_trim_quotes(tokens[j + 1u64]))
+            }
+            j = j + 1u64
+        }
+        return .Some("<render.frame>")
+    }
+    .None
+}
+
+priv fn oc_opt_i32_debug(v: Option<i32>) -> str {
+    match v {
+        .Some(c) => "Some(${c})",
+        .None => "None",
+    }
+}
+
+priv fn oc_bump_target(mut targets: Vec<(str, u32)>, target: str) {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if targets[i].0 == target {
+            let key = targets[i].0.clone()
+            targets[i] = (key, targets[i].1 + 1u32)
+            return
+        }
+        i = i + 1u64
+    }
+    targets.push((target.clone(), 1u32))
+}
+
+priv fn oc_parsed_compile_error(pe: Option<(Option<str>, str, Option<str>)>) -> bool {
+    match pe {
+        .Some(t) => match t.0 {
+            .Some(c) => c == "BLOOD_COMPILE_ERROR",
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn analyze_tool_events(events: [ToolEvent]) -> (EfficiencyMetrics, Vec<FrictionEvent>) {
+    let eff = EfficiencyMetrics.default()
+    let friction = Vec.new<FrictionEvent>()
+    let seen_final_render = false
+    let render_targets = Vec.new<(str, u32)>()
+    let failed_renders = 0u32
+    let pending_recovery = Vec.new<u64>()
+    let failed_ba_runs = 0u32
+    let sc_state: u8 = 0u8
+
+    for ev in events {
+        let is_shell = is_shell_tool(ev.tool)
+        let is_exec = ev.tool == "execute"
+        let is_failed = ev.status == "error" || match ev.exit_code {
+            .Some(c) => c != 0i32,
+            .None => false,
+        }
+
+        if oc_is_edit_tool(ev.tool) && sc_state == 1u8 {
+            sc_state = 2u8
+        }
+
+        if !is_shell && !is_exec {
+            if is_failed {
+                friction.push(FrictionEvent {
+                    turn: ev.turn,
+                    kind: "tool_error",
+                    command: "${ev.tool} ${truncate_chars(ev.command, 180u64)}",
+                    error_code: .None,
+                    message: truncate_chars(ev.output, 400u64),
+                    fix_hint_shown: false,
+                    fix_hint: .None,
+                    recovery_turns: .None,
+                })
+            }
+            continue
+        }
+
+        let cmd = ev.command
+        for w in scan_for_render_workarounds(cmd, .None) {
+            if !eff.render_workarounds.contains(w) {
+                eff.render_workarounds.push(w.clone())
+            }
+            friction.push(FrictionEvent {
+                turn: ev.turn,
+                kind: "render_workaround",
+                command: truncate_chars(cmd, 240u64),
+                error_code: .None,
+                message: w.clone(),
+                fix_hint_shown: false,
+                fix_hint: .None,
+                recovery_turns: .None,
+            })
+        }
+        let banned = scan_shell_command_for_prohibited(cmd)
+        for b in banned {
+            if !eff.prohibited_tools.contains(b) {
+                eff.prohibited_tools.push(b.clone())
+            }
+            friction.push(FrictionEvent {
+                turn: ev.turn,
+                kind: "prohibited_tool",
+                command: truncate_chars(cmd, 240u64),
+                error_code: .None,
+                message: "invoked prohibited external tool `${b}`",
+                fix_hint_shown: false,
+                fix_hint: .None,
+                recovery_turns: .None,
+            })
+        }
+
+        if oc_is_discovery_cmd(cmd) {
+            eff.discovery_calls = eff.discovery_calls + 1u32
+        }
+
+        let qa_sigs = oc_detect_qa_signals(cmd)
+        if qa_sigs.len() > 0u64 {
+            if !seen_final_render {
+                eff.pre_render_qa = true
+                for s in qa_sigs {
+                    if !eff.pre_render_qa_signals.contains(s) {
+                        eff.pre_render_qa_signals.push(s.clone())
+                    }
+                }
+            }
+            if sc_state == 0u8 {
+                sc_state = 1u8
+            } else if sc_state == 2u8 {
+                sc_state = 3u8
+            }
+        }
+
+        if sc_state == 1u8 && (cmd.contains(".blood") && (cmd.contains(">") || cmd.contains("ba run "))) {
+            sc_state = 2u8
+        }
+
+        if cmd.contains("session.close") {
+            friction.push(FrictionEvent {
+                turn: ev.turn,
+                kind: "session_close_trap",
+                command: truncate_chars(cmd, 240u64),
+                error_code: .None,
+                message: "called `session.close` (check whether `session.shutdown` was needed to stop ba-daemon)",
+                fix_hint_shown: ev.output.contains("fix_hint"),
+                fix_hint: oc_extract_inline_fix_hint(ev.output),
+                recovery_turns: .None,
+            })
+        }
+
+        let is_ba_run = if is_exec {
+            oc_is_ba_run_in_execute(cmd)
+        } else {
+            is_ba_run_invocation(cmd)
+        }
+        let is_ba_cmd = is_ba_run || cmd.contains("ba ") || cmd.starts_with("ba")
+        let parsed_err = extract_ba_error(ev.output)
+        let has_parsed_err = parsed_err.is_some()
+        let parsed_compile = oc_parsed_compile_error(parsed_err)
+        let is_compile_err = parsed_compile
+            || ev.output.contains("BLOOD_COMPILE_ERROR")
+            || ev.output.contains("blood compile error")
+
+        let trimmed_cmd = std.text.trim(cmd)
+        let is_help_only = trimmed_cmd.ends_with("--help") || trimmed_cmd.ends_with(" -h")
+
+        if is_ba_run && !is_help_only {
+            eff.ba_runs = eff.ba_runs + 1u32
+            if is_compile_err {
+                eff.compile_errors = eff.compile_errors + 1u32
+                if eff.first_try_compile.is_none() {
+                    eff.first_try_compile = .Some(false)
+                }
+            } else if !is_failed && !has_parsed_err && eff.first_try_compile.is_none() {
+                eff.first_try_compile = .Some(true)
+            }
+            if is_failed || has_parsed_err {
+                failed_ba_runs = failed_ba_runs + 1u32
+            }
+        }
+
+        let render_target = oc_extract_final_render_target(cmd)
+        if render_target is .Some(target) {
+            if !is_help_only {
+                seen_final_render = true
+                eff.render_calls = eff.render_calls + 1u32
+                if is_failed || has_parsed_err {
+                    failed_renders = failed_renders + 1u32
+                } else {
+                    oc_bump_target(mut render_targets, target)
+                }
+            }
+        }
+
+        if (is_failed || has_parsed_err) && !is_help_only {
+            let (code, msg, hint) = match parsed_err {
+                .Some(t) => t,
+                .None => {
+                    let alt_code: Option<str> = match ev.exit_code {
+                        .Some(c) => .Some("EXIT_${c}"),
+                        .None => .None,
+                    }
+                    (alt_code, truncate_chars(ev.output, 600u64), oc_extract_inline_fix_hint(ev.output))
+                },
+            }
+            let kind = if is_compile_err {
+                "compile_error"
+            } else if is_ba_cmd {
+                "cli_error"
+            } else {
+                "tool_error"
+            }
+            let idx = friction.len()
+            let msg_final = if msg.len() == 0u64 {
+                "command failed (status=${ev.status}, exit=${oc_opt_i32_debug(ev.exit_code)})"
+            } else {
+                msg
+            }
+            let shown = hint.is_some()
+            friction.push(FrictionEvent {
+                turn: ev.turn,
+                kind: kind.clone(),
+                command: truncate_chars(cmd, 240u64),
+                error_code: code,
+                message: msg_final,
+                fix_hint_shown: shown,
+                fix_hint: hint,
+                recovery_turns: .None,
+            })
+            if is_ba_cmd {
+                pending_recovery.push(idx)
+            }
+        } else if is_ba_cmd && !is_help_only && pending_recovery.len() > 0u64 {
+            for idx in pending_recovery.clone() {
+                let prev_turn = friction[idx].turn
+                let delta: u32 = if ev.turn > prev_turn {
+                    ev.turn - prev_turn
+                } else {
+                    0u32
+                }
+                friction[idx].recovery_turns = .Some(delta)
+            }
+            pending_recovery.clear()
+        }
+    }
+
+    let superseded: u32 = 0u32
+    for pair in render_targets {
+        if pair.1 > 0u32 {
+            superseded += pair.1 - 1u32
+        }
+    }
+    eff.wasted_renders = failed_renders + superseded
+    eff.wasted_render_ratio = if eff.render_calls > 0u32 {
+        eff.wasted_renders.to_f64() / eff.render_calls.to_f64()
+    } else {
+        0.0f64
+    }
+    if eff.wasted_renders > 0u32 {
+        friction.push(FrictionEvent {
+            turn: 0u32,
+            kind: "wasted_render",
+            command: "",
+            error_code: .None,
+            message: "${eff.wasted_renders}/${eff.render_calls} final render call(s) were failed (${failed_renders}) or superseded (${superseded})",
+            fix_hint_shown: false,
+            fix_hint: .None,
+            recovery_turns: .None,
+        })
+    }
+    eff.retries = std.num.min(failed_ba_runs, eff.ba_runs.saturating_sub(1u32))
+    eff.self_correction_loop = sc_state >= 3u8
+    (eff, friction)
+}
+
+priv fn oc_plain_flush(
+    mut events: Vec<ToolEvent>,
+    turn: u32,
+    cur_cmd: Option<str>,
+    cur_out: str,
+    cur_exit: Option<i32>,
+) -> (Option<str>, str, Option<i32>) {
+    match cur_cmd {
+        .Some(cmd) => {
+            let bad_exit = match cur_exit {
+                .Some(e) => e != 0i32,
+                .None => false,
+            }
+            let status = if bad_exit || cur_out.contains("\"ok\":false") {
+                "error"
+            } else {
+                "completed"
+            }
+            events.push(ToolEvent {
+                turn: turn,
+                tool: "shell",
+                status: status.clone(),
+                command: cmd.clone(),
+                exit_code: cur_exit,
+                duration_ms: .None,
+                output: cur_out.clone(),
+            })
+            (.None, "", .None)
+        },
+        .None => (.None, "", .None),
+    }
+}
+
+pub fn analyze_plain_transcript(text: str) -> (EfficiencyMetrics, Vec<FrictionEvent>) {
+    let events = Vec.new<ToolEvent>()
+    let turn = 0u32
+    let cur_cmd: Option<str> = .None
+    let cur_out = ""
+    let cur_exit: Option<i32> = .None
+
+    for line in text.lines() {
+        let trimmed = std.text.trim_start(line)
+        if trimmed.starts_with("$ ") {
+            let flushed = oc_plain_flush(mut events, turn, cur_cmd, cur_out, cur_exit)
+            cur_cmd = flushed.0
+            cur_out = flushed.1
+            cur_exit = flushed.2
+            turn = turn + 1u32
+            cur_cmd = .Some(trimmed[2u64..trimmed.len()].clone())
+        } else {
+            let is_exit = false
+            if trimmed.starts_with("[exit_code=") {
+                let rest = trimmed[11u64..trimmed.len()].clone()
+                if rest.ends_with("]") {
+                    let num_s = std.text.trim(rest[0u64..rest.len() - 1u64].clone())
+                    if parse_i32_opt(num_s) is .Some(code) {
+                        cur_exit = .Some(code)
+                        is_exit = true
+                    }
+                }
+            }
+            if !is_exit && cur_cmd.is_some() {
+                cur_out.push(line)
+                cur_out.push("\n")
+            }
+        }
+    }
+    let flushed = oc_plain_flush(mut events, turn, cur_cmd, cur_out, cur_exit)
+    cur_cmd = flushed.0
+    cur_out = flushed.1
+    cur_exit = flushed.2
+
+    if events.len() == 0u64 {
+        let eff = EfficiencyMetrics.default()
+        for line in text.lines() {
+            if line.contains("BLOOD_COMPILE_ERROR") || line.contains("blood compile error") {
+                eff.compile_errors = eff.compile_errors + 1u32
+            }
+            if is_ba_run_invocation(line) {
+                eff.ba_runs = eff.ba_runs + 1u32
+            }
+        }
+        if eff.ba_runs > 0u32 {
+            eff.first_try_compile = .Some(eff.compile_errors == 0u32)
+        }
+        return (eff, Vec.new<FrictionEvent>())
+    }
+
+    analyze_tool_events(events)
+}
+
+pub fn compact_telemetry(tel: AgentTelemetry) -> AgentTelemetry {
+    let c = tel.clone()
+    c.tool_events.clear()
+    c
+}

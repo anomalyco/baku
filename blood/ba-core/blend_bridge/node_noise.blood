@@ -1,0 +1,565 @@
+namespace ba_core.blend_bridge.node_noise
+
+//! Blender's BLI_noise hash and Perlin noise functions, following the
+//! operation order of blenlib/intern/noise.cc.
+
+@inline
+@overflow(wrap)
+priv fn mix_parts(mut a: u32, mut b: u32, mut c: u32) {
+    a = a - c
+    a = a ^ std.u32.rotate_left(c, 4u32)
+    c = c + b
+    b = b - a
+    b = b ^ std.u32.rotate_left(a, 6u32)
+    a = a + c
+    c = c - b
+    c = c ^ std.u32.rotate_left(b, 8u32)
+    b = b + a
+    a = a - c
+    a = a ^ std.u32.rotate_left(c, 16u32)
+    c = c + b
+    b = b - a
+    b = b ^ std.u32.rotate_left(a, 19u32)
+    a = a + c
+    c = c - b
+    c = c ^ std.u32.rotate_left(b, 4u32)
+    b = b + a
+}
+
+@overflow(wrap)
+priv fn final_parts(mut a: u32, mut b: u32, mut c: u32) {
+    c = c ^ b
+    c = c - std.u32.rotate_left(b, 14u32)
+    a = a ^ c
+    a = a - std.u32.rotate_left(c, 11u32)
+    b = b ^ a
+    b = b - std.u32.rotate_left(a, 25u32)
+    c = c ^ b
+    c = c - std.u32.rotate_left(b, 16u32)
+    a = a ^ c
+    a = a - std.u32.rotate_left(c, 4u32)
+    b = b ^ a
+    b = b - std.u32.rotate_left(a, 14u32)
+    c = c ^ b
+    c = c - std.u32.rotate_left(b, 24u32)
+}
+
+@overflow(wrap)
+pub fn hash1(kx: u32) -> u32 {
+    let a = 0xdeadbeefu32 + ((1u32 << 2u32) + 13u32)
+    let b = a
+    let c = a
+    a = a + kx
+    final_parts(mut a, mut b, mut c)
+    return c
+}
+
+@overflow(wrap)
+pub fn hash2(kx: u32, ky: u32) -> u32 {
+    let a = 0xdeadbeefu32 + ((2u32 << 2u32) + 13u32)
+    let b = a
+    let c = a
+    b = b + ky
+    a = a + kx
+    final_parts(mut a, mut b, mut c)
+    return c
+}
+
+@overflow(wrap)
+pub fn hash3(kx: u32, ky: u32, kz: u32) -> u32 {
+    let a = 0xdeadbeefu32 + ((3u32 << 2u32) + 13u32)
+    let b = a
+    let c = a
+    c = c + kz
+    b = b + ky
+    a = a + kx
+    final_parts(mut a, mut b, mut c)
+    return c
+}
+
+@overflow(wrap)
+pub fn hash4(kx: u32, ky: u32, kz: u32, kw: u32) -> u32 {
+    let a = 0xdeadbeefu32 + ((4u32 << 2u32) + 13u32)
+    let b = a
+    let c = a
+    a = a + kx
+    b = b + ky
+    c = c + kz
+    mix_parts(mut a, mut b, mut c)
+    a = a + kw
+    final_parts(mut a, mut b, mut c)
+    return c
+}
+
+@overflow(wrap)
+pub fn uint_to_float_01(k: u32) -> f32 {
+    return k.to_f32() / std.u32.MAX.to_f32()
+}
+
+@overflow(wrap)
+pub fn hash_to_float2(kx: u32, ky: u32) -> f32 {
+    return uint_to_float_01(hash2(kx, ky))
+}
+
+@overflow(wrap)
+pub fn hash_to_float3(kx: u32, ky: u32, kz: u32) -> f32 {
+    return uint_to_float_01(hash3(kx, ky, kz))
+}
+
+@overflow(wrap)
+pub fn hash_float(k: f32) -> u32 {
+    return hash1(std.f32.to_bits(k))
+}
+
+@overflow(wrap)
+pub fn hash_float_to_float(k: f32) -> f32 {
+    return uint_to_float_01(hash_float(k))
+}
+
+@overflow(wrap)
+pub fn hash_float2_to_float(k: [f32; 2]) -> f32 {
+    return uint_to_float_01(hash2(std.f32.to_bits(k[0]), std.f32.to_bits(k[1])))
+}
+
+@overflow(wrap)
+pub fn hash_float3(k: [f32; 3]) -> u32 {
+    return hash3(std.f32.to_bits(k[0]), std.f32.to_bits(k[1]), std.f32.to_bits(k[2]))
+}
+
+@overflow(wrap)
+pub fn hash_float_to_float3(k: [f32; 3]) -> f32 {
+    return uint_to_float_01(hash_float3(k))
+}
+
+@inline
+@overflow(wrap)
+priv fn fade(t: f32) -> f32 {
+    return t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn negate_if(value: f32, condition: u32) -> f32 {
+    if condition != 0u32 {
+        return -value
+    }
+    return value
+}
+
+@overflow(wrap)
+priv fn grad1(hash: u32, x: f32) -> f32 {
+    let h = hash & 15u32
+    let g = 1.0f32 + (h & 7u32).to_f32()
+    return negate_if(g, h & 8u32) * x
+}
+
+@overflow(wrap)
+priv fn grad2(hash: u32, x: f32, y: f32) -> f32 {
+    let h = hash & 7u32
+    let u = if h < 4u32 { x } else { y }
+    let v = if h < 4u32 { 2.0f32 * y } else { 2.0f32 * x }
+    return negate_if(u, h & 1u32) + negate_if(v, h & 2u32)
+}
+
+@overflow(wrap)
+priv fn grad3(hash: u32, x: f32, y: f32, z: f32) -> f32 {
+    let h = hash & 15u32
+    let u = if h < 8u32 { x } else { y }
+    let vt = if h == 12u32 || h == 14u32 { x } else { z }
+    let v = if h < 4u32 { y } else { vt }
+    return negate_if(u, h & 1u32) + negate_if(v, h & 2u32)
+}
+
+@overflow(wrap)
+priv fn grad4(hash: u32, x: f32, y: f32, z: f32, w: f32) -> f32 {
+    let h = hash & 31u32
+    let u = if h < 24u32 { x } else { y }
+    let v = if h < 16u32 { y } else { z }
+    let s = if h < 8u32 { z } else { w }
+    return negate_if(u, h & 1u32) + negate_if(v, h & 2u32) + negate_if(s, h & 4u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn floor_fraction(x: f32) -> (f32, i32) {
+    let floor = std.f32.floor(x)
+    return (x - floor, floor.to_i32())
+}
+
+@overflow(wrap)
+priv fn perlin_noise1(position: f32) -> f32 {
+    let ff = floor_fraction(position)
+    let fx = ff.0
+    let x = ff.1
+    let u = fade(fx)
+    return (1.0f32 - u) * grad1(hash1(x.to_u32()), fx) + u * grad1(hash1((x + 1i32).to_u32()), fx - 1.0f32)
+}
+
+@overflow(wrap)
+priv fn perlin_noise2(position: [f32; 2]) -> f32 {
+    let ffx = floor_fraction(position[0])
+    let ffy = floor_fraction(position[1])
+    let fx = ffx.0
+    let fi_x = ffx.1
+    let fy = ffy.0
+    let fi_y = ffy.1
+    let u = fade(fx)
+    let v = fade(fy)
+    let x = fi_x.to_u32()
+    let y = fi_y.to_u32()
+    let v0 = grad2(hash2(x, y), fx, fy)
+    let v1 = grad2(hash2(x + 1u32, y), fx - 1.0f32, fy)
+    let v2 = grad2(hash2(x, y + 1u32), fx, fy - 1.0f32)
+    let v3 = grad2(hash2(x + 1u32, y + 1u32), fx - 1.0f32, fy - 1.0f32)
+    let x1 = 1.0f32 - u
+    return (1.0f32 - v) * (v0 * x1 + v1 * u) + v * (v2 * x1 + v3 * u)
+}
+
+@overflow(wrap)
+priv fn perlin_noise3(position: [f32; 3]) -> f32 {
+    let ffx = floor_fraction(position[0])
+    let ffy = floor_fraction(position[1])
+    let ffz = floor_fraction(position[2])
+    let fx = ffx.0
+    let fi_x = ffx.1
+    let fy = ffy.0
+    let fi_y = ffy.1
+    let fz = ffz.0
+    let fi_z = ffz.1
+    let u = fade(fx)
+    let v = fade(fy)
+    let w = fade(fz)
+    let x = fi_x.to_u32()
+    let y = fi_y.to_u32()
+    let z = fi_z.to_u32()
+    let v0 = grad3(hash3(x, y, z), fx, fy, fz)
+    let v1 = grad3(hash3(x + 1u32, y, z), fx - 1.0f32, fy, fz)
+    let v2 = grad3(hash3(x, y + 1u32, z), fx, fy - 1.0f32, fz)
+    let v3 = grad3(hash3(x + 1u32, y + 1u32, z), fx - 1.0f32, fy - 1.0f32, fz)
+    let v4 = grad3(hash3(x, y, z + 1u32), fx, fy, fz - 1.0f32)
+    let v5 = grad3(hash3(x + 1u32, y, z + 1u32), fx - 1.0f32, fy, fz - 1.0f32)
+    let v6 = grad3(hash3(x, y + 1u32, z + 1u32), fx, fy - 1.0f32, fz - 1.0f32)
+    let v7 = grad3(hash3(x + 1u32, y + 1u32, z + 1u32), fx - 1.0f32, fy - 1.0f32, fz - 1.0f32)
+    let x1 = 1.0f32 - u
+    let y1 = 1.0f32 - v
+    let z1 = 1.0f32 - w
+    return z1 * (y1 * (v0 * x1 + v1 * u) + v * (v2 * x1 + v3 * u))
+        + w * (y1 * (v4 * x1 + v5 * u) + v * (v6 * x1 + v7 * u))
+}
+
+@overflow(wrap)
+priv fn pn4_m(vals: [f32], a: u64, x1: f32, u: f32, y1: f32, v: f32, z1: f32, t: f32) -> f32 {
+    return z1 * (y1 * (vals[a] * x1 + vals[a + 1u64] * u) + v * (vals[a + 2u64] * x1 + vals[a + 3u64] * u))
+        + t * (y1 * (vals[a + 4u64] * x1 + vals[a + 5u64] * u) + v * (vals[a + 6u64] * x1 + vals[a + 7u64] * u))
+}
+
+@overflow(wrap)
+priv fn perlin_noise4(position: [f32; 4]) -> f32 {
+    let ffx = floor_fraction(position[0])
+    let ffy = floor_fraction(position[1])
+    let ffz = floor_fraction(position[2])
+    let ffw = floor_fraction(position[3])
+    let fx = ffx.0
+    let fi_x = ffx.1
+    let fy = ffy.0
+    let fi_y = ffy.1
+    let fz = ffz.0
+    let fi_z = ffz.1
+    let fw = ffw.0
+    let fi_w = ffw.1
+    let u = fade(fx)
+    let v = fade(fy)
+    let t = fade(fz)
+    let s = fade(fw)
+    let x = fi_x.to_u32()
+    let y = fi_y.to_u32()
+    let z = fi_z.to_u32()
+    let w = fi_w.to_u32()
+    let vals: [f32; 16] = [0.0f32; 16]
+    for wi in 0u32..2u32 {
+        for zi in 0u32..2u32 {
+            for yi in 0u32..2u32 {
+                for xi in 0u32..2u32 {
+                    let idx = ((wi.to_u64() * 2u64 + zi.to_u64()) * 2u64 + yi.to_u64()) * 2u64 + xi.to_u64()
+                    let h = hash4(x + xi, y + yi, z + zi, w + wi)
+                    vals[idx] = grad4(
+                        h,
+                        fx - xi.to_f32(),
+                        fy - yi.to_f32(),
+                        fz - zi.to_f32(),
+                        fw - wi.to_f32(),
+                    )
+                }
+            }
+        }
+    }
+    let x1 = 1.0f32 - u
+    let y1 = 1.0f32 - v
+    let z1 = 1.0f32 - t
+    let m0 = pn4_m(vals, 0u64, x1, u, y1, v, z1, t)
+    let m1 = pn4_m(vals, 8u64, x1, u, y1, v, z1, t)
+    return (1.0f32 - s) * m0 + s * m1
+}
+
+@overflow(wrap)
+priv fn perlin_signed(dim: u64, p: [f32; 4]) -> f32 {
+    let pos = p
+    let n = if dim < 4u64 { dim } else { 4u64 }
+    for i in 0u64..n {
+        let value = pos[i]
+        let correction = if std.f32.abs(value) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 }
+        pos[i] = value % 100000.0f32 + correction
+    }
+    return match dim {
+        1u64 => perlin_noise1(pos[0]) * 0.25f32
+        2u64 => perlin_noise2([pos[0], pos[1]]) * 0.6616f32
+        3u64 => perlin_noise3([pos[0], pos[1], pos[2]]) * 0.982f32
+        _ => perlin_noise4(pos) * 0.8344f32
+    }
+}
+
+@overflow(wrap)
+priv fn random_offset(seed: f32, axis: u64, dim: u64) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32; 4]
+    if dim == 1u64 {
+        out[0] = 100.0f32 + hash_float_to_float(seed) * 100.0f32
+        return out
+    }
+    let n = if dim < 4u64 { dim } else { 4u64 }
+    for i in 0u64..n {
+        out[i] = 100.0f32 + hash_float2_to_float([seed, i.to_f32()]) * 100.0f32
+    }
+    let _ = axis
+    return out
+}
+
+@overflow(wrap)
+priv fn perlin_distortion(dim: u64, position: [f32; 4], strength: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32; 4]
+    let n = if dim < 4u64 { dim } else { 4u64 }
+    for axis in 0u64..n {
+        let offset = random_offset(axis.to_f32(), axis, dim)
+        let q: [f32; 4] = [0.0f32; 4]
+        for d in 0u64..dim {
+            q[d] = position[d] + offset[d]
+        }
+        out[axis] = perlin_signed(dim, q) * strength
+    }
+    return out
+}
+
+@overflow(wrap)
+priv fn perlin_select(
+    dim: u64,
+    p: [f32; 4],
+    detail: f32,
+    roughness: f32,
+    lacunarity: f32,
+    offset: f32,
+    gain: f32,
+    ty: i32,
+    normalize: bool,
+) -> f32 {
+    let detail_i = detail.to_i32()
+    let nd = if dim < 4u64 { dim } else { 4u64 }
+    return match ty {
+        0i32 => {
+            let value = 1.0f32
+            let pwr = 1.0f32
+            let q = p
+            let i = 0i32
+            while i <= detail_i {
+                value = value * (pwr * perlin_signed(dim, q) + 1.0f32)
+                pwr = pwr * roughness
+                for d in 0u64..nd {
+                    q[d] = q[d] * lacunarity
+                }
+                if i == detail_i {
+                    break
+                }
+                i += 1i32
+            }
+            let rmd = detail - std.f32.floor(detail)
+            if rmd != 0.0f32 {
+                value = value * (rmd * pwr * perlin_signed(dim, q) + 1.0f32)
+            }
+            value
+        }
+        1i32 => {
+            let fscale = 1.0f32
+            let amp = 1.0f32
+            let maxamp = 0.0f32
+            let sum = 0.0f32
+            let i = 0i32
+            while i <= detail_i {
+                let q: [f32; 4] = [0.0f32; 4]
+                for d in 0u64..dim {
+                    q[d] = fscale * p[d]
+                }
+                let t = perlin_signed(dim, q)
+                sum += t * amp
+                maxamp += amp
+                amp *= roughness
+                fscale *= lacunarity
+                if i == detail_i {
+                    break
+                }
+                i += 1i32
+            }
+            let rmd = detail - std.f32.floor(detail)
+            if rmd != 0.0f32 {
+                let q: [f32; 4] = [0.0f32; 4]
+                for d in 0u64..dim {
+                    q[d] = fscale * p[d]
+                }
+                let t = perlin_signed(dim, q)
+                let sum2 = sum + t * amp
+                if normalize {
+                    let a = 0.5f32 * sum / maxamp + 0.5f32
+                    let b = 0.5f32 * sum2 / (maxamp + amp) + 0.5f32
+                    (1.0f32 - rmd) * a + rmd * b
+                } else {
+                    (1.0f32 - rmd) * sum + rmd * sum2
+                }
+            } else if normalize {
+                0.5f32 * sum / maxamp + 0.5f32
+            } else {
+                sum
+            }
+        }
+        2i32 => {
+            let pwr = 1.0f32
+            let value = 0.0f32
+            let weight = 1.0f32
+            let q = p
+            let i = 0i32
+            while weight > 0.001f32 && i <= detail_i {
+                weight = std.f32.min(weight, 1.0f32)
+                let signal = (perlin_signed(dim, q) + offset) * pwr
+                pwr *= roughness
+                value += weight * signal
+                weight = weight * (gain * signal)
+                for d in 0u64..nd {
+                    q[d] = q[d] * lacunarity
+                }
+                if i == detail_i {
+                    break
+                }
+                i += 1i32
+            }
+            let rmd = detail - std.f32.floor(detail)
+            if rmd != 0.0f32 && weight > 0.001f32 {
+                weight = std.f32.min(weight, 1.0f32)
+                let signal = (perlin_signed(dim, q) + offset) * pwr
+                value += rmd * weight * signal
+            }
+            value
+        }
+        3i32 => {
+            let pwr = roughness
+            let signal = offset - std.f32.abs(perlin_signed(dim, p))
+            signal = signal * signal
+            let value = signal
+            let q = p
+            let weight = 0.0f32
+            let i = 1i32
+            while i <= detail_i {
+                for d in 0u64..nd {
+                    q[d] = q[d] * lacunarity
+                }
+                weight = std.f32.clamp(signal * gain, 0.0f32, 1.0f32)
+                signal = offset - std.f32.abs(perlin_signed(dim, q))
+                signal = signal * signal
+                signal = signal * weight
+                value = value + signal * pwr
+                pwr = pwr * roughness
+                if i == detail_i {
+                    break
+                }
+                i += 1i32
+            }
+            value
+        }
+        4i32 => {
+            let pwr = roughness
+            let q = p
+            let value = offset + perlin_signed(dim, q)
+            for d in 0u64..nd {
+                q[d] = q[d] * lacunarity
+            }
+            let i = 1i32
+            while i <= detail_i {
+                let increment = (perlin_signed(dim, q) + offset) * pwr * value
+                value += increment
+                pwr *= roughness
+                for d in 0u64..nd {
+                    q[d] = q[d] * lacunarity
+                }
+                if i == detail_i {
+                    break
+                }
+                i += 1i32
+            }
+            let rmd = detail - std.f32.floor(detail)
+            if rmd != 0.0f32 {
+                let increment = (perlin_signed(dim, q) + offset) * pwr * value
+                value += rmd * increment
+            }
+            value
+        }
+        _ => 0.0f32
+    }
+}
+
+@overflow(wrap)
+pub fn fractal_distorted(
+    dim: u64,
+    position: [f32; 4],
+    detail: f32,
+    roughness: f32,
+    lacunarity: f32,
+    offset: f32,
+    gain: f32,
+    distortion: f32,
+    ty: i32,
+    normalize: bool,
+) -> f32 {
+    let d = perlin_distortion(dim, position, distortion)
+    let p = position
+    for i in 0u64..dim {
+        p[i] = position[i] + d[i]
+    }
+    return perlin_select(dim, p, detail, roughness, lacunarity, offset, gain, ty, normalize)
+}
+
+@overflow(wrap)
+pub fn fractal_distorted_color(
+    dim: u64,
+    position: [f32; 4],
+    detail: f32,
+    roughness: f32,
+    lacunarity: f32,
+    offset: f32,
+    gain: f32,
+    distortion: f32,
+    ty: i32,
+    normalize: bool,
+) -> [f32; 4] {
+    let d = perlin_distortion(dim, position, distortion)
+    let p = position
+    for i in 0u64..dim {
+        p[i] = position[i] + d[i]
+    }
+    let r = perlin_select(dim, p, detail, roughness, lacunarity, offset, gain, ty, normalize)
+    let off_g = random_offset(1.0f32, 0u64, dim)
+    let off_b = random_offset(2.0f32, 0u64, dim)
+    let pg = p
+    let pb = p
+    for i in 0u64..dim {
+        pg[i] += off_g[i]
+        pb[i] += off_b[i]
+    }
+    let g = perlin_select(dim, pg, detail, roughness, lacunarity, offset, gain, ty, normalize)
+    let b = perlin_select(dim, pb, detail, roughness, lacunarity, offset, gain, ty, normalize)
+    return [r, g, b, 1.0f32]
+}

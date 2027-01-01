@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.validate
+
+priv struct Suppression {
+    priv codes: Vec<str>,
+    priv count: u64,
+    priv matched: Vec<str>,
+    priv report: bool,
+}
+
+priv fn vec_has_str(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn add_unique_str(mut xs: Vec<str>, value: str) {
+    if !vec_has_str(xs, value) {
+        xs.push(value.clone())
+    }
+}
+
+priv fn add_issue(
+    mut issues: Vec<std.json.Value>,
+    severity: str,
+    code: str,
+    object: Option<str>,
+    message: str,
+) {
+    let issue: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut issue, "severity", ba_commands.jv.str_v(severity))
+    ba_commands.jv.set(mut issue, "code", ba_commands.jv.str_v(code))
+    ba_commands.jv.set(mut issue, "object", ba_commands.jv.opt_str_v(object))
+    ba_commands.jv.set(mut issue, "message", ba_commands.jv.str_v(message))
+    issues.push(move issue)
+}
+
+priv fn add_issue_named(
+    mut issues: Vec<std.json.Value>,
+    severity: str,
+    code: str,
+    object: str,
+    message: str,
+) {
+    let issue: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut issue, "severity", ba_commands.jv.str_v(severity))
+    ba_commands.jv.set(mut issue, "code", ba_commands.jv.str_v(code))
+    ba_commands.jv.set(mut issue, "object", ba_commands.jv.str_v(object))
+    ba_commands.jv.set(mut issue, "message", ba_commands.jv.str_v(message))
+    issues.push(move issue)
+}
+
+priv fn Suppression.new(params: std.json.Value) -> Suppression {
+    let codes: Vec<str> = Vec.new<str>()
+    match ba_commands.jv.get(params, "suppress") {
+        .None => ()
+        .Some(val) => {
+            let vals: Vec<std.json.Value> = ba_commands.jv.items(val)
+            while vals.len() > 0u64 {
+                let item: std.json.Value = vals[vals.len() - 1u64].clone()
+                vals.truncate(vals.len() - 1u64)
+                match item {
+                    .Str { value } => codes.push(move value),
+                    _ => ()
+                }
+            }
+        }
+    }
+    let geometry: bool = false
+    let geometry_flag: bool = false
+    match ba_commands.jv.str_at(params, "profile") {
+        .Some(p) => {
+            if p == "geometry_only" {
+                geometry_flag = true
+            }
+        }
+        .None => ()
+    }
+    let _ = geometry
+    if geometry_flag {
+        add_unique_str(mut codes, "no_material")
+        add_unique_str(mut codes, "missing_image")
+    }
+    if vec_has_str(codes, "missing_texture") {
+        add_unique_str(mut codes, "missing_image")
+    }
+    let report: bool = geometry_flag || ba_commands.jv.has(params, "suppress")
+    Suppression {
+        codes: codes,
+        count: 0u64,
+        matched: Vec.new<str>(),
+        report: report,
+    }
+}
+
+priv fn Suppression.keep(mut s: Suppression, code: str) -> bool {
+    if !vec_has_str(s.codes, code) {
+        return true
+    }
+    s.count = s.count + 1u64
+    if !vec_has_str(s.matched, code) {
+        s.matched.push(code.clone())
+    }
+    false
+}
+
+priv fn Suppression.receipt(mut s: Suppression, mut result: std.json.Value) {
+    if s.report {
+        ba_commands.jv.set(
+            mut result,
+            "suppressed_count",
+            ba_commands.jv.u64_v(s.count),
+        )
+        ba_commands.jv.sort_strs(mut s.matched)
+        let matched_view = s.matched.view_of()
+        let arr: std.json.Value = ba_commands.jv.str_list_v(matched_view)
+        ba_commands.jv.set(mut result, "suppressed_codes", move arr)
+    }
+}
+
+priv fn find_collection_idx(collections: Vec<ba_commands.dom.CollectionData>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < collections.len() {
+        if collections[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_object_id(objects: Vec<ba_commands.dom.ObjectData>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < objects.len() {
+        if objects[i].name == name {
+            return .Some(objects[i].id)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn build_enabled(e: ba_commands.dom.NativeEngine) -> ba_commands.core.scene.validate_helpers.Enabled {
+    let enabled: ba_commands.core.scene.validate_helpers.Enabled = ba_commands.core.scene.validate_helpers.Enabled.new()
+    let sc: ba_commands.dom.SceneData = match e.active_scene_data() {
+        .Ok(v) => v,
+        .Err(_) => return enabled,
+    }
+    if sc.master_collection.len() == 0u64 {
+        let handles: Vec<ba_commands.dom.Handle> = e.scene_objects()
+        let hi: u64 = 0u64
+        while hi < handles.len() {
+            let h: ba_commands.dom.Handle = handles[hi]
+            enabled.add_render(h.id)
+            enabled.add_viewport(h.id)
+            hi = hi + 1u64
+        }
+        return enabled
+    }
+    let master_idx_opt: Option<u64> = find_collection_idx(e.doc.collections, sc.master_collection)
+    let master_idx: u64 = match master_idx_opt {
+        .Some(idx) => idx,
+        .None => return enabled,
+    }
+    let master_name: str = e.doc.collections[master_idx].name.clone()
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let init_key: str = "${master_name}|true|true"
+    seen.insert(move init_key, true)
+    let stack: Vec<(str, bool, bool)> = Vec.new<(str, bool, bool)>()
+    stack.push((master_name, true, true))
+    let si: u64 = 0u64
+    while si < stack.len() {
+        let cname: str = stack[si].0.clone()
+        let parent_render: bool = stack[si].1
+        let parent_viewport: bool = stack[si].2
+        si = si + 1u64
+                let cidx_opt: Option<u64> = find_collection_idx(e.doc.collections, cname)
+                match cidx_opt {
+                    .None => ()
+                    .Some(cidx) => {
+                        let flag_hide_render: bool = e.doc.collections[cidx].hide_render
+                        let flag_hide_viewport: bool = e.doc.collections[cidx].hide_viewport
+                        let flag_exclude: bool = e.doc.collections[cidx].exclude
+                        let render: bool = parent_render && !flag_hide_render
+                        let viewport: bool = parent_viewport && !flag_hide_viewport
+                        if !flag_exclude {
+                            let oi: u64 = 0u64
+                            while oi < e.doc.collections[cidx].objects.len() {
+                                let oname: str = e.doc.collections[cidx].objects[oi].clone()
+                                let oid_opt: Option<u64> = find_object_id(e.doc.objects, oname)
+                                match oid_opt {
+                                    .Some(oid) => {
+                                        if render {
+                                            enabled.add_render(oid)
+                                        }
+                                        if viewport {
+                                            enabled.add_viewport(oid)
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                                oi = oi + 1u64
+                            }
+                        }
+                        let chi: u64 = 0u64
+                        while chi < e.doc.collections[cidx].children.len() {
+                            let child: str = e.doc.collections[cidx].children[chi].clone()
+                            let ckey: str = "${child}|${render}|${viewport}"
+                            if !seen.contains(ckey) {
+                                seen.insert(move ckey, true)
+                                stack.push((child, render, viewport))
+                            }
+                            chi = chi + 1u64
+                        }
+                    }
+                }
+    }
+    enabled
+}
+
+pub fn handle_validate(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let enabled: ba_commands.core.scene.validate_helpers.Enabled = build_enabled(ctx.engine)
+    let (targets, target_issues) = ba_commands.core.scene.validate_helpers.evaluate(
+        ctx.engine,
+        enabled,
+        params,
+    )?
+    let sc: ba_commands.dom.SceneData = match ctx.engine.active_scene_data() {
+        .Ok(v) => v,
+        .Err(sh) => return .Err(sh.to_command_error("scene.validate")),
+    }
+    let rx: i32 = sc.render.resolution_x
+    let ry: i32 = sc.render.resolution_y
+    let rpct: i32 = sc.render.resolution_percentage
+    let samples: i32 = if sc.render.engine == "CYCLES" {
+        sc.render.cycles_samples
+    } else {
+        sc.render.eevee_samples
+    }
+    let cam_opt: Option<str> = sc.camera.clone()
+
+    let objs: Vec<ba_commands.dom.ObjectData> = Vec.new<ba_commands.dom.ObjectData>()
+    let handles: Vec<ba_commands.dom.Handle> = ctx.engine.scene_objects()
+    let hi: u64 = 0u64
+    while hi < handles.len() {
+        let h: ba_commands.dom.Handle = handles[hi]
+        match ctx.engine.object_data_by_handle(h) {
+            .Ok(o) => objs.push(move o)
+            .Err(sh) => return .Err(sh.to_command_error("scene.validate")),
+        }
+        hi = hi + 1u64
+    }
+
+    let issues: Vec<std.json.Value> = Vec.new<std.json.Value>()
+
+    match cam_opt {
+        .None => {
+            add_issue(
+                mut issues,
+                "error",
+                "missing_camera",
+                .None,
+                "Scene has no active camera; rendering will fail",
+            )
+        }
+        .Some(cam) => {
+            let idx_cam: u64 = 0u64
+            let found_cam: bool = false
+            let is_cam: bool = false
+            while idx_cam < objs.len() {
+                if objs[idx_cam].name == cam {
+                    found_cam = true
+                    is_cam = objs[idx_cam].obj_type == "CAMERA"
+                    break
+                }
+                idx_cam = idx_cam + 1u64
+            }
+            if !found_cam {
+                let msg: str = "Active camera '${cam}' is a UNKNOWN, not a CAMERA object"
+                add_issue_named(mut issues, "error", "missing_camera", cam, msg)
+            } else if !is_cam {
+                let kind_s: str = objs[idx_cam].obj_type.clone()
+                let msg: str = "Active camera '${cam}' is a ${kind_s}, not a CAMERA object"
+                add_issue_named(mut issues, "error", "missing_camera", cam, msg)
+            }
+        }
+    }
+
+    let oi: u64 = 0u64
+    while oi < objs.len() {
+        if objs[oi].obj_type == "LIGHT" {
+            let zero: bool = false
+            let li: u64 = 0u64
+            while li < ctx.engine.doc.lights.len() {
+                if ctx.engine.doc.lights[li].id == objs[oi].data_id
+                    && ctx.engine.doc.lights[li].energy == 0.0f32 {
+                    zero = true
+                    break
+                }
+                li = li + 1u64
+            }
+            if zero {
+                let name_msg: str = "Light '${objs[oi].name}' has energy 0 and contributes no light"
+                add_issue_named(
+                    mut issues,
+                    "warning",
+                    "zero_energy_light",
+                    objs[oi].name,
+                    name_msg,
+                )
+            }
+        }
+        if objs[oi].obj_type == "MESH" {
+            let empty: bool = false
+            let mi: u64 = 0u64
+            while mi < ctx.engine.doc.meshes.len() {
+                if ctx.engine.doc.meshes[mi].id == objs[oi].data_id
+                    && ctx.engine.doc.meshes[mi].geom.positions.len() == 0u64 {
+                    empty = true
+                    break
+                }
+                mi = mi + 1u64
+            }
+            if empty {
+                let name_msg: str = "Mesh object '${objs[oi].name}' has no geometry"
+                add_issue_named(
+                    mut issues,
+                    "warning",
+                    "empty_mesh",
+                    objs[oi].name,
+                    name_msg,
+                )
+            }
+        }
+        oi = oi + 1u64
+    }
+
+    ba_commands.core.scene.validate_helpers.push_issues(ctx.engine, enabled, mut issues)
+    issues.append_move(move target_issues)
+
+    if rx <= 0i32 || ry <= 0i32 || rpct <= 0i32 {
+        let msg: str = "Render resolution must be positive, got ${rx}x${ry} at ${rpct}%"
+        add_issue(mut issues, "error", "invalid_resolution", .None, msg)
+    }
+    let engine_id: str = sc.render.engine.clone()
+    if samples <= 0i32 {
+        let msg: str = "Render samples for engine '${engine_id}' must be positive, got ${samples}"
+        add_issue(mut issues, "error", "invalid_samples", .None, msg)
+    }
+
+    let policy: Suppression = Suppression.new(params)
+    let kept_issues: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let idx: u64 = 0u64
+    while idx < issues.len() {
+        let code: str = ""
+        match ba_commands.jv.str_at(issues[idx], "code") {
+            .Some(c) => code = c
+            .None => ()
+        }
+        if policy.keep(code) {
+            kept_issues.push(issues[idx].clone())
+        }
+        idx = idx + 1u64
+    }
+
+    let total: u64 = kept_issues.len()
+    let error_count: u64 = 0u64
+    let warning_count: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < total {
+        let sev: str = ""
+        match ba_commands.jv.str_at(kept_issues[ci], "severity") {
+            .Some(s) => sev = s
+            .None => ()
+        }
+        if sev == "error" {
+            error_count = error_count + 1u64
+        } else if sev == "warning" {
+            warning_count = warning_count + 1u64
+        }
+        ci = ci + 1u64
+    }
+    let info_count: u64 = total - error_count - warning_count
+
+    let out: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(
+        mut out,
+        "ok",
+        ba_commands.jv.bool_v(error_count == 0u64),
+    )
+    ba_commands.jv.set(mut out, "error_count", ba_commands.jv.u64_v(error_count))
+    ba_commands.jv.set(
+        mut out,
+        "warning_count",
+        ba_commands.jv.u64_v(warning_count),
+    )
+    ba_commands.jv.set(mut out, "info_count", ba_commands.jv.u64_v(info_count))
+    ba_commands.jv.set(
+        mut out,
+        "issues",
+        ba_commands.jv.list_v(move kept_issues),
+    )
+    policy.receipt(mut out)
+    if ba_commands.jv.has(params, "targets") {
+        ba_commands.jv.set(
+            mut out,
+            "targets",
+            ba_commands.jv.list_v(move targets),
+        )
+    }
+    .Ok(out)
+}

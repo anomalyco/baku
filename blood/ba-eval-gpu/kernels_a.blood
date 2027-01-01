@@ -1,0 +1,854 @@
+// Kernels 1..5, 9: armature, normals, shrink, shrink stream, displace axis.
+namespace ba_eval_gpu
+
+// ---------------------------------------------------------------------------
+// Shared mesh kernel helpers
+// ---------------------------------------------------------------------------
+
+priv fn ke_point(base: graphics.shaders.Uint, i: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let b = base.add(i).mul(graphics.shaders.u(4u32))
+    graphics.shaders.vec(
+        graphics.shaders.load_at(0u32, b),
+        graphics.shaders.load_at(0u32, b.add(graphics.shaders.u(1u32))),
+        graphics.shaders.load_at(0u32, b.add(graphics.shaders.u(2u32)))
+    )
+}
+
+priv fn ke_data_u(k: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.load_raw_u32(0u32, k)
+}
+
+priv fn ke_data_f(k: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.load_raw_u32(0u32, k).as_f32()
+}
+
+priv fn ke_cross(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        a.y.mul(b.z).sub(a.z.mul(b.y)),
+        a.z.mul(b.x).sub(a.x.mul(b.z)),
+        a.x.mul(b.y).sub(a.y.mul(b.x))
+    )
+}
+
+priv fn ke_mesh_header() -> (graphics.shaders.Uint, graphics.shaders.Uint, graphics.shaders.Uint, graphics.shaders.Uint, graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let src_stride = graphics.shaders.u_input(0u32)
+    let count = graphics.shaders.u_input(1u32)
+    graphics.shaders.return_if(count.eq(graphics.shaders.u(0u32)))
+    let rg_raw = graphics.shaders.u_input(2u32)
+    let row_groups = rg_raw.bit_and(graphics.shaders.u(0x7fffffffu32))
+    let single = rg_raw.bit_and(graphics.shaders.u(SINGLE_FRAME_FLAG)).eq(graphics.shaders.u(0u32)).not()
+    let gid = graphics.shaders.group_id()
+    let g = gid.z.mul(row_groups).add(gid.x)
+    let last_g = count.sub(graphics.shaders.u(1u32)).div(graphics.shaders.u(128u32))
+    graphics.shaders.return_if(g.gt(last_g))
+    let gbase = g.mul(graphics.shaders.u(128u32))
+    let lid = graphics.shaders.local_id().x
+    graphics.shaders.return_if(lid.ge(count.sub(gbase)))
+    let i = gbase.add(lid)
+    let frame_offset = graphics.shaders.u_input(3u32)
+    let fy = gid.y
+    let frame = fy.add(frame_offset)
+    let slot = single.select_uint(graphics.shaders.u(0u32), frame)
+    let base = slot.mul(src_stride)
+    (i, frame, base, slot, count)
+}
+
+priv fn ke_mesh_store(slot: graphics.shaders.Uint, count: graphics.shaders.Uint, i: graphics.shaders.Uint, out: graphics.shaders.Vec3) needs { graphics.shaders.ComputeBuild } {
+    let dst = graphics.shaders.rw_buffer_f32(0u32)
+    let dst_idx = slot.mul(count).add(i).mul(graphics.shaders.u(4u32))
+    dst.store(dst_idx, out.x)
+    dst.store(dst_idx.add(graphics.shaders.u(1u32)), out.y)
+    dst.store(dst_idx.add(graphics.shaders.u(2u32)), out.z)
+    dst.store(dst_idx.add(graphics.shaders.u(3u32)), graphics.shaders.f(1.0f32))
+}
+
+// ---------------------------------------------------------------------------
+// Armature kernel
+// ---------------------------------------------------------------------------
+
+priv fn kea_arm_transform(offset: graphics.shaders.Uint, p: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(ke_data_f(offset), ke_data_f(offset.add(graphics.shaders.u(1u32))), ke_data_f(offset.add(graphics.shaders.u(2u32)))).times(p.x)
+        .add(graphics.shaders.vec(ke_data_f(offset.add(graphics.shaders.u(4u32))), ke_data_f(offset.add(graphics.shaders.u(5u32))), ke_data_f(offset.add(graphics.shaders.u(6u32)))).times(p.y))
+        .add(graphics.shaders.vec(ke_data_f(offset.add(graphics.shaders.u(8u32))), ke_data_f(offset.add(graphics.shaders.u(9u32))), ke_data_f(offset.add(graphics.shaders.u(10u32)))).times(p.z))
+        .add(graphics.shaders.vec(ke_data_f(offset.add(graphics.shaders.u(12u32))), ke_data_f(offset.add(graphics.shaders.u(13u32))), ke_data_f(offset.add(graphics.shaders.u(14u32)))))
+}
+
+priv fn kea_arm_deform(i: graphics.shaders.Uint, frame: graphics.shaders.Uint, p: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let rx = graphics.shaders.local_f32(p.x)
+    let ry = graphics.shaders.local_f32(p.y)
+    let rz = graphics.shaders.local_f32(p.z)
+    graphics.shaders.begin_if(frame.lt(ke_data_u(graphics.shaders.u(1u32))))
+        let num_bones = ke_data_u(graphics.shaders.u(0u32))
+        let vert_off = ke_data_u(graphics.shaders.u(2u32))
+        let bones_off = ke_data_u(graphics.shaders.u(3u32))
+        let mode = ke_data_u(graphics.shaders.u(4u32))
+        let rec = ke_data_u(vert_off.add(i))
+        let n = ke_data_u(rec)
+        graphics.shaders.begin_if(mode.eq(graphics.shaders.u(1u32)))
+            let q0 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let q1 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let q2 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let q3 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let t0 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let t1 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let t2 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let t3 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let total = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let j = graphics.shaders.begin_for(graphics.shaders.u(0u32), n, 0xffffffffu32)
+                let e = rec.add(graphics.shaders.u(1u32)).add(j.mul(graphics.shaders.u(2u32)))
+                let bone = ke_data_u(e)
+                let w = ke_data_f(e.add(graphics.shaders.u(1u32)))
+                graphics.shaders.begin_if(w.eq(graphics.shaders.f(0.0f32)).not())
+                    let o = bones_off.add(frame.mul(num_bones).add(bone).mul(graphics.shaders.u(8u32)))
+                    let qb = graphics.shaders.vec4(ke_data_f(o), ke_data_f(o.add(graphics.shaders.u(1u32))), ke_data_f(o.add(graphics.shaders.u(2u32))), ke_data_f(o.add(graphics.shaders.u(3u32))))
+                    let tb = graphics.shaders.vec4(ke_data_f(o.add(graphics.shaders.u(4u32))), ke_data_f(o.add(graphics.shaders.u(5u32))), ke_data_f(o.add(graphics.shaders.u(6u32))), ke_data_f(o.add(graphics.shaders.u(7u32))))
+                    let qsum_now = graphics.shaders.vec4(q0.get(), q1.get(), q2.get(), q3.get())
+                    let ww = qb.dot(qsum_now).lt(graphics.shaders.f(0.0f32)).select(w.neg(), w)
+                    let qadd = qb.times(ww)
+                    let tadd = tb.times(ww)
+                    q0.set(q0.get().add(qadd.x))
+                    q1.set(q1.get().add(qadd.y))
+                    q2.set(q2.get().add(qadd.z))
+                    q3.set(q3.get().add(qadd.w))
+                    t0.set(t0.get().add(tadd.x))
+                    t1.set(t1.get().add(tadd.y))
+                    t2.set(t2.get().add(tadd.z))
+                    t3.set(t3.get().add(tadd.w))
+                    total.set(total.get().add(w))
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            graphics.shaders.begin_if(total.get().gt(graphics.shaders.f(0.0001f32)))
+                let s = graphics.shaders.f(1.0f32).div(total.get())
+                let q = graphics.shaders.vec4(q0.get(), q1.get(), q2.get(), q3.get()).times(s)
+                let t = graphics.shaders.vec4(t0.get(), t1.get(), t2.get(), t3.get()).times(s)
+                let qw = q.x
+                let qx = q.y
+                let qy = q.z
+                let qz = q.w
+                let tt0 = t.x
+                let tt1 = t.y
+                let tt2 = t.z
+                let tt3 = t.w
+                let m00 = qw.mul(qw).add(qx.mul(qx)).sub(qy.mul(qy)).sub(qz.mul(qz))
+                let m10 = graphics.shaders.f(2.0f32).mul(qx.mul(qy).sub(qw.mul(qz)))
+                let m20 = graphics.shaders.f(2.0f32).mul(qx.mul(qz).add(qw.mul(qy)))
+                let m01 = graphics.shaders.f(2.0f32).mul(qx.mul(qy).add(qw.mul(qz)))
+                let m11 = qw.mul(qw).add(qy.mul(qy)).sub(qx.mul(qx)).sub(qz.mul(qz))
+                let m21 = graphics.shaders.f(2.0f32).mul(qy.mul(qz).sub(qw.mul(qx)))
+                let m02 = graphics.shaders.f(2.0f32).mul(qx.mul(qz).sub(qw.mul(qy)))
+                let m12 = graphics.shaders.f(2.0f32).mul(qy.mul(qz).add(qw.mul(qx)))
+                let m22 = qw.mul(qw).add(qz.mul(qz)).sub(qx.mul(qx)).sub(qy.mul(qy))
+                let tr = graphics.shaders.vec(
+                    graphics.shaders.f(2.0f32).mul(tt0.neg().mul(qx).add(qw.mul(tt1)).sub(tt2.mul(qz)).add(qy.mul(tt3))),
+                    graphics.shaders.f(2.0f32).mul(tt0.neg().mul(qy).add(tt1.mul(qz)).sub(qx.mul(tt3)).add(qw.mul(tt2))),
+                    graphics.shaders.f(2.0f32).mul(tt0.neg().mul(qz).add(qx.mul(tt2)).add(qw.mul(tt3)).sub(tt1.mul(qy)))
+                )
+                let qlen2 = q.dot(q)
+                let len2 = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+                graphics.shaders.begin_if(qlen2.gt(graphics.shaders.f(0.0f32)))
+                    len2.set(graphics.shaders.f(1.0f32).div(qlen2))
+                graphics.shaders.end_if()
+                let r = graphics.shaders.vec(
+                    m00.mul(p.x).add(m10.mul(p.y)).add(m20.mul(p.z)),
+                    m01.mul(p.x).add(m11.mul(p.y)).add(m21.mul(p.z)),
+                    m02.mul(p.x).add(m12.mul(p.y)).add(m22.mul(p.z))
+                )
+                let res = r.add(tr).times(len2.get())
+                rx.set(res.x)
+                ry.set(res.y)
+                rz.set(res.z)
+            graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+            let dx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let dy = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let dz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let total = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let j = graphics.shaders.begin_for(graphics.shaders.u(0u32), n, 0xffffffffu32)
+                let e = rec.add(graphics.shaders.u(1u32)).add(j.mul(graphics.shaders.u(2u32)))
+                let bone = ke_data_u(e)
+                let w = ke_data_f(e.add(graphics.shaders.u(1u32)))
+                graphics.shaders.begin_if(w.eq(graphics.shaders.f(0.0f32)).not())
+                    let o = bones_off.add(frame.mul(num_bones).add(bone).mul(graphics.shaders.u(12u32)))
+                    let q = graphics.shaders.vec(
+                        ke_data_f(o).mul(p.x).add(ke_data_f(o.add(graphics.shaders.u(1u32))).mul(p.y)).add(ke_data_f(o.add(graphics.shaders.u(2u32))).mul(p.z)).add(ke_data_f(o.add(graphics.shaders.u(3u32)))),
+                        ke_data_f(o.add(graphics.shaders.u(4u32))).mul(p.x).add(ke_data_f(o.add(graphics.shaders.u(5u32))).mul(p.y)).add(ke_data_f(o.add(graphics.shaders.u(6u32))).mul(p.z)).add(ke_data_f(o.add(graphics.shaders.u(7u32)))),
+                        ke_data_f(o.add(graphics.shaders.u(8u32))).mul(p.x).add(ke_data_f(o.add(graphics.shaders.u(9u32))).mul(p.y)).add(ke_data_f(o.add(graphics.shaders.u(10u32))).mul(p.z)).add(ke_data_f(o.add(graphics.shaders.u(11u32))))
+                    )
+                    let diff = q.sub(p)
+                    dx.set(dx.get().add(w.mul(diff.x)))
+                    dy.set(dy.get().add(w.mul(diff.y)))
+                    dz.set(dz.get().add(w.mul(diff.z)))
+                    total.set(total.get().add(w))
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            graphics.shaders.begin_if(total.get().gt(graphics.shaders.f(0.0001f32)))
+                let inv = graphics.shaders.f(1.0f32).div(total.get())
+                let res = p.add(graphics.shaders.vec(dx.get(), dy.get(), dz.get()).times(inv))
+                rx.set(res.x)
+                ry.set(res.y)
+                rz.set(res.z)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+priv fn kea_arm_evaluate(i: graphics.shaders.Uint, frame: graphics.shaders.Uint, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let p = ke_point(base, i)
+    let rx = graphics.shaders.local_f32(p.x)
+    let ry = graphics.shaders.local_f32(p.y)
+    let rz = graphics.shaders.local_f32(p.z)
+    let rig_off = ke_data_u(graphics.shaders.u(5u32))
+    graphics.shaders.begin_if(rig_off.eq(graphics.shaders.u(0u32)))
+        let r = kea_arm_deform(i, frame, p)
+        rx.set(r.x)
+        ry.set(r.y)
+        rz.set(r.z)
+    graphics.shaders.begin_else()
+        let rec = ke_data_u(ke_data_u(graphics.shaders.u(2u32)).add(i))
+        let n = ke_data_u(rec)
+        graphics.shaders.begin_if(n.eq(graphics.shaders.u(0u32)))
+        graphics.shaders.begin_else()
+            let offset = rig_off.add(frame.mul(graphics.shaders.u(32u32)))
+            let rig_position = kea_arm_transform(offset, p)
+            let deformed = kea_arm_deform(i, frame, rig_position)
+            let r = kea_arm_transform(offset.add(graphics.shaders.u(16u32)), deformed)
+            rx.set(r.x)
+            ry.set(r.y)
+            rz.set(r.z)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+pub fn prog_armature() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let out = kea_arm_evaluate(i, frame, base)
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Normals kernel
+// ---------------------------------------------------------------------------
+
+priv fn kea_bn_normalize_math(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let d = v.dot(v)
+    let ok = d.gt(graphics.shaders.f(1.0e-35f32))
+    let safe_d = ok.select(d, graphics.shaders.f(1.0f32))
+    let yes = v.div(graphics.shaders.splat(safe_d.sqrt()))
+    let no = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32))
+    ok.select_vec3(yes, no)
+}
+
+priv fn kea_bn_normalize_v3(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let d = v.dot(v)
+    let ok = d.gt(graphics.shaders.f(1.0e-35f32))
+    let safe_d = ok.select(d, graphics.shaders.f(1.0f32))
+    let yes = v.times(graphics.shaders.f(1.0f32).div(safe_d.sqrt()))
+    let no = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32))
+    ok.select_vec3(yes, no)
+}
+
+priv fn kea_bn_safe_acos_approx(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let fx = x.abs()
+    let one = graphics.shaders.f(1.0f32)
+    let m = fx.lt(one).select(one.sub(one.sub(fx)), one)
+    let poly = graphics.shaders.f(-0.213300989f32).add(m.mul(graphics.shaders.f(0.077980478f32).add(m.mul(graphics.shaders.f(-0.02164095f32)))))
+    let a = one.sub(m).sqrt().mul(graphics.shaders.f(1.5707963267f32).add(m.mul(poly)))
+    x.lt(graphics.shaders.f(0.0f32)).select(graphics.shaders.f(3.141592653589793f32).sub(a), a)
+}
+
+priv fn kea_bn_safe_asin(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    x.max(graphics.shaders.f(-1.0f32)).min(graphics.shaders.f(1.0f32)).asin()
+}
+
+priv fn kea_bn_angle_normalized(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let dn = a.dot(b)
+    let yes = graphics.shaders.f(2.0f32).mul(kea_bn_safe_asin(a.sub(b).length().div(graphics.shaders.f(2.0f32))))
+    let no = graphics.shaders.f(3.141592653589793f32).sub(graphics.shaders.f(2.0f32).mul(kea_bn_safe_asin(a.add(b).length().div(graphics.shaders.f(2.0f32)))))
+    dn.ge(graphics.shaders.f(0.0f32)).select(yes, no)
+}
+
+priv fn kea_bn_face_newell(base: graphics.shaders.Uint, fstart: graphics.shaders.Uint, flen: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let nx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ny = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let nz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let prev = ke_point(base, ke_data_u(fstart.add(flen).sub(graphics.shaders.u(1u32))))
+    let px = graphics.shaders.local_f32(prev.x)
+    let py = graphics.shaders.local_f32(prev.y)
+    let pz = graphics.shaders.local_f32(prev.z)
+    let k = graphics.shaders.begin_for(graphics.shaders.u(0u32), flen, 0xffffffffu32)
+        let curr = ke_point(base, ke_data_u(fstart.add(k)))
+        nx.set(nx.get().add(py.get().sub(curr.y).mul(pz.get().add(curr.z))))
+        ny.set(ny.get().add(pz.get().sub(curr.z).mul(px.get().add(curr.x))))
+        nz.set(nz.get().add(px.get().sub(curr.x).mul(py.get().add(curr.y))))
+        px.set(curr.x)
+        py.set(curr.y)
+        pz.set(curr.z)
+    graphics.shaders.end_for()
+    graphics.shaders.vec(nx.get(), ny.get(), nz.get())
+}
+
+priv fn kea_bn_face_normal(base: graphics.shaders.Uint, fstart: graphics.shaders.Uint, flen: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let n = kea_bn_face_newell(base, fstart, flen)
+    let d = n.dot(n)
+    let ok = d.gt(graphics.shaders.f(1.0e-35f32))
+    let safe_d = ok.select(d, graphics.shaders.f(1.0f32))
+    let yes = n.times(graphics.shaders.f(1.0f32).div(safe_d.sqrt()))
+    let no = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(1.0f32))
+    ok.select_vec3(yes, no)
+}
+
+priv fn kea_bn_face_area(base: graphics.shaders.Uint, fstart: graphics.shaders.Uint, flen: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let res = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    graphics.shaders.begin_if(flen.eq(graphics.shaders.u(3u32)))
+        let v1 = ke_point(base, ke_data_u(fstart))
+        let v2 = ke_point(base, ke_data_u(fstart.add(graphics.shaders.u(1u32))))
+        let v3 = ke_point(base, ke_data_u(fstart.add(graphics.shaders.u(2u32))))
+        let n1 = v1.sub(v2)
+        let n2 = v2.sub(v3)
+        let n = ke_cross(n1, n2)
+        res.set(n.length().mul(graphics.shaders.f(0.5f32)))
+    graphics.shaders.begin_else()
+        let n = kea_bn_face_newell(base, fstart, flen)
+        res.set(n.length().mul(graphics.shaders.f(0.5f32)))
+    graphics.shaders.end_if()
+    res.get()
+}
+
+priv fn kea_bn_std_normal(base: graphics.shaders.Uint, vert: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let p = ke_point(base, vert)
+    let oi = ke_data_u(graphics.shaders.u(5u32)).add(vert)
+    let start = ke_data_u(oi)
+    let end = ke_data_u(oi.add(graphics.shaders.u(1u32)))
+    let rx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ry = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let rz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    graphics.shaders.begin_if(start.eq(end))
+        let r = kea_bn_normalize_math(p)
+        rx.set(r.x)
+        ry.set(r.y)
+        rz.set(r.z)
+    graphics.shaders.begin_else()
+        let entries_off = ke_data_u(graphics.shaders.u(6u32))
+        let ax = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let ay = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let az = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let k = graphics.shaders.begin_for(start, end, 0xffffffffu32)
+            let e = entries_off.add(graphics.shaders.u(3u32).mul(k))
+            let fstart = ke_data_u(e)
+            let flen = ke_data_u(e.add(graphics.shaders.u(1u32)))
+            let cidx = ke_data_u(e.add(graphics.shaders.u(2u32)))
+            let face_normal = kea_bn_face_normal(base, fstart, flen)
+            let pidx = cidx.add(flen).sub(graphics.shaders.u(1u32)).rem(flen)
+            let nidx = cidx.add(graphics.shaders.u(1u32)).rem(flen)
+            let pvert = ke_data_u(fstart.add(pidx))
+            let nvert = ke_data_u(fstart.add(nidx))
+            let dp = kea_bn_normalize_math(ke_point(base, pvert).sub(p))
+            let dn = kea_bn_normalize_math(ke_point(base, nvert).sub(p))
+            let factor = kea_bn_safe_acos_approx(dp.dot(dn))
+            let add = face_normal.times(factor)
+            ax.set(ax.get().add(add.x))
+            ay.set(ay.get().add(add.y))
+            az.set(az.get().add(add.z))
+        graphics.shaders.end_for()
+        let r = kea_bn_normalize_math(graphics.shaders.vec(ax.get(), ay.get(), az.get()))
+        rx.set(r.x)
+        ry.set(r.y)
+        rz.set(r.z)
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+priv fn kea_bn_corner_value(base: graphics.shaders.Uint, fstart: graphics.shaders.Uint, flen: graphics.shaders.Uint, cidx: graphics.shaders.Uint, mode: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let res = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    graphics.shaders.begin_if(mode.eq(graphics.shaders.u(0u32)))
+        res.set(kea_bn_face_area(base, fstart, flen))
+    graphics.shaders.begin_else()
+        let pidx = cidx.add(flen).sub(graphics.shaders.u(1u32)).rem(flen)
+        let nidx = cidx.add(graphics.shaders.u(1u32)).rem(flen)
+        let pv = ke_point(base, ke_data_u(fstart.add(pidx)))
+        let cv = ke_point(base, ke_data_u(fstart.add(cidx)))
+        let nv = ke_point(base, ke_data_u(fstart.add(nidx)))
+        let dir_prev = kea_bn_normalize_v3(pv.sub(cv))
+        let dir_next = kea_bn_normalize_v3(cv.sub(nv))
+        let val = graphics.shaders.f(3.141592653589793f32).sub(kea_bn_angle_normalized(dir_prev, dir_next))
+        graphics.shaders.begin_if(mode.eq(graphics.shaders.u(1u32)))
+            res.set(val)
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(mode.eq(graphics.shaders.u(2u32)))
+                res.set(val.mul(kea_bn_face_area(base, fstart, flen)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    res.get()
+}
+
+priv fn kea_bn_finish_weighted(base: graphics.shaders.Uint, vert: graphics.shaders.Uint, acc: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let d = acc.dot(acc)
+    let rx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ry = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let rz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    graphics.shaders.begin_if(d.ge(graphics.shaders.f(1.0e-12f32)).and(d.le(graphics.shaders.f(3.4028234e38f32))))
+        let r = acc.div(graphics.shaders.splat(d.sqrt()))
+        rx.set(r.x)
+        ry.set(r.y)
+        rz.set(r.z)
+    graphics.shaders.begin_else()
+        let r = kea_bn_std_normal(base, vert)
+        rx.set(r.x)
+        ry.set(r.y)
+        rz.set(r.z)
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+priv fn kea_bn_weighted_normal(base: graphics.shaders.Uint, vert: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let oi = ke_data_u(graphics.shaders.u(5u32)).add(vert)
+    let start = ke_data_u(oi)
+    let end = ke_data_u(oi.add(graphics.shaders.u(1u32)))
+    let rx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ry = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let rz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    graphics.shaders.begin_if(start.eq(end))
+        let r = kea_bn_normalize_math(ke_point(base, vert))
+        rx.set(r.x)
+        ry.set(r.y)
+        rz.set(r.z)
+    graphics.shaders.begin_else()
+        let entries_off = ke_data_u(graphics.shaders.u(6u32))
+        let mode = ke_data_u(graphics.shaders.u(1u32))
+        let weight = ke_data_f(graphics.shaders.u(2u32))
+        let thresh = ke_data_f(graphics.shaders.u(3u32))
+        let ax = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let ay = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let az = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        graphics.shaders.begin_if(weight.eq(graphics.shaders.f(1.0f32)))
+            let k = graphics.shaders.begin_for(start, end, 0xffffffffu32)
+                let e = entries_off.add(graphics.shaders.u(3u32).mul(k))
+                let first = ke_data_u(e)
+                let size = ke_data_u(e.add(graphics.shaders.u(1u32)))
+                let value = kea_bn_corner_value(base, first, size, ke_data_u(e.add(graphics.shaders.u(2u32))), mode)
+                let fnrm = kea_bn_face_normal(base, first, size)
+                let add = fnrm.times(value)
+                ax.set(ax.get().add(add.x))
+                ay.set(ay.get().add(add.y))
+                az.set(az.get().add(add.z))
+            graphics.shaders.end_for()
+            let r = kea_bn_finish_weighted(base, vert, graphics.shaders.vec(ax.get(), ay.get(), az.get()))
+            rx.set(r.x)
+            ry.set(r.y)
+            rz.set(r.z)
+        graphics.shaders.begin_else()
+            let item_curr_val = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let loops_num = graphics.shaders.local_u32(graphics.shaders.u(0u32))
+            let have_last = graphics.shaders.local_bool(graphics.shaders.b(false))
+            let last_val = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let last_idx = graphics.shaders.local_u32(graphics.shaders.u(0u32))
+            let have_best = graphics.shaders.local_bool(graphics.shaders.b(false))
+            let best_val = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+            let best_idx = graphics.shaders.local_u32(graphics.shaders.u(0u32))
+            let early = graphics.shaders.local_bool(graphics.shaders.b(false))
+            let count = end.sub(start)
+            let _ = graphics.shaders.begin_for(graphics.shaders.u(0u32), count, 0xffffffffu32)
+                have_best.set(graphics.shaders.b(false))
+                best_val.set(graphics.shaders.f(0.0f32))
+                best_idx.set(graphics.shaders.u(0u32))
+                let k = graphics.shaders.begin_for(start, end, 0xffffffffu32)
+                    let e = entries_off.add(graphics.shaders.u(3u32).mul(k))
+                    let fstart = ke_data_u(e)
+                    let flen = ke_data_u(e.add(graphics.shaders.u(1u32)))
+                    let cidx = ke_data_u(e.add(graphics.shaders.u(2u32)))
+                    let val = kea_bn_corner_value(base, fstart, flen, cidx, mode)
+                    let better_or_tie = val.lt(last_val.get()).or(val.eq(last_val.get()).and(k.gt(last_idx.get())))
+                    let skip = have_last.get().and(better_or_tie.not())
+                    graphics.shaders.continue_if(skip)
+                    let better = have_best.get().not().or(val.gt(best_val.get())).or(val.eq(best_val.get()).and(k.lt(best_idx.get())))
+                    graphics.shaders.begin_if(better)
+                        have_best.set(graphics.shaders.b(true))
+                        best_val.set(val)
+                        best_idx.set(k)
+                    graphics.shaders.end_if()
+                graphics.shaders.end_for()
+                graphics.shaders.break_if(have_best.get().not())
+                let be = entries_off.add(graphics.shaders.u(3u32).mul(best_idx.get()))
+                let b_fstart = ke_data_u(be)
+                let b_flen = ke_data_u(be.add(graphics.shaders.u(1u32)))
+                let face_normal = kea_bn_face_normal(base, b_fstart, b_flen)
+                graphics.shaders.begin_if(item_curr_val.get().eq(graphics.shaders.f(0.0f32)))
+                    item_curr_val.set(best_val.get())
+                graphics.shaders.end_if()
+                let diff = item_curr_val.get().sub(best_val.get()).abs()
+                graphics.shaders.begin_if(diff.le(thresh).not())
+                    loops_num.set(loops_num.get().add(graphics.shaders.u(1u32)))
+                    item_curr_val.set(best_val.get())
+                graphics.shaders.end_if()
+                let divisor = weight.pow(loops_num.get().to_f32())
+                graphics.shaders.begin_if(divisor.lt(graphics.shaders.f(1.1754944e-38f32)))
+                    early.set(graphics.shaders.b(true))
+                    graphics.shaders.break_loop()
+                graphics.shaders.end_if()
+                let inv_weight = graphics.shaders.f(1.0f32).div(divisor)
+                let add = face_normal.times(best_val.get().mul(inv_weight))
+                ax.set(ax.get().add(add.x))
+                ay.set(ay.get().add(add.y))
+                az.set(az.get().add(add.z))
+                have_last.set(graphics.shaders.b(true))
+                last_val.set(best_val.get())
+                last_idx.set(best_idx.get())
+            graphics.shaders.end_for()
+            graphics.shaders.begin_if(early.get())
+                let r = kea_bn_std_normal(base, vert)
+                rx.set(r.x)
+                ry.set(r.y)
+                rz.set(r.z)
+            graphics.shaders.begin_else()
+                let r = kea_bn_finish_weighted(base, vert, graphics.shaders.vec(ax.get(), ay.get(), az.get()))
+                rx.set(r.x)
+                ry.set(r.y)
+                rz.set(r.z)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+priv fn kea_normals_evaluate(i: graphics.shaders.Uint, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let kind = ke_data_u(graphics.shaders.u(0u32))
+    let rx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ry = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let rz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    graphics.shaders.begin_if(kind.eq(graphics.shaders.u(0u32)))
+        let r = kea_bn_std_normal(base, i)
+        rx.set(r.x)
+        ry.set(r.y)
+        rz.set(r.z)
+    graphics.shaders.begin_else()
+        graphics.shaders.begin_if(kind.eq(graphics.shaders.u(1u32)))
+            let r = kea_bn_weighted_normal(base, i)
+            rx.set(r.x)
+            ry.set(r.y)
+            rz.set(r.z)
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(kind.eq(graphics.shaders.u(2u32)))
+                let n = kea_bn_std_normal(base, i)
+                let r = ke_point(base, i).add(n.times(ke_data_f(graphics.shaders.u(4u32))))
+                rx.set(r.x)
+                ry.set(r.y)
+                rz.set(r.z)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+pub fn prog_normals() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let _ = frame
+        let out = kea_normals_evaluate(i, base)
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Shrinkwrap kernels
+// ---------------------------------------------------------------------------
+
+priv fn kea_shrink_node_base(n: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.u(4u32).add(graphics.shaders.u(9u32).mul(ke_data_u(graphics.shaders.u(0u32)))).add(graphics.shaders.u(8u32).mul(n))
+}
+
+priv fn kea_shrink_tri_a(t: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let b = graphics.shaders.u(4u32).add(graphics.shaders.u(9u32).mul(t))
+    graphics.shaders.vec(ke_data_f(b), ke_data_f(b.add(graphics.shaders.u(1u32))), ke_data_f(b.add(graphics.shaders.u(2u32))))
+}
+
+priv fn kea_shrink_tri_b(t: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let b = graphics.shaders.u(4u32).add(graphics.shaders.u(9u32).mul(t))
+    graphics.shaders.vec(ke_data_f(b.add(graphics.shaders.u(3u32))), ke_data_f(b.add(graphics.shaders.u(4u32))), ke_data_f(b.add(graphics.shaders.u(5u32))))
+}
+
+priv fn kea_shrink_tri_c(t: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let b = graphics.shaders.u(4u32).add(graphics.shaders.u(9u32).mul(t))
+    graphics.shaders.vec(ke_data_f(b.add(graphics.shaders.u(6u32))), ke_data_f(b.add(graphics.shaders.u(7u32))), ke_data_f(b.add(graphics.shaders.u(8u32))))
+}
+
+priv fn kea_shrink_box_d2(p: graphics.shaders.Vec3, mn: graphics.shaders.Vec3, mx: graphics.shaders.Vec3) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let zero = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32))
+    let q = mn.sub(p).max(p.sub(mx)).max(zero)
+    q.dot(q)
+}
+
+priv fn kea_shrink_signf(v: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    v.lt(graphics.shaders.f(0.0f32)).select(graphics.shaders.f(-1.0f32), graphics.shaders.f(1.0f32))
+}
+
+priv fn kea_shrink_closest_on_tri(p: graphics.shaders.Vec3, v1: graphics.shaders.Vec3, v2: graphics.shaders.Vec3, v3: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let ab = v2.sub(v1)
+    let ac = v3.sub(v1)
+    let ap = p.sub(v1)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    let c1 = d1.le(graphics.shaders.f(0.0f32)).and(d2.le(graphics.shaders.f(0.0f32)))
+    let bp = p.sub(v2)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    let c2 = d3.ge(graphics.shaders.f(0.0f32)).and(d4.le(d3))
+    let vc = d1.mul(d4).sub(d3.mul(d2))
+    let c3 = vc.le(graphics.shaders.f(0.0f32)).and(d1.ge(graphics.shaders.f(0.0f32))).and(d3.le(graphics.shaders.f(0.0f32)))
+    let ab_sq = d1.sub(d3)
+    let vv = d1.div(ab_sq)
+    let r3 = ab_sq.eq(graphics.shaders.f(0.0f32)).select_vec3(v1, v1.add(ab.times(vv)))
+    let cp = p.sub(v3)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    let c4 = d6.ge(graphics.shaders.f(0.0f32)).and(d5.le(d6))
+    let vb = d5.mul(d2).sub(d1.mul(d6))
+    let c5 = vb.le(graphics.shaders.f(0.0f32)).and(d2.ge(graphics.shaders.f(0.0f32))).and(d6.le(graphics.shaders.f(0.0f32)))
+    let ac_sq = d2.sub(d6)
+    let ww = d2.div(ac_sq)
+    let r5 = ac_sq.eq(graphics.shaders.f(0.0f32)).select_vec3(v1, v1.add(ac.times(ww)))
+    let va = d3.mul(d6).sub(d5.mul(d4))
+    let d43 = d4.sub(d3)
+    let d56 = d5.sub(d6)
+    let c6 = va.le(graphics.shaders.f(0.0f32)).and(d43.ge(graphics.shaders.f(0.0f32))).and(d56.ge(graphics.shaders.f(0.0f32)))
+    let bc_sq = d43.add(d56)
+    let uw = d43.div(bc_sq)
+    let r6 = bc_sq.eq(graphics.shaders.f(0.0f32)).select_vec3(v2, v2.add(v3.sub(v2).times(uw)))
+    let denom = graphics.shaders.f(1.0f32).div(va.add(vb).add(vc))
+    let bv = vb.mul(denom)
+    let bw = vc.mul(denom)
+    let r7 = v1.add(ab.times(bv)).add(ac.times(bw))
+    c1.select_vec3(v1, c2.select_vec3(v2, c3.select_vec3(r3, c4.select_vec3(v3, c5.select_vec3(r5, c6.select_vec3(r6, r7))))))
+}
+
+priv fn kea_shrink_tri_normal(v1: graphics.shaders.Vec3, v2: graphics.shaders.Vec3, v3: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let n1 = v1.sub(v2)
+    let n2 = v2.sub(v3)
+    let n = ke_cross(n1, n2)
+    let l = n.length()
+    let zero = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32))
+    l.gt(graphics.shaders.f(0.0f32)).select_vec3(n.div(graphics.shaders.splat(l)), zero)
+}
+
+priv fn kea_shrink_epsilon(goal: graphics.shaders.Scalar, hit: graphics.shaders.Vec3) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    goal.abs().add(hit.x.abs().add(hit.y.abs()).add(hit.z.abs())).mul(graphics.shaders.f(1.0e-4f32))
+}
+
+priv fn kea_shrink_transform(k: graphics.shaders.Uint, p: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(ke_data_f(k), ke_data_f(k.add(graphics.shaders.u(1u32))), ke_data_f(k.add(graphics.shaders.u(2u32)))).times(p.x)
+        .add(graphics.shaders.vec(ke_data_f(k.add(graphics.shaders.u(4u32))), ke_data_f(k.add(graphics.shaders.u(5u32))), ke_data_f(k.add(graphics.shaders.u(6u32)))).times(p.y))
+        .add(graphics.shaders.vec(ke_data_f(k.add(graphics.shaders.u(8u32))), ke_data_f(k.add(graphics.shaders.u(9u32))), ke_data_f(k.add(graphics.shaders.u(10u32)))).times(p.z))
+        .add(graphics.shaders.vec(ke_data_f(k.add(graphics.shaders.u(12u32))), ke_data_f(k.add(graphics.shaders.u(13u32))), ke_data_f(k.add(graphics.shaders.u(14u32)))))
+}
+
+priv fn kea_shrink_snap(p: graphics.shaders.Vec3, hit: graphics.shaders.Vec3, normal: graphics.shaders.Vec3, goal: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let d = p.sub(hit)
+    let dist = d.length()
+    let early = goal.eq(graphics.shaders.f(0.0f32)).or(dist.lt(graphics.shaders.f(1.192092896e-7f32)))
+    let side = kea_shrink_signf(d.dot(normal))
+    let delta0 = d.times(side.div(dist))
+    let eps = kea_shrink_epsilon(goal, hit)
+    let mixed = normal.mix(delta0, dist.div(eps))
+    let delta = dist.lt(eps).select_vec3(mixed, delta0)
+    let out = hit.add(delta.times(goal.mul(side)))
+    early.select_vec3(hit, out)
+}
+
+priv fn kea_vec3_axis(p: graphics.shaders.Vec3, axis: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let is_y = axis.eq(graphics.shaders.u(1u32))
+    axis.eq(graphics.shaders.u(0u32)).select(p.x, is_y.select(p.y, p.z))
+}
+
+priv fn kea_shrink_ambig(stream: bool) needs { graphics.shaders.ComputeBuild } {
+    if stream {
+        graphics.shaders.rw_buffer_u32(0u32).atomic_store(graphics.shaders.u(0u32), graphics.shaders.u(1u32))
+    }
+}
+
+priv fn kea_shrink_evaluate(i: graphics.shaders.Uint, base: graphics.shaders.Uint, stream: bool) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let query = ke_point(base, i)
+    let transform = ke_data_u(graphics.shaders.u(3u32))
+    let px = graphics.shaders.local_f32(query.x)
+    let py = graphics.shaders.local_f32(query.y)
+    let pz = graphics.shaders.local_f32(query.z)
+    let mx = graphics.shaders.local_f32(query.x.abs())
+    let my = graphics.shaders.local_f32(query.y.abs())
+    let mz = graphics.shaders.local_f32(query.z.abs())
+    graphics.shaders.begin_if(transform.eq(graphics.shaders.u(0u32)).not())
+        let tp = kea_shrink_transform(transform, query)
+        px.set(tp.x)
+        py.set(tp.y)
+        pz.set(tp.z)
+        let j1 = transform.add(graphics.shaders.u(12u32))
+        let a1 = graphics.shaders.vec(ke_data_f(j1), ke_data_f(j1.add(graphics.shaders.u(1u32))), ke_data_f(j1.add(graphics.shaders.u(2u32)))).abs()
+        let mag1 = graphics.shaders.vec(mx.get(), my.get(), mz.get()).max(a1)
+        mx.set(mag1.x)
+        my.set(mag1.y)
+        mz.set(mag1.z)
+        let j2 = transform.add(graphics.shaders.u(28u32))
+        let a2 = graphics.shaders.vec(ke_data_f(j2), ke_data_f(j2.add(graphics.shaders.u(1u32))), ke_data_f(j2.add(graphics.shaders.u(2u32)))).abs()
+        let mag2 = graphics.shaders.vec(mx.get(), my.get(), mz.get()).max(a2)
+        mx.set(mag2.x)
+        my.set(mag2.y)
+        mz.set(mag2.z)
+        let pnow = graphics.shaders.vec(px.get(), py.get(), pz.get())
+        let mag3 = graphics.shaders.vec(mx.get(), my.get(), mz.get()).max(pnow.abs()).max(graphics.shaders.splat(ke_data_f(transform.add(graphics.shaders.u(15u32)))))
+        mx.set(mag3.x)
+        my.set(mag3.y)
+        mz.set(mag3.z)
+    graphics.shaders.end_if()
+    let p = graphics.shaders.vec(px.get(), py.get(), pz.get())
+    let mag = graphics.shaders.vec(mx.get(), my.get(), mz.get())
+    let tolerance = graphics.shaders.f(2.0e-6f32).mul(graphics.shaders.f(1.0f32).max(mag.x.max(mag.y.max(mag.z))))
+    let goal = ke_data_f(graphics.shaders.u(2u32))
+    let best_d2 = graphics.shaders.local_f32(graphics.shaders.f(3.4028234e38f32))
+    let best_idx = graphics.shaders.local_u32(graphics.shaders.u(0xffffffffu32))
+    let hx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let hy = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let hz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let other_d2 = graphics.shaders.local_f32(graphics.shaders.f(3.4028234e38f32))
+    let guard = graphics.shaders.u(0x80000000u32)
+    let stack = graphics.shaders.local_array_u32(64u32)
+    let sp = graphics.shaders.local_u32(graphics.shaders.u(1u32))
+    stack.store(graphics.shaders.u(0u32), graphics.shaders.u(0u32))
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        graphics.shaders.break_if(sp.get().eq(graphics.shaders.u(0u32)))
+        sp.set(sp.get().sub(graphics.shaders.u(1u32)))
+        let entry = stack.load(sp.get())
+        let nb = kea_shrink_node_base(entry.bit_and(guard.bit_not()))
+        let mn = graphics.shaders.vec(ke_data_f(nb), ke_data_f(nb.add(graphics.shaders.u(1u32))), ke_data_f(nb.add(graphics.shaders.u(2u32))))
+        let mxx = graphics.shaders.vec(ke_data_f(nb.add(graphics.shaders.u(3u32))), ke_data_f(nb.add(graphics.shaders.u(4u32))), ke_data_f(nb.add(graphics.shaders.u(5u32))))
+        let bound = kea_shrink_box_d2(p, mn, mxx)
+        let mark = graphics.shaders.local_u32(entry.bit_and(guard))
+        graphics.shaders.begin_if(bound.ge(best_d2.get()))
+            let reach = best_d2.get().sqrt().add(tolerance)
+            let lim = reach.mul(reach).mul(graphics.shaders.f(1.00001f32)).add(graphics.shaders.f(1.0e-12f32))
+            let skip = transform.eq(graphics.shaders.u(0u32)).or(bound.gt(lim))
+            graphics.shaders.continue_if(skip)
+            mark.set(guard)
+        graphics.shaders.end_if()
+        let node_a = ke_data_u(nb.add(graphics.shaders.u(6u32)))
+        let node_b = ke_data_u(nb.add(graphics.shaders.u(7u32)))
+        graphics.shaders.begin_if(node_b.bit_and(guard).eq(graphics.shaders.u(0u32)).not())
+            let axis = node_a.shr(graphics.shaders.u(28u32))
+            let left = node_a.bit_and(graphics.shaders.u(0x0fffffffu32))
+            let right = node_b.bit_and(guard.bit_not())
+            let fwd = kea_vec3_axis(p, axis).le(ke_data_f(kea_shrink_node_base(left).add(graphics.shaders.u(3u32)).add(axis)))
+            let v0 = fwd.select_uint(right, left).bit_or(mark.get())
+            let v1 = fwd.select_uint(left, right).bit_or(mark.get())
+            stack.store_if(sp.get().lt(graphics.shaders.u(64u32)), sp.get(), v0)
+            stack.store_if(sp.get().add(graphics.shaders.u(1u32)).lt(graphics.shaders.u(64u32)), sp.get().add(graphics.shaders.u(1u32)), v1)
+            sp.set(sp.get().add(graphics.shaders.u(2u32)))
+        graphics.shaders.begin_else()
+            let ta = kea_shrink_tri_a(node_a)
+            let tb = kea_shrink_tri_b(node_a)
+            let tc = kea_shrink_tri_c(node_a)
+            let q = kea_shrink_closest_on_tri(p, ta, tb, tc)
+            let dd = p.sub(q)
+            let d2 = dd.dot(dd)
+            graphics.shaders.begin_if(transform.eq(graphics.shaders.u(0u32)).not().and(best_idx.get().eq(graphics.shaders.u(0xffffffffu32)).not()))
+                let bh = graphics.shaders.vec(hx.get(), hy.get(), hz.get())
+                let distinct = graphics.shaders.local_bool(q.sub(bh).length().gt(graphics.shaders.f(1.0e-6f32)))
+                graphics.shaders.begin_if(distinct.get().not().and(goal.eq(graphics.shaders.f(0.0f32)).not()))
+                    let wta = kea_shrink_tri_a(best_idx.get())
+                    let wtb = kea_shrink_tri_b(best_idx.get())
+                    let wtc = kea_shrink_tri_c(best_idx.get())
+                    let n = kea_shrink_tri_normal(ta, tb, tc)
+                    let m = kea_shrink_tri_normal(wta, wtb, wtc)
+                    let s1 = kea_shrink_snap(p, q, n, goal)
+                    let s2 = kea_shrink_snap(p, bh, m, goal)
+                    distinct.set(s1.sub(s2).length().gt(graphics.shaders.f(1.0e-6f32)))
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(distinct.get())
+                    other_d2.set(other_d2.get().min(d2.max(best_d2.get())))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(mark.get().eq(graphics.shaders.u(0u32)).and(d2.lt(best_d2.get())))
+                best_d2.set(d2)
+                best_idx.set(node_a)
+                hx.set(q.x)
+                hy.set(q.y)
+                hz.set(q.z)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_compute_loop()
+    let rx = graphics.shaders.local_f32(query.x)
+    let ry = graphics.shaders.local_f32(query.y)
+    let rz = graphics.shaders.local_f32(query.z)
+    graphics.shaders.begin_if(best_idx.get().eq(graphics.shaders.u(0xffffffffu32)))
+        kea_shrink_ambig(stream)
+    graphics.shaders.begin_else()
+        rx.set(hx.get())
+        ry.set(hy.get())
+        rz.set(hz.get())
+        graphics.shaders.begin_if(goal.eq(graphics.shaders.f(0.0f32)).not())
+            let ta = kea_shrink_tri_a(best_idx.get())
+            let tb = kea_shrink_tri_b(best_idx.get())
+            let tc = kea_shrink_tri_c(best_idx.get())
+            let normal = kea_shrink_tri_normal(ta, tb, tc)
+            let bh = graphics.shaders.vec(hx.get(), hy.get(), hz.get())
+            let eps = kea_shrink_epsilon(goal, bh)
+            let near = best_d2.get().sqrt().le(graphics.shaders.f(1.192092896e-7f32).max(eps).add(tolerance))
+            graphics.shaders.begin_if(transform.eq(graphics.shaders.u(0u32)).not().and(near))
+                kea_shrink_ambig(stream)
+            graphics.shaders.end_if()
+            let snapped = kea_shrink_snap(p, bh, normal, goal)
+            rx.set(snapped.x)
+            ry.set(snapped.y)
+            rz.set(snapped.z)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(transform.eq(graphics.shaders.u(0u32)).not())
+            let amb = other_d2.get().sqrt().le(best_d2.get().sqrt().add(tolerance))
+            graphics.shaders.begin_if(amb)
+                kea_shrink_ambig(stream)
+            graphics.shaders.end_if()
+            let res = kea_shrink_transform(transform.add(graphics.shaders.u(16u32)), graphics.shaders.vec(rx.get(), ry.get(), rz.get()))
+            rx.set(res.x)
+            ry.set(res.y)
+            rz.set(res.z)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+priv fn kea_shrink_program(stream: bool) -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let _ = frame
+        let out = kea_shrink_evaluate(i, base, stream)
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+pub fn prog_shrink() -> graphics.shaders.ComputeProgram {
+    kea_shrink_program(false)
+}
+
+pub fn prog_shrink_stream() -> graphics.shaders.ComputeProgram {
+    kea_shrink_program(true)
+}
+
+// ---------------------------------------------------------------------------
+// Displace axis kernel
+// ---------------------------------------------------------------------------
+
+pub fn prog_displace_axis() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let _ = frame
+        let out = ke_point(base, i).add(graphics.shaders.vec(ke_data_f(graphics.shaders.u(0u32)), ke_data_f(graphics.shaders.u(1u32)), ke_data_f(graphics.shaders.u(2u32))))
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}

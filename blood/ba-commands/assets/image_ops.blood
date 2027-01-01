@@ -1,0 +1,1704 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.image_ops
+
+@derive(Copy)
+priv struct Crop {
+    priv x: u32
+    priv y: u32
+    priv w: u32
+    priv h: u32
+}
+
+@derive(Copy)
+priv struct Output8 {
+    priv depth: u32
+    priv alpha: bool
+    priv quality: u8
+}
+
+@derive(Copy)
+priv enum ResizeTarget {
+    Model,
+    MaxEdge { edge: u32 },
+    Exact { w: u32, h: u32 },
+}
+
+priv struct Decoded {
+    priv img: ba_commands.codec.img.RgbaF32
+    priv w: u32
+    priv h: u32
+}
+
+priv enum Managed {
+    Float { img: ba_commands.codec.img.RgbaF32 },
+    Bytes { img: ba_commands.codec.img.Rgba8 },
+}
+
+pub fn format_from_path(path: str) -> Option<str> {
+    let ext = ba_commands.path.extension_lower(path)
+    match ext {
+        "png" => .Some("PNG"),
+        "exr" => .Some("OPEN_EXR"),
+        "jpg" | "jpeg" => .Some("JPEG"),
+        "webp" => .Some("WEBP"),
+        "tif" | "tiff" => .Some("TIFF"),
+        _ => .None,
+    }
+}
+
+pub fn is_tiff(bytes: [u8]) -> bool {
+    ba_commands.codec.img.is_tiff(bytes)
+}
+
+priv fn mime_for_format(fmt: str) -> str {
+    match fmt {
+        "PNG" => "image/png",
+        "OPEN_EXR" => "image/x-exr",
+        "JPEG" => "image/jpeg",
+        "WEBP" => "image/webp",
+        "TIFF" => "image/tiff",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn has_prefix(s: str, p: str) -> bool {
+    match ba_commands.jv.strip_prefix(s, p) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn has_image_ext(p: str) -> bool {
+    match format_from_path(p) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn put_val(mut o: std.json.Value, k: str, move v: std.json.Value) {
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn put_str(mut o: std.json.Value, k: str, v: str) {
+    let val = ba_commands.jv.str_v(v)
+    ba_commands.jv.set(mut o, k, move val)
+}
+
+priv fn put_u32(mut o: std.json.Value, k: str, v: u32) {
+    let val = ba_commands.jv.u32_v(v)
+    ba_commands.jv.set(mut o, k, move val)
+}
+
+priv fn put_u64(mut o: std.json.Value, k: str, v: u64) {
+    let val = ba_commands.jv.u64_v(v)
+    ba_commands.jv.set(mut o, k, move val)
+}
+
+priv fn put_f64(mut o: std.json.Value, k: str, v: f64) {
+    let val = ba_commands.jv.f64_v(v)
+    ba_commands.jv.set(mut o, k, move val)
+}
+
+priv fn put_bool(mut o: std.json.Value, k: str, v: bool) {
+    let val = ba_commands.jv.bool_v(v)
+    ba_commands.jv.set(mut o, k, move val)
+}
+
+priv fn put_null(mut o: std.json.Value, k: str) {
+    let val = ba_commands.jv.null_v()
+    ba_commands.jv.set(mut o, k, move val)
+}
+
+priv fn raw_depth(params: std.json.Value, format: str) -> Result<Option<u32>, ba_protocol.CommandError> {
+    let depth_present = ba_commands.jv.has_non_null(params, "bit_depth")
+    if !ba_commands.jv.bool_or(params, "raw", false) {
+        if depth_present {
+            return .Err(ba_commands.jv.err_val_hint(
+                "bit_depth requires raw: true",
+                "Omit bit_depth for scene output settings.",
+            ))
+        }
+        return .Ok(.None)
+    }
+    let bits: u64 = if depth_present {
+        ba_commands.jv.u64_or(params, "bit_depth", 0u64)
+    } else if format == "PNG" {
+        8u64
+    } else {
+        32u64
+    }
+    let ok = (format == "PNG" && (bits == 8u64 || bits == 16u64)) || (format == "OPEN_EXR" && (bits == 16u64 || bits == 32u64))
+    if ok {
+        return .Ok(.Some(bits.to_u32()))
+    }
+    .Err(ba_commands.jv.err_val_hint(
+        "Unsupported raw image format or bit_depth",
+        "Use .png with bit_depth 8 or 16, or .exr with 16 (half) or 32 (float).",
+    ))
+}
+
+priv fn opt_u32_param(params: std.json.Value, key: str) -> Result<Option<u32>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.u64_at(params, key) {
+        .Some(n) => {
+            if n <= 4294967295u64 {
+                .Ok(.Some(n.to_u32()))
+            } else {
+                .Err(ba_commands.jv.err_val_hint(
+                    "$key expects a positive integer",
+                    "See ba describe image.resize.",
+                ))
+            }
+        }
+        .None => .Err(ba_commands.jv.err_val_hint(
+            "$key expects a positive integer",
+            "See ba describe image.resize.",
+        )),
+    }
+}
+
+priv fn resize_fail(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, "See ba describe image.resize.")
+}
+
+priv fn stats_fail(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, "See ba describe image.stats or image.diff.")
+}
+
+priv fn parse_crop_str(s: str) -> Result<Option<Crop>, str> {
+    let nums = Vec.new<f64>()
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == 44u8 {
+            let a = start
+            let b = i
+            while a < b && s.byte(a) <= 32u8 {
+                a += 1u64
+            }
+            let bb = b
+            while bb > a && s.byte(bb - 1u64) <= 32u8 {
+                bb -= 1u64
+            }
+            if a == bb {
+                return .Err("Invalid box")
+            }
+            match ba_commands.jv.parse_f64_opt(s[a..bb]) {
+                .Some(x) => nums.push(x),
+                .None => return .Err("Invalid box"),
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if nums.len() != 4u64 {
+        return .Err("Invalid box")
+    }
+    let x = nums[0]
+    let y = nums[1]
+    let w = nums[2]
+    let h = nums[3]
+    if x < 0.0 || y < 0.0 || w < 0.0 || h < 0.0 || x > 4294967295.0 || y > 4294967295.0 || w > 4294967295.0 || h > 4294967295.0 {
+        return .Err("Invalid box")
+    }
+    .Ok(.Some(Crop {
+        x: x.to_u32(),
+        y: y.to_u32(),
+        w: w.to_u32(),
+        h: h.to_u32(),
+    }))
+}
+
+priv fn parse_crop_array(v: std.json.Value) -> Result<Option<Crop>, str> {
+    let items = ba_commands.jv.items(v)
+    if items.len() == 0u64 {
+        return .Err("Invalid box")
+    }
+    let s: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        let t = ba_commands.jv.encode(items[i])
+        s.push(t)
+    }
+    parse_crop_str(s)
+}
+
+priv fn parse_crop_value(v: std.json.Value) -> Result<Option<Crop>, str> {
+    match v {
+        .Null => .Ok(.None),
+        .Str { value } => parse_crop_str(value),
+        _ => parse_crop_array(v),
+    }
+}
+
+priv fn crop_bounds(c: Option<Crop>, w: u32, h: u32) -> (u32, u32, u32, u32) {
+    match c {
+        .None => (0u32, 0u32, w, h),
+        .Some(cr) => {
+            let x0 = if cr.x < w { cr.x } else { w }
+            let y0 = if cr.y < h { cr.y } else { h }
+            let x1_raw = cr.x.to_u64() + cr.w.to_u64()
+            let y1_raw = cr.y.to_u64() + cr.h.to_u64()
+            let x1 = if x1_raw > w.to_u64() { w } else { x1_raw.to_u32() }
+            let y1 = if y1_raw > h.to_u64() { h } else { y1_raw.to_u32() }
+            (x0, y0, x1, y1)
+        }
+    }
+}
+
+priv fn f32_ch_u8(v: f32) -> u8 {
+    if std.f32.is_nan(v) {
+        return 0u8
+    }
+    let c = ba_commands.math.clamp_f32(v, 0.0f32, 1.0f32)
+    std.f64.round(c.to_f64() * 255.0).to_u8()
+}
+
+priv fn f32_ch_u16(v: f32) -> u16 {
+    if std.f32.is_nan(v) {
+        return 0u16
+    }
+    let c = ba_commands.math.clamp_f32(v, 0.0f32, 1.0f32)
+    std.f64.round(c.to_f64() * 65535.0).to_u16()
+}
+
+priv fn f32_to_rgba8(img: ba_commands.codec.img.RgbaF32, w: u32, h: u32) -> ba_commands.codec.img.Rgba8 {
+    let out = ba_commands.codec.img.Rgba8.new(w, h)
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let x = xx.to_u32()
+            let y = yy.to_u32()
+            let px = img.get_px(x, y)
+            out.set_px(x, y, [
+                f32_ch_u8(px[0]),
+                f32_ch_u8(px[1]),
+                f32_ch_u8(px[2]),
+                f32_ch_u8(px[3]),
+            ])
+        }
+    }
+    out
+}
+
+priv fn build_rgba16_from_f32(img: ba_commands.codec.img.RgbaF32, w: u32, h: u32, alpha: bool) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(w.to_u64().saturating_mul(h.to_u64()).saturating_mul(4u64))
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let px = img.get_px(xx.to_u32(), yy.to_u32())
+            out.push(f32_ch_u16(px[0]))
+            out.push(f32_ch_u16(px[1]))
+            out.push(f32_ch_u16(px[2]))
+            if alpha {
+                out.push(f32_ch_u16(px[3]))
+            } else {
+                out.push(65535u16)
+            }
+        }
+    }
+    out
+}
+
+priv fn build_rgba16_from_r8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32, alpha: bool) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(w.to_u64().saturating_mul(h.to_u64()).saturating_mul(4u64))
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let px = img.get_px(xx.to_u32(), yy.to_u32())
+            out.push(px[0].to_u32().saturating_mul(257u32).to_u16())
+            out.push(px[1].to_u32().saturating_mul(257u32).to_u16())
+            out.push(px[2].to_u32().saturating_mul(257u32).to_u16())
+            if alpha {
+                out.push(px[3].to_u32().saturating_mul(257u32).to_u16())
+            } else {
+                out.push(65535u16)
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_rgb_f32(img: ba_commands.codec.img.RgbaF32, w: u32, h: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(w.to_u64().saturating_mul(h.to_u64()).saturating_mul(3u64))
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let px = img.get_px(xx.to_u32(), yy.to_u32())
+            out.push(f32_ch_u8(px[0]))
+            out.push(f32_ch_u8(px[1]))
+            out.push(f32_ch_u8(px[2]))
+        }
+    }
+    out
+}
+
+priv fn extract_rgb_r8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(w.to_u64().saturating_mul(h.to_u64()).saturating_mul(3u64))
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let px = img.get_px(xx.to_u32(), yy.to_u32())
+            out.push(px[0])
+            out.push(px[1])
+            out.push(px[2])
+        }
+    }
+    out
+}
+
+priv fn premultiply_opaque_f32(mut img: ba_commands.codec.img.RgbaF32, w: u32, h: u32, data: bool) {
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let x = xx.to_u32()
+            let y = yy.to_u32()
+            let px = img.get_px(x, y)
+            if data {
+                img.set_px(x, y, [px[0], px[1], px[2], 1.0f32])
+            } else {
+                let a_raw = px[3]
+                let a = if std.f32.is_nan(a_raw) { 0.0f32 } else { ba_commands.math.clamp_f32(a_raw, 0.0f32, 1.0f32) }
+                let af = a.to_f64()
+                img.set_px(x, y, [
+                    (px[0].to_f64() * af).to_f32(),
+                    (px[1].to_f64() * af).to_f32(),
+                    (px[2].to_f64() * af).to_f32(),
+                    1.0f32,
+                ])
+            }
+        }
+    }
+}
+
+priv fn premultiply_opaque_r8(mut img: ba_commands.codec.img.Rgba8, w: u32, h: u32, data: bool) {
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let x = xx.to_u32()
+            let y = yy.to_u32()
+            let px = img.get_px(x, y)
+            if data {
+                img.set_px(x, y, [px[0], px[1], px[2], 255u8])
+            } else {
+                let a = px[3].to_u64()
+                let r = ((px[0].to_u64() * a + 127u64) / 255u64).to_u8()
+                let g = ((px[1].to_u64() * a + 127u64) / 255u64).to_u8()
+                let b = ((px[2].to_u64() * a + 127u64) / 255u64).to_u8()
+                img.set_px(x, y, [r, g, b, 255u8])
+            }
+        }
+    }
+}
+
+priv fn tiff_entry(mut w: ba_commands.jv.BinWriter, tag: u16, kind: u16, count: u32, value: u32) {
+    w.put_u16_le(tag)
+    w.put_u16_le(kind)
+    w.put_u32_le(count)
+    w.put_u32_le(value)
+}
+
+priv fn encode_tiff_from_f32(
+    img: ba_commands.codec.img.RgbaF32,
+    w: u32,
+    h: u32,
+    depth: u32,
+    alpha: bool,
+) -> Result<Vec<u8>, str> {
+    let entries: u32 = if alpha { 11u32 } else { 10u32 }
+    let channels: u32 = if alpha { 4u32 } else { 3u32 }
+    let sample: u64 = if depth == 8u32 { 1u64 } else { 2u64 }
+    let pixel_count = w.to_u64().saturating_mul(h.to_u64())
+    let data_len_u64 = pixel_count.saturating_mul(channels.to_u64()).saturating_mul(sample)
+    if data_len_u64 > 4294967295u64 {
+        return .Err("the image is too large for a TIFF file")
+    }
+    let data_len = data_len_u64.to_u32()
+    let bits_at_u64 = 8u64 + 2u64 + entries.to_u64() * 12u64 + 4u64
+    let data_at_u64 = bits_at_u64 + channels.to_u64() * 2u64
+    if data_at_u64 + data_len_u64 > 4294967295u64 {
+        return .Err("the image is too large for a TIFF file")
+    }
+    let bits_at = bits_at_u64.to_u32()
+    let data_at = data_at_u64.to_u32()
+    let wtr = ba_commands.jv.BinWriter.new()
+    wtr.put_raw(b"II*\0")
+    wtr.put_u32_le(8u32)
+    wtr.put_u16_le(entries.to_u16())
+    tiff_entry(mut wtr, 256u16, 4u16, 1u32, w)
+    tiff_entry(mut wtr, 257u16, 4u16, 1u32, h)
+    tiff_entry(mut wtr, 258u16, 3u16, channels, bits_at)
+    tiff_entry(mut wtr, 259u16, 3u16, 1u32, 1u32)
+    tiff_entry(mut wtr, 262u16, 3u16, 1u32, 2u32)
+    tiff_entry(mut wtr, 273u16, 4u16, 1u32, data_at)
+    tiff_entry(mut wtr, 277u16, 3u16, 1u32, channels)
+    tiff_entry(mut wtr, 278u16, 4u16, 1u32, h)
+    tiff_entry(mut wtr, 279u16, 4u16, 1u32, data_len)
+    tiff_entry(mut wtr, 284u16, 3u16, 1u32, 1u32)
+    if alpha {
+        tiff_entry(mut wtr, 338u16, 3u16, 1u32, 2u32)
+    }
+    wtr.put_u32_le(0u32)
+    for _ in 0..channels.to_u64() {
+        wtr.put_u16_le(depth.to_u16())
+    }
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let px = img.get_px(xx.to_u32(), yy.to_u32())
+            for ci in 0..channels.to_u64() {
+                let v = px[ci]
+                if depth == 8u32 {
+                    wtr.put_u8(f32_ch_u8(v))
+                } else {
+                    wtr.put_u16_le(f32_ch_u16(v))
+                }
+            }
+        }
+    }
+    .Ok(wtr.into_vec())
+}
+
+priv fn encode_tiff_from_r8(
+    img: ba_commands.codec.img.Rgba8,
+    w: u32,
+    h: u32,
+    depth: u32,
+    alpha: bool,
+) -> Result<Vec<u8>, str> {
+    let entries: u32 = if alpha { 11u32 } else { 10u32 }
+    let channels: u32 = if alpha { 4u32 } else { 3u32 }
+    let sample: u64 = if depth == 8u32 { 1u64 } else { 2u64 }
+    let pixel_count = w.to_u64().saturating_mul(h.to_u64())
+    let data_len_u64 = pixel_count.saturating_mul(channels.to_u64()).saturating_mul(sample)
+    if data_len_u64 > 4294967295u64 {
+        return .Err("the image is too large for a TIFF file")
+    }
+    let data_len = data_len_u64.to_u32()
+    let bits_at_u64 = 8u64 + 2u64 + entries.to_u64() * 12u64 + 4u64
+    let data_at_u64 = bits_at_u64 + channels.to_u64() * 2u64
+    if data_at_u64 + data_len_u64 > 4294967295u64 {
+        return .Err("the image is too large for a TIFF file")
+    }
+    let bits_at = bits_at_u64.to_u32()
+    let data_at = data_at_u64.to_u32()
+    let wtr = ba_commands.jv.BinWriter.new()
+    wtr.put_raw(b"II*\0")
+    wtr.put_u32_le(8u32)
+    wtr.put_u16_le(entries.to_u16())
+    tiff_entry(mut wtr, 256u16, 4u16, 1u32, w)
+    tiff_entry(mut wtr, 257u16, 4u16, 1u32, h)
+    tiff_entry(mut wtr, 258u16, 3u16, channels, bits_at)
+    tiff_entry(mut wtr, 259u16, 3u16, 1u32, 1u32)
+    tiff_entry(mut wtr, 262u16, 3u16, 1u32, 2u32)
+    tiff_entry(mut wtr, 273u16, 4u16, 1u32, data_at)
+    tiff_entry(mut wtr, 277u16, 3u16, 1u32, channels)
+    tiff_entry(mut wtr, 278u16, 4u16, 1u32, h)
+    tiff_entry(mut wtr, 279u16, 4u16, 1u32, data_len)
+    tiff_entry(mut wtr, 284u16, 3u16, 1u32, 1u32)
+    if alpha {
+        tiff_entry(mut wtr, 338u16, 3u16, 1u32, 2u32)
+    }
+    wtr.put_u32_le(0u32)
+    for _ in 0..channels.to_u64() {
+        wtr.put_u16_le(depth.to_u16())
+    }
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let px = img.get_px(xx.to_u32(), yy.to_u32())
+            for ci in 0..channels.to_u64() {
+                let v = px[ci]
+                if depth == 8u32 {
+                    wtr.put_u8(v)
+                } else {
+                    wtr.put_u16_le(v.to_u32().saturating_mul(257u32).to_u16())
+                }
+            }
+        }
+    }
+    .Ok(wtr.into_vec())
+}
+
+priv fn encode_raw(
+    pixels: ba_commands.codec.img.RgbaF32,
+    w: u32,
+    h: u32,
+    format: str,
+    d: u32,
+) -> Result<Vec<u8>, str> {
+    if format == "PNG" {
+        if d == 8u32 {
+            let r8 = f32_to_rgba8(pixels, w, h)
+            return ba_commands.codec.img.encode_png_rgba8(r8)
+        }
+        let rgba16 = build_rgba16_from_f32(pixels, w, h, true)
+        return ba_commands.codec.img.encode_png_rgba16(w, h, rgba16.view_of())
+    }
+    let half = d == 16u32
+    ba_commands.codec.img.encode_exr_rgba(pixels, half, true)
+}
+
+priv fn encode_managed_float(
+    fimg: ba_commands.codec.img.RgbaF32,
+    w: u32,
+    h: u32,
+    format: str,
+    settings: Output8,
+) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    if format == "OPEN_EXR" {
+        return ba_commands.codec.img.encode_exr_rgba(fimg, false, true)
+    }
+    if format == "PNG" {
+        if settings.depth == 16u32 {
+            let rgba16 = build_rgba16_from_f32(fimg, w, h, settings.alpha)
+            return ba_commands.codec.img.encode_png_rgba16(w, h, rgba16.view_of())
+        }
+        if settings.alpha {
+            let r8 = f32_to_rgba8(fimg, w, h)
+            return ba_commands.codec.img.encode_png_rgba8(r8)
+        }
+        let rgb = extract_rgb_f32(fimg, w, h)
+        return ba_commands.codec.img.encode_png_rgb8(w, h, rgb.view_of())
+    }
+    if format == "TIFF" {
+        return encode_tiff_from_f32(fimg, w, h, settings.depth, settings.alpha)
+    }
+    let r8 = f32_to_rgba8(fimg, w, h)
+    ba_commands.svc.media.ImagingSvc.encode_format(r8, format)
+}
+
+priv fn encode_managed_r8(
+    r8img: ba_commands.codec.img.Rgba8,
+    w: u32,
+    h: u32,
+    format: str,
+    settings: Output8,
+) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    if format == "PNG" {
+        if settings.depth == 16u32 {
+            let rgba16 = build_rgba16_from_r8(r8img, w, h, settings.alpha)
+            return ba_commands.codec.img.encode_png_rgba16(w, h, rgba16.view_of())
+        }
+        if settings.alpha {
+            return ba_commands.codec.img.encode_png_rgba8(r8img)
+        }
+        let rgb = extract_rgb_r8(r8img, w, h)
+        return ba_commands.codec.img.encode_png_rgb8(w, h, rgb.view_of())
+    }
+    if format == "TIFF" {
+        return encode_tiff_from_r8(r8img, w, h, settings.depth, settings.alpha)
+    }
+    ba_commands.svc.media.ImagingSvc.encode_format(r8img, format)
+}
+
+priv fn srgb_decode_f32(v: f32) -> f32 {
+    let x = v.to_f64()
+    if x <= 0.04045 {
+        (x / 12.92).to_f32()
+    } else {
+        std.f64.pow((x + 0.055) / 1.055, 2.4).to_f32()
+    }
+}
+
+priv fn apply_srgb_decode(mut img: ba_commands.codec.img.RgbaF32, w: u32, h: u32) {
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let x = xx.to_u32()
+            let y = yy.to_u32()
+            let px = img.get_px(x, y)
+            img.set_px(x, y, [
+                srgb_decode_f32(px[0]),
+                srgb_decode_f32(px[1]),
+                srgb_decode_f32(px[2]),
+                px[3],
+            ])
+        }
+    }
+}
+
+priv fn divide_by_alpha(mut img: ba_commands.codec.img.RgbaF32, w: u32, h: u32) {
+    for yy in 0..h.to_u64() {
+        for xx in 0..w.to_u64() {
+            let x = xx.to_u32()
+            let y = yy.to_u32()
+            let px = img.get_px(x, y)
+            let a = px[3].to_f64()
+            if a != 0.0 && !std.f64.is_nan(a) {
+                img.set_px(x, y, [
+                    (px[0].to_f64() / a).to_f32(),
+                    (px[1].to_f64() / a).to_f32(),
+                    (px[2].to_f64() / a).to_f32(),
+                    px[3],
+                ])
+            }
+        }
+    }
+}
+
+priv fn is_valid_view(v: str) -> bool {
+    match v {
+        "Standard" | "Khronos PBR Neutral" | "AgX" | "Filmic" | "Filmic Log" | "False Color" | "Raw" => true,
+        _ => false,
+    }
+}
+
+priv fn display_view(engine: ba_commands.dom.NativeEngine, name: str) -> Result<ba_commands.svc.types.DisplayView, ba_protocol.CommandError> {
+    let c = engine.scene_color_settings()
+    let display = c.display_device.clone()
+    if display != "" && display != "sRGB" {
+        return .Err(ba_commands.jv.err_state_hint(
+            "Cannot save '$name' through the '$display' display: the native writer encodes for sRGB only",
+            "Set the scene's display device to sRGB, or pass raw: true to write the stored pixels.",
+        ))
+    }
+    if c.use_curve_mapping {
+        return .Err(ba_commands.jv.err_state_hint(
+            "Cannot save '$name' through the view's curve mapping: the native writer does not apply it",
+            "Turn off the scene's view_settings.use_curve_mapping, or pass raw: true to write the stored pixels.",
+        ))
+    }
+    if c.use_whitebalance {
+        return .Err(ba_commands.jv.err_state_hint(
+            "Cannot save '$name' through the view's white balance: the native writer does not apply it",
+            "Turn off the scene's view_settings.use_white_balance, or pass raw: true to write the stored pixels.",
+        ))
+    }
+    let view_raw = c.view_transform.clone()
+    let view = if view_raw == "" { "Standard" } else { view_raw }
+    if !is_valid_view(view) {
+        return .Err(ba_commands.jv.err_state_hint(
+            "Cannot save '$name' through the scene's view settings: unknown view transform '$view'",
+            "Set the scene's view transform to one of Standard, Khronos PBR Neutral, AgX, Filmic, Filmic Log, False Color, Raw, or pass raw: true to write the stored pixels.",
+        ))
+    }
+    let look = c.look.clone()
+    .Ok(ba_commands.svc.types.DisplayView {
+        display: "sRGB",
+        view_transform: view,
+        look: look,
+        exposure: c.exposure.to_f64(),
+        gamma: c.gamma.to_f64(),
+    })
+}
+
+priv fn output_settings(engine: ba_commands.dom.NativeEngine, name: str) -> Result<Output8, ba_protocol.CommandError> {
+    let sc = match engine.active_scene_data() {
+        .Ok(s) => s,
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "active scene")),
+    }
+    let depth = if sc.render.color_depth == "16" { 16u32 } else { 8u32 }
+    let mode = sc.render.color_mode.clone()
+    let alpha = if mode == "BW" {
+        return .Err(ba_commands.jv.err_state_hint(
+            "Cannot save '$name' in black and white: the native writer writes RGB or RGBA",
+            "Set the scene's image_settings.color_mode to RGB or RGBA, or pass raw: true.",
+        ))
+    } else if mode == "RGB" {
+        false
+    } else {
+        true
+    }
+    let q = sc.render.quality
+    let quality = if q >= 1 && q <= 100 { q.to_u8() } else { 90u8 }
+    .Ok(Output8 { depth: depth, alpha: alpha, quality: quality })
+}
+
+priv fn colour_managed(
+    ctx: ba_commands.state.CommandContext,
+    name: str,
+    pixels_in: ba_commands.codec.img.RgbaF32,
+    w: u32,
+    h: u32,
+    linear_source: bool,
+    associated: bool,
+    data: bool,
+    format: str,
+) -> Result<Managed, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let pixels = pixels_in.clone()
+    if data {
+        if format == "OPEN_EXR" {
+            return .Ok(Managed.Float { img: pixels })
+        }
+        let r8 = f32_to_rgba8(pixels, w, h)
+        return .Ok(Managed.Bytes { img: r8 })
+    }
+    if !linear_source {
+        apply_srgb_decode(mut pixels, w, h)
+    }
+    if format == "OPEN_EXR" {
+        return .Ok(Managed.Float { img: pixels })
+    }
+    if associated {
+        divide_by_alpha(mut pixels, w, h)
+    }
+    let dv = display_view(ctx.engine, name)?
+    let r8 = ba_commands.svc.media.ImagingSvc.apply_display_view(pixels, dv)
+    .Ok(Managed.Bytes { img: r8 })
+}
+
+priv fn decode_image(bytes: [u8]) -> Result<(ba_commands.codec.img.RgbaF32, u32, u32), str> {
+    let img = match ba_commands.codec.img.decode_any_f32(bytes) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let dims = match ba_commands.codec.img.image_dims(bytes) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((img, dims.0, dims.1))
+}
+
+priv fn stored_pixels(
+    ctx: ba_commands.state.CommandContext,
+    image: ba_commands.dom.Handle,
+) -> Result<(ba_commands.codec.img.RgbaF32, bool, u32, u32), str> needs { ba_commands.svc.host.CmdEnv } {
+    let packed = match ctx.engine.image_packed_bytes(image) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
+    }
+    if packed is .Some(bytes) {
+        let img = match ba_commands.codec.img.decode_any_f32(bytes.view_of()) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(e),
+        }
+        let dims = match ba_commands.codec.img.image_dims(bytes.view_of()) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        let lin = ba_commands.codec.img.is_exr(bytes.view_of())
+        return .Ok((img, lin, dims.0, dims.1))
+    }
+    let stored = match ctx.engine.image_filepath(image) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
+    }
+    let idx = match ctx.engine.image_idx_by_id(image.id) {
+        .Some(i) => i,
+        .None => return .Err("image datablock not found"),
+    }
+    let source = ctx.engine.doc.images[idx].source.clone()
+    let width = ctx.engine.doc.images[idx].width
+    let height = ctx.engine.doc.images[idx].height
+    let lib = ctx.engine.doc.images[idx].library.clone()
+    let filled = source == "GENERATED" && width > 0u32 && height > 0u32
+    if stored == "" || filled {
+        let ip = match ctx.engine.image_pixels(image) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
+        }
+        let out = ba_commands.codec.img.RgbaF32.new(ip.width, ip.height)
+        for yy in 0..ip.height.to_u64() {
+            for xx in 0..ip.width.to_u64() {
+                let base = (yy * ip.width.to_u64() + xx) * 4u64
+                let px: [f32; 4] = [
+                    ip.rgba[base],
+                    ip.rgba[base + 1u64],
+                    ip.rgba[base + 2u64],
+                    ip.rgba[base + 3u64],
+                ]
+                out.set_px(xx.to_u32(), yy.to_u32(), px)
+            }
+        }
+        return .Ok((out, false, ip.width, ip.height))
+    }
+    if source == "SEQUENCE" || source == "MOVIE" {
+        return .Err("an image sequence or movie has no single frame to save")
+    }
+    let owner = match lib {
+        .Some(libname) => {
+            let chosen = ctx.engine.file_path()
+            let libs = ctx.engine.doc.libraries.len()
+            let fi = 0u64
+            while fi < libs {
+                if ctx.engine.doc.libraries[fi].name == libname {
+                    let fp = ctx.engine.doc.libraries[fi].filepath.clone()
+                    let nm = ctx.engine.doc.libraries[fi].name.clone()
+                    chosen = if fp != "" { fp } else { nm }
+                    break
+                }
+                fi += 1u64
+            }
+            chosen
+        }
+        .None => ctx.engine.file_path(),
+    }
+    let file = if has_prefix(stored, "//") {
+        if owner == "" || has_prefix(owner, "//") {
+            return .Err("relative to a document that has no path")
+        }
+        match ba_commands.path.expand_path(stored, owner) {
+            .Ok(p) => p,
+            .Err(_) => return .Err("cannot resolve the image's relative path"),
+        }
+    } else {
+        stored
+    }
+    let files = ba_commands.assets.files.FileAccess.direct()
+    let src = match files.source(file) {
+        .Ok(p) => p,
+        .Err(_) => return .Err("cannot access the image file"),
+    }
+    let bytes = match ba_commands.path.read_bytes(src) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("cannot read the image file"),
+    }
+    let img = match ba_commands.codec.img.decode_any_f32(bytes.view_of()) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let dims = match ba_commands.codec.img.image_dims(bytes.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let lin = ba_commands.codec.img.is_exr(bytes.view_of())
+    .Ok((img, lin, dims.0, dims.1))
+}
+
+pub fn handle_save(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let started = std.sys.Clock.now()
+    let hint = r#"Pass the image's name and the file to write, e.g. {"image": "AtlasBake", "path": "/tmp/atlas.png"}."#
+    let name = ba_commands.jv.name_req(params, "image", hint)?
+    let raw_path = ba_commands.jv.text_req(params, "path", hint)?
+    let files = ba_commands.assets.files.FileAccess.direct()
+    let given = files.locate(raw_path)?
+    if ba_commands.path.is_dir(given) {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Image save path is a directory: '$given'",
+            "Pass a file path including a supported extension, e.g. /tmp/atlas.png.",
+        ))
+    }
+    let format = match format_from_path(given) {
+        .Some(f) => f,
+        .None => return .Err(ba_commands.jv.err_val_hint(
+            "Cannot tell the image format from '$given': the path must end in one of .png, .exr, .jpg, .jpeg, .webp, .tif, .tiff",
+            "Use one of those extensions; the format follows from it.",
+        )),
+    }
+    let depth = raw_depth(params, format)?
+    let path = files.destination(raw_path)?
+    let image = match ctx.engine.find(ba_commands.dom.Kind.Image, name) {
+        .Ok(h) => h,
+        .Err(_) => return .Err(ba_commands.jv.err_not_found_hint(
+            "Image '$name' not found",
+            "Pass the exact name of an image in bpy.data.images (D.images in a script).",
+        )),
+    }
+    let idx = match ctx.engine.image_idx_by_id(image.id) {
+        .Some(i) => i,
+        .None => return .Err(ba_commands.jv.err_not_found_hint(
+            "Image '$name' not found",
+            "Pass the exact name of an image in bpy.data.images (D.images in a script).",
+        )),
+    }
+    let source = ctx.engine.doc.images[idx].source.clone()
+    let space = ctx.engine.doc.images[idx].colorspace.clone()
+    if depth is .Some(_) {
+        if source == "TILED" {
+            return .Err(ba_commands.jv.err_internal(
+                "Cannot save raw image '$name': Image.pixels exposes only one UDIM tile",
+            ))
+        }
+    }
+    let data = space == "Non-Color" || space == "Raw"
+    let linear_space = has_prefix(space, "Linear")
+    let (pixels, linear_file, pw, ph) = match stored_pixels(ctx, image) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(ba_commands.jv.err_state_hint(
+            "Image '$name' has no pixels to save: $e",
+            "The image has no pixels yet: bake into it, set Image.pixels, or load a file into it first.",
+        )),
+    }
+    let linear_source = linear_space || linear_file
+    let bytes = match depth {
+        .Some(d) => match encode_raw(pixels, pw, ph, format, d) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_internal("Cannot save image '$name': $e")),
+        },
+        .None => {
+            let managed = colour_managed(ctx, name, pixels, pw, ph, linear_source, linear_file, data, format)?
+            let settings = output_settings(ctx.engine, name)?
+            let opaque = format != "OPEN_EXR" && (format == "JPEG" || !settings.alpha)
+            match managed {
+                .Float { img: fimg } => {
+                    let img2 = fimg
+                    if opaque {
+                        premultiply_opaque_f32(mut img2, pw, ph, data)
+                    }
+                    match encode_managed_float(img2, pw, ph, format, settings) {
+                        .Ok(b) => b,
+                        .Err(e) => return .Err(ba_commands.jv.err_internal("Cannot save image '$name': $e")),
+                    }
+                }
+                .Bytes { img: r8img } => {
+                    let r8 = r8img
+                    if opaque {
+                        premultiply_opaque_r8(mut r8, pw, ph, data)
+                    }
+                    match encode_managed_r8(r8, pw, ph, format, settings) {
+                        .Ok(b) => b,
+                        .Err(e) => return .Err(ba_commands.jv.err_internal("Cannot save image '$name': $e")),
+                    }
+                }
+            }
+        }
+    }
+    let len = bytes.len()
+    let outs = Vec.new<ba_commands.assets.files.Output>()
+    outs.push(ba_commands.assets.files.Output.bytes(path, move bytes))
+    ctx.publish_outputs(outs)?
+    let now = std.sys.Clock.now()
+    let elapsed = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(started, now))
+    let obj = ba_commands.jv.obj()
+    put_str(mut obj, "path", path)
+    put_str(mut obj, "format", format)
+    put_u64(mut obj, "bytes", len)
+    put_f64(mut obj, "elapsed_ms", elapsed)
+    .Ok(obj)
+}
+
+pub fn handle_resize(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p = params
+    let raw_in = match ba_commands.jv.str_at(p, "path") {
+        .Some(s) => s,
+        .None => return .Err(resize_fail("Expected input path")),
+    }
+    let raw_out = match ba_commands.jv.str_at(p, "out") {
+        .Some(s) => s,
+        .None => return .Err(resize_fail("Expected output path 'out'")),
+    }
+    let _layer: Option<str> = if !ba_commands.jv.has_non_null(p, "layer") {
+        Option.None
+    } else {
+        match ba_commands.jv.str_at(p, "layer") {
+            .Some(s) => if s == "" {
+                return .Err(resize_fail("layer expects a non-empty string"))
+            } else {
+                .Some(s)
+            },
+            .None => return .Err(resize_fail("layer expects a non-empty string")),
+        }
+    }
+    let model = ba_commands.jv.bool_or(p, "model", false)
+    let max_edge = opt_u32_param(p, "max_edge")?
+    let width = opt_u32_param(p, "width")?
+    let height = opt_u32_param(p, "height")?
+    let modes = 0u64
+    if model {
+        modes += 1u64
+    }
+    if max_edge is .Some(_) {
+        modes += 1u64
+    }
+    if width is .Some(_) || height is .Some(_) {
+        modes += 1u64
+    }
+    if modes != 1u64 {
+        return .Err(resize_fail("Pass exactly one of model:true, max_edge, or width + height"))
+    }
+    let target = if model {
+        ResizeTarget.Model
+    } else if max_edge is .Some(edge) {
+        ResizeTarget.MaxEdge { edge: edge }
+    } else {
+        match (width, height) {
+            (.Some(w), .Some(h)) => ResizeTarget.Exact { w: w, h: h },
+            _ => return .Err(resize_fail("Pass both width and height together")),
+        }
+    }
+    let files = ba_commands.assets.files.FileAccess.direct()
+    let src = files.source(raw_in)?
+    let dst = files.destination(raw_out)?
+    let data = files.read(src)?
+    let dims = match ba_commands.codec.img.image_dims(data.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(resize_fail("Cannot read input image: $e")),
+    }
+    let sw = dims.0
+    let sh = dims.1
+    let (tw, th) = match target {
+        ResizeTarget.Model => ba_commands.codec.img.fit_dims(sw, sh, 1024u32, 1024u32),
+        ResizeTarget.MaxEdge { edge: e } => {
+            if e == 0u32 {
+                return .Err(resize_fail("max_edge expects a positive integer"))
+            }
+            ba_commands.codec.img.fit_dims(sw, sh, e, e)
+        }
+        ResizeTarget.Exact { w: w, h: h } => {
+            if w == 0u32 || h == 0u32 {
+                return .Err(resize_fail("width and height must be positive"))
+            }
+            (w, h)
+        }
+    }
+    let fmt = match format_from_path(dst) {
+        .Some(f) => f,
+        .None => return .Err(resize_fail("Cannot tell the output image format from '$dst'")),
+    }
+    let resized = match ba_commands.svc.media.ImagingSvc.resize_bytes(
+        data.view_of(),
+        tw,
+        th,
+        ba_commands.codec.img.Filter.Lanczos3,
+        fmt,
+    ) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(resize_fail(e)),
+    }
+    let actual = match ba_commands.codec.img.image_dims(resized.view_of()) {
+        .Ok(d) => d,
+        .Err(_) => (tw, th),
+    }
+    let rw = actual.0
+    let rh = actual.1
+    let len = resized.len()
+    let outs = Vec.new<ba_commands.assets.files.Output>()
+    outs.push(ba_commands.assets.files.Output.bytes(dst, move resized))
+    ctx.publish_outputs(outs)?
+    let obj = ba_commands.jv.obj()
+    put_str(mut obj, "path", dst)
+    put_u32(mut obj, "width", rw)
+    put_u32(mut obj, "height", rh)
+    put_u32(mut obj, "source_width", sw)
+    put_u32(mut obj, "source_height", sh)
+    put_str(mut obj, "mime", mime_for_format(fmt))
+    put_u64(mut obj, "bytes", len)
+    if fmt == "JPEG" || fmt == "WEBP" {
+        put_u32(mut obj, "quality", 90u32)
+    } else {
+        put_null(mut obj, "quality")
+    }
+    .Ok(obj)
+}
+
+priv fn stats_json(
+    img: ba_commands.codec.img.RgbaF32,
+    w: u32,
+    h: u32,
+    crop: Option<Crop>,
+    luma_above: Option<f64>,
+    luma_below: Option<f64>,
+) -> std.json.Value {
+    let b = crop_bounds(crop, w, h)
+    let x0 = b.0
+    let y0 = b.1
+    let x1 = b.2
+    let y1 = b.3
+    let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let sq: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let minv: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let maxv: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let luma_sum: f64 = 0.0
+    let luma_sq: f64 = 0.0
+    let luma_min: f64 = 0.0
+    let luma_max: f64 = 0.0
+    let above: u64 = 0u64
+    let below: u64 = 0u64
+    let n: u64 = 0u64
+    for yy in y0.to_u64()..y1.to_u64() {
+        for xx in x0.to_u64()..x1.to_u64() {
+            let y = yy.to_u32()
+            let x = xx.to_u32()
+            let px = img.get_px(x, y)
+            let ch: [f64; 4] = [
+                px[0].to_f64(),
+                px[1].to_f64(),
+                px[2].to_f64(),
+                px[3].to_f64(),
+            ]
+            let first = n == 0u64
+            for c in 0..4u64 {
+                let v = ch[c]
+                sum[c] = sum[c] + v
+                sq[c] = sq[c] + v * v
+                if first {
+                    minv[c] = v
+                    maxv[c] = v
+                } else {
+                    if v < minv[c] {
+                        minv[c] = v
+                    }
+                    if v > maxv[c] {
+                        maxv[c] = v
+                    }
+                }
+            }
+            let luma = 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+            luma_sum += luma
+            luma_sq += luma * luma
+            if first {
+                luma_min = luma
+                luma_max = luma
+            } else {
+                if luma < luma_min {
+                    luma_min = luma
+                }
+                if luma > luma_max {
+                    luma_max = luma
+                }
+            }
+            if luma_above is .Some(ta) {
+                if luma > ta {
+                    above += 1u64
+                }
+            }
+            if luma_below is .Some(tb) {
+                if luma < tb {
+                    below += 1u64
+                }
+            }
+            n += 1u64
+        }
+    }
+    let means: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let stds: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let nf = n.to_f64()
+    if n > 0u64 {
+        for c in 0..4u64 {
+            let mean = sum[c] / nf
+            means[c] = mean
+            let variance = sq[c] / nf - mean * mean
+            stds[c] = if variance > 0.0 { std.f64.sqrt(variance) } else { 0.0 }
+        }
+    }
+    let luma_mean = if n > 0u64 { luma_sum / nf } else { 0.0 }
+    let luma_var = if n > 0u64 { luma_sq / nf - luma_mean * luma_mean } else { 0.0 }
+    let luma_std = if luma_var > 0.0 { std.f64.sqrt(luma_var) } else { 0.0 }
+    let above_pct = if n > 0u64 { above.to_f64() * 100.0 / nf } else { 0.0 }
+    let below_pct = if n > 0u64 { below.to_f64() * 100.0 / nf } else { 0.0 }
+    let total_px = w.to_u64().saturating_mul(h.to_u64())
+    let obj = ba_commands.jv.obj()
+    put_u32(mut obj, "width", w)
+    put_u32(mut obj, "height", h)
+    put_u64(mut obj, "channels", 4u64)
+    put_u64(mut obj, "pixels", n)
+    put_u64(mut obj, "count", n)
+    put_u64(mut obj, "total_pixels", total_px)
+    let mean_v = ba_commands.jv.f64_list_v(means)
+    put_val(mut obj, "mean", move mean_v)
+    let min_v = ba_commands.jv.f64_list_v(minv)
+    put_val(mut obj, "min", move min_v)
+    let max_v = ba_commands.jv.f64_list_v(maxv)
+    put_val(mut obj, "max", move max_v)
+    let std_v = ba_commands.jv.f64_list_v(stds)
+    put_val(mut obj, "std", move std_v)
+    let stddev_v = ba_commands.jv.f64_list_v(stds)
+    put_val(mut obj, "stddev", move stddev_v)
+    put_f64(mut obj, "mean_r", means[0])
+    put_f64(mut obj, "mean_g", means[1])
+    put_f64(mut obj, "mean_b", means[2])
+    put_f64(mut obj, "mean_a", means[3])
+    put_f64(mut obj, "min_r", minv[0])
+    put_f64(mut obj, "min_g", minv[1])
+    put_f64(mut obj, "min_b", minv[2])
+    put_f64(mut obj, "min_a", minv[3])
+    put_f64(mut obj, "max_r", maxv[0])
+    put_f64(mut obj, "max_g", maxv[1])
+    put_f64(mut obj, "max_b", maxv[2])
+    put_f64(mut obj, "max_a", maxv[3])
+    put_f64(mut obj, "std_r", stds[0])
+    put_f64(mut obj, "std_g", stds[1])
+    put_f64(mut obj, "std_b", stds[2])
+    put_f64(mut obj, "std_a", stds[3])
+    put_f64(mut obj, "luma_mean", luma_mean)
+    put_f64(mut obj, "luma_min", luma_min)
+    put_f64(mut obj, "luma_max", luma_max)
+    put_f64(mut obj, "luma_std", luma_std)
+    put_f64(mut obj, "mean_luma", luma_mean)
+    put_f64(mut obj, "min_luma", luma_min)
+    put_f64(mut obj, "max_luma", luma_max)
+    put_u64(mut obj, "luma_above_count", above)
+    put_u64(mut obj, "luma_below_count", below)
+    put_u64(mut obj, "above_count", above)
+    put_u64(mut obj, "below_count", below)
+    put_f64(mut obj, "luma_above_pct", above_pct)
+    put_f64(mut obj, "luma_below_pct", below_pct)
+    put_f64(mut obj, "above_pct", above_pct)
+    put_f64(mut obj, "below_pct", below_pct)
+    match luma_above {
+        .Some(t) => put_f64(mut obj, "luma_above", t),
+        .None => put_null(mut obj, "luma_above"),
+    }
+    match luma_below {
+        .Some(t) => put_f64(mut obj, "luma_below", t),
+        .None => put_null(mut obj, "luma_below"),
+    }
+    obj
+}
+
+priv fn diff_json(
+    prev: ba_commands.codec.img.RgbaF32,
+    cur: ba_commands.codec.img.RgbaF32,
+    w: u32,
+    h: u32,
+    crop: Option<Crop>,
+    threshold: f64,
+) -> std.json.Value {
+    let b = crop_bounds(crop, w, h)
+    let x0 = b.0
+    let y0 = b.1
+    let x1 = b.2
+    let y1 = b.3
+    let th = if std.f64.is_nan(threshold) {
+        0u8
+    } else if threshold <= 0.0 {
+        0u8
+    } else if threshold >= 255.0 {
+        255u8
+    } else {
+        threshold.to_u8()
+    }
+    let th_f = th.to_f64()
+    let n: u64 = 0u64
+    let differing: u64 = 0u64
+    let sum_abs: f64 = 0.0
+    let mse_sum: f64 = 0.0
+    let max_diff: f64 = 0.0
+    let identical: bool = true
+    let bx0: u32 = w
+    let by0: u32 = h
+    let bx1: u32 = 0u32
+    let by1: u32 = 0u32
+    let any_box: bool = false
+    for yy in y0.to_u64()..y1.to_u64() {
+        for xx in x0.to_u64()..x1.to_u64() {
+            let y = yy.to_u32()
+            let x = xx.to_u32()
+            let ppx = prev.get_px(x, y)
+            let cpx = cur.get_px(x, y)
+            let pixel_diff = false
+            let pixel_nonzero = false
+            for c in 0..4u64 {
+                let d = std.f64.abs(ppx[c].to_f64() - cpx[c].to_f64()) * 255.0
+                sum_abs += d
+                mse_sum += d * d
+                if d > max_diff {
+                    max_diff = d
+                }
+                if d > 0.0 {
+                    pixel_nonzero = true
+                }
+                if d > th_f {
+                    pixel_diff = true
+                }
+            }
+            if pixel_nonzero {
+                identical = false
+            }
+            if pixel_diff {
+                differing += 1u64
+                if !any_box {
+                    bx0 = x
+                    by0 = y
+                    bx1 = x
+                    by1 = y
+                    any_box = true
+                } else {
+                    if x < bx0 {
+                        bx0 = x
+                    }
+                    if y < by0 {
+                        by0 = y
+                    }
+                    if x > bx1 {
+                        bx1 = x
+                    }
+                    if y > by1 {
+                        by1 = y
+                    }
+                }
+            }
+            n += 1u64
+        }
+    }
+    let total_channels = n.to_f64() * 4.0
+    let mean_abs = if total_channels > 0.0 { sum_abs / total_channels } else { 0.0 }
+    let mse = if total_channels > 0.0 { mse_sum / total_channels } else { 0.0 }
+    let rmse = if mse > 0.0 { std.f64.sqrt(mse) } else { 0.0 }
+    let psnr = if mse <= 0.0 {
+        100.0
+    } else {
+        10.0 * std.f64.log10(65025.0 / mse)
+    }
+    let nf = n.to_f64()
+    let diff_pct = if n > 0u64 { differing.to_f64() * 100.0 / nf } else { 0.0 }
+    let diff_fraction = diff_pct / 100.0
+    let total_px = w.to_u64().saturating_mul(h.to_u64())
+    let obj = ba_commands.jv.obj()
+    put_u32(mut obj, "width", w)
+    put_u32(mut obj, "height", h)
+    put_u64(mut obj, "compared_pixels", n)
+    put_u64(mut obj, "pixels", n)
+    put_u64(mut obj, "total_pixels", total_px)
+    put_u64(mut obj, "diff_pixels", differing)
+    put_u64(mut obj, "differing_pixels", differing)
+    put_u64(mut obj, "different_pixels", differing)
+    put_u64(mut obj, "changed_pixels", differing)
+    put_u64(mut obj, "mismatch_pixels", differing)
+    put_f64(mut obj, "diff_pct", diff_pct)
+    put_f64(mut obj, "diff_percent", diff_pct)
+    put_f64(mut obj, "percent_diff", diff_pct)
+    put_f64(mut obj, "diff_fraction", diff_fraction)
+    put_f64(mut obj, "max_diff", max_diff)
+    put_f64(mut obj, "max_abs_diff", max_diff)
+    put_f64(mut obj, "max_delta", max_diff)
+    put_f64(mut obj, "mean_abs_diff", mean_abs)
+    put_f64(mut obj, "mean_diff", mean_abs)
+    put_f64(mut obj, "mae", mean_abs)
+    put_f64(mut obj, "avg_diff", mean_abs)
+    put_f64(mut obj, "mse", mse)
+    put_f64(mut obj, "rmse", rmse)
+    put_f64(mut obj, "psnr", psnr)
+    put_bool(mut obj, "identical", identical)
+    put_f64(mut obj, "threshold", threshold)
+    put_u32(mut obj, "threshold_u8", th.to_u32())
+    if any_box {
+        let bbox1 = ba_commands.jv.u32_list_v([bx0, by0, bx1, by1])
+        put_val(mut obj, "bbox", move bbox1)
+        let bbox2 = ba_commands.jv.u32_list_v([bx0, by0, bx1, by1])
+        put_val(mut obj, "diff_bbox", move bbox2)
+    } else {
+        put_null(mut obj, "bbox")
+        put_null(mut obj, "diff_bbox")
+    }
+    obj
+}
+
+priv fn has_wild(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 42u8 || b == 63u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn glob_match(pat: str, s: str) -> bool {
+    let pi = 0u64
+    let si = 0u64
+    let star_pi: i64 = -1i64
+    let star_si = 0u64
+    while si < s.len() {
+        let pb = if pi < pat.len() { pat.byte(pi) } else { 0u8 }
+        if pi < pat.len() && (pb == s.byte(si) || pb == 63u8) {
+            pi += 1u64
+            si += 1u64
+        } else if pi < pat.len() && pb == 42u8 {
+            star_pi = pi.to_i64()
+            pi += 1u64
+            star_si = si
+        } else if star_pi >= 0 {
+            pi = star_pi.to_u64() + 1u64
+            star_si += 1u64
+            si = star_si
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == pat.len()
+}
+
+priv fn path_components(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == 47u8 {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn first_wild_index(comps: Vec<str>) -> Option<u64> {
+    let i = 0u64
+    while i < comps.len() {
+        if has_wild(comps[i]) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn build_join(comps: Vec<str>, start: u64, end: u64) -> str {
+    let s: str = ""
+    for i in start..end {
+        if i > start {
+            s.push("/")
+        }
+        s.push(comps[i])
+    }
+    s
+}
+
+priv fn expand_sequence(
+    path: str,
+    files: ba_commands.assets.files.FileAccess,
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let slash = ba_commands.path.to_slash(path)
+    if !has_wild(slash) {
+        if ba_commands.path.is_dir(slash) {
+            let entries = match ba_commands.path.list_dir(slash) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(ba_commands.jv.err_io("list directory", slash, e)),
+            }
+            let out = Vec.new<str>()
+            for i in 0..entries.len() {
+                let ename = entries[i].name.clone()
+                let full = ba_commands.path.join(slash, ename)
+                if ba_commands.path.is_file(full) && has_image_ext(full) {
+                    let r = files.source(full)?
+                    out.push(r)
+                }
+            }
+            ba_commands.jv.sort_strs(mut out)
+            return .Ok(out)
+        }
+        let r = files.source(slash)?
+        let out = Vec.new<str>()
+        out.push(r)
+        return .Ok(out)
+    }
+    let comps = path_components(slash)
+    let is_abs = has_prefix(slash, "/")
+    let kw = first_wild_index(comps)
+    let kk = match kw {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let prefix = if is_abs {
+        let p: str = "/"
+        for i in 0..kk {
+            if i > 0u64 {
+                p.push("/")
+            }
+            p.push(comps[i])
+        }
+        p
+    } else if kk == 0u64 {
+        "."
+    } else {
+        build_join(comps, 0u64, kk)
+    }
+    let base = files.source(prefix)?
+    let current = Vec.new<str>()
+    current.push(base)
+    let ccount = comps.len()
+    let ci = kk
+    while ci < ccount {
+        let comp = comps[ci].clone()
+        let last = ci + 1u64 == ccount
+        let wild = has_wild(comp)
+        let next = Vec.new<str>()
+        for di in 0..current.len() {
+            let dir = current[di].clone()
+            if wild {
+                let entries = match ba_commands.path.list_dir(dir) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(ba_commands.jv.err_io("list directory", dir, e)),
+                }
+                for ei in 0..entries.len() {
+                    let ename = entries[ei].name.clone()
+                    if glob_match(comp, ename) {
+                        let full = ba_commands.path.join(dir, ename)
+                        if last {
+                            if ba_commands.path.is_file(full) {
+                                let r = files.source(full)?
+                                next.push(r)
+                            }
+                        } else {
+                            if ba_commands.path.is_dir(full) {
+                                let r = files.source(full)?
+                                next.push(r)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let full = ba_commands.path.join(dir, comp)
+                if last {
+                    if ba_commands.path.is_file(full) {
+                        let r = files.source(full)?
+                        next.push(r)
+                    }
+                } else {
+                    if ba_commands.path.is_dir(full) {
+                        let r = files.source(full)?
+                        next.push(r)
+                    }
+                }
+            }
+        }
+        current = next
+        if current.len() == 0u64 {
+            break
+        }
+        ci += 1u64
+    }
+    ba_commands.jv.sort_strs(mut current)
+    .Ok(current)
+}
+
+priv fn add_path_entry(
+    mut paths: Vec<str>,
+    raw: std.json.Value,
+    batch: bool,
+    files: ba_commands.assets.files.FileAccess,
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let raw_str = match raw {
+        .Str { value } => value,
+        _ => return .Err(stats_fail("Expected image path")),
+    }
+    let path = files.source(raw_str)?
+    if batch {
+        let matches = expand_sequence(path, files)?
+        for i in 0..matches.len() {
+            paths.push(matches[i].clone())
+        }
+    } else {
+        paths.push(path)
+    }
+    .Ok(())
+}
+
+priv fn measure(
+    ctx: ba_commands.state.CommandContext,
+    p: std.json.Value,
+    diff: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let box_opt: Option<Crop> = match ba_commands.jv.get(p, "box") {
+        .None => Option.None,
+        .Some(v) => match parse_crop_value(v) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(stats_fail(e)),
+        },
+    }
+    let _layer: Option<str> = if !ba_commands.jv.has_non_null(p, "layer") {
+        Option.None
+    } else {
+        match ba_commands.jv.str_at(p, "layer") {
+            .Some(s) => if s == "" {
+                return .Err(stats_fail("layer expects a non-empty string"))
+            } else {
+                .Some(s)
+            },
+            .None => return .Err(stats_fail("layer expects a non-empty string")),
+        }
+    }
+    let _mask = ba_commands.jv.str_at(p, "mask")
+    let luma_above = ba_commands.jv.f64_at(p, "luma_above")
+    let luma_below = ba_commands.jv.f64_at(p, "luma_below")
+    let threshold = match ba_commands.jv.f64_at(p, "threshold") {
+        .Some(x) => x,
+        .None => 0.0f64,
+    }
+    let batch = ba_commands.jv.has(p, "sequence") || ba_commands.jv.has(p, "paths")
+    let files = ba_commands.assets.files.FileAccess.direct()
+    let paths = Vec.new<str>()
+    if diff {
+        if batch {
+            if ba_commands.jv.has(p, "a") || ba_commands.jv.has(p, "b") {
+                return .Err(stats_fail("Pass either a and b, or sequence"))
+            }
+            add_path_entry(mut paths, ba_commands.jv.get_or_null(p, "sequence"), true, files)?
+        } else {
+            add_path_entry(mut paths, ba_commands.jv.get_or_null(p, "a"), false, files)?
+            add_path_entry(mut paths, ba_commands.jv.get_or_null(p, "b"), false, files)?
+        }
+        if paths.len() < 2u64 {
+            return .Err(stats_fail("sequence needs at least two images"))
+        }
+    } else {
+        let paths_val = ba_commands.jv.get_or_null(p, "paths")
+        let enc = ba_commands.jv.encode(paths_val)
+        let is_list = has_prefix(enc, "[")
+        if is_list {
+            let list = ba_commands.jv.items(paths_val)
+            for i in 0..list.len() {
+                add_path_entry(mut paths, list[i], batch, files)?
+            }
+        } else {
+            add_path_entry(mut paths, ba_commands.jv.get_or_null(p, "path"), batch, files)?
+        }
+    }
+    let out = Vec.new<std.json.Value>()
+    let previous: Option<Decoded> = .None
+    for i in 0..paths.len() {
+        let data = match files.read(paths[i]) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e.with_hint("See ba describe image.stats or image.diff.")),
+        }
+        let dec_tuple = match decode_image(data.view_of()) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(stats_fail(e)),
+        }
+        let img = dec_tuple.0
+        let dw = dec_tuple.1
+        let dh = dec_tuple.2
+        if diff {
+            let dec = Decoded { img: img, w: dw, h: dh }
+            match previous {
+                .None => {
+                    previous = .Some(dec)
+                    continue
+                }
+                .Some(prev) => {
+                    if prev.w != dec.w || prev.h != dec.h {
+                        return .Err(stats_fail("images have different sizes"))
+                    }
+                    let row = diff_json(prev.img, dec.img, dec.w, dec.h, box_opt, threshold)
+                    put_str(mut row, "a", paths[i - 1u64])
+                    put_str(mut row, "b", paths[i])
+                    put_str(mut row, "space", "srgb8")
+                    out.push(row)
+                    previous = .Some(dec)
+                }
+            }
+        } else {
+            let row = stats_json(img, dw, dh, box_opt, luma_above, luma_below)
+            put_str(mut row, "path", paths[i])
+            put_str(mut row, "space", "srgb8")
+            out.push(row)
+        }
+    }
+    if batch {
+        let obj = ba_commands.jv.obj()
+        let list = ba_commands.jv.list_v(move out)
+        put_val(mut obj, "results", move list)
+        .Ok(obj)
+    } else {
+        if out.len() == 0u64 {
+            return .Err(stats_fail("No image"))
+        }
+        let row = out[out.len() - 1u64].clone()
+        .Ok(row)
+    }
+}
+
+pub fn handle_stats(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    measure(ctx, params, false)
+}
+
+pub fn handle_diff(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    measure(ctx, params, true)
+}

@@ -1,0 +1,2472 @@
+// SPDX-License-Identifier: MIT
+// All 349 C ABI @export entrypoints of libba_ffi (348 declared in include/baku.h
+// plus ba_host_lookup) and the single trap-isolated @c_fn dispatch boundary.
+//
+// Every BaStatus-returning @export packs its arguments into a stack [u64; N] and
+// enters ba_ffi_dispatch_inner through FfiOs.guard_call, which inspects Blood's
+// per-thread trap state (blood_last_trap_code / blood_last_trap_msg) so any
+// unexpected Blood trap returns BA_PANIC (6) with ba_last_error() populated
+// instead of Blood's default 0 (BA_OK) sentinel.
+namespace ba_ffi
+
+priv fn pack_ptr(p: Option<std.ffi.Ptr<u8>>) -> u64 {
+    match p { .Some(q) => q.raw(), .None => 0u64 }
+}
+
+priv fn pack_mptr(p: Option<std.ffi.MutPtr<u8>>) -> u64 {
+    match p { .Some(q) => q.raw(), .None => 0u64 }
+}
+
+/// Internal opcode constants for the 345 BaStatus-returning C ABI entrypoints.
+pub const OP_BA_BYTES_FREE: u32 = 3u32
+pub const OP_BA_SCENE_NEW: u32 = 4u32
+pub const OP_BA_SCENE_OPEN_BLEND: u32 = 5u32
+pub const OP_BA_SCENE_SAVE_BLEND: u32 = 6u32
+pub const OP_BA_SCENE_FREE: u32 = 7u32
+pub const OP_BA_SCENE_ADD_MESH: u32 = 8u32
+pub const OP_BA_SCENE_SET_TRANSFORM: u32 = 9u32
+pub const OP_BA_SCENE_EXPORT_BSG1: u32 = 10u32
+pub const OP_BA_GEONODES_EVAL: u32 = 11u32
+pub const OP_BA_ANIM_EVAL_FRAME: u32 = 12u32
+pub const OP_BA_SCENE_PRIMITIVE: u32 = 13u32
+pub const OP_BA_SCENE_ROUNDED_BOX: u32 = 14u32
+pub const OP_BA_SCENE_SHADING: u32 = 15u32
+pub const OP_BA_SCENE_PROFILE: u32 = 16u32
+pub const OP_BA_SCENE_MODIFY: u32 = 17u32
+pub const OP_BA_SCENE_BOOLEAN: u32 = 18u32
+pub const OP_BA_SCENE_CLEARANCE: u32 = 19u32
+pub const OP_BA_SCENE_LINT: u32 = 20u32
+pub const OP_BA_SCENE_BLANK: u32 = 21u32
+pub const OP_BA_SCENE_IMPORT: u32 = 22u32
+pub const OP_BA_SCENE_PART: u32 = 23u32
+pub const OP_BA_SCENE_ASSET_POSE: u32 = 24u32
+pub const OP_BA_SCENE_MOTION: u32 = 25u32
+pub const OP_BA_SCENE_UV: u32 = 26u32
+pub const OP_BA_SCENE_POSE: u32 = 27u32
+pub const OP_BA_SCENE_PARENT: u32 = 28u32
+pub const OP_BA_SCENE_MATERIAL: u32 = 29u32
+pub const OP_BA_SCENE_ASSIGN: u32 = 30u32
+pub const OP_BA_SCENE_TEXTURE: u32 = 31u32
+pub const OP_BA_SCENE_PBR: u32 = 32u32
+pub const OP_BA_SCENE_MAP: u32 = 33u32
+pub const OP_BA_SCENE_UV_SCALE: u32 = 34u32
+pub const OP_BA_SHADER_NODE_ADD: u32 = 35u32
+pub const OP_BA_SHADER_SET_FLOAT: u32 = 36u32
+pub const OP_BA_SHADER_SET_INT: u32 = 37u32
+pub const OP_BA_SHADER_SET_VEC: u32 = 38u32
+pub const OP_BA_SHADER_SET_STR: u32 = 39u32
+pub const OP_BA_SHADER_SET_BOOL: u32 = 40u32
+pub const OP_BA_SHADER_SET_IMAGE: u32 = 41u32
+pub const OP_BA_SHADER_SET_RAMP: u32 = 42u32
+pub const OP_BA_SHADER_LINK: u32 = 43u32
+pub const OP_BA_SHADER_OUTPUT: u32 = 44u32
+pub const OP_BA_SCENE_DECAL: u32 = 45u32
+pub const OP_BA_MESH_SET_ATTRIBUTE: u32 = 46u32
+pub const OP_BA_MESH_ADD_SHAPE_KEY: u32 = 47u32
+pub const OP_BA_MESH_SET_SHAPE_KEY: u32 = 48u32
+pub const OP_BA_MESH_KEY_SHAPE_KEY: u32 = 49u32
+pub const OP_BA_OBJECT_SET_VISIBILITY: u32 = 50u32
+pub const OP_BA_SCENE_CURVES: u32 = 51u32
+pub const OP_BA_SCENE_CLOTH: u32 = 52u32
+pub const OP_BA_SCENE_SOFT_BODY: u32 = 53u32
+pub const OP_BA_SCENE_HAIR: u32 = 54u32
+pub const OP_BA_SCENE_RIGID: u32 = 55u32
+pub const OP_BA_SCENE_HDRI: u32 = 56u32
+pub const OP_BA_SCENE_SKY: u32 = 57u32
+pub const OP_BA_SCENE_ATMOSPHERE: u32 = 58u32
+pub const OP_BA_SCENE_SHOT: u32 = 59u32
+pub const OP_BA_SCENE_BEAT: u32 = 60u32
+pub const OP_BA_SCENE_LIGHT: u32 = 61u32
+pub const OP_BA_SCENE_JET: u32 = 62u32
+pub const OP_BA_SCENE_RAIN: u32 = 63u32
+pub const OP_BA_SCENE_FLUID: u32 = 64u32
+pub const OP_BA_SCENE_LIQUID: u32 = 65u32
+pub const OP_BA_SCENE_WEATHER: u32 = 66u32
+pub const OP_BA_SCENE_SMOKE: u32 = 67u32
+pub const OP_BA_SCENE_VDB: u32 = 68u32
+pub const OP_BA_SCENE_SEQUENCE: u32 = 69u32
+pub const OP_BA_SCENE_FRAME: u32 = 70u32
+pub const OP_BA_SCENE_RENDER: u32 = 71u32
+pub const OP_BA_SCENE_RENDER_EX: u32 = 72u32
+pub const OP_BA_SCENE_BAKE: u32 = 73u32
+pub const OP_BA_SCENE_RENDER_AOVS: u32 = 74u32
+pub const OP_BA_FLUID_CREATE: u32 = 75u32
+pub const OP_BA_FLUID_STEP_NS: u32 = 76u32
+pub const OP_BA_FLUID_READ_MASK: u32 = 77u32
+pub const OP_BA_FLUID_FREE: u32 = 78u32
+pub const OP_BA_RENDER_BSG1: u32 = 79u32
+pub const OP_BA_RENDER_BSG1_WITH_OPTIONS: u32 = 80u32
+pub const OP_BA_IMAGE_FROM_RGBA8: u32 = 81u32
+pub const OP_BA_IMAGE_FROM_RGBA32F: u32 = 82u32
+pub const OP_BA_IMAGE_LOAD: u32 = 83u32
+pub const OP_BA_IMAGE_SAVE_PNG: u32 = 84u32
+pub const OP_BA_IMAGE_UDIM: u32 = 85u32
+pub const OP_BA_SHADER_SET_IMAGE_ID: u32 = 86u32
+pub const OP_BA_SCENE_MAP_IMAGE: u32 = 87u32
+pub const OP_BA_MESH_SET_UV_NAMED: u32 = 88u32
+pub const OP_BA_MESH_UV_UNWRAP: u32 = 89u32
+pub const OP_BA_TEXTURE_EXTRACT: u32 = 90u32
+pub const OP_BA_TEXTURE_DELIGHT: u32 = 91u32
+pub const OP_BA_TEXTURE_PROJECT: u32 = 92u32
+pub const OP_BA_SCENE_FIND_MESH: u32 = 93u32
+pub const OP_BA_SCENE_VIEWS: u32 = 94u32
+pub const OP_BA_CAMERA_FIT: u32 = 95u32
+pub const OP_BA_CAMERA_PROJECT: u32 = 96u32
+pub const OP_BA_SPATIAL_CLEARANCE_EXACT: u32 = 97u32
+pub const OP_BA_SPATIAL_OVERLAPS: u32 = 98u32
+pub const OP_BA_SPATIAL_SECTION: u32 = 99u32
+pub const OP_BA_IMAGE_STATS: u32 = 100u32
+pub const OP_BA_IMAGE_DIFF: u32 = 101u32
+pub const OP_BA_VISUAL_DIFF: u32 = 102u32
+pub const OP_BA_VISUAL_DIFF_SCENES: u32 = 103u32
+pub const OP_BA_SCENE_FIND_MATERIAL: u32 = 104u32
+pub const OP_BA_SCENE_SET_PBR: u32 = 105u32
+pub const OP_BA_SCENE_CLEAR_LIGHTS: u32 = 106u32
+pub const OP_BA_SCENE_SET_LIGHT: u32 = 107u32
+pub const OP_BA_SCENE_LIGHT_COUNT: u32 = 108u32
+pub const OP_BA_SCENE_REMOVE_MESH: u32 = 109u32
+pub const OP_BA_SCENE_RENDER_SEQUENCE: u32 = 110u32
+pub const OP_BA_EDIT_ENCODE_VIDEO: u32 = 111u32
+pub const OP_BA_EDIT_ENCODE_SEQUENCE: u32 = 112u32
+pub const OP_BA_SCENE_RENDER_VIDEO: u32 = 113u32
+pub const OP_BA_SCENE_RENDER_BEATS: u32 = 114u32
+pub const OP_BA_SCENE_UPDATE_MESH: u32 = 115u32
+pub const OP_BA_MESH_BEVEL: u32 = 116u32
+pub const OP_BA_MESH_SUBDIVIDE: u32 = 117u32
+pub const OP_BA_MESH_EXTRUDE: u32 = 118u32
+pub const OP_BA_MESH_SOLIDIFY: u32 = 119u32
+pub const OP_BA_MESH_SMOOTH_VERTS: u32 = 120u32
+pub const OP_BA_MESH_RECALC_NORMALS: u32 = 121u32
+pub const OP_BA_MESH_MERGE_BY_DISTANCE: u32 = 122u32
+pub const OP_BA_MESH_REMESH: u32 = 123u32
+pub const OP_BA_MESH_DECIMATE: u32 = 124u32
+pub const OP_BA_MESH_SHRINKWRAP: u32 = 125u32
+pub const OP_BA_MESH_ARRAY: u32 = 126u32
+pub const OP_BA_MESH_MIRROR_AXES: u32 = 127u32
+pub const OP_BA_MESH_ADD_MODIFIER: u32 = 128u32
+pub const OP_BA_MESH_CLEAR_MODIFIERS: u32 = 129u32
+pub const OP_BA_MESH_SET_VERTEX_GROUP: u32 = 130u32
+pub const OP_BA_MESH_SET_CREASES: u32 = 131u32
+pub const OP_BA_MESH_SET_SHARP_EDGES: u32 = 132u32
+pub const OP_BA_SCENE_ADD_LIGHT: u32 = 133u32
+pub const OP_BA_LIGHT_KEY_ENERGY: u32 = 134u32
+pub const OP_BA_LIGHT_KEY_COLOR: u32 = 135u32
+pub const OP_BA_LIGHT_KEY_TEMPERATURE: u32 = 136u32
+pub const OP_BA_LIGHT_SET_SPREAD: u32 = 137u32
+pub const OP_BA_LIGHT_SET_VISIBILITY: u32 = 138u32
+pub const OP_BA_LIGHT_LINK: u32 = 139u32
+pub const OP_BA_SCENE_WORLD_FOG: u32 = 140u32
+pub const OP_BA_SCENE_WORLD_SKY: u32 = 141u32
+pub const OP_BA_SCENE_WORLD_HDRI_EX: u32 = 142u32
+pub const OP_BA_SCENE_CAMERA_SET_EX: u32 = 143u32
+pub const OP_BA_CAMERA_KEY_LOC: u32 = 144u32
+pub const OP_BA_CAMERA_KEY_TARGET: u32 = 145u32
+pub const OP_BA_CAMERA_KEY_LENS: u32 = 146u32
+pub const OP_BA_CAMERA_KEY_DOF: u32 = 147u32
+pub const OP_BA_CAMERA_SET_SHUTTER: u32 = 148u32
+pub const OP_BA_ANIM_SET_INTERPOLATION: u32 = 149u32
+pub const OP_BA_OBJECT_ADD_CONSTRAINT: u32 = 150u32
+pub const OP_BA_OBJECT_CLEAR_CONSTRAINTS: u32 = 151u32
+pub const OP_BA_SCENE_ADD_FORCE_FIELD: u32 = 152u32
+pub const OP_BA_SCENE_CLEAR_FORCE_FIELDS: u32 = 153u32
+pub const OP_BA_SCENE_CLOTH_VGROUP: u32 = 154u32
+pub const OP_BA_SCENE_CLOTH_EX: u32 = 155u32
+pub const OP_BA_SCENE_SOFT_BODY_VGROUP: u32 = 156u32
+pub const OP_BA_SCENE_HAIR_EX: u32 = 157u32
+pub const OP_BA_SCENE_SMOKE_EX: u32 = 158u32
+pub const OP_BA_SCENE_SET_COLOR_CONFIG: u32 = 159u32
+pub const OP_BA_SCENE_SET_VIEW_CURVES: u32 = 160u32
+pub const OP_BA_SCENE_GET_RENDER_SETTINGS: u32 = 161u32
+pub const OP_BA_SCENE_SET_RENDER_SETTINGS: u32 = 162u32
+pub const OP_BA_SCENE_SET_FILM_ENGINE: u32 = 163u32
+pub const OP_BA_SCENE_SET_GLARE: u32 = 164u32
+pub const OP_BA_IMAGE_APPLY_GLARE: u32 = 165u32
+pub const OP_BA_SCENE_RENDER_EXR: u32 = 166u32
+pub const OP_BA_SCENE_BAKE_SELECTED: u32 = 167u32
+pub const OP_BA_SCENE_IMPORT_ASSET: u32 = 168u32
+pub const OP_BA_SCENE_EXPORT_ASSET: u32 = 169u32
+pub const OP_BA_SCENE_OPEN_NATIVE: u32 = 170u32
+pub const OP_BA_SCENE_INFO: u32 = 171u32
+pub const OP_BA_SCENE_GET_FRAME: u32 = 172u32
+pub const OP_BA_SCENE_SET_FRAME_RANGE: u32 = 173u32
+pub const OP_BA_SCENE_SET_FPS: u32 = 174u32
+pub const OP_BA_SCENE_FIND_OBJECT: u32 = 175u32
+pub const OP_BA_SCENE_OBJECTS: u32 = 176u32
+pub const OP_BA_SCENE_SELECTED: u32 = 177u32
+pub const OP_BA_SCENE_SET_SELECTED: u32 = 178u32
+pub const OP_BA_SCENE_FIND_COLLECTION: u32 = 179u32
+pub const OP_BA_SCENE_COLLECTIONS: u32 = 180u32
+pub const OP_BA_COLLECTION_NAME: u32 = 181u32
+pub const OP_BA_COLLECTION_OBJECTS: u32 = 182u32
+pub const OP_BA_SCENE_MATERIALS: u32 = 183u32
+pub const OP_BA_SCENE_LIGHTS: u32 = 184u32
+pub const OP_BA_SCENE_CAMERAS: u32 = 185u32
+pub const OP_BA_SCENE_LINK_ASSET: u32 = 186u32
+pub const OP_BA_OBJECT_NAME: u32 = 187u32
+pub const OP_BA_OBJECT_KIND: u32 = 188u32
+pub const OP_BA_OBJECT_BOUNDS: u32 = 189u32
+pub const OP_BA_OBJECT_GET_POS: u32 = 190u32
+pub const OP_BA_OBJECT_GET_ROT: u32 = 191u32
+pub const OP_BA_OBJECT_GET_SCALE: u32 = 192u32
+pub const OP_BA_OBJECT_MOVE_BY: u32 = 193u32
+pub const OP_BA_OBJECT_ROTATE_BY: u32 = 194u32
+pub const OP_BA_OBJECT_GET_PARENT: u32 = 195u32
+pub const OP_BA_OBJECT_UNPARENT: u32 = 196u32
+pub const OP_BA_OBJECT_CHILDREN: u32 = 197u32
+pub const OP_BA_OBJECT_DUPLICATE: u32 = 198u32
+pub const OP_BA_OBJECT_DELETE: u32 = 199u32
+pub const OP_BA_OBJECT_SET_HIDDEN: u32 = 200u32
+pub const OP_BA_OBJECT_IS_HIDDEN: u32 = 201u32
+pub const OP_BA_OBJECT_PLACE_ON: u32 = 202u32
+pub const OP_BA_OBJECT_ALIGN_TO: u32 = 203u32
+pub const OP_BA_OBJECT_MATERIAL_SLOTS: u32 = 204u32
+pub const OP_BA_OBJECT_MODIFIERS: u32 = 205u32
+pub const OP_BA_OBJECT_SHAPE_KEYS: u32 = 206u32
+pub const OP_BA_OBJECT_ATTRIBUTES: u32 = 207u32
+pub const OP_BA_MESH_JOIN: u32 = 208u32
+pub const OP_BA_MESH_SET_MODIFIER_PARAM: u32 = 209u32
+pub const OP_BA_MESH_REMOVE_MODIFIER: u32 = 210u32
+pub const OP_BA_MESH_APPLY_MODIFIERS: u32 = 211u32
+pub const OP_BA_MESH_SET_SHAPE_KEY_NAME: u32 = 212u32
+pub const OP_BA_MESH_KEY_SHAPE_KEY_NAME: u32 = 213u32
+pub const OP_BA_MATERIAL_NAME: u32 = 214u32
+pub const OP_BA_MATERIAL_SET_FLOAT: u32 = 215u32
+pub const OP_BA_MATERIAL_GET_FLOAT: u32 = 216u32
+pub const OP_BA_MATERIAL_SET_COLOR: u32 = 217u32
+pub const OP_BA_MATERIAL_GET_COLOR: u32 = 218u32
+pub const OP_BA_LIGHT_FIND: u32 = 219u32
+pub const OP_BA_LIGHT_NAME: u32 = 220u32
+pub const OP_BA_LIGHT_AS_OBJECT: u32 = 221u32
+pub const OP_BA_LIGHT_GET_POS: u32 = 222u32
+pub const OP_BA_LIGHT_SET_POS: u32 = 223u32
+pub const OP_BA_LIGHT_LOOK_AT: u32 = 224u32
+pub const OP_BA_LIGHT_SET_ENERGY: u32 = 225u32
+pub const OP_BA_LIGHT_GET_ENERGY: u32 = 226u32
+pub const OP_BA_LIGHT_SET_COLOR: u32 = 227u32
+pub const OP_BA_LIGHT_GET_COLOR: u32 = 228u32
+pub const OP_BA_LIGHT_SET_TEMPERATURE: u32 = 229u32
+pub const OP_BA_LIGHT_SET_SHADOW: u32 = 230u32
+pub const OP_BA_CAMERA_FIND: u32 = 231u32
+pub const OP_BA_CAMERA_ACTIVE: u32 = 232u32
+pub const OP_BA_CAMERA_SET_ACTIVE: u32 = 233u32
+pub const OP_BA_CAMERA_ADD: u32 = 234u32
+pub const OP_BA_CAMERA_NAME: u32 = 235u32
+pub const OP_BA_CAMERA_AS_OBJECT: u32 = 236u32
+pub const OP_BA_CAMERA_GET_POS: u32 = 237u32
+pub const OP_BA_CAMERA_SET_POS: u32 = 238u32
+pub const OP_BA_CAMERA_LOOK_AT: u32 = 239u32
+pub const OP_BA_CAMERA_SET_LENS: u32 = 240u32
+pub const OP_BA_CAMERA_GET_LENS: u32 = 241u32
+pub const OP_BA_CAMERA_SET_DOF: u32 = 242u32
+pub const OP_BA_CAMERA_SET_SHIFT: u32 = 243u32
+pub const OP_BA_CAMERA_FRAME_OBJECT: u32 = 244u32
+pub const OP_BA_SCENE_SNOW: u32 = 245u32
+pub const OP_BA_SCENE_SNOW_STATS: u32 = 246u32
+pub const OP_BA_SCENE_SNOW_CONTACT: u32 = 247u32
+pub const OP_BA_SCENE_SNOW_VERTEX_CONTACT: u32 = 248u32
+pub const OP_BA_SCENE_SNOW_APPLY_CONTACT: u32 = 249u32
+pub const OP_BA_SCENE_SNOW_LOOK: u32 = 250u32
+pub const OP_BA_SNOW_MATERIAL: u32 = 251u32
+pub const OP_BA_SCENE_COUPLE_SNOW_LIQUID: u32 = 252u32
+pub const OP_BA_SCENE_BAKE_EX: u32 = 253u32
+pub const OP_BA_MESH_UV_LAYERS: u32 = 254u32
+pub const OP_BA_MESH_UV_ADD: u32 = 255u32
+pub const OP_BA_MESH_UV_REMOVE: u32 = 256u32
+pub const OP_BA_MESH_UV_SET_ACTIVE: u32 = 257u32
+pub const OP_BA_MESH_UV_SMART_PROJECT: u32 = 258u32
+pub const OP_BA_MESH_UV_LIGHTMAP_PACK: u32 = 259u32
+pub const OP_BA_MESH_ATTR_NAMES: u32 = 260u32
+pub const OP_BA_MESH_ATTR_ADD: u32 = 261u32
+pub const OP_BA_MESH_ATTR_REMOVE: u32 = 262u32
+pub const OP_BA_MESH_ATTR_SET_COLORS: u32 = 263u32
+pub const OP_BA_MESH_ATTR_READ_COLORS: u32 = 264u32
+pub const OP_BA_MESH_READ: u32 = 265u32
+pub const OP_BA_OBJECT_SET_MATERIAL_SLOT: u32 = 266u32
+pub const OP_BA_OBJECT_CLEAR_MATERIALS: u32 = 267u32
+pub const OP_BA_IMAGE_SAVE_EX: u32 = 268u32
+pub const OP_BA_IMAGE_PACK: u32 = 269u32
+pub const OP_BA_SCENE_SAVE_BLEND_EX: u32 = 270u32
+pub const OP_BA_SCENE_EXPORT_ASSET_EX: u32 = 271u32
+pub const OP_BA_SCENE_PURGE_ORPHANS: u32 = 272u32
+pub const OP_BA_OBJECT_POLY_COUNT: u32 = 273u32
+pub const OP_BA_SCENE_SNOW_MATERIALIZE: u32 = 274u32
+pub const OP_BA_SCENE_SNOW_BAKE_MAPS: u32 = 275u32
+pub const OP_BA_SCENE_FIND_IMAGE: u32 = 276u32
+pub const OP_BA_HOST_ARG_COUNT: u32 = 277u32
+pub const OP_BA_HOST_ARG_GET: u32 = 278u32
+pub const OP_BA_HOST_ARG_AT: u32 = 279u32
+pub const OP_BA_SCENE_SET_RENDER_ENGINE: u32 = 280u32
+pub const OP_BA_SCENE_GARMENTS: u32 = 281u32
+pub const OP_BA_SCENE_GARMENTS_EX: u32 = 282u32
+pub const OP_BA_SCENE_GARMENT_STATS: u32 = 283u32
+pub const OP_BA_GARMENT_MATERIAL: u32 = 284u32
+pub const OP_BA_SOFT_STEP_RAW: u32 = 285u32
+pub const OP_BA_SOFT_LAYER_RAW: u32 = 286u32
+pub const OP_BA_SOFT_SKIN_RAW: u32 = 287u32
+pub const OP_BA_SCENE_HAIR_GROOM: u32 = 288u32
+pub const OP_BA_SCENE_HAIR_SETTLE: u32 = 289u32
+pub const OP_BA_SCENE_FUR_CHILDREN: u32 = 290u32
+pub const OP_BA_SCENE_HAIR_GROOM_EX: u32 = 291u32
+pub const OP_BA_SCENE_HAIR_SETTLE_EX: u32 = 292u32
+pub const OP_BA_HAIR_SETTLE_RAW: u32 = 293u32
+pub const OP_BA_HAIR_STEP_RAW: u32 = 294u32
+pub const OP_BA_FUR_CHILDREN_RAW: u32 = 295u32
+pub const OP_BA_FUR_CHILDREN_RAW_FREE: u32 = 296u32
+pub const OP_BA_CLOTH_SETTLE_RAW: u32 = 297u32
+pub const OP_BA_CLOTH_FOLDS_RAW: u32 = 298u32
+pub const OP_BA_HAIR_CLAMP_RAW: u32 = 299u32
+pub const OP_BA_SCENE_CURVES_UV: u32 = 300u32
+pub const OP_BA_CURVES_UPDATE: u32 = 301u32
+pub const OP_BA_CURVES_SET_ATTRIBUTE: u32 = 302u32
+pub const OP_BA_SCENE_CURVES_SHAPE: u32 = 303u32
+pub const OP_BA_ACTOR_BIND: u32 = 304u32
+pub const OP_BA_ACTOR_UNBIND: u32 = 305u32
+pub const OP_BA_ACTOR_UPDATE: u32 = 306u32
+pub const OP_BA_ACTOR_PARTS: u32 = 307u32
+pub const OP_BA_ACTOR_PART: u32 = 308u32
+pub const OP_BA_ACTOR_EVAL: u32 = 309u32
+pub const OP_BA_ACTOR_CHANNEL_SET: u32 = 310u32
+pub const OP_BA_ACTOR_CHANNEL_KEYS: u32 = 311u32
+pub const OP_BA_ACTOR_CHANNEL_GET: u32 = 312u32
+pub const OP_BA_ACTOR_CHANNEL_CLEAR: u32 = 313u32
+pub const OP_BA_EXT_ROOT: u32 = 314u32
+pub const OP_BA_EXT_LIBRARY: u32 = 315u32
+pub const OP_BA_ACTOR_APPLY: u32 = 316u32
+pub const OP_BA_ACTOR_BAKE: u32 = 317u32
+pub const OP_BA_ACTOR_BAKE_CLEAR: u32 = 318u32
+pub const OP_BA_ACTOR_BAKE_INFO: u32 = 319u32
+pub const OP_BA_LINKS_NEW: u32 = 320u32
+pub const OP_BA_LINKS_POSE: u32 = 321u32
+pub const OP_BA_LINKS_SPEED: u32 = 322u32
+pub const OP_BA_LINKS_PAIRS: u32 = 323u32
+pub const OP_BA_LINKS_STEP: u32 = 324u32
+pub const OP_BA_LINKS_READ: u32 = 325u32
+pub const OP_BA_LINKS_FREE: u32 = 326u32
+pub const OP_BA_EXT_DISCOVER: u32 = 327u32
+pub const OP_BA_EXT_LOAD: u32 = 328u32
+pub const OP_BA_EXT_CALL: u32 = 329u32
+pub const OP_BA_EXT_STATE_GET: u32 = 330u32
+pub const OP_BA_EXT_STATE_SET: u32 = 331u32
+pub const OP_BA_EXT_EVAL: u32 = 332u32
+pub const OP_BA_EXT_PANEL: u32 = 333u32
+pub const OP_BA_EXT_OVERLAY: u32 = 334u32
+pub const OP_BA_ARMATURE_SET_BONE_POSE: u32 = 335u32
+pub const OP_BA_ANIM_SOLVE_FULLBODY_IK: u32 = 336u32
+pub const OP_BA_ARMATURE_BONES: u32 = 337u32
+pub const OP_BA_ARMATURE_BONE_MATRIX: u32 = 338u32
+pub const OP_BA_OBJECT_PARENT_BONE: u32 = 339u32
+pub const OP_BA_ARMATURE_PUT: u32 = 340u32
+pub const OP_BA_ARMATURE_KEY_BONES: u32 = 341u32
+pub const OP_BA_ARMATURE_ADD_IK: u32 = 342u32
+pub const OP_BA_SCENE_INSTANCES: u32 = 343u32
+pub const OP_BA_SCENE_INSTANCES_TRS: u32 = 344u32
+pub const OP_BA_SCENE_POINT_CLOUD: u32 = 345u32
+pub const OP_BA_OBJECT_SET_INSTANCE_IDS: u32 = 346u32
+pub const OP_BA_SCENE_LIQUID_EX: u32 = 347u32
+pub const OP_BA_SET_LAST_ERROR: u32 = 1000u32
+pub const OP_BA_POISON_HELD: u32 = 1001u32
+pub const OP_BA_TLS_CLEANUP: u32 = 1002u32
+
+@export("ba_last_error")
+pub fn ba_last_error() -> std.ffi.Ptr<u8> {
+    provide { FfiOs } {
+        FfiOs.err_ptr()
+    }
+}
+
+@export("ba_set_last_error")
+pub fn ba_set_last_error(msg: Option<std.ffi.Ptr<u8>>, len: std.ffi.CSize) {
+    let args: [u64; 2] = [pack_ptr(msg), len.to_u64()]
+    provide { FfiOs } {
+        let _ = FfiOs.guard_call(OP_BA_SET_LAST_ERROR, args)
+    }
+}
+
+@export("ba_host_api")
+pub fn ba_host_api() -> std.ffi.Ptr<u8> {
+    provide { FfiOs } {
+        FfiOs.host_api_ptr()
+    }
+}
+
+@export("ba_host_lookup")
+pub fn ba_host_lookup(name_ptr: Option<std.ffi.Ptr<u8>>, name_len: std.ffi.CSize) -> Option<std.ffi.Ptr<u8>> {
+    let .Some(p) = name_ptr else { return .None }
+    let n = name_len.to_u64()
+    if n == 0u64 || n > 9223372036854775807u64 { return .None }
+    provide { std.Unsafe, FfiOs } {
+        let addr = host_lookup_raw(p.raw(), n)
+        if addr == 0u64 { .None } else { .Some(std.ffi.Ptr.from_raw<u8>(addr)) }
+    }
+}
+
+@export("ba_bytes_free")
+pub fn ba_bytes_free(bytes: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 1] = [pack_mptr(bytes)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_BYTES_FREE, args) }
+}
+
+@export("ba_scene_new")
+pub fn ba_scene_new(out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 1] = [pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_NEW, args) }
+}
+
+@export("ba_scene_open_blend")
+pub fn ba_scene_open_blend(path: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(path), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_OPEN_BLEND, args) }
+}
+
+@export("ba_scene_save_blend")
+pub fn ba_scene_save_blend(scene: u64, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SAVE_BLEND, args) }
+}
+
+@export("ba_scene_free")
+pub fn ba_scene_free(scene: u64) -> i32 {
+    let args: [u64; 1] = [scene]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FREE, args) }
+}
+
+@export("ba_scene_add_mesh")
+pub fn ba_scene_add_mesh(scene: u64, name: Option<std.ffi.Ptr<u8>>, xyz: Option<std.ffi.Ptr<u8>>, vertex_count: std.ffi.CSize, indices: Option<std.ffi.Ptr<u8>>, triangle_count: std.ffi.CSize, mesh_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, pack_ptr(name), pack_ptr(xyz), vertex_count.to_u64(), pack_ptr(indices), triangle_count.to_u64(), pack_mptr(mesh_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_ADD_MESH, args) }
+}
+
+@export("ba_scene_set_transform")
+pub fn ba_scene_set_transform(scene: u64, mesh_id: u32, trs: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, mesh_id.to_u64(), pack_ptr(trs)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_TRANSFORM, args) }
+}
+
+@export("ba_scene_export_bsg1")
+pub fn ba_scene_export_bsg1(scene: u64, descriptor: Option<std.ffi.Ptr<u8>>, arena: Option<std.ffi.Ptr<u8>>, width: u32, height: u32, samples: u32) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(descriptor), pack_ptr(arena), width.to_u64(), height.to_u64(), samples.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_EXPORT_BSG1, args) }
+}
+
+@export("ba_geonodes_eval")
+pub fn ba_geonodes_eval(scene: u64, mesh_id: u32, matrix: Option<std.ffi.Ptr<u8>>, subdivision_levels: u32) -> i32 {
+    let args: [u64; 4] = [scene, mesh_id.to_u64(), pack_ptr(matrix), subdivision_levels.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_GEONODES_EVAL, args) }
+}
+
+@export("ba_anim_eval_frame")
+pub fn ba_anim_eval_frame(scene: u64, armature: Option<std.ffi.Ptr<u8>>, frame: f32) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(armature), std.f32.to_bits(frame).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ANIM_EVAL_FRAME, args) }
+}
+
+@export("ba_scene_primitive")
+pub fn ba_scene_primitive(scene: u64, name: Option<std.ffi.Ptr<u8>>, kind: u32, a: f32, b: f32, c: f32, segments: u32, mesh_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 8] = [scene, pack_ptr(name), kind.to_u64(), std.f32.to_bits(a).to_u64(), std.f32.to_bits(b).to_u64(), std.f32.to_bits(c).to_u64(), segments.to_u64(), pack_mptr(mesh_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_PRIMITIVE, args) }
+}
+
+@export("ba_scene_rounded_box")
+pub fn ba_scene_rounded_box(p0: u64, name: Option<std.ffi.Ptr<u8>>, x: f32, y: f32, z: f32, radius: f32, segments: u32, mesh: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 8] = [p0, pack_ptr(name), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), std.f32.to_bits(z).to_u64(), std.f32.to_bits(radius).to_u64(), segments.to_u64(), pack_mptr(mesh)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_ROUNDED_BOX, args) }
+}
+
+@export("ba_scene_shading")
+pub fn ba_scene_shading(p0: u64, mesh: u32, degrees: f32) -> i32 {
+    let args: [u64; 3] = [p0, mesh.to_u64(), std.f32.to_bits(degrees).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SHADING, args) }
+}
+
+@export("ba_scene_profile")
+pub fn ba_scene_profile(p0: u64, name: Option<std.ffi.Ptr<u8>>, profile: Option<std.ffi.Ptr<u8>>, np: std.ffi.CSize, path: Option<std.ffi.Ptr<u8>>, nt: std.ffi.CSize, segments: u32, closed: u32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 9] = [p0, pack_ptr(name), pack_ptr(profile), np.to_u64(), pack_ptr(path), nt.to_u64(), segments.to_u64(), closed.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_PROFILE, args) }
+}
+
+@export("ba_scene_modify")
+pub fn ba_scene_modify(p0: u64, mesh: u32, op: Option<std.ffi.Ptr<u8>>, x: f32, y: f32, n: u32) -> i32 {
+    let args: [u64; 6] = [p0, mesh.to_u64(), pack_ptr(op), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), n.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_MODIFY, args) }
+}
+
+@export("ba_scene_boolean")
+pub fn ba_scene_boolean(p0: u64, mesh: u32, cutter: u32, op: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, mesh.to_u64(), cutter.to_u64(), pack_ptr(op)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_BOOLEAN, args) }
+}
+
+@export("ba_scene_clearance")
+pub fn ba_scene_clearance(p0: u64, a: u32, b: u32, signed_aabb_gap: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, a.to_u64(), b.to_u64(), pack_mptr(signed_aabb_gap)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CLEARANCE, args) }
+}
+
+@export("ba_scene_lint")
+pub fn ba_scene_lint(p0: u64) -> i32 {
+    let args: [u64; 1] = [p0]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LINT, args) }
+}
+
+@export("ba_scene_blank")
+pub fn ba_scene_blank(image: Option<std.ffi.Ptr<u8>>, blank: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(image), pack_mptr(blank)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_BLANK, args) }
+}
+
+@export("ba_scene_import")
+pub fn ba_scene_import(p0: u64, path: Option<std.ffi.Ptr<u8>>, kind: u32, asset: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, pack_ptr(path), kind.to_u64(), pack_mptr(asset)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_IMPORT, args) }
+}
+
+@export("ba_scene_part")
+pub fn ba_scene_part(p0: u64, asset: u32, name: Option<std.ffi.Ptr<u8>>, mesh: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, asset.to_u64(), pack_ptr(name), pack_mptr(mesh)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_PART, args) }
+}
+
+@export("ba_scene_asset_pose")
+pub fn ba_scene_asset_pose(p0: u64, asset: u32, channel: u32, name: Option<std.ffi.Ptr<u8>>, x: f32, y: f32, z: f32) -> i32 {
+    let args: [u64; 7] = [p0, asset.to_u64(), channel.to_u64(), pack_ptr(name), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), std.f32.to_bits(z).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_ASSET_POSE, args) }
+}
+
+@export("ba_scene_motion")
+pub fn ba_scene_motion(p0: u64, asset: u32, bmot: Option<std.ffi.Ptr<u8>>, start: u32) -> i32 {
+    let args: [u64; 4] = [p0, asset.to_u64(), pack_ptr(bmot), start.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_MOTION, args) }
+}
+
+@export("ba_scene_uv")
+pub fn ba_scene_uv(scene: u64, mesh_id: u32, uv: Option<std.ffi.Ptr<u8>>, corners: std.ffi.CSize) -> i32 {
+    let args: [u64; 4] = [scene, mesh_id.to_u64(), pack_ptr(uv), corners.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_UV, args) }
+}
+
+@export("ba_scene_pose")
+pub fn ba_scene_pose(scene: u64, mesh_id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) -> i32 {
+    let args: [u64; 7] = [scene, mesh_id.to_u64(), channel.to_u64(), frame.to_u64(), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), std.f32.to_bits(z).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_POSE, args) }
+}
+
+@export("ba_scene_parent")
+pub fn ba_scene_parent(scene: u64, child: u32, parent: u32) -> i32 {
+    let args: [u64; 3] = [scene, child.to_u64(), parent.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_PARENT, args) }
+}
+
+@export("ba_scene_material")
+pub fn ba_scene_material(scene: u64, name: Option<std.ffi.Ptr<u8>>, mat: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_ptr(name), pack_ptr(mat), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_MATERIAL, args) }
+}
+
+@export("ba_scene_assign")
+pub fn ba_scene_assign(scene: u64, mesh_id: u32, material: u32) -> i32 {
+    let args: [u64; 3] = [scene, mesh_id.to_u64(), material.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_ASSIGN, args) }
+}
+
+@export("ba_scene_texture")
+pub fn ba_scene_texture(scene: u64, material: u32, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, material.to_u64(), pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_TEXTURE, args) }
+}
+
+@export("ba_scene_pbr")
+pub fn ba_scene_pbr(p0: u64, name: Option<std.ffi.Ptr<u8>>, p2: Option<std.ffi.Ptr<u8>>, material: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, pack_ptr(name), pack_ptr(p2), pack_mptr(material)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_PBR, args) }
+}
+
+@export("ba_scene_map")
+pub fn ba_scene_map(p0: u64, material: u32, channel: u32, path: Option<std.ffi.Ptr<u8>>, strength: f32) -> i32 {
+    let args: [u64; 5] = [p0, material.to_u64(), channel.to_u64(), pack_ptr(path), std.f32.to_bits(strength).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_MAP, args) }
+}
+
+@export("ba_scene_uv_scale")
+pub fn ba_scene_uv_scale(p0: u64, material: u32, u: f32, v: f32) -> i32 {
+    let args: [u64; 4] = [p0, material.to_u64(), std.f32.to_bits(u).to_u64(), std.f32.to_bits(v).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_UV_SCALE, args) }
+}
+
+@export("ba_shader_node_add")
+pub fn ba_shader_node_add(p0: u64, mat: u32, a_type: Option<std.ffi.Ptr<u8>>, node: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, mat.to_u64(), pack_ptr(a_type), pack_mptr(node)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_NODE_ADD, args) }
+}
+
+@export("ba_shader_set_float")
+pub fn ba_shader_set_float(p0: u64, mat: u32, node: u32, key: Option<std.ffi.Ptr<u8>>, value: f32) -> i32 {
+    let args: [u64; 5] = [p0, mat.to_u64(), node.to_u64(), pack_ptr(key), std.f32.to_bits(value).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_FLOAT, args) }
+}
+
+@export("ba_shader_set_int")
+pub fn ba_shader_set_int(p0: u64, mat: u32, node: u32, key: Option<std.ffi.Ptr<u8>>, value: i32) -> i32 {
+    let args: [u64; 5] = [p0, mat.to_u64(), node.to_u64(), pack_ptr(key), value.to_u32().to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_INT, args) }
+}
+
+@export("ba_shader_set_vec")
+pub fn ba_shader_set_vec(p0: u64, mat: u32, node: u32, key: Option<std.ffi.Ptr<u8>>, xyz: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 5] = [p0, mat.to_u64(), node.to_u64(), pack_ptr(key), pack_ptr(xyz)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_VEC, args) }
+}
+
+@export("ba_shader_set_str")
+pub fn ba_shader_set_str(p0: u64, mat: u32, node: u32, key: Option<std.ffi.Ptr<u8>>, value: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 5] = [p0, mat.to_u64(), node.to_u64(), pack_ptr(key), pack_ptr(value)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_STR, args) }
+}
+
+@export("ba_shader_set_bool")
+pub fn ba_shader_set_bool(p0: u64, mat: u32, node: u32, key: Option<std.ffi.Ptr<u8>>, value: u32) -> i32 {
+    let args: [u64; 5] = [p0, mat.to_u64(), node.to_u64(), pack_ptr(key), value.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_BOOL, args) }
+}
+
+@export("ba_shader_set_image")
+pub fn ba_shader_set_image(p0: u64, mat: u32, node: u32, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, mat.to_u64(), node.to_u64(), pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_IMAGE, args) }
+}
+
+@export("ba_shader_set_ramp")
+pub fn ba_shader_set_ramp(p0: u64, mat: u32, node: u32, pos: Option<std.ffi.Ptr<u8>>, rgba: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 6] = [p0, mat.to_u64(), node.to_u64(), pack_ptr(pos), pack_ptr(rgba), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_RAMP, args) }
+}
+
+@export("ba_shader_link")
+pub fn ba_shader_link(p0: u64, mat: u32, src: u32, output: Option<std.ffi.Ptr<u8>>, dst: u32, input: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 6] = [p0, mat.to_u64(), src.to_u64(), pack_ptr(output), dst.to_u64(), pack_ptr(input)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_LINK, args) }
+}
+
+@export("ba_shader_output")
+pub fn ba_shader_output(p0: u64, mat: u32, slot: Option<std.ffi.Ptr<u8>>, src: u32, output: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 5] = [p0, mat.to_u64(), pack_ptr(slot), src.to_u64(), pack_ptr(output)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_OUTPUT, args) }
+}
+
+@export("ba_scene_decal")
+pub fn ba_scene_decal(p0: u64, target: u32, path: Option<std.ffi.Ptr<u8>>, p3: Option<std.ffi.Ptr<u8>>, mesh: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [p0, target.to_u64(), pack_ptr(path), pack_ptr(p3), pack_mptr(mesh)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_DECAL, args) }
+}
+
+@export("ba_mesh_set_attribute")
+pub fn ba_mesh_set_attribute(p0: u64, mesh: u32, name: Option<std.ffi.Ptr<u8>>, domain: u32, components: u32, data: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [p0, mesh.to_u64(), pack_ptr(name), domain.to_u64(), components.to_u64(), pack_ptr(data), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_ATTRIBUTE, args) }
+}
+
+@export("ba_mesh_add_shape_key")
+pub fn ba_mesh_add_shape_key(p0: u64, mesh: u32, name: Option<std.ffi.Ptr<u8>>, xyz: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, key: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [p0, mesh.to_u64(), pack_ptr(name), pack_ptr(xyz), count.to_u64(), pack_mptr(key)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ADD_SHAPE_KEY, args) }
+}
+
+@export("ba_mesh_set_shape_key")
+pub fn ba_mesh_set_shape_key(p0: u64, mesh: u32, key: u32, weight: f32) -> i32 {
+    let args: [u64; 4] = [p0, mesh.to_u64(), key.to_u64(), std.f32.to_bits(weight).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_SHAPE_KEY, args) }
+}
+
+@export("ba_mesh_key_shape_key")
+pub fn ba_mesh_key_shape_key(p0: u64, mesh: u32, key: u32, frame: u32, weight: f32) -> i32 {
+    let args: [u64; 5] = [p0, mesh.to_u64(), key.to_u64(), frame.to_u64(), std.f32.to_bits(weight).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_KEY_SHAPE_KEY, args) }
+}
+
+@export("ba_object_set_visibility")
+pub fn ba_object_set_visibility(p0: u64, mesh: u32, rays: u32, holdout: u32, shadow_catcher: u32) -> i32 {
+    let args: [u64; 5] = [p0, mesh.to_u64(), rays.to_u64(), holdout.to_u64(), shadow_catcher.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_SET_VISIBILITY, args) }
+}
+
+@export("ba_scene_curves")
+pub fn ba_scene_curves(p0: u64, name: Option<std.ffi.Ptr<u8>>, mat: u32, xyz: Option<std.ffi.Ptr<u8>>, radius: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, offsets: Option<std.ffi.Ptr<u8>>, strands: std.ffi.CSize, mesh: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 9] = [p0, pack_ptr(name), mat.to_u64(), pack_ptr(xyz), pack_ptr(radius), count.to_u64(), pack_ptr(offsets), strands.to_u64(), pack_mptr(mesh)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CURVES, args) }
+}
+
+@export("ba_scene_cloth")
+pub fn ba_scene_cloth(p0: u64, mesh: u32, p2: Option<std.ffi.Ptr<u8>>, pins: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, colliders: Option<std.ffi.Ptr<u8>>, collider_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [p0, mesh.to_u64(), pack_ptr(p2), pack_ptr(pins), count.to_u64(), pack_ptr(colliders), collider_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CLOTH, args) }
+}
+
+@export("ba_scene_soft_body")
+pub fn ba_scene_soft_body(p0: u64, mesh: u32, p2: Option<std.ffi.Ptr<u8>>, p3: Option<std.ffi.Ptr<u8>>, pins: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, colliders: Option<std.ffi.Ptr<u8>>, collider_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 8] = [p0, mesh.to_u64(), pack_ptr(p2), pack_ptr(p3), pack_ptr(pins), count.to_u64(), pack_ptr(colliders), collider_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SOFT_BODY, args) }
+}
+
+@export("ba_scene_hair")
+pub fn ba_scene_hair(p0: u64, mesh: u32, p2: Option<std.ffi.Ptr<u8>>, spheres: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 5] = [p0, mesh.to_u64(), pack_ptr(p2), pack_ptr(spheres), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_HAIR, args) }
+}
+
+@export("ba_scene_rigid")
+pub fn ba_scene_rigid(p0: u64, p1: Option<std.ffi.Ptr<u8>>, p2: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 4] = [p0, pack_ptr(p1), pack_ptr(p2), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RIGID, args) }
+}
+
+@export("ba_scene_hdri")
+pub fn ba_scene_hdri(p0: u64, path: Option<std.ffi.Ptr<u8>>, strength: f32, rotation: f32) -> i32 {
+    let args: [u64; 4] = [p0, pack_ptr(path), std.f32.to_bits(strength).to_u64(), std.f32.to_bits(rotation).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_HDRI, args) }
+}
+
+@export("ba_scene_sky")
+pub fn ba_scene_sky(scene: u64, r: f32, g: f32, b: f32) -> i32 {
+    let args: [u64; 4] = [scene, std.f32.to_bits(r).to_u64(), std.f32.to_bits(g).to_u64(), std.f32.to_bits(b).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SKY, args) }
+}
+
+@export("ba_scene_atmosphere")
+pub fn ba_scene_atmosphere(scene: u64, elevation: f32, rotation: f32, aerosol: f32, strength: f32) -> i32 {
+    let args: [u64; 5] = [scene, std.f32.to_bits(elevation).to_u64(), std.f32.to_bits(rotation).to_u64(), std.f32.to_bits(aerosol).to_u64(), std.f32.to_bits(strength).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_ATMOSPHERE, args) }
+}
+
+@export("ba_scene_shot")
+pub fn ba_scene_shot(scene: u64, frame: u32, name: Option<std.ffi.Ptr<u8>>, camera: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, frame.to_u64(), pack_ptr(name), pack_ptr(camera)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SHOT, args) }
+}
+
+@export("ba_scene_beat")
+pub fn ba_scene_beat(scene: u64, frame: u32, name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, frame.to_u64(), pack_ptr(name)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_BEAT, args) }
+}
+
+@export("ba_scene_light")
+pub fn ba_scene_light(scene: u64, light: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(light)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LIGHT, args) }
+}
+
+@export("ba_scene_jet")
+pub fn ba_scene_jet(scene: u64, preset: Option<std.ffi.Ptr<u8>>, material: u32, jet: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_ptr(preset), material.to_u64(), pack_ptr(jet)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_JET, args) }
+}
+
+@export("ba_scene_rain")
+pub fn ba_scene_rain(scene: u64, material: u32, rain: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, material.to_u64(), pack_ptr(rain)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RAIN, args) }
+}
+
+@export("ba_scene_fluid")
+pub fn ba_scene_fluid(p0: u64, preset: Option<std.ffi.Ptr<u8>>, material: u32, p3: Option<std.ffi.Ptr<u8>>, p4: Option<std.ffi.Ptr<u8>>, obstacles: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, particles_per_cell: u32, jitter: f32) -> i32 {
+    let args: [u64; 9] = [p0, pack_ptr(preset), material.to_u64(), pack_ptr(p3), pack_ptr(p4), pack_ptr(obstacles), count.to_u64(), particles_per_cell.to_u64(), std.f32.to_bits(jitter).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FLUID, args) }
+}
+
+@export("ba_scene_liquid")
+pub fn ba_scene_liquid(p0: u64, preset: Option<std.ffi.Ptr<u8>>, material: u32, p3: Option<std.ffi.Ptr<u8>>, p4: Option<std.ffi.Ptr<u8>>, emitters: Option<std.ffi.Ptr<u8>>, emitter_count: std.ffi.CSize, obstacles: Option<std.ffi.Ptr<u8>>, obstacle_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 9] = [p0, pack_ptr(preset), material.to_u64(), pack_ptr(p3), pack_ptr(p4), pack_ptr(emitters), emitter_count.to_u64(), pack_ptr(obstacles), obstacle_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LIQUID, args) }
+}
+
+@export("ba_scene_weather")
+pub fn ba_scene_weather(p0: u64, preset: Option<std.ffi.Ptr<u8>>, material: u32, p3: Option<std.ffi.Ptr<u8>>, p4: Option<std.ffi.Ptr<u8>>, p5: Option<std.ffi.Ptr<u8>>, puddle_preset: Option<std.ffi.Ptr<u8>>, surface_preset: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 8] = [p0, pack_ptr(preset), material.to_u64(), pack_ptr(p3), pack_ptr(p4), pack_ptr(p5), pack_ptr(puddle_preset), pack_ptr(surface_preset)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_WEATHER, args) }
+}
+
+@export("ba_scene_smoke")
+pub fn ba_scene_smoke(p0: u64, p1: Option<std.ffi.Ptr<u8>>, source: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [p0, pack_ptr(p1), pack_mptr(source)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SMOKE, args) }
+}
+
+@export("ba_scene_vdb")
+pub fn ba_scene_vdb(p0: u64, source: u32, frame: u32, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [p0, source.to_u64(), frame.to_u64(), pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_VDB, args) }
+}
+
+@export("ba_scene_sequence")
+pub fn ba_scene_sequence(scene: u64, material: u32, directory: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, material.to_u64(), pack_ptr(directory)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SEQUENCE, args) }
+}
+
+@export("ba_scene_frame")
+pub fn ba_scene_frame(scene: u64, frame: u32) -> i32 {
+    let args: [u64; 2] = [scene, frame.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FRAME, args) }
+}
+
+@export("ba_scene_render")
+pub fn ba_scene_render(scene: u64, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, frames: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, png: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(film), pack_ptr(device), pack_ptr(frames), count.to_u64(), pack_ptr(png)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RENDER, args) }
+}
+
+@export("ba_scene_render_ex")
+pub fn ba_scene_render_ex(scene: u64, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, frames: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, denoise: u32, png: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, pack_ptr(film), pack_ptr(device), pack_ptr(frames), count.to_u64(), denoise.to_u64(), pack_ptr(png)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RENDER_EX, args) }
+}
+
+@export("ba_scene_bake")
+pub fn ba_scene_bake(p0: u64, p1: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, frame: u32, mesh: u32, a_type: Option<std.ffi.Ptr<u8>>, margin: u32, filter: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 9] = [p0, pack_ptr(p1), pack_ptr(device), frame.to_u64(), mesh.to_u64(), pack_ptr(a_type), margin.to_u64(), pack_ptr(filter), pack_ptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_BAKE, args) }
+}
+
+@export("ba_scene_render_aovs")
+pub fn ba_scene_render_aovs(p0: u64, p1: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, frame: u32, passes: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 6] = [p0, pack_ptr(p1), pack_ptr(device), frame.to_u64(), pack_ptr(passes), pack_ptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RENDER_AOVS, args) }
+}
+
+@export("ba_fluid_create")
+pub fn ba_fluid_create(config: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(config), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_FLUID_CREATE, args) }
+}
+
+@export("ba_fluid_step_ns")
+pub fn ba_fluid_step_ns(sim: u64, t_ns: u64) -> i32 {
+    let args: [u64; 2] = [sim, t_ns]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_FLUID_STEP_NS, args) }
+}
+
+@export("ba_fluid_read_mask")
+pub fn ba_fluid_read_mask(sim: u64, pass_kind: u32, out_buf: Option<std.ffi.MutPtr<u8>>, capacity: std.ffi.CSize, required: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [sim, pass_kind.to_u64(), pack_mptr(out_buf), capacity.to_u64(), pack_mptr(required)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_FLUID_READ_MASK, args) }
+}
+
+@export("ba_fluid_free")
+pub fn ba_fluid_free(sim: u64) -> i32 {
+    let args: [u64; 1] = [sim]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_FLUID_FREE, args) }
+}
+
+@export("ba_render_bsg1")
+pub fn ba_render_bsg1(worker: Option<std.ffi.Ptr<u8>>, descriptor: Option<std.ffi.Ptr<u8>>, arena: Option<std.ffi.Ptr<u8>>, out_exr: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, aovs: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 6] = [pack_ptr(worker), pack_ptr(descriptor), pack_ptr(arena), pack_ptr(out_exr), pack_ptr(device), pack_ptr(aovs)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_RENDER_BSG1, args) }
+}
+
+@export("ba_render_bsg1_with_options")
+pub fn ba_render_bsg1_with_options(worker: Option<std.ffi.Ptr<u8>>, descriptor: Option<std.ffi.Ptr<u8>>, arena: Option<std.ffi.Ptr<u8>>, out_exr: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, aovs: Option<std.ffi.Ptr<u8>>, options: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 7] = [pack_ptr(worker), pack_ptr(descriptor), pack_ptr(arena), pack_ptr(out_exr), pack_ptr(device), pack_ptr(aovs), pack_ptr(options)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_RENDER_BSG1_WITH_OPTIONS, args) }
+}
+
+@export("ba_image_from_rgba8")
+pub fn ba_image_from_rgba8(scene: u64, name: Option<std.ffi.Ptr<u8>>, width: u32, height: u32, rgba: Option<std.ffi.Ptr<u8>>, space: Option<std.ffi.Ptr<u8>>, alpha: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 8] = [scene, pack_ptr(name), width.to_u64(), height.to_u64(), pack_ptr(rgba), pack_ptr(space), pack_ptr(alpha), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_FROM_RGBA8, args) }
+}
+
+@export("ba_image_from_rgba32f")
+pub fn ba_image_from_rgba32f(scene: u64, name: Option<std.ffi.Ptr<u8>>, width: u32, height: u32, rgba: Option<std.ffi.Ptr<u8>>, space: Option<std.ffi.Ptr<u8>>, alpha: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 8] = [scene, pack_ptr(name), width.to_u64(), height.to_u64(), pack_ptr(rgba), pack_ptr(space), pack_ptr(alpha), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_FROM_RGBA32F, args) }
+}
+
+@export("ba_image_load")
+pub fn ba_image_load(scene: u64, path: Option<std.ffi.Ptr<u8>>, space: Option<std.ffi.Ptr<u8>>, alpha: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, pack_ptr(path), pack_ptr(space), pack_ptr(alpha), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_LOAD, args) }
+}
+
+@export("ba_image_save_png")
+pub fn ba_image_save_png(scene: u64, image: u32, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, image.to_u64(), pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_SAVE_PNG, args) }
+}
+
+@export("ba_image_udim")
+pub fn ba_image_udim(scene: u64, name: Option<std.ffi.Ptr<u8>>, tiles: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, space: Option<std.ffi.Ptr<u8>>, alpha: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, pack_ptr(name), pack_ptr(tiles), count.to_u64(), pack_ptr(space), pack_ptr(alpha), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_UDIM, args) }
+}
+
+@export("ba_shader_set_image_id")
+pub fn ba_shader_set_image_id(scene: u64, mat: u32, node: u32, image: u32) -> i32 {
+    let args: [u64; 4] = [scene, mat.to_u64(), node.to_u64(), image.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SHADER_SET_IMAGE_ID, args) }
+}
+
+@export("ba_scene_map_image")
+pub fn ba_scene_map_image(scene: u64, mat: u32, channel: u32, image: u32, strength: f32) -> i32 {
+    let args: [u64; 5] = [scene, mat.to_u64(), channel.to_u64(), image.to_u64(), std.f32.to_bits(strength).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_MAP_IMAGE, args) }
+}
+
+@export("ba_mesh_set_uv_named")
+pub fn ba_mesh_set_uv_named(scene: u64, mesh: u32, name: Option<std.ffi.Ptr<u8>>, uv: Option<std.ffi.Ptr<u8>>, corners: std.ffi.CSize) -> i32 {
+    let args: [u64; 5] = [scene, mesh.to_u64(), pack_ptr(name), pack_ptr(uv), corners.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_UV_NAMED, args) }
+}
+
+@export("ba_mesh_uv_unwrap")
+pub fn ba_mesh_uv_unwrap(scene: u64, mesh: u32, name: Option<std.ffi.Ptr<u8>>, method: Option<std.ffi.Ptr<u8>>, margin: f32) -> i32 {
+    let args: [u64; 5] = [scene, mesh.to_u64(), pack_ptr(name), pack_ptr(method), std.f32.to_bits(margin).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_UV_UNWRAP, args) }
+}
+
+@export("ba_texture_extract")
+pub fn ba_texture_extract(scene: u64, image: u32, quad: Option<std.ffi.Ptr<u8>>, width: u32, height: u32, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, image.to_u64(), pack_ptr(quad), width.to_u64(), height.to_u64(), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_TEXTURE_EXTRACT, args) }
+}
+
+@export("ba_texture_delight")
+pub fn ba_texture_delight(scene: u64, image: u32, strength: f32, specular_suppress: f32, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, image.to_u64(), std.f32.to_bits(strength).to_u64(), std.f32.to_bits(specular_suppress).to_u64(), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_TEXTURE_DELIGHT, args) }
+}
+
+@export("ba_texture_project")
+pub fn ba_texture_project(scene: u64, mesh: u32, uv_name: Option<std.ffi.Ptr<u8>>, views: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, size: u32, gutter: u32, id: Option<std.ffi.MutPtr<u8>>, coverage_pct: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 9] = [scene, mesh.to_u64(), pack_ptr(uv_name), pack_ptr(views), count.to_u64(), size.to_u64(), gutter.to_u64(), pack_mptr(id), pack_mptr(coverage_pct)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_TEXTURE_PROJECT, args) }
+}
+
+@export("ba_scene_find_mesh")
+pub fn ba_scene_find_mesh(scene: u64, name: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(name), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FIND_MESH, args) }
+}
+
+@export("ba_scene_views")
+pub fn ba_scene_views(scene: u64, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, frame: u32, preset: Option<std.ffi.Ptr<u8>>, ids: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, rulers: u32, steps: u32, png: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 10] = [scene, pack_ptr(film), pack_ptr(device), frame.to_u64(), pack_ptr(preset), pack_ptr(ids), count.to_u64(), rulers.to_u64(), steps.to_u64(), pack_ptr(png)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_VIEWS, args) }
+}
+
+@export("ba_camera_fit")
+pub fn ba_camera_fit(scene: u64, ids: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, width: u32, height: u32, azimuth: f32, elevation: f32, fill: f32, lens_mm: f32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 10] = [scene, pack_ptr(ids), count.to_u64(), width.to_u64(), height.to_u64(), std.f32.to_bits(azimuth).to_u64(), std.f32.to_bits(elevation).to_u64(), std.f32.to_bits(fill).to_u64(), std.f32.to_bits(lens_mm).to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_FIT, args) }
+}
+
+@export("ba_camera_project")
+pub fn ba_camera_project(camera: Option<std.ffi.Ptr<u8>>, width: u32, height: u32, input: Option<std.ffi.Ptr<u8>>, inverse: u32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [pack_ptr(camera), width.to_u64(), height.to_u64(), pack_ptr(input), inverse.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_PROJECT, args) }
+}
+
+@export("ba_spatial_clearance_exact")
+pub fn ba_spatial_clearance_exact(scene: u64, a: u32, b: u32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, a.to_u64(), b.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SPATIAL_CLEARANCE_EXACT, args) }
+}
+
+@export("ba_spatial_overlaps")
+pub fn ba_spatial_overlaps(scene: u64, ids: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, out: Option<std.ffi.MutPtr<u8>>, capacity: std.ffi.CSize, required: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(ids), count.to_u64(), pack_mptr(out), capacity.to_u64(), pack_mptr(required)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SPATIAL_OVERLAPS, args) }
+}
+
+@export("ba_spatial_section")
+pub fn ba_spatial_section(scene: u64, mesh: u32, origin: Option<std.ffi.Ptr<u8>>, normal: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>, capacity: std.ffi.CSize, required: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, mesh.to_u64(), pack_ptr(origin), pack_ptr(normal), pack_mptr(out), capacity.to_u64(), pack_mptr(required)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SPATIAL_SECTION, args) }
+}
+
+@export("ba_image_stats")
+pub fn ba_image_stats(path: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(path), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_STATS, args) }
+}
+
+@export("ba_image_diff")
+pub fn ba_image_diff(before: Option<std.ffi.Ptr<u8>>, after: Option<std.ffi.Ptr<u8>>, heatmap_png: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [pack_ptr(before), pack_ptr(after), pack_ptr(heatmap_png), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_DIFF, args) }
+}
+
+@export("ba_visual_diff")
+pub fn ba_visual_diff(before: Option<std.ffi.Ptr<u8>>, after: Option<std.ffi.Ptr<u8>>, sheet_png: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [pack_ptr(before), pack_ptr(after), pack_ptr(sheet_png), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_VISUAL_DIFF, args) }
+}
+
+@export("ba_visual_diff_scenes")
+pub fn ba_visual_diff_scenes(before: u64, frame_a: u32, after: u64, frame_b: u32, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, sheet_png: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 8] = [before, frame_a.to_u64(), after, frame_b.to_u64(), pack_ptr(film), pack_ptr(device), pack_ptr(sheet_png), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_VISUAL_DIFF_SCENES, args) }
+}
+
+@export("ba_scene_find_material")
+pub fn ba_scene_find_material(scene: u64, name: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(name), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FIND_MATERIAL, args) }
+}
+
+@export("ba_scene_set_pbr")
+pub fn ba_scene_set_pbr(scene: u64, material: u32, pbr: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, material.to_u64(), pack_ptr(pbr)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_PBR, args) }
+}
+
+@export("ba_scene_clear_lights")
+pub fn ba_scene_clear_lights(scene: u64) -> i32 {
+    let args: [u64; 1] = [scene]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CLEAR_LIGHTS, args) }
+}
+
+@export("ba_scene_set_light")
+pub fn ba_scene_set_light(scene: u64, index: u32, light: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, index.to_u64(), pack_ptr(light)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_LIGHT, args) }
+}
+
+@export("ba_scene_light_count")
+pub fn ba_scene_light_count(scene: u64, count: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_mptr(count)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LIGHT_COUNT, args) }
+}
+
+@export("ba_scene_remove_mesh")
+pub fn ba_scene_remove_mesh(scene: u64, mesh: u32) -> i32 {
+    let args: [u64; 2] = [scene, mesh.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_REMOVE_MESH, args) }
+}
+
+@export("ba_scene_render_sequence")
+pub fn ba_scene_render_sequence(scene: u64, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, out_dir: Option<std.ffi.Ptr<u8>>, pattern: Option<std.ffi.Ptr<u8>>, sparse_frames: Option<std.ffi.Ptr<u8>>, sparse_count: std.ffi.CSize, options: Option<std.ffi.Ptr<u8>>, progress_cb: Option<std.ffi.Ptr<u8>>, progress_user_data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 10] = [scene, pack_ptr(film), pack_ptr(device), pack_ptr(out_dir), pack_ptr(pattern), pack_ptr(sparse_frames), sparse_count.to_u64(), pack_ptr(options), pack_ptr(progress_cb), pack_mptr(progress_user_data)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RENDER_SEQUENCE, args) }
+}
+
+@export("ba_edit_encode_video")
+pub fn ba_edit_encode_video(frame_paths: Option<std.ffi.Ptr<u8>>, frame_count: std.ffi.CSize, audio_tracks: Option<std.ffi.Ptr<u8>>, audio_count: std.ffi.CSize, options: Option<std.ffi.Ptr<u8>>, out_path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 6] = [pack_ptr(frame_paths), frame_count.to_u64(), pack_ptr(audio_tracks), audio_count.to_u64(), pack_ptr(options), pack_ptr(out_path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EDIT_ENCODE_VIDEO, args) }
+}
+
+@export("ba_edit_encode_sequence")
+pub fn ba_edit_encode_sequence(frames_dir: Option<std.ffi.Ptr<u8>>, pattern: Option<std.ffi.Ptr<u8>>, start_frame: u32, end_frame: u32, step: u32, audio_tracks: Option<std.ffi.Ptr<u8>>, audio_count: std.ffi.CSize, options: Option<std.ffi.Ptr<u8>>, out_path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 9] = [pack_ptr(frames_dir), pack_ptr(pattern), start_frame.to_u64(), end_frame.to_u64(), step.to_u64(), pack_ptr(audio_tracks), audio_count.to_u64(), pack_ptr(options), pack_ptr(out_path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EDIT_ENCODE_SEQUENCE, args) }
+}
+
+@export("ba_scene_render_video")
+pub fn ba_scene_render_video(scene: u64, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, keep_frames_dir: Option<std.ffi.Ptr<u8>>, seq_options: Option<std.ffi.Ptr<u8>>, audio_tracks: Option<std.ffi.Ptr<u8>>, audio_count: std.ffi.CSize, video_options: Option<std.ffi.Ptr<u8>>, out_path: Option<std.ffi.Ptr<u8>>, progress_cb: Option<std.ffi.Ptr<u8>>, progress_user_data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 11] = [scene, pack_ptr(film), pack_ptr(device), pack_ptr(keep_frames_dir), pack_ptr(seq_options), pack_ptr(audio_tracks), audio_count.to_u64(), pack_ptr(video_options), pack_ptr(out_path), pack_ptr(progress_cb), pack_mptr(progress_user_data)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RENDER_VIDEO, args) }
+}
+
+@export("ba_scene_render_beats")
+pub fn ba_scene_render_beats(scene: u64, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, out_dir: Option<std.ffi.Ptr<u8>>, beats: Option<std.ffi.Ptr<u8>>, beat_count: std.ffi.CSize, options: Option<std.ffi.Ptr<u8>>, progress_cb: Option<std.ffi.Ptr<u8>>, progress_user_data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 9] = [scene, pack_ptr(film), pack_ptr(device), pack_ptr(out_dir), pack_ptr(beats), beat_count.to_u64(), pack_ptr(options), pack_ptr(progress_cb), pack_mptr(progress_user_data)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RENDER_BEATS, args) }
+}
+
+@export("ba_scene_update_mesh")
+pub fn ba_scene_update_mesh(scene: u64, mesh_id: u32, xyz: Option<std.ffi.Ptr<u8>>, xyz_len: std.ffi.CSize, normals: Option<std.ffi.Ptr<u8>>, normals_len: std.ffi.CSize, indices: Option<std.ffi.Ptr<u8>>, indices_len: std.ffi.CSize) -> i32 {
+    let args: [u64; 8] = [scene, mesh_id.to_u64(), pack_ptr(xyz), xyz_len.to_u64(), pack_ptr(normals), normals_len.to_u64(), pack_ptr(indices), indices_len.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_UPDATE_MESH, args) }
+}
+
+@export("ba_mesh_bevel")
+pub fn ba_mesh_bevel(scene: u64, id: u32, width: f32, segments: u32, profile: f32, affect_verts: u32) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), std.f32.to_bits(width).to_u64(), segments.to_u64(), std.f32.to_bits(profile).to_u64(), affect_verts.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_BEVEL, args) }
+}
+
+@export("ba_mesh_subdivide")
+pub fn ba_mesh_subdivide(scene: u64, id: u32, cuts: u32, smoothness: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), cuts.to_u64(), std.f32.to_bits(smoothness).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SUBDIVIDE, args) }
+}
+
+@export("ba_mesh_extrude")
+pub fn ba_mesh_extrude(scene: u64, id: u32, ox: f32, oy: f32, oz: f32, scale: f32) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), std.f32.to_bits(ox).to_u64(), std.f32.to_bits(oy).to_u64(), std.f32.to_bits(oz).to_u64(), std.f32.to_bits(scale).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_EXTRUDE, args) }
+}
+
+@export("ba_mesh_solidify")
+pub fn ba_mesh_solidify(scene: u64, id: u32, thickness: f32, offset: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), std.f32.to_bits(thickness).to_u64(), std.f32.to_bits(offset).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SOLIDIFY, args) }
+}
+
+@export("ba_mesh_smooth_verts")
+pub fn ba_mesh_smooth_verts(scene: u64, id: u32, factor: f32, iterations: u32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), std.f32.to_bits(factor).to_u64(), iterations.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SMOOTH_VERTS, args) }
+}
+
+@export("ba_mesh_recalc_normals")
+pub fn ba_mesh_recalc_normals(scene: u64, id: u32, inside: u32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), inside.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_RECALC_NORMALS, args) }
+}
+
+@export("ba_mesh_merge_by_distance")
+pub fn ba_mesh_merge_by_distance(scene: u64, id: u32, distance: f32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), std.f32.to_bits(distance).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_MERGE_BY_DISTANCE, args) }
+}
+
+@export("ba_mesh_remesh")
+pub fn ba_mesh_remesh(scene: u64, id: u32, voxel_size: f32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), std.f32.to_bits(voxel_size).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_REMESH, args) }
+}
+
+@export("ba_mesh_decimate")
+pub fn ba_mesh_decimate(scene: u64, id: u32, ratio: f32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), std.f32.to_bits(ratio).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_DECIMATE, args) }
+}
+
+@export("ba_mesh_shrinkwrap")
+pub fn ba_mesh_shrinkwrap(scene: u64, id: u32, target_id: u32, offset: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), target_id.to_u64(), std.f32.to_bits(offset).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SHRINKWRAP, args) }
+}
+
+@export("ba_mesh_array")
+pub fn ba_mesh_array(scene: u64, id: u32, count: u32, ox: f32, oy: f32, oz: f32) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), count.to_u64(), std.f32.to_bits(ox).to_u64(), std.f32.to_bits(oy).to_u64(), std.f32.to_bits(oz).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ARRAY, args) }
+}
+
+@export("ba_mesh_mirror_axes")
+pub fn ba_mesh_mirror_axes(scene: u64, id: u32, axis_mask: u32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), axis_mask.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_MIRROR_AXES, args) }
+}
+
+@export("ba_mesh_add_modifier")
+pub fn ba_mesh_add_modifier(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, spec: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), pack_ptr(name), pack_ptr(spec)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ADD_MODIFIER, args) }
+}
+
+@export("ba_mesh_clear_modifiers")
+pub fn ba_mesh_clear_modifiers(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_CLEAR_MODIFIERS, args) }
+}
+
+@export("ba_mesh_set_vertex_group")
+pub fn ba_mesh_set_vertex_group(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, weights: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_ptr(name), pack_ptr(weights), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_VERTEX_GROUP, args) }
+}
+
+@export("ba_mesh_set_creases")
+pub fn ba_mesh_set_creases(scene: u64, id: u32, values: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), pack_ptr(values), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_CREASES, args) }
+}
+
+@export("ba_mesh_set_sharp_edges")
+pub fn ba_mesh_set_sharp_edges(scene: u64, id: u32, edges: Option<std.ffi.Ptr<u8>>, pair_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), pack_ptr(edges), pair_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_SHARP_EDGES, args) }
+}
+
+@export("ba_scene_add_light")
+pub fn ba_scene_add_light(scene: u64, light: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(light), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_ADD_LIGHT, args) }
+}
+
+@export("ba_light_key_energy")
+pub fn ba_light_key_energy(scene: u64, id: u32, frame: u32, watts: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), frame.to_u64(), std.f32.to_bits(watts).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_KEY_ENERGY, args) }
+}
+
+@export("ba_light_key_color")
+pub fn ba_light_key_color(scene: u64, id: u32, frame: u32, r: f32, g: f32, b: f32) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), frame.to_u64(), std.f32.to_bits(r).to_u64(), std.f32.to_bits(g).to_u64(), std.f32.to_bits(b).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_KEY_COLOR, args) }
+}
+
+@export("ba_light_key_temperature")
+pub fn ba_light_key_temperature(scene: u64, id: u32, frame: u32, kelvin: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), frame.to_u64(), std.f32.to_bits(kelvin).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_KEY_TEMPERATURE, args) }
+}
+
+@export("ba_light_set_spread")
+pub fn ba_light_set_spread(scene: u64, id: u32, radians: f32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), std.f32.to_bits(radians).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_SET_SPREAD, args) }
+}
+
+@export("ba_light_set_visibility")
+pub fn ba_light_set_visibility(scene: u64, id: u32, mask: u32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), mask.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_SET_VISIBILITY, args) }
+}
+
+@export("ba_light_link")
+pub fn ba_light_link(scene: u64, id: u32, links: u32, objects: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, exclude: u32) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), links.to_u64(), pack_ptr(objects), count.to_u64(), exclude.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_LINK, args) }
+}
+
+@export("ba_scene_world_fog")
+pub fn ba_scene_world_fog(scene: u64, cfg: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(cfg)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_WORLD_FOG, args) }
+}
+
+@export("ba_scene_world_sky")
+pub fn ba_scene_world_sky(scene: u64, cfg: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(cfg)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_WORLD_SKY, args) }
+}
+
+@export("ba_scene_world_hdri_ex")
+pub fn ba_scene_world_hdri_ex(scene: u64, path: Option<std.ffi.Ptr<u8>>, strength: f32, rotation: f32, tint_rgb: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, pack_ptr(path), std.f32.to_bits(strength).to_u64(), std.f32.to_bits(rotation).to_u64(), pack_ptr(tint_rgb)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_WORLD_HDRI_EX, args) }
+}
+
+@export("ba_scene_camera_set_ex")
+pub fn ba_scene_camera_set_ex(scene: u64, cfg: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(cfg)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CAMERA_SET_EX, args) }
+}
+
+@export("ba_camera_key_loc")
+pub fn ba_camera_key_loc(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> i32 {
+    let args: [u64; 5] = [scene, frame.to_u64(), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), std.f32.to_bits(z).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_KEY_LOC, args) }
+}
+
+@export("ba_camera_key_target")
+pub fn ba_camera_key_target(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> i32 {
+    let args: [u64; 5] = [scene, frame.to_u64(), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), std.f32.to_bits(z).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_KEY_TARGET, args) }
+}
+
+@export("ba_camera_key_lens")
+pub fn ba_camera_key_lens(scene: u64, frame: u32, lens_mm: f32) -> i32 {
+    let args: [u64; 3] = [scene, frame.to_u64(), std.f32.to_bits(lens_mm).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_KEY_LENS, args) }
+}
+
+@export("ba_camera_key_dof")
+pub fn ba_camera_key_dof(scene: u64, frame: u32, focus_m: f32, fstop: f32) -> i32 {
+    let args: [u64; 4] = [scene, frame.to_u64(), std.f32.to_bits(focus_m).to_u64(), std.f32.to_bits(fstop).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_KEY_DOF, args) }
+}
+
+@export("ba_camera_set_shutter")
+pub fn ba_camera_set_shutter(scene: u64, shutter: f32) -> i32 {
+    let args: [u64; 2] = [scene, std.f32.to_bits(shutter).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_SET_SHUTTER, args) }
+}
+
+@export("ba_anim_set_interpolation")
+pub fn ba_anim_set_interpolation(scene: u64, id: u32, channel: u32, mode: u32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), channel.to_u64(), mode.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ANIM_SET_INTERPOLATION, args) }
+}
+
+@export("ba_object_add_constraint")
+pub fn ba_object_add_constraint(scene: u64, id: u32, kind: u32, target_id: u32, influence: f32, track_axis: u32, up_axis: u32) -> i32 {
+    let args: [u64; 7] = [scene, id.to_u64(), kind.to_u64(), target_id.to_u64(), std.f32.to_bits(influence).to_u64(), track_axis.to_u64(), up_axis.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_ADD_CONSTRAINT, args) }
+}
+
+@export("ba_object_clear_constraints")
+pub fn ba_object_clear_constraints(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_CLEAR_CONSTRAINTS, args) }
+}
+
+@export("ba_scene_add_force_field")
+pub fn ba_scene_add_force_field(scene: u64, cfg: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(cfg)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_ADD_FORCE_FIELD, args) }
+}
+
+@export("ba_scene_clear_force_fields")
+pub fn ba_scene_clear_force_fields(scene: u64) -> i32 {
+    let args: [u64; 1] = [scene]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CLEAR_FORCE_FIELDS, args) }
+}
+
+@export("ba_scene_cloth_vgroup")
+pub fn ba_scene_cloth_vgroup(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, pin_group: Option<std.ffi.Ptr<u8>>, colliders: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), pack_ptr(cfg), pack_ptr(pin_group), pack_ptr(colliders), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CLOTH_VGROUP, args) }
+}
+
+@export("ba_scene_cloth_ex")
+pub fn ba_scene_cloth_ex(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, pins: Option<std.ffi.Ptr<u8>>, pin_count: std.ffi.CSize, colliders: Option<std.ffi.Ptr<u8>>, collider_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [scene, id.to_u64(), pack_ptr(cfg), pack_ptr(pins), pin_count.to_u64(), pack_ptr(colliders), collider_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CLOTH_EX, args) }
+}
+
+@export("ba_scene_soft_body_vgroup")
+pub fn ba_scene_soft_body_vgroup(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, solid: Option<std.ffi.Ptr<u8>>, pin_group: Option<std.ffi.Ptr<u8>>, colliders: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [scene, id.to_u64(), pack_ptr(cfg), pack_ptr(solid), pack_ptr(pin_group), pack_ptr(colliders), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SOFT_BODY_VGROUP, args) }
+}
+
+@export("ba_scene_hair_ex")
+pub fn ba_scene_hair_ex(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, spheres: Option<std.ffi.Ptr<u8>>, sphere_count: std.ffi.CSize, collider_meshes: Option<std.ffi.Ptr<u8>>, mesh_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [scene, id.to_u64(), pack_ptr(cfg), pack_ptr(spheres), sphere_count.to_u64(), pack_ptr(collider_meshes), mesh_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_HAIR_EX, args) }
+}
+
+@export("ba_scene_smoke_ex")
+pub fn ba_scene_smoke_ex(scene: u64, cfg: Option<std.ffi.Ptr<u8>>, emitters: Option<std.ffi.Ptr<u8>>, emitter_count: std.ffi.CSize, colliders: Option<std.ffi.Ptr<u8>>, collider_count: std.ffi.CSize, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, pack_ptr(cfg), pack_ptr(emitters), emitter_count.to_u64(), pack_ptr(colliders), collider_count.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SMOKE_EX, args) }
+}
+
+@export("ba_scene_set_color_config")
+pub fn ba_scene_set_color_config(scene: u64, cfg: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(cfg)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_COLOR_CONFIG, args) }
+}
+
+@export("ba_scene_set_view_curves")
+pub fn ba_scene_set_view_curves(scene: u64, curves: Option<std.ffi.Ptr<u8>>, points: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 4] = [scene, pack_ptr(curves), pack_ptr(points), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_VIEW_CURVES, args) }
+}
+
+@export("ba_scene_get_render_settings")
+pub fn ba_scene_get_render_settings(scene: u64, settings: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_mptr(settings)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_GET_RENDER_SETTINGS, args) }
+}
+
+@export("ba_scene_set_render_settings")
+pub fn ba_scene_set_render_settings(scene: u64, settings: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(settings)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_RENDER_SETTINGS, args) }
+}
+
+@export("ba_scene_set_film_engine")
+pub fn ba_scene_set_film_engine(scene: u64, engine_name: Option<std.ffi.Ptr<u8>>, out_prev: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(engine_name), pack_mptr(out_prev)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_FILM_ENGINE, args) }
+}
+
+@export("ba_scene_set_glare")
+pub fn ba_scene_set_glare(scene: u64, cfg: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(cfg)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_GLARE, args) }
+}
+
+@export("ba_image_apply_glare")
+pub fn ba_image_apply_glare(in_path: Option<std.ffi.Ptr<u8>>, cfg: Option<std.ffi.Ptr<u8>>, out_path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [pack_ptr(in_path), pack_ptr(cfg), pack_ptr(out_path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_APPLY_GLARE, args) }
+}
+
+@export("ba_scene_render_exr")
+pub fn ba_scene_render_exr(scene: u64, film: Option<std.ffi.Ptr<u8>>, device: Option<std.ffi.Ptr<u8>>, frame: u32, passes: Option<std.ffi.Ptr<u8>>, denoise: u32, transparent_film: u32, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 8] = [scene, pack_ptr(film), pack_ptr(device), frame.to_u64(), pack_ptr(passes), denoise.to_u64(), transparent_film.to_u64(), pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_RENDER_EXR, args) }
+}
+
+@export("ba_scene_bake_selected")
+pub fn ba_scene_bake_selected(scene: u64, frame: u32, cfg: Option<std.ffi.Ptr<u8>>, out_path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, frame.to_u64(), pack_ptr(cfg), pack_ptr(out_path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_BAKE_SELECTED, args) }
+}
+
+@export("ba_scene_import_asset")
+pub fn ba_scene_import_asset(scene: u64, path: Option<std.ffi.Ptr<u8>>, out_asset_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(path), pack_mptr(out_asset_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_IMPORT_ASSET, args) }
+}
+
+@export("ba_scene_export_asset")
+pub fn ba_scene_export_asset(scene: u64, frame: u32, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, frame.to_u64(), pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_EXPORT_ASSET, args) }
+}
+
+@export("ba_scene_open_native")
+pub fn ba_scene_open_native(path: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(path), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_OPEN_NATIVE, args) }
+}
+
+@export("ba_scene_info")
+pub fn ba_scene_info(scene: u64, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_INFO, args) }
+}
+
+@export("ba_scene_get_frame")
+pub fn ba_scene_get_frame(scene: u64, out_frame: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_mptr(out_frame)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_GET_FRAME, args) }
+}
+
+@export("ba_scene_set_frame_range")
+pub fn ba_scene_set_frame_range(scene: u64, start: i32, a_end: i32) -> i32 {
+    let args: [u64; 3] = [scene, start.to_u32().to_u64(), a_end.to_u32().to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_FRAME_RANGE, args) }
+}
+
+@export("ba_scene_set_fps")
+pub fn ba_scene_set_fps(scene: u64, fps: u32, fps_base: f32) -> i32 {
+    let args: [u64; 3] = [scene, fps.to_u64(), std.f32.to_bits(fps_base).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_FPS, args) }
+}
+
+@export("ba_scene_find_object")
+pub fn ba_scene_find_object(scene: u64, name: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(name), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FIND_OBJECT, args) }
+}
+
+@export("ba_scene_objects")
+pub fn ba_scene_objects(scene: u64, pattern: Option<std.ffi.Ptr<u8>>, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, pack_ptr(pattern), pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_OBJECTS, args) }
+}
+
+@export("ba_scene_selected")
+pub fn ba_scene_selected(scene: u64, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SELECTED, args) }
+}
+
+@export("ba_scene_set_selected")
+pub fn ba_scene_set_selected(scene: u64, ids: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, active_id: u32) -> i32 {
+    let args: [u64; 4] = [scene, pack_ptr(ids), count.to_u64(), active_id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_SELECTED, args) }
+}
+
+@export("ba_scene_find_collection")
+pub fn ba_scene_find_collection(scene: u64, name: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(name), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FIND_COLLECTION, args) }
+}
+
+@export("ba_scene_collections")
+pub fn ba_scene_collections(scene: u64, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_COLLECTIONS, args) }
+}
+
+@export("ba_collection_name")
+pub fn ba_collection_name(scene: u64, id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_COLLECTION_NAME, args) }
+}
+
+@export("ba_collection_objects")
+pub fn ba_collection_objects(scene: u64, id: u32, recursive: u32, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), recursive.to_u64(), pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_COLLECTION_OBJECTS, args) }
+}
+
+@export("ba_scene_materials")
+pub fn ba_scene_materials(scene: u64, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_MATERIALS, args) }
+}
+
+@export("ba_scene_lights")
+pub fn ba_scene_lights(scene: u64, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LIGHTS, args) }
+}
+
+@export("ba_scene_cameras")
+pub fn ba_scene_cameras(scene: u64, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CAMERAS, args) }
+}
+
+@export("ba_scene_link_asset")
+pub fn ba_scene_link_asset(scene: u64, blend_path: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, make_override: u32, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, pack_ptr(blend_path), pack_ptr(name), make_override.to_u64(), pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LINK_ASSET, args) }
+}
+
+@export("ba_object_name")
+pub fn ba_object_name(scene: u64, id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_NAME, args) }
+}
+
+@export("ba_object_kind")
+pub fn ba_object_kind(scene: u64, id: u32, out_kind: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_kind)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_KIND, args) }
+}
+
+@export("ba_object_bounds")
+pub fn ba_object_bounds(scene: u64, id: u32, evaluated: u32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), evaluated.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_BOUNDS, args) }
+}
+
+@export("ba_object_get_pos")
+pub fn ba_object_get_pos(scene: u64, id: u32, out_xyz: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_xyz)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_GET_POS, args) }
+}
+
+@export("ba_object_get_rot")
+pub fn ba_object_get_rot(scene: u64, id: u32, out_xyz: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_xyz)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_GET_ROT, args) }
+}
+
+@export("ba_object_get_scale")
+pub fn ba_object_get_scale(scene: u64, id: u32, out_xyz: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_xyz)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_GET_SCALE, args) }
+}
+
+@export("ba_object_move_by")
+pub fn ba_object_move_by(scene: u64, id: u32, dx: f32, dy: f32, dz: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), std.f32.to_bits(dx).to_u64(), std.f32.to_bits(dy).to_u64(), std.f32.to_bits(dz).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_MOVE_BY, args) }
+}
+
+@export("ba_object_rotate_by")
+pub fn ba_object_rotate_by(scene: u64, id: u32, drx: f32, dry: f32, drz: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), std.f32.to_bits(drx).to_u64(), std.f32.to_bits(dry).to_u64(), std.f32.to_bits(drz).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_ROTATE_BY, args) }
+}
+
+@export("ba_object_get_parent")
+pub fn ba_object_get_parent(scene: u64, id: u32, out_has_parent: Option<std.ffi.MutPtr<u8>>, out_parent_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), pack_mptr(out_has_parent), pack_mptr(out_parent_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_GET_PARENT, args) }
+}
+
+@export("ba_object_unparent")
+pub fn ba_object_unparent(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_UNPARENT, args) }
+}
+
+@export("ba_object_children")
+pub fn ba_object_children(scene: u64, id: u32, out_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_CHILDREN, args) }
+}
+
+@export("ba_object_duplicate")
+pub fn ba_object_duplicate(scene: u64, id: u32, new_name: Option<std.ffi.Ptr<u8>>, linked_data: u32, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_ptr(new_name), linked_data.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_DUPLICATE, args) }
+}
+
+@export("ba_object_delete")
+pub fn ba_object_delete(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_DELETE, args) }
+}
+
+@export("ba_object_set_hidden")
+pub fn ba_object_set_hidden(scene: u64, id: u32, hidden: u32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), hidden.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_SET_HIDDEN, args) }
+}
+
+@export("ba_object_is_hidden")
+pub fn ba_object_is_hidden(scene: u64, id: u32, out_hidden: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_hidden)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_IS_HIDDEN, args) }
+}
+
+@export("ba_object_place_on")
+pub fn ba_object_place_on(scene: u64, id: u32, target_id: u32, gap: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), target_id.to_u64(), std.f32.to_bits(gap).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_PLACE_ON, args) }
+}
+
+@export("ba_object_align_to")
+pub fn ba_object_align_to(scene: u64, id: u32, target_id: u32, axis_mask: u32, mode: u32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), target_id.to_u64(), axis_mask.to_u64(), mode.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_ALIGN_TO, args) }
+}
+
+@export("ba_object_material_slots")
+pub fn ba_object_material_slots(scene: u64, id: u32, out_mat_ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_mat_ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_MATERIAL_SLOTS, args) }
+}
+
+@export("ba_object_modifiers")
+pub fn ba_object_modifiers(scene: u64, id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_MODIFIERS, args) }
+}
+
+@export("ba_object_shape_keys")
+pub fn ba_object_shape_keys(scene: u64, id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_SHAPE_KEYS, args) }
+}
+
+@export("ba_object_attributes")
+pub fn ba_object_attributes(scene: u64, id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_ATTRIBUTES, args) }
+}
+
+@export("ba_mesh_join")
+pub fn ba_mesh_join(scene: u64, target_id: u32, other_ids: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 4] = [scene, target_id.to_u64(), pack_ptr(other_ids), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_JOIN, args) }
+}
+
+@export("ba_mesh_set_modifier_param")
+pub fn ba_mesh_set_modifier_param(scene: u64, id: u32, mod_name: Option<std.ffi.Ptr<u8>>, param_name: Option<std.ffi.Ptr<u8>>, value: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_ptr(mod_name), pack_ptr(param_name), std.f32.to_bits(value).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_MODIFIER_PARAM, args) }
+}
+
+@export("ba_mesh_remove_modifier")
+pub fn ba_mesh_remove_modifier(scene: u64, id: u32, mod_name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_ptr(mod_name)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_REMOVE_MODIFIER, args) }
+}
+
+@export("ba_mesh_apply_modifiers")
+pub fn ba_mesh_apply_modifiers(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_APPLY_MODIFIERS, args) }
+}
+
+@export("ba_mesh_set_shape_key_name")
+pub fn ba_mesh_set_shape_key_name(scene: u64, id: u32, key_name: Option<std.ffi.Ptr<u8>>, value: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), pack_ptr(key_name), std.f32.to_bits(value).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_SET_SHAPE_KEY_NAME, args) }
+}
+
+@export("ba_mesh_key_shape_key_name")
+pub fn ba_mesh_key_shape_key_name(scene: u64, id: u32, key_name: Option<std.ffi.Ptr<u8>>, frame: u32, value: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_ptr(key_name), frame.to_u64(), std.f32.to_bits(value).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_KEY_SHAPE_KEY_NAME, args) }
+}
+
+@export("ba_material_name")
+pub fn ba_material_name(scene: u64, mat_id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, mat_id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_NAME, args) }
+}
+
+@export("ba_material_set_float")
+pub fn ba_material_set_float(scene: u64, mat_id: u32, param: u32, value: f32) -> i32 {
+    let args: [u64; 4] = [scene, mat_id.to_u64(), param.to_u64(), std.f32.to_bits(value).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_SET_FLOAT, args) }
+}
+
+@export("ba_material_get_float")
+pub fn ba_material_get_float(scene: u64, mat_id: u32, param: u32, out_value: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, mat_id.to_u64(), param.to_u64(), pack_mptr(out_value)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_GET_FLOAT, args) }
+}
+
+@export("ba_material_set_color")
+pub fn ba_material_set_color(scene: u64, mat_id: u32, param: u32, r: f32, g: f32, b: f32, a: f32) -> i32 {
+    let args: [u64; 7] = [scene, mat_id.to_u64(), param.to_u64(), std.f32.to_bits(r).to_u64(), std.f32.to_bits(g).to_u64(), std.f32.to_bits(b).to_u64(), std.f32.to_bits(a).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_SET_COLOR, args) }
+}
+
+@export("ba_material_get_color")
+pub fn ba_material_get_color(scene: u64, mat_id: u32, param: u32, out_rgba: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, mat_id.to_u64(), param.to_u64(), pack_mptr(out_rgba)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MATERIAL_GET_COLOR, args) }
+}
+
+@export("ba_light_find")
+pub fn ba_light_find(scene: u64, name: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(name), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_FIND, args) }
+}
+
+@export("ba_light_name")
+pub fn ba_light_name(scene: u64, id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_NAME, args) }
+}
+
+@export("ba_light_as_object")
+pub fn ba_light_as_object(scene: u64, id: u32, out_obj_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_obj_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_AS_OBJECT, args) }
+}
+
+@export("ba_light_get_pos")
+pub fn ba_light_get_pos(scene: u64, id: u32, out_xyz: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_xyz)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_GET_POS, args) }
+}
+
+@export("ba_light_set_pos")
+pub fn ba_light_set_pos(scene: u64, id: u32, x: f32, y: f32, z: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), std.f32.to_bits(z).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_SET_POS, args) }
+}
+
+@export("ba_light_look_at")
+pub fn ba_light_look_at(scene: u64, id: u32, tx: f32, ty: f32, tz: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), std.f32.to_bits(tx).to_u64(), std.f32.to_bits(ty).to_u64(), std.f32.to_bits(tz).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_LOOK_AT, args) }
+}
+
+@export("ba_light_set_energy")
+pub fn ba_light_set_energy(scene: u64, id: u32, watts: f32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), std.f32.to_bits(watts).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_SET_ENERGY, args) }
+}
+
+@export("ba_light_get_energy")
+pub fn ba_light_get_energy(scene: u64, id: u32, out_watts: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_watts)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_GET_ENERGY, args) }
+}
+
+@export("ba_light_set_color")
+pub fn ba_light_set_color(scene: u64, id: u32, r: f32, g: f32, b: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), std.f32.to_bits(r).to_u64(), std.f32.to_bits(g).to_u64(), std.f32.to_bits(b).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_SET_COLOR, args) }
+}
+
+@export("ba_light_get_color")
+pub fn ba_light_get_color(scene: u64, id: u32, out_rgb: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_rgb)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_GET_COLOR, args) }
+}
+
+@export("ba_light_set_temperature")
+pub fn ba_light_set_temperature(scene: u64, id: u32, kelvin: f32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), std.f32.to_bits(kelvin).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_SET_TEMPERATURE, args) }
+}
+
+@export("ba_light_set_shadow")
+pub fn ba_light_set_shadow(scene: u64, id: u32, enabled: u32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), enabled.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LIGHT_SET_SHADOW, args) }
+}
+
+@export("ba_camera_find")
+pub fn ba_camera_find(scene: u64, name: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(name), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_FIND, args) }
+}
+
+@export("ba_camera_active")
+pub fn ba_camera_active(scene: u64, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_ACTIVE, args) }
+}
+
+@export("ba_camera_set_active")
+pub fn ba_camera_set_active(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_SET_ACTIVE, args) }
+}
+
+@export("ba_camera_add")
+pub fn ba_camera_add(scene: u64, name: Option<std.ffi.Ptr<u8>>, cam: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_ptr(name), pack_ptr(cam), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_ADD, args) }
+}
+
+@export("ba_camera_name")
+pub fn ba_camera_name(scene: u64, id: u32, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_NAME, args) }
+}
+
+@export("ba_camera_as_object")
+pub fn ba_camera_as_object(scene: u64, id: u32, out_obj_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_obj_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_AS_OBJECT, args) }
+}
+
+@export("ba_camera_get_pos")
+pub fn ba_camera_get_pos(scene: u64, id: u32, out_xyz: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_xyz)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_GET_POS, args) }
+}
+
+@export("ba_camera_set_pos")
+pub fn ba_camera_set_pos(scene: u64, id: u32, x: f32, y: f32, z: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), std.f32.to_bits(x).to_u64(), std.f32.to_bits(y).to_u64(), std.f32.to_bits(z).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_SET_POS, args) }
+}
+
+@export("ba_camera_look_at")
+pub fn ba_camera_look_at(scene: u64, id: u32, tx: f32, ty: f32, tz: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), std.f32.to_bits(tx).to_u64(), std.f32.to_bits(ty).to_u64(), std.f32.to_bits(tz).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_LOOK_AT, args) }
+}
+
+@export("ba_camera_set_lens")
+pub fn ba_camera_set_lens(scene: u64, id: u32, lens_mm: f32) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), std.f32.to_bits(lens_mm).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_SET_LENS, args) }
+}
+
+@export("ba_camera_get_lens")
+pub fn ba_camera_get_lens(scene: u64, id: u32, out_lens_mm: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_mptr(out_lens_mm)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_GET_LENS, args) }
+}
+
+@export("ba_camera_set_dof")
+pub fn ba_camera_set_dof(scene: u64, id: u32, focus_m: f32, fstop: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), std.f32.to_bits(focus_m).to_u64(), std.f32.to_bits(fstop).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_SET_DOF, args) }
+}
+
+@export("ba_camera_set_shift")
+pub fn ba_camera_set_shift(scene: u64, id: u32, shift_x: f32, shift_y: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), std.f32.to_bits(shift_x).to_u64(), std.f32.to_bits(shift_y).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_SET_SHIFT, args) }
+}
+
+@export("ba_camera_frame_object")
+pub fn ba_camera_frame_object(scene: u64, cam_id: u32, obj_id: u32, margin: f32) -> i32 {
+    let args: [u64; 4] = [scene, cam_id.to_u64(), obj_id.to_u64(), std.f32.to_bits(margin).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CAMERA_FRAME_OBJECT, args) }
+}
+
+@export("ba_scene_snow")
+pub fn ba_scene_snow(scene: u64, cfg: Option<std.ffi.Ptr<u8>>, materials: Option<std.ffi.Ptr<u8>>, material_count: std.ffi.CSize, solids: Option<std.ffi.Ptr<u8>>, solid_count: std.ffi.CSize, covers: Option<std.ffi.Ptr<u8>>, cover_count: std.ffi.CSize, receivers: Option<std.ffi.Ptr<u8>>, receiver_count: std.ffi.CSize, volumes: Option<std.ffi.Ptr<u8>>, volume_count: std.ffi.CSize, wind: Option<std.ffi.Ptr<u8>>, fall: Option<std.ffi.Ptr<u8>>, powder: Option<std.ffi.Ptr<u8>>, look: Option<std.ffi.Ptr<u8>>, cache_dir: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 18] = [scene, pack_ptr(cfg), pack_ptr(materials), material_count.to_u64(), pack_ptr(solids), solid_count.to_u64(), pack_ptr(covers), cover_count.to_u64(), pack_ptr(receivers), receiver_count.to_u64(), pack_ptr(volumes), volume_count.to_u64(), pack_ptr(wind), pack_ptr(fall), pack_ptr(powder), pack_ptr(look), pack_ptr(cache_dir), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW, args) }
+}
+
+@export("ba_scene_snow_stats")
+pub fn ba_scene_snow_stats(scene: u64, index: u32, stats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, index.to_u64(), pack_mptr(stats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW_STATS, args) }
+}
+
+@export("ba_scene_snow_contact")
+pub fn ba_scene_snow_contact(scene: u64, index: u32, solid: u32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, index.to_u64(), solid.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW_CONTACT, args) }
+}
+
+@export("ba_scene_snow_vertex_contact")
+pub fn ba_scene_snow_vertex_contact(scene: u64, index: u32, solid: u32, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, index.to_u64(), solid.to_u64(), pack_mptr(out), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW_VERTEX_CONTACT, args) }
+}
+
+@export("ba_scene_snow_apply_contact")
+pub fn ba_scene_snow_apply_contact(scene: u64, index: u32, frame: u32) -> i32 {
+    let args: [u64; 3] = [scene, index.to_u64(), frame.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW_APPLY_CONTACT, args) }
+}
+
+@export("ba_scene_snow_look")
+pub fn ba_scene_snow_look(scene: u64, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW_LOOK, args) }
+}
+
+@export("ba_snow_material")
+pub fn ba_snow_material(name: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(name), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SNOW_MATERIAL, args) }
+}
+
+@export("ba_scene_couple_snow_liquid")
+pub fn ba_scene_couple_snow_liquid(scene: u64, cfg: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(cfg)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_COUPLE_SNOW_LIQUID, args) }
+}
+
+@export("ba_scene_bake_ex")
+pub fn ba_scene_bake_ex(scene: u64, target_id: u32, source_ids: Option<std.ffi.Ptr<u8>>, source_count: std.ffi.CSize, opts_json: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, target_id.to_u64(), pack_ptr(source_ids), source_count.to_u64(), pack_ptr(opts_json)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_BAKE_EX, args) }
+}
+
+@export("ba_mesh_uv_layers")
+pub fn ba_mesh_uv_layers(scene: u64, id: u32, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_UV_LAYERS, args) }
+}
+
+@export("ba_mesh_uv_add")
+pub fn ba_mesh_uv_add(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_ptr(name)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_UV_ADD, args) }
+}
+
+@export("ba_mesh_uv_remove")
+pub fn ba_mesh_uv_remove(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_ptr(name)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_UV_REMOVE, args) }
+}
+
+@export("ba_mesh_uv_set_active")
+pub fn ba_mesh_uv_set_active(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, set_render: u32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), pack_ptr(name), set_render.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_UV_SET_ACTIVE, args) }
+}
+
+@export("ba_mesh_uv_smart_project")
+pub fn ba_mesh_uv_smart_project(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, angle_deg: f32, island_margin: f32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_ptr(name), std.f32.to_bits(angle_deg).to_u64(), std.f32.to_bits(island_margin).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_UV_SMART_PROJECT, args) }
+}
+
+@export("ba_mesh_uv_lightmap_pack")
+pub fn ba_mesh_uv_lightmap_pack(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, margin: f32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), pack_ptr(name), std.f32.to_bits(margin).to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_UV_LIGHTMAP_PACK, args) }
+}
+
+@export("ba_mesh_attr_names")
+pub fn ba_mesh_attr_names(scene: u64, id: u32, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ATTR_NAMES, args) }
+}
+
+@export("ba_mesh_attr_add")
+pub fn ba_mesh_attr_add(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, domain: u32, kind: u32) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_ptr(name), domain.to_u64(), kind.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ATTR_ADD, args) }
+}
+
+@export("ba_mesh_attr_remove")
+pub fn ba_mesh_attr_remove(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_ptr(name)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ATTR_REMOVE, args) }
+}
+
+@export("ba_mesh_attr_set_colors")
+pub fn ba_mesh_attr_set_colors(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, domain: u32, rgba: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), pack_ptr(name), domain.to_u64(), pack_ptr(rgba), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ATTR_SET_COLORS, args) }
+}
+
+@export("ba_mesh_attr_read_colors")
+pub fn ba_mesh_attr_read_colors(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, out_rgba: Option<std.ffi.MutPtr<u8>>, cap_floats: std.ffi.CSize, out_floats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, id.to_u64(), pack_ptr(name), pack_mptr(out_rgba), cap_floats.to_u64(), pack_mptr(out_floats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_ATTR_READ_COLORS, args) }
+}
+
+@export("ba_mesh_read")
+pub fn ba_mesh_read(scene: u64, id: u32, evaluated: u32, info: Option<std.ffi.MutPtr<u8>>, positions: Option<std.ffi.MutPtr<u8>>, uvs: Option<std.ffi.MutPtr<u8>>, face_offsets: Option<std.ffi.MutPtr<u8>>, corner_points: Option<std.ffi.MutPtr<u8>>, face_materials: Option<std.ffi.MutPtr<u8>>, face_flat: Option<std.ffi.MutPtr<u8>>, triangles: Option<std.ffi.MutPtr<u8>>, triangle_faces: Option<std.ffi.MutPtr<u8>>, sharp_edges: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 13] = [scene, id.to_u64(), evaluated.to_u64(), pack_mptr(info), pack_mptr(positions), pack_mptr(uvs), pack_mptr(face_offsets), pack_mptr(corner_points), pack_mptr(face_materials), pack_mptr(face_flat), pack_mptr(triangles), pack_mptr(triangle_faces), pack_mptr(sharp_edges)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_MESH_READ, args) }
+}
+
+@export("ba_object_set_material_slot")
+pub fn ba_object_set_material_slot(scene: u64, id: u32, slot: u32, mat_id: u32) -> i32 {
+    let args: [u64; 4] = [scene, id.to_u64(), slot.to_u64(), mat_id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_SET_MATERIAL_SLOT, args) }
+}
+
+@export("ba_object_clear_materials")
+pub fn ba_object_clear_materials(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_CLEAR_MATERIALS, args) }
+}
+
+@export("ba_image_save_ex")
+pub fn ba_image_save_ex(scene: u64, id: u32, path: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, id.to_u64(), pack_ptr(path)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_SAVE_EX, args) }
+}
+
+@export("ba_image_pack")
+pub fn ba_image_pack(scene: u64, id: u32) -> i32 {
+    let args: [u64; 2] = [scene, id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_IMAGE_PACK, args) }
+}
+
+@export("ba_scene_save_blend_ex")
+pub fn ba_scene_save_blend_ex(scene: u64, path: Option<std.ffi.Ptr<u8>>, relative_remap: u32, autopack: u32, compress: u32, a_copy: u32) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(path), relative_remap.to_u64(), autopack.to_u64(), compress.to_u64(), a_copy.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SAVE_BLEND_EX, args) }
+}
+
+@export("ba_scene_export_asset_ex")
+pub fn ba_scene_export_asset_ex(scene: u64, path: Option<std.ffi.Ptr<u8>>, opts_json: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(path), pack_ptr(opts_json)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_EXPORT_ASSET_EX, args) }
+}
+
+@export("ba_scene_purge_orphans")
+pub fn ba_scene_purge_orphans(scene: u64, out_removed: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_mptr(out_removed)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_PURGE_ORPHANS, args) }
+}
+
+@export("ba_object_poly_count")
+pub fn ba_object_poly_count(scene: u64, id: u32, out_verts: Option<std.ffi.MutPtr<u8>>, out_faces: Option<std.ffi.MutPtr<u8>>, out_tris: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_mptr(out_verts), pack_mptr(out_faces), pack_mptr(out_tris)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_POLY_COUNT, args) }
+}
+
+@export("ba_scene_snow_materialize")
+pub fn ba_scene_snow_materialize(scene: u64, snow_index: u32, frame: u32, name: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, snow_index.to_u64(), frame.to_u64(), pack_ptr(name), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW_MATERIALIZE, args) }
+}
+
+@export("ba_scene_snow_bake_maps")
+pub fn ba_scene_snow_bake_maps(scene: u64, snow_index: u32, frame: u32, opts_json: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, snow_index.to_u64(), frame.to_u64(), pack_ptr(opts_json)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SNOW_BAKE_MAPS, args) }
+}
+
+@export("ba_scene_find_image")
+pub fn ba_scene_find_image(scene: u64, name: Option<std.ffi.Ptr<u8>>, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(name), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FIND_IMAGE, args) }
+}
+
+@export("ba_host_arg_count")
+pub fn ba_host_arg_count(out_count: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 1] = [pack_mptr(out_count)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_HOST_ARG_COUNT, args) }
+}
+
+@export("ba_host_arg_get")
+pub fn ba_host_arg_get(key: Option<std.ffi.Ptr<u8>>, out_buf: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>, out_found: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [pack_ptr(key), pack_mptr(out_buf), cap.to_u64(), pack_mptr(out_len), pack_mptr(out_found)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_HOST_ARG_GET, args) }
+}
+
+@export("ba_host_arg_at")
+pub fn ba_host_arg_at(index: u32, out_key: Option<std.ffi.MutPtr<u8>>, key_cap: std.ffi.CSize, out_key_len: Option<std.ffi.MutPtr<u8>>, out_val: Option<std.ffi.MutPtr<u8>>, val_cap: std.ffi.CSize, out_val_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [index.to_u64(), pack_mptr(out_key), key_cap.to_u64(), pack_mptr(out_key_len), pack_mptr(out_val), val_cap.to_u64(), pack_mptr(out_val_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_HOST_ARG_AT, args) }
+}
+
+@export("ba_scene_set_render_engine")
+pub fn ba_scene_set_render_engine(scene: u64, engine_name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(engine_name)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_SET_RENDER_ENGINE, args) }
+}
+
+@export("ba_scene_garments")
+pub fn ba_scene_garments(scene: u64, cfg: Option<std.ffi.Ptr<u8>>, garments: Option<std.ffi.Ptr<u8>>, garment_count: std.ffi.CSize, materials: Option<std.ffi.Ptr<u8>>, material_count: std.ffi.CSize, zones: Option<std.ffi.Ptr<u8>>, zone_count: std.ffi.CSize, seams: Option<std.ffi.Ptr<u8>>, seam_count: std.ffi.CSize, creases: Option<std.ffi.Ptr<u8>>, crease_count: std.ffi.CSize, chambers: Option<std.ffi.Ptr<u8>>, chamber_count: std.ffi.CSize, bodies: Option<std.ffi.Ptr<u8>>, body_count: std.ffi.CSize, wind: Option<std.ffi.Ptr<u8>>, weights: Option<std.ffi.Ptr<u8>>, weight_count: std.ffi.CSize, indices: Option<std.ffi.Ptr<u8>>, index_count: std.ffi.CSize, names: Option<std.ffi.Ptr<u8>>, cache_dir: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 24] = [scene, pack_ptr(cfg), pack_ptr(garments), garment_count.to_u64(), pack_ptr(materials), material_count.to_u64(), pack_ptr(zones), zone_count.to_u64(), pack_ptr(seams), seam_count.to_u64(), pack_ptr(creases), crease_count.to_u64(), pack_ptr(chambers), chamber_count.to_u64(), pack_ptr(bodies), body_count.to_u64(), pack_ptr(wind), pack_ptr(weights), weight_count.to_u64(), pack_ptr(indices), index_count.to_u64(), pack_ptr(names), pack_ptr(cache_dir), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_GARMENTS, args) }
+}
+
+@export("ba_scene_garments_ex")
+pub fn ba_scene_garments_ex(scene: u64, cfg: Option<std.ffi.Ptr<u8>>, garments: Option<std.ffi.Ptr<u8>>, garment_count: std.ffi.CSize, materials: Option<std.ffi.Ptr<u8>>, material_count: std.ffi.CSize, zones: Option<std.ffi.Ptr<u8>>, zone_count: std.ffi.CSize, seams: Option<std.ffi.Ptr<u8>>, seam_count: std.ffi.CSize, creases: Option<std.ffi.Ptr<u8>>, crease_count: std.ffi.CSize, chambers: Option<std.ffi.Ptr<u8>>, chamber_count: std.ffi.CSize, bodies: Option<std.ffi.Ptr<u8>>, body_count: std.ffi.CSize, attachments: Option<std.ffi.Ptr<u8>>, attachment_count: std.ffi.CSize, ties: Option<std.ffi.Ptr<u8>>, tie_count: std.ffi.CSize, disabled_collisions: Option<std.ffi.Ptr<u8>>, disabled_collision_count: std.ffi.CSize, wind: Option<std.ffi.Ptr<u8>>, weights: Option<std.ffi.Ptr<u8>>, weight_count: std.ffi.CSize, indices: Option<std.ffi.Ptr<u8>>, index_count: std.ffi.CSize, names: Option<std.ffi.Ptr<u8>>, cache_dir: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 30] = [scene, pack_ptr(cfg), pack_ptr(garments), garment_count.to_u64(), pack_ptr(materials), material_count.to_u64(), pack_ptr(zones), zone_count.to_u64(), pack_ptr(seams), seam_count.to_u64(), pack_ptr(creases), crease_count.to_u64(), pack_ptr(chambers), chamber_count.to_u64(), pack_ptr(bodies), body_count.to_u64(), pack_ptr(attachments), attachment_count.to_u64(), pack_ptr(ties), tie_count.to_u64(), pack_ptr(disabled_collisions), disabled_collision_count.to_u64(), pack_ptr(wind), pack_ptr(weights), weight_count.to_u64(), pack_ptr(indices), index_count.to_u64(), pack_ptr(names), pack_ptr(cache_dir), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_GARMENTS_EX, args) }
+}
+
+@export("ba_scene_garment_stats")
+pub fn ba_scene_garment_stats(scene: u64, index: u32, stats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, index.to_u64(), pack_mptr(stats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_GARMENT_STATS, args) }
+}
+
+@export("ba_garment_material")
+pub fn ba_garment_material(name: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(name), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_GARMENT_MATERIAL, args) }
+}
+
+@export("ba_soft_step_raw")
+pub fn ba_soft_step_raw(input: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(input), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SOFT_STEP_RAW, args) }
+}
+
+@export("ba_soft_layer_raw")
+pub fn ba_soft_layer_raw(cells: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, loads: Option<std.ffi.Ptr<u8>>, samples: std.ffi.CSize, force_cpu: u32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [pack_ptr(cells), count.to_u64(), pack_ptr(loads), samples.to_u64(), force_cpu.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SOFT_LAYER_RAW, args) }
+}
+
+@export("ba_soft_skin_raw")
+pub fn ba_soft_skin_raw(points: Option<std.ffi.MutPtr<u8>>, count: std.ffi.CSize, faces: Option<std.ffi.Ptr<u8>>, triangles: std.ffi.CSize, constraints: Option<std.ffi.Ptr<u8>>, capsules: Option<std.ffi.Ptr<u8>>, obstacles: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [pack_mptr(points), count.to_u64(), pack_ptr(faces), triangles.to_u64(), pack_ptr(constraints), pack_ptr(capsules), obstacles.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SOFT_SKIN_RAW, args) }
+}
+
+@export("ba_scene_hair_groom")
+pub fn ba_scene_hair_groom(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, skin_mesh_id: u32, spheres: Option<std.ffi.Ptr<u8>>, sphere_count: std.ffi.CSize, capsules: Option<std.ffi.Ptr<u8>>, capsule_count: std.ffi.CSize, collider_meshes: Option<std.ffi.Ptr<u8>>, mesh_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 10] = [scene, id.to_u64(), pack_ptr(cfg), skin_mesh_id.to_u64(), pack_ptr(spheres), sphere_count.to_u64(), pack_ptr(capsules), capsule_count.to_u64(), pack_ptr(collider_meshes), mesh_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_HAIR_GROOM, args) }
+}
+
+@export("ba_scene_hair_settle")
+pub fn ba_scene_hair_settle(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, skin_mesh_id: u32, spheres: Option<std.ffi.Ptr<u8>>, sphere_count: std.ffi.CSize, capsules: Option<std.ffi.Ptr<u8>>, capsule_count: std.ffi.CSize, collider_meshes: Option<std.ffi.Ptr<u8>>, mesh_count: std.ffi.CSize, out_stats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 11] = [scene, id.to_u64(), pack_ptr(cfg), skin_mesh_id.to_u64(), pack_ptr(spheres), sphere_count.to_u64(), pack_ptr(capsules), capsule_count.to_u64(), pack_ptr(collider_meshes), mesh_count.to_u64(), pack_mptr(out_stats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_HAIR_SETTLE, args) }
+}
+
+@export("ba_scene_fur_children")
+pub fn ba_scene_fur_children(scene: u64, guides_id: u32, skin_mesh_id: u32, material_id: u32, name: Option<std.ffi.Ptr<u8>>, layers: Option<std.ffi.Ptr<u8>>, layer_count: std.ffi.CSize, density_weights: Option<std.ffi.Ptr<u8>>, density_count: std.ffi.CSize, part_ids: Option<std.ffi.Ptr<u8>>, part_count: std.ffi.CSize, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 12] = [scene, guides_id.to_u64(), skin_mesh_id.to_u64(), material_id.to_u64(), pack_ptr(name), pack_ptr(layers), layer_count.to_u64(), pack_ptr(density_weights), density_count.to_u64(), pack_ptr(part_ids), part_count.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_FUR_CHILDREN, args) }
+}
+
+@export("ba_scene_hair_groom_ex")
+pub fn ba_scene_hair_groom_ex(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, skin_mesh_id: u32, spheres: Option<std.ffi.Ptr<u8>>, sphere_count: std.ffi.CSize, capsules: Option<std.ffi.Ptr<u8>>, capsule_count: std.ffi.CSize, collider_meshes: Option<std.ffi.Ptr<u8>>, mesh_count: std.ffi.CSize, initial_positions: Option<std.ffi.Ptr<u8>>, initial_point_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 12] = [scene, id.to_u64(), pack_ptr(cfg), skin_mesh_id.to_u64(), pack_ptr(spheres), sphere_count.to_u64(), pack_ptr(capsules), capsule_count.to_u64(), pack_ptr(collider_meshes), mesh_count.to_u64(), pack_ptr(initial_positions), initial_point_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_HAIR_GROOM_EX, args) }
+}
+
+@export("ba_scene_hair_settle_ex")
+pub fn ba_scene_hair_settle_ex(scene: u64, id: u32, cfg: Option<std.ffi.Ptr<u8>>, skin_mesh_id: u32, spheres: Option<std.ffi.Ptr<u8>>, sphere_count: std.ffi.CSize, capsules: Option<std.ffi.Ptr<u8>>, capsule_count: std.ffi.CSize, collider_meshes: Option<std.ffi.Ptr<u8>>, mesh_count: std.ffi.CSize, initial_positions: Option<std.ffi.Ptr<u8>>, initial_point_count: std.ffi.CSize, out_stats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 13] = [scene, id.to_u64(), pack_ptr(cfg), skin_mesh_id.to_u64(), pack_ptr(spheres), sphere_count.to_u64(), pack_ptr(capsules), capsule_count.to_u64(), pack_ptr(collider_meshes), mesh_count.to_u64(), pack_ptr(initial_positions), initial_point_count.to_u64(), pack_mptr(out_stats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_HAIR_SETTLE_EX, args) }
+}
+
+@export("ba_hair_settle_raw")
+pub fn ba_hair_settle_raw(cfg: Option<std.ffi.Ptr<u8>>, input: Option<std.ffi.Ptr<u8>>, out_positions: Option<std.ffi.MutPtr<u8>>, out_stats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [pack_ptr(cfg), pack_ptr(input), pack_mptr(out_positions), pack_mptr(out_stats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_HAIR_SETTLE_RAW, args) }
+}
+
+@export("ba_hair_step_raw")
+pub fn ba_hair_step_raw(cfg: Option<std.ffi.Ptr<u8>>, input: Option<std.ffi.Ptr<u8>>, out_positions: Option<std.ffi.MutPtr<u8>>, out_velocities: Option<std.ffi.MutPtr<u8>>, out_stats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [pack_ptr(cfg), pack_ptr(input), pack_mptr(out_positions), pack_mptr(out_velocities), pack_mptr(out_stats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_HAIR_STEP_RAW, args) }
+}
+
+@export("ba_fur_children_raw")
+pub fn ba_fur_children_raw(input: Option<std.ffi.Ptr<u8>>, skin_uvs: Option<std.ffi.Ptr<u8>>, layers: Option<std.ffi.Ptr<u8>>, layer_count: std.ffi.CSize, density_weights: Option<std.ffi.Ptr<u8>>, density_count: std.ffi.CSize, part_ids: Option<std.ffi.Ptr<u8>>, part_count: std.ffi.CSize, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 9] = [pack_ptr(input), pack_ptr(skin_uvs), pack_ptr(layers), layer_count.to_u64(), pack_ptr(density_weights), density_count.to_u64(), pack_ptr(part_ids), part_count.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_FUR_CHILDREN_RAW, args) }
+}
+
+@export("ba_fur_children_raw_free")
+pub fn ba_fur_children_raw_free(out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 1] = [pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_FUR_CHILDREN_RAW_FREE, args) }
+}
+
+@export("ba_cloth_settle_raw")
+pub fn ba_cloth_settle_raw(input: Option<std.ffi.Ptr<u8>>, out_positions: Option<std.ffi.MutPtr<u8>>, out_folds: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [pack_ptr(input), pack_mptr(out_positions), pack_mptr(out_folds)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CLOTH_SETTLE_RAW, args) }
+}
+
+@export("ba_cloth_folds_raw")
+pub fn ba_cloth_folds_raw(rest_pos: Option<std.ffi.Ptr<u8>>, posed_pos: Option<std.ffi.Ptr<u8>>, vert_count: std.ffi.CSize, tris: Option<std.ffi.Ptr<u8>>, tri_count: std.ffi.CSize, hinges: Option<std.ffi.Ptr<u8>>, hinge_count: std.ffi.CSize, out_pos: Option<std.ffi.MutPtr<u8>>, out_slack: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 9] = [pack_ptr(rest_pos), pack_ptr(posed_pos), vert_count.to_u64(), pack_ptr(tris), tri_count.to_u64(), pack_ptr(hinges), hinge_count.to_u64(), pack_mptr(out_pos), pack_mptr(out_slack)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CLOTH_FOLDS_RAW, args) }
+}
+
+@export("ba_hair_clamp_raw")
+pub fn ba_hair_clamp_raw(offsets: Option<std.ffi.Ptr<u8>>, strand_count: std.ffi.CSize, positions: Option<std.ffi.Ptr<u8>>, radii: Option<std.ffi.Ptr<u8>>, point_count: std.ffi.CSize, skin_verts: Option<std.ffi.Ptr<u8>>, skin_vert_count: std.ffi.CSize, skin_tris: Option<std.ffi.Ptr<u8>>, skin_tri_count: std.ffi.CSize, clearance: f32, max_depth: f32, flags: u32, out_positions: Option<std.ffi.MutPtr<u8>>, out_lifted: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 14] = [pack_ptr(offsets), strand_count.to_u64(), pack_ptr(positions), pack_ptr(radii), point_count.to_u64(), pack_ptr(skin_verts), skin_vert_count.to_u64(), pack_ptr(skin_tris), skin_tri_count.to_u64(), std.f32.to_bits(clearance).to_u64(), std.f32.to_bits(max_depth).to_u64(), flags.to_u64(), pack_mptr(out_positions), pack_mptr(out_lifted)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_HAIR_CLAMP_RAW, args) }
+}
+
+@export("ba_scene_curves_uv")
+pub fn ba_scene_curves_uv(scene: u64, name: Option<std.ffi.Ptr<u8>>, mat: u32, xyz: Option<std.ffi.Ptr<u8>>, radius: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, offsets: Option<std.ffi.Ptr<u8>>, strands: std.ffi.CSize, surface_uv: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 10] = [scene, pack_ptr(name), mat.to_u64(), pack_ptr(xyz), pack_ptr(radius), count.to_u64(), pack_ptr(offsets), strands.to_u64(), pack_ptr(surface_uv), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CURVES_UV, args) }
+}
+
+@export("ba_curves_update")
+pub fn ba_curves_update(scene: u64, id: u32, xyz: Option<std.ffi.Ptr<u8>>, radius: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 5] = [scene, id.to_u64(), pack_ptr(xyz), pack_ptr(radius), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CURVES_UPDATE, args) }
+}
+
+@export("ba_curves_set_attribute")
+pub fn ba_curves_set_attribute(scene: u64, id: u32, name: Option<std.ffi.Ptr<u8>>, domain: u32, components: u32, data: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [scene, id.to_u64(), pack_ptr(name), domain.to_u64(), components.to_u64(), pack_ptr(data), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_CURVES_SET_ATTRIBUTE, args) }
+}
+
+@export("ba_scene_curves_shape")
+pub fn ba_scene_curves_shape(scene: u64, shape: u32, subdivisions: u32) -> i32 {
+    let args: [u64; 3] = [scene, shape.to_u64(), subdivisions.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_CURVES_SHAPE, args) }
+}
+
+@export("ba_actor_bind")
+pub fn ba_actor_bind(scene: u64, entity: Option<std.ffi.Ptr<u8>>, eval_id: Option<std.ffi.Ptr<u8>>, state: Option<std.ffi.Ptr<u8>>, state_len: std.ffi.CSize, object: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(entity), pack_ptr(eval_id), pack_ptr(state), state_len.to_u64(), pack_mptr(object)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_BIND, args) }
+}
+
+@export("ba_actor_unbind")
+pub fn ba_actor_unbind(scene: u64, entity: Option<std.ffi.Ptr<u8>>, keep_parts: u32) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(entity), keep_parts.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_UNBIND, args) }
+}
+
+@export("ba_actor_update")
+pub fn ba_actor_update(scene: u64, entity: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(entity)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_UPDATE, args) }
+}
+
+@export("ba_actor_parts")
+pub fn ba_actor_parts(scene: u64, entity: Option<std.ffi.Ptr<u8>>, ids: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, pack_ptr(entity), pack_mptr(ids), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_PARTS, args) }
+}
+
+@export("ba_actor_part")
+pub fn ba_actor_part(scene: u64, entity: Option<std.ffi.Ptr<u8>>, part: Option<std.ffi.Ptr<u8>>, id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_ptr(entity), pack_ptr(part), pack_mptr(id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_PART, args) }
+}
+
+@export("ba_actor_eval")
+pub fn ba_actor_eval(scene: u64, entity: Option<std.ffi.Ptr<u8>>, frame: f32, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(entity), std.f32.to_bits(frame).to_u64(), pack_mptr(out), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_EVAL, args) }
+}
+
+@export("ba_actor_channel_set")
+pub fn ba_actor_channel_set(scene: u64, entity: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, kind: u32, v: Option<std.ffi.Ptr<u8>>, id: u32) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(entity), pack_ptr(name), kind.to_u64(), pack_ptr(v), id.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_CHANNEL_SET, args) }
+}
+
+@export("ba_actor_channel_keys")
+pub fn ba_actor_channel_keys(scene: u64, entity: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, kind: u32, frames: Option<std.ffi.Ptr<u8>>, values: Option<std.ffi.Ptr<u8>>, ids: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, interpolation: u32) -> i32 {
+    let args: [u64; 9] = [scene, pack_ptr(entity), pack_ptr(name), kind.to_u64(), pack_ptr(frames), pack_ptr(values), pack_ptr(ids), count.to_u64(), interpolation.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_CHANNEL_KEYS, args) }
+}
+
+@export("ba_actor_channel_get")
+pub fn ba_actor_channel_get(scene: u64, entity: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>, frame: f32, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, pack_ptr(entity), pack_ptr(name), std.f32.to_bits(frame).to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_CHANNEL_GET, args) }
+}
+
+@export("ba_actor_channel_clear")
+pub fn ba_actor_channel_clear(scene: u64, entity: Option<std.ffi.Ptr<u8>>, name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(entity), pack_ptr(name)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_CHANNEL_CLEAR, args) }
+}
+
+@export("ba_ext_root")
+pub fn ba_ext_root(ext_id: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [pack_ptr(ext_id), pack_mptr(out), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_ROOT, args) }
+}
+
+@export("ba_ext_library")
+pub fn ba_ext_library(library_id: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [pack_ptr(library_id), pack_mptr(out), cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_LIBRARY, args) }
+}
+
+@export("ba_actor_apply")
+pub fn ba_actor_apply(scene: u64, entity: Option<std.ffi.Ptr<u8>>, library_id: Option<std.ffi.Ptr<u8>>, item_id: Option<std.ffi.Ptr<u8>>, frame: f32, flags: u32) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(entity), pack_ptr(library_id), pack_ptr(item_id), std.f32.to_bits(frame).to_u64(), flags.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_APPLY, args) }
+}
+
+@export("ba_actor_bake")
+pub fn ba_actor_bake(scene: u64, entity: Option<std.ffi.Ptr<u8>>, options: Option<std.ffi.Ptr<u8>>, path_opt: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, pack_ptr(entity), pack_ptr(options), pack_ptr(path_opt)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_BAKE, args) }
+}
+
+@export("ba_actor_bake_clear")
+pub fn ba_actor_bake_clear(scene: u64, entity: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 2] = [scene, pack_ptr(entity)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_BAKE_CLEAR, args) }
+}
+
+@export("ba_actor_bake_info")
+pub fn ba_actor_bake_info(scene: u64, entity: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 3] = [scene, pack_ptr(entity), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ACTOR_BAKE_INFO, args) }
+}
+
+@export("ba_links_new")
+pub fn ba_links_new(nodes: Option<std.ffi.Ptr<u8>>, node_count: std.ffi.CSize, rods: Option<std.ffi.Ptr<u8>>, rod_count: std.ffi.CSize, bodies: Option<std.ffi.Ptr<u8>>, body_count: std.ffi.CSize, body_points: Option<std.ffi.Ptr<u8>>, body_point_count: std.ffi.CSize, joints: Option<std.ffi.Ptr<u8>>, joint_count: std.ffi.CSize, colliders: Option<std.ffi.Ptr<u8>>, collider_count: std.ffi.CSize, triangles: Option<std.ffi.Ptr<u8>>, triangle_count: std.ffi.CSize, face_groups: Option<std.ffi.Ptr<u8>>, face_group_count: std.ffi.CSize, out: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 17] = [pack_ptr(nodes), node_count.to_u64(), pack_ptr(rods), rod_count.to_u64(), pack_ptr(bodies), body_count.to_u64(), pack_ptr(body_points), body_point_count.to_u64(), pack_ptr(joints), joint_count.to_u64(), pack_ptr(colliders), collider_count.to_u64(), pack_ptr(triangles), triangle_count.to_u64(), pack_ptr(face_groups), face_group_count.to_u64(), pack_mptr(out)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LINKS_NEW, args) }
+}
+
+@export("ba_links_pose")
+pub fn ba_links_pose(links: u64, nodes: Option<std.ffi.Ptr<u8>>, node_count: std.ffi.CSize, poses: Option<std.ffi.Ptr<u8>>, pose_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 5] = [links, pack_ptr(nodes), node_count.to_u64(), pack_ptr(poses), pose_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LINKS_POSE, args) }
+}
+
+@export("ba_links_speed")
+pub fn ba_links_speed(links: u64, speeds: Option<std.ffi.Ptr<u8>>, body_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 3] = [links, pack_ptr(speeds), body_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LINKS_SPEED, args) }
+}
+
+@export("ba_links_pairs")
+pub fn ba_links_pairs(links: u64, pairs: Option<std.ffi.Ptr<u8>>, pair_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 3] = [links, pack_ptr(pairs), pair_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LINKS_PAIRS, args) }
+}
+
+@export("ba_links_step")
+pub fn ba_links_step(links: u64, step: Option<std.ffi.Ptr<u8>>, vertices: Option<std.ffi.Ptr<u8>>, vertex_count: std.ffi.CSize, targets: Option<std.ffi.Ptr<u8>>, target_count: std.ffi.CSize, stats: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [links, pack_ptr(step), pack_ptr(vertices), vertex_count.to_u64(), pack_ptr(targets), target_count.to_u64(), pack_mptr(stats)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LINKS_STEP, args) }
+}
+
+@export("ba_links_read")
+pub fn ba_links_read(links: u64, nodes: Option<std.ffi.MutPtr<u8>>, node_count: std.ffi.CSize, node_quats: Option<std.ffi.MutPtr<u8>>, quat_count: std.ffi.CSize, poses: Option<std.ffi.MutPtr<u8>>, pose_count: std.ffi.CSize) -> i32 {
+    let args: [u64; 7] = [links, pack_mptr(nodes), node_count.to_u64(), pack_mptr(node_quats), quat_count.to_u64(), pack_mptr(poses), pose_count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LINKS_READ, args) }
+}
+
+@export("ba_links_free")
+pub fn ba_links_free(links: u64) -> i32 {
+    let args: [u64; 1] = [links]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_LINKS_FREE, args) }
+}
+
+@export("ba_ext_discover")
+pub fn ba_ext_discover(search_dirs_opt: Option<std.ffi.Ptr<u8>>, out_count: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 2] = [pack_ptr(search_dirs_opt), pack_mptr(out_count)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_DISCOVER, args) }
+}
+
+@export("ba_ext_load")
+pub fn ba_ext_load(manifest_or_lib_path: Option<std.ffi.Ptr<u8>>, out_id_buf: Option<std.ffi.MutPtr<u8>>, out_id_cap: std.ffi.CSize, out_id_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 4] = [pack_ptr(manifest_or_lib_path), pack_mptr(out_id_buf), out_id_cap.to_u64(), pack_mptr(out_id_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_LOAD, args) }
+}
+
+@export("ba_ext_call")
+pub fn ba_ext_call(scene: u64, op_name: Option<std.ffi.Ptr<u8>>, req_ptr: Option<std.ffi.Ptr<u8>>, req_len: std.ffi.CSize, out_ptr: Option<std.ffi.MutPtr<u8>>, out_cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [scene, pack_ptr(op_name), pack_ptr(req_ptr), req_len.to_u64(), pack_mptr(out_ptr), out_cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_CALL, args) }
+}
+
+@export("ba_ext_state_get")
+pub fn ba_ext_state_get(scene: u64, entity_name: Option<std.ffi.Ptr<u8>>, slot_id: Option<std.ffi.Ptr<u8>>, out_ptr: Option<std.ffi.MutPtr<u8>>, out_cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(entity_name), pack_ptr(slot_id), pack_mptr(out_ptr), out_cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_STATE_GET, args) }
+}
+
+@export("ba_ext_state_set")
+pub fn ba_ext_state_set(scene: u64, entity_name: Option<std.ffi.Ptr<u8>>, slot_id: Option<std.ffi.Ptr<u8>>, bytes_ptr: Option<std.ffi.Ptr<u8>>, bytes_len: std.ffi.CSize) -> i32 {
+    let args: [u64; 5] = [scene, pack_ptr(entity_name), pack_ptr(slot_id), pack_ptr(bytes_ptr), bytes_len.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_STATE_SET, args) }
+}
+
+@export("ba_ext_eval")
+pub fn ba_ext_eval(eval_id: Option<std.ffi.Ptr<u8>>, slot_ptr: Option<std.ffi.Ptr<u8>>, slot_len: std.ffi.CSize, frame: f32, inputs_ptr: Option<std.ffi.Ptr<u8>>, inputs_len: std.ffi.CSize, out_ptr: Option<std.ffi.MutPtr<u8>>, out_cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 9] = [pack_ptr(eval_id), pack_ptr(slot_ptr), slot_len.to_u64(), std.f32.to_bits(frame).to_u64(), pack_ptr(inputs_ptr), inputs_len.to_u64(), pack_mptr(out_ptr), out_cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_EVAL, args) }
+}
+
+@export("ba_ext_panel")
+pub fn ba_ext_panel(panel_id: Option<std.ffi.Ptr<u8>>, slot_ptr: Option<std.ffi.Ptr<u8>>, slot_len: std.ffi.CSize, out_ptr: Option<std.ffi.MutPtr<u8>>, out_cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [pack_ptr(panel_id), pack_ptr(slot_ptr), slot_len.to_u64(), pack_mptr(out_ptr), out_cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_PANEL, args) }
+}
+
+@export("ba_ext_overlay")
+pub fn ba_ext_overlay(overlay_id: Option<std.ffi.Ptr<u8>>, slot_ptr: Option<std.ffi.Ptr<u8>>, slot_len: std.ffi.CSize, frame: f32, out_ptr: Option<std.ffi.MutPtr<u8>>, out_cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 7] = [pack_ptr(overlay_id), pack_ptr(slot_ptr), slot_len.to_u64(), std.f32.to_bits(frame).to_u64(), pack_mptr(out_ptr), out_cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_EXT_OVERLAY, args) }
+}
+
+@export("ba_armature_set_bone_pose")
+pub fn ba_armature_set_bone_pose(scene: u64, object_id: u32, bone_name: Option<std.ffi.Ptr<u8>>, frame: u32, quat_xyzw: Option<std.ffi.Ptr<u8>>, loc_xyz_opt: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, object_id.to_u64(), pack_ptr(bone_name), frame.to_u64(), pack_ptr(quat_xyzw), pack_ptr(loc_xyz_opt)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ARMATURE_SET_BONE_POSE, args) }
+}
+
+@export("ba_anim_solve_fullbody_ik")
+pub fn ba_anim_solve_fullbody_ik(scene: u64, object_id: u32, frame: u32, end_bone: Option<std.ffi.Ptr<u8>>, chain_len: u32, target_xyz: Option<std.ffi.Ptr<u8>>, pole_xyz_opt: Option<std.ffi.Ptr<u8>>, iterations: u32) -> i32 {
+    let args: [u64; 8] = [scene, object_id.to_u64(), frame.to_u64(), pack_ptr(end_bone), chain_len.to_u64(), pack_ptr(target_xyz), pack_ptr(pole_xyz_opt), iterations.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ANIM_SOLVE_FULLBODY_IK, args) }
+}
+
+@export("ba_armature_bones")
+pub fn ba_armature_bones(scene: u64, object: u32, out_ptr: Option<std.ffi.MutPtr<u8>>, out_cap: std.ffi.CSize, out_len: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, object.to_u64(), pack_mptr(out_ptr), out_cap.to_u64(), pack_mptr(out_len)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ARMATURE_BONES, args) }
+}
+
+@export("ba_armature_bone_matrix")
+pub fn ba_armature_bone_matrix(scene: u64, object: u32, bone: Option<std.ffi.Ptr<u8>>, frame: f32, out_mat3x4: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 5] = [scene, object.to_u64(), pack_ptr(bone), std.f32.to_bits(frame).to_u64(), pack_mptr(out_mat3x4)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ARMATURE_BONE_MATRIX, args) }
+}
+
+@export("ba_object_parent_bone")
+pub fn ba_object_parent_bone(scene: u64, object: u32, target: u32, bone: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 4] = [scene, object.to_u64(), target.to_u64(), pack_ptr(bone)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_PARENT_BONE, args) }
+}
+
+@export("ba_armature_put")
+pub fn ba_armature_put(scene: u64, object: u32, bones: Option<std.ffi.Ptr<u8>>, bone_count: std.ffi.CSize, names: Option<std.ffi.Ptr<u8>>, names_len: std.ffi.CSize) -> i32 {
+    let args: [u64; 6] = [scene, object.to_u64(), pack_ptr(bones), bone_count.to_u64(), pack_ptr(names), names_len.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ARMATURE_PUT, args) }
+}
+
+@export("ba_armature_key_bones")
+pub fn ba_armature_key_bones(scene: u64, object: u32, a_layer: Option<std.ffi.Ptr<u8>>, mode: u32, frames: Option<std.ffi.Ptr<u8>>, frame_count: std.ffi.CSize, bone_names: Option<std.ffi.Ptr<u8>>, bone_names_len: std.ffi.CSize, bone_count: std.ffi.CSize, quats_xyzw: Option<std.ffi.Ptr<u8>>, locations_opt: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 11] = [scene, object.to_u64(), pack_ptr(a_layer), mode.to_u64(), pack_ptr(frames), frame_count.to_u64(), pack_ptr(bone_names), bone_names_len.to_u64(), bone_count.to_u64(), pack_ptr(quats_xyzw), pack_ptr(locations_opt)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ARMATURE_KEY_BONES, args) }
+}
+
+@export("ba_armature_add_ik")
+pub fn ba_armature_add_ik(scene: u64, object: u32, bone: Option<std.ffi.Ptr<u8>>, target: u32, subtarget_opt: Option<std.ffi.Ptr<u8>>, pole_target: u32, pole_subtarget_opt: Option<std.ffi.Ptr<u8>>, pole_angle: f32, chain_len: u32, iterations: u32) -> i32 {
+    let args: [u64; 10] = [scene, object.to_u64(), pack_ptr(bone), target.to_u64(), pack_ptr(subtarget_opt), pole_target.to_u64(), pack_ptr(pole_subtarget_opt), std.f32.to_bits(pole_angle).to_u64(), chain_len.to_u64(), iterations.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_ARMATURE_ADD_IK, args) }
+}
+
+@export("ba_scene_instances")
+pub fn ba_scene_instances(scene: u64, name: Option<std.ffi.Ptr<u8>>, prototype: u32, transforms: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(name), prototype.to_u64(), pack_ptr(transforms), count.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_INSTANCES, args) }
+}
+
+@export("ba_scene_instances_trs")
+pub fn ba_scene_instances_trs(scene: u64, name: Option<std.ffi.Ptr<u8>>, prototype: u32, positions: Option<std.ffi.Ptr<u8>>, rotations: Option<std.ffi.Ptr<u8>>, rot_mode: u32, scales: Option<std.ffi.Ptr<u8>>, scale_stride: u32, count: std.ffi.CSize, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 10] = [scene, pack_ptr(name), prototype.to_u64(), pack_ptr(positions), pack_ptr(rotations), rot_mode.to_u64(), pack_ptr(scales), scale_stride.to_u64(), count.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_INSTANCES_TRS, args) }
+}
+
+@export("ba_scene_point_cloud")
+pub fn ba_scene_point_cloud(scene: u64, name: Option<std.ffi.Ptr<u8>>, positions: Option<std.ffi.Ptr<u8>>, radii: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize, out_id: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    let args: [u64; 6] = [scene, pack_ptr(name), pack_ptr(positions), pack_ptr(radii), count.to_u64(), pack_mptr(out_id)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_POINT_CLOUD, args) }
+}
+
+@export("ba_object_set_instance_ids")
+pub fn ba_object_set_instance_ids(scene: u64, object: u32, ids: Option<std.ffi.Ptr<u8>>, count: std.ffi.CSize) -> i32 {
+    let args: [u64; 4] = [scene, object.to_u64(), pack_ptr(ids), count.to_u64()]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_OBJECT_SET_INSTANCE_IDS, args) }
+}
+
+@export("ba_scene_liquid_ex")
+pub fn ba_scene_liquid_ex(scene: u64, preset: Option<std.ffi.Ptr<u8>>, material: u32, domain: Option<std.ffi.Ptr<u8>>, look: Option<std.ffi.Ptr<u8>>, emitters: Option<std.ffi.Ptr<u8>>, emitter_count: std.ffi.CSize, obstacles: Option<std.ffi.Ptr<u8>>, obstacle_count: std.ffi.CSize, options: Option<std.ffi.Ptr<u8>>, window_keys: Option<std.ffi.Ptr<u8>>, window_key_count: std.ffi.CSize, nested_parent_dir: Option<std.ffi.Ptr<u8>>, nested_export_dir: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let args: [u64; 14] = [scene, pack_ptr(preset), material.to_u64(), pack_ptr(domain), pack_ptr(look), pack_ptr(emitters), emitter_count.to_u64(), pack_ptr(obstacles), obstacle_count.to_u64(), pack_ptr(options), pack_ptr(window_keys), window_key_count.to_u64(), pack_ptr(nested_parent_dir), pack_ptr(nested_export_dir)]
+    provide { FfiOs } { FfiOs.guard_call(OP_BA_SCENE_LIQUID_EX, args) }
+}
+

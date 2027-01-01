@@ -1,0 +1,2146 @@
+namespace ba_cloth_gpu.garment
+
+// Tension, compression and shear over long distances. A sweep over the mesh
+// carries a pull only a few edges far, so on its own it lets a large cloth sag
+// and creep. Here the stress in the cloth is first found on a few nodes, with
+// smooth weights in between, and the triangles start from there.
+//
+// Only stress passes between the levels, never a movement. The vertices then
+// move by that stress in the threads around them, just as they do in Membrane.
+// So however rough the guess, it is a pull along threads: it keeps linear and
+// angular momentum and does no work on cloth that folds without strain.
+//
+// Ported 1:1 from crates/ba-cloth-gpu/src/garment/coarse.rs.
+
+priv const crs_SPACING: f32 = 5.0f32
+priv const crs_GROWTH: f32 = 6.0f32
+/// Smoothing passes that turn the areas of the nodes into weights.
+priv const crs_SMOOTHING: u64 = 5u64
+/// Most nodes of the coarsest level, which is solved in one workgroup.
+priv const crs_ROOM: u64 = 100u64
+/// Steps on the coarsest level, a power of two, and the spread of eigenvalues
+/// that they cover.
+priv const crs_STEPS: u64 = 4u64
+priv const crs_SPREAD: f64 = 30.0f64
+/// Steps on every other level. They are left the waves that the level above it
+/// cannot see.
+priv const crs_EASES: u64 = 3u64
+priv const crs_WAVES: f64 = 16.0f64
+priv const crs_NONE: u32 = 0xffffffffu32
+
+priv fn crs_u32_cmp(a: u32, b: u32) -> std.Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn crs_m3_zero() -> [f32; 9] {
+    [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn crs_m3_add(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let out = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        out[i] = a[i] + b[i]
+    }
+    out
+}
+
+priv fn crs_m3_scale(a: [f32; 9], s: f32) -> [f32; 9] {
+    let out = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        out[i] = a[i] * s
+    }
+    out
+}
+
+priv fn crs_m3_div_s(a: [f32; 9], s: f32) -> [f32; 9] {
+    let out = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        out[i] = a[i] / s
+    }
+    out
+}
+
+priv fn crs_outer(a: [f32; 3], b: [f32; 3]) -> [f32; 9] {
+    let c0 = ba_cloth_gpu.v3_scale(a, b[0u64])
+    let c1 = ba_cloth_gpu.v3_scale(a, b[1u64])
+    let c2 = ba_cloth_gpu.v3_scale(a, b[2u64])
+    ba_cloth_gpu.m3_from_cols(c0, c1, c2)
+}
+
+priv fn crs_v2_perp_dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0u64] * b[1u64] - a[1u64] * b[0u64]
+}
+
+/// Smallest turn between two frames.
+priv fn crs_wrap(angle: f32) -> f32 {
+    angle - 2.0f32 * std.f32.PI * std.f32.round(angle / (2.0f32 * std.f32.PI))
+}
+
+priv fn crs_turned_factor(v: [f32; 3], sinv: f32, cosv: f32) -> [f32; 3] {
+    let mean = 0.5f32 * (v[1u64] + v[0u64])
+    let apart = 0.5f32 * (v[1u64] - v[0u64])
+    let across = v[2u64] * 0.5f32
+    let d = apart * cosv - across * sinv
+    let o = apart * sinv + across * cosv
+    [mean - d, mean + d, 2.0f32 * o]
+}
+
+/// Turns strain (warp, weft, shear) into a frame turned by angle. Stress turns
+/// back by its transpose.
+priv fn crs_turning(angle: f32) -> [f32; 9] {
+    if angle == 0.0f32 {
+        return ba_cloth_gpu.m3_identity()
+    }
+    let ang2 = 2.0f32 * angle
+    let sinv = std.f32.sin(ang2)
+    let cosv = std.f32.cos(ang2)
+    let x = crs_turned_factor([1.0f32, 0.0f32, 0.0f32], sinv, cosv)
+    let y = crs_turned_factor([0.0f32, 1.0f32, 0.0f32], sinv, cosv)
+    let z = crs_turned_factor([0.0f32, 0.0f32, 1.0f32], sinv, cosv)
+    ba_cloth_gpu.m3_from_cols(x, y, z)
+}
+
+/// Rest corners with the same winding everywhere: a mirrored panel is seen from
+/// its other side.
+priv fn crs_upright(c: [[f32; 2]; 3]) -> [[f32; 2]; 3] {
+    let e1 = ba_cloth_gpu.v2_sub(c[1u64], c[0u64])
+    let e2 = ba_cloth_gpu.v2_sub(c[2u64], c[0u64])
+    let mirrored = crs_v2_perp_dot(e1, e2) < 0.0f32
+    if !mirrored {
+        return c
+    }
+    let out = [[0.0f32, 0.0f32]; 3]
+    for i in 0u64..3u64 {
+        out[i] = [-c[i][0u64], c[i][1u64]]
+    }
+    out
+}
+
+priv fn crs_corners(cloth: Assembly) -> Vec<[[f32; 2]; 3]> {
+    let out = Vec.with_capacity<[[f32; 2]; 3]>(cloth.corners.len())
+    for i in 0u64..cloth.corners.len() {
+        out.push(crs_upright(cloth.corners[i]))
+    }
+    out
+}
+
+priv fn crs_gradients(corners: [[f32; 2]; 3]) -> [f32; 4] {
+    let a = corners[0u64]
+    let b = corners[1u64]
+    let c = corners[2u64]
+    let c0 = ba_cloth_gpu.v2_sub(b, a)
+    let c1 = ba_cloth_gpu.v2_sub(c, a)
+    let det = c0[0u64] * c1[1u64] - c1[0u64] * c0[1u64]
+    let inv_det = 1.0f32 / det
+    [
+        c1[1u64] * inv_det,
+        c1[0u64] * -inv_det,
+        c0[1u64] * -inv_det,
+        c0[0u64] * inv_det,
+    ]
+}
+
+priv fn crs_along(flat: [[[f32; 2]; 3]], triangles: [[u32; 3]], side: crs_Side) -> [f32; 2] {
+    let c = flat[side.tri.to_u64()]
+    let f = triangles[side.tri.to_u64()]
+    let i = (side.corner.to_u64() + 1u64) % 3u64
+    let j = (side.corner.to_u64() + 2u64) % 3u64
+    if f[i] == side.edge[0u64] {
+        ba_cloth_gpu.v2_sub(c[j], c[i])
+    } else {
+        ba_cloth_gpu.v2_sub(c[i], c[j])
+    }
+}
+
+priv fn crs_acos_approx(v: f32) -> f32 {
+    let nonnegative = v >= 0.0f32
+    let x = std.f32.abs(v)
+    let omx0 = 1.0f32 - x
+    let omx = if omx0 < 0.0f32 { 0.0f32 } else { omx0 }
+    let root = std.f32.sqrt(omx)
+    let r0 = -0.0012624911f32 * x + 0.00667009f32
+    let r1 = r0 * x - 0.017088126f32
+    let r2 = r1 * x + 0.03089188f32
+    let r3 = r2 * x - 0.050174303f32
+    let r4 = r3 * x + 0.08897899f32
+    let r5 = r4 * x - 0.2145988f32
+    let r6 = r5 * x + 1.5707963f32
+    let result = r6 * root
+    if nonnegative {
+        result
+    } else {
+        std.f32.PI - result
+    }
+}
+
+priv fn crs_angle_to(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let denom = std.f32.sqrt(ba_cloth_gpu.v2_len2(a) * ba_cloth_gpu.v2_len2(b))
+    let angle = crs_acos_approx(ba_cloth_gpu.v2_dot(a, b) / denom)
+    angle * std.f32.signum(crs_v2_perp_dot(a, b))
+}
+
+priv fn crs_scale_of(scale: [(f32, f32)], i: u32) -> f32 {
+    let s = scale[i.to_u64()]
+    s.0 / s.1
+}
+
+priv fn crs_face_find(face: [u32; 3], v: u32) -> Option<u64> {
+    for k in 0u64..3u64 {
+        if face[k] == v {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn crs_buf_copy(b: GpuBuf) -> GpuBuf {
+    GpuBuf {
+        name: b.name.clone()
+        bytes: b.bytes
+        gen: b.gen
+    }
+}
+
+priv fn crs_compliance(m: Material) -> [f32; 4] {
+    let warp = m.stretch[0u64]
+    let weft = m.stretch[1u64]
+    let free = 1.0f32 / (1.0f32 - m.poisson * m.poisson)
+    [
+        free / warp,
+        free / weft,
+        -free * m.poisson / std.f32.sqrt(warp * weft),
+        1.0f32 / m.shear,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Lists
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct crs_Side {
+    priv edge: [u32; 2]
+    priv tri: u32
+    priv corner: u32
+}
+
+@derive(Copy)
+priv struct crs_Across {
+    priv tri: u32
+    priv turn: f32
+}
+
+@derive(Copy)
+priv struct crs_Share {
+    priv node: u32
+    priv weight: f32
+    /// Turn from the frame of the node.
+    priv turn: f32
+}
+
+@derive(Copy)
+priv struct crs_Entry {
+    priv id: u32
+    priv weight: f32
+    priv turn: f32
+}
+
+@derive(Copy)
+priv struct crs_Block {
+    priv key: [u32; 2]
+    priv m: [f32; 9]
+}
+
+@derive(Copy)
+priv struct crs_GpuBlock {
+    priv columns: [f32; 9]
+    priv node: u32
+}
+
+priv struct crs_PairList {
+    priv starts: Vec<u32>
+    priv entries: Vec<(u32, f32)>
+}
+
+priv struct crs_U32List {
+    priv starts: Vec<u32>
+    priv entries: Vec<u32>
+}
+
+priv struct crs_ShareList {
+    priv starts: Vec<u32>
+    priv entries: Vec<crs_Share>
+}
+
+priv struct crs_EntryList {
+    priv starts: Vec<u32>
+    priv entries: Vec<crs_Entry>
+}
+
+priv struct crs_BlockList {
+    priv starts: Vec<u32>
+    priv entries: Vec<(u32, [f32; 9])>
+}
+
+/// Lists one after the other.
+priv fn crs_group_u32(n: u64, items: [(u32, u32)]) -> crs_U32List {
+    let starts = Vec.filled<u32>(n + 1u64, 0u32)
+    for i in 0u64..items.len() {
+        let at = items[i].0.to_u64() + 1u64
+        starts[at] = starts[at] + 1u32
+    }
+    for i in 0u64..n {
+        starts[i + 1u64] = starts[i + 1u64] + starts[i]
+    }
+    let entries = if items.len() == 0u64 {
+        Vec.new<u32>()
+    } else {
+        Vec.filled<u32>(items.len(), items[0u64].1)
+    }
+    let next = starts.clone()
+    for i in 0u64..items.len() {
+        let key = items[i].0.to_u64()
+        let at = next[key].to_u64()
+        entries[at] = items[i].1
+        next[key] = next[key] + 1u32
+    }
+    crs_U32List { starts: starts, entries: entries }
+}
+
+priv fn crs_group_pair(n: u64, items: [(u32, (u32, f32))]) -> crs_PairList {
+    let starts = Vec.filled<u32>(n + 1u64, 0u32)
+    for i in 0u64..items.len() {
+        let at = items[i].0.to_u64() + 1u64
+        starts[at] = starts[at] + 1u32
+    }
+    for i in 0u64..n {
+        starts[i + 1u64] = starts[i + 1u64] + starts[i]
+    }
+    let entries = if items.len() == 0u64 {
+        Vec.new<(u32, f32)>()
+    } else {
+        Vec.filled<(u32, f32)>(items.len(), items[0u64].1)
+    }
+    let next = starts.clone()
+    for i in 0u64..items.len() {
+        let key = items[i].0.to_u64()
+        let at = next[key].to_u64()
+        entries[at] = items[i].1
+        next[key] = next[key] + 1u32
+    }
+    crs_PairList { starts: starts, entries: entries }
+}
+
+priv fn crs_group_share(n: u64, items: [(u32, crs_Share)]) -> crs_ShareList {
+    let starts = Vec.filled<u32>(n + 1u64, 0u32)
+    for i in 0u64..items.len() {
+        let at = items[i].0.to_u64() + 1u64
+        starts[at] = starts[at] + 1u32
+    }
+    for i in 0u64..n {
+        starts[i + 1u64] = starts[i + 1u64] + starts[i]
+    }
+    let entries = if items.len() == 0u64 {
+        Vec.new<crs_Share>()
+    } else {
+        Vec.filled<crs_Share>(items.len(), items[0u64].1)
+    }
+    let next = starts.clone()
+    for i in 0u64..items.len() {
+        let key = items[i].0.to_u64()
+        let at = next[key].to_u64()
+        entries[at] = items[i].1
+        next[key] = next[key] + 1u32
+    }
+    crs_ShareList { starts: starts, entries: entries }
+}
+
+priv fn crs_group_entry(n: u64, items: [(u32, crs_Entry)]) -> crs_EntryList {
+    let starts = Vec.filled<u32>(n + 1u64, 0u32)
+    for i in 0u64..items.len() {
+        let at = items[i].0.to_u64() + 1u64
+        starts[at] = starts[at] + 1u32
+    }
+    for i in 0u64..n {
+        starts[i + 1u64] = starts[i + 1u64] + starts[i]
+    }
+    let entries = if items.len() == 0u64 {
+        Vec.new<crs_Entry>()
+    } else {
+        Vec.filled<crs_Entry>(items.len(), items[0u64].1)
+    }
+    let next = starts.clone()
+    for i in 0u64..items.len() {
+        let key = items[i].0.to_u64()
+        let at = next[key].to_u64()
+        entries[at] = items[i].1
+        next[key] = next[key] + 1u32
+    }
+    crs_EntryList { starts: starts, entries: entries }
+}
+
+priv fn crs_group_block(n: u64, items: [(u32, (u32, [f32; 9]))]) -> crs_BlockList {
+    let starts = Vec.filled<u32>(n + 1u64, 0u32)
+    for i in 0u64..items.len() {
+        let at = items[i].0.to_u64() + 1u64
+        starts[at] = starts[at] + 1u32
+    }
+    for i in 0u64..n {
+        starts[i + 1u64] = starts[i + 1u64] + starts[i]
+    }
+    let entries = if items.len() == 0u64 {
+        Vec.new<(u32, [f32; 9])>()
+    } else {
+        Vec.filled<(u32, [f32; 9])>(items.len(), items[0u64].1)
+    }
+    let next = starts.clone()
+    for i in 0u64..items.len() {
+        let key = items[i].0.to_u64()
+        let at = next[key].to_u64()
+        entries[at] = items[i].1
+        next[key] = next[key] + 1u32
+    }
+    crs_BlockList { starts: starts, entries: entries }
+}
+
+// ---------------------------------------------------------------------------
+// Surface
+// ---------------------------------------------------------------------------
+
+priv struct crs_Surface {
+    priv flat: Vec<[[f32; 2]; 3]>
+    /// Neighbours of a vertex and their distance in edges.
+    priv links: crs_PairList
+    /// Triangles at a vertex.
+    priv fans: crs_U32List
+    /// Triangle over the edge opposite to each corner, and the turn from its frame.
+    priv across: Vec<[crs_Across; 3]>
+    /// A triangle at each vertex, whose frame the vertex uses.
+    priv home: Vec<u32>
+}
+
+priv fn crs_side_cmp(a: crs_Side, b: crs_Side) -> std.Ordering {
+    let e0 = crs_u32_cmp(a.edge[0u64], b.edge[0u64])
+    if e0 is .Equal {
+        let e1 = crs_u32_cmp(a.edge[1u64], b.edge[1u64])
+        if e1 is .Equal {
+            let t = crs_u32_cmp(a.tri, b.tri)
+            if t is .Equal {
+                crs_u32_cmp(a.corner, b.corner)
+            } else {
+                t
+            }
+        } else {
+            e1
+        }
+    } else {
+        e0
+    }
+}
+
+priv fn crs_surface_new(cloth: Assembly) -> crs_Surface {
+    let n = cloth.positions.len()
+    let flat = crs_corners(cloth)
+    let home = Vec.filled<u32>(n, crs_NONE)
+    let fans_raw = Vec.new<(u32, u32)>()
+    let sides = Vec.new<crs_Side>()
+    for ti in 0u64..cloth.triangles.len() {
+        let skip = ti < cloth.thread_tri.len() && cloth.thread_tri[ti]
+        if skip {
+            continue
+        }
+        let t = ti.to_u32()
+        let f = cloth.triangles[ti]
+        for k in 0u64..3u64 {
+            let a0 = f[(k + 1u64) % 3u64]
+            let b0 = f[(k + 2u64) % 3u64]
+            let a = if a0 < b0 { a0 } else { b0 }
+            let b = if a0 < b0 { b0 } else { a0 }
+            sides.push(crs_Side { edge: [a, b], tri: t, corner: k.to_u32() })
+            fans_raw.push((f[k], t))
+            let cur = home[f[k].to_u64()]
+            if t < cur {
+                home[f[k].to_u64()] = t
+            }
+        }
+    }
+    sides.sort_unstable_by { x, y => crs_side_cmp(x, y) }
+    let across = Vec.with_capacity<[crs_Across; 3]>(flat.len())
+    for _ in 0u64..flat.len() {
+        across.push([crs_Across { tri: crs_NONE, turn: 0.0f32 }; 3])
+    }
+    let scale = Vec.filled<(f32, f32)>(n, (0.0f32, 0.0f32))
+    let gi = 0u64
+    while gi < sides.len() {
+        let gj = gi + 1u64
+        while gj < sides.len()
+            && sides[gj].edge[0u64] == sides[gi].edge[0u64]
+            && sides[gj].edge[1u64] == sides[gi].edge[1u64]
+        {
+            gj = gj + 1u64
+        }
+        let first = sides[gi]
+        let alen = ba_cloth_gpu.v2_len(crs_along(flat.view_of(), cloth.triangles.view_of(), first))
+        let sa = scale[first.edge[0u64].to_u64()]
+        scale[first.edge[0u64].to_u64()] = (sa.0 + alen, sa.1 + 1.0f32)
+        let sb = scale[first.edge[1u64].to_u64()]
+        scale[first.edge[1u64].to_u64()] = (sb.0 + alen, sb.1 + 1.0f32)
+        if gj - gi > 1u64 {
+            let m = gi
+            while m < gj {
+                let s = sides[m]
+                let next_idx = if m + 1u64 < gj { m + 1u64 } else { gi }
+                let next = sides[next_idx]
+                let va = crs_along(flat.view_of(), cloth.triangles.view_of(), next)
+                let vb = crs_along(flat.view_of(), cloth.triangles.view_of(), s)
+                let turn = crs_angle_to(va, vb)
+                across[s.tri.to_u64()][s.corner.to_u64()] = crs_Across { tri: next.tri, turn: turn }
+                m = m + 1u64
+            }
+        }
+        gi = gj
+    }
+    let links_raw = Vec.new<(u32, (u32, f32))>()
+    let li = 0u64
+    while li < sides.len() {
+        let lj = li + 1u64
+        while lj < sides.len()
+            && sides[lj].edge[0u64] == sides[li].edge[0u64]
+            && sides[lj].edge[1u64] == sides[li].edge[1u64]
+        {
+            lj = lj + 1u64
+        }
+        let first = sides[li]
+        let a = first.edge[0u64]
+        let b = first.edge[1u64]
+        let alen = ba_cloth_gpu.v2_len(crs_along(flat.view_of(), cloth.triangles.view_of(), first))
+        let length = 2.0f32 * alen / (crs_scale_of(scale.view_of(), a) + crs_scale_of(scale.view_of(), b))
+        links_raw.push((a, (b, length)))
+        links_raw.push((b, (a, length)))
+        li = lj
+    }
+    let links = crs_group_pair(n, links_raw.view_of())
+    let fans = crs_group_u32(n, fans_raw.view_of())
+    crs_Surface {
+        flat: flat
+        links: links
+        fans: fans
+        across: across
+        home: home
+    }
+}
+
+priv fn crs_heap_key(d: f32, i: u32) -> u64 {
+    let bits = std.f32.to_bits(d)
+    ((std.u32.MAX - bits).to_u64() << 32u64) | (std.u32.MAX - i).to_u64()
+}
+
+/// Vertices about spacing edges apart, picked from candidates, and the nearest
+/// one to every vertex.
+priv fn crs_surface_settle(
+    surface: crs_Surface,
+    candidates: [u32],
+    spacing: f32,
+) -> (Vec<u32>, Vec<u32>) {
+    let n = surface.home.len()
+    let distance = Vec.filled<f32>(n, std.f32.INFINITY)
+    let owner = Vec.filled<u32>(n, crs_NONE)
+    let seats = Vec.new<u32>()
+    let heap = std.BinaryHeap.new<u64>()
+    for ci in 0u64..candidates.len() {
+        let i = candidates[ci]
+        if surface.home[i.to_u64()] == crs_NONE || distance[i.to_u64()] < spacing {
+            continue
+        }
+        let node = seats.len().to_u32()
+        seats.push(i)
+        distance[i.to_u64()] = 0.0f32
+        owner[i.to_u64()] = node
+        heap.push(crs_heap_key(0.0f32, i))
+        while true {
+            let .Some(kv) = heap.pop() else { break }
+            let hi = (kv >> 32u64).to_u32()
+            let lo = (kv & 4294967295u64).to_u32()
+            let d = std.f32.from_bits(std.u32.MAX - hi)
+            let cur = std.u32.MAX - lo
+            if d > distance[cur.to_u64()] {
+                continue
+            }
+            let rs = surface.links.starts[cur.to_u64()].to_u64()
+            let re = surface.links.starts[cur.to_u64() + 1u64].to_u64()
+            let k = rs
+            while k < re {
+                let pair = surface.links.entries[k]
+                let j = pair.0
+                let through = d + pair.1
+                if through < distance[j.to_u64()] {
+                    distance[j.to_u64()] = through
+                    owner[j.to_u64()] = node
+                    heap.push(crs_heap_key(through, j))
+                }
+                k = k + 1u64
+            }
+        }
+    }
+    if seats.len() > 0u64 {
+        let oi = 0u64
+        while oi < owner.len() {
+            if owner[oi] == crs_NONE {
+                owner[oi] = 0u32
+            }
+            oi = oi + 1u64
+        }
+    }
+    (seats, owner)
+}
+
+/// Turn of every triangle that touches any vertex of inside from its frame to
+/// that of home.
+priv fn crs_surface_unfold(
+    surface: crs_Surface,
+    cloth: Assembly,
+    home: u32,
+    inside: [bool],
+    mut seen: Vec<bool>,
+) -> Vec<(u32, f32)> {
+    let out = Vec.new<(u32, f32)>()
+    out.push((home, 0.0f32))
+    seen[home.to_u64()] = true
+    let k = 0u64
+    while k < out.len() {
+        let item = out[k]
+        let t = item.0
+        let turn = item.1
+        let ac = surface.across[t.to_u64()]
+        for c in 0u64..3u64 {
+            let next = ac[c].tri
+            if next != crs_NONE && !seen[next.to_u64()] {
+                let face = cloth.triangles[next.to_u64()]
+                if inside[face[0u64].to_u64()]
+                    || inside[face[1u64].to_u64()]
+                    || inside[face[2u64].to_u64()]
+                {
+                    seen[next.to_u64()] = true
+                    out.push((next, crs_wrap(turn + ac[c].turn)))
+                }
+            }
+        }
+        k = k + 1u64
+    }
+    let ri = 0u64
+    while ri < out.len() {
+        seen[out[ri].0.to_u64()] = false
+        ri = ri + 1u64
+    }
+    out
+}
+
+priv fn crs_surface_unfold_one(
+    surface: crs_Surface,
+    cloth: Assembly,
+    home: u32,
+    only: u32,
+    mut seen: Vec<bool>,
+) -> Vec<(u32, f32)> {
+    let out = Vec.new<(u32, f32)>()
+    out.push((home, 0.0f32))
+    seen[home.to_u64()] = true
+    let k = 0u64
+    while k < out.len() {
+        let item = out[k]
+        let t = item.0
+        let turn = item.1
+        let ac = surface.across[t.to_u64()]
+        for c in 0u64..3u64 {
+            let next = ac[c].tri
+            if next != crs_NONE && !seen[next.to_u64()] {
+                let face = cloth.triangles[next.to_u64()]
+                if face[0u64] == only || face[1u64] == only || face[2u64] == only {
+                    seen[next.to_u64()] = true
+                    out.push((next, crs_wrap(turn + ac[c].turn)))
+                }
+            }
+        }
+        k = k + 1u64
+    }
+    let ri = 0u64
+    while ri < out.len() {
+        seen[out[ri].0.to_u64()] = false
+        ri = ri + 1u64
+    }
+    out
+}
+
+priv fn crs_add_weight(mut list: Vec<(u32, f32)>, c: u32, add: f32) {
+    let found = false
+    let i = 0u64
+    while i < list.len() {
+        let n = list[i]
+        if n.0 == c {
+            list[i] = (n.0, n.1 + add)
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        list.push((c, add))
+    }
+}
+
+/// Spreads what each item belongs to over its neighbours, until the weights are
+/// smooth. They add up to one.
+priv fn crs_smooth(owner: Vec<u32>, near: crs_PairList) -> Vec<Vec<(u32, f32)>> {
+    let now = Vec.with_capacity<Vec<(u32, f32)>>(owner.len())
+    for i in 0u64..owner.len() {
+        let row = Vec.with_capacity<(u32, f32)>(1u64)
+        row.push((owner[i], 1.0f32))
+        now.push(row)
+    }
+    let pass = 0u64
+    while pass < crs_SMOOTHING {
+        let next_all = Vec.with_capacity<Vec<(u32, f32)>>(now.len())
+        let i = 0u64
+        while i < now.len() {
+            let cur = Vec.with_capacity<(u32, f32)>(now[i].len() + 8u64)
+            let rk = 0u64
+            while rk < now[i].len() {
+                let s = now[i][rk]
+                cur.push((s.0, 0.5f32 * s.1))
+                rk = rk + 1u64
+            }
+            let ns = near.starts[i].to_u64()
+            let ne = near.starts[i + 1u64].to_u64()
+            let row_len = ne - ns
+            let part = if row_len == 0u64 { 0.0f32 } else { 0.5f32 / row_len.to_f32() }
+            let nk = ns
+            while nk < ne {
+                let j = near.entries[nk].0.to_u64()
+                let gk = 0u64
+                while gk < now[j].len() {
+                    let s = now[j][gk]
+                    crs_add_weight(mut cur, s.0, part * s.1)
+                    gk = gk + 1u64
+                }
+                nk = nk + 1u64
+            }
+            if pass + 1u64 == crs_SMOOTHING {
+                let kept = Vec.with_capacity<(u32, f32)>(cur.len())
+                let ok = 0u64
+                while ok < cur.len() {
+                    let n = cur[ok]
+                    if n.1 > 0.03f32 {
+                        kept.push(n)
+                    }
+                    ok = ok + 1u64
+                }
+                cur = kept
+            }
+            let sum = 0.0f32
+            let sk = 0u64
+            while sk < cur.len() {
+                sum = sum + cur[sk].1
+                sk = sk + 1u64
+            }
+            let dk = 0u64
+            while dk < cur.len() {
+                let n = cur[dk]
+                cur[dk] = (n.0, n.1 / sum)
+                dk = dk + 1u64
+            }
+            next_all.push(cur)
+            i = i + 1u64
+        }
+        now = next_all
+        pass = pass + 1u64
+    }
+    now
+}
+
+/// Sums blocks per node pair, sorted by node.
+priv fn crs_collect(n: u64, mut blocks: Vec<crs_Block>) -> crs_BlockList {
+    blocks.sort_by { a, b => crs_block_cmp(a, b) }
+    let out = Vec.new<(u32, (u32, [f32; 9]))>()
+    let i = 0u64
+    while i < blocks.len() {
+        let key = blocks[i].key
+        let sum = crs_m3_zero()
+        let j = i
+        while j < blocks.len()
+            && blocks[j].key[0u64] == key[0u64]
+            && blocks[j].key[1u64] == key[1u64]
+        {
+            sum = crs_m3_add(sum, blocks[j].m)
+            j = j + 1u64
+        }
+        out.push((key[0u64], (key[1u64], sum)))
+        i = j
+    }
+    crs_group_block(n, out.view_of())
+}
+
+priv fn crs_block_cmp(a: crs_Block, b: crs_Block) -> std.Ordering {
+    let k0 = crs_u32_cmp(a.key[0u64], b.key[0u64])
+    if k0 is .Equal {
+        crs_u32_cmp(a.key[1u64], b.key[1u64])
+    } else {
+        k0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Levels
+// ---------------------------------------------------------------------------
+
+priv struct crs_Level {
+    /// Vertex of each node.
+    priv seats: Vec<u32>
+    /// Per vertex on the finest level, per node of the finer level above it.
+    priv shares: crs_ShareList
+    /// Strain at a node by stress at another, in their frames.
+    priv response: crs_BlockList
+    /// Inverse stiffness times area.
+    priv give: Vec<[f32; 9]>
+}
+
+priv fn crs_turn_of(turns: crs_PairList, t: u32, c: u32) -> f32 {
+    let rs = turns.starts[t.to_u64()].to_u64()
+    let re = turns.starts[t.to_u64() + 1u64].to_u64()
+    let k = rs
+    while k < re {
+        let r = turns.entries[k]
+        if r.0 == c {
+            return r.1
+        }
+        k = k + 1u64
+    }
+    0.0f32
+}
+
+priv fn crs_area(flat: [[[f32; 2]; 3]], t: u64) -> f32 {
+    let c = flat[t]
+    let a = ba_cloth_gpu.v2_sub(c[1u64], c[0u64])
+    let b = ba_cloth_gpu.v2_sub(c[2u64], c[0u64])
+    0.5f32 * crs_v2_perp_dot(a, b)
+}
+
+priv fn crs_level_finest(surface: crs_Surface, cloth: Assembly) -> crs_Level {
+    let n = surface.home.len()
+    let candidates = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        candidates.push(i.to_u32())
+    }
+    let (seats, owner) = crs_surface_settle(surface, candidates.view_of(), crs_SPACING)
+    let weights = crs_smooth(owner, surface.links)
+    let carried_raw = Vec.new<(u32, u32)>()
+    let wi = 0u64
+    while wi < weights.len() {
+        let rk = 0u64
+        while rk < weights[wi].len() {
+            let s = weights[wi][rk]
+            carried_raw.push((s.0, wi.to_u32()))
+            rk = rk + 1u64
+        }
+        wi = wi + 1u64
+    }
+    let carried = crs_group_u32(seats.len(), carried_raw.view_of())
+    let turns_raw = Vec.new<(u32, (u32, f32))>()
+    let seen = Vec.filled<bool>(surface.flat.len(), false)
+    let inside = Vec.filled<bool>(n, false)
+    let ci = 0u64
+    while ci < seats.len() {
+        let c = ci.to_u32()
+        let seat = seats[ci]
+        let rs = carried.starts[ci].to_u64()
+        let re = carried.starts[ci + 1u64].to_u64()
+        let mk = rs
+        while mk < re {
+            inside[carried.entries[mk].to_u64()] = true
+            mk = mk + 1u64
+        }
+        let chart = crs_surface_unfold(
+            surface,
+            cloth,
+            surface.home[seat.to_u64()],
+            inside.view_of(),
+            mut seen,
+        )
+        let pk = 0u64
+        while pk < chart.len() {
+            let p = chart[pk]
+            turns_raw.push((p.0, (c, p.1)))
+            pk = pk + 1u64
+        }
+        let rk = rs
+        while rk < re {
+            inside[carried.entries[rk].to_u64()] = false
+            rk = rk + 1u64
+        }
+        ci = ci + 1u64
+    }
+    let turns = crs_group_pair(surface.flat.len(), turns_raw.view_of())
+    let shares_raw = Vec.new<(u32, crs_Share)>()
+    let si = 0u64
+    while si < weights.len() {
+        let rk = 0u64
+        let home = surface.home[si]
+        while rk < weights[si].len() {
+            let s = weights[si][rk]
+            let node = s.0
+            let weight = s.1
+            let turnv = if home == crs_NONE {
+                0.0f32
+            } else {
+                -crs_turn_of(turns, home, node)
+            }
+            shares_raw.push((si.to_u32(), crs_Share { node: node, weight: weight, turn: turnv }))
+            rk = rk + 1u64
+        }
+        si = si + 1u64
+    }
+    let give = Vec.filled<[f32; 9]>(seats.len(), crs_m3_zero())
+    let stress = Vec.with_capacity<Vec<(u32, [f32; 9])>>(cloth.triangles.len())
+    let ti = 0u64
+    while ti < cloth.triangles.len() {
+        let face = cloth.triangles[ti]
+        let row_c = Vec.new<(u32, f32)>()
+        for ck in 0u64..3u64 {
+            let vi = face[ck].to_u64()
+            let rk = 0u64
+            while rk < weights[vi].len() {
+                let pair = weights[vi][rk]
+                crs_add_weight(mut row_c, pair.0, pair.1 / 3.0f32)
+                rk = rk + 1u64
+            }
+        }
+        let turned = Vec.with_capacity<(u32, [f32; 9])>(row_c.len())
+        let rk = 0u64
+        while rk < row_c.len() {
+            let pair = row_c[rk]
+            let tm = crs_turning(crs_turn_of(turns, ti.to_u32(), pair.0))
+            let tmt = ba_cloth_gpu.m3_transpose(tm)
+            turned.push((pair.0, crs_m3_scale(tmt, pair.1)))
+            rk = rk + 1u64
+        }
+        stress.push(turned)
+        ti = ti + 1u64
+    }
+    let gi = 0u64
+    while gi < cloth.triangles.len() {
+        let skip = gi < cloth.thread_tri.len() && cloth.thread_tri[gi]
+        if !skip {
+            let midx = cloth.triangle_material[gi].to_u64()
+            let mat = cloth.materials[midx]
+            let warp = mat.stretch[0u64]
+            let weft = mat.stretch[1u64]
+            let both = mat.poisson * std.f32.sqrt(warp * weft)
+            let soft0 = ba_cloth_gpu.m3_from_cols(
+                [warp, both, 0.0f32],
+                [both, weft, 0.0f32],
+                [0.0f32, 0.0f32, mat.shear],
+            )
+            let soft = ba_cloth_gpu.m3_inv(soft0)
+            let at = crs_area(surface.flat.view_of(), gi)
+            let rk = 0u64
+            while rk < stress[gi].len() {
+                let sm = stress[gi][rk]
+                let weight = std.f32.cbrt(std.f32.abs(ba_cloth_gpu.m3_det(sm.1)))
+                if weight > 0.0f32 {
+                    let tm = crs_m3_div_s(sm.1, weight)
+                    let tr = ba_cloth_gpu.m3_transpose(tm)
+                    let q = ba_cloth_gpu.m3_mul(ba_cloth_gpu.m3_mul(tr, soft), tm)
+                    let add = crs_m3_scale(q, at * weight)
+                    let ni = sm.0.to_u64()
+                    give[ni] = crs_m3_add(give[ni], add)
+                }
+                rk = rk + 1u64
+            }
+        }
+        gi = gi + 1u64
+    }
+    let blocks = Vec.new<crs_Block>()
+    let pull = Vec.new<(u32, [[f32; 3]; 2])>()
+    let vi = 0u64
+    while vi < n {
+        let w = cloth.inverse_mass[vi]
+        if cloth.pins[vi] != 1.0f32 {
+            pull.clear()
+            let fs = surface.fans.starts[vi].to_u64()
+            let fe = surface.fans.starts[vi + 1u64].to_u64()
+            let chart = crs_surface_unfold_one(
+                surface,
+                cloth,
+                surface.home[vi],
+                vi.to_u32(),
+                mut seen,
+            )
+            let fk = fs
+            while fk < fe {
+                let t = surface.fans.entries[fk]
+                let face = cloth.triangles[t.to_u64()]
+                let kk = crs_face_find(face, vi.to_u32())
+                let kpos = if kk is .Some(k) { k } else { 0u64 }
+                let g = crs_gradients(surface.flat[t.to_u64()])
+                let base = if kpos == 0u64 {
+                    [-g[0u64] - g[2u64], -g[1u64] - g[3u64]]
+                } else if kpos == 1u64 {
+                    [g[0u64], g[1u64]]
+                } else {
+                    [g[2u64], g[3u64]]
+                }
+                let at = crs_area(surface.flat.view_of(), t.to_u64())
+                let gs = [base[0u64] * at, base[1u64] * at]
+                let turn = crs_chart_turn(chart.view_of(), t)
+                let sinv = std.f32.sin(turn)
+                let cosv = std.f32.cos(turn)
+                let x = [0.0f32, gs[0u64], gs[1u64]]
+                let y = [gs[1u64], 0.0f32, gs[0u64]]
+                let f0 = ba_cloth_gpu.v3_sub(
+                    ba_cloth_gpu.v3_scale(x, cosv),
+                    ba_cloth_gpu.v3_scale(y, sinv),
+                )
+                let f1 = ba_cloth_gpu.v3_add(
+                    ba_cloth_gpu.v3_scale(x, sinv),
+                    ba_cloth_gpu.v3_scale(y, cosv),
+                )
+                let rk = 0u64
+                while rk < stress[t.to_u64()].len() {
+                    let sm = stress[t.to_u64()][rk]
+                    let mt = ba_cloth_gpu.m3_transpose(sm.1)
+                    let add0 = ba_cloth_gpu.m3_mul_v3(mt, f0)
+                    let add1 = ba_cloth_gpu.m3_mul_v3(mt, f1)
+                    let c = sm.0
+                    let found = false
+                    let pi = 0u64
+                    while pi < pull.len() {
+                        let entry = pull[pi]
+                        if entry.0 == c {
+                            let e2 = entry.1
+                            let p0 = ba_cloth_gpu.v3_add(e2[0u64], add0)
+                            let p1 = ba_cloth_gpu.v3_add(e2[1u64], add1)
+                            pull[pi] = (c, [p0, p1])
+                            found = true
+                            break
+                        }
+                        pi = pi + 1u64
+                    }
+                    if !found {
+                        pull.push((c, [add0, add1]))
+                    }
+                    rk = rk + 1u64
+                }
+                fk = fk + 1u64
+            }
+            let pci = 0u64
+            while pci < pull.len() {
+                let pc = pull[pci]
+                let pdi = 0u64
+                while pdi < pull.len() {
+                    let qd = pull[pdi]
+                    let b0 = crs_outer(pc.1[0u64], qd.1[0u64])
+                    let b1 = crs_outer(pc.1[1u64], qd.1[1u64])
+                    let m = crs_m3_scale(crs_m3_add(b0, b1), w)
+                    blocks.push(crs_Block { key: [pc.0, qd.0], m: m })
+                    pdi = pdi + 1u64
+                }
+                pci = pci + 1u64
+            }
+        }
+        vi = vi + 1u64
+    }
+    crs_Level {
+        seats: seats
+        shares: crs_group_share(n, shares_raw.view_of())
+        response: crs_collect(seats.len(), mut blocks)
+        give: give
+    }
+}
+
+priv fn crs_chart_turn(chart: [(u32, f32)], t: u32) -> f32 {
+    let k = 0u64
+    while k < chart.len() {
+        let p = chart[k]
+        if p.0 == t {
+            return p.1
+        }
+        k = k + 1u64
+    }
+    0.0f32
+}
+
+priv fn crs_follow_matrix(s: crs_Share) -> [f32; 9] {
+    crs_m3_scale(ba_cloth_gpu.m3_transpose(crs_turning(-s.turn)), s.weight)
+}
+
+priv fn crs_chart_find(chart: [(u32, f32)], home: u32) -> Option<u64> {
+    let lo = 0u64
+    let hi = chart.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = chart[mid].0
+        if k < home {
+            lo = mid + 1u64
+        } else if k > home {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn crs_weight_of(row: [(u32, f32)], c: u32) -> f32 {
+    let k = 0u64
+    while k < row.len() {
+        if row[k].0 == c {
+            return row[k].1
+        }
+        k = k + 1u64
+    }
+    0.0f32
+}
+
+priv fn crs_level_above(
+    surface: crs_Surface,
+    cloth: Assembly,
+    finer: crs_Level,
+    spacing: f32,
+) -> crs_Level {
+    let (seats, owner) = crs_surface_settle(surface, finer.seats.view_of(), spacing)
+    let own = Vec.with_capacity<u32>(finer.seats.len())
+    for si in 0u64..finer.seats.len() {
+        let vi = finer.seats[si]
+        own.push(owner[vi.to_u64()])
+    }
+    let near_raw = Vec.new<(u32, (u32, f32))>()
+    let ci_n = 0u64
+    while ci_n < finer.seats.len() {
+        let rs = finer.response.starts[ci_n].to_u64()
+        let re = finer.response.starts[ci_n + 1u64].to_u64()
+        let k = rs
+        while k < re {
+            let r = finer.response.entries[k]
+            if r.0 != ci_n.to_u32() {
+                near_raw.push((ci_n.to_u32(), (r.0, 1.0f32)))
+            }
+            k = k + 1u64
+        }
+        ci_n = ci_n + 1u64
+    }
+    let near = crs_group_pair(finer.seats.len(), near_raw.view_of())
+    let weights = crs_smooth(own, near)
+    let carried_raw = Vec.new<(u32, u32)>()
+    let wi = 0u64
+    while wi < weights.len() {
+        let rk = 0u64
+        while rk < weights[wi].len() {
+            let s = weights[wi][rk]
+            carried_raw.push((s.0, wi.to_u32()))
+            rk = rk + 1u64
+        }
+        wi = wi + 1u64
+    }
+    let carried = crs_group_u32(seats.len(), carried_raw.view_of())
+    let seen = Vec.filled<bool>(surface.flat.len(), false)
+    let shares_raw = Vec.new<(u32, crs_Share)>()
+    let inside = Vec.filled<bool>(owner.len(), false)
+    let di = 0u64
+    while di < seats.len() {
+        let d = di.to_u32()
+        let seat = seats[di]
+        let ns = carried.starts[di].to_u64()
+        let ne = carried.starts[di + 1u64].to_u64()
+        let touched = Vec.new<u32>()
+        let nk = ns
+        while nk < ne {
+            let c = carried.entries[nk]
+            let ring_root = finer.seats[c.to_u64()]
+            let ring = Vec.new<u32>()
+            ring.push(ring_root)
+            inside[ring_root.to_u64()] = true
+            touched.push(ring_root)
+            let step = 0u64
+            while step < 5u64 {
+                let next = Vec.new<u32>()
+                let rk = 0u64
+                while rk < ring.len() {
+                    let vi = ring[rk]
+                    let ls = surface.links.starts[vi.to_u64()].to_u64()
+                    let le = surface.links.starts[vi.to_u64() + 1u64].to_u64()
+                    let lk = ls
+                    while lk < le {
+                        let j = surface.links.entries[lk].0
+                        if !inside[j.to_u64()] {
+                            inside[j.to_u64()] = true
+                            next.push(j)
+                        }
+                        lk = lk + 1u64
+                    }
+                    rk = rk + 1u64
+                }
+                let xi = 0u64
+                while xi < next.len() {
+                    touched.push(next[xi])
+                    xi = xi + 1u64
+                }
+                ring = next
+                step = step + 1u64
+            }
+            nk = nk + 1u64
+        }
+        let chart = crs_surface_unfold(
+            surface,
+            cloth,
+            surface.home[seat.to_u64()],
+            inside.view_of(),
+            mut seen,
+        )
+        chart.sort_unstable_by { a, b => crs_u32_cmp(a.0, b.0) }
+        let tk = 0u64
+        while tk < touched.len() {
+            inside[touched[tk].to_u64()] = false
+            tk = tk + 1u64
+        }
+        let ck = ns
+        while ck < ne {
+            let c = carried.entries[ck]
+            let home = surface.home[finer.seats[c.to_u64()].to_u64()]
+            let found = crs_chart_find(chart.view_of(), home)
+            let weight = crs_weight_of(weights[c.to_u64()].view_of(), d)
+            let turnv = if found is .Some(idx) {
+                let pivot = chart[idx]
+                -pivot.1
+            } else {
+                0.0f32
+            }
+            shares_raw.push((c, crs_Share { node: d, weight: weight, turn: turnv }))
+            ck = ck + 1u64
+        }
+        di = di + 1u64
+    }
+    let shares = crs_group_share(finer.seats.len(), shares_raw.view_of())
+    let blocks = Vec.new<crs_Block>()
+    let give = Vec.filled<[f32; 9]>(seats.len(), crs_m3_zero())
+    let ci = 0u64
+    while ci < finer.seats.len() {
+        let rs = finer.response.starts[ci].to_u64()
+        let re = finer.response.starts[ci + 1u64].to_u64()
+        let ss = shares.starts[ci].to_u64()
+        let se = shares.starts[ci + 1u64].to_u64()
+        let k = rs
+        while k < re {
+            let r = finer.response.entries[k]
+            let dnode = r.0
+            let block = r.1
+            let sk = ss
+            while sk < se {
+                let s = shares.entries[sk]
+                let fs = crs_follow_matrix(s)
+                let left = ba_cloth_gpu.m3_mul(ba_cloth_gpu.m3_transpose(fs), block)
+                let td = shares.starts[dnode.to_u64()].to_u64()
+                let te = shares.starts[dnode.to_u64() + 1u64].to_u64()
+                let tk = td
+                while tk < te {
+                    let t = shares.entries[tk]
+                    let m = ba_cloth_gpu.m3_mul(left, crs_follow_matrix(t))
+                    blocks.push(crs_Block { key: [s.node, t.node], m: m })
+                    tk = tk + 1u64
+                }
+                sk = sk + 1u64
+            }
+            k = k + 1u64
+        }
+        let sk2 = ss
+        while sk2 < se {
+            let s = shares.entries[sk2]
+            let turnm = ba_cloth_gpu.m3_transpose(crs_turning(-s.turn))
+            let part = ba_cloth_gpu.m3_mul(
+                ba_cloth_gpu.m3_mul(ba_cloth_gpu.m3_transpose(turnm), finer.give[ci]),
+                turnm,
+            )
+            let add = crs_m3_scale(part, s.weight)
+            let ni = s.node.to_u64()
+            give[ni] = crs_m3_add(give[ni], add)
+            sk2 = sk2 + 1u64
+        }
+        ci = ci + 1u64
+    }
+    crs_Level {
+        seats: seats
+        shares: shares
+        response: crs_collect(seats.len(), mut blocks)
+        give: give
+    }
+}
+
+/// Lengths of steps that together leave the least of every wave whose eigenvalue
+/// is between top / spread and top, in an order in which none of them
+/// overshoots far (Chebyshev). Longer equal steps would let short waves grow.
+priv fn crs_paces(top: f64, spread: f64, count: u64) -> Vec<f32> {
+    let low = top / spread
+    let middle = 0.5f64 * (top + low)
+    let half = 0.5f64 * (top - low)
+    let order = Vec.new<u64>()
+    order.push(0u64)
+    while order.len() < count {
+        let n = 2u64 * order.len()
+        let next = Vec.with_capacity<u64>(n)
+        let i = 0u64
+        while i < order.len() {
+            let k = order[i]
+            next.push(k)
+            next.push(n - 1u64 - k)
+            i = i + 1u64
+        }
+        order = next
+    }
+    let out = Vec.with_capacity<f32>(count)
+    let i = 0u64
+    while i < order.len() {
+        let k = order[i]
+        if k < count {
+            let angle = std.f64.PI * (2u64 * k + 1u64).to_f64() / (2u64 * count).to_f64()
+            let val = 1.0f64 / (middle + half * std.f64.cos(angle))
+            out.push(val.to_f32())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn crs_own_inverse(m: [f32; 9]) -> [f32; 9] {
+    let scale = std.f32.max(std.f32.max(m[0u64], m[4u64]), m[8u64])
+    if !(scale > std.f32.MIN_POSITIVE) {
+        return crs_m3_zero()
+    }
+    let unit = crs_m3_div_s(m, scale)
+    if std.f32.abs(ba_cloth_gpu.m3_det(unit)) > 1e-12f32 {
+        crs_m3_div_s(ba_cloth_gpu.m3_inv(unit), scale)
+    } else {
+        crs_m3_zero()
+    }
+}
+
+priv fn crs_vec3s_size(x: [[f32; 3]]) -> f32 {
+    let sum = 0.0f32
+    let i = 0u64
+    while i < x.len() {
+        sum = sum + ba_cloth_gpu.v3_len2(x[i])
+        i = i + 1u64
+    }
+    std.f32.sqrt(sum)
+}
+
+/// Largest eigenvalue of the response when every node steps on its own. The give
+/// of the threads and bent cloth only make it smaller.
+priv fn crs_level_top(level: crs_Level) -> f64 {
+    let own = Vec.with_capacity<[f32; 9]>(level.seats.len())
+    let c = 0u64
+    while c < level.seats.len() {
+        let rs = level.response.starts[c].to_u64()
+        let re = level.response.starts[c + 1u64].to_u64()
+        let found = false
+        let kk = rs
+        while kk < re {
+            let r = level.response.entries[kk]
+            if r.0 == c.to_u32() {
+                found = true
+                break
+            }
+            kk = kk + 1u64
+        }
+        let val = if found {
+            crs_own_inverse(level.response.entries[kk].1)
+        } else {
+            crs_m3_zero()
+        }
+        own.push(val)
+        c = c + 1u64
+    }
+    let x = Vec.with_capacity<[f32; 3]>(own.len())
+    for i in 0u64..own.len() {
+        let fi = i.to_f32()
+        let s1 = std.f32.sin(fi * 12.9898f32 * 1.0f32 + 1.0f32)
+        let s2 = std.f32.sin(fi * 12.9898f32 * 2.0f32 + 2.0f32)
+        let s3 = std.f32.sin(fi * 12.9898f32 * 3.0f32 + 3.0f32)
+        x.push([s1, s2, s3])
+    }
+    let top = 0.0f32
+    let iter = 0u64
+    while iter < 60u64 {
+        let y = Vec.with_capacity<[f32; 3]>(own.len())
+        let ci = 0u64
+        while ci < own.len() {
+            let sum = [0.0f32, 0.0f32, 0.0f32]
+            let rs = level.response.starts[ci].to_u64()
+            let re = level.response.starts[ci + 1u64].to_u64()
+            let k = rs
+            while k < re {
+                let r = level.response.entries[k]
+                let xd = x[r.0.to_u64()]
+                let mv = ba_cloth_gpu.m3_mul_v3(r.1, xd)
+                sum = ba_cloth_gpu.v3_add(sum, mv)
+                k = k + 1u64
+            }
+            let yc = ba_cloth_gpu.m3_mul_v3(own[ci], sum)
+            y.push(yc)
+            ci = ci + 1u64
+        }
+        let sy = crs_vec3s_size(y.view_of())
+        let sx = crs_vec3s_size(x.view_of())
+        let ratio = sy / std.f32.max(sx, std.f32.MIN_POSITIVE)
+        if ratio > top {
+            top = ratio
+        }
+        let scale = 1.0f32 / std.f32.max(sy, std.f32.MIN_POSITIVE)
+        let xn = Vec.with_capacity<[f32; 3]>(y.len())
+        for i in 0u64..y.len() {
+            xn.push(ba_cloth_gpu.v3_scale(y[i], scale))
+        }
+        x = xn
+        iter = iter + 1u64
+    }
+    1.1f64 * std.f64.max(top.to_f64(), 1.0f64)
+}
+
+priv fn crs_levels(surface: crs_Surface, cloth: Assembly) -> Vec<crs_Level> {
+    let out = Vec.new<crs_Level>()
+    out.push(crs_level_finest(surface, cloth))
+    let spacing = crs_SPACING
+    loop {
+        spacing = spacing * crs_GROWTH
+        let last_i = out.len() - 1u64
+        if out.len() > 1u64 && out[last_i].seats.len() <= crs_ROOM {
+            return out
+        }
+        let next = crs_level_above(surface, cloth, out[last_i], spacing)
+        if next.seats.len() == out[last_i].seats.len() {
+            return out
+        }
+        out.push(next)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU buffers and stage
+// ---------------------------------------------------------------------------
+
+/// Flat triangle layout uploaded for the coarse kernels; matches coarse.rs Flat.
+@derive(Copy)
+pub struct Flat {
+    priv ids: [u32; 3]
+    priv area: f32
+    pub gradients: [f32; 4]
+    /// Turns from the frame of the triangle to those of its three vertices.
+    priv turns: [f32; 3]
+    priv material: u32
+    /// Inverse stiffness: warp, weft, coupling, shear, m/N.
+    priv give: [f32; 4]
+}
+
+priv struct crs_Slot {
+    priv kind: u8
+    priv slot: u32
+    priv buf: GpuBuf
+}
+
+priv struct crs_Step {
+    priv kind: u8
+    priv groups: u64
+    priv param_mode: u8
+    priv extra: [u32; 4]
+    priv slots: Vec<crs_Slot>
+}
+
+pub struct Tension {
+    priv steps: Vec<crs_Step>
+    priv measure_sig: graphics.dispatch.Kernel
+    priv gather_sig: graphics.dispatch.Kernel
+    priv ease_sig: graphics.dispatch.Kernel
+    priv solve_all_sig: graphics.dispatch.Kernel
+    priv follow_sig: graphics.dispatch.Kernel
+    priv pull_sig: graphics.dispatch.Kernel
+    /// Stress at every vertex from this stage, times the squared time step, in
+    /// the frame of the vertex. Pull counts negative.
+    priv loads: GpuBuf
+    /// Turns from the frame of each triangle to those of its three vertices.
+    priv turns: Vec<[f32; 3]>
+    /// First entry of each vertex, triangle and corner per entry, triangles.
+    priv fan_starts: GpuBuf
+    priv fans: GpuBuf
+    priv flats: GpuBuf
+    /// Pull of every triangle, kept from one substep to the next.
+    priv pulls: GpuBuf
+}
+
+priv fn crs_slot_ro_f(slot: u32, b: GpuBuf) -> crs_Slot {
+    crs_Slot { kind: 0u8, slot: slot, buf: crs_buf_copy(b) }
+}
+
+priv fn crs_slot_ro_u(slot: u32, b: GpuBuf) -> crs_Slot {
+    crs_Slot { kind: 1u8, slot: slot, buf: crs_buf_copy(b) }
+}
+
+priv fn crs_slot_rw_f(slot: u32, b: GpuBuf) -> crs_Slot {
+    crs_Slot { kind: 2u8, slot: slot, buf: crs_buf_copy(b) }
+}
+
+priv fn crs_add_step(
+    mut steps: Vec<crs_Step>,
+    kind: u8,
+    groups: u64,
+    param_mode: u8,
+    extra: [u32; 4],
+    move slots: Vec<crs_Slot>,
+) {
+    steps.push(crs_Step {
+        kind: kind
+        groups: groups
+        param_mode: param_mode
+        extra: extra
+        slots: slots
+    })
+}
+
+priv fn crs_ensure_measure(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.coarse.measure"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_coarse_measure(),
+        ba_cloth_gpu.garment.PW_COARSE_MEASURE,
+        ba_cloth_gpu.MSL_COARSE_MEASURE,
+        ba_cloth_gpu.SPV_COARSE_MEASURE_B64,
+    )?
+}
+
+priv fn crs_ensure_gather(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.coarse.gather"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_coarse_gather(),
+        ba_cloth_gpu.garment.PW_COARSE_GATHER,
+        ba_cloth_gpu.MSL_COARSE_GATHER,
+        ba_cloth_gpu.SPV_COARSE_GATHER_B64,
+    )?
+}
+
+priv fn crs_ensure_ease(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.coarse.ease"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_coarse_ease(),
+        ba_cloth_gpu.garment.PW_COARSE_EASE,
+        ba_cloth_gpu.MSL_COARSE_EASE,
+        ba_cloth_gpu.SPV_COARSE_EASE_B64,
+    )?
+}
+
+priv fn crs_ensure_solve_all(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.coarse.solve_all"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_coarse_solve_all(),
+        ba_cloth_gpu.garment.PW_COARSE_SOLVE_ALL,
+        ba_cloth_gpu.MSL_COARSE_SOLVE_ALL,
+        ba_cloth_gpu.SPV_COARSE_SOLVE_ALL_B64,
+    )?
+}
+
+priv fn crs_ensure_follow(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.coarse.follow"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_coarse_follow(),
+        ba_cloth_gpu.garment.PW_COARSE_FOLLOW,
+        ba_cloth_gpu.MSL_COARSE_FOLLOW,
+        ba_cloth_gpu.SPV_COARSE_FOLLOW_B64,
+    )?
+}
+
+priv fn crs_ensure_pull(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.coarse.pull"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_coarse_pull(),
+        ba_cloth_gpu.garment.PW_COARSE_PULL,
+        ba_cloth_gpu.MSL_COARSE_PULL,
+        ba_cloth_gpu.SPV_COARSE_PULL_B64,
+    )?
+}
+
+priv fn crs_follow_buffers(
+    mut runner: graphics.dispatch.gpu.Runner,
+    scope: str,
+    seq: u64,
+    shares: crs_ShareList,
+) -> (GpuBuf, GpuBuf) needs { graphics.gpu.Gpu } {
+    let words = Vec.with_capacity<u32>(shares.entries.len() * 3u64)
+    let i = 0u64
+    while i < shares.entries.len() {
+        let s = shares.entries[i]
+        words.push(s.node)
+        words.push(std.f32.to_bits(s.weight))
+        words.push(std.f32.to_bits(s.turn))
+        i = i + 1u64
+    }
+    let rows = gb_upload(mut runner, scope, "coarse.follow_rows.${seq}", shares.starts.view_of())
+    let entries = gb_upload(mut runner, scope, "coarse.follow_entries.${seq}", words.view_of())
+    (rows, entries)
+}
+
+priv fn crs_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    cloth: Assembly,
+) -> Tension needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let measure_sig = crs_ensure_measure(mut cache, mut runner)?
+    let gather_sig = crs_ensure_gather(mut cache, mut runner)?
+    let ease_sig = crs_ensure_ease(mut cache, mut runner)?
+    let solve_all_sig = crs_ensure_solve_all(mut cache, mut runner)?
+    let follow_sig = crs_ensure_follow(mut cache, mut runner)?
+    let pull_sig = crs_ensure_pull(mut cache, mut runner)?
+    let surface = crs_surface_new(cloth)
+    let levels = crs_levels(surface, cloth)
+
+    // Turn from each triangle to the frame of each of its vertices.
+    let seen = Vec.filled<bool>(surface.flat.len(), false)
+    let turns = Vec.filled<[f32; 3]>(surface.flat.len(), [0.0f32, 0.0f32, 0.0f32])
+    let vi = 0u64
+    while vi < core.vertices {
+        let i = vi.to_u32()
+        if surface.home[vi] != crs_NONE {
+            let chart = crs_surface_unfold_one(
+                surface,
+                cloth,
+                surface.home[vi],
+                i,
+                mut seen,
+            )
+            let pk = 0u64
+            while pk < chart.len() {
+                let p = chart[pk]
+                let t = p.0
+                let found = crs_face_find(cloth.triangles[t.to_u64()], i)
+                if found is .Some(k) {
+                    let cur = turns[t.to_u64()]
+                    cur[k] = p.1
+                    turns[t.to_u64()] = cur
+                }
+                pk = pk + 1u64
+            }
+        }
+        vi = vi + 1u64
+    }
+
+    let flat_words = Vec.with_capacity<u32>(cloth.triangles.len() * 16u64)
+    let ti = 0u64
+    while ti < cloth.triangles.len() {
+        let face = cloth.triangles[ti]
+        let c = surface.flat[ti]
+        let area = 0.5f32
+            * crs_v2_perp_dot(
+                ba_cloth_gpu.v2_sub(c[1u64], c[0u64]),
+                ba_cloth_gpu.v2_sub(c[2u64], c[0u64]),
+            )
+        let g = crs_gradients(c)
+        let tv = turns[ti]
+        let mat = cloth.triangle_material[ti]
+        let givev = crs_compliance(cloth.materials[mat.to_u64()])
+        flat_words.push(face[0u64])
+        flat_words.push(face[1u64])
+        flat_words.push(face[2u64])
+        flat_words.push(std.f32.to_bits(area))
+        for j in 0u64..4u64 {
+            flat_words.push(std.f32.to_bits(g[j]))
+        }
+        for j in 0u64..3u64 {
+            flat_words.push(std.f32.to_bits(tv[j]))
+        }
+        flat_words.push(mat)
+        for j in 0u64..4u64 {
+            flat_words.push(std.f32.to_bits(givev[j]))
+        }
+        ti = ti + 1u64
+    }
+    let flats_buf = gb_upload(mut runner, core.scope, "coarse.flats", flat_words.view_of())
+
+    let fans_words = Vec.with_capacity<u32>(3u64 * core.triangles)
+    let fvi = 0u64
+    while fvi < core.vertices {
+        let i = fvi.to_u32()
+        let rs = surface.fans.starts[fvi].to_u64()
+        let re = surface.fans.starts[fvi + 1u64].to_u64()
+        let k = rs
+        while k < re {
+            let t = surface.fans.entries[k]
+            let found = crs_face_find(cloth.triangles[t.to_u64()], i)
+            let corner = if found is .Some(v) { v.to_u32() } else { 0u32 }
+            fans_words.push((t << 2u32) | corner)
+            k = k + 1u64
+        }
+        fvi = fvi + 1u64
+    }
+    let fan_starts_buf = gb_upload(mut runner, core.scope, "coarse.fan_starts", surface.fans.starts.view_of())
+    let fans_buf = gb_upload(mut runner, core.scope, "coarse.fans", fans_words.view_of())
+
+    let limits_words = Vec.with_capacity<u32>(cloth.materials.len() * 2u64)
+    let mi = 0u64
+    while mi < cloth.materials.len() {
+        let lim = cloth.materials[mi].max_stretch
+        limits_words.push(std.f32.to_bits(lim[0u64]))
+        limits_words.push(std.f32.to_bits(lim[1u64]))
+        mi = mi + 1u64
+    }
+    let limits_buf = gb_upload(mut runner, core.scope, "coarse.limits", limits_words.view_of())
+
+    let loads_buf = gb_zero(mut runner, core.scope, "coarse.loads", core.vertices * 16u64)
+    let pulls_buf = gb_zero(mut runner, core.scope, "coarse.pulls", core.triangles * 32u64)
+    let bends_buf = gb_zero(mut runner, core.scope, "coarse.bends", core.vertices * 48u64)
+
+    let steps = Vec.new<crs_Step>()
+    // Measure strain at the vertices.
+    let measure_slots = Vec.with_capacity<crs_Slot>(8u64)
+    measure_slots.push(crs_slot_ro_u(0u32, fan_starts_buf))
+    measure_slots.push(crs_slot_ro_u(1u32, fans_buf))
+    measure_slots.push(crs_slot_ro_u(2u32, flats_buf))
+    measure_slots.push(crs_slot_ro_f(0u32, pulls_buf))
+    measure_slots.push(crs_slot_ro_f(2u32, limits_buf))
+    measure_slots.push(crs_slot_rw_f(4u32, bends_buf))
+    crs_add_step(
+        mut steps,
+        0u8,
+        ba_cloth_gpu.div_ceil_u64(core.vertices, 64u64),
+        1u8,
+        [0u32; 4],
+        move measure_slots,
+    )
+
+    // Node strains per level.
+    let sums = Vec.with_capacity<GpuBuf>(levels.len())
+    let sk = 0u64
+    while sk < levels.len() {
+        sums.push(gb_zero(
+            mut runner,
+            core.scope,
+            "coarse.sums.${sk}",
+            levels[sk].seats.len() * 48u64,
+        ))
+        sk = sk + 1u64
+    }
+    let lk = 0u64
+    while lk < levels.len() {
+        let below_raw = Vec.new<(u32, crs_Entry)>()
+        let shares_len = levels[lk].shares.starts.len() - 1u64
+        let gi = 0u64
+        while gi < shares_len {
+            let rs = levels[lk].shares.starts[gi].to_u64()
+            let re = levels[lk].shares.starts[gi + 1u64].to_u64()
+            let k = rs
+            while k < re {
+                let s = levels[lk].shares.entries[k]
+                below_raw.push((
+                    s.node,
+                    crs_Entry { id: gi.to_u32(), weight: s.weight, turn: -s.turn },
+                ))
+                k = k + 1u64
+            }
+            gi = gi + 1u64
+        }
+        let below = crs_group_entry(levels[lk].seats.len(), below_raw.view_of())
+        let entry_words = Vec.with_capacity<u32>(below.entries.len() * 3u64)
+        let ek = 0u64
+        while ek < below.entries.len() {
+            let e = below.entries[ek]
+            entry_words.push(e.id)
+            entry_words.push(std.f32.to_bits(e.weight))
+            entry_words.push(std.f32.to_bits(e.turn))
+            ek = ek + 1u64
+        }
+        let rows_buf = gb_upload(mut runner, core.scope, "coarse.gather_rows.${lk}", below.starts.view_of())
+        let entries_buf = gb_upload(mut runner, core.scope, "coarse.gather_entries.${lk}", entry_words.view_of())
+        let sums_in_buf = if lk == 0u64 { crs_buf_copy(bends_buf) } else { crs_buf_copy(sums[lk - 1u64]) }
+        let sums_out_buf = crs_buf_copy(sums[lk])
+        let slots = Vec.with_capacity<crs_Slot>(4u64)
+        slots.push(crs_slot_ro_u(0u32, rows_buf))
+        slots.push(crs_slot_ro_u(3u32, entries_buf))
+        slots.push(crs_slot_ro_f(3u32, sums_in_buf))
+        slots.push(crs_slot_rw_f(4u32, sums_out_buf))
+        crs_add_step(
+            mut steps,
+            1u8,
+            levels[lk].seats.len(),
+            2u8,
+            [levels[lk].seats.len().to_u32(), 0u32, 0u32, 0u32],
+            move slots,
+        )
+        lk = lk + 1u64
+    }
+
+    // Down: stress at the nodes, starting from the coarser level.
+    let above: Option<GpuBuf> = .None
+    let stress_seq = 0u64
+    let follow_seq = 0u64
+    let ki = levels.len()
+    while ki > 0u64 {
+        ki = ki - 1u64
+        let n = levels[ki].seats.len()
+        let blocks_cpu = Vec.with_capacity<crs_GpuBlock>(levels[ki].response.entries.len())
+        let bi = 0u64
+        while bi < levels[ki].response.entries.len() {
+            let ent = levels[ki].response.entries[bi]
+            blocks_cpu.push(crs_GpuBlock { columns: ent.1, node: ent.0 })
+            bi = bi + 1u64
+        }
+        let ri = 0u64
+        while ri < n {
+            let start = levels[ki].response.starts[ri].to_u64()
+            let end = levels[ki].response.starts[ri + 1u64].to_u64()
+            let found = false
+            let k = start
+            while k < end {
+                if blocks_cpu[k].node == ri.to_u32() {
+                    found = true
+                    break
+                }
+                k = k + 1u64
+            }
+            if found && k != start {
+                let a = blocks_cpu[start]
+                let b = blocks_cpu[k]
+                blocks_cpu[start] = b
+                blocks_cpu[k] = a
+            }
+            ri = ri + 1u64
+        }
+        let block_words = Vec.with_capacity<u32>(blocks_cpu.len() * 10u64)
+        let bj = 0u64
+        while bj < blocks_cpu.len() {
+            let b = blocks_cpu[bj]
+            for j in 0u64..9u64 {
+                block_words.push(std.f32.to_bits(b.columns[j]))
+            }
+            block_words.push(b.node)
+            bj = bj + 1u64
+        }
+        let rows_buf = gb_upload(mut runner, core.scope, "coarse.response_rows.${ki}", levels[ki].response.starts.view_of())
+        let blocks_buf = gb_upload(mut runner, core.scope, "coarse.response_blocks.${ki}", block_words.view_of())
+        let give_words = Vec.with_capacity<u32>(levels[ki].give.len() * 6u64)
+        let gk = 0u64
+        while gk < levels[ki].give.len() {
+            let m = levels[ki].give[gk]
+            give_words.push(std.f32.to_bits(m[0u64]))
+            give_words.push(std.f32.to_bits(m[4u64]))
+            give_words.push(std.f32.to_bits(m[8u64]))
+            give_words.push(std.f32.to_bits(m[1u64]))
+            give_words.push(std.f32.to_bits(m[2u64]))
+            give_words.push(std.f32.to_bits(m[5u64]))
+            gk = gk + 1u64
+        }
+        let give_buf = gb_upload(mut runner, core.scope, "coarse.give.${ki}", give_words.view_of())
+        let stress = gb_zero(
+            mut runner,
+            core.scope,
+            "coarse.stress.${stress_seq}",
+            n * 16u64,
+        )
+        stress_seq = stress_seq + 1u64
+        let ease_paces = Vec.new<f32>()
+        if above is .Some(coarser) {
+            let seq = follow_seq
+            follow_seq = follow_seq + 1u64
+            let (fb_rows, fb_entries) = crs_follow_buffers(mut runner, core.scope, seq, levels[ki + 1u64].shares)
+            let slots = Vec.with_capacity<crs_Slot>(4u64)
+            slots.push(crs_slot_ro_u(0u32, fb_rows))
+            slots.push(crs_slot_ro_u(3u32, fb_entries))
+            slots.push(crs_slot_ro_u(6u32, coarser))
+            slots.push(crs_slot_rw_f(4u32, stress))
+            crs_add_step(
+                mut steps,
+                4u8,
+                ba_cloth_gpu.div_ceil_u64(n, 64u64),
+                2u8,
+                [n.to_u32(), 0u32, 0u32, 0u32],
+                move slots,
+            )
+            let pv = crs_paces(crs_level_top(levels[ki]), crs_WAVES, crs_EASES)
+            for i in 0u64..pv.len() {
+                ease_paces.push(pv[i])
+            }
+        } else {
+            if n <= crs_ROOM {
+                let pv = crs_paces(crs_level_top(levels[ki]), crs_SPREAD, crs_STEPS)
+                let pace_words = Vec.with_capacity<u32>(pv.len())
+                for i in 0u64..pv.len() {
+                    pace_words.push(std.f32.to_bits(pv[i]))
+                }
+                let paces_buf = gb_upload(mut runner, core.scope, "coarse.paces.${ki}", pace_words.view_of())
+                let slots = Vec.with_capacity<crs_Slot>(6u64)
+                slots.push(crs_slot_ro_u(0u32, rows_buf))
+                slots.push(crs_slot_ro_u(4u32, blocks_buf))
+                slots.push(crs_slot_ro_f(4u32, give_buf))
+                slots.push(crs_slot_ro_f(5u32, sums[ki]))
+                slots.push(crs_slot_ro_u(5u32, paces_buf))
+                slots.push(crs_slot_rw_f(4u32, stress))
+                let groups = if n > 0u64 { 1u64 } else { 0u64 }
+                crs_add_step(
+                    mut steps,
+                    3u8,
+                    groups,
+                    2u8,
+                    [n.to_u32(), 0u32, 0u32, 0u32],
+                    move slots,
+                )
+            } else {
+                let pv = crs_paces(crs_level_top(levels[ki]), crs_SPREAD, crs_STEPS)
+                for i in 0u64..pv.len() {
+                    ease_paces.push(pv[i])
+                }
+            }
+        }
+        let stress_cur = crs_buf_copy(stress)
+        let epi = 0u64
+        while epi < ease_paces.len() {
+            let pace = ease_paces[epi]
+            let next = gb_zero(
+                mut runner,
+                core.scope,
+                "coarse.stress.${stress_seq}",
+                n * 16u64,
+            )
+            stress_seq = stress_seq + 1u64
+            let slots = Vec.with_capacity<crs_Slot>(6u64)
+            slots.push(crs_slot_ro_u(0u32, rows_buf))
+            slots.push(crs_slot_ro_u(4u32, blocks_buf))
+            slots.push(crs_slot_ro_f(4u32, give_buf))
+            slots.push(crs_slot_ro_f(5u32, sums[ki]))
+            slots.push(crs_slot_ro_f(6u32, stress_cur))
+            slots.push(crs_slot_rw_f(4u32, next))
+            crs_add_step(
+                mut steps,
+                2u8,
+                ba_cloth_gpu.div_ceil_u64(n, 8u64),
+                2u8,
+                [n.to_u32(), std.f32.to_bits(pace), 0u32, 0u32],
+                move slots,
+            )
+            stress_cur = next
+            epi = epi + 1u64
+        }
+        above = .Some(crs_buf_copy(stress_cur))
+    }
+    if above is .Some(stress_top) {
+        let seq = follow_seq
+        follow_seq = follow_seq + 1u64
+        let (fb_rows, fb_entries) = crs_follow_buffers(mut runner, core.scope, seq, levels[0u64].shares)
+        let slots = Vec.with_capacity<crs_Slot>(4u64)
+        slots.push(crs_slot_ro_u(0u32, fb_rows))
+        slots.push(crs_slot_ro_u(3u32, fb_entries))
+        slots.push(crs_slot_ro_u(6u32, stress_top))
+        slots.push(crs_slot_rw_f(4u32, loads_buf))
+        crs_add_step(
+            mut steps,
+            4u8,
+            ba_cloth_gpu.div_ceil_u64(core.vertices, 64u64),
+            2u8,
+            [core.vertices.to_u32(), 0u32, 0u32, 0u32],
+            move slots,
+        )
+    }
+    let pull_slots = Vec.with_capacity<crs_Slot>(8u64)
+    pull_slots.push(crs_slot_ro_u(0u32, fan_starts_buf))
+    pull_slots.push(crs_slot_ro_u(1u32, fans_buf))
+    pull_slots.push(crs_slot_ro_u(2u32, flats_buf))
+    pull_slots.push(crs_slot_ro_u(7u32, loads_buf))
+    crs_add_step(
+        mut steps,
+        5u8,
+        ba_cloth_gpu.div_ceil_u64(core.vertices, 64u64),
+        1u8,
+        [0u32; 4],
+        move pull_slots,
+    )
+    Tension {
+        steps: steps
+        measure_sig: measure_sig
+        gather_sig: gather_sig
+        ease_sig: ease_sig
+        solve_all_sig: solve_all_sig
+        follow_sig: follow_sig
+        pull_sig: pull_sig
+        loads: loads_buf
+        turns: turns
+        fan_starts: fan_starts_buf
+        fans: fans_buf
+        flats: flats_buf
+        pulls: pulls_buf
+    }
+}
+
+priv fn crs_state(s: Tension) -> Vec<GpuBuf> {
+    let out = Vec.with_capacity<GpuBuf>(1u64)
+    out.push(crs_buf_copy(s.pulls))
+    out
+}
+
+priv fn crs_encode(
+    s: Tension,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    let si = 0u64
+    while si < s.steps.len() {
+        let kind = s.steps[si].kind
+        if kind > 5u8 {
+            fail ba_cloth_gpu.err("unknown coarse step kind")
+        }
+        let slots = Vec.with_capacity<ba_cloth_gpu.SlotBind>(16u64)
+        if kind == 0u8 {
+            let x_id = gb_id(mut list, core.position)
+            slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+            let pulled_id = gb_id(mut list, core.pulled)
+            slots.push(ba_cloth_gpu.sb_ro_f(1u32, pulled_id))
+        }
+        if kind == 5u8 {
+            let x_id = gb_id(mut list, core.position)
+            slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+            let origin_id = gb_id(mut list, core.origin)
+            slots.push(ba_cloth_gpu.sb_rw_f(1u32, origin_id))
+            let repair_id = gb_id(mut list, core.repair)
+            slots.push(ba_cloth_gpu.sb_rw_f(3u32, repair_id))
+            let pulled_id = gb_id(mut list, core.pulled)
+            slots.push(ba_cloth_gpu.sb_ro_f(1u32, pulled_id))
+            let carry_id = gb_id(mut list, core.body_carry)
+            slots.push(ba_cloth_gpu.sb_rw_f(4u32, carry_id))
+        }
+        let sj = 0u64
+        while sj < s.steps[si].slots.len() {
+            let skind = s.steps[si].slots[sj].kind
+            let sslot = s.steps[si].slots[sj].slot
+            let rid = gb_id(mut list, s.steps[si].slots[sj].buf)
+            if skind == 0u8 {
+                slots.push(ba_cloth_gpu.sb_ro_f(sslot, rid))
+            } else if skind == 1u8 {
+                slots.push(ba_cloth_gpu.sb_ro_u(sslot, rid))
+            } else {
+                slots.push(ba_cloth_gpu.sb_rw_f(sslot, rid))
+            }
+            sj = sj + 1u64
+        }
+        let mode = s.steps[si].param_mode
+        let params: Vec<u32> = if mode == 0u8 {
+            Vec.new<u32>()
+        } else if mode == 1u8 {
+            tick_params_only(tick)
+        } else {
+            let extra: Vec<u32> = [
+                s.steps[si].extra[0u64],
+                s.steps[si].extra[1u64],
+                s.steps[si].extra[2u64],
+                s.steps[si].extra[3u64],
+            ]
+            tick_params(tick, extra.view_of())
+        }
+        match kind {
+            0u8 => g_dispatch_groups(
+                mut list,
+                s.measure_sig,
+                s.steps[si].groups,
+                params.view_of(),
+                slots.view_of(),
+            )?
+            1u8 => g_dispatch_groups(
+                mut list,
+                s.gather_sig,
+                s.steps[si].groups,
+                params.view_of(),
+                slots.view_of(),
+            )?
+            2u8 => g_dispatch_groups(
+                mut list,
+                s.ease_sig,
+                s.steps[si].groups,
+                params.view_of(),
+                slots.view_of(),
+            )?
+            3u8 => g_dispatch_groups(
+                mut list,
+                s.solve_all_sig,
+                s.steps[si].groups,
+                params.view_of(),
+                slots.view_of(),
+            )?
+            4u8 => g_dispatch_groups(
+                mut list,
+                s.follow_sig,
+                s.steps[si].groups,
+                params.view_of(),
+                slots.view_of(),
+            )?
+            5u8 => g_dispatch_groups(
+                mut list,
+                s.pull_sig,
+                s.steps[si].groups,
+                params.view_of(),
+                slots.view_of(),
+            )?
+            _ => fail ba_cloth_gpu.err("unknown coarse step kind")
+        }
+        si = si + 1u64
+    }
+}

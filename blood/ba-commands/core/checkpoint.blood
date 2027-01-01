@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.checkpoint
+
+pub const SCENE_FILE: str = "scene.blend"
+pub const LIBRARIES_FILE: str = "libraries.blrc"
+pub const REMOTE_PIN_FILE: str = "remote_scene.brsp"
+pub const FORMAT: u64 = 1u64
+
+priv struct Identity {
+    priv scene: str
+    priv frame: i64
+    priv objects: i64
+    priv filepath: str
+    priv view_layer: Option<str>
+    priv cameras: Vec<str>
+}
+
+priv struct Staged {
+    priv scene: bool
+    priv libraries: bool
+    priv remote_pin: bool
+    priv snapshots: Option<std.json.Value>
+}
+
+priv fn put(mut o: std.json.Value, k: str, v: std.json.Value) {
+    let vv = v.clone()
+    ba_commands.jv.set(mut o, k, move vv)
+}
+
+priv fn push_item(mut a: std.json.Value, v: std.json.Value) {
+    let vv = v.clone()
+    ba_commands.jv.push(mut a, move vv)
+}
+
+priv fn is_object(v: std.json.Value) -> bool {
+    let c = v.clone()
+    match c {
+        .Object { keys: _, values: _ } => true,
+        _ => false,
+    }
+}
+
+priv fn is_list(v: std.json.Value) -> bool {
+    let c = v.clone()
+    match c {
+        .List { items: _ } => true,
+        _ => false,
+    }
+}
+
+priv fn is_null(v: std.json.Value) -> bool {
+    let c = v.clone()
+    match c {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn is_hex16(s: str) -> bool {
+    if s.len() != 16 {
+        return false
+    }
+    for i in 0..16 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn missing_blobs(names: Vec<str>) -> ba_protocol.CommandError {
+    let list: str = ""
+    for i in 0..names.len() {
+        if i > 0 {
+            list.push(", ")
+        }
+        list.push(names[i])
+    }
+    ba_commands.jv.err_state("checkpoint: ${names.len()} snapshot blob(s) are missing ($list); the checkpoint would lose them, so the session stays live and must be pinned")
+}
+
+priv fn missing_snapshot_names(state: ba_commands.state.SessionState) -> Vec<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = state.snapshot_order.clone()
+    let keys = state.snapshots.keys_cloned()
+    for i in 0..keys.len() {
+        candidates.push(keys[i].clone())
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..candidates.len() {
+        let name = candidates[i].clone()
+        let m_opt = state.snapshots.get_cloned(name)
+        if m_opt is .Some(m) {
+            let ok = match ba_commands.path.stat_nofollow(m.path) {
+                .Ok(st) => match st.kind {
+                    .File => true,
+                    _ => false,
+                },
+                .Err(_) => false,
+            }
+            if !ok {
+                names.push(m.name.clone())
+            }
+        }
+    }
+    ba_commands.jv.sort_strs(mut names)
+    ba_commands.jv.dedup_sorted_strs(mut names)
+    names
+}
+
+priv fn view_layers(e: ba_commands.dom.NativeEngine) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let raw = match e.rna_get_json("scene.view_layers") {
+        .Ok(s) => s,
+        .Err(sh) => return .Err(ba_commands.jv.err_blender("checkpoint: could not read the scene's view layers: ${ba_commands.dom.ShimError.to_str(sh)}")),
+    }
+    let v = match ba_commands.jv.parse(raw) {
+        .Ok(val) => val,
+        .Err(perr) => return .Err(ba_commands.jv.err_state("checkpoint: scene.view_layers is not a list of names: $perr")),
+    }
+    if !is_list(v) {
+        return .Err(ba_commands.jv.err_state("checkpoint: scene.view_layers is not a list of names"))
+    }
+    let items = ba_commands.jv.items(v)
+    let layers: Vec<str> = Vec.new<str>()
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        match item {
+            .Str { value } => layers.push(value),
+            _ => return .Err(ba_commands.jv.err_state("checkpoint: scene.view_layers is not a list of names")),
+        }
+    }
+    if layers.is_empty() {
+        return .Err(ba_commands.jv.err_state("checkpoint: the scene reports no view layer; the active one cannot be recorded"))
+    }
+    .Ok(layers)
+}
+
+priv fn read_identity(e: ba_commands.dom.NativeEngine) -> Result<Identity, ba_protocol.CommandError> {
+    let raw = match e.scene_inspect_json() {
+        .Ok(s) => s,
+        .Err(sh) => return .Err(ba_commands.jv.err_blender("checkpoint: could not inspect the scene: ${ba_commands.dom.ShimError.to_str(sh)}")),
+    }
+    let report = match ba_commands.jv.parse(raw) {
+        .Ok(v) => v,
+        .Err(perr) => return .Err(ba_commands.jv.err_state("checkpoint: scene.inspect returned invalid JSON: $perr")),
+    }
+    let scene = match ba_commands.jv.str_at(report, "scene_name") {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.jv.err_state("checkpoint: scene.inspect reported no 'scene_name'")),
+    }
+    let frame = match ba_commands.jv.i64_at(report, "frame_current") {
+        .Some(n) => n,
+        .None => return .Err(ba_commands.jv.err_state("checkpoint: scene.inspect reported no 'frame_current'")),
+    }
+    let objects = match ba_commands.jv.i64_at(report, "objects_total") {
+        .Some(n) => n,
+        .None => return .Err(ba_commands.jv.err_state("checkpoint: scene.inspect reported no 'objects_total'")),
+    }
+    let rows_v = match ba_commands.jv.get(report, "objects") {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_state("checkpoint: scene.inspect reported no 'objects' list")),
+    }
+    if !is_list(rows_v) {
+        return .Err(ba_commands.jv.err_state("checkpoint: scene.inspect reported no 'objects' list"))
+    }
+    let rows = ba_commands.jv.items(rows_v)
+    if rows.len().to_i64() != objects {
+        return .Err(ba_commands.jv.err_state("checkpoint: incomplete objects list"))
+    }
+    let cameras: Vec<str> = Vec.new<str>()
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let name = match ba_commands.jv.str_at(row, "name") {
+            .Some(s) => s,
+            .None => return .Err(ba_commands.jv.err_state("checkpoint: scene.inspect reported an object without a name")),
+        }
+        let ty = match ba_commands.jv.str_at(row, "type") {
+            .Some(s) => s,
+            .None => return .Err(ba_commands.jv.err_state("checkpoint: missing object type")),
+        }
+        if ty == "CAMERA" {
+            cameras.push(name)
+        }
+    }
+    let layers = view_layers(e)?
+    let view_layer: Option<str> = .Some(layers[0].clone())
+    let filepath = e.file_path()
+    .Ok(Identity {
+        scene: scene,
+        frame: frame,
+        objects: objects,
+        filepath: filepath,
+        view_layer: view_layer,
+        cameras: cameras,
+    })
+}
+
+priv fn digest_of_bytes(bytes: [u8], cameras: Vec<str>) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match ba_commands.blend_digest.digest_blend_doc(bytes) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.jv.err_state("checkpoint: could not digest the scene: $e")),
+    }
+    let full = ba_commands.jv.blake3_hex(bytes)
+    let scene16: str = full[0..16].clone()
+    let cams = cameras.clone()
+    ba_commands.jv.sort_strs(mut cams)
+    let arr = ba_commands.jv.arr()
+    for i in 0..cams.len() {
+        push_item(mut arr, ba_commands.jv.str_v(cams[i]))
+    }
+    let o = ba_commands.jv.obj()
+    put(mut o, "scene", ba_commands.jv.str_v(scene16))
+    put(mut o, "blake3", ba_commands.jv.str_v(full))
+    put(mut o, "cameras", arr)
+    .Ok(o)
+}
+
+priv fn edit_lease_json(l: ba_commands.svc.types.EditLease) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    put(mut o, "id", ba_commands.jv.str_v(l.id))
+    put(mut o, "path", ba_commands.jv.str_v(l.path))
+    put(mut o, "owner", ba_commands.jv.str_v(l.owner))
+    put(mut o, "acquired_at", ba_commands.jv.u64_v(l.acquired_at))
+    put(mut o, "read_only", ba_commands.jv.bool_v(l.read_only))
+    o
+}
+
+priv fn access_json(a: ba_commands.state.SceneAccess) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let lease_opt = a.lease.clone()
+    if lease_opt is .Some(lease) {
+        put(mut o, "lease", edit_lease_json(lease))
+    } else {
+        put(mut o, "lease", ba_commands.jv.null_v())
+    }
+    put(mut o, "read_only", ba_commands.jv.bool_v(a.read_only))
+    let stale_opt = a.stale.clone()
+    if stale_opt is .Some(stale) {
+        put(mut o, "stale", ba_commands.jv.str_v(stale))
+    } else {
+        put(mut o, "stale", ba_commands.jv.null_v())
+    }
+    o
+}
+
+priv fn loaded_source_json(ls: ba_commands.state.LoadedSource) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    put(mut o, "file", ba_commands.jv.str_v(ls.file))
+    put(mut o, "source", ba_commands.jv.str_v(ls.source))
+    put(mut o, "hash", ba_commands.jv.str_v(ls.hash))
+    o
+}
+
+priv fn discard(dir: str, state: ba_commands.state.SessionState, staged: Staged) needs { std.sys.Fs } {
+    if staged.scene {
+        ba_commands.path.remove_quiet(ba_commands.path.join(dir, SCENE_FILE))
+    }
+    if staged.libraries {
+        ba_commands.path.remove_quiet(ba_commands.path.join(dir, LIBRARIES_FILE))
+    }
+    if staged.remote_pin {
+        ba_commands.path.remove_quiet(ba_commands.path.join(dir, REMOTE_PIN_FILE))
+    }
+    let snap_opt = staged.snapshots.clone()
+    if snap_opt is .Some(manifest) {
+        let blobs_dir = ba_commands.path.join(dir, ba_commands.state.SNAPSHOTS_DIR)
+        let kept_dir = ba_commands.path.join(dir, ba_commands.file_rollback.STORE_DIR)
+        let rows_v = ba_commands.jv.get(manifest, "snapshots")
+        if rows_v is .Some(rv) {
+            if is_list(rv) {
+                let rows = ba_commands.jv.items(rv)
+                for i in 0..rows.len() {
+                    let row = rows[i].clone()
+                    let file_opt = ba_commands.jv.str_at(row, "file")
+                    if file_opt is .Some(file) {
+                        if ba_commands.path.plain_file_name(file) {
+                            let blob = ba_commands.path.join(blobs_dir, file)
+                            ba_commands.path.remove_quiet(blob)
+                            let blrc_opt = ba_commands.path.with_extension(blob, "blrc")
+                            if blrc_opt is .Some(blrc) {
+                                ba_commands.path.remove_quiet(blrc)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let blobs = state.files.blobs()
+        for i in 0..blobs.len() {
+            let hash = blobs[i].clone()
+            ba_commands.path.remove_quiet(ba_commands.path.join(kept_dir, hash))
+        }
+    }
+}
+
+priv fn save_into(mut ctx: ba_commands.state.CommandContext, dir: str, mut staged: Staged) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if !ba_commands.path.is_dir(dir) {
+        return .Err(ba_commands.jv.err_state("checkpoint: staging dir $dir does not exist; parks write a new epoch dir"))
+    }
+    let scene_file = ba_commands.path.join(dir, SCENE_FILE)
+    if ba_commands.path.exists(scene_file) {
+        return .Err(ba_commands.jv.err_state("checkpoint: $scene_file already exists; a park never overwrites a committed epoch"))
+    }
+    if ctx.engine.has_dirty_images() {
+        return .Err(ba_commands.jv.err_state("checkpoint: unsaved painted image cannot be parked"))
+    }
+    let missing = missing_snapshot_names(ctx.state)
+    if missing.len() > 0 {
+        return .Err(missing_blobs(missing))
+    }
+    let auto_opt = ctx.state.auto_sim_cache_dir.clone()
+    if auto_opt is .Some(auto_dir) {
+        let bs_opt = ctx.state.blood_scene.clone()
+        let inside = false
+        if bs_opt is .Some(bs) {
+            for i in 0..bs.overlay.snow.len() {
+                if ba_commands.path.is_under(bs.overlay.snow[i].cache_dir, auto_dir) {
+                    inside = true
+                }
+            }
+            for i in 0..bs.overlay.liquids.len() {
+                if ba_commands.path.is_under(bs.overlay.liquids[i].cache_dir, auto_dir) {
+                    inside = true
+                }
+            }
+        }
+        if inside {
+            ctx.state.keep_auto_sim_cache = true
+        }
+    }
+    let identity = read_identity(ctx.engine)?
+    let bytes = ctx.engine.exact_save()
+    let digest = digest_of_bytes(bytes.view_of(), identity.cameras)?
+    let started = std.sys.Clock.now()
+    match ba_commands.path.write_atomic(scene_file, bytes.view_of(), "checkpoint") {
+        .Ok(()) => {
+            staged.scene = true
+        }
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_io("checkpoint: exact save of the scene", scene_file, e))
+        }
+    }
+    let on_disk = match ba_commands.path.stat_follow(scene_file) {
+        .Ok(st) => st.len,
+        .Err(e) => return .Err(ba_commands.jv.err_io("checkpoint: could not read back the scene", scene_file, e)),
+    }
+    let written: u64 = bytes.len()
+    if on_disk != written {
+        return .Err(ba_commands.jv.err_state("checkpoint: $scene_file holds $on_disk bytes, the exact save reported $written"))
+    }
+    let snapshots = match ctx.state.save_snapshots(dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_state("checkpoint: could not move the session's snapshots into the checkpoint: $e")),
+    }
+    staged.snapshots = .Some(snapshots.clone())
+    let pinned_opt = ba_commands.jv.get(snapshots, "pinned")
+    if pinned_opt is .Some(pinned_v) {
+        if is_list(pinned_v) {
+            let rows = ba_commands.jv.items(pinned_v)
+            if rows.len() > 0 {
+                let names: Vec<str> = Vec.new<str>()
+                for i in 0..rows.len() {
+                    let row = rows[i].clone()
+                    let n_opt = ba_commands.jv.str_at(row, "name")
+                    if n_opt is .Some(n) {
+                        names.push(n)
+                    }
+                }
+                return .Err(missing_blobs(names))
+            }
+        }
+    }
+    let lib_bytes = ba_commands.render_inputs.library_receipts_encode(ctx.state.inputs)
+    if lib_bytes.len() > 0 {
+        let sidecar = ba_commands.path.join(dir, LIBRARIES_FILE)
+        match ba_commands.path.write_atomic(sidecar, lib_bytes.view_of(), "checkpoint-libraries") {
+            .Ok(()) => {
+                staged.libraries = true
+            }
+            .Err(e) => {
+                return .Err(ba_commands.jv.err_io("checkpoint: could not write libraries receipt", sidecar, e))
+            }
+        }
+    }
+    let pin_sidecar = ba_commands.path.join(dir, REMOTE_PIN_FILE)
+    let pin_opt = ctx.state.active_remote_scene(ctx.engine)
+    if pin_opt is .Some(pin) {
+        let enc = ba_commands.farm_abi.remote_run.encode_pin_le(pin)
+        match enc {
+            .Ok(encoded) => {
+                match ba_commands.path.write_atomic(pin_sidecar, encoded.view_of(), "checkpoint-remote-pin") {
+                    .Ok(()) => {
+                        staged.remote_pin = true
+                    }
+                    .Err(e) => {
+                        return .Err(ba_commands.jv.err_io("checkpoint: could not write remote scene pin", pin_sidecar, e))
+                    }
+                }
+            }
+            .Err(e) => {
+                return .Err(ba_commands.jv.err_state("checkpoint: could not encode remote scene pin: $e"))
+            }
+        }
+    } else {
+        if ba_commands.path.is_file(pin_sidecar) {
+            ba_commands.path.remove_quiet(pin_sidecar)
+        }
+    }
+    ba_commands.path.sync_dir_quiet(dir)
+    let ended = std.sys.Clock.now()
+    let elapsed_ms = ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, ended))
+    let created_at = ba_commands.engine_os.now_secs()
+    let build = ba_commands.jv.obj()
+    put(mut build, "version", ba_commands.jv.str_v(ctx.state.build_info.version))
+    put(mut build, "commit", ba_commands.jv.str_v(ctx.state.build_info.commit))
+    put(mut build, "date", ba_commands.jv.str_v(ctx.state.build_info.date))
+    put(mut build, "lib", ba_commands.jv.str_v(""))
+    put(mut build, "lib_patch", ba_commands.jv.null_v())
+    let ls_opt = ctx.state.loaded_source.clone()
+    let ls_val = if ls_opt is .Some(ls) {
+        loaded_source_json(ls)
+    } else {
+        ba_commands.jv.null_v()
+    }
+    let access_val = access_json(ctx.state.access.clone())
+    let out = ba_commands.jv.obj()
+    put(mut out, "format", ba_commands.jv.u64_v(FORMAT))
+    put(mut out, "scene_file", ba_commands.jv.str_v(SCENE_FILE))
+    put(mut out, "bytes", ba_commands.jv.u64_v(written))
+    put(mut out, "digest", digest)
+    put(mut out, "objects", ba_commands.jv.i64_v(identity.objects))
+    put(mut out, "file", ba_commands.jv.str_v(identity.filepath))
+    put(mut out, "dirty", ba_commands.jv.bool_v(ctx.state.dirty))
+    put(mut out, "loaded_source", ls_val)
+    put(mut out, "scene_access", access_val)
+    put(mut out, "frame", ba_commands.jv.i64_v(identity.frame))
+    put(mut out, "scene", ba_commands.jv.str_v(identity.scene))
+    put(mut out, "view_layer", ba_commands.jv.opt_str_v(identity.view_layer))
+    put(mut out, "command_count", ba_commands.jv.u64_v(ctx.state.command_count))
+    put(mut out, "gpu_capable", ba_commands.jv.bool_v(ctx.engine.gpu_enabled()))
+    put(mut out, "blender_version", ba_commands.jv.str_v(ctx.engine.version()))
+    put(mut out, "lib_patch", ba_commands.jv.null_v())
+    put(mut out, "build", build)
+    put(mut out, "snapshots", snapshots)
+    put(mut out, "created_at", ba_commands.jv.u64_v(created_at))
+    put(mut out, "elapsed_ms", ba_commands.jv.f64_v(elapsed_ms))
+    .Ok(out)
+}
+
+/// Write a checkpoint of the live scene into `dir` and return its metadata.
+pub fn save(mut ctx: ba_commands.state.CommandContext, dir: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let staged = Staged {
+        scene: false,
+        libraries: false,
+        remote_pin: false,
+        snapshots: .None,
+    }
+    match save_into(mut ctx, dir, mut staged) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => {
+            discard(dir, ctx.state, staged)
+            .Err(e)
+        }
+    }
+}
+
+priv fn checkpoint_fields(meta: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    if !is_object(meta) {
+        return .Err(ba_commands.jv.err_state("checkpoint: metadata is not a JSON object"))
+    }
+    let inner_opt = ba_commands.jv.get(meta, "checkpoint")
+    if inner_opt is .Some(inner) {
+        if is_object(inner) {
+            return .Ok(inner)
+        }
+    }
+    .Ok(meta.clone())
+}
+
+priv fn meta_value(fields: std.json.Value, key: str) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match ba_commands.jv.get(fields, key) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_commands.jv.err_state("checkpoint: metadata has no '${key}'"))
+    }
+}
+
+priv fn meta_str(fields: std.json.Value, key: str) -> Result<str, ba_protocol.CommandError> {
+    let v = meta_value(fields, key)?
+    match v {
+        .Str { value } => .Ok(value)
+        _ => .Err(ba_commands.jv.err_state("checkpoint: metadata '${key}' is not a string"))
+    }
+}
+
+priv fn meta_u64(fields: std.json.Value, key: str) -> Result<u64, ba_protocol.CommandError> {
+    if !ba_commands.jv.has(fields, key) {
+        return .Err(ba_commands.jv.err_state("checkpoint: metadata has no '${key}'"))
+    }
+    match ba_commands.jv.u64_at(fields, key) {
+        .Some(n) => .Ok(n)
+        .None => .Err(ba_commands.jv.err_state("checkpoint: metadata '${key}' is not an unsigned integer"))
+    }
+}
+
+priv fn meta_i64(fields: std.json.Value, key: str) -> Result<i64, ba_protocol.CommandError> {
+    if !ba_commands.jv.has(fields, key) {
+        return .Err(ba_commands.jv.err_state("checkpoint: metadata has no '${key}'"))
+    }
+    match ba_commands.jv.i64_at(fields, key) {
+        .Some(n) => .Ok(n)
+        .None => .Err(ba_commands.jv.err_state("checkpoint: metadata '${key}' is not an integer"))
+    }
+}
+
+priv fn meta_bool(fields: std.json.Value, key: str) -> Result<bool, ba_protocol.CommandError> {
+    if !ba_commands.jv.has(fields, key) {
+        return .Err(ba_commands.jv.err_state("checkpoint: metadata has no '${key}'"))
+    }
+    match ba_commands.jv.bool_at(fields, key) {
+        .Some(b) => .Ok(b)
+        .None => .Err(ba_commands.jv.err_state("checkpoint: metadata '${key}' is not a boolean"))
+    }
+}
+
+priv fn meta_path(fields: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    let file_opt = ba_commands.jv.get(fields, "file")
+    match file_opt {
+        .Some(v) => {
+            match v {
+                .Str { value } => .Ok(value)
+                .Null => .Ok("")
+                _ => .Err(ba_commands.jv.err_state("checkpoint: metadata 'file' is not a string"))
+            }
+        }
+        .None => {
+            let fp_opt = ba_commands.jv.get(fields, "filepath")
+            match fp_opt {
+                .Some(v2) => {
+                    match v2 {
+                        .Str { value } => .Ok(value)
+                        .Null => .Ok("")
+                        _ => .Err(ba_commands.jv.err_state("checkpoint: metadata 'filepath' is not a string"))
+                    }
+                }
+                .None => .Err(ba_commands.jv.err_state("checkpoint: metadata has no .blend file path ('file')"))
+            }
+        }
+    }
+}
+
+priv fn obj_req_str(v: std.json.Value, key: str, what: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.str_at(v, key) {
+        .Some(s) => .Ok(s)
+        .None => .Err(ba_commands.jv.err_state("checkpoint: $what missing '${key}'"))
+    }
+}
+
+priv fn obj_req_u64(v: std.json.Value, key: str, what: str) -> Result<u64, ba_protocol.CommandError> {
+    if !ba_commands.jv.has(v, key) {
+        return .Err(ba_commands.jv.err_state("checkpoint: $what missing '${key}'"))
+    }
+    match ba_commands.jv.u64_at(v, key) {
+        .Some(n) => .Ok(n)
+        .None => .Err(ba_commands.jv.err_state("checkpoint: $what '${key}' is not an unsigned integer"))
+    }
+}
+
+priv fn parse_loaded_source(fields: std.json.Value) -> Result<Option<ba_commands.state.LoadedSource>, ba_protocol.CommandError> {
+    let opt = ba_commands.jv.get(fields, "loaded_source")
+    match opt {
+        .None => .Ok(.None)
+        .Some(v) => {
+            if is_null(v) {
+                return .Ok(.None)
+            }
+            if !is_object(v) {
+                return .Err(ba_commands.jv.err_state("checkpoint: metadata 'loaded_source' is not an object"))
+            }
+            let file = obj_req_str(v, "file", "metadata 'loaded_source'")?
+            let source = obj_req_str(v, "source", "metadata 'loaded_source'")?
+            let hash = obj_req_str(v, "hash", "metadata 'loaded_source'")?
+            .Ok(.Some(ba_commands.state.LoadedSource { file: file, source: source, hash: hash }))
+        }
+    }
+}
+
+priv fn parse_access(fields: std.json.Value) -> Result<ba_commands.state.SceneAccess, ba_protocol.CommandError> {
+    let opt = ba_commands.jv.get(fields, "scene_access")
+    match opt {
+        .None => .Ok(ba_commands.state.SceneAccess.default_access())
+        .Some(v) => {
+            if is_null(v) {
+                return .Ok(ba_commands.state.SceneAccess.default_access())
+            }
+            if !is_object(v) {
+                return .Err(ba_commands.jv.err_state("checkpoint: metadata 'scene_access' is not an object"))
+            }
+            let read_only = ba_commands.jv.bool_or(v, "read_only", false)
+            let lease_opt_v = ba_commands.jv.get(v, "lease")
+            let lease: Option<ba_commands.svc.types.EditLease> = if lease_opt_v is .Some(lv) {
+                if is_null(lv) {
+                    .None
+                } else {
+                    if is_object(lv) {
+                        let id = obj_req_str(lv, "id", "metadata 'scene_access.lease'")?
+                        let path = obj_req_str(lv, "path", "metadata 'scene_access.lease'")?
+                        let owner = obj_req_str(lv, "owner", "metadata 'scene_access.lease'")?
+                        let acquired_at = obj_req_u64(lv, "acquired_at", "metadata 'scene_access.lease'")?
+                        let lro = ba_commands.jv.bool_or(lv, "read_only", false)
+                        .Some(ba_commands.svc.types.EditLease {
+                            id: id,
+                            path: path,
+                            owner: owner,
+                            acquired_at: acquired_at,
+                            read_only: lro,
+                        })
+                    } else {
+                        return .Err(ba_commands.jv.err_state("checkpoint: metadata 'scene_access.lease' is not an object"))
+                    }
+                }
+            } else {
+                .None
+            }
+            let stale_opt_v = ba_commands.jv.get(v, "stale")
+            let stale: Option<str> = if stale_opt_v is .Some(sv) {
+                match sv {
+                    .Str { value } => .Some(value)
+                    .Null => .None
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+            .Ok(ba_commands.state.SceneAccess {
+                lease: lease,
+                read_only: read_only,
+                stale: stale,
+            })
+        }
+    }
+}
+
+priv fn restore_filepath(mut e: ba_commands.dom.NativeEngine, expected: str) -> Result<(), ba_protocol.CommandError> {
+    let path_opt: Option<str> = if expected.is_empty() {
+        .None
+    } else {
+        .Some(expected.clone())
+    }
+    match e.file_set_filepath(path_opt) {
+        .Ok(()) => {}
+        .Err(sh) => return .Err(ba_commands.jv.err_blender("checkpoint: could not restore the .blend filepath '$expected': ${ba_commands.dom.ShimError.to_str(sh)}")),
+    }
+    let now = e.file_path()
+    if now != expected {
+        return .Err(ba_commands.jv.err_state("checkpoint: filepath did not restore: the checkpoint records '$expected', the worker reports '$now'"))
+    }
+    .Ok(())
+}
+
+priv fn restore_frame(mut e: ba_commands.dom.NativeEngine, expected: i64) -> Result<(), ba_protocol.CommandError> {
+    let lo = std.i32.MIN.to_i64()
+    let hi = std.i32.MAX.to_i64()
+    if expected < lo || expected > hi {
+        return .Err(ba_commands.jv.err_state("checkpoint: frame $expected is outside Blender's frame range"))
+    }
+    let frame = expected.to_i32()
+    match e.scene_set_frame(frame) {
+        .Ok(()) => .Ok(())
+        .Err(sh) => .Err(ba_commands.jv.err_blender("checkpoint: could not restore frame $frame: ${ba_commands.dom.ShimError.to_str(sh)}"))
+    }
+}
+
+priv fn verify_identity(expected: Identity, got: Identity) -> Result<(), ba_protocol.CommandError> {
+    if expected.filepath != got.filepath {
+        return .Err(ba_commands.jv.err_state("checkpoint: restored filepath '${got.filepath}' does not match the checkpoint's '${expected.filepath}'"))
+    }
+    if expected.scene != got.scene {
+        return .Err(ba_commands.jv.err_state("checkpoint: restored scene '${got.scene}' does not match the checkpoint's '${expected.scene}'"))
+    }
+    if got.frame != expected.frame {
+        return .Err(ba_commands.jv.err_state("checkpoint: restored frame ${got.frame} does not match the checkpoint's ${expected.frame}"))
+    }
+    if got.objects != expected.objects {
+        return .Err(ba_commands.jv.err_state("checkpoint: restored scene has ${got.objects} objects, the checkpoint recorded ${expected.objects}"))
+    }
+    let got_vl = got.view_layer.clone()
+    if expected.view_layer is .Some(vl) {
+        let ok = match got_vl {
+            .Some(g) => g == vl,
+            .None => false,
+        }
+        if !ok {
+            return .Err(ba_commands.jv.err_state("checkpoint: restored view layer does not match the checkpoint's '$vl'"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn verify_digest(fields: std.json.Value, e: ba_commands.dom.NativeEngine, got: Identity) -> Result<(), ba_protocol.CommandError> {
+    let recorded = match ba_commands.jv.get(fields, "digest") {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_state("checkpoint: metadata has no 'digest'; the restored scene cannot be verified")),
+    }
+    let bytes = e.exact_save()
+    let computed = digest_of_bytes(bytes.view_of(), got.cameras)?
+    if !ba_commands.jv.eq_val(computed, recorded) {
+        let cs = ba_commands.jv.encode(computed)
+        let rs = ba_commands.jv.encode(recorded)
+        return .Err(ba_commands.jv.err_state("checkpoint: the restored scene's digest $cs does not match the checkpoint's $rs; the copy and the metadata are not the same parked state"))
+    }
+    .Ok(())
+}
+
+priv fn load_scene(mut e: ba_commands.dom.NativeEngine, path: str, fields: std.json.Value, expected: Identity) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match e.file_open_exact(path) {
+        .Ok(_) => {}
+        .Err(sh) => return .Err(ba_commands.jv.err_blender("checkpoint: could not open $path: ${ba_commands.dom.ShimError.to_str(sh)}; the checkpoint stays, do not edit or discard it")),
+    }
+    let got = read_identity(e)?
+    if got.filepath != expected.filepath {
+        restore_filepath(mut e, expected.filepath)?
+    }
+    if got.frame != expected.frame {
+        restore_frame(mut e, expected.frame)?
+    }
+    let restored = read_identity(e)?
+    verify_identity(expected, restored)?
+    verify_digest(fields, e, restored)?
+    .Ok(())
+}
+
+/// Restore a parked session from the checkpoint in `dir` into this fresh process.
+pub fn restore(mut ctx: ba_commands.state.CommandContext, dir: str, meta: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let fields = checkpoint_fields(meta)?
+    let fmt_val = ba_commands.jv.get_or_null(fields, "format")
+    let fmt_ok = match ba_commands.jv.u64_at(fields, "format") {
+        .Some(f) => f == FORMAT,
+        .None => false,
+    }
+    if !fmt_ok {
+        let fs = ba_commands.jv.encode(fmt_val)
+        return .Err(ba_commands.jv.err_state("checkpoint: unsupported metadata format $fs; this build writes $FORMAT"))
+    }
+    let scene_file_name: str = match ba_commands.jv.str_at(fields, "scene_file") {
+        .Some(s) => s,
+        .None => SCENE_FILE,
+    }
+    if !ba_commands.path.plain_file_name(scene_file_name) {
+        return .Err(ba_commands.jv.err_state("checkpoint: scene file '$scene_file_name' must be a plain file name inside the checkpoint dir"))
+    }
+    let path = ba_commands.path.join(dir, scene_file_name)
+    let expected_bytes = meta_u64(fields, "bytes")?
+    let expected = Identity {
+        scene: meta_str(fields, "scene")?,
+        frame: meta_i64(fields, "frame")?,
+        objects: meta_i64(fields, "objects")?,
+        filepath: meta_path(fields)?,
+        view_layer: .Some(meta_str(fields, "view_layer")?),
+        cameras: Vec.new<str>(),
+    }
+    let dirty = meta_bool(fields, "dirty")?
+    let command_count = meta_u64(fields, "command_count")?
+    let loaded_source = parse_loaded_source(fields)?
+    let access = parse_access(fields)?
+    let recorded_blender = meta_str(fields, "blender_version")?
+    let mine = ctx.engine.version()
+    if recorded_blender != mine {
+        return .Err(ba_commands.jv.err_state("checkpoint: written by Blender $recorded_blender, this worker runs $mine; a parked session resumes only on the build it was parked with"))
+    }
+    let lib_patch_opt = ba_commands.jv.str_at(fields, "lib_patch")
+    if lib_patch_opt is .Some(recorded_patch) {
+        if !recorded_patch.is_empty() {
+            return .Err(ba_commands.jv.err_state("checkpoint: written with ba lib patch $recorded_patch, this worker has none; restore refuses a different shim"))
+        }
+    }
+    let gpu_capable = meta_bool(fields, "gpu_capable")?
+    if !gpu_capable && ctx.engine.gpu_enabled() {
+        return .Err(ba_commands.jv.err_state("checkpoint: parked in a GPU-free session; this worker is GPU-capable, and automatic promotion is disabled"))
+    }
+    let lib_sidecar = ba_commands.path.join(dir, LIBRARIES_FILE)
+    let inputs: ba_commands.render_inputs.Inputs = if ba_commands.path.exists(lib_sidecar) {
+        let lib_bytes = match ba_commands.path.read_bytes(lib_sidecar) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_io("checkpoint: could not read libraries receipt", lib_sidecar, e)),
+        }
+        let receipts = match ba_commands.render_inputs.library_receipts_decode(lib_bytes.view_of()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(ba_commands.jv.err_state("checkpoint: $lib_sidecar: $e")),
+        }
+        let inp = ba_commands.render_inputs.Inputs.new()
+        inp.restore_library_receipts(receipts.view_of())
+        inp
+    } else {
+        ba_commands.render_inputs.Inputs.new()
+    }
+    let pin_sidecar = ba_commands.path.join(dir, REMOTE_PIN_FILE)
+    let remote_pin: Option<ba_farm.RemoteScenePin> = if ba_commands.path.is_file(pin_sidecar) {
+        let pin_bytes = match ba_commands.path.read_bytes(pin_sidecar) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_io("checkpoint: could not read remote scene pin", pin_sidecar, e)),
+        }
+        match ba_commands.farm_abi.remote_run.decode_pin_le(pin_bytes.view_of()) {
+            .Ok(pin) => .Some(pin),
+            .Err(e) => return .Err(ba_commands.jv.err_state("checkpoint: invalid remote scene pin sidecar: $e")),
+        }
+    } else {
+        .None
+    }
+    let disk_len = match ba_commands.path.stat_follow(path) {
+        .Ok(st) => st.len,
+        .Err(e) => return .Err(ba_commands.jv.err_io("checkpoint: could not stat the scene file", path, e)),
+    }
+    if disk_len != expected_bytes || disk_len == 0u64 {
+        return .Err(ba_commands.jv.err_state("checkpoint: $disk_len bytes, expected $expected_bytes"))
+    }
+    let digest_v = match ba_commands.jv.get(fields, "digest") {
+        .Some(d) => d,
+        .None => return .Err(ba_commands.jv.err_state("checkpoint: missing or invalid content digest")),
+    }
+    let digest_ok = match ba_commands.jv.str_at(digest_v, "scene") {
+        .Some(s) => is_hex16(s),
+        .None => false,
+    }
+    if !digest_ok {
+        return .Err(ba_commands.jv.err_state("checkpoint: missing or invalid content digest"))
+    }
+    let snapshots = match ba_commands.jv.get(fields, "snapshots") {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.jv.err_state("checkpoint: metadata has no 'snapshots' manifest; the checkpoint cannot restore the session's snapshots")),
+    }
+    let before = ctx.engine.checkpoint()
+    let loaded: Result<(), ba_protocol.CommandError> = match load_scene(mut ctx.engine, path, fields, expected) {
+        .Ok(()) => {
+            match ctx.state.load_snapshots(dir, snapshots) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err(ba_commands.jv.err_state("checkpoint: could not restore the session's snapshots: $e")),
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+    match loaded {
+        .Ok(()) => {}
+        .Err(e) => {
+            let back = ctx.engine.restore(before)
+            let final_err = match back {
+                .Ok(()) => e,
+                .Err(fe) => ba_commands.jv.with_rollback_error(move e, "the scene the process held could not be put back either: ${ba_commands.dom.ShimError.to_str(fe)}"),
+            }
+            return .Err(final_err)
+        }
+    }
+    ctx.state.oracle_cache = .None
+    ctx.state.shot_tiles = ba_commands.shots.TileCache.new()
+    ctx.state.shutdown_requested = false
+    ctx.state.inputs = inputs
+    ctx.state.dirty = dirty
+    ctx.state.loaded_source = loaded_source
+    ctx.state.command_count = command_count
+    ctx.state.restore_access(access)
+    match remote_pin {
+        .Some(pin) => ctx.state.set_remote_scene(ctx.engine, pin)
+        .None => ctx.state.clear_remote_scene()
+    }
+    .Ok(ba_commands.jv.obj())
+}

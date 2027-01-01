@@ -1,0 +1,1984 @@
+//! Evaluate on the authored polygon cage. Triangulating first would turn
+//! every quad diagonal into a subdivision edge and split UV seams into cracks.
+//! Unsupported stacks keep the authored mesh, never a partial stack.
+namespace ba_core.blend_bridge.eval
+
+pub fn ba_core.blend_bridge.LoadedBlend.viewport_mesh_scene(path: str) -> Result<ba_scene_graph.Scene, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    eva_viewport_scene(path, false)
+}
+
+pub fn ba_core.blend_bridge.LoadedBlend.viewport_export_scene(path: str) -> Result<ba_scene_graph.Scene, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    eva_viewport_scene(path, true)
+}
+
+priv fn eva_viewport_scene(path: str, export: bool) -> Result<ba_scene_graph.Scene, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let bytes = ba_core.fs_read(path)?
+    let blend_owned = ba_core.lift_blend(
+        ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX)
+    )?
+    blend_owned.evaluation = ba_blend.InstanceMode.Viewport
+    let document = ba_core.blake3_16(blend_owned.bytes.view_of())
+    let ns_key = ba_core.blend_bridge.key(document, b"viewport", 0u64)
+    let dir: str = match ba_core.path_parent(path) {
+        .Some(p) => if p.is_empty() { "." } else { p }
+        .None => "."
+    }
+    let file = ba_blend.BlendOwned.as_view(blend_owned)
+    let scene = ba_core.blend_bridge.lower(file, document, ns_key, dir)?
+    if export {
+        ba_core.glb.glbv_append(file, path, ns_key, mut scene)?
+    }
+    ba_core.glb.round_normals(mut scene)
+    .Ok(scene)
+}
+
+pub fn charge(mut remaining: u64, cost: u64) -> Result<(), ba_core.Error> {
+    let next = ba_core.checked_sub_u64(remaining, cost)
+    match next {
+        .Some(v) => {
+            remaining = v
+            .Ok(())
+        }
+        .None => .Err(ba_core.err("scene modifier work limit"))
+    }
+}
+
+pub fn charge_factor(factor: u64, cage: ba_core.geonodes.Mesh, mut remaining: u64) -> Result<(), ba_core.Error> {
+    let size0 = cage.vertex_count()
+    let size1 = cage.topology.indices.len()
+    let size = if size0 > size1 { size0 } else { size1 }
+    ba_core.ensure(factor > 0u64, "invalid expansion")?
+    charge(mut remaining, std.u64.saturating_mul(size, factor))
+}
+
+priv fn eva_preflight(op: ba_core.geonodes.Modifier, cage: ba_core.geonodes.Mesh, mut remaining: u64) -> Result<(), ba_core.Error> {
+    let factor: u64 = match op {
+        .Array(a) => a.count.to_u64()
+        .Mirror(m) => {
+            let n = 0u64
+            let i = 0u64
+            while i < 3u64 {
+                if m.axes[i] {
+                    n += 1u64
+                }
+                i += 1u64
+            }
+            1u64 << n
+        }
+        .Solidify(_) => 6u64
+        .Bevel(b) => 4u64 * (1u64 + b.segments.to_u64())
+        .Subsurf(s) => {
+            ba_core.ensure(s.levels <= 11u32, "subdivision level limit")?
+            let n0 = cage.topology.indices.len()
+            let n1 = cage.vertex_count()
+            let base = if n0 > n1 { n0 } else { n1 }
+            let pow4 = 1u64
+            let li = 0u32
+            while li < s.levels {
+                pow4 = std.u64.saturating_mul(pow4, 4u64)
+                li += 1u32
+            }
+            let cost = std.u64.saturating_mul(base, pow4)
+            let work = if s.levels > 1u32 { cost / 4u64 * 3u64 } else { cost }
+            let next = ba_core.checked_sub_u64(remaining, work)
+            match next {
+                .Some(v) => {
+                    remaining = v
+                    return .Ok(())
+                }
+                .None => return .Err(ba_core.err("scene modifier work limit"))
+            }
+        }
+        .Displace(_) => 1u64
+        .Armature(_) => {
+            return ba_core.bail("skinning must precede cage evaluation")
+        }
+    }
+    charge_factor(factor, cage, mut remaining)
+}
+
+// The evaluator bevels every edge. Never apply it to coplanar grid
+// edges that Blender excludes via the angle limit.
+priv fn eva_all_edges_selected(cage: ba_core.geonodes.Mesh, angle: f32) -> Result<bool, ba_core.Error> {
+    let threshold = (angle + 0.000000175f32).cos()
+    let pos = cage.positions.clone()
+    let adjacent = Map.new<ba_core.U32Pair, math.Vec3>()
+    let faces = cage.topology.faces()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let flen = face.len()
+        let origin = pos[face[0u64].to_u64()].truncate()
+        let sum = math.Vec3.ZERO
+        let k = 0u64
+        while k < flen {
+            let a = face[k]
+            let b = face[(k + 1u64) % flen]
+            let pa = pos[a.to_u64()].truncate().sub(origin)
+            let pb = pos[b.to_u64()].truncate().sub(origin)
+            sum = sum.add(pa.cross(pb))
+            k += 1u64
+        }
+        let normal = sum.normalize_or_zero()
+        let j = 0u64
+        while j < flen {
+            let a = face[j]
+            let b = face[(j + 1u64) % flen]
+            let key = eva_edge_key_u32(a, b)
+            let other = adjacent.replace(key, normal)
+            if other is .Some(prev) {
+                if normal.dot(prev) >= threshold {
+                    return .Ok(false)
+                }
+            }
+            j += 1u64
+        }
+        fi += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn eva_edge_key_u32(a: u32, b: u32) -> ba_core.U32Pair {
+    if a <= b {
+        ba_core.U32Pair { a: a, b: b }
+    } else {
+        ba_core.U32Pair { a: b, b: a }
+    }
+}
+
+priv fn eva_edge_key_i32(a: i32, b: i32) -> ba_core.I32Pair {
+    if a <= b {
+        ba_core.I32Pair { a: a, b: b }
+    } else {
+        ba_core.I32Pair { a: b, b: a }
+    }
+}
+
+priv fn eva_reflect_or_unmerged_array(stack: [Step]) -> bool {
+    let i = 0u64
+    while i < stack.len() {
+        let ok = match stack[i].clone() {
+            .Reflection(_, _, _) => true
+            .Geometry(.Array(a), _) => match a.merge {
+                .None => true
+                _ => false
+            }
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eva_f2_slice_eq(a: [[f32; 2]], b: [[f32; 2]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i][0] != b[i][0] || a[i][1] != b[i][1] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub enum Step {
+    Geometry(ba_core.geonodes.Modifier, Option<f32>)
+    Subdivision(ba_core.geonodes.Modifier, u32)
+    SubdivisionUv(ba_core.geonodes.Modifier, u32, u8, Vec<(u32, u32, f32)>)
+    Profile {
+        op: ba_core.geonodes.Bevel
+        options: ba_core.blend_bridge.bevel_geometry.BevelGeometryOptions
+        angle: Option<f32>
+        weights: Option<Vec<(u32, u32, f32)>>
+        outer_arc: bool
+        material: Option<i32>
+    }
+    Reflection(math.Mat4, Option<f32>, bool)
+    Shell {
+        op: ba_core.geonodes.Solidify
+        even: bool
+        flip: bool
+    }
+    QualityShell(ba_core.geonodes.Solidify, bool, bool)
+    Clouds(ba_core.blend_bridge.clouds.Clouds)
+    VectorNoise(ba_core.blend_bridge.noise_geometry.Displacement)
+    Triangulate {
+        min: u64
+        quad: i64
+        ngon: i64
+    }
+    Boolean(ba_core.blend_bridge.boolean.Operand)
+}
+
+// A Triangulate modifier changes the cage seen by *subsequent* modifiers.
+// Preserve face ownership and gather UVs by loop, never by vertex ID.
+pub struct ExtraLayers {
+    pub uv_maps: Vec<(str, bool, Vec<[f32; 2]>)>
+    pub float2_attrs: Vec<(str, ba_blend.MeshDomain, Vec<[f32; 2]>)>
+    pub colors: Vec<ba_blend.ColorAttribute>
+    pub vertex_groups: Vec<str>
+    pub weights: Vec<Vec<(u32, f32)>>
+}
+
+pub fn ExtraLayers.from_mesh(mesh: ba_blend.Mesh) -> ExtraLayers {
+    let corners = mesh.corner_verts.len()
+    let nverts = mesh.positions.len()
+    let uv_maps = Vec.with_capacity<(str, bool, Vec<[f32; 2]>)>(mesh.uv_maps.len())
+    let ui = 0u64
+    while ui < mesh.uv_maps.len() {
+        let lay = mesh.uv_maps[ui].clone()
+        let active = match mesh.active_uv_index {
+            .Some(ai) => ai == ui
+            .None => false
+        }
+        if lay.domain == ba_blend.MeshDomain.Corner && lay.values.len() == corners {
+            let vals: Vec<[f32; 2]> = if active {
+                Vec.new<[f32; 2]>()
+            } else {
+                lay.values.clone()
+            }
+            uv_maps.push((lay.name.clone(), active, vals))
+        }
+        ui += 1u64
+    }
+    let float2_attrs = Vec.with_capacity<(str, ba_blend.MeshDomain, Vec<[f32; 2]>)>(mesh.float2_attributes.len())
+    let fi = 0u64
+    while fi < mesh.float2_attributes.len() {
+        let lay = mesh.float2_attributes[fi].clone()
+        let keep = match lay.domain {
+            .Corner => {
+                if lay.values.len() != corners {
+                    false
+                } else {
+                    let in_uv = false
+                    let uj = 0u64
+                    while uj < mesh.uv_maps.len() {
+                        if mesh.uv_maps[uj].name == lay.name {
+                            in_uv = true
+                            break
+                        }
+                        uj += 1u64
+                    }
+                    !in_uv
+                }
+            }
+            .Point => lay.values.len() == nverts
+            .Face => lay.values.len() == mesh.face_count()
+            _ => false
+        }
+        if keep {
+            float2_attrs.push((lay.name.clone(), lay.domain, lay.values.clone()))
+        }
+        fi += 1u64
+    }
+    let colors = Vec.with_capacity<ba_blend.ColorAttribute>(mesh.colors.len())
+    let ci = 0u64
+    while ci < mesh.colors.len() {
+        let c = mesh.colors[ci].clone()
+        let keep = match c.domain {
+            .Corner => c.values.len() == corners
+            .Point => c.values.len() == nverts
+            .Face => c.values.len() == mesh.face_count()
+            _ => false
+        }
+        if keep {
+            colors.push(c)
+        }
+        ci += 1u64
+    }
+    let weights = if mesh.weights.len() == nverts {
+        mesh.weights.clone()
+    } else {
+        Vec.new<Vec<(u32, f32)>>()
+    }
+    ExtraLayers {
+        uv_maps: uv_maps
+        float2_attrs: float2_attrs
+        colors: colors
+        vertex_groups: mesh.vertex_groups.clone()
+        weights: weights
+    }
+}
+
+pub fn ExtraLayers.clear_all(mut e: ExtraLayers) {
+    e.uv_maps.clear()
+    e.float2_attrs.clear()
+    e.colors.clear()
+    e.weights.clear()
+}
+
+pub fn ExtraLayers.gather_corners(mut e: ExtraLayers, gather: [u64]) {
+    let i = 0u64
+    while i < e.uv_maps.len() {
+        if !e.uv_maps[i].1 {
+            let old = e.uv_maps[i].2.clone()
+            let next = Vec.with_capacity<[f32; 2]>(gather.len())
+            let k = 0u64
+            while k < gather.len() {
+                next.push(old[gather[k]])
+                k += 1u64
+            }
+            e.uv_maps[i].2 = next
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < e.float2_attrs.len() {
+        if e.float2_attrs[j].1 == ba_blend.MeshDomain.Corner {
+            let old = e.float2_attrs[j].2.clone()
+            let next = Vec.with_capacity<[f32; 2]>(gather.len())
+            let k = 0u64
+            while k < gather.len() {
+                next.push(old[gather[k]])
+                k += 1u64
+            }
+            e.float2_attrs[j].2 = next
+        }
+        j += 1u64
+    }
+    let c = 0u64
+    while c < e.colors.len() {
+        if e.colors[c].domain == ba_blend.MeshDomain.Corner {
+            let old = e.colors[c].values.clone()
+            let next = Vec.with_capacity<[f32; 4]>(gather.len())
+            let k = 0u64
+            while k < gather.len() {
+                next.push(old[gather[k]])
+                k += 1u64
+            }
+            e.colors[c].values = next
+        }
+        c += 1u64
+    }
+}
+
+pub fn ExtraLayers.gather_faces(mut e: ExtraLayers, owners: [u32]) {
+    let j = 0u64
+    while j < e.float2_attrs.len() {
+        if e.float2_attrs[j].1 == ba_blend.MeshDomain.Face {
+            let old = e.float2_attrs[j].2.clone()
+            let next = Vec.with_capacity<[f32; 2]>(owners.len())
+            let k = 0u64
+            while k < owners.len() {
+                next.push(old[owners[k].to_u64()])
+                k += 1u64
+            }
+            e.float2_attrs[j].2 = next
+        }
+        j += 1u64
+    }
+    let c = 0u64
+    while c < e.colors.len() {
+        if e.colors[c].domain == ba_blend.MeshDomain.Face {
+            let old = e.colors[c].values.clone()
+            let next = Vec.with_capacity<[f32; 4]>(owners.len())
+            let k = 0u64
+            while k < owners.len() {
+                next.push(old[owners[k].to_u64()])
+                k += 1u64
+            }
+            e.colors[c].values = next
+        }
+        c += 1u64
+    }
+}
+
+pub fn ExtraLayers.extend_mirrored(
+    mut e: ExtraLayers,
+    mirrored_corners: [u64],
+    new_point_sources: [u64],
+    compact_order: Option<Vec<u64>>,
+    mirrored_faces: [u64],
+) {
+    let i = 0u64
+    while i < e.uv_maps.len() {
+        if !e.uv_maps[i].1 {
+            let old = e.uv_maps[i].2.clone()
+            let k = 0u64
+            while k < mirrored_corners.len() {
+                e.uv_maps[i].2.push(old[mirrored_corners[k]])
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < e.float2_attrs.len() {
+        let dom = e.float2_attrs[j].1
+        match dom {
+            .Corner => {
+                let old = e.float2_attrs[j].2.clone()
+                let k = 0u64
+                while k < mirrored_corners.len() {
+                    e.float2_attrs[j].2.push(old[mirrored_corners[k]])
+                    k += 1u64
+                }
+            }
+            .Point => {
+                let old = e.float2_attrs[j].2.clone()
+                let k = 0u64
+                while k < new_point_sources.len() {
+                    e.float2_attrs[j].2.push(old[new_point_sources[k]])
+                    k += 1u64
+                }
+                match compact_order {
+                    .Some(ord) => {
+                        let cur = e.float2_attrs[j].2.clone()
+                        let next = Vec.with_capacity<[f32; 2]>(ord.len())
+                        let kk = 0u64
+                        while kk < ord.len() {
+                            next.push(cur[ord[kk]])
+                            kk += 1u64
+                        }
+                        e.float2_attrs[j].2 = next
+                    }
+                    .None => {}
+                }
+            }
+            .Face => {
+                let old = e.float2_attrs[j].2.clone()
+                let k = 0u64
+                while k < mirrored_faces.len() {
+                    e.float2_attrs[j].2.push(old[mirrored_faces[k]])
+                    k += 1u64
+                }
+            }
+            _ => {}
+        }
+        j += 1u64
+    }
+    let c = 0u64
+    while c < e.colors.len() {
+        let dom = e.colors[c].domain
+        match dom {
+            .Corner => {
+                let old = e.colors[c].values.clone()
+                let k = 0u64
+                while k < mirrored_corners.len() {
+                    e.colors[c].values.push(old[mirrored_corners[k]])
+                    k += 1u64
+                }
+            }
+            .Point => {
+                let old = e.colors[c].values.clone()
+                let k = 0u64
+                while k < new_point_sources.len() {
+                    e.colors[c].values.push(old[new_point_sources[k]])
+                    k += 1u64
+                }
+                match compact_order {
+                    .Some(ord) => {
+                        let cur = e.colors[c].values.clone()
+                        let next = Vec.with_capacity<[f32; 4]>(ord.len())
+                        let kk = 0u64
+                        while kk < ord.len() {
+                            next.push(cur[ord[kk]])
+                            kk += 1u64
+                        }
+                        e.colors[c].values = next
+                    }
+                    .None => {}
+                }
+            }
+            .Face => {
+                let old = e.colors[c].values.clone()
+                let k = 0u64
+                while k < mirrored_faces.len() {
+                    e.colors[c].values.push(old[mirrored_faces[k]])
+                    k += 1u64
+                }
+            }
+            _ => {}
+        }
+        c += 1u64
+    }
+    if !e.weights.is_empty() {
+        let old = e.weights.clone()
+        let k = 0u64
+        while k < new_point_sources.len() {
+            e.weights.push(old[new_point_sources[k]].clone())
+            k += 1u64
+        }
+        match compact_order {
+            .Some(ord) => {
+                let cur = e.weights.clone()
+                let next = Vec.with_capacity<Vec<(u32, f32)>>(ord.len())
+                let kk = 0u64
+                while kk < ord.len() {
+                    next.push(cur[ord[kk]].clone())
+                    kk += 1u64
+                }
+                e.weights = next
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn ExtraLayers.remap_op(
+    mut e: ExtraLayers,
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    subsurf_uv: Option<(u8, u32)>,
+) {
+    let next_uv_maps = Vec.with_capacity<(str, bool, Vec<[f32; 2]>)>(e.uv_maps.len())
+    let i = 0u64
+    while i < e.uv_maps.len() {
+        if e.uv_maps[i].1 {
+            next_uv_maps.push((e.uv_maps[i].0.clone(), true, e.uv_maps[i].2.clone()))
+        } else {
+            let res = ba_core.blend_bridge.corner_uv.remap_corners_uv(
+                op, before, after, e.uv_maps[i].2.view_of(), subsurf_uv
+            )
+            match res {
+                .Ok(next) => next_uv_maps.push((e.uv_maps[i].0.clone(), false, next))
+                .Err(_) => {}
+            }
+        }
+        i += 1u64
+    }
+    e.uv_maps = next_uv_maps
+
+    let next_attrs = Vec.with_capacity<(str, ba_blend.MeshDomain, Vec<[f32; 2]>)>(e.float2_attrs.len())
+    let j = 0u64
+    while j < e.float2_attrs.len() {
+        let dom = e.float2_attrs[j].1
+        let vals_opt: Option<Vec<[f32; 2]>> = match dom {
+            .Corner => match ba_core.blend_bridge.corner_uv.remap_corners_uv(
+                op, before, after, e.float2_attrs[j].2.view_of(), subsurf_uv
+            ) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            .Point => match ba_core.blend_bridge.corner_uv.remap_points(
+                op, before, after, e.float2_attrs[j].2.view_of()
+            ) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            .Face => match ba_core.blend_bridge.corner_uv.remap_faces(
+                op, before, after, e.float2_attrs[j].2.view_of()
+            ) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            _ => .None
+        }
+        if vals_opt is .Some(v) {
+            next_attrs.push((e.float2_attrs[j].0.clone(), dom, v))
+        }
+        j += 1u64
+    }
+    e.float2_attrs = next_attrs
+
+    let next_colors = Vec.with_capacity<ba_blend.ColorAttribute>(e.colors.len())
+    let is_subsurf = match op {
+        .Subsurf(_) => true
+        _ => false
+    }
+    let c = 0u64
+    while c < e.colors.len() {
+        let col = e.colors[c].clone()
+        if is_subsurf && (std.text.starts_with(col.name, ".ba_pi.") || std.text.starts_with(col.name, ".ba_pb.")) {
+            c += 1u64
+            continue
+        }
+        let vals_opt: Option<Vec<[f32; 4]>> = match col.domain {
+            .Corner => match ba_core.blend_bridge.corner_uv.remap_corners(
+                op, before, after, col.values.view_of()
+            ) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            .Point => match ba_core.blend_bridge.corner_uv.remap_points4(
+                op, before, after, col.values.view_of()
+            ) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            .Face => match ba_core.blend_bridge.corner_uv.remap_faces4(
+                op, before, after, col.values.view_of()
+            ) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            _ => .None
+        }
+        if vals_opt is .Some(v) {
+            next_colors.push(ba_blend.ColorAttribute {
+                name: col.name.clone()
+                domain: col.domain
+                values: v
+            })
+        }
+        c += 1u64
+    }
+    e.colors = next_colors
+
+    if !e.weights.is_empty() {
+        let res = ba_core.blend_bridge.corner_uv.remap_weights(
+            op, before, after, e.weights.view_of()
+        )
+        match res {
+            .Ok(next) => e.weights = next
+            .Err(_) => e.weights.clear()
+        }
+    }
+}
+
+pub fn ExtraLayers.attach(e: ExtraLayers, mut result: ba_blend.Mesh) {
+    let corners = result.corner_verts.len()
+    let nverts = result.positions.len()
+    let i = 0u64
+    while i < e.uv_maps.len() {
+        let name = e.uv_maps[i].0.clone()
+        let active = e.uv_maps[i].1
+        let vals = e.uv_maps[i].2.clone()
+        let values: Vec<[f32; 2]> = if active {
+            if result.uvs.len() != corners {
+                i += 1u64
+                continue
+            }
+            result.uvs.clone()
+        } else {
+            if vals.len() != corners {
+                i += 1u64
+                continue
+            }
+            vals
+        }
+        result.uv_maps.push(ba_blend.Float2Attribute {
+            name: name.clone()
+            domain: ba_blend.MeshDomain.Corner
+            values: values.clone()
+        })
+        if active {
+            result.active_uv_index = .Some(result.uv_maps.len() - 1u64)
+        }
+        result.float2_attributes.push(ba_blend.Float2Attribute {
+            name: name
+            domain: ba_blend.MeshDomain.Corner
+            values: values
+        })
+        i += 1u64
+    }
+    let j = 0u64
+    while j < e.float2_attrs.len() {
+        let name = e.float2_attrs[j].0.clone()
+        let domain = e.float2_attrs[j].1
+        let vals = e.float2_attrs[j].2.clone()
+        let expected_opt: Option<u64> = match domain {
+            .Corner => .Some(corners)
+            .Point => .Some(nverts)
+            .Face => .Some(result.face_count())
+            _ => .None
+        }
+        if expected_opt is .Some(expected) && vals.len() == expected {
+            result.float2_attributes.push(ba_blend.Float2Attribute {
+                name: name
+                domain: domain
+                values: vals
+            })
+        }
+        j += 1u64
+    }
+    let c = 0u64
+    while c < e.colors.len() {
+        let col = e.colors[c].clone()
+        let expected_opt: Option<u64> = match col.domain {
+            .Corner => .Some(corners)
+            .Point => .Some(nverts)
+            .Face => .Some(result.face_count())
+            _ => .None
+        }
+        if expected_opt is .Some(expected) && col.values.len() == expected {
+            result.colors.push(col)
+        }
+        c += 1u64
+    }
+    if e.weights.len() == nverts {
+        result.vertex_groups = e.vertex_groups.clone()
+        result.weights = e.weights.clone()
+    }
+}
+
+priv fn eva_triangulate(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    mut extra: ExtraLayers,
+    min: u64,
+    quad: i64,
+    ngon: i64,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let topo = ba_core.geonodes.Topology.default()
+    let loop_uv = Vec.new<[f32; 2]>()
+    let gather = Vec.new<u64>()
+    let owners = Vec.new<u32>()
+    let triangles = Vec.new<[u64; 3]>()
+    let positions = cage.positions.clone()
+    let faces = cage.topology.faces()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let start = cage.topology.face_offsets[fi].to_u64()
+        if face.len() < min {
+            topo.push(face.view_of())
+            owners.push(fi.to_u32())
+            let k = 0u64
+            while k < face.len() {
+                gather.push(start + k)
+                if !uv.is_empty() {
+                    loop_uv.push(uv[start + k])
+                }
+                k += 1u64
+            }
+            fi += 1u64
+            continue
+        }
+        if face.len() == 4u64 {
+            let p0 = positions[face[0u64].to_u64()].truncate()
+            let p1 = positions[face[1u64].to_u64()].truncate()
+            let p2 = positions[face[2u64].to_u64()].truncate()
+            let p3 = positions[face[3u64].to_u64()].truncate()
+            let a = p0.distance_sq(p2)
+            let b = p1.distance_sq(p3)
+            let fixed = match quad {
+                1i64 => true
+                2i64 => false
+                3i64 => a < b
+                4i64 => a > b
+                _ => return ba_core.bail("unsupported quad beauty split")
+            }
+            triangles.clear()
+            if fixed {
+                triangles.push([0u64, 1u64, 2u64])
+                triangles.push([0u64, 2u64, 3u64])
+            } else {
+                triangles.push([1u64, 2u64, 3u64])
+                triangles.push([1u64, 3u64, 0u64])
+            }
+        } else {
+            ba_core.ensure(ngon == 1i64, "unsupported n-gon beauty split")?
+            ba_core.triangulate.checked_triangles(
+                face.len(),
+                { j => {
+                    let p = positions[face[j].to_u64()].truncate()
+                    [p.x, p.y, p.z]
+                } },
+                mut triangles
+            )?
+        }
+        let ti = 0u64
+        while ti < triangles.len() {
+            let tri = triangles[ti]
+            let j0 = tri[0u64]
+            let j1 = tri[1u64]
+            let j2 = tri[2u64]
+            let mf = Vec.new<u32>()
+            mf.push(face[j0])
+            mf.push(face[j1])
+            mf.push(face[j2])
+            topo.push(mf.view_of())
+            owners.push(fi.to_u32())
+            gather.push(start + tri[0u64])
+            gather.push(start + tri[1u64])
+            gather.push(start + tri[2u64])
+            if !uv.is_empty() {
+                loop_uv.push(uv[start + j0])
+                loop_uv.push(uv[start + j1])
+                loop_uv.push(uv[start + j2])
+            }
+            ti += 1u64
+        }
+        fi += 1u64
+    }
+    uv = loop_uv
+    extra.gather_corners(gather.view_of())
+    extra.gather_faces(owners.view_of())
+    ba_core.geonodes.Mesh.from_parts(
+        engine,
+        cage.positions.clone(),
+        cage.uvs.clone(),
+        topo,
+        ba_core.geonodes.gather(engine, cage.materials.view_of(), owners.view_of())?,
+        ba_core.geonodes.gather(engine, cage.smooth.view_of(), owners.view_of())?,
+    )
+}
+
+// Unlike array welding, a mirror can merge only a vertex with its own
+// reflection. Even two arbitrarily close vertices on a seam stay distinct.
+priv fn eva_reflect(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    mut extra: ExtraLayers,
+    matrix: math.Mat4,
+    tolerance: Option<f32>,
+    keep_source: bool,
+    mut sharp: Vec<[u32; 2]>,
+    mut ordered: Vec<[u32; 2]>,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    match tolerance {
+        .Some(tv) => ba_core.ensure(std.f32.is_finite(tv) && tv >= 0.0f32, "invalid mirror tolerance")?
+        .None => {}
+    }
+    let positions = cage.positions.clone()
+    let orig_len = positions.len()
+    let new_point_sources = Vec.new<u64>()
+    let remap = Vec.with_capacity<u32>(orig_len)
+    let i = 0u64
+    while i < orig_len {
+        let p = positions[i]
+        let q = math.Mat4.mul_vec4(matrix, p)
+        ba_core.ensure(q.is_finite(), "invalid reflected point")?
+        let merge = match tolerance {
+            .Some(tv) => p.distance_sq(q) < tv * tv
+            .None => false
+        }
+        if merge {
+            positions[i] = p.lerp(q, 0.5f32)
+            remap.push(i.to_u32())
+        } else {
+            remap.push(positions.len().to_u32())
+            positions.push(q)
+            new_point_sources.push(i)
+        }
+        i += 1u64
+    }
+    let topology = cage.topology.clone()
+    let mirrored = Vec.new<u32>()
+    let mirrored_corners = Vec.new<u64>()
+    let owners = Vec.with_capacity<u32>(cage.topology.face_count())
+    let fi0 = 0u64
+    while fi0 < cage.topology.face_count() {
+        owners.push(fi0.to_u32())
+        fi0 += 1u64
+    }
+    let mirrored_faces = Vec.new<u64>()
+    let faces = cage.topology.faces()
+    let f = 0u64
+    while f < faces.len() {
+        let face = faces[f]
+        let flen = face.len()
+        let all_merged = true
+        let ci0 = 0u64
+        while ci0 < flen {
+            let vi = face[ci0]
+            if remap[vi.to_u64()] != vi {
+                all_merged = false
+                break
+            }
+            ci0 += 1u64
+        }
+        if all_merged {
+            f += 1u64
+            continue
+        }
+        owners.push(f.to_u32())
+        mirrored_faces.push(f)
+        let offset = cage.topology.face_offsets[f].to_u64()
+        mirrored.clear()
+        let k = 0u64
+        while k < flen {
+            let idx = if k == 0u64 { 0u64 } else { flen - k }
+            let vi = face[idx]
+            mirrored.push(remap[vi.to_u64()])
+            mirrored_corners.push(offset + idx)
+            if !uv.is_empty() {
+                let uv_val = uv[offset + idx]
+                uv.push(uv_val)
+            }
+            k += 1u64
+        }
+        topology.push(mirrored.view_of())
+        f += 1u64
+    }
+    // Carry source edge identity across a reflection, including seam
+    // pairs that use the legacy copy as their surviving vertex.
+    let sharp0 = sharp.len()
+    let si = 0u64
+    while si < sharp0 {
+        let edge = sharp[si]
+        let reflected = [remap[edge[0].to_u64()], remap[edge[1].to_u64()]]
+        if reflected[0] != edge[0] || reflected[1] != edge[1] {
+            sharp.push(reflected)
+        }
+        si += 1u64
+    }
+    let ordered0 = ordered.len()
+    let oi = 0u64
+    while oi < ordered0 {
+        let edge = ordered[oi]
+        let reflected = [remap[edge[0].to_u64()], remap[edge[1].to_u64()]]
+        if reflected[0] != edge[0] || reflected[1] != edge[1] {
+            ordered.push(reflected)
+        }
+        oi += 1u64
+    }
+    let compact_src: Option<Vec<u64>> = .None
+    // Older Mirror records target the copied vertex. Blender compacts
+    // unmerged originals first, then all reflected vertices in source order.
+    if !keep_source && positions.len() != 2u64 * remap.len() {
+        let compact = Vec.with_capacity<math.Vec4>(positions.len())
+        let src_idx = Vec.with_capacity<u64>(positions.len())
+        let order = Vec.filled<u32>(positions.len(), 0u32)
+        let ci = 0u64
+        while ci < remap.len() {
+            let target = remap[ci]
+            if target.to_u64() != ci {
+                order[ci] = compact.len().to_u32()
+                compact.push(positions[ci])
+                src_idx.push(ci)
+            }
+            ci += 1u64
+        }
+        let ri = 0u64
+        while ri < remap.len() {
+            let target = remap[ri]
+            order[target.to_u64()] = compact.len().to_u32()
+            compact.push(positions[target.to_u64()])
+            src_idx.push(target.to_u64())
+            ri += 1u64
+        }
+        let ti = 0u64
+        while ti < topology.indices.len() {
+            let old = topology.indices[ti]
+            topology.indices[ti] = order[old.to_u64()]
+            ti += 1u64
+        }
+        let s1 = 0u64
+        while s1 < sharp.len() {
+            let edge = sharp[s1]
+            sharp[s1] = [order[edge[0].to_u64()], order[edge[1].to_u64()]]
+            s1 += 1u64
+        }
+        let o1 = 0u64
+        while o1 < ordered.len() {
+            let edge = ordered[o1]
+            ordered[o1] = [order[edge[0].to_u64()], order[edge[1].to_u64()]]
+            o1 += 1u64
+        }
+        positions = compact
+        compact_src = .Some(src_idx)
+    }
+    extra.extend_mirrored(
+        mirrored_corners.view_of(),
+        new_point_sources.view_of(),
+        compact_src,
+        mirrored_faces.view_of(),
+    )
+    let empty_uv: Vec<math.Vec2> = Vec.new<math.Vec2>()
+    ba_core.geonodes.Mesh.from_parts(
+        engine,
+        engine.upload_owned(move positions)?,
+        engine.upload(empty_uv.view_of())?,
+        topology,
+        ba_core.geonodes.gather(engine, cage.materials.view_of(), owners.view_of())?,
+        ba_core.geonodes.gather(engine, cage.smooth.view_of(), owners.view_of())?,
+    )
+}
+
+pub fn edge_creases(file: ba_blend.Blend, mesh: ba_blend.Mesh) -> Vec<(u32, u32, f32)> {
+    let attrs_res = ba_core.lift_blend(file.generic_attributes(mesh))
+    let attrs = match attrs_res {
+        .Ok(pair) => pair.0
+        .Err(_) => return Vec.new<(u32, u32, f32)>()
+    }
+    let values_opt: Option<Vec<f32>> = .None
+    let ai = 0u64
+    while ai < attrs.len() {
+        let attr = attrs[ai].clone()
+        if attr.name == "crease_edge" && attr.domain == ba_blend.MeshDomain.Edge {
+            match attr.values {
+                .Float { values } => {
+                    values_opt = .Some(values)
+                    break
+                }
+                _ => {}
+            }
+        }
+        ai += 1u64
+    }
+    let .Some(values) = values_opt else {
+        return Vec.new<(u32, u32, f32)>()
+    }
+    let out = Vec.new<(u32, u32, f32)>()
+    let vertex_count = mesh.positions.len()
+    let count = if mesh.edges.len() < values.len() { mesh.edges.len() } else { values.len() }
+    let ei = 0u64
+    while ei < count {
+        let edge = mesh.edges[ei]
+        let crease = values[ei]
+        let a = edge[0]
+        let b = edge[1]
+        if a < 0i32 || b < 0i32 || a == b || !std.f32.is_finite(crease) || crease <= 0.0f32 {
+            ei += 1u64
+            continue
+        }
+        let au = a.to_u32()
+        let bu = b.to_u32()
+        if au.to_u64() >= vertex_count || bu.to_u64() >= vertex_count {
+            ei += 1u64
+            continue
+        }
+        let lo = if au <= bu { au } else { bu }
+        let hi = if au <= bu { bu } else { au }
+        out.push((lo, hi, std.f32.clamp(crease, 0.0f32, 1.0f32)))
+        ei += 1u64
+    }
+    out
+}
+
+pub fn polygon_mesh(mesh: ba_blend.Mesh, stack: [Step], mut remaining: u64) -> Result<ba_blend.Mesh, ba_core.Error> {
+    eva_polygon_mesh(mesh, stack, mut remaining)
+}
+
+pub fn eva_polygon_mesh(mesh: ba_blend.Mesh, stack: [Step], mut remaining: u64) -> Result<ba_blend.Mesh, ba_core.Error> {
+    // Charge every stage before allocating, including unsuccessful attempts.
+    let charge_cost = if mesh.positions.len() > mesh.corner_verts.len() { mesh.positions.len() } else { mesh.corner_verts.len() }
+    charge(mut remaining, charge_cost)?
+    let engine = ba_core.geonodes.Engine.cpu()
+    let indices = Vec.with_capacity<u32>(mesh.corner_verts.len())
+    let ii = 0u64
+    while ii < mesh.corner_verts.len() {
+        indices.push(mesh.corner_verts[ii].to_u32())
+        ii += 1u64
+    }
+    let offsets = Vec.with_capacity<u32>(mesh.face_offsets.len())
+    let oi0 = 0u64
+    while oi0 < mesh.face_offsets.len() {
+        offsets.push(mesh.face_offsets[oi0].to_u32())
+        oi0 += 1u64
+    }
+    let topo = ba_core.geonodes.Topology {
+        indices: indices
+        face_offsets: offsets
+    }
+    let uv = mesh.uvs.clone()
+    let extra = ExtraLayers.from_mesh(mesh)
+    ba_core.ensure(
+        uv.is_empty() || uv.len() == topo.indices.len(),
+        "invalid UV domain"
+    )?
+
+    let pos_data = Vec.with_capacity<math.Vec4>(mesh.positions.len())
+    let pi0 = 0u64
+    while pi0 < mesh.positions.len() {
+        let p = mesh.positions[pi0]
+        pos_data.push(math.Vec4.new(p[0], p[1], p[2], 1.0f32))
+        pi0 += 1u64
+    }
+    let pos_buf = engine.upload_owned(move pos_data)?
+    let empty_uv: Vec<math.Vec2> = Vec.new<math.Vec2>()
+    let uv_buf = engine.upload(empty_uv.view_of())?
+    let face_count0 = mesh.face_count()
+    let mat_data = Vec.with_capacity<u32>(face_count0)
+    let m0 = 0u64
+    while m0 < face_count0 {
+        let raw: i32 = if m0 < mesh.material_indices.len() { mesh.material_indices[m0] } else { 0i32 }
+        let clamped = if raw > 0i32 { raw } else { 0i32 }
+        mat_data.push(clamped.to_u32())
+        m0 += 1u64
+    }
+    let mat_buf = engine.upload_owned(move mat_data)?
+    let smooth_data = Vec.with_capacity<u32>(face_count0)
+    let s0 = 0u64
+    while s0 < face_count0 {
+        let sharp = if s0 < mesh.sharp_face.len() { mesh.sharp_face[s0] } else { false }
+        smooth_data.push(if sharp { 0u32 } else { 1u32 })
+        s0 += 1u64
+    }
+    let smooth_buf = engine.upload_owned(move smooth_data)?
+    let cage = ba_core.geonodes.Mesh.from_parts(
+        engine,
+        pos_buf,
+        uv_buf,
+        topo,
+        mat_buf,
+        smooth_buf,
+    )?
+
+    let sharp = Vec.new<[u32; 2]>()
+    let any_sharp_edge = false
+    let sei = 0u64
+    while sei < mesh.sharp_edge.len() {
+        if mesh.sharp_edge[sei] {
+            any_sharp_edge = true
+            break
+        }
+        sei += 1u64
+    }
+    if any_sharp_edge && eva_reflect_or_unmerged_array(stack) {
+        let ei = 0u64
+        while ei < mesh.edges.len() && ei < mesh.sharp_edge.len() {
+            if mesh.sharp_edge[ei] {
+                let edge = mesh.edges[ei]
+                let a = edge[0]
+                let b = edge[1]
+                if a >= 0i32 && b >= 0i32 && a.to_u64() < mesh.positions.len() && b.to_u64() < mesh.positions.len() {
+                    sharp.push([a.to_u32(), b.to_u32()])
+                }
+            }
+            ei += 1u64
+        }
+    }
+    // Mirror duplicates edges in authored order, omitting welded seam
+    // duplicates. Face traversal order cannot reconstruct that ordering.
+    let ordered = Vec.new<[u32; 2]>()
+    // Array repeats them once per copy.
+    let repeated = false
+    let rs = 0u64
+    while rs < stack.len() {
+        let is_geo = match stack[rs].clone() {
+            .Geometry(_, _) => true
+            _ => false
+        }
+        if is_geo {
+            repeated = true
+            break
+        }
+        rs += 1u64
+    }
+    if eva_reflect_or_unmerged_array(stack) && mesh.edges.len() <= mesh.corner_verts.len() {
+        let ei = 0u64
+        while ei < mesh.edges.len() {
+            let edge = mesh.edges[ei]
+            let a = edge[0]
+            let b = edge[1]
+            ba_core.ensure(
+                a >= 0i32 && b >= 0i32 && a.to_u64() < mesh.positions.len() && b.to_u64() < mesh.positions.len(),
+                "bad mirror edge"
+            )?
+            ordered.push([a.to_u32(), b.to_u32()])
+            ei += 1u64
+        }
+    }
+    let coarse: Option<(ba_core.geonodes.Mesh, u32)> = .None
+    let first_is_shell = false
+    let first_array_no_merge = false
+    let first_array_count: u32 = 0u32
+    if stack.len() > 0u64 {
+        if stack[0] is .Shell { .. } {
+            first_is_shell = true
+        } else if stack[0] is .QualityShell(_, _, _) {
+            first_is_shell = true
+        } else if stack[0] is .Geometry(.Solidify(_), _) {
+            first_is_shell = true
+        } else if stack[0] is .Geometry(.Array(array), _) {
+            first_array_count = array.count
+            first_array_no_merge = array.merge is .None
+        }
+    }
+    let index = 0u64
+    while index < stack.len() {
+        let index_now = index
+        let step = stack[index].clone()
+        index += 1u64
+        match step {
+            .Reflection(matrix, tolerance, keep_source) => {
+                charge_factor(2u64, cage, mut remaining)?
+                cage = eva_reflect(
+                    engine,
+                    cage,
+                    mut uv,
+                    mut extra,
+                    matrix,
+                    tolerance,
+                    keep_source,
+                    mut sharp,
+                    mut ordered,
+                )?
+                cage.validate()?
+            }
+            .Triangulate { min, quad, ngon } => {
+                let faces = cage.topology.faces()
+                let corners = 0u64
+                let fi = 0u64
+                while fi < faces.len() {
+                    let flen = faces[fi].len()
+                    if flen < min {
+                        corners += flen
+                    } else {
+                        corners += 3u64 * (flen - 2u64)
+                    }
+                    fi += 1u64
+                }
+                let vc = cage.vertex_count()
+                let cost = if corners > vc { corners } else { vc }
+                charge(mut remaining, cost)?
+                cage = eva_triangulate(engine, cage, mut uv, mut extra, min, quad, ngon)?
+                continue
+            }
+            .Boolean(operand) => {
+                extra.clear_all()
+                cage = ba_core.blend_bridge.boolean.apply(engine, cage, mut uv, operand, mut remaining)?
+                cage.validate()?
+                ba_core.ensure(
+                    uv.is_empty() || uv.len() == cage.topology.indices.len(),
+                    "UV topology mismatch"
+                )?
+                continue
+            }
+            .Shell { op, even, flip } | .QualityShell(op, even, flip) => {
+                charge_factor(6u64, cage, mut remaining)?
+                let is_quality = match stack[index_now].clone() {
+                    .QualityShell(_, _, _) => true
+                    _ => false
+                }
+                let next = if is_quality {
+                    ba_core.blend_bridge.even_shell.offset_shell(engine, cage, op, flip, even, true)?
+                } else if even {
+                    if flip {
+                        ba_core.blend_bridge.even_shell.apply_with_flip(engine, cage, op, true)?
+                    } else {
+                        ba_core.blend_bridge.even_shell.apply(engine, cage, op)?
+                    }
+                } else {
+                    ba_core.geonodes.Solidify.apply_flipped(op, engine, cage)?
+                }
+                next.validate()?
+                let solidify_mod = ba_core.geonodes.Modifier.Solidify(op)
+                if !uv.is_empty() {
+                    uv = ba_core.blend_bridge.corner_uv.remap(solidify_mod, cage, next, uv.view_of())?
+                    ba_core.ensure(
+                        uv.len() == next.topology.indices.len(),
+                        "UV topology mismatch"
+                    )?
+                }
+                extra.remap_op(solidify_mod, cage, next, Option<(u8, u32)>.None)
+                cage = next
+            }
+            .VectorNoise(settings) => {
+                let cost = std.u64.saturating_mul(cage.vertex_count(), 1u64 + settings.depth)
+                charge(mut remaining, cost)?
+                cage = settings.apply(engine, cage)?
+            }
+            .Clouds(settings) => {
+                charge_factor(1u64 + settings.detail.to_u64(), cage, mut remaining)?
+                let next = ba_core.blend_bridge.clouds.apply(engine, cage, settings)?
+                next.validate()?
+                ba_core.ensure(
+                    uv.is_empty() || uv.len() == next.topology.indices.len(),
+                    "UV topology mismatch"
+                )?
+                cage = next
+                continue
+            }
+            .Profile {
+                op,
+                options,
+                angle,
+                weights,
+                outer_arc,
+                material,
+            } => {
+                let limit: ba_core.blend_bridge.selective_bevel.BevelLimit = match weights {
+                    .Some(wv) => ba_core.blend_bridge.selective_bevel.BevelLimit.Weight { weights: wv }
+                    .None => match angle {
+                        .Some(a) => ba_core.blend_bridge.selective_bevel.BevelLimit.Angle(a)
+                        .None => ba_core.blend_bridge.selective_bevel.BevelLimit.None
+                    }
+                }
+                ba_core.ensure(!outer_arc && material.is_none(), "unsupported bevel fan")?
+                extra.clear_all()
+                cage = ba_core.blend_bridge.selective_bevel.apply_with_options(
+                    engine, cage, mut uv, op, options, limit, mut remaining
+                )?
+                cage.validate()?
+            }
+            .Geometry(op, _) | .Subdivision(op, _) | .SubdivisionUv(op, _, _, _) => {
+                let angle_opt: Option<f32> = .None
+                let subsurf_uv: Option<(u8, u32)> = .None
+                let quality_opt: Option<u32> = .None
+                let creases = Vec.new<(u32, u32, f32)>()
+                match stack[index_now].clone() {
+                    .Geometry(_, angle) => {
+                        match angle {
+                            .Some(a) => angle_opt = .Some(a)
+                            .None => {}
+                        }
+                    }
+                    .Subdivision(_, quality) => {
+                        subsurf_uv = .Some((0u8, quality))
+                        quality_opt = .Some(quality)
+                    }
+                    .SubdivisionUv(_, quality, uv_smooth, c) => {
+                        subsurf_uv = .Some((uv_smooth, quality))
+                        quality_opt = .Some(quality)
+                        creases = c
+                    }
+                    _ => {}
+                }
+                eva_preflight(op, cage, mut remaining)?
+                if angle_opt is .Some(angle_val) {
+                    let all_sel = eva_all_edges_selected(cage, angle_val)?
+                    if !all_sel {
+                        let bevel = match op.clone() {
+                            .Bevel(b) => b
+                            _ => return ba_core.bail("partial bevel edge mask")
+                        }
+                        extra.clear_all()
+                        cage = ba_core.blend_bridge.selective_bevel.apply(
+                            engine, cage, mut uv, bevel, angle_val, mut remaining
+                        )?
+                        cage.validate()?
+                        ba_core.ensure(
+                            uv.is_empty() || uv.len() == cage.topology.indices.len(),
+                            "UV topology mismatch"
+                        )?
+                        continue
+                    }
+                }
+                let bevel_opt: Option<ba_core.geonodes.Bevel> = match op.clone() {
+                    .Bevel(b) => .Some(b)
+                    _ => .None
+                }
+                if bevel_opt is .Some(bv) {
+                    let shell_first = index_now == 1u64 && first_is_shell
+                    if bv.mode == ba_core.geonodes.BevelMode.Edges
+                        && angle_opt is .Some(_)
+                        && uv.is_empty()
+                        && (index_now == 0u64 || (index_now == 1u64 && shell_first))
+                    {
+                        match ba_core.blend_bridge.adjacent_geometry.apply(
+                            engine, mesh, cage, bv.width, bv.segments.to_u64(), index_now == 1u64
+                        ) {
+                            .Some(next) => {
+                                extra.clear_all()
+                                next.validate()?
+                                cage = next
+                                continue
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                match op.clone() {
+                    .Subsurf(s) => {
+                        if (s.levels >= 2u32 && s.levels <= 6u32) || (s.levels == 1u32 && index_now > 0u64) {
+                            if index_now + 1u64 == stack.len() {
+                                coarse = .Some((cage.clone(), s.levels))
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let array_count: Option<u32> = match op.clone() {
+                    .Array(a) => .Some(a.count)
+                    _ => .None
+                }
+                if array_count is .Some(ac) {
+                    if !sharp.is_empty() {
+                        let count = sharp.len()
+                        let copy = 1u32
+                        while copy < ac {
+                            let base = copy * cage.vertex_count().to_u32()
+                            let k = 0u64
+                            while k < count {
+                                let e = sharp[k]
+                                sharp.push([base + e[0], base + e[1]])
+                                k += 1u64
+                            }
+                            copy += 1u32
+                        }
+                    }
+                }
+                if array_count is .Some(ac) {
+                    let count = ordered.len()
+                    let copy = 1u32
+                    while copy < ac {
+                        let base = copy * cage.vertex_count().to_u32()
+                        let k = 0u64
+                        while k < count {
+                            let e = ordered[k]
+                            ordered.push([base + e[0], base + e[1]])
+                            k += 1u64
+                        }
+                        copy += 1u32
+                    }
+                }
+                let apply_creases = !creases.is_empty() && cage.vertex_count() == mesh.positions.len()
+                if apply_creases {
+                    let k = 0u64
+                    let vc = cage.vertex_count()
+                    while k < creases.len() {
+                        let a = creases[k].0
+                        let b = creases[k].1
+                        if !(a.to_u64() < vc && b.to_u64() < vc) {
+                            apply_creases = false
+                            break
+                        }
+                        k += 1u64
+                    }
+                }
+                let sharp_edges = Vec.new<(u32, u32, f32)>()
+                let next = match op.clone() {
+                    .Subsurf(s) => {
+                        if !s.simple && s.levels > 0u32 && apply_creases {
+                            let pair = s.apply_with_creases(engine, cage, creases.view_of())?
+                            sharp_edges = pair.1
+                            pair.0
+                        } else {
+                            ba_core.geonodes.Modifier.apply(op, engine, cage)?
+                        }
+                    }
+                    _ => ba_core.geonodes.Modifier.apply(op, engine, cage)?
+                }
+                match op.clone() {
+                    .Subsurf(s) => {
+                        if s.levels > 0u32 && !s.simple {
+                            let corners: Option<(ba_core.geonodes.Mesh, u32, u32)> = match quality_opt {
+                                .Some(q) => .Some((cage.clone(), s.levels, q))
+                                .None => .None
+                            }
+                            ba_core.blend_bridge.subdivision.project(
+                                engine,
+                                mut next,
+                                corners,
+                                apply_creases,
+                                sharp_edges.view_of(),
+                                mut ba_core.blend_bridge.subdivision.LimitTangentScratch.new()
+                            )?
+                        }
+                    }
+                    _ => {}
+                }
+                next.validate()?
+                if !uv.is_empty() {
+                    uv = ba_core.blend_bridge.corner_uv.remap_corners_uv(
+                        op, cage, next, uv.view_of(), subsurf_uv
+                    )?
+                    ba_core.ensure(
+                        uv.len() == next.topology.indices.len(),
+                        "UV topology mismatch"
+                    )?
+                }
+                extra.remap_op(op, cage, next, subsurf_uv)
+                match op.clone() {
+                    .Bevel(bevel) => {
+                        if bevel.mode == ba_core.geonodes.BevelMode.Edges && bevel.segments == 3u32 {
+                            if index_now == 0u64 {
+                                ba_core.blend_bridge.trihedral.refine(engine, mesh, mut next, mut uv, bevel.width)?
+                            } else if index_now == 1u64 && first_array_no_merge {
+                                match ba_core.blend_bridge.stack_geometry.array_source(mesh, cage, first_array_count.to_u64()) {
+                                    .Some(source) => {
+                                        ba_core.blend_bridge.trihedral.refine(engine, source, mut next, mut uv, bevel.width)?
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                cage = next
+            }
+        }
+    }
+    let result_positions = Vec.with_capacity<[f32; 3]>(cage.positions.len())
+    let rpi = 0u64
+    while rpi < cage.positions.len() {
+        let p = cage.positions[rpi].truncate()
+        result_positions.push([p.x, p.y, p.z])
+        rpi += 1u64
+    }
+    let result_offsets = Vec.with_capacity<i32>(cage.topology.face_offsets.len())
+    let rfi = 0u64
+    while rfi < cage.topology.face_offsets.len() {
+        result_offsets.push(cage.topology.face_offsets[rfi].to_i32())
+        rfi += 1u64
+    }
+    let result_corners = Vec.with_capacity<i32>(cage.topology.indices.len())
+    let rci = 0u64
+    while rci < cage.topology.indices.len() {
+        result_corners.push(cage.topology.indices[rci].to_i32())
+        rci += 1u64
+    }
+    let result_materials = Vec.with_capacity<i32>(cage.materials.len())
+    let rmi = 0u64
+    while rmi < cage.materials.len() {
+        result_materials.push(cage.materials[rmi].to_i32())
+        rmi += 1u64
+    }
+    let result_sharp = Vec.with_capacity<bool>(cage.smooth.len())
+    let rsm = 0u64
+    while rsm < cage.smooth.len() {
+        result_sharp.push(cage.smooth[rsm] == 0u32)
+        rsm += 1u64
+    }
+    let result = ba_blend.Mesh {
+        positions: result_positions
+        face_offsets: result_offsets
+        corner_verts: result_corners
+        material_indices: result_materials
+        sharp_face: result_sharp
+        uvs: uv
+        old: mesh.old
+        ..ba_blend.Mesh.empty()
+    }
+    extra.attach(mut result)
+    if !ordered.is_empty() {
+        let lookup = Map.new<ba_core.I32Pair, i32>()
+        let oi = 0u64
+        while oi < ordered.len() {
+            let a = ordered[oi][0].to_i32()
+            let b = ordered[oi][1].to_i32()
+            lookup.insert(eva_edge_key_i32(a, b), result.edges.len().to_i32())
+            result.edges.push([a, b])
+            oi += 1u64
+        }
+        let broken = false
+        let wi = 0u64
+        while wi + 1u64 < result.face_offsets.len() {
+            let start = result.face_offsets[wi].to_u64()
+            let end = result.face_offsets[wi + 1u64].to_u64()
+            let flen = end - start
+            let k = 0u64
+            while k < flen {
+                let a = result.corner_verts[start + k]
+                let b = result.corner_verts[start + ((k + 1u64) % flen)]
+                let key = eva_edge_key_i32(a, b)
+                match lookup.lookup(key) {
+                    .Some(edge) => result.corner_edges.push(edge)
+                    .None => {
+                        if repeated {
+                            result.edges.clear()
+                            result.corner_edges.clear()
+                            broken = true
+                            break
+                        } else {
+                            return ba_core.bail("unknown mirror edge")
+                        }
+                    }
+                }
+                k += 1u64
+            }
+            if broken {
+                break
+            }
+            wi += 1u64
+        }
+    }
+    if !sharp.is_empty() {
+        ba_core.blend_bridge.stack_geometry.edges(mut result)?
+        let selected = Set.new<ba_core.U32Pair>()
+        let si = 0u64
+        while si < sharp.len() {
+            let e = sharp[si]
+            let _ = selected.insert(eva_edge_key_u32(e[0], e[1]))
+            si += 1u64
+        }
+        let new_sharp = Vec.with_capacity<bool>(result.edges.len())
+        let ei = 0u64
+        while ei < result.edges.len() {
+            let edge = result.edges[ei]
+            let a = edge[0]
+            let b = edge[1]
+            let key = eva_edge_key_u32(a.to_u32(), b.to_u32())
+            new_sharp.push(selected.contains(key))
+            ei += 1u64
+        }
+        result.sharp_edge = new_sharp
+    }
+    match coarse {
+        .Some(c) => {
+            let base = c.0
+            let levels = c.1
+            ba_core.blend_bridge.subdivision.restore_level_order(
+                mesh, base, levels, mut result, mut ba_core.blend_bridge.subdivision.LimitTangentScratch.new()
+            )
+        }
+        .None => {}
+    }
+    .Ok(result)
+}
+
+pub fn lower(
+    file: ba_blend.Blend,
+    mut mesh: ba_blend.Mesh,
+    object: ba_blend.Object,
+    slots: [[u8; 16]],
+    skin: Option<Vec<[f32; 3]>>,
+    mut remaining: u64,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    if !(object.hide_viewport && object.hide_render) {
+        let first_idx: Option<u64> = .None
+        let count = 0u64
+        let mi = 0u64
+        while mi < object.modifiers.len() {
+            if object.modifiers[mi].show_render && object.modifiers[mi].kind != "COLLISION" {
+                count += 1u64
+                if first_idx is .None {
+                    first_idx = .Some(mi)
+                }
+            }
+            mi += 1u64
+        }
+        if first_idx is .Some(fi) && count == 1u64 {
+            if object.modifiers[fi].kind == "PARTICLE_SYSTEM"
+                && ba_core.blend_bridge.particle_geometry.is_path_hair(file, object.modifiers[fi].old)
+            {
+                let raw_opt = file.get(object.modifiers[fi].old)
+                if raw_opt is .Some(raw) {
+                    return ba_core.blend_bridge.particle_geometry.lower(
+                        raw, object, mut mesh, slots, mut remaining
+                    )
+                }
+            }
+        }
+    }
+    let no_cage: Option<ba_blend.Mesh> = .None
+    lower_with_cage(file, mut mesh, object, slots, skin, mut remaining, mut no_cage)
+}
+
+pub fn lower_with_cage(
+    file: ba_blend.Blend,
+    mut mesh: ba_blend.Mesh,
+    object: ba_blend.Object,
+    slots: [[u8; 16]],
+    skin: Option<Vec<[f32; 3]>>,
+    mut remaining: u64,
+    mut evaluated_cage: Option<ba_blend.Mesh>,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let objects = Vec.new<ba_blend.Object>()
+    let skins = Map.new<u64, Vec<[f32; 3]>>()
+    let worlds = Map.new<u64, math.Mat4>()
+    let poses = Map.new<u64, ba_core.blend_bridge.rigs.Pose>()
+    let nodes = ba_core.blend_bridge.nodes_mesh.NodesContext.new(objects, skins, worlds, poses)
+    lower_in_with_cage(
+        file,
+        mut mesh,
+        object,
+        slots,
+        skin,
+        mut remaining,
+        mut nodes,
+        mut evaluated_cage,
+    )
+}
+
+pub fn lower_in(
+    file: ba_blend.Blend,
+    mut mesh: ba_blend.Mesh,
+    object: ba_blend.Object,
+    slots: [[u8; 16]],
+    skin: Option<Vec<[f32; 3]>>,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let no_cage: Option<ba_blend.Mesh> = .None
+    lower_in_with_cage(file, mut mesh, object, slots, skin, mut remaining, mut nodes, mut no_cage)
+}
+
+pub fn lower_in_with_cage(
+    file: ba_blend.Blend,
+    mut mesh: ba_blend.Mesh,
+    object: ba_blend.Object,
+    slots: [[u8; 16]],
+    skin: Option<Vec<[f32; 3]>>,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    mut evaluated_cage: Option<ba_blend.Mesh>,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let warnings = Vec.new<str>()
+    lower_in_with_cage_impl(
+        file,
+        mut mesh,
+        object,
+        slots,
+        skin,
+        mut remaining,
+        mut nodes,
+        mut evaluated_cage,
+        mut warnings,
+        false,
+    )
+}
+
+pub fn lower_in_with_cage_warnings(
+    file: ba_blend.Blend,
+    mut mesh: ba_blend.Mesh,
+    object: ba_blend.Object,
+    slots: [[u8; 16]],
+    skin: Option<Vec<[f32; 3]>>,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    mut evaluated_cage: Option<ba_blend.Mesh>,
+    mut warnings: Vec<str>,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    lower_in_with_cage_impl(
+        file,
+        mut mesh,
+        object,
+        slots,
+        skin,
+        mut remaining,
+        mut nodes,
+        mut evaluated_cage,
+        mut warnings,
+        true,
+    )
+}
+
+pub fn lower_in_with_cage_impl(
+    file: ba_blend.Blend,
+    mut mesh: ba_blend.Mesh,
+    object: ba_blend.Object,
+    slots: [[u8; 16]],
+    skin: Option<Vec<[f32; 3]>>,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    mut evaluated_cage: Option<ba_blend.Mesh>,
+    mut warnings: Vec<str>,
+    partial_on_unsupported: bool,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    // Fully disabled objects stay available as authored cages for
+    // round-tripping. They have no active viewport or render stack.
+    ba_core.ensure(
+        !(object.hide_viewport && object.hide_render),
+        "disabled mesh uses the shared authored binding"
+    )?
+    // Collision publishes a physics dependency; it never deforms the
+    // polygon stream consumed by the next modifier.
+    let first_idx: Option<u64> = .None
+    let first_count = 0u64
+    let mi = 0u64
+    while mi < object.modifiers.len() {
+        if object.modifiers[mi].show_render && object.modifiers[mi].kind != "COLLISION" {
+            first_count += 1u64
+            if first_idx is .None {
+                first_idx = .Some(mi)
+            }
+        }
+        mi += 1u64
+    }
+    if first_idx is .Some(fi) && first_count == 1u64 {
+        if object.modifiers[fi].kind == "PARTICLE_SYSTEM"
+            && ba_core.blend_bridge.particle_geometry.is_path_hair(file, object.modifiers[fi].old)
+        {
+            let raw_opt = file.get(object.modifiers[fi].old)
+            let .Some(raw) = raw_opt else {
+                return .Err(ba_core.err("missing particle modifier"))
+            }
+            let psys_opt = raw.follow("psys")
+            let instanced = false
+            if psys_opt is .Some(psys) {
+                let part_opt = psys.follow("part")
+                if part_opt is .Some(part) {
+                    let tyv = part.int("type")
+                    let ren = part.int("ren_as")
+                    instanced = !(tyv == 2i64 && ren == 6i64) && (ren == 7i64 || ren == 8i64)
+                }
+            }
+            if instanced {
+                return ba_core.blend_bridge.particle_geometry.lower(
+                    raw, object, mut mesh, slots, mut remaining
+                )
+            }
+        }
+    }
+    // A particle system modifier records the emitter at its stack position
+    // and leaves the mesh untouched (MOD_particlesystem.cc, deform_verts).
+    let active_modifiers = Vec.new<ba_blend.ModifierSummary>()
+    let ai = 0u64
+    while ai < object.modifiers.len() {
+        let m = object.modifiers[ai].clone()
+        if m.show_render && !ba_core.blend_bridge.eval.skip_in_stack(m.kind) {
+            active_modifiers.push(m)
+        }
+        ai += 1u64
+    }
+    if partial_on_unsupported
+        && skin is .None
+        && !active_modifiers.is_empty()
+        && active_modifiers[0].kind == "ARMATURE"
+    {
+        let skipped_name = active_modifiers[0].name.clone()
+        active_modifiers.drop_front(1u64)
+        warnings.push(
+            "Object '${object.name}': unsupported modifier '${skipped_name}' (ARMATURE): unsupported armature settings (e.g. bone envelopes)"
+        )
+    }
+    let active = active_modifiers
+    let active_pos = 0u64
+    let has_skin = match skin {
+        .Some(_) => true
+        .None => false
+    }
+    let armature = has_skin
+        && active_pos < active.len()
+        && active[active_pos].kind == "ARMATURE"
+    let full_cache: Option<ba_blend.Mesh> = .None
+    if active_pos < active.len()
+        && active[active_pos].kind == "MESH_SEQUENCE_CACHE"
+    {
+        if nodes.cache_meshes is .Some(cm) {
+            if cm.get_view(object.old) is .Some(staged) {
+                full_cache = .Some(staged.mesh.clone())
+            }
+        }
+    }
+    let cached = full_cache is .None
+        && active_pos < active.len()
+        && ba_core.blend_bridge.cache_geometry.is_cache_modifier(active[active_pos].kind)
+    if cached && skin is .None && partial_on_unsupported {
+        if active_pos < active.len() {
+            let skipped_name = active[active_pos].name.clone()
+            let skipped_kind = active[active_pos].kind.clone()
+            active_pos += 1u64
+            warnings.push(
+                "Object '${object.name}': unsupported modifier '${skipped_name}' (${skipped_kind}): unresolved saved cache"
+            )
+        }
+        cached = false
+    }
+    if armature || cached || full_cache is .Some(_) {
+        if active_pos < active.len() {
+            active_pos += 1u64
+        }
+    }
+    if armature {
+        // The skin already went through the lattices that follow the rig.
+        let following = ba_core.blend_bridge.lattice_geometry.following(file, object)
+        let fcount = following.len()
+        let fi = 0u64
+        while fi < fcount {
+            if active_pos < active.len() {
+                active_pos += 1u64
+            }
+            fi += 1u64
+        }
+    }
+    let run_active = Vec.with_capacity<ba_blend.ModifierSummary>(active.len() - active_pos)
+    let rai = active_pos
+    while rai < active.len() {
+        run_active.push(active[rai].clone())
+        rai += 1u64
+    }
+    // A full mesh-sequence cache (e.g. USD) can change vertex and face topology
+    // on every frame; run any remaining modifiers on top of the cached frame mesh.
+    let result: StackResult = if full_cache is .Some(cached_mesh) {
+        let working = cached_mesh.clone()
+        working.old = mesh.old
+        working.name = mesh.name.clone()
+        // Preserve a secondary UV map selected by shader_attributes.
+        if mesh.uvs.len() == working.corner_verts.len() {
+            let src_name: Option<str> = match mesh.active_uv_index {
+                .Some(si) => if si < mesh.uv_maps.len() { .Some(mesh.uv_maps[si].name.clone()) } else { .None }
+                .None => .None
+            }
+            let wi = 0u64
+            while wi < working.uv_maps.len() {
+                let name_match = match src_name {
+                    .Some(nm) => working.uv_maps[wi].name == nm
+                    .None => false
+                }
+                let val_match = working.uv_maps[wi].values.len() == mesh.uvs.len()
+                    && eva_f2_slice_eq(working.uv_maps[wi].values.view_of(), mesh.uvs.view_of())
+                if name_match || val_match {
+                    working.uvs = mesh.uvs.clone()
+                    working.active_uv_index = .Some(wi)
+                    break
+                }
+                wi += 1u64
+            }
+        }
+        // Preserve any staged custom attributes that shader_attributes
+        // attached to mesh.colors (prefix .ba_stage.).
+        let sci = 0u64
+        while sci < mesh.colors.len() {
+            let staged_attr = mesh.colors[sci].clone()
+            if std.text.starts_with(staged_attr.name, ".ba_stage.") {
+                let present = false
+                let wc = 0u64
+                while wc < working.colors.len() {
+                    if working.colors[wc].name == staged_attr.name {
+                        present = true
+                        break
+                    }
+                    wc += 1u64
+                }
+                if !present {
+                    working.colors.push(staged_attr)
+                }
+            }
+            sci += 1u64
+        }
+        let cage_slot: Option<ba_blend.Mesh> = .None
+        let out = run_stack(
+            file,
+            object,
+            working,
+            run_active,
+            slots,
+            mut remaining,
+            mut nodes,
+            Option<u64>.None,
+            mut cage_slot,
+            mut warnings,
+            partial_on_unsupported,
+        )
+        evaluated_cage = match cage_slot {
+            .Some(c) => .Some(c)
+            .None => .Some(working)
+        }
+        out?
+    } else if armature || cached {
+        let new_positions: Vec<[f32; 3]> = match skin {
+            .Some(v) => v.clone()
+            .None => return .Err(ba_core.err("unresolved armature or saved cache"))
+        }
+        ba_core.ensure(
+            new_positions.len() == mesh.positions.len(),
+            "skin vertex count mismatch"
+        )?
+        let original_positions = mesh.positions.clone()
+        mesh.positions = new_positions
+        let normals = mesh.normals.clone()
+        mesh.normals = Vec.new<[f32; 3]>()
+        let custom = std.Option.take(mut mesh.custom_normals)
+        let res = run_stack(
+            file,
+            object,
+            mesh,
+            run_active,
+            slots,
+            mut remaining,
+            mut nodes,
+            Option<u64>.None,
+            mut evaluated_cage,
+            mut warnings,
+            partial_on_unsupported,
+        )
+        mesh.custom_normals = custom
+        mesh.normals = normals
+        mesh.positions = original_positions
+        res?
+    } else {
+        run_stack(
+            file,
+            object,
+            mesh,
+            run_active,
+            slots,
+            mut remaining,
+            mut nodes,
+            Option<u64>.None,
+            mut evaluated_cage,
+            mut warnings,
+            partial_on_unsupported,
+        )?
+    }
+    match result {
+        .Render(rmesh) => .Ok(rmesh)
+        .Mesh(_) => .Err(ba_core.err("complete stack has a render mesh"))
+    }
+}

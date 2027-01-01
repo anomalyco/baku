@@ -1,0 +1,1842 @@
+namespace ba_edit
+
+// Runtime tests for the revision authority, catalog/history pages, blobs,
+// scoped reads, assets, conform and every atomic edit operation.
+
+priv fn pt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+}
+
+priv fn pt_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { Error } {
+    let v = data.to_vec()
+    std.sys.Fs.write(path, v) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+}
+
+priv fn pt_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+}
+
+priv fn pt_remove(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+}
+
+priv fn pt_dir_count(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+    entries.len()
+}
+
+priv fn pt_rep(s: str, n: u64) -> str {
+    if n == 0u64 {
+        return ""
+    }
+    let parts = Vec.filled<str>(n, s.clone())
+    std.text.join(parts, "")
+}
+
+priv fn pt_doc_path(root: str) -> str {
+    ba_edit.path_join(root, "project.json")
+}
+
+priv fn pt_pending_path(root: str) -> str {
+    ba_edit.path_join(root, "history/prepared.json")
+}
+
+priv fn pt_ops(text: str) -> Vec<Op> fails { Error } {
+    let v = ba_edit.j_parse(text)?
+    let items = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Op>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(Op.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn pt_op(text: str) -> Op fails { Error } {
+    Op.from_json(ba_edit.j_parse(text)?)?
+}
+
+priv fn pt_pick_ops(take: str) -> Vec<Op> {
+    let out = Vec.new<Op>()
+    out.push(Op.Pick { shot: "s", take: take.clone() })
+    out
+}
+
+priv fn pt_chapter_ops(f: u32) -> Vec<Op> {
+    let chapters = Vec.new<Chapter>()
+    chapters.push(Chapter { id: "c", at: [0u32, 24u32], contract_frames: f })
+    let out = Vec.new<Op>()
+    out.push(Op.Chapters { chapters: chapters })
+    out
+}
+
+priv fn pt_err<T>(r: Result<T, Error>) -> str {
+    match r {
+        .Err(e) => e.message.clone(),
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn pt_timeline() -> Timeline fails { Error } {
+    let text = r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[1920,1080],
+"shots":{"s":{"pick":"a","takes":{
+"a":{"available":[-2,60],"source":{"kind":"solid","rgb":[0,0,0]}},
+"b":{"available":[-2,60],"source":{"kind":"solid","rgb":[255,255,255]}}}}},
+"clips":[{"id":"c1","shot":"s","at":[0,24]},{"id":"c2","shot":"s","at":[24,48]}]}"#
+    Timeline.from_json(ba_edit.j_parse(text)?)?
+}
+
+priv fn pt_project_timeline() -> Timeline fails { Error } {
+    let text = r#"{
+        "schema":"baku.edit/1","rate":[24,1],"canvas":[64,64],
+        "shots":{
+            "s":{"pick":"a","takes":{
+                "a":{"available":[0,20],"source":{"kind":"solid","rgb":[0,0,0]}},
+                "b":{"available":[0,20],"source":{"kind":"solid","rgb":[1,2,3]}}
+            }},
+            "unused":{"pick":"a","takes":{
+                "a":{"available":[-4,5],"source":{"kind":"solid","rgb":[0,0,0]}}
+            }}
+        },
+        "clips":[{"id":"first","shot":"s","at":[0,4],"source_in":2},
+                 {"id":"repeat","shot":"s","at":[4,9]}]
+    }"#
+    Timeline.from_json(ba_edit.j_parse(text)?)?
+}
+
+priv fn pt_events(text: str) -> Vec<SourceEvent> fails { Error } {
+    let v = ba_edit.j_parse(text)?
+    let items = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<SourceEvent>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(SourceEvent.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn pt_event(id: str, f: i32, phase: u32) -> SourceEvent {
+    SourceEvent {
+        id: id.clone(),
+        kind: "contact",
+        source_frame: f,
+        sub_frame_ppm: phase,
+        sample_offset: 0i32,
+        tags: Vec.new<str>(),
+        world_pos_mm: .None,
+        uv_ppm: .None,
+        intensity_ppm: .None
+    }
+}
+
+priv fn pt_rev_eq(a: Revision, b: Revision) -> bool {
+    a.revision == b.revision && a.root == b.root && a.op_id == b.op_id
+}
+
+priv fn pt_find_note(notes: [Note], id: str) -> Note {
+    let i: u64 = 0u64
+    while i < notes.len() {
+        if notes[i].id == id {
+            return notes[i].clone()
+        }
+        i += 1u64
+    }
+    assert false
+    Note {
+        id: "",
+        rev: 0u64,
+        shot: "",
+        take_hash: "",
+        record_frame: 0u32,
+        source_frame: 0i32,
+        text: ""
+    }
+}
+
+priv fn pt_strs_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pt_u32s_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pt_res_eq(a: ResolvedEvent, b: ResolvedEvent) -> bool {
+    a.clip_id == b.clip_id
+        && a.event_id == b.event_id
+        && a.kind == b.kind
+        && a.source_frame == b.source_frame
+        && a.record_frame == b.record_frame
+        && a.sample == b.sample
+}
+
+priv fn pt_res_list_eq(a: [ResolvedEvent], b: [ResolvedEvent]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !pt_res_eq(a[i], b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pt_write_wave(path: str, amp: f32, count: u64) -> () needs { std.sys.Fs } fails { Error } {
+    let samples = Vec.filled<f32>(count, amp)
+    let bytes = ba_edit.wav_encode_f32(samples.view_of(), 1u16, 48000u32)?
+    pt_write(path, bytes.view_of())?
+}
+
+priv fn pt_write_png(path: str, w: u32, h: u32, rgb: [u8; 3]) -> () needs { std.sys.Fs } fails { Error } {
+    let img = ba_imaging.RgbImage.from_pixel(w, h, rgb) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("image error")
+    }
+    let bytes = ba_imaging.encode_png_rgb8(img) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("image error")
+    }
+    pt_write(path, bytes.view_of())?
+}
+
+priv fn pt_write_jpg(path: str, w: u32, h: u32, rgb: [u8; 3]) -> () needs { std.sys.Fs } fails { Error } {
+    let img = ba_imaging.RgbImage.from_pixel(w, h, rgb) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("image error")
+    }
+    let bytes = ba_imaging.encode_jpeg_rgb8(img, 90u8) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("image error")
+    }
+    pt_write(path, bytes.view_of())?
+}
+
+priv fn pt_write_webp(path: str, w: u32, h: u32, rgb: [u8; 3]) -> () needs { std.sys.Fs } fails { Error } {
+    let img = ba_imaging.RgbaImage.from_pixel(w, h, [rgb[0], rgb[1], rgb[2], 255u8]) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("image error")
+    }
+    let bytes = ba_imaging.encode_webp_rgba8(img) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("image error")
+    }
+    pt_write(path, bytes.view_of())?
+}
+
+priv struct pt_ThreadArg {
+    priv path: str,
+    priv id: str
+}
+
+priv struct pt_ReplayArg {
+    priv root: str
+}
+
+priv fn pt_reopen_local(root: str) -> Project needs { ba_edit.EditOs } fails { Error } {
+    let state = ba_edit.path_join(root, ".baku-edit")
+    let store = ba_edit.frames.Store.new(ba_edit.path_join(state, "source"))
+    let opened = ba_edit.os_dir_open(root.clone())?
+    Project {
+        root: root.clone(),
+        media_root: .None,
+        state: state,
+        store: store,
+        read_limit: std.u64.MAX,
+        meter_budget: .None,
+        gpu: true,
+        root_dir: opened.0,
+        media_root_dir: 0u64,
+        meter_budget_id: 0u64
+    }
+}
+
+priv fn pt_competing_worker(move arg: pt_ThreadArg) -> bool needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let p = match try pt_reopen_local(arg.path) {
+        .Ok(v) => v,
+        .Err(ba_edit.Error { .. }) => return false
+    }
+    let applied: Result<Revision, Error> = try p.apply(0u64, arg.id, pt_pick_ops("b"))
+    applied.is_ok()
+}
+
+priv fn pt_replay_worker(move arg: pt_ReplayArg) -> Result<Revision, Error> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let p = match try pt_reopen_local(arg.root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let ops = Vec.new<Op>()
+    ops.push(Op.TimelineAdd { id: "alt", copy_from: .Some("main") })
+    let r: Result<Revision, Error> = try p.apply(0u64, "same", ops)
+    r
+}
+
+test "pt competing writers commit exactly one pick" {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-compete")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = Project.open(td.path())?
+        p.init(pt_timeline()?)?
+        let root = p.root.clone()
+        let workers = Vec.new<std.sys.Thread<bool>>()
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let arg = pt_ThreadArg { path: root.clone(), id: "w${i}" }
+            let sp = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, pt_competing_worker)
+            match sp {
+                .Ok(th) => workers.push(th),
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            i += 1u64
+        }
+        let wins = 0u64
+        for th in move workers {
+            let ok = std.sys.Thread.join(move th)
+            if ok {
+                wins += 1u64
+            }
+        }
+        assert wins == 1u64
+        let t = p.snapshot()?
+        assert t.revision == 1u64
+        let shot = t.shots.get_str("s")?
+        assert shot.pick == "b"
+    }
+}
+
+test "pt retry replays after newer revision and changed payload fails" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-retry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = Project.open(td.path())?
+        p.init(pt_timeline()?)?
+        let rev1 = p.apply(0u64, "b", pt_pick_ops("b"))?
+        assert rev1.revision == 1u64
+        let rev2 = p.apply(1u64, "a", pt_pick_ops("a"))?
+        assert rev2.revision == 2u64
+        let replay = p.apply(0u64, "b", pt_pick_ops("b"))?
+        assert replay.revision == 1u64
+        let t = p.snapshot()?
+        assert t.revision == 2u64
+        let shot = t.shots.get_str("s")?
+        assert shot.pick == "a"
+        let bad: Result<Revision, Error> = try p.apply(0u64, "b", pt_pick_ops("a"))
+        let msg = pt_err(bad)
+        assert std.text.contains(msg, "different request")
+        let empty: Result<Revision, Error> = try p.apply(0u64, "", pt_pick_ops("b"))
+        assert empty.is_err()
+    }
+}
+
+test "pt invalid batch leaves document and ordered delta log untouched" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-badbatch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let before = pt_read(pt_doc_path(root))?
+        let log = ba_edit.path_join(root, "history/revisions")
+        let count = pt_dir_count(log)?
+        let ops = pt_pick_ops("b")
+        ops.push(Op.Pick { shot: "s", take: "missing" })
+        let r: Result<Revision, Error> = try p.apply(0u64, "bad", ops)
+        let msg = pt_err(r)
+        assert std.text.contains(msg, "unknown take")
+        assert pt_bytes_eq(pt_read(pt_doc_path(root))?.view_of(), before.view_of())
+        assert pt_dir_count(log)? == count
+        assert p.snapshot()?.revision == 0u64
+        assert p.deltas(0u64, 8u64)?.is_empty()
+    }
+}
+
+test "pt recovery finishes installed commit without operation record" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-recover")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        p.apply(0u64, "b", pt_pick_ops("b"))?
+        p.apply(1u64, "a", pt_pick_ops("a"))?
+        let s = ba_edit.path_join(root, "history")
+        let rev2 = ba_edit.path_join(s, "revisions/2.json")
+        let prepared = ba_edit.path_join(s, "prepared.json")
+        ba_edit.os_rename_replace(rev2, prepared)?
+        let hash = ba_edit.blake3_hex(std.bytes.of_str("a").view_of())
+        let replay = ba_edit.path_join(ba_edit.path_join(s, "operations"), hash)
+        pt_remove(replay)?
+        let p2 = Project.open(root)?
+        let t = p2.snapshot()?
+        assert t.revision == 2u64
+        assert t.shots.get_str("s")?.pick == "a"
+        assert !pt_exists(prepared)?
+        assert pt_exists(replay)?
+        assert p2.deltas(0u64, 8u64)?.len() == 2u64
+        assert p2.apply(1u64, "a", pt_pick_ops("a"))?.revision == 2u64
+    }
+}
+
+test "pt notes survive a pick immutably" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-notes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = Project.open(td.path())?
+        p.init(pt_timeline()?)?
+        let n = pt_op(r#"{"op":"note.add","id":"n1","record_frame":10,"text":"keep"}"#)?
+        let first_batch = Vec.new<Op>()
+        first_batch.push(n)
+        p.apply(0u64, "note", first_batch)?
+        let before = p.snapshot()?.notes[0].clone()
+        assert before.rev == 0u64
+        assert before.source_frame == 10i32
+        p.apply(1u64, "b", pt_pick_ops("b"))?
+        let t = p.snapshot()?
+        assert t.shots.get_str("s")?.pick == "b"
+        let note = t.notes[0].clone()
+        assert Note.to_json(note) == Note.to_json(before)
+        let changes = pt_ops(r#"[
+            {"op":"timeline.add","id":"branch","copy_from":"main"},
+            {"op":"timeline.select","id":"branch"},
+            {"op":"note.add","id":"n2","record_frame":3,"text":"branch"},
+            {"op":"take.pick","shot":"s","take":"a"}
+        ]"#)?
+        p.apply(2u64, "branch-note", changes)?
+        let branch = p.snapshot()?
+        assert branch.notes[1].rev == 3u64
+        assert branch.notes[1].take_hash == branch.selected("s")?.digest()?
+        assert p.timeline("main")?.notes.len() == 1u64
+    }
+}
+
+test "pt edit get pages by range and rejects a stale cursor" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-get")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = Project.open(td.path())?
+        p.init(pt_timeline()?)?
+        let first = p.edit_get(.None, .None, 1u64)?
+        assert first.items.len() == 1u64
+        match first.items[0] {
+            .Clip { .. } => {},
+            _ => assert false
+        }
+        let cursor = match first.next.clone() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        p.apply(0u64, "b", pt_pick_ops("b"))?
+        let stale: Result<Window, Error> = try p.edit_get(.None, .Some(cursor.clone()), 1u64)
+        assert std.text.contains(pt_err(stale), "stale viewport cursor")
+        let page = p.edit_get(.Some([24u32, 48u32]), .None, 8u64)?
+        assert page.items.len() == 1u64
+        match page.items[0] {
+            .Clip { clip, .. } => assert clip.id == "c2",
+            _ => assert false
+        }
+        let bad: Result<Window, Error> = try p.edit_get(.Some([48u32, 24u32]), .None, 8u64)
+        assert bad.is_err()
+    }
+}
+
+test "pt manual edits and the contract conflict" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-manual")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let t = Summary.from_json(ba_edit.j_parse_bytes(pt_read(pt_doc_path(root))?.view_of())?)?
+        t.catalog.active = "manual change"
+        pt_write(pt_doc_path(root), ba_edit.j_encode_pretty_bytes(Summary.to_json(t)).view_of())?
+        let snap: Result<Timeline, Error> = try p.snapshot()
+        assert std.text.contains(pt_err(snap), "outside revision")
+        let apply_bad: Result<Revision, Error> = try p.apply(0u64, "b", pt_pick_ops("b"))
+        assert apply_bad.is_err()
+
+        let td2 = std.r#test.TempDir.with_prefix("pt-manual2")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let p2 = Project.open(td2.path())?
+        let t2 = pt_timeline()?
+        let shots = t2.shots.clone()
+        let shot = shots.get_str("s")?
+        let takes = shot.takes.clone()
+        let take = takes.get_str("a")?
+        take.available = [0i32, 24i32]
+        takes.insert("a", take)
+        shot.takes = takes
+        shots.insert("s", shot)
+        t2.shots = shots
+        t2.clips.truncate(1u64)
+        t2.clips[0].at = [0u32, 30u32]
+        let init_bad: Result<Revision, Error> = try p2.init(t2)
+        assert std.text.contains(pt_err(init_bad), "insufficient handles")
+        p2.init(pt_timeline()?)?
+        let chapter_bad: Result<Revision, Error> = try p2.apply(0u64, "bad", pt_chapter_ops(20u32))
+        assert chapter_bad.is_err()
+        assert p2.snapshot()?.revision == 0u64
+        assert p2.apply(0u64, "ok", pt_chapter_ops(24u32))?.revision == 1u64
+    }
+}
+
+test "pt mapped scene take round trips through tagged history" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-mapped")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let frozen = ba_edit.frames.Frozen.new(
+            [1920u32, 1080u32],
+            ba_edit.j_str("scene"),
+            ba_edit.j_str("test")
+        )?
+        let fneg = Vec.with_capacity<u8>(4u64)
+        fneg.push(255u8)
+        fneg.push(255u8)
+        fneg.push(255u8)
+        fneg.push(255u8)
+        let fpos = Vec.with_capacity<u8>(4u64)
+        fpos.push(1u8)
+        fpos.push(0u8)
+        fpos.push(0u8)
+        fpos.push(0u8)
+        frozen.mapped.insert(-1i32, ba_edit.frames.sha256(fneg.view_of()))
+        frozen.mapped.insert(1i32, ba_edit.frames.sha256(fpos.view_of()))
+        let media = Take {
+            available: [-1i32, 48i32],
+            source: Source.Scene { frozen: frozen },
+            scene: .None,
+            scene_hash: .None,
+            events: Vec.new<SourceEvent>()
+        }
+        let check = media.digest()?
+        let add = Vec.new<Op>()
+        add.push(Op.Add { shot: "s", take: "mapped", media: media.clone() })
+        p.apply(0u64, "mapped", add)?
+        let p2 = Project.open(root)?
+        assert p2.summary()?.revision == 1u64
+        let snap = p2.snapshot()?
+        assert snap.shots.get_str("s")?.takes.get_str("mapped")?.digest()? == check
+        assert p2.deltas(0u64, 1u64)?.len() == 1u64
+        p2.undo(1u64, "remove-mapped")?
+        assert !p2.snapshot()?.shots.get_str("s")?.takes.contains_str("mapped")
+        p2.redo(2u64, "return-mapped")?
+        assert p2.snapshot()?.shots.get_str("s")?.takes.get_str("mapped")?.digest()? == check
+
+        let td2 = std.r#test.TempDir.with_prefix("pt-mapped2")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let p3 = Project.open(td2.path())?
+        let t = pt_timeline()?
+        let shots = t.shots.clone()
+        let shot = shots.get_str("s")?
+        let takes = shot.takes.clone()
+        takes.insert("mapped", media.clone())
+        shot.takes = takes
+        shots.insert("s", shot)
+        t.shots = shots
+        p3.init(t)?
+        let p4 = Project.open(td2.path())?
+        p4.apply(0u64, "select", pt_pick_ops("mapped"))?
+        assert p4.snapshot()?.selected("s")?.digest()? == check
+    }
+}
+
+test "pt source events preserve old take hashes and resolve every placement" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-events")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let legacy = r#"{"available":[1,301],"source":{"kind":"solid","rgb":[0,0,0]}}"#
+        let take = Take.from_json(ba_edit.j_parse(legacy)?)?
+        let original = take.digest()?
+        assert ba_edit.j_encode(Take.to_json(take)) == legacy
+        let expected_old = ba_edit.blake3_hex(std.bytes.of_str("[\"take:v1\",${legacy}]").view_of())
+        assert original == expected_old
+
+        take.events = pt_events(r#"[{
+            "id":"cup_impact_01", "kind":"contact", "source_frame":271,
+            "sub_frame_ppm":250000, "sample_offset":500, "tags":["rigidbody","wood"],
+            "world_pos_mm":[120,-40,0], "uv_ppm":[520000,610000], "intensity_ppm":850000
+        }]"#)?
+        let pinned = take.digest()?
+        assert pinned != original
+        let ops = Vec.new<Op>()
+        ops.push(Op.Add { shot: "s", take: "impact", media: take.clone() })
+        ops.push(Op.Pick { shot: "s", take: "impact" })
+        let c1 = Clip {
+            id: "c1",
+            shot: "s",
+            at: [0u32, 4u32],
+            source_in: 270i32,
+            ramp: Vec.new<[i32; 2]>(),
+            beat: .None,
+            transition: .None
+        }
+        let ramp = Vec.new<[i32; 2]>()
+        ramp.push([0i32, 271i32])
+        ramp.push([3i32, 271i32])
+        let c2 = Clip {
+            id: "c2",
+            shot: "s",
+            at: [4u32, 7u32],
+            source_in: 271i32,
+            ramp: ramp,
+            beat: .None,
+            transition: .None
+        }
+        ops.push(Op.Clip { clip: c1 })
+        ops.push(Op.Clip { clip: c2 })
+        p.apply(0u64, "impact", ops)?
+        let p2 = Project.open(pt_doc_path(td.path()))?
+        let t = p2.snapshot()?
+        let sealed = t.selected("s")?
+        assert sealed.events.len() == 1u64
+        assert ba_edit.j_encode(SourceEvent.to_json(sealed.events[0].clone())) == ba_edit.j_encode(SourceEvent.to_json(take.events[0].clone()))
+        assert sealed.digest()? == pinned
+        assert sealed.events[0].source_frame - sealed.available[0] == 270i32
+        let all = t.resolve_events(.None)?
+        assert all.len() == 4u64
+        assert all[0].record_frame == 1u32 && all[0].sample == 2500i64
+        assert all[1].record_frame == 4u32 && all[1].sample == 8500i64
+        assert all[2].record_frame == 5u32 && all[2].sample == 10500i64
+        assert all[3].record_frame == 6u32 && all[3].sample == 12500i64
+        let sub = t.resolve_events(.Some("c2"))?
+        assert pt_res_list_eq(sub.view_of(), all.view_of()[1u64..])
+        let rf = t.clips[1].record_frames_for(271i32)?
+        assert pt_u32s_eq(rf.view_of(), [4u32, 5u32, 6u32])
+        let missing: Result<Vec<ResolvedEvent>, Error> = try t.resolve_events(.Some("missing"))
+        assert missing.is_err()
+        let slip = Vec.new<Op>()
+        slip.push(Op.Slip { clip: "c1", delta: 1i32 })
+        p2.apply(1u64, "slip", slip)?
+        assert p2.snapshot()?.resolve_events(.None)?[0].sample == 500i64
+        p2.undo(2u64, "undo-slip")?
+        assert pt_res_list_eq(p2.snapshot()?.resolve_events(.None)?.view_of(), all.view_of())
+    }
+}
+
+test "pt invalid event time identity or order cannot enter the catalog" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-badevents")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let before = pt_read(pt_doc_path(root))?
+        let cases = Vec.new<Vec<SourceEvent>>()
+        let c0 = Vec.new<SourceEvent>()
+        c0.push(pt_event("bad", -3i32, 0u32))
+        cases.push(c0)
+        let c1 = Vec.new<SourceEvent>()
+        c1.push(pt_event("bad", 60i32, 0u32))
+        cases.push(c1)
+        let c2 = Vec.new<SourceEvent>()
+        c2.push(pt_event("bad", 0i32, 1000000u32))
+        cases.push(c2)
+        let c3 = Vec.new<SourceEvent>()
+        c3.push(pt_event("x", 0i32, 0u32))
+        c3.push(pt_event("x", 1i32, 1u32))
+        cases.push(c3)
+        let c4 = Vec.new<SourceEvent>()
+        c4.push(pt_event("a", 1i32, 0u32))
+        c4.push(pt_event("b", 0i32, 0u32))
+        cases.push(c4)
+        let c5 = Vec.new<SourceEvent>()
+        c5.push(pt_event("a", 0i32, 2u32))
+        c5.push(pt_event("b", 0i32, 1u32))
+        cases.push(c5)
+        let c6 = Vec.new<SourceEvent>()
+        c6.push(pt_event("b", 0i32, 0u32))
+        c6.push(pt_event("a", 0i32, 0u32))
+        cases.push(c6)
+        let ci: u64 = 0u64
+        while ci < cases.len() {
+            let media = pt_timeline()?.selected("s")?
+            media.events = cases[ci].clone()
+            let ops = Vec.new<Op>()
+            ops.push(Op.Add { shot: "s", take: "unpicked", media: media })
+            let r: Result<Revision, Error> = try p.apply(0u64, "bad", ops)
+            assert r.is_err()
+            assert pt_bytes_eq(pt_read(pt_doc_path(root))?.view_of(), before.view_of())
+            ci += 1u64
+        }
+    }
+}
+
+test "pt restored old head cannot erase a committed revision" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-oldhead")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let original = pt_read(pt_doc_path(root))?
+        let first = p.apply(0u64, "A", pt_pick_ops("b"))?
+        let journal = ba_edit.path_join(root, "history/revisions/1.json")
+        let committed = pt_read(journal)?
+        pt_write(pt_doc_path(root), original.view_of())?
+        let p2 = Project.open(root)?
+        let replay: Result<Revision, Error> = try p2.apply(0u64, "A", pt_pick_ops("b"))
+        let competing: Result<Revision, Error> = try p2.apply(0u64, "B", pt_pick_ops("a"))
+        assert competing.is_err()
+        assert pt_bytes_eq(pt_read(journal)?.view_of(), committed.view_of())
+        let replay_rev = match replay {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert pt_rev_eq(replay_rev, first)
+        assert p2.summary()?.revision == 1u64
+        assert p2.snapshot()?.shots.get_str("s")?.pick == "b"
+        p2.undo(1u64, "branch")?
+        assert p2.apply(2u64, "B", pt_pick_ops("a"))?.revision == 3u64
+        let ds = p2.deltas(0u64, 10u64)?
+        assert pt_rev_eq(ds[0].committed, first)
+        assert p2.apply(0u64, "A", pt_pick_ops("b"))?.revision == 1u64
+    }
+}
+
+test "pt recovery after revision install only accepts the same prepare" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-prepare")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let first = p.apply(0u64, "A", pt_pick_ops("b"))?
+        let history = ba_edit.path_join(root, "history")
+        let slot = ba_edit.path_join(history, "revisions/1.json")
+        let prepared = ba_edit.path_join(history, "prepared.json")
+        let hash = ba_edit.blake3_hex(std.bytes.of_str("A").view_of())
+        let replay = ba_edit.path_join(ba_edit.path_join(history, "operations"), hash)
+        let original = pt_read(slot)?
+        let foreign = ba_edit.j_parse_bytes(original.view_of())?
+        ba_edit.j_set(mut foreign, "request", ba_edit.j_str("different"))
+        pt_write(prepared, ba_edit.j_encode_pretty_bytes(foreign).view_of())?
+        let summary_bad: Result<Summary, Error> = try p.summary()
+        assert summary_bad.is_err()
+        assert pt_bytes_eq(pt_read(slot)?.view_of(), original.view_of())
+        pt_remove(prepared)?
+        let linked = ba_edit.os_hard_link(slot, prepared)?
+        assert linked
+        pt_remove(replay)?
+        let p2 = Project.open(root)?
+        let replayed = p2.apply(0u64, "A", pt_pick_ops("b"))?
+        assert pt_rev_eq(replayed, first)
+        assert !pt_exists(prepared)?
+        assert pt_exists(replay)?
+        assert pt_bytes_eq(pt_read(slot)?.view_of(), original.view_of())
+    }
+}
+
+test "pt nested journal links cannot redirect project commits" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-links")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        if ba_edit.os_is_unix() {
+            let children = ["revisions", "operations", "timelines", "shots"]
+            let i: u64 = 0u64
+            while i < children.len() {
+                let child = children[i].clone()
+                let dpath = ba_edit.path_join(base, "p-${child}")
+                std.sys.Fs.create_dir(dpath)?
+                let opath = ba_edit.path_join(base, "o-${child}")
+                std.sys.Fs.create_dir(opath)?
+                let already = Project.open(dpath)?
+                let history = ba_edit.path_join(dpath, "history")
+                std.sys.Fs.create_dir(history)?
+                ba_edit.os_symlink(opath, ba_edit.path_join(history, child))?
+                let fresh_r: Result<Revision, Error> = try {
+                    let p2 = Project.open(dpath)?
+                    p2.init(pt_timeline()?)?
+                }
+                assert fresh_r.is_err()
+                let stale_r: Result<Revision, Error> = try already.init(pt_timeline()?)
+                assert stale_r.is_err()
+                assert !pt_exists(pt_doc_path(dpath))?
+                assert pt_dir_count(opath)? == 0u64
+                i += 1u64
+            }
+            let proot = ba_edit.path_join(base, "pageproj")
+            std.sys.Fs.create_dir(proot)?
+            let p = Project.open(proot)?
+            p.init(pt_timeline()?)?
+            let hash = p.catalog()?.timelines.get_str("main")?
+            let page = ba_edit.path_join(ba_edit.path_join(proot, "history/timelines"), hash)
+            let external = ba_edit.path_join(base, "external")
+            std.sys.Fs.create_dir(external)?
+            let copied = ba_edit.path_join(external, "copy")
+            ba_edit.os_rename_replace(page, copied)?
+            ba_edit.os_symlink(copied, page)?
+            let snap_r: Result<Timeline, Error> = try p.snapshot()
+            assert snap_r.is_err()
+        }
+    }
+}
+
+test "pt replacing a stem in a fork preserves the other cuts waveform" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-stem")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        pt_write_wave(ba_edit.path_join(root, "one.wav"), 0.05f32, 2048u64)?
+        pt_write_wave(ba_edit.path_join(root, "two.wav"), 0.40f32, 2048u64)?
+        let one = pt_op(r#"{"op":"stem.set","stem":{"id":"vox","source":"one.wav"}}"#)?
+        let batch0 = Vec.new<Op>()
+        batch0.push(one)
+        p.apply(0u64, "main-vox", batch0)?
+        let fork = Vec.new<Op>()
+        fork.push(pt_op(r#"{"op":"timeline.add","id":"alt","copy_from":"main"}"#)?)
+        fork.push(Op.Select { id: "alt" })
+        fork.push(pt_op(r#"{"op":"stem.set","stem":{"id":"vox","source":"two.wav"}}"#)?)
+        fork.push(Op.Select { id: "main" })
+        p.apply(1u64, "fork", fork)?
+        let p2 = Project.open(root)?
+        let names = ["main", "alt"]
+        let levels = [0.05f32, 0.40f32]
+        let i: u64 = 0u64
+        while i < 2u64 {
+            let t = p2.timeline(names[i].clone())?
+            let win = t.window(.Some([0u32, 1u32]), .None, .None, 8u64)?
+            let found = false
+            let media_id = ""
+            let wi: u64 = 0u64
+            while wi < win.items.len() {
+                match win.items[wi] {
+                    .Stem { media, .. } => {
+                        if media is .Some(v) {
+                            media_id = v.clone()
+                            found = true
+                        }
+                    },
+                    _ => {}
+                }
+                wi += 1u64
+            }
+            assert found
+            let asset = p2.asset(media_id)?
+            let idx = p2.asset_index(media_id)?
+            assert idx.peak_levels[0].channels[0][0][1] == levels[i]
+            assert t.stems[0].sha256 == asset.blob.sha256
+            assert asset.blob.blake3 == idx.hash
+            i += 1u64
+        }
+    }
+}
+
+test "pt equal size assets cannot swap cached peak evidence" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-peaks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        pt_write_wave(ba_edit.path_join(root, "quiet.wav"), 0.05f32, 2048u64)?
+        pt_write_wave(ba_edit.path_join(root, "loud.wav"), 0.40f32, 2048u64)?
+        let ops = Vec.new<Op>()
+        ops.push(Op.Media { id: "quiet", kind: MediaKind.Dialogue, path: "quiet.wav" })
+        ops.push(Op.Media { id: "loud", kind: MediaKind.Dialogue, path: "loud.wav" })
+        p.apply(0u64, "waves", ops)?
+        let quiet = p.asset_index("quiet")?
+        let loud = p.asset_index("loud")?
+        assert quiet.bytes == loud.bytes
+        assert quiet.hash != loud.hash
+        let loud_index = ba_edit.path_join(root, ba_edit.path_join(loud.directory, "index.json"))
+        let quiet_index = ba_edit.path_join(root, ba_edit.path_join(quiet.directory, "index.json"))
+        let bytes = pt_read(loud_index)?
+        pt_write(quiet_index, bytes.view_of())?
+        let again = p.asset_index("quiet")?
+        assert again.hash == quiet.hash
+        assert again.peak_levels[0].channels[0][0][1] == 0.05f32
+        assert again.peak_levels.len() == quiet.peak_levels.len()
+        let pi: u64 = 0u64
+        while pi < again.peak_levels.len() {
+            assert ba_edit.evidence.PeakLevel.to_json(again.peak_levels[pi].clone()) == ba_edit.evidence.PeakLevel.to_json(quiet.peak_levels[pi].clone())
+            pi += 1u64
+        }
+    }
+}
+
+test "pt viewport includes both sides of a dissolve across pages" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-dissolve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = Project.open(td.path())?
+        let cut = pt_timeline()?
+        let shot_s = cut.shots.get_str("s")?
+        cut.shots.insert("white", shot_s)
+        let white = cut.shots.get_str("white")?
+        white.pick = "b"
+        cut.shots.insert("white", white)
+        cut.clips[0].at = [0u32, 10u32]
+        cut.clips[1].at = [10u32, 20u32]
+        cut.clips[1].shot = "white"
+        cut.clips[1].transition = .Some(Transition { kind: Effect.Dissolve, left: 2u32, right: 2u32 })
+        p.init(cut)?
+        let ranges = [[9u32, 10u32], [10u32, 11u32]]
+        let ri: u64 = 0u64
+        while ri < 2u64 {
+            let range = ranges[ri]
+            let first = p.edit_get(.Some(range), .None, 1u64)?
+            assert first.items.len() == 1u64
+            match first.items[0] {
+                .Clip { clip, .. } => assert clip.id == "c1",
+                _ => assert false
+            }
+            let cursor = match first.next.clone() {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            let second = p.edit_get(.Some(range), .Some(cursor.clone()), 1u64)?
+            assert second.items.len() == 1u64
+            match second.items[0] {
+                .Clip { clip, .. } => {
+                    assert clip.id == "c2"
+                    assert clip.transition.is_some()
+                },
+                _ => assert false
+            }
+            assert second.next.is_none()
+            ri += 1u64
+        }
+        let ranges2 = [[7u32, 8u32], [12u32, 13u32]]
+        let rj: u64 = 0u64
+        while rj < 2u64 {
+            let page = p.edit_get(.Some(ranges2[rj]), .None, 8u64)?
+            assert page.items.len() == 1u64
+            rj += 1u64
+        }
+    }
+}
+
+test "pt inspect reads only stored cut and immutable pages" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-inspect")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_project_timeline()?)?
+        let ops = pt_ops(r#"[
+            {"op":"timeline.add","id":"other","copy_from":"main"},
+            {"op":"timeline.select","id":"other"},
+            {"op":"take.pick","shot":"s","take":"b"}
+        ]"#)?
+        p.apply(0u64, "second-cut", ops)?
+        let stored = pt_read(pt_doc_path(root))?
+        let head = Summary.from_json(ba_edit.j_parse_bytes(stored.view_of())?)?
+        p.apply(1u64, "newer", [Op.Select { id: "main" }])?
+        pt_write(pt_doc_path(root), stored.view_of())?
+        ba_edit.os_rename_replace(p.state, ba_edit.path_join(root, "offline"))?
+        pt_write(pt_pending_path(root), b"not a journal entry")?
+        let p2 = Project.open(pt_doc_path(root))?
+        let read = p2.inspect()?
+        assert read.revision == 1u64
+        assert read.name == "other"
+        assert read.shots.get_str("s")?.pick == "b"
+        assert !pt_exists(p.state)?
+        assert pt_bytes_eq(pt_read(pt_pending_path(root))?.view_of(), b"not a journal entry")
+        assert pt_bytes_eq(pt_read(pt_doc_path(root))?.view_of(), stored.view_of())
+        let shot_hash = head.catalog.shots.get_str("s")?
+        let shot_path = ba_edit.path_join(root, "history/shots/${shot_hash}.json")
+        let shot = read.shots.get_str("s")?
+        pt_write(shot_path, ba_edit.j_encode_bytes(Shot.to_json(shot)).view_of())?
+        let bad: Result<Timeline, Error> = try p2.inspect()
+        assert std.text.contains(pt_err(bad), "damaged shots")
+    }
+}
+
+test "pt resolved take add replays after sealing" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-resolved")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_project_timeline()?)?
+        pt_write_png(ba_edit.path_join(root, "review.png"), 64u32, 64u32, [0u8, 0u8, 0u8])?
+        let loose = p.inspect()?.shots.get_str("s")?.takes.get_str("a")?
+        loose.available = [0i32, 1i32]
+        loose.source = Source.Png {
+            images: PngImages.List([ "review.png" ].to_vec()),
+            range: .None
+        }
+        let req_text = "take.add:s:review:review"
+        let req_bytes = std.bytes.of_str(req_text)
+        let add = Vec.new<Op>()
+        add.push(Op.Add { shot: "s", take: "review", media: loose.clone() })
+        let receipt = p.apply_resolved(0u64, "add", req_bytes.view_of(), add, { => true })?
+        let p2 = Project.open(root)?
+        let sealed = p2.inspect()?.shots.get_str("s")?.takes.get_str("review")?
+        match sealed.source {
+            .Reel { .. } => {},
+            _ => assert false
+        }
+        let retry = Vec.new<Op>()
+        retry.push(Op.Add { shot: "s", take: "review", media: sealed.clone() })
+        let replay = p2.apply_resolved(0u64, "add", req_bytes.view_of(), retry, { => true })?
+        assert pt_rev_eq(replay, receipt)
+        let other = std.bytes.of_str("take.add:s:review:other")
+        let retry2 = Vec.new<Op>()
+        retry2.push(Op.Add { shot: "s", take: "review", media: sealed.clone() })
+        let bad: Result<Revision, Error> = try p2.apply_resolved(0u64, "add", other.view_of(), retry2, { => true })
+        assert pt_err(bad) == "idempotency key reused with different request"
+        assert p2.summary()?.revision == 1u64
+    }
+}
+
+test "pt max limits do not cap reads or delta pages" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-limits")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_project_timeline()?)?
+        let data = p.read_scoped("project.json", std.u64.MAX)?
+        assert !data.is_empty()
+        assert p.deltas(0u64, std.u64.MAX)?.is_empty()
+        let bad_limit: Result<Vec<Delta>, Error> = try p.deltas(0u64, 0u64)
+        assert bad_limit.is_err()
+        let head = Summary.from_json(ba_edit.j_parse_bytes(pt_read(pt_doc_path(root))?.view_of())?)?
+        head.root = ""
+        pt_write(pt_doc_path(root), ba_edit.j_encode_pretty_bytes(Summary.to_json(head)).view_of())?
+        let inspect_bad: Result<Timeline, Error> = try p.inspect()
+        assert inspect_bad.is_err()
+    }
+}
+
+test "pt retake is an undoable cut local marker" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-retake")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_project_timeline()?)?
+        let missing = Vec.new<Op>()
+        missing.push(Op.Retake { shot: "no", flagged: true })
+        let bad_mark: Result<Revision, Error> = try p.apply(0u64, "missing", missing)
+        assert bad_mark.is_err()
+        let reserved = Vec.new<Op>()
+        reserved.push(Op.Note { id: "retake:s", record_frame: 1u32, text: "review" })
+        let bad_note: Result<Revision, Error> = try p.apply(0u64, "reserved", reserved)
+        assert bad_note.is_err()
+        let ops = Vec.new<Op>()
+        ops.push(Op.TimelineAdd { id: "alt", copy_from: .Some("main") })
+        ops.push(Op.Select { id: "alt" })
+        ops.push(Op.Pick { shot: "s", take: "b" })
+        ops.push(Op.Note { id: "ordinary", record_frame: 1u32, text: "review" })
+        ops.push(Op.Retake { shot: "s", flagged: true })
+        ops.push(Op.Retake { shot: "s", flagged: true })
+        ops.push(Op.Retake { shot: "unused", flagged: true })
+        let receipt = p.apply(0u64, "mark", ops)?
+        let replay = p.apply(0u64, "mark", ops)?
+        assert pt_rev_eq(replay, receipt)
+        assert p.timeline("main")?.notes.is_empty()
+        let p2 = Project.open(root)?
+        let cut = p2.inspect()?
+        assert cut.notes.len() == 3u64
+        let flag = pt_find_note(cut.notes.view_of(), "retake:s")
+        assert flag.shot == "s"
+        assert flag.record_frame == 0u32
+        assert flag.source_frame == 2i32
+        assert flag.take_hash == cut.selected("s")?.digest()?
+        let unused = pt_find_note(cut.notes.view_of(), "retake:unused")
+        assert unused.record_frame == 4294967295u32
+        let clear = Vec.new<Op>()
+        clear.push(Op.Retake { shot: "s", flagged: false })
+        clear.push(Op.Retake { shot: "unused", flagged: false })
+        p2.apply(1u64, "clear", clear)?
+        let cleared = p2.inspect()?
+        assert cleared.notes.len() == 1u64
+        assert cleared.notes[0].id == "ordinary"
+        let undone = p2.undo(2u64, "restore")?
+        assert undone.root == receipt.root
+        assert p2.inspect()?.notes.len() == 3u64
+    }
+}
+
+test "pt offline history keeps independent cuts and revision order" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-offline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = ba_edit.path_join(td.path().clone(), "project")
+        std.sys.Fs.create_dir(dir)?
+        let p = Project.open(dir)?
+        let base_t = Timeline.default()
+        base_t.canvas = [64u32, 40u32]
+        let base = p.init(base_t)?
+        pt_write(ba_edit.path_join(dir, "scene.blend"), b"revision A")?
+        pt_write(ba_edit.path_join(dir, "ref"), b"artwork A")?
+        let ops = pt_ops(r#"[
+            {"op":"media.set","id":"art","path":"ref","kind":"reference"},
+            {"op":"scene.set","id":"S","path":"scene.blend","scene":"Room","camera":"Cam","available":[-12,60],
+                "settings":{"canvas":[64,40]},"dependencies":["art"]},
+            {"op":"take.add","shot":"opening","take":"A","media":{"scene":"S","available":[-12,60],"source":{"kind":"solid","rgb":[1,2,3]}}},
+            {"op":"take.add","shot":"opening","take":"B","media":{"scene":"S","available":[-12,60],"source":{"kind":"solid","rgb":[4,5,6]}}},
+            {"op":"clip.set","clip":{"id":"c","shot":"opening","at":[0,48]}},
+            {"op":"timeline.add","id":"v1","copy_from":"main"}
+        ]"#)?
+        let first = p.apply(0u64, "register", ops)?
+        p.snapshot_save(1u64, "mark", "first")?
+        pt_write(ba_edit.path_join(dir, "scene.blend"), b"revision B")?
+        pt_write(ba_edit.path_join(dir, "ref"), b"artwork B")?
+        let ops2 = pt_ops(r#"[
+            {"op":"media.set","id":"art","path":"ref","kind":"reference"},
+            {"op":"scene.set","id":"S","path":"scene.blend","scene":"Room","camera":"B","available":[-12,60],
+                "settings":{"canvas":[64,40]},"dependencies":["art"]},
+            {"op":"timeline.select","id":"v1"},
+            {"op":"take.pick","shot":"opening","take":"B"},
+            {"op":"clip.set","clip":{"id":"c","shot":"opening","at":[0,48],"ramp":[[0,0],[24,12],[48,48]]}},
+            {"op":"grade.set","grade":{"exposure_milli_ev":500}},
+            {"op":"mastering.set","mastering":{"gain_ratio":[3,4]}}
+        ]"#)?
+        let next = p.apply(2u64, "revision", ops2)?
+        p.snapshot_save(3u64, "mark2", "second")?
+        let diff = p.snapshot_diff("first", .Some("second"))?
+        assert pt_strs_eq(diff.scenes.view_of(), ["S"])
+        assert pt_strs_eq(diff.media.view_of(), ["art"])
+        assert pt_strs_eq(diff.timelines.view_of(), ["v1"])
+        assert pt_strs_eq(diff.shots.view_of(), ["opening"])
+        assert p.timeline("main")?.shots.get_str("opening")?.pick == "A"
+        let moved = ba_edit.path_join(td.path().clone(), "relocated")
+        pt_remove(ba_edit.path_join(dir, "scene.blend"))?
+        pt_remove(ba_edit.path_join(dir, "ref"))?
+        ba_edit.os_rename_replace(dir, moved)?
+        let absent = ba_edit.path_join(td.path().clone(), "absent")
+        ba_edit.os_rename_replace(ba_edit.path_join(moved, "media"), absent)?
+        let p2 = Project.open(moved)?
+        let u1 = p2.undo(4u64, "u1")?
+        assert u1.root == first.root
+        let u2 = p2.undo(5u64, "u2")?
+        assert u2.root == base.root
+        let past: Result<Revision, Error> = try p2.undo(6u64, "past")
+        assert past.is_err()
+        let p3 = Project.open(moved)?
+        let r1 = p3.redo(6u64, "r1")?
+        assert r1.root == first.root
+        let r2 = p3.redo(7u64, "r2")?
+        assert r2.root == next.root
+        let restored = p3.snapshot_restore(8u64, "restore", "first")?
+        assert restored.root == first.root
+        let undo_restore = p3.undo(9u64, "undo-restore")?
+        assert undo_restore.root == next.root
+        assert p3.undo(4u64, "u1")?.revision == 5u64
+        assert p3.summary()?.revision == 10u64
+        assert !pt_exists(ba_edit.path_join(moved, "media"))?
+        ba_edit.os_rename_replace(absent, ba_edit.path_join(moved, "media"))?
+        let cut = p3.snapshot()?
+        assert cut.clips[0].source_at(24u32)? == 12i32
+        let mg = cut.mastering.gain_ratio
+        assert mg[0] == 3u32 && mg[1] == 4u32
+        assert cut.grade.exposure_milli_ev == 500i32
+        let scene_opt = p3.take_scene(cut.selected("opening")?)?
+        let scene = match scene_opt {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert scene.revision == 1u64
+        assert p3.scene("S")?.revision == 3u64
+        assert pt_bytes_eq(pt_read(p3.check_blob(scene.blend)?)?.view_of(), b"revision A")
+        let original = p3.scene_inputs(scene)?
+        let art_old = original.get_str("art")?
+        assert pt_bytes_eq(pt_read(p3.check_blob(art_old.blob)?)?.view_of(), b"artwork A")
+        let art_now = p3.asset("art")?
+        assert pt_bytes_eq(pt_read(p3.check_blob(art_now.blob)?)?.view_of(), b"artwork B")
+        let branch_ops = Vec.new<Op>()
+        branch_ops.push(Op.Select { id: "main" })
+        p3.apply(10u64, "branch", branch_ops)?
+        let stale: Result<Revision, Error> = try p3.redo(11u64, "stale-redo")
+        assert stale.is_err()
+        let branch_restore = p3.snapshot_restore(11u64, "branch-restore", "second")?
+        assert branch_restore.root == next.root
+        let ds = p3.deltas(0u64, 32u64)?
+        let di: u64 = 0u64
+        while di < ds.len() {
+            assert ds[di].committed.revision == di + 1u64
+            di += 1u64
+        }
+    }
+}
+
+test "pt concurrent replays return one receipt" {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-replays")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = Project.open(td.path())?
+        p.init(Timeline.default())?
+        let root = p.root.clone()
+        let arg1 = pt_ReplayArg { root: root.clone() }
+        let sp1 = std.sys.Thread.spawn(move arg1, std.sys.Thread.Options {}, pt_replay_worker)
+        let th1 = match sp1 {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let arg2 = pt_ReplayArg { root: root.clone() }
+        let sp2 = std.sys.Thread.spawn(move arg2, std.sys.Thread.Options {}, pt_replay_worker)
+        let th2 = match sp2 {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let r1 = std.sys.Thread.join(move th1)
+        let r2 = std.sys.Thread.join(move th2)
+        let v1 = match r1 {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let v2 = match r2 {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert pt_rev_eq(v1, v2)
+        assert p.deltas(0u64, 10u64)?.len() == 1u64
+    }
+}
+
+test "pt scoped files are regular bounded and relative" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("pt-scoped")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        std.sys.Fs.create_dir(ba_edit.path_join(root, "sub"))?
+        pt_write(ba_edit.path_join(root, "sub/file"), b"abc")?
+        assert pt_bytes_eq(p.read_scoped("sub/file", 3u64)?.view_of(), b"abc")
+        assert pt_bytes_eq(p.read_scoped("sub/file", std.u64.MAX)?.view_of(), b"abc")
+        let short: Result<Vec<u8>, Error> = try p.read_scoped("sub/file", 2u64)
+        assert short.is_err()
+        let bad = ["", ".", "..", "sub", "/sub/file", "sub/../sub/file", "./sub/file", "sub//file", "sub/file/", "sub\\file", "sub/file:stream", "sub/file\0"]
+        let i: u64 = 0u64
+        while i < bad.len() {
+            let r: Result<Vec<u8>, Error> = try p.read_scoped(bad[i].clone(), 64u64)
+            assert r.is_err()
+            i += 1u64
+        }
+    }
+}
+
+test "pt a replaced file is not returned" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("pt-replace")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        let path = ba_edit.path_join(root, "frame")
+        let previous = ba_edit.path_join(root, "previous")
+        pt_write(path, b"old")?
+        let result: Result<Vec<u8>, Error> = try p.with_file(path.clone(), 3u64, { input => {
+            let bytes = input.to_vec()
+            let r: Result<(), Error> = try {
+                ba_edit.os_rename_replace(path.clone(), previous.clone())?
+                pt_write(path.clone(), b"new")?
+            }
+            match r {
+                .Ok(_) => {},
+                .Err(_) => assert false
+            }
+            bytes
+        } })
+        assert result.is_err()
+        assert pt_bytes_eq(p.read_scoped("frame", 3u64)?.view_of(), b"new")
+    }
+}
+
+test "pt links are rejected even on existing project handles" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-linkhandle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        if ba_edit.os_is_unix() {
+            let root = ba_edit.path_join(base, "cut")
+            std.sys.Fs.create_dir(root)?
+            let p = Project.open(root)?
+            p.init(Timeline.default())?
+            pt_write(ba_edit.path_join(base, "outside"), b"test")?
+            ba_edit.os_symlink(base, ba_edit.path_join(root, "alias"))?
+            let alias_read: Result<Vec<u8>, Error> = try p.read_scoped("alias/outside", 4u64)
+            assert alias_read.is_err()
+            let original = ba_edit.path_join(root, "original")
+            ba_edit.os_rename_replace(ba_edit.path_join(root, "project.json"), original)?
+            ba_edit.os_symlink(original, ba_edit.path_join(root, "project.json"))?
+            let project_read: Result<Vec<u8>, Error> = try p.read_scoped("project.json", 1048576u64)
+            assert project_read.is_err()
+            let inspect_bad: Result<Timeline, Error> = try p.inspect()
+            assert inspect_bad.is_err()
+            let apply_bad: Result<Revision, Error> = try p.apply(0u64, "linked", [Op.Select { id: "main" }].to_vec())
+            assert apply_bad.is_err()
+            let old = ba_edit.path_join(base, "old")
+            ba_edit.os_rename_replace(root, old)?
+            ba_edit.os_symlink(old, root)?
+            let moved_read: Result<Vec<u8>, Error> = try p.read_scoped("original", 1048576u64)
+            assert moved_read.is_err()
+            pt_remove(root)?
+            std.sys.Fs.create_dir(root)?
+            pt_write(ba_edit.path_join(root, "original"), b"replacement")?
+            let replaced_read: Result<Vec<u8>, Error> = try p.read_scoped("original", 1048576u64)
+            assert replaced_read.is_err()
+        }
+    }
+}
+
+test "pt keys and page names stay inside the index" {
+    let good = try ast_digest(pt_rep("ab", 32u64))
+    assert good.is_ok()
+    let upper: Result<str, Error> = try ast_digest("AB")
+    assert upper.is_err()
+    let traversal: Result<str, Error> = try ast_digest("../${pt_rep("a", 61u64)}")
+    assert traversal.is_err()
+    assert ast_plain("thumbs-001.png")
+    assert !ast_plain("../../etc/passwd")
+    assert ast_step(10u32) == 1u32
+    assert ast_step(37u32) == 2u32
+    assert ast_step(240u32) == 7u32
+}
+
+test "pt pinned asset uses checked metadata and scoped bytes" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("pt-blob")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        pt_write(ba_edit.path_join(root, "input"), b"art")?
+        let asset = Asset {
+            kind: MediaKind.Image,
+            origin: "input",
+            blob: p.ingest("input")?,
+            revision: 0u64,
+            duration_samples: .None
+        }
+        let hash = p.put_page("media", asset.clone())?
+        let blob = p.asset_blob(hash)?
+        assert pt_bytes_eq(p.read_scoped(blob.path, 3u64)?.view_of(), b"art")
+        asset.blob.path = "input"
+        let hash2 = p.put_page("media", asset.clone())?
+        let bad: Result<Blob, Error> = try p.asset_blob(hash2)
+        assert bad.is_err()
+        let blob_abs = ba_edit.path_join(root, blob.path)
+        pt_write(blob_abs, b"new")?
+        let bad_check: Result<str, Error> = try p.check_blob(blob)
+        assert bad_check.is_err()
+        if ba_edit.os_is_unix() {
+            pt_remove(blob_abs)?
+            ba_edit.os_symlink(ba_edit.path_join(root, "input"), blob_abs)?
+            let bad_symlink: Result<str, Error> = try p.check_blob(blob)
+            assert bad_symlink.is_err()
+            let bad_read: Result<Vec<u8>, Error> = try p.read_scoped(blob.path, 3u64)
+            assert bad_read.is_err()
+        }
+    }
+}
+
+test "pt import once and survive mutation" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("pt-import")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = ba_edit.os_canonicalize(td.path())?
+        std.sys.Fs.create_dir(ba_edit.path_join(root, "media"))?
+        let source = ba_edit.path_join(root, "media/take.mov")
+        pt_write(source, b"first take")?
+        let project = Project.open(root)?
+        let first = project.ingest("media/take.mov")?
+        let again = project.ingest("media/take.mov")?
+        assert first == again
+        let stored = project.check_blob(first)?
+        assert stored == ba_edit.path_join(root, first.path)
+        pt_write(source, b"mutated take")?
+        assert pt_bytes_eq(pt_read(stored)?.view_of(), b"first take")
+        assert project.check_blob(first)? == stored
+        let mutated = project.ingest("media/take.mov")?
+        assert first != mutated
+        assert pt_dir_count(ba_edit.path_join(root, BLOB_DIR))? == 2u64
+        let dir_bad: Result<Blob, Error> = try project.ingest("media")
+        assert dir_bad.is_err()
+        let wrong = first.clone()
+        wrong.blake3 = pt_rep("0", 64u64)
+        wrong.path = "${BLOB_DIR}/${wrong.blake3}"
+        let wrong_bad: Result<str, Error> = try project.check_blob(wrong)
+        assert wrong_bad.is_err()
+    }
+}
+
+test "pt conform resolves cwd relative media and rejects traversal" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-conform")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cwd = td.path()
+        let proj_dir = ba_edit.path_join(cwd, "reel")
+        std.sys.Fs.create_dir(proj_dir)?
+        let frames = ba_edit.path_join(cwd, "frames")
+        std.sys.Fs.create_dir(frames)?
+        pt_write_png(ba_edit.path_join(frames, "f0.png"), 16u32, 16u32, [10u8, 20u8, 30u8])?
+        pt_write_png(ba_edit.path_join(frames, "f1.png"), 16u32, 16u32, [40u8, 50u8, 60u8])?
+        let zeros = Vec.filled<i16>(4000u64, 0i16)
+        let wav_bytes = ba_edit.wav_encode_pcm16(zeros.view_of(), 1u16, 48000u32)?
+        pt_write(ba_edit.path_join(cwd, "mix.wav"), wav_bytes.view_of())?
+        let strict = Project.open(proj_dir)?
+        let strict_err: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("frames/*.png"), strict, .None)
+        let msg = pt_err(strict_err)
+        assert std.text.contains(msg, "reel/frames")
+        let p = Project.open(proj_dir)?.with_media_root(cwd)?
+        let conform = Conform.from_json(ba_edit.j_parse(r#"{
+            "canvas": [16, 16],
+            "clips": [{"images": "frames/*.png"}],
+            "audio": {"path": "mix.wav"}
+        }"#)?)?
+        let cut = conform.timeline(p)?
+        p.conform(cut, .None)?
+        std.sys.Fs.create_dir(ba_edit.path_join(proj_dir, "frames"))?
+        pt_write_png(ba_edit.path_join(proj_dir, "frames/only_proj.png"), 16u32, 16u32, [99u8, 99u8, 99u8])?
+        let win_paths = PngImages.paths(PngImages.Path("frames/*.png"), p, .None)?
+        assert pt_strs_eq(win_paths.view_of(), ["frames/only_proj.png"])
+        let missing: Result<str, Error> = try p.media("nope.wav")
+        let m = pt_err(missing)
+        assert std.text.contains(m, ba_edit.path_join(proj_dir, "nope.wav"))
+        assert std.text.contains(m, ba_edit.path_join(cwd, "nope.wav"))
+        let trav: Result<str, Error> = try p.media("../secret.wav")
+        assert trav.is_err()
+        let abs: Result<str, Error> = try p.media("/etc/passwd")
+        assert abs.is_err()
+        let glob_bad: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("../*.png"), p, .None)
+        assert glob_bad.is_err()
+    }
+}
+
+test "pt directory glob and strict numbered range" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-glob")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        let shot = ba_edit.path_join(root, "shot")
+        std.sys.Fs.create_dir(shot)?
+        let names = ["a10.png", "a2.png", "a3.png", "b3.png", "a4.jpg"]
+        let i: u64 = 0u64
+        while i < names.len() {
+            pt_write(ba_edit.path_join(shot, names[i].clone()), [])?
+            i += 1u64
+        }
+        let all = PngImages.paths(PngImages.Path("shot"), p, .None)?
+        assert pt_strs_eq(all.view_of(), ["shot/a2.png", "shot/a3.png", "shot/b3.png", "shot/a10.png"])
+        let rng = PngImages.paths(PngImages.Path("shot/a?.png"), p, .Some([2u32, 4u32]))?
+        assert pt_strs_eq(rng.view_of(), ["shot/a2.png", "shot/a3.png"])
+        let b0: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("shot"), p, .Some([2u32, 4u32]))
+        assert b0.is_err()
+        let b1: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("shot/a*.png"), p, .Some([2u32, 5u32]))
+        assert b1.is_err()
+        let b2: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("shot/b*.png"), p, .Some([3u32, 3u32]))
+        assert b2.is_err()
+        let b3: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("shot/x*"), p, .None)
+        assert b3.is_err()
+        let b4: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("../*.png"), p, .None)
+        assert b4.is_err()
+        let b5: Result<Vec<str>, Error> = try PngImages.paths(PngImages.Path("/*.png"), p, .None)
+        assert b5.is_err()
+    }
+}
+
+priv fn pt_compile_conform(p: Project, args: std.json.Value) -> Timeline needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let c = Conform.from_json(args)?
+    c.timeline(p)?
+}
+
+test "pt fractional rate holds to first sample boundary covering audio" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-fraction")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        let zeros = Vec.filled<i16>(48049u64, 0i16)
+        let wav_bytes = ba_edit.wav_encode_pcm16(zeros.view_of(), 1u16, 48000u32)?
+        pt_write(ba_edit.path_join(root, "track.wav"), wav_bytes.view_of())?
+        let args = ba_edit.j_parse(r#"{"rate":[30000,1001],"clips":[{"still":"card.png"}],
+            "audio":{"path":"track.wav","fade_out_ms":25},"hold_until_audio_end":true}"#)?
+        let cut = pt_compile_conform(p, args)?
+        assert cut.end() == 31u32
+        assert cut.clips[0].source_at(30u32)? == 0i32
+        assert cut.stems[0].samples == 48049u64
+        assert cut.stems[0].fade_out == 1200u32
+        let audio = ba_edit.j_req(args, "audio")?
+        ba_edit.j_set(mut audio, "trim_end", ba_edit.j_f64(1.001f64))
+        ba_edit.j_set(mut args, "audio", audio)
+        assert pt_compile_conform(p, args)?.end() == 30u32
+        let audio2 = ba_edit.j_req(args, "audio")?
+        ba_edit.j_set(mut audio2, "trim_start", ba_edit.j_f64(1.001f64))
+        ba_edit.j_set(mut args, "audio", audio2)
+        let bad_start: Result<Timeline, Error> = try pt_compile_conform(p, args)
+        assert bad_start.is_err()
+        let audio3 = ba_edit.j_parse(r#"{"path":"track.wav","pad_to_video":false}"#)?
+        ba_edit.j_set(mut args, "audio", audio3)
+        let bad_pad: Result<Timeline, Error> = try pt_compile_conform(p, args)
+        assert bad_pad.is_err()
+        ba_edit.j_set(mut args, "audio", ba_edit.j_null())
+        let bad_null: Result<Timeline, Error> = try pt_compile_conform(p, args)
+        assert bad_null.is_err()
+    }
+}
+
+test "pt ordered take seals signed source events and pins duplicates" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-ordered")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        pt_write_png(ba_edit.path_join(root, "x.png"), 16u32, 16u32, [120u8, 120u8, 120u8])?
+        pt_write_png(ba_edit.path_join(root, "y.png"), 16u32, 16u32, [220u8, 220u8, 220u8])?
+        let invalid = ba_edit.j_parse(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[16,16],
+            "shots":{"s":{"pick":"a","takes":{"a":{"available":[-2,1],
+                "events":[{"id":"hit","kind":"impact","source_frame":-1}],
+                "source":{"kind":"png","images":["x.png"]}}}}},
+            "clips":[{"id":"c","shot":"s","at":[0,3],"source_in":-2}]}"#)?
+        let init_bad: Result<Revision, Error> = try p.init(Timeline.from_json(invalid)?)
+        assert init_bad.is_err()
+        let valid = ba_edit.j_parse(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[16,16],
+            "shots":{"s":{"pick":"a","takes":{"a":{"available":[-2,1],
+                "events":[{"id":"hit","kind":"impact","source_frame":-1}],
+                "source":{"kind":"png","images":["y.png","x.png","y.png"]}}}}},
+            "clips":[{"id":"c","shot":"s","at":[0,3],"source_in":-2}]}"#)?
+        p.init(Timeline.from_json(valid)?)?
+        let t = p.snapshot()?
+        let take = t.selected("s")?
+        let frames = p.take_frames(take, [-2i32, 1i32])?
+        assert frames[0].blob == frames[2].blob
+        assert frames[0].blob != frames[1].blob
+        assert t.resolve_events(.None)?[0].sample == 2000i64
+        let legacy = ba_edit.path_join(root, "legacy")
+        std.sys.Fs.create_dir(legacy)?
+        let src_names = ["y.png", "x.png", "y.png"]
+        let dst_names = ["frame_-002.png", "frame_-001.png", "frame_0000.png"]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let bytes = pt_read(ba_edit.path_join(root, src_names[i].clone()))?
+            pt_write(ba_edit.path_join(legacy, dst_names[i].clone()), bytes.view_of())?
+            i += 1u64
+        }
+        let legacy_take = take.clone()
+        legacy_take.source = Source.Frames { directory: "legacy", hashes: Vec.new<str>() }
+        p.seal_reel(t.canvas, mut legacy_take)?
+        assert legacy_take.digest()? == take.digest()?
+        pt_remove(ba_edit.path_join(root, "y.png"))?
+        let _checked = p.check_blob(frames[0].blob.clone())?
+    }
+}
+
+test "pt non png still and numbered sequence use raster pages" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-raster")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        let seq = ba_edit.path_join(root, "seq")
+        std.sys.Fs.create_dir(seq)?
+        let i: u32 = 1u32
+        while i <= 2u32 {
+            let v: u8 = (i * 20u32).to_u8()
+            pt_write_webp(ba_edit.path_join(seq, "frame_000${i}.webp"), 16u32, 16u32, [v, 0u8, 0u8])?
+            i += 1u32
+        }
+        pt_write_jpg(ba_edit.path_join(root, "still.jpg"), 16u32, 16u32, [7u8, 8u8, 9u8])?
+        pt_write_png(ba_edit.path_join(root, "keep.png"), 16u32, 16u32, [7u8, 8u8, 9u8])?
+        let args = ba_edit.j_parse(r#"{"canvas":[16,16],"clips":[
+            {"still":"still.jpg","hold_frames":3},
+            {"images":"seq"},
+            {"still":"keep.png"},
+            {"images":["seq/frame_0002.webp","keep.png","still.jpg","seq/frame_0002.webp"]}
+        ]}"#)?
+        let cut = Conform.from_json(args)?.timeline(p)?
+        p.conform(cut, .None)?
+        let t = p.snapshot()?
+        let s1 = t.shots.get_str("clip1")?.takes.get_str("a")?.source
+        match s1 {
+            .RasterReel { index } => assert index.len() == 64u64,
+            _ => assert false
+        }
+        let s2 = t.shots.get_str("clip2")?.takes.get_str("a")?.source
+        match s2 {
+            .RasterReel { index } => assert index.len() == 64u64,
+            _ => assert false
+        }
+        let s3 = t.shots.get_str("clip3")?.takes.get_str("a")?.source
+        match s3 {
+            .Reel { .. } => {},
+            _ => assert false
+        }
+        let take4 = t.shots.get_str("clip4")?.takes.get_str("a")?
+        let blobs = p.raster_blobs(take4)?
+        assert blobs.len() == 4u64
+        let names = ["seq/frame_0002.webp", "keep.png", "still.jpg", "seq/frame_0002.webp"]
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            let blob_path = p.check_blob(blobs[bi].clone())?
+            let got = pt_read(blob_path)?
+            let want = pt_read(ba_edit.path_join(root, names[bi].clone()))?
+            assert pt_bytes_eq(got.view_of(), want.view_of())
+            bi += 1u64
+        }
+    }
+}
+
+test "pt all 25 ops apply and snapshot" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-allops")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        pt_write(ba_edit.path_join(root, "ref.txt"), b"ref")?
+        pt_write(ba_edit.path_join(root, "scene.blend"), b"blend")?
+        pt_write_wave(ba_edit.path_join(root, "tone.wav"), 0.1f32, 2048u64)?
+        pt_write_png(ba_edit.path_join(root, "card.png"), 8u32, 8u32, [10u8, 20u8, 30u8])?
+        let batch_a = Vec.new<Op>()
+        batch_a.push(pt_op(r#"{"op":"media.set","id":"art","path":"ref.txt","kind":"reference"}"#)?)
+        batch_a.push(pt_op(r#"{"op":"scene.set","id":"S","path":"scene.blend","scene":"Room","camera":"Cam","available":[-2,60],"dependencies":["art"]}"#)?)
+        batch_a.push(pt_op(r#"{"op":"stem.set","stem":{"id":"vox","role":"dialogue","source":"tone.wav","at":0,"samples":2048}}"#)?)
+        batch_a.push(pt_op(r#"{"op":"beat_grid","start":0,"bpm":[120,1],"beats_per_bar":4,"count":4}"#)?)
+        batch_a.push(pt_op(r#"{"op":"grade.set","grade":{"exposure_milli_ev":250}}"#)?)
+        batch_a.push(pt_op(r#"{"op":"mastering.set","mastering":{"gain_ratio":[3,4]}}"#)?)
+        batch_a.push(pt_op(r#"{"op":"profiles.set","profiles":["sdr","web"]}"#)?)
+        batch_a.push(pt_op(r#"{"op":"chapter.set","chapters":[{"id":"ch","at":[0,24],"contract_frames":24}]}"#)?)
+        p.apply(0u64, "a", batch_a)?
+        let batch_b = Vec.new<Op>()
+        batch_b.push(pt_op(r#"{"op":"timeline.add","id":"alt","copy_from":"main"}"#)?)
+        batch_b.push(Op.Select { id: "alt" })
+        batch_b.push(Op.Select { id: "main" })
+        batch_b.push(Op.RemoveTimeline { id: "alt" })
+        batch_b.push(Op.Add {
+            shot: "s",
+            take: "solid2",
+            media: Take {
+                available: [0i32, 24i32],
+                source: Source.Solid { rgb: [7u8, 8u8, 9u8] },
+                scene: .None,
+                scene_hash: .None,
+                events: Vec.new<SourceEvent>()
+            }
+        })
+        batch_b.push(Op.Pick { shot: "s", take: "b" })
+        batch_b.push(pt_op(r#"{"op":"overlay.set","id":"ov","path":"card.png","at":[0,12],"z":5}"#)?)
+        batch_b.push(Op.RemoveOverlay { id: "ov" })
+        batch_b.push(Op.Clip {
+            clip: Clip {
+                id: "c3",
+                shot: "s",
+                at: [48u32, 60u32],
+                source_in: 0i32,
+                ramp: Vec.new<[i32; 2]>(),
+                beat: .None,
+                transition: .None
+            }
+        })
+        batch_b.push(Op.Remove { clip: "c3" })
+        batch_b.push(Op.Slip { clip: "c1", delta: 1i32 })
+        batch_b.push(Op.Slip { clip: "c1", delta: -1i32 })
+        batch_b.push(Op.Roll { right: "c2", delta: -2i32 })
+        batch_b.push(Op.BeatCut { right: "c2", beat: "b1.3" })
+        batch_b.push(pt_op(r#"{"op":"beat.set","beats":[{"id":"b1.1","sample":0},{"id":"b1.3","sample":48000}]}"#)?)
+        batch_b.push(Op.Gain { stem: "vox", gain_ratio: [1u32, 2u32] })
+        batch_b.push(Op.RemoveStem { stem: "vox" })
+        batch_b.push(Op.Retake { shot: "s", flagged: true })
+        batch_b.push(Op.Note { id: "n1", record_frame: 1u32, text: "review" })
+        p.apply(1u64, "b", batch_b)?
+        let t = p.snapshot()?
+        assert t.revision == 2u64
+        assert t.shots.get_str("s")?.pick == "b"
+        assert t.shots.get_str("s")?.takes.contains_str("solid2")
+        assert t.overlays.is_empty()
+        assert t.clips.len() == 2u64
+        assert t.clips[0].at[0] == 0u32 && t.clips[0].at[1] == 24u32
+        assert t.clips[1].at[0] == 24u32 && t.clips[1].at[1] == 48u32
+        assert t.clips[1].beat is .Some(_)
+        assert t.beats.len() == 2u64
+        assert t.stems.is_empty()
+        assert t.grade.exposure_milli_ev == 250i32
+        let mg = t.mastering.gain_ratio
+        assert mg[0] == 3u32 && mg[1] == 4u32
+        assert t.profiles.len() == 2u64
+        assert t.chapters.len() == 1u64
+        assert t.notes.len() == 2u64
+        assert p.asset("art")?.kind is .Reference
+        assert p.scene("S")?.camera == "Cam"
+    }
+}
+
+test "pt all three path ops import and pick" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-pathops")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let frames = ba_edit.path_join(root, "pathframes")
+        std.sys.Fs.create_dir(frames)?
+        pt_write_png(ba_edit.path_join(frames, "shot_0001.png"), 64u32, 64u32, [1u8, 2u8, 3u8])?
+        let ops = Vec.new<Op>()
+        ops.push(pt_op(r#"{"op":"take.add","shot":"fresh","path":"pathframes"}"#)?)
+        ops.push(pt_op(r#"{"op":"take.pick","shot":"fresh","path":"pathframes"}"#)?)
+        ops.push(pt_op(r#"{"op":"media.set","shot":"fresh","path":"pathframes"}"#)?)
+        match ops[0] {
+            .Path(pop) => match pop {
+                .Add { .. } => {},
+                _ => assert false
+            },
+            _ => assert false
+        }
+        match ops[1] {
+            .Path(pop) => match pop {
+                .Pick { .. } => {},
+                _ => assert false
+            },
+            _ => assert false
+        }
+        match ops[2] {
+            .Path(pop) => match pop {
+                .Set { .. } => {},
+                _ => assert false
+            },
+            _ => assert false
+        }
+        p.apply(0u64, "paths", ops)?
+        let t = p.snapshot()?
+        let fresh = t.shots.get_str("fresh")?
+        assert fresh.takes.len() == 2u64
+        assert fresh.pick == "v1"
+        assert fresh.takes.contains_str("pathframes")
+        assert fresh.takes.contains_str("v1")
+    }
+}
+test "pt overlays reject empty reversed and numbered intervals" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-overlay-range")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let cases = [
+            r#"{"op":"overlay.set","id":"ov","path":"card.png","at":[0,0]}"#,
+            r#"{"op":"overlay.set","id":"ov","path":"card.png","at":[2,1]}"#,
+            r#"{"op":"overlay.set","id":"ov","path":"logo_#.png","at":[0,0]}"#,
+            r#"{"op":"overlay.set","id":"ov","path":"logo_#.png","at":[2,1]}"#
+        ]
+        let i: u64 = 0u64
+        while i < cases.len() {
+            let ops = Vec.new<Op>()
+            ops.push(pt_op(cases[i].clone())?)
+            let r: Result<Revision, Error> = try p.apply(0u64, "overlay-bad-${i}", ops)
+            assert r.is_err()
+            i += 1u64
+        }
+    }
+}
+
+test "pt beat grid generates b10.1 and rejects unsorted beats" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-beat-grid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        p.init(pt_timeline()?)?
+        let grid_ops = Vec.new<Op>()
+        grid_ops.push(pt_op(r#"{"op":"beat_grid","start":0,"bpm":[120,1],"beats_per_bar":4,"count":37}"#)?)
+        p.apply(0u64, "grid37", grid_ops)?
+        let t = p.snapshot()?
+        assert t.beats.len() == 37u64
+        let last = t.beats[36u64]
+        assert last.id == "b10.1"
+        assert last.bar == 10u32
+        assert last.beat == 1u32
+        assert last.sample == 864000i64
+        assert last.down
+        let bad_ops = Vec.new<Op>()
+        bad_ops.push(pt_op(r#"{"op":"beat.set","beats":[{"id":"z","sample":1},{"id":"a","sample":0}]}"#)?)
+        let bad: Result<Revision, Error> = try p.apply(1u64, "unsorted", bad_ops)
+        assert bad.is_err()
+    }
+}
+
+test "pt unicode whitespace project ids are rejected" {
+    let bad: Result<(), ba_edit.Error> = try ba_edit.valid_id("\u{00a0}")
+    assert bad.is_err()
+    let ok: Result<(), ba_edit.Error> = try ba_edit.valid_id("shot.1")
+    assert ok.is_ok()
+}
+
+test "pt meter budget is shared across project copies" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("pt-meter-shared")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        let first = ba_edit.path_join(root, "one.wav")
+        let second = ba_edit.path_join(root, "two.wav")
+        pt_write_wave(first.clone(), 0.1f32, 60u64)?
+        pt_write_wave(second.clone(), 0.1f32, 60u64)?
+        let budgeted = p.with_meter_budget(.Some(100u64))?
+        let copy = budgeted.clone()
+        let _wave = ba_edit.ingest.inspect(budgeted, first)?
+        let exceeded: Result<ba_edit.Wave, Error> = try ba_edit.ingest.inspect(copy, second)
+        assert exceeded.is_err()
+    }
+}

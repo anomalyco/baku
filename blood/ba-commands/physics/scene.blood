@@ -1,0 +1,1950 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.scene
+
+pub struct ModifierRef {
+    pub handle: ba_commands.dom.Handle
+    pub kind: str
+    pub name: str
+    pub show_viewport: bool
+    pub show_render: bool
+}
+
+pub enum KeyShape {
+    Constant
+    Linear { frames: Vec<i64> }
+}
+
+priv struct Track {
+    name: str
+    mode: str
+    parent: Option<str>
+    parent_inverse: [[f64; 4]; 4]
+    mirror: [f64; 3]
+    delta_location: [f64; 3]
+    undo_delta_rotation: [f64; 4]
+}
+
+pub fn shim(what: str, error: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.dom.ShimError.to_command_error(error, what)
+}
+
+pub fn internal(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal(message)
+}
+
+pub fn invalid(message: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(message, hint)
+}
+
+pub fn not_found(message: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_not_found_hint(message, hint)
+}
+
+pub fn state(message: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(message, hint)
+}
+
+priv fn handle_of(id: u64, kind: ba_commands.dom.Kind) -> ba_commands.dom.Handle {
+    ba_commands.dom.Handle { id: id, kind: kind, generation: 0u64, owner_id: 0u64 }
+}
+
+priv fn find_object_idx(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = e.doc.objects.len()
+    let i = 0u64
+    while i < n {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_object_idx_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.objects.len()
+    let i = 0u64
+    while i < n {
+        if e.doc.objects[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_collection_idx(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = e.doc.collections.len()
+    let i = 0u64
+    while i < n {
+        if e.doc.collections[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_action_idx(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.actions.len()
+    let i = 0u64
+    while i < n {
+        if e.doc.actions[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_mesh_idx(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.meshes.len()
+    let i = 0u64
+    while i < n {
+        if e.doc.meshes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn active_scene_index(e: ba_commands.dom.NativeEngine) -> Option<u64> {
+    let n = e.doc.scenes.len()
+    let i = 0u64
+    while i < n {
+        if e.doc.scenes[i].name == e.doc.active_scene_name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    if n > 0u64 {
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn alloc_id(mut e: ba_commands.dom.NativeEngine) -> u64 {
+    let id = e.doc.next_id
+    if id == 0u64 {
+        id = 1u64
+    }
+    e.doc.next_id = id + 1u64
+    id
+}
+
+priv fn vec_has_str(xs: Vec<str>, needle: str) -> bool {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn vec_has_u64(xs: Vec<u64>, needle: u64) -> bool {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn frames_contains_int(frames: [i64], needle: i64) -> bool {
+    let n = frames.len()
+    let i = 0u64
+    while i < n {
+        if frames[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn object(engine: ba_commands.dom.NativeEngine, name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match find_object_idx(engine, name) {
+        .Some(i) => .Ok(handle_of(engine.doc.objects[i].id, .Object)),
+        .None => .Err(ba_commands.jv.err_not_found_hint("Object '$name' not found", "Run scene.inspect to list object names.")),
+    }
+}
+
+pub fn name(engine: ba_commands.dom.NativeEngine, handle: ba_commands.dom.Handle) -> Result<str, ba_protocol.CommandError> {
+    match handle.kind {
+        .Object => {
+            let n = engine.doc.objects.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.objects[i].id == handle.id {
+                    return .Ok(engine.doc.objects[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Mesh => {
+            let n = engine.doc.meshes.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.meshes[i].id == handle.id {
+                    return .Ok(engine.doc.meshes[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Collection => {
+            let n = engine.doc.collections.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.collections[i].id == handle.id {
+                    return .Ok(engine.doc.collections[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Material => {
+            let n = engine.doc.materials.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.materials[i].id == handle.id {
+                    return .Ok(engine.doc.materials[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Camera => {
+            let n = engine.doc.cameras.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.cameras[i].id == handle.id {
+                    return .Ok(engine.doc.cameras[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Light => {
+            let n = engine.doc.lights.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.lights[i].id == handle.id {
+                    return .Ok(engine.doc.lights[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Image => {
+            let n = engine.doc.images.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.images[i].id == handle.id {
+                    return .Ok(engine.doc.images[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Text => {
+            let n = engine.doc.texts.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.texts[i].id == handle.id {
+                    return .Ok(engine.doc.texts[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Action => {
+            let n = engine.doc.actions.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.actions[i].id == handle.id {
+                    return .Ok(engine.doc.actions[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Armature => {
+            let n = engine.doc.armatures.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.armatures[i].id == handle.id {
+                    return .Ok(engine.doc.armatures[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .World => {
+            let n = engine.doc.worlds.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.worlds[i].id == handle.id {
+                    return .Ok(engine.doc.worlds[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .NodeGroup => {
+            let n = engine.doc.node_groups.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.node_groups[i].id == handle.id {
+                    return .Ok(engine.doc.node_groups[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Volume => {
+            let n = engine.doc.volumes.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.volumes[i].id == handle.id {
+                    return .Ok(engine.doc.volumes[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .PointCloud => {
+            let n = engine.doc.pointclouds.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.pointclouds[i].id == handle.id {
+                    return .Ok(engine.doc.pointclouds[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        .Curves => {
+            let n = engine.doc.curves.len()
+            let i = 0u64
+            while i < n {
+                if engine.doc.curves[i].id == handle.id {
+                    return .Ok(engine.doc.curves[i].name.clone())
+                }
+                i = i + 1
+            }
+        }
+        _ => {}
+    }
+    .Err(internal("Could not resolve the name of an engine handle"))
+}
+
+pub fn object_type(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle) -> Result<str, ba_protocol.CommandError> {
+    let r = engine.get_json(object_h, "type")
+    match r {
+        .Ok(v) => match v {
+            .Str { value: s } => .Ok(s.clone()),
+            _ => .Ok(""),
+        },
+        .Err(e) => .Err(shim("reading an object type", e)),
+    }
+}
+
+priv fn collect_objects(
+    engine: ba_commands.dom.NativeEngine,
+    collection_name: str,
+    mut seen: Vec<u64>,
+    mut out: Vec<u64>,
+    depth: u64,
+) {
+    if depth > 64u64 {
+        return
+    }
+    let cidx = match find_collection_idx(engine, collection_name) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let c = engine.doc.collections[cidx]
+    if vec_has_u64(seen, c.id) {
+        return
+    }
+    seen.push(c.id)
+    let obj_n = c.objects.len()
+    let oi = 0u64
+    while oi < obj_n {
+        match find_object_idx(engine, c.objects[oi]) {
+            .Some(idx) => {
+                let oid = engine.doc.objects[idx].id
+                if !vec_has_u64(out, oid) {
+                    out.push(oid)
+                }
+            }
+            .None => {}
+        }
+        oi = oi + 1
+    }
+    let child_n = c.children.len()
+    let ci = 0u64
+    while ci < child_n {
+        let child_name = c.children[ci].clone()
+        collect_objects(engine, child_name, mut seen, mut out, depth + 1u64)
+        ci = ci + 1
+    }
+}
+
+pub fn scene_objects(engine: ba_commands.dom.NativeEngine) -> Result<Vec<(str, ba_commands.dom.Handle)>, ba_protocol.CommandError> {
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Active scene has no master collection", "Create or open a scene first.")),
+    }
+    let master_name = engine.doc.scenes[sidx].master_collection.clone()
+    if master_name.len() == 0u64 {
+        return .Err(not_found("Active scene has no master collection", "Create or open a scene first."))
+    }
+    let seen = Vec.new<u64>()
+    let out_ids = Vec.new<u64>()
+    collect_objects(engine, master_name, mut seen, mut out_ids, 0u64)
+    let result = Vec.new<(str, ba_commands.dom.Handle)>()
+    let n = out_ids.len()
+    let i = 0u64
+    while i < n {
+        let oid = out_ids[i]
+        match find_object_idx_by_id(engine, oid) {
+            .Some(idx) => {
+                let nm = engine.doc.objects[idx].name.clone()
+                result.push((nm, handle_of(oid, .Object)))
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+    .Ok(result)
+}
+
+priv fn matrix_from_columns(flat: [f64]) -> Option<[[f64; 4]; 4]> {
+    if flat.len() != 16u64 {
+        return .None
+    }
+    let i = 0u64
+    while i < 16u64 {
+        if !flat[i].is_finite() {
+            return .None
+        }
+        i = i + 1
+    }
+    let out: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
+    let r = 0u64
+    while r < 4u64 {
+        let c = 0u64
+        while c < 4u64 {
+            out[r][c] = flat[c * 4u64 + r]
+            c = c + 1
+        }
+        r = r + 1
+    }
+    .Some(out)
+}
+
+priv fn json_f64_list(v: std.json.Value) -> Vec<f64> {
+    let items = ba_commands.jv.items(v)
+    let out = Vec.new<f64>()
+    let n = items.len()
+    let i = 0u64
+    while i < n {
+        let s = ba_commands.jv.encode(items[i])
+        match ba_commands.jv.parse_f64_opt(s) {
+            .Some(x) => out.push(x),
+            .None => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn matrix_from_value_columns(v: std.json.Value) -> Option<[[f64; 4]; 4]> {
+    let flat = json_f64_list(v)
+    let fs = flat.view_of()
+    matrix_from_columns(fs)
+}
+
+priv fn parse_matrix_field(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle, key: str) -> Option<[[f64; 4]; 4]> {
+    match engine.get_json(object_h, key) {
+        .Ok(v) => matrix_from_value_columns(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn world_matrix(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle) -> Result<[[f64; 4]; 4], ba_protocol.CommandError> {
+    let r = engine.get_json(object_h, "matrix_world")
+    match r {
+        .Ok(v) => match matrix_from_value_columns(v) {
+            .Some(m) => .Ok(m),
+            .None => .Err(internal("The engine returned a malformed matrix")),
+        },
+        .Err(e) => .Err(shim("reading a world matrix", e)),
+    }
+}
+
+priv fn object_rotation_quat(obj: ba_commands.dom.ObjectData) -> [f64; 4] {
+    let mode = obj.rotation_mode.clone()
+    if mode == "QUATERNION" {
+        let q: [f64; 4] = [
+            obj.rotation_quaternion[0].to_f64(),
+            obj.rotation_quaternion[1].to_f64(),
+            obj.rotation_quaternion[2].to_f64(),
+            obj.rotation_quaternion[3].to_f64(),
+        ]
+        ba_commands.physics.xform.quat_normalize(mut q)
+        return q
+    }
+    if mode == "AXIS_ANGLE" {
+        let angle = obj.rotation_axis_angle[0].to_f64()
+        let axis = ba_commands.math.Vec3.new(
+            obj.rotation_axis_angle[1].to_f64(),
+            obj.rotation_axis_angle[2].to_f64(),
+            obj.rotation_axis_angle[3].to_f64(),
+        )
+        let qm = ba_commands.math.Quat.from_axis_angle(axis, angle)
+        let wxyz = ba_commands.math.Quat.to_wxyz_f32(qm)
+        return [
+            wxyz[0].to_f64(),
+            wxyz[1].to_f64(),
+            wxyz[2].to_f64(),
+            wxyz[3].to_f64(),
+        ]
+    }
+    let e: [f64; 3] = [
+        obj.rotation_euler[0].to_f64(),
+        obj.rotation_euler[1].to_f64(),
+        obj.rotation_euler[2].to_f64(),
+    ]
+    ba_commands.physics.xform.euler_to_quat(e, mode)
+}
+
+priv fn trs_matrix(loc: [f64; 3], quat: [f64; 4], scale: [f64; 3]) -> [[f64; 4]; 4] {
+    let w = quat[0]
+    let x = quat[1]
+    let y = quat[2]
+    let z = quat[3]
+    let xx = x * x
+    let yy = y * y
+    let zz = z * z
+    let xy = x * y
+    let xz = x * z
+    let yz = y * z
+    let wx = w * x
+    let wy = w * y
+    let wz = w * z
+    let r00 = 1.0f64 - 2.0f64 * (yy + zz)
+    let r01 = 2.0f64 * (xy - wz)
+    let r02 = 2.0f64 * (xz + wy)
+    let r10 = 2.0f64 * (xy + wz)
+    let r11 = 1.0f64 - 2.0f64 * (xx + zz)
+    let r12 = 2.0f64 * (yz - wx)
+    let r20 = 2.0f64 * (xz - wy)
+    let r21 = 2.0f64 * (yz + wx)
+    let r22 = 1.0f64 - 2.0f64 * (xx + yy)
+    [
+        [r00 * scale[0], r01 * scale[1], r02 * scale[2], loc[0]],
+        [r10 * scale[0], r11 * scale[1], r12 * scale[2], loc[1]],
+        [r20 * scale[0], r21 * scale[1], r22 * scale[2], loc[2]],
+        [0.0f64, 0.0f64, 0.0f64, 1.0f64],
+    ]
+}
+
+pub fn local_matrix(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle) -> Result<[[f64; 4]; 4], ba_protocol.CommandError> {
+    match parse_matrix_field(engine, object_h, "matrix_local") {
+        .Some(m) => return .Ok(m),
+        .None => {}
+    }
+    let oi = match find_object_idx_by_id(engine, object_h.id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Object not found", "Run scene.inspect to list object names.")),
+    }
+    let obj = engine.doc.objects[oi]
+    let loc: [f64; 3] = [
+        obj.location[0].to_f64(),
+        obj.location[1].to_f64(),
+        obj.location[2].to_f64(),
+    ]
+    let scale: [f64; 3] = [
+        obj.scale[0].to_f64(),
+        obj.scale[1].to_f64(),
+        obj.scale[2].to_f64(),
+    ]
+    let q = object_rotation_quat(obj)
+    .Ok(trs_matrix(loc, q, scale))
+}
+
+pub fn parent(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle) -> Result<Option<ba_commands.dom.Handle>, ba_protocol.CommandError> {
+    let r = engine.ptr(object_h, "parent")
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(shim("reading an object's parent", e)),
+    }
+}
+
+pub fn parent_inverse(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle) -> Result<[[f64; 4]; 4], ba_protocol.CommandError> {
+    let r = engine.get_json(object_h, "parentinv")
+    match r {
+        .Ok(v) => {
+            let flat = json_f64_list(v)
+            if flat.len() == 0u64 {
+                return .Ok(ba_commands.physics.xform.identity4())
+            }
+            if flat.len() == 16u64 {
+                let all_zero = true
+                let i = 0u64
+                while i < 16u64 {
+                    if flat[i] != 0.0f64 {
+                        all_zero = false
+                    }
+                    i = i + 1
+                }
+                if all_zero {
+                    return .Ok(ba_commands.physics.xform.identity4())
+                }
+            }
+            let fs = flat.view_of()
+            match matrix_from_columns(fs) {
+                .Some(m) => .Ok(m),
+                .None => .Err(internal("An object has a non-finite parent inverse")),
+            }
+        }
+        .Err(_) => match parse_matrix_field(engine, object_h, "matrix_parent_inverse") {
+            .Some(m) => .Ok(m),
+            .None => .Ok(ba_commands.physics.xform.identity4()),
+        },
+    }
+}
+
+pub fn rotation_mode(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle) -> str {
+    match engine.get_json(object_h, "rotation_mode") {
+        .Ok(v) => match v {
+            .Str { value: s } => s.clone(),
+            _ => "XYZ",
+        },
+        .Err(_) => "XYZ",
+    }
+}
+
+pub fn frame_range(engine: ba_commands.dom.NativeEngine) -> (i64, i64) {
+    match active_scene_index(engine) {
+        .Some(i) => {
+            let s = engine.doc.scenes[i]
+            (s.frame_start.to_i64(), s.frame_end.to_i64())
+        }
+        .None => (1i64, 250i64),
+    }
+}
+
+pub fn fps(engine: ba_commands.dom.NativeEngine) -> f64 {
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return 24.0f64,
+    }
+    let s = engine.doc.scenes[sidx]
+    let rate = s.render.fps.to_f64()
+    let base = s.render.fps_base.to_f64()
+    if rate > 0.0f64 && base.is_finite() && base > 0.0f64 {
+        return rate / base
+    }
+    24.0f64
+}
+
+pub fn gravity(engine: ba_commands.dom.NativeEngine) -> [f32; 3] {
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return [0.0f32, 0.0f32, -9.81f32],
+    }
+    let s = engine.doc.scenes[sidx]
+    if !s.use_gravity {
+        return [0.0f32; 3]
+    }
+    let g = s.gravity
+    if std.f32.is_finite(g[0]) && std.f32.is_finite(g[1]) && std.f32.is_finite(g[2]) {
+        return g
+    }
+    [0.0f32, 0.0f32, -9.81f32]
+}
+
+pub fn modifiers(engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle) -> Result<Vec<ModifierRef>, ba_protocol.CommandError> {
+    let oi = match find_object_idx_by_id(engine, object_h.id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Object not found", "Run scene.inspect to list object names.")),
+    }
+    let obj = engine.doc.objects[oi]
+    let out = Vec.new<ModifierRef>()
+    let n = obj.modifiers.len()
+    let i = 0u64
+    while i < n {
+        let m = obj.modifiers[i]
+        out.push(ModifierRef {
+            handle: handle_of(m.id, .Modifier),
+            kind: m.kind.clone(),
+            name: m.name.clone(),
+            show_viewport: m.show_viewport,
+            show_render: m.show_render,
+        })
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+priv fn set_scene_frame(mut engine: ba_commands.dom.NativeEngine, frame: i64) -> Result<(), ba_protocol.CommandError> {
+    if frame < -2147483648i64 || frame > 2147483647i64 {
+        return .Err(invalid("Frame $frame is out of range", "Use a frame within the scene limits."))
+    }
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Active scene not found", "Create or open a scene first.")),
+    }
+    let fi = frame.to_i32()
+    engine.doc.scenes[sidx].frame_current = fi
+    engine.doc.scenes[sidx].frame_subframe = 0.0f32
+    ba_commands.dom.apply_animation_at_frame(mut engine, fi, 0.0f32)
+    .Ok(())
+}
+
+pub fn at_frames<T>(
+    mut engine: ba_commands.dom.NativeEngine,
+    frames: [i64],
+    sample: (ba_commands.dom.NativeEngine, i64) -> Result<T, ba_protocol.CommandError>,
+) -> Result<Vec<T>, ba_protocol.CommandError> {
+    let saved_doc = engine.doc.clone()
+    let out = Vec.new<T>()
+    let failure: Option<ba_protocol.CommandError> = .None
+    let n = frames.len()
+    let i = 0u64
+    while i < n {
+        let frame = frames[i]
+        let step = set_scene_frame(mut engine, frame)
+        let res: Result<T, ba_protocol.CommandError> = match step {
+            .Ok(_) => sample(engine, frame),
+            .Err(e) => Result.Err(e),
+        }
+        match res {
+            .Ok(v) => out.push(v),
+            .Err(e) => {
+                failure = .Some(e)
+                break
+            }
+        }
+        i = i + 1
+    }
+    engine.doc = saved_doc
+    match active_scene_index(engine) {
+        .Some(si) => {
+            let f = engine.doc.scenes[si].frame_current
+            let sf = engine.doc.scenes[si].frame_subframe
+            ba_commands.dom.apply_animation_at_frame(mut engine, f, sf)
+        }
+        .None => {}
+    }
+    match failure {
+        .Some(e) => .Err(e),
+        .None => .Ok(out),
+    }
+}
+
+pub fn world_matrices(
+    mut engine: ba_commands.dom.NativeEngine,
+    objects: [str],
+    frames: [i64],
+) -> Result<Vec<std.BTreeMap<str, [[f64; 4]; 4]>>, ba_protocol.CommandError> {
+    at_frames(mut engine, frames, { eng, _ => {
+        let matrices = std.BTreeMap.new<str, [[f64; 4]; 4]>()
+        let n = objects.len()
+        let i = 0u64
+        while i < n {
+            let nm = objects[i]
+            let h = object(eng, nm)?
+            let m = world_matrix(eng, h)?
+            matrices.insert(nm.clone(), m)
+            i = i + 1
+        }
+        .Ok(matrices)
+    }})
+}
+
+priv fn mesh_triangles_from_geom(g: ba_commands.dom.MeshGeometry) -> (Vec<[u32; 3]>, Vec<u32>) {
+    let tris = Vec.new<[u32; 3]>()
+    let mats = Vec.new<u32>()
+    let n_off = g.face_offsets.len()
+    if n_off < 2u64 {
+        return (tris, mats)
+    }
+    let face_count = n_off - 1u64
+    let fi = 0u64
+    while fi < face_count {
+        let start_i = g.face_offsets[fi]
+        let end_i = g.face_offsets[fi + 1u64]
+        if start_i >= 0i32 && end_i >= 0i32 {
+            let start = start_i.to_u64()
+            let end = end_i.to_u64()
+            if end <= g.corner_verts.len() && start + 1u64 < end {
+                let mat = 0u32
+                if fi < g.material_indices.len() {
+                    let mi = g.material_indices[fi]
+                    if mi >= 0i32 {
+                        mat = mi.to_u32()
+                    }
+                }
+                let a_i = g.corner_verts[start]
+                if a_i >= 0i32 {
+                    let a = a_i.to_u32()
+                    let j = start + 1u64
+                    while j < end {
+                        let b_i = g.corner_verts[j]
+                        let c_i = g.corner_verts[j - 1u64]
+                        if b_i >= 0i32 && c_i >= 0i32 {
+                            tris.push([a, c_i.to_u32(), b_i.to_u32()])
+                            mats.push(mat)
+                        }
+                        j = j + 1u64
+                    }
+                }
+            }
+        }
+        fi = fi + 1u64
+    }
+    (tris, mats)
+}
+
+priv fn m4_to_affine_f32(m: [[f64; 4]; 4]) -> [f32; 12] {
+    let out: [f32; 12] = [0.0f32; 12]
+    let r = 0u64
+    while r < 3u64 {
+        let c = 0u64
+        while c < 4u64 {
+            out[r * 4u64 + c] = m[r][c].to_f32()
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    out
+}
+
+pub fn evaluated_mesh(engine: ba_commands.dom.NativeEngine, name_text: str) -> Result<ba_commands.dom.EvaluatedMesh, ba_protocol.CommandError> {
+    let h = object(engine, name_text)?
+    let kind = object_type(engine, h)?
+    if kind != "MESH" {
+        return .Err(state("Object '$name_text' is a $kind object, not a mesh", "Pass a mesh object."))
+    }
+    let oi = match find_object_idx_by_id(engine, h.id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Object '$name_text' not found", "Run scene.inspect to list object names.")),
+    }
+    let obj = engine.doc.objects[oi]
+    let mi = match find_mesh_idx(engine, obj.data_id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Mesh data for '$name_text' not found", "Ensure the object has mesh data.")),
+    }
+    let mesh = engine.doc.meshes[mi]
+    let g = mesh.geom
+    let (tris, mat_idx) = mesh_triangles_from_geom(g)
+    let world = world_matrix(engine, h)?
+    let entity = ba_commands.dom.id16_of("Object", name_text, obj.id)
+    let geometry = ba_commands.dom.id16_of("Mesh", mesh.name, mesh.id)
+    let em = ba_commands.dom.EvaluatedMesh.new(entity, name_text.clone())
+    em.geometry = geometry
+    let vis = 0u32
+    if !obj.hide_viewport {
+        vis = vis | ba_commands.dom.VIS_VIEWPORT
+    }
+    if !obj.hide_render {
+        vis = vis | ba_commands.dom.VIS_RENDER
+    }
+    em.visibility = vis
+    em.flags = 0u32
+    em.transform = m4_to_affine_f32(world)
+    em.positions = g.positions.clone()
+    em.triangles = tris
+    em.normals = ba_commands.dom.MeshGeometry.compute_vertex_normals(g)
+    em.uvs = g.uvs.clone()
+    em.material_indices = mat_idx
+    em.materials = obj.material_slots.clone()
+    em.is_instance_carrier = false
+    .Ok(em)
+}
+
+pub fn upload_triangles(
+    mut engine: ba_commands.dom.NativeEngine,
+    name_text: str,
+    positions: [[f32; 3]],
+    triangles: [[u32; 3]],
+    smooth: bool,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let verts = Vec.new<f32>()
+    let pn = positions.len()
+    let pi = 0u64
+    while pi < pn {
+        verts.push(positions[pi][0])
+        verts.push(positions[pi][1])
+        verts.push(positions[pi][2])
+        pi = pi + 1u64
+    }
+    let corners = Vec.new<i32>()
+    let sizes = Vec.new<i32>()
+    let tn = triangles.len()
+    let ti = 0u64
+    while ti < tn {
+        let tri = triangles[ti]
+        let c = 0u64
+        while c < 3u64 {
+            let idx = tri[c]
+            if idx > 2147483647u32 {
+                return .Err(internal("A mesh index does not fit a signed 32-bit corner"))
+            }
+            corners.push(idx.to_i32())
+            c = c + 1u64
+        }
+        sizes.push(3i32)
+        ti = ti + 1u64
+    }
+    let vs = verts.view_of()
+    let cs = corners.view_of()
+    let ss = sizes.view_of()
+    let r = ba_commands.dom.mesh_upload(mut engine, name_text, vs, cs, ss, smooth)
+    match r {
+        .Ok(_) => {}
+        .Err(e) => return .Err(shim("uploading mesh '$name_text'", e)),
+    }
+    object(engine, name_text)
+}
+
+pub fn ensure_collection(mut engine: ba_commands.dom.NativeEngine, name_text: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Active scene has no master collection", "Create or open a scene first.")),
+    }
+    let master_name = engine.doc.scenes[sidx].master_collection.clone()
+    if master_name.len() == 0u64 {
+        return .Err(not_found("Active scene has no master collection", "Create or open a scene first."))
+    }
+    match find_collection_idx(engine, name_text) {
+        .Some(ci) => {
+            let h = handle_of(engine.doc.collections[ci].id, .Collection)
+            let colls = scene_collections(engine)?
+            let present = false
+            let cn = colls.len()
+            let i = 0u64
+            while i < cn {
+                if colls[i].id == h.id {
+                    present = true
+                }
+                i = i + 1u64
+            }
+            if !present {
+                link_collection_to_master(mut engine, master_name, name_text)
+            }
+            .Ok(h)
+        }
+        .None => {
+            let id = alloc_id(mut engine)
+            let coll = ba_commands.dom.CollectionData.new(id, name_text)
+            engine.doc.collections.push(coll)
+            link_collection_to_master(mut engine, master_name, name_text)
+            match find_collection_idx(engine, name_text) {
+                .Some(ci) => .Ok(handle_of(engine.doc.collections[ci].id, .Collection)),
+                .None => .Err(internal("Could not create collection '$name_text'")),
+            }
+        }
+    }
+}
+
+pub fn scene_collections(engine: ba_commands.dom.NativeEngine) -> Result<Vec<ba_commands.dom.Handle>, ba_protocol.CommandError> {
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Active scene has no master collection", "Create or open a scene first.")),
+    }
+    let master_name = engine.doc.scenes[sidx].master_collection.clone()
+    if master_name.len() == 0u64 {
+        return .Err(not_found("Active scene has no master collection", "Create or open a scene first."))
+    }
+    let out = Vec.new<ba_commands.dom.Handle>()
+    walk_collections(engine, master_name, mut out, 0u64)
+    .Ok(out)
+}
+
+priv fn walk_collections(
+    engine: ba_commands.dom.NativeEngine,
+    collection_name: str,
+    mut out: Vec<ba_commands.dom.Handle>,
+    depth: u64,
+) {
+    if depth > 64u64 {
+        return
+    }
+    let cidx = match find_collection_idx(engine, collection_name) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let c = engine.doc.collections[cidx]
+    let h = handle_of(c.id, .Collection)
+    let en = out.len()
+    let e = 0u64
+    while e < en {
+        if out[e].id == h.id {
+            return
+        }
+        e = e + 1u64
+    }
+    out.push(h)
+    let child_n = c.children.len()
+    let ci = 0u64
+    while ci < child_n {
+        let child_name = c.children[ci].clone()
+        walk_collections(engine, child_name, mut out, depth + 1u64)
+        ci = ci + 1u64
+    }
+}
+
+priv fn link_collection_to_master(mut engine: ba_commands.dom.NativeEngine, master_name: str, coll_name: str) {
+    let mi = match find_collection_idx(engine, master_name) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let n = engine.doc.collections[mi].children.len()
+    let i = 0u64
+    while i < n {
+        if engine.doc.collections[mi].children[i] == coll_name {
+            return
+        }
+        i = i + 1u64
+    }
+    engine.doc.collections[mi].children.push(coll_name.clone())
+}
+
+priv fn link_object_to_master(mut engine: ba_commands.dom.NativeEngine, object_name: str) {
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let master_name = engine.doc.scenes[sidx].master_collection.clone()
+    let mi = match find_collection_idx(engine, master_name) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let n = engine.doc.collections[mi].objects.len()
+    let i = 0u64
+    while i < n {
+        if engine.doc.collections[mi].objects[i] == object_name {
+            return
+        }
+        i = i + 1u64
+    }
+    engine.doc.collections[mi].objects.push(object_name.clone())
+}
+
+pub fn move_to_collection(
+    mut engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    collection_name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let cidx = match find_collection_idx(engine, collection_name) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Collection '$collection_name' not found", "Run scene.inspect to list collections.")),
+    }
+    let _h = object(engine, object_name)?
+    let has_obj = false
+    let on = engine.doc.collections[cidx].objects.len()
+    let oi = 0u64
+    while oi < on {
+        if engine.doc.collections[cidx].objects[oi] == object_name {
+            has_obj = true
+        }
+        oi = oi + 1u64
+    }
+    if !has_obj {
+        engine.doc.collections[cidx].objects.push(object_name.clone())
+    }
+    let sidx = match active_scene_index(engine) {
+        .Some(i) => i,
+        .None => return .Ok(()),
+    }
+    let master_name = engine.doc.scenes[sidx].master_collection.clone()
+    if master_name == collection_name {
+        return .Ok(())
+    }
+    let mi = match find_collection_idx(engine, master_name) {
+        .Some(i) => i,
+        .None => return .Ok(()),
+    }
+    let mn = engine.doc.collections[mi].objects.len()
+    let present = false
+    let i = 0u64
+    while i < mn {
+        if engine.doc.collections[mi].objects[i] == object_name {
+            present = true
+        }
+        i = i + 1u64
+    }
+    if present {
+        let next = Vec.new<str>()
+        let j = 0u64
+        while j < engine.doc.collections[mi].objects.len() {
+            let nm = engine.doc.collections[mi].objects[j].clone()
+            if nm != object_name {
+                next.push(nm)
+            }
+            j = j + 1u64
+        }
+        engine.doc.collections[mi].objects = next
+    }
+    .Ok(())
+}
+
+pub fn rotation_path(mode: str) -> str {
+    if mode == "AXIS_ANGLE" {
+        return "rotation_axis_angle"
+    }
+    if mode == "QUATERNION" {
+        return "rotation_quaternion"
+    }
+    "rotation_euler"
+}
+
+priv fn set_object_vec(mut engine: ba_commands.dom.NativeEngine, object_h: ba_commands.dom.Handle, path: str, values: [f32]) -> Result<(), ba_protocol.CommandError> {
+    let oi = match find_object_idx_by_id(engine, object_h.id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Object not found", "Run scene.inspect to list object names.")),
+    }
+    if path == "location" {
+        if values.len() < 3u64 {
+            return .Err(internal("Missing location transform values"))
+        }
+        engine.doc.objects[oi].location = [values[0], values[1], values[2]]
+    } else if path == "rotation_euler" {
+        if values.len() < 3u64 {
+            return .Err(internal("Missing Euler rotation values"))
+        }
+        engine.doc.objects[oi].rotation_euler = [values[0], values[1], values[2]]
+    } else if path == "rotation_quaternion" {
+        if values.len() < 4u64 {
+            return .Err(internal("Missing quaternion rotation values"))
+        }
+        engine.doc.objects[oi].rotation_quaternion = [values[0], values[1], values[2], values[3]]
+    } else if path == "rotation_axis_angle" {
+        if values.len() < 4u64 {
+            return .Err(internal("Missing axis-angle rotation values"))
+        }
+        engine.doc.objects[oi].rotation_axis_angle = [values[0], values[1], values[2], values[3]]
+    } else if path == "scale" || path == "size" {
+        if values.len() < 3u64 {
+            return .Err(internal("Missing scale values"))
+        }
+        engine.doc.objects[oi].scale = [values[0], values[1], values[2]]
+    } else {
+        return .Err(internal("Unsupported transform property '$path'"))
+    }
+    .Ok(())
+}
+
+pub fn set_pose(mut engine: ba_commands.dom.NativeEngine, name_text: str, path: str, values: [f32]) -> Result<(), ba_protocol.CommandError> {
+    let handle = object(engine, name_text)?
+    let r = engine.check_driven(handle, path)
+    match r {
+        .Ok(_) => {}
+        .Err(e) => return .Err(shim("checking a driven property", e)),
+    }
+    set_object_vec(mut engine, handle, path, values)
+}
+
+priv fn remove_intermediate_keys(
+    mut engine: ba_commands.dom.NativeEngine,
+    name_text: str,
+    rotation: str,
+    frames: [i64],
+) -> Result<(), ba_protocol.CommandError> {
+    let h = object(engine, name_text)?
+    let oi = match find_object_idx_by_id(engine, h.id) {
+        .Some(i) => i,
+        .None => return .Ok(()),
+    }
+    let action_h = match engine.doc.objects[oi].action {
+        .Some(ba) => ba.action,
+        .None => return .Ok(()),
+    }
+    let ai = match find_action_idx(engine, action_h.id) {
+        .Some(i) => i,
+        .None => return .Ok(()),
+    }
+    if frames.len() == 0u64 {
+        return .Ok(())
+    }
+    let start = frames[0].to_f32()
+    let end = frames[frames.len() - 1u64].to_f32()
+    let fc_n = engine.doc.actions[ai].fcurves.len()
+    let ci = 0u64
+    while ci < fc_n {
+        let path = engine.doc.actions[ai].fcurves[ci].data_path.clone()
+        if path == "location" || path == rotation {
+            let next = Vec.new<ba_commands.dom.KeyframeData>()
+            let kn = engine.doc.actions[ai].fcurves[ci].keyframes.len()
+            let ki = 0u64
+            while ki < kn {
+                let key = engine.doc.actions[ai].fcurves[ci].keyframes[ki]
+                let f = key.frame
+                let in_range = f >= start && f <= end
+                let integer_frame = f == std.f32.trunc(f)
+                let in_frames = integer_frame && frames_contains_int(frames, f.to_i64())
+                let remove = in_range && (!integer_frame || !in_frames)
+                if !remove {
+                    next.push(key.clone())
+                }
+                ki = ki + 1u64
+            }
+            engine.doc.actions[ai].fcurves[ci].keyframes = next
+        }
+        ci = ci + 1u64
+    }
+    .Ok(())
+}
+
+priv fn sampled_matrix(
+    world: std.BTreeMap<str, Vec<[[f64; 4]; 4]>>,
+    evaluated: [std.BTreeMap<str, [[f64; 4]; 4]>],
+    object_name: str,
+    position: u64,
+    frames_len: u64,
+) -> Option<[[f64; 4]; 4]> {
+    match world.get_view(object_name) {
+        .Some(rows) => {
+            if rows.len() == frames_len && position < rows.len() {
+                return .Some(rows[position])
+            }
+        }
+        .None => {}
+    }
+    if position < evaluated.len() {
+        return evaluated[position].get_cloned(object_name)
+    }
+    .None
+}
+
+priv fn rotation_channels(mode: str) -> u64 {
+    if mode == "QUATERNION" || mode == "AXIS_ANGLE" {
+        return 4u64
+    }
+    3u64
+}
+
+priv fn ensure_action(mut engine: ba_commands.dom.NativeEngine, oi: u64, object_name: str) -> ba_commands.dom.Handle {
+    match engine.doc.objects[oi].action {
+        .Some(ba) => return ba.action,
+        .None => {}
+    }
+    let aid = alloc_id(mut engine)
+    let aname = "$object_name Action"
+    let action = ba_commands.dom.ActionData.new(aid, aname)
+    engine.doc.actions.push(action)
+    let h = handle_of(aid, .Action)
+    engine.doc.objects[oi].action = .Some(ba_commands.dom.BoundAction.new(h, 0i32))
+    h
+}
+
+pub fn keyframe_insert_all(
+    mut engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    path: str,
+    frame: i64,
+) -> Result<(), ba_protocol.CommandError> {
+    let h = object(engine, object_name)?
+    let oi = match find_object_idx_by_id(engine, h.id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Object '$object_name' not found", "Run scene.inspect to list object names.")),
+    }
+    let action_h = ensure_action(mut engine, oi, object_name)
+    let ai = match find_action_idx(engine, action_h.id) {
+        .Some(i) => i,
+        .None => return .Err(internal("Could not create action for '$object_name'")),
+    }
+    let components: u64 = if path == "location" || path == "rotation_euler" {
+        3u64
+    } else if path == "rotation_quaternion" || path == "rotation_axis_angle" {
+        4u64
+    } else {
+        1u64
+    }
+    let loc = engine.doc.objects[oi].location
+    let eul = engine.doc.objects[oi].rotation_euler
+    let quat = engine.doc.objects[oi].rotation_quaternion
+    let aa = engine.doc.objects[oi].rotation_axis_angle
+    let frame_f = frame.to_f32()
+    let comp = 0u64
+    while comp < components {
+        let comp_i = comp.to_i32()
+        let curve_idx: Option<u64> = .None
+        let fc_n = engine.doc.actions[ai].fcurves.len()
+        let ci = 0u64
+        while ci < fc_n {
+            let fc = engine.doc.actions[ai].fcurves[ci]
+            if fc.data_path == path && fc.array_index == comp_i {
+                curve_idx = .Some(ci)
+                break
+            }
+            ci = ci + 1u64
+        }
+        let ci = match curve_idx {
+            .Some(i) => i,
+            .None => {
+                let fid = alloc_id(mut engine)
+                let fc = ba_commands.dom.FCurveData.new(fid, path, comp_i)
+                fc.group = "Object Transforms"
+                engine.doc.actions[ai].fcurves.push(fc)
+                engine.doc.actions[ai].fcurves.len() - 1u64
+            }
+        }
+        let value = 0.0f32
+        if path == "location" {
+            if comp >= 3u64 {
+                comp = comp + 1u64
+                continue
+            }
+            value = loc[comp]
+        } else if path == "rotation_euler" {
+            if comp >= 3u64 {
+                comp = comp + 1u64
+                continue
+            }
+            value = eul[comp]
+        } else if path == "rotation_quaternion" {
+            if comp >= 4u64 {
+                comp = comp + 1u64
+                continue
+            }
+            value = quat[comp]
+        } else if path == "rotation_axis_angle" {
+            if comp >= 4u64 {
+                comp = comp + 1u64
+                continue
+            }
+            value = aa[comp]
+        }
+        let kn = engine.doc.actions[ai].fcurves[ci].keyframes.len()
+        let found = false
+        let ki = 0u64
+        while ki < kn {
+            if engine.doc.actions[ai].fcurves[ci].keyframes[ki].frame == frame_f {
+                engine.doc.actions[ai].fcurves[ci].keyframes[ki].value = value
+                engine.doc.actions[ai].fcurves[ci].keyframes[ki].interpolation = "LINEAR"
+                found = true
+                break
+            }
+            ki = ki + 1u64
+        }
+        if !found {
+            let kf = ba_commands.dom.KeyframeData.new(frame_f, value)
+            kf.interpolation = "LINEAR"
+            engine.doc.actions[ai].fcurves[ci].keyframes.push(kf)
+        }
+        comp = comp + 1u64
+    }
+    .Ok(())
+}
+
+pub fn write_transform_keys(
+    mut engine: ba_commands.dom.NativeEngine,
+    objects: [str],
+    frames: [i64],
+    world: std.BTreeMap<str, Vec<[[f64; 4]; 4]>>,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    if frames.len() == 0u64 {
+        return .Err(internal("Expected increasing transform samples"))
+    }
+    let fn_n = frames.len()
+    let fi = 1u64
+    while fi < fn_n {
+        if frames[fi - 1u64] >= frames[fi] {
+            return .Err(internal("Expected increasing transform samples"))
+        }
+        fi = fi + 1u64
+    }
+    let tracks = Vec.new<Track>()
+    let missing = Vec.new<str>()
+    let on = objects.len()
+    let oi = 0u64
+    while oi < on {
+        let object_name = objects[oi]
+        let h = object(engine, object_name)?
+        let obj_idx = match find_object_idx_by_id(engine, h.id) {
+            .Some(i) => i,
+            .None => return .Err(not_found("Object '$object_name' not found", "Run scene.inspect to list object names.")),
+        }
+        let obj = engine.doc.objects[obj_idx]
+        let mode = if obj.rotation_mode.len() == 0u64 { "XYZ" } else { obj.rotation_mode.clone() }
+        let parent_name = obj.parent.clone()
+        match parent_name {
+            .Some(pn) => {
+                let ok = false
+                match world.get_view(pn) {
+                    .Some(rows) => {
+                        if rows.len() == fn_n {
+                            ok = true
+                        }
+                    }
+                    .None => {}
+                }
+                if !ok && !vec_has_str(missing, pn) {
+                    missing.push(pn.clone())
+                }
+            }
+            .None => {}
+        }
+        let s0 = obj.scale[0].to_f64()
+        let s1 = obj.scale[1].to_f64()
+        let s2 = obj.scale[2].to_f64()
+        let mirror: [f64; 3] = [
+            if s0 < 0.0f64 { -1.0f64 } else { 1.0f64 },
+            if s1 < 0.0f64 { -1.0f64 } else { 1.0f64 },
+            if s2 < 0.0f64 { -1.0f64 } else { 1.0f64 },
+        ]
+        let pinv = match parent_name {
+            .Some(_) => parent_inverse(engine, h)?,
+            .None => ba_commands.physics.xform.identity4(),
+        }
+        let identity_q: [f64; 4] = [1.0f64, 0.0f64, 0.0f64, 0.0f64]
+        tracks.push(Track {
+            name: object_name.clone(),
+            mode: mode,
+            parent: parent_name,
+            parent_inverse: pinv,
+            mirror: mirror,
+            delta_location: [0.0f64; 3],
+            undo_delta_rotation: ba_commands.physics.xform.quat_conj(identity_q),
+        })
+        oi = oi + 1u64
+    }
+    let evaluated = if missing.len() == 0u64 {
+        let ev = Vec.new<std.BTreeMap<str, [[f64; 4]; 4]>>()
+        let i = 0u64
+        while i < fn_n {
+            ev.push(std.BTreeMap.new<str, [[f64; 4]; 4]>())
+            i = i + 1u64
+        }
+        ev
+    } else {
+        let ms = missing.view_of()
+        world_matrices(mut engine, ms, frames)?
+    }
+    let eval_slice = evaluated.view_of()
+    let keyed_entries = Vec.new<std.json.Value>()
+    let keys_inserted = 0u64
+    let tn = tracks.len()
+    let ti = 0u64
+    while ti < tn {
+        let track = tracks[ti]
+        let rpath = rotation_path(track.mode)
+        remove_intermediate_keys(mut engine, track.name, rpath, frames)?
+        let prev_axis: Option<([f64; 3], f64)> = .None
+        let prev_euler: Option<[f64; 3]> = .None
+        let prev_quat: Option<[f64; 4]> = .None
+        let pose_locs = Vec.new<[f32; 3]>()
+        let pose_rots = Vec.new<Vec<f32>>()
+        let pos = 0u64
+        while pos < fn_n {
+            let frame = frames[pos]
+            let matrix = match sampled_matrix(world, eval_slice, track.name, pos, fn_n) {
+                .Some(m) => m,
+                .None => return .Err(internal("No transform for '${track.name}' at frame $frame")),
+            }
+            let basis = match track.parent {
+                .None => matrix,
+                .Some(parent_name) => {
+                    let parent_world = match sampled_matrix(world, eval_slice, parent_name, pos, fn_n) {
+                        .Some(m) => m,
+                        .None => return .Err(internal("No transform for parent '$parent_name' of '${track.name}'")),
+                    }
+                    let combined = ba_commands.physics.xform.mat4_mul(parent_world, track.parent_inverse)
+                    let inverse = match ba_commands.physics.xform.mat4_inv(combined) {
+                        .Some(m) => m,
+                        .None => return .Err(state(
+                            "Parent '$parent_name' of '${track.name}' has a non-invertible world matrix at frame $frame",
+                            "Clear the parent's zero scale, then bake again.",
+                        )),
+                    }
+                    ba_commands.physics.xform.mat4_mul(inverse, matrix)
+                }
+            }
+            let mb = basis
+            let r = 0u64
+            while r < 3u64 {
+                let c = 0u64
+                while c < 3u64 {
+                    mb[r][c] = mb[r][c] * track.mirror[c]
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+            let (loc_arr, quat_arr, _scale_arr) = ba_commands.physics.xform.decompose(mb)
+            let loc: [f64; 3] = [
+                loc_arr[0] - track.delta_location[0],
+                loc_arr[1] - track.delta_location[1],
+                loc_arr[2] - track.delta_location[2],
+            ]
+            let quat = ba_commands.physics.xform.quat_mul(track.undo_delta_rotation, quat_arr)
+            let rot_vec: Vec<f32> = Vec.new<f32>()
+            if track.mode == "AXIS_ANGLE" {
+                let qm = ba_commands.math.Quat.from_xyzw(quat[1], quat[2], quat[3], quat[0])
+                let qn = ba_commands.math.Quat.norm(qm)
+                let (axis_v, angle0) = ba_commands.math.Quat.to_axis_angle(qn)
+                let axis_arr = ba_commands.math.Vec3.to_arr(axis_v)
+                let axis: [f64; 3] = [axis_arr[0], axis_arr[1], axis_arr[2]]
+                let angle = angle0
+                match prev_axis {
+                    .Some((old_axis, old_angle)) => {
+                        if std.f64.abs(std.f64.sin(angle)) < 1.0e-10f64 && std.f64.cos(angle) > 0.0f64 {
+                            axis = old_axis
+                        } else if old_axis[0] * axis[0] + old_axis[1] * axis[1] + old_axis[2] * axis[2] < 0.0f64 {
+                            axis = [-axis[0], -axis[1], -axis[2]]
+                            angle = -angle
+                        }
+                        let tau = std.f64.TAU
+                        angle = angle + std.f64.round((old_angle - angle) / tau) * tau
+                    }
+                    .None => {
+                        if std.f64.abs(angle) > 1.0e-10f64 {
+                            let pi = 0u64
+                            while pi < pose_rots.len() {
+                                let rv = pose_rots[pi].clone()
+                                if rv.len() >= 4u64 {
+                                    rv[1] = axis[0].to_f32()
+                                    rv[2] = axis[1].to_f32()
+                                    rv[3] = axis[2].to_f32()
+                                }
+                                pose_rots[pi] = rv
+                                pi = pi + 1u64
+                            }
+                        }
+                    }
+                }
+                if std.f64.abs(angle) > 1.0e-10f64 || prev_axis is .Some(_) {
+                    prev_axis = .Some((axis, angle))
+                }
+                let rv = Vec.new<f32>()
+                rv.push(angle.to_f32())
+                rv.push(axis[0].to_f32())
+                rv.push(axis[1].to_f32())
+                rv.push(axis[2].to_f32())
+                rot_vec = rv
+            } else if track.mode == "QUATERNION" {
+                let q2 = quat
+                match prev_quat {
+                    .Some(pq) => {
+                        let dot = pq[0] * q2[0] + pq[1] * q2[1] + pq[2] * q2[2] + pq[3] * q2[3]
+                        if dot < 0.0f64 {
+                            q2 = [-q2[0], -q2[1], -q2[2], -q2[3]]
+                        }
+                    }
+                    .None => {}
+                }
+                prev_quat = .Some(q2)
+                let rv = Vec.new<f32>()
+                rv.push(q2[0].to_f32())
+                rv.push(q2[1].to_f32())
+                rv.push(q2[2].to_f32())
+                rv.push(q2[3].to_f32())
+                rot_vec = rv
+            } else {
+                let euler = ba_commands.physics.xform.continuous_euler(quat, track.mode, prev_euler)
+                prev_euler = .Some(euler)
+                let rv = Vec.new<f32>()
+                rv.push(euler[0].to_f32())
+                rv.push(euler[1].to_f32())
+                rv.push(euler[2].to_f32())
+                rot_vec = rv
+            }
+            pose_locs.push([loc[0].to_f32(), loc[1].to_f32(), loc[2].to_f32()])
+            pose_rots.push(rot_vec)
+            pos = pos + 1u64
+        }
+        let p = 0u64
+        while p < fn_n {
+            let frame = frames[p]
+            let loc_arr = pose_locs[p]
+            let rot_vec = pose_rots[p].clone()
+            let rot_slice = rot_vec.view_of()
+            set_pose(mut engine, track.name, "location", loc_arr)?
+            set_pose(mut engine, track.name, rpath, rot_slice)?
+            keyframe_insert_all(mut engine, track.name, "location", frame)?
+            keyframe_insert_all(mut engine, track.name, rpath, frame)?
+            p = p + 1u64
+        }
+        let obj_h = object(engine, track.name)?
+        let obj_idx = match find_object_idx_by_id(engine, obj_h.id) {
+            .Some(i) => i,
+            .None => return .Err(internal("Missing object '${track.name}'")),
+        }
+        let action_h = match engine.doc.objects[obj_idx].action {
+            .Some(ba) => ba.action,
+            .None => return .Err(internal("Missing animation data")),
+        }
+        let ai = match find_action_idx(engine, action_h.id) {
+            .Some(i) => i,
+            .None => return .Err(internal("Missing action")),
+        }
+        let last = fn_n - 1u64
+        let pose_loc = pose_locs[last]
+        let pose_rot = pose_rots[last].clone()
+        let sidx = match active_scene_index(engine) {
+            .Some(i) => i,
+            .None => return .Err(internal("Missing active scene")),
+        }
+        let time = engine.doc.scenes[sidx].frame_current.to_f32() + engine.doc.scenes[sidx].frame_subframe
+        let fc_n = engine.doc.actions[ai].fcurves.len()
+        let ci = 0u64
+        while ci < fc_n {
+            let path = engine.doc.actions[ai].fcurves[ci].data_path.clone()
+            let comp_i = engine.doc.actions[ai].fcurves[ci].array_index
+            if comp_i >= 0i32 && (path == "location" || path == rpath) {
+                let comp = comp_i.to_u64()
+                let sampled = engine.doc.actions[ai].fcurves[ci].clone()
+                let sk_n = sampled.keyframes.len()
+                let ki = 0u64
+                while ki < sk_n {
+                    let kf = sampled.keyframes[ki].frame
+                    if kf == std.f32.trunc(kf) && frames_contains_int(frames, kf.to_i64()) {
+                        sampled.keyframes[ki].interpolation = "LINEAR"
+                    }
+                    ki = ki + 1u64
+                }
+                let value = ba_commands.dom.eval_fcurve(sampled, time.to_f64())
+                if path == "location" {
+                    if comp < 3u64 {
+                        pose_loc[comp] = value.to_f32()
+                    }
+                } else if comp < pose_rot.len() {
+                    pose_rot[comp] = value.to_f32()
+                }
+            }
+            ci = ci + 1u64
+        }
+        set_pose(mut engine, track.name, "location", pose_loc)?
+        let rot_final = pose_rot.view_of()
+        set_pose(mut engine, track.name, rpath, rot_final)?
+        let channels = 3u64 + rotation_channels(track.mode)
+        keys_inserted = keys_inserted + channels * fn_n
+        let entry = ba_commands.jv.obj()
+        let v_object = ba_commands.jv.str_v(track.name)
+        ba_commands.jv.set(mut entry, "object", move v_object)
+        let v_mode = ba_commands.jv.str_v(track.mode)
+        ba_commands.jv.set(mut entry, "rotation_mode", move v_mode)
+        let v_channels = ba_commands.jv.u64_v(channels)
+        ba_commands.jv.set(mut entry, "channels", move v_channels)
+        let v_keys = ba_commands.jv.u64_v(channels * fn_n)
+        ba_commands.jv.set(mut entry, "keys", move v_keys)
+        keyed_entries.push(entry)
+        ti = ti + 1u64
+    }
+    let out = ba_commands.jv.obj()
+    let v_ki = ba_commands.jv.u64_v(keys_inserted)
+    ba_commands.jv.set(mut out, "keys_inserted", move v_ki)
+    let v_keyed = ba_commands.jv.list_v(move keyed_entries)
+    ba_commands.jv.set(mut out, "keyed", move v_keyed)
+    let v_frames = ba_commands.jv.u64_v(fn_n)
+    ba_commands.jv.set(mut out, "keyed_frames", move v_frames)
+    .Ok(out)
+}
+
+pub fn shape_keys(
+    mut engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    paths: [str],
+    shape: KeyShape,
+) -> Result<u64, ba_protocol.CommandError> {
+    let h = object(engine, object_name)?
+    let oi = match find_object_idx_by_id(engine, h.id) {
+        .Some(i) => i,
+        .None => return .Ok(0u64),
+    }
+    let action_h = match engine.doc.objects[oi].action {
+        .Some(ba) => ba.action,
+        .None => return .Ok(0u64),
+    }
+    let ai = match find_action_idx(engine, action_h.id) {
+        .Some(i) => i,
+        .None => return .Ok(0u64),
+    }
+    let found = 0u64
+    let fc_n = engine.doc.actions[ai].fcurves.len()
+    let ci = 0u64
+    while ci < fc_n {
+        let path = engine.doc.actions[ai].fcurves[ci].data_path.clone()
+        let wanted = false
+        let pn = paths.len()
+        let pi = 0u64
+        while pi < pn {
+            if paths[pi] == path {
+                wanted = true
+            }
+            pi = pi + 1u64
+        }
+        if wanted {
+            found = found + 1u64
+            let ki = 0u64
+            let kn = engine.doc.actions[ai].fcurves[ci].keyframes.len()
+            while ki < kn {
+                let frame = engine.doc.actions[ai].fcurves[ci].keyframes[ki].frame
+                let skip = false
+                match shape {
+                    .Constant => {}
+                    .Linear { frames: f } => {
+                        if frame != std.f32.trunc(frame) || !frames_contains_int(f.view_of(), frame.to_i64()) {
+                            skip = true
+                        }
+                    }
+                }
+                if !skip {
+                    match shape {
+                        .Constant => {
+                            engine.doc.actions[ai].fcurves[ci].keyframes[ki].interpolation = "CONSTANT"
+                        }
+                        .Linear { frames: _ } => {
+                            engine.doc.actions[ai].fcurves[ci].keyframes[ki].interpolation = "LINEAR"
+                        }
+                    }
+                }
+                ki = ki + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    .Ok(found)
+}
+
+pub fn ensure_mesh_object(mut engine: ba_commands.dom.NativeEngine, object_name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match find_object_idx(engine, object_name) {
+        .Some(i) => {
+            let obj = engine.doc.objects[i]
+            if obj.obj_type == "MESH" || obj.data_kind is .Mesh {
+                return .Ok(handle_of(obj.id, .Object))
+            }
+            return .Err(state("Object '$object_name' is not a mesh object", "Use a different object name."))
+        }
+        .None => {}
+    }
+    let mid = alloc_id(mut engine)
+    let mesh_name = "$object_name.mesh"
+    let md = ba_commands.dom.MeshData.new(mid, mesh_name)
+    engine.doc.meshes.push(md)
+    let oid = alloc_id(mut engine)
+    let obj = ba_commands.dom.ObjectData.new(oid, object_name, "MESH")
+    obj.data_id = mid
+    obj.data_kind = .Mesh
+    engine.doc.objects.push(obj)
+    link_object_to_master(mut engine, object_name)
+    .Ok(handle_of(oid, .Object))
+}
+
+pub fn ensure_pointcloud_object(mut engine: ba_commands.dom.NativeEngine, object_name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match find_object_idx(engine, object_name) {
+        .Some(i) => {
+            let obj = engine.doc.objects[i]
+            if obj.obj_type == "POINTCLOUD" || obj.data_kind is .PointCloud {
+                return .Ok(handle_of(obj.id, .Object))
+            }
+            return .Err(state("Object '$object_name' is not a point cloud object", "Use a different object name."))
+        }
+        .None => {}
+    }
+    let pid = alloc_id(mut engine)
+    let pc_name = "$object_name.pc"
+    let pc = ba_commands.dom.PointCloudData.new(pid, pc_name)
+    engine.doc.pointclouds.push(pc)
+    let oid = alloc_id(mut engine)
+    let obj = ba_commands.dom.ObjectData.new(oid, object_name, "POINTCLOUD")
+    obj.data_id = pid
+    obj.data_kind = .PointCloud
+    engine.doc.objects.push(obj)
+    link_object_to_master(mut engine, object_name)
+    .Ok(handle_of(oid, .Object))
+}
+
+pub fn mirror_collections(
+    mut engine: ba_commands.dom.NativeEngine,
+    src_collection: str,
+    dst_collection: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let sidx = match find_collection_idx(engine, src_collection) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Collection '$src_collection' not found", "Run scene.inspect to list collections.")),
+    }
+    let didx = match find_collection_idx(engine, dst_collection) {
+        .Some(i) => i,
+        .None => {
+            let id = alloc_id(mut engine)
+            let coll = ba_commands.dom.CollectionData.new(id, dst_collection)
+            engine.doc.collections.push(coll)
+            let sc = match active_scene_index(engine) {
+                .Some(i) => engine.doc.scenes[i].master_collection.clone(),
+                .None => "",
+            }
+            if sc.len() > 0u64 {
+                link_collection_to_master(mut engine, sc, dst_collection)
+            }
+            match find_collection_idx(engine, dst_collection) {
+                .Some(i) => i,
+                .None => return .Err(internal("Could not create collection '$dst_collection'")),
+            }
+        }
+    }
+    let src_objects = engine.doc.collections[sidx].objects.clone()
+    let src_children = engine.doc.collections[sidx].children.clone()
+    let i = 0u64
+    while i < src_objects.len() {
+        let nm = src_objects[i].clone()
+        let present = false
+        let j = 0u64
+        while j < engine.doc.collections[didx].objects.len() {
+            if engine.doc.collections[didx].objects[j] == nm {
+                present = true
+            }
+            j = j + 1u64
+        }
+        if !present {
+            engine.doc.collections[didx].objects.push(nm)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < src_children.len() {
+        let nm = src_children[i].clone()
+        let present = false
+        let j = 0u64
+        while j < engine.doc.collections[didx].children.len() {
+            if engine.doc.collections[didx].children[j] == nm {
+                present = true
+            }
+            j = j + 1u64
+        }
+        if !present {
+            engine.doc.collections[didx].children.push(nm)
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn set_object_transform_from_local(
+    mut engine: ba_commands.dom.NativeEngine,
+    oi: u64,
+    local: [[f64; 4]; 4],
+) -> Result<(), ba_protocol.CommandError> {
+    let (loc, quat0, scale) = ba_commands.physics.xform.decompose(local)
+    let quat = quat0
+    ba_commands.physics.xform.quat_normalize(mut quat)
+    engine.doc.objects[oi].location = [loc[0].to_f32(), loc[1].to_f32(), loc[2].to_f32()]
+    engine.doc.objects[oi].scale = [scale[0].to_f32(), scale[1].to_f32(), scale[2].to_f32()]
+    let mode = engine.doc.objects[oi].rotation_mode.clone()
+    if mode == "QUATERNION" {
+        engine.doc.objects[oi].rotation_quaternion = [
+            quat[0].to_f32(),
+            quat[1].to_f32(),
+            quat[2].to_f32(),
+            quat[3].to_f32(),
+        ]
+    } else if mode == "AXIS_ANGLE" {
+        let qm = ba_commands.math.Quat.new(quat[0], quat[1], quat[2], quat[3])
+        let (axis_v, angle) = ba_commands.math.Quat.to_axis_angle(qm)
+        let ax = ba_commands.math.Vec3.to_arr(axis_v)
+        engine.doc.objects[oi].rotation_axis_angle = [
+            angle.to_f32(),
+            ax[0].to_f32(),
+            ax[1].to_f32(),
+            ax[2].to_f32(),
+        ]
+    } else {
+        let qm = ba_commands.math.Quat.new(quat[0], quat[1], quat[2], quat[3])
+        let ev = ba_commands.math.Quat.to_euler(qm, mode)
+        let ea = ba_commands.math.Vec3.to_arr(ev)
+        engine.doc.objects[oi].rotation_euler = [ea[0].to_f32(), ea[1].to_f32(), ea[2].to_f32()]
+    }
+    .Ok(())
+}
+
+pub fn apply_world_pose(
+    mut engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    world: [[f64; 4]; 4],
+) -> Result<(), ba_protocol.CommandError> {
+    let h = object(engine, object_name)?
+    let oi = match find_object_idx_by_id(engine, h.id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Object '$object_name' not found", "Run scene.inspect to list object names.")),
+    }
+    let parent_name = engine.doc.objects[oi].parent.clone()
+    let local = match parent_name {
+        .Some(pn) => {
+            let ph = object(engine, pn)?
+            let pw = world_matrix(engine, ph)?
+            let pinv = parent_inverse(engine, h)?
+            let combined = ba_commands.physics.xform.mat4_mul(pw, pinv)
+            let inv = match ba_commands.physics.xform.mat4_inv(combined) {
+                .Some(m) => m,
+                .None => return .Err(state("Parent '$pn' has a non-invertible world matrix", "Clear the parent's zero scale.")),
+            }
+            ba_commands.physics.xform.mat4_mul(inv, world)
+        }
+        .None => world,
+    }
+    set_object_transform_from_local(mut engine, oi, local)
+}
+
+pub fn set_parent_keep_transform(
+    mut engine: ba_commands.dom.NativeEngine,
+    child_name: str,
+    parent_name: Option<str>,
+) -> Result<(), ba_protocol.CommandError> {
+    let ch = object(engine, child_name)?
+    let oi = match find_object_idx_by_id(engine, ch.id) {
+        .Some(i) => i,
+        .None => return .Err(not_found("Object '$child_name' not found", "Run scene.inspect to list object names.")),
+    }
+    let child_world = world_matrix(engine, ch)?
+    engine.doc.objects[oi].parent = parent_name.clone()
+    let ident: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    engine.doc.objects[oi].matrix_parent_inverse = ident
+    apply_world_pose(mut engine, child_name, child_world)
+}
+
+pub fn mesh_triangles_local(engine: ba_commands.dom.NativeEngine, object_name: str) -> Result<(Vec<[f32; 3]>, Vec<[u32; 3]>), ba_protocol.CommandError> {
+    let em = evaluated_mesh(engine, object_name)?
+    .Ok((em.positions, em.triangles))
+}
+
+pub fn mesh_triangles_world(engine: ba_commands.dom.NativeEngine, object_name: str) -> Result<(Vec<[f32; 3]>, Vec<[u32; 3]>), ba_protocol.CommandError> {
+    let h = object(engine, object_name)?
+    let em = evaluated_mesh(engine, object_name)?
+    let m = world_matrix(engine, h)?
+    let out = Vec.new<[f32; 3]>()
+    let n = em.positions.len()
+    let i = 0u64
+    while i < n {
+        let p = em.positions[i]
+        let pf: [f64; 3] = [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+        let q = ba_commands.physics.xform.transform_point(m, pf)
+        out.push([q[0].to_f32(), q[1].to_f32(), q[2].to_f32()])
+        i = i + 1u64
+    }
+    .Ok((out, em.triangles))
+}
+
+pub fn key_object_transform(
+    mut engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    frame: i64,
+) -> Result<(), ba_protocol.CommandError> {
+    let h = object(engine, object_name)?
+    let mode = rotation_mode(engine, h)
+    let rp = rotation_path(mode)
+    keyframe_insert_all(mut engine, object_name, "location", frame)?
+    keyframe_insert_all(mut engine, object_name, rp, frame)
+}
+
+pub fn blend_cache_dir(engine: ba_commands.dom.NativeEngine, blend_path: str) -> str {
+    let base = if blend_path.len() == 0u64 { engine.file_path_val.clone() } else { blend_path.clone() }
+    let parent = ba_commands.path.parent_or_empty(base)
+    if parent.len() == 0u64 {
+        return "baku_cache"
+    }
+    ba_commands.path.join(parent, "baku_cache")
+}

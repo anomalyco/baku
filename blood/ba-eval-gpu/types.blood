@@ -1,0 +1,286 @@
+// Shared evaluation types, constants, kernel enumeration and compilation plan.
+namespace ba_eval_gpu
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+pub fn err_no_gpu() -> Error {
+    err("no GPU adapter available")
+}
+
+pub const DEFAULT_BUDGET: u64 = 536870912u64
+pub const EVAL_PARAM_WORDS: u32 = 4u32
+pub const OVERLAP_PARAM_WORDS: u32 = 4u32
+pub const EVAL_WG: u32 = 128u32
+pub const SINGLE_FRAME_FLAG: u32 = 0x80000000u32
+
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>
+    pub faces: Vec<Vec<u32>>
+    pub edges: Vec<[u32; 2]>
+}
+
+pub fn Mesh.validate(mesh: Mesh) fails { Error } {
+    let n = mesh.positions.len()
+    if n == 0u64 {
+        fail err("empty or non-finite mesh")
+    }
+    let pi = 0u64
+    while pi < n {
+        let p = mesh.positions[pi]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err("empty or non-finite mesh")
+        }
+        pi = pi + 1u64
+    }
+    let seen = Set.new<u64>()
+    let ei = 0u64
+    let en = mesh.edges.len()
+    while ei < en {
+        let e = mesh.edges[ei]
+        let a = e[0u64]
+        let b = e[1u64]
+        let m = if a > b { a } else { b }
+        if a == b || m.to_u64() >= n {
+            fail err("invalid or duplicate edge")
+        }
+        let key = edge_key(a, b)
+        if !seen.insert(move key) {
+            fail err("invalid or duplicate edge")
+        }
+        ei = ei + 1u64
+    }
+    let fi = 0u64
+    let fn_ = mesh.faces.len()
+    while fi < fn_ {
+        let face = mesh.faces[fi]
+        let flen = face.len()
+        if flen < 3u64 {
+            fail err("invalid face with fewer than 3 corners")
+        }
+        let ci = 0u64
+        while ci < flen {
+            let a = face[ci]
+            let b = face[(ci + 1u64) % flen]
+            let key = edge_key(a, b)
+            if !seen.contains(key) {
+                fail err("missing face edge")
+            }
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+}
+
+pub enum Modifier {
+    Armature {
+        weights: Vec<Vec<(u32, f32)>>
+        poses: Vec<Vec<Mat4>>
+        rig_to_mesh: Vec<Mat4>
+        preserve_volume: bool
+    }
+    Subsurf {
+        levels: u32
+        keep_corners: bool
+        limit: bool
+    }
+    Displace {
+        axis: Option<[f32; 3]>
+        distance: f32
+    }
+    Shrinkwrap {
+        triangles: Vec<[[f32; 3]; 3]>
+        offset: f32
+    }
+    Smooth {
+        factor: f32
+        iterations: u32
+        axes: [bool; 3]
+        corrective: bool
+        only_smooth: bool
+    }
+    WeightedNormal {
+        weight: u32
+        threshold: f32
+        mode: u32
+    }
+}
+
+pub struct Output {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub faces: Vec<Vec<u32>>
+    pub adapter: str
+}
+
+@derive(Eq, Show)
+pub struct TargetSpace {
+    priv to_target: Mat4
+    priv to_mesh: Mat4
+    priv world_magnitude: f32
+}
+
+pub struct Pose {
+    pub armatures: Vec<(Vec<Mat4>, Mat4)>
+    pub targets: Vec<TargetSpace>
+}
+
+pub fn Pose.new() -> Pose {
+    Pose {
+        armatures: Vec.new<(Vec<Mat4>, Mat4)>()
+        targets: Vec.new<TargetSpace>()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KernelKind {
+    Armature
+    Normals
+    Shrink
+    ShrinkStream
+    Smooth
+    SmoothCorrective
+    SmoothReconstruct
+    Subdiv
+    DisplaceAxis
+    Overlap
+}
+
+pub fn KernelKind.name(k: KernelKind) -> str {
+    match k {
+        .Armature => "armature"
+        .Normals => "normals"
+        .Shrink => "shrink"
+        .ShrinkStream => "shrink_stream"
+        .Smooth => "smooth"
+        .SmoothCorrective => "smooth_corrective"
+        .SmoothReconstruct => "smooth_reconstruct"
+        .Subdiv => "subdiv"
+        .DisplaceAxis => "displace_axis"
+        .Overlap => "overlap"
+    }
+}
+
+pub fn KernelKind.runner_name(k: KernelKind) -> str {
+    let n = KernelKind.name(k)
+    "eval.${n}"
+}
+
+pub fn KernelKind.index(k: KernelKind) -> u64 {
+    match k {
+        .Armature => 0u64
+        .Normals => 1u64
+        .Shrink => 2u64
+        .ShrinkStream => 3u64
+        .Smooth => 4u64
+        .SmoothCorrective => 5u64
+        .SmoothReconstruct => 6u64
+        .Subdiv => 7u64
+        .DisplaceAxis => 8u64
+        .Overlap => 9u64
+    }
+}
+
+pub fn KernelKind.all() -> Vec<KernelKind> {
+    let out = Vec.with_capacity<KernelKind>(10u64)
+    out.push(.Armature)
+    out.push(.Normals)
+    out.push(.Shrink)
+    out.push(.ShrinkStream)
+    out.push(.Smooth)
+    out.push(.SmoothCorrective)
+    out.push(.SmoothReconstruct)
+    out.push(.Subdiv)
+    out.push(.DisplaceAxis)
+    out.push(.Overlap)
+    out
+}
+
+pub fn KernelKind.param_words(k: KernelKind) -> u32 {
+    match k {
+        .Overlap => OVERLAP_PARAM_WORDS
+        _ => EVAL_PARAM_WORDS
+    }
+}
+
+pub struct Pass {
+    pub kernel: KernelKind
+    pub data: Vec<u32>
+    pub count: u64
+    pub repeats: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Batch(u64)
+    Resident
+}
+
+pub fn Mode.frames(m: Mode) -> u64 {
+    match m {
+        .Batch(frames) => frames
+        .Resident => 1u64
+    }
+}
+
+/// Kernel handles are bound to one graphics.dispatch.gpu.Runner instance.
+/// Populate and use a KernelCache with the same Runner (matching the GpuSession pairing used by ba_bake_gpu, ba_remesh_gpu and ba_rigid_gpu); never reuse a populated KernelCache across distinct Runner instances.
+pub struct KernelCache {
+    pub sigs: Vec<Option<graphics.dispatch.Kernel>>
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    let sigs = Vec.new<Option<graphics.dispatch.Kernel>>()
+    let i = 0u64
+    while i < 10u64 {
+        sigs.push(.None)
+        i = i + 1u64
+    }
+    KernelCache { sigs }
+}
+
+pub fn KernelCache.get(c: KernelCache, k: KernelKind) -> Option<graphics.dispatch.Kernel> {
+    let idx = KernelKind.index(k)
+    match c.sigs[idx].clone() {
+        .Some(sig) => .Some(sig)
+        .None => .None
+    }
+}
+
+pub fn KernelCache.set(mut c: KernelCache, k: KernelKind, move sig: graphics.dispatch.Kernel) {
+    let idx = KernelKind.index(k)
+    c.sigs[idx] = .Some(move sig)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArmaturePalette {
+    pub bones: u64
+    pub preserve_volume: bool
+    pub pose_offset: u64
+    pub space_offset: u64
+}
+
+pub struct Streams {
+    pub armatures: Vec<(u64, ArmaturePalette)>
+    pub targets: Vec<(u64, u64)>
+}
+
+pub fn Streams.new() -> Streams {
+    Streams {
+        armatures: Vec.new<(u64, ArmaturePalette)>()
+        targets: Vec.new<(u64, u64)>()
+    }
+}
+
+pub struct Plan {
+    pub mode: Mode
+    pub topology: Option<Mesh>
+    pub passes: Vec<Pass>
+    pub streams: Streams
+}

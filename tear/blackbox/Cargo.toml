@@ -2,7 +2,7 @@
 name = "ba-tear-blackbox"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "MIT"
 publish = false
 description = "Implementation-agnostic black-box Tear MBT/PBT suite for Baku and Baku Farm (zero internal Baku crate dependencies)"
 

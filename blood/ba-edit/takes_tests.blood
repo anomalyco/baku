@@ -1,0 +1,644 @@
+namespace ba_edit
+
+// Ports of crates/ba-edit/tests/auto_takes.rs (all 14 tests).
+
+priv fn tkt_tmp(prefix: str) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let raw = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), prefix)?
+    ba_edit.os_canonicalize(raw)?
+}
+
+priv fn tkt_cleanup(dir: str) needs { ba_edit.EditOs } {
+    let _ = try ba_edit.os_remove_dir_all(dir)
+}
+
+priv fn tkt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("tkt read failed: ${path}")
+    }
+}
+
+priv fn tkt_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.write(path, data.to_vec()) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("tkt write failed: ${path}")
+    }
+}
+
+priv fn tkt_write_str(path: str, text: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let b = std.bytes.of_str(text)
+    tkt_write(path, b.view_of())?
+}
+
+priv fn tkt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tkt_pad_i32(v: i32, width: u64) -> str {
+    let neg = v < 0i32
+    let absv: u64 = if neg {
+        (0i64 - v.to_i64()).to_u64()
+    } else {
+        v.to_i64().to_u64()
+    }
+    let digits = ""
+    std.text.push_u64(mut digits, absv)
+    let sign = if neg { "-" } else { "" }
+    let used = sign.len() + digits.len()
+    let pad: u64 = if width > used { width - used } else { 0u64 }
+    let out = ""
+    out.push(sign)
+    let z: u64 = 0u64
+    while z < pad {
+        out.push("0")
+        z += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn tkt_image(path: str, red: u8) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    ba_edit.ensure_parent_dir(path.clone())?
+    let ext_raw = match ba_edit.path_ext(path.clone()) {
+        .Some(e) => e,
+        .None => "png"
+    }
+    let ext = std.text.ascii_lower_str(ext_raw)
+    let bytes: Vec<u8> = if ext == "webp" {
+        let img = ba_imaging.RgbaImage.from_pixel(16u32, 16u32, [red, 0u8, 0u8, 255u8]) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("image create failed")
+        }
+        ba_imaging.encode_webp_rgba8(img) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("webp encode failed")
+        }
+    } else if ext == "jpg" || ext == "jpeg" {
+        let img = ba_imaging.RgbImage.from_pixel(16u32, 16u32, [red, 0u8, 0u8]) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("image create failed")
+        }
+        ba_imaging.encode_jpeg_rgb8(img, 90u8) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("jpeg encode failed")
+        }
+    } else {
+        let img = ba_imaging.RgbImage.from_pixel(16u32, 16u32, [red, 0u8, 0u8]) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("image create failed")
+        }
+        ba_imaging.encode_png_rgb8(img) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("png encode failed")
+        }
+    }
+    tkt_write(path, bytes.view_of())?
+}
+
+priv fn tkt_exr(path: str, value: f32) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    ba_edit.ensure_parent_dir(path.clone())?
+    let px = Vec.with_capacity<[f32; 4]>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        px.push([value, 0.25f32, 0.5f32, 1.0f32])
+        i += 1u64
+    }
+    let opts = ba_imaging.exr_io.ExrOptions {
+        depth: .Float,
+        channels: .Rgba,
+        codec: .Zip,
+        window: ba_imaging.exr_io.ExrWindow.full(16u32, 16u32),
+    }
+    let bytes = ba_imaging.exr_io.encode_exr_single(px.view_of(), opts) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("exr encode failed")
+    }
+    tkt_write(path, bytes.view_of())?
+}
+
+priv fn tkt_fixture(dir: str) -> Project needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let p = ba_edit.Project.open(dir)?
+    let t = ba_edit.Timeline.default()
+    t.canvas = [16u32, 16u32]
+    let _rev = p.init(t)?
+    p
+}
+
+priv fn tkt_req(p: Project, payload: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let v = ba_edit.j_parse(payload)?
+    ba_edit.request(p.directory(), v)?
+}
+
+priv fn tkt_apply_ops(p: Project, ops: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let rev = p.summary()?.revision
+    let args_pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    args_pairs.push(("ops", ba_edit.j_arr(ops.clone())))
+    let req_pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    req_pairs.push(("action", ba_edit.j_str("apply")))
+    req_pairs.push(("id", ba_edit.j_str("edit${rev}")))
+    req_pairs.push(("rev", ba_edit.j_u64(rev)))
+    req_pairs.push(("args", ba_edit.j_obj(move args_pairs)))
+    ba_edit.request(p.directory(), ba_edit.j_obj(move req_pairs))?
+}
+
+priv fn tkt_apply(p: Project, ops_text: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let ops_val = ba_edit.j_parse(ops_text)?
+    let ops_items = ba_edit.j_as_arr(ops_val)?
+    tkt_apply_ops(p, ops_items)?
+}
+
+priv fn tkt_pick_op(shot: str, take: str) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("op", ba_edit.j_str("take.pick")))
+    pairs.push(("shot", ba_edit.j_str(shot)))
+    pairs.push(("take", ba_edit.j_str(take)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn tkt_sync(p: Project, latest: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    if latest {
+        tkt_req(p, "{\"action\":\"sync\",\"args\":{\"pick_latest\":true}}")?
+    } else {
+        tkt_req(p, "{\"action\":\"sync\"}")?
+    }
+}
+
+priv fn tkt_render_ok(output: str, frames: [i32]) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let r = register_render(output, frames)
+    match r {
+        .Some(v) => v,
+        .None => fail ba_edit.err("render was not registered")
+    }
+}
+
+priv fn tkt_shot(t: Timeline, id: str) -> Shot fails { ba_edit.Error } {
+    match t.shots.lookup_str(id) {
+        .Some(s) => s,
+        .None => fail ba_edit.err("missing shot ${id}")
+    }
+}
+
+priv fn tkt_take(shot: Shot, name: str) -> Take fails { ba_edit.Error } {
+    match shot.takes.lookup_str(name) {
+        .Some(v) => v,
+        .None => fail ba_edit.err("missing take ${name}")
+    }
+}
+
+priv fn tkt_raster_index(take: Take) -> str fails { ba_edit.Error } {
+    match take.source {
+        .RasterReel { index } => index.clone(),
+        _ => fail ba_edit.err("expected raster reel")
+    }
+}
+
+priv fn tkt_raster_page(p: Project, index: str) -> Vec<Blob> needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let path = ba_edit.path_join(p.directory(), "history/rasters/${index}.json")
+    let bytes = tkt_read(path)?
+    let val = ba_edit.j_parse_bytes(bytes.view_of())?
+    let items = ba_edit.j_as_arr(val)?
+    let out = Vec.with_capacity<Blob>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(ba_edit.Blob.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+test "renders_version_changes_and_keep_the_original_bytes" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let dir = ba_edit.path_join(p.directory(), "shots/s/frames/light")
+        let f = ba_edit.path_join(dir.clone(), "frame_0001.png")
+        tkt_image(f.clone(), 20u8)?
+        let first = tkt_render_ok(dir.clone(), [1i32])?
+        assert ba_edit.j_req_str(first, "active_pick")? == "light"
+        let old = tkt_read(f.clone())?
+        tkt_image(f.clone(), 100u8)?
+        let k: u32 = 0u32
+        while k < 2u32 {
+            let r = tkt_render_ok(dir, [1i32])?
+            assert ba_edit.j_req_str(r.clone(), "active_pick")? == "light"
+            assert ba_edit.j_req_str(r, "take")? == "light~2"
+            k += 1u32
+        }
+        tkt_image(ba_edit.path_join(dir.clone(), "frame_0002.png"), 200u8)?
+        assert ba_edit.j_req_str(tkt_render_ok(dir.clone(), [1i32, 2i32])?, "take")? == "light~3"
+        let t = p.snapshot()?
+        assert t.revision == 3u64
+        let take = tkt_take(tkt_shot(t, "s")?, "light")?
+        let frames = p.take_frames(take, [1i32, 2i32])?
+        let frame = frames[0u64].clone()
+        let stored = tkt_read(p.check_blob(frame.blob)?)?
+        assert tkt_bytes_eq(old.view_of(), stored.view_of())
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), true)?, "picked")? == 1u64
+        let picked = tkt_shot(p.snapshot()?, "s")?
+        assert picked.pick == "light~3"
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), true)?, "changes")? == 0u64
+        let still = ba_edit.path_join(p.directory(), "delivery/s/camera/image.jpg")
+        tkt_image(still.clone(), 90u8)?
+        assert ba_edit.j_req_str(tkt_render_ok(still, [])?, "take")? == "camera"
+        assert register_render(dir, [1i32, 3i32]).is_none()
+    }
+}
+
+test "probe_and_pick_with_handles_holds_and_incomplete_renders" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let dir = ba_edit.path_join(p.directory(), "shots/s/frames")
+        let i: i32 = 101i32
+        while i < 104i32 {
+            let name = "clean/pass.${tkt_pad_i32(i, 6u64)}.jpg"
+            tkt_image(ba_edit.path_join(dir, name), i.to_u8())?
+            i += 1i32
+        }
+        let _ = tkt_apply(p.clone(), "[{\"op\":\"take.pick\",\"shot\":\"s\",\"take\":\"clean\"},{\"op\":\"clip.set\",\"clip\":{\"id\":\"c\",\"shot\":\"s\",\"at\":[0,3],\"source_in\":101}}]")?
+        let clean = tkt_take(tkt_shot(p.snapshot()?, "s")?, "clean")?
+        assert clean.available[0u64] == 101i32 && clean.available[1u64] == 104i32
+        tkt_image(ba_edit.path_join(dir.clone(), "wip/pass.0101.png"), 15u8)?
+        tkt_image(ba_edit.path_join(dir.clone(), "alt/still.png"), 66u8)?
+        let disk = discover_takes(p.directory(), p.snapshot()?)?
+        assert disk.len() == 3u64
+        let view = tkt_req(p.clone(), "{\"action\":\"get\"}")?
+        let shots_v = ba_edit.j_req(view, "shots")?
+        let shot_v = ba_edit.j_req(shots_v, "s")?
+        let unreg = ba_edit.j_req(shot_v, "unregistered")?
+        let wip_v = ba_edit.j_req(unreg.clone(), "wip")?
+        let complete = ba_edit.j_req_bool(wip_v, "complete")?
+        assert !complete
+        let alt_v = ba_edit.j_req(unreg, "alt")?
+        assert ba_edit.j_req_u64(alt_v, "frames")? == 1u64
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "registered")? == 1u64
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "changes")? == 0u64
+        let picked0 = tkt_shot(p.snapshot()?, "s")?
+        assert picked0.pick == "clean"
+        let _ = tkt_apply(p.clone(), "[{\"op\":\"take.pick\",\"shot\":\"s\",\"take\":\"alt\"}]")?
+        let t = p.snapshot()?
+        let alt = tkt_take(tkt_shot(t.clone(), "s")?, "alt")?
+        let frames = p.take_frames(alt, [101i32, 104i32])?
+        assert frames[0u64].blob.blake3 == frames[2u64].blob.blake3
+        let slot_end = tkt_shot(t, "s")?
+        assert !slot_end.takes.contains("wip")
+    }
+}
+
+test "image_bin_replacement_is_local_to_the_selected_cut" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let file = ba_edit.path_join(p.directory(), "art.png")
+        tkt_image(file.clone(), 10u8)?
+        let set = "{\"op\":\"media.set\",\"id\":\"art\",\"kind\":\"image\",\"path\":\"art.png\"}"
+        let ops = "[${set},{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"v1\",\"media\":{\"available\":[0,5],\"source\":{\"kind\":\"image\",\"media\":\"art\"}}},{\"op\":\"timeline.add\",\"id\":\"alt\",\"copy_from\":\"main\"}]"
+        let _ = tkt_apply(p.clone(), ops)?
+        let v1_take = tkt_take(tkt_shot(p.snapshot()?, "s")?, "v1")?
+        let old = v1_take.digest()?
+        tkt_image(file.clone(), 123u8)?
+        let _ = tkt_apply(p.clone(), "[${set},${set}]")?
+        let t = p.snapshot()?
+        let s = tkt_shot(t.clone(), "s")?
+        assert s.takes.len() == 2u64
+        assert s.pick == "v2"
+        let alt_t = p.timeline("alt")?
+        let alt_s = tkt_shot(alt_t, "s")?
+        assert alt_s.pick == "v1"
+        let v1_again = tkt_take(tkt_shot(t.clone(), "s")?, "v1")?
+        assert v1_again.digest()? == old
+        let v2_take = tkt_take(tkt_shot(t, "s")?, "v2")?
+        assert v2_take.digest()? != old
+    }
+}
+
+test "escaping_symlinks_are_not_discovered_picked_or_registered" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let out_base = tkt_tmp("ba-ed-takes-out-")?
+        defer tkt_cleanup(out_base.clone())
+        let p = tkt_fixture(base)?
+        if !ba_edit.os_is_unix() {
+            return
+        }
+        let dir = ba_edit.path_join(p.directory(), "shots/s/frames")
+        tkt_image(ba_edit.path_join(dir.clone(), "ok/frame_0001.png"), 3u8)?
+        let _ = tkt_render_ok(ba_edit.path_join(dir.clone(), "ok"), [1i32])?
+        let real = ba_edit.path_join(out_base.clone(), "frame_0001.png")
+        tkt_image(real.clone(), 77u8)?
+        ba_edit.os_symlink(out_base.clone(), ba_edit.path_join(dir.clone(), "linked"))?
+        ba_edit.os_create_dir_all(ba_edit.path_join(dir.clone(), "bad"))?
+        ba_edit.os_symlink(real.clone(), ba_edit.path_join(ba_edit.path_join(dir.clone(), "bad"), "frame_0001.png"))?
+        let names = ["linked", "bad", "../frames/ok"]
+        let i: u64 = 0u64
+        while i < names.len() {
+            let name = names[i].clone()
+            let out_dir = ba_edit.path_join(dir, name.clone())
+            assert register_render(out_dir, [1i32]).is_none()
+            let ops = Vec.with_capacity<std.json.Value>(1u64)
+            ops.push(tkt_pick_op("s", name.clone()))
+            let r: Result<std.json.Value, ba_edit.Error> = try tkt_apply_ops(p, ops)
+            assert r.is_err()
+            i += 1u64
+        }
+        assert discover_takes(p.directory(), p.snapshot()?)?.len() == 1u64
+        assert p.summary()?.revision == 1u64
+    }
+}
+
+test "sync_handles_new_shots_and_skips_inflight_deliveries" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let path = ba_edit.path_join(p.directory(), "shots/new/frames/alt")
+        tkt_image(ba_edit.path_join(path.clone(), "frame_0001.png"), 3u8)?
+        let guard_opt = render_lock(path.clone())
+        let guard = match guard_opt {
+            .Some(lk) => lk,
+            .None => fail ba_edit.err("missing render lock")
+        }
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "changes")? == 0u64
+        let pick_r: Result<std.json.Value, ba_edit.Error> = try tkt_apply(p.clone(), "[{\"op\":\"take.pick\",\"shot\":\"new\",\"take\":\"alt\"}]")
+        assert pick_r.is_err()
+        ba_edit.os_lock_release(mut guard)
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "registered")? == 1u64
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "changes")? == 0u64
+        let second = ba_edit.path_join(p.directory(), "shots/new/frames/second")
+        let second_frame = ba_edit.path_join(second, "frame_0001.png")
+        tkt_image(second_frame.clone(), 4u8)?
+        let future_sec = (ba_edit.os_unix_ms() / 1000u64).to_i64() + 4i64
+        ba_edit.os_set_mtime_ns(second_frame, future_sec, 0u32)?
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), true)?, "picked")? == 1u64
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), true)?, "changes")? == 0u64
+        let picked_new = tkt_shot(p.snapshot()?, "new")?
+        assert picked_new.pick == "second"
+    }
+}
+
+test "switch_rebases_only_incompatible_source_origins" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let _ = tkt_apply(p.clone(), "[{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"board\",\"media\":{\"available\":[0,3],\"source\":{\"kind\":\"solid\",\"rgb\":[0,0,0]}}},{\"op\":\"clip.set\",\"clip\":{\"id\":\"c\",\"shot\":\"s\",\"at\":[0,3],\"ramp\":[[0,0],[3,3]]}}]")?
+        let i: i32 = 1i32
+        while i < 4i32 {
+            let name = "shots/s/frames/new/a${tkt_pad_i32(i, 4u64)}.png"
+            tkt_image(ba_edit.path_join(p.directory(), name), i.to_u8())?
+            i += 1i32
+        }
+        let takes = ["new", "board"]
+        let starts = [1i32, 0i32]
+        let k: u64 = 0u64
+        while k < 2u64 {
+            let ops = Vec.with_capacity<std.json.Value>(1u64)
+            ops.push(tkt_pick_op("s", takes[k].clone()))
+            let _ = tkt_apply_ops(p, ops)?
+            let t = p.snapshot()?
+            let clip = t.clips[0u64].clone()
+            let start = starts[k]
+            assert clip.source_in == start
+            let r0 = clip.ramp[0u64]
+            assert r0[0u64] == 0i32 && r0[1u64] == start
+            let r1 = clip.ramp[1u64]
+            assert r1[0u64] == 3i32 && r1[1u64] == start + 3i32
+            k += 1u64
+        }
+    }
+}
+
+test "short_prefix_never_erases_a_trim" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let _ = tkt_apply(p.clone(), "[{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"v1\",\"media\":{\"available\":[1,101],\"source\":{\"kind\":\"solid\",\"rgb\":[0,0,0]}}},{\"op\":\"clip.set\",\"clip\":{\"id\":\"c\",\"shot\":\"s\",\"at\":[0,20],\"source_in\":40}}]")?
+        let wip = ba_edit.path_join(p.directory(), "shots/s/frames/wip")
+        let i: i32 = 1i32
+        while i <= 20i32 {
+            let name = "frame_${tkt_pad_i32(i, 4u64)}.png"
+            tkt_image(ba_edit.path_join(wip, name), i.to_u8())?
+            i += 1i32
+        }
+        let disk = discover_takes(p.directory(), p.snapshot()?)?
+        assert disk.len() == 1u64
+        assert !disk[0u64].complete
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), true)?, "changes")? == 0u64
+        let pick_r: Result<std.json.Value, ba_edit.Error> = try tkt_apply(p.clone(), "[{\"op\":\"take.pick\",\"shot\":\"s\",\"take\":\"wip\"}]")
+        assert pick_r.is_err()
+        assert p.snapshot()?.clips[0u64].source_in == 40i32
+        assert p.summary()?.revision == 1u64
+    }
+}
+
+test "sibling_stills_and_directories_sync_together" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let root = ba_edit.path_join(p.directory(), "shots/s")
+        let i: i32 = 0i32
+        while i < 8i32 {
+            let name = "frames/still${i}.png"
+            tkt_image(ba_edit.path_join(root, name), i.to_u8())?
+            i += 1i32
+        }
+        tkt_image(ba_edit.path_join(root.clone(), "direct/frame_0001.png"), 55u8)?
+        tkt_image(ba_edit.path_join(root.clone(), "other/frame_0001.png"), 78u8)?
+        tkt_image(ba_edit.path_join(root.clone(), "frames/other/frame_0001.png"), 90u8)?
+        let disk = discover_takes(p.directory(), p.snapshot()?)?
+        assert disk.len() == 10u64
+        let found = false
+        let other_path = ""
+        let di: u64 = 0u64
+        while di < disk.len() {
+            if disk[di].take == "other" {
+                found = true
+                other_path = disk[di].path.clone()
+            }
+            di += 1u64
+        }
+        assert found
+        assert other_path == "shots/s/frames/other"
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "registered")? == 10u64
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "changes")? == 0u64
+        let _ = tkt_apply(p.clone(), "[{\"op\":\"take.pick\",\"shot\":\"s\",\"take\":\"other\"}]")?
+        let future_sec = (ba_edit.os_unix_ms() / 1000u64).to_i64() + 10i64
+        ba_edit.os_set_mtime_ns(ba_edit.path_join(root, "direct/frame_0001.png"), future_sec, 0u32)?
+        let _ = tkt_sync(p.clone(), true)?
+        let picked_direct = tkt_shot(p.snapshot()?, "s")?
+        assert picked_direct.pick == "direct"
+    }
+}
+
+test "registered_movie_discovery_uses_its_sealed_length_without_decoding" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let _ = tkt_apply(p.clone(), "[{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"clip\",\"media\":{\"available\":[0,90],\"source\":{\"kind\":\"solid\",\"rgb\":[0,0,0]}}},{\"op\":\"clip.set\",\"clip\":{\"id\":\"c\",\"shot\":\"s\",\"at\":[0,20],\"source_in\":40}}]")?
+        let dir = ba_edit.path_join(p.directory(), "shots/s/frames")
+        ba_edit.os_create_dir_all(dir.clone())?
+        tkt_write_str(ba_edit.path_join(dir, "clip.mov"), "unavailable codec")?
+        let disk = discover_takes(p.directory(), p.snapshot()?)?
+        assert disk.len() == 1u64
+        assert disk[0u64].available[0u64] == 0i32 && disk[0u64].available[1u64] == 90i32
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "changes")? == 0u64
+    }
+}
+
+test "resolved_remote_picks_cannot_implicitly_import_local_files" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        tkt_image(ba_edit.path_join(p.directory(), "shots/s/frames/alt/frame_0001.png"), 5u8)?
+        let op = Op.Pick { shot: "s", take: "alt" }
+        let remote = p.clone().for_remote()?
+        let req = std.bytes.of_str("pick")
+        let ops1 = Vec.with_capacity<Op>(1u64)
+        ops1.push(op.clone())
+        let r1: Result<Revision, ba_edit.Error> = try remote.apply_resolved(0u64, "remote", req.view_of(), ops1, { => true })
+        assert r1.is_err()
+        assert p.summary()?.revision == 0u64
+        let ops2 = Vec.with_capacity<Op>(1u64)
+        ops2.push(op.clone())
+        let _ = p.apply(0u64, "local", ops2)?
+        let ops3 = Vec.with_capacity<Op>(1u64)
+        ops3.push(op)
+        let _ = remote.apply_resolved(1u64, "published", req.view_of(), ops3, { => true })?
+        let picked_alt = tkt_shot(p.snapshot()?, "s")?
+        assert picked_alt.pick == "alt"
+    }
+}
+
+test "webp_stills_and_numbered_sequences_are_pinned_losslessly" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let seq = ba_edit.path_join(p.directory(), "shots/s/frames/wipe")
+        let i: i32 = 1i32
+        while i <= 2i32 {
+            let name = "frame_${tkt_pad_i32(i, 4u64)}.webp"
+            tkt_image(ba_edit.path_join(seq, name), (40i32 * i).to_u8())?
+            i += 1i32
+        }
+        let still = ba_edit.path_join(p.directory(), "shots/s/frames/camera/image.webp")
+        tkt_image(still.clone(), 90u8)?
+        assert ba_edit.j_req_str(tkt_render_ok(still.clone(), [])?, "take")? == "camera"
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "registered")? == 1u64
+        let t = p.snapshot()?
+        let wipe = tkt_take(tkt_shot(t.clone(), "s")?, "wipe")?
+        let idx = tkt_raster_index(wipe)?
+        let blobs = tkt_raster_page(p.clone(), idx)?
+        assert blobs.len() == 2u64
+        i = 1i32
+        while i <= 2i32 {
+            let blob = blobs[(i - 1i32).to_u64()].clone()
+            let stored = tkt_read(ba_edit.path_join(p.directory(), blob.path))?
+            let orig_name = "frame_${tkt_pad_i32(i, 4u64)}.webp"
+            let orig = tkt_read(ba_edit.path_join(seq, orig_name))?
+            assert tkt_bytes_eq(stored.view_of(), orig.view_of())
+            i += 1i32
+        }
+        let camera = tkt_take(tkt_shot(t, "s")?, "camera")?
+        let cidx = tkt_raster_index(camera)?
+        let cblobs = tkt_raster_page(p.clone(), cidx)?
+        assert cblobs.len() == 1u64
+        let cstored = tkt_read(ba_edit.path_join(p.directory(), cblobs[0u64].path.clone()))?
+        let corig = tkt_read(still)?
+        assert tkt_bytes_eq(cstored.view_of(), corig.view_of())
+    }
+}
+
+test "exr_disk_takes_preserve_unconverted_bytes" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let seq = ba_edit.path_join(p.directory(), "shots/s/frames/light")
+        let i: i32 = -2i32
+        while i < 2i32 {
+            let val: f32 = 0.25f32 * (i + 2i32).to_f32()
+            let name = "frame_${tkt_pad_i32(i, 4u64)}.exr"
+            tkt_exr(ba_edit.path_join(seq, name), val)?
+            i += 1i32
+        }
+        let still = ba_edit.path_join(p.directory(), "shots/s/frames/plate/lightStill.exr")
+        tkt_exr(still.clone(), 0.4f32)?
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), false)?, "registered")? == 2u64
+        let t = p.snapshot()?
+        let light = tkt_take(tkt_shot(t.clone(), "s")?, "light")?
+        let idx = tkt_raster_index(light.clone())?
+        let blobs = tkt_raster_page(p.clone(), idx)?
+        assert light.available[0u64] == -2i32 && light.available[1u64] == 2i32
+        assert blobs.len() == 4u64
+        i = -2i32
+        while i < 2i32 {
+            let blob = blobs[(i + 2i32).to_u64()].clone()
+            let stored = tkt_read(ba_edit.path_join(p.directory(), blob.path))?
+            let orig_name = "frame_${tkt_pad_i32(i, 4u64)}.exr"
+            let orig = tkt_read(ba_edit.path_join(seq, orig_name))?
+            assert tkt_bytes_eq(stored.view_of(), orig.view_of())
+            i += 1i32
+        }
+        let plate = tkt_take(tkt_shot(t, "s")?, "plate")?
+        let pidx = tkt_raster_index(plate)?
+        let pblobs = tkt_raster_page(p.clone(), pidx)?
+        assert pblobs.len() == 1u64
+        let pstored = tkt_read(ba_edit.path_join(p.directory(), pblobs[0u64].path.clone()))?
+        let porig = tkt_read(still)?
+        assert tkt_bytes_eq(pstored.view_of(), porig.view_of())
+    }
+}
+
+test "raster_index_is_validated_and_source_swaps_rejected" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        tkt_image(ba_edit.path_join(p.directory(), "a.webp"), 30u8)?
+        tkt_image(ba_edit.path_join(p.directory(), "b.webp"), 200u8)?
+        let _ = tkt_apply(p.clone(), "[{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"a\",\"media\":{\"available\":[0,5],\"source\":{\"kind\":\"raster\",\"path\":\"a.webp\",\"first\":0}}}]")?
+        let t = p.snapshot()?
+        let a_take = tkt_take(tkt_shot(t, "s")?, "a")?
+        let index = tkt_raster_index(a_take)?
+        let blobs = tkt_raster_page(p.clone(), index.clone())?
+        assert blobs.len() == 1u64
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        let bads = [
+            "[{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"bad\",\"media\":{\"available\":[0,1],\"source\":{\"kind\":\"raster\",\"path\":\"b.webp\",\"index\":\"${index}\"}}}]",
+            "[{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"bad\",\"media\":{\"available\":[0,1],\"source\":{\"kind\":\"raster_reel\",\"index\":\"${zeros}\"}}}]",
+            "[{\"op\":\"take.add\",\"shot\":\"s\",\"take\":\"bad\",\"media\":{\"available\":[0,1],\"source\":{\"kind\":\"raster\",\"path\":\"../b.webp\"}}}]"
+        ]
+        let bi: u64 = 0u64
+        while bi < bads.len() {
+            let r: Result<std.json.Value, ba_edit.Error> = try tkt_apply(p, bads[bi].clone())
+            assert r.is_err()
+            bi += 1u64
+        }
+        assert p.snapshot()?.revision == 1u64
+    }
+}
+
+test "degraded_delivery_cannot_be_picked_by_sync" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = tkt_tmp("ba-ed-takes-")?
+        defer tkt_cleanup(base.clone())
+        let p = tkt_fixture(base)?
+        let dir = ba_edit.path_join(p.directory(), "shots/hero/frames/stage")
+        tkt_image(ba_edit.path_join(dir.clone(), "frame_0001.png"), 127u8)?
+        ba_edit.mark_delivery(dir.clone(), true)?
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), true)?, "registered")? == 0u64
+        assert !p.snapshot()?.shots.contains("hero")
+        ba_edit.mark_delivery(dir, false)?
+        assert ba_edit.j_req_u64(tkt_sync(p.clone(), true)?, "registered")? == 1u64
+    }
+}

@@ -1,0 +1,407 @@
+namespace ba_core.store
+
+// BSG1's entity editor deliberately has a fixed resource directory. Each
+// evaluated directory starts a new editor epoch. Pins, tombstones and the
+// ordered delta cursor span epochs, including for already connected clients.
+//
+// Pure-Blood owned adaptation: SceneStore is a plain non-linear value holding
+// the MVCC SceneStoreState history, epoch baseline, tombstones, timing map and
+// ordered delta log. Subscriptions carry their cursor by value; callers pass
+// the store into poll/try_recv. History is retained loss-free across epochs
+// unless the caller explicitly calls prune_before with a known live floor.
+
+pub struct SceneStore {
+    pub editor: ba_scene_graph.SceneStoreState
+    pub start: u64
+    pub timing: std.BTreeMap<u64, i32>
+    pub previous: std.BTreeMap<u64, ba_scene_graph.Snapshot>
+    pub deleted: Set<ba_scene_graph.IdKey16>
+    pub log_source: ba_scene_graph.Subscription
+    pub log_entries: std.BTreeMap<u64, ba_scene_graph.RevisionDelta>
+    pub notify_seq: u64
+}
+
+pub struct Subscription {
+    pub subscriber_id: str = ""
+    pub cursor: u64 = 0
+}
+
+pub fn SceneStore.new(snapshot: ba_scene_graph.Snapshot) -> SceneStore {
+    let start = snapshot.revision()
+    let frame = snapshot.root_record().frame
+    let editor = ba_scene_graph.SceneStoreState.new(snapshot)
+    let source = editor.subscribe("core")
+    let timing = std.BTreeMap.new<u64, i32>()
+    timing.insert(start, frame)
+    SceneStore {
+        editor: editor,
+        start: start,
+        timing: timing,
+        previous: std.BTreeMap.new<u64, ba_scene_graph.Snapshot>(),
+        deleted: Set.new<ba_scene_graph.IdKey16>(),
+        log_source: source,
+        log_entries: std.BTreeMap.new<u64, ba_scene_graph.RevisionDelta>(),
+        notify_seq: 0u64,
+    }
+}
+
+pub fn SceneStore.head(store: SceneStore) -> ba_scene_graph.Snapshot {
+    store.editor.head()
+}
+
+pub fn SceneStore.pin(store: SceneStore, revision: u64) -> Option<ba_scene_graph.Snapshot> {
+    if revision < store.start {
+        return store.previous.get_cloned(revision)
+    }
+    store.editor.pin(revision)
+}
+
+pub fn SceneStore.oldest_retained_revision(store: SceneStore) -> u64 {
+    let keys = store.previous.keys_cloned()
+    if keys.len() == 0u64 {
+        return store.start
+    }
+    let first = keys[0u64]
+    if first < store.start {
+        return first
+    }
+    store.start
+}
+
+pub fn SceneStore.since(store: SceneStore, cursor: u64) -> Subscription {
+    let name: str = "since"
+    Subscription {
+        subscriber_id: name,
+        cursor: cursor,
+    }
+}
+
+pub fn SceneStore.subscribe(store: SceneStore, name: str) -> Subscription {
+    let cursor = store.editor.head().revision()
+    Subscription {
+        subscriber_id: name.clone(),
+        cursor: cursor,
+    }
+}
+
+pub fn SceneStore.advance_log(mut store: SceneStore, through: u64) {
+    let source = store.log_source.clone()
+    while source.cursor() < through {
+        let delta_opt = source.try_recv(store.editor)
+        let delta = match delta_opt {
+            .Some(d) => d,
+            .None => break,
+        }
+        let rev = delta.revision
+        store.log_entries.insert(rev, move delta)
+    }
+    store.log_source = source
+}
+
+pub fn SceneStore.touch(mut store: SceneStore, actor: str) -> Result<ba_scene_graph.CommitReceipt, ba_scene_graph.ConflictError> {
+    let base = store.editor.head().revision()
+    let ops = Vec.new<ba_scene_graph.SceneOp>()
+    let request = ba_scene_graph.CommitRequest {
+        base_revision: base,
+        actor_id: actor.clone(),
+        ops: ops,
+    }
+    let receipt = store.editor.commit(request)?
+    store.notify()
+    .Ok(receipt)
+}
+
+pub fn SceneStore.timing(store: SceneStore, revision: u64) -> (u64, i32) {
+    let rows = store.timing.range_cloned(std.Bound<u64>.Unbounded, std.Bound<u64>.Included { value: revision })
+    let pair = rows[rows.len() - 1u64]
+    (pair.0, pair.1)
+}
+
+pub fn SceneStore.commit(mut store: SceneStore, request: ba_scene_graph.CommitRequest) -> Result<ba_scene_graph.CommitReceipt, ba_scene_graph.ConflictError> {
+    let fields = Vec.new<ba_scene_graph.FieldEdit>()
+    store.commit_as(request, ba_scene_graph.ActorRole.Other, fields)
+}
+
+pub fn SceneStore.commit_as(
+    mut store: SceneStore,
+    request: ba_scene_graph.CommitRequest,
+    role: ba_scene_graph.ActorRole,
+    fields: Vec<ba_scene_graph.FieldEdit>,
+) -> Result<ba_scene_graph.CommitReceipt, ba_scene_graph.ConflictError> {
+    let stale = request.base_revision < store.start
+    let conflicts = Vec.new<[u8; 16]>()
+    for op in request.ops {
+        match op {
+            .Put { entity } => {
+                let eid: [u8; 16] = entity.id
+                if stale || store.deleted.contains(ba_scene_graph.id_to_key(eid)) {
+                    conflicts.push(eid)
+                }
+            }
+            .Delete { id } => {
+                if stale {
+                    let did: [u8; 16] = id
+                    conflicts.push(did)
+                }
+            }
+        }
+    }
+    if stale {
+        for edit in fields {
+            conflicts.push(ba_scene_graph.FieldEdit.id(edit))
+        }
+    }
+    if stale || conflicts.len() > 0u64 {
+        let cause: ba_scene_graph.ConflictCause = if stale {
+            ba_scene_graph.ConflictCause.StaleBase
+        } else {
+            ba_scene_graph.ConflictCause.DeletedIdReuse
+        }
+        return .Err(ba_scene_graph.ConflictError {
+            base_revision: request.base_revision,
+            head_revision: store.editor.head().revision(),
+            conflicting_entities: conflicts,
+            cause: cause,
+        })
+    }
+    let receipt = store.editor.commit_as(request, role, fields)?
+    store.notify()
+    .Ok(receipt)
+}
+
+/// Stage expensive evaluation and validation outside the publication lock.
+/// A resource edit reads the whole snapshot; never rebase it across a writer.
+pub fn SceneStore.publish(
+    mut store: SceneStore,
+    base: u64,
+    actor: str,
+    snapshot: ba_scene_graph.Snapshot,
+) -> Result<ba_scene_graph.CommitReceipt, ba_core.Error> {
+    let before = store.head()
+    if before.revision() != base {
+        return .Err(ba_core.err("stale evaluation base ${base}"))
+    }
+    let revision = match ba_core.checked_add_u64(base, 1u64) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("revision exhausted")),
+    }
+    let next = retag(snapshot, revision)?
+    let no_fields: Vec<([u8; 16], str)> = Vec.new<([u8; 16], str)>()
+    let delta = ba_scene_graph.RevisionDelta {
+        actor_role: ba_scene_graph.ActorRole.Other,
+        changed_fields: no_fields.clone(),
+        superseded: no_fields.clone(),
+        revision: revision,
+        parent_revision: base,
+        actor_id: actor.clone(),
+        checkout_from: Option<u64>.None,
+        root: next.root(),
+        added_entities: Vec.new<[u8; 16]>(),
+        modified_entities: Vec.new<[u8; 16]>(),
+        removed_entities: Vec.new<[u8; 16]>(),
+        changed_slabs: next.diff(before),
+    }
+    let old_root = before.root_record()
+    let new_root = next.root_record()
+    let materials_changed = old_root.materials != new_root.materials
+    let bindings_changed = old_root.cameras != new_root.cameras
+        || old_root.lights != new_root.lights
+        || old_root.render != new_root.render
+    let next_entities = ba_core.scene.entities(next)
+    for entity in move next_entities {
+        let eid: [u8; 16] = entity.id
+        match before.entity(eid) {
+            .None => delta.added_entities.push(eid)
+            .Some(old) => {
+                let mesh_changed = entity.geometry != [0u8; 16]
+                    && (materials_changed || !(before.mesh(entity.geometry) == next.mesh(entity.geometry)))
+                if bindings_changed || !(old == entity) || mesh_changed {
+                    delta.modified_entities.push(eid)
+                }
+            }
+        }
+    }
+    let old_entities = ba_core.scene.entities(before)
+    for old in move old_entities {
+        let oid: [u8; 16] = old.id
+        if next.entity(oid).is_none() {
+            delta.removed_entities.push(oid)
+        }
+    }
+    let bytes_written = 0u64
+    for h in delta.changed_slabs {
+        let slab_len = match next.bytes(h) {
+            .Some(bs) => bs.len(),
+            .None => return .Err(ba_core.err("changed slab missing from published snapshot")),
+        }
+        bytes_written = bytes_written + slab_len
+    }
+    let receipt = ba_scene_graph.CommitReceipt {
+        revision: revision,
+        root: next.root(),
+        changed_slabs: delta.changed_slabs.clone(),
+        bytes_written: bytes_written,
+    }
+    let new_editor = ba_scene_graph.SceneStoreState.new(next)
+
+    if store.editor.head().revision() != base {
+        return .Err(ba_core.err("commit raced evaluation at ${base}"))
+    }
+    store.advance_log(base)
+    let old_start = store.start
+    let changes = store.log_entries.range_cloned(
+        std.Bound<u64>.Excluded { value: old_start },
+        std.Bound<u64>.Included { value: base },
+    )
+    for pair in move changes {
+        let change = pair.1
+        for rid in change.removed_entities {
+            let rid_val: [u8; 16] = rid
+            store.deleted.insert(ba_scene_graph.id_to_key(rid_val))
+        }
+    }
+    for id in delta.added_entities {
+        let aid: [u8; 16] = id
+        if store.deleted.contains(ba_scene_graph.id_to_key(aid)) {
+            return .Err(ba_core.err("deleted entity ID reuse"))
+        }
+    }
+    for id in delta.removed_entities {
+        let rid_val: [u8; 16] = id
+        store.deleted.insert(ba_scene_graph.id_to_key(rid_val))
+    }
+    let rev: u64 = old_start
+    while rev <= base {
+        let pinned = match store.editor.pin(rev) {
+            .Some(s) => s,
+            .None => return .Err(ba_core.err("missing pinned revision ${rev}")),
+        }
+        store.previous.insert(rev, move pinned)
+        rev = rev + 1u64
+    }
+    store.log_entries.insert(revision, move delta)
+    store.editor = new_editor
+    store.start = revision
+    let new_source = store.editor.subscribe("core")
+    store.log_source = new_source
+    if old_root.document_id != new_root.document_id
+        || old_root.scene_id != new_root.scene_id
+        || old_root.frame != new_root.frame
+        || actor == "blend.load"
+    {
+        store.timing.insert(revision, new_root.frame)
+    }
+    store.notify()
+    .Ok(receipt)
+}
+
+/// Replace the store head with an already validated snapshot, advancing the
+/// revision exactly like publish. Alias kept for callers that publish staged
+/// resource replacements.
+pub fn SceneStore.replace(
+    mut store: SceneStore,
+    base: u64,
+    actor: str,
+    snapshot: ba_scene_graph.Snapshot,
+) -> Result<ba_scene_graph.CommitReceipt, ba_core.Error> {
+    store.publish(base, actor, snapshot)
+}
+
+pub fn SceneStore.base_revision(store: SceneStore) -> u64 {
+    store.editor.head().revision()
+}
+
+pub fn SceneStore.snapshot(store: SceneStore, revision: u64) -> Option<ba_scene_graph.Snapshot> {
+    store.pin(revision)
+}
+
+pub fn SceneStore.install(mut store: SceneStore, base: u64, snapshot: ba_scene_graph.Snapshot) -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let receipt = store.publish(base, "blend.load", snapshot)?
+    match store.pin(receipt.revision) {
+        .Some(s) => .Ok(s),
+        .None => .Err(ba_core.err("missing imported revision")),
+    }
+}
+
+pub fn SceneStore.prune_before(mut store: SceneStore, keep_from: u64) {
+    let prev_keys = store.previous.keys_cloned()
+    for rev in move prev_keys {
+        if rev < keep_from {
+            let _ = store.previous.remove(rev)
+        }
+    }
+    let log_keys = store.log_entries.keys_cloned()
+    for rev in move log_keys {
+        if rev <= keep_from {
+            let _ = store.log_entries.remove(rev)
+        }
+    }
+    let timing_rows = store.timing.range_cloned(
+        std.Bound<u64>.Unbounded,
+        std.Bound<u64>.Included { value: keep_from },
+    )
+    if timing_rows.len() > 0u64 {
+        let timing_floor = timing_rows[timing_rows.len() - 1u64].0
+        let timing_keys = store.timing.keys_cloned()
+        for rev in move timing_keys {
+            if !(rev > keep_from || rev == timing_floor) {
+                let _ = store.timing.remove(rev)
+            }
+        }
+    }
+}
+
+pub fn SceneStore.notify(mut store: SceneStore) {
+    store.notify_seq = ba_core.wrap_add_u64(store.notify_seq, 1u64)
+}
+
+pub fn SceneStore.notified(store: SceneStore) -> u64 {
+    store.notify_seq
+}
+
+// Retag a validated snapshot in O(1), including its lease descriptor,
+// without replaying scene edits or advancing transient history.
+pub fn retag(snapshot: ba_scene_graph.Snapshot, revision: u64) -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let current = snapshot.revision()
+    if current == revision {
+        return .Ok(snapshot.clone())
+    }
+    if current > revision {
+        return .Err(ba_core.err("snapshot is ahead of target revision"))
+    }
+    match snapshot.with_revision(revision) {
+        .Ok(next) => .Ok(next),
+        .Err(e) => .Err(ba_core.from_bsg(e)),
+    }
+}
+
+pub fn SceneStore.poll(mut store: SceneStore, sub: Subscription) -> Option<ba_scene_graph.RevisionDelta> {
+    let local = Subscription {
+        subscriber_id: sub.subscriber_id.clone(),
+        cursor: sub.cursor,
+    }
+    local.try_recv(mut store)
+}
+
+pub fn Subscription.cursor(sub: Subscription) -> u64 {
+    sub.cursor
+}
+
+pub fn Subscription.subscriber_id(sub: Subscription) -> str {
+    sub.subscriber_id.clone()
+}
+
+/// Single outstanding waiter per cursor. The caller polls until a delta appears.
+pub fn Subscription.try_recv(mut sub: Subscription, mut store: SceneStore) -> Option<ba_scene_graph.RevisionDelta> {
+    if sub.cursor == std.u64.MAX {
+        return .None
+    }
+    let next = sub.cursor + 1u64
+    store.advance_log(next)
+    let change = match store.log_entries.get_cloned(next) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    sub.cursor = next
+    .Some(change)
+}

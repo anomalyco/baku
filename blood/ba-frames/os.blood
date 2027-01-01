@@ -1,0 +1,223 @@
+namespace ba_frames
+
+// OS primitives for pure-Blood ba_frames (frames_os.c). All C entry points are
+// thread-safe; byte results return through FramesOs TLS buffers.
+
+pub const FOS_LOCK_EXCL: u32 = 0u32
+pub const FOS_LOCK_SHARED: u32 = 1u32
+pub const FOS_LOCK_TRY_EXCL: u32 = 2u32
+
+pub const FOS_EXR_RESULT_LEN: u64 = 64u64
+
+pub shareable extern service FramesOs {
+    fn hash_calls_inc() = "ba_frm_hash_calls_inc"
+    fn hash_calls_get() -> u64 = "ba_frm_hash_calls_get"
+    fn hash_calls_set(v: u64) = "ba_frm_hash_calls_set"
+
+    fn lstat_token(path: [u8], @ptr mut out_56: [u8], mut out_len: u64) -> i32 = "ba_frm_lstat_token"
+    fn lock_open(path: [u8], mode: u32) -> i64 = "ba_frm_lock_open"
+    fn lock_close(handle: u64) -> i32 = "ba_frm_lock_close"
+    fn sync_dir(path: [u8]) -> i32 = "ba_frm_sync_dir"
+    fn atomic_write(path: [u8], data: [u8], do_fsync: i32) -> i32 = "ba_frm_atomic_write"
+    fn copy_perms(src: [u8], dst: [u8]) -> i32 = "ba_frm_copy_perms"
+    fn write_temp_in(dir: [u8], data: [u8]) -> i32 = "ba_frm_write_temp_in"
+    fn create_stage_dir(root: [u8]) -> i64 = "ba_frm_create_stage_dir"
+
+    fn set_exr_cb(fp: u64) = "ba_frm_set_exr_cb"
+    fn has_exr_cb() -> i32 = "ba_frm_has_exr_cb"
+    fn call_exr_cb(data: [u8], has_size: i32, w: u32, h: u32) -> i32 = "ba_frm_call_exr_cb"
+
+    fn set_png_enc_cb(fp: u64) = "ba_frm_set_png_enc_cb"
+    fn has_png_enc_cb() -> i32 = "ba_frm_has_png_enc_cb"
+    fn call_png_enc_cb(w: u32, h: u32, channels: u32, data: [u8]) -> i32 = "ba_frm_call_png_enc_cb"
+
+    fn out_len() -> u64 = "ba_frm_out_len"
+    fn out_copy(mut dst: [u8]) -> u64 = "ba_frm_out_copy"
+    fn err_len() -> u64 = "ba_frm_err_len"
+    fn err_copy(mut dst: [u8]) -> u64 = "ba_frm_err_copy"
+}
+
+priv fn fos_out_bytes() -> Vec<u8> needs { FramesOs } {
+    let n = FramesOs.out_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = FramesOs.out_copy(mut buf)
+    buf
+}
+
+priv fn fos_err_bytes() -> Vec<u8> needs { FramesOs } {
+    let n = FramesOs.err_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = FramesOs.err_copy(mut buf)
+    buf
+}
+
+priv fn fos_out_str() -> str needs { FramesOs } {
+    std.Vec.into_str_lossy(fos_out_bytes())
+}
+
+priv fn fos_err_str() -> str needs { FramesOs } {
+    let msg = std.Vec.into_str_lossy(fos_err_bytes())
+    if msg.is_empty() {
+        return "ba_frames os operation failed"
+    }
+    msg
+}
+
+pub fn fos_hash_inc() needs { FramesOs } {
+    FramesOs.hash_calls_inc()
+}
+
+pub fn fos_hash_get() -> u64 needs { FramesOs } {
+    FramesOs.hash_calls_get()
+}
+
+pub fn fos_hash_set(v: u64) needs { FramesOs } {
+    FramesOs.hash_calls_set(v)
+}
+
+pub fn fos_lstat_token(path: str) -> Option<Vec<u8>> needs { FramesOs } {
+    let pb = std.bytes.of_str(path)
+    let out = Vec.filled<u8>(56u64, 0u8)
+    let n = 0u64
+    let rc = FramesOs.lstat_token(pb, mut out, mut n)
+    if rc != 1i32 || n != 56u64 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn fos_lock_open(path: str, mode: u32) -> Result<u64, str> needs { FramesOs } {
+    let pb = std.bytes.of_str(path)
+    let h = FramesOs.lock_open(pb, mode)
+    if h < 0i64 {
+        return .Err(fos_err_str())
+    }
+    .Ok(h.to_u64())
+}
+
+pub fn fos_lock_close(h: u64) needs { FramesOs } {
+    let _ = FramesOs.lock_close(h)
+}
+
+pub fn fos_sync_dir(path: str) -> Result<(), str> needs { FramesOs } {
+    let pb = std.bytes.of_str(path)
+    let rc = FramesOs.sync_dir(pb)
+    if rc != 0i32 {
+        return .Err(fos_err_str())
+    }
+    .Ok(())
+}
+
+pub fn fos_atomic_write(path: str, data: [u8], do_fsync: bool) -> Result<(), str> needs { FramesOs } {
+    let pb = std.bytes.of_str(path)
+    let flag = if do_fsync { 1i32 } else { 0i32 }
+    let rc = FramesOs.atomic_write(pb, data, flag)
+    if rc != 0i32 {
+        return .Err(fos_err_str())
+    }
+    .Ok(())
+}
+
+pub fn fos_copy_perms(src: str, dst: str) -> Result<(), str> needs { FramesOs } {
+    let sb = std.bytes.of_str(src)
+    let db = std.bytes.of_str(dst)
+    let rc = FramesOs.copy_perms(sb, db)
+    if rc != 0i32 {
+        return .Err(fos_err_str())
+    }
+    .Ok(())
+}
+
+pub fn fos_write_temp_in(dir: str, data: [u8]) -> Result<str, str> needs { FramesOs } {
+    let db = std.bytes.of_str(dir)
+    let rc = FramesOs.write_temp_in(db, data)
+    if rc != 0i32 {
+        return .Err(fos_err_str())
+    }
+    .Ok(fos_out_str())
+}
+
+pub fn fos_create_stage_dir(root: str) -> Result<(u64, str), str> needs { FramesOs } {
+    let rb = std.bytes.of_str(root)
+    let h = FramesOs.create_stage_dir(rb)
+    if h <= 0i64 {
+        return .Err(fos_err_str())
+    }
+    .Ok((h.to_u64(), fos_out_str()))
+}
+
+pub fn fos_set_exr_cb(fp: u64) needs { FramesOs } {
+    FramesOs.set_exr_cb(fp)
+}
+
+pub fn fos_has_exr_cb() -> bool needs { FramesOs } {
+    FramesOs.has_exr_cb() != 0i32
+}
+
+pub fn fos_set_png_enc_cb(fp: u64) needs { FramesOs } {
+    FramesOs.set_png_enc_cb(fp)
+}
+
+pub fn fos_has_png_enc_cb() -> bool needs { FramesOs } {
+    FramesOs.has_png_enc_cb() != 0i32
+}
+
+pub fn fos_call_exr(data: [u8], size: Option<[u32; 2]>) -> Result<VerifiedExr, str> needs { FramesOs } {
+    let has_size = if size is .Some(_) { 1i32 } else { 0i32 }
+    let w = if size is .Some(s) { s[0] } else { 0u32 }
+    let h = if size is .Some(s) { s[1] } else { 0u32 }
+    let rc = FramesOs.call_exr_cb(data, has_size, w, h)
+    if rc != 0i32 {
+        return .Err(fos_err_str())
+    }
+    let raw = fos_out_bytes()
+    if raw.len() != FOS_EXR_RESULT_LEN {
+        return .Err("EXR callback returned invalid result length")
+    }
+    let depth = raw[0u64]
+    let alpha = raw[1u64] != 0u8
+    let has_named_layers = raw[2u64] != 0u8
+    let is_blank = raw[3u64] != 0u8
+    let pixels_hex = std.enc.hex_str(raw[4u64..36u64])
+    let width = std.bytes.load_u32_le(raw, 36u64)
+    let height = std.bytes.load_u32_le(raw, 40u64)
+    let mean = std.f32.from_bits(std.bytes.load_u32_le(raw, 44u64))
+    let min_luma = std.f32.from_bits(std.bytes.load_u32_le(raw, 48u64))
+    let max_luma = std.f32.from_bits(std.bytes.load_u32_le(raw, 52u64))
+    let std_luma = std.f32.from_bits(std.bytes.load_u32_le(raw, 56u64))
+    let clipped_pct = std.f32.from_bits(std.bytes.load_u32_le(raw, 60u64))
+    let stats = ImageStats {
+        width: width
+        height: height
+        mean_luma: mean
+        min_luma: min_luma
+        max_luma: max_luma
+        std_luma: std_luma
+        clipped_pct: clipped_pct
+        is_blank: is_blank
+    }
+    .Ok(VerifiedExr {
+        depth: depth
+        alpha: alpha
+        has_named_layers: has_named_layers
+        pixels_hex: pixels_hex
+        stats: stats
+    })
+}
+
+pub fn fos_call_png_enc(w: u32, h: u32, channels: u32, data: [u8]) -> Option<Result<Vec<u8>, str>> needs { FramesOs } {
+    if FramesOs.has_png_enc_cb() == 0i32 {
+        return .None
+    }
+    let rc = FramesOs.call_png_enc_cb(w, h, channels, data)
+    if rc != 0i32 {
+        return .Some(.Err(fos_err_str()))
+    }
+    .Some(.Ok(fos_out_bytes()))
+}

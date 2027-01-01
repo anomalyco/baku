@@ -1,0 +1,1272 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood packed binary codecs for actor bindings (BACT), captured-eval
+// envelopes (BAAF0001), extension provenance (BAEXTM01), and baked secondary
+// motion caches (BSC1 v2). Zero JSON. Port of crates/ba-ffi/src/actor.rs and
+// crates/ba-ffi/src/actor/bake_cache.rs.
+namespace ba_ffi
+
+priv const actor_codecs_BACT_MAGIC: u32 = 0x54434142u32
+priv const actor_codecs_BSC1_MAGIC: u32 = 0x31435342u32
+priv const actor_codecs_BSC1_VERSION: u32 = 2u32
+priv const actor_codecs_BSC1_HEADER: u64 = 40u64
+priv const actor_codecs_PROVENANCE_VERSION: u32 = 1u32
+priv const actor_codecs_BACT_EXTRA_VERSION: u32 = 1u32
+
+priv fn actor_codecs_contains_str(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn actor_codecs_u32_len(n: u64, what: str) -> u32 fails { FfiError } {
+    if n > std.u32.MAX.to_u64() {
+        fail err_invalid("$what exceeds u32")
+    }
+    n.to_u32()
+}
+
+priv fn actor_codecs_has_prefix_at(data: [u8], at: u64, magic: str) -> bool {
+    if at > data.len() || data.len() - at < magic.len() { return false }
+    for i in 0u64..magic.len() {
+        if data[at + i] != magic.byte(i) { return false }
+    }
+    true
+}
+
+priv fn actor_codecs_u64_bytes(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn actor_codecs_bact_has_hidden(b: ActorBinding, name: str) -> bool {
+    for i in 0u64..b.hidden_parts.len() {
+        if b.hidden_parts[i] == name { return true }
+    }
+    false
+}
+
+priv fn actor_codecs_bact_look_value(b: ActorBinding, name: str) -> u64 {
+    for i in 0u64..b.look_overrides.len() {
+        if b.look_overrides[i].0 == name {
+            let raw_len = b.look_overrides[i].1.len()
+            let take_n = if raw_len < 8u64 { raw_len } else { 8u64 }
+            let v: u64 = 0u64
+            for j in 0u64..take_n {
+                v = v | (b.look_overrides[i].1[j].to_u64() << (j * 8u64))
+            }
+            if v == 0u64 && raw_len > 0u64 { return 1u64 }
+            return v
+        }
+    }
+    0u64
+}
+
+pub fn encode_bact_v2(b: ActorBinding) -> Vec<u8> fails { FfiError } {
+    let use_records = !b.part_records.is_empty()
+    let part_count = if use_records { b.part_records.len() } else { b.parts.len() }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_u32_le(actor_codecs_BACT_MAGIC)
+    out.push_u32_le(2u32)
+    out.push_u64_le(b.applied)
+    bin_push_lp_str(mut out, b.ext_id)?
+    let slot = if !b.slot_id.is_empty() { b.slot_id.clone() } else { b.kind.clone() }
+    bin_push_lp_str(mut out, slot)?
+    out.push_u32_le(actor_codecs_u32_len(b.channels.len(), "actor binding channel count")?)
+    for i in 0u64..b.channels.len() {
+        bin_push_lp_str(mut out, b.channels[i].name)?
+        out.push_u32_le(b.channels[i].kind)
+    }
+    out.push_u32_le(actor_codecs_u32_len(part_count, "actor binding part count")?)
+    for i in 0u64..part_count {
+        let name = if use_records { b.part_records[i].name.clone() } else { b.parts[i].0.clone() }
+        let object = if use_records { b.part_records[i].object.clone() } else { name.clone() }
+        let kind = if use_records { b.part_records[i].kind } else { 0u32 }
+        if kind > 1u32 { fail err_invalid("invalid actor part kind $kind") }
+        let points = if use_records { b.part_records[i].points } else { 0u32 }
+        let topology = if use_records { b.part_records[i].topology } else { 0u64 }
+        let extras = if use_records { b.part_records[i].extras } else { 0u64 }
+        bin_push_lp_str(mut out, name)?
+        bin_push_lp_str(mut out, object)?
+        out.push_u32_le(kind)
+        out.push_u32_le(points)
+        out.push_u64_le(topology)
+        out.push_u64_le(extras)
+    }
+    match b.bake_record {
+        .Some(rec) => {
+            out.push_u32_le(1u32)
+            bin_push_lp_str(mut out, rec.path)?
+            out.push_u64_le(rec.key)
+            out.push_u64_le(rec.inputs)
+            bin_push_i32(mut out, rec.first)
+            bin_push_i32(mut out, rec.last)
+        },
+        .None => { out.push_u32_le(0u32) },
+    }
+    out.push_u32_le(actor_codecs_u32_len(part_count, "actor binding hidden part count")?)
+    for i in 0u64..part_count {
+        if use_records {
+            let h = match b.part_records[i].hidden {
+                .Some(v) => if v { 1u8 } else { 0u8 },
+                .None => 2u8,
+            }
+            out.push_byte(h)
+        } else {
+            let name = b.parts[i].0
+            if actor_codecs_bact_has_hidden(b, name) { out.push_byte(1u8) } else { out.push_byte(2u8) }
+        }
+    }
+    out.push_u32_le(actor_codecs_u32_len(part_count, "actor binding look part count")?)
+    for i in 0u64..part_count {
+        if use_records {
+            let look = match b.part_records[i].look {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            out.push_u64_le(look)
+        } else {
+            out.push_u64_le(actor_codecs_bact_look_value(b, b.parts[i].0))
+        }
+    }
+    let del_count = if !b.deleted_records.is_empty() { b.deleted_records.len() } else { b.deleted_parts.len() }
+    out.push_u32_le(actor_codecs_u32_len(del_count, "actor deleted part count")?)
+    for i in 0u64..del_count {
+        if !b.deleted_records.is_empty() {
+            let kind = b.deleted_records[i].1
+            if kind > 1u32 { fail err_invalid("invalid deleted actor part kind $kind") }
+            bin_push_lp_str(mut out, b.deleted_records[i].0)?
+            out.push_u32_le(kind)
+        } else {
+            bin_push_lp_str(mut out, b.deleted_parts[i])?
+            out.push_u32_le(0u32)
+        }
+    }
+    let ah_count = if !b.actor_hidden_records.is_empty() {
+        b.actor_hidden_records.len()
+    } else if b.actor_hidden {
+        part_count
+    } else {
+        0u64
+    }
+    out.push_u32_le(actor_codecs_u32_len(ah_count, "actor hidden record count")?)
+    for i in 0u64..ah_count {
+        if !b.actor_hidden_records.is_empty() {
+            let kind = b.actor_hidden_records[i].1
+            if kind > 1u32 { fail err_invalid("invalid actor hidden part kind $kind") }
+            bin_push_lp_str(mut out, b.actor_hidden_records[i].0)?
+            out.push_u32_le(kind)
+        } else {
+            let name = if use_records { b.part_records[i].name.clone() } else { b.parts[i].0.clone() }
+            let kind = if use_records { b.part_records[i].kind } else { 0u32 }
+            bin_push_lp_str(mut out, name)?
+            out.push_u32_le(kind)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_bact(bytes: [u8]) -> ActorBinding fails { FfiError } {
+    let r = BinReader.new()
+    let magic = r.read_u32(bytes, "actor binding magic")?
+    let version = r.read_u32(bytes, "actor binding version")?
+    if magic != actor_codecs_BACT_MAGIC || version < 1u32 || version > 2u32 {
+        fail err_invalid("unsupported actor binding version $version")
+    }
+    let applied = r.read_u64(bytes, "actor binding applied")?
+    let eval_id = r.read_lp_str(bytes, "actor binding eval id")?
+    let slot_id = r.read_lp_str(bytes, "actor binding slot id")?
+    let out = ActorBinding {
+        entity: "",
+        ext_id: eval_id.clone(),
+        ext_version: "",
+        kind: slot_id.clone(),
+        flags: 0u32,
+        state: Vec.new<u8>(),
+        parts: Vec.new<(str, u32)>(),
+        hidden_parts: Vec.new<str>(),
+        deleted_parts: Vec.new<str>(),
+        look_overrides: Vec.new<(str, Vec<u8>)>(),
+        actor_hidden: false,
+        channels: Vec.new<ActorChannel>(),
+        bake_path: .None,
+        bake_info: .None,
+        last_eval: Vec.new<u8>(),
+        slot_id: slot_id.clone(),
+        applied: applied,
+        part_records: Vec.new<ActorPartRecord>(),
+        deleted_records: Vec.new<(str, u32)>(),
+        actor_hidden_records: Vec.new<(str, u32)>(),
+        bake_record: .None,
+    }
+    let ch_count = r.read_u32(bytes, "actor binding channel count")?.to_u64()
+    if ch_count > r.remaining(bytes) / 8u64 {
+        fail err_invalid("truncated actor binding channels")
+    }
+    let channels = Vec.with_capacity<ActorChannel>(ch_count)
+    for _ in 0u64..ch_count {
+        let name = r.read_lp_str(bytes, "actor binding channel name")?
+        let kind = r.read_u32(bytes, "actor binding channel kind")?
+        channels.push(ActorChannel {
+            name: name,
+            kind: kind,
+            value: Vec.new<f32>(),
+            text: "",
+            keys: Vec.new<ActorChannelKey>(),
+        })
+    }
+    out.channels = channels
+    let p_count = r.read_u32(bytes, "actor binding part count")?.to_u64()
+    if p_count > r.remaining(bytes) / 32u64 {
+        fail err_invalid("truncated actor binding parts")
+    }
+    let records = Vec.with_capacity<ActorPartRecord>(p_count)
+    for _ in 0u64..p_count {
+        let name = r.read_lp_str(bytes, "actor binding part name")?
+        let object = r.read_lp_str(bytes, "actor binding part object")?
+        let kind = r.read_u32(bytes, "actor binding part kind")?
+        if kind > 1u32 { fail err_invalid("invalid actor part kind $kind") }
+        let points = r.read_u32(bytes, "actor binding part points")?
+        let topology = r.read_u64(bytes, "actor binding part topology")?
+        let extras = r.read_u64(bytes, "actor binding part extras")?
+        records.push(ActorPartRecord {
+            name: name,
+            object: object,
+            kind: kind,
+            points: points,
+            topology: topology,
+            extras: extras,
+            hidden: .None,
+            look: .None,
+        })
+    }
+    out.part_records = records
+    if version >= 2u32 {
+        let flag = r.read_u32(bytes, "actor binding bake flag")?
+        if flag == 1u32 {
+            let path = r.read_lp_str(bytes, "actor binding bake path")?
+            let key = r.read_u64(bytes, "actor binding bake key")?
+            let inputs = r.read_u64(bytes, "actor binding bake inputs")?
+            let first = r.read_i32(bytes, "actor binding bake first")?
+            let last = r.read_i32(bytes, "actor binding bake last")?
+            out.bake_record = .Some(ActorBakeRecord { path: path.clone(), key: key, inputs: inputs, first: first, last: last })
+            out.bake_path = .Some(path)
+        } else if flag != 0u32 {
+            fail err_invalid("invalid actor binding bake flag $flag")
+        }
+    }
+    if r.pos < bytes.len() {
+        let n = r.read_u32(bytes, "actor binding hidden count")?.to_u64()
+        if n > r.remaining(bytes) { fail err_invalid("truncated actor binding hidden section") }
+        let hidden = r.read_bytes(bytes, n, "actor binding hidden section")?
+        for i in 0u64..hidden.len() {
+            if i < out.part_records.len() {
+                let h = hidden[i]
+                if h > 2u8 { fail err_invalid("invalid actor part hidden flag $h") }
+                if h < 2u8 { out.part_records[i].hidden = .Some(h == 1u8) }
+            }
+        }
+    }
+    if r.pos < bytes.len() {
+        let n = r.read_u32(bytes, "actor binding look count")?.to_u64()
+        if n > r.remaining(bytes) / 8u64 { fail err_invalid("truncated actor binding look section") }
+        for i in 0u64..n {
+            let look = r.read_u64(bytes, "actor binding look value")?
+            if i < out.part_records.len() && look != 0u64 {
+                out.part_records[i].look = .Some(look)
+            }
+        }
+    }
+    if r.pos < bytes.len() {
+        let n = r.read_u32(bytes, "actor binding deleted count")?.to_u64()
+        if n > r.remaining(bytes) / 8u64 { fail err_invalid("truncated actor binding deleted section") }
+        let deleted = Vec.with_capacity<(str, u32)>(n)
+        for _ in 0u64..n {
+            let name = r.read_lp_str(bytes, "actor binding deleted name")?
+            let kind = r.read_u32(bytes, "actor binding deleted kind")?
+            if kind > 1u32 { fail err_invalid("invalid deleted actor part kind $kind") }
+            deleted.push((name, kind))
+        }
+        out.deleted_records = deleted
+    }
+    if r.pos < bytes.len() {
+        let n = r.read_u32(bytes, "actor binding actor hidden count")?.to_u64()
+        if n > r.remaining(bytes) / 8u64 { fail err_invalid("truncated actor binding actor hidden section") }
+        let ah = Vec.with_capacity<(str, u32)>(n)
+        for _ in 0u64..n {
+            let name = r.read_lp_str(bytes, "actor binding actor hidden name")?
+            let kind = r.read_u32(bytes, "actor binding actor hidden kind")?
+            if kind > 1u32 { fail err_invalid("invalid actor hidden part kind $kind") }
+            ah.push((name, kind))
+        }
+        out.actor_hidden_records = ah
+    }
+    if r.pos != bytes.len() {
+        fail err_invalid("trailing bytes in actor binding")
+    }
+    out.kind = out.slot_id.clone()
+    for i in 0u64..out.part_records.len() {
+        let rec = out.part_records[i].clone()
+        match rec.hidden {
+            .Some(v) => { if v { out.hidden_parts.push(rec.name.clone()) } },
+            .None => {},
+        }
+        match rec.look {
+            .Some(v) => { out.look_overrides.push((rec.name.clone(), actor_codecs_u64_bytes(v))) },
+            .None => {},
+        }
+    }
+    for i in 0u64..out.deleted_records.len() {
+        out.deleted_parts.push(out.deleted_records[i].0.clone())
+    }
+    out.actor_hidden = !out.actor_hidden_records.is_empty()
+    out
+}
+
+pub struct BaafPart {
+    pub kind: u8
+    pub name: str
+    pub points: Vec<[f32; 3]>
+}
+
+pub fn encode_baaf0001_canonical(raw: [u8], parts: [BaafPart]) -> Vec<u8> fails { FfiError } {
+    let raw_len = actor_codecs_u32_len(raw.len(), "BAAF0001 raw payload length")?
+    let count = actor_codecs_u32_len(parts.len(), "BAAF0001 part count")?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("BAAF0001")
+    out.push_u32_le(raw_len)
+    out.push_bytes(raw)
+    out.push_u32_le(count)
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.kind > 1u8 { fail err_invalid("unknown BAAF0001 part kind ${p.kind}") }
+        out.push_byte(p.kind)
+        bin_push_lp_str(mut out, p.name)?
+        out.push_u32_le(actor_codecs_u32_len(p.points.len(), "BAAF0001 point count")?)
+        for j in 0u64..p.points.len() {
+            let pt = p.points[j]
+            if !std.f32.is_finite(pt[0u64]) || !std.f32.is_finite(pt[1u64]) || !std.f32.is_finite(pt[2u64]) {
+                fail err_invalid("BAAF0001 points must be finite")
+            }
+            bin_push_f32(mut out, pt[0u64])
+            bin_push_f32(mut out, pt[1u64])
+            bin_push_f32(mut out, pt[2u64])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_baaf0001_canonical(bytes: [u8]) -> (Vec<u8>, Vec<BaafPart>) fails { FfiError } {
+    if bytes.len() < 8u64 || !actor_codecs_has_prefix_at(bytes, 0u64, "BAAF0001") {
+        fail err_invalid("invalid BAAF0001 magic")
+    }
+    let r = BinReader.new()
+    r.pos = 8u64
+    let raw_len = r.read_u32(bytes, "BAAF0001 raw length")?.to_u64()
+    if raw_len > r.remaining(bytes) {
+        fail err_invalid("truncated BAAF0001 raw payload")
+    }
+    let raw = r.read_bytes(bytes, raw_len, "BAAF0001 raw payload")?
+    let count = r.read_u32(bytes, "BAAF0001 part count")?.to_u64()
+    if count > r.remaining(bytes) / 9u64 {
+        fail err_invalid("truncated BAAF0001 part list")
+    }
+    let parts = Vec.with_capacity<BaafPart>(count)
+    for _ in 0u64..count {
+        let kind = r.read_u8(bytes, "BAAF0001 part kind")?
+        if kind > 1u8 { fail err_invalid("unknown BAAF0001 part kind $kind") }
+        let name = r.read_lp_str(bytes, "BAAF0001 part name")?
+        let n_pts = r.read_u32(bytes, "BAAF0001 point count")?.to_u64()
+        if n_pts > r.remaining(bytes) / 12u64 {
+            fail err_invalid("truncated BAAF0001 points")
+        }
+        let _ = checked_mul_u64(n_pts, 12u64)?
+        let points = Vec.with_capacity<[f32; 3]>(n_pts)
+        for _ in 0u64..n_pts {
+            let x = r.read_f32(bytes, "BAAF0001 point")?
+            let y = r.read_f32(bytes, "BAAF0001 point")?
+            let z = r.read_f32(bytes, "BAAF0001 point")?
+            if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+                fail err_invalid("BAAF0001 points must be finite")
+            }
+            points.push([x, y, z])
+        }
+        parts.push(BaafPart { kind: kind, name: name, points: points })
+    }
+    if r.pos != bytes.len() {
+        fail err_invalid("trailing bytes in BAAF0001 payload")
+    }
+    (raw, parts)
+}
+priv fn actor_codecs_parse_u32_dec(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_u32()
+        if acc > (std.u32.MAX - d) / 10u32 { return .None }
+        acc = acc * 10u32 + d
+    }
+    .Some(acc)
+}
+
+priv fn actor_codecs_sort_dedup_strs(mut items: Vec<str>) -> Vec<str> {
+    items.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() {
+        if i == 0u64 {
+            out.push(items[i].clone())
+        } else if items[i] != items[i - 1u64] {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn actor_codecs_sort_releases(mut items: Vec<(str, str)>) -> Vec<(str, str)> {
+    items.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.with_capacity<(str, str)>(items.len())
+    for i in 0u64..items.len() {
+        out.push((items[i].0.clone(), items[i].1.clone()))
+    }
+    out
+}
+
+pub fn encode_baextm01(items: [ExtensionProvenance]) -> Vec<u8> fails { FfiError } {
+    let sorted = Vec.new<ExtensionProvenance>()
+    for i in 0u64..items.len() {
+        sorted.push(items[i].clone())
+    }
+    sorted.sort_by { a, b =>
+        if a.ext_id < b.ext_id { .Less }
+        else if a.ext_id > b.ext_id { .Greater }
+        else { .Equal }
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("BAEXTM01")
+    out.push_u32_le(actor_codecs_PROVENANCE_VERSION)
+    out.push_u32_le(actor_codecs_u32_len(sorted.len(), "BAEXTM01 entry count")?)
+    for i in 0u64..sorted.len() {
+        let e = sorted[i]
+        bin_push_lp_str(mut out, e.ext_id)?
+        bin_push_lp_str(mut out, e.version)?
+        let raw_evals = Vec.with_capacity<str>(e.eval_ids.len())
+        for j in 0u64..e.eval_ids.len() {
+            raw_evals.push(e.eval_ids[j].clone())
+        }
+        let evals = actor_codecs_sort_dedup_strs(mut raw_evals)
+        out.push_u32_le(actor_codecs_u32_len(evals.len(), "BAEXTM01 eval id count")?)
+        for j in 0u64..evals.len() {
+            bin_push_lp_str(mut out, evals[j])?
+        }
+        bin_push_lp_str(mut out, e.source)?
+        bin_push_lp_str(mut out, e.repository)?
+        bin_push_lp_str(mut out, e.commit)?
+        if e.has_digest {
+            out.push_byte(1u8)
+            out.push_bytes(e.digest)
+        } else {
+            out.push_byte(0u8)
+        }
+        let raw_rels = Vec.with_capacity<(str, str)>(e.releases.len() + 1u64)
+        let has_abi_key: bool = false
+        for j in 0u64..e.releases.len() {
+            if e.releases[j].0 == "abi_version" { has_abi_key = true }
+            raw_rels.push(e.releases[j].clone())
+        }
+        if e.abi_version != 0u32 && !has_abi_key {
+            let av = e.abi_version
+            let abi_text = "$av"
+            raw_rels.push(("abi_version", abi_text))
+        }
+        let rels = actor_codecs_sort_releases(mut raw_rels)
+        out.push_u32_le(actor_codecs_u32_len(rels.len(), "BAEXTM01 release count")?)
+        for j in 0u64..rels.len() {
+            bin_push_lp_str(mut out, rels[j].0)?
+            bin_push_lp_str(mut out, rels[j].1)?
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_baextm01(bytes: [u8]) -> Vec<ExtensionProvenance> fails { FfiError } {
+    if bytes.len() < 8u64 {
+        fail err_invalid("truncated BAEXTM01 header")
+    }
+    if !actor_codecs_has_prefix_at(bytes, 0u64, "BAEXTM01") {
+        fail err_invalid("invalid BAEXTM01 magic")
+    }
+    let r = BinReader.new()
+    r.pos = 8u64
+    let wire_version = r.read_u32(bytes, "BAEXTM01 version")?
+    if wire_version != actor_codecs_PROVENANCE_VERSION {
+        fail err_invalid("unsupported BAEXTM01 version $wire_version")
+    }
+    let count = r.read_u32(bytes, "BAEXTM01 entry count")?.to_u64()
+    if count > r.remaining(bytes) / 29u64 {
+        fail err_invalid("truncated BAEXTM01 entry list")
+    }
+    let out = Vec.with_capacity<ExtensionProvenance>(count)
+    for _ in 0u64..count {
+        let id = r.read_lp_str(bytes, "BAEXTM01 id")?
+        let version = r.read_lp_str(bytes, "BAEXTM01 version")?
+        let eval_count = r.read_u32(bytes, "BAEXTM01 eval count")?.to_u64()
+        if eval_count > r.remaining(bytes) / 4u64 {
+            fail err_invalid("truncated BAEXTM01 eval_ids")
+        }
+        let raw_evals = Vec.with_capacity<str>(eval_count)
+        for _ in 0u64..eval_count {
+            raw_evals.push(r.read_lp_str(bytes, "BAEXTM01 eval id")?)
+        }
+        let eval_ids = actor_codecs_sort_dedup_strs(mut raw_evals)
+        let source = r.read_lp_str(bytes, "BAEXTM01 source")?
+        let repository = r.read_lp_str(bytes, "BAEXTM01 repository")?
+        let commit = r.read_lp_str(bytes, "BAEXTM01 commit")?
+        let flag = r.read_u8(bytes, "BAEXTM01 blake3 flag")?
+        let digest: [u8; 32] = [0u8; 32]
+        let has_digest: bool = false
+        if flag == 1u8 {
+            for i in 0u64..32u64 {
+                digest[i] = r.read_u8(bytes, "BAEXTM01 digest")?
+            }
+            has_digest = true
+        } else if flag != 0u8 {
+            fail err_invalid("invalid BAEXTM01 blake3 flag $flag")
+        }
+        let rel_count = r.read_u32(bytes, "BAEXTM01 release count")?.to_u64()
+        if rel_count > r.remaining(bytes) / 8u64 {
+            fail err_invalid("truncated BAEXTM01 releases")
+        }
+        let raw_rels = Vec.with_capacity<(str, str)>(rel_count)
+        let abi_version: u32 = 0u32
+        for _ in 0u64..rel_count {
+            let key = r.read_lp_str(bytes, "BAEXTM01 release key")?
+            let val = r.read_lp_str(bytes, "BAEXTM01 release value")?
+            if key == "abi_version" {
+                if actor_codecs_parse_u32_dec(val) is .Some(av) {
+                    abi_version = av
+                } else {
+                    raw_rels.push((key, val))
+                }
+            } else {
+                raw_rels.push((key, val))
+            }
+        }
+        let releases = actor_codecs_sort_releases(mut raw_rels)
+        out.push(ExtensionProvenance {
+            ext_id: id,
+            version: version,
+            abi_version: abi_version,
+            digest: digest,
+            has_digest: has_digest,
+            eval_ids: eval_ids,
+            source: source,
+            repository: repository,
+            commit: commit,
+            releases: releases,
+        })
+    }
+    if r.pos != bytes.len() {
+        fail err_invalid("trailing bytes in BAEXTM01")
+    }
+    out
+}
+@derive(Copy)
+pub struct Baextm01Codec {}
+
+impl ProvenanceCodec for Baextm01Codec {
+    fn encode_provenance(c: Self, items: [ExtensionProvenance]) -> Vec<u8> fails { FfiError } {
+        let _ = c
+        encode_baextm01(items)?
+    }
+    fn decode_provenance(c: Self, bytes: [u8]) -> Vec<ExtensionProvenance> fails { FfiError } {
+        let _ = c
+        decode_baextm01(bytes)?
+    }
+}
+
+pub fn bound_entities(s: SceneState) -> Vec<str> {
+    let out = Vec.with_capacity<str>(s.actors.len())
+    for i in 0u64..s.actors.len() {
+        out.push(s.actors[i].entity.clone())
+    }
+    out
+}
+
+priv fn actor_codecs_find_provenance(list: [ExtensionProvenance], ext_id: str) -> Option<ExtensionProvenance> {
+    for i in 0u64..list.len() {
+        if list[i].ext_id == ext_id {
+            return .Some(list[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn actor_codecs_binding_version(actors: [ActorBinding], ext_id: str) -> str {
+    for i in 0u64..actors.len() {
+        if actors[i].ext_id == ext_id {
+            return actors[i].ext_version.clone()
+        }
+    }
+    ""
+}
+
+pub fn required_extensions(s: SceneState) -> Vec<ExtensionProvenance> fails { FfiError } {
+    let _ = actor_codecs_u32_len(s.actors.len(), "scene actor count")?
+    let ids = Vec.new<str>()
+    for i in 0u64..s.actors.len() {
+        let eid = s.actors[i].ext_id
+        if eid.is_empty() { continue }
+        if !actor_codecs_contains_str(ids, eid) { ids.push(eid.clone()) }
+    }
+    let out = Vec.with_capacity<ExtensionProvenance>(ids.len())
+    for i in 0u64..ids.len() {
+        let eid = ids[i]
+        if actor_codecs_find_provenance(s.extensions, eid) is .Some(p) {
+            out.push(p)
+        } else {
+            let ver = actor_codecs_binding_version(s.actors, eid)
+            out.push(ExtensionProvenance {
+                ext_id: eid.clone(),
+                version: ver,
+                abi_version: BA_HOST_ABI_VERSION,
+                digest: [0u8; 32],
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.ext_id < b.ext_id { .Less }
+        else if a.ext_id > b.ext_id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn actor_codecs_prov_equal(a: ExtensionProvenance, b: ExtensionProvenance) -> bool {
+    if a.ext_id != b.ext_id { return false }
+    if a.version != b.version { return false }
+    if a.abi_version != b.abi_version { return false }
+    if a.has_digest != b.has_digest { return false }
+    if a.has_digest {
+        for i in 0u64..32u64 {
+            if a.digest[i] != b.digest[i] { return false }
+        }
+    }
+    if a.source != b.source { return false }
+    if a.repository != b.repository { return false }
+    if a.commit != b.commit { return false }
+    let ae = Vec.with_capacity<str>(a.eval_ids.len())
+    for i in 0u64..a.eval_ids.len() {
+        ae.push(a.eval_ids[i].clone())
+    }
+    let be = Vec.with_capacity<str>(b.eval_ids.len())
+    for i in 0u64..b.eval_ids.len() {
+        be.push(b.eval_ids[i].clone())
+    }
+    let asrt = actor_codecs_sort_dedup_strs(mut ae)
+    let bsrt = actor_codecs_sort_dedup_strs(mut be)
+    if asrt.len() != bsrt.len() { return false }
+    for i in 0u64..asrt.len() {
+        if asrt[i] != bsrt[i] { return false }
+    }
+    let ar = Vec.with_capacity<(str, str)>(a.releases.len())
+    for i in 0u64..a.releases.len() {
+        ar.push(a.releases[i].clone())
+    }
+    let br = Vec.with_capacity<(str, str)>(b.releases.len())
+    for i in 0u64..b.releases.len() {
+        br.push(b.releases[i].clone())
+    }
+    let asr = actor_codecs_sort_releases(mut ar)
+    let bsr = actor_codecs_sort_releases(mut br)
+    if asr.len() != bsr.len() { return false }
+    for i in 0u64..asr.len() {
+        if asr[i].0 != bsr[i].0 || asr[i].1 != bsr[i].1 { return false }
+    }
+    true
+}
+
+pub fn record_scene_extensions(mut s: SceneState) fails { FfiError } {
+    let reqs = required_extensions(s)?
+    if reqs.is_empty() { return }
+    let same = if reqs.len() == s.extensions.len() {
+        let eq = for i in 0u64..reqs.len() {
+            if !actor_codecs_prov_equal(reqs[i], s.extensions[i]) { break false }
+        } else { true }
+        eq
+    } else {
+        false
+    }
+    if same { return }
+    s.extensions = reqs
+    s.edited = true
+}
+
+priv fn actor_codecs_target_triple() -> str {
+    let os_name = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    let arch_name = match std.os.host_arch_raw() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "aarch64",
+        .None => "unknown",
+    }
+    "$os_name-$arch_name"
+}
+
+pub fn verify_bound_evaluators(s: SceneState, loaded: [ExtInfo]) fails { FfiError } {
+    let missing = Vec.new<(str, str)>()
+    for i in 0u64..s.actors.len() {
+        let entity = s.actors[i].entity.clone()
+        let eval_id = s.actors[i].ext_id.clone()
+        let found = for j in 0u64..loaded.len() {
+            if loaded[j].id == eval_id && loaded[j].loaded { break true }
+        } else { false }
+        if !found {
+            missing.push((entity, eval_id))
+        }
+    }
+    if missing.is_empty() { return }
+    let target = actor_codecs_target_triple()
+    let msg = std.bytes.Bytes.with_capacity(256u64)
+    msg.push_str("missing required native extension(s) on worker target '$target' (refusing to render stale/unbound actor geometry):")
+    for i in 0u64..missing.len() {
+        let entity = missing[i].0
+        let eval_id = missing[i].1
+        let ext_id = eval_id
+        let line = "\n  - actor '$entity' requires evaluator '$eval_id' (extension '$ext_id'): evaluator '$eval_id' is not loaded: install its extension or unbind the actor"
+        let fix = "\n    fix: ba farm ext add $ext_id --source <path|url> --target $target (or --ext-source $ext_id=<path|url>)"
+        msg.push_str(line)
+        msg.push_str(fix)
+    }
+    let text = msg.to_str() ?? "missing required native extension(s)"
+    fail err_invalid(text)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bsc1Header {
+    pub key: u64
+    pub first: i32
+    pub frames: u32
+    pub frame_floats: u32
+    pub parts: u32
+    pub data_start: u64
+}
+
+pub fn Bsc1Header.new(key: u64, first: i32, frames: u32, frame_floats: u32, parts: u32) -> Bsc1Header {
+    Bsc1Header {
+        key: key,
+        first: first,
+        frames: frames,
+        frame_floats: frame_floats,
+        parts: parts,
+        data_start: 40u64,
+    }
+}
+
+pub enum Bsc1PartKind {
+    Mesh,
+    Strands {
+        offsets: Vec<u32>,
+        guides: u32,
+        keys: u32,
+        weights: Vec<[(u32, f32); 3]>,
+    },
+    Rod {
+        closed: bool,
+        offsets: Vec<u32>,
+    },
+    Body,
+    Bound {
+        rod_part: u32,
+        strand: u32,
+        link_s: Vec<f32>,
+    },
+}
+
+pub struct Bsc1Part {
+    pub name: str
+    pub points: u32
+    pub topology: u64
+    pub kind: Bsc1PartKind,
+}
+
+pub struct Bsc1Cache {
+    pub header: Bsc1Header,
+    pub parts: Vec<Bsc1Part>,
+    pub data: Vec<f32>,
+}
+
+priv fn actor_codecs_bsc1_part_floats(p: Bsc1Part) -> u32 fails { FfiError } {
+    match p.kind.clone() {
+        .Mesh => {
+            let f = checked_mul_u64(p.points.to_u64(), 3u64)?
+            if f > std.u32.MAX.to_u64() {
+                fail err_invalid("BSC1 mesh float count overflow")
+            }
+            f.to_u32()
+        },
+        .Strands { offsets, guides, keys, weights } => {
+            if offsets.len() == 0u64 {
+                fail err_invalid("BSC1 strand map has no offsets")
+            }
+            if offsets.len() != weights.len() + 1u64 {
+                fail err_invalid("BSC1 strand offsets do not match weights")
+            }
+            if offsets[0u64] != 0u32 {
+                fail err_invalid("BSC1 strand offsets must start at 0")
+            }
+            for i in 0u64..(offsets.len() - 1u64) {
+                let a = offsets[i].to_u64()
+                let b = offsets[i + 1u64].to_u64()
+                if b < a + 2u64 {
+                    fail err_invalid("BSC1 strand segments must have at least two points")
+                }
+            }
+            if offsets[offsets.len() - 1u64] != p.points {
+                fail err_invalid("BSC1 strand offsets must end at the point count")
+            }
+            if keys < 2u32 {
+                fail err_invalid("BSC1 strands need at least two keys")
+            }
+            let f = checked_mul_u64(checked_mul_u64(guides.to_u64(), keys.to_u64())?, 3u64)?
+            if f > std.u32.MAX.to_u64() {
+                fail err_invalid("BSC1 strand float count overflow")
+            }
+            for i in 0u64..weights.len() {
+                let triple = weights[i]
+                for k in 0u64..3u64 {
+                    if triple[k].0 >= guides {
+                        fail err_invalid("BSC1 strand guide index out of range")
+                    }
+                }
+            }
+            f.to_u32()
+        },
+        .Rod { closed, offsets } => {
+            let _ = closed
+            if offsets.len() == 0u64 {
+                fail err_invalid("BSC1 rod has no offsets")
+            }
+            if offsets[0u64] != 0u32 {
+                fail err_invalid("BSC1 rod offsets must start at 0")
+            }
+            for i in 0u64..(offsets.len() - 1u64) {
+                let a = offsets[i].to_u64()
+                let b = offsets[i + 1u64].to_u64()
+                if b < a + 2u64 {
+                    fail err_invalid("BSC1 rod segments must have at least two points")
+                }
+            }
+            if offsets[offsets.len() - 1u64] != p.points {
+                fail err_invalid("BSC1 rod offsets must end at the point count")
+            }
+            let f = checked_mul_u64(p.points.to_u64(), 7u64)?
+            if f > std.u32.MAX.to_u64() {
+                fail err_invalid("BSC1 rod float count overflow")
+            }
+            f.to_u32()
+        },
+        .Body => 7u32,
+        .Bound { rod_part, strand, link_s } => {
+            let _ = rod_part
+            let _ = strand
+            if link_s.len() != p.points.to_u64() {
+                fail err_invalid("BSC1 bound link_s does not match the point count")
+            }
+            for i in 0u64..link_s.len() {
+                if !std.f32.is_finite(link_s[i]) {
+                    fail err_invalid("BSC1 bound link_s must be finite")
+                }
+            }
+            0u32
+        },
+    }
+}
+
+priv fn actor_codecs_bsc1_refs(parts: [Bsc1Part]) fails { FfiError } {
+    for i in 0u64..parts.len() {
+        match parts[i].kind.clone() {
+            .Bound { rod_part, strand, .. } => {
+                if rod_part.to_u64() >= parts.len() {
+                    fail err_invalid("BSC1 bound part references missing rod part")
+                }
+                match parts[rod_part.to_u64()].kind.clone() {
+                    .Rod { offsets, .. } => {
+                        if strand.to_u64() + 1u64 >= offsets.len() {
+                            fail err_invalid("BSC1 bound strand index out of range")
+                        }
+                    },
+                    .Mesh | .Strands { .. } | .Body | .Bound { .. } => {
+                        fail err_invalid("BSC1 bound part must reference a rod part")
+                    },
+                }
+            },
+            .Mesh | .Strands { .. } | .Rod { .. } | .Body => {},
+        }
+    }
+}
+
+pub fn encode_bsc1_v2(cache: Bsc1Cache) -> Vec<u8> fails { FfiError } {
+    if cache.header.frames == 0u32 {
+        fail err_invalid("BSC1 has no frames")
+    }
+    let total: u64 = 0u64
+    for i in 0u64..cache.parts.len() {
+        let f = actor_codecs_bsc1_part_floats(cache.parts[i])?
+        total = checked_add_u64(total, f.to_u64())?
+    }
+    if total > std.u32.MAX.to_u64() {
+        fail err_invalid("BSC1 frame float count overflow")
+    }
+    let frame_floats = total.to_u32()
+    if cache.header.frame_floats != 0u32 && cache.header.frame_floats != frame_floats {
+        fail err_invalid("BSC1 header frame_floats does not match its parts")
+    }
+    let pcount = actor_codecs_u32_len(cache.parts.len(), "BSC1 part count")?
+    if cache.header.parts != 0u32 && cache.header.parts != pcount {
+        fail err_invalid("BSC1 header part count does not match its parts")
+    }
+    let total_floats = checked_mul_u64(cache.header.frames.to_u64(), frame_floats.to_u64())?
+    let data_bytes = checked_mul_u64(total_floats, 4u64)?
+    if cache.data.len() != total_floats {
+        fail err_invalid("BSC1 data length does not match its frames")
+    }
+    for i in 0u64..cache.data.len() {
+        if !std.f32.is_finite(cache.data[i]) {
+            fail err_invalid("BSC1 contains a non-finite float")
+        }
+    }
+    actor_codecs_bsc1_refs(cache.parts)?
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..cache.parts.len() {
+        let p = cache.parts[i]
+        let floats = actor_codecs_bsc1_part_floats(p)?
+        let code: u32 = match p.kind.clone() {
+            .Mesh => 0u32,
+            .Strands { .. } => 1u32,
+            .Rod { .. } => 2u32,
+            .Body => 3u32,
+            .Bound { .. } => 4u32,
+        }
+        body.push_u32_le(code)
+        body.push_u32_le(p.points)
+        body.push_u64_le(p.topology)
+        body.push_u32_le(floats)
+        body.push_u32_le(actor_codecs_u32_len(p.name.len(), "BSC1 part name length")?)
+        body.push_str(p.name)
+        match p.kind.clone() {
+            .Mesh | .Body => {},
+            .Strands { offsets, guides, keys, weights } => {
+                body.push_u32_le(actor_codecs_u32_len(weights.len(), "BSC1 strand count")?)
+                for j in 0u64..offsets.len() {
+                    body.push_u32_le(offsets[j])
+                }
+                body.push_u32_le(guides)
+                body.push_u32_le(keys)
+                for j in 0u64..weights.len() {
+                    let triple = weights[j]
+                    for k in 0u64..3u64 {
+                        body.push_u32_le(triple[k].0)
+                        bin_push_f32(mut body, triple[k].1)
+                    }
+                }
+            },
+            .Rod { closed, offsets } => {
+                if closed {
+                    body.push_u32_le(1u32)
+                } else {
+                    body.push_u32_le(0u32)
+                }
+                body.push_u32_le(actor_codecs_u32_len(offsets.len() - 1u64, "BSC1 rod strand count")?)
+                for j in 0u64..offsets.len() {
+                    body.push_u32_le(offsets[j])
+                }
+            },
+            .Bound { rod_part, strand, link_s } => {
+                body.push_u32_le(rod_part)
+                body.push_u32_le(strand)
+                for j in 0u64..link_s.len() {
+                    bin_push_f32(mut body, link_s[j])
+                }
+            },
+        }
+    }
+    let data_start = checked_add_u64(actor_codecs_BSC1_HEADER, body.len())?
+    let cap = checked_add_u64(data_start, data_bytes)?
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_u32_le(actor_codecs_BSC1_MAGIC)
+    out.push_u32_le(actor_codecs_BSC1_VERSION)
+    out.push_u64_le(cache.header.key)
+    bin_push_i32(mut out, cache.header.first)
+    out.push_u32_le(cache.header.frames)
+    out.push_u32_le(frame_floats)
+    out.push_u32_le(pcount)
+    out.push_u64_le(data_start)
+    out.push_bytes(body.view_of())
+    for i in 0u64..cache.data.len() {
+        bin_push_f32(mut out, cache.data[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_bsc1_v2(bytes: [u8]) -> Bsc1Cache fails { FfiError } {
+    if bytes.len() < actor_codecs_BSC1_HEADER {
+        fail err_invalid("truncated BSC1 header")
+    }
+    let h = BinReader.new()
+    let magic = h.read_u32(bytes, "BSC1 header")?
+    if magic != actor_codecs_BSC1_MAGIC {
+        fail err_invalid("invalid BSC1 magic")
+    }
+    let version = h.read_u32(bytes, "BSC1 header")?
+    if version != actor_codecs_BSC1_VERSION {
+        fail err_invalid("unsupported BSC1 version $version")
+    }
+    let key = h.read_u64(bytes, "BSC1 header")?
+    let first = h.read_i32(bytes, "BSC1 header")?
+    let frames = h.read_u32(bytes, "BSC1 header")?
+    let frame_floats = h.read_u32(bytes, "BSC1 header")?
+    let pcount = h.read_u32(bytes, "BSC1 header")?
+    let data_start = h.read_u64(bytes, "BSC1 header")?
+    if data_start < actor_codecs_BSC1_HEADER || data_start > bytes.len() {
+        fail err_invalid("BSC1 header data_start is out of range")
+    }
+    if frames == 0u32 {
+        fail err_invalid("BSC1 has no frames")
+    }
+    if pcount.to_u64() > (data_start - actor_codecs_BSC1_HEADER) / 24u64 {
+        fail err_invalid("truncated BSC1 part table")
+    }
+    let body = bytes[actor_codecs_BSC1_HEADER..data_start]
+    let r = BinReader.new()
+    let parts = Vec.with_capacity<Bsc1Part>(pcount.to_u64())
+    for _ in 0u32..pcount {
+        if r.remaining(body) < 24u64 {
+            fail err_invalid("truncated BSC1 part table")
+        }
+        let code = r.read_u32(body, "BSC1 part kind")?
+        let points = r.read_u32(body, "BSC1 part points")?
+        let topology = r.read_u64(body, "BSC1 part topology")?
+        let wire_floats = r.read_u32(body, "BSC1 part floats")?
+        let name_len = r.read_u32(body, "BSC1 part name length")?.to_u64()
+        let raw_name = r.read_bytes(body, name_len, "BSC1 part name")?
+        let name = match (try std.text.from_utf8(raw_name)) {
+            .Ok(s) => s,
+            .Err(_) => fail err_invalid("invalid UTF-8 part name in BSC1"),
+        }
+        let kind = match code {
+            0u32 => {
+                if points.to_u64() * 3u64 != wire_floats.to_u64() {
+                    fail err_invalid("BSC1 mesh float count does not match points")
+                }
+                Bsc1PartKind.Mesh
+            },
+            1u32 => {
+                let strands = r.read_u32(body, "BSC1 strands")?.to_u64()
+                let min_bytes = checked_add_u64(checked_mul_u64(strands, 28u64)?, 12u64)?
+                if min_bytes > r.remaining(body) {
+                    fail err_invalid("truncated BSC1 strand map")
+                }
+                let offsets = Vec.with_capacity<u32>(strands + 1u64)
+                for _ in 0u64..(strands + 1u64) {
+                    offsets.push(r.read_u32(body, "BSC1 strand offset")?)
+                }
+                let guides = r.read_u32(body, "BSC1 strand guides")?
+                let keys = r.read_u32(body, "BSC1 strand keys")?
+                let weights = Vec.with_capacity<[(u32, f32); 3]>(strands)
+                for _ in 0u64..strands {
+                    let g0 = r.read_u32(body, "BSC1 strand guide")?
+                    let w0 = r.read_f32(body, "BSC1 strand weight")?
+                    let g1 = r.read_u32(body, "BSC1 strand guide")?
+                    let w1 = r.read_f32(body, "BSC1 strand weight")?
+                    let g2 = r.read_u32(body, "BSC1 strand guide")?
+                    let w2 = r.read_f32(body, "BSC1 strand weight")?
+                    weights.push([(g0, w0), (g1, w1), (g2, w2)])
+                }
+                Bsc1PartKind.Strands {
+                    offsets: offsets,
+                    guides: guides,
+                    keys: keys,
+                    weights: weights,
+                }
+            },
+            2u32 => {
+                let closed = r.read_u32(body, "BSC1 rod closed")? != 0u32
+                let rods = r.read_u32(body, "BSC1 rod strands")?.to_u64()
+                let off_count = rods + 1u64
+                if off_count > r.remaining(body) / 4u64 {
+                    fail err_invalid("truncated BSC1 rod offsets")
+                }
+                let offsets = Vec.with_capacity<u32>(off_count)
+                for _ in 0u64..off_count {
+                    offsets.push(r.read_u32(body, "BSC1 rod offset")?)
+                }
+                Bsc1PartKind.Rod { closed: closed, offsets: offsets }
+            },
+            3u32 => {
+                if wire_floats != 7u32 {
+                    fail err_invalid("BSC1 body part must have seven floats")
+                }
+                Bsc1PartKind.Body
+            },
+            4u32 => {
+                if wire_floats != 0u32 {
+                    fail err_invalid("BSC1 bound part must have no floats")
+                }
+                let rod_part = r.read_u32(body, "BSC1 bound rod part")?
+                let strand = r.read_u32(body, "BSC1 bound strand")?
+                let n_s = points.to_u64()
+                if n_s > r.remaining(body) / 4u64 {
+                    fail err_invalid("truncated BSC1 bound link_s")
+                }
+                let link_s = Vec.with_capacity<f32>(n_s)
+                for _ in 0u64..n_s {
+                    link_s.push(r.read_f32(body, "BSC1 bound link_s")?)
+                }
+                Bsc1PartKind.Bound { rod_part: rod_part, strand: strand, link_s: link_s }
+            },
+            _ => fail err_invalid("unknown BSC1 part kind $code"),
+        }
+        let part = Bsc1Part { name: name, points: points, topology: topology, kind: kind }
+        let computed = actor_codecs_bsc1_part_floats(part)?
+        if computed != wire_floats {
+            fail err_invalid("BSC1 part float count mismatch")
+        }
+        parts.push(part)
+    }
+    if r.pos != body.len() {
+        fail err_invalid("BSC1 part table has trailing bytes")
+    }
+    actor_codecs_bsc1_refs(parts)?
+    let total: u64 = 0u64
+    for i in 0u64..parts.len() {
+        let f = actor_codecs_bsc1_part_floats(parts[i])?
+        total = checked_add_u64(total, f.to_u64())?
+    }
+    if total != frame_floats.to_u64() {
+        fail err_invalid("BSC1 frame_floats does not match its parts")
+    }
+    let total_floats = checked_mul_u64(frames.to_u64(), total)?
+    let expected_bytes = checked_mul_u64(total_floats, 4u64)?
+    if bytes.len() - data_start != expected_bytes {
+        fail err_invalid("BSC1 file is incomplete")
+    }
+    let data = Vec.with_capacity<f32>(total_floats)
+    let dr = BinReader.new()
+    dr.pos = data_start
+    for _ in 0u64..total_floats {
+        let v = dr.read_f32(bytes, "BSC1 data")?
+        if !std.f32.is_finite(v) {
+            fail err_invalid("BSC1 contains a non-finite float")
+        }
+        data.push(v)
+    }
+    Bsc1Cache {
+        header: Bsc1Header {
+            key: key,
+            first: first,
+            frames: frames,
+            frame_floats: frame_floats,
+            parts: pcount,
+            data_start: data_start,
+        },
+        parts: parts,
+        data: data,
+    }
+}
+
+priv fn actor_codecs_bsc1_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { return std.u64.MAX }
+    a * b
+}
+
+priv fn actor_codecs_bsc1_stride(p: Bsc1Part) -> u64 {
+    match p.kind.clone() {
+        .Mesh => actor_codecs_bsc1_sat_mul(p.points.to_u64(), 3u64),
+        .Strands { guides, keys, .. } => {
+            actor_codecs_bsc1_sat_mul(actor_codecs_bsc1_sat_mul(guides.to_u64(), keys.to_u64()), 3u64)
+        },
+        .Rod { .. } => actor_codecs_bsc1_sat_mul(p.points.to_u64(), 7u64),
+        .Body => 7u64,
+        .Bound { .. } => 0u64,
+    }
+}
+
+pub fn sample_bsc1_v2_frame(cache: Bsc1Cache, frame: f32) -> Vec<f32> {
+    let header = cache.header
+    if header.frames == 0u32 {
+        return Vec.new<f32>()
+    }
+    let ff = header.frame_floats.to_u64()
+    let total = header.frames.to_u64() * ff
+    if cache.data.len() != total {
+        return Vec.new<f32>()
+    }
+    let last = header.frames - 1u32
+    let offset = frame - header.first.to_f32()
+    let at = if std.f32.is_nan(offset) {
+        0.0f32
+    } else {
+        std.f32.clamp(offset, 0.0f32, last.to_f32())
+    }
+    let base_val = std.f32.floor(at)
+    let index = base_val.to_u32()
+    let blend = at - base_val
+    let a = Vec.with_capacity<f32>(ff)
+    let base = index.to_u64() * ff
+    for i in 0u64..ff {
+        a.push(cache.data[base + i])
+    }
+    if blend > 0.0f32 && index + 1u32 < header.frames {
+        let b = Vec.with_capacity<f32>(ff)
+        let base_b = (index.to_u64() + 1u64) * ff
+        for i in 0u64..ff {
+            b.push(cache.data[base_b + i])
+        }
+        let off: u64 = 0u64
+        for pi in 0u64..cache.parts.len() {
+            let len = actor_codecs_bsc1_stride(cache.parts[pi])
+            match cache.parts[pi].kind.clone() {
+                .Mesh | .Strands { .. } => {
+                    for i in off..off + len {
+                        a[i] = a[i] + (b[i] - a[i]) * blend
+                    }
+                },
+                .Rod { .. } | .Body => {
+                    let chunks = len / 7u64
+                    for ci in 0u64..chunks {
+                        let c = off + ci * 7u64
+                        for k in 0u64..3u64 {
+                            a[c + k] = a[c + k] + (b[c + k] - a[c + k]) * blend
+                        }
+                        let qa = Quat.from_xyzw([a[c + 3u64], a[c + 4u64], a[c + 5u64], a[c + 6u64]]).normalize()
+                        let qb = Quat.from_xyzw([b[c + 3u64], b[c + 4u64], b[c + 5u64], b[c + 6u64]]).normalize()
+                        let q = Quat.slerp(qa, qb, blend)
+                        a[c + 3u64] = q.x
+                        a[c + 4u64] = q.y
+                        a[c + 5u64] = q.z
+                        a[c + 6u64] = q.w
+                    }
+                },
+                .Bound { .. } => {},
+            }
+            off += len
+        }
+    }
+    a
+}

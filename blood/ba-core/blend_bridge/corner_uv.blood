@@ -1,0 +1,2224 @@
+//! Carry face-varying UVs alongside the evaluator's shared vertices. Splitting
+//! the cage on attribute seams would introduce open edges in Solidify/Bevel.
+namespace ba_core.blend_bridge.corner_uv
+
+// Blood has no array-length const generics. The generic Rust routines are
+// exposed for the concrete widths used by the evaluator:
+//   remap, remap_modifier_uvs, remap_corners2, remap_corners_uv, remap_points,
+//   remap_points2, remap_faces, remap_faces2   use [f32; 2]
+//   remap_corners, remap_corners4, remap_points4, remap_faces4   use [f32; 4]
+
+@derive(Copy, Eq, Hash)
+priv struct CuFvKey4 {
+    v: u32
+    x: u32
+    y: u32
+    z: u32
+    w: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CuGridKey {
+    x: i64
+    y: i64
+    z: i64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CuVec4Bits {
+    x: u32
+    y: u32
+    z: u32
+    w: u32
+}
+
+@derive(Copy)
+priv struct CuEdgeInfo {
+    cnt: u32
+    bal: i32
+}
+
+@derive(Copy)
+priv struct CuEdgeUv4 {
+    a: [f32; 4]
+    b: [f32; 4]
+}
+
+@derive(Copy)
+priv struct CuFvEdge {
+    a: u32
+    b: u32
+    f0: u32
+    f1: u32
+    face_count: u32
+    first_forward: bool
+    flipped: bool
+    sharp_3d: bool
+}
+
+priv fn cu_lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+priv fn cu_add4(mut a: [f32; 4], b: [f32; 4], scale: f32) {
+    a[0] = a[0] + b[0] * scale
+    a[1] = a[1] + b[1] * scale
+    a[2] = a[2] + b[2] * scale
+    a[3] = a[3] + b[3] * scale
+}
+
+priv fn cu_avg4(face: [[f32; 4]]) -> [f32; 4] {
+    let denom = face.len().to_f32()
+    let s0 = 0.0f32
+    let s1 = 0.0f32
+    let s2 = 0.0f32
+    let s3 = 0.0f32
+    let i = 0u64
+    while i < face.len() {
+        s0 += face[i][0]
+        s1 += face[i][1]
+        s2 += face[i][2]
+        s3 += face[i][3]
+        i += 1u64
+    }
+    [s0 / denom, s1 / denom, s2 / denom, s3 / denom]
+}
+
+priv fn cu_to4_2(uv: [[f32; 2]]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(uv.len())
+    let i = 0u64
+    while i < uv.len() {
+        out.push([uv[i][0], uv[i][1], 0.0f32, 0.0f32])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cu_from4_2(vals: [[f32; 4]]) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        out.push([vals[i][0], vals[i][1]])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cu_all_finite4(vals: [[f32; 4]]) -> bool {
+    let i = 0u64
+    while i < vals.len() {
+        let v = vals[i]
+        if !(std.f32.is_finite(v[0])
+            && std.f32.is_finite(v[1])
+            && std.f32.is_finite(v[2])
+            && std.f32.is_finite(v[3])) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cu_edge_key(a: u32, b: u32) -> ba_core.U32Pair {
+    if a < b {
+        ba_core.U32Pair { a: a, b: b }
+    } else {
+        ba_core.U32Pair { a: b, b: a }
+    }
+}
+
+priv fn cu_starts_with_u32(a: [u32], b: [u32]) -> bool {
+    if a.len() < b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cu_powi(base: f32, exp: i32) -> f32 {
+    if exp == 0i32 {
+        return 1.0f32
+    }
+    let neg = exp < 0i32
+    let n: u32 = if neg {
+        std.i32.unsigned_abs(exp)
+    } else {
+        exp.to_u32()
+    }
+    let result = 1.0f32
+    let e = n
+    let b = if neg { 1.0f32 / base } else { base }
+    while e > 0u32 {
+        if (e & 1u32) != 0u32 {
+            result = result * b
+        }
+        e = e >> 1u32
+        b = b * b
+    }
+    result
+}
+
+/// Both topologies have already been checked by the modifier engine.
+pub fn remap(op: ba_core.geonodes.Modifier, before: ba_core.geonodes.Mesh, after: ba_core.geonodes.Mesh, uv: [[f32; 2]]) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    remap_corners_uv(op, before, after, uv, Option<(u8, u32)>.None)
+}
+
+/// Remap face-corner UVs from a modifier input mesh to its output mesh.
+pub fn remap_modifier_uvs(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 2]]
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    remap(op, before, after, uv)
+}
+
+pub fn remap_corners(op: ba_core.geonodes.Modifier, before: ba_core.geonodes.Mesh, after: ba_core.geonodes.Mesh, uv: [[f32; 4]]) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    cu_remap_corners4(op, before, after, uv, Option<(u8, u32)>.None)
+}
+
+pub fn remap_corners4(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]],
+    subsurf_uv: Option<(u8, u32)>
+) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    cu_remap_corners4(op, before, after, uv, subsurf_uv)
+}
+
+pub fn remap_corners2(op: ba_core.geonodes.Modifier, before: ba_core.geonodes.Mesh, after: ba_core.geonodes.Mesh, uv: [[f32; 2]]) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    remap_corners_uv(op, before, after, uv, Option<(u8, u32)>.None)
+}
+
+pub fn remap_corners_uv(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 2]],
+    subsurf_uv: Option<(u8, u32)>
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    let uv4 = cu_to4_2(uv)
+    let out4 = cu_remap_corners4(op, before, after, uv4, subsurf_uv)?
+    return .Ok(cu_from4_2(out4.view_of()))
+}
+
+priv fn cu_remap_corners4(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]],
+    subsurf_uv: Option<(u8, u32)>
+) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    let src = before.topology
+    let dst = after.topology
+    ba_core.ensure(uv.len() == src.indices.len(), "invalid UV domain")?
+    let out = Vec.with_capacity<[f32; 4]>(dst.indices.len())
+    match op {
+        .Array(a) => {
+            cu_remap_array_op(true, a, Option<ba_core.geonodes.Mirror>.None, before, after, uv, src, dst, mut out)?
+        }
+        .Mirror(m) => {
+            if m.bisect {
+                return ba_core.bail("bisected UV domain")
+            }
+            let dummy = ba_core.geonodes.Array {
+                count: 1u32
+                constant: math.Vec3.ZERO
+                relative: math.Vec3.ZERO
+                object: math.Mat4.IDENTITY
+                merge: Option<f32>.None
+            }
+            cu_remap_array_op(false, dummy, .Some(m), before, after, uv, src, dst, mut out)?
+        }
+        .Solidify(_) => {
+            cu_remap_solidify(mut out, before, after, uv, src, dst)?
+        }
+        .Subsurf(s) => {
+            cu_remap_subsurf(mut out, s, before, uv, subsurf_uv)?
+        }
+        .Bevel(b) => {
+            if b.mode != ba_core.geonodes.BevelMode.Edges {
+                return ba_core.bail("unsupported corner transfer")
+            }
+            cu_remap_bevel(mut out, b.segments, before, after, uv, src, dst)?
+        }
+        .Displace(_) => {
+            let i = 0u64
+            while i < uv.len() {
+                out.push(uv[i])
+                i += 1u64
+            }
+        }
+        _ => {
+            return ba_core.bail("unsupported corner transfer")
+        }
+    }
+    ba_core.ensure(
+        out.len() == dst.indices.len() && cu_all_finite4(out.view_of()),
+        "invalid evaluated UV domain"
+    )?
+    .Ok(out)
+}
+
+priv fn cu_remap_array_op(
+    is_array: bool,
+    a: ba_core.geonodes.Array,
+    m_opt: Option<ba_core.geonodes.Mirror>,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]],
+    src: ba_core.geonodes.Topology,
+    dst: ba_core.geonodes.Topology,
+    mut out: Vec<[f32; 4]>
+) -> Result<(), ba_core.Error> {
+    let _ = after
+    let copies: u64 = 0u64
+    let mirror: bool = false
+    let flip: bool = false
+    if is_array {
+        copies = a.count.to_u64()
+        mirror = false
+        flip = math.Mat4.determinant(a.object) < 0.0f32
+    } else {
+        let m = match m_opt {
+            .Some(mm) => mm
+            .None => return ba_core.bail("bisected UV domain")
+        }
+        let cnt = 0u64
+        let ai = 0u64
+        while ai < 3u64 {
+            if m.axes[ai] {
+                cnt += 1u64
+            }
+            ai += 1u64
+        }
+        copies = 1u64 << cnt
+        mirror = true
+        flip = false
+    }
+    let same = match ba_core.checked_mul_u64(src.indices.len(), copies) {
+        .Some(v) => v == dst.indices.len()
+        .None => false
+    }
+    if !same {
+        // Neither planner reorders faces during welding. Replay its
+        // corner mapping only if a collapsed face actually lost loops.
+        let values = if is_array {
+            let vals = welded_array4(a, before, uv)?
+            vals.0
+        } else {
+            let m = match m_opt {
+                .Some(mm) => mm
+                .None => return ba_core.bail("bisected UV domain")
+            }
+            let vals = welded_mirror4(m, before, uv)?
+            vals.0
+        }
+        ba_core.ensure(values.len() == dst.indices.len(), "weld changed face domain")?
+        let i = 0u64
+        while i < values.len() {
+            out.push(values[i])
+            i += 1u64
+        }
+    } else {
+        let merge_none = if is_array {
+            a.merge is .None
+        } else {
+            match m_opt {
+                .Some(mm) => mm.merge is .None
+                .None => false
+            }
+        }
+        if merge_none {
+            ba_core.ensure(
+                cu_starts_with_u32(dst.indices.view_of(), src.indices.view_of()),
+                "changed source topology"
+            )?
+        }
+        let ci = 0u64
+        while ci < copies {
+            let rev = (mirror && (ci.popcount() % 2u64) == 1u64)
+                || (flip && (ci % 2u64) == 1u64)
+            if rev {
+                let fc = src.face_count()
+                let fi = 0u64
+                while fi < fc {
+                    let start = src.face_offsets[fi].to_u64()
+                    let end = src.face_offsets[fi + 1u64].to_u64()
+                    let k = end
+                    while k > start {
+                        out.push(uv[k - 1u64])
+                        k -= 1u64
+                    }
+                    fi += 1u64
+                }
+            } else {
+                let i = 0u64
+                while i < uv.len() {
+                    out.push(uv[i])
+                    i += 1u64
+                }
+            }
+            ci += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn cu_remap_solidify(
+    mut out: Vec<[f32; 4]>,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]],
+    src: ba_core.geonodes.Topology,
+    dst: ba_core.geonodes.Topology
+) -> Result<(), ba_core.Error> {
+    let _ = before
+    let _ = after
+    let i = 0u64
+    while i < uv.len() {
+        out.push(uv[i])
+        i += 1u64
+    }
+    let fc = src.face_count()
+    let fi = 0u64
+    while fi < fc {
+        let start = src.face_offsets[fi].to_u64()
+        let end = src.face_offsets[fi + 1u64].to_u64()
+        let k = end
+        while k > start {
+            out.push(uv[k - 1u64])
+            k -= 1u64
+        }
+        fi += 1u64
+    }
+    if out.len() < dst.indices.len() {
+        // Each rim quad starts and ends on the outer layer. Look up
+        // the oriented edge so the UV comes from its owning face.
+        let edges = Map.new<ba_core.U32Pair, CuEdgeUv4>()
+        let fi2 = 0u64
+        while fi2 < fc {
+            let face = src.face(fi2)
+            let start = src.face_offsets[fi2].to_u64()
+            let m = face.len()
+            let i2 = 0u64
+            while i2 < m {
+                let j = (i2 + 1u64) % m
+                let va = uv[start + i2]
+                let vb = uv[start + j]
+                edges.insert(
+                    ba_core.U32Pair { a: face[i2], b: face[j] },
+                    CuEdgeUv4 { a: va, b: vb }
+                )
+                i2 += 1u64
+            }
+            fi2 += 1u64
+        }
+        let rim_start = 2u64 * fc
+        let dfc = dst.face_count()
+        let dfi = rim_start
+        while dfi < dfc {
+            let face = dst.face(dfi)
+            ba_core.ensure(face.len() == 4u64, "invalid solidify rim")?
+            let key = ba_core.U32Pair { a: face[0u64], b: face[3u64] }
+            let pair = match edges.lookup(key) {
+                .Some(v) => v
+                .None => return ba_core.bail("unmapped rim")
+            }
+            out.push(pair.a)
+            out.push(pair.a)
+            out.push(pair.b)
+            out.push(pair.b)
+            dfi += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn cu_subdivide_face(face: [[f32; 4]], mut next: Vec<[f32; 4]>) {
+    let center = cu_avg4(face)
+    let m = face.len()
+    let i = 0u64
+    while i < m {
+        let p = face[i]
+        next.push(p)
+        next.push(cu_lerp4(p, face[(i + 1u64) % m], 0.5f32))
+        next.push(center)
+        next.push(cu_lerp4(p, face[(i + m - 1u64) % m], 0.5f32))
+        i += 1u64
+    }
+}
+
+priv fn cu_subsurf_bilinear(before: ba_core.geonodes.Mesh, levels: u32, uv: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let values = uv.to_vec()
+    let level = 0u32
+    while level < levels {
+        let next = Vec.with_capacity<[f32; 4]>(values.len() * 4u64)
+        if level == 0u32 {
+            let src = before.topology
+            let fc = src.face_count()
+            let fi = 0u64
+            while fi < fc {
+                let start = src.face_offsets[fi].to_u64()
+                let end = src.face_offsets[fi + 1u64].to_u64()
+                let face = values.view_of()[start..end]
+                cu_subdivide_face(face, mut next)
+                fi += 1u64
+            }
+        } else {
+            let q = 0u64
+            while q + 4u64 <= values.len() {
+                let face = values.view_of()[q..q + 4u64]
+                cu_subdivide_face(face, mut next)
+                q += 4u64
+            }
+        }
+        values = next
+        level += 1u32
+    }
+    values
+}
+
+priv fn cu_remap_subsurf(
+    mut out: Vec<[f32; 4]>,
+    s: ba_core.geonodes.Subsurf,
+    before: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]],
+    subsurf_uv: Option<(u8, u32)>
+) -> Result<(), ba_core.Error> {
+    let use_fvar = match subsurf_uv {
+        .Some(pair) => !s.simple && s.levels > 0u32 && pair.0 >= 1u8 && pair.0 <= 5u8
+        .None => false
+    }
+    if use_fvar {
+        match subsurf_uv {
+            .Some(pair) => {
+                let v = subsurf_fvar4(before, s.levels, pair.0, pair.1, uv)?
+                let i = 0u64
+                while i < v.len() {
+                    out.push(v[i])
+                    i += 1u64
+                }
+            }
+            .None => {}
+        }
+    } else {
+        let v = cu_subsurf_bilinear(before, s.levels, uv)
+        let i = 0u64
+        while i < v.len() {
+            out.push(v[i])
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn cu_remap_bevel(
+    mut out: Vec<[f32; 4]>,
+    segments: u32,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]],
+    src: ba_core.geonodes.Topology,
+    dst: ba_core.geonodes.Topology
+) -> Result<(), ba_core.Error> {
+    let _ = before
+    // The first vertices are the inset face corners. Each following
+    // strip runs from the original face's edge to its twin. Read
+    // endpoints from the emitted quads, without rebuilding adjacency.
+    let vertices = uv.to_vec()
+    ba_core.ensure(
+        vertices.len() <= after.vertex_count() && segments > 0u32,
+        "invalid inset"
+    )?
+    while vertices.len() < after.vertex_count() {
+        vertices.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    let next_fi = src.face_count()
+    let dfc = dst.face_count()
+    let strip = Vec.with_capacity<[u32; 4]>(segments.to_u64())
+    let faces_total = uv.len() / 2u64
+    let f_iter = 0u64
+    while f_iter < faces_total {
+        strip.clear()
+        let si = 0u32
+        while si < segments {
+            if next_fi >= dfc {
+                return ba_core.bail("missing bevel strip")
+            }
+            let quad_face = dst.face(next_fi)
+            ba_core.ensure(quad_face.len() == 4u64, "invalid bevel strip")?
+            let quad: [u32; 4] = [quad_face[0u64], quad_face[1u64], quad_face[2u64], quad_face[3u64]]
+            strip.push(quad)
+            si += 1u32
+            next_fi += 1u64
+        }
+        if strip.len() == 0u64 {
+            return ba_core.bail("empty bevel strip")
+        }
+        let first = strip[0u64]
+        let last = strip[strip.len() - 1u64]
+        let pairs: [[u64; 2]; 2] = [[1u64, 2u64], [0u64, 3u64]]
+        let pi = 0u64
+        while pi < 2u64 {
+            let a = pairs[pi][0u64].to_u32()
+            let b = pairs[pi][1u64].to_u32()
+            let a_idx = first[a.to_u64()].to_u64()
+            let b_idx = last[b.to_u64()].to_u64()
+            if a_idx >= uv.len() {
+                return ba_core.bail("missing bevel start")
+            }
+            if b_idx >= uv.len() {
+                return ba_core.bail("missing bevel end")
+            }
+            let start = uv[a_idx]
+            let end = uv[b_idx]
+            let qi = 1u64
+            while qi < strip.len() {
+                let quad = strip[qi]
+                let t = qi.to_f32() / segments.to_f32()
+                vertices[quad[a.to_u64()].to_u64()] = cu_lerp4(start, end, t)
+                qi += 1u64
+            }
+            pi += 1u64
+        }
+        f_iter += 1u64
+    }
+    let i = 0u64
+    while i < dst.indices.len() {
+        out.push(vertices[dst.indices[i].to_u64()])
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// OpenSubdiv Catmull-Clark Face-Varying UV subdivision (FVarLinearInterpolation
+/// mapped from Blender's eSubsurfUVSmooth 1..=5) evaluated to the limit surface.
+priv fn subsurf_fvar4(
+    before: ba_core.geonodes.Mesh,
+    levels: u32,
+    uv_smooth: u8,
+    quality: u32,
+    uv: [[f32; 4]]
+) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    let src = before.topology
+    let n_corners = src.indices.len()
+    if n_corners == 0u64 {
+        return .Ok(Vec.new<[f32; 4]>())
+    }
+
+    // 3D edge manifoldness: an FVar edge is smooth only if its underlying 3D
+    // edge is also shared by two oppositely-oriented faces.
+    let edge3d_info = Map.new<ba_core.U32Pair, CuEdgeInfo>()
+    let fc = src.face_count()
+    let fi = 0u64
+    while fi < fc {
+        let face = src.face(fi)
+        let m = face.len()
+        let i = 0u64
+        while i < m {
+            let a = face[i]
+            let b = face[(i + 1u64) % m]
+            let key = cu_edge_key(a, b)
+            let prev = match edge3d_info.lookup(key) {
+                .Some(v) => v
+                .None => CuEdgeInfo { cnt: 0u32, bal: 0i32 }
+            }
+            let dbal: i32 = if a < b { 1i32 } else { -1i32 }
+            edge3d_info.insert(
+                key,
+                CuEdgeInfo { cnt: prev.cnt + 1u32, bal: prev.bal + dbal }
+            )
+            i += 1u64
+        }
+        fi += 1u64
+    }
+
+    // Build initial FVar control cage welded by (3D vertex, exact UV bits).
+    let fvar_lookup = Map.new<CuFvKey4, u32>()
+    let cur_vals = Vec.new<[f32; 4]>()
+    let fvar_v3d = Vec.new<u32>()
+    let v3d_charts = Map.new<u32, u32>()
+    let cur_indices = Vec.with_capacity<u32>(n_corners)
+    let c = 0u64
+    while c < src.indices.len() {
+        let v3d = src.indices[c]
+        let val = uv[c]
+        let b0 = if val[0] == 0.0f32 { 0.0f32.to_bits() } else { val[0].to_bits() }
+        let b1 = if val[1] == 0.0f32 { 0.0f32.to_bits() } else { val[1].to_bits() }
+        let b2 = if val[2] == 0.0f32 { 0.0f32.to_bits() } else { val[2].to_bits() }
+        let b3 = if val[3] == 0.0f32 { 0.0f32.to_bits() } else { val[3].to_bits() }
+        let fkey = CuFvKey4 { v: v3d, x: b0, y: b1, z: b2, w: b3 }
+        let fv = match fvar_lookup.lookup(fkey) {
+            .Some(v) => v
+            .None => {
+                let id = cur_vals.len().to_u32()
+                cur_vals.push(val)
+                fvar_v3d.push(v3d)
+                let prev = match v3d_charts.lookup(v3d) {
+                    .Some(v) => v
+                    .None => 0u32
+                }
+                v3d_charts.insert(v3d, prev + 1u32)
+                fvar_lookup.insert(fkey, id)
+                id
+            }
+        }
+        cur_indices.push(fv)
+        c += 1u64
+    }
+    let orig_fv = cur_vals.len()
+    let orig_vals = cur_vals.clone()
+    let cur_offsets = src.face_offsets.clone()
+
+    // Pin disconnected fans (bow-ties) and, for uv_smooth in 2..=3, 3D vertices
+    // where >= 3 UV charts meet (junctions / darts).
+    let pins = Vec.filled<bool>(orig_fv, false)
+    {
+        let parent = Vec.with_capacity<u64>(n_corners)
+        let pi = 0u64
+        while pi < n_corners {
+            parent.push(pi)
+            pi += 1u64
+        }
+        let halves = Map.new<ba_core.U32Pair, u64>()
+        let fo = 0u64
+        while fo + 1u64 < cur_offsets.len() {
+            let start = cur_offsets[fo].to_u64()
+            let end = cur_offsets[fo + 1u64].to_u64()
+            let m = end - start
+            let i = 0u64
+            while i < m {
+                let v = cur_indices[start + i]
+                let neighbors: [u32; 2] = [
+                    cur_indices[start + (i + m - 1u64) % m],
+                    cur_indices[start + (i + 1u64) % m],
+                ]
+                let ni = 0u64
+                while ni < 2u64 {
+                    let w = neighbors[ni]
+                    let key = ba_core.U32Pair { a: v, b: w }
+                    match halves.lookup(key) {
+                        .Some(other) => {
+                            let ra = cu_root(mut parent, start + i)
+                            let rb = cu_root(mut parent, other)
+                            parent[ra] = rb
+                        }
+                        .None => {
+                            halves.insert(key, start + i)
+                        }
+                    }
+                    ni += 1u64
+                }
+                i += 1u64
+            }
+            fo += 1u64
+        }
+        let seen = Vec.with_capacity<Option<u64>>(orig_fv)
+        let si = 0u64
+        while si < orig_fv {
+            seen.push(Option<u64>.None)
+            si += 1u64
+        }
+        let ci = 0u64
+        while ci < cur_indices.len() {
+            let fv = cur_indices[ci].to_u64()
+            let comp = cu_root(mut parent, ci)
+            let old = seen[fv]
+            seen[fv] = .Some(comp)
+            if old is .Some(o) {
+                if o != comp {
+                    pins[fv] = true
+                }
+            }
+            ci += 1u64
+        }
+    }
+    if uv_smooth == 2u8 || uv_smooth == 3u8 {
+        let fv = 0u64
+        while fv < fvar_v3d.len() {
+            let v3d = fvar_v3d[fv]
+            let cnt = match v3d_charts.lookup(v3d) {
+                .Some(v) => v
+                .None => 0u32
+            }
+            if cnt >= 3u32 {
+                pins[fv] = true
+            }
+            fv += 1u64
+        }
+    }
+
+    let level = 0u32
+    while level < levels {
+        let cur_v = cur_vals.len()
+        let f_count = std.u64.saturating_sub(cur_offsets.len(), 1u64)
+        let edge_map = Map.new<ba_core.U32Pair, u32>()
+        let edges = Vec.new<CuFvEdge>()
+        let fo = 0u64
+        let fi = 0u64
+        while fo + 1u64 < cur_offsets.len() {
+            let start = cur_offsets[fo].to_u64()
+            let end = cur_offsets[fo + 1u64].to_u64()
+            let m = end - start
+            let fi_u = fi.to_u32()
+            let i = 0u64
+            while i < m {
+                let a = cur_indices[start + i]
+                let b = cur_indices[start + (i + 1u64) % m]
+                let key = cu_edge_key(a, b)
+                let ei = match edge_map.lookup(key) {
+                    .Some(v) => v
+                    .None => {
+                        let id = edges.len().to_u32()
+                        let sharp_3d = if level == 0u32 {
+                            let k3 = cu_edge_key(
+                                fvar_v3d[key.a.to_u64()],
+                                fvar_v3d[key.b.to_u64()]
+                            )
+                            match edge3d_info.lookup(k3) {
+                                .Some(inf) => !(inf.cnt == 2u32 && inf.bal == 0i32)
+                                .None => true
+                            }
+                        } else {
+                            false
+                        }
+                        edges.push(CuFvEdge {
+                            a: key.a
+                            b: key.b
+                            f0: std.u32.MAX
+                            f1: std.u32.MAX
+                            face_count: 0u32
+                            first_forward: a < b
+                            flipped: false
+                            sharp_3d: sharp_3d
+                        })
+                        edge_map.insert(key, id)
+                        id
+                    }
+                }
+                let ed = edges[ei.to_u64()]
+                if ed.face_count == 0u32 {
+                    edges[ei.to_u64()].f0 = fi_u
+                } else if ed.face_count == 1u32 {
+                    edges[ei.to_u64()].f1 = fi_u
+                    edges[ei.to_u64()].flipped = ed.first_forward == (a < b)
+                }
+                edges[ei.to_u64()].face_count = ed.face_count + 1u32
+                i += 1u64
+            }
+            fo += 1u64
+            fi += 1u64
+        }
+
+        let e_count = edges.len()
+        let face_pts = Vec.with_capacity<[f32; 4]>(f_count)
+        let fo2 = 0u64
+        while fo2 + 1u64 < cur_offsets.len() {
+            let start = cur_offsets[fo2].to_u64()
+            let end = cur_offsets[fo2 + 1u64].to_u64()
+            let acc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let j = start
+            while j < end {
+                cu_add4(mut acc, cur_vals[cur_indices[j].to_u64()], 1.0f32)
+                j += 1u64
+            }
+            let inv = 1.0f32 / (end - start).to_f32()
+            acc[0] = acc[0] * inv
+            acc[1] = acc[1] * inv
+            acc[2] = acc[2] * inv
+            acc[3] = acc[3] * inv
+            face_pts.push(acc)
+            fo2 += 1u64
+        }
+
+        let edge_pts = Vec.with_capacity<[f32; 4]>(e_count)
+        let ei2 = 0u64
+        while ei2 < e_count {
+            let ed = edges[ei2]
+            let smooth_edge = ed.face_count == 2u32 && !ed.flipped && !ed.sharp_3d
+            if smooth_edge {
+                let acc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                cu_add4(mut acc, cur_vals[ed.a.to_u64()], 0.25f32)
+                cu_add4(mut acc, cur_vals[ed.b.to_u64()], 0.25f32)
+                cu_add4(mut acc, face_pts[ed.f0.to_u64()], 0.25f32)
+                cu_add4(mut acc, face_pts[ed.f1.to_u64()], 0.25f32)
+                edge_pts.push(acc)
+            } else {
+                edge_pts.push(cu_lerp4(
+                    cur_vals[ed.a.to_u64()],
+                    cur_vals[ed.b.to_u64()],
+                    0.5f32
+                ))
+            }
+            ei2 += 1u64
+        }
+
+        let vert_edges = Vec.with_capacity<Vec<u32>>(cur_v)
+        let ve = 0u64
+        while ve < cur_v {
+            vert_edges.push(Vec.new<u32>())
+            ve += 1u64
+        }
+        let ei3 = 0u64
+        while ei3 < e_count {
+            let ed = edges[ei3]
+            vert_edges[ed.a.to_u64()].push(ei3.to_u32())
+            vert_edges[ed.b.to_u64()].push(ei3.to_u32())
+            ei3 += 1u64
+        }
+        let vert_faces = Vec.with_capacity<Vec<u32>>(cur_v)
+        let vf = 0u64
+        while vf < cur_v {
+            vert_faces.push(Vec.new<u32>())
+            vf += 1u64
+        }
+        let fo3 = 0u64
+        let fi3 = 0u64
+        while fo3 + 1u64 < cur_offsets.len() {
+            let start = cur_offsets[fo3].to_u64()
+            let end = cur_offsets[fo3 + 1u64].to_u64()
+            let j = start
+            while j < end {
+                let fv = cur_indices[j].to_u64()
+                vert_faces[fv].push(fi3.to_u32())
+                j += 1u64
+            }
+            fo3 += 1u64
+            fi3 += 1u64
+        }
+
+        let next_vals = Vec.with_capacity<[f32; 4]>(cur_v + e_count + f_count)
+        let vi = 0u64
+        while vi < cur_v {
+            let p = cur_vals[vi]
+            if vi < pins.len() && pins[vi] {
+                next_vals.push(p)
+                vi += 1u64
+                continue
+            }
+            let inc_e = vert_edges[vi]
+            let inc_f = vert_faces[vi]
+            if inc_e.len() == 0u64 || inc_f.len() == 0u64 {
+                next_vals.push(p)
+                vi += 1u64
+                continue
+            }
+            let boundary = Vec.new<u32>()
+            let non_manifold = 0u64
+            let eii = 0u64
+            while eii < inc_e.len() {
+                let ed = edges[inc_e[eii].to_u64()]
+                let nm = ed.face_count > 2u32 || ed.flipped || ed.sharp_3d
+                if nm {
+                    non_manifold += 1u64
+                }
+                if ed.face_count != 2u32 || ed.flipped || ed.sharp_3d {
+                    boundary.push(if ed.a == vi.to_u32() { ed.b } else { ed.a })
+                }
+                eii += 1u64
+            }
+            if boundary.len() > 0u64 {
+                if uv_smooth == 4u8
+                    || (uv_smooth != 5u8 && inc_f.len() == 1u64)
+                    || boundary.len() != 2u64
+                    || non_manifold == 1u64 {
+                    next_vals.push(p)
+                } else {
+                    let acc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    cu_add4(mut acc, p, 0.75f32)
+                    cu_add4(mut acc, cur_vals[boundary[0u64].to_u64()], 0.125f32)
+                    cu_add4(mut acc, cur_vals[boundary[1u64].to_u64()], 0.125f32)
+                    next_vals.push(acc)
+                }
+            } else {
+                let n_e = inc_e.len().to_f32()
+                let n_f = inc_f.len().to_f32()
+                let acc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                cu_add4(mut acc, p, (n_e - 2.0f32) / n_e)
+                let wf = 1.0f32 / (n_e * n_f)
+                let fii = 0u64
+                while fii < inc_f.len() {
+                    cu_add4(mut acc, face_pts[inc_f[fii].to_u64()], wf)
+                    fii += 1u64
+                }
+                let we = 1.0f32 / (n_e * n_e)
+                let eii2 = 0u64
+                while eii2 < inc_e.len() {
+                    let ed = edges[inc_e[eii2].to_u64()]
+                    let nbr = if ed.a == vi.to_u32() { ed.b } else { ed.a }
+                    cu_add4(mut acc, cur_vals[nbr.to_u64()], we)
+                    eii2 += 1u64
+                }
+                next_vals.push(acc)
+            }
+            vi += 1u64
+        }
+        let ep = 0u64
+        while ep < edge_pts.len() {
+            next_vals.push(edge_pts[ep])
+            ep += 1u64
+        }
+        let fp = 0u64
+        while fp < face_pts.len() {
+            next_vals.push(face_pts[fp])
+            fp += 1u64
+        }
+
+        let cur_v_u = cur_v.to_u32()
+        let e_count_u = e_count.to_u32()
+        let next_indices = Vec.with_capacity<u32>(cur_indices.len() * 4u64)
+        let next_offsets = Vec.with_capacity<u32>(cur_indices.len() + 1u64)
+        next_offsets.push(0u32)
+        let fo4 = 0u64
+        let fi4 = 0u64
+        while fo4 + 1u64 < cur_offsets.len() {
+            let start = cur_offsets[fo4].to_u64()
+            let end = cur_offsets[fo4 + 1u64].to_u64()
+            let m = end - start
+            let fp_u = cur_v_u + e_count_u + fi4.to_u32()
+            let i = 0u64
+            while i < m {
+                let v = cur_indices[start + i]
+                let en = edge_map.lookup(cu_edge_key(v, cur_indices[start + (i + 1u64) % m]))
+                let epv = edge_map.lookup(cu_edge_key(cur_indices[start + (i + m - 1u64) % m], v))
+                let e_next = match en {
+                    .Some(x) => x
+                    .None => 0u32
+                }
+                let e_prev = match epv {
+                    .Some(x) => x
+                    .None => 0u32
+                }
+                next_indices.push(v)
+                next_indices.push(cur_v_u + e_next)
+                next_indices.push(fp_u)
+                next_indices.push(cur_v_u + e_prev)
+                next_offsets.push(next_indices.len().to_u32())
+                i += 1u64
+            }
+            fo4 += 1u64
+            fi4 += 1u64
+        }
+        cur_vals = next_vals
+        cur_indices = next_indices
+        cur_offsets = next_offsets
+        level += 1u32
+    }
+
+    // Project level-levels all-quad FVar cage to the Catmull-Clark limit surface.
+    let nv = cur_vals.len()
+    let valence = Vec.filled<u32>(nv, 0u32)
+    let neighbors = Vec.filled<[f32; 4]>(nv, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let diagonals = Vec.filled<[f32; 4]>(nv, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let boundary_sum = Vec.filled<[f32; 4]>(nv, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let ends = Vec.filled<u32>(nv, 0u32)
+    let non_manifold = Vec.filled<u32>(nv, 0u32)
+    let incidence = Map.new<ba_core.U32Pair, CuEdgeInfo>()
+    let q = 0u64
+    while q + 4u64 <= cur_indices.len() {
+        let i = 0u64
+        while i < 4u64 {
+            let a = cur_indices[q + i]
+            let b = cur_indices[q + (i + 1u64) % 4u64]
+            let d = cur_indices[q + (i + 2u64) % 4u64]
+            valence[a.to_u64()] = valence[a.to_u64()] + 1u32
+            cu_add4(mut neighbors[a.to_u64()], cur_vals[b.to_u64()], 1.0f32)
+            cu_add4(mut diagonals[a.to_u64()], cur_vals[d.to_u64()], 1.0f32)
+            let key = cu_edge_key(a, b)
+            let prev = match incidence.lookup(key) {
+                .Some(v) => v
+                .None => CuEdgeInfo { cnt: 0u32, bal: 0i32 }
+            }
+            let dbal: i32 = if a < b { 1i32 } else { -1i32 }
+            incidence.insert(
+                key,
+                CuEdgeInfo { cnt: prev.cnt + 1u32, bal: prev.bal + dbal }
+            )
+            i += 1u64
+        }
+        q += 4u64
+    }
+    let inc_entries = incidence.entries()
+    let ie = 0u64
+    while ie < inc_entries.len() {
+        let ent = inc_entries[ie]
+        let key = ent.0
+        let info = ent.1
+        if !(info.cnt == 2u32 && info.bal == 0i32) {
+            let pairs: [[u32; 2]; 2] = [[key.a, key.b], [key.b, key.a]]
+            let pi = 0u64
+            while pi < 2u64 {
+                let v = pairs[pi][0u64]
+                let w = pairs[pi][1u64]
+                ends[v.to_u64()] = ends[v.to_u64()] + 1u32
+                if info.cnt >= 2u32 {
+                    non_manifold[v.to_u64()] = non_manifold[v.to_u64()] + 1u32
+                }
+                cu_add4(mut boundary_sum[v.to_u64()], cur_vals[w.to_u64()], 1.0f32)
+                pi += 1u64
+            }
+        }
+        ie += 1u64
+    }
+    let corner_iso_weight = cu_powi(0.25f32, quality.to_i32())
+    let limit_vals = Vec.with_capacity<[f32; 4]>(nv)
+    let i2 = 0u64
+    while i2 < nv {
+        let p = cur_vals[i2]
+        let val = valence[i2]
+        let n = val.to_f32()
+        let pt = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        if i2 < pins.len() && pins[i2] {
+            pt[0] = p[0]
+            pt[1] = p[1]
+            pt[2] = p[2]
+            pt[3] = p[3]
+        } else if ends[i2] == 0u32 && val >= 3u32 {
+            let denom = n * (n + 5.0f32)
+            pt[0] = (p[0] * (n * n) + 4.0f32 * neighbors[i2][0] + diagonals[i2][0]) / denom
+            pt[1] = (p[1] * (n * n) + 4.0f32 * neighbors[i2][1] + diagonals[i2][1]) / denom
+            pt[2] = (p[2] * (n * n) + 4.0f32 * neighbors[i2][2] + diagonals[i2][2]) / denom
+            pt[3] = (p[3] * (n * n) + 4.0f32 * neighbors[i2][3] + diagonals[i2][3]) / denom
+        } else if ends[i2] == 2u32
+            && non_manifold[i2] != 1u32
+            && uv_smooth != 4u8
+            && !(uv_smooth != 5u8 && val == 1u32) {
+            let lim = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            lim[0] = (4.0f32 * p[0] + boundary_sum[i2][0]) / 6.0f32
+            lim[1] = (4.0f32 * p[1] + boundary_sum[i2][1]) / 6.0f32
+            lim[2] = (4.0f32 * p[2] + boundary_sum[i2][2]) / 6.0f32
+            lim[3] = (4.0f32 * p[3] + boundary_sum[i2][3]) / 6.0f32
+            if uv_smooth == 5u8 && val == 1u32 && i2 < orig_vals.len() {
+                let orig = orig_vals[i2]
+                pt[0] = lim[0] + (orig[0] - lim[0]) * corner_iso_weight
+                pt[1] = lim[1] + (orig[1] - lim[1]) * corner_iso_weight
+                pt[2] = lim[2] + (orig[2] - lim[2]) * corner_iso_weight
+                pt[3] = lim[3] + (orig[3] - lim[3]) * corner_iso_weight
+            } else {
+                pt[0] = lim[0]
+                pt[1] = lim[1]
+                pt[2] = lim[2]
+                pt[3] = lim[3]
+            }
+        } else {
+            pt[0] = p[0]
+            pt[1] = p[1]
+            pt[2] = p[2]
+            pt[3] = p[3]
+        }
+        limit_vals.push(pt)
+        i2 += 1u64
+    }
+
+    let out = Vec.with_capacity<[f32; 4]>(cur_indices.len())
+    let oi = 0u64
+    while oi < cur_indices.len() {
+        out.push(limit_vals[cur_indices[oi].to_u64()])
+        oi += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn cu_root(mut parent: [u64], i_in: u64) -> u64 {
+    let i = i_in
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+priv fn uf_find(mut parent: [u32], x_in: u32) -> u32 {
+    let x = x_in
+    while parent[x.to_u64()] != x {
+        let p = parent[x.to_u64()]
+        parent[x.to_u64()] = parent[p.to_u64()]
+        x = p
+    }
+    x
+}
+
+priv fn uf_union(mut parent: [u32], mut rank: [u8], a: u32, b: u32) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra == rb {
+        return
+    }
+    let ia = ra.to_u64()
+    let ib = rb.to_u64()
+    if rank[ia] < rank[ib] {
+        let tmp = ra
+        ra = rb
+        rb = tmp
+    }
+    parent[rb.to_u64()] = ra
+    if rank[ia] == rank[ib] {
+        rank[ia] = rank[ia].saturating_add(1u8)
+    }
+}
+
+priv fn welded_array_roots(
+    a: ba_core.geonodes.Array,
+    before: ba_core.geonodes.Mesh
+) -> Result<(u64, u64, Vec<u32>), ba_core.Error> {
+    let threshold = match a.merge {
+        .Some(t) => t
+        .None => return ba_core.bail("missing array merge")
+    }
+    ba_core.ensure(
+        std.f32.is_finite(threshold) && threshold > 0.0f32,
+        "array merge threshold must be positive"
+    )?
+    let n = before.vertex_count()
+    if n == 0u64 {
+        return .Ok((0u64, a.count.to_u64(), Vec.new<u32>()))
+    }
+    let count = a.count.to_u64()
+    let lo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let hi = math.Vec3.new(
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY
+    )
+    let pi = 0u64
+    while pi < before.positions.len() {
+        let v = before.positions[pi].truncate()
+        lo = math.Vec3.min(lo, v)
+        hi = math.Vec3.max(hi, v)
+        pi += 1u64
+    }
+    let size = hi.sub(lo)
+    let base_offset = a.constant.add(a.relative.mul(size))
+    let step = math.Mat4.from_translation(base_offset).mul(a.object)
+    let out_cap = match ba_core.checked_mul_u64(before.positions.len(), count) {
+        .Some(v) => v
+        .None => return ba_core.bail("array vertex count overflow")
+    }
+    let out_pos = Vec.with_capacity<math.Vec4>(out_cap)
+    let xf = math.Mat4.IDENTITY
+    let copy = 0u64
+    while copy < count {
+        let pi2 = 0u64
+        while pi2 < before.positions.len() {
+            out_pos.push(xf.mul_vec4(before.positions[pi2]))
+            pi2 += 1u64
+        }
+        xf = xf.mul(step)
+        copy += 1u64
+    }
+    let total = out_pos.len()
+    let parent = Vec.with_capacity<u32>(total)
+    let ti = 0u64
+    while ti < total {
+        parent.push(ti.to_u32())
+        ti += 1u64
+    }
+    let rank = Vec.filled<u8>(total, 0u8)
+    let th2 = threshold * threshold
+    let max_copy = std.u64.saturating_sub(count, 1u64)
+    let copy2 = 0u64
+    while copy2 < max_copy {
+        let prev_base = copy2 * n
+        let next_base = prev_base + n
+        let grid = Map.new<CuGridKey, Vec<u32>>()
+        let j = 0u64
+        while j < n {
+            let p = out_pos[prev_base + j]
+            let key = CuGridKey {
+                x: std.f32.floor(p.x / threshold).to_i64()
+                y: std.f32.floor(p.y / threshold).to_i64()
+                z: std.f32.floor(p.z / threshold).to_i64()
+            }
+            let idx = grid.ensure(key, Vec.new<u32>())
+            grid.with_value_mut(idx) { mut cell => cell.push((prev_base + j).to_u32()) }
+            j += 1u64
+        }
+        let j2 = 0u64
+        while j2 < n {
+            let p = out_pos[next_base + j2]
+            let cx = std.f32.floor(p.x / threshold).to_i64()
+            let cy = std.f32.floor(p.y / threshold).to_i64()
+            let cz = std.f32.floor(p.z / threshold).to_i64()
+            let dx = -1i64
+            while dx <= 1i64 {
+                let dy = -1i64
+                while dy <= 1i64 {
+                    let dz = -1i64
+                    while dz <= 1i64 {
+                        let key = CuGridKey {
+                            x: std.i64.saturating_add(cx, dx)
+                            y: std.i64.saturating_add(cy, dy)
+                            z: std.i64.saturating_add(cz, dz)
+                        }
+                        if grid.get_view(key) is .Some(cell) {
+                            let ci = 0u64
+                            while ci < cell.len() {
+                                let prev_idx = cell[ci]
+                                let qpt = out_pos[prev_idx.to_u64()]
+                                let d = p.sub(qpt)
+                                if d.length_sq() <= th2 {
+                                    uf_union(
+                                        mut parent,
+                                        mut rank,
+                                        prev_idx,
+                                        (next_base + j2).to_u32()
+                                    )
+                                }
+                                ci += 1u64
+                            }
+                        }
+                        dz += 1i64
+                    }
+                    dy += 1i64
+                }
+                dx += 1i64
+            }
+            j2 += 1u64
+        }
+        copy2 += 1u64
+    }
+    let remap = Vec.filled<u32>(total, 0u32)
+    let old = 0u64
+    while old < total {
+        remap[old] = uf_find(mut parent, old.to_u32())
+        old += 1u64
+    }
+    .Ok((n, count, remap))
+}
+
+priv fn welded_array4(
+    a: ba_core.geonodes.Array,
+    before: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]]
+) -> Result<(Vec<[f32; 4]>, Vec<u32>), ba_core.Error> {
+    let (n, count, remap) = welded_array_roots(a, before)?
+    if n == 0u64 {
+        return .Ok((Vec.new<[f32; 4]>(), Vec.new<u32>()))
+    }
+    let flip = math.Mat4.determinant(a.object) < 0.0f32
+    let out_cap = match ba_core.checked_mul_u64(uv.len(), count) {
+        .Some(v) => v
+        .None => return ba_core.bail("array UV count overflow")
+    }
+    let out = Vec.with_capacity<[f32; 4]>(out_cap)
+    let sources = Vec.new<u32>()
+    let src = before.topology
+    let fc = src.face_count()
+    let copy = 0u64
+    while copy < count {
+        let v_off = (copy * n).to_u32()
+        let reversed = copy % 2u64 == 1u64 && flip
+        let fi = 0u64
+        while fi < fc {
+            let start = src.face_offsets[fi].to_u64()
+            let end = src.face_offsets[fi + 1u64].to_u64()
+            let len = end - start
+            let seen = Set.new<u32>()
+            let kept = Vec.with_capacity<[f32; 4]>(len)
+            let k = 0u64
+            while k < len {
+                let j = if reversed { len - 1u64 - k } else { k }
+                let face_v = src.indices[start + j]
+                let root = remap[(v_off + face_v).to_u64()]
+                if seen.insert(root) {
+                    kept.push(uv[start + j])
+                }
+                k += 1u64
+            }
+            if kept.len() >= 3u64 {
+                let ki = 0u64
+                while ki < kept.len() {
+                    out.push(kept[ki])
+                    ki += 1u64
+                }
+                sources.push(fi.to_u32())
+            }
+            fi += 1u64
+        }
+        copy += 1u64
+    }
+    .Ok((out, sources))
+}
+
+priv fn cu_active_axes(axes: [bool; 3]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < 3u64 {
+        if axes[i] {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn cu_vec4_bits(p: math.Vec4) -> CuVec4Bits {
+    let bx = if p.x == 0.0f32 { 0.0f32.to_bits() } else { p.x.to_bits() }
+    let by = if p.y == 0.0f32 { 0.0f32.to_bits() } else { p.y.to_bits() }
+    let bz = if p.z == 0.0f32 { 0.0f32.to_bits() } else { p.z.to_bits() }
+    let bw = if p.w == 0.0f32 { 0.0f32.to_bits() } else { p.w.to_bits() }
+    CuVec4Bits { x: bx, y: by, z: bz, w: bw }
+}
+
+priv fn welded_mirror_state(
+    m: ba_core.geonodes.Mirror,
+    before: ba_core.geonodes.Mesh
+) -> Result<(u64, Vec<u32>), ba_core.Error> {
+    let threshold = match m.merge {
+        .Some(t) => t
+        .None => return ba_core.bail("missing mirror merge")
+    }
+    ba_core.ensure(
+        std.f32.is_finite(threshold) && threshold >= 0.0f32,
+        "mirror merge threshold must be non-negative"
+    )?
+    let active = cu_active_axes(m.axes)
+    let n = before.vertex_count()
+    if active.len() == 0u64 {
+        return .Ok((0u64, Vec.new<u32>()))
+    }
+    if n == 0u64 {
+        return .Ok((1u64, Vec.new<u32>()))
+    }
+    let copies = 1u64 << active.len()
+    let out_cap = match ba_core.checked_mul_u64(n, copies) {
+        .Some(v) => v
+        .None => return ba_core.bail("mirror vertex count overflow")
+    }
+    let out_pos = Vec.with_capacity<math.Vec4>(out_cap)
+    let copy = 0u64
+    while copy < copies {
+        let signs: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        let bit = 0u64
+        while bit < active.len() {
+            if ((copy >> bit) & 1u64) == 1u64 {
+                signs[active[bit]] = -1.0f32
+            }
+            bit += 1u64
+        }
+        let pi = 0u64
+        while pi < before.positions.len() {
+            let p = before.positions[pi]
+            out_pos.push(math.Vec4.new(
+                p.x * signs[0u64]
+                p.y * signs[1u64]
+                p.z * signs[2u64]
+                p.w
+            ))
+            pi += 1u64
+        }
+        copy += 1u64
+    }
+    let seam = Vec.filled<bool>(out_pos.len(), false)
+    let i = 0u64
+    while i < out_pos.len() {
+        let ax_i = 0u64
+        while ax_i < active.len() {
+            let ax = active[ax_i]
+            let p = out_pos[i]
+            let c = if ax == 0u64 {
+                p.x
+            } else if ax == 1u64 {
+                p.y
+            } else {
+                p.z
+            }
+            if std.f32.abs(c) <= threshold {
+                if ax == 0u64 {
+                    out_pos[i].x = 0.0f32
+                } else if ax == 1u64 {
+                    out_pos[i].y = 0.0f32
+                } else {
+                    out_pos[i].z = 0.0f32
+                }
+                seam[i] = true
+            }
+            ax_i += 1u64
+        }
+        i += 1u64
+    }
+    let map = Map.new<CuVec4Bits, u32>()
+    let remap = Vec.with_capacity<u32>(out_pos.len())
+    let ri = 0u64
+    while ri < out_pos.len() {
+        remap.push(ri.to_u32())
+        ri += 1u64
+    }
+    let i2 = 0u64
+    while i2 < out_pos.len() {
+        if seam[i2] {
+            let k = cu_vec4_bits(out_pos[i2])
+            match map.lookup(k) {
+                .Some(root) => {
+                    remap[i2] = root
+                }
+                .None => {
+                    map.insert(k, i2.to_u32())
+                }
+            }
+        }
+        i2 += 1u64
+    }
+    .Ok((copies, remap))
+}
+
+priv fn welded_mirror4(
+    m: ba_core.geonodes.Mirror,
+    before: ba_core.geonodes.Mesh,
+    uv: [[f32; 4]]
+) -> Result<(Vec<[f32; 4]>, Vec<u32>), ba_core.Error> {
+    let active = cu_active_axes(m.axes)
+    let n = before.vertex_count()
+    if active.len() == 0u64 || n == 0u64 {
+        if active.len() == 0u64 {
+            let outv = uv.to_vec()
+            let srcv = Vec.with_capacity<u32>(before.topology.face_count())
+            let fi = 0u64
+            while fi < before.topology.face_count() {
+                srcv.push(fi.to_u32())
+                fi += 1u64
+            }
+            return .Ok((outv, srcv))
+        }
+        return .Ok((Vec.new<[f32; 4]>(), Vec.new<u32>()))
+    }
+    let (copies, remap) = welded_mirror_state(m, before)?
+    let src = before.topology
+    let fc = src.face_count()
+    let out = Vec.new<[f32; 4]>()
+    let sources = Vec.new<u32>()
+    let copy = 0u64
+    while copy < copies {
+        let base = (copy * n).to_u32()
+        let odd = copy.popcount() % 2u64 == 1u64
+        let fi = 0u64
+        while fi < fc {
+            let start = src.face_offsets[fi].to_u64()
+            let end = src.face_offsets[fi + 1u64].to_u64()
+            let len = end - start
+            let roots = Vec.with_capacity<u32>(len)
+            let kept = Vec.with_capacity<[f32; 4]>(len)
+            let k = 0u64
+            while k < len {
+                let j = if odd { len - 1u64 - k } else { k }
+                let face_v = src.indices[start + j]
+                let r = remap[(base + face_v).to_u64()]
+                if !roots.contains(r) {
+                    roots.push(r)
+                    kept.push(uv[start + j])
+                }
+                k += 1u64
+            }
+            if roots.len() > 1u64 && roots[0u64] == roots[roots.len() - 1u64] {
+                roots.truncate(roots.len() - 1u64)
+                kept.truncate(kept.len() - 1u64)
+            }
+            if roots.len() >= 3u64 {
+                let ki = 0u64
+                while ki < kept.len() {
+                    out.push(kept[ki])
+                    ki += 1u64
+                }
+                sources.push(fi.to_u32())
+            }
+            fi += 1u64
+        }
+        copy += 1u64
+    }
+    .Ok((out, sources))
+}
+
+priv fn subsurf_step_topology(
+    cur_v: u64,
+    indices: [u32],
+    face_offsets: [u32]
+) -> (Vec<(u32, u32)>, Vec<u32>, Vec<u32>, u64) {
+    let face_count = std.u64.saturating_sub(face_offsets.len(), 1u64)
+    let edges = Vec.new<(u32, u32)>()
+    let edge_map = Map.new<ba_core.U32Pair, u32>()
+    let fi = 0u64
+    while fi < face_count {
+        let start = face_offsets[fi].to_u64()
+        let end = face_offsets[fi + 1u64].to_u64()
+        let n = end - start
+        let i = 0u64
+        while i < n {
+            let key = cu_edge_key(indices[start + i], indices[start + (i + 1u64) % n])
+            match edge_map.lookup(key) {
+                .Some(_) => {}
+                .None => {
+                    let id = edges.len().to_u32()
+                    edges.push((key.a, key.b))
+                    edge_map.insert(key, id)
+                }
+            }
+            i += 1u64
+        }
+        fi += 1u64
+    }
+    let e_count = edges.len()
+    let cur_v_u = cur_v.to_u32()
+    let e_count_u = e_count.to_u32()
+    let new_indices = Vec.with_capacity<u32>(indices.len() * 4u64)
+    let new_offsets = Vec.with_capacity<u32>(indices.len() + 1u64)
+    new_offsets.push(0u32)
+    let fi2 = 0u64
+    while fi2 < face_count {
+        let start = face_offsets[fi2].to_u64()
+        let end = face_offsets[fi2 + 1u64].to_u64()
+        let n = end - start
+        let fp = cur_v_u + e_count_u + fi2.to_u32()
+        let i = 0u64
+        while i < n {
+            let v = indices[start + i]
+            let e_next = match edge_map.lookup(cu_edge_key(v, indices[start + (i + 1u64) % n])) {
+                .Some(x) => x
+                .None => 0u32
+            }
+            let e_prev = match edge_map.lookup(cu_edge_key(indices[start + (i + n - 1u64) % n], v)) {
+                .Some(x) => x
+                .None => 0u32
+            }
+            new_indices.push(v)
+            new_indices.push(cur_v_u + e_next)
+            new_indices.push(fp)
+            new_indices.push(cur_v_u + e_prev)
+            new_offsets.push(new_indices.len().to_u32())
+            i += 1u64
+        }
+        fi2 += 1u64
+    }
+    (edges, new_indices, new_offsets, cur_v + e_count + face_count)
+}
+
+pub fn remap_points4(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    pts: [[f32; 4]]
+) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    cu_remap_points4(op, before, after, pts)
+}
+
+pub fn remap_points(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    pts: [[f32; 2]]
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    let pts4 = cu_to4_2(pts)
+    let out4 = cu_remap_points4(op, before, after, pts4)?
+    return .Ok(cu_from4_2(out4.view_of()))
+}
+
+pub fn remap_points2(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    pts: [[f32; 2]]
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    remap_points(op, before, after, pts)
+}
+
+priv fn cu_remap_points4(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    pts: [[f32; 4]]
+) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    ba_core.ensure(pts.len() == before.vertex_count(), "invalid point domain")?
+    let out = match op {
+        .Displace(_) => {
+            pts.to_vec()
+        }
+        .Solidify(_) => {
+            let v = Vec.with_capacity<[f32; 4]>(pts.len() * 2u64)
+            let pass = 0u64
+            while pass < 2u64 {
+                let i = 0u64
+                while i < pts.len() {
+                    v.push(pts[i])
+                    i += 1u64
+                }
+                pass += 1u64
+            }
+            v
+        }
+        .Array(a) => {
+            let copies = a.count.to_u64()
+            let same = match ba_core.checked_mul_u64(before.vertex_count(), copies) {
+                .Some(v) => v == after.vertex_count()
+                .None => false
+            }
+            ba_core.ensure(same, "welded array point transfer")?
+            let v = Vec.with_capacity<[f32; 4]>(after.vertex_count())
+            let ci = 0u64
+            while ci < copies {
+                let i = 0u64
+                while i < pts.len() {
+                    v.push(pts[i])
+                    i += 1u64
+                }
+                ci += 1u64
+            }
+            v
+        }
+        .Subsurf(s) => {
+            let values = pts.to_vec()
+            let cur_v = before.vertex_count()
+            let cur_indices = before.topology.indices.clone()
+            let cur_offsets = before.topology.face_offsets.clone()
+            let lvl = 0u32
+            while lvl < s.levels {
+                let (edges, next_indices, next_offsets, next_v) = subsurf_step_topology(
+                    cur_v,
+                    cur_indices.view_of(),
+                    cur_offsets.view_of()
+                )
+                let next = Vec.with_capacity<[f32; 4]>(next_v)
+                let i = 0u64
+                while i < values.len() {
+                    next.push(values[i])
+                    i += 1u64
+                }
+                let ei = 0u64
+                while ei < edges.len() {
+                    let edge = edges[ei]
+                    next.push(cu_lerp4(values[edge.0.to_u64()], values[edge.1.to_u64()], 0.5f32))
+                    ei += 1u64
+                }
+                let fo = 0u64
+                while fo + 1u64 < cur_offsets.len() {
+                    let start = cur_offsets[fo].to_u64()
+                    let end = cur_offsets[fo + 1u64].to_u64()
+                    let denom = (end - start).to_f32()
+                    let s0 = 0.0f32
+                    let s1 = 0.0f32
+                    let s2 = 0.0f32
+                    let s3 = 0.0f32
+                    let j = start
+                    while j < end {
+                        let vi = cur_indices[j].to_u64()
+                        s0 += values[vi][0]
+                        s1 += values[vi][1]
+                        s2 += values[vi][2]
+                        s3 += values[vi][3]
+                        j += 1u64
+                    }
+                    next.push([s0 / denom, s1 / denom, s2 / denom, s3 / denom])
+                    fo += 1u64
+                }
+                values = next
+                cur_v = next_v
+                cur_indices = next_indices
+                cur_offsets = next_offsets
+                lvl += 1u32
+            }
+            values
+        }
+        _ => {
+            return ba_core.bail("unsupported point transfer")
+        }
+    }
+    ba_core.ensure(
+        out.len() == after.vertex_count() && cu_all_finite4(out.view_of()),
+        "invalid evaluated point domain"
+    )?
+    .Ok(out)
+}
+
+priv fn solidify_face_sources(before: ba_core.geonodes.Mesh) -> Vec<u32> {
+    let topo = before.topology
+    let faces = topo.face_count()
+    let counts = Map.new<ba_core.U32Pair, u32>()
+    let fi = 0u64
+    while fi < faces {
+        let face = topo.face(fi)
+        let n = face.len()
+        if n < 2u64 {
+            fi += 1u64
+            continue
+        }
+        let i = 0u64
+        while i < n {
+            let a = face[i]
+            let b = face[(i + 1u64) % n]
+            if a != b {
+                let key = cu_edge_key(a, b)
+                let prev = match counts.lookup(key) {
+                    .Some(v) => v
+                    .None => 0u32
+                }
+                counts.insert(key, prev + 1u32)
+            }
+            i += 1u64
+        }
+        fi += 1u64
+    }
+    let sources = Vec.with_capacity<u32>(faces * 2u64)
+    let f = 0u64
+    while f < faces {
+        sources.push(f.to_u32())
+        f += 1u64
+    }
+    let f2 = 0u64
+    while f2 < faces {
+        sources.push(f2.to_u32())
+        f2 += 1u64
+    }
+    let fi2 = 0u64
+    while fi2 < faces {
+        let face = topo.face(fi2)
+        let n = face.len()
+        if n < 2u64 {
+            fi2 += 1u64
+            continue
+        }
+        let i = 0u64
+        while i < n {
+            let a = face[i]
+            let b = face[(i + 1u64) % n]
+            if a != b {
+                let key = cu_edge_key(a, b)
+                match counts.lookup(key) {
+                    .Some(c) => {
+                        if c == 1u32 {
+                            sources.push(fi2.to_u32())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            i += 1u64
+        }
+        fi2 += 1u64
+    }
+    sources
+}
+
+priv fn welded_array_face_sources(
+    a: ba_core.geonodes.Array,
+    before: ba_core.geonodes.Mesh
+) -> Result<Vec<u32>, ba_core.Error> {
+    let (n, count, remap) = welded_array_roots(a, before)?
+    if n == 0u64 {
+        return .Ok(Vec.new<u32>())
+    }
+    let flip = math.Mat4.determinant(a.object) < 0.0f32
+    let sources = Vec.new<u32>()
+    let src = before.topology
+    let fc = src.face_count()
+    let copy = 0u64
+    while copy < count {
+        let v_off = (copy * n).to_u32()
+        let reversed = copy % 2u64 == 1u64 && flip
+        let fi = 0u64
+        while fi < fc {
+            let start = src.face_offsets[fi].to_u64()
+            let end = src.face_offsets[fi + 1u64].to_u64()
+            let len = end - start
+            let seen = Set.new<u32>()
+            let kept = 0u64
+            let k = 0u64
+            while k < len {
+                let j = if reversed { len - 1u64 - k } else { k }
+                let face_v = src.indices[start + j]
+                let root = remap[(v_off + face_v).to_u64()]
+                if seen.insert(root) {
+                    kept += 1u64
+                }
+                k += 1u64
+            }
+            if kept >= 3u64 {
+                sources.push(fi.to_u32())
+            }
+            fi += 1u64
+        }
+        copy += 1u64
+    }
+    .Ok(sources)
+}
+
+priv fn welded_mirror_face_sources(
+    m: ba_core.geonodes.Mirror,
+    before: ba_core.geonodes.Mesh
+) -> Result<Vec<u32>, ba_core.Error> {
+    let active = cu_active_axes(m.axes)
+    let n = before.vertex_count()
+    if active.len() == 0u64 {
+        let sources = Vec.with_capacity<u32>(before.topology.face_count())
+        let fi = 0u64
+        while fi < before.topology.face_count() {
+            sources.push(fi.to_u32())
+            fi += 1u64
+        }
+        return .Ok(sources)
+    }
+    if n == 0u64 {
+        return .Ok(Vec.new<u32>())
+    }
+    let (copies, remap) = welded_mirror_state(m, before)?
+    let sources = Vec.new<u32>()
+    let src = before.topology
+    let fc = src.face_count()
+    let copy = 0u64
+    while copy < copies {
+        let base = (copy * n).to_u32()
+        let odd = copy.popcount() % 2u64 == 1u64
+        let fi = 0u64
+        while fi < fc {
+            let start = src.face_offsets[fi].to_u64()
+            let end = src.face_offsets[fi + 1u64].to_u64()
+            let len = end - start
+            let roots = Vec.with_capacity<u32>(len)
+            let k = 0u64
+            while k < len {
+                let j = if odd { len - 1u64 - k } else { k }
+                let face_v = src.indices[start + j]
+                let r = remap[(base + face_v).to_u64()]
+                if !roots.contains(r) {
+                    roots.push(r)
+                }
+                k += 1u64
+            }
+            if roots.len() > 1u64 && roots[0u64] == roots[roots.len() - 1u64] {
+                roots.truncate(roots.len() - 1u64)
+            }
+            if roots.len() >= 3u64 {
+                sources.push(fi.to_u32())
+            }
+            fi += 1u64
+        }
+        copy += 1u64
+    }
+    .Ok(sources)
+}
+
+pub fn remap_faces4(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    faces: [[f32; 4]]
+) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    cu_remap_faces4(op, before, after, faces)
+}
+
+pub fn remap_faces(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    faces: [[f32; 2]]
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    let f4 = cu_to4_2(faces)
+    let out4 = cu_remap_faces4(op, before, after, f4)?
+    return .Ok(cu_from4_2(out4.view_of()))
+}
+
+pub fn remap_faces2(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    faces: [[f32; 2]]
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    remap_faces(op, before, after, faces)
+}
+
+priv fn cu_remap_faces4(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    faces: [[f32; 4]]
+) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    ba_core.ensure(
+        faces.len() == before.topology.face_count(),
+        "invalid face domain"
+    )?
+    let sources = match op {
+        .Displace(_) => {
+            let s = Vec.with_capacity<u32>(faces.len())
+            let i = 0u64
+            while i < faces.len() {
+                s.push(i.to_u32())
+                i += 1u64
+            }
+            s
+        }
+        .Solidify(_) => solidify_face_sources(before)
+        .Subsurf(s) => s.face_owner(before)?
+        .Array(a) => {
+            if a.merge is .None {
+                let cap = match ba_core.checked_mul_u64(faces.len(), a.count.to_u64()) {
+                    .Some(v) => v
+                    .None => return ba_core.bail("array face count overflow")
+                }
+                let s = Vec.with_capacity<u32>(cap)
+                let c = 0u64
+                while c < a.count.to_u64() {
+                    let i = 0u64
+                    while i < faces.len() {
+                        s.push(i.to_u32())
+                        i += 1u64
+                    }
+                    c += 1u64
+                }
+                s
+            } else {
+                welded_array_face_sources(a, before)?
+            }
+        }
+        .Mirror(m) => {
+            if m.bisect {
+                return ba_core.bail("unsupported face transfer")
+            }
+            if m.merge is .Some(_) {
+                welded_mirror_face_sources(m, before)?
+            } else {
+                let cnt = 0u64
+                let ai = 0u64
+                while ai < 3u64 {
+                    if m.axes[ai] {
+                        cnt += 1u64
+                    }
+                    ai += 1u64
+                }
+                let copies = 1u64 << cnt
+                let cap = match ba_core.checked_mul_u64(faces.len(), copies) {
+                    .Some(v) => v
+                    .None => return ba_core.bail("mirror face count overflow")
+                }
+                let s = Vec.with_capacity<u32>(cap)
+                let c = 0u64
+                while c < copies {
+                    let i = 0u64
+                    while i < faces.len() {
+                        s.push(i.to_u32())
+                        i += 1u64
+                    }
+                    c += 1u64
+                }
+                s
+            }
+        }
+        _ => {
+            return ba_core.bail("unsupported face transfer")
+        }
+    }
+    let out = Vec.with_capacity<[f32; 4]>(sources.len())
+    let si = 0u64
+    while si < sources.len() {
+        let source = sources[si].to_u64()
+        if source >= faces.len() {
+            return ba_core.bail("missing face source")
+        }
+        out.push(faces[source])
+        si += 1u64
+    }
+    ba_core.ensure(
+        out.len() == after.topology.face_count() && cu_all_finite4(out.view_of()),
+        "invalid evaluated face domain"
+    )?
+    .Ok(out)
+}
+
+priv fn cu_copy_weight_list(list: [(u32, f32)]) -> Vec<(u32, f32)> {
+    let out = Vec.with_capacity<(u32, f32)>(list.len())
+    let i = 0u64
+    while i < list.len() {
+        let p = list[i]
+        out.push((p.0, p.1))
+        i += 1u64
+    }
+    out
+}
+
+priv fn cu_mix_add(mut mixed: Vec<(u32, f32)>, group: u32, w: f32, factor: f32) {
+    if w == 0.0f32 {
+        return
+    }
+    let mi = 0u64
+    while mi < mixed.len() {
+        let entry = mixed[mi]
+        if entry.0 == group {
+            mixed[mi] = (entry.0, entry.1 + w * factor)
+            return
+        }
+        mi += 1u64
+    }
+    mixed.push((group, w * factor))
+}
+
+priv fn cu_mix_finish(mixed: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+    let out = Vec.new<(u32, f32)>()
+    let i = 0u64
+    while i < mixed.len() {
+        let p = mixed[i]
+        if p.1 != 0.0f32 {
+            out.push(p)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn cu_mix_two_weights(a: [(u32, f32)], b: [(u32, f32)]) -> Vec<(u32, f32)> {
+    let factor = 1.0f32 / 2.0f32
+    let mixed = Vec.new<(u32, f32)>()
+    let i = 0u64
+    while i < a.len() {
+        let p = a[i]
+        cu_mix_add(mut mixed, p.0, p.1, factor)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < b.len() {
+        let p = b[j]
+        cu_mix_add(mut mixed, p.0, p.1, factor)
+        j += 1u64
+    }
+    cu_mix_finish(mixed)
+}
+
+priv fn cu_mix_many_weights(lists: [Vec<(u32, f32)>]) -> Vec<(u32, f32)> {
+    let factor = 1.0f32 / lists.len().to_f32()
+    let mixed = Vec.new<(u32, f32)>()
+    let li = 0u64
+    while li < lists.len() {
+        let list = lists[li]
+        let i = 0u64
+        while i < list.len() {
+            let p = list[i]
+            cu_mix_add(mut mixed, p.0, p.1, factor)
+            i += 1u64
+        }
+        li += 1u64
+    }
+    cu_mix_finish(mixed)
+}
+
+priv fn cu_clone_weights(weights: [Vec<(u32, f32)>]) -> Vec<Vec<(u32, f32)>> {
+    let out = Vec.with_capacity<Vec<(u32, f32)>>(weights.len())
+    let i = 0u64
+    while i < weights.len() {
+        out.push(cu_copy_weight_list(weights[i].view_of()))
+        i += 1u64
+    }
+    out
+}
+
+pub fn remap_weights(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    weights: [Vec<(u32, f32)>]
+) -> Result<Vec<Vec<(u32, f32)>>, ba_core.Error> {
+    ba_core.ensure(
+        weights.len() == before.vertex_count(),
+        "invalid weight domain"
+    )?
+    let out = match op {
+        .Displace(_) => cu_clone_weights(weights)
+        .Solidify(_) => {
+            let v = Vec.with_capacity<Vec<(u32, f32)>>(weights.len() * 2u64)
+            let pass = 0u64
+            while pass < 2u64 {
+                let i = 0u64
+                while i < weights.len() {
+                    v.push(cu_copy_weight_list(weights[i].view_of()))
+                    i += 1u64
+                }
+                pass += 1u64
+            }
+            v
+        }
+        .Array(a) => {
+            let copies = a.count.to_u64()
+            let same = match ba_core.checked_mul_u64(before.vertex_count(), copies) {
+                .Some(v) => v == after.vertex_count()
+                .None => false
+            }
+            ba_core.ensure(same, "welded array weight transfer")?
+            let v = Vec.with_capacity<Vec<(u32, f32)>>(after.vertex_count())
+            let c = 0u64
+            while c < copies {
+                let i = 0u64
+                while i < weights.len() {
+                    v.push(cu_copy_weight_list(weights[i].view_of()))
+                    i += 1u64
+                }
+                c += 1u64
+            }
+            v
+        }
+        .Subsurf(s) => {
+            let values = cu_clone_weights(weights)
+            let cur_v = before.vertex_count()
+            let cur_indices = before.topology.indices.clone()
+            let cur_offsets = before.topology.face_offsets.clone()
+            let lvl = 0u32
+            while lvl < s.levels {
+                let (edges, next_indices, next_offsets, next_v) = subsurf_step_topology(
+                    cur_v,
+                    cur_indices.view_of(),
+                    cur_offsets.view_of()
+                )
+                let next = Vec.with_capacity<Vec<(u32, f32)>>(next_v)
+                let i = 0u64
+                while i < values.len() {
+                    next.push(cu_copy_weight_list(values[i].view_of()))
+                    i += 1u64
+                }
+                let ei = 0u64
+                while ei < edges.len() {
+                    let edge = edges[ei]
+                    next.push(cu_mix_two_weights(
+                        values[edge.0.to_u64()].view_of(),
+                        values[edge.1.to_u64()].view_of()
+                    ))
+                    ei += 1u64
+                }
+                let scratch = Vec.new<Vec<(u32, f32)>>()
+                let fo = 0u64
+                while fo + 1u64 < cur_offsets.len() {
+                    let start = cur_offsets[fo].to_u64()
+                    let end = cur_offsets[fo + 1u64].to_u64()
+                    scratch.clear()
+                    let j = start
+                    while j < end {
+                        let vi = cur_indices[j].to_u64()
+                        scratch.push(cu_copy_weight_list(values[vi].view_of()))
+                        j += 1u64
+                    }
+                    next.push(cu_mix_many_weights(scratch.view_of()))
+                    fo += 1u64
+                }
+                values = next
+                cur_v = next_v
+                cur_indices = next_indices
+                cur_offsets = next_offsets
+                lvl += 1u32
+            }
+            values
+        }
+        _ => {
+            return ba_core.bail("unsupported weight transfer")
+        }
+    }
+    ba_core.ensure(
+        out.len() == after.vertex_count(),
+        "invalid evaluated weight domain"
+    )?
+    .Ok(out)
+}

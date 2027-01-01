@@ -1,0 +1,1261 @@
+namespace ba_anim.video_frame
+
+// Image-sequence and decoded-video frame resolution.
+//
+// Frame mapping follows the image-user frame mapping rules: start_frame is the
+// global frame at which picture 1 is shown, offset is applied after range
+// clamping/cycling, cyclic wraps the duration, and a duration of zero yields
+// frame zero. Sequence paths are expanded with the filename sequence rules
+// (the last digit run in the basename is replaced, zero-padding preserved),
+// with hash runs and printf-style %04d placeholders accepted as well.
+//
+// Decoded frame buffers are RGBA8 (tagged sRGB or linear) or linear RGBA32.
+// Every constructor validates dimensions, buffer length and finite values;
+// colour conversion uses the standard sRGB transfer curve on straight alpha,
+// leaving alpha untouched.
+
+/// The colour space of an RGBA8 buffer or the target used when decoding.
+@derive(Copy, Eq, Hash, Show)
+pub enum FrameColorSpace {
+    /// sRGB-encoded byte values; linearised when building a linear buffer.
+    Srgb
+    /// Values are already scene-linear (or non-colour data) with no transform.
+    Linear
+}
+
+pub fn FrameColorSpace.default() -> FrameColorSpace {
+    FrameColorSpace.Srgb
+}
+
+pub fn FrameColorSpace.from_blender_name(name: str) -> FrameColorSpace {
+    let lower = std.text.ascii_lower_str(std.text.trim(name))
+    if lower == "" ||
+        lower == "srgb" ||
+        lower == "srgb8" ||
+        lower == "srgb rec.709" ||
+        lower == "srgb_rec709" ||
+        lower == "srgb_rec709_display" ||
+        lower == "rec.709" ||
+        lower == "rec709" ||
+        lower == "display p3" {
+        return FrameColorSpace.Srgb
+    }
+    if lower == "linear" ||
+        lower == "linear rec.709" ||
+        lower == "linear_rec709" ||
+        lower == "lin_rec709" ||
+        lower == "scene linear" ||
+        lower == "scene_linear" ||
+        lower == "linear srgb" ||
+        lower == "non-color" ||
+        lower == "noncolor" ||
+        lower == "raw" ||
+        lower == "data" {
+        return FrameColorSpace.Linear
+    }
+    if std.text.contains(lower, "linear") ||
+        std.text.contains(lower, "non-color") ||
+        std.text.contains(lower, "raw") {
+        return FrameColorSpace.Linear
+    }
+    FrameColorSpace.Srgb
+}
+
+pub fn FrameColorSpace.is_srgb(cs: FrameColorSpace) -> bool {
+    cs == FrameColorSpace.Srgb
+}
+
+/// Alpha handling mode of an image datablock.
+@derive(Copy, Eq, Hash, Show)
+pub enum AlphaMode {
+    Straight
+    Premultiplied
+    ChannelPacked
+    Ignore
+}
+
+pub fn AlphaMode.default() -> AlphaMode {
+    AlphaMode.Straight
+}
+
+pub fn AlphaMode.from_blender(value: i64) -> AlphaMode {
+    match value {
+        1i64 => AlphaMode.Premultiplied
+        2i64 => AlphaMode.ChannelPacked
+        3i64 => AlphaMode.Ignore
+        _ => AlphaMode.Straight
+    }
+}
+
+pub fn AlphaMode.as_blender(a: AlphaMode) -> i32 {
+    match a {
+        .Straight => 0i32
+        .Premultiplied => 1i32
+        .ChannelPacked => 2i32
+        .Ignore => 3i32
+    }
+}
+
+/// Image-user animation fields, using the RNA-style names.
+@derive(Copy, Eq, Show)
+pub struct ImageUser {
+    /// Global frame showing picture 1.
+    pub start_frame: i32
+    /// Added after clamping/cycling.
+    pub offset: i32
+    /// Wrap the range into 1..=duration.
+    pub cyclic: bool
+    /// Number of frames to use; 0 means none.
+    pub duration: i32
+}
+
+pub fn ImageUser.default() -> ImageUser {
+    ImageUser {
+        start_frame: 1i32,
+        offset: 0i32,
+        cyclic: false,
+        duration: 1i32,
+    }
+}
+
+/// Result of mapping a scene frame through an ImageUser.
+@derive(Copy, Eq, Show)
+pub struct FrameResolution {
+    /// 1-based image index (plus offset), or 0 when no frame applies.
+    pub frame: i32
+    /// Whether the source frame is flagged in range.
+    pub in_range: bool
+}
+
+priv fn vf_i32_of(x: i64) -> i32 {
+    if x < -2147483648i64 || x > 2147483647i64 {
+        return 0i32
+    }
+    x.to_i32()
+}
+
+priv fn vf_i16_of(x: i64) -> i16 {
+    if x < -32768i64 || x > 32767i64 {
+        return 0i16
+    }
+    x.to_i16()
+}
+
+priv fn vf_read_image_user(value: ba_anim.blend.Value) -> ImageUser {
+    ImageUser {
+        start_frame: vf_i32_of(value.int("sfra")),
+        offset: vf_i32_of(value.int("offset")),
+        cyclic: value.int("cycl") != 0i64,
+        duration: vf_i32_of(value.int("frames")),
+    }
+}
+
+/// Read sfra, offset, cycl and frames from an ImageUser value, a struct
+/// containing an inline iuser, or a node whose storage block holds one.
+pub fn ImageUser.from_value(value: ba_anim.blend.Value) -> ImageUser {
+    if value.ty == "ImageUser" {
+        return vf_read_image_user(value)
+    }
+    if value.field("iuser") is .Some(user) {
+        return vf_read_image_user(user)
+    }
+    if value.follow("storage") is .Some(storage) {
+        if storage.field("iuser") is .Some(user) {
+            return vf_read_image_user(user)
+        }
+    }
+    ImageUser.default()
+}
+
+/// Read the iuser embedded in a ShaderNodeTexImage (or other image node)
+/// bNode; returns None when the node has no image user storage.
+pub fn ImageUser.from_node_texture(node: ba_anim.blend.Value) -> Option<ImageUser> {
+    if node.ty == "ImageUser" {
+        return .Some(vf_read_image_user(node))
+    }
+    if node.field("iuser") is .Some(user) {
+        return .Some(vf_read_image_user(user))
+    }
+    let old = node.ptr("storage")
+    if old == 0u64 {
+        return .None
+    }
+    let storage_opt: Option<ba_anim.blend.Value> = match node.get(old) {
+        .Some(storage) => .Some(storage),
+        .None => node.follow("storage"),
+    }
+    let .Some(storage) = storage_opt else {
+        return .None
+    }
+    if storage.field("iuser") is .Some(user) {
+        return .Some(vf_read_image_user(user))
+    }
+    .None
+}
+
+/// Reject a negative duration.
+pub fn ImageUser.validate(u: ImageUser) -> () fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(
+        u.duration >= 0i32,
+        "image frame duration must not be negative (got ${u.duration})",
+    )?
+}
+
+/// Map scene_frame with the image-user frame mapping algorithm.
+/// Exact for all signed frames; arithmetic is widened to i64.
+pub fn ImageUser.resolve(u: ImageUser, scene_frame: i32) -> FrameResolution {
+    let len: i64 = if u.duration > 0i32 { u.duration.to_i64() } else { 0i64 }
+    if len == 0i64 {
+        return FrameResolution { frame: 0i32, in_range: false }
+    }
+    let relative0: i64 = scene_frame.to_i64() - u.start_frame.to_i64() + 1i64
+    let relative: i64 = relative0
+    let in_range: bool = false
+    if u.cyclic {
+        relative = ba_anim.i64_rem_euclid(relative, len)
+        if relative == 0i64 {
+            relative = len
+        }
+        in_range = true
+    } else if relative < 0i64 {
+        relative = 0i64
+    } else if relative > len {
+        relative = len
+    } else {
+        // relative == 0 (one frame before start) is reported in range.
+        in_range = true
+    }
+    let frame0: i64 = if relative < len { relative } else { len }
+    let frame: i64 = frame0
+    if u.cyclic {
+        frame = ba_anim.i64_rem_euclid(frame, len)
+        if frame == 0i64 {
+            frame = len
+        }
+    }
+    let sum = frame + u.offset.to_i64()
+    let clamped: i64 = if sum < -2147483648i64 {
+        -2147483648i64
+    } else if sum > 2147483647i64 {
+        2147483647i64
+    } else {
+        sum
+    }
+    FrameResolution { frame: clamped.to_i32(), in_range: in_range }
+}
+
+/// Resolve an animated source; a still image always reports frame 0 in range.
+pub fn ImageUser.resolve_image(u: ImageUser, animated: bool, scene_frame: i32) -> FrameResolution {
+    if animated {
+        return ImageUser.resolve(u, scene_frame)
+    }
+    FrameResolution { frame: 0i32, in_range: true }
+}
+
+/// Convenience wrapper around ImageUser.resolve.
+pub fn resolve_frame(
+    scene_frame: i32,
+    start_frame: i32,
+    offset: i32,
+    cyclic: bool,
+    duration: i32,
+) -> FrameResolution {
+    let u = ImageUser {
+        start_frame: start_frame,
+        offset: offset,
+        cyclic: cyclic,
+        duration: duration,
+    }
+    ImageUser.resolve(u, scene_frame)
+}
+
+/// Linear to sRGB transfer: negative values clamp to zero; values above one
+/// are not clamped so HDR inputs can be detected by callers.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    if c < 0.003_130_8f32 {
+        if c < 0.0f32 { 0.0f32 } else { c * 12.92f32 }
+    } else {
+        1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+/// sRGB to linear transfer: negative values clamp to zero.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c < 0.040_45f32 {
+        if c < 0.0f32 { 0.0f32 } else { c / 12.92f32 }
+    } else {
+        std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+/// Convert one sRGB byte channel to scene-linear float.
+pub fn srgb8_to_linear(value: u8) -> f32 {
+    srgb_to_linear(value.to_f32() / 255.0f32)
+}
+
+priv fn vf_checked_pixel_count(width: u32, height: u32, channels: u64) -> u64 fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(
+        width > 0u32 && height > 0u32,
+        "frame dimensions must be non-zero (got ${width}x${height})",
+    )?
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > std.u64.MAX / h {
+        fail ba_anim.err("frame dimensions overflow the buffer length")
+    }
+    let pixels = w * h
+    if channels == 0u64 || pixels > std.u64.MAX / channels {
+        fail ba_anim.err("frame dimensions overflow the buffer length")
+    }
+    pixels * channels
+}
+
+/// Decoded RGBA8 pixels in row-major order (top row first), with a colour-space tag.
+@derive(Eq, Show)
+pub struct Rgba8Frame {
+    pub width: u32
+    pub height: u32
+    /// width * height * 4 bytes: R, G, B, A.
+    pub pixels: Vec<u8>
+    pub color_space: FrameColorSpace
+}
+
+/// Validate and construct an RGBA8 frame.
+pub fn Rgba8Frame.new(
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+    color_space: FrameColorSpace,
+) -> Rgba8Frame fails { ba_anim.AnimError } {
+    let frame = Rgba8Frame {
+        width: width,
+        height: height,
+        pixels: move pixels,
+        color_space: color_space,
+    }
+    Rgba8Frame.validate(frame)?
+    frame
+}
+
+/// Recheck dimensions and buffer length; useful after direct field edits.
+pub fn Rgba8Frame.validate(frame: Rgba8Frame) -> () fails { ba_anim.AnimError } {
+    let expected = vf_checked_pixel_count(frame.width, frame.height, 4u64)?
+    ba_anim.ensure_ok(
+        frame.pixels.len() == expected,
+        "RGBA8 buffer has ${frame.pixels.len()} bytes, expected ${expected} for ${frame.width}x${frame.height}",
+    )?
+}
+
+priv fn vf_linear_channel(cs: FrameColorSpace, b: u8) -> f32 {
+    match cs {
+        .Srgb => srgb8_to_linear(b)
+        .Linear => b.to_f32() / 255.0f32
+    }
+}
+
+/// Convert to straight-alpha linear RGBA32 using the sRGB curve when tagged
+/// sRGB, or byte/255 scaling when tagged Linear.
+pub fn Rgba8Frame.to_linear(frame: Rgba8Frame) -> LinearRgbaFrame fails { ba_anim.AnimError } {
+    Rgba8Frame.validate(frame)?
+    let out = Vec.with_capacity<f32>(frame.pixels.len())
+    let i: u64 = 0u64
+    while i < frame.pixels.len() {
+        out.push(vf_linear_channel(frame.color_space, frame.pixels[i]))
+        out.push(vf_linear_channel(frame.color_space, frame.pixels[i + 1u64]))
+        out.push(vf_linear_channel(frame.color_space, frame.pixels[i + 2u64]))
+        out.push(frame.pixels[i + 3u64].to_f32() / 255.0f32)
+        i += 4u64
+    }
+    LinearRgbaFrame.new(frame.width, frame.height, move out)?
+}
+
+/// Borrow one RGBA pixel, or None when out of bounds.
+pub fn Rgba8Frame.pixel(frame: Rgba8Frame, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= frame.width || y >= frame.height {
+        return .None
+    }
+    let row = y.to_u64() * frame.width.to_u64() + x.to_u64()
+    if row > std.u64.MAX / 4u64 {
+        return .None
+    }
+    let index = row * 4u64
+    let len = frame.pixels.len()
+    if index > len || len - index < 4u64 {
+        return .None
+    }
+    .Some([
+        frame.pixels[index],
+        frame.pixels[index + 1u64],
+        frame.pixels[index + 2u64],
+        frame.pixels[index + 3u64],
+    ])
+}
+
+/// Decoded straight-alpha linear RGBA32 pixels in row-major order (top first).
+/// Values must be finite; negative and HDR values above one are permitted.
+@derive(Eq)
+pub struct LinearRgbaFrame {
+    pub width: u32
+    pub height: u32
+    /// width * height * 4 floats: R, G, B, A.
+    pub pixels: Vec<f32>
+}
+
+pub fn LinearRgbaFrame.new(
+    width: u32,
+    height: u32,
+    move pixels: Vec<f32>,
+) -> LinearRgbaFrame fails { ba_anim.AnimError } {
+    let frame = LinearRgbaFrame {
+        width: width,
+        height: height,
+        pixels: move pixels,
+    }
+    LinearRgbaFrame.validate(frame)?
+    frame
+}
+
+/// Recheck dimensions, length and finite values.
+pub fn LinearRgbaFrame.validate(frame: LinearRgbaFrame) -> () fails { ba_anim.AnimError } {
+    let expected = vf_checked_pixel_count(frame.width, frame.height, 4u64)?
+    ba_anim.ensure_ok(
+        frame.pixels.len() == expected,
+        "linear RGBA buffer has ${frame.pixels.len()} floats, expected ${expected} for ${frame.width}x${frame.height}",
+    )?
+    let i: u64 = 0u64
+    while i < frame.pixels.len() {
+        if !std.f32.is_finite(frame.pixels[i]) {
+            fail ba_anim.err("linear RGBA buffer contains a non-finite value at index ${i}")
+        }
+        i += 1u64
+    }
+}
+
+priv fn vf_encode_channel(value: f32) -> u8 {
+    let lin = linear_to_srgb(value)
+    let clamped = std.f32.clamp(lin, 0.0f32, 1.0f32)
+    let scaled = clamped * 255.0f32 + 0.5f32
+    std.f32.floor(scaled).to_u8()
+}
+
+priv fn vf_encode_alpha(value: f32) -> u8 {
+    let clamped = std.f32.clamp(value, 0.0f32, 1.0f32)
+    let scaled = clamped * 255.0f32 + 0.5f32
+    std.f32.floor(scaled).to_u8()
+}
+
+/// Encode to RGBA8 sRGB, clamping channels to 0..=1 and rounding to nearest.
+pub fn LinearRgbaFrame.to_rgba8_srgb(frame: LinearRgbaFrame) -> Rgba8Frame fails { ba_anim.AnimError } {
+    LinearRgbaFrame.validate(frame)?
+    let out = Vec.with_capacity<u8>(frame.pixels.len())
+    let i: u64 = 0u64
+    while i < frame.pixels.len() {
+        out.push(vf_encode_channel(frame.pixels[i]))
+        out.push(vf_encode_channel(frame.pixels[i + 1u64]))
+        out.push(vf_encode_channel(frame.pixels[i + 2u64]))
+        out.push(vf_encode_alpha(frame.pixels[i + 3u64]))
+        i += 4u64
+    }
+    Rgba8Frame.new(frame.width, frame.height, move out, FrameColorSpace.Srgb)?
+}
+
+/// A decoded still, sequence frame or video frame usable as texture input.
+@derive(Eq)
+pub enum DecodedFrame {
+    /// 8-bit RGBA, tagged sRGB or linear.
+    Rgba8(Rgba8Frame)
+    /// Linear 32-bit float RGBA.
+    Linear(LinearRgbaFrame)
+}
+
+pub fn DecodedFrame.new_rgba8(
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+    color_space: FrameColorSpace,
+) -> DecodedFrame fails { ba_anim.AnimError } {
+    let frame = Rgba8Frame.new(width, height, move pixels, color_space)?
+    DecodedFrame.Rgba8(frame)
+}
+
+pub fn DecodedFrame.new_linear(
+    width: u32,
+    height: u32,
+    move pixels: Vec<f32>,
+) -> DecodedFrame fails { ba_anim.AnimError } {
+    let frame = LinearRgbaFrame.new(width, height, move pixels)?
+    DecodedFrame.Linear(frame)
+}
+
+/// Decode PNG or JPEG bytes into validated RGBA8; PNG alpha is preserved
+/// straight, JPEG gains opaque alpha.
+pub fn DecodedFrame.decode_encoded(bytes: [u8], color_space: FrameColorSpace) -> DecodedFrame fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(bytes.len() > 0u64, "encoded image is empty")?
+    let caps = image.Caps { max_pixels: std.u64.MAX, max_chunks: std.u64.MAX }
+    let probe_opt = image.probe(bytes, caps)
+    let .Some(header) = probe_opt else {
+        fail ba_anim.err("failed to inspect encoded image")
+    }
+    if !(header.format is .Png || header.format is .Jpeg) {
+        fail ba_anim.err("unsupported image format; only PNG and JPEG are supported")
+    }
+    if header.format is .Png && bytes.len() > 24u64 && bytes[24u64] == 16u8 {
+        let dec16_res = try image.png_decode_16(bytes, caps)
+        let .Ok(dec16) = dec16_res else {
+            fail ba_anim.err("failed to decode image")
+        }
+        let channels = dec16.color.channels().to_u64()
+        let total = dec16.width.to_u64() * dec16.height.to_u64()
+        let out = Vec.with_capacity<u8>(total * 4u64)
+        let samples = dec16.samples.view_of()
+        let i: u64 = 0u64
+        while i < total {
+            let base = i * channels
+            match dec16.color {
+                .Gray => {
+                    let g = vf_round16(samples[base])
+                    out.push(g)
+                    out.push(g)
+                    out.push(g)
+                    out.push(255u8)
+                }
+                .GrayAlpha => {
+                    let g = vf_round16(samples[base])
+                    out.push(g)
+                    out.push(g)
+                    out.push(g)
+                    out.push(vf_round16(samples[base + 1u64]))
+                }
+                .Rgb => {
+                    out.push(vf_round16(samples[base]))
+                    out.push(vf_round16(samples[base + 1u64]))
+                    out.push(vf_round16(samples[base + 2u64]))
+                    out.push(255u8)
+                }
+                .Rgba => {
+                    out.push(vf_round16(samples[base]))
+                    out.push(vf_round16(samples[base + 1u64]))
+                    out.push(vf_round16(samples[base + 2u64]))
+                    out.push(vf_round16(samples[base + 3u64]))
+                }
+            }
+            i += 1u64
+        }
+        return DecodedFrame.new_rgba8(dec16.width, dec16.height, move out, color_space)?
+    }
+    let dec_res = try image.decode(bytes, caps)
+    let .Ok(decoded) = dec_res else {
+        fail ba_anim.err("failed to decode image")
+    }
+    let pixels = move decoded.pixels
+    DecodedFrame.new_rgba8(decoded.w, decoded.h, move pixels, color_space)?
+}
+
+priv fn vf_round16(sample: u16) -> u8 {
+    return ((sample.to_u32() + 128u32) / 257u32).to_u8()
+}
+
+/// Read and decode one PNG or JPEG file.
+pub fn DecodedFrame.decode_file(path: str, color_space: FrameColorSpace) -> DecodedFrame needs { std.sys.Fs } fails { ba_anim.AnimError } {
+    let read_res = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read_res else {
+        fail ba_anim.err("failed to read image ${path}")
+    }
+    let dec_res = try DecodedFrame.decode_encoded(bytes.view_of(), color_space)
+    let .Ok(frame) = dec_res else {
+        fail ba_anim.err("failed to decode image ${path}")
+    }
+    frame
+}
+
+pub fn DecodedFrame.width(f: DecodedFrame) -> u32 {
+    match f {
+        .Rgba8(frame) => frame.width
+        .Linear(frame) => frame.width
+    }
+}
+
+pub fn DecodedFrame.height(f: DecodedFrame) -> u32 {
+    match f {
+        .Rgba8(frame) => frame.height
+        .Linear(frame) => frame.height
+    }
+}
+
+/// The colour space this frame's stored values are in.
+pub fn DecodedFrame.color_space(f: DecodedFrame) -> FrameColorSpace {
+    match f {
+        .Rgba8(frame) => frame.color_space
+        .Linear(_) => FrameColorSpace.Linear
+    }
+}
+
+pub fn DecodedFrame.validate(f: DecodedFrame) -> () fails { ba_anim.AnimError } {
+    match f {
+        .Rgba8(frame) => Rgba8Frame.validate(frame)?
+        .Linear(frame) => LinearRgbaFrame.validate(frame)?
+    }
+}
+
+/// Convert to validated straight-alpha linear RGBA32.
+pub fn DecodedFrame.to_linear(f: DecodedFrame) -> LinearRgbaFrame fails { ba_anim.AnimError } {
+    match f {
+        .Rgba8(frame) => Rgba8Frame.to_linear(frame)?
+        .Linear(frame) => {
+            LinearRgbaFrame.validate(frame)?
+            frame.clone()
+        }
+    }
+}
+
+/// Convert to validated RGBA8 sRGB (already-sRGB 8-bit frames are cloned).
+pub fn DecodedFrame.to_rgba8_srgb(f: DecodedFrame) -> Rgba8Frame fails { ba_anim.AnimError } {
+    let already = match f {
+        .Rgba8(frame) => frame.color_space == FrameColorSpace.Srgb
+        .Linear(_) => false
+    }
+    if already {
+        let .Rgba8(frame) = f else {
+            fail ba_anim.err("unreachable colour-space state")
+        }
+        Rgba8Frame.validate(frame)?
+        return frame.clone()
+    }
+    let lin = DecodedFrame.to_linear(f)?
+    LinearRgbaFrame.to_rgba8_srgb(lin)?
+}
+
+/// Whether the frame's stored values are already linear floats.
+pub fn DecodedFrame.is_linear_buffers(f: DecodedFrame) -> bool {
+    match f {
+        .Linear(_) => true
+        .Rgba8(_) => false
+    }
+}
+
+/// A still image or image-sequence path with image-user settings.
+@derive(Eq)
+pub struct ImageSequence {
+    /// Raw image path, stored as filepath or name in newer files.
+    pub path: str
+    /// Directory of the owning file used to resolve leading //.
+    pub blend_dir: Option<str>
+    /// Frame mapping settings.
+    pub user: ImageUser
+    /// True for sequence/movie images; still images ignore frame numbers.
+    pub animated: bool
+    /// True only for sequence sources; substitutes the frame into the path.
+    pub expand_frame: bool
+    pub color_space: FrameColorSpace
+    pub alpha_mode: AlphaMode
+}
+
+/// One resolved sequence/still path.
+@derive(Eq)
+pub struct ResolvedImagePath {
+    pub path: str
+    pub frame: FrameResolution
+}
+
+/// A resolved and decoded image-sequence frame.
+@derive(Eq)
+pub struct LoadedImageFrame {
+    pub path: str
+    pub frame: FrameResolution
+    pub image: DecodedFrame
+}
+
+/// A still image: its path is never frame-expanded.
+pub fn ImageSequence.still(path: str) -> ImageSequence {
+    ImageSequence {
+        path: path.clone(),
+        blend_dir: .None,
+        user: ImageUser.default(),
+        animated: false,
+        expand_frame: false,
+        color_space: FrameColorSpace.Srgb,
+        alpha_mode: AlphaMode.Straight,
+    }
+}
+
+/// An image sequence whose path is expanded per frame.
+pub fn ImageSequence.sequence(path: str) -> ImageSequence {
+    let out = ImageSequence.still(path)
+    out.animated = true
+    out.expand_frame = true
+    out
+}
+
+pub fn ImageSequence.with_blend_dir(seq: ImageSequence, dir: str) -> ImageSequence {
+    let out = seq.clone()
+    out.blend_dir = .Some(dir.clone())
+    out
+}
+
+pub fn ImageSequence.with_user(seq: ImageSequence, user: ImageUser) -> ImageSequence {
+    let out = seq.clone()
+    out.user = user
+    out
+}
+
+pub fn ImageSequence.with_color_space(seq: ImageSequence, color_space: FrameColorSpace) -> ImageSequence {
+    let out = seq.clone()
+    out.color_space = color_space
+    out
+}
+
+pub fn ImageSequence.with_alpha_mode(seq: ImageSequence, alpha_mode: AlphaMode) -> ImageSequence {
+    let out = seq.clone()
+    out.alpha_mode = alpha_mode
+    out
+}
+
+priv fn vf_blend_image_old(blend: ba_anim.blend.Blend, image_old: u64) -> Option<ba_anim.blend.Value> from { blend } {
+    let images = blend.ids("IM")
+    let i: u64 = 0u64
+    while i < images.len() {
+        let img = images[i]
+        if img.old == image_old && img.ty_eq("Image") {
+            return .Some(img)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Build from an image datablock. File stills, sequences and movies are
+/// accepted; generated, viewer, tiled (UDIM) and multilayer images are rejected.
+pub fn ImageSequence.from_blend(
+    blend: ba_anim.blend.Blend,
+    image_old: u64,
+    user: ImageUser,
+    blend_dir: Option<str>,
+) -> ImageSequence fails { ba_anim.AnimError } {
+    let image_opt = vf_blend_image_old(blend, image_old)
+    let .Some(image) = image_opt else {
+        fail ba_anim.err("image block ${image_old} not found or not an Image")
+    }
+    let image_name = image.id_name()
+    let image_type = vf_i16_of(image.int("type"))
+    ba_anim.ensure_ok(
+        image_type == 0i16,
+        "image '${image_name}' has unsupported type ${image_type} (only single-layer images are supported)",
+    )?
+    let source = vf_i16_of(image.int("source"))
+    let animated = source == 2i16 || source == 3i16
+    let expand_frame = source == 2i16
+    if !(source == 1i16 || source == 2i16 || source == 3i16) {
+        fail ba_anim.err("image '${image_name}' has source ${source}; only file, sequence and movie images are supported")
+    }
+    let path: str = if image.field("filepath") is .Some(_) {
+        image.string("filepath")
+    } else {
+        image.string("name")
+    }
+    let color_space: FrameColorSpace = if blend.get(image_old) is .Some(value) {
+        FrameColorSpace.from_blender_name(value.string("colorspace_settings.name"))
+    } else {
+        FrameColorSpace.Srgb
+    }
+    let alpha_mode: AlphaMode = if blend.get(image_old) is .Some(value) {
+        AlphaMode.from_blender(value.int("alpha_mode"))
+    } else {
+        AlphaMode.Straight
+    }
+    ImageSequence {
+        path: path,
+        blend_dir: blend_dir.clone(),
+        user: user,
+        animated: animated,
+        expand_frame: expand_frame,
+        color_space: color_space,
+        alpha_mode: alpha_mode,
+    }
+}
+
+/// Build from an image texture node: reads the node's image ID and embedded ImageUser.
+pub fn ImageSequence.from_node_texture(
+    blend: ba_anim.blend.Blend,
+    node: ba_anim.blend.Value,
+    blend_dir: Option<str>,
+) -> ImageSequence fails { ba_anim.AnimError } {
+    let image_old = node.ptr("id")
+    ba_anim.ensure_ok(image_old != 0u64, "image texture node has no image")?
+    let user = match ImageUser.from_node_texture(node) {
+        .Some(u) => u,
+        .None => ImageUser.default(),
+    }
+    ImageSequence.from_blend(blend, image_old, user, blend_dir)?
+}
+
+/// Resolve the scene frame to the actual file path using the frame mapping
+/// and path expansion rules.
+pub fn ImageSequence.resolve(seq: ImageSequence, scene_frame: i32) -> ResolvedImagePath fails { ba_anim.AnimError } {
+    let frame = ImageUser.resolve_image(seq.user, seq.animated, scene_frame)
+    let pattern: str = if seq.expand_frame {
+        expand_sequence_path(seq.path, frame.frame)?
+    } else {
+        seq.path.clone()
+    }
+    let path = resolve_blend_path(pattern, seq.blend_dir)?
+    ResolvedImagePath { path: path, frame: frame }
+}
+
+/// Resolve and decode one frame from disk.
+pub fn ImageSequence.load(seq: ImageSequence, scene_frame: i32) -> LoadedImageFrame needs { std.sys.Fs } fails { ba_anim.AnimError } {
+    let resolved = ImageSequence.resolve(seq, scene_frame)?
+    let image = DecodedFrame.decode_file(resolved.path, seq.color_space)?
+    LoadedImageFrame {
+        path: resolved.path,
+        frame: resolved.frame,
+        image: image,
+    }
+}
+
+/// Count consecutive existing files starting at the frame number embedded
+/// in the path (or 1 for hash/printf patterns). Still images report 1;
+/// movies require a video decoder and return an error.
+pub fn ImageSequence.discover_duration(seq: ImageSequence) -> i32 needs { std.sys.Fs } fails { ba_anim.AnimError } {
+    if !seq.animated {
+        return 1i32
+    }
+    ba_anim.ensure_ok(
+        seq.expand_frame,
+        "discovering movie duration requires a video decoder; only image sequences can be scanned",
+    )?
+    let start = match sequence_frame_info(seq.path) {
+        .Some(info) => info.0,
+        .None => 1i32,
+    }
+    let count: i32 = 0i32
+    let frame: i32 = start
+    while true {
+        let expanded = expand_sequence_path(seq.path, frame)?
+        let path = resolve_blend_path(expanded, seq.blend_dir)?
+        let stat_res = try std.sys.Fs.stat(path)
+        let is_file = match stat_res {
+            .Ok(st) => st.kind is .File,
+            .Err(_) => false,
+        }
+        if !is_file {
+            break
+        }
+        count = std.i32.saturating_add(count, 1i32)
+        if frame == std.i32.MAX {
+            break
+        }
+        frame = frame + 1i32
+    }
+    ba_anim.ensure_ok(count > 0i32, "no image sequence frames found for '${seq.path}'")?
+    count
+}
+
+/// Decoded video frames in display order (index 0 is frame 1), with
+/// image-user frame mapping and movie clamping semantics.
+pub struct DecodedVideo {
+    priv frames: Vec<DecodedFrame>
+    priv width: u32
+    priv height: u32
+}
+
+/// A frame selected from a DecodedVideo.
+@derive(Copy)
+pub struct ResolvedVideoFrame {
+    /// 1-based frame actually selected after the movie clamp.
+    pub frame_number: i32
+    /// Mapped ImageUser.framenr before the movie clamp to available frames.
+    pub requested_frame: i32
+    /// In-range flag for the configured user duration.
+    pub in_range: bool
+    pub frame: view DecodedFrame
+}
+
+/// True when the movie clamp changed the requested frame.
+pub fn ResolvedVideoFrame.was_clamped(r: ResolvedVideoFrame) -> bool {
+    r.frame_number != r.requested_frame
+}
+
+/// Validate and store decoded frames; all frames must be valid and share
+/// the same non-zero dimensions.
+pub fn DecodedVideo.new(move frames: Vec<DecodedFrame>) -> DecodedVideo fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(frames.len() > 0u64, "decoded video has no frames")?
+    ba_anim.ensure_ok(frames.len() <= 2147483647u64, "decoded video has too many frames")?
+    let .Some(first) = frames.get_view(0u64) else {
+        fail ba_anim.err("decoded video has no frames")
+    }
+    DecodedFrame.validate(first)?
+    let width = DecodedFrame.width(first)
+    let height = DecodedFrame.height(first)
+    let i: u64 = 0u64
+    while i < frames.len() {
+        let .Some(frame) = frames.get_view(i) else {
+            fail ba_anim.err("decoded video has no frames")
+        }
+        DecodedFrame.validate(frame)?
+        if DecodedFrame.width(frame) != width || DecodedFrame.height(frame) != height {
+            fail ba_anim.err("video frame ${i} is ${DecodedFrame.width(frame)}x${DecodedFrame.height(frame)}, expected ${width}x${height}")
+        }
+        i += 1u64
+    }
+    DecodedVideo { frames: move frames, width: width, height: height }
+}
+
+pub fn DecodedVideo.duration(v: DecodedVideo) -> i32 {
+    v.frames.len().to_i32()
+}
+
+pub fn DecodedVideo.width(v: DecodedVideo) -> u32 {
+    v.width
+}
+
+pub fn DecodedVideo.height(v: DecodedVideo) -> u32 {
+    v.height
+}
+
+pub fn DecodedVideo.frames(v: DecodedVideo) -> [DecodedFrame] from { v } {
+    v.frames.view_of()
+}
+
+/// Exact 1-based frame lookup without clamping.
+pub fn DecodedVideo.frame(v: DecodedVideo, frame_number: i32) -> Option<view DecodedFrame> from { v } {
+    if frame_number <= 0i32 {
+        return .None
+    }
+    let index = (frame_number - 1i32).to_u64()
+    v.frames.get_view(index)
+}
+
+/// Resolve a scene frame with the frame mapping. A user duration of zero
+/// adopts the decoded frame count, and the mapped frame is then clamped to
+/// 1..=available_frames just as the movie reader clamps frame - 1.
+pub fn DecodedVideo.resolve(
+    v: DecodedVideo,
+    user: ImageUser,
+    scene_frame: i32,
+) -> ResolvedVideoFrame from { v } fails { ba_anim.AnimError } {
+    ImageUser.validate(user)?
+    let duration = if user.duration == 0i32 {
+        DecodedVideo.duration(v)
+    } else {
+        user.duration
+    }
+    let effective = ImageUser {
+        start_frame: user.start_frame,
+        offset: user.offset,
+        cyclic: user.cyclic,
+        duration: duration,
+    }
+    let resolution = ImageUser.resolve(effective, scene_frame)
+    let requested_frame = resolution.frame
+    let available = DecodedVideo.duration(v)
+    let frame_number = if requested_frame < 1i32 {
+        1i32
+    } else if requested_frame > available {
+        available
+    } else {
+        requested_frame
+    }
+    let index = (frame_number - 1i32).to_u64()
+    let .Some(frame) = v.frames.get_view(index) else {
+        fail ba_anim.err("video frame index out of range")
+    }
+    ResolvedVideoFrame {
+        frame_number: frame_number,
+        requested_frame: requested_frame,
+        in_range: resolution.in_range,
+        frame: frame,
+    }
+}
+
+priv fn vf_last_component_start(path: str) -> u64 {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+/// Last dot in the final path component that has a non-dot character before
+/// it, or the end of the string.
+priv fn vf_extension_index(basename: str) -> u64 {
+    let extension = basename.len()
+    let has_non_ext = false
+    let i: u64 = 0u64
+    while i < basename.len() {
+        let b = basename.byte(i)
+        if b == 46u8 {
+            if has_non_ext {
+                extension = i
+            }
+        } else {
+            has_non_ext = true
+        }
+        i += 1u64
+    }
+    extension
+}
+
+priv fn vf_hash_run(basename: str) -> Option<(u64, u64)> {
+    let run_opt: Option<(u64, u64)> = .None
+    let index: u64 = 0u64
+    while index < basename.len() {
+        if basename.byte(index) == 35u8 {
+            let start = index
+            while index < basename.len() && basename.byte(index) == 35u8 {
+                index += 1u64
+            }
+            run_opt = .Some((start, index))
+        } else {
+            index += 1u64
+        }
+    }
+    run_opt
+}
+
+priv fn vf_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn vf_digit_run(stem: str) -> Option<(u64, u64)> {
+    let cursor = stem.len()
+    while cursor > 0u64 {
+        cursor -= 1u64
+        if vf_is_digit(stem.byte(cursor)) {
+            let end = cursor + 1u64
+            while cursor > 0u64 && vf_is_digit(stem.byte(cursor - 1u64)) {
+                cursor -= 1u64
+            }
+            return .Some((cursor, end))
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct VfPrintfRun {
+    start: u64,
+    end: u64,
+    width: u64,
+    zero_padded: bool,
+    overflow: bool,
+}
+
+/// Last printf-style integer conversion (%d, %04d, %i) in stem.
+priv fn vf_printf_run(stem: str) -> Option<VfPrintfRun> {
+    let result: Option<VfPrintfRun> = .None
+    let n = stem.len()
+    let index: u64 = 0u64
+    while index < n {
+        if stem.byte(index) == 37u8 {
+            let start = index
+            index += 1u64
+            if index < n && stem.byte(index) == 37u8 {
+                index += 1u64
+            } else {
+                let zero_padded = index < n && stem.byte(index) == 48u8
+                if zero_padded {
+                    index += 1u64
+                }
+                let width_start = index
+                let width: u64 = 0u64
+                let overflow = false
+                let parsing = true
+                while parsing && index < n {
+                    let b = stem.byte(index)
+                    if vf_is_digit(b) {
+                        if !overflow {
+                            let d = (b - 48u8).to_u64()
+                            if width > (std.u64.MAX - d) / 10u64 {
+                                overflow = true
+                                width = std.u64.MAX
+                            } else {
+                                width = width * 10u64 + d
+                            }
+                        }
+                        index += 1u64
+                    } else {
+                        parsing = false
+                    }
+                }
+                let effective_width = if index == width_start && zero_padded { 0u64 } else { width }
+                let matched = index < n && (stem.byte(index) == 100u8 || stem.byte(index) == 105u8)
+                if matched {
+                    index += 1u64
+                    result = .Some(VfPrintfRun {
+                        start: start,
+                        end: index,
+                        width: effective_width,
+                        zero_padded: zero_padded,
+                        overflow: overflow,
+                    })
+                } else {
+                    index = start + 1u64
+                }
+            }
+        } else {
+            index += 1u64
+        }
+    }
+    result
+}
+
+/// Zero-pad the magnitude to at least digits digits, keeping a leading minus
+/// outside the padding.
+priv fn vf_format_precision(value: i32, digits: u64) -> str {
+    let negative = value < 0i32
+    let v64 = value.to_i64()
+    let magnitude: i64 = if negative { -v64 } else { v64 }
+    let body = "${magnitude}"
+    let pad = if digits > body.len() { digits - body.len() } else { 0u64 }
+    let zeros = if pad > 0u64 { std.text.repeat("0", pad) } else { "" }
+    if negative {
+        "-${zeros}${body}"
+    } else {
+        "${zeros}${body}"
+    }
+}
+
+/// Format a signed integer with printf %[0][width]d padding.
+priv fn vf_format_printf(frame: i32, width: u64, zero_padded: bool) -> str {
+    let negative = frame < 0i32
+    let v64 = frame.to_i64()
+    let magnitude: i64 = if negative { -v64 } else { v64 }
+    let digits = "${magnitude}"
+    let sign = if negative { "-" } else { "" }
+    let current = sign.len() + digits.len()
+    let pad = if width > current { width - current } else { 0u64 }
+    if zero_padded {
+        let zeros = if pad > 0u64 { std.text.repeat("0", pad) } else { "" }
+        "${sign}${zeros}${digits}"
+    } else {
+        let spaces = if pad > 0u64 { std.text.repeat(" ", pad) } else { "" }
+        "${spaces}${sign}${digits}"
+    }
+}
+
+/// Extract the last digit run in the basename stem: (value, digit_count).
+/// Returns None when there is no run or it does not fit a non-negative i32.
+pub fn sequence_frame_info(path: str) -> Option<(i32, u64)> {
+    let start = vf_last_component_start(path)
+    let basename = path[start..path.len()]
+    let extension = vf_extension_index(basename)
+    let stem = basename[0u64..extension]
+    if vf_hash_run(basename) is .Some(_) || vf_printf_run(basename) is .Some(_) {
+        return .None
+    }
+    let run_opt = vf_digit_run(stem)
+    let .Some((begin, end)) = run_opt else {
+        return .None
+    }
+    let value: i64 = 0i64
+    let di: u64 = begin
+    while di < end {
+        let d = (stem.byte(di) - 48u8).to_i64()
+        if value > (2147483647i64 - d) / 10i64 {
+            return .None
+        }
+        value = value * 10i64 + d
+        di += 1u64
+    }
+    .Some((value.to_i32(), end - begin))
+}
+
+/// Expand a sequence path for frame.
+///
+/// Placeholders in the final path component are selected in this order: the
+/// last run of #, then the last %[0][width]d conversion, then the last digit
+/// run in the stem before the extension (zero-padded to its original width,
+/// negative frames clamped to zero), or, with no placeholder, the unpadded
+/// frame appended before the extension.
+pub fn expand_sequence_path(pattern: str, frame: i32) -> str fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(pattern.len() > 0u64, "image sequence path is empty")?
+    let start = vf_last_component_start(pattern)
+    let basename = pattern[start..pattern.len()]
+    let extension = vf_extension_index(basename)
+
+    let hash_opt = vf_hash_run(basename)
+    if hash_opt is .Some(run) {
+        let run_start = run.0
+        let run_end = run.1
+        let out = std.text.with_capacity(pattern.len())
+        out.push(pattern[0u64..start + run_start])
+        out.push(vf_format_precision(frame, run_end - run_start))
+        out.push(pattern[start + run_end..pattern.len()])
+        return out
+    }
+
+    let printf_opt = vf_printf_run(basename)
+    if printf_opt is .Some(run) {
+        if run.overflow {
+            fail ba_anim.err("sequence frame width overflows")
+        }
+        // Blender 5.3's FILE_MAX / Image.filepath DNA buffer is 1024 bytes and
+        // OS filename limits are <= 255 bytes, so a wider printf format cannot
+        // name a real frame; reject it before std.text.repeat allocates the pad.
+        if run.width > 1024u64 {
+            fail ba_anim.err("sequence frame width too large")
+        }
+        let formatted = vf_format_printf(frame, run.width, run.zero_padded)
+        let out = std.text.with_capacity(pattern.len())
+        out.push(pattern[0u64..start + run.start])
+        out.push(formatted)
+        out.push(pattern[start + run.end..pattern.len()])
+        return out
+    }
+
+    let stem = basename[0u64..extension]
+    let digit_opt = vf_digit_run(stem)
+    if digit_opt is .Some(run) {
+        let run_start = run.0
+        let run_end = run.1
+        let nonneg: i32 = if frame < 0i32 { 0i32 } else { frame }
+        let out = std.text.with_capacity(pattern.len())
+        out.push(pattern[0u64..start + run_start])
+        out.push(vf_format_precision(nonneg, run_end - run_start))
+        out.push(pattern[start + run_end..pattern.len()])
+        return out
+    }
+
+    let insert = start + extension
+    let nonneg: i32 = if frame < 0i32 { 0i32 } else { frame }
+    let out = std.text.with_capacity(pattern.len())
+    out.push(pattern[0u64..insert])
+    out.push("${nonneg}")
+    out.push(pattern[insert..pattern.len()])
+    out
+}
+
+/// Resolve an image path: backslashes become /, a leading // is joined to
+/// blend_dir (the directory containing the .blend) or stripped when no
+/// directory is known, and other relative or absolute paths pass through.
+pub fn resolve_blend_path(path: str, blend_dir: Option<str>) -> str fails { ba_anim.AnimError } {
+    return resolve_blend_path_in(std.path.host_flavor(), path, blend_dir)?
+}
+
+/// Resolve an image path with an explicit path flavor.
+pub fn resolve_blend_path_in(
+    flavor: std.path.PathFlavor,
+    path: str,
+    blend_dir: Option<str>
+) -> str fails { ba_anim.AnimError } {
+    ba_anim.ensure_ok(path.len() > 0u64, "image path is empty")?
+    let normalized = std.text.replace(path, "\\", "/")
+    if std.text.starts_with(normalized, "//") {
+        let after = normalized[2u64..normalized.len()]
+        let skip: u64 = 0u64
+        while skip < after.len() && after.byte(skip) == 47u8 {
+            skip += 1u64
+        }
+        let relative = after[skip..after.len()].clone()
+        ba_anim.ensure_ok(relative.len() > 0u64, "blend-relative image path has no file name")?
+        return match blend_dir {
+            .Some(directory) => std.path.join_in(flavor, directory, relative)
+            .None => relative,
+        }
+    }
+    normalized
+}

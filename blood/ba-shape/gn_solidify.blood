@@ -1,0 +1,376 @@
+namespace ba_shape.gn
+
+// CPU solidify modifier: extrudes a two-layer shell from a mesh surface.
+// The original layer receives the larger signed offset and the reversed copy
+// receives the smaller one; optional rim quads close every open boundary.
+// Face attributes are carried to both layers and to each rim face.
+
+@derive(Copy, Eq, Hash)
+priv struct GnsEdgeKey {
+    priv lo: u32 = 0
+    priv hi: u32 = 0
+}
+
+priv fn gns_ensure(cond: bool, message: str) -> () fails { GnError } {
+    if !cond {
+        fail GnError { message: message.clone() }
+    }
+}
+
+priv fn gns_edge_key(a: u32, b: u32) -> GnsEdgeKey {
+    if a < b {
+        GnsEdgeKey { lo: a, hi: b }
+    } else {
+        GnsEdgeKey { lo: b, hi: a }
+    }
+}
+
+priv fn gns_copy_u32(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn gns_validate_indices(mesh: Mesh, v: u64) -> () fails { GnError } {
+    let faces = Topology.faces(mesh.topology)
+    let f: u64 = 0u64
+    while f < faces.len() {
+        let face = faces[f]
+        let k: u64 = 0u64
+        while k < face.len() {
+            gns_ensure(face[k].to_u64() < v, "topology index out of range")?
+            k += 1u64
+        }
+        f += 1u64
+    }
+}
+
+priv fn gns_boundary_edges(mesh: Mesh, v: u64) -> Vec<(u32, u32, u32)> fails { GnError } {
+    let faces = Topology.faces(mesh.topology)
+    let face_count = faces.len()
+    gns_ensure(face_count <= std.u32.MAX.to_u64(), "too many faces")?
+    let counts: Map<GnsEdgeKey, u32> = Map.new<GnsEdgeKey, u32>()
+
+    let f: u64 = 0u64
+    while f < face_count {
+        let face = faces[f]
+        let n = face.len()
+        let k: u64 = 0u64
+        while k < n {
+            gns_ensure(face[k].to_u64() < v, "topology index out of range")?
+            k += 1u64
+        }
+        if n >= 2u64 {
+            let i: u64 = 0u64
+            while i < n {
+                let a = face[i]
+                let b = face[(i + 1u64) % n]
+                if a != b {
+                    let key = gns_edge_key(a, b)
+                    let prev = counts.lookup(key) ?? 0u32
+                    counts.insert(key, prev + 1u32)
+                }
+                i += 1u64
+            }
+        }
+        f += 1u64
+    }
+
+    let result: Vec<(u32, u32, u32)> = Vec.new<(u32, u32, u32)>()
+    let g: u64 = 0u64
+    while g < face_count {
+        let face = faces[g]
+        let n = face.len()
+        if n >= 2u64 {
+            let i: u64 = 0u64
+            while i < n {
+                let a = face[i]
+                let b = face[(i + 1u64) % n]
+                if a != b {
+                    let key = gns_edge_key(a, b)
+                    if counts.lookup(key) is .Some(count) {
+                        if count == 1u32 {
+                            result.push((a, b, g.to_u32()))
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        g += 1u64
+    }
+    result
+}
+
+priv fn gns_push_checked(mut topo: Topology, face: [u32]) -> () fails { GnError } {
+    let len = topo.indices.len().checked_add(face.len()) ?? fail GnError {
+        message: "solidify topology index count overflow",
+    }
+    check_size(len)?
+    topo.push(face)
+}
+
+priv fn gns_build_shell_topology(
+    mesh: Mesh,
+    v: u64,
+    layer_same: u32,
+    layer_reversed: u32,
+    rim: bool,
+) -> (Topology, Vec<u32>) fails { GnError } {
+    let face_count = Topology.face_count(mesh.topology)
+    gns_ensure(face_count <= std.u32.MAX.to_u64(), "too many faces")?
+    let double_faces = face_count.checked_mul(2u64) ?? fail GnError {
+        message: "too many faces",
+    }
+    if double_faces > 0u64 {
+        check_size(double_faces)?
+    }
+
+    let boundary: Vec<(u32, u32, u32)> = Vec.new<(u32, u32, u32)>()
+    if rim {
+        boundary = gns_boundary_edges(mesh, v)?
+    } else {
+        gns_validate_indices(mesh, v)?
+    }
+
+    let new_face_count = double_faces.checked_add(boundary.len()) ?? fail GnError {
+        message: "too many faces",
+    }
+    if new_face_count > 0u64 {
+        check_size(new_face_count)?
+    }
+
+    let faces = Topology.faces(mesh.topology)
+    let topo = Topology.default()
+    let face_ids: Vec<u32> = Vec.with_capacity<u32>(new_face_count)
+    let tmp: Vec<u32> = Vec.new<u32>()
+
+    let f: u64 = 0u64
+    while f < face_count {
+        tmp.clear()
+        let face = faces[f]
+        let k: u64 = 0u64
+        while k < face.len() {
+            tmp.push(layer_same + face[k])
+            k += 1u64
+        }
+        gns_push_checked(mut topo, tmp.view_of())?
+        face_ids.push(f.to_u32())
+        f += 1u64
+    }
+
+    let g: u64 = 0u64
+    while g < face_count {
+        tmp.clear()
+        let face = faces[g]
+        let k: u64 = face.len()
+        while k > 0u64 {
+            k -= 1u64
+            tmp.push(layer_reversed + face[k])
+        }
+        gns_push_checked(mut topo, tmp.view_of())?
+        face_ids.push(g.to_u32())
+        g += 1u64
+    }
+
+    let bi: u64 = 0u64
+    while bi < boundary.len() {
+        let a = boundary[bi].0
+        let b = boundary[bi].1
+        let owner = boundary[bi].2
+        tmp.clear()
+        tmp.push(layer_same + a)
+        tmp.push(layer_reversed + a)
+        tmp.push(layer_reversed + b)
+        tmp.push(layer_same + b)
+        gns_push_checked(mut topo, tmp.view_of())?
+        face_ids.push(owner)
+        bi += 1u64
+    }
+
+    (topo, face_ids)
+}
+
+priv fn gns_copy_face_attr(attr: [u32], original_faces: u64, face_ids: [u32]) -> Vec<u32> fails { GnError } {
+    if attr.len() == 0u64 {
+        return gns_copy_u32(attr)
+    }
+    gns_ensure(
+        attr.len() == original_faces,
+        "face attribute length mismatch",
+    )?
+    gather(attr, face_ids)?
+}
+
+priv fn gns_duplicate_uvs(mesh: Mesh, v: u64, out_len: u64) -> Vec<math.Vec2> fails { GnError } {
+    let uv_len = mesh.uvs.len()
+    gns_ensure(uv_len == 0u64 || uv_len == v, "uvs length mismatch")?
+    if uv_len == 0u64 {
+        return Vec.filled<math.Vec2>(out_len, math.Vec2.ZERO)
+    }
+    gns_ensure(v <= std.u32.MAX.to_u64(), "too many vertices")?
+    let ids: Vec<u32> = Vec.with_capacity<u32>(out_len)
+    let i: u64 = 0u64
+    while i < v {
+        ids.push(i.to_u32())
+        i += 1u64
+    }
+    i = 0u64
+    while i < v {
+        ids.push(i.to_u32())
+        i += 1u64
+    }
+    gather_vec2(mesh.uvs.view_of(), ids.view_of())?
+}
+
+priv fn gns_solidify_positions(
+    mesh: Mesh,
+    v: u64,
+    out_len: u64,
+    first_shift: f32,
+    second_shift: f32,
+) -> Vec<math.Vec4> {
+    let out: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(out_len)
+    let i: u64 = 0u64
+    while i < v {
+        let p = math.Vec4.truncate(mesh.positions[i])
+        let n = math.Vec4.truncate(mesh.normals[i])
+        let q = math.Vec3.add(p, math.Vec3.scale(n, first_shift))
+        out.push(math.Vec3.extend(q, 1.0f32))
+        i += 1u64
+    }
+    i = 0u64
+    while i < v {
+        let p = math.Vec4.truncate(mesh.positions[i])
+        let n = math.Vec4.truncate(mesh.normals[i])
+        let q = math.Vec3.add(p, math.Vec3.scale(n, second_shift))
+        out.push(math.Vec3.extend(q, 1.0f32))
+        i += 1u64
+    }
+    out
+}
+
+priv fn gns_extrude_positions(
+    mesh: Mesh,
+    v: u64,
+    out_len: u64,
+    offset: math.Vec3,
+) -> Vec<math.Vec4> {
+    let out: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(out_len)
+    let i: u64 = 0u64
+    while i < v {
+        let p = math.Vec4.truncate(mesh.positions[i])
+        out.push(math.Vec3.extend(p, 1.0f32))
+        i += 1u64
+    }
+    i = 0u64
+    while i < v {
+        let p = math.Vec3.add(math.Vec4.truncate(mesh.positions[i]), offset)
+        out.push(math.Vec3.extend(p, 1.0f32))
+        i += 1u64
+    }
+    out
+}
+
+pub fn apply_solidify(cfg: Solidify, mesh: Mesh) -> Mesh fails { GnError } {
+    cfg.apply(mesh)?
+}
+
+pub fn Solidify.apply(cfg: Solidify, mesh: Mesh) -> Mesh fails { GnError } {
+    cfg.apply_with_flip(mesh, false)?
+}
+
+pub fn Solidify.apply_flipped(cfg: Solidify, mesh: Mesh) -> Mesh fails { GnError } {
+    cfg.apply_with_flip(mesh, true)?
+}
+
+pub fn Solidify.apply_with_flip(cfg: Solidify, mesh: Mesh, flip: bool) -> Mesh fails { GnError } {
+    gns_ensure(
+        std.f32.is_finite(cfg.thickness),
+        "solidify thickness must be finite",
+    )?
+    gns_ensure(
+        std.f32.is_finite(cfg.offset),
+        "solidify offset must be finite",
+    )?
+
+    let outer_shift = cfg.thickness * (0.5f32 + 0.5f32 * cfg.offset)
+    let inner_shift = cfg.thickness * (0.5f32 - 0.5f32 * cfg.offset)
+    gns_ensure(
+        std.f32.is_finite(outer_shift) && std.f32.is_finite(inner_shift),
+        "solidify shell offset overflow",
+    )?
+    let ofs_orig = -inner_shift
+    let ofs_new = outer_shift
+    let high: f32 = if ofs_new >= ofs_orig { ofs_new } else { ofs_orig }
+    let low: f32 = if ofs_new >= ofs_orig { ofs_orig } else { ofs_new }
+    let first_shift: f32 = if flip { low } else { high }
+    let second_shift: f32 = if flip { high } else { low }
+
+    let v = Mesh.vertex_count(mesh)
+    if v == 0u64 {
+        return mesh.clone()
+    }
+    gns_ensure(
+        mesh.normals.len() == v,
+        "normals length mismatch",
+    )?
+    gns_ensure(v <= std.u32.MAX.to_u64(), "too many vertices")?
+    let out_len = v.checked_mul(2u64) ?? fail GnError {
+        message: "too many vertices",
+    }
+    check_size(out_len)?
+
+    let (topology, face_ids) = gns_build_shell_topology(mesh, v, 0u32, v.to_u32(), cfg.rim)?
+    let positions = gns_solidify_positions(mesh, v, out_len, first_shift, second_shift)
+    let uvs = gns_duplicate_uvs(mesh, v, out_len)?
+    let original_faces = Topology.face_count(mesh.topology)
+    let materials = gns_copy_face_attr(
+        mesh.materials.view_of(),
+        original_faces,
+        face_ids.view_of(),
+    )?
+    let smooth = gns_copy_face_attr(
+        mesh.smooth.view_of(),
+        original_faces,
+        face_ids.view_of(),
+    )?
+    Mesh.from_parts(positions, uvs, topology, materials, smooth)?
+}
+
+pub fn Solidify.extrude(mesh: Mesh, offset: math.Vec3) -> Mesh fails { GnError } {
+    gns_ensure(
+        math.Vec3.is_finite(offset),
+        "extrude offset must be finite",
+    )?
+
+    let v = Mesh.vertex_count(mesh)
+    if v == 0u64 {
+        return mesh.clone()
+    }
+    gns_ensure(v <= std.u32.MAX.to_u64(), "too many vertices")?
+    let out_len = v.checked_mul(2u64) ?? fail GnError {
+        message: "too many vertices",
+    }
+    check_size(out_len)?
+
+    let (topology, face_ids) = gns_build_shell_topology(mesh, v, v.to_u32(), 0u32, true)?
+    let positions = gns_extrude_positions(mesh, v, out_len, offset)
+    let uvs = gns_duplicate_uvs(mesh, v, out_len)?
+    let original_faces = Topology.face_count(mesh.topology)
+    let materials = gns_copy_face_attr(
+        mesh.materials.view_of(),
+        original_faces,
+        face_ids.view_of(),
+    )?
+    let smooth = gns_copy_face_attr(
+        mesh.smooth.view_of(),
+        original_faces,
+        face_ids.view_of(),
+    )?
+    Mesh.from_parts(positions, uvs, topology, materials, smooth)?
+}

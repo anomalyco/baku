@@ -1,0 +1,571 @@
+namespace ba_core.blend_bridge.corner_tris
+
+//! Blender's corner triangles (`mesh_tessellate.cc`). A quad keeps diagonal
+//! 0-2 unless that folds it; larger faces are projected along their Newell
+//! normal and ear clipped by `BLI_polyfill_calc`. All sign tests run in
+//! single precision in Blender's operation order: they pick the diagonals.
+
+priv const UNSET: u32 = std.u32.MAX
+priv const CONCAVE: i8 = -1i8
+priv const TANGENTIAL: i8 = 0i8
+priv const CONVEX: i8 = 1i8
+
+@derive(Copy)
+priv struct Node {
+    neg: u32
+    pos: u32
+    index: u32
+    axis: u64
+    removed: bool
+    parent: u32
+}
+
+priv struct Tri {
+    edge: [[f32; 2]; 3]
+    c: [f32; 3]
+}
+
+priv fn Tri.new(v: [[f32; 2]; 3]) -> Tri {
+    let edge = [[0.0f32; 2]; 3]
+    let c = [0.0f32; 3]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let n = v[(i + 1u64) % 3u64]
+        edge[i] = [n[0] - v[i][0], n[1] - v[i][1]]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        c[i] = (edge[i][0] * v[i][1]) - (v[i][0] * edge[i][1])
+        i += 1u64
+    }
+    Tri { edge: edge, c: c }
+}
+
+priv fn Tri.contains(t: Tri, co: [f32; 2]) -> bool {
+    let found = true
+    let order = [1u64, 2u64, 0u64]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let i = order[k]
+        if (t.edge[i][1] * co[0]) - (t.edge[i][0] * co[1]) + t.c[i] < 0.0f32 {
+            found = false
+            break
+        }
+        k += 1u64
+    }
+    found
+}
+
+priv struct Fill {
+    coords: [[f32; 2]]
+    next: Vec<u32>
+    prev: Vec<u32>
+    sign: Vec<i8>
+    dirty: Vec<bool>
+    last_hit: Vec<u32>
+    head: u32
+    count: u64
+    concave: u64
+    nodes: Vec<Node>
+    map: Vec<u32>
+    root: u32
+    live: u64
+}
+
+priv fn signum(a: f32) -> i8 {
+    if a > 0.0f32 {
+        return CONVEX
+    } else if a == 0.0f32 {
+        return TANGENTIAL
+    }
+    CONCAVE
+}
+
+priv fn Fill.calc_sign(mut f: Fill, i: u32) {
+    let v1 = f.coords[f.next[i.to_u64()].to_u64()]
+    let v2 = f.coords[i.to_u64()]
+    let v3 = f.coords[f.prev[i.to_u64()].to_u64()]
+    let d2 = [v2[0] - v1[0], v2[1] - v1[1]]
+    let d3 = [v3[0] - v1[0], v3[1] - v1[1]]
+    f.sign[i.to_u64()] = signum((d2[0] * d3[1]) - (d3[0] * d2[1]))
+}
+
+priv fn Fill.balance(mut f: Fill, ofs: u64, len: u64, axis: u64) -> u32 {
+    if len == 0u64 {
+        return UNSET
+    }
+    if len == 1u64 {
+        return ofs.to_u32()
+    }
+    let median = len / 2u64
+    let neg: u64 = 0u64
+    let pos: u64 = len - 1u64
+    while pos > neg {
+        let co = f.coords[f.nodes[ofs + pos].index.to_u64()][axis]
+        let i: u64 = neg
+        let j: u64 = pos
+        loop {
+            while f.coords[f.nodes[ofs + i].index.to_u64()][axis] < co {
+                i += 1u64
+            }
+            j -= 1u64
+            while f.coords[f.nodes[ofs + j].index.to_u64()][axis] > co && j > neg {
+                j -= 1u64
+            }
+            if i >= j {
+                break
+            }
+            let a = f.nodes[ofs + i].index
+            let b = f.nodes[ofs + j].index
+            f.nodes[ofs + i].index = b
+            f.nodes[ofs + j].index = a
+            i += 1u64
+        }
+        let a2 = f.nodes[ofs + i].index
+        let b2 = f.nodes[ofs + pos].index
+        f.nodes[ofs + i].index = b2
+        f.nodes[ofs + pos].index = a2
+        if i >= median {
+            pos = i - 1u64
+        }
+        if i <= median {
+            neg = i + 1u64
+        }
+    }
+    f.nodes[ofs + median].axis = axis
+    let neg_node = f.balance(ofs, median, 1u64 - axis)
+    let pos_node = f.balance(ofs + median + 1u64, len - (median + 1u64), 1u64 - axis)
+    f.nodes[ofs + median].neg = neg_node
+    f.nodes[ofs + median].pos = pos_node
+    (ofs + median).to_u32()
+}
+
+priv fn Fill.build(mut f: Fill) {
+    let n = f.coords.len()
+    let nodes = Vec.with_capacity<Node>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if f.sign[i] != CONVEX {
+            nodes.push(Node {
+                neg: UNSET,
+                pos: UNSET,
+                index: i.to_u32(),
+                axis: 0u64,
+                removed: false,
+                parent: UNSET,
+            })
+        }
+        i += 1u64
+    }
+    f.nodes = nodes
+    f.live = f.nodes.len()
+    f.map = Vec.filled<u32>(n, UNSET)
+    f.root = f.balance(0u64, f.nodes.len(), 0u64)
+    i = 0u64
+    while i < f.nodes.len() {
+        let neg = f.nodes[i].neg
+        let pos = f.nodes[i].pos
+        let index = f.nodes[i].index
+        let children = [neg, pos]
+        let k: u64 = 0u64
+        while k < 2u64 {
+            let child = children[k]
+            if child != UNSET {
+                f.nodes[child.to_u64()].parent = i.to_u32()
+            }
+            k += 1u64
+        }
+        f.map[index.to_u64()] = i.to_u32()
+        i += 1u64
+    }
+    f.nodes[f.root.to_u64()].parent = UNSET
+}
+
+priv fn Fill.remove_node(mut f: Fill, index: u32) {
+    let at = f.map[index.to_u64()]
+    if at == UNSET {
+        return
+    }
+    f.map[index.to_u64()] = UNSET
+    f.live -= 1u64
+    f.nodes[at.to_u64()].removed = true
+    let cur = at
+    loop {
+        let node = f.nodes[cur.to_u64()]
+        if node.parent == UNSET {
+            break
+        }
+        let child: u32 = if node.neg == UNSET {
+            node.pos
+        } else if node.pos == UNSET {
+            node.neg
+        } else {
+            break
+        }
+        let p_idx = node.parent.to_u64()
+        if f.nodes[p_idx].neg == cur {
+            f.nodes[p_idx].neg = child
+        } else {
+            f.nodes[p_idx].pos = child
+        }
+        let parent_removed = f.nodes[p_idx].removed
+        if child != UNSET {
+            f.nodes[child.to_u64()].parent = node.parent
+        }
+        if !parent_removed {
+            break
+        }
+        cur = node.parent
+    }
+}
+
+priv fn Fill.hit(
+    f: Fill,
+    ind: [u32; 3],
+    tri: Tri,
+    center: [f32; 2],
+    bounds: [[f32; 2]; 2],
+    at: u32,
+) -> u32 {
+    let node = f.nodes[at.to_u64()]
+    let co = f.coords[node.index.to_u64()]
+    if !node.removed && tri.contains(co) && ind[0] != node.index && ind[1] != node.index && ind[2] != node.index {
+        return node.index
+    }
+    let axis = node.axis
+    let first_side: u32 = if center[axis] > co[axis] {
+        if node.pos != UNSET && co[axis] <= bounds[axis][1] {
+            f.hit(ind, tri, center, bounds, node.pos)
+        } else {
+            UNSET
+        }
+    } else {
+        if node.neg != UNSET && co[axis] >= bounds[axis][0] {
+            f.hit(ind, tri, center, bounds, node.neg)
+        } else {
+            UNSET
+        }
+    }
+    if first_side != UNSET {
+        return first_side
+    }
+    if center[axis] > co[axis] {
+        if node.neg != UNSET && co[axis] >= bounds[axis][0] {
+            return f.hit(ind, tri, center, bounds, node.neg)
+        }
+    } else {
+        if node.pos != UNSET && co[axis] <= bounds[axis][1] {
+            return f.hit(ind, tri, center, bounds, node.pos)
+        }
+    }
+    UNSET
+}
+
+priv fn Fill.blocked(f: Fill, ind: [u32; 3]) -> u32 {
+    let v = [[0.0f32; 2]; 3]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        v[k] = f.coords[ind[k].to_u64()]
+        k += 1u64
+    }
+    let bounds = [[0.0f32; 2]; 2]
+    k = 0u64
+    while k < 2u64 {
+        let low = v[0][k]
+        let high = v[0][k]
+        let pi: u64 = 1u64
+        while pi < 3u64 {
+            let p = v[pi]
+            if p[k] < low {
+                low = p[k]
+            }
+            if high < p[k] {
+                high = p[k]
+            }
+            pi += 1u64
+        }
+        bounds[k] = [low, high]
+        k += 1u64
+    }
+    let center = [0.0f32; 2]
+    k = 0u64
+    while k < 2u64 {
+        center[k] = (v[0][k] + v[1][k] + v[2][k]) * (1.0f32 / 3.0f32)
+        k += 1u64
+    }
+    f.hit(ind, Tri.new(v), center, bounds, f.root)
+}
+
+priv fn Fill.is_ear(mut f: Fill, tip: u32, accept: i8) -> bool {
+    if f.concave == 0u64 {
+        return true
+    }
+    let t = tip.to_u64()
+    if f.sign[t] != accept {
+        return false
+    }
+    let ind = [tip, f.next[t], f.prev[t]]
+    let cached = f.last_hit[t]
+    if cached != UNSET {
+        if !f.dirty[t] {
+            if f.map[cached.to_u64()] != UNSET {
+                return false
+            }
+        } else if f.map[cached.to_u64()] != UNSET
+            && ind[0] != cached && ind[1] != cached && ind[2] != cached
+        {
+            let tv = [f.coords[ind[0].to_u64()], f.coords[ind[1].to_u64()], f.coords[ind[2].to_u64()]]
+            if Tri.new(tv).contains(f.coords[cached.to_u64()]) {
+                f.dirty[t] = false
+                return false
+            }
+        }
+    }
+    let hit = f.blocked(ind)
+    if hit != UNSET {
+        f.last_hit[t] = hit
+        f.dirty[t] = false
+        return false
+    }
+    true
+}
+
+priv fn Fill.find_ear(mut f: Fill, init: u32, reverse: bool) -> u32 {
+    let accepts = [CONVEX, TANGENTIAL]
+    let ai: u64 = 0u64
+    while ai < 2u64 {
+        let accept = accepts[ai]
+        let ear = init
+        let n: u64 = 0u64
+        while n < f.count {
+            if f.is_ear(ear, accept) {
+                return ear
+            }
+            ear = if reverse {
+                f.prev[ear.to_u64()]
+            } else {
+                f.next[ear.to_u64()]
+            }
+            n += 1u64
+        }
+        ai += 1u64
+    }
+    let ear = init
+    let n: u64 = 0u64
+    while n < f.count {
+        if f.sign[ear.to_u64()] != CONCAVE {
+            return ear
+        }
+        ear = f.next[ear.to_u64()]
+        n += 1u64
+    }
+    ear
+}
+
+priv fn Fill.settle(mut f: Fill, i: u32) {
+    if f.sign[i.to_u64()] != CONVEX {
+        f.calc_sign(i)
+        if f.sign[i.to_u64()] == CONVEX {
+            f.concave -= 1u64
+            f.remove_node(i)
+        }
+    }
+}
+
+priv fn Fill.triangulate(mut f: Fill, mut out: Vec<[u64; 3]>) -> bool {
+    let init = f.head
+    let reverse = false
+    while f.count > 3u64 {
+        let ear = f.find_ear(init, reverse)
+        if f.sign[ear.to_u64()] != CONVEX {
+            f.concave -= 1u64
+        }
+        let prev = f.prev[ear.to_u64()]
+        let next = f.next[ear.to_u64()]
+        out.push([prev.to_u64(), ear.to_u64(), next.to_u64()])
+        if f.live != 0u64 {
+            f.remove_node(ear)
+        }
+        f.next[prev.to_u64()] = next
+        f.prev[next.to_u64()] = prev
+        if f.head == ear {
+            f.head = next
+        }
+        f.count -= 1u64
+        f.dirty[prev.to_u64()] = true
+        f.dirty[next.to_u64()] = true
+        f.settle(prev)
+        f.settle(next)
+        init = if reverse {
+            f.prev[prev.to_u64()]
+        } else {
+            f.next[next.to_u64()]
+        }
+        if f.sign[init.to_u64()] != CONVEX {
+            init = if reverse {
+                f.prev[init.to_u64()]
+            } else {
+                f.next[init.to_u64()]
+            }
+            reverse = !reverse
+        }
+    }
+    if f.count == 3u64 {
+        let b = f.next[f.head.to_u64()]
+        out.push([
+            f.head.to_u64(),
+            b.to_u64(),
+            f.next[b.to_u64()].to_u64(),
+        ])
+    }
+    true
+}
+
+/// `BLI_polyfill_calc` with `coords_sign` 1. Appends `coords.len() - 2`
+/// triangles of ring indices.
+pub fn polyfill(coords: [[f32; 2]], mut out: Vec<[u64; 3]>) -> bool {
+    // Ring links are `u32`, with `UNSET` reserved.
+    let len = coords.len()
+    if len > std.u32.MAX.to_u64() || len == std.u32.MAX.to_u64() {
+        return false
+    }
+    let n = len.to_u32()
+    let next = Vec.with_capacity<u32>(n.to_u64())
+    let prev = Vec.with_capacity<u32>(n.to_u64())
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        next.push(((i + 1u64) % n.to_u64()).to_u32())
+        prev.push(((i + n.to_u64() - 1u64) % n.to_u64()).to_u32())
+        i += 1u64
+    }
+    let fill = Fill {
+        coords: coords,
+        next: next,
+        prev: prev,
+        sign: Vec.filled<i8>(n.to_u64(), CONVEX),
+        dirty: Vec.filled<bool>(n.to_u64(), false),
+        last_hit: Vec.filled<u32>(n.to_u64(), UNSET),
+        head: 0u32,
+        count: n.to_u64(),
+        concave: 0u64,
+        nodes: Vec.new<Node>(),
+        map: Vec.new<u32>(),
+        root: UNSET,
+        live: 0u64,
+    }
+    i = 0u64
+    while i < n.to_u64() {
+        fill.calc_sign(i.to_u32())
+        if fill.sign[i] != CONVEX {
+            fill.concave += 1u64
+        }
+        i += 1u64
+    }
+    if fill.concave != 0u64 {
+        fill.build()
+    }
+    fill.triangulate(mut out)
+}
+
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Fill `out` with the face's corner triangles as local corner indices.
+/// False, with `out` unspecified, for fewer than three corners or for
+/// more than `u32` ring links can address.
+pub fn corner_tris(
+    count: u64,
+    point: u64 -> [f32; 3],
+    mut out: Vec<[u64; 3]>,
+) -> bool {
+    out.clear()
+    if count <= 2u64 {
+        return false
+    }
+    if count == 3u64 {
+        out.push([0u64, 1u64, 2u64])
+        return true
+    }
+    if count == 4u64 {
+        let v1 = point(0u64)
+        let v2 = point(1u64)
+        let v3 = point(2u64)
+        let v4 = point(3u64)
+        let d13 = sub(v3, v1)
+        let flip = dot(cross(sub(v2, v1), d13), cross(sub(v4, v1), d13)) > 0.0f32
+        if flip {
+            out.push([0u64, 1u64, 3u64])
+            out.push([1u64, 2u64, 3u64])
+        } else {
+            out.push([0u64, 1u64, 2u64])
+            out.push([0u64, 2u64, 3u64])
+        }
+        return true
+    }
+    let normal = [0.0f32; 3]
+    let prev = point(count - 1u64)
+    let i: u64 = 0u64
+    while i < count {
+        let curr = point(i)
+        normal[0] += (prev[1] - curr[1]) * (prev[2] + curr[2])
+        normal[1] += (prev[2] - curr[2]) * (prev[0] + curr[0])
+        normal[2] += (prev[0] - curr[0]) * (prev[1] + curr[1])
+        prev = curr
+        i += 1u64
+    }
+    let d = dot(normal, normal)
+    let norm2 = [0.0f32; 3]
+    if d > 1.0e-35f32 {
+        let sc = 1.0f32 / std.f32.sqrt(d)
+        norm2[0] = normal[0] * sc
+        norm2[1] = normal[1] * sc
+        norm2[2] = normal[2] * sc
+    } else {
+        norm2[0] = 0.0f32
+        norm2[1] = 0.0f32
+        norm2[2] = 1.0f32
+    }
+    // `axis_dominant_v3_to_m3_negate`: rows of the projection.
+    let n = [-norm2[0], -norm2[1], -norm2[2]]
+    let ff = n[0] * n[0] + n[1] * n[1]
+    let x = [0.0f32; 3]
+    let y = [0.0f32; 3]
+    if ff > std.f32.EPSILON {
+        let dd = 1.0f32 / std.f32.sqrt(ff)
+        x[0] = n[1] * dd
+        x[1] = -n[0] * dd
+        x[2] = 0.0f32
+        y[0] = -n[2] * x[1]
+        y[1] = n[2] * x[0]
+        y[2] = n[0] * x[1] - n[1] * x[0]
+    } else {
+        x[0] = if n[2] < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        x[1] = 0.0f32
+        x[2] = 0.0f32
+        y[0] = 0.0f32
+        y[1] = 1.0f32
+        y[2] = 0.0f32
+    }
+    let coords = Vec.with_capacity<[f32; 2]>(count)
+    i = 0u64
+    while i < count {
+        let p = point(i)
+        coords.push([dot(x, p), dot(y, p)])
+        i += 1u64
+    }
+    polyfill(coords.view_of(), mut out)
+}

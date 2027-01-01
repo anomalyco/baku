@@ -1,0 +1,1702 @@
+// Nested typed CRUD for modifiers, constraints, shader node trees and
+// armature bones. Every record is written with the real SDNA layouts and is
+// owned by its enclosing ID; mutations stage through `Edit` and publish
+// atomically through `NativeEngine`.
+
+namespace ba_core.dom
+
+/// One bone authored through `NativeEngine::armature_put`.
+pub struct BoneSpec {
+    pub name: str
+    /// Index into the `BoneSpec` slice passed to `armature_put`, or `None` for a root.
+    pub parent: Option<u64>
+    /// Rest head in armature space.
+    pub head: [f32; 3]
+    /// Rest tail in armature space.
+    pub tail: [f32; 3]
+    /// Rest roll in armature space, radians.
+    pub roll: f32
+}
+
+pub const MAX_TEXT: u64 = 63u64
+pub const SOCK_COLLAPSED: i64 = 1i64 << 6i64
+pub const SOCK_IS_LINKED: i64 = 1i64 << 2i64
+pub const NODE_FLAG_DEFAULT: i64 = 65539i64
+pub const NODE_FLAG_OUTPUT: i64 = 65619i64
+priv const dna_IDENTITY4: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32,
+]
+
+pub fn has_field(e: Edit, ty: str, path: str) -> bool {
+    let dna = e.owned.dna
+    let sdna: u64 = match dna.find(ty) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let parts = std.text.split(path, ".")
+    let i = 0u64
+    let mut_sdna = sdna
+    while i < parts.len() {
+        let name = parts[i]
+        let field = match dna.field(mut_sdna, name) {
+            .Some(f) => f,
+            .None => return false,
+        }
+        if i + 1u64 == parts.len() {
+            return true
+        }
+        if field.pointer {
+            return false
+        }
+        let next = match dna.find(dna.type_name(field.ty)) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        mut_sdna = next
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dna_field_size(e: Edit, ty: str, path: str) -> Option<u64> {
+    let dna = e.owned.dna
+    let mut_sdna: u64 = match dna.find(ty) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parts = std.text.split(path, ".")
+    let i = 0u64
+    while i < parts.len() {
+        let field = match dna.field(mut_sdna, parts[i]) {
+            .Some(f) => f,
+            .None => return .None,
+        }
+        if i + 1u64 == parts.len() {
+            return .Some(field.size)
+        }
+        if field.pointer {
+            return .None
+        }
+        mut_sdna = match dna.find(dna.type_name(field.ty)) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dna_field_range(e: Edit, ty: str, path: str) -> Option<(u64, u64)> {
+    let dna = e.owned.dna
+    let mut_sdna: u64 = match dna.find(ty) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parts = std.text.split(path, ".")
+    let start = 0u64
+    let i = 0u64
+    while i < parts.len() {
+        let field = match dna.field(mut_sdna, parts[i]) {
+            .Some(f) => f,
+            .None => return .None,
+        }
+        start = start + field.offset
+        if i + 1u64 == parts.len() {
+            return .Some((start, start + field.size))
+        }
+        if field.pointer {
+            return .None
+        }
+        mut_sdna = match dna.find(dna.type_name(field.ty)) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn int_if(mut e: Edit, key: Key, ty: str, field: str, value: i64) -> Result<(), ShimError> {
+    if has_field(e, ty, field) {
+        e.int(key, field, value)?
+    }
+    .Ok(())
+}
+
+pub fn floats_if(mut e: Edit, key: Key, ty: str, field: str, values: [f32]) -> Result<(), ShimError> {
+    if has_field(e, ty, field) {
+        e.floats(key, field, values)?
+    }
+    .Ok(())
+}
+
+pub fn ints_if(mut e: Edit, key: Key, ty: str, field: str, values: [i32]) -> Result<(), ShimError> {
+    if has_field(e, ty, field) {
+        let endian = e.owned.header.endian
+        let range = match dna_field_range(e, ty, field) {
+            .Some(r) => r,
+            .None => return .Err(ShimError.value("invalid $field int array")),
+        }
+        let bytes = e.bytes_mut(key)?
+        if range.0 > range.1 || range.1 > bytes.len() || range.1 - range.0 != values.len() * 4u64 {
+            return .Err(ShimError.value("invalid $field int array"))
+        }
+        let i = 0u64
+        while i < values.len() {
+            let word = values[i].to_u32()
+            let at = range.0 + i * 4u64
+            let b0 = (word & 0xffu32).to_u8()
+            let b1 = ((word >> 8u32) & 0xffu32).to_u8()
+            let b2 = ((word >> 16u32) & 0xffu32).to_u8()
+            let b3 = ((word >> 24u32) & 0xffu32).to_u8()
+            match endian {
+                ba_blend.Endian.Little => {
+                    bytes[at] = b0
+                    bytes[at + 1u64] = b1
+                    bytes[at + 2u64] = b2
+                    bytes[at + 3u64] = b3
+                }
+                ba_blend.Endian.Big => {
+                    bytes[at] = b3
+                    bytes[at + 1u64] = b2
+                    bytes[at + 2u64] = b1
+                    bytes[at + 3u64] = b0
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    .Ok(())
+}
+
+pub fn ptr_if(mut e: Edit, key: Key, ty: str, field: str, value: u64) -> Result<(), ShimError> {
+    if has_field(e, ty, field) {
+        e.ptr(key, field, value)?
+    }
+    .Ok(())
+}
+
+pub fn mat3_mul(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let out: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let col = 0u64
+    while col < 3u64 {
+        let row = 0u64
+        while row < 3u64 {
+            out[col * 3u64 + row] =
+                a[row] * b[col * 3u64] + a[3u64 + row] * b[col * 3u64 + 1u64] + a[6u64 + row] * b[col * 3u64 + 2u64]
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    out
+}
+
+pub fn mat3_transpose(m: [f32; 9]) -> [f32; 9] {
+    let out: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let col = 0u64
+    while col < 3u64 {
+        let row = 0u64
+        while row < 3u64 {
+            out[col * 3u64 + row] = m[row * 3u64 + col]
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    out
+}
+
+pub fn mat3_apply(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64] * v[0u64] + m[3u64] * v[1u64] + m[6u64] * v[2u64],
+        m[1u64] * v[0u64] + m[4u64] * v[1u64] + m[7u64] * v[2u64],
+        m[2u64] * v[0u64] + m[5u64] * v[1u64] + m[8u64] * v[2u64],
+    ]
+}
+
+priv fn dna_axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> [f32; 9] {
+    let x = axis[0u64]
+    let y = axis[1u64]
+    let z = axis[2u64]
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    let t = 1.0f32 - c
+    [
+        t * x * x + c,
+        t * x * y + s * z,
+        t * x * z - s * y,
+        t * x * y - s * z,
+        t * y * y + c,
+        t * y * z + s * x,
+        t * x * z + s * y,
+        t * y * z - s * x,
+        t * z * z + c,
+    ]
+}
+
+/// Blender's `vec_roll_to_mat3` for a normalized bone direction.
+pub fn vec_roll_to_mat3(vec: [f32; 3], roll: f32) -> [f32; 9] {
+    let len = std.f32.sqrt(vec[0u64] * vec[0u64] + vec[1u64] * vec[1u64] + vec[2u64] * vec[2u64])
+    if len <= 0.0f32 || !len.is_finite() {
+        return [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let x = vec[0u64] / len
+    let y = vec[1u64] / len
+    let z = vec[2u64] / len
+    let safe_threshold: f32 = 6.1e-3f32
+    let critical_threshold: f32 = 2.5e-4f32
+    let threshold_squared: f32 = critical_threshold * critical_threshold
+    let theta = 1.0f32 + y
+    let theta_alt = x * x + z * z
+    let b: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    if theta > safe_threshold || theta_alt > threshold_squared {
+        b[1u64] = -x
+        b[3u64] = x
+        b[4u64] = y
+        b[5u64] = z
+        b[7u64] = -z
+        let th = theta
+        if theta <= safe_threshold {
+            th = theta_alt * 0.5f32 + theta_alt * theta_alt * 0.125f32
+        }
+        b[0u64] = 1.0f32 - x * x / th
+        b[8u64] = 1.0f32 - z * z / th
+        b[6u64] = -x * z / th
+        b[2u64] = b[6u64]
+    } else {
+        b[0u64] = 1.0f32
+        b[1u64] = 0.0f32
+        b[2u64] = 0.0f32
+        b[3u64] = 0.0f32
+        b[4u64] = 1.0f32
+        b[5u64] = 0.0f32
+        b[6u64] = 0.0f32
+        b[7u64] = 0.0f32
+        b[8u64] = 1.0f32
+        b[0u64] = -1.0f32
+        b[4u64] = -1.0f32
+    }
+    let r = dna_axis_angle_to_mat3([x, y, z], roll)
+    mat3_mul(r, b)
+}
+
+pub fn arm_mat_from(orientation: [f32; 9], head: [f32; 3]) -> [f32; 16] {
+    let out: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let col = 0u64
+    while col < 3u64 {
+        let row = 0u64
+        while row < 3u64 {
+            out[col * 4u64 + row] = orientation[col * 3u64 + row]
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    out[12u64] = head[0u64]
+    out[13u64] = head[1u64]
+    out[14u64] = head[2u64]
+    out[15u64] = 1.0f32
+    out
+}
+
+pub fn mat3_from_arm_mat(m: [f32; 16]) -> [f32; 9] {
+    [m[0u64], m[1u64], m[2u64], m[4u64], m[5u64], m[6u64], m[8u64], m[9u64], m[10u64]]
+}
+
+priv enum dna_Step {
+    Enter(u64)
+    Exit(u64)
+}
+
+pub fn validate_bone_specs(bones: [BoneSpec]) -> Result<(Vec<u64>, Vec<Option<u64>>), ShimError> {
+    if bones.len() == 0u64 {
+        return .Err(ShimError.value("armature needs at least one bone"))
+    }
+    let names = Set.with_capacity<str>(bones.len())
+    let i = 0u64
+    while i < bones.len() {
+        let bone = bones[i]
+        text_arg(bone.name, MAX_TEXT, "bone name")?
+        let inserted = names.insert(bone.name.clone())
+        if !inserted {
+            return .Err(ShimError.value("duplicate bone name ${std.text.fmt_quoted(bone.name)}"))
+        }
+        let finite_head = bone.head[0u64].is_finite() && bone.head[1u64].is_finite() && bone.head[2u64].is_finite()
+        if !finite_head {
+            return .Err(ShimError.value("non-finite bone head for ${std.text.fmt_quoted(bone.name)}"))
+        }
+        let finite_tail = bone.tail[0u64].is_finite() && bone.tail[1u64].is_finite() && bone.tail[2u64].is_finite()
+        if !finite_tail {
+            return .Err(ShimError.value("non-finite bone tail for ${std.text.fmt_quoted(bone.name)}"))
+        }
+        if !bone.roll.is_finite() {
+            return .Err(ShimError.value("non-finite bone roll for ${std.text.fmt_quoted(bone.name)}"))
+        }
+        let dx = bone.tail[0u64] - bone.head[0u64]
+        let dy = bone.tail[1u64] - bone.head[1u64]
+        let dz = bone.tail[2u64] - bone.head[2u64]
+        let length = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if !length.is_finite() || length < 1e-6f32 {
+            return .Err(ShimError.value("zero-length bone ${std.text.fmt_quoted(bone.name)}"))
+        }
+        if bone.parent is .Some(parent) {
+            if parent >= bones.len() {
+                return .Err(ShimError.value("bone ${std.text.fmt_quoted(bone.name)} has parent index ${parent} out of range"))
+            }
+            if parent == i {
+                return .Err(ShimError.value("bone ${std.text.fmt_quoted(bone.name)} is its own parent"))
+            }
+        }
+        i = i + 1u64
+    }
+    let children = Vec.with_capacity<Vec<u64>>(bones.len())
+    let ci = 0u64
+    while ci < bones.len() {
+        children.push(Vec.new<u64>())
+        ci = ci + 1u64
+    }
+    let roots = Vec.new<u64>()
+    let j = 0u64
+    while j < bones.len() {
+        let bone = bones[j]
+        match bone.parent {
+            .Some(parent) => children[parent].push(j),
+            .None => roots.push(j),
+        }
+        j = j + 1u64
+    }
+    let order = Vec.with_capacity<u64>(bones.len())
+    let state = Vec.filled<u8>(bones.len(), 0u8)
+    let stack = Vec.with_capacity<dna_Step>(roots.len())
+    let rz = roots.len()
+    while rz > 0u64 {
+        rz = rz - 1u64
+        stack.push(dna_Step.Enter(roots[rz]))
+    }
+    while stack.try_pop() is .Some(step) {
+        match step {
+            .Enter(node) => {
+                if state[node] != 0u8 {
+                    return .Err(ShimError.value("bone parent cycle at ${std.text.fmt_quoted(bones[node].name)}"))
+                }
+                state[node] = 1u8
+                order.push(node)
+                stack.push(dna_Step.Exit(node))
+                let kids = children[node]
+                let k = kids.len()
+                while k > 0u64 {
+                    k = k - 1u64
+                    stack.push(dna_Step.Enter(kids[k]))
+                }
+            }
+            .Exit(node) => state[node] = 2u8,
+        }
+    }
+    if order.len() != bones.len() {
+        return .Err(ShimError.value("bone parent cycle"))
+    }
+    let new_index = Vec.filled<u64>(bones.len(), std.u64.MAX)
+    let ni = 0u64
+    while ni < order.len() {
+        let old_i = order[ni]
+        new_index[old_i] = ni
+        ni = ni + 1u64
+    }
+    let parents = Vec.with_capacity<Option<u64>>(order.len())
+    let pi = 0u64
+    while pi < order.len() {
+        let old_i = order[pi]
+        let parent: Option<u64> = match bones[old_i].parent {
+            .Some(p) => .Some(new_index[p]),
+            .None => .None,
+        }
+        parents.push(parent)
+        pi = pi + 1u64
+    }
+    .Ok((order, parents))
+}
+
+pub struct PreparedBone {
+    pub name: str
+    pub parent: Option<u64>
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub roll: f32
+    pub orientation: [f32; 9]
+    pub local_head: [f32; 3]
+    pub local_tail: [f32; 3]
+    pub local_roll: f32
+    pub bone_mat: [f32; 9]
+    pub arm_mat: [f32; 16]
+    pub length: f32
+}
+
+pub fn prepare_bone_specs(
+    bones: [BoneSpec],
+    order: [u64],
+    parents: [Option<u64>],
+) -> Result<Vec<PreparedBone>, ShimError> {
+    let out = Vec.with_capacity<PreparedBone>(order.len())
+    let new_i = 0u64
+    while new_i < order.len() {
+        let old_i = order[new_i]
+        let bone = bones[old_i]
+        let parent = parents[new_i]
+        if parent is .Some(p) {
+            if p >= new_i {
+                return .Err(ShimError.value("bone parent must precede child"))
+            }
+        }
+        let avx = bone.tail[0u64] - bone.head[0u64]
+        let avy = bone.tail[1u64] - bone.head[1u64]
+        let avz = bone.tail[2u64] - bone.head[2u64]
+        let length = std.f32.sqrt(avx * avx + avy * avy + avz * avz)
+        if !length.is_finite() || length < 1e-6f32 {
+            return .Err(ShimError.value("zero-length bone ${std.text.fmt_quoted(bone.name)}"))
+        }
+        let arm_vec: [f32; 3] = [avx, avy, avz]
+        let orientation = vec_roll_to_mat3(arm_vec, bone.roll)
+        let local_head: [f32; 3] = bone.head
+        let local_tail: [f32; 3] = bone.tail
+        let local_orientation: [f32; 9] = orientation
+        if parent is .Some(p) {
+            let parent_bone = out[p]
+            let parent_tail: [f32; 3] = parent_bone.tail
+            let parent_inv = mat3_transpose(parent_bone.orientation)
+            local_head = mat3_apply(parent_inv, [
+                bone.head[0u64] - parent_tail[0u64],
+                bone.head[1u64] - parent_tail[1u64],
+                bone.head[2u64] - parent_tail[2u64],
+            ])
+            local_tail = mat3_apply(parent_inv, [
+                bone.tail[0u64] - parent_tail[0u64],
+                bone.tail[1u64] - parent_tail[1u64],
+                bone.tail[2u64] - parent_tail[2u64],
+            ])
+            local_orientation = mat3_mul(parent_inv, orientation)
+        }
+        let lvx = local_tail[0u64] - local_head[0u64]
+        let lvy = local_tail[1u64] - local_head[1u64]
+        let lvz = local_tail[2u64] - local_head[2u64]
+        let local_vec: [f32; 3] = [lvx, lvy, lvz]
+        let local_zero = vec_roll_to_mat3(local_vec, 0.0f32)
+        let relative = mat3_mul(mat3_transpose(local_zero), local_orientation)
+        let local_roll = std.f32.atan2(relative[6u64], relative[8u64])
+        let bone_mat = vec_roll_to_mat3(local_vec, local_roll)
+        let arm_mat = arm_mat_from(orientation, bone.head)
+        out.push(PreparedBone {
+            name: bone.name.clone(),
+            parent: parent,
+            head: bone.head,
+            tail: bone.tail,
+            roll: bone.roll,
+            orientation: orientation,
+            local_head: local_head,
+            local_tail: local_tail,
+            local_roll: local_roll,
+            bone_mat: bone_mat,
+            arm_mat: arm_mat,
+            length: length,
+        })
+        new_i = new_i + 1u64
+    }
+    .Ok(out)
+}
+
+/// Socket type codes stored in `bNodeSocket.type`.
+pub const SOCKET_FLOAT: i16 = 0i16
+pub const SOCKET_VECTOR: i16 = 1i16
+pub const SOCKET_RGBA: i16 = 2i16
+pub const SOCKET_SHADER: i16 = 3i16
+pub const SOCKET_BOOLEAN: i16 = 4i16
+pub const SOCKET_INT: i16 = 6i16
+pub const SOCKET_STRING: i16 = 7i16
+pub const SOCKET_OBJECT: i16 = 8i16
+pub const SOCKET_IMAGE: i16 = 9i16
+pub const SOCKET_GEOMETRY: i16 = 10i16
+pub const SOCKET_COLLECTION: i16 = 11i16
+pub const SOCKET_TEXTURE: i16 = 12i16
+pub const SOCKET_MATERIAL: i16 = 13i16
+pub const SOCKET_ROTATION: i16 = 14i16
+pub const SOCKET_MENU: i16 = 15i16
+pub const SOCKET_MATRIX: i16 = 16i16
+pub const SOCKET_BUNDLE: i16 = 17i16
+pub const SOCKET_CLOSURE: i16 = 18i16
+
+priv struct dna_ModifierSpec {
+    name: str
+    id: i32
+    ty: str
+}
+
+priv fn dna_modifier_spec_for(key: str) -> Option<dna_ModifierSpec> {
+    match key {
+        "SUBSURF" => .Some(dna_ModifierSpec { name: "SUBSURF", id: 1i32, ty: "SubsurfModifierData" }),
+        "LATTICE" => .Some(dna_ModifierSpec { name: "LATTICE", id: 2i32, ty: "LatticeModifierData" }),
+        "CURVE" => .Some(dna_ModifierSpec { name: "CURVE", id: 3i32, ty: "CurveModifierData" }),
+        "BUILD" => .Some(dna_ModifierSpec { name: "BUILD", id: 4i32, ty: "BuildModifierData" }),
+        "MIRROR" => .Some(dna_ModifierSpec { name: "MIRROR", id: 5i32, ty: "MirrorModifierData" }),
+        "DECIMATE" => .Some(dna_ModifierSpec { name: "DECIMATE", id: 6i32, ty: "DecimateModifierData" }),
+        "WAVE" => .Some(dna_ModifierSpec { name: "WAVE", id: 7i32, ty: "WaveModifierData" }),
+        "ARMATURE" => .Some(dna_ModifierSpec { name: "ARMATURE", id: 8i32, ty: "ArmatureModifierData" }),
+        "HOOK" => .Some(dna_ModifierSpec { name: "HOOK", id: 9i32, ty: "HookModifierData" }),
+        "SOFT_BODY" => .Some(dna_ModifierSpec { name: "SOFT_BODY", id: 10i32, ty: "SoftbodyModifierData" }),
+        "BOOLEAN" => .Some(dna_ModifierSpec { name: "BOOLEAN", id: 11i32, ty: "BooleanModifierData" }),
+        "ARRAY" => .Some(dna_ModifierSpec { name: "ARRAY", id: 12i32, ty: "ArrayModifierData" }),
+        "EDGE_SPLIT" => .Some(dna_ModifierSpec { name: "EDGE_SPLIT", id: 13i32, ty: "EdgeSplitModifierData" }),
+        "DISPLACE" => .Some(dna_ModifierSpec { name: "DISPLACE", id: 14i32, ty: "DisplaceModifierData" }),
+        "UV_PROJECT" => .Some(dna_ModifierSpec { name: "UV_PROJECT", id: 15i32, ty: "UVProjectModifierData" }),
+        "SMOOTH" => .Some(dna_ModifierSpec { name: "SMOOTH", id: 16i32, ty: "SmoothModifierData" }),
+        "CAST" => .Some(dna_ModifierSpec { name: "CAST", id: 17i32, ty: "CastModifierData" }),
+        "MESH_DEFORM" => .Some(dna_ModifierSpec { name: "MESH_DEFORM", id: 18i32, ty: "MeshDeformModifierData" }),
+        "PARTICLE_SYSTEM" => .Some(dna_ModifierSpec { name: "PARTICLE_SYSTEM", id: 19i32, ty: "ParticleSystemModifierData" }),
+        "PARTICLE_INSTANCE" => .Some(dna_ModifierSpec { name: "PARTICLE_INSTANCE", id: 20i32, ty: "ParticleInstanceModifierData" }),
+        "EXPLODE" => .Some(dna_ModifierSpec { name: "EXPLODE", id: 21i32, ty: "ExplodeModifierData" }),
+        "CLOTH" => .Some(dna_ModifierSpec { name: "CLOTH", id: 22i32, ty: "ClothModifierData" }),
+        "COLLISION" => .Some(dna_ModifierSpec { name: "COLLISION", id: 23i32, ty: "CollisionModifierData" }),
+        "BEVEL" => .Some(dna_ModifierSpec { name: "BEVEL", id: 24i32, ty: "BevelModifierData" }),
+        "SHRINKWRAP" => .Some(dna_ModifierSpec { name: "SHRINKWRAP", id: 25i32, ty: "ShrinkwrapModifierData" }),
+        "FLUID_SIM" => .Some(dna_ModifierSpec { name: "FLUID_SIM", id: 26i32, ty: "FluidsimModifierData" }),
+        "MASK" => .Some(dna_ModifierSpec { name: "MASK", id: 27i32, ty: "MaskModifierData" }),
+        "SIMPLE_DEFORM" => .Some(dna_ModifierSpec { name: "SIMPLE_DEFORM", id: 28i32, ty: "SimpleDeformModifierData" }),
+        "MULTIRES" => .Some(dna_ModifierSpec { name: "MULTIRES", id: 29i32, ty: "MultiresModifierData" }),
+        "SURFACE" => .Some(dna_ModifierSpec { name: "SURFACE", id: 30i32, ty: "SurfaceModifierData" }),
+        "SHAPE_KEY" => .Some(dna_ModifierSpec { name: "SHAPE_KEY", id: 32i32, ty: "ShapeKeyModifierData" }),
+        "SOLIDIFY" => .Some(dna_ModifierSpec { name: "SOLIDIFY", id: 33i32, ty: "SolidifyModifierData" }),
+        "SCREW" => .Some(dna_ModifierSpec { name: "SCREW", id: 34i32, ty: "ScrewModifierData" }),
+        "WARP" => .Some(dna_ModifierSpec { name: "WARP", id: 35i32, ty: "WarpModifierData" }),
+        "WEIGHT_VG_EDIT" => .Some(dna_ModifierSpec { name: "WEIGHT_VG_EDIT", id: 36i32, ty: "WeightVGEditModifierData" }),
+        "WEIGHT_VG_MIX" => .Some(dna_ModifierSpec { name: "WEIGHT_VG_MIX", id: 37i32, ty: "WeightVGMixModifierData" }),
+        "WEIGHT_VG_PROXIMITY" => .Some(dna_ModifierSpec { name: "WEIGHT_VG_PROXIMITY", id: 38i32, ty: "WeightVGProximityModifierData" }),
+        "OCEAN" => .Some(dna_ModifierSpec { name: "OCEAN", id: 39i32, ty: "OceanModifierData" }),
+        "DYNAMIC_PAINT" => .Some(dna_ModifierSpec { name: "DYNAMIC_PAINT", id: 40i32, ty: "DynamicPaintModifierData" }),
+        "REMESH" => .Some(dna_ModifierSpec { name: "REMESH", id: 41i32, ty: "RemeshModifierData" }),
+        "SKIN" => .Some(dna_ModifierSpec { name: "SKIN", id: 42i32, ty: "SkinModifierData" }),
+        "LAPLACIAN_SMOOTH" => .Some(dna_ModifierSpec { name: "LAPLACIAN_SMOOTH", id: 43i32, ty: "LaplacianSmoothModifierData" }),
+        "TRIANGULATE" => .Some(dna_ModifierSpec { name: "TRIANGULATE", id: 44i32, ty: "TriangulateModifierData" }),
+        "UV_WARP" => .Some(dna_ModifierSpec { name: "UV_WARP", id: 45i32, ty: "UVWarpModifierData" }),
+        "MESH_CACHE" => .Some(dna_ModifierSpec { name: "MESH_CACHE", id: 46i32, ty: "MeshCacheModifierData" }),
+        "LAPLACIAN_DEFORM" => .Some(dna_ModifierSpec { name: "LAPLACIAN_DEFORM", id: 47i32, ty: "LaplacianDeformModifierData" }),
+        "WIREFRAME" => .Some(dna_ModifierSpec { name: "WIREFRAME", id: 48i32, ty: "WireframeModifierData" }),
+        "DATA_TRANSFER" => .Some(dna_ModifierSpec { name: "DATA_TRANSFER", id: 49i32, ty: "DataTransferModifierData" }),
+        "NORMAL_EDIT" => .Some(dna_ModifierSpec { name: "NORMAL_EDIT", id: 50i32, ty: "NormalEditModifierData" }),
+        "CORRECTIVE_SMOOTH" => .Some(dna_ModifierSpec { name: "CORRECTIVE_SMOOTH", id: 51i32, ty: "CorrectiveSmoothModifierData" }),
+        "MESH_SEQUENCE_CACHE" => .Some(dna_ModifierSpec { name: "MESH_SEQUENCE_CACHE", id: 52i32, ty: "MeshSeqCacheModifierData" }),
+        "SURFACE_DEFORM" => .Some(dna_ModifierSpec { name: "SURFACE_DEFORM", id: 53i32, ty: "SurfaceDeformModifierData" }),
+        "WEIGHTED_NORMAL" => .Some(dna_ModifierSpec { name: "WEIGHTED_NORMAL", id: 54i32, ty: "WeightedNormalModifierData" }),
+        "WELD" => .Some(dna_ModifierSpec { name: "WELD", id: 55i32, ty: "WeldModifierData" }),
+        "FLUID" => .Some(dna_ModifierSpec { name: "FLUID", id: 56i32, ty: "FluidModifierData" }),
+        "NODES" => .Some(dna_ModifierSpec { name: "NODES", id: 57i32, ty: "NodesModifierData" }),
+        "MESH_TO_VOLUME" => .Some(dna_ModifierSpec { name: "MESH_TO_VOLUME", id: 58i32, ty: "MeshToVolumeModifierData" }),
+        "VOLUME_DISPLACE" => .Some(dna_ModifierSpec { name: "VOLUME_DISPLACE", id: 59i32, ty: "VolumeDisplaceModifierData" }),
+        "VOLUME_TO_MESH" => .Some(dna_ModifierSpec { name: "VOLUME_TO_MESH", id: 60i32, ty: "VolumeToMeshModifierData" }),
+        _ => .None,
+    }
+}
+
+priv fn dna_modifier_spec(kind: str) -> Result<dna_ModifierSpec, ShimError> {
+    let key = dna_normalize_kind(kind)
+    match dna_modifier_spec_for(key) {
+        .Some(spec) => .Ok(spec),
+        .None => .Err(ShimError.unsupported("unsupported modifier kind ${std.text.fmt_quoted(kind)}")),
+    }
+}
+
+priv fn dna_modifier_kind_name(id: i32) -> str {
+    match id {
+        1i32 => "SUBSURF",
+        2i32 => "LATTICE",
+        3i32 => "CURVE",
+        4i32 => "BUILD",
+        5i32 => "MIRROR",
+        6i32 => "DECIMATE",
+        7i32 => "WAVE",
+        8i32 => "ARMATURE",
+        9i32 => "HOOK",
+        10i32 => "SOFT_BODY",
+        11i32 => "BOOLEAN",
+        12i32 => "ARRAY",
+        13i32 => "EDGE_SPLIT",
+        14i32 => "DISPLACE",
+        15i32 => "UV_PROJECT",
+        16i32 => "SMOOTH",
+        17i32 => "CAST",
+        18i32 => "MESH_DEFORM",
+        19i32 => "PARTICLE_SYSTEM",
+        20i32 => "PARTICLE_INSTANCE",
+        21i32 => "EXPLODE",
+        22i32 => "CLOTH",
+        23i32 => "COLLISION",
+        24i32 => "BEVEL",
+        25i32 => "SHRINKWRAP",
+        26i32 => "FLUID_SIM",
+        27i32 => "MASK",
+        28i32 => "SIMPLE_DEFORM",
+        29i32 => "MULTIRES",
+        30i32 => "SURFACE",
+        32i32 => "SHAPE_KEY",
+        33i32 => "SOLIDIFY",
+        34i32 => "SCREW",
+        35i32 => "WARP",
+        36i32 => "WEIGHT_VG_EDIT",
+        37i32 => "WEIGHT_VG_MIX",
+        38i32 => "WEIGHT_VG_PROXIMITY",
+        39i32 => "OCEAN",
+        40i32 => "DYNAMIC_PAINT",
+        41i32 => "REMESH",
+        42i32 => "SKIN",
+        43i32 => "LAPLACIAN_SMOOTH",
+        44i32 => "TRIANGULATE",
+        45i32 => "UV_WARP",
+        46i32 => "MESH_CACHE",
+        47i32 => "LAPLACIAN_DEFORM",
+        48i32 => "WIREFRAME",
+        49i32 => "DATA_TRANSFER",
+        50i32 => "NORMAL_EDIT",
+        51i32 => "CORRECTIVE_SMOOTH",
+        52i32 => "MESH_SEQUENCE_CACHE",
+        53i32 => "SURFACE_DEFORM",
+        54i32 => "WEIGHTED_NORMAL",
+        55i32 => "WELD",
+        56i32 => "FLUID",
+        57i32 => "NODES",
+        58i32 => "MESH_TO_VOLUME",
+        59i32 => "VOLUME_DISPLACE",
+        60i32 => "VOLUME_TO_MESH",
+        _ => "OTHER",
+    }
+}
+
+priv fn dna_modifier_ty(id: i32) -> str {
+    match id {
+        1i32 => "SubsurfModifierData",
+        2i32 => "LatticeModifierData",
+        3i32 => "CurveModifierData",
+        4i32 => "BuildModifierData",
+        5i32 => "MirrorModifierData",
+        6i32 => "DecimateModifierData",
+        7i32 => "WaveModifierData",
+        8i32 => "ArmatureModifierData",
+        9i32 => "HookModifierData",
+        10i32 => "SoftbodyModifierData",
+        11i32 => "BooleanModifierData",
+        12i32 => "ArrayModifierData",
+        13i32 => "EdgeSplitModifierData",
+        14i32 => "DisplaceModifierData",
+        15i32 => "UVProjectModifierData",
+        16i32 => "SmoothModifierData",
+        17i32 => "CastModifierData",
+        18i32 => "MeshDeformModifierData",
+        19i32 => "ParticleSystemModifierData",
+        20i32 => "ParticleInstanceModifierData",
+        21i32 => "ExplodeModifierData",
+        22i32 => "ClothModifierData",
+        23i32 => "CollisionModifierData",
+        24i32 => "BevelModifierData",
+        25i32 => "ShrinkwrapModifierData",
+        26i32 => "FluidsimModifierData",
+        27i32 => "MaskModifierData",
+        28i32 => "SimpleDeformModifierData",
+        29i32 => "MultiresModifierData",
+        30i32 => "SurfaceModifierData",
+        32i32 => "ShapeKeyModifierData",
+        33i32 => "SolidifyModifierData",
+        34i32 => "ScrewModifierData",
+        35i32 => "WarpModifierData",
+        36i32 => "WeightVGEditModifierData",
+        37i32 => "WeightVGMixModifierData",
+        38i32 => "WeightVGProximityModifierData",
+        39i32 => "OceanModifierData",
+        40i32 => "DynamicPaintModifierData",
+        41i32 => "RemeshModifierData",
+        42i32 => "SkinModifierData",
+        43i32 => "LaplacianSmoothModifierData",
+        44i32 => "TriangulateModifierData",
+        45i32 => "UVWarpModifierData",
+        46i32 => "MeshCacheModifierData",
+        47i32 => "LaplacianDeformModifierData",
+        48i32 => "WireframeModifierData",
+        49i32 => "DataTransferModifierData",
+        50i32 => "NormalEditModifierData",
+        51i32 => "CorrectiveSmoothModifierData",
+        52i32 => "MeshSeqCacheModifierData",
+        53i32 => "SurfaceDeformModifierData",
+        54i32 => "WeightedNormalModifierData",
+        55i32 => "WeldModifierData",
+        56i32 => "FluidModifierData",
+        57i32 => "NodesModifierData",
+        58i32 => "MeshToVolumeModifierData",
+        59i32 => "VolumeDisplaceModifierData",
+        60i32 => "VolumeToMeshModifierData",
+        _ => "",
+    }
+}
+
+priv struct dna_ConstraintSpec {
+    name: str
+    id: i32
+    ty: str
+}
+
+priv fn dna_constraint_spec_for(key: str) -> Option<dna_ConstraintSpec> {
+    match key {
+        "CHILD_OF" => .Some(dna_ConstraintSpec { name: "CHILD_OF", id: 1i32, ty: "bChildOfConstraint" }),
+        "TRACK_TO" => .Some(dna_ConstraintSpec { name: "TRACK_TO", id: 2i32, ty: "bTrackToConstraint" }),
+        "IK" => .Some(dna_ConstraintSpec { name: "IK", id: 3i32, ty: "bKinematicConstraint" }),
+        "FOLLOW_PATH" => .Some(dna_ConstraintSpec { name: "FOLLOW_PATH", id: 4i32, ty: "bFollowPathConstraint" }),
+        "LIMIT_ROTATION" => .Some(dna_ConstraintSpec { name: "LIMIT_ROTATION", id: 5i32, ty: "bRotLimitConstraint" }),
+        "LIMIT_LOCATION" => .Some(dna_ConstraintSpec { name: "LIMIT_LOCATION", id: 6i32, ty: "bLocLimitConstraint" }),
+        "LIMIT_SCALE" => .Some(dna_ConstraintSpec { name: "LIMIT_SCALE", id: 7i32, ty: "bSizeLimitConstraint" }),
+        "COPY_ROTATION" => .Some(dna_ConstraintSpec { name: "COPY_ROTATION", id: 8i32, ty: "bRotateLikeConstraint" }),
+        "COPY_LOCATION" => .Some(dna_ConstraintSpec { name: "COPY_LOCATION", id: 9i32, ty: "bLocateLikeConstraint" }),
+        "COPY_SCALE" => .Some(dna_ConstraintSpec { name: "COPY_SCALE", id: 10i32, ty: "bSizeLikeConstraint" }),
+        "ACTION" => .Some(dna_ConstraintSpec { name: "ACTION", id: 12i32, ty: "bActionConstraint" }),
+        "LOCKED_TRACK" => .Some(dna_ConstraintSpec { name: "LOCKED_TRACK", id: 13i32, ty: "bLockTrackConstraint" }),
+        "LOCK_TRACK" => .Some(dna_ConstraintSpec { name: "LOCK_TRACK", id: 13i32, ty: "bLockTrackConstraint" }),
+        "LIMIT_DISTANCE" => .Some(dna_ConstraintSpec { name: "LIMIT_DISTANCE", id: 14i32, ty: "bDistLimitConstraint" }),
+        "STRETCH_TO" => .Some(dna_ConstraintSpec { name: "STRETCH_TO", id: 15i32, ty: "bStretchToConstraint" }),
+        "FLOOR" => .Some(dna_ConstraintSpec { name: "FLOOR", id: 16i32, ty: "bMinMaxConstraint" }),
+        "MIN_MAX" => .Some(dna_ConstraintSpec { name: "MIN_MAX", id: 16i32, ty: "bMinMaxConstraint" }),
+        "CLAMP_TO" => .Some(dna_ConstraintSpec { name: "CLAMP_TO", id: 18i32, ty: "bClampToConstraint" }),
+        "TRANSFORM" => .Some(dna_ConstraintSpec { name: "TRANSFORM", id: 19i32, ty: "bTransformConstraint" }),
+        "SHRINKWRAP" => .Some(dna_ConstraintSpec { name: "SHRINKWRAP", id: 20i32, ty: "bShrinkwrapConstraint" }),
+        "DAMPED_TRACK" => .Some(dna_ConstraintSpec { name: "DAMPED_TRACK", id: 21i32, ty: "bDampTrackConstraint" }),
+        "SPLINE_IK" => .Some(dna_ConstraintSpec { name: "SPLINE_IK", id: 22i32, ty: "bSplineIKConstraint" }),
+        "COPY_TRANSFORMS" => .Some(dna_ConstraintSpec { name: "COPY_TRANSFORMS", id: 23i32, ty: "bTransLikeConstraint" }),
+        "MAINTAIN_VOLUME" => .Some(dna_ConstraintSpec { name: "MAINTAIN_VOLUME", id: 24i32, ty: "bSameVolumeConstraint" }),
+        "SAME_VOLUME" => .Some(dna_ConstraintSpec { name: "SAME_VOLUME", id: 24i32, ty: "bSameVolumeConstraint" }),
+        "PIVOT" => .Some(dna_ConstraintSpec { name: "PIVOT", id: 25i32, ty: "bPivotConstraint" }),
+        "FOLLOW_TRACK" => .Some(dna_ConstraintSpec { name: "FOLLOW_TRACK", id: 26i32, ty: "bFollowTrackConstraint" }),
+        "CAMERA_SOLVER" => .Some(dna_ConstraintSpec { name: "CAMERA_SOLVER", id: 27i32, ty: "bCameraSolverConstraint" }),
+        "OBJECT_SOLVER" => .Some(dna_ConstraintSpec { name: "OBJECT_SOLVER", id: 28i32, ty: "bObjectSolverConstraint" }),
+        "TRANSFORM_CACHE" => .Some(dna_ConstraintSpec { name: "TRANSFORM_CACHE", id: 29i32, ty: "bTransformCacheConstraint" }),
+        "ARMATURE" => .Some(dna_ConstraintSpec { name: "ARMATURE", id: 30i32, ty: "bArmatureConstraint" }),
+        "GEOMETRY_ATTRIBUTE" => .Some(dna_ConstraintSpec { name: "GEOMETRY_ATTRIBUTE", id: 31i32, ty: "bGeometryAttributeConstraint" }),
+        _ => .None,
+    }
+}
+
+priv fn dna_constraint_spec(kind: str) -> Result<dna_ConstraintSpec, ShimError> {
+    let key = dna_normalize_kind(kind)
+    match dna_constraint_spec_for(key) {
+        .Some(spec) => .Ok(spec),
+        .None => .Err(ShimError.unsupported("unsupported constraint kind ${std.text.fmt_quoted(kind)}")),
+    }
+}
+
+priv fn dna_constraint_kind_name(id: i32) -> str {
+    match id {
+        1i32 => "CHILD_OF",
+        2i32 => "TRACK_TO",
+        3i32 => "IK",
+        4i32 => "FOLLOW_PATH",
+        5i32 => "LIMIT_ROTATION",
+        6i32 => "LIMIT_LOCATION",
+        7i32 => "LIMIT_SCALE",
+        8i32 => "COPY_ROTATION",
+        9i32 => "COPY_LOCATION",
+        10i32 => "COPY_SCALE",
+        12i32 => "ACTION",
+        13i32 => "LOCKED_TRACK",
+        14i32 => "LIMIT_DISTANCE",
+        15i32 => "STRETCH_TO",
+        16i32 => "FLOOR",
+        18i32 => "CLAMP_TO",
+        19i32 => "TRANSFORM",
+        20i32 => "SHRINKWRAP",
+        21i32 => "DAMPED_TRACK",
+        22i32 => "SPLINE_IK",
+        23i32 => "COPY_TRANSFORMS",
+        24i32 => "MAINTAIN_VOLUME",
+        25i32 => "PIVOT",
+        26i32 => "FOLLOW_TRACK",
+        27i32 => "CAMERA_SOLVER",
+        28i32 => "OBJECT_SOLVER",
+        29i32 => "TRANSFORM_CACHE",
+        30i32 => "ARMATURE",
+        31i32 => "GEOMETRY_ATTRIBUTE",
+        _ => "OTHER",
+    }
+}
+
+priv fn dna_constraint_ty(id: i32) -> str {
+    match id {
+        1i32 => "bChildOfConstraint",
+        2i32 => "bTrackToConstraint",
+        3i32 => "bKinematicConstraint",
+        4i32 => "bFollowPathConstraint",
+        5i32 => "bRotLimitConstraint",
+        6i32 => "bLocLimitConstraint",
+        7i32 => "bSizeLimitConstraint",
+        8i32 => "bRotateLikeConstraint",
+        9i32 => "bLocateLikeConstraint",
+        10i32 => "bSizeLikeConstraint",
+        12i32 => "bActionConstraint",
+        13i32 => "bLockTrackConstraint",
+        14i32 => "bDistLimitConstraint",
+        15i32 => "bStretchToConstraint",
+        16i32 => "bMinMaxConstraint",
+        18i32 => "bClampToConstraint",
+        19i32 => "bTransformConstraint",
+        20i32 => "bShrinkwrapConstraint",
+        21i32 => "bDampTrackConstraint",
+        22i32 => "bSplineIKConstraint",
+        23i32 => "bTransLikeConstraint",
+        24i32 => "bSameVolumeConstraint",
+        25i32 => "bPivotConstraint",
+        26i32 => "bFollowTrackConstraint",
+        27i32 => "bCameraSolverConstraint",
+        28i32 => "bObjectSolverConstraint",
+        29i32 => "bTransformCacheConstraint",
+        30i32 => "bArmatureConstraint",
+        31i32 => "bGeometryAttributeConstraint",
+        _ => "",
+    }
+}
+
+priv fn dna_normalize_kind(kind: str) -> str {
+    let trimmed = std.text.trim(kind)
+    let dashes = std.text.replace(trimmed, "-", "_")
+    let spaces = std.text.replace(dashes, " ", "_")
+    return std.text.ascii_upper_str(spaces)
+}
+
+pub fn text_arg(value: str, max: u64, what: str) -> Result<(), ShimError> {
+    if value.len() == 0u64 {
+        return .Err(ShimError.value("empty $what"))
+    }
+    if value.len() > max {
+        return .Err(ShimError.value("$what too long"))
+    }
+    let i = 0u64
+    while i < value.len() {
+        if value.byte(i) == 0u8 {
+            return .Err(ShimError.value("NUL in $what"))
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn dna_fit_prefix(value: str, max: u64) -> str {
+    if value.len() <= max {
+        return value.clone()
+    }
+    let end = max
+    while end > 0u64 && !std.text.is_char_boundary(value, end) {
+        end = end - 1u64
+    }
+    return value[0u64..end].clone()
+}
+
+pub fn unique_child_name(base: str, max: u64, existing: [str]) -> str {
+    let taken = false
+    for name in existing {
+        if name == base {
+            taken = true
+        }
+    }
+    if !taken {
+        return base.clone()
+    }
+    let index = 1u64
+    loop {
+        let suffix: str = "."
+        std.text.push_u64_pad_start(mut suffix, index, 3u64, std.text.Char(48u32))
+        let prefix = dna_fit_prefix(base, max.saturating_sub(suffix.len()))
+        let candidate: str = "${prefix}${suffix}"
+        let used = false
+        for name in existing {
+            if name == candidate {
+                used = true
+            }
+        }
+        if !used {
+            return candidate
+        }
+        index = index + 1u64
+    }
+}
+
+pub fn finite3(values: [f32; 3], what: str) -> Result<(), ShimError> {
+    if values[0u64].is_finite() && values[1u64].is_finite() && values[2u64].is_finite() {
+        .Ok(())
+    } else {
+        .Err(ShimError.value("non-finite $what"))
+    }
+}
+
+pub fn legacy_node_type(idname: str) -> i16 {
+    match idname {
+        "ShaderNodeRGB" => 101i16,
+        "ShaderNodeValue" => 102i16,
+        "ShaderNodeMixRGB" => 103i16,
+        "ShaderNodeValToRGB" => 104i16,
+        "ShaderNodeMath" => 115i16,
+        "ShaderNodeVectorMath" => 116i16,
+        "ShaderNodeGamma" => 120i16,
+        "ShaderNodeHueSaturation" => 121i16,
+        "ShaderNodeInvert" => 122i16,
+        "ShaderNodeOutputMaterial" => 124i16,
+        "ShaderNodeOutputWorld" => 125i16,
+        "ShaderNodeMixShader" => 126i16,
+        "ShaderNodeAddShader" => 127i16,
+        "ShaderNodeBsdfDiffuse" => 128i16,
+        "ShaderNodeAttribute" => 129i16,
+        "ShaderNodeBackground" => 130i16,
+        "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" => 131i16,
+        "ShaderNodeBsdfGlass" => 132i16,
+        "ShaderNodeEmission" => 133i16,
+        "ShaderNodeBsdfTranslucent" => 137i16,
+        "ShaderNodeBsdfTransparent" => 138i16,
+        "ShaderNodeAmbientOcclusion" => 140i16,
+        "ShaderNodeNewGeometry" => 141i16,
+        "ShaderNodeVectorCurve" => 110i16,
+        "ShaderNodeRGBCurve" => 111i16,
+        "ShaderNodeFloatCurve" => 709i16,
+        "ShaderNodeCameraData" => 114i16,
+        "ShaderNodeTexImage" => 143i16,
+        "ShaderNodeTexEnvironment" => 144i16,
+        "ShaderNodeTexSky" => 145i16,
+        "ShaderNodeTexGradient" => 146i16,
+        "ShaderNodeTexVoronoi" => 147i16,
+        "ShaderNodeTexWave" => 149i16,
+        "ShaderNodeTexNoise" => 150i16,
+        "ShaderNodeTexChecker" => 152i16,
+        "ShaderNodeTexCoord" => 155i16,
+        "ShaderNodeMapping" => 165i16,
+        "ShaderNodeNormalMap" => 166i16,
+        "ShaderNodeBump" => 170i16,
+        "ShaderNodeBrightContrast" => 171i16,
+        "ShaderNodeLightPath" => 172i16,
+        "ShaderNodeFresnel" => 127i16,
+        "ShaderNodeLayerWeight" => 174i16,
+        "ShaderNodeObjectInfo" => 175i16,
+        "ShaderNodeVolumeScatter" => 181i16,
+        "ShaderNodeVolumeAbsorption" => 182i16,
+        "ShaderNodeUVMap" => 187i16,
+        "ShaderNodeBsdfPrincipled" => 193i16,
+        "ShaderNodeVolumePrincipled" => 197i16,
+        "ShaderNodeDisplacement" => 198i16,
+        "ShaderNodeVectorDisplacement" => 199i16,
+        "ShaderNodeBsdfRefraction" => 173i16,
+        "ShaderNodeMapRange" => 702i16,
+        "ShaderNodeVertexColor" => 706i16,
+        "ShaderNodeMix" => 712i16,
+        "CompositorNodeViewer" => 201i16,
+        "CompositorNodeRGB" => 202i16,
+        "CompositorNodeValue" => 203i16,
+        "CompositorNodeMixRGB" => 204i16,
+        "CompositorNodeAlphaOver" => 214i16,
+        "CompositorNodeBlur" => 218i16,
+        "CompositorNodeRLayers" => 221i16,
+        "CompositorNodeComposite" => 222i16,
+        "CompositorNodeGlare" => 301i16,
+        "CompositorNodeDenoise" => 332i16,
+        "CompositorNodeExposure" => 335i16,
+        _ => 0i16,
+    }
+}
+
+pub fn socket_type_from_idname(idname: str) -> Result<i16, ShimError> {
+    match idname {
+        "NodeSocketFloat"
+        | "NodeSocketFloatFactor"
+        | "NodeSocketFloatPercentage"
+        | "NodeSocketFloatAngle"
+        | "NodeSocketFloatDistance"
+        | "NodeSocketFloatTime"
+        | "NodeSocketFloatUnsigned" => return .Ok(SOCKET_FLOAT),
+        "NodeSocketVector"
+        | "NodeSocketVectorXYZ"
+        | "NodeSocketVectorDirection"
+        | "NodeSocketVectorEuler"
+        | "NodeSocketVectorTranslation"
+        | "NodeSocketVectorVelocity"
+        | "NodeSocketVectorAcceleration"
+        | "NodeSocketVectorFactor" => return .Ok(SOCKET_VECTOR),
+        "NodeSocketColor" | "NodeSocketRGBA" => return .Ok(SOCKET_RGBA),
+        "NodeSocketShader" => return .Ok(SOCKET_SHADER),
+        "NodeSocketBool" | "NodeSocketBoolean" => return .Ok(SOCKET_BOOLEAN),
+        "NodeSocketInt"
+        | "NodeSocketIntFactor"
+        | "NodeSocketIntPercentage"
+        | "NodeSocketIntUnsigned" => return .Ok(SOCKET_INT),
+        "NodeSocketString" => return .Ok(SOCKET_STRING),
+        "NodeSocketObject" => return .Ok(SOCKET_OBJECT),
+        "NodeSocketImage" => return .Ok(SOCKET_IMAGE),
+        "NodeSocketGeometry" => return .Ok(SOCKET_GEOMETRY),
+        "NodeSocketCollection" => return .Ok(SOCKET_COLLECTION),
+        "NodeSocketTexture" => return .Ok(SOCKET_TEXTURE),
+        "NodeSocketMaterial" => return .Ok(SOCKET_MATERIAL),
+        "NodeSocketRotation" => return .Ok(SOCKET_ROTATION),
+        "NodeSocketMenu" => return .Ok(SOCKET_MENU),
+        "NodeSocketMatrix" => return .Ok(SOCKET_MATRIX),
+        "NodeSocketBundle" => return .Ok(SOCKET_BUNDLE),
+        "NodeSocketClosure" => return .Ok(SOCKET_CLOSURE),
+        _ => {}
+    }
+    if idname.starts_with("NodeSocketFloat") {
+        .Ok(SOCKET_FLOAT)
+    } else if idname.starts_with("NodeSocketInt") {
+        .Ok(SOCKET_INT)
+    } else if idname.starts_with("NodeSocketBool") {
+        .Ok(SOCKET_BOOLEAN)
+    } else if idname.starts_with("NodeSocketVector") {
+        .Ok(SOCKET_VECTOR)
+    } else if idname.starts_with("NodeSocketColor") || idname.starts_with("NodeSocketRGBA") {
+        .Ok(SOCKET_RGBA)
+    } else if idname.starts_with("NodeSocketShader") {
+        .Ok(SOCKET_SHADER)
+    } else if idname.starts_with("NodeSocketString") {
+        .Ok(SOCKET_STRING)
+    } else if idname.starts_with("NodeSocketObject") {
+        .Ok(SOCKET_OBJECT)
+    } else if idname.starts_with("NodeSocketImage") {
+        .Ok(SOCKET_IMAGE)
+    } else if idname.starts_with("NodeSocketGeometry") {
+        .Ok(SOCKET_GEOMETRY)
+    } else if idname.starts_with("NodeSocketCollection") {
+        .Ok(SOCKET_COLLECTION)
+    } else if idname.starts_with("NodeSocketTexture") {
+        .Ok(SOCKET_TEXTURE)
+    } else if idname.starts_with("NodeSocketMaterial") {
+        .Ok(SOCKET_MATERIAL)
+    } else if idname.starts_with("NodeSocketRotation") {
+        .Ok(SOCKET_ROTATION)
+    } else if idname.starts_with("NodeSocketMenu") {
+        .Ok(SOCKET_MENU)
+    } else if idname.starts_with("NodeSocketMatrix") {
+        .Ok(SOCKET_MATRIX)
+    } else if idname.starts_with("NodeSocketBundle") {
+        .Ok(SOCKET_BUNDLE)
+    } else if idname.starts_with("NodeSocketClosure") {
+        .Ok(SOCKET_CLOSURE)
+    } else {
+        .Err(ShimError.unsupported("unsupported node socket idname ${std.text.fmt_quoted(idname)}"))
+    }
+}
+
+pub fn socket_default_type(socket_type: i16) -> Option<str> {
+    match socket_type {
+        SOCKET_FLOAT => .Some("bNodeSocketValueFloat"),
+        SOCKET_VECTOR => .Some("bNodeSocketValueVector"),
+        SOCKET_RGBA => .Some("bNodeSocketValueRGBA"),
+        SOCKET_BOOLEAN => .Some("bNodeSocketValueBoolean"),
+        SOCKET_INT => .Some("bNodeSocketValueInt"),
+        SOCKET_STRING => .Some("bNodeSocketValueString"),
+        SOCKET_OBJECT => .Some("bNodeSocketValueObject"),
+        SOCKET_IMAGE => .Some("bNodeSocketValueImage"),
+        SOCKET_COLLECTION => .Some("bNodeSocketValueCollection"),
+        SOCKET_TEXTURE => .Some("bNodeSocketValueTexture"),
+        SOCKET_MATERIAL => .Some("bNodeSocketValueMaterial"),
+        SOCKET_ROTATION => .Some("bNodeSocketValueRotation"),
+        SOCKET_MENU => .Some("bNodeSocketValueMenu"),
+        _ => .None,
+    }
+}
+
+pub fn init_socket_value(mut e: Edit, key: Key, socket_type: i16) -> Result<(), ShimError> {
+    match socket_type {
+        SOCKET_FLOAT => {
+            e.int(key, "subtype", 0i64)?
+            e.floats(key, "value", [0.0f32])?
+            e.floats(key, "min", [std.f32.MIN])?
+            e.floats(key, "max", [std.f32.MAX])?
+        }
+        SOCKET_INT => {
+            e.int(key, "subtype", 0i64)?
+            e.int(key, "value", 0i64)?
+            e.int(key, "min", std.i32.MIN.to_i64())?
+            e.int(key, "max", std.i32.MAX.to_i64())?
+        }
+        SOCKET_BOOLEAN => {
+            e.int(key, "value", 0i64)?
+        }
+        SOCKET_VECTOR => {
+            e.int(key, "subtype", 0i64)?
+            if dna_field_size(e, "bNodeSocketValueVector", "value") is .Some(12u64) {
+                e.floats(key, "value", [0.0f32, 0.0f32, 0.0f32])?
+            } else {
+                e.floats(key, "value", [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+            }
+            floats_if(mut e, key, "bNodeSocketValueVector", "min", [std.f32.MIN])?
+            floats_if(mut e, key, "bNodeSocketValueVector", "max", [std.f32.MAX])?
+            int_if(mut e, key, "bNodeSocketValueVector", "dimensions", 3i64)?
+        }
+        SOCKET_RGBA => {
+            e.floats(key, "value", [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+        }
+        SOCKET_STRING => {
+            e.int(key, "subtype", 0i64)?
+            e.string(key, "value", "")?
+        }
+        SOCKET_ROTATION => {
+            e.floats(key, "value_euler", [0.0f32, 0.0f32, 0.0f32])?
+        }
+        SOCKET_MENU => {
+            e.int(key, "value", 0i64)?
+        }
+        SOCKET_OBJECT | SOCKET_IMAGE | SOCKET_COLLECTION | SOCKET_TEXTURE | SOCKET_MATERIAL => {}
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn dna_init_modifier_defaults(mut e: Edit, key: Key, kind_id: i32) -> Result<(), ShimError> {
+    let ty = dna_modifier_ty(kind_id)
+    match kind_id {
+        52i32 => {
+            int_if(mut e, key, ty, "read_flag", 1i64 | 2i64 | 4i64 | 8i64 | 16i64 | 32i64)?
+            floats_if(mut e, key, ty, "velocity_scale", [1.0f32])?
+        }
+        1i32 => {
+            e.int(key, "subdivType", 0i64)?
+            e.int(key, "levels", 1i64)?
+            e.int(key, "renderLevels", 2i64)?
+            e.int(key, "quality", 3i64)?
+            e.int(key, "flags", (1i64 << 4i64) | (1i64 << 2i64))?
+        }
+        5i32 => {
+            e.int(key, "axis", 1i64)?
+            e.int(key, "flag", 1i64 << 3i64)?
+            floats_if(mut e, key, ty, "tolerance", [0.001f32])?
+        }
+        8i32 => {
+            int_if(mut e, key, ty, "deformflag", 1i64)?
+        }
+        12i32 => {
+            e.int(key, "count", 2i64)?
+            int_if(mut e, key, ty, "offset_type", 2i64)?
+            floats_if(mut e, key, ty, "scale", [1.0f32, 0.0f32, 0.0f32])?
+            floats_if(mut e, key, ty, "length", [1.0f32])?
+            floats_if(mut e, key, ty, "merge_dist", [0.01f32])?
+        }
+        24i32 => {
+            e.floats(key, "value", [0.1f32])?
+            e.int(key, "res", 1i64)?
+            int_if(mut e, key, ty, "mat", -1i64)?
+            int_if(mut e, key, ty, "affect_type", 1i64)?
+            int_if(mut e, key, ty, "lim_flags", 8i64)?
+            floats_if(mut e, key, ty, "profile", [0.5f32])?
+            floats_if(mut e, key, ty, "bevel_angle", [0.523_598_8f32])?
+        }
+        28i32 => {
+            int_if(mut e, key, ty, "mode", 1i64)?
+            floats_if(mut e, key, ty, "factor", [ba_core.FRAC_PI_4_F32])?
+            floats_if(mut e, key, ty, "limit", [0.0f32, 1.0f32])?
+        }
+        33i32 => {
+            floats_if(mut e, key, ty, "offset", [0.01f32])?
+            floats_if(mut e, key, ty, "offset_fac", [-1.0f32])?
+            int_if(mut e, key, ty, "flag", 1i64)?
+        }
+        39i32 => {
+            int_if(mut e, key, ty, "resolution", 7i64)?
+            int_if(mut e, key, ty, "viewport_resolution", 7i64)?
+            int_if(mut e, key, ty, "spatial_size", 50i64)?
+            floats_if(mut e, key, ty, "wind_velocity", [30.0f32])?
+            floats_if(mut e, key, ty, "damp", [0.5f32])?
+            floats_if(mut e, key, ty, "smallest_wave", [0.01f32])?
+            floats_if(mut e, key, ty, "depth", [200.0f32])?
+            floats_if(mut e, key, ty, "wave_scale", [1.0f32])?
+            floats_if(mut e, key, ty, "chop_amount", [1.0f32])?
+            floats_if(mut e, key, ty, "time", [1.0f32])?
+            floats_if(mut e, key, ty, "fetch_jonswap", [120.0f32])?
+            int_if(mut e, key, ty, "bakestart", 1i64)?
+            int_if(mut e, key, ty, "bakeend", 250i64)?
+            int_if(mut e, key, ty, "repeat_x", 1i64)?
+            int_if(mut e, key, ty, "repeat_y", 1i64)?
+            floats_if(mut e, key, ty, "size", [1.0f32])?
+            floats_if(mut e, key, ty, "foam_fade", [0.98f32])?
+        }
+        49i32 => {
+            int_if(mut e, key, ty, "vmap_mode", 0x0100_0110i64)?
+            int_if(mut e, key, ty, "emap_mode", 0x0200_0120i64)?
+            int_if(mut e, key, ty, "lmap_mode", 0x0400_0990i64)?
+            int_if(mut e, key, ty, "pmap_mode", 0x0800_0180i64)?
+            floats_if(mut e, key, ty, "map_max_distance", [1.0f32])?
+            floats_if(mut e, key, ty, "map_ray_radius", [0.0f32])?
+            floats_if(mut e, key, ty, "islands_precision", [0.0f32])?
+            ints_if(mut e, key, ty, "layers_select_src", [-2i32, -2i32, -2i32, -2i32, -2i32])?
+            ints_if(mut e, key, ty, "layers_select_dst", [-2i32, -2i32, -2i32, -2i32, -2i32])?
+            int_if(mut e, key, ty, "mix_mode", 0i64)?
+            floats_if(mut e, key, ty, "mix_factor", [1.0f32])?
+            int_if(mut e, key, ty, "flags", 1i64)?
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn dna_init_constraint_defaults(mut e: Edit, key: Key, kind_id: i32) -> Result<(), ShimError> {
+    let ty = dna_constraint_ty(kind_id)
+    match kind_id {
+        1i32 => {
+            e.int(key, "flag", 1023i64)?
+            floats_if(mut e, key, ty, "invmat", dna_IDENTITY4)?
+        }
+        2i32 => {
+            e.int(key, "reserved1", 5i64)?
+            e.int(key, "reserved2", 1i64)?
+        }
+        4i32 => {
+            int_if(mut e, key, ty, "trackflag", 1i64)?
+            int_if(mut e, key, ty, "upflag", 2i64)?
+        }
+        12i32 => {
+            int_if(mut e, key, ty, "type", 20i64)?
+            int_if(mut e, key, ty, "mix_mode", 1i64)?
+        }
+        13i32 => {
+            int_if(mut e, key, ty, "trackflag", 1i64)?
+            int_if(mut e, key, ty, "lockflag", 2i64)?
+        }
+        15i32 => {
+            int_if(mut e, key, ty, "plane", 1i64)?
+            floats_if(mut e, key, ty, "bulge", [1.0f32])?
+            floats_if(mut e, key, ty, "bulge_min", [1.0f32])?
+            floats_if(mut e, key, ty, "bulge_max", [1.0f32])?
+        }
+        16i32 => {
+            int_if(mut e, key, ty, "minmaxflag", 2i64)?
+        }
+        20i32 => {
+            int_if(mut e, key, ty, "projAxis", 2i64)?
+            int_if(mut e, key, ty, "projAxisSpace", 1i64)?
+        }
+        24i32 => {
+            int_if(mut e, key, ty, "flag", 1i64)?
+            floats_if(mut e, key, ty, "volume", [1.0f32])?
+        }
+        3i32 => {
+            e.int(key, "flag", 1i64 | 16i64 | 32i64)?
+            e.int(key, "iterations", 500i64)?
+            int_if(mut e, key, ty, "rootbone", 0i64)?
+            int_if(mut e, key, ty, "max_rootbone", 0i64)?
+            int_if(mut e, key, ty, "type", 0i64)?
+            int_if(mut e, key, ty, "mode", 0i64)?
+            ptr_if(mut e, key, ty, "tar", 0u64)?
+            ptr_if(mut e, key, ty, "poletar", 0u64)?
+            floats_if(mut e, key, ty, "weight", [1.0f32])?
+            floats_if(mut e, key, ty, "orientweight", [1.0f32])?
+            floats_if(mut e, key, ty, "poleangle", [0.0f32])?
+            floats_if(mut e, key, ty, "dist", [1.0f32])?
+            if has_field(e, ty, "subtarget") {
+                e.string(key, "subtarget", "")?
+            }
+            if has_field(e, ty, "polesubtarget") {
+                e.string(key, "polesubtarget", "")?
+            }
+        }
+        8i32 | 9i32 | 10i32 => {
+            e.int(key, "flag", 7i64)?
+            if kind_id == 10i32 {
+                floats_if(mut e, key, ty, "power", [1.0f32])?
+            }
+        }
+        19i32 => {
+            if e.value(key)?.field("map") is .Some(_) {
+                if dna_field_range(e, ty, "map") is .Some(range) {
+                    let bytes = e.bytes_mut(key)?
+                    if range.0 > range.1 || range.1 > bytes.len() || range.1 - range.0 >= 3u64 {
+                        bytes[range.0] = 0u8
+                        bytes[range.0 + 1u64] = 1u8
+                        bytes[range.0 + 2u64] = 2u8
+                    }
+                }
+            }
+            floats_if(mut e, key, ty, "from_min_scale", [1.0f32, 1.0f32, 1.0f32])?
+            floats_if(mut e, key, ty, "from_max_scale", [1.0f32, 1.0f32, 1.0f32])?
+            floats_if(mut e, key, ty, "to_min_scale", [1.0f32, 1.0f32, 1.0f32])?
+            floats_if(mut e, key, ty, "to_max_scale", [1.0f32, 1.0f32, 1.0f32])?
+        }
+        21i32 => {
+            e.int(key, "trackflag", 1i64)?
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+pub struct LinkInfo {
+    pub key: Key
+    pub fromnode: u64
+    pub tonode: u64
+    pub fromsock: u64
+    pub tosock: u64
+}
+
+pub struct SocketUpdate {
+    pub key: Key
+    pub link: Option<u64>
+    pub flag: i64
+}
+
+pub struct NodeRemovalPlan {
+    pub tree: Key
+    pub links: Vec<Key>
+    pub sockets: Vec<(Key, str, Key)>
+    pub nodes: Vec<Key>
+    pub data_delete: Vec<Key>
+    pub socket_updates: Vec<SocketUpdate>
+}
+
+pub fn NativeEngine.tree_link_infos(eng: NativeEngine, tree: Handle) -> Result<Vec<LinkInfo>, ShimError> {
+    let infos = Vec.new<LinkInfo>()
+    for handle in eng.collection_items(tree, "links")? {
+        let value = eng.value(handle)?
+        if value.ty_str() != "bNodeLink" {
+            return .Err(ShimError.invalid("tree links contain a non-link record"))
+        }
+        infos.push(LinkInfo {
+            key: handle.key,
+            fromnode: value.ptr("fromnode"),
+            tonode: value.ptr("tonode"),
+            fromsock: value.ptr("fromsock"),
+            tosock: value.ptr("tosock"),
+        })
+    }
+    .Ok(infos)
+}
+
+pub fn NativeEngine.socket_updates_for_removed_links(
+    eng: NativeEngine,
+    tree: Handle,
+    infos: [LinkInfo],
+    removed: Set<Key>,
+    removed_sockets: Set<Key>,
+) -> Result<Vec<SocketUpdate>, ShimError> {
+    let owner = tree.key.owner
+    let remaining_first = Map.new<Key, u64>()
+    let affected = Set.new<Key>()
+    for info in infos {
+        if removed.contains(info.key) {
+            for old in [info.fromsock, info.tosock] {
+                if old == 0u64 {
+                    continue
+                }
+                let key = Key.data(owner, old)
+                if !removed_sockets.contains(key) {
+                    let _ = affected.insert(key)
+                }
+            }
+        } else {
+            for old in [info.fromsock, info.tosock] {
+                if old == 0u64 {
+                    continue
+                }
+                let key = Key.data(owner, old)
+                if remaining_first.lookup(key) is .None {
+                    remaining_first.insert(key, info.key.old)
+                }
+            }
+        }
+    }
+    let updates = Vec.new<SocketUpdate>()
+    for key in affected.items_view() {
+        match eng.handle(key) {
+            .Ok(handle) => {
+                let value = eng.value(handle)?
+                if value.ty_str() != "bNodeSocket" {
+                    continue
+                }
+                let old_link = value.ptr("link")
+                let old_flag = value.int("flag")
+                let replacement: u64 = match remaining_first.lookup(key) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                let flag = if replacement != 0u64 {
+                    old_flag | SOCK_IS_LINKED
+                } else {
+                    old_flag - (old_flag & (1i64 << 2i64))
+                }
+                let link: Option<u64> = if old_link != 0u64 {
+                    .Some(replacement)
+                } else {
+                    .None
+                }
+                updates.push(SocketUpdate {
+                    key: key,
+                    link: link,
+                    flag: flag,
+                })
+            }
+            .Err(_) => continue,
+        }
+    }
+    .Ok(updates)
+}
+
+pub fn NativeEngine.node_removal_plan(
+    eng: NativeEngine,
+    tree: Handle,
+    nodes: [Handle],
+    remove_all_links: bool,
+) -> Result<NodeRemovalPlan, ShimError> {
+    let owner = tree.key.owner
+    let node_keys = Vec.with_capacity<Key>(nodes.len())
+    let node_set = Set.new<Key>()
+    for node in nodes {
+        let _ = node_set.insert(node.key)
+    }
+    let sockets = Vec.new<(Key, str, Key)>()
+    let socket_set = Set.new<Key>()
+    let data_delete = Set.new<Key>()
+    for node in nodes {
+        let value = eng.value(node)?
+        if value.ty_str() != "bNode" {
+            return .Err(ShimError.invalid("expected a node"))
+        }
+        node_keys.push(node.key)
+        let storage = value.ptr("storage")
+        if storage != 0u64 {
+            let _ = data_delete.insert(Key.data(owner, storage))
+        }
+        for list in ["inputs", "outputs"] {
+            for socket in eng.collection_items(node, list)? {
+                let socket_value = eng.value(socket)?
+                if socket_value.ty_str() != "bNodeSocket" {
+                    return .Err(ShimError.invalid("node socket list contains a non-socket record"))
+                }
+                let default_value = socket_value.ptr("default_value")
+                if default_value != 0u64 {
+                    let _ = data_delete.insert(Key.data(owner, default_value))
+                }
+                sockets.push((node.key, list.clone(), socket.key))
+                let _ = socket_set.insert(socket.key)
+            }
+        }
+    }
+    let infos = eng.tree_link_infos(tree)?
+    let removed_links = Set.new<Key>()
+    for info in infos.view_of() {
+        let from_node = Key.data(owner, info.fromnode)
+        let to_node = Key.data(owner, info.tonode)
+        let from_sock = Key.data(owner, info.fromsock)
+        let to_sock = Key.data(owner, info.tosock)
+        if remove_all_links
+            || node_set.contains(from_node)
+            || node_set.contains(to_node)
+            || socket_set.contains(from_sock)
+            || socket_set.contains(to_sock)
+        {
+            let _ = removed_links.insert(info.key)
+        }
+    }
+    let socket_updates = eng.socket_updates_for_removed_links(tree, infos.view_of(), removed_links, socket_set)?
+    let links = Vec.with_capacity<Key>(removed_links.len())
+    for key in removed_links.items_view() {
+        links.push(key)
+    }
+    let data_deleted = Vec.with_capacity<Key>(data_delete.len())
+    for key in data_delete.items_view() {
+        data_deleted.push(key)
+    }
+    .Ok(NodeRemovalPlan {
+        tree: tree.key,
+        links: links,
+        sockets: sockets,
+        nodes: node_keys,
+        data_delete: data_deleted,
+        socket_updates: socket_updates,
+    })
+}
+
+pub fn NativeEngine.collect_bone_tree(eng: NativeEngine, armature: Handle) -> Result<Vec<Handle>, ShimError> {
+    let out = Vec.new<Handle>()
+    let seen = Set.new<Key>()
+    let stack = eng.root_bones(armature)?
+    stack.reverse()
+    while stack.try_pop() is .Some(handle) {
+        if !seen.insert(handle.key) {
+            continue
+        }
+        let value = eng.value(handle)?
+        if value.ty_str() != "Bone" {
+            return .Err(ShimError.invalid("armature bone list contains a non-bone record"))
+        }
+        out.push(handle)
+        let children = eng.bone_children(handle)?
+        children.reverse()
+        for child in children {
+            stack.push(child)
+        }
+    }
+    .Ok(out)
+}
+
+/// List an object's modifier records in ListBase order.
+pub fn NativeEngine.modifiers(eng: NativeEngine, object: Handle) -> Result<Vec<Handle>, ShimError> {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.collection_items(object, "modifiers")
+}
+
+/// Find a modifier on an object by its (unique) name.
+pub fn NativeEngine.find_modifier(eng: NativeEngine, object: Handle, name: str) -> Result<Handle, ShimError> {
+    for handle in eng.modifiers(object)? {
+        if eng.value(handle)?.string("modifier.name") == name {
+            return .Ok(handle)
+        }
+    }
+    .Err(ShimError.missing("modifier ${std.text.fmt_quoted(name)}"))
+}
+
+/// Return the canonical modifier kind name for a modifier record.
+pub fn NativeEngine.modifier_kind(eng: NativeEngine, modifier: Handle) -> Result<str, ShimError> {
+    let value = eng.value(modifier)?
+    let base = match value.field("modifier") {
+        .Some(b) => b,
+        .None => return .Err(ShimError.invalid("expected a modifier record")),
+    }
+    .Ok(dna_modifier_kind_name(base.int("type").to_i32()))
+}
+
+/// Create a real SDNA modifier record under an object and append it to
+/// `Object.modifiers`. Names are made unique within the object.
+pub fn NativeEngine.create_modifier(mut eng: NativeEngine, object: Handle, kind: str, name: str) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let spec = dna_modifier_spec(kind)?
+    text_arg(name, MAX_TEXT, "modifier name")?
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.writable(object)?
+    let owner = object.key.owner
+    let object_key = object.key
+    let owned_name = name.clone()
+    let key = eng.edit({ mut e => {
+        let existing = Vec.new<str>()
+        let view = e.value(object_key)?
+        for item in view.list("modifiers") {
+            existing.push(item.string("modifier.name").clone())
+        }
+        let unique = unique_child_name(owned_name, MAX_TEXT, existing.view_of())
+        let item = e.add(owner, spec.ty, 1u64)?
+        e.string(item, "modifier.name", unique)?
+        e.int(item, "modifier.type", spec.id.to_i64())?
+        e.int(item, "modifier.mode", 3i64)?
+        e.int(item, "modifier.flag", 0i64)?
+        dna_init_modifier_defaults(mut e, item, spec.id)?
+        e.push(object_key, "modifiers", item)?
+        .Ok(item)
+    }})?
+    eng.handle(key)
+}
+
+/// Unlink and delete one modifier record from an object.
+pub fn NativeEngine.remove_modifier(mut eng: NativeEngine, object: Handle, modifier: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.writable(object)?
+    if eng.kind(modifier)? != Kind.Modifier {
+        return .Err(ShimError.invalid("expected a modifier"))
+    }
+    let found = false
+    for handle in eng.collection_items(object, "modifiers")? {
+        if handle.key == modifier.key {
+            found = true
+        }
+    }
+    if !found {
+        return .Err(ShimError.missing("modifier is not on this object"))
+    }
+    let object_key = object.key
+    let modifier_key = modifier.key
+    eng.edit({ mut e => {
+        e.unlink(object_key, "modifiers", modifier_key)?
+        e.delete(modifier_key)
+    }})
+}
+
+/// List an Object's or pose channel's constraint records.
+pub fn NativeEngine.constraints(eng: NativeEngine, owner: Handle) -> Result<Vec<Handle>, ShimError> {
+    let ty = eng.value(owner)?.ty_str()
+    if ty != "Object" && ty != "bPoseChannel" {
+        return .Err(ShimError.invalid("expected an Object or pose channel"))
+    }
+    eng.collection_items(owner, "constraints")
+}
+
+/// Find a constraint on an Object or pose channel by name.
+pub fn NativeEngine.find_constraint(eng: NativeEngine, owner: Handle, name: str) -> Result<Handle, ShimError> {
+    for handle in eng.constraints(owner)? {
+        if eng.value(handle)?.string("name") == name {
+            return .Ok(handle)
+        }
+    }
+    .Err(ShimError.missing("constraint ${std.text.fmt_quoted(name)}"))
+}
+
+/// Return the canonical constraint kind name.
+pub fn NativeEngine.constraint_kind(eng: NativeEngine, constraint: Handle) -> Result<str, ShimError> {
+    let value = eng.value(constraint)?
+    if value.ty_str() != "bConstraint" {
+        return .Err(ShimError.invalid("expected a constraint"))
+    }
+    .Ok(dna_constraint_kind_name(value.int("type").to_i32()))
+}
+
+/// Create a constraint and its real typed data block under an Object or
+/// pose channel. Names are made unique within the owner.
+pub fn NativeEngine.create_constraint(
+    mut eng: NativeEngine,
+    owner_handle: Handle,
+    kind: str,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let spec = dna_constraint_spec(kind)?
+    text_arg(name, MAX_TEXT, "constraint name")?
+    let owner_ty = eng.value(owner_handle)?.ty_str()
+    if owner_ty != "Object" && owner_ty != "bPoseChannel" {
+        return .Err(ShimError.invalid("expected an Object or pose channel"))
+    }
+    eng.writable(owner_handle)?
+    let id_owner = owner_handle.key.owner
+    let owner_key = owner_handle.key
+    let owned_name = name.clone()
+    let key = eng.edit({ mut e => {
+        let existing = Vec.new<str>()
+        let view = e.value(owner_key)?
+        for item in view.list("constraints") {
+            existing.push(item.string("name").clone())
+        }
+        let unique = unique_child_name(owned_name, MAX_TEXT, existing.view_of())
+        let constraint = e.add(id_owner, "bConstraint", 1u64)?
+        let data = e.add(id_owner, spec.ty, 1u64)?
+        e.ptr(constraint, "data", data.old)?
+        e.int(constraint, "type", spec.id.to_i64())?
+        e.int(constraint, "flag", 0i64)?
+        e.int(constraint, "ownspace", 0i64)?
+        e.int(constraint, "tarspace", 0i64)?
+        e.int(constraint, "ui_expand_flag", 0i64)?
+        e.floats(constraint, "enforce", [1.0f32])?
+        e.floats(constraint, "headtail", [0.0f32])?
+        e.string(constraint, "name", unique)?
+        dna_init_constraint_defaults(mut e, data, spec.id)?
+        e.push(owner_key, "constraints", constraint)?
+        .Ok(constraint)
+    }})?
+    eng.handle(key)
+}

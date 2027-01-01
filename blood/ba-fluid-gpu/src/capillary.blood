@@ -1,0 +1,1749 @@
+namespace ba_fluid_gpu.capillary
+
+// Independent gravity-capillary ripple sheet on a moving or pinned film.
+// The wave state is optical displacement, never a second volume source.
+// Only rain and explicit drop volume deposit into the mobile layer.
+
+pub const PARAM_WORDS: u32 = 36u32
+pub const SLOT_BULK: u32 = 0u32
+pub const SLOT_WAVE_IN: u32 = 1u32
+pub const SLOT_LAP: u32 = 2u32
+pub const SLOT_FORCING: u32 = 3u32
+pub const SLOT_BED: u32 = 4u32
+pub const SLOT_WAVE_OUT: u32 = 5u32
+pub const SLOT_RESIDUAL: u32 = 6u32
+pub const SLOT_BULK_CLOCK: u32 = 0u32
+
+// ---------------------------------------------------------------------------
+// Configuration contract (mirrors capillary.rs serde structs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Pool {
+    pub center: [f32; 2] = [0.0f32, 0.0f32]
+    pub radii: [f32; 2] = [1.0f32, 1.0f32]
+    /// Optional local depth (m) added inside the pool ellipse on top of
+    /// local_depth_m (0 starts dry outside the pool).
+    pub depth_m: Option<f32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Grout {
+    pub spacing: [f32; 2] = [0.1f32, 0.1f32]
+    pub offset: [f32; 2] = [0.0f32, 0.0f32]
+    pub width_m: f32 = 0.01f32
+    pub depth_m: f32 = 0.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Drop {
+    /// One-based step including preroll.
+    pub frame: u32 = 1u32
+    pub center: [f32; 2] = [0.0f32, 0.0f32]
+    pub radius_m: f32 = 0.002f32
+    pub impulse_m_s: f32 = 0.0f32
+    pub volume_ml: f32 = 0.0f32
+}
+
+/// Inclusive solver frames including preroll; SI drop radius.
+@derive(Copy, Eq, Show)
+pub struct Rain {
+    pub rate_mm_hr: f32 = 0.0f32
+    /// Optional total rainfall depth (mm) distributed evenly across
+    /// start_frame..=end_frame. Mutually exclusive with a nonzero rate_mm_hr.
+    pub total_depth_mm: Option<f32> = .None
+    pub drop_radius_m: f32 = 0.002f32
+    pub seed: u64 = 0u64
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 1u32
+}
+
+@derive(Eq, Show)
+pub struct CapillaryConfig {
+    /// Optional elliptical fill. Otherwise use the layer's normal initial state.
+    pub pool: Option<Pool> = .None
+    pub grout: Option<Grout> = .None
+    /// Additional signed bed heights in metres, one per cell (row major).
+    pub bed: Vec<f32> = []
+    pub drops: Vec<Drop> = []
+    pub rain: Option<Rain> = .None
+    /// Initial thickness relative to the local bed. Zero starts dry.
+    pub local_depth_m: Option<f32> = .None
+    /// Id of a keyed, upright box in the solver (XY chart).
+    pub driver: Option<str> = .None
+    pub sigma_n_m: f32 = 0.058f32
+    pub density_kg_m3: f32 = 1060.0f32
+    pub depth_m: f32 = 0.0018f32
+    pub damping_s: f32 = 3.5f32
+    /// Dynamic viscosity for short-wave damping (Pa s).
+    pub viscosity: f32 = 0.0045f32
+    pub yield_pa: f32 = 1.3f32
+    pub wake_gain: f32 = 4.0f32
+}
+
+pub fn CapillaryConfig.default() -> CapillaryConfig {
+    CapillaryConfig {}
+}
+
+priv fn f32_range(x: f32, lo: f32, hi: f32) -> bool {
+    x >= lo && x <= hi
+}
+
+priv fn f32_finite_slice(arr: [f32]) -> bool {
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if !std.f32.is_finite(arr[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cap_issue(cond: bool, msg: str, mut errors: Vec<str>) {
+    if !cond {
+        errors.push(msg.clone())
+    }
+}
+
+priv fn join_cap_errors(errors: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < errors.len() {
+        if i > 0u64 { out.push("; ") }
+        out.push(errors[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn CapillaryConfig.issues(c: CapillaryConfig, res: [u32; 2]) -> Vec<str> {
+    let errors = Vec.new<str>()
+    let cells = res[0].to_u64() * res[1].to_u64()
+    cap_issue(res[0] > 0u32 && res[1] > 0u32 && cells <= 4294967295u64, "capillary.resolution must be nonzero and fit u32 cell addressing", mut errors)
+    cap_issue(
+        c.bed.is_empty() || (c.bed.len() == cells && f32_finite_slice(c.bed.view_of())),
+        "capillary.bed needs one finite height per cell",
+        mut errors,
+    )
+    match c.pool {
+        .Some(p) => {
+            let fin = std.f32.is_finite(p.center[0]) && std.f32.is_finite(p.center[1])
+            cap_issue(fin, "capillary.pool.center must be finite", mut errors)
+            cap_issue(
+                f32_range(p.radii[0], 0.0001f32, 1000.0f32) && f32_range(p.radii[1], 0.0001f32, 1000.0f32),
+                "capillary.pool.radii must be in 0.0001..=1000 m",
+                mut errors,
+            )
+            match p.depth_m {
+                .Some(h) => cap_issue(std.f32.is_finite(h) && h >= 0.0f32, "capillary.pool.depth_m must be finite and nonnegative", mut errors),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match c.grout {
+        .Some(g) => {
+            cap_issue(
+                std.f32.is_finite(g.spacing[0]) && std.f32.is_finite(g.spacing[1])
+                    && g.spacing[0] > g.width_m && g.spacing[1] > g.width_m,
+                "capillary.grout.spacing must exceed width",
+                mut errors,
+            )
+            cap_issue(
+                std.f32.is_finite(g.offset[0]) && std.f32.is_finite(g.offset[1]),
+                "capillary.grout.offset must be finite",
+                mut errors,
+            )
+            cap_issue(f32_range(g.width_m, 0.0001f32, 1.0f32), "capillary.grout.width_m must be in 0.0001..=1", mut errors)
+            cap_issue(f32_range(g.depth_m, 0.0f32, 0.25f32), "capillary.grout.depth_m must be in 0..=0.25", mut errors)
+        }
+        .None => {}
+    }
+    let last = 0u32
+    let di: u64 = 0u64
+    while di < c.drops.len() {
+        let drop = c.drops[di]
+        let ok_frame = drop.frame > 0u32 && drop.frame >= last
+        if !ok_frame {
+            errors.push("capillary.drops[$di].frame must be positive and nondecreasing")
+        }
+        cap_issue(
+            std.f32.is_finite(drop.center[0]) && std.f32.is_finite(drop.center[1]),
+            "capillary.drops[$di].center must be finite",
+            mut errors,
+        )
+        cap_issue(
+            f32_range(drop.radius_m, 0.0001f32, 10.0f32),
+            "capillary.drops[$di].radius_m must be in 0.0001..=10",
+            mut errors,
+        )
+        cap_issue(
+            std.f32.abs(drop.impulse_m_s) <= 5.0f32,
+            "capillary.drops[$di].impulse_m_s must be in -5..=5",
+            mut errors,
+        )
+        cap_issue(
+            f32_range(drop.volume_ml, 0.0f32, 10000.0f32),
+            "capillary.drops[$di].volume_ml must be in 0..=10000",
+            mut errors,
+        )
+        last = drop.frame
+        di += 1u64
+    }
+    match c.rain {
+        .Some(r) => {
+            match r.total_depth_mm {
+                .Some(total_mm) => {
+                    cap_issue(r.rate_mm_hr == 0.0f32, "capillary.rain.total_depth_mm conflicts with rate_mm_hr", mut errors)
+                    cap_issue(std.f32.is_finite(total_mm) && total_mm > 0.0f32 && total_mm <= 5000.0f32, "capillary.rain.total_depth_mm must be in (0, 5000] mm", mut errors)
+                }
+                .None => {
+                    cap_issue(std.f32.is_finite(r.rate_mm_hr) && r.rate_mm_hr > 0.0f32, "capillary.rain.rate_mm_hr must be finite and positive", mut errors)
+                }
+            }
+            cap_issue(f32_range(r.drop_radius_m, 0.00001f32, 10.0f32), "capillary.rain.drop_radius_m must be in 0.00001..=10", mut errors)
+            cap_issue(r.start_frame > 0u32, "capillary.rain.start_frame must be positive", mut errors)
+            cap_issue(r.end_frame >= r.start_frame, "capillary.rain.end_frame precedes start_frame", mut errors)
+        }
+        .None => {}
+    }
+    match c.local_depth_m {
+        .Some(h) => cap_issue(std.f32.is_finite(h) && h >= 0.0f32, "capillary.local_depth_m must be finite and nonnegative", mut errors),
+        .None => {}
+    }
+    let names: [str; 7] = ["sigma_n_m", "density_kg_m3", "depth_m", "damping_s", "viscosity", "yield_pa", "wake_gain"]
+    let vals: [f32; 7] = [c.sigma_n_m, c.density_kg_m3, c.depth_m, c.damping_s, c.viscosity, c.yield_pa, c.wake_gain]
+    let los: [f32; 7] = [0.0f32, 1.0f32, 0.00001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let his: [f32; 7] = [2.0f32, 10000.0f32, 0.1f32, 1000.0f32, 1000.0f32, 10000.0f32, 100.0f32]
+    let k: u64 = 0u64
+    while k < 7u64 {
+        if !f32_range(vals[k], los[k], his[k]) {
+            let msg = "capillary.${names[k]} must be in ${los[k]}..=${his[k]}"
+            errors.push(msg)
+        }
+        k += 1u64
+    }
+    errors
+}
+
+pub fn CapillaryConfig.validate(c: CapillaryConfig, res: [u32; 2]) fails { ba_fluid_gpu.FluidError } {
+    let errors = CapillaryConfig.issues(c, res)
+    if !errors.is_empty() {
+        let msg = join_cap_errors(errors)
+        fail ba_fluid_gpu.err_config(msg)
+    }
+}
+
+priv fn CapillaryConfig.local_fill(c: CapillaryConfig, has_bed: bool) -> Option<f32> {
+    match c.local_depth_m {
+        .Some(h) => return .Some(h),
+        .None => {}
+    }
+    let default_depth = 0.0018f32
+    if c.pool is .Some(_) && has_bed && c.depth_m != default_depth {
+        return .Some(c.depth_m)
+    }
+    .None
+}
+
+pub fn CapillaryConfig.head_filled_pool(c: CapillaryConfig, layer_bed: [f32]) -> bool {
+    let has_bed = !c.bed.is_empty() || !layer_bed.is_empty()
+    let has_pool_depth = match c.pool {
+        .Some(p) => p.depth_m is .Some(_),
+        .None => false,
+    }
+    c.pool is .Some(_) && has_bed && !has_pool_depth && CapillaryConfig.local_fill(c, has_bed) is .None
+}
+
+pub fn CapillaryConfig.fill(c: CapillaryConfig, p: [f32; 2], head: f32, bed: f32) -> f32 {
+    let wet = 1.0f32
+    match c.pool {
+        .Some(pool) => {
+            let dx = (p[0] - pool.center[0]) / pool.radii[0]
+            let dy = (p[1] - pool.center[1]) / pool.radii[1]
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let a = ba_fluid_gpu.clamp_f32((1.0f32 - d) / 0.09f32, 0.0f32, 1.0f32)
+            wet = a * a * (3.0f32 - 2.0f32 * a)
+        }
+        .None => {}
+    }
+    match c.pool {
+        .Some(pool) => {
+            match pool.depth_m {
+                .Some(pool_depth) => {
+                    let base = match c.local_depth_m {
+                        .Some(v) => v,
+                        .None => 0.0f32,
+                    }
+                    return base + wet * pool_depth
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let local = match CapillaryConfig.local_fill(c, !c.bed.is_empty()) {
+        .Some(v) => v,
+        .None => std.f32.max(head - bed, 0.0f32),
+    }
+    wet * local
+}
+
+pub fn CapillaryConfig.bed_z(c: CapillaryConfig, p: [f32; 2], i: u64) -> f32 {
+    let z = 0.0f32
+    if i < c.bed.len() { z = c.bed[i] }
+    match c.grout {
+        .Some(g) => {
+            let qx = (p[0] - g.offset[0]) / g.spacing[0]
+            let qy = (p[1] - g.offset[1]) / g.spacing[1]
+            let rx = (qx - std.f32.round(qx)) * g.spacing[0]
+            let ry = (qy - std.f32.round(qy)) * g.spacing[1]
+            let dist = std.f32.min(std.f32.abs(rx), std.f32.abs(ry))
+            let t = ba_fluid_gpu.clamp_f32(2.0f32 * dist / g.width_m, 0.0f32, 1.0f32)
+            z -= g.depth_m * (1.0f32 - t * t * (3.0f32 - 2.0f32 * t))
+        }
+        .None => {}
+    }
+    z
+}
+
+// ---------------------------------------------------------------------------
+// GPU uniform block (WGSL Sheet, 32 words + arrayLength + padding = 36 words)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Sheet {
+    pub dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub grid: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub physics: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub time: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub body: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub tool: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub motion: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub kick: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub bulk_len: u32 = 0u32
+}
+
+pub fn Sheet.to_words(s: Sheet) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(PARAM_WORDS.to_u64())
+    out.push(s.dims[0])
+    out.push(s.dims[1])
+    out.push(s.dims[2])
+    out.push(s.dims[3])
+    out.push(std.f32.to_bits(s.grid[0]))
+    out.push(std.f32.to_bits(s.grid[1]))
+    out.push(std.f32.to_bits(s.grid[2]))
+    out.push(std.f32.to_bits(s.grid[3]))
+    out.push(std.f32.to_bits(s.physics[0]))
+    out.push(std.f32.to_bits(s.physics[1]))
+    out.push(std.f32.to_bits(s.physics[2]))
+    out.push(std.f32.to_bits(s.physics[3]))
+    out.push(std.f32.to_bits(s.time[0]))
+    out.push(std.f32.to_bits(s.time[1]))
+    out.push(std.f32.to_bits(s.time[2]))
+    out.push(std.f32.to_bits(s.time[3]))
+    out.push(std.f32.to_bits(s.body[0]))
+    out.push(std.f32.to_bits(s.body[1]))
+    out.push(std.f32.to_bits(s.body[2]))
+    out.push(std.f32.to_bits(s.body[3]))
+    out.push(std.f32.to_bits(s.tool[0]))
+    out.push(std.f32.to_bits(s.tool[1]))
+    out.push(std.f32.to_bits(s.tool[2]))
+    out.push(std.f32.to_bits(s.tool[3]))
+    out.push(std.f32.to_bits(s.motion[0]))
+    out.push(std.f32.to_bits(s.motion[1]))
+    out.push(std.f32.to_bits(s.motion[2]))
+    out.push(std.f32.to_bits(s.motion[3]))
+    out.push(std.f32.to_bits(s.kick[0]))
+    out.push(std.f32.to_bits(s.kick[1]))
+    out.push(std.f32.to_bits(s.kick[2]))
+    out.push(std.f32.to_bits(s.kick[3]))
+    out.push(s.bulk_len)
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+@derive(Copy)
+pub enum Forcing {
+    /// Scene drops and/or a moving collider driver, passed to prepare as a collider slice.
+    Scene
+    /// Precipitation already populated the forcing buffer on the GPU.
+    Rain
+}
+
+// ---------------------------------------------------------------------------
+// GPU capillary wave solver (replaces Rust Grid + Sheet + Waves)
+// ---------------------------------------------------------------------------
+
+priv fn empty_gpu_buf() -> ba_fluid_gpu.GpuBuf {
+    ba_fluid_gpu.GpuBuf { name: "", bytes: 0u64, generation: 0u64, indirect: false }
+}
+
+pub struct Grid {
+    // Chart geometry (same fields as Rust capillary.Grid).
+    pub dims: [u32; 2] = [0u32, 0u32]
+    pub origin: [f32; 2] = [0.0f32, 0.0f32]
+    pub pitch: [f32; 2] = [0.0f32, 0.0f32]
+    pub film: bool = false
+    pub plane_origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub gravity: f32 = 9.81f32
+    pub u: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    pub v: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    // GPU resources owned by this solver scope.
+    pub scope: str = ""
+    pub bed: ba_fluid_gpu.GpuBuf = empty_gpu_buf()
+    pub force: ba_fluid_gpu.GpuBuf = empty_gpu_buf()
+    pub state_a: ba_fluid_gpu.GpuBuf = empty_gpu_buf()
+    pub state_b: ba_fluid_gpu.GpuBuf = empty_gpu_buf()
+    pub laplacian: ba_fluid_gpu.GpuBuf = empty_gpu_buf()
+    pub carry: ba_fluid_gpu.GpuBuf = empty_gpu_buf()
+    pub bulk: [ba_fluid_gpu.GpuBuf; 2] = [empty_gpu_buf(), empty_gpu_buf()]
+    pub clock: ba_fluid_gpu.GpuBuf = empty_gpu_buf()
+    pub params: Sheet = Sheet {}
+    pub active: bool = false
+    pub phase: u32 = 0u32
+    pub frame_index: u32 = 0u32
+    pub bulk_steps: u32 = 1u32
+}
+
+pub fn Grid.chart(
+    dims: [u32; 2],
+    origin: [f32; 2],
+    pitch: [f32; 2],
+    film: bool,
+    plane_origin: [f32; 3],
+    gravity: f32,
+    u: [f32; 3],
+    v: [f32; 3],
+) -> Grid {
+    Grid {
+        dims: dims,
+        origin: origin,
+        pitch: pitch,
+        film: film,
+        plane_origin: plane_origin,
+        gravity: gravity,
+        u: u,
+        v: v,
+    }
+}
+
+pub fn Grid.position(g: Grid, i: u64) -> [f32; 2] {
+    let nx = g.dims[0].to_u64()
+    if nx == 0u64 {
+        return g.origin
+    }
+    let x = (i % nx).to_f32() + 0.5f32
+    let y = (i / nx).to_f32() + 0.5f32
+    [g.origin[0] + x * g.pitch[0], g.origin[1] + y * g.pitch[1]]
+}
+
+priv fn f32_to_u32_saturating(v: f32) -> u32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= std.u32.MAX.to_f32() {
+        return std.u32.MAX
+    }
+    v.to_u32()
+}
+
+priv fn f32_to_u64_saturating(v: f32) -> u64 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        return 0u64
+    }
+    if v >= std.u64.MAX.to_f32() {
+        return std.u64.MAX
+    }
+    v.to_u64()
+}
+
+// Accumulate only inside each footprint. Normalize the clipped Gaussian;
+// kicks without an explicit volume add exactly zero mass.
+pub fn Grid.splat(
+    g: Grid,
+    mut target: Vec<[f32; 4]>,
+    center: [f32; 2],
+    radius: f32,
+    volume: f32,
+    impulse: f32,
+) fails { ba_fluid_gpu.FluidError } {
+    let dx = g.pitch[0]
+    let dy = g.pitch[1]
+    let r = std.f32.max(radius, std.f32.max(dx, dy))
+    let cx = center[0] - g.origin[0]
+    let cy = center[1] - g.origin[1]
+    let x_lo = f32_to_u32_saturating(std.f32.floor((cx - 3.0f32 * r) / dx))
+    let x_hi = ba_fluid_gpu.min_u32(f32_to_u32_saturating(std.f32.ceil((cx + 3.0f32 * r) / dx)), g.dims[0])
+    let y_lo = f32_to_u32_saturating(std.f32.floor((cy - 3.0f32 * r) / dy))
+    let y_hi = ba_fluid_gpu.min_u32(f32_to_u32_saturating(std.f32.ceil((cy + 3.0f32 * r) / dy)), g.dims[1])
+    let nx = g.dims[0].to_u64()
+    let sum = 0.0f64
+    let y = y_lo
+    while y < y_hi {
+        let x = x_lo
+        while x < x_hi {
+            let i = y.to_u64() * nx + x.to_u64()
+            let pos = Grid.position(g, i)
+            let ddx = (pos[0] - center[0]) / r
+            let ddy = (pos[1] - center[1]) / r
+            let d = ddx * ddx + ddy * ddy
+            if d < 9.0f32 {
+                let w = std.f32.exp(-d)
+                sum = sum + w.to_f64()
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    if sum == 0.0f64 {
+        fail ba_fluid_gpu.err_config("capillary drop outside grid")
+    }
+    let scale = volume / (sum.to_f32() * dx * dy)
+    let y2 = y_lo
+    while y2 < y_hi {
+        let x2 = x_lo
+        while x2 < x_hi {
+            let i = y2.to_u64() * nx + x2.to_u64()
+            let pos = Grid.position(g, i)
+            let ddx = (pos[0] - center[0]) / r
+            let ddy = (pos[1] - center[1]) / r
+            let d = ddx * ddx + ddy * ddy
+            if d < 9.0f32 {
+                let w = std.f32.exp(-d)
+                let cell = target[i]
+                target[i] = [
+                    cell[0] + scale * w,
+                    cell[1] + impulse * (1.0f32 - d) * w,
+                    cell[2],
+                    cell[3],
+                ]
+            }
+            x2 += 1u32
+        }
+        y2 += 1u32
+    }
+}
+
+pub fn Grid.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    cfg: Option<CapillaryConfig>,
+    geom: Grid,
+    bulk: [ba_fluid_gpu.GpuBuf; 2],
+) -> Grid needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let g = Grid.with_clock(mut ctx, cfg, geom, bulk, .None)?
+    move g
+}
+
+pub fn Grid.with_clock(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    cfg: Option<CapillaryConfig>,
+    geom: Grid,
+    bulk: [ba_fluid_gpu.GpuBuf; 2],
+    clock: Option<ba_fluid_gpu.GpuBuf>,
+) -> Grid needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let active = cfg is .Some(_)
+    let x = geom.dims[0]
+    let y = geom.dims[1]
+    let cells64 = x.to_u64() * y.to_u64()
+    if active && cells64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("capillary cell count overflow")
+    }
+    let cell_u32 = if active { cells64.to_u32() } else { 1u32 }
+    let count = cell_u32.to_u64()
+    let binding_limit = ctx.storage_limit()
+    let state_bytes = std.u64.checked_mul(count, 16u64) catch {
+        _ => fail ba_fluid_gpu.err_overflow("capillary sheet state", std.u64.MAX, binding_limit)
+    }
+    if binding_limit > 0u64 && state_bytes > binding_limit {
+        fail ba_fluid_gpu.err_overflow("capillary sheet state", state_bytes, binding_limit)
+    }
+    let scope = ctx.alloc_scope("capillary")
+    let force = ctx.alloc_buf(scope, "film forcing", state_bytes)?
+    let bed = empty_gpu_buf()
+    let state_a = empty_gpu_buf()
+    let state_b = empty_gpu_buf()
+    let laplacian = empty_gpu_buf()
+    let carry = empty_gpu_buf()
+    let clock_buf = empty_gpu_buf()
+    let params = Sheet {}
+    match cfg {
+        .Some(c) => {
+            let heights = Vec.with_capacity<f32>(count)
+            let hi = 0u64
+            while hi < count {
+                let p = Grid.position(geom, hi)
+                heights.push(c.bed_z(p, hi))
+                hi += 1u64
+            }
+            let bed_words = ba_fluid_gpu.f32_slice_to_words(heights.view_of())
+            bed = ctx.alloc_buf_init(scope, "film bed", bed_words.view_of())?
+            state_a = ctx.alloc_buf(scope, "capillary A", state_bytes)?
+            state_b = ctx.alloc_buf(scope, "capillary B", state_bytes)?
+            carry = ctx.alloc_buf(scope, "sub-ULP precipitation", 4u64 * count)?
+            laplacian = ctx.alloc_buf(scope, "capillary Laplacian", 4u64 * count)?
+            clock_buf = match clock {
+                .Some(cb) => cb.clone(),
+                .None => ctx.alloc_buf(scope, "capillary clock", 32u64)?,
+            }
+            params = Sheet {
+                dims: [x, y, if geom.film { 1u32 } else { 0u32 }, 0u32],
+                grid: [geom.origin[0], geom.origin[1], geom.pitch[0], geom.pitch[1]],
+                physics: [geom.gravity, c.sigma_n_m / c.density_kg_m3, c.depth_m, c.damping_s],
+                time: [0.0f32, 0.0f32, 0.0f32, c.wake_gain],
+                body: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                tool: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                motion: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                kick: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                bulk_len: cell_u32,
+            }
+            let _ = ctx.ensure_kernel("capillary", "drive_sheet")?
+            let _ = ctx.ensure_kernel("capillary", "sheet_laplacian")?
+            let _ = ctx.ensure_kernel("capillary", "step_sheet")?
+        }
+        .None => {
+            bed = ctx.alloc_buf(scope, "film bed", 4u64 * count)?
+        }
+    }
+    Grid {
+        dims: geom.dims,
+        origin: geom.origin,
+        pitch: geom.pitch,
+        film: geom.film,
+        plane_origin: geom.plane_origin,
+        gravity: geom.gravity,
+        u: geom.u,
+        v: geom.v,
+        scope: move scope,
+        bed: move bed,
+        force: move force,
+        state_a: move state_a,
+        state_b: move state_b,
+        laplacian: move laplacian,
+        carry: move carry,
+        bulk: [bulk[0].clone(), bulk[1].clone()],
+        clock: move clock_buf,
+        params: move params,
+        active: active,
+        phase: 0u32,
+        frame_index: 0u32,
+        bulk_steps: 1u32,
+    }
+}
+
+pub fn Grid.to_words(g: Grid) -> Vec<u32> {
+    Sheet.to_words(g.params)
+}
+
+priv fn Grid.pose_count(g: Grid) -> u32 {
+    if g.film && g.params.motion[2] != 0.0f32 {
+        g.bulk_steps
+    } else {
+        1u32
+    }
+}
+
+priv fn Grid.pose_sheet(g: Grid, pose: u32) -> Sheet {
+    let s = g.params.clone()
+    let poses = Grid.pose_count(g)
+    let back = if pose < poses {
+        (poses - 1u32 - pose).to_f32() * s.time[1]
+    } else {
+        0.0f32
+    }
+    s.time[2] = back
+    if pose != 0u32 {
+        s.kick[0] = 0.0f32
+    }
+    move s
+}
+
+priv fn drop_partition(drops: [Drop], frame: u32, less: bool) -> u64 {
+    let lo = 0u64
+    let hi = drops.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let f = drops[mid].frame
+        let goes_right = if less { f < frame } else { f <= frame }
+        if goes_right {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn vec4_slice_to_words(vals: [[f32; 4]]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(vals.len() * 4u64)
+    let i = 0u64
+    while i < vals.len() {
+        let v = vals[i]
+        out.push(std.f32.to_bits(v[0]))
+        out.push(std.f32.to_bits(v[1]))
+        out.push(std.f32.to_bits(v[2]))
+        out.push(std.f32.to_bits(v[3]))
+        i += 1u64
+    }
+    move out
+}
+
+priv fn words_to_vec4(words: [u32], count: u64) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    let i = 0u64
+    while i < count {
+        let b = i * 4u64
+        out.push([
+            std.f32.from_bits(words[b]),
+            std.f32.from_bits(words[b + 1u64]),
+            std.f32.from_bits(words[b + 2u64]),
+            std.f32.from_bits(words[b + 3u64]),
+        ])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn rain_next(state_in: u64) -> (u64, f32) {
+    let state = std.u64.wrapping_add(state_in, 0x9e3779b97f4a7c15u64)
+    let z0 = state
+    let z1 = std.u64.wrapping_mul(z0 ^ (z0 >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94d049bb133111ebu64)
+    let bits = (z2 ^ (z2 >> 31u64)) >> 40u64
+    (state, bits.to_f32() / 16777216.0f32)
+}
+
+pub fn Rain.deposit(
+    r: Rain,
+    grid: Grid,
+    frame: u32,
+    dt: f32,
+    mut target: Vec<[f32; 4]>,
+) fails { ba_fluid_gpu.FluidError } {
+    let dx = grid.pitch[0]
+    let dy = grid.pitch[1]
+    let extent_x = dx * grid.dims[0].to_f32()
+    let extent_y = dy * grid.dims[1].to_f32()
+    let volume = 0.0f32
+    let uniform_depth: Option<f32> = .None
+    match r.total_depth_mm {
+        .Some(total_mm) => {
+            let span = (r.end_frame.to_u64() - r.start_frame.to_u64() + 1u64).to_f64()
+            let depth_m = (total_mm.to_f64() / 1000.0f64) / span
+            volume = (depth_m * extent_x.to_f64() * extent_y.to_f64()).to_f32()
+            uniform_depth = .Some(depth_m.to_f32())
+        }
+        .None => {
+            volume = r.rate_mm_hr * dt / 3600000.0f32 * extent_x * extent_y
+        }
+    }
+    let rr = r.drop_radius_m
+    let sphere = 4.0f32 * ba_fluid_gpu.PI_F32 / 3.0f32 * (rr * rr * rr)
+    let staleness = std.f32.max(rr, std.f32.max(dx, dy))
+    let samples_f = std.f32.ceil(extent_x * extent_y / (staleness * staleness))
+    let samples = f32_to_u64_saturating(samples_f)
+    let seed = r.seed ^ (frame.to_u64() << 32u64)
+    match uniform_depth {
+        .Some(depth_m) => {
+            if volume / sphere > 16384.0f32 {
+                let ci = 0u64
+                while ci < target.len() {
+                    let cell = target[ci]
+                    target[ci] = [cell[0] + depth_m, cell[1], cell[2], cell[3]]
+                    ci += 1u64
+                }
+                let kicks = ba_fluid_gpu.max_u64(samples, 2u64)
+                let k = 0u64
+                let seed_mut = seed
+                while k < kicks {
+                    let (s1, ux) = rain_next(seed_mut)
+                    seed_mut = s1
+                    let (s2, uy) = rain_next(seed_mut)
+                    seed_mut = s2
+                    let center = [
+                        grid.origin[0] + extent_x * ux,
+                        grid.origin[1] + extent_y * uy,
+                    ]
+                    Grid.splat(grid, mut target, center, rr, 0.0f32, -0.05f32)?
+                    k += 1u64
+                }
+                return
+            }
+        }
+        .None => {}
+    }
+    let n_raw = f32_to_u64_saturating(std.f32.ceil(volume / sphere))
+    let hi = ba_fluid_gpu.max_u64(samples, 2u64)
+    let n = if n_raw < 2u64 {
+        2u64
+    } else if n_raw > hi {
+        hi
+    } else {
+        n_raw
+    }
+    let k2 = 0u64
+    let seed_mut2 = seed
+    while k2 < n {
+        let (s1, ux) = rain_next(seed_mut2)
+        seed_mut2 = s1
+        let (s2, uy) = rain_next(seed_mut2)
+        seed_mut2 = s2
+        let center = [
+            grid.origin[0] + extent_x * ux,
+            grid.origin[1] + extent_y * uy,
+        ]
+        let represented = volume / n.to_f32()
+        let impulse = -0.05f32 * std.f32.min(represented / sphere, 1.0f32)
+        Grid.splat(grid, mut target, center, rr, represented, impulse)?
+        k2 += 1u64
+    }
+}
+
+priv fn normalize3_unit(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = ba_fluid_gpu.v3_dot(v, v)
+    if l2 > 0.0f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+pub fn Grid.prepare(
+    mut g: Grid,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    cfg: Option<CapillaryConfig>,
+    dt: f32,
+    substeps: u32,
+    forcing: Forcing,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    driver_frame: Option<u32>,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    // Only pose zero consumes a deposit. A rain receiver must not
+    // overwrite the GPU payload with scene drops or a moving driver.
+    let kick = match forcing {
+        .Scene => 0.0f32
+        .Rain => {
+            let bad = match cfg {
+                .None => true
+                .Some(c) => c.driver is .Some(_) || c.rain is .Some(_) || !c.drops.is_empty()
+            }
+            if bad {
+                fail ba_fluid_gpu.err_config("rain requires a capillary sheet without a driver, rain or drops")
+            }
+            1.0f32
+        }
+    }
+    if !g.active {
+        return
+    }
+    let .Some(c) = cfg else {
+        return
+    }
+    // Highest eigenvalue of -Lap and the dispersive fourth-order
+    // term determine the stability interval, independently of bulk CFL.
+    let dx = g.params.grid[2]
+    let dy = g.params.grid[3]
+    let inv_dx = 1.0f32 / dx
+    let inv_dy = 1.0f32 / dy
+    let k = 4.0f32 * (inv_dx * inv_dx + inv_dy * inv_dy)
+    let omega = std.f32.sqrt(g.params.physics[2] * k * (g.params.physics[0] + g.params.physics[1] * k))
+    let steps_f = std.f32.max(std.f32.ceil(dt * omega / 1.5f32), 1.0f32)
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 || !std.f32.is_finite(steps_f) || steps_f > 256.0f32 {
+        fail ba_fluid_gpu.err_config("capillary CFL: use a higher fps or larger spacing")
+    }
+    let steps = steps_f.to_u32()
+    if substeps == 0u32 {
+        fail ba_fluid_gpu.err_config("capillary substeps must be positive")
+    }
+    // A moving contact drives both layers on the bulk clock. Drop-only
+    // sheets keep their independent CFL cadence and single injection.
+    g.bulk_steps = substeps
+    let has_driver = c.driver is .Some(_)
+    let drives = if has_driver { substeps } else { 1u32 }
+    g.params.dims[3] = ba_fluid_gpu.div_ceil_u32(steps, drives)
+    g.params.time[1] = dt / drives.to_f32()
+    g.params.time[0] = g.params.time[1] / g.params.dims[3].to_f32()
+    g.params.kick = [kick, 2.0f32 * c.viscosity / c.density_kg_m3, 0.0f32, 0.0f32]
+    let frame = g.frame_index + 1u32
+    let start = drop_partition(c.drops.view_of(), frame, true)
+    let end = drop_partition(c.drops.view_of(), frame, false)
+    let rain_active = match c.rain {
+        .Some(r) => frame >= r.start_frame && frame <= r.end_frame
+        .None => false
+    }
+    if start < end || rain_active {
+        let count = g.params.bulk_len.to_u64()
+        let deposits = Vec.filled<[f32; 4]>(count, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let di = start
+        while di < end {
+            let drop = c.drops[di]
+            Grid.splat(g, mut deposits, drop.center, drop.radius_m, drop.volume_ml * 1.0e-6f32, drop.impulse_m_s)?
+            di += 1u64
+        }
+        match c.rain {
+            .Some(r) => {
+                if rain_active {
+                    Rain.deposit(r, g, frame, dt, mut deposits)?
+                }
+            }
+            .None => {}
+        }
+        // drive_sheet consumes this once before reusing the same
+        // storage for moving-body forces on subsequent substeps.
+        let words = vec4_slice_to_words(deposits.view_of())
+        ctx.write_buf(g.force, words.view_of())?
+        g.params.kick[0] = 1.0f32
+    }
+    match c.driver {
+        .Some(id) => {
+            let idx_opt: Option<u64> = .None
+            let match_count = 0u64
+            let ci = 0u64
+            while ci < colliders.len() {
+                if colliders[ci].enabled && colliders[ci].id == id {
+                    if match_count == 0u64 {
+                        idx_opt = .Some(ci)
+                    }
+                    match_count += 1u64
+                }
+                ci += 1u64
+            }
+            let .Some(found) = idx_opt else {
+                fail ba_fluid_gpu.err_config("capillary.driver: missing collider '$id'")
+            }
+            let pose_frame = match driver_frame {
+                .Some(f) => f
+                .None => frame
+            }
+            let pose_time = pose_frame.to_f64()
+            let (body, tool, motion) = driver_sheet_pose(colliders[found], match_count > 1u64, g, dt, pose_time)?
+            g.params.body = body
+            g.params.tool = tool
+            g.params.motion = motion
+        }
+        .None => {}
+    }
+    g.frame_index = frame
+    g.params.time[2] = 0.0f32
+}
+
+priv fn driver_project(u0: [f32; 3], v0: [f32; 3], w0: [f32; 3], vec: [f32; 3]) -> [f32; 3] {
+    [
+        ba_fluid_gpu.v3_dot(u0, vec),
+        ba_fluid_gpu.v3_dot(v0, vec),
+        ba_fluid_gpu.v3_dot(w0, vec),
+    ]
+}
+
+priv fn driver_sheet_pose(
+    col: ba_fluid_gpu.collider.Collider,
+    duplicate: bool,
+    g: Grid,
+    dt: f32,
+    pose_time: f64,
+) -> ([f32; 4], [f32; 4], [f32; 4]) fails { ba_fluid_gpu.FluidError } {
+    let (box_center, half_extents) = match col.shape {
+        .Box { center, half_extents } => (center, half_extents)
+        _ => fail ba_fluid_gpu.err_config("capillary.driver must be a Box")
+    }
+    let u0 = normalize3_unit(g.u, [1.0f32, 0.0f32, 0.0f32])
+    let v0 = normalize3_unit(g.v, [0.0f32, 0.0f32, 1.0f32])
+    let w0 = ba_fluid_gpu.v3_cross(u0, v0)
+    let pose = col.pose(pose_time, dt)
+    let rot_z = ba_fluid_gpu.q_rotate(pose.rotation, [0.0f32, 0.0f32, 1.0f32])
+    let upright = driver_project(u0, v0, w0, rot_z)[2]
+    if duplicate || upright < 0.99999f32 {
+        fail ba_fluid_gpu.err_config("capillary.driver must identify one upright box")
+    }
+    let world = pose.world(box_center)
+    let centre = driver_project(u0, v0, w0, ba_fluid_gpu.v3_sub(world, g.plane_origin))
+    let u_world = ba_fluid_gpu.q_rotate(pose.rotation, [1.0f32, 0.0f32, 0.0f32])
+    let u_vec = driver_project(u0, v0, w0, u_world)
+    let vel_world = pose.velocity(world)
+    let vel = driver_project(u0, v0, w0, vel_world)
+    let ang = driver_project(u0, v0, w0, pose.angular_velocity)
+    let body: [f32; 4] = [centre[0], centre[1], u_vec[0], u_vec[1]]
+    let tool: [f32; 4] = [half_extents[0], half_extents[1], centre[2] - half_extents[2], ang[2]]
+    let motion: [f32; 4] = [vel[0], vel[1], 1.0f32, vel[2]]
+    (body, tool, motion)
+}
+
+pub fn Grid.drive(
+    g: Grid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    a: bool,
+    step: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !g.active {
+        return
+    }
+    if step != 0u32 && g.params.motion[2] == 0.0f32 {
+        return
+    }
+    let effective = if g.film { step } else { 0u32 }
+    let p = Grid.pose_sheet(g, effective)
+    let cells = g.dims[0].to_u64() * g.dims[1].to_u64()
+    let groups = ba_fluid_gpu.dispatch_1d(cells, 128u32)?
+    let sig = ctx.ensure_kernel("capillary", "drive_sheet")?
+    let field_index = if a { 0u64 } else { 1u64 }
+    let wave_in_bind = if g.phase == 0u32 {
+        ba_fluid_gpu.bind_rw_f(SLOT_WAVE_IN, g.state_a)
+    } else {
+        ba_fluid_gpu.bind_rw_f(SLOT_WAVE_IN, g.state_b)
+    }
+    let words = Sheet.to_words(p)
+    batch.dispatch(mut ctx, sig, groups, [
+        ba_fluid_gpu.bind_rw_f(SLOT_BULK, g.bulk[field_index]),
+        move wave_in_bind,
+        ba_fluid_gpu.bind_rw_f(SLOT_FORCING, g.force),
+        ba_fluid_gpu.bind_rw_f(SLOT_RESIDUAL, g.carry),
+        ba_fluid_gpu.bind_ro_f(SLOT_BED, g.bed),
+        ba_fluid_gpu.bind_ro_u(SLOT_BULK_CLOCK, g.clock),
+    ], move words)?
+}
+
+pub fn Grid.advance(
+    mut g: Grid,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    a: bool,
+    step: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !g.active {
+        return
+    }
+    let effective = if g.params.motion[2] == 0.0f32 {
+        if step + 1u32 != g.bulk_steps {
+            return
+        }
+        0u32
+    } else if g.film {
+        step
+    } else {
+        0u32
+    }
+    let p = Grid.pose_sheet(g, effective)
+    let cells = g.dims[0].to_u64() * g.dims[1].to_u64()
+    let groups = ba_fluid_gpu.dispatch_1d(cells, 128u32)?
+    let sig_lap = ctx.ensure_kernel("capillary", "sheet_laplacian")?
+    let sig_step = ctx.ensure_kernel("capillary", "step_sheet")?
+    let field_index = if a { 0u64 } else { 1u64 }
+    let substeps = g.params.dims[3]
+    let loop_i = 0u32
+    while loop_i < substeps {
+        let phase = g.phase
+        let wave_in_lap = if phase == 0u32 {
+            ba_fluid_gpu.bind_ro_f(SLOT_WAVE_IN, g.state_a)
+        } else {
+            ba_fluid_gpu.bind_ro_f(SLOT_WAVE_IN, g.state_b)
+        }
+        let words_lap = Sheet.to_words(p)
+        batch.dispatch(mut ctx, sig_lap, groups, [
+            move wave_in_lap,
+            ba_fluid_gpu.bind_rw_f(SLOT_LAP, g.laplacian),
+        ], move words_lap)?
+        let wave_in_step = if phase == 0u32 {
+            ba_fluid_gpu.bind_ro_f(SLOT_WAVE_IN, g.state_a)
+        } else {
+            ba_fluid_gpu.bind_ro_f(SLOT_WAVE_IN, g.state_b)
+        }
+        let wave_out = if phase == 0u32 {
+            ba_fluid_gpu.bind_rw_f(SLOT_WAVE_OUT, g.state_b)
+        } else {
+            ba_fluid_gpu.bind_rw_f(SLOT_WAVE_OUT, g.state_a)
+        }
+        let words_step = Sheet.to_words(p)
+        batch.dispatch(mut ctx, sig_step, groups, [
+            ba_fluid_gpu.bind_ro_f(SLOT_BULK, g.bulk[field_index]),
+            move wave_in_step,
+            ba_fluid_gpu.bind_ro_f(SLOT_LAP, g.laplacian),
+            ba_fluid_gpu.bind_ro_f(SLOT_FORCING, g.force),
+            ba_fluid_gpu.bind_ro_f(SLOT_BED, g.bed),
+            move wave_out,
+            ba_fluid_gpu.bind_ro_u(SLOT_BULK_CLOCK, g.clock),
+        ], move words_step)?
+        g.phase = 1u32 - phase
+        loop_i += 1u32
+    }
+}
+
+pub fn Grid.frame(g: Grid) -> u32 {
+    g.frame_index
+}
+
+pub fn Grid.wave_front(g: Grid) -> ba_fluid_gpu.GpuBuf fails { ba_fluid_gpu.FluidError } {
+    if !g.active {
+        fail ba_fluid_gpu.err_config("pinned rain requires a capillary sheet")
+    }
+    let out = if g.phase == 0u32 { g.state_a.clone() } else { g.state_b.clone() }
+    move out
+}
+
+pub fn Grid.read(g: Grid, ctx: ba_fluid_gpu.GpuContext) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !g.active {
+        return []
+    }
+    let count = g.dims[0].to_u64() * g.dims[1].to_u64()
+    let words = if g.phase == 0u32 {
+        ctx.read_buf(g.state_a)?
+    } else {
+        ctx.read_buf(g.state_b)?
+    }
+    words_to_vec4(words.view_of(), count)
+}
+
+pub fn Grid.destroy(mut g: Grid, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    if !g.scope.is_empty() {
+        ctx.free_scope(g.scope)
+        g.scope = ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU-resident VRAM outputs (zero readback, zero disk I/O)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CapillaryVramOutputs {
+    pub scope: str
+    pub bed: ba_fluid_gpu.GpuBuf
+    pub force: ba_fluid_gpu.GpuBuf
+    pub state_a: ba_fluid_gpu.GpuBuf
+    pub state_b: ba_fluid_gpu.GpuBuf
+    pub laplacian: ba_fluid_gpu.GpuBuf
+    pub carry: ba_fluid_gpu.GpuBuf
+    pub clock: ba_fluid_gpu.GpuBuf
+    pub bulk_a: ba_fluid_gpu.GpuBuf
+    pub bulk_b: ba_fluid_gpu.GpuBuf
+    pub wave_front: ba_fluid_gpu.GpuBuf
+    pub dims: [u32; 2]
+    pub cells: u64
+    pub words_per_cell: u32
+    pub stride_bytes: u64
+    pub active: bool
+    pub phase: u32
+    pub frame: u32
+}
+
+pub fn Grid.vram_outputs(g: Grid) -> CapillaryVramOutputs {
+    let front = if !g.active {
+        empty_gpu_buf()
+    } else if g.phase == 0u32 {
+        g.state_a.clone()
+    } else {
+        g.state_b.clone()
+    }
+    let cells = g.dims[0].to_u64() * g.dims[1].to_u64()
+    CapillaryVramOutputs {
+        scope: g.scope.clone(),
+        bed: g.bed.clone(),
+        force: g.force.clone(),
+        state_a: g.state_a.clone(),
+        state_b: g.state_b.clone(),
+        laplacian: g.laplacian.clone(),
+        carry: g.carry.clone(),
+        clock: g.clock.clone(),
+        bulk_a: g.bulk[0].clone(),
+        bulk_b: g.bulk[1].clone(),
+        wave_front: move front,
+        dims: g.dims,
+        cells: cells,
+        words_per_cell: 4u32,
+        stride_bytes: 16u64,
+        active: g.active,
+        phase: g.phase,
+        frame: g.frame_index,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surface extraction (mirrors capillary.rs surface())
+// ---------------------------------------------------------------------------
+
+priv fn clamp_idx_i64(v: i64, n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    if v < 0i64 {
+        return 0u64
+    }
+    let max_i = n.to_i64() - 1i64
+    if v > max_i {
+        return max_i.to_u64()
+    }
+    v.to_u64()
+}
+
+priv fn cap_index(x: i64, y: i64, nx: u64, ny: u64) -> u64 {
+    let xi = clamp_idx_i64(x, nx)
+    let yi = clamp_idx_i64(y, ny)
+    xi + nx * yi
+}
+
+priv fn cap_ripple_eta(mobile: [[f32; 4]], ripples: [[f32; 4]], i: u64, scale: f32) -> f32 {
+    mobile[i][0] * scale + ripples[i][3]
+}
+
+priv fn cap_read_cell(heights: [f32], ripples: [[f32; 4]], nx: u64, ny: u64, a: i64, b: i64, pitch: [f32; 2]) -> [f32; 4] {
+    let i = cap_index(a, b, nx, ny)
+    let gx = (heights[cap_index(a + 1i64, b, nx, ny)] - heights[cap_index(a - 1i64, b, nx, ny)]) / (2.0f32 * pitch[0])
+    let gy = (heights[cap_index(a, b + 1i64, nx, ny)] - heights[cap_index(a, b - 1i64, nx, ny)]) / (2.0f32 * pitch[1])
+    [heights[i], gx, gy, ripples[i][3]]
+}
+
+priv fn cap_raw_cell(ripples: [[f32; 4]], nx: u64, ny: u64, a: i64, b: i64) -> [f32; 4] {
+    ripples[cap_index(a, b, nx, ny)]
+}
+
+priv fn vec4_lerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+/// Contour only the bulk depth; perturbing this test with a ringing
+/// height field makes the shore flicker. Filter *surface elevation*
+/// rather than depth so submerged tile joints do not emboss the pool.
+pub fn surface(
+    patch: ba_fluid_gpu.film_surface.FilmSurfaceParams,
+    fields: [[f32; 4]],
+    cutoff: f32,
+    scale: f32,
+    water: Option<(f32, bool)>,
+) -> ba_fluid_gpu.Surface {
+    let started = std.perf.now_ns()
+    let nx = patch.resolution[0].to_u64()
+    let ny = patch.resolution[1].to_u64()
+    let ncell = nx * ny
+    let base: Option<f32> = match water { .Some(pair) => .Some(pair.0), .None => .None }
+    let staggered = match water { .Some(pair) => pair.1, .None => false }
+    let bulk = fields[0u64..ncell]
+    let ripples = fields[ncell..ncell * 2u64]
+    let mobile = Vec.with_capacity<[f32; 4]>(ncell)
+    let i: u64 = 0u64
+    while i < ncell {
+        let lane = bulk[i]
+        let h = lane[0]
+        let q = lane[1]
+        let r = lane[2]
+        let mask = lane[3]
+        if base is .None {
+            mobile.push([h, q, r, mask])
+        } else if !staggered {
+            mobile.push([h, q, r, ba_fluid_gpu.clamp_f32(h * 3500.0f32, 0.0f32, 1.0f32)])
+        } else {
+            let left = if (i % nx) == 0u64 { 0.0f32 } else { bulk[i - 1u64][1] }
+            let bottom = if i < nx { 0.0f32 } else { bulk[i - nx][2] }
+            mobile.push([
+                h,
+                0.5f32 * (q + left),
+                0.5f32 * (r + bottom),
+                ba_fluid_gpu.clamp_f32(h * 3500.0f32, 0.0f32, 1.0f32),
+            ])
+        }
+        i += 1u64
+    }
+    let params = ba_fluid_gpu.film_surface.FilmSurfaceParams.new(
+        patch.resolution,
+        patch.origin,
+        patch.tangent_u,
+        patch.tangent_v,
+        patch.width_m,
+        patch.height_m,
+    )
+    let s = ba_fluid_gpu.film_surface.surface(params, mobile.view_of(), cutoff, scale)
+    let pitch = patch.cell_size()
+    let origin = patch.origin
+    let u = normalize3_unit(patch.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+    let v = normalize3_unit(patch.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+    let n = normalize3_unit(ba_fluid_gpu.v3_cross(u, v), [-1.0f32, 0.0f32, 0.0f32])
+    let heights = Vec.with_capacity<f32>(ncell)
+    let hi: u64 = 0u64
+    while hi < ncell {
+        let x = (hi % nx).to_i64()
+        let y = (hi / nx).to_i64()
+        let eta_i = cap_ripple_eta(mobile.view_of(), ripples, hi, scale)
+        let sum = 4.0f32 * eta_i
+        let weight = 4.0f32
+        let neighbors: [u64; 4] = [
+            cap_index(x - 1i64, y, nx, ny),
+            cap_index(x + 1i64, y, nx, ny),
+            cap_index(x, y - 1i64, nx, ny),
+            cap_index(x, y + 1i64, nx, ny),
+        ]
+        let ni: u64 = 0u64
+        while ni < 4u64 {
+            let j = neighbors[ni]
+            if mobile[j][0] > cutoff {
+                sum += cap_ripple_eta(mobile.view_of(), ripples, j, scale)
+                weight += 1.0f32
+            }
+            ni += 1u64
+        }
+        if mobile[hi][0] > cutoff {
+            heights.push(sum / weight + ripples[hi][0])
+        } else {
+            heights.push(ripples[hi][3])
+        }
+        hi += 1u64
+    }
+    let wave = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let foam = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let zvals = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let bed = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let pair_count = s.mesh.positions.len() / 2u64
+    let base_v = match base { .Some(d) => d, .None => 0.0f32 }
+    let k: u64 = 0u64
+    while k < pair_count {
+        let top = s.mesh.positions[2u64 * k]
+        let point = s.mesh.positions[2u64 * k + 1u64]
+        let rx = point[0] - origin[0]
+        let ry = point[1] - origin[1]
+        let rz = point[2] - origin[2]
+        let gu = rx * u[0] + ry * u[1] + rz * u[2]
+        let gv = rx * v[0] + ry * v[1] + rz * v[2]
+        let gx = gu / pitch[0] - 0.5f32
+        let gy = gv / pitch[1] - 0.5f32
+        let flx = std.f32.floor(gx)
+        let fly = std.f32.floor(gy)
+        let xi = flx.to_i64()
+        let yi = fly.to_i64()
+        let tx = gx - flx
+        let ty = gy - fly
+        let r00 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi, yi, pitch)
+        let r10 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi + 1i64, yi, pitch)
+        let r01 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi, yi + 1i64, pitch)
+        let r11 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi + 1i64, yi + 1i64, pitch)
+        let qtop = vec4_lerp(r00, r10, tx)
+        let qbot = vec4_lerp(r01, r11, tx)
+        let q = vec4_lerp(qtop, qbot, ty)
+        let a00 = cap_raw_cell(ripples, nx, ny, xi, yi)
+        let a10 = cap_raw_cell(ripples, nx, ny, xi + 1i64, yi)
+        let a01 = cap_raw_cell(ripples, nx, ny, xi, yi + 1i64)
+        let a11 = cap_raw_cell(ripples, nx, ny, xi + 1i64, yi + 1i64)
+        let atop = vec4_lerp(a00, a10, tx)
+        let abot = vec4_lerp(a01, a11, tx)
+        let ar = vec4_lerp(atop, abot, ty)
+        let h = s.scalars[0].values[2u64 * k]
+        let coverage = ba_fluid_gpu.clamp_f32(h / std.f32.max(cutoff, 0.00008f32), 0.0f32, 1.0f32)
+        let tail = std.f32.max(ba_fluid_gpu.v3_dot(ba_fluid_gpu.v3_sub(top, point), n), 1.0e-6f32)
+        let height = tail + coverage * (std.f32.max(q[0] - q[3], 1.0e-6f32) - tail)
+        let foot = [
+            point[0] + n[0] * (q[3] + 0.000035f32),
+            point[1] + n[1] * (q[3] + 0.000035f32),
+            point[2] + n[2] * (q[3] + 0.000035f32),
+        ]
+        s.mesh.positions[2u64 * k] = [
+            foot[0] + n[0] * height,
+            foot[1] + n[1] * height,
+            foot[2] + n[2] * height,
+        ]
+        s.mesh.positions[2u64 * k + 1u64] = foot
+        s.mesh.normals[2u64 * k] = normalize3_unit([
+            n[0] - u[0] * q[1] - v[0] * q[2],
+            n[1] - u[1] * q[1] - v[1] * q[2],
+            n[2] - u[2] * q[1] - v[2] * q[2],
+        ], n)
+        let oldv = s.mesh.velocities[2u64 * k]
+        s.mesh.velocities[2u64 * k] = [
+            oldv[0] + n[0] * ar[1],
+            oldv[1] + n[1] * ar[1],
+            oldv[2] + n[2] * ar[1],
+        ]
+        wave.push(ar[0])
+        wave.push(0.0f32)
+        foam.push(ar[2])
+        foam.push(0.0f32)
+        bed.push(q[3])
+        bed.push(q[3])
+        let zoff = if base is .Some(_) { base_v } else { 0.0f32 }
+        zvals.push(q[3] + height - zoff)
+        zvals.push(q[3] - zoff)
+        k += 1u64
+    }
+    let old_scalars = std.mem.replace(mut s.scalars, Vec.new<ba_fluid_gpu.PointField>())
+    let new_scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(old_scalars.len() + 4u64)
+    if base is .Some(_) {
+        new_scalars.push(ba_fluid_gpu.PointField { name: "height", values: move zvals })
+        new_scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move foam })
+        let oi: u64 = 0u64
+        while oi < old_scalars.len() {
+            new_scalars.push(old_scalars[oi].clone())
+            oi += 1u64
+        }
+    } else {
+        let oi: u64 = 0u64
+        while oi < old_scalars.len() {
+            new_scalars.push(old_scalars[oi].clone())
+            oi += 1u64
+        }
+        new_scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move foam })
+    }
+    new_scalars.push(ba_fluid_gpu.PointField { name: "capillary", values: move wave })
+    new_scalars.push(ba_fluid_gpu.PointField { name: "bed", values: move bed })
+    s.scalars = move new_scalars
+    let elapsed = std.perf.now_ns() - started
+    s.mesh.extract_ms = elapsed.to_f64() / 1000000.0f64
+    move s
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON serialization / decoding for CapillaryConfig
+// ---------------------------------------------------------------------------
+
+priv fn write_f32x2_field(mut w: std.json.Writer, name: str, a: [f32; 2]) {
+    w.key(name)
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.end_array()
+}
+
+priv fn write_pool(mut w: std.json.Writer, p: Pool) {
+    w.begin_object()
+    write_f32x2_field(mut w, "center", p.center)
+    write_f32x2_field(mut w, "radii", p.radii)
+    match p.depth_m {
+        .Some(d) => w.field_f32("depth_m", d)
+        .None => {}
+    }
+    w.end_object()
+}
+
+priv fn write_grout(mut w: std.json.Writer, g: Grout) {
+    w.begin_object()
+    write_f32x2_field(mut w, "spacing", g.spacing)
+    write_f32x2_field(mut w, "offset", g.offset)
+    w.field_f32("width_m", g.width_m)
+    w.field_f32("depth_m", g.depth_m)
+    w.end_object()
+}
+
+priv fn write_drop(mut w: std.json.Writer, d: Drop) {
+    w.begin_object()
+    w.field_u64("frame", d.frame.to_u64())
+    write_f32x2_field(mut w, "center", d.center)
+    w.field_f32("radius_m", d.radius_m)
+    w.field_f32("impulse_m_s", d.impulse_m_s)
+    w.field_f32("volume_ml", d.volume_ml)
+    w.end_object()
+}
+
+priv fn write_capillary_rain(mut w: std.json.Writer, r: Rain) {
+    w.begin_object()
+    w.field_f32("rate_mm_hr", r.rate_mm_hr)
+    match r.total_depth_mm {
+        .Some(d) => w.field_f32("total_depth_mm", d)
+        .None => {}
+    }
+    w.field_f32("drop_radius_m", r.drop_radius_m)
+    w.field_u64("seed", r.seed)
+    w.field_u64("start_frame", r.start_frame.to_u64())
+    w.field_u64("end_frame", r.end_frame.to_u64())
+    w.end_object()
+}
+
+pub fn CapillaryConfig.write_json(c: CapillaryConfig, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("pool")
+    match c.pool {
+        .Some(p) => write_pool(mut w, p)
+        .None => w.null()
+    }
+    w.key("grout")
+    match c.grout {
+        .Some(g) => write_grout(mut w, g)
+        .None => w.null()
+    }
+    w.key("bed")
+    w.begin_array()
+    let bi: u64 = 0u64
+    while bi < c.bed.len() {
+        w.f32(c.bed[bi])
+        bi += 1u64
+    }
+    w.end_array()
+    w.key("drops")
+    w.begin_array()
+    let di: u64 = 0u64
+    while di < c.drops.len() {
+        let d = c.drops[di]
+        write_drop(mut w, d)
+        di += 1u64
+    }
+    w.end_array()
+    match c.rain {
+        .Some(r) => {
+            w.key("rain")
+            write_capillary_rain(mut w, r)
+        }
+        .None => {}
+    }
+    match c.local_depth_m {
+        .Some(d) => w.field_f32("local_depth_m", d)
+        .None => {}
+    }
+    w.key("driver")
+    match c.driver {
+        .Some(name) => w.str(name)
+        .None => w.null()
+    }
+    w.field_f32("sigma_n_m", c.sigma_n_m)
+    w.field_f32("density_kg_m3", c.density_kg_m3)
+    w.field_f32("depth_m", c.depth_m)
+    w.field_f32("damping_s", c.damping_s)
+    w.field_f32("viscosity", c.viscosity)
+    w.field_f32("yield_pa", c.yield_pa)
+    w.field_f32("wake_gain", c.wake_gain)
+    w.end_object()
+}
+
+pub fn CapillaryConfig.to_json_str(c: CapillaryConfig) -> str {
+    let w = std.json.Writer.new()
+    CapillaryConfig.write_json(c, mut w)
+    w.finish()
+}
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn jis_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+priv fn strict_fields(v: std.json.Value, allowed: [str], ctx: str) fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let ok = false
+                let j: u64 = 0u64
+                while j < allowed.len() && !ok {
+                    if k == allowed[j] { ok = true }
+                    j += 1u64
+                }
+                if !ok {
+                    fail ba_fluid_gpu.err_config("$ctx: unknown field `$k`")
+                }
+                i += 1u64
+            }
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an object"),
+    }
+}
+
+priv fn jfield(v: std.json.Value, key: str, ctx: str) -> std.json.Value fails { ba_fluid_gpu.FluidError } {
+    match jget(v, key) {
+        .Some(x) => x
+        .None => fail ba_fluid_gpu.err_config("$ctx: missing field `$key`")
+    }
+}
+
+priv fn jstr_req(v: std.json.Value, ctx: str) -> str fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Str { value } => value.clone()
+        _ => fail ba_fluid_gpu.err_config("$ctx must be a string")
+    }
+}
+
+priv fn jf32_req(v: std.json.Value, ctx: str) -> f32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_f64() {
+        .Some(x) => x.to_f32()
+        .None => fail ba_fluid_gpu.err_config("$ctx must be a number")
+    }
+}
+
+priv fn ju32_req(v: std.json.Value, ctx: str) -> u32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => {
+            if n > 4294967295u64 {
+                fail ba_fluid_gpu.err_config("$ctx must fit u32")
+            }
+            n.to_u32()
+        }
+        .None => fail ba_fluid_gpu.err_config("$ctx must be an unsigned integer")
+    }
+}
+
+priv fn ju64_req(v: std.json.Value, ctx: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => n
+        .None => fail ba_fluid_gpu.err_config("$ctx must be an unsigned integer")
+    }
+}
+
+priv fn jf32x2_req(v: std.json.Value, ctx: str) -> [f32; 2] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 {
+                fail ba_fluid_gpu.err_config("$ctx must have 2 elements")
+            }
+            [jf32_req(items[0].clone(), ctx)?, jf32_req(items[1].clone(), ctx)?]
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an array")
+    }
+}
+
+priv fn jvec_f32(v: std.json.Value, ctx: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<f32>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(jf32_req(items[i].clone(), ctx)?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an array")
+    }
+}
+
+priv fn jopt_str(v: std.json.Value, key: str, ctx: str) -> Option<str> fails { ba_fluid_gpu.FluidError } {
+    match jget(v, key) {
+        .Some(x) => {
+            if jis_null(x) { .None } else { .Some(jstr_req(x, ctx)?) }
+        }
+        .None => .None
+    }
+}
+
+priv fn jopt_f32(v: std.json.Value, key: str, ctx: str) -> Option<f32> fails { ba_fluid_gpu.FluidError } {
+    match jget(v, key) {
+        .Some(x) => {
+            if jis_null(x) { .None } else { .Some(jf32_req(x, ctx)?) }
+        }
+        .None => .None
+    }
+}
+
+priv fn decode_pool(v: std.json.Value) -> Pool fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["center", "radii", "depth_m"], "capillary.pool")?
+    Pool {
+        center: jf32x2_req(jfield(v, "center", "capillary.pool")?, "capillary.pool.center")?,
+        radii: jf32x2_req(jfield(v, "radii", "capillary.pool")?, "capillary.pool.radii")?,
+        depth_m: jopt_f32(v, "depth_m", "capillary.pool.depth_m")?,
+    }
+}
+
+priv fn decode_grout(v: std.json.Value) -> Grout fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["spacing", "offset", "width_m", "depth_m"], "capillary.grout")?
+    let offset = [0.0f32, 0.0f32]
+    match jget(v, "offset") {
+        .Some(x) => offset = jf32x2_req(x, "capillary.grout.offset")?
+        .None => {}
+    }
+    Grout {
+        spacing: jf32x2_req(jfield(v, "spacing", "capillary.grout")?, "capillary.grout.spacing")?,
+        offset: offset,
+        width_m: jf32_req(jfield(v, "width_m", "capillary.grout")?, "capillary.grout.width_m")?,
+        depth_m: jf32_req(jfield(v, "depth_m", "capillary.grout")?, "capillary.grout.depth_m")?,
+    }
+}
+
+priv fn decode_drop(v: std.json.Value) -> Drop fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["frame", "center", "radius_m", "impulse_m_s", "volume_ml"], "capillary.drop")?
+    let volume = match jget(v, "volume_ml") {
+        .Some(x) => jf32_req(x, "capillary.drop.volume_ml")?
+        .None => 0.0f32
+    }
+    Drop {
+        frame: ju32_req(jfield(v, "frame", "capillary.drop")?, "capillary.drop.frame")?,
+        center: jf32x2_req(jfield(v, "center", "capillary.drop")?, "capillary.drop.center")?,
+        radius_m: jf32_req(jfield(v, "radius_m", "capillary.drop")?, "capillary.drop.radius_m")?,
+        impulse_m_s: jf32_req(jfield(v, "impulse_m_s", "capillary.drop")?, "capillary.drop.impulse_m_s")?,
+        volume_ml: volume,
+    }
+}
+
+priv fn decode_capillary_rain(v: std.json.Value) -> Rain fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["rate_mm_hr", "total_depth_mm", "drop_radius_m", "seed", "start_frame", "end_frame"], "capillary.rain")?
+    let rate = 0.0f32
+    let drop_radius = 0.002f32
+    let seed = 0u64
+    let start_frame = 1u32
+    let end_frame = 1u32
+    match jget(v, "rate_mm_hr") { .Some(x) => rate = jf32_req(x, "capillary.rain.rate_mm_hr")?, .None => {} }
+    match jget(v, "drop_radius_m") { .Some(x) => drop_radius = jf32_req(x, "capillary.rain.drop_radius_m")?, .None => {} }
+    match jget(v, "seed") { .Some(x) => seed = ju64_req(x, "capillary.rain.seed")?, .None => {} }
+    match jget(v, "start_frame") { .Some(x) => start_frame = ju32_req(x, "capillary.rain.start_frame")?, .None => {} }
+    match jget(v, "end_frame") { .Some(x) => end_frame = ju32_req(x, "capillary.rain.end_frame")?, .None => {} }
+    Rain {
+        rate_mm_hr: rate,
+        total_depth_mm: jopt_f32(v, "total_depth_mm", "capillary.rain.total_depth_mm")?,
+        drop_radius_m: drop_radius,
+        seed: seed,
+        start_frame: start_frame,
+        end_frame: end_frame,
+    }
+}
+
+pub fn CapillaryConfig.from_json_value(v: std.json.Value) -> CapillaryConfig fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["pool", "grout", "bed", "drops", "rain", "local_depth_m", "driver", "sigma_n_m", "density_kg_m3", "depth_m", "damping_s", "viscosity", "yield_pa", "wake_gain"], "capillary")?
+    let c = CapillaryConfig.default()
+    match jget(v, "pool") {
+        .Some(x) => if jis_null(x) { c.pool = .None } else { c.pool = .Some(decode_pool(x)?) }
+        .None => {}
+    }
+    match jget(v, "grout") {
+        .Some(x) => if jis_null(x) { c.grout = .None } else { c.grout = .Some(decode_grout(x)?) }
+        .None => {}
+    }
+    match jget(v, "bed") {
+        .Some(x) => c.bed = jvec_f32(x, "capillary.bed")?
+        .None => {}
+    }
+    match jget(v, "drops") {
+        .Some(x) => {
+            match x {
+                .List { items } => {
+                    let drops = Vec.with_capacity<Drop>(items.len())
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        drops.push(decode_drop(items[i].clone())?)
+                        i += 1u64
+                    }
+                    c.drops = move drops
+                }
+                _ => fail ba_fluid_gpu.err_config("capillary.drops must be an array")
+            }
+        }
+        .None => {}
+    }
+    match jget(v, "rain") {
+        .Some(x) => if jis_null(x) { c.rain = .None } else { c.rain = .Some(decode_capillary_rain(x)?) }
+        .None => {}
+    }
+    c.local_depth_m = jopt_f32(v, "local_depth_m", "capillary.local_depth_m")?
+    c.driver = jopt_str(v, "driver", "capillary.driver")?
+    match jget(v, "sigma_n_m") { .Some(x) => c.sigma_n_m = jf32_req(x, "capillary.sigma_n_m")?, .None => {} }
+    match jget(v, "density_kg_m3") { .Some(x) => c.density_kg_m3 = jf32_req(x, "capillary.density_kg_m3")?, .None => {} }
+    match jget(v, "depth_m") { .Some(x) => c.depth_m = jf32_req(x, "capillary.depth_m")?, .None => {} }
+    match jget(v, "damping_s") { .Some(x) => c.damping_s = jf32_req(x, "capillary.damping_s")?, .None => {} }
+    match jget(v, "viscosity") { .Some(x) => c.viscosity = jf32_req(x, "capillary.viscosity")?, .None => {} }
+    match jget(v, "yield_pa") { .Some(x) => c.yield_pa = jf32_req(x, "capillary.yield_pa")?, .None => {} }
+    match jget(v, "wake_gain") { .Some(x) => c.wake_gain = jf32_req(x, "capillary.wake_gain")?, .None => {} }
+    move c
+}

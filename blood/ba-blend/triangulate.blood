@@ -1,0 +1,233 @@
+namespace ba_blend
+
+priv fn tri_cross(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let x = b[0] - a[0]
+    let y = b[1] - a[1]
+    let z = b[2] - a[2]
+    let u = c[0] - a[0]
+    let v = c[1] - a[1]
+    let w = c[2] - a[2]
+    [y * w - z * v, z * u - x * w, x * v - y * u]
+}
+
+priv fn tri_turn(pts: [[f64; 3]], a: u64, b: u64, c: u64, axis: u64, orientation: f64) -> f64 {
+    let n = tri_cross(pts[a], pts[b], pts[c])
+    n[axis] * orientation
+}
+
+priv fn tri_emit(pts: [[f64; 3]], a: u64, b: u64, c: u64, mut out: Vec<[u64; 3]>) {
+    let n = tri_cross(pts[a], pts[b], pts[c])
+    if n[0] != 0.0f64 || n[1] != 0.0f64 || n[2] != 0.0f64 {
+        out.push([a, b, c])
+    }
+}
+
+/// Fill out with local corner indices, retaining input winding. A collapsed
+/// ring can produce no triangles. Positions must be finite and stable.
+pub fn tri_triangles(count: u64, point: (u64) -> [f32; 3], mut out: Vec<[u64; 3]>) -> Result<(), BlendError> {
+    out.clear()
+    if count < 3u64 {
+        return .Err(err_invalid("invalid polygon"))
+    }
+    let pts: Vec<[f64; 3]> = Vec.with_capacity<[f64; 3]>(count)
+    for i in 0u64..count {
+        let p = point(i)
+        pts.push([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+    }
+    let origin = pts[0]
+    let area: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    for i in 1u64..(count - 1u64) {
+        let v = tri_cross(origin, pts[i], pts[i + 1u64])
+        area[0] += v[0]
+        area[1] += v[1]
+        area[2] += v[2]
+    }
+    if !std.f64.is_finite(area[0]) || !std.f64.is_finite(area[1]) || !std.f64.is_finite(area[2]) {
+        return .Err(err_invalid("non-finite polygon"))
+    }
+    let axis: u64 = 0u64
+    let best: f64 = std.f64.abs(area[0])
+    for k in 1u64..3u64 {
+        let mag = std.f64.abs(area[k])
+        if mag >= best {
+            best = mag
+            axis = k
+        }
+    }
+    let orientation = std.f64.signum(area[axis])
+    if count == 3u64 {
+        tri_emit(pts, 0u64, 1u64, 2u64, mut out)
+        return .Ok(())
+    }
+    if count == 4u64 {
+        let t012 = tri_turn(pts, 0u64, 1u64, 2u64, axis, orientation)
+        let t023 = tri_turn(pts, 0u64, 2u64, 3u64, axis, orientation)
+        let t013 = tri_turn(pts, 0u64, 1u64, 3u64, axis, orientation)
+        let t123 = tri_turn(pts, 1u64, 2u64, 3u64, axis, orientation)
+        if (t012 <= 0.0f64 || t023 <= 0.0f64) && t013 > 0.0f64 && t123 > 0.0f64 {
+            tri_emit(pts, 0u64, 1u64, 3u64, mut out)
+            tri_emit(pts, 1u64, 2u64, 3u64, mut out)
+        } else {
+            tri_emit(pts, 0u64, 1u64, 2u64, mut out)
+            tri_emit(pts, 0u64, 2u64, 3u64, mut out)
+        }
+        return .Ok(())
+    }
+    let convex: bool = true
+    for i in 0u64..count {
+        let t = tri_turn(pts, i, (i + 1u64) % count, (i + 2u64) % count, axis, orientation)
+        if !(t > 0.0f64) {
+            convex = false
+            break
+        }
+    }
+    if convex {
+        for i in 2u64..count {
+            let t = tri_turn(pts, 0u64, 1u64, i, axis, orientation)
+            if !(t > 0.0f64) {
+                convex = false
+                break
+            }
+        }
+    }
+    if convex {
+        for i in 1u64..(count - 1u64) {
+            let t = tri_turn(pts, 0u64, i, i + 1u64, axis, orientation)
+            if !(t > 0.0f64) {
+                convex = false
+                break
+            }
+        }
+    }
+    if convex {
+        let ears = tri_convex_ears(count)
+        for e in ears {
+            out.push(e)
+        }
+        return .Ok(())
+    }
+    if area[0] == 0.0f64 && area[1] == 0.0f64 && area[2] == 0.0f64 {
+        let flat: bool = true
+        for i in 1u64..(count - 1u64) {
+            let n = tri_cross(origin, pts[i], pts[i + 1u64])
+            if n[0] != 0.0f64 || n[1] != 0.0f64 || n[2] != 0.0f64 {
+                flat = false
+                break
+            }
+        }
+        if flat {
+            return .Ok(())
+        }
+    }
+    let ring: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        let j = (i + 1u64) % count
+        if pts[i][0] != pts[j][0] || pts[i][1] != pts[j][1] || pts[i][2] != pts[j][2] {
+            ring.push(i)
+        }
+    }
+    let cursor: u64 = 0u64
+    while ring.len() > 3u64 {
+        let n = ring.len()
+        let fallback: Option<u64> = .None
+        let ear: Option<u64> = .None
+        for j in 0u64..n {
+            let i = (cursor + j) % n
+            let a = ring[(i + n - 1u64) % n]
+            let b = ring[i]
+            let c = ring[(i + 1u64) % n]
+            let winding = tri_turn(pts, a, b, c, axis, orientation)
+            if winding <= 0.0f64 {
+                if winding == 0.0f64 && fallback.is_none() {
+                    fallback = .Some(i)
+                }
+                continue
+            }
+            let occupied: bool = false
+            for qi in 0u64..n {
+                let q = ring[qi]
+                if q != a && q != b && q != c {
+                    let t1 = tri_turn(pts, a, b, q, axis, orientation)
+                    let t2 = tri_turn(pts, b, c, q, axis, orientation)
+                    let t3 = tri_turn(pts, c, a, q, axis, orientation)
+                    if t1 >= 0.0f64 && t2 >= 0.0f64 && t3 >= 0.0f64 {
+                        occupied = true
+                        break
+                    }
+                }
+            }
+            if !occupied {
+                ear = .Some(i)
+                break
+            }
+        }
+        let picked: u64 = match ear {
+            .Some(v) => v,
+            .None => match fallback {
+                .Some(v) => v,
+                .None => cursor % n,
+            },
+        }
+        tri_emit(pts, ring[(picked + n - 1u64) % n], ring[picked], ring[(picked + 1u64) % n], mut out)
+        let next: Vec<u64> = Vec.with_capacity<u64>(n - 1u64)
+        for k in 0u64..n {
+            if k != picked {
+                next.push(ring[k])
+            }
+        }
+        ring = next
+        cursor = picked % (n - 1u64)
+    }
+    if ring.len() == 3u64 {
+        tri_emit(pts, ring[0], ring[1], ring[2], mut out)
+    }
+    .Ok(())
+}
+
+/// Emit local corner triples for a strictly convex n-gon in Blender
+/// polyfill order. After clipping an ear, skip its neighbor, retaining
+/// the original winding and spreading diagonals around the boundary.
+pub fn tri_convex_ears_each(count: u64, emit: ([u64; 3]) -> ()) {
+    if count < 3u64 {
+        return
+    }
+    let ring: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        ring.push(i)
+    }
+    while ring.len() > 3u64 {
+        let n = ring.len()
+        emit([ring[n - 1u64], ring[0], ring[1u64]])
+        let next: Vec<u64> = Vec.with_capacity<u64>(n - 1u64)
+        for k in 2u64..n {
+            next.push(ring[k])
+        }
+        next.push(ring[1u64])
+        ring = next
+    }
+    emit([ring[0], ring[1u64], ring[2u64]])
+}
+
+/// Convex n-gon ear list in Blender polyfill order.
+pub fn tri_convex_ears(count: u64) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(count)
+    if count < 3u64 {
+        return out
+    }
+    let ring: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        ring.push(i)
+    }
+    while ring.len() > 3u64 {
+        let n = ring.len()
+        out.push([ring[n - 1u64], ring[0], ring[1u64]])
+        let next: Vec<u64> = Vec.with_capacity<u64>(n - 1u64)
+        for k in 2u64..n {
+            next.push(ring[k])
+        }
+        next.push(ring[1u64])
+        ring = next
+    }
+    out.push([ring[0], ring[1u64], ring[2u64]])
+    out
+}

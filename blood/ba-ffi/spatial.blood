@@ -1,0 +1,2233 @@
+// SPDX-License-Identifier: MIT
+// Evaluated world-space spatial queries: mesh lookup, camera fit/projection,
+// exact clearance, overlapping mesh pairs and plane sections.
+namespace ba_ffi
+
+priv const spatial_F64_EPS: f64 = 2.220446049250313e-16f64
+priv const spatial_THIN: f64 = 1e-6f64
+priv const spatial_FLAT: f64 = 1e-16f64
+priv const spatial_BORDER: f64 = 1e-9f64
+
+@derive(Copy)
+priv struct spatial_v {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+priv fn spatial_vv(x: f64, y: f64, z: f64) -> spatial_v {
+    spatial_v { x: x, y: y, z: z }
+}
+
+priv fn spatial_v_add(a: spatial_v, b: spatial_v) -> spatial_v {
+    spatial_vv(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn spatial_v_sub(a: spatial_v, b: spatial_v) -> spatial_v {
+    spatial_vv(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn spatial_v_scale(a: spatial_v, s: f64) -> spatial_v {
+    spatial_vv(a.x * s, a.y * s, a.z * s)
+}
+
+priv fn spatial_v_dot(a: spatial_v, b: spatial_v) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn spatial_v_cross(a: spatial_v, b: spatial_v) -> spatial_v {
+    spatial_vv(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+priv fn spatial_v_len_sq(a: spatial_v) -> f64 {
+    spatial_v_dot(a, a)
+}
+
+priv fn spatial_v_length(a: spatial_v) -> f64 {
+    let s = spatial_v_len_sq(a)
+    if std.f64.is_finite(s) && s > 0.0f64 {
+        std.f64.sqrt(s)
+    } else if s == 0.0f64 {
+        0.0f64
+    } else {
+        let m = spatial_fmax(
+            std.f64.abs(a.x),
+            spatial_fmax(std.f64.abs(a.y), std.f64.abs(a.z)),
+        )
+        if m > 0.0f64 && std.f64.is_finite(m) {
+            let u = spatial_vv(a.x / m, a.y / m, a.z / m)
+            m * std.f64.sqrt(spatial_v_dot(u, u))
+        } else {
+            std.f64.sqrt(s)
+        }
+    }
+}
+
+priv fn spatial_v_distance(a: spatial_v, b: spatial_v) -> f64 {
+    spatial_v_length(spatial_v_sub(a, b))
+}
+
+priv fn spatial_v_lerp(a: spatial_v, b: spatial_v, t: f64) -> spatial_v {
+    spatial_vv(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+    )
+}
+
+priv fn spatial_v_is_finite(a: spatial_v) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+priv fn spatial_v_eq(a: spatial_v, b: spatial_v) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn spatial_v_neg(a: spatial_v) -> spatial_v {
+    spatial_vv(-a.x, -a.y, -a.z)
+}
+
+priv fn spatial_v_min(a: spatial_v, b: spatial_v) -> spatial_v {
+    spatial_vv(spatial_fmin(a.x, b.x), spatial_fmin(a.y, b.y), spatial_fmin(a.z, b.z))
+}
+
+priv fn spatial_v_max(a: spatial_v, b: spatial_v) -> spatial_v {
+    spatial_vv(spatial_fmax(a.x, b.x), spatial_fmax(a.y, b.y), spatial_fmax(a.z, b.z))
+}
+
+priv fn spatial_fmin(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn spatial_fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn spatial_clamp01(x: f64) -> f64 {
+    if x < 0.0f64 {
+        0.0f64
+    } else if x > 1.0f64 {
+        1.0f64
+    } else {
+        x
+    }
+}
+
+priv fn spatial_min3(a: f64, b: f64, c: f64) -> f64 {
+    spatial_fmin(a, spatial_fmin(b, c))
+}
+
+priv fn spatial_try_normalize(v: spatial_v) -> Option<spatial_v> {
+    let l2 = spatial_v_len_sq(v)
+    if !std.f64.is_finite(l2) || l2 <= 0.0f64 {
+        return .None
+    }
+    let l = std.f64.sqrt(l2)
+    if !std.f64.is_finite(l) || l <= 0.0f64 {
+        return .None
+    }
+    .Some(spatial_v_scale(v, 1.0f64 / l))
+}
+
+priv fn spatial_v_bits_eq(a: spatial_v, b: spatial_v) -> bool {
+    std.f64.to_bits(a.x) == std.f64.to_bits(b.x)
+        && std.f64.to_bits(a.y) == std.f64.to_bits(b.y)
+        && std.f64.to_bits(a.z) == std.f64.to_bits(b.z)
+}
+
+priv fn spatial_v_bits_gt(a: spatial_v, b: spatial_v) -> bool {
+    let ax = std.f64.to_bits(a.x)
+    let bx = std.f64.to_bits(b.x)
+    if ax != bx { return ax > bx }
+    let ay = std.f64.to_bits(a.y)
+    let by = std.f64.to_bits(b.y)
+    if ay != by { return ay > by }
+    std.f64.to_bits(a.z) > std.f64.to_bits(b.z)
+}
+
+priv fn spatial_point_on_segment(p: spatial_v, a: spatial_v, b: spatial_v) -> spatial_v {
+    let ab = spatial_v_sub(b, a)
+    let len2 = spatial_v_dot(ab, ab)
+    if len2 > 0.0f64 {
+        let t = spatial_clamp01(spatial_v_dot(spatial_v_sub(p, a), ab) / len2)
+        spatial_v_lerp(a, b, t)
+    } else {
+        a
+    }
+}
+
+priv fn spatial_point_on_thin_triangle(
+    p: spatial_v,
+    a: spatial_v,
+    b: spatial_v,
+    c: spatial_v,
+    n: spatial_v,
+) -> spatial_v {
+    let ab = spatial_v_sub(b, a)
+    let ac = spatial_v_sub(c, a)
+    let ap = spatial_v_sub(p, a)
+    let nn = spatial_v_dot(n, n)
+    if nn > spatial_FLAT * spatial_v_dot(ab, ab) * spatial_v_dot(ac, ac) {
+        let wb = spatial_v_dot(spatial_v_cross(ap, ac), n) / nn
+        let wc = spatial_v_dot(spatial_v_cross(ab, ap), n) / nn
+        if wb >= 0.0f64 && wc >= 0.0f64 && wb + wc <= 1.0f64 {
+            return spatial_v_add(a, spatial_v_add(spatial_v_scale(ab, wb), spatial_v_scale(ac, wc)))
+        }
+    }
+    let q0 = spatial_point_on_segment(p, a, b)
+    let d0 = spatial_v_len_sq(spatial_v_sub(p, q0))
+    let q1 = spatial_point_on_segment(p, b, c)
+    let d1 = spatial_v_len_sq(spatial_v_sub(p, q1))
+    let q2 = spatial_point_on_segment(p, c, a)
+    let d2 = spatial_v_len_sq(spatial_v_sub(p, q2))
+    let best_q = q0
+    let best_d = d0
+    if d1 < best_d {
+        best_d = d1
+        best_q = q1
+    }
+    if d2 < best_d {
+        best_q = q2
+    }
+    best_q
+}
+
+priv fn spatial_point_on_triangle(
+    p: spatial_v,
+    a: spatial_v,
+    b: spatial_v,
+    c: spatial_v,
+) -> spatial_v {
+    let ab = spatial_v_sub(b, a)
+    let ac = spatial_v_sub(c, a)
+    let ap = spatial_v_sub(p, a)
+    let n = spatial_v_cross(ab, ac)
+    let wide = spatial_v_dot(n, n) > spatial_THIN * spatial_v_len_sq(ab) * spatial_v_len_sq(ac)
+    if !wide {
+        return spatial_point_on_thin_triangle(p, a, b, c, n)
+    }
+    let d1 = spatial_v_dot(ab, ap)
+    let d2 = spatial_v_dot(ac, ap)
+    if d1 <= 0.0f64 && d2 <= 0.0f64 {
+        return a
+    }
+    let bp = spatial_v_sub(p, b)
+    let d3 = spatial_v_dot(ab, bp)
+    let d4 = spatial_v_dot(ac, bp)
+    if d3 >= 0.0f64 && d4 <= d3 {
+        return b
+    }
+    let cp = spatial_v_sub(p, c)
+    let d5 = spatial_v_dot(ab, cp)
+    let d6 = spatial_v_dot(ac, cp)
+    if d6 >= 0.0f64 && d5 <= d6 {
+        return c
+    }
+    let vc = d1 * d4 - d3 * d2
+    let vb = d5 * d2 - d1 * d6
+    let va = d3 * d6 - d5 * d4
+    let q = if vc <= 0.0f64 && d1 >= 0.0f64 && d3 <= 0.0f64 {
+        spatial_v_lerp(a, b, d1 / (d1 - d3))
+    } else if vb <= 0.0f64 && d2 >= 0.0f64 && d6 <= 0.0f64 {
+        spatial_v_lerp(a, c, d2 / (d2 - d6))
+    } else if va <= 0.0f64 && d4 - d3 >= 0.0f64 && d5 - d6 >= 0.0f64 {
+        spatial_v_lerp(b, c, (d4 - d3) / ((d4 - d3) + (d5 - d6)))
+    } else {
+        let sum = va + vb + vc
+        spatial_v_add(a, spatial_v_add(spatial_v_scale(ab, vb / sum), spatial_v_scale(ac, vc / sum)))
+    }
+    if spatial_v_is_finite(q) {
+        q
+    } else {
+        spatial_point_on_thin_triangle(p, a, b, c, spatial_vv(0.0f64, 0.0f64, 0.0f64))
+    }
+}
+
+priv fn spatial_segment_pair(
+    p1: spatial_v,
+    q1: spatial_v,
+    p2: spatial_v,
+    q2: spatial_v,
+) -> (spatial_v, spatial_v) {
+    let d1 = spatial_v_sub(q1, p1)
+    let d2 = spatial_v_sub(q2, p2)
+    let r = spatial_v_sub(p1, p2)
+    let a = spatial_v_dot(d1, d1)
+    let e = spatial_v_dot(d2, d2)
+    let f = spatial_v_dot(d2, r)
+    if a <= 0.0f64 && e <= 0.0f64 {
+        return (p1, p2)
+    }
+    if a <= 0.0f64 {
+        return (p1, spatial_v_lerp(p2, q2, spatial_clamp01(f / e)))
+    }
+    let c = spatial_v_dot(d1, r)
+    if e <= 0.0f64 {
+        return (spatial_v_lerp(p1, q1, spatial_clamp01(-c / a)), p2)
+    }
+    let b = spatial_v_dot(d1, d2)
+    let denom = a * e - b * b
+    let s = if denom > 0.0f64 {
+        spatial_clamp01((b * f - c * e) / denom)
+    } else {
+        0.0f64
+    }
+    let t = spatial_clamp01((b * s + f) / e)
+    let iter: u64 = 0u64
+    while iter < 2u64 {
+        s = spatial_clamp01((b * t - c) / a)
+        t = spatial_clamp01((b * s + f) / e)
+        iter += 1u64
+    }
+    (spatial_v_lerp(p1, q1, s), spatial_v_lerp(p2, q2, t))
+}
+
+priv fn spatial_ray_plane(
+    origin: spatial_v,
+    dir: spatial_v,
+    tri: spatial_tri,
+) -> Option<(f64, f64, f64)> {
+    let e1 = spatial_v_sub(tri.b, tri.a)
+    let e2 = spatial_v_sub(tri.c, tri.a)
+    let h = spatial_v_cross(dir, e2)
+    let det = spatial_v_dot(e1, h)
+    let parallel = 1e-30f64
+        * spatial_v_dot(e1, e1)
+        * spatial_v_dot(e2, e2)
+        * spatial_v_dot(dir, dir)
+    if det * det <= parallel || !std.f64.is_finite(det) {
+        return .None
+    }
+    let s = spatial_v_sub(origin, tri.a)
+    let q = spatial_v_cross(s, e1)
+    .Some((
+        spatial_v_dot(e2, q) / det,
+        spatial_v_dot(s, h) / det,
+        spatial_v_dot(dir, q) / det,
+    ))
+}
+
+priv fn spatial_has_area(a: spatial_v, b: spatial_v, c: spatial_v) -> bool {
+    let ab = spatial_v_sub(b, a)
+    let ac = spatial_v_sub(c, a)
+    let n = spatial_v_cross(ab, ac)
+    if spatial_v_dot(n, n) > 0.0f64 {
+        return true
+    }
+    let m = spatial_fmax(
+        spatial_fmax(std.f64.abs(ab.x), spatial_fmax(std.f64.abs(ab.y), std.f64.abs(ab.z))),
+        spatial_fmax(
+            spatial_fmax(std.f64.abs(ac.x), spatial_fmax(std.f64.abs(ac.y), std.f64.abs(ac.z))),
+            0.0f64,
+        ),
+    )
+    if m > 0.0f64 {
+        let abu = spatial_v_scale(ab, 1.0f64 / m)
+        let acu = spatial_v_scale(ac, 1.0f64 / m)
+        let nu = spatial_v_cross(abu, acu)
+        return spatial_v_dot(nu, nu) > 0.0f64
+    }
+    false
+}
+
+priv struct spatial_tri {
+    pub a: spatial_v
+    pub b: spatial_v
+    pub c: spatial_v
+}
+
+priv fn spatial_tri_corner(t: spatial_tri, i: u64) -> spatial_v {
+    if i == 0u64 {
+        t.a
+    } else if i == 1u64 {
+        t.b
+    } else {
+        t.c
+    }
+}
+
+priv fn spatial_tri_normal(t: spatial_tri) -> spatial_v {
+    spatial_v_cross(spatial_v_sub(t.b, t.a), spatial_v_sub(t.c, t.a))
+}
+
+priv fn spatial_plane_cut(
+    tri: spatial_tri,
+    other: spatial_tri,
+    n: spatial_v,
+) -> Option<(spatial_v, spatial_v, bool)> {
+    let contains_a = spatial_v_eq(tri.a, other.a)
+        || spatial_v_eq(tri.a, other.b)
+        || spatial_v_eq(tri.a, other.c)
+    let contains_b = spatial_v_eq(tri.b, other.a)
+        || spatial_v_eq(tri.b, other.b)
+        || spatial_v_eq(tri.b, other.c)
+    let contains_c = spatial_v_eq(tri.c, other.a)
+        || spatial_v_eq(tri.c, other.b)
+        || spatial_v_eq(tri.c, other.c)
+    let d0 = if contains_a {
+        0.0f64
+    } else {
+        spatial_v_dot(n, spatial_v_sub(tri.a, other.a))
+    }
+    let d1 = if contains_b {
+        0.0f64
+    } else {
+        spatial_v_dot(n, spatial_v_sub(tri.b, other.a))
+    }
+    let d2 = if contains_c {
+        0.0f64
+    } else {
+        spatial_v_dot(n, spatial_v_sub(tri.c, other.a))
+    }
+    let above = d0 > 0.0f64 || d1 > 0.0f64 || d2 > 0.0f64
+    let below = d0 < 0.0f64 || d1 < 0.0f64 || d2 < 0.0f64
+    let on = 0u64
+    if d0 == 0.0f64 { on += 1u64 }
+    if d1 == 0.0f64 { on += 1u64 }
+    if d2 == 0.0f64 { on += 1u64 }
+    if on == 3u64 || (on == 0u64 && !(above && below)) {
+        return .None
+    }
+    let p0 = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+    let p1 = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+    let count = 0u64
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let j = (i + 1u64) % 3u64
+        let di = if i == 0u64 { d0 } else if i == 1u64 { d1 } else { d2 }
+        let dj = if j == 0u64 { d0 } else if j == 1u64 { d1 } else { d2 }
+        let pi = spatial_tri_corner(tri, i)
+        let pj = spatial_tri_corner(tri, j)
+        let has_point = if di == 0.0f64 {
+            true
+        } else {
+            dj != 0.0f64 && ((di > 0.0f64) != (dj > 0.0f64))
+        }
+        if has_point {
+            let point = if di == 0.0f64 {
+                pi
+            } else {
+                spatial_v_lerp(pi, pj, di / (di - dj))
+            }
+            if count == 0u64 {
+                p0 = point
+                count = 1u64
+            } else if count == 1u64 {
+                p1 = point
+                count = 2u64
+            }
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        return .None
+    }
+    if count == 1u64 {
+        return .Some((p0, p0, false))
+    }
+    .Some((p0, p1, above && below))
+}
+
+priv fn spatial_plain_contact(
+    a: spatial_tri,
+    b: spatial_tri,
+) -> Option<(spatial_v, spatial_v, bool)> {
+    let na = spatial_tri_normal(a)
+    let nb = spatial_tri_normal(b)
+    let cut_b = spatial_plane_cut(a, b, nb)
+    let .Some((in_b0, in_b1, a_straddles)) = cut_b else {
+        return .None
+    }
+    let cut_a = spatial_plane_cut(b, a, na)
+    let .Some((in_a0, in_a1, b_straddles)) = cut_a else {
+        return .None
+    }
+    let line = spatial_v_cross(na, nb)
+    if line.x == 0.0f64 && line.y == 0.0f64 && line.z == 0.0f64 {
+        return .None
+    }
+    let a0 = if spatial_v_dot(line, spatial_v_sub(in_b0, in_b0)) <= spatial_v_dot(line, spatial_v_sub(in_b1, in_b0)) {
+        in_b0
+    } else {
+        in_b1
+    }
+    let a1 = if spatial_v_dot(line, spatial_v_sub(in_b0, in_b0)) <= spatial_v_dot(line, spatial_v_sub(in_b1, in_b0)) {
+        in_b1
+    } else {
+        in_b0
+    }
+    let b0 = if spatial_v_dot(line, spatial_v_sub(in_a0, in_b0)) <= spatial_v_dot(line, spatial_v_sub(in_a1, in_b0)) {
+        in_a0
+    } else {
+        in_a1
+    }
+    let b1 = if spatial_v_dot(line, spatial_v_sub(in_a0, in_b0)) <= spatial_v_dot(line, spatial_v_sub(in_a1, in_b0)) {
+        in_a1
+    } else {
+        in_a0
+    }
+    let along_a0 = spatial_v_dot(line, spatial_v_sub(a0, in_b0))
+    let along_b0 = spatial_v_dot(line, spatial_v_sub(b0, in_b0))
+    let along_a1 = spatial_v_dot(line, spatial_v_sub(a1, in_b0))
+    let along_b1 = spatial_v_dot(line, spatial_v_sub(b1, in_b0))
+    let lo = if along_a0 >= along_b0 { a0 } else { b0 }
+    let hi = if along_a1 <= along_b1 { a1 } else { b1 }
+    let t0 = spatial_v_dot(line, spatial_v_sub(lo, in_b0))
+    let t1 = spatial_v_dot(line, spatial_v_sub(hi, in_b0))
+    if !(t0 <= t1) {
+        return .None
+    }
+    let crossing = a_straddles && b_straddles && t1 > t0
+    .Some((lo, hi, crossing))
+}
+
+priv fn spatial_tri_tri_distance(
+    a: spatial_tri,
+    b: spatial_tri,
+) -> (f64, spatial_v, spatial_v) {
+    let contact_res = spatial_plain_contact(a, b)
+    if contact_res is .Some(shared_pair) {
+        let mid = spatial_v_lerp(shared_pair.0, shared_pair.1, 0.5f64)
+        return (0.0f64, mid, mid)
+    }
+    let best_d2 = std.f64.INFINITY
+    let best_pa = a.a
+    let best_pb = b.a
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let ai = spatial_tri_corner(a, i)
+        let qb = spatial_point_on_triangle(ai, b.a, b.b, b.c)
+        let d2a = spatial_v_len_sq(spatial_v_sub(ai, qb))
+        if d2a < best_d2 {
+            best_d2 = d2a
+            best_pa = ai
+            best_pb = qb
+        }
+        let bi = spatial_tri_corner(b, i)
+        let qa = spatial_point_on_triangle(bi, a.a, a.b, a.c)
+        let d2b = spatial_v_len_sq(spatial_v_sub(qa, bi))
+        if d2b < best_d2 {
+            best_d2 = d2b
+            best_pa = qa
+            best_pb = bi
+        }
+        i += 1u64
+    }
+    let ia: u64 = 0u64
+    while ia < 3u64 {
+        let ja = (ia + 1u64) % 3u64
+        let a0 = spatial_tri_corner(a, ia)
+        let a1 = spatial_tri_corner(a, ja)
+        let ib: u64 = 0u64
+        while ib < 3u64 {
+            let jb = (ib + 1u64) % 3u64
+            let b0 = spatial_tri_corner(b, ib)
+            let b1 = spatial_tri_corner(b, jb)
+            let pair = spatial_segment_pair(a0, a1, b0, b1)
+            let d2 = spatial_v_len_sq(spatial_v_sub(pair.0, pair.1))
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_pa = pair.0
+                best_pb = pair.1
+            }
+            ib += 1u64
+        }
+        ia += 1u64
+    }
+    (std.f64.sqrt(best_d2), best_pa, best_pb)
+}
+
+priv struct spatial_solid {
+    pub points: Vec<spatial_v>
+    pub faces: Vec<[u32; 3]>
+    pub area_faces: Vec<[u32; 3]>
+    pub area_mins: Vec<spatial_v>
+    pub area_maxs: Vec<spatial_v>
+    pub slivers: Vec<[u32; 2]>
+    pub dist_faces: Vec<[u32; 3]>
+    pub dist_mins: Vec<spatial_v>
+    pub dist_maxs: Vec<spatial_v>
+    pub closed: bool
+    pub bmin: spatial_v
+    pub bmax: spatial_v
+    pub extent: f64
+}
+
+priv struct spatial_geometry {
+    pub points: Vec<spatial_v>
+    pub tris: Vec<[u32; 3]>
+}
+
+priv fn spatial_tri_min(t: spatial_tri) -> spatial_v {
+    spatial_v_min(t.a, spatial_v_min(t.b, t.c))
+}
+
+priv fn spatial_tri_max(t: spatial_tri) -> spatial_v {
+    spatial_v_max(t.a, spatial_v_max(t.b, t.c))
+}
+
+priv fn spatial_box_dist2(
+    amin: spatial_v,
+    amax: spatial_v,
+    bmin: spatial_v,
+    bmax: spatial_v,
+) -> f64 {
+    let dx = spatial_fmax(spatial_fmax(bmin.x - amax.x, amin.x - bmax.x), 0.0f64)
+    let dy = spatial_fmax(spatial_fmax(bmin.y - amax.y, amin.y - bmax.y), 0.0f64)
+    let dz = spatial_fmax(spatial_fmax(bmin.z - amax.z, amin.z - bmax.z), 0.0f64)
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn spatial_box_touch(
+    amin: spatial_v,
+    amax: spatial_v,
+    bmin: spatial_v,
+    bmax: spatial_v,
+) -> bool {
+    amin.x <= bmax.x && bmin.x <= amax.x
+        && amin.y <= bmax.y && bmin.y <= amax.y
+        && amin.z <= bmax.z && bmin.z <= amax.z
+}
+
+priv fn spatial_root_u64(parents: Vec<u64>, i: u64) -> u64 {
+    let j = i
+    while parents[j] != j {
+        j = parents[j]
+    }
+    j
+}
+
+priv fn spatial_flat_part(points: Vec<spatial_v>, part: Vec<u32>, scale: f64) -> bool {
+    if part.len() == 0u64 {
+        return true
+    }
+    let origin = points[part[0u64].to_u64()]
+    let along = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+    let best_len = -1.0f64
+    let i: u64 = 0u64
+    while i < part.len() {
+        let v = spatial_v_sub(points[part[i].to_u64()], origin)
+        let l2 = spatial_v_len_sq(v)
+        if l2 > best_len {
+            best_len = l2
+            along = v
+        }
+        i += 1u64
+    }
+    let across = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+    let best_cross = -1.0f64
+    let j: u64 = 0u64
+    while j < part.len() {
+        let v = spatial_v_sub(points[part[j].to_u64()], origin)
+        let c = spatial_v_cross(along, v)
+        let l2 = spatial_v_len_sq(c)
+        if l2 > best_cross {
+            best_cross = l2
+            across = v
+        }
+        j += 1u64
+    }
+    let n_res = spatial_try_normalize(spatial_v_cross(along, across))
+    let .Some(n) = n_res else {
+        return true
+    }
+    let tolerance = 64.0f64 * spatial_F64_EPS * scale
+    let k: u64 = 0u64
+    while k < part.len() {
+        let d = spatial_v_dot(spatial_v_sub(points[part[k].to_u64()], origin), n)
+        if std.f64.abs(d) > tolerance {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn spatial_encloses(
+    points: Vec<spatial_v>,
+    faces: Vec<[u32; 3]>,
+    scale: f64,
+) -> bool {
+    if faces.len() == 0u64 {
+        return false
+    }
+    let keys = Vec.with_capacity<u64>(faces.len() * 3u64)
+    let f: u64 = 0u64
+    while f < faces.len() {
+        let face = faces[f]
+        let a = face[0u64]
+        let b = face[1u64]
+        let c = face[2u64]
+        keys.push(spatial_edge_key(a, b))
+        keys.push(spatial_edge_key(b, c))
+        keys.push(spatial_edge_key(c, a))
+        f += 1u64
+    }
+    keys.sort_by { x, y =>
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i]
+        let j = i + 1u64
+        while j < keys.len() && keys[j] == key {
+            j += 1u64
+        }
+        if j - i != 2u64 {
+            return false
+        }
+        i = j
+    }
+    let parents = Vec.with_capacity<u64>(points.len())
+    let p: u64 = 0u64
+    while p < points.len() {
+        parents.push(p)
+        p += 1u64
+    }
+    let g: u64 = 0u64
+    while g < faces.len() {
+        let face = faces[g]
+        spatial_join_parents(mut parents, face[0u64], face[1u64])
+        spatial_join_parents(mut parents, face[1u64], face[2u64])
+        spatial_join_parents(mut parents, face[2u64], face[0u64])
+        g += 1u64
+    }
+    let used = Vec.filled<bool>(points.len(), false)
+    let h: u64 = 0u64
+    while h < faces.len() {
+        let face = faces[h]
+        used[face[0u64].to_u64()] = true
+        used[face[1u64].to_u64()] = true
+        used[face[2u64].to_u64()] = true
+        h += 1u64
+    }
+    let roots = Vec.new<u64>()
+    let q: u64 = 0u64
+    while q < points.len() {
+        if used[q] {
+            let r = spatial_root_u64(parents, q)
+            let seen = false
+            let z: u64 = 0u64
+            while z < roots.len() {
+                if roots[z] == r {
+                    seen = true
+                }
+                z += 1u64
+            }
+            if !seen {
+                roots.push(r)
+            }
+        }
+        q += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let r = roots[ri]
+        let part = Vec.new<u32>()
+        let t: u64 = 0u64
+        while t < points.len() {
+            if used[t] && spatial_root_u64(parents, t) == r {
+                part.push(t.to_u32())
+            }
+            t += 1u64
+        }
+        if !spatial_flat_part(points, part, scale) {
+            return true
+        }
+        ri += 1u64
+    }
+    false
+}
+
+priv fn spatial_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn spatial_join_parents(mut parents: Vec<u64>, a: u32, b: u32) {
+    let ra = spatial_root_u64(parents, a.to_u64())
+    let rb = spatial_root_u64(parents, b.to_u64())
+    if ra < rb {
+        parents[rb] = ra
+    } else if rb < ra {
+        parents[ra] = rb
+    }
+}
+
+priv fn spatial_solid_build(geo: spatial_geometry) -> spatial_solid fails { FfiError } {
+    let raw_points = geo.points
+    let tris = geo.tris
+    let nverts = raw_points.len()
+    let t: u64 = 0u64
+    while t < tris.len() {
+        let face = tris[t]
+        let a = face[0u64].to_u64()
+        let b = face[1u64].to_u64()
+        let c = face[2u64].to_u64()
+        if a >= nverts || b >= nverts || c >= nverts {
+            fail err_invalid("bad mesh indices")
+        }
+        t += 1u64
+    }
+    let norm_pts = Vec.with_capacity<spatial_v>(nverts)
+    let pi: u64 = 0u64
+    while pi < nverts {
+        let p = raw_points[pi]
+        let q = spatial_vv(p.x + 0.0f64, p.y + 0.0f64, p.z + 0.0f64)
+        if !spatial_v_is_finite(q) {
+            fail err_invalid("no measurable surface")
+        }
+        norm_pts.push(q)
+        pi += 1u64
+    }
+    let corners = tris.len() * 3u64
+    let corner_pos = Vec.with_capacity<spatial_v>(corners)
+    let order = Vec.with_capacity<u64>(corners)
+    let ci: u64 = 0u64
+    while ci < corners {
+        let face = tris[ci / 3u64]
+        let corner = ci % 3u64
+        let vid = face[corner].to_u64()
+        corner_pos.push(norm_pts[vid])
+        order.push(ci)
+        ci += 1u64
+    }
+    order.sort_by { ia, ib =>
+        let pa = corner_pos[ia]
+        let pb = corner_pos[ib]
+        let ax = std.f64.to_bits(pa.x)
+        let bx = std.f64.to_bits(pb.x)
+        if ax < bx {
+            .Less
+        } else if ax > bx {
+            .Greater
+        } else {
+            let ay = std.f64.to_bits(pa.y)
+            let by = std.f64.to_bits(pb.y)
+            if ay < by {
+                .Less
+            } else if ay > by {
+                .Greater
+            } else {
+                let az = std.f64.to_bits(pa.z)
+                let bz = std.f64.to_bits(pb.z)
+                if az < bz {
+                    .Less
+                } else if az > bz {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+        }
+    }
+    let points = Vec.new<spatial_v>()
+    let corner_id = Vec.filled<u32>(corners, 0u32)
+    let prev = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+    let started = false
+    let current_id = 0u32
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let corner_index = order[oi]
+        let p = corner_pos[corner_index]
+        let same = started && spatial_v_bits_eq(prev, p)
+        if !same {
+            points.push(p)
+            current_id = (points.len() - 1u64).to_u32()
+            prev = p
+            started = true
+        }
+        corner_id[corner_index] = current_id
+        oi += 1u64
+    }
+    let faces = Vec.new<[u32; 3]>()
+    let slivers = Vec.new<[u32; 2]>()
+    let ti: u64 = 0u64
+    while ti < tris.len() {
+        let a = corner_id[ti * 3u64]
+        let b = corner_id[ti * 3u64 + 1u64]
+        let c = corner_id[ti * 3u64 + 2u64]
+        if a != b && b != c && c != a {
+            faces.push([a, b, c])
+        } else {
+            let other = if a == b { c } else { b }
+            let lo = if a < other { a } else { other }
+            let hi = if a < other { other } else { a }
+            let listed = false
+            let si: u64 = 0u64
+            while si < slivers.len() {
+                if slivers[si][0u64] == lo && slivers[si][1u64] == hi {
+                    listed = true
+                }
+                si += 1u64
+            }
+            if !listed {
+                slivers.push([lo, hi])
+            }
+        }
+        ti += 1u64
+    }
+    if faces.len() == 0u64 && slivers.len() == 0u64 {
+        fail err_invalid("no measurable surface")
+    }
+    if points.len() == 0u64 {
+        fail err_invalid("no measurable surface")
+    }
+    let bmin = points[0u64]
+    let bmax = points[0u64]
+    let mn = bmin
+    let mx = bmax
+    let bi: u64 = 1u64
+    while bi < points.len() {
+        mn = spatial_v_min(mn, points[bi])
+        mx = spatial_v_max(mx, points[bi])
+        bi += 1u64
+    }
+    let ext = spatial_v_sub(mx, mn)
+    let extent = spatial_fmax(std.f64.abs(ext.x), spatial_fmax(std.f64.abs(ext.y), std.f64.abs(ext.z)))
+    let scale = spatial_fmax(
+        spatial_fmax(std.f64.abs(mn.x), spatial_fmax(std.f64.abs(mn.y), std.f64.abs(mn.z))),
+        spatial_fmax(std.f64.abs(mx.x), spatial_fmax(std.f64.abs(mx.y), std.f64.abs(mx.z))),
+    )
+    let area_faces = Vec.new<[u32; 3]>()
+    let area_mins = Vec.new<spatial_v>()
+    let area_maxs = Vec.new<spatial_v>()
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let pa = points[face[0u64].to_u64()]
+        let pb = points[face[1u64].to_u64()]
+        let pc = points[face[2u64].to_u64()]
+        if spatial_has_area(pa, pb, pc) {
+            area_faces.push(face)
+            let tri = spatial_tri { a: pa, b: pb, c: pc }
+            area_mins.push(spatial_tri_min(tri))
+            area_maxs.push(spatial_tri_max(tri))
+        }
+        fi += 1u64
+    }
+    let dist_faces = Vec.with_capacity<[u32; 3]>(faces.len() + slivers.len())
+    let dist_mins = Vec.with_capacity<spatial_v>(faces.len() + slivers.len())
+    let dist_maxs = Vec.with_capacity<spatial_v>(faces.len() + slivers.len())
+    let di: u64 = 0u64
+    while di < faces.len() {
+        let face = faces[di]
+        dist_faces.push(face)
+        let tri = spatial_tri {
+            a: points[face[0u64].to_u64()],
+            b: points[face[1u64].to_u64()],
+            c: points[face[2u64].to_u64()],
+        }
+        dist_mins.push(spatial_tri_min(tri))
+        dist_maxs.push(spatial_tri_max(tri))
+        di += 1u64
+    }
+    let sl: u64 = 0u64
+    while sl < slivers.len() {
+        let s = slivers[sl]
+        let face = [s[0u64], s[1u64], s[1u64]]
+        dist_faces.push(face)
+        let tri = spatial_tri {
+            a: points[face[0u64].to_u64()],
+            b: points[face[1u64].to_u64()],
+            c: points[face[2u64].to_u64()],
+        }
+        dist_mins.push(spatial_tri_min(tri))
+        dist_maxs.push(spatial_tri_max(tri))
+        sl += 1u64
+    }
+    let closed = spatial_encloses(points, faces, scale)
+    spatial_solid {
+        points: points,
+        faces: faces,
+        area_faces: area_faces,
+        area_mins: area_mins,
+        area_maxs: area_maxs,
+        slivers: slivers,
+        dist_faces: dist_faces,
+        dist_mins: dist_mins,
+        dist_maxs: dist_maxs,
+        closed: closed,
+        bmin: mn,
+        bmax: mx,
+        extent: extent,
+    }
+}
+
+priv fn spatial_solid_tri(s: spatial_solid, face: [u32; 3]) -> spatial_tri {
+    spatial_tri {
+        a: s.points[face[0u64].to_u64()],
+        b: s.points[face[1u64].to_u64()],
+        c: s.points[face[2u64].to_u64()],
+    }
+}
+
+priv fn spatial_solid_tri_at(s: spatial_solid, index: u64) -> spatial_tri {
+    spatial_solid_tri(s, s.faces[index])
+}
+
+priv fn spatial_area_tri_at(s: spatial_solid, index: u64) -> spatial_tri {
+    spatial_solid_tri(s, s.area_faces[index])
+}
+
+priv fn spatial_dist_tri_at(s: spatial_solid, index: u64) -> spatial_tri {
+    spatial_solid_tri(s, s.dist_faces[index])
+}
+
+priv fn spatial_bounds_overlap(a: spatial_solid, b: spatial_solid) -> bool {
+    spatial_box_touch(a.bmin, a.bmax, b.bmin, b.bmax)
+}
+
+priv fn spatial_nearest_dist(s: spatial_solid, p: spatial_v) -> f64 {
+    let best = std.f64.INFINITY
+    let i: u64 = 0u64
+    while i < s.area_faces.len() {
+        let tri = spatial_area_tri_at(s, i)
+        let q = spatial_point_on_triangle(p, tri.a, tri.b, tri.c)
+        let d = spatial_v_distance(p, q)
+        if d < best {
+            best = d
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn spatial_direction(i: u64) -> spatial_v {
+    if i == 0u64 {
+        spatial_vv(0.5377291f64, 0.2916137f64, 0.7910843f64)
+    } else if i == 1u64 {
+        spatial_vv(-0.6133529f64, 0.7412031f64, 0.2729117f64)
+    } else if i == 2u64 {
+        spatial_vv(0.3035471f64, -0.8672193f64, 0.3948729f64)
+    } else if i == 3u64 {
+        spatial_vv(-0.2231067f64, -0.4127391f64, -0.8831029f64)
+    } else if i == 4u64 {
+        spatial_vv(0.8810943f64, 0.1273519f64, -0.4554721f64)
+    } else if i == 5u64 {
+        spatial_vv(-0.7079153f64, -0.3182977f64, 0.6305179f64)
+    } else {
+        spatial_vv(0.1361729f64, 0.6557381f64, -0.7426013f64)
+    }
+}
+
+priv fn spatial_crossings(s: spatial_solid, origin: spatial_v, dir: spatial_v) -> (u64, bool) {
+    let count = 0u64
+    let clean = true
+    let start = spatial_BORDER * (1.0f64 + spatial_v_distance(s.bmin, s.bmax))
+    let i: u64 = 0u64
+    while i < s.area_faces.len() {
+        let tri = spatial_area_tri_at(s, i)
+        let hit = spatial_ray_plane(origin, dir, tri)
+        if hit is .Some(hv) {
+            let t = hv.0
+            let u = hv.1
+            let v = hv.2
+            let inside = spatial_min3(u, v, 1.0f64 - u - v)
+            if !(inside < -spatial_BORDER || t < -start) {
+                if inside <= spatial_BORDER || t <= start {
+                    clean = false
+                }
+                if inside >= 0.0f64 && t >= 0.0f64 {
+                    count += 1u64
+                }
+            }
+        } else {
+            clean = false
+        }
+        i += 1u64
+    }
+    (count, clean)
+}
+
+priv fn spatial_contains(s: spatial_solid, p: spatial_v) -> bool {
+    if !(p.x >= s.bmin.x && p.x <= s.bmax.x
+        && p.y >= s.bmin.y && p.y <= s.bmax.y
+        && p.z >= s.bmin.z && p.z <= s.bmax.z) {
+        return false
+    }
+    let trusted0 = 0u64
+    let trusted1 = 0u64
+    let doubtful0 = 0u64
+    let doubtful1 = 0u64
+    let t0 = trusted0
+    let t1 = trusted1
+    let d0 = doubtful0
+    let d1 = doubtful1
+    let i: u64 = 0u64
+    while i < 7u64 && t0 + t1 < 3u64 {
+        let dir = spatial_direction(i)
+        let result = spatial_crossings(s, p, dir)
+        let count = result.0
+        let clean = result.1
+        let odd = count % 2u64
+        if clean {
+            if odd == 0u64 {
+                t0 += 1u64
+            } else {
+                t1 += 1u64
+            }
+        } else {
+            if odd == 0u64 {
+                d0 += 1u64
+            } else {
+                d1 += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if t0 + t1 > 0u64 {
+        t1 > t0
+    } else {
+        d1 > d0
+    }
+}
+
+priv fn spatial_interior_depth(s: spatial_solid, p: spatial_v) -> Option<f64> {
+    if !s.closed {
+        return .None
+    }
+    if !(p.x >= s.bmin.x && p.x <= s.bmax.x
+        && p.y >= s.bmin.y && p.y <= s.bmax.y
+        && p.z >= s.bmin.z && p.z <= s.bmax.z) {
+        return .None
+    }
+    if !spatial_contains(s, p) {
+        return .None
+    }
+    let depth = spatial_nearest_dist(s, p)
+    if depth > 0.0f64 {
+        .Some(depth)
+    } else {
+        .None
+    }
+}
+
+priv fn spatial_project_solid(s: spatial_solid, n: spatial_v) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    let i: u64 = 0u64
+    while i < s.points.len() {
+        let d = spatial_v_dot(s.points[i], n)
+        if d < lo { lo = d }
+        if d > hi { hi = d }
+        i += 1u64
+    }
+    (lo, hi)
+}
+
+priv fn spatial_convex_depth_dir(
+    s: spatial_solid,
+    t: spatial_solid,
+    depth_in: f64,
+) -> Option<f64> {
+    let depth = depth_in
+    let i: u64 = 0u64
+    while i < s.faces.len() {
+        let tri = spatial_solid_tri_at(s, i)
+        let n_res = spatial_try_normalize(spatial_tri_normal(tri))
+        let .Some(n) = n_res else {
+            return .None
+        }
+        let sh = spatial_project_solid(s, n)
+        let lo = sh.0
+        let hi = sh.1
+        let d = spatial_v_dot(tri.a, n)
+        let eps = 64.0f64 * spatial_F64_EPS * (std.f64.abs(lo) + std.f64.abs(hi) + hi - lo)
+        let mid = d - lo > eps && hi - d > eps
+        if hi - lo <= eps || mid {
+            return .None
+        }
+        let th = spatial_project_solid(t, n)
+        let l = th.0
+        let h = th.1
+        let c1 = hi - l
+        let c2 = h - lo
+        depth = spatial_fmin(depth, spatial_fmin(c1, c2))
+        i += 1u64
+    }
+    .Some(depth)
+}
+
+priv fn spatial_convex_depth(a: spatial_solid, b: spatial_solid) -> Option<f64> {
+    if !a.closed || !b.closed {
+        return .None
+    }
+    let fa = a.faces.len()
+    let fb = b.faces.len()
+    let max_faces = if fa > fb { fa } else { fb }
+    if max_faces > 64u64 {
+        return .None
+    }
+    let d1 = spatial_convex_depth_dir(a, b, std.f64.INFINITY)
+    let .Some(depth1) = d1 else {
+        return .None
+    }
+    let d2 = spatial_convex_depth_dir(b, a, depth1)
+    let .Some(depth2) = d2 else {
+        return .None
+    }
+    let depth = depth2
+    let ia: u64 = 0u64
+    while ia < a.faces.len() {
+        let ta = spatial_solid_tri_at(a, ia)
+        let ea: u64 = 0u64
+        while ea < 3u64 {
+            let p = spatial_tri_corner(ta, ea)
+            let q = spatial_tri_corner(ta, (ea + 1u64) % 3u64)
+            let ib: u64 = 0u64
+            while ib < b.faces.len() {
+                let tb = spatial_solid_tri_at(b, ib)
+                let eb: u64 = 0u64
+                while eb < 3u64 {
+                    let x = spatial_tri_corner(tb, eb)
+                    let y = spatial_tri_corner(tb, (eb + 1u64) % 3u64)
+                    let n_res = spatial_try_normalize(spatial_v_cross(spatial_v_sub(q, p), spatial_v_sub(y, x)))
+                    if n_res is .Some(n) {
+                        let ah = spatial_project_solid(a, n)
+                        let bh = spatial_project_solid(b, n)
+                        depth = spatial_fmin(depth, spatial_fmin(ah.1 - bh.0, bh.1 - ah.0))
+                    }
+                    eb += 1u64
+                }
+                ib += 1u64
+            }
+            ea += 1u64
+        }
+        ia += 1u64
+    }
+    if depth < 0.0f64 {
+        .Some(0.0f64)
+    } else {
+        .Some(depth)
+    }
+}
+
+priv fn spatial_contained(mesh: spatial_solid, solid: spatial_solid) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let parents = Vec.with_capacity<u64>(mesh.points.len())
+    let p: u64 = 0u64
+    while p < mesh.points.len() {
+        parents.push(p)
+        p += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        let face = mesh.faces[fi]
+        spatial_join_parents(mut parents, face[0u64], face[1u64])
+        spatial_join_parents(mut parents, face[1u64], face[2u64])
+        spatial_join_parents(mut parents, face[2u64], face[0u64])
+        fi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < mesh.slivers.len() {
+        let s = mesh.slivers[si]
+        spatial_join_parents(mut parents, s[0u64], s[1u64])
+        si += 1u64
+    }
+    let i: u64 = 0u64
+    while i < mesh.points.len() {
+        if parents[i] == i {
+            let depth = spatial_interior_depth(solid, mesh.points[i])
+            if depth is .Some(d) {
+                return .Some(d)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spatial_find_crossing(a: spatial_solid, b: spatial_solid) -> Option<(spatial_v, u64, u64)> {
+    let ia: u64 = 0u64
+    while ia < a.area_faces.len() {
+        let amin = a.area_mins[ia]
+        let amax = a.area_maxs[ia]
+        let ib: u64 = 0u64
+        while ib < b.area_faces.len() {
+            if spatial_box_touch(amin, amax, b.area_mins[ib], b.area_maxs[ib]) {
+                let ta = spatial_area_tri_at(a, ia)
+                let tb = spatial_area_tri_at(b, ib)
+                let res = spatial_plain_contact(ta, tb)
+                if res is .Some(cp) {
+                    if cp.2 {
+                        let mid = spatial_v_lerp(cp.0, cp.1, 0.5f64)
+                        return .Some((mid, ia, ib))
+                    }
+                }
+            }
+            ib += 1u64
+        }
+        ia += 1u64
+    }
+    .None
+}
+
+priv fn spatial_probe_crossing(
+    p: spatial_v,
+    tri: spatial_tri,
+    solid: spatial_solid,
+    eps: f64,
+) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let v = spatial_tri_corner(tri, ci)
+        let t = 0.5f64
+        while t > spatial_F64_EPS {
+            let probe = spatial_v_lerp(p, v, t)
+            let depth_opt = spatial_interior_depth(solid, probe)
+            if depth_opt is .Some(depth) {
+                if depth > eps {
+                    return .Some(depth)
+                }
+            }
+            t *= 0.5f64
+        }
+        ci += 1u64
+    }
+    .None
+}
+
+priv fn spatial_probe_common(
+    a: spatial_solid,
+    b: spatial_solid,
+    lo: spatial_v,
+    hi: spatial_v,
+    p: spatial_v,
+    eps: f64,
+) -> Option<f64> {
+    if !(p.x > lo.x && p.x < hi.x && p.y > lo.y && p.y < hi.y && p.z > lo.z && p.z < hi.z) {
+        return .None
+    }
+    let da_opt = spatial_interior_depth(a, p)
+    let .Some(da) = da_opt else {
+        return .None
+    }
+    if !(da > eps) {
+        return .None
+    }
+    let db_opt = spatial_interior_depth(b, p)
+    let .Some(db) = db_opt else {
+        return .None
+    }
+    let depth = spatial_fmin(da, db)
+    if depth > eps {
+        .Some(depth)
+    } else {
+        .None
+    }
+}
+
+priv fn spatial_common_interior(a: spatial_solid, b: spatial_solid, eps: f64) -> Option<f64> {
+    if !a.closed || !b.closed {
+        return .None
+    }
+    let lo = spatial_v_max(a.bmin, b.bmin)
+    let hi = spatial_v_min(a.bmax, b.bmax)
+    if !(lo.x < hi.x && lo.y < hi.y && lo.z < hi.z) {
+        return .None
+    }
+    let mid = spatial_v_scale(spatial_v_add(lo, hi), 0.5f64)
+    let first = spatial_probe_common(a, b, lo, hi, mid, eps)
+    if first is .Some(depth) {
+        return .Some(depth)
+    }
+    let fi: u64 = 0u64
+    while fi < a.faces.len() {
+        let tri = spatial_solid_tri_at(a, fi)
+        let n_res = spatial_try_normalize(spatial_tri_normal(tri))
+        if n_res is .Some(n) {
+            let centre = spatial_v_scale(spatial_v_add(spatial_v_add(tri.a, tri.b), tri.c), 1.0f64 / 3.0f64)
+            let step = spatial_fmin(
+                spatial_v_distance(tri.a, tri.b),
+                spatial_fmin(spatial_v_distance(tri.b, tri.c), spatial_v_distance(tri.c, tri.a)),
+            ) * 1e-6f64
+            let inside_bounds = centre.x >= lo.x && centre.x <= hi.x
+                && centre.y >= lo.y && centre.y <= hi.y
+                && centre.z >= lo.z && centre.z <= hi.z
+            if inside_bounds && spatial_nearest_dist(b, centre) <= step {
+                while step > eps {
+                    let p1 = spatial_v_sub(centre, spatial_v_scale(n, step))
+                    let r1 = spatial_probe_common(a, b, lo, hi, p1, eps)
+                    if r1 is .Some(depth) {
+                        return .Some(depth)
+                    }
+                    let p2 = spatial_v_add(centre, spatial_v_scale(n, step))
+                    let r2 = spatial_probe_common(a, b, lo, hi, p2, eps)
+                    if r2 is .Some(depth) {
+                        return .Some(depth)
+                    }
+                    step *= 0.125f64
+                }
+            }
+        }
+        fi += 1u64
+    }
+    .None
+}
+
+priv fn spatial_witness_point(solid: spatial_solid, p: spatial_v, eps: f64) -> Option<f64> {
+    if !(p.x > solid.bmin.x && p.x < solid.bmax.x
+        && p.y > solid.bmin.y && p.y < solid.bmax.y
+        && p.z > solid.bmin.z && p.z < solid.bmax.z) {
+        return .None
+    }
+    let depth_opt = spatial_interior_depth(solid, p)
+    if depth_opt is .Some(depth) {
+        if depth > eps {
+            return .Some(depth)
+        }
+    }
+    .None
+}
+
+priv fn spatial_inside_witness(
+    mesh: spatial_solid,
+    solid: spatial_solid,
+    eps: f64,
+) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let corners = Vec.filled<bool>(mesh.points.len(), false)
+    let edges = Map.new<u64, u8>()
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        let face = mesh.faces[fi]
+        let a = mesh.points[face[0u64].to_u64()]
+        let b = mesh.points[face[1u64].to_u64()]
+        let c = mesh.points[face[2u64].to_u64()]
+        let c0 = face[0u64].to_u64()
+        if !corners[c0] {
+            corners[c0] = true
+            let r = spatial_witness_point(solid, a, eps)
+            if r is .Some(depth) {
+                return .Some(depth)
+            }
+        }
+        let c1 = face[1u64].to_u64()
+        if !corners[c1] {
+            corners[c1] = true
+            let r = spatial_witness_point(solid, b, eps)
+            if r is .Some(depth) {
+                return .Some(depth)
+            }
+        }
+        let c2 = face[2u64].to_u64()
+        if !corners[c2] {
+            corners[c2] = true
+            let r = spatial_witness_point(solid, c, eps)
+            if r is .Some(depth) {
+                return .Some(depth)
+            }
+        }
+        let centre = spatial_v_scale(spatial_v_add(spatial_v_add(a, b), c), 1.0f64 / 3.0f64)
+        let rc = spatial_witness_point(solid, centre, eps)
+        if rc is .Some(depth) {
+            return .Some(depth)
+        }
+        let mab = spatial_v_scale(spatial_v_add(a, b), 0.5f64)
+        let kab = spatial_edge_key(face[0u64], face[1u64])
+        if !edges.contains(kab) {
+            edges.insert(kab, 1u8)
+            let r = spatial_witness_point(solid, mab, eps)
+            if r is .Some(depth) {
+                return .Some(depth)
+            }
+        }
+        let mbc = spatial_v_scale(spatial_v_add(b, c), 0.5f64)
+        let kbc = spatial_edge_key(face[1u64], face[2u64])
+        if !edges.contains(kbc) {
+            edges.insert(kbc, 1u8)
+            let r = spatial_witness_point(solid, mbc, eps)
+            if r is .Some(depth) {
+                return .Some(depth)
+            }
+        }
+        let mca = spatial_v_scale(spatial_v_add(c, a), 0.5f64)
+        let kca = spatial_edge_key(face[2u64], face[0u64])
+        if !edges.contains(kca) {
+            edges.insert(kca, 1u8)
+            let r = spatial_witness_point(solid, mca, eps)
+            if r is .Some(depth) {
+                return .Some(depth)
+            }
+        }
+        fi += 1u64
+    }
+    .None
+}
+
+priv fn spatial_sliver_depth(
+    mesh: spatial_solid,
+    solid: spatial_solid,
+    eps: f64,
+) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let deepest: Option<f64> = .None
+    let si: u64 = 0u64
+    while si < mesh.slivers.len() {
+        let sl = mesh.slivers[si]
+        let p = mesh.points[sl[0u64].to_u64()]
+        let q = mesh.points[sl[1u64].to_u64()]
+        let smin = spatial_v_min(p, q)
+        let smax = spatial_v_max(p, q)
+        if spatial_box_touch(smin, smax, solid.bmin, solid.bmax) {
+            let probes = 3u64
+            let pi: u64 = 0u64
+            while pi < probes {
+                let probe = if pi == 0u64 { p } else if pi == 1u64 { q } else { spatial_v_lerp(p, q, 0.5f64) }
+                let d_opt = spatial_interior_depth(solid, probe)
+                if d_opt is .Some(depth) {
+                    if depth > eps {
+                        let replace = match deepest {
+                            .Some(found) => depth > found,
+                            .None => true,
+                        }
+                        if replace {
+                            deepest = .Some(depth)
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+        }
+        si += 1u64
+    }
+    deepest
+}
+
+priv struct spatial_contact {
+    pub signed_distance: f64
+    pub surface_distance: f64
+    pub p_a: spatial_v
+    pub p_b: spatial_v
+    pub intersects: bool
+}
+
+priv struct spatial_pair {
+    pub a: u32
+    pub b: u32
+    pub contact: spatial_contact
+}
+
+priv fn spatial_make_contact(
+    signed_distance: f64,
+    p_a: spatial_v,
+    p_b: spatial_v,
+    intersects: bool,
+) -> spatial_contact {
+    spatial_contact {
+        signed_distance: signed_distance,
+        surface_distance: spatial_v_distance(p_a, p_b),
+        p_a: p_a,
+        p_b: p_b,
+        intersects: intersects,
+    }
+}
+
+priv fn spatial_closest(a: spatial_solid, b: spatial_solid) -> (f64, spatial_v, spatial_v) {
+    let best_d = std.f64.INFINITY
+    let best_d2 = std.f64.INFINITY
+    let best_pa = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+    let best_pb = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+    let ia: u64 = 0u64
+    while ia < a.dist_faces.len() {
+        let amin = a.dist_mins[ia]
+        let amax = a.dist_maxs[ia]
+        let ib: u64 = 0u64
+        while ib < b.dist_faces.len() {
+            let lb = spatial_box_dist2(amin, amax, b.dist_mins[ib], b.dist_maxs[ib])
+            if lb <= best_d2 {
+                let ta = spatial_dist_tri_at(a, ia)
+                let tb = spatial_dist_tri_at(b, ib)
+                let res = spatial_tri_tri_distance(ta, tb)
+                let d2 = res.0 * res.0
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_d = res.0
+                    best_pa = res.1
+                    best_pb = res.2
+                }
+            }
+            ib += 1u64
+        }
+        ia += 1u64
+    }
+    (best_d, best_pa, best_pb)
+}
+
+priv fn spatial_measure(a: spatial_solid, b: spatial_solid) -> spatial_contact {
+    let closest = spatial_closest(a, b)
+    let best_d = closest.0
+    let on_a = closest.1
+    let on_b = closest.2
+    if !std.f64.is_finite(best_d) {
+        return spatial_make_contact(best_d, spatial_vv(0.0f64, 0.0f64, 0.0f64), spatial_vv(0.0f64, 0.0f64, 0.0f64), false)
+    }
+    let extent = spatial_fmax(a.extent, b.extent)
+    let eps = 64.0f64 * spatial_F64_EPS * extent
+    let gap = if best_d <= eps { 0.0f64 } else { best_d }
+    let separate = spatial_make_contact(gap, on_a, on_b, false)
+    if !spatial_bounds_overlap(a, b) {
+        return separate
+    }
+    let convex = spatial_convex_depth(a, b)
+    if convex is .Some(depth) {
+        if depth > eps {
+            return spatial_make_contact(-depth, on_a, on_b, true)
+        }
+        return separate
+    }
+    if gap > 0.0f64 {
+        let contained_a = spatial_contained(a, b)
+        if contained_a is .Some(depth) {
+            return spatial_make_contact(-depth, on_a, on_b, true)
+        }
+        let contained_b = spatial_contained(b, a)
+        if contained_b is .Some(depth) {
+            return spatial_make_contact(-depth, on_a, on_b, true)
+        }
+        return separate
+    }
+    let crossing = spatial_find_crossing(a, b)
+    if crossing is .Some(crossing_info) {
+        let p = crossing_info.0
+        let ia = crossing_info.1
+        let ib = crossing_info.2
+        let ta = spatial_area_tri_at(a, ia)
+        let tb = spatial_area_tri_at(b, ib)
+        let d1 = spatial_probe_crossing(p, ta, b, eps)
+        if d1 is .Some(depth) {
+            return spatial_make_contact(-depth, p, p, true)
+        }
+        let d2 = spatial_probe_crossing(p, tb, a, eps)
+        if d2 is .Some(depth) {
+            return spatial_make_contact(-depth, p, p, true)
+        }
+    }
+    let common = spatial_common_interior(a, b, eps)
+    if common is .Some(depth) {
+        return spatial_make_contact(-depth, on_a, on_b, true)
+    }
+    if crossing is .Some(crossing_info) {
+        let p = crossing_info.0
+        return spatial_make_contact(0.0f64, p, p, true)
+    }
+    let sd1 = spatial_sliver_depth(a, b, eps)
+    if sd1 is .Some(depth) {
+        return spatial_make_contact(-depth, on_a, on_b, true)
+    }
+    let sd2 = spatial_sliver_depth(b, a, eps)
+    if sd2 is .Some(depth) {
+        return spatial_make_contact(-depth, on_a, on_b, true)
+    }
+    let iw1 = spatial_inside_witness(a, b, eps)
+    if iw1 is .Some(depth) {
+        return spatial_make_contact(-depth, on_a, on_b, true)
+    }
+    let iw2 = spatial_inside_witness(b, a, eps)
+    if iw2 is .Some(depth) {
+        return spatial_make_contact(-depth, on_a, on_b, true)
+    }
+    separate
+}
+
+priv fn spatial_to_ba_clearance(c: spatial_contact) -> BaClearance {
+    BaClearance {
+        signed_distance: c.signed_distance,
+        surface_distance: c.surface_distance,
+        p_a: [c.p_a.x, c.p_a.y, c.p_a.z],
+        p_b: [c.p_b.x, c.p_b.y, c.p_b.z],
+        intersects: if c.intersects { 1u32 } else { 0u32 },
+    }
+}
+
+priv fn spatial_mat4_finite(m: Mat4) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(m.m[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn spatial_mat4_det(m: Mat4) -> f32 {
+    let a00 = m.m[0u64]
+    let a10 = m.m[1u64]
+    let a20 = m.m[2u64]
+    let a01 = m.m[4u64]
+    let a11 = m.m[5u64]
+    let a21 = m.m[6u64]
+    let a02 = m.m[8u64]
+    let a12 = m.m[9u64]
+    let a22 = m.m[10u64]
+    a00 * (a11 * a22 - a12 * a21)
+        - a01 * (a10 * a22 - a12 * a20)
+        + a02 * (a10 * a21 - a11 * a20)
+}
+
+priv fn spatial_world_geometry(st: SceneState, id: u32) -> spatial_geometry fails { FfiError } {
+    let resolved = st.resolve_mesh_obj(id)?
+    let oi = resolved.0
+    let mi = resolved.1
+    let wm = st.world_matrix(id)?
+    if !spatial_mat4_finite(wm) {
+        fail err_engine("non-finite transform")
+    }
+    let det = spatial_mat4_det(wm)
+    let nverts = st.meshes[mi].positions.len()
+    let points = Vec.with_capacity<spatial_v>(nverts)
+    let i: u64 = 0u64
+    while i < nverts {
+        let wp = wm.transform_point(Vec3.from_arr(st.meshes[mi].positions[i]))
+        points.push(spatial_vv(wp.x.to_f64(), wp.y.to_f64(), wp.z.to_f64()))
+        i += 1u64
+    }
+    let nidx = st.meshes[mi].indices.len()
+    if (nidx % 3u64) != 0u64 {
+        fail err_invalid("bad mesh indices")
+    }
+    let nfaces = nidx / 3u64
+    let tris = Vec.with_capacity<[u32; 3]>(nfaces)
+    let f: u64 = 0u64
+    while f < nfaces {
+        let a = st.meshes[mi].indices[f * 3u64]
+        let b = st.meshes[mi].indices[f * 3u64 + 1u64]
+        let c = st.meshes[mi].indices[f * 3u64 + 2u64]
+        if a.to_u64() >= nverts || b.to_u64() >= nverts || c.to_u64() >= nverts {
+            fail err_invalid("bad mesh indices")
+        }
+        if det < 0.0f32 {
+            tris.push([a, c, b])
+        } else {
+            tris.push([a, b, c])
+        }
+        f += 1u64
+    }
+    let _ = oi
+    spatial_geometry { points: points, tris: tris }
+}
+
+priv fn spatial_selection(st: SceneState, ids: [u32]) -> Vec<u32> fails { FfiError } {
+    let out = Vec.new<u32>()
+    if ids.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < st.objects.len() {
+            let kind = st.objects[i].kind
+            let hidden = st.objects[i].hidden_viewport || st.objects[i].hidden_render
+            if kind == BA_OBJ_MESH && !hidden {
+                out.push(st.objects[i].id)
+            }
+            i += 1u64
+        }
+        return out
+    }
+    let k: u64 = 0u64
+    while k < ids.len() {
+        let id = ids[k]
+        let duplicate = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j] == id {
+                duplicate = true
+            }
+            j += 1u64
+        }
+        if duplicate {
+            fail err_invalid("unknown, hidden or duplicate target")
+        }
+        let found = st.find_object_idx(id)
+        if found is .Some(oi) {
+            let kind = st.objects[oi].kind
+            let hidden = st.objects[oi].hidden_viewport || st.objects[oi].hidden_render
+            if kind != BA_OBJ_MESH || hidden {
+                fail err_invalid("unknown, hidden or duplicate target")
+            }
+        } else {
+            fail err_invalid("unknown, hidden or duplicate target")
+        }
+        out.push(id)
+        k += 1u64
+    }
+    out
+}
+
+priv fn spatial_clearance_inner(st: SceneState, a: u32, b: u32) -> spatial_contact fails { FfiError } {
+    let geoa = spatial_world_geometry(st, a)?
+    let sa = spatial_solid_build(geoa)?
+    let geob = spatial_world_geometry(st, b)?
+    let sb = spatial_solid_build(geob)?
+    spatial_measure(sa, sb)
+}
+
+priv fn spatial_compute_overlaps(st: SceneState, ids: [u32]) -> Vec<spatial_pair> fails { FfiError } {
+    let selected = spatial_selection(st, ids)?
+    let solids = Vec.with_capacity<spatial_solid>(selected.len())
+    let i: u64 = 0u64
+    while i < selected.len() {
+        let geo = spatial_world_geometry(st, selected[i])?
+        let solid = spatial_solid_build(geo)?
+        solids.push(move solid)
+        i += 1u64
+    }
+    let pairs = Vec.new<spatial_pair>()
+    let ia: u64 = 0u64
+    while ia < solids.len() {
+        let ib = ia + 1u64
+        while ib < solids.len() {
+            if spatial_bounds_overlap(solids[ia], solids[ib]) {
+                let contact = spatial_measure(solids[ia], solids[ib])
+                if contact.intersects {
+                    let pair = spatial_pair { a: selected[ia], b: selected[ib], contact: contact }
+                    pairs.push(move pair)
+                }
+            }
+            ib += 1u64
+        }
+        ia += 1u64
+    }
+    pairs
+}
+
+priv fn spatial_camera_points(st: SceneState, ids: [u32]) -> Vec<Vec3> fails { FfiError } {
+    let selected = spatial_selection(st, ids)?
+    let pts = Vec.new<Vec3>()
+    let k: u64 = 0u64
+    while k < selected.len() {
+        let id = selected[k]
+        let resolved = st.resolve_mesh_obj(id)?
+        let mi = resolved.1
+        let wm = st.world_matrix(id)?
+        if !spatial_mat4_finite(wm) {
+            fail err_engine("non-finite transform")
+        }
+        let n = st.meshes[mi].positions.len()
+        let j: u64 = 0u64
+        while j < n {
+            let wp = wm.transform_point(Vec3.from_arr(st.meshes[mi].positions[j]))
+            pts.push(wp)
+            j += 1u64
+        }
+        k += 1u64
+    }
+    if pts.len() == 0u64 {
+        fail err_invalid("empty or invalid target")
+    }
+    let i: u64 = 0u64
+    while i < pts.len() {
+        if !pts[i].is_finite() {
+            fail err_invalid("empty or invalid target")
+        }
+        i += 1u64
+    }
+    pts
+}
+
+priv fn spatial_orbit(az: f32, el: f32) -> Vec3 {
+    let sa = std.f32.sin(az)
+    let ca = std.f32.cos(az)
+    let se = std.f32.sin(el)
+    let ce = std.f32.cos(el)
+    let raw = Vec3.new(sa * ce, -ca * ce, se)
+    match raw.try_normalize() {
+        .Some(v) => v,
+        .None => raw,
+    }
+}
+
+priv fn spatial_basis(back: Vec3) -> (Vec3, Vec3) {
+    let up = if std.f32.abs(back.z) > 0.99999f32 {
+        Vec3.unit_y()
+    } else {
+        Vec3.unit_z()
+    }
+    let right = up.cross(back).normalize_or(Vec3.unit_x())
+    (right, back.cross(right))
+}
+
+priv fn spatial_points_bounds(points: [Vec3]) -> (Vec3, Vec3) {
+    let lo = Vec3.new(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let hi = Vec3.new(std.f32.MIN, std.f32.MIN, std.f32.MIN)
+    let mn = lo
+    let mx = hi
+    let i: u64 = 0u64
+    while i < points.len() {
+        mn = mn.min(points[i])
+        mx = mx.max(points[i])
+        i += 1u64
+    }
+    (mn, mx)
+}
+
+priv fn spatial_fit(
+    points: [Vec3],
+    back: Vec3,
+    fill: f32,
+    lens: f32,
+    width: f32,
+    height: f32,
+) -> BaCamera fails { FfiError } {
+    if !back.is_finite()
+        || !std.f32.is_finite(fill)
+        || fill <= 0.0f32
+        || fill > 1.0f32
+        || !std.f32.is_finite(lens)
+        || lens <= 0.0f32
+        || width <= 0.0f32
+        || height <= 0.0f32
+    {
+        fail err_invalid("invalid camera parameters")
+    }
+    let bounds = spatial_points_bounds(points)
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = lo.add(hi).scale(0.5f32)
+    let basis = spatial_basis(back)
+    let u = basis.0
+    let v = basis.1
+    let max_dim = std.f32.max(width, height)
+    let multiplier = 2.0f32 * lens * max_dim / (36.0f32 * fill)
+    let min_depth = hi.sub(lo).length() * std.f32.sqrt(std.f32.EPSILON)
+    let distance = 0.0f32
+    let i: u64 = 0u64
+    while i < points.len() {
+        let q = points[i].sub(center)
+        let ex = std.f32.abs(q.dot(u)) / width
+        let ey = std.f32.abs(q.dot(v)) / height
+        let extent = std.f32.max(ex, ey)
+        let candidate = q.dot(back) + std.f32.max(extent * multiplier, min_depth)
+        distance = std.f32.max(distance, candidate)
+        i += 1u64
+    }
+    let eye = center.add(back.scale(distance))
+    if !eye.is_finite() || (eye.x == center.x && eye.y == center.y && eye.z == center.z) {
+        fail err_invalid("unrepresentable camera")
+    }
+    BaCamera {
+        eye: [eye.x, eye.y, eye.z],
+        target: [center.x, center.y, center.z],
+        lens_mm: lens,
+        focus_m: 0.0f32,
+        fstop: 0.0f32,
+        shutter: 0.0f32,
+        shutter_open: 0.0f32,
+        shutter_close: 0.0f32,
+        continuous: 0u32,
+    }
+}
+
+priv fn spatial_find_mesh_id(st: SceneState, name: str) -> u32 fails { FfiError } {
+    if st.is_engine {
+        let i: u64 = 0u64
+        while i < st.objects.len() {
+            if st.objects[i].name == name {
+                if st.objects[i].kind == BA_OBJ_MESH {
+                    return st.objects[i].id
+                }
+                fail err_invalid("'$name' is not a mesh, which this call needs | fix: pass the name of a mesh object")
+            }
+            i += 1u64
+        }
+        let names = Vec.new<str>()
+        let j: u64 = 0u64
+        while j < st.objects.len() {
+            names.push(st.objects[j].name.clone())
+            j += 1u64
+        }
+        fail unknown_name("object", name, names.view_of())
+    }
+    let i: u64 = 0u64
+    while i < st.objects.len() {
+        let hidden = st.objects[i].hidden_viewport || st.objects[i].hidden_render
+        if st.objects[i].kind == BA_OBJ_MESH && !hidden && st.objects[i].name == name {
+            return st.objects[i].id
+        }
+        i += 1u64
+    }
+    let names = Vec.new<str>()
+    let j: u64 = 0u64
+    while j < st.objects.len() {
+        let hidden = st.objects[j].hidden_viewport || st.objects[j].hidden_render
+        if st.objects[j].kind == BA_OBJ_MESH && !hidden {
+            names.push(st.objects[j].name.clone())
+        }
+        j += 1u64
+    }
+    fail unknown_name("mesh", name, names.view_of())
+}
+
+priv fn spatial_ba_segment_key_eq(a: [u64; 6], b: [u64; 6]) -> bool {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn spatial_section_inner(
+    st: SceneState,
+    mesh: u32,
+    origin: spatial_v,
+    normal_in: spatial_v,
+) -> Vec<BaSegment> fails { FfiError } {
+    let normal_opt = spatial_try_normalize(normal_in)
+    let .Some(normal) = normal_opt else {
+        fail err_invalid("invalid section plane")
+    }
+    if !spatial_v_is_finite(origin) {
+        fail err_invalid("invalid section plane")
+    }
+    let geo = spatial_world_geometry(st, mesh)?
+    let positions = geo.points
+    let tris = geo.tris
+    let segments = Vec.new<BaSegment>()
+    let seen = Vec.new<[u64; 6]>()
+    let fi: u64 = 0u64
+    while fi < tris.len() {
+        let face = tris[fi]
+        let pa = positions[face[0u64].to_u64()]
+        let pb = positions[face[1u64].to_u64()]
+        let pc = positions[face[2u64].to_u64()]
+        let s0 = spatial_v_dot(spatial_v_sub(pa, origin), normal)
+        let s1 = spatial_v_dot(spatial_v_sub(pb, origin), normal)
+        let s2 = spatial_v_dot(spatial_v_sub(pc, origin), normal)
+        if !(s0 == 0.0f64 && s1 == 0.0f64 && s2 == 0.0f64) {
+            let ends_count = 0u64
+            let e0 = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+            let e1 = spatial_vv(0.0f64, 0.0f64, 0.0f64)
+            let edge: u64 = 0u64
+            while edge < 3u64 {
+                let i = edge
+                let j = (edge + 1u64) % 3u64
+                let si = if i == 0u64 { s0 } else if i == 1u64 { s1 } else { s2 }
+                let sj = if j == 0u64 { s0 } else if j == 1u64 { s1 } else { s2 }
+                let pi = if i == 0u64 { pa } else if i == 1u64 { pb } else { pc }
+                let pj = if j == 0u64 { pa } else if j == 1u64 { pb } else { pc }
+                let fid_i = face[i]
+                let fid_j = face[j]
+                if si == 0.0f64 {
+                    if ends_count == 0u64 {
+                        e0 = pi
+                    } else if ends_count == 1u64 {
+                        e1 = pi
+                    }
+                    ends_count += 1u64
+                }
+                if si * sj < 0.0f64 {
+                    let s_a = if fid_i < fid_j { si } else { sj }
+                    let s_b = if fid_i < fid_j { sj } else { si }
+                    let p_u = if fid_i < fid_j { pi } else { pj }
+                    let p_v = if fid_i < fid_j { pj } else { pi }
+                    let point = spatial_v_lerp(p_u, p_v, s_a / (s_a - s_b))
+                    if ends_count == 0u64 {
+                        e0 = point
+                    } else if ends_count == 1u64 {
+                        e1 = point
+                    }
+                    ends_count += 1u64
+                }
+                edge += 1u64
+            }
+            if ends_count == 2u64 && !spatial_v_eq(e0, e1) {
+                let swap = spatial_v_bits_gt(e0, e1)
+                let a0 = std.f64.to_bits(e0.x)
+                let a1 = std.f64.to_bits(e0.y)
+                let a2 = std.f64.to_bits(e0.z)
+                let b0 = std.f64.to_bits(e1.x)
+                let b1 = std.f64.to_bits(e1.y)
+                let b2 = std.f64.to_bits(e1.z)
+                let key: [u64; 6] = if swap {
+                    [b0, b1, b2, a0, a1, a2]
+                } else {
+                    [a0, a1, a2, b0, b1, b2]
+                }
+                let duplicate = false
+                let ki: u64 = 0u64
+                while ki < seen.len() {
+                    if spatial_ba_segment_key_eq(seen[ki], key) {
+                        duplicate = true
+                    }
+                    ki += 1u64
+                }
+                if !duplicate {
+                    seen.push(key)
+                    segments.push(BaSegment {
+                        a: [e0.x, e0.y, e0.z],
+                        b: [e1.x, e1.y, e1.z],
+                    })
+                }
+            }
+        }
+        fi += 1u64
+    }
+    segments
+}
+
+// ---------------------------------------------------------------------------
+// C ABI implementation entry points
+// ---------------------------------------------------------------------------
+
+pub fn impl_ba_scene_find_mesh(scene: u64, name: u64, id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let name_text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try spatial_find_mesh_id(st, name_text)
+    scene_put(s_idx, s_bid, move st)
+    let found = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(id, found)?
+}
+
+pub fn impl_ba_camera_fit(scene: u64, ids: u64, count: u64, width: u32, height: u32, azimuth: f32, elevation: f32, fill: f32, lens_mm: f32, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let id_list = read_u32_slice(ids, count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try spatial_camera_points(st, id_list.view_of())
+    scene_put(s_idx, s_bid, move st)
+    let pts = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let back = spatial_orbit(azimuth, elevation)
+    let cam = spatial_fit(pts.view_of(), back, fill, lens_mm, width.to_f32(), height.to_f32())?
+    write_BaCamera(out, cam)?
+}
+
+pub fn impl_ba_camera_project(camera: u64, width: u32, height: u32, input: u64, inverse: u32, out: u64) needs { std.Unsafe } fails { FfiError } {
+    let c = read_BaCamera(camera)?
+    let p_arr = read_f32_3(input)?
+    let p = Vec3.from_arr(p_arr)
+    let eye = Vec3.from_arr(c.eye)
+    let target = Vec3.from_arr(c.target)
+    let dir = eye.sub(target)
+    let back_opt = dir.try_normalize()
+    let .Some(back) = back_opt else {
+        fail err_invalid("camera direction")
+    }
+    let basis = spatial_basis(back)
+    let u = basis.0
+    let v = basis.1
+    let max_dim = std.f32.max(width.to_f32(), height.to_f32())
+    let f = c.lens_mm * max_dim / 36.0f32
+    if width == 0u32 || height == 0u32 || f <= 0.0f32 || !std.f32.is_finite(f) || inverse > 1u32 {
+        fail err_invalid("invalid lens or dimensions")
+    }
+    let x = width.to_f32() * 0.5f32
+    let y = height.to_f32() * 0.5f32
+    let q = if inverse == 1u32 {
+        let offset = u.scale((p.x - x) / f)
+            .add(v.scale((y - p.y) / f))
+            .sub(back)
+        eye.add(offset.scale(p.z))
+    } else {
+        let rel = p.sub(eye)
+        let z = -rel.dot(back)
+        Vec3.new(
+            x + rel.dot(u) * f / z,
+            y - rel.dot(v) * f / z,
+            z,
+        )
+    }
+    if !q.is_finite() {
+        fail err_invalid("invalid projection")
+    }
+    write_out_f32_3(out, [q.x, q.y, q.z])?
+}
+
+pub fn impl_ba_spatial_clearance_exact(scene: u64, a: u32, b: u32, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try spatial_clearance_inner(st, a, b)
+    scene_put(s_idx, s_bid, move st)
+    let contact = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_BaClearance(out, spatial_to_ba_clearance(contact))?
+}
+
+pub fn impl_ba_spatial_overlaps(scene: u64, ids: u64, count: u64, out: u64, capacity: u64, required: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let id_list = read_u32_slice(ids, count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try spatial_compute_overlaps(st, id_list.view_of())
+    scene_put(s_idx, s_bid, move st)
+    let pairs = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u64(required, pairs.len())?
+    if out == 0u64 && capacity == 0u64 {
+        return
+    }
+    if capacity < pairs.len() {
+        fail err_too_small("result grew; resize and retry")
+    }
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let contact = BaClearance {
+            signed_distance: pairs[i].contact.signed_distance,
+            surface_distance: pairs[i].contact.surface_distance,
+            p_a: [
+                pairs[i].contact.p_a.x,
+                pairs[i].contact.p_a.y,
+                pairs[i].contact.p_a.z,
+            ],
+            p_b: [
+                pairs[i].contact.p_b.x,
+                pairs[i].contact.p_b.y,
+                pairs[i].contact.p_b.z,
+            ],
+            intersects: if pairs[i].contact.intersects { 1u32 } else { 0u32 },
+        }
+        let ov = BaOverlap {
+            a: pairs[i].a,
+            b: pairs[i].b,
+            contact: contact,
+        }
+        write_BaOverlap(out + i * 80u64, ov)?
+        i += 1u64
+    }
+}
+
+pub fn impl_ba_spatial_section(scene: u64, mesh: u32, origin: u64, normal: u64, out: u64, capacity: u64, required: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let o_arr = read_f64_3(origin)?
+    let n_arr = read_f64_3(normal)?
+    let origin_v = spatial_vv(o_arr[0u64], o_arr[1u64], o_arr[2u64])
+    let normal_v = spatial_vv(n_arr[0u64], n_arr[1u64], n_arr[2u64])
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try spatial_section_inner(st, mesh, origin_v, normal_v)
+    scene_put(s_idx, s_bid, move st)
+    let segs = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u64(required, segs.len())?
+    if out == 0u64 && capacity == 0u64 {
+        return
+    }
+    if capacity < segs.len() {
+        fail err_too_small("result grew; resize and retry")
+    }
+    let i: u64 = 0u64
+    while i < segs.len() {
+        write_BaSegment(out + i * 48u64, segs[i])?
+        i += 1u64
+    }
+}

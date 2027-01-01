@@ -1,0 +1,298 @@
+namespace ba_cloth_gpu
+
+// Standalone cloth GPU kernels: collider world motion, parity verification,
+// skinning deformation/measurement/step update and external stream packing.
+// All six use a 1D flattened invocation index over 128-wide workgroups.
+
+priv fn ka_m4_mul_s4(
+    c0: S4,
+    c1: S4,
+    c2: S4,
+    c3: S4,
+    v: S4,
+) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let s0 = s4_scale(c0, v.x)
+    let s1 = s4_scale(c1, v.y)
+    let s2 = s4_scale(c2, v.z)
+    let s3 = s4_scale(c3, v.w)
+    s4_add(s4_add(s4_add(s0, s1), s2), s3)
+}
+
+priv fn ka_param_m4_mul(v: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let c0 = p_s4(0u32)
+    let c1 = p_s4(4u32)
+    let c2 = p_s4(8u32)
+    let c3 = p_s4(12u32)
+    ka_m4_mul_s4(c0, c1, c2, c3, v)
+}
+
+priv fn ka_palette_mul(v: S4, joint: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let base = joint.mul(su(16u32))
+    let c0 = ro_s4(0u32, base)
+    let c1 = ro_s4(0u32, base.add(su(4u32)))
+    let c2 = ro_s4(0u32, base.add(su(8u32)))
+    let c3 = ro_s4(0u32, base.add(su(12u32)))
+    ka_m4_mul_s4(c0, c1, c2, c3, v)
+}
+
+priv fn ka_unit(v: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3_div_s(v, s3_len(v))
+}
+
+priv fn ka_span(a: S3, b: S3, c: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let hi = s3_max(a, s3_max(b, c))
+    let lo = s3_min(a, s3_min(b, c))
+    let d = s3_sub(hi, lo)
+    d.x.max(d.y.max(d.z))
+}
+
+priv fn ka_oct(v: S3) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let av = s3_abs(v)
+    let denom = av.x.add(av.y).add(av.z).add(sf(1e-6f32))
+    let l = l2_new(s2(v.x.div(denom), v.y.div(denom)))
+    graphics.shaders.begin_if(v.z.lt(sf(0.0f32)))
+        let p0 = l2_get(l)
+        let base = s2_sub(s2_splat(sf(1.0f32)), s2_abs(s2(p0.y, p0.x)))
+        let sx = s_select(p0.x.lt(sf(0.0f32)), sf(-1.0f32), sf(1.0f32))
+        let sy = s_select(p0.y.lt(sf(0.0f32)), sf(-1.0f32), sf(1.0f32))
+        l2_set(l, s2_mul(base, s2(sx, sy)))
+    graphics.shaders.end_if()
+    let p = l2_get(l)
+    let scaled = s2_add(s2_scale_f(p, 32767.5f32), s2_splat(sf(32768.0f32)))
+    let cl = s2_clamp(scaled, s2_splat(sf(0.0f32)), s2_splat(sf(65535.0f32)))
+    cl.x.to_uint().bit_or(cl.y.to_uint().shl(su(16u32)))
+}
+
+// ---------------------------------------------------------------------------
+// collider_world_motion
+// ---------------------------------------------------------------------------
+
+pub const PW_COLLIDER_WORLD_MOTION: u32 = 24u32
+
+pub fn prog_collider_world_motion() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(128u32)
+        graphics.shaders.return_if(id.ge(p_u(20u32)))
+        let base = id.mul(su(8u32))
+        let flags_x = p_f(16u32)
+        graphics.shaders.begin_if(flags_x.eq(sf(2.0f32)))
+            let inactive = s4(sf(0.0f32), sf(0.0f32), sf(0.0f32), sf(2.0f32))
+            rw_f_set_s4(0u32, base, inactive)
+            rw_f_set_s4(0u32, base.add(su(4u32)), inactive)
+        graphics.shaders.begin_else()
+            let pos = ro_s3(0u32, id.mul(su(4u32)))
+            let p = ka_param_m4_mul(s4_from3_w(pos, sf(1.0f32)))
+            let p_xyz = s4_xyz(p)
+            let valid = s3_all_le(s3_abs(p_xyz), s3_splat(sf(1e6f32)))
+            let next_xyz = s3_select(valid, p_xyz, s3_zero())
+            let next_w = s_select(valid, flags_x, sf(3.0f32))
+            let next = s4_from3_w(next_xyz, next_w)
+            let last = rw_f_s4(0u32, base.add(su(4u32)))
+            let reset = last.w.eq(sf(0.0f32))
+                .or(last.w.eq(sf(2.0f32)))
+                .or(last.w.mul(next.w).lt(sf(0.0f32)))
+            rw_f_set_s4(0u32, base, s4_select(reset, next, last))
+            rw_f_set_s4(0u32, base.add(su(4u32)), next)
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parity_verify
+// ---------------------------------------------------------------------------
+
+pub const PW_PARITY_VERIFY: u32 = 20u32
+
+pub fn prog_parity_verify() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(128u32)
+        graphics.shaders.return_if(id.ge(p_u(16u32)))
+        let base = id.mul(su(4u32))
+        let pos = ro_s3(0u32, base)
+        let p = s4_xyz(ka_param_m4_mul(s4_from3_w(pos, sf(1.0f32))))
+        let expected = ro_s3(1u32, base)
+        let bounded = s3_all_le(s3_abs(p), s3_splat(sf(1e6f32)))
+        let close = s3_dist(p, expected).le(sf(1e-6f32))
+        let rejected = graphics.shaders.rw_buffer_u32(0u32)
+        graphics.shaders.begin_if(bounded.and(close).not())
+            rejected.atomic_store(su(0u32), su(1u32))
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// skin_deform
+// ---------------------------------------------------------------------------
+
+pub const PW_SKIN_DEFORM: u32 = 12u32
+
+pub fn prog_skin_deform() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(128u32)
+        graphics.shaders.return_if(id.ge(p_u(8u32)))
+        let at = p_u(0u32).add(id)
+        let bbase = id.mul(su(12u32))
+        let rest = s4(
+            ro_uf(0u32, bbase),
+            ro_uf(0u32, bbase.add(su(1u32))),
+            ro_uf(0u32, bbase.add(su(2u32))),
+            ro_uf(0u32, bbase.add(su(3u32))),
+        )
+        let jx = ro_u(0u32, bbase.add(su(4u32)))
+        let jy = ro_u(0u32, bbase.add(su(5u32)))
+        let jz = ro_u(0u32, bbase.add(su(6u32)))
+        let jw = ro_u(0u32, bbase.add(su(7u32)))
+        let wbase = bbase.add(su(8u32))
+        let wx = ro_uf(0u32, wbase)
+        let wy = ro_uf(0u32, wbase.add(su(1u32)))
+        let wz = ro_uf(0u32, wbase.add(su(2u32)))
+        let ww = ro_uf(0u32, wbase.add(su(3u32)))
+        let a = ka_palette_mul(rest, jx)
+        let b = ka_palette_mul(rest, jy)
+        let c = ka_palette_mul(rest, jz)
+        let d = ka_palette_mul(rest, jw)
+        let p0 = s4_add(s4_scale(a, wx), s4_scale(b, wy))
+        let p1 = s4_add(s4_scale(c, wz), s4_scale(d, ww))
+        let p = s4_add(p0, p1)
+        let mbase = at.mul(su(8u32))
+        let last = rw_f_s4(0u32, mbase.add(su(4u32)))
+        rw_f_set_s4(0u32, mbase, last)
+        rw_f_set_s4(0u32, mbase.add(su(4u32)), s4_from3_w(s4_xyz(p), sf(0.0f32)))
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// skin_measure
+// ---------------------------------------------------------------------------
+
+pub const PW_SKIN_MEASURE: u32 = 12u32
+
+pub fn prog_skin_measure() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(128u32)
+        graphics.shaders.return_if(id.ge(p_u(2u32)))
+        let tbase = id.mul(su(4u32))
+        let cy = p_u(1u32)
+        let fx = ro_u(1u32, tbase).add(cy)
+        let fy = ro_u(1u32, tbase.add(su(1u32))).add(cy)
+        let fz = ro_u(1u32, tbase.add(su(2u32))).add(cy)
+        let abase = fx.mul(su(8u32))
+        let bbase = fy.mul(su(8u32))
+        let cbase = fz.mul(su(8u32))
+        let aa = rw_f_s4(0u32, abase)
+        let ab = rw_f_s4(0u32, abase.add(su(4u32)))
+        let ba = rw_f_s4(0u32, bbase)
+        let bb = rw_f_s4(0u32, bbase.add(su(4u32)))
+        let ca = rw_f_s4(0u32, cbase)
+        let cb = rw_f_s4(0u32, cbase.add(su(4u32)))
+        let wmax_a = aa.w.max(ab.w)
+        let wmax_b = ba.w.max(bb.w)
+        let wmax_c = ca.w.max(cb.w)
+        let wmax = wmax_a.max(wmax_b.max(wmax_c))
+        graphics.shaders.begin_if(wmax.eq(sf(3.0f32)))
+            let _ = graphics.shaders.rw_buffer_u32(0u32).atomic_max(su(0u32), su(0xffffffffu32))
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(ab.w.eq(sf(2.0f32)).not())
+                let span_a = ka_span(s4_xyz(aa), s4_xyz(ba), s4_xyz(ca))
+                let span_b = ka_span(s4_xyz(ab), s4_xyz(bb), s4_xyz(cb))
+                let size = span_a.max(span_b)
+                let da = s3_dist(s4_xyz(aa), s4_xyz(ab))
+                let db = s3_dist(s4_xyz(ba), s4_xyz(bb))
+                let dc = s3_dist(s4_xyz(ca), s4_xyz(cb))
+                let delta = da.max(db.max(dc))
+                let _ = graphics.shaders.rw_buffer_u32(0u32).atomic_max(su(0u32), size.as_uint())
+                let _ = graphics.shaders.rw_buffer_u32(0u32).atomic_max(su(1u32), delta.as_uint())
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// skin_update_steps
+// ---------------------------------------------------------------------------
+
+pub const PW_SKIN_UPDATE_STEPS: u32 = 12u32
+
+pub fn prog_skin_update_steps() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(128u32)
+        graphics.shaders.return_if(id.ge(p_u(5u32)))
+        let base = id.mul(p_u(4u32))
+        let bits = graphics.shaders.rw_buffer_u32(0u32).atomic_load(su(0u32))
+        graphics.shaders.begin_if(bits.eq(su(0xffffffffu32)))
+            rw_u_word_set(1u32, base.add(su(15u32)), sf(-1.0f32).as_uint())
+        graphics.shaders.begin_else()
+            let width = bits.as_f32()
+            let travel = graphics.shaders.rw_buffer_u32(0u32).atomic_load(su(1u32)).as_f32()
+            let band = rw_u_word(1u32, base.add(su(18u32))).as_f32()
+                .add(travel.div(p_u(3u32).to_f32()))
+            let width_out = sf(1.001f32).mul(width.add(sf(2.0f32).mul(band)))
+            rw_u_word_set(1u32, base.add(su(15u32)), width_out.as_uint())
+            rw_u_word_set(1u32, base.add(su(18u32)), band.as_uint())
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stream_main
+// ---------------------------------------------------------------------------
+
+pub const PW_STREAM_MAIN: u32 = 4u32
+
+pub fn prog_stream_main() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(128u32)
+        let n = p_u(0u32)
+        let size = p_u(1u32)
+        let i3 = id.mul(su(3u32))
+        graphics.shaders.begin_if(i3.lt(size))
+            let k = su(3u32).mul(n.add(id))
+            rw_u_word_set(0u32, k, ro_u(1u32, i3))
+            rw_u_word_set(0u32, k.add(su(1u32)), ro_u(1u32, i3.add(su(1u32))))
+            rw_u_word_set(0u32, k.add(su(2u32)), ro_u(1u32, i3.add(su(2u32))))
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(id.ge(n))
+        let p = ro_s4(0u32, id.mul(su(4u32)))
+        let p_xyz = s4_xyz(p)
+        let abs_p = s3_abs(p_xyz)
+        let bound = sf(1e7f32)
+        let in_range = abs_p.x.lt(bound).and(abs_p.y.lt(bound)).and(abs_p.z.lt(bound))
+        let bad = p.w.eq(sf(0.0f32)).not().or(in_range.not())
+        graphics.shaders.begin_if(bad)
+            let _ = graphics.shaders.rw_buffer_u32(1u32).atomic_or(su(0u32), su(1u32))
+        graphics.shaders.end_if()
+        let wbase = id.mul(su(3u32))
+        rw_u_word_set(0u32, wbase, p.x.as_uint())
+        rw_u_word_set(0u32, wbase.add(su(1u32)), p.y.as_uint())
+        rw_u_word_set(0u32, wbase.add(su(2u32)), p.z.as_uint())
+        let sum = l3_new(s3_zero())
+        let start = ro_u(0u32, id)
+        let end = ro_u(0u32, id.add(su(1u32)))
+        let t = graphics.shaders.local_u32(start)
+        graphics.shaders.begin_while(|| { t.get().lt(end) }, std.u32.MAX)
+            let ta = ro_u(0u32, t.get())
+            let tb = ro_u(0u32, t.get().add(su(1u32)))
+            let a = s3_sub(ro_s3(0u32, ta.mul(su(4u32))), p_xyz)
+            let b = s3_sub(ro_s3(0u32, tb.mul(su(4u32))), p_xyz)
+            let c = s3_cross(a, b)
+            let lc = s3_len(c)
+            graphics.shaders.begin_if(lc.gt(sf(1e-20f32)))
+                let angle = s_atan2(lc, s3_dot(a, b))
+                let inc = s3_scale(ka_unit(c), angle)
+                l3_set(sum, s3_add(l3_get(sum), inc))
+            graphics.shaders.end_if()
+            t.set(t.get().add(su(2u32)))
+        graphics.shaders.end_while()
+        graphics.shaders.begin_if(s3_len(l3_get(sum)).lt(sf(1e-20f32)))
+            l3_set(sum, s3(sf(0.0f32), sf(0.0f32), sf(1.0f32)))
+        graphics.shaders.end_if()
+        let out_idx = su(3u32).mul(n).add(size).add(id)
+        rw_u_word_set(0u32, out_idx, ka_oct(ka_unit(l3_get(sum))))
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}

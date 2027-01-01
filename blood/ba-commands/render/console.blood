@@ -1,0 +1,1621 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.console
+
+/// Lines that mean an allocation failed, so the frame is certainly incomplete.
+/// Kept as individual checks so capture parsing does not allocate a slice of markers.
+pub const MAX_MESSAGES: u64 = 20u64
+
+pub const OUT_OF_MEMORY_HINT: str = "The GPU ran out of memory during the render, so lights, shadows or geometry may be missing. Wait for other GPU jobs to finish or lower resolution, samples, shadow resolution or volume quality, then render again. Do not use this image."
+
+pub const FAILED_OUT_OF_MEMORY_HINT: str = "The GPU ran out of memory (details.free_vram_mib; other processes count). Wait for other GPU jobs to finish, lower resolution or samples, or render Cycles on the CPU (<engine> device CPU or config.cycles_device CPU)."
+
+pub const SHADOW_HINT: str = "Shadows may be missing. Increase EEVEE's Shadow Pool Size (scene.eevee.shadow_pool_size) if VRAM permits, or reduce the number of shadow-casting lights, then render again."
+
+pub const SHADOW_UPDATE_HINT: str = "Reduce the number of shadow-casting lights or moving shadow casters, then render again."
+
+pub const TOO_MANY_LIGHTS_HINT: str = "Disable or combine lights to fit EEVEE's light limit, then render again."
+
+pub const TOO_MANY_AOVS_HINT: str = "Remove unused AOVs from the view layer, then render again."
+
+pub const TOO_MANY_IRRADIANCE_GRIDS_HINT: str = "Reduce the number of irradiance volume probes and rebake indirect lighting."
+
+pub const MALFORMED_IRRADIANCE_GRID_HINT: str = "Clear and rebake the irradiance volume probes before rendering again."
+
+pub const METAL_WATCHDOG_HINT: str = "macOS Metal hit its GPU watchdog while rendering. Reduce render duration (resolution, samples, tile size) or split the animation into shorter chunks, then render again."
+
+pub const OPENIMAGEDENOISE_FALLBACK_WARNING: str = "Cycles used OPENIMAGEDENOISE for this render because OPTIX denoising requires the OPTIX backend."
+
+@derive(Copy, Eq)
+pub enum Affected {
+    Frame { frame: i64 },
+    Chunk { start: i32, end: i32, step: i32 },
+}
+
+pub fn Affected.warning(a: Affected, message: str, fix_hint: str) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    match a {
+        .Frame { frame } => {
+            put_i64(mut o, "frame", frame)
+        },
+        .Chunk { start, end, step } => {
+            put_i32(mut o, "frame_start", start)
+            put_i32(mut o, "frame_end", end)
+            put_i32(mut o, "frame_step", step)
+        },
+    }
+    put_str(mut o, "message", message)
+    put_str(mut o, "fix_hint", fix_hint)
+    o
+}
+
+@derive(Copy)
+pub struct CyclesProgress {
+    pub sample: u32,
+    pub total_samples: u32,
+    pub tile: u32,
+    pub total_tiles: u32,
+    pub percent: f64,
+}
+
+@derive(Copy, Eq)
+pub enum KernelDevice {
+    Cuda,
+    Optix,
+    Hip,
+    OneApi,
+    Metal,
+    OpenCl,
+    Cpu,
+    Unknown,
+}
+
+@derive(Copy, Eq)
+pub enum KernelCompileStage {
+    Started,
+    Finished,
+    Failed,
+    Unknown,
+}
+
+@derive(Copy)
+pub struct KernelCompileEvent {
+    pub stage: KernelCompileStage,
+    pub device: KernelDevice,
+    pub elapsed_ms: Option<f64>,
+}
+
+@derive(Copy, Eq)
+pub struct GpuMemoryInfo {
+    pub free_mib: u64,
+    pub total_mib: u64,
+}
+
+@derive(Copy, Eq)
+pub struct ConsoleCounts {
+    pub total_lines: u64,
+    pub out_of_memory: u64,
+    pub permanent_gpu_fault: u64,
+    pub metal_watchdog: u64,
+    pub degraded: u64,
+    pub cycles_progress: u64,
+    pub cycles_sample: u64,
+    pub cycles_tile: u64,
+    pub kernel_compile: u64,
+    pub shader_limit: u64,
+    pub metal_kernel_compile_status: u64,
+}
+
+pub fn ConsoleCounts.zero() -> ConsoleCounts {
+    ConsoleCounts {
+        total_lines: 0u64,
+        out_of_memory: 0u64,
+        permanent_gpu_fault: 0u64,
+        metal_watchdog: 0u64,
+        degraded: 0u64,
+        cycles_progress: 0u64,
+        cycles_sample: 0u64,
+        cycles_tile: 0u64,
+        kernel_compile: 0u64,
+        shader_limit: 0u64,
+        metal_kernel_compile_status: 0u64,
+    }
+}
+
+/// GPU / EEVEE problems found in captured render console text.
+pub struct ConsoleReport {
+    pub out_of_memory: Vec<str>,
+    pub metal_watchdog: Vec<str>,
+    pub permanent_gpu_fault: bool,
+    pub degraded: Vec<str>,
+    pub degraded_warnings: Vec<std.json.Value>,
+    pub truncated: bool,
+    pub counts: ConsoleCounts,
+    pub last_cycles_progress: Option<CyclesProgress>,
+    pub last_kernel_compile: Option<KernelCompileEvent>,
+    pub last_shader_limit: str,
+    pub last_metal_kernel_compile: str,
+}
+
+pub fn ConsoleReport.empty() -> ConsoleReport {
+    ConsoleReport {
+        out_of_memory: Vec.new<str>(),
+        metal_watchdog: Vec.new<str>(),
+        permanent_gpu_fault: false,
+        degraded: Vec.new<str>(),
+        degraded_warnings: Vec.new<std.json.Value>(),
+        truncated: false,
+        counts: ConsoleCounts.zero(),
+        last_cycles_progress: .None,
+        last_kernel_compile: .None,
+        last_shader_limit: "",
+        last_metal_kernel_compile: "",
+    }
+}
+
+pub fn ConsoleReport.new() -> ConsoleReport {
+    ConsoleReport.empty()
+}
+
+pub fn ConsoleReport.is_empty(r: ConsoleReport) -> bool {
+    r.out_of_memory.len() == 0u64
+        && r.metal_watchdog.len() == 0u64
+        && r.degraded.len() == 0u64
+}
+
+/// Deduplicate plain warnings across the command, but keep the same diagnostic
+/// in two different chunks: both ranges need review.
+pub fn ConsoleReport.read(mut r: ConsoleReport, text: str, affected: Option<Affected>) {
+    let first = r.degraded_warnings.len()
+    let n = text.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        while i < n && text.byte(i) != 10u8 {
+            i = i + 1u64
+        }
+        let raw = text[start..i]
+        let line = trim_ws(raw).clone()
+        r.read_line(line, affected, first)
+        if i >= n {
+            break
+        }
+        i = i + 1u64
+        start = i
+    }
+}
+
+pub fn ConsoleReport.read_line(
+    mut r: ConsoleReport,
+    line: str,
+    affected: Option<Affected>,
+    first: u64,
+) {
+    if line.len == 0u64 {
+        return
+    }
+    r.counts.total_lines = r.counts.total_lines + 1u64
+
+    if is_metal_kernel_compile_status(line) {
+        r.note_metal_kernel_compile(line)
+        return
+    }
+
+    match parse_cycles_progress(line) {
+        .Some(p) => {
+            r.last_cycles_progress = .Some(p)
+            r.counts.cycles_progress = r.counts.cycles_progress + 1u64
+            if p.total_samples > 0u32 {
+                r.counts.cycles_sample = r.counts.cycles_sample + 1u64
+            }
+            if p.total_tiles > 0u32 {
+                r.counts.cycles_tile = r.counts.cycles_tile + 1u64
+            }
+        },
+        .None => {},
+    }
+
+    match parse_cycles_kernel_compile(line) {
+        .Some(k) => {
+            r.last_kernel_compile = .Some(k)
+            r.counts.kernel_compile = r.counts.kernel_compile + 1u64
+        },
+        .None => {},
+    }
+
+    match parse_shader_limit(line) {
+        .Some(_) => {
+            r.last_shader_limit = line.clone()
+            r.counts.shader_limit = r.counts.shader_limit + 1u64
+        },
+        .None => {},
+    }
+
+    if line_has_oom_marker(line) {
+        r.permanent_gpu_fault = true
+        r.counts.out_of_memory = r.counts.out_of_memory + 1u64
+        push_unique_bounded(mut r.out_of_memory, line)
+        return
+    }
+
+    if is_permanent_gpu_fault_line(line) {
+        r.permanent_gpu_fault = true
+        r.counts.permanent_gpu_fault = r.counts.permanent_gpu_fault + 1u64
+        if str_contains(line, "OutOfMemory") || str_contains(line, "Insufficient Memory") {
+            r.counts.out_of_memory = r.counts.out_of_memory + 1u64
+            push_unique_bounded(mut r.out_of_memory, line)
+        }
+        return
+    }
+
+    if is_metal_watchdog_text(line) {
+        r.counts.metal_watchdog = r.counts.metal_watchdog + 1u64
+        push_unique_bounded(mut r.metal_watchdog, line)
+        return
+    }
+
+    match degradation_hint(line) {
+        .Some(hint) => {
+            r.counts.degraded = r.counts.degraded + 1u64
+            match affected {
+                .Some(scope) => {
+                    let already = degraded_has_from(r.degraded_warnings.view_of(), first, line)
+                    if !already {
+                        if r.degraded_warnings.len() < MAX_MESSAGES {
+                            let w = scope.warning(line, hint)
+                            r.degraded_warnings.push(move w)
+                        } else {
+                            r.truncated = true
+                        }
+                    }
+                },
+                .None => {},
+            }
+            push_unique_bounded(mut r.degraded, line)
+        },
+        .None => {},
+    }
+}
+
+pub fn ConsoleReport.note_metal_kernel_compile(mut r: ConsoleReport, line: str) {
+    r.counts.metal_kernel_compile_status = r.counts.metal_kernel_compile_status + 1u64
+    r.last_metal_kernel_compile = line.clone()
+    match parse_cycles_kernel_compile(line) {
+        .Some(k) => {
+            r.last_kernel_compile = .Some(k)
+            r.counts.kernel_compile = r.counts.kernel_compile + 1u64
+        },
+        .None => {},
+    }
+}
+
+/// Explicit streaming console capture. It buffers partial lines across `feed`
+/// calls and associates each completed line with the chunk/frame scope that was
+/// active when the line started.
+pub struct ConsoleCapture {
+    priv pending: str,
+    priv has_pending: bool,
+    priv pending_scope: Option<Affected>,
+    priv pending_first: u64,
+    priv cur_scope: Option<Affected>,
+    priv cur_first: u64,
+    priv chunk_has_scope: bool,
+    priv chunk_watchdog: bool,
+    priv chunk_fault: bool,
+    priv last_chunk_watchdog: bool,
+    priv last_chunk_fault: bool,
+    pub report: ConsoleReport,
+}
+
+pub fn ConsoleCapture.new() -> ConsoleCapture {
+    ConsoleCapture {
+        pending: "",
+        has_pending: false,
+        pending_scope: .None,
+        pending_first: 0u64,
+        cur_scope: .None,
+        cur_first: 0u64,
+        chunk_has_scope: false,
+        chunk_watchdog: false,
+        chunk_fault: false,
+        last_chunk_watchdog: false,
+        last_chunk_fault: false,
+        report: ConsoleReport.empty(),
+    }
+}
+
+pub fn ConsoleCapture.set_scope(mut c: ConsoleCapture, scope: Option<Affected>) {
+    if c.chunk_has_scope {
+        c.last_chunk_watchdog = c.chunk_watchdog && !c.chunk_fault
+        c.last_chunk_fault = c.chunk_fault
+        c.chunk_has_scope = false
+    }
+    c.chunk_watchdog = false
+    c.chunk_fault = false
+    c.cur_scope = scope
+    c.cur_first = c.report.degraded_warnings.len()
+    match scope {
+        .Some(s) => {
+            match s {
+                .Chunk { .. } => {
+                    c.chunk_has_scope = true
+                },
+                .Frame { .. } => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn ConsoleCapture.begin_chunk(
+    mut c: ConsoleCapture,
+    start: i32,
+    end: i32,
+    step: i32,
+) {
+    c.set_scope(.Some(Affected.Chunk { start: start, end: end, step: step }))
+}
+
+pub fn ConsoleCapture.clear_scope(mut c: ConsoleCapture) {
+    c.set_scope(.None)
+}
+
+pub fn ConsoleCapture.last_chunk_has_metal_watchdog(c: ConsoleCapture) -> bool {
+    if c.chunk_has_scope {
+        c.chunk_watchdog && !c.chunk_fault
+    } else {
+        c.last_chunk_watchdog && !c.last_chunk_fault
+    }
+}
+
+pub fn ConsoleCapture.feed(mut c: ConsoleCapture, text: str) {
+    let n = text.len
+    if n == 0u64 {
+        return
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let frag = text[start..i].clone()
+            c.append_fragment(frag)
+            c.complete_pending_line()
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let tail = text[start..n].clone()
+        c.append_fragment(tail)
+    }
+}
+
+pub fn ConsoleCapture.feed_line(mut c: ConsoleCapture, line: str) {
+    let t = trim_ws(line).clone()
+    let scope = c.cur_scope
+    let first = c.cur_first
+    c.process_trimmed_line(t, scope, first)
+}
+
+priv fn ConsoleCapture.append_fragment(mut c: ConsoleCapture, frag: str) {
+    if !c.has_pending {
+        let scope = c.cur_scope
+        let first = c.cur_first
+        c.pending = frag.clone()
+        c.pending_scope = scope
+        c.pending_first = first
+        c.has_pending = true
+    } else {
+        let combined = "${c.pending}${frag}"
+        c.pending = combined
+    }
+}
+
+priv fn ConsoleCapture.complete_pending_line(mut c: ConsoleCapture) {
+    let line_text = c.pending.clone()
+    let scope = c.pending_scope
+    let first = c.pending_first
+    c.pending = ""
+    c.has_pending = false
+    let t = trim_ws(line_text).clone()
+    c.process_trimmed_line(t, scope, first)
+}
+
+priv fn ConsoleCapture.process_trimmed_line(
+    mut c: ConsoleCapture,
+    line: str,
+    scope: Option<Affected>,
+    first: u64,
+) {
+    if line.len == 0u64 {
+        return
+    }
+    c.report.read_line(line, scope, first)
+    if line_has_oom_marker(line) || is_permanent_gpu_fault_line(line) {
+        if c.chunk_has_scope {
+            c.chunk_fault = true
+        }
+    }
+    if is_metal_watchdog_text(line) {
+        if c.chunk_has_scope {
+            c.chunk_watchdog = true
+        }
+    }
+}
+
+pub fn ConsoleCapture.finish(mut c: ConsoleCapture) -> ConsoleReport {
+    if c.has_pending {
+        let line_text = c.pending.clone()
+        let scope = c.pending_scope
+        let first = c.pending_first
+        c.pending = ""
+        c.has_pending = false
+        let t = trim_ws(line_text).clone()
+        c.process_trimmed_line(t, scope, first)
+    }
+    if c.chunk_has_scope {
+        c.last_chunk_watchdog = c.chunk_watchdog && !c.chunk_fault
+        c.last_chunk_fault = c.chunk_fault
+        c.chunk_has_scope = false
+    }
+    c.report.clone()
+}
+
+/// Explicit per-render state replacing thread-local noted warnings and denoiser counters.
+pub struct RenderConsole {
+    pub capture: ConsoleCapture,
+    pub noted_warnings: Vec<str>,
+    pub denoiser_fallback_count: u64,
+}
+
+pub fn RenderConsole.new() -> RenderConsole {
+    RenderConsole {
+        capture: ConsoleCapture.new(),
+        noted_warnings: Vec.new<str>(),
+        denoiser_fallback_count: 0u64,
+    }
+}
+
+pub fn RenderConsole.feed(mut s: RenderConsole, text: str) {
+    s.capture.feed(text)
+}
+
+pub fn RenderConsole.begin_chunk(
+    mut s: RenderConsole,
+    start: i32,
+    end: i32,
+    step: i32,
+) {
+    s.capture.begin_chunk(start, end, step)
+}
+
+pub fn RenderConsole.set_frame_scope(mut s: RenderConsole, frame: i64) {
+    s.capture.set_scope(.Some(Affected.Frame { frame: frame }))
+}
+
+pub fn RenderConsole.clear_scope(mut s: RenderConsole) {
+    s.capture.set_scope(.None)
+}
+
+pub fn RenderConsole.note_warnings(mut s: RenderConsole, warnings: [str]) {
+    let i: u64 = 0u64
+    while i < warnings.len {
+        let w = warnings[i]
+        if !vec_contains_str(s.noted_warnings.view_of(), w) {
+            let wc = w.clone()
+            s.noted_warnings.push(move wc)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn RenderConsole.note_cycles_denoiser_fallback(mut s: RenderConsole) {
+    s.denoiser_fallback_count = s.denoiser_fallback_count + 1u64
+}
+
+pub fn RenderConsole.cycles_denoiser_changes(s: RenderConsole) -> u64 {
+    s.denoiser_fallback_count
+}
+
+pub fn RenderConsole.finish(
+    mut s: RenderConsole,
+    result: Result<std.json.Value, ba_protocol.CommandError>,
+    frame: Option<i64>,
+    cancelled: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match frame {
+        .Some(f) => {
+            s.capture.set_scope(.Some(Affected.Frame { frame: f }))
+        },
+        .None => {
+            s.capture.set_scope(.None)
+        },
+    }
+    let report = s.capture.finish()
+    let noted = s.noted_warnings.clone()
+    let used_denoiser_fallback = s.denoiser_fallback_count > 0u64
+    let adjusted = attach_render_notices(result, noted.view_of(), used_denoiser_fallback)
+    apply_with_cancelled(adjusted, report, cancelled)
+}
+
+// ---------------------------------------------------------------------------
+// String / byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 11u8 || b == 12u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let n = a.len
+    let i: u64 = 0u64
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn str_contains(haystack: str, needle: str) -> bool {
+    let nn = needle.len
+    if nn == 0u64 {
+        return true
+    }
+    let hn = haystack.len
+    if hn < nn {
+        return false
+    }
+    let limit = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nn {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn str_find(haystack: str, needle: str) -> Option<u64> {
+    let nn = needle.len
+    if nn == 0u64 {
+        return .Some(0u64)
+    }
+    let hn = haystack.len
+    if hn < nn {
+        return .None
+    }
+    let limit = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nn {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn trim_ws(s: str) -> str {
+    let n = s.len
+    let a: u64 = 0u64
+    let b: u64 = n
+    while a < b && is_ws(s.byte(a)) {
+        a = a + 1u64
+    }
+    while b > a && is_ws(s.byte(b - 1u64)) {
+        b = b - 1u64
+    }
+    s[a..b]
+}
+
+pub fn vec_contains_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len {
+        if str_eq(xs[i], needle) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn put_str(mut o: std.json.Value, k: str, s: str) {
+    let v = ba_commands.jv.str_v(s)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn put_i64(mut o: std.json.Value, k: str, n: i64) {
+    let v = ba_commands.jv.i64_v(n)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn put_i32(mut o: std.json.Value, k: str, n: i32) {
+    let v = ba_commands.jv.i32_v(n)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn put_bool(mut o: std.json.Value, k: str, b: bool) {
+    let v = ba_commands.jv.bool_v(b)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn put_opt_u64(mut o: std.json.Value, k: str, v: Option<u64>) {
+    let j = ba_commands.jv.opt_u64_v(v)
+    ba_commands.jv.set(mut o, k, move j)
+}
+
+priv fn put_val(mut o: std.json.Value, k: str, val: std.json.Value) {
+    let v = val.clone()
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn arr_push_str(mut a: std.json.Value, s: str) {
+    let v = ba_commands.jv.str_v(s)
+    ba_protocol.json_arr_push(mut a, move v)
+}
+
+priv fn arr_push_val(mut a: std.json.Value, val: std.json.Value) {
+    let v = val.clone()
+    ba_protocol.json_arr_push(mut a, move v)
+}
+
+pub fn str_slice_to_json(items: [str]) -> std.json.Value {
+    let arr = ba_protocol.json_empty_arr()
+    let i: u64 = 0u64
+    while i < items.len {
+        arr_push_str(mut arr, items[i])
+        i = i + 1u64
+    }
+    arr
+}
+
+pub fn value_as_str_opt(v: std.json.Value) -> Option<str> {
+    match v.clone() {
+        .Str { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn out_is_object(out: std.json.Value) -> bool {
+    match out {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn value_as_object_or_empty(v: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => std.json.Value.Object { keys: keys, values: values },
+        _ => ba_commands.jv.obj(),
+    }
+}
+
+priv fn take_details_obj(error: ba_protocol.CommandError) -> std.json.Value {
+    let d = error.details.clone()
+    match d {
+        .Some(v) => value_as_object_or_empty(v),
+        .None => ba_commands.jv.obj(),
+    }
+}
+
+priv fn details_bool(error: ba_protocol.CommandError, key: str) -> bool {
+    let d = error.details.clone()
+    match d {
+        .Some(v) => ba_commands.jv.bool_or(v, key, false),
+        .None => false,
+    }
+}
+
+priv fn push_unique_bounded(mut bucket: Vec<str>, line: str) {
+    if bucket.len() >= MAX_MESSAGES {
+        return
+    }
+    let i: u64 = 0u64
+    while i < bucket.len() {
+        if str_eq(bucket[i], line) {
+            return
+        }
+        i = i + 1u64
+    }
+    let owned = line.clone()
+    bucket.push(move owned)
+}
+
+priv fn degraded_has_from(rows: [std.json.Value], first: u64, line: str) -> bool {
+    let n = rows.len
+    let i: u64 = first
+    while i < n {
+        match ba_commands.jv.str_at(rows[i], "message") {
+            .Some(msg) => {
+                if str_eq(msg, line) {
+                    return true
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Line classifiers and parsers
+// ---------------------------------------------------------------------------
+
+pub fn line_has_oom_marker(line: str) -> bool {
+    if str_contains(line, "out of GPU memory") {
+        return true
+    }
+    if str_contains(line, "out of memory issue") {
+        return true
+    }
+    if str_contains(line, "VK_ERROR_OUT_OF_DEVICE_MEMORY") {
+        return true
+    }
+    if str_contains(line, "VK_ERROR_OUT_OF_HOST_MEMORY") {
+        return true
+    }
+    if str_contains(line, "VK_ERROR_DEVICE_LOST") {
+        return true
+    }
+    if str_contains(line, "Unable to allocate") {
+        return true
+    }
+    if str_contains(line, "Could not allocate") {
+        return true
+    }
+    if str_contains(line, "could not be allocated") {
+        return true
+    }
+    if str_contains(line, "allocation failed") {
+        return true
+    }
+    if str_contains(line, "texture could not be created") {
+        return true
+    }
+    if str_contains(line, "Not enough memory") {
+        return true
+    }
+    if str_contains(line, "Out of memory") {
+        return true
+    }
+    false
+}
+
+/// A failed render's message names a memory failure (Cycles also says
+/// "Error: out of memory" or "System is out of GPU memory").
+pub fn is_out_of_memory(text: str) -> bool {
+    if line_has_oom_marker(text) {
+        return true
+    }
+    let low = ba_commands.jv.lower(text)
+    str_contains(low, "out of memory")
+}
+
+pub fn is_permanent_gpu_fault_line(line: str) -> bool {
+    if str_contains(line, "GPU address fault") {
+        return true
+    }
+    if str_contains(line, "gpu address fault") {
+        return true
+    }
+    if str_contains(line, "GPU restart") {
+        return true
+    }
+    if str_contains(line, "GPU has been restarted") {
+        return true
+    }
+    if str_contains(line, "permanent GPU fault") {
+        return true
+    }
+    if str_contains(line, "Permanent GPU fault") {
+        return true
+    }
+    if str_contains(line, "MTLCommandBufferStatusError") {
+        return true
+    }
+    if str_contains(line, "Command buffer execution failed") {
+        return true
+    }
+    if str_contains(line, "VK_ERROR_DEVICE_LOST") {
+        return true
+    }
+    if str_contains(line, "GPU fault") {
+        return true
+    }
+    if str_contains(line, "OutOfMemory") {
+        return true
+    }
+    if str_contains(line, "Insufficient Memory") {
+        return true
+    }
+    false
+}
+
+pub fn is_metal_watchdog_text(text: str) -> bool {
+    if str_contains(text, "watchdog") || str_contains(text, "Watchdog") {
+        return true
+    }
+    if str_contains(text, "kIOGPUErrorWatchdog") {
+        return true
+    }
+    if str_contains(text, "IOAccelCommandQueue") {
+        return true
+    }
+    if str_contains(text, "GPU timeout") || str_contains(text, "gpu timeout") {
+        return true
+    }
+    if str_contains(text, "Execution of the command buffer was aborted") {
+        return true
+    }
+    if str_contains(text, "command buffer was aborted") {
+        return true
+    }
+    if str_contains(text, "Metal GPU command buffer error") {
+        return true
+    }
+    if str_contains(text, "MTLCommandBuffer")
+        && (str_contains(text, "timeout")
+            || str_contains(text, "aborted")
+            || str_contains(text, "error"))
+    {
+        return true
+    }
+    false
+}
+
+pub fn is_metal_watchdog_line(line: str) -> bool {
+    is_metal_watchdog_text(line)
+}
+
+pub fn is_metal_kernel_compile_status(line: str) -> bool {
+    let low = ba_commands.jv.lower(line)
+    if !str_contains(low, "metal") {
+        return false
+    }
+    if str_contains(low, "kernel") && str_contains(low, "compil") {
+        return true
+    }
+    if str_contains(low, "shader") && str_contains(low, "compil") {
+        return true
+    }
+    if str_contains(low, "mtlcompiler") {
+        return true
+    }
+    false
+}
+
+pub fn is_metal_watchdog_error(error: ba_protocol.CommandError) -> bool {
+    if is_metal_watchdog_text(error.message) {
+        return true
+    }
+    details_bool(error, "metal_watchdog")
+}
+
+pub fn degradation_hint(line: str) -> Option<str> {
+    if str_contains(line, "Shadow buffer full") {
+        return .Some(SHADOW_HINT)
+    }
+    if str_contains(line, "Too many shadow updates") {
+        return .Some(SHADOW_UPDATE_HINT)
+    }
+    if str_contains(line, "Reached max shadow updates") {
+        return .Some(SHADOW_UPDATE_HINT)
+    }
+    if str_contains(line, "Too many lights") {
+        return .Some(TOO_MANY_LIGHTS_HINT)
+    }
+    if str_contains(line, "Too many AOVs") {
+        return .Some(TOO_MANY_AOVS_HINT)
+    }
+    if str_contains(line, "Too many irradiance grids") {
+        return .Some(TOO_MANY_IRRADIANCE_GRIDS_HINT)
+    }
+    if str_contains(line, "Malformed irradiance grid data") {
+        return .Some(MALFORMED_IRRADIANCE_GRID_HINT)
+    }
+    .None
+}
+
+priv fn parse_u64_prefix(s: str) -> Option<(u64, u64)> {
+    let n = s.len
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < n && is_ws(s.byte(i)) {
+        i = i + 1u64
+    }
+    let digit_start = i
+    let val: u64 = 0u64
+    while i < n && is_digit(s.byte(i)) {
+        let d = s.byte(i) - 48u8
+        if val > 1844674407370955161u64
+            || (val == 1844674407370955161u64 && d > 5u8)
+        {
+            val = std.u64.MAX
+        } else {
+            val = val * 10u64 + d.to_u64()
+        }
+        i = i + 1u64
+    }
+    if i == digit_start {
+        return .None
+    }
+    .Some((val, i))
+}
+
+priv fn parse_pair_after(line: str, marker: str) -> Option<(u64, u64)> {
+    let pos = match str_find(line, marker) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let n = line.len
+    let i: u64 = pos + marker.len
+    if i >= n {
+        return .None
+    }
+    while i < n && is_ws(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let a_parse = parse_u64_prefix(line[i..n])
+    let a = match a_parse {
+        .Some((v, used)) => {
+            i = i + used
+            v
+        },
+        .None => return .None,
+    }
+    while i < n && is_ws(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= n || line.byte(i) != 47u8 {
+        return .None
+    }
+    i = i + 1u64
+    while i < n && is_ws(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let b_parse = parse_u64_prefix(line[i..n])
+    let b = match b_parse {
+        .Some((v, _used)) => v,
+        .None => return .None,
+    }
+    .Some((a, b))
+}
+
+priv fn pair_to_u32(a: u64, b: u64) -> Option<(u32, u32)> {
+    if b == 0u64 {
+        return .None
+    }
+    let au = if a > 4294967295u64 { 4294967295u64 } else { a }
+    let bu = if b > 4294967295u64 { 4294967295u64 } else { b }
+    .Some((au.to_u32(), bu.to_u32()))
+}
+
+pub fn parse_cycles_sample(line: str) -> Option<(u32, u32)> {
+    match parse_pair_after(line, "Sample ") {
+        .Some((a, b)) => pair_to_u32(a, b),
+        .None => match parse_pair_after(line, "sample ") {
+            .Some((a, b)) => pair_to_u32(a, b),
+            .None => match parse_pair_after(line, "Rendering ") {
+                .Some((a, b)) => pair_to_u32(a, b),
+                .None => .None,
+            },
+        },
+    }
+}
+
+pub fn parse_cycles_tile(line: str) -> Option<(u32, u32)> {
+    let low = ba_commands.jv.lower(line)
+    if !str_contains(low, "tile") {
+        return .None
+    }
+    match parse_pair_after(line, "Tile ") {
+        .Some((a, b)) => pair_to_u32(a, b),
+        .None => match parse_pair_after(line, "tile ") {
+            .Some((a, b)) => pair_to_u32(a, b),
+            .None => match parse_pair_after(line, "Tiles ") {
+                .Some((a, b)) => pair_to_u32(a, b),
+                .None => match parse_pair_after(line, "Rendered ") {
+                    .Some((a, b)) => pair_to_u32(a, b),
+                    .None => match parse_pair_after(line, "Rendering ") {
+                        .Some((a, b)) => pair_to_u32(a, b),
+                        .None => .None,
+                    },
+                },
+            },
+        },
+    }
+}
+
+pub fn parse_cycles_percent(line: str) -> Option<f64> {
+    let pos = match str_find(line, "%") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let start: u64 = pos
+    while start > 0u64 {
+        let b = line.byte(start - 1u64)
+        let ok = is_digit(b) || b == 46u8 || b == 45u8 || b == 43u8
+        if !ok {
+            break
+        }
+        start = start - 1u64
+    }
+    if start == pos {
+        return .None
+    }
+    ba_commands.jv.parse_f64_opt(line[start..pos])
+}
+
+pub fn parse_cycles_progress(line: str) -> Option<CyclesProgress> {
+    let sp = parse_cycles_sample(line)
+    let tp = parse_cycles_tile(line)
+    let pc = parse_cycles_percent(line)
+    let has_s = match sp {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_t = match tp {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_s && !has_t {
+        return .None
+    }
+    let sample = match sp {
+        .Some((a, _)) => a,
+        .None => 0u32,
+    }
+    let total_samples = match sp {
+        .Some((_, b)) => b,
+        .None => 0u32,
+    }
+    let tile = match tp {
+        .Some((a, _)) => a,
+        .None => 0u32,
+    }
+    let total_tiles = match tp {
+        .Some((_, b)) => b,
+        .None => 0u32,
+    }
+    let percent = match pc {
+        .Some(x) => x,
+        .None => 0.0f64,
+    }
+    .Some(CyclesProgress {
+        sample: sample,
+        total_samples: total_samples,
+        tile: tile,
+        total_tiles: total_tiles,
+        percent: percent,
+    })
+}
+
+priv fn detect_kernel_device(low: str) -> KernelDevice {
+    if str_contains(low, "optix") {
+        return .Optix
+    }
+    if str_contains(low, "cuda") {
+        return .Cuda
+    }
+    if str_contains(low, "hip") {
+        return .Hip
+    }
+    if str_contains(low, "oneapi") {
+        return .OneApi
+    }
+    if str_contains(low, "metal") {
+        return .Metal
+    }
+    if str_contains(low, "opencl") {
+        return .OpenCl
+    }
+    if str_contains(low, "cpu") {
+        return .Cpu
+    }
+    .Unknown
+}
+
+priv fn parse_duration_ms(low: str) -> Option<f64> {
+    let pos_opt: Option<u64> = .None
+    match str_find(low, " in ") {
+        .Some(p) => {
+            pos_opt = .Some(p + 4u64)
+        },
+        .None => {
+            match str_find(low, " took ") {
+                .Some(p) => {
+                    pos_opt = .Some(p + 6u64)
+                },
+                .None => {},
+            }
+        },
+    }
+    let pos = match pos_opt {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let n = low.len
+    if pos >= n {
+        return .None
+    }
+    let rest = low[pos..n]
+    let rn = rest.len
+    let i: u64 = 0u64
+    let seen_digit = false
+    while i < rn {
+        let b = rest.byte(i)
+        if is_digit(b) || b == 46u8 {
+            if is_digit(b) {
+                seen_digit = true
+            }
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if !seen_digit {
+        return .None
+    }
+    let num_opt = ba_commands.jv.parse_f64_opt(rest[0u64..i])
+    let val = match num_opt {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let j: u64 = i
+    while j < rn && (rest.byte(j) == 32u8 || rest.byte(j) == 9u8) {
+        j = j + 1u64
+    }
+    if j + 2u64 <= rn {
+        let b0 = rest.byte(j)
+        let b1 = rest.byte(j + 1u64)
+        if b0 == 109u8 && b1 == 115u8 {
+            return .Some(val)
+        }
+        if b0 == 115u8 {
+            return .Some(val * 1000.0f64)
+        }
+    } else {
+        if j < rn && rest.byte(j) == 115u8 {
+            return .Some(val * 1000.0f64)
+        }
+    }
+    .None
+}
+
+pub fn parse_cycles_kernel_compile(line: str) -> Option<KernelCompileEvent> {
+    let low = ba_commands.jv.lower(line)
+    let is_compile = (str_contains(low, "kernel") && str_contains(low, "compil"))
+        || str_contains(low, "compiling kernel")
+        || str_contains(low, "kernel compilation")
+    if !is_compile {
+        return .None
+    }
+    let device = detect_kernel_device(low)
+    let failed = str_contains(low, "failed") || str_contains(low, "error")
+    let finished = str_contains(low, "finished")
+        || str_contains(low, "done")
+        || str_contains(low, "complete")
+        || str_contains(low, "compiled")
+    let stage = if failed {
+        KernelCompileStage.Failed
+    } else if finished {
+        KernelCompileStage.Finished
+    } else {
+        KernelCompileStage.Started
+    }
+    let elapsed_ms = parse_duration_ms(low)
+    .Some(KernelCompileEvent {
+        stage: stage,
+        device: device,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+pub fn parse_shader_limit(line: str) -> Option<str> {
+    let low = ba_commands.jv.lower(line)
+    if !str_contains(low, "shader") {
+        return .None
+    }
+    let limit_marker = str_contains(low, "limit")
+        || str_contains(low, "too many textures")
+        || str_contains(low, "too many uniforms")
+        || str_contains(low, "too many images")
+        || str_contains(low, "max textures")
+        || str_contains(low, "max uniforms")
+        || str_contains(low, "exceed")
+        || (str_contains(low, "maximum")
+            && (str_contains(low, "texture") || str_contains(low, "uniform")))
+    if limit_marker {
+        .Some(line.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn is_shader_limit_line(line: str) -> bool {
+    match parse_shader_limit(line) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error annotation and result application
+// ---------------------------------------------------------------------------
+
+/// VRAM telemetry is owned by the render backend; callers that have it pass it
+/// through `failed_out_of_memory_with_memory()`. The console capture itself
+/// does not fabricate numbers, so details carry null when no probe is attached.
+pub fn query_gpu_memory() -> Option<GpuMemoryInfo> {
+    .None
+}
+
+pub fn failed_out_of_memory(
+    error: ba_protocol.CommandError,
+    report: ConsoleReport,
+) -> ba_protocol.CommandError {
+    failed_out_of_memory_with_memory(error, report, query_gpu_memory())
+}
+
+/// A render that failed because the GPU ran out of memory: the specific hint,
+/// the console lines and the card's current memory replace the generic
+/// BLENDER_ERROR hint.
+pub fn failed_out_of_memory_with_memory(
+    error: ba_protocol.CommandError,
+    report: ConsoleReport,
+    memory: Option<GpuMemoryInfo>,
+) -> ba_protocol.CommandError {
+    let details = take_details_obj(error)
+    if error.code != ba_protocol.ErrorCode.BlenderError {
+        return error.clone()
+    }
+    if ba_commands.jv.has(details, "gpu_out_of_memory") {
+        return error.clone()
+    }
+    if !(is_out_of_memory(error.message) || report.out_of_memory.len() > 0u64) {
+        return error.clone()
+    }
+    put_bool(mut details, "gpu_out_of_memory", true)
+    let oom_json = str_slice_to_json(report.out_of_memory.view_of())
+    put_val(mut details, "gpu_messages", oom_json)
+    let free_opt: Option<u64> = match memory {
+        .Some(m) => .Some(m.free_mib),
+        .None => .None,
+    }
+    let total_opt: Option<u64> = match memory {
+        .Some(m) => .Some(m.total_mib),
+        .None => .None,
+    }
+    put_opt_u64(mut details, "free_vram_mib", free_opt)
+    put_opt_u64(mut details, "total_vram_mib", total_opt)
+    let eown = error.clone()
+    let e1 = eown.with_hint(FAILED_OUT_OF_MEMORY_HINT)
+    e1.with_details(details)
+}
+
+pub fn tag_metal_watchdog_error(
+    error: ba_protocol.CommandError,
+    messages: [str],
+) -> ba_protocol.CommandError {
+    let details = take_details_obj(error)
+    put_bool(mut details, "metal_watchdog", true)
+    let msgs_json = str_slice_to_json(messages)
+    put_val(mut details, "metal_messages", msgs_json)
+    let eown = error.clone()
+    let e1 = eown.with_hint(METAL_WATCHDOG_HINT)
+    e1.with_details(details)
+}
+
+/// Tag a failed render with `details.metal_watchdog = true` when macOS Metal
+/// reported an interactivity watchdog or collateral GPU recovery error (never
+/// overriding an OOM or permanent GPU page fault).
+pub fn failed_metal_watchdog(
+    error: ba_protocol.CommandError,
+    report: ConsoleReport,
+) -> ba_protocol.CommandError {
+    if error.code != ba_protocol.ErrorCode.BlenderError {
+        return error.clone()
+    }
+    if details_bool(error, "gpu_out_of_memory") {
+        return error.clone()
+    }
+    if report.permanent_gpu_fault {
+        return error.clone()
+    }
+    if report.out_of_memory.len() > 0u64 {
+        return error.clone()
+    }
+    if is_permanent_gpu_fault_line(error.message) {
+        return error.clone()
+    }
+    let has_watchdog = is_metal_watchdog_error(error) || report.metal_watchdog.len() > 0u64
+    if !has_watchdog {
+        return error.clone()
+    }
+    tag_metal_watchdog_error(error, report.metal_watchdog.view_of())
+}
+
+priv fn append_warning_strings(mut out: std.json.Value, lines: [str]) {
+    if lines.len == 0u64 {
+        return
+    }
+    if !out_is_object(out) {
+        return
+    }
+    let arr = ba_protocol.json_empty_arr()
+    match ba_commands.jv.get(out, "warnings") {
+        .Some(v) => {
+            let items = ba_commands.jv.items(v)
+            let i: u64 = 0u64
+            while i < items.len() {
+                arr_push_val(mut arr, items[i])
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    let j: u64 = 0u64
+    while j < lines.len {
+        arr_push_str(mut arr, lines[j])
+        j = j + 1u64
+    }
+    put_val(mut out, "warnings", arr)
+}
+
+pub fn apply(
+    result: Result<std.json.Value, ba_protocol.CommandError>,
+    report: ConsoleReport,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    apply_with_cancelled(result, report, false)
+}
+
+/// Merge a console report into a render result: degraded lines become warnings,
+/// allocation failures turn a success into a BLENDER_ERROR that still carries
+/// the result in details.
+pub fn apply_with_cancelled(
+    result: Result<std.json.Value, ba_protocol.CommandError>,
+    report: ConsoleReport,
+    cancelled: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let adjusted: Result<std.json.Value, ba_protocol.CommandError> = match result {
+        .Ok(v) => .Ok(v.clone()),
+        .Err(e) => {
+            let e1 = failed_out_of_memory(e, report)
+            let e2 = failed_metal_watchdog(e1, report)
+            .Err(e2)
+        },
+    }
+    if report.is_empty() {
+        return adjusted
+    }
+    let out = match adjusted {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if report.metal_watchdog.len() > 0u64
+        && !report.permanent_gpu_fault
+        && report.out_of_memory.len() == 0u64
+        && !cancelled
+    {
+        let first_wd = report.metal_watchdog[0u64]
+        let msg = "macOS Metal GPU command buffer error during the render: ${first_wd}"
+        let e0 = ba_protocol.CommandError.new(ba_protocol.ErrorCode.BlenderError, msg)
+        let tagged = tag_metal_watchdog_error(e0, report.metal_watchdog.view_of())
+        return .Err(tagged)
+    }
+
+    let lines = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < report.out_of_memory.len() {
+        let line = report.out_of_memory[i]
+        let msg = "Blender reported during the render: ${line}"
+        lines.push(move msg)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < report.degraded.len() {
+        let line = report.degraded[j]
+        let msg = "Blender reported during the render: ${line}"
+        lines.push(move msg)
+        j = j + 1u64
+    }
+
+    if report.degraded_warnings.len() > 0u64 {
+        let dw = ba_protocol.json_empty_arr()
+        let k: u64 = 0u64
+        while k < report.degraded_warnings.len() {
+            arr_push_val(mut dw, report.degraded_warnings[k])
+            k = k + 1u64
+        }
+        put_val(mut out, "degraded_warnings", dw)
+    }
+
+    if report.truncated {
+        let msg = "Only the first ${MAX_MESSAGES} degraded warnings are listed. Check the daemon log for further affected chunks."
+        lines.push(move msg)
+    }
+
+    let line_slice = lines.view_of()
+    append_warning_strings(mut out, line_slice)
+
+    if report.out_of_memory.len() == 0u64 {
+        return .Ok(out)
+    }
+
+    let first_oom = report.out_of_memory[0u64]
+    let msg = "GPU memory allocation failed during the render; the image is likely wrong: ${first_oom}"
+    let e0 = ba_protocol.CommandError.new(ba_protocol.ErrorCode.BlenderError, msg)
+    let e1 = e0.with_hint(OUT_OF_MEMORY_HINT)
+    let details = ba_commands.jv.obj()
+    put_bool(mut details, "gpu_out_of_memory", true)
+    let oom_json = str_slice_to_json(report.out_of_memory.view_of())
+    put_val(mut details, "gpu_messages", oom_json)
+    let degraded_json = str_slice_to_json(report.degraded.view_of())
+    put_val(mut details, "degraded_messages", degraded_json)
+    put_val(mut details, "result", out)
+    .Err(e1.with_details(details))
+}
+
+pub fn wants_detail(params: std.json.Value) -> bool {
+    ba_commands.jv.bool_or(params, "detail", false)
+}
+
+/// Compact render.sequence output when the caller did not ask for detail while
+/// keeping summary fields and diagnostics.
+pub fn compact_sequence(mut result: std.json.Value) {
+    ba_commands.jv.remove(mut result, "frames")
+}
+
+/// Enforce policy on the finished result, after staging files have been published.
+/// Only severe console diagnostics count, never e.g. a CPU fallback or a cache miss.
+pub fn strict(
+    mut result: std.json.Value,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let first_opt: Option<std.json.Value> = .None
+    match ba_commands.jv.get(result, "degraded_warnings") {
+        .Some(dw) => {
+            let rows = ba_commands.jv.items(dw)
+            if rows.len() > 0u64 {
+                first_opt = .Some(rows[0u64].clone())
+            }
+        },
+        .None => {},
+    }
+    let first = match first_opt {
+        .Some(f) => f,
+        .None => return .Ok(result.clone()),
+    }
+
+    let location = if ba_commands.jv.has_non_null(first, "frame") {
+        let frame = ba_commands.jv.i64_or(first, "frame", 0i64)
+        "frame ${frame}"
+    } else {
+        let fs = ba_commands.jv.i64_or(first, "frame_start", 0i64)
+        let fe = ba_commands.jv.i64_or(first, "frame_end", 0i64)
+        let st = ba_commands.jv.i64_or(first, "frame_step", 1i64)
+        "chunk ${fs}..${fe} (step ${st})"
+    }
+    let message = ba_commands.jv.str_or(first, "message", "")
+    let fix_hint = ba_commands.jv.str_or(first, "fix_hint", "")
+    let msg = "Render degraded at ${location} (strict_warnings); files were written: ${message}"
+    let e0 = ba_protocol.CommandError.new(ba_protocol.ErrorCode.BlenderError, msg)
+    let error = e0.with_hint(fix_hint)
+
+    if ba_commands.jv.has(result, "out_dir") && !wants_detail(params) {
+        compact_sequence(mut result)
+    }
+
+    let details = ba_commands.jv.obj()
+    put_bool(mut details, "strict_warnings", true)
+    let dw_val = ba_commands.jv.get_or_null(result, "degraded_warnings")
+    put_val(mut details, "degraded_warnings", dw_val)
+    put_val(mut details, "result", result)
+    .Err(error.with_details(details))
+}
+
+/// Attach noted compositor/shader warnings and the Cycles denoiser fallback
+/// warning to a successful render result before console diagnostics are merged.
+pub fn attach_render_notices(
+    result: Result<std.json.Value, ba_protocol.CommandError>,
+    noted: [str],
+    denoiser_fallback: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match result {
+        .Ok(v) => {
+            let out = v.clone()
+            attach_unique_warnings(mut out, noted)
+            if denoiser_fallback {
+                let ws = Vec.new<str>()
+                let w = OPENIMAGEDENOISE_FALLBACK_WARNING.clone()
+                ws.push(move w)
+                let wslice = ws.view_of()
+                attach_unique_warnings(mut out, wslice)
+            }
+            .Ok(out)
+        },
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// Attach warnings to an object result, preserving an existing warnings array
+/// and avoiding duplicates among string entries.
+pub fn attach_unique_warnings(mut out: std.json.Value, warnings: [str]) {
+    if warnings.len == 0u64 {
+        return
+    }
+    if !out_is_object(out) {
+        return
+    }
+    let arr = ba_protocol.json_empty_arr()
+    let existing = Vec.new<str>()
+    match ba_commands.jv.get(out, "warnings") {
+        .Some(v) => {
+            let items = ba_commands.jv.items(v)
+            let i: u64 = 0u64
+            while i < items.len() {
+                let maybe_s = value_as_str_opt(items[i])
+                match maybe_s {
+                    .Some(s) => {
+                        existing.push(move s)
+                    },
+                    .None => {},
+                }
+                arr_push_val(mut arr, items[i])
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    let j: u64 = 0u64
+    while j < warnings.len {
+        let w = warnings[j]
+        if !vec_contains_str(existing.view_of(), w) {
+            arr_push_str(mut arr, w)
+            let wc = w.clone()
+            existing.push(move wc)
+        }
+        j = j + 1u64
+    }
+    put_val(mut out, "warnings", arr)
+}

@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// H4 (`dual_role_frame_chaos`): exercises dual-role Home+Worker peer execution
+// on a single installation (both Home-first and Worker-first, sharing each
+// host's runtime directory and GPU-slot admission), exact non-opaque rejection
+// diagnostics, `render.frame --worker <NAME|ID>` and `--farm` remote
+// single-still dispatch (plus unknown-worker errors), and SIGKILL/resume of a
+// secondary worker while the same host's Home broker stays alive.
+
+priv const DR_SESSION_A: str = "chaos-dual-a"
+priv const DR_SESSION_B: str = "chaos-dual-b"
+priv const DR_READY_TIMEOUT_NS: u64 = 120000000000u64
+
+priv struct dr_JoinOutput {
+    pub success: bool,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// One isolated Baku installation capable of running BOTH `--farm-home` and
+/// `--farm-worker` simultaneously on the same config, runtime and state roots.
+priv struct dr_PeerHost {
+    pub label: str,
+    pub ba_bin: str,
+    pub daemon_bin: str,
+    pub deadline_ns: u64,
+    pub dir_root: str,
+    pub base: str,
+    pub rt: str,
+    pub session: str,
+    pub extra_env: Vec<(str, str)>,
+}
+
+priv fn dr_env_reserved(k: str) -> bool {
+    if k == "BAKU_TOKEN" || k == "BAKU_JOIN_TOKEN" || k == "BAKU_DAEMON_BIN" {
+        return true
+    }
+    if k == "BAKU_FRAME_STORE" || k == "HOME" || k == "XDG_CONFIG_HOME" {
+        return true
+    }
+    if k == "XDG_CACHE_HOME" || k == "XDG_DATA_HOME" || k == "XDG_RUNTIME_DIR" {
+        return true
+    }
+    if k == "TMPDIR" || k == "BAKU_CONFIG" || k == "BAKU_RUNTIME_DIR" || k == "BAKU_STATE_DIR" {
+        return true
+    }
+    false
+}
+
+priv fn dr_peer_cmd(peer: dr_PeerHost, program: str) -> CmdSpec {
+    let c = CmdSpec.new(program.clone())
+    for kv in peer.extra_env {
+        if !dr_env_reserved(kv.0) {
+            c.env_set.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    c.env_unset.push("BAKU_TOKEN")
+    c.env_unset.push("BAKU_JOIN_TOKEN")
+    c.env_unset.push("BAKU_DAEMON_BIN")
+    c.env_unset.push("BAKU_FRAME_STORE")
+    c.env_set.push(("HOME", peer.base.clone()))
+    c.env_set.push(("XDG_CONFIG_HOME", peer.base.clone()))
+    c.env_set.push(("XDG_CACHE_HOME", path_join(peer.base.clone(), "cache")))
+    c.env_set.push(("XDG_DATA_HOME", path_join(peer.base.clone(), "data")))
+    c.env_set.push(("XDG_RUNTIME_DIR", peer.rt.clone()))
+    c.env_set.push(("TMPDIR", path_join(peer.base.clone(), "tmp")))
+    c.env_set.push(("BAKU_CONFIG", path_join2(peer.base.clone(), "baku", "config.json")))
+    c.env_set.push(("BAKU_RUNTIME_DIR", peer.rt.clone()))
+    c.env_set.push(("BAKU_STATE_DIR", path_join(peer.base.clone(), "state")))
+    c.stdin_mode = IO_NULL
+    c
+}
+
+priv fn dr_peer_ba_spec(peer: dr_PeerHost, args: [str]) -> CmdSpec {
+    let c = dr_peer_cmd(peer, peer.ba_bin.clone())
+    c.args.push("--session")
+    c.args.push(peer.session.clone())
+    for a in args {
+        c.args.push(a.clone())
+    }
+    c
+}
+
+priv fn dr_peer_admin_spec(peer: dr_PeerHost, args: [str]) -> CmdSpec {
+    let c = dr_peer_cmd(peer, peer.daemon_bin.clone())
+    c.args.push("--farm-admin")
+    for a in args {
+        c.args.push(a.clone())
+    }
+    c
+}
+
+priv fn dr_peer_ba(peer: dr_PeerHost, args: [str], label: str) -> str needs { ChaosOs } fails { ChaosError } {
+    let spec = dr_peer_ba_spec(peer, args)
+    let res: Result<str, ChaosError> = try { .Ok(proc_capture_diag(spec, peer.deadline_ns)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(e) => { fail cerr_ctx("peer ${peer.label}: ${label}", e) }
+    }
+}
+
+priv fn dr_peer_admin(peer: dr_PeerHost, args: [str], label: str) -> str needs { ChaosOs } fails { ChaosError } {
+    let spec = dr_peer_admin_spec(peer, args)
+    let res: Result<str, ChaosError> = try { .Ok(proc_capture_diag(spec, peer.deadline_ns)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(e) => { fail cerr_ctx("peer ${peer.label}: ${label}", e) }
+    }
+}
+
+priv fn dr_peer_new(h: Harness, label: str, session: str, device: str) -> dr_PeerHost needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let temp_root = try {
+        fs_mkdtemp(h.cfg.home.workdir.clone(), "ba-cm-h4-${label}-")?
+    } catch {
+        e => { fail cerr_ctx("create isolated peer ${label}", e) }
+    }
+    errdefer fs_remove_tree(temp_root.clone())
+    let base = try {
+        path_canonical(temp_root.clone())?
+    } catch {
+        ChaosError { .. } => temp_root.clone()
+    }
+    let rt = path_join(base.clone(), "rt")
+    for sub in ["rt", "state", "baku", "cache", "data", "tmp"] {
+        fs_mkdir_all(path_join(base, sub))?
+    }
+    fs_mkdir_private(path_join(base.clone(), "baku"))?
+    let slot_prefix = path_join(rt.clone(), "gpu-slot")
+    let policy = j_obj()
+    j_set(mut policy, "device", j_str(device))
+    j_set(mut policy, "loopback", j_bool(true))
+    j_set(mut policy, "relay", j_bool(false))
+    fs_write_text(path_join2(base.clone(), "baku", "farm-policy.json"), j_encode(policy))?
+    let config = j_obj()
+    j_set(mut config, "farm", j_bool(true))
+    j_set(mut config, "cycles_device", j_str(device))
+    j_set(mut config, "gpu_slot_prefix", j_str(slot_prefix))
+    fs_write_text(path_join2(base.clone(), "baku", "config.json"), j_encode(config))?
+    let daemon_bin = resolve_local_daemon(h.cfg.home.ba_bin.clone())?
+    let extra_env = Vec.new<(str, str)>()
+    for kv in h.cfg.home.extra_env {
+        extra_env.push((kv.0.clone(), kv.1.clone()))
+    }
+    dr_PeerHost {
+        label: label.clone(),
+        ba_bin: h.cfg.home.ba_bin.clone(),
+        daemon_bin: daemon_bin,
+        deadline_ns: h.deadline_ns,
+        dir_root: temp_root,
+        base: base,
+        rt: rt,
+        session: session.clone(),
+        extra_env: extra_env,
+    }
+}
+
+priv fn dr_is_64_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        if !str_is_ascii_hex(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_worker_id(output: str) -> (str, bool) fails { ChaosError } {
+    let found = false
+    let line = ""
+    for l in std.text.lines(output) {
+        let t = std.text.trim(l)
+        if t.len() > 0u64 {
+            line = t.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail cerr("empty farm-admin id output")
+    }
+    let parts = str_split_whitespace(line)
+    if parts.len() == 0u64 {
+        fail cerr("missing worker id")
+    }
+    let id = parts[0u64].clone()
+    if !dr_is_64_hex(id) {
+        fail cerr("invalid 64-hex worker id in farm-admin id output")
+    }
+    let paired = false
+    if parts.len() > 1u64 {
+        let suffix = parts[1u64].clone()
+        if suffix == "paired" {
+            paired = true
+        } else {
+            fail cerr("unexpected farm-admin id suffix: ${suffix}")
+        }
+    }
+    if parts.len() > 2u64 {
+        fail cerr("trailing tokens in farm-admin id output")
+    }
+    (id, paired)
+}
+
+pub fn status_has_idle_worker(doc: std.json.Value, worker_id: str) -> bool {
+    let snap = match j_get(doc, "snapshot") {
+        .Some(v) => v
+        .None => doc.clone()
+    }
+    let role_home = false
+    match j_str_at(snap, "role") {
+        .Some(r) => {
+            if r == "home" {
+                role_home = true
+            }
+        }
+        .None => {}
+    }
+    if !role_home {
+        return false
+    }
+    let workers_opt = j_get(snap, "workers")
+    if workers_opt is .Some(wv) {
+        let items = j_arr_items(wv)
+        for w in items {
+            let id_ok = false
+            match j_str_at(w, "id") {
+                .Some(idv) => {
+                    if idv == worker_id {
+                        id_ok = true
+                    }
+                }
+                .None => {}
+            }
+            let state_ok = false
+            match j_str_at(w, "state") {
+                .Some(sv) => {
+                    if sv == "idle" {
+                        state_ok = true
+                    }
+                }
+                .None => {}
+            }
+            if id_ok && state_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn check_unknown_worker_error(err: str, expected_worker_id: str, selector: str) fails { ChaosError } {
+    ensure_ok(std.text.contains(err, "Available workers:"), "unknown-worker error missing 'Available workers:': ${err}")?
+    ensure_ok(std.text.contains(err, expected_worker_id), "unknown-worker error missing paired worker ${expected_worker_id}: ${err}")?
+    ensure_ok(!std.text.contains(err, selector), "unknown-worker error echoed caller selector '${selector}'")?
+}
+
+pub fn check_rejection_not_opaque(stderr: str, secret_ticket: str) fails { ChaosError } {
+    let trimmed = std.text.trim(stderr)
+    ensure_ok(trimmed.len() > 0u64, "rejected join produced empty stderr")?
+    ensure_ok(!std.text.contains(trimmed, "worker request refused"), "rejected join emitted opaque 'worker request refused': ${trimmed}")?
+    ensure_ok(!std.text.contains(trimmed, secret_ticket), "rejected join echoed raw invitation ticket")?
+}
+
+pub fn config_keeps_farm_enabled(bytes: [u8]) -> bool fails { ChaosError } {
+    let doc = try {
+        j_parse_bytes(bytes)?
+    } catch {
+        e => { fail cerr_ctx("parse config.json", e) }
+    }
+    match j_bool_at(doc, "farm") {
+        .Some(b) => b
+        .None => false
+    }
+}
+
+priv fn dr_peer_worker_id(peer: dr_PeerHost) -> (str, bool) needs { ChaosOs } fails { ChaosError } {
+    let out = dr_peer_admin(peer, ["id"], "farm-admin id")?
+    parse_worker_id(out)?
+}
+
+priv fn dr_peer_join_ticket(peer: dr_PeerHost, ticket: str) -> dr_JoinOutput needs { ChaosOs } fails { ChaosError } {
+    let spec = dr_peer_cmd(peer, peer.daemon_bin.clone())
+    spec.args.push("--farm-admin")
+    spec.args.push("join")
+    spec.stdin_mode = IO_PIPE
+    spec.stdout_mode = IO_TEMPFILE
+    spec.stderr_mode = IO_TEMPFILE
+    let child_res: Result<Process, ChaosError> = try { .Ok(Process.spawn(spec)?) } catch { e => .Err(e) }
+    let child = match child_res {
+        .Ok(p) => p
+        .Err(e) => { fail cerr_ctx("peer ${peer.label}: spawn farm-admin join", e) }
+    }
+    defer { child.close() }
+    let input = std.bytes.of_str("${std.text.trim(ticket)}
+")
+    let _ = try { child.child.write_stdin(input)?; 0i32 } catch { ChaosError { .. } => 0i32 }
+    child.child.close_stdin()
+    let wait_res: Result<(i32, Vec<u8>, Vec<u8>), ChaosError> = try { .Ok(child.wait_output(peer.deadline_ns)?) } catch { e => .Err(e) }
+    let (code, out_bytes, err_bytes) = match wait_res {
+        .Ok(v) => v
+        .Err(e) => { fail cerr_ctx("peer ${peer.label}: wait farm-admin join", e) }
+    }
+    let stdout = std.text.from_utf8_lossy(out_bytes.view_of())
+    let stderr = std.text.from_utf8_lossy(err_bytes.view_of())
+    dr_JoinOutput { success: code == 0i32, stdout: stdout, stderr: stderr }
+}
+
+priv fn dr_peer_read_self_id(peer: dr_PeerHost, rel_store: str) -> str needs { std.sys.Fs } fails { ChaosError } {
+    let path = path_join(peer.base.clone(), rel_store)
+    let bytes = fs_read(path.clone())?
+    let doc = try {
+        j_parse_bytes(bytes.view_of())?
+    } catch {
+        e => { fail cerr_ctx("parse ${path}", e) }
+    }
+    match j_str_at(doc, "self_id") {
+        .Some(s) => s
+        .None => { fail cerr("missing self_id in ${path}") }
+    }
+}
+
+priv fn dr_peer_wait_idle_worker(peer: dr_PeerHost, mut h: Harness, worker_id: str) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let start_ns = now_mono_ns()
+    let status_path = path_join2(peer.rt.clone(), "farm", "status.json")
+    loop {
+        h.check()?
+        let read_res: Result<Vec<u8>, ChaosError> = try { .Ok(fs_read(status_path)?) } catch { e => .Err(e) }
+        if read_res is .Ok(bytes) {
+            let parse_res: Result<std.json.Value, ChaosError> = try { .Ok(j_parse_bytes(bytes.view_of())?) } catch { _ => .Err(cerr("parse status")) }
+            match parse_res {
+                .Ok(doc) => {
+                    if status_has_idle_worker(doc, worker_id) {
+                        return
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        let elapsed_ns = now_mono_ns() - start_ns
+        ensure_ok(elapsed_ns < DR_READY_TIMEOUT_NS, "peer ${peer.label}: timed out waiting for worker ${worker_id} to become idle")?
+        h.pause(150u64)?
+    }
+}
+
+priv fn dr_peer_load_synthetic_scene(peer: dr_PeerHost, script: str) needs { ChaosOs } fails { ChaosError } {
+    let a = dr_peer_ba(peer, ["session.reset"], "session.reset")?
+    let _ = a
+    let args = Vec.new<str>()
+    args.push("run")
+    args.push(script.clone())
+    let b = dr_peer_ba(peer, args.view_of(), "load synthetic scene")?
+    let _ = b
+}
+
+priv fn dr_render_frame_args(frame: u32, out: str, width: u32, height: u32, samples: u32, device_flag: str, extra: [str]) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("render.frame")
+    args.push("--frame")
+    args.push("${frame}")
+    args.push("--path")
+    args.push(out.clone())
+    args.push("--width")
+    args.push("${width}")
+    args.push("--height")
+    args.push("${height}")
+    args.push("--samples")
+    args.push("${samples}")
+    args.push("--engine")
+    args.push("CYCLES")
+    args.push("--device")
+    args.push(device_flag.clone())
+    args.push("--attach")
+    args.push("none")
+    for e in extra {
+        args.push(e.clone())
+    }
+    args
+}
+
+priv fn dr_peer_spawn_render_frame(peer: dr_PeerHost, frame: u32, out: str, width: u32, height: u32, samples: u32, device_flag: str, extra: [str]) -> Process needs { ChaosOs } fails { ChaosError } {
+    let args = dr_render_frame_args(frame, out, width, height, samples, device_flag, extra)
+    let spec = dr_peer_ba_spec(peer, args.view_of())
+    Process.spawn(spec)?
+}
+
+priv fn dr_proc_wait(proc: Process, deadline_ns: u64, label: str) -> str needs { ChaosOs } fails { ChaosError } {
+    let p = proc
+    let res: Result<str, ChaosError> = try { .Ok(p.wait(deadline_ns)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(e) => { fail cerr_ctx(label, e) }
+    }
+}
+
+priv fn dr_peer_config_farm_enabled(peer: dr_PeerHost) -> bool needs { std.sys.Fs } fails { ChaosError } {
+    let bytes = fs_read(path_join2(peer.base.clone(), "baku", "config.json"))?
+    config_keeps_farm_enabled(bytes.view_of())?
+}
+
+priv fn dr_peer_teardown(peer: dr_PeerHost) needs { ChaosOs } {
+    let shutdown_spec = dr_peer_ba_spec(peer, ["session.shutdown"])
+    let _ = try { let _r = swm_run_cmd_cleanup(shutdown_spec, now_mono_ns() + 5000000000u64)?; 0i32 } catch { ChaosError { .. } => 0i32 }
+    let _ = try { proc_stop_role_broker(peer.rt.clone(), "worker-broker.lock", "--farm-worker", "TERM")?; 0i32 } catch { ChaosError { .. } => 0i32 }
+    let _ = try { proc_stop_role_broker(peer.rt.clone(), "home-broker.lock", "--farm-home", "TERM")?; 0i32 } catch { ChaosError { .. } => 0i32 }
+    let _ = try { proc_stop_role_broker(peer.rt.clone(), "broker.lock", "--farm-worker", "TERM")?; 0i32 } catch { ChaosError { .. } => 0i32 }
+    let _ = try { proc_stop_role_broker(peer.rt.clone(), "broker.lock", "--farm-home", "TERM")?; 0i32 } catch { ChaosError { .. } => 0i32 }
+}
+
+priv fn dr_peer_cleanup(peer: dr_PeerHost) needs { ChaosOs, std.sys.Fs } {
+    dr_peer_teardown(peer)
+    let locked = false
+    let farm_dir = path_join(peer.rt, "farm")
+    for name in ["broker.lock", "worker-broker.lock", "home-broker.lock"] {
+        let lock_path = path_join(farm_dir, name)
+        let held = try {
+            proc_is_locked(lock_path)?
+        } catch {
+            ChaosError { .. } => false
+        }
+        if held {
+            locked = true
+        }
+    }
+    if !locked {
+        fs_remove_tree(peer.dir_root)
+    }
+}
+
+pub fn scen_dual_role(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let started_ns = now_mono_ns()
+    let width: u32 = match h.cfg.run.profile {
+        .Quick => 128u32
+        .Standard => 192u32
+        .Nightmare => 320u32
+    }
+    let height: u32 = match h.cfg.run.profile {
+        .Quick => 96u32
+        .Standard => 144u32
+        .Nightmare => 240u32
+    }
+    let samples: u32 = match h.cfg.run.profile {
+        .Quick => 2u32
+        .Standard => 4u32
+        .Nightmare => 8u32
+    }
+    let device = h.cfg.home.device.clone()
+    let device_flag: str = if device == "CPU" { "CPU" } else { "GPU" }
+
+    let work = path_join(h.root.clone(), "h4-dual-role-frame")
+    fs_mkdir_all(work.clone())?
+    let script = path_join(work.clone(), "scene.blood")
+    fs_write_text(script.clone(), synthetic_blood(2u32))?
+
+    // Optional live-LAN check when the harness already has paired LAN workers.
+    let lan_still_sha: Option<str> = .None
+    if h.workers.len() > 0u64 {
+        h.ready()?
+        let lane_id = h.workers[0u64].id.clone()
+        let bad_lan = path_join(work.clone(), "lan-bad.png")
+        let bad_extra = Vec.new<str>()
+        bad_extra.push("--worker")
+        bad_extra.push("no-such-chaos-lan-worker")
+        let bad_args = dr_render_frame_args(1u32, bad_lan.clone(), width, height, samples, device_flag.clone(), bad_extra.view_of())
+        let bad_spec = h.command()
+        for a in bad_args {
+            bad_spec.args.push(a.clone())
+        }
+        let bad_msg = ""
+        let bad_got = false
+        try {
+            let _ = proc_capture_diag(bad_spec, h.deadline_ns)?
+        } catch {
+            e => {
+                bad_msg = e.message.clone()
+                bad_got = true
+            }
+        }
+        ensure_ok(bad_got, "unknown LAN worker must be rejected")?
+        check_unknown_worker_error(bad_msg, lane_id.clone(), "no-such-chaos-lan-worker")?
+        ensure_ok(!fs_exists(bad_lan.clone()), "unknown LAN worker wrote output file")?
+
+        let lan_out = path_join(work.clone(), "lan-still.png")
+        let ok_extra = Vec.new<str>()
+        ok_extra.push("--worker")
+        ok_extra.push(lane_id.clone())
+        let ok_args = dr_render_frame_args(1u32, lan_out.clone(), width, height, samples, device_flag.clone(), ok_extra.view_of())
+        let ok_spec = h.command()
+        for a in ok_args {
+            ok_spec.args.push(a.clone())
+        }
+        let ok_res: Result<str, ChaosError> = try { .Ok(proc_capture_diag(ok_spec, h.deadline_ns)?) } catch { e => .Err(e) }
+        match ok_res {
+            .Ok(_) => {}
+            .Err(e) => { fail cerr_ctx("LAN render.frame --worker", e) }
+        }
+        lan_still_sha = .Some(verify_png(lan_out.clone(), .Some((width, height)), true)?)
+    }
+
+    // Two isolated loopback peers: A starts Home-first, B starts Worker-first.
+    let peer_a = dr_peer_new(h, "a", DR_SESSION_A, device.clone())?
+    defer dr_peer_cleanup(peer_a)
+    let peer_b = dr_peer_new(h, "b", DR_SESSION_B, device.clone())?
+    defer dr_peer_cleanup(peer_b)
+
+    // 1. Pair B (primary Worker) -> A (primary Home).
+    let b_res = dr_peer_worker_id(peer_b)?
+    let b_worker_id = b_res.0
+    let b_paired = b_res.1
+    ensure_ok(!b_paired, "fresh peer B should not be paired")?
+    let host_args = Vec.new<str>()
+    host_args.push("worker")
+    host_args.push("host")
+    host_args.push(b_worker_id.clone())
+    let ticket_a_for_b = dr_peer_ba(peer_a, host_args.view_of(), "host B worker")?
+    let a_home_id = dr_peer_read_self_id(peer_a, "baku/workers.json")?
+    let joined_b = dr_peer_join_ticket(peer_b, ticket_a_for_b)?
+    ensure_ok(joined_b.success, "peer B failed to join A: ${redact_output(joined_b.stdout.clone(), joined_b.stderr.clone())}")?
+    dr_peer_wait_idle_worker(peer_a, mut h, b_worker_id.clone())?
+
+    // 2. Upgrade BOTH peers to dual-role (A gains secondary Worker, B gains secondary Home).
+    let a_res = dr_peer_worker_id(peer_a)?
+    let a_worker_id = a_res.0
+    let a_paired = a_res.1
+    ensure_ok(!a_paired && a_worker_id != a_home_id, "peer A secondary worker id invalid")?
+    ensure_ok(fs_is_file(path_join2(peer_a.base.clone(), "baku", "worker/workers.json")), "peer A secondary worker store missing")?
+    ensure_ok(fs_exists(path_join2(peer_a.rt.clone(), "farm", "admin.sock")) && fs_exists(path_join2(peer_a.rt.clone(), "farm", "s.sock")), "peer A Home sockets disturbed by worker init")?
+
+    // Bad ticket rejection must be explicit, never opaque, and never echo the ticket.
+    let bogus = "bakuwrk1_invalid_chaos_probe_ticket"
+    let bad_join = dr_peer_join_ticket(peer_a, bogus.clone())?
+    ensure_ok(!bad_join.success, "bogus ticket was accepted")?
+    check_rejection_not_opaque(bad_join.stderr.clone(), bogus.clone())?
+
+    let host_a_args = Vec.new<str>()
+    host_a_args.push("worker")
+    host_a_args.push("host")
+    host_a_args.push(a_worker_id.clone())
+    let ticket_b_for_a = dr_peer_ba(peer_b, host_a_args.view_of(), "host A worker")?
+    let b_home_id = dr_peer_read_self_id(peer_b, "baku/home/workers.json")?
+    ensure_ok(b_home_id != b_worker_id, "peer B secondary Home id matches primary worker id")?
+    let joined_a = dr_peer_join_ticket(peer_a, ticket_b_for_a)?
+    ensure_ok(joined_a.success, "peer A secondary worker failed to join B: ${redact_output(joined_a.stdout.clone(), joined_a.stderr.clone())}")?
+    dr_peer_wait_idle_worker(peer_b, mut h, a_worker_id.clone())?
+    dr_peer_wait_idle_worker(peer_a, mut h, b_worker_id.clone())?
+    ensure_ok(proc_is_locked(path_join2(peer_a.rt.clone(), "farm", "broker.lock"))?, "peer A Home broker lock not held")?
+    ensure_ok(proc_is_locked(path_join2(peer_a.rt.clone(), "farm", "worker-broker.lock"))?, "peer A worker broker lock not held")?
+    ensure_ok(proc_is_locked(path_join2(peer_b.rt.clone(), "farm", "broker.lock"))?, "peer B worker broker lock not held")?
+    ensure_ok(proc_is_locked(path_join2(peer_b.rt.clone(), "farm", "home-broker.lock"))?, "peer B Home broker lock not held")?
+
+    // 3. Load scenes and verify unknown-worker error on render.frame.
+    dr_peer_load_synthetic_scene(peer_a, script.clone())?
+    dr_peer_load_synthetic_scene(peer_b, script.clone())?
+    let bad_out = path_join(work.clone(), "b-unknown.png")
+    let bad_selector = "no-such-chaos-worker"
+    let unk_extra = Vec.new<str>()
+    unk_extra.push("--worker")
+    unk_extra.push(bad_selector.clone())
+    let unk_args = dr_render_frame_args(1u32, bad_out.clone(), width, height, samples, device_flag.clone(), unk_extra.view_of())
+    let bad_err = ""
+    let bad_got2 = false
+    try {
+        let _ = dr_peer_ba(peer_b, unk_args.view_of(), "unknown worker render.frame")?
+    } catch {
+        e => {
+            bad_err = e.message.clone()
+            bad_got2 = true
+        }
+    }
+    ensure_ok(bad_got2, "unknown worker must fail")?
+    check_unknown_worker_error(bad_err, a_worker_id.clone(), bad_selector.clone())?
+    ensure_ok(!fs_exists(bad_out.clone()), "unknown worker wrote output file")?
+
+    // 4. Concurrent bidirectional render.frame --worker dispatch (A->B and B->A).
+    let a_to_b = path_join(work.clone(), "a_to_b.png")
+    let b_to_a = path_join(work.clone(), "b_to_a.png")
+    let ab_extra = Vec.new<str>()
+    ab_extra.push("--worker")
+    ab_extra.push(b_worker_id.clone())
+    let proc_ab = dr_peer_spawn_render_frame(peer_a, 1u32, a_to_b.clone(), width, height, samples, device_flag.clone(), ab_extra.view_of())?
+    defer { proc_ab.close() }
+    let ba_extra = Vec.new<str>()
+    ba_extra.push("--worker")
+    ba_extra.push(a_worker_id.clone())
+    let proc_ba = dr_peer_spawn_render_frame(peer_b, 2u32, b_to_a.clone(), width, height, samples, device_flag.clone(), ba_extra.view_of())?
+    defer { proc_ba.close() }
+    let _ = dr_proc_wait(proc_ab, h.deadline_ns, "A->B render.frame --worker")?
+    let _ = dr_proc_wait(proc_ba, h.deadline_ns, "B->A render.frame --worker")?
+    let sha_ab = verify_png(a_to_b.clone(), .Some((width, height)), true)?
+    let sha_ba = verify_png(b_to_a.clone(), .Some((width, height)), true)?
+
+    // Auto-select via --farm on B.
+    let b_auto = path_join(work.clone(), "b_auto.png")
+    let proc_b_auto = dr_peer_spawn_render_frame(peer_b, 1u32, b_auto.clone(), width, height, samples, device_flag.clone(), ["--farm"])?
+    defer { proc_b_auto.close() }
+    let _ = dr_proc_wait(proc_b_auto, h.deadline_ns, "B render.frame --farm")?
+    let sha_auto = verify_png(b_auto.clone(), .Some((width, height)), true)?
+
+    // 5. Fault injection: SIGKILL A's secondary worker; A's Home must survive.
+    proc_stop_role_broker(peer_a.rt.clone(), "worker-broker.lock", "--farm-worker", "KILL")?
+    ensure_ok(proc_is_locked(path_join2(peer_a.rt.clone(), "farm", "broker.lock"))?, "killing A's secondary worker must not stop A's Home broker")?
+    let a_survive = path_join(work.clone(), "a_after_worker_kill.png")
+    let survive_extra = Vec.new<str>()
+    survive_extra.push("--worker")
+    survive_extra.push(b_worker_id.clone())
+    let proc_survive = dr_peer_spawn_render_frame(peer_a, 2u32, a_survive.clone(), width, height, samples, device_flag.clone(), survive_extra.view_of())?
+    defer { proc_survive.close() }
+    let _ = dr_proc_wait(proc_survive, h.deadline_ns, "A->B render.frame after A worker SIGKILL")?
+    let sha_survive = verify_png(a_survive.clone(), .Some((width, height)), true)?
+
+    // Resume A's secondary worker and confirm B can render on it again.
+    let _ = dr_peer_admin(peer_a, ["resume"], "resume A secondary worker")?
+    dr_peer_wait_idle_worker(peer_b, mut h, a_worker_id.clone())?
+    let b_recovered = path_join(work.clone(), "b_after_resume.png")
+    let rec_extra = Vec.new<str>()
+    rec_extra.push("--worker")
+    rec_extra.push(a_worker_id.clone())
+    let proc_rec = dr_peer_spawn_render_frame(peer_b, 1u32, b_recovered.clone(), width, height, samples, device_flag.clone(), rec_extra.view_of())?
+    defer { proc_rec.close() }
+    let _ = dr_proc_wait(proc_rec, h.deadline_ns, "B->A render.frame after resume")?
+    let sha_recovered = verify_png(b_recovered.clone(), .Some((width, height)), true)?
+
+    // 6. Partial revoke: revoking B's Home from A's Worker keeps A's Home active & farm=true.
+    let revoke_args = Vec.new<str>()
+    revoke_args.push("revoke")
+    revoke_args.push(b_home_id.clone())
+    let _ = dr_peer_admin(peer_a, revoke_args.view_of(), "revoke B home on A")?
+    ensure_ok(dr_peer_config_farm_enabled(peer_a)?, "revoking A's secondary worker must keep config.farm=true while A's Home is active")?
+    ensure_ok(proc_is_locked(path_join2(peer_a.rt.clone(), "farm", "broker.lock"))?, "A's Home broker must stay alive after revoking A's secondary worker")?
+
+    let elapsed_ns = now_mono_ns() - started_ns
+    let elapsed_s = elapsed_ns.to_f64() / 1000000000.0
+    let out = j_obj()
+    j_set(mut out, "elapsed_s", j_f64(elapsed_s))
+    j_set(mut out, "width", j_u64(width.to_u64()))
+    j_set(mut out, "height", j_u64(height.to_u64()))
+    j_set(mut out, "samples", j_u64(samples.to_u64()))
+    j_set(mut out, "a_home_id", j_str(a_home_id))
+    j_set(mut out, "a_worker_id", j_str(a_worker_id))
+    j_set(mut out, "b_home_id", j_str(b_home_id))
+    j_set(mut out, "b_worker_id", j_str(b_worker_id))
+    j_set(mut out, "sha_a_to_b", j_str(sha_ab))
+    j_set(mut out, "sha_b_to_a", j_str(sha_ba))
+    j_set(mut out, "sha_b_auto", j_str(sha_auto))
+    j_set(mut out, "sha_a_survive", j_str(sha_survive))
+    j_set(mut out, "sha_b_recovered", j_str(sha_recovered))
+    match lan_still_sha {
+        .Some(v) => j_set(mut out, "lan_still_sha", j_str(v)),
+        .None => j_set(mut out, "lan_still_sha", j_null())
+    }
+    out
+}

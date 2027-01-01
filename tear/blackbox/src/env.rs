@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Pinned fallback Blood compiler directory name when no explicit `BLOOD` is set.
-const DEFAULT_BLOOD_VERSION: &str = "0.0.28";
+const DEFAULT_BLOOD_VERSION: &str = "0.0.30";
 
 /// Resolved external executables and runtime companion directories.
 #[derive(Clone, Debug)]

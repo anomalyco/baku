@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.import_ops
+
+priv const EXTENSIONS: str = ".glb, .gltf, .obj, .stl, .ply, .fbx, .usd, .usda, .bvh or .svg"
+
+pub fn handle_import(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.AssetCodecSvc } {
+    let raw: str = ba_commands.jv.text_req(
+        params,
+        "path",
+        "Pass the asset's path, e.g. {\"path\": \"/assets/hero.glb\"}.",
+    )?
+    let merge_vertices: bool = ba_commands.jv.flag(params, "merge_vertices", false)?
+    let merge_material_slots: bool = ba_commands.jv.flag(params, "import_merge_material_slots", true)?
+    let point_as_pointcloud: bool = ba_commands.jv.flag(params, "import_point_as_pointcloud", false)?
+    let pack_images: bool = ba_commands.jv.flag(params, "import_pack_images", true)?
+    let opts: ba_commands.assets.scene.BuildOptions = ba_commands.assets.scene.BuildOptions {
+        merge_vertices: merge_vertices,
+        merge_material_slots: merge_material_slots,
+        collection: .None,
+    }
+    import_file_ex(mut ctx.engine, raw, opts, .None, point_as_pointcloud, pack_images)
+}
+
+pub fn import_file(
+    mut e: ba_commands.dom.NativeEngine,
+    path: str,
+    opts: ba_commands.assets.scene.BuildOptions,
+    root: Option<str>,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.AssetCodecSvc } {
+    import_file_ex(mut e, path, opts, root, false, true)
+}
+
+priv fn import_file_ex(
+    mut e: ba_commands.dom.NativeEngine,
+    path: str,
+    opts: ba_commands.assets.scene.BuildOptions,
+    root: Option<str>,
+    point_as_pointcloud: bool,
+    pack_images: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.AssetCodecSvc } {
+    let started: u64 = std.sys.Clock.now()
+    let files: ba_commands.assets.files.FileAccess = match root {
+        .Some(r) => ba_commands.assets.files.FileAccess.rooted(r),
+        .None => ba_commands.assets.files.FileAccess.direct(),
+    }
+    let src_path: str = files.source(path)?
+    let ext: str = ba_commands.path.extension_lower(src_path)
+    let allowed: bool = match ext {
+        "glb" | "gltf" | "obj" | "stl" | "ply" | "fbx" | "usd" | "usda" | "bvh" | "svg" => true,
+        _ => false,
+    }
+    if !allowed {
+        if ext == "usdc" || ext == "usdz" || ext == "abc" {
+            let label: str = match ext {
+                "abc" => "Alembic",
+                _ => "Binary USD",
+            }
+            let msg: str = "$label import is not available: this build has no native reader for .${ext}"
+            let hint: str = "Convert the file to ${EXTENSIONS} first."
+            return .Err(ba_commands.jv.err_val_hint(msg, hint))
+        }
+        let msg: str = "Cannot import '$src_path': the path must end in ${EXTENSIONS}"
+        let hint: str = "For a .blend library use asset.load with datablocks."
+        return .Err(ba_commands.jv.err_val_hint(msg, hint))
+    }
+    let bytes: Vec<u8> = files.read(src_path)?
+    let dir: str = asset_dir(src_path)
+    let stem: str = match ba_commands.path.file_stem(src_path) {
+        .Some(s) => s,
+        .None => "Mesh",
+    }
+    if ext == "bvh" {
+        let text: str = ba_commands.assets.fbx.bytes_to_str_lossy(bytes.view_of())
+        let bvh_opts: ba_commands.assets.bvh.BvhImportOptions = ba_commands.assets.bvh.BvhImportOptions.default_options()
+        let mres: std.json.Value = ba_commands.assets.bvh.import_bvh_str(mut e, text, bvh_opts)?
+        return .Ok(finish_module_result(src_path, mres, e, started))
+    }
+    if ext == "svg" {
+        let mres: std.json.Value = ba_commands.assets.svg.import_svg_bytes(mut e, bytes.view_of(), stem)?
+        return .Ok(finish_module_result(src_path, mres, e, started))
+    }
+    let model: ba_commands.assets.model.Model = read_model_file(e, files, src_path, ext, bytes, dir, stem)?
+    let warnings: Vec<str> = model.warnings.clone()
+    if point_as_pointcloud {
+        let w: str = "point clouds are imported as mesh vertices"
+        warnings.push(move w)
+    }
+    if !pack_images && !model.textures.is_empty() {
+        let w: str = "images were packed: the native importer keeps no external image references"
+        warnings.push(move w)
+    }
+    let built: ba_commands.assets.scene.Built = ba_commands.assets.scene.build(mut e, model, opts)?
+    for w in built.warnings {
+        let wc: str = w.clone()
+        warnings.push(move wc)
+    }
+    .Ok(finish_model_result(src_path, warnings, built, e, started))
+}
+
+priv fn read_model_file(
+    e: ba_commands.dom.NativeEngine,
+    files: ba_commands.assets.files.FileAccess,
+    src_path: str,
+    ext: str,
+    bytes: Vec<u8>,
+    dir: str,
+    stem: str,
+) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.AssetCodecSvc } {
+    let fps: f32 = scene_fps(e)?
+    if ext == "glb" || ext == "gltf" {
+        let external: Vec<(str, Vec<u8>)> = preload_gltf(files, dir, bytes.view_of())?
+        let m: ba_commands.assets.model.Model = ba_commands.assets.gltf.read_at(
+            bytes.view_of(),
+            stem,
+            fps.to_f64(),
+            external.view_of(),
+        )?
+        return .Ok(m)
+    }
+    if ext == "obj" {
+        let pre: std.BTreeMap<str, Vec<u8>> = preload_obj(files, dir, bytes.view_of())
+        return match ba_commands.assets.obj.read_with_loader(
+            bytes.view_of(),
+            stem,
+            { rel => pre.get_cloned(rel) },
+        ) {
+            .Ok(m) => .Ok(m),
+            .Err(err) => .Err(err),
+        }
+    }
+    if ext == "stl" {
+        return match ba_commands.assets.stl.read(bytes.view_of(), stem) {
+            .Ok(m) => .Ok(m),
+            .Err(msg) => .Err(import_failed(src_path, msg)),
+        }
+    }
+    if ext == "ply" {
+        return match ba_commands.assets.ply.read(bytes.view_of(), stem) {
+            .Ok(m) => .Ok(m),
+            .Err(msg) => .Err(import_failed(src_path, msg)),
+        }
+    }
+    if ext == "usd" || ext == "usda" {
+        return match ba_commands.assets.usd.read(bytes.view_of(), stem) {
+            .Ok(m) => .Ok(m),
+            .Err(msg) => .Err(import_failed(src_path, msg)),
+        }
+    }
+    match ba_commands.svc.media.AssetCodecSvc.fbx_read(bytes.view_of(), stem, fps.to_f64()) {
+        .Ok(m) => .Ok(m),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn preload_gltf(
+    files: ba_commands.assets.files.FileAccess,
+    dir: str,
+    bytes: [u8],
+) -> Result<Vec<(str, Vec<u8>)>, ba_protocol.CommandError> needs { std.sys.Fs, ba_commands.svc.media.AssetCodecSvc } {
+    let out: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    let uris: Vec<str> = ba_commands.assets.gltf.referenced_uris(bytes)?
+    for uri in uris {
+        let is_data: bool = match ba_commands.jv.strip_prefix(uri, "data:") {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !is_data {
+            let data: Vec<u8> = load_resource(files, dir, uri)?
+            let pair: (str, Vec<u8>) = (uri.clone(), data)
+            out.push(move pair)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn preload_obj(
+    files: ba_commands.assets.files.FileAccess,
+    dir: str,
+    obj_bytes: [u8],
+) -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs } {
+    let pre: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>()
+    let mtls: Vec<str> = ba_commands.assets.obj.referenced_mtls(obj_bytes)
+    for mtl in mtls {
+        if !pre.contains(mtl) {
+            let r: Result<Vec<u8>, ba_protocol.CommandError> = load_resource(files, dir, mtl)
+            match r {
+                .Ok(data) => {
+                    let texs: Vec<str> = ba_commands.assets.obj.referenced_textures(data.view_of())
+                    let mtl_key: str = mtl.clone()
+                    for tex in texs {
+                        if !pre.contains(tex) {
+                            let tr: Result<Vec<u8>, ba_protocol.CommandError> = load_resource(files, dir, tex)
+                            match tr {
+                                .Ok(td) => {
+                                    let tex_key: str = tex.clone()
+                                    pre.insert(move tex_key, move td)
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    pre.insert(move mtl_key, move data)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    pre
+}
+
+priv fn load_resource(
+    files: ba_commands.assets.files.FileAccess,
+    dir: str,
+    relative: str,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let file: str = beside(dir, relative)?
+    let resolved: str = files.source(file)?
+    files.read(resolved)
+}
+
+priv fn beside(dir: str, relative: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let outside: str = "'$relative' is outside the asset's directory"
+    if relative.is_empty() || ba_commands.path.is_abs(relative) || ba_commands.path.has_parent_component(relative) {
+        return .Err(ba_commands.jv.err_val_hint(outside, "Nothing was added to the scene."))
+    }
+    let root: str = match ba_commands.path.physical(dir) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ba_commands.jv.err_io("canonicalize asset directory", dir, e)),
+    }
+    let joined: str = ba_commands.path.join(root, relative)
+    let file: str = match ba_commands.path.physical(joined) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read asset resource", relative, e)),
+    }
+    if !ba_commands.path.is_under(file, root) {
+        return .Err(ba_commands.jv.err_val_hint(outside, "Nothing was added to the scene."))
+    }
+    .Ok(file)
+}
+
+priv fn asset_dir(path: str) -> str needs { std.sys.Fs } {
+    let phys_res: Result<str, std.sys.IoError> = ba_commands.path.physical(path)
+    match phys_res {
+        .Ok(phys) => parent_or_dot(phys),
+        .Err(_) => parent_or_dot(path),
+    }
+}
+
+priv fn parent_or_dot(p: str) -> str {
+    let d: str = ba_commands.path.parent_or_empty(p)
+    if d.is_empty() {
+        return "."
+    }
+    d
+}
+
+priv fn scene_fps(e: ba_commands.dom.NativeEngine) -> Result<f32, ba_protocol.CommandError> {
+    let sc: ba_commands.dom.SceneData = match e.active_scene_data() {
+        .Ok(s) => s,
+        .Err(err) => return .Err(ba_commands.dom.ShimError.to_command_error(err, "import")),
+    }
+    let fps_val: f64 = sc.render.fps.to_f64()
+    let base_val: f64 = sc.render.fps_base.to_f64()
+    if base_val == 0.0 {
+        return .Ok(24.0f32)
+    }
+    .Ok((fps_val / base_val).to_f32())
+}
+
+priv fn import_failed(path: str, detail: str) -> ba_protocol.CommandError {
+    let msg: str = "Cannot import '$path': $detail"
+    ba_commands.jv.err_blender_hint(msg, "Nothing was added to the scene.")
+}
+
+priv fn linked_libraries(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for lib in e.doc.libraries {
+        let top: bool = match lib.parent {
+            .None => true,
+            .Some(_) => false,
+        }
+        if top && !lib.filepath.is_empty() {
+            let fp: str = lib.filepath.clone()
+            out.push(move fp)
+        }
+    }
+    out
+}
+
+priv fn datablocks_json(db: std.BTreeMap<str, Vec<str>>) -> (std.json.Value, u64) {
+    let out: std.json.Value = ba_commands.jv.obj()
+    let loaded: u64 = 0u64
+    let ks: Vec<str> = db.keys_cloned()
+    for k in ks {
+        let v: Vec<str> = match db.get_cloned(k) {
+            .Some(x) => x,
+            .None => Vec.new<str>(),
+        }
+        loaded += v.len()
+        let arr_v: std.json.Value = ba_commands.jv.str_list_v(v.view_of())
+        ba_commands.jv.set(mut out, k, move arr_v)
+    }
+    (out, loaded)
+}
+
+priv fn base_result(
+    path: str,
+    e: ba_commands.dom.NativeEngine,
+    elapsed_ms: f64,
+) -> std.json.Value {
+    let result: std.json.Value = ba_commands.jv.obj()
+    let p_v: std.json.Value = ba_commands.jv.str_v(path)
+    ba_commands.jv.set(mut result, "path", move p_v)
+    let link_v: std.json.Value = ba_commands.jv.bool_v(false)
+    ba_commands.jv.set(mut result, "link", move link_v)
+    let override_v: std.json.Value = ba_commands.jv.bool_v(false)
+    ba_commands.jv.set(mut result, "override", move override_v)
+    let db_v: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "datablocks", move db_v)
+    let lc_v: std.json.Value = ba_commands.jv.u64_v(0u64)
+    ba_commands.jv.set(mut result, "loaded_count", move lc_v)
+    let sh_v: std.json.Value = ba_commands.jv.arr()
+    ba_commands.jv.set(mut result, "shadowed", move sh_v)
+    let libs: Vec<str> = linked_libraries(e)
+    let libs_v: std.json.Value = ba_commands.jv.str_list_v(libs.view_of())
+    ba_commands.jv.set(mut result, "libraries", move libs_v)
+    let el_v: std.json.Value = ba_commands.jv.f64_v(elapsed_ms)
+    ba_commands.jv.set(mut result, "elapsed_ms", move el_v)
+    result
+}
+
+priv fn finish_model_result(
+    path: str,
+    warnings: Vec<str>,
+    built: ba_commands.assets.scene.Built,
+    e: ba_commands.dom.NativeEngine,
+    started: u64,
+) -> std.json.Value needs { std.sys.Clock } {
+    let loaded: u64 = built.datablocks
+    let db_v: std.json.Value = ba_commands.jv.obj()
+    let now: u64 = std.sys.Clock.now()
+    let elapsed_ms: f64 = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(started, now))
+    let result: std.json.Value = base_result(path, e, elapsed_ms)
+    ba_commands.jv.set(mut result, "datablocks", move db_v)
+    let lc_v: std.json.Value = ba_commands.jv.u64_v(loaded)
+    ba_commands.jv.set(mut result, "loaded_count", move lc_v)
+    if !warnings.is_empty() {
+        let ws_v: std.json.Value = ba_commands.jv.str_list_v(warnings.view_of())
+        ba_commands.jv.set(mut result, "warnings", move ws_v)
+    }
+    result
+}
+
+priv fn finish_module_result(
+    path: str,
+    module_result: std.json.Value,
+    e: ba_commands.dom.NativeEngine,
+    started: u64,
+) -> std.json.Value needs { std.sys.Clock } {
+    let has_loaded: bool = ba_commands.jv.has(module_result, "loaded_count")
+    let objects_count: u64 = match ba_commands.jv.get(module_result, "objects") {
+        .Some(ov) => json_list_len(ov),
+        .None => 0u64,
+    }
+    let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(module_result)
+    let now: u64 = std.sys.Clock.now()
+    let elapsed_ms: f64 = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(started, now))
+    let result: std.json.Value = base_result(path, e, elapsed_ms)
+    for (k, v) in entries {
+        let vc: std.json.Value = v.clone()
+        ba_commands.jv.set(mut result, k, move vc)
+    }
+    if !has_loaded && objects_count > 0u64 {
+        let lc_v: std.json.Value = ba_commands.jv.u64_v(objects_count)
+        ba_commands.jv.set(mut result, "loaded_count", move lc_v)
+    }
+    result
+}
+
+priv fn json_list_len(v: std.json.Value) -> u64 {
+    let items: Vec<std.json.Value> = ba_commands.jv.items(v)
+    items.len()
+}

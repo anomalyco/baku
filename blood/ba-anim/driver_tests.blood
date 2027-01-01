@@ -1,0 +1,1353 @@
+namespace ba_anim.driver
+
+// Tests for driver variables, RNA/IDProperty paths, use_self, F-Curve
+// modifiers and the driver expression VM, plus Blender 5.3 parity checks and
+// a 1,000-driver evaluation correctness check.
+
+priv const DRT_EXPRS: [str; 71] = [
+    "x + y * z - 0.5",
+    "7 // 2",
+    "-7 // 2",
+    "7 // -2",
+    "-7 // -2",
+    "7 % 3",
+    "-7 % 3",
+    "7 % -3",
+    "3.5 % 1.5",
+    "-2 ** 2",
+    "(-2) ** 2",
+    "2 ** -3",
+    "2 ** 3 ** 2",
+    "x ** 2 + y ** 2",
+    "~5",
+    "~(-3)",
+    "(0b1101 & 0b1011) | (0x04 ^ 0x01)",
+    "1 << 3",
+    "16 >> 2",
+    "0x10 + 0o10 + 0b10",
+    "1.0 if 0 <= x < 1 else 0.0",
+    "1.0 if -2 < y <= -1.25 < x < z else 0.0",
+    "1.0 if 0 > 1 > 1/0 else 4.5",
+    "1.0 if w in (1, 2, 3) else 0.0",
+    "1.0 if w not in [1, 3, 5] else 0.0",
+    "1.0 if z in [1, 2] else 7.0",
+    "(x and z) + (0 or y)",
+    "not 0 and 5.0",
+    "x * 2 if x > 0.5 else (x + 1 if x > 0.2 else -1)",
+    "(10, 20, 30, 40)[2]",
+    "[10, 20, 30, 40][-1]",
+    "sum([1, 2, 3, 4, 5][1:4])",
+    "sum((1, 2, 3, 4, 5)[::2], 10)",
+    "sum([1, 2, 3, 4][::-1][:2])",
+    "len((x, y, z, w))",
+    "min([z, x, y, w])",
+    "max((z, x, y, w))",
+    "pi + e + tau",
+    "abs(y) + fabs(y)",
+    "round(3.14159, 3)",
+    "round(2.675, 1)",
+    "int(-3.9) + float(2) + bool(x) + bool(0)",
+    "pow(2.5, 1.5)",
+    "clamp(x)",
+    "clamp(1.7)",
+    "clamp(-0.4, 0.1, 0.9)",
+    "clamp(y, -0.5, 0.5)",
+    "lerp(-2.0, 6.0, x)",
+    "smoothstep(0.1, 0.8, x)",
+    "radians(45.0) + degrees(pi / 6.0)",
+    "sin(x) + cos(y) + tan(0.4)",
+    "asin(0.35) + acos(0.35) + atan(0.5) + atan2(1.0, -1.0)",
+    "sinh(0.5) + cosh(0.5) + tanh(0.75)",
+    "sqrt(z) + exp(x) + log(z) + log(8.0, 2.0) + log2(16.0) + log10(1000.0)",
+    "floor(y) + ceil(y) + trunc(y) + fmod(-5.5, 2.0) + copysign(3.0, y)",
+    "isfinite(x) + isinf(inf) + isnan(nan) + isfinite(inf)",
+    "hypot(3.0, 4.0) + hypot(1.0, 2.0, 2.0)",
+    "1 - clamp(x * 2.0, 0, 1)",
+    "max(0, min(1, (x - 0.1) / 0.6)) * (1 - max(0, y))",
+    "sin(frame * 0.25) * 0.5 + 0.5",
+    "clamp(0.5 * (1.0 - cos(pi * x)), 0.0, 1.0)",
+    "(1.0 / (1.0 + exp(-4.0 * (x - 0.5))))",
+    "smoothstep(0.0, 1.0, abs(y) - 0.5) * copysign(1.0, y)",
+    "noise.noise((1.25, -0.5, 2.75))",
+    "noise.noise((1.25, -0.5, 2.75), noise_basis=\"PERLIN_NEW\")",
+    "noise.noise((1.25, -0.5, 2.75), noise_basis=\"BLENDER\")",
+    "noise.noise((1.25, -0.5, 2.75), noise_basis=\"CELLNOISE\")",
+    "noise.turbulence((0.3, 1.7, -2.1), 3, False)",
+    "noise.turbulence((0.3, 1.7, -2.1), 4, True, noise_basis=\"PERLIN_NEW\", amplitude_scale=0.6, frequency_scale=2.1)",
+    "noise.fractal((0.8, -1.2, 0.4), 0.75, 2.0, 3.5)",
+    "noise.fractal((0.8, -1.2, 0.4), 1.0, 2.0, 3.0, noise_basis=\"PERLIN_NEW\")",
+]
+
+priv const DRT_EXPECTED: [f64; 71] = [
+    -3.9000000953674316f64,
+    3.0f64,
+    -4.0f64,
+    -4.0f64,
+    3.0f64,
+    1.0f64,
+    2.0f64,
+    -2.0f64,
+    0.4999999403953552f64,
+    -4.0f64,
+    4.0f64,
+    0.125f64,
+    512.0f64,
+    1.684999942779541f64,
+    -6.0f64,
+    2.0f64,
+    13.0f64,
+    8.0f64,
+    4.0f64,
+    26.0f64,
+    1.0f64,
+    1.0f64,
+    4.5f64,
+    1.0f64,
+    1.0f64,
+    7.0f64,
+    1.75f64,
+    5.0f64,
+    1.350000023841858f64,
+    30.0f64,
+    40.0f64,
+    9.0f64,
+    19.0f64,
+    7.0f64,
+    4.0f64,
+    -1.25f64,
+    3.0f64,
+    12.143059730529785f64,
+    2.5f64,
+    3.1419999599456787f64,
+    2.700000047683716f64,
+    0.0f64,
+    3.9528470039367676f64,
+    0.3499999940395355f64,
+    1.0f64,
+    0.10000000149011612f64,
+    -0.5f64,
+    0.7999999523162842f64,
+    0.29154515266418457f64,
+    30.785398483276367f64,
+    1.0810134410858154f64,
+    4.39063835144043f64,
+    2.283870220184326f64,
+    14.249731063842773f64,
+    -8.5f64,
+    3.0f64,
+    8.0f64,
+    0.29999998211860657f64,
+    0.4166666567325592f64,
+    0.5705599784851074f64,
+    0.2730047404766083f64,
+    0.3543436825275421f64,
+    -0.84375f64,
+    -0.03283149003982544f64,
+    -0.2097635269165039f64,
+    0.2099768966436386f64,
+    -0.04228705167770386f64,
+    0.39584389328956604f64,
+    0.5984026193618774f64,
+    0.26851069927215576f64,
+    0.30329397320747375f64,
+]
+
+priv const DRT_VAR_NAMES: [str; 43] = [
+    "loc_diff_ob",
+    "rot_diff_ob",
+    "rot_diff_bone",
+    "tr_loc_x",
+    "tr_scale_avg",
+    "tr_scale_y",
+    "tr_rot_x_auto",
+    "tr_rot_y_zyx",
+    "tr_quat_w",
+    "tr_quat_x",
+    "tr_st_y_twist",
+    "tr_st_y_swing_x",
+    "tr_st_y_swing_w",
+    "tr_st_x_twist",
+    "tr_st_z_twist",
+    "sp_bone_prop",
+    "sp_bone_con",
+    "sp_shape_key",
+    "sp_shape_key_via_ob",
+    "sp_mod_levels",
+    "sp_mod_rlevels",
+    "sp_mod_thick",
+    "sp_ob_con",
+    "sp_mat_rough",
+    "sp_cam_lens",
+    "sp_cam_via_ob",
+    "sp_light_energy",
+    "sp_world_g",
+    "sp_scene_exp",
+    "ctx_scene_fps",
+    "ctx_vl_prop",
+    "self_loc_x",
+    "self_loc_sum",
+    "fm_gen_poly",
+    "fm_gen_fact",
+    "fm_fngen_sin",
+    "fm_limits",
+    "fm_stepped",
+    "fm_envelope",
+    "fm_cycles_rep",
+    "fm_cycles_mir",
+    "fm_noise",
+    "bpy_fallback",
+]
+
+priv const DRT_VAR_EXPECTED: [f64; 43] = [
+    5.0f64,
+    1.4562931060791016f64,
+    1.1487934589385986f64,
+    1.0f64,
+    2.0f64,
+    3.999999761581421f64,
+    0.40000003576278687f64,
+    -0.018239960074424744f64,
+    0.817545473575592f64,
+    0.2968801259994507f64,
+    -0.14749908447265625f64,
+    0.8065789341926575f64,
+    1.1403427124023438f64,
+    0.6966580152511597f64,
+    1.0252472162246704f64,
+    0.75f64,
+    0.6500000357627869f64,
+    0.625f64,
+    0.625f64,
+    2.0f64,
+    3.0f64,
+    0.125f64,
+    0.41999998688697815f64,
+    0.3700000047683716f64,
+    85.0f64,
+    85.0f64,
+    250.0f64,
+    0.20000000298023224f64,
+    0.75f64,
+    30.0f64,
+    2.5f64,
+    8.25f64,
+    1.0f64,
+    -0.5f64,
+    12.5f64,
+    1.7580233812332153f64,
+    2.25f64,
+    4.5f64,
+    9.5f64,
+    6.0f64,
+    0.5f64,
+    4.521234035491943f64,
+    112.0f64,
+]
+
+priv const DRT_TEMPLATES: [str; 10] = [
+    "clamp(a * 0.5 + b * 0.25, 0.0, 1.0)",
+    "1.0 - a",
+    "smoothstep(0.1, 0.9, a) * (1.0 - max(0.0, b))",
+    "lerp(-0.5, 0.5, clamp(a))",
+    "a * 2.0 if 0.0 <= a < 0.5 else 1.0 - (a - 0.5) * 0.5",
+    "sin(frame * 0.1 + c) * 0.25 + 0.5",
+    "max(0.0, min(1.0, (a - b) * 1.5))",
+    "sqrt(a * a + b * b) * 0.5",
+    "a ** 2 * (3.0 - 2.0 * a)",
+    "abs(a) + copysign(0.1, b)",
+]
+
+priv fn drt_names_xy() -> Vec<str> {
+    let names = Vec.with_capacity<str>(3u64)
+    names.push("frame")
+    names.push("x")
+    names.push("y")
+    return names
+}
+
+priv fn drt_names_xyzw() -> Vec<str> {
+    let names = Vec.with_capacity<str>(5u64)
+    names.push("frame")
+    names.push("x")
+    names.push("y")
+    names.push("z")
+    names.push("w")
+    return names
+}
+
+priv fn drt_compile_xy(expression: str) -> ba_anim.driver_vm.CompiledExpr fails { ba_anim.driver_vm.CompileError } {
+    let names = drt_names_xy()
+    return ba_anim.driver_vm.CompiledExpr.compile(expression, names.view_of())?
+}
+
+priv fn drt_eval0(expression: str) -> f64 fails { ba_anim.driver_vm.CompileError, ba_anim.driver_vm.EvalError } {
+    let c = drt_compile_xy(expression)?
+    let empty: Vec<f64> = Vec.new<f64>()
+    return c.eval_frame(0.0f64, empty.view_of())?
+}
+
+priv fn drt_eval_x(expression: str, x: f64) -> f64 fails { ba_anim.driver_vm.CompileError, ba_anim.driver_vm.EvalError } {
+    let c = drt_compile_xy(expression)?
+    let vars: [f64; 1] = [x]
+    return c.eval_frame(0.0f64, vars)?
+}
+
+priv fn drt_eval_with(expression: str, frame: f64, vars: [f64]) -> f64 fails { ba_anim.driver_vm.CompileError, ba_anim.driver_vm.EvalError } {
+    let c = drt_compile_xy(expression)?
+    return c.eval_frame(frame, vars)?
+}
+
+priv fn drt_compile_fails(expression: str) -> bool {
+    let names = drt_names_xy()
+    let res = try ba_anim.driver_vm.CompiledExpr.compile(expression, names.view_of())
+    return match res {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn drt_eval_err_at(expression: str, x: f64) -> Option<ba_anim.driver_vm.EvalError> {
+    let c = match try drt_compile_xy(expression) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let vars: [f64; 1] = [x]
+    let res = try c.eval_frame(0.0f64, vars)
+    return match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn drt_near(a: f64, b: f64, eps: f64) -> bool {
+    return std.f64.abs(a - b) <= eps
+}
+
+priv fn drt_is_table_noise_index(i: u64) -> bool {
+    return i == 63u64 || i == 64u64 || i == 65u64 || i == 67u64 || i == 68u64 || i == 69u64 || i == 70u64
+}
+
+priv fn drt_noise_direct(i: u64) -> f64 {
+    match i {
+        63u64 => return ba_anim.driver_noise.noise(
+            [1.25f32, -0.5f32, 2.75f32],
+            ba_anim.driver_noise.NoiseBasis.PerlinOriginal
+        ),
+        64u64 => return ba_anim.driver_noise.noise(
+            [1.25f32, -0.5f32, 2.75f32],
+            ba_anim.driver_noise.NoiseBasis.PerlinNew
+        ),
+        65u64 => return ba_anim.driver_noise.noise(
+            [1.25f32, -0.5f32, 2.75f32],
+            ba_anim.driver_noise.NoiseBasis.Blender
+        ),
+        67u64 => return ba_anim.driver_noise.turbulence(
+            [0.3f32, 1.7f32, -2.1f32],
+            3i32,
+            false,
+            ba_anim.driver_noise.NoiseBasis.PerlinOriginal,
+            0.5f32,
+            2.0f32
+        ),
+        68u64 => return ba_anim.driver_noise.turbulence(
+            [0.3f32, 1.7f32, -2.1f32],
+            4i32,
+            true,
+            ba_anim.driver_noise.NoiseBasis.PerlinNew,
+            0.6f32,
+            2.1f32
+        ),
+        69u64 => return ba_anim.driver_noise.fractal(
+            [0.8f32, -1.2f32, 0.4f32],
+            0.75f32,
+            2.0f32,
+            3.5f32,
+            ba_anim.driver_noise.NoiseBasis.PerlinOriginal
+        ),
+        70u64 => return ba_anim.driver_noise.fractal(
+            [0.8f32, -1.2f32, 0.4f32],
+            1.0f32,
+            2.0f32,
+            3.0f32,
+            ba_anim.driver_noise.NoiseBasis.PerlinNew
+        ),
+        _ => return 0.0f64,
+    }
+}
+
+priv fn drt_noise_bound(i: u64) -> f64 {
+    match i {
+        63u64 => return 1.001f64,
+        64u64 => return 1.001f64,
+        65u64 => return 1.001f64,
+        67u64 => return 1.76f64,
+        68u64 => return 2.18f64,
+        69u64 => return 2.06f64,
+        70u64 => return 1.76f64,
+        _ => return 0.0f64,
+    }
+}
+
+priv fn drt_var_value(vals: ba_anim.action.Values, name: str) -> f64 needs { std.test.Asserts } {
+    let key = "[\"${name}\"]"
+    match ba_anim.action.Values.get(vals, key, 0i32) {
+        .Some(v) => return v.to_f64(),
+        .None => {
+            std.test.assert_msg(false, "missing driver output entry ${name}")
+            return 0.0f64
+        }
+    }
+}
+
+priv fn drt_probe_value(vals: ba_anim.action.Values, i: u64) -> f64 needs { std.test.Asserts } {
+    let key = "[\"p${i}\"]"
+    match ba_anim.action.Values.get(vals, key, 0i32) {
+        .Some(v) => return v.to_f64(),
+        .None => {
+            std.test.assert_msg(false, "missing Probe driver output p${i}")
+            return 0.0f64
+        }
+    }
+}
+
+priv fn drt_expect_value(vals: ba_anim.action.Values, path: str, index: i32, expected: f32) {
+    match ba_anim.action.Values.get(vals, path, index) {
+        .Some(v) => assert v == expected,
+        .None => assert false,
+    }
+}
+
+priv fn drt_locate_blend() -> str needs { std.sys.Fs, std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let one = std.path.join_in(flavor, "crates", "ba-anim")
+    let two = std.path.join_in(flavor, one, "tests")
+    let direct = std.path.join_in(flavor, two, "driver_parity.blend")
+    if std.sys.Fs.exists(direct) ?? false {
+        return direct
+    }
+    let up1 = std.path.join_in(flavor, "../..", "crates")
+    let up2 = std.path.join_in(flavor, up1, "ba-anim")
+    let up3 = std.path.join_in(flavor, up2, "tests")
+    let relative = std.path.join_in(flavor, up3, "driver_parity.blend")
+    if std.sys.Fs.exists(relative) ?? false {
+        return relative
+    }
+    let root = std.os.env("BAKU_REPO_ROOT") ?? ""
+    if root.len() > 0u64 {
+        let env1 = std.path.join_in(flavor, root, "crates")
+        let env2 = std.path.join_in(flavor, env1, "ba-anim")
+        let env3 = std.path.join_in(flavor, env2, "tests")
+        let from_env = std.path.join_in(flavor, env3, "driver_parity.blend")
+        if std.sys.Fs.exists(from_env) ?? false {
+            return from_env
+        }
+    }
+    return ""
+}
+
+priv fn drt_bench_expected(template: u64, frame: f64) -> f64 {
+    let a = 0.42f64
+    let b = -0.18f64
+    let c = 1.3f64
+    match template {
+        0u64 => {
+            let v = a * 0.5f64 + b * 0.25f64
+            if v < 0.0f64 { return 0.0f64 }
+            if v > 1.0f64 { return 1.0f64 }
+            return v
+        }
+        1u64 => return 1.0f64 - a,
+        2u64 => {
+            let t = (a - 0.1f64) / 0.8f64
+            let ss = t * t * (3.0f64 - 2.0f64 * t)
+            let m = if b > 0.0f64 { b } else { 0.0f64 }
+            return ss * (1.0f64 - m)
+        }
+        3u64 => return -0.5f64 + 1.0f64 * a,
+        4u64 => {
+            if a >= 0.0f64 && a < 0.5f64 { return a * 2.0f64 }
+            return 1.0f64 - (a - 0.5f64) * 0.5f64
+        }
+        5u64 => return std.f64.sin(frame * 0.1f64 + c) * 0.25f64 + 0.5f64,
+        6u64 => {
+            let v = (a - b) * 1.5f64
+            if v < 0.0f64 { return 0.0f64 }
+            if v > 1.0f64 { return 1.0f64 }
+            return v
+        }
+        7u64 => return std.f64.sqrt(a * a + b * b) * 0.5f64,
+        8u64 => return a * a * (3.0f64 - 2.0f64 * a),
+        9u64 => {
+            let abs_a = if a < 0.0f64 { -a } else { a }
+            let signed = if b < 0.0f64 { -0.1f64 } else { 0.1f64 }
+            return abs_a + signed
+        }
+        _ => return 0.0f64,
+    }
+}
+
+test "compiled_vm_matches_blender_5_3_expressions" {
+    let names = drt_names_xyzw()
+    let vars: [f64; 5] = [12.0f64, 0.35f64, -1.25f64, 3.0f64, 2.0f64]
+    assert DRT_EXPRS.len() == 71u64
+    assert DRT_EXPECTED.len() == 71u64
+    let i = 0u64
+    while i < 71u64 {
+        let c = ba_anim.driver_vm.CompiledExpr.compile(DRT_EXPRS[i], names.view_of())?
+        let got = c.eval_f32(vars)?.to_f64()
+        if drt_is_table_noise_index(i) {
+            assert std.f64.is_finite(got)
+            let again = c.eval_f32(vars)?.to_f64()
+            assert again == got
+            let direct = drt_noise_direct(i)
+            assert drt_near(got, direct, 1e-12f64)
+            assert std.f64.abs(got) <= drt_noise_bound(i)
+        } else {
+            let expected = DRT_EXPECTED[i]
+            let err = std.f64.abs(got - expected)
+            let tol = 1e-6f64 * std.f64.max(std.f64.abs(expected), 1.0f64)
+            assert err <= tol
+        }
+        i += 1u64
+    }
+}
+
+test "clean_room_splitmix64_lattice_noise_tables" {
+    assert ba_anim.driver_noise.NOISE_SEED == 0x73696f6e756b6162u64
+    assert ba_anim.driver_noise.verify_tables_match_splitmix64()
+    let bases: [ba_anim.driver_noise.NoiseBasis; 4] = [
+        ba_anim.driver_noise.NoiseBasis.Blender,
+        ba_anim.driver_noise.NoiseBasis.PerlinOriginal,
+        ba_anim.driver_noise.NoiseBasis.PerlinNew,
+        ba_anim.driver_noise.NoiseBasis.CellNoise,
+    ]
+    for basis in bases {
+        let n1 = ba_anim.driver_noise.noise([0.1f32, 0.2f32, 0.3f32], basis)
+        let n2 = ba_anim.driver_noise.noise([1.1f32, -0.7f32, 2.3f32], basis)
+        assert std.f64.is_finite(n1) && std.f64.is_finite(n2)
+        assert n1 >= -1.0001f64 && n1 <= 1.0001f64
+        assert n2 >= -1.0001f64 && n2 <= 1.0001f64
+        assert n1 != n2
+    }
+    let t1 = ba_anim.driver_noise.turbulence(
+        [0.3f32, 1.7f32, -2.1f32],
+        4i32,
+        false,
+        ba_anim.driver_noise.NoiseBasis.PerlinOriginal,
+        0.5f32,
+        2.0f32
+    )
+    let t2 = ba_anim.driver_noise.turbulence(
+        [1.3f32, -0.7f32, 0.9f32],
+        4i32,
+        false,
+        ba_anim.driver_noise.NoiseBasis.PerlinOriginal,
+        0.5f32,
+        2.0f32
+    )
+    assert std.f64.is_finite(t1) && std.f64.is_finite(t2)
+    assert t1 != t2
+    let f1 = ba_anim.driver_noise.fractal(
+        [0.8f32, -1.2f32, 0.4f32],
+        0.75f32,
+        2.0f32,
+        3.5f32,
+        ba_anim.driver_noise.NoiseBasis.PerlinNew
+    )
+    let f2 = ba_anim.driver_noise.fractal(
+        [1.8f32, 0.2f32, -0.6f32],
+        0.75f32,
+        2.0f32,
+        3.5f32,
+        ba_anim.driver_noise.NoiseBasis.PerlinNew
+    )
+    assert std.f64.is_finite(f1) && std.f64.is_finite(f2)
+    assert f1 != f2
+}
+
+test "blend_file_drivers_match_blender_5_3" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = drt_locate_blend()
+        if path.len() == 0u64 {
+            std.test.assert_msg(
+                false,
+                "driver_parity.blend not found; expected crates/ba-anim/tests/driver_parity.blend, ../../crates/ba-anim/tests/driver_parity.blend, or BAKU_REPO_ROOT containing crates/ba-anim/tests/driver_parity.blend"
+            )
+            return
+        }
+        let owned = match ba_anim.blend.Blend.open(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.assert_msg(false, "failed to open driver_parity.blend")
+                return
+            }
+        }
+        let file = ba_anim.blend.BlendOwned.as_view(owned)
+        let probe_opt: Option<ba_anim.blend.Value> = .None
+        let var_opt: Option<ba_anim.blend.Value> = .None
+        for obj in file.ids("OB") {
+            let name = ba_anim.blend.Value.id_name(obj)
+            if name == "Probe" {
+                probe_opt = .Some(obj)
+            }
+            if name == "VarHost" {
+                var_opt = .Some(obj)
+            }
+        }
+        let probe = match probe_opt {
+            .Some(v) => v,
+            .None => {
+                std.test.assert_msg(false, "Probe object missing from driver_parity.blend")
+                return
+            }
+        }
+        let probe_drivers = Drivers.read_at(probe, 12.0f32)?
+        assert Drivers.warnings(probe_drivers).len() == 0u64
+        let pvals = ba_anim.action.Values.new()
+        Drivers.evaluate(mut probe_drivers, 12.0f32, mut pvals)?
+
+        let names = drt_names_xyzw()
+        let vars: [f64; 5] = [12.0f64, 0.35f64, -1.25f64, 3.0f64, 2.0f64]
+        let i = 0u64
+        while i < 71u64 {
+            let got = drt_probe_value(pvals, i)
+            assert std.f64.is_finite(got)
+            if drt_is_table_noise_index(i) {
+                let c = ba_anim.driver_vm.CompiledExpr.compile(DRT_EXPRS[i], names.view_of())?
+                let vm = c.eval_f32(vars)?.to_f64()
+                assert drt_near(got, vm, 1e-12f64)
+                let direct = drt_noise_direct(i)
+                assert drt_near(got, direct, 1e-12f64)
+                assert std.f64.abs(got) <= drt_noise_bound(i)
+            } else {
+                let expected = DRT_EXPECTED[i]
+                let err = std.f64.abs(got - expected)
+                let tol = 1e-6f64 * std.f64.max(std.f64.abs(expected), 1.0f64)
+                assert err <= tol
+            }
+            i += 1u64
+        }
+
+        let vh = match var_opt {
+            .Some(v) => v,
+            .None => {
+                std.test.assert_msg(false, "VarHost object missing from driver_parity.blend")
+                return
+            }
+        }
+        let vh_drivers = Drivers.read_at(vh, 12.0f32)?
+        assert Drivers.warnings(vh_drivers).len() == 1u64
+        let vvals = ba_anim.action.Values.new()
+        Drivers.evaluate(mut vh_drivers, 12.0f32, mut vvals)?
+        let j = 0u64
+        while j < 43u64 {
+            let name = DRT_VAR_NAMES[j]
+            let got = drt_var_value(vvals, name)
+            let expected = DRT_VAR_EXPECTED[j]
+            let err = std.f64.abs(got - expected)
+            let tol = 1e-6f64 * std.f64.max(std.f64.abs(expected), 1.0f64)
+            assert err <= tol
+            j += 1u64
+        }
+    }
+}
+
+test "math_aliases_swizzles_random_and_python_fallback" {
+    let names = Vec.with_capacity<str>(2u64)
+    names.push("frame")
+    names.push("x")
+    let cases: [str; 11] = [
+        "math.sin(math.pi / 6.0) + math.cos(0.0)",
+        "math.sqrt(math.pow(3.0, 2.0) + 16.0)",
+        "math.tau - 2.0 * math.pi",
+        "math.log2(8.0) + math.log10(100.0) + math.floor(math.e)",
+        "math.copysign(2.0, -x) + math.isfinite(x) + math.isinf(math.inf) + math.isnan(math.nan)",
+        "(1.5, 2.5, 3.5).y + (10, 20, 30, 40).w",
+        "0x0",
+        "x**2",
+        "min(1,)",
+        "clamp(-0.5, 0.2)",
+        "0 <= noise.random() < 1",
+    ]
+    let expected: [f64; 11] = [
+        1.5f64,
+        5.0f64,
+        0.0f64,
+        7.0f64,
+        1.0f64,
+        42.5f64,
+        0.0f64,
+        4.0f64,
+        1.0f64,
+        0.2f64,
+        1.0f64,
+    ]
+    let vars: [f64; 2] = [1.0f64, 2.0f64]
+    let i = 0u64
+    while i < 11u64 {
+        let c = ba_anim.driver_vm.CompiledExpr.compile(cases[i], names.view_of())?
+        let got = c.eval(vars)?
+        assert drt_near(got, expected[i], 1e-12f64)
+        i += 1u64
+    }
+    let py_cases: [str; 5] = [
+        "bpy.context.scene.frame_current",
+        "import math",
+        "__import__('os')",
+        "1; 2",
+        "lambda x: x",
+    ]
+    for py_expr in py_cases {
+        let res = try ba_anim.driver_vm.CompiledExpr.compile(py_expr, names.view_of())
+        let ok = match res {
+            .Err(ba_anim.driver_vm.CompileError.RequiresPython(_)) => true,
+            _ => false,
+        }
+        assert ok
+    }
+}
+
+test "arithmetic_and_precedence_match_blender" {
+    assert drt_eval0("0")? == 0.0f64
+    assert drt_eval0("00")? == 0.0f64
+    assert drt_eval0("1.")? == 1.0f64
+    assert drt_eval0(".5")? == 0.5f64
+    assert drt_eval0("1.e+1")? == 10.0f64
+    assert drt_eval0("pi")? == std.f64.PI
+    assert drt_eval0("True")? == 1.0f64
+    assert drt_eval0("False")? == 0.0f64
+    assert drt_eval0("1 + -2 * 3")? == -5.0f64
+    assert drt_eval0("(1 + -2) * 3")? == -3.0f64
+    assert drt_eval0("-1 + 2 * 3")? == 5.0f64
+    assert drt_eval0("3 * (-2 + 1)")? == -3.0f64
+    assert drt_eval0("+1")? == 1.0f64
+    assert drt_eval_x("-x", 1.0f64)? == -1.0f64
+    assert drt_eval_x("3/x", 2.0f64)? == 1.5f64
+    let v: [f64; 2] = [1.0f64, 2.0f64]
+    assert drt_eval_with("x*10 + y", 0.0f64, v)? == 12.0f64
+}
+
+test "comparisons_boolean_logic_and_ternary" {
+    assert drt_eval_x("1 == x", 1.0f64)? == 1.0f64
+    assert drt_eval_x("1 == x", 2.0f64)? == 0.0f64
+    assert drt_eval_x("1 != x", 2.0f64)? == 1.0f64
+    assert drt_eval_x("1 < x", 2.0f64)? == 1.0f64
+    assert drt_eval_x("1 <= x", 1.0f64)? == 1.0f64
+    assert drt_eval_x("x > 1", 2.0f64)? == 1.0f64
+    assert drt_eval_x("x >= 1", 1.0f64)? == 1.0f64
+    assert drt_eval0("1 < 2 < 3")? == 1.0f64
+    assert drt_eval0("1 < 2 == 2")? == 1.0f64
+    assert drt_eval0("1 < 2 < 2 < 3")? == 0.0f64
+    assert drt_eval0("1 < 2 <= 2 < 3")? == 1.0f64
+    assert drt_eval_x("1 < x < 3", 2.0f64)? == 1.0f64
+    assert drt_eval_x("1 < x < 3", 1.0f64)? == 0.0f64
+    assert drt_eval0("not 2")? == 0.0f64
+    assert drt_eval0("not 0")? == 1.0f64
+    assert drt_eval0("not not 2")? == 1.0f64
+    assert drt_eval0("2 and 3")? == 3.0f64
+    assert drt_eval0("0 and 3")? == 0.0f64
+    assert drt_eval0("2 or 3")? == 2.0f64
+    assert drt_eval0("0 or 3")? == 3.0f64
+    assert drt_eval0("2 or 3 and 4")? == 2.0f64
+    assert drt_eval0("not 2 or 3 and 4")? == 4.0f64
+    let i = 0u64
+    while i <= 10u64 {
+        let x = i.to_f64()
+        let expected = if x < 4.0f64 {
+            x / 2.0f64
+        } else if x < 8.0f64 {
+            x - 2.0f64
+        } else {
+            x * 2.0f64 - 12.0f64
+        }
+        assert drt_eval_x("x / 2 if x < 4 else x - 2 if x < 8 else x*2 - 12", x)? == expected
+        i += 1u64
+    }
+    assert drt_eval0("0 > 1 > 1/0")? == 0.0f64
+}
+
+test "builtin_functions_match_blender" {
+    assert drt_eval0("sqrt(4)")? == 2.0f64
+    assert drt_eval_x("sqrt(x)", 4.0f64)? == 2.0f64
+    assert drt_eval0("fmod(3.5, 2)")? == 1.5f64
+    assert drt_eval0("pow(4, 0.5)")? == 2.0f64
+    assert drt_eval0("log(4, 2)")? == 2.0f64
+    assert drt_eval0("round(-0.5)")? == -1.0f64
+    assert drt_eval0("round(-0.4)")? == 0.0f64
+    assert drt_eval0("round(0.5)")? == 1.0f64
+    assert drt_eval0("clamp(-0.1)")? == 0.0f64
+    assert drt_eval0("clamp(0.5)")? == 0.5f64
+    assert drt_eval0("clamp(1.5)")? == 1.0f64
+    assert drt_eval0("clamp(0.5, 0.2, 0.3)")? == 0.3f64
+    assert drt_eval0("clamp(0.0, 0.2, 0.3)")? == 0.2f64
+    assert drt_eval0("lerp(-10, 10, 0.25)")? == -5.0f64
+    assert drt_eval0("smoothstep(-10, 10, -5)")? == 0.15625f64
+    assert drt_eval0("smoothstep(-10, 10, 5)")? == 0.84375f64
+    assert drt_eval0("min(3, 1, 2)")? == 1.0f64
+    assert drt_eval0("max(3, 1, 2)")? == 3.0f64
+    assert drt_eval0("min(1, 1e999)")? == 1.0f64
+    assert drt_eval0("abs(-3)")? == 3.0f64
+    assert drt_eval0("floor(1.5)")? == 1.0f64
+    assert drt_eval0("ceil(1.5)")? == 2.0f64
+    assert drt_eval0("int(-1.5)")? == -1.0f64
+    assert drt_near(drt_eval0("radians(180)")?, std.f64.PI, 1e-12f64)
+    assert drt_near(drt_eval0("degrees(pi)")?, 180.0f64, 1e-12f64)
+    assert drt_near(drt_eval0("sin(0)")?, 0.0f64, 1e-12f64)
+    assert drt_near(drt_eval0("cos(0)")?, 1.0f64, 1e-12f64)
+    assert drt_near(drt_eval0("atan2(1, 1)")?, std.f64.PI / 4.0f64, 1e-12f64)
+}
+
+test "duplicate_parameters_resolve_to_last" {
+    let names = Vec.with_capacity<str>(4u64)
+    names.push("frame")
+    names.push("x")
+    names.push("y")
+    names.push("x")
+    let expr = ba_anim.driver_vm.CompiledExpr.compile("x*10 + y", names.view_of())?
+    let vars: [f64; 3] = [1.0f64, 2.0f64, 3.0f64]
+    assert expr.eval_frame(0.0f64, vars)? == 32.0f64
+}
+
+test "frame_and_variables_are_parameters" {
+    let vx: [f64; 1] = [2.0f64]
+    assert drt_eval_with("frame*0.5 + x", 10.0f64, vx)? == 7.0f64
+    let vz: [f64; 1] = [0.0f64]
+    assert drt_eval_with("1 + x if frame > 3 else 2", 4.0f64, vz)? == 1.0f64
+    assert drt_eval_with("1 + x if frame > 3 else 2", 2.0f64, vz)? == 2.0f64
+}
+
+test "parse_failures_match_blender" {
+    let cases: [str; 24] = [
+        "",
+        "01",
+        "0 0",
+        "0.5e+",
+        "Pi",
+        "sqrt",
+        "sqrt()",
+        "sqrt(1,2)",
+        "pi()",
+        "max()",
+        "min()",
+        "(1+2",
+        "1 if 2",
+        "1 if 2 else",
+        "1 < 2 <",
+        "1 +",
+        "1 *",
+        "1 and",
+        "1 or",
+        "sqrt(1",
+        "fmod(1,",
+        "location",
+        "1 if 2 else 3 else 4",
+        "{1}",
+    ]
+    for expression in cases {
+        assert drt_compile_fails(expression)
+    }
+}
+
+test "limits_are_enforced" {
+    let long = std.text.repeat("1+", 200u64)
+    long.push("1")
+    assert drt_compile_fails(long)
+    let nested = ""
+    let i = 0u64
+    while i < 200u64 {
+        nested.push("(")
+        i += 1u64
+    }
+    nested.push("1")
+    let j = 0u64
+    while j < 200u64 {
+        nested.push(")")
+        j += 1u64
+    }
+    assert drt_compile_fails(nested)
+}
+
+test "math_errors_are_detected" {
+    let expressions: [str; 14] = [
+        "1/0",
+        "0/0",
+        "1/x",
+        "sqrt(-1)",
+        "sqrt(x)",
+        "pow(-1, 0.5)",
+        "pow(0, -1)",
+        "fmod(1, 0)",
+        "log(0)",
+        "log(-1)",
+        "asin(2)",
+        "1/0 + 1",
+        "atan(1/0)",
+        "min(3, 1/0)",
+    ]
+    let xs: [f64; 14] = [
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        -1.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+    ]
+    let i = 0u64
+    while i < 14u64 {
+        match drt_eval_err_at(expressions[i], xs[i]) {
+            .Some(ba_anim.driver_vm.EvalError.Math) => {}
+            _ => assert false,
+        }
+        i += 1u64
+    }
+    let c = drt_compile_xy("sqrt(x) + 1 / max(0, x)")?
+    let bad: [f64; 1] = [-1.0f64]
+    match try c.eval_frame(0.0f64, bad) {
+        .Err(ba_anim.driver_vm.EvalError.Math) => {}
+        _ => assert false,
+    }
+    let zero: [f64; 1] = [0.0f64]
+    match try c.eval_frame(0.0f64, zero) {
+        .Err(ba_anim.driver_vm.EvalError.Math) => {}
+        _ => assert false,
+    }
+    let good: [f64; 1] = [1.0f64]
+    assert c.eval_frame(0.0f64, good)? == 2.0f64
+}
+
+priv fn drt_path_is(path: str, expected: Vec<dr_PathSegment>) -> bool {
+    let got = dr_parse_rna_path(path)
+    match got {
+        .Some(segs) => {
+            if segs.len() != expected.len() { return false }
+            let i = 0u64
+            while i < segs.len() {
+                match segs[i] {
+                    dr_PathSegment.Key(k) => {
+                        match expected[i] {
+                            dr_PathSegment.Key(ek) => if k != ek { return false },
+                            _ => return false,
+                        }
+                    }
+                    dr_PathSegment.Index(v) => {
+                        match expected[i] {
+                            dr_PathSegment.Index(ev) => if v != ev { return false },
+                            _ => return false,
+                        }
+                    }
+                    dr_PathSegment.Member(m) => {
+                        match expected[i] {
+                            dr_PathSegment.Member(em) => if m != em { return false },
+                            _ => return false,
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            return true
+        }
+        .None => return false,
+    }
+}
+
+priv fn drt_path_key1(path: str, key: str) -> bool {
+    let expected = Vec.new<dr_PathSegment>()
+    expected.push(dr_PathSegment.Key(key.clone()))
+    return drt_path_is(path, expected)
+}
+
+priv fn drt_path_two_keys(path: str, k0: str, k1: str) -> bool {
+    let expected = Vec.new<dr_PathSegment>()
+    expected.push(dr_PathSegment.Key(k0.clone()))
+    expected.push(dr_PathSegment.Key(k1.clone()))
+    return drt_path_is(path, expected)
+}
+
+priv fn drt_path_key_index(path: str, key: str, index: i64) -> bool {
+    let expected = Vec.new<dr_PathSegment>()
+    expected.push(dr_PathSegment.Key(key.clone()))
+    expected.push(dr_PathSegment.Index(index))
+    return drt_path_is(path, expected)
+}
+
+priv fn drt_path_key_member(path: str, key: str, member: str) -> bool {
+    let expected = Vec.new<dr_PathSegment>()
+    expected.push(dr_PathSegment.Key(key.clone()))
+    expected.push(dr_PathSegment.Member(member.clone()))
+    return drt_path_is(path, expected)
+}
+
+priv fn drt_path_none(path: str) -> bool {
+    match dr_parse_rna_path(path) {
+        .Some(_) => return false,
+        .None => return true,
+    }
+}
+
+priv fn drt_path_index1(path: str, index: i64) -> bool {
+    let expected = Vec.new<dr_PathSegment>()
+    expected.push(dr_PathSegment.Index(index))
+    return drt_path_is(path, expected)
+}
+
+test "path_parser_matches_blender" {
+    assert drt_path_key1("[\"cog_turn\"]", "cog_turn")
+    assert drt_path_two_keys("[\"a b\"][\"c\"]", "a b", "c")
+    assert drt_path_key1("[\"q\\\"uote\"]", "q\"uote")
+    assert drt_path_key_index("[\"vec\"][0]", "vec", 0i64)
+    assert drt_path_key_member("[\"vec\"].x", "vec", "x")
+    assert drt_path_none("")
+    assert drt_path_none("[\"unterminated]")
+    assert drt_path_none("[]")
+    assert drt_path_none("[\"a\"")
+    assert drt_path_none("[00]")
+    assert drt_path_index1("[-1]", -1i64)
+}
+
+priv fn drt_driver(
+    path: str,
+    index: i32,
+    kind: DrDriverKind,
+    vars: Vec<f64>,
+    expr: Option<ba_anim.driver_vm.CompiledExpr>
+) -> DrDriver {
+    return DrDriver {
+        remap: .None,
+        modifiers: .None,
+        self_vals: Vec.new<f64>(),
+        path: path.clone(),
+        index: index,
+        kind: kind,
+        vars: vars.clone(),
+        expr: expr.clone()
+    }
+}
+
+test "driver_modes_and_channels_write_values" {
+    let drivers_list = Vec.with_capacity<DrDriver>(10u64)
+    let v_x = Vec.new<f64>()
+    v_x.push(2.0f64)
+    drivers_list.push(drt_driver(
+        "pose.bones[\"a\"].location",
+        0i32,
+        DrDriverKind.Python,
+        v_x,
+        .Some(drt_compile_xy("x*3")?)
+    ))
+    let v_sum = Vec.new<f64>()
+    v_sum.push(1.0f64)
+    v_sum.push(2.0f64)
+    v_sum.push(3.0f64)
+    drivers_list.push(drt_driver(
+        "sum",
+        0i32,
+        DrDriverKind.Sum,
+        v_sum,
+        .None
+    ))
+    let v_avg = Vec.new<f64>()
+    v_avg.push(2.0f64)
+    v_avg.push(4.0f64)
+    drivers_list.push(drt_driver(
+        "avg",
+        1i32,
+        DrDriverKind.Average,
+        v_avg,
+        .None
+    ))
+    let v_min = Vec.new<f64>()
+    v_min.push(3.0f64)
+    v_min.push(1.0f64)
+    v_min.push(2.0f64)
+    drivers_list.push(drt_driver(
+        "min",
+        0i32,
+        DrDriverKind.Min,
+        v_min,
+        .None
+    ))
+    let v_max = Vec.new<f64>()
+    v_max.push(3.0f64)
+    v_max.push(1.0f64)
+    v_max.push(2.0f64)
+    drivers_list.push(drt_driver(
+        "max",
+        0i32,
+        DrDriverKind.Max,
+        v_max,
+        .None
+    ))
+    drivers_list.push(drt_driver(
+        "stored",
+        0i32,
+        DrDriverKind.Stored(0.25f32),
+        Vec.new<f64>(),
+        .None
+    ))
+    drivers_list.push(drt_driver(
+        "frame",
+        0i32,
+        DrDriverKind.Python,
+        Vec.new<f64>(),
+        .Some(drt_compile_xy("frame*2")?)
+    ))
+    drivers_list.push(drt_driver(
+        "error",
+        0i32,
+        DrDriverKind.Python,
+        Vec.new<f64>(),
+        .Some(drt_compile_xy("1/0")?)
+    ))
+    drivers_list.push(drt_driver(
+        "nonfinite",
+        0i32,
+        DrDriverKind.Python,
+        Vec.new<f64>(),
+        .Some(drt_compile_xy("1e999")?)
+    ))
+    drivers_list.push(drt_driver(
+        "empty",
+        0i32,
+        DrDriverKind.Python,
+        Vec.new<f64>(),
+        .None
+    ))
+    let drivers = Drivers {
+        drivers: drivers_list,
+        twists: Vec.new<DrTwist>(),
+        guards: Vec.new<DrGuard>(),
+        warnings: Vec.new<str>(),
+        rng: ba_anim.driver_noise.DEFAULT_RNG_SEED
+    }
+    let values = ba_anim.action.Values.new()
+    Drivers.evaluate(mut drivers, 3.0f32, mut values)?
+    drt_expect_value(values, "pose.bones[\"a\"].location", 0i32, 6.0f32)
+    drt_expect_value(values, "sum", 0i32, 6.0f32)
+    drt_expect_value(values, "avg", 1i32, 3.0f32)
+    drt_expect_value(values, "min", 0i32, 1.0f32)
+    drt_expect_value(values, "max", 0i32, 3.0f32)
+    drt_expect_value(values, "stored", 0i32, 0.25f32)
+    drt_expect_value(values, "frame", 0i32, 6.0f32)
+    drt_expect_value(values, "error", 0i32, 0.0f32)
+    drt_expect_value(values, "nonfinite", 0i32, 0.0f32)
+    drt_expect_value(values, "empty", 0i32, 0.0f32)
+}
+
+test "thousand_compiled_rig_drivers_evaluate_correctly" {
+    let names = Vec.with_capacity<str>(4u64)
+    names.push("frame")
+    names.push("a")
+    names.push("b")
+    names.push("c")
+    let compiled = Vec.with_capacity<ba_anim.driver_vm.CompiledExpr>(1000u64)
+    let i = 0u64
+    while i < 1000u64 {
+        let template = i % 10u64
+        compiled.push(ba_anim.driver_vm.CompiledExpr.compile(DRT_TEMPLATES[template], names.view_of())?)
+        i += 1u64
+    }
+    assert compiled.len() == 1000u64
+    for expr in compiled {
+        assert ba_anim.driver_vm.CompiledExpr.is_scalar_only(expr)
+    }
+    let frames = 0u64
+    while frames < 50u64 {
+        let frame_f64 = frames.to_f64()
+        let vars: [f64; 4] = [frame_f64, 0.42f64, -0.18f64, 1.3f64]
+        let k = 0u64
+        while k < 1000u64 {
+            let template = k % 10u64
+            let got = compiled[k].eval_f32(vars)?
+            assert std.f32.is_finite(got)
+            let expected = drt_bench_expected(template, frame_f64)
+            let err = std.f64.abs(got.to_f64() - expected)
+            let tol = 1e-5f64 * std.f64.max(std.f64.abs(expected), 1.0f64)
+            assert err <= tol
+            k += 1u64
+        }
+        frames += 1u64
+    }
+}
+test "evaluate_with_pose_substitutes_armature_twist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = drt_locate_blend()
+        if path.len() == 0u64 {
+            assert false
+            return
+        }
+        let owned = match ba_anim.blend.Blend.open(path) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let file = ba_anim.blend.BlendOwned.as_view(owned)
+        let rig = ba_anim.rig.Rig.read(file, "Rig", [])?
+        let plan = ba_anim.rig.Rig.pose(rig).clone()
+        let channels = ba_anim.pose.PosePlan.channels(plan).to_vec()
+        let ch = channels[0u64]
+        ch.rotation_euler = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+        channels[0u64] = ch
+        let expected = ba_anim.constraints.driver_rotation_channels(
+            channels[0u64].matrix()?,
+            1i32,
+            8i32,
+        )?
+        assert expected[0u64] > 0.99f32
+        let vars = Vec.new<f64>()
+        vars.push(0.0f64)
+        let drivers_list = Vec.new<DrDriver>()
+        drivers_list.push(drt_driver(
+            "location",
+            0i32,
+            DrDriverKind.Sum,
+            vars,
+            .None,
+        ))
+        let twists = Vec.new<DrTwist>()
+        twists.push(DrTwist {
+            channel: 0u64,
+            variable: 0u64,
+            bone: "Upper",
+            axis: 0u64,
+            constrained_space: false,
+        })
+        let drv = Drivers {
+            drivers: drivers_list,
+            twists: twists,
+            guards: Vec.new<DrGuard>(),
+            warnings: Vec.new<str>(),
+            rng: ba_anim.driver_noise.DEFAULT_RNG_SEED,
+        }
+        let values = ba_anim.action.Values.new()
+        Drivers.evaluate_with_pose(
+            mut drv,
+            12.0f32,
+            mut values,
+            plan,
+            channels.view_of(),
+        )?
+        let .Some(got) = values.get("location", 0i32) else {
+            assert false
+            return
+        }
+        assert std.f32.abs(got - expected[0u64]) <= 1e-5f32
+        let transform = ba_anim.binding.object_transform(
+            values,
+            ba_anim.armature.Transform.default(),
+        )?
+        assert transform.location.x > 0.99f32
+    }
+}
+
+test "armature_pose_target_uses_rig_and_cycle_guard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = drt_locate_blend()
+        if path.len() == 0u64 {
+            assert false
+            return
+        }
+        let owned = match ba_anim.blend.Blend.open(path) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let file = ba_anim.blend.BlendOwned.as_view(owned)
+        let rig0 = ba_anim.rig.Rig.read(file, "Rig", [])?
+        let eval = ba_anim.rig.Rig.evaluate(mut rig0.clone(), 12.0f32)?
+        let rig_val_opt: Option<ba_anim.blend.Value> = .None
+        for obj in file.ids("OB") {
+            if obj.id_name() == "Rig" {
+                rig_val_opt = .Some(obj)
+            }
+        }
+        let .Some(rig_val) = rig_val_opt else {
+            assert false
+            return
+        }
+        let g2 = DriverGuard.new()
+        assert DriverGuard.rig_insert(mut g2, rig_val.old)
+        let blocked = dr_armature_posed_matrix(rig_val, "Lower", 12.0f32, mut g2)
+        assert blocked is .None
+        let g3 = DriverGuard.new()
+        let first_opt = dr_armature_posed_matrix(rig_val, "Lower", 12.0f32, mut g3)
+        let .Some(first) = first_opt else {
+            assert false
+            return
+        }
+        let got = math.Mat4.mul(first.0, first.1)
+        let want = math.Mat4.mul(eval.world, eval.bones[1u64])
+        let ga = ba_anim.m4_to_cols_arr(got)
+        let wa = ba_anim.m4_to_cols_arr(want)
+        let ci = 0u64
+        while ci < 16u64 {
+            assert std.f32.abs(ga[ci] - wa[ci]) <= 1e-4f32
+            ci += 1u64
+        }
+        let second = dr_armature_posed_matrix(rig_val, "Lower", 12.0f32, mut g3)
+        assert second is .Some(_)
+    }
+}
+
+test "bench_thousand_compiled_rig_drivers_per_frame" {
+    let names = Vec.with_capacity<str>(4u64)
+    names.push("frame")
+    names.push("a")
+    names.push("b")
+    names.push("c")
+    let compiled = Vec.with_capacity<ba_anim.driver_vm.CompiledExpr>(1000u64)
+    let i = 0u64
+    while i < 1000u64 {
+        let template = i % 10u64
+        compiled.push(ba_anim.driver_vm.CompiledExpr.compile(DRT_TEMPLATES[template], names.view_of())?)
+        i += 1u64
+    }
+    assert compiled.len() == 1000u64
+    for expr in compiled {
+        assert ba_anim.driver_vm.CompiledExpr.is_scalar_only(expr)
+    }
+    let acc = 0.0f32
+    let warm = 0u64
+    while warm < 50u64 {
+        let frame = warm.to_f64()
+        let vars: [f64; 4] = [frame, 0.42f64, -0.18f64, 1.3f64]
+        let k = 0u64
+        while k < 1000u64 {
+            acc = acc + compiled[k].eval_f32(vars)?
+            k += 1u64
+        }
+        warm += 1u64
+    }
+    provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.now()
+        let f = 0u64
+        while f < 500u64 {
+            let frame = f.to_f64()
+            let vars: [f64; 4] = [frame, 0.42f64, -0.18f64, 1.3f64]
+            let k = 0u64
+            while k < 1000u64 {
+                acc = acc + compiled[k].eval_f32(vars)?
+                k += 1u64
+            }
+            f += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        assert t1 >= t0
+        let elapsed_ns = t1 - t0
+        let ms_per_frame = elapsed_ns.to_f64() / 500.0f64 / 1000000.0f64
+        assert std.f32.is_finite(acc)
+        assert ms_per_frame < 0.1f64
+    }
+}
+

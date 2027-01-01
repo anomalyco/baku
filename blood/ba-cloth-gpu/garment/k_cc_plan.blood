@@ -1,0 +1,413 @@
+namespace ba_cloth_gpu.garment
+
+// Dispatch sizes of the cloth contact passes, from what the last ones counted.
+// Word layouts (garment/cloth_contact_plan.wgsl, Rust cloth_contact.rs Tune):
+//   Substep 0..15: gravity.xyz | dt, time.xyzw, counts.xyzw, keep.xyzw.
+//   Tune 16..39 (24 words): 16 slack, 17 every, 18 recovery, 19 first,
+//     20 tangled, 21 edges, 22 reach, 23 heaviest, 24..26 mean.xyz, 27 grid,
+//     28 mode, 29 leaves, 30 most, 31 shorter, 32..35 room.xyzw (pairs,
+//     contacts, cuts, meets), 36..37 places.xy (slots of kept[0], kept[1]),
+//     38 decay, 39 pad.
+//   Room 4 words at 40..43 for the full-Tune plan entries, or at 16..19 for
+//   the entries that only read room (compare, check, zones).
+// One workgroup of one thread each; every entry is idempotent over the state
+// it reads and writes status/counts/sizes only.
+
+priv const kcp_PAIRS: u32 = 0u32
+priv const kcp_CONTACTS: u32 = 1u32
+priv const kcp_CUTS: u32 = 2u32
+priv const kcp_LAST: u32 = 3u32
+priv const kcp_KEPT: u32 = 4u32
+priv const kcp_TIED: u32 = 5u32
+priv const kcp_ROUND: u32 = 6u32
+priv const kcp_GIVEN_UP: u32 = 7u32
+priv const kcp_NEAR: u32 = 8u32
+priv const kcp_MEETS: u32 = 9u32
+priv const kcp_SETTLED: u32 = 10u32
+priv const kcp_SINCE: u32 = 11u32
+priv const kcp_STRAYED: u32 = 12u32
+priv const kcp_OVER_PUSHED: u32 = 13u32
+priv const kcp_REBUILD: u32 = 14u32
+
+priv fn kcp_u32_of_bool(c: graphics.shaders.Bool) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    u_select(c, su(1u32), su(0u32))
+}
+
+priv fn kcp_aborted(status: graphics.shaders.RWBufferU32) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let flags = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_FLAGS))
+    let crossing = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_CROSSING))
+    flags.bit_and(su(FAIL_CAPACITY)).gt(su(0u32)).or(crossing.gt(su(0u32)))
+}
+
+priv fn kcp_lost_anything(status: graphics.shaders.RWBufferU32, room: U4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let given_up = rw_u_word(2u32, su(kcp_GIVEN_UP)).gt(su(0u32))
+    let ab = kcp_aborted(status)
+    let links = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_BODY_LINKS)).gt(su(0u32))
+    let touches = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_BODY_TOUCHES)).gt(su(0u32))
+    let need_pairs = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_PAIRS)).gt(room.x)
+    let need_contacts = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_CONTACTS)).gt(room.y)
+    let need_cuts = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_CUTS)).gt(room.z)
+    let need_meets = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_MEETS)).gt(room.w)
+    given_up.or(ab).or(links).or(touches).or(need_pairs).or(need_contacts).or(need_cuts).or(need_meets)
+}
+
+priv fn kcp_limit(status: graphics.shaders.RWBufferU32, count: u32, need: u32, most: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let cur = rw_u_word(2u32, su(count))
+    let _ = graphics.shaders.RWBufferU32.atomic_max(status, su(need), cur)
+    graphics.shaders.begin_if(cur.gt(most))
+        core_fail(status, FAIL_CAPACITY)
+        rw_u_word_set(2u32, su(count), most)
+        rw_u_word_set(2u32, su(kcp_GIVEN_UP), su(1u32))
+    graphics.shaders.end_if()
+}
+
+// Dispatch grid of n groups, tiled over y when n exceeds the 65535 per axis.
+priv fn kcp_tile(n: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    let small = u4(n, su(1u32), su(1u32), su(0u32))
+    let rows = n.sub(su(1u32)).div(su(65535u32)).add(su(1u32))
+    let big = u4(su(65535u32), rows, su(1u32), su(0u32))
+    u4_select(n.gt(su(65535u32)), big, small)
+}
+
+priv fn kcp_zero_size() -> U4 needs { graphics.shaders.ComputeBuild } {
+    u4(su(0u32), su(1u32), su(1u32), su(0u32))
+}
+
+priv fn kcp_groups(status: graphics.shaders.RWBufferU32, items: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    let ab = kcp_aborted(status)
+    let n = items.add(su(63u32)).div(su(64u32))
+    u4_select(ab, kcp_zero_size(), kcp_tile(n))
+}
+
+priv fn kcp_groups256(status: graphics.shaders.RWBufferU32, items: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    let ab = kcp_aborted(status)
+    let n = items.add(su(255u32)).div(su(256u32))
+    u4_select(ab, kcp_zero_size(), kcp_tile(n))
+}
+
+priv fn kcp_set_tree_sizes(run: graphics.shaders.Bool) needs { graphics.shaders.ComputeBuild } {
+    let n_local = graphics.shaders.local_u32(p_u(9u32))
+    let k = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+    let cur = graphics.shaders.LocalU32.get(n_local)
+    let next_n = cur.add(su(1023u32)).div(su(1024u32))
+    let g = u_select(run.and(cur.gt(su(0u32))), next_n, su(0u32))
+    rw_u_set_u4(3u32, k.add(su(12u32)).mul(su(4u32)), kcp_tile(g))
+    graphics.shaders.LocalU32.set(n_local, next_n)
+    graphics.shaders.end_for()
+}
+
+/// 11 face-quad search, 12..16 BVH refit levels, 17 keep.
+pub const PW_CCPLAN_PLAN_SEARCH: u32 = 16u32
+
+pub fn prog_ccplan_plan_search() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let run = kcp_aborted(status).not()
+        rw_u_word_set(2u32, su(kcp_REBUILD), kcp_u32_of_bool(run))
+        rw_u_word_set(2u32, su(kcp_STRAYED), su(0u32))
+        let counts_y = p_u(9u32)
+        let g11 = kcp_groups(status, counts_y.add(su(3u32)).div(su(4u32)))
+        rw_u_set_u4(3u32, su(44u32), u4_select(run, g11, kcp_zero_size()))
+        let last = rw_u_word(2u32, su(kcp_LAST))
+        let g17 = kcp_groups(status, last)
+        rw_u_set_u4(3u32, su(68u32), u4_select(run, g17, kcp_zero_size()))
+        kcp_set_tree_sizes(run)
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// In-substep recovery when check_stray found vertices outside their searched
+/// path on a non-scheduled substep. Launches 0 workgroups when none strayed.
+pub const PW_CCPLAN_PLAN_STRAY: u32 = 40u32
+
+pub fn prog_ccplan_plan_stray() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let strayed = rw_u_word(2u32, su(kcp_STRAYED))
+        rw_u_word_set(2u32, su(kcp_STRAYED), su(0u32))
+        let run = strayed.gt(su(0u32)).and(kcp_aborted(status).not())
+        rw_u_word_set(2u32, su(kcp_REBUILD), kcp_u32_of_bool(run))
+        graphics.shaders.begin_if(run.not())
+            let zero = kcp_zero_size()
+            rw_u_set_u4(3u32, su(64u32), zero)
+            rw_u_set_u4(3u32, su(68u32), zero)
+            rw_u_set_u4(3u32, su(72u32), zero)
+            rw_u_set_u4(3u32, su(44u32), zero)
+            rw_u_set_u4(3u32, su(28u32), zero)
+            kcp_set_tree_sizes(sb(false))
+        graphics.shaders.begin_else()
+            let counts_z = p_u(10u32)
+            let places = u_select(counts_z.eq(su(0u32)), p_u(36u32), p_u(37u32))
+            let counts_x = p_u(8u32)
+            let counts_y = p_u(9u32)
+            rw_u_set_u4(3u32, su(72u32), kcp_groups(status, strayed))
+            rw_u_set_u4(3u32, su(64u32), kcp_groups(status, counts_x.max(places)))
+            rw_u_set_u4(3u32, su(68u32), kcp_groups(status, rw_u_word(2u32, su(kcp_LAST))))
+            rw_u_set_u4(3u32, su(44u32), kcp_groups(status, counts_y.add(su(3u32)).div(su(4u32))))
+            kcp_set_tree_sizes(sb(true))
+        graphics.shaders.end_if()
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// In-substep recovery after solve + fence when check_late_stray expanded any
+/// vertex's searched ball. Launches 0 workgroups when none strayed.
+pub const PW_CCPLAN_PLAN_LATE: u32 = 16u32
+
+pub fn prog_ccplan_plan_late() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let strayed = rw_u_word(2u32, su(kcp_STRAYED))
+        rw_u_word_set(2u32, su(kcp_STRAYED), su(0u32))
+        let run = strayed.gt(su(0u32)).and(kcp_aborted(status).not())
+        rw_u_word_set(2u32, su(kcp_REBUILD), kcp_u32_of_bool(run))
+        graphics.shaders.begin_if(run.not())
+            let zero = kcp_zero_size()
+            rw_u_set_u4(3u32, su(44u32), zero)
+            rw_u_set_u4(3u32, su(28u32), zero)
+            kcp_set_tree_sizes(sb(false))
+        graphics.shaders.begin_else()
+            rw_u_word_set(2u32, su(kcp_MEETS), su(0u32))
+            rw_u_word_set(2u32, su(kcp_OVER_PUSHED), su(1u32))
+            let counts_y = p_u(9u32)
+            rw_u_set_u4(3u32, su(44u32), kcp_groups(status, counts_y.add(su(3u32)).div(su(4u32))))
+            kcp_set_tree_sizes(sb(true))
+        graphics.shaders.end_if()
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// Sizes compare only when this substep actually ran find.
+pub const PW_CCPLAN_PLAN_COMPARE: u32 = 20u32
+
+pub fn prog_ccplan_plan_compare() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let rebuild = rw_u_word(2u32, su(kcp_REBUILD))
+        graphics.shaders.begin_if(rebuild.eq(su(0u32)))
+            rw_u_set_u4(3u32, su(28u32), kcp_zero_size())
+        graphics.shaders.begin_else()
+            let room = p_u4(16u32)
+            kcp_limit(status, kcp_MEETS, STATUS_NEED_MEETS, room.w)
+            graphics.shaders.begin_if(kcp_lost_anything(status, room))
+                rw_u_word_set(2u32, su(kcp_GIVEN_UP), su(1u32))
+            graphics.shaders.end_if()
+            let meets = rw_u_word(2u32, su(kcp_MEETS))
+            rw_u_set_u4(3u32, su(28u32), kcp_groups(status, meets))
+        graphics.shaders.end_if()
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// 0 pairs, 1 contacts, 2 cuts, 3 vertices and 4 near/all pairs when there are
+/// cuts, 6 near/all pairs, 7 pairs of faces, 8 apply, 9 settle/apply_last,
+/// 10 fence.
+pub const PW_CCPLAN_PLAN: u32 = 44u32
+
+pub fn prog_ccplan_plan() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let room = p_u4(40u32)
+        kcp_limit(status, kcp_PAIRS, STATUS_NEED_PAIRS, room.x)
+        kcp_limit(status, kcp_CONTACTS, STATUS_NEED_CONTACTS, room.y)
+        kcp_limit(status, kcp_CUTS, STATUS_NEED_CUTS, room.z)
+        kcp_limit(status, kcp_MEETS, STATUS_NEED_MEETS, room.w)
+        let cuts0 = rw_u_word(2u32, su(kcp_CUTS))
+        let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_ALL_CUTS), cuts0)
+        graphics.shaders.begin_if(kcp_lost_anything(status, room))
+            rw_u_word_set(2u32, su(kcp_GIVEN_UP), su(1u32))
+        graphics.shaders.end_if()
+        let pairs_v = rw_u_word(2u32, su(kcp_PAIRS))
+        let contacts_v = rw_u_word(2u32, su(kcp_CONTACTS))
+        let cuts_v = rw_u_word(2u32, su(kcp_CUTS))
+        let last_v = rw_u_word(2u32, su(kcp_LAST))
+        let near_v = rw_u_word(2u32, su(kcp_NEAR))
+        let meets_v = rw_u_word(2u32, su(kcp_MEETS))
+        let over_v = rw_u_word(2u32, su(kcp_OVER_PUSHED))
+        let counts_x = p_u(8u32)
+        let counts_z = p_u(10u32)
+        let tangled = p_u(20u32)
+        let any_cut = kcp_u32_of_bool(cuts_v.gt(su(0u32)))
+        let any_contact = kcp_u32_of_bool(contacts_v.gt(su(0u32)))
+        let settle_b = contacts_v.gt(su(0u32)).or(last_v.gt(su(0u32))).or(counts_z.eq(su(0u32))).or(tangled.eq(su(0u32)).not())
+        let need_settle = kcp_u32_of_bool(settle_b)
+        let check_n = u_select(over_v.gt(su(0u32)), pairs_v, near_v)
+        rw_u_set_u4(3u32, su(0u32), kcp_groups(status, pairs_v))
+        rw_u_set_u4(3u32, su(4u32), kcp_groups(status, contacts_v))
+        rw_u_set_u4(3u32, su(8u32), kcp_groups(status, cuts_v))
+        rw_u_set_u4(3u32, su(12u32), kcp_groups(status, any_cut.mul(counts_x)))
+        rw_u_set_u4(3u32, su(16u32), kcp_groups(status, any_cut.mul(check_n)))
+        rw_u_set_u4(3u32, su(24u32), kcp_groups(status, need_settle.mul(check_n)))
+        rw_u_set_u4(3u32, su(28u32), kcp_groups(status, meets_v))
+        rw_u_set_u4(3u32, su(32u32), kcp_groups256(status, any_contact.mul(counts_x)))
+        rw_u_set_u4(3u32, su(36u32), kcp_groups256(status, need_settle.mul(counts_x)))
+        rw_u_set_u4(3u32, su(40u32), kcp_groups(status, need_settle.mul(counts_x)))
+        let ab = kcp_aborted(status)
+        rw_u_word_set(2u32, su(kcp_SETTLED), u_select(ab.not(), need_settle, su(0u32)))
+        let _ = graphics.shaders.RWBufferU32.atomic_max(status, su(STATUS_MOST_NEAR), near_v)
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// Refreshes sizes[6] (NEAR) and sizes[4] (AGAIN) after keep_in_path may have
+/// set OVER_PUSHED, so guard check widens to all PAIRS in-substep instead of
+/// re-running the whole frame.
+pub const PW_CCPLAN_PLAN_CHECK: u32 = 20u32
+
+pub fn prog_ccplan_plan_check() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let room = p_u4(16u32)
+        kcp_limit(status, kcp_PAIRS, STATUS_NEED_PAIRS, room.x)
+        graphics.shaders.begin_if(kcp_lost_anything(status, room))
+            rw_u_word_set(2u32, su(kcp_GIVEN_UP), su(1u32))
+        graphics.shaders.end_if()
+        let pairs_v = rw_u_word(2u32, su(kcp_PAIRS))
+        rw_u_set_u4(3u32, su(0u32), kcp_groups(status, pairs_v))
+        let near_v = rw_u_word(2u32, su(kcp_NEAR))
+        let over_v = rw_u_word(2u32, su(kcp_OVER_PUSHED))
+        let settled_v = rw_u_word(2u32, su(kcp_SETTLED))
+        let check_n = u_select(over_v.gt(su(0u32)), pairs_v, near_v)
+        rw_u_set_u4(3u32, su(24u32), kcp_groups(status, settled_v.mul(check_n)))
+        let live_b = rw_u_word(3u32, su(12u32)).gt(su(0u32))
+        let live = kcp_u32_of_bool(live_b)
+        rw_u_set_u4(3u32, su(16u32), kcp_groups(status, live.mul(check_n)))
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// 2 ties, 3 vertices, 4 pairs to check again, 5 vertices of the first round.
+/// Ties add up over the rounds: a zone only ever grows.
+pub const PW_CCPLAN_PLAN_ZONES: u32 = 20u32
+
+pub fn prog_ccplan_plan_zones() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let room = p_u4(16u32)
+        kcp_limit(status, kcp_CUTS, STATUS_NEED_CUTS, room.z)
+        graphics.shaders.begin_if(kcp_lost_anything(status, room))
+            rw_u_word_set(2u32, su(kcp_GIVEN_UP), su(1u32))
+        graphics.shaders.end_if()
+        let cuts_v = rw_u_word(2u32, su(kcp_CUTS))
+        let tied_v = rw_u_word(2u32, su(kcp_TIED))
+        let added = u_select(cuts_v.gt(tied_v), cuts_v.sub(tied_v), su(0u32))
+        let fresh = kcp_u32_of_bool(added.gt(su(0u32)))
+        let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_ALL_TIES), added)
+        let pairs_v = rw_u_word(2u32, su(kcp_PAIRS))
+        let near_v = rw_u_word(2u32, su(kcp_NEAR))
+        let over_v = rw_u_word(2u32, su(kcp_OVER_PUSHED))
+        let counts_x = p_u(8u32)
+        let check_n = u_select(over_v.gt(su(0u32)), pairs_v, near_v)
+        let fresh_x = fresh.mul(counts_x)
+        rw_u_set_u4(3u32, su(8u32), kcp_groups(status, fresh.mul(cuts_v)))
+        rw_u_set_u4(3u32, su(12u32), kcp_groups(status, fresh_x))
+        rw_u_set_u4(3u32, su(16u32), kcp_groups(status, fresh.mul(check_n)))
+        let fifth = u_select(tied_v.eq(su(0u32)), fresh_x, su(0u32))
+        rw_u_set_u4(3u32, su(20u32), kcp_groups(status, fifth))
+        rw_u_word_set(2u32, su(kcp_TIED), cuts_v)
+        let round_v = rw_u_word(2u32, su(kcp_ROUND)).add(su(1u32))
+        rw_u_word_set(2u32, su(kcp_ROUND), round_v)
+        graphics.shaders.begin_if(fresh.eq(su(1u32)))
+            let _ = graphics.shaders.RWBufferU32.atomic_max(status, su(STATUS_ROUNDS), round_v)
+        graphics.shaders.end_if()
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// 2 edges through faces.
+pub const PW_CCPLAN_PLAN_PULL: u32 = 44u32
+
+pub fn prog_ccplan_plan_pull() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        graphics.shaders.begin_if(kcp_aborted(status))
+            rw_u_set_u4(3u32, su(8u32), kcp_zero_size())
+            rw_u_word_set(2u32, su(kcp_CUTS), su(0u32))
+        graphics.shaders.begin_else()
+            let cuts0 = rw_u_word(2u32, su(kcp_CUTS))
+            let _ = graphics.shaders.RWBufferU32.atomic_store(status, su(STATUS_TANGLES), cuts0)
+            let room = p_u4(40u32)
+            kcp_limit(status, kcp_CUTS, STATUS_NEED_CUTS, room.z)
+            let cuts_v = rw_u_word(2u32, su(kcp_CUTS))
+            rw_u_set_u4(3u32, su(8u32), kcp_groups(status, cuts_v))
+            let tangled = p_u(20u32)
+            graphics.shaders.begin_if(tangled.eq(su(0u32)))
+                let cuts_now = rw_u_word(2u32, su(kcp_CUTS))
+                graphics.shaders.begin_if(cuts_now.gt(su(0u32)))
+                    core_fail(status, FAIL_CAPACITY)
+                graphics.shaders.end_if()
+                rw_u_word_set(2u32, su(kcp_CUTS), su(0u32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// Updates STATUS_MORE and counts[GIVEN_UP] before watch reads them.
+/// Stray vertices are recovered in-substep and never trigger a whole-frame retry.
+pub const PW_CCPLAN_PLAN_WATCH: u32 = 44u32
+
+pub fn prog_ccplan_plan_watch() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let room = p_u4(40u32)
+        kcp_limit(status, kcp_PAIRS, STATUS_NEED_PAIRS, room.x)
+        let pairs_v = rw_u_word(2u32, su(kcp_PAIRS))
+        let mode = p_u(28u32)
+        graphics.shaders.begin_if(pairs_v.gt(su(0u32)).and(mode.eq(su(0u32))))
+            let _ = graphics.shaders.RWBufferU32.atomic_store(status, su(STATUS_MORE), su(1u32))
+            core_fail(status, FAIL_CAPACITY)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kcp_lost_anything(status, room))
+            rw_u_word_set(2u32, su(kcp_GIVEN_UP), su(1u32))
+        graphics.shaders.end_if()
+        rw_u_word_set(2u32, su(kcp_LAST), su(0u32))
+        rw_u_word_set(2u32, su(kcp_CONTACTS), su(0u32))
+        rw_u_word_set(2u32, su(kcp_NEAR), su(0u32))
+        rw_u_word_set(2u32, su(kcp_CUTS), su(0u32))
+        rw_u_word_set(2u32, su(kcp_TIED), su(0u32))
+        rw_u_word_set(2u32, su(kcp_ROUND), su(0u32))
+        rw_u_word_set(2u32, su(kcp_SETTLED), su(0u32))
+        rw_u_word_set(2u32, su(kcp_OVER_PUSHED), su(0u32))
+        rw_u_word_set(2u32, su(kcp_REBUILD), su(0u32))
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+/// Updates STATUS_CROSSING/STATUS_LET_THROUGH and counts[GIVEN_UP] and
+/// resets per-substep counters before finish reads them.
+pub const PW_CCPLAN_PLAN_FINISH: u32 = 44u32
+
+pub fn prog_ccplan_plan_finish() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let raw_cuts = rw_u_word(2u32, su(kcp_CUTS))
+        let room = p_u4(40u32)
+        kcp_limit(status, kcp_CUTS, STATUS_NEED_CUTS, room.z)
+        let tied_v = rw_u_word(2u32, su(kcp_TIED))
+        let left = u_select(raw_cuts.gt(tied_v), raw_cuts.sub(tied_v), su(0u32))
+        let tangles_now = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_TANGLES))
+        graphics.shaders.begin_if(left.gt(su(0u32)).and(tangles_now.eq(su(0u32))))
+            let tangled = p_u(20u32)
+            graphics.shaders.begin_if(tangled.eq(su(2u32)))
+                let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_LET_THROUGH), left)
+            graphics.shaders.begin_else()
+                let _ = graphics.shaders.RWBufferU32.atomic_max(status, su(STATUS_CROSSING), left)
+                core_fail(status, FAIL_CAPACITY)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kcp_lost_anything(status, room))
+            rw_u_word_set(2u32, su(kcp_GIVEN_UP), su(1u32))
+        graphics.shaders.end_if()
+        let contacts_v = rw_u_word(2u32, su(kcp_CONTACTS))
+        rw_u_word_set(2u32, su(kcp_LAST), contacts_v)
+        rw_u_word_set(2u32, su(kcp_CONTACTS), su(0u32))
+        rw_u_word_set(2u32, su(kcp_NEAR), su(0u32))
+        rw_u_word_set(2u32, su(kcp_CUTS), su(0u32))
+        rw_u_word_set(2u32, su(kcp_TIED), su(0u32))
+        rw_u_word_set(2u32, su(kcp_ROUND), su(0u32))
+        rw_u_word_set(2u32, su(kcp_OVER_PUSHED), su(0u32))
+        rw_u_word_set(2u32, su(kcp_REBUILD), su(0u32))
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}

@@ -1,0 +1,621 @@
+namespace ba_cloth_gpu.garment
+
+// Shared garment geometry, BVH-walk, strain and BVH-refit helpers ported 1:1
+// from garment/{bvh,geometry,strain,bvh_refit,body_kept}.wgsl. Everything is
+// priv in namespace ba_cloth_gpu.garment so sibling kernel files can call the
+// bare names.
+//
+// GPU word layouts (std430, verified against the WGSL/Rust structs):
+//   BvhNode { lo: vec3f (words 0..2), primitive: u32 (3), hi: vec3f (4..6), unused: u32 (7) } = 8 words.
+//   Ridge   { a,b,left,right,shell: u32 (0..4), blunt: f32 (5), sharp_x: f32 (6), sharp_y: f32 (7) } = 8 words.
+//   Flat    { ids[3]: u32 (0..2), area: f32 (3), gradients: vec4f (4..7), turns: vec3f (8..10),
+//             material: u32 (11), give: vec4f (12..15) } = 16 words.
+//   bvh_refit Level uniform words 16..20: first(u32), count(u32), leaves(u32), substeps(f32), margin(f32).
+
+// ---------------------------------------------------------------------------
+// bvh.wgsl
+// ---------------------------------------------------------------------------
+
+pub const KGM_BVH_INNER: u32 = 0xffffffffu32
+
+priv struct KgmBvhNode {
+    priv lo: S3
+    priv primitive: graphics.shaders.Uint
+    priv hi: S3
+    priv unused: graphics.shaders.Uint
+}
+
+/// Loads one 8-word BvhNode from RO_U32(slot); lo/hi are raw f32 bits.
+priv fn kgm_bvh_load_ro(slot: u32, idx: graphics.shaders.Uint) -> KgmBvhNode needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(su(8u32))
+    KgmBvhNode {
+        lo: ro_us3(slot, base),
+        primitive: ro_u(slot, base.add(su(3u32))),
+        hi: ro_us3(slot, base.add(su(4u32))),
+        unused: ro_u(slot, base.add(su(7u32))),
+    }
+}
+
+/// all(node.lo <= hi) && all(node.hi >= lo)
+priv fn kgm_bvh_overlaps(node: KgmBvhNode, lo: S3, hi: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    s3_all_le(node.lo, hi).and(s3_all_le(lo, node.hi))
+}
+
+/// length(max(max(node.lo - p, p - node.hi), vec3f(0.0)))
+priv fn kgm_bvh_distance(node: KgmBvhNode, p: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_len(s3_max(s3_max(s3_sub(node.lo, p), s3_sub(p, node.hi)), s3_zero()))
+}
+
+/// Next node after n: 4n+1 when entering, otherwise the next sibling or 0 when done.
+priv fn kgm_bvh_next(n: graphics.shaders.Uint, enter: graphics.shaders.Bool) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let m = graphics.shaders.local_u32(n)
+    graphics.shaders.begin_if(enter.not())
+        graphics.shaders.begin_while(|| {
+            u_ne(m.get(), su(0u32)).and(m.get().bit_and(su(3u32)).eq(su(0u32)))
+        }, std.u32.MAX)
+            m.set(m.get().shr(su(2u32)).sub(su(1u32)))
+        graphics.shaders.end_while()
+    graphics.shaders.end_if()
+    let mv = m.get()
+    let normal = u_select(mv.eq(su(0u32)), su(0u32), mv.add(su(1u32)))
+    u_select(enter, n.mul(su(4u32)).add(su(1u32)), normal)
+}
+
+// ---------------------------------------------------------------------------
+// geometry.wgsl
+// ---------------------------------------------------------------------------
+
+/// Closest point to p on segment a-b, as the share of b.
+priv fn kgm_on_segment(p: S3, a: S3, b: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let e = s3_sub(b, a)
+    let l = s3_dot(e, e)
+    let out = graphics.shaders.local_f32(sf(0.0f32))
+    graphics.shaders.begin_if(s_ne(l, sf(0.0f32)))
+        out.set(s3_dot(s3_sub(p, a), e).div(l).clamp(sf(0.0f32), sf(1.0f32)))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+/// Barycentric weights of the closest point to p on triangle a-b-c.
+priv fn kgm_closest_on_triangle(p: S3, a: S3, b: S3, c: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let pa = s3_sub(a, p)
+    let pb = s3_sub(b, p)
+    let pc = s3_sub(c, p)
+    let ab = s3_sub(b, a)
+    let ac = s3_sub(c, a)
+    let n = s3_cross(ab, ac)
+    let area = s3_dot(n, n)
+    let size = s3_dot(ab, ab).max(s3_dot(ac, ac))
+    let out = l3_new(s3_zero())
+    let w = s3(
+        s3_dot(n, s3_cross(pb, pc)),
+        s3_dot(n, s3_cross(pc, pa)),
+        s3_dot(n, s3_cross(pa, pb)),
+    )
+    let area_ok = area.gt(sf(1e-10f32).mul(size).mul(size))
+    let inside = w.x.gt(sf(0.0f32)).and(w.y.gt(sf(0.0f32))).and(w.z.gt(sf(0.0f32)))
+    graphics.shaders.begin_if(area_ok.and(inside))
+        l3_set(out, s3_div_s(w, w.x.add(w.y).add(w.z)))
+    graphics.shaders.begin_else()
+        let s = s3(
+            kgm_on_segment(p, a, b),
+            kgm_on_segment(p, b, c),
+            kgm_on_segment(p, c, a),
+        )
+        let da = s3_add(pa, s3_scale(ab, s.x))
+        let db = s3_add(pb, s3_scale(s3_sub(c, b), s.y))
+        let dc = s3_sub(pc, s3_scale(ac, s.z))
+        let d = s3(s3_dot(da, da), s3_dot(db, db), s3_dot(dc, dc))
+        graphics.shaders.begin_if(d.x.le(d.y).and(d.x.le(d.z)))
+            l3_set(out, s3(sf(1.0f32).sub(s.x), s.x, sf(0.0f32)))
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(d.y.le(d.z))
+                l3_set(out, s3(sf(0.0f32), sf(1.0f32).sub(s.y), s.y))
+            graphics.shaders.begin_else()
+                l3_set(out, s3(s.z, sf(0.0f32), sf(1.0f32).sub(s.z)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+/// Closest points of segments a-b and c-d, as the shares of b and d.
+priv fn kgm_closest_on_segments(a: S3, b: S3, c: S3, d: S3) -> S2 needs { graphics.shaders.ComputeBuild } {
+    let u = s3_sub(b, a)
+    let w = s3_sub(d, c)
+    let r = s3_sub(a, c)
+    let uu = s3_dot(u, u)
+    let ww = s3_dot(w, w)
+    let n = s3_cross(u, w)
+    let nn = s3_dot(n, n)
+    let done = graphics.shaders.local_bool(sb(false))
+    let out = l2_new(s2_zero())
+    graphics.shaders.begin_if(nn.gt(sf(1e-8f32).mul(uu).mul(ww)))
+        let s_in = s3_dot(s3_cross(w, r), n).div(nn)
+        let t_in = s3_dot(s3_cross(u, r), n).div(nn)
+        let inner = s_in.gt(sf(0.0f32))
+            .and(s_in.lt(sf(1.0f32)))
+            .and(t_in.gt(sf(0.0f32)))
+            .and(t_in.lt(sf(1.0f32)))
+        graphics.shaders.begin_if(inner)
+            l2_set(out, s2(s_in, t_in))
+            done.set(sb(true))
+        graphics.shaders.end_if()
+    graphics.shaders.begin_else()
+        graphics.shaders.begin_if(uu.gt(sf(0.0f32)).and(ww.gt(sf(0.0f32))))
+            let p = s3_dot(r, u).neg().div(uu)
+            let q = p.add(s3_dot(w, u).div(uu))
+            let lo = p.min(q).max(sf(0.0f32))
+            let hi = p.max(q).min(sf(1.0f32))
+            graphics.shaders.begin_if(lo.lt(hi))
+                let par = sf(0.5f32).mul(lo.add(hi))
+                l2_set(out, s2(par, kgm_on_segment(s3_add(a, s3_scale(u, par)), c, d)))
+                done.set(sb(true))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+        let best_x = graphics.shaders.local_f32(sf(0.0f32))
+        let best_y = graphics.shaders.local_f32(kgm_on_segment(a, c, d))
+        let least = graphics.shaders.local_f32(sf(0.0f32))
+        let e0 = s3_sub(r, s3_scale(w, best_y.get()))
+        least.set(s3_dot(e0, e0))
+        let t1 = kgm_on_segment(b, c, d)
+        let e1 = s3_sub(s3_add(r, u), s3_scale(w, t1))
+        let l1 = s3_dot(e1, e1)
+        graphics.shaders.begin_if(l1.lt(least.get()))
+            least.set(l1)
+            best_x.set(sf(1.0f32))
+            best_y.set(t1)
+        graphics.shaders.end_if()
+        let s0 = kgm_on_segment(c, a, b)
+        let e2 = s3_add(r, s3_scale(u, s0))
+        let l2v = s3_dot(e2, e2)
+        graphics.shaders.begin_if(l2v.lt(least.get()))
+            least.set(l2v)
+            best_x.set(s0)
+            best_y.set(sf(0.0f32))
+        graphics.shaders.end_if()
+        let s1 = kgm_on_segment(d, a, b)
+        let e3 = s3_sub(s3_add(r, s3_scale(u, s1)), w)
+        let l3v = s3_dot(e3, e3)
+        graphics.shaders.begin_if(l3v.lt(least.get()))
+            best_x.set(s1)
+            best_y.set(sf(1.0f32))
+        graphics.shaders.end_if()
+        l2_set(out, s2(best_x.get(), best_y.get()))
+    graphics.shaders.end_if()
+    l2_get(out)
+}
+
+// ---------------------------------------------------------------------------
+// strain.wgsl
+// ---------------------------------------------------------------------------
+
+priv struct KgmFlat {
+    priv ids: U3
+    priv area: graphics.shaders.Scalar
+    priv gradients: S4
+    priv turns: S3
+    priv material: graphics.shaders.Uint
+    priv give: S4
+}
+
+priv struct KgmStrain {
+    priv value: S3
+    priv warp: S3
+    priv weft: S3
+    priv by_weft: S3
+    priv by_warp: S3
+    priv slope: graphics.shaders.Scalar
+}
+
+priv struct KgmPull {
+    priv weft: S3
+    priv warp: S3
+}
+
+/// Loads one 16-word Flat from RO_U32(slot).
+priv fn kgm_flat_load(slot: u32, idx: graphics.shaders.Uint) -> KgmFlat needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(su(16u32))
+    KgmFlat {
+        ids: ro_u3(slot, base),
+        area: ro_uf(slot, base.add(su(3u32))),
+        gradients: ro_us4(slot, base.add(su(4u32))),
+        turns: ro_us3(slot, base.add(su(8u32))),
+        material: ro_u(slot, base.add(su(11u32))),
+        give: ro_us4(slot, base.add(su(12u32))),
+    }
+}
+
+/// Strain of triangle a-b-c with gradients g (warp, weft, shear).
+priv fn kgm_strain(a: S3, b: S3, c: S3, g: S4) -> KgmStrain needs { graphics.shaders.ComputeBuild } {
+    let e = s3_sub(b, a)
+    let f = s3_sub(c, a)
+    let u = s3_add(s3_scale(e, g.x), s3_scale(f, g.z))
+    let w = s3_add(s3_scale(e, g.y), s3_scale(f, g.w))
+    let uu = s3_dot(u, u)
+    let ww = s3_dot(w, w)
+    let inv_lu = s_rsqrt(uu.max(sf(1e-12f32)))
+    let inv_lw = s_rsqrt(ww.max(sf(1e-12f32)))
+    let lu = s_select(uu.gt(sf(1e-12f32)), uu.mul(inv_lu), sf(1e-6f32))
+    let lw = s_select(ww.gt(sf(1e-12f32)), ww.mul(inv_lw), sf(1e-6f32))
+    let weft = s3_scale(u, inv_lu)
+    let warp = s3_scale(w, inv_lw)
+    let sine = s3_dot(weft, warp).clamp(sf(-0.9999f32), sf(0.9999f32))
+    let room = sf(1.0f32).sub(sine.mul(sine))
+    let slope = graphics.shaders.local_f32(sf(1.0f32))
+    let shear = graphics.shaders.local_f32(sine)
+    graphics.shaders.begin_if(sine.abs().gt(sf(0.01f32)))
+        let sh = sine.sign().mul(room.log().neg().sqrt())
+        shear.set(sh)
+        slope.set(sine.div(room.mul(sh)))
+    graphics.shaders.end_if()
+    let shear_v = shear.get()
+    let slope_v = slope.get()
+    KgmStrain {
+        value: s3(lw.sub(sf(1.0f32)), lu.sub(sf(1.0f32)), shear_v),
+        warp: warp,
+        weft: weft,
+        by_weft: s3_scale(s3_sub(warp, s3_scale(weft, sine)), slope_v.mul(inv_lu)),
+        by_warp: s3_scale(s3_sub(weft, s3_scale(warp, sine)), slope_v.mul(inv_lw)),
+        slope: slope_v,
+    }
+}
+
+/// Turns warp, weft and shear by angle given sin(2*angle) and cos(2*angle).
+priv fn kgm_turned_sc(v: S3, s: graphics.shaders.Scalar, c: graphics.shaders.Scalar, half: graphics.shaders.Scalar, inv_half: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let mean = sf(0.5f32).mul(v.y.add(v.x))
+    let apart = sf(0.5f32).mul(v.y.sub(v.x))
+    let across = v.z.mul(half)
+    let d = apart.mul(c).sub(across.mul(s))
+    s3(mean.sub(d), mean.add(d), apart.mul(s).add(across.mul(c)).mul(inv_half))
+}
+
+/// Turns warp, weft and shear by angle; half is 0.5 for strain and 1 for stress.
+priv fn kgm_turned(v: S3, angle: graphics.shaders.Scalar, half: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let out = l3_new(v)
+    graphics.shaders.begin_if(s_ne(angle, sf(0.0f32)))
+        let s = sf(2.0f32).mul(angle).sin()
+        let c = sf(2.0f32).mul(angle).cos()
+        let inv_half = s_select(half.eq(sf(0.5f32)), sf(2.0f32), sf(1.0f32))
+        l3_set(out, kgm_turned_sc(v, s, c, half, inv_half))
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+/// Solves a symmetric positive (semi-)definite 3x3 system after equilibration.
+priv fn kgm_solve3(m: M3, r: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let diag = s3(m.c0.x, m.c1.y, m.c2.z)
+    let top = diag.x.max(diag.y.max(diag.z))
+    let out = l3_new(s3_zero())
+    graphics.shaders.begin_if(top.gt(sf(1e-30f32)))
+        let safe = s3_max(diag, s3_splat(sf(1e-6f32).mul(top).max(sf(1e-30f32))))
+        let inv = s3(s_rsqrt(safe.x), s_rsqrt(safe.y), s_rsqrt(safe.z))
+        let a01 = m.c1.x.mul(inv.x).mul(inv.y)
+        let a02 = m.c2.x.mul(inv.x).mul(inv.z)
+        let a12 = m.c2.y.mul(inv.y).mul(inv.z)
+        let c00 = sf(1.0f32).sub(a12.mul(a12))
+        let c01 = a02.mul(a12).sub(a01)
+        let c02 = a01.mul(a12).sub(a02)
+        let d = c00.add(a01.mul(c01)).add(a02.mul(c02))
+        graphics.shaders.begin_if(d.abs().ge(sf(1e-12f32)))
+            let c11 = sf(1.0f32).sub(a02.mul(a02))
+            let c12 = a01.mul(a02).sub(a12)
+            let c22 = sf(1.0f32).sub(a01.mul(a01))
+            let b = s3_mul(r, inv)
+            let inv_d = sf(1.0f32).div(d)
+            let y = s3(
+                c00.mul(b.x).add(c01.mul(b.y)).add(c02.mul(b.z)),
+                c01.mul(b.x).add(c11.mul(b.y)).add(c12.mul(b.z)),
+                c02.mul(b.x).add(c12.mul(b.y)).add(c22.mul(b.z)),
+            )
+            l3_set(out, s3_mul(s3_scale(y, inv_d), inv))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+/// Inverse of a symmetric positive (semi-)definite 3x3: (diagonal, off-diagonal 01/02/12).
+priv fn kgm_inv3_sym(m: M3) -> (S3, S3) needs { graphics.shaders.ComputeBuild } {
+    let diag = s3(m.c0.x, m.c1.y, m.c2.z)
+    let top = diag.x.max(diag.y.max(diag.z))
+    let out_d = l3_new(s3_zero())
+    let out_o = l3_new(s3_zero())
+    graphics.shaders.begin_if(top.gt(sf(1e-30f32)))
+        let safe = s3_max(diag, s3_splat(sf(1e-6f32).mul(top).max(sf(1e-30f32))))
+        let inv = s3(s_rsqrt(safe.x), s_rsqrt(safe.y), s_rsqrt(safe.z))
+        let a01 = m.c1.x.mul(inv.x).mul(inv.y)
+        let a02 = m.c2.x.mul(inv.x).mul(inv.z)
+        let a12 = m.c2.y.mul(inv.y).mul(inv.z)
+        let c00 = sf(1.0f32).sub(a12.mul(a12))
+        let c01 = a02.mul(a12).sub(a01)
+        let c02 = a01.mul(a12).sub(a02)
+        let d = c00.add(a01.mul(c01)).add(a02.mul(c02))
+        graphics.shaders.begin_if(d.abs().ge(sf(1e-12f32)))
+            let c11 = sf(1.0f32).sub(a02.mul(a02))
+            let c12 = a01.mul(a02).sub(a12)
+            let c22 = sf(1.0f32).sub(a01.mul(a01))
+            let inv_d = sf(1.0f32).div(d)
+            let s = s3_scale(inv, inv_d)
+            l3_set(out_d, s3(
+                c00.mul(inv.x).mul(s.x),
+                c11.mul(inv.y).mul(s.y),
+                c22.mul(inv.z).mul(s.z),
+            ))
+            l3_set(out_o, s3(
+                c01.mul(inv.x).mul(s.y),
+                c02.mul(inv.x).mul(s.z),
+                c12.mul(inv.y).mul(s.z),
+            ))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    (l3_get(out_d), l3_get(out_o))
+}
+
+/// Pull on the weft and warp of a triangle from a push on warp, weft, shear.
+priv fn kgm_pull_of(push: S3, s: KgmStrain) -> KgmPull needs { graphics.shaders.ComputeBuild } {
+    KgmPull {
+        weft: s3_add(s3_scale(s.weft, push.y), s3_scale(s.by_weft, push.z)),
+        warp: s3_add(s3_scale(s.warp, push.x), s3_scale(s.by_warp, push.z)),
+    }
+}
+
+/// Push from a pull on the weft and warp of a triangle.
+priv fn kgm_push_of(p: KgmPull, s: KgmStrain) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let denom = s3_dot(s.by_warp, s.by_warp).add(s3_dot(s.by_weft, s.by_weft))
+    let shear = s_select(
+        denom.gt(sf(1e-20f32)),
+        s3_dot(p.warp, s.by_warp).add(s3_dot(p.weft, s.by_weft)).div(denom.max(sf(1e-20f32))),
+        sf(0.0f32),
+    )
+    s3(s3_dot(p.warp, s.warp), s3_dot(p.weft, s.weft), shear)
+}
+
+// ---------------------------------------------------------------------------
+// bvh_refit.wgsl (plus the OWN/WAY/CLOTH/FRAME/NO_ROOM/KEPT_TRUE snippets of bvh.rs)
+// ---------------------------------------------------------------------------
+
+priv const KGM_MODE_OWN: u32 = 0u32
+priv const KGM_MODE_WAY: u32 = 1u32
+priv const KGM_MODE_CLOTH: u32 = 2u32
+priv const KGM_MODE_FRAME: u32 = 3u32
+
+priv struct KgmExtent {
+    priv lo: S3
+    priv hi: S3
+}
+
+/// Where vertex i is n substeps ahead for the chosen motion mode.
+priv fn kgm_refit_at(mode: u32, i: graphics.shaders.Uint, n: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    if mode == KGM_MODE_OWN {
+        let base = i.mul(su(8u32))
+        let start = ro_s3(0u32, base)
+        let way = ro_s3(0u32, base.add(su(4u32)))
+        let w = ro_f(0u32, base.add(su(7u32)))
+        return s3_add(start, s3_scale(way, n.mul(w)))
+    }
+    if mode == KGM_MODE_WAY {
+        let base = i.mul(su(4u32))
+        return s3_sub(ro_s3(1u32, base), ro_s3(0u32, base))
+    }
+    if mode == KGM_MODE_FRAME {
+        let tx = p_f(4u32)
+        let ty = p_f(5u32)
+        let t = tx.add(ty.sub(tx).mul(n))
+        let base = i.mul(su(4u32))
+        let start = ro_s3(0u32, base)
+        let end = ro_s3(1u32, base)
+        return s3_add(start, s3_scale(s3_sub(end, start), t))
+    }
+    let base = i.mul(su(4u32))
+    let xs = rw_f_s3(0u32, base)
+    let out = l3_new(xs)
+    graphics.shaders.begin_if(s_ne(n, sf(1.0f32)))
+        let origin = rw_f_s3(1u32, base)
+        l3_set(out, s3_add(origin, s3_scale(s3_sub(xs, origin), n)))
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+/// Room on every side of vertex i (only the own-path motion has any).
+priv fn kgm_refit_room(mode: u32, i: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    if mode == KGM_MODE_OWN {
+        let base = i.mul(su(8u32))
+        return ro_f(0u32, base.add(su(3u32)))
+    }
+    sf(0.0f32)
+}
+
+/// kept(primitive): sharp_x > 0 for ridge trees, true otherwise.
+priv fn kgm_refit_kept(ridged: bool, primitive: graphics.shaders.Uint) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    if ridged {
+        return ro_uf(1u32, primitive.mul(su(8u32)).add(su(6u32))).gt(sf(0.0f32))
+    }
+    sb(true)
+}
+
+/// One leaf box: union over the three vertices, widened by room then margin.
+/// A primitive that is not kept gets the empty extent (3e38, -3e38).
+priv fn kgm_refit_leaf(mode: u32, ridged: bool, pbase: graphics.shaders.Uint, prim_w: graphics.shaders.Uint, substeps: graphics.shaders.Scalar, margin: graphics.shaders.Scalar) -> KgmExtent needs { graphics.shaders.ComputeBuild } {
+    let lo = l3_new(s3_splat(sf(3e38f32)))
+    let hi = l3_new(s3_splat(sf(-3e38f32)))
+    let keep = kgm_refit_kept(ridged, prim_w)
+    graphics.shaders.begin_if(keep)
+        let k = graphics.shaders.begin_for_hint(su(0u32), su(3u32), 3u32, .Loop)
+        let vi = ro_u(0u32, pbase.add(k))
+        let from_v = kgm_refit_at(mode, vi, sf(0.0f32))
+        let to_v = kgm_refit_at(mode, vi, substeps)
+        let r = kgm_refit_room(mode, vi)
+        let r3 = s3_splat(r)
+        let fit_lo = s3_sub(s3_min(from_v, to_v), r3)
+        let fit_hi = s3_add(s3_max(from_v, to_v), r3)
+        l3_set(lo, s3_min(l3_get(lo), fit_lo))
+        l3_set(hi, s3_max(l3_get(hi), fit_hi))
+        graphics.shaders.end_for()
+        l3_set(lo, s3_sub(l3_get(lo), s3_splat(margin)))
+        l3_set(hi, s3_add(l3_get(hi), s3_splat(margin)))
+    graphics.shaders.end_if()
+    KgmExtent { lo: l3_get(lo), hi: l3_get(hi) }
+}
+
+/// Stores one 8-word BvhNode into RW_WORD(2).
+priv fn kgm_refit_store_node(nodes: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, lo: S3, primitive: graphics.shaders.Uint, hi: S3) needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(su(8u32))
+    rw_w_set_u(nodes, base, lo.x.as_uint())
+    rw_w_set_u(nodes, base.add(su(1u32)), lo.y.as_uint())
+    rw_w_set_u(nodes, base.add(su(2u32)), lo.z.as_uint())
+    rw_w_set_u(nodes, base.add(su(3u32)), primitive)
+    rw_w_set_u(nodes, base.add(su(4u32)), hi.x.as_uint())
+    rw_w_set_u(nodes, base.add(su(5u32)), hi.y.as_uint())
+    rw_w_set_u(nodes, base.add(su(6u32)), hi.z.as_uint())
+    rw_w_set_u(nodes, base.add(su(7u32)), su(0u32))
+}
+
+/// Shared body of the refit entry: 256 threads cover 1024 nodes of a level and
+/// write the five levels above them. mode selects the motion path; ridged adds
+/// the body_kept ridge filter on RO_U32(1).
+priv fn kgm_refit_run(mode: u32, ridged: bool) needs { graphics.shaders.ComputeBuild } {
+    let id = tid_flat(256u32)
+    let lid = graphics.shaders.local_index()
+    let level_first = p_u(16u32)
+    let level_count = p_u(17u32)
+    let level_leaves = p_u(18u32)
+    let substeps = p_f(19u32)
+    let margin = p_f(20u32)
+    let nodes = rw_word(2u32)
+    let sh_box = graphics.shaders.shared_f32(1536u32)
+    let b_lo = l3_new(s3_splat(sf(3e38f32)))
+    let b_hi = l3_new(s3_splat(sf(-3e38f32)))
+    let first = graphics.shaders.local_u32(level_first)
+    let child_start = id.mul(su(4u32))
+    let used = child_start.lt(level_count)
+    let child_end = child_start.add(su(4u32)).min(level_count)
+    let child = graphics.shaders.begin_for_hint(child_start, child_end, std.u32.MAX, .Loop)
+        graphics.shaders.begin_if(level_leaves.eq(su(1u32)))
+            let pbase = child.mul(su(4u32))
+            let prim_w = ro_u(0u32, pbase.add(su(3u32)))
+            let fit = kgm_refit_leaf(mode, ridged, pbase, prim_w, substeps, margin)
+            kgm_refit_store_node(nodes, level_first.add(child), fit.lo, prim_w, fit.hi)
+            l3_set(b_lo, s3_min(l3_get(b_lo), fit.lo))
+            l3_set(b_hi, s3_max(l3_get(b_hi), fit.hi))
+        graphics.shaders.begin_else()
+            let nb = level_first.add(child).mul(su(8u32))
+            let nlo = s3(
+                rw_w_u(nodes, nb).as_f32(),
+                rw_w_u(nodes, nb.add(su(1u32))).as_f32(),
+                rw_w_u(nodes, nb.add(su(2u32))).as_f32(),
+            )
+            let nhi = s3(
+                rw_w_u(nodes, nb.add(su(4u32))).as_f32(),
+                rw_w_u(nodes, nb.add(su(5u32))).as_f32(),
+                rw_w_u(nodes, nb.add(su(6u32))).as_f32(),
+            )
+            l3_set(b_lo, s3_min(l3_get(b_lo), nlo))
+            l3_set(b_hi, s3_max(l3_get(b_hi), nhi))
+        graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    let shbase = lid.mul(su(6u32))
+    let bl = l3_get(b_lo)
+    let bh = l3_get(b_hi)
+    sh_box.store(shbase, bl.x)
+    sh_box.store(shbase.add(su(1u32)), bl.y)
+    sh_box.store(shbase.add(su(2u32)), bl.z)
+    sh_box.store(shbase.add(su(3u32)), bh.x)
+    sh_box.store(shbase.add(su(4u32)), bh.y)
+    sh_box.store(shbase.add(su(5u32)), bh.z)
+    graphics.shaders.begin_uniform_if(first.get().gt(su(0u32)))
+        first.set(first.get().sub(su(1u32)).div(su(4u32)))
+        graphics.shaders.begin_if(used)
+            let up0 = first.get().add(id)
+            kgm_refit_store_node(nodes, up0, l3_get(b_lo), su(KGM_BVH_INNER), l3_get(b_hi))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let stride = graphics.shaders.local_u32(su(4u32))
+    graphics.shaders.begin_uniform_while(|| {
+        stride.get().le(su(256u32))
+    }, 4u32)
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_uniform_if(first.get().gt(su(0u32)))
+            first.set(first.get().sub(su(1u32)).div(su(4u32)))
+            graphics.shaders.begin_if(lid.rem(stride.get()).eq(su(0u32)).and(used))
+                let k = graphics.shaders.begin_for_hint(su(1u32), su(4u32), 3u32, .Loop)
+                let sidx = lid.add(k.mul(stride.get().div(su(4u32))))
+                let sbase = sidx.mul(su(6u32))
+                let slo = s3(
+                    sh_box.load(sbase),
+                    sh_box.load(sbase.add(su(1u32))),
+                    sh_box.load(sbase.add(su(2u32))),
+                )
+                let shi = s3(
+                    sh_box.load(sbase.add(su(3u32))),
+                    sh_box.load(sbase.add(su(4u32))),
+                    sh_box.load(sbase.add(su(5u32))),
+                )
+                l3_set(b_lo, s3_min(l3_get(b_lo), slo))
+                l3_set(b_hi, s3_max(l3_get(b_hi), shi))
+                graphics.shaders.end_for()
+                let lslot = lid.mul(su(6u32))
+                let rl = l3_get(b_lo)
+                let rh = l3_get(b_hi)
+                sh_box.store(lslot, rl.x)
+                sh_box.store(lslot.add(su(1u32)), rl.y)
+                sh_box.store(lslot.add(su(2u32)), rl.z)
+                sh_box.store(lslot.add(su(3u32)), rh.x)
+                sh_box.store(lslot.add(su(4u32)), rh.y)
+                sh_box.store(lslot.add(su(5u32)), rh.z)
+                let up1 = first.get().add(id.div(stride.get()))
+                kgm_refit_store_node(nodes, up1, rl, su(KGM_BVH_INNER), rh)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        stride.set(stride.get().mul(su(4u32)))
+    graphics.shaders.end_while()
+}
+
+pub const PW_BVH_REFIT_OWN: u32 = 24u32
+pub fn prog_bvh_refit_own() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        kgm_refit_run(KGM_MODE_OWN, false)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BVH_REFIT_WAY: u32 = 24u32
+pub fn prog_bvh_refit_way() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        kgm_refit_run(KGM_MODE_WAY, false)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BVH_REFIT_CLOTH: u32 = 24u32
+pub fn prog_bvh_refit_cloth() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        kgm_refit_run(KGM_MODE_CLOTH, false)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BVH_REFIT_FRAME: u32 = 24u32
+pub fn prog_bvh_refit_frame() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        kgm_refit_run(KGM_MODE_FRAME, false)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BVH_REFIT_WAY_RIDGE: u32 = 24u32
+pub fn prog_bvh_refit_way_ridge() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        kgm_refit_run(KGM_MODE_WAY, true)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BVH_REFIT_FRAME_RIDGE: u32 = 24u32
+pub fn prog_bvh_refit_frame_ridge() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        kgm_refit_run(KGM_MODE_FRAME, true)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}

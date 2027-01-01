@@ -1,0 +1,115 @@
+namespace ba_core
+
+pub fn path_join(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+pub fn path_join3(a: str, b: str, c: str) -> str {
+    let flavor = std.path.host_flavor()
+    let ab = std.path.join_in(flavor, a, b)
+    std.path.join_in(flavor, ab, c)
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    try {
+        .Some(std.path.parent_in(std.path.host_flavor(), p)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn path_file_name(p: str) -> Option<str> {
+    try {
+        .Some(std.path.file_name_in(std.path.host_flavor(), p)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn path_file_stem(p: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let stripped = match path_with_ext(p, "") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    try {
+        .Some(std.path.file_name_in(flavor, stripped)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn path_ext(p: str) -> Option<str> {
+    try {
+        .Some(std.path.extension_in(std.path.host_flavor(), p)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn path_with_ext(p: str, ext: str) -> Option<str> {
+    try {
+        .Some(std.path.with_extension_in(std.path.host_flavor(), p, ext)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+pub fn path_is_root(p: str) -> bool {
+    std.path.is_root_in(std.path.host_flavor(), p)
+}
+
+pub fn path_normalize(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+pub fn path_relative(base: str, p: str) -> str {
+    std.path.relative_in(std.path.host_flavor(), base, p)
+}
+
+pub fn path_is_under(p: str, dir: str) -> bool {
+    std.path.is_under_in(std.path.host_flavor(), p, dir)
+}
+
+pub fn path_anchor(base: str, p: str) -> str {
+    std.path.anchor_in(std.path.host_flavor(), base, p)
+}
+
+pub fn path_split_paths(raw: str) -> Vec<str> {
+    std.path.split_paths_in(std.path.host_flavor(), raw)
+}
+
+pub fn path_trim_dir(p: str) -> str {
+    std.path.trim_dir_in(std.path.host_flavor(), p)
+}
+
+pub fn path_temp_dir() -> str needs { std.sys.Env } {
+    std.sys.temp_dir_for(std.path.host_flavor())
+}
+
+pub fn path_has_ext_icase(p: str, ext: str) -> bool {
+    let want: str = if ext.len() > 0u64 && ext.byte(0u64) == 46u8 {
+        ext[1u64..].clone()
+    } else {
+        ext.clone()
+    }
+    match path_ext(p) {
+        .Some(found) => std.text.eq_ignore_ascii_case(found, want)
+        .None => false
+    }
+}
+
+pub fn path_to_slash(p: str) -> str {
+    std.text.replace_ascii_byte(p, 92u8, 47u8)
+}
+
+pub fn path_sep() -> str {
+    match std.path.host_flavor() {
+        std.path.PathFlavor.Windows => "\\"
+        std.path.PathFlavor.Posix => "/"
+    }
+}

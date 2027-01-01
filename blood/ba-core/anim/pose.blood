@@ -1,0 +1,2293 @@
+namespace ba_core.anim
+
+// Compile bone, target and IK dependencies once, independently of frame time.
+
+priv const aps_IK: i32 = 3i32
+priv const aps_DISABLED: i32 = 516i32
+priv const aps_CONNECTED: i32 = 16i32
+priv const aps_SETTLED: f32 = 1e-4f32
+priv const aps_CYCLIC: str = "cyclic pose constraints"
+priv const aps_CHAIN: str = "unsupported IK chain"
+priv const aps_RELATIONS: str = "unsupported pose relations"
+
+priv fn aps_err(msg: str) -> ba_core.Error {
+    return ba_core.err(msg)
+}
+
+priv fn aps_ctx(e: ba_core.Error, bone: str, constraint: str) -> ba_core.Error {
+    return ba_core.err("${bone}: ${constraint}: ${e.message}")
+}
+
+priv fn aps_values_get(values: Values, path: str, index: i32) -> Option<f32> {
+    let key = ChannelKey.new(path.clone(), index.to_u32())
+    return values.get_cloned(key)
+}
+
+/// Whether an evaluated matrix still is the saved one.
+priv fn aps_settled(now: math.Mat4, before: math.Mat4) -> bool {
+    let na = ba_core.mat4_to_cols16(now)
+    let ba = ba_core.mat4_to_cols16(before)
+    let size: f32 = 1.0f32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        size = std.f32.max(size, std.f32.abs(ba[i]))
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 16u64 {
+        if std.f32.abs(na[j] - ba[j]) > aps_SETTLED * size {
+            return false
+        }
+        j += 1u64
+    }
+    return true
+}
+
+priv fn aps_inverse(m: math.Mat4) -> Result<math.Mat4, ba_core.Error> {
+    if !(math.Mat4.is_finite(m) && std.f32.abs(m.determinant()) > 1e-20f32) {
+        return .Err(aps_err("singular transform"))
+    }
+    match math.Mat4.try_inverse(m) {
+        .Some(v) => return .Ok(v)
+        .None => return .Err(aps_err("singular transform"))
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum aps_Target {
+    Bone(u64)
+    Object(u64)
+}
+
+priv struct aps_Operation {
+    slot: u64
+    path: str
+    constraint: ba_blend.Constraint
+    target: Option<aps_Target>
+    transform: Option<TransformConstraint>
+    stretch: Option<StretchTo>
+    extra: Option<RigConstraintData>
+}
+
+priv struct aps_Chain {
+    path: str
+    bones: Vec<u64>
+    target: aps_Target
+    pole: Option<aps_Target>
+    angle: f32
+    head_tail: f32
+    influence: f32
+    iterations: u64
+}
+
+/// Decoded Action, Floor, Limit Distance and Locked Track constraint data
+/// aligned with the pose channels, and the actions it refers to.
+pub struct Extras {
+    pub data: Vec<Vec<Option<RigConstraintData>>> = []
+    pub actions: Vec<ba_blend.Action> = []
+}
+
+pub fn Extras.default() -> Extras {
+    return Extras {}
+}
+
+/// Input object transforms. Local is relative to the parent, without parent inverse.
+pub struct ObjectSpace {
+    pub world: math.Mat4 = math.Mat4.IDENTITY
+    pub local: math.Mat4 = math.Mat4.IDENTITY
+}
+
+/// Validated dependency schedule. IK runs after its chain's channels, before
+/// reading any affected bone from another branch.
+pub struct PosePlan {
+    priv armature: ba_blend.Armature
+    priv names: Map<str, u64>
+    priv local: Vec<Transform>
+    priv ops: Vec<Vec<aps_Operation>>
+    priv chains: Vec<aps_Chain>
+    priv schedule: Vec<u64>
+    priv saved: Vec<math.Mat4>
+    priv racy: Vec<(u64, u64)>
+    priv cyclic: bool
+    priv settled: Option<Vec<bool>>
+    priv actions: Vec<ba_blend.Action>
+    priv has_saved: bool
+    priv saved_only: bool
+}
+
+priv fn aps_hex_low(n: u64) -> str {
+    let table = "0123456789abcdef"
+    let out = ""
+    if n < 16u64 {
+        out.push(table[n..n + 1u64])
+    } else {
+        let hi = n / 16u64
+        let lo = n - hi * 16u64
+        out.push(table[hi..hi + 1u64])
+        out.push(table[lo..lo + 1u64])
+    }
+    return out
+}
+
+priv fn aps_debug_quoted(s: str) -> str {
+    let out = ""
+    out.push("\"")
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+            i += 1u64
+        } else if b == 92u8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == 9u8 {
+            out.push("\\t")
+            i += 1u64
+        } else if b == 13u8 {
+            out.push("\\r")
+            i += 1u64
+        } else if b == 10u8 {
+            out.push("\\n")
+            i += 1u64
+        } else if b == 0u8 {
+            out.push("\\0")
+            i += 1u64
+        } else if b < 32u8 || b == 127u8 {
+            out.push("\\u{")
+            out.push(aps_hex_low(b.to_u64()))
+            out.push("}")
+            i += 1u64
+        } else if b < 128u8 {
+            out.push(s[i..i + 1u64])
+            i += 1u64
+        } else {
+            let n: u64 = if (b & 240u8) == 240u8 {
+                4u64
+            } else if (b & 224u8) == 224u8 {
+                3u64
+            } else if (b & 192u8) == 192u8 {
+                2u64
+            } else {
+                1u64
+            }
+            out.push(s[i..i + n])
+            i += n
+        }
+    }
+    out.push("\"")
+    return out
+}
+
+priv fn aps_target(
+    id: u64,
+    name: str,
+    object: u64,
+    names: Map<str, u64>,
+) -> Result<Option<aps_Target>, ba_core.Error> {
+    if id == 0u64 {
+        return .Ok(.None)
+    }
+    if name.is_empty() {
+        return .Ok(.Some(aps_Target.Object(id)))
+    }
+    if id != object {
+        return .Err(aps_err("external armature target ${name} requires a separate pose"))
+    }
+    let .Some(j) = names.lookup_str(name) else {
+        return .Err(aps_err("missing target bone ${name}"))
+    }
+    return .Ok(.Some(aps_Target.Bone(j)))
+}
+
+priv fn aps_edge(
+    mut edges: Vec<Vec<u64>>,
+    mut incoming: Vec<u64>,
+    from: u64,
+    to: u64,
+) {
+    edges[from].push(to)
+    incoming[to] += 1u64
+}
+
+pub fn PosePlan.new(
+    armature: ba_blend.Armature,
+    object: u64,
+    pose: ba_blend.Pose,
+) -> Result<PosePlan, ba_core.Error> {
+    let transforms = Vec.new<Vec<Option<TransformConstraint>>>()
+    let stretches = Vec.new<Vec<Option<StretchTo>>>()
+    return PosePlan.new_with_decoded(armature, object, pose, transforms, stretches, .None, .None)
+}
+
+/// Build a plan with decoded Transformation constraint data aligned with
+/// pose.channels and each channel's constraint list.
+pub fn PosePlan.new_with_transforms(
+    armature: ba_blend.Armature,
+    object: u64,
+    pose: ba_blend.Pose,
+    transforms: Vec<Vec<Option<TransformConstraint>>>,
+) -> Result<PosePlan, ba_core.Error> {
+    let stretches = Vec.new<Vec<Option<StretchTo>>>()
+    return PosePlan.new_with_decoded(armature, object, pose, transforms, stretches, .None, .None)
+}
+
+/// Build a plan that may evaluate a cyclic pose where it still is the
+/// one saved in the file.
+pub fn PosePlan.new_with_saved(
+    armature: ba_blend.Armature,
+    object: u64,
+    pose: ba_blend.Pose,
+    extras: Extras,
+    saved: Saved,
+) -> Result<PosePlan, ba_core.Error> {
+    let transforms = Vec.new<Vec<Option<TransformConstraint>>>()
+    let stretches = Vec.new<Vec<Option<StretchTo>>>()
+    return PosePlan.new_with_decoded(
+        armature,
+        object,
+        pose,
+        transforms,
+        stretches,
+        .Some(extras.clone()),
+        .Some(saved.clone()),
+    )
+}
+
+/// Build a plan with decoded Transformation and Stretch To constraint data.
+/// saved lets a cyclic pose evaluate where it is settled.
+pub fn PosePlan.new_with_decoded(
+    armature: ba_blend.Armature,
+    object: u64,
+    pose: ba_blend.Pose,
+    transforms: Vec<Vec<Option<TransformConstraint>>>,
+    stretches: Vec<Vec<Option<StretchTo>>>,
+    extras: Option<Extras>,
+    saved: Option<Saved>,
+) -> Result<PosePlan, ba_core.Error> {
+    let extras_rows = Vec.new<Vec<Option<RigConstraintData>>>()
+    let actions = Vec.new<ba_blend.Action>()
+    if extras is .Some(e) {
+        extras_rows = e.data.clone()
+        actions = e.actions.clone()
+    }
+    ba_core.ensure(
+        extras_rows.len() == 0u64 || extras_rows.len() == pose.channels.len(),
+        "constraint channel count mismatch",
+    )?
+    ba_core.ensure(
+        transforms.len() == 0u64 || transforms.len() == pose.channels.len(),
+        "transform constraint channel count mismatch",
+    )?
+    ba_core.ensure(
+        stretches.len() == 0u64 || stretches.len() == pose.channels.len(),
+        "stretch constraint channel count mismatch",
+    )?
+    let n = armature.bones.len()
+    let names = Map.new<str, u64>()
+    let bi: u64 = 0u64
+    while bi < n {
+        let bone = armature.bones[bi]
+        if bone.parent is .Some(p) {
+            if !(p < bi) {
+                return .Err(aps_err("invalid bone parent"))
+            }
+        }
+        if names.contains_str(bone.name) {
+            return .Err(aps_err("duplicate bone"))
+        }
+        names.insert(bone.name.clone(), bi)
+        let _ = aps_inverse(ba_core.mat4_from_cols_arr(bone.rest))?
+        if !(std.f32.is_finite(bone.length) && bone.length >= 0.0f32) {
+            return .Err(aps_err("invalid bone length"))
+        }
+        bi += 1u64
+    }
+    let local = Vec.with_capacity<Transform>(n)
+    let li: u64 = 0u64
+    while li < n {
+        local.push(Transform.default())
+        li += 1u64
+    }
+    let seen = Vec.filled<bool>(n, false)
+    let ops = Vec.with_capacity<Vec<aps_Operation>>(n)
+    let oi: u64 = 0u64
+    while oi < n {
+        ops.push(Vec.new<aps_Operation>())
+        oi += 1u64
+    }
+    let chains = Vec.new<aps_Chain>()
+    let solved_by = Vec.filled<Option<u64>>(n, .None)
+    let ci: u64 = 0u64
+    while ci < pose.channels.len() {
+        let channel = pose.channels[ci]
+        let .Some(i) = names.lookup_str(channel.name) else {
+            return .Err(aps_err("missing bone ${channel.name}"))
+        }
+        if seen[i] {
+            return .Err(aps_err("duplicate pose channel"))
+        }
+        seen[i] = true
+        local[i] = Transform.from_channel(channel)
+        let has_transform_row = transforms.len() != 0u64
+        if has_transform_row {
+            if transforms[ci].len() != channel.constraints.len() {
+                return .Err(aps_err("transform constraint count mismatch"))
+            }
+        }
+        let has_stretch_row = stretches.len() != 0u64
+        if has_stretch_row {
+            if stretches[ci].len() != channel.constraints.len() {
+                return .Err(aps_err("stretch constraint count mismatch"))
+            }
+        }
+        let cj: u64 = 0u64
+        while cj < channel.constraints.len() {
+            let c = channel.constraints[cj]
+            if (c.flags & aps_DISABLED) != 0i32 {
+                cj += 1u64
+                continue
+            }
+            ba_core.ensure(c.influence >= 0.0f32 && c.influence <= 1.0f32, "invalid influence")?
+            let t = aps_target(c.target, c.subtarget, object, names)?
+            let quoted_channel = aps_debug_quoted(channel.name)
+            let quoted_constraint = aps_debug_quoted(c.name)
+            let path = "pose.bones[${quoted_channel}].constraints[${quoted_constraint}].influence"
+            if c.kind != aps_IK {
+                let transform_opt: Option<TransformConstraint> = .None
+                if has_transform_row {
+                    transform_opt = transforms[ci][cj].clone()
+                }
+                if c.kind == CONSTRAINT_KIND_TRANSFORM && transform_opt is .None {
+                    return .Err(aps_err("missing decoded Transformation constraint data"))
+                }
+                let stretch_opt: Option<StretchTo> = .None
+                if has_stretch_row {
+                    stretch_opt = stretches[ci][cj]
+                }
+                if c.kind == CONSTRAINT_KIND_STRETCH_TO && stretch_opt is .None {
+                    return .Err(aps_err("missing decoded Stretch To constraint data"))
+                }
+                let extra_opt: Option<RigConstraintData> = .None
+                if extras_rows.len() != 0u64 && ci < extras_rows.len() && cj < extras_rows[ci].len() {
+                    extra_opt = extras_rows[ci][cj].clone()
+                }
+                ops[i].push(aps_Operation {
+                    slot: cj
+                    path: path
+                    constraint: c.clone()
+                    target: t
+                    transform: transform_opt
+                    stretch: stretch_opt
+                    extra: extra_opt
+                })
+                cj += 1u64
+                continue
+            }
+            let next: Option<u64> = if (c.data_flags & 1i32) != 0i32 {
+                .Some(i)
+            } else {
+                armature.bones[i].parent
+            }
+            let cur = next
+            let chain_bones = Vec.new<u64>()
+            while cur is .Some(j) {
+                let slot_val = n + chains.len()
+                if solved_by[j] is .Some(_) {
+                    return .Err(aps_err("overlapping IK chains"))
+                }
+                solved_by[j] = .Some(slot_val)
+                chain_bones.push(j)
+                if chain_bones.len() == c.chain_length {
+                    break
+                }
+                cur = armature.bones[j].parent
+            }
+            if chain_bones.len() == 0u64 {
+                cj += 1u64
+                continue
+            }
+            let .Some(ik_target) = t else {
+                cj += 1u64
+                continue
+            }
+            chain_bones.reverse()
+            let pole = aps_target(c.pole_target, c.pole_subtarget, object, names)?
+            chains.push(aps_Chain {
+                path: path
+                bones: chain_bones
+                target: ik_target
+                pole: pole
+                angle: c.pole_angle
+                head_tail: c.head_tail
+                influence: c.influence
+                iterations: c.iterations
+            })
+            cj += 1u64
+        }
+        ci += 1u64
+    }
+    let count = n + chains.len()
+    let edges = Vec.with_capacity<Vec<u64>>(count)
+    let ei: u64 = 0u64
+    while ei < count {
+        edges.push(Vec.new<u64>())
+        ei += 1u64
+    }
+    let incoming = Vec.filled<u64>(count, 0u64)
+    let ai: u64 = 0u64
+    while ai < n {
+        let bone = armature.bones[ai]
+        if bone.parent is .Some(p) {
+            let from = if solved_by[ai] == solved_by[p] {
+                p
+            } else {
+                match solved_by[p] {
+                    .Some(v) => v
+                    .None => p,
+                }
+            }
+            aps_edge(mut edges, mut incoming, from, ai)
+        }
+        let opi: u64 = 0u64
+        while opi < ops[ai].len() {
+            let op = ops[ai][opi]
+            if op.target is .Some(ot) {
+                if ot is .Bone(j) {
+                    let from = if solved_by[ai] == solved_by[j] {
+                        j
+                    } else {
+                        match solved_by[j] {
+                            .Some(v) => v
+                            .None => j,
+                        }
+                    }
+                    aps_edge(mut edges, mut incoming, from, ai)
+                }
+            }
+            opi += 1u64
+        }
+        ai += 1u64
+    }
+    let chi: u64 = 0u64
+    while chi < chains.len() {
+        let chain = chains[chi]
+        if chain.bones.len() == 0u64 {
+            return .Err(aps_err("missing IK tip"))
+        }
+        let tip = chain.bones[chain.bones.len() - 1u64]
+        aps_edge(mut edges, mut incoming, tip, n + chi)
+        if chain.target is .Bone(j) {
+            let from = match solved_by[j] {
+                .Some(v) => v
+                .None => j,
+            }
+            aps_edge(mut edges, mut incoming, from, n + chi)
+        }
+        if chain.pole is .Some(pole_t) {
+            if pole_t is .Bone(j) {
+                let from = match solved_by[j] {
+                    .Some(v) => v
+                    .None => j,
+                }
+                aps_edge(mut edges, mut incoming, from, n + chi)
+            }
+        }
+        chi += 1u64
+    }
+    let ready = Vec.new<u64>()
+    let ri: u64 = 0u64
+    while ri < count {
+        if incoming[ri] == 0u64 {
+            ready.push(ri)
+        }
+        ri += 1u64
+    }
+    let sched = Vec.with_capacity<u64>(count)
+    let head: u64 = 0u64
+    while head < ready.len() {
+        let idx = ready[head]
+        head += 1u64
+        sched.push(idx)
+        let edi: u64 = 0u64
+        while edi < edges[idx].len() {
+            let j = edges[idx][edi]
+            incoming[j] -= 1u64
+            if incoming[j] == 0u64 {
+                ready.push(j)
+            }
+            edi += 1u64
+        }
+    }
+    let racy = Vec.new<(u64, u64)>()
+    let settled: Option<Vec<bool>> = .Some(Vec.new<bool>())
+    let cyclic = sched.len() != count
+    let has_extra = false
+    let hoi: u64 = 0u64
+    while hoi < ops.len() {
+        let hoj: u64 = 0u64
+        while hoj < ops[hoi].len() {
+            if ops[hoi][hoj].extra is .Some(_) {
+                has_extra = true
+            }
+            hoj += 1u64
+        }
+        hoi += 1u64
+    }
+    if cyclic || has_extra {
+        let saved_opt = saved.clone()
+        let schedule_res: Result<Order, ba_core.Error> = if saved_opt is .Some(sv) {
+            schedule(armature, pose, names, sv)
+        } else {
+            .Err(aps_err(aps_CYCLIC))
+        }
+        match schedule_res {
+            .Ok(order) => {
+                if cyclic {
+                    sched = order.steps.clone()
+                    racy = order.racy.clone()
+                }
+                settled = .Some(order.settled.clone())
+            }
+            .Err(error) => {
+                if cyclic {
+                    return .Err(error)
+                }
+                settled = .None
+            }
+        }
+    }
+    let has_saved = saved is .Some(_)
+    let saved_matrices = Vec.filled<math.Mat4>(n, math.Mat4.IDENTITY)
+    let saved_clone = saved.clone()
+    if saved_clone is .Some(sv) {
+        let si: u64 = 0u64
+        while si < pose.channels.len() && si < sv.matrices.len() {
+            let ch = pose.channels[si]
+            if names.lookup_str(ch.name) is .Some(idx) {
+                saved_matrices[idx] = sv.matrices[si]
+            }
+            si += 1u64
+        }
+    }
+    return .Ok(PosePlan {
+        armature: armature.clone()
+        names: names
+        local: local
+        ops: ops
+        chains: chains
+        schedule: sched
+        saved: saved_matrices
+        racy: racy
+        cyclic: cyclic
+        settled: settled
+        actions: actions
+        has_saved: has_saved
+        saved_only: false
+    })
+}
+
+/// Plan whose pose is the pose saved in the file. Constraint data is not
+/// needed: Blender keeps those matrices for the channels it cannot
+/// re-evaluate before their writer runs, and at the frame the file was
+/// saved they are the pose itself.
+pub fn PosePlan.from_saved(
+    armature: ba_blend.Armature,
+    pose: ba_blend.Pose,
+    saved: Saved,
+) -> Result<PosePlan, ba_core.Error> {
+    let n = armature.bones.len()
+    let names = Map.new<str, u64>()
+    let bi: u64 = 0u64
+    while bi < n {
+        let bone = armature.bones[bi]
+        if bone.parent is .Some(p) {
+            if !(p < bi) {
+                return .Err(aps_err("invalid bone parent"))
+            }
+        }
+        if names.contains_str(bone.name) {
+            return .Err(aps_err("duplicate bone"))
+        }
+        names.insert(bone.name.clone(), bi)
+        let _ = aps_inverse(ba_core.mat4_from_cols_arr(bone.rest))?
+        if !(std.f32.is_finite(bone.length) && bone.length >= 0.0f32) {
+            return .Err(aps_err("invalid bone length"))
+        }
+        bi += 1u64
+    }
+    ba_core.ensure(pose.channels.len() == saved.matrices.len(), "pose channel list mismatch")?
+    let local = Vec.with_capacity<Transform>(n)
+    let matrices = Vec.with_capacity<math.Mat4>(n)
+    let mi: u64 = 0u64
+    while mi < n {
+        local.push(Transform.default())
+        matrices.push(math.Mat4.IDENTITY)
+        mi += 1u64
+    }
+    let seen = Vec.filled<bool>(n, false)
+    let ci: u64 = 0u64
+    while ci < pose.channels.len() {
+        let channel = pose.channels[ci]
+        let .Some(i) = names.lookup_str(channel.name) else {
+            return .Err(aps_err("missing bone"))
+        }
+        if seen[i] {
+            return .Err(aps_err("duplicate pose channel"))
+        }
+        seen[i] = true
+        local[i] = Transform.from_channel(channel)
+        let m = saved.matrices[ci]
+        if !math.Mat4.is_finite(m) {
+            return .Err(aps_err("non-finite saved pose channel"))
+        }
+        matrices[i] = m
+        ci += 1u64
+    }
+    let ops = Vec.with_capacity<Vec<aps_Operation>>(n)
+    let oi: u64 = 0u64
+    while oi < n {
+        ops.push(Vec.new<aps_Operation>())
+        oi += 1u64
+    }
+    return .Ok(PosePlan {
+        armature: armature.clone()
+        names: names
+        local: local
+        ops: ops
+        chains: Vec.new<aps_Chain>()
+        schedule: Vec.new<u64>()
+        saved: matrices
+        racy: Vec.new<(u64, u64)>()
+        cyclic: false
+        settled: .None
+        actions: Vec.new<ba_blend.Action>()
+        has_saved: true
+        saved_only: true
+    })
+}
+
+pub fn PosePlan.saved_only(plan: PosePlan) -> bool {
+    return plan.saved_only
+}
+
+pub fn PosePlan.saved_matrices(plan: PosePlan) -> Option<Vec<math.Mat4>> {
+    if plan.has_saved {
+        return .Some(plan.saved.clone())
+    }
+    return .None
+}
+
+pub fn PosePlan.armature(plan: PosePlan) -> view ba_blend.Armature from { plan } {
+    return plan.armature
+}
+
+pub fn PosePlan.names(plan: PosePlan) -> view Map<str, u64> from { plan } {
+    return plan.names
+}
+
+pub fn PosePlan.unconstrained(plan: PosePlan, bone: u64) -> bool {
+    if plan.ops[bone].len() != 0u64 {
+        return false
+    }
+    let ci: u64 = 0u64
+    while ci < plan.chains.len() {
+        let chain = plan.chains[ci]
+        let bi: u64 = 0u64
+        while bi < chain.bones.len() {
+            if chain.bones[bi] == bone {
+                return false
+            }
+            bi += 1u64
+        }
+        ci += 1u64
+    }
+    return true
+}
+
+pub fn PosePlan.channels(plan: PosePlan) -> [Transform] from { plan } {
+    return plan.local
+}
+
+/// Matrix that maps a constraint-space value back to pose space.
+priv fn aps_basis(
+    plan: PosePlan,
+    i: u64,
+    space: i32,
+    world_inv: math.Mat4,
+) -> Result<math.Mat4, ba_core.Error> {
+    let bone = plan.armature.bones[i]
+    if space == 0i32 {
+        return .Ok(world_inv)
+    }
+    if space == 2i32 {
+        return .Ok(math.Mat4.IDENTITY)
+    }
+    if space == 3i32 {
+        return .Ok(ba_core.mat4_from_cols_arr(bone.rest))
+    }
+    return .Err(aps_err("unsupported constraint space ${space}"))
+}
+
+priv fn aps_to_space(
+    plan: PosePlan,
+    i: u64,
+    space: i32,
+    m: math.Mat4,
+    pose: [math.Mat4],
+    world_inv: math.Mat4,
+) -> Result<math.Mat4, ba_core.Error> {
+    if space == 1i32 {
+        return convert_local(plan.armature, i, pose, m, true)
+    }
+    return .Ok(aps_inverse(aps_basis(plan, i, space, world_inv)?)?.mul(m))
+}
+
+priv fn aps_object(
+    objects: Map<u64, ObjectSpace>,
+    id: u64,
+) -> Result<ObjectSpace, ba_core.Error> {
+    let .Some(o) = objects.lookup(id) else {
+        return .Err(aps_err("missing constraint target object"))
+    }
+    return .Ok(o)
+}
+
+priv fn aps_point(
+    target: aps_Target,
+    head_tail: f32,
+    pose: [math.Mat4],
+    bones: [ba_blend.Bone],
+    world_inv: math.Mat4,
+    objects: Map<u64, ObjectSpace>,
+) -> Result<math.Vec3, ba_core.Error> {
+    let m = match target {
+        .Bone(j) => {
+            let t = pose[j]
+            let offset = t.y_axis.scale(bones[j].length * head_tail)
+            let out = t
+            out.w_axis = t.w_axis.add(offset)
+            out
+        }
+        .Object(id) => world_inv.mul(aps_object(objects, id)?.world),
+    }
+    return .Ok(m.w_axis.truncate())
+}
+
+/// Evaluate in armature space. objects contains evaluated object targets,
+/// including the armature itself when targeted without a bone name.
+pub fn PosePlan.evaluate(
+    plan: PosePlan,
+    local: [Transform],
+    world: math.Mat4,
+    objects: Map<u64, ObjectSpace>,
+    values: Values,
+) -> Result<Vec<math.Mat4>, ba_core.Error> {
+    let bones = plan.armature.bones
+    ba_core.ensure(local.len() == bones.len(), "pose channel count")?
+    let world_inv = aps_inverse(world)?
+    let pose = plan.saved.clone()
+    let ported = plan.cyclic
+    if !ported {
+        let pi: u64 = 0u64
+        while pi < plan.ops.len() {
+            let pj: u64 = 0u64
+            while pj < plan.ops[pi].len() {
+                let op = plan.ops[pi][pj]
+                if op.extra is .Some(_) {
+                    let influence = match aps_values_get(values, op.path, 0i32) {
+                        .Some(v) => v
+                        .None => op.constraint.influence,
+                    }
+                    if influence > 0.0f32 {
+                        ported = true
+                    }
+                }
+                pj += 1u64
+            }
+            pi += 1u64
+        }
+    }
+    let settled_bones = Vec.new<bool>()
+    if ported {
+        match plan.settled.clone() {
+            .Some(sb) => settled_bones = sb
+            .None => return .Err(aps_err(aps_RELATIONS)),
+        }
+    }
+    let si: u64 = 0u64
+    while si < plan.schedule.len() {
+        let i = plan.schedule[si]
+        si += 1u64
+        if i >= bones.len() {
+            let chain = plan.chains[i - bones.len()]
+            let influence_raw = match aps_values_get(values, chain.path, 0i32) {
+                .Some(v) => v
+                .None => chain.influence,
+            }
+            let influence = ba_core.clamp_f32(influence_raw, 0.0f32, 1.0f32)
+            if influence == 0.0f32 {
+                continue
+            }
+            if ported {
+                return .Err(aps_err(aps_CHAIN))
+            }
+            let pole: Option<(math.Vec3, f32)> = .None
+            if chain.pole is .Some(pt) {
+                pole = .Some((aps_point(pt, 0.0f32, pose, bones, world_inv, objects)?, chain.angle))
+            }
+            let target = aps_point(chain.target, chain.head_tail, pose, bones, world_inv, objects)?
+            let mats = Vec.with_capacity<math.Mat4>(chain.bones.len())
+            let original = Vec.with_capacity<math.Mat4>(chain.bones.len())
+            let lengths = Vec.with_capacity<f32>(chain.bones.len())
+            let ci: u64 = 0u64
+            while ci < chain.bones.len() {
+                let j = chain.bones[ci]
+                let pm = pose[j]
+                mats.push(pm)
+                original.push(pm)
+                lengths.push(bones[j].length * pm.y_axis.length())
+                ci += 1u64
+            }
+            let disconnected = false
+            let di: u64 = 0u64
+            while di + 1u64 < mats.len() {
+                let pair0 = mats[di]
+                let pair1 = mats[di + 1u64]
+                let length = lengths[di]
+                let tail = pair0.w_axis.truncate().add(
+                    pair0.y_axis.truncate().normalize_or_zero().scale(length),
+                )
+                if tail.distance(pair1.w_axis.truncate()) > 1e-5f32 {
+                    disconnected = true
+                    break
+                }
+                di += 1u64
+            }
+            if pole is .None && influence < 1.0f32 {
+                let tip = mats.len() - 1u64
+                let end = mats[tip].w_axis.truncate().add(
+                    mats[tip].y_axis.truncate().normalize_or_zero().scale(lengths[tip]),
+                )
+                target = end.lerp(target, influence)
+            }
+            let planar_ok = false
+            if !disconnected {
+                planar_ok = planar_solve(mut mats, lengths, target, pole, chain.iterations)
+            }
+            if disconnected || !planar_ok {
+                solve_saved(mut mats, lengths, target, pole, chain.iterations)?
+            }
+            let ki: u64 = 0u64
+            while ki < chain.bones.len() {
+                let j = chain.bones[ki]
+                if influence == 1.0f32 || pole is .None {
+                    pose[j] = mats[ki]
+                } else {
+                    let base: math.Mat4 = if ki == 0u64 {
+                        original[ki]
+                    } else {
+                        aps_inverse(original[ki - 1u64])?.mul(original[ki])
+                    }
+                    let solved: math.Mat4 = if ki == 0u64 {
+                        mats[ki]
+                    } else {
+                        aps_inverse(mats[ki - 1u64])?.mul(mats[ki])
+                    }
+                    let parent: math.Mat4 = if ki == 0u64 {
+                        math.Mat4.IDENTITY
+                    } else {
+                        pose[chain.bones[ki - 1u64]]
+                    }
+                    let delta = aps_inverse(base)?.mul(solved)
+                    delta.w_axis = math.Vec4.W
+                    let blended = constraint_interp_m4_m4m4(
+                        math.Mat4.IDENTITY,
+                        delta,
+                        influence,
+                    )
+                    pose[j] = parent.mul(base).mul(blended)
+                }
+                if !math.Mat4.is_finite(pose[j]) {
+                    return .Err(aps_err("invalid IK result"))
+                }
+                ki += 1u64
+            }
+            continue
+        }
+        let b = bones[i]
+        let parent_pose: Option<math.Mat4> = .None
+        if b.parent is .Some(p) {
+            parent_pose = .Some(pose[p])
+        }
+        let m = solve_bone(plan.armature, i, local[i], parent_pose)?
+        let cyclic = i < settled_bones.len() && settled_bones[i]
+        if cyclic && !aps_settled(m, plan.saved[i]) {
+            return .Err(aps_err(aps_CYCLIC))
+        }
+        let head = m.w_axis
+        pose[i] = m
+        let opi: u64 = 0u64
+        while opi < plan.ops[i].len() {
+            let op = plan.ops[i][opi]
+            let c_base = op.constraint.clone()
+            match aps_values_get(values, op.path, 0i32) {
+                .Some(value) => c_base.influence = ba_core.clamp_f32(value, 0.0f32, 1.0f32)
+                .None => {}
+            }
+            let c = c_base.clone()
+            if c.euler_order == 0i32
+                && (c.kind == 5i32 || c.kind == 8i32)
+                && local[i].rotation_mode >= 1i32
+                && local[i].rotation_mode <= 6i32 {
+                c.euler_order = local[i].rotation_mode
+            }
+            if c.influence == 0.0f32 {
+                opi += 1u64
+                continue
+            }
+            let racy = false
+            let rj: u64 = 0u64
+            while rj < plan.racy.len() {
+                let pair = plan.racy[rj]
+                if pair.0 == i && pair.1 == op.slot {
+                    racy = true
+                    break
+                }
+                rj += 1u64
+            }
+            if racy {
+                return .Err(aps_err("cyclic pose constraints"))
+            }
+            let target: Option<math.Mat4> = match op.target {
+                .None => .None
+                .Some(t) => match t {
+                    .Object(id) => {
+                        let obj = aps_object(objects, id)?
+                        let chosen: math.Mat4 = if c.target_space == 0i32 {
+                            obj.world
+                        } else if c.target_space == 1i32 {
+                            obj.local
+                        } else if c.target_space == 2i32 {
+                            obj.world
+                        } else {
+                            return .Err(aps_err("invalid object target space"))
+                        }
+                        .Some(chosen)
+                    }
+                    .Bone(j) => {
+                        let t = pose[j]
+                        let offset = t.y_axis.scale(c.head_tail * bones[j].length)
+                        t.w_axis = t.w_axis.add(offset)
+                        if c.target_space == 6i32 {
+                            let rest_b = ba_core.mat4_from_cols_arr(bones[i].rest)
+                            let rest_j = ba_core.mat4_from_cols_arr(bones[j].rest)
+                            let diff = aps_inverse(rest_b)?.mul(rest_j)
+                            diff.w_axis = math.Vec4.W
+                            let sp = aps_to_space(plan, j, 1i32, t, pose, world_inv)?
+                            .Some(diff.mul(sp).mul(aps_inverse(diff)?))
+                        } else {
+                            .Some(aps_to_space(plan, j, c.target_space, t, pose, world_inv)?)
+                        }
+                    }
+                }
+            }
+            let owner = aps_to_space(plan, i, c.owner_space, m, pose, world_inv)?
+            let owner_rotation_order = if local[i].rotation_mode >= 1i32
+                && local[i].rotation_mode <= 6i32 {
+                local[i].rotation_mode
+            } else {
+                1i32
+            }
+            let solution: math.Mat4 = if op.extra is .Some(extra) {
+                let owner_info = RigConstraintOwner {
+                    name: b.name.clone()
+                    rotation_mode: local[i].rotation_mode
+                    connected: (b.flag & aps_CONNECTED) != 0i32
+                }
+                let solved = match solve_rig_constraint(
+                    extra,
+                    plan.actions,
+                    owner_info,
+                    owner,
+                    target,
+                ) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(aps_ctx(e, b.name, c.name)),
+                }
+                if c.owner_space == 1i32 {
+                    convert_local(plan.armature, i, pose, solved, false)?
+                } else {
+                    aps_basis(plan, i, c.owner_space, world_inv)?.mul(solved)
+                }
+            } else if c.kind == ba_blend.CHILD_OF && target is .Some(_) {
+                let child = match constraint_child_of(c, owner, target, world) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(aps_ctx(e, b.name, c.name)),
+                }
+                world_inv.mul(child)
+            } else {
+                let solved = match constraint_evaluate_bone(c, owner, target, op.transform, op.stretch, owner_rotation_order) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(aps_ctx(e, b.name, c.name)),
+                }
+                if c.owner_space == 1i32 {
+                    convert_local(plan.armature, i, pose, solved, false)?
+                } else {
+                    aps_basis(plan, i, c.owner_space, world_inv)?.mul(solved)
+                }
+            }
+            if c.influence < 1.0f32 {
+                m = world_inv.mul(constraint_interp_m4_m4m4(
+                    world.mul(m),
+                    world.mul(solution),
+                    c.influence,
+                ))
+            } else {
+                m = solution
+            }
+            opi += 1u64
+        }
+        if (b.flag & aps_CONNECTED) != 0i32 {
+            m.w_axis = head
+        }
+        if !math.Mat4.is_finite(m) {
+            return .Err(aps_err("invalid pose matrix"))
+        }
+        if cyclic && !aps_settled(m, plan.saved[i]) {
+            return .Err(aps_err(aps_CYCLIC))
+        }
+        pose[i] = m
+    }
+    let fi: u64 = 0u64
+    while fi < settled_bones.len() {
+        if settled_bones[fi] && fi < pose.len() {
+            if !aps_settled(pose[fi], plan.saved[fi]) {
+                return .Err(aps_err(aps_CYCLIC))
+            }
+        }
+        fi += 1u64
+    }
+    return .Ok(pose)
+}
+
+// Evaluation order for poses whose constraints form a dependency cycle.
+//
+// Each bone stage becomes one scheduling operation; the relation that closes a
+// cycle is flagged and the remaining relations are ordered. A cyclic pose is
+// only accepted when every bone on a cycle keeps its saved matrix through all
+// of its evaluation stages. A pose with an IK solver is not ordered here.
+
+priv const aps_FOLLOW_PATH: i32 = 4i32
+priv const aps_CLAMP_TO: i32 = 18i32
+priv const aps_SPLINE_IK: i32 = 22i32
+priv const aps_FOLLOW_TRACK: i32 = 26i32
+priv const aps_TRANSFORM_CACHE: i32 = 29i32
+priv const aps_ARMATURE: i32 = 30i32
+priv const aps_CONSTRAINT_DISABLE: i32 = 4i32
+priv const aps_CONSTRAINT_BBONE_SHAPE: i32 = 1024i32
+priv const aps_CUSTOM_SPACE: i32 = 5i32
+priv const aps_INIT: u64 = 0u64
+priv const aps_INIT_IK: u64 = 1u64
+priv const aps_CLEANUP: u64 = 2u64
+priv const aps_DONE: u64 = 3u64
+
+/// Target of one constraint as the relation builder sees it. Muted and
+/// disabled constraints are included: nothing removes a target relation.
+pub struct Link {
+    /// Bone of the same armature named by the target, if any.
+    pub bone: Option<str> = .None
+}
+
+pub fn Link.default() -> Link {
+    return Link {}
+}
+
+/// Saved pose state, per channel in bPose.chanbase order.
+pub struct Saved {
+    /// bPoseChannel.pose_mat.
+    pub matrices: Vec<math.Mat4> = []
+    /// One entry per constraint of the channel.
+    pub links: Vec<Vec<Link>> = []
+}
+
+pub fn Saved.default() -> Saved {
+    return Saved {}
+}
+
+pub fn Saved.read(owner: ba_blend.Value, pose: ba_blend.Pose, own: (u64) -> bool) -> Result<Saved, ba_core.Error> {
+    let .Some(raw) = owner.follow("pose") else {
+        return .Err(aps_err("missing pose block"))
+    }
+    let channels = raw.list("chanbase")
+    ba_core.ensure(channels.len() == pose.channels.len(), "pose channel list mismatch")?
+    let saved = Saved {}
+    let ci: u64 = 0u64
+    while ci < channels.len() {
+        let raw_channel = channels[ci]
+        let .Some(channel) = pose.channels.get_view(ci) else {
+            return .Err(aps_err("pose channel list mismatch"))
+        }
+        ba_core.ensure(raw_channel.string("name") == channel.name, "pose channel order mismatch")?
+        let matrix = ba_core.mat4_from_cols16(raw_channel.floats16("pose_mat"))
+        if !math.Mat4.is_finite(matrix) {
+            return .Err(aps_err("non-finite saved pose channel ${channel.name}"))
+        }
+        saved.matrices.push(matrix)
+        let constraints = raw_channel.list("constraints")
+        ba_core.ensure(
+            constraints.len() == channel.constraints.len(),
+            "constraint list mismatch for ${channel.name}",
+        )?
+        let row = Vec.with_capacity<Link>(constraints.len())
+        let ji: u64 = 0u64
+        while ji < constraints.len() {
+            let raw_constraint = constraints[ji]
+            let bone_opt: Option<str> = .None
+            if raw_constraint.follow("data") is .Some(data) {
+                let name = data.string("subtarget")
+                if own(data.ptr("tar")) && !name.is_empty() {
+                    bone_opt = .Some(name.clone())
+                }
+            }
+            row.push(Link { bone: bone_opt })
+            ji += 1u64
+        }
+        saved.links.push(row)
+        ci += 1u64
+    }
+    return .Ok(saved)
+}
+
+@derive(Copy)
+priv struct aps_Relation {
+    to: u64
+    godmode: bool
+    cyclic: bool
+}
+
+@derive(Copy, Eq)
+priv enum aps_State {
+    New
+    Stacked
+    Done
+}
+
+priv struct aps_Graph {
+    relations: Vec<aps_Relation> = []
+    /// Relation indices per source operation, in creation order.
+    out: Vec<Vec<u64>> = []
+}
+
+priv fn aps_local_op(b: u64) -> u64 {
+    return 4u64 + 5u64 * b
+}
+
+priv fn aps_parent_op(b: u64) -> u64 {
+    return 5u64 + 5u64 * b
+}
+
+priv fn aps_constraints_op(b: u64) -> u64 {
+    return 6u64 + 5u64 * b
+}
+
+priv fn aps_ready_op(b: u64) -> u64 {
+    return 7u64 + 5u64 * b
+}
+
+priv fn aps_done_op(b: u64) -> u64 {
+    return 8u64 + 5u64 * b
+}
+
+priv fn aps_Graph.add(mut g: aps_Graph, from: u64, to: u64, godmode: bool) {
+    let idx = g.relations.len()
+    g.out[from].push(idx)
+    g.relations.push(aps_Relation { to: to, godmode: godmode, cyclic: false })
+}
+
+// The cycle walk entered through the pose's first operation: what it leaves
+// has an order.
+priv fn aps_Graph.break_cycles(mut g: aps_Graph, entry: u64) {
+    let count = g.out.len()
+    let state = Vec.filled<aps_State>(count, aps_State.New)
+    let visited = Vec.filled<u64>(count, 0u64)
+    let stack = Vec.new<(u64, u64)>()
+    stack.push((entry, std.u64.MAX))
+    state[entry] = aps_State.Stacked
+    while stack.len() > 0u64 {
+        let top_idx = stack.len() - 1u64
+        let node = stack[top_idx].0
+        let descended = false
+        let i = visited[node]
+        let limit = g.out[node].len()
+        while i < limit {
+            let relation = g.out[node][i]
+            let to = g.relations[relation].to
+            match state[to] {
+                .Stacked => {
+                    let victim = relation
+                    if g.relations[relation].godmode {
+                        let si = stack.len()
+                        let stop = false
+                        while si > 0u64 && !stop {
+                            si -= 1u64
+                            let cur = stack[si]
+                            if cur.0 == to {
+                                break
+                            }
+                            if cur.1 != std.u64.MAX && !g.relations[cur.1].godmode {
+                                victim = cur.1
+                                stop = true
+                            }
+                        }
+                    }
+                    g.relations[victim].cyclic = true
+                }
+                .New => {
+                    stack.push((to, relation))
+                    state[to] = aps_State.Stacked
+                    visited[node] = i
+                    descended = true
+                    break
+                }
+                .Done => {}
+            }
+            i += 1u64
+        }
+        if !descended {
+            state[node] = aps_State.Done
+            let _ = stack.pop() ?? (0u64, 0u64)
+        }
+    }
+}
+
+// Operations that reach themselves: strongly connected components with more
+// than one operation, and self relations.
+priv fn aps_Graph.cycle_members(g: aps_Graph) -> Vec<u64> {
+    let none: u64 = std.u64.MAX
+    let count = g.out.len()
+    let index = Vec.filled<u64>(count, none)
+    let low = Vec.filled<u64>(count, 0u64)
+    let on_stack = Vec.filled<bool>(count, false)
+    let stack = Vec.new<u64>()
+    let members = Vec.new<u64>()
+    let next: u64 = 0u64
+    let walk = Vec.new<(u64, u64)>()
+    for start in 0u64..count {
+        if index[start] != none {
+            continue
+        }
+        walk.push((start, 0u64))
+        while walk.len() > 0u64 {
+            let wi = walk.len() - 1u64
+            let node = walk[wi].0
+            let at = walk[wi].1
+            if at == 0u64 {
+                index[node] = next
+                low[node] = next
+                next += 1u64
+                stack.push(node)
+                on_stack[node] = true
+            }
+            if at < g.out[node].len() {
+                let relation = g.out[node][at]
+                walk[wi] = (node, at + 1u64)
+                let to = g.relations[relation].to
+                if index[to] == none {
+                    walk.push((to, 0u64))
+                } else if on_stack[to] {
+                    if index[to] < low[node] {
+                        low[node] = index[to]
+                    }
+                }
+                continue
+            }
+            let _ = walk.pop() ?? (0u64, 0u64)
+            if walk.len() > 0u64 {
+                let parent = walk[walk.len() - 1u64].0
+                if low[node] < low[parent] {
+                    low[parent] = low[node]
+                }
+            }
+            if low[node] != index[node] {
+                continue
+            }
+            let first = members.len()
+            while stack.len() > 0u64 {
+                let member = stack.pop() ?? 0u64
+                on_stack[member] = false
+                members.push(member)
+                if member == node {
+                    break
+                }
+            }
+            let own = false
+            let ri: u64 = 0u64
+            while ri < g.out[node].len() {
+                let relation = g.out[node][ri]
+                if g.relations[relation].to == node {
+                    own = true
+                }
+                ri += 1u64
+            }
+            if members.len() - first == 1u64 && !own {
+                members.truncate(first)
+            }
+        }
+    }
+    return members
+}
+
+pub struct Order {
+    /// Bone evaluations in an order that keeps every unflagged relation.
+    pub steps: Vec<u64> = []
+    /// (bone, constraint) pairs that read a target the scheduler may run on
+    /// either side of the read. Their result is not defined.
+    pub racy: Vec<(u64, u64)> = []
+    /// Per bone: one of its operations lies on a dependency cycle, so any
+    /// relation around it may be the flagged one.
+    pub settled: Vec<bool> = []
+}
+
+priv fn aps_reach(g: aps_Graph, from: u64, to: u64) -> bool {
+    let count = g.out.len()
+    let seen = Vec.filled<bool>(count, false)
+    let walk = Vec.new<u64>()
+    walk.push(from)
+    seen[from] = true
+    while walk.len() > 0u64 {
+        let node = walk.pop() ?? 0u64
+        if node == to {
+            return true
+        }
+        let ri: u64 = 0u64
+        while ri < g.out[node].len() {
+            let rel = g.out[node][ri]
+            let nxt = g.relations[rel].to
+            if !g.relations[rel].cyclic && !seen[nxt] {
+                seen[nxt] = true
+                walk.push(nxt)
+            }
+            ri += 1u64
+        }
+    }
+    return false
+}
+
+priv fn aps_ordered(g: aps_Graph, has_constraints: [bool], reader: u64, bone: u64) -> bool {
+    let writer: u64 = if has_constraints[bone] {
+        aps_constraints_op(bone)
+    } else {
+        aps_parent_op(bone)
+    }
+    return writer == reader || aps_reach(g, writer, reader) || aps_reach(g, reader, writer)
+}
+
+/// The relations of a pose: an order of its bones, and the bones that lie on a
+/// dependency cycle.
+pub fn schedule(armature: ba_blend.Armature, pose: ba_blend.Pose, names: Map<str, u64>, saved: Saved) -> Result<Order, ba_core.Error> {
+    let n = armature.bones.len()
+    if !(pose.channels.len() == n && saved.links.len() == n) {
+        return .Err(aps_err(aps_CYCLIC))
+    }
+    let bone_of = Vec.with_capacity<u64>(pose.channels.len())
+    let ci: u64 = 0u64
+    while ci < pose.channels.len() {
+        let .Some(ch) = pose.channels.get_view(ci) else {
+            return .Err(aps_err(aps_CYCLIC))
+        }
+        let .Some(bi) = names.lookup_str(ch.name) else {
+            return .Err(aps_err(aps_CYCLIC))
+        }
+        bone_of.push(bi)
+        ci += 1u64
+    }
+    let graph = aps_Graph {}
+    let op_count = 4u64 + 5u64 * n
+    let oi: u64 = 0u64
+    while oi < op_count {
+        graph.out.push(Vec.new<u64>())
+        oi += 1u64
+    }
+    graph.add(aps_INIT, aps_INIT_IK, false)
+    graph.add(aps_INIT_IK, aps_DONE, false)
+    graph.add(aps_INIT_IK, aps_CLEANUP, false)
+    let ch_i: u64 = 0u64
+    while ch_i < pose.channels.len() {
+        let .Some(pchan) = pose.channels.get_view(ch_i) else {
+            return .Err(aps_err(aps_CYCLIC))
+        }
+        let b = bone_of[ch_i]
+        let check_i: u64 = 0u64
+        while check_i < pchan.constraints.len() {
+            let .Some(c) = pchan.constraints.get_view(check_i) else {
+                return .Err(aps_err(aps_CYCLIC))
+            }
+            // Only CONSTRAINT_DISABLE keeps an IK constraint from adding its
+            // solver; muted or not.
+            if c.kind == aps_SPLINE_IK ||
+                c.kind == aps_ARMATURE ||
+                (c.kind == aps_IK && (c.flags & aps_CONSTRAINT_DISABLE) == 0i32) ||
+                (c.flags & aps_CONSTRAINT_BBONE_SHAPE) != 0i32 ||
+                c.owner_space == aps_CUSTOM_SPACE ||
+                c.target_space == aps_CUSTOM_SPACE {
+                return .Err(aps_err(aps_CYCLIC))
+            }
+            check_i += 1u64
+        }
+        graph.add(aps_INIT, aps_local_op(b), true)
+        graph.add(aps_local_op(b), aps_parent_op(b), false)
+        if armature.bones[b].parent is .Some(p) {
+            graph.add(aps_done_op(p), aps_parent_op(b), false)
+        }
+        if pchan.constraints.len() == 0u64 {
+            graph.add(aps_parent_op(b), aps_ready_op(b), false)
+        } else {
+            let .Some(links) = saved.links.get_view(ch_i) else {
+                return .Err(aps_err(aps_CYCLIC))
+            }
+            let slot: u64 = 0u64
+            while slot < pchan.constraints.len() {
+                let .Some(c) = pchan.constraints.get_view(slot) else {
+                    return .Err(aps_err(aps_CYCLIC))
+                }
+                if !(c.kind == aps_IK ||
+                    c.kind == aps_FOLLOW_PATH ||
+                    c.kind == aps_CLAMP_TO ||
+                    (c.kind >= aps_FOLLOW_TRACK && c.kind <= aps_TRANSFORM_CACHE)) {
+                    let .Some(link) = links.get_view(slot) else {
+                        return .Err(aps_err(aps_CYCLIC))
+                    }
+                    match link.bone {
+                        .Some(name) => {
+                            let .Some(target_bone) = names.lookup_str(name) else {
+                                return .Err(aps_err(aps_CYCLIC))
+                            }
+                            graph.add(aps_done_op(target_bone), aps_constraints_op(b), false)
+                        }
+                        .None => {}
+                    }
+                }
+                slot += 1u64
+            }
+            graph.add(aps_parent_op(b), aps_constraints_op(b), false)
+            graph.add(aps_local_op(b), aps_constraints_op(b), false)
+            graph.add(aps_constraints_op(b), aps_ready_op(b), false)
+        }
+        graph.add(aps_ready_op(b), aps_done_op(b), false)
+        graph.add(aps_done_op(b), aps_DONE, false)
+        graph.add(aps_done_op(b), aps_CLEANUP, false)
+        graph.add(aps_ready_op(b), aps_CLEANUP, false)
+        ch_i += 1u64
+    }
+    graph.break_cycles(aps_INIT)
+
+    // The scheduler runs an operation once every kept relation into it is
+    // done. Kahn's order over those relations is one such run.
+    let count = graph.out.len()
+    let pending = Vec.filled<u64>(count, 0u64)
+    let r_i: u64 = 0u64
+    while r_i < graph.relations.len() {
+        if !graph.relations[r_i].cyclic {
+            let to = graph.relations[r_i].to
+            pending[to] += 1u64
+        }
+        r_i += 1u64
+    }
+    let queue = Vec.new<u64>()
+    let qi: u64 = 0u64
+    while qi < count {
+        if pending[qi] == 0u64 {
+            queue.push(qi)
+        }
+        qi += 1u64
+    }
+    let order = Vec.with_capacity<u64>(count)
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let node = queue[head]
+        head += 1u64
+        order.push(node)
+        let ri: u64 = 0u64
+        while ri < graph.out[node].len() {
+            let rel_idx = graph.out[node][ri]
+            if !graph.relations[rel_idx].cyclic {
+                let to = graph.relations[rel_idx].to
+                pending[to] -= 1u64
+                if pending[to] == 0u64 {
+                    queue.push(to)
+                }
+            }
+            ri += 1u64
+        }
+    }
+    if order.len() != count {
+        return .Err(aps_err(aps_CYCLIC))
+    }
+    let has_constraints = Vec.filled<bool>(n, false)
+    let hc: u64 = 0u64
+    while hc < pose.channels.len() {
+        if pose.channels[hc].constraints.len() > 0u64 {
+            has_constraints[bone_of[hc]] = true
+        }
+        hc += 1u64
+    }
+    let channel_of = Map.new<u64, u64>()
+    let mi: u64 = 0u64
+    while mi < bone_of.len() {
+        channel_of.insert(bone_of[mi], mi)
+        mi += 1u64
+    }
+    // A dropped relation leaves a read without an order. Accept it when the
+    // kept relations still put the writer of the value on one side.
+    let racy = Vec.new<(u64, u64)>()
+    let from: u64 = 0u64
+    while from < graph.out.len() {
+        let ri: u64 = 0u64
+        while ri < graph.out[from].len() {
+            let rel_idx = graph.out[from][ri]
+            let rel = graph.relations[rel_idx]
+            if rel.cyclic {
+                if !(from >= 4u64 && rel.to >= 4u64) {
+                    return .Err(aps_err(aps_CYCLIC))
+                }
+                // The bone whose evaluation loses its order, and the one it reads.
+                let read = (from - 4u64) / 5u64
+                let bone = (rel.to - 4u64) / 5u64
+                if !(from >= aps_ready_op(read) &&
+                    (rel.to == aps_parent_op(bone) || rel.to == aps_constraints_op(bone))) {
+                    return .Err(aps_err(aps_CYCLIC))
+                }
+                let reader = rel.to
+                if armature.bones[bone].parent is .Some(parent_bone) {
+                    if parent_bone == read {
+                        if !(rel.to != aps_parent_op(bone) &&
+                            aps_ordered(graph, has_constraints, reader, read)) {
+                            return .Err(aps_err(aps_CYCLIC))
+                        }
+                    }
+                }
+                let .Some(channel) = channel_of.lookup(bone) else {
+                    return .Err(aps_err(aps_CYCLIC))
+                }
+                let .Some(links) = saved.links.get_view(channel) else {
+                    return .Err(aps_err(aps_CYCLIC))
+                }
+                let slot: u64 = 0u64
+                while slot < links.len() {
+                    let is_ik = false
+                    if pose.channels[channel].constraints.get_view(slot) is .Some(c) {
+                        if c.kind == aps_IK {
+                            is_ik = true
+                        }
+                    }
+                    if !is_ik {
+                        if links.get_view(slot) is .Some(link) {
+                            if link.bone is .Some(name) {
+                                if names.lookup_str(name) is .Some(target) {
+                                    if target == read &&
+                                        !aps_ordered(graph, has_constraints, reader, read) {
+                                        racy.push((bone, slot))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    slot += 1u64
+                }
+            }
+            ri += 1u64
+        }
+        from += 1u64
+    }
+
+    let steps = Vec.new<u64>()
+    let oi2: u64 = 0u64
+    while oi2 < order.len() {
+        let node = order[oi2]
+        if node >= 4u64 {
+            let bone = (node - 4u64) / 5u64
+            let stage = (node - 4u64) % 5u64
+            let evaluates = if has_constraints[bone] {
+                stage == 2u64
+            } else {
+                stage == 1u64
+            }
+            if evaluates {
+                steps.push(bone)
+            }
+        }
+        oi2 += 1u64
+    }
+    let settled = Vec.filled<bool>(n, false)
+    let members = graph.cycle_members()
+    let cmi: u64 = 0u64
+    while cmi < members.len() {
+        let node = members[cmi]
+        if node >= 4u64 {
+            settled[(node - 4u64) / 5u64] = true
+        }
+        cmi += 1u64
+    }
+    let result = Order {}
+    result.steps = steps
+    result.racy = racy
+    result.settled = settled
+    return .Ok(result)
+}
+
+// Automatic, connected B-Bone handles and rest-space mapping.
+// Expand a group weight into adjacent spline rings at bind time. The GPU
+// consumes ordinary palette indices, without another vertex pass.
+
+priv struct aps_Handles {
+    rest: [f32; 2]
+    offsets: [f32; 2]
+    paths: [(str, i32); 2]
+    curved: bool
+    mapping: Option<aps_Mapping>
+}
+
+priv struct aps_Mapping {
+    planes: Vec<(math.Vec3, f32)>
+    inverse_length: f32
+    widths: Vec<f32>
+}
+
+pub struct Segments {
+    priv ranges: Vec<(u64, u64)>
+    priv handles: Map<u64, aps_Handles>
+    priv rest: Vec<math.Mat4>
+    priv inverse: Vec<math.Mat4>
+}
+
+priv fn aps_scale_recip(v: math.Vec3) -> math.Vec3 {
+    return math.Vec3.new(1.0f32 / v.x, 1.0f32 / v.y, 1.0f32 / v.z)
+}
+
+priv fn aps_normalize_glam(v: math.Vec3) -> math.Vec3 {
+    let len = v.length()
+    return v.scale(1.0f32 / len)
+}
+
+// Keep sub-milliradian bends that a near-parallel arc shortcut would drop.
+priv fn aps_align_y(axis: math.Vec3) -> math.Quat {
+    let q = math.Quat.from_xyzw(axis.z, 0.0f32, -axis.x, 1.0f32 + axis.y)
+    if math.Quat.length_sq(q) > 1.0e-12f32 {
+        match math.Quat.try_normalize(q) {
+            .Some(n) => return n
+            .None => return math.Quat.from_rotation_z(std.f32.PI)
+        }
+    }
+    return math.Quat.from_rotation_z(std.f32.PI)
+}
+
+priv fn aps_roll(m: math.Mat4, axis: math.Vec3) -> f32 {
+    let swing = aps_align_y(axis)
+    // Extract twist after removing the tangent frame. Converting the
+    // whole sheared matrix to a quaternion first loses part of the roll.
+    let relative = math.Mat4.from_quat(math.Quat.conjugate(swing)).mul(m)
+    let decomposed = ba_core.mat4_to_scale_rotation_translation(relative)
+    let q = decomposed.1
+    let qw = if q.w < 0.0f32 { -q.w } else { q.w }
+    let qy = if q.w < 0.0f32 { -q.y } else { q.y }
+    return 2.0f32 * std.f32.atan2(qy, qw)
+}
+
+// BKE ease_handle_axis fades towards the second derivative when the
+// handle is shorter than 10% of it. In particular zero ease does not
+// imply a straight joint when the opposite control point is off-axis.
+priv fn aps_endpoint(first: math.Vec3, second: math.Vec3) -> math.Vec3 {
+    let d = second.length_sq()
+    let axis = first
+    if d > 0.0f32 {
+        let ratio = first.length_sq() / d
+        if ratio < 0.01f32 {
+            axis = axis.add(second.scale(0.1f32 - std.f32.sqrt(ratio)))
+        }
+    }
+    match axis.try_normalize() {
+        .Some(n) => return n
+        .None => return math.Vec3.Y
+    }
+}
+
+priv fn aps_eval_point(p: math.Vec3, q: math.Vec3, end: math.Vec3, t: f32) -> math.Vec3 {
+    let mid = p.lerp(q, t)
+    let left = p.scale(t).lerp(mid, t)
+    let right = mid.lerp(q.lerp(end, t), t)
+    return left.lerp(right, t)
+}
+
+priv fn aps_eval_axis(p: math.Vec3, q: math.Vec3, end: math.Vec3, t: f32) -> math.Vec3 {
+    let mid = p.lerp(q, t)
+    let left = p.scale(t).lerp(mid, t)
+    let right = mid.lerp(q.lerp(end, t), t)
+    let diff = right.sub(left)
+    match diff.try_normalize() {
+        .Some(n) => return n
+        .None => return math.Vec3.Y
+    }
+}
+
+priv fn aps_find_connected_child(arm: ba_blend.Armature, children: [u64]) -> Option<u64> {
+    let k: u64 = 0u64
+    while k < children.len() {
+        let j = children[k]
+        if (arm.bones[j].flag & aps_CONNECTED) != 0i32 {
+            return .Some(j)
+        }
+        k += 1u64
+    }
+    return .None
+}
+
+priv fn aps_partition_point_lt(distances: [f32; 33], d: f32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = 33u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if distances[mid] < d {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < 1u64 {
+        return 1u64
+    } else if lo > 32u64 {
+        return 32u64
+    }
+    return lo
+}
+
+priv fn aps_next_pow2_ilog2(x: u64) -> u64 {
+    let p: u64 = 1u64
+    while p < x {
+        p = p * 2u64
+    }
+    let bits: u64 = 0u64
+    let t = p
+    while t > 1u64 {
+        t = t / 2u64
+        bits += 1u64
+    }
+    return bits
+}
+
+priv fn aps_spline(
+    arm: ba_blend.Armature,
+    pose: [math.Mat4],
+    i: u64,
+    count: u64,
+    ease: [f32; 2],
+) -> Result<Vec<math.Mat4>, ba_core.Error> {
+    let .Some(b) = arm.bones.get_cloned(i) else {
+        return .Err(aps_err("missing bendy bone"))
+    }
+    let matrix = pose[i]
+    if !(std.f32.abs(matrix.determinant()) > 1.0e-20f32 && b.length > 0.0f32) {
+        return .Err(aps_err("singular bendy bone"))
+    }
+    // A non-uniformly scaled pose is fitted in the normalized bone
+    // frame at the scaled length. Restore the scale on the right of
+    // every segment, including its endpoints (BKE armature.cc).
+    let x_axis = matrix.x_axis.truncate()
+    let y_axis = matrix.y_axis.truncate()
+    let z_axis = matrix.z_axis.truncate()
+    let size = math.Vec3.new(
+        x_axis.length(),
+        y_axis.length(),
+        z_axis.length(),
+    )
+    let scale = if std.f32.abs(size.x - size.y) > 1.0e-6f32
+        || std.f32.abs(size.y - size.z) > 1.0e-6f32 {
+        size
+    } else {
+        math.Vec3.ONE
+    }
+    let length = b.length * scale.y
+    let frame = matrix.mul(math.Mat4.from_scale(aps_scale_recip(scale)))
+    let inv: math.Mat4 = match math.Mat4.try_inverse(frame) {
+        .Some(v) => v
+        .None => return .Err(aps_err("singular bendy bone"))
+    }
+    let end = math.Vec3.Y.scale(length)
+    let a = math.Vec3.Y
+    let z = math.Vec3.Y
+    let r0: f32 = 0.0f32
+    let r1: f32 = 0.0f32
+    if (b.flag & aps_CONNECTED) != 0i32 {
+        if b.parent is .Some(parent) {
+            let prev = inv.mul(pose[parent])
+            if !(std.f32.abs(prev.determinant()) > 1.0e-20f32) {
+                return .Err(aps_err("singular previous handle"))
+            }
+            let joint = arm.bones[parent].segments > 1i16
+            let base = if joint { end } else { math.Vec3.ZERO }
+            let aim = base.sub(prev.w_axis.truncate())
+            a = match aim.try_normalize() {
+                .Some(n) => n
+                .None => math.Vec3.Y
+            }
+            if !joint {
+                r0 = aps_roll(prev, a)
+            }
+        }
+    }
+    let child = aps_find_connected_child(arm, b.children)
+    if child is .Some(cj) {
+        let next = inv.mul(pose[cj])
+        if !(std.f32.abs(next.determinant()) > 1.0e-20f32) {
+            return .Err(aps_err("singular next handle"))
+        }
+        let .Some(c) = arm.bones.get_view(cj) else {
+            return .Err(aps_err("missing bendy child bone"))
+        }
+        let tail = next.transform_point3(math.Vec3.Y.scale(c.length))
+        let target = if c.segments > 1i16 { math.Vec3.ZERO } else { end }
+        z = match tail.sub(target).try_normalize() {
+            .Some(n) => n
+            .None => math.Vec3.Y
+        }
+        r1 = aps_roll(next, z)
+    }
+    let cos = ba_core.clamp_f32(a.dot(z), -1.0f32, 1.0f32)
+    let radius = length / (1.5f32 * (1.0f32 + std.f32.sqrt((1.0f32 + cos) * 0.5f32)))
+    let p = a.scale(radius * ease[0])
+    let q = end.sub(z.scale(radius * ease[1]))
+    // Equal arc length with Blender's 32-subdivision reference polyline.
+    let distances: [f32; 33] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32,
+    ]
+    let prev = math.Vec3.ZERO
+    let j: u64 = 1u64
+    while j <= 32u64 {
+        let point = aps_eval_point(p, q, end, j.to_f32() / 32.0f32)
+        distances[j] = distances[j - 1u64] + point.distance(prev)
+        prev = point
+        j += 1u64
+    }
+    let out = Vec.with_capacity<math.Mat4>(count + 1u64)
+    let jj: u64 = 0u64
+    while jj <= count {
+        let fraction = jj.to_f32() / count.to_f32()
+        let d = distances[32] * fraction
+        let hi = aps_partition_point_lt(distances, d)
+        let span = distances[hi] - distances[hi - 1u64]
+        let t = (hi.to_f32()
+            - (distances[hi] - d) / std.f32.max(span, std.f32.MIN_POSITIVE))
+            / 32.0f32
+        let point: math.Vec3 = math.Vec3.ZERO
+        let axis: math.Vec3 = math.Vec3.Y
+        if jj == 0u64 {
+            point = math.Vec3.ZERO
+            axis = aps_endpoint(p, q.sub(p.scale(2.0f32)))
+        } else if jj == count {
+            point = end
+            axis = aps_endpoint(
+                end.sub(q),
+                q.sub(p).sub(end.sub(q)),
+            )
+        } else {
+            point = aps_eval_point(p, q, end, t)
+            axis = aps_eval_axis(p, q, end, t)
+        }
+        let rotation = aps_align_y(axis).mul(math.Quat.from_rotation_y(r0 + (r1 - r0) * fraction))
+        let m = frame.mul(math.Mat4.from_rotation_translation(rotation, point)).mul(math.Mat4.from_scale(scale))
+        out.push(m)
+        jj += 1u64
+    }
+    let all_finite = true
+    let oi: u64 = 0u64
+    while oi < out.len() {
+        if !math.Mat4.is_finite(out[oi]) {
+            all_finite = false
+            break
+        }
+        oi += 1u64
+    }
+    if !all_finite {
+        return .Err(aps_err("invalid bendy bone transform"))
+    }
+    return .Ok(out)
+}
+
+priv fn aps_handles_read(
+    bone: ba_blend.Value,
+    channel: Option<ba_blend.Value>,
+    name: str,
+) -> Result<aps_Handles, ba_core.Error> {
+    let rest0: f32 = 1.0f32
+    let rest1: f32 = 1.0f32
+    if bone.field("ease1") is .Some(v) {
+        rest0 = v.float("")
+    }
+    if bone.field("ease2") is .Some(v) {
+        rest1 = v.float("")
+    }
+    let off0: f32 = 0.0f32
+    let off1: f32 = 0.0f32
+    if channel is .Some(c) {
+        off0 = c.float("ease1")
+        off1 = c.float("ease2")
+    }
+    if !std.f32.is_finite(rest0)
+        || !std.f32.is_finite(rest1)
+        || !std.f32.is_finite(off0)
+        || !std.f32.is_finite(off1) {
+        return .Err(aps_err("invalid B-Bone ease"))
+    }
+    let quoted = aps_debug_quoted(name)
+    let path0 = "pose.bones[${quoted}].bbone_easein"
+    let path1 = "pose.bones[${quoted}].bbone_easeout"
+    let curved = bone.int("bbone_mapping_mode") == 1i64
+    return .Ok(aps_Handles {
+        rest: [rest0, rest1]
+        offsets: [off0, off1]
+        paths: [(path0, 0i32), (path1, 0i32)]
+        curved: curved
+        mapping: .None
+    })
+}
+
+priv fn aps_handles_sample(settings: aps_Handles, values: Values) -> [f32; 2] {
+    let got0: f32 = settings.offsets[0]
+    let got1: f32 = settings.offsets[1]
+    if aps_values_get(values, settings.paths[0].0, settings.paths[0].1) is .Some(v) {
+        got0 = v
+    }
+    if aps_values_get(values, settings.paths[1].0, settings.paths[1].1) is .Some(v) {
+        got1 = v
+    }
+    return [settings.rest[0] + got0, settings.rest[1] + got1]
+}
+
+priv fn aps_mapping_new(rings: [math.Mat4]) -> Result<aps_Mapping, ba_core.Error> {
+    let n = rings.len() - 1u64
+    let points = Vec.with_capacity<math.Vec3>(rings.len())
+    let ri: u64 = 0u64
+    while ri < rings.len() {
+        let m = rings[ri]
+        points.push(m.w_axis.truncate())
+        ri += 1u64
+    }
+    let length: f32 = 0.0f32
+    let pi: u64 = 1u64
+    while pi <= n {
+        length = length + points[pi - 1u64].distance(points[pi])
+        pi += 1u64
+    }
+    let chord = points[0].distance(points[n])
+    if !(std.f32.is_finite(length) && chord > 0.0f32 && length > 0.0f32) {
+        return .Err(aps_err("invalid B-Bone rest curve"))
+    }
+    let planes = Vec.with_capacity<(math.Vec3, f32)>(rings.len())
+    let rj: u64 = 0u64
+    while rj < rings.len() {
+        let m = rings[rj]
+        let p = points[rj]
+        let normal = aps_normalize_glam(m.y_axis.truncate())
+        planes.push((normal, normal.dot(p)))
+        rj += 1u64
+    }
+    let depth = aps_next_pow2_ilog2(n + 2u64)
+    let radius = n.to_f32() * chord / length * 0.222f32
+    let ratio = std.f32.pow(
+        std.f32.max(radius, 1.0f32),
+        1.0f32 / (depth - 1u64).to_f32(),
+    )
+    let widths = Vec.with_capacity<f32>(depth)
+    let d: u64 = 0u64
+    while d < depth {
+        widths.push(n.to_f32() / radius * ba_core.powi_f32(ratio, d.to_i32()))
+        d += 1u64
+    }
+    return .Ok(aps_Mapping {
+        planes: planes
+        inverse_length: 1.0f32 / length
+        widths: widths
+    })
+}
+
+priv fn aps_mapping_index(m: aps_Mapping, p: math.Vec3) -> f32 {
+    let count = m.planes.len() - 1u64
+    let path: [(i32, f32); 6] = [
+        (0i32, 0.0f32), (0i32, 0.0f32), (0i32, 0.0f32),
+        (0i32, 0.0f32), (0i32, 0.0f32), (0i32, 0.0f32),
+    ]
+    let lo: i32 = -1i32
+    let hi: i32 = count.to_i32() + 1i32
+    let left: f32 = 0.0f32
+    let right: f32 = 0.0f32
+    let depth: u64 = 0u64
+    let bias: i32 = 0i32
+    while hi - lo > 1i32 {
+        let mid = (lo + hi + bias) / 2i32
+        let plane = m.planes[mid.to_u64()]
+        let distance = plane.0.dot(p) - plane.1
+        path[depth] = (mid, distance)
+        depth += 1u64
+        if distance < 0.0f32 {
+            hi = mid
+            right = -distance
+            bias = 1i32
+        } else {
+            lo = mid
+            left = distance
+            bias = 0i32
+        }
+    }
+    let scale = 1.0f32 / count.to_f32()
+    let t: f32 = if hi == 0i32 {
+        0.0f32
+    } else if lo == count.to_i32() {
+        1.0f32
+    } else {
+        (lo.to_f32() + left / (left + right)) * scale
+    }
+    let di = depth
+    while di > 0u64 {
+        di -= 1u64
+        let plane = path[di]
+        let ideal = plane.1 * m.inverse_length
+        let origin = plane.0.to_f32() * scale
+        let gap = std.f32.abs(t - origin) - std.f32.abs(ideal)
+        let proximity = 1.0f32 - std.f32.abs(ideal) * m.widths[di]
+        if gap > 0.0f32 && proximity > 0.0f32 {
+            let blend = 3.0f32 * gap / (3.0f32 * gap + std.f32.abs(ideal))
+                * 8.0f32 * proximity * proximity / (7.0f32 * proximity + 1.0f32)
+            t += (origin + ideal - t) * blend
+        }
+    }
+    return ba_core.clamp_f32(t, 0.0f32, 1.0f32) * count.to_f32()
+}
+
+priv fn aps_handles_bind(
+    settings: aps_Handles,
+    rings: [math.Mat4],
+) -> Result<aps_Handles, ba_core.Error> {
+    if settings.curved {
+        let mapping = aps_mapping_new(rings)?
+        return .Ok(aps_Handles {
+            rest: settings.rest
+            offsets: settings.offsets
+            paths: [(settings.paths[0].0.clone(), settings.paths[0].1),
+                    (settings.paths[1].0.clone(), settings.paths[1].1)]
+            curved: settings.curved
+            mapping: .Some(mapping)
+        })
+    }
+    return .Ok(aps_Handles {
+        rest: settings.rest
+        offsets: settings.offsets
+        paths: [(settings.paths[0].0.clone(), settings.paths[0].1),
+                (settings.paths[1].0.clone(), settings.paths[1].1)]
+        curved: settings.curved
+        mapping: .None
+    })
+}
+
+pub fn Segments.new(
+    arm: ba_blend.Armature,
+    data: ba_blend.Value,
+    owner: ba_blend.Value,
+) -> Result<Segments, ba_core.Error> {
+    let handles = Map.new<u64, aps_Handles>()
+    let channels = Map.new<str, ba_blend.Value>()
+    let any_segments = false
+    let bi: u64 = 0u64
+    while bi < arm.bones.len() {
+        if arm.bones[bi].segments > 1i16 {
+            any_segments = true
+            break
+        }
+        bi += 1u64
+    }
+    if any_segments {
+        if owner.follow("pose") is .Some(pose) {
+            let chans = pose.list("chanbase")
+            let ci: u64 = 0u64
+            while ci < chans.len() {
+                let channel = chans[ci]
+                channels.insert(channel.string("name"), channel)
+                ci += 1u64
+            }
+        }
+    }
+    let rest = Vec.with_capacity<math.Mat4>(arm.bones.len())
+    let ri: u64 = 0u64
+    while ri < arm.bones.len() {
+        rest.push(ba_core.mat4_from_cols_arr(arm.bones[ri].rest))
+        ri += 1u64
+    }
+    let ranges = Vec.with_capacity<(u64, u64)>(arm.bones.len())
+    let i: u64 = 0u64
+    while i < arm.bones.len() {
+        if arm.bones[i].segments > 1i16 {
+            let n = arm.bones[i].segments.to_u64()
+            let capped = if n > 32u64 { 32u64 } else { n }
+            ranges.push((rest.len(), capped))
+            let bone_val = data.get(arm.bones[i].old)
+            let found_bone: Option<ba_blend.Value> = .None
+            if bone_val is .Some(v) {
+                if v.ty_eq("Bone") {
+                    found_bone = .Some(v)
+                }
+            }
+            let .Some(bone) = found_bone else {
+                return .Err(aps_err("missing B-Bone data"))
+            }
+            let channel = channels.lookup_str(arm.bones[i].name)
+            let settings = aps_handles_read(bone, channel, arm.bones[i].name)?
+            let rings = aps_spline(arm, rest, i, capped, settings.rest)?
+            let bound = aps_handles_bind(settings, rings)?
+            handles.insert(i, bound)
+            rest.append_move(rings)
+        } else {
+            ranges.push((i, 0u64))
+        }
+        i += 1u64
+    }
+    // A bone's deform matrix is Blender's pose_mat * inverse(arm_mat).
+    let bones = arm.bones.len()
+    let inverse = Vec.with_capacity<math.Mat4>(rest.len())
+    let ii: u64 = 0u64
+    while ii < rest.len() {
+        let m = rest[ii]
+        let inv: math.Mat4 = math.Mat4.ZERO
+        let found = false
+        if ii < bones {
+            if math.Mat4.try_inverse(m) is .Some(v) {
+                inv = v
+                found = true
+            }
+        }
+        if !found {
+            inv = match math.Mat4.try_inverse(m) {
+                .Some(v) => v
+                .None => return .Err(aps_err("singular bendy rest matrix"))
+            }
+        }
+        inverse.push(inv)
+        ii += 1u64
+    }
+    return .Ok(Segments {
+        ranges: ranges
+        handles: handles
+        rest: rest
+        inverse: inverse
+    })
+}
+
+pub fn Segments.enabled(s: Segments) -> bool {
+    return s.rest.len() != s.ranges.len()
+}
+
+pub fn Segments.rest(s: Segments) -> [math.Mat4] from { s } {
+    return s.rest
+}
+
+priv fn aps_split_index(
+    s: Segments,
+    arm: ba_blend.Armature,
+    ri: u64,
+    co: math.Vec3,
+    n: u64,
+) -> f32 {
+    if s.handles.get_view(ri) is .Some(h) {
+        if h.mapping is .Some(mapping) {
+            return aps_mapping_index(mapping, co)
+        }
+    }
+    let y = s.inverse[ri].transform_point3(co).y
+    return ba_core.clamp_f32(y / arm.bones[ri].length, 0.0f32, 1.0f32) * n.to_f32()
+}
+
+pub fn Segments.split(
+    s: Segments,
+    arm: ba_blend.Armature,
+    to_armature: math.Mat4,
+    basis: [math.Vec3],
+    mut weights: [Vec<(u32, f32)>],
+) {
+    let wi: u64 = 0u64
+    while wi < basis.len() && wi < weights.len() {
+        let co = to_armature.transform_point3(basis[wi])
+        let old_len = weights[wi].len()
+        let old = Vec.with_capacity<(u32, f32)>(old_len)
+        let ei: u64 = 0u64
+        while ei < old_len {
+            let e = weights[wi][ei]
+            old.push((e.0, e.1))
+            ei += 1u64
+        }
+        let out = Vec.new<(u32, f32)>()
+        let k: u64 = 0u64
+        while k < old.len() {
+            let i = old[k].0
+            let w = old[k].1
+            let range = s.ranges[i.to_u64()]
+            let start = range.0
+            let n = range.1
+            if n == 0u64 {
+                out.push((i, w))
+            } else {
+                let index = aps_split_index(s, arm, i.to_u64(), co, n)
+                let whole = if std.f32.is_finite(index) {
+                    index.to_u64()
+                } else {
+                    0u64
+                }
+                let lower = if whole > n - 1u64 { n - 1u64 } else { whole }
+                let frac = index - lower.to_f32()
+                out.push(((start + lower).to_u32(), w * (1.0f32 - frac)))
+                out.push(((start + lower + 1u64).to_u32(), w * frac))
+            }
+            k += 1u64
+        }
+        let _ = std.mem.replace(mut weights[wi], move out)
+        wi += 1u64
+    }
+}
+
+pub fn Segments.matrices(
+    s: Segments,
+    arm: ba_blend.Armature,
+    bones: [math.Mat4],
+    values: Values,
+) -> Result<Vec<math.Mat4>, ba_core.Error> {
+    let palette = Vec.with_capacity<math.Mat4>(s.rest.len())
+    let bi: u64 = 0u64
+    while bi < bones.len() && bi < s.inverse.len() {
+        palette.push(bones[bi].mul(s.inverse[bi]))
+        bi += 1u64
+    }
+    if s.enabled() {
+        let i: u64 = 0u64
+        while i < s.ranges.len() {
+            let range = s.ranges[i]
+            let start = range.0
+            let n = range.1
+            if n != 0u64 {
+                let sample: [f32; 2] = if s.handles.get_view(i) is .Some(h) {
+                    aps_handles_sample(h, values)
+                } else {
+                    return .Err(aps_err("missing B-Bone handle"))
+                }
+                let segments = aps_spline(arm, bones, i, n, sample)?
+                let si: u64 = 0u64
+                while si < segments.len() && start + si < s.inverse.len() {
+                    palette.push(segments[si].mul(s.inverse[start + si]))
+                    si += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+    return .Ok(palette)
+}

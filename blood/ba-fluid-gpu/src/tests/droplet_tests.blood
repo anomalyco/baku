@@ -1,0 +1,1472 @@
+namespace ba_fluid_gpu.tests
+
+// Real mathematical, geometric, and physical invariant tests for the droplet port:
+// archetype mesh bank, LOD selection, packed 48B droplets, fragmentation, drag and
+// BAINST01 instance-cloud encoding/expansion.
+
+priv const TEST_PI_F64: f64 = 3.14159265358979323846f64
+priv const TEST_UNIT_VOLUME_F64: f64 = 4.18879020478639098462f64
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn norm3_f64(v: [f32; 3]) -> f64 {
+    let x = v[0].to_f64()
+    let y = v[1].to_f64()
+    let z = v[2].to_f64()
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f64 {
+    a[0].to_f64() * b[0].to_f64() + a[1].to_f64() * b[1].to_f64() + a[2].to_f64() * b[2].to_f64()
+}
+
+priv fn arr16_equal(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i = 0u64
+    while i < 16u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn id16(seed: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 {
+        out[i] = (seed.to_u64() + i).to_u8()
+        i += 1u64
+    }
+    out
+}
+
+priv fn one_transform(scale: f32) -> [f32; 12] {
+    [
+        scale, 0.0f32, 0.0f32, 0.5f32,
+        0.0f32, scale, 0.0f32, -0.25f32,
+        0.0f32, 0.0f32, scale, 1.0f32,
+    ]
+}
+
+priv fn cloud_with_transform(m: [f32; 12]) -> ba_fluid_gpu.bainst.InstanceCloud {
+    let transforms = Vec.with_capacity<[f32; 12]>(1u64)
+    transforms.push(m)
+    let attrs: Vec<ba_fluid_gpu.bainst.InstanceAttr> = []
+    ba_fluid_gpu.bainst.InstanceCloud {
+        entity: id16(17u8),
+        geometry: id16(34u8),
+        transforms: move transforms,
+        random_ids: .None,
+        colors: .None,
+        velocities: .None,
+        attrs: move attrs,
+    }
+}
+
+priv fn bainst_test_cloud(mask: u32, count: u64) -> ba_fluid_gpu.bainst.InstanceCloud {
+    let transforms = Vec.with_capacity<[f32; 12]>(count)
+    let k = 0u64
+    while k < count {
+        let kf = k.to_f64().to_f32()
+        let r = 0.5f32 + 0.25f32 * kf
+        transforms.push([
+            r, 0.0f32, 0.0f32, 0.1f32 * kf,
+            0.0f32, r, 0.0f32, -0.2f32 * kf,
+            0.0f32, 0.0f32, r, 0.3f32 * kf,
+        ])
+        k += 1u64
+    }
+
+    let random_ids: Option<Vec<u32>> = .None
+    if (mask & 1u32) != 0u32 {
+        let ids = Vec.with_capacity<u32>(count)
+        let i = 0u64
+        while i < count {
+            ids.push(100u32 + i.to_u32())
+            i += 1u64
+        }
+        random_ids = .Some(move ids)
+    }
+
+    let colors: Option<Vec<[f32; 4]>> = .None
+    if (mask & 2u32) != 0u32 {
+        let cols = Vec.with_capacity<[f32; 4]>(count)
+        let i = 0u64
+        while i < count {
+            let kf = i.to_f64().to_f32()
+            cols.push([0.1f32 * kf, 0.2f32 * kf, 0.3f32 * kf, 1.0f32])
+            i += 1u64
+        }
+        colors = .Some(move cols)
+    }
+
+    let velocities: Option<Vec<[f32; 3]>> = .None
+    if (mask & 4u32) != 0u32 {
+        let vels = Vec.with_capacity<[f32; 3]>(count)
+        let i = 0u64
+        while i < count {
+            let kf = i.to_f64().to_f32()
+            vels.push([kf, -0.5f32 * kf, 0.25f32])
+            i += 1u64
+        }
+        velocities = .Some(move vels)
+    }
+
+    let attrs: Vec<ba_fluid_gpu.bainst.InstanceAttr> = []
+    if (mask & 8u32) != 0u32 {
+        let v1 = Vec.with_capacity<f32>(count)
+        let v3 = Vec.with_capacity<f32>(count * 3u64)
+        let v4 = Vec.with_capacity<f32>(count * 4u64)
+        let i = 0u64
+        while i < count {
+            let kf = i.to_f64().to_f32()
+            v1.push(kf + 1.0f32)
+            let j = 0u64
+            while j < 3u64 {
+                v3.push(kf + 10.0f32 + j.to_f64().to_f32())
+                j += 1u64
+            }
+            let j4 = 0u64
+            while j4 < 4u64 {
+                v4.push(kf + 20.0f32 + j4.to_f64().to_f32())
+                j4 += 1u64
+            }
+            i += 1u64
+        }
+        attrs.push(ba_fluid_gpu.bainst.InstanceAttr { name: "scalar", components: 1u32, values: move v1 })
+        attrs.push(ba_fluid_gpu.bainst.InstanceAttr { name: "vec3", components: 3u32, values: move v3 })
+        attrs.push(ba_fluid_gpu.bainst.InstanceAttr { name: "vec4", components: 4u32, values: move v4 })
+    }
+
+    ba_fluid_gpu.bainst.InstanceCloud {
+        entity: id16(17u8),
+        geometry: id16(34u8),
+        transforms: move transforms,
+        random_ids: move random_ids,
+        colors: move colors,
+        velocities: move velocities,
+        attrs: move attrs,
+    }
+}
+
+priv fn droplet_bits_equal(a: ba_fluid_gpu.droplet_physics.BallisticDroplet, b: ba_fluid_gpu.droplet_physics.BallisticDroplet) -> bool {
+    let i = 0u64
+    while i < 3u64 {
+        if std.f32.to_bits(a.centre[i]) != std.f32.to_bits(b.centre[i]) {
+            return false
+        }
+        if std.f32.to_bits(a.velocity[i]) != std.f32.to_bits(b.velocity[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    if std.f32.to_bits(a.r_eq) != std.f32.to_bits(b.r_eq) {
+        return false
+    }
+    if a.orientation != b.orientation || a.stretch_qx != b.stretch_qx || a.stretch_qy != b.stretch_qy {
+        return false
+    }
+    if a.archetype_id != b.archetype_id || a.flags != b.flags || a.osc_phase != b.osc_phase {
+        return false
+    }
+    if a.osc_amp_f16 != b.osc_amp_f16 || a.age_f16 != b.age_f16 || a.id != b.id {
+        return false
+    }
+    true
+}
+
+priv fn axis_angle_quat(axis: [f64; 3], angle: f64) -> [f32; 4] {
+    let half = angle * 0.5f64
+    let s = std.f64.sin(half)
+    let c = std.f64.cos(half)
+    [
+        (axis[0] * s).to_f32(),
+        (axis[1] * s).to_f32(),
+        (axis[2] * s).to_f32(),
+        c.to_f32(),
+    ]
+}
+
+priv fn quat_angle_error_deg(a: [f32; 4], b: [f32; 4]) -> f64 {
+    let ax = a[0].to_f64()
+    let ay = a[1].to_f64()
+    let az = a[2].to_f64()
+    let aw = a[3].to_f64()
+    let bx = b[0].to_f64()
+    let by = b[1].to_f64()
+    let bz = b[2].to_f64()
+    let bw = b[3].to_f64()
+    let na = std.f64.sqrt(ax * ax + ay * ay + az * az + aw * aw)
+    let nb = std.f64.sqrt(bx * bx + by * by + bz * bz + bw * bw)
+    if na <= 0.0f64 || nb <= 0.0f64 {
+        return 180.0f64
+    }
+    let d = (ax * bx + ay * by + az * bz + aw * bw) / (na * nb)
+    let ad = std.f64.abs(d)
+    if ad > 1.0f64 {
+        ad = 1.0f64
+    }
+    2.0f64 * std.f64.acos(ad) * 180.0f64 / TEST_PI_F64
+}
+
+priv fn mesh_closed_and_volume(positions: [[f32; 3]], indices: [u32]) -> (bool, f64) {
+    let nv = positions.len()
+    if nv < 4u64 || indices.len() < 12u64 || indices.len() % 3u64 != 0u64 {
+        return (false, 0.0f64)
+    }
+    let fi = 0u64
+    while fi < nv {
+        let p = positions[fi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return (false, 0.0f64)
+        }
+        fi += 1u64
+    }
+    let edges = Map.new<u64, u32>()
+    let nt = indices.len() / 3u64
+    let vol = 0.0f64
+    let ti = 0u64
+    while ti < nt {
+        let ia = indices[3u64 * ti]
+        let ib = indices[3u64 * ti + 1u64]
+        let ic = indices[3u64 * ti + 2u64]
+        if ia.to_u64() >= nv || ib.to_u64() >= nv || ic.to_u64() >= nv {
+            return (false, 0.0f64)
+        }
+        if ia == ib || ib == ic || ia == ic {
+            return (false, 0.0f64)
+        }
+        let a = ba_fluid_gpu.d3_from_f32(positions[ia.to_u64()])
+        let b = ba_fluid_gpu.d3_from_f32(positions[ib.to_u64()])
+        let c = ba_fluid_gpu.d3_from_f32(positions[ic.to_u64()])
+        let nraw = ba_fluid_gpu.d3_cross(ba_fluid_gpu.d3_sub(b, a), ba_fluid_gpu.d3_sub(c, a))
+        if ba_fluid_gpu.d3_dot(nraw, nraw) <= 0.0f64 {
+            return (false, 0.0f64)
+        }
+        let k1 = (ia.to_u64() << 32u64) | ib.to_u64()
+        let k2 = (ib.to_u64() << 32u64) | ic.to_u64()
+        let k3 = (ic.to_u64() << 32u64) | ia.to_u64()
+        if edges.contains(k1) || edges.contains(k2) || edges.contains(k3) {
+            return (false, 0.0f64)
+        }
+        let one1: u32 = 1u32
+        let one2: u32 = 1u32
+        let one3: u32 = 1u32
+        edges.insert(move k1, move one1)
+        edges.insert(move k2, move one2)
+        edges.insert(move k3, move one3)
+        vol += ba_fluid_gpu.d3_dot(a, ba_fluid_gpu.d3_cross(b, c)) / 6.0f64
+        ti += 1u64
+    }
+    for k in edges.keys_view() {
+        let u = (k >> 32u64).to_u32()
+        let v = (k & 0xffffffffu64).to_u32()
+        let rev = (v.to_u64() << 32u64) | u.to_u64()
+        if edges.lookup(rev) is .None {
+            return (false, 0.0f64)
+        }
+    }
+    (true, vol)
+}
+
+priv fn oscillator_stays_bounded(omega2: f32, gamma2: f32, dt: f32) -> bool {
+    let e = 1.0f32
+    let ed = 0.0f32
+    let step = 0u32
+    while step < 32u32 {
+        let (ne, nv) = ba_fluid_gpu.droplet_physics.step_l2_oscillator(e, ed, 0.0f32, omega2, gamma2, dt)
+        if !std.f32.is_finite(ne) || !std.f32.is_finite(nv) {
+            return false
+        }
+        if std.f32.abs(ne) > 2.0f32 || std.f32.abs(nv) > 1000.0f32 {
+            return false
+        }
+        e = ne
+        ed = nv
+        step += 1u32
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. 64 archetype meshes: topology, watertight genus-0, volume, COM, normals, shapes
+// ---------------------------------------------------------------------------
+
+test "droplet bank: 64 archetype meshes satisfy exact topology, watertight volume, normals and BC shapes" {
+    let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.build_all()?
+    let mesh_count = 0u64
+    let id = 0u8
+    while id < 16u8 {
+        let lod = 0u8
+        while lod < 4u8 {
+            let .Some(m) = ba_fluid_gpu.droplet_bank.ArchetypeBank.get(bank, id, lod) else {
+                assert false
+                return
+            }
+            if ba_fluid_gpu.droplet_bank.is_radial_archetype(id) {
+                assert m.positions.len() == ba_fluid_gpu.droplet_bank.RADIAL_VERTS[lod.to_u64()].to_u64()
+                assert m.indices.len() / 3u64 == ba_fluid_gpu.droplet_bank.RADIAL_TRIS[lod.to_u64()].to_u64()
+            } else {
+                assert m.positions.len() == ba_fluid_gpu.droplet_bank.TUBE_VERTS[lod.to_u64()].to_u64()
+                assert m.indices.len() / 3u64 == ba_fluid_gpu.droplet_bank.TUBE_TRIS[lod.to_u64()].to_u64()
+            }
+            let (ok, vol, com) = ba_fluid_gpu.droplet_bank.verify_watertight_genus0(m.positions.view_of(), m.indices.view_of())
+            assert ok
+            assert vol > 0.0f64
+            let unit_vol = ba_fluid_gpu.droplet_bank.UNIT_SPHERE_VOLUME
+            assert std.f64.abs(vol - unit_vol) / unit_vol < 1.0e-4f64
+            assert std.f64.abs(com[0]) < 1.0e-4f64
+            assert std.f64.abs(com[1]) < 1.0e-4f64
+            assert std.f64.abs(com[2]) < 1.0e-4f64
+
+            assert m.normals.len() == m.positions.len()
+            let vi = 0u64
+            while vi < m.normals.len() {
+                let n = m.normals[vi]
+                assert std.f32.is_finite(n[0]) && std.f32.is_finite(n[1]) && std.f32.is_finite(n[2])
+                assert std.f64.abs(norm3_f64(n) - 1.0f64) < 1.0e-4f64
+                vi += 1u64
+            }
+
+            let nt = m.indices.len() / 3u64
+            let dot_sum = 0.0f64
+            let corner_count = 0u64
+            let ti = 0u64
+            while ti < nt {
+                let ia = m.indices[3u64 * ti]
+                let ib = m.indices[3u64 * ti + 1u64]
+                let ic = m.indices[3u64 * ti + 2u64]
+                let a = ba_fluid_gpu.d3_from_f32(m.positions[ia.to_u64()])
+                let b = ba_fluid_gpu.d3_from_f32(m.positions[ib.to_u64()])
+                let c = ba_fluid_gpu.d3_from_f32(m.positions[ic.to_u64()])
+                let fn_raw = ba_fluid_gpu.d3_cross(ba_fluid_gpu.d3_sub(b, a), ba_fluid_gpu.d3_sub(c, a))
+                let fn_len = ba_fluid_gpu.d3_len(fn_raw)
+                assert fn_len > 0.0f64
+                let face_n = ba_fluid_gpu.d3_scale(fn_raw, 1.0f64 / fn_len)
+                dot_sum += dot3(m.normals[ia.to_u64()], [face_n[0].to_f32(), face_n[1].to_f32(), face_n[2].to_f32()])
+                dot_sum += dot3(m.normals[ib.to_u64()], [face_n[0].to_f32(), face_n[1].to_f32(), face_n[2].to_f32()])
+                dot_sum += dot3(m.normals[ic.to_u64()], [face_n[0].to_f32(), face_n[1].to_f32(), face_n[2].to_f32()])
+                corner_count += 3u64
+                ti += 1u64
+            }
+            assert corner_count > 0u64
+            assert dot_sum / corner_count.to_f64() > 0.5f64
+            mesh_count += 1u64
+            lod += 1u8
+        }
+        id += 1u8
+    }
+    assert mesh_count == 64u64
+
+    // BC 3 mm (ID 1) and 5 mm (ID 2): flattened windward +Z, longer leeward -Z, oblate.
+    let bc_id = 1u8
+    while bc_id <= 2u8 {
+        let bc_lod = 0u8
+        while bc_lod < 4u8 {
+            let m = ba_fluid_gpu.droplet_bank.build_archetype(bc_id, bc_lod)?
+            let min_x = 1.0e30f64
+            let max_x = -1.0e30f64
+            let min_y = 1.0e30f64
+            let max_y = -1.0e30f64
+            let min_z = 1.0e30f64
+            let max_z = -1.0e30f64
+            for p in m.positions {
+                let x = p[0].to_f64()
+                let y = p[1].to_f64()
+                let z = p[2].to_f64()
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+                if z < min_z { min_z = z }
+                if z > max_z { max_z = z }
+            }
+            assert max_z < -min_z
+            let z_extent = max_z - min_z
+            let x_extent = max_x - min_x
+            let y_extent = max_y - min_y
+            assert z_extent < x_extent
+            assert z_extent < y_extent
+            bc_lod += 1u8
+        }
+        bc_id += 1u8
+    }
+
+    // Incipient bag / concave cup (ID 3): windward +Z pole is indented below its rim.
+    let cup_lod = 0u8
+    while cup_lod < 4u8 {
+        let m = ba_fluid_gpu.droplet_bank.build_archetype(3u8, cup_lod)?
+        let max_z = -1.0e30f64
+        let min_axis_rxy = 1.0e30f64
+        let axis_z = 0.0f64
+        for p in m.positions {
+            let x = p[0].to_f64()
+            let y = p[1].to_f64()
+            let z = p[2].to_f64()
+            if z > max_z { max_z = z }
+            if z > 0.0f64 {
+                let rxy = x * x + y * y
+                if rxy < min_axis_rxy {
+                    min_axis_rxy = rxy
+                    axis_z = z
+                }
+            }
+        }
+        assert min_axis_rxy < 1.0e-10f64
+        assert max_z > axis_z + 0.02f64
+        cup_lod += 1u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. LOD sagitta thresholds and Schmitt-trigger hysteresis
+// ---------------------------------------------------------------------------
+
+test "droplet bank: select_lod_px thresholds at 0.25 px and 0.125 px plus hysteresis" {
+    // At 0.25 px the radial sagitta thresholds are 7.595 / 28.164 / 110.424 px.
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(7.59f32, 0.25f32, .None) == 0u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(7.60f32, 0.25f32, .None) == 1u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(28.15f32, 0.25f32, .None) == 1u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(28.18f32, 0.25f32, .None) == 2u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(110.40f32, 0.25f32, .None) == 2u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(110.45f32, 0.25f32, .None) == 3u8
+
+    // At 0.125 px thresholds halve: 3.798 / 14.081 / 55.212 px.
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(3.79f32, 0.125f32, .None) == 0u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(3.81f32, 0.125f32, .None) == 1u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(14.07f32, 0.125f32, .None) == 1u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(14.09f32, 0.125f32, .None) == 2u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(55.20f32, 0.125f32, .None) == 2u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(55.22f32, 0.125f32, .None) == 3u8
+
+    // Schmitt-trigger hysteresis: retain previous LOD inside the deadband and
+    // switch only once past the upper/lower threshold.
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(8.0f32, 0.25f32, .Some(0u8)) == 0u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(9.0f32, 0.25f32, .Some(0u8)) == 1u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(7.0f32, 0.25f32, .Some(1u8)) == 1u8
+    assert ba_fluid_gpu.droplet_bank.select_lod_px(6.0f32, 0.25f32, .Some(1u8)) == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 3. 48-byte BallisticDroplet packing, quaternion, stretch, radii and transforms
+// ---------------------------------------------------------------------------
+
+test "droplet physics: 48B droplet LE round-trip, rejection, smallest-three quaternion and quat_from_z" {
+    let sample = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+        centre: [0.125f32, -1.5f32, 3.25f32],
+        velocity: [-2.0f32, 0.5f32, 9.75f32],
+        r_eq: 0.0125f32,
+        orientation: ba_fluid_gpu.droplet_physics.pack_quat_smallest3([0.1f32, 0.2f32, 0.3f32, 0.9f32]),
+        stretch_qx: 1024i16,
+        stretch_qy: -512i16,
+        archetype_id: 7u8,
+        flags: 21u8,
+        osc_phase: 12345u16,
+        osc_amp_f16: 0x3400u16,
+        age_f16: 0x3c00u16,
+        id: 0xDEADBEEFu32,
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    sample.encode_le(mut out)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    assert bytes.len() == 48u64
+    assert ba_fluid_gpu.droplet_physics.BALLISTIC_DROPLET_BYTES == 48u64
+    let decoded = ba_fluid_gpu.droplet_physics.BallisticDroplet.decode_le(bytes.view_of(), 0u64)?
+    assert droplet_bits_equal(sample, decoded)
+    let out2 = std.bytes.Bytes.with_capacity(48u64)
+    decoded.encode_le(mut out2)
+    let bytes2 = std.bytes.Bytes.into_vec(move out2)
+    assert bytes_equal(bytes.view_of(), bytes2.view_of())
+    let arr = ba_fluid_gpu.droplet_physics.encode_droplets_48([sample])
+    assert arr.len() == 48u64
+    assert bytes_equal(arr.view_of(), bytes.view_of())
+
+    // Unknown flag bits 5..7 must be rejected on decode.
+    let badbit = 5u8
+    while badbit <= 7u8 {
+        let bad = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: sample.centre,
+            velocity: sample.velocity,
+            r_eq: sample.r_eq,
+            orientation: sample.orientation,
+            stretch_qx: sample.stretch_qx,
+            stretch_qy: sample.stretch_qy,
+            archetype_id: sample.archetype_id,
+            flags: (1u32 << badbit.to_u32()).to_u8(),
+            osc_phase: sample.osc_phase,
+            osc_amp_f16: sample.osc_amp_f16,
+            age_f16: sample.age_f16,
+            id: sample.id,
+        }
+        let bo = std.bytes.Bytes.with_capacity(48u64)
+        bad.encode_le(mut bo)
+        let bb = std.bytes.Bytes.into_vec(move bo)
+        assert (try ba_fluid_gpu.droplet_physics.BallisticDroplet.decode_le(bb.view_of(), 0u64)).is_err()
+        badbit += 1u8
+    }
+
+    // Truncated and non-finite payloads must be rejected.
+    let truncated: Vec<u8> = []
+    let ti = 0u64
+    while ti < 47u64 {
+        truncated.push(bytes[ti])
+        ti += 1u64
+    }
+    assert (try ba_fluid_gpu.droplet_physics.BallisticDroplet.decode_le(truncated.view_of(), 0u64)).is_err()
+
+    let bad_nan = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+        centre: [std.f32.NAN, 0.0f32, 0.0f32],
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        r_eq: 0.01f32,
+        orientation: sample.orientation,
+        stretch_qx: 0i16,
+        stretch_qy: 0i16,
+        archetype_id: 0u8,
+        flags: 0u8,
+        osc_phase: 0u16,
+        osc_amp_f16: 0u16,
+        age_f16: 0u16,
+        id: 1u32,
+    }
+    let no = std.bytes.Bytes.with_capacity(48u64)
+    bad_nan.encode_le(mut no)
+    let nb = std.bytes.Bytes.into_vec(move no)
+    assert (try ba_fluid_gpu.droplet_physics.BallisticDroplet.decode_le(nb.view_of(), 0u64)).is_err()
+
+    let bad_inf = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+        centre: [0.0f32, 0.0f32, 0.0f32],
+        velocity: [0.0f32, std.f32.INFINITY, 0.0f32],
+        r_eq: 0.01f32,
+        orientation: sample.orientation,
+        stretch_qx: 0i16,
+        stretch_qy: 0i16,
+        archetype_id: 0u8,
+        flags: 0u8,
+        osc_phase: 0u16,
+        osc_amp_f16: 0u16,
+        age_f16: 0u16,
+        id: 2u32,
+    }
+    let io = std.bytes.Bytes.with_capacity(48u64)
+    bad_inf.encode_le(mut io)
+    let ib = std.bytes.Bytes.into_vec(move io)
+    assert (try ba_fluid_gpu.droplet_physics.BallisticDroplet.decode_le(ib.view_of(), 0u64)).is_err()
+
+    // Smallest-three quaternion over 200 diverse unit quaternions plus all 16
+    // (+/-0.5, +/-0.5, +/-0.5, +/-0.5) worst-case sign combinations.
+    let max_err = 0.0f64
+    let qi = 0u64
+    while qi < 200u64 {
+        let frac = (qi.to_f64() + 0.5f64) / 200.0f64
+        let z = 2.0f64 * frac - 1.0f64
+        let phi = qi.to_f64() * 2.399963229728653f64
+        let rr = std.f64.sqrt(std.f64.max(0.0f64, 1.0f64 - z * z))
+        let axis = [rr * std.f64.cos(phi), rr * std.f64.sin(phi), z]
+        let angle = 0.37f64 + qi.to_f64() * 0.1732050807568877f64
+        let q = axis_angle_quat(axis, angle)
+        let bits = ba_fluid_gpu.droplet_physics.pack_quat_smallest3(q)
+        let back = ba_fluid_gpu.droplet_physics.unpack_quat_smallest3(bits)
+        let err = quat_angle_error_deg(q, back)
+        if err > max_err { max_err = err }
+        qi += 1u64
+    }
+    let corner = 0u32
+    while corner < 16u32 {
+        let px = if (corner & 1u32) != 0u32 { 0.5f32 } else { -0.5f32 }
+        let py = if (corner & 2u32) != 0u32 { 0.5f32 } else { -0.5f32 }
+        let pz = if (corner & 4u32) != 0u32 { 0.5f32 } else { -0.5f32 }
+        let pw = if (corner & 8u32) != 0u32 { 0.5f32 } else { -0.5f32 }
+        let q = [px, py, pz, pw]
+        let bits = ba_fluid_gpu.droplet_physics.pack_quat_smallest3(q)
+        let back = ba_fluid_gpu.droplet_physics.unpack_quat_smallest3(bits)
+        let err = quat_angle_error_deg(q, back)
+        if err > max_err { max_err = err }
+        corner += 1u32
+    }
+    assert max_err <= 0.28f64
+
+    // quat_from_z_to_dir maps +Z onto arbitrary dirs, including the exact +/-Z poles.
+    let dirs: Vec<[f32; 3]> = []
+    dirs.push([0.0f32, 0.0f32, 1.0f32])
+    dirs.push([0.0f32, 0.0f32, -1.0f32])
+    dirs.push([1.0f32, 0.0f32, 0.0f32])
+    dirs.push([0.0f32, 1.0f32, 0.0f32])
+    dirs.push([0.3f32, -0.7f32, 0.5f32])
+    let di = 0u64
+    while di < dirs.len() {
+        let dir = dirs[di]
+        let q = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir(dir, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let mapped = ba_fluid_gpu.q_rotate(q, [0.0f32, 0.0f32, 1.0f32])
+        let dl = norm3_f64(dir)
+        assert dl > 0.0f64
+        let nd = [dir[0].to_f64() / dl, dir[1].to_f64() / dl, dir[2].to_f64() / dl]
+        assert approx_f64(norm3_f64(mapped), 1.0f64, 1.0e-5f64)
+        assert approx_f64(dot3(mapped, [nd[0].to_f32(), nd[1].to_f32(), nd[2].to_f32()]), 1.0f64, 1.0e-5f64)
+        di += 1u64
+    }
+    let qz = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir([0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    assert approx_f64(qz[3].to_f64(), 1.0f64, 1.0e-6f64)
+    let qneg = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir([0.0f32, 0.0f32, -1.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let neg_mapped = ba_fluid_gpu.q_rotate(qneg, [0.0f32, 0.0f32, 1.0f32])
+    assert approx_f64(neg_mapped[2].to_f64(), -1.0f64, 1.0e-6f64)
+}
+
+test "droplet physics: Q10 stretch, Q11 log2 radii and 3x4 transform determinant invariants" {
+    // Q10 stretch preserves unit volume after unpack.
+    let sxs: [f32; 5] = [1.0f32, 0.5f32, 1.5f32, 0.25f32, 2.75f32]
+    let sys: [f32; 5] = [1.0f32, 2.0f32, 0.75f32, 1.25f32, 0.6f32]
+    let i = 0u64
+    while i < 5u64 {
+        let packed = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(sxs[i], sys[i])
+        let .Some(pair) = packed else {
+            assert false
+            return
+        }
+        let s = ba_fluid_gpu.droplet_physics.unpack_stretch_q10(pair.0, pair.1)?
+        let prod = s[0].to_f64() * s[1].to_f64() * s[2].to_f64()
+        assert std.f64.abs(prod - 1.0f64) < 1.0e-5f64
+        i += 1u64
+    }
+    assert ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(1.0e12f32, 1.0f32).is_none()
+    assert ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(1.0e-12f32, 1.0f32).is_none()
+    assert ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(0.0f32, 1.0f32).is_none()
+    assert ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(-1.0f32, 1.0f32).is_none()
+    assert ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(std.f32.NAN, 1.0f32).is_none()
+    assert ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(std.f32.INFINITY, 1.0f32).is_none()
+
+    // Q11 log2-u16 radius over 1000 radii spanning 20 octaves.
+    let radii = Vec.with_capacity<f32>(1000u64)
+    let ri = 0u64
+    while ri < 1000u64 {
+        let exp = 20.0f64 * ri.to_f64() / 999.0f64
+        radii.push((1.0e-5f64 * std.f64.exp2(exp)).to_f32())
+        ri += 1u64
+    }
+    let encoded = ba_fluid_gpu.droplet_physics.try_encode_radii_log2_q11(radii.view_of())
+    let .Some(enc) = encoded else {
+        assert false
+        return
+    }
+    let decoded = ba_fluid_gpu.droplet_physics.decode_radii_log2_q11(enc.0, enc.1.view_of())?
+    assert decoded.len() == 1000u64
+    let max_rel = 0.0f64
+    let vi = 0u64
+    while vi < 1000u64 {
+        let r0 = radii[vi].to_f64()
+        let r1 = decoded[vi].to_f64()
+        let v0 = r0 * r0 * r0
+        let v1 = r1 * r1 * r1
+        let rel = std.f64.abs(v1 - v0) / v0
+        if rel > max_rel { max_rel = rel }
+        vi += 1u64
+    }
+    assert max_rel <= 0.00052f64
+    assert max_rel < 0.00052f64
+
+    // Spanning more than 32 octaves exceeds u16 Q11 range -> None, never clamped.
+    let wide: Vec<f32> = []
+    wide.push(1.0e-10f32)
+    wide.push(1.0f32)
+    assert ba_fluid_gpu.droplet_physics.try_encode_radii_log2_q11(wide.view_of()).is_none()
+    let bad: Vec<f32> = []
+    bad.push(0.0f32)
+    bad.push(1.0f32)
+    assert ba_fluid_gpu.droplet_physics.try_encode_radii_log2_q11(bad.view_of()).is_none()
+
+    // to_transform_3x4 has positive determinant equal to r_eq^3.
+    let rs: [f32; 3] = [0.001f32, 0.0125f32, 0.25f32]
+    let ti = 0u64
+    while ti < 3u64 {
+        let q = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir([0.3f32, 0.7f32, -0.4f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let packed_s = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(1.5f32, 0.4f32)
+        let .Some(ps) = packed_s else {
+            assert false
+            return
+        }
+        let d = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [1.0f32, -2.0f32, 3.0f32],
+            r_eq: rs[ti],
+            orientation: ba_fluid_gpu.droplet_physics.pack_quat_smallest3(q),
+            stretch_qx: ps.0,
+            stretch_qy: ps.1,
+        }
+        let m = d.to_transform_3x4()?
+        let det = ba_fluid_gpu.droplet_physics.transform_3x4_det(m)
+        let r = rs[ti].to_f64()
+        let r3 = r * r * r
+        assert det > 0.0f64
+        assert std.f64.abs(det - r3) / r3 < 1.0e-4f64
+        ti += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Villermaux fragmentation, Rayleigh-Plateau pinch and tight-gap squeeze
+// ---------------------------------------------------------------------------
+
+test "droplet physics: Villermaux volume, pooled monodisperse fragmentation, momentum and determinism" {
+    // Direct Villermaux radii conserve sum(r^3) == R_parent^3.
+    let rng = ba_fluid_gpu.droplet_physics.PhiloxRng.new(99u32, 0u32, 3u32, 0x123456789ABCDEF0u64)
+    let radii = ba_fluid_gpu.droplet_physics.sample_villermaux_radii(mut rng, 0.02f64, 48u64, 5.0f64)?
+    assert radii.len() == 48u64
+    let sum_cubes = 0.0f64
+    for r in radii {
+        sum_cubes += r * r * r
+    }
+    let parent_cube = 0.02f64 * 0.02f64 * 0.02f64
+    assert std.f64.abs(sum_cubes - parent_cube) / parent_cube < 1.0e-11f64
+
+    // 64 identical monodisperse parcels (CV = 0 input) pool and fragment into
+    // polydisperse daughters; total volume and momentum are conserved exactly.
+    let n_parcels = 64u64
+    let r_parcel = 0.005f64
+    let v_parcel = TEST_UNIT_VOLUME_F64 * r_parcel * r_parcel * r_parcel
+    let m_parcel = 1000.0f64 * v_parcel
+    let parcels: Vec<ba_fluid_gpu.droplet_physics.DetachParcel> = []
+    let total_input_vol = 0.0f64
+    let p_mom = [0.0f64, 0.0f64, 0.0f64]
+    let pi = 0u64
+    while pi < n_parcels {
+        let fx = (pi % 8u64).to_f64().to_f32() * 0.0005f32
+        let fy = ((pi / 8u64) % 8u64).to_f64().to_f32() * 0.0005f32
+        let frac = pi.to_f64() / n_parcels.to_f64()
+        let vel = [
+            (1.0f64 + 0.01f64 * frac).to_f32(),
+            (-0.3f64 + 0.02f64 * frac).to_f32(),
+            (0.2f64 - 0.015f64 * frac).to_f32(),
+        ]
+        parcels.push(ba_fluid_gpu.droplet_physics.DetachParcel {
+            pos: [fx, fy, 0.0f32],
+            vel: vel,
+            volume: v_parcel,
+            mass: m_parcel,
+            id: 100u32 + pi.to_u32(),
+            age: 0.0f32,
+        })
+        total_input_vol += v_parcel
+        p_mom[0] += m_parcel * vel[0].to_f64()
+        p_mom[1] += m_parcel * vel[1].to_f64()
+        p_mom[2] += m_parcel * vel[2].to_f64()
+        pi += 1u64
+    }
+    let cfg = ba_fluid_gpu.droplet_physics.FragmentConfig {
+        shape_n: 5.0f32,
+        mean_radius_ratio: 0.25f32,
+        min_resolved_radius_m: 1.0e-6f32,
+        pool_radius_m: 0.0f32,
+        cv_tol: 0.01f32,
+        detach_gen: 0u32,
+        seed: 0xBA5EF100D00Du64,
+        rho_l: 1000.0f32,
+        mu_l: 0.001f32,
+        sigma: 0.072f32,
+        extensional_relaxation_s: 0.0f32,
+        wind: [0.0f32, 0.0f32, 0.0f32],
+    }
+    let result1 = ba_fluid_gpu.droplet_physics.fragment_parcels_pooled(parcels.view_of(), cfg)?
+    let result2 = ba_fluid_gpu.droplet_physics.fragment_parcels_pooled(parcels.view_of(), cfg)?
+    let n_drop = result1.droplets.len()
+    assert n_drop >= 20u64
+    assert result1.cluster_count == 1u64
+
+    let mean_r = 0.0f64
+    let di = 0u64
+    while di < n_drop {
+        mean_r += result1.droplets[di].r_eq.to_f64()
+        di += 1u64
+    }
+    mean_r = mean_r / n_drop.to_f64()
+    let var_r = 0.0f64
+    di = 0u64
+    while di < n_drop {
+        let dr = result1.droplets[di].r_eq.to_f64() - mean_r
+        var_r += dr * dr
+        di += 1u64
+    }
+    var_r = var_r / n_drop.to_f64()
+    let cv = std.f64.sqrt(var_r) / mean_r
+    assert cv > 0.25f64
+    assert cv < 0.65f64
+    assert std.f64.abs(cv - 1.0f64 / std.f64.sqrt(5.0f64)) < 0.10f64
+
+    let drop_vol = 0.0f64
+    let out_mom = [0.0f64, 0.0f64, 0.0f64]
+    di = 0u64
+    while di < n_drop {
+        let d = result1.droplets[di]
+        let rr = d.r_eq.to_f64()
+        let dv = TEST_UNIT_VOLUME_F64 * rr * rr * rr
+        let dm = 1000.0f64 * dv
+        drop_vol += dv
+        out_mom[0] += dm * d.velocity[0].to_f64()
+        out_mom[1] += dm * d.velocity[1].to_f64()
+        out_mom[2] += dm * d.velocity[2].to_f64()
+        di += 1u64
+    }
+    let total_after = drop_vol + result1.mist_volume_m3
+    assert std.f64.abs(total_after - total_input_vol) / total_input_vol < 1.0e-5f64
+    let diff_mom = [
+        out_mom[0] - p_mom[0],
+        out_mom[1] - p_mom[1],
+        out_mom[2] - p_mom[2],
+    ]
+    let diff_norm = std.f64.sqrt(diff_mom[0] * diff_mom[0] + diff_mom[1] * diff_mom[1] + diff_mom[2] * diff_mom[2])
+    let p_norm = std.f64.sqrt(p_mom[0] * p_mom[0] + p_mom[1] * p_mom[1] + p_mom[2] * p_mom[2])
+    assert diff_norm / p_norm < 1.0e-5f64
+
+    // 100% deterministic replay across two calls, bit for bit.
+    assert result2.droplets.len() == result1.droplets.len()
+    assert result2.cluster_count == result1.cluster_count
+    assert result2.mist_volume_m3 == result1.mist_volume_m3
+    assert result2.mist_mass_kg == result1.mist_mass_kg
+    let bytes1 = ba_fluid_gpu.droplet_physics.encode_droplets_48(result1.droplets.view_of())
+    let bytes2 = ba_fluid_gpu.droplet_physics.encode_droplets_48(result2.droplets.view_of())
+    assert bytes_equal(bytes1.view_of(), bytes2.view_of())
+
+    // Rayleigh-Plateau pinch conserves volume.
+    let r_rng = ba_fluid_gpu.droplet_physics.PhiloxRng.new(7u32, 0u32, 1u32, 12345u64)
+    let r_seg = 0.002f64
+    let rp = ba_fluid_gpu.droplet_physics.rayleigh_plateau_pinch(r_seg, 0.1f64, 5u32, mut r_rng)
+    assert rp.len() == 6u64
+    let rp_sum = 0.0f64
+    for r in rp {
+        assert r > 0.0f64
+        rp_sum += r * r * r
+    }
+    let seg_cube = r_seg * r_seg * r_seg
+    assert std.f64.abs(rp_sum - seg_cube) / seg_cube < 1.0e-12f64
+
+    // Tight-gap squeeze preserves volume and rejects a zero gap.
+    let d = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+        centre: [0.0f32, 0.0f32, 0.0f32],
+        r_eq: 0.003f32,
+        orientation: ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY,
+    }
+    let squeezed = ba_fluid_gpu.droplet_physics.squeeze_into_gap(d, [0.2f32, -0.3f32, 0.9f32], 0.0015f32)
+    let .Some(sd) = squeezed else {
+        assert false
+        return
+    }
+    assert sd.r_eq == d.r_eq
+    let ss = ba_fluid_gpu.droplet_physics.unpack_stretch_q10(sd.stretch_qx, sd.stretch_qy)?
+    let sprod = ss[0].to_f64() * ss[1].to_f64() * ss[2].to_f64()
+    assert std.f64.abs(sprod - 1.0f64) < 1.0e-5f64
+    let sq = ba_fluid_gpu.droplet_physics.unpack_quat_smallest3(sd.orientation)
+    let zaxis = ba_fluid_gpu.q_rotate(sq, [0.0f32, 0.0f32, sd.r_eq * ss[2]])
+    let gn = [0.2f32, -0.3f32, 0.9f32]
+    let proj = std.f64.abs(dot3(zaxis, gn)) / norm3_f64(gn)
+    assert std.f64.abs(proj - 0.0015f64) < 1.0e-5f64
+    assert ba_fluid_gpu.droplet_physics.squeeze_into_gap(d, [0.2f32, -0.3f32, 0.9f32], 0.0f32).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Drag, size sorting, blood drag, Beard-Chuang, oscillator and shutter
+// ---------------------------------------------------------------------------
+
+test "droplet physics: Stokes relaxation, size sorting, blood drag, Beard-Chuang, oscillator and shutter" {
+    // 30 um water droplet at 0.01 m/s: Stokes tau_p ~= 2.8 ms, >60% decay in 3 ms.
+    let d30 = 30.0e-6f32
+    let v0 = [0.01f32, 0.0f32, 0.0f32]
+    let tau = 1000.0f32 * d30 * d30 / (18.0f32 * ba_fluid_gpu.droplet_physics.MU_AIR)
+    assert std.f32.abs(tau - 0.002762f32) < 0.0002f32
+    let out3 = ba_fluid_gpu.droplet_physics.step_aerodynamic_drag(
+        v0,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        15.0e-6f32,
+        1000.0f32,
+        0.072f32,
+        0.003f32,
+    )
+    let ratio3 = ba_fluid_gpu.v3_len(out3) / ba_fluid_gpu.v3_len(v0)
+    assert ratio3 < 0.4f32
+    assert ratio3 > 0.25f32
+    let out28 = ba_fluid_gpu.droplet_physics.step_aerodynamic_drag(
+        v0,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        15.0e-6f32,
+        1000.0f32,
+        0.072f32,
+        0.0028f32,
+    )
+    let ratio28 = ba_fluid_gpu.v3_len(out28) / ba_fluid_gpu.v3_len(v0)
+    let expected28 = std.f32.exp(-0.0028f32 / tau)
+    assert std.f32.abs(ratio28 - expected28) < 0.01f32
+
+    // Size sorting: 5 mm glob at 10 m/s decelerates far less than 0.5 mm drop.
+    let vfast = [10.0f32, 0.0f32, 0.0f32]
+    let out_big = ba_fluid_gpu.droplet_physics.step_aerodynamic_drag(
+        vfast,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        2.5e-3f32,
+        1000.0f32,
+        0.072f32,
+        0.02f32,
+    )
+    let out_small = ba_fluid_gpu.droplet_physics.step_aerodynamic_drag(
+        vfast,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        2.5e-4f32,
+        1000.0f32,
+        0.072f32,
+        0.02f32,
+    )
+    let big_ratio = ba_fluid_gpu.v3_len(out_big) / 10.0f32
+    let small_ratio = ba_fluid_gpu.v3_len(out_small) / 10.0f32
+    assert big_ratio > 0.9f32
+    assert small_ratio < 0.95f32
+    assert big_ratio > small_ratio + 0.03f32
+
+    // V6 arterial blood in still air (wind = 0) still experiences strictly nonzero drag.
+    let blood_out = ba_fluid_gpu.droplet_physics.step_aerodynamic_drag(
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        1.0e-4f32,
+        1060.0f32,
+        0.058f32,
+        1.0e-3f32,
+    )
+    let blood_speed = ba_fluid_gpu.v3_len(blood_out)
+    assert blood_speed < 1.0f32
+    assert blood_speed > 0.0f32
+    assert 1.0f32 - blood_speed > 1.0e-5f32
+
+    // Beard-Chuang aspect ratio Table A.
+    assert std.f32.abs(ba_fluid_gpu.droplet_physics.beard_chuang_e_eq(0.0f32) - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(ba_fluid_gpu.droplet_physics.beard_chuang_e_eq(3.16f32) - 0.859f32) < 0.002f32
+    assert std.f32.abs(ba_fluid_gpu.droplet_physics.beard_chuang_e_eq(6.96f32) - 0.697f32) < 0.002f32
+
+    // L2 oscillator stays finite and stable at omega2 * dt = 1000 in all regimes.
+    let omega2 = 1000.0f32
+    let odt = 1.0f32
+    assert omega2 * odt == 1000.0f32
+    let gamma_crit = 2.0f32 * std.f32.sqrt(omega2)
+    assert oscillator_stays_bounded(omega2, 20.0f32, odt)      // underdamped
+    assert oscillator_stays_bounded(omega2, gamma_crit, odt)   // critical
+    assert oscillator_stays_bounded(omega2, 200.0f32, odt)     // overdamped
+
+    // Shutter sinc attenuation at 121 Hz, 1/48 s.
+    let atten = ba_fluid_gpu.droplet_physics.shutter_sinc_attenuation(121.0f32, 1.0f32 / 48.0f32)
+    assert std.f32.abs(atten - 0.126f32) < 0.002f32
+}
+
+// ---------------------------------------------------------------------------
+// 6. BAINST01 binary layout, validation, bucket emission and mesh expansion
+// ---------------------------------------------------------------------------
+
+test "bainst: BAINST01 flags 0..15, 48B header, attrs and byte-exact round-trip" {
+    let mask = 0u32
+    while mask < 16u32 {
+        let count = 2u64
+        let cloud = bainst_test_cloud(mask, count)
+        let bytes = ba_fluid_gpu.bainst.encode_bainst01(cloud, true)?
+        let flags = std.bytes.load_u32_le(bytes.view_of(), 40u64)
+        let cnt = std.bytes.load_u32_le(bytes.view_of(), 44u64)
+        assert flags == mask
+        assert cnt == count.to_u32()
+        assert bytes.len() >= ba_fluid_gpu.bainst.BAINST01_HEADER_LEN
+        let mi = 0u64
+        while mi < 8u64 {
+            assert bytes[mi] == ba_fluid_gpu.bainst.BAINST01_MAGIC[mi]
+            mi += 1u64
+        }
+
+        let expected_len = 48u64 + count * 48u64
+        if (mask & 1u32) != 0u32 { expected_len = expected_len + count * 4u64 }
+        if (mask & 2u32) != 0u32 { expected_len = expected_len + count * 16u64 }
+        if (mask & 4u32) != 0u32 { expected_len = expected_len + count * 12u64 }
+        if (mask & 8u32) != 0u32 {
+            expected_len = expected_len + 4u64
+            expected_len = expected_len + (4u64 + 6u64 + 4u64 + count * 4u64)
+            expected_len = expected_len + (4u64 + 4u64 + 4u64 + count * 12u64)
+            expected_len = expected_len + (4u64 + 4u64 + 4u64 + count * 16u64)
+        }
+        assert bytes.len() == expected_len
+
+        let dec = ba_fluid_gpu.bainst.decode_bainst01(bytes.view_of())?
+        assert arr16_equal(dec.entity, cloud.entity)
+        assert arr16_equal(dec.geometry, cloud.geometry)
+        assert dec.transforms.len() == count
+        assert dec.random_ids.is_some() == ((mask & 1u32) != 0u32)
+        assert dec.colors.is_some() == ((mask & 2u32) != 0u32)
+        assert dec.velocities.is_some() == ((mask & 4u32) != 0u32)
+        let expected_attrs = if (mask & 8u32) != 0u32 { 3u64 } else { 0u64 }
+        assert dec.attrs.len() == expected_attrs
+        let re = ba_fluid_gpu.bainst.encode_bainst01(dec, true)?
+        assert bytes_equal(bytes.view_of(), re.view_of())
+        mask += 1u32
+    }
+
+    // Full field-by-field byte-exact round-trip with all features and 1/3/4-component attrs.
+    let cloud = bainst_test_cloud(15u32, 3u64)
+    let bytes = ba_fluid_gpu.bainst.encode_bainst01_checked_positive_det(cloud)?
+    assert bytes.len() == 426u64
+    let dec = ba_fluid_gpu.bainst.decode_bainst01(bytes.view_of())?
+    assert arr16_equal(dec.entity, cloud.entity)
+    assert arr16_equal(dec.geometry, cloud.geometry)
+    assert dec.transforms.len() == 3u64
+    let ti = 0u64
+    while ti < 3u64 {
+        let k = 0u64
+        while k < 12u64 {
+            assert std.f32.to_bits(dec.transforms[ti][k]) == std.f32.to_bits(cloud.transforms[ti][k])
+            k += 1u64
+        }
+        ti += 1u64
+    }
+    if cloud.random_ids is .Some(src_ids) {
+        if dec.random_ids is .Some(ids) {
+            assert ids.len() == src_ids.len()
+            let i = 0u64
+            while i < ids.len() {
+                assert ids[i] == src_ids[i]
+                i += 1u64
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if cloud.colors is .Some(src_cols) {
+        if dec.colors is .Some(cols) {
+            assert cols.len() == src_cols.len()
+            let i = 0u64
+            while i < cols.len() {
+                let j = 0u64
+                while j < 4u64 {
+                    assert std.f32.to_bits(cols[i][j]) == std.f32.to_bits(src_cols[i][j])
+                    j += 1u64
+                }
+                i += 1u64
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if cloud.velocities is .Some(src_vels) {
+        if dec.velocities is .Some(vels) {
+            assert vels.len() == src_vels.len()
+            let i = 0u64
+            while i < vels.len() {
+                let j = 0u64
+                while j < 3u64 {
+                    assert std.f32.to_bits(vels[i][j]) == std.f32.to_bits(src_vels[i][j])
+                    j += 1u64
+                }
+                i += 1u64
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert dec.attrs.len() == cloud.attrs.len()
+    let ai = 0u64
+    while ai < dec.attrs.len() {
+        assert dec.attrs[ai].name == cloud.attrs[ai].name
+        assert dec.attrs[ai].components == cloud.attrs[ai].components
+        assert dec.attrs[ai].values.len() == cloud.attrs[ai].values.len()
+        let vi = 0u64
+        while vi < dec.attrs[ai].values.len() {
+            assert std.f32.to_bits(dec.attrs[ai].values[vi]) == std.f32.to_bits(cloud.attrs[ai].values[vi])
+            vi += 1u64
+        }
+        ai += 1u64
+    }
+    let re = ba_fluid_gpu.bainst.encode_bainst01(dec, true)?
+    assert bytes_equal(bytes.view_of(), re.view_of())
+}
+
+test "bainst: BAINST01 rejects unknown flags, trailing bytes, NUL attr names and non-positive det" {
+    let cloud = bainst_test_cloud(15u32, 2u64)
+    let bytes = ba_fluid_gpu.bainst.encode_bainst01(cloud, true)?
+
+    // Unknown flag bit 4 (header flags reserved 0xfffffff0).
+    let bad_flags = bytes.clone()
+    bad_flags[40u64] = bad_flags[40u64] | 16u8
+    assert (try ba_fluid_gpu.bainst.decode_bainst01(bad_flags.view_of())).is_err()
+
+    // Trailing byte after payload.
+    let trailing = bytes.clone()
+    trailing.push(0u8)
+    assert (try ba_fluid_gpu.bainst.decode_bainst01(trailing.view_of())).is_err()
+
+    // NUL in an attribute name is rejected on decode (mutate name byte to 0).
+    let simple = bainst_test_cloud(8u32, 1u64)
+    let simple_bytes = ba_fluid_gpu.bainst.encode_bainst01(simple, true)?
+    let nul_dec = simple_bytes.clone()
+    // header 48 + one transform 48 = 96; attr_count 4 => 100; name_len 4 => 104.
+    nul_dec[104u64] = 0u8
+    assert (try ba_fluid_gpu.bainst.decode_bainst01(nul_dec.view_of())).is_err()
+
+    // NUL attr name is also rejected on encode.
+    let raw_name = std.bytes.Bytes.new()
+    raw_name.push_str("bad")
+    raw_name.push_byte(0u8)
+    raw_name.push_str("name")
+    let bad_name: str = std.text.from_utf8_slice(raw_name.view_of()) ?? ""
+    assert !bad_name.is_empty()
+    let transforms = Vec.with_capacity<[f32; 12]>(1u64)
+    transforms.push(one_transform(1.0f32))
+    let vals = Vec.with_capacity<f32>(1u64)
+    vals.push(2.0f32)
+    let bad_attrs: Vec<ba_fluid_gpu.bainst.InstanceAttr> = [
+        ba_fluid_gpu.bainst.InstanceAttr { name: bad_name, components: 1u32, values: move vals },
+    ]
+    let nul_cloud = ba_fluid_gpu.bainst.InstanceCloud {
+        entity: id16(17u8),
+        geometry: id16(34u8),
+        transforms: move transforms,
+        random_ids: .None,
+        colors: .None,
+        velocities: .None,
+        attrs: move bad_attrs,
+    }
+    assert (try ba_fluid_gpu.bainst.encode_bainst01(nul_cloud, true)).is_err()
+
+    // Non-positive determinant is rejected, not silently accepted.
+    let zero_det: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let zc = cloud_with_transform(zero_det)
+    assert (try ba_fluid_gpu.bainst.encode_bainst01(zc, true)).is_err()
+    let neg_det: [f32; 12] = [
+        -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let nc = cloud_with_transform(neg_det)
+    assert (try ba_fluid_gpu.bainst.encode_bainst01_checked_positive_det(nc)).is_err()
+}
+
+test "bainst: emit_droplet_bainst01 buckets mixed archetypes and LODs and mirrors cycles attrs" {
+    let droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    let radii: [f32; 8] = [0.0003f32, 0.0015f32, 3.0e-3f32, 0.02f32, 0.0004f32, 0.0015f32, 0.0003f32, 0.02f32]
+    let archs: [u8; 8] = [0u8, 1u8, 3u8, 8u8, 0u8, 1u8, 14u8, 15u8]
+    let i = 0u64
+    while i < 8u64 {
+        let fi = i.to_f64().to_f32()
+        droplets.push(ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [0.01f32 * fi, -0.02f32 * fi, 0.03f32],
+            velocity: [fi, 0.5f32 * fi, -0.25f32],
+            r_eq: radii[i],
+            orientation: ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY,
+            stretch_qx: 0i16,
+            stretch_qy: 0i16,
+            archetype_id: archs[i],
+            flags: 2u8,
+            osc_phase: 0u16,
+            osc_amp_f16: 0u16,
+            age_f16: 0u16,
+            id: 500u32 + i.to_u32(),
+        })
+        i += 1u64
+    }
+    let temp = Vec.with_capacity<f32>(8u64)
+    let existing = Vec.with_capacity<f32>(8u64)
+    let dens = Vec.with_capacity<f32>(8u64)
+    i = 0u64
+    while i < 8u64 {
+        let fi = i.to_f64().to_f32()
+        temp.push(300.0f32 + fi)
+        existing.push(1.0f32 + fi * 0.5f32)
+        dens.push(900.0f32 + fi * 2.0f32)
+        i += 1u64
+    }
+    let scalars: Vec<ba_fluid_gpu.PointField> = []
+    scalars.push(ba_fluid_gpu.PointField { name: "temperature", values: move temp })
+    scalars.push(ba_fluid_gpu.PointField { name: ".cycles.attr.existing", values: move existing })
+    scalars.push(ba_fluid_gpu.PointField { name: "density", values: move dens })
+    let mode: ba_fluid_gpu.bainst.LodMode = .WorldError { max_chord_error_m: 5.0e-5f32 }
+    let buckets = ba_fluid_gpu.bainst.emit_droplet_bainst01("test-owner", droplets.view_of(), scalars.view_of(), mode)?
+
+    let total_count = 0u64
+    let seen_source = Vec.filled<bool>(8u64, false)
+    let seen_keys: Vec<u32> = []
+    for b in buckets {
+        assert b.count.to_u64() == b.source_indices.len()
+        assert b.proto_name == ba_fluid_gpu.droplet_bank.archetype_proto_name(b.archetype_id, b.lod)
+        assert arr16_equal(b.geometry, ba_fluid_gpu.bainst.derive_id16("ba_fluid_gpu.droplet.geometry", b.proto_name))
+        let bkey = (b.archetype_id.to_u32() << 8u32) | b.lod.to_u32()
+        let key_present = false
+        let ki = 0u64
+        while ki < seen_keys.len() {
+            if seen_keys[ki] == bkey {
+                key_present = true
+            }
+            ki += 1u64
+        }
+        assert !key_present
+        seen_keys.push(bkey)
+        let dec = ba_fluid_gpu.bainst.decode_bainst01(b.bainst01.view_of())?
+        assert dec.transforms.len() == b.count.to_u64()
+        let k = 0u64
+        while k < b.source_indices.len() {
+            let src = b.source_indices[k]
+            assert src < 8u64
+            assert !seen_source[src]
+            seen_source[src] = true
+            if dec.random_ids is .Some(ids) {
+                assert ids[k] == droplets[src].id
+            } else {
+                assert false
+            }
+            if dec.velocities is .Some(vels) {
+                assert std.f32.to_bits(vels[k][0]) == std.f32.to_bits(droplets[src].velocity[0])
+                assert std.f32.to_bits(vels[k][1]) == std.f32.to_bits(droplets[src].velocity[1])
+                assert std.f32.to_bits(vels[k][2]) == std.f32.to_bits(droplets[src].velocity[2])
+            } else {
+                assert false
+            }
+            k += 1u64
+        }
+        // 3 originals + 2 mirrored aliases (existing already has the .cycles.attr. prefix).
+        assert dec.attrs.len() == 5u64
+        let si = 0u64
+        while si < scalars.len() {
+            let col_name = scalars[si].name.clone()
+            let expect_alias = !col_name.starts_with(".cycles.attr.")
+            let found_orig = false
+            let found_alias = false
+            for a in dec.attrs.view_of() {
+                if a.name == col_name {
+                    found_orig = true
+                    assert a.components == 1u32
+                    assert a.values.len() == b.source_indices.len()
+                    let kk = 0u64
+                    while kk < b.source_indices.len() {
+                        let src2 = b.source_indices[kk]
+                        assert std.f32.to_bits(a.values[kk]) == std.f32.to_bits(scalars[si].values[src2])
+                        kk += 1u64
+                    }
+                }
+                let alias = ".cycles.attr."
+                alias.push(col_name)
+                if a.name == alias {
+                    found_alias = true
+                    assert expect_alias
+                    let kk2 = 0u64
+                    while kk2 < b.source_indices.len() {
+                        let src3 = b.source_indices[kk2]
+                        assert std.f32.to_bits(a.values[kk2]) == std.f32.to_bits(scalars[si].values[src3])
+                        kk2 += 1u64
+                    }
+                }
+            }
+            assert found_orig
+            assert found_alias == expect_alias
+            si += 1u64
+        }
+        total_count += b.count.to_u64()
+    }
+    assert total_count == 8u64
+    let si = 0u64
+    while si < 8u64 {
+        assert seen_source[si]
+        si += 1u64
+    }
+    assert seen_keys.len() == 6u64
+}
+
+test "bainst: expand_droplets_to_mesh is closed, outward-wound and matches total droplet volume" {
+    let drops: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    let archs: [u8; 4] = [0u8, 1u8, 3u8, 8u8]
+    let rs: [f32; 4] = [0.01f32, 0.008f32, 0.012f32, 0.006f32]
+    let i = 0u64
+    while i < 4u64 {
+        let fi = i.to_f64().to_f32()
+        drops.push(ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [0.05f32 * fi, -0.03f32 * fi, 0.02f32 * fi],
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            r_eq: rs[i],
+            orientation: ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY,
+            stretch_qx: 0i16,
+            stretch_qy: 0i16,
+            archetype_id: archs[i],
+            flags: 0u8,
+            osc_phase: 0u16,
+            osc_amp_f16: 0u16,
+            age_f16: 0u16,
+            id: 700u32 + i.to_u32(),
+        })
+        i += 1u64
+    }
+    let mesh = ba_fluid_gpu.FluidMesh {}
+    let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+    ba_fluid_gpu.bainst.expand_droplets_to_mesh(mut mesh, drops.view_of(), 1u8, mut bank)?
+    assert mesh.positions.len() == 1048u64
+    assert mesh.indices.len() / 3u64 == 2080u64
+    assert mesh.normals.len() == mesh.positions.len()
+    assert mesh.velocities.len() == mesh.positions.len()
+    let (closed, mesh_vol) = mesh_closed_and_volume(mesh.positions.view_of(), mesh.indices.view_of())
+    assert closed
+    assert mesh_vol > 0.0f64
+    let expected_vol = 0.0f64
+    for r in rs {
+        let rr = r.to_f64()
+        expected_vol += TEST_UNIT_VOLUME_F64 * rr * rr * rr
+    }
+    assert std.f64.abs(mesh_vol - expected_vol) / expected_vol < 1.0e-4f64
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression checks: 52B flag masking, archetype range and fragment budgets
+// ---------------------------------------------------------------------------
+
+test "droplet physics: 52-byte exact-stretch decoder rejects reserved flag bits 5..7" {
+    let sample = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+        centre: [0.25f32, -0.5f32, 1.5f32],
+        velocity: [1.0f32, 2.0f32, -3.0f32],
+        r_eq: 0.004f32,
+        orientation: ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY,
+        stretch_qx: 0i16,
+        stretch_qy: 0i16,
+        archetype_id: 3u8,
+        flags: 2u8,
+        osc_phase: 11u16,
+        osc_amp_f16: 0u16,
+        age_f16: 0u16,
+        id: 9u32,
+    }
+    let good_out = std.bytes.Bytes.with_capacity(52u64)
+    ba_fluid_gpu.droplet_physics.encode_droplet_52(sample, mut good_out)
+    let good_bytes = std.bytes.Bytes.into_vec(move good_out)
+    assert good_bytes.len() == 52u64
+    let good = ba_fluid_gpu.droplet_physics.decode_droplet_52(good_bytes.view_of(), 0u64)?
+    assert good.archetype_id == 3u8
+    assert good.flags == (2u8 | ba_fluid_gpu.droplet_physics.DROP_FLAG_EXACT_STRETCH)
+    let b = 5u8
+    while b <= 7u8 {
+        let bad = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: sample.centre,
+            velocity: sample.velocity,
+            r_eq: sample.r_eq,
+            orientation: sample.orientation,
+            stretch_qx: sample.stretch_qx,
+            stretch_qy: sample.stretch_qy,
+            archetype_id: sample.archetype_id,
+            flags: (1u32 << b.to_u32()).to_u8(),
+            osc_phase: sample.osc_phase,
+            osc_amp_f16: sample.osc_amp_f16,
+            age_f16: sample.age_f16,
+            id: sample.id,
+        }
+        let bo = std.bytes.Bytes.with_capacity(52u64)
+        ba_fluid_gpu.droplet_physics.encode_droplet_52(bad, mut bo)
+        let bb = std.bytes.Bytes.into_vec(move bo)
+        assert (try ba_fluid_gpu.droplet_physics.decode_droplet_52(bb.view_of(), 0u64)).is_err()
+        b += 1u8
+    }
+}
+
+test "droplet physics: archetype_id validation rejects out-of-range in validate and bainst paths" {
+    let id = 0u8
+    while id < 16u8 {
+        let d = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [0.0f32, 0.0f32, 0.0f32],
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            r_eq: 0.001f32,
+            orientation: ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY,
+            stretch_qx: 0i16,
+            stretch_qy: 0i16,
+            archetype_id: id,
+            flags: 0u8,
+            osc_phase: 0u16,
+            osc_amp_f16: 0u16,
+            age_f16: 0u16,
+            id: id.to_u32(),
+        }
+        d.validate()?
+        id += 1u8
+    }
+    let bad_ids: [u8; 2] = [16u8, 255u8]
+    for bad_id in bad_ids {
+        let bad = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [0.0f32, 0.0f32, 0.0f32],
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            r_eq: 0.001f32,
+            orientation: ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY,
+            stretch_qx: 0i16,
+            stretch_qy: 0i16,
+            archetype_id: bad_id,
+            flags: 0u8,
+            osc_phase: 0u16,
+            osc_amp_f16: 0u16,
+            age_f16: 0u16,
+            id: 1u32,
+        }
+        assert (try ba_fluid_gpu.droplet_physics.BallisticDroplet.validate(bad)).is_err()
+        let drops = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(1u64)
+        drops.push(bad)
+        let scalars: Vec<ba_fluid_gpu.PointField> = []
+        let mode: ba_fluid_gpu.bainst.LodMode = .Fixed(0u8)
+        assert (try ba_fluid_gpu.bainst.emit_droplet_bainst01("test-owner", drops.view_of(), scalars.view_of(), mode)).is_err()
+        let mesh = ba_fluid_gpu.FluidMesh {}
+        let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+        assert (try ba_fluid_gpu.bainst.expand_droplets_to_mesh(mut mesh, drops.view_of(), 0u8, mut bank)).is_err()
+    }
+}
+
+test "droplet physics: fragment_parcels_pooled rejects unrepresentable counts and allocation budgets" {
+    let v_parcel = TEST_UNIT_VOLUME_F64 * 0.005f64 * 0.005f64 * 0.005f64
+    let parcels = Vec.with_capacity<ba_fluid_gpu.droplet_physics.DetachParcel>(1u64)
+    parcels.push(ba_fluid_gpu.droplet_physics.DetachParcel {
+        pos: [0.0f32, 0.0f32, 0.0f32],
+        vel: [0.0f32, 0.0f32, 0.0f32],
+        volume: v_parcel,
+        mass: 1000.0f64 * v_parcel,
+        id: 1u32,
+        age: 0.0f32,
+    })
+    let huge_cfg = ba_fluid_gpu.droplet_physics.FragmentConfig {
+        shape_n: 5.0f32,
+        mean_radius_ratio: 1.0e-7f32,
+        min_resolved_radius_m: 1.0e-6f32,
+        cv_tol: 0.01f32,
+    }
+    assert (try ba_fluid_gpu.droplet_physics.fragment_parcels_pooled(parcels.view_of(), huge_cfg)).is_err()
+    let budget_cfg = ba_fluid_gpu.droplet_physics.FragmentConfig {
+        shape_n: 5.0f32,
+        mean_radius_ratio: 0.25f32,
+        min_resolved_radius_m: 1.0e-6f32,
+        cv_tol: 0.01f32,
+        max_alloc_bytes: 64u64,
+    }
+    assert (try ba_fluid_gpu.droplet_physics.fragment_parcels_pooled(parcels.view_of(), budget_cfg)).is_err()
+    let ok_cfg = ba_fluid_gpu.droplet_physics.FragmentConfig {
+        shape_n: 5.0f32,
+        mean_radius_ratio: 0.25f32,
+        min_resolved_radius_m: 1.0e-6f32,
+        cv_tol: 0.01f32,
+        max_alloc_bytes: 1000000u64,
+    }
+    let ok_res = ba_fluid_gpu.droplet_physics.fragment_parcels_pooled(parcels.view_of(), ok_cfg)?
+    assert ok_res.droplets.len() > 0u64
+}

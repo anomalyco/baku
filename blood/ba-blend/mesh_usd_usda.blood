@@ -1,0 +1,1007 @@
+namespace ba_blend
+
+// USDA (USD ASCII) parser for UsdStage / UsdGeomMesh primitives.
+
+priv struct UsdaCursor {
+    src: [u8]
+    pos: u64
+}
+
+priv fn usda_opt_owned(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
+priv fn usda_vec_to_str(move bs: Vec<u8>) -> str {
+    let r = try { std.text.from_utf8(bs)? } catch { std.Malformed { .. } => return "" }
+    return r
+}
+
+priv fn usda_slice_to_str(bs: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    for i in 0u64..bs.len() {
+        out.push(bs[i])
+    }
+    return usda_vec_to_str(move out)
+}
+
+priv fn usda_cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn usda_is_ident_char(b: u8) -> bool {
+    let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+    return alnum || b == 95u8 || b == 58u8 || b == 46u8 || b == 45u8
+}
+
+priv fn usda_is_num_char(b: u8) -> bool {
+    let digit = b >= 48u8 && b <= 57u8
+    return digit || b == 46u8 || b == 101u8 || b == 69u8 || b == 43u8 || b == 45u8
+}
+
+priv fn usda_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+pub fn UsdaCursor.new(src: [u8]) -> UsdaCursor {
+    UsdaCursor { src: src, pos: 0u64 }
+}
+
+pub fn UsdaCursor.eof(c: UsdaCursor) -> bool {
+    return c.pos >= c.src.len()
+}
+
+pub fn UsdaCursor.peek(c: UsdaCursor) -> Option<u8> {
+    if c.pos < c.src.len() {
+        return .Some(c.src[c.pos])
+    }
+    return .None
+}
+
+pub fn UsdaCursor.skip_ws(mut c: UsdaCursor) {
+    let running = true
+    while running {
+        let p = c.peek()
+        if p is .None {
+            return
+        }
+        let .Some(b) = p else {
+            return
+        }
+        if usda_is_ws_byte(b) {
+            c.pos = c.pos + 1u64
+        } else if b == 35u8 || (b == 47u8 && c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 47u8) {
+            while !c.eof() {
+                let ch = c.src[c.pos]
+                c.pos = c.pos + 1u64
+                if ch == 10u8 {
+                    break
+                }
+            }
+        } else if b == 47u8 && c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 42u8 {
+            c.pos = c.pos + 2u64
+            while c.pos + 1u64 < c.src.len() {
+                if c.src[c.pos] == 42u8 && c.src[c.pos + 1u64] == 47u8 {
+                    c.pos = c.pos + 2u64
+                    break
+                }
+                c.pos = c.pos + 1u64
+            }
+        } else {
+            running = false
+        }
+    }
+}
+
+pub fn UsdaCursor.consume(mut c: UsdaCursor, ch: u8) -> bool {
+    c.skip_ws()
+    if c.peek() == .Some(ch) {
+        c.pos = c.pos + 1u64
+        return true
+    }
+    return false
+}
+
+pub fn UsdaCursor.read_ident(mut c: UsdaCursor) -> Option<str> {
+    c.skip_ws()
+    let start = c.pos
+    let running = true
+    while running {
+        let p = c.peek()
+        if p is .None {
+            running = false
+        } else {
+            let .Some(b) = p else {
+                running = false
+                break
+            }
+            if usda_is_ident_char(b) {
+                c.pos = c.pos + 1u64
+            } else {
+                running = false
+            }
+        }
+    }
+    if c.pos > start {
+        let out: Vec<u8> = Vec.with_capacity<u8>(c.pos - start)
+        let i = start
+        while i < c.pos {
+            out.push(c.src[i])
+            i = i + 1u64
+        }
+        return .Some(usda_vec_to_str(move out))
+    }
+    return .None
+}
+
+pub fn UsdaCursor.read_string(mut c: UsdaCursor) -> Option<str> {
+    c.skip_ws()
+    let .Some(quote) = c.peek() else {
+        return .None
+    }
+    if quote != 34u8 && quote != 39u8 {
+        return .None
+    }
+    c.pos = c.pos + 1u64
+    let out: Vec<u8> = []
+    while !c.eof() {
+        let b = c.src[c.pos]
+        c.pos = c.pos + 1u64
+        if b == 92u8 {
+            let next_opt = c.peek()
+            if next_opt is .Some(esc) {
+                c.pos = c.pos + 1u64
+                if esc < 128u8 {
+                    out.push(esc)
+                } else {
+                    let e = esc.to_u32()
+                    out.push((192u32 | (e >> 6u32)).to_u8())
+                    out.push((128u32 | (e & 63u32)).to_u8())
+                }
+            }
+        } else if b == quote {
+            return .Some(usda_vec_to_str(move out))
+        } else {
+            out.push(b)
+        }
+    }
+    return .None
+}
+
+pub fn UsdaCursor.read_f64(mut c: UsdaCursor) -> Option<f64> {
+    c.skip_ws()
+    let start = c.pos
+    let p0 = c.peek()
+    if p0 == .Some(43u8) || p0 == .Some(45u8) {
+        c.pos = c.pos + 1u64
+    }
+    let running = true
+    while running {
+        let p = c.peek()
+        if p is .None {
+            running = false
+        } else {
+            let .Some(b) = p else {
+                running = false
+                break
+            }
+            if usda_is_num_char(b) {
+                c.pos = c.pos + 1u64
+            } else {
+                running = false
+            }
+        }
+    }
+    if c.pos == start {
+        return .None
+    }
+    let tok = usda_slice_to_str(c.src[start..c.pos])
+    let parsed = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => return .None }
+    return .Some(parsed)
+}
+
+pub fn UsdaCursor.read_i32(mut c: UsdaCursor) -> Option<i32> {
+    let .Some(v) = c.read_f64() else {
+        return .None
+    }
+    return .Some(v.to_i32())
+}
+
+pub fn UsdaCursor.skip_balanced(mut c: UsdaCursor, open: u8, close: u8) {
+    c.skip_ws()
+    if c.peek() != .Some(open) {
+        return
+    }
+    c.pos = c.pos + 1u64
+    let depth: u64 = 1u64
+    while !c.eof() {
+        let .Some(b) = c.peek() else {
+            break
+        }
+        if b == 34u8 || b == 39u8 {
+            let _ = c.read_string()
+            continue
+        }
+        if b == 35u8 {
+            c.skip_ws()
+            continue
+        }
+        c.pos = c.pos + 1u64
+        if b == open {
+            depth = depth + 1u64
+        } else if b == close {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return
+            }
+        }
+    }
+}
+
+pub fn UsdaCursor.skip_value(mut c: UsdaCursor) {
+    c.skip_ws()
+    let p = c.peek()
+    match p {
+        .Some(91) => c.skip_balanced(91, 93)
+        .Some(123) => c.skip_balanced(123, 125)
+        .Some(40) => c.skip_balanced(40, 41)
+        .Some(60) => c.skip_balanced(60, 62)
+        .Some(34) => {
+            let _ = c.read_string()
+        }
+        .Some(39) => {
+            let _ = c.read_string()
+        }
+        .Some(64) => {
+            c.pos = c.pos + 1u64
+            while !c.eof() {
+                let b = c.src[c.pos]
+                c.pos = c.pos + 1u64
+                if b == 64u8 {
+                    break
+                }
+            }
+        }
+        _ => {
+            let _ = c.read_ident()
+        }
+    }
+}
+
+
+pub fn UsdaCursor.read_interpolation_meta(mut c: UsdaCursor) -> Option<UsdInterpolation> {
+    c.skip_ws()
+    if c.peek() != .Some(40) {
+        return .None
+    }
+    c.pos = c.pos + 1u64
+    let interp: Option<UsdInterpolation> = .None
+    while !c.eof() {
+        c.skip_ws()
+        if c.consume(41) {
+            break
+        }
+        let key_opt = c.read_ident()
+        if key_opt is .None {
+            c.pos = c.pos + 1u64
+            continue
+        }
+        let key = usda_opt_owned(key_opt)
+        if c.consume(61) {
+            if key == "interpolation" {
+                let s_opt = c.read_string()
+                if s_opt is .Some(_) {
+                    let s = usda_opt_owned(s_opt)
+                    interp = .Some(UsdInterpolation.from_str(s))
+                }
+            } else {
+                c.skip_value()
+            }
+        }
+        c.consume(59)
+    }
+    return interp
+}
+
+pub fn UsdaCursor.read_array_value(mut c: UsdaCursor, ty: str) -> Option<UsdValue> {
+    c.skip_ws()
+    if !c.consume(91) {
+        return .None
+    }
+    match ty {
+        "int[]" => {
+            let out: Vec<i32> = []
+            while !c.eof() {
+                c.skip_ws()
+                if c.consume(93) {
+                    break
+                }
+                let .Some(v) = c.read_i32() else {
+                    return .None
+                }
+                out.push(v)
+                c.consume(44)
+            }
+            return .Some(UsdValue.Int(out))
+        }
+        "bool[]" => {
+            let out: Vec<bool> = []
+            while !c.eof() {
+                c.skip_ws()
+                if c.consume(93) {
+                    break
+                }
+                let .Some(tok) = c.read_ident() else {
+                    return .None
+                }
+                out.push(tok == "true" || tok == "1")
+                c.consume(44)
+            }
+            return .Some(UsdValue.Bool(out))
+        }
+        "float[]" | "double[]" | "half[]" => {
+            let out: Vec<f32> = []
+            while !c.eof() {
+                c.skip_ws()
+                if c.consume(93) {
+                    break
+                }
+                let .Some(v) = c.read_f64() else {
+                    return .None
+                }
+                out.push(v.to_f32())
+                c.consume(44)
+            }
+            return .Some(UsdValue.Float(out))
+        }
+        "float2[]" | "double2[]" | "half2[]" | "texCoord2f[]" | "texCoord2d[]"
+        | "texCoord2h[]" => {
+            let out: Vec<[f32; 2]> = []
+            while !c.eof() {
+                c.skip_ws()
+                if c.consume(93) {
+                    break
+                }
+                if !c.consume(40) {
+                    return .None
+                }
+                let .Some(a) = c.read_f64() else {
+                    return .None
+                }
+                c.consume(44)
+                let .Some(b) = c.read_f64() else {
+                    return .None
+                }
+                if !c.consume(41) {
+                    return .None
+                }
+                out.push([a.to_f32(), b.to_f32()])
+                c.consume(44)
+            }
+            if ty.starts_with("texCoord") {
+                return .Some(UsdValue.TexCoord2(out))
+            }
+            return .Some(UsdValue.Vec2(out))
+        }
+        "point3f[]" | "point3d[]" | "point3h[]" | "float3[]" | "double3[]" | "half3[]"
+        | "vector3f[]" | "vector3d[]" | "vector3h[]" | "normal3f[]" | "normal3d[]"
+        | "normal3h[]" | "color3f[]" | "color3d[]" | "color3h[]" => {
+            let out: Vec<[f32; 3]> = []
+            while !c.eof() {
+                c.skip_ws()
+                if c.consume(93) {
+                    break
+                }
+                if !c.consume(40) {
+                    return .None
+                }
+                let .Some(x) = c.read_f64() else {
+                    return .None
+                }
+                c.consume(44)
+                let .Some(y) = c.read_f64() else {
+                    return .None
+                }
+                c.consume(44)
+                let .Some(z) = c.read_f64() else {
+                    return .None
+                }
+                if !c.consume(41) {
+                    return .None
+                }
+                out.push([x.to_f32(), y.to_f32(), z.to_f32()])
+                c.consume(44)
+            }
+            if ty.starts_with("color3") {
+                return .Some(UsdValue.Color3(out))
+            }
+            return .Some(UsdValue.Vec3(out))
+        }
+        "color4f[]" | "color4d[]" | "color4h[]" | "float4[]" | "double4[]" | "half4[]" => {
+            let out: Vec<[f32; 4]> = []
+            while !c.eof() {
+                c.skip_ws()
+                if c.consume(93) {
+                    break
+                }
+                if !c.consume(40) {
+                    return .None
+                }
+                let .Some(r) = c.read_f64() else {
+                    return .None
+                }
+                c.consume(44)
+                let .Some(g) = c.read_f64() else {
+                    return .None
+                }
+                c.consume(44)
+                let .Some(b) = c.read_f64() else {
+                    return .None
+                }
+                c.consume(44)
+                let .Some(a) = c.read_f64() else {
+                    return .None
+                }
+                if !c.consume(41) {
+                    return .None
+                }
+                out.push([r.to_f32(), g.to_f32(), b.to_f32(), a.to_f32()])
+                c.consume(44)
+            }
+            if ty.starts_with("color4") {
+                return .Some(UsdValue.Color4(out))
+            }
+            return .Some(UsdValue.Vec4(out))
+        }
+        _ => {
+            let depth: u64 = 1u64
+            while !c.eof() {
+                let .Some(b) = c.peek() else {
+                    break
+                }
+                if b == 34u8 || b == 39u8 {
+                    let _ = c.read_string()
+                    continue
+                }
+                c.pos = c.pos + 1u64
+                if b == 91u8 {
+                    depth = depth + 1u64
+                } else if b == 93u8 {
+                    depth = depth - 1u64
+                    if depth == 0u64 {
+                        break
+                    }
+                }
+            }
+            return .None
+        }
+    }
+}
+
+
+pub fn UsdaCursor.read_scalar_value(mut c: UsdaCursor, ty: str) -> Option<UsdValue> {
+    match ty {
+        "float" | "double" | "half" => {
+            let .Some(v) = c.read_f64() else {
+                return .None
+            }
+            let out: Vec<f32> = []
+            out.push(v.to_f32())
+            return .Some(UsdValue.Float(out))
+        }
+        "int" => {
+            let .Some(v) = c.read_i32() else {
+                return .None
+            }
+            let out: Vec<i32> = []
+            out.push(v)
+            return .Some(UsdValue.Int(out))
+        }
+        "bool" => {
+            let .Some(tok) = c.read_ident() else {
+                return .None
+            }
+            let out: Vec<bool> = []
+            out.push(tok == "true" || tok == "1")
+            return .Some(UsdValue.Bool(out))
+        }
+        "color3f" | "float3" | "vector3f" | "point3f" => {
+            if !c.consume(40) {
+                return .None
+            }
+            let .Some(x) = c.read_f64() else {
+                return .None
+            }
+            c.consume(44)
+            let .Some(y) = c.read_f64() else {
+                return .None
+            }
+            c.consume(44)
+            let .Some(z) = c.read_f64() else {
+                return .None
+            }
+            if !c.consume(41) {
+                return .None
+            }
+            let out: Vec<[f32; 3]> = []
+            out.push([x.to_f32(), y.to_f32(), z.to_f32()])
+            if ty.starts_with("color3") {
+                return .Some(UsdValue.Color3(out))
+            }
+            return .Some(UsdValue.Vec3(out))
+        }
+        "color4f" | "float4" => {
+            if !c.consume(40) {
+                return .None
+            }
+            let .Some(r) = c.read_f64() else {
+                return .None
+            }
+            c.consume(44)
+            let .Some(g) = c.read_f64() else {
+                return .None
+            }
+            c.consume(44)
+            let .Some(b) = c.read_f64() else {
+                return .None
+            }
+            c.consume(44)
+            let .Some(a) = c.read_f64() else {
+                return .None
+            }
+            if !c.consume(41) {
+                return .None
+            }
+            let out: Vec<[f32; 4]> = []
+            out.push([r.to_f32(), g.to_f32(), b.to_f32(), a.to_f32()])
+            if ty.starts_with("color4") {
+                return .Some(UsdValue.Color4(out))
+            }
+            return .Some(UsdValue.Vec4(out))
+        }
+        _ => {
+            c.skip_value()
+            return .None
+        }
+    }
+}
+
+pub fn UsdaCursor.read_typed_value(mut c: UsdaCursor, ty: str) -> Option<UsdValue> {
+    if ty.ends_with("[]") {
+        return c.read_array_value(ty)
+    }
+    return c.read_scalar_value(ty)
+}
+
+pub fn UsdaCursor.read_time_samples(mut c: UsdaCursor, ty: str) -> Vec<(f64, UsdValue)> {
+    let out: Vec<(f64, UsdValue)> = []
+    if !c.consume(123) {
+        return out
+    }
+    while !c.eof() {
+        c.skip_ws()
+        if c.consume(125) {
+            break
+        }
+        let .Some(t) = c.read_f64() else {
+            c.pos = c.pos + 1u64
+            continue
+        }
+        if !c.consume(58) {
+            break
+        }
+        if c.read_typed_value(ty) is .Some(val) {
+            out.push((t, val))
+        } else {
+            c.skip_value()
+        }
+        c.consume(44)
+    }
+    out.sort_by { a, b => usda_cmp_f64(a.0, b.0) }
+    return out
+}
+
+pub fn usda_parse(data: [u8]) -> Result<UsdStage, str> {
+    let ok = try {
+        let text = std.text.from_utf8_slice(data)?
+        text.len() >= 0u64
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !ok {
+        return .Err("USD ASCII file is not valid UTF-8")
+    }
+    let cur = UsdaCursor.new(data)
+    let stage = UsdStage.empty()
+    cur.skip_ws()
+    if cur.peek() == .Some(40) {
+        cur.pos = cur.pos + 1u64
+        while !cur.eof() {
+            cur.skip_ws()
+            if cur.consume(41) {
+                break
+            }
+            let key_opt = cur.read_ident()
+            if key_opt is .None {
+                cur.pos = cur.pos + 1u64
+                continue
+            }
+            let key = usda_opt_owned(key_opt)
+            if cur.consume(61) {
+                if key == "upAxis" {
+                    stage.up_axis = cur.read_string()
+                } else {
+                    cur.skip_value()
+                }
+            }
+            cur.consume(59)
+        }
+    }
+    usda_parse_prim_list(mut cur, "", mut stage)
+    return .Ok(stage)
+}
+
+priv fn usda_parse_prim_list(mut cur: UsdaCursor, parent_path: str, mut stage: UsdStage) {
+    while !cur.eof() {
+        cur.skip_ws()
+        if cur.peek() == .Some(125) {
+            return
+        }
+        let word_opt = cur.read_ident()
+        if word_opt is .None {
+            cur.pos = cur.pos + 1u64
+            continue
+        }
+        let word = usda_opt_owned(word_opt)
+        if word == "def" || word == "over" || word == "class" {
+            let prim_type: str = ""
+            let prim_name: str = ""
+            cur.skip_ws()
+            if cur.peek() == .Some(34) || cur.peek() == .Some(39) {
+                prim_name = usda_opt_owned(cur.read_string())
+            } else {
+                prim_type = usda_opt_owned(cur.read_ident())
+                prim_name = usda_opt_owned(cur.read_string())
+            }
+            cur.skip_ws()
+            if cur.peek() == .Some(40) {
+                cur.skip_balanced(40, 41)
+            }
+            let path = if parent_path.is_empty() { "/${prim_name}" } else { "${parent_path}/${prim_name}" }
+            if cur.consume(123) {
+                if prim_type == "Mesh" {
+                    let mesh = UsdMeshPrim.empty()
+                    mesh.path = path.clone()
+                    usda_parse_mesh_body(mut cur, path.clone(), mut mesh, mut stage)
+                    stage.meshes.push(mesh)
+                } else {
+                    usda_parse_prim_list(mut cur, path.clone(), mut stage)
+                }
+                cur.consume(125)
+            }
+        } else {
+            usda_skip_statement(mut cur)
+        }
+    }
+}
+
+priv fn usda_skip_statement(mut cur: UsdaCursor) {
+    while !cur.eof() {
+        cur.skip_ws()
+        let p = cur.peek()
+        match p {
+            .None => {
+                return
+            }
+            .Some(125) => {
+                return
+            }
+            .Some(59) => {
+                cur.pos = cur.pos + 1u64
+                return
+            }
+            .Some(123) => {
+                cur.skip_balanced(123, 125)
+                return
+            }
+            .Some(40) => {
+                cur.skip_balanced(40, 41)
+            }
+            .Some(91) => {
+                cur.skip_balanced(91, 93)
+            }
+            .Some(60) => {
+                cur.skip_balanced(60, 62)
+            }
+            .Some(34) => {
+                let _ = cur.read_string()
+            }
+            .Some(39) => {
+                let _ = cur.read_string()
+            }
+            .Some(61) => {
+                cur.pos = cur.pos + 1u64
+                cur.skip_value()
+                if cur.peek() == .Some(40) {
+                    cur.skip_balanced(40, 41)
+                }
+                return
+            }
+            _ => {
+                if cur.read_ident() is .None {
+                    cur.pos = cur.pos + 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn usda_parse_mesh_body(
+    mut cur: UsdaCursor,
+    mesh_path: str,
+    mut mesh: UsdMeshPrim,
+    mut stage: UsdStage
+) {
+    while !cur.eof() {
+        cur.skip_ws()
+        if cur.peek() == .Some(125) {
+            return
+        }
+        let first_opt = cur.read_ident()
+        if first_opt is .None {
+            cur.pos = cur.pos + 1u64
+            continue
+        }
+        let first = usda_opt_owned(first_opt)
+        if first == "def" || first == "over" || first == "class" {
+            let prim_type: str = ""
+            let prim_name: str = ""
+            cur.skip_ws()
+            if cur.peek() == .Some(34) || cur.peek() == .Some(39) {
+                prim_name = usda_opt_owned(cur.read_string())
+            } else {
+                prim_type = usda_opt_owned(cur.read_ident())
+                prim_name = usda_opt_owned(cur.read_string())
+            }
+            cur.skip_ws()
+            if cur.peek() == .Some(40) {
+                cur.skip_balanced(40, 41)
+            }
+            let child_path = "${mesh_path}/${prim_name}"
+            if cur.consume(123) {
+                if prim_type == "Mesh" {
+                    let child = UsdMeshPrim.empty()
+                    child.path = child_path.clone()
+                    usda_parse_mesh_body(mut cur, child_path.clone(), mut child, mut stage)
+                    stage.meshes.push(child)
+                } else if prim_type == "GeomSubset" {
+                    let subset = UsdGeomSubset.empty()
+                    subset.name = prim_name.clone()
+                    usda_parse_geom_subset_body(mut cur, mut subset)
+                    mesh.subsets.push(subset)
+                } else {
+                    usda_parse_prim_list(mut cur, child_path.clone(), mut stage)
+                }
+                cur.consume(125)
+            }
+            continue
+        }
+        while first == "custom" || first == "uniform" || first == "varying"
+            || first == "prepend" || first == "append" || first == "delete" || first == "add"
+        {
+            let next_opt = cur.read_ident()
+            if next_opt is .None {
+                break
+            }
+            first = usda_opt_owned(next_opt)
+        }
+        if first == "rel" {
+            usda_skip_statement(mut cur)
+            continue
+        }
+        let ty = first.clone()
+        cur.skip_ws()
+        let avail = cur.src.len()
+        if cur.pos <= avail && avail - cur.pos >= 2u64 && cur.src[cur.pos] == 91u8 && cur.src[cur.pos + 1u64] == 93u8 {
+            ty.push("[]")
+            cur.pos = cur.pos + 2u64
+        }
+        let raw_name_opt = cur.read_ident()
+        if raw_name_opt is .None {
+            usda_skip_statement(mut cur)
+            continue
+        }
+        let raw_name = usda_opt_owned(raw_name_opt)
+        let attr_name: str = ""
+        let is_time_samples: bool = false
+        let suffix = ".timeSamples"
+        if raw_name.len() >= suffix.len() && raw_name.ends_with(suffix) {
+            attr_name = raw_name[0u64..raw_name.len() - suffix.len()].clone()
+            is_time_samples = true
+        } else {
+            attr_name = raw_name
+            is_time_samples = false
+        }
+
+        if attr_name == "orientation" && !is_time_samples {
+            if cur.consume(61) {
+                mesh.orientation = cur.read_string()
+            }
+            cur.skip_ws()
+            if cur.peek() == .Some(40) {
+                cur.skip_balanced(40, 41)
+            }
+            cur.consume(59)
+            continue
+        }
+
+        let relevant = usd_is_relevant_mesh_attr(attr_name)
+        let interp: Option<UsdInterpolation> = .None
+        if cur.consume(61) {
+            if relevant {
+                if is_time_samples {
+                    let samples = cur.read_time_samples(ty.clone())
+                    let existing = mesh.attrs.lookup(attr_name.clone())
+                    let entry = existing ?? UsdAttr.empty()
+                    entry.time_samples = samples
+                    mesh.attrs.insert(attr_name.clone(), entry)
+                } else {
+                    let typed = cur.read_typed_value(ty.clone())
+                    if typed is .Some(val) {
+                        let existing = mesh.attrs.lookup(attr_name.clone())
+                        let entry = existing ?? UsdAttr.empty()
+                        entry.default = .Some(val)
+                        mesh.attrs.insert(attr_name.clone(), entry)
+                    }
+                }
+            } else {
+                cur.skip_value()
+            }
+        }
+        cur.skip_ws()
+        if cur.peek() == .Some(40) {
+            if relevant {
+                interp = cur.read_interpolation_meta()
+            } else {
+                cur.skip_balanced(40, 41)
+            }
+        }
+        if interp is .Some(i) {
+            let existing = mesh.attrs.lookup(attr_name.clone())
+            let entry = existing ?? UsdAttr.empty()
+            entry.interpolation = .Some(i)
+            mesh.attrs.insert(attr_name.clone(), entry)
+        }
+        cur.consume(59)
+    }
+}
+
+priv fn usda_read_sdf_path_leaf(mut cur: UsdaCursor) -> Option<str> {
+    cur.skip_ws()
+    let in_list = cur.consume(91)
+    cur.skip_ws()
+    let leaf: Option<str> = .None
+    if cur.consume(60) {
+        let start = cur.pos
+        while !cur.eof() {
+            let b = cur.src[cur.pos]
+            if b == 62u8 {
+                break
+            }
+            cur.pos = cur.pos + 1u64
+        }
+        let raw = usda_slice_to_str(cur.src[start..cur.pos])
+        cur.consume(62)
+        let trimmed = raw.trim()
+        let end = trimmed.len()
+        while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+            end = end - 1u64
+        }
+        let t2 = trimmed[0u64..end]
+        let slash: i64 = -1i64
+        for i in 0u64..t2.len() {
+            if t2.byte(i) == 47u8 {
+                slash = i.to_i64()
+            }
+        }
+        let leaf_start = if slash >= 0i64 { slash.to_u64() + 1u64 } else { 0u64 }
+        if leaf_start < t2.len() {
+            leaf = .Some(t2[leaf_start..t2.len()].clone())
+        }
+    } else {
+        cur.skip_value()
+    }
+    if in_list {
+        while !cur.eof() {
+            let b = cur.src[cur.pos]
+            cur.pos = cur.pos + 1u64
+            if b == 93u8 {
+                break
+            }
+        }
+    }
+    return leaf
+}
+
+
+priv fn usda_parse_geom_subset_body(mut cur: UsdaCursor, mut subset: UsdGeomSubset) {
+    while !cur.eof() {
+        cur.skip_ws()
+        if cur.peek() == .Some(125) {
+            return
+        }
+        let first_opt = cur.read_ident()
+        if first_opt is .None {
+            cur.pos = cur.pos + 1u64
+            continue
+        }
+        let first = usda_opt_owned(first_opt)
+        while first == "custom" || first == "uniform" || first == "varying"
+            || first == "prepend" || first == "append" || first == "delete" || first == "add"
+        {
+            let next_opt = cur.read_ident()
+            if next_opt is .None {
+                break
+            }
+            first = usda_opt_owned(next_opt)
+        }
+        if first == "rel" {
+            let rel_name = usda_opt_owned(cur.read_ident())
+            if cur.consume(61) {
+                if rel_name == "material:binding" {
+                    subset.material_name = usda_read_sdf_path_leaf(mut cur)
+                } else {
+                    cur.skip_value()
+                }
+            }
+            cur.skip_ws()
+            if cur.peek() == .Some(40) {
+                cur.skip_balanced(40, 41)
+            }
+            cur.consume(59)
+            continue
+        }
+        let ty = first.clone()
+        cur.skip_ws()
+        let avail = cur.src.len()
+        if cur.pos <= avail && avail - cur.pos >= 2u64 && cur.src[cur.pos] == 91u8 && cur.src[cur.pos + 1u64] == 93u8 {
+            ty.push("[]")
+            cur.pos = cur.pos + 2u64
+        }
+        let raw_name_opt = cur.read_ident()
+        if raw_name_opt is .None {
+            usda_skip_statement(mut cur)
+            continue
+        }
+        let raw_name = usda_opt_owned(raw_name_opt)
+        if cur.consume(61) {
+            if raw_name == "elementType" {
+                subset.element_type = cur.read_string()
+            } else if raw_name == "familyName" {
+                subset.family_name = cur.read_string()
+            } else if raw_name == "indices" {
+                let typed = cur.read_typed_value(ty.clone())
+                if typed is .Some(val) {
+                    subset.indices.default = .Some(val)
+                }
+            } else if raw_name == "indices.timeSamples" {
+                subset.indices.time_samples = cur.read_time_samples(ty.clone())
+            } else {
+                cur.skip_value()
+            }
+        }
+        cur.skip_ws()
+        if cur.peek() == .Some(40) {
+            cur.skip_balanced(40, 41)
+        }
+        cur.consume(59)
+    }
+}

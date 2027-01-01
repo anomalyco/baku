@@ -1,0 +1,801 @@
+namespace ba_snow_gpu
+
+// Coupling kernels (couple.wgsl lines 895-1612): Stefan enthalpy step,
+// liquid wake, pore/liquid -> snow particles, meltwater commit, dead-slot
+// collection, pore exfiltration, liquid -> snow grid impulse, and capillary
+// wick stain.
+//
+// All kernels use UBO G (COUPLE_UBO_WORDS = 76) and 2D ROW = 65535 dispatch:
+//   flat = (wg.x + wg.y * K_ROW) * WG + local_index
+// except liquid_to_snow_grid, which reads slot = wg.x + wg.y * K_ROW for
+// g_keys[slot] and at = slot * 64 + local_index for g_grid[at].
+//
+// Per-kernel binding subsets (fixed physical slots):
+//   couple_stefan_enthalpy_step: RW 16 snow_cell, 17 pore_out; AT 27 melt_budget
+//   couple_wake_from_liquid: RO 3 pore_in, 4 liq_vel, 12 counters, 14 full_keys;
+//     AT 27 melt_budget, 29 stir_buf
+//   couple_liquid_to_snow_particles: RO 1 materials, 2 motion, 3 pore_in,
+//     4 liq_vel, 5 liq_vel_prev, 8 place, 12 counters, 13 dye_in;
+//     RW 16 snow_cell, 19 wet_out, 20 strain_a, 21 strain_b;
+//     AT 27 melt_budget, 28 melt_actual
+//   couple_commit_meltwater: RW 17 pore_out; AT 27 melt_budget, 28 melt_actual
+//   couple_collect_dead_slots: RW 20 liq_particles, 21 dead_slots; AT 30 dead_meta
+//   couple_exfiltrate_pore_liquid: RO 6 liq_obs_sdf; RW 16 snow_cell, 17 pore_out,
+//     18 dye_out, 20 liq_particles, 21 dead_slots; AT 30 dead_meta
+//   couple_liquid_to_snow_grid: RO 4 liq_vel, 5 liq_vel_prev, 12 counters, 14 g_keys; RW 20 g_grid
+//   couple_wick_stain: RO 7 wet_in, 8 place, 10 full_pages, 11 cells, 12 counters;
+//     RW 19 wet_out
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn kcb_v3_divs(v: graphics.shaders.Vec3, s: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    kv3(v.x.div(s), v.y.div(s), v.z.div(s))
+}
+
+priv fn kcb_v3_normalize(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let len = v.dot(v).sqrt()
+    kcb_v3_divs(v, len)
+}
+
+priv fn kcb_i3_div4(v: graphics.shaders.IVec3) -> graphics.shaders.IVec3 needs { graphics.shaders.ComputeBuild } {
+    ki3(v.x.div(ki(4i32)), v.y.div(ki(4i32)), v.z.div(ki(4i32)))
+}
+
+priv fn kcb_i3_any_lt0(v: graphics.shaders.IVec3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    v.x.lt(ki(0i32)).or(v.y.lt(ki(0i32))).or(v.z.lt(ki(0i32)))
+}
+
+priv fn kcb_i3_any_ge(v: graphics.shaders.IVec3, hi: graphics.shaders.IVec3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    v.x.ge(hi.x).or(v.y.ge(hi.y)).or(v.z.ge(hi.z))
+}
+
+priv fn kcb_i3_any_gt(v: graphics.shaders.IVec3, hi: graphics.shaders.IVec3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    v.x.gt(hi.x).or(v.y.gt(hi.y)).or(v.z.gt(hi.z))
+}
+
+priv fn kcb_i3_in_box(v: graphics.shaders.IVec3, hi: graphics.shaders.IVec3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    v.x.ge(ki(0i32)).and(v.y.ge(ki(0i32))).and(v.z.ge(ki(0i32))).and(v.x.lt(hi.x)).and(v.y.lt(hi.y)).and(v.z.lt(hi.z))
+}
+
+// Exact Stefan melt-budget claim (couple.wgsl try_claim_melt).
+priv fn kcb_try_claim_melt(
+    melt_u: graphics.shaders.RWBufferU32,
+    idx: graphics.shaders.Uint,
+    req_q: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let result = graphics.shaders.local_u32(ku(0u32))
+    let cur = graphics.shaders.local_u32(melt_u.atomic_load(idx))
+    graphics.shaders.begin_compute_loop(K_UNBOUNDED_ITERS)
+        let c = cur.get()
+        graphics.shaders.break_if(c.eq(ku(0u32)).or(req_q.eq(ku(0u32))))
+        let take = c.min(req_q)
+        let cas = melt_u.atomic_compare_exchange_weak(idx, c, c.sub(take))
+        graphics.shaders.begin_if(cas.exchanged)
+            result.set(take)
+            graphics.shaders.break_loop()
+        graphics.shaders.end_if()
+        cur.set(cas.old)
+    graphics.shaders.end_compute_loop()
+    result.get()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Stefan enthalpy phase-change step (couple.wgsl stefan_enthalpy_step)
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_stefan_enthalpy_step() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let flat = k_flat_id(64u32)
+        let cp = kcc_load_params()
+        let total = cp.overlap_size.x.mul(cp.overlap_size.y).mul(cp.overlap_size.z)
+        graphics.shaders.return_if(flat.ge(total))
+        let pore = rw_buf(17u32)
+        let snow = rw_buf(16u32)
+        let melt_u = rw_atom_u(27u32)
+        let ps = pore.f4_at(flat)
+        let m_l = ps.x.max(kf(0.0f32))
+        graphics.shaders.return_if(m_l.le(kf(1.0e-12f32)))
+        let sc0 = snow.f4_at(flat)
+        let m_g = ps.z.max(kf(0.0f32))
+        graphics.shaders.return_if(sc0.x.add(m_g).le(kf(1.0e-12f32)))
+        let c_liq = cp.thermal.w.max(kf(1000.0f32))
+        let q_liq_j = m_l.mul(ps.y).mul(c_liq)
+        let res = kcc_solve_stefan(cp, m_l, q_liq_j, sc0.x, m_g, ps.w, sc0.y, cp.sub.y, kb(false))
+        graphics.shaders.begin_if(res.dm_ice_melt.gt(kf(0.0f32)))
+            let mq = res.dm_ice_melt.mul(cp.phys.y).round().clamp(kf(0.0f32), kf(2.0e9f32)).to_uint()
+            graphics.shaders.begin_if(mq.gt(ku(0u32)))
+                let _ = melt_u.atomic_add(flat, mq)
+            graphics.shaders.end_if()
+            snow.set_f4_at(flat, kv4(res.m_ice_rem, sc0.y, sc0.z, sc0.w))
+        graphics.shaders.end_if()
+        pore.set_f4_at(flat, kv4(res.m_pore, res.t_pore, res.m_glaze, res.t_snow))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Wake sleeping snow blocks touched by free liquid, pore liquid, or melt
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_wake_from_liquid() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let fr = k_load_frame()
+        let cp = kcc_load_params()
+        let flags = cp.liq_dims.w
+        let has_liq = flags.bit_and(ku(1u32)).eq(ku(0u32)).not()
+        let has_pore = flags.bit_and(ku(4u32)).eq(ku(0u32)).not()
+        graphics.shaders.uniform_return_if(has_liq.not().and(has_pore.not()))
+        let i = k_flat_id(64u32)
+        let counters = ro_buf(12u32)
+        let full_keys = ro_buf(14u32)
+        let cap_full_keys = u_param(CCAP_FULL_KEYS)
+        let n = counters.u(ku(4u32)).min(cap_full_keys.sub(ku(1u32)))
+        graphics.shaders.return_if(i.ge(n))
+        let key = full_keys.u(i)
+        let pages = k_u4_xyz(fr.pages)
+        let b = k_unpage(key, pages)
+        let s_dx = fr.origin_dx.w
+        let ldx = cp.liq_min_dx.w
+        let lmin = cp.liq_min_dx.xyz()
+        let lmax = cp.liq_max_rho.xyz()
+        let origin = fr.origin_dx.xyz()
+        let pad = ldx.mul(kf(1.5f32))
+        let b4 = b.mul(ku3(ku(4u32), ku(4u32), ku(4u32)))
+        let b4_next = b.add(ku3(ku(1u32), ku(1u32), ku(1u32))).mul(ku3(ku(4u32), ku(4u32), ku(4u32)))
+        let bmin = origin.add(b4.to_vec3().times(s_dx)).sub(kv3s(pad))
+        let bmax = origin.add(b4_next.to_vec3().times(s_dx)).add(kv3s(pad))
+        graphics.shaders.return_if(k_v3_any_lt(bmax, lmin).or(k_v3_any_lt(lmax, bmin)))
+        let dims_u = k_u4_xyz(cp.liq_dims)
+        let dim_max = k_u3_to_i3(dims_u).sub(ki3(ki(1i32), ki(1i32), ki(1i32)))
+        let zero_i = ki3(ki(0i32), ki(0i32), ki(0i32))
+        let lo = k_i3_clamp(k_v3_to_i3(kcb_v3_divs(bmin.sub(lmin), ldx).floor()), zero_i, dim_max)
+        let hi = k_i3_clamp(k_v3_to_i3(kcb_v3_divs(bmax.sub(lmin), ldx).floor()), zero_i, dim_max)
+        let ov_lo = k_u3_to_i3(k_u4_xyz(cp.overlap_min))
+        let ov_sz = k_u3_to_i3(k_u4_xyz(cp.overlap_size))
+        let ox = cp.overlap_size.x
+        let oy = cp.overlap_size.y
+        let min_pore = cp.phys.x.mul(kf(50.0f32))
+        let one_i = ki3(ki(1i32), ki(1i32), ki(1i32))
+        let step = kcb_i3_div4(hi.sub(lo)).max(one_i)
+        let pore_in_b = ro_buf(3u32)
+        let liq_vel_b = ro_buf(4u32)
+        let melt_u = rw_atom_u(27u32)
+        let stir_u = rw_atom_u(29u32)
+        let found = graphics.shaders.local_bool(kb(false))
+        let lz = graphics.shaders.local_i32(lo.z)
+        let ly = graphics.shaders.local_i32(lo.y)
+        let lx = graphics.shaders.local_i32(lo.x)
+        graphics.shaders.begin_while(|| { lz.get().le(hi.z).and(found.get().not()) }, K_UNBOUNDED_ITERS)
+            ly.set(lo.y)
+            graphics.shaders.begin_while(|| { ly.get().le(hi.y).and(found.get().not()) }, K_UNBOUNDED_ITERS)
+                lx.set(lo.x)
+                graphics.shaders.begin_while(|| { lx.get().le(hi.x).and(found.get().not()) }, K_UNBOUNDED_ITERS)
+                    let x = lx.get()
+                    let y = ly.get()
+                    let z = lz.get()
+                    graphics.shaders.begin_if(has_liq)
+                        let fidx = kcc_liq_face_idx(x.to_uint(), y.to_uint(), z.to_uint(), dims_u)
+                        let liq_w = liq_vel_b.f4_at(fidx).w
+                        graphics.shaders.begin_if(liq_w.gt(kf(0.004f32)))
+                            found.set(kb(true))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(found.get().not().and(has_pore))
+                        let lc = ki3(x, y, z).sub(ov_lo)
+                        graphics.shaders.begin_if(kcb_i3_in_box(lc, ov_sz))
+                            let oidx = lc.x.to_uint().add(lc.y.to_uint().mul(ox)).add(lc.z.to_uint().mul(ox).mul(oy))
+                            let ps = pore_in_b.f4_at(oidx)
+                            let pore_hit = ps.x.gt(min_pore).or(ps.z.gt(min_pore)).or(melt_u.atomic_load(oidx).gt(ku(0u32)))
+                            graphics.shaders.begin_if(pore_hit)
+                                found.set(kb(true))
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                    lx.set(x.add(step.x))
+                graphics.shaders.end_while()
+                ly.set(ly.get().add(step.y))
+            graphics.shaders.end_while()
+            lz.set(lz.get().add(step.z))
+        graphics.shaders.end_while()
+        graphics.shaders.begin_if(found.get())
+            let stamp = fr.control.x.mul(ku(4u32)).add(ku(3u32))
+            graphics.shaders.begin_if(stir_u.atomic_load(key).lt(stamp))
+                let _ = stir_u.atomic_max(key, stamp)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Pore/liquid -> snow particles (saturation, glaze, stain, Stefan melt)
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_liquid_to_snow_particles() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = k_flat_id(256u32)
+        let counters = ro_buf(12u32)
+        graphics.shaders.return_if(i.ge(counters.u(ku(1u32))))
+        let strain_b = rw_buf(21u32)
+        let sb = strain_b.u4_at(i)
+        let attr = sb.w
+        graphics.shaders.return_if(attr.eq(ku(K_DEAD)))
+        let fr = k_load_frame()
+        let cp = kcc_load_params()
+        let s_dx = fr.origin_dx.w
+        let place_b = ro_buf(8u32)
+        let place_w = place_b.u4_at(i)
+        let place_f = kcb_v3_divs(k_u3_to_v3(ku3(place_w.x, place_w.y, place_w.z)), kf(K_FX))
+        let world_p = fr.origin_dx.xyz().add(place_f.times(s_dx))
+        let ldx = cp.liq_min_dx.w
+        let lmin = cp.liq_min_dx.xyz()
+        let g = kcb_v3_divs(world_p.sub(lmin), ldx)
+        let ov_lo = k_u3_to_i3(k_u4_xyz(cp.overlap_min))
+        let ov_sz = k_u3_to_i3(k_u4_xyz(cp.overlap_size))
+        let lc = k_v3_to_i3(g.floor()).sub(ov_lo)
+        graphics.shaders.return_if(kcb_i3_any_lt0(lc).or(kcb_i3_any_ge(lc, ov_sz)))
+        let ox = cp.overlap_size.x
+        let oy = cp.overlap_size.y
+        let slice = ox.mul(oy)
+        let flat = lc.x.to_uint().add(lc.y.to_uint().mul(ox)).add(lc.z.to_uint().mul(slice))
+        let v_c = ldx.mul(ldx).mul(ldx)
+        let rho_l = cp.liq_max_rho.w
+        let dims_u = k_u4_xyz(cp.liq_dims)
+        let mat = k_load_material(ro_buf(1u32), attr.bit_and(ku(255u32)))
+
+        let snow = rw_buf(16u32)
+        let pore_in_b = ro_buf(3u32)
+        let dye_in_b = ro_buf(13u32)
+        let wet = rw_buf(19u32)
+        let strain_a = rw_buf(20u32)
+        let liq_vel_b = ro_buf(4u32)
+        let liq_vel_prev_b = ro_buf(5u32)
+        let motion_b = ro_buf(2u32)
+        let melt_u = rw_atom_u(27u32)
+        let actual_u = rw_atom_u(28u32)
+
+        let ws = wet.u4_at(i)
+        let wg_old = kcc_unpack_ws_wg(ws)
+        let s_w = graphics.shaders.local_f32(wg_old.x)
+        let glaze = graphics.shaders.local_f32(wg_old.y)
+        let stain_amt = graphics.shaders.local_f32(kcc_unpack_ws_stain_amt(ws))
+        let stain_rgb = LVec3.new(kcc_unpack_ws_rgb(ws))
+        let melt = graphics.shaders.local_f32(kcc_unpack_ws_melt(ws))
+
+        let gf = g.sub(kv3s(kf(0.5f32))).sub(k_i3_to_v3(ov_lo))
+        let b0 = k_v3_to_i3(gf.floor())
+        let frc = gf.sub(k_i3_to_v3(b0))
+        let sw_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let gl_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let dye_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let rgb_sum = LVec3.new(kv3s(kf(0.0f32)))
+        let wt_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let k8 = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+            let t_ox = k8.bit_and(ku(1u32))
+            let t_oy = k8.shr(ku(1u32)).bit_and(ku(1u32))
+            let t_oz = k8.shr(ku(2u32))
+            let c = ki3(b0.x.add(t_ox.to_int()), b0.y.add(t_oy.to_int()), b0.z.add(t_oz.to_int()))
+            graphics.shaders.continue_if(kcb_i3_any_lt0(c).or(kcb_i3_any_ge(c, ov_sz)))
+            let wx = k_sel_f(t_ox.eq(ku(1u32)), frc.x, kf(1.0f32).sub(frc.x))
+            let wy = k_sel_f(t_oy.eq(ku(1u32)), frc.y, kf(1.0f32).sub(frc.y))
+            let wz = k_sel_f(t_oz.eq(ku(1u32)), frc.z, kf(1.0f32).sub(frc.z))
+            let w = wx.mul(wy).mul(wz)
+            graphics.shaders.continue_if(w.le(kf(1.0e-4f32)))
+            let ci = c.x.to_uint().add(c.y.to_uint().mul(ox)).add(c.z.to_uint().mul(slice))
+            let sc_c = snow.f4_at(ci)
+            let ps_c = pore_in_b.f4_at(ci)
+            let m_pc = ps_c.x.max(kf(0.0f32))
+            let m_g = ps_c.z.max(kf(0.0f32))
+            let cap_c = kcc_cell_pore_capacity(sc_c.x, sc_c.y.max(kf(0.1f32)), m_g, v_c, rho_l)
+            let melted_c = melt_u.atomic_load(ci).gt(ku(0u32)).or(actual_u.atomic_load(ci).gt(ku(0u32)))
+            let sw_base = m_pc.div(cap_c.max(kf(1.0e-12f32))).clamp(kf(0.0f32), kf(1.0f32))
+            let sw_c = sw_base.max(k_sel_f(melted_c, kf(0.72f32), kf(0.0f32)))
+            let phi_g = m_g.div(kf(KCC_RHO_ICE).mul(v_c)).clamp(kf(0.0f32), kf(1.0f32))
+            let pd_c = dye_in_b.u2_at(ci)
+            let md_c = kcc_unpack_dye_mass(pd_c)
+            let dye_c = md_c.div(cap_c.max(kf(1.0e-12f32))).clamp(kf(0.0f32), kf(1.0f32))
+            sw_sum.set(sw_sum.get().add(w.mul(sw_c)))
+            gl_sum.set(gl_sum.get().add(w.mul(phi_g)))
+            dye_sum.set(dye_sum.get().add(w.mul(dye_c)))
+            graphics.shaders.begin_if(dye_c.gt(kf(1.0e-5f32)))
+                rgb_sum.set(rgb_sum.get().add(kcc_unpack_dye_rgb(pd_c).times(w.mul(dye_c))))
+            graphics.shaders.end_if()
+            wt_sum.set(wt_sum.get().add(w))
+        graphics.shaders.end_for()
+
+        let ps_self = pore_in_b.f4_at(flat)
+        let sc_self = snow.f4_at(flat)
+        let cap_self = kcc_cell_pore_capacity(sc_self.x, sc_self.y.max(kf(0.1f32)), ps_self.z.max(kf(0.0f32)), v_c, rho_l)
+        let sw_self = ps_self.x.max(kf(0.0f32)).div(cap_self.max(kf(1.0e-12f32))).clamp(kf(0.0f32), kf(1.0f32))
+        let phi_g_self = ps_self.z.max(kf(0.0f32)).div(kf(KCC_RHO_ICE).mul(v_c)).clamp(kf(0.0f32), kf(1.0f32))
+
+        graphics.shaders.begin_if(wt_sum.get().gt(kf(1.0e-4f32)))
+            let d_self = g.sub(k_i3_to_v3(ov_lo)).sub(k_i3_to_v3(lc).add(kv3s(kf(0.5f32))))
+            let peak_t = kf(1.0f32).sub(kf(2.0f32).mul(d_self.dot(d_self).sqrt())).clamp(kf(0.0f32), kf(1.0f32))
+            let peak_w = peak_t.mul(peak_t).mul(kf(3.0f32).sub(kf(2.0f32).mul(peak_t)))
+            let sw_pore = sw_sum.get().div(wt_sum.get()).max(kf(0.75f32).mul(peak_w).mul(sw_self))
+            let sw_cur = s_w.get()
+            let damp_decay = k_sel_f(sw_cur.gt(kf(0.46f32)), kf(0.46f32).max(sw_cur.mul(kf(0.96f32))), sw_cur.mul(kf(0.996f32)))
+            let drained = mat.limits.y.max(damp_decay)
+            s_w.set(sw_pore.max(drained).clamp(kf(0.0f32), kf(1.0f32)))
+            let phi_g_mix = gl_sum.get().div(wt_sum.get()).max(kf(0.85f32).mul(peak_w).mul(phi_g_self))
+            let g_new = k_smoothstep(kf(0.015f32), kf(0.12f32), phi_g_mix)
+            let glaze_keep = glaze.get().mul(kf(0.98f32)).max(g_new)
+            glaze.set(k_sel_f(g_new.gt(kf(0.0f32)), glaze_keep, g_new))
+            let dye_tri = dye_sum.get().div(wt_sum.get())
+            let pd_self = dye_in_b.u2_at(flat)
+            let dye_self = kcc_unpack_dye_mass(pd_self).div(cap_self.max(kf(1.0e-12f32))).clamp(kf(0.0f32), kf(1.0f32))
+            let dye_eff = dye_tri.max(kf(0.70f32).mul(peak_w).mul(dye_self))
+            let stain_ok = dye_eff.gt(kf(1.0e-4f32)).and(cp.stain_cfg.w.gt(kf(0.0f32)))
+            graphics.shaders.begin_if(stain_ok)
+                let gain = kf(1.0f32).add(kf(0.45f32).mul(cp.stain_cfg.w))
+                let target_amt = kf(1.0f32).sub(dye_eff.mul(gain).neg().exp()).clamp(kf(0.0f32), kf(1.0f32))
+                let rgb_tri = kcb_v3_divs(rgb_sum.get(), dye_sum.get().max(kf(1.0e-8f32)))
+                let in_rgb_tri = k_sel_v3(dye_sum.get().gt(kf(1.0e-6f32)), rgb_tri, kcc_unpack_dye_rgb(pd_self))
+                graphics.shaders.begin_if(target_amt.gt(stain_amt.get()))
+                    let old_amt = stain_amt.get()
+                    let add_tri = target_amt.sub(old_amt)
+                    let blended_tri = stain_rgb.get().times(old_amt).add(in_rgb_tri.times(add_tri))
+                    stain_rgb.set(kcb_v3_divs(blended_tri, target_amt.max(kf(1.0e-6f32))))
+                    stain_amt.set(target_amt)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        let new_attr = graphics.shaders.local_u32(attr)
+        let sa = LVec4.new(strain_a.f4_at(i))
+        let old_fill = k_fill_of(attr)
+        let m_full = mat.bond.z.mul(fr.unit.w)
+        let m_p = m_full.mul(old_fill)
+        let melt_cond = m_p.gt(kf(0.0f32)).and(melt_u.atomic_load(flat).gt(ku(0u32)))
+        graphics.shaders.begin_if(melt_cond)
+            let inv_mu = cp.phys.y
+            let req_q = m_p.mul(inv_mu).round().clamp(kf(1.0f32), kf(2.0e9f32)).to_uint().max(ku(1u32))
+            let granted_q = kcb_try_claim_melt(melt_u, flat, req_q)
+            graphics.shaders.begin_if(granted_q.gt(ku(0u32)))
+                let frac_lost = granted_q.to_f32().div(req_q.to_f32())
+                let new_fill = old_fill.mul(kf(1.0f32).sub(frac_lost))
+                let all_melt = granted_q.ge(req_q).or(new_fill.lt(kf(0.06f32)))
+                graphics.shaders.begin_if(all_melt)
+                    new_attr.set(ku(K_DEAD))
+                    let _ = actual_u.atomic_add(flat, req_q)
+                    melt.set(kf(1.0f32))
+                graphics.shaders.begin_else()
+                    let fill_q = new_fill.mul(kf(1023.0f32)).round().clamp(kf(1.0f32), kf(1023.0f32)).to_uint().max(ku(1u32)).min(ku(1023u32))
+                    let quant_fill = fill_q.to_f32().div(kf(1023.0f32))
+                    let lost_fill = old_fill.sub(quant_fill).max(kf(0.0f32))
+                    let lost_q = m_full.mul(lost_fill).mul(inv_mu).round().clamp(kf(0.0f32), kf(2.0e9f32)).to_uint()
+                    graphics.shaders.begin_if(lost_q.gt(ku(0u32)))
+                        let _ = actual_u.atomic_add(flat, lost_q)
+                    graphics.shaders.end_if()
+                    let clear_mask = ku(1023u32).shl(ku(8u32)).bit_not()
+                    new_attr.set(attr.bit_and(clear_mask).bit_or(fill_q.shl(ku(8u32))))
+                    let ml = melt.get().add(frac_lost.mul(kf(1.0f32).sub(melt.get()))).clamp(kf(0.0f32), kf(0.99f32))
+                    melt.set(ml)
+                    let saw = sa.w.get().add(frac_lost.mul(kf(1.2f32))).min(kf(1.0f32))
+                    sa.w.set(saw)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        let liq_flags = cp.liq_dims.w.bit_and(ku(1u32)).eq(ku(0u32)).not()
+        let stain_active = new_attr.get().eq(ku(K_DEAD)).not().and(liq_flags)
+        graphics.shaders.begin_if(stain_active)
+            let liq = kcc_sample_liquid_contact(liq_vel_b, liq_vel_prev_b, cp, world_p)
+            graphics.shaders.begin_if(liq.occ.gt(kf(0.01f32)))
+                let dt = cp.extra.w
+                let lz_u = cp.overlap_min.z.add(lc.z.to_uint())
+                let own_occ = graphics.shaders.local_f32(kf(0.0f32))
+                let own_wt = graphics.shaders.local_f32(kf(0.0f32))
+                let k4 = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+                    let q_ox = k4.bit_and(ku(1u32))
+                    let q_oy = k4.shr(ku(1u32)).bit_and(ku(1u32))
+                    let cx_i = b0.x.add(q_ox.to_int())
+                    let cy_i = b0.y.add(q_oy.to_int())
+                    let oob4 = cx_i.lt(ki(0i32)).or(cy_i.lt(ki(0i32))).or(cx_i.ge(ov_sz.x)).or(cy_i.ge(ov_sz.y))
+                    graphics.shaders.continue_if(oob4)
+                    let wx4 = k_sel_f(q_ox.eq(ku(1u32)), frc.x, kf(1.0f32).sub(frc.x))
+                    let wy4 = k_sel_f(q_oy.eq(ku(1u32)), frc.y, kf(1.0f32).sub(frc.y))
+                    let w4 = wx4.mul(wy4)
+                    graphics.shaders.continue_if(w4.le(kf(1.0e-4f32)))
+                    let lv = kcc_liq_cell_velocity(
+                        liq_vel_b,
+                        cp.overlap_min.x.add(cx_i.to_uint()),
+                        cp.overlap_min.y.add(cy_i.to_uint()),
+                        lz_u,
+                        dims_u,
+                    )
+                    own_occ.set(own_occ.get().add(w4.mul(lv.w)))
+                    own_wt.set(own_wt.get().add(w4))
+                graphics.shaders.end_for()
+                let own_div = k_sel_f(own_wt.get().gt(kf(1.0e-4f32)), own_occ.get().div(own_wt.get()), kf(0.0f32))
+                let surf_ok = own_div.gt(kf(0.06f32)).and(cp.phys.w.gt(kf(0.0f32))).and(cp.stain_cfg.w.gt(kf(0.0f32))).and(glaze.get().lt(kf(0.7f32)))
+                graphics.shaders.begin_if(surf_ok)
+                    let add_surf = cp.stain_cfg.w.mul(kf(0.45f32)).mul(cp.phys.w).mul(own_div).mul(dt).mul(kf(1.0f32).sub(glaze.get()))
+                    let in_rgb_surf = cp.stain_cfg.xyz().clamp(kv3s(kf(0.0f32)), kv3s(kf(1.0f32)))
+                    let tot = stain_amt.get().add(add_surf)
+                    graphics.shaders.begin_if(tot.gt(kf(1.0e-6f32)))
+                        let blended_surf = stain_rgb.get().times(stain_amt.get()).add(in_rgb_surf.times(add_surf))
+                        stain_rgb.set(kcb_v3_divs(blended_surf, tot))
+                        let add_stain = add_surf.mul(kf(1.0f32).sub(kf(0.5f32).mul(stain_amt.get())))
+                        stain_amt.set(kf(1.0f32).min(stain_amt.get().add(add_stain)))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+                let motion_xyz = motion_b.f4_at(i).xyz()
+                let v_rel = liq.vel.sub(motion_xyz)
+                let q_dyn = kf(0.5f32).mul(rho_l).mul(v_rel.dot(v_rel)).mul(liq.occ).mul(cp.rates.x.max(kf(0.0f32)))
+                let strength = mat.strength.w.mul(kf(0.5f32)).mul(kf(1.0f32).add(kf(2.0f32).mul(glaze.get()))).max(kf(120.0f32))
+                let jet_ok = q_dyn.gt(strength.mul(kf(0.25f32)))
+                graphics.shaders.begin_if(jet_ok)
+                    let dmg = q_dyn.div(strength).mul(dt).mul(kf(2.2f32)).clamp(kf(0.0f32), kf(0.85f32))
+                    sa.w.set(sa.w.get().add(dmg).min(kf(1.0f32)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        strain_a.set_f4_at(i, sa.get())
+        wet.set_u4_at(i, kcc_pack_ws(s_w.get(), glaze.get(), stain_amt.get(), stain_rgb.get(), melt.get()))
+        graphics.shaders.begin_if(new_attr.get().eq(attr).not())
+            strain_b.set_u4_at(i, ku4(sb.x, sb.y, sb.z, new_attr.get()))
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Commit exact melted ice mass into 0 C pore meltwater
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_commit_meltwater() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let flat = k_flat_id(64u32)
+        let cp = kcc_load_params()
+        let total = cp.overlap_size.x.mul(cp.overlap_size.y).mul(cp.overlap_size.z)
+        graphics.shaders.return_if(flat.ge(total))
+        let actual_u = rw_atom_u(28u32)
+        let budget_u = rw_atom_u(27u32)
+        let act_q = actual_u.atomic_load(flat)
+        let rem_q = budget_u.atomic_load(flat)
+        graphics.shaders.return_if(act_q.eq(ku(0u32)).and(rem_q.eq(ku(0u32))))
+        let mu = cp.phys.x
+        let dm_melt = act_q.to_f32().mul(mu)
+        let dm_unspent = rem_q.to_f32().mul(mu)
+        let c_liq = cp.thermal.w.max(kf(1000.0f32))
+        let melt_rate = cp.rates.z.max(kf(1.0e-4f32))
+        let pore = rw_buf(17u32)
+        let ps = pore.f4_at(flat)
+        let m_old = ps.x.max(kf(0.0f32))
+        let m_new = m_old.add(dm_melt)
+        let q_refund = k_sel_f(cp.rates.z.gt(kf(0.0f32)), dm_unspent.mul(kf(KCC_L_FUSION)).div(melt_rate), kf(0.0f32))
+        let q_new = m_old.mul(ps.y).mul(c_liq).add(q_refund)
+        let t_clamped = q_new.div(m_new.mul(c_liq).max(kf(1.0e-12f32))).clamp(kf(-60.0f32), kf(120.0f32))
+        let t_new = k_sel_f(m_new.gt(kf(1.0e-12f32)), t_clamped, kf(0.0f32))
+        pore.set_f4_at(flat, kv4(m_new, t_new, ps.z, ps.w))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11a. Collect inactive liquid particle slots
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_collect_dead_slots() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let cp = kcc_load_params()
+        let pid = k_flat_id(128u32)
+        let cap_liq = u_param(CCAP_LIQ_PARTICLES)
+        let count = cp.overlap_size.w.min(cap_liq)
+        graphics.shaders.return_if(pid.ge(count))
+        let liq = rw_buf(20u32)
+        let flags = liq.u(pid.mul(ku(20u32)).add(ku(19u32)))
+        graphics.shaders.return_if(flags.bit_and(ku(1u32)).eq(ku(1u32)))
+        let dead_meta = rw_atom_u(30u32)
+        let slot = dead_meta.atomic_add(ku(0u32), ku(1u32))
+        let cap_dead = u_param(CCAP_DEAD_SLOTS)
+        graphics.shaders.begin_if(slot.lt(cap_dead))
+            let dead = rw_buf(21u32)
+            dead.set_u(slot, pid)
+        graphics.shaders.end_if()
+        kc_finish(128u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11b. Saturation- and cavity-driven exfiltration into dead liquid slots
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_exfiltrate_pore_liquid() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let fr = k_load_frame()
+        let flat = k_flat_id(64u32)
+        let cp = kcc_load_params()
+        let ox = cp.overlap_size.x
+        let oy = cp.overlap_size.y
+        let oz = cp.overlap_size.z
+        let slice = ox.mul(oy)
+        let total = slice.mul(oz)
+        graphics.shaders.return_if(flat.ge(total))
+        let dead_meta = rw_atom_u(30u32)
+        let cap_dead = u_param(CCAP_DEAD_SLOTS)
+        let dead_total = dead_meta.atomic_load(ku(0u32)).min(cap_dead)
+        graphics.shaders.return_if(dead_total.eq(ku(0u32)))
+        let pore = rw_buf(17u32)
+        let ps = pore.f4_at(flat)
+        let m_pore = ps.x.max(kf(0.0f32))
+        let rest_pmass = cp.sub.w
+        graphics.shaders.return_if(m_pore.lt(rest_pmass).or(rest_pmass.le(kf(0.0f32))))
+        let lx_u = flat.rem(ox)
+        let ly_u = flat.div(ox).rem(oy)
+        let lz_u = flat.div(slice)
+        let lx = lx_u.to_int()
+        let ly = ly_u.to_int()
+        let lz = lz_u.to_int()
+        let oz_i = oz.to_int()
+        let ldx = cp.liq_min_dx.w
+        let v_c = ldx.mul(ldx).mul(ldx)
+        let rho_l = cp.liq_max_rho.w
+        let snow = rw_buf(16u32)
+        let sc = snow.f4_at(flat)
+        let sdf_b = ro_buf(6u32)
+        let m_ex = graphics.shaders.local_f32(kf(0.0f32))
+        let spawn_z = graphics.shaders.local_i32(lz)
+        let cav = sc.y.lt(kf(0.06f32)).and(sc.x.le(kf(1.0e-9f32)))
+        graphics.shaders.begin_if(cav)
+            let supported = graphics.shaders.local_bool(lz.eq(ki(0i32)))
+            graphics.shaders.begin_if(supported.get().not())
+                let sc_b = snow.f4_at(flat.sub(slice))
+                let is_g1 = kcc_is_static_ground(cp, sdf_b, lx, ly, lz.sub(ki(1i32)), sc_b)
+                graphics.shaders.begin_if(is_g1)
+                    supported.set(kb(true))
+                graphics.shaders.begin_else()
+                    let cond_b = sc_b.y.ge(kf(0.06f32)).and(sc_b.z.ge(kf(0.45f32).mul(sc_b.y)).or(sc_b.w.le(kf(1.0e-6f32))))
+                    graphics.shaders.begin_if(cond_b)
+                        supported.set(kb(true))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(supported.get())
+                let is_g0 = kcc_is_static_ground(cp, sdf_b, lx, ly, lz, sc)
+                graphics.shaders.begin_if(is_g0.not())
+                    m_ex.set(m_pore)
+                    spawn_z.set(lz)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+            let cap = kcc_cell_pore_capacity(sc.x, sc.y, ps.z.max(kf(0.0f32)), v_c, rho_l)
+            let cond_a = m_pore.gt(cap.mul(kf(1.03f32))).and(lz.add(ki(1i32)).lt(oz_i))
+            graphics.shaders.begin_if(cond_a)
+                let sc_a = snow.f4_at(flat.add(slice))
+                graphics.shaders.begin_if(sc_a.y.lt(kf(0.12f32)))
+                    let is_ga = kcc_is_static_ground(cp, sdf_b, lx, ly, lz.add(ki(1i32)), sc_a)
+                    graphics.shaders.begin_if(is_ga.not())
+                        m_ex.set(m_pore.sub(cap))
+                        spawn_z.set(lz.add(ki(1i32)))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(m_ex.get().lt(rest_pmass))
+        let want = m_ex.get().div(rest_pmass).floor().to_uint().min(ku(8u32))
+        let base = dead_meta.atomic_add(ku(1u32), want)
+        graphics.shaders.return_if(base.ge(dead_total))
+        let got = want.min(dead_total.sub(base))
+        let gx = cp.overlap_min.x.add(lx_u)
+        let gy = cp.overlap_min.y.add(ly_u)
+        let gz = cp.overlap_min.z.add(spawn_z.get().to_uint())
+        let cell_min = cp.liq_min_dx.xyz().add(k_u3_to_v3(ku3(gx, gy, gz)).times(ldx))
+        let vol = rest_pmass.div(rho_l.max(kf(1.0f32)))
+        let flags = kcc_encode_liq_temp(ku(1u32), ps.y)
+        let dead = rw_buf(21u32)
+        let liq = rw_buf(20u32)
+        let kk = graphics.shaders.begin_for(ku(0u32), got, 8u32)
+            let pid = dead.u(base.add(kk))
+            let h_in = flat.mul(ku(747796405u32)).bit_xor(kk.add(ku(1u32)).mul(ku(2891336453u32))).bit_xor(fr.control.x.mul(ku(1664525u32)))
+            let h0 = kcc_hash_u32(h_in)
+            let h1 = kcc_hash_u32(h0.bit_xor(ku(0x9e3779b9u32)))
+            let h2 = kcc_hash_u32(h1.bit_xor(ku(0x85ebca6bu32)))
+            let jx = kf(0.18f32).add(kf(0.64f32).mul(h0.bit_and(ku(1023u32)).to_f32().div(kf(1023.0f32))))
+            let jy = kf(0.18f32).add(kf(0.64f32).mul(h1.bit_and(ku(1023u32)).to_f32().div(kf(1023.0f32))))
+            let jz = kf(0.15f32).add(kf(0.55f32).mul(h2.bit_and(ku(1023u32)).to_f32().div(kf(1023.0f32))))
+            let pos = cell_min.add(kv3(jx, jy, jz).times(ldx))
+            let pw = pid.mul(ku(20u32))
+            liq.set_u4(pw, ku4(pos.x.as_uint(), pos.y.as_uint(), pos.z.as_uint(), rest_pmass.as_uint()))
+            liq.set_u4(pw.add(ku(4u32)), ku4(ku(0u32), ku(0u32), kf(-0.02f32).as_uint(), vol.as_uint()))
+            liq.set_u4(pw.add(ku(8u32)), ku4(ku(0u32), ku(0u32), ku(0u32), ku(0u32)))
+            liq.set_u4(pw.add(ku(12u32)), ku4(ku(0u32), ku(0u32), ku(0u32), kf(1.0e-4f32).as_uint()))
+            liq.set_u4(pw.add(ku(16u32)), ku4(ku(0u32), ku(0u32), ku(0u32), flags))
+        graphics.shaders.end_for()
+        let spawned_mass = got.to_f32().mul(rest_pmass)
+        let m_rem = kf(0.0f32).max(m_pore.sub(spawned_mass))
+        let keep = m_rem.div(m_pore.max(kf(1.0e-12f32)))
+        pore.set_f4_at(flat, kv4(m_rem, ps.y, ps.z, ps.w))
+        let dye = rw_buf(18u32)
+        let pd = dye.u2_at(flat)
+        dye.set_u2_at(flat, kcc_pack_dye(kcc_unpack_dye_mass(pd).mul(keep), kcc_unpack_dye_rgb(pd)))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Liquid -> snow grid momentum impulse
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_liquid_to_snow_grid() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let fr = k_load_frame()
+        let cp = kcc_load_params()
+        let has_liq = cp.liq_dims.w.bit_and(ku(1u32)).eq(ku(0u32)).not()
+        let active = has_liq.and(cp.rates.x.gt(kf(0.0f32)))
+        graphics.shaders.uniform_return_if(active.not())
+        let slot = k_group_idx()
+        let counters = ro_buf(12u32)
+        let limit = counters.u(ku(3u32)).min(fr.control.w)
+        graphics.shaders.uniform_return_if(slot.ge(limit))
+        let li = graphics.shaders.local_index()
+        let at = slot.mul(ku(64u32)).add(li)
+        let grid = rw_buf(20u32)
+        let g = grid.f4_at(at)
+        graphics.shaders.return_if(g.w.le(kf(0.0f32)))
+        let g_keys = ro_buf(14u32)
+        let key = g_keys.u(slot)
+        let pages = k_u4_xyz(fr.pages)
+        let b = k_unpage(key, pages)
+        let off_x = li.bit_and(ku(3u32))
+        let off_y = li.shr(ku(2u32)).bit_and(ku(3u32))
+        let off_z = li.shr(ku(4u32))
+        let node_u = b.mul(ku3(ku(4u32), ku(4u32), ku(4u32))).add(ku3(off_x, off_y, off_z))
+        let node = k_u3_to_v3(node_u)
+        let x = fr.origin_dx.xyz().add(node.times(fr.origin_dx.w))
+        let liq_vel_b = ro_buf(4u32)
+        let liq_prev_b = ro_buf(5u32)
+        let liq = kcc_sample_liquid_contact(liq_vel_b, liq_prev_b, cp, x)
+        graphics.shaders.return_if(liq.occ.le(kf(0.005f32)))
+        let step_dt = cp.extra.z
+        let v_snow = g.xyz().times(fr.unit.y)
+        let v_rel = liq.vel.sub(v_snow)
+        let rel_spd = v_rel.dot(v_rel).sqrt()
+        let sp = kf(0.5f32).mul(fr.origin_dx.w)
+        let sp3 = sp.mul(sp).mul(sp)
+        let snow_rho = fr.unit.w.div(sp3.max(kf(1.0e-9f32))).max(kf(80.0f32))
+        let rho_ratio = cp.liq_max_rho.w.div(snow_rho).clamp(kf(0.5f32), kf(8.0f32))
+        let k_drag = cp.rates.x.mul(liq.occ).mul(kf(4.0f32).add(kf(5.0f32).mul(rel_spd))).mul(rho_ratio)
+        let alpha = kf(1.0f32).sub(k_drag.mul(step_dt).neg().exp())
+        let v_new = LVec3.new(v_snow.add(v_rel.times(alpha)))
+        let spd_pre = liq.vel.dot(liq.vel).sqrt()
+        graphics.shaders.begin_if(spd_pre.gt(kf(1.2f32)))
+            let jet_dir = kcb_v3_divs(liq.vel, spd_pre.max(kf(1.0e-5f32)))
+            let lateral = liq.outward_dir.sub(jet_dir.times(liq.outward_dir.dot(jet_dir)))
+            let lat_len = lateral.dot(lateral).sqrt()
+            graphics.shaders.begin_if(lat_len.gt(kf(0.05f32)))
+                let rim_in = kcb_v3_divs(lateral, lat_len).sub(jet_dir.times(kf(0.22f32)))
+                let rim_dir = kcb_v3_normalize(rim_in)
+                let eject_target = rim_dir.times(spd_pre.mul(kf(0.72f32)))
+                let eject_rot = cp.rates.x.mul(liq.occ).mul(kf(6.0f32)).mul(rho_ratio).mul(step_dt)
+                let eject_alpha = kf(1.0f32).sub(eject_rot.neg().exp())
+                v_new.set(v_new.get().mix(eject_target, eject_alpha.mul(kf(0.55f32))))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let v_cell = LVec3.new(kcb_v3_divs(v_new.get(), fr.unit.y))
+        let vc0 = v_cell.get()
+        let fastest = vc0.x.abs().max(vc0.y.abs().max(vc0.z.abs()))
+        graphics.shaders.begin_if(fastest.gt(kf(0.5f32)))
+            v_cell.set(v_cell.get().times(kf(0.5f32).div(fastest)))
+        graphics.shaders.end_if()
+        let vc = v_cell.get()
+        grid.set_f4_at(at, kv4(vc.x, vc.y, vc.z, g.w))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Tight 1-cell grain-level capillary rim feathering
+// ---------------------------------------------------------------------------
+
+pub fn prog_couple_wick_stain() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let fr = k_load_frame()
+        let cp = kcc_load_params()
+        let wick = cp.extra.x
+        let i = k_flat_id(256u32)
+        let counters = ro_buf(12u32)
+        graphics.shaders.return_if(i.ge(counters.u(ku(0u32))))
+        let wet_in_b = ro_buf(7u32)
+        let wet = rw_buf(19u32)
+        let own = wet_in_b.u4_at(i)
+        graphics.shaders.begin_if(wick.le(kf(0.0f32)))
+            wet.set_u4_at(i, own)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let s_dx = fr.origin_dx.w
+        let place_b = ro_buf(8u32)
+        let place_w = place_b.u4_at(i)
+        let place_f = kcb_v3_divs(k_u3_to_v3(ku3(place_w.x, place_w.y, place_w.z)), kf(K_FX))
+        let world_p = fr.origin_dx.xyz().add(place_f.times(s_dx))
+        let pad = kf(3.0f32).mul(s_dx)
+        let lo_bound = cp.liq_min_dx.xyz().sub(kv3s(pad))
+        let hi_bound = cp.liq_max_rho.xyz().add(kv3s(pad))
+        graphics.shaders.begin_if(k_v3_any_lt(world_p, lo_bound).or(k_v3_any_lt(hi_bound, world_p)))
+            wet.set_u4_at(i, own)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let own_wg = kcc_unpack_ws_wg(own)
+        let own_stain = kcc_unpack_ws_stain_amt(own)
+        let own_rgb = kcc_unpack_ws_rgb(own)
+        let own_melt = kcc_unpack_ws_melt(own)
+        graphics.shaders.begin_if(own_wg.y.gt(kf(0.5f32)))
+            wet.set_u4_at(i, own)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let sc = place_f
+        let base = k_v3_to_i3(sc.sub(kv3s(kf(0.5f32))).floor())
+        let pages = k_u4_xyz(fr.pages)
+        let pages4 = pages.mul(ku3(ku(4u32), ku(4u32), ku(4u32)))
+        let max_cell = k_u3_to_i3(pages4).sub(ki3(ki(1i32), ki(1i32), ki(1i32)))
+        let r_wick_sq = kf(1.35f32).mul(kf(1.35f32))
+        let max_wet = graphics.shaders.local_f32(own_wg.x)
+        let max_stain = graphics.shaders.local_f32(own_stain)
+        let rgb_sum = LVec3.new(kv3s(kf(0.0f32)))
+        let rgb_w = graphics.shaders.local_f32(kf(0.0f32))
+        let full_pages = ro_buf(10u32)
+        let cells_b = ro_buf(11u32)
+        let kz = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+            let dz = kz.to_int().sub(ki(1i32))
+            let ky = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+                let dy = ky.to_int().sub(ki(1i32))
+                let kx = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+                    let dx_i = kx.to_int().sub(ki(1i32))
+                    let c = ki3(base.x.add(dx_i), base.y.add(dy), base.z.add(dz))
+                    graphics.shaders.continue_if(kcb_i3_any_lt0(c).or(kcb_i3_any_gt(c, max_cell)))
+                    let cu = c.to_uvec3()
+                    let b = k_u3_shr(cu, 2u32)
+                    let slot = full_pages.u(k_page_of(b, pages))
+                    graphics.shaders.continue_if(slot.eq(ku(0u32)))
+                    let l = cu.bit_and(ku3(ku(3u32), ku(3u32), ku(3u32)))
+                    let bin = slot.sub(ku(1u32)).mul(ku(64u32)).add(l.x).add(l.y.mul(ku(4u32))).add(l.z.mul(ku(16u32)))
+                    let start = cells_b.u(bin)
+                    let end = cells_b.u(bin.add(ku(1u32)))
+                    let kn = graphics.shaders.begin_for(start, end, K_UNBOUNDED_ITERS)
+                        let pn_w = place_b.u4_at(kn)
+                        let pn_f = kcb_v3_divs(k_u3_to_v3(ku3(pn_w.x, pn_w.y, pn_w.z)), kf(K_FX))
+                        let dp = pn_f.sub(sc)
+                        let d2 = dp.dot(dp)
+                        graphics.shaders.continue_if(d2.ge(r_wick_sq))
+                        let s = kf(1.0f32).sub(d2.div(r_wick_sq))
+                        let fall = s.mul(s)
+                        let nb = wet_in_b.u4_at(kn)
+                        let nb_w = kcc_unpack_ws_wg(nb).x.mul(fall)
+                        let nb_s = kcc_unpack_ws_stain_amt(nb).mul(fall)
+                        graphics.shaders.begin_if(nb_w.gt(max_wet.get()))
+                            max_wet.set(nb_w)
+                        graphics.shaders.end_if()
+                        graphics.shaders.begin_if(nb_s.gt(max_stain.get()))
+                            max_stain.set(nb_s)
+                        graphics.shaders.end_if()
+                        graphics.shaders.begin_if(nb_s.gt(kf(0.05f32)))
+                            rgb_sum.set(rgb_sum.get().add(kcc_unpack_ws_rgb(nb).times(nb_s)))
+                            rgb_w.set(rgb_w.get().add(nb_s))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_for()
+                graphics.shaders.end_for()
+            graphics.shaders.end_for()
+        graphics.shaders.end_for()
+        let rate = wick.mul(cp.extra.w).mul(kf(4.0f32)).clamp(kf(0.0f32), kf(0.30f32))
+        let target_wet = max_wet.get().sub(kf(0.28f32)).max(kf(0.0f32)).mul(kf(0.58f32))
+        let target_stain = max_stain.get().sub(kf(0.24f32)).max(kf(0.0f32)).mul(kf(0.62f32))
+        let new_wet = k_sel_f(target_wet.gt(own_wg.x), own_wg.x.mix(target_wet, rate), own_wg.x)
+        let new_stain = graphics.shaders.local_f32(own_stain)
+        let new_rgb = LVec3.new(own_rgb)
+        let stain_cond = target_stain.gt(own_stain).and(rgb_w.get().gt(kf(1.0e-6f32)))
+        graphics.shaders.begin_if(stain_cond)
+            let nb_rgb = kcb_v3_divs(rgb_sum.get(), rgb_w.get())
+            let added = target_stain.sub(own_stain).mul(rate)
+            let blended = new_rgb.get().times(own_stain).add(nb_rgb.times(added))
+            new_rgb.set(kcb_v3_divs(blended, own_stain.add(added).max(kf(1.0e-6f32))))
+            new_stain.set(own_stain.add(added))
+        graphics.shaders.end_if()
+        wet.set_u4_at(i, kcc_pack_ws(new_wet, own_wg.y, new_stain.get(), new_rgb.get(), own_melt))
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}

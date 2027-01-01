@@ -1,0 +1,384 @@
+namespace ba_core.anim
+
+// Blender 5.3 value F-Modifiers (`fmodifier.cc`). Only stacks made entirely
+// of non-legacy Noise modifiers are decoded; any other stack leaves the
+// curve value as the keyframes produced it.
+//
+// Float widths follow `fcm_noise_evaluate` and `blender::noise` so the
+// result matches bit for bit.
+
+priv const afm_fmodifier_type_noise: i64 = 5i64
+priv const afm_fmodifier_flag_disabled: i32 = 1i32
+priv const afm_fmodifier_flag_muted: i32 = 8i32
+priv const afm_fmodifier_flag_rangerestrict: i32 = 16i32
+priv const afm_fmodifier_flag_useinfluence: i32 = 32i32
+
+priv const afm_hash_keys: [u32; 7] = [14u32, 11u32, 25u32, 16u32, 4u32, 14u32, 24u32]
+
+/// One `FModifier` of type Noise with its `FMod_Noise` settings.
+@derive(Copy, Show)
+pub struct Noise {
+    pub flag: i32 = 0i32
+    pub influence: f32 = 0.0f32
+    pub sfra: f32 = 0.0f32
+    pub efra: f32 = 0.0f32
+    pub blendin: f32 = 0.0f32
+    pub blendout: f32 = 0.0f32
+    pub size: f32 = 0.0f32
+    pub strength: f32 = 0.0f32
+    pub phase: f32 = 0.0f32
+    pub offset: f32 = 0.0f32
+    pub roughness: f32 = 0.0f32
+    pub lacunarity: f32 = 0.0f32
+    pub depth: i16 = 0i16
+    pub modification: i16 = 0i16
+}
+
+pub fn Noise.default() -> Noise {
+    return Noise {
+        flag: 0i32
+        influence: 0.0f32
+        sfra: 0.0f32
+        efra: 0.0f32
+        blendin: 0.0f32
+        blendout: 0.0f32
+        size: 0.0f32
+        strength: 0.0f32
+        phase: 0.0f32
+        offset: 0.0f32
+        roughness: 0.0f32
+        lacunarity: 0.0f32
+        depth: 0i16
+        modification: 0i16
+    }
+}
+
+/// Full Blender 5.3 F-Modifier stack for an F-Curve (Generator, FnGenerator,
+/// Envelope, Cycles, Noise including legacy, Limits, and Stepped).
+pub struct ModifierStack {
+    mods: DriverModifiers
+}
+
+/// Construct a modifier stack from non-legacy Noise modifiers.
+pub fn ModifierStack.from_noise(noise: Vec<Noise>) -> ModifierStack {
+    return ModifierStack { mods: DriverModifiers.from_noise(noise) }
+}
+
+/// Extract the underlying Noise list when every entry is a non-legacy Noise modifier.
+pub fn ModifierStack.as_noise(m: ModifierStack) -> Option<Vec<Noise>> {
+    return m.mods.as_noise()
+}
+
+/// Evaluate `curve` at `frame` with this modifier stack applied.
+pub fn ModifierStack.evaluate(
+    m: ModifierStack,
+    curve: ba_blend.FCurve,
+    frame: f32,
+) -> Result<f32, ba_core.Error> {
+    return m.mods.evaluate_fcurve(curve, frame)
+}
+
+/// F-Modifier stacks keyed by the address of their F-Curve block.
+pub struct Stacks {
+    pub map: Map<u64, ModifierStack>
+}
+
+pub fn Stacks.new() -> Stacks {
+    return Stacks { map: Map.new<u64, ModifierStack>() }
+}
+
+pub fn Stacks.len(s: Stacks) -> u64 {
+    return s.map.len()
+}
+
+pub fn Stacks.is_empty(s: Stacks) -> bool {
+    return s.map.is_empty()
+}
+
+pub fn Stacks.contains(s: Stacks, old: u64) -> bool {
+    return s.map.contains(old)
+}
+
+pub fn Stacks.insert(mut s: Stacks, old: u64, move stack: ModifierStack) {
+    s.map.insert(old, move stack)
+}
+
+pub fn Stacks.get_view(s: Stacks, old: u64) -> Option<view ModifierStack> from { s } {
+    return s.map.get_view(old)
+}
+
+/// Read the full F-Modifier stack of `curve` from `file`.
+pub fn modifier_stack(file: ba_blend.Blend, curve: ba_blend.FCurve) -> Option<ModifierStack> {
+    let v = match file.get(curve.old) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !v.ty_eq("FCurve") || v.int("array_index") != curve.array_index.to_i64() {
+        return .None
+    }
+    let mods = v.list("modifiers")
+    for m in mods {
+        if !m.ty_eq("FModifier") || m.follow("data") is .None {
+            return .None
+        }
+    }
+    match DriverModifiers.read(v) {
+        .Some(d) => return .Some(ModifierStack { mods: d })
+        .None => {}
+    }
+    match noise_stack(file, curve) {
+        .Some(ns) => return .Some(ModifierStack.from_noise(ns))
+        .None => return .None
+    }
+}
+
+/// The modifier stack of `curve` when every entry is a supported Noise.
+pub fn noise_stack(file: ba_blend.Blend, curve: ba_blend.FCurve) -> Option<Vec<Noise>> {
+    let v = match file.get(curve.old) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !v.ty_eq("FCurve") || v.int("array_index") != curve.array_index.to_i64() {
+        return .None
+    }
+    let stack = Vec.new<Noise>()
+    let mods = v.list("modifiers")
+    for modifier in mods {
+        if !modifier.ty_eq("FModifier") {
+            return .None
+        }
+        let data = match modifier.follow("data") {
+            .Some(d) => d
+            .None => return .None
+        }
+        if modifier.int("type") == 4i64 && data.ty_eq("FMod_Cycles") {
+            // CYCLES is handled in the time/offset pass; do not discard Noise.
+            continue
+        }
+        if modifier.int("type") != afm_fmodifier_type_noise
+            || !data.ty_eq("FMod_Noise")
+            || data.int("legacy_noise") != 0i64
+        {
+            return .None
+        }
+        let flag_i = match afm_try_i32(modifier.int("flag")) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let depth_i = match afm_try_i16(data.int("depth")) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let modification_i = match afm_try_i16(data.int("modification")) {
+            .Some(v) => v
+            .None => return .None
+        }
+        stack.push(Noise {
+            flag: flag_i
+            influence: modifier.float("influence")
+            sfra: modifier.float("sfra")
+            efra: modifier.float("efra")
+            blendin: modifier.float("blendin")
+            blendout: modifier.float("blendout")
+            size: data.float("size")
+            strength: data.float("strength")
+            phase: data.float("phase")
+            offset: data.float("offset")
+            roughness: data.float("roughness")
+            lacunarity: data.float("lacunarity")
+            depth: depth_i
+            modification: modification_i
+        })
+    }
+    if stack.len() == 0u64 {
+        return .None
+    }
+    return .Some(stack)
+}
+
+/// The supported stacks of every F-Curve in `actions`, all read from `file`.
+pub fn stacks(file: ba_blend.Blend, actions: [ba_blend.Action]) -> Stacks {
+    let st = Stacks.new()
+    for action in actions {
+        let curves = action.all_fcurves()
+        for curve in curves {
+            let old = curve.old
+            match modifier_stack(file, curve) {
+                .Some(ms) => st.insert(old, move ms)
+                .None => {}
+            }
+        }
+    }
+    return st
+}
+
+/// `evaluate_value_fmodifiers()` for a stack of Noise modifiers.
+pub fn evaluate_value(stack: [Noise], cvalue_in: f32, evaltime: f32) -> f32 {
+    let cvalue = cvalue_in
+    for m in stack {
+        if (m.flag & afm_fmodifier_flag_rangerestrict) != 0i32
+            && !(m.sfra <= evaltime && m.efra >= evaltime)
+        {
+            continue
+        }
+        if (m.flag & (afm_fmodifier_flag_disabled | afm_fmodifier_flag_muted)) != 0i32 {
+            continue
+        }
+        let nval = Noise.value(m, cvalue, evaltime)
+        let influence = afm_noise_influence(m, evaltime)
+        cvalue = influence * nval + (1.0f32 - influence) * cvalue
+    }
+    return cvalue
+}
+
+/// Value evaluation for one Noise modifier.
+pub fn Noise.value(n: Noise, cvalue: f32, evaltime: f32) -> f32 {
+    let scale = if n.size == 0.0f32 {
+        0.0f32
+    } else {
+        (1.0f64 / n.size.to_f64()).to_f32()
+    }
+    let noise = afm_perlin_fbm(
+        [(evaltime - n.offset) * scale + 0.618034f32, n.phase],
+        n.depth.to_f32(),
+        n.roughness,
+        n.lacunarity,
+    )
+    if n.modification == 1i16 {
+        return cvalue + noise * n.strength
+    }
+    if n.modification == 2i16 {
+        return cvalue - noise * n.strength
+    }
+    if n.modification == 3i16 {
+        return cvalue * noise * n.strength
+    }
+    return cvalue + (noise - 0.5f32) * n.strength
+}
+
+priv fn afm_noise_influence(n: Noise, evaltime: f32) -> f32 {
+    let influence = if (n.flag & afm_fmodifier_flag_useinfluence) != 0i32 {
+        n.influence
+    } else {
+        1.0f32
+    }
+    if (n.flag & afm_fmodifier_flag_rangerestrict) != 0i32 {
+        if evaltime < n.sfra || evaltime > n.efra {
+            return 0.0f32
+        }
+        if n.blendin != 0.0f32 && evaltime >= n.sfra && evaltime <= n.sfra + n.blendin {
+            let a = n.sfra
+            let b = n.sfra + n.blendin
+            return influence * (evaltime - a) / (b - a)
+        }
+        if n.blendout != 0.0f32 && evaltime <= n.efra && evaltime >= n.efra - n.blendout {
+            let a = n.efra
+            let b = n.efra - n.blendout
+            return influence * (evaltime - a) / (b - a)
+        }
+    }
+    return influence
+}
+
+priv fn afm_try_i32(v: i64) -> Option<i32> {
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .None
+    }
+    return .Some(v.to_i32())
+}
+
+priv fn afm_try_i16(v: i64) -> Option<i16> {
+    if v < -32768i64 || v > 32767i64 {
+        return .None
+    }
+    return .Some(v.to_i16())
+}
+
+@overflow(wrap)
+priv fn afm_hash(kx: u32, ky: u32) -> u32 {
+    let c = 0xdead_beefu32 + 21u32
+    let a = c + kx
+    let b = c + ky
+    let i = 0u64
+    while i < 7u64 {
+        let k = afm_hash_keys[i]
+        let rem = i % 3u64
+        if rem == 0u64 {
+            c = (c ^ b) - std.u32.rotate_left(b, k)
+        } else if rem == 1u64 {
+            a = (a ^ c) - std.u32.rotate_left(c, k)
+        } else {
+            b = (b ^ a) - std.u32.rotate_left(a, k)
+        }
+        i += 1u64
+    }
+    return c
+}
+
+priv fn afm_fade(t: f32) -> f32 {
+    let d = t.to_f64()
+    return ((t * t * t).to_f64() * (d * (d * 6.0f64 - 15.0f64) + 10.0f64)).to_f32()
+}
+
+priv fn afm_grad(hash: u32, x: f32, y: f32) -> f32 {
+    let h = hash & 7u32
+    let u = if h < 4u32 { x } else { y }
+    let v = if h < 4u32 { 2.0f32 * y } else { 2.0f32 * x }
+    let sign_u = if (h & 1u32) != 0u32 { -u } else { u }
+    let sign_v = if (h & 2u32) != 0u32 { -v } else { v }
+    return sign_u + sign_v
+}
+
+priv fn afm_perlin_corner(
+    ix: u32,
+    iy: u32,
+    fx: f32,
+    fy: f32,
+    dx: u32,
+    dy: u32,
+) -> f32 {
+    let h = afm_hash(ba_core.wrap_add_u32(ix, dx), ba_core.wrap_add_u32(iy, dy))
+    return afm_grad(h, fx - dx.to_f32(), fy - dy.to_f32())
+}
+
+priv fn afm_perlin_signed(p: [f32; 2]) -> f32 {
+    let x0 = p[0u64] % 100000.0f32
+        + if std.f32.abs(p[0u64]) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 }
+    let y0 = p[1u64] % 100000.0f32
+        + if std.f32.abs(p[1u64]) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 }
+    let xf = std.f32.floor(x0)
+    let yf = std.f32.floor(y0)
+    let ix = xf.to_i32().to_u32()
+    let iy = yf.to_i32().to_u32()
+    let fx = x0 - xf
+    let fy = y0 - yf
+    let u = afm_fade(fx)
+    let v = afm_fade(fy)
+    let u1 = (1.0f64 - u.to_f64()).to_f32()
+    let low = afm_perlin_corner(ix, iy, fx, fy, 0u32, 0u32) * u1
+        + afm_perlin_corner(ix, iy, fx, fy, 1u32, 0u32) * u
+    let high = afm_perlin_corner(ix, iy, fx, fy, 0u32, 1u32) * u1
+        + afm_perlin_corner(ix, iy, fx, fy, 1u32, 1u32) * u
+    return ((1.0f64 - v.to_f64()) * low.to_f64() + (v * high).to_f64()).to_f32() * 0.6616f32
+}
+
+/// `noise::perlin_fbm<float2>` with normalization.
+priv fn afm_perlin_fbm(p: [f32; 2], detail: f32, roughness: f32, lacunarity: f32) -> f32 {
+    let fscale = 1.0f32
+    let amp = 1.0f32
+    let maxamp = 0.0f32
+    let sum = 0.0f32
+    let detail_i = detail.to_i32()
+    let oct = 0i32
+    while oct <= detail_i {
+        let t = afm_perlin_signed([fscale * p[0u64], fscale * p[1u64]])
+        sum = sum + t * amp
+        maxamp = maxamp + amp
+        amp = amp * roughness
+        fscale = fscale * lacunarity
+        oct += 1i32
+    }
+    // `FMod_Noise::depth` is a short, so the fractional octave never runs.
+    // A negative depth runs no octave and divides zero by zero, as in Blender.
+    return 0.5f32 * sum / maxamp + 0.5f32
+}

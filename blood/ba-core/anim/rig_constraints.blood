@@ -1,0 +1,1469 @@
+/// Action, Locked Track, Limit Distance and Floor pose constraints, plus
+/// Stretch To (kind 15) and the planar IK specialization.
+///
+/// `ba_blend.Constraint` carries only the common fields for these kinds, so the
+/// binder reads their data blocks from the raw constraint. The solvers mirror
+/// `actcon_get_tarmat`/`actcon_evaluate`, `locktrack_evaluate`,
+/// `distlimit_evaluate`, `minmax_evaluate`, `stretchto_evaluate` and Blender's
+/// selectively damped least-squares planar step.
+namespace ba_core.anim
+
+/// Blender constraint type code for Action.
+pub const RIG_CONSTRAINT_ACTION: i32 = 12i32
+/// Blender constraint type code for Locked Track.
+pub const RIG_CONSTRAINT_LOCKED_TRACK: i32 = 13i32
+/// Blender constraint type code for Limit Distance.
+pub const RIG_CONSTRAINT_LIMIT_DISTANCE: i32 = 14i32
+/// Blender constraint type code for Floor.
+pub const RIG_CONSTRAINT_FLOOR: i32 = 16i32
+/// Blender constraint type code for Stretch To.
+pub const STRETCH_TO_KIND: i32 = 15i32
+
+priv const arc_ACTCON_BONE_USE_OBJECT_ACTION: i32 = 1i32
+priv const arc_ACTCON_USE_EVAL_TIME: i32 = 2i32
+priv const arc_ACTCON_MIX_AFTER_FULL: i32 = 0i32
+priv const arc_ACTCON_MIX_AFTER: i32 = 1i32
+priv const arc_ACTCON_MIX_BEFORE: i32 = 2i32
+priv const arc_ACTCON_MIX_BEFORE_FULL: i32 = 3i32
+priv const arc_ACTCON_MIX_AFTER_SPLIT: i32 = 4i32
+priv const arc_ACTCON_MIX_BEFORE_SPLIT: i32 = 5i32
+priv const arc_ACTCON_MIX_REPLACE: i32 = 6i32
+
+priv const arc_MINMAX_USEROT: i32 = 4i32
+
+priv const arc_LIMITDIST_USESOFT: i32 = 1i32
+priv const arc_LIMITDIST_INSIDE: i32 = 0i32
+priv const arc_LIMITDIST_OUTSIDE: i32 = 1i32
+
+priv const arc_FCURVE_MUTED: i32 = 16i32
+priv const arc_FCURVE_DISABLED: i32 = 1024i32
+priv const arc_AGRP_MUTED: i64 = 16i64
+priv const arc_FCURVE_MOD_OFF: i64 = 64i64
+
+priv const arc_STRETCHTOCON_USE_BULGE_MIN: i32 = 1i32
+priv const arc_STRETCHTOCON_USE_BULGE_MAX: i32 = 2i32
+
+priv const arc_VOLUME_XZ: i32 = 0i32
+priv const arc_VOLUME_X: i32 = 1i32
+priv const arc_VOLUME_Z: i32 = 2i32
+priv const arc_NO_VOLUME: i32 = 3i32
+
+priv const arc_PLANE_X: i32 = 0i32
+priv const arc_SWING_Y: i32 = 1i32
+priv const arc_PLANE_Z: i32 = 2i32
+
+priv const arc_TRACK_Y: i32 = 1i32
+
+priv const arc_FRAC_PI_4: f64 = 0.7853981633974483f64
+
+@derive(Copy)
+pub struct RigConstraintActionData {
+    /// Target channel: 0..=2 rotation, 10..=12 scale, 20..=22 location.
+    pub channel: i32 = 0i32
+    pub start: i32 = 0i32
+    pub end: i32 = 0i32
+    pub min: f32 = 0.0f32
+    pub max: f32 = 0.0f32
+    pub flag: i32 = 0i32
+    pub mix_mode: i32 = 0i32
+    pub eval_time: f32 = 0.0f32
+    pub action: Option<u64> = .None
+    pub slot: i32 = 0i32
+    /// The owner's channel group is muted or holds no curve, so the
+    /// action leaves the channel at rest.
+    pub muted: bool = false
+}
+
+/// Alias for `rig_constraint_decode_pose`.
+pub fn decode_rig_constraint_pose(
+    owner: ba_blend.Value,
+    pose: ba_blend.Pose,
+    action: ba_blend.Value -> Result<ba_blend.Value, ba_core.Error>,
+    mut actions: Vec<ba_blend.Action>,
+) -> Result<Vec<Vec<Option<RigConstraintDecoded>>>, ba_core.Error> {
+    rig_constraint_decode_pose(owner, pose, action, mut actions)
+}
+
+/// Type-specific constraint fields.
+pub enum RigConstraintData {
+    Action(RigConstraintActionData)
+    LockedTrack { track: i32, lock: i32 }
+    LimitDistance { distance: f32, soft: f32, flag: i32, mode: i32 }
+    Floor { axis: i32, offset: f32, flag: i32 }
+}
+
+/// One decoded constraint in pose-channel order.
+pub struct RigConstraintDecoded {
+    /// Serialized target Object address from the data block's `tar`.
+    pub target: u64 = 0u64
+    /// Target bone or vertex group name.
+    pub subtarget: str = ""
+    pub data: RigConstraintData
+}
+
+/// The pose channel an Action constraint evaluates its action for.
+pub struct RigConstraintOwner {
+    pub name: str = ""
+    pub rotation_mode: i32 = 0i32
+    /// `BONE_CONNECTED`: the action cannot move the bone.
+    pub connected: bool = false
+}
+
+pub fn RigConstraintOwner.dummy() -> RigConstraintOwner {
+    RigConstraintOwner { name: "", rotation_mode: 1i32, connected: false }
+}
+
+/// Type-specific fields of `bStretchToConstraint`.
+@derive(Copy)
+pub struct StretchTo {
+    pub flag: i32 = 0i32
+    pub volmode: i32 = 0i32
+    pub plane: i32 = 1i32
+    pub orglength: f32 = 0.0f32
+    pub bulge: f32 = 1.0f32
+    pub bulge_min: f32 = 1.0f32
+    pub bulge_max: f32 = 1.0f32
+    pub bulge_smooth: f32 = 0.0f32
+}
+
+pub fn StretchTo.default() -> StretchTo {
+    StretchTo {}
+}
+
+/// One decoded Stretch To constraint in pose-channel order.
+pub struct StretchToDecoded {
+    /// Serialized target Object address from `bStretchToConstraint.tar`.
+    pub target: u64 = 0u64
+    /// Target bone or object name.
+    pub subtarget: str = ""
+    pub stretch: StretchTo = StretchTo {}
+}
+
+priv fn arc_float(data: ba_blend.Value, name: str) -> Result<f32, ba_core.Error> {
+    ba_core.ensure(data.field(name).is_some(), "missing constraint field ${name}")?
+    let value = data.float(name)
+    ba_core.ensure(std.f32.is_finite(value), "non-finite constraint field ${name}")?
+    .Ok(value)
+}
+
+priv fn arc_int(data: ba_blend.Value, name: str) -> Result<i32, ba_core.Error> {
+    ba_core.ensure(data.field(name).is_some(), "missing constraint field ${name}")?
+    let value = data.int(name)
+    ba_core.ensure(
+        value >= -2147483648i64 && value <= 2147483647i64,
+        "invalid constraint field ${name}",
+    )?
+    .Ok(value.to_i32())
+}
+
+priv fn arc_int_default(data: ba_blend.Value, name: str, fallback: i32) -> i32 {
+    let .Some(_) = data.field(name) else {
+        return fallback
+    }
+    let value = data.int(name)
+    if value < -2147483648i64 || value > 2147483647i64 {
+        return fallback
+    }
+    value.to_i32()
+}
+
+priv fn arc_wanted(c: ba_blend.Constraint) -> bool {
+    let kind_ok = c.kind == RIG_CONSTRAINT_ACTION
+        || c.kind == RIG_CONSTRAINT_LOCKED_TRACK
+        || c.kind == RIG_CONSTRAINT_LIMIT_DISTANCE
+        || c.kind == RIG_CONSTRAINT_FLOOR
+    return kind_ok && c.flags & (4i32 | 512i32) == 0i32
+}
+
+priv fn arc_action_source(
+    action: ba_blend.Value -> Result<ba_blend.Value, ba_core.Error>,
+    raw_source: ba_blend.Value,
+    slot: i32,
+    group: str,
+    mut actions: Vec<ba_blend.Action>,
+    mut sources: Vec<ba_core.U64Pair>,
+) -> Result<(Option<u64>, bool), ba_core.Error> {
+    let source_result = action(raw_source)
+    let source = match source_result {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error.clone()),
+    }
+    let key = ba_core.U64Pair { a: source.old, b: source.block_start() }
+    let found: Option<u64> = .None
+    let si = 0u64
+    while si < sources.len() {
+        if sources[si].a == key.a && sources[si].b == key.b {
+            found = .Some(si)
+            break
+        }
+        si += 1u64
+    }
+    if found is .Some(sidx) {
+        let muted = arc_group_muted(source, actions[sidx], slot, group)?
+        return .Ok((.Some(sidx), muted))
+    }
+    sources.push(key)
+    let .Some(decoded) = ba_blend.rig_action(source) else {
+        return ba_core.bail("expected constraint action")
+    }
+    let all_fcurves = decoded.all_fcurves()
+    let fi = 0u64
+    while fi < all_fcurves.len() {
+        let .Some(curve_view) = all_fcurves.get_view(fi) else {
+            return ba_core.bail("missing action fcurve")
+        }
+        ba_core.ensure(
+            arc_unmodified(source, curve_view),
+            "unsupported Action constraint F-Modifier",
+        )?
+        fi += 1u64
+    }
+    let new_index = actions.len()
+    actions.push(decoded)
+    let muted = arc_group_muted(source, actions[new_index], slot, group)?
+    .Ok((.Some(new_index), muted))
+}
+
+/// Decode the constraints of a pose that this module evaluates, aligned with
+/// `pose.channels` and each channel's constraint list. `action` maps the raw
+/// `bActionConstraint.act` value to the action datablock it stands for.
+/// Actions are appended to `actions` once each.
+pub fn rig_constraint_decode_pose(
+    owner: ba_blend.Value,
+    pose: ba_blend.Pose,
+    action: ba_blend.Value -> Result<ba_blend.Value, ba_core.Error>,
+    mut actions: Vec<ba_blend.Action>,
+) -> Result<Vec<Vec<Option<RigConstraintDecoded>>>, ba_core.Error> {
+    let any = false
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        let .Some(ch) = pose.channels.get_view(ci) else {
+            return ba_core.bail("missing pose channel")
+        }
+        let ki = 0u64
+        while ki < ch.constraints.len() {
+            let .Some(cv) = ch.constraints.get_view(ki) else {
+                return ba_core.bail("missing pose constraint")
+            }
+            let c = cv.clone()
+            if arc_wanted(c) {
+                any = true
+            }
+            ki += 1u64
+        }
+        ci += 1u64
+    }
+    if !any {
+        return .Ok(Vec.new<Vec<Option<RigConstraintDecoded>>>())
+    }
+    let .Some(pose_raw) = owner.follow("pose") else {
+        return ba_core.bail("missing pose block for constraint decoding")
+    }
+    ba_core.ensure(pose_raw.ty == "bPose", "not a pose block")?
+    let raw_channels = pose_raw.list("chanbase")
+    ba_core.ensure(raw_channels.len() == pose.channels.len(), "pose channel list mismatch")?
+    let sources: Vec<ba_core.U64Pair> = Vec.new<ba_core.U64Pair>()
+    let out: Vec<Vec<Option<RigConstraintDecoded>>> = Vec.with_capacity(pose.channels.len())
+    let ci2 = 0u64
+    while ci2 < raw_channels.len() {
+        let raw_channel = raw_channels[ci2]
+        let .Some(ch) = pose.channels.get_view(ci2) else {
+            return ba_core.bail("missing pose channel")
+        }
+        ba_core.ensure(raw_channel.string("name") == ch.name, "pose channel order mismatch")?
+        let raw_constraints = raw_channel.list("constraints")
+        ba_core.ensure(
+            raw_constraints.len() == ch.constraints.len(),
+            "constraint list mismatch for ${ch.name}",
+        )?
+        let row: Vec<Option<RigConstraintDecoded>> = Vec.with_capacity(ch.constraints.len())
+        let j = 0u64
+        while j < raw_constraints.len() {
+            let .Some(c_view) = ch.constraints.get_view(j) else {
+                return ba_core.bail("missing pose constraint")
+            }
+            let c = c_view.clone()
+            let raw = raw_constraints[j]
+            if !arc_wanted(c) {
+                row.push(.None)
+                j += 1u64
+                continue
+            }
+            let data_opt = raw.follow("data")
+            let .Some(data) = data_opt else {
+                return ba_core.bail("missing constraint data")
+            }
+            let expected = if c.kind == RIG_CONSTRAINT_ACTION {
+                "bActionConstraint"
+            } else if c.kind == RIG_CONSTRAINT_LOCKED_TRACK {
+                "bLockTrackConstraint"
+            } else if c.kind == RIG_CONSTRAINT_LIMIT_DISTANCE {
+                "bDistLimitConstraint"
+            } else {
+                "bMinMaxConstraint"
+            }
+            ba_core.ensure(data.ty == expected, "wrong constraint data type")?
+            ba_core.ensure(
+                data.field("tar").is_some() && data.field("subtarget").is_some(),
+                "missing constraint target",
+            )?
+            let decoded_data = if c.kind == RIG_CONSTRAINT_ACTION {
+                let slot = arc_int_default(data, "action_slot_handle", 0i32)
+                let muted = false
+                let index_opt: Option<u64> = .None
+                let act_ptr = data.ptr("act")
+                if act_ptr != 0u64 {
+                    let file = data.file
+                    let action_opt = file.get(act_ptr)
+                    let .Some(raw_source) = action_opt else {
+                        return ba_core.bail("missing constraint action")
+                    }
+                    let (found_index, found_muted) = arc_action_source(
+                        action,
+                        raw_source,
+                        slot,
+                        ch.name,
+                        mut actions,
+                        mut sources,
+                    )?
+                    muted = found_muted
+                    index_opt = found_index
+                }
+                RigConstraintData.Action(RigConstraintActionData {
+                    channel: arc_int(data, "type")?,
+                    start: arc_int(data, "start")?,
+                    end: arc_int(data, "end")?,
+                    min: arc_float(data, "min")?,
+                    max: arc_float(data, "max")?,
+                    flag: arc_int(data, "flag")?,
+                    mix_mode: arc_int_default(data, "mix_mode", 0i32),
+                    eval_time: arc_float_default(data, "eval_time", 0.0f32),
+                    action: index_opt,
+                    slot: slot,
+                    muted: muted,
+                })
+            } else if c.kind == RIG_CONSTRAINT_LOCKED_TRACK {
+                RigConstraintData.LockedTrack {
+                    track: arc_int(data, "trackflag")?,
+                    lock: arc_int(data, "lockflag")?,
+                }
+            } else if c.kind == RIG_CONSTRAINT_LIMIT_DISTANCE {
+                RigConstraintData.LimitDistance {
+                    distance: arc_float(data, "dist")?,
+                    soft: arc_float(data, "soft")?,
+                    flag: arc_int(data, "flag")?,
+                    mode: arc_int(data, "mode")?,
+                }
+            } else {
+                RigConstraintData.Floor {
+                    axis: arc_int(data, "minmaxflag")?,
+                    offset: arc_float(data, "offset")?,
+                    flag: arc_int(data, "flag")?,
+                }
+            }
+            row.push(.Some(RigConstraintDecoded {
+                target: data.ptr("tar"),
+                subtarget: data.string("subtarget").clone(),
+                data: decoded_data,
+            }))
+            j += 1u64
+        }
+        out.push(row)
+        ci2 += 1u64
+    }
+    ba_core.ensure(actions.len() >= sources.len(), "constraint action list mismatch")?
+    .Ok(out)
+}
+
+priv fn arc_float_default(data: ba_blend.Value, name: str, fallback: f32) -> f32 {
+    let .Some(_) = data.field(name) else {
+        return fallback
+    }
+    let value = data.float(name)
+    if !std.f32.is_finite(value) {
+        return fallback
+    }
+    value
+}
+
+/// Whether Blender evaluates `curve` of the action `source` from its keys
+/// alone: it has no F-Modifier, or the curve switches its modifiers off.
+priv fn arc_unmodified(source: ba_blend.Value, curve: ba_blend.FCurve) -> bool {
+    let .Some(raw) = source.file.get(curve.old) else {
+        return false
+    }
+    if !(raw.ty == "FCurve" && raw.int("array_index") == curve.array_index.to_i64()) {
+        return false
+    }
+    if raw.int("flag") & arc_FCURVE_MOD_OFF != 0i64 {
+        return true
+    }
+    raw.list("modifiers").is_empty()
+}
+
+priv fn arc_group_raw(source: ba_blend.Value, old: u64) -> Result<ba_blend.Value, ba_core.Error> {
+    let .Some(raw) = source.file.get(old) else {
+        return ba_core.bail("missing channel group of a constraint action")
+    }
+    ba_core.ensure(raw.ty == "bActionGroup", "missing channel group of a constraint action")?
+    .Ok(raw)
+}
+
+priv fn arc_group_is_muted(raw: ba_blend.Value) -> bool {
+    raw.int("flag") & arc_AGRP_MUTED != 0i64
+}
+
+/// Whether `what_does_obaction` evaluates nothing for the channel group
+/// `group`: the group is muted or empty. Without such a group the action
+/// runs through the whole animation system; that is only the plain curve
+/// list of `arc_curves` for one unbounded strip without muted or disabled
+/// channels, and anything else is declined.
+priv fn arc_group_muted(
+    source: ba_blend.Value,
+    action: ba_blend.Action,
+    slot: i32,
+    group: str,
+) -> Result<bool, ba_core.Error> {
+    if action.layers.is_empty() {
+        return .Ok(false)
+    }
+    ba_core.ensure(action.layers.len() == 1u64, "unsupported layered constraint action")?
+    let .Some(layer) = action.layers.get_view(0u64) else {
+        return ba_core.bail("unsupported layered constraint action")
+    }
+    ba_core.ensure(layer.strips.len() == 1u64, "unsupported layered constraint action")?
+    let .Some(strip) = layer.strips.get_view(0u64) else {
+        return ba_core.bail("unsupported layered constraint action")
+    }
+    ba_core.ensure(strip.strip_type == 0i8, "unsupported layered constraint action")?
+    let bag_index: Option<u64> = .None
+    let bi = 0u64
+    while bi < strip.channelbags.len() {
+        let .Some(bag) = strip.channelbags.get_view(bi) else {
+            return ba_core.bail("missing channel bag")
+        }
+        if bag.slot_handle == slot && slot != 0i32 {
+            bag_index = .Some(bi)
+            break
+        }
+        bi += 1u64
+    }
+    let .Some(bix) = bag_index else {
+        return .Ok(false)
+    }
+    let .Some(bag) = strip.channelbags.get_view(bix) else {
+        return ba_core.bail("missing channel bag")
+    }
+    let gcount = 0u64
+    let g_old = 0u64
+    let g_len = 0i32
+    for g in bag.groups {
+        if g.name == group {
+            if gcount == 0u64 {
+                g_old = g.old
+                g_len = g.fcurve_range_length
+            }
+            gcount += 1u64
+        }
+    }
+    if gcount == 1u64 {
+        let raw = arc_group_raw(source, g_old)?
+        return .Ok(arc_group_is_muted(raw) || g_len <= 0i32)
+    }
+    if gcount == 0u64 {
+        ba_core.ensure(
+            strip.frame_start == std.f32.NEG_INFINITY
+                && strip.frame_end == std.f32.INFINITY
+                && strip.frame_offset == 0.0f32
+                && layer.influence == 1.0f32,
+            "unsupported layered constraint action",
+        )?
+        for g in bag.groups {
+            let raw = arc_group_raw(source, g.old)?
+            ba_core.ensure(
+                !arc_group_is_muted(raw),
+                "unsupported muted channels in a constraint action",
+            )?
+        }
+        for fc in bag.fcurves {
+            ba_core.ensure(
+                fc.flag & arc_FCURVE_DISABLED == 0i32,
+                "unsupported muted channels in a constraint action",
+            )?
+        }
+        return .Ok(false)
+    }
+    ba_core.bail("ambiguous channel group in a constraint action")
+}
+
+/// F-Curves `what_does_obaction` evaluates for a pose channel: its channel
+/// group in the slot's channel bag, or every curve of the slot without one.
+priv fn arc_curves(action: ba_blend.Action, slot: i32, group: str) -> Vec<ba_blend.FCurve> {
+    let out: Vec<ba_blend.FCurve> = Vec.new<ba_blend.FCurve>()
+    if slot == 0i32 {
+        return out
+    }
+    for layer in action.layers {
+        for strip in layer.strips {
+            if strip.strip_type == 0i8 {
+                for bag in strip.channelbags {
+                    if bag.slot_handle == slot {
+                        for g in bag.groups {
+                            if g.name == group {
+                                let start = if g.fcurve_range_start < 0i32 {
+                                    std.u64.MAX
+                                } else {
+                                    g.fcurve_range_start.to_u64()
+                                }
+                                let length = if g.fcurve_range_length < 0i32 {
+                                    0u64
+                                } else {
+                                    g.fcurve_range_length.to_u64()
+                                }
+                                let total = bag.fcurves.len()
+                                if start < total {
+                                    let avail = total - start
+                                    let take = if length > avail { avail } else { length }
+                                    let k = 0u64
+                                    while k < take {
+                                        let .Some(fc) = bag.fcurves.get_view(start + k) else {
+                                            return out
+                                        }
+                                        out.push(fc.to_owned())
+                                        k += 1u64
+                                    }
+                                }
+                                return out
+                            }
+                        }
+                        for fc in bag.fcurves {
+                            out.push(fc.clone())
+                        }
+                        return out
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The owner's channel matrix after evaluating `action` at `time` on a pose
+/// that holds nothing but a fresh channel of the same name.
+pub fn rig_constraint_action_matrix(
+    action: ba_blend.Action,
+    slot: i32,
+    owner: RigConstraintOwner,
+    time: f32,
+) -> Result<math.Mat4, ba_core.Error> {
+    let curves = arc_curves(action, slot, owner.name)
+    arc_channel_matrix(curves, owner, time)
+}
+
+priv fn arc_parse_named_ok(path: str, head: str) -> Option<(str, str)> {
+    match parse_named(path, head) {
+        .Ok(v) => v,
+        .Err(_e) => .None,
+    }
+}
+
+priv struct arc_ChannelValue {
+    priv path: str
+    priv index: i32
+    priv value: f32
+}
+
+priv fn arc_channel_matrix(
+    curves: Vec<ba_blend.FCurve>,
+    owner: RigConstraintOwner,
+    time: f32,
+) -> Result<math.Mat4, ba_core.Error> {
+    let values: Vec<arc_ChannelValue> = Vec.new<arc_ChannelValue>()
+    for curve in curves {
+        if curve.flag & arc_FCURVE_MUTED != 0i32 || curve.keyframes.is_empty() {
+            continue
+        }
+        let .Some(pair) = arc_parse_named_ok(curve.rna_path, "pose.bones") else {
+            continue
+        }
+        if pair.0 != owner.name {
+            continue
+        }
+        let rest = pair.1
+        if !std.text.starts_with(rest, ".") {
+            continue
+        }
+        let property = rest[1u64..rest.len()].clone()
+        let value = fcurve_evaluate(curve, time)?
+        let found = false
+        let vi = 0u64
+        while vi < values.len() {
+            if values[vi].path == property && values[vi].index == curve.array_index {
+                values[vi].value = value
+                found = true
+                break
+            }
+            vi += 1u64
+        }
+        if !found {
+            values.push(arc_ChannelValue {
+                path: property,
+                index: curve.array_index,
+                value: value,
+            })
+        }
+    }
+    let channel = Transform {
+        axis: math.Vec3.Y,
+        rotation_mode: owner.rotation_mode,
+    }
+    for entry in values {
+        let _applied = apply_transform(mut channel, entry.path, entry.index, entry.value)?
+    }
+    let matrix = channel.matrix()?
+    if owner.connected {
+        matrix.w_axis = math.Vec4.W
+    }
+    .Ok(matrix)
+}
+
+pub fn RigConstraintActionData.time(d: RigConstraintActionData, target: Option<math.Mat4>) -> f32 {
+    let s = 0.0f32
+    if d.flag & arc_ACTCON_USE_EVAL_TIME != 0i32 {
+        s = d.eval_time
+    } else {
+        let tmat = match target {
+            .Some(v) => v,
+            .None => math.Mat4.IDENTITY,
+        }
+        let vector = math.Vec3.ZERO
+        let axis = 0i32
+        if d.channel < 10i32 {
+            let euler = acn_mat4_to_eul_ordered(tmat, 1i32)
+            let degrees = 180.0f32 / std.f32.PI
+            vector = math.Vec3.new(euler[0] * degrees, euler[1] * degrees, euler[2] * degrees)
+            axis = d.channel
+        } else if d.channel < 20i32 {
+            vector = acn_mat4_to_size(tmat)
+            axis = d.channel - 10i32
+        } else {
+            vector = tmat.w_axis.truncate()
+            axis = d.channel - 20i32
+        }
+        let range = d.max - d.min
+        if range == 0.0f32 || !(axis >= 0i32 && axis <= 2i32) {
+            s = 0.0f32
+        } else {
+            s = (acn_axis(vector, axis.to_u64()) - d.min) / range
+        }
+    }
+    s = std.f32.clamp(s, 0.0f32, 1.0f32)
+    s * ba_core.wrap_sub_i32(d.end, d.start).to_f32() + d.start.to_f32()
+}
+
+priv fn arc_action_data_evaluate(
+    d: RigConstraintActionData,
+    actions: [ba_blend.Action],
+    bone: RigConstraintOwner,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> Result<math.Mat4, ba_core.Error> {
+    let timed = d.flag & arc_ACTCON_USE_EVAL_TIME != 0i32
+    if target is .None && !timed {
+        return .Ok(owner)
+    }
+    let matrix = math.Mat4.IDENTITY
+    if d.action is .Some(index) {
+        ba_core.ensure(
+            d.flag & arc_ACTCON_BONE_USE_OBJECT_ACTION == 0i32,
+            "unsupported Action constraint object action",
+        )?
+        ba_core.ensure(index < actions.len(), "missing constraint action")?
+        if d.muted {
+            matrix = arc_channel_matrix(Vec.new<ba_blend.FCurve>(), bone, 0.0f32)?
+        } else {
+            let t = RigConstraintActionData.time(d, target)
+            matrix = rig_constraint_action_matrix(actions[index], d.slot, bone, t)?
+        }
+    }
+    let mixed = if d.mix_mode == arc_ACTCON_MIX_REPLACE {
+        matrix
+    } else if d.mix_mode == arc_ACTCON_MIX_BEFORE_FULL {
+        matrix.mul(owner)
+    } else if d.mix_mode == arc_ACTCON_MIX_AFTER_FULL {
+        owner.mul(matrix)
+    } else if d.mix_mode == arc_ACTCON_MIX_BEFORE {
+        acn_mul_aligned_scale(matrix, owner)
+    } else if d.mix_mode == arc_ACTCON_MIX_AFTER {
+        acn_mul_aligned_scale(owner, matrix)
+    } else if d.mix_mode == arc_ACTCON_MIX_BEFORE_SPLIT {
+        acn_mul_split_channels(matrix, owner)
+    } else if d.mix_mode == arc_ACTCON_MIX_AFTER_SPLIT {
+        acn_mul_split_channels(owner, matrix)
+    } else {
+        return ba_core.bail("invalid Action constraint mix mode ${d.mix_mode}")
+    }
+    .Ok(mixed)
+}
+
+priv fn arc_normalized(v: math.Vec3) -> math.Vec3 {
+    let d = v.dot(v)
+    if d > 1.0e-35f32 {
+        v.div(math.Vec3.splat(std.f32.sqrt(d)))
+    } else {
+        math.Vec3.ZERO
+    }
+}
+
+priv fn arc_invert_m3(m: math.Mat3) -> math.Mat3 {
+    let m00 = m.x_axis.x
+    let m01 = m.x_axis.y
+    let m02 = m.x_axis.z
+    let m10 = m.y_axis.x
+    let m11 = m.y_axis.y
+    let m12 = m.y_axis.z
+    let m20 = m.z_axis.x
+    let m21 = m.z_axis.y
+    let m22 = m.z_axis.z
+    let adjoint = [
+        m11 * m22 - m12 * m21,
+        -m01 * m22 + m02 * m21,
+        m01 * m12 - m02 * m11,
+        -m10 * m22 + m12 * m20,
+        m00 * m22 - m02 * m20,
+        -m00 * m12 + m02 * m10,
+        m10 * m21 - m11 * m20,
+        -m00 * m21 + m01 * m20,
+        m00 * m11 - m01 * m10,
+    ]
+    let det = m00 * (m11 * m22 - m12 * m21) - m10 * (m01 * m22 - m02 * m21)
+        + m20 * (m01 * m12 - m02 * m11)
+    if det == 0.0f32 {
+        return math.Mat3.from_cols(
+            math.Vec3.new(adjoint[0], adjoint[1], adjoint[2]),
+            math.Vec3.new(adjoint[3], adjoint[4], adjoint[5]),
+            math.Vec3.new(adjoint[6], adjoint[7], adjoint[8]),
+        )
+    }
+    let inv_det = 1.0f32 / det
+    math.Mat3.from_cols(
+        math.Vec3.new(adjoint[0] * inv_det, adjoint[1] * inv_det, adjoint[2] * inv_det),
+        math.Vec3.new(adjoint[3] * inv_det, adjoint[4] * inv_det, adjoint[5] * inv_det),
+        math.Vec3.new(adjoint[6] * inv_det, adjoint[7] * inv_det, adjoint[8] * inv_det),
+    )
+}
+
+priv fn arc_locked_track(track: i32, lock: i32, owner: math.Mat4, target: math.Mat4) -> math.Mat4 {
+    let vector = target.w_axis.truncate().sub(owner.w_axis.truncate())
+    let axes = [
+        owner.x_axis.truncate(),
+        owner.y_axis.truncate(),
+        owner.z_axis.truncate(),
+    ]
+    let total = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    if lock >= 0i32 && lock < 3i32 && track >= 0i32 && track < 6i32 && track % 3i32 != lock {
+        let lock_u = lock.to_u64()
+        let tracked_u = (track % 3i32).to_u64()
+        let fixed = axes[lock_u]
+        let projected = fixed.scale(vector.dot(fixed) / fixed.dot(fixed))
+        total[tracked_u] = arc_normalized(vector.sub(projected))
+        if track >= 3i32 {
+            total[tracked_u] = total[tracked_u].neg()
+        }
+        total[lock_u] = arc_normalized(fixed)
+        let third = (3i32 - lock - track % 3i32).to_u64()
+        let n1 = total[(third + 1u64) % 3u64]
+        let n2 = total[(third + 2u64) % 3u64]
+        total[third] = n1.cross(n2)
+    }
+    let basis = math.Mat3.from_cols(
+        arc_normalized(axes[0]),
+        arc_normalized(axes[1]),
+        arc_normalized(axes[2]),
+    )
+    let rotation = math.Mat3.from_cols(total[0], total[1], total[2]).mul(arc_invert_m3(basis))
+    if rotation.determinant() == 0.0f32 {
+        rotation = math.Mat3.IDENTITY
+    }
+    let rotated = rotation.mul(acn_mat3_of(owner))
+    math.Mat4.from_cols(
+        rotated.x_axis.extend(owner.x_axis.w),
+        rotated.y_axis.extend(owner.y_axis.w),
+        rotated.z_axis.extend(owner.z_axis.w),
+        owner.w_axis,
+    )
+}
+
+priv fn arc_limit_distance(
+    distance: f32,
+    soft: f32,
+    flag: i32,
+    mode: i32,
+    owner: math.Mat4,
+    target: math.Mat4,
+) -> math.Mat4 {
+    let own = owner.w_axis.truncate()
+    let tar = target.w_axis.truncate()
+    let delta = own.sub(tar)
+    let dist = std.f32.sqrt(delta.dot(delta))
+    let radius = if distance == 0.0f32 { dist } else { distance }
+    let factor = 1.0f32
+    let clamp = false
+    if mode == arc_LIMITDIST_OUTSIDE {
+        if dist <= radius {
+            clamp = true
+            if dist != 0.0f32 {
+                factor = radius / dist
+            }
+        }
+    } else if mode == arc_LIMITDIST_INSIDE {
+        if dist >= radius {
+            clamp = true
+            if dist != 0.0f32 {
+                factor = radius / dist
+            }
+        } else if flag & arc_LIMITDIST_USESOFT != 0i32 && dist >= radius - soft {
+            factor = soft * (1.0f32 - std.f32.exp(-(dist - radius) / soft)) + radius
+            if dist != 0.0f32 {
+                factor /= dist
+            }
+            clamp = true
+        }
+    } else if std.f32.abs(dist - radius) >= std.f32.EPSILON {
+        clamp = true
+        if dist != 0.0f32 {
+            factor = radius / dist
+        }
+    }
+    if !clamp {
+        return owner
+    }
+    let location = tar.scale(1.0f32 - factor).add(own.scale(factor))
+    math.Mat4.from_cols(
+        owner.x_axis,
+        owner.y_axis,
+        owner.z_axis,
+        location.extend(owner.w_axis.w),
+    )
+}
+
+priv fn arc_floor(
+    axis: i32,
+    offset: f32,
+    flag: i32,
+    owner: math.Mat4,
+    target: math.Mat4,
+) -> Result<math.Mat4, ba_core.Error> {
+    if !(axis >= 0i32 && axis < 6i32) {
+        return .Ok(owner)
+    }
+    let rotated = flag & arc_MINMAX_USEROT != 0i32
+    let obmat = owner
+    let tarmat = math.Mat4.IDENTITY
+    if rotated {
+        ba_core.ensure(
+            std.f32.abs(target.determinant()) > 1.0e-20f32,
+            "singular Floor constraint target",
+        )?
+        let .Some(target_inv) = target.try_inverse() else {
+            return ba_core.bail("singular Floor constraint target")
+        }
+        obmat = target_inv.mul(owner)
+    } else {
+        obmat = owner
+        tarmat = target
+    }
+    let index = (axis % 3i32).to_u64()
+    let value1 = 0.0f32
+    let value2 = 0.0f32
+    if axis < 3i32 {
+        value1 = acn_vec4_get(tarmat.w_axis, index)
+        value2 = acn_vec4_get(obmat.w_axis, index) - offset
+    } else {
+        value1 = acn_vec4_get(obmat.w_axis, index) - offset
+        value2 = acn_vec4_get(tarmat.w_axis, index)
+    }
+    if value1 <= value2 {
+        return .Ok(owner)
+    }
+    let new_w = acn_vec4_set(
+        obmat.w_axis,
+        index,
+        acn_vec4_get(tarmat.w_axis, index) + offset,
+    )
+    obmat = math.Mat4.from_cols(obmat.x_axis, obmat.y_axis, obmat.z_axis, new_w)
+    if rotated {
+        return .Ok(target.mul(obmat))
+    }
+    .Ok(math.Mat4.from_cols(
+        owner.x_axis,
+        owner.y_axis,
+        owner.z_axis,
+        obmat.w_axis,
+    ))
+}
+
+/// Evaluate `data` on `owner` and `target`, both already in the constraint's
+/// owner and target space. Without a target the owner is returned.
+pub fn RigConstraintData.evaluate(
+    d: RigConstraintData,
+    actions: [ba_blend.Action],
+    bone: RigConstraintOwner,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> Result<math.Mat4, ba_core.Error> {
+    solve_rig_constraint(d, actions, bone, owner, target)
+}
+
+pub fn solve_rig_constraint(
+    data: RigConstraintData,
+    actions: [ba_blend.Action],
+    bone: RigConstraintOwner,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> Result<math.Mat4, ba_core.Error> {
+    if target is .Some(tv) {
+        ba_core.ensure(tv.is_finite(), "non-finite constraint target")?
+    }
+    let result = match data {
+        .Action(d) => arc_action_data_evaluate(d, actions, bone, owner, target)?
+        .LockedTrack { track, lock } => {
+            match target {
+                .Some(t) => arc_locked_track(track, lock, owner, t),
+                .None => owner,
+            }
+        }
+        .LimitDistance { distance, soft, flag, mode } => {
+            match target {
+                .Some(t) => arc_limit_distance(distance, soft, flag, mode, owner, t),
+                .None => owner,
+            }
+        }
+        .Floor { axis, offset, flag } => {
+            match target {
+                .Some(t) => arc_floor(axis, offset, flag, owner, t)?,
+                .None => owner,
+            }
+        }
+    }
+    ba_core.ensure(result.is_finite(), "constraint produced a non-finite transform")?
+    .Ok(result)
+}
+
+priv fn arc_st_int_value(field: ba_blend.Value, what: str) -> Result<i32, ba_core.Error> {
+    let ty = field.ty
+    let len = field.data.len()
+    let type_ok = ty == "char" || ty == "uchar" || ty == "short" || ty == "ushort" || ty == "int"
+    let len_ok = len == 1u64 || len == 2u64 || len == 4u64
+    ba_core.ensure(type_ok && len_ok, "invalid stretch constraint field ${what}")?
+    let value = field.int("")
+    ba_core.ensure(
+        value >= -2147483648i64 && value <= 2147483647i64,
+        "invalid stretch constraint field ${what}",
+    )?
+    .Ok(value.to_i32())
+}
+
+priv fn arc_st_int_field(data: ba_blend.Value, name: str) -> Result<i32, ba_core.Error> {
+    let .Some(field) = data.field(name) else {
+        return ba_core.bail("missing stretch constraint field ${name}")
+    }
+    arc_st_int_value(field, name)
+}
+
+priv fn arc_st_float_field(data: ba_blend.Value, name: str) -> Result<f32, ba_core.Error> {
+    let .Some(field) = data.field(name) else {
+        return ba_core.bail("missing stretch constraint field ${name}")
+    }
+    ba_core.ensure(
+        field.ty == "float" && field.data.len() == 4u64,
+        "invalid stretch constraint field ${name}",
+    )?
+    let value = data.float(name)
+    ba_core.ensure(
+        std.f32.is_finite(value),
+        "non-finite stretch constraint field ${name}",
+    )?
+    .Ok(value)
+}
+
+priv fn arc_st_decode_one(
+    raw: ba_blend.Value,
+    c: ba_blend.Constraint,
+) -> Result<StretchToDecoded, ba_core.Error> {
+    ba_core.ensure(c.kind == STRETCH_TO_KIND, "not a Stretch To constraint")?
+    let .Some(data) = raw.follow("data") else {
+        return ba_core.bail("missing stretch constraint data")
+    }
+    ba_core.ensure(data.ty == "bStretchToConstraint", "wrong data type")?
+    ba_core.ensure(
+        data.field("tar").is_some() && data.field("subtarget").is_some(),
+        "missing stretch constraint target",
+    )?
+    let flag = 0i32
+    if data.field("flag").is_some() {
+        flag = arc_st_int_field(data, "flag")?
+    }
+    let volmode = arc_st_int_field(data, "volmode")?
+    ba_core.ensure(
+        volmode >= arc_VOLUME_XZ && volmode <= arc_NO_VOLUME,
+        "invalid stretch volume mode ${volmode}",
+    )?
+    let plane = arc_st_int_field(data, "plane")?
+    ba_core.ensure(
+        plane >= arc_PLANE_X && plane <= arc_PLANE_Z,
+        "invalid stretch plane mode ${plane}",
+    )?
+    let orglength = arc_st_float_field(data, "orglength")?
+    ba_core.ensure(orglength >= 0.0f32, "invalid stretch original length")?
+    let bulge = arc_st_float_field(data, "bulge")?
+    let bulge_min = 1.0f32
+    if flag & arc_STRETCHTOCON_USE_BULGE_MIN != 0i32 {
+        bulge_min = arc_st_float_field(data, "bulge_min")?
+    }
+    let bulge_max = 1.0f32
+    if flag & arc_STRETCHTOCON_USE_BULGE_MAX != 0i32 {
+        bulge_max = arc_st_float_field(data, "bulge_max")?
+    }
+    let bulge_smooth = 0.0f32
+    if flag & 3i32 != 0i32 {
+        bulge_smooth = arc_st_float_field(data, "bulge_smooth")?
+    }
+    .Ok(StretchToDecoded {
+        target: data.ptr("tar"),
+        subtarget: data.string("subtarget").clone(),
+        stretch: StretchTo {
+            flag: flag,
+            volmode: volmode,
+            plane: plane,
+            orglength: orglength,
+            bulge: bulge,
+            bulge_min: bulge_min,
+            bulge_max: bulge_max,
+            bulge_smooth: bulge_smooth,
+        },
+    })
+}
+
+/// Alias for `stretch_to_decode_pose`.
+pub fn decode_stretch_to_pose(
+    owner: ba_blend.Value,
+    pose: ba_blend.Pose,
+) -> Result<Vec<Vec<Option<StretchToDecoded>>>, ba_core.Error> {
+    stretch_to_decode_pose(owner, pose)
+}
+
+/// Decode all Stretch To constraints of a pose, aligned with `pose.channels`
+/// and each channel's constraint list. Non-Stretch constraints map to `None`.
+pub fn stretch_to_decode_pose(
+    owner: ba_blend.Value,
+    pose: ba_blend.Pose,
+) -> Result<Vec<Vec<Option<StretchToDecoded>>>, ba_core.Error> {
+    let any = false
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        let .Some(ch) = pose.channels.get_view(ci) else {
+            return ba_core.bail("missing pose channel")
+        }
+        let ki = 0u64
+        while ki < ch.constraints.len() {
+            let .Some(cv) = ch.constraints.get_view(ki) else {
+                return ba_core.bail("missing pose constraint")
+            }
+            let c = cv.clone()
+            if c.kind == STRETCH_TO_KIND {
+                any = true
+            }
+            ki += 1u64
+        }
+        ci += 1u64
+    }
+    if !any {
+        return .Ok(Vec.new<Vec<Option<StretchToDecoded>>>())
+    }
+    let .Some(pose_raw) = owner.follow("pose") else {
+        return ba_core.bail("missing pose block for stretch constraint decoding")
+    }
+    ba_core.ensure(pose_raw.ty == "bPose", "not a pose block")?
+    let raw_channels = pose_raw.list("chanbase")
+    ba_core.ensure(raw_channels.len() == pose.channels.len(), "pose channel list mismatch")?
+    let out: Vec<Vec<Option<StretchToDecoded>>> = Vec.with_capacity(pose.channels.len())
+    let ci2 = 0u64
+    while ci2 < raw_channels.len() {
+        let raw_channel = raw_channels[ci2]
+        let .Some(ch) = pose.channels.get_view(ci2) else {
+            return ba_core.bail("missing pose channel")
+        }
+        ba_core.ensure(raw_channel.string("name") == ch.name, "pose channel order mismatch")?
+        let raw_constraints = raw_channel.list("constraints")
+        ba_core.ensure(
+            raw_constraints.len() == ch.constraints.len(),
+            "constraint list mismatch for ${ch.name}",
+        )?
+        let row: Vec<Option<StretchToDecoded>> = Vec.with_capacity(ch.constraints.len())
+        let j = 0u64
+        while j < raw_constraints.len() {
+            let .Some(c_view) = ch.constraints.get_view(j) else {
+                return ba_core.bail("missing pose constraint")
+            }
+            let c = c_view.clone()
+            let raw = raw_constraints[j]
+            if c.kind == STRETCH_TO_KIND && c.flags & (4i32 | 512i32) == 0i32 {
+                row.push(.Some(arc_st_decode_one(raw, c)?))
+            } else {
+                row.push(.None)
+            }
+            j += 1u64
+        }
+        out.push(row)
+        ci2 += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn arc_normalize_m4_ex(matrix_in: math.Mat4) -> (math.Mat4, math.Vec3) {
+    let matrix = matrix_in
+    let sx = 0.0f32
+    let sy = 0.0f32
+    let sz = 0.0f32
+    let ax = matrix.x_axis
+    sx = ax.truncate().length()
+    if sx > 0.0f32 {
+        matrix.x_axis = math.Vec4.new(ax.x / sx, ax.y / sx, ax.z / sx, ax.w / sx)
+    }
+    let ay = matrix.y_axis
+    sy = ay.truncate().length()
+    if sy > 0.0f32 {
+        matrix.y_axis = math.Vec4.new(ay.x / sy, ay.y / sy, ay.z / sy, ay.w / sy)
+    }
+    let az = matrix.z_axis
+    sz = az.truncate().length()
+    if sz > 0.0f32 {
+        matrix.z_axis = math.Vec4.new(az.x / sz, az.y / sz, az.z / sz, az.w / sz)
+    }
+    (matrix, math.Vec3.new(sx, sy, sz))
+}
+
+priv fn arc_rescale_m4(matrix_in: math.Mat4, size: math.Vec3) -> math.Mat4 {
+    let x = matrix_in.x_axis
+    let y = matrix_in.y_axis
+    let z = matrix_in.z_axis
+    math.Mat4.from_cols(
+        math.Vec4.new(x.x * size.x, x.y * size.x, x.z * size.x, x.w),
+        math.Vec4.new(y.x * size.y, y.y * size.y, y.z * size.y, y.w),
+        math.Vec4.new(z.x * size.z, z.y * size.z, z.z * size.z, z.w),
+        matrix_in.w_axis,
+    )
+}
+
+priv fn arc_interpf(a: f32, b: f32, t: f32) -> f32 {
+    t * a + (1.0f32 - t) * b
+}
+
+/// Evaluate Stretch To in the constraint's owner/target spaces.
+pub fn stretch_to_evaluate_raw(
+    owner_in: math.Mat4,
+    target: Option<math.Mat4>,
+    data: StretchTo,
+) -> Result<math.Mat4, ba_core.Error> {
+    let .Some(target) = target else {
+        return ba_core.bail("missing Stretch To target")
+    }
+    ba_core.ensure(owner_in.is_finite(), "non-finite Stretch To owner")?
+    ba_core.ensure(target.is_finite(), "non-finite Stretch To target")?
+    ba_core.ensure(
+        data.volmode >= arc_VOLUME_XZ && data.volmode <= arc_NO_VOLUME,
+        "invalid stretch volume mode ${data.volmode}",
+    )?
+    ba_core.ensure(
+        data.plane >= arc_PLANE_X && data.plane <= arc_PLANE_Z,
+        "invalid stretch plane mode ${data.plane}",
+    )?
+    ba_core.ensure(std.f32.is_finite(data.bulge), "non-finite stretch bulge")?
+    let owner = owner_in
+    if data.plane == arc_SWING_Y {
+        owner = acn_orthogonalize_m4_stable(owner, 1u64, false)
+    }
+    let nm = arc_normalize_m4_ex(owner)
+    owner = nm.0
+    let size = nm.1
+    let xx = owner.x_axis.truncate()
+    let zz = owner.z_axis.truncate()
+    let direction = target.w_axis.truncate().sub(owner.w_axis.truncate())
+    let distance = direction.length()
+    if distance > 0.0f32 {
+        direction = direction.div(math.Vec3.splat(distance))
+    }
+    ba_core.ensure(
+        std.f32.is_finite(size.y) && std.f32.abs(size.y) > 1.0e-20f32,
+        "degenerate Stretch To owner scale",
+    )?
+    let dist = distance / size.y
+    let orglength = data.orglength
+    ba_core.ensure(
+        std.f32.is_finite(orglength)
+            && orglength > 0.0f32
+            && dist > 0.0f32
+            && std.f32.is_finite(dist),
+        "unbound or degenerate Stretch To length",
+    )?
+    let scale = math.Vec3.new(1.0f32, dist / orglength, 1.0f32)
+    let bulge = std.f32.pow(orglength / dist, data.bulge)
+    if bulge > 1.0f32 && data.flag & arc_STRETCHTOCON_USE_BULGE_MAX != 0i32 {
+        let bulge_max = std.f32.max(data.bulge_max, 1.0f32)
+        let hard = std.f32.min(bulge, bulge_max)
+        let range = bulge_max - 1.0f32
+        let scale_fac = if range > 0.0f32 { 1.0f32 / range } else { 0.0f32 }
+        let soft = 1.0f32
+            + range * std.f32.atan((bulge - 1.0f32) * scale_fac) / std.f32.HALF_PI
+        bulge = arc_interpf(soft, hard, data.bulge_smooth)
+    }
+    if bulge < 1.0f32 && data.flag & arc_STRETCHTOCON_USE_BULGE_MIN != 0i32 {
+        let bulge_min = std.f32.clamp(data.bulge_min, 0.0f32, 1.0f32)
+        let hard = std.f32.max(bulge, bulge_min)
+        let range = 1.0f32 - bulge_min
+        let scale_fac = if range > 0.0f32 { 1.0f32 / range } else { 0.0f32 }
+        let soft = 1.0f32
+            - range * std.f32.atan((1.0f32 - bulge) * scale_fac) / std.f32.HALF_PI
+        bulge = arc_interpf(soft, hard, data.bulge_smooth)
+    }
+    if data.volmode == arc_VOLUME_XZ {
+        scale.x = std.f32.sqrt(bulge)
+        scale.z = scale.x
+    } else if data.volmode == arc_VOLUME_X {
+        scale.x = bulge
+        scale.z = 1.0f32
+    } else if data.volmode == arc_VOLUME_Z {
+        scale.x = 1.0f32
+        scale.z = bulge
+    } else if data.volmode == arc_NO_VOLUME {
+        scale.x = 1.0f32
+        scale.z = 1.0f32
+    }
+    ba_core.ensure(scale.is_finite(), "invalid Stretch To scale")?
+    size = size.mul(scale)
+    if data.plane == arc_SWING_Y {
+        owner = acn_damptrack_do_transform(owner, direction, arc_TRACK_Y)
+    } else if data.plane == arc_PLANE_X {
+        let v = xx.cross(direction)
+        let len = v.length()
+        ba_core.ensure(len > 1.0e-20f32, "degenerate Stretch To plane X")?
+        let orth = v.div(math.Vec3.splat(len))
+        owner.y_axis = direction.extend(0.0f32)
+        owner.z_axis = orth.extend(0.0f32)
+        let vx = direction.cross(orth)
+        let lenx = vx.length()
+        ba_core.ensure(lenx > 1.0e-20f32, "degenerate Stretch To plane X")?
+        owner.x_axis = vx.div(math.Vec3.splat(lenx)).extend(0.0f32)
+    } else if data.plane == arc_PLANE_Z {
+        let v = zz.cross(direction)
+        let len = v.length()
+        ba_core.ensure(len > 1.0e-20f32, "degenerate Stretch To plane Z")?
+        let orth = v.div(math.Vec3.splat(len))
+        owner.y_axis = direction.extend(0.0f32)
+        owner.x_axis = orth.neg().extend(0.0f32)
+        let vz = direction.cross(orth)
+        let lenz = vz.length()
+        ba_core.ensure(lenz > 1.0e-20f32, "degenerate Stretch To plane Z")?
+        owner.z_axis = vz.div(math.Vec3.splat(lenz)).extend(0.0f32)
+    }
+    owner = arc_rescale_m4(owner, size)
+    ba_core.ensure(owner.is_finite(), "Stretch To produced a non-finite transform")?
+    .Ok(owner)
+}
+
+priv fn arc_planar_max_abs(v: math.DVec2) -> f64 {
+    std.f64.max(std.f64.abs(v.x), std.f64.abs(v.y))
+}
+
+priv fn arc_planar_angles(
+    lengths: math.DVec2,
+    distance: f64,
+    angles_in: math.DVec2,
+    iterations: u64,
+) -> math.DVec2 {
+    let clamp = (lengths.x + lengths.y) * 0.25f64
+    let angles = angles_in
+    let iteration = 0u64
+    while iteration < iterations {
+        let tip = math.DVec2.new(
+            std.f64.cos(angles.y) * lengths.y,
+            std.f64.sin(angles.y) * lengths.y,
+        )
+        let end = math.DVec2.new(
+            std.f64.cos(angles.x) * lengths.x + tip.x,
+            std.f64.sin(angles.x) * lengths.x + tip.y,
+        )
+        let err0 = math.DVec2.new(distance - end.x, 0.0f64 - end.y)
+        let err_len = err0.length()
+        let error = if err_len > clamp { err0.scale(clamp / err_len) } else { err0 }
+        let a = math.DVec2.new(0.0f64 - end.y, end.x)
+        let b = math.DVec2.new(0.0f64 - tip.y, tip.x)
+        let phi = 0.5f64
+            * std.f64.atan2(
+                2.0f64 * a.dot(b),
+                a.length_sq() - b.length_sq(),
+            )
+        let axis = math.DVec2.new(std.f64.cos(phi), std.f64.sin(phi))
+        let update = math.DVec2.ZERO
+        let vlist = [axis, math.DVec2.new(0.0f64 - axis.y, axis.x)]
+        let vi = 0u64
+        while vi < 2u64 {
+            let v = vlist[vi]
+            let col = math.DVec2.new(
+                a.x * v.x + b.x * v.y,
+                a.y * v.x + b.y * v.y,
+            )
+            let sigma = col.length()
+            if sigma > 1.0e-10f64 {
+                let bound = std.f64.abs(v.x) * a.length() + std.f64.abs(v.y) * b.length()
+                let gamma = arc_FRAC_PI_4 * std.f64.min(sigma / bound, 1.0f64)
+                let coef = col.dot(error) / (sigma * sigma)
+                let step = v.scale(coef)
+                let peak = arc_planar_max_abs(step)
+                let factor = if peak > gamma {
+                    0.8f64 * gamma / peak
+                } else {
+                    0.8f64
+                }
+                update = update.add(step.scale(factor))
+            }
+            vi += 1u64
+        }
+        let peak_update = arc_planar_max_abs(update)
+        if peak_update > arc_FRAC_PI_4 {
+            update = update.scale(arc_FRAC_PI_4 / (arc_FRAC_PI_4 + peak_update))
+        }
+        angles = angles.add(math.DVec2.new(update.x, update.x + update.y))
+        if iteration > 10u64 && peak_update < 1.0e-3f64 {
+            break
+        }
+        iteration += 1u64
+    }
+    angles
+}
+
+priv fn arc_planar_frame_ok(m: math.Mat4) -> bool {
+    let x = m.x_axis.truncate().normalize_or_zero()
+    let y = m.y_axis.truncate().normalize_or_zero()
+    let z = m.z_axis.truncate().normalize_or_zero()
+    if x.cross(y).dot(z) < 0.999999f32 {
+        return false
+    }
+    if std.f32.abs(x.dot(y)) > 1.0e-4f32 {
+        return false
+    }
+    if std.f32.abs(x.dot(z)) > 1.0e-4f32 {
+        return false
+    }
+    return std.f32.abs(y.dot(z)) <= 1.0e-4f32
+}
+
+priv fn arc_planar_rotate(
+    m: math.Mat4,
+    hinge: math.Vec3,
+    e: math.Vec3,
+    z: math.Vec3,
+    angle: f64,
+) -> (math.Mat4, math.Vec3) {
+    let sc = std.f32.sin_cos(angle.to_f32())
+    let sin_a = sc.0
+    let cos_a = sc.1
+    let y = e.scale(cos_a).add(z.scale(sin_a))
+    let nx = hinge.scale(m.x_axis.truncate().length()).extend(0.0f32)
+    let ny = y.scale(m.y_axis.truncate().length()).extend(0.0f32)
+    let nz = hinge.cross(y).scale(m.z_axis.truncate().length()).extend(0.0f32)
+    (math.Mat4.from_cols(nx, ny, nz, m.w_axis), y)
+}
+
+/// A connected, pre-bent chain with a shared local X hinge and pole up
+/// along ±Z stays planar under the position task. Other configurations
+/// use the general IK solver.
+pub fn planar_solve(
+    mut chain: Vec<math.Mat4>,
+    lengths: [f32],
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    iterations: u64,
+) -> bool {
+    if chain.len() != 2u64 || lengths.len() != 2u64 {
+        return false
+    }
+    let .Some(pole_data) = pole else {
+        return false
+    }
+    let pole_pos = pole_data.0
+    let angle = pole_data.1
+    let a = lengths[0]
+    let b = lengths[1]
+    if !(iterations >= 1u64 && iterations <= 10000u64) {
+        return false
+    }
+    if !std.f32.is_finite(angle) {
+        return false
+    }
+    if std.f32.abs(std.f32.cos(angle)) > 1.0e-6f32 {
+        return false
+    }
+    if a <= 0.0f32 || b <= 0.0f32 {
+        return false
+    }
+    let root = chain[0]
+    let tip = chain[1]
+    if !arc_planar_frame_ok(root) || !arc_planar_frame_ok(tip) {
+        return false
+    }
+    let x = root.x_axis.truncate().normalize_or_zero()
+    if x.dot(tip.x_axis.truncate().normalize_or_zero()) < 0.999999f32 {
+        return false
+    }
+    let start = root.w_axis.truncate()
+    let dir_a = root.y_axis.truncate().normalize_or_zero()
+    let dir_b = tip.y_axis.truncate().normalize_or_zero()
+    if start.add(dir_a.scale(a)).distance(tip.w_axis.truncate()) > 1.0e-5f32 {
+        return false
+    }
+    if dir_a.cross(dir_b).length_sq() < 1.0e-10f32 {
+        return false
+    }
+    let .Some(rest_dir) = dir_a.scale(a).add(dir_b.scale(b)).try_normalize() else {
+        return false
+    }
+    let rest_z = x.cross(rest_dir)
+    let delta = target.sub(start)
+    let .Some(e) = delta.try_normalize() else {
+        return false
+    }
+    let .Some(hinge0) = e.cross(pole_pos.sub(start)).try_normalize() else {
+        return false
+    }
+    let alignment = dir_a.dot(rest_dir)
+    if std.f32.abs(alignment) < 1.0e-6f32 {
+        return false
+    }
+    let hinge = hinge0.scale(std.f32.signum(std.f32.sin(angle) * alignment))
+    let z = hinge.cross(e)
+    let init_a = std.f64.atan2(
+        dir_a.dot(rest_z).to_f64(),
+        dir_a.dot(rest_dir).to_f64(),
+    )
+    let init_b = std.f64.atan2(
+        dir_b.dot(rest_z).to_f64(),
+        dir_b.dot(rest_dir).to_f64(),
+    )
+    let result = arc_planar_angles(
+        math.DVec2.new(a.to_f64(), b.to_f64()),
+        delta.length().to_f64(),
+        math.DVec2.new(init_a, init_b),
+        iterations,
+    )
+    let rr = arc_planar_rotate(root, hinge, e, z, result.x)
+    root = rr.0
+    let direction = rr.1
+    let rt = arc_planar_rotate(tip, hinge, e, z, result.y)
+    tip = rt.0
+    tip.w_axis = start.add(direction.scale(a)).extend(1.0f32)
+    chain[0] = root
+    chain[1] = tip
+    true
+}

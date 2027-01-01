@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Lightweight binary-format and image-integrity checks shared by chaos
+// scenarios (OpenEXR v2 header, PNG dimensions/non-blank, ISO BMFF MP4 boxes).
+
+pub const EXR_MAGIC: [u8; 4] = [0x76u8, 0x2fu8, 0x31u8, 0x01u8]
+/// OpenEXR ZIP_COMPRESSION (16 scanlines per block).
+pub const EXR_COMPRESSION_ZIP16: u8 = 3u8
+
+@derive(Eq)
+pub struct ExrHeader {
+    pub width: u32
+    pub height: u32
+    pub compression: u8
+    pub channels: Vec<str>
+}
+
+priv fn vf_read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn vf_read_i32_le(data: [u8], off: u64) -> i32 {
+    vf_read_u32_le(data, off).to_i32()
+}
+
+priv fn vf_read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn vf_read_u64_be(data: [u8], off: u64) -> u64 {
+    (vf_read_u32_be(data, off).to_u64() << 32u64) | vf_read_u32_be(data, off + 4u64).to_u64()
+}
+
+priv fn vf_read_cstr(data: [u8], start: u64) -> (str, u64) fails { ChaosError } {
+    if start >= data.len() {
+        fail cerr("truncated EXR header string")
+    }
+    let i = start
+    let found = false
+    let end = start
+    while i < data.len() {
+        if data[i] == 0u8 {
+            end = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        fail cerr("unterminated EXR header string")
+    }
+    let s = try {
+        std.text.from_utf8_slice(data[start..end])?
+    } catch {
+        _ => fail cerr("invalid UTF-8 in EXR header")
+    }
+    (s, end + 1u64)
+}
+
+priv fn vf_fmt_strs(xs: [str]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"")
+        out.push(xs[i])
+        out.push("\"")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// Parse the first-part header of an OpenEXR v2 file.
+pub fn parse_exr_header(data: [u8]) -> ExrHeader fails { ChaosError } {
+    let magic_ok = data.len() >= 8u64
+        && data[0u64] == 0x76u8
+        && data[1u64] == 0x2fu8
+        && data[2u64] == 0x31u8
+        && data[3u64] == 0x01u8
+    if !magic_ok {
+        fail cerr("missing OpenEXR magic")
+    }
+    if data[4u64] != 2u8 {
+        fail cerr("expected OpenEXR v2, got ${data[4u64]}")
+    }
+    let pos: u64 = 8u64
+    let channels: Option<Vec<str>> = .None
+    let compression: Option<u8> = .None
+    let dims: Option<(u32, u32)> = .None
+    while pos < data.len() && data[pos] != 0u8 {
+        let (name, p1) = vf_read_cstr(data, pos)?
+        pos = p1
+        let (ty, p2) = vf_read_cstr(data, pos)?
+        pos = p2
+        if data.len() - pos < 4u64 {
+            fail cerr("truncated EXR attribute size")
+        }
+        let size = vf_read_u32_le(data, pos).to_u64()
+        pos = pos + 4u64
+        if size > data.len() - pos {
+            fail cerr("truncated EXR attribute ${name}")
+        }
+        let val = data[pos..pos + size]
+        pos = pos + size
+        if name == "channels" && ty == "chlist" {
+            let cpos: u64 = 0u64
+            let list = Vec.new<str>()
+            while cpos < val.len() && val[cpos] != 0u8 {
+                let (ch, cp1) = vf_read_cstr(val, cpos)?
+                cpos = cp1
+                list.push(ch)
+                if val.len() - cpos < 16u64 {
+                    fail cerr("truncated EXR channel entry")
+                }
+                cpos = cpos + 16u64
+            }
+            channels = .Some(list)
+        } else if name == "compression" && ty == "compression" && val.len() == 1u64 {
+            compression = .Some(val[0u64])
+        } else if name == "dataWindow" && ty == "box2i" && val.len() == 16u64 {
+            let x_min = vf_read_i32_le(val, 0u64)
+            let y_min = vf_read_i32_le(val, 4u64)
+            let x_max = vf_read_i32_le(val, 8u64)
+            let y_max = vf_read_i32_le(val, 12u64)
+            if !(x_max >= x_min && y_max >= y_min) {
+                fail cerr("invalid EXR dataWindow")
+            }
+            let dw = x_max.to_i64() - x_min.to_i64() + 1i64
+            let dh = y_max.to_i64() - y_min.to_i64() + 1i64
+            if dw < 0i64 || dw > 4294967295i64 {
+                fail cerr("EXR dataWindow width overflow")
+            }
+            if dh < 0i64 || dh > 4294967295i64 {
+                fail cerr("EXR dataWindow height overflow")
+            }
+            dims = .Some((dw.to_u32(), dh.to_u32()))
+        }
+    }
+    let (width, height): (u32, u32) = match dims {
+        .Some(d) => d,
+        .None => fail cerr("EXR header missing dataWindow"),
+    }
+    let compression_v: u8 = match compression {
+        .Some(c) => c,
+        .None => fail cerr("EXR header missing compression"),
+    }
+    let channels_v: Vec<str> = match channels {
+        .Some(c) => c,
+        .None => fail cerr("EXR header missing channels"),
+    }
+    ExrHeader {
+        width: width,
+        height: height,
+        compression: compression_v,
+        channels: channels_v,
+    }
+}
+
+/// Verify an OpenEXR file has the expected RGBA channel layout, exact
+/// dimensions, and (when require_zip16 is set) ZIP16 compression.
+/// Returns (header, sha256_hex).
+pub fn verify_exr_channels(
+    path: str,
+    expected: (u32, u32),
+    expected_channels: [str],
+    require_zip16: bool,
+) -> (ExrHeader, str) needs { std.sys.Fs } fails { ChaosError } {
+    let data = try {
+        fs_read(path)?
+    } catch {
+        e => fail cerr_ctx("read EXR ${path}", e)
+    }
+    let hdr = try {
+        parse_exr_header(data.view_of())?
+    } catch {
+        e => fail cerr_ctx("parse EXR ${path}", e)
+    }
+    if !(hdr.width == expected.0 && hdr.height == expected.1) {
+        fail cerr("EXR ${path} dimensions (${hdr.width}, ${hdr.height}) != expected (${expected.0}, ${expected.1})")
+    }
+    let ch_ok = hdr.channels.len() == expected_channels.len()
+    if ch_ok {
+        let j: u64 = 0u64
+        while j < expected_channels.len() {
+            if hdr.channels[j] != expected_channels[j] {
+                ch_ok = false
+                break
+            }
+            j = j + 1u64
+        }
+    }
+    if !ch_ok {
+        fail cerr("EXR ${path} channels ${vf_fmt_strs(hdr.channels.view_of())} != ${vf_fmt_strs(expected_channels)}")
+    }
+    if require_zip16 {
+        if hdr.compression != EXR_COMPRESSION_ZIP16 {
+            fail cerr("EXR ${path} compression ${hdr.compression} != ZIP16 (${EXR_COMPRESSION_ZIP16})")
+        }
+    }
+    (hdr, sha256_hex(data.view_of()))
+}
+
+/// Verify an OpenEXR file has beauty.{R,G,B,A} channels, exact dimensions,
+/// and (when require_zip16 is set) ZIP16 compression. Returns SHA-256 hex.
+pub fn verify_beauty_exr(
+    path: str,
+    expected: (u32, u32),
+    require_zip16: bool,
+) -> (ExrHeader, str) needs { std.sys.Fs } fails { ChaosError } {
+    verify_exr_channels(
+        path,
+        expected,
+        ["beauty.A", "beauty.B", "beauty.G", "beauty.R"],
+        require_zip16,
+    )?
+}
+
+/// Verify a PNG file decodes with optional expected dimensions and is not a
+/// flat/blank image. Returns SHA-256 hex.
+pub fn verify_png(
+    path: str,
+    expected: Option<(u32, u32)>,
+    non_blank: bool,
+) -> str needs { std.sys.Fs } fails { ChaosError } {
+    let data = try {
+        fs_read(path)?
+    } catch {
+        e => fail cerr_ctx("read PNG ${path}", e)
+    }
+    let sig_ok = data.len() >= 8u64
+        && data[0u64] == 0x89u8
+        && data[1u64] == 80u8
+        && data[2u64] == 78u8
+        && data[3u64] == 71u8
+        && data[4u64] == 13u8
+        && data[5u64] == 10u8
+        && data[6u64] == 26u8
+        && data[7u64] == 10u8
+    if !sig_ok {
+        fail cerr("missing PNG signature in ${path}")
+    }
+    let img = try {
+        png_decode_rgba(data.view_of())?
+    } catch {
+        e => fail cerr_ctx("decode PNG ${path}", e)
+    }
+    if expected is .Some(d) {
+        let w = d.0
+        let h = d.1
+        if !(img.w == w && img.h == h) {
+            fail cerr("PNG ${path} dimensions ${img.w}x${img.h} != ${w}x${h}")
+        }
+    }
+    if non_blank {
+        let min_v: u8 = 255u8
+        let max_v: u8 = 0u8
+        let n = img.pixels.len() / 4u64
+        let p: u64 = 0u64
+        while p < n {
+            let b = p * 4u64
+            let r = img.pixels[b]
+            let g = img.pixels[b + 1u64]
+            let bl = img.pixels[b + 2u64]
+            if r < min_v { min_v = r }
+            if r > max_v { max_v = r }
+            if g < min_v { min_v = g }
+            if g > max_v { max_v = g }
+            if bl < min_v { min_v = bl }
+            if bl > max_v { max_v = bl }
+            p = p + 1u64
+        }
+        if !(max_v > min_v && max_v > 8u8) {
+            fail cerr("PNG ${path} appears blank (min=${min_v}, max=${max_v})")
+        }
+    }
+    sha256_hex(data.view_of())
+}
+
+/// Verify an ISO BMFF MP4 file contains valid ftyp, moov, and non-empty
+/// mdat top-level boxes. Returns (file_bytes, mdat_payload_bytes).
+pub fn verify_mp4_boxes(path: str) -> (u64, u64) needs { std.sys.Fs } fails { ChaosError } {
+    let data = try {
+        fs_read(path)?
+    } catch {
+        e => fail cerr_ctx("read MP4 ${path}", e)
+    }
+    if data.len() < 16u64 {
+        fail cerr("MP4 ${path} too small")
+    }
+    let pos: u64 = 0u64
+    let saw_ftyp = false
+    let saw_moov = false
+    let mdat_bytes: u64 = 0u64
+    while pos < data.len() {
+        if data.len() - pos < 8u64 {
+            fail cerr("truncated MP4 box header at ${pos}")
+        }
+        let size32 = vf_read_u32_be(data.view_of(), pos)
+        let kind = data[pos + 4u64..pos + 8u64]
+        let box_size: u64 = 0u64
+        let header_len: u64 = 8u64
+        if size32 == 0u32 {
+            box_size = data.len() - pos
+            header_len = 8u64
+        } else if size32 == 1u32 {
+            if data.len() - pos < 16u64 {
+                fail cerr("truncated MP4 largesize at ${pos}")
+            }
+            box_size = vf_read_u64_be(data.view_of(), pos + 8u64)
+            header_len = 16u64
+        } else {
+            box_size = size32.to_u64()
+            header_len = 8u64
+        }
+        if !(box_size >= header_len && box_size <= data.len() - pos) {
+            fail cerr("invalid MP4 box size ${box_size} at ${pos}")
+        }
+        let k0 = kind[0u64]
+        let k1 = kind[1u64]
+        let k2 = kind[2u64]
+        let k3 = kind[3u64]
+        if k0 == 102u8 && k1 == 116u8 && k2 == 121u8 && k3 == 112u8 {
+            if pos != 0u64 {
+                fail cerr("MP4 ftyp must be the first box")
+            }
+            saw_ftyp = true
+        } else if k0 == 109u8 && k1 == 111u8 && k2 == 111u8 && k3 == 118u8 {
+            saw_moov = true
+        } else if k0 == 109u8 && k1 == 100u8 && k2 == 97u8 && k3 == 116u8 {
+            mdat_bytes = mdat_bytes + box_size - header_len
+        }
+        pos = pos + box_size
+    }
+    if !saw_ftyp || !saw_moov || mdat_bytes == 0u64 {
+        let ftyp_s = if saw_ftyp { "true" } else { "false" }
+        let moov_s = if saw_moov { "true" } else { "false" }
+        fail cerr("MP4 ${path} missing required boxes (ftyp=${ftyp_s}, moov=${moov_s}, mdat_bytes=${mdat_bytes})")
+    }
+    (data.len(), mdat_bytes)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    sha256_bytes_hex(data)
+}
+
+/// Redact any bearer ticket tokens from CLI stdout/stderr before surfacing a
+/// diagnostic error.
+pub fn redact_output(stdout: str, stderr: str) -> str {
+    let raw = if std.text.trim(stderr).len() > 0u64 {
+        std.text.trim(stderr)
+    } else {
+        std.text.trim(stdout)
+    }
+    if std.text.contains(raw, "bkt1_") || std.text.contains(raw, "bakuwrk") {
+        return "redacted ticket output"
+    }
+    let out = ""
+    let count: u64 = 0u64
+    for c in std.text.chars(raw) {
+        if count >= 600u64 {
+            break
+        }
+        if c == 13u32 || c == 10u32 {
+            out.push(" | ")
+        } else {
+            out.push_char(c)
+        }
+        count = count + 1u64
+    }
+    out
+}

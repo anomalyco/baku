@@ -1,0 +1,257 @@
+namespace ba_anim.fmodifier
+
+/// One non-legacy Noise value F-Modifier and its `FMod_Noise` settings.
+@derive(Copy, Eq, Show)
+pub struct Noise {
+    pub flag: i32 = 0i32
+    pub influence: f32 = 0.0f32
+    pub sfra: f32 = 0.0f32
+    pub efra: f32 = 0.0f32
+    pub blendin: f32 = 0.0f32
+    pub blendout: f32 = 0.0f32
+    pub size: f32 = 0.0f32
+    pub strength: f32 = 0.0f32
+    pub phase: f32 = 0.0f32
+    pub offset: f32 = 0.0f32
+    pub roughness: f32 = 0.0f32
+    pub lacunarity: f32 = 0.0f32
+    pub depth: i16 = 0i16
+    pub modification: i16 = 0i16
+}
+
+pub fn Noise.default() -> Noise {
+    return Noise {}
+}
+
+priv const FMN_TYPE_NOISE: i64 = 5i64
+priv const FMN_TYPE_CYCLES: i64 = 4i64
+priv const FMN_FLAG_DISABLED: i32 = 1i32
+priv const FMN_FLAG_MUTED: i32 = 8i32
+priv const FMN_FLAG_RANGERESTRICT: i32 = 16i32
+priv const FMN_FLAG_USEINFLUENCE: i32 = 32i32
+
+priv fn fmn_i64_to_i32(x: i64) -> Option<i32> {
+    if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() {
+        return .None
+    }
+    return .Some(x.to_i32())
+}
+
+priv fn fmn_i64_to_i16(x: i64) -> Option<i16> {
+    if x < std.i16.MIN.to_i64() || x > std.i16.MAX.to_i64() {
+        return .None
+    }
+    return .Some(x.to_i16())
+}
+
+/// Evaluate the Noise value modifier on `cvalue` at `evaltime`.
+pub fn Noise.value(n: Noise, cvalue: f32, evaltime: f32) -> f32 {
+    let scale = if n.size == 0.0f32 {
+        0.0f32
+    } else {
+        (1.0f64 / n.size.to_f64()).to_f32()
+    }
+    let px = (evaltime - n.offset) * scale + 0.618034f32
+    let noise = fmn_perlin_fbm(
+        px,
+        n.phase,
+        n.depth.to_f32(),
+        n.roughness,
+        n.lacunarity
+    )
+    if n.modification == 1i16 {
+        return cvalue + noise * n.strength
+    }
+    if n.modification == 2i16 {
+        return cvalue - noise * n.strength
+    }
+    if n.modification == 3i16 {
+        return cvalue * noise * n.strength
+    }
+    return cvalue + (noise - 0.5f32) * n.strength
+}
+
+/// Effective influence of the modifier at `evaltime`, including blend-in/out.
+pub fn Noise.influence_at(n: Noise, evaltime: f32) -> f32 {
+    let influence = if n.flag & FMN_FLAG_USEINFLUENCE != 0i32 {
+        n.influence
+    } else {
+        1.0f32
+    }
+    if n.flag & FMN_FLAG_RANGERESTRICT != 0i32 {
+        if evaltime < n.sfra || evaltime > n.efra {
+            return 0.0f32
+        }
+        if n.blendin != 0.0f32 && evaltime >= n.sfra && evaltime <= n.sfra + n.blendin {
+            let a = n.sfra
+            let b = n.sfra + n.blendin
+            return influence * (evaltime - a) / (b - a)
+        }
+        if n.blendout != 0.0f32 && evaltime <= n.efra && evaltime >= n.efra - n.blendout {
+            let a = n.efra
+            let b = n.efra - n.blendout
+            return influence * (evaltime - a) / (b - a)
+        }
+    }
+    influence
+}
+
+/// Apply a stack of Noise value modifiers to `cvalue` at `evaltime`.
+pub fn evaluate_value(stack: [Noise], cvalue: f32, evaltime: f32) -> f32 {
+    let value = cvalue
+    for m in stack {
+        if m.flag & FMN_FLAG_RANGERESTRICT != 0i32 && !(m.sfra <= evaltime && m.efra >= evaltime) {
+            continue
+        }
+        if m.flag & (FMN_FLAG_DISABLED | FMN_FLAG_MUTED) != 0i32 {
+            continue
+        }
+        let nval = Noise.value(m, value, evaltime)
+        let influence = Noise.influence_at(m, evaltime)
+        value = influence * nval + (1.0f32 - influence) * value
+    }
+    value
+}
+
+/// The modifier stack of `curve` when every entry is a supported Noise.
+pub fn noise_stack(file: ba_anim.blend.Blend, curve: ba_anim.blend.FCurve) -> Option<Vec<Noise>> {
+    let .Some(v) = file.get(curve.old) else {
+        return .None
+    }
+    if !v.ty_eq("FCurve") || v.int("array_index") != curve.array_index.to_i64() {
+        return .None
+    }
+    let stack = Vec.new<Noise>()
+    for modifier in v.list("modifiers") {
+        if !modifier.ty_eq("FModifier") {
+            return .None
+        }
+        let .Some(data) = modifier.follow("data") else {
+            return .None
+        }
+        let mtype = modifier.int("type")
+        if mtype == FMN_TYPE_CYCLES && data.ty_eq("FMod_Cycles") {
+            continue
+        }
+        if mtype != FMN_TYPE_NOISE || !data.ty_eq("FMod_Noise") || data.int("legacy_noise") != 0i64 {
+            return .None
+        }
+        let .Some(flag) = fmn_i64_to_i32(modifier.int("flag")) else {
+            return .None
+        }
+        let .Some(depth) = fmn_i64_to_i16(data.int("depth")) else {
+            return .None
+        }
+        let .Some(modification) = fmn_i64_to_i16(data.int("modification")) else {
+            return .None
+        }
+        stack.push(Noise {
+            flag: flag,
+            influence: modifier.float("influence"),
+            sfra: modifier.float("sfra"),
+            efra: modifier.float("efra"),
+            blendin: modifier.float("blendin"),
+            blendout: modifier.float("blendout"),
+            size: data.float("size"),
+            strength: data.float("strength"),
+            phase: data.float("phase"),
+            offset: data.float("offset"),
+            roughness: data.float("roughness"),
+            lacunarity: data.float("lacunarity"),
+            depth: depth,
+            modification: modification
+        })
+    }
+    if stack.len() == 0u64 {
+        return .None
+    }
+    return .Some(stack)
+}
+
+// Clean-room public-domain lookup3 integer hash (the 7-round 2-key pattern
+// with initial value 0xdeadbeef + 21), 32-bit wrapping arithmetic.
+
+priv fn fmn_hash(kx: u32, ky: u32) -> u32 {
+    let c0 = 0xdeadbeefu32.wrapping_add(21u32)
+    let c = c0
+    let a = c.wrapping_add(kx)
+    let b = c.wrapping_add(ky)
+    c = (c ^ b).wrapping_sub(std.u32.rotate_left(b, 14u32))
+    a = (a ^ c).wrapping_sub(std.u32.rotate_left(c, 11u32))
+    b = (b ^ a).wrapping_sub(std.u32.rotate_left(a, 25u32))
+    c = (c ^ b).wrapping_sub(std.u32.rotate_left(b, 16u32))
+    a = (a ^ c).wrapping_sub(std.u32.rotate_left(c, 4u32))
+    b = (b ^ a).wrapping_sub(std.u32.rotate_left(a, 14u32))
+    c = (c ^ b).wrapping_sub(std.u32.rotate_left(b, 24u32))
+    c
+}
+
+priv fn fmn_fade(t: f32) -> f32 {
+    let d = t.to_f64()
+    let t3 = t * t * t
+    (t3.to_f64() * (d * (d * 6.0f64 - 15.0f64) + 10.0f64)).to_f32()
+}
+
+priv fn fmn_grad(hash: u32, x: f32, y: f32) -> f32 {
+    let h = hash & 7u32
+    let u = if h < 4u32 { x } else { y }
+    let v = if h < 4u32 { 2.0f32 * y } else { 2.0f32 * x }
+    let su = if h & 1u32 != 0u32 { -u } else { u }
+    let sv = if h & 2u32 != 0u32 { -v } else { v }
+    su + sv
+}
+
+priv fn fmn_corner(ix: u32, iy: u32, fx: f32, fy: f32, dx: u32, dy: u32) -> f32 {
+    fmn_grad(
+        fmn_hash(ix.wrapping_add(dx), iy.wrapping_add(dy)),
+        fx - dx.to_f32(),
+        fy - dy.to_f32()
+    )
+}
+
+priv fn fmn_perlin_signed(px: f32, py: f32) -> f32 {
+    let bx = ba_anim.f32_rem(px, 100000.0f32)
+        + (if std.f32.abs(px) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 })
+    let by = ba_anim.f32_rem(py, 100000.0f32)
+        + (if std.f32.abs(py) >= 1000000.0f32 { 0.5f32 } else { 0.0f32 })
+    let xf = std.f32.floor(bx)
+    let yf = std.f32.floor(by)
+    let ix = std.f32.to_i32_sat(xf).to_u32()
+    let iy = std.f32.to_i32_sat(yf).to_u32()
+    let fx = bx - xf
+    let fy = by - yf
+    let u = fmn_fade(fx)
+    let v = fmn_fade(fy)
+    let u1 = (1.0f64 - u.to_f64()).to_f32()
+    let low = fmn_corner(ix, iy, fx, fy, 0u32, 0u32) * u1
+        + fmn_corner(ix, iy, fx, fy, 1u32, 0u32) * u
+    let high = fmn_corner(ix, iy, fx, fy, 0u32, 1u32) * u1
+        + fmn_corner(ix, iy, fx, fy, 1u32, 1u32) * u
+    let mixed = (1.0f64 - v.to_f64()) * low.to_f64() + (v * high).to_f64()
+    mixed.to_f32() * 0.6616f32
+}
+
+priv fn fmn_perlin_fbm(
+    px: f32,
+    py: f32,
+    detail: f32,
+    roughness: f32,
+    lacunarity: f32
+) -> f32 {
+    let fscale = 1.0f32
+    let amp = 1.0f32
+    let maxamp = 0.0f32
+    let sum = 0.0f32
+    let octaves = std.f32.to_i32_sat(detail)
+    let k = 0i64
+    let last = octaves.to_i64()
+    while k <= last {
+        let t = fmn_perlin_signed(fscale * px, fscale * py)
+        sum = sum + t * amp
+        maxamp = maxamp + amp
+        amp = amp * roughness
+        fscale = fscale * lacunarity
+        k = k + 1i64
+    }
+    return 0.5f32 * sum / maxamp + 0.5f32
+}

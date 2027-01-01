@@ -1,0 +1,3106 @@
+// SPDX-License-Identifier: MIT
+// Runtime-behavior tests for fluid.blood, liquid.blood, snow.blood and sim_persist.blood.
+namespace ba_ffi
+
+// ---------------------------------------------------------------------------
+// Shared helpers (all prefixed with fluid_liquid_snow_tests_)
+// ---------------------------------------------------------------------------
+
+priv fn fluid_liquid_snow_tests_write_cstr(s: str, addr: u64) needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    FfiOs.copy_to_raw(addr, b.view_of())
+}
+
+priv fn fluid_liquid_snow_tests_alloc_cstr(s: str) -> u64 needs { FfiOs } {
+    let p = FfiOs.alloc(s.len() + 1u64)
+    fluid_liquid_snow_tests_write_cstr(s, p)
+    p
+}
+
+priv fn fluid_liquid_snow_tests_free_scene(handle: u64) needs { FfiOs } {
+    let res: Result<(), FfiError> = try table_remove<SceneState>(SLOT_SCENES, handle)
+    let _ = res
+}
+
+priv fn fluid_liquid_snow_tests_new_scene() -> u64 needs { FfiOs } fails { FfiError } {
+    let h = scene_insert(SceneState.new(.Document), SCENE_TAG_DOCUMENT)?
+    h
+}
+
+priv fn fluid_liquid_snow_tests_write_wake_header(
+    addr: u64,
+    width: u32,
+    height: u32,
+    v: f32,
+    beam: f32,
+    length_m: f32,
+    mpp: f32,
+    tx: f32,
+    ty: f32,
+    count: u32,
+) needs { std.Unsafe } {
+    raw_write_u32(addr, width)
+    raw_write_u32(addr + 4u64, height)
+    raw_write_f32(addr + 8u64, v)
+    raw_write_f32(addr + 12u64, beam)
+    raw_write_f32(addr + 16u64, length_m)
+    raw_write_f32(addr + 20u64, mpp)
+    raw_write_f32(addr + 24u64, tx)
+    raw_write_f32(addr + 28u64, ty)
+    raw_write_u32(addr + 32u64, count)
+}
+
+priv fn fluid_liquid_snow_tests_write_prop(
+    addr: u64,
+    x: f32,
+    aft: f32,
+    radius: f32,
+    immersion: f32,
+) needs { std.Unsafe } {
+    raw_write_f32(addr, x)
+    raw_write_f32(addr + 4u64, aft)
+    raw_write_f32(addr + 8u64, radius)
+    raw_write_f32(addr + 12u64, immersion)
+}
+
+priv fn fluid_liquid_snow_tests_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+priv fn fluid_liquid_snow_tests_close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn fluid_liquid_snow_tests_put_u32_le(mut v: Vec<u8>, off: u64, value: u32) {
+    v[off] = (value & 0xFFu32).to_u8()
+    v[off + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn fluid_liquid_snow_tests_put_u64_le(mut v: Vec<u8>, off: u64, value: u64) {
+    v[off] = (value & 0xFFu64).to_u8()
+    v[off + 1u64] = ((value >> 8u64) & 0xFFu64).to_u8()
+    v[off + 2u64] = ((value >> 16u64) & 0xFFu64).to_u8()
+    v[off + 3u64] = ((value >> 24u64) & 0xFFu64).to_u8()
+    v[off + 4u64] = ((value >> 32u64) & 0xFFu64).to_u8()
+    v[off + 5u64] = ((value >> 40u64) & 0xFFu64).to_u8()
+    v[off + 6u64] = ((value >> 48u64) & 0xFFu64).to_u8()
+    v[off + 7u64] = ((value >> 56u64) & 0xFFu64).to_u8()
+}
+
+priv fn fluid_liquid_snow_tests_rehash_bfl_frame(mut bytes: Vec<u8>) {
+    let len = bytes.len()
+    let h = std.hash.Blake3.new()
+    h.update(bytes.view_of()[0u64..64u64])
+    if len > 96u64 {
+        h.update(bytes.view_of()[96u64..len])
+    }
+    let digest = h.finish()
+    for i in 0u64..32u64 {
+        bytes[64u64 + i] = digest[i]
+    }
+}
+
+priv fn fluid_liquid_snow_tests_bfl_header_only(
+    frame: u32,
+    vertices: u32,
+    indices: u32,
+    whitewater: u32,
+    spheres: u32,
+    flags: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("BFLD")
+    out.push_u32_le(2u32)
+    out.push_u32_le(frame)
+    out.push_u32_le(vertices)
+    out.push_u32_le(indices)
+    out.push_u32_le(whitewater)
+    out.push_u32_le(spheres)
+    out.push_u32_le(flags)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0x3F800000u32)
+    out.push_u32_le(0u32)
+    let h = std.hash.Blake3.new()
+    h.update(out.view_of())
+    let digest = h.finish()
+    out.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fluid_liquid_snow_tests_basimsrc_header(snow_count: u32, liquid_count: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_str("BASIMSRC")
+    b.push_u32_le(1u32)
+    b.push_u32_le(snow_count)
+    b.push_u32_le(liquid_count)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fluid_liquid_snow_tests_spheres() -> Vec<BallisticSphere> {
+    let spheres = Vec.with_capacity<BallisticSphere>(2u64)
+    spheres.push(BallisticSphere {
+        centre: [1.5f32, -2.25f32, 0.75f32],
+        radius: 0.125f32,
+        velocity: [0.5f32, 1.5f32, -0.25f32],
+    })
+    spheres.push(BallisticSphere {
+        centre: [-3.0f32, 4.0f32, 5.5f32],
+        radius: 0.0f32,
+        velocity: [-1.0f32, 0.25f32, 0.75f32],
+    })
+    spheres
+}
+
+priv fn fluid_liquid_snow_tests_liquid_domain() -> BaLiquidDomain {
+    BaLiquidDomain {
+        min: [-1.0f32, -1.0f32, 0.0f32],
+        max: [1.0f32, 1.0f32, 2.0f32],
+        grid: [16u32, 16u32, 16u32],
+        fps: 24.0f32,
+        particles_per_cell: 8u32,
+        jitter: 0.7f32,
+        rate: 0.0f32,
+        weber: 3.0f32,
+        eject: 0.2f32,
+        custom_adhesion: 0u32,
+        adhesion_strength: 18.0f32,
+        contact_angle_deg: 28.0f32,
+        wall_friction: 0.85f32,
+        yield_stress: 4.5f32,
+        detach_velocity: 1.4f32,
+        band_voxels: 2.5f32,
+        pin_noise: 0.25f32,
+        custom_splash: 0u32,
+        splash_enabled: 1u32,
+        velocity_threshold: 1.25f32,
+        crest_threshold: 0.085f32,
+        radius_min_m: 0.0012f32,
+        radius_max_m: 0.0045f32,
+        lifetime_s: 2.0f32,
+        air_drag: 0.25f32,
+        max_particles: 0u32,
+        max_whitewater: 0u32,
+        viscosity: -1.0f32,
+        surface_tension: -1.0f32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_liquid_look() -> BaLiquidLook {
+    BaLiquidLook {
+        custom: 0u32,
+        ior: 0.0f32,
+        roughness: 0.0f32,
+        transmission: 0.0f32,
+        sss: 0.0f32,
+        base_color: [0.0f32, 0.0f32, 0.0f32],
+        absorption_color: [0.0f32, 0.0f32, 0.0f32],
+        absorption_density: 0.0f32,
+        scatter_color: [0.0f32, 0.0f32, 0.0f32],
+        scatter_density: 0.0f32,
+        anisotropy: 0.0f32,
+        coat: 0.0f32,
+        coat_roughness: 0.0f32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_liquid_emitter() -> BaEmitter {
+    BaEmitter {
+        scene: 0u64,
+        kind: BA_EMITTER_JET,
+        id: 0u32,
+        continuous: 1u32,
+        start_frame: 1u32,
+        end_frame: 10u32,
+        particles_per_cell: 8u32,
+        p0: [0.0f32, 0.0f32, 0.0f32],
+        p1: [0.0f32, 0.0f32, 1.0f32],
+        velocity: [0.0f32, 0.0f32, 1.0f32],
+        r0: 0.1f32,
+        r1: 0.1f32,
+        spread: 0.1f32,
+        turbulence: 0.1f32,
+        jitter: 0.7f32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_pbr_valid() -> BaPbr {
+    BaPbr {
+        base_color: [0.8f32, 0.8f32, 0.8f32],
+        metallic: 0.0f32,
+        roughness: 0.5f32,
+        ior: 1.5f32,
+        specular: 0.5f32,
+        coat: 0.0f32,
+        coat_roughness: 0.03f32,
+        transmission: 0.0f32,
+        sss: 0.0f32,
+        aniso: 0.0f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+        emission_strength: 0.0f32,
+        volume_absorption_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_absorption_density: 0.0f32,
+        volume_scatter_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_scatter_density: 0.0f32,
+        volume_anisotropy: 0.0f32,
+        thin_wall: 0u32,
+        bump: 0.0f32,
+        noise_scale: 1.0f32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_mock_vdb_bytes(frame: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(72u64)
+    b.push_byte(0x20u8)
+    b.push_byte(0x42u8)
+    b.push_byte(0x44u8)
+    b.push_byte(0x56u8)
+    b.push_u32_le(frame)
+    for i in 0u64..64u64 {
+        let v = (frame.to_u64() * 7u64 + i * 13u64 + 5u64) & 255u64
+        b.push_byte(v.to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv layer fluid_liquid_snow_tests_mock_sim: SimBackend {
+    fn gpu_available() -> bool {
+        true
+    }
+    fn wake_step(config: BaWakeConfig, props: [BaProp], t_ns: u64) -> WakeFrame fails { FfiError } {
+        let _ = config
+        let _ = props
+        let _ = t_ns
+        fail err_backend_unwired("fluid_liquid_snow_tests", "wake_step")
+    }
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_liquid_frame")
+    }
+    fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError } {
+        let _ = source
+        fluid_liquid_snow_tests_mock_vdb_bytes(frame)
+    }
+    fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError } {
+        let _ = config
+        let _ = mat
+        let _ = cache_dir
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_snow")
+    }
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_snow_frame")
+    }
+    fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        let _ = flags
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_cloth_raw")
+    }
+    fn solve_cloth_folds_raw(input: BaClothRawInput, hinges: [BaClothBendHinge]) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        let _ = hinges
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_cloth_folds_raw")
+    }
+    fn solve_scene_cloth(req: SceneClothRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_scene_cloth")
+    }
+    fn solve_scene_soft(req: SceneSoftRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_scene_soft")
+    }
+    fn solve_soft_step_raw(input: BaSoftRawInput) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_soft_step_raw")
+    }
+    fn solve_soft_layer_raw(layer_cfg: BaSoftLayer, payload: [u8]) -> Vec<f32> fails { FfiError } {
+        let _ = layer_cfg
+        let _ = payload
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_soft_layer_raw")
+    }
+    fn solve_soft_skin_raw(points: [f32], faces: [u32], constraints: [BaSoftConstraint], capsules: [BaSoftCapsule]) -> Vec<f32> fails { FfiError } {
+        let _ = points
+        let _ = faces
+        let _ = constraints
+        let _ = capsules
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_soft_skin_raw")
+    }
+    fn solve_hair_raw(input: BaHairRawInput) -> (Vec<f32>, BaHairSettleStats) fails { FfiError } {
+        let _ = input
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_hair_raw")
+    }
+    fn solve_hair_op(req: HairSolveRequest) -> HairSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_hair_op")
+    }
+    fn solve_garments(config: BaGarmentConfig, count: u64, cache_dir: Option<str>) -> BaGarmentStats fails { FfiError } {
+        let _ = config
+        let _ = count
+        let _ = cache_dir
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_garments")
+    }
+    fn solve_garment_system(source: GarmentSource) -> GarmentSolveResult fails { FfiError } {
+        let _ = source
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_garment_system")
+    }
+    fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        let _ = config
+        let _ = bodies
+        fail err_backend_unwired("fluid_liquid_snow_tests", "solve_rigid")
+    }
+    fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        let _ = sim
+        let _ = step
+        fail err_backend_unwired("fluid_liquid_snow_tests", "step_links")
+    }
+    fn step_links_ex(sim: LinksSim, step: BaLinksStep, collider_verts: [f32], targets: [f32]) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        let _ = sim
+        let _ = step
+        let _ = collider_verts
+        let _ = targets
+        fail err_backend_unwired("fluid_liquid_snow_tests", "step_links_ex")
+    }
+    fn bake_actor(req: ActorBakeRequest) -> (BaActorBakeInfo, ActorBakeRecord) fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("fluid_liquid_snow_tests", "bake_actor")
+    }
+}
+
+priv fn fluid_liquid_snow_tests_cube_mesh(offset: [f32; 3], half: f32, inverted: bool) -> FluidMesh {
+    let signs: [[f32; 3]; 8] = [
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        [-1.0f32, 1.0f32, 1.0f32],
+    ]
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    let normals = Vec.with_capacity<[f32; 3]>(8u64)
+    let velocities = Vec.with_capacity<[f32; 3]>(8u64)
+    for i in 0u64..8u64 {
+        let s = signs[i]
+        let px = offset[0u64] + s[0u64] * half
+        let py = offset[1u64] + s[1u64] * half
+        let pz = offset[2u64] + s[2u64] * half
+        positions.push([px, py, pz])
+        normals.push([px * 1.5f32 + 0.125f32, py * 0.75f32 - 0.25f32, pz * 2.0f32 + 0.5f32])
+        velocities.push([px * 0.5f32, py * 0.25f32 + 0.0625f32, pz * -0.125f32])
+    }
+    let faces: [u32; 36] = [
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        1u32, 0u32, 3u32, 1u32, 3u32, 2u32,
+        5u32, 1u32, 2u32, 5u32, 2u32, 6u32,
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+        3u32, 7u32, 6u32, 3u32, 6u32, 2u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+    ]
+    let indices = Vec.with_capacity<u32>(36u64)
+    for t in 0u64..12u64 {
+        let a = faces[t * 3u64]
+        let b = faces[t * 3u64 + 1u64]
+        let c = faces[t * 3u64 + 2u64]
+        if inverted {
+            indices.push(a)
+            indices.push(c)
+            indices.push(b)
+        } else {
+            indices.push(a)
+            indices.push(b)
+            indices.push(c)
+        }
+    }
+    FluidMesh { positions: positions, normals: normals, velocities: velocities, indices: indices }
+}
+
+priv fn fluid_liquid_snow_tests_append_mesh(mut dst: FluidMesh, src: FluidMesh) {
+    let base = dst.positions.len().to_u32()
+    for i in 0u64..src.positions.len() {
+        dst.positions.push(src.positions[i])
+        dst.normals.push(src.normals[i])
+        dst.velocities.push(src.velocities[i])
+    }
+    for i in 0u64..src.indices.len() {
+        dst.indices.push(base + src.indices[i])
+    }
+}
+
+priv fn fluid_liquid_snow_tests_simple_mesh(offset_x: f32) -> FluidMesh {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    let normals = Vec.with_capacity<[f32; 3]>(3u64)
+    let velocities = Vec.with_capacity<[f32; 3]>(3u64)
+    let indices = Vec.with_capacity<u32>(3u64)
+    positions.push([offset_x, 0.0f32, 0.0f32])
+    positions.push([offset_x + 1.0f32, 0.0f32, 0.0f32])
+    positions.push([offset_x, 1.0f32, 0.0f32])
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    normals.push([0.0f32, 1.0f32, 0.0f32])
+    normals.push([1.0f32, 0.0f32, 0.0f32])
+    velocities.push([0.25f32, -0.5f32, 0.125f32])
+    velocities.push([-0.25f32, 0.5f32, 0.25f32])
+    velocities.push([0.0f32, 0.125f32, -0.25f32])
+    indices.push(0u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    FluidMesh { positions: positions, normals: normals, velocities: velocities, indices: indices }
+}
+
+priv fn fluid_liquid_snow_tests_clone_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn fluid_liquid_snow_tests_base_liquid() -> LiquidSource {
+    LiquidSource {
+        id: 1u32,
+        kind: "jet",
+        preset: "water",
+        material: 0u32,
+        spray_material: 1u32,
+        fps: 24.0f32,
+        fps_base: 1.0f32,
+        cache_dir: Option<str>.None,
+        config_hash: [1u8; 32],
+        options: BaLiquidOptions.standard(),
+        closing_iters: Option<u32>.None,
+        cull_interior_cavities: false,
+        frames: Map.new<u32, CachedJetSurface>(),
+        mixed: false,
+        has_foam: false,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_b3_digest(o: BaLiquidOptions) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    o.hash_into(mut h)
+    h.finish()
+}
+
+priv fn fluid_liquid_snow_tests_droplet(radius: f32, x: f32) -> GpuWhitewater {
+    GpuWhitewater {
+        pos_life: [x, 0.0f32, 0.0f32, 1.0f32],
+        vel_kind: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        meta: [radius, 1.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn fluid_liquid_snow_tests_max_dist(mesh: FluidMesh, center: [f32; 3]) -> f32 {
+    let best = 0.0f32
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        let dx = p[0u64] - center[0u64]
+        let dy = p[1u64] - center[1u64]
+        let dz = p[2u64] - center[2u64]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > best { best = d }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// fluid.blood
+// ---------------------------------------------------------------------------
+
+test "fluid eval_wake_cpu produces finite masks and unit normals" {
+    provide { std.Unsafe, FfiOs, SimBackend.Standalone } {
+        let cfg1 = BaWakeConfig {
+            width: 9u32,
+            height: 7u32,
+            v_boat_m_s: 6.0f32,
+            beam_m: 2.2f32,
+            length_m: 5.5f32,
+            meters_per_px: 0.02f32,
+            transom_px: [3.0f32, 2.0f32],
+            prop_count: 0u32,
+            props: [BaProp.zero(), BaProp.zero()],
+        }
+        let props0 = Vec.new<BaProp>()
+        let frame0 = eval_wake_cpu(cfg1, props0.view_of(), 350000000u64)?
+        assert frame0.width == 9u32
+        assert frame0.height == 7u32
+        assert frame0.coverage.len() == 63u64
+        assert frame0.bubble_opacity.len() == 63u64
+        assert frame0.spray.len() == 63u64
+        assert frame0.height_map.len() == 63u64
+        assert frame0.normal.len() == 189u64
+        check_finite_f32_slice("coverage", frame0.coverage.view_of())?
+        check_finite_f32_slice("bubble", frame0.bubble_opacity.view_of())?
+        check_finite_f32_slice("spray", frame0.spray.view_of())?
+        check_finite_f32_slice("height", frame0.height_map.view_of())?
+        check_finite_f32_slice("normal", frame0.normal.view_of())?
+        for cell in 0u64..63u64 {
+            let nx = frame0.normal[cell * 3u64]
+            let ny = frame0.normal[cell * 3u64 + 1u64]
+            let nz = frame0.normal[cell * 3u64 + 2u64]
+            let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            assert fluid_liquid_snow_tests_close(len, 1.0f32, 0.0001f32)
+        }
+
+        let prop_list = Vec.with_capacity<BaProp>(2u64)
+        prop_list.push(BaProp { x_offset_m: -0.4f32, aft_m: 0.2f32, radius_m: 0.3f32, immersion: 0.5f32 })
+        prop_list.push(BaProp { x_offset_m: 0.4f32, aft_m: 0.15f32, radius_m: 0.25f32, immersion: 0.4f32 })
+        let cfg2 = BaWakeConfig {
+            width: 5u32,
+            height: 4u32,
+            v_boat_m_s: 6.0f32,
+            beam_m: 2.2f32,
+            length_m: 5.5f32,
+            meters_per_px: 0.02f32,
+            transom_px: [3.0f32, 2.0f32],
+            prop_count: 2u32,
+            props: [prop_list[0u64], prop_list[1u64]],
+        }
+        let frame2 = eval_wake_cpu(cfg2, prop_list.view_of(), 350000000u64)?
+        assert frame2.coverage.len() == 20u64
+        assert frame2.normal.len() == 60u64
+        check_finite_f32_slice("coverage2", frame2.coverage.view_of())?
+        check_finite_f32_slice("normal2", frame2.normal.view_of())?
+
+        let bad_prop = Vec.with_capacity<BaProp>(1u64)
+        bad_prop.push(BaProp { x_offset_m: 0.0f32, aft_m: 0.0f32, radius_m: 0.001f32, immersion: 0.5f32 })
+        let bad_prop_ok = try {
+            let _ = eval_wake_cpu(cfg1, bad_prop.view_of(), 0u64)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_prop_ok
+
+        let bad_grid = BaWakeConfig {
+            width: 0u32,
+            height: 4u32,
+            v_boat_m_s: 6.0f32,
+            beam_m: 2.2f32,
+            length_m: 5.5f32,
+            meters_per_px: 0.02f32,
+            transom_px: [0.0f32, 0.0f32],
+            prop_count: 0u32,
+            props: [BaProp.zero(), BaProp.zero()],
+        }
+        let bad_grid_ok = try {
+            let _ = eval_wake_cpu(bad_grid, props0.view_of(), 0u64)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_grid_ok
+    }
+}
+
+test "fluid C ABI create validates prop count step and all mask passes" {
+    provide { std.Unsafe, FfiOs, SimBackend.Standalone } {
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+
+        let cfg0 = FfiOs.alloc(100u64)
+        defer FfiOs.free(cfg0)
+        fluid_liquid_snow_tests_write_wake_header(cfg0, 8u32, 6u32, 5.0f32, 2.0f32, 6.0f32, 0.02f32, 4.0f32, 5.0f32, 0u32)
+        let zero_prop = try {
+            impl_ba_fluid_create(cfg0, out)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert zero_prop
+
+        fluid_liquid_snow_tests_write_wake_header(cfg0, 8u32, 6u32, 5.0f32, 2.0f32, 6.0f32, 0.02f32, 4.0f32, 5.0f32, 3u32)
+        let three_prop = try {
+            impl_ba_fluid_create(cfg0, out)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert three_prop
+
+        let cfg = FfiOs.alloc(68u64)
+        defer FfiOs.free(cfg)
+        fluid_liquid_snow_tests_write_wake_header(cfg, 8u32, 6u32, 5.0f32, 2.0f32, 6.0f32, 0.02f32, 4.0f32, 5.0f32, 1u32)
+        fluid_liquid_snow_tests_write_prop(cfg + 36u64, -0.4f32, 0.2f32, 0.3f32, 0.5f32)
+        raw_write_u32(cfg + 52u64, 0xAAAAAAAAu32)
+        raw_write_u32(cfg + 56u64, 0xAAAAAAAAu32)
+        raw_write_u32(cfg + 60u64, 0xAAAAAAAAu32)
+        raw_write_u32(cfg + 64u64, 0xAAAAAAAAu32)
+        impl_ba_fluid_create(cfg, out)?
+        let sim = raw_read_u64(out)
+
+        let cells = 48u64
+        let req = FfiOs.alloc(8u64)
+        defer FfiOs.free(req)
+        let outbuf = FfiOs.alloc(576u64)
+        defer FfiOs.free(outbuf)
+
+        let before_step = try {
+            impl_ba_fluid_read_mask(sim, 0u32, outbuf, cells, req)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert before_step
+
+        impl_ba_fluid_step_ns(sim, 100000000u64)?
+
+        for pass in 0u64..5u64 {
+            let expected_len: u64 = if pass == 4u64 { cells * 3u64 } else { cells }
+            raw_write_u64(req, 0u64)
+            impl_ba_fluid_read_mask(sim, pass.to_u32(), outbuf, expected_len, req)?
+            assert raw_read_u64(req) == expected_len
+            let vals = read_f32_slice(outbuf, expected_len)?
+            check_finite_f32_slice("fluid mask", vals.view_of())?
+            if pass == 4u64 {
+                for cell in 0u64..cells {
+                    let nx = vals[cell * 3u64]
+                    let ny = vals[cell * 3u64 + 1u64]
+                    let nz = vals[cell * 3u64 + 2u64]
+                    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                    assert fluid_liquid_snow_tests_close(len, 1.0f32, 0.0001f32)
+                }
+            }
+        }
+
+        let pass5 = try {
+            impl_ba_fluid_read_mask(sim, 5u32, outbuf, 576u64, req)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert pass5
+
+        raw_write_u64(req, 0u64)
+        let small = try {
+            impl_ba_fluid_read_mask(sim, 0u32, outbuf, 10u64, req)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .BufferTooSmall
+        }
+        assert small
+        assert raw_read_u64(req) == cells
+
+        impl_ba_fluid_free(sim)?
+        let double_free = try {
+            impl_ba_fluid_free(sim)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidHandle
+        }
+        assert double_free
+    }
+}
+
+test "fluid C ABI two prop create step matches eval_wake_cpu" {
+    provide { std.Unsafe, FfiOs, SimBackend.Standalone } {
+        let cfg = FfiOs.alloc(68u64)
+        defer FfiOs.free(cfg)
+        fluid_liquid_snow_tests_write_wake_header(cfg, 8u32, 6u32, 5.0f32, 2.0f32, 6.0f32, 0.02f32, 4.0f32, 5.0f32, 2u32)
+        fluid_liquid_snow_tests_write_prop(cfg + 36u64, -0.4f32, 0.2f32, 0.3f32, 0.5f32)
+        fluid_liquid_snow_tests_write_prop(cfg + 52u64, 0.4f32, 0.15f32, 0.25f32, 0.4f32)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_fluid_create(cfg, out)?
+        let sim = raw_read_u64(out)
+        impl_ba_fluid_step_ns(sim, 250000000u64)?
+
+        let cells = 48u64
+        let req = FfiOs.alloc(8u64)
+        defer FfiOs.free(req)
+        let cov_buf = FfiOs.alloc(cells * 4u64)
+        defer FfiOs.free(cov_buf)
+        let norm_buf = FfiOs.alloc(cells * 3u64 * 4u64)
+        defer FfiOs.free(norm_buf)
+        impl_ba_fluid_read_mask(sim, 0u32, cov_buf, cells, req)?
+        assert raw_read_u64(req) == cells
+        impl_ba_fluid_read_mask(sim, 4u32, norm_buf, cells * 3u64, req)?
+        assert raw_read_u64(req) == cells * 3u64
+        let cov = read_f32_slice(cov_buf, cells)?
+        let norms = read_f32_slice(norm_buf, cells * 3u64)?
+        check_finite_f32_slice("coverage", cov.view_of())?
+        check_finite_f32_slice("normal", norms.view_of())?
+
+        let props = Vec.with_capacity<BaProp>(2u64)
+        props.push(BaProp { x_offset_m: -0.4f32, aft_m: 0.2f32, radius_m: 0.3f32, immersion: 0.5f32 })
+        props.push(BaProp { x_offset_m: 0.4f32, aft_m: 0.15f32, radius_m: 0.25f32, immersion: 0.4f32 })
+        let direct_cfg = BaWakeConfig {
+            width: 8u32,
+            height: 6u32,
+            v_boat_m_s: 5.0f32,
+            beam_m: 2.0f32,
+            length_m: 6.0f32,
+            meters_per_px: 0.02f32,
+            transom_px: [4.0f32, 5.0f32],
+            prop_count: 2u32,
+            props: [props[0u64], props[1u64]],
+        }
+        let direct = eval_wake_cpu(direct_cfg, props.view_of(), 250000000u64)?
+        for i in 0u64..cells {
+            assert fluid_liquid_snow_tests_bits_eq(cov[i], direct.coverage[i])
+        }
+        impl_ba_fluid_free(sim)?
+    }
+}
+priv fn fluid_liquid_snow_tests_bjet_surface() -> CachedJetSurface {
+    let wet_mask = Vec.with_capacity<f32>(4u64)
+    wet_mask.push(0.0f32)
+    wet_mask.push(0.25f32)
+    wet_mask.push(0.5f32)
+    wet_mask.push(1.0f32)
+    let spheres = Vec.with_capacity<BallisticSphere>(2u64)
+    spheres.push(BallisticSphere {
+        centre: [1.5f32, -2.25f32, 0.75f32],
+        radius: 0.125f32,
+        velocity: [0.5f32, 1.5f32, -0.25f32],
+    })
+    spheres.push(BallisticSphere {
+        centre: [-3.0f32, 4.0f32, 5.5f32],
+        radius: 0.0f32,
+        velocity: [-1.0f32, 0.25f32, 0.75f32],
+    })
+    CachedJetSurface {
+        liquid: fluid_liquid_snow_tests_simple_mesh(0.0f32),
+        spray: Option<FluidMesh>.Some(fluid_liquid_snow_tests_simple_mesh(2.0f32)),
+        wetting_mesh: Option<FluidMesh>.Some(fluid_liquid_snow_tests_simple_mesh(-2.0f32)),
+        wetting_mask: wet_mask,
+        spheres: spheres,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// liquid.blood options / droplets / culling
+// ---------------------------------------------------------------------------
+
+test "liquid BaLiquidOptions layout validation flags hash and apply" {
+    let base = BaLiquidOptions.standard()
+    assert std.mem.size_of<BaLiquidOptions>() == 92u64
+    assert std.mem.align_of<BaLiquidOptions>() == 4u64
+    base.validate()?
+
+    let bad_size = BaLiquidOptions.standard()
+    bad_size.abi_size = 91u32
+    let bad_size_ok = try {
+        bad_size.validate()?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_size_ok
+
+    let bad_ver = BaLiquidOptions.standard()
+    bad_ver.version = 2u32
+    let bad_ver_ok = try {
+        bad_ver.validate()?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_ver_ok
+
+    let unknown_bit = BaLiquidOptions.standard()
+    unknown_bit.flags = 512u32
+    let unknown_ok = try {
+        unknown_bit.validate()?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert unknown_ok
+
+    let known = BaLiquidOptions.standard()
+    known.flags = BA_LIQUID_HAS_CLOSING_ITERS | BA_LIQUID_CULL_INTERIOR_CAVITIES
+    known.validate()?
+
+    let h0 = fluid_liquid_snow_tests_b3_digest(base)
+    let h0_again = fluid_liquid_snow_tests_b3_digest(base)
+    assert bytes_eq(h0, h0_again)
+    let reserved = BaLiquidOptions.standard()
+    reserved.reserved = 2u32
+    let h_reserved = fluid_liquid_snow_tests_b3_digest(reserved)
+    assert !bytes_eq(h0, h_reserved)
+    let cull = BaLiquidOptions.standard()
+    cull.flags = BA_LIQUID_CULL_INTERIOR_CAVITIES
+    cull.validate()?
+    let h_cull = fluid_liquid_snow_tests_b3_digest(cull)
+    assert !bytes_eq(h0, h_cull)
+    assert !bytes_eq(h_reserved, h_cull)
+
+    let src_default = fluid_liquid_snow_tests_base_liquid()
+    apply_liquid_options(base, mut src_default)?
+    assert src_default.closing_iters is .None
+    assert !src_default.cull_interior_cavities
+    assert src_default.options.flags == 0u32
+
+    let o_zero = BaLiquidOptions.standard()
+    o_zero.flags = BA_LIQUID_HAS_CLOSING_ITERS
+    o_zero.reserved = 0u32
+    let src_zero = fluid_liquid_snow_tests_base_liquid()
+    apply_liquid_options(o_zero, mut src_zero)?
+    assert src_zero.closing_iters is .Some(0u32)
+    assert !src_zero.cull_interior_cavities
+
+    let o_two = BaLiquidOptions.standard()
+    o_two.flags = BA_LIQUID_HAS_CLOSING_ITERS
+    o_two.reserved = 2u32
+    let src_two = fluid_liquid_snow_tests_base_liquid()
+    apply_liquid_options(o_two, mut src_two)?
+    assert src_two.closing_iters is .Some(2u32)
+
+    let o_cull = BaLiquidOptions.standard()
+    o_cull.flags = BA_LIQUID_CULL_INTERIOR_CAVITIES
+    let src_cull = fluid_liquid_snow_tests_base_liquid()
+    apply_liquid_options(o_cull, mut src_cull)?
+    assert src_cull.cull_interior_cavities
+    assert src_cull.closing_iters is .None
+
+    let o_both = BaLiquidOptions.standard()
+    o_both.flags = BA_LIQUID_HAS_CLOSING_ITERS | BA_LIQUID_CULL_INTERIOR_CAVITIES
+    o_both.reserved = 5u32
+    let src_both = fluid_liquid_snow_tests_base_liquid()
+    apply_liquid_options(o_both, mut src_both)?
+    assert src_both.closing_iters is .Some(5u32)
+    assert src_both.cull_interior_cavities
+    assert src_both.options.reserved == 5u32
+
+    let bad_apply = BaLiquidOptions.standard()
+    bad_apply.abi_size = 96u32
+    let src_rollback = fluid_liquid_snow_tests_base_liquid()
+    let bad_apply_ok = try {
+        apply_liquid_options(bad_apply, mut src_rollback)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_apply_ok
+    assert src_rollback.closing_iters is .None
+    assert !src_rollback.cull_interior_cavities
+    assert src_rollback.options.abi_size == 92u32
+}
+
+test "liquid scene native optics material install and transform validation" {
+    let env = std.sys.EnvMap.empty()
+    provide { std.Unsafe, FfiOs, std.sys.Env.Fixed(move env) } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let domain = FfiOs.alloc(140u64)
+        defer FfiOs.free(domain)
+        write_BaLiquidDomain(domain, fluid_liquid_snow_tests_liquid_domain())?
+        let look = FfiOs.alloc(76u64)
+        defer FfiOs.free(look)
+        write_BaLiquidLook(look, fluid_liquid_snow_tests_liquid_look())?
+        let emitters = FfiOs.alloc(88u64)
+        defer FfiOs.free(emitters)
+        write_BaEmitter(emitters, fluid_liquid_snow_tests_liquid_emitter())?
+        let preset = fluid_liquid_snow_tests_alloc_cstr("water")
+        defer FfiOs.free(preset)
+        impl_ba_scene_liquid(scene, preset, BA_NATIVE_OPTICS, domain, look, emitters, 1u64, 0u64, 0u64)?
+        let (si, bi, st) = scene_take(scene)?
+        assert st.liquids.len() == 1u64
+        assert st.edited
+        let src = st.liquids[0u64].clone()
+        assert src.material != BA_NATIVE_OPTICS
+        assert src.spray_material != BA_NATIVE_OPTICS
+        assert st.find_material_idx(src.material) is .Some(_)
+        assert st.find_material_idx(src.spray_material) is .Some(_)
+        for i in 0u64..st.materials.len() {
+            assert st.materials[i].id != BA_NATIVE_OPTICS
+            assert st.materials[i].name.starts_with("Liquid.")
+        }
+        let spec_opt = src.spec.clone()
+        if spec_opt is .Some(spec) {
+            assert spec.domain is .Some(_)
+            assert spec.look is .Some(_)
+            assert spec.emitters.len() == 1u64
+            assert spec.obstacles.len() == 0u64
+        } else {
+            assert false
+        }
+        scene_put(si, bi, move st)
+
+        let o_zero = BaLiquidOptions.standard()
+        o_zero.flags = BA_LIQUID_HAS_TRANSFORM
+        o_zero.rotation_xyzw = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let zero_validate = try {
+            o_zero.validate()?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert zero_validate
+        let src_zero = fluid_liquid_snow_tests_base_liquid()
+        let zero_apply = try {
+            apply_liquid_options(o_zero, mut src_zero)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert zero_apply
+        assert src_zero.options.flags == 0u32
+
+        let o_nan = BaLiquidOptions.standard()
+        o_nan.flags = BA_LIQUID_HAS_TRANSFORM
+        o_nan.origin[1u64] = std.f32.from_bits(0x7FC00000u32)
+        let nan_validate = try {
+            o_nan.validate()?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert nan_validate
+        let src_nan = fluid_liquid_snow_tests_base_liquid()
+        let nan_apply = try {
+            apply_liquid_options(o_nan, mut src_nan)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert nan_apply
+        assert src_nan.options.flags == 0u32
+
+        let bad_opts = FfiOs.alloc(92u64)
+        defer FfiOs.free(bad_opts)
+        write_BaLiquidOptions(bad_opts, o_zero)?
+        let bad_scene_ok = try {
+            impl_ba_scene_liquid_ex(scene, preset, BA_NATIVE_OPTICS, domain, look, emitters, 1u64, 0u64, 0u64, bad_opts, 0u64, 0u64, 0u64, 0u64)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_scene_ok
+        let (si2, bi2, st2) = scene_take(scene)?
+        assert st2.liquids.len() == 1u64
+        scene_put(si2, bi2, move st2)
+    }
+}
+
+test "liquid smooth_droplets preserves sub millimeter radii and filters invalid" {
+    let pts = Vec.with_capacity<GpuWhitewater>(2u64)
+    pts.push(fluid_liquid_snow_tests_droplet(0.0002f32, 3.0f32))
+    pts.push(fluid_liquid_snow_tests_droplet(0.00005f32, -2.0f32))
+    let mesh = smooth_droplets(pts.view_of(), 24.0f32, false)?
+    assert mesh.positions.len() == 84u64
+    assert mesh.normals.len() == 84u64
+    assert mesh.velocities.len() == 84u64
+    assert mesh.indices.len() == 480u64
+    let max1 = 0.0f32
+    for i in 0u64..42u64 {
+        let p = mesh.positions[i]
+        let dx = p[0u64] - 3.0f32
+        let dy = p[1u64]
+        let dz = p[2u64]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > max1 { max1 = d }
+    }
+    assert fluid_liquid_snow_tests_close(max1, 0.0002f32, 0.0000005f32)
+    assert max1 < 0.001f32
+    let max2 = 0.0f32
+    for i in 42u64..84u64 {
+        let p = mesh.positions[i]
+        let dx = p[0u64] + 2.0f32
+        let dy = p[1u64]
+        let dz = p[2u64]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > max2 { max2 = d }
+    }
+    assert fluid_liquid_snow_tests_close(max2, 0.00005f32, 0.0000005f32)
+    assert max2 < 0.001f32
+
+    let bad = Vec.with_capacity<GpuWhitewater>(5u64)
+    bad.push(fluid_liquid_snow_tests_droplet(0.0f32, 0.0f32))
+    bad.push(fluid_liquid_snow_tests_droplet(-0.0001f32, 1.0f32))
+    bad.push(fluid_liquid_snow_tests_droplet(std.f32.from_bits(0x7FC00000u32), 2.0f32))
+    bad.push(fluid_liquid_snow_tests_droplet(std.f32.from_bits(0x7F800000u32), 3.0f32))
+    bad.push(fluid_liquid_snow_tests_droplet(-0.0f32, 4.0f32))
+    let empty = smooth_droplets(bad.view_of(), 24.0f32, false)?
+    assert empty.positions.len() == 0u64
+    assert empty.normals.len() == 0u64
+    assert empty.velocities.len() == 0u64
+    assert empty.indices.len() == 0u64
+
+    let mixed = Vec.with_capacity<GpuWhitewater>(3u64)
+    mixed.push(fluid_liquid_snow_tests_droplet(0.0f32, 0.0f32))
+    mixed.push(fluid_liquid_snow_tests_droplet(0.0003f32, 0.5f32))
+    mixed.push(fluid_liquid_snow_tests_droplet(std.f32.from_bits(0x7FC00000u32), 1.0f32))
+    let one = smooth_droplets(mixed.view_of(), 24.0f32, true)?
+    assert one.positions.len() == 42u64
+    assert one.indices.len() == 240u64
+
+    let filtered = Vec.with_capacity<GpuWhitewater>(1u64)
+    filtered.push(GpuWhitewater {
+        pos_life: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        vel_kind: [0.5f32, 0.0f32, 0.0f32, 0.0f32],
+        meta: [0.001f32, 1.0f32, 0.0f32, 0.0f32],
+    })
+    let no_life = smooth_droplets(filtered.view_of(), 24.0f32, false)?
+    assert no_life.positions.len() == 0u64
+}
+
+test "liquid cull_interior_cavities removes inward box and keeps open or outward" {
+    let outer_for_mix = fluid_liquid_snow_tests_cube_mesh([0.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let outer_ref = fluid_liquid_snow_tests_cube_mesh([0.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let inner = fluid_liquid_snow_tests_cube_mesh([0.0f32, 0.0f32, 0.0f32], 0.5f32, true)
+    let mix = outer_for_mix
+    fluid_liquid_snow_tests_append_mesh(mut mix, inner)
+    let culled = cull_interior_cavities(mix)
+    assert culled.positions.len() == 8u64
+    assert culled.normals.len() == 8u64
+    assert culled.velocities.len() == 8u64
+    assert culled.indices.len() == 36u64
+    for i in 0u64..8u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_bits_eq(culled.positions[i][a], outer_ref.positions[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(culled.normals[i][a], outer_ref.normals[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(culled.velocities[i][a], outer_ref.velocities[i][a])
+        }
+    }
+    for i in 0u64..36u64 {
+        assert culled.indices[i] == outer_ref.indices[i]
+    }
+
+    let inward_only = fluid_liquid_snow_tests_cube_mesh([0.0f32, 0.0f32, 0.0f32], 0.5f32, true)
+    let gone = cull_interior_cavities(inward_only)
+    assert gone.positions.len() == 0u64
+    assert gone.normals.len() == 0u64
+    assert gone.velocities.len() == 0u64
+    assert gone.indices.len() == 0u64
+
+    let sheet_pos = Vec.with_capacity<[f32; 3]>(4u64)
+    sheet_pos.push([0.0f32, 0.0f32, 0.0f32])
+    sheet_pos.push([1.0f32, 0.0f32, 0.0f32])
+    sheet_pos.push([1.0f32, 1.0f32, 0.0f32])
+    sheet_pos.push([0.0f32, 1.0f32, 0.0f32])
+    let sheet_norm = Vec.with_capacity<[f32; 3]>(4u64)
+    let sheet_vel = Vec.with_capacity<[f32; 3]>(4u64)
+    for i in 0u64..4u64 {
+        sheet_norm.push([0.0f32, 0.0f32, -1.0f32])
+        sheet_vel.push([0.5f32, 0.25f32 * i.to_f32(), -0.125f32])
+    }
+    let sheet_idx = Vec.with_capacity<u32>(6u64)
+    sheet_idx.push(0u32)
+    sheet_idx.push(2u32)
+    sheet_idx.push(1u32)
+    sheet_idx.push(0u32)
+    sheet_idx.push(3u32)
+    sheet_idx.push(2u32)
+    let sheet = FluidMesh { positions: sheet_pos, normals: sheet_norm, velocities: sheet_vel, indices: sheet_idx }
+    let sheet_ref = sheet.clone()
+    let sheet_kept = cull_interior_cavities(sheet)
+    assert sheet_kept.positions.len() == 4u64
+    assert sheet_kept.indices.len() == 6u64
+    for i in 0u64..4u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_bits_eq(sheet_kept.positions[i][a], sheet_ref.positions[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(sheet_kept.normals[i][a], sheet_ref.normals[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(sheet_kept.velocities[i][a], sheet_ref.velocities[i][a])
+        }
+    }
+    for i in 0u64..6u64 {
+        assert sheet_kept.indices[i] == sheet_ref.indices[i]
+    }
+
+    let two_a = fluid_liquid_snow_tests_cube_mesh([0.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let two_b = fluid_liquid_snow_tests_cube_mesh([10.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let both = two_a
+    fluid_liquid_snow_tests_append_mesh(mut both, two_b)
+    let both_ref = fluid_liquid_snow_tests_cube_mesh([0.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let second_ref = fluid_liquid_snow_tests_cube_mesh([10.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let both_kept = cull_interior_cavities(both)
+    assert both_kept.positions.len() == 16u64
+    assert both_kept.indices.len() == 72u64
+    for i in 0u64..8u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_bits_eq(both_kept.positions[i][a], both_ref.positions[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(both_kept.positions[8u64 + i][a], second_ref.positions[i][a])
+        }
+    }
+    for i in 0u64..36u64 {
+        assert both_kept.indices[i] == both_ref.indices[i]
+        assert both_kept.indices[36u64 + i] == second_ref.indices[i] + 8u32
+    }
+}
+
+test "liquid BFLD v2 frame and BFLS envelope roundtrip reject v1 and legacy" {
+    let mesh = fluid_liquid_snow_tests_simple_mesh(0.0f32)
+    let spheres = fluid_liquid_snow_tests_spheres()
+    let enc = encode_bfluid_v2_frame(17u32, mesh, spheres.view_of())?
+    let ev = enc.view_of()
+    assert enc.len() > 96u64
+    assert ev[0u64] == 66u8
+    assert ev[1u64] == 70u8
+    assert ev[2u64] == 76u8
+    assert ev[3u64] == 68u8
+    assert load_u32_le(ev, 4u64) == 2u32
+    assert load_u32_le(ev, 8u64) == 17u32
+    assert load_u32_le(ev, 12u64) == 3u32
+    assert load_u32_le(ev, 16u64) == 3u32
+    assert load_u32_le(ev, 20u64) == 0u32
+    assert load_u32_le(ev, 24u64) == 2u32
+    assert load_u32_le(ev, 28u64) == 0u32
+    for a in 0u64..3u64 {
+        assert fluid_liquid_snow_tests_bits_eq(std.f32.from_bits(load_u32_le(ev, 32u64 + a * 4u64)), 0.0f32)
+    }
+    for a in 0u64..3u64 {
+        assert fluid_liquid_snow_tests_bits_eq(std.f32.from_bits(load_u32_le(ev, 44u64 + a * 4u64)), 0.0f32)
+    }
+    assert fluid_liquid_snow_tests_bits_eq(std.f32.from_bits(load_u32_le(ev, 56u64)), 1.0f32)
+    assert load_u32_le(ev, 60u64) == 0u32
+    let h = std.hash.Blake3.new()
+    h.update(ev[0u64..64u64])
+    h.update(ev[96u64..enc.len()])
+    let digest = h.finish()
+    for i in 0u64..32u64 {
+        assert ev[64u64 + i] == digest[i]
+    }
+
+    let (frame, dm, ds) = decode_bfluid_v2_frame(ev)?
+    assert frame == 17u32
+    let exp_mesh = fluid_liquid_snow_tests_simple_mesh(0.0f32)
+    let exp_spheres = fluid_liquid_snow_tests_spheres()
+    assert dm.positions.len() == 3u64
+    assert dm.normals.len() == 3u64
+    assert dm.velocities.len() == 3u64
+    assert dm.indices.len() == 3u64
+    for i in 0u64..3u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_bits_eq(dm.positions[i][a], exp_mesh.positions[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(dm.normals[i][a], exp_mesh.normals[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(dm.velocities[i][a], exp_mesh.velocities[i][a])
+        }
+        assert dm.indices[i] == exp_mesh.indices[i]
+    }
+    assert ds.len() == 2u64
+    for i in 0u64..2u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_bits_eq(ds[i].centre[a], exp_spheres[i].centre[a])
+            assert fluid_liquid_snow_tests_bits_eq(ds[i].velocity[a], exp_spheres[i].velocity[a])
+        }
+        assert fluid_liquid_snow_tests_bits_eq(ds[i].radius, exp_spheres[i].radius)
+    }
+
+    let tampered_payload = fluid_liquid_snow_tests_clone_bytes(ev)
+    let last = tampered_payload.len() - 1u64
+    tampered_payload[last] = tampered_payload[last] ^ 0xFFu8
+    let payload_bad = try {
+        let _ = decode_bfluid_v2_frame(tampered_payload.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert payload_bad
+
+    let bad_reserved = fluid_liquid_snow_tests_clone_bytes(ev)
+    fluid_liquid_snow_tests_put_u32_le(mut bad_reserved, 60u64, 1u32)
+    fluid_liquid_snow_tests_rehash_bfl_frame(mut bad_reserved)
+    let reserved_bad = try {
+        let _ = decode_bfluid_v2_frame(bad_reserved.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert reserved_bad
+
+    let bad_quat = fluid_liquid_snow_tests_clone_bytes(ev)
+    for i in 0u64..4u64 {
+        fluid_liquid_snow_tests_put_u32_le(mut bad_quat, 44u64 + i * 4u64, 0u32)
+    }
+    fluid_liquid_snow_tests_rehash_bfl_frame(mut bad_quat)
+    let quat_bad = try {
+        let _ = decode_bfluid_v2_frame(bad_quat.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert quat_bad
+
+    let v1_bytes = fluid_liquid_snow_tests_clone_bytes(ev)
+    fluid_liquid_snow_tests_put_u32_le(mut v1_bytes, 4u64, 1u32)
+    let v1_bad = try {
+        let _ = decode_bfluid_v2_frame(v1_bytes.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert v1_bad
+
+    let legacy_b = std.bytes.Bytes.with_capacity(8u64 + ev.len())
+    legacy_b.push_str("BFLUID01")
+    legacy_b.push_bytes(ev)
+    let legacy = std.bytes.Bytes.into_vec(move legacy_b)
+    let legacy_frame_bad = try {
+        let _ = decode_bfluid_v2_frame(legacy.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert legacy_frame_bad
+    let legacy_v2_bad = try {
+        let _ = decode_bfluid_v2(legacy.view_of(), 17u32)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert legacy_v2_bad
+
+    let surface = fluid_liquid_snow_tests_bjet_surface()
+    let bfls = encode_bfluid_v2(17u32, surface)?
+    let bv = bfls.view_of()
+    assert bfls.len() > 48u64
+    assert bv[0u64] == 66u8
+    assert bv[1u64] == 70u8
+    assert bv[2u64] == 76u8
+    assert bv[3u64] == 83u8
+    assert load_u32_le(bv, 4u64) == 2u32
+    assert load_u32_le(bv, 8u64) == 17u32
+    assert load_u32_le(bv, 12u64) == 3u32
+    let hb = std.hash.Blake3.new()
+    hb.update(bv[0u64..16u64])
+    hb.update(bv[48u64..bfls.len()])
+    let bd = hb.finish()
+    for i in 0u64..32u64 {
+        assert bv[16u64 + i] == bd[i]
+    }
+
+    let dec = decode_bfluid_v2(bv, 17u32)?
+    let exp_liquid = fluid_liquid_snow_tests_simple_mesh(0.0f32)
+    let exp_spray = fluid_liquid_snow_tests_simple_mesh(2.0f32)
+    let exp_wet = fluid_liquid_snow_tests_simple_mesh(-2.0f32)
+    assert dec.liquid.positions.len() == 3u64
+    for i in 0u64..3u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_bits_eq(dec.liquid.positions[i][a], exp_liquid.positions[i][a])
+            assert fluid_liquid_snow_tests_bits_eq(dec.liquid.velocities[i][a], exp_liquid.velocities[i][a])
+        }
+    }
+    if dec.spray is .Some(sp) {
+        assert sp.positions.len() == 3u64
+        assert sp.indices.len() == 3u64
+        for i in 0u64..3u64 {
+            for a in 0u64..3u64 {
+                assert fluid_liquid_snow_tests_bits_eq(sp.positions[i][a], exp_spray.positions[i][a])
+                assert fluid_liquid_snow_tests_bits_eq(sp.velocities[i][a], exp_spray.velocities[i][a])
+            }
+            assert sp.indices[i] == exp_spray.indices[i]
+        }
+    } else {
+        assert false
+    }
+    if dec.wetting_mesh is .Some(wm) {
+        assert wm.positions.len() == 3u64
+        assert wm.indices.len() == 3u64
+        for i in 0u64..3u64 {
+            for a in 0u64..3u64 {
+                assert fluid_liquid_snow_tests_bits_eq(wm.positions[i][a], exp_wet.positions[i][a])
+                assert fluid_liquid_snow_tests_bits_eq(wm.velocities[i][a], exp_wet.velocities[i][a])
+            }
+        }
+    } else {
+        assert false
+    }
+    let exp_mask: [f32; 4] = [0.0f32, 0.25f32, 0.5f32, 1.0f32]
+    assert dec.wetting_mask.len() == 4u64
+    for i in 0u64..4u64 {
+        assert fluid_liquid_snow_tests_bits_eq(dec.wetting_mask[i], exp_mask[i])
+    }
+    assert dec.spheres.len() == 2u64
+    for i in 0u64..2u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_bits_eq(dec.spheres[i].centre[a], exp_spheres[i].centre[a])
+            assert fluid_liquid_snow_tests_bits_eq(dec.spheres[i].velocity[a], exp_spheres[i].velocity[a])
+        }
+        assert fluid_liquid_snow_tests_bits_eq(dec.spheres[i].radius, exp_spheres[i].radius)
+    }
+
+    let bfls_tampered = fluid_liquid_snow_tests_clone_bytes(bv)
+    let blast = bfls_tampered.len() - 1u64
+    bfls_tampered[blast] = bfls_tampered[blast] ^ 0xFFu8
+    let bfls_checksum_bad = try {
+        let _ = decode_bfluid_v2(bfls_tampered.view_of(), 17u32)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bfls_checksum_bad
+
+    let bfls_v1 = fluid_liquid_snow_tests_clone_bytes(bv)
+    fluid_liquid_snow_tests_put_u32_le(mut bfls_v1, 4u64, 1u32)
+    let bfls_v1_bad = try {
+        let _ = decode_bfluid_v2(bfls_v1.view_of(), 17u32)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bfls_v1_bad
+
+    let bfls_wrong_frame = try {
+        let _ = decode_bfluid_v2(bv, 18u32)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bfls_wrong_frame
+
+    let bfls_not_frame = try {
+        let _ = decode_bfluid_v2_frame(bv)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bfls_not_frame
+
+    let single = CachedJetSurface {
+        liquid: fluid_liquid_snow_tests_simple_mesh(0.0f32),
+        spray: Option<FluidMesh>.None,
+        wetting_mesh: Option<FluidMesh>.None,
+        wetting_mask: Vec.new<f32>(),
+        spheres: fluid_liquid_snow_tests_spheres(),
+    }
+    let single_enc = encode_bfluid_v2(9u32, single)?
+    let sv = single_enc.view_of()
+    assert sv[0u64] == 66u8
+    assert sv[1u64] == 70u8
+    assert sv[2u64] == 76u8
+    assert sv[3u64] == 68u8
+    assert load_u32_le(sv, 8u64) == 9u32
+    let single_dec = decode_bfluid_v2(sv, 9u32)?
+    assert single_dec.spray is .None
+    assert single_dec.wetting_mesh is .None
+    assert single_dec.wetting_mask.len() == 0u64
+    assert single_dec.spheres.len() == 2u64
+
+    let bad_surface = CachedJetSurface {
+        liquid: fluid_liquid_snow_tests_simple_mesh(0.0f32),
+        spray: Option<FluidMesh>.None,
+        wetting_mesh: Option<FluidMesh>.None,
+        wetting_mask: Vec.new<f32>(),
+        spheres: Vec.with_capacity<BallisticSphere>(1u64),
+    }
+    bad_surface.spheres.push(BallisticSphere {
+        centre: [0.0f32, 0.0f32, 0.0f32],
+        radius: -0.1f32,
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+    })
+    let bad_sphere = try {
+        let _ = encode_bfluid_v2(1u32, bad_surface)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_sphere
+}
+
+test "codecs reject malformed huge counts without allocation" {
+    let bad_n = fluid_liquid_snow_tests_bfl_header_only(1u32, 4294967295u32, 0u32, 0u32, 0u32, 0u32)
+    let bad_n_ok = try {
+        let _ = decode_bfluid_v2_frame(bad_n.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_n_ok
+
+    let bad_m = fluid_liquid_snow_tests_bfl_header_only(1u32, 0u32, 4294967295u32, 0u32, 0u32, 0u32)
+    let bad_m_ok = try {
+        let _ = decode_bfluid_v2_frame(bad_m.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_m_ok
+
+    let bad_ww = fluid_liquid_snow_tests_bfl_header_only(1u32, 0u32, 0u32, 4294967295u32, 0u32, 0u32)
+    let bad_ww_ok = try {
+        let _ = decode_bfluid_v2_frame(bad_ww.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_ww_ok
+
+    let bad_s = fluid_liquid_snow_tests_bfl_header_only(1u32, 0u32, 0u32, 0u32, 4294967295u32, 0u32)
+    let bad_s_ok = try {
+        let _ = decode_bfluid_v2_frame(bad_s.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_s_ok
+
+    let snow_enc = encode_bsnow002_inline(fluid_liquid_snow_tests_snow_frame_full())?
+    let bad_chunk_count = fluid_liquid_snow_tests_clone_bytes(snow_enc.view_of())
+    fluid_liquid_snow_tests_put_u32_le(mut bad_chunk_count, 20u64, 4294967295u32)
+    let bad_chunk_count_ok = try {
+        let _ = decode_bsnow002_inline(bad_chunk_count.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_chunk_count_ok
+
+    let bad_raw_len = fluid_liquid_snow_tests_clone_bytes(snow_enc.view_of())
+    fluid_liquid_snow_tests_put_u32_le(mut bad_raw_len, 20u64, 0u32)
+    fluid_liquid_snow_tests_put_u64_le(mut bad_raw_len, 24u64, 1u64 << 42u64)
+    let bad_raw_len_ok = try {
+        let _ = decode_bsnow002_inline(bad_raw_len.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_raw_len_ok
+
+    let bad_snow_count = fluid_liquid_snow_tests_basimsrc_header(4294967295u32, 0u32)
+    let bad_snow_count_ok = try {
+        let _ = decode_persisted_sim_sources(bad_snow_count.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_snow_count_ok
+
+    let bad_liq_count = fluid_liquid_snow_tests_basimsrc_header(0u32, 4294967295u32)
+    let bad_liq_count_ok = try {
+        let _ = decode_persisted_sim_sources(bad_liq_count.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_liq_count_ok
+}
+
+test "sim persist BASIMSRC v1 empty is exactly twenty bytes and rejects trailing" {
+    let eb = encode_persisted_sim_sources(PersistedSimSources.new())?
+    let ev = eb.view_of()
+    assert eb.len() == 20u64
+    assert ev[0u64] == 66u8
+    assert ev[1u64] == 65u8
+    assert ev[2u64] == 83u8
+    assert ev[3u64] == 73u8
+    assert ev[4u64] == 77u8
+    assert ev[5u64] == 83u8
+    assert ev[6u64] == 82u8
+    assert ev[7u64] == 67u8
+    assert load_u32_le(ev, 8u64) == 1u32
+    assert load_u32_le(ev, 12u64) == 0u32
+    assert load_u32_le(ev, 16u64) == 0u32
+    let eb2 = PersistedSimSources.encode(PersistedSimSources.new())?
+    assert bytes_eq(ev, eb2.view_of())
+    let ed = decode_persisted_sim_sources(ev)?
+    assert ed.is_empty()
+    assert ed.snow.len() == 0u64
+    assert ed.liquids.len() == 0u64
+
+    let trailing = fluid_liquid_snow_tests_clone_bytes(ev)
+    trailing.push(0u8)
+    let trailing_ok = try {
+        let _ = decode_persisted_sim_sources(trailing.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert trailing_ok
+}
+
+priv fn fluid_liquid_snow_tests_default_snow_material() -> BaSnowMaterial {
+    BaSnowMaterial {
+        density: 260.0f32,
+        youngs: 1.0e5f32,
+        poisson: 0.22f32,
+        stiffening: 3.0f32,
+        crush: 2.6e3f32,
+        crush_hardening: 3.0f32,
+        tensile: 1.3e3f32,
+        cohesion: 1.9e3f32,
+        strength_hardening: 3.0f32,
+        friction_deg: 29.0f32,
+        crack_opening: 0.0016f32,
+        crack_slip: 0.006f32,
+        healing: 3.0f32,
+        sinter_time: 40.0f32,
+        residual: 0.14f32,
+        displacement: 0.45f32,
+        damping: 1.0f32,
+        variation: 0.4f32,
+        wetness: 0.05f32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_snow_mesh_tri(z: f32) -> SnowCacheMesh {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    let normals = Vec.with_capacity<[f32; 3]>(3u64)
+    let indices = Vec.with_capacity<u32>(3u64)
+    let surface = Vec.with_capacity<[f32; 4]>(3u64)
+    let velocities = Vec.with_capacity<[f32; 3]>(3u64)
+    let stain = Vec.with_capacity<[f32; 4]>(3u64)
+    let glaze = Vec.with_capacity<f32>(3u64)
+    positions.push([0.0f32, 0.0f32, z])
+    positions.push([1.0f32, 0.0f32, z])
+    positions.push([0.0f32, 1.0f32, z])
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    indices.push(0u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    for i in 0u64..3u64 {
+        surface.push([0.125f32, 0.25f32, 0.5f32, 0.75f32])
+        velocities.push([0.0f32, 0.0f32, 0.0f32])
+        stain.push([0.1f32, 0.2f32, 0.3f32, 0.4f32])
+        glaze.push(0.5f32)
+    }
+    SnowCacheMesh {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        surface: surface,
+        velocities: velocities,
+        stain: stain,
+        glaze: glaze,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_snow_frame_full() -> SnowCacheFrame {
+    let air = Vec.with_capacity<SnowCacheAir>(1u64)
+    air.push(SnowCacheAir {
+        position: [1.25f32, -0.5f32, 2.0f32],
+        radius: 0.0125f32,
+        velocity: [0.25f32, -1.5f32, 0.0f32],
+        kind: 3u32,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mass: 0.0025f32,
+        age: 1.5f32,
+        id: 77u32,
+        seed: 99u32,
+    })
+    let contact_verts = Vec.with_capacity<SnowCacheContactVertex>(2u64)
+    contact_verts.push(SnowCacheContactVertex {
+        snow_pack: 0.75f32,
+        snow_wet: 0.125f32,
+        snow_stain: [0.1f32, 0.2f32, 0.3f32, 0.4f32],
+    })
+    contact_verts.push(SnowCacheContactVertex {
+        snow_pack: 0.25f32,
+        snow_wet: 0.5f32,
+        snow_stain: [0.5f32, 0.6f32, 0.7f32, 0.8f32],
+    })
+    let contacts = Vec.with_capacity<SnowCacheContact>(1u64)
+    contacts.push(SnowCacheContact { collider_index: 5u32, vertices: contact_verts })
+    let cling = Vec.with_capacity<SnowCacheCling>(1u64)
+    cling.push(SnowCacheCling {
+        position: [0.5f32, 0.5f32, 0.5f32],
+        radius: 0.004f32,
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        collider_index: 5u32,
+        tri_index: 2u32,
+        bary_u: 0.25f32,
+        bary_v: 0.25f32,
+        normal_offset: 0.001f32,
+        pack: 0.5f32,
+        wet: 0.25f32,
+        random: 0.75f32,
+        id: 88u32,
+    })
+    SnowCacheFrame {
+        frame: 42u32,
+        mesh: fluid_liquid_snow_tests_snow_mesh_tri(0.5f32),
+        air: air,
+        contacts: contacts,
+        cling: cling,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_snow_meta_two() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_byte(83u8)
+    b.push_byte(78u8)
+    b.push_byte(77u8)
+    b.push_byte(49u8)
+    b.push_u32_le(2u32)
+    b.push_u32_le(10u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(11u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fluid_liquid_snow_tests_snow_source_base() -> SnowSource {
+    SnowSource {
+        id: 0u32,
+        config: BaSnowConfig {
+            cell: 0.1f32,
+            fps: 24.0f32,
+            min: [-1.0f32, -1.0f32, -1.0f32],
+            max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            substeps: 2u32,
+            courant: 0.5f32,
+            rest_speed: 0.05f32,
+            rest_frames: 3u32,
+            measure_contact: 1u32,
+            last_frame: 48u32,
+        },
+        material: fluid_liquid_snow_tests_default_snow_material(),
+        look: BaSnowLook {
+            snow_material: 0u32,
+            flake_material: 1u32,
+            powder_material: 2u32,
+            show_powder_mesh: 1u32,
+            mist_density: 0.35f32,
+            mist_cell: 0.2f32,
+        },
+        cache_dir: Option<str>.None,
+        stats: BaSnowStats {
+            frame: 0u32,
+            substeps: 0u32,
+            sorts: 0u32,
+            particles: 0u32,
+            active: 0u32,
+            blocks: 0u32,
+            active_blocks: 0u32,
+            grid_blocks: 0u32,
+            escaped: 0u32,
+            limited: 0u32,
+            max_speed: 0.0f32,
+        },
+        contacts: Map.new<u32, [f32; 6]>(),
+        vertex_contacts: Map.new<u32, Vec<f32>>(),
+        frame_meshes: Map.new<u32, FluidMesh>(),
+        frame_bytes: Map.new<u32, Vec<u8>>(),
+    }
+}
+
+priv fn fluid_liquid_snow_tests_persisted_samples() -> PersistedSimSources {
+    let targets = Vec.with_capacity<PersistedContactTarget>(2u64)
+    targets.push(PersistedContactTarget {
+        collider_index: 7u32,
+        object_name: "Suzanne",
+        vertex_offset: 12u32,
+        vertex_count: 34u32,
+    })
+    targets.push(PersistedContactTarget {
+        collider_index: 8u32,
+        object_name: "Plane",
+        vertex_offset: 0u32,
+        vertex_count: 4u32,
+    })
+    let snow = Vec.with_capacity<PersistedSnowSource>(1u64)
+    snow.push(PersistedSnowSource {
+        index: 3u32,
+        cache_dir: "/cache/snow/abc",
+        fps: 24.0f32,
+        last_frame: 120u32,
+        show_powder_mesh: true,
+        mist_density: 0.35f32,
+        mist_cell: 0.2f32,
+        snow_material: "Snow.Look",
+        flake_material: "Snow.Flake",
+        powder_material: "Snow.Cling",
+        contact_targets: targets,
+    })
+    let liquids = Vec.with_capacity<PersistedLiquidSource>(1u64)
+    liquids.push(PersistedLiquidSource {
+        index: 2u32,
+        cache_dir: "/cache/liquid/def",
+        fps: 30.0f32,
+        body_material: "Liquid.Body",
+        spray_material: "Liquid.Spray",
+        pool_material: "Liquid.Pool",
+    })
+    PersistedSimSources { snow: snow, liquids: liquids }
+}
+
+priv fn fluid_liquid_snow_tests_smoke_cfg() -> BaSmoke {
+    BaSmoke {
+        min: [-1.0f32, -1.0f32, -1.0f32],
+        max: [1.0f32, 1.0f32, 1.0f32],
+        grid: [16u32, 16u32, 16u32],
+        fps: 24.0f32,
+        center: [0.0f32, 0.0f32, 0.0f32],
+        radius: 0.2f32,
+        first: 1u32,
+        last: 10u32,
+        density: 1.0f32,
+        temperature_k: 300.0f32,
+        speed: 1.0f32,
+        emission_rate: 1.0f32,
+        color: [0.5f32, 0.5f32, 0.5f32],
+        density_scale: 1.0f32,
+        anisotropy: 0.2f32,
+        threshold: 0.01f32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_smoke_ex_cfg() -> BaSmokeEx {
+    BaSmokeEx {
+        min: [-1.0f32, -1.0f32, -1.0f32],
+        max: [1.0f32, 1.0f32, 1.0f32],
+        grid: [16u32, 16u32, 16u32],
+        fps: 24.0f32,
+        preset: 0u32,
+        open_boundaries: 1u32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+        vortex_strength: 0.0f32,
+        buoyancy_alpha: 1.0f32,
+        buoyancy_beta: 1.0f32,
+        vorticity: 0.0f32,
+        density_dissipation: 0.1f32,
+        temp_cooling: 0.1f32,
+        burn_rate: 0.0f32,
+        heat_release_k: 0.0f32,
+        soot_rate: 0.0f32,
+        expansion_rate: 0.0f32,
+        color: [0.5f32, 0.5f32, 0.5f32],
+        density_scale: 1.0f32,
+        anisotropy: 0.2f32,
+        threshold: 0.01f32,
+        emission_strength: 0.0f32,
+        emission_color: [0.0f32, 0.0f32, 0.0f32],
+        blackbody_intensity: 0.0f32,
+        blackbody_tint: [1.0f32, 1.0f32, 1.0f32],
+        temperature_scale: 1.0f32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_gas_emitter() -> BaGasEmitter {
+    BaGasEmitter {
+        shape: 0u32,
+        center: [1.0f32, -2.0f32, 0.5f32],
+        size: [0.2f32, 0.3f32, 0.4f32],
+        density: 1.5f32,
+        temperature_k: 400.0f32,
+        fuel: 0.0f32,
+        speed: 2.0f32,
+        emission_rate: 3.0f32,
+        start_frame: 2u32,
+        end_frame: 10u32,
+    }
+}
+
+priv fn fluid_liquid_snow_tests_coupling() -> BaSnowLiquidCoupling {
+    BaSnowLiquidCoupling {
+        enabled: 1u32,
+        momentum_transfer: 0.5f32,
+        wet_rate: 1.0f32,
+        melt_rate: 0.1f32,
+        porosity_drag: 0.2f32,
+        stain_absorption: 0.3f32,
+        stain_wicking: 0.4f32,
+        stain_color: [0.5f32, 0.2f32, 0.1f32],
+        solid_threshold: 0.3f32,
+        liquid_temp_c: 20.0f32,
+        snow_temp_c: -5.0f32,
+        thermal_conductance: 1.0f32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// liquid.blood smoke / vdb / coupling
+// ---------------------------------------------------------------------------
+
+test "liquid scene smoke and smoke_ex validation and state storage" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let cfg = FfiOs.alloc(172u64)
+        defer FfiOs.free(cfg)
+        let source = FfiOs.alloc(4u64)
+        defer FfiOs.free(source)
+
+        write_BaSmoke(cfg, fluid_liquid_snow_tests_smoke_cfg())?
+        impl_ba_scene_smoke(scene, cfg, source)?
+        assert raw_read_u32(source) == 0u32
+        let (si0, bi0, st0) = scene_take(scene)?
+        assert st0.smokes.len() == 1u64
+        assert st0.smokes[0u64].config.grid[0u64] == 16u32
+        assert st0.smokes[0u64].emitters.len() == 1u64
+        scene_put(si0, bi0, move st0)
+
+        let bad_optics = fluid_liquid_snow_tests_smoke_cfg()
+        bad_optics.color[0u64] = -1.0f32
+        write_BaSmoke(cfg, bad_optics)?
+        let bad_optics_ok = try {
+            impl_ba_scene_smoke(scene, cfg, source)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_optics_ok
+
+        let bad_grid = fluid_liquid_snow_tests_smoke_cfg()
+        bad_grid.grid[0u64] = 4u32
+        write_BaSmoke(cfg, bad_grid)?
+        let bad_grid_ok = try {
+            impl_ba_scene_smoke(scene, cfg, source)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .Engine
+        }
+        assert bad_grid_ok
+        let (si1, bi1, st1) = scene_take(scene)?
+        assert st1.smokes.len() == 1u64
+        scene_put(si1, bi1, move st1)
+
+        let emitters = FfiOs.alloc(56u64)
+        defer FfiOs.free(emitters)
+        write_BaGasEmitter(emitters, fluid_liquid_snow_tests_gas_emitter())?
+        let out_id = FfiOs.alloc(4u64)
+        defer FfiOs.free(out_id)
+        write_BaSmokeEx(cfg, fluid_liquid_snow_tests_smoke_ex_cfg())?
+        impl_ba_scene_smoke_ex(scene, cfg, emitters, 1u64, 0u64, 0u64, out_id)?
+        assert raw_read_u32(out_id) == 1u32
+        let (si2, bi2, st2) = scene_take(scene)?
+        assert st2.smokes.len() == 2u64
+        assert st2.smokes[1u64].emitters.len() == 1u64
+        assert st2.smokes[1u64].config.first == 2u32
+        assert st2.smokes[1u64].config.last == 10u32
+        assert fluid_liquid_snow_tests_bits_eq(st2.smokes[1u64].config.center[0u64], 1.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(st2.smokes[1u64].config.center[1u64], -2.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(st2.smokes[1u64].config.radius, 0.2f32)
+        scene_put(si2, bi2, move st2)
+
+        let zero_emit = try {
+            impl_ba_scene_smoke_ex(scene, cfg, emitters, 0u64, 0u64, 0u64, out_id)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert zero_emit
+
+        let bad_preset = fluid_liquid_snow_tests_smoke_ex_cfg()
+        bad_preset.preset = 5u32
+        write_BaSmokeEx(cfg, bad_preset)?
+        let bad_preset_ok = try {
+            impl_ba_scene_smoke_ex(scene, cfg, emitters, 1u64, 0u64, 0u64, out_id)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_preset_ok
+
+        let bad_shape = fluid_liquid_snow_tests_gas_emitter()
+        bad_shape.shape = 3u32
+        write_BaGasEmitter(emitters, bad_shape)?
+        write_BaSmokeEx(cfg, fluid_liquid_snow_tests_smoke_ex_cfg())?
+        let bad_shape_ok = try {
+            impl_ba_scene_smoke_ex(scene, cfg, emitters, 1u64, 0u64, 0u64, out_id)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_shape_ok
+
+        let bad_emission = fluid_liquid_snow_tests_smoke_ex_cfg()
+        bad_emission.emission_strength = -1.0f32
+        write_BaSmokeEx(cfg, bad_emission)?
+        let bad_emission_ok = try {
+            impl_ba_scene_smoke_ex(scene, cfg, emitters, 1u64, 0u64, 0u64, out_id)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_emission_ok
+
+        let bad_ex_grid = fluid_liquid_snow_tests_smoke_ex_cfg()
+        bad_ex_grid.grid[0u64] = 4u32
+        write_BaSmokeEx(cfg, bad_ex_grid)?
+        write_BaGasEmitter(emitters, fluid_liquid_snow_tests_gas_emitter())?
+        let bad_ex_grid_ok = try {
+            impl_ba_scene_smoke_ex(scene, cfg, emitters, 1u64, 0u64, 0u64, out_id)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .Engine
+        }
+        assert bad_ex_grid_ok
+
+        let colliders = FfiOs.alloc(4u64)
+        defer FfiOs.free(colliders)
+        raw_write_u32(colliders, 999u32)
+        write_BaSmokeEx(cfg, fluid_liquid_snow_tests_smoke_ex_cfg())?
+        write_BaGasEmitter(emitters, fluid_liquid_snow_tests_gas_emitter())?
+        let bad_collider_ok = try {
+            impl_ba_scene_smoke_ex(scene, cfg, emitters, 1u64, colliders, 1u64, out_id)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_collider_ok
+
+        let (si3, bi3, st3) = scene_take(scene)?
+        assert st3.smokes.len() == 2u64
+        scene_put(si3, bi3, move st3)
+    }
+}
+
+test "liquid scene vdb standalone fails engine" {
+    provide { std.Unsafe, std.sys.SystemFs, FfiOs, SimBackend.Standalone } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let cfg = FfiOs.alloc(172u64)
+        defer FfiOs.free(cfg)
+        let source = FfiOs.alloc(4u64)
+        defer FfiOs.free(source)
+        write_BaSmoke(cfg, fluid_liquid_snow_tests_smoke_cfg())?
+        impl_ba_scene_smoke(scene, cfg, source)?
+        let path = "/tmp/opencode/fluid_liquid_snow_tests_vdb_standalone.bin"
+        let path_ptr = fluid_liquid_snow_tests_alloc_cstr(path)
+        defer FfiOs.free(path_ptr)
+        let vdb_err = try {
+            impl_ba_scene_vdb(scene, 0u32, 3u32, path_ptr)?
+            Option<FfiError>.None
+        } catch {
+            e => Option<FfiError>.Some(e)
+        }
+        if vdb_err is .Some(err) {
+            assert err.status is .Engine
+            assert err.status.code() == BA_ENGINE
+        } else {
+            assert false
+        }
+        let (si, bi, st) = scene_take(scene)?
+        let absent_ok = match st.smokes[0u64].vdb_frames.lookup(3u32) {
+            .Some(_) => false,
+            .None => true,
+        }
+        assert absent_ok
+        scene_put(si, bi, move st)
+    }
+}
+
+test "liquid scene vdb mock backend writes exact frame bytes" {
+    provide { std.Unsafe, std.sys.SystemFs, FfiOs, SimBackend = fluid_liquid_snow_tests_mock_sim } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let cfg = FfiOs.alloc(172u64)
+        defer FfiOs.free(cfg)
+        let source = FfiOs.alloc(4u64)
+        defer FfiOs.free(source)
+        write_BaSmoke(cfg, fluid_liquid_snow_tests_smoke_cfg())?
+        impl_ba_scene_smoke(scene, cfg, source)?
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all("/tmp/opencode")
+        let _ = mk
+        let path3 = "/tmp/opencode/fluid_liquid_snow_tests_vdb_mock_3.bin"
+        let path7 = "/tmp/opencode/fluid_liquid_snow_tests_vdb_mock_7.bin"
+        let p3 = fluid_liquid_snow_tests_alloc_cstr(path3)
+        defer FfiOs.free(p3)
+        let p7 = fluid_liquid_snow_tests_alloc_cstr(path7)
+        defer FfiOs.free(p7)
+        impl_ba_scene_vdb(scene, 0u32, 3u32, p3)?
+        let r3: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path3)
+        let b3 = match r3 {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        let exp3 = fluid_liquid_snow_tests_mock_vdb_bytes(3u32)
+        assert bytes_eq(b3.view_of(), exp3.view_of())
+        impl_ba_scene_vdb(scene, 0u32, 7u32, p7)?
+        let r7: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path7)
+        let b7 = match r7 {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        let exp7 = fluid_liquid_snow_tests_mock_vdb_bytes(7u32)
+        assert bytes_eq(b7.view_of(), exp7.view_of())
+        assert !bytes_eq(b3.view_of(), b7.view_of())
+        let (si, bi, st) = scene_take(scene)?
+        let ok3 = match st.smokes[0u64].vdb_frames.lookup(3u32) {
+            .Some(p) => p == path3,
+            .None => false,
+        }
+        assert ok3
+        let ok7 = match st.smokes[0u64].vdb_frames.lookup(7u32) {
+            .Some(p) => p == path7,
+            .None => false,
+        }
+        assert ok7
+        scene_put(si, bi, move st)
+        let bad_source = try {
+            impl_ba_scene_vdb(scene, 9u32, 3u32, p3)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_source
+        let rm3: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path3)
+        let rm7: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path7)
+        let _ = rm3
+        let _ = rm7
+    }
+}
+
+test "liquid scene snow liquid coupling validates and stores state" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let cfg = FfiOs.alloc(56u64)
+        defer FfiOs.free(cfg)
+        write_BaSnowLiquidCoupling(cfg, fluid_liquid_snow_tests_coupling())?
+        impl_ba_scene_couple_snow_liquid(scene, cfg)?
+        let (si0, bi0, st0) = scene_take(scene)?
+        assert st0.couplings.len() == 1u64
+        assert st0.couplings[0u64].spec.enabled == 1u32
+        assert fluid_liquid_snow_tests_bits_eq(st0.couplings[0u64].spec.momentum_transfer, 0.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(st0.couplings[0u64].spec.solid_threshold, 0.3f32)
+        assert fluid_liquid_snow_tests_bits_eq(st0.couplings[0u64].spec.stain_color[1u64], 0.2f32)
+        assert st0.edited
+        scene_put(si0, bi0, move st0)
+
+        let bad_threshold = fluid_liquid_snow_tests_coupling()
+        bad_threshold.solid_threshold = 0.01f32
+        write_BaSnowLiquidCoupling(cfg, bad_threshold)?
+        let bad_threshold_ok = try {
+            impl_ba_scene_couple_snow_liquid(scene, cfg)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_threshold_ok
+
+        let bad_momentum = fluid_liquid_snow_tests_coupling()
+        bad_momentum.momentum_transfer = -0.1f32
+        write_BaSnowLiquidCoupling(cfg, bad_momentum)?
+        let bad_momentum_ok = try {
+            impl_ba_scene_couple_snow_liquid(scene, cfg)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_momentum_ok
+
+        let bad_temp = fluid_liquid_snow_tests_coupling()
+        bad_temp.snow_temp_c = 1.0f32
+        write_BaSnowLiquidCoupling(cfg, bad_temp)?
+        let bad_temp_ok = try {
+            impl_ba_scene_couple_snow_liquid(scene, cfg)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_temp_ok
+
+        let bad_stain = fluid_liquid_snow_tests_coupling()
+        bad_stain.stain_color[2u64] = 1.5f32
+        write_BaSnowLiquidCoupling(cfg, bad_stain)?
+        let bad_stain_ok = try {
+            impl_ba_scene_couple_snow_liquid(scene, cfg)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_stain_ok
+
+        let (si1, bi1, st1) = scene_take(scene)?
+        assert st1.couplings.len() == 1u64
+        assert fluid_liquid_snow_tests_bits_eq(st1.couplings[0u64].spec.solid_threshold, 0.3f32)
+        scene_put(si1, bi1, move st1)
+
+        impl_ba_scene_couple_snow_liquid(scene, 0u64)?
+        let (si2, bi2, st2) = scene_take(scene)?
+        assert st2.couplings.len() == 0u64
+        scene_put(si2, bi2, move st2)
+    }
+}
+test "liquid scene coupling updates hashes and spec coupling" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.Document)
+        let h_liq0: [u8; 32] = [0x11u8; 32]
+        let h_snow0: [u8; 32] = [0x22u8; 32]
+        let liq = fluid_liquid_snow_tests_base_liquid()
+        liq.config_hash = h_liq0
+        liq.spec = Option<LiquidSpec>.Some(LiquidSpec {
+            domain: Option<BaLiquidDomain>.None,
+            jet: Option<BaJet>.None,
+            rain: Option<BaRain>.None,
+            weather: Option<BaWeather>.None,
+            look: Option<BaLiquidLook>.None,
+            emitters: Vec.new<BaEmitter>(),
+            obstacles: Vec.new<BaObstacle>(),
+            window_keys: Vec.new<BaWindowKey>(),
+            nested_parent_dir: Option<str>.None,
+            nested_export_dir: Option<str>.None,
+            coupling: Option<BaSnowLiquidCoupling>.None,
+        })
+        st0.liquids.push(liq)
+        let snow = fluid_liquid_snow_tests_snow_source_base()
+        snow.spec = Option<SnowSpec>.Some(SnowSpec {
+            config_hash: h_snow0,
+            materials: Vec.new<BaSnowMaterial>(),
+            solids: Vec.new<BaSnowSolid>(),
+            covers: Vec.new<BaSnowCover>(),
+            volumes: Vec.new<BaSnowVolume>(),
+            wind: Option<BaSnowWind>.None,
+            fall: Option<BaSnowFall>.None,
+            powder: Option<BaSnowPowder>.None,
+            coupling: Option<BaSnowLiquidCoupling>.None,
+        })
+        st0.snows.push(snow)
+        let scene = scene_insert(move st0, SCENE_TAG_DOCUMENT)?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let cfg = FfiOs.alloc(56u64)
+        defer FfiOs.free(cfg)
+        write_BaSnowLiquidCoupling(cfg, fluid_liquid_snow_tests_coupling())?
+        impl_ba_scene_couple_snow_liquid(scene, cfg)?
+        let (si, bi, st) = scene_take(scene)?
+        assert st.couplings.len() == 1u64
+        assert st.couplings[0u64].spec.enabled == 1u32
+        assert !bytes_eq(st.liquids[0u64].config_hash, h_liq0)
+        let liq_hash1 = st.liquids[0u64].config_hash
+        let liq_spec = st.liquids[0u64].spec.clone()
+        if liq_spec is .Some(ls) {
+            if ls.coupling is .Some(lc) {
+                assert lc.enabled == 1u32
+                assert fluid_liquid_snow_tests_bits_eq(lc.momentum_transfer, 0.5f32)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        let snow_spec = st.snows[0u64].spec.clone()
+        let snow_hash1: [u8; 32] = [0u8; 32]
+        if snow_spec is .Some(ss) {
+            assert !bytes_eq(ss.config_hash, h_snow0)
+            snow_hash1 = ss.config_hash
+            assert ss.coupling is .Some(_)
+        } else {
+            assert false
+        }
+        scene_put(si, bi, move st)
+
+        impl_ba_scene_couple_snow_liquid(scene, 0u64)?
+        let (si2, bi2, st2) = scene_take(scene)?
+        assert st2.couplings.len() == 0u64
+        assert !bytes_eq(st2.liquids[0u64].config_hash, liq_hash1)
+        let liq_spec2 = st2.liquids[0u64].spec.clone()
+        if liq_spec2 is .Some(ls2) {
+            assert ls2.coupling is .None
+        } else {
+            assert false
+        }
+        let snow_spec2 = st2.snows[0u64].spec.clone()
+        if snow_spec2 is .Some(ss2) {
+            assert !bytes_eq(ss2.config_hash, snow_hash1)
+            assert ss2.coupling is .None
+        } else {
+            assert false
+        }
+        scene_put(si2, bi2, move st2)
+    }
+}
+
+priv fn fluid_liquid_snow_tests_invalid_bytes() -> Vec<u8> {
+    Vec.filled<u8>(44u64, 0u8)
+}
+
+// ---------------------------------------------------------------------------
+// snow.blood
+// ---------------------------------------------------------------------------
+
+test "snow scene materialize object id and pbr material allocation" {
+    provide { std.Unsafe, std.sys.SystemFs, FfiOs, SimBackend.Standalone } {
+        let scene = fluid_liquid_snow_tests_new_scene()?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+        let base_src = fluid_liquid_snow_tests_snow_source_base()
+        let cfg = FfiOs.alloc(68u64)
+        defer FfiOs.free(cfg)
+        write_BaSnowConfig(cfg, base_src.config)?
+        let look = FfiOs.alloc(24u64)
+        defer FfiOs.free(look)
+        write_BaSnowLook(look, BaSnowLook {
+            snow_material: BA_NATIVE_OPTICS,
+            flake_material: BA_NATIVE_OPTICS,
+            powder_material: BA_NATIVE_OPTICS,
+            show_powder_mesh: 1u32,
+            mist_density: 0.35f32,
+            mist_cell: 0.2f32,
+        })?
+        let snow_out = FfiOs.alloc(4u64)
+        defer FfiOs.free(snow_out)
+        impl_ba_scene_snow(scene, cfg, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, look, 0u64, snow_out)?
+        assert raw_read_u32(snow_out) == 0u32
+
+        let (si0, bi0, st0) = scene_take(scene)?
+        assert st0.snows.len() == 1u64
+        let snow_surface_id = st0.snows[0u64].look.snow_material
+        let snow_flake_id = st0.snows[0u64].look.flake_material
+        let snow_powder_id = st0.snows[0u64].look.powder_material
+        assert snow_surface_id != BA_NATIVE_OPTICS
+        assert snow_flake_id != BA_NATIVE_OPTICS
+        assert snow_powder_id != BA_NATIVE_OPTICS
+        assert st0.find_material_idx(snow_surface_id) is .Some(_)
+        assert st0.find_material_idx(snow_flake_id) is .Some(_)
+        assert st0.find_material_idx(snow_powder_id) is .Some(_)
+        for i in 0u64..st0.materials.len() {
+            assert st0.materials[i].id != BA_NATIVE_OPTICS
+        }
+        st0.snows[0u64].frame_meshes.insert(3u32, fluid_liquid_snow_tests_simple_mesh(0.0f32))
+        scene_put(si0, bi0, move st0)
+
+        let name = fluid_liquid_snow_tests_alloc_cstr("SnowCap")
+        defer FfiOs.free(name)
+        let obj_out = FfiOs.alloc(4u64)
+        defer FfiOs.free(obj_out)
+        impl_ba_scene_snow_materialize(scene, 0u32, 3u32, name, obj_out)?
+        let obj_id = raw_read_u32(obj_out)
+
+        let (si1, bi1, st1) = scene_take(scene)?
+        assert st1.objects.len() == 1u64
+        assert st1.find_object_idx(obj_id) is .Some(_)
+        assert st1.find_object_by_name("SnowCap") is .Some(_)
+        assert st1.objects[0u64].id == obj_id
+        assert st1.objects[0u64].name == "SnowCap"
+        assert st1.objects[0u64].kind == BA_OBJ_MESH
+        assert st1.objects[0u64].data_id is .Some(_)
+        let data_opt = st1.objects[0u64].data_id
+        let mesh_id: u32 = match data_opt {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        assert mesh_id != obj_id
+        assert st1.find_mesh_idx(mesh_id) is .Some(_)
+        assert st1.meshes.len() == 1u64
+        assert st1.meshes[0u64].id == mesh_id
+        assert st1.objects[0u64].materials.len() == 1u64
+        let snow_mat_id = st1.objects[0u64].materials[0u64]
+        assert snow_mat_id != BA_NATIVE_OPTICS
+        assert snow_mat_id != snow_surface_id
+        assert snow_mat_id != snow_flake_id
+        assert snow_mat_id != snow_powder_id
+        assert st1.find_material_idx(snow_mat_id) is .Some(_)
+        scene_put(si1, bi1, move st1)
+
+        let pbr = FfiOs.alloc(112u64)
+        defer FfiOs.free(pbr)
+        write_BaPbr(pbr, fluid_liquid_snow_tests_pbr_valid())?
+        let pbr_name = fluid_liquid_snow_tests_alloc_cstr("AfterSnow")
+        defer FfiOs.free(pbr_name)
+        let pbr_out = FfiOs.alloc(4u64)
+        defer FfiOs.free(pbr_out)
+        impl_ba_scene_pbr(scene, pbr_name, pbr, pbr_out)?
+        let pbr_id = raw_read_u32(pbr_out)
+        let (si2, bi2, st2) = scene_take(scene)?
+        assert pbr_id != snow_surface_id
+        assert pbr_id != snow_flake_id
+        assert pbr_id != snow_powder_id
+        assert pbr_id != snow_mat_id
+        assert st2.find_material_idx(pbr_id) is .Some(_)
+        let pbr_idx = match st2.find_material_idx(pbr_id) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        assert st2.materials[pbr_idx].name == "AfterSnow"
+        let matches = 0u64
+        for i in 0u64..st2.materials.len() {
+            if st2.materials[i].id == pbr_id {
+                matches += 1u64
+            }
+        }
+        assert matches == 1u64
+        scene_put(si2, bi2, move st2)
+    }
+}
+
+test "snow material presets validate and reject unknown" {
+    provide { std.Unsafe, FfiOs } {
+        let out = FfiOs.alloc(76u64)
+        defer FfiOs.free(out)
+        let p_powder = fluid_liquid_snow_tests_alloc_cstr("powder")
+        defer FfiOs.free(p_powder)
+        impl_ba_snow_material(p_powder, out)?
+        let m_powder = read_BaSnowMaterial(out)?
+        assert fluid_liquid_snow_tests_bits_eq(m_powder.density, 130.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(m_powder.youngs, 2.4e4f32)
+        assert m_powder.density > 0.0f32 && m_powder.density < 917.0f32
+        assert m_powder.youngs > 0.0f32
+
+        let p_packed = fluid_liquid_snow_tests_alloc_cstr("packed")
+        defer FfiOs.free(p_packed)
+        impl_ba_snow_material(p_packed, out)?
+        let m_packed = read_BaSnowMaterial(out)?
+        assert fluid_liquid_snow_tests_bits_eq(m_packed.density, 260.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(m_packed.youngs, 1.0e5f32)
+        assert m_packed.density > 0.0f32 && m_packed.density < 917.0f32
+        assert m_packed.youngs > 0.0f32
+
+        let p_slush = fluid_liquid_snow_tests_alloc_cstr("slush")
+        defer FfiOs.free(p_slush)
+        impl_ba_snow_material(p_slush, out)?
+        let m_slush = read_BaSnowMaterial(out)?
+        assert fluid_liquid_snow_tests_bits_eq(m_slush.density, 480.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(m_slush.youngs, 6.0e4f32)
+        assert m_slush.density > 0.0f32 && m_slush.density < 917.0f32
+        assert m_slush.youngs > 0.0f32
+
+        let p_crust = fluid_liquid_snow_tests_alloc_cstr("crust")
+        defer FfiOs.free(p_crust)
+        impl_ba_snow_material(p_crust, out)?
+        let m_crust = read_BaSnowMaterial(out)?
+        assert fluid_liquid_snow_tests_bits_eq(m_crust.density, 380.0f32)
+        assert fluid_liquid_snow_tests_bits_eq(m_crust.youngs, 2.2e5f32)
+        assert m_crust.density > 0.0f32 && m_crust.density < 917.0f32
+        assert m_crust.youngs > 0.0f32
+
+        let p_unknown = fluid_liquid_snow_tests_alloc_cstr("marshmallow")
+        defer FfiOs.free(p_unknown)
+        let unknown_ok = try {
+            impl_ba_snow_material(p_unknown, out)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert unknown_ok
+
+        let p_empty = fluid_liquid_snow_tests_alloc_cstr("")
+        defer FfiOs.free(p_empty)
+        let empty_ok = try {
+            impl_ba_snow_material(p_empty, out)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert empty_ok
+
+        let null_out_ok = try {
+            impl_ba_snow_material(p_powder, 0u64)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert null_out_ok
+    }
+}
+
+test "snow BSNOW002 roundtrip tamper version and chunk filename" {
+    let enc = encode_bsnow002_inline(fluid_liquid_snow_tests_snow_frame_full())?
+    assert enc.len() >= 160u64
+    assert enc[0u64] == 66u8
+    assert enc[1u64] == 83u8
+    assert enc[2u64] == 78u8
+    assert enc[3u64] == 79u8
+    assert enc[4u64] == 87u8
+    assert enc[5u64] == 48u8
+    assert enc[6u64] == 48u8
+    assert enc[7u64] == 50u8
+    assert load_u32_le(enc.view_of(), 8u64) == 2u32
+    assert load_u32_le(enc.view_of(), 12u64) == 0u32
+    assert load_u32_le(enc.view_of(), 16u64) == 42u32
+    let chunks = load_u32_le(enc.view_of(), 20u64)
+    assert chunks > 0u32
+    let raw_len = load_u64_le(enc.view_of(), 24u64)
+    assert raw_len > 128u64
+
+    let dec = decode_bsnow002_inline(enc.view_of())?
+    assert dec.frame == 42u32
+    assert dec.mesh.positions.len() == 3u64
+    assert dec.mesh.normals.len() == 3u64
+    assert dec.mesh.surface.len() == 3u64
+    assert dec.mesh.velocities.len() == 3u64
+    assert dec.mesh.stain.len() == 3u64
+    assert dec.mesh.glaze.len() == 3u64
+    assert dec.mesh.indices.len() == 3u64
+    assert dec.mesh.indices[0u64] == 0u32
+    assert dec.mesh.indices[1u64] == 1u32
+    assert dec.mesh.indices[2u64] == 2u32
+    let exp_mesh = fluid_liquid_snow_tests_snow_mesh_tri(0.5f32)
+    for i in 0u64..3u64 {
+        for a in 0u64..3u64 {
+            assert fluid_liquid_snow_tests_close(dec.mesh.positions[i][a], exp_mesh.positions[i][a], 0.001f32)
+            assert fluid_liquid_snow_tests_close(dec.mesh.normals[i][a], exp_mesh.normals[i][a], 0.01f32)
+            assert fluid_liquid_snow_tests_close(dec.mesh.velocities[i][a], exp_mesh.velocities[i][a], 0.01f32)
+        }
+        for a in 0u64..4u64 {
+            assert fluid_liquid_snow_tests_close(dec.mesh.surface[i][a], exp_mesh.surface[i][a], 0.01f32)
+            assert fluid_liquid_snow_tests_close(dec.mesh.stain[i][a], exp_mesh.stain[i][a], 0.01f32)
+        }
+        assert fluid_liquid_snow_tests_close(dec.mesh.glaze[i], exp_mesh.glaze[i], 0.01f32)
+    }
+
+    assert dec.air.len() == 1u64
+    let air = dec.air[0u64]
+    assert fluid_liquid_snow_tests_bits_eq(air.position[0u64], 1.25f32)
+    assert fluid_liquid_snow_tests_bits_eq(air.position[1u64], -0.5f32)
+    assert fluid_liquid_snow_tests_bits_eq(air.position[2u64], 2.0f32)
+    assert fluid_liquid_snow_tests_close(air.radius, 0.0125f32, 0.0001f32)
+    assert fluid_liquid_snow_tests_close(air.velocity[0u64], 0.25f32, 0.01f32)
+    assert fluid_liquid_snow_tests_close(air.velocity[1u64], -1.5f32, 0.01f32)
+    assert air.kind == 3u32
+    assert fluid_liquid_snow_tests_close(air.rotation[3u64], 1.0f32, 0.01f32)
+    assert fluid_liquid_snow_tests_bits_eq(air.mass, 0.0025f32)
+    assert fluid_liquid_snow_tests_close(air.age, 1.5f32, 0.01f32)
+    assert air.id == 77u32
+    assert air.seed == 99u32
+
+    assert dec.contacts.len() == 1u64
+    assert dec.contacts[0u64].collider_index == 5u32
+    assert dec.contacts[0u64].vertices.len() == 2u64
+    let cv0 = dec.contacts[0u64].vertices[0u64]
+    assert fluid_liquid_snow_tests_bits_eq(cv0.snow_pack, 0.75f32)
+    assert fluid_liquid_snow_tests_bits_eq(cv0.snow_wet, 0.125f32)
+    assert fluid_liquid_snow_tests_bits_eq(cv0.snow_stain[0u64], 0.1f32)
+    assert fluid_liquid_snow_tests_bits_eq(cv0.snow_stain[3u64], 0.4f32)
+    let cv1 = dec.contacts[0u64].vertices[1u64]
+    assert fluid_liquid_snow_tests_bits_eq(cv1.snow_pack, 0.25f32)
+    assert fluid_liquid_snow_tests_bits_eq(cv1.snow_stain[2u64], 0.7f32)
+
+    assert dec.cling.len() == 1u64
+    let cl = dec.cling[0u64]
+    assert fluid_liquid_snow_tests_bits_eq(cl.position[0u64], 0.5f32)
+    assert fluid_liquid_snow_tests_bits_eq(cl.radius, 0.004f32)
+    assert cl.collider_index == 5u32
+    assert cl.tri_index == 2u32
+    assert fluid_liquid_snow_tests_bits_eq(cl.bary_u, 0.25f32)
+    assert fluid_liquid_snow_tests_bits_eq(cl.bary_v, 0.25f32)
+    assert fluid_liquid_snow_tests_bits_eq(cl.normal_offset, 0.001f32)
+    assert fluid_liquid_snow_tests_bits_eq(cl.pack, 0.5f32)
+    assert fluid_liquid_snow_tests_bits_eq(cl.wet, 0.25f32)
+    assert fluid_liquid_snow_tests_bits_eq(cl.random, 0.75f32)
+    assert cl.id == 88u32
+
+    let tamper_data = fluid_liquid_snow_tests_clone_bytes(enc.view_of())
+    let last = tamper_data.len() - 1u64
+    tamper_data[last] = tamper_data[last] ^ 0xFFu8
+    let tamper_data_ok = try {
+        let _ = decode_bsnow002_inline(tamper_data.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert tamper_data_ok
+
+    let tamper_frame = fluid_liquid_snow_tests_clone_bytes(enc.view_of())
+    tamper_frame[16u64] = tamper_frame[16u64] ^ 0x01u8
+    let tamper_frame_ok = try {
+        let _ = decode_bsnow002_inline(tamper_frame.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert tamper_frame_ok
+
+    let v1_magic = fluid_liquid_snow_tests_clone_bytes(enc.view_of())
+    v1_magic[0u64] = 66u8
+    v1_magic[1u64] = 83u8
+    v1_magic[2u64] = 78u8
+    v1_magic[3u64] = 79u8
+    v1_magic[4u64] = 87u8
+    v1_magic[5u64] = 48u8
+    v1_magic[6u64] = 48u8
+    v1_magic[7u64] = 49u8
+    let v1_magic_ok = try {
+        let _ = decode_bsnow002_inline(v1_magic.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert v1_magic_ok
+
+    let v1_version = fluid_liquid_snow_tests_clone_bytes(enc.view_of())
+    v1_version[8u64] = 1u8
+    v1_version[9u64] = 0u8
+    v1_version[10u64] = 0u8
+    v1_version[11u64] = 0u8
+    let v1_version_ok = try {
+        let _ = decode_bsnow002_inline(v1_version.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert v1_version_ok
+
+    let hash: [u8; 32] = [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+        24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    ]
+    let fname = bsnow002_chunk_filename(hash)
+    assert fname.len() == 69u64
+    assert fname == "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f.bchk"
+    let ff: [u8; 32] = [0xFFu8; 32]
+    let ffname = bsnow002_chunk_filename(ff)
+    assert ffname == "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.bchk"
+}
+
+test "snow vertex contact buffer too small protocol" {
+    provide { std.Unsafe, FfiOs } {
+        let vals = Vec.with_capacity<f32>(4u64)
+        vals.push(1.5f32)
+        vals.push(-2.25f32)
+        vals.push(0.125f32)
+        vals.push(1024.5f32)
+        let vc = Map.new<u32, Vec<f32>>()
+        vc.insert(0u32, vals)
+        let st = SceneState.new(.Document)
+        let src = fluid_liquid_snow_tests_snow_source_base()
+        src.frame_bytes.insert(4294967295u32, fluid_liquid_snow_tests_snow_meta_two())
+        src.vertex_contacts = vc
+        st.snows.push(src)
+        let scene = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+        defer fluid_liquid_snow_tests_free_scene(scene)
+
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let out = FfiOs.alloc(16u64)
+        defer FfiOs.free(out)
+
+        let null_len_ok = try {
+            impl_ba_scene_snow_vertex_contact(scene, 0u32, 0u32, out, 4u64, 0u64)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert null_len_ok
+
+        raw_write_u64(out_len, 99u64)
+        impl_ba_scene_snow_vertex_contact(scene, 0u32, 1u32, 0u64, 0u64, out_len)?
+        assert raw_read_u64(out_len) == 0u64
+
+        raw_write_u64(out_len, 0u64)
+        let too_small_null_ok = try {
+            impl_ba_scene_snow_vertex_contact(scene, 0u32, 0u32, 0u64, 0u64, out_len)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .BufferTooSmall
+        }
+        assert too_small_null_ok
+        assert raw_read_u64(out_len) == 4u64
+
+        raw_write_u64(out_len, 0u64)
+        let too_small_cap_ok = try {
+            impl_ba_scene_snow_vertex_contact(scene, 0u32, 0u32, out, 3u64, out_len)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .BufferTooSmall
+        }
+        assert too_small_cap_ok
+        assert raw_read_u64(out_len) == 4u64
+
+        raw_write_u64(out_len, 0u64)
+        impl_ba_scene_snow_vertex_contact(scene, 0u32, 0u32, out, 4u64, out_len)?
+        assert raw_read_u64(out_len) == 4u64
+        let got = read_f32_slice(out, 4u64)?
+        assert fluid_liquid_snow_tests_bits_eq(got[0u64], 1.5f32)
+        assert fluid_liquid_snow_tests_bits_eq(got[1u64], -2.25f32)
+        assert fluid_liquid_snow_tests_bits_eq(got[2u64], 0.125f32)
+        assert fluid_liquid_snow_tests_bits_eq(got[3u64], 1024.5f32)
+
+        let bad_solid_ok = try {
+            impl_ba_scene_snow_vertex_contact(scene, 0u32, 2u32, out, 4u64, out_len)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_solid_ok
+
+        let bad_index_ok = try {
+            impl_ba_scene_snow_vertex_contact(scene, 1u32, 0u32, out, 4u64, out_len)?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert bad_index_ok
+
+        let (si, bi, st2) = scene_take(scene)?
+        let stored_ok = match st2.snows[0u64].vertex_contacts.lookup(0u32) {
+            .Some(v) => v.len() == 4u64,
+            .None => false,
+        }
+        assert stored_ok
+        let absent_ok = match st2.snows[0u64].vertex_contacts.lookup(1u32) {
+            .Some(_) => false,
+            .None => true,
+        }
+        assert absent_ok
+        scene_put(si, bi, move st2)
+    }
+}
+
+test "snow bake maps from meshes finite outputs" {
+    provide { std.sys.SystemFs, FfiOs } {
+        let out_dir = "/tmp/opencode/fluid_liquid_snow_tests_bake"
+        let opts = "{\"output_dir\":\"/tmp/opencode/fluid_liquid_snow_tests_bake\",\"width\":8,\"height\":8,\"maps\":[\"height\",\"normal\",\"delta\"],\"format\":\"png8\",\"margin_px\":1}"
+        let bmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let bmax: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        let current = fluid_liquid_snow_tests_snow_mesh_tri(0.5f32)
+        let initial = fluid_liquid_snow_tests_snow_mesh_tri(0.25f32)
+        let baked = bake_snow_maps_from_meshes(
+            current,
+            .Some(initial),
+            .Some((bmin, bmax)),
+            opts,
+            .None,
+        )?
+        assert baked.width == 8u32
+        assert baked.height == 8u32
+        let texels = 64u64
+        assert baked.covered.len() == texels
+        assert baked.covered_count > 0u64
+        assert baked.covered_count <= texels
+        assert baked.height_m.len() == texels
+        assert baked.normal.len() == texels
+        assert baked.delta.len() == texels
+        assert baked.stain.len() == texels
+        assert baked.soak.len() == texels
+        assert std.f32.is_finite(baked.height_min)
+        assert std.f32.is_finite(baked.height_max)
+        assert baked.height_min <= baked.height_max
+        assert std.f32.is_finite(baked.delta_max_abs)
+        assert std.f32.is_finite(baked.melt_max)
+        assert baked.delta_max_abs >= 0.0f32
+        assert baked.melt_max >= 0.0f32
+        for i in 0u64..texels {
+            assert std.f32.is_finite(baked.height_m[i])
+            for a in 0u64..3u64 {
+                assert std.f32.is_finite(baked.normal[i][a])
+            }
+            for a in 0u64..4u64 {
+                assert std.f32.is_finite(baked.delta[i][a])
+                assert std.f32.is_finite(baked.stain[i][a])
+                assert std.f32.is_finite(baked.soak[i][a])
+            }
+        }
+
+        let height_path = "/tmp/opencode/fluid_liquid_snow_tests_bake/height.png"
+        let normal_path = "/tmp/opencode/fluid_liquid_snow_tests_bake/normal.png"
+        let delta_path = "/tmp/opencode/fluid_liquid_snow_tests_bake/delta.png"
+        let e1: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(height_path)
+        let e2: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(normal_path)
+        let e3: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(delta_path)
+        let h_ok = match e1 { .Ok(v) => v, .Err(_) => false }
+        let n_ok = match e2 { .Ok(v) => v, .Err(_) => false }
+        let d_ok = match e3 { .Ok(v) => v, .Err(_) => false }
+        assert h_ok
+        assert n_ok
+        assert d_ok
+        let r1: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(height_path)
+        let hb = match r1 { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+        assert hb.len() > 0u64
+
+        let rm1: Result<(), std.sys.IoError> = try std.sys.Fs.remove(height_path)
+        let rm2: Result<(), std.sys.IoError> = try std.sys.Fs.remove(normal_path)
+        let rm3: Result<(), std.sys.IoError> = try std.sys.Fs.remove(delta_path)
+        let _ = rm1
+        let _ = rm2
+        let _ = rm3
+        let _ = out_dir
+
+        let empty_bad = try {
+            let _ = bake_snow_maps_from_meshes(
+                fluid_liquid_snow_tests_snow_mesh_tri(0.5f32),
+                .None,
+                .Some((bmin, bmax)),
+                "",
+                .None,
+            )?
+            false
+        } catch {
+            FfiError { status, .. } => status is .InvalidArgument
+        }
+        assert empty_bad
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sim_persist.blood
+// ---------------------------------------------------------------------------
+
+test "sim persist BASIMSRC roundtrip validation and tamper rejection" {
+    let bytes = encode_persisted_sim_sources(fluid_liquid_snow_tests_persisted_samples())?
+    assert bytes.len() > 44u64
+    assert bytes[0u64] == 66u8
+    assert bytes[1u64] == 65u8
+    assert bytes[2u64] == 83u8
+    assert bytes[3u64] == 73u8
+    assert bytes[4u64] == 77u8
+    assert bytes[5u64] == 83u8
+    assert bytes[6u64] == 82u8
+    assert bytes[7u64] == 67u8
+    assert load_u32_le(bytes.view_of(), 8u64) == 1u32
+    assert load_u32_le(bytes.view_of(), 12u64) == 1u32
+
+    let decoded = decode_persisted_sim_sources(bytes.view_of())?
+    assert decoded.snow.len() == 1u64
+    assert decoded.liquids.len() == 1u64
+    let ds = decoded.snow[0u64]
+    assert ds.index == 3u32
+    assert ds.cache_dir == "/cache/snow/abc"
+    assert fluid_liquid_snow_tests_bits_eq(ds.fps, 24.0f32)
+    assert ds.last_frame == 120u32
+    assert ds.show_powder_mesh
+    assert fluid_liquid_snow_tests_bits_eq(ds.mist_density, 0.35f32)
+    assert fluid_liquid_snow_tests_bits_eq(ds.mist_cell, 0.2f32)
+    assert ds.snow_material == "Snow.Look"
+    assert ds.flake_material == "Snow.Flake"
+    assert ds.powder_material == "Snow.Cling"
+    assert ds.contact_targets.len() == 2u64
+    assert ds.contact_targets[0u64].collider_index == 7u32
+    assert ds.contact_targets[0u64].object_name == "Suzanne"
+    assert ds.contact_targets[0u64].vertex_offset == 12u32
+    assert ds.contact_targets[0u64].vertex_count == 34u32
+    assert ds.contact_targets[1u64].collider_index == 8u32
+    assert ds.contact_targets[1u64].object_name == "Plane"
+    let dl = decoded.liquids[0u64]
+    assert dl.index == 2u32
+    assert dl.cache_dir == "/cache/liquid/def"
+    assert fluid_liquid_snow_tests_bits_eq(dl.fps, 30.0f32)
+    assert dl.body_material == "Liquid.Body"
+    assert dl.spray_material == "Liquid.Spray"
+    assert dl.pool_material == "Liquid.Pool"
+
+    let bytes2 = PersistedSimSources.encode(fluid_liquid_snow_tests_persisted_samples())?
+    assert bytes_eq(bytes.view_of(), bytes2.view_of())
+    let decoded2 = PersistedSimSources.decode(bytes.view_of())?
+    assert decoded2.snow.len() == 1u64
+    assert decoded2.liquids.len() == 1u64
+
+    let empty_src = PersistedSimSources.new()
+    assert empty_src.is_empty()
+    let eb = encode_persisted_sim_sources(PersistedSimSources.new())?
+    let ed = decode_persisted_sim_sources(eb.view_of())?
+    assert ed.is_empty()
+
+    let bad_fps = fluid_liquid_snow_tests_persisted_samples()
+    bad_fps.snow[0u64].fps = -1.0f32
+    let bad_fps_ok = try {
+        let _ = encode_persisted_sim_sources(bad_fps)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_fps_ok
+
+    let nan_fps = fluid_liquid_snow_tests_persisted_samples()
+    nan_fps.snow[0u64].fps = std.f32.from_bits(0x7FC00000u32)
+    let nan_fps_ok = try {
+        let _ = encode_persisted_sim_sources(nan_fps)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert nan_fps_ok
+
+    let bad_mist = fluid_liquid_snow_tests_persisted_samples()
+    bad_mist.snow[0u64].mist_density = -0.5f32
+    let bad_mist_ok = try {
+        let _ = encode_persisted_sim_sources(bad_mist)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_mist_ok
+
+    let bad_liq_fps = fluid_liquid_snow_tests_persisted_samples()
+    bad_liq_fps.liquids[0u64].fps = -0.25f32
+    let bad_liq_fps_ok = try {
+        let _ = encode_persisted_sim_sources(bad_liq_fps)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_liq_fps_ok
+
+    let t1 = fluid_liquid_snow_tests_clone_bytes(bytes.view_of())
+    let last = t1.len() - 1u64
+    t1[last] = t1[last] ^ 0xFFu8
+    let t1_ok = try {
+        let _ = decode_persisted_sim_sources(t1.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert t1_ok
+
+    let t2 = fluid_liquid_snow_tests_clone_bytes(bytes.view_of())
+    t2[12u64] = t2[12u64] ^ 0xFFu8
+    let t2_ok = try {
+        let _ = decode_persisted_sim_sources(t2.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert t2_ok
+
+    let t3 = fluid_liquid_snow_tests_clone_bytes(bytes.view_of())
+    t3[8u64] = 2u8
+    t3[9u64] = 0u8
+    t3[10u64] = 0u8
+    t3[11u64] = 0u8
+    let t3_ok = try {
+        let _ = decode_persisted_sim_sources(t3.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert t3_ok
+
+    let t4 = fluid_liquid_snow_tests_clone_bytes(bytes.view_of())
+    t4[0u64] = t4[0u64] ^ 0xFFu8
+    let t4_ok = try {
+        let _ = decode_persisted_sim_sources(t4.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert t4_ok
+
+    let trunc = bytes[0u64..40u64].to_vec()
+    let trunc_ok = try {
+        let _ = decode_persisted_sim_sources(trunc.view_of())?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert trunc_ok
+}
+
+test "sim persist scene idprop write read rollback and invalid type" {
+    let s = SceneState.new(.Document)
+    let none_ok = match read_persisted_sim_sources(s)? {
+        .Some(_) => false,
+        .None => true,
+    }
+    assert none_ok
+
+    write_persisted_sim_sources(mut s, PersistedSimSources.new())?
+    assert !s.edited
+    write_persisted_sim_sources(mut s, fluid_liquid_snow_tests_persisted_samples())?
+    assert s.edited
+    let expected = encode_persisted_sim_sources(fluid_liquid_snow_tests_persisted_samples())?
+    let stored_ok = match s.idprops.get_cloned(SIM_SOURCES_PROP) {
+        .Some(.Bytes { value }) => bytes_eq(value.view_of(), expected.view_of()),
+        _ => false,
+    }
+    assert stored_ok
+    let read_back = read_persisted_sim_sources(s)?
+    if read_back is .Some(v) {
+        assert v.snow.len() == 1u64
+        assert v.snow[0u64].cache_dir == "/cache/snow/abc"
+        assert v.liquids.len() == 1u64
+        assert v.liquids[0u64].cache_dir == "/cache/liquid/def"
+    } else {
+        assert false
+    }
+
+    s.edited = false
+    write_persisted_sim_sources(mut s, fluid_liquid_snow_tests_persisted_samples())?
+    assert !s.edited
+
+    let bad_p = fluid_liquid_snow_tests_persisted_samples()
+    bad_p.snow[0u64].fps = -1.0f32
+    s.edited = false
+    let bad_write_ok = try {
+        write_persisted_sim_sources(mut s, bad_p)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_write_ok
+    assert !s.edited
+    let stored_still_ok = match s.idprops.get_cloned(SIM_SOURCES_PROP) {
+        .Some(.Bytes { value }) => bytes_eq(value.view_of(), expected.view_of()),
+        _ => false,
+    }
+    assert stored_still_ok
+
+    write_persisted_sim_sources(mut s, PersistedSimSources.new())?
+    assert s.edited
+    assert !s.idprops.contains_str(SIM_SOURCES_PROP)
+    let cleared_ok = match read_persisted_sim_sources(s)? {
+        .Some(_) => false,
+        .None => true,
+    }
+    assert cleared_ok
+
+    s.idprops.insert(SIM_SOURCES_PROP.clone(), IdProp.Text { value: "oops" })
+    let wrong_type_ok = try {
+        let _ = read_persisted_sim_sources(s)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert wrong_type_ok
+
+    let bad_bytes = fluid_liquid_snow_tests_invalid_bytes()
+    s.idprops.insert(SIM_SOURCES_PROP.clone(), IdProp.Bytes { value: bad_bytes })
+    let bad_bytes_ok = try {
+        let _ = read_persisted_sim_sources(s)?
+        false
+    } catch {
+        FfiError { status, .. } => status is .InvalidArgument
+    }
+    assert bad_bytes_ok
+
+    let eb = encode_persisted_sim_sources(PersistedSimSources.new())?
+    s.idprops.insert(SIM_SOURCES_PROP.clone(), IdProp.Bytes { value: eb })
+    let empty_read_ok = match read_persisted_sim_sources(s)? {
+        .Some(_) => false,
+        .None => true,
+    }
+    assert empty_read_ok
+}
+
+test "sim persist cache path helpers and protected roots" {
+    assert blend_snow_cache_dir("") == ""
+    assert blend_snow_cache_dir("/work/shots/shot_01.blend") == "/work/shots/blendcache_shot_01/snow"
+    assert blend_snow_cache_dir("shots/scene.blend") == "shots/blendcache_scene/snow"
+    assert blend_snow_cache_dir("/data/v1.2.blend") == "/data/blendcache_v1.2/snow"
+    assert blend_snow_cache_dir("/data/noext") == "/data/blendcache_noext/snow"
+
+    let env = std.sys.EnvMap.empty()
+    env = std.sys.EnvMap.set(move env, "HOME", "/home/tester")?
+    env = std.sys.EnvMap.set(move env, "XDG_CONFIG_HOME", "/cfg")?
+    env = std.sys.EnvMap.set(move env, "XDG_STATE_HOME", "/state")?
+    env = std.sys.EnvMap.set(move env, "BAKU_RUNTIME_DIR", "/run/baku")?
+    env = std.sys.EnvMap.set(move env, "PWD", "/work")?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert is_protected_baku_cache_path("/cfg/baku")
+        assert is_protected_baku_cache_path("/cfg/baku/snow")
+        assert is_protected_baku_cache_path("/state/baku/x")
+        assert is_protected_baku_cache_path("/run/baku/x")
+        assert is_protected_baku_cache_path("/var/tmp/.baku/cache")
+        assert is_protected_baku_cache_path("/var/tmp/.BAKU/cache")
+        assert is_protected_baku_cache_path("C:\\Users\\x\\.baku\\cache")
+        assert is_protected_baku_cache_path("/work/.baku")
+        assert !is_protected_baku_cache_path("/tmp/cache")
+        assert !is_protected_baku_cache_path("/home/tester/.cache/baku-sim/snow")
+        assert !is_protected_baku_cache_path("/cfg/baku2/snow")
+        assert !is_protected_baku_cache_path("/state/baku_other")
+        assert !is_protected_baku_cache_path("/var/tmp/.bakus/cache")
+        assert !is_protected_baku_cache_path("/var/tmp/baku")
+        assert !is_protected_baku_cache_path("cfg/baku")
+        assert default_snow_cache_root() == "/home/tester/.cache/baku-sim/snow"
+    }
+
+    let env2 = std.sys.EnvMap.empty()
+    env2 = std.sys.EnvMap.set(move env2, "HOME", "/home/tester")?
+    provide { std.sys.Env.Fixed(move env2) } {
+        assert is_protected_baku_cache_path("/home/tester/.config/baku/snow")
+        assert is_protected_baku_cache_path("/home/tester/.local/state/baku/x")
+        assert is_protected_baku_cache_path("/home/tester/.baku/cache")
+        assert !is_protected_baku_cache_path("/home/tester/work/data")
+        assert !is_protected_baku_cache_path("/home/tester/.config/bakud/snow")
+    }
+}
+
+test "sim persist engine persist for save relocates records and clears" {
+    let env = std.sys.EnvMap.empty()
+    env = std.sys.EnvMap.set(move env, "HOME", "/home/tester")?
+    env = std.sys.EnvMap.set(move env, "PWD", "/work")?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), FfiOs } {
+        let s0 = SceneState.new(.Document)
+        write_persisted_sim_sources(mut s0, fluid_liquid_snow_tests_persisted_samples())?
+        engine_persist_sim_sources_for_save(mut s0, "/work/saved/empty.blend", false)?
+        let cleared = match read_persisted_sim_sources(s0)? {
+            .Some(_) => false,
+            .None => true,
+        }
+        assert cleared
+
+        let s1 = SceneState.new(.Document)
+        s1.source_path = Option<str>.Some("/work/shots/my.blend")
+        let snow1 = fluid_liquid_snow_tests_snow_source_base()
+        snow1.cache_dir = Option<str>.Some("/explicit/snow")
+        s1.snows.push(snow1)
+        let liq1 = fluid_liquid_snow_tests_base_liquid()
+        liq1.cache_dir = Option<str>.Some("/explicit/liquid")
+        liq1.fps = 30.0f32
+        liq1.config_hash = [1u8; 32]
+        liq1.material = BA_INVALID_ID
+        liq1.spray_material = BA_INVALID_ID
+        s1.liquids.push(liq1)
+        engine_persist_sim_sources_for_save(mut s1, "/work/shots/my.blend", false)?
+        assert s1.edited
+        let explicit_snow_dir = match s1.snows[0u64].cache_dir {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        assert explicit_snow_dir == "/explicit/snow"
+        let overlay_none = match s1.overlay.snow_cache_dir {
+            .Some(_) => false,
+            .None => true,
+        }
+        assert overlay_none
+        let p1_opt = read_persisted_sim_sources(s1)?
+        if p1_opt is .Some(p1) {
+            assert p1.snow.len() == 1u64
+            assert p1.liquids.len() == 1u64
+            assert fluid_liquid_snow_tests_bits_eq(p1.snow[0u64].fps, 24.0f32)
+            assert p1.snow[0u64].last_frame == 48u32
+            assert p1.snow[0u64].show_powder_mesh
+            assert fluid_liquid_snow_tests_bits_eq(p1.snow[0u64].mist_density, 0.35f32)
+            assert fluid_liquid_snow_tests_bits_eq(p1.snow[0u64].mist_cell, 0.2f32)
+            assert p1.snow[0u64].snow_material == "Snow.0"
+            assert p1.snow[0u64].flake_material == "Snow.Flake.1"
+            assert p1.snow[0u64].powder_material == "Snow.Powder.2"
+            assert p1.snow[0u64].contact_targets.len() == 0u64
+            let sp = "/explicit/snow/"
+            assert p1.snow[0u64].cache_dir.starts_with(sp)
+            assert p1.snow[0u64].cache_dir.len() == sp.len() + 16u64
+            assert p1.liquids[0u64].index == 0u32
+            assert fluid_liquid_snow_tests_bits_eq(p1.liquids[0u64].fps, 30.0f32)
+            assert p1.liquids[0u64].cache_dir == "/explicit/liquid/0101010101010101"
+            assert p1.liquids[0u64].body_material == "Liquid.Body.4294967295"
+            assert p1.liquids[0u64].spray_material == "Liquid.Spray.4294967295"
+            assert p1.liquids[0u64].pool_material == "Liquid.Pool.4294967295"
+        } else {
+            assert false
+        }
+
+        let s2 = SceneState.new(.Document)
+        s2.source_path = Option<str>.Some("/work/shots/auto.blend")
+        let snow2 = fluid_liquid_snow_tests_snow_source_base()
+        s2.snows.push(snow2)
+        engine_persist_sim_sources_for_save(mut s2, "/work/saved/target.blend", false)?
+        let expected_save_root = "/work/saved/blendcache_target/snow"
+        let s2_dir = match s2.snows[0u64].cache_dir {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        assert s2_dir == expected_save_root
+        let s2_overlay = match s2.overlay.snow_cache_dir {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        assert s2_overlay == expected_save_root
+        let p2_opt = read_persisted_sim_sources(s2)?
+        if p2_opt is .Some(p2) {
+            let prefix2 = "/work/saved/blendcache_target/snow/"
+            assert p2.snow[0u64].cache_dir.starts_with(prefix2)
+            assert p2.snow[0u64].cache_dir.len() == prefix2.len() + 16u64
+        } else {
+            assert false
+        }
+
+        let s3 = SceneState.new(.Document)
+        s3.source_path = Option<str>.Some("/work/shots/auto.blend")
+        let snow3 = fluid_liquid_snow_tests_snow_source_base()
+        s3.snows.push(snow3)
+        engine_persist_sim_sources_for_save(mut s3, "/work/saved/target.blend", true)?
+        let auto_root = "/work/shots/blendcache_auto/snow"
+        let s3_dir = match s3.snows[0u64].cache_dir {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        assert s3_dir == auto_root
+        let s3_overlay_none = match s3.overlay.snow_cache_dir {
+            .Some(_) => false,
+            .None => true,
+        }
+        assert s3_overlay_none
+        let p3_opt = read_persisted_sim_sources(s3)?
+        if p3_opt is .Some(p3) {
+            let prefix3 = "/work/saved/blendcache_target/snow/"
+            assert p3.snow[0u64].cache_dir.starts_with(prefix3)
+        } else {
+            assert false
+        }
+    }
+}

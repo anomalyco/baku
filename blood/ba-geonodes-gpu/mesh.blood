@@ -1,0 +1,870 @@
+// Polygon meshes, topology validation, CPU/GPU vertex normals and gather.
+// Faithful port of crates/ba-geonodes-gpu/src/mesh.rs and Mesh::resident.
+
+namespace ba_geonodes_gpu
+
+@derive(Eq, Show)
+pub struct Topology {
+    pub indices: Vec<u32>
+    pub face_offsets: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct Mesh {
+    pub positions: Buf
+    pub normals: Buf
+    pub uvs: Buf
+    pub topology: Topology
+    pub indices: Buf
+    pub face_offsets: Buf
+    pub materials: Buf
+    pub smooth: Buf
+}
+
+pub fn Topology.empty() -> Topology {
+    let indices: Vec<u32> = Vec.new<u32>()
+    let face_offsets: Vec<u32> = Vec.with_capacity(1u64)
+    face_offsets.push(0u32)
+    Topology {
+        indices: move indices
+        face_offsets: move face_offsets
+    }
+}
+
+pub fn Topology.face_count(t: Topology) -> u64 {
+    if t.face_offsets.is_empty() {
+        0u64
+    } else {
+        t.face_offsets.len() - 1u64
+    }
+}
+
+pub fn Topology.face(t: Topology, i: u64) -> [u32] from { t } {
+    let fc = t.face_count()
+    if i >= fc {
+        return t.indices.view_of()[0u64..0u64]
+    }
+    let start = t.face_offsets[i].to_u64()
+    let end = t.face_offsets[i + 1u64].to_u64()
+    if start > end || end > t.indices.len() {
+        return t.indices.view_of()[0u64..0u64]
+    }
+    t.indices.view_of()[start..end]
+}
+
+pub fn Topology.push(mut t: Topology, face: [u32]) fails { Error } {
+    let next_len = chk_add_u64(t.indices.len(), face.len(), "topology index count")?
+    let next_u32 = check_size(next_len)?
+    if t.face_offsets.is_empty() {
+        t.face_offsets.push(0u32)
+    }
+    let k = 0u64
+    while k < face.len() {
+        t.indices.push(face[k])
+        k = k + 1u64
+    }
+    t.face_offsets.push(next_u32)
+    ()
+}
+
+pub fn Topology.validate(t: Topology, vertex_count: u64) fails { Error } {
+    let _ = check_size(t.indices.len())?
+    if t.face_offsets.is_empty() {
+        fail err("topology face offsets must not be empty")
+    }
+    if t.face_offsets[0u64] != 0u32 {
+        fail err("topology face offsets must start at 0")
+    }
+    let _ = check_size(t.face_count())?
+    let last = t.face_offsets[t.face_offsets.len() - 1u64].to_u64()
+    if last != t.indices.len() {
+        fail err("topology final face offset ${last} must equal index count ${t.indices.len()}")
+    }
+    let i = 0u64
+    while i + 1u64 < t.face_offsets.len() {
+        let start = t.face_offsets[i].to_u64()
+        let end = t.face_offsets[i + 1u64].to_u64()
+        if start > end {
+            fail err("topology face offsets must be nondecreasing")
+        }
+        if end > t.indices.len() {
+            fail err("topology face offset out of range")
+        }
+        if end - start < 3u64 {
+            fail err("topology faces must have at least 3 vertices")
+        }
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < t.indices.len() {
+        let index = t.indices[k]
+        if index.to_u64() >= vertex_count {
+            fail err("topology index ${index} out of range for ${vertex_count} vertices")
+        }
+        k = k + 1u64
+    }
+}
+
+pub fn validate_topology(t: Topology, vertex_count: u64) fails { Error } {
+    t.validate(vertex_count)?
+}
+
+// ---------------------------------------------------------------------------
+// Normals
+// ---------------------------------------------------------------------------
+
+priv fn msh_point(positions: [Vec4], index: u32) -> Vec3 {
+    positions[index.to_u64()].truncate().scale(0.5f32)
+}
+
+priv fn msh_normalize_or_zero(v: Vec3) -> Vec3 {
+    let rcp = 1.0f32 / v.length()
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        v.scale(rcp)
+    } else {
+        Vec3.ZERO
+    }
+}
+
+priv fn msh_unit_normal(v: Vec3) -> Vec3 {
+    let max = v.abs().max_element()
+    if max == 0.0f32 {
+        return Vec3.ZERO
+    }
+    if !(max >= 1.0e-8f32 && max <= 1.0e8f32) {
+        return msh_normalize_or_zero(v.div_scalar(max))
+    }
+    msh_normalize_or_zero(v)
+}
+
+pub fn compute_normals_cpu(positions: [Vec4], topology: Topology) -> Vec<Vec4> fails { Error } {
+    let n = positions.len()
+    topology.validate(n)?
+    let f = topology.face_count()
+    let _ = check_size(f)?
+    let out: Vec<Vec4> = Vec.filled(n, Vec4.ZERO)
+    let incidence: Vec<u32> = Vec.filled(n, 0u32)
+    let ii = 0u64
+    while ii < topology.indices.len() {
+        let id = topology.indices[ii].to_u64()
+        incidence[id] = incidence[id] + 1u32
+        ii = ii + 1u64
+    }
+    let fi = 0u64
+    while fi < f {
+        let face = topology.face(fi)
+        let flen = face.len()
+        let origin = msh_point(positions, face[0u64])
+        let extent = 0.0f32
+        let j = 0u64
+        while j < flen {
+            let d = msh_point(positions, face[j]).sub(origin)
+            let e = d.abs().max_element()
+            if e > extent {
+                extent = e
+            }
+            j = j + 1u64
+        }
+        let factor = if extent > 1.0e30f32 {
+            1.0e-30f32
+        } else if extent > 1.0e8f32 {
+            1.0e6f32 / extent
+        } else if extent > 0.0f32 && extent < 1.0e-8f32 {
+            let denom = if extent > std.f32.MIN_POSITIVE {
+                extent
+            } else {
+                std.f32.MIN_POSITIVE
+            }
+            1.0f32 / denom
+        } else {
+            1.0f32
+        }
+        let acc = Vec3.ZERO
+        let jj = 1u64
+        while jj + 1u64 < flen {
+            let a = msh_point(positions, face[jj]).sub(origin)
+            let b = msh_point(positions, face[jj + 1u64]).sub(origin)
+            let term = a.scale(factor).cross(b.scale(factor))
+            acc = acc.add(term)
+            jj = jj + 1u64
+        }
+        let normal = msh_unit_normal(acc)
+        let i = 0u64
+        while i < flen {
+            let id = face[i]
+            let v = id.to_u64()
+            if incidence[v] == 1u32 {
+                out[v] = normal.extend(0.0f32)
+                i = i + 1u64
+                continue
+            }
+            let point_id = msh_point(positions, id)
+            let prev = face[(i + flen - 1u64) % flen]
+            let next = face[(i + 1u64) % flen]
+            let u = msh_unit_normal(msh_point(positions, prev).sub(point_id))
+            let v_next = msh_unit_normal(msh_point(positions, next).sub(point_id))
+            let dot = u.dot(v_next)
+            let m = 1.0f32 - (1.0f32 - std.f32.min(std.f32.abs(dot), 1.0f32))
+            let half_chord = if m > 0.9f32 {
+                let d = u.sub(v_next.scale(std.f32.signum(dot)))
+                let max = d.abs().max_element()
+                let len = if max > 0.0f32 && max < 1.0e-8f32 {
+                    d.div_scalar(max).length() * max
+                } else {
+                    d.length()
+                }
+                len * 0.70710677f32
+            } else {
+                std.f32.sqrt(1.0f32 - m)
+            }
+            let a = half_chord * (1.5707964f32 + m * (-0.21330099f32 + m * (0.07798048f32 - m * 0.02164095f32)))
+            let angle = if dot < 0.0f32 {
+                3.1415927f32 - a
+            } else {
+                a
+            }
+            out[v] = out[v].add(normal.scale(angle).extend(0.0f32))
+            i = i + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let i = 0u64
+    while i < n {
+        if incidence[i] == 0u32 {
+            out[i] = positions[i].truncate().extend(0.0f32)
+        }
+        out[i] = msh_unit_normal(out[i].truncate()).extend(0.0f32)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn msh_compute_normals(
+    mut e: Engine,
+    positions: Buf,
+    indices: Buf,
+    face_offsets: Buf,
+    topology: Topology,
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    let n = positions.len()
+    let f = topology.face_count()
+    let f_u32 = check_size(f)?
+    let n_u32 = to_u32(n, "vertex count")?
+    if !e.is_gpu() {
+        let p = positions.cpu_vec4()?
+        let out = compute_normals_cpu(p.view_of(), topology)?
+        return e.upload_vec4(out.view_of())?
+    }
+
+    let face_normals = e.alloc(f, 4u32)?
+    let face_binds: Vec<BufBind> = Vec.with_capacity(4u64)
+    face_binds.push(BufBind.ro_f32(0u32, positions.clone()))
+    face_binds.push(BufBind.ro_u32(0u32, indices.clone()))
+    face_binds.push(BufBind.ro_u32(1u32, face_offsets.clone()))
+    face_binds.push(BufBind.rw_f32(0u32, face_normals.clone()))
+    let fn_outcome: Result<(), Error> = try {
+        e.dispatch(
+            KernelId.FaceNormals,
+            f,
+            face_binds.view_of(),
+            [f_u32, 0u32, 0u32, 0u32],
+        )?
+        .Ok(())
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    match fn_outcome {
+        .Err(e2) => {
+            e.release(face_normals)
+            fail e2
+        },
+        .Ok => ()
+    }
+
+    let offsets_len = chk_add_u64(n, 1u64, "vertex offset count")?
+    let offsets: Vec<u32> = Vec.filled(offsets_len, 0u32)
+    let ii = 0u64
+    while ii < topology.indices.len() {
+        let v = topology.indices[ii].to_u64()
+        let slot = v + 1u64
+        offsets[slot] = offsets[slot] + 1u32
+        ii = ii + 1u64
+    }
+    let i = 0u64
+    while i < n {
+        offsets[i + 1u64] = offsets[i + 1u64] + offsets[i]
+        i = i + 1u64
+    }
+    let corner_words = chk_mul_u64(topology.indices.len(), 3u64, "corner count")?
+    let corners: Vec<u32> = Vec.filled(corner_words, 0u32)
+    let cursor: Vec<u32> = offsets.slice(0u64, n)
+    let fi = 0u64
+    while fi < f {
+        let face = topology.face(fi)
+        let flen = face.len()
+        let ci = 0u64
+        while ci < flen {
+            let v = face[ci].to_u64()
+            let dst = cursor[v].to_u64()
+            let base = dst * 3u64
+            corners[base] = fi.to_u32()
+            corners[base + 1u64] = face[(ci + flen - 1u64) % flen]
+            corners[base + 2u64] = face[(ci + 1u64) % flen]
+            cursor[v] = cursor[v] + 1u32
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let offsets_res: Result<Buf, Error> = try {
+        .Ok(e.upload_u32(offsets.view_of())?)
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let offsets_buf = match offsets_res {
+        .Ok(b) => b,
+        .Err(e2) => {
+            e.release(face_normals)
+            fail e2
+        },
+    }
+    let corners_res: Result<Buf, Error> = try {
+        .Ok(e.upload_u32(corners.view_of())?)
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let corners_buf = match corners_res {
+        .Ok(b) => b,
+        .Err(e2) => {
+            e.release(offsets_buf)
+            e.release(face_normals)
+            fail e2
+        },
+    }
+    let out_res: Result<Buf, Error> = try {
+        .Ok(e.alloc(n, 4u32)?)
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let out = match out_res {
+        .Ok(b) => b,
+        .Err(e2) => {
+            e.release(corners_buf)
+            e.release(offsets_buf)
+            e.release(face_normals)
+            fail e2
+        },
+    }
+    let vert_binds: Vec<BufBind> = Vec.with_capacity(5u64)
+    vert_binds.push(BufBind.ro_f32(0u32, positions.clone()))
+    vert_binds.push(BufBind.ro_f32(1u32, face_normals.clone()))
+    vert_binds.push(BufBind.ro_u32(0u32, offsets_buf.clone()))
+    vert_binds.push(BufBind.ro_u32(1u32, corners_buf.clone()))
+    vert_binds.push(BufBind.rw_f32(0u32, out.clone()))
+    let vn_outcome: Result<(), Error> = try {
+        e.dispatch(
+            KernelId.VertexNormals,
+            n,
+            vert_binds.view_of(),
+            [n_u32, 0u32, 0u32, 0u32],
+        )?
+        .Ok(())
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    e.release(offsets_buf)
+    e.release(corners_buf)
+    e.release(face_normals)
+    match vn_outcome {
+        .Err(e2) => {
+            e.release(out)
+            fail e2
+        },
+        .Ok => ()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Gather
+// ---------------------------------------------------------------------------
+
+pub fn gather(
+    mut e: Engine,
+    src: Buf,
+    ids: [u32],
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    let id_count = check_size(ids.len())?
+    let source_len = src.len()
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id.to_u64() >= source_len {
+            fail err("gather index ${id} out of range for length ${source_len}")
+        }
+        i = i + 1u64
+    }
+    if ids.len() == 0u64 {
+        let empty: Vec<u32> = Vec.new<u32>()
+        return e.upload_words(empty.view_of(), 0u64, src.elem_words)?
+    }
+    if !e.is_gpu() {
+        let data = src.cpu_words_view()?
+        let ew = src.elem_words.to_u64()
+        let words = chk_mul_u64(ids.len(), ew, "gather output size")?
+        let out: Vec<u32> = Vec.with_capacity(words)
+        let k = 0u64
+        while k < ids.len() {
+            let id = ids[k].to_u64()
+            let base = id * ew
+            let w = 0u64
+            while w < ew {
+                out.push(data[base + w])
+                w = w + 1u64
+            }
+            k = k + 1u64
+        }
+        return e.upload_words(out.view_of(), ids.len(), src.elem_words)?
+    }
+    if src.elem_words == 0u32 {
+        fail err("gather element size 0 must be a nonzero multiple of 4 bytes")
+    }
+    let output = e.alloc(ids.len(), src.elem_words)?
+    let ids_res: Result<Buf, Error> = try {
+        .Ok(e.upload_u32(ids)?)
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let ids_buf = match ids_res {
+        .Ok(b) => b,
+        .Err(e2) => {
+            e.release(output)
+            fail e2
+        },
+    }
+    let binds: Vec<BufBind> = Vec.with_capacity(3u64)
+    binds.push(BufBind.ro_u32(0u32, src.clone()))
+    binds.push(BufBind.ro_u32(1u32, ids_buf.clone()))
+    binds.push(BufBind.rw_u32(0u32, output.clone()))
+    let gather_outcome: Result<(), Error> = try {
+        e.dispatch(
+            KernelId.Gather,
+            ids.len(),
+            binds.view_of(),
+            [id_count, 0u32, src.elem_words, 0u32],
+        )?
+        .Ok(())
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    e.release(ids_buf)
+    match gather_outcome {
+        .Err(e2) => {
+            e.release(output)
+            fail e2
+        },
+        .Ok => ()
+    }
+    output
+}
+
+// ---------------------------------------------------------------------------
+// Mesh construction and validation
+// ---------------------------------------------------------------------------
+
+pub fn Mesh.new(
+    mut e: Engine,
+    positions: [Vec3],
+    move topology: Topology,
+    uvs: [Vec2],
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let vertex_count = positions.len()
+    let i = 0u64
+    while i < positions.len() {
+        if !positions[i].is_finite() {
+            fail err("non-finite mesh data")
+        }
+        i = i + 1u64
+    }
+    let ui = 0u64
+    while ui < uvs.len() {
+        if !uvs[ui].is_finite() {
+            fail err("non-finite mesh data")
+        }
+        ui = ui + 1u64
+    }
+    let _ = check_size(vertex_count)?
+    if !(uvs.len() == 0u64 || uvs.len() == vertex_count) {
+        fail err("uv count ${uvs.len()} must be 0 or match vertex count ${vertex_count}")
+    }
+    topology.validate(vertex_count)?
+
+    let position_data: Vec<Vec4> = Vec.with_capacity(vertex_count)
+    let pi = 0u64
+    while pi < vertex_count {
+        let p = positions[pi]
+        position_data.push(Vec4.new(p.x, p.y, p.z, 1.0f32))
+        pi = pi + 1u64
+    }
+    let uv_data: Vec<Vec2> = Vec.with_capacity(vertex_count)
+    if uvs.len() == 0u64 {
+        let k = 0u64
+        while k < vertex_count {
+            uv_data.push(Vec2.ZERO)
+            k = k + 1u64
+        }
+    } else {
+        let k = 0u64
+        while k < uvs.len() {
+            uv_data.push(uvs[k])
+            k = k + 1u64
+        }
+    }
+
+    let positions_buf = e.upload_vec4(position_data.view_of())?
+    let uvs_buf = e.upload_vec2(uv_data.view_of())?
+    let indices_buf = e.upload_u32(topology.indices.view_of())?
+    let face_offsets_buf = e.upload_u32(topology.face_offsets.view_of())?
+    let normals_buf = msh_compute_normals(
+        mut e,
+        positions_buf,
+        indices_buf,
+        face_offsets_buf,
+        topology,
+    )?
+
+    let face_count = topology.face_count()
+    let mat_data: Vec<u32> = Vec.filled(face_count, 0u32)
+    let smooth_data: Vec<u32> = Vec.filled(face_count, 1u32)
+    let materials = e.upload_u32(mat_data.view_of())?
+    let smooth = e.upload_u32(smooth_data.view_of())?
+
+    Mesh {
+        positions: move positions_buf
+        normals: move normals_buf
+        uvs: move uvs_buf
+        topology: move topology
+        indices: move indices_buf
+        face_offsets: move face_offsets_buf
+        materials: move materials
+        smooth: move smooth
+    }
+}
+
+pub fn Mesh.new_cpu(
+    positions: [Vec3],
+    move topology: Topology,
+    uvs: [Vec2],
+) -> Mesh fails { Error } {
+    let outcome: Result<Mesh, Error> = provide { graphics.gpu.Gpu.Sim } {
+        let e = Engine.cpu()
+        defer { e.destroy() }
+        try {
+            let out = Mesh.new(mut e, positions, move topology, uvs)?
+            Result.Ok(out)
+        } catch {
+            Error { message } => .Err(err(message.clone()))
+        }
+    }
+    match outcome {
+        .Ok(out) => out
+        .Err(e2) => fail e2
+    }
+}
+
+pub fn Mesh.from_parts(
+    mut e: Engine,
+    move positions: Buf,
+    move uvs: Buf,
+    move topology: Topology,
+    move materials: Buf,
+    move smooth: Buf,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if positions.elem_words != 4u32 {
+        fail err("positions buffer element width must be 4 words, got ${positions.elem_words}")
+    }
+    if uvs.elem_words != 2u32 {
+        fail err("uv buffer element width must be 2 words, got ${uvs.elem_words}")
+    }
+    if materials.elem_words != 1u32 {
+        fail err("materials buffer element width must be 1 word, got ${materials.elem_words}")
+    }
+    if smooth.elem_words != 1u32 {
+        fail err("smooth buffer element width must be 1 word, got ${smooth.elem_words}")
+    }
+    let vertex_count = positions.len()
+    let _ = check_size(vertex_count)?
+    topology.validate(vertex_count)?
+
+    let uvs_buf: Buf = if vertex_count > 0u64 && uvs.is_empty() {
+        let zeros: Vec<Vec2> = Vec.filled(vertex_count, Vec2.ZERO)
+        e.upload_vec2(zeros.view_of())?
+    } else {
+        if uvs.len() != vertex_count {
+            fail err("uv count ${uvs.len()} must match vertex count ${vertex_count}")
+        }
+        uvs
+    }
+
+    let face_count = topology.face_count()
+    if materials.len() != face_count {
+        fail err("material count ${materials.len()} must match face count ${face_count}")
+    }
+    if smooth.len() != face_count {
+        fail err("smooth count ${smooth.len()} must match face count ${face_count}")
+    }
+
+    let indices_buf = e.upload_u32(topology.indices.view_of())?
+    let face_offsets_buf = e.upload_u32(topology.face_offsets.view_of())?
+    let normals_buf = msh_compute_normals(
+        mut e,
+        positions,
+        indices_buf,
+        face_offsets_buf,
+        topology,
+    )?
+
+    Mesh {
+        positions: move positions
+        normals: move normals_buf
+        uvs: move uvs_buf
+        topology: move topology
+        indices: move indices_buf
+        face_offsets: move face_offsets_buf
+        materials: move materials
+        smooth: move smooth
+    }
+}
+
+pub fn Mesh.from_parts_with_normals(
+    mut e: Engine,
+    move positions: Buf,
+    move normals: Buf,
+    move uvs: Buf,
+    move topology: Topology,
+    move materials: Buf,
+    move smooth: Buf,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if positions.elem_words != 4u32 {
+        fail err("positions buffer element width must be 4 words, got ${positions.elem_words}")
+    }
+    if normals.elem_words != 4u32 {
+        fail err("normals buffer element width must be 4 words, got ${normals.elem_words}")
+    }
+    if uvs.elem_words != 2u32 {
+        fail err("uv buffer element width must be 2 words, got ${uvs.elem_words}")
+    }
+    if materials.elem_words != 1u32 {
+        fail err("materials buffer element width must be 1 word, got ${materials.elem_words}")
+    }
+    if smooth.elem_words != 1u32 {
+        fail err("smooth buffer element width must be 1 word, got ${smooth.elem_words}")
+    }
+    let vertex_count = positions.len()
+    let _ = check_size(vertex_count)?
+    topology.validate(vertex_count)?
+    if normals.len() != vertex_count {
+        fail err("normal count ${normals.len()} must match vertex count ${vertex_count}")
+    }
+
+    let uvs_buf: Buf = if vertex_count > 0u64 && uvs.is_empty() {
+        let zeros: Vec<Vec2> = Vec.filled(vertex_count, Vec2.ZERO)
+        e.upload_vec2(zeros.view_of())?
+    } else {
+        if uvs.len() != vertex_count {
+            fail err("uv count ${uvs.len()} must match vertex count ${vertex_count}")
+        }
+        uvs
+    }
+
+    let face_count = topology.face_count()
+    if materials.len() != face_count {
+        fail err("material count ${materials.len()} must match face count ${face_count}")
+    }
+    if smooth.len() != face_count {
+        fail err("smooth count ${smooth.len()} must match face count ${face_count}")
+    }
+
+    let indices_buf = e.upload_u32(topology.indices.view_of())?
+    let face_offsets_buf = e.upload_u32(topology.face_offsets.view_of())?
+
+    Mesh {
+        positions: move positions
+        normals: move normals
+        uvs: move uvs_buf
+        topology: move topology
+        indices: move indices_buf
+        face_offsets: move face_offsets_buf
+        materials: move materials
+        smooth: move smooth
+    }
+}
+
+pub fn Mesh.with_positions(
+    m: Mesh,
+    mut e: Engine,
+    move positions: Buf,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    m.validate()?
+    if positions.elem_words != 4u32 {
+        fail err("positions buffer element width must be 4 words, got ${positions.elem_words}")
+    }
+    let vertex_count = m.vertex_count()
+    if positions.len() != vertex_count {
+        fail err("positions length ${positions.len()} must match vertex count ${vertex_count}")
+    }
+    let topology = m.topology.clone()
+    let indices = m.indices.clone()
+    let face_offsets = m.face_offsets.clone()
+    let normals = msh_compute_normals(
+        mut e,
+        positions,
+        indices,
+        face_offsets,
+        topology,
+    )?
+    Mesh {
+        positions: move positions
+        normals: move normals
+        uvs: m.uvs.clone()
+        topology: move topology
+        indices: move indices
+        face_offsets: move face_offsets
+        materials: m.materials.clone()
+        smooth: m.smooth.clone()
+    }
+}
+
+pub fn Mesh.empty(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let positions: Vec<Vec3> = Vec.new<Vec3>()
+    let uvs: Vec<Vec2> = Vec.new<Vec2>()
+    Mesh.new(mut e, positions.view_of(), Topology.empty(), uvs.view_of())?
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 {
+    m.positions.len()
+}
+
+pub fn Mesh.face_count(m: Mesh) -> u64 {
+    m.topology.face_count()
+}
+
+pub fn Mesh.validate(m: Mesh) fails { Error } {
+    if m.positions.elem_words != 4u32 {
+        fail err("positions buffer element width must be 4 words, got ${m.positions.elem_words}")
+    }
+    if m.normals.elem_words != 4u32 {
+        fail err("normals buffer element width must be 4 words, got ${m.normals.elem_words}")
+    }
+    if m.uvs.elem_words != 2u32 {
+        fail err("uv buffer element width must be 2 words, got ${m.uvs.elem_words}")
+    }
+    if m.indices.elem_words != 1u32 {
+        fail err("indices buffer element width must be 1 word, got ${m.indices.elem_words}")
+    }
+    if m.face_offsets.elem_words != 1u32 {
+        fail err("face offsets buffer element width must be 1 word, got ${m.face_offsets.elem_words}")
+    }
+    if m.materials.elem_words != 1u32 {
+        fail err("materials buffer element width must be 1 word, got ${m.materials.elem_words}")
+    }
+    if m.smooth.elem_words != 1u32 {
+        fail err("smooth buffer element width must be 1 word, got ${m.smooth.elem_words}")
+    }
+    let vertex_count = m.vertex_count()
+    let _ = check_size(vertex_count)?
+    m.topology.validate(vertex_count)?
+    if m.normals.len() != vertex_count {
+        fail err("normal count ${m.normals.len()} must match vertex count ${vertex_count}")
+    }
+    if m.uvs.len() != vertex_count {
+        fail err("uv count ${m.uvs.len()} must match vertex count ${vertex_count}")
+    }
+    if m.indices.len() != m.topology.indices.len() {
+        fail err("index buffer length ${m.indices.len()} must match topology index count ${m.topology.indices.len()}")
+    }
+    if m.face_offsets.len() != m.topology.face_offsets.len() {
+        fail err("face offset buffer length ${m.face_offsets.len()} must match topology offset count ${m.topology.face_offsets.len()}")
+    }
+    let face_count = m.topology.face_count()
+    if m.materials.len() != face_count {
+        fail err("material count ${m.materials.len()} must match face count ${face_count}")
+    }
+    if m.smooth.len() != face_count {
+        fail err("smooth count ${m.smooth.len()} must match face count ${face_count}")
+    }
+}
+
+pub fn Mesh.resident(m: Mesh, mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    m.validate()?
+    if m.positions.is_gpu() {
+        if !e.is_gpu() {
+            fail err("resident mesh cannot be planned on the CPU")
+        }
+        e.check_owned(m.positions)?
+        e.check_owned(m.normals)?
+        e.check_owned(m.uvs)?
+        e.check_owned(m.indices)?
+        e.check_owned(m.face_offsets)?
+        e.check_owned(m.materials)?
+        e.check_owned(m.smooth)?
+        return m.clone()
+    }
+    if !e.is_gpu() {
+        return m.clone()
+    }
+    let pv = m.positions.cpu_vec4()?
+    let nv = m.normals.cpu_vec4()?
+    let uv = m.uvs.cpu_vec2()?
+    let mv = m.materials.cpu_u32()?
+    let sv = m.smooth.cpu_u32()?
+    let topology = m.topology.clone()
+    let positions = e.upload_vec4(pv.view_of())?
+    let normals = e.upload_vec4(nv.view_of())?
+    let uvs = e.upload_vec2(uv.view_of())?
+    let indices = e.upload_u32(topology.indices.view_of())?
+    let face_offsets = e.upload_u32(topology.face_offsets.view_of())?
+    let materials = e.upload_u32(mv.view_of())?
+    let smooth = e.upload_u32(sv.view_of())?
+    Mesh {
+        positions: move positions
+        normals: move normals
+        uvs: move uvs
+        topology: move topology
+        indices: move indices
+        face_offsets: move face_offsets
+        materials: move materials
+        smooth: move smooth
+    }
+}
+
+pub fn Mesh.recompute_normals(
+    mut e: Engine,
+    positions: Buf,
+    topology: Topology,
+    indices: Buf,
+    face_offsets: Buf,
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if positions.elem_words != 4u32 {
+        fail err("positions buffer element width must be 4 words, got ${positions.elem_words}")
+    }
+    if indices.elem_words != 1u32 {
+        fail err("indices buffer element width must be 1 word, got ${indices.elem_words}")
+    }
+    if face_offsets.elem_words != 1u32 {
+        fail err("face offsets buffer element width must be 1 word, got ${face_offsets.elem_words}")
+    }
+    topology.validate(positions.len())?
+    if indices.len() != topology.indices.len() {
+        fail err("index buffer length ${indices.len()} must match topology index count ${topology.indices.len()}")
+    }
+    if face_offsets.len() != topology.face_offsets.len() {
+        fail err("face offset buffer length ${face_offsets.len()} must match topology offset count ${topology.face_offsets.len()}")
+    }
+    msh_compute_normals(
+        mut e,
+        positions,
+        indices,
+        face_offsets,
+        topology,
+    )?
+}

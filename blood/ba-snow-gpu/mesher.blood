@@ -1,0 +1,1464 @@
+namespace ba_snow_gpu
+
+// GPU-resident Surface Nets meshing host driver for SnowSolver.
+// Ports SnowSolver's GPU meshing production methods from
+// crates/ba-snow-gpu/src/mesher.rs: claim/field/output buffers, resident
+// meshing, dirty-brick incremental refinement, coupled vertex emit, wet/stain
+// upload, and slab-based paged macro-tile meshing.
+
+priv const ms_CLOCK_SKIP: u32 = 0xffff_ffffu32
+
+@derive(Copy, Eq)
+priv enum ms_At {
+    MeshRow(u32)
+    Groups(u32)
+    Once
+}
+
+priv struct ms_Step {
+    priv name: str
+    priv at: ms_At
+}
+
+priv fn ms_div_ceil_u32(value: u32, divisor: u32) -> u32 {
+    if value == 0u32 {
+        return 0u32
+    }
+    (value - 1u32) / divisor + 1u32
+}
+
+priv fn ms_begin_encoder(label: str) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "mesh encoder ${label}")
+    }
+    move enc
+}
+
+priv fn ms_poll_wait() needs { graphics.gpu.Gpu } fails { SnowError } {
+    let enc = ms_begin_encoder("poll") catch { err => fail err }
+    let _ = gpu_submit_wait(move enc)?
+}
+
+priv fn ms_page_count(s: SnowSolver) -> u64 fails { SnowError } {
+    let x = s.pages[0].to_u64()
+    let y = s.pages[1].to_u64()
+    let z = s.pages[2].to_u64()
+    if y != 0u64 && x > std.u64.MAX / y {
+        fail err_overflow("snow pages", std.u64.MAX, std.u32.MAX.to_u64())
+    }
+    let xy = x * y
+    if z != 0u64 && xy > std.u64.MAX / z {
+        fail err_overflow("snow pages", std.u64.MAX, std.u32.MAX.to_u64())
+    }
+    xy * z
+}
+
+priv fn ms_put_slot(
+    mut s: SnowSolver,
+    slot: u32,
+    label: str,
+    bytes: u64,
+    extra: graphics.gpu.BufferUsage,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let freed = s.buffers.remove(slot)
+    if freed >= SYNC_FREE_BYTES {
+        ms_poll_wait()?
+    }
+    let buf = gpu_create_storage(label, bytes, extra)?
+    s.buffers.set(slot, move buf)
+    s.refresh_stats_memory()
+}
+
+priv fn ms_ensure_refine(mut s: SnowSolver) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.refine.is_empty_linear() {
+        let r = RefineGpu.new()?
+        s.refine.push_linear(move r)
+    }
+}
+
+priv fn ms_ensure_mesh_claim_buffers(
+    mut s: SnowSolver,
+    min_keys: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !s.buffers.has(SLOT_TOTALS) {
+        ms_put_slot(mut s, SLOT_TOTALS, "snow mesh totals", 32u64, gpu_usage_empty())?
+        ms_put_slot(mut s, SLOT_MESH_ARGS, "snow mesh args", 64u64, gpu_usage_indirect())?
+    }
+    if !s.buffers.has(SLOT_BRICKS) {
+        let pages = ms_page_count(s)? * 4u64
+        ms_put_slot(mut s, SLOT_BRICKS, "snow brick pages", pages, gpu_usage_empty())?
+    }
+    if min_keys > s.mesh_capacity.brick_keys {
+        let k = min_keys.to_u64()
+        s.mesh_capacity.brick_keys = 0u32
+        ms_put_slot(mut s, SLOT_BRICK_KEYS, "snow bricks", (k + 1u64) * 4u64, gpu_usage_empty())?
+        s.mesh_capacity.brick_keys = min_keys
+    }
+    s.sync_ubo_caps()?
+}
+
+priv fn ms_ensure_mesh_field_buffers(
+    mut s: SnowSolver,
+    need_bricks: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if need_bricks <= s.mesh_capacity.bricks {
+        s.sync_ubo_caps()?
+        return
+    }
+    let target = need_bricks.saturating_add(need_bricks / 8u32).saturating_add(64u32)
+    let b = target.to_u64()
+    let freed: u64 = 0u64
+    s.mesh_capacity.bricks = 0u32
+    let slots: [u32; 4] = [SLOT_FIELD, SLOT_ROUGH_FIELD, SLOT_BRICK_INFO, SLOT_BRICK_CHUNKS]
+    let si = 0u64
+    while si < 4u64 {
+        freed = freed.saturating_add(s.buffers.remove(slots[si]))
+        si += 1u64
+    }
+    if freed >= SYNC_FREE_BYTES {
+        ms_poll_wait()?
+    }
+    ms_put_slot(mut s, SLOT_FIELD, "snow field", b * 2048u64, gpu_usage_empty())?
+    ms_put_slot(mut s, SLOT_ROUGH_FIELD, "snow rough field", b * 4096u64, gpu_usage_empty())?
+    ms_put_slot(mut s, SLOT_BRICK_INFO, "snow brick info", b * 72u64, gpu_usage_empty())?
+    ms_put_slot(mut s, SLOT_BRICK_CHUNKS, "snow brick chunks", (b / 256u64 + 2u64) * 8u64, gpu_usage_empty())?
+    s.mesh_capacity.bricks = target
+    s.sync_ubo_caps()?
+}
+
+priv fn ms_ensure_mesh_output_buffers(
+    mut s: SnowSolver,
+    need_verts: u32,
+    need_quads: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if need_verts > s.mesh_capacity.vertices {
+        let target = need_verts.saturating_add(need_verts / 8u32).saturating_add(64u32)
+        s.mesh_capacity.vertices = 0u32
+        ms_put_slot(mut s, SLOT_VERTICES, "snow vertices", target.to_u64() * 32u64, gpu_usage_empty())?
+        s.mesh_capacity.vertices = target
+    }
+    if need_quads > s.mesh_capacity.quads {
+        let target = need_quads.saturating_add(need_quads / 8u32).saturating_add(64u32)
+        s.mesh_capacity.quads = 0u32
+        ms_put_slot(mut s, SLOT_TRIANGLES, "snow triangles", target.to_u64() * 24u64, gpu_usage_empty())?
+        s.mesh_capacity.quads = target
+    }
+    s.sync_ubo_caps()?
+}
+
+priv fn ms_read_bytes(
+    mut s: SnowSolver,
+    slot: u32,
+    offset: u64,
+    len: u64,
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 {
+        return Vec.new<u8>()
+    }
+    let ranges: [ReadRange; 1] = [ReadRange { slot: slot, offset: offset, len: len }]
+    s.staging.read_pool_ranges(s.buffers, ranges)?
+}
+
+priv fn ms_read_u32s(
+    mut s: SnowSolver,
+    slot: u32,
+    offset: u64,
+    count: u64,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if count == 0u64 {
+        return Vec.new<u32>()
+    }
+    let raw = ms_read_bytes(mut s, slot, offset, count * 4u64)?
+    let out = Vec.with_capacity<u32>(count)
+    let i = 0u64
+    while i < count {
+        out.push(std.bytes.load_u32_le(raw.view_of(), i * 4u64))
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ms_read_u32x4s(
+    mut s: SnowSolver,
+    slot: u32,
+    count: u64,
+) -> Vec<[u32; 4]> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if count == 0u64 {
+        return Vec.new<[u32; 4]>()
+    }
+    let raw = ms_read_bytes(mut s, slot, 0u64, count * 16u64)?
+    let out = Vec.with_capacity<[u32; 4]>(count)
+    let i = 0u64
+    while i < count {
+        let at = i * 16u64
+        out.push([
+            std.bytes.load_u32_le(raw.view_of(), at),
+            std.bytes.load_u32_le(raw.view_of(), at + 4u64),
+            std.bytes.load_u32_le(raw.view_of(), at + 8u64),
+            std.bytes.load_u32_le(raw.view_of(), at + 12u64),
+        ])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ms_read_f32x4s(
+    mut s: SnowSolver,
+    slot: u32,
+    count: u64,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if count == 0u64 {
+        return Vec.new<[f32; 4]>()
+    }
+    let raw = ms_read_bytes(mut s, slot, 0u64, count * 16u64)?
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    let i = 0u64
+    while i < count {
+        let at = i * 16u64
+        out.push([
+            load_f32_le(raw.view_of(), at),
+            load_f32_le(raw.view_of(), at + 4u64),
+            load_f32_le(raw.view_of(), at + 8u64),
+            load_f32_le(raw.view_of(), at + 12u64),
+        ])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ms_write_u32x4s(
+    mut s: SnowSolver,
+    slot: u32,
+    values: [[u32; 4]],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if values.len() == 0u64 {
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(values.len() * 16u64)
+    for v in values {
+        b.push_u32_le(v[0])
+        b.push_u32_le(v[1])
+        b.push_u32_le(v[2])
+        b.push_u32_le(v[3])
+    }
+    s.buffers.write(slot, 0u64, b.view_of())?
+}
+
+priv fn ms_write_f32x4s(
+    mut s: SnowSolver,
+    slot: u32,
+    values: [[f32; 4]],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if values.len() == 0u64 {
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(values.len() * 16u64)
+    for v in values {
+        push_f32_le(mut b, v[0])
+        push_f32_le(mut b, v[1])
+        push_f32_le(mut b, v[2])
+        push_f32_le(mut b, v[3])
+    }
+    s.buffers.write(slot, 0u64, b.view_of())?
+}
+
+priv fn ms_decode_refined(bs: [u8], count: u64) -> Vec<RefinedVertex> {
+    let out = Vec.with_capacity<RefinedVertex>(count)
+    let i = 0u64
+    while i < count {
+        out.push(RefinedVertex.unpack_at(bs, i * 48u64))
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ms_decode_u32s(bs: [u8]) -> Vec<u32> {
+    let count = bs.len() / 4u64
+    let out = Vec.with_capacity<u32>(count)
+    let i = 0u64
+    while i < count {
+        out.push(std.bytes.load_u32_le(bs, i * 4u64))
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ms_decode_infos(bs: [u8], count: u64) -> Vec<GpuBrickInfo> {
+    let out = Vec.with_capacity<GpuBrickInfo>(count)
+    let i = 0u64
+    while i < count {
+        let info = GpuBrickInfo.unpack_at(bs, i * 72u64)
+        out.push(move info)
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ms_dispatch_step(
+    s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    name: str,
+    at: ms_At,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let idx: u64 = match s.pass_index.lookup(name) {
+        .Some(i) => i
+        .None => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail err_gpu("missing solver pass ${name}")
+        }
+    }
+    let binds = Vec.with_capacity<SlotBind>(s.passes.view_linear()[idx].binds.len())
+    let bi = 0u64
+    while bi < s.passes.view_linear()[idx].binds.len() {
+        let b = s.passes.view_linear()[idx].binds[bi]
+        binds.push(SlotBind {
+            binding: b.binding,
+            slot: slot_other(b.slot, s.particle_side, s.layout_side),
+            offset: b.offset,
+            size: b.size,
+            dynamic: b.dynamic,
+        })
+        bi += 1u64
+    }
+    let gb = gpu_bind_pool(s.passes.view_linear()[idx].kernel, s.buffers, binds.view_of()) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail err
+        }
+    }
+    let enc2 = match at {
+        .MeshRow(row) => gpu_pass_indirect_pool(
+            move enc,
+            s.passes.view_linear()[idx].kernel,
+            gb,
+            Option.None,
+            s.buffers,
+            SLOT_MESH_ARGS,
+            row.to_u64() * 16u64,
+        ) catch {
+            err => {
+                trash.push(move gb)
+                fail err
+            }
+        }
+        .Groups(count) => gpu_pass_dispatch(
+            move enc,
+            s.passes.view_linear()[idx].kernel,
+            gb,
+            Option.None,
+            count,
+        ) catch {
+            err => {
+                trash.push(move gb)
+                fail err
+            }
+        }
+        .Once => gpu_pass_dispatch(
+            move enc,
+            s.passes.view_linear()[idx].kernel,
+            gb,
+            Option.None,
+            1u32,
+        ) catch {
+            err => {
+                trash.push(move gb)
+                fail err
+            }
+        }
+    }
+    trash.push(move gb)
+    move enc2
+}
+
+priv fn ms_chain(
+    s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    steps: [ms_Step],
+    idx: u64,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if idx >= steps.len() {
+        return move enc
+    }
+    let e1 = ms_dispatch_step(s, move enc, steps[idx].name, steps[idx].at, mut trash) catch { err => fail err }
+    let out = ms_chain(s, move e1, steps, idx + 1u64, mut trash) catch { err => fail err }
+    move out
+}
+
+priv fn ms_merge_timings(
+    mut s: SnowSolver,
+    entries: [(str, f64)],
+    drop_refine: bool,
+) {
+    let i: u64 = s.stats.timings.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let label = s.stats.timings[idx].0.clone()
+        let drop_it = label == "bricks"
+            || label == "splat"
+            || label == "surface"
+            || (drop_refine && label == "refine")
+        if drop_it {
+            let _ = s.stats.timings.remove(idx) catch { std.NotFound => ("", 0.0f64) }
+        }
+        i -= 1u64
+    }
+    for e in entries {
+        s.stats.timings.push((e.0.clone(), e.1))
+    }
+}
+
+priv fn ms_batch(
+    mut s: SnowSolver,
+    steps: [ms_Step],
+    clear_bricks: bool,
+    timing_label: str,
+    drop_refine: bool,
+    mut trash: GpuBindTrash,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let timing_on = timing_label.len() > 0u64 && s.clock.is_enabled()
+    if timing_on {
+        s.clock.begin()
+    }
+    let e0 = ms_begin_encoder("mesh") catch { err => fail err }
+    let token: u32 = if timing_on {
+        s.clock.mark_begin(mut e0, timing_label) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move e0)
+                fail err
+            }
+        }
+    } else {
+        ms_CLOCK_SKIP
+    }
+    if clear_bricks {
+        let sz = s.buffers.size(SLOT_BRICKS)
+        if sz > 0u64 {
+            s.buffers.fill_enc(mut e0, SLOT_BRICKS, 0u64, sz, 0u32) catch {
+                err => {
+                    graphics.gpu.Gpu.discard_encoder(move e0)
+                    fail err
+                }
+            }
+        }
+    }
+    let e1 = ms_chain(s, move e0, steps, 0u64, mut trash) catch { err => fail err }
+    if timing_on {
+        s.clock.mark_end(mut e1, token) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move e1)
+                fail err
+            }
+        }
+        s.clock.resolve(mut e1) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move e1)
+                fail err
+            }
+        }
+    }
+    let _ = gpu_submit_wait(move e1)?
+    trash.clear()
+    if timing_on {
+        let entries = s.clock.read()?
+        ms_merge_timings(mut s, entries.view_of(), drop_refine)
+    }
+}
+
+priv fn ms_emit_vertices_pass(
+    mut s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    row: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.is_coupled() {
+        let g = s.coupling.pop_linear() catch {
+            std.NotFound => {
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail err_gpu("coupling not initialized")
+            }
+        }
+        let enc_back = g.encode_emit_vertices_coupled(
+            move enc,
+            s.buffers,
+            s.particle_side,
+            mut trash,
+        ) catch {
+            err => {
+                s.coupling.push_linear(move g)
+                fail err
+            }
+        }
+        s.coupling.push_linear(move g)
+        return move enc_back
+    }
+    let out = ms_dispatch_step(s, move enc, "mesh.emit_vertices", ms_At.MeshRow(row), mut trash) catch { err => fail err }
+    move out
+}
+
+priv fn ms_emit_batch(
+    mut s: SnowSolver,
+    row_verts: u32,
+    row_tris: u32,
+    mut trash: GpuBindTrash,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let e0 = ms_begin_encoder("mesh emit") catch { err => fail err }
+    let e1 = ms_emit_vertices_pass(mut s, move e0, row_verts, mut trash) catch { err => fail err }
+    let e2 = ms_dispatch_step(s, move e1, "mesh.emit_triangles", ms_At.MeshRow(row_tris), mut trash) catch { err => fail err }
+    let _ = gpu_submit_wait(move e2)?
+    trash.clear()
+}
+
+priv fn ms_read_refined_bytes(
+    mut s: SnowSolver,
+    verts: u32,
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let r = s.refine.pop_linear() catch {
+        std.NotFound => fail err_gpu("refine not initialized")
+    }
+    let bytes = r.read_refined_bytes(mut s.staging, verts) catch {
+        err => {
+            s.refine.push_linear(move r)
+            fail err
+        }
+    }
+    s.refine.push_linear(move r)
+    move bytes
+}
+
+priv fn ms_compute_resident_block_hashes(
+    mut s: SnowSolver,
+    blocks: u32,
+) -> Vec<BlockHash> needs { graphics.gpu.Gpu } fails { SnowError } {
+    ms_ensure_refine(mut s)?
+    let r = s.refine.pop_linear() catch {
+        std.NotFound => fail err_gpu("refine not initialized")
+    }
+    let coupled = s.is_coupled()
+    let hashes = r.compute_block_hashes(
+        s.buffers,
+        s.particle_side,
+        blocks,
+        coupled,
+        mut s.staging,
+    ) catch {
+        err => {
+            s.refine.push_linear(move r)
+            fail err
+        }
+    }
+    s.refine.push_linear(move r)
+    move hashes
+}
+
+priv fn ms_run_mesh_resident(
+    mut s: SnowSolver,
+    blocks: u32,
+) -> (u32, u32) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if blocks == 0u32 {
+        return (0u32, 0u32)
+    }
+    let initial_keys: u32 = if s.mesh_capacity.brick_keys == 0u32 {
+        blocks.saturating_add(512u32)
+    } else {
+        s.mesh_capacity.brick_keys
+    }
+    ms_ensure_mesh_claim_buffers(mut s, initial_keys)?
+    let block_groups_raw = ms_div_ceil_u32(blocks, 64u32)
+    let block_groups: u32 = if block_groups_raw == 0u32 { 1u32 } else { block_groups_raw }
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let need_bricks: u32 = 0u32
+    loop {
+        let steps: Vec<ms_Step> = Vec.with_capacity<ms_Step>(4u64)
+        steps.push(ms_Step { name: "mesh.begin", at: ms_At.Once })
+        steps.push(ms_Step { name: "mesh.mark_full", at: ms_At.Groups(block_groups) })
+        steps.push(ms_Step { name: "mesh.mark_interior", at: ms_At.Groups(block_groups) })
+        steps.push(ms_Step { name: "mesh.claim", at: ms_At.Groups(block_groups) })
+        let _ = ms_batch(mut s, steps.view_of(), true, "", false, mut trash)?
+        let t = ms_read_u32s(mut s, SLOT_TOTALS, 0u64, 4u64)?
+        let count = t[0]
+        if count > s.mesh_capacity.brick_keys {
+            let grown = count.saturating_add(count / 8u32).saturating_add(64u32)
+            ms_ensure_mesh_claim_buffers(mut s, grown)?
+            continue
+        }
+        need_bricks = count
+        break
+    }
+    if need_bricks == 0u32 {
+        return (0u32, 0u32)
+    }
+    ms_ensure_mesh_field_buffers(mut s, need_bricks)?
+    let steps: Vec<ms_Step> = Vec.with_capacity<ms_Step>(8u64)
+    steps.push(ms_Step { name: "mesh.plan", at: ms_At.Once })
+    steps.push(ms_Step { name: "mesh.number", at: ms_At.MeshRow(1u32) })
+    steps.push(ms_Step { name: "mesh.splat", at: ms_At.MeshRow(0u32) })
+    steps.push(ms_Step { name: "mesh.relax", at: ms_At.MeshRow(0u32) })
+    steps.push(ms_Step { name: "mesh.classify", at: ms_At.MeshRow(0u32) })
+    steps.push(ms_Step { name: "mesh.scan_chunk", at: ms_At.MeshRow(2u32) })
+    steps.push(ms_Step { name: "mesh.scan_top", at: ms_At.Once })
+    steps.push(ms_Step { name: "mesh.scan_finish", at: ms_At.MeshRow(1u32) })
+    let _ = ms_batch(mut s, steps.view_of(), false, "surface", false, mut trash)?
+    let t2 = ms_read_u32s(mut s, SLOT_TOTALS, 0u64, 4u64)?
+    let need_verts = t2[1]
+    let need_quads = t2[2]
+    if need_verts == 0u32 || need_quads == 0u32 {
+        return (0u32, 0u32)
+    }
+    ms_ensure_mesh_output_buffers(mut s, need_verts, need_quads)?
+    ms_emit_batch(mut s, 0u32, 0u32, mut trash)?
+    (need_verts, need_quads)
+}
+
+priv fn ms_run_mesh_for_keys(
+    mut s: SnowSolver,
+    blocks: u32,
+    keys: [u32],
+    n_refine: u32,
+    n_commit: u32,
+    with_stain: bool,
+) -> (u32, u32, u32, u32) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let n_total = keys.len().to_u32()
+    if blocks == 0u32 || n_total == 0u32 {
+        return (0u32, 0u32, 0u32, 0u32)
+    }
+    ms_ensure_mesh_claim_buffers(mut s, n_total)?
+    ms_ensure_mesh_field_buffers(mut s, n_total)?
+    s.buffers.write_words(SLOT_BRICK_KEYS, 0u64, keys)?
+    let init_totals: [u32; 8] = [n_total, 0u32, 0u32, 0u32, n_refine, n_commit, 0u32, 0u32]
+    s.buffers.write_words(SLOT_TOTALS, 0u64, init_totals)?
+    let block_groups_raw = ms_div_ceil_u32(blocks, 64u32)
+    let block_groups: u32 = if block_groups_raw == 0u32 { 1u32 } else { block_groups_raw }
+    let steps: Vec<ms_Step> = Vec.with_capacity<ms_Step>(10u64)
+    steps.push(ms_Step { name: "mesh.mark_full", at: ms_At.Groups(block_groups) })
+    steps.push(ms_Step { name: "mesh.mark_interior", at: ms_At.Groups(block_groups) })
+    steps.push(ms_Step { name: "mesh.plan", at: ms_At.Once })
+    steps.push(ms_Step { name: "mesh.number", at: ms_At.MeshRow(1u32) })
+    steps.push(ms_Step { name: "mesh.splat", at: ms_At.MeshRow(0u32) })
+    steps.push(ms_Step { name: "mesh.relax", at: ms_At.MeshRow(0u32) })
+    steps.push(ms_Step { name: "mesh.classify", at: ms_At.MeshRow(0u32) })
+    steps.push(ms_Step { name: "mesh.scan_chunk", at: ms_At.MeshRow(2u32) })
+    steps.push(ms_Step { name: "mesh.scan_top", at: ms_At.Once })
+    steps.push(ms_Step { name: "mesh.scan_finish", at: ms_At.MeshRow(1u32) })
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let _ = ms_batch(mut s, steps.view_of(), true, "surface", true, mut trash)?
+    let t = ms_read_u32s(mut s, SLOT_TOTALS, 0u64, 8u64)?
+    let need_verts = t[1]
+    let need_quads = t[2]
+    let commit_verts = t[6]
+    let commit_quads = t[7]
+    if need_verts == 0u32 || need_quads == 0u32 {
+        return (need_verts, need_quads, commit_verts, commit_quads)
+    }
+    ms_ensure_mesh_output_buffers(mut s, need_verts, need_quads)?
+    ms_ensure_refine(mut s)?
+    let e0 = ms_begin_encoder("mesh emit") catch { err => fail err }
+    let e1 = ms_emit_vertices_pass(mut s, move e0, 0u32, mut trash) catch { err => fail err }
+    let e2 = ms_dispatch_step(s, move e1, "mesh.emit_triangles", ms_At.MeshRow(3u32), mut trash) catch { err => fail err }
+    let r = s.refine.pop_linear() catch {
+        std.NotFound => {
+            graphics.gpu.Gpu.discard_encoder(move e2)
+            fail err_gpu("refine not initialized")
+        }
+    }
+    let e3 = r.encode(
+        move e2,
+        s.buffers,
+        SLOT_VERTICES,
+        SLOT_TRIANGLES,
+        need_verts,
+        need_quads,
+        s.config.cell,
+        with_stain,
+        mut trash,
+    ) catch {
+        err => {
+            s.refine.push_linear(move r)
+            fail err
+        }
+    }
+    s.refine.push_linear(move r)
+    let _ = gpu_submit_wait(move e3)?
+    trash.clear()
+    (need_verts, need_quads, commit_verts, commit_quads)
+}
+
+priv fn ms_prepare_resident_mesh(mut s: SnowSolver) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !s.sorted {
+        s.sort_all()?
+    }
+    if s.is_coupled() && s.frame == 0u32 {
+        s.prepare_air(0u32)?
+    }
+}
+
+priv fn ms_mesh_resident_inner(
+    mut s: SnowSolver,
+    force_full: bool,
+    update_cache: bool,
+) -> SnowMesh needs { graphics.gpu.Gpu } fails { SnowError } {
+    ms_prepare_resident_mesh(mut s)?
+    let blocks = s.gpu_blocks
+    if blocks == 0u32 {
+        if update_cache {
+            s.brick_mesh_cache.clear()
+        }
+        return SnowMesh.default()
+    }
+    let with_stain = s.is_coupled()
+    let pages = s.pages
+    let hashes = ms_compute_resident_block_hashes(mut s, blocks)?
+    let try_force_full: bool = force_full
+    loop {
+        let (plan, new_hashes) = s.brick_mesh_cache.plan(pages, hashes.view_of(), with_stain, try_force_full)
+        if plan.incremental && plan.keys.is_empty() {
+            if update_cache {
+                s.brick_mesh_cache.last_committed = 0u32
+                s.brick_mesh_cache.last_incremental = true
+            }
+            let mesh = s.brick_mesh_cache.stitch(pages, with_stain)
+            s.refresh_stats_memory()
+            return mesh
+        }
+        if plan.keys.is_empty() {
+            if update_cache {
+                s.brick_mesh_cache.clear()
+                s.brick_mesh_cache.valid = true
+                s.brick_mesh_cache.with_stain = with_stain
+                s.brick_mesh_cache.pages = pages
+                s.brick_mesh_cache.block_hashes = move new_hashes
+                s.brick_mesh_cache.last_committed = 0u32
+                s.brick_mesh_cache.last_total = 0u32
+                s.brick_mesh_cache.last_incremental = false
+            }
+            s.refresh_stats_memory()
+            return SnowMesh.default()
+        }
+        let res = ms_run_mesh_for_keys(
+            mut s,
+            blocks,
+            plan.keys.view_of(),
+            plan.n_refine.to_u32(),
+            plan.n_commit.to_u32(),
+            with_stain,
+        )?
+        let total_verts = res.0
+        let total_quads = res.1
+        let commit_verts = res.2
+        let commit_quads = res.3
+        if !update_cache {
+            if total_verts == 0u32 || total_quads == 0u32 {
+                s.refresh_stats_memory()
+                return SnowMesh.default()
+            }
+            let rbytes = ms_read_refined_bytes(mut s, total_verts)?
+            let ibytes = ms_read_bytes(mut s, SLOT_TRIANGLES, 0u64, total_quads.to_u64() * 24u64)?
+            let mesh = mc_unpack_refined(rbytes.view_of(), total_verts.to_u64(), ibytes.view_of(), with_stain)
+            s.refresh_stats_memory()
+            return mesh
+        }
+        if total_verts == 0u32 || total_quads == 0u32 {
+            if !plan.incremental {
+                s.brick_mesh_cache.clear()
+                s.brick_mesh_cache.valid = true
+                s.brick_mesh_cache.with_stain = with_stain
+                s.brick_mesh_cache.pages = pages
+                s.brick_mesh_cache.block_hashes = move new_hashes
+                s.brick_mesh_cache.last_committed = plan.n_commit.to_u32()
+                s.brick_mesh_cache.last_total = plan.total_candidates.to_u32()
+                s.brick_mesh_cache.last_incremental = false
+                s.refresh_stats_memory()
+                return SnowMesh.default()
+            }
+            if total_verts > 0u32 {
+                try_force_full = true
+                continue
+            }
+            let info_bytes = plan.keys.len() * 72u64
+            let raw_info = ms_read_bytes(mut s, SLOT_BRICK_INFO, 0u64, info_bytes)?
+            let infos = ms_decode_infos(raw_info.view_of(), plan.keys.len())
+            let empty_r: Vec<RefinedVertex> = Vec.new<RefinedVertex>()
+            let empty_i: Vec<u32> = Vec.new<u32>()
+            let ok = s.brick_mesh_cache.commit(
+                pages,
+                with_stain,
+                plan,
+                move new_hashes,
+                infos.view_of(),
+                0u32,
+                0u32,
+                empty_r.view_of(),
+                empty_i.view_of(),
+            )
+            if !ok {
+                try_force_full = true
+                continue
+            }
+            let mesh = s.brick_mesh_cache.stitch(pages, with_stain)
+            s.refresh_stats_memory()
+            return mesh
+        }
+        let ibytes = ms_read_bytes(mut s, SLOT_TRIANGLES, 0u64, commit_quads.to_u64() * 24u64)?
+        let info_bytes = plan.keys.len() * 72u64
+        let raw_info = ms_read_bytes(mut s, SLOT_BRICK_INFO, 0u64, info_bytes)?
+        let rbytes = ms_read_refined_bytes(mut s, commit_verts)?
+        let refined = ms_decode_refined(rbytes.view_of(), commit_verts.to_u64())
+        let indices = ms_decode_u32s(ibytes.view_of())
+        let infos = ms_decode_infos(raw_info.view_of(), plan.keys.len())
+        let ok = s.brick_mesh_cache.commit(
+            pages,
+            with_stain,
+            plan,
+            move new_hashes,
+            infos.view_of(),
+            total_verts,
+            total_quads,
+            refined.view_of(),
+            indices.view_of(),
+        )
+        if !ok {
+            if try_force_full {
+                s.brick_mesh_cache.clear()
+                s.refresh_stats_memory()
+                if !plan.incremental {
+                    return mc_unpack_refined(rbytes.view_of(), commit_verts.to_u64(), ibytes.view_of(), with_stain)
+                }
+                return SnowMesh.default()
+            }
+            try_force_full = true
+            continue
+        }
+        let mesh = if !plan.incremental {
+            mc_unpack_refined(rbytes.view_of(), commit_verts.to_u64(), ibytes.view_of(), with_stain)
+        } else {
+            s.brick_mesh_cache.stitch(pages, with_stain)
+        }
+        s.refresh_stats_memory()
+        return mesh
+    }
+}
+
+priv fn ms_pack_unorm2(a: f32, b: f32) -> u32 {
+    let qa = (std.f32.clamp(a, 0.0f32, 1.0f32) * 65535.0f32).round().to_u32()
+    let qb = (std.f32.clamp(b, 0.0f32, 1.0f32) * 65535.0f32).round().to_u32()
+    qa | (qb << 16u32)
+}
+
+pub fn SnowSolver.release_mesh_scratch(mut s: SnowSolver) needs { graphics.gpu.Gpu } {
+    let slots: [u32; 10] = [
+        SLOT_BRICKS,
+        SLOT_BRICK_KEYS,
+        SLOT_BRICK_INFO,
+        SLOT_BRICK_CHUNKS,
+        SLOT_FIELD,
+        SLOT_ROUGH_FIELD,
+        SLOT_TOTALS,
+        SLOT_MESH_ARGS,
+        SLOT_VERTICES,
+        SLOT_TRIANGLES,
+    ]
+    let si = 0u64
+    while si < 10u64 {
+        let _ = s.buffers.remove(slots[si])
+        si += 1u64
+    }
+    if !s.refine.is_empty_linear() {
+        let r = s.refine.pop_linear() catch {
+            std.NotFound => {
+                s.mesh_capacity.brick_keys = 0u32
+                s.mesh_capacity.bricks = 0u32
+                s.mesh_capacity.vertices = 0u32
+                s.mesh_capacity.quads = 0u32
+                return
+            }
+        }
+        r.release_scratch()
+        s.refine.push_linear(move r)
+    }
+    s.mesh_capacity.brick_keys = 0u32
+    s.mesh_capacity.bricks = 0u32
+    s.mesh_capacity.vertices = 0u32
+    s.mesh_capacity.quads = 0u32
+}
+
+pub fn SnowSolver.last_mesh_bricks(s: SnowSolver) -> (u32, u32) {
+    ResidentBrickCache.last_counts(s.brick_mesh_cache)
+}
+
+pub fn SnowSolver.write_wet_stain(
+    mut s: SnowSolver,
+    values: [[f32; 5]],
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    s.page_in_all()?
+    if values.len() != s.particles.to_u64() {
+        fail SnowError.InvalidConfig {
+            message: "wet_stain length ${values.len()} does not match particle count ${s.particles}"
+        }
+    }
+    s.enable_coupling()?
+    if !s.coupling.is_empty_linear() {
+        let c = s.coupling.pop_linear() catch {
+            std.NotFound => fail err_gpu("coupling not initialized")
+        }
+        c.ever_had_liquid = true
+        s.coupling.push_linear(move c)
+    }
+    if values.len() == 0u64 {
+        return
+    }
+    let words = Vec.with_capacity<u32>(values.len() * 4u64)
+    for v in values {
+        words.push(ms_pack_unorm2(v[0], 0.0f32))
+        words.push(ms_pack_unorm2(v[1], 0.0f32))
+        words.push(ms_pack_unorm2(v[2], v[3]))
+        words.push(ms_pack_unorm2(v[4], 0.0f32))
+    }
+    s.buffers.write_words(slot_wet_stain(s.particle_side), 0u64, words.view_of())?
+}
+
+pub fn SnowSolver.mesh(mut s: SnowSolver) -> SnowMesh needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.particles == 0u32 && s.parked.is_empty() {
+        s.brick_mesh_cache.clear()
+        return SnowMesh.default()
+    }
+    if !s.parked.is_empty() {
+        s.brick_mesh_cache.clear()
+        return ms_mesh_paged(mut s)?
+    }
+    return ms_mesh_resident_inner(mut s, false, true)?
+}
+
+pub fn SnowSolver.mesh_full(mut s: SnowSolver) -> SnowMesh needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.particles == 0u32 && s.parked.is_empty() {
+        return SnowMesh.default()
+    }
+    if !s.parked.is_empty() {
+        return ms_mesh_paged(mut s)?
+    }
+    return ms_mesh_resident_inner(mut s, true, false)?
+}
+
+priv fn ms_add_candidates(
+    mut candidates: Set<TileKey>,
+    pages: [u32; 3],
+    blo: [u32; 3],
+    bhi: [u32; 3],
+) {
+    let tlo0 = blo[0].saturating_sub(1u32) / TILE_BLOCKS
+    let tlo1 = blo[1].saturating_sub(1u32) / TILE_BLOCKS
+    let tlo2 = blo[2].saturating_sub(1u32) / TILE_BLOCKS
+    let thi0 = std.num.min<u32>(bhi[0] + 1u32, pages[0] - 1u32) / TILE_BLOCKS
+    let thi1 = std.num.min<u32>(bhi[1] + 1u32, pages[1] - 1u32) / TILE_BLOCKS
+    let thi2 = std.num.min<u32>(bhi[2] + 1u32, pages[2] - 1u32) / TILE_BLOCKS
+    if tlo0 > thi0 || tlo1 > thi1 || tlo2 > thi2 {
+        return
+    }
+    for z in tlo2..=thi2 {
+        for y in tlo1..=thi1 {
+            for x in tlo0..=thi0 {
+                let _ = candidates.insert(TileKey { x: x, y: y, z: z })
+            }
+        }
+    }
+}
+
+priv fn ms_tile_particle_count(
+    parked: Map<TileKey, ParkedTile>,
+    resident_by_tile: Map<TileKey, Vec<u64>>,
+    t: TileKey,
+) -> u64 {
+    let c: u64 = 0u64
+    if parked.get_view(t) is .Some(pt) {
+        c = c + pt.particles.len()
+    }
+    if resident_by_tile.get_view(t) is .Some(indices) {
+        c = c + indices.len()
+    }
+    c
+}
+
+priv fn ms_shift_tile(t: TileKey, dx: i32, dy: i32, dz: i32) -> Option<TileKey> {
+    let tx = t.x.to_i64() + dx.to_i64()
+    let ty = t.y.to_i64() + dy.to_i64()
+    let tz = t.z.to_i64() + dz.to_i64()
+    let max_u = std.u32.MAX.to_i64()
+    if tx < 0i64 || ty < 0i64 || tz < 0i64 || tx > max_u || ty > max_u || tz > max_u {
+        return Option.None
+    }
+    Option.Some(TileKey { x: tx.to_u32(), y: ty.to_u32(), z: tz.to_u32() })
+}
+
+priv fn ms_in_halo(b: [u32; 3], hlo: [u32; 3], hhi: [u32; 3]) -> bool {
+    b[0] >= hlo[0] && b[0] <= hhi[0]
+        && b[1] >= hlo[1] && b[1] <= hhi[1]
+        && b[2] >= hlo[2] && b[2] <= hhi[2]
+}
+
+priv fn ms_mesh_paged_slabs(
+    mut s: SnowSolver,
+    dirty: [TileKey],
+    resident_by_tile: Map<TileKey, Vec<u64>>,
+    resident_raw: Vec<(PackedParticle, [f32; 4])>,
+    mut ensured: Vec<TileKey>,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let idx: u64 = 0u64
+    while idx < dirty.len() {
+        let batch: Vec<TileKey> = Vec.new<TileKey>()
+        let batch_set: Set<TileKey> = Set.new<TileKey>()
+        let est: u64 = 0u64
+        let batch_blo: [u32; 3] = [std.u32.MAX, std.u32.MAX, std.u32.MAX]
+        let batch_bhi: [u32; 3] = [0u32, 0u32, 0u32]
+        while idx < dirty.len() {
+            let tk = dirty[idx]
+            let c = ms_tile_particle_count(s.parked, resident_by_tile, tk)
+            if !batch.is_empty() && est.saturating_add(c) > SLAB_PARTICLE_TARGET {
+                break
+            }
+            if !batch.is_empty() {
+                let first = batch[0]
+                let tarr0 = mc_tile_key_array(tk)
+                let farr0 = mc_tile_key_array(first)
+                if tarr0[0] > farr0[0].saturating_add(2u32) && est > SLAB_PARTICLE_TARGET / 4u64 {
+                    break
+                }
+            }
+            batch.push(tk)
+            let _ = batch_set.insert(tk)
+            let tarr = mc_tile_key_array(tk)
+            let kk = 0u64
+            while kk < 3u64 {
+                let lo = tarr[kk] * TILE_BLOCKS
+                let hi = tarr[kk] * TILE_BLOCKS + TILE_BLOCKS - 1u32
+                batch_blo[kk] = std.num.min<u32>(batch_blo[kk], lo)
+                batch_bhi[kk] = std.num.max<u32>(batch_bhi[kk], hi)
+                kk += 1u64
+            }
+            est = est.saturating_add(c)
+            idx += 1u64
+        }
+
+        let halo_tiles: Set<TileKey> = Set.new<TileKey>()
+        for tk in batch {
+            let dz_i = 0u32
+            while dz_i < 3u32 {
+                let dy_i = 0u32
+                while dy_i < 3u32 {
+                    let dx_i = 0u32
+                    while dx_i < 3u32 {
+                        let dx = dx_i.to_i32() - 1i32
+                        let dy = dy_i.to_i32() - 1i32
+                        let dz = dz_i.to_i32() - 1i32
+                        if ms_shift_tile(tk, dx, dy, dz) is .Some(st) {
+                            let _ = halo_tiles.insert(st)
+                        }
+                        dx_i += 1u32
+                    }
+                    dy_i += 1u32
+                }
+                dz_i += 1u32
+            }
+        }
+        let hlo: [u32; 3] = [
+            batch_blo[0].saturating_sub(MESH_HALO_BLOCKS),
+            batch_blo[1].saturating_sub(MESH_HALO_BLOCKS),
+            batch_blo[2].saturating_sub(MESH_HALO_BLOCKS),
+        ]
+        let hhi: [u32; 3] = [
+            batch_bhi[0].saturating_add(MESH_HALO_BLOCKS),
+            batch_bhi[1].saturating_add(MESH_HALO_BLOCKS),
+            batch_bhi[2].saturating_add(MESH_HALO_BLOCKS),
+        ]
+        let pl: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(est)
+        let sa: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(est)
+        let sb: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(est)
+        let mo: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(est)
+        let sorted_halo: Vec<TileKey> = halo_tiles.items_view().to_vec()
+        sorted_halo.sort_by { a, b => mc_tile_cmp(a, b) }
+        for tk in sorted_halo {
+            let is_core = batch_set.contains(tk)
+            if s.parked.get_view(tk) is .Some(pt) {
+                let pi = 0u64
+                while pi < pt.particles.len() {
+                    let pk: PackedParticle = pt.particles[pi]
+                    if is_core || ms_in_halo(block_of_fixed(pk.place), hlo, hhi) {
+                        pl.push(pk.place)
+                        sa.push(pk.strain_a)
+                        sb.push(pk.strain_b)
+                        mo.push([0.0f32; 4])
+                    }
+                    pi += 1u64
+                }
+            }
+            if resident_by_tile.get_view(tk) is .Some(indices) {
+                let j: u64 = 0u64
+                while j < indices.len() {
+                    let ri: u64 = indices[j]
+                    let pk: PackedParticle = resident_raw[ri].0
+                    let vel: [f32; 4] = resident_raw[ri].1
+                    if is_core || ms_in_halo(block_of_fixed(pk.place), hlo, hhi) {
+                        pl.push(pk.place)
+                        sa.push(pk.strain_a)
+                        sb.push(pk.strain_b)
+                        mo.push(vel)
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        for tk in batch {
+            s.tile_mesh_cache.ensure_tile(mc_tile_key_array(tk))
+            ensured.push(tk)
+        }
+        if pl.is_empty() {
+            continue
+        }
+        let count = pl.len().to_u32()
+        s.particles = 0u32
+        if count > s.particle_capacity {
+            s.resize_particles(count.saturating_add(count / 8u32))?
+        }
+        let side = s.particle_side
+        ms_write_u32x4s(mut s, slot_place(side), pl.view_of())?
+        ms_write_u32x4s(mut s, slot_strain_a(side), sa.view_of())?
+        ms_write_u32x4s(mut s, slot_strain_b(side), sb.view_of())?
+        ms_write_f32x4s(mut s, slot_motion(side), mo.view_of())?
+        let zero_c: Vec<u32> = Vec.filled<u32>(16u64, 0u32)
+        zero_c[0] = count
+        s.buffers.write_words(SLOT_COUNTERS, 0u64, zero_c.view_of())?
+        s.particles = count
+        let slab_blocks = s.bin_only_for_mesh()?
+        let mr = ms_run_mesh_resident(mut s, slab_blocks)?
+        let verts = mr.0
+        let quads = mr.1
+        if verts == 0u32 || quads == 0u32 {
+            continue
+        }
+        let vb = verts.to_u64() * 32u64
+        let ib = quads.to_u64() * 24u64
+        let vraw = ms_read_bytes(mut s, SLOT_VERTICES, 0u64, vb)?
+        let iraw = ms_read_bytes(mut s, SLOT_TRIANGLES, 0u64, ib)?
+        let packed_verts: Vec<PackedVertex> = Vec.with_capacity<PackedVertex>(verts.to_u64())
+        let vi = 0u64
+        while vi < verts.to_u64() {
+            let pv: PackedVertex = PackedVertex.unpack_at(vraw.view_of(), vi * 32u64)
+            packed_verts.push(pv)
+            vi += 1u64
+        }
+        let raw_indices: Vec<u32> = ms_decode_u32s(iraw.view_of())
+        let origin = s.origin
+        let dx = s.config.cell
+        let decoded: Vec<([u32; 3], u64)> = Vec.with_capacity<([u32; 3], u64)>(packed_verts.len())
+        let di = 0u64
+        while di < packed_verts.len() {
+            let pv: PackedVertex = packed_verts[di]
+            decoded.push(mc_decode_cube_key(pv, origin, dx))
+            di += 1u64
+        }
+        let local_maps: Map<TileKey, Map<u32, u32>> = Map.new<TileKey, Map<u32, u32>>()
+        let nquad = raw_indices.len() / 6u64
+        let qi = 0u64
+        while qi < nquad {
+            let base = qi * 6u64
+            let q0: u32 = raw_indices[base]
+            let q1: u32 = raw_indices[base + 1u64]
+            let q2: u32 = raw_indices[base + 2u64]
+            let q3: u32 = raw_indices[base + 5u64]
+            let owner_block = decoded[q0.to_u64()].0
+            let owner_key = mc_tile_key(tile_of_block(owner_block))
+            if batch_set.contains(owner_key) {
+                let owner_arr = mc_tile_key_array(owner_key)
+                let lmap: Map<u32, u32> = match local_maps.remove(owner_key) {
+                    .Some(m) => m
+                    .None => Map.new<u32, u32>()
+                }
+                let quad: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+                let qvals: [u32; 4] = [q0, q1, q2, q3]
+                let slot_i = 0u64
+                while slot_i < 4u64 {
+                    let qv: u32 = qvals[slot_i]
+                    let id: u32 = match lmap.lookup(qv) {
+                        .Some(existing) => existing
+                        .None => {
+                            let dv: ([u32; 3], u64) = decoded[qv.to_u64()]
+                            let new_id = s.tile_mesh_cache.append_vertex(
+                                owner_arr,
+                                dv.1,
+                                packed_verts[qv.to_u64()],
+                            )
+                            lmap.insert(qv, new_id)
+                            new_id
+                        }
+                    }
+                    quad[slot_i] = id
+                    slot_i += 1u64
+                }
+                s.tile_mesh_cache.push_quad(owner_arr, quad)
+                local_maps.insert(owner_key, move lmap)
+            }
+            qi += 1u64
+        }
+    }
+}
+
+priv fn ms_restore_paged_state(
+    mut s: SnowSolver,
+    saved_particles: u32,
+    saved_particle_side: u8,
+    saved_gpu_blocks: u32,
+    saved_sorted: bool,
+    saved_counters: [u32],
+    saved_active_keys: [u32],
+    resident_raw: Vec<(PackedParticle, [f32; 4])>,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let res: Result<(), SnowError> = try {
+        s.particles = 0u32
+        let target = sv_effective_tile_vram_target(s)
+        if saved_particles > s.particle_capacity {
+            s.resize_particles(saved_particles)?
+        } else {
+            let cap_hi = saved_particles.saturating_mul(2u32)
+            let threshold = std.num.max<u32>(cap_hi, 4096u32)
+            if s.particle_capacity > threshold
+                && s.particle_capacity.to_u64().saturating_mul(PARTICLE_GPU_BYTES) > target
+            {
+                let shrunk = saved_particles.saturating_add(saved_particles / 4u32)
+                s.resize_particles(std.num.max<u32>(shrunk, 256u32))?
+            }
+        }
+        if saved_particles > 0u32 {
+            let n = resident_raw.len()
+            let pl: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(n)
+            let sa: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(n)
+            let sb: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(n)
+            let mo: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+            let ri = 0u64
+            while ri < n {
+                let pk: PackedParticle = resident_raw[ri].0
+                let vel: [f32; 4] = resident_raw[ri].1
+                pl.push(pk.place)
+                sa.push(pk.strain_a)
+                sb.push(pk.strain_b)
+                mo.push(vel)
+                ri += 1u64
+            }
+            let side = saved_particle_side
+            ms_write_u32x4s(mut s, slot_place(side), pl.view_of())?
+            ms_write_u32x4s(mut s, slot_strain_a(side), sa.view_of())?
+            ms_write_u32x4s(mut s, slot_strain_b(side), sb.view_of())?
+            ms_write_f32x4s(mut s, slot_motion(side), mo.view_of())?
+        }
+        s.buffers.write_words(SLOT_COUNTERS, 0u64, saved_counters)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match res {
+        .Ok { .. } => {
+            s.particles = saved_particles
+            s.particle_side = saved_particle_side
+            s.gpu_blocks = saved_gpu_blocks
+            if saved_sorted {
+                sv_remember_active_tile_ranges(mut s, saved_active_keys)
+            }
+            s.sorted = false
+            s.refresh_stats_memory()
+        },
+        .Err { error } => {
+            s.particles = 0u32
+            s.particle_side = saved_particle_side
+            s.gpu_blocks = saved_gpu_blocks
+            s.sorted = false
+            s.refresh_stats_memory()
+            fail error
+        },
+    }
+}
+
+priv fn ms_remove_paged_tiles(mut s: SnowSolver, keys: [TileKey]) {
+    let i = 0u64
+    while i < keys.len() {
+        let _ = s.tile_mesh_cache.remove(mc_tile_key_array(keys[i]))
+        i += 1u64
+    }
+}
+
+priv fn ms_mesh_paged(mut s: SnowSolver) -> SnowMesh needs { graphics.gpu.Gpu } fails { SnowError } {
+    let saved_particles = s.particles
+    let saved_particle_side = s.particle_side
+    let saved_gpu_blocks = s.gpu_blocks
+    let saved_sorted = s.sorted
+    let saved_counters = ms_read_u32s(mut s, SLOT_COUNTERS, 0u64, 16u64)?
+    let saved_active_keys: Vec<u32> = if saved_sorted && s.stats.active_blocks > 0u32 {
+        ms_read_u32s(mut s, SLOT_FULL_KEYS, 0u64, s.stats.active_blocks.to_u64())?
+    } else {
+        Vec.new<u32>()
+    }
+
+    let resident_raw: Vec<(PackedParticle, [f32; 4])> = Vec.with_capacity<(PackedParticle, [f32; 4])>(saved_particles.to_u64())
+    let resident_by_tile: Map<TileKey, Vec<u64>> = Map.new<TileKey, Vec<u64>>()
+    let resident_bounds: Map<TileKey, ([u32; 3], [u32; 3])> = Map.new<TileKey, ([u32; 3], [u32; 3])>()
+    if saved_particles > 0u32 {
+        let n = saved_particles.to_u64()
+        let p = s.particle_side
+        let pl = ms_read_u32x4s(mut s, slot_place(p), n)?
+        let sa = ms_read_u32x4s(mut s, slot_strain_a(p), n)?
+        let sb = ms_read_u32x4s(mut s, slot_strain_b(p), n)?
+        let mo = ms_read_f32x4s(mut s, slot_motion(p), n)?
+        let i = 0u64
+        while i < n {
+            let pk = PackedParticle {
+                place: pl[i],
+                strain_a: sa[i],
+                strain_b: sb[i],
+            }
+            let blk = block_of_fixed(pk.place)
+            let tk = mc_tile_key(tile_of_block(blk))
+            resident_by_tile.push_entry(tk, i)
+            if resident_bounds.lookup(tk) is .Some(bounds) {
+                let blo = bounds.0
+                let bhi = bounds.1
+                let kk = 0u64
+                while kk < 3u64 {
+                    blo[kk] = std.num.min<u32>(blo[kk], blk[kk])
+                    bhi[kk] = std.num.max<u32>(bhi[kk], blk[kk])
+                    kk += 1u64
+                }
+                resident_bounds.insert(tk, (blo, bhi))
+            } else {
+                resident_bounds.insert(tk, (blk, blk))
+            }
+            resident_raw.push((pk, mo[i]))
+            i += 1u64
+        }
+    }
+
+    let candidates: Set<TileKey> = Set.new<TileKey>()
+    let pages = s.pages
+    for tile in s.parked.values_view() {
+        if !tile.particles.is_empty() {
+            ms_add_candidates(mut candidates, pages, tile.block_min, tile.block_max)
+        }
+    }
+    for b in resident_bounds.values_view() {
+        ms_add_candidates(mut candidates, pages, b.0, b.1)
+    }
+    s.tile_mesh_cache.retain_in(candidates)
+
+    let cand_keys: Vec<TileKey> = candidates.items_view().to_vec()
+    let dirty: Vec<TileKey> = Vec.with_capacity<TileKey>(cand_keys.len())
+    for tk in cand_keys {
+        if !s.tile_mesh_cache.contains(mc_tile_key_array(tk)) {
+            dirty.push(tk)
+        }
+    }
+    dirty.sort_by { a, b => mc_tile_cmp(a, b) }
+
+    if !dirty.is_empty() {
+        let ensured: Vec<TileKey> = Vec.with_capacity<TileKey>(dirty.len())
+        let slabs_res: Result<(), SnowError> = try {
+            ms_mesh_paged_slabs(
+                mut s,
+                dirty.view_of(),
+                resident_by_tile,
+                resident_raw,
+                mut ensured,
+            )?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let restore_res: Result<(), SnowError> = try {
+            ms_restore_paged_state(
+                mut s,
+                saved_particles,
+                saved_particle_side,
+                saved_gpu_blocks,
+                saved_sorted,
+                saved_counters.view_of(),
+                saved_active_keys.view_of(),
+                resident_raw,
+            )?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        match slabs_res {
+            .Ok { .. } => {
+                match restore_res {
+                    .Ok { .. } => {}
+                    .Err { error } => {
+                        ms_remove_paged_tiles(mut s, ensured.view_of())
+                        fail error
+                    },
+                }
+            },
+            .Err { error } => {
+                ms_remove_paged_tiles(mut s, ensured.view_of())
+                match restore_res {
+                    .Ok { .. } => {}
+                    .Err { .. } => {}
+                }
+                fail error
+            },
+        }
+    }
+
+    let (all_verts, all_indices) = mc_stitch_tile_meshes(s.tile_mesh_cache)
+    let quads = (all_indices.len() / 6u64).to_u32()
+    if quads == 0u32 {
+        return SnowMesh.default()
+    }
+    let verts = all_verts.len().to_u32()
+    ms_ensure_mesh_output_buffers(mut s, verts, quads)?
+    let vbytes = std.bytes.Bytes.with_capacity(all_verts.len() * 32u64)
+    let vi = 0u64
+    while vi < all_verts.len() {
+        let pv: PackedVertex = all_verts[vi]
+        pv.pack_into(mut vbytes)
+        vi += 1u64
+    }
+    s.buffers.write(SLOT_VERTICES, 0u64, vbytes.view_of())?
+    s.buffers.write_words(SLOT_TRIANGLES, 0u64, all_indices.view_of())?
+    ms_ensure_refine(mut s)?
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let r = s.refine.pop_linear() catch {
+        std.NotFound => fail err_gpu("refine not initialized")
+    }
+    let enc0 = ms_begin_encoder("mesh refine") catch {
+        err => {
+            s.refine.push_linear(move r)
+            fail err
+        }
+    }
+    let enc1 = r.encode(
+        move enc0,
+        s.buffers,
+        SLOT_VERTICES,
+        SLOT_TRIANGLES,
+        verts,
+        quads,
+        s.config.cell,
+        false,
+        mut trash,
+    ) catch {
+        err => {
+            s.refine.push_linear(move r)
+            fail err
+        }
+    }
+    s.refine.push_linear(move r)
+    let _ = gpu_submit_wait(move enc1)?
+    trash.clear()
+    let rbytes = ms_read_refined_bytes(mut s, verts)?
+    let ib = quads.to_u64() * 24u64
+    let ibytes = ms_read_bytes(mut s, SLOT_TRIANGLES, 0u64, ib)?
+    let mesh = mc_unpack_refined(rbytes.view_of(), verts.to_u64(), ibytes.view_of(), false)
+    s.refresh_stats_memory()
+    move mesh
+}

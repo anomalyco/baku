@@ -1,0 +1,1053 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood OpenEXR v2 reader (scanline NO/ZIPS/ZIP16) + ZIP16 f32 writer,
+// plus image luminance statistics shared by render oracles.
+
+@derive(Copy)
+pub struct ImageStats {
+    pub width: u32
+    pub height: u32
+    pub mean_luma: f32
+    pub min_luma: f32
+    pub max_luma: f32
+    pub std_luma: f32
+    pub clipped_pct: f32
+    pub is_blank: bool
+}
+
+pub struct ExrChannel {
+    pub name: str
+    pub pixel_type: u8
+    pub p_linear: bool
+    pub x_sampling: i32
+    pub y_sampling: i32
+}
+
+pub struct ExrDecoded {
+    pub width: u32
+    pub height: u32
+    pub is_single_part: bool
+    pub is_zip16: bool
+    pub is_scanline: bool
+    pub compression: u8
+    pub line_order: u8
+    pub layer_name: Option<str>
+    pub channels: Vec<(str, Vec<f32>)>
+}
+
+pub fn ExrDecoded.channel(d: ExrDecoded, name: str) -> Option<Vec<f32>> {
+    d.channel_cloned(name)
+}
+
+pub fn ExrDecoded.channel_cloned(d: ExrDecoded, name: str) -> Option<Vec<f32>> {
+    for ch in d.channels {
+        if ch.0 == name {
+            return .Some(ch.1.clone())
+        }
+    }
+    .None
+}
+
+priv struct ExrParsedHeader {
+    pub channels: Vec<ExrChannel>
+    pub compression: u8
+    pub data_min_x: i32
+    pub data_min_y: i32
+    pub data_max_x: i32
+    pub data_max_y: i32
+    pub display_min_x: i32
+    pub display_min_y: i32
+    pub display_max_x: i32
+    pub display_max_y: i32
+    pub line_order: u8
+    pub layer_name: Option<str>
+    pub tiles: bool
+    pub chunk_count_attr: Option<u64>
+}
+
+priv struct ExrChunkBlob {
+    pub y: i32
+    pub packed: Vec<u8>
+}
+
+priv fn exr_check(b: [u8], at: u64, n: u64) fails { BenchError } {
+    if at > b.len() || n > b.len() - at {
+        fail berr("truncated EXR at byte ${at} (need ${n})")
+    }
+}
+
+priv fn exr_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8)
+}
+
+priv fn exr_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8)
+        | (b[at + 2u64].to_u32() << 16)
+        | (b[at + 3u64].to_u32() << 24)
+}
+
+priv fn exr_i32_le(b: [u8], at: u64) -> i32 {
+    exr_u32_le(b, at).to_i32()
+}
+
+priv fn exr_u64_le(b: [u8], at: u64) -> u64 {
+    exr_u32_le(b, at).to_u64() | (exr_u32_le(b, at + 4u64).to_u64() << 32)
+}
+
+priv fn exr_find_nul(b: [u8], at: u64, end: u64) -> u64 fails { BenchError } {
+    loop (i: u64 = at) {
+        if i >= end {
+            fail berr("unterminated EXR string at byte ${at}")
+        }
+        if b[i] == 0u8 {
+            return i
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn exr_read_cstr(b: [u8], at: u64, end: u64) -> (str, u64) fails { BenchError } {
+    let i = exr_find_nul(b, at, end)?
+    let slice = b[at..i]
+    let s = try { std.bytes.to_str(slice)? } catch {
+        _ => fail berr("invalid UTF-8 string in EXR at byte ${at}")
+    }
+    (s, i + 1u64)
+}
+
+priv fn exr_parse_chlist(b: [u8], start: u64, end: u64) -> Vec<ExrChannel> fails { BenchError } {
+    let out = Vec.new<ExrChannel>()
+    let pos: u64 = start
+    loop {
+        if pos >= end {
+            break
+        }
+        if b[pos] == 0u8 {
+            pos = pos + 1u64
+            break
+        }
+        let pair = exr_read_cstr(b, pos, end)?
+        let name = pair.0
+        pos = pair.1
+        if pos + 16u64 > end {
+            fail berr("truncated EXR channel entry for '${name}'")
+        }
+        let pt = exr_i32_le(b, pos)
+        let pl = b[pos + 4u64]
+        let xs = exr_i32_le(b, pos + 8u64)
+        let ys = exr_i32_le(b, pos + 12u64)
+        if pt < 0 || pt > 2 {
+            fail berr("unsupported EXR pixel type ${pt} for channel '${name}'")
+        }
+        out.push(ExrChannel {
+            name: name,
+            pixel_type: pt.to_u8(),
+            p_linear: pl != 0u8,
+            x_sampling: xs,
+            y_sampling: ys,
+        })
+        pos = pos + 16u64
+    }
+    out
+}
+
+priv fn exr_parse_header(b: [u8], start: u64) -> (ExrParsedHeader, u64) fails { BenchError } {
+    let pos: u64 = start
+    let channels = Vec.new<ExrChannel>()
+    let compression: u8 = 0u8
+    let data_min_x: i32 = 0i32
+    let data_min_y: i32 = 0i32
+    let data_max_x: i32 = 0i32
+    let data_max_y: i32 = 0i32
+    let display_min_x: i32 = 0i32
+    let display_min_y: i32 = 0i32
+    let display_max_x: i32 = 0i32
+    let display_max_y: i32 = 0i32
+    let line_order: u8 = 0u8
+    let layer_name: Option<str> = .None
+    let tiles: bool = false
+    let chunk_count_attr: Option<u64> = .None
+    let saw_channels: bool = false
+    loop {
+        if pos >= b.len() {
+            fail berr("truncated EXR header at byte ${pos}")
+        }
+        if b[pos] == 0u8 {
+            pos = pos + 1u64
+            break
+        }
+        let np = exr_read_cstr(b, pos, b.len())?
+        let aname = np.0
+        pos = np.1
+        let tp = exr_read_cstr(b, pos, b.len())?
+        let _atyp = tp.0
+        pos = tp.1
+        exr_check(b, pos, 4u64)?
+        let sz = exr_i32_le(b, pos)
+        pos = pos + 4u64
+        if sz < 0i32 {
+            fail berr("negative EXR attribute size for '${aname}'")
+        }
+        let sz_u = sz.to_u64()
+        exr_check(b, pos, sz_u)?
+        let vstart = pos
+        let vend = pos + sz_u
+        if aname == "channels" {
+            channels = exr_parse_chlist(b, vstart, vend)?
+            saw_channels = true
+        } else if aname == "compression" {
+            if sz_u >= 1u64 {
+                compression = b[vstart]
+            }
+        } else if aname == "dataWindow" {
+            if sz_u >= 16u64 {
+                data_min_x = exr_i32_le(b, vstart)
+                data_min_y = exr_i32_le(b, vstart + 4u64)
+                data_max_x = exr_i32_le(b, vstart + 8u64)
+                data_max_y = exr_i32_le(b, vstart + 12u64)
+            }
+        } else if aname == "displayWindow" {
+            if sz_u >= 16u64 {
+                display_min_x = exr_i32_le(b, vstart)
+                display_min_y = exr_i32_le(b, vstart + 4u64)
+                display_max_x = exr_i32_le(b, vstart + 8u64)
+                display_max_y = exr_i32_le(b, vstart + 12u64)
+            }
+        } else if aname == "lineOrder" {
+            if sz_u >= 1u64 {
+                line_order = b[vstart]
+            }
+        } else if aname == "name" || aname == "layerName" {
+            let s = try { std.bytes.to_str(b[vstart..vend])? } catch {
+                _ => fail berr("invalid UTF-8 in EXR layer name")
+            }
+            if s.len() > 0u64 {
+                layer_name = .Some(s)
+            }
+        } else if aname == "tiles" {
+            tiles = true
+        } else if aname == "chunkCount" {
+            if sz_u >= 4u64 {
+                chunk_count_attr = .Some(exr_i32_le(b, vstart).to_u64())
+            }
+        }
+        pos = vend
+    }
+    if !saw_channels || channels.len() == 0u64 {
+        fail berr("EXR header has no channels")
+    }
+    (ExrParsedHeader {
+        channels: channels,
+        compression: compression,
+        data_min_x: data_min_x,
+        data_min_y: data_min_y,
+        data_max_x: data_max_x,
+        data_max_y: data_max_y,
+        display_min_x: display_min_x,
+        display_min_y: display_min_y,
+        display_max_x: display_max_x,
+        display_max_y: display_max_y,
+        line_order: line_order,
+        layer_name: layer_name,
+        tiles: tiles,
+        chunk_count_attr: chunk_count_attr,
+    }, pos)
+}
+
+priv fn exr_bps(pixel_type: u8) -> u64 {
+    if pixel_type == 1u8 { 2u64 } else { 4u64 }
+}
+
+priv fn exr_sample_at(raw: [u8], at: u64, pixel_type: u8) -> f32 {
+    if pixel_type == 0u8 {
+        return exr_u32_le(raw, at).to_f32()
+    }
+    if pixel_type == 1u8 {
+        return std.f16.from_bits(exr_u16_le(raw, at)).to_f32()
+    }
+    std.f32.from_bits(exr_u32_le(raw, at))
+}
+
+priv fn exr_interleave_bytes(p: [u8], n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push_byte(0u8)
+    }
+    let half = (n + 1u64) / 2u64
+    for k in 0u64..half {
+        out[2u64 * k] = p[k]
+        if 2u64 * k + 1u64 < n {
+            out[2u64 * k + 1u64] = p[half + k]
+        }
+    }
+    out
+}
+
+priv fn exr_separate_bytes(raw: [u8], n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push_byte(0u8)
+    }
+    let half = (n + 1u64) / 2u64
+    for i in 0u64..n {
+        if i % 2u64 == 0u64 {
+            out[i / 2u64] = raw[i]
+        } else {
+            out[half + i / 2u64] = raw[i]
+        }
+    }
+    out
+}
+
+priv fn exr_sort_channels(mut chans: Vec<(str, Vec<f32>)>) {
+    let n = chans.len()
+    for i in 1u64..n {
+        let j: u64 = i
+        loop {
+            if j == 0u64 {
+                break
+            }
+            if chans[j - 1u64].0 <= chans[j].0 {
+                break
+            }
+            chans.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+    }
+}
+
+priv fn exr_push_cstr(mut out: Vec<u8>, s: str) {
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn exr_push_attr(mut out: Vec<u8>, name: str, ty: str, val: [u8]) {
+    exr_push_cstr(mut out, name)
+    exr_push_cstr(mut out, ty)
+    out.push_u32_le(val.len().to_u32())
+    out.push_bytes(val)
+}
+
+priv fn exr_encode_zip16_f32(w: u32, h: u32, layer_name: str, channels: Vec<(str, Vec<f32>)>) -> Vec<u8> fails { BenchError } {
+    if w == 0u32 || h == 0u32 {
+        fail berr("EXR dimensions must be non-zero")
+    }
+    if channels.len() == 0u64 {
+        fail berr("EXR channels must not be empty")
+    }
+    let chans = channels.clone()
+    exr_sort_channels(mut chans)
+    let npix = w.to_u64() * h.to_u64()
+    for ch in chans {
+        if ch.1.len() != npix {
+            fail berr("EXR channel '${ch.0}' has ${ch.1.len()} samples for ${w}x${h}")
+        }
+    }
+    let header = Vec.new<u8>()
+    header.push_byte(0x76u8)
+    header.push_byte(0x2fu8)
+    header.push_byte(0x31u8)
+    header.push_byte(0x01u8)
+    let long_names = false
+    if layer_name.len() > 31u64 {
+        long_names = true
+    }
+    for ch in chans {
+        if ch.0.len() > 31u64 {
+            long_names = true
+        }
+    }
+    let ver: u32 = if long_names { 0x402u32 } else { 2u32 }
+    header.push_u32_le(ver)
+
+    let chlist = Vec.new<u8>()
+    for ch in chans {
+        exr_push_cstr(mut chlist, ch.0)
+        chlist.push_u32_le(2u32)
+        chlist.push_byte(0u8)
+        chlist.push_byte(0u8)
+        chlist.push_byte(0u8)
+        chlist.push_byte(0u8)
+        chlist.push_u32_le(1u32)
+        chlist.push_u32_le(1u32)
+    }
+    chlist.push_byte(0u8)
+    exr_push_attr(mut header, "channels", "chlist", chlist.view_of())
+
+    let comp = [3u8]
+    exr_push_attr(mut header, "compression", "compression", comp)
+
+    let dw = Vec.new<u8>()
+    dw.push_u32_le(0u32)
+    dw.push_u32_le(0u32)
+    dw.push_u32_le(w - 1u32)
+    dw.push_u32_le(h - 1u32)
+    exr_push_attr(mut header, "dataWindow", "box2i", dw.view_of())
+    exr_push_attr(mut header, "displayWindow", "box2i", dw.view_of())
+
+    let lo = [0u8]
+    exr_push_attr(mut header, "lineOrder", "lineOrder", lo)
+
+    let par = Vec.new<u8>()
+    par.push_u32_le(std.f32.to_bits(1.0f32))
+    exr_push_attr(mut header, "pixelAspectRatio", "float", par.view_of())
+
+    let swc = Vec.new<u8>()
+    swc.push_u32_le(std.f32.to_bits(0.0f32))
+    swc.push_u32_le(std.f32.to_bits(0.0f32))
+    exr_push_attr(mut header, "screenWindowCenter", "v2f", swc.view_of())
+
+    let sww = Vec.new<u8>()
+    sww.push_u32_le(std.f32.to_bits(1.0f32))
+    exr_push_attr(mut header, "screenWindowWidth", "float", sww.view_of())
+
+    if layer_name.len() > 0u64 {
+        let name_bytes = Vec.new<u8>()
+        let ni: u64 = 0u64
+        while ni < layer_name.len() {
+            name_bytes.push_byte(layer_name.byte(ni))
+            ni = ni + 1u64
+        }
+        exr_push_attr(mut header, "name", "string", name_bytes.view_of())
+    }
+
+    header.push_byte(0u8)
+
+    let blocks = (h.to_u64() + 15u64) / 16u64
+    let header_len = header.len()
+    let table_len = blocks * 8u64
+    let offset: u64 = header_len + table_len
+
+    let blobs = Vec.new<ExrChunkBlob>()
+    let nch = chans.len()
+    let bi: u64 = 0u64
+    while bi < blocks {
+        let y0 = (bi * 16u64).to_u32()
+        let rows = 16u64
+        let rem = h.to_u64() - bi * 16u64
+        if rem < rows {
+            rows = rem
+        }
+        let raw = Vec.with_capacity<u8>(rows * w.to_u64() * nch * 4u64)
+        let rr: u64 = 0u64
+        while rr < rows {
+            let y = y0.to_u64() + rr
+            for ch in chans {
+                let base = y * w.to_u64()
+                let x: u64 = 0u64
+                while x < w.to_u64() {
+                    raw.push_u32_le(std.f32.to_bits(ch.1[base + x]))
+                    x = x + 1u64
+                }
+            }
+            rr = rr + 1u64
+        }
+        let raw_n = raw.len()
+        let sep = exr_separate_bytes(raw.view_of(), raw_n)
+        let j: u64 = 0u64
+        while j + 1u64 < raw_n {
+            let idx = raw_n - 1u64 - j
+            let d = (sep[idx].to_i32() - sep[idx - 1u64].to_i32() + 128i32) & 255i32
+            sep[idx] = d.to_u8()
+            j = j + 1u64
+        }
+        let comp_bytes = std.compress.deflate.deflate_zlib(sep.view_of())
+        let blob = Vec.new<u8>()
+        if comp_bytes.len() >= raw_n {
+            blob.push_bytes(raw.view_of())
+        } else {
+            blob.push_bytes(comp_bytes.view_of())
+        }
+        blobs.push(ExrChunkBlob { y: y0.to_i32(), packed: blob })
+        bi = bi + 1u64
+    }
+
+    let out = Vec.with_capacity<u8>(offset)
+    out.push_bytes(header.view_of())
+    let cur = offset
+    for blob in blobs {
+        out.push_u64_le(cur)
+        cur = cur + 8u64 + blob.packed.len()
+    }
+    for blob in blobs {
+        out.push_u32_le(blob.y.to_u32())
+        out.push_u32_le(blob.packed.len().to_u32())
+        out.push_bytes(blob.packed.view_of())
+    }
+    out
+}
+
+priv fn exr_write_zip16_f32(path: str, w: u32, h: u32, layer_name: str, channels: Vec<(str, Vec<f32>)>) -> () needs { std.sys.Fs } fails { BenchError } {
+    let bytes = exr_encode_zip16_f32(w, h, layer_name, channels)?
+    fs_write(path, bytes.view_of())?
+}
+
+pub fn exr_is_exr(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0] == 0x76u8
+        && bytes[1] == 0x2fu8
+        && bytes[2] == 0x31u8
+        && bytes[3] == 0x01u8
+}
+
+priv fn exr_mul_u64(a: u64, b: u64, what: str) -> u64 fails { BenchError } {
+    if b != 0u64 && a > std.u64.MAX / b {
+        fail berr("EXR ${what} overflows u64")
+    }
+    a * b
+}
+
+priv fn exr_add_u64(a: u64, b: u64, what: str) -> u64 fails { BenchError } {
+    if b > std.u64.MAX - a {
+        fail berr("EXR ${what} overflows u64")
+    }
+    a + b
+}
+
+priv fn exr_sub_i64(a: i64, b: i64, what: str) -> i64 fails { BenchError } {
+    try { std.i64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail berr("EXR ${what} overflows i64") }
+}
+
+priv fn exr_add_i64(a: i64, b: i64, what: str) -> i64 fails { BenchError } {
+    try { std.i64.checked_add(a, b)? } catch { std.Overflow { .. } => fail berr("EXR ${what} overflows i64") }
+}
+
+pub fn exr_decode_bytes(bytes: [u8]) -> ExrDecoded fails { BenchError } {
+    if bytes.len() < 8u64 || !exr_is_exr(bytes) {
+        fail berr("EXR magic missing")
+    }
+    let ver_field = exr_u32_le(bytes, 4u64)
+    let version = ver_field & 255u32
+    if version != 2u32 {
+        fail berr("unsupported EXR version ${version}")
+    }
+    let flags = ver_field >> 8u32
+    let is_tiled = (flags & 0x2u32) != 0u32
+    let is_deep = (flags & 0x8u32) != 0u32
+    let is_multipart = (flags & 0x10u32) != 0u32
+    if is_deep {
+        fail berr("deep EXR data is not supported")
+    }
+    let headers = Vec.new<ExrParsedHeader>()
+    let pos: u64 = 8u64
+    if is_multipart {
+        loop {
+            if pos >= bytes.len() {
+                fail berr("truncated multipart EXR header list")
+            }
+            if bytes[pos] == 0u8 {
+                pos = pos + 1u64
+                break
+            }
+            let hp = exr_parse_header(bytes, pos)?
+            headers.push(hp.0)
+            pos = hp.1
+        }
+    } else {
+        let hp = exr_parse_header(bytes, pos)?
+        headers.push(hp.0)
+        pos = hp.1
+    }
+    if headers.len() == 0u64 {
+        fail berr("EXR contains no headers")
+    }
+    let hdr = headers[0]
+    let scanline = !is_tiled && !hdr.tiles
+    if is_tiled || hdr.tiles {
+        fail berr("tiled EXR decoding is not supported")
+    }
+    let minx = hdr.data_min_x.to_i64()
+    let maxx = hdr.data_max_x.to_i64()
+    let miny = hdr.data_min_y.to_i64()
+    let maxy = hdr.data_max_y.to_i64()
+    if maxx < minx || maxy < miny {
+        fail berr("EXR dataWindow is empty")
+    }
+    let width_i = exr_add_i64(exr_sub_i64(maxx, minx, "width")?, 1i64, "width")?
+    let height_i = exr_add_i64(exr_sub_i64(maxy, miny, "height")?, 1i64, "height")?
+    if width_i <= 0i64 || height_i <= 0i64 {
+        fail berr("EXR dataWindow is empty")
+    }
+    let width = width_i.to_u64()
+    let height = height_i.to_u64()
+    if width == 0u64 || height == 0u64 || width > std.u32.MAX.to_u64() || height > std.u32.MAX.to_u64() {
+        fail berr("EXR dataWindow dimensions are out of range")
+    }
+    let compression = hdr.compression
+    let mut_lines = 1u64
+    if compression == 3u8 {
+        mut_lines = 16u64
+    } else if compression == 2u8 || compression == 0u8 {
+        mut_lines = 1u64
+    } else {
+        fail berr("unsupported EXR compression ${compression}")
+    }
+    let lines_per_block = mut_lines
+    let nch = hdr.channels.len()
+    let sum_bps: u64 = 0u64
+    for ch in hdr.channels {
+        if ch.x_sampling != 1i32 || ch.y_sampling != 1i32 {
+            fail berr("subsampled EXR channel '${ch.name}' is not supported")
+        }
+        sum_bps = sum_bps + exr_bps(ch.pixel_type)
+    }
+    let row_bytes = exr_mul_u64(width, sum_bps, "row size")?
+    let chunk_count = exr_add_u64(height, lines_per_block - 1u64, "chunk count")? / lines_per_block
+    let table_pos = pos
+    let table_bytes = exr_mul_u64(chunk_count, 8u64, "offset table size")?
+    exr_check(bytes, table_pos, table_bytes)?
+    let offsets = Vec.with_capacity<u64>(chunk_count)
+    let oi: u64 = 0u64
+    while oi < chunk_count {
+        offsets.push(exr_u64_le(bytes, table_pos))
+        table_pos = table_pos + 8u64
+        oi = oi + 1u64
+    }
+    let npix = exr_mul_u64(width, height, "pixel count")?
+    let total_samples = exr_mul_u64(nch, npix, "sample count")?
+    let seen = Vec.filled<u8>(chunk_count, 0u8)
+    let val_hdr_len: u64 = if is_multipart { 12u64 } else { 8u64 }
+    let vi: u64 = 0u64
+    while vi < chunk_count {
+        let off = offsets[vi]
+        exr_check(bytes, off, val_hdr_len)?
+        if is_multipart {
+            let part_no = exr_i32_le(bytes, off)
+            if part_no != 0i32 {
+                fail berr("multipart EXR chunk belongs to part ${part_no}, expected 0")
+            }
+        }
+        let y_coord: i32 = if is_multipart { exr_i32_le(bytes, off + 4u64) } else { exr_i32_le(bytes, off) }
+        let data_size_i: i32 = if is_multipart { exr_i32_le(bytes, off + 8u64) } else { exr_i32_le(bytes, off + 4u64) }
+        let data_start: u64 = if is_multipart { off + 12u64 } else { off + 8u64 }
+        if data_size_i < 0i32 {
+            fail berr("negative EXR chunk data size")
+        }
+        let data_size = data_size_i.to_u64()
+        exr_check(bytes, data_start, data_size)?
+        let yc = y_coord.to_i64()
+        if yc < miny || yc > maxy {
+            fail berr("EXR chunk y=${y_coord} outside dataWindow")
+        }
+        let rel_y = (yc - miny).to_u64()
+        if rel_y % lines_per_block != 0u64 {
+            fail berr("EXR chunk y=${y_coord} is not aligned to ${lines_per_block}-line blocks")
+        }
+        let block_idx = rel_y / lines_per_block
+        if block_idx >= chunk_count {
+            fail berr("EXR chunk y=${y_coord} maps to block ${block_idx} outside ${chunk_count} blocks")
+        }
+        if seen[block_idx] != 0u8 {
+            fail berr("duplicate EXR chunk for block ${block_idx}")
+        }
+        seen[block_idx] = 1u8
+        let rows = lines_per_block
+        let avail = (maxy - yc + 1i64).to_u64()
+        if avail < rows {
+            rows = avail
+        }
+        let raw_len = exr_mul_u64(rows, row_bytes, "chunk raw size")?
+        if compression == 0u8 {
+            if data_size != raw_len {
+                fail berr("uncompressed EXR block size ${data_size} != ${raw_len}")
+            }
+        } else if data_size > raw_len {
+            fail berr("compressed EXR block size ${data_size} exceeds raw size ${raw_len}")
+        }
+        vi = vi + 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < chunk_count {
+        if seen[bi] == 0u8 {
+            fail berr("EXR is missing chunk for block ${bi}")
+        }
+        bi = bi + 1u64
+    }
+    let values = Vec.filled<f32>(total_samples, 0.0f32)
+    let ci: u64 = 0u64
+    while ci < chunk_count {
+        let off = offsets[ci]
+        let chunk_hdr_len: u64 = 8u64
+        if is_multipart {
+            chunk_hdr_len = 12u64
+        }
+        exr_check(bytes, off, chunk_hdr_len)?
+        if is_multipart {
+            let part_no = exr_i32_le(bytes, off)
+            if part_no != 0i32 {
+                fail berr("multipart EXR chunk belongs to part ${part_no}, expected 0")
+            }
+        }
+        let y_coord: i32 = if is_multipart { exr_i32_le(bytes, off + 4u64) } else { exr_i32_le(bytes, off) }
+        let data_size_i: i32 = if is_multipart { exr_i32_le(bytes, off + 8u64) } else { exr_i32_le(bytes, off + 4u64) }
+        let data_start: u64 = if is_multipart { off + 12u64 } else { off + 8u64 }
+        if data_size_i < 0i32 {
+            fail berr("negative EXR chunk data size")
+        }
+        let data_size = data_size_i.to_u64()
+        exr_check(bytes, data_start, data_size)?
+        let yc = y_coord.to_i64()
+        if yc < miny || yc > maxy {
+            fail berr("EXR chunk y=${y_coord} outside dataWindow")
+        }
+        let rows = lines_per_block
+        let avail = (maxy - yc + 1i64).to_u64()
+        if avail < rows {
+            rows = avail
+        }
+        let raw_len = exr_mul_u64(rows, row_bytes, "chunk raw size")?
+        let packed = bytes[data_start..data_start + data_size]
+        let raw = Vec.new<u8>()
+        if compression == 0u8 {
+            if data_size != raw_len {
+                fail berr("uncompressed EXR block size ${data_size} != ${raw_len}")
+            }
+            raw.push_bytes(packed)
+        } else if data_size == raw_len {
+            raw.push_bytes(packed)
+        } else {
+            let opts = std.compress.deflate.Options {
+                max_out: raw_len,
+                max_blocks: std.u64.MAX,
+                size_hint: raw_len,
+            }
+            let inflated = try { std.compress.deflate.inflate_zlib(packed, opts)? } catch {
+                _ => fail berr("EXR zlib inflate failed")
+            }
+            if inflated.len() != raw_len {
+                fail berr("EXR inflated block size ${inflated.len()} != ${raw_len}")
+            }
+            let i: u64 = 1u64
+            while i < raw_len {
+                let v = (inflated[i - 1u64].to_i32() + inflated[i].to_i32() - 128i32) & 255i32
+                inflated[i] = v.to_u8()
+                i = i + 1u64
+            }
+            let inter = exr_interleave_bytes(inflated.view_of(), raw_len)
+            raw.push_bytes(inter.view_of())
+        }
+        let p: u64 = 0u64
+        let r: u64 = 0u64
+        while r < rows {
+            let rel_y = (yc + r.to_i64() - miny).to_u64()
+            let row_base = rel_y * width
+            let cidx: u64 = 0u64
+            while cidx < nch {
+                let ch = hdr.channels[cidx]
+                let bps = exr_bps(ch.pixel_type)
+                let x: u64 = 0u64
+                while x < width {
+                    let v = exr_sample_at(raw.view_of(), p, ch.pixel_type)
+                    values[cidx * npix + row_base + x] = v
+                    p = p + bps
+                    x = x + 1u64
+                }
+                cidx = cidx + 1u64
+            }
+            r = r + 1u64
+        }
+        if p != raw_len {
+            fail berr("EXR block consumed ${p} bytes, expected ${raw_len}")
+        }
+        ci = ci + 1u64
+    }
+    let pairs = Vec.new<(str, Vec<f32>)>()
+    let k: u64 = 0u64
+    while k < nch {
+        let vals = Vec.with_capacity<f32>(npix)
+        let base = k * npix
+        let i: u64 = 0u64
+        while i < npix {
+            vals.push(values[base + i])
+            i = i + 1u64
+        }
+        pairs.push((hdr.channels[k].name.clone(), vals))
+        k = k + 1u64
+    }
+    exr_sort_channels(mut pairs)
+    ExrDecoded {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        is_single_part: headers.len() == 1u64,
+        is_zip16: compression == 3u8,
+        is_scanline: scanline,
+        compression: compression,
+        line_order: hdr.line_order,
+        layer_name: hdr.layer_name.clone(),
+        channels: pairs,
+    }
+}
+
+pub fn exr_decode_file(path: str) -> ExrDecoded needs { std.sys.Fs } fails { BenchError } {
+    let data = fs_read(path)?
+    exr_decode_bytes(data.view_of())?
+}
+
+priv fn exr_round4(value: f64) -> f32 {
+    (value * 10000.0f64).round().to_f32() / 10000.0f32
+}
+
+priv fn exr_blank_stats(width: u32, height: u32) -> ImageStats {
+    ImageStats {
+        width: width,
+        height: height,
+        mean_luma: 0.0f32,
+        min_luma: 0.0f32,
+        max_luma: 0.0f32,
+        std_luma: 0.0f32,
+        clipped_pct: 0.0f32,
+        is_blank: true,
+    }
+}
+
+pub fn compute_image_stats_from_rgba8(width: u32, height: u32, rgba: [u8]) -> ImageStats {
+    let n = width.to_f64() * height.to_f64()
+    if n == 0.0f64 || rgba.len() < 4u64 {
+        return exr_blank_stats(width, height)
+    }
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    let min_l = 1.0f64
+    let max_l = 0.0f64
+    let alpha_sum = 0.0f64
+    let alpha_sum_sq = 0.0f64
+    let max_alpha = 0u8
+    let clipped: u64 = 0u64
+    let count = width.to_u64() * height.to_u64()
+    let i: u64 = 0u64
+    while i < count && i * 4u64 + 3u64 < rgba.len() {
+        let base = i * 4u64
+        let r = rgba[base]
+        let g = rgba[base + 1u64]
+        let b = rgba[base + 2u64]
+        let a = rgba[base + 3u64]
+        let af = a.to_f64() / 255.0f64
+        let l = (0.2126f64 * r.to_f64() + 0.7152f64 * g.to_f64() + 0.0722f64 * b.to_f64())
+            / 255.0f64 * af
+        sum = sum + l
+        sum_sq = sum_sq + l * l
+        alpha_sum = alpha_sum + af
+        alpha_sum_sq = alpha_sum_sq + af * af
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        if l >= 0.995f64 { clipped = clipped + 1u64 }
+        if a > max_alpha { max_alpha = a }
+        i = i + 1u64
+    }
+    let mean = sum / n
+    let var = sum_sq / n - mean * mean
+    if var < 0.0f64 { var = 0.0f64 }
+    let std = var.sqrt()
+    let alpha_mean = alpha_sum / n
+    let avar = alpha_sum_sq / n - alpha_mean * alpha_mean
+    if avar < 0.0f64 { avar = 0.0f64 }
+    let alpha_std = avar.sqrt()
+    let max_alpha_f = max_alpha.to_f64() / 255.0f64
+    let visible_alpha = max_alpha_f >= 0.002f64
+    let visible_colour = max_l >= 0.002f64 && std >= 1e-5f64
+    let varied_alpha = visible_alpha && alpha_std >= 1e-5f64
+    let clipped_pct_f = ((clipped.to_f64() / n * 100.0f64) * 100.0f64).round().to_f32() / 100.0f32
+    ImageStats {
+        width: width,
+        height: height,
+        mean_luma: exr_round4(mean),
+        min_luma: exr_round4(min_l),
+        max_luma: exr_round4(max_l),
+        std_luma: exr_round4(std),
+        clipped_pct: clipped_pct_f,
+        is_blank: max_alpha_f == 0.0f64 || !(visible_colour || varied_alpha),
+    }
+}
+
+priv fn exr_rgb_stats_stride(width: u32, height: u32, pixels: [u8], stride: u64) -> ImageStats {
+    let n = width.to_f64() * height.to_f64()
+    if n == 0.0f64 {
+        return exr_blank_stats(width, height)
+    }
+    let count = width.to_u64() * height.to_u64()
+    if pixels.len() < count * stride {
+        return exr_blank_stats(width, height)
+    }
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    let min_l = 1.0f64
+    let max_l = 0.0f64
+    let clipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * stride
+        let r = pixels[base]
+        let g = pixels[base + 1u64]
+        let b = pixels[base + 2u64]
+        let l = (0.2126f64 * r.to_f64() + 0.7152f64 * g.to_f64() + 0.0722f64 * b.to_f64()) / 255.0f64
+        sum = sum + l
+        sum_sq = sum_sq + l * l
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        if l >= 0.995f64 { clipped = clipped + 1u64 }
+        i = i + 1u64
+    }
+    let mean = sum / n
+    let var = sum_sq / n - mean * mean
+    if var < 0.0f64 { var = 0.0f64 }
+    let std = var.sqrt()
+    let clipped_pct_f = ((clipped.to_f64() / n * 100.0f64) * 100.0f64).round().to_f32() / 100.0f32
+    ImageStats {
+        width: width,
+        height: height,
+        mean_luma: exr_round4(mean),
+        min_luma: exr_round4(min_l),
+        max_luma: exr_round4(max_l),
+        std_luma: exr_round4(std),
+        clipped_pct: clipped_pct_f,
+        is_blank: max_l < 0.002f64 || std < 1e-5f64,
+    }
+}
+
+pub fn compute_image_stats_from_rgb8(width: u32, height: u32, rgb: [u8]) -> ImageStats {
+    exr_rgb_stats_stride(width, height, rgb, 3u64)
+}
+
+priv fn exr_linear_to_srgb_u8(v: f32) -> u8 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0u8
+    }
+    let c = if v > 1.0f32 { 1.0f32 } else { v }
+    let s = if c <= 0.0031308f32 {
+        12.92f32 * c
+    } else {
+        1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32
+    }
+    let sc = if s < 0.0f32 { 0.0f32 } else if s > 1.0f32 { 1.0f32 } else { s }
+    std.f32.round(sc * 255.0f32).to_u8()
+}
+
+priv fn exr_channel_index(chans: Vec<(str, Vec<f32>)>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < chans.len() {
+        if chans[i].0 == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_leaf(chans: Vec<(str, Vec<f32>)>, prefix: str, leaf: str) -> Option<u64> {
+    let want = "${prefix}.${leaf}"
+    exr_channel_index(chans, want)
+}
+
+priv fn exr_find_rgb_flat(chans: Vec<(str, Vec<f32>)>) -> Option<(u64, u64, u64, Option<u64>)> {
+    let r = match exr_channel_index(chans, "R") { .Some(i) => i, .None => return .None }
+    let g = match exr_channel_index(chans, "G") { .Some(i) => i, .None => return .None }
+    let b = match exr_channel_index(chans, "B") { .Some(i) => i, .None => return .None }
+    .Some((r, g, b, exr_channel_index(chans, "A")))
+}
+
+priv fn exr_find_rgb_prefixed(chans: Vec<(str, Vec<f32>)>, pref: str) -> Option<(u64, u64, u64, Option<u64>)> {
+    let r = match exr_find_leaf(chans, pref, "R") { .Some(i) => i, .None => return .None }
+    let g = match exr_find_leaf(chans, pref, "G") { .Some(i) => i, .None => return .None }
+    let b = match exr_find_leaf(chans, pref, "B") { .Some(i) => i, .None => return .None }
+    .Some((r, g, b, exr_find_leaf(chans, pref, "A")))
+}
+
+priv fn exr_choose_stats_channels(layer_name: Option<str>, chans: Vec<(str, Vec<f32>)>) -> Option<(u64, u64, u64, Option<u64>)> {
+    let mut_pick: Option<(u64, u64, u64, Option<u64>)> = .None
+    match layer_name {
+        .None => {
+            mut_pick = exr_find_rgb_flat(chans)
+        }
+        .Some(_) => {}
+    }
+    if mut_pick is .None {
+        let prefs = ["beauty", "Combined", "ViewLayer.Combined"]
+        for pref in prefs {
+            if mut_pick is .None {
+                match layer_name {
+                    .Some(ln) => {
+                        if ln == pref {
+                            mut_pick = exr_find_rgb_flat(chans)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if mut_pick is .None {
+                mut_pick = exr_find_rgb_prefixed(chans, pref)
+            }
+        }
+    }
+    if mut_pick is .None {
+        mut_pick = exr_find_rgb_flat(chans)
+    }
+    mut_pick
+}
+
+priv fn exr_stats_from_decoded(d: ExrDecoded) -> ImageStats fails { BenchError } {
+    let chosen = exr_choose_stats_channels(d.layer_name, d.channels)
+    let (ri, gi, bi, ai) = match chosen {
+        .Some(c) => c,
+        .None => fail berr("EXR contains no supported RGB(A) layer"),
+    }
+    let w = d.width
+    let h = d.height
+    let npix = w.to_u64() * h.to_u64()
+    if d.channels[ri].1.len() != npix || d.channels[gi].1.len() != npix || d.channels[bi].1.len() != npix {
+        fail berr("EXR channel length mismatch")
+    }
+    match ai {
+        .Some(av_idx) => {
+            if d.channels[av_idx].1.len() != npix {
+                fail berr("EXR alpha channel length mismatch")
+            }
+            let rgba = Vec.with_capacity<u8>(npix * 4u64)
+            let i: u64 = 0u64
+            while i < npix {
+                rgba.push_byte(exr_linear_to_srgb_u8(d.channels[ri].1[i]))
+                rgba.push_byte(exr_linear_to_srgb_u8(d.channels[gi].1[i]))
+                rgba.push_byte(exr_linear_to_srgb_u8(d.channels[bi].1[i]))
+                let av = d.channels[av_idx].1[i]
+                let a8 = if std.f32.is_finite(av) {
+                    let clamped = std.f32.clamp(av, 0.0f32, 1.0f32)
+                    std.f32.round(clamped * 255.0f32).to_u8()
+                } else {
+                    0u8
+                }
+                rgba.push_byte(a8)
+                i = i + 1u64
+            }
+            compute_image_stats_from_rgba8(w, h, rgba.view_of())
+        }
+        .None => {
+            let rgb = Vec.with_capacity<u8>(npix * 3u64)
+            let i: u64 = 0u64
+            while i < npix {
+                rgb.push_byte(exr_linear_to_srgb_u8(d.channels[ri].1[i]))
+                rgb.push_byte(exr_linear_to_srgb_u8(d.channels[gi].1[i]))
+                rgb.push_byte(exr_linear_to_srgb_u8(d.channels[bi].1[i]))
+                i = i + 1u64
+            }
+            compute_image_stats_from_rgb8(w, h, rgb.view_of())
+        }
+    }
+}
+
+pub fn compute_image_stats(path: str) -> ImageStats needs { std.sys.Fs } fails { BenchError } {
+    let data = try { fs_read(path)? } catch {
+        e => fail berr("failed to open image ${path}: ${e.message}")
+    }
+    if exr_is_exr(data.view_of()) {
+        let decoded = exr_decode_bytes(data.view_of())?
+        return exr_stats_from_decoded(decoded)?
+    }
+    let img = try { image.decode(data.view_of(), unbounded_image_caps())? } catch {
+        _ => fail berr("failed to open image ${path}: decode failed")
+    }
+    if img_has_alpha(data.view_of()) {
+        return compute_image_stats_from_rgba8(img.w, img.h, img.pixels.view_of())
+    }
+    exr_rgb_stats_stride(img.w, img.h, img.pixels.view_of(), 4u64)
+}

@@ -1,0 +1,723 @@
+namespace ba_core.blend_bridge.animation
+
+// Sample action slots at the saved frame before constraint targets, camera
+// focus and instance transforms are resolved. Keep the SDNA sidecar authored.
+
+/// Animated influences keyed by object address then constraint name.
+pub struct Influences {
+    pub map: Map<u64, Map<str, f32>>
+}
+
+pub fn Influences.new() -> Influences {
+    return Influences { map: Map.new<u64, Map<str, f32>>() }
+}
+
+pub fn Influences.insert(mut s: Influences, old: u64, name: str, value: f32) {
+    let inner: Map<str, f32> = match s.map.get_cloned(old) {
+        .Some(v) => v
+        .None => Map.new<str, f32>()
+    }
+    inner.insert(name.clone(), value)
+    s.map.insert(old, move inner)
+}
+
+pub fn Influences.get_view(s: Influences, old: u64) -> Option<view Map<str, f32>> from { s } {
+    return s.map.get_view(old)
+}
+
+pub fn Influences.get_cloned(s: Influences, old: u64) -> Option<Map<str, f32>> {
+    return s.map.get_cloned(old)
+}
+
+pub fn Influences.lookup(s: Influences, old: u64) -> Option<Map<str, f32>> {
+    return s.map.get_cloned(old)
+}
+
+pub fn Influences.contains(s: Influences, old: u64) -> bool {
+    return s.map.contains(old)
+}
+
+pub fn Influences.len(s: Influences) -> u64 {
+    return s.map.len()
+}
+
+pub fn Influences.is_empty(s: Influences) -> bool {
+    return s.map.is_empty()
+}
+
+priv fn constraint_influence_name(path: str) -> Option<str> {
+    let .Some(rest) = ba_core.str_strip_prefix(path, "constraints[\"") else {
+        return .None
+    }
+    let name_b = std.text.Builder.new()
+    let at: u64 = 0u64
+    while true {
+        if at >= rest.len() {
+            return .None
+        }
+        let dec = std.text.decode_char(rest, at)
+        let ch: u32 = dec.c
+        if ch == 92u32 {
+            let next_at: u64 = at + dec.len
+            if next_at >= rest.len() {
+                return .None
+            }
+            let esc = std.text.decode_char(rest, next_at)
+            let _ = name_b.push_scalar(esc.c)
+            at = next_at + esc.len
+        } else if ch == 34u32 {
+            let after_at: u64 = at + dec.len
+            if after_at >= rest.len() {
+                return .None
+            }
+            let tail: str = rest[after_at..rest.len()].clone()
+            if tail == "].influence" {
+                return .Some(name_b.to_str())
+            }
+            return .None
+        } else {
+            let _ = name_b.push_scalar(ch)
+            at = at + dec.len
+        }
+    }
+    return .None
+}
+
+priv fn local_matrix(
+    raw: ba_blend.Value,
+    o: ba_blend.Object,
+    has_values: bool,
+    values: ba_core.anim.Values,
+) -> Option<(math.Mat4, bool)> {
+    let w: f32 = o.quat[0u64]
+    let x: f32 = o.quat[1u64]
+    let y: f32 = o.quat[2u64]
+    let z: f32 = o.quat[3u64]
+    let t = ba_core.anim.Transform {
+        location: ba_core.v3_arr(o.loc)
+        rotation_mode: o.rotmode
+        rotation_euler: ba_core.v3_arr(o.rot)
+        rotation_quaternion: math.Quat.from_xyzw(x, y, z, w)
+        axis: ba_core.v3_arr(raw.floats3("rotAxis"))
+        angle: raw.float("rotAngle")
+        scale: ba_core.v3_arr(o.scale)
+    }
+    let changed = false
+    if has_values {
+        let entries = values.entries_cloned()
+        let ei = 0u64
+        while ei < entries.len() {
+            let key = entries[ei].0.clone()
+            let v = entries[ei].1
+            match ba_core.anim.apply_transform(mut t, key.path, key.index.to_i32(), v) {
+                .Ok(applied) => {
+                    if applied {
+                        changed = true
+                    }
+                }
+                .Err(_) => return .None
+            }
+            ei += 1u64
+        }
+    }
+    let dquat = raw.floats4("dquat")
+    let delta = ba_core.anim.Transform {
+        location: ba_core.v3_arr(raw.floats3("dloc"))
+        rotation_mode: t.rotation_mode
+        rotation_euler: ba_core.v3_arr(raw.floats3("drot"))
+        rotation_quaternion: math.Quat.from_xyzw(dquat[1u64], dquat[2u64], dquat[3u64], dquat[0u64])
+        axis: ba_core.v3_arr(raw.floats3("drotAxis"))
+        angle: raw.float("drotAngle")
+        scale: local_matrix_dscale(raw)
+    }
+    if has_values {
+        let entries = values.entries_cloned()
+        let ei = 0u64
+        while ei < entries.len() {
+            let key = entries[ei].0.clone()
+            let v = entries[ei].1
+            if ba_core.str_strip_prefix(key.path, "delta_") is .Some(rest) {
+                match ba_core.anim.apply_transform(mut delta, rest, key.index.to_i32(), v) {
+                    .Ok(applied) => {
+                        if applied {
+                            changed = true
+                        }
+                    }
+                    .Err(_) => return .None
+                }
+            }
+            ei += 1u64
+        }
+    }
+    t.location = t.location.add(delta.location)
+    t.scale = t.scale.mul(delta.scale)
+    delta.location = math.Vec3.ZERO
+    delta.scale = math.Vec3.ONE
+    let m = match ba_core.anim.Transform.matrix(t) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let dm = match ba_core.anim.Transform.matrix(delta) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let product = math.Mat4.mul(dm, m)
+    let local = math.Mat4 {
+        x_axis: product.x_axis
+        y_axis: product.y_axis
+        z_axis: product.z_axis
+        w_axis: m.w_axis
+    }
+    let inv = raw.floats16("parentinv")
+    let inv_nonzero = false
+    let ii = 0u64
+    while ii < 16u64 {
+        if inv[ii] != 0.0f32 {
+            inv_nonzero = true
+        }
+        ii += 1u64
+    }
+    let out = local
+    if o.parent is .Some(_) && inv_nonzero {
+        out = math.Mat4.mul(ba_core.mat4_from_cols16(inv), local)
+    }
+    return .Some((out, changed))
+}
+
+priv fn local_matrix_dscale(raw: ba_blend.Value) -> math.Vec3 {
+    if raw.field("dscale") is .Some(_) {
+        return ba_core.v3_arr(raw.floats3("dscale"))
+    }
+    return math.Vec3.ONE
+}
+
+priv fn local(raw: ba_blend.Value, o: ba_blend.Object, values: ba_core.anim.Values) -> Option<math.Mat4> {
+    match local_matrix(raw, o, true, values) {
+        .Some(pair) => {
+            if pair.1 {
+                return .Some(pair.0)
+            }
+        }
+        .None => {}
+    }
+    return .None
+}
+
+/// Sampled `parentinv * BKE_object_to_mat4(ob)` at `frame`, used by bone and
+/// vertex parenting so saved `obmat` poses are never applied twice.
+pub fn parent_local(file: ba_blend.Blend, raw: ba_blend.Value, frame: f32) -> Option<math.Mat4> {
+    let .Some(o) = file.object(raw.old) else {
+        return .None
+    }
+    if ba_core.anim.anim_data(raw) is .Some(data) {
+        if data.action != 0u64 || data.tracks.len() > 0u64 {
+            let actions = file.actions()
+            let stacks = ba_core.anim.stacks(file, actions)
+            match ba_core.anim.evaluate_with(data, actions, frame, ba_core.anim.Values.new(), stacks) {
+                .Ok(values) => {
+                    match local_matrix(raw, o, true, values) {
+                        .Some(pair) => {
+                            let m = pair.0
+                            if math.Mat4.is_finite(m) && std.f32.abs(math.Mat4.determinant(m)) > 1.0e-20f32 {
+                                return .Some(m)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    match local_matrix(raw, o, false, ba_core.anim.Values.new()) {
+        .Some(pair) => {
+            let m = pair.0
+            if math.Mat4.is_finite(m) && std.f32.abs(math.Mat4.determinant(m)) > 1.0e-20f32 {
+                return .Some(m)
+            }
+        }
+        .None => {}
+    }
+    return .None
+}
+
+/// Sample an object's world matrix (including animated parent chain) at each
+/// integer frame in `start_frame..=end_frame`. Returns `None` when neither the
+/// object nor any ancestor carries animation data.
+pub fn object_world_samples(
+    file: ba_blend.Blend,
+    old: u64,
+    start_frame: i32,
+    end_frame: i32,
+    fallback: math.Mat4,
+) -> Option<Vec<math.Mat4>> {
+    let chain = Vec.new<(ba_blend.Value, ba_blend.Object, Option<ba_blend.AnimData>)>()
+    let cur0 = old
+    let cur = cur0
+    let any_anim = false
+    let seen = Set.new<u64>()
+    while cur != 0u64 {
+        if !seen.insert(cur) {
+            break
+        }
+        let raw = match file.get(cur) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let obj = match file.object(cur) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let adt_opt = ba_core.anim.anim_data(raw)
+        let adt: Option<ba_blend.AnimData> = .None
+        match adt_opt {
+            .Some(d) => {
+                if d.action != 0u64 || d.tracks.len() > 0u64 {
+                    adt = .Some(d)
+                }
+            }
+            .None => {}
+        }
+        if adt is .Some(_) {
+            any_anim = true
+        }
+        let parent: u64 = 0u64
+        if obj.parent is .Some(p) {
+            parent = p
+        }
+        chain.push((raw, obj, adt))
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+    if !any_anim || chain.len() == 0u64 {
+        return .None
+    }
+    chain.reverse()
+    let actions = file.actions()
+    let stacks = ba_core.anim.stacks(file, actions)
+    let empty = ba_core.anim.Values.new()
+    let end_i = end_frame.to_i64()
+    let start_i = start_frame.to_i64()
+    let span: i64 = (end_i - start_i) + 1i64
+    let count: u64 = if span > 0i64 { span.to_u64() } else { 0u64 }
+    let out = Vec.with_capacity<math.Mat4>(count)
+    let f: i64 = start_i
+    while f <= end_i {
+        let frame = f.to_f32()
+        let world0 = math.Mat4.IDENTITY
+        let world = world0
+        let ok = true
+        let ci = 0u64
+        while ci < chain.len() {
+            let entry = chain[ci]
+            let mat_opt: Option<math.Mat4> = .None
+            if entry.2 is .Some(data) {
+                match ba_core.anim.evaluate_with(data, actions, frame, empty, stacks) {
+                    .Ok(values) => {
+                        match local_matrix(entry.0, entry.1, true, values) {
+                            .Some(pair) => mat_opt = .Some(pair.0)
+                            .None => {}
+                        }
+                    }
+                    .Err(_) => {
+                        match local_matrix(entry.0, entry.1, false, ba_core.anim.Values.new()) {
+                            .Some(pair) => mat_opt = .Some(pair.0)
+                            .None => {}
+                        }
+                    }
+                }
+            } else {
+                match local_matrix(entry.0, entry.1, false, ba_core.anim.Values.new()) {
+                    .Some(pair) => mat_opt = .Some(pair.0)
+                    .None => {}
+                }
+            }
+            if mat_opt is .Some(m) {
+                if math.Mat4.is_finite(m) {
+                    world = math.Mat4.mul(world, m)
+                } else {
+                    ok = false
+                    break
+                }
+            } else {
+                ok = false
+                break
+            }
+            ci += 1u64
+        }
+        if ok && math.Mat4.is_finite(world) {
+            out.push(world)
+        } else {
+            out.push(fallback)
+        }
+        f += 1i64
+    }
+    return .Some(out)
+}
+
+pub fn eval_owner_channels(
+    file: ba_blend.Blend,
+    owner: ba_blend.Value,
+    frame: f32,
+) -> Option<(ba_core.anim.Values, ba_core.anim.Values)> needs { ba_core.CoreOs } {
+    return eval_owner_channels_with_actions(file, owner, frame, .None)
+}
+
+pub fn eval_owner_channels_with_actions(
+    file: ba_blend.Blend,
+    owner: ba_blend.Value,
+    frame: f32,
+    cached_actions: Option<([ba_blend.Action], ba_core.anim.Stacks)>,
+) -> Option<(ba_core.anim.Values, ba_core.anim.Values)> needs { ba_core.CoreOs } {
+    let .Some(adt) = owner.follow("adt") else {
+        return .None
+    }
+    let action_vals = ba_core.anim.Values.new()
+    if ba_core.anim.anim_data(owner) is .Some(data) {
+        if data.action != 0u64 || data.tracks.len() > 0u64 {
+            if cached_actions is .Some(pair) {
+                match ba_core.anim.evaluate_with(data, pair.0, frame, ba_core.anim.Values.new(), pair.1) {
+                    .Ok(sampled) => action_vals = sampled
+                    .Err(_) => {}
+                }
+            } else {
+                let pair = anim_file_actions(file)
+                match ba_core.anim.evaluate_with(data, pair.0, frame, ba_core.anim.Values.new(), pair.1) {
+                    .Ok(sampled) => action_vals = sampled
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    let driver_vals = ba_core.anim.Values.new()
+    if adt.ptr("drivers.first") != 0u64 {
+        match ba_core.anim.Drivers.read_at(owner, frame) {
+            .Ok(drivers) => {
+                let driven = action_vals.clone()
+                let eval_res = drivers.evaluate(frame, mut driven)
+                match eval_res {
+                    .Ok(_) => {
+                        let channels = drivers.driven_channels()
+                        let ci = 0u64
+                        while ci < channels.len() {
+                            let key = ba_core.anim.ChannelKey.new(channels[ci].0.clone(), channels[ci].1.to_u32())
+                            match driven.get(key) {
+                                .Some(val) => driver_vals.insert(move key, val)
+                                .None => {}
+                            }
+                            ci += 1u64
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    return .Some((action_vals, driver_vals))
+}
+
+priv fn anim_file_actions(file: ba_blend.Blend) -> (Vec<ba_blend.Action>, ba_core.anim.Stacks) {
+    let actions = file.actions()
+    let stacks = ba_core.anim.stacks(file, actions)
+    return (actions, stacks)
+}
+
+priv fn anim_apply_node_values(mut tree: ba_blend.NodeTree, values: ba_core.anim.Values) {
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let property = key.path
+        let index = key.index.to_i32()
+        let value = entry.1
+        let _ = ba_core.anim.apply_node_tree(mut tree, property, index, value)
+    }
+}
+
+pub fn sample_node_tree(
+    file: ba_blend.Blend,
+    tree_val: ba_blend.Value,
+    frame: f32,
+    mut tree: ba_blend.NodeTree,
+) needs { ba_core.CoreOs } {
+    sample_node_tree_with_actions(file, tree_val, frame, mut tree, .None)
+}
+
+pub fn sample_node_tree_with_actions(
+    file: ba_blend.Blend,
+    tree_val: ba_blend.Value,
+    frame: f32,
+    mut tree: ba_blend.NodeTree,
+    cached_actions: Option<([ba_blend.Action], ba_core.anim.Stacks)>,
+) needs { ba_core.CoreOs } {
+    match eval_owner_channels_with_actions(file, tree_val, frame, cached_actions) {
+        .Some(pair) => {
+            anim_apply_node_values(mut tree, pair.0)
+            anim_apply_node_values(mut tree, pair.1)
+        }
+        .None => {}
+    }
+}
+
+priv fn anim_apply_material_values(mut mat: ba_blend.Material, values: ba_core.anim.Values) {
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let property = key.path
+        let index = key.index.to_i32()
+        let value = entry.1
+        let _ = ba_core.anim.apply_material(mut mat, property, index, value)
+    }
+}
+
+pub fn sample_material(
+    file: ba_blend.Blend,
+    mat_val: ba_blend.Value,
+    frame: f32,
+    mut mat: ba_blend.Material,
+) needs { ba_core.CoreOs } {
+    sample_material_with_actions(file, mat_val, frame, mut mat, .None)
+}
+
+pub fn sample_material_with_actions(
+    file: ba_blend.Blend,
+    mat_val: ba_blend.Value,
+    frame: f32,
+    mut mat: ba_blend.Material,
+    cached_actions: Option<([ba_blend.Action], ba_core.anim.Stacks)>,
+) needs { ba_core.CoreOs } {
+    match eval_owner_channels_with_actions(file, mat_val, frame, cached_actions) {
+        .Some(pair) => {
+            anim_apply_material_values(mut mat, pair.0)
+            anim_apply_material_values(mut mat, pair.1)
+        }
+        .None => {}
+    }
+    if mat_val.follow("nodetree") is .Some(tree_val) {
+        if tree_val.ty_eq("bNodeTree") {
+            let tree_opt = mat.node_tree.clone()
+            match tree_opt {
+                .Some(tree) => {
+                    sample_node_tree_with_actions(file, tree_val, frame, mut tree, cached_actions)
+                    mat.node_tree = .Some(tree)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+pub fn sample(
+    file: ba_blend.Blend,
+    mut objects: [ba_blend.Object],
+    frame: f32,
+) -> Influences needs { ba_core.CoreOs } {
+    return sample_with_actions(file, mut objects, frame, .None)
+}
+
+pub fn sample_with_actions(
+    file: ba_blend.Blend,
+    mut objects: [ba_blend.Object],
+    frame: f32,
+    cached_actions: Option<([ba_blend.Action], ba_core.anim.Stacks)>,
+) -> Influences needs { ba_core.CoreOs } {
+    let influences = sample_actions(file, mut objects, frame, cached_actions)
+    if file.evaluation == ba_blend.InstanceMode.Viewport {
+        let oi = 0u64
+        while oi < objects.len() {
+            viewport_stack(mut objects[oi])
+            oi += 1u64
+        }
+    }
+    ba_core.blend_bridge.nonmesh.prepare(file, mut objects)
+    ba_core.blend_bridge.surface_geometry.bind(file, mut objects)
+    ba_core.blend_bridge.layer_geometry.apply(file, mut objects)
+    return influences
+}
+
+// Bind the selected graph once on the sampled copy. This must happen
+// before mesh-user keys, armature groups and modifier budgets are assigned.
+// Particle paths are a separate component in the viewport mesh domain.
+pub fn viewport_stack(mut object: ba_blend.Object) {
+    object.visibility.hide_render = object.hide_viewport
+    object.visible = !object.hide_viewport
+    let mi = 0u64
+    while mi < object.modifiers.len() {
+        let show_viewport = object.modifiers[mi].show_viewport
+        let is_particle = object.modifiers[mi].kind == "PARTICLE_SYSTEM"
+        let is_subsurf = object.modifiers[mi].kind == "SUBSURF"
+        object.modifiers[mi].show_render = show_viewport && !is_particle
+        if is_subsurf {
+            let levels = object.modifiers[mi].levels
+            let clear_render = match levels {
+                .Some(lv) => lv == 0u32
+                .None => false
+            }
+            object.modifiers[mi].render_levels = levels
+            if clear_render {
+                object.modifiers[mi].show_render = false
+            }
+        }
+        mi += 1u64
+    }
+}
+
+pub fn sample_actions(
+    file: ba_blend.Blend,
+    mut objects: [ba_blend.Object],
+    frame: f32,
+    cached_actions: Option<([ba_blend.Action], ba_core.anim.Stacks)>,
+) -> Influences needs { ba_core.CoreOs } {
+    let influences = Influences.new()
+    let owned_actions: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)> = .None
+    let animated = Map.new<u64, math.Mat4>()
+    let oi = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        if file.get(o.old) is .Some(raw) {
+            let has_drivers = false
+            if raw.follow("adt") is .Some(adt) {
+                if adt.ptr("drivers.first") != 0u64 {
+                    has_drivers = true
+                }
+            }
+            let data = ba_core.anim.anim_data(raw)
+            let has_action = false
+            if data is .Some(d) {
+                if d.action != 0u64 || d.tracks.len() > 0u64 {
+                    has_action = true
+                }
+            }
+            if has_action || has_drivers {
+                let values = ba_core.anim.Values.new()
+                if has_action {
+                    if data is .Some(d) {
+                        if cached_actions is .Some(pair) {
+                            match ba_core.anim.evaluate_with(d, pair.0, frame, ba_core.anim.Values.new(), pair.1) {
+                                .Ok(sampled) => values = sampled
+                                .Err(_) => {}
+                            }
+                        } else {
+                            if owned_actions is .None {
+                                let actions = file.actions()
+                                let stacks = ba_core.anim.stacks(file, actions)
+                                owned_actions = .Some((actions, stacks))
+                            }
+                            if owned_actions is .Some(pair) {
+                                match ba_core.anim.evaluate_with(d, pair.0, frame, ba_core.anim.Values.new(), pair.1) {
+                                    .Ok(sampled) => values = sampled
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_drivers {
+                    match ba_core.anim.Drivers.read_at(raw, frame) {
+                        .Ok(drivers) => {
+                            let driven = values.clone()
+                            let eval_res = drivers.evaluate(frame, mut driven)
+                            match eval_res {
+                                .Ok(_) => {
+                                    values = driven
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                if values.len() > 0u64 {
+                    if raw.ptr("constraints.first") != 0u64 {
+                        let entries = values.entries_cloned()
+                        let ei = 0u64
+                        while ei < entries.len() {
+                            let key = entries[ei].0.clone()
+                            let value = entries[ei].1
+                            let index = key.index.to_i32()
+                            if index == 0i32 || index == -1i32 {
+                                if constraint_influence_name(key.path) is .Some(name) {
+                                    influences.insert(o.old, name, value)
+                                }
+                            }
+                            ei += 1u64
+                        }
+                    }
+                    if local(raw, o, values) is .Some(m) {
+                        if math.Mat4.is_finite(m) {
+                            animated.insert(o.old, m)
+                        }
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+    if animated.len() == 0u64 {
+        return influences
+    }
+    // Walk parent before child, skipping cycles. Descendants without an
+    // action inherit just the parent's change of world space.
+    let children = Map.new<u64, Vec<u64>>()
+    let stack = Vec.new<(u64, math.Mat4, Option<math.Mat4>)>()
+    let wi = 0u64
+    while wi < objects.len() {
+        let o = objects[wi]
+        if o.parent is .Some(parent) {
+            let existing = children.get_cloned(parent)
+            match existing {
+                .Some(list) => {
+                    list.push(wi)
+                    children.insert(parent, move list)
+                }
+                .None => {
+                    let list = Vec.new<u64>()
+                    list.push(wi)
+                    children.insert(parent, move list)
+                }
+            }
+        } else {
+            stack.push((wi, math.Mat4.IDENTITY, Option<math.Mat4>.None))
+        }
+        wi += 1u64
+    }
+    while stack.len() > 0u64 {
+        let popped = stack.try_pop()
+        let item = match popped {
+            .Some(v) => v
+            .None => break
+        }
+        let index = item.0
+        let parent = item.1
+        let change = item.2
+        let old = ba_core.mat4_from_cols_arr(objects[index].matrix_world)
+        let animated_opt = animated.get_cloned(objects[index].old)
+        let pose0: math.Mat4 = old
+        if animated_opt is .Some(local_m) {
+            pose0 = math.Mat4.mul(parent, local_m)
+        } else if change is .Some(delta) {
+            pose0 = math.Mat4.mul(delta, old)
+        }
+        let pose = if math.Mat4.is_finite(pose0) { pose0 } else { old }
+        objects[index].matrix_world = ba_core.mat4_to_cols_arr(pose)
+        let old_for_children = objects[index].old
+        let children_opt = children.remove(old_for_children)
+        if children_opt is .Some(indices) {
+            let change_opt: Option<math.Mat4> = .None
+            if pose != old && std.f32.abs(math.Mat4.determinant(old)) > 1.0e-20f32 {
+                match math.Mat4.try_inverse(old) {
+                    .Some(inv) => change_opt = .Some(math.Mat4.mul(pose, inv))
+                    .None => {}
+                }
+            }
+            let ii = 0u64
+            while ii < indices.len() {
+                stack.push((indices[ii], pose, change_opt))
+                ii += 1u64
+            }
+        }
+    }
+    return influences
+}

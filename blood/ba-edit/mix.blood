@@ -1,0 +1,3344 @@
+namespace ba_edit.mix
+
+// Sample-exact stereo 48 kHz block mixer: inserts -> gain/automation -> fades ->
+// voice-keyed duck -> explicit duck ranges -> hard mute -> constant-power pan -> sum.
+// Carrying MixState makes block splits bit-identical; inactive stems drop their state.
+
+pub const SAMPLE_RATE: u32 = 48000u32
+
+priv const mx_SR: f64 = 48000.0f64
+priv const mx_SNAP: f64 = 1.0e-9f64
+priv const mx_SQRT2: f64 = 1.4142135623730951f64
+priv const mx_FRAC_PI_4: f64 = 0.7853981633974483f64
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Dialogue,
+    Music,
+    Sfx,
+    Ambience,
+}
+
+pub fn Role.default() -> Role {
+    Role.Dialogue
+}
+
+pub fn Role.to_json(r: Role) -> std.json.Value {
+    match r {
+        .Dialogue => ba_edit.j_str("dialogue"),
+        .Music => ba_edit.j_str("music"),
+        .Sfx => ba_edit.j_str("sfx"),
+        .Ambience => ba_edit.j_str("ambience"),
+    }
+}
+
+pub fn Role.from_json(v: std.json.Value) -> Role fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    if s == "dialogue" {
+        Role.Dialogue
+    } else if s == "music" {
+        Role.Music
+    } else if s == "sfx" {
+        Role.Sfx
+    } else if s == "ambience" {
+        Role.Ambience
+    } else {
+        fail ba_edit.err("unknown variant `${s}`, expected one of `dialogue`, `music`, `sfx`, `ambience`")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fade {
+    Linear,
+    Exponential,
+}
+
+pub fn Fade.default() -> Fade {
+    Fade.Linear
+}
+
+pub fn Fade.to_json(f: Fade) -> std.json.Value {
+    match f {
+        .Linear => ba_edit.j_str("linear"),
+        .Exponential => ba_edit.j_str("exponential"),
+    }
+}
+
+pub fn Fade.from_json(v: std.json.Value) -> Fade fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    if s == "linear" {
+        Fade.Linear
+    } else if s == "exponential" {
+        Fade.Exponential
+    } else {
+        fail ba_edit.err("unknown variant `${s}`, expected one of `linear`, `exponential`")
+    }
+}
+
+@derive(Copy)
+pub struct DuckRange {
+    pub at: [u64; 2]
+    pub duck_db: f32
+}
+
+pub fn DuckRange.to_json(r: DuckRange) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("at", mx_u64_pair_to_json(r.at)))
+    pairs.push(("duck_db", ba_edit.j_f32(r.duck_db)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn DuckRange.from_json(v: std.json.Value) -> DuckRange fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["at", "duck_db"], "duck_range")?
+    let at = mx_u64_pair_from_json(ba_edit.j_req(v, "at")?)?
+    let duck_db = ba_edit.j_req_f32(v, "duck_db")?
+    DuckRange { at: at, duck_db: duck_db }
+}
+
+@derive(Copy)
+pub struct Knot {
+    pub at: u64
+    pub value: f32
+}
+
+pub fn Knot.default() -> Knot {
+    Knot { at: 0u64, value: 0.0f32 }
+}
+
+pub fn Knot.to_json(k: Knot) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("at", ba_edit.j_u64(k.at)))
+    pairs.push(("value", ba_edit.j_f32(k.value)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Knot.from_json(v: std.json.Value) -> Knot fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["at", "value"], "knot")?
+    let at = mx_u64_or(v, "at", 0u64)?
+    let value = mx_f32_or(v, "value", 0.0f32)?
+    Knot { at: at, value: value }
+}
+
+pub struct Automation {
+    pub gain: Vec<Knot>
+    pub pan: Vec<Knot>
+}
+
+pub fn Automation.default() -> Automation {
+    Automation { gain: Vec.new<Knot>(), pan: Vec.new<Knot>() }
+}
+
+pub fn Automation.to_json(a: Automation) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("gain", mx_knot_vec_to_json(a.gain)))
+    pairs.push(("pan", mx_knot_vec_to_json(a.pan)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Automation.from_json(v: std.json.Value) -> Automation fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["gain", "pan"], "automation")?
+    let gain = mx_knot_vec_from_json_field(v, "gain")?
+    let pan = mx_knot_vec_from_json_field(v, "pan")?
+    Automation { gain: gain, pan: pan }
+}
+
+pub struct Duck {
+    pub key: str
+    pub duck_db: Option<f32>
+    pub attack_ms: Option<u32>
+    pub release_ms: Option<u32>
+    pub hold_ms: Option<u32>
+    pub headroom_db: Option<f32>
+    pub depth_db: f32
+    pub threshold_db: f32
+    pub attack: u32
+    pub release: u32
+}
+
+pub fn Duck.default() -> Duck {
+    Duck {
+        key: "",
+        duck_db: .None,
+        attack_ms: .None,
+        release_ms: .None,
+        hold_ms: .None,
+        headroom_db: .None,
+        depth_db: 6.0f32,
+        threshold_db: -30.0f32,
+        attack: 960u32,
+        release: 24000u32,
+    }
+}
+
+pub fn Duck.to_json(d: Duck) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(10u64)
+    pairs.push(("key", ba_edit.j_str(d.key)))
+    if d.duck_db is .Some(v) {
+        pairs.push(("duck_db", ba_edit.j_f32(v)))
+    }
+    if d.attack_ms is .Some(v) {
+        pairs.push(("attack_ms", ba_edit.j_u32(v)))
+    }
+    if d.release_ms is .Some(v) {
+        pairs.push(("release_ms", ba_edit.j_u32(v)))
+    }
+    if d.hold_ms is .Some(v) {
+        pairs.push(("hold_ms", ba_edit.j_u32(v)))
+    }
+    if d.headroom_db is .Some(v) {
+        pairs.push(("headroom_db", ba_edit.j_f32(v)))
+    }
+    pairs.push(("depth_db", ba_edit.j_f32(d.depth_db)))
+    pairs.push(("threshold_db", ba_edit.j_f32(d.threshold_db)))
+    pairs.push(("attack", ba_edit.j_u32(d.attack)))
+    pairs.push(("release", ba_edit.j_u32(d.release)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Duck.from_json(v: std.json.Value) -> Duck fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "key",
+            "duck_db",
+            "attack_ms",
+            "release_ms",
+            "hold_ms",
+            "headroom_db",
+            "depth_db",
+            "threshold_db",
+            "attack",
+            "release"
+        ],
+        "duck"
+    )?
+    let key = mx_str_or(v, "key", "")?
+    let duck_db = ba_edit.j_opt_f32(v, "duck_db")?
+    let attack_ms = ba_edit.j_opt_u32(v, "attack_ms")?
+    let release_ms = ba_edit.j_opt_u32(v, "release_ms")?
+    let hold_ms = ba_edit.j_opt_u32(v, "hold_ms")?
+    let headroom_db = ba_edit.j_opt_f32(v, "headroom_db")?
+    let depth_db = mx_f32_or(v, "depth_db", 6.0f32)?
+    let threshold_db = mx_f32_or(v, "threshold_db", -30.0f32)?
+    let attack = mx_u32_or(v, "attack", 960u32)?
+    let release = mx_u32_or(v, "release", 24000u32)?
+    Duck {
+        key: key,
+        duck_db: duck_db,
+        attack_ms: attack_ms,
+        release_ms: release_ms,
+        hold_ms: hold_ms,
+        headroom_db: headroom_db,
+        depth_db: depth_db,
+        threshold_db: threshold_db,
+        attack: attack,
+        release: release,
+    }
+}
+
+@derive(Copy)
+pub struct Doppler {
+    pub apex: i64
+    pub speed: f32
+    pub closest: f32
+    pub sound_speed: f32
+}
+
+pub fn Doppler.default() -> Doppler {
+    Doppler { apex: 0i64, speed: 0.0f32, closest: 1.0f32, sound_speed: 343.0f32 }
+}
+
+pub fn Doppler.to_json(d: Doppler) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("apex", ba_edit.j_i64(d.apex)))
+    pairs.push(("speed", ba_edit.j_f32(d.speed)))
+    pairs.push(("closest", ba_edit.j_f32(d.closest)))
+    pairs.push(("sound_speed", ba_edit.j_f32(d.sound_speed)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Doppler.from_json(v: std.json.Value) -> Doppler fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["apex", "speed", "closest", "sound_speed"], "doppler")?
+    let apex = mx_i64_or(v, "apex", 0i64)?
+    let speed = mx_f32_or(v, "speed", 0.0f32)?
+    let closest = mx_f32_or(v, "closest", 1.0f32)?
+    let sound_speed = mx_f32_or(v, "sound_speed", 343.0f32)?
+    Doppler { apex: apex, speed: speed, closest: closest, sound_speed: sound_speed }
+}
+
+pub struct Stem {
+    pub id: str
+    pub role: Role
+    pub source: str
+    pub media: Option<str>
+    pub sha256: str
+    pub at: i64
+    pub source_in: u64
+    pub samples: u64
+    pub gain_db: f32
+    pub fade_in_ms: u32
+    pub fade_out_ms: u32
+    pub fade_curve: Fade
+    pub silence: Vec<[u64; 2]>
+    pub duck_ranges: Vec<DuckRange>
+    pub fx: Vec<ba_edit.dsp.Fx>
+    pub gain_ratio: [u32; 2]
+    pub fade_in: u32
+    pub fade_out: u32
+    pub duck: Option<Duck>
+    pub doppler: Option<Doppler>
+    pub pan: f32
+    pub automation: Automation
+}
+
+pub fn Stem.default() -> Stem {
+    Stem {
+        id: "",
+        role: .Dialogue,
+        source: "",
+        media: .None,
+        sha256: "",
+        at: 0i64,
+        source_in: 0u64,
+        samples: 0u64,
+        gain_db: 0.0f32,
+        fade_in_ms: 0u32,
+        fade_out_ms: 0u32,
+        fade_curve: .Linear,
+        silence: Vec.new<[u64; 2]>(),
+        duck_ranges: Vec.new<DuckRange>(),
+        fx: Vec.new<ba_edit.dsp.Fx>(),
+        gain_ratio: [1u32, 1u32],
+        fade_in: 0u32,
+        fade_out: 0u32,
+        duck: .None,
+        doppler: .None,
+        pan: 0.0f32,
+        automation: Automation.default(),
+    }
+}
+
+pub fn Stem.to_json(s: Stem) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(22u64)
+    pairs.push(("id", ba_edit.j_str(s.id)))
+    pairs.push(("role", Role.to_json(s.role)))
+    pairs.push(("source", ba_edit.j_str(s.source)))
+    if s.media is .Some(v) {
+        pairs.push(("media", ba_edit.j_str(v)))
+    } else {
+        pairs.push(("media", ba_edit.j_null()))
+    }
+    pairs.push(("sha256", ba_edit.j_str(s.sha256)))
+    pairs.push(("at", ba_edit.j_i64(s.at)))
+    pairs.push(("source_in", ba_edit.j_u64(s.source_in)))
+    pairs.push(("samples", ba_edit.j_u64(s.samples)))
+    if s.gain_db != 0.0f32 {
+        pairs.push(("gain_db", ba_edit.j_f32(s.gain_db)))
+    }
+    if s.fade_in_ms != 0u32 {
+        pairs.push(("fade_in_ms", ba_edit.j_u32(s.fade_in_ms)))
+    }
+    if s.fade_out_ms != 0u32 {
+        pairs.push(("fade_out_ms", ba_edit.j_u32(s.fade_out_ms)))
+    }
+    if s.fade_curve is .Exponential {
+        pairs.push(("fade_curve", Fade.to_json(s.fade_curve)))
+    }
+    if !s.silence.is_empty() {
+        pairs.push(("silence", mx_u64_pairs_to_json(s.silence)))
+    }
+    if !s.duck_ranges.is_empty() {
+        pairs.push(("duck_ranges", mx_duck_range_vec_to_json(s.duck_ranges)))
+    }
+    if !s.fx.is_empty() {
+        pairs.push(("fx", mx_fx_vec_to_json(s.fx)))
+    }
+    pairs.push(("gain_ratio", ba_edit.j_u32_pair(s.gain_ratio)))
+    pairs.push(("fade_in", ba_edit.j_u32(s.fade_in)))
+    pairs.push(("fade_out", ba_edit.j_u32(s.fade_out)))
+    if s.duck is .Some(d) {
+        pairs.push(("duck", Duck.to_json(d)))
+    } else {
+        pairs.push(("duck", ba_edit.j_null()))
+    }
+    if s.doppler is .Some(d) {
+        pairs.push(("doppler", Doppler.to_json(d)))
+    } else {
+        pairs.push(("doppler", ba_edit.j_null()))
+    }
+    pairs.push(("pan", ba_edit.j_f32(s.pan)))
+    pairs.push(("automation", Automation.to_json(s.automation)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Stem.from_json(v: std.json.Value) -> Stem fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "id",
+            "role",
+            "source",
+            "media",
+            "sha256",
+            "at",
+            "source_in",
+            "samples",
+            "gain_db",
+            "fade_in_ms",
+            "fade_out_ms",
+            "fade_curve",
+            "silence",
+            "duck_ranges",
+            "fx",
+            "gain_ratio",
+            "fade_in",
+            "fade_out",
+            "duck",
+            "doppler",
+            "pan",
+            "automation"
+        ],
+        "stem"
+    )?
+    let id = mx_str_or(v, "id", "")?
+    let role = mx_role_or(v, "role")?
+    let source = mx_str_or(v, "source", "")?
+    let media = ba_edit.j_opt_str(v, "media")?
+    let sha256 = mx_str_or(v, "sha256", "")?
+    let at = mx_i64_or(v, "at", 0i64)?
+    let source_in = mx_u64_or(v, "source_in", 0u64)?
+    let samples = mx_u64_or(v, "samples", 0u64)?
+    let gain_db = mx_f32_or(v, "gain_db", 0.0f32)?
+    let fade_in_ms = mx_u32_or(v, "fade_in_ms", 0u32)?
+    let fade_out_ms = mx_u32_or(v, "fade_out_ms", 0u32)?
+    let fade_curve = mx_fade_or(v, "fade_curve")?
+    let silence = mx_u64_pairs_field(v, "silence")?
+    let duck_ranges = mx_duck_range_vec_field(v, "duck_ranges")?
+    let fx = mx_fx_vec_field(v, "fx")?
+    let gain_ratio = if ba_edit.j_get(v, "gain_ratio") is .Some(x) {
+        ba_edit.j_as_u32_pair(x)?
+    } else {
+        [1u32, 1u32]
+    }
+    let fade_in = mx_u32_or(v, "fade_in", 0u32)?
+    let fade_out = mx_u32_or(v, "fade_out", 0u32)?
+    let duck = mx_opt_duck(v, "duck")?
+    let doppler = mx_opt_doppler(v, "doppler")?
+    let pan = mx_f32_or(v, "pan", 0.0f32)?
+    let automation = if ba_edit.j_get(v, "automation") is .Some(x) {
+        Automation.from_json(x)?
+    } else {
+        Automation.default()
+    }
+    Stem {
+        id: id,
+        role: role,
+        source: source,
+        media: media,
+        sha256: sha256,
+        at: at,
+        source_in: source_in,
+        samples: samples,
+        gain_db: gain_db,
+        fade_in_ms: fade_in_ms,
+        fade_out_ms: fade_out_ms,
+        fade_curve: fade_curve,
+        silence: silence,
+        duck_ranges: duck_ranges,
+        fx: fx,
+        gain_ratio: gain_ratio,
+        fade_in: fade_in,
+        fade_out: fade_out,
+        duck: duck,
+        doppler: doppler,
+        pan: pan,
+        automation: automation,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Detector {
+    pub held: u32
+    pub engaged: bool
+    pub key_peak: u64
+    pub bed_peak: u64
+}
+
+pub fn Detector.default() -> Detector {
+    Detector { held: 0u32, engaged: false, key_peak: 0u64, bed_peak: 0u64 }
+}
+
+pub fn Detector.to_json(d: Detector) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("held", ba_edit.j_u32(d.held)))
+    pairs.push(("engaged", ba_edit.j_bool(d.engaged)))
+    pairs.push(("key_peak", ba_edit.j_u64(d.key_peak)))
+    pairs.push(("bed_peak", ba_edit.j_u64(d.bed_peak)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Detector.from_json(v: std.json.Value) -> Detector fails { ba_edit.Error } {
+    let held = ba_edit.j_req_u32(v, "held")?
+    let engaged = ba_edit.j_req_bool(v, "engaged")?
+    let key_peak = ba_edit.j_req_u64(v, "key_peak")?
+    let bed_peak = ba_edit.j_req_u64(v, "bed_peak")?
+    Detector { held: held, engaged: engaged, key_peak: key_peak, bed_peak: bed_peak }
+}
+
+pub struct MixState {
+    pub duck: Map<str, f64>
+    pub detectors: Map<str, Detector>
+    pub fx: Map<str, ba_edit.dsp.Chain>
+}
+
+pub fn MixState.default() -> MixState {
+    MixState {
+        duck: Map.new<str, f64>(),
+        detectors: Map.new<str, Detector>(),
+        fx: Map.new<str, ba_edit.dsp.Chain>(),
+    }
+}
+
+pub fn MixState.to_json(s: MixState) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("duck", mx_f64_map_to_json(s.duck)))
+    pairs.push(("detectors", mx_detector_map_to_json(s.detectors)))
+    if !s.fx.is_empty() {
+        pairs.push(("fx", mx_chain_map_to_json(s.fx)))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn MixState.from_json(v: std.json.Value) -> MixState fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["duck", "detectors", "fx"], "mix_state")?
+    let duck = if ba_edit.j_get(v, "duck") is .Some(x) {
+        mx_f64_map_from_json(x)?
+    } else {
+        Map.new<str, f64>()
+    }
+    let detectors = if ba_edit.j_get(v, "detectors") is .Some(x) {
+        mx_detector_map_from_json(x)?
+    } else {
+        Map.new<str, Detector>()
+    }
+    let fx = if ba_edit.j_get(v, "fx") is .Some(x) {
+        mx_chain_map_from_json(x)?
+    } else {
+        Map.new<str, ba_edit.dsp.Chain>()
+    }
+    MixState { duck: duck, detectors: detectors, fx: fx }
+}
+
+pub fn MixState.retain(mut s: MixState, order: [Stem]) {
+    s.duck.retain({ id, _ => match mx_order_find(order, id) {
+        .Some(i) => order[i].duck.is_some(),
+        .None => false,
+    } })
+    let duck_ids = Set.new<str>()
+    for id in s.duck.keys_view() {
+        duck_ids.insert(id.clone())
+    }
+    s.detectors.retain({ id, _ => duck_ids.contains(id.clone()) })
+    s.fx.retain({ id, _ => match mx_order_find(order, id) {
+        .Some(i) => !order[i].fx.is_empty(),
+        .None => false,
+    } })
+}
+
+pub struct MixBlock {
+    pub pcm: Vec<f32>
+    pub max_duck_db: f32
+    pub duck_events: u64
+}
+
+pub fn MixBlock.default() -> MixBlock {
+    MixBlock { pcm: Vec.new<f32>(), max_duck_db: 0.0f32, duck_events: 0u64 }
+}
+
+pub fn MixBlock.to_json(b: MixBlock) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("pcm", mx_f32_vec_to_json(b.pcm)))
+    pairs.push(("max_duck_db", ba_edit.j_f32(b.max_duck_db)))
+    pairs.push(("duck_events", ba_edit.j_u64(b.duck_events)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn MixBlock.from_json(v: std.json.Value) -> MixBlock fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["pcm", "max_duck_db", "duck_events"], "mix_block")?
+    let pcm = if ba_edit.j_get(v, "pcm") is .Some(x) {
+        mx_f32_vec_from_json(x)?
+    } else {
+        Vec.new<f32>()
+    }
+    let max_duck_db = mx_f32_or(v, "max_duck_db", 0.0f32)?
+    let duck_events = mx_u64_or(v, "duck_events", 0u64)?
+    MixBlock { pcm: pcm, max_duck_db: max_duck_db, duck_events: duck_events }
+}
+
+pub struct Keys {
+    priv start: u64
+    priv all: Vec<[f64; 2]>
+    priv named: Map<str, (u64, Vec<[f64; 2]>)>
+}
+
+pub fn Keys.default() -> Keys {
+    Keys { start: 0u64, all: Vec.new<[f64; 2]>(), named: Map.new<str, (u64, Vec<[f64; 2]>)>() }
+}
+
+pub fn Keys.new(
+    order: [Stem],
+    media: Map<str, Vec<f32>>,
+    start: u64,
+    len: u64,
+) -> Keys fails { ba_edit.Error } {
+    let wanted = Set.new<str>()
+    let wi: u64 = 0u64
+    while wi < order.len() {
+        if order[wi].duck is .Some(d) {
+            wanted.insert(d.key.clone())
+        }
+        wi += 1u64
+    }
+    let keys = Keys {
+        start: start,
+        all: Vec.new<[f64; 2]>(),
+        named: Map.new<str, (u64, Vec<[f64; 2]>)>(),
+    }
+    if wanted.len() == 0u64 {
+        return keys
+    }
+    if wanted.contains("") {
+        keys.all = Vec.filled<[f64; 2]>(len, [0.0f64, 0.0f64])
+    }
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let key = order[oi]
+        let named = wanted.contains(key.id.clone())
+        if !mx_is_key(key) || (!named && keys.all.len() == 0u64) {
+            oi += 1u64
+            continue
+        }
+        let buf: [f32] = match media.get_view(key.id.clone()) {
+            .Some(v) => v.view_of(),
+            .None => fail ba_edit.err("missing detector ${mx_debug_str(key.id)}"),
+        }
+        let trim = mx_trim(key)
+        let (from, to) = mx_span(key, start, len)
+        let peaks = if named {
+            Vec.with_capacity<[f64; 2]>(to - from)
+        } else {
+            Vec.new<[f64; 2]>()
+        }
+        let t: u64 = from
+        while t < to {
+            let (l, r) = mx_source_sample(buf, key, t)
+            let level = std.f64.max(std.f64.abs(l), std.f64.abs(r))
+            if named {
+                peaks.push([level, level * trim])
+            }
+            let idx = t - start
+            if idx < keys.all.len() {
+                let cur = keys.all[idx]
+                let raw = std.f64.max(cur[0], level)
+                let post = std.f64.max(cur[1], level * trim)
+                keys.all[idx] = [raw, post]
+            }
+            t += 1u64
+        }
+        if named {
+            keys.named.insert(key.id.clone(), (from, move peaks))
+        }
+        oi += 1u64
+    }
+    keys
+}
+
+pub struct Window {
+    pub start: u64
+    pub len: u64
+    pub end: u64
+    pub keys: view Keys
+}
+
+priv struct mx_DuckState {
+    priv keys: (u64, [[f64; 2]])
+    priv threshold: f64
+    priv depth: f64
+    priv attack: f64
+    priv release: f64
+    priv hold: u32
+    priv headroom: Option<f64>
+    priv gain: f64
+    priv detector: Detector
+}
+
+priv fn mx_DuckState.mx_step(
+    mut d: mx_DuckState,
+    t: u64,
+    bed: f64,
+    events: u64,
+) -> (u64, f64) {
+    let (at, peaks) = d.keys
+    let level: f64 = 0.0f64
+    let peak: f64 = 0.0f64
+    if t >= at {
+        let i = t - at
+        if i < peaks.len() {
+            let p = peaks[i]
+            level = p[0]
+            peak = p[1]
+        }
+    }
+    let hot = level > d.threshold
+    let engaged = hot || d.detector.held > 0u32
+    let ev = events
+    if engaged && !d.detector.engaged {
+        ev += 1u64
+    }
+    d.detector.engaged = engaged
+    d.detector.held = if hot {
+        d.hold
+    } else {
+        d.detector.held.saturating_sub(1u32)
+    }
+    let target: f64 = if engaged { d.depth } else { 1.0f64 }
+    if d.headroom is .Some(margin) {
+        let decay = mx_coef(4800u32)
+        let k_prev = std.f64.from_bits(d.detector.key_peak)
+        let k = if !hot && engaged {
+            k_prev
+        } else {
+            std.f64.max(peak, k_prev * decay)
+        }
+        let b_prev = std.f64.from_bits(d.detector.bed_peak)
+        let b = std.f64.max(bed, b_prev * decay)
+        d.detector.key_peak = std.f64.to_bits(k)
+        d.detector.bed_peak = std.f64.to_bits(b)
+        if engaged && b > 0.0f64 {
+            target = std.f64.min(target, k * margin / b)
+        }
+    }
+    let c = if target < d.gain { d.attack } else { d.release }
+    let next = target + (d.gain - target) * c
+    d.gain = if target >= 1.0f64 && std.f64.abs(next - 1.0f64) <= mx_SNAP {
+        1.0f64
+    } else {
+        next
+    }
+    (ev, d.gain)
+}
+
+pub fn validate(stems: [Stem]) -> () fails { ba_edit.Error } {
+    let by_id = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < stems.len() {
+        let s = stems[i]
+        if s.id.is_empty() || by_id.contains(s.id.clone()) {
+            fail ba_edit.err("stem id")
+        }
+        by_id.insert(s.id.clone(), i)
+        let source_ok = true
+        if s.source.is_empty() || s.sha256.len() != 64u64 {
+            source_ok = false
+        } else {
+            let si: u64 = 0u64
+            while si < 64u64 {
+                if !mx_is_ascii_hexdigit(s.sha256.byte(si)) {
+                    source_ok = false
+                }
+                si += 1u64
+            }
+        }
+        if !source_ok {
+            fail ba_edit.err("stem ${mx_debug_str(s.id)}: source")
+        }
+        let place_ok = true
+        if !(s.samples > 0u64) {
+            place_ok = false
+        }
+        if s.source_in > std.u64.MAX - s.samples {
+            place_ok = false
+        }
+        if s.gain_ratio[1] == 0u32 {
+            place_ok = false
+        } else if !(s.gain_ratio[0].to_f64() / s.gain_ratio[1].to_f64() <= 64.0f64) {
+            place_ok = false
+        }
+        if !(s.gain_db >= -120.0f32 && s.gain_db <= 36.0f32) {
+            place_ok = false
+        }
+        if !(s.fade_in == 0u32 || s.fade_in_ms == 0u32) {
+            place_ok = false
+        }
+        if !(s.fade_out == 0u32 || s.fade_out_ms == 0u32) {
+            place_ok = false
+        }
+        let fade_sum: u64 = s.fade_in.to_u64() + s.fade_out.to_u64()
+            + 48u64 * (s.fade_in_ms.to_u64() + s.fade_out_ms.to_u64())
+        if !(fade_sum <= s.samples) {
+            place_ok = false
+        }
+        if !(std.f32.is_finite(s.pan) && s.pan >= -1.0f32 && s.pan <= 1.0f32) {
+            place_ok = false
+        }
+        if !place_ok {
+            fail ba_edit.err("stem ${mx_debug_str(s.id)}: placement")
+        }
+        let ranges_ok = mx_valid_silence(s.silence)
+        if ranges_ok {
+            ranges_ok = mx_valid_duck_ranges(s.duck_ranges)
+        }
+        if !ranges_ok {
+            fail ba_edit.err("stem ${mx_debug_str(s.id)}: expected sorted non-overlapping [start,end) sample ranges")
+        }
+        let di: u64 = 0u64
+        while di < s.duck_ranges.len() {
+            let db = s.duck_ranges[di].duck_db
+            if !(db >= -120.0f32 && db < 0.0f32) {
+                fail ba_edit.err("stem ${mx_debug_str(s.id)}: expected negative duck_db")
+            }
+            di += 1u64
+        }
+        ba_edit.dsp.validate(s.fx.view_of())?
+        if !mx_automation_ok(s.automation.gain.view_of(), 0.0f32, 64.0f32, s.samples) {
+            fail ba_edit.err("stem ${mx_debug_str(s.id)}: automation")
+        }
+        if !mx_automation_ok(s.automation.pan.view_of(), -1.0f32, 1.0f32, s.samples) {
+            fail ba_edit.err("stem ${mx_debug_str(s.id)}: automation")
+        }
+        if s.duck is .Some(d) {
+            let ok = true
+            if d.duck_db is .Some(db) {
+                if !(db >= -60.0f32 && db < 0.0f32 && d.depth_db == 6.0f32) {
+                    ok = false
+                }
+            }
+            if d.attack_ms is .Some(ms) {
+                if !(ms <= 10000u32 && d.attack == 960u32) {
+                    ok = false
+                }
+            }
+            if d.release_ms is .Some(ms) {
+                if !(ms <= 10000u32 && d.release == 24000u32) {
+                    ok = false
+                }
+            }
+            if d.hold_ms is .Some(ms) {
+                if !(ms <= 10000u32) {
+                    ok = false
+                }
+            }
+            if d.headroom_db is .Some(db) {
+                if !(db >= 0.0f32 && db <= 60.0f32) {
+                    ok = false
+                }
+            }
+            if !(std.f32.is_finite(d.depth_db)
+                && d.depth_db > 0.0f32
+                && d.depth_db <= 60.0f32) {
+                ok = false
+            }
+            if !(std.f32.is_finite(d.threshold_db)
+                && d.threshold_db >= -120.0f32
+                && d.threshold_db <= 0.0f32) {
+                ok = false
+            }
+            if !(d.attack.to_u64() <= 480000u64 && d.release.to_u64() <= 480000u64) {
+                ok = false
+            }
+            if !ok {
+                fail ba_edit.err("stem ${mx_debug_str(s.id)}: duck")
+            }
+        }
+        if s.doppler is .Some(d) {
+            let ok = true
+            if !(std.f32.is_finite(d.closest) && d.closest > 0.0f32) {
+                ok = false
+            }
+            if !(std.f32.is_finite(d.sound_speed) && d.sound_speed > 0.0f32) {
+                ok = false
+            }
+            if !(std.f32.is_finite(d.speed)
+                && std.f32.abs(d.speed) < d.sound_speed) {
+                ok = false
+            }
+            if d.apex < 0i64 {
+                ok = false
+            } else if d.apex.to_u64() > s.samples {
+                ok = false
+            }
+            if !ok {
+                fail ba_edit.err("stem ${mx_debug_str(s.id)}: doppler")
+            }
+        }
+        i += 1u64
+    }
+    let any_key: bool = mx_any_key(stems)
+    let j: u64 = 0u64
+    while j < stems.len() {
+        let s = stems[j]
+        if s.duck is .Some(d) {
+            let ok = false
+            if d.key.is_empty() {
+                ok = any_key
+            } else if by_id.lookup(d.key.clone()) is .Some(idx) {
+                ok = mx_is_key(stems[idx])
+            }
+            if !ok {
+                fail ba_edit.err("stem ${mx_debug_str(s.id)}: duck needs a dialogue key with no duck of its own")
+            }
+        }
+        j += 1u64
+    }
+}
+
+pub fn active(stem: Stem, start: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return false
+    }
+    let a_lt: bool = if stem.at < 0i64 {
+        true
+    } else {
+        let atu = stem.at.to_u64()
+        if start > std.u64.MAX - len {
+            true
+        } else {
+            atu < start + len
+        }
+    }
+    if !a_lt {
+        return false
+    }
+    if stem.at >= 0i64 {
+        let atu = stem.at.to_u64()
+        if stem.samples > std.u64.MAX - atu {
+            true
+        } else {
+            atu + stem.samples > start
+        }
+    } else {
+        let neg = mx_neg_i64_u64(stem.at)
+        if stem.samples <= neg {
+            false
+        } else {
+            stem.samples - neg > start
+        }
+    }
+}
+
+pub fn is_key(s: Stem) -> bool {
+    s.role == Role.Dialogue && s.duck.is_none()
+}
+
+pub fn source_frame_at(stem: Stem, record: u64) -> f64 {
+    let at = stem.at.to_f64()
+    let local = record.to_f64() - at
+    let mapped = match stem.doppler {
+        .None => local,
+        .Some(d) => mx_emission(at + d.apex.to_f64(), record.to_f64(), d) - at,
+    }
+    stem.source_in.to_f64() + mapped
+}
+
+pub fn mix_block(
+    stems: [Stem],
+    media: Map<str, Vec<f32>>,
+    start: u64,
+    len: u64,
+    mut state: MixState,
+) -> MixBlock fails { ba_edit.Error } {
+    mix_with(stems, media, start, len, std.u64.MAX, mut state)?
+}
+
+pub fn render_block(
+    stems: [Stem],
+    media: Map<str, Vec<f32>>,
+    start: u64,
+    len: u64,
+    mut state: MixState,
+) -> MixBlock fails { ba_edit.Error } {
+    mix_block(stems, media, start, len, mut state)?
+}
+
+pub fn mix_with(
+    stems: [Stem],
+    media: Map<str, Vec<f32>>,
+    start: u64,
+    len: u64,
+    end: u64,
+    mut state: MixState,
+) -> MixBlock fails { ba_edit.Error } {
+    if len == 0u64 {
+        return MixBlock.default()
+    }
+    let order = Vec.new<Stem>()
+    let si: u64 = 0u64
+    while si < stems.len() {
+        if active(stems[si], start, len) {
+            order.push(stems[si].clone())
+        }
+        si += 1u64
+    }
+    order.sort_by({ a, b => std.text.cmp(a.id, b.id) })
+    let duck_events: u64 = 0u64
+    let acc: Vec<f64> = Vec.filled<f64>(len * 2u64, 0.0f64)
+    let min_duck: f64 = 1.0f64
+    let keys = Keys.new(order, media, start, len)?
+    let block = Window { start: start, len: len, end: end, keys: keys }
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let s = order[oi]
+        let buf: [f32] = match media.get_view(s.id.clone()) {
+            .Some(v) => v.view_of(),
+            .None => fail ba_edit.err("missing media for ${mx_debug_str(s.id)}"),
+        }
+        let (events, scale) = block.channel(s, buf, mut state, { t, pair => {
+            let o = (t - start) * 2u64
+            acc[o] += pair[0]
+            acc[o + 1u64] += pair[1]
+            .Ok(())
+        } })?
+        duck_events += events
+        min_duck = std.f64.min(min_duck, scale)
+        oi += 1u64
+    }
+    state.retain(order)
+    let max_f32 = std.f32.MAX.to_f64()
+    let ai: u64 = 0u64
+    while ai < acc.len() {
+        if !(std.f64.abs(acc[ai]) <= max_f32) {
+            fail ba_edit.err("post-fader mix overflow")
+        }
+        ai += 1u64
+    }
+    let pcm = Vec.with_capacity<f32>(acc.len())
+    let pi: u64 = 0u64
+    while pi < acc.len() {
+        pcm.push(acc[pi].to_f32())
+        pi += 1u64
+    }
+    let max_duck_db: f32 = if min_duck > 0.0f64 && min_duck < 1.0f64 {
+        (-20.0f64 * std.f64.log10(min_duck)).to_f32()
+    } else {
+        0.0f32
+    }
+    MixBlock { pcm: move pcm, max_duck_db: max_duck_db, duck_events: duck_events }
+}
+
+pub fn Window.channel(
+    w: Window,
+    s: Stem,
+    buf: [f32],
+    mut state: MixState,
+    tap: (u64, [f64; 2]) -> Result<(), ba_edit.Error>,
+) -> (u64, f64) fails { ba_edit.Error } {
+    if buf.len() % 2u64 != 0u64 {
+        fail ba_edit.err("stem ${mx_debug_str(s.id)}: media")
+    }
+    let (from, to) = mx_span(s, w.start, w.len)
+    let duck_events: u64 = 0u64
+    let min_duck: f64 = 1.0f64
+    let processed = Vec.new<[f64; 2]>()
+    let use_fx = !s.fx.is_empty()
+    if use_fx {
+        let chain_opt = state.fx.lookup(s.id.clone())
+        let chain: ba_edit.dsp.Chain = match chain_opt {
+            .Some(c) => c,
+            .None => ba_edit.dsp.Chain.new(),
+        }
+        let end = w.end
+        let fx_res = try {
+            chain.render(s.fx, to - from, { i => {
+                if i > std.u64.MAX - from {
+                    return .None
+                }
+                let t = from + i
+                if t >= end || mx_at_or_after_end(t, s.at, s.samples) {
+                    return .None
+                }
+                let (l, r) = mx_source_sample(buf, s, t)
+                .Some([l, r])
+            } })?
+        }
+        state.fx.insert(s.id.clone(), move chain)
+        processed = fx_res?
+    }
+    let base = mx_trim(s)
+    let (pl, pr) = mx_pan_gains(s.pan.to_f64())
+    let key_name: str = ""
+    if s.duck is .Some(d) {
+        key_name = d.key.clone()
+    }
+    let initial_keys = mx_bus(w.keys, key_name)
+    let has_duck = false
+    let duck_state = mx_DuckState {
+        keys: initial_keys,
+        threshold: 1.0f64,
+        depth: 1.0f64,
+        attack: 0.0f64,
+        release: 0.0f64,
+        hold: 0u32,
+        headroom: .None,
+        gain: 1.0f64,
+        detector: Detector.default(),
+    }
+    if s.duck is .Some(d) {
+        has_duck = true
+        duck_state.threshold = mx_ratio(d.threshold_db)
+        let depth_db: f32 = if d.duck_db is .Some(v) { v } else { -d.depth_db }
+        duck_state.depth = mx_ratio(depth_db)
+        let attack_tau: u32 = if d.attack_ms is .Some(x) {
+            x.saturating_mul(48u32)
+        } else {
+            d.attack
+        }
+        duck_state.attack = mx_coef(attack_tau)
+        let release_tau: u32 = if d.release_ms is .Some(x) {
+            x.saturating_mul(48u32)
+        } else {
+            d.release
+        }
+        duck_state.release = mx_coef(release_tau)
+        let hold_ms: u32 = if d.hold_ms is .Some(x) {
+            x
+        } else if d.duck_db.is_some() || d.key.is_empty() {
+            80u32
+        } else {
+            0u32
+        }
+        duck_state.hold = hold_ms.saturating_mul(48u32)
+        if d.headroom_db is .Some(db) {
+            duck_state.headroom = .Some(mx_ratio(-db))
+        } else {
+            duck_state.headroom = .None
+        }
+        duck_state.detector = match state.detectors.lookup(s.id.clone()) {
+            .Some(det) => det,
+            .None => Detector.default(),
+        }
+        let gain0: f64 = match state.duck.lookup(s.id.clone()) {
+            .Some(g) => g,
+            .None => 1.0f64,
+        }
+        duck_state.gain = std.f64.clamp(gain0, 0.0f64, 1.0f64)
+    }
+    let auto_gain = !s.automation.gain.is_empty()
+    let auto_pan = !s.automation.pan.is_empty()
+    let ri: u64 = 0u64
+    while ri < s.duck_ranges.len() && s.duck_ranges[ri].at[1] <= from {
+        ri += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < s.silence.len() && s.silence[mi][1] <= from {
+        mi += 1u64
+    }
+    let explicit: f64 = 1.0f64
+    let cue_at: u64 = if s.at > 0i64 { s.at.to_u64() } else { 0u64 }
+    let t: u64 = from
+    while t < to {
+        let local: u64 = match mx_t_minus_at(t, s.at) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let lr = if use_fx {
+            let pp = processed[t - from]
+            (pp[0], pp[1])
+        } else {
+            mx_source_sample(buf, s, t)
+        }
+        let l = lr.0
+        let r = lr.1
+        let gain_auto: f64 = if auto_gain {
+            mx_curve(s.automation.gain.view_of(), local.to_f64(), 1.0f64)
+        } else {
+            1.0f64
+        }
+        let gain = base * gain_auto * mx_fade_gain(s, local)
+        let gl_gr = if auto_pan {
+            mx_pan_gains(mx_curve(s.automation.pan.view_of(), local.to_f64(), s.pan.to_f64()))
+        } else {
+            (pl, pr)
+        }
+        let dl = l * gain * gl_gr.0
+        let dr = r * gain * gl_gr.1
+        let auto: f64 = 1.0f64
+        if has_duck {
+            let bed = std.f64.max(std.f64.abs(dl), std.f64.abs(dr))
+            let stepped = duck_state.mx_step(t, bed, duck_events)
+            duck_events = stepped.0
+            auto = stepped.1
+        }
+        if ri < s.duck_ranges.len() && t >= s.duck_ranges[ri].at[1] {
+            ri += 1u64
+            explicit = 1.0f64
+        }
+        if ri < s.duck_ranges.len() && t == std.num.max(s.duck_ranges[ri].at[0], from) {
+            explicit = mx_ratio(s.duck_ranges[ri].duck_db)
+            if t == std.num.max(s.duck_ranges[ri].at[0], cue_at) {
+                duck_events += 1u64
+            }
+        }
+        let scale = std.f64.min(auto, explicit)
+        min_duck = std.f64.min(min_duck, scale)
+        if mi < s.silence.len() && t >= s.silence[mi][1] {
+            mi += 1u64
+        }
+        if mi < s.silence.len() && t >= s.silence[mi][0] {
+            scale = 0.0f64
+        }
+        dl *= scale
+        dr *= scale
+        tap(t, [dl, dr])?
+        t += 1u64
+    }
+    if has_duck {
+        state.duck.insert(s.id.clone(), duck_state.gain)
+        state.detectors.insert(s.id.clone(), duck_state.detector)
+    }
+    (duck_events, min_duck)
+}
+
+priv fn mx_role_or(v: std.json.Value, key: str) -> Role fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        Role.from_json(x)?
+    } else {
+        Role.default()
+    }
+}
+
+priv fn mx_fade_or(v: std.json.Value, key: str) -> Fade fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        Fade.from_json(x)?
+    } else {
+        Fade.default()
+    }
+}
+
+priv fn mx_str_or(v: std.json.Value, key: str, fallback: str) -> str fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_str(x)?
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn mx_f32_or(v: std.json.Value, key: str, fallback: f32) -> f32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_f32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn mx_u32_or(v: std.json.Value, key: str, fallback: u32) -> u32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_u32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn mx_i64_or(v: std.json.Value, key: str, fallback: i64) -> i64 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_i64(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn mx_u64_or(v: std.json.Value, key: str, fallback: u64) -> u64 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_u64(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn mx_opt_duck(v: std.json.Value, key: str) -> Option<Duck> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(Duck.from_json(x)?)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn mx_opt_doppler(v: std.json.Value, key: str) -> Option<Doppler> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(Doppler.from_json(x)?)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn mx_u64_pair_to_json(p: [u64; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_u64(p[0]))
+    items.push(ba_edit.j_u64(p[1]))
+    ba_edit.j_arr(move items)
+}
+
+priv fn mx_u64_pair_from_json(v: std.json.Value) -> [u64; 2] fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    if arr.len() != 2u64 {
+        fail ba_edit.err("expected a 2-element array")
+    }
+    let a = ba_edit.j_as_u64(arr[0])?
+    let b = ba_edit.j_as_u64(arr[1])?
+    [a, b]
+}
+
+priv fn mx_u64_pairs_to_json(list: Vec<[u64; 2]>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        items.push(mx_u64_pair_to_json(list[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mx_u64_pairs_from_json(v: std.json.Value) -> Vec<[u64; 2]> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<[u64; 2]>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(mx_u64_pair_from_json(arr[i])?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_u64_pairs_field(v: std.json.Value, key: str) -> Vec<[u64; 2]> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        mx_u64_pairs_from_json(x)?
+    } else {
+        Vec.new<[u64; 2]>()
+    }
+}
+
+priv fn mx_knot_vec_to_json(list: Vec<Knot>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        items.push(Knot.to_json(list[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mx_knot_vec_from_json(v: std.json.Value) -> Vec<Knot> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Knot>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(Knot.from_json(arr[i])?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_knot_vec_from_json_field(
+    v: std.json.Value,
+    key: str,
+) -> Vec<Knot> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        mx_knot_vec_from_json(x)?
+    } else {
+        Vec.new<Knot>()
+    }
+}
+
+priv fn mx_duck_range_vec_to_json(list: Vec<DuckRange>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        items.push(DuckRange.to_json(list[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mx_duck_range_vec_from_json(v: std.json.Value) -> Vec<DuckRange> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<DuckRange>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(DuckRange.from_json(arr[i])?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_duck_range_vec_field(v: std.json.Value, key: str) -> Vec<DuckRange> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        mx_duck_range_vec_from_json(x)?
+    } else {
+        Vec.new<DuckRange>()
+    }
+}
+
+priv fn mx_fx_vec_to_json(list: Vec<ba_edit.dsp.Fx>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        items.push(ba_edit.dsp.Fx.to_json(list[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mx_fx_vec_from_json(v: std.json.Value) -> Vec<ba_edit.dsp.Fx> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.dsp.Fx>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.dsp.Fx.from_json(arr[i])?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_fx_vec_field(v: std.json.Value, key: str) -> Vec<ba_edit.dsp.Fx> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        mx_fx_vec_from_json(x)?
+    } else {
+        Vec.new<ba_edit.dsp.Fx>()
+    }
+}
+
+priv fn mx_f32_vec_to_json(list: Vec<f32>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        items.push(ba_edit.j_f32(list[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mx_f32_vec_from_json(v: std.json.Value) -> Vec<f32> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<f32>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.j_as_f32(arr[i])?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_f64_map_to_json(m: Map<str, f64>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(m.len())
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i]
+        let v = m.lookup(k.clone()) ?? 0.0f64
+        pairs.push((k.clone(), ba_edit.j_f64(v)))
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn mx_f64_map_from_json(v: std.json.Value) -> Map<str, f64> fails { ba_edit.Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, f64>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let val = ba_edit.j_as_f64(pair.1)?
+        m.insert(pair.0.clone(), val)
+        i += 1u64
+    }
+    m
+}
+
+priv fn mx_detector_map_to_json(m: Map<str, Detector>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(m.len())
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i]
+        let v = m.lookup(k.clone()) ?? Detector.default()
+        pairs.push((k.clone(), Detector.to_json(v)))
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn mx_detector_map_from_json(v: std.json.Value) -> Map<str, Detector> fails { ba_edit.Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, Detector>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let val = Detector.from_json(pair.1)?
+        m.insert(pair.0.clone(), val)
+        i += 1u64
+    }
+    m
+}
+
+priv fn mx_chain_map_to_json(m: Map<str, ba_edit.dsp.Chain>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(m.len())
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i]
+        if m.get_view(k.clone()) is .Some(c) {
+            pairs.push((k.clone(), ba_edit.dsp.Chain.to_json(c)))
+        }
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn mx_chain_map_from_json(
+    v: std.json.Value,
+) -> Map<str, ba_edit.dsp.Chain> fails { ba_edit.Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, ba_edit.dsp.Chain>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let val = ba_edit.dsp.Chain.from_json(pair.1)?
+        m.insert(pair.0.clone(), move val)
+        i += 1u64
+    }
+    m
+}
+
+priv fn mx_order_find(order: [Stem], id: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = std.text.cmp(order[mid].id, id)
+        if c == .Equal {
+            return .Some(mid)
+        } else if c == .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn mx_is_ascii_hexdigit(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn mx_valid_silence(ranges: [[u64; 2]]) -> bool {
+    let previous: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ranges.len() {
+        let a = ranges[i][0]
+        let b = ranges[i][1]
+        if !(previous <= a && a < b) {
+            return false
+        }
+        previous = b
+        i += 1u64
+    }
+    true
+}
+
+priv fn mx_valid_duck_ranges(ranges: [DuckRange]) -> bool {
+    let previous: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ranges.len() {
+        let a = ranges[i].at[0]
+        let b = ranges[i].at[1]
+        if !(previous <= a && a < b) {
+            return false
+        }
+        previous = b
+        i += 1u64
+    }
+    true
+}
+
+priv fn mx_automation_ok(ks: [Knot], lo: f32, hi: f32, samples: u64) -> bool {
+    let i: u64 = 1u64
+    while i < ks.len() {
+        if !(ks[i - 1u64].at < ks[i].at) {
+            return false
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < ks.len() {
+        let k = ks[j]
+        if !(k.at <= samples
+            && std.f32.is_finite(k.value)
+            && k.value >= lo
+            && k.value <= hi) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn mx_any_key(stems: [Stem]) -> bool {
+    let i: u64 = 0u64
+    while i < stems.len() {
+        if mx_is_key(stems[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mx_is_key(s: Stem) -> bool {
+    s.role == Role.Dialogue && s.duck.is_none()
+}
+
+priv fn mx_neg_i64_u64(v: i64) -> u64 {
+    if v == std.i64.MIN {
+        9223372036854775808u64
+    } else {
+        (0i64 - v).to_u64()
+    }
+}
+
+priv fn mx_add65(a: u64, b: u64) -> (bool, u64) {
+    if b > std.u64.MAX - a {
+        let rem = a - (std.u64.MAX - b) - 1u64
+        (true, rem)
+    } else {
+        (false, a + b)
+    }
+}
+
+priv fn mx_t_minus_at(t: u64, at: i64) -> Option<u64> {
+    if at < 0i64 {
+        let neg = mx_neg_i64_u64(at)
+        if t > std.u64.MAX - neg {
+            .None
+        } else {
+            .Some(t + neg)
+        }
+    } else {
+        let atu = at.to_u64()
+        if t < atu {
+            .None
+        } else {
+            .Some(t - atu)
+        }
+    }
+}
+
+priv fn mx_at_or_after_end(t: u64, at: i64, samples: u64) -> bool {
+    if at < 0i64 {
+        let neg = mx_neg_i64_u64(at)
+        if neg >= samples {
+            true
+        } else {
+            t >= samples - neg
+        }
+    } else {
+        let atu = at.to_u64()
+        if t < atu {
+            false
+        } else {
+            t - atu >= samples
+        }
+    }
+}
+
+priv fn mx_span(s: Stem, start: u64, len: u64) -> (u64, u64) {
+    let lo: u64 = if s.at < 0i64 {
+        start
+    } else {
+        let atu = s.at.to_u64()
+        if atu > start { atu } else { start }
+    }
+    let c1 = mx_add65(start, len)
+    let c2ov: bool = false
+    let c2val: u64 = 0u64
+    if s.at < 0i64 {
+        let neg = mx_neg_i64_u64(s.at)
+        if s.samples <= neg {
+            return (0u64, 0u64)
+        }
+        c2val = s.samples - neg
+    } else {
+        let c2 = mx_add65(s.at.to_u64(), s.samples)
+        c2ov = c2.0
+        c2val = c2.1
+    }
+    let pick1: bool = if c1.0 != c2ov { !c1.0 } else { c1.1 <= c2val }
+    let hov: bool = if pick1 { c1.0 } else { c2ov }
+    let hval: u64 = if pick1 { c1.1 } else { c2val }
+    if hov {
+        return (lo, hval)
+    }
+    if hval <= lo {
+        return (0u64, 0u64)
+    }
+    (lo, hval)
+}
+
+priv fn mx_hex_digit(n: u64) -> str {
+    let h = "0123456789abcdef"
+    h[n..n + 1u64].clone()
+}
+
+priv fn mx_debug_str(s: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 0u8 {
+            out.push("\\0")
+        } else if b < 32u8 || b == 127u8 {
+            let v = b.to_u64()
+            out.push("\\u{")
+            if v >= 16u64 {
+                out.push(mx_hex_digit(v / 16u64))
+            }
+            out.push(mx_hex_digit(v % 16u64))
+            out.push("}")
+        } else if b < 128u8 {
+            out.push(s[i..i + 1u64].clone())
+        } else {
+            let n: u64 = if b < 224u8 {
+                2u64
+            } else if b < 240u8 {
+                3u64
+            } else {
+                4u64
+            }
+            out.push(s[i..i + n].clone())
+            i += n - 1u64
+        }
+        i += 1u64
+    }
+    out.push("\"")
+    out
+}
+
+priv fn mx_ratio(db: f32) -> f64 {
+    std.f64.pow(10.0f64, db.to_f64() / 20.0f64)
+}
+
+priv fn mx_trim(s: Stem) -> f64 {
+    s.gain_ratio[0].to_f64() / s.gain_ratio[1].to_f64() * mx_ratio(s.gain_db)
+}
+
+priv fn mx_coef(tau: u32) -> f64 {
+    if tau == 0u32 {
+        0.0f64
+    } else {
+        std.f64.exp(-1.0f64 / tau.to_f64())
+    }
+}
+
+priv fn mx_emission(apex: f64, record: f64, d: Doppler) -> f64 {
+    let c = d.sound_speed.to_f64()
+    let v = d.speed.to_f64()
+    let dist = d.closest.to_f64()
+    let tau = (record - apex) / mx_SR
+    let a = c * c - v * v
+    if a <= std.f64.EPSILON || dist <= 0.0f64 || !std.f64.is_finite(tau) {
+        return record
+    }
+    let b = 2.0f64 * (dist * c + v * v * tau)
+    let cc = -(v * v * tau * tau)
+    let disc = b * b - 4.0f64 * a * cc
+    let root = std.f64.sqrt(if disc < 0.0f64 { 0.0f64 } else { disc })
+    let k = if b >= 0.0f64 {
+        -2.0f64 * cc / (b + root)
+    } else {
+        (-b + root) / (2.0f64 * a)
+    }
+    record - k * mx_SR
+}
+
+priv fn mx_read_linear(buf: [f32], frames: u64, pos: f64) -> (f64, f64) {
+    let frames_f = frames.to_f64()
+    if !(pos >= 0.0f64 && pos < frames_f) {
+        return (0.0f64, 0.0f64)
+    }
+    let i: u64 = std.f64.floor(pos).to_u64()
+    let f: f64 = pos - i.to_f64()
+    let l0 = buf[2u64 * i].to_f64()
+    let r0 = buf[2u64 * i + 1u64].to_f64()
+    let l1: f64 = 0.0f64
+    let r1: f64 = 0.0f64
+    if i + 1u64 < frames {
+        l1 = buf[2u64 * (i + 1u64)].to_f64()
+        r1 = buf[2u64 * (i + 1u64) + 1u64].to_f64()
+    }
+    (l0 + (l1 - l0) * f, r0 + (r1 - r0) * f)
+}
+
+priv fn mx_source_sample(buf: [f32], s: Stem, t: u64) -> (f64, f64) {
+    let local: u64 = match mx_t_minus_at(t, s.at) {
+        .Some(v) => v,
+        .None => return (0.0f64, 0.0f64),
+    }
+    if local >= s.samples {
+        return (0.0f64, 0.0f64)
+    }
+    let frames: u64 = buf.len() / 2u64
+    if s.doppler.is_some() {
+        return mx_read_linear(buf, frames, source_frame_at(s, t))
+    }
+    if s.source_in > std.u64.MAX - local {
+        return (0.0f64, 0.0f64)
+    }
+    let idx = s.source_in + local
+    if idx >= frames {
+        return (0.0f64, 0.0f64)
+    }
+    let i = idx * 2u64
+    (buf[i].to_f64(), buf[i + 1u64].to_f64())
+}
+
+priv fn mx_fade_gain(s: Stem, local: u64) -> f64 {
+    let g: f64 = 1.0f64
+    let fi: u64 = s.fade_in.to_u64() + s.fade_in_ms.to_u64() * 48u64
+    if fi > 0u64 && local < fi {
+        g *= local.to_f64() / fi.to_f64()
+    }
+    let fo: u64 = s.fade_out.to_u64() + s.fade_out_ms.to_u64() * 48u64
+    if fo > 0u64 && s.samples - local <= fo {
+        let left = std.num.min(s.samples.saturating_sub(local), fo)
+        let numer = left.saturating_sub(1u64).to_f64()
+        let denom = std.num.max(fo.saturating_sub(1u64), 1u64).to_f64()
+        g *= numer / denom
+    }
+    match s.fade_curve {
+        .Linear => g,
+        .Exponential => std.f64.expm1(5.0f64 * g) / std.f64.expm1(5.0f64),
+    }
+}
+
+priv fn mx_curve(ks: [Knot], x: f64, default: f64) -> f64 {
+    if ks.len() == 0u64 {
+        return default
+    }
+    let first = ks[0]
+    let last = ks[ks.len() - 1u64]
+    if x <= first.at.to_f64() {
+        return first.value.to_f64()
+    }
+    if x >= last.at.to_f64() {
+        return last.value.to_f64()
+    }
+    let i: u64 = 0u64
+    while i < ks.len() && ks[i].at.to_f64() <= x {
+        i += 1u64
+    }
+    let a = ks[i - 1u64]
+    let b = ks[i]
+    let span = b.at.to_f64() - a.at.to_f64()
+    if span <= 0.0f64 {
+        return b.value.to_f64()
+    }
+    a.value.to_f64() + (b.value.to_f64() - a.value.to_f64())
+        * ((x - a.at.to_f64()) / span)
+}
+
+priv fn mx_pan_gains(pan: f64) -> (f64, f64) {
+    let theta = (std.f64.clamp(pan, -1.0f64, 1.0f64) + 1.0f64) * mx_FRAC_PI_4
+    let gl = std.f64.clamp(mx_SQRT2 * std.f64.cos(theta), 0.0f64, 1.0f64)
+    let gr = std.f64.clamp(mx_SQRT2 * std.f64.sin(theta), 0.0f64, 1.0f64)
+    (gl, gr)
+}
+
+priv fn mx_bus(k: Keys, name: str) -> (u64, [[f64; 2]]) {
+    if name.is_empty() {
+        (k.start, k.all.view_of())
+    } else {
+        match k.named.get_view(name.clone()) {
+            .Some(v) => (v.0, v.1.view_of()),
+            .None => (0u64, k.all.view_of()[0u64..0u64]),
+        }
+    }
+}
+
+// ---- Self-contained tests and optional Rust-oracle differential parity ----
+
+priv fn mx_t_flat(n: u64, v: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(v)
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_t_stem(id: str, n: u64) -> Stem {
+    Stem {
+        id: id.clone(),
+        source: "x.wav",
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        samples: n,
+        ..Stem.default()
+    }
+}
+
+priv fn mx_t_map1(id: str, pcm: Vec<f32>) -> Map<str, Vec<f32>> {
+    let m = Map.new<str, Vec<f32>>()
+    m.insert(id.clone(), pcm.clone())
+    m
+}
+
+priv fn mx_t_run(
+    stems: [Stem],
+    media: Map<str, Vec<f32>>,
+    n: u64,
+) -> MixBlock fails { ba_edit.Error } {
+    let state = MixState.default()
+    mix_block(stems, media, 0u64, n, mut state)?
+}
+
+priv fn mx_t_validate_msg(stems: [Stem]) -> str {
+    let msg = try {
+        validate(stems)?
+        "ok"
+    } catch {
+        ba_edit.Error { message } => message.clone()
+    }
+    msg
+}
+
+priv fn mx_t_find_stem(stems: [Stem], id: str) -> Option<Stem> {
+    let i: u64 = 0u64
+    while i < stems.len() {
+        if stems[i].id == id {
+            return .Some(stems[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mx_t_clone_stems(stems: [Stem]) -> Vec<Stem> {
+    let out = Vec.with_capacity<Stem>(stems.len())
+    let i: u64 = 0u64
+    while i < stems.len() {
+        out.push(stems[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_t_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn mx_t_f32_bytes(pcm: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pcm.len() * 4u64)
+    let i: u64 = 0u64
+    while i < pcm.len() {
+        let u = pcm[i].to_bits()
+        out.push((u & 0xffu32).to_u8())
+        out.push(((u >> 8u32) & 0xffu32).to_u8())
+        out.push(((u >> 16u32) & 0xffu32).to_u8())
+        out.push(((u >> 24u32) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_t_pcm_sha(pcm: [f32]) -> str {
+    let b = mx_t_f32_bytes(pcm)
+    ba_edit.sha256_hex(b.view_of())
+}
+
+priv fn mx_t_read_f32(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, ba_edit.Error } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() % 4u64 != 0u64 {
+        fail ba_edit.err("f32 fixture has non-multiple-of-4 length: ${path}")
+    }
+    let n = bytes.len() / 4u64
+    let out = Vec.with_capacity<f32>(n)
+    let b = bytes.view_of()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(std.f32.from_bits(mx_t_u32_le(b, i * 4u64)))
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_t_assert_pcm(label: str, got: [f32], want: [f32]) -> () fails { ba_edit.Error } {
+    if got.len() != want.len() {
+        fail ba_edit.err("${label}: length mismatch got ${got.len()} want ${want.len()}")
+    }
+    let max_diff: f64 = 0.0f64
+    let bad_count: u64 = 0u64
+    let first: u64 = 0u64
+    let have_first: bool = false
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i].to_bits() != want[i].to_bits() {
+            let d = std.f64.abs(got[i].to_f64() - want[i].to_f64())
+            if d > max_diff {
+                max_diff = d
+            }
+            if !have_first {
+                first = i
+                have_first = true
+            }
+            bad_count += 1u64
+        }
+        i += 1u64
+    }
+    if bad_count > 0u64 {
+        fail ba_edit.err(
+            "${label}: ${bad_count} mismatched samples, first index ${first} got ${got[first]} (bits ${got[first].to_bits()}) want ${want[first]} (bits ${want[first].to_bits()}), max_abs_diff ${max_diff}"
+        )
+    }
+}
+
+priv fn mx_t_assert_pcm_close(label: str, got: [f32], want: [f32]) -> () fails { ba_edit.Error } {
+    if got.len() != want.len() {
+        fail ba_edit.err("${label}: length mismatch got ${got.len()} want ${want.len()}")
+    }
+    let abs_tol: f64 = 1.0e-6f64
+    let rel_tol: f64 = 5.0e-4f64
+    let max_abs: f64 = 0.0f64
+    let max_rel: f64 = 0.0f64
+    let worst: u64 = 0u64
+    let first: u64 = 0u64
+    let have_first: bool = false
+    let bad_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < got.len() {
+        let a = got[i].to_f64()
+        let b = want[i].to_f64()
+        let d = std.f64.abs(a - b)
+        let m = std.f64.max(std.f64.abs(a), std.f64.abs(b))
+        let rel: f64 = if m > 0.0f64 { d / m } else { d }
+        if d > max_abs {
+            max_abs = d
+            worst = i
+        }
+        if rel > max_rel {
+            max_rel = rel
+        }
+        let within: bool = d <= abs_tol || (m > 0.0f64 && d <= rel_tol * m)
+        if !within {
+            if !have_first {
+                first = i
+                have_first = true
+            }
+            bad_count += 1u64
+        }
+        i += 1u64
+    }
+    if bad_count > 0u64 {
+        fail ba_edit.err(
+            "${label}: ${bad_count} samples outside parity tolerance (abs_tol=${abs_tol}, rel_tol=${rel_tol}); first index ${first} got ${got[first]} (bits ${got[first].to_bits()}) want ${want[first]} (bits ${want[first].to_bits()}); max_abs_diff=${max_abs} max_rel_diff=${max_rel} worst_index=${worst} got ${got[worst]} want ${want[worst]}"
+        )
+    }
+}
+
+priv fn mx_t_json_shape(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: va }, .Bool { value: vb }) => va == vb,
+        (.Number { .. }, .Number { .. }) => true,
+        (.Str { value: sa }, .Str { value: sb }) => sa == sb,
+        (.List { items: ia }, .List { items: ib }) => {
+            let xa = std.buf.view_of(ia)
+            let xb = std.buf.view_of(ib)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                if !mx_t_json_shape(xa[i].clone(), xb[i].clone()) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object { keys: ka, .. }, .Object { keys: kb, .. }) => {
+            let xa = std.buf.view_of(ka)
+            let xb = std.buf.view_of(kb)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                let key = xa[i].clone()
+                match ba_edit.j_get(a, key.clone()) {
+                    .Some(va) => match ba_edit.j_get(b, key.clone()) {
+                        .Some(vb) => {
+                            if !mx_t_json_shape(va, vb) {
+                                return false
+                            }
+                        },
+                        .None => return false,
+                    },
+                    .None => return false,
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn mx_t_assert_state(
+    label: str,
+    got: MixState,
+    want_val: std.json.Value,
+) -> () fails { ba_edit.Error } {
+    let want = MixState.from_json(want_val)?
+    if got.duck.len() != want.duck.len() {
+        fail ba_edit.err("${label}: duck map len got ${got.duck.len()} want ${want.duck.len()}")
+    }
+    let dks = want.duck.keys_view()
+    let di: u64 = 0u64
+    while di < dks.len() {
+        let k = dks[di].clone()
+        match want.duck.lookup(k.clone()) {
+            .Some(wv) => match got.duck.lookup(k.clone()) {
+                .Some(gv) => {
+                    if gv.to_bits() != wv.to_bits() {
+                        fail ba_edit.err("${label}: duck[${k}] bits got ${gv.to_bits()} (${gv}) want ${wv.to_bits()} (${wv})")
+                    }
+                },
+                .None => fail ba_edit.err("${label}: missing duck key ${k}"),
+            },
+            .None => fail ba_edit.err("${label}: missing want duck key ${k}"),
+        }
+        di += 1u64
+    }
+    if got.detectors.len() != want.detectors.len() {
+        fail ba_edit.err("${label}: detector map len got ${got.detectors.len()} want ${want.detectors.len()}")
+    }
+    let tks = want.detectors.keys_view()
+    let ti: u64 = 0u64
+    while ti < tks.len() {
+        let k = tks[ti].clone()
+        match want.detectors.lookup(k.clone()) {
+            .Some(wd) => match got.detectors.lookup(k.clone()) {
+                .Some(gd) => {
+                    if gd.held != wd.held || gd.engaged != wd.engaged
+                        || gd.key_peak != wd.key_peak || gd.bed_peak != wd.bed_peak
+                    {
+                        fail ba_edit.err("${label}: detector[${k}] got held=${gd.held} engaged=${gd.engaged} key=${gd.key_peak} bed=${gd.bed_peak} want held=${wd.held} engaged=${wd.engaged} key=${wd.key_peak} bed=${wd.bed_peak}")
+                    }
+                },
+                .None => fail ba_edit.err("${label}: missing detector key ${k}"),
+            },
+            .None => fail ba_edit.err("${label}: missing want detector key ${k}"),
+        }
+        ti += 1u64
+    }
+    if got.fx.len() != want.fx.len() {
+        fail ba_edit.err("${label}: fx map len got ${got.fx.len()} want ${want.fx.len()}")
+    }
+    // Mix owns duck/detector bit state; carried dsp chains are checked structurally.
+    let fks = want.fx.keys_view()
+    let fi: u64 = 0u64
+    while fi < fks.len() {
+        let k = fks[fi].clone()
+        match want.fx.lookup(k.clone()) {
+            .Some(wc) => match got.fx.lookup(k.clone()) {
+                .Some(gc) => {
+                    let gv = ba_edit.j_parse(ba_edit.j_encode(ba_edit.dsp.Chain.to_json(gc)))?
+                    let wv = ba_edit.j_parse(ba_edit.j_encode(ba_edit.dsp.Chain.to_json(wc)))?
+                    if !mx_t_json_shape(gv, wv) {
+                        fail ba_edit.err("${label}: fx[${k}] shape mismatch")
+                    }
+                },
+                .None => fail ba_edit.err("${label}: missing fx key ${k}"),
+            },
+            .None => fail ba_edit.err("${label}: missing want fx key ${k}"),
+        }
+        fi += 1u64
+    }
+}
+
+priv fn mx_t_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: va }, .Bool { value: vb }) => va == vb,
+        (.Number { value: na }, .Number { value: nb }) => {
+            if na.text == nb.text {
+                true
+            } else {
+                let fa = std.num.parse_f64(na.text.clone()) ?? 0.0f64
+                let fb = std.num.parse_f64(nb.text.clone()) ?? 0.0f64
+                fa.to_bits() == fb.to_bits()
+                    || fa.to_f32().to_bits() == fb.to_f32().to_bits()
+            }
+        },
+        (.Str { value: sa }, .Str { value: sb }) => sa == sb,
+        (.List { items: ia }, .List { items: ib }) => {
+            let xa = std.buf.view_of(ia)
+            let xb = std.buf.view_of(ib)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                if !mx_t_json_eq(xa[i].clone(), xb[i].clone()) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object { keys: ka, .. }, .Object { keys: kb, .. }) => {
+            let xa = std.buf.view_of(ka)
+            let xb = std.buf.view_of(kb)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                let key = xa[i].clone()
+                match ba_edit.j_get(a, key.clone()) {
+                    .Some(va) => match ba_edit.j_get(b, key.clone()) {
+                        .Some(vb) => {
+                            if !mx_t_json_eq(va, vb) {
+                                return false
+                            }
+                        },
+                        .None => return false,
+                    },
+                    .None => return false,
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn mx_t_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+priv fn mx_t_oracle_media() -> Map<str, Vec<f32>> {
+    let pi = std.f64.PI
+    let n: u64 = 72000u64
+    let media = Map.new<str, Vec<f32>>()
+    let voice = Vec.with_capacity<f32>(n * 2u64)
+    let music = Vec.with_capacity<f32>(n * 2u64)
+    let amb = Vec.with_capacity<f32>(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f64() / 48000.0f64
+        let phase = (i / 6000u64) % 3u64
+        let env: f64 = if phase == 0u64 {
+            0.8f64
+        } else if phase == 1u64 {
+            0.15f64
+        } else {
+            0.0f64
+        }
+        let vs = env * 0.7f64 * (
+            std.f64.sin(2.0f64 * pi * 180.0f64 * t)
+                + 0.5f64 * std.f64.sin(2.0f64 * pi * 540.0f64 * t)
+        )
+        let vf = vs.to_f32()
+        voice.push(vf)
+        voice.push(vf * 0.9f32)
+        let ms = std.f64.sin(2.0f64 * pi * 110.0f64 * t) * 0.35f64
+        music.push(ms.to_f32())
+        music.push((ms * 1.0f64).to_f32())
+        let sh = (i * 2654435761u64) >> 8u64
+        let ax: f32 = sh.to_f32() / 16777216.0f32 - 0.5f32
+        let af = ax * 0.12f32
+        amb.push(af)
+        amb.push(af * 0.8f32)
+        i += 1u64
+    }
+    media.insert("vo", move voice)
+    media.insert("music", move music)
+    media.insert("amb", move amb)
+
+    let nsfx: u64 = 24000u64
+    let sfx = Vec.with_capacity<f32>(nsfx * 2u64)
+    let si: u64 = 0u64
+    while si < nsfx {
+        let t = si.to_f64() / 48000.0f64
+        let s = std.f64.sin(2.0f64 * pi * 1800.0f64 * t) * 0.25f64
+            * std.f64.exp((-t) * 3.0f64)
+        sfx.push(s.to_f32())
+        sfx.push((s * 0.5f64).to_f32())
+        si += 1u64
+    }
+    media.insert("fx", move sfx)
+
+    let nfly: u64 = 30000u64
+    let fly = Vec.with_capacity<f32>(nfly * 2u64)
+    let fi: u64 = 0u64
+    while fi < nfly {
+        let t = fi.to_f64() / 48000.0f64
+        let s = std.f64.sin(2.0f64 * pi * 700.0f64 * t) * 0.3f64
+        fly.push(s.to_f32())
+        fly.push(s.to_f32())
+        fi += 1u64
+    }
+    media.insert("fly", move fly)
+    media
+}
+
+
+priv fn mx_t_repeat(c: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(c)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mx_t_duck_msg(d: Duck) -> str {
+    let v = mx_t_stem("v", 4800u64)
+    let b = mx_t_stem("d", 4800u64)
+    b.role = Role.Music
+    b.duck = .Some(d.clone())
+    mx_t_validate_msg([v, b])
+}
+
+priv fn mx_t_doppler_msg(d: Doppler) -> str {
+    let s = mx_t_stem("a", 4800u64)
+    s.doppler = .Some(d)
+    mx_t_validate_msg([s])
+}
+
+test "mix oracle parity" {
+    provide { std.sys.Host } {
+        assert SAMPLE_RATE == 48000u32
+        let dir = std.sys.Env.var("BAKU_ORACLE_DIR") ?? ""
+        if !dir.is_empty() {
+            mx_t_oracle(dir)?
+            assert SAMPLE_RATE == 48000u32
+        } else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR") is .None || dir.is_empty()
+        }
+    }
+}
+
+test "mix gain fade and pan" {
+    let s = mx_t_stem("s", 16u64)
+    s.gain_ratio = [6u32, 5u32]
+    s.fade_in = 4u32
+    s.fade_out = 4u32
+    s.pan = -1.0f32
+    let m = mx_t_map1("s", mx_t_flat(16u64, 0.8f32))
+    let b = mx_t_run([s], m, 16u64)?
+    assert std.f64.abs(b.pcm[8u64].to_f64() - 0.96f64) < 1.0e-6f64
+    assert b.pcm[0u64] == 0.0f32 && b.pcm[30u64] == 0.0f32 && b.pcm[31u64] == 0.0f32
+    let db = 20.0f64 * std.f64.log10(b.pcm[8u64].to_f64() / 0.8f64)
+    assert std.f64.abs(db - 1.583625f64) < 1.0e-4f64
+}
+
+test "mix doppler apex and pitch" {
+    let s = mx_t_stem("d", 3000u64)
+    s.at = 1000i64
+    s.source_in = 1000u64
+    s.doppler = .Some(Doppler {
+        apex: 1000i64,
+        speed: 34.3f32,
+        closest: 0.001f32,
+        sound_speed: 343.0f32,
+    })
+    assert std.f64.abs(source_frame_at(s.clone(), 2000u64) - 2000.0f64) < 1.0e-9f64
+    let a = source_frame_at(s.clone(), 1501u64) - source_frame_at(s.clone(), 1500u64)
+    let b = source_frame_at(s.clone(), 2501u64) - source_frame_at(s.clone(), 2500u64)
+    assert a >= 1.05f64 && a <= 1.2f64 && b >= 0.8f64 && b <= 0.95f64
+    let frames = Vec.with_capacity<f32>(16000u64)
+    let i: u64 = 0u64
+    while i < 8000u64 {
+        let v = i.to_f32() / 1000.0f32
+        frames.push(v)
+        frames.push(v)
+        i += 1u64
+    }
+    let m = mx_t_map1("d", frames)
+    let block = mx_t_run([s], m, 3000u64)?
+    assert block.pcm[4000u64] == 2.0f32
+}
+
+test "mix duck depth alignment and release" {
+    let v = mx_t_stem("v", 48000u64)
+    v.at = 48000i64
+    v.source_in = 14400u64
+    v.gain_ratio = [0u32, 1u32]
+    let d = mx_t_stem("d", 144000u64)
+    d.role = Role.Music
+    d.duck = .Some(Duck {
+        key: "v",
+        depth_db: 6.0f32,
+        threshold_db: -20.0f32,
+        attack: 0u32,
+        release: 48u32,
+        ..Duck.default()
+    })
+    let vb = Vec.filled<f32>(124800u64, 0.0f32)
+    let i: u64 = 14400u64
+    while i < 62400u64 {
+        vb[2u64 * i] = 0.5f32
+        vb[2u64 * i + 1u64] = 0.5f32
+        i += 1u64
+    }
+    let m = Map.new<str, Vec<f32>>()
+    m.insert("v", move vb)
+    m.insert("d", mx_t_flat(144000u64, 1.0f32))
+    let stems = Vec.with_capacity<Stem>(2u64)
+    stems.push(v)
+    stems.push(d)
+    let state = MixState.default()
+    let b0 = mix_block(stems.view_of(), m, 0u64, 48000u64, mut state)?
+    assert b0.max_duck_db == 0.0f32
+    let b1 = mix_block(stems.view_of(), m, 48000u64, 48000u64, mut state)?
+    assert std.f64.abs(b1.max_duck_db.to_f64() - 6.0f64) < 1.0e-3f64
+    let target = std.f64.pow(10.0f64, -0.3f64)
+    assert std.f64.abs(b1.pcm[0u64].to_f64() - target) < 1.0e-6f64
+    let tail = mix_block(stems.view_of(), m, 96000u64, 48000u64, mut state)?
+    assert std.f64.abs(tail.pcm[95998u64].to_f64() - 1.0f64) < 1.0e-9f64
+    assert (state.duck.lookup("d") ?? 0.0f64) == 1.0f64
+}
+
+test "mix split invariance exact bits" {
+    let bed = mx_t_stem("bed", 3000u64)
+    bed.gain_ratio = [6u32, 5u32]
+    bed.pan = 0.25f32
+    bed.fade_in = 40u32
+    let bg = Vec.with_capacity<Knot>(2u64)
+    bg.push(Knot { at: 0u64, value: 1.0f32 })
+    bg.push(Knot { at: 1500u64, value: 0.7f32 })
+    bed.automation.gain = bg
+    bed.duck = .Some(Duck {
+        key: "v",
+        depth_db: 4.0f32,
+        threshold_db: -40.0f32,
+        attack: 80u32,
+        release: 600u32,
+        ..Duck.default()
+    })
+    let v = mx_t_stem("v", 1000u64)
+    v.at = 300i64
+    v.source_in = 100u64
+    let fly = mx_t_stem("fly", 1200u64)
+    fly.at = 400i64
+    fly.doppler = .Some(Doppler {
+        apex: 600i64,
+        speed: 20.0f32,
+        closest: 0.5f32,
+        sound_speed: 343.0f32,
+    })
+    let vb = Vec.with_capacity<f32>(2800u64)
+    let i: u64 = 0u64
+    while i < 1400u64 {
+        let x = ((i * 37u64) % 100u64).to_f32() / 100.0f32 - 0.5f32
+        vb.push(x)
+        vb.push(-x)
+        i += 1u64
+    }
+    let m = Map.new<str, Vec<f32>>()
+    m.insert("bed", mx_t_flat(3000u64, 0.3f32))
+    m.insert("v", move vb)
+    m.insert("fly", mx_t_flat(1200u64, 0.2f32))
+    let stems = Vec.with_capacity<Stem>(3u64)
+    stems.push(bed)
+    stems.push(v)
+    stems.push(fly)
+    let full = mx_t_run(stems.view_of(), m, 3000u64)?
+    let state = MixState.default()
+    let pcm = Vec.new<f32>()
+    let starts: [u64; 5] = [0u64, 1u64, 400u64, 1500u64, 2999u64]
+    let lens: [u64; 5] = [1u64, 399u64, 1100u64, 1499u64, 1u64]
+    let k: u64 = 0u64
+    while k < 5u64 {
+        let b = mix_block(stems.view_of(), m, starts[k], lens[k], mut state)?
+        let j: u64 = 0u64
+        while j < b.pcm.len() {
+            pcm.push(b.pcm[j])
+            j += 1u64
+        }
+        k += 1u64
+    }
+    assert pcm.len() == full.pcm.len()
+    let ci: u64 = 0u64
+    while ci < pcm.len() {
+        if pcm[ci].to_bits() != full.pcm[ci].to_bits() {
+            fail ba_edit.err("split mismatch at ${ci}: split bits ${pcm[ci].to_bits()} full bits ${full.pcm[ci].to_bits()}")
+        }
+        ci += 1u64
+    }
+}
+
+test "mix json default shapes" {
+    let sjson = ba_edit.j_encode(Stem.to_json(Stem.default()))
+    assert sjson == "{\"id\":\"\",\"role\":\"dialogue\",\"source\":\"\",\"media\":null,\"sha256\":\"\",\"at\":0,\"source_in\":0,\"samples\":0,\"gain_ratio\":[1,1],\"fade_in\":0,\"fade_out\":0,\"duck\":null,\"doppler\":null,\"pan\":0.0,\"automation\":{\"gain\":[],\"pan\":[]}}"
+    assert ba_edit.j_encode(Duck.to_json(Duck.default())) == "{\"key\":\"\",\"depth_db\":6.0,\"threshold_db\":-30.0,\"attack\":960,\"release\":24000}"
+    assert ba_edit.j_encode(Doppler.to_json(Doppler.default())) == "{\"apex\":0,\"speed\":0.0,\"closest\":1.0,\"sound_speed\":343.0}"
+    assert ba_edit.j_encode(Knot.to_json(Knot.default())) == "{\"at\":0,\"value\":0.0}"
+    assert ba_edit.j_encode(Automation.to_json(Automation.default())) == "{\"gain\":[],\"pan\":[]}"
+    assert ba_edit.j_encode(Detector.to_json(Detector.default())) == "{\"held\":0,\"engaged\":false,\"key_peak\":0,\"bed_peak\":0}"
+    assert ba_edit.j_encode(MixState.to_json(MixState.default())) == "{\"duck\":{},\"detectors\":{}}"
+    assert ba_edit.j_encode(MixBlock.to_json(MixBlock.default())) == "{\"pcm\":[],\"max_duck_db\":0.0,\"duck_events\":0}"
+    let dr = DuckRange { at: [1u64, 2u64], duck_db: -6.0f32 }
+    assert ba_edit.j_encode(DuckRange.to_json(dr)) == "{\"at\":[1,2],\"duck_db\":-6.0}"
+    assert ba_edit.j_encode(Role.to_json(Role.Music)) == "\"music\""
+    assert ba_edit.j_encode(Fade.to_json(Fade.Exponential)) == "\"exponential\""
+}
+
+test "mix json optional field order and skip" {
+    let d = Duck {
+        key: "k",
+        duck_db: .Some(-6.0f32),
+        attack_ms: .Some(10u32),
+        release_ms: .Some(20u32),
+        hold_ms: .Some(30u32),
+        headroom_db: .Some(4.0f32),
+        depth_db: 7.0f32,
+        threshold_db: -20.0f32,
+        attack: 100u32,
+        release: 200u32,
+    }
+    assert ba_edit.j_encode(Duck.to_json(d)) == "{\"key\":\"k\",\"duck_db\":-6.0,\"attack_ms\":10,\"release_ms\":20,\"hold_ms\":30,\"headroom_db\":4.0,\"depth_db\":7.0,\"threshold_db\":-20.0,\"attack\":100,\"release\":200}"
+    let s = mx_t_stem("s", 100u64)
+    s.media = .Some("m.wav")
+    s.gain_db = 1.5f32
+    s.fade_in_ms = 2u32
+    s.fade_out_ms = 3u32
+    s.fade_curve = Fade.Exponential
+    s.silence.push([1u64, 2u64])
+    s.duck_ranges.push(DuckRange { at: [3u64, 4u64], duck_db: -6.0f32 })
+    s.duck = .Some(Duck { key: "v", ..Duck.default() })
+    s.doppler = .Some(Doppler { apex: 5i64, ..Doppler.default() })
+    s.pan = 0.5f32
+    let kg = Vec.with_capacity<Knot>(1u64)
+    kg.push(Knot { at: 0u64, value: 1.0f32 })
+    s.automation.gain = kg
+    let enc = ba_edit.j_encode(Stem.to_json(s))
+    let expected = "{\"id\":\"s\",\"role\":\"dialogue\",\"source\":\"x.wav\",\"media\":\"m.wav\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"at\":0,\"source_in\":0,\"samples\":100,\"gain_db\":1.5,\"fade_in_ms\":2,\"fade_out_ms\":3,\"fade_curve\":\"exponential\",\"silence\":[[1,2]],\"duck_ranges\":[{\"at\":[3,4],\"duck_db\":-6.0}],\"gain_ratio\":[1,1],\"fade_in\":0,\"fade_out\":0,\"duck\":{\"key\":\"v\",\"depth_db\":6.0,\"threshold_db\":-30.0,\"attack\":960,\"release\":24000},\"doppler\":{\"apex\":5,\"speed\":0.0,\"closest\":1.0,\"sound_speed\":343.0},\"pan\":0.5,\"automation\":{\"gain\":[{\"at\":0,\"value\":1.0}],\"pan\":[]}}"
+    assert enc == expected
+}
+
+test "mix json parse defaults deny unknown and state sorting" {
+    let partial = ba_edit.j_parse("{\"id\":\"x\",\"source\":\"x.wav\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"samples\":5}")?
+    let s = Stem.from_json(partial)?
+    assert s.id == "x" && s.role == Role.Dialogue && s.media.is_none()
+    assert s.at == 0i64 && s.source_in == 0u64 && s.samples == 5u64
+    assert s.gain_ratio == [1u32, 1u32] && s.automation.gain.is_empty()
+    let unknown = ba_edit.j_parse("{\"id\":\"x\",\"bogus\":1}")?
+    let bad_stem = try { Stem.from_json(unknown)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_stem
+    let bad_duck = try { Duck.from_json(ba_edit.j_parse("{\"key\":\"k\",\"nope\":1}")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_duck
+    let duck = Duck.from_json(ba_edit.j_parse("{\"key\":\"k\"}")?)?
+    assert duck.depth_db == 6.0f32 && duck.threshold_db == -30.0f32 && duck.attack == 960u32 && duck.release == 24000u32
+    let dop = Doppler.from_json(ba_edit.j_parse("{\"apex\":7}")?)?
+    assert dop.apex == 7i64 && dop.closest == 1.0f32 && dop.sound_speed == 343.0f32 && dop.speed == 0.0f32
+    let kn = Knot.from_json(ba_edit.j_parse("{}")?)?
+    assert kn.at == 0u64 && kn.value == 0.0f32
+    let bad_knot = try { Knot.from_json(ba_edit.j_parse("{\"wat\":1}")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_knot
+    let auto = Automation.from_json(ba_edit.j_parse("{}")?)?
+    assert auto.gain.is_empty() && auto.pan.is_empty()
+    let bad_auto = try { Automation.from_json(ba_edit.j_parse("{\"gain\":\"no\"}")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_auto
+    let bad_range = try { DuckRange.from_json(ba_edit.j_parse("{\"at\":[1,2]}")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_range
+    let bad_dect = try { Detector.from_json(ba_edit.j_parse("{\"held\":1}")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_dect
+    let dect = Detector.from_json(ba_edit.j_parse("{\"held\":1,\"engaged\":true,\"key_peak\":2,\"bed_peak\":3,\"extra\":4}")?)?
+    assert dect.held == 1u32 && dect.engaged && dect.key_peak == 2u64 && dect.bed_peak == 3u64
+    let bad_state = try { MixState.from_json(ba_edit.j_parse("{\"wat\":1}")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_state
+    let bad_block = try { MixBlock.from_json(ba_edit.j_parse("{\"wat\":1}")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_block
+    let mb = MixBlock.from_json(ba_edit.j_parse("{}")?)?
+    assert mb.pcm.is_empty() && mb.max_duck_db == 0.0f32 && mb.duck_events == 0u64
+    let bad_role = try { Role.from_json(ba_edit.j_parse("\"nope\"")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_role
+    let bad_fade = try { Fade.from_json(ba_edit.j_parse("\"nope\"")?)?; false } catch { ba_edit.Error { .. } => true }
+    assert bad_fade
+    assert Role.from_json(ba_edit.j_parse("\"sfx\"")?)? == Role.Sfx
+    assert Fade.from_json(ba_edit.j_parse("\"linear\"")?)? == Fade.Linear
+    let state = MixState.default()
+    state.duck.insert("b", 2.0f64)
+    state.duck.insert("a", 1.0f64)
+    state.detectors.insert("z", Detector { held: 1u32, engaged: true, key_peak: 2u64, bed_peak: 3u64 })
+    assert ba_edit.j_encode(MixState.to_json(state)) == "{\"duck\":{\"a\":1.0,\"b\":2.0},\"detectors\":{\"z\":{\"held\":1,\"engaged\":true,\"key_peak\":2,\"bed_peak\":3}}}"
+    let back = MixState.from_json(ba_edit.j_parse("{\"duck\":{\"a\":1.0},\"detectors\":{},\"fx\":{}}")?)?
+    assert (back.duck.lookup("a") ?? 0.0f64) == 1.0f64 && back.detectors.is_empty()
+}
+priv fn mx_t_oracle(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ba_edit.Error } {
+    let root_mix = ba_edit.path_join(dir.clone(), "mix")
+    let root_mix_stems = ba_edit.path_join(root_mix.clone(), "stems.json")
+    let base = if mx_t_exists(root_mix_stems)? {
+        root_mix
+    } else {
+        dir.clone()
+    }
+    let stems_path = ba_edit.path_join(base.clone(), "stems.json")
+    if !mx_t_exists(stems_path.clone())? {
+        fail ba_edit.err("BAKU_ORACLE_DIR missing mix/stems.json under ${dir}")
+    }
+    let stems_text = std.sys.Fs.read_text(stems_path)?
+    let stems_val = ba_edit.j_parse(stems_text)?
+    let stems_arr = ba_edit.j_as_arr(stems_val)?
+    let stems = Vec.with_capacity<Stem>(stems_arr.len())
+    let si: u64 = 0u64
+    while si < stems_arr.len() {
+        let s = Stem.from_json(stems_arr[si].clone())?
+        let sval = ba_edit.j_parse(ba_edit.j_encode(Stem.to_json(s.clone())))?
+        if !mx_t_json_eq(stems_arr[si].clone(), sval) {
+            fail ba_edit.err(
+                "stems.json element ${si} mismatch: fixture ${ba_edit.j_encode(stems_arr[si].clone())} got ${ba_edit.j_encode(Stem.to_json(s.clone()))}"
+            )
+        }
+        stems.push(s)
+        si += 1u64
+    }
+    validate(stems.view_of())?
+
+    let man1 = ba_edit.path_join(dir.clone(), "manifest.json")
+    let up = ba_edit.path_join(dir.clone(), "..")
+    let man2 = ba_edit.path_join(up, "manifest.json")
+    let man_path = if mx_t_exists(man1.clone())? {
+        man1
+    } else if mx_t_exists(man2.clone())? {
+        man2
+    } else {
+        ""
+    }
+    let mix_man: Option<std.json.Value> = if man_path.is_empty() {
+        .None
+    } else {
+        let mt = std.sys.Fs.read_text(man_path)?
+        let mv = ba_edit.j_parse(mt)?
+        match ba_edit.j_get(mv.clone(), "edit.mix") {
+            .Some(x) => .Some(x),
+            .None => .None,
+        }
+    }
+
+    if mix_man is .Some(mixm) {
+        let actives = ba_edit.j_as_arr(ba_edit.j_req(mixm.clone(), "active")?)?
+        let ai: u64 = 0u64
+        while ai < actives.len() {
+            let entry = actives[ai].clone()
+            let id = ba_edit.j_req_str(entry.clone(), "id")?
+            let s = match mx_t_find_stem(stems.view_of(), id.clone()) {
+                .Some(st) => st,
+                .None => fail ba_edit.err("manifest active unknown stem ${id}"),
+            }
+            if active(s, 0u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_0_len_1")? {
+                fail ba_edit.err("active[${id}] at_0_len_1 mismatch")
+            }
+            if active(s, 12000u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_12000_len_1")? {
+                fail ba_edit.err("active[${id}] at_12000_len_1 mismatch")
+            }
+            if active(s, 71999u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_71999_len_1")? {
+                fail ba_edit.err("active[${id}] at_71999_len_1 mismatch")
+            }
+            if active(s, 72000u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_72000_len_1")? {
+                fail ba_edit.err("active[${id}] at_72000_len_1 mismatch")
+            }
+            if active(s, 0u64, 0u64) != ba_edit.j_req_bool(entry.clone(), "len0")? {
+                fail ba_edit.err("active[${id}] len0 mismatch")
+            }
+            ai += 1u64
+        }
+        let dmap = ba_edit.j_req(mixm.clone(), "doppler_source_frame_at")?
+        let dpairs = ba_edit.j_as_obj(dmap)?
+        let times: [u64; 7] = [0u64, 1000u64, 12000u64, 20000u64, 30000u64, 50000u64, 72000u64]
+        let dpi: u64 = 0u64
+        while dpi < dpairs.len() {
+            let id = dpairs[dpi].0.clone()
+            let s = match mx_t_find_stem(stems.view_of(), id.clone()) {
+                .Some(st) => st,
+                .None => fail ba_edit.err("manifest doppler unknown stem ${id}"),
+            }
+            let vals = ba_edit.j_as_arr(dpairs[dpi].1.clone())?
+            if vals.len() != 7u64 {
+                fail ba_edit.err("manifest doppler[${id}] len ${vals.len()} != 7")
+            }
+            let vi: u64 = 0u64
+            while vi < vals.len() {
+                let got = source_frame_at(s, times[vi])
+                let want = ba_edit.j_as_f64(vals[vi].clone())?
+                if got.to_bits() != want.to_bits() {
+                    fail ba_edit.err("doppler[${id}] t=${times[vi]} got ${got} bits ${got.to_bits()} want ${want} bits ${want.to_bits()}")
+                }
+                vi += 1u64
+            }
+            dpi += 1u64
+        }
+    }
+
+    let media = mx_t_oracle_media()
+    let state = MixState.default()
+    let all_pcm = Vec.with_capacity<f32>(144000u64)
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let start = bi * 24000u64
+        let len: u64 = 24000u64
+        let b = mix_block(stems.view_of(), media, start, len, mut state)?
+        let block_file = mx_t_read_f32(ba_edit.path_join(base, "block${bi}.f32"))?
+        mx_t_assert_pcm_close("block${bi}", b.pcm.view_of(), block_file.view_of())?
+        let state_text = std.sys.Fs.read_text(ba_edit.path_join(base, "state_after_block${bi}.json"))?
+        let state_val = ba_edit.j_parse(state_text)?
+        mx_t_assert_state("state_after_block${bi}", state.clone(), state_val)?
+        let bj: u64 = 0u64
+        while bj < b.pcm.len() {
+            all_pcm.push(b.pcm[bj])
+            bj += 1u64
+        }
+        if mix_man is .Some(mixm) {
+            let blocks = ba_edit.j_as_arr(ba_edit.j_req(mixm.clone(), "blocks")?)?
+            if bi >= blocks.len() {
+                fail ba_edit.err("manifest blocks missing index ${bi}")
+            }
+            let blk = blocks[bi].clone()
+            if ba_edit.j_req_u64(blk.clone(), "start")? != start {
+                fail ba_edit.err("manifest blocks[${bi}] start mismatch")
+            }
+            if ba_edit.j_req_u64(blk.clone(), "len")? != len {
+                fail ba_edit.err("manifest blocks[${bi}] len mismatch")
+            }
+            let want_duck = ba_edit.j_req_f32(blk.clone(), "max_duck_db")?
+            if b.max_duck_db.to_bits() != want_duck.to_bits() {
+                fail ba_edit.err("manifest blocks[${bi}] max_duck_db got ${b.max_duck_db} bits ${b.max_duck_db.to_bits()} want ${want_duck} bits ${want_duck.to_bits()}")
+            }
+            let want_ev = ba_edit.j_req_u64(blk.clone(), "duck_events")?
+            if b.duck_events != want_ev {
+                fail ba_edit.err("manifest blocks[${bi}] duck_events got ${b.duck_events} want ${want_ev}")
+            }
+            let want_sha = ba_edit.j_req_str(blk.clone(), "pcm_sha256")?
+            let got_sha = mx_t_pcm_sha(block_file.view_of())
+            if got_sha != want_sha {
+                fail ba_edit.err("manifest blocks[${bi}] pcm_sha256 got ${got_sha} want ${want_sha}")
+            }
+        }
+        bi += 1u64
+    }
+    let full_file = mx_t_read_f32(ba_edit.path_join(base.clone(), "output_full.f32"))?
+    mx_t_assert_pcm_close("output_full", all_pcm.view_of(), full_file.view_of())?
+    let max_abs: f32 = 0.0f32
+    let mi: u64 = 0u64
+    while mi < all_pcm.len() {
+        let av = std.f32.abs(all_pcm[mi])
+        if av > max_abs {
+            max_abs = av
+        }
+        mi += 1u64
+    }
+    let want_file_max: f32 = 0.0f32
+    let fm: u64 = 0u64
+    while fm < full_file.len() {
+        let av = std.f32.abs(full_file[fm])
+        if av > want_file_max {
+            want_file_max = av
+        }
+        fm += 1u64
+    }
+    if mix_man is .Some(mixm) {
+        let of = ba_edit.j_req(mixm.clone(), "output_full")?
+        let want_sha = ba_edit.j_req_str(of.clone(), "sha256")?
+        let got_sha = mx_t_pcm_sha(full_file.view_of())
+        if got_sha != want_sha {
+            fail ba_edit.err("manifest output_full sha256 got ${got_sha} want ${want_sha}")
+        }
+        let want_len = ba_edit.j_req_u64(of.clone(), "samples_interleaved")?
+        if all_pcm.len() != want_len {
+            fail ba_edit.err("manifest output_full samples_interleaved got ${all_pcm.len()} want ${want_len}")
+        }
+        let want_max = ba_edit.j_req_f32(of.clone(), "max_abs")?
+        if want_file_max.to_bits() != want_max.to_bits() {
+            fail ba_edit.err("manifest output_full max_abs fixture ${want_file_max} want ${want_max}")
+        }
+        let max_m = std.f64.max(max_abs.to_f64(), want_max.to_f64())
+        let max_d = std.f64.abs(max_abs.to_f64() - want_max.to_f64())
+        if !(max_d <= 1.0e-6f64 || (max_m > 0.0f64 && max_d <= 5.0e-4f64 * max_m)) {
+            fail ba_edit.err("output_full max_abs parity got ${max_abs} (bits ${max_abs.to_bits()}) want ${want_max} (bits ${want_max.to_bits()}) abs_diff ${max_d}")
+        }
+        let ve = ba_edit.j_req(mixm.clone(), "validate_errors")?
+        let bad1 = mx_t_clone_stems(stems.view_of())
+        bad1[0].samples = 0u64
+        let got1 = mx_t_validate_msg(bad1.view_of())
+        let want1 = ba_edit.j_req_str(ve.clone(), "zero_samples")?
+        if got1 != want1 {
+            fail ba_edit.err("validate zero_samples got ${got1} want ${want1}")
+        }
+        let bad2 = mx_t_clone_stems(stems.view_of())
+        bad2[1].id = bad2[0].id.clone()
+        let got2 = mx_t_validate_msg(bad2.view_of())
+        let want2 = ba_edit.j_req_str(ve.clone(), "duplicate_id")?
+        if got2 != want2 {
+            fail ba_edit.err("validate duplicate_id got ${got2} want ${want2}")
+        }
+        let bad3 = mx_t_clone_stems(stems.view_of())
+        bad3[3].duck = .Some(Duck { key: "nope", ..Duck.default() })
+        let got3 = mx_t_validate_msg(bad3.view_of())
+        let want3 = ba_edit.j_req_str(ve.clone(), "missing_duck_key")?
+        if got3 != want3 {
+            fail ba_edit.err("validate missing_duck_key got ${got3} want ${want3}")
+        }
+        let bad4 = mx_t_clone_stems(stems.view_of())
+        bad4[2].samples = 10u64
+        let got4 = mx_t_validate_msg(bad4.view_of())
+        let want4 = ba_edit.j_req_str(ve.clone(), "fade_longer_than_samples")?
+        if got4 != want4 {
+            fail ba_edit.err("validate fade_longer_than_samples got ${got4} want ${want4}")
+        }
+        let want_rt = ba_edit.j_req_bool(mixm.clone(), "json_roundtrip_stems")?
+        if !want_rt {
+            fail ba_edit.err("manifest json_roundtrip_stems expected true")
+        }
+    }
+}
+
+test "mix validate rejects stem fields" {
+    let s = mx_t_stem("a", 4800u64)
+    assert mx_t_validate_msg([s.clone()]) == "ok"
+    s.id = ""
+    assert mx_t_validate_msg([s]) == "stem id"
+    let d1 = mx_t_stem("a", 4800u64)
+    let d2 = mx_t_stem("a", 4800u64)
+    assert mx_t_validate_msg([d1, d2]) == "stem id"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.source = ""
+    assert mx_t_validate_msg([s]) == "stem \"a\": source"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.sha256 = mx_t_repeat("0", 63u64)
+    assert mx_t_validate_msg([s]) == "stem \"a\": source"
+
+    let s = mx_t_stem("a", 4800u64)
+    let sha = mx_t_repeat("0", 63u64)
+    sha.push("g")
+    s.sha256 = sha
+    assert mx_t_validate_msg([s]) == "stem \"a\": source"
+
+    let s = mx_t_stem("a\"b", 4800u64)
+    s.source = ""
+    assert mx_t_validate_msg([s]) == "stem \"a\\\"b\": source"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.samples = 0u64
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.source_in = std.u64.MAX
+    s.samples = 2u64
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.gain_ratio = [1u32, 0u32]
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.gain_ratio = [65u32, 1u32]
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.gain_ratio = [64u32, 1u32]
+    assert mx_t_validate_msg([s]) == "ok"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.gain_db = 36.1f32
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.gain_db = -120.1f32
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.gain_db = -120.0f32
+    assert mx_t_validate_msg([s]) == "ok"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.fade_in = 1u32
+    s.fade_in_ms = 1u32
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.fade_out = 1u32
+    s.fade_out_ms = 1u32
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 100u64)
+    s.fade_in = 60u32
+    s.fade_out = 41u32
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 100u64)
+    s.fade_in = 60u32
+    s.fade_out = 40u32
+    assert mx_t_validate_msg([s]) == "ok"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.pan = 1.1f32
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.pan = std.f32.NAN
+    assert mx_t_validate_msg([s]) == "stem \"a\": placement"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.silence.push([10u64, 5u64])
+    assert mx_t_validate_msg([s]) == "stem \"a\": expected sorted non-overlapping [start,end) sample ranges"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.silence.push([1u64, 3u64])
+    s.silence.push([2u64, 4u64])
+    assert mx_t_validate_msg([s]) == "stem \"a\": expected sorted non-overlapping [start,end) sample ranges"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.silence.push([1u64, 3u64])
+    s.silence.push([3u64, 4u64])
+    assert mx_t_validate_msg([s]) == "ok"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.duck_ranges.push(DuckRange { at: [5u64, 5u64], duck_db: -6.0f32 })
+    assert mx_t_validate_msg([s]) == "stem \"a\": expected sorted non-overlapping [start,end) sample ranges"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.duck_ranges.push(DuckRange { at: [0u64, 10u64], duck_db: 0.0f32 })
+    assert mx_t_validate_msg([s]) == "stem \"a\": expected negative duck_db"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.duck_ranges.push(DuckRange { at: [0u64, 10u64], duck_db: -120.0f32 })
+    assert mx_t_validate_msg([s]) == "ok"
+
+    let s = mx_t_stem("a", 4800u64)
+    s.duck_ranges.push(DuckRange { at: [0u64, 10u64], duck_db: -0.1f32 })
+    assert mx_t_validate_msg([s]) == "ok"
+
+    let s = mx_t_stem("a", 4800u64)
+    let kn = Vec.with_capacity<Knot>(2u64)
+    kn.push(Knot { at: 5u64, value: 1.0f32 })
+    kn.push(Knot { at: 5u64, value: 2.0f32 })
+    s.automation.gain = kn
+    assert mx_t_validate_msg([s]) == "stem \"a\": automation"
+
+    let s = mx_t_stem("a", 4800u64)
+    let kn = Vec.with_capacity<Knot>(2u64)
+    kn.push(Knot { at: 0u64, value: 1.0f32 })
+    kn.push(Knot { at: 4801u64, value: 2.0f32 })
+    s.automation.gain = kn
+    assert mx_t_validate_msg([s]) == "stem \"a\": automation"
+
+    let s = mx_t_stem("a", 4800u64)
+    let kn = Vec.with_capacity<Knot>(1u64)
+    kn.push(Knot { at: 0u64, value: std.f32.NAN })
+    s.automation.gain = kn
+    assert mx_t_validate_msg([s]) == "stem \"a\": automation"
+
+    let s = mx_t_stem("a", 4800u64)
+    let kn = Vec.with_capacity<Knot>(1u64)
+    kn.push(Knot { at: 0u64, value: 2.0f32 })
+    s.automation.pan = kn
+    assert mx_t_validate_msg([s]) == "stem \"a\": automation"
+
+    let s = mx_t_stem("a", 4800u64)
+    let kg = Vec.with_capacity<Knot>(2u64)
+    kg.push(Knot { at: 0u64, value: 0.0f32 })
+    kg.push(Knot { at: 4800u64, value: 64.0f32 })
+    s.automation.gain = kg
+    let kp = Vec.with_capacity<Knot>(2u64)
+    kp.push(Knot { at: 0u64, value: -1.0f32 })
+    kp.push(Knot { at: 4800u64, value: 1.0f32 })
+    s.automation.pan = kp
+    assert mx_t_validate_msg([s]) == "ok"
+}
+
+test "mix validate duck doppler and key rules" {
+    assert mx_t_duck_msg(Duck { key: "v", ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "", ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", duck_db: .Some(-6.0f32), ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", headroom_db: .Some(60.0f32), ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", hold_ms: .Some(10000u32), ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", attack_ms: .Some(10000u32), release_ms: .Some(10000u32), ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", duck_db: .Some(0.0f32), ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", duck_db: .Some(-60.0f32), ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", duck_db: .Some(-6.0f32), depth_db: 8.0f32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", attack_ms: .Some(10001u32), ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", attack_ms: .Some(10u32), attack: 961u32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", release_ms: .Some(10001u32), ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", release_ms: .Some(10u32), release: 24001u32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", hold_ms: .Some(10001u32), ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", headroom_db: .Some(-1.0f32), ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", headroom_db: .Some(61.0f32), ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", depth_db: 0.0f32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", depth_db: 61.0f32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", depth_db: 60.0f32, ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", depth_db: std.f32.NAN, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", threshold_db: 1.0f32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", threshold_db: -121.0f32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", threshold_db: 0.0f32, ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", threshold_db: -120.0f32, ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "v", threshold_db: std.f32.NAN, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", attack: 480001u32, ..Duck.default() }) == "stem \"d\": duck"
+    assert mx_t_duck_msg(Duck { key: "v", attack: 480000u32, release: 480000u32, ..Duck.default() }) == "ok"
+    assert mx_t_duck_msg(Duck { key: "nope", ..Duck.default() }) == "stem \"d\": duck needs a dialogue key with no duck of its own"
+    let b = mx_t_stem("d", 4800u64)
+    b.role = Role.Music
+    b.duck = .Some(Duck.default())
+    assert mx_t_validate_msg([b]) == "stem \"d\": duck needs a dialogue key with no duck of its own"
+    let mkey = mx_t_stem("v", 4800u64)
+    mkey.role = Role.Music
+    let b2 = mx_t_stem("d", 4800u64)
+    b2.role = Role.Music
+    b2.duck = .Some(Duck { key: "v", ..Duck.default() })
+    assert mx_t_validate_msg([mkey, b2]) == "stem \"d\": duck needs a dialogue key with no duck of its own"
+
+    assert mx_t_doppler_msg(Doppler.default()) == "ok"
+    assert mx_t_doppler_msg(Doppler { apex: 4800i64, ..Doppler.default() }) == "ok"
+    assert mx_t_doppler_msg(Doppler { closest: 0.0f32, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { closest: -1.0f32, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { closest: std.f32.NAN, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { sound_speed: 0.0f32, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { sound_speed: -1.0f32, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { sound_speed: std.f32.NAN, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { speed: 343.0f32, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { speed: -343.0f32, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { speed: std.f32.NAN, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { speed: 342.9f32, ..Doppler.default() }) == "ok"
+    assert mx_t_doppler_msg(Doppler { apex: -1i64, ..Doppler.default() }) == "stem \"a\": doppler"
+    assert mx_t_doppler_msg(Doppler { apex: 4801i64, ..Doppler.default() }) == "stem \"a\": doppler"
+}
+
+test "mix active boundaries and debug strings" {
+    let s = mx_t_stem("s", 10u64)
+    assert active(s.clone(), 0u64, 1u64)
+    assert active(s.clone(), 9u64, 1u64)
+    assert !active(s.clone(), 10u64, 1u64)
+    assert !active(s.clone(), 0u64, 0u64)
+    s.at = 100i64
+    assert !active(s.clone(), 0u64, 100u64)
+    assert active(s.clone(), 0u64, 101u64)
+    assert active(s.clone(), 109u64, 1u64)
+    assert !active(s.clone(), 110u64, 1u64)
+    s.at = -5i64
+    s.samples = 3u64
+    assert !active(s.clone(), 0u64, 100u64)
+    s.samples = 10u64
+    assert active(s.clone(), 0u64, 5u64)
+    assert !active(s.clone(), 5u64, 1u64)
+    assert active(s.clone(), 4u64, 1u64)
+    s.at = 0i64
+    s.samples = std.u64.MAX
+    assert active(s.clone(), std.u64.MAX - 1u64, 1u64)
+    assert !active(s.clone(), std.u64.MAX, 1u64)
+    s.at = 10i64
+    assert active(s.clone(), 0u64, std.u64.MAX)
+    s.at = 1000i64
+    s.samples = 10u64
+    assert !active(s.clone(), 999u64, 1u64)
+    assert active(s.clone(), 1000u64, 1u64)
+
+    assert mx_is_key(mx_t_stem("k", 10u64))
+    let d = mx_t_stem("d", 10u64)
+    d.duck = .Some(Duck.default())
+    assert !mx_is_key(d)
+    let m = mx_t_stem("m", 10u64)
+    m.role = Role.Music
+    assert !mx_is_key(m)
+    let sf = mx_t_stem("sf", 10u64)
+    sf.role = Role.Sfx
+    assert !mx_is_key(sf)
+    let am = mx_t_stem("am", 10u64)
+    am.role = Role.Ambience
+    assert !mx_is_key(am)
+    assert is_key(mx_t_stem("k", 10u64))
+    let mkey = mx_t_stem("m", 10u64)
+    mkey.role = Role.Music
+    assert !is_key(mkey)
+
+    assert mx_debug_str("a\"b") == "\"a\\\"b\""
+    assert mx_debug_str("a\\b") == "\"a\\\\b\""
+    assert mx_debug_str("a\nb") == "\"a\\nb\""
+    assert mx_debug_str("a\tb") == "\"a\\tb\""
+    assert mx_debug_str("é") == "\"é\""
+    assert mx_neg_i64_u64(std.i64.MIN) == 9223372036854775808u64
+    assert mx_neg_i64_u64(-5i64) == 5u64
+}
+
+test "mix explicit duck ranges silence automation and fades" {
+    let m = mx_t_map1("s", mx_t_flat(400u64, 1.0f32))
+    let base = mx_t_run([mx_t_stem("s", 400u64)], m, 400u64)?
+    let s = mx_t_stem("s", 400u64)
+    s.duck_ranges.push(DuckRange { at: [100u64, 200u64], duck_db: -6.0f32 })
+    let b = mx_t_run([s], m, 400u64)?
+    let ratio = std.f64.pow(10.0f64, -6.0f64 / 20.0f64)
+    assert std.f64.abs(b.pcm[2u64 * 99u64].to_f64() - base.pcm[2u64 * 99u64].to_f64()) < 1.0e-9f64
+    assert std.f64.abs(b.pcm[2u64 * 150u64].to_f64() - base.pcm[2u64 * 150u64].to_f64() * ratio) < 1.0e-6f64
+    assert std.f64.abs(b.pcm[2u64 * 200u64].to_f64() - base.pcm[2u64 * 200u64].to_f64()) < 1.0e-9f64
+    assert b.duck_events == 1u64
+
+    let sm = mx_t_stem("s", 400u64)
+    sm.silence.push([300u64, 350u64])
+    let bm = mx_t_run([sm], m, 400u64)?
+    assert bm.pcm[2u64 * 299u64] == base.pcm[2u64 * 299u64]
+    assert bm.pcm[2u64 * 300u64] == 0.0f32 && bm.pcm[2u64 * 349u64] == 0.0f32
+    assert bm.pcm[2u64 * 350u64] == base.pcm[2u64 * 350u64]
+
+    let sp = mx_t_stem("s", 400u64)
+    let kp = Vec.with_capacity<Knot>(2u64)
+    kp.push(Knot { at: 0u64, value: -1.0f32 })
+    kp.push(Knot { at: 200u64, value: 1.0f32 })
+    sp.automation.pan = kp
+    let bp = mx_t_run([sp], m, 400u64)?
+    assert bp.pcm[0u64] > 0.9f32 && std.f32.abs(bp.pcm[1u64]) < 1.0e-6f32
+    assert std.f32.abs(bp.pcm[2u64 * 100u64] - bp.pcm[2u64 * 100u64 + 1u64]) < 1.0e-5f32
+    assert std.f32.abs(bp.pcm[400u64]) < 1.0e-6f32 && bp.pcm[401u64] > 0.9f32
+
+    let sg = mx_t_stem("s", 400u64)
+    let kg = Vec.with_capacity<Knot>(2u64)
+    kg.push(Knot { at: 0u64, value: 1.0f32 })
+    kg.push(Knot { at: 200u64, value: 0.5f32 })
+    sg.automation.gain = kg
+    let bg = mx_t_run([sg], m, 400u64)?
+    assert std.f64.abs(bg.pcm[2u64 * 100u64].to_f64() / base.pcm[2u64 * 100u64].to_f64() - 0.75f64) < 1.0e-6f64
+    assert std.f64.abs(bg.pcm[2u64 * 300u64].to_f64() / base.pcm[2u64 * 300u64].to_f64() - 0.5f64) < 1.0e-6f64
+
+    let ml = mx_t_map1("s", mx_t_flat(100u64, 1.0f32))
+    let sl = mx_t_stem("s", 100u64)
+    sl.fade_in = 100u32
+    let bl = mx_t_run([sl], ml, 100u64)?
+    let se = mx_t_stem("s", 100u64)
+    se.fade_in = 100u32
+    se.fade_curve = Fade.Exponential
+    let be = mx_t_run([se], ml, 100u64)?
+    let curve = std.f64.expm1(5.0f64 * 0.5f64) / std.f64.expm1(5.0f64)
+    let want = bl.pcm[2u64 * 50u64].to_f64() / 0.5f64 * curve
+    assert std.f64.abs(be.pcm[2u64 * 50u64].to_f64() - want) < 1.0e-6f64
+}
+
+test "mix errors empty blocks alias and keys buses" {
+    let state = MixState.default()
+    state.duck.insert("x", 0.5f64)
+    let empty = Map.new<str, Vec<f32>>()
+    let b0 = mix_block([], empty, 5u64, 0u64, mut state)?
+    assert b0.pcm.is_empty() && b0.max_duck_db == 0.0f32 && b0.duck_events == 0u64
+    assert (state.duck.lookup("x") ?? 0.0f64) == 0.5f64
+
+    let s = mx_t_stem("s", 4u64)
+    let r_missing = try {
+        mix_block([s.clone()], Map.new<str, Vec<f32>>(), 0u64, 4u64, mut MixState.default())?
+        ""
+    } catch {
+        ba_edit.Error { message } => message.clone()
+    }
+    assert r_missing == "missing media for \"s\""
+
+    let v = mx_t_stem("v", 4u64)
+    let d = mx_t_stem("d", 4u64)
+    d.role = Role.Music
+    d.duck = .Some(Duck { key: "v", ..Duck.default() })
+    let r_det = try {
+        Keys.new([d.clone(), v.clone()], Map.new<str, Vec<f32>>(), 0u64, 4u64)?
+        ""
+    } catch {
+        ba_edit.Error { message } => message.clone()
+    }
+    assert r_det == "missing detector \"v\""
+
+    let odd = Vec.with_capacity<f32>(1u64)
+    odd.push(1.0f32)
+    let r_odd = try {
+        mix_block([s.clone()], mx_t_map1("s", odd), 0u64, 1u64, mut MixState.default())?
+        ""
+    } catch {
+        ba_edit.Error { message } => message.clone()
+    }
+    assert r_odd == "stem \"s\": media"
+
+    let loud = mx_t_stem("s", 1u64)
+    loud.gain_ratio = [64u32, 1u32]
+    let maxv = Vec.with_capacity<f32>(2u64)
+    maxv.push(std.f32.MAX)
+    maxv.push(std.f32.MAX)
+    let r_ovf = try {
+        mix_block([loud], mx_t_map1("s", maxv), 0u64, 1u64, mut MixState.default())?
+        ""
+    } catch {
+        ba_edit.Error { message } => message.clone()
+    }
+    assert r_ovf == "post-fader mix overflow"
+
+    let alias_m = mx_t_map1("s", mx_t_flat(8u64, 0.25f32))
+    let alias_s = [mx_t_stem("s", 8u64)]
+    let mb = mx_t_run(alias_s, alias_m, 8u64)?
+    let rb = render_block(alias_s, alias_m, 0u64, 8u64, mut MixState.default())?
+    assert mb.pcm.len() == rb.pcm.len()
+    let ai: u64 = 0u64
+    while ai < mb.pcm.len() {
+        assert mb.pcm[ai].to_bits() == rb.pcm[ai].to_bits()
+        ai += 1u64
+    }
+
+    let kd = Keys.default()
+    let (a0, z0) = mx_bus(kd, "")
+    assert a0 == 0u64 && z0.len() == 0u64
+    let (a1, z1) = mx_bus(kd, "x")
+    assert a1 == 0u64 && z1.len() == 0u64
+
+    let v1 = mx_t_stem("v1", 8u64)
+    let v2 = mx_t_stem("v2", 8u64)
+    let mu = mx_t_stem("m", 8u64)
+    mu.role = Role.Music
+    mu.duck = .Some(Duck.default())
+    let order = Vec.with_capacity<Stem>(3u64)
+    order.push(mu)
+    order.push(v1)
+    order.push(v2)
+    let m1 = Map.new<str, Vec<f32>>()
+    m1.insert("v1", mx_t_flat(8u64, 0.5f32))
+    m1.insert("v2", mx_t_flat(8u64, 0.25f32))
+    let keys1 = Keys.new(order.view_of(), m1, 0u64, 8u64)?
+    let (ba0, ball) = mx_bus(keys1, "")
+    assert ba0 == 0u64 && ball.len() == 8u64
+    assert ball[0u64][0] == 0.5f64 && ball[0u64][1] == 0.5f64
+    let (ba1, bnone) = mx_bus(keys1, "v1")
+    assert ba1 == 0u64 && bnone.len() == 0u64
+
+    let vn = mx_t_stem("v", 4u64)
+    vn.gain_ratio = [2u32, 1u32]
+    let mn = mx_t_stem("m", 4u64)
+    mn.role = Role.Music
+    mn.duck = .Some(Duck { key: "v", ..Duck.default() })
+    let order2 = Vec.with_capacity<Stem>(2u64)
+    order2.push(mn)
+    order2.push(vn)
+    let m2 = Map.new<str, Vec<f32>>()
+    m2.insert("v", mx_t_flat(4u64, 0.5f32))
+    let keys2 = Keys.new(order2.view_of(), m2, 0u64, 4u64)?
+    let (na, named) = mx_bus(keys2, "v")
+    assert na == 0u64 && named.len() == 4u64
+    assert named[0u64][0] == 0.5f64 && named[0u64][1] == 1.0f64
+    let (ea, eall) = mx_bus(keys2, "")
+    assert ea == 0u64 && eall.len() == 0u64
+}
+
+test "mix headroom checkpoint json split property" {
+    let n: u64 = 4096u64
+    let voice = Vec.with_capacity<f32>(n * 2u64)
+    let bed = Vec.with_capacity<f32>(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f64() / 48000.0f64
+        let phase = (i / 500u64) % 2u64
+        let env: f64 = if phase == 0u64 { 0.9f64 } else { 0.1f64 }
+        let vs = env * 0.6f64 * (
+            std.f64.sin(2.0f64 * std.f64.PI * 180.0f64 * t)
+                + 0.5f64 * std.f64.sin(2.0f64 * std.f64.PI * 540.0f64 * t)
+        )
+        voice.push(vs.to_f32())
+        voice.push((vs * 0.85f64).to_f32())
+        let ms = std.f64.sin(2.0f64 * std.f64.PI * 110.0f64 * t) * 0.35f64
+        bed.push(ms.to_f32())
+        bed.push(ms.to_f32())
+        i += 1u64
+    }
+    let v = mx_t_stem("v", n)
+    let d = mx_t_stem("d", n)
+    d.role = Role.Music
+    d.duck = .Some(Duck {
+        key: "v",
+        depth_db: 8.0f32,
+        threshold_db: -28.0f32,
+        attack_ms: .Some(5u32),
+        release_ms: .Some(20u32),
+        hold_ms: .Some(10u32),
+        headroom_db: .Some(4.0f32),
+        ..Duck.default()
+    })
+    let media = Map.new<str, Vec<f32>>()
+    media.insert("v", move voice)
+    media.insert("d", move bed)
+    let stems = Vec.with_capacity<Stem>(2u64)
+    stems.push(v)
+    stems.push(d)
+    let full_state = MixState.default()
+    let full = mix_block(stems.view_of(), media, 0u64, n, mut full_state)?
+    assert full.duck_events > 0u64
+
+    let split_state = MixState.default()
+    let split_pcm = Vec.with_capacity<f32>(n * 2u64)
+    let b1 = mix_block(stems.view_of(), media, 0u64, 300u64, mut split_state)?
+    let p1: u64 = 0u64
+    while p1 < b1.pcm.len() {
+        split_pcm.push(b1.pcm[p1])
+        p1 += 1u64
+    }
+    let b2 = mix_block(stems.view_of(), media, 300u64, 400u64, mut split_state)?
+    let p2: u64 = 0u64
+    while p2 < b2.pcm.len() {
+        split_pcm.push(b2.pcm[p2])
+        p2 += 1u64
+    }
+    let checkpoint = ba_edit.j_encode(MixState.to_json(split_state.clone()))
+    let reloaded = MixState.from_json(ba_edit.j_parse(checkpoint)?)?
+
+    let alt_state = split_state.clone()
+    let alt_pcm = Vec.with_capacity<f32>(n * 2u64)
+    let starts: [u64; 4] = [700u64, 2000u64, 3000u64, 4000u64]
+    let lens: [u64; 4] = [1300u64, 1000u64, 1000u64, 96u64]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let b = mix_block(stems.view_of(), media, starts[k], lens[k], mut split_state)?
+        let a = mix_block(stems.view_of(), media, starts[k], lens[k], mut alt_state)?
+        let r = mix_block(stems.view_of(), media, starts[k], lens[k], mut reloaded)?
+        let j: u64 = 0u64
+        while j < b.pcm.len() {
+            if b.pcm[j].to_bits() != a.pcm[j].to_bits() || b.pcm[j].to_bits() != r.pcm[j].to_bits() {
+                fail ba_edit.err("checkpoint mismatch at block ${k} sample ${j}")
+            }
+            split_pcm.push(b.pcm[j])
+            alt_pcm.push(a.pcm[j])
+            j += 1u64
+        }
+        k += 1u64
+    }
+    assert split_pcm.len() == full.pcm.len()
+    let ci: u64 = 0u64
+    while ci < split_pcm.len() {
+        if split_pcm[ci].to_bits() != full.pcm[ci].to_bits() {
+            fail ba_edit.err("headroom split mismatch at ${ci}: split bits ${split_pcm[ci].to_bits()} full bits ${full.pcm[ci].to_bits()}")
+        }
+        ci += 1u64
+    }
+    assert ba_edit.j_encode(MixState.to_json(split_state)) == ba_edit.j_encode(MixState.to_json(alt_state))
+}

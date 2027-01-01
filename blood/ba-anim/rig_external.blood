@@ -1,0 +1,170 @@
+namespace ba_anim.rig
+
+// Bind external Copy targets once. The external pose is sampled at the
+// identical time, in its own armature space. It does not share bone IDs,
+// rest matrices or animation slots with the owner.
+
+priv const re_KIND_STRETCH_TO: i32 = 15i32
+priv const re_KIND_TRANSFORM_CONSTRAINT: i32 = 19i32
+
+@derive(Copy)
+priv struct re_target {
+    proxy: u64 = 0u64,
+    bone: u64 = 0u64,
+    space: i32 = 0i32,
+    head_tail: f32 = 0.0f32,
+}
+
+priv struct re_source {
+    rig: Rig,
+    targets: Vec<re_target> = [],
+}
+
+pub struct Sources {
+    priv rigs: Map<u64, re_source>,
+    priv count: u64,
+}
+
+pub fn Sources.default() -> Sources {
+    return Sources { rigs: Map.new<u64, re_source>(), count: 0u64 }
+}
+
+priv fn re_resolve_bone(source: re_source, name: str) -> u64 fails { ba_anim.AnimError } {
+    let .Some(bone) = source.rig.pose().names().lookup(name) else {
+        fail ba_anim.err("missing external bone")
+    }
+    return bone
+}
+
+priv fn re_ensure_finite(value: math.Mat4) -> () fails { ba_anim.AnimError } {
+    if !math.Mat4.is_finite(value) {
+        fail ba_anim.err("invalid external pose")
+    }
+    return ()
+}
+
+pub fn Sources.bind(
+    mut s: Sources,
+    object: ba_anim.blend.Value,
+    mut c: ba_anim.blend.Constraint,
+    resolve: (ba_anim.blend.Value) -> Result<ba_anim.blend.Value, ba_anim.AnimError>,
+) -> () fails { ba_anim.AnimError } {
+    let guard = ba_anim.driver.DriverGuard.new()
+    Sources.bind_guarded(mut s, object, mut c, resolve, mut guard)?
+    return ()
+}
+
+pub fn Sources.bind_guarded(
+    mut s: Sources,
+    object: ba_anim.blend.Value,
+    mut c: ba_anim.blend.Constraint,
+    resolve: (ba_anim.blend.Value) -> Result<ba_anim.blend.Value, ba_anim.AnimError>,
+    mut guard: ba_anim.driver.DriverGuard,
+) -> () fails { ba_anim.AnimError } {
+    let supported_kind = c.kind == ba_anim.blend.COPY_LOCATION ||
+        c.kind == ba_anim.blend.COPY_ROTATION ||
+        c.kind == ba_anim.blend.COPY_SCALE ||
+        c.kind == ba_anim.blend.COPY_TRANSFORMS ||
+        c.kind == re_KIND_STRETCH_TO ||
+        c.kind == re_KIND_TRANSFORM_CONSTRAINT
+    if !(supported_kind && c.target_space >= 0i32 && c.target_space <= 2i32) {
+        fail ba_anim.err("unsupported external bone target")
+    }
+    let target_key = c.target
+    if !s.rigs.contains(target_key) {
+        // One level only: never recurse through a dependency cycle.
+        let rig = Rig.bind_resolved_guarded(
+            object.file,
+            object.id_name(),
+            [],
+            resolve,
+            false,
+            mut guard,
+        )?
+        s.rigs.insert(target_key, re_source { rig: rig, targets: [] })
+    }
+    let .Some(source) = s.rigs.remove(target_key) else {
+        fail ba_anim.err("missing source armature")
+    }
+    // Scope allocates real object IDs up from 1; temporary constraint targets
+    // count down from u64::MAX.
+    let proxy = std.u64.MAX - s.count
+    let res = try {
+        let bone = re_resolve_bone(source, c.subtarget)?
+        source.targets.push(re_target {
+            proxy: proxy,
+            bone: bone,
+            space: c.target_space,
+            head_tail: c.head_tail,
+        })
+        c.target = proxy
+        c.head_tail = 0.0f32
+        c.subtarget = ""
+        ()
+    }
+    s.rigs.insert(target_key, move source)
+    match res {
+        .Ok(_) => {
+            s.count += 1u64
+            return ()
+        }
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Sources.sample(
+    mut s: Sources,
+    frame: f32,
+    mut objects: Map<u64, ba_anim.pose.ObjectSpace>,
+) -> () fails { ba_anim.AnimError } {
+    let guard = ba_anim.driver.DriverGuard.new()
+    Sources.sample_guarded(mut s, frame, mut objects, mut guard)?
+    return ()
+}
+
+pub fn Sources.sample_guarded(
+    mut s: Sources,
+    frame: f32,
+    mut objects: Map<u64, ba_anim.pose.ObjectSpace>,
+    mut guard: ba_anim.driver.DriverGuard,
+) -> () fails { ba_anim.AnimError } {
+    let keys = Vec.new<u64>()
+    for k in s.rigs.keys_view() {
+        keys.push(k)
+    }
+    let ki = 0u64
+    while ki < keys.len() {
+        let key = keys[ki]
+        let .Some(source) = s.rigs.remove(key) else {
+            fail ba_anim.err("missing source armature")
+        }
+        let res = try {
+            let sample = Rig.evaluate_guarded(mut source.rig, frame, mut guard)?
+            let armature = source.rig.pose().armature() 
+            let ti = 0u64
+            while ti < source.targets.len() {
+                let target = source.targets[ti]
+                let i = target.bone
+                let m = sample.bones[i]
+                let offset = math.Vec4.scale(m.y_axis, target.head_tail * armature.bones[i].length)
+                m.w_axis = math.Vec4.add(m.w_axis, offset)
+                let value: math.Mat4 = match target.space {
+                    0i32 => math.Mat4.mul(sample.world, m),
+                    1i32 => ba_anim.armature.convert_local(armature, i, sample.bones, m, true)?,
+                    _ => m,
+                }
+                re_ensure_finite(value)?
+                objects.insert(target.proxy, ba_anim.pose.ObjectSpace { world: value, local: value })
+                ti += 1u64
+            }
+            ()
+        }
+        s.rigs.insert(key, move source)
+        match res {
+            .Ok(_) => {}
+            .Err(e) => fail e,
+        }
+        ki += 1u64
+    }
+    return ()
+}

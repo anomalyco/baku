@@ -1,0 +1,181 @@
+namespace ba_snow_gpu
+
+// Rest-pose anchor for snow shading on carried surfaces.
+// Mirrors crates/ba-snow-gpu/src/contact_rest.rs.
+// Every tracked vertex keeps where it sat in the first pose and how deep a
+// fold it lies in, once; the contact shader reads nothing that changes with
+// the pose.
+
+// Curvature (1/m) at which a fold starts and finishes counting as a crease.
+priv const cr_CREASE_0: f32 = 15.0f32
+priv const cr_CREASE_1: f32 = 90.0f32
+// How far snow banks up around a crease, metres.
+priv const cr_CREASE_REACH: f32 = 0.008f32
+
+@derive(Copy, Eq, std.Hash)
+priv struct cr_Key {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+priv fn cr_edge_key(i: u32, j: u32) -> u64 {
+    (i.to_u64() << 32u64) | j.to_u64()
+}
+
+priv fn cr_normalize_or_zero(v: [f32; 3]) -> [f32; 3] {
+    let len: f32 = std.f32.sqrt(v3_len_sq(v))
+    let rcp: f32 = 1.0f32 / len
+    if std.f32.is_finite(rcp) {
+        return v3_scale(v, rcp)
+    }
+    v3_zero()
+}
+
+/// Rest position in metres (xyz) and crease depth in `[0, 1]` (w) per vertex.
+pub fn contact_rest(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> Vec<[f32; 4]> {
+    // Seams split vertices; folds must not stop there.
+    let ids: Map<cr_Key, u64> = Map.with_capacity<cr_Key, u64>(vertices.len())
+    let points: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertices.len())
+    let weld: Vec<u64> = Vec.with_capacity<u64>(vertices.len())
+    let vi = 0u64
+    while vi < vertices.len() {
+        let p: [f32; 3] = vertices[vi]
+        let key: cr_Key = cr_Key {
+            x: std.f32.to_bits(p[0] + 0.0f32),
+            y: std.f32.to_bits(p[1] + 0.0f32),
+            z: std.f32.to_bits(p[2] + 0.0f32),
+        }
+        let found: Option<u64> = ids.lookup(key)
+        if found is .Some(idx) {
+            weld.push(idx)
+        } else {
+            let idx: u64 = points.len()
+            points.push([p[0], p[1], p[2]])
+            ids.insert(key, idx)
+            weld.push(idx)
+        }
+        vi += 1u64
+    }
+
+    let num_points: u64 = points.len()
+    let normals: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(num_points, [0.0f32, 0.0f32, 0.0f32])
+    let edges: Vec<u64> = Vec.with_capacity<u64>(triangles.len() * 6u64)
+    let ti = 0u64
+    while ti < triangles.len() {
+        let t: [u32; 3] = triangles[ti]
+        let ia: u64 = t[0].to_u64()
+        let ib: u64 = t[1].to_u64()
+        let ic: u64 = t[2].to_u64()
+        if ia < weld.len() && ib < weld.len() && ic < weld.len() {
+            let a: u64 = weld[ia]
+            let b: u64 = weld[ib]
+            let c: u64 = weld[ic]
+            let n: [f32; 3] = v3_cross(v3_sub(points[b], points[a]), v3_sub(points[c], points[a]))
+            normals[a] = v3_add(normals[a], n)
+            edges.push(cr_edge_key(a.to_u32(), b.to_u32()))
+            edges.push(cr_edge_key(a.to_u32(), c.to_u32()))
+            normals[b] = v3_add(normals[b], n)
+            edges.push(cr_edge_key(b.to_u32(), c.to_u32()))
+            edges.push(cr_edge_key(b.to_u32(), a.to_u32()))
+            normals[c] = v3_add(normals[c], n)
+            edges.push(cr_edge_key(c.to_u32(), a.to_u32()))
+            edges.push(cr_edge_key(c.to_u32(), b.to_u32()))
+        }
+        ti += 1u64
+    }
+    edges.sort()
+    edges.dedup()
+    let start: Vec<u64> = Vec.filled<u64>(num_points + 1u64, 0u64)
+    let ei = 0u64
+    while ei < edges.len() {
+        let i: u64 = edges[ei] >> 32u64
+        start[i + 1u64] += 1u64
+        ei += 1u64
+    }
+    let si = 0u64
+    while si < num_points {
+        start[si + 1u64] += start[si]
+        si += 1u64
+    }
+
+    let crease: Vec<f32> = Vec.with_capacity<f32>(num_points)
+    let ci = 0u64
+    while ci < num_points {
+        let n: [f32; 3] = cr_normalize_or_zero(normals[ci])
+        let sum: f32 = 0.0f32
+        let count: f32 = 0.0f32
+        let eidx: u64 = start[ci]
+        let eend: u64 = start[ci + 1u64]
+        while eidx < eend {
+            let j: u64 = edges[eidx] & 0xffffffffu64
+            let e: [f32; 3] = v3_sub(points[j], points[ci])
+            let l2: f32 = v3_len_sq(e)
+            if l2 > 1.0e-12f32 {
+                sum += 2.0f32 * v3_dot(n, e) / l2
+                count += 1.0f32
+            }
+            eidx += 1u64
+        }
+        let avg: f32 = sum / std.f32.max(count, 1.0f32)
+        let raw: f32 = (avg - cr_CREASE_0) / (cr_CREASE_1 - cr_CREASE_0)
+        let t: f32 = std.f32.clamp(raw, 0.0f32, 1.0f32)
+        crease.push(t * t * (3.0f32 - 2.0f32 * t))
+        ci += 1u64
+    }
+
+    let total: f32 = 0.0f32
+    let mi = 0u64
+    while mi < edges.len() {
+        let i: u64 = edges[mi] >> 32u64
+        let j: u64 = edges[mi] & 0xffffffffu64
+        total += v3_dist(points[i], points[j])
+        mi += 1u64
+    }
+    let edge_count: u64 = if edges.len() > 1u64 { edges.len() } else { 1u64 }
+    let mean: f32 = total / edge_count.to_f32()
+    let passes: u64 = if mean > 0.0f32 {
+        let ratio: f32 = cr_CREASE_REACH / mean
+        let sq: f32 = ratio * ratio
+        std.f32.clamp(sq, 1.0f32, 12.0f32).to_u64()
+    } else {
+        0u64
+    }
+
+    let pass = 0u64
+    while pass < passes {
+        let next: Vec<f32> = Vec.with_capacity<f32>(num_points)
+        let pi = 0u64
+        while pi < num_points {
+            let around: f32 = 0.0f32
+            let eidx: u64 = start[pi]
+            let eend: u64 = start[pi + 1u64]
+            while eidx < eend {
+                let j: u64 = edges[eidx] & 0xffffffffu64
+                around += crease[j]
+                eidx += 1u64
+            }
+            let count: u64 = start[pi + 1u64] - start[pi]
+            if count == 0u64 {
+                next.push(crease[pi])
+            } else {
+                next.push(0.5f32 * crease[pi] + 0.5f32 * around / count.to_f32())
+            }
+            pi += 1u64
+        }
+        crease = next
+        pass += 1u64
+    }
+
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertices.len())
+    let oi = 0u64
+    while oi < vertices.len() {
+        let p: [f32; 3] = vertices[oi]
+        let wi: u64 = weld[oi]
+        let c: f32 = crease[wi]
+        let depth: f32 = if std.f32.is_finite(c) { c } else { 0.0f32 }
+        out.push([p[0], p[1], p[2], depth])
+        oi += 1u64
+    }
+    out
+}

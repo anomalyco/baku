@@ -1,0 +1,261 @@
+namespace ba_bake_gpu
+
+// Shared bake records, settings, validation, and scene types for the
+// pure-Blood GPU texture baker. UVs have a bottom-left origin; images are
+// stored top down. Positions and unit normals are in the low object's space.
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+    pub gpu_unavailable: bool = false
+}
+
+pub fn err(msg: str) -> Error {
+    Error { message: msg.clone(), gpu_unavailable: false }
+}
+
+pub fn err_no_gpu(msg: str) -> Error {
+    Error { message: msg.clone(), gpu_unavailable: true }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Corner {
+    pub position: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: [f32; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Triangle {
+    pub corners: [Corner; 3]
+    pub material: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum MapKind {
+    Normal,
+    ObjectNormal,
+    Ao,
+    BentNormal,
+    Curvature,
+    Thickness,
+    Height,
+    MaterialId,
+    VertexColor,
+}
+
+pub fn MapKind.to_u32(m: MapKind) -> u32 {
+    match m {
+        .Normal => 0u32,
+        .ObjectNormal => 1u32,
+        .Ao => 2u32,
+        .BentNormal => 3u32,
+        .Curvature => 4u32,
+        .Thickness => 5u32,
+        .Height => 6u32,
+        .MaterialId => 7u32,
+        .VertexColor => 8u32,
+    }
+}
+
+pub fn MapKind.from_u32(v: u32) -> Option<MapKind> {
+    match v {
+        0u32 => .Some(MapKind.Normal),
+        1u32 => .Some(MapKind.ObjectNormal),
+        2u32 => .Some(MapKind.Ao),
+        3u32 => .Some(MapKind.BentNormal),
+        4u32 => .Some(MapKind.Curvature),
+        5u32 => .Some(MapKind.Thickness),
+        6u32 => .Some(MapKind.Height),
+        7u32 => .Some(MapKind.MaterialId),
+        8u32 => .Some(MapKind.VertexColor),
+        _ => .None,
+    }
+}
+
+pub fn MapKind.name(m: MapKind) -> str {
+    match m {
+        .Normal => "normal",
+        .ObjectNormal => "object_normal",
+        .Ao => "ao",
+        .BentNormal => "bent_normal",
+        .Curvature => "curvature",
+        .Thickness => "thickness",
+        .Height => "height",
+        .MaterialId => "material_id",
+        .VertexColor => "vertex_color",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Png8,
+    Png16,
+    Exr32,
+}
+
+pub fn Format.to_u32(f: Format) -> u32 {
+    match f {
+        .Png8 => 0u32,
+        .Png16 => 1u32,
+        .Exr32 => 2u32,
+    }
+}
+
+pub fn Format.from_u32(v: u32) -> Option<Format> {
+    match v {
+        0u32 => .Some(Format.Png8),
+        1u32 => .Some(Format.Png16),
+        2u32 => .Some(Format.Exr32),
+        _ => .None,
+    }
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Png8 => "png",
+        .Png16 => "png",
+        .Exr32 => "exr",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub resolution: u32
+    pub maps: Vec<MapKind>
+    pub format: Format
+    pub directx: bool
+    pub aa: u32
+    pub ao_samples: u32
+    pub ao_distance: f32
+    pub cage_extrusion: f32
+    pub max_ray_distance: f32
+    pub margin_px: u32
+}
+
+pub fn Settings.default() -> Settings {
+    let maps = Vec.new<MapKind>()
+    maps.push(MapKind.Normal)
+    Settings {
+        resolution: 1024u32,
+        maps: maps,
+        format: Format.Png8,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 16u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 16u32,
+    }
+}
+
+pub fn Settings.validate(s: Settings) fails { Error } {
+    if s.resolution < 1u32 || s.resolution > 4096u32 {
+        fail err("resolution must be 1..4096")
+    }
+    if s.maps.len() == 0u64 {
+        fail err("choose one or more distinct maps")
+    }
+    let i: u64 = 0u64
+    while i < s.maps.len() {
+        let j: u64 = 0u64
+        while j < i {
+            if s.maps[j] == s.maps[i] {
+                fail err("choose one or more distinct maps")
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if s.aa != 1u32 && s.aa != 2u32 && s.aa != 4u32 {
+        fail err("aa must be 1, 2 or 4")
+    }
+    if s.ao_samples < 1u32 || s.ao_samples > 64u32 {
+        fail err("ao_samples must be 1..64")
+    }
+    if s.margin_px > 64u32 {
+        fail err("margin_px must be 0..64")
+    }
+    if !(std.f32.is_finite(s.ao_distance)
+        && s.ao_distance > 0.0f32
+        && std.f32.is_finite(s.max_ray_distance)
+        && s.max_ray_distance > 0.0f32
+        && std.f32.is_finite(s.cage_extrusion)
+        && s.cage_extrusion >= 0.0f32) {
+        fail err("expected finite positive distances and non-negative cage_extrusion")
+    }
+}
+
+@derive(Eq, Show)
+pub struct Metrics {
+    pub adapter: str
+    pub covered: u32
+    pub build_ms: f64
+    pub gpu_ms: Option<f64>
+    pub padding_ms: Option<f64>
+    pub readback_ms: f64
+}
+
+pub struct Bake {
+    pub metrics: Metrics
+    pub settings: Settings
+    pub seeds: Vec<u32>
+    pub lookup: Vec<u32>
+    pub data: Vec<u32>
+}
+
+// Prepared scene buffers ready for upload. All fields are plain data so the
+// value is std.Portable + std.Storable.
+//
+// Field layout mirrors geometry.rs plus the derived upload lookup:
+// - low: 16 u32 words per corner (p[4], n[4], t[4], cage[4]), 3 corners/tri.
+// - high: 12 u32 words per corner (p[4], n[4], color[4]), 3 corners/tri.
+// - nodes: 8 u32 words per BVH node (lo.xyz, index, hi.xyz, count).
+// - node_count: nodes.len() / 8.
+// - bins: CSR tile reference table built by geometry.rs (header offsets in
+//   bins[0..tile_total], triangle-list index words after them).
+// - tiles: active tile indices in ascending order.
+// - lookup: inverse of tiles, length ceil(resolution / 8)^2; gpu.rs fills
+//   lookup[tile] = active index. Zero means unused tile (active index 0 is
+//   never looked up for an inactive tile).
+// - active_tiles: tiles.len(); total tiles is ceil(resolution / 8)^2.
+// - bias: source extent * 1e-6.
+// - self_bake: true when high is absent (skip projection, keep rays).
+// - scale: max(max_ray_distance, cage_extrusion), computed from Settings in
+//   gpu.rs and passed as the bake shader's scale parameter.
+pub struct Scene {
+    pub low: Vec<u32>
+    pub high: Vec<u32>
+    pub nodes: Vec<u32>
+    pub node_count: u32
+    pub bins: Vec<u32>
+    pub tiles: Vec<u32>
+    pub lookup: Vec<u32>
+    pub active_tiles: u32
+    pub bias: f32
+    pub self_bake: bool
+    pub scale: f32
+}
+
+pub struct PreparedBake {
+    pub scene: Scene
+    pub settings: Settings
+    pub build_ms: f64
+}
+
+pub struct KernelCache {
+    pub bake_sig: Option<graphics.dispatch.Kernel>
+    pub pad_sig: Option<graphics.dispatch.Kernel>
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    KernelCache {
+        bake_sig: Option<graphics.dispatch.Kernel>.None,
+        pad_sig: Option<graphics.dispatch.Kernel>.None,
+    }
+}
+
+pub const BAKE_PARAM_WORDS: u32 = 28u32
+pub const PAD_PARAM_WORDS: u32 = 4u32

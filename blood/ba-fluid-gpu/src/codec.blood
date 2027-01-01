@@ -1,0 +1,924 @@
+namespace ba_fluid_gpu.codec
+
+// Shared pure-Blood binary compression primitives for BFLD v2, BSAT v2 and BNST v2
+// fluid caches. All encodings are packed, endian-independent little-endian byte
+// streams. Decoding uses checked arithmetic, incremental streaming growth through
+// std.compress.zstd.Decoder.push_bounded, and single-frame RFC 8878 validation via
+// scan_frame so corrupt, truncated, multi-frame or trailing-byte payloads are
+// rejected without ever pre-allocating an untrusted expected length.
+
+/// Uncompressed chunk payload.
+pub const CODEC_RAW: u8 = 0u8
+/// Single-frame RFC 8878 Zstandard chunk payload.
+pub const CODEC_ZSTD: u8 = 1u8
+
+/// Minimum raw chunk length worth sending through the Zstandard encoder.
+priv const ZSTD_MIN_LEN: u64 = 64u64
+/// Maximum decoded bytes staged per streaming push step (fits in L1/L2 cache).
+priv const DECODE_SCRATCH_LEN: u64 = 65536u64
+/// Finite maximum of IEEE-754 binary16 (65504).
+priv const F16_MAX_F32: f32 = 65504.0f32
+/// f64 bounds of i32 for quantized coordinate validation.
+priv const QUANT_MIN_Q: f64 = -2147483648.0f64
+priv const QUANT_MAX_Q: f64 = 2147483647.0f64
+/// 1 << 20: fallback position step denominator (~1 ppm of AABB extent).
+priv const POS_AUTO_STEP_DENOM: f64 = 1048576.0f64
+
+priv fn invalid(message: str) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_geom(message)
+}
+
+/// Guard that `len` elements of `T` cannot overflow the element-byte address space.
+priv fn check_vec_alloc<T>(len: u64, label: str) -> () fails { ba_fluid_gpu.FluidError } {
+    let elem = std.mem.size_of<T>()
+    let _ = std.u64.checked_mul(len, elem) catch {
+        _ => fail invalid("$label: allocation of $len elements failed")
+    }
+}
+
+/// Allocate an empty `Vec<T>` with exact capacity `len`, returning
+/// InvalidGeometry when the element-byte count overflows.
+pub fn try_vec_with_capacity<T>(len: u64, label: str) -> Vec<T> fails { ba_fluid_gpu.FluidError } {
+    check_vec_alloc<T>(len, label)?
+    Vec.with_capacity<T>(len)
+}
+
+/// Allocate a `Vec<T>` of `len` copies of `value`.
+pub fn try_vec_repeat<T: std.Clone>(value: T, len: u64, label: str) -> Vec<T> fails { ba_fluid_gpu.FluidError } {
+    check_vec_alloc<T>(len, label)?
+    Vec.filled<T>(len, value.clone())
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    move out
+}
+
+/// Copy `src` into a freshly allocated `Vec<u8>`.
+pub fn try_vec_copy(src: [u8], label: str) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    check_vec_alloc<u8>(src.len(), label)?
+    copy_bytes(src)
+}
+
+/// Compute BLAKE3-256 over `prefix` immediately followed by `payload`.
+pub fn checksum_split(prefix: [u8], payload: [u8]) -> [u8; 32] {
+    let hasher = std.hash.Blake3.new()
+    hasher.update(prefix)
+    hasher.update(payload)
+    hasher.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked little-endian cursor helpers
+// ---------------------------------------------------------------------------
+
+/// Validate and advance the cursor by `len` bytes, returning `(start, end)`.
+pub fn read_bytes_range(bytes: [u8], mut offset: u64, len: u64, label: str) -> (u64, u64) fails { ba_fluid_gpu.FluidError } {
+    let start = offset
+    let end = std.u64.checked_add(offset, len) catch {
+        _ => fail invalid("$label: offset overflow at byte $offset")
+    }
+    if end > bytes.len() {
+        let remain = if bytes.len() > offset { bytes.len() - offset } else { 0u64 }
+        fail invalid("$label: truncated (need $len bytes at byte $offset, $remain remain)")
+    }
+    offset = end
+    (start, end)
+}
+
+/// Borrow `len` bytes at the cursor and advance the cursor.
+pub fn read_bytes(bytes: [u8], mut offset: u64, len: u64, label: str) -> [u8] from { bytes } fails { ba_fluid_gpu.FluidError } {
+    let (start, end) = read_bytes_range(bytes, mut offset, len, label)?
+    bytes[start..end]
+}
+
+pub fn read_u8(bytes: [u8], mut offset: u64, label: str) -> u8 fails { ba_fluid_gpu.FluidError } {
+    let s = read_bytes(bytes, mut offset, 1u64, label)?
+    s[0]
+}
+
+pub fn read_u16_le(bytes: [u8], mut offset: u64, label: str) -> u16 fails { ba_fluid_gpu.FluidError } {
+    let s = read_bytes(bytes, mut offset, 2u64, label)?
+    std.bytes.load_u16_le(s, 0u64)
+}
+
+pub fn read_u32_le(bytes: [u8], mut offset: u64, label: str) -> u32 fails { ba_fluid_gpu.FluidError } {
+    let s = read_bytes(bytes, mut offset, 4u64, label)?
+    std.bytes.load_u32_le(s, 0u64)
+}
+
+pub fn read_u64_le(bytes: [u8], mut offset: u64, label: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let s = read_bytes(bytes, mut offset, 8u64, label)?
+    std.bytes.load_u64_le(s, 0u64)
+}
+
+pub fn read_f32_le(bytes: [u8], mut offset: u64, label: str) -> f32 fails { ba_fluid_gpu.FluidError } {
+    let bits = read_u32_le(bytes, mut offset, label)?
+    std.f32.from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// Framed chunk compression (raw or single-frame Zstandard)
+// ---------------------------------------------------------------------------
+
+/// Compress one chunk, storing it raw whenever compression does not shrink it.
+pub fn encode_chunk(raw: [u8]) -> (u8, Vec<u8>) {
+    if raw.len() < ZSTD_MIN_LEN {
+        return (CODEC_RAW, copy_bytes(raw))
+    }
+    let compressed = std.compress.zstd.compress(raw)
+    if compressed.len() < raw.len() {
+        return (CODEC_ZSTD, move compressed)
+    }
+    (CODEC_RAW, copy_bytes(raw))
+}
+
+/// Compress multiple independent chunks deterministically in input order.
+pub fn encode_chunks_parallel(raws: [Vec<u8>]) -> Vec<(u8, Vec<u8>)> {
+    let out = Vec.with_capacity<(u8, Vec<u8>)>(raws.len())
+    for raw in raws {
+        out.push(encode_chunk(raw.view_of()))
+    }
+    move out
+}
+
+/// Append an already-encoded chunk as `codec: u8`, `stored_len: u64` LE, `data`.
+pub fn write_encoded_chunk(mut out: Vec<u8>, codec: u8, data: [u8]) {
+    out.push(codec)
+    out.push_u64_le(data.len())
+    out.push_bytes(data)
+}
+
+/// Read a framed chunk header and return `(codec, start, end)` byte range.
+pub fn read_chunk_range(bytes: [u8], mut offset: u64, label: str) -> (u8, u64, u64) fails { ba_fluid_gpu.FluidError } {
+    let codec = read_u8(bytes, mut offset, label)?
+    if codec != CODEC_RAW && codec != CODEC_ZSTD {
+        fail invalid("$label: unknown chunk codec $codec")
+    }
+    let stored_len = read_u64_le(bytes, mut offset, label)?
+    let (start, end) = read_bytes_range(bytes, mut offset, stored_len, label)?
+    (codec, start, end)
+}
+
+/// Read a framed chunk header and borrow its stored bytes without allocating.
+pub fn read_chunk_slice(bytes: [u8], mut offset: u64, label: str) -> (u8, [u8]) from { bytes } fails { ba_fluid_gpu.FluidError } {
+    let (codec, start, end) = read_chunk_range(bytes, mut offset, label)?
+    (codec, bytes[start..end])
+}
+
+/// Decode a framed chunk whose exact uncompressed byte length is `expected_len`.
+///
+/// For Zstandard chunks the payload must be exactly one complete RFC 8878 frame
+/// (verified by scan_frame) and output memory grows incrementally as bytes
+/// actually emerge, bounded by `expected_len`.
+pub fn decode_chunk_exact(codec: u8, stored: [u8], expected_len: u64, label: str) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    if codec == CODEC_RAW {
+        if stored.len() != expected_len {
+            fail invalid("$label: raw chunk length ${stored.len()} != expected $expected_len")
+        }
+        return try_vec_copy(stored, label)?
+    }
+    if codec == CODEC_ZSTD {
+        if stored.is_empty() {
+            fail invalid("$label: empty zstd chunk")
+        }
+        let (_, frame_len) = std.compress.zstd.scan_frame(stored) catch {
+            e => fail invalid("$label: invalid zstd header: $e")
+        }
+        if frame_len != stored.len() {
+            fail invalid("$label: ${stored.len() - frame_len} trailing bytes after zstd frame")
+        }
+        let initial: u64 = if expected_len == 0u64 {
+            0u64
+        } else {
+            let scaled = std.u64.saturating_mul(stored.len(), 4u64)
+            ba_fluid_gpu.min_u64(expected_len, ba_fluid_gpu.max_u64(scaled, 4096u64))
+        }
+        let out: Vec<u8> = try_vec_with_capacity<u8>(initial, label)?
+        let opts = std.compress.zstd.DecodeOptions {
+            max_out: expected_len,
+            max_window: std.compress.zstd.MAX_DECODE_WINDOW,
+            reject_large_window: false,
+        }
+        let dec = std.compress.zstd.Decoder.with_options(opts)
+        let consumed: u64 = 0u64
+        let produced: u64 = 1u64
+        while consumed < stored.len() || produced != 0u64 {
+            let chunk = stored[consumed..stored.len()]
+            let (c, p) = dec.push_bounded(chunk, DECODE_SCRATCH_LEN, mut out) catch {
+                e => fail invalid("$label: corrupt zstd stream: $e")
+            }
+            if c == 0u64 && p == 0u64 {
+                if consumed < stored.len() {
+                    fail invalid("$label: corrupt zstd stream: decoder made no progress")
+                }
+                break
+            }
+            consumed += c
+            produced = p
+        }
+        let _total = dec.finish(mut out) catch {
+            e => fail invalid("$label: corrupt zstd trailer: $e")
+        }
+        if out.len() < expected_len {
+            fail invalid("$label: truncated zstd stream (decoded ${out.len()} of $expected_len bytes)")
+        }
+        if out.len() > expected_len {
+            fail invalid("$label: zstd stream exceeds expected $expected_len bytes")
+        }
+        return move out
+    }
+    fail invalid("$label: unknown chunk codec $codec")
+}
+
+/// One framed chunk decode specification for decode_chunks_parallel.
+@derive(Eq, Show)
+pub struct ChunkSpec {
+    pub codec: u8
+    pub stored: Vec<u8>
+    pub expected_len: u64
+    pub label: str
+}
+
+/// Decode multiple independent framed chunks deterministically in input order.
+pub fn decode_chunks_parallel(specs: [ChunkSpec]) -> Vec<Vec<u8>> fails { ba_fluid_gpu.FluidError } {
+    let out = Vec.with_capacity<Vec<u8>>(specs.len())
+    for spec in specs {
+        out.push(decode_chunk_exact(spec.codec, spec.stored.view_of(), spec.expected_len, spec.label)?)
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Zigzag, byte-shuffle, and delta/XOR column transforms (all explicit LE)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn zigzag_i16(v: i16) -> u16 {
+    let bits: u16 = v.to_u16()
+    let doubled: u16 = bits << 1u16
+    let sign_mask: u16 = if v < 0i16 { 0xffffu16 } else { 0u16 }
+    doubled ^ sign_mask
+}
+
+pub fn unzigzag_u16(v: u16) -> i16 {
+    let half: i32 = (v >> 1u16).to_i32()
+    let low: i32 = (v & 1u16).to_i32()
+    (half ^ (-low)).to_i16()
+}
+
+@overflow(wrap)
+pub fn zigzag_i32(v: i32) -> u32 {
+    let bits: u32 = std.i32.cast_unsigned(v)
+    let doubled: u32 = bits << 1u32
+    let sign_mask: u32 = if v < 0i32 { 0xffffffffu32 } else { 0u32 }
+    doubled ^ sign_mask
+}
+
+pub fn unzigzag_u32(v: u32) -> i32 {
+    let half: i32 = (v >> 1u32).to_i32()
+    let low: i32 = (v & 1u32).to_i32()
+    half ^ (-low)
+}
+
+@overflow(wrap)
+pub fn zigzag_i64(v: i64) -> u64 {
+    let bits: u64 = std.i64.cast_unsigned(v)
+    let doubled: u64 = bits << 1u64
+    let sign_mask: u64 = if v < 0i64 { 0xffffffffffffffffu64 } else { 0u64 }
+    doubled ^ sign_mask
+}
+
+pub fn unzigzag_u64(v: u64) -> i64 {
+    let half: i64 = (v >> 1u64).to_i64()
+    let low: i64 = (v & 1u64).to_i64()
+    half ^ (-low)
+}
+
+/// Byte-shuffle `u16` values into 2 contiguous LE byte planes (`2 * n` bytes).
+pub fn shuffle_u16(values: [u16]) -> Vec<u8> {
+    let n = values.len()
+    let out = Vec.filled<u8>(n * 2u64, 0u8)
+    let i: u64 = 0u64
+    while i < n {
+        let v = values[i]
+        out[i] = (v & 0xffu16).to_u8()
+        out[n + i] = (v >> 8u16).to_u8()
+        i += 1u64
+    }
+    move out
+}
+
+/// Inverse of shuffle_u16.
+pub fn unshuffle_u16(src: [u8], n: u64, label: str) -> Vec<u16> fails { ba_fluid_gpu.FluidError } {
+    let expected = std.u64.checked_mul(n, 2u64) catch {
+        _ => fail invalid("$label: u16 plane length overflow")
+    }
+    if src.len() != expected {
+        fail invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<u16>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let lo = src[i].to_u16()
+        let hi = src[n + i].to_u16()
+        out.push(lo | (hi << 8u16))
+        i += 1u64
+    }
+    move out
+}
+
+/// XOR-delta then 2-byte shuffle `u16` values (ideal for `f16` streams).
+pub fn encode_u16_xor_shuf(values: [u16]) -> Vec<u8> {
+    let n = values.len()
+    let out = Vec.filled<u8>(n * 2u64, 0u8)
+    let prev: u16 = 0u16
+    let i: u64 = 0u64
+    while i < n {
+        let v = values[i]
+        let x = v ^ prev
+        prev = v
+        out[i] = (x & 0xffu16).to_u8()
+        out[n + i] = (x >> 8u16).to_u8()
+        i += 1u64
+    }
+    move out
+}
+
+/// Inverse of encode_u16_xor_shuf.
+pub fn decode_u16_xor_shuf(src: [u8], n: u64, label: str) -> Vec<u16> fails { ba_fluid_gpu.FluidError } {
+    let expected = std.u64.checked_mul(n, 2u64) catch {
+        _ => fail invalid("$label: u16 plane length overflow")
+    }
+    if src.len() != expected {
+        fail invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<u16>(n)
+    let prev: u16 = 0u16
+    let i: u64 = 0u64
+    while i < n {
+        let x = src[i].to_u16() | (src[n + i].to_u16() << 8u16)
+        let v = prev ^ x
+        prev = v
+        out.push(v)
+        i += 1u64
+    }
+    move out
+}
+
+/// Wrapping-delta + zigzag + 2-byte shuffle for `i16` values.
+pub fn encode_i16_delta_shuf(values: [i16]) -> Vec<u8> {
+    let n = values.len()
+    let out = Vec.filled<u8>(n * 2u64, 0u8)
+    let prev: i16 = 0i16
+    let i: u64 = 0u64
+    while i < n {
+        let v = values[i]
+        let delta = std.i16.wrapping_sub(v, prev)
+        prev = v
+        let z = zigzag_i16(delta)
+        out[i] = (z & 0xffu16).to_u8()
+        out[n + i] = (z >> 8u16).to_u8()
+        i += 1u64
+    }
+    move out
+}
+
+/// Inverse of encode_i16_delta_shuf.
+pub fn decode_i16_delta_shuf(src: [u8], n: u64, label: str) -> Vec<i16> fails { ba_fluid_gpu.FluidError } {
+    let expected = std.u64.checked_mul(n, 2u64) catch {
+        _ => fail invalid("$label: i16 plane length overflow")
+    }
+    if src.len() != expected {
+        fail invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<i16>(n)
+    let prev: i16 = 0i16
+    let i: u64 = 0u64
+    while i < n {
+        let zz = src[i].to_u16() | (src[n + i].to_u16() << 8u16)
+        let v = std.i16.wrapping_add(prev, unzigzag_u16(zz))
+        prev = v
+        out.push(v)
+        i += 1u64
+    }
+    move out
+}
+
+/// Wrapping-delta + zigzag + 4-byte shuffle for `i32` values.
+pub fn encode_i32_delta_shuf(values: [i32]) -> Vec<u8> {
+    let n = values.len()
+    let out = Vec.filled<u8>(n * 4u64, 0u8)
+    let prev: i32 = 0i32
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    while i < n {
+        let v = values[i]
+        let delta = std.i32.wrapping_sub(v, prev)
+        prev = v
+        let z = zigzag_i32(delta)
+        out[i] = (z & 0xffu32).to_u8()
+        out[n + i] = ((z >> 8u32) & 0xffu32).to_u8()
+        out[n2 + i] = ((z >> 16u32) & 0xffu32).to_u8()
+        out[n3 + i] = ((z >> 24u32) & 0xffu32).to_u8()
+        i += 1u64
+    }
+    move out
+}
+
+/// Inverse of encode_i32_delta_shuf.
+pub fn decode_i32_delta_shuf(src: [u8], n: u64, label: str) -> Vec<i32> fails { ba_fluid_gpu.FluidError } {
+    let expected = std.u64.checked_mul(n, 4u64) catch {
+        _ => fail invalid("$label: i32 plane length overflow")
+    }
+    if src.len() != expected {
+        fail invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<i32>(n)
+    let prev: i32 = 0i32
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    while i < n {
+        let zz = src[i].to_u32()
+            | (src[n + i].to_u32() << 8u32)
+            | (src[n2 + i].to_u32() << 16u32)
+            | (src[n3 + i].to_u32() << 24u32)
+        let v = std.i32.wrapping_add(prev, unzigzag_u32(zz))
+        prev = v
+        out.push(v)
+        i += 1u64
+    }
+    move out
+}
+
+/// Wrapping-delta + zigzag + 4-byte shuffle for `u32` values.
+pub fn encode_u32_delta_shuf(values: [u32]) -> Vec<u8> {
+    let n = values.len()
+    let out = Vec.filled<u8>(n * 4u64, 0u8)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    while i < n {
+        let v = values[i]
+        let delta = std.u32.cast_signed(std.u32.wrapping_sub(v, prev))
+        prev = v
+        let z = zigzag_i32(delta)
+        out[i] = (z & 0xffu32).to_u8()
+        out[n + i] = ((z >> 8u32) & 0xffu32).to_u8()
+        out[n2 + i] = ((z >> 16u32) & 0xffu32).to_u8()
+        out[n3 + i] = ((z >> 24u32) & 0xffu32).to_u8()
+        i += 1u64
+    }
+    move out
+}
+
+/// Inverse of encode_u32_delta_shuf.
+pub fn decode_u32_delta_shuf(src: [u8], n: u64, label: str) -> Vec<u32> fails { ba_fluid_gpu.FluidError } {
+    let expected = std.u64.checked_mul(n, 4u64) catch {
+        _ => fail invalid("$label: u32 plane length overflow")
+    }
+    if src.len() != expected {
+        fail invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<u32>(n)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    while i < n {
+        let zz = src[i].to_u32()
+            | (src[n + i].to_u32() << 8u32)
+            | (src[n2 + i].to_u32() << 16u32)
+            | (src[n3 + i].to_u32() << 24u32)
+        let v = std.u32.wrapping_add(prev, std.i32.cast_unsigned(unzigzag_u32(zz)))
+        prev = v
+        out.push(v)
+        i += 1u64
+    }
+    move out
+}
+
+/// Wrapping-delta + zigzag + 8-byte shuffle for `u64` values.
+pub fn encode_u64_delta_shuf(values: [u64]) -> Vec<u8> {
+    let n = values.len()
+    let out = Vec.filled<u8>(n * 8u64, 0u8)
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    let n4 = n * 4u64
+    let n5 = n * 5u64
+    let n6 = n * 6u64
+    let n7 = n * 7u64
+    while i < n {
+        let v = values[i]
+        let delta = std.u64.cast_signed(std.u64.wrapping_sub(v, prev))
+        prev = v
+        let z = zigzag_i64(delta)
+        out[i] = (z & 0xffu64).to_u8()
+        out[n + i] = ((z >> 8u64) & 0xffu64).to_u8()
+        out[n2 + i] = ((z >> 16u64) & 0xffu64).to_u8()
+        out[n3 + i] = ((z >> 24u64) & 0xffu64).to_u8()
+        out[n4 + i] = ((z >> 32u64) & 0xffu64).to_u8()
+        out[n5 + i] = ((z >> 40u64) & 0xffu64).to_u8()
+        out[n6 + i] = ((z >> 48u64) & 0xffu64).to_u8()
+        out[n7 + i] = ((z >> 56u64) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    move out
+}
+
+/// Inverse of encode_u64_delta_shuf.
+pub fn decode_u64_delta_shuf(src: [u8], n: u64, label: str) -> Vec<u64> fails { ba_fluid_gpu.FluidError } {
+    let expected = std.u64.checked_mul(n, 8u64) catch {
+        _ => fail invalid("$label: u64 plane length overflow")
+    }
+    if src.len() != expected {
+        fail invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<u64>(n)
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    let n4 = n * 4u64
+    let n5 = n * 5u64
+    let n6 = n * 6u64
+    let n7 = n * 7u64
+    while i < n {
+        let zz = src[i].to_u64()
+            | (src[n + i].to_u64() << 8u64)
+            | (src[n2 + i].to_u64() << 16u64)
+            | (src[n3 + i].to_u64() << 24u64)
+            | (src[n4 + i].to_u64() << 32u64)
+            | (src[n5 + i].to_u64() << 40u64)
+            | (src[n6 + i].to_u64() << 48u64)
+            | (src[n7 + i].to_u64() << 56u64)
+        let v = std.u64.wrapping_add(prev, std.i64.cast_unsigned(unzigzag_u64(zz)))
+        prev = v
+        out.push(v)
+        i += 1u64
+    }
+    move out
+}
+
+/// Bit-exact `f32` XOR-delta + 4-byte shuffle over the first `n` elements.
+pub fn encode_f32_xor_shuf_iter(n: u64, values: [f32]) -> Vec<u8> {
+    let out = Vec.filled<u8>(n * 4u64, 0u8)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    while i < n {
+        let bits = std.f32.to_bits(values[i])
+        let x = bits ^ prev
+        prev = bits
+        out[i] = (x & 0xffu32).to_u8()
+        out[n + i] = ((x >> 8u32) & 0xffu32).to_u8()
+        out[n2 + i] = ((x >> 16u32) & 0xffu32).to_u8()
+        out[n3 + i] = ((x >> 24u32) & 0xffu32).to_u8()
+        i += 1u64
+    }
+    move out
+}
+
+/// Bit-exact `f32` XOR-delta + 4-byte shuffle for a slice.
+pub fn encode_f32_xor_shuf(values: [f32]) -> Vec<u8> {
+    encode_f32_xor_shuf_iter(values.len(), values)
+}
+
+/// Inverse of encode_f32_xor_shuf, rejecting any non-finite decoded float.
+pub fn decode_f32_xor_shuf(src: [u8], n: u64, label: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    let expected = std.u64.checked_mul(n, 4u64) catch {
+        _ => fail invalid("$label: f32 plane length overflow")
+    }
+    if src.len() != expected {
+        fail invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<f32>(n)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    while i < n {
+        let x = src[i].to_u32()
+            | (src[n + i].to_u32() << 8u32)
+            | (src[n2 + i].to_u32() << 16u32)
+            | (src[n3 + i].to_u32() << 24u32)
+        let bits = prev ^ x
+        prev = bits
+        let v = std.f32.from_bits(bits)
+        if !std.f32.is_finite(v) {
+            fail invalid("$label: non-finite f32 at index $i")
+        }
+        out.push(v)
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Quantized 3D positions (relative step, never a fixed global u16 box)
+// ---------------------------------------------------------------------------
+
+priv fn quantize_plane_for_encode(points: [[f32; 3]], axis: u64, origin: f32, step_d: f64) -> Option<Vec<u8>> {
+    let n = points.len()
+    let qbuf = Vec.filled<i32>(n, 0i32)
+    let orig_d = origin.to_f64()
+    let i: u64 = 0u64
+    while i < n {
+        let p = points[i]
+        let q = std.f64.round((p[axis].to_f64() - orig_d) / step_d)
+        if !std.f64.is_finite(q) || q < QUANT_MIN_Q || q > QUANT_MAX_Q {
+            return .None
+        }
+        qbuf[i] = q.to_i32()
+        i += 1u64
+    }
+    .Some(encode_i32_delta_shuf(qbuf.view_of()))
+}
+
+/// Try to quantize `points` to i32 steps of size `step` around the AABB midpoint.
+pub fn try_encode_quantized_vec3(points: [[f32; 3]], step: f32) -> Option<([f32; 3], [Vec<u8>; 3])> {
+    if points.is_empty() || !std.f32.is_finite(step) || step <= 0.0f32 {
+        return .None
+    }
+    let first = points[0]
+    let lo = first
+    let hi = first
+    let idx: u64 = 1u64
+    while idx < points.len() {
+        let p = points[idx]
+        let a: u64 = 0u64
+        while a < 3u64 {
+            lo[a] = std.f32.min(lo[a], p[a])
+            hi[a] = std.f32.max(hi[a], p[a])
+            a += 1u64
+        }
+        idx += 1u64
+    }
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let step_d = step.to_f64()
+    let a: u64 = 0u64
+    while a < 3u64 {
+        let mid = ((lo[a].to_f64() + hi[a].to_f64()) * 0.5f64).to_f32()
+        if !std.f32.is_finite(mid) {
+            return .None
+        }
+        let q_lo = std.f64.round((lo[a].to_f64() - mid.to_f64()) / step_d)
+        let q_hi = std.f64.round((hi[a].to_f64() - mid.to_f64()) / step_d)
+        let lo_ok = std.f32.is_finite((mid.to_f64() + q_lo * step_d).to_f32())
+        let hi_ok = std.f32.is_finite((mid.to_f64() + q_hi * step_d).to_f32())
+        if !std.f64.is_finite(q_lo) || !std.f64.is_finite(q_hi) || q_lo < QUANT_MIN_Q || q_hi > QUANT_MAX_Q || !lo_ok || !hi_ok {
+            return .None
+        }
+        origin[a] = mid
+        a += 1u64
+    }
+    let p0 = quantize_plane_for_encode(points, 0u64, origin[0], step_d)?
+    let p1 = quantize_plane_for_encode(points, 1u64, origin[1], step_d)?
+    let p2 = quantize_plane_for_encode(points, 2u64, origin[2], step_d)?
+    let planes: [Vec<u8>; 3] = [move p0, move p1, move p2]
+    .Some((origin, move planes))
+}
+
+/// Choose a fallback quantization step (~1 ppm of max AABB extent).
+pub fn auto_pos_step(points: [[f32; 3]]) -> Option<f32> {
+    if points.is_empty() {
+        return .None
+    }
+    let first = points[0]
+    let lo = first
+    let hi = first
+    let idx: u64 = 1u64
+    while idx < points.len() {
+        let p = points[idx]
+        let a: u64 = 0u64
+        while a < 3u64 {
+            lo[a] = std.f32.min(lo[a], p[a])
+            hi[a] = std.f32.max(hi[a], p[a])
+            a += 1u64
+        }
+        idx += 1u64
+    }
+    let e0 = hi[0].to_f64() - lo[0].to_f64()
+    let e1 = hi[1].to_f64() - lo[1].to_f64()
+    let e2 = hi[2].to_f64() - lo[2].to_f64()
+    let extent = std.f64.max(std.f64.max(e0, e1), e2)
+    if !std.f64.is_finite(extent) || extent <= 0.0f64 {
+        return .None
+    }
+    let step = (extent / POS_AUTO_STEP_DENOM).to_f32()
+    if std.f32.is_finite(step) && step > 0.0f32 {
+        .Some(step)
+    } else {
+        .None
+    }
+}
+
+/// Decode one quantized coordinate axis produced by try_encode_quantized_vec3.
+pub fn decode_quantized_axis(src: [u8], n: u64, origin: f32, step: f32, label: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(origin) || !std.f32.is_finite(step) || step <= 0.0f32 {
+        fail invalid("$label: invalid quantization origin ($origin) or step ($step)")
+    }
+    let qs = decode_i32_delta_shuf(src, n, label)?
+    let orig_d = origin.to_f64()
+    let step_d = step.to_f64()
+    let out = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let q = qs[i]
+        let v = (orig_d + q.to_f64() * step_d).to_f32()
+        if !std.f32.is_finite(v) {
+            fail invalid("$label: decoded position at index $i is not finite")
+        }
+        out.push(v)
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Octahedral snorm16 unit normals (oct16)
+// ---------------------------------------------------------------------------
+
+priv fn sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+}
+
+/// Encode a unit normal into signed-normalized 16-bit octahedral coordinates.
+pub fn encode_oct16(n: [f32; 3]) -> [i16; 2] {
+    let l1 = std.f32.abs(n[0]) + std.f32.abs(n[1]) + std.f32.abs(n[2])
+    if !std.f32.is_finite(l1) || l1 <= 0.0f32 {
+        return [0i16, 0i16]
+    }
+    let x0 = n[0] / l1
+    let y0 = n[1] / l1
+    let x = x0
+    let y = y0
+    if n[2] < 0.0f32 {
+        let ox = (1.0f32 - std.f32.abs(y0)) * sign_not_zero(x0)
+        let oy = (1.0f32 - std.f32.abs(x0)) * sign_not_zero(y0)
+        x = ox
+        y = oy
+    }
+    let cx = ba_fluid_gpu.clamp_f32(x, -1.0f32, 1.0f32)
+    let cy = ba_fluid_gpu.clamp_f32(y, -1.0f32, 1.0f32)
+    [
+        std.f32.to_i16(std.f32.round(cx * 32767.0f32)),
+        std.f32.to_i16(std.f32.round(cy * 32767.0f32)),
+    ]
+}
+
+/// Decode signed-normalized 16-bit octahedral coordinates into a unit normal.
+pub fn decode_oct16(ox: i16, oy: i16) -> [f32; 3] {
+    let x0 = ba_fluid_gpu.clamp_f32(ox.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let y0 = ba_fluid_gpu.clamp_f32(oy.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let z = 1.0f32 - std.f32.abs(x0) - std.f32.abs(y0)
+    let x = x0
+    let y = y0
+    if z < 0.0f32 {
+        let nx = (1.0f32 - std.f32.abs(y0)) * sign_not_zero(x0)
+        let ny = (1.0f32 - std.f32.abs(x0)) * sign_not_zero(y0)
+        x = nx
+        y = ny
+    }
+    let len = std.f32.sqrt(x * x + y * y + z * z)
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        [x / len, y / len, z / len]
+    } else {
+        [0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Half-precision (f16) and power-of-two scaled f16 helpers
+// ---------------------------------------------------------------------------
+
+priv fn f32_is_normal(v: f32) -> bool {
+    let exp = (std.f32.to_bits(v) >> 23u32) & 0xffu32
+    exp != 0u32 && exp != 0xffu32
+}
+
+priv fn f32_is_sign_negative(v: f32) -> bool {
+    (std.f32.to_bits(v) >> 31u32) != 0u32
+}
+
+/// Convert `v` to IEEE-754 `f16` bits, returning None if it overflows to
+/// infinity or is non-finite.
+pub fn f32_to_f16_finite(v: f32) -> Option<u16> {
+    if !std.f32.is_finite(v) || std.f32.abs(v) > F16_MAX_F32 {
+        return .None
+    }
+    let h: f16 = std.f32.to_f16(v)
+    let f: f32 = std.f16.to_f32(h)
+    if std.f32.is_finite(f) {
+        .Some(std.f16.to_bits(h))
+    } else {
+        .None
+    }
+}
+
+/// Decode `f16` bits, rejecting NaN and infinity.
+pub fn f16_bits_to_f32_finite(bits: u16, label: str, index: u64) -> f32 fails { ba_fluid_gpu.FluidError } {
+    let h: f16 = std.f16.from_bits(bits)
+    let f: f32 = std.f16.to_f32(h)
+    if !std.f32.is_finite(f) {
+        fail invalid("$label: non-finite f16 at index $index")
+    }
+    f
+}
+
+/// Try to encode `n` `f32` values as `f16` XOR-delta + 2-byte shuffle.
+pub fn try_encode_f16_xor_shuf_iter(n: u64, values: [f32]) -> Option<Vec<u8>> {
+    let bits = Vec.with_capacity<u16>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = f32_to_f16_finite(values[i])?
+        bits.push(b)
+        i += 1u64
+    }
+    .Some(encode_u16_xor_shuf(bits.view_of()))
+}
+
+/// Try to encode `f32` values as `f16` XOR-delta + 2-byte shuffle.
+pub fn try_encode_f16_xor_shuf(values: [f32]) -> Option<Vec<u8>> {
+    try_encode_f16_xor_shuf_iter(values.len(), values)
+}
+
+/// Decode an `f16` XOR-delta + 2-byte shuffled plane into finite `f32` values.
+pub fn decode_f16_xor_shuf(src: [u8], n: u64, label: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    let bits = decode_u16_xor_shuf(src, n, label)?
+    let out = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    for b in bits {
+        out.push(f16_bits_to_f32_finite(b, label, i)?)
+        i += 1u64
+    }
+    move out
+}
+
+/// Choose an exact power-of-two normal `f32` scale so that `max_abs / scale`
+/// sits near `32768.0`.
+pub fn scaled_f16_scale(max_abs: f32) -> Option<f32> {
+    if !std.f32.is_finite(max_abs) || max_abs <= 0.0f32 || !f32_is_normal(max_abs) {
+        return .None
+    }
+    let exp_u = (std.f32.to_bits(max_abs) >> 23u32) & 0xffu32
+    let exp = exp_u.to_i32() - 127i32
+    let scale_exp = exp - 14i32
+    if scale_exp < -126i32 || scale_exp > 127i32 {
+        return .None
+    }
+    let scale_bits = (scale_exp + 127i32).to_u32() << 23u32
+    let scale = std.f32.from_bits(scale_bits)
+    let ratio = max_abs.to_f64() / scale.to_f64()
+    if f32_is_normal(scale) && ratio <= 65504.0f64 {
+        .Some(scale)
+    } else {
+        .None
+    }
+}
+
+/// Quantize a single finite `f32` using `scale` from scaled_f16_scale.
+pub fn quantize_scaled_f16(v: f32, scale: f32, toward_zero: bool) -> Option<u16> {
+    if v == 0.0f32 {
+        if f32_is_sign_negative(v) {
+            return .Some(0x8000u16)
+        }
+        return .Some(0u16)
+    }
+    let scaled = (v.to_f64() / scale.to_f64()).to_f32()
+    let bits = f32_to_f16_finite(scaled)?
+    let scale_d = scale.to_f64()
+    if toward_zero {
+        let limit = std.f32.abs(v)
+        while (bits & 0x7fffu16) != 0u16 {
+            let decoded = (std.f16.to_f32(std.f16.from_bits(bits)).to_f64() * scale_d).to_f32()
+            if std.f32.is_finite(decoded) && std.f32.abs(decoded) <= limit {
+                break
+            }
+            bits = std.u16.wrapping_sub(bits, 1u16)
+        }
+    }
+    let decoded = (std.f16.to_f32(std.f16.from_bits(bits)).to_f64() * scale_d).to_f32()
+    if !std.f32.is_finite(decoded) || decoded == 0.0f32 {
+        return .None
+    }
+    .Some(bits)
+}
+
+/// Reconstruct a single `f32` from scaled `f16` bits, rejecting non-finite
+/// inputs or outputs.
+pub fn dequantize_scaled_f16(bits: u16, scale: f32, label: str, index: u64) -> f32 fails { ba_fluid_gpu.FluidError } {
+    let h = f16_bits_to_f32_finite(bits, label, index)?
+    let v = (h.to_f64() * scale.to_f64()).to_f32()
+    if !std.f32.is_finite(v) {
+        fail invalid("$label: scaled f16 overflow at index $index")
+    }
+    v
+}

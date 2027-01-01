@@ -1,0 +1,481 @@
+namespace ba_core.blend_bridge.shader_closure
+
+// Additional Cycles closures transported in the existing content-addressed
+// asset vocabulary. The environment Vector and emission Strength sockets
+// carry the two varying inputs; the worker restores the closure before SVM
+// compilation. No file name or arbitrary socket name comes from the asset.
+
+// Every socket stays linkable: strand attributes and textures drive melanin,
+// tint and the random terms as often as color.
+priv fn ph_storage_int(file: ba_blend.Blend, old: u64, name: str, default: i64) -> i64 {
+    let .Some(value) = file.get(old) else {
+        return default
+    }
+    let .Some(storage) = value.follow("storage") else {
+        return default
+    }
+    storage.int(name)
+}
+
+priv fn sc_node_default_str(n: ba_blend.Node, key: str, fallback: str) -> str {
+    let .Some(s) = n.input(key) else {
+        return fallback.clone()
+    }
+    match ba_blend.SocketValue.as_str(s.default) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn sc_any_linked(n: ba_blend.Node, names: [str]) -> bool {
+    for name in names {
+        match n.input(name) {
+            .Some(s) => {
+                if s.linked {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn sc_node_float(n: ba_blend.Node, key: str, fallback: f32) -> f32 {
+    match n.input(key) {
+        .Some(s) => ba_blend.Socket.float(s),
+        .None => fallback,
+    }
+}
+
+priv fn sc_node_vector(n: ba_blend.Node, key: str, fallback: [f32; 3]) -> [f32; 3] {
+    match n.input(key) {
+        .Some(s) => ba_blend.Socket.vector(s),
+        .None => fallback,
+    }
+}
+
+priv fn sc_push_f32(mut bytes: Vec<u8>, value: f32) -> bool {
+    if !std.f32.is_finite(value) {
+        return false
+    }
+    let norm = if value == 0.0f32 { 0.0f32 } else { value }
+    bytes.push_u32_le(std.f32.to_bits(norm))
+    true
+}
+
+priv fn sc_has_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn principled_hair(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let model_code = ph_storage_int(file, n.old, "model", 0i64)
+    let model = match model_code {
+        0i64 => "Chiang"
+        1i64 => "Huang"
+        _ => return .None
+    }
+    let mode_code = ph_storage_int(file, n.old, "parametrization", n.custom1.to_i64())
+    let mode = match mode_code {
+        0i64 => "Direct coloring"
+        1i64 => "Melanin concentration"
+        2i64 => "Absorption coefficient"
+        _ => return .None
+    }
+    let def = ba_core.blend_bridge.surface.Definition.new("principled_hair_bsdf")
+        .param("model", ba_scene_graph.ShaderValue.Enum(model))
+        .param("parametrization", ba_scene_graph.ShaderValue.Enum(mode))
+        .input("Color", "color")
+        .input("Melanin", "melanin")
+        .input("Melanin Redness", "melanin_redness")
+        .input("Tint", "tint")
+        .input("Absorption Coefficient", "absorption_coefficient")
+        .input("Aspect Ratio", "aspect_ratio")
+        .input("Roughness", "roughness")
+        .input("Radial Roughness", "radial_roughness")
+        .input("Coat", "coat")
+        .input("IOR", "ior")
+        .input("Offset", "offset")
+        .input("Random Color", "random_color")
+        .input("Random Roughness", "random_roughness")
+        .out("BSDF", "BSDF")
+    for item in [
+        ("R lobe", "Reflection", "R"),
+        ("TT lobe", "Transmission", "TT"),
+        ("TRT lobe", "Secondary Reflection", "TRT"),
+    ] {
+        let identifier = item.0
+        let label = item.1
+        let key = item.2
+        let known = false
+        let i = 0u64
+        while i < n.inputs.len() {
+            if n.inputs[i].identifier == identifier {
+                known = true
+                break
+            }
+            i = i + 1u64
+        }
+        if known {
+            def = def.input(identifier, key)
+        } else {
+            def = def.input(label, key)
+        }
+    }
+    // Left alone, Cycles draws the random value of each strand itself.
+    match n.input("Random") {
+        .Some(s) => {
+            if s.linked {
+                def = def.input("Random", "random")
+            }
+        }
+        .None => {}
+    }
+    .Some(def)
+}
+
+pub fn describe(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let kind = 0u32
+    let scalar = ""
+    if n.idname == "ShaderNodeVolumeAbsorption" {
+        kind = 1u32
+        scalar = "Density"
+    } else if n.idname == "ShaderNodeVolumeScatter" {
+        if !(n.custom1 >= 0i16 && n.custom1 <= 4i16) {
+            return .None
+        }
+        if sc_any_linked(n, ["Anisotropy", "IOR", "Backscatter", "Alpha", "Diameter"]) {
+            let phase = match n.custom1 {
+                0i16 => "Henyey-Greenstein"
+                1i16 => "Fournier-Forand"
+                2i16 => "Draine"
+                3i16 => "Rayleigh"
+                _ => "Mie"
+            }
+            return .Some(
+                ba_core.blend_bridge.surface.Definition.new("scatter_volume")
+                    .input("Color", "color")
+                    .input("Density", "density")
+                    .input("Anisotropy", "anisotropy")
+                    .input("IOR", "IOR")
+                    .input("Backscatter", "backscatter")
+                    .input("Alpha", "alpha")
+                    .input("Diameter", "diameter")
+                    .param("phase", ba_scene_graph.ShaderValue.Enum(phase))
+                    .output_at(0u64, "volume"),
+            )
+        }
+        kind = 2u32
+        scalar = "Density"
+    } else if n.idname == "ShaderNodeVolumePrincipled" {
+        if sc_any_linked(n, [
+            "Anisotropy",
+            "Absorption Color",
+            "Emission Strength",
+            "Emission Color",
+            "Blackbody Intensity",
+            "Blackbody Tint",
+            "Temperature",
+        ]) {
+            return .Some(
+                ba_core.blend_bridge.surface.Definition.new("principled_volume")
+                    .input("Color", "color")
+                    .input("Density", "density")
+                    .input("Anisotropy", "anisotropy")
+                    .input("Absorption Color", "absorption_color")
+                    .input("Emission Strength", "emission_strength")
+                    .input("Emission Color", "emission_color")
+                    .input("Blackbody Intensity", "blackbody_intensity")
+                    .input("Blackbody Tint", "blackbody_tint")
+                    .input("Temperature", "temperature")
+                    .param("color_attribute", ba_scene_graph.ShaderValue.Str(sc_node_default_str(n, "Color Attribute", "")))
+                    .param("density_attribute", ba_scene_graph.ShaderValue.Str(sc_node_default_str(n, "Density Attribute", "density")))
+                    .param("temperature_attribute", ba_scene_graph.ShaderValue.Str(sc_node_default_str(n, "Temperature Attribute", "temperature")))
+                    .output_at(0u64, "volume"),
+            )
+        }
+        kind = 3u32
+        scalar = "Density"
+    } else if n.idname == "ShaderNodeBsdfHairPrincipled" {
+        return principled_hair(file, n)
+    } else if n.idname == "ShaderNodeBsdfHair" {
+        kind = 6u32
+        scalar = "RoughnessU"
+    } else {
+        return .None
+    }
+    let bytes = std.bytes.of_str("BACL0001")
+    bytes.push_u32_le(kind)
+    let fallback = if kind == 3u32 { [0.5f32, 0.5f32, 0.5f32] } else { [0.8f32, 0.8f32, 0.8f32] }
+    for v in sc_node_vector(n, "Color", fallback) {
+        if !sc_push_f32(mut bytes, v) {
+            return .None
+        }
+    }
+    if kind == 2u32 {
+        for item in [
+            ("Anisotropy", 0.0f32),
+            ("IOR", 1.33f32),
+            ("Backscatter", 0.1f32),
+            ("Alpha", 0.5f32),
+            ("Diameter", 20.0f32),
+        ] {
+            let v = sc_node_float(n, item.0, item.1)
+            if !sc_push_f32(mut bytes, v) {
+                return .None
+            }
+        }
+        bytes.push_u32_le(n.custom1.to_i32().to_u32())
+    } else if kind == 3u32 {
+        for item in [
+            ("Anisotropy", 0.0f32),
+            ("Emission Strength", 0.0f32),
+            ("Blackbody Intensity", 0.0f32),
+            ("Temperature", 1000.0f32),
+        ] {
+            let v = sc_node_float(n, item.0, item.1)
+            if !sc_push_f32(mut bytes, v) {
+                return .None
+            }
+        }
+        for item in [
+            ("Absorption Color", 0.0f32),
+            ("Emission Color", 1.0f32),
+            ("Blackbody Tint", 1.0f32),
+        ] {
+            let fb = [item.1, item.1, item.1]
+            for v in sc_node_vector(n, item.0, fb) {
+                if !sc_push_f32(mut bytes, v) {
+                    return .None
+                }
+            }
+        }
+        for item in [
+            ("Density Attribute", "density"),
+            ("Color Attribute", ""),
+            ("Temperature Attribute", "temperature"),
+        ] {
+            let label = sc_node_default_str(n, item.0, item.1)
+            if sc_has_nul(label) {
+                return .None
+            }
+            bytes.push_u32_le(label.len().to_u32())
+            bytes.push_str(label)
+        }
+    } else if kind == 6u32 {
+        let offset_val = sc_node_float(n, "Offset", 0.0f32)
+        if !sc_push_f32(mut bytes, offset_val) {
+            return .None
+        }
+        let rv = sc_node_float(n, "RoughnessV", 1.0f32)
+        if !sc_push_f32(mut bytes, rv) {
+            return .None
+        }
+        bytes.push_u32_le(if n.custom1 == 1i16 { 1u32 } else { 0u32 })
+    } else if kind == 5u32 {
+        if n.idname == "ShaderNodeBsdfSheen" && n.custom1 == 1i16 {
+            bytes.push_u32_le(1u32)
+        } else {
+            bytes.push_u32_le(0u32)
+        }
+    }
+    let def = ba_core.blend_bridge.surface.Definition.new("emission")
+        .input("Color", "color")
+        .input(scalar, "strength")
+        .param("strength", ba_scene_graph.ShaderValue.F32(if kind == 6u32 { 0.1f32 } else { 1.0f32 }))
+        .output_at(0u64, "emission")
+    def.closure = .Some(bytes)
+    .Some(def)
+}
+
+priv fn sc_graph_put(mut graph: ba_scene_graph.MaterialGraph, id: u32, move node: ba_scene_graph.ShaderNode) {
+    let i = 0u64
+    while i < graph.nodes.len() {
+        if graph.nodes[i].0 == id {
+            graph.nodes[i].1 = move node
+            return
+        }
+        if graph.nodes[i].0 > id {
+            graph.nodes.push((id, move node))
+            let j = graph.nodes.len() - 1u64
+            while j > i {
+                graph.nodes.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    graph.nodes.push((id, move node))
+}
+
+pub fn attach(mut graph: ba_scene_graph.MaterialGraph, id: u32, mut bytes: [u8]) -> Option<[u8; 32]> {
+    // Constant folding can replace the socket's SDNA default.
+    let idx_opt = Option<u64>.None
+    let i = 0u64
+    while i < graph.nodes.len() {
+        if graph.nodes[i].0 == id {
+            idx_opt = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    let .Some(entry) = graph.nodes.get_cloned(idx) else {
+        return .None
+    }
+    let node_id = entry.0
+    let node = entry.1
+    let removed = node.params.remove("color")
+    sc_graph_put(mut graph, node_id, move node)
+    match removed {
+        .Some(val) => {
+            match val {
+                .F3(color) => {
+                    let ci = 0u64
+                    while ci < 3u64 {
+                        let v = color[ci]
+                        if !std.f32.is_finite(v) {
+                            return .None
+                        }
+                        let cb = ba_core.blend_bridge.geometry.color_bytes(v)
+                        let base = 12u64 + ci * 4u64
+                        bytes[base] = cb[0]
+                        bytes[base + 1u64] = cb[1]
+                        bytes[base + 2u64] = cb[2]
+                        bytes[base + 3u64] = cb[3]
+                        ci = ci + 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, bytes.len(), bytes)
+    let marker = graph.nodes.len().to_u32() + 1u32
+    let texture = ba_core.blend_bridge.surface.texture_definition(true, hash, "Linear", .None, .None).node
+    let li = 0u64
+    while li < graph.links.len() {
+        if graph.links[li].dst == id && graph.links[li].inlet == "color" {
+            graph.links[li].dst = marker
+            graph.links[li].inlet = "vector"
+            break
+        }
+        li = li + 1u64
+    }
+    sc_graph_put(mut graph, marker, move texture)
+    graph.links.push(ba_scene_graph.ShaderLink {
+        src: marker,
+        out: "color",
+        dst: id,
+        inlet: "color",
+    })
+    .Some(hash)
+}
+
+pub fn displacement(
+    mut surface: ba_scene_graph.MaterialGraph,
+    move displacement: ba_scene_graph.MaterialGraph,
+) -> Option<()> {
+    let offset = 0u32
+    let i = 0u64
+    while i < surface.nodes.len() {
+        if surface.nodes[i].0 > offset {
+            offset = surface.nodes[i].0
+        }
+        i = i + 1u64
+    }
+    let .Some(offset_checked) = ba_core.checked_add_u32(offset, 0u32) else {
+        return .None
+    }
+    let offset = offset_checked
+    let links = displacement.links.clone()
+    let li = 0u64
+    while li < links.len() {
+        let .Some(src) = ba_core.checked_add_u32(links[li].src, offset) else {
+            return .None
+        }
+        links[li].src = src
+        if links[li].dst != 0u32 {
+            let .Some(dst) = ba_core.checked_add_u32(links[li].dst, offset) else {
+                return .None
+            }
+            links[li].dst = dst
+        }
+        li = li + 1u64
+    }
+    let nodes = displacement.nodes.clone()
+    for entry in move nodes {
+        let id = entry.0
+        let node = entry.1
+        let .Some(new_id) = ba_core.checked_add_u32(id, offset) else {
+            return .None
+        }
+        sc_graph_put(mut surface, new_id, move node)
+    }
+    for link in move links {
+        surface.links.push(move link)
+    }
+    match ba_scene_graph.MaterialGraph.encode(surface) {
+        .Ok(_) => .Some(())
+        .Err(_) => .None
+    }
+}
+
+// The compact output has one closure socket. Preserve separate surface and
+// volume DAGs using an Add at their common root, split again by the worker.
+pub fn combine(mut surface: ba_scene_graph.MaterialGraph, move volume: ba_scene_graph.MaterialGraph) {
+    let offset = surface.nodes.len().to_u32()
+    let root = offset + volume.nodes.len().to_u32() + 1u32
+    let li = 0u64
+    while li < surface.links.len() {
+        if surface.links[li].dst == 0u32 {
+            surface.links[li].dst = root
+            surface.links[li].inlet = "closure1"
+        }
+        li = li + 1u64
+    }
+    let vlinks = volume.links.clone()
+    let vi = 0u64
+    while vi < vlinks.len() {
+        vlinks[vi].src = vlinks[vi].src + offset
+        if vlinks[vi].dst == 0u32 {
+            vlinks[vi].dst = root
+            vlinks[vi].inlet = "closure2"
+        } else {
+            vlinks[vi].dst = vlinks[vi].dst + offset
+        }
+        vi = vi + 1u64
+    }
+    let vnodes = volume.nodes.clone()
+    for entry in move vnodes {
+        let id = entry.0
+        let node = entry.1
+        sc_graph_put(mut surface, offset + id, move node)
+    }
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    sc_graph_put(
+        mut surface,
+        root,
+        ba_scene_graph.ShaderNode { ty: "add_closure", params: move params },
+    )
+    for link in move vlinks {
+        surface.links.push(move link)
+    }
+    surface.links.push(ba_scene_graph.ShaderLink {
+        src: root,
+        out: "closure",
+        dst: 0u32,
+        inlet: "surface",
+    })
+}

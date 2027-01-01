@@ -1,0 +1,4244 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.blend_digest
+
+pub struct IdDigest {
+    pub entries: std.BTreeMap<str, u64>
+}
+
+@derive(Copy, Eq)
+pub struct CameraDigest {
+    pub isolated: bool
+    pub local: u64
+}
+
+pub struct SceneDigest {
+    pub global: u64
+    pub cameras: std.BTreeMap<str, CameraDigest>
+    pub uncacheable: Option<str>
+    pub datablocks: u64
+}
+
+pub struct SequenceCameraDigests {
+    pub global: [u8; 32]
+    pub cameras: std.BTreeMap<str, [u8; 32]>
+}
+
+pub struct RenderDifference {
+    pub kind: str
+    pub name: str
+    pub detail: str
+}
+
+pub struct ExactSave {
+    pub bytes: Vec<u8>
+}
+
+pub struct LibraryRewriteContext {
+    pub rewrites: Vec<(str, str)>
+    pub base_dir: str
+}
+
+priv const FNV_OFFSET: u64 = 14695981039346656037u64
+priv const ID_FLAG_EMBEDDED_DATA: u16 = 1024u16
+priv const ID_FLAG_FAKEUSER: u16 = 512u16
+priv const IDP_ARRAY: u8 = 5u8
+priv const IDP_GROUP: u8 = 6u8
+priv const IDP_ID: u8 = 7u8
+priv const IDP_IDPARRAY: u8 = 9u8
+priv const PROP_FILEPATH: u32 = 1u32
+priv const OB_CAMERA_TYPE: u16 = 11u16
+priv const NO_IDX: u64 = 18446744073709551615u64
+
+@derive(Copy, Eq)
+priv struct Blk {
+    priv code: [u8; 4]
+    priv sdna: u64
+    priv old: u64
+    priv nr: u64
+    priv data_start: u64
+    priv data_len: u64
+}
+
+@derive(Copy, Eq)
+priv struct Ref {
+    priv kind: u8
+    priv value: u64
+}
+
+@derive(Copy, Eq)
+priv enum HashVal {
+    Fast { h: u64 }
+    Strong { h: [u8; 32] }
+}
+
+@derive(Copy, Eq)
+priv enum Slot {
+    RefSlot { r: Ref }
+    HashSlot { hv: HashVal }
+}
+
+priv struct SdnaStruct {
+    priv type_index: u64
+    priv members: Vec<(u64, str)>
+}
+
+priv struct Sdna {
+    priv types: Vec<str>
+    priv type_sizes: Vec<u64>
+    priv structs: Vec<SdnaStruct>
+    priv struct_by_type: std.BTreeMap<str, u64>
+}
+
+priv struct Group {
+    priv code: [u8; 2]
+    priv name: str
+    priv embedded: bool
+    priv library: Option<u64>
+    priv start: u64
+    priv end: u64
+}
+
+priv struct Parsed {
+    priv blocks: Vec<Blk>
+    priv dna: Sdna
+    priv groups: Vec<Group>
+    priv owner: Vec<u64>
+    priv id_by_old: std.BTreeMap<u64, u64>
+    priv local_by_old: Vec<std.BTreeMap<u64, (u64, u64)>>
+}
+
+priv struct Layout {
+    priv pointers: Vec<u64>
+    priv interface_items: Vec<(u64, u64)>
+    priv node_type: Option<(u64, u64)>
+    priv masks: Vec<(u64, u64, u8)>
+    priv auto_texspace: Option<(u64, Vec<(u64, u64)>)>
+    priv strings: Vec<(u64, u64)>
+    priv path_strings: Vec<(u64, u64)>
+    priv path_pointers: Vec<u64>
+    priv filepath_socket: Option<(u64, (u64, u64))>
+}
+
+priv struct IdpLayout {
+    priv size: u64
+    priv kind: u64
+    priv subtype: u64
+    priv pointer: u64
+    priv group_first: u64
+    priv next: u64
+    priv ignored: Vec<(u64, u64)>
+}
+
+priv struct CanonState {
+    priv layouts: std.BTreeMap<u64, Layout>
+    priv idp: Option<IdpLayout>
+    priv referrers: Vec<std.BTreeMap<u64, bool>>
+    priv record_refs: bool
+    priv include_scene_routing: bool
+    priv scene_zero: Vec<(u64, u64)>
+}
+
+priv struct TraceBlock {
+    priv bi: u64
+    priv hash: u64
+    priv prefix: Vec<u8>
+}
+
+priv struct TraceCollector {
+    priv enabled: bool
+    priv remaining: u64
+    priv items: Vec<TraceBlock>
+}
+
+priv struct Isolation {
+    priv local: std.BTreeMap<u64, bool>
+    priv seeds: std.BTreeMap<str, u64>
+}
+
+priv enum DigestMode {
+    Shot
+    General
+    Sequence
+    CamSplit
+}
+
+priv struct MemItem {
+    priv code: str
+    priv name: str
+    priv library: Option<str>
+    priv id: u64
+    priv kind: u8
+    priv index: u64
+}
+
+priv struct MemRefs {
+    priv refs: Vec<std.BTreeMap<u64, bool>>
+    priv referrers: Vec<std.BTreeMap<u64, bool>>
+    priv containers: std.BTreeMap<u64, Vec<u64>>
+    priv parents: std.BTreeMap<u64, Vec<u64>>
+    priv plain_seeds: std.BTreeMap<u64, bool>
+    priv exprs: Vec<str>
+}
+
+priv struct CanonWriter {
+    priv buf: Vec<u8>
+    priv strong: bool
+}
+
+pub fn IdDigest.new() -> IdDigest {
+    IdDigest { entries: std.BTreeMap.new<str, u64>() }
+}
+
+pub fn IdDigest.to_json(d: IdDigest) -> std.json.Value {
+    let out: std.json.Value = ba_commands.jv.obj()
+    let entries = d.entries.entries_cloned()
+    for e in entries {
+        let k: str = e.0
+        let v: u64 = e.1
+        ba_commands.jv.set(mut out, k, move ba_commands.jv.u64_v(v))
+    }
+    out
+}
+
+pub fn IdDigest.from_json(v: std.json.Value) -> Result<IdDigest, str> {
+    let out: IdDigest = IdDigest.new()
+    let entries = ba_commands.jv.entries(v)
+    for e in entries {
+        let k: str = e.0.clone()
+        match ba_commands.jv.u64_at(v, k) {
+            .Some(n) => {
+                out.entries.insert(move k, move n)
+            }
+            .None => {
+                return .Err("IdDigest JSON member is not an unsigned integer")
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn ExactSave.new(bytes: Vec<u8>) -> ExactSave {
+    ExactSave { bytes: bytes.clone() }
+}
+
+pub fn ExactSave.from_slice(bytes: [u8]) -> ExactSave {
+    ExactSave { bytes: copy_range(bytes, 0u64, bytes.len()) }
+}
+
+pub fn SequenceCameraDigests.for_camera(s: SequenceCameraDigests, camera: str) -> [u8; 32] {
+    let buf: Vec<u8> = Vec.new<u8>()
+    push_str_bytes(mut buf, "baku.take.camera.v1\0")
+    for i in 0..32u64 {
+        buf.push(s.global[i])
+    }
+    push_u64_le(mut buf, camera.len())
+    push_str_bytes(mut buf, camera)
+    match s.cameras.get_cloned(camera) {
+        .Some(local) => {
+            buf.push(1u8)
+            for i in 0..32u64 {
+                buf.push(local[i])
+            }
+        }
+        .None => {
+            buf.push(0u8)
+        }
+    }
+    let view: [u8] = buf.view_of()
+    ba_commands.jv.sha256_bytes(view)
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn bytes_to_ascii_str(b: [u8]) -> str {
+    let out: str = ""
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 128u8 {
+            std.text.push_byte(mut out, c)
+        } else {
+            std.text.push_byte(mut out, '?')
+        }
+    }
+    out
+}
+
+priv fn cstr_end(b: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    b.len()
+}
+
+priv fn cstr_to_str(b: [u8]) -> str {
+    let e: u64 = cstr_end(b)
+    bytes_to_ascii_str(b[0u64..e])
+}
+
+priv fn base_name(name: str) -> str {
+    if name.len() >= 2u64 {
+        let out: str = name[2u64..name.len()]
+        return out.clone()
+    }
+    name.clone()
+}
+
+priv fn str_starts_with(s: str, pref: str) -> bool {
+    if s.len() < pref.len() {
+        return false
+    }
+    for i in 0..pref.len() {
+        if s.byte(i) != pref.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let limit: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eq_at(raw: [u8], at: u64, pat: [u8]) -> bool {
+    if at > raw.len() || raw.len() - at < pat.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if raw[at + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn copy_range(raw: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    if start > raw.len() {
+        return out
+    }
+    let avail: u64 = raw.len() - start
+    let n: u64 = if len < avail { len } else { avail }
+    for i in 0..n {
+        out.push(raw[start + i])
+    }
+    out
+}
+
+priv fn read_u16(b: [u8], at: u64) -> Option<u16> {
+    if at > b.len() || b.len() - at < 2u64 {
+        return .None
+    }
+    let lo: u16 = b[at].to_u16()
+    let hi: u16 = b[at + 1u64].to_u16()
+    .Some(lo | (hi << 8u16))
+}
+
+priv fn read_u32(b: [u8], at: u64) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4u64 {
+        return .None
+    }
+    let b0: u32 = b[at].to_u32()
+    let b1: u32 = b[at + 1u64].to_u32()
+    let b2: u32 = b[at + 2u64].to_u32()
+    let b3: u32 = b[at + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn read_u64(b: [u8], at: u64) -> Option<u64> {
+    if at > b.len() || b.len() - at < 8u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64))
+    }
+    .Some(v)
+}
+
+priv fn vread_u16(v: Vec<u8>, at: u64) -> Option<u16> {
+    if at > v.len() || v.len() - at < 2u64 {
+        return .None
+    }
+    let lo: u16 = v[at].to_u16()
+    let hi: u16 = v[at + 1u64].to_u16()
+    .Some(lo | (hi << 8u16))
+}
+
+priv fn vread_u32(v: Vec<u8>, at: u64) -> Option<u32> {
+    if at > v.len() || v.len() - at < 4u64 {
+        return .None
+    }
+    let b0: u32 = v[at].to_u32()
+    let b1: u32 = v[at + 1u64].to_u32()
+    let b2: u32 = v[at + 2u64].to_u32()
+    let b3: u32 = v[at + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn vread_u64(v: Vec<u8>, at: u64) -> Option<u64> {
+    if at > v.len() || v.len() - at < 8u64 {
+        return .None
+    }
+    let x: u64 = 0u64
+    for i in 0..8u64 {
+        x = x | (v[at + i].to_u64() << (i * 8u64))
+    }
+    .Some(x)
+}
+
+priv fn push_u64_le(mut v: Vec<u8>, x: u64) {
+    for i in 0..8u64 {
+        let byte: u8 = ((x >> (i * 8u64)) & 255u64).to_u8()
+        v.push(byte)
+    }
+}
+
+priv fn write_u64_le_vec(mut v: Vec<u8>, at: u64, x: u64) {
+    if at > v.len() || v.len() - at < 8u64 {
+        return
+    }
+    for i in 0..8u64 {
+        let byte: u8 = ((x >> (i * 8u64)) & 255u64).to_u8()
+        v[at + i] = byte
+    }
+}
+
+priv fn align4(n: u64) -> u64 {
+    let q: u64 = n / 4u64
+    if n % 4u64 == 0u64 {
+        q * 4u64
+    } else {
+        (q + 1u64) * 4u64
+    }
+}
+
+priv fn is_ui_code(c: [u8; 2]) -> bool {
+    (c[0] == 'W' && c[1] == 'M') || (c[0] == 'S' && c[1] == 'R') || (c[0] == 'W' && c[1] == 'S')
+}
+
+priv fn is_ui_group(g: Group) -> bool {
+    is_ui_code(g.code)
+}
+
+priv fn is_id_code4(code: [u8; 4]) -> bool {
+    code[2] == 0u8 && code[3] == 0u8 && code[0] >= 'A' && code[0] <= 'Z'
+}
+
+priv fn read_names(b: [u8], start: u64, tag: [u8; 4]) -> Option<(Vec<str>, u64)> {
+    if start + 8u64 > b.len() {
+        return .None
+    }
+    if b[start] != tag[0] || b[start + 1u64] != tag[1] || b[start + 2u64] != tag[2] || b[start + 3u64] != tag[3] {
+        return .None
+    }
+    let count_opt = read_u32(b, start + 4u64)
+    let count: u64 = match count_opt {
+        .Some(c) => c.to_u64(),
+        .None => return .None
+    }
+    let pos: u64 = start + 8u64
+    let out: Vec<str> = Vec.new<str>()
+    for _ in 0..count {
+        if pos >= b.len() {
+            return .None
+        }
+        let len: u64 = 0u64
+        let found: bool = false
+        while pos + len < b.len() {
+            if b[pos + len] == 0u8 {
+                found = true
+                break
+            }
+            len += 1u64
+        }
+        if !found {
+            return .None
+        }
+        let s: str = bytes_to_ascii_str(b[pos..pos + len])
+        out.push(s)
+        pos = pos + len + 1u64
+    }
+    pos = align4(pos)
+    .Some((out, pos))
+}
+
+priv fn array_count(name: str) -> u64 {
+    let count: u64 = 1u64
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) == '[' {
+            let j: u64 = i + 1u64
+            let n: u64 = 0u64
+            let any: bool = false
+            while j < name.len() && name.byte(j) != ']' {
+                let c: u8 = name.byte(j)
+                if c >= '0' && c <= '9' {
+                    n = std.u64.saturating_mul(n, 10u64) + (c - '0').to_u64()
+                    any = true
+                }
+                j += 1u64
+            }
+            if any {
+                count = std.u64.saturating_mul(count, n)
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    if count < 1u64 { 1u64 } else { count }
+}
+
+priv fn starts_star_or_paren(name: str) -> bool {
+    name.len() > 0u64 && (name.byte(0u64) == '*' || name.byte(0u64) == '(')
+}
+
+priv fn sdna_struct_index(d: Sdna, name: str) -> Option<u64> {
+    d.struct_by_type.get_cloned(name)
+}
+
+priv fn sdna_struct_name(d: Sdna, si: u64) -> str {
+    if si >= d.structs.len() {
+        return ""
+    }
+    let s = d.structs[si]
+    if s.type_index >= d.types.len() {
+        return ""
+    }
+    d.types[s.type_index].clone()
+}
+
+priv fn sdna_member_size(d: Sdna, type_index: u64, name: str) -> u64 {
+    let cnt: u64 = array_count(name)
+    let unit: u64 = if starts_star_or_paren(name) {
+        8u64
+    } else if type_index < d.type_sizes.len() {
+        d.type_sizes[type_index]
+    } else {
+        0u64
+    }
+    std.u64.saturating_mul(unit, cnt)
+}
+
+priv fn sdna_struct_size(d: Sdna, name: str) -> Option<u64> {
+    match sdna_struct_index(d, name) {
+        .Some(si) => {
+            if si >= d.structs.len() {
+                return .None
+            }
+            let ti: u64 = d.structs[si].type_index
+            if ti >= d.type_sizes.len() {
+                return .None
+            }
+            .Some(d.type_sizes[ti])
+        }
+        .None => .None
+    }
+}
+
+priv fn find_member_in(d: Sdna, si: u64, want: str) -> Option<(u64, u64, u64, bool)> {
+    if si >= d.structs.len() {
+        return .None
+    }
+    let st = d.structs[si]
+    let off: u64 = 0u64
+    for m in st.members {
+        let t: u64 = m.0
+        let name: str = m.1
+        let sz: u64 = sdna_member_size(d, t, name)
+        let bare_end: u64 = 0u64
+        let k: u64 = 0u64
+        if name.len() > 0u64 && name.byte(0u64) == '*' {
+            k = 1u64
+        }
+        while k < name.len() && name.byte(k) != '[' {
+            bare_end = k + 1u64
+            k += 1u64
+        }
+        if name[if name.len() > 0u64 && name.byte(0u64) == '*' { 1u64 } else { 0u64 }..bare_end] == want {
+            return .Some((t, off, sz, starts_star_or_paren(name)))
+        }
+        off = std.u64.saturating_add(off, sz)
+    }
+    .None
+}
+
+priv fn sdna_member1(d: Sdna, st: str, m: str) -> Option<(u64, u64)> {
+    let si_opt = sdna_struct_index(d, st)
+    let si: u64 = match si_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    match find_member_in(d, si, m) {
+        .Some(v) => .Some((v.1, v.2)),
+        .None => .None
+    }
+}
+
+priv fn sdna_member2(d: Sdna, st: str, m1: str, m2: str) -> Option<(u64, u64)> {
+    let si_opt = sdna_struct_index(d, st)
+    let si: u64 = match si_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let first = match find_member_in(d, si, m1) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if first.3 {
+        return .None
+    }
+    let ty: u64 = first.0
+    if ty >= d.types.len() {
+        return .None
+    }
+    let child_name: str = d.types[ty].clone()
+    let child_si_opt = sdna_struct_index(d, child_name)
+    let child_si: u64 = match child_si_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    match find_member_in(d, child_si, m2) {
+        .Some(v) => .Some((first.1 + v.1, v.2)),
+        .None => .None
+    }
+}
+
+priv fn sdna_member3(d: Sdna, st: str, m1: str, m2: str, m3: str) -> Option<(u64, u64)> {
+    let si_opt = sdna_struct_index(d, st)
+    let si: u64 = match si_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let first = match find_member_in(d, si, m1) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if first.3 {
+        return .None
+    }
+    let ty1: u64 = first.0
+    if ty1 >= d.types.len() {
+        return .None
+    }
+    let child1_name: str = d.types[ty1].clone()
+    let child1_si = match sdna_struct_index(d, child1_name) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let second = match find_member_in(d, child1_si, m2) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if second.3 {
+        return .None
+    }
+    let ty2: u64 = second.0
+    if ty2 >= d.types.len() {
+        return .None
+    }
+    let child2_name: str = d.types[ty2].clone()
+    let child2_si = match sdna_struct_index(d, child2_name) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    match find_member_in(d, child2_si, m3) {
+        .Some(v) => .Some((first.1 + second.1 + v.1, v.2)),
+        .None => .None
+    }
+}
+
+priv fn sdna_field_at(d: Sdna, mut si: u64, mut byte: u64) -> str {
+    let path: str = sdna_struct_name(d, si)
+    for _ in 0..32u64 {
+        if si >= d.structs.len() {
+            break
+        }
+        let st = d.structs[si]
+        let found_ty: u64 = 0u64
+        let found_member: str = ""
+        let found: bool = false
+        let rest: u64 = byte
+        for m in st.members {
+            let t: u64 = m.0
+            let nm: str = m.1
+            let sz: u64 = sdna_member_size(d, t, nm)
+            if rest < sz {
+                found_ty = t
+                found_member = nm
+                found = true
+                break
+            }
+            rest = rest - sz
+        }
+        if !found {
+            break
+        }
+        let bare: str = found_member.clone()
+        if bare.len() > 0u64 && bare.byte(0u64) == '*' {
+            bare = bare[1u64..bare.len()].clone()
+        }
+        let end: u64 = bare.len()
+        let k: u64 = 0u64
+        while k < bare.len() {
+            if bare.byte(k) == '[' {
+                end = k
+                break
+            }
+            k += 1u64
+        }
+        bare = bare[0u64..end].clone()
+        path = "${path}.${bare}"
+        if starts_star_or_paren(found_member) {
+            break
+        }
+        if found_ty >= d.types.len() {
+            break
+        }
+        let child_name: str = d.types[found_ty].clone()
+        match sdna_struct_index(d, child_name) {
+            .Some(child) => {
+                let unit: u64 = if found_ty < d.type_sizes.len() && d.type_sizes[found_ty] > 0u64 {
+                    d.type_sizes[found_ty]
+                } else {
+                    1u64
+                }
+                byte = rest % unit
+                si = child
+            }
+            .None => break
+        }
+    }
+    path
+}
+
+priv fn parse_sdna(b: [u8]) -> Option<Sdna> {
+    if b.len() < 4u64 || b[0] != 'S' || b[1] != 'D' || b[2] != 'N' || b[3] != 'A' {
+        return .None
+    }
+    let name_res = read_names(b, 4u64, b"NAME")
+    let names_pair = match name_res {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let names: Vec<str> = names_pair.0
+    let pos: u64 = names_pair.1
+    let type_res = read_names(b, pos, b"TYPE")
+    let types_pair = match type_res {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let types: Vec<str> = types_pair.0
+    pos = types_pair.1
+    if !eq_at(b, pos, b"TLEN") {
+        return .None
+    }
+    pos += 4u64
+    let type_sizes: Vec<u64> = Vec.with_capacity<u64>(types.len())
+    for i in 0..types.len() {
+        match read_u16(b, pos + 2u64 * i) {
+            .Some(v) => type_sizes.push(v.to_u64()),
+            .None => return .None
+        }
+    }
+    pos = align4(pos + 2u64 * types.len())
+    if !eq_at(b, pos, b"STRC") {
+        return .None
+    }
+    let count_opt = read_u32(b, pos + 4u64)
+    let count: u64 = match count_opt {
+        .Some(c) => c.to_u64(),
+        .None => return .None
+    }
+    pos += 8u64
+    let structs: Vec<SdnaStruct> = Vec.with_capacity<SdnaStruct>(count)
+    let struct_by_type: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for index in 0..count {
+        let ti_opt = read_u16(b, pos)
+        let mc_opt = read_u16(b, pos + 2u64)
+        let ti: u64 = match ti_opt {
+            .Some(v) => v.to_u64(),
+            .None => return .None
+        }
+        let mc: u64 = match mc_opt {
+            .Some(v) => v.to_u64(),
+            .None => return .None
+        }
+        pos += 4u64
+        let members: Vec<(u64, str)> = Vec.with_capacity<(u64, str)>(mc)
+        for _ in 0..mc {
+            let t_opt = read_u16(b, pos)
+            let n_opt = read_u16(b, pos + 2u64)
+            let t: u64 = match t_opt {
+                .Some(v) => v.to_u64(),
+                .None => return .None
+            }
+            let n: u64 = match n_opt {
+                .Some(v) => v.to_u64(),
+                .None => return .None
+            }
+            pos += 4u64
+            if n >= names.len() {
+                return .None
+            }
+            members.push((t, names[n].clone()))
+        }
+        if ti >= types.len() {
+            return .None
+        }
+        let type_name: str = types[ti].clone()
+        if !struct_by_type.contains(type_name) {
+            struct_by_type.insert(type_name.clone(), index)
+        }
+        structs.push(SdnaStruct { type_index: ti, members: members })
+    }
+    .Some(Sdna { types: types, type_sizes: type_sizes, structs: structs, struct_by_type: struct_by_type })
+}
+
+priv fn layout_empty() -> Layout {
+    Layout {
+        pointers: Vec.new<u64>(),
+        interface_items: Vec.new<(u64, u64)>(),
+        node_type: .None,
+        masks: Vec.new<(u64, u64, u8)>(),
+        auto_texspace: .None,
+        strings: Vec.new<(u64, u64)>(),
+        path_strings: Vec.new<(u64, u64)>(),
+        path_pointers: Vec.new<u64>(),
+        filepath_socket: .None
+    }
+}
+
+priv fn text_field_name(st: str, field: str) -> bool {
+    if st == "ID" || st == "IDProperty" || st == "bConstraint" || st == "ModifierData" || st == "bPoseChannel" || st == "TimeMarker" || st == "ViewLayer" {
+        return field == "name"
+    }
+    if st == "bNode" || st == "bNodeSocket" {
+        return field == "name" || field == "label" || field == "idname"
+    }
+    if st == "ChannelDriver" {
+        return field == "expression"
+    }
+    if st == "DriverVar" {
+        return field == "name"
+    }
+    if st == "RenderData" {
+        return field == "pic" || field == "engine"
+    }
+    if st == "Image" || st == "Library" {
+        return field == "filepath"
+    }
+    false
+}
+
+priv fn text_field(d: Sdna, si: u64, member: str) -> bool {
+    let bracket: u64 = 0u64
+    let has: bool = false
+    for i in 0..member.len() {
+        if member.byte(i) == '[' {
+            bracket = i
+            has = true
+            break
+        }
+    }
+    if !has {
+        return false
+    }
+    let field: str = member[0u64..bracket]
+    let st: str = sdna_struct_name(d, si)
+    text_field_name(st, field)
+}
+
+priv fn collect_members(d: Sdna, si: u64, base: u64, mut layout: Layout, depth: u32) {
+    let st: str = sdna_struct_name(d, si)
+    if st == "bNodeTreeInterfacePanel" {
+        let a = sdna_member1(d, st, "items_array")
+        let c = sdna_member1(d, st, "items_num")
+        if a is .Some(av) && c is .Some(cv) {
+            if av.1 == 8u64 && cv.1 == 4u64 {
+                layout.interface_items.push((base + av.0, base + cv.0))
+            }
+        }
+    }
+    if si >= d.structs.len() {
+        return
+    }
+    let st_data = d.structs[si]
+    let off: u64 = 0u64
+    for m in st_data.members {
+        let t: u64 = m.0
+        let name: str = m.1
+        let size: u64 = sdna_member_size(d, t, name)
+        if starts_star_or_paren(name) {
+            let nwords: u64 = size / 8u64
+            for k in 0..nwords {
+                layout.pointers.push(base + off + 8u64 * k)
+            }
+        } else {
+            let tn: str = if t < d.types.len() { d.types[t].clone() } else { "" }
+            if tn == "char" && text_field(d, si, name) {
+                layout.strings.push((base + off, size))
+            } else if depth < 32u32 {
+                if tn.len() > 0u64 {
+                    match sdna_struct_index(d, tn) {
+                        .Some(child) => {
+                            let child_size: u64 = if t < d.type_sizes.len() { d.type_sizes[t] } else { 0u64 }
+                            if child_size > 0u64 {
+                                let reps: u64 = size / child_size
+                                for k in 0..reps {
+                                    collect_members(d, child, base + off + k * child_size, mut layout, depth + 1u32)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        off = std.u64.saturating_add(off, size)
+    }
+}
+
+priv fn add_mask(d: Sdna, st_name: str, member: str, keep: u8, mut layout: Layout) {
+    match sdna_member1(d, st_name, member) {
+        .Some(span) => {
+            layout.masks.push((span.0, span.1, keep))
+        }
+        .None => {}
+    }
+}
+
+priv fn add_mask2(d: Sdna, st_name: str, m1: str, m2: str, keep: u8, mut layout: Layout) {
+    match sdna_member2(d, st_name, m1, m2) {
+        .Some(span) => layout.masks.push((span.0, span.1, keep)),
+        .None => {}
+    }
+}
+
+priv fn add_path1(d: Sdna, st_name: str, member: str, mut layout: Layout) {
+    match sdna_member1(d, st_name, member) {
+        .Some(span) => layout.path_strings.push(span),
+        .None => {}
+    }
+}
+
+priv fn add_path2(d: Sdna, st_name: str, m1: str, m2: str, mut layout: Layout) {
+    match sdna_member2(d, st_name, m1, m2) {
+        .Some(span) => layout.path_strings.push(span),
+        .None => {}
+    }
+}
+
+priv fn add_path_ptr(d: Sdna, st_name: str, member: str, mut layout: Layout) {
+    match sdna_member1(d, st_name, member) {
+        .Some(span) => layout.path_pointers.push(span.0),
+        .None => {}
+    }
+}
+
+priv fn apply_masks(d: Sdna, sdna: u64, mut layout: Layout) {
+    let name: str = sdna_struct_name(d, sdna)
+    add_mask(d, name, "session_uid", 0u8, mut layout)
+    if name == "ID" {
+        add_mask(d, name, "session_uid", 0u8, mut layout)
+    }
+    if name == "Object" {
+        add_mask(d, name, "base_flag", 0u8, mut layout)
+        add_mask(d, name, "base_local_view_bits", 0u8, mut layout)
+    }
+    if name == "Base" {
+        add_mask(d, name, "flag", 1u8, mut layout)
+        add_mask(d, name, "flag_from_collection", 0u8, mut layout)
+        add_mask(d, name, "local_view_bits", 0u8, mut layout)
+        add_mask(d, name, "local_collections_bits", 0u8, mut layout)
+    }
+    if name == "LayerCollection" {
+        add_mask(d, name, "runtime_flag", 0u8, mut layout)
+    }
+    if name == "bPoseChannel" {
+        add_mask(d, name, "chan_mat", 0u8, mut layout)
+        add_mask(d, name, "pose_mat", 0u8, mut layout)
+        add_mask(d, name, "constinv", 0u8, mut layout)
+        add_mask(d, name, "pose_head", 0u8, mut layout)
+        add_mask(d, name, "pose_tail", 0u8, mut layout)
+    }
+    if name == "ChannelDriver" {
+        add_mask(d, name, "curval", 0u8, mut layout)
+    }
+    if name == "DriverVar" {
+        add_mask(d, name, "curval", 0u8, mut layout)
+    }
+    if name == "Mesh" || name == "Curve" {
+        add_mask(d, name, "texflag", 253u8, mut layout)
+    }
+    if name == "FluidDomainSettings" {
+        match sdna_member1(d, name, "flags") {
+            .Some(span) => {
+                if span.1 >= 1u64 {
+                    layout.masks.push((span.0, 1u64, 191u8))
+                }
+            }
+            .None => {}
+        }
+    }
+    if name == "Mesh" || name == "Curve" || name == "MetaBall" {
+        match sdna_member1(d, name, "texflag") {
+            .Some(flag) => {
+                let bounds: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+                match sdna_member1(d, name, "loc") {
+                    .Some(v) => bounds.push(v),
+                    .None => {}
+                }
+                match sdna_member1(d, name, "size") {
+                    .Some(v) => bounds.push(v),
+                    .None => {}
+                }
+                layout.auto_texspace = .Some((flag.0, bounds))
+            }
+            .None => {}
+        }
+    }
+    add_path1(d, name, "name", mut layout)
+    if name == "Image" { add_path1(d, name, "name", mut layout) }
+    if name == "Library" { add_path1(d, name, "name", mut layout) }
+    if name == "bSound" { add_path1(d, name, "name", mut layout) }
+    if name == "MovieClip" { add_path1(d, name, "name", mut layout) }
+    if name == "CacheFile" { add_path1(d, name, "filepath", mut layout) }
+    if name == "VFont" { add_path1(d, name, "name", mut layout) }
+    if name == "Volume" { add_path1(d, name, "filepath", mut layout) }
+    if name == "LibraryWeakReference" { add_path1(d, name, "library_filepath", mut layout) }
+    if name == "Camera" { add_path1(d, name, "custom_filepath", mut layout) }
+    if name == "CustomDataExternal" { add_path1(d, name, "filename", mut layout) }
+    if name == "PointCache" { add_path1(d, name, "path", mut layout) }
+    if name == "Strip" { add_path1(d, name, "dir", mut layout) }
+    if name == "StripElem" { add_path1(d, name, "name", mut layout) }
+    if name == "FluidDomainSettings" { add_path1(d, name, "cache_directory", mut layout) }
+    if name == "FluidsimSettings" { add_path1(d, name, "surfdataPath", mut layout) }
+    if name == "MeshCacheModifierData" { add_path1(d, name, "filepath", mut layout) }
+    if name == "OceanModifierData" { add_path1(d, name, "cachepath", mut layout) }
+    if name == "NodeShaderTexIES" { add_path1(d, name, "filepath", mut layout) }
+    if name == "NodeShaderScript" { add_path1(d, name, "filepath", mut layout) }
+    if name == "Scene" { add_path2(d, name, "r", "pic", mut layout) }
+    if name == "RenderData" { add_path1(d, name, "pic", mut layout) }
+    if name == "Text" { add_path_ptr(d, name, "name", mut layout) }
+    if name == "NodesModifierData" {
+        add_path_ptr(d, name, "simulation_bake_directory", mut layout)
+        add_path_ptr(d, name, "bake_directory", mut layout)
+    }
+    if name == "NodesModifierBake" { add_path_ptr(d, name, "directory", mut layout) }
+    if name == "bNode" {
+        let ty = sdna_member1(d, name, "type")
+        let idn = sdna_member1(d, name, "idname")
+        if ty is .Some(tv) && idn is .Some(iv) {
+            layout.node_type = .Some((tv.0, iv.0))
+        }
+    }
+    if name == "bNodeSocketValueString" {
+        let sub = sdna_member1(d, name, "subtype")
+        let val = sdna_member1(d, name, "value")
+        if sub is .Some(sv) && val is .Some(vv) {
+            layout.filepath_socket = .Some((sv.0, (vv.0, vv.1)))
+        }
+    }
+}
+
+priv fn sdna_layout(d: Sdna, sdna: u64) -> Layout {
+    let layout: Layout = layout_empty()
+    if sdna >= d.structs.len() {
+        return layout
+    }
+    collect_members(d, sdna, 0u64, mut layout, 0u32)
+    let res: Layout = layout
+    apply_masks(d, sdna, mut res)
+    res
+}
+
+priv fn idp_layout(d: Sdna) -> Option<IdpLayout> {
+    let size = sdna_struct_size(d, "IDProperty")
+    let kind = sdna_member1(d, "IDProperty", "type")
+    let subtype = sdna_member1(d, "IDProperty", "subtype")
+    let pointer = sdna_member2(d, "IDProperty", "data", "pointer")
+    let group_first = sdna_member3(d, "IDProperty", "data", "group", "first")
+    let next = sdna_member1(d, "IDProperty", "next")
+    if size is .Some(sv) && kind is .Some(kv) && subtype is .Some(stv) && pointer is .Some(pv) && group_first is .Some(gv) && next is .Some(nv) {
+        let ignored: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+        match sdna_member1(d, "IDProperty", "next") { .Some(v) => ignored.push(v), .None => {} }
+        match sdna_member1(d, "IDProperty", "prev") { .Some(v) => ignored.push(v), .None => {} }
+        match sdna_member2(d, "IDProperty", "data", "pointer") { .Some(v) => ignored.push(v), .None => {} }
+        match sdna_member2(d, "IDProperty", "data", "group") { .Some(v) => ignored.push(v), .None => {} }
+        match sdna_member2(d, "IDProperty", "data", "children_map") { .Some(v) => ignored.push(v), .None => {} }
+        match sdna_member1(d, "IDProperty", "totallen") { .Some(v) => ignored.push(v), .None => {} }
+        match sdna_member1(d, "IDProperty", "ui_data") { .Some(v) => ignored.push(v), .None => {} }
+        return .Some(IdpLayout {
+            size: sv,
+            kind: kv.0,
+            subtype: stv.0,
+            pointer: pv.0,
+            group_first: gv.0,
+            next: nv.0,
+            ignored: ignored
+        })
+    }
+    .None
+}
+
+priv fn parse_blocks(raw: [u8]) -> Result<Vec<Blk>, str> {
+    if raw.len() < 12u64 || !eq_at(raw, 0u64, b"BLENDER") {
+        return .Err("not a .blend file")
+    }
+    let pos: u64 = 0u64
+    let large: bool = false
+    if raw[7u64] == '-' && raw[8u64] == 'v' {
+        pos = 12u64
+        large = false
+    } else if raw[7u64] == '1' && eq_at(raw, 7u64, b"17-01v") {
+        pos = 17u64
+        large = true
+    } else {
+        return .Err("unsupported .blend header (needs 64-bit little endian)")
+    }
+    let head: u64 = if large { 32u64 } else { 24u64 }
+    let blocks: Vec<Blk> = Vec.new<Blk>()
+    loop {
+        if pos > raw.len() || raw.len() - pos < head {
+            return .Err("truncated .blend file")
+        }
+        let code: [u8; 4] = [raw[pos], raw[pos + 1u64], raw[pos + 2u64], raw[pos + 3u64]]
+        let old_opt = read_u64(raw, pos + 8u64)
+        let old: u64 = match old_opt {
+            .Some(v) => v,
+            .None => return .Err("truncated .blend header")
+        }
+        let sdna: u64 = 0u64
+        let len: u64 = 0u64
+        let nr: u64 = 0u64
+        if large {
+            sdna = match read_u32(raw, pos + 4u64) { .Some(v) => v.to_u64(), .None => return .Err("truncated .blend header") }
+            len = match read_u64(raw, pos + 16u64) { .Some(v) => v, .None => return .Err("truncated .blend header") }
+            nr = match read_u64(raw, pos + 24u64) { .Some(v) => v, .None => return .Err("truncated .blend header") }
+        } else {
+            len = match read_u32(raw, pos + 4u64) { .Some(v) => v.to_u64(), .None => return .Err("truncated .blend header") }
+            sdna = match read_u32(raw, pos + 16u64) { .Some(v) => v.to_u64(), .None => return .Err("truncated .blend header") }
+            nr = match read_u32(raw, pos + 20u64) { .Some(v) => v.to_u64(), .None => return .Err("truncated .blend header") }
+        }
+        pos += head
+        if code[0] == 'E' && code[1] == 'N' && code[2] == 'D' && code[3] == 'B' {
+            return .Ok(blocks)
+        }
+        if pos > raw.len() || raw.len() - pos < len {
+            return .Err("truncated .blend block")
+        }
+        blocks.push(Blk { code: code, sdna: sdna, old: old, nr: nr, data_start: pos, data_len: len })
+        pos += len
+    }
+}
+
+priv fn parse_scene_bytes(raw: [u8]) -> Result<Parsed, str> {
+    let blocks = parse_blocks(raw)?
+    let dna_opt: Option<Sdna> = .None
+    for b in blocks {
+        if b.code[0] == 'D' && b.code[1] == 'N' && b.code[2] == 'A' && b.code[3] == '1' {
+            let dna_bytes = copy_range(raw, b.data_start, b.data_len)
+            let db: [u8] = dna_bytes.view_of()
+            match parse_sdna(db) {
+                .Some(d) => {
+                    dna_opt = .Some(d)
+                    break
+                }
+                .None => return .Err("the .blend has no readable SDNA")
+            }
+        }
+    }
+    let dna: Sdna = match dna_opt {
+        .Some(d) => d,
+        .None => return .Err("the .blend has no readable SDNA")
+    }
+    let name_span = sdna_member1(dna, "ID", "name")
+    let flag_span = sdna_member1(dna, "ID", "flag")
+    let lib_span = sdna_member1(dna, "ID", "lib")
+    let name_off: u64 = match name_span { .Some(v) => v.0, .None => return .Err("SDNA lacks ID.name") }
+    let name_len: u64 = match name_span { .Some(v) => v.1, .None => return .Err("SDNA lacks ID.name") }
+    let flag_off: u64 = match flag_span { .Some(v) => v.0, .None => return .Err("SDNA lacks ID.flag") }
+    let lib_off: u64 = match lib_span { .Some(v) => v.0, .None => return .Err("SDNA lacks ID.lib") }
+    let groups: Vec<Group> = Vec.new<Group>()
+    let owner: Vec<u64> = Vec.new<u64>()
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if is_id_code4(b.code) {
+            let id_data_start: u64 = b.data_start
+            let nm: str = ""
+            if name_off <= b.data_len && b.data_len - name_off >= name_len {
+                let abs_off: u64 = id_data_start + name_off
+                let e: u64 = cstr_end(raw[abs_off..abs_off + name_len])
+                nm = bytes_to_ascii_str(raw[abs_off..abs_off + e])
+            }
+            let c0: u8 = if nm.len() >= 1u64 { nm.byte(0u64) } else { b.code[0] }
+            let c1: u8 = if nm.len() >= 2u64 { nm.byte(1u64) } else { b.code[1] }
+            let embedded: bool = if flag_off + 2u64 <= b.data_len {
+                match read_u16(raw, id_data_start + flag_off) {
+                    .Some(v) => (v & ID_FLAG_EMBEDDED_DATA) != 0u16,
+                    .None => false
+                }
+            } else {
+                false
+            }
+            groups.push(Group { code: [c0, c1], name: nm, embedded: embedded, library: .None, start: i, end: i + 1u64 })
+            owner.push(groups.len() - 1u64)
+        } else if b.code[0] == 'D' && b.code[1] == 'A' && b.code[2] == 'T' && b.code[3] == 'A' && groups.len() > 0u64 {
+            let gi: u64 = groups.len() - 1u64
+            groups[gi].end = i + 1u64
+            owner.push(gi)
+        } else {
+            owner.push(NO_IDX)
+        }
+    }
+    let id_by_old: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    let local_by_old: Vec<std.BTreeMap<u64, (u64, u64)>> = Vec.with_capacity<std.BTreeMap<u64, (u64, u64)>>(groups.len())
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let idblk = blocks[g.start]
+        if !id_by_old.contains(idblk.old) {
+            id_by_old.insert(idblk.old, gi)
+        }
+        let local: std.BTreeMap<u64, (u64, u64)> = std.BTreeMap.new<u64, (u64, u64)>()
+        let ordinal: u64 = 0u64
+        for bi in g.start..g.end {
+            let blk = blocks[bi]
+            let stn = sdna_struct_name(dna, blk.sdna)
+            if stn == "TimeMarker" {
+                continue
+            }
+            if !local.contains(blk.old) {
+                local.insert(blk.old, (ordinal, bi))
+            }
+            ordinal += 1u64
+        }
+        local_by_old.push(local)
+    }
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let idblk = blocks[g.start]
+        if lib_off + 8u64 <= idblk.data_len {
+            match read_u64(raw, idblk.data_start + lib_off) {
+                .Some(p) => {
+                    if p != 0u64 {
+                        match id_by_old.get_cloned(p) {
+                            .Some(t) => groups[gi].library = .Some(t),
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    .Ok(Parsed {
+        blocks: blocks,
+        dna: dna,
+        groups: groups,
+        owner: owner,
+        id_by_old: id_by_old,
+        local_by_old: local_by_old
+    })
+}
+
+priv fn canon_writer_new(strong: bool) -> CanonWriter {
+    CanonWriter { buf: Vec.new<u8>(), strong: strong }
+}
+
+priv fn cw_write_bytes(mut w: CanonWriter, data: [u8]) {
+    if w.strong {
+        push_u64_le(mut w.buf, data.len())
+    }
+    for i in 0..data.len() {
+        w.buf.push(data[i])
+    }
+}
+
+priv fn cw_write_str(mut w: CanonWriter, s: str) {
+    if w.strong {
+        push_u64_le(mut w.buf, s.len())
+    }
+    for i in 0..s.len() {
+        w.buf.push(s.byte(i))
+    }
+}
+
+priv fn cw_write_code4(mut w: CanonWriter, code: [u8; 4]) {
+    let b: [u8; 4] = [code[0], code[1], code[2], code[3]]
+    cw_write_bytes(mut w, b)
+}
+
+priv fn cw_write_usize(mut w: CanonWriter, v: u64) {
+    push_u64_le(mut w.buf, v)
+}
+
+priv fn cw_write_u8(mut w: CanonWriter, b: u8) {
+    w.buf.push(b)
+}
+
+priv fn fast_ref_inline(p: Parsed, r: Ref) -> u64 {
+    if r.kind == 0u8 {
+        return 0u64
+    }
+    if r.kind == 1u8 {
+        return (1u64 << 63u64) | r.value
+    }
+    if r.kind == 2u8 && r.value < p.groups.len() {
+        let g = p.groups[r.value]
+        let bytes: Vec<u8> = str_to_bytes(g.name)
+        let h: u64 = FNV_OFFSET
+        let bv: [u8] = bytes.view_of()
+        h = ba_commands.jv.fnv1a64_from(h, bv)
+        match g.library {
+            .Some(li) => {
+                if li < p.groups.len() {
+                    let zerov: Vec<u8> = Vec.new<u8>()
+                    zerov.push(0u8)
+                    let zv: [u8] = zerov.view_of()
+                    h = ba_commands.jv.fnv1a64_from(h, zv)
+                    let lib_bytes: Vec<u8> = str_to_bytes(p.groups[li].name)
+                    let lbv: [u8] = lib_bytes.view_of()
+                    h = ba_commands.jv.fnv1a64_from(h, lbv)
+                }
+            }
+            .None => {}
+        }
+        return h | (1u64 << 62u64)
+    }
+    0u64
+}
+
+priv fn cw_write_ref(mut w: CanonWriter, p: Parsed, r: Ref) {
+    if !w.strong {
+        let v: u64 = fast_ref_inline(p, r)
+        cw_write_usize(mut w, v)
+        return
+    }
+    if r.kind == 0u8 {
+        cw_write_u8(mut w, 0u8)
+        return
+    }
+    if r.kind == 1u8 {
+        cw_write_u8(mut w, 1u8)
+        cw_write_usize(mut w, r.value)
+        return
+    }
+    cw_write_u8(mut w, 2u8)
+    if r.value < p.groups.len() {
+        let g = p.groups[r.value]
+        cw_write_usize(mut w, g.name.len())
+        cw_write_str_raw(mut w, g.name)
+        match g.library {
+            .Some(li) => {
+                cw_write_u8(mut w, 1u8)
+                if li < p.groups.len() {
+                    let libname: str = p.groups[li].name
+                    cw_write_usize(mut w, libname.len())
+                    cw_write_str_raw(mut w, libname)
+                }
+            }
+            .None => cw_write_u8(mut w, 0u8)
+        }
+    }
+}
+
+priv fn cw_write_str_raw(mut w: CanonWriter, s: str) {
+    for i in 0..s.len() {
+        w.buf.push(s.byte(i))
+    }
+}
+
+priv fn cw_write_hash(mut w: CanonWriter, hv: HashVal) {
+    if w.strong {
+        cw_write_u8(mut w, 3u8)
+        match hv {
+            .Strong { h } => {
+                for i in 0..32u64 {
+                    w.buf.push(h[i])
+                }
+            }
+            .Fast { h } => {
+                let tmp: [u8; 32] = [0u8; 32]
+                for i in 0..8u64 {
+                    tmp[i] = ((h >> (i * 8u64)) & 255u64).to_u8()
+                }
+                for i in 0..32u64 {
+                    w.buf.push(tmp[i])
+                }
+            }
+        }
+        return
+    }
+    match hv {
+        .Fast { h } => cw_write_usize(mut w, h),
+        .Strong { h } => {
+            let x: u64 = 0u64
+            for i in 0..8u64 {
+                x = x | (h[i].to_u64() << (i * 8u64))
+            }
+            cw_write_usize(mut w, x)
+        }
+    }
+}
+
+priv fn finish_canon(move w: CanonWriter) -> HashVal {
+    let v: [u8] = w.buf.view_of()
+    if w.strong {
+        let h: [u8; 32] = ba_commands.jv.sha256_bytes(v)
+        return .Strong { h: h }
+    }
+    .Fast { h: ba_commands.jv.fnv1a64(v) }
+}
+
+priv fn hash_val_fast(hv: HashVal) -> u64 {
+    match hv {
+        .Fast { h } => h,
+        .Strong { h } => {
+            let x: u64 = 0u64
+            for i in 0..8u64 {
+                x = x | (h[i].to_u64() << (i * 8u64))
+            }
+            x
+        }
+    }
+}
+
+priv fn hash_val_strong(hv: HashVal) -> Option<[u8; 32]> {
+    match hv {
+        .Strong { h } => .Some(h),
+        .Fast { h } => {
+            let out: [u8; 32] = [0u8; 32]
+            for i in 0..8u64 {
+                out[i] = ((h >> (i * 8u64)) & 255u64).to_u8()
+            }
+            .Some(out)
+        }
+    }
+}
+
+priv fn is_membership_struct(st: str) -> bool {
+    st == "Base" || st == "CollectionObject" || st == "CollectionChild" || st == "LayerCollection" || st == "TimeMarker"
+}
+
+priv fn normalize_path_segment(mut data: Vec<u8>, start: u64, len: u64) {
+    if start > data.len() {
+        return
+    }
+    let avail: u64 = data.len() - start
+    let n: u64 = if len < avail { len } else { avail }
+    let end: u64 = n
+    for i in 0..n {
+        if data[start + i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    for i in 0..end {
+        if data[start + i] == '\\' {
+            data[start + i] = '/'
+        }
+    }
+    for i in end..n {
+        data[start + i] = 0u8
+    }
+}
+
+priv fn zero_segment(mut data: Vec<u8>, start: u64, len: u64) {
+    if start > data.len() {
+        return
+    }
+    let avail: u64 = data.len() - start
+    let n: u64 = if len < avail { len } else { avail }
+    for i in 0..n {
+        data[start + i] = 0u8
+    }
+}
+
+priv fn canon_state_new(p: Parsed, record_refs: bool, include_scene_routing: bool) -> CanonState {
+    let refs: Vec<std.BTreeMap<u64, bool>> = Vec.new<std.BTreeMap<u64, bool>>()
+    if record_refs {
+        for _ in 0..p.groups.len() {
+            refs.push(std.BTreeMap.new<u64, bool>())
+        }
+    }
+    let scene_zero: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    if !include_scene_routing {
+        match sdna_member1(p.dna, "Scene", "camera") { .Some(v) => scene_zero.push(v), .None => {} }
+        match sdna_member1(p.dna, "Scene", "markers") { .Some(v) => scene_zero.push(v), .None => {} }
+        match sdna_member2(p.dna, "Scene", "r", "cfra") { .Some(v) => scene_zero.push(v), .None => {} }
+        match sdna_member2(p.dna, "Scene", "r", "subframe") { .Some(v) => scene_zero.push(v), .None => {} }
+        match sdna_member2(p.dna, "Scene", "r", "pic") { .Some(v) => scene_zero.push(v), .None => {} }
+    }
+    CanonState {
+        layouts: std.BTreeMap.new<u64, Layout>(),
+        idp: idp_layout(p.dna),
+        referrers: refs,
+        record_refs: record_refs,
+        include_scene_routing: include_scene_routing,
+        scene_zero: scene_zero
+    }
+}
+
+priv fn layout_for(mut st: CanonState, p: Parsed, sdna: u64) -> Layout {
+    if st.layouts.contains(sdna) {
+        match st.layouts.get_cloned(sdna) {
+            .Some(v) => return v,
+            .None => {}
+        }
+    }
+    let l: Layout = sdna_layout(p.dna, sdna)
+    st.layouts.insert(sdna, l.clone())
+    l
+}
+
+priv fn local_block(p: Parsed, gi: u64, v: u64) -> Option<u64> {
+    if v == 0u64 {
+        return .None
+    }
+    if gi >= p.local_by_old.len() {
+        return .None
+    }
+    match p.local_by_old[gi].get_cloned(v) {
+        .Some(pair) => .Some(pair.1),
+        .None => .None
+    }
+}
+
+priv fn pointer_ref(mut st: CanonState, p: Parsed, gi: u64, v: u64, record: bool) -> Ref {
+    if v == 0u64 {
+        return Ref { kind: 0u8, value: 0u64 }
+    }
+    match local_block(p, gi, v) {
+        .Some(pair) => return Ref { kind: 1u8, value: pair },
+        .None => {}
+    }
+    match p.id_by_old.get_cloned(v) {
+        .Some(target) => {
+            if record && target < st.referrers.len() {
+                let gik: u64 = gi
+                st.referrers[target].insert(move gik, true)
+            }
+            Ref { kind: 2u8, value: target }
+        }
+        .None => Ref { kind: 0u8, value: 0u64 }
+    }
+}
+
+priv fn hash_val_cmp(a: HashVal, b: HashVal) -> Ordering {
+    match a {
+        .Fast { h: ah } => match b {
+            .Fast { h: bh } => {
+                if ah < bh { return Ordering.Less }
+                if ah > bh { return Ordering.Greater }
+                Ordering.Equal
+            }
+            .Strong { h: _ } => Ordering.Less
+        }
+        .Strong { h: ah } => match b {
+            .Strong { h: bh } => {
+                for i in 0..32u64 {
+                    if ah[i] < bh[i] { return Ordering.Less }
+                    if ah[i] > bh[i] { return Ordering.Greater }
+                }
+                Ordering.Equal
+            }
+            .Fast { h: _ } => Ordering.Greater
+        }
+    }
+}
+
+priv fn sort_hash_vals(mut xs: Vec<HashVal>) {
+    let n: u64 = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = 0u64
+        while j + 1u64 < n - i {
+            let c: Ordering = hash_val_cmp(xs[j], xs[j + 1u64])
+            if c == Ordering.Greater {
+                let tmp: HashVal = xs[j]
+                xs[j] = xs[j + 1u64]
+                xs[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn idprop_hash(mut st: CanonState, p: Parsed, raw: [u8], gi: u64, bi: u64, k: u64, record: bool, mut seen: std.BTreeMap<u64, bool>, depth: u32, strong: bool) -> HashVal {
+    let idp: IdpLayout = match st.idp.clone() {
+        .Some(v) => v,
+        .None => {
+            return HashVal.Fast { h: 0u64 }
+        }
+    }
+    if bi >= p.blocks.len() {
+        return HashVal.Fast { h: 0u64 }
+    }
+    let blk = p.blocks[bi]
+    let base_rel: u64 = k * idp.size
+    if base_rel > blk.data_len || blk.data_len - base_rel < idp.size {
+        return HashVal.Fast { h: 0u64 }
+    }
+    let base: u64 = blk.data_start + base_rel
+    let own: Vec<u8> = copy_range(raw, base, idp.size)
+    for ign in idp.ignored {
+        let off: u64 = ign.0
+        let len: u64 = ign.1
+        if off <= own.len() && own.len() - off >= len {
+            for j in 0..len {
+                own[off + j] = 0u8
+            }
+        }
+    }
+    let bik: u64 = bi
+    seen.insert(move bik, true)
+    let w: CanonWriter = canon_writer_new(strong)
+    let ov: [u8] = own.view_of()
+    cw_write_bytes(mut w, ov)
+    if depth > 64u32 {
+        return finish_canon(move w)
+    }
+    let kind: u8 = if base + idp.kind < raw.len() { raw[base + idp.kind] } else { 0u8 }
+    let subtype: u8 = if base + idp.subtype < raw.len() { raw[base + idp.subtype] } else { 0u8 }
+    if kind == IDP_GROUP {
+        let children: Vec<HashVal> = Vec.new<HashVal>()
+        let child: u64 = match read_u64(raw, base + idp.group_first) { .Some(v) => v, .None => 0u64 }
+        loop {
+            match local_block(p, gi, child) {
+                .Some(cbi) => {
+                    if seen.contains(cbi) {
+                        break
+                    }
+                    let hv: HashVal = idprop_hash(mut st, p, raw, gi, cbi, 0u64, record, mut seen, depth + 1u32, strong)
+                    children.push(hv)
+                    let cblk = p.blocks[cbi]
+                    if cblk.data_start + idp.next + 8u64 <= raw.len() {
+                        match read_u64(raw, cblk.data_start + idp.next) {
+                            .Some(nx) => child = nx,
+                            .None => break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                .None => break
+            }
+        }
+        sort_hash_vals(mut children)
+        for i in 0..children.len() {
+            cw_write_hash(mut w, children[i])
+        }
+    }
+    let value: u64 = match read_u64(raw, base + idp.pointer) { .Some(v) => v, .None => 0u64 }
+    if kind == IDP_ID {
+        let r: Ref = pointer_ref(mut st, p, gi, value, record)
+        cw_write_ref(mut w, p, r)
+    } else {
+        match local_block(p, gi, value) {
+            .Some(vbi) => {
+                let vblk = p.blocks[vbi]
+                let vstart: u64 = vblk.data_start
+                let vlen: u64 = vblk.data_len
+                let vnr: u64 = vblk.nr
+                let vbik: u64 = vbi
+                seen.insert(move vbik, true)
+                if kind == IDP_IDPARRAY {
+                    for j in 0..vnr {
+                        let e: HashVal = idprop_hash(mut st, p, raw, gi, vbi, j, record, mut seen, depth + 1u32, strong)
+                        cw_write_hash(mut w, e)
+                    }
+                } else if kind == IDP_ARRAY && subtype == IDP_ID {
+                    let words: u64 = vlen / 8u64
+                    for j in 0..words {
+                        match read_u64(raw, vstart + j * 8u64) {
+                            .Some(pv) => {
+                                let r: Ref = pointer_ref(mut st, p, gi, pv, record)
+                                cw_write_ref(mut w, p, r)
+                            }
+                            .None => {}
+                        }
+                    }
+                } else {
+                    cw_write_bytes(mut w, raw[vstart..vstart + vlen])
+                }
+            }
+            .None => {}
+        }
+    }
+    match sdna_member1(p.dna, "IDProperty", "ui_data") {
+        .Some(ui_span) => {
+            match read_u64(raw, base + ui_span.0) {
+                .Some(uiv) => {
+                    match local_block(p, gi, uiv) {
+                        .Some(ubi) => {
+                            let ubik: u64 = ubi
+                            seen.insert(move ubik, true)
+                            let ublk = p.blocks[ubi]
+                            let ulayout: Layout = layout_for(mut st, p, ublk.sdna)
+                            for p_off in ulayout.pointers {
+                                match read_u64(raw, ublk.data_start + p_off) {
+                                    .Some(tv) => {
+                                        match local_block(p, gi, tv) {
+                                            .Some(tbi) => {
+                                                let tbik: u64 = tbi
+                                                seen.insert(move tbik, true)
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    finish_canon(move w)
+}
+
+priv fn trace_collector_new(enabled: bool) -> TraceCollector {
+    TraceCollector { enabled: enabled, remaining: 1048576u64, items: Vec.new<TraceBlock>() }
+}
+
+priv fn trace_push(mut tc: TraceCollector, bi: u64, data: [u8]) {
+    if !tc.enabled {
+        return
+    }
+    let h: u64 = ba_commands.jv.fnv1a64(data)
+    let keep: u64 = if data.len() < tc.remaining { data.len() } else { tc.remaining }
+    if keep > 65536u64 {
+        keep = 65536u64
+    }
+    tc.remaining = tc.remaining - keep
+    let pref: Vec<u8> = Vec.with_capacity<u8>(keep)
+    for i in 0..keep {
+        pref.push(data[i])
+    }
+    tc.items.push(TraceBlock { bi: bi, hash: h, prefix: pref })
+}
+
+priv fn in_ranges(ranges: Vec<(u64, u64)>, off: u64) -> bool {
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if off >= r.0 && off < r.0 + r.1 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hash_group(mut st: CanonState, p: Parsed, raw: [u8], gi: u64, scan: bool, strong: bool, mut trace: TraceCollector) -> HashVal {
+    if gi >= p.groups.len() {
+        return .Fast { h: 0u64 }
+    }
+    let g = p.groups[gi]
+    let w: CanonWriter = canon_writer_new(strong)
+    let gc: [u8; 2] = [g.code[0], g.code[1]]
+    cw_write_bytes(mut w, gc)
+    cw_write_str(mut w, g.name)
+    let seen: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let path_blocks: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let interface_arrays: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    for bi in g.start..g.end {
+        if seen.contains(bi) {
+            continue
+        }
+        let blk = p.blocks[bi]
+        let st_name: str = sdna_struct_name(p.dna, blk.sdna)
+        if st_name == "TimeMarker" && !st.include_scene_routing {
+            continue
+        }
+        cw_write_code4(mut w, blk.code)
+        cw_write_str(mut w, st_name)
+        cw_write_usize(mut w, blk.nr)
+        cw_write_usize(mut w, blk.data_len)
+        if path_blocks.contains(bi) {
+            let data: Vec<u8> = copy_range(raw, blk.data_start, blk.data_len)
+            normalize_path_segment(mut data, 0u64, blk.data_len)
+            let dv: [u8] = data.view_of()
+            trace_push(mut trace, bi, dv)
+            cw_write_bytes(mut w, dv)
+            continue
+        }
+        let is_interface: bool = interface_arrays.contains(bi)
+        let size: u64 = 0u64
+        let count: u64 = blk.nr
+        let layout: Layout = layout_empty()
+        if is_interface {
+            size = 8u64
+            count = blk.data_len / 8u64
+            layout.pointers.push(0u64)
+        } else {
+            size = match sdna_struct_size(p.dna, st_name) { .Some(v) => v, .None => 0u64 }
+            count = blk.nr
+            layout = layout_for(mut st, p, blk.sdna)
+        }
+        let is_struct: bool = is_interface
+        if !is_interface {
+            if size > 0u64 && blk.data_len % size == 0u64 && blk.data_len / size == blk.nr && st_name != "raw_data" {
+                is_struct = true
+            }
+        }
+        let has_layout: bool = layout.pointers.len() > 0u64 || layout.masks.len() > 0u64 || layout.strings.len() > 0u64 || layout.path_strings.len() > 0u64 || layout.path_pointers.len() > 0u64 || layout.node_type is .Some(_) || layout.filepath_socket is .Some(_) || layout.interface_items.len() > 0u64
+        if !is_struct || !has_layout {
+            let dv: [u8] = raw[blk.data_start..blk.data_start + blk.data_len]
+            trace_push(mut trace, bi, dv)
+            cw_write_bytes(mut w, dv)
+            continue
+        }
+        let data: Vec<u8> = copy_range(raw, blk.data_start, blk.data_len)
+        let record: bool = scan && !is_membership_struct(st_name)
+        let slots: Vec<(u64, Slot)> = Vec.new<(u64, Slot)>()
+        for kk in 0..count {
+            let base: u64 = kk * size
+            for ii in 0..layout.interface_items.len() {
+                let pair = layout.interface_items[ii]
+                match vread_u64(data, base + pair.0) {
+                    .Some(v) => match local_block(p, gi, v) {
+                        .Some(target) => {
+                            let tst: str = sdna_struct_name(p.dna, p.blocks[target].sdna)
+                            if tst == "raw_data" {
+                                match vread_u32(data, base + pair.1) {
+                                    .Some(n32) => {
+                                        let n64: u64 = n32.to_u64()
+                                        if n64 * 8u64 == p.blocks[target].data_len {
+                                            interface_arrays.insert(target, true)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+            match layout.node_type {
+                .Some(ntp) => {
+                    if base + ntp.1 < data.len() && data[base + ntp.1] != 0u8 {
+                        match vread_u16(data, base + ntp.0) {
+                            .Some(v) => {
+                                if v >= 5000u16 && v <= 32767u16 {
+                                    data[base + ntp.0] = 0u8
+                                    if base + ntp.0 + 1u64 < data.len() {
+                                        data[base + ntp.0 + 1u64] = 0u8
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            for pi in 0..layout.path_pointers.len() {
+                let poff = layout.path_pointers[pi]
+                match vread_u64(data, base + poff) {
+                    .Some(v) => match local_block(p, gi, v) {
+                        .Some(target) => {
+                            path_blocks.insert(target, true)
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+            for pi in 0..layout.pointers.len() {
+                let poff = layout.pointers[pi]
+                if st_name == "Scene" && in_ranges(st.scene_zero, poff) {
+                    continue
+                }
+                let at: u64 = base + poff
+                match vread_u64(data, at) {
+                    .Some(v) => {
+                        let target_opt = local_block(p, gi, v)
+                        let slot: Slot = Slot.RefSlot { r: Ref { kind: 0u8, value: 0u64 } }
+                        match target_opt {
+                            .Some(target) => {
+                                let tst: str = sdna_struct_name(p.dna, p.blocks[target].sdna)
+                                if tst == "IDProperty" {
+                                    let hv: HashVal = idprop_hash(mut st, p, raw, gi, target, 0u64, record, mut seen, 0u32, strong)
+                                    slot = Slot.HashSlot { hv: hv }
+                                } else {
+                                    let r: Ref = pointer_ref(mut st, p, gi, v, record)
+                                    slot = Slot.RefSlot { r: r }
+                                }
+                            }
+                            .None => {
+                                let r: Ref = pointer_ref(mut st, p, gi, v, record)
+                                slot = Slot.RefSlot { r: r }
+                            }
+                        }
+                        if !strong {
+                            match slot {
+                                .HashSlot { hv } => {
+                                    let h: u64 = hash_val_fast(hv)
+                                    write_u64_le_vec(mut data, at, h)
+                                }
+                                .RefSlot { r } => {
+                                    let h: u64 = fast_ref_inline(p, r)
+                                    write_u64_le_vec(mut data, at, h)
+                                }
+                            }
+                        } else {
+                            slots.push((at, slot))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            for mi in 0..layout.masks.len() {
+                let m = layout.masks[mi]
+                let off: u64 = base + m.0
+                let len: u64 = m.1
+                let keep: u8 = m.2
+                if off <= data.len() && data.len() - off >= len {
+                    for j in 0..len {
+                        data[off + j] = data[off + j] & keep
+                    }
+                }
+            }
+            for si in 0..layout.strings.len() {
+                let sp = layout.strings[si]
+                let off: u64 = base + sp.0
+                let len: u64 = sp.1
+                if off <= data.len() && data.len() - off >= len {
+                    let end: u64 = len
+                    for j in 0..len {
+                        if data[off + j] == 0u8 {
+                            end = j
+                            break
+                        }
+                    }
+                    for j in end..len {
+                        data[off + j] = 0u8
+                    }
+                }
+            }
+            for si in 0..layout.path_strings.len() {
+                let sp = layout.path_strings[si]
+                normalize_path_segment(mut data, base + sp.0, sp.1)
+            }
+            match layout.filepath_socket {
+                .Some(fps) => {
+                    match vread_u32(data, base + fps.0) {
+                        .Some(v) => {
+                            if v == PROP_FILEPATH {
+                                let sp = fps.1
+                                normalize_path_segment(mut data, base + sp.0, sp.1)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            match layout.auto_texspace {
+                .Some(ats) => {
+                    let flag_off: u64 = ats.0
+                    if base + flag_off < data.len() && (data[base + flag_off] & 1u8) != 0u8 {
+                        for bi2 in 0..ats.1.len() {
+                            let sp = ats.1[bi2]
+                            zero_segment(mut data, base + sp.0, sp.1)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if st_name == "Scene" {
+                for zi in 0..st.scene_zero.len() {
+                    let sp = st.scene_zero[zi]
+                    zero_segment(mut data, base + sp.0, sp.1)
+                }
+            }
+        }
+        let dv: [u8] = data.view_of()
+        trace_push(mut trace, bi, dv)
+        if strong && slots.len() > 0u64 {
+            let ns: u64 = slots.len()
+            let i: u64 = 1u64
+            while i < ns {
+                let j: u64 = i
+                while j > 0u64 && slots[j - 1u64].0 > slots[j].0 {
+                    let tmp = slots[j - 1u64]
+                    slots[j - 1u64] = slots[j]
+                    slots[j] = tmp
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            let from: u64 = 0u64
+            for si in 0..slots.len() {
+                let at: u64 = slots[si].0
+                let sl: Slot = slots[si].1
+                if at > from {
+                    cw_write_bytes(mut w, data[from..at])
+                }
+                match sl {
+                    .RefSlot { r } => cw_write_ref(mut w, p, r),
+                    .HashSlot { hv } => cw_write_hash(mut w, hv)
+                }
+                from = at + 8u64
+            }
+            if from < data.len() {
+                cw_write_bytes(mut w, data[from..data.len()])
+            }
+        } else {
+            cw_write_bytes(mut w, dv)
+        }
+    }
+    finish_canon(move w)
+}
+
+priv fn unsealed_node_name(name: str) -> bool {
+    str_starts_with(name, "GeometryNodeImport") || name == "GeometryNodeSimulationOutput" || name == "GeometryNodeBake"
+}
+
+priv fn uncacheable_blend(p: Parsed, raw: [u8]) -> Option<str> {
+    let node_id = sdna_member1(p.dna, "bNode", "idname")
+    let node_size = sdna_struct_size(p.dna, "bNode")
+    for bi in 0..p.blocks.len() {
+        let b = p.blocks[bi]
+        let st: str = sdna_struct_name(p.dna, b.sdna)
+        if st == "PointCache" && b.code[0] == 'D' && b.code[1] == 'A' && b.code[2] == 'T' && b.code[3] == 'A' {
+            return .Some("the scene uses physics or particle point caches")
+        }
+        if st == "NodesModifierBake" {
+            return .Some("the scene uses geometry-node bakes")
+        }
+        if st == "Strip" {
+            return .Some("the scene uses video sequencer strips")
+        }
+        if st == "bNode" && node_id is .Some(nspan) && node_size is .Some(nsz) && nsz > 0u64 {
+            for k in 0..b.nr {
+                let off: u64 = b.data_start + k * nsz + nspan.0
+                if off + nspan.1 <= raw.len() {
+                    let e: u64 = cstr_end(raw[off..off + nspan.1])
+                    let idn: str = bytes_to_ascii_str(raw[off..off + e])
+                    if unsealed_node_name(idn) {
+                        return .Some("the scene uses ${idn} nodes")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn bind_name_map(items: Vec<MemItem>) -> std.BTreeMap<str, u64> {
+    let m: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for i in 0..items.len() {
+        let it = items[i]
+        let key: str = "${it.code}|${it.name}"
+        if !m.contains(key) {
+            m.insert(key.clone(), i)
+        }
+    }
+    m
+}
+
+priv fn mem_find_code(items: Vec<MemItem>, code: str, name: str) -> Option<u64> {
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.code == code && it.name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mem_find_any(items: Vec<MemItem>, name: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn add_ref(mut refs: Vec<std.BTreeMap<u64, bool>>, from_idx: u64, to_idx: u64) {
+    if from_idx >= refs.len() || to_idx >= refs.len() {
+        return
+    }
+    let tik: u64 = to_idx
+    refs[from_idx].insert(move tik, true)
+}
+
+priv fn add_vec_map(mut m: std.BTreeMap<u64, Vec<u64>>, key: u64, val: u64) {
+    let v: Vec<u64> = match m.get_cloned(key) {
+        .Some(x) => x,
+        .None => Vec.new<u64>()
+    }
+    v.push(val)
+    m.insert(move key, move v)
+}
+
+priv fn scan_node_tree_refs(nt: ba_commands.dom.NodeTreeData, from_idx: u64, items: Vec<MemItem>, mut refs: Vec<std.BTreeMap<u64, bool>>, mut exprs: Vec<str>, is_driver: bool) {
+    for ni in 0..nt.nodes.len() {
+        let node = nt.nodes[ni]
+        match node.image {
+            .Some(img) => match mem_find_code(items, "IM", img) {
+                .Some(t) => add_ref(mut refs, from_idx, t),
+                .None => {}
+            }
+            .None => {}
+        }
+        match node.node_tree {
+            .Some(ng) => match mem_find_code(items, "NT", ng) {
+                .Some(t) => add_ref(mut refs, from_idx, t),
+                .None => {}
+            }
+            .None => {}
+        }
+        let pents = node.props.entries_cloned()
+        for pe in pents {
+            let v = pe.1
+            match v {
+                .Str { value } => {
+                    if str_contains(value, "Driver") {
+                        exprs.push(value.clone())
+                    }
+                    match mem_find_any(items, value) {
+                        .Some(t) => add_ref(mut refs, from_idx, t),
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = is_driver
+}
+
+priv fn scan_props_for_refs(props: std.BTreeMap<str, std.json.Value>, from_idx: u64, items: Vec<MemItem>, mut refs: Vec<std.BTreeMap<u64, bool>>, mut exprs: Vec<str>) {
+    let ents = props.entries_cloned()
+    for e in ents {
+        let v = e.1
+        match v {
+            .Str { value } => {
+                match mem_find_any(items, value) {
+                    .Some(t) => add_ref(mut refs, from_idx, t),
+                    .None => {}
+                }
+                if str_contains(value, "driver") || str_contains(value, "Driver") {
+                    exprs.push(value.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn memdoc_items(doc: ba_commands.dom.MemDoc) -> Vec<MemItem> {
+    let items: Vec<MemItem> = Vec.new<MemItem>()
+    for i in 0..doc.scenes.len() {
+        let x = doc.scenes[i]
+        items.push(MemItem { code: "SC", name: x.name.clone(), library: .None, id: x.id, kind: 0u8, index: i })
+    }
+    for i in 0..doc.objects.len() {
+        let x = doc.objects[i]
+        items.push(MemItem { code: "OB", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 1u8, index: i })
+    }
+    for i in 0..doc.meshes.len() {
+        let x = doc.meshes[i]
+        items.push(MemItem { code: "ME", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 2u8, index: i })
+    }
+    for i in 0..doc.materials.len() {
+        let x = doc.materials[i]
+        items.push(MemItem { code: "MA", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 3u8, index: i })
+    }
+    for i in 0..doc.node_groups.len() {
+        let x = doc.node_groups[i]
+        items.push(MemItem { code: "NT", name: x.name.clone(), library: .None, id: x.id, kind: 4u8, index: i })
+    }
+    for i in 0..doc.cameras.len() {
+        let x = doc.cameras[i]
+        items.push(MemItem { code: "CA", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 5u8, index: i })
+    }
+    for i in 0..doc.lights.len() {
+        let x = doc.lights[i]
+        items.push(MemItem { code: "LA", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 6u8, index: i })
+    }
+    for i in 0..doc.worlds.len() {
+        let x = doc.worlds[i]
+        items.push(MemItem { code: "WO", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 7u8, index: i })
+    }
+    for i in 0..doc.armatures.len() {
+        let x = doc.armatures[i]
+        items.push(MemItem { code: "AR", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 8u8, index: i })
+    }
+    for i in 0..doc.actions.len() {
+        let x = doc.actions[i]
+        items.push(MemItem { code: "AC", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 9u8, index: i })
+    }
+    for i in 0..doc.collections.len() {
+        let x = doc.collections[i]
+        items.push(MemItem { code: "GR", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 10u8, index: i })
+    }
+    for i in 0..doc.images.len() {
+        let x = doc.images[i]
+        items.push(MemItem { code: "IM", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 11u8, index: i })
+    }
+    for i in 0..doc.texts.len() {
+        let x = doc.texts[i]
+        items.push(MemItem { code: "TX", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 12u8, index: i })
+    }
+    for i in 0..doc.volumes.len() {
+        let x = doc.volumes[i]
+        items.push(MemItem { code: "VO", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 13u8, index: i })
+    }
+    for i in 0..doc.pointclouds.len() {
+        let x = doc.pointclouds[i]
+        items.push(MemItem { code: "PC", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 14u8, index: i })
+    }
+    for i in 0..doc.curves.len() {
+        let x = doc.curves[i]
+        items.push(MemItem { code: "CU", name: x.name.clone(), library: x.library.clone(), id: x.id, kind: 15u8, index: i })
+    }
+    for i in 0..doc.libraries.len() {
+        let x = doc.libraries[i]
+        items.push(MemItem { code: "LI", name: x.name.clone(), library: .None, id: x.id, kind: 16u8, index: i })
+    }
+    items
+}
+
+priv fn memdoc_analyze(doc: ba_commands.dom.MemDoc, items: Vec<MemItem>) -> MemRefs {
+    let refs: Vec<std.BTreeMap<u64, bool>> = Vec.new<std.BTreeMap<u64, bool>>()
+    for _ in 0..items.len() {
+        refs.push(std.BTreeMap.new<u64, bool>())
+    }
+    let containers: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new<u64, Vec<u64>>()
+    let parents: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new<u64, Vec<u64>>()
+    let plain_seeds: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let exprs: Vec<str> = Vec.new<str>()
+    let id_to_item: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    for i in 0..items.len() {
+        let it = items[i]
+        if !id_to_item.contains(it.id) {
+            id_to_item.insert(it.id, i)
+        }
+    }
+    for sc in doc.scenes {
+        match mem_find_code(items, "GR", sc.master_collection) {
+            .Some(ci) => plain_seeds.insert(move ci, true),
+            .None => {}
+        }
+    }
+    for idx in 0..items.len() {
+        let it = items[idx]
+        if it.kind == 1u8 {
+            let obj = doc.objects[it.index]
+            if id_to_item.contains(obj.data_id) {
+                if obj.data_id != 0u64 {
+                    match id_to_item.get_cloned(obj.data_id) {
+                        .Some(di) => add_ref(mut refs, idx, di),
+                        .None => {}
+                    }
+                }
+            }
+            match obj.parent {
+                .Some(pn) => match mem_find_code(items, "OB", pn) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+                .None => {}
+            }
+            match obj.instance_collection {
+                .Some(cn) => match mem_find_code(items, "GR", cn) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+                .None => {}
+            }
+            for mi in 0..obj.material_slots.len() {
+                let mn = obj.material_slots[mi]
+                match mem_find_code(items, "MA", mn) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+            }
+            for mi in 0..obj.modifiers.len() {
+                let md = obj.modifiers[mi]
+                match md.object {
+                    .Some(on) => match mem_find_code(items, "OB", on) {
+                        .Some(t) => add_ref(mut refs, idx, t),
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                scan_props_for_refs(md.props, idx, items, mut refs, mut exprs)
+                scan_props_for_refs(md.idprops, idx, items, mut refs, mut exprs)
+            }
+            for ci in 0..obj.constraints.len() {
+                let cn = obj.constraints[ci]
+                match cn.target {
+                    .Some(tn) => match mem_find_code(items, "OB", tn) {
+                        .Some(t) => add_ref(mut refs, idx, t),
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                scan_props_for_refs(cn.props, idx, items, mut refs, mut exprs)
+            }
+            for pi in 0..obj.pose_bones.len() {
+                let pb = obj.pose_bones[pi]
+                for ci in 0..pb.constraints.len() {
+                    let cn = pb.constraints[ci]
+                    match cn.target {
+                        .Some(tn) => match mem_find_code(items, "OB", tn) {
+                            .Some(t) => add_ref(mut refs, idx, t),
+                            .None => {}
+                        }
+                        .None => {}
+                    }
+                    scan_props_for_refs(cn.props, idx, items, mut refs, mut exprs)
+                }
+                scan_props_for_refs(pb.props, idx, items, mut refs, mut exprs)
+            }
+            match obj.action {
+                .Some(ba) => {
+                    let aid: u64 = ba.action.id
+                    match id_to_item.get_cloned(aid) {
+                        .Some(t) => add_ref(mut refs, idx, t),
+                        .None => {}
+                    }
+                    match id_to_item.get_cloned(aid) {
+                        .Some(t) => {
+                            if items[t].code == "AC" {
+                                add_ref(mut refs, idx, t)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            for ti in 0..obj.nla_tracks.len() {
+                let tr = obj.nla_tracks[ti]
+                for si in 0..tr.strips.len() {
+                    let stp = tr.strips[si]
+                    match mem_find_code(items, "AC", stp.action) {
+                        .Some(t) => add_ref(mut refs, idx, t),
+                        .None => {}
+                    }
+                }
+            }
+            scan_props_for_refs(obj.props, idx, items, mut refs, mut exprs)
+            scan_props_for_refs(obj.idprops, idx, items, mut refs, mut exprs)
+        } else if it.kind == 0u8 {
+            let sc = doc.scenes[it.index]
+            match sc.world {
+                .Some(wn) => match mem_find_code(items, "WO", wn) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+                .None => {}
+            }
+            match sc.action {
+                .Some(ba) => match id_to_item.get_cloned(ba.action.id) {
+                    .Some(t) => {
+                        if items[t].code == "AC" {
+                            add_ref(mut refs, idx, t)
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+            match sc.compositor_tree {
+                .Some(nt) => scan_node_tree_refs(nt, idx, items, mut refs, mut exprs, false),
+                .None => {}
+            }
+            scan_props_for_refs(sc.props, idx, items, mut refs, mut exprs)
+            scan_props_for_refs(sc.idprops, idx, items, mut refs, mut exprs)
+        } else if it.kind == 10u8 {
+            let coll = doc.collections[it.index]
+            for oi in 0..coll.objects.len() {
+                let on = coll.objects[oi]
+                match mem_find_code(items, "OB", on) {
+                    .Some(t) => add_vec_map(mut containers, t, idx),
+                    .None => {}
+                }
+            }
+            for ci in 0..coll.children.len() {
+                let cn = coll.children[ci]
+                match mem_find_code(items, "GR", cn) {
+                    .Some(t) => add_vec_map(mut parents, t, idx),
+                    .None => {}
+                }
+            }
+            scan_props_for_refs(coll.idprops, idx, items, mut refs, mut exprs)
+        } else if it.kind == 3u8 {
+            let mat = doc.materials[it.index]
+            scan_node_tree_refs(mat.node_tree, idx, items, mut refs, mut exprs, false)
+            scan_props_for_refs(mat.idprops, idx, items, mut refs, mut exprs)
+            scan_props_for_refs(mat.props, idx, items, mut refs, mut exprs)
+        } else if it.kind == 4u8 {
+            let nt = doc.node_groups[it.index]
+            scan_node_tree_refs(nt, idx, items, mut refs, mut exprs, false)
+            scan_props_for_refs(nt.idprops, idx, items, mut refs, mut exprs)
+            scan_props_for_refs(nt.props, idx, items, mut refs, mut exprs)
+        } else if it.kind == 6u8 {
+            let lt = doc.lights[it.index]
+            match lt.node_tree {
+                .Some(nt) => scan_node_tree_refs(nt, idx, items, mut refs, mut exprs, false),
+                .None => {}
+            }
+            scan_props_for_refs(lt.idprops, idx, items, mut refs, mut exprs)
+            scan_props_for_refs(lt.props, idx, items, mut refs, mut exprs)
+        } else if it.kind == 7u8 {
+            let wd = doc.worlds[it.index]
+            scan_node_tree_refs(wd.node_tree, idx, items, mut refs, mut exprs, false)
+            scan_props_for_refs(wd.idprops, idx, items, mut refs, mut exprs)
+            scan_props_for_refs(wd.props, idx, items, mut refs, mut exprs)
+        } else if it.kind == 13u8 {
+            let vol = doc.volumes[it.index]
+            for mi in 0..vol.materials.len() {
+                match mem_find_code(items, "MA", vol.materials[mi]) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+            }
+            scan_props_for_refs(vol.idprops, idx, items, mut refs, mut exprs)
+        } else if it.kind == 14u8 {
+            let pc = doc.pointclouds[it.index]
+            for mi in 0..pc.materials.len() {
+                match mem_find_code(items, "MA", pc.materials[mi]) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+            }
+            match pc.instance_proto_object {
+                .Some(on) => match mem_find_code(items, "OB", on) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+                .None => {}
+            }
+            match pc.instance_proto_mesh {
+                .Some(mn) => match mem_find_code(items, "ME", mn) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+                .None => {}
+            }
+            scan_props_for_refs(pc.idprops, idx, items, mut refs, mut exprs)
+        } else if it.kind == 15u8 {
+            let cv = doc.curves[it.index]
+            for mi in 0..cv.materials.len() {
+                match mem_find_code(items, "MA", cv.materials[mi]) {
+                    .Some(t) => add_ref(mut refs, idx, t),
+                    .None => {}
+                }
+            }
+            scan_props_for_refs(cv.idprops, idx, items, mut refs, mut exprs)
+        } else if it.kind == 9u8 {
+            let ac = doc.actions[it.index]
+            scan_props_for_refs(ac.idprops, idx, items, mut refs, mut exprs)
+        }
+    }
+    let referrers: Vec<std.BTreeMap<u64, bool>> = Vec.new<std.BTreeMap<u64, bool>>()
+    for _ in 0..items.len() {
+        referrers.push(std.BTreeMap.new<u64, bool>())
+    }
+    for src in 0..refs.len() {
+        let target_keys = refs[src].keys_cloned()
+        for k in 0..target_keys.len() {
+            let target = target_keys[k]
+            if target < referrers.len() {
+                let src_key: u64 = src
+                referrers[target].insert(move src_key, true)
+            }
+        }
+    }
+    for dr in doc.drivers {
+        let owner_idx: u64 = NO_IDX
+        match id_to_item.get_cloned(dr.owner_id) {
+            .Some(v) => owner_idx = v,
+            .None => {
+                match mem_find_any(items, dr.owner_name) {
+                    .Some(v) => owner_idx = v,
+                    .None => {}
+                }
+            }
+        }
+        exprs.push(dr.expression.clone())
+        if owner_idx != NO_IDX {
+            for vi in 0..dr.variables.len() {
+                let var = dr.variables[vi]
+                let target: u64 = NO_IDX
+                match ba_commands.jv.parse_u64_opt(var.target_id) {
+                    .Some(tid) => {
+                        match id_to_item.get_cloned(tid) {
+                            .Some(v) => target = v,
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                if target == NO_IDX {
+                    match mem_find_any(items, var.target_id) {
+                        .Some(v) => target = v,
+                        .None => {}
+                    }
+                }
+                if target != NO_IDX {
+                    add_ref(mut refs, owner_idx, target)
+                }
+            }
+        }
+    }
+    MemRefs { refs: refs, referrers: referrers, containers: containers, parents: parents, plain_seeds: plain_seeds, exprs: exprs }
+}
+
+priv fn exprs_contain(exprs: Vec<str>, needle: str) -> bool {
+    for i in 0..exprs.len() {
+        if str_contains(exprs[i], needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_subset(sub: std.BTreeMap<u64, bool>, sup: std.BTreeMap<u64, bool>) -> bool {
+    let keys = sub.keys_cloned()
+    for k in keys {
+        if !sup.contains(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn set_intersects(a: std.BTreeMap<u64, bool>, b: std.BTreeMap<u64, bool>) -> bool {
+    let keys = a.keys_cloned()
+    for k in keys {
+        if b.contains(k) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collection_plain_blend(gi: u64, p: Parsed, referrers: Vec<std.BTreeMap<u64, bool>>, containers: std.BTreeMap<u64, Vec<u64>>, mut seen: std.BTreeMap<u64, bool>) -> bool {
+    if seen.contains(gi) {
+        return true
+    }
+    let gik: u64 = gi
+    seen.insert(move gik, true)
+    if gi >= p.groups.len() {
+        return true
+    }
+    let g = p.groups[gi]
+    if g.code[0] == 'S' && g.code[1] == 'C' {
+        return true
+    }
+    if g.code[0] == 'G' && g.code[1] == 'R' && g.embedded {
+        return true
+    }
+    if !(g.code[0] == 'G' && g.code[1] == 'R') {
+        return false
+    }
+    if gi < referrers.len() && !referrers[gi].is_empty() {
+        return false
+    }
+    match containers.get_cloned(gi) {
+        .Some(parents) => {
+            for i in 0..parents.len() {
+                if !collection_plain_blend(parents[i], p, referrers, containers, mut seen) {
+                    return false
+                }
+            }
+            true
+        }
+        .None => true
+    }
+}
+
+priv fn isolated_cameras_blend(p: Parsed, raw: [u8], referrers: Vec<std.BTreeMap<u64, bool>>, cameras: [str]) -> Isolation {
+    let containers: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new<u64, Vec<u64>>()
+    for bi in 0..p.blocks.len() {
+        let b = p.blocks[bi]
+        let st: str = sdna_struct_name(p.dna, b.sdna)
+        let field: str = ""
+        if st == "CollectionObject" {
+            field = "ob"
+        } else if st == "CollectionChild" {
+            field = "collection"
+        } else {
+            continue
+        }
+        let span = match sdna_member1(p.dna, st, field) {
+            .Some(v) => v,
+            .None => continue
+        }
+        let sz = match sdna_struct_size(p.dna, st) { .Some(v) => v, .None => 0u64 }
+        if sz == 0u64 {
+            continue
+        }
+        for k in 0..b.nr {
+            let off: u64 = b.data_start + k * sz + span.0
+            match read_u64(raw, off) {
+                .Some(pv) => {
+                    match p.id_by_old.get_cloned(pv) {
+                        .Some(target) => {
+                            if p.owner[bi] != NO_IDX {
+                                add_vec_map(mut containers, target, p.owner[bi])
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let expressions: Vec<str> = Vec.new<str>()
+    match (sdna_member1(p.dna, "ChannelDriver", "expression"), sdna_struct_size(p.dna, "ChannelDriver")) {
+        (.Some(espan), .Some(esz)) => {
+            if esz > 0u64 {
+                for bi in 0..p.blocks.len() {
+                    let b = p.blocks[bi]
+                    if sdna_struct_name(p.dna, b.sdna) != "ChannelDriver" {
+                        continue
+                    }
+                    for k in 0..b.nr {
+                        let off: u64 = b.data_start + k * esz + espan.0
+                        if off + espan.1 <= raw.len() {
+                            let e: u64 = cstr_end(raw[off..off + espan.1])
+                            expressions.push(bytes_to_ascii_str(raw[off..off + e]))
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let seeds: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for ci in 0..cameras.len() {
+        let cam: str = cameras[ci]
+        let found: u64 = NO_IDX
+        for gi in 0..p.groups.len() {
+            let g = p.groups[gi]
+            if g.code[0] == 'O' && g.code[1] == 'B' && !g.embedded {
+                if base_name(g.name) == cam {
+                    found = gi
+                    break
+                }
+            }
+        }
+        let isolated: bool = false
+        if found != NO_IDX {
+            if found >= referrers.len() || referrers[found].is_empty() {
+                if !exprs_contain(expressions, cam) {
+                    match containers.get_cloned(found) {
+                        .None => isolated = true,
+                        .Some(cs) => {
+                            let ok: bool = true
+                            let seen: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+                            for i in 0..cs.len() {
+                                if !collection_plain_blend(cs[i], p, referrers, containers, mut seen) {
+                                    ok = false
+                                    break
+                                }
+                            }
+                            isolated = ok
+                        }
+                    }
+                }
+            }
+        }
+        if isolated {
+            seeds.insert(cam.clone(), found)
+        } else {
+            seeds.insert(cam.clone(), NO_IDX)
+        }
+    }
+    let local: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let seed_keys = seeds.keys_cloned()
+    for i in 0..seed_keys.len() {
+        let cam = seed_keys[i]
+        match seeds.get_cloned(cam) {
+            .Some(s) => {
+                if s != NO_IDX {
+                    local.insert(s, true)
+                }
+            }
+            .None => {}
+        }
+    }
+    loop {
+        let before: u64 = local.len()
+        for gi in 0..p.groups.len() {
+            if gi >= referrers.len() {
+                continue
+            }
+            let g = p.groups[gi]
+            let is_ca: bool = g.code[0] == 'C' && g.code[1] == 'A'
+            let is_ac: bool = g.code[0] == 'A' && g.code[1] == 'C'
+            if (is_ca || is_ac) && !local.contains(gi) && !referrers[gi].is_empty() && set_subset(referrers[gi], local) {
+                local.insert(gi, true)
+            }
+        }
+        if local.len() == before {
+            break
+        }
+    }
+    Isolation { local: local, seeds: seeds }
+}
+
+priv fn owned_for_camera_blend(iso: Isolation, referrers: Vec<std.BTreeMap<u64, bool>>, seed: u64) -> std.BTreeMap<u64, bool> {
+    let owned: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    if seed == NO_IDX {
+        return owned
+    }
+    owned.insert(seed, true)
+    loop {
+        let before: u64 = owned.len()
+        let lkeys = iso.local.keys_cloned()
+        for i in 0..lkeys.len() {
+            let gi = lkeys[i]
+            if !owned.contains(gi) {
+                let empty: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+                let refs: std.BTreeMap<u64, bool> = if gi < referrers.len() { referrers[gi].clone() } else { empty }
+                if set_intersects(refs, owned) {
+                    owned.insert(gi, true)
+                }
+            }
+        }
+        if owned.len() == before {
+            break
+        }
+    }
+    owned
+}
+
+priv fn all_camera_names_blend(p: Parsed, raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let span = match sdna_member1(p.dna, "Object", "type") {
+        .Some(v) => v,
+        .None => return out
+    }
+    if span.1 < 2u64 {
+        return out
+    }
+    for gi in 0..p.groups.len() {
+        let g = p.groups[gi]
+        if !(g.code[0] == 'O' && g.code[1] == 'B') || g.embedded {
+            continue
+        }
+        let first = p.blocks[g.start]
+        if first.data_start + span.0 + 2u64 <= raw.len() {
+            match read_u16(raw, first.data_start + span.0) {
+                .Some(v) => {
+                    if v == OB_CAMERA_TYPE {
+                        out.push(base_name(g.name))
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    ba_commands.jv.sort_strs(mut out)
+    ba_commands.jv.dedup_sorted_strs(mut out)
+    out
+}
+
+priv fn mem_camera_names(doc: ba_commands.dom.MemDoc) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..doc.objects.len() {
+        let o = doc.objects[i]
+        if ba_commands.jv.eq_ci(o.obj_type, "CAMERA") {
+            out.push(o.name.clone())
+        }
+    }
+    ba_commands.jv.sort_strs(mut out)
+    ba_commands.jv.dedup_sorted_strs(mut out)
+    out
+}
+
+priv fn collection_plain_mem(coll_idx: u64, items: Vec<MemItem>, refs: MemRefs, mut seen: std.BTreeMap<u64, bool>) -> bool {
+    if seen.contains(coll_idx) {
+        return true
+    }
+    let cik: u64 = coll_idx
+    seen.insert(move cik, true)
+    if refs.plain_seeds.contains(coll_idx) {
+        return true
+    }
+    if coll_idx >= items.len() {
+        return true
+    }
+    let it = items[coll_idx]
+    if it.code != "GR" {
+        return false
+    }
+    if coll_idx < refs.referrers.len() && !refs.referrers[coll_idx].is_empty() {
+        return false
+    }
+    match refs.parents.get_cloned(coll_idx) {
+        .Some(pars) => {
+            for i in 0..pars.len() {
+                if !collection_plain_mem(pars[i], items, refs, mut seen) {
+                    return false
+                }
+            }
+            true
+        }
+        .None => true
+    }
+}
+
+priv fn isolated_cameras_mem(doc: ba_commands.dom.MemDoc, items: Vec<MemItem>, refs: MemRefs, cameras: [str]) -> Isolation {
+    let seeds: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for ci in 0..cameras.len() {
+        let cam: str = cameras[ci]
+        let found_opt = mem_find_code(items, "OB", cam)
+        let found: u64 = NO_IDX
+        match found_opt {
+            .Some(v) => found = v,
+            .None => {}
+        }
+        let isolated: bool = false
+        if found != NO_IDX {
+            if found >= refs.referrers.len() || refs.referrers[found].is_empty() {
+                if !exprs_contain(refs.exprs, cam) {
+                    match refs.containers.get_cloned(found) {
+                        .None => isolated = true,
+                        .Some(cs) => {
+                            let ok: bool = true
+                            let seen: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+                            for i in 0..cs.len() {
+                                if !collection_plain_mem(cs[i], items, refs, mut seen) {
+                                    ok = false
+                                    break
+                                }
+                            }
+                            isolated = ok
+                        }
+                    }
+                }
+            }
+        }
+        if isolated {
+            seeds.insert(cam.clone(), found)
+        } else {
+            seeds.insert(cam.clone(), NO_IDX)
+        }
+    }
+    let local: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let skeys = seeds.keys_cloned()
+    for i in 0..skeys.len() {
+        match seeds.get_cloned(skeys[i]) {
+            .Some(s) => {
+                if s != NO_IDX {
+                    local.insert(s, true)
+                }
+            }
+            .None => {}
+        }
+    }
+    loop {
+        let before: u64 = local.len()
+        for gi in 0..items.len() {
+            let it = items[gi]
+            if (it.code == "CA" || it.code == "AC") && !local.contains(gi) && gi < refs.referrers.len() && !refs.referrers[gi].is_empty() && set_subset(refs.referrers[gi], local) {
+                local.insert(gi, true)
+            }
+        }
+        if local.len() == before {
+            break
+        }
+    }
+    Isolation { local: local, seeds: seeds }
+}
+
+priv fn owned_for_camera_mem(iso: Isolation, refs: MemRefs, seed: u64) -> std.BTreeMap<u64, bool> {
+    let owned: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    if seed == NO_IDX {
+        return owned
+    }
+    owned.insert(seed, true)
+    loop {
+        let before: u64 = owned.len()
+        let lkeys = iso.local.keys_cloned()
+        for i in 0..lkeys.len() {
+            let gi = lkeys[i]
+            if !owned.contains(gi) {
+                let empty: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+                let r: std.BTreeMap<u64, bool> = if gi < refs.referrers.len() { refs.referrers[gi].clone() } else { empty }
+                if set_intersects(r, owned) {
+                    owned.insert(gi, true)
+                }
+            }
+        }
+        if owned.len() == before {
+            break
+        }
+    }
+    owned
+}
+
+priv fn mem_select_scene(sc: ba_commands.dom.SceneData, mode: DigestMode) -> ba_commands.dom.SceneData {
+    let out = sc.clone()
+    match mode {
+        .Shot => {
+            out.camera = .None
+            out.markers = Vec.new<ba_commands.dom.TimeMarkerData>()
+            out.frame_current = 0i32
+            out.frame_subframe = 0.0f32
+            out.render.filepath = ""
+        }
+        .CamSplit => {
+            out.camera = .None
+            out.markers = Vec.new<ba_commands.dom.TimeMarkerData>()
+            out.frame_current = 0i32
+            out.frame_subframe = 0.0f32
+            out.render.filepath = ""
+        }
+        .Sequence => {
+            out.frame_current = 0i32
+            out.frame_subframe = 0.0f32
+            out.render.filepath = ""
+        }
+        .General => {}
+    }
+    out
+}
+
+priv fn push_driver_matches(mut min: ba_commands.dom.MemDoc, doc: ba_commands.dom.MemDoc, item: MemItem) {
+    for i in 0..doc.drivers.len() {
+        let dr = doc.drivers[i]
+        let take: bool = false
+        if dr.owner_id == item.id && dr.owner_id != 0u64 {
+            take = true
+        } else if dr.owner_name == item.name {
+            take = true
+        }
+        if take {
+            min.drivers.push(dr.clone())
+        }
+    }
+}
+
+priv fn mem_item_hash(doc: ba_commands.dom.MemDoc, item: MemItem, strong: bool, mode: DigestMode) -> HashVal {
+    let min: ba_commands.dom.MemDoc = ba_commands.dom.MemDoc.empty()
+    min.next_id = 0u64
+    min.generation = 0u64
+    min.active_scene_name = ""
+    min.selected = Vec.new<str>()
+    min.active_object = .None
+    min.raw_blend = .None
+    min.extra_props = std.BTreeMap.new<str, std.json.Value>()
+    if item.kind == 0u8 {
+        let sc = mem_select_scene(doc.scenes[item.index].clone(), mode)
+        min.scenes.push(sc)
+    } else if item.kind == 1u8 {
+        min.objects.push(doc.objects[item.index].clone())
+    } else if item.kind == 2u8 {
+        min.meshes.push(doc.meshes[item.index].clone())
+    } else if item.kind == 3u8 {
+        min.materials.push(doc.materials[item.index].clone())
+    } else if item.kind == 4u8 {
+        min.node_groups.push(doc.node_groups[item.index].clone())
+    } else if item.kind == 5u8 {
+        min.cameras.push(doc.cameras[item.index].clone())
+    } else if item.kind == 6u8 {
+        min.lights.push(doc.lights[item.index].clone())
+    } else if item.kind == 7u8 {
+        min.worlds.push(doc.worlds[item.index].clone())
+    } else if item.kind == 8u8 {
+        min.armatures.push(doc.armatures[item.index].clone())
+    } else if item.kind == 9u8 {
+        min.actions.push(doc.actions[item.index].clone())
+    } else if item.kind == 10u8 {
+        min.collections.push(doc.collections[item.index].clone())
+    } else if item.kind == 11u8 {
+        min.images.push(doc.images[item.index].clone())
+    } else if item.kind == 12u8 {
+        min.texts.push(doc.texts[item.index].clone())
+    } else if item.kind == 13u8 {
+        min.volumes.push(doc.volumes[item.index].clone())
+    } else if item.kind == 14u8 {
+        min.pointclouds.push(doc.pointclouds[item.index].clone())
+    } else if item.kind == 15u8 {
+        min.curves.push(doc.curves[item.index].clone())
+    } else if item.kind == 16u8 {
+        min.libraries.push(doc.libraries[item.index].clone())
+    }
+    push_driver_matches(mut min, doc, item)
+    let encoded: Vec<u8> = ba_commands.dom.encode_memdoc(min)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(encoded.len() + item.name.len() + 64u64)
+    push_str_bytes(mut buf, item.code)
+    push_str_bytes(mut buf, item.name)
+    match item.library {
+        .Some(lib) => {
+            buf.push(1u8)
+            push_str_bytes(mut buf, lib)
+        }
+        .None => buf.push(0u8)
+    }
+    for i in 0..encoded.len() {
+        buf.push(encoded[i])
+    }
+    let bv: [u8] = buf.view_of()
+    if strong {
+        let h: [u8; 32] = ba_commands.jv.sha256_bytes(bv)
+        return .Strong { h: h }
+    }
+    .Fast { h: ba_commands.jv.fnv1a64(bv) }
+}
+
+priv fn mem_item_key_cmp(a: MemItem, b: MemItem) -> Ordering {
+    let c1: Ordering = ba_commands.jv.cmp_str(a.code, b.code)
+    if c1 != Ordering.Equal {
+        return c1
+    }
+    let c2: Ordering = ba_commands.jv.cmp_str(a.name, b.name)
+    if c2 != Ordering.Equal {
+        return c2
+    }
+    match a.library {
+        .Some(la) => match b.library {
+            .Some(lb) => ba_commands.jv.cmp_str(la, lb),
+            .None => Ordering.Greater
+        },
+        .None => match b.library {
+            .Some(_) => Ordering.Less,
+            .None => Ordering.Equal
+        }
+    }
+}
+
+priv fn sort_mem_indices(mut idxs: Vec<u64>, items: Vec<MemItem>) {
+    let n: u64 = idxs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = 0u64
+        while j + 1u64 < n - i {
+            let c: Ordering = mem_item_key_cmp(items[idxs[j]], items[idxs[j + 1u64]])
+            if c == Ordering.Greater {
+                let tmp: u64 = idxs[j]
+                idxs[j] = idxs[j + 1u64]
+                idxs[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn uncacheable_mem(doc: ba_commands.dom.MemDoc) -> Option<str> {
+    for i in 0..doc.node_groups.len() {
+        let nt = doc.node_groups[i]
+        for ni in 0..nt.nodes.len() {
+            let n = nt.nodes[ni]
+            if unsealed_node_name(n.bl_idname) {
+                return .Some("the scene uses ${n.bl_idname} nodes")
+            }
+        }
+    }
+    for i in 0..doc.materials.len() {
+        let nt = doc.materials[i].node_tree
+        for ni in 0..nt.nodes.len() {
+            let n = nt.nodes[ni]
+            if unsealed_node_name(n.bl_idname) {
+                return .Some("the scene uses ${n.bl_idname} nodes")
+            }
+        }
+    }
+    for i in 0..doc.worlds.len() {
+        let nt = doc.worlds[i].node_tree
+        for ni in 0..nt.nodes.len() {
+            let n = nt.nodes[ni]
+            if unsealed_node_name(n.bl_idname) {
+                return .Some("the scene uses ${n.bl_idname} nodes")
+            }
+        }
+    }
+    for i in 0..doc.lights.len() {
+        match doc.lights[i].node_tree {
+            .Some(nt) => {
+                for ni in 0..nt.nodes.len() {
+                    let n = nt.nodes[ni]
+                    if unsealed_node_name(n.bl_idname) {
+                        return .Some("the scene uses ${n.bl_idname} nodes")
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..doc.scenes.len() {
+        match doc.scenes[i].compositor_tree {
+            .Some(nt) => {
+                for ni in 0..nt.nodes.len() {
+                    let n = nt.nodes[ni]
+                    if unsealed_node_name(n.bl_idname) {
+                        return .Some("the scene uses ${n.bl_idname} nodes")
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    for oi in 0..doc.objects.len() {
+        let obj = doc.objects[oi]
+        for mi in 0..obj.modifiers.len() {
+            let md = obj.modifiers[mi]
+            let pents = md.props.entries_cloned()
+            for pe in pents {
+                let key: str = pe.0
+                if key == "bake_directory" || key == "simulation_bake_directory" || key == "directory" {
+                    match pe.1 {
+                        .Str { value } => {
+                            if value.len() > 0u64 {
+                                return .Some("the scene uses geometry-node bakes")
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn encode_id_key(code: str, name: str, library: Option<str>) -> str {
+    match library {
+        .Some(lib) => "${code}|${name}|${lib}",
+        .None => "${code}|${name}|"
+    }
+}
+
+priv fn report_name_from_key(key: str) -> str {
+    match ba_commands.jv.split_once(key, "|") {
+        .Some(pair1) => {
+            match ba_commands.jv.split_once(pair1.1, "|") {
+                .Some(pair2) => {
+                    let name: str = pair2.0
+                    let lib: str = pair2.1
+                    if lib.len() > 0u64 {
+                        return "${name} (${lib})"
+                    }
+                    name.clone()
+                }
+                .None => key.clone()
+            }
+        }
+        .None => key.clone()
+    }
+}
+
+pub fn id_digest_diff(a: IdDigest, b: IdDigest) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let added: Vec<str> = Vec.new<str>()
+    let removed: Vec<str> = Vec.new<str>()
+    let changed: Vec<str> = Vec.new<str>()
+    let ae = a.entries.entries_cloned()
+    let be = b.entries.entries_cloned()
+    for i in 0..be.len() {
+        let key: str = be[i].0
+        let hv: u64 = be[i].1
+        match a.entries.get_cloned(key) {
+            .None => added.push(report_name_from_key(key)),
+            .Some(oh) => {
+                if oh != hv {
+                    changed.push(report_name_from_key(key))
+                }
+            }
+        }
+    }
+    for i in 0..ae.len() {
+        let key: str = ae[i].0
+        if !b.entries.contains(key) {
+            removed.push(report_name_from_key(key))
+        }
+    }
+    (added, removed, changed)
+}
+
+priv fn id_category(code: str) -> str {
+    if code == "OB" { return "objects" }
+    if code == "MA" { return "materials" }
+    if code == "LA" { return "lights" }
+    if code == "CA" { return "cameras" }
+    if code == "SC" { return "scenes" }
+    if code == "ME" { return "meshes" }
+    if code == "AC" { return "actions" }
+    if code == "WO" { return "worlds" }
+    if code == "NT" { return "node_trees" }
+    if code == "GR" { return "collections" }
+    if code == "AR" { return "armatures" }
+    "other"
+}
+
+priv fn blend_id_digests(p: Parsed, raw: [u8]) -> IdDigest {
+    let out: IdDigest = IdDigest.new()
+    let st: CanonState = canon_state_new(p, false, true)
+    for gi in 0..p.groups.len() {
+        let g = p.groups[gi]
+        if is_ui_group(g) {
+            continue
+        }
+        let code_s: str = bytes_to_ascii_str([g.code[0], g.code[1]])
+        let name_s: str = base_name(g.name)
+        let lib_s: Option<str> = .None
+        match g.library {
+            .Some(li) => {
+                if li < p.groups.len() {
+                    lib_s = .Some(base_name(p.groups[li].name))
+                }
+            }
+            .None => {}
+        }
+        let key: str = encode_id_key(code_s, name_s, lib_s)
+        let hv: HashVal = hash_group(mut st, p, raw, gi, false, false, mut trace_collector_new(false))
+        let h: u64 = hash_val_fast(hv)
+        out.entries.insert(move key, move h)
+    }
+    out
+}
+
+priv fn memdoc_id_digests(doc: ba_commands.dom.MemDoc) -> IdDigest {
+    let out: IdDigest = IdDigest.new()
+    let items: Vec<MemItem> = memdoc_items(doc)
+    for i in 0..items.len() {
+        let it = items[i]
+        let key: str = encode_id_key(it.code, it.name, it.library)
+        let hv: HashVal = mem_item_hash(doc, it, false, DigestMode.General)
+        let h: u64 = hash_val_fast(hv)
+        out.entries.insert(move key, move h)
+    }
+    out
+}
+
+pub fn digest_blend_ids(bytes: [u8]) -> Result<IdDigest, str> {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        let doc = match ba_commands.dom.decode_memdoc(bytes) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(memdoc_id_digests(doc))
+    }
+    let p = parse_scene_bytes(bytes)?
+    .Ok(blend_id_digests(p, bytes))
+}
+
+priv fn blend_digest_scene(p: Parsed, raw: [u8], include_routing: bool) -> SceneDigest {
+    let unc: Option<str> = uncacheable_blend(p, raw)
+    let cameras: Vec<str> = all_camera_names_blend(p, raw)
+    let st: CanonState = canon_state_new(p, true, include_routing)
+    let group_hash: Vec<u64> = Vec.with_capacity<u64>(p.groups.len())
+    for gi in 0..p.groups.len() {
+        let g = p.groups[gi]
+        if is_ui_group(g) {
+            group_hash.push(0u64)
+        } else {
+            let hv: HashVal = hash_group(mut st, p, raw, gi, true, false, mut trace_collector_new(false))
+            group_hash.push(hash_val_fast(hv))
+        }
+    }
+    let referrers = st.referrers.clone()
+    let iso: Isolation = isolated_cameras_blend(p, raw, referrers, cameras)
+    let global_h: u64 = FNV_OFFSET
+    let datablocks: u64 = 0u64
+    for gi in 0..p.groups.len() {
+        if is_ui_group(p.groups[gi]) || iso.local.contains(gi) {
+            continue
+        }
+        global_h = ba_commands.jv.fnv1a64_u64(global_h, group_hash[gi])
+        datablocks += 1u64
+    }
+    let cams: std.BTreeMap<str, CameraDigest> = std.BTreeMap.new<str, CameraDigest>()
+    for ci in 0..cameras.len() {
+        let cam: str = cameras[ci]
+        let seed: u64 = match iso.seeds.get_cloned(cam) { .Some(v) => v, .None => NO_IDX }
+        if seed == NO_IDX {
+            cams.insert(cam.clone(), CameraDigest { isolated: false, local: 0u64 })
+        } else {
+            let owned: std.BTreeMap<u64, bool> = owned_for_camera_blend(iso, referrers, seed)
+            let lh: u64 = FNV_OFFSET
+            let okeys = owned.keys_cloned()
+            for i in 0..okeys.len() {
+                let gi: u64 = okeys[i]
+                lh = ba_commands.jv.fnv1a64_u64(lh, group_hash[gi])
+                datablocks += 1u64
+            }
+            cams.insert(cam.clone(), CameraDigest { isolated: true, local: lh })
+        }
+    }
+    SceneDigest { global: global_h, cameras: cams, uncacheable: unc, datablocks: datablocks }
+}
+
+priv fn memdoc_digest_scene(doc: ba_commands.dom.MemDoc, mode: DigestMode) -> SceneDigest {
+    let unc: Option<str> = uncacheable_mem(doc)
+    let items: Vec<MemItem> = memdoc_items(doc)
+    let group_hash: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for i in 0..items.len() {
+        let hv: HashVal = mem_item_hash(doc, items[i], false, mode)
+        group_hash.push(hash_val_fast(hv))
+    }
+    let refs: MemRefs = memdoc_analyze(doc, items)
+    let cameras: Vec<str> = mem_camera_names(doc)
+    let iso: Isolation = isolated_cameras_mem(doc, items, refs, cameras)
+    let global_h: u64 = FNV_OFFSET
+    global_h = ba_commands.jv.fnv1a64_str(global_h, "MEMDOC")
+    global_h = ba_commands.jv.fnv1a64_str(global_h, doc.active_scene_name)
+    let datablocks: u64 = 0u64
+    for i in 0..items.len() {
+        if iso.local.contains(i) {
+            continue
+        }
+        global_h = ba_commands.jv.fnv1a64_u64(global_h, group_hash[i])
+        datablocks += 1u64
+    }
+    let cams: std.BTreeMap<str, CameraDigest> = std.BTreeMap.new<str, CameraDigest>()
+    for ci in 0..cameras.len() {
+        let cam: str = cameras[ci]
+        let seed: u64 = match iso.seeds.get_cloned(cam) { .Some(v) => v, .None => NO_IDX }
+        if seed == NO_IDX {
+            cams.insert(cam.clone(), CameraDigest { isolated: false, local: 0u64 })
+        } else {
+            let owned: std.BTreeMap<u64, bool> = owned_for_camera_mem(iso, refs, seed)
+            let lh: u64 = FNV_OFFSET
+            let okeys = owned.keys_cloned()
+            for i in 0..okeys.len() {
+                let gi: u64 = okeys[i]
+                lh = ba_commands.jv.fnv1a64_u64(lh, group_hash[gi])
+                datablocks += 1u64
+            }
+            cams.insert(cam.clone(), CameraDigest { isolated: true, local: lh })
+        }
+    }
+    SceneDigest { global: global_h, cameras: cams, uncacheable: unc, datablocks: datablocks }
+}
+
+pub fn digest_blend_doc(bytes: [u8]) -> Result<SceneDigest, str> {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        let doc = match ba_commands.dom.decode_memdoc(bytes) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(memdoc_digest_scene(doc, DigestMode.Shot))
+    }
+    let p = parse_scene_bytes(bytes)?
+    .Ok(blend_digest_scene(p, bytes, false))
+}
+
+pub fn digest_engine(e: ba_commands.dom.NativeEngine) -> Result<SceneDigest, str> {
+    .Ok(memdoc_digest_scene(e.doc, DigestMode.Shot))
+}
+
+pub fn digest_engine_ids(e: ba_commands.dom.NativeEngine) -> IdDigest {
+    memdoc_id_digests(e.doc)
+}
+
+pub fn worker_digest(bytes: [u8]) -> Result<u64, str> {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        let doc = match ba_commands.dom.decode_memdoc(bytes) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e)
+        }
+        let items: Vec<MemItem> = memdoc_items(doc)
+        let h: u64 = FNV_OFFSET
+        h = ba_commands.jv.fnv1a64_str(h, "MEMDOC")
+        h = ba_commands.jv.fnv1a64_str(h, doc.active_scene_name)
+        for i in 0..items.len() {
+            let hv: HashVal = mem_item_hash(doc, items[i], false, DigestMode.General)
+            h = ba_commands.jv.fnv1a64_u64(h, hash_val_fast(hv))
+        }
+        return .Ok(h)
+    }
+    let p = parse_scene_bytes(bytes)?
+    let st: CanonState = canon_state_new(p, false, true)
+    let h: u64 = FNV_OFFSET
+    for gi in 0..p.groups.len() {
+        let g = p.groups[gi]
+        if is_ui_group(g) {
+            continue
+        }
+        let hv: HashVal = hash_group(mut st, p, bytes, gi, false, false, mut trace_collector_new(false))
+        h = ba_commands.jv.fnv1a64_u64(h, hash_val_fast(hv))
+    }
+    .Ok(h)
+}
+
+pub fn producer_digest(bytes: [u8]) -> Result<u64, str> {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        let doc = match ba_commands.dom.decode_memdoc(bytes) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e)
+        }
+        match uncacheable_mem(doc) {
+            .Some(why) => return .Err("Cannot cache a derivative: ${why}"),
+            .None => {}
+        }
+        let items: Vec<MemItem> = memdoc_items(doc)
+        let h: u64 = FNV_OFFSET
+        h = ba_commands.jv.fnv1a64_str(h, "MEMDOC")
+        h = ba_commands.jv.fnv1a64_str(h, doc.active_scene_name)
+        for i in 0..items.len() {
+            let hv: HashVal = mem_item_hash(doc, items[i], false, DigestMode.General)
+            h = ba_commands.jv.fnv1a64_u64(h, hash_val_fast(hv))
+        }
+        return .Ok(h)
+    }
+    let p = parse_scene_bytes(bytes)?
+    match uncacheable_blend(p, bytes) {
+        .Some(why) => return .Err("Cannot cache a derivative: ${why}"),
+        .None => {}
+    }
+    let sd = blend_digest_scene(p, bytes, true)
+    .Ok(sd.global)
+}
+
+priv fn blend_sequence_digest(p: Parsed, raw: [u8]) -> [u8; 32] {
+    let st: CanonState = canon_state_new(p, false, false)
+    st.scene_zero.push(match sdna_member2(p.dna, "Scene", "r", "cfra") { .Some(v) => v, .None => (0u64, 0u64) })
+    st.scene_zero.push(match sdna_member2(p.dna, "Scene", "r", "subframe") { .Some(v) => v, .None => (0u64, 0u64) })
+    st.scene_zero.push(match sdna_member2(p.dna, "Scene", "r", "pic") { .Some(v) => v, .None => (0u64, 0u64) })
+    st.scene_zero.push(match sdna_member2(p.dna, "Scene", "r", "filepath") { .Some(v) => v, .None => (0u64, 0u64) })
+    let idxs: Vec<u64> = Vec.new<u64>()
+    for gi in 0..p.groups.len() {
+        if !is_ui_group(p.groups[gi]) {
+            idxs.push(gi)
+        }
+    }
+    sort_blend_indices(mut idxs, p)
+    let w: CanonWriter = canon_writer_new(true)
+    cw_write_bytes(mut w, b"baku.take.v3")
+    for i in 0..idxs.len() {
+        let hv: HashVal = hash_group(mut st, p, raw, idxs[i], false, true, mut trace_collector_new(false))
+        cw_write_hash(mut w, hv)
+    }
+    let hv2: HashVal = finish_canon(move w)
+    match hash_val_strong(hv2) {
+        .Some(h) => h,
+        .None => [0u8; 32]
+    }
+}
+
+priv fn sort_blend_indices(mut idxs: Vec<u64>, p: Parsed) {
+    let n: u64 = idxs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = 0u64
+        while j + 1u64 < n - i {
+            let a = p.groups[idxs[j]]
+            let b = p.groups[idxs[j + 1u64]]
+            let greater: bool = false
+            if a.code[0] > b.code[0] {
+                greater = true
+            } else if a.code[0] == b.code[0] && a.code[1] > b.code[1] {
+                greater = true
+            } else if a.code == b.code {
+                let c = ba_commands.jv.cmp_str(a.name, b.name)
+                if c == Ordering.Greater {
+                    greater = true
+                } else if c == Ordering.Equal {
+                    let la: str = match a.library { .Some(li) => if li < p.groups.len() { p.groups[li].name } else { "" }, .None => "" }
+                    let lb: str = match b.library { .Some(li) => if li < p.groups.len() { p.groups[li].name } else { "" }, .None => "" }
+                    if ba_commands.jv.cmp_str(la, lb) == Ordering.Greater {
+                        greater = true
+                    }
+                }
+            }
+            if greater {
+                let tmp: u64 = idxs[j]
+                idxs[j] = idxs[j + 1u64]
+                idxs[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn memdoc_sequence_digest(doc: ba_commands.dom.MemDoc) -> [u8; 32] {
+    let items: Vec<MemItem> = memdoc_items(doc)
+    let idxs: Vec<u64> = Vec.new<u64>()
+    for i in 0..items.len() {
+        idxs.push(i)
+    }
+    sort_mem_indices(mut idxs, items)
+    let w: CanonWriter = canon_writer_new(true)
+    cw_write_bytes(mut w, b"baku.take.v3")
+    cw_write_str(mut w, doc.active_scene_name)
+    for i in 0..idxs.len() {
+        let hv: HashVal = mem_item_hash(doc, items[idxs[i]], true, DigestMode.Sequence)
+        cw_write_hash(mut w, hv)
+    }
+    let hv2: HashVal = finish_canon(move w)
+    match hash_val_strong(hv2) {
+        .Some(h) => h,
+        .None => [0u8; 32]
+    }
+}
+
+pub fn sequence_digest(bytes: [u8]) -> Result<[u8; 32], str> {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        let doc = match ba_commands.dom.decode_memdoc(bytes) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e)
+        }
+        match uncacheable_mem(doc) {
+            .Some(why) => return .Err("Cannot identify a take: ${why}"),
+            .None => {}
+        }
+        return .Ok(memdoc_sequence_digest(doc))
+    }
+    let p = parse_scene_bytes(bytes)?
+    match uncacheable_blend(p, bytes) {
+        .Some(why) => return .Err("Cannot identify a take: ${why}"),
+        .None => {}
+    }
+    .Ok(blend_sequence_digest(p, bytes))
+}
+
+priv fn blend_sequence_camera_digests(p: Parsed, raw: [u8]) -> SequenceCameraDigests {
+    let st: CanonState = canon_state_new(p, true, false)
+    match sdna_member2(p.dna, "Scene", "r", "filepath") {
+        .Some(v) => st.scene_zero.push(v),
+        .None => {}
+    }
+    let group_hash: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(p.groups.len())
+    for gi in 0..p.groups.len() {
+        if is_ui_group(p.groups[gi]) {
+            group_hash.push([0u8; 32])
+        } else {
+            let hv: HashVal = hash_group(mut st, p, raw, gi, true, true, mut trace_collector_new(false))
+            match hash_val_strong(hv) {
+                .Some(h) => group_hash.push(h),
+                .None => group_hash.push([0u8; 32])
+            }
+        }
+    }
+    let referrers = st.referrers.clone()
+    let cameras: Vec<str> = all_camera_names_blend(p, raw)
+    let iso: Isolation = isolated_cameras_blend(p, raw, referrers, cameras)
+    let gidx: Vec<u64> = Vec.new<u64>()
+    for gi in 0..p.groups.len() {
+        if !is_ui_group(p.groups[gi]) && !iso.local.contains(gi) {
+            gidx.push(gi)
+        }
+    }
+    sort_blend_indices(mut gidx, p)
+    let gw: CanonWriter = canon_writer_new(true)
+    cw_write_bytes(mut gw, b"baku.take.global.v1")
+    for i in 0..gidx.len() {
+        cw_write_hash(mut gw, .Strong { h: group_hash[gidx[i]] })
+    }
+    let ghv: HashVal = finish_canon(move gw)
+    let global: [u8; 32] = match hash_val_strong(ghv) { .Some(h) => h, .None => [0u8; 32] }
+    let cams: std.BTreeMap<str, [u8; 32]> = std.BTreeMap.new<str, [u8; 32]>()
+    for ci in 0..cameras.len() {
+        let cam: str = cameras[ci].clone()
+        let seed: u64 = match iso.seeds.get_cloned(cam) { .Some(v) => v, .None => NO_IDX }
+        if seed == NO_IDX {
+            continue
+        }
+        let owned: std.BTreeMap<u64, bool> = owned_for_camera_blend(iso, referrers, seed)
+        let oidx: Vec<u64> = Vec.new<u64>()
+        let okeys = owned.keys_cloned()
+        for i in 0..okeys.len() {
+            oidx.push(okeys[i])
+        }
+        sort_blend_indices(mut oidx, p)
+        let cw: CanonWriter = canon_writer_new(true)
+        cw_write_bytes(mut cw, b"baku.take.camlocal.v1")
+        for i in 0..oidx.len() {
+            cw_write_hash(mut cw, .Strong { h: group_hash[oidx[i]] })
+        }
+        let chv: HashVal = finish_canon(move cw)
+        match hash_val_strong(chv) {
+            .Some(h) => cams.insert(move cam, move h),
+            .None => {}
+        }
+    }
+    SequenceCameraDigests { global: global, cameras: cams }
+}
+
+priv fn memdoc_sequence_camera_digests(doc: ba_commands.dom.MemDoc) -> SequenceCameraDigests {
+    let items: Vec<MemItem> = memdoc_items(doc)
+    let group_hash: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(items.len())
+    for i in 0..items.len() {
+        let hv: HashVal = mem_item_hash(doc, items[i], true, DigestMode.CamSplit)
+        match hash_val_strong(hv) {
+            .Some(h) => group_hash.push(h),
+            .None => group_hash.push([0u8; 32])
+        }
+    }
+    let refs: MemRefs = memdoc_analyze(doc, items)
+    let cameras: Vec<str> = mem_camera_names(doc)
+    let iso: Isolation = isolated_cameras_mem(doc, items, refs, cameras)
+    let gidx: Vec<u64> = Vec.new<u64>()
+    for i in 0..items.len() {
+        if !iso.local.contains(i) {
+            gidx.push(i)
+        }
+    }
+    sort_mem_indices(mut gidx, items)
+    let gw: CanonWriter = canon_writer_new(true)
+    cw_write_bytes(mut gw, b"baku.take.global.v1")
+    for i in 0..gidx.len() {
+        cw_write_hash(mut gw, .Strong { h: group_hash[gidx[i]] })
+    }
+    let ghv: HashVal = finish_canon(move gw)
+    let global: [u8; 32] = match hash_val_strong(ghv) { .Some(h) => h, .None => [0u8; 32] }
+    let cams: std.BTreeMap<str, [u8; 32]> = std.BTreeMap.new<str, [u8; 32]>()
+    for ci in 0..cameras.len() {
+        let cam: str = cameras[ci].clone()
+        let seed: u64 = match iso.seeds.get_cloned(cam) { .Some(v) => v, .None => NO_IDX }
+        if seed == NO_IDX {
+            continue
+        }
+        let owned: std.BTreeMap<u64, bool> = owned_for_camera_mem(iso, refs, seed)
+        let oidx: Vec<u64> = Vec.new<u64>()
+        let okeys = owned.keys_cloned()
+        for i in 0..okeys.len() {
+            oidx.push(okeys[i])
+        }
+        sort_mem_indices(mut oidx, items)
+        let cw: CanonWriter = canon_writer_new(true)
+        cw_write_bytes(mut cw, b"baku.take.camlocal.v1")
+        for i in 0..oidx.len() {
+            cw_write_hash(mut cw, .Strong { h: group_hash[oidx[i]] })
+        }
+        let chv: HashVal = finish_canon(move cw)
+        match hash_val_strong(chv) {
+            .Some(h) => cams.insert(move cam, move h),
+            .None => {}
+        }
+    }
+    SequenceCameraDigests { global: global, cameras: cams }
+}
+
+pub fn sequence_camera_digests(bytes: [u8]) -> Result<SequenceCameraDigests, str> {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        let doc = match ba_commands.dom.decode_memdoc(bytes) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e)
+        }
+        match uncacheable_mem(doc) {
+            .Some(why) => return .Err("Cannot identify a take: ${why}"),
+            .None => {}
+        }
+        return .Ok(memdoc_sequence_camera_digests(doc))
+    }
+    let p = parse_scene_bytes(bytes)?
+    match uncacheable_blend(p, bytes) {
+        .Some(why) => return .Err("Cannot identify a take: ${why}"),
+        .None => {}
+    }
+    .Ok(blend_sequence_camera_digests(p, bytes))
+}
+
+priv fn block_section(p: Parsed, group_idx: u64, bi: u64, offset: Option<u64>) -> str {
+    let b = p.blocks[bi]
+    let name: str = sdna_struct_name(p.dna, b.sdna)
+    if name == "raw_data" {
+        let g = p.groups[group_idx]
+        for j in g.start..bi {
+            let bj = p.blocks[j]
+            let stj: str = sdna_struct_name(p.dna, bj.sdna)
+            if stj == "bNodeTree" || stj == "bNodeTreeInterfacePanel" {
+                let layout = sdna_layout(p.dna, bj.sdna)
+                for i in 0..layout.interface_items.len() {
+                    match read_u64_raw_at_block(p, bj, layout.interface_items[i].0) {
+                        .Some(v) => {
+                            if v == b.old {
+                                return "bNodeTreeInterfacePanel.items_array"
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    match offset {
+        .Some(off) => {
+            match sdna_struct_size(p.dna, name) {
+                .Some(sz) => {
+                    if sz > 0u64 && b.nr > 0u64 && b.data_len / sz == b.nr && b.data_len % sz == 0u64 {
+                        let foff: u64 = off % sz
+                        return sdna_field_at(p.dna, mut b.sdna, mut foff)
+                    }
+                }
+                .None => {}
+            }
+            name.clone()
+        }
+        .None => name.clone()
+    }
+}
+
+priv fn read_u64_raw_at_block(p: Parsed, b: Blk, off: u64) -> Option<u64> {
+    if off > b.data_len || b.data_len - off < 8u64 {
+        return .None
+    }
+    .Some(0u64)
+}
+
+priv fn blend_first_difference(a: [u8], b: [u8]) -> Result<Option<RenderDifference>, str> {
+    let pa = parse_scene_bytes(a)?
+    let pb = parse_scene_bytes(b)?
+    let st_a: CanonState = canon_state_new(pa, false, true)
+    let st_b: CanonState = canon_state_new(pb, false, true)
+    let ga: Vec<u64> = Vec.new<u64>()
+    let gb: Vec<u64> = Vec.new<u64>()
+    let ia: Vec<u64> = Vec.new<u64>()
+    let ib: Vec<u64> = Vec.new<u64>()
+    for gi in 0..pa.groups.len() {
+        if is_ui_group(pa.groups[gi]) {
+            continue
+        }
+        let hv: HashVal = hash_group(mut st_a, pa, a, gi, false, false, mut trace_collector_new(false))
+        ga.push(hash_val_fast(hv))
+        ia.push(gi)
+    }
+    for gi in 0..pb.groups.len() {
+        if is_ui_group(pb.groups[gi]) {
+            continue
+        }
+        let hv: HashVal = hash_group(mut st_b, pb, b, gi, false, false, mut trace_collector_new(false))
+        gb.push(hash_val_fast(hv))
+        ib.push(gi)
+    }
+    let n: u64 = if ga.len() < gb.len() { ga.len() } else { gb.len() }
+    for p in 0..n {
+        let g1 = pa.groups[ia[p]]
+        let g2 = pb.groups[ib[p]]
+        let code1: str = bytes_to_ascii_str([g1.code[0], g1.code[1]])
+        let code2: str = bytes_to_ascii_str([g2.code[0], g2.code[1]])
+        if g1.name != g2.name || code1 != code2 {
+            let kind: str = id_category(code1)
+            let name: str = base_name(g1.name)
+            let change: str = "changed"
+            let in_pb: bool = false
+            for xi in 0..pb.groups.len() {
+                if pb.groups[xi].name == g1.name {
+                    in_pb = true
+                }
+            }
+            let in_pa: bool = false
+            for xi in 0..pa.groups.len() {
+                if pa.groups[xi].name == g2.name {
+                    in_pa = true
+                }
+            }
+            if !in_pb {
+                change = "removed"
+            } else if !in_pa {
+                change = "added"
+            }
+            return .Ok(.Some(RenderDifference { kind: kind, name: name, detail: "${change} ID (order)" }))
+        }
+        if ga[p] != gb[p] {
+            let kind: str = id_category(code1)
+            let name: str = base_name(g1.name)
+            let ta: TraceCollector = trace_collector_new(true)
+            let tb: TraceCollector = trace_collector_new(true)
+            let _ = hash_group(mut st_a, pa, a, ia[p], false, false, mut ta)
+            let _ = hash_group(mut st_b, pb, b, ib[p], false, false, mut tb)
+            let detail: str = "changed"
+            let tr_a = ta.items
+            let tr_b = tb.items
+            let m: u64 = if tr_a.len() < tr_b.len() { tr_a.len() } else { tr_b.len() }
+            for bi2 in 0..m {
+                if tr_a[bi2].hash != tr_b[bi2].hash {
+                    let off: Option<u64> = find_first_diff(tr_a[bi2].prefix, tr_b[bi2].prefix)
+                    let sec: str = block_section(pa, ia[p], tr_a[bi2].bi, off)
+                    let block_no: u64 = tr_a[bi2].bi - pa.groups[ia[p]].start
+                    detail = "changed in ${sec} (block ${block_no})"
+                    break
+                }
+            }
+            return .Ok(.Some(RenderDifference { kind: kind, name: name, detail: detail }))
+        }
+    }
+    if ga.len() != gb.len() {
+        let g = if ga.len() > gb.len() { pa.groups[ia[n]] } else { pb.groups[ib[n]] }
+        let code: str = bytes_to_ascii_str([g.code[0], g.code[1]])
+        let kind: str = id_category(code)
+        let name: str = base_name(g.name)
+        let change: str = if ga.len() > gb.len() { "removed" } else { "added" }
+        return .Ok(.Some(RenderDifference { kind: kind, name: name, detail: "${change} ID" }))
+    }
+    .Ok(.None)
+}
+
+priv fn find_first_diff(a: Vec<u8>, b: Vec<u8>) -> Option<u64> {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return .Some(i)
+        }
+    }
+    if a.len() != b.len() {
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn memdoc_first_difference(a: ba_commands.dom.MemDoc, b: ba_commands.dom.MemDoc) -> Result<Option<RenderDifference>, str> {
+    let ia: Vec<MemItem> = memdoc_items(a)
+    let ib: Vec<MemItem> = memdoc_items(b)
+    let n: u64 = if ia.len() < ib.len() { ia.len() } else { ib.len() }
+    for i in 0..n {
+        let x = ia[i].clone()
+        let y = ib[i].clone()
+        if x.name != y.name || x.code != y.code {
+            let change: str = "changed"
+            let in_b: bool = false
+            for z in ib {
+                if z.name == x.name && z.code == x.code {
+                    in_b = true
+                }
+            }
+            let in_a: bool = false
+            for z in ia {
+                if z.name == y.name && z.code == y.code {
+                    in_a = true
+                }
+            }
+            if !in_b {
+                change = "removed"
+            } else if !in_a {
+                change = "added"
+            }
+            return .Ok(.Some(RenderDifference { kind: id_category(x.code), name: x.name.clone(), detail: "${change} ID (order)" }))
+        }
+        let ha: HashVal = mem_item_hash(a, x, false, DigestMode.General)
+        let hb: HashVal = mem_item_hash(b, y, false, DigestMode.General)
+        if hash_val_fast(ha) != hash_val_fast(hb) {
+            return .Ok(.Some(RenderDifference { kind: id_category(x.code), name: x.name.clone(), detail: "changed in ${x.code} ${x.name}" }))
+        }
+    }
+    if ia.len() != ib.len() {
+        let x = if ia.len() > ib.len() { ia[n] } else { ib[n] }
+        let change: str = if ia.len() > ib.len() { "removed" } else { "added" }
+        return .Ok(.Some(RenderDifference { kind: id_category(x.code), name: x.name.clone(), detail: "${change} ID" }))
+    }
+    .Ok(.None)
+}
+
+priv fn first_render_difference_slices(a: [u8], b: [u8]) -> Result<Option<RenderDifference>, str> {
+    let am: bool = ba_commands.dom.is_memdoc_bytes(a)
+    let bm: bool = ba_commands.dom.is_memdoc_bytes(b)
+    if am && bm {
+        let da = match ba_commands.dom.decode_memdoc(a) { .Ok(d) => d, .Err(e) => return .Err(e) }
+        let db = match ba_commands.dom.decode_memdoc(b) { .Ok(d) => d, .Err(e) => return .Err(e) }
+        return memdoc_first_difference(da, db)
+    }
+    if am || bm {
+        return .Err("cannot compare MemDoc and .blend streams")
+    }
+    blend_first_difference(a, b)
+}
+
+pub fn first_render_difference(a: [u8], b: [u8]) -> Result<Option<RenderDifference>, str> {
+    first_render_difference_slices(a, b)
+}
+
+pub fn first_render_difference_exact(a: ExactSave, b: ExactSave) -> Result<Option<RenderDifference>, str> {
+    let av: [u8] = a.bytes.view_of()
+    let bv: [u8] = b.bytes.view_of()
+    first_render_difference_slices(av, bv)
+}
+
+priv fn lookup_rewrite_maps(path: str, exact: std.BTreeMap<str, str>, norm_key: std.BTreeMap<str, str>, targets: std.BTreeMap<str, str>, base_dir: str) -> Option<(str, str)> {
+    match exact.get_cloned(path) {
+        .Some(t) => return .Some((path.clone(), t)),
+        .None => {}
+    }
+    let norm: str = ba_commands.path.to_slash(path)
+    match norm_key.get_cloned(norm) {
+        .Some(orig) => {
+            match targets.get_cloned(orig) {
+                .Some(t) => return .Some((orig, t)),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if base_dir.len() > 0u64 && !ba_commands.path.is_abs(path) {
+        let joined: str = ba_commands.path.join(base_dir, path)
+        let jn: str = ba_commands.path.to_slash(joined)
+        match norm_key.get_cloned(jn) {
+            .Some(orig) => {
+                match targets.get_cloned(orig) {
+                    .Some(t) => return .Some((orig, t)),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn build_rewrite_maps(ctx: LibraryRewriteContext) -> (std.BTreeMap<str, str>, std.BTreeMap<str, str>, std.BTreeMap<str, str>, std.BTreeMap<str, bool>) {
+    let exact: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let norm_key: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let targets: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let matched: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0..ctx.rewrites.len() {
+        let pair = ctx.rewrites[i]
+        let k: str = pair.0
+        let t: str = pair.1
+        exact.insert(k.clone(), t.clone())
+        let nk: str = ba_commands.path.to_slash(k)
+        norm_key.insert(nk, k.clone())
+        targets.insert(k.clone(), t.clone())
+        matched.insert(k.clone(), false)
+    }
+    (exact, norm_key, targets, matched)
+}
+
+priv fn mark_matched(mut matched: std.BTreeMap<str, bool>, key: str) {
+    matched.insert(key.clone(), true)
+}
+
+priv fn check_all_matched(ctx: LibraryRewriteContext, matched: std.BTreeMap<str, bool>) -> Result<(), str> {
+    for i in 0..ctx.rewrites.len() {
+        let k: str = ctx.rewrites[i].0
+        match matched.get_cloned(k) {
+            .Some(v) => {
+                if !v {
+                    return .Err("one or more planned external asset paths did not match")
+                }
+            }
+            .None => return .Err("one or more planned external asset paths did not match")
+        }
+    }
+    .Ok(())
+}
+
+priv fn rewrite_json_value_for_path(mut v: std.json.Value, exact: std.BTreeMap<str, str>, norm_key: std.BTreeMap<str, str>, targets: std.BTreeMap<str, str>, base_dir: str, mut matched: std.BTreeMap<str, bool>) {
+    match v {
+        .Str { value } => {
+            match lookup_rewrite_maps(value, exact, norm_key, targets, base_dir) {
+                .Some(pair) => {
+                    mark_matched(mut matched, pair.0)
+                    v = ba_commands.jv.str_v(pair.1)
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_path_key(key: str) -> bool {
+    let k: str = ba_commands.jv.lower(key)
+    str_contains(k, "path") || str_contains(k, "file") || str_contains(k, "dir") || str_contains(k, "cache")
+}
+
+priv fn rewrite_modifier_props(mut props: std.BTreeMap<str, std.json.Value>, exact: std.BTreeMap<str, str>, norm_key: std.BTreeMap<str, str>, targets: std.BTreeMap<str, str>, base_dir: str, mut matched: std.BTreeMap<str, bool>) {
+    let entries = props.entries_cloned()
+    for i in 0..entries.len() {
+        let key: str = entries[i].0
+        let val = entries[i].1
+        if is_path_key(key) {
+            let nv = val.clone()
+            rewrite_json_value_for_path(mut nv, exact, norm_key, targets, base_dir, mut matched)
+            props.insert(key.clone(), nv)
+        }
+    }
+}
+
+priv fn rewrite_memdoc(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>, str> {
+    let doc = match ba_commands.dom.decode_memdoc(bytes) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e)
+    }
+    let maps = build_rewrite_maps(ctx)
+    let exact = maps.0
+    let norm_key = maps.1
+    let targets = maps.2
+    let matched = maps.3
+    for i in 0..doc.images.len() {
+        let p: str = doc.images[i].filepath
+        match lookup_rewrite_maps(p, exact, norm_key, targets, ctx.base_dir) {
+            .Some(pair) => {
+                mark_matched(mut matched, pair.0)
+                doc.images[i].filepath = pair.1
+            }
+            .None => {}
+        }
+    }
+    for i in 0..doc.libraries.len() {
+        let p: str = doc.libraries[i].filepath
+        if p.len() > 0u64 {
+            match lookup_rewrite_maps(p, exact, norm_key, targets, ctx.base_dir) {
+                .Some(pair) => {
+                    mark_matched(mut matched, pair.0)
+                    doc.libraries[i].filepath = pair.1
+                }
+                .None => {
+                    doc.libraries[i].filepath = ""
+                }
+            }
+        }
+    }
+    for i in 0..doc.volumes.len() {
+        let p: str = doc.volumes[i].filepath
+        match lookup_rewrite_maps(p, exact, norm_key, targets, ctx.base_dir) {
+            .Some(pair) => {
+                mark_matched(mut matched, pair.0)
+                doc.volumes[i].filepath = pair.1
+            }
+            .None => {}
+        }
+    }
+    for i in 0..doc.texts.len() {
+        let p: str = doc.texts[i].filepath
+        match lookup_rewrite_maps(p, exact, norm_key, targets, ctx.base_dir) {
+            .Some(pair) => {
+                mark_matched(mut matched, pair.0)
+                doc.texts[i].filepath = pair.1
+            }
+            .None => {}
+        }
+    }
+    for oi in 0..doc.objects.len() {
+        for mi in 0..doc.objects[oi].modifiers.len() {
+            let props = doc.objects[oi].modifiers[mi].props.clone()
+            let idprops = doc.objects[oi].modifiers[mi].idprops.clone()
+            rewrite_modifier_props(mut props, exact, norm_key, targets, ctx.base_dir, mut matched)
+            rewrite_modifier_props(mut idprops, exact, norm_key, targets, ctx.base_dir, mut matched)
+            doc.objects[oi].modifiers[mi].props = props
+            doc.objects[oi].modifiers[mi].idprops = idprops
+        }
+    }
+    check_all_matched(ctx, matched)?
+    .Ok(ba_commands.dom.encode_memdoc(doc))
+}
+
+priv fn rewrite_blend(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>, str> {
+    let blocks = parse_blocks(bytes)?
+    let dna_opt: Option<Sdna> = .None
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if b.code[0] == 'D' && b.code[1] == 'N' && b.code[2] == 'A' && b.code[3] == '1' {
+            let db: Vec<u8> = copy_range(bytes, b.data_start, b.data_len)
+            match parse_sdna(db.view_of()) {
+                .Some(d) => {
+                    dna_opt = .Some(d)
+                    break
+                }
+                .None => return .Err("invalid SDNA")
+            }
+        }
+    }
+    let dna: Sdna = match dna_opt {
+        .Some(d) => d,
+        .None => return .Err("missing SDNA")
+    }
+    let maps = build_rewrite_maps(ctx)
+    let exact = maps.0
+    let norm_key = maps.1
+    let targets = maps.2
+    let matched = maps.3
+    let patches: Vec<(u64, u64, Vec<u8>)> = Vec.new<(u64, u64, Vec<u8>)>()
+    let nfields: u64 = 0u64
+    for bi in 0..blocks.len() {
+        let b = blocks[bi]
+        let st = sdna_struct_name(dna, b.sdna)
+        let pairs: Vec<(str, bool)> = Vec.new<(str, bool)>()
+        if st == "Image" {
+            pairs.push(("name", false)); pairs.push(("filepath", false))
+        } else if st == "ImageView" {
+            pairs.push(("filepath", false))
+        } else if st == "Library" {
+            pairs.push(("name", false)); pairs.push(("filepath", false))
+        } else if st == "bSound" {
+            pairs.push(("name", false)); pairs.push(("filepath", false))
+        } else if st == "VFont" {
+            pairs.push(("name", false)); pairs.push(("filepath", false))
+        } else if st == "Volume" {
+            pairs.push(("filepath", false))
+        } else if st == "MovieClip" {
+            pairs.push(("name", false)); pairs.push(("filepath", false))
+        } else if st == "CacheFile" {
+            pairs.push(("filepath", false))
+        } else if st == "CacheFileLayer" {
+            pairs.push(("filepath", false))
+        } else if st == "CustomDataExternal" {
+            pairs.push(("filename", false)); pairs.push(("filepath", false))
+        } else if st == "MeshCacheModifierData" {
+            pairs.push(("filepath", false))
+        } else if st == "NodeShaderTexIES" {
+            pairs.push(("filepath", false))
+        } else if st == "FileGlobal" {
+            pairs.push(("filepath", true)); pairs.push(("filename", true))
+        } else if st == "Library" {
+            pairs.push(("filepath_abs", true)); pairs.push(("name_abs", true))
+        } else if st == "ImagePackedFile" {
+            pairs.push(("filepath", true))
+        }
+        if pairs.len() == 0u64 {
+            continue
+        }
+        let sz_opt = sdna_struct_size(dna, st)
+        let sz: u64 = match sz_opt { .Some(v) => v, .None => 0u64 }
+        if sz == 0u64 || b.nr == 0u64 {
+            continue
+        }
+        for pi in 0..pairs.len() {
+            let member: str = pairs[pi].0
+            let scrub: bool = pairs[pi].1
+            match sdna_member1(dna, st, member) {
+                .Some(span) => {
+                    if span.1 < 64u64 {
+                        continue
+                    }
+                    for el in 0..b.nr {
+                        let base: u64 = b.data_start + el * sz + span.0
+                        if base + span.1 > bytes.len() {
+                            continue
+                        }
+                        let e: u64 = cstr_end(bytes[base..base + span.1])
+                        if e == 0u64 {
+                            continue
+                        }
+                        if scrub {
+                            let buf: Vec<u8> = Vec.filled<u8>(span.1, 0u8)
+                            patches.push((base, span.1, buf))
+                            nfields += 1u64
+                            continue
+                        }
+                        let raw_s: str = bytes_to_ascii_str(bytes[base..base + e])
+                        match lookup_rewrite_maps(raw_s, exact, norm_key, targets, ctx.base_dir) {
+                            .Some(pair) => {
+                                let target: str = pair.1
+                                if target.len() == 0u64 && st != "NodeShaderTexIES" {
+                                    continue
+                                }
+                                if target.len() + 1u64 > span.1 {
+                                    return .Err("rewritten asset path exceeds .blend field width")
+                                }
+                                mark_matched(mut matched, pair.0)
+                                let buf: Vec<u8> = Vec.filled<u8>(span.1, 0u8)
+                                for k in 0..target.len() {
+                                    buf[k] = target.byte(k)
+                                }
+                                patches.push((base, span.1, buf))
+                                nfields += 1u64
+                            }
+                            .None => {
+                                if st == "Library" {
+                                    let buf: Vec<u8> = Vec.filled<u8>(span.1, 0u8)
+                                    patches.push((base, span.1, buf))
+                                    nfields += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    check_all_matched(ctx, matched)?
+    let n: u64 = patches.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && patches[j - 1u64].0 > patches[j].0 {
+            let tmp0: u64 = patches[j - 1u64].0
+            let tmp1: u64 = patches[j - 1u64].1
+            let tmp2: Vec<u8> = patches[j - 1u64].2.clone()
+            let cur0: u64 = patches[j].0
+            let cur1: u64 = patches[j].1
+            let cur2: Vec<u8> = patches[j].2.clone()
+            patches[j - 1u64] = (cur0, cur1, cur2)
+            patches[j] = (tmp0, tmp1, tmp2)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let cursor: u64 = 0u64
+    for pi in 0..patches.len() {
+        let patch = patches[pi]
+        let at: u64 = patch.0
+        let len: u64 = patch.1
+        if at < cursor {
+            return .Err("overlapping .blend path patch")
+        }
+        if at > cursor {
+            for k in cursor..at {
+                out.push(bytes[k])
+            }
+        }
+        let buf = patch.2
+        for k in 0..buf.len() {
+            out.push(buf[k])
+        }
+        cursor = at + len
+    }
+    if cursor < bytes.len() {
+        for k in cursor..bytes.len() {
+            out.push(bytes[k])
+        }
+    }
+    let _ = nfields
+    .Ok(out)
+}
+
+pub fn copy_with_rewritten_paths(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>, str> {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        return rewrite_memdoc(bytes, ctx)
+    }
+    rewrite_blend(bytes, ctx)
+}

@@ -1,0 +1,2118 @@
+namespace ba_edit
+
+// Compile to independent video packet runs and one sample-clocked soundtrack.
+// A build owns an immutable revision. Only the final pointer replacement
+// needs to contend with other writers.
+
+priv const bld_proof_limit: u64 = 67108864u64
+priv const bld_current_limit: u64 = 4096u64
+priv const bld_aac_retries: u64 = 4u64
+
+pub struct BeatCheck {
+    pub id: str
+    pub sample: i64
+    pub frame: i64
+    pub residual: i64
+    pub locked: bool
+}
+
+pub struct Qa {
+    pub timing: ba_edit.mp4.Timing
+    pub decoded_frames: u32
+    pub black_frames: Vec<u32>
+    pub decoded_sound: ba_edit.meter.Meter
+    pub alignment: Vec<ba_edit.meter.Alignment>
+}
+
+pub struct Movie {
+    pub profile: Profile
+    pub file: str
+    pub blake3: str
+    pub sha256: str
+    pub bytes: u64
+    pub segments: Vec<ba_edit.Segment>
+    pub qa: Qa
+}
+
+pub struct Build {
+    pub revision: u64
+    pub overlay_hash: Option<str>
+    pub root: str
+    pub timeline: str
+    pub generation: str
+    pub sources: Map<str, ba_edit.frames.Report>
+    pub movies: Vec<Movie>
+    pub sound: SoundProof
+    pub remixed: Vec<[u64; 2]>
+    pub aac_encoded: bool
+    pub beats: Vec<BeatCheck>
+    pub cuts: Vec<u32>
+}
+
+pub struct MediaIndex {
+    pub revision: u64
+    pub generation: str
+    pub media_id: str
+    pub movie: str
+    pub timing: ba_edit.mp4.Timing
+    pub thumbnail_pages: Vec<ba_edit.evidence.ThumbPage>
+    pub peak_levels: Vec<ba_edit.evidence.PeakLevel>
+    pub directory: str
+}
+
+pub struct Sheet {
+    pub revision: u64
+    pub generation: str
+    pub directory: str
+    pub sheets: ba_edit.evidence.Sheets
+}
+
+priv struct bld_Current {
+    revision: u64
+    generation: str
+    proof: str
+}
+
+// The proof already names every GOP, but the final PCM print does not
+// name intermediate FX checkpoints. Bind those to the exact verified
+// proof, codec and resolved source receipts in a disposable sidecar.
+priv struct bld_Dependencies {
+    entries: Vec<(str, str)>
+}
+
+priv enum bld_Reuse {
+    Current { build: Build }
+    Staged { build: Build, deps: bld_Dependencies }
+}
+
+impl ba_edit.cache.Payload for bld_Dependencies {
+    fn pack(x: Self) -> Vec<u8> fails { ba_edit.Error } {
+        let items = Vec.with_capacity<std.json.Value>(x.entries.len())
+        let i: u64 = 0u64
+        while i < x.entries.len() {
+            let pair = Vec.with_capacity<std.json.Value>(2u64)
+            pair.push(ba_edit.j_str(x.entries[i].0.clone()))
+            pair.push(ba_edit.j_str(x.entries[i].1.clone()))
+            items.push(ba_edit.j_arr(move pair))
+            i += 1u64
+        }
+        ba_edit.j_encode_bytes(ba_edit.j_arr(move items))
+    }
+
+    fn unpack(bytes: [u8]) -> Self fails { ba_edit.Error } {
+        let v = ba_edit.j_parse_bytes(bytes)?
+        let arr = ba_edit.j_as_arr(v)?
+        let entries = Vec.with_capacity<(str, str)>(arr.len())
+        let i: u64 = 0u64
+        while i < arr.len() {
+            let pair = ba_edit.j_as_arr(arr[i].clone())?
+            if pair.len() != 2u64 {
+                fail ba_edit.err("invalid dependencies entry")
+            }
+            let id = ba_edit.j_as_str(pair[0].clone())?
+            let digest = ba_edit.j_as_str(pair[1].clone())?
+            entries.push((id, digest))
+            i += 1u64
+        }
+        bld_Dependencies { entries: entries }
+    }
+}
+
+impl ba_edit.cache.Payload for ba_edit.frames.Versions {
+    fn pack(x: Self) -> Vec<u8> fails { ba_edit.Error } {
+        ba_edit.frames.Versions.snapshot(x)
+    }
+
+    fn unpack(bytes: [u8]) -> Self fails { ba_edit.Error } {
+        ba_edit.frames.Versions.restore(bytes)?
+    }
+}
+
+// ---- JSON helpers ----
+
+priv fn bld_u32_vec_to_json(xs: [u32]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.j_u32(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn bld_u32_vec_from_json(v: std.json.Value) -> Vec<u32> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<u32>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.j_as_u32(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn bld_remixed_to_json(xs: [[u64; 2]]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let pair = Vec.with_capacity<std.json.Value>(2u64)
+        pair.push(ba_edit.j_u64(xs[i][0]))
+        pair.push(ba_edit.j_u64(xs[i][1]))
+        items.push(ba_edit.j_arr(move pair))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn bld_remixed_from_json(v: std.json.Value) -> Vec<[u64; 2]> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<[u64; 2]>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let pair = ba_edit.j_as_arr(arr[i].clone())?
+        if pair.len() != 2u64 {
+            fail ba_edit.err("expected 2-element array")
+        }
+        let a = ba_edit.j_as_u64(pair[0].clone())?
+        let b = ba_edit.j_as_u64(pair[1].clone())?
+        out.push([a, b])
+        i += 1u64
+    }
+    out
+}
+
+priv fn bld_beats_to_json(xs: [BeatCheck]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(BeatCheck.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn bld_beats_from_json(v: std.json.Value) -> Vec<BeatCheck> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<BeatCheck>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(BeatCheck.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn bld_sources_to_json(m: Map<str, ba_edit.frames.Report>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(m.len())
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        if m.get_view_str(k.clone()) is .Some(r) {
+            pairs.push((k.clone(), ba_edit.frames.Report.to_json(r)))
+        }
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn bld_sources_from_json(v: std.json.Value) -> Map<str, ba_edit.frames.Report> fails { ba_edit.Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, ba_edit.frames.Report>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let r = ba_edit.frames.Report.from_json(pair.1)?
+        m.insert(pair.0.clone(), move r)
+        i += 1u64
+    }
+    m
+}
+
+priv fn bld_movies_to_json(xs: [Movie]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(Movie.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn bld_movies_from_json(v: std.json.Value) -> Vec<Movie> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Movie>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(Movie.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn bld_segments_to_json(xs: [ba_edit.Segment]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.Segment.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn bld_segments_from_json(v: std.json.Value) -> Vec<ba_edit.Segment> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.Segment>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.Segment.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn bld_alignments_to_json(xs: [ba_edit.meter.Alignment]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.meter.Alignment.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn bld_meter_from_json(v: std.json.Value) -> ba_edit.meter.Meter fails { ba_edit.Error } {
+    let sample_rate = ba_edit.j_req_u32(v, "sample_rate")?
+    let frames = ba_edit.j_req_u64(v, "frames")?
+    let lufs = ba_edit.j_opt_f64(v, "lufs")?
+    let true_peak_dbtp = ba_edit.j_opt_f64(v, "true_peak_dbtp")?
+    let sample_peak = ba_edit.j_req_f32(v, "sample_peak")?
+    let peak_sample = ba_edit.j_req_u64(v, "peak_sample")?
+    let rms_dbfs = ba_edit.j_opt_f64(v, "rms_dbfs")?
+    ba_edit.meter.Meter {
+        sample_rate: sample_rate,
+        frames: frames,
+        lufs: lufs,
+        true_peak_dbtp: true_peak_dbtp,
+        sample_peak: sample_peak,
+        peak_sample: peak_sample,
+        rms_dbfs: rms_dbfs
+    }
+}
+
+priv fn bld_alignment_from_json(v: std.json.Value) -> ba_edit.meter.Alignment fails { ba_edit.Error } {
+    let at = ba_edit.j_req_u64(v, "at")?
+    let frames = ba_edit.j_req_u64(v, "frames")?
+    let lag_samples = ba_edit.j_opt_i32(v, "lag_samples")?
+    let confidence = ba_edit.j_req_f32(v, "confidence")?
+    ba_edit.meter.Alignment {
+        at: at,
+        frames: frames,
+        lag_samples: lag_samples,
+        confidence: confidence
+    }
+}
+
+priv fn bld_alignments_from_json(v: std.json.Value) -> Vec<ba_edit.meter.Alignment> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.meter.Alignment>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(bld_alignment_from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn bld_timing_from_json(v: std.json.Value) -> ba_edit.mp4.Timing fails { ba_edit.Error } {
+    let movie_timescale = ba_edit.j_req_u32(v, "movie_timescale")?
+    let video_timescale = ba_edit.j_req_u32(v, "video_timescale")?
+    let frame_delta = ba_edit.j_req_u32(v, "frame_delta")?
+    let frames = ba_edit.j_req_u32(v, "frames")?
+    let keyframes = bld_u32_vec_from_json(ba_edit.j_req(v, "keyframes")?)?
+    let audio_samples = ba_edit.j_req_u64(v, "audio_samples")?
+    let priming = ba_edit.j_req_u32(v, "priming")?
+    let codec = ba_edit.j_req_str(v, "codec")?
+    let size = ba_edit.j_as_u32_pair(ba_edit.j_req(v, "size")?)?
+    let audio_timescale = ba_edit.j_req_u32(v, "audio_timescale")?
+    let audio_media_samples = ba_edit.j_req_u64(v, "audio_media_samples")?
+    let audio_padding = ba_edit.j_req_u64(v, "audio_padding")?
+    ba_edit.mp4.Timing {
+        movie_timescale: movie_timescale,
+        video_timescale: video_timescale,
+        frame_delta: frame_delta,
+        frames: frames,
+        keyframes: keyframes,
+        audio_samples: audio_samples,
+        priming: priming,
+        codec: codec,
+        size: size,
+        audio_timescale: audio_timescale,
+        audio_media_samples: audio_media_samples,
+        audio_padding: audio_padding
+    }
+}
+
+// ---- Public JSON schemas ----
+
+pub fn BeatCheck.to_json(b: BeatCheck) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("id", ba_edit.j_str(b.id)))
+    pairs.push(("sample", ba_edit.j_i64(b.sample)))
+    pairs.push(("frame", ba_edit.j_i64(b.frame)))
+    pairs.push(("residual", ba_edit.j_i64(b.residual)))
+    pairs.push(("locked", ba_edit.j_bool(b.locked)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn BeatCheck.from_json(v: std.json.Value) -> BeatCheck fails { ba_edit.Error } {
+    let id = ba_edit.j_req_str(v, "id")?
+    let sample = ba_edit.j_req_i64(v, "sample")?
+    let frame = ba_edit.j_req_i64(v, "frame")?
+    let residual = ba_edit.j_req_i64(v, "residual")?
+    let locked = ba_edit.j_req_bool(v, "locked")?
+    BeatCheck {
+        id: id,
+        sample: sample,
+        frame: frame,
+        residual: residual,
+        locked: locked
+    }
+}
+
+pub fn Qa.to_json(q: Qa) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("timing", ba_edit.mp4.Timing.to_json(q.timing)))
+    pairs.push(("decoded_frames", ba_edit.j_u32(q.decoded_frames)))
+    pairs.push(("black_frames", bld_u32_vec_to_json(q.black_frames.view_of())))
+    pairs.push(("decoded_sound", ba_edit.meter.Meter.to_json(q.decoded_sound)))
+    pairs.push(("alignment", bld_alignments_to_json(q.alignment.view_of())))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Qa.from_json(v: std.json.Value) -> Qa fails { ba_edit.Error } {
+    let timing = bld_timing_from_json(ba_edit.j_req(v, "timing")?)?
+    let decoded_frames = ba_edit.j_req_u32(v, "decoded_frames")?
+    let black_frames = bld_u32_vec_from_json(ba_edit.j_req(v, "black_frames")?)?
+    let decoded_sound = bld_meter_from_json(ba_edit.j_req(v, "decoded_sound")?)?
+    let alignment = bld_alignments_from_json(ba_edit.j_req(v, "alignment")?)?
+    Qa {
+        timing: timing,
+        decoded_frames: decoded_frames,
+        black_frames: black_frames,
+        decoded_sound: decoded_sound,
+        alignment: alignment
+    }
+}
+
+pub fn Movie.to_json(m: Movie) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("profile", Profile.to_json(m.profile)))
+    pairs.push(("file", ba_edit.j_str(m.file)))
+    pairs.push(("blake3", ba_edit.j_str(m.blake3)))
+    pairs.push(("sha256", ba_edit.j_str(m.sha256)))
+    pairs.push(("bytes", ba_edit.j_u64(m.bytes)))
+    pairs.push(("segments", bld_segments_to_json(m.segments.view_of())))
+    pairs.push(("qa", Qa.to_json(m.qa)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Movie.from_json(v: std.json.Value) -> Movie fails { ba_edit.Error } {
+    let profile = Profile.from_json(ba_edit.j_req(v, "profile")?)?
+    let file = ba_edit.j_req_str(v, "file")?
+    let blake3 = ba_edit.j_req_str(v, "blake3")?
+    let sha256 = ba_edit.j_req_str(v, "sha256")?
+    let bytes = ba_edit.j_req_u64(v, "bytes")?
+    let segments = bld_segments_from_json(ba_edit.j_req(v, "segments")?)?
+    let qa = Qa.from_json(ba_edit.j_req(v, "qa")?)?
+    Movie {
+        profile: profile,
+        file: file,
+        blake3: blake3,
+        sha256: sha256,
+        bytes: bytes,
+        segments: segments,
+        qa: qa
+    }
+}
+
+pub fn Build.to_json(b: Build) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(12u64)
+    pairs.push(("revision", ba_edit.j_u64(b.revision)))
+    if b.overlay_hash is .Some(h) {
+        pairs.push(("overlay_hash", ba_edit.j_str(h)))
+    }
+    pairs.push(("root", ba_edit.j_str(b.root)))
+    pairs.push(("timeline", ba_edit.j_str(b.timeline)))
+    pairs.push(("generation", ba_edit.j_str(b.generation)))
+    pairs.push(("sources", bld_sources_to_json(b.sources)))
+    pairs.push(("movies", bld_movies_to_json(b.movies.view_of())))
+    pairs.push(("sound", SoundProof.to_json(b.sound)))
+    pairs.push(("remixed", bld_remixed_to_json(b.remixed.view_of())))
+    pairs.push(("aac_encoded", ba_edit.j_bool(b.aac_encoded)))
+    pairs.push(("beats", bld_beats_to_json(b.beats.view_of())))
+    pairs.push(("cuts", bld_u32_vec_to_json(b.cuts.view_of())))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Build.from_json(v: std.json.Value) -> Build fails { ba_edit.Error } {
+    let revision = ba_edit.j_req_u64(v, "revision")?
+    let overlay_hash = ba_edit.j_opt_str(v, "overlay_hash")?
+    let root = ba_edit.j_req_str(v, "root")?
+    let timeline = ba_edit.j_req_str(v, "timeline")?
+    let generation = ba_edit.j_req_str(v, "generation")?
+    let sources = bld_sources_from_json(ba_edit.j_req(v, "sources")?)?
+    let movies = bld_movies_from_json(ba_edit.j_req(v, "movies")?)?
+    let sound = SoundProof.from_json(ba_edit.j_req(v, "sound")?)?
+    let remixed = bld_remixed_from_json(ba_edit.j_req(v, "remixed")?)?
+    let aac_encoded = ba_edit.j_req_bool(v, "aac_encoded")?
+    let beats = bld_beats_from_json(ba_edit.j_req(v, "beats")?)?
+    let cuts = bld_u32_vec_from_json(ba_edit.j_req(v, "cuts")?)?
+    Build {
+        revision: revision,
+        overlay_hash: overlay_hash,
+        root: root,
+        timeline: timeline,
+        generation: generation,
+        sources: sources,
+        movies: movies,
+        sound: sound,
+        remixed: remixed,
+        aac_encoded: aac_encoded,
+        beats: beats,
+        cuts: cuts
+    }
+}
+
+pub fn MediaIndex.to_json(m: MediaIndex) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("revision", ba_edit.j_u64(m.revision)))
+    pairs.push(("generation", ba_edit.j_str(m.generation)))
+    pairs.push(("media_id", ba_edit.j_str(m.media_id)))
+    pairs.push(("movie", ba_edit.j_str(m.movie)))
+    pairs.push(("timing", ba_edit.mp4.Timing.to_json(m.timing)))
+    let pages = Vec.with_capacity<std.json.Value>(m.thumbnail_pages.len())
+    let pi: u64 = 0u64
+    while pi < m.thumbnail_pages.len() {
+        pages.push(ba_edit.evidence.ThumbPage.to_json(m.thumbnail_pages[pi]))
+        pi += 1u64
+    }
+    pairs.push(("thumbnail_pages", ba_edit.j_arr(move pages)))
+    let levels = Vec.with_capacity<std.json.Value>(m.peak_levels.len())
+    let li: u64 = 0u64
+    while li < m.peak_levels.len() {
+        levels.push(ba_edit.evidence.PeakLevel.to_json(m.peak_levels[li]))
+        li += 1u64
+    }
+    pairs.push(("peak_levels", ba_edit.j_arr(move levels)))
+    pairs.push(("directory", ba_edit.j_str(m.directory)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn MediaIndex.from_json(v: std.json.Value) -> MediaIndex fails { ba_edit.Error } {
+    let revision = ba_edit.j_req_u64(v, "revision")?
+    let generation = ba_edit.j_req_str(v, "generation")?
+    let media_id = ba_edit.j_req_str(v, "media_id")?
+    let movie = ba_edit.j_req_str(v, "movie")?
+    let timing = bld_timing_from_json(ba_edit.j_req(v, "timing")?)?
+    let page_vals = ba_edit.j_as_arr(ba_edit.j_req(v, "thumbnail_pages")?)?
+    let thumbnail_pages = Vec.with_capacity<ba_edit.evidence.ThumbPage>(page_vals.len())
+    let pi: u64 = 0u64
+    while pi < page_vals.len() {
+        thumbnail_pages.push(ba_edit.evidence.ThumbPage.from_json(page_vals[pi].clone())?)
+        pi += 1u64
+    }
+    let level_vals = ba_edit.j_as_arr(ba_edit.j_req(v, "peak_levels")?)?
+    let peak_levels = Vec.with_capacity<ba_edit.evidence.PeakLevel>(level_vals.len())
+    let li: u64 = 0u64
+    while li < level_vals.len() {
+        peak_levels.push(ba_edit.evidence.PeakLevel.from_json(level_vals[li].clone())?)
+        li += 1u64
+    }
+    let directory = ba_edit.j_req_str(v, "directory")?
+    MediaIndex {
+        revision: revision,
+        generation: generation,
+        media_id: media_id,
+        movie: movie,
+        timing: timing,
+        thumbnail_pages: thumbnail_pages,
+        peak_levels: peak_levels,
+        directory: directory
+    }
+}
+
+pub fn Sheet.to_json(s: Sheet) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("revision", ba_edit.j_u64(s.revision)))
+    pairs.push(("generation", ba_edit.j_str(s.generation)))
+    pairs.push(("directory", ba_edit.j_str(s.directory)))
+    pairs.push(("sheets", ba_edit.evidence.Sheets.to_json(s.sheets)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Sheet.from_json(v: std.json.Value) -> Sheet fails { ba_edit.Error } {
+    let revision = ba_edit.j_req_u64(v, "revision")?
+    let generation = ba_edit.j_req_str(v, "generation")?
+    let directory = ba_edit.j_req_str(v, "directory")?
+    let sheets = ba_edit.evidence.Sheets.from_json(ba_edit.j_req(v, "sheets")?)?
+    Sheet {
+        revision: revision,
+        generation: generation,
+        directory: directory,
+        sheets: sheets
+    }
+}
+
+priv fn bld_current_to_json(c: bld_Current) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("revision", ba_edit.j_u64(c.revision)))
+    pairs.push(("generation", ba_edit.j_str(c.generation)))
+    pairs.push(("proof", ba_edit.j_str(c.proof)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn bld_current_from_json(v: std.json.Value) -> bld_Current fails { ba_edit.Error } {
+    let revision = ba_edit.j_req_u64(v, "revision")?
+    let generation = ba_edit.j_req_str(v, "generation")?
+    let proof = ba_edit.j_req_str(v, "proof")?
+    bld_Current { revision: revision, generation: generation, proof: proof }
+}
+
+// ---- Thumbnail resize (image::imageops::thumbnail parity for RGB8) ----
+
+priv fn bld_px(img: ba_imaging.RgbImage, x: u32, y: u32) -> [u8; 3] {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 3u64
+    [img.data[idx], img.data[idx + 1u64], img.data[idx + 2u64]]
+}
+
+priv fn bld_put_px(mut out: Vec<u8>, img_w: u32, x: u32, y: u32, px: [u8; 3]) {
+    let idx = (y.to_u64() * img_w.to_u64() + x.to_u64()) * 3u64
+    out[idx] = px[0]
+    out[idx + 1u64] = px[1]
+    out[idx + 2u64] = px[2]
+}
+
+priv fn bld_clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn bld_f32_to_byte(v: f32) -> u8 {
+    std.f32.clamp(v, 0.0f32, 255.0f32).to_u8()
+}
+
+priv fn bld_thumb_block(img: ba_imaging.RgbImage, left: u32, right: u32, bottom: u32, top: u32) -> [u8; 3] {
+    let sr: u64 = 0u64
+    let sg: u64 = 0u64
+    let sb: u64 = 0u64
+    let y: u32 = bottom
+    while y < top {
+        let x: u32 = left
+        while x < right {
+            let p = bld_px(img, x, y)
+            sr += p[0].to_u64()
+            sg += p[1].to_u64()
+            sb += p[2].to_u64()
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let n: u64 = (right - left).to_u64() * (top - bottom).to_u64()
+    let round: u64 = n / 2u64
+    [
+        ((sr + round) / n).to_u8(),
+        ((sg + round) / n).to_u8(),
+        ((sb + round) / n).to_u8()
+    ]
+}
+
+priv fn bld_thumb_fraction_h(
+    img: ba_imaging.RgbImage,
+    left: u32,
+    fract: f32,
+    bottom: u32,
+    top: u32
+) -> [u8; 3] {
+    let lr: u32 = 0u32
+    let lg: u32 = 0u32
+    let lb: u32 = 0u32
+    let rr: u32 = 0u32
+    let rg: u32 = 0u32
+    let rb: u32 = 0u32
+    let y: u32 = bottom
+    while y < top {
+        let a = bld_px(img, left, y)
+        lr += a[0].to_u32()
+        lg += a[1].to_u32()
+        lb += a[2].to_u32()
+        let b = bld_px(img, left + 1u32, y)
+        rr += b[0].to_u32()
+        rg += b[1].to_u32()
+        rb += b[2].to_u32()
+        y += 1u32
+    }
+    let rows = (top - bottom).to_f32()
+    let fact_right = fract / rows
+    let fact_left = (1.0f32 - fract) / rows
+    [
+        bld_f32_to_byte(fact_left * lr.to_f32() + fact_right * rr.to_f32()),
+        bld_f32_to_byte(fact_left * lg.to_f32() + fact_right * rg.to_f32()),
+        bld_f32_to_byte(fact_left * lb.to_f32() + fact_right * rb.to_f32())
+    ]
+}
+
+priv fn bld_thumb_fraction_v(
+    img: ba_imaging.RgbImage,
+    left: u32,
+    right: u32,
+    bottom: u32,
+    fract: f32
+) -> [u8; 3] {
+    let br: u32 = 0u32
+    let bg: u32 = 0u32
+    let bb: u32 = 0u32
+    let tr: u32 = 0u32
+    let tg: u32 = 0u32
+    let tb: u32 = 0u32
+    let x: u32 = left
+    while x < right {
+        let a = bld_px(img, x, bottom)
+        br += a[0].to_u32()
+        bg += a[1].to_u32()
+        bb += a[2].to_u32()
+        let b = bld_px(img, x, bottom + 1u32)
+        tr += b[0].to_u32()
+        tg += b[1].to_u32()
+        tb += b[2].to_u32()
+        x += 1u32
+    }
+    let cols = (right - left).to_f32()
+    let fact_top = fract / cols
+    let fact_bot = (1.0f32 - fract) / cols
+    [
+        bld_f32_to_byte(fact_bot * br.to_f32() + fact_top * tr.to_f32()),
+        bld_f32_to_byte(fact_bot * bg.to_f32() + fact_top * tg.to_f32()),
+        bld_f32_to_byte(fact_bot * bb.to_f32() + fact_top * tb.to_f32())
+    ]
+}
+
+priv fn bld_thumb_fraction_both(
+    img: ba_imaging.RgbImage,
+    left: u32,
+    frac_v: f32,
+    bottom: u32,
+    frac_h: f32
+) -> [u8; 3] {
+    let bl = bld_px(img, left, bottom)
+    let tl = bld_px(img, left, bottom + 1u32)
+    let br = bld_px(img, left + 1u32, bottom)
+    let tr = bld_px(img, left + 1u32, bottom + 1u32)
+    let fact_tr = frac_v * frac_h
+    let fact_tl = frac_v * (1.0f32 - frac_h)
+    let fact_br = (1.0f32 - frac_v) * frac_h
+    let fact_bl = (1.0f32 - frac_v) * (1.0f32 - frac_h)
+    [
+        bld_f32_to_byte(
+            fact_br * br[0].to_f32() + fact_tr * tr[0].to_f32()
+                + fact_bl * bl[0].to_f32() + fact_tl * tl[0].to_f32()
+        ),
+        bld_f32_to_byte(
+            fact_br * br[1].to_f32() + fact_tr * tr[1].to_f32()
+                + fact_bl * bl[1].to_f32() + fact_tl * tl[1].to_f32()
+        ),
+        bld_f32_to_byte(
+            fact_br * br[2].to_f32() + fact_tr * tr[2].to_f32()
+                + fact_bl * bl[2].to_f32() + fact_tl * tl[2].to_f32()
+        )
+    ]
+}
+
+priv fn bld_imageops_thumbnail(img: ba_imaging.RgbImage, new_width: u32, new_height: u32) -> Vec<u8> {
+    let width = img.width
+    let height = img.height
+    let n = new_width.to_u64() * new_height.to_u64() * 3u64
+    let out = Vec.filled<u8>(n, 0u8)
+    if width == 0u32 || height == 0u32 || new_width == 0u32 || new_height == 0u32 {
+        return out
+    }
+    let x_ratio: f32 = width.to_f32() / new_width.to_f32()
+    let y_ratio: f32 = height.to_f32() / new_height.to_f32()
+    let outy: u32 = 0u32
+    while outy < new_height {
+        let bottomf: f32 = outy.to_f32() * y_ratio
+        let topf: f32 = bottomf + y_ratio
+        let bottom = bld_clamp_u32(std.f64.ceil(bottomf.to_f64()).to_u32(), 0u32, height - 1u32)
+        let top = bld_clamp_u32(std.f64.ceil(topf.to_f64()).to_u32(), bottom, height)
+        let outx: u32 = 0u32
+        while outx < new_width {
+            let leftf: f32 = outx.to_f32() * x_ratio
+            let rightf: f32 = leftf + x_ratio
+            let left = bld_clamp_u32(std.f64.ceil(leftf.to_f64()).to_u32(), 0u32, width - 1u32)
+            let right = bld_clamp_u32(std.f64.ceil(rightf.to_f64()).to_u32(), left, width)
+            let px: [u8; 3] = if bottom != top && left != right {
+                bld_thumb_block(img, left, right, bottom, top)
+            } else if bottom != top {
+                let frac = (std.f32.fract(leftf) + std.f32.fract(rightf)) / 2.0f32
+                bld_thumb_fraction_h(img, right - 1u32, frac, bottom, top)
+            } else if left != right {
+                let frac = (std.f32.fract(topf) + std.f32.fract(bottomf)) / 2.0f32
+                bld_thumb_fraction_v(img, left, right, top - 1u32, frac)
+            } else {
+                let frac_y = (std.f32.fract(topf) + std.f32.fract(bottomf)) / 2.0f32
+                let frac_x = (std.f32.fract(leftf) + std.f32.fract(rightf)) / 2.0f32
+                bld_thumb_fraction_both(img, right - 1u32, frac_y, top - 1u32, frac_x)
+            }
+            bld_put_px(mut out, new_width, outx, outy, px)
+            outx += 1u32
+        }
+        outy += 1u32
+    }
+    out
+}
+
+pub fn thumbnail(img: ba_imaging.RgbImage) -> ba_imaging.RgbImage {
+    let w = img.width
+    let h = img.height
+    if w <= 320u32 && h <= 180u32 {
+        return img.clone()
+    }
+    let scale: f64 = std.f64.min(320.0f64 / w.to_f64(), 180.0f64 / h.to_f64())
+    let nw_f = std.f64.max(std.f64.round(w.to_f64() * scale), 1.0f64)
+    let nh_f = std.f64.max(std.f64.round(h.to_f64() * scale), 1.0f64)
+    let nw = nw_f.to_u32()
+    let nh = nh_f.to_u32()
+    let data = bld_imageops_thumbnail(img, nw, nh)
+    ba_imaging.RgbImage { width: nw, height: nh, data: data }
+}
+
+// ---- Misc helpers ----
+
+priv fn bld_frames_debug(run: [i32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < run.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        std.text.push_i64(mut out, run[i].to_i64())
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn bld_is_hexdigit(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn bld_is_hex64_generation(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !bld_is_hexdigit(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bld_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            return x == y
+        }
+        return false
+    }
+    b is .None
+}
+
+priv fn bld_str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bld_sources_eq(a: Map<str, ba_edit.frames.Report>, b: Map<str, ba_edit.frames.Report>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ks = a.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        if a.get_view_str(k.clone()) is .Some(ra) {
+            match b.get_view_str(k.clone()) {
+                .Some(rb) => {
+                    let ja = ba_edit.j_encode(ba_edit.frames.Report.to_json(ra))
+                    let jb = ba_edit.j_encode(ba_edit.frames.Report.to_json(rb))
+                    if ja != jb {
+                        return false
+                    }
+                },
+                .None => return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bld_i64_to_u64(v: i64) -> u64 fails { ba_edit.Error } {
+    if v < 0i64 {
+        fail ba_edit.err("out of range integral type conversion attempted")
+    }
+    v.to_u64()
+}
+
+priv fn bld_strip_prefix(base: str, path: str) -> str fails { ba_edit.Error } {
+    if path == base {
+        return ""
+    }
+    if !ba_edit.path_is_under(path, base) {
+        fail ba_edit.err("prefix not found")
+    }
+    ba_edit.path_relative(base, path)
+}
+
+priv fn bld_empty_array(v: std.json.Value) -> bool {
+    if !v.is_array() {
+        return false
+    }
+    let r: Result<Vec<std.json.Value>, ba_edit.Error> = try ba_edit.j_as_arr(v)
+    match r {
+        .Ok(xs) => xs.is_empty(),
+        .Err(_) => false
+    }
+}
+
+priv fn bld_ensure_parent(path: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    match ba_edit.path_parent(path) {
+        .Some(parent) => {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    e => fail ba_edit.io_err(e)
+                }
+            }
+        },
+        .None => fail ba_edit.err("missing parent")
+    }
+}
+
+priv fn bld_fs_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.io_err(e)
+    }
+}
+
+priv fn bld_write_json(path: str, value: std.json.Value) -> () needs { std.sys.Fs, EditOs } fails { ba_edit.Error } {
+    bld_ensure_parent(path.clone())?
+    let bytes = ba_edit.j_encode_pretty_bytes(value)
+    ba_edit.os_atomic_write(path, bytes.view_of(), true)?
+}
+
+priv fn bld_load_current(path: str) -> bld_Current needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes = std.sys.Fs.read(path.clone()) catch {
+        _ => fail ba_edit.err("cannot open ${path}")
+    }
+    let v = ba_edit.j_parse_bytes(bytes.view_of())?
+    bld_current_from_json(v)?
+}
+
+priv fn bld_cleanup_stage(stage: str) -> () needs { std.sys.Fs, EditOs } {
+    let r: Result<(), ba_edit.Error> = try ba_edit.os_remove_dir_all(stage)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => ()
+    }
+}
+
+// ---- Cache identities ----
+
+priv fn bld_versions_key(proof: str) -> str needs { ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let identity = ba_edit.codec.identity()?
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str(identity))
+    items.push(ba_edit.j_str(proof))
+    ba_edit.j_key("validated-files:v1", ba_edit.j_arr(move items))
+}
+
+priv fn bld_verified_key(proof: str, pictures: str) -> str needs { ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let identity = ba_edit.codec.identity()?
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_edit.j_str(identity))
+    items.push(ba_edit.j_str(proof))
+    items.push(ba_edit.j_str(pictures))
+    ba_edit.j_key("verified-build:v3", ba_edit.j_arr(move items))
+}
+
+priv fn bld_osstr_json(name: str) -> std.json.Value needs { EditOs } {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    if ba_edit.os_is_unix() {
+        let bs = std.bytes.of_str(name)
+        let raw = bs.view_of()
+        let units = Vec.with_capacity<std.json.Value>(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            units.push(ba_edit.j_u32(raw[i].to_u32()))
+            i += 1u64
+        }
+        pairs.push(("Unix", ba_edit.j_arr(move units)))
+    } else {
+        let units = Vec.with_capacity<std.json.Value>(name.len())
+        for c in name.chars() {
+            let cp: u32 = c
+            if cp <= 0xffffu32 {
+                units.push(ba_edit.j_u32(cp))
+            } else {
+                let v: u32 = cp - 0x10000u32
+                units.push(ba_edit.j_u32(0xd800u32 + (v >> 10u32)))
+                units.push(ba_edit.j_u32(0xdc00u32 + (v & 0x3ffu32)))
+            }
+        }
+        pairs.push(("Windows", ba_edit.j_arr(move units)))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn bld_generation_key(root: str, stage_name: str) -> str needs { EditOs } {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str(root))
+    items.push(bld_osstr_json(stage_name))
+    ba_edit.j_key("generation:v1", ba_edit.j_arr(move items))
+}
+
+// ---- Decode / QA helpers ----
+
+priv fn bld_profiles_eq(movies: [Movie], profiles: [Profile]) -> bool {
+    if movies.len() != profiles.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < movies.len() {
+        if movies[i].profile != profiles[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bld_keyframes_eq(kfs: [u32], segments: [ba_edit.Segment]) -> bool {
+    if kfs.len() != segments.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < kfs.len() {
+        if kfs[i] != segments[i].at[0] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bld_decode_movie(
+    t: Timeline,
+    path: str,
+    profile: Profile,
+    segments: [ba_edit.Segment],
+    samples: u64
+) -> (Qa, Vec<f32>) needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let v = profile.video(t)
+    let timing = ba_edit.mp4.inspect(path.clone())?
+    let ok = timing.audio_samples == samples
+        && timing.priming > 0u32
+        && timing.frames == Timeline.end(t)
+        && timing.size == v.size
+        && timing.video_timescale == t.rate.num
+        && timing.frame_delta == t.rate.den
+        && bld_keyframes_eq(timing.keyframes.view_of(), segments)
+    if !ok {
+        fail ba_edit.err("unexpected MP4 timing, raster, priming or random access points")
+    }
+    let black_frames = Vec.new<u32>()
+    let decoded_count = Vec.filled<u32>(1u64, 0u32)
+    let decoded = ba_edit.codec.decode_black(path, v, Timeline.end(t), samples, { f, black => {
+        if black {
+            black_frames.push(f)
+        }
+        decoded_count[0] += 1u32
+    } })?
+    let decoded_frames: u32 = decoded_count[0]
+    let decoded_sound = ba_edit.meter.measure(decoded.view_of())?
+    let alignment = Vec.new<ba_edit.meter.Alignment>()
+    let qa = Qa {
+        timing: timing,
+        decoded_frames: decoded_frames,
+        black_frames: black_frames,
+        decoded_sound: decoded_sound,
+        alignment: alignment
+    }
+    (qa, decoded)
+}
+
+priv fn bld_aligned(
+    qa_in: Qa,
+    decoded: [f32],
+    reference: [f32]
+) -> Qa fails { ba_edit.Error } {
+    let qa = qa_in.clone()
+    qa.alignment = ba_edit.meter.alignment(reference, decoded)?
+    let i: u64 = 0u64
+    while i < qa.alignment.len() {
+        let a = qa.alignment[i].clone()
+        if a.lag_samples is .Some(lag) {
+            if lag != 0i32 {
+                fail ba_edit.err("decoded AAC lags ${lag} samples at ${a.at}")
+            }
+        }
+        i += 1u64
+    }
+    qa
+}
+
+priv fn bld_beats(t: Timeline) -> Vec<BeatCheck> fails { ba_edit.Error } {
+    let locked = Set.new<str>()
+    let ci: u64 = 0u64
+    while ci < t.clips.len() {
+        if t.clips[ci].beat is .Some(id) {
+            locked.insert(id.clone())
+        }
+        ci += 1u64
+    }
+    let out = Vec.with_capacity<BeatCheck>(t.beats.len())
+    let bi: u64 = 0u64
+    while bi < t.beats.len() {
+        let b = t.beats[bi].clone()
+        let frame = ba_edit.time.Rate.nearest_frame(t.rate, b.sample)?
+        let residual = ba_edit.time.Rate.residual(t.rate, b.sample)?
+        out.push(BeatCheck {
+            id: b.id.clone(),
+            sample: b.sample,
+            frame: frame,
+            residual: residual,
+            locked: locked.contains_str(b.id.clone())
+        })
+        bi += 1u64
+    }
+    out
+}
+
+// ---- Proof loading ----
+
+priv fn bld_proof_for(
+    p: Project,
+    head: Summary,
+    t: Timeline,
+    current: bld_Current
+) -> (Build, str, str) needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let masters = ba_edit.path_join(p.root.clone(), "masters")
+    if current.revision != t.revision {
+        fail ba_edit.err("REV_CONFLICT: build the current revision first")
+    }
+    if !bld_is_hex64_generation(current.generation.clone()) {
+        fail ba_edit.err("bad generation")
+    }
+    let dir = ba_edit.path_join(masters, current.generation.clone())
+    let path = ba_edit.path_join(dir.clone(), "proof.json")
+    let proof: Vec<u8> = if p.meter_budget.is_some() {
+        p.read_local(path, bld_proof_limit)?
+    } else {
+        std.sys.Fs.read(path) catch {
+            e => fail ba_edit.io_err(e)
+        }
+    }
+    if ba_edit.sha256_hex(proof.view_of()) != current.proof {
+        fail ba_edit.err("damaged proof")
+    }
+    let b = Build.from_json(ba_edit.j_parse_bytes(proof.view_of())?)?
+    let ok = b.revision == t.revision
+        && b.generation == current.generation
+        && b.root == head.root
+        && b.timeline == head.catalog.active
+        && bld_profiles_eq(b.movies.view_of(), t.profiles.view_of())
+    if !ok {
+        fail ba_edit.err("stale or incomplete generation")
+    }
+    let mi: u64 = 0u64
+    while mi < b.movies.len() {
+        let m = b.movies[mi].clone()
+        if m.file != "${Profile.name(m.profile)}.mp4" {
+            fail ba_edit.err("invalid movie filename")
+        }
+        mi += 1u64
+    }
+    (b, dir, current.proof.clone())
+}
+
+priv fn bld_read_proof(
+    p: Project,
+    head: Summary,
+    t: Timeline
+) -> (Build, str, str) needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let masters = ba_edit.path_join(p.root.clone(), "masters")
+    let current = bld_load_current(ba_edit.path_join(masters, "current.json"))?
+    bld_proof_for(p, head, t, current)?
+}
+
+priv fn bld_load_versions(p: Project, move previous: Option<(Build, str, str)>) -> ba_edit.frames.Versions needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    match previous {
+        .Some(prior) => {
+            let proof = prior.2
+            let key_opt: Option<str> = try { .Some(bld_versions_key(proof)?) } catch { ba_edit.Error { .. } => .None }
+            match key_opt {
+                .Some(id) => {
+                    let make_result: Result<ba_edit.cache.Artifact<ba_edit.frames.Versions>, ba_edit.Error> = try ba_edit.cache.cached(
+                        p.state.clone(),
+                        id,
+                        { => .Err(ba_edit.err("no validation set")) }
+                    )
+                    match make_result {
+                        .Ok(hit) => hit.value.clone(),
+                        .Err(_) => ba_edit.frames.Versions.default()
+                    }
+                },
+                .None => ba_edit.frames.Versions.default()
+            }
+        },
+        .None => ba_edit.frames.Versions.default()
+    }
+}
+
+// ---- Dependencies / reuse ----
+
+priv fn bld_check_dependencies(
+    p: Project,
+    t: Timeline,
+    b: Build,
+    deps: bld_Dependencies,
+    mut versions: ba_edit.frames.Versions
+) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let samples = bld_i64_to_u64(Timeline.samples(t)?)?
+    ba_edit.sound.check_inputs(p, t, samples, mut versions)?
+    let i: u64 = 0u64
+    while i < deps.entries.len() {
+        let id = deps.entries[i].0.clone()
+        let digest = deps.entries[i].1.clone()
+        let path = ba_edit.path_join(ba_edit.path_join(p.state, "objects"), id.clone())
+        versions.verify(path, digest.clone(), { => {
+            let r: Result<(), ba_edit.Error> = try {
+                ba_edit.cache.check(p.state.clone(), id.clone(), digest.clone())?
+            }
+            r
+        } })?
+        i += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < b.movies.len() {
+        let segs = b.movies[mi].segments.view_of()
+        let si: u64 = 0u64
+        while si < segs.len() {
+            let id = segs[si].recipe.clone()
+            let digest = segs[si].payload.clone()
+            let path = ba_edit.path_join(ba_edit.path_join(p.state, "objects"), id.clone())
+            versions.verify(path, digest.clone(), { => {
+            let r: Result<(), ba_edit.Error> = try {
+                ba_edit.cache.check(p.state.clone(), id.clone(), digest.clone())?
+            }
+            r
+        } })?
+            si += 1u64
+        }
+        mi += 1u64
+    }
+}
+
+priv fn bld_reuse(
+    p: Project,
+    move prior: (Build, str, str),
+    t: Timeline,
+    pictures: str,
+    sources: Map<str, ba_edit.frames.Report>,
+    stage: str,
+    mut versions: ba_edit.frames.Versions
+) -> bld_Reuse needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let (key_build, dir, proof) = prior
+    let id = bld_verified_key(proof.clone(), pictures)?
+    let art: ba_edit.cache.Artifact<bld_Dependencies> = ba_edit.cache.cached(
+        p.state.clone(),
+        id,
+        { => .Err(ba_edit.err("unverified generation")) }
+    )?
+    let deps = art.value.clone()
+    bld_check_dependencies(p, t.clone(), key_build.clone(), deps.clone(), mut versions)?
+    let b = key_build
+    let fast0 = !b.aac_encoded && b.remixed.is_empty() && bld_sources_eq(b.sources, sources)
+    let fast: bool = if fast0 {
+        let ok: bool = true
+        let mi: u64 = 0u64
+        while mi < b.movies.len() && ok {
+            let m = b.movies[mi].clone()
+            let si: u64 = 0u64
+            while si < m.segments.len() {
+                if m.segments[si].encoded {
+                    ok = false
+                }
+                si += 1u64
+            }
+            if ok {
+                let path = ba_edit.path_join(dir, m.file.clone())
+                if !versions.unchanged(path, m.blake3.clone()) {
+                    ok = false
+                }
+            }
+            mi += 1u64
+        }
+        ok
+    } else {
+        false
+    }
+    if fast {
+        let pointer = ba_edit.path_join(ba_edit.path_join(p.root.clone(), "masters"), "current.json")
+        let b_generation = b.generation.clone()
+        let revision = t.revision
+        p.promote(t, { => {
+            let r: Result<(), ba_edit.Error> = try {
+                let current = bld_load_current(pointer.clone())?
+                if !(current.generation == b_generation && current.proof == proof && current.revision == revision) {
+                    fail ba_edit.err("superseded build")
+                }
+                ()
+            }
+            r
+        }})?
+        return .Current { build: b }
+    }
+    let mi: u64 = 0u64
+    while mi < b.movies.len() {
+        let file_name = b.movies[mi].file.clone()
+        let path = ba_edit.path_join(stage, file_name.clone())
+        let src = ba_edit.path_join(dir, file_name.clone())
+        let expected_blake = b.movies[mi].blake3.clone()
+        let known = ba_edit.frames.Versions.copy_checked(versions, src, path.clone(), expected_blake)?
+        ba_edit.os_fsync_file(path.clone())?
+        let meta = ba_edit.os_stat(path.clone())?
+        if meta.len != b.movies[mi].bytes {
+            fail ba_edit.err("short master: ${file_name}")
+        }
+        if !known {
+            let (b3, sha, bytes) = ba_edit.blob_digest(path.clone())?
+            let m_bytes = b.movies[mi].bytes
+            let m_blake = b.movies[mi].blake3.clone()
+            let m_sha = b.movies[mi].sha256.clone()
+            if !(bytes == m_bytes && b3 == m_blake && sha == m_sha) {
+                fail ba_edit.err("changed master: ${file_name}")
+            }
+        }
+        let si: u64 = 0u64
+        while si < b.movies[mi].segments.len() {
+            b.movies[mi].segments[si].encoded = false
+            si += 1u64
+        }
+        mi += 1u64
+    }
+    b.aac_encoded = false
+    b.remixed.clear()
+    .Staged { build: b, deps: deps }
+}
+
+// ---- Movie compilation ----
+
+priv fn bld_phase(
+    progress: (u32) -> Result<(), ba_edit.Error>,
+    i: u64,
+    step: u64,
+    profiles: u64
+) -> () fails { ba_edit.Error } {
+    let value: u64 = 250u64 + ((4u64 * i + step) * 150u64) / profiles
+    progress(value.to_u32())?
+}
+
+priv fn bld_compile_profile(
+    p: Project,
+    t: Timeline,
+    profile: Profile,
+    move playlist_in: Vec<ba_edit.codec.Packets>,
+    move segments_in: Vec<ba_edit.Segment>,
+    mut sound: Sound,
+    calibration_in: ba_edit.master.Calibration,
+    stage: str,
+    i: u64,
+    movies_empty: bool,
+    progress: (u32) -> Result<(), ba_edit.Error>
+) -> (ba_edit.master.Calibration, Movie) needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let v = profile.video(t)
+    let playlist = playlist_in
+    let segments = segments_in
+    let file = "${Profile.name(profile)}.mp4"
+    let path = ba_edit.path_join(stage.clone(), file.clone())
+    let calibration = calibration_in
+    let attempts: u64 = 0u64
+    bld_phase(progress, i, 1u64, t.profiles.len())?
+    let settings = ba_edit.Mastering.to_master(t.mastering)
+    let qa: Qa = loop {
+        ba_edit.codec.mux(path, v, playlist.view_of(), sound.audio.clone(), Timeline.samples(t)?)?
+        bld_phase(progress, i, 2u64, t.profiles.len())?
+        let decoded = bld_decode_movie(t, path, profile, segments.view_of(), sound.pcm.len() / 2u64)?
+        let (qa_decoded, pcm_decoded) = decoded
+        let qa_now = bld_aligned(qa_decoded, pcm_decoded.view_of(), sound.pcm.view_of())?
+        if !ba_edit.master.Calibration.adjust(mut calibration, qa_now.decoded_sound, settings)? {
+            break qa_now
+        }
+        if !(movies_empty && attempts < bld_aac_retries) {
+            fail ba_edit.err("decoded AAC misses targets: ${bld_opt_debug(qa_now.decoded_sound.lufs)} LUFS, ${bld_opt_debug(qa_now.decoded_sound.true_peak_dbtp)} dBTP")
+        }
+        attempts += 1u64
+        bld_phase(progress, i, 2u64, t.profiles.len())?
+        let retry = ba_edit.sound.render(p, t, calibration)?
+        retry.remixed = sound.remixed.clone()
+        sound = retry
+    }
+    bld_phase(progress, i, 3u64, t.profiles.len())?
+    ba_edit.os_fsync_file(path.clone())?
+    let (b3, sha, bytes) = ba_edit.blob_digest(path.clone())?
+    let movie = Movie {
+        profile: profile,
+        file: file,
+        blake3: b3,
+        sha256: sha,
+        bytes: bytes,
+        segments: move segments,
+        qa: qa
+    }
+    (calibration, movie)
+}
+
+priv fn bld_opt_debug(o: Option<f64>) -> str {
+    match o {
+        .Some(v) => "Some(${v})",
+        .None => "None"
+    }
+}
+
+priv fn bld_finish_movies(
+    head: Summary,
+    t: Timeline,
+    cut: ba_edit.Cut,
+    sound_x: Sound,
+    move movies_x: Vec<Movie>
+) -> (Build, bld_Dependencies) fails { ba_edit.Error } {
+    let overlay_hash = cut.overlay_hash()?
+    let cuts = Vec.new<u32>()
+    let ci: u64 = 1u64
+    while ci < t.clips.len() {
+        cuts.push(t.clips[ci].at[0])
+        ci += 1u64
+    }
+    let beats = bld_beats(t)?
+    let sources = Map.new<str, ba_edit.frames.Report>()
+    let build = Build {
+        revision: t.revision,
+        overlay_hash: overlay_hash,
+        root: head.root.clone(),
+        timeline: head.catalog.active.clone(),
+        generation: "",
+        sources: sources,
+        movies: movies_x,
+        sound: sound_x.proof.clone(),
+        remixed: sound_x.remixed.clone(),
+        aac_encoded: sound_x.encoded,
+        beats: beats,
+        cuts: cuts
+    }
+    let deps = bld_Dependencies { entries: sound_x.artifacts.clone() }
+    (build, deps)
+}
+
+priv fn bld_compile_movies(
+    p: Project,
+    head: Summary,
+    t: Timeline,
+    cut: ba_edit.Cut,
+    stage: str,
+    progress: (u32) -> Result<(), ba_edit.Error>
+) -> (Build, bld_Dependencies) needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    progress(250u32)?
+    let calibration = ba_edit.master.Calibration.default()
+    let first_profile = t.profiles[0]
+    let (first_packets, first_segments) = cut.playlist(first_profile.video(t))?
+    let sound_now = ba_edit.sound.render(p, t, calibration)?
+    let movies = Vec.new<Movie>()
+    let (cal0, movie0) = bld_compile_profile(
+        p, t, first_profile, move first_packets, move first_segments,
+        mut sound_now, calibration, stage.clone(), 0u64, true, progress
+    )?
+    let calibration_now = cal0
+    movies.push(movie0)
+    let i: u64 = 1u64
+    while i < t.profiles.len() {
+        let profile = t.profiles[i]
+        bld_phase(progress, i, 0u64, t.profiles.len())?
+        let (packets, segs) = cut.playlist(profile.video(t))?
+        let (cal_next, movie) = bld_compile_profile(
+            p, t, profile, move packets, move segs,
+            mut sound_now, calibration_now, stage, i, false, progress
+        )?
+        calibration_now = cal_next
+        movies.push(movie)
+        i += 1u64
+    }
+    let _ = calibration_now
+    bld_finish_movies(head, t, cut, sound_now, move movies)?
+}
+
+priv fn bld_compile_movies_gpu(
+    p: Project,
+    head: Summary,
+    t: Timeline,
+    cut: ba_edit.Cut,
+    stage: str,
+    progress: (u32) -> Result<(), ba_edit.Error>,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> (Build, bld_Dependencies) needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    progress(250u32)?
+    let calibration = ba_edit.master.Calibration.default()
+    let first_profile = t.profiles[0]
+    let (first_packets, first_segments) = cut.playlist_gpu_with(first_profile.video(t), mut gpu)?
+    let sound_now = ba_edit.sound.render(p, t, calibration)?
+    let movies = Vec.new<Movie>()
+    let (cal0, movie0) = bld_compile_profile(
+        p, t, first_profile, move first_packets, move first_segments,
+        mut sound_now, calibration, stage.clone(), 0u64, true, progress
+    )?
+    let calibration_now = cal0
+    movies.push(movie0)
+    let i: u64 = 1u64
+    while i < t.profiles.len() {
+        let profile = t.profiles[i]
+        bld_phase(progress, i, 0u64, t.profiles.len())?
+        let (packets, segs) = cut.playlist_gpu_with(profile.video(t), mut gpu)?
+        let (cal_next, movie) = bld_compile_profile(
+            p, t, profile, move packets, move segs,
+            mut sound_now, calibration_now, stage, i, false, progress
+        )?
+        calibration_now = cal_next
+        movies.push(movie)
+        i += 1u64
+    }
+    let _ = calibration_now
+    bld_finish_movies(head, t, cut, sound_now, move movies)?
+}
+
+// ---- Build pipeline ----
+
+priv fn bld_finish_build(
+    p: Project,
+    t: Timeline,
+    cut: ba_edit.Cut,
+    masters: str,
+    stage: str,
+    generation: str,
+    mut build: Build,
+    deps: bld_Dependencies,
+    pictures: str,
+    mut versions: ba_edit.frames.Versions,
+    progress: (u32) -> Result<(), ba_edit.Error>
+) -> () needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    progress(900u32)?
+    let gen_dir = ba_edit.path_join(masters.clone(), generation.clone())
+    let mi: u64 = 0u64
+    while mi < build.movies.len() {
+        let m = build.movies[mi].clone()
+        versions.published(
+            ba_edit.path_join(stage, m.file.clone()),
+            ba_edit.path_join(gen_dir, m.file.clone()),
+            m.blake3.clone()
+        )
+        mi += 1u64
+    }
+    build.sources = cut.sources.clone()
+    build.generation = generation.clone()
+    let proof_path = ba_edit.path_join(stage.clone(), "proof.json")
+    bld_write_json(proof_path.clone(), Build.to_json(build.clone()))?
+    let proof_hash = ba_edit.os_file_sha256(proof_path)?
+    let current = bld_Current {
+        revision: t.revision,
+        generation: generation.clone(),
+        proof: proof_hash.clone()
+    }
+    let verified_id = bld_verified_key(proof_hash.clone(), pictures.clone())?
+    let _deps_art: ba_edit.cache.Artifact<bld_Dependencies> = ba_edit.cache.cached(
+        p.state.clone(),
+        verified_id,
+        { => .Ok(deps.clone()) }
+    )?
+    let versions_id = bld_versions_key(proof_hash.clone())?
+    let _versions_art: ba_edit.cache.Artifact<ba_edit.frames.Versions> = ba_edit.cache.cached(
+        p.state.clone(),
+        versions_id,
+        { => .Ok(versions.clone()) }
+    )?
+    let masters_for_promote = masters.clone()
+    let gen_for_promote = generation.clone()
+    let stage_for_promote = stage.clone()
+    p.promote(t, { => {
+        let r: Result<(), ba_edit.Error> = try {
+            progress(990u32)?
+            ba_edit.os_rename_replace(stage_for_promote.clone(), ba_edit.path_join(masters_for_promote.clone(), gen_for_promote.clone()))?
+            ba_edit.os_sync_dir(masters_for_promote.clone())?
+            bld_write_json(ba_edit.path_join(masters_for_promote.clone(), "current.json"), bld_current_to_json(current))?
+            ()
+        }
+        r
+    }})?
+}
+
+priv fn bld_build_staged(
+    p: Project,
+    head: Summary,
+    t: Timeline,
+    render: (ba_edit.frames.Frozen, [i32], str) -> Result<(), ba_edit.Error>,
+    progress: (u32) -> Result<(), ba_edit.Error>,
+    masters: str,
+    stage: str,
+    generation: str
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let _identity = ba_edit.codec.identity()?
+    let previous_result: Result<(Build, str, str), ba_edit.Error> = try bld_read_proof(p, head.clone(), t.clone())
+    let previous = previous_result.ok()
+    let prev_for_load = previous.clone()
+    let versions = bld_load_versions(p, move prev_for_load)
+    progress(200u32)?
+    let cut = ba_edit.Cut.resolve(p, t.clone(), render, false, mut versions)?
+    defer ba_edit.Cut.release(mut cut)
+    let pictures = cut.fingerprint()?
+    let reused: Option<(Build, bld_Dependencies)> = .None
+    match previous {
+        .Some(prior) => {
+            let attempt: Result<bld_Reuse, ba_edit.Error> = try bld_reuse(
+                p, move prior, t.clone(), pictures.clone(), cut.sources.clone(), stage.clone(), mut versions
+            )
+            match attempt {
+                .Ok(.Current { build: current_build }) => {
+                    progress(990u32)?
+                    return current_build
+                },
+                .Ok(.Staged { build: staged_build, deps: staged_deps }) => {
+                    reused = .Some((staged_build, staged_deps))
+                },
+                .Err(_) => {}
+            }
+        },
+        .None => {}
+    }
+    let pair: (Build, bld_Dependencies) = match reused {
+        .Some(x) => x,
+        .None => {
+            let compiled = bld_compile_movies(p, head.clone(), t.clone(), cut, stage.clone(), progress)?
+            progress(850u32)?
+            let (cb, cd) = compiled
+            bld_check_dependencies(p, t.clone(), cb.clone(), cd.clone(), mut versions)?
+            (cb, cd)
+        }
+    }
+    let (build, deps) = pair
+    bld_finish_build(p, t, cut, masters, stage, generation, mut build, deps, pictures, mut versions, progress)?
+    build
+}
+
+priv fn bld_build_staged_gpu(
+    p: Project,
+    head: Summary,
+    t: Timeline,
+    render: (ba_edit.frames.Frozen, [i32], str) -> Result<(), ba_edit.Error>,
+    progress: (u32) -> Result<(), ba_edit.Error>,
+    masters: str,
+    stage: str,
+    generation: str,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let _identity = ba_edit.codec.identity()?
+    let previous_result: Result<(Build, str, str), ba_edit.Error> = try bld_read_proof(p, head.clone(), t.clone())
+    let previous = previous_result.ok()
+    let prev_for_load = previous.clone()
+    let versions = bld_load_versions(p, move prev_for_load)
+    progress(200u32)?
+    let cut = ba_edit.Cut.resolve(p, t.clone(), render, false, mut versions)?
+    defer ba_edit.Cut.release(mut cut)
+    let pictures = cut.fingerprint()?
+    let reused: Option<(Build, bld_Dependencies)> = .None
+    match previous {
+        .Some(prior) => {
+            let attempt: Result<bld_Reuse, ba_edit.Error> = try bld_reuse(
+                p, move prior, t.clone(), pictures.clone(), cut.sources.clone(), stage.clone(), mut versions
+            )
+            match attempt {
+                .Ok(.Current { build: current_build }) => {
+                    progress(990u32)?
+                    return current_build
+                },
+                .Ok(.Staged { build: staged_build, deps: staged_deps }) => {
+                    reused = .Some((staged_build, staged_deps))
+                },
+                .Err(_) => {}
+            }
+        },
+        .None => {}
+    }
+    let pair: (Build, bld_Dependencies) = match reused {
+        .Some(x) => x,
+        .None => {
+            let compiled = bld_compile_movies_gpu(p, head.clone(), t.clone(), cut, stage.clone(), progress, mut gpu)?
+            progress(850u32)?
+            let (cb, cd) = compiled
+            bld_check_dependencies(p, t.clone(), cb.clone(), cd.clone(), mut versions)?
+            (cb, cd)
+        }
+    }
+    let (build, deps) = pair
+    bld_finish_build(p, t, cut, masters, stage, generation, mut build, deps, pictures, mut versions, progress)?
+    build
+}
+
+priv fn bld_build_inner(
+    p: Project,
+    expected_revision: Option<u64>,
+    render: (ba_edit.frames.Frozen, [i32], str) -> Result<(), ba_edit.Error>,
+    progress: (u32) -> Result<(), ba_edit.Error>
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let head = p.summary()?
+    let t = p.resolve(head.catalog, head.catalog.active, head.revision)?
+    if expected_revision is .Some(rev) {
+        if rev != t.revision {
+            fail ba_edit.err("REV_CONFLICT: current ${t.revision}")
+        }
+    }
+    if Timeline.end(t) == 0u32 {
+        fail ba_edit.err("empty cut")
+    }
+    progress(100u32)?
+    let masters = ba_edit.path_join(p.root.clone(), "masters")
+    std.sys.Fs.make_dir_all(masters.clone()) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let stage = ba_edit.os_mkdtemp(masters.clone(), ".build-")?
+    let stage_name = match ba_edit.path_file_name(stage.clone()) {
+        .Some(n) => n,
+        .None => fail ba_edit.err("missing stage directory name")
+    }
+    let generation = bld_generation_key(head.root.clone(), stage_name)
+    let outcome: Result<Build, ba_edit.Error> = try bld_build_staged(
+        p, head, t, render, progress, masters, stage.clone(), generation
+    )
+    bld_cleanup_stage(stage)
+    match outcome {
+        .Ok(b) => b,
+        .Err(e) => fail e
+    }
+}
+
+priv fn bld_build_inner_gpu(
+    p: Project,
+    expected_revision: Option<u64>,
+    render: (ba_edit.frames.Frozen, [i32], str) -> Result<(), ba_edit.Error>,
+    progress: (u32) -> Result<(), ba_edit.Error>,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let head = p.summary()?
+    let t = p.resolve(head.catalog, head.catalog.active, head.revision)?
+    if expected_revision is .Some(rev) {
+        if rev != t.revision {
+            fail ba_edit.err("REV_CONFLICT: current ${t.revision}")
+        }
+    }
+    if Timeline.end(t) == 0u32 {
+        fail ba_edit.err("empty cut")
+    }
+    progress(100u32)?
+    let masters = ba_edit.path_join(p.root.clone(), "masters")
+    std.sys.Fs.make_dir_all(masters.clone()) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let stage = ba_edit.os_mkdtemp(masters.clone(), ".build-")?
+    let stage_name = match ba_edit.path_file_name(stage.clone()) {
+        .Some(n) => n,
+        .None => fail ba_edit.err("missing stage directory name")
+    }
+    let generation = bld_generation_key(head.root.clone(), stage_name)
+    let outcome: Result<Build, ba_edit.Error> = try bld_build_staged_gpu(
+        p, head, t, render, progress, masters, stage.clone(), generation, mut gpu
+    )
+    bld_cleanup_stage(stage)
+    match outcome {
+        .Ok(b) => b,
+        .Err(e) => fail e
+    }
+}
+
+pub fn Project.build(p: Project, expected_revision: Option<u64>) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    bld_build_inner(
+        p,
+        expected_revision,
+        { _frozen, run, _stage => .Err(ba_edit.err("missing scene frames ${bld_frames_debug(run)}; render this take to the shared frame store")) },
+        { _ => .Ok(()) }
+    )?
+}
+
+pub fn Project.build_with_progress(
+    p: Project,
+    expected_revision: Option<u64>,
+    progress: (u32) -> Result<(), ba_edit.Error>
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    bld_build_inner(
+        p,
+        expected_revision,
+        { _frozen, run, _stage => .Err(ba_edit.err("missing scene frames ${bld_frames_debug(run)}; render this take to the shared frame store")) },
+        progress
+    )?
+}
+
+pub fn Project.build_with(
+    p: Project,
+    expected_revision: Option<u64>,
+    render: (ba_edit.frames.Frozen, [i32], str) -> Result<(), ba_edit.Error>
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    bld_build_inner(p, expected_revision, render, { _ => .Ok(()) })?
+}
+
+pub fn Project.build_with_gpu(
+    p: Project,
+    expected_revision: Option<u64>
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    if !p.gpu {
+        return Project.build(p, expected_revision)?
+    }
+    let res: Result<Build, ba_edit.Error> = try {
+        let gpu = ba_edit.compositor.GpuCompositor.new()?
+        let build_res: Result<Build, ba_edit.Error> = try bld_build_inner_gpu(
+            p,
+            expected_revision,
+            { _frozen, run, _stage => .Err(ba_edit.err("missing scene frames ${bld_frames_debug(run)}; render this take to the shared frame store")) },
+            { _ => .Ok(()) },
+            mut gpu
+        )
+        ba_edit.compositor.GpuCompositor.destroy(move gpu)
+        build_res?
+    }
+    match res {
+        .Ok(b) => b,
+        .Err(_) => Project.build(p, expected_revision)?,
+    }
+}
+
+pub fn Project.build_with_gpu_compositor(
+    p: Project,
+    expected_revision: Option<u64>,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    if !p.gpu {
+        return Project.build(p, expected_revision)?
+    }
+    bld_build_inner_gpu(
+        p,
+        expected_revision,
+        { _frozen, run, _stage => .Err(ba_edit.err("missing scene frames ${bld_frames_debug(run)}; render this take to the shared frame store")) },
+        { _ => .Ok(()) },
+        mut gpu
+    )?
+}
+
+pub fn Project.build_gpu(
+    p: Project,
+    expected_revision: Option<u64>
+) -> Build needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    Project.build_with_gpu(p, expected_revision)?
+}
+
+// ---- Published verification and QA review ----
+
+pub fn Project.meter_master(p: Project, t: Timeline) -> Vec<f32> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let head = p.summary()?
+    if head.revision != t.revision {
+        fail ba_edit.err("REV_CONFLICT: current ${head.revision}")
+    }
+    let calibration = ba_edit.master.Calibration.default()
+    let pointer = ba_edit.path_join(ba_edit.path_join(p.root.clone(), "masters"), "current.json")
+    let exists = bld_fs_exists(pointer.clone())?
+    let cal = calibration
+    if exists {
+        let bytes = p.read_local(pointer, bld_current_limit)?
+        let current = bld_current_from_json(ba_edit.j_parse_bytes(bytes.view_of())?)?
+        if current.revision == t.revision {
+            let (proof_build, _proof_dir, _proof_hash) = bld_proof_for(p, head.clone(), t.clone(), current)?
+            cal = proof_build.sound.calibration
+        }
+    }
+    ba_edit.sound.master_pcm(p, t, cal)?
+}
+
+priv fn bld_published(p: Project, rev: Option<u64>) -> (Timeline, Build, str) needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let head = p.summary()?
+    let t = p.resolve(head.catalog, head.catalog.active.clone(), head.revision)?
+    if rev is .Some(r) {
+        if r != t.revision {
+            fail ba_edit.err("REV_CONFLICT: build the current revision first")
+        }
+    }
+    let (b, dir, _proof) = bld_read_proof(p, head, t.clone())?
+    let mi: u64 = 0u64
+    while mi < b.movies.len() {
+        let m = b.movies[mi].clone()
+        let hash = ba_edit.os_file_sha256(ba_edit.path_join(dir, m.file.clone()))?
+        if hash != m.sha256 {
+            fail ba_edit.err("changed master: ${m.file}")
+        }
+        mi += 1u64
+    }
+    (t, b, dir)
+}
+
+pub fn Project.audio_source(p: Project, rev: Option<u64>) -> AudioSource needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let (t, b, _dir) = bld_published(p, rev)?
+    AudioSource {
+        revision: t.revision,
+        samples: b.sound.samples,
+        root: p.state.clone(),
+        proof: b.sound.clone()
+    }
+}
+
+pub fn Project.verify(p: Project, rev: Option<u64>) -> Build needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let report = p.source_report()?
+    let warnings_ok = match ba_edit.j_get(report.clone(), "source_warnings") {
+        .Some(w) => bld_empty_array(w),
+        .None => false
+    }
+    if !warnings_ok {
+        fail ba_edit.err("stale dependencies: ${ba_edit.j_encode(report)}")
+    }
+    let (t, b, dir) = bld_published(p, rev)?
+    let fp = ba_edit.Stack.resolve(p, t.clone())?.fingerprint()
+    if !bld_opt_str_eq(fp, b.overlay_hash) {
+        fail ba_edit.err("overlay media changed; rebuild the master")
+    }
+    let samples = bld_i64_to_u64(Timeline.samples(t)?)?
+    let first_movie = b.movies[0].clone()
+    let first_decoded = bld_decode_movie(
+        t.clone(),
+        ba_edit.path_join(dir.clone(), first_movie.file.clone()),
+        first_movie.profile,
+        first_movie.segments.view_of(),
+        samples
+    )?
+    let sound = ba_edit.sound.render(p, t.clone(), b.sound.calibration)?
+    if !(bld_str_vec_eq(sound.proof.blocks.view_of(), b.sound.blocks.view_of())
+        && sound.proof.aac == b.sound.aac) {
+        fail ba_edit.err("mix drift")
+    }
+    b.sound = sound.proof.clone()
+    let settings = ba_edit.Mastering.to_master(t.mastering)
+    let (qa_first, pcm_first) = first_decoded
+    let qa0 = bld_aligned(qa_first, pcm_first.view_of(), sound.pcm.view_of())?
+    let cal0 = b.sound.calibration
+    if ba_edit.master.Calibration.adjust(mut cal0, qa0.decoded_sound, settings)? {
+        fail ba_edit.err("decoded AAC misses mastering targets")
+    }
+    b.movies[0].qa = qa0
+    let mi: u64 = 1u64
+    while mi < b.movies.len() {
+        let m = b.movies[mi].clone()
+        let decoded = bld_decode_movie(
+            t,
+            ba_edit.path_join(dir, m.file.clone()),
+            m.profile,
+            m.segments.view_of(),
+            samples
+        )?
+        let (qa_dec_i, pcm_dec_i) = decoded
+        let qa = bld_aligned(qa_dec_i, pcm_dec_i.view_of(), sound.pcm.view_of())?
+        let cal = b.sound.calibration
+        if ba_edit.master.Calibration.adjust(mut cal, qa.decoded_sound, settings)? {
+            fail ba_edit.err("decoded AAC misses mastering targets")
+        }
+        b.movies[mi].qa = qa
+        mi += 1u64
+    }
+    b.beats = bld_beats(t)?
+    b
+}
+
+priv fn bld_thumbnails(
+    t: Timeline,
+    m: Movie,
+    dir: str,
+    wanted: Set<u32>
+) -> Map<u32, ba_imaging.RgbImage> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let v = m.profile.video(t)
+    let out = Map.new<u32, ba_imaging.RgbImage>()
+    let samples = bld_i64_to_u64(Timeline.samples(t)?)?
+    ba_edit.codec.decode_selected(
+        ba_edit.path_join(dir, m.file.clone()),
+        v,
+        Timeline.end(t),
+        samples,
+        { i => wanted.contains(i) },
+        { i, planes => {
+            let r: Result<(), ba_edit.Error> = try {
+                let rgb = ba_edit.color.to_rgb(v.size, planes, v.hdr)?
+                out.insert(i, thumbnail(rgb))
+                ()
+            }
+            r
+        } }
+    )?
+    out
+}
+
+pub fn Project.sheet(p: Project, rev: Option<u64>) -> Sheet needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let (t, b, dir) = bld_published(p, rev)?
+    let end = Timeline.end(t)
+    let beat_frames = Vec.new<u32>()
+    let bi: u64 = 0u64
+    while bi < b.beats.len() {
+        let f = b.beats[bi].frame
+        if f >= 0i64 && f <= std.u32.MAX.to_i64() {
+            let frame = f.to_u32()
+            if frame < end {
+                beat_frames.push(frame)
+            }
+        }
+        bi += 1u64
+    }
+    let wanted = Set.new<u32>()
+    let overview = ba_edit.evidence.sampled(end)
+    let oi: u64 = 0u64
+    while oi < overview.len() {
+        wanted.insert(overview[oi])
+        oi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < b.cuts.len() {
+        let seam = ba_edit.evidence.seam(b.cuts[ci], end)
+        let si: u64 = 0u64
+        while si < seam.len() {
+            wanted.insert(seam[si])
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    let bfi: u64 = 0u64
+    while bfi < beat_frames.len() {
+        let bf = ba_edit.evidence.beat_frames(beat_frames[bfi], end)
+        let si: u64 = 0u64
+        while si < bf.len() {
+            wanted.insert(bf[si])
+            si += 1u64
+        }
+        bfi += 1u64
+    }
+    let frames = bld_thumbnails(t.clone(), b.movies[0].clone(), dir.clone(), wanted)?
+    let directory = ba_edit.path_join(
+        ba_edit.path_join(
+            ba_edit.path_join(p.state.clone(), "review"),
+            b.generation.clone()
+        ),
+        "sheets"
+    )
+    let sheets = ba_edit.evidence.sheets(
+        directory.clone(),
+        end,
+        b.cuts.view_of(),
+        beat_frames.view_of(),
+        { i => match frames.lookup(i) {
+            .Some(img) => .Ok(img),
+            .None => .Err(ba_edit.err("missing thumbnail"))
+        } }
+    )?
+    bld_write_json(
+        ba_edit.path_join(directory.clone(), "sheets.json"),
+        ba_edit.evidence.Sheets.to_json(sheets)
+    )?
+    Sheet {
+        revision: t.revision,
+        generation: b.generation.clone(),
+        directory: directory,
+        sheets: sheets
+    }
+}
+
+pub fn Project.media_index(p: Project, rev: Option<u64>, step: u32) -> MediaIndex needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    if step == 0u32 {
+        fail ba_edit.err("thumbnail stride must be positive")
+    }
+    let (t, b, dir) = bld_published(p, rev)?
+    let chosen: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < b.movies.len() {
+        if b.movies[mi].profile == Profile.Phone {
+            chosen = mi
+            break
+        }
+        mi += 1u64
+    }
+    let m = b.movies[chosen]
+    let directory = ba_edit.path_join(
+        ba_edit.path_join(
+            ba_edit.path_join(p.state.clone(), "review"),
+            b.generation.clone()
+        ),
+        "index-${step}"
+    )
+    ba_edit.os_create_dir_all(directory.clone())?
+    let atlas = ba_edit.evidence.Atlas.new(directory.clone(), step)
+    let v = m.profile.video(t)
+    let samples = bld_i64_to_u64(Timeline.samples(t)?)?
+    ba_edit.codec.decode_selected(
+        ba_edit.path_join(dir.clone(), m.file.clone()),
+        v,
+        Timeline.end(t),
+        samples,
+        { i => i % step == 0u32 },
+        { i, planes => {
+            let r: Result<(), ba_edit.Error> = try {
+                let rgb = ba_edit.color.to_rgb(v.size, planes, v.hdr)?
+                atlas.push(i, move rgb)?
+                ()
+            }
+            r
+        } }
+    )?
+    let thumbnail_pages = atlas.finish()?
+    let sound = ba_edit.sound.render(p, t.clone(), b.sound.calibration)?
+    let peak_levels = ba_edit.evidence.peaks(sound.pcm.view_of())?
+    let movie_path = ba_edit.path_join(dir.clone(), m.file.clone())
+    let result = MediaIndex {
+        revision: t.revision,
+        generation: b.generation.clone(),
+        media_id: m.blake3.clone(),
+        movie: bld_strip_prefix(p.root.clone(), movie_path)?,
+        timing: m.qa.timing.clone(),
+        thumbnail_pages: thumbnail_pages,
+        peak_levels: peak_levels,
+        directory: bld_strip_prefix(p.root.clone(), directory.clone())?
+    }
+    bld_write_json(
+        ba_edit.path_join(directory.clone(), "index.json"),
+        MediaIndex.to_json(result.clone())
+    )?
+    result
+}

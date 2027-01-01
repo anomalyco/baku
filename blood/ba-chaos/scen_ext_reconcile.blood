@@ -1,0 +1,1166 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Faithful port of crates/ba-chaos/src/scenarios/ext_reconcile.rs:
+// G7 portable cross-ABI/source-bundle extension round-trip and G8
+// null-id wedged cloud reservation reconcile, plus the cloud farm ledger
+// codec and PNG pattern helpers used by unit tests.
+
+priv const er_UNBOUNDED_RESERVE_HORIZON_S: u64 = 3600u64
+priv const er_STOP_ALLOWANCE_S: u64 = 120u64
+priv const er_MAX_BYTES: u64 = 1024u64 * 1024u64
+priv const er_ANCHOR_CONTEXT: str = "Baku cloud farm ledger anchor v1"
+priv const er_ANCHOR_LEN: u64 = 57u64
+priv const er_ANCHOR_BODY_LEN: u64 = 25u64
+
+pub const EXT_ID: str = "baku.chaos_portable"
+pub const EXT_LIB: str = "chaos_portable"
+pub const EXPECTED_PING: i32 = 137i32
+
+@derive(Copy)
+pub struct Limits {
+    pub max_instances: u32
+    pub max_hourly_micro: u64
+    pub max_total_micro: u64
+    pub idle_shutdown_s: u64
+    pub max_lifetime_s: u64
+}
+
+pub struct Request {
+    pub session: str
+    pub preset: str
+    pub rate_micro: u64
+    pub count: u32
+    pub keep_warm_s: u64
+    pub now: u64
+    pub max_usd_micro: Option<u64>
+}
+
+pub struct Instance {
+    pub tag: str
+    pub invite: str
+    pub id: Option<str>
+    pub observed_live: bool
+    pub recovered: bool
+    pub preset: str
+    pub session: str
+    pub image: str
+    pub rate_micro: u64
+    pub actual_rate_micro: Option<u64>
+    pub started_at: u64
+    pub last_active: u64
+    pub keep_warm_s: u64
+    pub keep_warm_until: u64
+    pub expires_at: u64
+    pub retiring: bool
+    pub reserved_micro: u64
+}
+
+pub struct Ledger {
+    pub provider_id: str
+    pub spent_micro: u64
+    pub instances: Vec<Instance>
+    pub updated_at: u64
+}
+
+pub struct Store {
+    pub ledger: Ledger
+    pub directory: str
+    pub provider: str
+    pub provider_id: str
+    pub revision: Option<[u8; 32]>
+    pub lock_fd: i64
+}
+
+priv fn er_invalid(message: str) -> ChaosError {
+    ChaosError { message: message.clone(), io_kind: .Other }
+}
+
+priv fn er_corrupt() -> ChaosError {
+    ChaosError { message: "invalid cloud farm ledger", io_kind: .Other }
+}
+
+priv fn er_overflow() -> ChaosError {
+    er_invalid("cloud reservation arithmetic overflow")
+}
+
+priv fn er_usd(micro: u64) -> str {
+    let out = r#"$"#
+    out.push("${micro / 1_000_000u64}")
+    out.push(".")
+    out.push(fmt_u64_pad(micro % 1_000_000u64, 6u64))
+    out
+}
+
+priv fn er_over_budget(reason: str, requested: u64, cap: u64) -> ChaosError {
+    er_invalid("${reason}: ${er_usd(requested)} required, ${er_usd(cap)} available")
+}
+
+priv fn er_is_hex(value: str, digits: u64) -> bool {
+    if value.len() != digits {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        if !str_is_ascii_lower_hex(value.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn er_valid_session_id(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 {
+        return false
+    }
+    let first = s.byte(0u64)
+    if !str_is_ascii_alnum(first) {
+        return false
+    }
+    let i = 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !(str_is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn er_has_control(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 31u8 || b == 127u8 {
+            return true
+        }
+        if b == 194u8 && i + 1u64 < s.len() {
+            let b2 = s.byte(i + 1u64)
+            if b2 >= 128u8 && b2 <= 159u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn er_random_invite_hex() -> str needs { ChaosOs } fails { ChaosError } {
+    os_random_hex(16u64)?
+}
+
+priv fn er_random_hex(digits: u64) -> str needs { ChaosOs } fails { ChaosError } {
+    let full = er_random_invite_hex()?
+    full[0u64..digits].clone()
+}
+
+priv fn er_charge(rate: u64, seconds: u64) -> u64 fails { ChaosError } {
+    let sec_q = seconds / 60u64
+    let sec_r = seconds % 60u64
+    let minutes = sec_q + if sec_r != 0u64 { 1u64 } else { 0u64 } + er_STOP_ALLOWANCE_S / 60u64
+    let q = rate / 60u64
+    let r = rate % 60u64
+    let qm: u64 = try {
+        q.checked_mul(minutes)?
+    } catch {
+        std.Overflow { .. } => fail er_overflow()
+    }
+    let rm: u64 = try {
+        r.checked_mul(minutes)?
+    } catch {
+        std.Overflow { .. } => fail er_overflow()
+    }
+    let extra = rm / 60u64 + if rm % 60u64 != 0u64 { 1u64 } else { 0u64 }
+    try {
+        qm.checked_add(extra)?
+    } catch {
+        std.Overflow { .. } => fail er_overflow()
+    }
+}
+
+priv fn er_checksum(provider: str, payload: [u8]) -> [u8; 32] {
+    let hasher = std.hash.Blake3.derive_key("Baku cloud farm ledger v1")
+    let pb = std.bytes.of_str(provider)
+    hasher.update(pb.view_of())
+    let zero: [u8; 1] = [0u8]
+    hasher.update(zero)
+    hasher.update(payload)
+    hasher.finish()
+}
+
+priv fn er_deny_unknown(v: std.json.Value, allowed: [str]) fails { ChaosError } {
+    for k in j_keys(v) {
+        let ok = false
+        let i = 0u64
+        while i < allowed.len() {
+            if allowed[i] == k {
+                ok = true
+            }
+            i = i + 1u64
+        }
+        if !ok {
+            fail er_corrupt()
+        }
+    }
+}
+
+priv fn er_req_str(v: std.json.Value, k: str) -> str fails { ChaosError } {
+    if j_get(v, k) is .Some(x) {
+        if x.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail er_corrupt()
+}
+
+priv fn er_req_u64(v: std.json.Value, k: str) -> u64 fails { ChaosError } {
+    if j_get(v, k) is .Some(x) {
+        if x.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    fail er_corrupt()
+}
+
+priv fn er_req_bool(v: std.json.Value, k: str) -> bool fails { ChaosError } {
+    if j_get(v, k) is .Some(x) {
+        if x.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fail er_corrupt()
+}
+
+priv fn er_opt_bool_default(v: std.json.Value, k: str, fallback: bool) -> bool fails { ChaosError } {
+    if j_get(v, k) is .Some(x) {
+        if x.as_bool() is .Some(b) {
+            return b
+        }
+        fail er_corrupt()
+    }
+    fallback
+}
+
+priv fn er_instance_from_json(v: std.json.Value) -> Instance fails { ChaosError } {
+    if !v.is_object() {
+        fail er_corrupt()
+    }
+    er_deny_unknown(v, [
+        "tag", "invite", "id", "observed_live", "recovered", "preset", "session",
+        "image", "rate_micro", "actual_rate_micro", "started_at", "last_active",
+        "keep_warm_s", "keep_warm_until", "expires_at", "retiring", "reserved_micro"
+    ])?
+    let tag = er_req_str(v, "tag")?
+    let invite = er_req_str(v, "invite")?
+    let id: Option<str> = .None
+    if j_get(v, "id") is .Some(x) {
+        if !x.is_null() {
+            if x.as_str() is .Some(s) {
+                id = .Some(s)
+            } else {
+                fail er_corrupt()
+            }
+        }
+    }
+    let observed_live = er_opt_bool_default(v, "observed_live", false)?
+    let recovered = er_opt_bool_default(v, "recovered", false)?
+    let preset = er_req_str(v, "preset")?
+    let session = er_req_str(v, "session")?
+    let image: str = ""
+    if j_get(v, "image") is .Some(x) {
+        if x.as_str() is .Some(s) {
+            image = s
+        } else {
+            fail er_corrupt()
+        }
+    }
+    let rate_micro = er_req_u64(v, "rate_micro")?
+    let actual_rate_micro: Option<u64> = .None
+    if j_get(v, "actual_rate_micro") is .Some(x) {
+        if !x.is_null() {
+            if x.as_u64() is .Some(n) {
+                actual_rate_micro = .Some(n)
+            } else {
+                fail er_corrupt()
+            }
+        }
+    }
+    let started_at = er_req_u64(v, "started_at")?
+    let last_active = er_req_u64(v, "last_active")?
+    let keep_warm_s = er_req_u64(v, "keep_warm_s")?
+    let keep_warm_until = er_req_u64(v, "keep_warm_until")?
+    let expires_at = er_req_u64(v, "expires_at")?
+    let retiring = er_req_bool(v, "retiring")?
+    let reserved_micro = er_req_u64(v, "reserved_micro")?
+    Instance {
+        tag: tag,
+        invite: invite,
+        id: id,
+        observed_live: observed_live,
+        recovered: recovered,
+        preset: preset,
+        session: session,
+        image: image,
+        rate_micro: rate_micro,
+        actual_rate_micro: actual_rate_micro,
+        started_at: started_at,
+        last_active: last_active,
+        keep_warm_s: keep_warm_s,
+        keep_warm_until: keep_warm_until,
+        expires_at: expires_at,
+        retiring: retiring,
+        reserved_micro: reserved_micro,
+    }
+}
+
+priv fn er_ledger_from_json(v: std.json.Value) -> Ledger fails { ChaosError } {
+    if !v.is_object() {
+        fail er_corrupt()
+    }
+    er_deny_unknown(v, ["provider_id", "spent_micro", "instances", "updated_at"])?
+    let provider_id = er_req_str(v, "provider_id")?
+    let spent_micro = er_req_u64(v, "spent_micro")?
+    let updated_at = er_req_u64(v, "updated_at")?
+    let inst_val = match j_get(v, "instances") {
+        .Some(x) => x,
+        .None => { fail er_corrupt() }
+    }
+    if !inst_val.is_array() {
+        fail er_corrupt()
+    }
+    let instances = Vec.new<Instance>()
+    for item in j_arr_items(inst_val) {
+        instances.push(er_instance_from_json(item)?)
+    }
+    Ledger {
+        provider_id: provider_id,
+        spent_micro: spent_micro,
+        instances: instances,
+        updated_at: updated_at,
+    }
+}
+
+priv fn er_instance_to_json(row: Instance) -> std.json.Value {
+    let o = j_obj()
+    j_set(mut o, "tag", j_str(row.tag))
+    j_set(mut o, "invite", j_str(row.invite))
+    if row.id is .Some(id) {
+        j_set(mut o, "id", j_str(id))
+    } else {
+        j_set(mut o, "id", j_null())
+    }
+    j_set(mut o, "observed_live", j_bool(row.observed_live))
+    j_set(mut o, "recovered", j_bool(row.recovered))
+    j_set(mut o, "preset", j_str(row.preset))
+    j_set(mut o, "session", j_str(row.session))
+    if row.image.len() > 0u64 {
+        j_set(mut o, "image", j_str(row.image))
+    }
+    j_set(mut o, "rate_micro", j_u64(row.rate_micro))
+    if row.actual_rate_micro is .Some(rate) {
+        j_set(mut o, "actual_rate_micro", j_u64(rate))
+    }
+    j_set(mut o, "started_at", j_u64(row.started_at))
+    j_set(mut o, "last_active", j_u64(row.last_active))
+    j_set(mut o, "keep_warm_s", j_u64(row.keep_warm_s))
+    j_set(mut o, "keep_warm_until", j_u64(row.keep_warm_until))
+    j_set(mut o, "expires_at", j_u64(row.expires_at))
+    j_set(mut o, "retiring", j_bool(row.retiring))
+    j_set(mut o, "reserved_micro", j_u64(row.reserved_micro))
+    o
+}
+
+priv fn er_ledger_to_json(l: Ledger) -> std.json.Value {
+    let o = j_obj()
+    j_set(mut o, "provider_id", j_str(l.provider_id))
+    j_set(mut o, "spent_micro", j_u64(l.spent_micro))
+    let insts = j_arr()
+    for row in l.instances {
+        j_push(mut insts, er_instance_to_json(row))
+    }
+    j_set(mut o, "instances", insts)
+    j_set(mut o, "updated_at", j_u64(l.updated_at))
+    o
+}
+
+priv fn er_opt_digest_eq(a: Option<[u8; 32]>, b: Option<[u8; 32]>) -> bool {
+    match a {
+        .None => {
+            match b {
+                .None => return true
+                .Some(_) => return false
+            }
+        }
+        .Some(x) => {
+            match b {
+                .None => return false
+                .Some(y) => {
+                    let i = 0u64
+                    while i < 32u64 {
+                        if x[i] != y[i] {
+                            return false
+                        }
+                        i = i + 1u64
+                    }
+                    return true
+                }
+            }
+        }
+    }
+}
+
+priv fn er_load(path: str, provider: str) -> Option<(Ledger, [u8; 32])>
+    needs { std.sys.Fs }
+    fails { ChaosError } {
+    if !fs_exists(path) {
+        return .None
+    }
+    let data = fs_read(path)?
+    if data.len() < 32u64 || data.len() > er_MAX_BYTES {
+        fail er_corrupt()
+    }
+    let payload_len = data.len() - 32u64
+    let dv = data.view_of()
+    let payload = dv[0u64..payload_len]
+    let stored = dv[payload_len..data.len()]
+    let digest = er_checksum(provider, payload)
+    let i = 0u64
+    while i < 32u64 {
+        if digest[i] != stored[i] {
+            fail er_corrupt()
+        }
+        i = i + 1u64
+    }
+    let payload_val = try {
+        j_parse_bytes(payload)?
+    } catch {
+        ChaosError { .. } => fail er_corrupt()
+    }
+    let ledger = er_ledger_from_json(payload_val)?
+    Ledger.validate(ledger)?
+    .Some((ledger, digest))
+}
+
+pub fn Ledger.validate(l: Ledger) fails { ChaosError } {
+    if !er_is_hex(l.provider_id, 12u64) {
+        fail er_corrupt()
+    }
+    let prefix = "ba-${l.provider_id}-"
+    let tags = Vec.new<str>()
+    let invites = Vec.new<str>()
+    let ids = Vec.new<str>()
+    for row in l.instances {
+        let lifetime_bad = false
+        if row.expires_at == 0u64 {
+            if row.rate_micro == 0u64 {
+                lifetime_bad = true
+            } else {
+                let warm = if row.keep_warm_s > 1u64 { row.keep_warm_s } else { 1u64 }
+                let need = er_charge(row.rate_micro, warm)?
+                if row.reserved_micro < need {
+                    lifetime_bad = true
+                }
+            }
+        } else {
+            if row.expires_at < row.started_at {
+                fail er_corrupt()
+            }
+            let lifetime = row.expires_at - row.started_at
+            if lifetime == 0u64 || row.rate_micro == 0u64 {
+                lifetime_bad = true
+            } else {
+                if er_charge(row.rate_micro, lifetime)? != row.reserved_micro {
+                    lifetime_bad = true
+                }
+                if row.keep_warm_s > lifetime {
+                    lifetime_bad = true
+                }
+            }
+        }
+        let tag_ok = false
+        if std.text.starts_with(row.tag, prefix) {
+            let rest = row.tag[prefix.len()..row.tag.len()].clone()
+            if er_is_hex(rest, 16u64) {
+                tag_ok = true
+            }
+        }
+        let tag_dup = false
+        let ti = 0u64
+        while ti < tags.len() {
+            if tags[ti] == row.tag {
+                tag_dup = true
+            }
+            ti = ti + 1u64
+        }
+        let invite_dup = false
+        let ii = 0u64
+        while ii < invites.len() {
+            if invites[ii] == row.invite {
+                invite_dup = true
+            }
+            ii = ii + 1u64
+        }
+        let bad = lifetime_bad
+            || row.started_at > l.updated_at
+            || row.last_active < row.started_at
+            || row.keep_warm_until < row.started_at
+            || !er_valid_session_id(row.session)
+            || !er_valid_session_id(row.preset)
+            || row.image.len() > 512u64
+            || er_has_control(row.image)
+            || !tag_ok
+            || tag_dup
+            || !er_is_hex(row.invite, 32u64)
+            || invite_dup
+        if bad {
+            fail er_corrupt()
+        }
+        tags.push(row.tag.clone())
+        invites.push(row.invite.clone())
+        if row.id is .Some(id) {
+            let id_dup = false
+            let id_i = 0u64
+            while id_i < ids.len() {
+                if ids[id_i] == id {
+                    id_dup = true
+                }
+                id_i = id_i + 1u64
+            }
+            if id.len() == 0u64 || id.len() > 256u64 || er_has_control(id) || id_dup {
+                fail er_corrupt()
+            }
+            ids.push(id.clone())
+        }
+    }
+}
+
+pub fn Ledger.check_clock(l: Ledger, now: u64) fails { ChaosError } {
+    let regressed = now < l.updated_at
+    if !regressed {
+        for row in l.instances {
+            if now < row.last_active {
+                regressed = true
+            }
+        }
+    }
+    if regressed {
+        fail er_invalid("cloud ledger clock regressed")
+    }
+}
+
+pub fn Ledger.plan(l: Ledger, limits: Limits, request: Request) -> u64 fails { ChaosError } {
+    Ledger.validate(l)?
+    Ledger.check_clock(l, request.now)?
+    if limits.max_instances == 0u32
+        || limits.max_hourly_micro == 0u64
+        || limits.max_total_micro == 0u64
+        || limits.idle_shutdown_s == 0u64
+        || (limits.max_lifetime_s != 0u64 && limits.idle_shutdown_s > limits.max_lifetime_s)
+        || request.keep_warm_s > limits.idle_shutdown_s
+        || request.rate_micro == 0u64
+        || !er_valid_session_id(request.session)
+        || !er_valid_session_id(request.preset) {
+        fail er_invalid("invalid cloud limits or reservation")
+    }
+    if request.count != 0u32 && limits.max_lifetime_s != 0u64 {
+        if request.now > std.u64.MAX - limits.max_lifetime_s {
+            fail er_overflow()
+        }
+    }
+    if l.instances.len() > std.u32.MAX.to_u64() {
+        fail er_overflow()
+    }
+    let existing = l.instances.len().to_u32()
+    let added_count: u32 = try {
+        existing.checked_add(request.count)?
+    } catch {
+        std.Overflow { .. } => fail er_overflow()
+    }
+    if added_count > limits.max_instances {
+        fail er_invalid("cloud instance limit exceeded")
+    }
+    let count = request.count.to_u64()
+    let reserve_s = if limits.max_lifetime_s == 0u64 {
+        let horizon = if limits.idle_shutdown_s > er_UNBOUNDED_RESERVE_HORIZON_S {
+            limits.idle_shutdown_s
+        } else {
+            er_UNBOUNDED_RESERVE_HORIZON_S
+        }
+        horizon
+    } else {
+        limits.max_lifetime_s
+    }
+    let unit_micro = er_charge(request.rate_micro, reserve_s)?
+    let additional_micro: u64 = try {
+        unit_micro.checked_mul(count)?
+    } catch {
+        std.Overflow { .. } => fail er_overflow()
+    }
+    let hourly_micro: u64 = try {
+        request.rate_micro.checked_mul(count)?
+    } catch {
+        std.Overflow { .. } => fail er_overflow()
+    }
+    let total_micro: u64 = try {
+        l.spent_micro.checked_add(additional_micro)?
+    } catch {
+        std.Overflow { .. } => fail er_overflow()
+    }
+    for row in l.instances {
+        hourly_micro = try {
+            hourly_micro.checked_add(row.rate_micro)?
+        } catch {
+            std.Overflow { .. } => fail er_overflow()
+        }
+        total_micro = try {
+            total_micro.checked_add(row.reserved_micro)?
+        } catch {
+            std.Overflow { .. } => fail er_overflow()
+        }
+    }
+    if hourly_micro > limits.max_hourly_micro {
+        fail er_over_budget("cloud hourly spend limit exceeded", hourly_micro, limits.max_hourly_micro)
+    }
+    if total_micro > limits.max_total_micro {
+        fail er_over_budget("cloud cumulative spend limit exceeded", total_micro, limits.max_total_micro)
+    }
+    if request.max_usd_micro is .Some(cap) {
+        if additional_micro > cap {
+            fail er_over_budget("cloud reservation exceeds --max-usd", additional_micro, cap)
+        }
+    }
+    unit_micro
+}
+
+pub fn Ledger.reserve(mut l: Ledger, limits: Limits, request: Request, invite: str) -> str
+    needs { ChaosOs }
+    fails { ChaosError } {
+    let dup_invite = false
+    for row in l.instances {
+        if row.invite == invite {
+            dup_invite = true
+        }
+    }
+    if request.count != 1u32 || !er_is_hex(invite, 32u64) || dup_invite {
+        fail er_invalid("expected one machine with a fresh invite ID")
+    }
+    let unit_micro = Ledger.plan(l, limits, request)?
+    let suffix = er_random_hex(16u64)?
+    let tag = "ba-${l.provider_id}-${suffix}"
+    let dup_tag = false
+    for row in l.instances {
+        if row.tag == tag {
+            dup_tag = true
+        }
+    }
+    if dup_tag {
+        fail er_invalid("cloud launch tag collision")
+    }
+    let expires_at = if limits.max_lifetime_s == 0u64 {
+        0u64
+    } else {
+        request.now + limits.max_lifetime_s
+    }
+    l.instances.push(Instance {
+        tag: tag.clone(),
+        invite: invite.clone(),
+        id: .None,
+        observed_live: false,
+        recovered: false,
+        preset: request.preset.clone(),
+        session: request.session.clone(),
+        image: "",
+        rate_micro: request.rate_micro,
+        actual_rate_micro: .None,
+        started_at: request.now,
+        last_active: request.now,
+        keep_warm_s: request.keep_warm_s,
+        keep_warm_until: request.now.saturating_add(request.keep_warm_s),
+        expires_at: expires_at,
+        retiring: false,
+        reserved_micro: unit_micro,
+    })
+    l.updated_at = request.now
+    tag
+}
+
+priv fn er_anchor_checksum(provider: str, body: [u8]) -> [u8; 32] {
+    let hasher = std.hash.Blake3.derive_key(er_ANCHOR_CONTEXT)
+    let pb = std.bytes.of_str(provider)
+    hasher.update(pb.view_of())
+    let zero: [u8; 1] = [0u8]
+    hasher.update(zero)
+    hasher.update(body)
+    hasher.finish()
+}
+
+priv fn er_anchor_write(cloud_dir: str, provider: str, provider_id: str, min_spent_micro: u64)
+    needs { ChaosOs, std.sys.Fs }
+    fails { ChaosError } {
+    if !er_is_hex(provider_id, 12u64) {
+        fail er_corrupt()
+    }
+    let body = Vec.with_capacity<u8>(er_ANCHOR_BODY_LEN)
+    body.push_str("BLDA")
+    body.push_byte(1u8)
+    body.push_str(provider_id)
+    body.push_u64_le(min_spent_micro)
+    let digest = er_anchor_checksum(provider, body.view_of())
+    body.push_bytes(digest)
+    fs_write_atomic_private(path_join(cloud_dir, ".anchor-${provider}.bin"), body.view_of())?
+}
+
+priv fn er_anchor_read(cloud_dir: str, provider: str) -> Option<u64>
+    needs { ChaosOs, std.sys.Fs }
+    fails { ChaosError } {
+    let path = path_join(cloud_dir, ".anchor-${provider}.bin")
+    if !fs_exists(path.clone()) {
+        return .None
+    }
+    let data = fs_read(path)?
+    if data.len() != er_ANCHOR_LEN {
+        fail er_corrupt()
+    }
+    let body = data[0u64..er_ANCHOR_BODY_LEN].to_vec()
+    let digest = er_anchor_checksum(provider, body.view_of())
+    let dv = data.view_of()
+    let stored = dv[er_ANCHOR_BODY_LEN..data.len()]
+    let i = 0u64
+    while i < 32u64 {
+        if digest[i] != stored[i] {
+            fail er_corrupt()
+        }
+        i = i + 1u64
+    }
+    let bv = body.view_of()
+    if bv[0u64] != 66u8 || bv[1u64] != 76u8 || bv[2u64] != 68u8 || bv[3u64] != 65u8 || bv[4u64] != 1u8 {
+        fail er_corrupt()
+    }
+    let pid = std.text.from_utf8_lossy(bv[5u64..17u64])
+    if !er_is_hex(pid, 12u64) {
+        fail er_corrupt()
+    }
+    let min_spent = std.bytes.load_u64_le(dv, 17u64)
+    .Some(min_spent)
+}
+
+pub fn Store.open(base: str, provider: str) -> Store
+    needs { ChaosOs, std.sys.Fs }
+    fails { ChaosError } {
+    if provider.len() < 1u64 || provider.len() > 64u64 {
+        fail er_invalid("invalid cloud provider name")
+    }
+    let pi = 0u64
+    while pi < provider.len() {
+        let b = provider.byte(pi)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if !ok {
+            fail er_invalid("invalid cloud provider name")
+        }
+        pi = pi + 1u64
+    }
+    let directory = path_join2(base, "farm", "cloud")
+    fs_mkdir_all(directory)?
+    let lock_path = path_join(directory.clone(), "ledger-${provider}.lock")
+    let lock_fd = os_flock_acquire(lock_path)?
+    try {
+        let path = path_join(directory.clone(), "ledger-${provider}.bin")
+        let loaded = er_load(path, provider)?
+        let ledger: Ledger = Ledger {
+            provider_id: "",
+            spent_micro: 0u64,
+            instances: Vec.new<Instance>(),
+            updated_at: 0u64,
+        }
+        let revision: Option<[u8; 32]> = .None
+        match loaded {
+            .Some(pair) => {
+                ledger = pair.0
+                revision = .Some(pair.1)
+            }
+            .None => {
+                let anchor = er_anchor_read(directory, provider)?
+                if anchor is .Some(_) {
+                    fail er_invalid("cloud ledger for provider '${provider}' was deleted; refusing to reset accumulated spend")
+                }
+                ledger = Ledger {
+                    provider_id: er_random_hex(12u64)?,
+                    spent_micro: 0u64,
+                    instances: Vec.new<Instance>(),
+                    updated_at: 0u64,
+                }
+            }
+        }
+        let provider_id = ledger.provider_id.clone()
+        Store {
+            ledger: ledger,
+            directory: directory,
+            provider: provider.clone(),
+            provider_id: provider_id,
+            revision: revision,
+            lock_fd: lock_fd,
+        }
+    } catch {
+        e => {
+            os_flock_release(lock_fd)
+            fail e
+        }
+    }
+}
+
+pub fn Store.directory(s: Store) -> str {
+    s.directory.clone()
+}
+
+pub fn Store.close(mut s: Store) needs { ChaosOs } {
+    if s.lock_fd >= 0i64 {
+        os_flock_release(s.lock_fd)
+        s.lock_fd = -1i64
+    }
+}
+
+pub fn Store.save(mut s: Store) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    Ledger.validate(s.ledger)?
+    let path = path_join(s.directory, "ledger-${s.provider}.bin")
+    let previous = er_load(path, s.provider)?
+    let bad = false
+    let prev_digest: Option<[u8; 32]> = match previous {
+        .Some(pair) => .Some(pair.1),
+        .None => .None
+    }
+    if !er_opt_digest_eq(prev_digest, s.revision) {
+        bad = true
+    }
+    if s.ledger.provider_id != s.provider_id {
+        bad = true
+    }
+    if previous is .Some(pair) {
+        if s.ledger.spent_micro < pair.0.spent_micro || s.ledger.updated_at < pair.0.updated_at {
+            bad = true
+        }
+    }
+    if bad {
+        fail er_corrupt()
+    }
+    let val = er_ledger_to_json(s.ledger)
+    let payload_str = j_encode(val)
+    let payload = std.bytes.of_str(payload_str)
+    if payload.len() > er_MAX_BYTES - 32u64 {
+        fail er_invalid("cloud ledger size limit exceeded")
+    }
+    let digest = er_checksum(s.provider, payload.view_of())
+    let data = Vec.with_capacity<u8>(payload.len() + 32u64)
+    data.push_bytes(payload.view_of())
+    let i = 0u64
+    while i < 32u64 {
+        data.push(digest[i])
+        i = i + 1u64
+    }
+    fs_write_atomic_private(path, data.view_of())?
+    let anchor_prev = er_anchor_read(s.directory, s.provider)?
+    let mut_min_spent = s.ledger.spent_micro
+    if anchor_prev is .Some(old_min) {
+        if old_min > mut_min_spent {
+            mut_min_spent = old_min
+        }
+    }
+    er_anchor_write(s.directory, s.provider, s.ledger.provider_id, mut_min_spent)?
+    s.revision = .Some(digest)
+}
+
+// -- PNG helpers (used by ext_reconcile unit tests) -------------------------------------------
+
+priv fn render_patterned_png(ping: u8, frame: i32) -> Vec<u8> fails { ChaosError } {
+    let rgba = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
+    let y = 0u64
+    while y < 32u64 {
+        let x = 0u64
+        while x < 32u64 {
+            let r = ping.wrapping_add((x * 3u64).to_u8())
+            let g = frame.wrapping_mul(29i32).to_u8().wrapping_add((y * 5u64).to_u8())
+            let b = if (x + y) % 2u64 == 0u64 { 220u8 } else { 40u8 }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(255u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    png_encode_rgba(32u32, 32u32, rgba)?
+}
+
+priv fn assert_non_blank_png(bytes: [u8], label: str) -> (f64, u8, u8)
+    fails { ChaosError } {
+    let img = try {
+        png_decode_rgba(bytes)?
+    } catch {
+        e => fail cerr_ctx("${label}: decode PNG", e)
+    }
+    if img.w == 0u32 || img.h == 0u32 {
+        fail cerr("${label}: empty PNG dimensions")
+    }
+    let sum = 0u64
+    let min_l: u8 = 255u8
+    let max_l: u8 = 0u8
+    let count = 0u64
+    let pix = img.pixels.view_of()
+    let n = img.w.to_u64() * img.h.to_u64()
+    let i = 0u64
+    while i < n {
+        let off = i * 4u64
+        let r = pix[off].to_u32()
+        let g = pix[off + 1u64].to_u32()
+        let b = pix[off + 2u64].to_u32()
+        let luma = ((r * 299u32 + g * 587u32 + b * 114u32) / 1000u32).to_u8()
+        sum = sum + luma.to_u64()
+        if luma < min_l {
+            min_l = luma
+        }
+        if luma > max_l {
+            max_l = luma
+        }
+        count = count + 1u64
+        i = i + 1u64
+    }
+    let mean = sum.to_f64() / count.to_f64()
+    if !(mean > 1.0f64 && max_l > min_l) {
+        fail cerr("${label}: rendered PNG appears blank (mean=${fmt_f64(mean, 2u8)}, min=${min_l}, max=${max_l})")
+    }
+    (mean, min_l, max_l)
+}
+
+// -- G7 extension source bundle ---------------------------------------------------------------
+
+pub fn write_cross_abi_blood_ext(dir: str, asset_bytes: u64) -> str
+    needs { std.sys.Fs }
+    fails { ChaosError } {
+    fs_mkdir_all(path_join(dir, "assets"))?
+    let toml = r#"[extension]
+id = "baku.chaos_portable"
+version = "1.0.0"
+
+[native]
+abi_version = 3
+library = "chaos_portable"
+"#
+    fs_write_text(path_join(dir, "extension.toml"), toml)?
+    let pkg = r#"Package {
+    name: ""#
+    pkg.push(EXT_LIB)
+    pkg.push(r#""
+    version: "1.0.0"
+    ffi: .Some { value: Ffi {
+        symbols: [""#)
+    pkg.push(EXT_LIB)
+    pkg.push(r#"_ping"]
+    } }
+}
+"#)
+    fs_write_text(path_join(dir, "package.blood"), pkg)?
+    let lib = r#"@export(""#
+    lib.push(EXT_LIB)
+    lib.push("_ping\")\npub fn ")
+    lib.push(EXT_LIB)
+    lib.push("_ping() -> i32 { 137 }\n")
+    fs_write_text(path_join(dir, "lib.blood"), lib)?
+    let blob = Vec.filled(asset_bytes, 0u8)
+    let i = 0u64
+    while i < asset_bytes {
+        blob[i] = i.wrapping_mul(37u64).wrapping_add(13u64).to_u8()
+        i = i + 1u64
+    }
+    fs_write(path_join(dir, "assets/weights.bin"), blob.view_of())?
+    let root_lib = "${dll_prefix()}${EXT_LIB}.${dll_ext()}"
+    let bad = std.bytes.of_str("INCOMPATIBLE_GLIBC_2_99_PREBUILT")
+    fs_write(path_join(dir, root_lib), bad.view_of())?
+    fs_mkdir_all(path_join(dir, "target/release"))?
+    let ignored = std.bytes.of_str("ignored")
+    fs_write(path_join(dir, "target/release/ignored.bin"), ignored.view_of())?
+    fs_mkdir_all(path_join(dir, ".git/objects"))?
+    fs_write(path_join(dir, ".git/objects/ignored"), ignored.view_of())?
+    root_lib
+}
+
+pub fn inject_wedged_reservation(state_dir: str, provider_name: str, preset: str) -> (str, str)
+    needs { ChaosOs, std.sys.Fs }
+    fails { ChaosError } {
+    let store = try {
+        Store.open(state_dir, provider_name)?
+    } catch {
+        e => fail cerr_ctx("open cloud ledger for ${provider_name}", e)
+    }
+    defer { store.close() }
+    let now0 = now_unix_secs()
+    let now = if now0 < store.ledger.updated_at { store.ledger.updated_at } else { now0 }
+    let invite = er_random_invite_hex()?
+    let limits = Limits {
+        max_instances: 32u32,
+        max_hourly_micro: std.u64.MAX / 4u64,
+        max_total_micro: std.u64.MAX / 4u64,
+        idle_shutdown_s: 60u64,
+        max_lifetime_s: 3600u64,
+    }
+    let request = Request {
+        session: "chaos-dead-session",
+        preset: preset.clone(),
+        count: 1u32,
+        rate_micro: 1u64,
+        keep_warm_s: 0u64,
+        now: now,
+        max_usd_micro: .None,
+    }
+    let tag = store.ledger.reserve(limits, request, invite)?
+    let found = false
+    let ri = 0u64
+    while ri < store.ledger.instances.len() {
+        if store.ledger.instances[ri].tag == tag {
+            store.ledger.instances[ri].id = .None
+            store.ledger.instances[ri].observed_live = false
+            store.ledger.instances[ri].retiring = true
+            found = true
+            break
+        }
+        ri = ri + 1u64
+    }
+    ensure_ok(found, "newly reserved row missing")?
+    store.save()?
+    let use_path = path_join(store.directory(), "${tag}.use")
+    let empty = Vec.new<u8>()
+    fs_write(use_path, empty.view_of())?
+    (tag, use_path)
+}
+
+// -- G7/G8 scenarios --------------------------------------------------------------------------
+
+pub fn scen_portable_ext_p2p(mut h: Harness) -> std.json.Value
+    needs { ChaosOs, std.sys.Fs }
+    fails { ChaosError } {
+    check_until(h.deadline_ns)?
+    let tmp = fs_mkdtemp(h.cfg.home.workdir, "ba-g7-")?
+    defer { fs_remove_tree(tmp.clone()) }
+    let ext_added = false
+    defer {
+        if ext_added {
+            let rm = proc_isolated(h, h.cfg.home.ba_bin)
+                .arg("farm").arg("ext").arg("rm").arg(EXT_ID)
+            let _ = try {
+                proc_capture_diag(rm, h.deadline_ns)?
+                true
+            } catch {
+                ChaosError { .. } => false
+            }
+        }
+    }
+    let ext_dir = path_join(tmp.clone(), EXT_LIB)
+    let root_lib = write_cross_abi_blood_ext(ext_dir.clone(), 5u64 * 1024u64 * 1024u64)?
+    ensure_ok(
+        fs_is_file(path_join(ext_dir.clone(), "package.blood"))
+            && fs_is_file(path_join(ext_dir.clone(), "lib.blood")),
+        "G7 source extension layout incomplete at ${ext_dir}"
+    )?
+    let add = proc_isolated(h, h.cfg.home.ba_bin)
+        .arg("farm").arg("ext").arg("add").arg(EXT_ID).arg("--source").arg(ext_dir)
+    let _ = try {
+        proc_capture_diag(add, h.deadline_ns)?
+    } catch {
+        e => fail cerr_ctx("ba farm ext add", e)
+    }
+    ext_added = true
+    let list = proc_isolated(h, h.cfg.home.ba_bin).arg("farm").arg("ext").arg("list")
+    let listed = try {
+        proc_capture_diag(list, h.deadline_ns)?
+    } catch {
+        e => fail cerr_ctx("ba farm ext list", e)
+    }
+    ensure_ok(std.text.contains(listed, EXT_ID), "ba farm ext list missing ${EXT_ID}: ${listed}")?
+    let rm = proc_isolated(h, h.cfg.home.ba_bin)
+        .arg("farm").arg("ext").arg("rm").arg(EXT_ID)
+    let _ = try {
+        proc_capture_diag(rm, h.deadline_ns)?
+    } catch {
+        e => fail cerr_ctx("ba farm ext rm", e)
+    }
+    ext_added = false
+    let list_after = proc_isolated(h, h.cfg.home.ba_bin).arg("farm").arg("ext").arg("list")
+    let listed_after = try {
+        proc_capture_diag(list_after, h.deadline_ns)?
+    } catch {
+        e => fail cerr_ctx("ba farm ext list after rm", e)
+    }
+    ensure_ok(!std.text.contains(listed_after, EXT_ID), "ba farm ext list still contains ${EXT_ID} after rm: ${listed_after}")?
+    let out = j_obj()
+    j_set(mut out, "ext_id", j_str(EXT_ID))
+    j_set(mut out, "asset_bytes", j_u64(5u64 * 1024u64 * 1024u64))
+    j_set(mut out, "corrupt_root_library", j_str(root_lib))
+    j_set(mut out, "cli_ext_roundtrip", j_bool(true))
+    out
+}
+
+pub fn scen_reconcile_null_id_wedge(
+    mut h: Harness,
+    w: Workload,
+    p: Provider,
+    mut cloud: Cloud
+) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs }
+    fails { ChaosError } {
+    check_until(h.deadline_ns)?
+    let state_dir = path_join(h.private_dir, "state")
+    let pair = inject_wedged_reservation(state_dir, p.name, p.preset)?
+    let tag = pair.0
+    let use_path = pair.1
+
+    let rec = proc_isolated(h, h.cfg.home.ba_bin)
+        .arg("farm").arg("reconcile").arg("--provider").arg(p.name)
+    let rec_out = try {
+        proc_capture_diag(rec, h.deadline_ns)?
+    } catch {
+        e => fail cerr_ctx("ba farm reconcile --provider ${p.name} failed to unwedge ${tag}", e)
+    }
+
+    let status_cmd = proc_isolated(h, h.cfg.home.ba_bin)
+        .arg("farm").arg("status").arg("--provider").arg(p.name)
+    let status_raw = try {
+        proc_capture_diag(status_cmd, h.deadline_ns)?
+    } catch {
+        e => fail cerr_ctx("ba farm status after reconcile", e)
+    }
+    let status = try {
+        j_parse(status_raw)?
+    } catch {
+        e => fail cerr_ctx("parse farm status", e)
+    }
+    let still_present = false
+    if j_get(status, "instances") is .Some(inst) {
+        for r in j_arr_items(inst) {
+            if j_str_at(r, "tag") is .Some(t) {
+                if t == tag {
+                    still_present = true
+                }
+            }
+        }
+    }
+    ensure_ok(
+        !still_present,
+        "wedged reservation ${tag} remained after reconcile: ${status_raw} (reconcile=${rec_out})"
+    )?
+    ensure_ok(!fs_exists(use_path), "orphaned lock file ${use_path} remained after reconcile")?
+
+    let short = w.clone()
+    short.frames = if short.frames < 1u32 { 1u32 } else if short.frames > 4u32 { 4u32 } else { short.frames }
+    let out_dir = path_join(h.root, "g8-unwedged-${p.name}")
+    let flags = Cloud.render_flags(cloud)
+    let ren = h.render(short, out_dir, flags.view_of())?
+    let _ = ren.wait(h.deadline_ns)?
+    let hashes = h.audit(short, out_dir)?
+
+    let out = j_obj()
+    j_set(mut out, "provider", j_str(p.name))
+    j_set(mut out, "cleared_tag", j_str(tag))
+    j_set(mut out, "use_lock_removed", j_bool(true))
+    j_set(mut out, "subsequent_frames_rendered", j_u64(hashes.len()))
+    out
+}

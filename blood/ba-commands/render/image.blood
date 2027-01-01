@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.image
+
+// Contact-sheet tiling, frame sampling, luminance statistics, reference comparison and
+// preview helpers for the render command family.
+
+pub const ALL_BLACK_WARNING: str = "all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion."
+
+// Default display dither (intensity 1.0) adds at most 0.0033 before 8-bit rounding, so a
+// zero-light black frame can lift a fraction of pixels by one 8-bit step (1/255) while its
+// mean luma stays well below half a step. A genuinely lit frame is not this dark on average.
+pub const DITHER_BLACK_MAX_LUMA: f64 = 0.0039215686274509803
+pub const DITHER_BLACK_MAX_MEAN_LUMA: f64 = 0.0019607843137254902
+
+priv const HEX_LOWER: [u8; 16] = b"0123456789abcdef"
+priv const FNV_OFFSET: u64 = 14695981039346656037u64
+priv const I32_MAX_64: i64 = 2147483647i64
+priv const I32_MIN_64: i64 = -2147483648i64
+priv const U32_MAX_64: u64 = 4294967295u64
+priv const PREVIEW_PNG_LEVEL: u8 = 6u8
+priv const INLIER_CHANNEL_MAX: u32 = 4u32
+
+@derive(Copy, Eq)
+pub enum TilePlanMode {
+    Auto
+    FixedCols
+    FixedTile
+}
+
+@derive(Copy, Eq)
+pub struct TilePlan {
+    pub cols: u32
+    pub rows: u32
+    pub tile_w: u32
+    pub tile_h: u32
+    pub sheet_w: u32
+    pub sheet_h: u32
+}
+
+// --------------------------------------------------------------------------- //
+// Small numeric helpers
+// --------------------------------------------------------------------------- //
+
+pub fn gcd_u32(a: u32, b: u32) -> u32 {
+    let x: u32 = a
+    let y: u32 = b
+    while y != 0u32 {
+        let t: u32 = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+priv fn ceil_sqrt_u64(n: u64) -> u64 {
+    if n <= 1u64 {
+        return 1u64
+    }
+    let c: u64 = 1u64
+    while std.u64.saturating_mul(c, c) < n {
+        c += 1u64
+    }
+    c
+}
+
+priv fn ceil_div_u64(n: u64, d: u64) -> u64 {
+    if d == 0u64 {
+        return 0u64
+    }
+    let q: u64 = n / d
+    if n % d == 0u64 {
+        q
+    } else {
+        q + 1u64
+    }
+}
+
+priv fn add_u64_or_err(a: u64, b: u64) -> Result<u64, ba_protocol.CommandError> {
+    match ba_commands.jv.add_u64(a, b) {
+        .Some(v) => .Ok(v),
+        .None => .Err(ba_commands.jv.err_val("Contact-sheet dimensions overflow 64-bit arithmetic")),
+    }
+}
+
+priv fn mul_u64_or_err(a: u64, b: u64) -> Result<u64, ba_protocol.CommandError> {
+    match ba_commands.jv.mul_u64(a, b) {
+        .Some(v) => .Ok(v),
+        .None => .Err(ba_commands.jv.err_val("Contact-sheet dimensions overflow 64-bit arithmetic")),
+    }
+}
+
+priv fn round_dec(v: f64, digits: u64) -> f64 {
+    let f: f64 = std.f64.pow(10.0f64, digits.to_f64())
+    std.f64.round(v * f) / f + 0.0f64
+}
+
+priv fn hex16_u64(v: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (v >> shift) & 15u64
+        let hb: u8 = HEX_LOWER[nib]
+        if hb < 128u8 {
+            std.text.push_byte(mut out, hb)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn is_all_black_luma(max_luma: f64, mean_luma: f64) -> bool {
+    max_luma <= DITHER_BLACK_MAX_LUMA && mean_luma <= DITHER_BLACK_MAX_MEAN_LUMA
+}
+
+// --------------------------------------------------------------------------- //
+// Contact-sheet tile planning
+// --------------------------------------------------------------------------- //
+
+/// Plan the grid and pixel size of a contact sheet.
+///
+/// `count` tiles of `src_w x src_h` are arranged in `cols` columns and `rows` rows with a
+/// `gutter` border around every tile (outer border included, matching the imaging sheet layout).
+/// `req_cols` fixes the column count (`FixedCols`); without it the grid auto-fits a near-square
+/// (`ceil(sqrt(count))` columns). `req_tw`/`req_th` override the tile size (`FixedTile` when no
+/// column count is fixed).
+pub fn plan_tiles(
+    count: u64,
+    src_w: u32,
+    src_h: u32,
+    req_cols: Option<u32>,
+    req_tw: Option<u32>,
+    req_th: Option<u32>,
+    gutter: u32,
+) -> Result<TilePlan, ba_protocol.CommandError> {
+    if count == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "No tiles to compose",
+            "Select at least one frame for the contact sheet.",
+        ))
+    }
+    let tile_w: u32 = src_w
+    let tile_h: u32 = src_h
+    let spec_tile: bool = false
+    match req_tw {
+        .Some(v) => {
+            if v == 0u32 {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "tile_width must be >= 1",
+                    "Pass tile_width >= 1 (or omit it to keep the rendered tile width).",
+                ))
+            }
+            tile_w = v
+            spec_tile = true
+        }
+        .None => {}
+    }
+    match req_th {
+        .Some(v) => {
+            if v == 0u32 {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "tile_height must be >= 1",
+                    "Pass tile_height >= 1 (or omit it to keep the rendered tile height).",
+                ))
+            }
+            tile_h = v
+            spec_tile = true
+        }
+        .None => {}
+    }
+    if tile_w == 0u32 || tile_h == 0u32 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "The contact sheet tile size is empty",
+            "Render tiles with a non-zero width and height, or pass tile_width/tile_height.",
+        ))
+    }
+    let cols: u32 = 1u32
+    let mode: TilePlanMode = .Auto
+    match req_cols {
+        .Some(v) => {
+            if v == 0u32 {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "The contact sheet has zero columns",
+                    "Pass cols >= 1 (or omit it to auto-fit a square grid).",
+                ))
+            }
+            cols = v
+            mode = .FixedCols
+        }
+        .None => {
+            if spec_tile {
+                mode = .FixedTile
+            }
+            let auto: u64 = ceil_sqrt_u64(count)
+            if auto > U32_MAX_64 {
+                return .Err(ba_commands.jv.err_val("Too many tiles for a contact sheet"))
+            }
+            cols = auto.to_u32()
+        }
+    }
+    let cols64: u64 = cols.to_u64()
+    let rows64: u64 = ceil_div_u64(count, cols64)
+    if rows64 > U32_MAX_64 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Too many rows for a contact sheet",
+            "Increase 'cols' or lower the number of frames.",
+        ))
+    }
+    let rows: u32 = rows64.to_u32()
+    let tw64: u64 = tile_w.to_u64()
+    let th64: u64 = tile_h.to_u64()
+    let g64: u64 = gutter.to_u64()
+    let cols_plus: u64 = add_u64_or_err(cols64, 1u64)?
+    let rows_plus: u64 = add_u64_or_err(rows64, 1u64)?
+    let content_w: u64 = mul_u64_or_err(cols64, tw64)?
+    let gaps_w: u64 = mul_u64_or_err(cols_plus, g64)?
+    let sheet_w64: u64 = add_u64_or_err(content_w, gaps_w)?
+    let content_h: u64 = mul_u64_or_err(rows64, th64)?
+    let gaps_h: u64 = mul_u64_or_err(rows_plus, g64)?
+    let sheet_h64: u64 = add_u64_or_err(content_h, gaps_h)?
+    if sheet_w64 > U32_MAX_64 || sheet_h64 > U32_MAX_64 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "The contact sheet is too large",
+            "Lower 'cols', the tile size, the gutter or the number of frames.",
+        ))
+    }
+    // `mode` documents which inputs fixed the layout; Auto also applies when no column count or
+    // tile size was requested.
+    let plan = TilePlan {
+        cols: cols,
+        rows: rows,
+        tile_w: tile_w,
+        tile_h: tile_h,
+        sheet_w: sheet_w64.to_u32(),
+        sheet_h: sheet_h64.to_u32(),
+    }
+    let _keep_mode: TilePlanMode = mode
+    .Ok(plan)
+}
+
+/// Compose decoded contact-sheet tiles into one sheet through the imaging service.
+pub fn compose_tiles(
+    tiles: [ba_commands.codec.img.TileInput],
+    layout: ba_commands.codec.img.SheetLayout,
+) -> Result<ba_commands.codec.img.ComposedSheet, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc } {
+    let res: Result<ba_commands.codec.img.ComposedSheet, str> =
+        ba_commands.svc.media.ImagingSvc.compose_sheet(tiles, layout)
+    match res {
+        .Ok(sheet) => .Ok(sheet)
+        .Err(msg) => .Err(ba_commands.jv.err_blender_hint(
+            "Could not compose contact sheet: $msg",
+            "Check the tile count, tile sizes, columns and gutter, then try again.",
+        )),
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Frame sampling
+// --------------------------------------------------------------------------- //
+
+priv fn json_number_i64(v: std.json.Value) -> Option<i64> {
+    let o = ba_commands.jv.obj()
+    let copied = v.clone()
+    ba_commands.jv.set(mut o, "v", move copied)
+    ba_commands.jv.i64_at(o, "v")
+}
+
+priv fn param_i32_opt(
+    params: std.json.Value,
+    key: str,
+) -> Result<Option<i32>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.i64_at(params, key) {
+        .Some(n) => {
+            if n < I32_MIN_64 || n > I32_MAX_64 {
+                .Err(ba_commands.jv.err_val("'$key' is out of range for a 32-bit integer"))
+            } else {
+                .Ok(.Some(n.to_i32()))
+            }
+        }
+        .None => .Err(ba_commands.jv.err_val("'$key' must be an integer")),
+    }
+}
+
+/// Resolve the frame list for a multi-frame render: either an explicit `frames` array, or
+/// `count` frames evenly sampled across `frame_start..frame_end` (defaulting to the active
+/// scene's range). A single sample resolves to `frame_start`.
+pub fn resolve_frames(
+    e: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+) -> Result<Vec<i32>, ba_protocol.CommandError> {
+    let def_start: i32 = 1i32
+    let def_end: i32 = 1i32
+    match ba_commands.dom.NativeEngine.active_scene_data(e) {
+        .Ok(sc) => {
+            def_start = sc.frame_start
+            def_end = sc.frame_end
+        }
+        .Err(_) => {
+            let cur: i32 = ba_commands.dom.NativeEngine.frame(e)
+            def_start = cur
+            def_end = cur
+        }
+    }
+
+    if ba_commands.jv.has_non_null(params, "frames") {
+        let arr = ba_commands.jv.req_arr(params, "frames")?
+        let items = ba_commands.jv.items(arr)
+        if items.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val_hint(
+                "'frames' must contain at least one frame",
+                "Pass at least one integer frame number.",
+            ))
+        }
+        let frames = Vec.with_capacity<i32>(items.len())
+        let i: u64 = 0u64
+        while i < items.len() {
+            match items.get_cloned(i) {
+                .Some(item) => {
+                    match json_number_i64(item) {
+                        .Some(n) => {
+                            if n < I32_MIN_64 || n > I32_MAX_64 {
+                                return .Err(ba_commands.jv.err_val(
+                                    "frames[$i] is out of range for a 32-bit frame number",
+                                ))
+                            }
+                            frames.push(n.to_i32())
+                        }
+                        .None => {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "frames[$i] is not an integer",
+                                "Every entry in 'frames' must be a JSON integer.",
+                            ))
+                        }
+                    }
+                }
+                .None => {
+                    return .Err(ba_commands.jv.err_val("Could not read 'frames' at index $i"))
+                }
+            }
+            i += 1u64
+        }
+        return .Ok(frames)
+    }
+
+    let count: i32 = 1i32
+    match param_i32_opt(params, "count")? {
+        .Some(c) => {
+            count = c
+        }
+        .None => {}
+    }
+    if count < 1i32 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "'count' must be >= 1",
+            "Pass at least one frame to sample.",
+        ))
+    }
+    let start: i32 = def_start
+    let end: i32 = def_end
+    match param_i32_opt(params, "frame_start")? {
+        .Some(v) => {
+            start = v
+        }
+        .None => {}
+    }
+    match param_i32_opt(params, "frame_end")? {
+        .Some(v) => {
+            end = v
+        }
+        .None => {}
+    }
+    if end < start {
+        return .Err(ba_commands.jv.err_val_hint(
+            "frame_end ($end) must be >= frame_start ($start)",
+            "Swap the range bounds or leave them unset to use the scene range.",
+        ))
+    }
+    if count == 1i32 {
+        let single = Vec.new<i32>()
+        single.push(start)
+        return .Ok(single)
+    }
+
+    let span: u64 = (end.to_i64() - start.to_i64()).to_u64()
+    let n: u64 = count.to_u64()
+    let denom: u64 = n - 1u64
+    let half: u64 = denom / 2u64
+    let start64: i64 = start.to_i64()
+    let frames = Vec.with_capacity<i32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let prod: u64 = match ba_commands.jv.mul_u64(i, span) {
+            .Some(v) => v,
+            .None => std.u64.MAX
+        }
+        let num: u64 = std.u64.saturating_add(prod, half)
+        let off: u64 = num / denom
+        let f64v: i64 = start64 + off.to_i64()
+        let frame: i32 = if f64v > I32_MAX_64 {
+            I32_MAX_64.to_i32()
+        } else if f64v < I32_MIN_64 {
+            I32_MIN_64.to_i32()
+        } else {
+            f64v.to_i32()
+        }
+        let nlen: u64 = frames.len()
+        let keep: bool = if nlen == 0u64 {
+            true
+        } else {
+            frames[nlen - 1u64] != frame
+        }
+        if keep {
+            frames.push(frame)
+        }
+        i += 1u64
+    }
+    .Ok(frames)
+}
+
+// --------------------------------------------------------------------------- //
+// Image statistics
+// --------------------------------------------------------------------------- //
+
+/// Luminance statistics of a decoded RGBA8 image as a JSON object (width, height, mean_luma,
+/// min_luma, max_luma, std_luma, clipped_pct, is_blank).
+pub fn image_stats_from_struct(st: ba_commands.codec.img.ImageStats) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "width", ba_commands.jv.u32_v(st.width))
+    ba_commands.jv.set(mut o, "height", ba_commands.jv.u32_v(st.height))
+    ba_commands.jv.set(mut o, "mean_luma", ba_commands.jv.f64_v(st.mean_luma))
+    ba_commands.jv.set(mut o, "min_luma", ba_commands.jv.f64_v(st.min_luma))
+    ba_commands.jv.set(mut o, "max_luma", ba_commands.jv.f64_v(st.max_luma))
+    ba_commands.jv.set(mut o, "std_luma", ba_commands.jv.f64_v(st.std_luma))
+    ba_commands.jv.set(mut o, "clipped_pct", ba_commands.jv.f64_v(st.clipped_pct))
+    ba_commands.jv.set(mut o, "is_blank", ba_commands.jv.bool_v(st.is_blank))
+    o
+}
+
+/// Statistics of an RGBA8 render result, computed with the pure imaging codec.
+pub fn image_stats_json(img: ba_commands.codec.img.Rgba8) -> std.json.Value {
+    let st: ba_commands.codec.img.ImageStats = ba_commands.codec.img.stats_rgba8(img)
+    image_stats_from_struct(st)
+}
+
+/// The all-black warning for a set of render statistics, naming the engine that produced them.
+/// Dither can lift a fraction of pixels in a zero-light frame by one 8-bit step, so a frame whose
+/// max luma is at most one step and whose mean is at most half a step still counts as all black.
+pub fn all_black_warning(
+    st: ba_commands.codec.img.ImageStats,
+    engine_name: str,
+) -> Option<str> {
+    if st.width == 0u32 || st.height == 0u32 {
+        return .None
+    }
+    if is_all_black_luma(st.max_luma, st.mean_luma) {
+        return .Some("$ALL_BLACK_WARNING engine=$engine_name")
+    }
+    .None
+}
+
+// --------------------------------------------------------------------------- //
+// Preview images
+// --------------------------------------------------------------------------- //
+
+/// Nearest-neighbour resize used only to bound the size of a model-facing preview image.
+pub fn downscale_nearest(
+    src: ba_commands.codec.img.Rgba8,
+    tw: u32,
+    th: u32,
+) -> ba_commands.codec.img.Rgba8 {
+    let out = ba_commands.codec.img.Rgba8.new(tw, th)
+    let sw: u32 = src.width
+    let sh: u32 = src.height
+    if sw == 0u32 || sh == 0u32 || tw == 0u32 || th == 0u32 {
+        return out
+    }
+    let y: u32 = 0u32
+    while y < th {
+        let sy: u32 = (y.to_u64() * sh.to_u64() / th.to_u64()).to_u32()
+        let x: u32 = 0u32
+        while x < tw {
+            let sx: u32 = (x.to_u64() * sw.to_u64() / tw.to_u64()).to_u32()
+            let px: [u8; 4] = src.get_px(sx, sy)
+            out.set_px(x, y, px)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+/// Encode a preview PNG of `img`, scaled so neither edge exceeds `max_edge` (`0` keeps the full
+/// size), into the session scratch directory under a content-addressed name derived from
+/// `base_path` and the encoded bytes. Returns the preview object (`path`, `mime`, `width`,
+/// `height`, `bytes`), or `.None` for an empty image.
+pub fn write_preview_png(
+    mut ctx: ba_commands.state.CommandContext,
+    img: ba_commands.codec.img.Rgba8,
+    base_path: str,
+    max_edge: u32,
+) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.ImagingSvc } {
+    let w: u32 = img.width
+    let h: u32 = img.height
+    if w == 0u32 || h == 0u32 {
+        return .Ok(.None)
+    }
+    let tw: u32 = w
+    let th: u32 = h
+    if max_edge > 0u32 {
+        let dims: (u32, u32) = ba_commands.codec.img.fit_dims(w, h, max_edge, max_edge)
+        tw = dims.0
+        th = dims.1
+    }
+    if tw == 0u32 || th == 0u32 {
+        return .Ok(.None)
+    }
+    let png_res: Result<Vec<u8>, str> = if tw == w && th == h {
+        ba_commands.svc.media.ImagingSvc.encode_png(img, PREVIEW_PNG_LEVEL)
+    } else {
+        let small: ba_commands.codec.img.Rgba8 = downscale_nearest(img, tw, th)
+        ba_commands.svc.media.ImagingSvc.encode_png(small, PREVIEW_PNG_LEVEL)
+    }
+    let png: Vec<u8> = match png_res {
+        .Ok(b) => b
+        .Err(msg) => {
+            return .Err(ba_commands.jv.err_internal("Could not encode PNG preview: $msg"))
+        }
+    }
+    let slot: u64 = ba_commands.jv.fnv1a64_str(FNV_OFFSET, base_path)
+    let content: u64 = ba_commands.jv.fnv1a64(png.view_of())
+    let name: str = "preview-${hex16_u64(slot)}-${hex16_u64(content)}.png"
+    let path: str = ba_commands.path.join(ctx.state.scratch_dir, name)
+    let wrote: Result<(), std.sys.IoError> = ba_commands.path.write_bytes(path, png.view_of())
+    match wrote {
+        .Ok(_) => ()
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_io("write preview image", path, e))
+        }
+    }
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "path", ba_commands.jv.str_v(path))
+    ba_commands.jv.set(mut obj, "mime", ba_commands.jv.str_v("image/png"))
+    ba_commands.jv.set(mut obj, "width", ba_commands.jv.u32_v(tw))
+    ba_commands.jv.set(mut obj, "height", ba_commands.jv.u32_v(th))
+    ba_commands.jv.set(mut obj, "bytes", ba_commands.jv.u64_v(png.len()))
+    .Ok(.Some(obj))
+}
+
+// --------------------------------------------------------------------------- //
+// Timeline marker labels
+// --------------------------------------------------------------------------- //
+
+/// Name of the last timeline marker at or before `frame`. Returns `.None` before the first marker
+/// or when that marker has no name, so the tile keeps its frame label.
+pub fn marker_label_for_frame(e: ba_commands.dom.NativeEngine, frame: i32) -> Option<str> {
+    let sc = match ba_commands.dom.NativeEngine.active_scene_data(e) {
+        .Ok(s) => s
+        .Err(_) => {
+            return .None
+        }
+    }
+    let have: bool = false
+    let best_frame: i32 = 0i32
+    let best_name: str = ""
+    let n: u64 = sc.markers.len()
+    let i: u64 = 0u64
+    while i < n {
+        match sc.markers.get_cloned(i) {
+            .Some(m) => {
+                if m.frame <= frame {
+                    if !have || m.frame >= best_frame {
+                        have = true
+                        best_frame = m.frame
+                        best_name = m.name.clone()
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    if !have {
+        return .None
+    }
+    match ba_commands.jv.cmp_str(best_name, "") {
+        .Equal => .None
+        _ => .Some(best_name)
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Reference comparison
+// --------------------------------------------------------------------------- //
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    if a >= b {
+        (a - b).to_u32()
+    } else {
+        (b - a).to_u32()
+    }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn pair_v(a: f64, b: f64) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    items.push(ba_commands.jv.f64_v(a))
+    items.push(ba_commands.jv.f64_v(b))
+    ba_commands.jv.list_v(move items)
+}
+
+/// Compare a rendered image against a reference image file.
+///
+/// The reference is decoded and nearest-sampled into the rendered image's pixel grid; per-pixel
+/// channel differences, luminance means, RGB means (8-bit units), an inlier fraction and a 4x4
+/// grid of cell luma differences (reference minus render, row-major) are computed over the whole
+/// frame. A luminance-weighted centroid offset gives the global shift estimate (in render pixels,
+/// pointing from the rendered content's centroid to the reference content's centroid).
+pub fn reference_json(
+    rendered: ba_commands.codec.img.Rgba8,
+    ref_path: str,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, ba_commands.svc.media.ImagingSvc } {
+    let rw: u32 = rendered.width
+    let rh: u32 = rendered.height
+    if rw == 0u32 || rh == 0u32 {
+        return .Err(ba_commands.jv.err_val("Rendered image is empty"))
+    }
+    let bytes: Vec<u8> = match ba_commands.path.read_bytes(ref_path) {
+        .Ok(b) => b
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_io("read reference image", ref_path, e))
+        }
+    }
+    let reference: ba_commands.codec.img.Rgba8 = match ba_commands.svc.media.ImagingSvc.decode_rgba8(bytes.view_of()) {
+        .Ok(img) => img
+        .Err(msg) => {
+            return .Err(ba_commands.jv.err_blender_hint(
+                "Could not decode reference image: $msg",
+                "Keep the reference as PNG, TGA or EXR so it can be compared.",
+            ))
+        }
+    }
+    let fw: u32 = reference.width
+    let fh: u32 = reference.height
+    if fw == 0u32 || fh == 0u32 {
+        return .Err(ba_commands.jv.err_val("Reference image is empty"))
+    }
+    let aspect_differs: bool = (fw.to_u64() * rh.to_u64()) != (fh.to_u64() * rw.to_u64())
+    let scale: f64 = (fw.to_f64() / rw.to_f64() + fh.to_f64() / rh.to_f64()) / 2.0f64
+
+    let total: u64 = rw.to_u64() * rh.to_u64()
+    let total_f: f64 = total.to_f64()
+    let sum_lr: f64 = 0.0f64
+    let sum_lf: f64 = 0.0f64
+    let sum_rr: f64 = 0.0f64
+    let sum_rg: f64 = 0.0f64
+    let sum_rb: f64 = 0.0f64
+    let sum_fr: f64 = 0.0f64
+    let sum_fg: f64 = 0.0f64
+    let sum_fb: f64 = 0.0f64
+    let sum_abs: f64 = 0.0f64
+    let sum_luma_abs: f64 = 0.0f64
+    let max_abs: u32 = 0u32
+    let inliers: u64 = 0u64
+    let wx_r: f64 = 0.0f64
+    let wy_r: f64 = 0.0f64
+    let wx_f: f64 = 0.0f64
+    let wy_f: f64 = 0.0f64
+    let grid_sum: [f64; 16] = [0.0f64; 16]
+    let grid_cnt: [u64; 16] = [0u64; 16]
+
+    let y: u32 = 0u32
+    while y < rh {
+        let x: u32 = 0u32
+        while x < rw {
+            let p: [u8; 4] = rendered.get_px(x, y)
+            let fx: u32 = (x.to_u64() * fw.to_u64() / rw.to_u64()).to_u32()
+            let fy: u32 = (y.to_u64() * fh.to_u64() / rh.to_u64()).to_u32()
+            let q: [u8; 4] = reference.get_px(fx, fy)
+            let pr: f64 = p[0].to_f64()
+            let pg: f64 = p[1].to_f64()
+            let pb: f64 = p[2].to_f64()
+            let qr: f64 = q[0].to_f64()
+            let qg: f64 = q[1].to_f64()
+            let qb: f64 = q[2].to_f64()
+            let lr: f64 = 0.2126f64 * pr + 0.7152f64 * pg + 0.0722f64 * pb
+            let lf: f64 = 0.2126f64 * qr + 0.7152f64 * qg + 0.0722f64 * qb
+            sum_lr += lr
+            sum_lf += lf
+            sum_rr += pr
+            sum_rg += pg
+            sum_rb += pb
+            sum_fr += qr
+            sum_fg += qg
+            sum_fb += qb
+            let cx: f64 = x.to_f64() + 0.5f64
+            let cy: f64 = y.to_f64() + 0.5f64
+            wx_r += lr * cx
+            wy_r += lr * cy
+            wx_f += lf * cx
+            wy_f += lf * cy
+            let dr: u32 = abs_diff_u8(p[0], q[0])
+            let dg: u32 = abs_diff_u8(p[1], q[1])
+            let db: u32 = abs_diff_u8(p[2], q[2])
+            let dmax: u32 = max_u32(dr, max_u32(dg, db))
+            sum_abs += (dr + dg + db).to_f64()
+            if dmax > max_abs {
+                max_abs = dmax
+            }
+            if dmax <= INLIER_CHANNEL_MAX {
+                inliers += 1u64
+            }
+            sum_luma_abs += std.f64.abs(lf - lr)
+            let gx: u64 = x.to_u64() * 4u64 / rw.to_u64()
+            let gy: u64 = y.to_u64() * 4u64 / rh.to_u64()
+            let gi: u64 = gy * 4u64 + gx
+            grid_sum[gi] = grid_sum[gi] + (lf - lr)
+            grid_cnt[gi] = grid_cnt[gi] + 1u64
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    let mean_lr: f64 = sum_lr / total_f
+    let mean_lf: f64 = sum_lf / total_f
+    let mean_rr: f64 = sum_rr / total_f
+    let mean_rg: f64 = sum_rg / total_f
+    let mean_rb: f64 = sum_rb / total_f
+    let mean_fr: f64 = sum_fr / total_f
+    let mean_fg: f64 = sum_fg / total_f
+    let mean_fb: f64 = sum_fb / total_f
+    let mae8: f64 = sum_abs / (total_f * 3.0f64)
+    let mean_luma_abs: f64 = sum_luma_abs / total_f
+    let inlier_frac: f64 = inliers.to_f64() / total_f
+    let crx: f64 = if sum_lr > 0.0f64 {
+        wx_r / sum_lr
+    } else {
+        rw.to_f64() * 0.5f64
+    }
+    let cry: f64 = if sum_lr > 0.0f64 {
+        wy_r / sum_lr
+    } else {
+        rh.to_f64() * 0.5f64
+    }
+    let cfx: f64 = if sum_lf > 0.0f64 {
+        wx_f / sum_lf
+    } else {
+        rw.to_f64() * 0.5f64
+    }
+    let cfy: f64 = if sum_lf > 0.0f64 {
+        wy_f / sum_lf
+    } else {
+        rh.to_f64() * 0.5f64
+    }
+    let shift_x: f64 = cfx - crx
+    let shift_y: f64 = cfy - cry
+    let is_offset: bool = std.f64.abs(shift_x) > 0.5f64 || std.f64.abs(shift_y) > 0.5f64
+    let residual: str = "none"
+    if mean_luma_abs >= 4.0f64 {
+        residual = "mixed"
+    } else if mean_luma_abs >= 1.0f64 {
+        residual = "fine"
+    }
+    let geometry: str = "aligned"
+    if is_offset {
+        geometry = "offset"
+    }
+
+    let guide_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut guide_obj, "geometry", ba_commands.jv.str_v(geometry))
+    ba_commands.jv.set(mut guide_obj, "inliers", ba_commands.jv.f64_v(round_dec(inlier_frac, 3u64)))
+    ba_commands.jv.set(mut guide_obj, "target_luma", ba_commands.jv.f64_v(round_dec(mean_lf, 4u64)))
+    ba_commands.jv.set(mut guide_obj, "residual", ba_commands.jv.str_v(residual))
+    ba_commands.jv.set(mut guide_obj, "mae8", ba_commands.jv.f64_v(round_dec(mae8, 2u64)))
+    if is_offset {
+        ba_commands.jv.set(
+            mut guide_obj,
+            "if_camera",
+            ba_commands.jv.str_v("camera.fit({reference,render,apply:true})"),
+        )
+        let to_ref = ba_commands.jv.obj()
+        ba_commands.jv.set(
+            mut to_ref,
+            "shift_px",
+            pair_v(round_dec(shift_x, 1u64), round_dec(shift_y, 1u64)),
+        )
+        ba_commands.jv.set(mut to_ref, "scale", ba_commands.jv.f64_v(round_dec(scale, 4u64)))
+        ba_commands.jv.set(mut guide_obj, "to_ref", move to_ref)
+    }
+
+    let luma_mean_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut luma_mean_obj, "render", ba_commands.jv.f64_v(round_dec(mean_lr, 3u64)))
+    ba_commands.jv.set(mut luma_mean_obj, "reference", ba_commands.jv.f64_v(round_dec(mean_lf, 3u64)))
+
+    let rgb_mean_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(
+        mut rgb_mean_obj,
+        "render",
+        ba_commands.jv.f64_list_v([
+            round_dec(mean_rr, 3u64),
+            round_dec(mean_rg, 3u64),
+            round_dec(mean_rb, 3u64),
+        ]),
+    )
+    ba_commands.jv.set(
+        mut rgb_mean_obj,
+        "reference",
+        ba_commands.jv.f64_list_v([
+            round_dec(mean_fr, 3u64),
+            round_dec(mean_fg, 3u64),
+            round_dec(mean_fb, 3u64),
+        ]),
+    )
+
+    let global_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(
+        mut global_obj,
+        "shift_px",
+        pair_v(round_dec(shift_x, 1u64), round_dec(shift_y, 1u64)),
+    )
+    ba_commands.jv.set(mut global_obj, "scale", ba_commands.jv.f64_v(round_dec(scale, 4u64)))
+    ba_commands.jv.set(mut global_obj, "luma_mean", move luma_mean_obj)
+    ba_commands.jv.set(mut global_obj, "rgb_mean", move rgb_mean_obj)
+    ba_commands.jv.set(mut global_obj, "mae8", ba_commands.jv.f64_v(round_dec(mae8, 2u64)))
+    ba_commands.jv.set(
+        mut global_obj,
+        "luma_abs_mean",
+        ba_commands.jv.f64_v(round_dec(mean_luma_abs, 3u64)),
+    )
+    ba_commands.jv.set(mut global_obj, "max_diff8", ba_commands.jv.u32_v(max_abs))
+
+    let regions_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut regions_obj, "grid", ba_commands.jv.str_v("4x4"))
+    let cell_vals = Vec.with_capacity<std.json.Value>(16u64)
+    let gi: u64 = 0u64
+    while gi < 16u64 {
+        let c: u64 = grid_cnt[gi]
+        let v: f64 = if c == 0u64 {
+            0.0f64
+        } else {
+            grid_sum[gi] / c.to_f64()
+        }
+        cell_vals.push(ba_commands.jv.f64_v(round_dec(v, 2u64)))
+        gi += 1u64
+    }
+    ba_commands.jv.set(mut regions_obj, "luma_diff", ba_commands.jv.list_v(move cell_vals))
+
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "guide", move guide_obj)
+    ba_commands.jv.set(mut out, "width", ba_commands.jv.u32_v(rw))
+    ba_commands.jv.set(mut out, "height", ba_commands.jv.u32_v(rh))
+    ba_commands.jv.set(mut out, "reference_width", ba_commands.jv.u32_v(fw))
+    ba_commands.jv.set(mut out, "reference_height", ba_commands.jv.u32_v(fh))
+    ba_commands.jv.set(mut out, "reference", ba_commands.jv.str_v(ref_path))
+    ba_commands.jv.set(mut out, "scale", ba_commands.jv.f64_v(round_dec(scale, 4u64)))
+    ba_commands.jv.set(mut out, "aspect_differs", ba_commands.jv.bool_v(aspect_differs))
+    ba_commands.jv.set(mut out, "global", move global_obj)
+    ba_commands.jv.set(mut out, "regions", move regions_obj)
+    .Ok(out)
+}

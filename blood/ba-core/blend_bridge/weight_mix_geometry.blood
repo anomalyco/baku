@@ -1,0 +1,249 @@
+namespace ba_core.blend_bridge.weight_mix_geometry
+
+//! Blender 5.3 MOD_weightvgmix.cc evaluator (WeightVGMixModifierData).
+
+priv const wm_INVERT_MASK: i64 = 1i64 << 0i64
+priv const wm_NORMALIZE: i64 = 1i64 << 1i64
+priv const wm_INVERT_A: i64 = 1i64 << 2i64
+priv const wm_INVERT_B: i64 = 1i64 << 3i64
+priv const wm_ZEROFLOOR: f32 = 1.0e-32f32
+
+priv fn mix_weight(w1: f32, w2: f32, mode: i64) -> f32 {
+    let v = w2
+    match mode {
+        1i64 => v,
+        2i64 => w1 + v,
+        3i64 => w1 - v,
+        4i64 => w1 * v,
+        5i64 => {
+            if v < 0.0f32 && v > -wm_ZEROFLOOR {
+                v = -wm_ZEROFLOOR
+            } else if v >= 0.0f32 && v < wm_ZEROFLOOR {
+                v = wm_ZEROFLOOR
+            }
+            w1 / v
+        }
+        6i64 => std.f32.abs(w1 - v),
+        7i64 => (w1 + v) * 0.5f32,
+        8i64 => if w1 < v { w1 } else { v },
+        9i64 => if w1 > v { w1 } else { v },
+        _ => v,
+    }
+}
+
+priv fn find_w(list: [(u32, f32)], idx: u32) -> Option<f32> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let entry = list[i]
+        if entry.0 == idx {
+            return .Some(entry.1)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn apply(file: ba_blend.Blend, old: u64, mesh: ba_blend.Mesh) -> Option<ba_blend.Mesh> {
+    let raw_opt = file.get(old)
+    if raw_opt is .None {
+        return .None
+    }
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    if raw.ty != "WeightVGMixModifierData" {
+        return .None
+    }
+    if raw.ptr("mask_texture") != 0u64 {
+        return .None
+    }
+    let name_a = raw.string("defgrp_name_a")
+    if name_a.is_empty() || mesh.positions.is_empty() || mesh.vertex_groups.is_empty() {
+        return .Some(mesh.clone())
+    }
+    let pos_a: u64 = 0u64
+    let found_a = false
+    let gi_a: u64 = 0u64
+    while pos_a < mesh.vertex_groups.len() {
+        if mesh.vertex_groups[pos_a] == name_a {
+            found_a = true
+            gi_a = pos_a
+            break
+        }
+        pos_a += 1u64
+    }
+    if !found_a || gi_a > std.u32.MAX.to_u64() {
+        return .Some(mesh.clone())
+    }
+    let idx_a = gi_a.to_u32()
+
+    let name_b = raw.string("defgrp_name_b")
+    let idx_b: Option<u32> = .None
+    if !name_b.is_empty() {
+        let pos_b: u64 = 0u64
+        let found_b = false
+        let gi_b: u64 = 0u64
+        while pos_b < mesh.vertex_groups.len() {
+            if mesh.vertex_groups[pos_b] == name_b {
+                found_b = true
+                gi_b = pos_b
+                break
+            }
+            pos_b += 1u64
+        }
+        if !found_b || gi_b > std.u32.MAX.to_u64() {
+            return .Some(mesh.clone())
+        }
+        idx_b = .Some(gi_b.to_u32())
+    }
+
+    let mix_set = raw.int("mix_set")
+    let mix_mode = raw.int("mix_mode")
+    let def_a = raw.float("default_weight_a")
+    let def_b = raw.float("default_weight_b")
+    let mask_const = raw.float("mask_constant")
+    if !std.f32.is_finite(def_a) || !std.f32.is_finite(def_b) || !std.f32.is_finite(mask_const) {
+        return .None
+    }
+    let flag = raw.int("flag")
+    let inv_mask = flag & wm_INVERT_MASK != 0i64
+    let do_norm = flag & wm_NORMALIZE != 0i64
+    let inv_a = flag & wm_INVERT_A != 0i64
+    let inv_b = flag & wm_INVERT_B != 0i64
+
+    let mask_name = raw.string("mask_defgrp_name")
+    let idx_mask: Option<u32> = .None
+    if !mask_name.is_empty() {
+        let pos_m: u64 = 0u64
+        let found_m = false
+        let gi_m: u64 = 0u64
+        while pos_m < mesh.vertex_groups.len() {
+            if mesh.vertex_groups[pos_m] == mask_name {
+                found_m = true
+                gi_m = pos_m
+                break
+            }
+            pos_m += 1u64
+        }
+        if found_m && gi_m <= std.u32.MAX.to_u64() {
+            idx_mask = .Some(gi_m.to_u32())
+        }
+    }
+
+    let verts_num = mesh.positions.len()
+    if mesh.weights.is_empty() && mix_set != 1i64 {
+        return .Some(mesh.clone())
+    }
+    let out = mesh.clone()
+    if out.weights.len() < verts_num {
+        while out.weights.len() < verts_num {
+            out.weights.push(Vec.new<(u32, f32)>())
+        }
+    } else if out.weights.len() > verts_num {
+        out.weights.truncate(verts_num)
+    }
+
+    let selected = Vec.new<(u64, Option<f32>, Option<f32>)>()
+    let i: u64 = 0u64
+    while i < out.weights.len() {
+        let a = find_w(out.weights[i].view_of(), idx_a)
+        let b: Option<f32> = .None
+        if idx_b is .Some(ib) {
+            b = find_w(out.weights[i].view_of(), ib)
+        }
+        let keep = true
+        if mix_set == 2i64 {
+            keep = a is .Some(_)
+        } else if mix_set == 3i64 {
+            keep = b is .Some(_)
+        } else if mix_set == 4i64 {
+            keep = a is .Some(_) || b is .Some(_)
+        } else if mix_set == 5i64 {
+            keep = a is .Some(_) && b is .Some(_)
+        }
+        if keep {
+            selected.push((i, a, b))
+        }
+        i += 1u64
+    }
+    if selected.is_empty() {
+        return .Some(out)
+    }
+
+    let final_w = Vec.with_capacity<f32>(selected.len())
+    let j: u64 = 0u64
+    while j < selected.len() {
+        let entry = selected[j]
+        let vi = entry.0
+        let wa_opt = entry.1
+        let wb_opt = entry.2
+        let wa = if wa_opt is .Some(w) { w } else { def_a }
+        let wb_raw = if wb_opt is .Some(w) { w } else { def_b }
+        let org = if inv_a { 1.0f32 - wa } else { wa }
+        let wb = if inv_b { 1.0f32 - wb_raw } else { wb_raw }
+        let nw = mix_weight(org, wb, mix_mode)
+        let fac = if idx_mask is .Some(im) {
+            let mw_found = find_w(out.weights[vi].view_of(), im)
+            let mw0 = if mw_found is .Some(w) { w } else { 0.0f32 }
+            let mw = if inv_mask { 1.0f32 - mw0 } else { mw0 }
+            mw * mask_const
+        } else if inv_mask {
+            1.0f32 - mask_const
+        } else {
+            mask_const
+        }
+        // weightvg_do_mask: org_w[i] = new_w[i]*fac + org_w[i]*(1 - fac)
+        final_w.push(nw * fac + org * (1.0f32 - fac))
+        j += 1u64
+    }
+
+    let min_w = 0.0f32
+    let norm_fac = 1.0f32
+    if do_norm {
+        let mn = final_w[0u64]
+        let mx = final_w[0u64]
+        let k: u64 = 1u64
+        while k < final_w.len() {
+            let w = final_w[k]
+            mn = if w < mn { w } else { mn }
+            mx = if w > mx { w } else { mx }
+            k += 1u64
+        }
+        let range = mx - mn
+        if std.f32.abs(range) > std.f32.EPSILON {
+            min_w = mn
+            norm_fac = 1.0f32 / range
+        } else {
+            min_w = 0.0f32
+            norm_fac = 1.0f32
+        }
+    }
+
+    let s: u64 = 0u64
+    while s < selected.len() {
+        let vi = selected[s].0
+        let w0 = final_w[s]
+        let w = if do_norm {
+            (w0 - min_w) * norm_fac
+        } else {
+            w0
+        }
+        let clamped = std.f32.clamp(w, 0.0f32, 1.0f32)
+        let found = false
+        let k: u64 = 0u64
+        while k < out.weights[vi].len() {
+            let entry = out.weights[vi][k]
+            if entry.0 == idx_a {
+                out.weights[vi][k] = (idx_a, clamped)
+                found = true
+                break
+            }
+            k += 1u64
+        }
+        if !found {
+            out.weights[vi].push((idx_a, clamped))
+        }
+        s += 1u64
+    }
+    .Some(out)
+}

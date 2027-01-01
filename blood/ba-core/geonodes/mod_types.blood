@@ -1,0 +1,600 @@
+/// Modifier stack types, shared CPU mesh helpers, displacement and noise.
+namespace ba_core.geonodes
+
+@derive(Copy, Eq)
+pub enum Direction {
+    Normal
+    X
+    Y
+    Z
+}
+
+pub enum Texture {
+    Noise {
+        scale: f32
+        detail: u32
+        roughness: f32
+    }
+    Voronoi {
+        scale: f32
+    }
+    Wave {
+        scale: f32
+        distortion: f32
+        phase: f32
+    }
+    Height {
+        size: [u32; 2]
+        pixels: Vec<f32>
+    }
+}
+
+pub struct Displace {
+    pub texture: Texture
+    pub direction: Direction
+    pub strength: f32
+    pub midlevel: f32
+}
+
+pub enum Modifier {
+    Subsurf(Subsurf)
+    Mirror(Mirror)
+    Array(Array)
+    Solidify(Solidify)
+    Bevel(Bevel)
+    Displace(Displace)
+    Armature(Armature)
+}
+
+priv fn gnmt_check_size(n: u64) -> Result<(), ba_core.Error> {
+    if n > 4294967295u64 {
+        return ba_core.bail("element count exceeds the u32 index range")
+    }
+    .Ok(())
+}
+
+priv fn gnmt_validate_topology(topology: Topology, vertex_count: u64) -> Result<(), ba_core.Error> {
+    gnmt_check_size(topology.indices.len())?
+    if topology.face_offsets.is_empty() {
+        return ba_core.bail("topology face offsets must not be empty")
+    }
+    if topology.face_offsets[0u64] != 0u32 {
+        return ba_core.bail("topology face offsets must start at 0")
+    }
+    let face_count = topology.face_offsets.len() - 1u64
+    gnmt_check_size(face_count)?
+    let last = topology.face_offsets[topology.face_offsets.len() - 1u64]
+    if last.to_u64() != topology.indices.len() {
+        return ba_core.bail("topology final face offset must equal index count")
+    }
+    let i = 0u64
+    while i < face_count {
+        let start = topology.face_offsets[i]
+        let end = topology.face_offsets[i + 1u64]
+        if start > end {
+            return ba_core.bail("topology face offsets must be nondecreasing")
+        }
+        if end.to_u64() > topology.indices.len() {
+            return ba_core.bail("topology face offset out of range")
+        }
+        if end - start < 3u32 {
+            return ba_core.bail("topology faces must have at least 3 vertices")
+        }
+        i += 1u64
+    }
+    let k = 0u64
+    while k < topology.indices.len() {
+        let index = topology.indices[k]
+        if index.to_u64() >= vertex_count {
+            return ba_core.bail("topology index out of range")
+        }
+        k += 1u64
+    }
+    .Ok(())
+}
+
+priv fn gnmt_mesh_validate(m: Mesh) -> Result<(), ba_core.Error> {
+    let n = m.positions.len()
+    gnmt_check_size(n)?
+    gnmt_validate_topology(m.topology, n)?
+    if m.normals.len() != n {
+        return ba_core.bail("normal count must match vertex count")
+    }
+    if m.uvs.len() != n {
+        return ba_core.bail("uv count must match vertex count")
+    }
+    if m.indices.len() != m.topology.indices.len() {
+        return ba_core.bail("index buffer length must match topology index count")
+    }
+    if m.face_offsets.len() != m.topology.face_offsets.len() {
+        return ba_core.bail("face offset buffer length must match topology offset count")
+    }
+    let face_count = m.topology.face_offsets.len() - 1u64
+    if m.materials.len() != face_count {
+        return ba_core.bail("material count must match face count")
+    }
+    if m.smooth.len() != face_count {
+        return ba_core.bail("smooth count must match face count")
+    }
+    .Ok(())
+}
+
+priv fn gnmt_max_abs3(v: math.Vec3) -> f32 {
+    std.f32.max(std.f32.max(v.x.abs(), v.y.abs()), v.z.abs())
+}
+
+priv fn gnmt_unit_normal(v: math.Vec3) -> math.Vec3 {
+    let max = gnmt_max_abs3(v)
+    if max == 0.0f32 {
+        return math.Vec3.ZERO
+    }
+    if !(max >= 1.0e-8f32 && max <= 1.0e8f32) {
+        v.scale(1.0f32 / max).normalize_or_zero()
+    } else {
+        v.normalize_or_zero()
+    }
+}
+
+priv fn gnmt_compute_normals(positions: Vec<math.Vec4>, topology: Topology) -> Result<Vec<math.Vec4>, ba_core.Error> {
+    let n = positions.len()
+    let f = topology.face_offsets.len() - 1u64
+    gnmt_check_size(f)?
+    let out: Vec<math.Vec4> = Vec.filled(n, math.Vec4.ZERO)
+    let incidence: Vec<u32> = Vec.filled(n, 0u32)
+    let ii = 0u64
+    while ii < topology.indices.len() {
+        let id = topology.indices[ii].to_u64()
+        incidence[id] = incidence[id] + 1u32
+        ii += 1u64
+    }
+    let fi = 0u64
+    while fi < f {
+        let start = topology.face_offsets[fi].to_u64()
+        let end = topology.face_offsets[fi + 1u64].to_u64()
+        let flen = end - start
+        let first_id = topology.indices[start].to_u64()
+        let origin = positions[first_id].truncate().scale(0.5f32)
+        let extent = 0.0f32
+        let j = 1u64
+        while j < flen {
+            let pj = positions[topology.indices[start + j].to_u64()].truncate().scale(0.5f32)
+            let e = gnmt_max_abs3(pj.sub(origin))
+            extent = std.f32.max(extent, e)
+            j += 1u64
+        }
+        let factor = if extent > 1.0e30f32 {
+            1.0e-30f32
+        } else if extent > 1.0e8f32 {
+            1.0e6f32 / extent
+        } else if extent > 0.0f32 && extent < 1.0e-8f32 {
+            1.0f32 / std.f32.max(extent, std.f32.MIN_POSITIVE)
+        } else {
+            1.0f32
+        }
+        let normal_acc = math.Vec3.ZERO
+        let k = 1u64
+        while k + 1u64 < flen {
+            let a = positions[topology.indices[start + k].to_u64()].truncate().scale(0.5f32).sub(origin).scale(factor)
+            let b = positions[topology.indices[start + k + 1u64].to_u64()].truncate().scale(0.5f32).sub(origin).scale(factor)
+            normal_acc = normal_acc.add(a.cross(b))
+            k += 1u64
+        }
+        let normal = gnmt_unit_normal(normal_acc)
+        let ci = 0u64
+        while ci < flen {
+            let id = topology.indices[start + ci].to_u64()
+            if incidence[id] == 1u32 {
+                out[id] = normal.extend(0.0f32)
+                ci += 1u64
+                continue
+            }
+            let prev_id = topology.indices[start + ((ci + flen - 1u64) % flen)].to_u64()
+            let next_id = topology.indices[start + ((ci + 1u64) % flen)].to_u64()
+            let u = gnmt_unit_normal(positions[prev_id].truncate().scale(0.5f32).sub(positions[id].truncate().scale(0.5f32)))
+            let v_next = gnmt_unit_normal(positions[next_id].truncate().scale(0.5f32).sub(positions[id].truncate().scale(0.5f32)))
+            let dot = u.dot(v_next)
+            let m = 1.0f32 - (1.0f32 - std.f32.min(dot.abs(), 1.0f32))
+            let half_chord = if m > 0.9f32 {
+                let d = u.sub(v_next.scale(std.f32.signum(dot)))
+                let max = gnmt_max_abs3(d)
+                let len = if max > 0.0f32 && max < 1.0e-8f32 {
+                    d.scale(1.0f32 / max).length() * max
+                } else {
+                    d.length()
+                }
+                len * 0.70710677f32
+            } else {
+                (1.0f32 - m).sqrt()
+            }
+            let a = half_chord * (1.5707964f32 + m * (-0.21330099f32 + m * (0.07798048f32 - m * 0.02164095f32)))
+            let angle = if dot < 0.0f32 { 3.1415927f32 - a } else { a }
+            out[id] = out[id].add(normal.scale(angle).extend(0.0f32))
+            ci += 1u64
+        }
+        fi += 1u64
+    }
+    let vi = 0u64
+    while vi < n {
+        if incidence[vi] == 0u32 {
+            out[vi] = positions[vi].truncate().extend(0.0f32)
+        }
+        out[vi] = gnmt_unit_normal(out[vi].truncate()).extend(0.0f32)
+        vi += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn gnmt_mesh_from_parts(
+    positions: Vec<math.Vec4>,
+    uvs: Vec<math.Vec2>,
+    topology: Topology,
+    materials: Vec<u32>,
+    smooth: Vec<u32>,
+) -> Result<Mesh, ba_core.Error> {
+    let vertex_count = positions.len()
+    gnmt_check_size(vertex_count)?
+    gnmt_validate_topology(topology, vertex_count)?
+    let uv_data = if vertex_count > 0u64 && uvs.is_empty() {
+        Vec.filled<math.Vec2>(vertex_count, math.Vec2.ZERO)
+    } else {
+        if uvs.len() != vertex_count {
+            return ba_core.bail("uv count must match vertex count")
+        }
+        uvs.clone()
+    }
+    let face_count = topology.face_offsets.len() - 1u64
+    if materials.len() != face_count {
+        return ba_core.bail("material count must match face count")
+    }
+    if smooth.len() != face_count {
+        return ba_core.bail("smooth count must match face count")
+    }
+    let indices = topology.indices.clone()
+    let face_offsets = topology.face_offsets.clone()
+    let normals = gnmt_compute_normals(positions, topology)?
+    .Ok(Mesh {
+        positions: positions.clone()
+        normals: normals
+        uvs: uv_data
+        topology: topology.clone()
+        indices: indices
+        face_offsets: face_offsets
+        materials: materials.clone()
+        smooth: smooth.clone()
+    })
+}
+
+pub fn gnmt_mesh_new(positions: [math.Vec3], topology: Topology, uvs: [math.Vec2]) -> Result<Mesh, ba_core.Error> {
+    let vertex_count = positions.len()
+    let fi = 0u64
+    while fi < vertex_count {
+        if !positions[fi].is_finite() {
+            return ba_core.bail("non-finite mesh data")
+        }
+        fi += 1u64
+    }
+    let ui = 0u64
+    while ui < uvs.len() {
+        if !uvs[ui].is_finite() {
+            return ba_core.bail("non-finite mesh data")
+        }
+        ui += 1u64
+    }
+    gnmt_check_size(vertex_count)?
+    if !uvs.is_empty() && uvs.len() != vertex_count {
+        return ba_core.bail("uv count must be 0 or match vertex count")
+    }
+    gnmt_validate_topology(topology, vertex_count)?
+    let position_data: Vec<math.Vec4> = Vec.with_capacity(vertex_count)
+    let pi = 0u64
+    while pi < vertex_count {
+        let p = positions[pi]
+        position_data.push(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+        pi += 1u64
+    }
+    let uv_data: Vec<math.Vec2> = if uvs.is_empty() {
+        Vec.filled<math.Vec2>(vertex_count, math.Vec2.ZERO)
+    } else {
+        uvs.to_vec()
+    }
+    let face_count = topology.face_offsets.len() - 1u64
+    gnmt_mesh_from_parts(position_data, uv_data, topology, Vec.filled(face_count, 0u32), Vec.filled(face_count, 1u32))
+}
+
+pub fn gnmt_mesh_with_positions(m: Mesh, positions: Vec<math.Vec4>) -> Result<Mesh, ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    let vertex_count = m.positions.len()
+    if positions.len() != vertex_count {
+        return ba_core.bail("positions length must match vertex count")
+    }
+    let normals = gnmt_compute_normals(positions, m.topology)?
+    let indices = m.indices.clone()
+    let face_offsets = m.face_offsets.clone()
+    let uvs = m.uvs.clone()
+    let topology = m.topology.clone()
+    let materials = m.materials.clone()
+    let smooth = m.smooth.clone()
+    .Ok(Mesh {
+        positions: positions.clone()
+        normals: normals
+        uvs: uvs
+        topology: topology
+        indices: indices
+        face_offsets: face_offsets
+        materials: materials
+        smooth: smooth
+    })
+}
+
+@overflow(wrap)
+priv fn gnmt_noise_finalize(a_in: u32, b_in: u32, c_in: u32) -> u32 {
+    let a = a_in
+    let b = b_in
+    let c = c_in
+    c = (c ^ b) - std.u32.rotate_left(b, 14u32)
+    a = (a ^ c) - std.u32.rotate_left(c, 11u32)
+    b = (b ^ a) - std.u32.rotate_left(a, 25u32)
+    c = (c ^ b) - std.u32.rotate_left(b, 16u32)
+    a = (a ^ c) - std.u32.rotate_left(c, 4u32)
+    b = (b ^ a) - std.u32.rotate_left(a, 14u32)
+    (c ^ b) - std.u32.rotate_left(b, 24u32)
+}
+
+@overflow(wrap)
+priv fn gnmt_noise_hash(keys: [u32; 3], has_extra: bool, extra: u32) -> u32 {
+    let base = if has_extra { 0xdeadbf0cu32 } else { 0xdeadbf08u32 }
+    let a = base + keys[0]
+    let b = base + keys[1]
+    let c = base + keys[2]
+    if has_extra {
+        a = a - c ^ std.u32.rotate_left(c, 4u32)
+        c = c + b
+        b = b - a ^ std.u32.rotate_left(a, 6u32)
+        a = a + c
+        c = c - b ^ std.u32.rotate_left(b, 8u32)
+        b = b + a
+        a = a - c ^ std.u32.rotate_left(c, 16u32)
+        c = c + b
+        b = b - a ^ std.u32.rotate_left(a, 19u32)
+        a = a + c
+        c = c - b ^ std.u32.rotate_left(b, 4u32)
+        b = b + a
+        a = a + extra
+    }
+    gnmt_noise_finalize(a, b, c)
+}
+
+priv fn gnmt_noise_mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn gnmt_noise_corner(bx: f32, by: f32, bz: f32, fx: f32, fy: f32, fz: f32, hx: f32, hy: f32, hz: f32) -> f32 {
+    let kx = (bx + hx).to_i32().to_u32()
+    let ky = (by + hy).to_i32().to_u32()
+    let kz = (bz + hz).to_i32().to_u32()
+    let h = gnmt_noise_hash([kx, ky, kz], false, 0u32) & 15u32
+    let dx = fx - hx
+    let dy = fy - hy
+    let dz = fz - hz
+    let u = if h < 8u32 { dx } else { dy }
+    let v = if h <= 3u32 {
+        dy
+    } else if h == 12u32 || h == 14u32 {
+        dx
+    } else {
+        dz
+    }
+    let su = if (h & 1u32) == 0u32 { u } else { -u }
+    let sv = if (h & 2u32) == 0u32 { v } else { -v }
+    su + sv
+}
+
+priv fn gnmt_perlin(p_in: math.Vec3) -> f32 {
+    let px = p_in.x % 100000.0f32 + if p_in.x.abs() >= 1.0e6f32 { 0.5f32 } else { 0.0f32 }
+    let py = p_in.y % 100000.0f32 + if p_in.y.abs() >= 1.0e6f32 { 0.5f32 } else { 0.0f32 }
+    let pz = p_in.z % 100000.0f32 + if p_in.z.abs() >= 1.0e6f32 { 0.5f32 } else { 0.0f32 }
+    let p = math.Vec3.new(px, py, pz)
+    let base = p.floor()
+    let f = p.sub(base)
+    let fadef = f.mul(f).mul(f).mul(f.mul(f.scale(6.0f32).sub(math.Vec3.splat(15.0f32))).add(math.Vec3.splat(10.0f32)))
+    let fade_x = fadef.x
+    let fade_y = fadef.y
+    let fade_z = fadef.z
+    let c000 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 0.0f32, 0.0f32, 0.0f32)
+    let c100 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 1.0f32, 0.0f32, 0.0f32)
+    let c010 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 0.0f32, 1.0f32, 0.0f32)
+    let c110 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 1.0f32, 1.0f32, 0.0f32)
+    let c001 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 0.0f32, 0.0f32, 1.0f32)
+    let c101 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 1.0f32, 0.0f32, 1.0f32)
+    let c011 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 0.0f32, 1.0f32, 1.0f32)
+    let c111 = gnmt_noise_corner(base.x, base.y, base.z, f.x, f.y, f.z, 1.0f32, 1.0f32, 1.0f32)
+    let row00 = gnmt_noise_mix(c000, c100, fade_x)
+    let row10 = gnmt_noise_mix(c010, c110, fade_x)
+    let row01 = gnmt_noise_mix(c001, c101, fade_x)
+    let row11 = gnmt_noise_mix(c011, c111, fade_x)
+    let plane0 = gnmt_noise_mix(row00, row10, fade_y)
+    let plane1 = gnmt_noise_mix(row01, row11, fade_y)
+    gnmt_noise_mix(plane0, plane1, fade_z) * 0.982f32
+}
+
+pub fn gnmt_noise3d(p: math.Vec3, detail: u32, roughness: f32) -> f32 {
+    let sum = 0.0f32
+    let norm = 0.0f32
+    let amp = 1.0f32
+    let freq = 1.0f32
+    let i = 0u32
+    while i <= detail {
+        sum += gnmt_perlin(p.scale(freq)) * amp
+        norm += amp
+        amp *= roughness
+        freq *= 2.0f32
+        i += 1u32
+    }
+    0.5f32 * sum / norm + 0.5f32
+}
+
+priv fn gnmt_noise_jitter(kx: u32, ky: u32, kz: u32, extra_idx: i32) -> f32 {
+    if extra_idx < 0 {
+        gnmt_noise_hash([kx, ky, kz], false, 0u32).to_f32() / 4294967295.0f32
+    } else {
+        gnmt_noise_hash([kx, ky, kz], true, extra_idx.to_u32()).to_f32() / 4294967295.0f32
+    }
+}
+
+pub fn gnmt_voronoi3d(p: math.Vec3) -> f32 {
+    let cell = p.floor()
+    let local = p.sub(cell)
+    let best = std.f32.MAX
+    let z = -1i32
+    while z <= 1i32 {
+        let y = -1i32
+        while y <= 1i32 {
+            let x = -1i32
+            while x <= 1i32 {
+                let ox = x.to_f32()
+                let oy = y.to_f32()
+                let oz = z.to_f32()
+                let kx = (cell.x + ox).to_bits()
+                let ky = (cell.y + oy).to_bits()
+                let kz = (cell.z + oz).to_bits()
+                let jx = gnmt_noise_jitter(kx, ky, kz, -1i32)
+                let jy = gnmt_noise_jitter(kx, ky, kz, 1i32)
+                let jz = gnmt_noise_jitter(kx, ky, kz, 2i32)
+                let q = math.Vec3.new(ox + jx, oy + jy, oz + jz)
+                best = std.f32.min(best, local.distance_sq(q))
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    best.sqrt()
+}
+
+pub fn Texture.sample(slf: Texture, p: math.Vec3, uv: math.Vec2) -> f32 {
+    match slf {
+        .Noise { scale, detail, roughness } => gnmt_noise3d(p.scale(scale), detail, roughness)
+        .Voronoi { scale } => gnmt_voronoi3d(p.scale(scale))
+        .Wave { scale, distortion, phase } => 0.5f32 + 0.5f32 * std.f32.sin(p.x * scale + distortion * std.f32.sin(p.y * scale) + phase)
+        .Height { size, pixels } => {
+            let w = size[0u64]
+            let h = size[1u64]
+            let xy = uv.clamp(math.Vec2.ZERO, math.Vec2.ONE).mul(
+                math.Vec2.new((w - 1u32).to_f32(), (h - 1u32).to_f32())
+            )
+            let x = xy.x.to_u32()
+            let y = xy.y.to_u32()
+            let t = xy.fract()
+            let x1 = if x + 1u32 < w { x + 1u32 } else { w - 1u32 }
+            let y1 = if y + 1u32 < h { y + 1u32 } else { h - 1u32 }
+            let a = pixels[(y * w + x).to_u64()]
+            let b = pixels[(y * w + x1).to_u64()]
+            let row0 = a + (b - a) * t.x
+            let c = pixels[(y1 * w + x).to_u64()]
+            let d = pixels[(y1 * w + x1).to_u64()]
+            let row1 = c + (d - c) * t.x
+            row0 + (row1 - row0) * t.y
+        }
+    }
+}
+
+priv fn gnmt_displace_validate(d: Displace) -> Result<(), ba_core.Error> {
+    if !(d.strength.is_finite() && d.midlevel.is_finite()) {
+        return ba_core.bail("invalid displacement")
+    }
+    let valid = match d.texture {
+        .Noise { scale, detail, roughness } => scale.is_finite() && detail <= 30u32 && roughness >= 0.0f32 && roughness <= 1.0f32
+        .Voronoi { scale } => scale.is_finite()
+        .Wave { scale, distortion, phase } => scale.is_finite() && distortion.is_finite() && phase.is_finite()
+        .Height { size, pixels } => {
+            let w = size[0u64]
+            let h = size[1u64]
+            let ok = w > 0u32 && h > 0u32
+            if ok {
+                match ba_core.checked_mul_u32(w, h) {
+                    .Some(n) => {
+                        if n.to_u64() != pixels.len() {
+                            ok = false
+                        } else {
+                            let i = 0u64
+                            while i < pixels.len() {
+                                if !pixels[i].is_finite() {
+                                    ok = false
+                                    break
+                                }
+                                i += 1u64
+                            }
+                        }
+                    }
+                    .None => {
+                        ok = false
+                    }
+                }
+            }
+            ok
+        }
+    }
+    if !valid {
+        return ba_core.bail("invalid texture parameters")
+    }
+    .Ok(())
+}
+
+pub fn Displace.apply(slf: Displace, _e: Engine, m: Mesh) -> Result<Mesh, ba_core.Error> {
+    gnmt_displace_validate(slf)?
+    gnmt_mesh_validate(m)?
+    let vc = m.positions.len()
+    if vc == 0u64 || slf.strength == 0.0f32 {
+        return .Ok(m.clone())
+    }
+    let positions: Vec<math.Vec4> = Vec.with_capacity(vc)
+    let i = 0u64
+    while i < vc {
+        let p = m.positions[i].truncate()
+        let dir = match slf.direction {
+            .Normal => m.normals[i].truncate()
+            .X => math.Vec3.X
+            .Y => math.Vec3.Y
+            .Z => math.Vec3.Z
+        }
+        let offset = slf.strength * (slf.texture.sample(p, m.uvs[i]) - slf.midlevel)
+        let q = p.add(dir.scale(offset))
+        positions.push(math.Vec4.new(q.x, q.y, q.z, 1.0f32))
+        i += 1u64
+    }
+    gnmt_mesh_with_positions(m, positions)
+}
+
+pub fn Modifier.needs_host(op: Modifier) -> bool {
+    match op {
+        .Mirror(m) => m.requires_coordinates()
+        .Array(a) => a.requires_coordinates()
+        _ => false
+    }
+}
+
+pub fn Modifier.apply(op: Modifier, e: Engine, mesh: Mesh) -> Result<Mesh, ba_core.Error> {
+    match op {
+        .Subsurf(s) => s.apply(e, mesh)
+        .Mirror(m) => m.apply(e, mesh)
+        .Array(a) => a.apply(e, mesh)
+        .Solidify(s) => s.apply(e, mesh)
+        .Bevel(b) => b.apply(e, mesh)
+        .Displace(d) => d.apply(e, mesh)
+        .Armature(a) => a.apply(e, mesh)
+    }
+}
+
+pub fn evaluate_modifier(e: Engine, input: Mesh, op: Modifier) -> Result<Mesh, ba_core.Error> {
+    op.apply(e, input)
+}
+
+pub fn evaluate_stack(e: Engine, input: Mesh, stack: [Modifier]) -> Result<Mesh, ba_core.Error> {
+    let mesh = input.clone()
+    let i = 0u64
+    while i < stack.len() {
+        mesh = stack[i].apply(e, mesh)?
+        i += 1u64
+    }
+    .Ok(mesh)
+}

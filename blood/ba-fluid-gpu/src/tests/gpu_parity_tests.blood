@@ -1,0 +1,3689 @@
+namespace ba_fluid_gpu.tests
+
+// Real-GPU (Linux Vulkan and macOS Metal) physics, invariant, SOTA droplet,
+// VRAM-resident and Rust-oracle differential parity tests for ba_fluid_gpu.
+// Every test body is one shared gp_run_* function invoked by both the Vulkan
+// and Metal test wrappers. Self-contained golden assertions run everywhere;
+// raw binary oracle diffs engage when BAKU_ORACLE_DIR is set.
+
+priv struct GPStats {
+    pub total: u64
+    pub active: u64
+    pub mass: f64
+    pub com: [f64; 3]
+    pub mean_v: [f64; 3]
+    pub max_speed: f32
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+priv fn gp_check_f32(got: f32, want: f32, tol: f32, label: str) needs { std.sys.Stdio } {
+    let d = std.f32.abs(got - want)
+    if !(d <= tol) {
+        std.sys.Stdio.eprintln("GPU_PARITY_FAIL $label got=$got want=$want diff=$d tol=$tol")
+    }
+    assert d <= tol
+}
+
+priv fn gp_check_f64(got: f64, want: f64, tol: f64, label: str) needs { std.sys.Stdio } {
+    let d = std.f64.abs(got - want)
+    if !(d <= tol) {
+        std.sys.Stdio.eprintln("GPU_PARITY_FAIL $label got=$got want=$want diff=$d tol=$tol")
+    }
+    assert d <= tol
+}
+
+priv fn gp_check_u64(got: u64, want: u64, tol: u64, label: str) needs { std.sys.Stdio } {
+    let d = if got >= want { got - want } else { want - got }
+    if d > tol {
+        std.sys.Stdio.eprintln("GPU_PARITY_FAIL $label got=$got want=$want diff=$d tol=$tol")
+    }
+    assert d <= tol
+}
+
+priv fn gp_check_i64(got: i64, want: i64, tol: i64, label: str) needs { std.sys.Stdio } {
+    let d = if got >= want { got - want } else { want - got }
+    if d > tol {
+        std.sys.Stdio.eprintln("GPU_PARITY_FAIL $label got=$got want=$want diff=$d tol=$tol")
+    }
+    assert d <= tol
+}
+
+priv fn gp_oracle_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_ORACLE_DIR") {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) }
+        .None => .None
+    }
+}
+
+priv fn gp_read_fs_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let r: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    r
+}
+
+priv fn gp_make_dir(path: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+priv fn gp_temp_dir(prefix: str) -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { ba_fluid_gpu.FluidError } {
+    let td: std.r#test.TempDir = try {
+        std.r#test.TempDir.with_prefix(prefix)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    td
+}
+
+priv fn gp_parse_json_bytes(bytes: [u8]) -> std.json.Value fails { ba_fluid_gpu.FluidError } {
+    let v = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => fail ba_fluid_gpu.err_config("invalid JSON bytes in GPU parity test")
+    }
+    v
+}
+
+priv fn gp_json_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn gp_json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match gp_json_obj_get(v, key) {
+        .Some(found) => .Some(found.as_u64() ?? 0u64)
+        .None => .None
+    }
+}
+
+priv fn gp_particle_words20(p: ba_fluid_gpu.GpuParticle) -> [f32; 20] {
+    [
+        p.pos_mass[0], p.pos_mass[1], p.pos_mass[2], p.pos_mass[3],
+        p.vel_vol[0], p.vel_vol[1], p.vel_vol[2], p.vel_vol[3],
+        p.c0_wet[0], p.c0_wet[1], p.c0_wet[2], p.c0_wet[3],
+        p.c1_age[0], p.c1_age[1], p.c1_age[2], p.c1_age[3],
+        p.c2_flags[0], p.c2_flags[1], p.c2_flags[2], p.c2_flags[3],
+    ]
+}
+
+priv fn gp_pstats(ps: [ba_fluid_gpu.GpuParticle]) -> GPStats {
+    let active = 0u64
+    let mass = 0.0f64
+    let sums = [0.0f64, 0.0f64, 0.0f64]
+    let vs = [0.0f64, 0.0f64, 0.0f64]
+    let max_speed = 0.0f32
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for p in ps {
+        let flags = std.f32.to_bits(p.c2_flags[3])
+        if (flags & 1u32) != 0u32 {
+            active += 1u64
+            let m = p.pos_mass[3].to_f64()
+            mass += m
+            let axis = 0u64
+            while axis < 3u64 {
+                let c = p.pos_mass[axis]
+                sums[axis] += m * c.to_f64()
+                vs[axis] += p.vel_vol[axis].to_f64()
+                if c < lo[axis] { lo[axis] = c }
+                if c > hi[axis] { hi[axis] = c }
+                axis += 1u64
+            }
+            let vx = p.vel_vol[0]
+            let vy = p.vel_vol[1]
+            let vz = p.vel_vol[2]
+            let sp = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+            if sp > max_speed { max_speed = sp }
+        }
+    }
+    let com = [0.0f64, 0.0f64, 0.0f64]
+    let mean_v = [0.0f64, 0.0f64, 0.0f64]
+    if active > 0u64 {
+        let inv = 1.0f64 / active.to_f64()
+        let axis = 0u64
+        while axis < 3u64 {
+            if mass != 0.0f64 {
+                com[axis] = sums[axis] / mass
+            } else {
+                com[axis] = sums[axis] * inv
+            }
+            mean_v[axis] = vs[axis] * inv
+            axis += 1u64
+        }
+    } else {
+        let axis = 0u64
+        while axis < 3u64 {
+            lo[axis] = 0.0f32
+            hi[axis] = 0.0f32
+            axis += 1u64
+        }
+    }
+    GPStats {
+        total: ps.len(),
+        active: active,
+        mass: mass,
+        com: com,
+        mean_v: mean_v,
+        max_speed: max_speed,
+        min: lo,
+        max: hi,
+    }
+}
+
+priv fn gp_sum_volume(ps: [ba_fluid_gpu.GpuParticle]) -> f64 {
+    let total = 0.0f64
+    for p in ps {
+        if (std.f32.to_bits(p.c2_flags[3]) & 1u32) != 0u32 {
+            total += p.vel_vol[3].to_f64()
+        }
+    }
+    total
+}
+
+priv fn gp_water_cfg(max_particles: u32) -> ba_fluid_gpu.config.LiquidConfig {
+    let l = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+    l.max_particles = max_particles
+    l.narrow_band = .Some(false)
+    l.pressure_iters = 16u32
+    l.whitewater.enabled = false
+    l.foam.enabled = false
+    l.v6 = false
+    l
+}
+
+priv fn gp_box_emitter(
+    id: str,
+    min: [f32; 3],
+    max: [f32; 3],
+    vel: [f32; 3],
+    ppc: u32,
+) -> ba_fluid_gpu.emitter.LiquidEmitter {
+    ba_fluid_gpu.emitter.LiquidEmitter {
+        id: id.clone(),
+        shape: .Box { min: min, max: max },
+        initial_velocity: vel,
+        continuous: false,
+        particles_per_cell: ppc,
+        start_frame: 0u32,
+        end_frame: .Some(0u32),
+        jitter: 0.5f32,
+        enabled: true,
+    }
+}
+
+priv fn gp_sphere_emitter(
+    id: str,
+    center: [f32; 3],
+    radius: f32,
+    vel: [f32; 3],
+    ppc: u32,
+    jitter: f32,
+) -> ba_fluid_gpu.emitter.LiquidEmitter {
+    ba_fluid_gpu.emitter.LiquidEmitter {
+        id: id.clone(),
+        shape: .Sphere { center: center, radius: radius },
+        initial_velocity: vel,
+        continuous: false,
+        particles_per_cell: ppc,
+        start_frame: 0u32,
+        end_frame: .Some(0u32),
+        jitter: jitter,
+        enabled: true,
+    }
+}
+
+priv fn gp_sticky_box(id: str, center: [f32; 3], half: [f32; 3]) -> ba_fluid_gpu.collider.Collider {
+    ba_fluid_gpu.collider.Collider {
+        id: id.clone(),
+        shape: .Box { center: center, half_extents: half },
+        sticky: true,
+    }
+}
+
+priv fn gp_sphere_collider(id: str, center: [f32; 3], radius: f32) -> ba_fluid_gpu.collider.Collider {
+    ba_fluid_gpu.collider.Collider {
+        id: id.clone(),
+        shape: .Sphere { center: center, radius: radius },
+        sticky: false,
+    }
+}
+
+priv fn gp_make_fib_particles(
+    n: u64,
+    center: [f32; 3],
+    radius: f32,
+    dx: f32,
+) -> Vec<ba_fluid_gpu.GpuParticle> {
+    let out = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(n)
+    let vol = dx * dx * dx
+    let mass = 1000.0f32 * vol
+    let golden = ba_fluid_gpu.PI_F32 * (3.0f32 - std.f32.sqrt(5.0f32))
+    let i = 0u64
+    while i < n {
+        let z = 1.0f32 - 2.0f32 * (i.to_f32() + 0.5f32) / n.to_f32()
+        let r = std.f32.sqrt(std.f32.max(1.0f32 - z * z, 0.0f32))
+        let phi = golden * i.to_f32()
+        let p = [
+            center[0] + radius * r * std.f32.cos(phi),
+            center[1] + radius * r * std.f32.sin(phi),
+            center[2] + radius * z,
+        ]
+        out.push(ba_fluid_gpu.GpuParticle {
+            pos_mass: [p[0], p[1], p[2], mass],
+            vel_vol: [0.0f32, 0.0f32, 0.0f32, vol],
+            c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            c2_flags: [0.0f32, 0.0f32, 0.0f32, std.f32.from_bits(1u32)],
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn gp_compare_f32_bin(
+    our: [f32],
+    bytes: [u8],
+    label: str,
+    tol: f32,
+) needs { std.sys.Stdio } {
+    let n = our.len()
+    assert bytes.len() == n * 4u64
+    let max_d = 0.0f32
+    let sum_d = 0.0f64
+    let i = 0u64
+    while i < n {
+        let want = ba_fluid_gpu.load_f32_le(bytes, i * 4u64)
+        let d = std.f32.abs(our[i] - want)
+        if d > max_d { max_d = d }
+        sum_d += d.to_f64()
+        i += 1u64
+    }
+    let mean_d = if n > 0u64 { sum_d / n.to_f64() } else { 0.0f64 }
+    std.sys.Stdio.eprintln("PARITY $label count=$n max_abs_diff=$max_d mean_abs_diff=$mean_d")
+    assert max_d <= tol
+}
+
+priv fn gp_compare_particle_bin(
+    our: [ba_fluid_gpu.GpuParticle],
+    bytes: [u8],
+    label: str,
+    tol: f32,
+) needs { std.sys.Stdio } {
+    let n = our.len()
+    assert bytes.len() == n * 80u64
+    let max_d = 0.0f32
+    let sum_d = 0.0f64
+    let samples = 0u64
+    let flags_mismatch = 0u64
+    let rec = 0u64
+    while rec < n {
+        let w = gp_particle_words20(our[rec])
+        let off = rec * 80u64
+        let k = 0u64
+        while k < 20u64 {
+            if k == 19u64 {
+                let want_bits = std.bytes.load_u32_le(bytes, off + 76u64)
+                if want_bits != std.f32.to_bits(w[19]) {
+                    flags_mismatch += 1u64
+                }
+            } else {
+                let want = ba_fluid_gpu.load_f32_le(bytes, off + k * 4u64)
+                let d = std.f32.abs(w[k] - want)
+                if d > max_d { max_d = d }
+                sum_d += d.to_f64()
+                samples += 1u64
+            }
+            k += 1u64
+        }
+        rec += 1u64
+    }
+    let mean_d = if samples > 0u64 { sum_d / samples.to_f64() } else { 0.0f64 }
+    std.sys.Stdio.eprintln("PARITY $label count=$n max_abs_diff=$max_d mean_abs_diff=$mean_d flags_mismatch=$flags_mismatch")
+    assert max_d <= tol
+}
+
+priv fn gp_particle_key(p: ba_fluid_gpu.GpuParticle) -> [u32; 4] {
+    [
+        std.f32.to_bits(p.pos_mass[0]),
+        std.f32.to_bits(p.pos_mass[1]),
+        std.f32.to_bits(p.pos_mass[2]),
+        std.f32.to_bits(p.pos_mass[3]),
+    ]
+}
+
+priv fn gp_cmp_key(a: [u32; 4], b: [u32; 4]) -> Ordering {
+    let i = 0u64
+    while i < 4u64 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1u64
+    }
+    .Equal
+}
+
+priv fn gp_sorted_keys(ps: [ba_fluid_gpu.GpuParticle]) -> Vec<[u32; 4]> {
+    let keys = Vec.with_capacity<[u32; 4]>(ps.len())
+    for p in ps {
+        keys.push(gp_particle_key(p))
+    }
+    keys.sort_by { (a: [u32; 4], b: [u32; 4]) -> Ordering => gp_cmp_key(a, b) }
+    keys
+}
+
+priv fn gp_keys_equal(a: [[u32; 4]], b: [[u32; 4]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        let ka = a[i]
+        let kb = b[i]
+        let j = 0u64
+        while j < 4u64 {
+            if ka[j] != kb[j] {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gp_count_stuck(ps: [ba_fluid_gpu.GpuParticle]) -> u64 {
+    let n = 0u64
+    for p in ps {
+        let f = std.f32.to_bits(p.c2_flags[3])
+        if (f & 1u32) != 0u32 && (f & 2u32) != 0u32 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn gp_mesh_finite(mesh: ba_fluid_gpu.FluidMesh) -> bool {
+    for p in mesh.positions {
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return false
+        }
+    }
+    for v in mesh.velocities {
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+            return false
+        }
+    }
+    for n in mesh.normals {
+        if !std.f32.is_finite(n[0]) || !std.f32.is_finite(n[1]) || !std.f32.is_finite(n[2]) {
+            return false
+        }
+    }
+    let vc = mesh.positions.len()
+    for idx in mesh.indices {
+        if idx.to_u64() >= vc {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. free_fall
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_free_fall() needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [24u32, 24u32, 24u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.2f32, 1.2f32, 1.2f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: gp_water_cfg(20000u32),
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_emitter(gp_box_emitter("water_box", [0.48f32, 0.48f32, 0.68f32], [0.72f32, 0.72f32, 0.92f32], [0.0f32, 0.0f32, 0.0f32], 4u32))?
+        let report = session.validate_scene()?
+        assert report.is_clean()
+        let f = 0u32
+        while f < 6u32 {
+            let _ = session.step_frame(mut ctx)?
+            f += 1u32
+        }
+        let ps = session.read_particles(mut ctx)?
+        assert ps.len() == 441u64
+        let st = gp_pstats(ps.view_of())
+        gp_check_u64(st.active, 441u64, 0u64, "free_fall active")
+        gp_check_f64(st.mass, 13.78125f64, 1.0e-5f64, "free_fall mass")
+        gp_check_f64(st.com[2], 0.742840894f64, 0.005f64, "free_fall com_z")
+        gp_check_f64(st.mean_v[2], -0.980186614f64, 0.02f64, "free_fall mean_vz")
+        std.sys.Stdio.eprintln("PARITY free_fall active=${st.active} mass=${st.mass} com_z=${st.com[2]} mean_vz=${st.mean_v[2]}")
+        match gp_oracle_dir() {
+            .Some(dir) => {
+                let bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "free_fall_f6.bin"))?
+                gp_compare_particle_bin(ps.view_of(), bytes.view_of(), "free_fall_f6", 0.02f32)
+            }
+            .None => {}
+        }
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL free_fall: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. dam_break_and_mesher
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_dam_break_and_mesher() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [32u32, 32u32, 32u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: gp_water_cfg(50000u32),
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                anisotropic: true,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let emitter = gp_box_emitter("dam", [0.08f32, 0.08f32, 0.08f32], [0.40f32, 0.92f32, 0.65f32], [0.0f32, 0.0f32, 0.0f32], 4u32)
+        let init_ps = emitter.emit_particles(cfg, 0u32, cfg.seed, cfg.liquid.max_particles.to_u64())?
+        let init_st = gp_pstats(init_ps.view_of())
+        gp_check_f32(init_st.max[0], 0.40f32, 0.03f32, "dam_break init max_x")
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_emitter(emitter)?
+        let f = 0u32
+        while f < 10u32 {
+            let _ = session.step_frame(mut ctx)?
+            f += 1u32
+        }
+        let ps = session.read_particles(mut ctx)?
+        assert ps.len() == 19683u64
+        let st = gp_pstats(ps.view_of())
+        gp_check_u64(st.active, 19683u64, 0u64, "dam_break active")
+        gp_check_f64(st.mass, 150.169372558594f64, 1.0e-3f64, "dam_break mass")
+        let drift = std.f64.abs(st.mass - init_st.mass) / std.f64.max(init_st.mass, 1.0e-30f64)
+        assert drift < 1.0e-4f64
+        gp_check_f32(st.max[0], 0.495247275f32, 0.03f32, "dam_break final max_x")
+        std.sys.Stdio.eprintln("PARITY dam_break active=${st.active} mass=${st.mass} rel_drift=$drift max_x=${st.max[0]}")
+        let mesh = session.extract_mesh(mut ctx)?
+        assert !mesh.is_empty()
+        assert gp_mesh_finite(mesh)
+        let open = ba_fluid_gpu.mesh_ops.open_boundary_stats(mesh)
+        assert open.0 == 0u64 && open.1 == 0u64
+        let vol = ba_fluid_gpu.mesh_ops.signed_volume(mesh)
+        let vdiff = std.f64.abs(vol - 0.150175869f64)
+        assert vdiff <= 0.15f64 * 0.10f64
+        let vram = session.extract_mesh_gpu_resident(mut ctx)?
+        assert vram.vertex_count > 0u32
+        assert vram.triangle_count > 0u32
+        assert vram.vertex_stride_bytes == 32u64
+        assert vram.vertices.bytes >= vram.vertex_count.to_u64() * 48u64
+        assert !vram.vertex_overflow && !vram.triangle_overflow
+        std.sys.Stdio.eprintln("PARITY dam_break mesh verts=${mesh.vertex_count()} tris=${mesh.triangle_count()} open=${open.0}/${open.1} signed_vol=$vol gpu_resident_v=${vram.vertex_count} gpu_resident_t=${vram.triangle_count} stride=${vram.vertex_stride_bytes}")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL dam_break: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. tilted_slope
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_tilted_slope() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let tilt = 25.0f32 * ba_fluid_gpu.PI_F32 / 180.0f32
+        let xf = ba_fluid_gpu.transform.DomainTransform.from_euler_xyz([0.0f32, 0.0f32, 0.0f32], [0.0f32, tilt, 0.0f32])?
+        let local_center = [0.28f32, 0.25f32, 0.30f32]
+        let world_center = xf.point_local_to_world(local_center)
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [32u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 0.5f32, 0.5f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            transform: xf,
+            liquid: gp_water_cfg(20000u32),
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let init_emitter = gp_sphere_emitter("slab", local_center, 0.16f32, [0.0f32, 0.0f32, 0.0f32], 4u32, 0.5f32)
+        let init_ps = init_emitter.emit_particles(cfg, 0u32, cfg.seed, cfg.liquid.max_particles.to_u64())?
+        let init_mass = gp_pstats(init_ps.view_of()).mass
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_emitter(gp_sphere_emitter("slab", world_center, 0.16f32, [0.0f32, 0.0f32, 0.0f32], 4u32, 0.5f32))?
+        let f = 0u32
+        while f < 8u32 {
+            let _ = session.step_frame(mut ctx)?
+            f += 1u32
+        }
+        let world = session.read_particles(mut ctx)?
+        let local = session.read_particles_local(mut ctx)?
+        assert world.len() == 2197u64 && local.len() == 2197u64
+        let sw = gp_pstats(world.view_of())
+        let sl = gp_pstats(local.view_of())
+        let drift = std.f64.abs(sl.mass - init_mass) / std.f64.max(init_mass, 1.0e-30f64)
+        assert drift < 1.0e-5f64
+        gp_check_f64(sl.mass, 16.761779785156f64, 1.0e-3f64, "tilted mass")
+        gp_check_f64(sw.com[0], 0.380530333f64, 0.005f64, "tilted world com_x")
+        gp_check_f64(sw.com[1], 0.250087255f64, 0.005f64, "tilted world com_y")
+        gp_check_f64(sw.com[2], 0.055440320f64, 0.005f64, "tilted world com_z")
+        gp_check_f64(sl.com[0], 0.321447515f64, 0.005f64, "tilted local com_x")
+        gp_check_f64(sl.com[1], 0.250087255f64, 0.005f64, "tilted local com_y")
+        gp_check_f64(sl.com[2], 0.211065073f64, 0.005f64, "tilted local com_z")
+        gp_check_f64(sw.mean_v[2], -1.307922176f64, 0.03f64, "tilted world mean_vz")
+        std.sys.Stdio.eprintln("PARITY tilted_slope active=${sw.active} mass=${sl.mass} drift=$drift world_com=[${sw.com[0]},${sw.com[1]},${sw.com[2]}] local_com=[${sl.com[0]},${sl.com[1]},${sl.com[2]}] mean_vz=${sw.mean_v[2]}")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL tilted_slope: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. sparse_brick_and_paging
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_sparse_brick_and_paging() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let liquid = gp_water_cfg(16384u32)
+        liquid.sparse.enabled = true
+        liquid.sparse.ghost_bricks = 1u32
+        liquid.sparse.host_paging = true
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [64u32, 64u32, 64u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [2.0f32, 2.0f32, 2.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move liquid,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_obstacle(gp_sticky_box("floor_box", [1.0f32, 1.0f32, 0.12f32], [0.5f32, 0.5f32, 0.12f32]))?
+        session.add_emitter(gp_box_emitter("sparse_block", [0.55f32, 0.55f32, 0.85f32], [0.95f32, 0.95f32, 1.15f32], [0.0f32, 0.0f32, 0.0f32], 4u32))?
+        let f = 0u32
+        while f < 8u32 {
+            let _ = session.step_frame(mut ctx)?
+            f += 1u32
+        }
+        let ps = session.read_particles(mut ctx)?
+        assert ps.len() == 6156u64
+        let st = gp_pstats(ps.view_of())
+        gp_check_u64(st.active, 6156u64, 0u64, "sparse active")
+        gp_check_f64(st.mass, 46.966552734375f64, 1.0e-3f64, "sparse mass")
+        gp_check_f64(st.com[0], 0.749872228f64, 0.01f64, "sparse com_x")
+        gp_check_f64(st.com[1], 0.749958463f64, 0.01f64, "sparse com_y")
+        gp_check_f64(st.com[2], 0.917868347f64, 0.01f64, "sparse com_z")
+        let sopt = session.sparse_stats()
+        let .Some(sstats) = sopt else {
+            fail ba_fluid_gpu.err_state("sparse_stats missing")
+        }
+        assert sstats.active_bricks < 512u32
+        gp_check_u64(sstats.active_bricks.to_u64(), 216u64, 8u64, "sparse active_bricks")
+        assert sstats.total_domain_bricks == 512u64
+        assert sstats.resident_particles == 6156u32
+        std.sys.Stdio.eprintln("PARITY sparse_brick active=${st.active} mass=${st.mass} com=[${st.com[0]},${st.com[1]},${st.com[2]}] active_bricks=${sstats.active_bricks} total_bricks=${sstats.total_domain_bricks}")
+
+        // Host-RAM paging sub-test
+        let pliq = gp_water_cfg(4096u32)
+        pliq.sparse.enabled = true
+        pliq.sparse.ghost_bricks = 1u32
+        pliq.sparse.sleep_frames = 2u32
+        pliq.sparse.sleep_speed_mps = 0.05f32
+        pliq.sparse.host_paging = true
+        let pcfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [64u32, 32u32, 32u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [16.0f32, 8.0f32, 8.0f32],
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            fps: 24.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move pliq,
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let psess = ba_fluid_gpu.session.FluidSession.new()
+        psess.init_domain(pcfg)?
+        psess.add_emitter(gp_box_emitter("rest_block", [2.0f32, 2.0f32, 2.0f32], [3.0f32, 3.0f32, 3.0f32], [0.0f32, 0.0f32, 0.0f32], 4u32))?
+        let pf = 0u32
+        while pf < 4u32 {
+            let _ = psess.step_frame(mut ctx)?
+            pf += 1u32
+        }
+        let bopt = psess.sparse_stats()
+        let .Some(before_stats) = bopt else {
+            fail ba_fluid_gpu.err_state("paging stats missing")
+        }
+        assert before_stats.sleeping_tiles >= 1u64
+        assert before_stats.sleeping_particles > 0u64
+        let before = psess.read_particles(mut ctx)?
+        let restored = psess.page_in_all_sleeping(mut ctx)?
+        assert restored >= 1u64
+        let aopt = psess.sparse_stats()
+        let .Some(after_stats) = aopt else {
+            fail ba_fluid_gpu.err_state("paging stats missing after restore")
+        }
+        assert after_stats.sleeping_tiles == 0u64
+        assert after_stats.sleeping_particles == 0u64
+        assert after_stats.paged_in_events > before_stats.paged_in_events
+        let after = psess.read_particles(mut ctx)?
+        assert before.len() == after.len()
+        let bk = gp_sorted_keys(before.view_of())
+        let ak = gp_sorted_keys(after.view_of())
+        assert gp_keys_equal(bk.view_of(), ak.view_of())
+        std.sys.Stdio.eprintln("PARITY sparse_paging before_tiles=${before_stats.sleeping_tiles} before_particles=${before_stats.sleeping_particles} restored=$restored count=${before.len()} bit_exact=true")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL sparse_brick_and_paging: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. window_shift_and_nested
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_window_shift_and_nested() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let kfs = Vec.new<ba_fluid_gpu.config.WindowKeyframe>()
+        kfs.push(ba_fluid_gpu.config.WindowKeyframe { frame: 0i32, center: [1.5f32, 1.0f32, 1.0f32] })
+        kfs.push(ba_fluid_gpu.config.WindowKeyframe { frame: 6i32, center: [3.9f32, 1.0f32, 1.0f32] })
+        let win = ba_fluid_gpu.config.WindowConfig {
+            enabled: true,
+            keyframes: move kfs,
+            sponge_cells: 0u32,
+            ..ba_fluid_gpu.config.WindowConfig.default()
+        }
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [24u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [3.0f32, 2.0f32, 2.0f32],
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.open_all(),
+            window: move win,
+            liquid: gp_water_cfg(4096u32),
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_emitter(gp_box_emitter("slug", [1.0f32, 0.8f32, 0.8f32], [1.6f32, 1.2f32, 1.2f32], [24.0f32, 0.0f32, 0.0f32], 4u32))?
+        session.add_emitter(gp_box_emitter("trailing", [0.25f32, 0.8f32, 0.8f32], [0.55f32, 1.2f32, 1.2f32], [0.0f32, 0.0f32, 0.0f32], 4u32))?
+        let culled_total = 0u64
+        let stats_last: Option<ba_fluid_gpu.window.WindowShiftStats> = .None
+        let f = 0u32
+        while f < 6u32 {
+            let _ = session.step_frame(mut ctx)?
+            match session.last_window_stats() {
+                .Some(w) => {
+                    culled_total += w.culled_particles
+                    stats_last = .Some(w)
+                }
+                .None => {}
+            }
+            f += 1u32
+        }
+        let ps = session.read_particles(mut ctx)?
+        let st = gp_pstats(ps.view_of())
+        gp_check_u64(st.active, 180u64, 5u64, "window active")
+        gp_check_f64(st.mass, 87.890625f64, 1.0e-3f64, "window mass")
+        gp_check_f64(st.com[0], 3.701036893f64, 0.05f64, "window com_x")
+        gp_check_f64(st.mean_v[0], 24.009457291f64, 0.1f64, "window mean_vx")
+        let .Some(wst) = stats_last else {
+            fail ba_fluid_gpu.err_state("window stats missing")
+        }
+        gp_check_i64(wst.total_offset_cells[0], 16i64, 0i64, "window offset_x")
+        gp_check_i64(wst.total_offset_cells[1], 0i64, 0i64, "window offset_y")
+        gp_check_i64(wst.total_offset_cells[2], 0i64, 0i64, "window offset_z")
+        gp_check_u64(wst.shift_events, 5u64, 0u64, "window shift_events")
+        gp_check_u64(wst.culled_particles, 0u64, 0u64, "window culled last")
+        gp_check_u64(culled_total, 96u64, 0u64, "window culled total")
+        assert culled_total > 0u64
+        let bounds = session.current_domain_bounds_local()
+        gp_check_f32(bounds.0[0], 2.0f32, 1.0e-4f32, "window min_x")
+        gp_check_f32(bounds.1[0], 5.0f32, 1.0e-4f32, "window max_x")
+        std.sys.Stdio.eprintln("PARITY window_shift active=${st.active} mass=${st.mass} offset=[${wst.total_offset_cells[0]},${wst.total_offset_cells[1]},${wst.total_offset_cells[2]}] events=${wst.shift_events} culled=$culled_total bounds=[${bounds.0[0]},${bounds.1[0]}]")
+
+        // Nested coarse lattice -> BNST v2 round-trip -> child fine domain injection
+        let coarse = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(4096u64)
+        let dx = 0.25f32
+        let vol = dx * dx * dx / 8.0f32
+        let k = 0u32
+        while k < 8u32 {
+            let j = 0u32
+            while j < 8u32 {
+                let i = 0u32
+                while i < 8u32 {
+                    let s = 0u32
+                    while s < 8u32 {
+                        let ox = 0.0625f32 + 0.125f32 * (s & 1u32).to_f32()
+                        let oy = 0.0625f32 + 0.125f32 * ((s >> 1u32) & 1u32).to_f32()
+                        let oz = 0.0625f32 + 0.125f32 * ((s >> 2u32) & 1u32).to_f32()
+                        let x = 0.25f32 * i.to_f32() + ox
+                        let y = 0.25f32 * j.to_f32() + oy
+                        let z = 0.25f32 * k.to_f32() + oz
+                        coarse.push(ba_fluid_gpu.GpuParticle {
+                            pos_mass: [x, y, z, 1000.0f32 * vol],
+                            vel_vol: [2.0f32 + 0.1f32 * i.to_f32(), -0.25f32 + 0.05f32 * j.to_f32(), 0.5f32 + 0.02f32 * k.to_f32(), vol],
+                            c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                            c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                            c2_flags: [0.0f32, 0.0f32, 0.0f32, std.f32.from_bits(1u32)],
+                        })
+                        s += 1u32
+                    }
+                    i += 1u32
+                }
+                j += 1u32
+            }
+            k += 1u32
+        }
+        let snap = ba_fluid_gpu.nested.build_from_particles(
+            5u32,
+            5.0f64 / 60.0f64,
+            1.0f32 / 60.0f32,
+            dx,
+            [16u32, 16u32, 16u32],
+            [0.0f32, 0.0f32, 0.0f32],
+            ba_fluid_gpu.transform.DomainTransform.identity(),
+            coarse.view_of(),
+            8u32,
+        )
+        let bnst_bytes = ba_fluid_gpu.nested.write_bnst_v2_bytes(snap, ba_fluid_gpu.nested.BnstCompression.Lossless)?
+        let decoded = ba_fluid_gpu.nested.read_bnst_bytes(bnst_bytes.view_of())?
+        assert std.text.show(snap) == std.text.show(decoded)
+        assert decoded.cells.len() == 512u64
+        let fine = ba_fluid_gpu.config.DomainConfig {
+            resolution: [24u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [3.0f32, 2.0f32, 2.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            nested: ba_fluid_gpu.config.NestedConfig {
+                enabled: true,
+                band_cells: 4u32,
+                relax_rate: 0.65f32,
+                particles_per_cell: 8u32,
+                ..ba_fluid_gpu.config.NestedConfig.default()
+            },
+            liquid: gp_water_cfg(16384u32),
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let child = ba_fluid_gpu.session.FluidSession.new()
+        child.init_domain(fine)?
+        let feed = child.apply_nested_snapshot(mut ctx, decoded)?
+        assert feed.relaxed_particles == 0u64
+        assert feed.seeded_particles == 14248u64
+        let seeded = child.read_particles(mut ctx)?
+        assert seeded.len() == 14248u64
+        let sst = gp_pstats(seeded.view_of())
+        gp_check_f64(sst.mass, 3478.515625f64, 1.0e-3f64, "nested mass")
+        gp_check_f64(sst.com[0], 0.893611782f64, 0.005f64, "nested com_x")
+        gp_check_f64(sst.com[1], 0.999734212f64, 0.005f64, "nested com_y")
+        gp_check_f64(sst.com[2], 0.999279615f64, 0.005f64, "nested com_z")
+        let cap = child.capture_nested_snapshot(mut ctx)?
+        assert cap.cells.len() > 0u64
+        std.sys.Stdio.eprintln("PARITY nested_bnst bnst_bytes=${bnst_bytes.len()} cells=${decoded.cells.len()} seeded=${feed.seeded_particles} mass=${sst.mass} com=[${sst.com[0]},${sst.com[1]},${sst.com[2]}] captured_cells=${cap.cells.len()}")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL window_shift_and_nested: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. v6_mgpcg_and_pressure_residuals
+// ---------------------------------------------------------------------------
+
+priv fn gp_v6_residual_probes() needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let (mac_i, mac_r) = ba_fluid_gpu.liquid_solver.measure_mac_pressure_wave_residual(mut ctx, [24u32, 24u32, 24u32], 4u32, 24u32)?
+    let mac_ratio = mac_r / mac_i
+    assert mac_ratio > 0.005f64 && mac_ratio < 0.02f64
+    let (mo_i, mo_r) = ba_fluid_gpu.liquid_solver.measure_mgpcg_wave_residual(mut ctx, [24u32, 24u32, 24u32], 4u32, 24u32, false)?
+    let mo_ratio = mo_r / mo_i
+    let (mc_i, mc_r) = ba_fluid_gpu.liquid_solver.measure_mgpcg_wave_residual(mut ctx, [24u32, 24u32, 24u32], 4u32, 24u32, true)?
+    let mc_ratio = mc_r / mc_i
+    assert mo_ratio < 1.0e-4f64
+    assert mc_ratio < 1.0e-4f64
+    assert mo_r < mac_r && mc_r < mac_r
+    std.sys.Stdio.eprintln("PARITY wave_residual mac_sor ratio=$mac_ratio residual=$mac_r mgpcg_open ratio=$mo_ratio residual=$mo_r mgpcg_closed ratio=$mc_ratio residual=$mc_r")
+}
+
+priv fn gp_run_v6_mgpcg_and_pressure_residuals() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        gp_v6_residual_probes()?
+        let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+        liquid.max_particles = 30000u32
+        liquid.narrow_band = .Some(false)
+        liquid.v6 = true
+        liquid.pressure_iters = 24u32
+        liquid.whitewater.enabled = true
+        liquid.whitewater.max_particles = 30000u32
+        liquid.foam.enabled = true
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [24u32, 24u32, 24u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move liquid,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                sdf_smoothing_iters: 0u32,
+                taubin_iters: 0u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let emitter = gp_box_emitter("blood_dam", [0.10f32, 0.10f32, 0.55f32], [0.35f32, 0.55f32, 0.90f32], [2.0f32, 0.0f32, -6.0f32], 4u32)
+        let init_ps = emitter.emit_particles(cfg, 0u32, cfg.seed, cfg.liquid.max_particles.to_u64())?
+        let init_mass = gp_pstats(init_ps.view_of()).mass
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_emitter(emitter)?
+        let f = 0u32
+        while f < 6u32 {
+            let _ = session.step_frame(mut ctx)?
+            f += 1u32
+        }
+        let ps = session.read_particles(mut ctx)?
+        let st = gp_pstats(ps.view_of())
+        gp_check_u64(st.active, 2028u64, 4u64, "v6_mgpcg active")
+        gp_check_f64(st.mass, 38.875870853662f64, 1.0e-2f64, "v6_mgpcg mass")
+        let drift = std.f64.abs(st.mass - init_mass) / std.f64.max(init_mass, 1.0e-30f64)
+        assert drift < 1.0e-4f64
+        let ww = session.read_whitewater(mut ctx)?
+        let spray = 0u64
+        let foam = 0u64
+        let bubble = 0u64
+        for w in ww {
+            let k = w.vel_kind[3]
+            if k == 0.0f32 { spray += 1u64 }
+            else if k == 1.0f32 { foam += 1u64 }
+            else if k == 2.0f32 { bubble += 1u64 }
+        }
+        assert ww.len() > 0u64
+        assert spray > 0u64 && foam > 0u64
+        let mesh = session.extract_mesh(mut ctx)?
+        assert !mesh.is_empty()
+        assert gp_mesh_finite(mesh)
+        std.sys.Stdio.eprintln("PARITY v6_mgpcg active=${st.active} mass=${st.mass} drift=$drift whitewater=${ww.len()} spray=$spray foam=$foam bubble=$bubble mesh_verts=${mesh.vertex_count()} mesh_tris=${mesh.triangle_count()}")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL v6_mgpcg_and_pressure_residuals: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. v6_sota_blood_drag_spray_and_droplets
+// ---------------------------------------------------------------------------
+
+priv fn gp_spray_decoupled_probe() needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    liquid.v6 = true
+    liquid.max_particles = 4096u32
+    liquid.narrow_band = .Some(true)
+    liquid.pressure_iters = 8u32
+    liquid.whitewater.enabled = true
+    liquid.whitewater.max_particles = 24000u32
+    liquid.whitewater.velocity_threshold = 0.8f32
+    liquid.whitewater.crest_threshold = 0.1f32
+    liquid.whitewater.lifetime_s = 5.0f32
+    liquid.whitewater.radius_min_m = 0.0002f32
+    liquid.whitewater.radius_max_m = 0.003f32
+    liquid.foam.enabled = false
+    assert liquid.uses_whitewater() == true
+    assert liquid.uses_foam() == false
+    let cfg = ba_fluid_gpu.config.DomainConfig {
+        resolution: [24u32, 24u32, 24u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [0.24f32, 0.24f32, 0.24f32],
+        fps: 120.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: move liquid,
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            sdf_smoothing_iters: 1u32,
+            taubin_iters: 1u32,
+            max_vertices: 200000u32,
+            max_triangles: 400000u32,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(cfg)?
+    session.add_emitter(gp_box_emitter("splash", [0.08f32, 0.08f32, 0.10f32], [0.16f32, 0.16f32, 0.18f32], [0.8f32, -1.5f32, -4.5f32], 4u32))?
+    let ww: Vec<ba_fluid_gpu.GpuWhitewater> = []
+    let f = 0u32
+    while f < 12u32 {
+        let _ = session.step_frame(mut ctx)?
+        ww = session.read_whitewater(mut ctx)?
+        if ww.len() > 0u64 { break }
+        f += 1u32
+    }
+    assert ww.len() > 0u64
+    let spray = 0u64
+    let min_r = std.f32.INFINITY
+    for w in ww {
+        if w.vel_kind[3] == 0.0f32 {
+            spray += 1u64
+            if w.meta[0] < min_r { min_r = w.meta[0] }
+        }
+    }
+    assert spray > 0u64
+    assert min_r > 0.0f32
+    assert min_r < 0.0012f32
+    std.sys.Stdio.eprintln("PARITY decoupled_spray total=${ww.len()} spray=$spray min_radius=$min_r")
+}
+
+priv fn gp_drag_isolated_probe() needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    liquid.max_particles = 64u32
+    liquid.narrow_band = .Some(false)
+    liquid.v6 = true
+    liquid.pressure_iters = 16u32
+    liquid.whitewater.enabled = false
+    liquid.foam.enabled = false
+    let cfg = ba_fluid_gpu.config.DomainConfig {
+        resolution: [24u32, 24u32, 24u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [4.0f32, 4.0f32, 4.0f32],
+        gravity: [0.0f32, 0.0f32, 0.0f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+        fps: 60.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: move liquid,
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+    let rho = 1060.0f64
+    let r_small = 0.001f32
+    let r_large = 0.006f32
+    let pi = ba_fluid_gpu.PI_F32.to_f64()
+    let v_small = (4.0f64 / 3.0f64 * pi * r_small.to_f64() * r_small.to_f64() * r_small.to_f64()).to_f32()
+    let v_large = (4.0f64 / 3.0f64 * pi * r_large.to_f64() * r_large.to_f64() * r_large.to_f64()).to_f32()
+    let iso_flags = std.f32.from_bits(1u32 | (1u32 << 22u32))
+    let ps = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(2u64)
+    ps.push(ba_fluid_gpu.GpuParticle {
+        pos_mass: [0.3f32, 0.5f32, 0.5f32, (rho * v_small.to_f64()).to_f32()],
+        vel_vol: [10.0f32, 0.0f32, 0.0f32, v_small],
+        c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        c2_flags: [0.0f32, 0.0f32, 0.0f32, iso_flags],
+    })
+    ps.push(ba_fluid_gpu.GpuParticle {
+        pos_mass: [0.3f32, 2.5f32, 0.5f32, (rho * v_large.to_f64()).to_f32()],
+        vel_vol: [10.0f32, 0.0f32, 0.0f32, v_large],
+        c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        c2_flags: [0.0f32, 0.0f32, 0.0f32, iso_flags],
+    })
+    let scfg = cfg.clone()
+    let solver = ba_fluid_gpu.liquid_solver.GpuLiquidSolver.new(mut ctx, mut scfg)?
+    solver.replace_particles(mut ctx, ps.view_of())?
+    let no_c: [ba_fluid_gpu.collider.Collider] = []
+    let ref_small_v: [f32; 3] = [10.0f32, 0.0f32, 0.0f32]
+    let ref_large_v: [f32; 3] = [10.0f32, 0.0f32, 0.0f32]
+    let zero3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let sigma = cfg.liquid.surface_tension
+    let total_sub = 0u32
+    let f = 0u32
+    while f < 20u32 {
+        let st = solver.step_frame(mut ctx, f, f.to_f32() / 60.0f32, no_c)?
+        let nsub = if st.substeps > 0u32 { st.substeps } else { 1u32 }
+        let sdt = (1.0f32 / 60.0f32) / nsub.to_f32()
+        let si = 0u32
+        while si < nsub {
+            ref_small_v = ba_fluid_gpu.droplet_physics.step_aerodynamic_drag(ref_small_v, zero3, zero3, r_small, 1060.0f32, sigma, sdt)
+            ref_large_v = ba_fluid_gpu.droplet_physics.step_aerodynamic_drag(ref_large_v, zero3, zero3, r_large, 1060.0f32, sigma, sdt)
+            si += 1u32
+        }
+        total_sub += nsub
+        f += 1u32
+    }
+    let out = solver.read_particles(mut ctx)?
+    let small_speed = -1.0f32
+    let large_speed = -1.0f32
+    let small_found = false
+    let large_found = false
+    for p in out {
+        if (std.f32.to_bits(p.c2_flags[3]) & 1u32) == 0u32 { continue }
+        let sp = std.f32.sqrt(p.vel_vol[0] * p.vel_vol[0] + p.vel_vol[1] * p.vel_vol[1] + p.vel_vol[2] * p.vel_vol[2])
+        if std.f32.abs(p.pos_mass[1] - 0.5f32) < 0.1f32 {
+            small_speed = sp
+            small_found = true
+        }
+        if std.f32.abs(p.pos_mass[1] - 2.5f32) < 0.1f32 {
+            large_speed = sp
+            large_found = true
+        }
+    }
+    let ref_small = ref_small_v[0]
+    let ref_large = ref_large_v[0]
+    std.sys.Stdio.eprintln("PARITY isolated_drag substeps=$total_sub small_speed=$small_speed ref_small=$ref_small large_speed=$large_speed ref_large=$ref_large decel_diff=${large_speed - small_speed}")
+    assert small_found && large_found
+    assert small_speed < 10.0f32
+    assert large_speed < 10.0f32
+    assert small_speed < large_speed
+    assert std.f32.abs(small_speed - ref_small) < 1.0e-4f32
+    assert std.f32.abs(large_speed - ref_large) < 1.0e-4f32
+    solver.destroy(mut ctx)
+}
+
+priv fn gp_droplets_bainst_bfluid_probe() needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    liquid.max_particles = 1024u32
+    liquid.narrow_band = .Some(false)
+    liquid.v6 = true
+    liquid.whitewater.enabled = false
+    liquid.foam.enabled = false
+    let cfg = ba_fluid_gpu.config.DomainConfig {
+        resolution: [24u32, 24u32, 24u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 1.0f32],
+        gravity: [0.0f32, 0.0f32, 0.0f32],
+        fps: 60.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: move liquid,
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            surface_scale: 1u32,
+            sdf_smoothing_iters: 0u32,
+            taubin_iters: 0u32,
+            fragment_droplets: true,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+    let rho = 1060.0f64
+    let pi = ba_fluid_gpu.PI_F32.to_f64()
+    let iso_flags = std.f32.from_bits(1u32 | (1u32 << 22u32))
+    let ps = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(64u64)
+    let i = 0u64
+    while i < 64u64 {
+        let gx = (i % 4u64).to_f32()
+        let gy = ((i / 4u64) % 4u64).to_f32()
+        let gz = ((i / 16u64) % 4u64).to_f32()
+        let t = i.to_f64() / 63.0f64
+        let r = 0.0015f64 + 0.0055f64 * t
+        let vol = (4.0f64 / 3.0f64 * pi * r * r * r).to_f32()
+        ps.push(ba_fluid_gpu.GpuParticle {
+            pos_mass: [0.15f32 + 0.2f32 * gx, 0.15f32 + 0.2f32 * gy, 0.15f32 + 0.2f32 * gz, (rho * vol.to_f64()).to_f32()],
+            vel_vol: [1.0f32 + 0.02f32 * i.to_f32(), 0.0f32, 0.0f32, vol],
+            c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            c2_flags: [0.0f32, 0.0f32, 0.0f32, iso_flags],
+        })
+        i += 1u64
+    }
+    let input_vol = gp_sum_volume(ps.view_of())
+    let scfg = cfg.clone()
+    let solver = ba_fluid_gpu.liquid_solver.GpuLiquidSolver.new(mut ctx, mut scfg)?
+    solver.replace_particles(mut ctx, ps.view_of())?
+    let mesher = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, cfg)?
+    let shapes: [ba_fluid_gpu.collider.ColliderShape] = []
+    let poses: [ba_fluid_gpu.collider.ColliderPose] = []
+    let parts = mesher.extract_with_solids_parts(
+        mut ctx,
+        solver.particle_buffer(),
+        solver.particle_count(),
+        solver.obstacle_sdf(),
+        solver.grid_interior(),
+        shapes,
+        poses,
+        false,
+    )?
+    assert parts.droplets.len() > 0u64
+    let out_vol = 0.0f64
+    let sum_r = 0.0f64
+    let sum_r2 = 0.0f64
+    for d in parts.droplets {
+        out_vol += d.volume()
+        let r = d.r_eq.to_f64()
+        sum_r += r
+        sum_r2 += r * r
+    }
+    let n = parts.droplets.len().to_f64()
+    let mean_r = sum_r / n
+    let var_r = std.f64.max(sum_r2 / n - mean_r * mean_r, 0.0f64)
+    let cv = std.f64.sqrt(var_r) / std.f64.max(mean_r, 1.0e-30f64)
+    let total_vol = out_vol + parts.mist_volume_m3
+    let rel_err = std.f64.abs(total_vol - input_vol) / std.f64.max(input_vol, 1.0e-30f64)
+    assert cv > 0.15f64
+    assert rel_err < 1.0e-4f64
+    let empty_scalars: [ba_fluid_gpu.PointField] = []
+    let buckets = ba_fluid_gpu.bainst.emit_droplet_bainst01(
+        "gp_drops",
+        parts.droplets.view_of(),
+        empty_scalars,
+        ba_fluid_gpu.bainst.LodMode.Fixed(0u8),
+        .None,
+        true,
+    )?
+    assert buckets.len() > 0u64
+    let inst_total = 0u64
+    for b in buckets {
+        assert b.bainst01.len() >= 48u64
+        let m = 0u64
+        while m < 8u64 {
+            assert b.bainst01[m] == ba_fluid_gpu.bainst.BAINST01_MAGIC[m]
+            m += 1u64
+        }
+        let cloud = ba_fluid_gpu.bainst.decode_bainst01(b.bainst01.view_of())?
+        assert cloud.transforms.len() == b.count.to_u64()
+        for tf in cloud.transforms {
+            let det = ba_fluid_gpu.droplet_physics.transform_3x4_det(tf)
+            assert det > 0.0f64
+        }
+        inst_total += b.count.to_u64()
+    }
+    assert inst_total == parts.droplets.len()
+    let droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+    let wparts = ba_fluid_gpu.export.BfluidParts {
+        version: ba_fluid_gpu.export.BFLUID_VERSION_V2,
+        frame: 7u32,
+        droplets: move droplets,
+        ..ba_fluid_gpu.export.BfluidParts.default()
+    }
+    let opts = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    let (bytes, _perm) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(wparts, opts)?
+    let header = ba_fluid_gpu.export.read_bfluid_header(bytes.view_of())?
+    assert header.version == 2u32
+    assert header.has_droplets()
+    assert header.sphere_count == n.to_u64()
+    let back = ba_fluid_gpu.export.read_bfluid_parts_bytes(bytes.view_of())?
+    assert back.droplets.len() == n.to_u64()
+    let back_vol = 0.0f64
+    for d in back.droplets {
+        back_vol += d.volume()
+    }
+    let back_rel = std.f64.abs(back_vol - out_vol) / std.f64.max(out_vol, 1.0e-30f64)
+    assert back_rel < 1.0e-6f64
+    mesher.destroy(mut ctx)
+    solver.destroy(mut ctx)
+    std.sys.Stdio.eprintln("PARITY droplets droplets=$n out_vol=$out_vol mist=${parts.mist_volume_m3} input_vol=$input_vol rel_err=$rel_err cv=$cv bainst_buckets=${buckets.len()} bainst_instances=$inst_total bfld_bytes=${bytes.len()} bfld_back_vol=$back_vol")
+}
+
+priv fn gp_closing_cull_probe() needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let def = ba_fluid_gpu.config.MeshingConfig.default()
+    assert def.closing_iters == 0u32
+    assert def.effective_closing_iters() == 0u32
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let particles = gp_make_fib_particles(200u64, [0.5f32, 0.5f32, 0.5f32], 0.24f32, 1.0f32 / 16.0f32)
+    let cfg = ba_fluid_gpu.config.DomainConfig {
+        resolution: [16u32, 16u32, 16u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 1.0f32],
+        fps: 60.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: gp_water_cfg(512u32),
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            surface_scale: 1u32,
+            anisotropic: true,
+            sdf_smoothing_iters: 2u32,
+            taubin_iters: 1u32,
+            closing_iters: 0u32,
+            cull_interior_cavities: false,
+            max_vertices: 300000u32,
+            max_triangles: 600000u32,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+    let m1 = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, cfg)?
+    let mesh_a = m1.extract_from_particles(mut ctx, particles.view_of())?
+    m1.destroy(mut ctx)
+    let cfg2 = cfg.clone()
+    cfg2.meshing.cull_interior_cavities = true
+    let m2 = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, cfg2)?
+    let mesh_b = m2.extract_from_particles(mut ctx, particles.view_of())?
+    m2.destroy(mut ctx)
+    assert mesh_a.positions.len() == mesh_b.positions.len()
+    assert mesh_a.indices.len() == mesh_b.indices.len()
+    // Direct bit-exact check on the same extracted mesh (no interior cavity -> 0 culled, exact bits & order).
+    let mesh_a_culled = mesh_a.clone()
+    let culled_none = ba_fluid_gpu.mesh_ops.cull_interior_cavities(mut mesh_a_culled)
+    assert culled_none == 0u64
+    assert mesh_a_culled.positions.len() == mesh_a.positions.len()
+    assert mesh_a_culled.indices.len() == mesh_a.indices.len()
+    let i = 0u64
+    while i < mesh_a.positions.len() {
+        let pa = mesh_a.positions[i]
+        let pc = mesh_a_culled.positions[i]
+        assert std.f32.to_bits(pa[0]) == std.f32.to_bits(pc[0])
+        assert std.f32.to_bits(pa[1]) == std.f32.to_bits(pc[1])
+        assert std.f32.to_bits(pa[2]) == std.f32.to_bits(pc[2])
+        i += 1u64
+    }
+    let k = 0u64
+    while k < mesh_a.indices.len() {
+        assert mesh_a.indices[k] == mesh_a_culled.indices[k]
+        k += 1u64
+    }
+    // Separate GPU MC dispatches allocate vertex/triangle slots via atomicAdd; verify the
+    // cull=true GPU run produces the exact same vertex-position set (within 1 ULP from
+    // Taubin neighbor-order summation, or bit-exact when taubin_iters=0) and signed volume.
+    let va = ba_fluid_gpu.mesh_ops.signed_volume(mesh_a)
+    let vb = ba_fluid_gpu.mesh_ops.signed_volume(mesh_b)
+    assert std.f64.abs(va - vb) < 1.0e-6f64
+    let pscope = ctx.alloc_scope("cull_probe_in")
+    let pwords = ba_fluid_gpu.particles_to_words(particles.view_of())
+    let pbuf = ctx.alloc_buf_init(pscope, "particles", pwords.view_of())?
+    let no_shapes: [ba_fluid_gpu.collider.ColliderShape] = []
+    let no_poses: [ba_fluid_gpu.collider.ColliderPose] = []
+    let no_int: Option<ba_fluid_gpu.GpuBuf> = .None
+    let mr1 = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, cfg)?
+    let sol1 = mr1.empty_obstacles()
+    let raw_a = mr1.extract_with_solids(mut ctx, pbuf, particles.len().to_u32(), sol1, no_int, no_shapes, no_poses, true)?
+    mr1.destroy(mut ctx)
+    let mr2 = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, cfg2)?
+    let sol2 = mr2.empty_obstacles()
+    let raw_b = mr2.extract_with_solids(mut ctx, pbuf, particles.len().to_u32(), sol2, no_int, no_shapes, no_poses, true)?
+    mr2.destroy(mut ctx)
+    ctx.free_scope(pscope)
+    assert raw_a.positions.len() == raw_b.positions.len()
+    assert raw_a.indices.len() == raw_b.indices.len()
+    let ai = 0u64
+    while ai < raw_a.positions.len() {
+        let pa = raw_a.positions[ai]
+        let pb = raw_b.positions[ai]
+        assert std.f32.to_bits(pa[0]) == std.f32.to_bits(pb[0])
+        assert std.f32.to_bits(pa[1]) == std.f32.to_bits(pb[1])
+        assert std.f32.to_bits(pa[2]) == std.f32.to_bits(pb[2])
+        ai += 1u64
+    }
+    let ak = 0u64
+    while ak < raw_a.indices.len() {
+        assert raw_a.indices[ak] == raw_b.indices[ak]
+        ak += 1u64
+    }
+    // Also inject a closed inward-facing (negative-volume) tetrahedron cavity and verify it is
+    // removed while every exterior vertex/index stays bit-for-bit untouched.
+    let with_cav = mesh_a.clone()
+    let base_v = with_cav.positions.len().to_u32()
+    with_cav.positions.push([0.48f32, 0.48f32, 0.48f32])
+    with_cav.positions.push([0.52f32, 0.48f32, 0.48f32])
+    with_cav.positions.push([0.50f32, 0.52f32, 0.48f32])
+    with_cav.positions.push([0.50f32, 0.50f32, 0.52f32])
+    if with_cav.normals.len() == base_v.to_u64() {
+        let ni = 0u64
+        while ni < 4u64 { with_cav.normals.push([0.0f32, 0.0f32, 1.0f32]); ni += 1u64 }
+    }
+    if with_cav.velocities.len() == base_v.to_u64() {
+        let vi = 0u64
+        while vi < 4u64 { with_cav.velocities.push([0.0f32, 0.0f32, 0.0f32]); vi += 1u64 }
+    }
+    // Inward-facing winding (negative signed volume):
+    let cav_idx: [u32; 12] = [0u32, 1u32, 2u32, 0u32, 3u32, 1u32, 1u32, 3u32, 2u32, 2u32, 3u32, 0u32]
+    let ci = 0u64
+    while ci < 12u64 { with_cav.indices.push(base_v + cav_idx[ci]); ci += 1u64 }
+    assert ba_fluid_gpu.mesh_ops.signed_volume(with_cav) < va
+    let culled_one = ba_fluid_gpu.mesh_ops.cull_interior_cavities(mut with_cav)
+    assert culled_one == 1u64
+    assert with_cav.positions.len() == mesh_a.positions.len()
+    assert with_cav.indices.len() == mesh_a.indices.len()
+    let ei = 0u64
+    while ei < mesh_a.positions.len() {
+        let pa = mesh_a.positions[ei]
+        let pw = with_cav.positions[ei]
+        assert std.f32.to_bits(pa[0]) == std.f32.to_bits(pw[0])
+        assert std.f32.to_bits(pa[1]) == std.f32.to_bits(pw[1])
+        assert std.f32.to_bits(pa[2]) == std.f32.to_bits(pw[2])
+        ei += 1u64
+    }
+    let ek = 0u64
+    while ek < mesh_a.indices.len() {
+        assert mesh_a.indices[ek] == with_cav.indices[ek]
+        ek += 1u64
+    }
+    std.sys.Stdio.eprintln("PARITY closing_cull verts=${mesh_a.positions.len()} tris=${mesh_a.indices.len() / 3u64} bit_identical=true")
+}
+
+priv fn gp_run_v6_sota_blood_drag_spray_and_droplets() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        gp_spray_decoupled_probe()?
+        gp_drag_isolated_probe()?
+        gp_droplets_bainst_bfluid_probe()?
+        gp_closing_cull_probe()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL v6_sota_blood_drag_spray_and_droplets: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. narrow_band_and_viscous_adhesion
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_honey_session(yield_stress: f32, label: str, check_golden: bool) needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.Honey)
+    liquid.max_particles = 30000u32
+    liquid.narrow_band = .Some(false)
+    liquid.whitewater.enabled = false
+    liquid.foam.enabled = false
+    liquid.yield_stress = yield_stress
+    let cfg = ba_fluid_gpu.config.DomainConfig {
+        resolution: [24u32, 24u32, 24u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 1.0f32],
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        fps: 60.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: move liquid,
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            surface_scale: 1u32,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+    let emitter = gp_box_emitter("honey_blob", [0.12f32, 0.36f32, 0.52f32], [0.34f32, 0.64f32, 0.82f32], [3.0f32, 0.0f32, -0.5f32], 4u32)
+    let init_ps = emitter.emit_particles(cfg, 0u32, cfg.seed, cfg.liquid.max_particles.to_u64())?
+    let init_mass = gp_pstats(init_ps.view_of()).mass
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(cfg)?
+    session.add_obstacle(gp_sticky_box("sticky_wall", [0.74f32, 0.5f32, 0.5f32], [0.10f32, 0.35f32, 0.35f32]))?
+    session.add_emitter(emitter)?
+    let last_stuck = 0u64
+    let f = 0u32
+    while f < 6u32 {
+        let tel = session.step_frame(mut ctx)?
+        match tel.liquid {
+            .Some(lt) => { last_stuck = lt.stuck_particles.to_u64() }
+            .None => {}
+        }
+        f += 1u32
+    }
+    let ps = session.read_particles(mut ctx)?
+    let st = gp_pstats(ps.view_of())
+    assert st.active == 1000u64
+    assert last_stuck > 0u64
+    let rel = std.f64.abs(st.mass - init_mass) / std.f64.max(init_mass, 1.0e-30f64)
+    assert rel < 1.0e-5f64
+    let stuck = gp_count_stuck(ps.view_of())
+    assert stuck > 0u64
+    if check_golden {
+        gp_check_f64(st.mass, 25.679979473352f64, 1.0e-3f64, "honey mass")
+        gp_check_f64(st.com[0], 0.519159108f64, 0.02f64, "honey com_x")
+        gp_check_f64(st.com[1], 0.500027235f64, 0.02f64, "honey com_y")
+        gp_check_f64(st.com[2], 0.567472322f64, 0.02f64, "honey com_z")
+        gp_check_u64(stuck, 48u64, 8u64, "honey stuck flags")
+    }
+    std.sys.Stdio.eprintln("PARITY $label yield=$yield_stress mass=${st.mass} rel=$rel com=[${st.com[0]},${st.com[1]},${st.com[2]}] stuck=$stuck tel_stuck=$last_stuck")
+}
+
+priv fn gp_run_v6_blood_session(yield_stress: f32, label: str, check_golden: bool) needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    liquid.max_particles = 20000u32
+    liquid.narrow_band = .Some(false)
+    liquid.v6 = true
+    liquid.pressure_iters = 16u32
+    liquid.whitewater.enabled = false
+    liquid.foam.enabled = false
+    liquid.yield_stress = yield_stress
+    assert liquid.carreau().is_some()
+    let cfg = ba_fluid_gpu.config.DomainConfig {
+        resolution: [24u32, 24u32, 24u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 1.0f32],
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        fps: 60.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: move liquid,
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            surface_scale: 1u32,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+    let emitter = gp_box_emitter("blood_blob", [0.12f32, 0.36f32, 0.52f32], [0.34f32, 0.64f32, 0.82f32], [3.0f32, 0.0f32, -0.5f32], 4u32)
+    let init_ps = emitter.emit_particles(cfg, 0u32, cfg.seed, cfg.liquid.max_particles.to_u64())?
+    let init_mass = gp_pstats(init_ps.view_of()).mass
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(cfg)?
+    session.add_obstacle(gp_sticky_box("sticky_wall", [0.74f32, 0.5f32, 0.5f32], [0.10f32, 0.35f32, 0.35f32]))?
+    session.add_emitter(emitter)?
+    let f = 0u32
+    while f < 4u32 {
+        let _ = session.step_frame(mut ctx)?
+        f += 1u32
+    }
+    let ps = session.read_particles(mut ctx)?
+    let st = gp_pstats(ps.view_of())
+    assert st.active == 1000u64
+    let rel = std.f64.abs(st.mass - init_mass) / std.f64.max(init_mass, 1.0e-30f64)
+    assert rel < 1.0e-5f64
+    let stuck = gp_count_stuck(ps.view_of())
+    if check_golden {
+        gp_check_f64(st.mass, 19.169561564922f64, 1.0e-3f64, "v6_viscous_blood mass")
+        gp_check_f64(st.com[0], 0.429956522f64, 0.02f64, "v6_viscous_blood com_x")
+        gp_check_f64(st.com[1], 0.500058952f64, 0.02f64, "v6_viscous_blood com_y")
+        gp_check_f64(st.com[2], 0.612081770f64, 0.02f64, "v6_viscous_blood com_z")
+        gp_check_u64(stuck, 0u64, 2u64, "v6_viscous_blood stuck")
+    }
+    std.sys.Stdio.eprintln("PARITY $label yield=$yield_stress mass=${st.mass} rel=$rel com=[${st.com[0]},${st.com[1]},${st.com[2]}] stuck=$stuck")
+}
+
+priv fn gp_run_narrow_band_and_viscous_adhesion() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let liquid = gp_water_cfg(20000u32)
+        liquid.narrow_band = .Some(true)
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [24u32, 24u32, 24u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move liquid,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let emitter = gp_box_emitter("water_block", [0.12f32, 0.12f32, 0.15f32], [0.55f32, 0.88f32, 0.75f32], [0.0f32, 0.0f32, 0.0f32], 4u32)
+        let init_ps = emitter.emit_particles(cfg, 0u32, cfg.seed, cfg.liquid.max_particles.to_u64())?
+        let init_vol = gp_sum_volume(init_ps.view_of())
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_emitter(emitter)?
+        let f = 0u32
+        while f < 4u32 {
+            let _ = session.step_frame(mut ctx)?
+            f += 1u32
+        }
+        let ps = session.read_particles(mut ctx)?
+        assert ps.len() == 20000u64
+        let bopt = session.band_summary()
+        let .Some(band) = bopt else {
+            fail ba_fluid_gpu.err_state("narrow_band band_summary missing")
+        }
+        assert band.retired > 0u64 && band.refined > 0u64 && band.reseeded > 0u64
+        let total_vol = band.particle_volume_m3 + band.grid_volume_m3
+        let rel = std.f64.abs(total_vol - init_vol) / std.f64.max(init_vol, 1.0e-30f64)
+        assert rel < 1.0e-4f64
+        let mesh = session.extract_mesh(mut ctx)?
+        assert !mesh.is_empty()
+        assert gp_mesh_finite(mesh)
+        std.sys.Stdio.eprintln("PARITY narrow_band active=${ps.len()} init_vol=$init_vol particle_vol=${band.particle_volume_m3} grid_vol=${band.grid_volume_m3} total_vol=$total_vol rel=$rel retired=${band.retired} refined=${band.refined} reseeded=${band.reseeded} mesh_verts=${mesh.vertex_count()}")
+
+        gp_run_honey_session(0.0f32, "honey_newtonian", true)?
+        gp_run_honey_session(0.5f32, "honey_bingham", false)?
+        gp_run_v6_blood_session(0.006f32, "v6_blood_carreau", true)?
+        gp_run_v6_blood_session(1.2f32, "v6_blood_yield", false)?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL narrow_band_and_viscous_adhesion: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. gas_plume_and_vdb
+// ---------------------------------------------------------------------------
+
+priv fn gp_gas_direct_probe() needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let gas = ba_fluid_gpu.config.GasConfig.from_preset(ba_fluid_gpu.config.GasPreset.Fire)
+    gas.pressure_iters = 12u32
+    let cfg = ba_fluid_gpu.config.DomainConfig {
+        mode: ba_fluid_gpu.config.SolverMode.Gas,
+        resolution: [24u32, 24u32, 24u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.2f32, 1.2f32, 1.2f32],
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        fps: 60.0f32,
+        min_substeps: 1u32,
+        max_substeps: 4u32,
+        max_speed: 30.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.open_sides_and_top(),
+        gas: move gas,
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            enabled: false,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+    let scfg = cfg.clone()
+    let solver = ba_fluid_gpu.gas_solver.GpuGasSolver.new(mut ctx, mut scfg)?
+    let emitters = Vec.with_capacity<ba_fluid_gpu.emitter.GasEmitter>(1u64)
+    emitters.push(ba_fluid_gpu.emitter.GasEmitter {
+        id: "plume",
+        shape: .Sphere { center: [0.6f32, 0.6f32, 0.35f32], radius: 0.16f32 },
+        density: 1.2f32,
+        temperature_k: 2200.0f32,
+        fuel: 1.0f32,
+        speed: 2.5f32,
+        emission_rate: 5.0f32,
+        start_frame: 0u32,
+        end_frame: .None,
+        enabled: true,
+    })
+    let empty_c: [ba_fluid_gpu.collider.Collider] = []
+    let f = 0u32
+    while f < 8u32 {
+        let _ = solver.step_frame(mut ctx, f, f.to_f32() / 60.0f32, emitters.view_of(), empty_c)?
+        f += 1u32
+    }
+    let frame = solver.extract_volume_frame(mut ctx, 8u32, 1.0e-5f32)?
+    let voxel = frame.voxel_size
+    let total_density = frame.total_density
+    let bricks = frame.active_bricks.len()
+    let dens_sum = 0.0f64
+    let flame_sum = 0.0f64
+    let max_t = 0.0f32
+    for b in frame.active_bricks {
+        for v in b.density { dens_sum += v.to_f64() }
+        for v in b.flame { flame_sum += v.to_f64() }
+        for v in b.temperature {
+            if v > max_t { max_t = v }
+        }
+    }
+    let voxel_vol = voxel.to_f64() * voxel.to_f64() * voxel.to_f64()
+    let dens_integral = dens_sum * voxel_vol
+    gp_check_u64(bricks, 10u64, 2u64, "gas active_bricks")
+    let temp_tol = max_t * 0.10f32
+    gp_check_f32(max_t, 1594.648681641f32, temp_tol, "gas max_temp_k")
+    assert dens_integral > 0.0f64
+    assert flame_sum > 0.0f64
+    assert total_density > 0.0f64
+    let vram = solver.vram_outputs()
+    assert vram.scalars.bytes > 0u64
+    assert vram.velocity.bytes > 0u64
+    assert vram.pressure.bytes > 0u64
+    assert vram.active_brick_count > 0u32
+    solver.destroy(mut ctx)
+    std.sys.Stdio.eprintln("PARITY gas_direct bricks=$bricks max_temp=$max_t dens_integral=$dens_integral flame_sum=$flame_sum vram_bricks=${vram.active_brick_count}")
+}
+
+priv fn gp_run_gas_plume_and_vdb() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        gp_gas_direct_probe()?
+        let gas = ba_fluid_gpu.config.GasConfig.from_preset(ba_fluid_gpu.config.GasPreset.Fire)
+        gas.pressure_iters = 12u32
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            mode: ba_fluid_gpu.config.SolverMode.Gas,
+            resolution: [24u32, 24u32, 24u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.2f32, 1.2f32, 1.2f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            min_substeps: 1u32,
+            max_substeps: 4u32,
+            max_speed: 30.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.open_sides_and_top(),
+            gas: move gas,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                enabled: false,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        session.add_gas_emitter(ba_fluid_gpu.emitter.GasEmitter {
+            id: "plume",
+            shape: .Sphere { center: [0.6f32, 0.6f32, 0.35f32], radius: 0.16f32 },
+            density: 1.2f32,
+            temperature_k: 2200.0f32,
+            fuel: 1.0f32,
+            speed: 2.5f32,
+            emission_rate: 5.0f32,
+            start_frame: 0u32,
+            end_frame: .None,
+            enabled: true,
+        })?
+        let f = 0u32
+        while f < 8u32 {
+            let _ = session.step_frame(mut ctx)?
+            f += 1u32
+        }
+        let frame = session.extract_gas_frame(mut ctx, 1.0e-5f32)?
+        assert frame.active_bricks.len() > 0u64
+        let bytes_v = session.export_vdb_bytes(mut ctx, true)?
+        let bytes_n = session.export_vdb_bytes(mut ctx, false)?
+        assert bytes_v.len() > 64u64
+        assert bytes_n.len() > 64u64
+        assert bytes_v.len() > bytes_n.len()
+        assert std.bytes.load_u64_le(bytes_v.view_of(), 0u64) == 0x0000000056444220u64
+        assert std.bytes.load_u32_le(bytes_v.view_of(), 8u64) == 224u32
+        assert std.bytes.load_u64_le(bytes_n.view_of(), 0u64) == 0x0000000056444220u64
+        assert std.bytes.load_u32_le(bytes_n.view_of(), 8u64) == 224u32
+        std.sys.Stdio.eprintln("PARITY gas_vdb session_bricks=${frame.active_bricks.len()} vdb_with_vel=${bytes_v.len()} vdb_no_vel=${bytes_n.len()} version=224")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL gas_plume_and_vdb: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. shallow_water_thin_film_capillary
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_shallow_water_pair(base: ba_fluid_gpu.shallow_water.ShallowWaterConfig, tag: str, oracle: Option<str>, file_name: str) needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let ctx = ba_fluid_gpu.GpuContext.new()?
+    defer ctx.destroy()
+    let cfg = base.clone()
+    let sw = ba_fluid_gpu.shallow_water.ShallowWaterSolver.new(mut ctx, move cfg)?
+    sw.apply_impact(mut ctx, 0.05f32, -0.03f32, 0.20f32, 0.12f32, [0.0f32, 0.0f32], 1.4f32)?
+    let stats = ba_fluid_gpu.shallow_water.ShallowWaterStats {}
+    let f = 0u32
+    while f < 10u32 {
+        stats = sw.step_frame(mut ctx, 1.0f32 / 60.0f32)?
+        f += 1u32
+    }
+    let state = sw.read_state(ctx)?
+    let heights = Vec.with_capacity<f32>(state.len())
+    let hmin = std.f32.INFINITY
+    let hmax = std.f32.NEG_INFINITY
+    let vmax = 0.0f32
+    let i = 0u64
+    while i < state.len() {
+        let h = state[i][0]
+        heights.push(h)
+        if h < hmin { hmin = h }
+        if h > hmax { hmax = h }
+        let v = base.velocity(state.view_of(), i)
+        let sp = std.f32.hypot(v[0], v[1])
+        if sp > vmax { vmax = sp }
+        i += 1u64
+    }
+    let cs = base.cell_size()
+    let sum_h = 0.0f64
+    for h in heights { sum_h += h.to_f64() }
+    let vol = sum_h * cs.0.to_f64() * cs.1.to_f64()
+    if tag == "flat" {
+        gp_check_f64(stats.total_volume_m3, 0.800000003859f64, 1.0e-4f64, "swe_flat volume")
+        gp_check_f32(hmax, 0.215160713f32, 0.005f32, "swe_flat max_height")
+        gp_check_f32(hmin, 0.132064730f32, 0.005f32, "swe_flat min_height")
+        gp_check_f32(vmax, 0.445462108f32, 0.05f32, "swe_flat max_speed")
+    } else {
+        gp_check_f64(stats.total_volume_m3, 0.888593756725f64, 1.0e-4f64, "swe_sloped volume")
+        gp_check_f32(hmax, 0.246869758f32, 0.005f32, "swe_sloped max_height")
+        gp_check_f32(hmin, 0.162107497f32, 0.005f32, "swe_sloped min_height")
+        gp_check_f32(vmax, 0.430659026f32, 0.05f32, "swe_sloped max_speed")
+    }
+    sw.destroy(mut ctx)
+    match oracle {
+        .Some(dir) => {
+            let bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, file_name))?
+            gp_compare_f32_bin(heights.view_of(), bytes.view_of(), "swe_${tag}", 0.01f32)
+        }
+        .None => {}
+    }
+    std.sys.Stdio.eprintln("PARITY swe_$tag volume=${stats.total_volume_m3} sum_vol=$vol hmin=$hmin hmax=$hmax vmax=$vmax wave_amp=${stats.max_wave_amplitude_m} peak_cfl=${stats.peak_cfl}")
+}
+
+priv fn gp_run_shallow_water_thin_film_capillary() needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let oracle = gp_oracle_dir()
+        let base = ba_fluid_gpu.shallow_water.ShallowWaterConfig {
+            resolution: [64u32, 64u32],
+            origin_xy: [-1.0f32, -1.0f32],
+            size_xy: [2.0f32, 2.0f32],
+            base_depth_m: 0.20f32,
+            surface_z: 0.0f32,
+            gravity: 9.81f32,
+            drag_rate: 0.2f32,
+            sponge_border: false,
+            sponge_strength: 0.0f32,
+            substeps_per_frame: 4u32,
+            manning_n: .Some(0.0f32),
+            transport: .None,
+            capillary: .None,
+            sinks: [],
+            warmup_steps: 0u32,
+            ..ba_fluid_gpu.shallow_water.ShallowWaterConfig.default()
+        }
+        gp_run_shallow_water_pair(base, "flat", oracle, "swe_flat_f10.bin")?
+        let sloped = base.clone()
+        let bed = Vec.with_capacity<f32>(4096u64)
+        let bi = 0u64
+        while bi < 4096u64 {
+            let x = (bi % 64u64).to_f32() / 64.0f32
+            let y = (bi / 64u64).to_f32() / 64.0f32
+            bed.push(-0.03f32 * (x + 0.5f32 * y))
+            bi += 1u64
+        }
+        sloped.bed = move bed
+        let oracle_sloped = oracle.clone()
+        gp_run_shallow_water_pair(sloped, "sloped", oracle_sloped, "swe_sloped_f10.bin")?
+
+        // Thin film
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let fcfg = ba_fluid_gpu.thin_film.ThinFilmConfig.arterial_blood_wall()
+        fcfg.resolution = [64u32, 64u32]
+        fcfg.origin = [0.5f32, 1.0f32, 0.0f32]
+        fcfg.tangent_u = [0.0f32, -1.0f32, 0.0f32]
+        fcfg.tangent_v = [0.0f32, 0.0f32, 1.0f32]
+        fcfg.width_m = 1.0f32
+        fcfg.height_m = 1.0f32
+        fcfg.substeps_per_frame = 8u32
+        fcfg.open_bottom = false
+        let film = ba_fluid_gpu.thin_film.ThinFilmSolver.new(mut ctx, fcfg)?
+        film.deposit_splat(mut ctx, 0.5f32, 0.85f32, 0.12f32, 2.0e-5f32)?
+        let fstats = ba_fluid_gpu.thin_film.ThinFilmStats.default()
+        let ff = 0u32
+        while ff < 8u32 {
+            let none_p: Option<(ba_fluid_gpu.GpuBuf, u32)> = .None
+            fstats = film.step_frame(mut ctx, 1.0f32 / 60.0f32, none_p)?
+            ff += 1u32
+        }
+        let fstate = film.read_state(ctx)?
+        let thick = Vec.with_capacity<f32>(fstate.len())
+        let th_max = std.f32.NEG_INFINITY
+        let th_min = std.f32.INFINITY
+        let wet_cells = 0u64
+        let wet_mask_cells = 0u64
+        let fi = 0u64
+        while fi < fstate.len() {
+            let h = fstate[fi][0]
+            thick.push(h)
+            if h > th_max { th_max = h }
+            if h < th_min { th_min = h }
+            if h > 1.0e-7f32 { wet_cells += 1u64 }
+            if fstate[fi][3] > 0.5f32 { wet_mask_cells += 1u64 }
+            fi += 1u64
+        }
+        let fcs = fcfg.cell_size()
+        let fsum = 0.0f64
+        for h in thick { fsum += h.to_f64() }
+        let fvol = fsum * fcs[0].to_f64() * fcs[1].to_f64()
+        gp_check_f64(fstats.total_volume_m3, 2.0e-5f64, 1.0e-6f64, "thin_film volume")
+        gp_check_f32(th_max, 0.000454305f32, 5.0e-5f32, "thin_film max_thickness")
+        gp_check_f32(th_min, 0.0f32, 1.0e-7f32, "thin_film min_thickness")
+        assert wet_cells > 0u64
+        assert wet_mask_cells > 0u64
+        assert fvol > 0.0f64
+        let atlas_opt = film.wetness_atlas(mut ctx)?
+        let .Some(atlas) = atlas_opt else {
+            fail ba_fluid_gpu.err_state("thin_film wetness_atlas missing")
+        }
+        assert atlas.size[0] == 64u32 && atlas.size[1] == 64u32
+        assert atlas.export.bytes >= 64u64 * 64u64 * 16u64
+        let exp = ba_fluid_gpu.interop.Atlas.into_export(move atlas)
+        let atlas_words = exp.read_words(ctx)?
+        assert atlas_words.len() >= 4096u64 * 4u64
+        exp.destroy(mut ctx)
+        film.destroy(mut ctx)
+        match oracle {
+            .Some(dir) => {
+                let bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "film_f8.bin"))?
+                gp_compare_f32_bin(thick.view_of(), bytes.view_of(), "thin_film_f8", 1.0e-5f32)
+            }
+            .None => {}
+        }
+        std.sys.Stdio.eprintln("PARITY thin_film volume=${fstats.total_volume_m3} sum_vol=$fvol max_h=$th_max min_h=$th_min wet_cells=$wet_cells wet_mask=$wet_mask_cells atlas_words=${atlas_words.len()}")
+
+        // Capillary
+        let drops = Vec.with_capacity<ba_fluid_gpu.capillary.Drop>(2u64)
+        drops.push(ba_fluid_gpu.capillary.Drop {
+            frame: 1u32,
+            center: [0.10f32, 0.05f32],
+            radius_m: 0.05f32,
+            impulse_m_s: -0.05f32,
+            volume_ml: 0.05f32,
+        })
+        drops.push(ba_fluid_gpu.capillary.Drop {
+            frame: 4u32,
+            center: [-0.15f32, 0.10f32],
+            radius_m: 0.04f32,
+            impulse_m_s: -0.04f32,
+            volume_ml: 0.03f32,
+        })
+        let cap = ba_fluid_gpu.capillary.CapillaryConfig {
+            pool: .Some(ba_fluid_gpu.capillary.Pool {
+                center: [0.0f32, 0.0f32],
+                radii: [0.40f32, 0.40f32],
+                depth_m: .Some(0.0008f32),
+            }),
+            local_depth_m: .Some(0.0f32),
+            drops: move drops,
+            ..ba_fluid_gpu.capillary.CapillaryConfig.default()
+        }
+        let ccfg = ba_fluid_gpu.shallow_water.ShallowWaterConfig {
+            resolution: [64u32, 64u32],
+            origin_xy: [-1.0f32, -1.0f32],
+            size_xy: [2.0f32, 2.0f32],
+            surface_z: 0.0026f32,
+            base_depth_m: 0.0026f32,
+            drag_rate: 9.0f32,
+            sponge_border: false,
+            sponge_strength: 0.0f32,
+            substeps_per_frame: 4u32,
+            manning_n: .Some(0.0f32),
+            transport: .None,
+            capillary: .Some(move cap),
+            sinks: [],
+            warmup_steps: 0u32,
+            ..ba_fluid_gpu.shallow_water.ShallowWaterConfig.default()
+        }
+        let csw = ba_fluid_gpu.shallow_water.ShallowWaterSolver.new(mut ctx, move ccfg)?
+        let cstats = ba_fluid_gpu.shallow_water.ShallowWaterStats {}
+        let cf = 0u32
+        while cf < 8u32 {
+            cstats = csw.step_frame(mut ctx, 1.0f32 / 96.0f32)?
+            cf += 1u32
+        }
+        let cstate = csw.read_state(ctx)?
+        let ch = Vec.with_capacity<f32>(cstate.len())
+        let ch_max = std.f32.NEG_INFINITY
+        let ci = 0u64
+        while ci < cstate.len() {
+            let h = cstate[ci][0]
+            ch.push(h)
+            if h > ch_max { ch_max = h }
+            ci += 1u64
+        }
+        let waves = csw.wave_state(ctx)?
+        let max_wave = 0.0f32
+        for w in waves {
+            let a = std.f32.abs(w[0])
+            if a > max_wave { max_wave = a }
+        }
+        let csum = 0.0f64
+        for h in ch { csum += h.to_f64() }
+        let ccs = base.cell_size()
+        let cvol = csum * ccs.0.to_f64() * ccs.1.to_f64()
+        gp_check_f64(cstats.total_volume_m3, 0.000366415621f64, 1.0e-6f64, "capillary volume")
+        gp_check_f32(ch_max, 0.000805232f32, 2.0e-5f32, "capillary max_height")
+        assert max_wave > 0.0f32
+        assert cvol > 0.0f64
+        csw.destroy(mut ctx)
+        std.sys.Stdio.eprintln("PARITY capillary volume=${cstats.total_volume_m3} sum_vol=$cvol max_h=$ch_max max_wave=$max_wave")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL shallow_water_thin_film_capillary: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. wetting_wake_and_rain
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_wetting_wake_and_rain() needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let td = gp_temp_dir("ba-gpu-wake-rain")?
+        let base = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let oracle = gp_oracle_dir()
+
+        // (a) Wetting sticky box + auto receivers + Sequence wetting capture
+        let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+        liquid.max_particles = 20000u32
+        liquid.narrow_band = .Some(false)
+        liquid.whitewater.enabled = false
+        liquid.foam.enabled = false
+        let cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [40u32, 40u32, 40u32],
+            domain_min: [-0.5f32, -0.5f32, 0.0f32],
+            domain_max: [0.5f32, 0.5f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move liquid,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(cfg)?
+        let center = [0.0f32, 0.0f32, 0.5f32]
+        session.add_obstacle(gp_sticky_box("sticky_box", center, [0.14f32, 0.14f32, 0.14f32]))?
+        session.set_auto_receivers()?
+        let axes: [[f32; 3]; 6] = [
+            [1.0f32, 0.0f32, 0.0f32],
+            [-1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, -1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, -1.0f32],
+        ]
+        let ax_i = 0u64
+        while ax_i < 6u64 {
+            let n = axes[ax_i]
+            let c = [center[0] + 0.229f32 * n[0], center[1] + 0.229f32 * n[1], center[2] + 0.229f32 * n[2]]
+            let v = [-3.0f32 * n[0], -3.0f32 * n[1], -3.0f32 * n[2]]
+            let eid = "slug${ax_i}"
+            session.add_emitter(gp_sphere_emitter(eid, c, 0.047f32, v, 4u32, 0.4f32))?
+            ax_i += 1u64
+        }
+        let seq_dir = ba_fluid_gpu.path_join(base, "wetting_seq")
+        gp_make_dir(seq_dir)?
+        let layers = Vec.new<ba_fluid_gpu.sequence.Layer>()
+        layers.push(ba_fluid_gpu.sequence.Layer.Wetting)
+        let output = ba_fluid_gpu.sequence.Output {
+            layers: .Some(move layers),
+            ..ba_fluid_gpu.sequence.Output.default()
+        }
+        let seq = ba_fluid_gpu.sequence.Sequence.from_session(mut session, 1u32, 6u32, output)?
+        let wf = 1u32
+        while wf <= 6u32 {
+            let _ = session.step_frame(mut ctx)?
+            let wcells = session.wetting_state(mut ctx)?
+            let _ = seq.write_grid(seq_dir, wf, ba_fluid_gpu.sequence.Layer.Wetting, wcells, ba_fluid_gpu.sequence.PlaybackMode.None)?
+            wf += 1u32
+        }
+        seq.seal(seq_dir)?
+        let cells = session.wetting_state(mut ctx)?
+        let max_wet = 0.0f32
+        let max_thick = 0.0f32
+        let wet_cells = 0u64
+        for c in cells {
+            if c[3] > max_wet { max_wet = c[3] }
+            if c[0] > max_thick { max_thick = c[0] }
+            if c[3] > 0.05f32 { wet_cells += 1u64 }
+        }
+        assert cells.len() > 0u64
+        assert max_wet > 0.0f32
+        assert max_thick > 0.0f32
+        assert wet_cells > 0u64
+        let surf_opt = session.extract_wetting_surface(mut ctx)?
+        let .Some(surf) = surf_opt else {
+            fail ba_fluid_gpu.err_state("wetting surface missing")
+        }
+        assert !surf.mesh.is_empty()
+        assert gp_mesh_finite(surf.mesh)
+        let wet_vertices = 0u64
+        for field in surf.scalars {
+            if field.name == "wet_mask" {
+                for v in field.values {
+                    if v > 0.05f32 { wet_vertices += 1u64 }
+                }
+            }
+        }
+        assert wet_vertices > 0u64
+        let summary_bytes = std.bytes.of_str(seq.summary_json())
+        let summary = gp_parse_json_bytes(summary_bytes.view_of())?
+        let wet_obj = gp_json_obj_get(summary, "wetting")
+        let .Some(wo) = wet_obj else {
+            fail ba_fluid_gpu.err_state("sequence summary missing wetting")
+        }
+        let receivers = gp_json_u64(wo, "receivers") ?? 0u64
+        let texels = gp_json_u64(wo, "texels") ?? 0u64
+        gp_check_u64(receivers, 6u64, 0u64, "wetting receivers")
+        gp_check_u64(texels, 11616u64, 0u64, "wetting texels")
+        let manifest_bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "sequence.json"))?
+        assert manifest_bytes.len() > 0u64
+        let mseq_bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "wetting_0006.ba_mseq"))?
+        assert mseq_bytes.len() > 0u64
+        std.sys.Stdio.eprintln("PARITY wetting receivers=$receivers texels=$texels cells=${cells.len()} max_wetness=$max_wet max_thickness=$max_thick wet_cells=$wet_cells verts=${surf.mesh.vertex_count()} tris=${surf.mesh.triangle_count()} wet_vertices=$wet_vertices manifest=${manifest_bytes.len()} mseq6=${mseq_bytes.len()}")
+
+        // (b) WakeGpu vs CPU and raw oracle files
+        let props = Vec.new<ba_fluid_gpu.wake.Prop>()
+        props.push(ba_fluid_gpu.wake.Prop { x_offset_m: -0.55f32, aft_m: 0.55f32, radius_m: 0.24f32, immersion: 0.75f32 })
+        props.push(ba_fluid_gpu.wake.Prop { x_offset_m: 0.55f32, aft_m: 0.55f32, radius_m: 0.24f32, immersion: 0.75f32 })
+        let wcfg = ba_fluid_gpu.wake.WakeConfig {
+            width: 64u32,
+            height: 64u32,
+            v_boat_m_s: 6.5f32,
+            beam_m: 2.4f32,
+            length_m: 6.5f32,
+            meters_per_px: 0.04f32,
+            transom_px: [32.0f32, 10.0f32],
+            props: move props,
+        }
+        let t_ns = 500_000_000u64
+        let cpu = try {
+            ba_fluid_gpu.wake.cpu_frame(wcfg, t_ns)?
+        } catch {
+            e => fail ba_fluid_gpu.err_config(e.message())
+        }
+        let wake = ba_fluid_gpu.wake.WakeGpu.new(mut ctx, wcfg)?
+        let gframe = wake.frame(mut ctx, wcfg, t_ns)?
+        let d_cov = 0.0f32
+        let d_bub = 0.0f32
+        let d_spray = 0.0f32
+        let d_h = 0.0f32
+        let i = 0u64
+        while i < 4096u64 {
+            d_cov = std.f32.max(d_cov, std.f32.abs(cpu.coverage[i] - gframe.coverage[i]))
+            d_bub = std.f32.max(d_bub, std.f32.abs(cpu.bubble_opacity[i] - gframe.bubble_opacity[i]))
+            d_spray = std.f32.max(d_spray, std.f32.abs(cpu.spray[i] - gframe.spray[i]))
+            d_h = std.f32.max(d_h, std.f32.abs(cpu.height[i] - gframe.height[i]))
+            i += 1u64
+        }
+        let d_n = 0.0f32
+        let ni = 0u64
+        while ni < 3u64 * 4096u64 {
+            d_n = std.f32.max(d_n, std.f32.abs(cpu.normal[ni] - gframe.normal[ni]))
+            ni += 1u64
+        }
+        assert d_cov < 1.0e-4f32
+        assert d_bub < 1.0e-4f32
+        assert d_spray < 1.0e-4f32
+        assert d_h < 1.0e-4f32
+        assert d_n < 1.0e-4f32
+        let wvram = wake.vram_outputs()
+        assert wvram.fields.bytes == 64u64 * 64u64 * 16u64
+        assert wvram.normals.bytes == 64u64 * 64u64 * 16u64
+        wake.destroy(mut ctx)
+        match oracle {
+            .Some(dir) => {
+                let fields = Vec.with_capacity<f32>(4u64 * 4096u64)
+                for v in gframe.coverage { fields.push(v) }
+                for v in gframe.bubble_opacity { fields.push(v) }
+                for v in gframe.spray { fields.push(v) }
+                for v in gframe.height { fields.push(v) }
+                let fbytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "wake_fields.bin"))?
+                gp_compare_f32_bin(fields.view_of(), fbytes.view_of(), "wake_fields", 1.0e-4f32)
+                let nbytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "wake_normals.bin"))?
+                gp_compare_f32_bin(gframe.normal.view_of(), nbytes.view_of(), "wake_normals", 1.0e-4f32)
+            }
+            .None => {}
+        }
+        std.sys.Stdio.eprintln("PARITY wake d_cov=$d_cov d_bub=$d_bub d_spray=$d_spray d_h=$d_h d_normal=$d_n vram_fields=${wvram.fields.bytes}")
+
+        // (c) PrecipitationField + rain cache round-trip
+        let rcfg = ba_fluid_gpu.precipitation.RainPreset.config(ba_fluid_gpu.precipitation.RainPreset.Custom)
+        rcfg.drops = 500u32
+        rcfg.seed = 42u32
+        rcfg.fps = 24.0f32
+        rcfg.rate_mm_hr = 8.0f32
+        rcfg.min_mm = 1.0f32
+        rcfg.max_mm = 2.0f32
+        rcfg.shutter_angle = 180.0f32
+        rcfg.wind = [0.25f32, 0.5f32]
+        rcfg.gust = 0.2f32
+        rcfg.shear = 0.1f32
+        rcfg.domain_min = [-2.0f32, -2.0f32, 0.0f32]
+        rcfg.domain_max = [2.0f32, 4.0f32, 4.0f32]
+        rcfg.camera = .None
+        rcfg.shallow_water = .None
+        rcfg.thin_film = .None
+        rcfg.puddle = .Some(ba_fluid_gpu.precipitation.Puddle {
+            preset: ba_fluid_gpu.precipitation.PuddlePreset.AsphaltPuddle,
+            center: [0.0f32, 0.0f32],
+            radius: [1.2f32, 1.0f32],
+            shape_noise: 0.1f32,
+            depth_mm: 5.0f32,
+            road_z: 0.0f32,
+            wet_rim_m: 0.05f32,
+            resolution: 32u32,
+            preroll_frames: 1u32,
+            loop_frames: 0u32,
+        })
+        let sd = ba_fluid_gpu.precipitation.SurfacePreset.config(ba_fluid_gpu.precipitation.SurfacePreset.GlassRain)
+        sd.origin = [-1.0f32, 2.5f32, 0.2f32]
+        sd.tangent_u = [1.0f32, 0.0f32, 0.0f32]
+        sd.tangent_v = [0.0f32, 0.0f32, 1.0f32]
+        sd.width_m = 2.0f32
+        sd.height_m = 1.5f32
+        sd.count = 500u32
+        sd.sliding = 100u32
+        sd.preroll_frames = 1u32
+        rcfg.surface_drops = .Some(move sd)
+        rcfg.show_streaks = true
+        rcfg.splash = 0.2f32
+        rcfg.sleet = 0.0f32
+        let slgs = Vec.with_capacity<ba_fluid_gpu.precipitation.Canopy>(1u64)
+        slgs.push(ba_fluid_gpu.precipitation.Canopy { min: [-0.5f32, -0.5f32], max: [0.5f32, 0.5f32], height: 2.0f32 })
+        rcfg.canopies = move slgs
+        let field = ba_fluid_gpu.precipitation.PrecipitationField.new(mut ctx, rcfg)?
+        let expect_streaks: [u64; 3] = [531u64, 519u64, 513u64]
+        let rf = 1u32
+        while rf <= 3u32 {
+            let fr = field.frame(mut ctx, rf)?
+            let idx = (rf - 1u32).to_u64()
+            gp_check_u64(fr.streaks.len(), expect_streaks[idx], 2u64, "rain streaks")
+            gp_check_u64(fr.beads.len(), 500u64, 0u64, "rain beads")
+            gp_check_u64(fr.water.len(), 2048u64, 0u64, "rain water cells")
+            assert fr.film.len() == 0u64
+            assert fr.traces.len() == 0u64
+            assert fr.condensation.len() == 0u64
+            if rf == 3u32 {
+                match oracle {
+                    .Some(dir) => {
+                        let sflat = Vec.with_capacity<f32>(fr.streaks.len() * 12u64)
+                        for s in fr.streaks {
+                            let k = 0u64
+                            while k < 4u64 { sflat.push(s.head[k]); k += 1u64 }
+                            k = 0u64
+                            while k < 4u64 { sflat.push(s.tail[k]); k += 1u64 }
+                            k = 0u64
+                            while k < 4u64 { sflat.push(s.motion[k]); k += 1u64 }
+                        }
+                        let bflat = Vec.with_capacity<f32>(fr.beads.len() * 16u64)
+                        for b in fr.beads {
+                            let k = 0u64
+                            while k < 4u64 { bflat.push(b.body[k]); k += 1u64 }
+                            k = 0u64
+                            while k < 4u64 { bflat.push(b.motion[k]); k += 1u64 }
+                            k = 0u64
+                            while k < 4u64 { bflat.push(b.trail[k]); k += 1u64 }
+                            k = 0u64
+                            while k < 4u64 { bflat.push(b.history[k]); k += 1u64 }
+                        }
+                        let sbytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "rain_f3_streaks.bin"))?
+                        gp_compare_f32_bin(sflat.view_of(), sbytes.view_of(), "rain_streaks_f3", 1.0e-3f32)
+                        let bbytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "rain_f3_beads.bin"))?
+                        gp_compare_f32_bin(bflat.view_of(), bbytes.view_of(), "rain_beads_f3", 1.0e-3f32)
+                    }
+                    .None => {}
+                }
+            }
+            rf += 1u32
+        }
+        field.destroy(mut ctx)
+        let cache_dir = ba_fluid_gpu.path_join(base, "rain_cache")
+        gp_make_dir(cache_dir)?
+        let seq = ba_fluid_gpu.precipitation.RainSequence.bake(mut ctx, rcfg, 1u32, 3u32, cache_dir, { => false })?
+        assert seq.samples.len() == 3u64
+        let opened = ba_fluid_gpu.precipitation.RainSequence.open(cache_dir)?
+        assert opened.samples.len() == 3u64
+        let si = 0u64
+        while si < 3u64 {
+            assert opened.samples[si].streaks.to_u64() == expect_streaks[si]
+            si += 1u64
+        }
+        let loaded = ba_fluid_gpu.precipitation.RainSequence.load(opened, cache_dir, 3u32)?
+        assert loaded.streaks.len() == 513u64
+        assert loaded.beads.len() == 500u64
+        match oracle {
+            .Some(dir) => {
+                let lsflat = Vec.with_capacity<f32>(loaded.streaks.len() * 12u64)
+                for st in loaded.streaks {
+                    let k = 0u64
+                    while k < 4u64 { lsflat.push(st.head[k]); k += 1u64 }
+                    k = 0u64
+                    while k < 4u64 { lsflat.push(st.tail[k]); k += 1u64 }
+                    k = 0u64
+                    while k < 4u64 { lsflat.push(st.motion[k]); k += 1u64 }
+                }
+                let lbflat = Vec.with_capacity<f32>(loaded.beads.len() * 16u64)
+                for bd in loaded.beads {
+                    let k = 0u64
+                    while k < 4u64 { lbflat.push(bd.body[k]); k += 1u64 }
+                    k = 0u64
+                    while k < 4u64 { lbflat.push(bd.motion[k]); k += 1u64 }
+                    k = 0u64
+                    while k < 4u64 { lbflat.push(bd.trail[k]); k += 1u64 }
+                    k = 0u64
+                    while k < 4u64 { lbflat.push(bd.history[k]); k += 1u64 }
+                }
+                let sbytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "rain_f3_streaks.bin"))?
+                gp_compare_f32_bin(lsflat.view_of(), sbytes.view_of(), "rain_rn01_streaks_f3", 1.0e-3f32)
+                let bbytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(dir, "rain_f3_beads.bin"))?
+                gp_compare_f32_bin(lbflat.view_of(), bbytes.view_of(), "rain_rn01_beads_f3", 1.0e-3f32)
+            }
+            .None => {}
+        }
+        std.sys.Stdio.eprintln("PARITY rain streaks=531/519/513 beads=500 water_cells=2048 cache_frames=${opened.samples.len()} loaded_streaks=${loaded.streaks.len()}")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL wetting_wake_and_rain: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. mesher_scale2_sequence_v2_and_dynamic_colliders
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_mesher_scale2_sequence_v2_and_dynamic_colliders() needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        // (a) Fibonacci sphere at surface_scale 1 and 2 (aniso on/off)
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let particles = gp_make_fib_particles(200u64, [0.5f32, 0.5f32, 0.5f32], 0.24f32, 1.0f32 / 16.0f32)
+        let scales: [u32; 3] = [1u32, 2u32, 2u32]
+        let anisos: [bool; 3] = [true, true, false]
+        let s1_verts = 0u64
+        let k = 0u64
+        while k < 3u64 {
+            let cfg = ba_fluid_gpu.config.DomainConfig {
+                resolution: [16u32, 16u32, 16u32],
+                domain_min: [0.0f32, 0.0f32, 0.0f32],
+                domain_max: [1.0f32, 1.0f32, 1.0f32],
+                fps: 60.0f32,
+                boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+                liquid: gp_water_cfg(512u32),
+                meshing: ba_fluid_gpu.config.MeshingConfig {
+                    surface_scale: scales[k],
+                    anisotropic: anisos[k],
+                    sdf_smoothing_iters: 2u32,
+                    taubin_iters: 1u32,
+                    max_vertices: 300000u32,
+                    max_triangles: 600000u32,
+                    ..ba_fluid_gpu.config.MeshingConfig.default()
+                },
+                ..ba_fluid_gpu.config.DomainConfig.default()
+            }
+            let mesher = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, cfg)?
+            assert mesher.fallback().is_none()
+            assert mesher.surface_scale() == scales[k]
+            let mesh = mesher.extract_from_particles(mut ctx, particles.view_of())?
+            mesher.destroy(mut ctx)
+            assert !mesh.is_empty()
+            assert gp_mesh_finite(mesh)
+            let sv = ba_fluid_gpu.mesh_ops.signed_volume(mesh)
+            let diff = std.f64.abs(sv - 0.0488288f64)
+            assert diff <= 0.005f64
+            if k == 0u64 {
+                s1_verts = mesh.vertex_count()
+            }
+            if scales[k] == 2u32 {
+                assert mesh.vertex_count() > s1_verts
+            }
+            std.sys.Stdio.eprintln("PARITY mesher_scale scale=${scales[k]} aniso=${anisos[k]} verts=${mesh.vertex_count()} tris=${mesh.triangle_count()} signed_vol=$sv")
+            k += 1u64
+        }
+
+        // (b) Sequence v2 bake into TempDir
+        let td = gp_temp_dir("ba-gpu-seq-v2")?
+        let base = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let seq_dir = ba_fluid_gpu.path_join(base, "sequence_v2")
+        gp_make_dir(seq_dir)?
+        let sliquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+        sliquid.max_particles = 20000u32
+        sliquid.narrow_band = .Some(false)
+        sliquid.whitewater.enabled = true
+        sliquid.foam.enabled = true
+        let scfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [24u32, 24u32, 24u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move sliquid,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                anisotropic: true,
+                max_vertices: 300000u32,
+                max_triangles: 600000u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(scfg)?
+        session.add_obstacle(gp_sticky_box("sticky_wall", [0.78f32, 0.5f32, 0.5f32], [0.08f32, 0.35f32, 0.35f32]))?
+        session.set_auto_receivers()?
+        let film = ba_fluid_gpu.thin_film.ThinFilmConfig.arterial_blood_wall()
+        film.resolution = [16u32, 16u32]
+        film.origin = [0.70f32, 0.85f32, 0.15f32]
+        film.tangent_u = [0.0f32, -1.0f32, 0.0f32]
+        film.tangent_v = [0.0f32, 0.0f32, 1.0f32]
+        film.width_m = 0.7f32
+        film.height_m = 0.7f32
+        film.substeps_per_frame = 4u32
+        session.attach_thin_film(film)?
+        session.add_emitter(gp_box_emitter("splash", [0.42f32, 0.35f32, 0.38f32], [0.66f32, 0.65f32, 0.62f32], [8.0f32, 0.0f32, 0.0f32], 4u32))?
+        let layers = Vec.new<ba_fluid_gpu.sequence.Layer>()
+        layers.push(ba_fluid_gpu.sequence.Layer.Liquid)
+        layers.push(ba_fluid_gpu.sequence.Layer.Spray)
+        layers.push(ba_fluid_gpu.sequence.Layer.Wetting)
+        layers.push(ba_fluid_gpu.sequence.Layer.ThinFilm)
+        let output = ba_fluid_gpu.sequence.Output {
+            layers: .Some(move layers),
+            ..ba_fluid_gpu.sequence.Output.default()
+        }
+        let seq = ba_fluid_gpu.sequence.Sequence.from_session(mut session, 1u32, 2u32, output)?
+        let sf = 1u32
+        while sf <= 2u32 {
+            let _ = session.step_frame(mut ctx)?
+            let ep = session.extract_ordered_mesh_parts(mut ctx, false)?
+            let lmesh = std.mem.replace(mut ep.mesh, ba_fluid_gpu.FluidMesh {})
+            let ldrops = std.mem.replace(mut ep.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+            let lparts = ba_fluid_gpu.scalars.LiquidParts {
+                surface: ba_fluid_gpu.Surface { mesh: move lmesh, scalars: [] },
+                spheres: [],
+                sphere_scalars: [],
+                transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+                droplets: move ldrops,
+                droplet_scalars: [],
+            }
+            let lin = ba_fluid_gpu.sequence.LiquidInput {
+                parts: move lparts,
+                whitewater: [],
+                drop_fields: [],
+                options: .None,
+            }
+            let _ = seq.write_liquid(seq_dir, sf, move lin, {
+                (positions: [[f32; 3]]) -> Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> => {
+                    let vals = Vec.with_capacity<f32>(positions.len())
+                    let k = 0u64
+                    while k < positions.len() {
+                        vals.push(0.02f32)
+                        k += 1u64
+                    }
+                    let cols: Vec<ba_fluid_gpu.PointField> = []
+                    cols.push(ba_fluid_gpu.PointField { name: "foam_density", values: move vals })
+                    let res: Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> = .Ok(move cols)
+                    res
+                }
+            }, ba_fluid_gpu.sequence.PlaybackMode.None)?
+            let ww = session.read_whitewater(mut ctx)?
+            let sfields: Vec<ba_fluid_gpu.PointField> = []
+            let dnames: [str; 3] = ["film_radius", "fog_radius", "wall_limit"]
+            let di = 0u64
+            while di < 3u64 {
+                let sv = Vec.with_capacity<f32>(ww.len())
+                let k = 0u64
+                while k < ww.len() {
+                    sv.push(0.02f32)
+                    k += 1u64
+                }
+                sfields.push(ba_fluid_gpu.PointField { name: dnames[di].clone(), values: move sv })
+                di += 1u64
+            }
+            let sp_surf = ba_fluid_gpu.scalars.spray_point_surface_from_whitewater(ww, sfields)?
+            assert sp_surf.mesh.triangle_count() == 0u64
+            assert sp_surf.mesh.vertex_count() > 0u64
+            let sin = ba_fluid_gpu.sequence.SprayInput { whitewater: move ww, fields: move sfields, options: .None }
+            let _ = seq.write_spray(seq_dir, sf, move sin, ba_fluid_gpu.sequence.PlaybackMode.None)?
+            let wcells = session.wetting_state(mut ctx)?
+            let _ = seq.write_grid(seq_dir, sf, ba_fluid_gpu.sequence.Layer.Wetting, wcells, ba_fluid_gpu.sequence.PlaybackMode.None)?
+            let fcells = session.thin_film_state(ctx)?
+            let _ = seq.write_grid(seq_dir, sf, ba_fluid_gpu.sequence.Layer.ThinFilm, fcells, ba_fluid_gpu.sequence.PlaybackMode.None)?
+            sf += 1u32
+        }
+        seq.seal(seq_dir)?
+        let manifest_bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "sequence.json"))?
+        let root = gp_parse_json_bytes(manifest_bytes.view_of())?
+        let sobj_opt = gp_json_obj_get(root, "sequence")
+        let .Some(sobj) = sobj_opt else {
+            fail ba_fluid_gpu.err_state("sequence.json missing sequence object")
+        }
+        assert (gp_json_u64(sobj, "version") ?? 0u64) == 9u64
+        assert (gp_json_u64(sobj, "frame_start") ?? 0u64) == 1u64
+        let frame_bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "frame_0001.bfluid"))?
+        let frame_hdr = ba_fluid_gpu.export.read_bfluid_header(frame_bytes.view_of())?
+        assert frame_hdr.version == 2u32
+        let spray_bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "spray_0001.bfluid"))?
+        let spray_hdr = ba_fluid_gpu.export.read_bfluid_header(spray_bytes.view_of())?
+        assert spray_hdr.version == 2u32
+        assert spray_hdr.whitewater_count > 0u64
+        let sc_bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "spray_0001.scalars"))?
+        let (sc_ver, sc_frame, sc_count, sc_cols) = ba_fluid_gpu.scalars.read_scalars_header(sc_bytes.view_of())?
+        assert sc_ver == 2u32
+        assert sc_frame == 1u32
+        assert sc_count == spray_hdr.whitewater_count
+        assert sc_cols == 3u64
+        let lsc_bytes = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "frame_0001.scalars"))?
+        let (lsc_ver, _lsc_frame, lsc_count, _lsc_cols) = ba_fluid_gpu.scalars.read_scalars_header(lsc_bytes.view_of())?
+        assert lsc_ver == 2u32
+        assert lsc_count > 0u64
+        let reopened = ba_fluid_gpu.sequence.Sequence.open(seq_dir)?
+        let found_spray_sc = false
+        for entry in reopened.layers {
+            if entry.0 == ba_fluid_gpu.sequence.Layer.Spray {
+                for smp in entry.1 {
+                    if smp.frame == 1u32 {
+                        match smp.scalars {
+                            .Some(sc) => {
+                                assert sc.bytes == sc_bytes.len()
+                                assert sc.blake3 == ba_fluid_gpu.blake3_bytes_hex(sc_bytes.view_of())
+                                found_spray_sc = true
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert found_spray_sc
+        reopened.verify(seq_dir, .None)?
+        let totals = reopened.file_totals()
+        assert totals.0 > 0u64 && totals.1 > 0u64
+        let before_manifest = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "sequence.json"))?
+        let before_frame = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "frame_0001.bfluid"))?
+        let ropts = reopened.output.compression
+        let r1 = ba_fluid_gpu.sequence.repack_sequence_dir(seq_dir, ropts)?
+        let after1_manifest = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "sequence.json"))?
+        let after1_frame = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "frame_0001.bfluid"))?
+        let r2 = ba_fluid_gpu.sequence.repack_sequence_dir(seq_dir, ropts)?
+        let after2_manifest = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "sequence.json"))?
+        let after2_frame = gp_read_fs_bytes(ba_fluid_gpu.path_join(seq_dir, "frame_0001.bfluid"))?
+        assert r2.frames_repacked == 0u64
+        assert std.bytes.eq(after1_manifest.view_of(), after2_manifest.view_of())
+        assert std.bytes.eq(after1_frame.view_of(), after2_frame.view_of())
+        let (_lb_surface, lbuckets) = reopened.load_liquid_bainst01(seq_dir, 1u32, "ba_fluid_gpu", ba_fluid_gpu.bainst.LodMode.Fixed(0u8))?
+        let lb_total = 0u64
+        for b in lbuckets {
+            let m = 0u64
+            while m < 8u64 {
+                assert b.bainst01[m] == ba_fluid_gpu.bainst.BAINST01_MAGIC[m]
+                m += 1u64
+            }
+            lb_total += b.count.to_u64()
+        }
+        assert before_manifest.len() > 0u64 && before_frame.len() > 0u64
+        std.sys.Stdio.eprintln("PARITY sequence_v2 version=9 frame_flags=${frame_hdr.flags} spray_drops=${spray_hdr.whitewater_count} spray_scalars_cols=$sc_cols spray_scalar_bytes=${sc_bytes.len()} totals=${totals.0}/${totals.1} repack=${r1.frames_repacked}/${r2.frames_repacked} liquid_bainst_instances=$lb_total")
+
+        // (c) Dynamic collider slab growth beyond initial capacities
+        let cliq = gp_water_cfg(64u32)
+        let lcfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [24u32, 24u32, 24u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move cliq,
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let lscfg = lcfg.clone()
+        let lsolver = ba_fluid_gpu.liquid_solver.GpuLiquidSolver.new(mut ctx, mut lscfg)?
+        let many = Vec.with_capacity<ba_fluid_gpu.collider.Collider>(17000u64)
+        let ci = 0u64
+        while ci < 17000u64 {
+            let cx = 0.05f32 + (ci % 32u64).to_f32() * 0.025f32
+            let cy = 0.05f32 + ((ci / 32u64) % 32u64).to_f32() * 0.025f32
+            let cz = 0.05f32 + ((ci / 1024u64) % 16u64).to_f32() * 0.055f32
+            many.push(gp_sphere_collider("dyn_sphere", [cx, cy, cz], 0.001f32))
+            ci += 1u64
+        }
+        lsolver.upload_colliders(mut ctx, many.view_of())?
+        lsolver.destroy(mut ctx)
+
+        let ggas = ba_fluid_gpu.config.GasConfig.from_preset(ba_fluid_gpu.config.GasPreset.Fire)
+        let gcfg = ba_fluid_gpu.config.DomainConfig {
+            mode: ba_fluid_gpu.config.SolverMode.Gas,
+            resolution: [16u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            gas: move ggas,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                enabled: false,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let gscfg = gcfg.clone()
+        let gsolver = ba_fluid_gpu.gas_solver.GpuGasSolver.new(mut ctx, mut gscfg)?
+        let gmany = Vec.with_capacity<ba_fluid_gpu.collider.Collider>(5000u64)
+        let gi = 0u64
+        while gi < 5000u64 {
+            let cx = 0.05f32 + (gi % 32u64).to_f32() * 0.025f32
+            let cy = 0.05f32 + ((gi / 32u64) % 32u64).to_f32() * 0.025f32
+            let cz = 0.05f32 + ((gi / 1024u64) % 8u64).to_f32() * 0.1f32
+            gmany.push(gp_sphere_collider("dyn_gas_sphere", [cx, cy, cz], 0.001f32))
+            gi += 1u64
+        }
+        gsolver.upload_colliders(mut ctx, gmany.view_of())?
+        gsolver.destroy(mut ctx)
+        std.sys.Stdio.eprintln("PARITY dynamic_colliders liquid_uploaded=17000 gas_uploaded=5000 caps_unbounded=true")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL mesher_scale2_sequence_v2_and_dynamic_colliders: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. review_regressions (H1/H2/M1/M2/M4/M5/M6)
+// ---------------------------------------------------------------------------
+
+priv fn gp_run_review_regressions() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+
+        // H1: secondary spray mesh_contacts uses flat_id_xy and updates gid.z = 1 slot 0.
+        let h1_scope = ctx.alloc_scope("review_h1")
+        let h1_verts = Vec.with_capacity<[f32; 3]>(4u64)
+        h1_verts.push([0.2f32, 0.2f32, 0.5f32])
+        h1_verts.push([0.8f32, 0.2f32, 0.5f32])
+        h1_verts.push([0.8f32, 0.8f32, 0.5f32])
+        h1_verts.push([0.2f32, 0.8f32, 0.5f32])
+        let h1_tris = Vec.with_capacity<[u32; 3]>(2u64)
+        h1_tris.push([0u32, 1u32, 2u32])
+        h1_tris.push([0u32, 2u32, 3u32])
+        let h1_mesh = ba_fluid_gpu.collider.TriangleMeshData {
+            vertices: move h1_verts,
+            triangles: move h1_tris,
+        }
+        let h1_nodes = ba_fluid_gpu.collider.collision_nodes(h1_mesh, 1u32)
+        let h1_prim_words = Vec.with_capacity<u32>(96u64)
+        let h1_root = ba_fluid_gpu.GpuColliderPrim {
+            kind_flags: [5u32, 0u32, 1u32, 0u32],
+            p0: [0.0f32; 4],
+            p1: [0.0f32; 4],
+            vel_lin: [0.0f32; 4],
+            vel_ang_adh: [0.0f32; 4],
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            pivot: [0.0f32; 4],
+            translation: [0.0f32; 4],
+        }
+        h1_root.push_words(mut h1_prim_words)
+        for node in h1_nodes {
+            node.push_words(mut h1_prim_words)
+        }
+        let h1_prims_len = (h1_prim_words.len() / 32u64).to_u32()
+        let h1_prims = ctx.alloc_buf_init(h1_scope, "h1_prims", h1_prim_words.view_of())?
+        let h1_chart_words = Vec.filled<u32>(28u64, 0u32)
+        let h1_charts = ctx.alloc_buf_init(h1_scope, "h1_charts", h1_chart_words.view_of())?
+        let h1_obs_bytes = 16u64 * 16u64 * 16u64 * 16u64
+        let h1_obs_sdf = ctx.alloc_buf(h1_scope, "h1_obs_sdf", h1_obs_bytes)?
+        let h1_obs_vel = ctx.alloc_buf(h1_scope, "h1_obs_vel", h1_obs_bytes)?
+        let h1_particles = ctx.alloc_buf(h1_scope, "h1_particles", 80u64)?
+        let h1_counts = ctx.alloc_buf(h1_scope, "h1_counts", 32u64)?
+        let h1_hits = ctx.alloc_buf(h1_scope, "h1_hits", 16u64)?
+        let h1_vz_bits = std.f16.to_bits(std.f32.to_f16(-2.0f32)).to_u32()
+        let h1_vz_time = (0x3c00u32 << 16u32) | (h1_vz_bits & 0xffffu32)
+        let h1_drop = ba_fluid_gpu.PackedDrop {
+            x: 524288u32,
+            y: 524288u32,
+            z: 524812u32 | (1820u32 << 20u32),
+            vxy: 0u32,
+            vz_time: h1_vz_time,
+            birth: 0.0f32,
+        }
+        let h1_pd_words = Vec.with_capacity<u32>(6u64)
+        h1_drop.push_words(mut h1_pd_words)
+        let h1_spray = ctx.alloc_buf_init(h1_scope, "h1_spray", h1_pd_words.view_of())?
+        let h1_fill = ba_fluid_gpu.CmdBatch.new()
+        h1_fill.fill(mut ctx, h1_obs_sdf, 0u32)?
+        h1_fill.fill(mut ctx, h1_obs_vel, 0u32)?
+        h1_fill.fill(mut ctx, h1_particles, 0u32)?
+        h1_fill.fill(mut ctx, h1_counts, 0u32)?
+        h1_fill.fill(mut ctx, h1_hits, 0u32)?
+        h1_fill.flush(mut ctx)?
+        let h1_dx = 1.0f32 / 16.0f32
+        let h1_cp = ba_fluid_gpu.GpuColliderParams {
+            grid_dims: [16u32, 16u32, 16u32, 1u32],
+            domain_min_dx: [0.0f32, 0.0f32, 0.0f32, h1_dx],
+            flags: [0u32, 0u32, 0u32, 0u32],
+        }
+        let h1_sim = ba_fluid_gpu.GpuSimParams {}
+        h1_sim.grid_dims = [16u32, 16u32, 16u32, 0u32]
+        h1_sim.domain_min_dx = [0.0f32, 0.0f32, 0.0f32, h1_dx]
+        h1_sim.domain_max_inv_dx = [1.0f32, 1.0f32, 1.0f32, 16.0f32]
+        h1_sim.gravity_dt = [0.0f32, 0.0f32, -9.81f32, 1.0f32 / 60.0f32]
+        h1_sim.rheology = [0.0f32, 0.0f32, 0.0f32, 60.0f32]
+        h1_sim.whitewater_capacity = 1u32
+        h1_sim.bounds_flags = [63u32, 0u32, 0u32, 0u32]
+        h1_sim.witness_max = [0.0f32, 0.0f32, 0.0f32, 0.0225f32]
+        let h1_params = Vec.with_capacity<u32>(88u64)
+        for w in h1_cp.to_words() {
+            h1_params.push(w)
+        }
+        let h1_sw = h1_sim.to_words()
+        let h1_wi = 0u64
+        while h1_wi < 68u64 {
+            h1_params.push(h1_sw[h1_wi])
+            h1_wi += 1u64
+        }
+        h1_params.push(0u32)
+        h1_params.push(0u32)
+        h1_params.push(h1_prims_len)
+        h1_params.push(0u32)
+        h1_params.push(0u32)
+        h1_params.push(0u32)
+        h1_params.push(0u32)
+        h1_params.push(0u32)
+        let h1_sig = ctx.ensure_kernel("collider_sdf", "mesh_contacts")?
+        let h1_groups: (u32, u32, u32) = (1u32, 1u32, 2u32)
+        let h1_binds: [ba_fluid_gpu.BufBind; 8] = [
+            ba_fluid_gpu.bind_ro_u(0u32, h1_prims),
+            ba_fluid_gpu.bind_ro_u(1u32, h1_charts),
+            ba_fluid_gpu.bind_rw_f(0u32, h1_obs_sdf),
+            ba_fluid_gpu.bind_rw_u(0u32, h1_obs_vel),
+            ba_fluid_gpu.bind_rw_u(1u32, h1_particles),
+            ba_fluid_gpu.bind_rw_u(2u32, h1_spray),
+            ba_fluid_gpu.bind_rw_u(3u32, h1_counts),
+            ba_fluid_gpu.bind_rw_u(4u32, h1_hits),
+        ]
+        let h1_batch = ba_fluid_gpu.CmdBatch.new()
+        h1_batch.dispatch(mut ctx, h1_sig, h1_groups, h1_binds, move h1_params)?
+        h1_batch.flush(mut ctx)?
+        let h1_out = ctx.read_range(h1_spray, 0u64, 24u64)?
+        assert h1_out.len() == 6u64
+        let h1_inv = 1.0f32 / 1048575.0f32
+        let h1_pos_x = (h1_out[0] & 0xfffffu32).to_f32() * h1_inv
+        let h1_pos_y = (h1_out[1] & 0xfffffu32).to_f32() * h1_inv
+        let h1_pos_z = (h1_out[2] & 0xfffffu32).to_f32() * h1_inv
+        let h1_vz = std.f16.to_f32(std.f16.from_bits((h1_out[4] & 0xffffu32).to_u16()))
+        assert h1_pos_z > 0.505f32 && h1_pos_z < 0.52f32
+        assert std.f32.abs(h1_pos_x - 0.5f32) < 0.01f32
+        assert std.f32.abs(h1_pos_y - 0.5f32) < 0.01f32
+        assert h1_vz > 0.4f32 && h1_vz < 0.7f32
+        assert (h1_out[2] >> 20u32) == 1820u32
+        assert (h1_out[4] >> 16u32) != 0u32
+        ctx.free_scope(h1_scope)
+        std.sys.Stdio.eprintln("PARITY review_regressions h1 z=$h1_pos_z vz=$h1_vz")
+
+        // H2: sparse extract_mesh_gpu_resident with and without an analytic sphere collider.
+        let h2_liquid = gp_water_cfg(40000u32)
+        h2_liquid.sparse.enabled = true
+        h2_liquid.sparse.ghost_bricks = 1u32
+        let h2_cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [32u32, 32u32, 32u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            min_substeps: 1u32,
+            max_substeps: 1u32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move h2_liquid,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                anisotropic: false,
+                sdf_smoothing_iters: 0u32,
+                taubin_iters: 0u32,
+                fragment_droplets: false,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let h2_sess = ba_fluid_gpu.session.FluidSession.new()
+        h2_sess.init_domain(h2_cfg)?
+        h2_sess.add_emitter(gp_box_emitter("h2_water", [0.25f32, 0.25f32, 0.25f32], [0.75f32, 0.75f32, 0.75f32], [0.0f32, 0.0f32, 0.0f32], 2u32))?
+        let _ = h2_sess.step_frame(mut ctx)?
+        let h2_vr = h2_sess.extract_mesh_gpu_resident(mut ctx)?
+        assert h2_vr.vertex_count > 100u32 && h2_vr.triangle_count > 100u32
+        assert !h2_vr.vertex_overflow && !h2_vr.triangle_overflow
+        let h2_raw = ctx.read_range(h2_vr.vertices, 0u64, h2_vr.vertex_count.to_u64() * 32u64)?
+        assert h2_raw.len() == h2_vr.vertex_count.to_u64() * 8u64
+        let h2_vi = 0u64
+        while h2_vi < h2_vr.vertex_count.to_u64() {
+            let h2_b = h2_vi * 8u64
+            assert std.f32.is_finite(std.f32.from_bits(h2_raw[h2_b]))
+            assert std.f32.is_finite(std.f32.from_bits(h2_raw[h2_b + 1u64]))
+            assert std.f32.is_finite(std.f32.from_bits(h2_raw[h2_b + 2u64]))
+            h2_vi += 1u64
+        }
+        let h2_ref = h2_sess.extract_mesh(mut ctx)?
+        assert h2_ref.vertex_count() > 100u64
+        assert gp_mesh_finite(h2_ref)
+        let h2_vr_n = h2_vr.vertex_count.to_u64()
+        let h2_ref_n = h2_ref.vertex_count()
+        let h2_diff = if h2_vr_n >= h2_ref_n { h2_vr_n - h2_ref_n } else { h2_ref_n - h2_vr_n }
+        assert h2_diff <= ba_fluid_gpu.max_u64(64u64, h2_ref_n / 10u64)
+        match move std.mem.replace(mut h2_sess.mesher, .None) {
+            .Some(m2_old) => {
+                let h2_old_mesher = move m2_old
+                ba_fluid_gpu.mesher.GpuMesher.destroy(h2_old_mesher, mut ctx)
+            }
+            .None => {}
+        }
+        h2_sess.add_obstacle(gp_sphere_collider("h2_sphere", [0.5f32, 0.5f32, 0.5f32], 0.15f32))?
+        let h2_vr2 = h2_sess.extract_mesh_gpu_resident(mut ctx)?
+        assert h2_vr2.vertex_count > 0u32 && h2_vr2.triangle_count > 0u32
+        assert !h2_vr2.vertex_overflow && !h2_vr2.triangle_overflow
+        let h2_raw2 = ctx.read_range(h2_vr2.vertices, 0u64, h2_vr2.vertex_count.to_u64() * 32u64)?
+        assert h2_raw2.len() == h2_vr2.vertex_count.to_u64() * 8u64
+        let h2_dx = 1.0f32 / 32.0f32
+        let h2_min_dist = 0.15f32 - 1.5f32 * h2_dx
+        let h2_max_dist = 0.0f32
+        let h2_vi2 = 0u64
+        while h2_vi2 < h2_vr2.vertex_count.to_u64() {
+            let h2_b2 = h2_vi2 * 8u64
+            let h2_px = std.f32.from_bits(h2_raw2[h2_b2])
+            let h2_py = std.f32.from_bits(h2_raw2[h2_b2 + 1u64])
+            let h2_pz = std.f32.from_bits(h2_raw2[h2_b2 + 2u64])
+            assert std.f32.is_finite(h2_px) && std.f32.is_finite(h2_py) && std.f32.is_finite(h2_pz)
+            let h2_ddx = h2_px - 0.5f32
+            let h2_ddy = h2_py - 0.5f32
+            let h2_ddz = h2_pz - 0.5f32
+            let h2_dist = std.f32.sqrt(h2_ddx * h2_ddx + h2_ddy * h2_ddy + h2_ddz * h2_ddz)
+            assert h2_dist >= h2_min_dist
+            if h2_dist > h2_max_dist {
+                h2_max_dist = h2_dist
+            }
+            h2_vi2 += 1u64
+        }
+        assert h2_max_dist > 0.25f32
+        h2_sess.destroy(mut ctx)
+        std.sys.Stdio.eprintln("PARITY review_regressions h2 v=$h2_vr_n ref=$h2_ref_n obs_verts=${h2_vr2.vertex_count} obs_max_dist=$h2_max_dist")
+
+        // M1: droplet replay preserves vram_outputs().vertices.
+        let m1_liquid = gp_water_cfg(50000u32)
+        m1_liquid.v6 = true
+        let m1_cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [64u32, 64u32, 64u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            fps: 60.0f32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move m1_liquid,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                anisotropic: false,
+                sdf_smoothing_iters: 0u32,
+                taubin_iters: 0u32,
+                fragment_droplets: false,
+                max_vertices: 300000u32,
+                max_triangles: 600000u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let m1_dx = 1.0f32 / 64.0f32
+        let m1_bulk = gp_make_fib_particles(5000u64, [0.25f32, 0.5f32, 0.5f32], 0.20f32, m1_dx)
+        let m1_first = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, m1_cfg)?
+        let m1_ref = m1_first.extract_from_particles(mut ctx, m1_bulk.view_of())?
+        let m1_v = m1_ref.vertex_count()
+        assert m1_v > 0u64
+        assert !m1_ref.vertex_overflow && !m1_ref.triangle_overflow
+        m1_first.destroy(mut ctx)
+        let m1_out_slots = ba_fluid_gpu.max_u64(m1_v + 1u64, 4096u64)
+        let m1_needed = (m1_out_slots - m1_v) * 32u64 / 36u64 + 8u64
+        let m1_drop_n = ba_fluid_gpu.max_u64(8u64, m1_needed)
+        let m1_all = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(m1_bulk.len() + m1_drop_n)
+        for p in m1_bulk {
+            m1_all.push(p.clone())
+        }
+        let m1_iso_flags = std.f32.from_bits(1u32 | (1u32 << 22u32))
+        let m1_vol = m1_dx * m1_dx * m1_dx
+        let m1_mass = 1000.0f32 * m1_vol
+        let m1_ii = 0u64
+        while m1_ii < m1_drop_n {
+            let m1_gx = m1_ii % 64u64
+            let m1_gy = (m1_ii / 64u64) % 64u64
+            let m1_gz = (m1_ii / 4096u64) % 64u64
+            let m1_px = 0.82f32 + 0.002f32 * m1_gx.to_f32()
+            let m1_py = 0.1f32 + 0.01f32 * m1_gy.to_f32()
+            let m1_pz = 0.1f32 + 0.01f32 * m1_gz.to_f32()
+            m1_all.push(ba_fluid_gpu.GpuParticle {
+                pos_mass: [m1_px, m1_py, m1_pz, m1_mass],
+                vel_vol: [0.0f32, 0.0f32, 0.0f32, m1_vol],
+                c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                c2_flags: [0.0f32, 0.0f32, 0.0f32, m1_iso_flags],
+            })
+            m1_ii += 1u64
+        }
+        let m1_cfg2 = m1_cfg.clone()
+        m1_cfg2.meshing.max_vertices = (m1_v + 1u64).to_u32()
+        let m1_scope = ctx.alloc_scope("review_m1")
+        let m1_words = ba_fluid_gpu.particles_to_words(m1_all.view_of())
+        let m1_pbuf = ctx.alloc_buf_init(m1_scope, "m1_particles", m1_words.view_of())?
+        let m1_mesher = ba_fluid_gpu.mesher.GpuMesher.new(mut ctx, m1_cfg2)?
+        let m1_solids = m1_mesher.empty_obstacles()
+        let m1_no_int: Option<ba_fluid_gpu.GpuBuf> = .None
+        let m1_shapes: [ba_fluid_gpu.collider.ColliderShape] = []
+        let m1_poses: [ba_fluid_gpu.collider.ColliderPose] = []
+        let m1_parts = m1_mesher.extract_with_solids_parts(
+            mut ctx,
+            m1_pbuf,
+            m1_all.len().to_u32(),
+            m1_solids,
+            m1_no_int,
+            m1_shapes,
+            m1_poses,
+            false,
+        )?
+        let m1_vo = m1_mesher.vram_outputs()
+        assert !m1_parts.mesh.vertex_overflow && !m1_parts.mesh.triangle_overflow
+        assert m1_parts.droplets.len() > 0u64
+        assert m1_vo.drop_overflow
+        assert m1_vo.drop_count > 0u64
+        assert m1_vo.drop_byte_offset == 0u64
+        assert m1_vo.vertex_count.to_u64() == m1_v
+        assert m1_parts.mesh.positions.len() == m1_v
+        let m1_raw = ctx.read_range(m1_vo.vertices, 0u64, m1_v * 32u64)?
+        assert m1_raw.len() == m1_v * 8u64
+        let m1_vi = 0u64
+        while m1_vi < m1_v {
+            let m1_b = m1_vi * 8u64
+            let m1_rx = std.f32.from_bits(m1_raw[m1_b])
+            let m1_ry = std.f32.from_bits(m1_raw[m1_b + 1u64])
+            let m1_rz = std.f32.from_bits(m1_raw[m1_b + 2u64])
+            let m1_rvx = std.f32.from_bits(m1_raw[m1_b + 4u64])
+            let m1_rvy = std.f32.from_bits(m1_raw[m1_b + 5u64])
+            let m1_rvz = std.f32.from_bits(m1_raw[m1_b + 6u64])
+            assert std.f32.is_finite(m1_rx) && std.f32.is_finite(m1_ry) && std.f32.is_finite(m1_rz)
+            assert std.f32.is_finite(m1_rvx) && std.f32.is_finite(m1_rvy) && std.f32.is_finite(m1_rvz)
+            assert m1_rx > 0.0f32 && m1_rx < 0.6f32
+            assert m1_ry > 0.1f32 && m1_ry < 0.9f32
+            assert m1_rz > 0.1f32 && m1_rz < 0.9f32
+            m1_vi += 1u64
+        }
+        let m1_drop_len = m1_parts.droplets.len()
+        let m1_drop_cnt = m1_vo.drop_count
+        m1_mesher.destroy(mut ctx)
+        ctx.free_scope(m1_scope)
+        std.sys.Stdio.eprintln("PARITY review_regressions m1 v=$m1_v drop_count=$m1_drop_cnt droplets=$m1_drop_len drops_emitted=$m1_drop_n")
+
+        // M2: dry_witness catches canonical BallisticDroplet centres and passes outside them.
+        let m2_iso_flags = std.f32.from_bits(1u32 | (1u32 << 22u32))
+        let m2_dx = 1.0f32 / 16.0f32
+        let m2_vol = m2_dx * m2_dx * m2_dx
+        let m2_mass = 1000.0f32 * m2_vol
+        let m2_ps = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(1u64)
+        m2_ps.push(ba_fluid_gpu.GpuParticle {
+            pos_mass: [0.80f32, 0.80f32, 0.80f32, m2_mass],
+            vel_vol: [0.0f32, 0.0f32, 0.0f32, m2_vol],
+            c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            c2_flags: [0.0f32, 0.0f32, 0.0f32, m2_iso_flags],
+        })
+        let m2_liquid_bad = gp_water_cfg(64u32)
+        m2_liquid_bad.v6 = true
+        let m2_cfg_bad = ba_fluid_gpu.config.DomainConfig {
+            resolution: [16u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            min_substeps: 1u32,
+            max_substeps: 1u32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move m2_liquid_bad,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                anisotropic: false,
+                sdf_smoothing_iters: 0u32,
+                taubin_iters: 0u32,
+                fragment_droplets: false,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            dry_witness: .Some(ba_fluid_gpu.config.DryWitness {
+                min: [0.70f32, 0.70f32, 0.70f32],
+                max: [0.90f32, 0.90f32, 0.90f32],
+                through: 10u32,
+            }),
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let m2_s_bad = ba_fluid_gpu.session.FluidSession.new()
+        m2_s_bad.init_domain(m2_cfg_bad)?
+        m2_s_bad.prepare_liquid_solver(mut ctx)?
+        let m2_n_bad = m2_s_bad.append_particles_local(mut ctx, m2_ps.view_of())?
+        assert m2_n_bad == 1u32
+        let m2_bad_res: Result<ba_fluid_gpu.ExtractedFluidMesh, ba_fluid_gpu.FluidError> = try m2_s_bad.extract_ordered_mesh_parts(mut ctx, false)
+        let m2_bad_err = match m2_bad_res {
+            .Err(_) => true
+            .Ok(_) => false
+        }
+        assert m2_bad_err
+        m2_s_bad.destroy(mut ctx)
+        let m2_liquid_ok = gp_water_cfg(64u32)
+        m2_liquid_ok.v6 = true
+        let m2_cfg_ok = ba_fluid_gpu.config.DomainConfig {
+            resolution: [16u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            min_substeps: 1u32,
+            max_substeps: 1u32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: move m2_liquid_ok,
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                anisotropic: false,
+                sdf_smoothing_iters: 0u32,
+                taubin_iters: 0u32,
+                fragment_droplets: false,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            dry_witness: .Some(ba_fluid_gpu.config.DryWitness {
+                min: [0.05f32, 0.05f32, 0.05f32],
+                max: [0.15f32, 0.15f32, 0.15f32],
+                through: 10u32,
+            }),
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let m2_s_ok = ba_fluid_gpu.session.FluidSession.new()
+        m2_s_ok.init_domain(m2_cfg_ok)?
+        m2_s_ok.prepare_liquid_solver(mut ctx)?
+        let m2_n_ok = m2_s_ok.append_particles_local(mut ctx, m2_ps.view_of())?
+        assert m2_n_ok == 1u32
+        let m2_ok_res: Result<ba_fluid_gpu.ExtractedFluidMesh, ba_fluid_gpu.FluidError> = try m2_s_ok.extract_ordered_mesh_parts(mut ctx, false)
+        let .Ok(m2_parts) = m2_ok_res else {
+            fail ba_fluid_gpu.err_state("dry witness control extraction failed")
+        }
+        assert !m2_parts.droplets.is_empty()
+        assert m2_parts.mesh.is_empty()
+        let m2_ok_drops = m2_parts.droplets.len()
+        m2_s_ok.destroy(mut ctx)
+        std.sys.Stdio.eprintln("PARITY review_regressions m2 bad_rejected=$m2_bad_err ok_droplets=$m2_ok_drops")
+
+        // M4: wrapped 1D dispatch over 65,535 workgroups in Atlas.mask and surface_mesh.mesh_mist.
+        let m4_limit = ctx.storage_limit()
+        assert m4_limit >= 256u64 * 1024u64 * 1024u64
+        let m4_count = 4096u64 * 2048u64
+        let m4_bytes = m4_count * 16u64
+        let m4_groups = ba_fluid_gpu.dispatch_1d(m4_count, 128u32)?
+        assert m4_groups.0 == 65535u32 && m4_groups.1 == 2u32 && m4_groups.2 == 1u32
+        let m4_scope = ctx.alloc_scope("review_atlas")
+        let m4_samples = ctx.alloc_buf(m4_scope, "m4_samples", m4_bytes)?
+        let m4_fill = ba_fluid_gpu.CmdBatch.new()
+        m4_fill.fill(mut ctx, m4_samples, 0u32)?
+        m4_fill.flush(mut ctx)?
+        ctx.write_range(m4_samples, (m4_count - 1u64) * 16u64, [0u32, 0u32, 0u32, std.f32.to_bits(0.75f32)])?
+        ctx.write_range(m4_samples, 127u64 * 16u64, [0u32, 0u32, 0u32, std.f32.to_bits(0.25f32)])?
+        let m4_atlas_opt = ba_fluid_gpu.interop.Atlas.mask(mut ctx, m4_samples, m4_bytes, [4096u32, 2048u32])?
+        let .Some(m4_atlas) = m4_atlas_opt else {
+            fail ba_fluid_gpu.err_state("atlas mask returned None")
+        }
+        assert m4_atlas.size[0] == 4096u32 && m4_atlas.size[1] == 2048u32
+        let m4_last = ctx.read_range(m4_atlas.export.buf, (m4_count - 1u64) * 16u64, 16u64)?
+        assert m4_last.len() == 4u64
+        gp_check_f32(std.f32.from_bits(m4_last[0]), 0.75f32, 1.0e-6f32, "review atlas last r")
+        gp_check_f32(std.f32.from_bits(m4_last[1]), 0.75f32, 1.0e-6f32, "review atlas last g")
+        gp_check_f32(std.f32.from_bits(m4_last[2]), 0.75f32, 1.0e-6f32, "review atlas last b")
+        gp_check_f32(std.f32.from_bits(m4_last[3]), 1.0f32, 1.0e-6f32, "review atlas last a")
+        let m4_mid = ctx.read_range(m4_atlas.export.buf, 127u64 * 16u64, 16u64)?
+        assert m4_mid.len() == 4u64
+        gp_check_f32(std.f32.from_bits(m4_mid[0]), 0.25f32, 1.0e-6f32, "review atlas 127 r")
+        gp_check_f32(std.f32.from_bits(m4_mid[1]), 0.25f32, 1.0e-6f32, "review atlas 127 g")
+        gp_check_f32(std.f32.from_bits(m4_mid[2]), 0.25f32, 1.0e-6f32, "review atlas 127 b")
+        gp_check_f32(std.f32.from_bits(m4_mid[3]), 1.0f32, 1.0e-6f32, "review atlas 127 a")
+        let m4_exp = ba_fluid_gpu.interop.Atlas.into_export(move m4_atlas)
+        m4_exp.destroy(mut ctx)
+        ctx.free_scope(m4_scope)
+        let m4_mist_count = 2048u64 * 2048u64
+        let m4_mist_bytes = m4_mist_count * 16u64
+        let m4_mask_bytes = m4_mist_count * 8u64
+        let m4_mist_groups = ba_fluid_gpu.dispatch_1d(m4_mist_count, 64u32)?
+        assert m4_mist_groups.0 == 65535u32 && m4_mist_groups.1 == 2u32 && m4_mist_groups.2 == 1u32
+        let m4_mist_scope = ctx.alloc_scope("review_mist")
+        let m4_chartpts = ctx.alloc_buf_init(m4_mist_scope, "m4_chart_points", [0u32, 0u32, 0u32, 0u32])?
+        let m4_pos = ctx.alloc_buf(m4_mist_scope, "m4_pos", m4_mist_bytes)?
+        let m4_nrm = ctx.alloc_buf(m4_mist_scope, "m4_nrm", m4_mist_bytes)?
+        let m4_mask = ctx.alloc_buf(m4_mist_scope, "m4_mask", m4_mask_bytes)?
+        let m4_mfill = ba_fluid_gpu.CmdBatch.new()
+        m4_mfill.fill(mut ctx, m4_pos, std.f32.to_bits(-999.0f32))?
+        m4_mfill.fill(mut ctx, m4_nrm, 0u32)?
+        m4_mfill.fill(mut ctx, m4_mask, 0u32)?
+        m4_mfill.flush(mut ctx)?
+        let m4_mparams = Vec.with_capacity<u32>(36u64)
+        ba_fluid_gpu.push_f32x4_words(mut m4_mparams, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        ba_fluid_gpu.push_f32x4_words(mut m4_mparams, [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ba_fluid_gpu.push_f32x4_words(mut m4_mparams, [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+        ba_fluid_gpu.push_f32x4_words(mut m4_mparams, [0.0f32, 0.0f32, 1.0f32, 0.0f32])
+        ba_fluid_gpu.push_f32x4_words(mut m4_mparams, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        m4_mparams.push(1u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(2048u32)
+        m4_mparams.push(2048u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(m4_mist_groups.0)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        m4_mparams.push(0u32)
+        assert m4_mparams.len() == 36u64
+        let m4_msig = ctx.ensure_kernel("surface_mesh", "mesh_mist")?
+        let m4_mbinds: [ba_fluid_gpu.BufBind; 4] = [
+            ba_fluid_gpu.bind_ro_f(0u32, m4_chartpts),
+            ba_fluid_gpu.bind_rw_f(0u32, m4_pos),
+            ba_fluid_gpu.bind_rw_f(1u32, m4_nrm),
+            ba_fluid_gpu.bind_rw_u(0u32, m4_mask),
+        ]
+        let m4_mbatch = ba_fluid_gpu.CmdBatch.new()
+        m4_mbatch.dispatch(mut ctx, m4_msig, m4_mist_groups, m4_mbinds, move m4_mparams)?
+        m4_mbatch.flush(mut ctx)?
+        let m4_last_v = ctx.read_range(m4_pos, (m4_mist_count - 1u64) * 16u64, 16u64)?
+        assert m4_last_v.len() == 4u64
+        gp_check_f32(std.f32.from_bits(m4_last_v[0]), 1.0f32, 1.0e-5f32, "review mist last x")
+        gp_check_f32(std.f32.from_bits(m4_last_v[1]), 1.0f32, 1.0e-5f32, "review mist last y")
+        gp_check_f32(std.f32.from_bits(m4_last_v[2]), 0.0f32, 1.0e-5f32, "review mist last z")
+        gp_check_f32(std.f32.from_bits(m4_last_v[3]), 0.0f32, 1.0e-5f32, "review mist last coverage")
+        let m4_first_v = ctx.read_range(m4_pos, 0u64, 16u64)?
+        assert m4_first_v.len() == 4u64
+        gp_check_f32(std.f32.from_bits(m4_first_v[0]), 0.0f32, 1.0e-5f32, "review mist first x")
+        gp_check_f32(std.f32.from_bits(m4_first_v[1]), 0.0f32, 1.0e-5f32, "review mist first y")
+        gp_check_f32(std.f32.from_bits(m4_first_v[2]), 0.0f32, 1.0e-5f32, "review mist first z")
+        ctx.free_scope(m4_mist_scope)
+        std.sys.Stdio.eprintln("PARITY review_regressions m4 storage_limit=$m4_limit atlas_groups=${m4_groups.0}/${m4_groups.1} mist_groups=${m4_mist_groups.0}/${m4_mist_groups.1}")
+
+        // M5: wrapped 1D dispatch over 65,535 workgroups in collider_sdf.advance_wetting.
+        let m5_w = 4096u32
+        let m5_h = 2048u32
+        let m5_n = m5_w.to_u64() * m5_h.to_u64()
+        let m5_cell_bytes = m5_n * 16u64
+        let m5_hit_bytes = m5_n * 4u64
+        let m5_groups = ba_fluid_gpu.dispatch_1d(m5_n, 128u32)?
+        assert m5_groups.0 == 65535u32 && m5_groups.1 == 2u32 && m5_groups.2 == 1u32
+        let m5_scope = ctx.alloc_scope("review_wet")
+        let m5_state = ctx.alloc_buf(m5_scope, "m5_state", m5_cell_bytes)?
+        let m5_next = ctx.alloc_buf(m5_scope, "m5_next", m5_cell_bytes)?
+        let m5_hits = ctx.alloc_buf(m5_scope, "m5_hits", m5_hit_bytes)?
+        let m5_chart = ba_fluid_gpu.wetting.GpuChart {
+            span: [0u32, 0u32, m5_w, m5_h],
+            origin: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            u: [1.0f32, 0.0f32, 0.0f32, 1.0f32],
+            v: [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+            flow: [0.0f32, 0.0f32, 1.0f32 / 60.0f32, 1.0f32],
+            lo: [0.0f32; 4],
+            hi: [0.0f32; 4],
+        }
+        let m5_cw = m5_chart.to_words()
+        let m5_charts = ctx.alloc_buf(m5_scope, "m5_charts", 112u64)?
+        ctx.write_range(m5_charts, 0u64, m5_cw.view_of())?
+        let m5_sentinel = std.f32.to_bits(-999.0f32)
+        let m5_fill = ba_fluid_gpu.CmdBatch.new()
+        m5_fill.fill(mut ctx, m5_state, 0u32)?
+        m5_fill.fill(mut ctx, m5_next, m5_sentinel)?
+        m5_fill.fill(mut ctx, m5_hits, 0u32)?
+        m5_fill.flush(mut ctx)?
+        let m5_cp = ba_fluid_gpu.GpuColliderParams {}
+        let m5_sim = ba_fluid_gpu.GpuSimParams {}
+        let m5_params = Vec.with_capacity<u32>(88u64)
+        for w in m5_cp.to_words() {
+            m5_params.push(w)
+        }
+        let m5_sw = m5_sim.to_words()
+        let m5_wi = 0u64
+        while m5_wi < 68u64 {
+            m5_params.push(m5_sw[m5_wi])
+            m5_wi += 1u64
+        }
+        m5_params.push(0u32)
+        m5_params.push(0u32)
+        m5_params.push(0u32)
+        m5_params.push(1u32)
+        m5_params.push(m5_n.to_u32())
+        m5_params.push(0u32)
+        m5_params.push(0u32)
+        m5_params.push(0u32)
+        assert m5_params.len() == 88u64
+        let m5_sig = ctx.ensure_kernel("collider_sdf", "advance_wetting")?
+        let m5_binds: [ba_fluid_gpu.BufBind; 4] = [
+            ba_fluid_gpu.bind_ro_f(0u32, m5_state),
+            ba_fluid_gpu.bind_ro_u(1u32, m5_charts),
+            ba_fluid_gpu.bind_rw_f(1u32, m5_next),
+            ba_fluid_gpu.bind_rw_u(4u32, m5_hits),
+        ]
+        let m5_batch = ba_fluid_gpu.CmdBatch.new()
+        m5_batch.dispatch(mut ctx, m5_sig, m5_groups, m5_binds, move m5_params)?
+        m5_batch.flush(mut ctx)?
+        let m5_last = ctx.read_range(m5_next, (m5_n - 1u64) * 16u64, 16u64)?
+        assert m5_last.len() == 4u64
+        assert m5_last[0] != m5_sentinel
+        let m5_last_x = std.f32.from_bits(m5_last[0])
+        let m5_last_y = std.f32.from_bits(m5_last[1])
+        let m5_last_z = std.f32.from_bits(m5_last[2])
+        let m5_last_w = std.f32.from_bits(m5_last[3])
+        assert std.f32.is_finite(m5_last_x) && std.f32.is_finite(m5_last_y)
+        assert std.f32.is_finite(m5_last_z) && std.f32.is_finite(m5_last_w)
+        assert m5_last_x >= 0.0f32 && m5_last_x <= 1.0f32
+        assert m5_last_w >= 0.0f32 && m5_last_w <= 1.0f32
+        ctx.free_scope(m5_scope)
+        std.sys.Stdio.eprintln("PARITY review_regressions m5 wet_groups=${m5_groups.0}/${m5_groups.1} last_x=$m5_last_x")
+
+        // M6: init_domain rejects live GPU state; reinit_domain and destroy release it.
+        let m6_cfg = ba_fluid_gpu.config.DomainConfig {
+            resolution: [16u32, 16u32, 16u32],
+            domain_min: [0.0f32, 0.0f32, 0.0f32],
+            domain_max: [1.0f32, 1.0f32, 1.0f32],
+            gravity: [0.0f32, 0.0f32, -9.81f32],
+            fps: 60.0f32,
+            min_substeps: 1u32,
+            max_substeps: 1u32,
+            boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+            liquid: gp_water_cfg(256u32),
+            meshing: ba_fluid_gpu.config.MeshingConfig {
+                surface_scale: 1u32,
+                ..ba_fluid_gpu.config.MeshingConfig.default()
+            },
+            ..ba_fluid_gpu.config.DomainConfig.default()
+        }
+        let m6_s = ba_fluid_gpu.session.FluidSession.new()
+        m6_s.init_domain(m6_cfg)?
+        assert !m6_s.has_gpu_state()
+        m6_s.add_emitter(gp_box_emitter("m6_water", [0.4f32, 0.4f32, 0.4f32], [0.6f32, 0.6f32, 0.6f32], [0.0f32, 0.0f32, 0.0f32], 1u32))?
+        let _ = m6_s.step_frame(mut ctx)?
+        assert m6_s.has_gpu_state()
+        let m6_reject_res: Result<(), ba_fluid_gpu.FluidError> = try m6_s.init_domain(m6_cfg)
+        let m6_rejected = match m6_reject_res {
+            .Err(_) => true
+            .Ok(_) => false
+        }
+        assert m6_rejected
+        m6_s.reinit_domain(mut ctx, m6_cfg)?
+        assert !m6_s.has_gpu_state()
+        let _ = m6_s.step_frame(mut ctx)?
+        assert m6_s.has_gpu_state()
+        m6_s.destroy(mut ctx)
+        assert !m6_s.has_gpu_state()
+        m6_s.init_domain(m6_cfg)?
+        assert !m6_s.has_gpu_state()
+        m6_s.destroy(mut ctx)
+        std.sys.Stdio.eprintln("PARITY review_regressions m6 rejected_live=$m6_rejected reinit_clean=true")
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("GPU_FAIL review_regressions: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU test wrappers: 13 shared bodies on Linux Vulkan and macOS Metal
+// ---------------------------------------------------------------------------
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity free_fall physics and golden f6" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_free_fall()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity free_fall physics and golden f6" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_free_fall()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity dam_break and gpu-resident mesher" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_dam_break_and_mesher()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity dam_break and gpu-resident mesher" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_dam_break_and_mesher()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity tilted_slope oriented domain" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_tilted_slope()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity tilted_slope oriented domain" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_tilted_slope()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity sparse_brick and host paging" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_sparse_brick_and_paging()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity sparse_brick and host paging" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_sparse_brick_and_paging()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity window_shift and nested bnst v2" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_window_shift_and_nested()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity window_shift and nested bnst v2" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_window_shift_and_nested()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity v6 mgpcg and pressure residuals" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_v6_mgpcg_and_pressure_residuals()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity v6 mgpcg and pressure residuals" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_v6_mgpcg_and_pressure_residuals()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity v6 sota blood drag spray droplets" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_v6_sota_blood_drag_spray_and_droplets()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity v6 sota blood drag spray droplets" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_v6_sota_blood_drag_spray_and_droplets()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity narrow_band and viscous adhesion" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_narrow_band_and_viscous_adhesion()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity narrow_band and viscous adhesion" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_narrow_band_and_viscous_adhesion()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity gas plume vram and vdb export" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_gas_plume_and_vdb()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity gas plume vram and vdb export" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_gas_plume_and_vdb()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity shallow_water thin_film capillary" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_shallow_water_thin_film_capillary()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity shallow_water thin_film capillary" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_shallow_water_thin_film_capillary()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity wetting wake and rain cache" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_wetting_wake_and_rain()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity wetting wake and rain cache" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_wetting_wake_and_rain()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: parity mesher scale2 sequence v2 and dynamic colliders" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_mesher_scale2_sequence_v2_and_dynamic_colliders()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: parity mesher scale2 sequence v2 and dynamic colliders" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_mesher_scale2_sequence_v2_and_dynamic_colliders()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: review regressions" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+            gp_run_review_regressions()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: review regressions" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        gp_run_review_regressions()
+    }
+}

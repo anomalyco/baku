@@ -1,0 +1,2817 @@
+namespace ba_core.blend_bridge.mesh_nodes
+
+// Mesh geometry attributes and operations (part b).
+
+priv fn mnb_new_geo() -> Geo {
+    Geo {
+        positions: Vec.new<[f32; 3]>()
+        edges: Vec.new<[i32; 2]>()
+        corner_verts: Vec.new<i32>()
+        corner_edges: Vec.new<i32>()
+        face_offsets: Vec.new<i32>()
+        attrs: Vec.new<Attr>()
+        groups: Vec.new<str>()
+        weights: Vec.new<Vec<(u32, f32)>>()
+        materials: Vec.new<u64>()
+        complete: false
+        unmodeled: Vec.new<str>()
+        active_uv: .None
+        source: false
+        custom_normals: false
+        cloud: false
+        instances: .None
+        curves: .None
+        volume: .None
+    }
+}
+
+priv fn mnb_groups_build(count: u64, keys: [u64], items_in: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let offsets = Vec.filled<u64>(count + 1u64, 0u64)
+    let i = 0u64
+    while i < keys.len() {
+        let key = keys[i]
+        offsets[key + 1u64] += 1u64
+        i += 1u64
+    }
+    let i2 = 0u64
+    while i2 < count {
+        offsets[i2 + 1u64] += offsets[i2]
+        i2 += 1u64
+    }
+    let cursor = offsets.clone()
+    let items = Vec.filled<u64>(offsets[count], 0u64)
+    let j = 0u64
+    while j < keys.len() {
+        let key = keys[j]
+        let c = cursor[key]
+        items[c] = items_in[j]
+        cursor[key] = c + 1u64
+        j += 1u64
+    }
+    return (offsets, items)
+}
+
+priv fn mnb_mix_indices(d: Data, count: u64, offsets: [u64], items: [u64]) -> Data {
+    let out: Data = match d {
+        .Bool(v) => {
+            let o = Vec.with_capacity<bool>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let any = false
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    if v[j] {
+                        any = true
+                    }
+                    k += 1u64
+                }
+                o.push(any)
+                i += 1u64
+            }
+            Data.Bool(o)
+        }
+        .Int(v) => {
+            let o = Vec.with_capacity<i32>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let glen = end - start
+                let w = (1.0f32 / glen.to_f32()).to_f64()
+                let sum = 0.0f64
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum += v[j].to_f64() * w
+                    k += 1u64
+                }
+                o.push(sum.round().to_i32())
+                i += 1u64
+            }
+            Data.Int(o)
+        }
+        .Float(v) => {
+            let o = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let glen = end - start
+                let w = 1.0f32 / glen.to_f32()
+                let sum = 0.0f32
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum += v[j] * w
+                    k += 1u64
+                }
+                o.push(sum)
+                i += 1u64
+            }
+            Data.Float(o)
+        }
+        .Vector(v) => {
+            let o = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let glen = end - start
+                let w = 1.0f32 / glen.to_f32()
+                let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum = add(sum, scale(v[j], w))
+                    k += 1u64
+                }
+                o.push(sum)
+                i += 1u64
+            }
+            Data.Vector(o)
+        }
+        .Color(v) => {
+            let o = Vec.with_capacity<[f32; 4]>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let glen = end - start
+                let w = 1.0f32 / glen.to_f32()
+                let sum: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum[0] += v[j][0] * w
+                    sum[1] += v[j][1] * w
+                    sum[2] += v[j][2] * w
+                    sum[3] += v[j][3] * w
+                    k += 1u64
+                }
+                o.push(sum)
+                i += 1u64
+            }
+            Data.Color(o)
+        }
+    }
+    return out
+}
+
+priv fn mnb_mix_groups(d: Data, count: u64, all_rule: bool, offsets: [u64], items: [u64], mask_empty_bool: bool) -> Data {
+    let out: Data = match d {
+        .Float(v) => {
+            let o = Vec.with_capacity<f32>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let sum = 0.0f32
+                let weight = 0.0f32
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum += v[j]
+                    weight += 1.0f32
+                    k += 1u64
+                }
+                if weight > 0.0f32 {
+                    o.push(sum * (1.0f32 / weight))
+                } else {
+                    o.push(0.0f32)
+                }
+                i += 1u64
+            }
+            Data.Float(o)
+        }
+        .Vector(v) => {
+            let o = Vec.with_capacity<[f32; 3]>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let weight = 0.0f32
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum = add(sum, v[j])
+                    weight += 1.0f32
+                    k += 1u64
+                }
+                if weight > 0.0f32 {
+                    o.push(scale(sum, 1.0f32 / weight))
+                } else {
+                    o.push([0.0f32, 0.0f32, 0.0f32])
+                }
+                i += 1u64
+            }
+            Data.Vector(o)
+        }
+        .Color(v) => {
+            let o = Vec.with_capacity<[f32; 4]>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let sum: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                let weight = 0.0f32
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum[0] += v[j][0]
+                    sum[1] += v[j][1]
+                    sum[2] += v[j][2]
+                    sum[3] += v[j][3]
+                    weight += 1.0f32
+                    k += 1u64
+                }
+                if weight > 0.0f32 {
+                    let inv = 1.0f32 / weight
+                    o.push([sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv])
+                } else {
+                    o.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                }
+                i += 1u64
+            }
+            Data.Color(o)
+        }
+        .Int(v) => {
+            let o = Vec.with_capacity<i32>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let sum = 0.0f64
+                let weight = 0.0f32
+                let k = start
+                while k < end {
+                    let j = items[k]
+                    sum += v[j].to_f64()
+                    weight += 1.0f32
+                    k += 1u64
+                }
+                if weight > 0.0f32 {
+                    o.push((sum * (1.0f32 / weight).to_f64()).round().to_i32())
+                } else {
+                    o.push(0i32)
+                }
+                i += 1u64
+            }
+            Data.Int(o)
+        }
+        .Bool(v) => {
+            let o = Vec.with_capacity<bool>(count)
+            let i = 0u64
+            while i < count {
+                let start = offsets[i]
+                let end = offsets[i + 1u64]
+                let result = if all_rule {
+                    let res = true
+                    let k = start
+                    while k < end {
+                        let j = items[k]
+                        if !v[j] {
+                            res = false
+                        }
+                        k += 1u64
+                    }
+                    res
+                } else {
+                    let res = false
+                    let k = start
+                    while k < end {
+                        let j = items[k]
+                        if v[j] {
+                            res = true
+                        }
+                        k += 1u64
+                    }
+                    res
+                }
+                if mask_empty_bool && start == end {
+                    o.push(false)
+                } else {
+                    o.push(result)
+                }
+                i += 1u64
+            }
+            Data.Bool(o)
+        }
+    }
+    return out
+}
+
+priv fn mnb_remap_material_index(index: i32, stray: Option<i32>, default: i32, map: [i32]) -> Result<i32, ba_core.Error> {
+    if map.is_empty() {
+        return .Ok(default)
+    }
+    if index >= 0i32 {
+        let i = index.to_u64()
+        if i < map.len() {
+            return .Ok(map[i])
+        }
+    }
+    if stray is .Some(s) {
+        return .Ok(s)
+    }
+    return .Err(ba_core.err("unsupported attribute storage"))
+}
+
+priv fn mnb_indices(keep: [bool]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(keep.len())
+    let i = 0u64
+    while i < keep.len() {
+        if keep[i] {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn mnb_reverse_map(indices: [u64], count: u64) -> Vec<i32> {
+    let map = Vec.filled<i32>(count, -1i32)
+    let i = 0u64
+    while i < indices.len() {
+        map[indices[i]] = i.to_i32()
+        i += 1u64
+    }
+    return map
+}
+
+priv fn mnb_add_vert(mut new_index: Vec<u64>, mut list: Vec<u64>, v: u64) {
+    if new_index[v] == std.u64.MAX {
+        new_index[v] = list.len()
+        list.push(v)
+    }
+}
+
+priv fn mnb_kind_rank(k: Kind) -> u64 {
+    match k {
+        .Bool => 0u64,
+        .Int => 1u64,
+        .Float => 2u64,
+        .Vector => 3u64,
+        .Color => 4u64,
+    }
+}
+
+priv fn mnb_total_domain(parts: [Geo], domain: Domain) -> Result<u64, ba_core.Error> {
+    let sum = 0u64
+    let i = 0u64
+    while i < parts.len() {
+        let n = parts[i].domain_size(domain)
+        if n > std.u64.MAX - sum {
+            return .Err(ba_core.err("joined geometry limit"))
+        }
+        sum += n
+        i += 1u64
+    }
+    return .Ok(sum)
+}
+
+priv fn mnb_tri_centroid(tris: Vec<[u32; 3]>, positions: Vec<[f32; 3]>, ti: u32, axis: u64) -> f32 {
+    let t = tris[ti.to_u64()]
+    return (positions[t[0].to_u64()][axis] + positions[t[1].to_u64()][axis] + positions[t[2].to_u64()][axis]) / 3.0f32
+}
+
+priv fn mnb_seg_next(segment: u64, segments: u64) -> u64 {
+    if segment + 1u64 == segments {
+        return 0u64
+    }
+    return segment + 1u64
+}
+
+pub fn Geo.normals_on(s: Geo, domain: Domain) -> Vec<[f32; 3]> {
+    if s.positions.is_empty() && s.curves is .Some(curves) {
+        match domain {
+            .Point => {
+                return curves.point_normals()
+            }
+            .Curve => {
+                let pn = curves.point_normals()
+                let out = Vec.with_capacity<[f32; 3]>(curves.curve_count())
+                let c = 0u64
+                while c < curves.curve_count() {
+                    let r = curves.range(c)
+                    let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let i = r.0
+                    while i < r.1 {
+                        sum = add(sum, pn[i])
+                        i += 1u64
+                    }
+                    out.push(normalize(sum))
+                    c += 1u64
+                }
+                return out
+            }
+            _ => {
+                return Vec.filled<[f32; 3]>(s.domain_size(domain), [0.0f32, 0.0f32, 1.0f32])
+            }
+        }
+    }
+    match domain {
+        .Corner => {
+            return s.corner_normals()
+        }
+        .Face => {
+            if s.custom_normals && s.attr(ba_core.blend_bridge.gn_mesh_ops.CUSTOM_NORMAL_ATTR) is .Some(attr) && attr.domain == .Face {
+                if attr.data is .Vector(vals) && vals.len() == s.face_count() {
+                    let fnrms = s.face_normals()
+                    let out = Vec.with_capacity<[f32; 3]>(s.face_count())
+                    let f = 0u64
+                    while f < s.face_count() {
+                        let n = normalize(vals[f])
+                        if n == [0.0f32, 0.0f32, 0.0f32] {
+                            out.push(fnrms[f])
+                        } else {
+                            out.push(n)
+                        }
+                        f += 1u64
+                    }
+                    return out
+                }
+            }
+            return s.face_normals()
+        }
+        .Point => {
+            if s.custom_normals {
+                if s.attr(ba_core.blend_bridge.gn_mesh_ops.CUSTOM_NORMAL_ATTR) is .Some(attr) && attr.domain == .Point {
+                    if attr.data is .Vector(vals) && vals.len() == s.positions.len() {
+                        let vn = s.vert_normals()
+                        let out = Vec.with_capacity<[f32; 3]>(s.positions.len())
+                        let i = 0u64
+                        while i < s.positions.len() {
+                            let n = normalize(vals[i])
+                            if n == [0.0f32, 0.0f32, 0.0f32] {
+                                out.push(vn[i])
+                            } else {
+                                out.push(n)
+                            }
+                            i += 1u64
+                        }
+                        return out
+                    }
+                }
+                let cn = s.corner_normals()
+                let acc = Vec.filled<[f32; 3]>(s.positions.len(), [0.0f32, 0.0f32, 0.0f32])
+                let hit = Vec.filled<bool>(s.positions.len(), false)
+                let c = 0u64
+                while c < s.corner_verts.len() {
+                    let vi = s.corner_verts[c].to_u64()
+                    acc[vi] = add(acc[vi], cn[c])
+                    hit[vi] = true
+                    c += 1u64
+                }
+                let out = Vec.with_capacity<[f32; 3]>(s.positions.len())
+                let i = 0u64
+                while i < s.positions.len() {
+                    if hit[i] {
+                        out.push(normalize(acc[i]))
+                    } else {
+                        out.push(normalize(s.positions[i]))
+                    }
+                    i += 1u64
+                }
+                return out
+            }
+            return s.vert_normals()
+        }
+        .Edge => {
+            let vn = s.normals_on(Domain.Point)
+            let out = Vec.with_capacity<[f32; 3]>(s.edges.len())
+            let e = 0u64
+            while e < s.edges.len() {
+                let pair = s.edges[e]
+                out.push(normalize(add(vn[pair[0].to_u64()], vn[pair[1].to_u64()])))
+                e += 1u64
+            }
+            return out
+        }
+        .Curve | .Instance => {
+            return Vec.filled<[f32; 3]>(s.domain_size(domain), [0.0f32, 0.0f32, 1.0f32])
+        }
+    }
+}
+
+pub fn Geo.positions_on(s: Geo, to: Domain) -> Data {
+    return Data.Vector(match to {
+        .Point => {
+            if s.positions.is_empty() && s.curves is .Some(c) {
+                c.positions.clone()
+            } else {
+                s.positions.clone()
+            }
+        }
+        .Corner => {
+            let out = Vec.with_capacity<[f32; 3]>(s.corner_verts.len())
+            let i = 0u64
+            while i < s.corner_verts.len() {
+                out.push(s.positions[s.corner_verts[i].to_u64()])
+                i += 1u64
+            }
+            out
+        }
+        .Face => {
+            let out = Vec.with_capacity<[f32; 3]>(s.face_count())
+            let f = 0u64
+            while f < s.face_count() {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let weight = 0.0f32
+                let c = start
+                while c < end {
+                    let v = s.positions[s.corner_verts[c].to_u64()]
+                    sum = add(sum, v)
+                    weight += 1.0f32
+                    c += 1u64
+                }
+                if weight > 0.0f32 {
+                    out.push(scale(sum, 1.0f32 / weight))
+                } else {
+                    out.push([0.0f32, 0.0f32, 0.0f32])
+                }
+                f += 1u64
+            }
+            out
+        }
+        .Edge => {
+            let out = Vec.with_capacity<[f32; 3]>(s.edges.len())
+            let e = 0u64
+            while e < s.edges.len() {
+                let pair = s.edges[e]
+                let p0 = s.positions[pair[0].to_u64()]
+                let p1 = s.positions[pair[1].to_u64()]
+                out.push(add(scale(p0, 0.5f32), scale(p1, 0.5f32)))
+                e += 1u64
+            }
+            out
+        }
+        .Curve => {
+            if s.curves is .Some(c) {
+                let out = Vec.with_capacity<[f32; 3]>(c.curve_count())
+                let ci = 0u64
+                while ci < c.curve_count() {
+                    let r = c.range(ci)
+                    if r.0 == r.1 {
+                        out.push([0.0f32, 0.0f32, 0.0f32])
+                    } else {
+                        let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                        let n = (r.1 - r.0).to_f32()
+                        let i = r.0
+                        while i < r.1 {
+                            sum = add(sum, c.positions[i])
+                            i += 1u64
+                        }
+                        out.push(scale(sum, 1.0f32 / n))
+                    }
+                    ci += 1u64
+                }
+                out
+            } else {
+                Vec.new<[f32; 3]>()
+            }
+        }
+        .Instance => {
+            if s.instances is .Some(inst) {
+                let out = Vec.with_capacity<[f32; 3]>(inst.transforms.len())
+                let i = 0u64
+                while i < inst.transforms.len() {
+                    let v = inst.transforms[i].w_axis.truncate()
+                    out.push([v.x, v.y, v.z])
+                    i += 1u64
+                }
+                out
+            } else {
+                Vec.new<[f32; 3]>()
+            }
+        }
+    })
+}
+
+pub fn Geo.position_storage(s: Geo) -> Storage {
+    let i = 1u64
+    while i < s.positions.len() {
+        if s.positions[i - 1u64] != s.positions[i] {
+            return Storage.Array
+        }
+        i += 1u64
+    }
+    return Storage.Unsure
+}
+
+pub fn Geo.adapt_work(s: Geo, src: Domain, to: Domain) -> [u64; 3] {
+    let points = s.positions.len()
+    let edges = s.edges.len()
+    let corners = s.corner_verts.len()
+    if src == to {
+        return [0u64, 0u64, 0u64]
+    }
+    return match (src, to) {
+        (.Point, .Edge) => [edges, 0u64, 0u64],
+        (.Point, .Corner) | (.Face, .Corner) | (.Point, .Face) | (.Corner, .Face) => [corners, 0u64, 0u64],
+        (.Face, .Point) => [points, corners, 0u64],
+        (.Corner, .Point) => [points, corners, corners],
+        (.Edge, .Point) => [points, edges, edges],
+        _ => [0u64, 0u64, 0u64],
+    }
+}
+
+priv fn Geo.single_adapts(s: Geo, src: Domain, to: Domain) -> bool {
+    match (src, to) {
+        (.Edge, .Point) => {
+            let seen = Vec.filled<bool>(s.positions.len(), false)
+            let e = 0u64
+            while e < s.edges.len() {
+                let pair = s.edges[e]
+                seen[pair[0].to_u64()] = true
+                seen[pair[1].to_u64()] = true
+                e += 1u64
+            }
+            return !seen.contains(false)
+        }
+        (.Face, .Point) | (.Corner, .Point) => {
+            let seen = Vec.filled<bool>(s.positions.len(), false)
+            let c = 0u64
+            while c < s.corner_verts.len() {
+                seen[s.corner_verts[c].to_u64()] = true
+                c += 1u64
+            }
+            return !seen.contains(false)
+        }
+        (.Face, .Edge) | (.Corner, .Edge) => {
+            let seen = Vec.filled<bool>(s.edges.len(), false)
+            let c = 0u64
+            while c < s.corner_edges.len() {
+                seen[s.corner_edges[c].to_u64()] = true
+                c += 1u64
+            }
+            return !seen.contains(false)
+        }
+        _ => {
+            return true
+        }
+    }
+}
+
+pub fn Geo.read_attr(s: Geo, attr: Attr, to: Domain) -> Result<(Data, Storage), ba_core.Error> {
+    if attr.domain == to {
+        return .Ok((attr.data.clone(), attr.storage))
+    }
+    if attr.storage != Storage.Array && attr.data.is_uniform() && s.single_adapts(attr.domain, to) {
+        let zeros = Vec.filled<u64>(s.domain_size(to), 0u64)
+        let single = attr.data.gather(zeros.view_of())
+        if attr.storage == Storage.Single {
+            return .Ok((single, Storage.Single))
+        }
+        let adapted = s.adapt(attr.data, attr.domain, to)?
+        ba_core.ensure(single == adapted, "unsupported attribute storage")?
+        return .Ok((adapted, Storage.Unsure))
+    }
+    let adapted = s.adapt(attr.data, attr.domain, to)?
+    return .Ok((adapted, Storage.Array))
+}
+
+pub fn Geo.adapt(s: Geo, data: Data, src: Domain, to: Domain) -> Result<Data, ba_core.Error> {
+    if src == to {
+        return .Ok(data.clone())
+    }
+    let faces = s.face_count()
+    let out: Data = match (src, to) {
+        (.Point, .Corner) => {
+            let verts = Vec.with_capacity<u64>(s.corner_verts.len())
+            let i = 0u64
+            while i < s.corner_verts.len() {
+                verts.push(s.corner_verts[i].to_u64())
+                i += 1u64
+            }
+            data.gather(verts.view_of())
+        }
+        (.Point, .Face) => {
+            let keys = Vec.with_capacity<u64>(s.corner_verts.len())
+            let items = Vec.with_capacity<u64>(s.corner_verts.len())
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let c = start
+                while c < end {
+                    keys.push(f)
+                    items.push(s.corner_verts[c].to_u64())
+                    c += 1u64
+                }
+                f += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(faces, keys.view_of(), items.view_of())
+            mnb_mix_groups(data, faces, true, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Point, .Edge) => {
+            let count = s.edges.len()
+            match data {
+                .Bool(v) => {
+                    let outv = Vec.with_capacity<bool>(count)
+                    let e = 0u64
+                    while e < count {
+                        let pair = s.edges[e]
+                        let a = pair[0].to_u64()
+                        let b = pair[1].to_u64()
+                        outv.push(v[a] && v[b])
+                        e += 1u64
+                    }
+                    Data.Bool(outv)
+                }
+                .Int(v) => {
+                    let outv = Vec.with_capacity<i32>(count)
+                    let e = 0u64
+                    while e < count {
+                        let pair = s.edges[e]
+                        let a = pair[0].to_u64()
+                        let b = pair[1].to_u64()
+                        outv.push((0.5f32 * v[a].to_f32() + 0.5f32 * v[b].to_f32()).round().to_i32())
+                        e += 1u64
+                    }
+                    Data.Int(outv)
+                }
+                .Float(v) => {
+                    let outv = Vec.with_capacity<f32>(count)
+                    let e = 0u64
+                    while e < count {
+                        let pair = s.edges[e]
+                        let a = pair[0].to_u64()
+                        let b = pair[1].to_u64()
+                        outv.push(0.5f32 * v[a] + 0.5f32 * v[b])
+                        e += 1u64
+                    }
+                    Data.Float(outv)
+                }
+                .Vector(v) => {
+                    let outv = Vec.with_capacity<[f32; 3]>(count)
+                    let e = 0u64
+                    while e < count {
+                        let pair = s.edges[e]
+                        let a = pair[0].to_u64()
+                        let b = pair[1].to_u64()
+                        outv.push(add(scale(v[a], 0.5f32), scale(v[b], 0.5f32)))
+                        e += 1u64
+                    }
+                    Data.Vector(outv)
+                }
+                .Color(v) => {
+                    let outv = Vec.with_capacity<[f32; 4]>(count)
+                    let e = 0u64
+                    while e < count {
+                        let pair = s.edges[e]
+                        let a = pair[0].to_u64()
+                        let b = pair[1].to_u64()
+                        outv.push([
+                            0.5f32 * v[a][0] + 0.5f32 * v[b][0],
+                            0.5f32 * v[a][1] + 0.5f32 * v[b][1],
+                            0.5f32 * v[a][2] + 0.5f32 * v[b][2],
+                            0.5f32 * v[a][3] + 0.5f32 * v[b][3],
+                        ])
+                        e += 1u64
+                    }
+                    Data.Color(outv)
+                }
+            }
+        }
+        (.Face, .Corner) => {
+            let owner = Vec.with_capacity<u64>(s.corner_verts.len())
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let c = start
+                while c < end {
+                    owner.push(f)
+                    c += 1u64
+                }
+                f += 1u64
+            }
+            data.gather(owner.view_of())
+        }
+        (.Face, .Point) => {
+            let keys = Vec.with_capacity<u64>(s.corner_verts.len())
+            let items = Vec.with_capacity<u64>(s.corner_verts.len())
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let c = start
+                while c < end {
+                    keys.push(s.corner_verts[c].to_u64())
+                    items.push(f)
+                    c += 1u64
+                }
+                f += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(s.positions.len(), keys.view_of(), items.view_of())
+            mnb_mix_groups(data, s.positions.len(), false, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Corner, .Face) => {
+            let keys = Vec.with_capacity<u64>(s.corner_verts.len())
+            let items = Vec.with_capacity<u64>(s.corner_verts.len())
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let c = start
+                while c < end {
+                    keys.push(f)
+                    items.push(c)
+                    c += 1u64
+                }
+                f += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(faces, keys.view_of(), items.view_of())
+            mnb_mix_groups(data, faces, true, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Corner, .Point) => {
+            let keys = Vec.with_capacity<u64>(s.corner_verts.len())
+            let items = Vec.with_capacity<u64>(s.corner_verts.len())
+            let c = 0u64
+            while c < s.corner_verts.len() {
+                keys.push(s.corner_verts[c].to_u64())
+                items.push(c)
+                c += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(s.positions.len(), keys.view_of(), items.view_of())
+            mnb_mix_groups(data, s.positions.len(), true, goff.view_of(), gitems.view_of(), true)
+        }
+        (.Edge, .Point) => {
+            let keys = Vec.with_capacity<u64>(s.edges.len() * 2u64)
+            let items = Vec.with_capacity<u64>(s.edges.len() * 2u64)
+            let e = 0u64
+            while e < s.edges.len() {
+                let pair = s.edges[e]
+                keys.push(pair[0].to_u64())
+                items.push(e)
+                keys.push(pair[1].to_u64())
+                items.push(e)
+                e += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(s.positions.len(), keys.view_of(), items.view_of())
+            mnb_mix_groups(data, s.positions.len(), false, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Edge, .Face) => {
+            let keys = Vec.with_capacity<u64>(s.corner_edges.len())
+            let items = Vec.with_capacity<u64>(s.corner_edges.len())
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let c = start
+                while c < end {
+                    keys.push(f)
+                    items.push(s.corner_edges[c].to_u64())
+                    c += 1u64
+                }
+                f += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(faces, keys.view_of(), items.view_of())
+            mnb_mix_groups(data, faces, true, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Face, .Edge) => {
+            let keys = Vec.with_capacity<u64>(s.corner_verts.len())
+            let items = Vec.with_capacity<u64>(s.corner_verts.len())
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let c = start
+                while c < end {
+                    keys.push(s.corner_edges[c].to_u64())
+                    items.push(f)
+                    c += 1u64
+                }
+                f += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(s.edges.len(), keys.view_of(), items.view_of())
+            mnb_mix_groups(data, s.edges.len(), false, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Edge, .Corner) => {
+            let pairs = Vec.filled<[u64; 2]>(s.corner_verts.len(), [0u64, 0u64])
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let n = end - start
+                let i = 0u64
+                while i < n {
+                    let c = start + i
+                    let cp = start + ((i + n - 1u64) % n)
+                    pairs[c] = [s.corner_edges[cp].to_u64(), s.corner_edges[c].to_u64()]
+                    i += 1u64
+                }
+                f += 1u64
+            }
+            let keys = Vec.with_capacity<u64>(s.corner_verts.len() * 2u64)
+            let items = Vec.with_capacity<u64>(s.corner_verts.len() * 2u64)
+            let c = 0u64
+            while c < s.corner_verts.len() {
+                keys.push(c)
+                items.push(pairs[c][0])
+                keys.push(c)
+                items.push(pairs[c][1])
+                c += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(s.corner_verts.len(), keys.view_of(), items.view_of())
+            mnb_mix_groups(data, s.corner_verts.len(), true, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Corner, .Edge) => {
+            let keys = Vec.with_capacity<u64>(s.corner_verts.len() * 2u64)
+            let items = Vec.with_capacity<u64>(s.corner_verts.len() * 2u64)
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let n = end - start
+                let i = 0u64
+                while i < n {
+                    let c = start + i
+                    let cn = start + ((i + 1u64) % n)
+                    let e = s.corner_edges[c].to_u64()
+                    keys.push(e)
+                    items.push(c)
+                    keys.push(e)
+                    items.push(cn)
+                    i += 1u64
+                }
+                f += 1u64
+            }
+            let (goff, gitems) = mnb_groups_build(s.edges.len(), keys.view_of(), items.view_of())
+            mnb_mix_groups(data, s.edges.len(), false, goff.view_of(), gitems.view_of(), false)
+        }
+        (.Curve, .Point) => {
+            if s.curves is .Some(curves) {
+                let entries = curves.point_to_curve_map()
+                let map = Vec.with_capacity<u64>(entries.len())
+                let i = 0u64
+                while i < entries.len() {
+                    map.push(entries[i].0)
+                    i += 1u64
+                }
+                data.gather(map.view_of())
+            } else {
+                return .Err(ba_core.err("missing curves component"))
+            }
+        }
+        (.Point, .Curve) => {
+            if s.curves is .Some(curves) {
+                let keys = Vec.with_capacity<u64>(curves.point_count())
+                let items = Vec.with_capacity<u64>(curves.point_count())
+                let c = 0u64
+                while c < curves.curve_count() {
+                    let r = curves.range(c)
+                    let i = r.0
+                    while i < r.1 {
+                        keys.push(c)
+                        items.push(i)
+                        i += 1u64
+                    }
+                    c += 1u64
+                }
+                let (goff, gitems) = mnb_groups_build(curves.curve_count(), keys.view_of(), items.view_of())
+                mnb_mix_groups(data, curves.curve_count(), true, goff.view_of(), gitems.view_of(), false)
+            } else {
+                return .Err(ba_core.err("missing curves component"))
+            }
+        }
+        _ => {
+            return .Err(ba_core.err("unsupported attribute domain interpolation"))
+        }
+    }
+    return .Ok(out)
+}
+
+pub fn Geo.copy_selection(s: Geo, selection: [bool], domain: Domain, mut budget: u64) -> Result<Kept, ba_core.Error> {
+    let faces = s.face_count()
+    let keep_vert = Vec.filled<bool>(s.positions.len(), false)
+    let keep_edge = Vec.filled<bool>(s.edges.len(), false)
+    let keep_face = Vec.filled<bool>(faces, false)
+    match domain {
+        .Point => {
+            let i = 0u64
+            while i < keep_vert.len() {
+                keep_vert[i] = selection[i]
+                i += 1u64
+            }
+            let e = 0u64
+            while e < s.edges.len() {
+                let pair = s.edges[e]
+                keep_edge[e] = selection[pair[0].to_u64()] && selection[pair[1].to_u64()]
+                e += 1u64
+            }
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let keep = true
+                let c = start
+                while c < end {
+                    if !selection[s.corner_verts[c].to_u64()] {
+                        keep = false
+                    }
+                    c += 1u64
+                }
+                keep_face[f] = keep
+                f += 1u64
+            }
+        }
+        .Edge => {
+            let i = 0u64
+            while i < keep_edge.len() {
+                keep_edge[i] = selection[i]
+                i += 1u64
+            }
+            let e = 0u64
+            while e < s.edges.len() {
+                if selection[e] {
+                    let pair = s.edges[e]
+                    keep_vert[pair[0].to_u64()] = true
+                    keep_vert[pair[1].to_u64()] = true
+                }
+                e += 1u64
+            }
+            let f = 0u64
+            while f < faces {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let keep = true
+                let c = start
+                while c < end {
+                    if !selection[s.corner_edges[c].to_u64()] {
+                        keep = false
+                    }
+                    c += 1u64
+                }
+                keep_face[f] = keep
+                f += 1u64
+            }
+        }
+        .Face => {
+            let i = 0u64
+            while i < keep_face.len() {
+                keep_face[i] = selection[i]
+                i += 1u64
+            }
+            let f = 0u64
+            while f < faces {
+                if selection[f] {
+                    let start = s.face_offsets[f].to_u64()
+                    let end = s.face_offsets[f + 1u64].to_u64()
+                    let c = start
+                    while c < end {
+                        keep_vert[s.corner_verts[c].to_u64()] = true
+                        keep_edge[s.corner_edges[c].to_u64()] = true
+                        c += 1u64
+                    }
+                }
+                f += 1u64
+            }
+        }
+        .Curve => {
+            if s.curves is .Some(curves) {
+                let all = true
+                let any = false
+                let i = 0u64
+                while i < selection.len() {
+                    if selection[i] {
+                        any = true
+                    } else {
+                        all = false
+                    }
+                    i += 1u64
+                }
+                if all {
+                    return .Ok(Kept.Everything)
+                }
+                if !any {
+                    return .Ok(Kept.Nothing)
+                }
+                let out = s.clone()
+                out.curves = .Some(curves.extract_curves(selection))
+                out.source = false
+                return .Ok(Kept.Part(Box.new(move out)))
+            }
+            return .Ok(Kept.Nothing)
+        }
+        .Instance => {
+            if s.instances is .Some(inst) {
+                let keep = Vec.with_capacity<u64>(selection.len())
+                let i = 0u64
+                while i < selection.len() {
+                    if selection[i] {
+                        keep.push(i)
+                    }
+                    i += 1u64
+                }
+                if keep.is_empty() {
+                    return .Ok(Kept.Nothing)
+                }
+                if keep.len() == inst.handles.len() {
+                    return .Ok(Kept.Everything)
+                }
+                let out = s.clone()
+                let new_handles = Vec.with_capacity<i32>(keep.len())
+                let new_transforms = Vec.with_capacity<math.Mat4>(keep.len())
+                let ki = 0u64
+                while ki < keep.len() {
+                    let k = keep[ki]
+                    new_handles.push(inst.handles[k])
+                    new_transforms.push(inst.transforms[k])
+                    ki += 1u64
+                }
+                let new_attrs = Vec.with_capacity<Attr>(inst.attrs.len())
+                let ai = 0u64
+                while ai < inst.attrs.len() {
+                    let a_data = inst.attrs[ai].data.gather(keep.view_of())
+                    new_attrs.push(Attr {
+                        name: inst.attrs[ai].name.clone()
+                        domain: inst.attrs[ai].domain
+                        data: a_data
+                        storage: Storage.Array
+                    })
+                    ai += 1u64
+                }
+                out.instances = .Some(Instances {
+                    references: inst.references.clone()
+                    handles: new_handles
+                    transforms: new_transforms
+                    attrs: new_attrs
+                })
+                out.source = false
+                return .Ok(Kept.Part(Box.new(move out)))
+            }
+            return .Ok(Kept.Nothing)
+        }
+        .Corner => {
+            return .Err(ba_core.err("unsupported selection domain"))
+        }
+    }
+    let verts = mnb_indices(keep_vert.view_of())
+    let edges = mnb_indices(keep_edge.view_of())
+    let kept = mnb_indices(keep_face.view_of())
+    if verts.is_empty() {
+        return .Ok(Kept.Nothing)
+    }
+    if verts.len() == keep_vert.len() && edges.len() == keep_edge.len() && kept.len() == faces {
+        return .Ok(Kept.Everything)
+    }
+    let corner_count = 0u64
+    let ki = 0u64
+    while ki < kept.len() {
+        let f = kept[ki]
+        let start = s.face_offsets[f].to_u64()
+        let end = s.face_offsets[f + 1u64].to_u64()
+        corner_count += end - start
+        ki += 1u64
+    }
+    let cost = verts.len()
+    if edges.len() > cost {
+        cost = edges.len()
+    }
+    if corner_count > cost {
+        cost = corner_count
+    }
+    ba_core.blend_bridge.eval.charge(mut budget, cost)?
+    let vert_map = mnb_reverse_map(verts.view_of(), keep_vert.len())
+    let edge_map = mnb_reverse_map(edges.view_of(), keep_edge.len())
+    let positions = Vec.with_capacity<[f32; 3]>(verts.len())
+    let pi = 0u64
+    while pi < verts.len() {
+        positions.push(s.positions[verts[pi]])
+        pi += 1u64
+    }
+    let new_edges = Vec.with_capacity<[i32; 2]>(edges.len())
+    let ei = 0u64
+    while ei < edges.len() {
+        let edge = s.edges[edges[ei]]
+        new_edges.push([vert_map[edge[0].to_u64()], vert_map[edge[1].to_u64()]])
+        ei += 1u64
+    }
+    let weights: Vec<Vec<(u32, f32)>> = if s.weights.is_empty() {
+        Vec.new<Vec<(u32, f32)>>()
+    } else {
+        let ws = Vec.with_capacity<Vec<(u32, f32)>>(verts.len())
+        let wi = 0u64
+        while wi < verts.len() {
+            ws.push(s.weights[verts[wi]].clone())
+            wi += 1u64
+        }
+        ws
+    }
+    let out: Geo = Geo {
+        positions: positions
+        edges: new_edges
+        groups: s.groups.clone()
+        weights: weights
+        materials: s.materials.clone()
+        complete: s.complete
+        unmodeled: s.unmodeled.clone()
+        active_uv: s.active_uv.clone()
+        custom_normals: s.custom_normals
+        cloud: s.cloud
+        ..mnb_new_geo()
+    }
+    let corners = Vec.new<u64>()
+    if !kept.is_empty() {
+        out.face_offsets.push(0i32)
+    }
+    let kf = 0u64
+    while kf < kept.len() {
+        let f = kept[kf]
+        let start = s.face_offsets[f].to_u64()
+        let end = s.face_offsets[f + 1u64].to_u64()
+        let c = start
+        while c < end {
+            corners.push(c)
+            out.corner_verts.push(vert_map[s.corner_verts[c].to_u64()])
+            out.corner_edges.push(edge_map[s.corner_edges[c].to_u64()])
+            c += 1u64
+        }
+        out.face_offsets.push(out.corner_verts.len().to_i32())
+        kf += 1u64
+    }
+    let ai = 0u64
+    while ai < s.attrs.len() {
+        let d = s.attrs[ai].domain
+        if d == .Curve || d == .Instance {
+            ai += 1u64
+            continue
+        }
+        let data: Data = if d == .Point {
+            s.attrs[ai].data.gather(verts.view_of())
+        } else if d == .Edge {
+            s.attrs[ai].data.gather(edges.view_of())
+        } else if d == .Face {
+            s.attrs[ai].data.gather(kept.view_of())
+        } else {
+            s.attrs[ai].data.gather(corners.view_of())
+        }
+        out.attrs.push(Attr {
+            name: s.attrs[ai].name.clone()
+            domain: d
+            data: data
+            storage: s.attrs[ai].storage
+        })
+        ai += 1u64
+    }
+    return .Ok(Kept.Part(Box.new(move out)))
+}
+
+pub fn Geo.extrude_face_regions(
+    mut s: Geo,
+    selection: [bool],
+    offsets: [[f32; 3]],
+    single: bool,
+    top: Option<str>,
+    side: Option<str>,
+    mut budget: u64
+) -> Result<(), ba_core.Error> {
+    let orig_verts = s.positions.len()
+    let orig_edges = s.edges.len()
+    let orig_faces = s.face_count()
+    let orig_corners = s.corner_verts.len()
+    let no_corner = true
+    let ci = 0u64
+    while ci < s.attrs.len() {
+        if s.attrs[ci].domain == .Corner {
+            no_corner = false
+        }
+        ci += 1u64
+    }
+    ba_core.ensure(no_corner, "unsupported corner attribute extrusion")?
+    let any_selected = false
+    let si = 0u64
+    while si < selection.len() {
+        if selection[si] {
+            any_selected = true
+            break
+        }
+        si += 1u64
+    }
+    if !any_selected {
+        return .Ok(())
+    }
+    s.source = false
+    let vert_offsets: Vec<[f32; 3]> = if single {
+        Vec.new<[f32; 3]>()
+    } else {
+        let sums = Vec.filled<([f32; 3], f32)>(orig_verts, ([0.0f32, 0.0f32, 0.0f32], 0.0f32))
+        let f = 0u64
+        while f < orig_faces {
+            if selection[f] {
+                let start = s.face_offsets[f].to_u64()
+                let end = s.face_offsets[f + 1u64].to_u64()
+                let c = start
+                while c < end {
+                    let vi = s.corner_verts[c].to_u64()
+                    let item = sums[vi]
+                    sums[vi] = (add(item.0, offsets[f]), item.1 + 1.0f32)
+                    c += 1u64
+                }
+            }
+            f += 1u64
+        }
+        let res = Vec.with_capacity<[f32; 3]>(orig_verts)
+        let i = 0u64
+        while i < sums.len() {
+            let sum = sums[i].0
+            let weight = sums[i].1
+            if weight > 0.0f32 {
+                res.push(scale(sum, 1.0f32 / weight))
+            } else {
+                res.push([0.0f32, 0.0f32, 0.0f32])
+            }
+            i += 1u64
+        }
+        res
+    }
+    let edge_keys = Vec.with_capacity<u64>(orig_corners)
+    let edge_items = Vec.with_capacity<u64>(orig_corners)
+    let f0 = 0u64
+    while f0 < orig_faces {
+        let start = s.face_offsets[f0].to_u64()
+        let end = s.face_offsets[f0 + 1u64].to_u64()
+        let c = start
+        while c < end {
+            edge_keys.push(s.corner_edges[c].to_u64())
+            edge_items.push(f0)
+            c += 1u64
+        }
+        f0 += 1u64
+    }
+    let (edge_offsets, edge_items_g) = mnb_groups_build(orig_edges, edge_keys.view_of(), edge_items.view_of())
+    let selected_vert = Vec.filled<bool>(orig_verts, false)
+    let f1 = 0u64
+    while f1 < orig_faces {
+        if selection[f1] {
+            let start = s.face_offsets[f1].to_u64()
+            let end = s.face_offsets[f1 + 1u64].to_u64()
+            let c = start
+            while c < end {
+                selected_vert[s.corner_verts[c].to_u64()] = true
+                c += 1u64
+            }
+        }
+        f1 += 1u64
+    }
+    let new_inner_edges = Vec.new<u64>()
+    let inner_edges = Vec.new<u64>()
+    let boundary_edges = Vec.new<u64>()
+    let extruded_faces = Vec.new<u64>()
+    let edge = 0u64
+    while edge < orig_edges {
+        let selected = 0u64
+        let deselected = 0u64
+        let face = 0u64
+        let k = edge_offsets[edge]
+        let kend = edge_offsets[edge + 1u64]
+        while k < kend {
+            let ef = edge_items_g[k]
+            if selection[ef] {
+                selected += 1u64
+                face = ef
+            } else {
+                deselected += 1u64
+            }
+            k += 1u64
+        }
+        if selected == 1u64 {
+            boundary_edges.push(edge)
+            extruded_faces.push(face)
+        } else if selected > 1u64 {
+            if deselected > 0u64 {
+                new_inner_edges.push(edge)
+            } else {
+                inner_edges.push(edge)
+            }
+        }
+        edge += 1u64
+    }
+    let new_verts = Vec.new<u64>()
+    let new_index = Vec.filled<u64>(orig_verts, std.u64.MAX)
+    let bi = 0u64
+    while bi < boundary_edges.len() {
+        let e = boundary_edges[bi]
+        let pair = s.edges[e]
+        mnb_add_vert(mut new_index, mut new_verts, pair[0].to_u64())
+        mnb_add_vert(mut new_index, mut new_verts, pair[1].to_u64())
+        bi += 1u64
+    }
+    let extruded = new_verts.len()
+    let ii = 0u64
+    while ii < new_inner_edges.len() {
+        let e = new_inner_edges[ii]
+        let pair = s.edges[e]
+        mnb_add_vert(mut new_index, mut new_verts, pair[0].to_u64())
+        mnb_add_vert(mut new_index, mut new_verts, pair[1].to_u64())
+        ii += 1u64
+    }
+    let connect_start = orig_edges
+    let boundary_start = connect_start + extruded
+    let inner_start = boundary_start + boundary_edges.len()
+    let boundary_index: Map<u64, u64> = Map.new<u64, u64>()
+    let bmi = 0u64
+    while bmi < boundary_edges.len() {
+        boundary_index.insert(boundary_edges[bmi], bmi)
+        bmi += 1u64
+    }
+    let inner_index: Map<u64, u64> = Map.new<u64, u64>()
+    let imi = 0u64
+    while imi < new_inner_edges.len() {
+        inner_index.insert(new_inner_edges[imi], imi)
+        imi += 1u64
+    }
+    let new_edges_n = extruded + boundary_edges.len() + new_inner_edges.len()
+    let sz_new_v = orig_verts + new_verts.len()
+    let sz_new_e = orig_edges + new_edges_n
+    let sz_new_c = orig_corners + 4u64 * boundary_edges.len()
+    let sz_new = sz_new_v
+    if sz_new_e > sz_new {
+        sz_new = sz_new_e
+    }
+    if sz_new_c > sz_new {
+        sz_new = sz_new_c
+    }
+    let sz_old = orig_verts
+    if orig_edges > sz_old {
+        sz_old = orig_edges
+    }
+    if orig_corners > sz_old {
+        sz_old = orig_corners
+    }
+    ba_core.blend_bridge.eval.charge(mut budget, sz_new - sz_old)?
+    let i = 0u64
+    while i < extruded {
+        s.edges.push([new_verts[i].to_i32(), (orig_verts + i).to_i32()])
+        i += 1u64
+    }
+    let bi2 = 0u64
+    while bi2 < boundary_edges.len() {
+        let e = boundary_edges[bi2]
+        let pair = s.edges[e]
+        let da = (orig_verts + new_index[pair[0].to_u64()]).to_i32()
+        let db = (orig_verts + new_index[pair[1].to_u64()]).to_i32()
+        s.edges.push([da, db])
+        bi2 += 1u64
+    }
+    let ii2 = 0u64
+    while ii2 < new_inner_edges.len() {
+        let e = new_inner_edges[ii2]
+        let pair = s.edges[e]
+        let da = (orig_verts + new_index[pair[0].to_u64()]).to_i32()
+        let db = (orig_verts + new_index[pair[1].to_u64()]).to_i32()
+        s.edges.push([da, db])
+        ii2 += 1u64
+    }
+    let ie = 0u64
+    while ie < inner_edges.len() {
+        let e = inner_edges[ie]
+        let pair = s.edges[e]
+        let ia = new_index[pair[0].to_u64()]
+        let ib = new_index[pair[1].to_u64()]
+        let ma = if ia == std.u64.MAX { pair[0] } else { (orig_verts + ia).to_i32() }
+        let mb = if ib == std.u64.MAX { pair[1] } else { (orig_verts + ib).to_i32() }
+        s.edges[e] = [ma, mb]
+        ie += 1u64
+    }
+    let f2 = 0u64
+    while f2 < orig_faces {
+        if selection[f2] {
+            let start = s.face_offsets[f2].to_u64()
+            let end = s.face_offsets[f2 + 1u64].to_u64()
+            let c = start
+            while c < end {
+                let v = s.corner_verts[c]
+                let idx = new_index[v.to_u64()]
+                if idx != std.u64.MAX {
+                    s.corner_verts[c] = (orig_verts + idx).to_i32()
+                }
+                let ce = s.corner_edges[c].to_u64()
+                if boundary_index.lookup(ce) is .Some(bi_val) {
+                    s.corner_edges[c] = (boundary_start + bi_val).to_i32()
+                } else if inner_index.lookup(ce) is .Some(ii_val) {
+                    s.corner_edges[c] = (inner_start + ii_val).to_i32()
+                }
+                c += 1u64
+            }
+        }
+        f2 += 1u64
+    }
+    if !boundary_edges.is_empty() && s.face_offsets.is_empty() {
+        s.face_offsets.push(0i32)
+    }
+    let bf = 0u64
+    while bf < boundary_edges.len() {
+        let orig_edge = boundary_edges[bf]
+        let edge_pair = s.edges[boundary_start + bf]
+        let new_1 = edge_pair[0]
+        let new_2 = edge_pair[1]
+        let extrude_1 = new_1.to_u64() - orig_verts
+        let extrude_2 = new_2.to_u64() - orig_verts
+        let orig_1 = new_verts[extrude_1].to_i32()
+        let orig_2 = new_verts[extrude_2].to_i32()
+        let boundary = (boundary_start + bf).to_i32()
+        let connect_1 = (connect_start + extrude_1).to_i32()
+        let connect_2 = (connect_start + extrude_2).to_i32()
+        let ef = extruded_faces[bf]
+        let start = s.face_offsets[ef].to_u64()
+        let end = s.face_offsets[ef + 1u64].to_u64()
+        let found = std.u64.MAX
+        let c = start
+        while c < end {
+            if s.corner_edges[c] == boundary {
+                found = c
+                break
+            }
+            c += 1u64
+        }
+        let start_with_connecting = if found == std.u64.MAX {
+            true
+        } else {
+            s.corner_verts[found] == new_1
+        }
+        if start_with_connecting {
+            s.corner_verts.push(new_1)
+            s.corner_verts.push(orig_1)
+            s.corner_verts.push(orig_2)
+            s.corner_verts.push(new_2)
+            s.corner_edges.push(connect_1)
+            s.corner_edges.push(orig_edge.to_i32())
+            s.corner_edges.push(connect_2)
+            s.corner_edges.push(boundary)
+        } else {
+            s.corner_verts.push(new_1)
+            s.corner_verts.push(new_2)
+            s.corner_verts.push(orig_2)
+            s.corner_verts.push(orig_1)
+            s.corner_edges.push(boundary)
+            s.corner_edges.push(connect_2)
+            s.corner_edges.push(orig_edge.to_i32())
+            s.corner_edges.push(connect_1)
+        }
+        s.face_offsets.push(s.corner_verts.len().to_i32())
+        bf += 1u64
+    }
+    let cg_keys = Vec.new<u64>()
+    let cg_items = Vec.new<u64>()
+    let ce = 0u64
+    while ce < boundary_edges.len() {
+        let e = boundary_edges[ce]
+        let pair = s.edges[e]
+        let i0 = new_index[pair[0].to_u64()]
+        if i0 < extruded {
+            cg_keys.push(i0)
+            cg_items.push(e)
+        }
+        let i1 = new_index[pair[1].to_u64()]
+        if i1 < extruded {
+            cg_keys.push(i1)
+            cg_items.push(e)
+        }
+        ce += 1u64
+    }
+    let (connect_offsets, connect_items) = mnb_groups_build(extruded, cg_keys.view_of(), cg_items.view_of())
+    let _edge_total = s.edges.len()
+    let face_total = s.face_count()
+    for attr in mut s.attrs {
+        if attr.domain == .Point {
+            let copied = attr.data.gather(new_verts.view_of())
+            attr.data.extend_from(copied)
+        } else if attr.domain == .Face {
+            let copied = attr.data.gather(extruded_faces.view_of())
+            attr.data.extend_from(copied)
+        } else if attr.domain == .Edge {
+            let connect = mnb_mix_indices(attr.data, extruded, connect_offsets.view_of(), connect_items.view_of())
+            let boundary = attr.data.gather(boundary_edges.view_of())
+            let inner = attr.data.gather(new_inner_edges.view_of())
+            attr.data.extend_from(connect)
+            attr.data.extend_from(boundary)
+            attr.data.extend_from(inner)
+        }
+        attr.storage = Storage.Unsure
+    }
+    if !s.weights.is_empty() {
+        let copied = Vec.with_capacity<Vec<(u32, f32)>>(new_verts.len())
+        let wi = 0u64
+        while wi < new_verts.len() {
+            let v = new_verts[wi]
+            copied.push(s.weights[v].clone())
+            wi += 1u64
+        }
+        for w in move copied {
+            s.weights.push(w)
+        }
+    }
+    let copied_pos = Vec.with_capacity<[f32; 3]>(new_verts.len())
+    let pi = 0u64
+    while pi < new_verts.len() {
+        let v = new_verts[pi]
+        copied_pos.push(s.positions[v])
+        pi += 1u64
+    }
+    for p in move copied_pos {
+        s.positions.push(p)
+    }
+    let v = 0u64
+    while v < orig_verts {
+        if selected_vert[v] {
+            let offset: [f32; 3] = if single { offsets[0] } else { vert_offsets[v] }
+            let idx = new_index[v]
+            let target = if idx == std.u64.MAX { v } else { orig_verts + idx }
+            s.positions[target] = add(s.positions[target], offset)
+        }
+        v += 1u64
+    }
+    if top is .Some(name) {
+        let data = Vec.filled<bool>(face_total, false)
+        let i = 0u64
+        while i < orig_faces {
+            data[i] = selection[i]
+            i += 1u64
+        }
+        s.set_attr(name, Domain.Face, Data.Bool(data), Storage.Unsure)
+    }
+    if side is .Some(name) {
+        let data = Vec.filled<bool>(face_total, false)
+        let i = orig_faces
+        while i < face_total {
+            data[i] = true
+            i += 1u64
+        }
+        s.set_attr(name, Domain.Face, Data.Bool(data), Storage.Unsure)
+    }
+    return s.check()
+}
+
+pub fn Geo.set_material(mut s: Geo, selection: [bool], material: u64) {
+    let faces = s.face_count()
+    let all = true
+    let i = 0u64
+    while i < selection.len() {
+        if !selection[i] {
+            all = false
+            break
+        }
+        i += 1u64
+    }
+    if !all && s.materials.is_empty() {
+        s.materials.push(0u64)
+    }
+    let index = 0i32
+    let found = false
+    let mi = 0u64
+    while mi < s.materials.len() {
+        if s.materials[mi] == material {
+            index = mi.to_i32()
+            found = true
+            break
+        }
+        mi += 1u64
+    }
+    if !found {
+        s.materials.push(material)
+        index = (s.materials.len() - 1u64).to_i32()
+    }
+    let indices = Vec.filled<i32>(faces, 0i32)
+    if !all {
+        let ai = 0u64
+        while ai < s.attrs.len() {
+            if s.attrs[ai].name == "material_index" {
+                if s.attrs[ai].domain == .Face && s.attrs[ai].data is .Int(v) {
+                    indices.clear()
+                    let vi = 0u64
+                    while vi < v.len() {
+                        indices.push(v[vi])
+                        vi += 1u64
+                    }
+                }
+                break
+            }
+            ai += 1u64
+        }
+    }
+    let f = 0u64
+    while f < indices.len() {
+        if selection[f] {
+            indices[f] = index
+        }
+        f += 1u64
+    }
+    let storage = if all { Storage.Single } else { Storage.Array }
+    s.set_attr("material_index", Domain.Face, Data.Int(indices), storage)
+}
+
+pub fn Geo.join(parts: [Geo], mut budget: u64) -> Result<Geo, ba_core.Error> {
+    let complete = true
+    let active_uv: Option<str> = .None
+    let custom_normals = false
+    let p0 = 0u64
+    while p0 < parts.len() {
+        if !parts[p0].complete {
+            complete = false
+        }
+        if active_uv is .None && parts[p0].active_uv is .Some(uv) {
+            active_uv = .Some(uv.clone())
+        }
+        if parts[p0].custom_normals {
+            custom_normals = true
+        }
+        p0 += 1u64
+    }
+    let out: Geo = Geo {
+        complete: complete
+        active_uv: active_uv
+        custom_normals: custom_normals
+        ..mnb_new_geo()
+    }
+    let names: Vec<(str, Domain, Kind)> = Vec.new<(str, Domain, Kind)>()
+    let any_material = false
+    let p1 = 0u64
+    while p1 < parts.len() {
+        if !parts[p1].positions.is_empty() && !parts[p1].materials.is_empty() {
+            any_material = true
+            break
+        }
+        p1 += 1u64
+    }
+    for part in parts {
+        if !part.positions.is_empty() {
+            if part.materials.is_empty() && any_material {
+                if !out.materials.contains(0u64) {
+                    out.materials.push(0u64)
+                }
+            } else {
+                let mi = 0u64
+                while mi < part.materials.len() {
+                    let id = part.materials[mi]
+                    if !out.materials.contains(id) {
+                        out.materials.push(id)
+                    }
+                    mi += 1u64
+                }
+            }
+            let gi = 0u64
+            while gi < part.groups.len() {
+                let group = part.groups[gi].clone()
+                if !out.groups.contains(group.clone()) {
+                    out.groups.push(group)
+                }
+                gi += 1u64
+            }
+        }
+        let ui = 0u64
+        while ui < part.unmodeled.len() {
+            let name = part.unmodeled[ui].clone()
+            if !out.unmodeled.contains(name.clone()) {
+                out.unmodeled.push(name)
+            }
+            ui += 1u64
+        }
+        let ai = 0u64
+        while ai < part.attrs.len() {
+            let mnb_found = false
+            let ni = 0u64
+            while ni < names.len() {
+                if names[ni].0 == part.attrs[ai].name {
+                    ba_core.ensure(names[ni].1 == part.attrs[ai].domain, "joined attribute domains differ")?
+                    let old_rank = mnb_kind_rank(names[ni].2)
+                    let new_kind = part.attrs[ai].data.kind()
+                    if mnb_kind_rank(new_kind) > old_rank {
+                        names[ni].2 = new_kind
+                    }
+                    mnb_found = true
+                    break
+                }
+                ni += 1u64
+            }
+            if !mnb_found {
+                names.push((part.attrs[ai].name.clone(), part.attrs[ai].domain, part.attrs[ai].data.kind()))
+            }
+            ai += 1u64
+        }
+    }
+    let names_kept = Vec.with_capacity<(str, Domain, Kind)>(names.len())
+    let ni0 = 0u64
+    while ni0 < names.len() {
+        if names[ni0].0 != "material_index" {
+            names_kept.push((names[ni0].0.clone(), names[ni0].1, names[ni0].2))
+        }
+        ni0 += 1u64
+    }
+    names = names_kept
+    if out.materials.len() > 1u64 {
+        names.push(("material_index", Domain.Face, Kind.Int))
+    }
+    let has_weights = false
+    let p2 = 0u64
+    while p2 < parts.len() {
+        if !parts[p2].weights.is_empty() {
+            has_weights = true
+            break
+        }
+        p2 += 1u64
+    }
+    let total_point = mnb_total_domain(parts, Domain.Point)?
+    let total_edge = mnb_total_domain(parts, Domain.Edge)?
+    let _total_face = mnb_total_domain(parts, Domain.Face)?
+    let total_corner = mnb_total_domain(parts, Domain.Corner)?
+    let charge_cost = total_point
+    if total_edge > charge_cost {
+        charge_cost = total_edge
+    }
+    if total_corner > charge_cost {
+        charge_cost = total_corner
+    }
+    ba_core.blend_bridge.eval.charge(mut budget, charge_cost)?
+    let columns: Vec<Data> = Vec.with_capacity<Data>(names.len())
+    let cni = 0u64
+    while cni < names.len() {
+        columns.push(Data.zeros(names[cni].2, 0u64))
+        cni += 1u64
+    }
+    for part in parts {
+        let vert_offset = out.positions.len().to_i32()
+        let edge_offset = out.edges.len().to_i32()
+        let corner_offset = out.corner_verts.len().to_i32()
+        let pi = 0u64
+        while pi < part.positions.len() {
+            out.positions.push(part.positions[pi])
+            pi += 1u64
+        }
+        let ei = 0u64
+        while ei < part.edges.len() {
+            let e = part.edges[ei]
+            out.edges.push([e[0] + vert_offset, e[1] + vert_offset])
+            ei += 1u64
+        }
+        let ci = 0u64
+        while ci < part.corner_verts.len() {
+            out.corner_verts.push(part.corner_verts[ci] + vert_offset)
+            ci += 1u64
+        }
+        let cei = 0u64
+        while cei < part.corner_edges.len() {
+            out.corner_edges.push(part.corner_edges[cei] + edge_offset)
+            cei += 1u64
+        }
+        if part.face_count() > 0u64 {
+            if out.face_offsets.is_empty() {
+                out.face_offsets.push(0i32)
+            }
+            let fi = 1u64
+            while fi < part.face_offsets.len() {
+                out.face_offsets.push(part.face_offsets[fi] + corner_offset)
+                fi += 1u64
+            }
+        }
+        if has_weights {
+            let map = Vec.with_capacity<u32>(part.groups.len())
+            let gi = 0u64
+            while gi < part.groups.len() {
+                let pos = 0u32
+                let oi = 0u64
+                while oi < out.groups.len() {
+                    if out.groups[oi] == part.groups[gi] {
+                        pos = oi.to_u32()
+                        break
+                    }
+                    oi += 1u64
+                }
+                map.push(pos)
+                gi += 1u64
+            }
+            let v = 0u64
+            while v < part.positions.len() {
+                let w_out = Vec.new<(u32, f32)>()
+                if v < part.weights.len() {
+                    let list = part.weights[v].clone()
+                    let li = 0u64
+                    while li < list.len() {
+                        let g = list[li].0
+                        let w = list[li].1
+                        if g.to_u64() < map.len() {
+                            w_out.push((map[g.to_u64()], w))
+                        }
+                        li += 1u64
+                    }
+                }
+                out.weights.push(w_out)
+                v += 1u64
+            }
+        }
+        let ni = 0u64
+        while ni < names.len() {
+            let name = names[ni].0.clone()
+            let domain = names[ni].1
+            let kind = names[ni].2
+            let count = part.domain_size(domain)
+            let data: Data = if name == "material_index" {
+                let map = Vec.with_capacity<i32>(part.materials.len())
+                let mi = 0u64
+                while mi < part.materials.len() {
+                    let id = part.materials[mi]
+                    let pos = 0i32
+                    let oi = 0u64
+                    while oi < out.materials.len() {
+                        if out.materials[oi] == id {
+                            pos = oi.to_i32()
+                            break
+                        }
+                        oi += 1u64
+                    }
+                    map.push(pos)
+                    mi += 1u64
+                }
+                let default = 0i32
+                let oi2 = 0u64
+                while oi2 < out.materials.len() {
+                    if out.materials[oi2] == 0u64 {
+                        default = oi2.to_i32()
+                        break
+                    }
+                    oi2 += 1u64
+                }
+                if part.attr(name) is .Some(attr) {
+                    if attr.data is .Int(v) {
+                        let stray: Option<i32> = match attr.storage {
+                            .Single => if map.is_empty() { .Some(0i32) } else { .Some(map[0]) },
+                            .Array => .Some(0i32),
+                            .Unsure => if !map.is_empty() && map[0] == 0i32 { .Some(0i32) } else { .None },
+                        }
+                        let vals = Vec.with_capacity<i32>(v.len())
+                        let vi = 0u64
+                        while vi < v.len() {
+                            vals.push(mnb_remap_material_index(v[vi], stray, default, map.view_of())?)
+                            vi += 1u64
+                        }
+                        Data.Int(vals)
+                    } else {
+                        return .Err(ba_core.err("unsupported material index attribute"))
+                    }
+                } else {
+                    let val = mnb_remap_material_index(0i32, .Some(0i32), default, map.view_of())?
+                    Data.Int(Vec.filled<i32>(count, val))
+                }
+            } else {
+                if part.attr(name) is .Some(attr) {
+                    attr.data.convert(kind)
+                } else {
+                    Data.zeros(kind, count)
+                }
+            }
+            columns[ni].extend_from(data)
+            ni += 1u64
+        }
+    }
+    let new_attrs = Vec.with_capacity<Attr>(names.len())
+    let na = 0u64
+    while na < names.len() {
+        new_attrs.push(Attr {
+            name: names[na].0.clone()
+            domain: names[na].1
+            data: columns[na].clone()
+            storage: Storage.Unsure
+        })
+        na += 1u64
+    }
+    out.attrs = new_attrs
+    let curve_parts = Vec.new<ba_core.blend_bridge.gn_curves.CurvesGeo>()
+    let p3 = 0u64
+    while p3 < parts.len() {
+        if parts[p3].curves is .Some(curves) {
+            curve_parts.push(curves.clone())
+        }
+        p3 += 1u64
+    }
+    if !curve_parts.is_empty() {
+        let joined = ba_core.blend_bridge.gn_curves.CurvesGeo.join(curve_parts.view_of())
+        if !joined.is_empty() {
+            out.curves = .Some(joined)
+        }
+    }
+    let vol_parts = Vec.new<ba_core.blend_bridge.gn_volume.VolumeGeo>()
+    let p4 = 0u64
+    while p4 < parts.len() {
+        if parts[p4].volume is .Some(volume) {
+            vol_parts.push(volume.clone())
+        }
+        p4 += 1u64
+    }
+    if !vol_parts.is_empty() {
+        let joined = ba_core.blend_bridge.gn_volume.VolumeGeo.join(vol_parts.view_of())
+        if !joined.grids.is_empty() {
+            out.volume = .Some(joined)
+        }
+    }
+    let inst_parts = Vec.new<Instances>()
+    let p5 = 0u64
+    while p5 < parts.len() {
+        if parts[p5].instances is .Some(inst) {
+            inst_parts.push(inst.clone())
+        }
+        p5 += 1u64
+    }
+    if !inst_parts.is_empty() {
+        let references: Vec<Option<Geo>> = Vec.new<Option<Geo>>()
+        let handles: Vec<i32> = Vec.new<i32>()
+        let transforms: Vec<math.Mat4> = Vec.new<math.Mat4>()
+        for ip in move inst_parts {
+            let base = references.len().to_i32()
+            let ri = 0u64
+            while ri < ip.references.len() {
+                references.push(ip.references[ri].clone())
+                ri += 1u64
+            }
+            let hi = 0u64
+            while hi < ip.handles.len() {
+                handles.push(ip.handles[hi] + base)
+                hi += 1u64
+            }
+            let ti = 0u64
+            while ti < ip.transforms.len() {
+                transforms.push(ip.transforms[ti])
+                ti += 1u64
+            }
+        }
+        out.instances = .Some(Instances {
+            references: references
+            handles: handles
+            transforms: transforms
+            attrs: Vec.new<Attr>()
+        })
+    }
+    if !out.positions.is_empty() && out.edges.is_empty() && out.corner_verts.is_empty() {
+        let all_cloud = true
+        let p6 = 0u64
+        while p6 < parts.len() {
+            if !parts[p6].positions.is_empty() && !parts[p6].cloud {
+                all_cloud = false
+                break
+            }
+            p6 += 1u64
+        }
+        if all_cloud {
+            out.cloud = true
+        }
+    }
+    out.check()?
+    return .Ok(out)
+}
+
+priv struct SurfaceNode {
+    min: [f32; 3]
+    max: [f32; 3]
+    left: u32
+    right: u32
+    start: u32
+    end: u32
+}
+
+pub struct SurfaceTree {
+    priv positions: Vec<[f32; 3]>
+    priv tris: Vec<[u32; 3]>
+    priv order: Vec<u32>
+    priv nodes: Vec<SurfaceNode>
+}
+
+pub struct ClosestPoint {
+    pub position: [f32; 3]
+    pub distance: f32
+    pub tri: u64
+    pub bary: [f32; 3]
+}
+
+@derive(Copy)
+pub struct RayHit {
+    pub position: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance: f32
+    pub tri: u64
+    pub bary: [f32; 3]
+}
+
+priv const mnb_INSIDE_DIRS: [[f32; 3]; 3] = [
+    [0.999_847_7f32, 0.012_345_6f32, 0.012_345_7f32],
+    [0.013_579_1f32, 0.999_801_2f32, -0.014_567_8f32],
+    [-0.011_223_3f32, 0.015_678_9f32, 0.999_814_1f32],
+]
+
+priv fn mnb_box_distance_sq(min: [f32; 3], max: [f32; 3], p: [f32; 3]) -> f32 {
+    let sum = 0.0f32
+    let axis = 0u64
+    while axis < 3u64 {
+        let d = if p[axis] < min[axis] {
+            min[axis] - p[axis]
+        } else if p[axis] > max[axis] {
+            p[axis] - max[axis]
+        } else {
+            0.0f32
+        }
+        sum += d * d
+        axis += 1u64
+    }
+    return sum
+}
+
+pub fn SurfaceTree.from_triangles(positions: Vec<[f32; 3]>, tris: Vec<[u32; 3]>) -> Option<SurfaceTree> {
+    if tris.is_empty() {
+        return .None
+    }
+    if tris.len() > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let order = Vec.with_capacity<u32>(tris.len())
+    let oi = 0u64
+    while oi < tris.len() {
+        order.push(oi.to_u32())
+        oi += 1u64
+    }
+    let nodes = Vec.new<SurfaceNode>()
+    let stack = Vec.new<(u64, u64, u32, bool)>()
+    stack.push((0u64, order.len(), std.u32.MAX, false))
+    let _built = Vec.new<(u32, u64, u64)>()
+    while stack.try_pop() is .Some(entry) {
+        let start = entry.0
+        let end = entry.1
+        let parent = entry.2
+        let right = entry.3
+        let min: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        let max: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+        let si = start
+        while si < end {
+            let ti = order[si]
+            let tri = tris[ti.to_u64()]
+            let vi = 0u64
+            while vi < 3u64 {
+                let p = positions[tri[vi].to_u64()]
+                let axis = 0u64
+                while axis < 3u64 {
+                    if p[axis] < min[axis] {
+                        min[axis] = p[axis]
+                    }
+                    if p[axis] > max[axis] {
+                        max[axis] = p[axis]
+                    }
+                    axis += 1u64
+                }
+                vi += 1u64
+            }
+            si += 1u64
+        }
+        let index = nodes.len().to_u32()
+        nodes.push(SurfaceNode {
+            min: min
+            max: max
+            left: std.u32.MAX
+            right: std.u32.MAX
+            start: start.to_u32()
+            end: end.to_u32()
+        })
+        if parent != std.u32.MAX {
+            if right {
+                nodes[parent.to_u64()].right = index
+            } else {
+                nodes[parent.to_u64()].left = index
+            }
+        }
+        _built.push((index, start, end))
+        if end - start > 8u64 {
+            let extent: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let axis0 = 0u64
+            while axis0 < 3u64 {
+                extent[axis0] = max[axis0] - min[axis0]
+                axis0 += 1u64
+            }
+            let axis = if extent[0] >= extent[1] && extent[0] >= extent[2] {
+                0u64
+            } else if extent[1] >= extent[2] {
+                1u64
+            } else {
+                2u64
+            }
+            let seg = Vec.with_capacity<u32>(end - start)
+            let k = start
+            while k < end {
+                seg.push(order[k])
+                k += 1u64
+            }
+            seg.sort_by { a, b =>
+                ba_core.cmp_f32(
+                    mnb_tri_centroid(tris, positions, a, axis),
+                    mnb_tri_centroid(tris, positions, b, axis),
+                )
+            }
+            let k2 = start
+            while k2 < end {
+                order[k2] = seg[k2 - start]
+                k2 += 1u64
+            }
+            let mid = start + (end - start) / 2u64
+            stack.push((mid, end, index, true))
+            stack.push((start, mid, index, false))
+        }
+    }
+    return .Some(SurfaceTree {
+        positions: positions.clone()
+        tris: tris.clone()
+        order: order
+        nodes: nodes
+    })
+}
+
+pub fn SurfaceTree.triangle(t: SurfaceTree, tri: u64) -> [u32; 3] {
+    return t.tris[tri]
+}
+
+pub fn SurfaceTree.nearest(t: SurfaceTree, p: [f32; 3]) -> Option<ClosestPoint> {
+    let best: Option<ClosestPoint> = .None
+    let best_sq = std.f32.INFINITY
+    let stack: [u32; 64] = [0u32; 64]
+    let sp = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni = stack[sp]
+        let node_min = t.nodes[ni.to_u64()].min
+        let node_max = t.nodes[ni.to_u64()].max
+        let node_left = t.nodes[ni.to_u64()].left
+        let node_right = t.nodes[ni.to_u64()].right
+        let node_start = t.nodes[ni.to_u64()].start
+        let node_end = t.nodes[ni.to_u64()].end
+        if mnb_box_distance_sq(node_min, node_max, p) > best_sq {
+            continue
+        }
+        if node_left == std.u32.MAX {
+            let k = node_start.to_u64()
+            let kend = node_end.to_u64()
+            while k < kend {
+                let ti = t.order[k]
+                let tri = t.tris[ti.to_u64()]
+                let v1 = t.positions[tri[0].to_u64()]
+                let v2 = t.positions[tri[1].to_u64()]
+                let v3 = t.positions[tri[2].to_u64()]
+                let closest = mnb_closest_on_tri(p, v1, v2, v3)
+                let position = closest.0
+                let bary = closest.1
+                let d = sub(p, position)
+                let d2 = dot(d, d)
+                if d2 < best_sq {
+                    best_sq = d2
+                    let final_bary = if d2 == 0.0f32 {
+                        mnb_interp_weights_tri(v1, v2, v3, position)
+                    } else {
+                        bary
+                    }
+                    best = .Some(ClosestPoint {
+                        position: position
+                        distance: std.f32.sqrt(d2)
+                        tri: ti.to_u64()
+                        bary: final_bary
+                    })
+                }
+                k += 1u64
+            }
+        } else {
+            let l_min = t.nodes[node_left.to_u64()].min
+            let l_max = t.nodes[node_left.to_u64()].max
+            let r_min = t.nodes[node_right.to_u64()].min
+            let r_max = t.nodes[node_right.to_u64()].max
+            let dl = mnb_box_distance_sq(l_min, l_max, p)
+            let dr = mnb_box_distance_sq(r_min, r_max, p)
+            if dl <= dr {
+                if dr <= best_sq && sp < 63u64 {
+                    stack[sp] = node_right
+                    sp += 1u64
+                }
+                if dl <= best_sq && sp < 64u64 {
+                    stack[sp] = node_left
+                    sp += 1u64
+                }
+            } else {
+                if dl <= best_sq && sp < 63u64 {
+                    stack[sp] = node_left
+                    sp += 1u64
+                }
+                if dr <= best_sq && sp < 64u64 {
+                    stack[sp] = node_right
+                    sp += 1u64
+                }
+            }
+        }
+    }
+    return best
+}
+
+pub fn SurfaceTree.raycast(
+    t: SurfaceTree,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32
+) -> Option<RayHit> {
+    let d = normalize(dir)
+    if d == [0.0f32, 0.0f32, 0.0f32] || max_dist <= 0.0f32 || !std.f32.is_finite(max_dist) {
+        return .None
+    }
+    let inv: [f32; 3] = [
+        if std.f32.abs(d[0]) > 1.0e-12f32 { 1.0f32 / d[0] } else { std.f32.INFINITY },
+        if std.f32.abs(d[1]) > 1.0e-12f32 { 1.0f32 / d[1] } else { std.f32.INFINITY },
+        if std.f32.abs(d[2]) > 1.0e-12f32 { 1.0f32 / d[2] } else { std.f32.INFINITY },
+    ]
+    let best_t = max_dist
+    let best: Option<RayHit> = .None
+    let stack: [u32; 64] = [0u32; 64]
+    let sp = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni = stack[sp]
+        let node_min = t.nodes[ni.to_u64()].min
+        let node_max = t.nodes[ni.to_u64()].max
+        let node_left = t.nodes[ni.to_u64()].left
+        let node_right = t.nodes[ni.to_u64()].right
+        let node_start = t.nodes[ni.to_u64()].start
+        let node_end = t.nodes[ni.to_u64()].end
+        if mnb_ray_box(origin, inv, node_min, node_max, best_t) is .None {
+            continue
+        }
+        if node_left == std.u32.MAX {
+            let k = node_start.to_u64()
+            let kend = node_end.to_u64()
+            while k < kend {
+                let ti = t.order[k]
+                let tri = t.tris[ti.to_u64()]
+                let v0 = t.positions[tri[0].to_u64()]
+                let v1 = t.positions[tri[1].to_u64()]
+                let v2 = t.positions[tri[2].to_u64()]
+                if mnb_ray_tri(origin, d, v0, v1, v2) is .Some(hit) {
+                    let tt = hit.0
+                    let u = hit.1
+                    let v = hit.2
+                    if tt >= 0.0f32 && tt < best_t {
+                        best_t = tt
+                        let n = normalize(cross(sub(v1, v0), sub(v2, v0)))
+                        best = .Some(RayHit {
+                            position: add(origin, scale(d, tt))
+                            normal: n
+                            distance: tt
+                            tri: ti.to_u64()
+                            bary: [1.0f32 - u - v, u, v]
+                        })
+                    }
+                }
+                k += 1u64
+            }
+        } else {
+            let l_min = t.nodes[node_left.to_u64()].min
+            let l_max = t.nodes[node_left.to_u64()].max
+            let r_min = t.nodes[node_right.to_u64()].min
+            let r_max = t.nodes[node_right.to_u64()].max
+            let tl = mnb_ray_box(origin, inv, l_min, l_max, best_t)
+            let tr = mnb_ray_box(origin, inv, r_min, r_max, best_t)
+            match (tl, tr) {
+                (.Some(a), .Some(b)) => {
+                    if a <= b {
+                        if sp < 63u64 {
+                            stack[sp] = node_right
+                            sp += 1u64
+                        }
+                        if sp < 64u64 {
+                            stack[sp] = node_left
+                            sp += 1u64
+                        }
+                    } else {
+                        if sp < 63u64 {
+                            stack[sp] = node_left
+                            sp += 1u64
+                        }
+                        if sp < 64u64 {
+                            stack[sp] = node_right
+                            sp += 1u64
+                        }
+                    }
+                }
+                (.Some(_), .None) => {
+                    if sp < 64u64 {
+                        stack[sp] = node_left
+                        sp += 1u64
+                    }
+                }
+                (.None, .Some(_)) => {
+                    if sp < 64u64 {
+                        stack[sp] = node_right
+                        sp += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return best
+}
+
+priv fn SurfaceTree.count_hits(t: SurfaceTree, origin: [f32; 3], d: [f32; 3]) -> u32 {
+    let inv: [f32; 3] = [1.0f32 / d[0], 1.0f32 / d[1], 1.0f32 / d[2]]
+    let hits = 0u32
+    let stack: [u32; 64] = [0u32; 64]
+    let sp = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni = stack[sp]
+        let node_min = t.nodes[ni.to_u64()].min
+        let node_max = t.nodes[ni.to_u64()].max
+        let node_left = t.nodes[ni.to_u64()].left
+        let node_right = t.nodes[ni.to_u64()].right
+        let node_start = t.nodes[ni.to_u64()].start
+        let node_end = t.nodes[ni.to_u64()].end
+        if mnb_ray_box(origin, inv, node_min, node_max, std.f32.INFINITY) is .None {
+            continue
+        }
+        if node_left == std.u32.MAX {
+            let k = node_start.to_u64()
+            let kend = node_end.to_u64()
+            while k < kend {
+                let ti = t.order[k]
+                let tri = t.tris[ti.to_u64()]
+                let v0 = t.positions[tri[0].to_u64()]
+                let v1 = t.positions[tri[1].to_u64()]
+                let v2 = t.positions[tri[2].to_u64()]
+                if mnb_ray_tri(origin, d, v0, v1, v2) is .Some(hit) {
+                    if hit.0 > 0.0f32 {
+                        hits += 1u32
+                    }
+                }
+                k += 1u64
+            }
+        } else {
+            if sp < 63u64 {
+                stack[sp] = node_right
+                sp += 1u64
+            }
+            if sp < 64u64 {
+                stack[sp] = node_left
+                sp += 1u64
+            }
+        }
+    }
+    return hits
+}
+
+pub fn SurfaceTree.is_inside(t: SurfaceTree, p: [f32; 3]) -> bool {
+    let root_min = t.nodes[0u64].min
+    let root_max = t.nodes[0u64].max
+    if p[0] < root_min[0] || p[0] > root_max[0]
+        || p[1] < root_min[1] || p[1] > root_max[1]
+        || p[2] < root_min[2] || p[2] > root_max[2]
+    {
+        return false
+    }
+    let inside_votes = 0u32
+    let di = 0u64
+    while di < 3u64 {
+        let d = mnb_INSIDE_DIRS[di]
+        if t.count_hits(p, d) & 1u32 == 1u32 {
+            inside_votes += 1u32
+        }
+        di += 1u64
+    }
+    return inside_votes >= 2u32
+}
+
+priv fn mnb_ray_box(
+    origin: [f32; 3],
+    inv_dir: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+    max_t: f32
+) -> Option<f32> {
+    let tmin = 0.0f32
+    let tmax = max_t
+    let i = 0u64
+    while i < 3u64 {
+        if !std.f32.is_finite(inv_dir[i]) {
+            if origin[i] < min[i] || origin[i] > max[i] {
+                return .None
+            }
+            i += 1u64
+            continue
+        }
+        let t1 = (min[i] - origin[i]) * inv_dir[i]
+        let t2 = (max[i] - origin[i]) * inv_dir[i]
+        let lo = t1
+        let hi = t2
+        if t1 > t2 {
+            lo = t2
+            hi = t1
+        }
+        tmin = std.f32.max(tmin, lo)
+        tmax = std.f32.min(tmax, hi)
+        if tmax < tmin {
+            return .None
+        }
+        i += 1u64
+    }
+    return .Some(tmin)
+}
+
+priv fn mnb_ray_tri(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3]
+) -> Option<(f32, f32, f32)> {
+    let e1 = sub(v1, v0)
+    let e2 = sub(v2, v0)
+    let h = cross(dir, e2)
+    let a = dot(e1, h)
+    if std.f32.abs(a) < 1.0e-12f32 {
+        return .None
+    }
+    let f = 1.0f32 / a
+    let s = sub(origin, v0)
+    let u = f * dot(s, h)
+    if !(u >= 0.0f32 && u <= 1.0f32) {
+        return .None
+    }
+    let q = cross(s, e1)
+    let v = f * dot(dir, q)
+    if v < 0.0f32 || u + v > 1.0f32 {
+        return .None
+    }
+    let t = f * dot(e2, q)
+    return .Some((t, u, v))
+}
+
+priv fn mnb_closest_on_tri(
+    p: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    v3: [f32; 3]
+) -> ([f32; 3], [f32; 3]) {
+    let ab = sub(v2, v1)
+    let ac = sub(v3, v1)
+    let ap = sub(p, v1)
+    let d1 = dot(ab, ap)
+    let d2 = dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (v1, [1.0f32, 0.0f32, 0.0f32])
+    }
+    let bp = sub(p, v2)
+    let d3 = dot(ab, bp)
+    let d4 = dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (v2, [0.0f32, 1.0f32, 0.0f32])
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let ab_squared = d1 - d3
+        if ab_squared == 0.0f32 {
+            return (v1, [1.0f32, 0.0f32, 0.0f32])
+        }
+        let v = d1 / ab_squared
+        return (add(v1, scale(ab, v)), [1.0f32 - v, v, 0.0f32])
+    }
+    let cp = sub(p, v3)
+    let d5 = dot(ab, cp)
+    let d6 = dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (v3, [0.0f32, 0.0f32, 1.0f32])
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let ac_squared = d2 - d6
+        if ac_squared == 0.0f32 {
+            return (v1, [1.0f32, 0.0f32, 0.0f32])
+        }
+        let w = d2 / ac_squared
+        return (add(v1, scale(ac, w)), [1.0f32 - w, 0.0f32, w])
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let bc_squared = (d4 - d3) + (d5 - d6)
+        if bc_squared == 0.0f32 {
+            return (v2, [0.0f32, 1.0f32, 0.0f32])
+        }
+        let w = (d4 - d3) / bc_squared
+        return (add(v2, scale(sub(v3, v2), w)), [0.0f32, 1.0f32 - w, w])
+    }
+    let denom = 1.0f32 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    return (
+        add(add(v1, scale(ab, v)), scale(ac, w)),
+        [1.0f32 - v - w, v, w],
+    )
+}
+
+priv fn mnb_tri_signed_area(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], i: u64, j: u64) -> f32 {
+    return 0.5f32 * ((v1[i] - v2[i]) * (v2[j] - v3[j]) + (v1[j] - v2[j]) * (v3[i] - v2[i]))
+}
+
+priv fn mnb_interp_weights_tri(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], co: [f32; 3]) -> [f32; 3] {
+    let n = cross(sub(v2, v1), sub(v3, v1))
+    let ax = std.f32.abs(n[0])
+    let ay = std.f32.abs(n[1])
+    let az = std.f32.abs(n[2])
+    let i = 0u64
+    let j = 1u64
+    if az >= ax && az >= ay {
+        i = 0u64
+        j = 1u64
+    } else if ay >= ax && ay >= az {
+        i = 0u64
+        j = 2u64
+    } else {
+        i = 1u64
+        j = 2u64
+    }
+    let w: [f32; 3] = [
+        mnb_tri_signed_area(v2, v3, co, i, j),
+        mnb_tri_signed_area(v3, v1, co, i, j),
+        mnb_tri_signed_area(v1, v2, co, i, j),
+    ]
+    let wtot = w[0] + w[1] + w[2]
+    if wtot != 0.0f32 {
+        let inv = 1.0f32 / wtot
+        w[0] *= inv
+        w[1] *= inv
+        w[2] *= inv
+        if std.f32.is_finite(w[0]) && std.f32.is_finite(w[1]) && std.f32.is_finite(w[2]) {
+            return w
+        }
+    }
+    return [1.0f32 / 3.0f32, 1.0f32 / 3.0f32, 1.0f32 / 3.0f32]
+}
+
+pub fn uv_sphere(radius: f32, segments: u64, rings: u64) -> Geo {
+    let verts_num = segments * (rings - 1u64) + 2u64
+    let delta_theta = (ba_core.PI_F64 / rings.to_f64()).to_f32()
+    let delta_phi = (2.0f64 * ba_core.PI_F64 / segments.to_f64()).to_f32()
+    let cosines = Vec.filled<f32>(segments + 1u64, 0.0f32)
+    let sines = Vec.filled<f32>(segments + 1u64, 0.0f32)
+    let segment = 1u64
+    while segment <= segments {
+        let phi = segment.to_f32() * delta_phi
+        cosines[segment] = std.f32.cos(phi)
+        sines[segment] = std.f32.sin(phi)
+        segment += 1u64
+    }
+    let positions = Vec.filled<[f32; 3]>(verts_num, [0.0f32, 0.0f32, 0.0f32])
+    positions[0u64] = [0.0f32, 0.0f32, radius]
+    let vert_index = 1u64
+    let ring = 1u64
+    while ring < rings {
+        let theta = ring.to_f32() * delta_theta
+        let sin_theta = std.f32.sin(theta)
+        let z = std.f32.cos(theta)
+        let seg = 1u64
+        while seg <= segments {
+            let x = sin_theta * cosines[seg]
+            let y = sin_theta * sines[seg]
+            positions[vert_index] = [x * radius, y * radius, z * radius]
+            vert_index += 1u64
+            seg += 1u64
+        }
+        ring += 1u64
+    }
+    positions[verts_num - 1u64] = [0.0f32, 0.0f32, -radius]
+    let edges = Vec.with_capacity<[i32; 2]>(segments * (rings * 2u64 - 1u64))
+    let seg0 = 0u64
+    while seg0 < segments {
+        edges.push([0i32, 1i32 + seg0.to_i32()])
+        seg0 += 1u64
+    }
+    let ring_vert_start = 1u64
+    let ring0 = 0u64
+    while ring0 < rings - 1u64 {
+        let next_ring_start = ring_vert_start + segments
+        let seg1 = 0u64
+        while seg1 < segments {
+            edges.push([
+                (ring_vert_start + seg1).to_i32(),
+                (ring_vert_start + ((seg1 + 1u64) % segments)).to_i32(),
+            ])
+            seg1 += 1u64
+        }
+        if ring0 < rings - 2u64 {
+            let seg2 = 0u64
+            while seg2 < segments {
+                edges.push([
+                    (ring_vert_start + seg2).to_i32(),
+                    (next_ring_start + seg2).to_i32(),
+                ])
+                seg2 += 1u64
+            }
+        }
+        ring_vert_start += segments
+        ring0 += 1u64
+    }
+    let last_vert = verts_num - 1u64
+    let last_ring_start = last_vert - segments
+    let seg3 = 0u64
+    while seg3 < segments {
+        edges.push([last_vert.to_i32(), (last_ring_start + seg3).to_i32()])
+        seg3 += 1u64
+    }
+    let face_sizes = Vec.with_capacity<u64>(segments * rings)
+    let fs0 = 0u64
+    while fs0 < segments {
+        face_sizes.push(3u64)
+        fs0 += 1u64
+    }
+    let fs1 = 0u64
+    while fs1 < segments * (rings - 2u64) {
+        face_sizes.push(4u64)
+        fs1 += 1u64
+    }
+    let fs2 = 0u64
+    while fs2 < segments {
+        face_sizes.push(3u64)
+        fs2 += 1u64
+    }
+    let face_offsets = Vec.with_capacity<i32>(face_sizes.len() + 1u64)
+    face_offsets.push(0i32)
+    let acc = 0i32
+    let fsi = 0u64
+    while fsi < face_sizes.len() {
+        acc += face_sizes[fsi].to_i32()
+        face_offsets.push(acc)
+        fsi += 1u64
+    }
+    let corner_total = acc.to_u64()
+    let corner_verts = Vec.filled<i32>(corner_total, 0i32)
+    let corner_edges = Vec.filled<i32>(corner_total, 0i32)
+    let first_ring = 1u64
+    let seg4 = 0u64
+    while seg4 < segments {
+        let loop_start = seg4 * 3u64
+        let sn = mnb_seg_next(seg4, segments)
+        corner_verts[loop_start] = 0i32
+        corner_edges[loop_start] = seg4.to_i32()
+        corner_verts[loop_start + 1u64] = (first_ring + seg4).to_i32()
+        corner_edges[loop_start + 1u64] = (segments + seg4).to_i32()
+        corner_verts[loop_start + 2u64] = (first_ring + sn).to_i32()
+        corner_edges[loop_start + 2u64] = sn.to_i32()
+        seg4 += 1u64
+    }
+    let rings_vert_start = 1u64
+    let rings_edge_start = segments
+    let rings_loop_start = segments * 3u64
+    let ring1 = 1u64
+    while ring1 <= rings - 2u64 {
+        let rvs = rings_vert_start + (ring1 - 1u64) * segments
+        let res = rings_edge_start + (ring1 - 1u64) * segments * 2u64
+        let rls = rings_loop_start + (ring1 - 1u64) * segments * 4u64
+        let next_rvs = rvs + segments
+        let next_res = res + segments * 2u64
+        let vertical = res + segments
+        let seg5 = 0u64
+        while seg5 < segments {
+            let loop_start = rls + seg5 * 4u64
+            let sn = mnb_seg_next(seg5, segments)
+            corner_verts[loop_start] = (rvs + seg5).to_i32()
+            corner_edges[loop_start] = (vertical + seg5).to_i32()
+            corner_verts[loop_start + 1u64] = (next_rvs + seg5).to_i32()
+            corner_edges[loop_start + 1u64] = (next_res + seg5).to_i32()
+            corner_verts[loop_start + 2u64] = (next_rvs + sn).to_i32()
+            corner_edges[loop_start + 2u64] = (vertical + sn).to_i32()
+            corner_verts[loop_start + 3u64] = (rvs + sn).to_i32()
+            corner_edges[loop_start + 3u64] = (res + seg5).to_i32()
+            seg5 += 1u64
+        }
+        ring1 += 1u64
+    }
+    let bottom_loop_start = rings_loop_start + segments * (rings - 2u64) * 4u64
+    let last_edge_ring_start = segments * (rings - 2u64) * 2u64 + segments
+    let bottom_edge_fan_start = last_edge_ring_start + segments
+    let last_index = verts_num - 1u64
+    let last_ring_start2 = last_index - segments
+    let seg6 = 0u64
+    while seg6 < segments {
+        let loop_start = bottom_loop_start + seg6 * 3u64
+        let sn = mnb_seg_next(seg6, segments)
+        corner_verts[loop_start] = last_index.to_i32()
+        corner_edges[loop_start] = (bottom_edge_fan_start + sn).to_i32()
+        corner_verts[loop_start + 1u64] = (last_ring_start2 + sn).to_i32()
+        corner_edges[loop_start + 1u64] = (last_edge_ring_start + seg6).to_i32()
+        corner_verts[loop_start + 2u64] = (last_ring_start2 + seg6).to_i32()
+        corner_edges[loop_start + 2u64] = (bottom_edge_fan_start + seg6).to_i32()
+        seg6 += 1u64
+    }
+    let faces = face_offsets.len() - 1u64
+    let geo: Geo = Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        ..mnb_new_geo()
+    }
+    geo.set_attr("sharp_face", Domain.Face, Data.Bool(Vec.filled<bool>(faces, true)), Storage.Single)
+    return geo
+}

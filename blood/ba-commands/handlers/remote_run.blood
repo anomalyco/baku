@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.remote_run
+
+priv fn rna_str_value(mut e: ba_commands.dom.NativeEngine, path: str) -> Option<str> {
+    let raw: std.json.Value = match e.rna_get_value(path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match raw {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn rna_bool_value(mut e: ba_commands.dom.NativeEngine, path: str) -> Option<bool> {
+    let raw: std.json.Value = match e.rna_get_value(path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match raw {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn rna_i32_value(mut e: ba_commands.dom.NativeEngine, path: str) -> Option<i32> {
+    let raw: std.json.Value = match e.rna_get_value(path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match raw {
+        .Number { value } => match ba_commands.jv.parse_i64_opt(value.text) { .Some(n) => .Some(n.to_i32()), .None => .None },
+        _ => .None,
+    }
+}
+
+priv fn rna_f64_value(mut e: ba_commands.dom.NativeEngine, path: str) -> Option<f64> {
+    let raw: std.json.Value = match e.rna_get_value(path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match raw {
+        .Number { value } => ba_commands.jv.parse_f64_opt(value.text),
+        _ => .None,
+    }
+}
+
+priv fn set_format_value(mut e: ba_commands.dom.NativeEngine, fmt: str) -> Result<(), ba_protocol.CommandError> {
+    if !ba_commands.render.core.allowed_format(fmt) {
+        return .Err(ba_commands.jv.err_blender("Unsupported output format: $fmt"))
+    }
+    match e.rna_set_str("scene.render.image_settings.file_format", fmt) {
+        .Ok(_) => ()
+        .Err(err) => {
+            let msg: str = ba_commands.dom.ShimError.to_str(err)
+            return .Err(ba_commands.jv.err_blender("Could not set output format to $fmt: $msg"))
+        }
+    }
+    return .Ok(())
+}
+
+priv fn qa_summary_from(qa: std.json.Value) -> str {
+    match qa {
+        .Null => return "",
+        .Str { value } => return value.clone(),
+        _ => ()
+    }
+    if ba_commands.jv.str_at(qa, "summary") is .Some(summary) {
+        return summary
+    }
+    if ba_commands.jv.bool_at(qa, "ok") is .Some(ok) {
+        let issues: u64 = match ba_commands.jv.get(qa, "issues") {
+            .Some(.List { items }) => items.len(),
+            _ => 0u64,
+        }
+        if ok && issues == 0u64 {
+            return "ok"
+        }
+        return "ok=${ok} issues=${issues}"
+    }
+    return ""
+}
+
+priv fn reset_worker_session(mut ctx: ba_commands.state.CommandContext) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let defaults: ba_commands.spec_abi.ResetSpec = ba_commands.spec_abi.ResetSpec.default_spec()
+    match ctx.engine.file_reset(defaults.width, defaults.height, defaults.samples, defaults.fps) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let msg: str = ba_commands.dom.ShimError.to_str(e)
+            return .Err(ba_commands.jv.err_blender("Could not reset worker scene: $msg"))
+        }
+    }
+    ctx.state.metal_tile_cap = .None
+    ctx.state.digest_cache = ba_commands.state.DigestCache.new()
+    ctx.state.replica_sync = .None
+    ctx.state.blood_scene = .None
+    ctx.state.loaded_source = .None
+    ctx.state.access = ba_commands.state.SceneAccess.default_access()
+    ctx.state.inputs = ba_commands.render_inputs.Inputs.default_inputs()
+    ctx.state.dirty = false
+    ctx.state.clear_remote_scene()
+    ctx.set_dirty_override(.Some(false))
+    return .Ok(())
+}
+
+/// Execute a remote-run specification locally in the worker's warm session
+/// and stream the sealed scene to `out_scene_path`.
+pub fn execute_remote_run_local(
+    mut ctx: ba_commands.state.CommandContext,
+    spec: ba_farm.RemoteRunSpec,
+    work_dir: str,
+    out_scene_path: str,
+) -> Result<ba_commands.farm_abi.remote_run.RemoteRunResult, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if spec.reset {
+        reset_worker_session(mut ctx)?
+    }
+    let work_cwd: str = if spec.rel_cwd.len() == 0u64 {
+        work_dir.clone()
+    } else {
+        ba_commands.path.join(work_dir, spec.rel_cwd)
+    }
+    let params: std.json.Value = ba_commands.jv.obj()
+    let entry_path: str = if spec.entry.len() == 0u64 {
+        work_dir.clone()
+    } else {
+        ba_commands.path.join(work_dir, spec.entry)
+    }
+    match spec.entry_mode {
+        .Path => {
+            ba_commands.jv.set(mut params, "path", move ba_commands.jv.str_v(entry_path))
+        }
+        .Code => {
+            ba_commands.jv.set(mut params, "code", move ba_commands.jv.str_v(spec.entry))
+        }
+    }
+    let inputs_arr: std.json.Value = ba_commands.jv.arr()
+    for p in spec.inputs {
+        let joined: str = ba_commands.path.join(work_dir, p)
+        ba_commands.jv.push(mut inputs_arr, move ba_commands.jv.str_v(joined))
+    }
+    let args_arr: std.json.Value = ba_commands.jv.arr()
+    for pair in spec.args {
+        let pair_arr: std.json.Value = ba_commands.jv.arr()
+        ba_commands.jv.push(mut pair_arr, move ba_commands.jv.str_v(pair.0))
+        ba_commands.jv.push(mut pair_arr, move ba_commands.jv.str_v(pair.1))
+        ba_commands.jv.push(mut args_arr, move pair_arr)
+    }
+    ba_commands.jv.set(mut params, "cwd", move ba_commands.jv.str_v(work_cwd))
+    ba_commands.jv.set(mut params, "inputs", move inputs_arr)
+    ba_commands.jv.set(mut params, "args", move args_arr)
+    ba_commands.jv.set(mut params, "denoise", move ba_commands.jv.bool_v(spec.denoise))
+    ba_commands.jv.set(mut params, "include_qa", move ba_commands.jv.bool_v(spec.include_qa))
+
+    let res: std.json.Value = ba_commands.handlers.blood.handle(mut ctx, params)?
+
+    let stdout: str = match ba_commands.jv.str_at(res, "stdout") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let artifact_hash: str = match ba_commands.jv.str_at(res, "artifact_hash") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let cache_hit: bool = ba_commands.jv.bool_or(res, "cache_hit", false)
+    let compile_f: f64 = match ba_commands.jv.f64_at(res, "compile_ms") {
+        .Some(x) => if x > 0.0 { x } else { 0.0 },
+        .None => 0.0,
+    }
+    let compile_ms: u64 = compile_f.to_u64()
+    let exec_f: f64 = match ba_commands.jv.f64_at(res, "dlopen_exec_ms") {
+        .Some(x) => if x > 0.0 { x } else { 0.0 },
+        .None => 0.0,
+    }
+    let exec_ms: u64 = exec_f.to_u64()
+    let qa_val: std.json.Value = ba_commands.jv.get_or_null(res, "qa")
+    let qa_summary: str = qa_summary_from(qa_val)
+
+    let started_ns: u64 = std.sys.Clock.now()
+    let meta: ba_farm.RemoteSceneMeta = pack_remote_scene(mut ctx, spec, out_scene_path)?
+    let ended_ns: u64 = std.sys.Clock.now()
+    let pack_ms: u64 = std.u64.saturating_sub(ended_ns, started_ns) / 1_000_000u64
+
+    let pin: ba_farm.RemoteScenePin = ba_farm.RemoteScenePin {
+        manifest_descriptor: Vec.new<u8>(),
+        manifest_sha256: ba_farm.Hash32 { raw: meta.raw_scene_sha256.raw },
+        logical_bytes: std.u64.saturating_add(meta.blend_bytes, meta.sim_bytes),
+        seeder_id: ba_farm.Hash32 { raw: [0u8; 32] },
+        shared_volume: false,
+        volume_id: "",
+        provider: "local",
+        preset: "",
+        meta: meta,
+        input_bytes_uploaded: 0u64,
+        input_cache_hit_bytes: 0u64,
+        cas_new_bytes: 0u64,
+        cas_reused_bytes: 0u64,
+        sim_slices: .None,
+    }
+    let done: ba_commands.farm_abi.remote_run.RemoteRunResult = ba_commands.farm_abi.remote_run.RemoteRunResult.Ok {
+        ok: ba_farm.RemoteRunOk {
+            pin: pin,
+            stdout: stdout,
+            artifact_hash: artifact_hash,
+            cache_hit: cache_hit,
+            compile_ms: compile_ms,
+            exec_ms: exec_ms,
+            pack_ms: pack_ms,
+            qa_summary: qa_summary,
+        },
+    }
+    return .Ok(done)
+}
+
+/// Seal the current worker scene (blend + sim/linked payload) and write it to
+/// `out_scene_path`, returning its metadata and raw SHA-256.
+pub fn pack_remote_scene(
+    mut ctx: ba_commands.state.CommandContext,
+    spec: ba_farm.RemoteRunSpec,
+    out_scene_path: str,
+) -> Result<ba_farm.RemoteSceneMeta, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let original_engine: Option<str> = rna_str_value(mut ctx.engine, "scene.render.engine")
+    let original_format: Option<str> = rna_str_value(mut ctx.engine, "scene.render.image_settings.file_format")
+    let original_film: Option<bool> = rna_bool_value(mut ctx.engine, "scene.render.film_transparent")
+
+    let result: Result<ba_farm.RemoteSceneMeta, ba_protocol.CommandError> = pack_remote_scene_inner(mut ctx, spec, out_scene_path)
+
+    if original_engine is .Some(engine) {
+        let _ = ctx.engine.rna_set_str("scene.render.engine", engine)
+    }
+    if original_format is .Some(format) {
+        let _ = set_format_value(mut ctx.engine, format)
+    }
+    if original_film is .Some(film) {
+        let _ = ctx.engine.rna_set_bool("scene.render.film_transparent", film)
+    }
+    return result
+}
+
+priv fn pack_remote_scene_inner(
+    mut ctx: ba_commands.state.CommandContext,
+    spec: ba_farm.RemoteRunSpec,
+    out_scene_path: str,
+) -> Result<ba_farm.RemoteSceneMeta, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let target_engine: str = match spec.engine {
+        .Some(e) => e.clone(),
+        .None => "CYCLES",
+    }
+    let engine_forced: bool = match spec.engine {
+        .Some(_) => true,
+        .None => false,
+    }
+    let current_engine: Option<str> = rna_str_value(mut ctx.engine, "scene.render.engine")
+    let engine_matches: bool = match current_engine {
+        .Some(cur) => cur == target_engine,
+        .None => false,
+    }
+    if engine_forced || !engine_matches {
+        match ctx.engine.rna_set_str("scene.render.engine", target_engine) {
+            .Ok(_) => ()
+            .Err(e) => {
+                let emsg: str = ba_commands.dom.ShimError.to_str(e)
+                return .Err(ba_commands.jv.err_blender("Could not set render engine to $target_engine: $emsg"))
+            }
+        }
+    }
+    match spec.file_format {
+        .Some(format) => {
+            set_format_value(mut ctx.engine, format)?
+        }
+        .None => ()
+    }
+    match spec.film_transparent {
+        .Some(film) => {
+            match ctx.engine.rna_set_bool("scene.render.film_transparent", film) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    let emsg: str = ba_commands.dom.ShimError.to_str(e)
+                    return .Err(ba_commands.jv.err_blender("Could not set film_transparent: $emsg"))
+                }
+            }
+        }
+        .None => ()
+    }
+
+    let frames: Vec<i32> = if spec.frames.len() > 0u64 {
+        spec.frames.clone()
+    } else {
+        let start: i32 = match rna_i32_value(mut ctx.engine, "scene.frame_start") {
+            .Some(v) => v,
+            .None => 1,
+        }
+        let end: i32 = match rna_i32_value(mut ctx.engine, "scene.frame_end") {
+            .Some(v) => v,
+            .None => 250,
+        }
+        let out: Vec<i32> = Vec.new<i32>()
+        if end >= start {
+            let cur: i32 = start
+            loop {
+                out.push(cur)
+                if cur == end {
+                    break
+                }
+                cur += 1
+            }
+        } else {
+            out.push(ctx.engine.frame())
+        }
+        out
+    }
+
+    ba_commands.handlers.source.refuse_unplayable_sims(ctx.engine)?
+    for fr in frames.view_of() {
+        ba_commands.render.frame.ensure_live_sim_frame(mut ctx, fr)?
+    }
+    match ba_commands.handlers.blood.persist_sim_sources(mut ctx.engine, mut ctx.state) { .Ok(_) => {}, .Err(msg) => { return .Err(ba_commands.jv.err_state(msg)) } }
+
+    let required_extensions: Vec<ba_farm.ExtRequirement> = if spec.bake_actors {
+        Vec.new<ba_farm.ExtRequirement>()
+    } else {
+        Vec.new<ba_farm.ExtRequirement>()
+    }
+    let warnings: Vec<str> = ba_commands.render_export.metal_texture_warnings(ctx.engine)
+    let shader_warnings: Vec<str> = ba_commands.render.core.collect_shader_warnings(mut ctx.engine)
+    for w in shader_warnings {
+        warnings.push(w.clone())
+    }
+
+    let bundle_raw: Vec<u8> = match ba_commands.render_export.seal_detailed(
+        ctx.engine,
+        ctx.state.scratch_dir,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let reason: str = err.message.clone()
+            let detail: Option<str> = ba_commands.render_export.policy.ExportError.local_detail(err)
+            let warning: str = ba_commands.render_plan.export_warning_detail(reason, detail)
+            let details: std.json.Value = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "reason", move ba_commands.jv.str_v(reason))
+            if detail is .Some(d) {
+                ba_commands.jv.set(mut details, "detail", move ba_commands.jv.str_v(d))
+            }
+            let msg: str = "Could not seal scene for remote execution ($reason): $warning"
+            let err_out = ba_commands.jv.err_state(msg)
+            let err_out = err_out.with_hint("Resolve the ineligible scene dependency before sealing a remote scene.")
+            return .Err(err_out.with_details(details))
+        }
+    }
+
+    let total_len: u64 = bundle_raw.len()
+    let unlinked_len: u64 = match ba_commands.farm_abi.linked_parse(bundle_raw.view_of()) {
+        .Ok(.Some(index)) => {
+            if index.scene_len < total_len {
+                index.scene_len
+            } else {
+                total_len
+            }
+        }
+        .Ok(.None) => total_len,
+        .Err(_) => total_len,
+    }
+    let blend_bytes: u64 = unlinked_len
+    let has_sim_index: bool = match ba_commands.farm_abi.sim_bundle.SimIndex.parse_from_scene(
+        bundle_raw.view_of()[0..unlinked_len],
+    ) {
+        .Ok(.Some(pair)) => !ba_commands.farm_abi.sim_bundle.SimIndex.is_empty(pair.0),
+        _ => false,
+    }
+    let has_sim_bundle: bool = total_len > unlinked_len || has_sim_index
+    let sim_bytes: u64 = if has_sim_bundle {
+        std.u64.saturating_sub(total_len, blend_bytes)
+    } else {
+        0u64
+    }
+    let raw_scene_sha256: [u8; 32] = ba_commands.jv.sha256_bytes(bundle_raw.view_of())
+    let raw_scene_len: u64 = total_len
+
+    ba_commands.path.ensure_parent(out_scene_path)?
+    match ba_commands.path.write_bytes(out_scene_path, bundle_raw.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(ba_commands.jv.err_io("Could not write sealed scene", out_scene_path, e)),
+    }
+
+    let width: u32 = match spec.width {
+        .Some(w) => w,
+        .None => match rna_i32_value(mut ctx.engine, "scene.render.resolution_x") {
+            .Some(v) => if v >= 0 { v.to_u32() } else { 1920u32 },
+            .None => 1920u32,
+        },
+    }
+    let height: u32 = match spec.height {
+        .Some(h) => h,
+        .None => match rna_i32_value(mut ctx.engine, "scene.render.resolution_y") {
+            .Some(v) => if v >= 0 { v.to_u32() } else { 1080u32 },
+            .None => 1080u32,
+        },
+    }
+    let width_set: bool = match spec.width {
+        .Some(_) => true,
+        .None => false,
+    }
+    let height_set: bool = match spec.height {
+        .Some(_) => true,
+        .None => false,
+    }
+    let percentage: u32 = if width_set || height_set {
+        100u32
+    } else {
+        match rna_i32_value(mut ctx.engine, "scene.render.resolution_percentage") {
+            .Some(v) => if v >= 0 { v.to_u32() } else { 100u32 },
+            .None => 100u32,
+        }
+    }
+    let samples_base: u32 = match spec.samples {
+        .Some(s) => s,
+        .None => match rna_i32_value(mut ctx.engine, "scene.cycles.samples") {
+            .Some(v) => if v >= 0 { v.to_u32() } else { 1u32 },
+            .None => 1u32,
+        },
+    }
+    let samples: u32 = if samples_base < 1u32 {
+        1u32
+    } else {
+        samples_base
+    }
+    let device: ba_farm.Device = match ba_commands.farm_abi.device_from_backend(ctx.engine.cycles_device_active) {
+        .Some(d) => d,
+        .None => ba_farm.Device.Cpu,
+    }
+    let frame_start: i32 = match rna_i32_value(mut ctx.engine, "scene.frame_start") {
+        .Some(v) => v,
+        .None => 1,
+    }
+    let frame_end: i32 = match rna_i32_value(mut ctx.engine, "scene.frame_end") {
+        .Some(v) => v,
+        .None => 250,
+    }
+    let fps_num_i: i32 = match rna_i32_value(mut ctx.engine, "scene.render.fps") {
+        .Some(v) => if v < 1 { 1 } else { v },
+        .None => 24,
+    }
+    let fps_num: f32 = fps_num_i.to_f32()
+    let fps_base_f: f64 = match rna_f64_value(mut ctx.engine, "scene.render.fps_base") {
+        .Some(v) => if v < 1.0e-3 { 1.0e-3 } else { v },
+        .None => 1.0,
+    }
+    let fps_base: f32 = fps_base_f.to_f32()
+    let fps_calc: f32 = fps_num / fps_base
+    let fps: f32 = if !std.f64.is_finite(fps_calc.to_f64()) || fps_calc <= 0.0 {
+        24.0f32
+    } else {
+        fps_calc
+    }
+    let engine: str = match rna_str_value(mut ctx.engine, "scene.render.engine") {
+        .Some(e) => e,
+        .None => target_engine.clone(),
+    }
+    let file_format: str = match rna_str_value(mut ctx.engine, "scene.render.image_settings.file_format") {
+        .Some(v) => v,
+        .None => "PNG",
+    }
+    let color_mode: str = match rna_str_value(mut ctx.engine, "scene.render.image_settings.color_mode") {
+        .Some(v) => v,
+        .None => "RGB",
+    }
+    let color_depth: str = match rna_str_value(mut ctx.engine, "scene.render.image_settings.color_depth") {
+        .Some(v) => v,
+        .None => "8",
+    }
+    let film_transparent: bool = match rna_bool_value(mut ctx.engine, "scene.render.film_transparent") {
+        .Some(v) => v,
+        .None => false,
+    }
+
+    return .Ok(ba_farm.RemoteSceneMeta {
+        width: width,
+        height: height,
+        percentage: percentage,
+        samples: samples,
+        device: device,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        fps: fps,
+        engine: engine,
+        file_format: file_format,
+        color_mode: color_mode,
+        color_depth: color_depth,
+        film_transparent: film_transparent,
+        packed_frames: frames,
+        has_sim_bundle: has_sim_bundle,
+        sim_bytes: sim_bytes,
+        blend_bytes: blend_bytes,
+        raw_scene_len: raw_scene_len,
+        raw_scene_sha256: ba_farm.Hash32 { raw: raw_scene_sha256 },
+        has_ext_envelope: false,
+        required_extensions: required_extensions,
+        warnings: warnings,
+    })
+}

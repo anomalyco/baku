@@ -1,0 +1,129 @@
+namespace ba_rigid_gpu
+
+// Shared rigid-body solver records, defaults, and result types for the
+// pure-Blood GPU solver. Positions are metres; quaternions are xyzw.
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+    pub gpu_unavailable: bool = false
+}
+
+pub fn err(msg: str) -> Error {
+    Error { message: msg.clone(), gpu_unavailable: false }
+}
+
+pub fn err_no_gpu(msg: str) -> Error {
+    Error { message: msg.clone(), gpu_unavailable: true }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub fn Pose.identity() -> Pose {
+    Pose { position: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+@derive(Eq)
+pub enum Shape {
+    Sphere { radius: f32 }
+    Box { half: [f32; 3] }
+    Capsule { radius: f32, half_segment: f32 }
+    Hull { vertices: Vec<[f32; 3]>, faces: Vec<[u32; 3]> }
+    Mesh { vertices: Vec<[f32; 3]>, faces: Vec<[u32; 3]> }
+}
+
+impl std.Show for Shape {
+    fn show(s: Shape, mut out: str) {
+        let _ = s
+        out.push("Shape")
+    }
+}
+
+@derive(Eq, Show)
+pub struct Body {
+    pub shape: Shape
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub mass: f32
+    pub friction: f32
+    pub restitution: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub keyframes: Vec<Pose>
+}
+
+pub fn Body.new(move shape: Shape, position: [f32; 3], mass: f32) -> Body {
+    Body {
+        shape: move shape,
+        position: position,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+        mass: mass,
+        friction: 0.5f32,
+        restitution: 0.0f32,
+        linear_damping: 0.0f32,
+        angular_damping: 0.0f32,
+        keyframes: Vec.new<Pose>(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub frames: u32
+    pub fps: f32
+    pub gravity: [f32; 3]
+    pub substeps: u32
+    pub iterations: u32
+    pub budget_bytes: u64
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        frames: 120u32,
+        fps: 24.0f32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        substeps: 6u32,
+        iterations: 4u32,
+        budget_bytes: 1073741824u64,
+    }
+}
+
+pub struct KernelCache {
+    pub clear_sig: Option<graphics.dispatch.Kernel>
+    pub predict_sig: Option<graphics.dispatch.Kernel>
+    pub gather_prim_sig: Option<graphics.dispatch.Kernel>
+    pub gather_full_sig: Option<graphics.dispatch.Kernel>
+    pub project_sig: Option<graphics.dispatch.Kernel>
+    pub record_sig: Option<graphics.dispatch.Kernel>
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    KernelCache {
+        clear_sig: Option<graphics.dispatch.Kernel>.None,
+        predict_sig: Option<graphics.dispatch.Kernel>.None,
+        gather_prim_sig: Option<graphics.dispatch.Kernel>.None,
+        gather_full_sig: Option<graphics.dispatch.Kernel>.None,
+        project_sig: Option<graphics.dispatch.Kernel>.None,
+        record_sig: Option<graphics.dispatch.Kernel>.None,
+    }
+}
+
+pub struct SolveResult {
+    pub frames: u64
+    pub bodies: u64
+    pub poses: Vec<Pose>
+    pub timing_report: Option<str>
+}
+
+pub fn SolveResult.at(r: SolveResult, frame: u64, body: u64) -> Pose {
+    r.poses[frame * r.bodies + body]
+}
+
+pub const RIGID_PARAM_WORDS: u32 = 16u32

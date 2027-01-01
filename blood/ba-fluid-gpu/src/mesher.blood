@@ -1,0 +1,2405 @@
+namespace ba_fluid_gpu.mesher
+
+// GPU surface extraction: anisotropic PCA splatting, narrow-band SDF smoothing,
+// sparse half-pitch pages, indexed Marching Cubes, constrained Taubin filtering,
+// opt-in cavity culling/simplification, and polydisperse Villermaux droplets.
+//
+// The mesher records the full pipeline into CmdBatch submissions over the shared
+// ba_fluid_gpu kernel registry. Every workgroup dispatch uses the fixed 65535-row
+// flat id convention (ba_fluid_gpu.dispatch_1d) and inline pr_params UBOs.
+
+priv const WORKGROUP_SIZE: u32 = 128u32
+priv const VERTEX_STRIDE: u64 = 32u64
+priv const DROP_STRIDE: u64 = 36u64
+priv const INDEX_STRIDE: u64 = 4u64
+priv const PARTICLE_STRIDE: u64 = 80u64
+priv const COUNTERS_BYTES: u64 = 32u64
+priv const SUMMARY_BYTES: u64 = 68u64
+priv const DISPATCH_ARGS_BYTES: u64 = 16u64
+priv const TRI_TABLE_ENTRIES: u64 = 4096u64
+priv const SDF_FIXED_STRIDE: u64 = 16u64
+priv const VOLUME_BYTES: u64 = (512u64 + 9u64) * 4u64
+priv const SDF_SCALAR_STRIDE: u64 = 4u64
+priv const SURF_VEL_STRIDE: u64 = 16u64
+priv const ACTIVE_CELL_STRIDE: u64 = 8u64
+priv const COUNTER_ACTIVE_OVERFLOW: u32 = 1u32
+priv const COUNTER_VERTEX_OVERFLOW: u32 = 2u32
+priv const COUNTER_TRIANGLE_OVERFLOW: u32 = 4u32
+priv const COUNTER_PAGE_OVERFLOW: u32 = 8u32
+
+priv const PAGE: u64 = 512u64
+priv const SAMPLE_BYTES: u64 = SDF_FIXED_STRIDE + 2u64 * SDF_SCALAR_STRIDE + SURF_VEL_STRIDE
+priv const PAGE_BYTES: u64 = PAGE * SAMPLE_BYTES + 4u64
+priv const DROP_WINDOW: u64 = 4096u64
+priv const INITIAL_PAGES: u32 = 256u32
+priv const SURFACE_PARAMS_BYTES: u64 = 80u64
+
+priv const FOUR_THIRDS_PI_F64: f64 = 4.18879020478639098462f64
+
+@derive(Copy)
+priv struct DropRecord {
+    pub pos: [f32; 4]
+    pub velocity: [f32; 4]
+    pub id: u32
+}
+
+priv struct Drop {
+    pub centre: [f64; 3]
+    pub volume: f64
+    pub mass: f64
+    pub momentum: [f64; 3]
+    pub radius: f32
+    pub id: u32
+}
+
+@derive(Copy)
+priv struct Bounds {
+    pub lo: [f32; 3]
+    pub hi: [f32; 3]
+}
+
+priv struct DropletWall {
+    pub shape: ba_fluid_gpu.collider.ColliderShape
+    pub pose: ba_fluid_gpu.collider.ColliderPose
+    pub centre: [f32; 3]
+    pub half: [f32; 3]
+}
+
+@derive(Copy)
+priv struct RawSummary {
+    pub counters: ba_fluid_gpu.GpuCounters
+    pub rest_volume: f64
+    pub support: [f32; 6]
+}
+
+@derive(Copy)
+priv struct GpuRunSummary {
+    pub rest_volume: f64
+    pub support: [f32; 6]
+    pub active_cells: u32
+    pub drop_count: u64
+    pub vertex_count: u64
+    pub triangle_count: u64
+    pub vertex_overflow: bool
+    pub triangle_overflow: bool
+}
+
+priv struct DropletBuildResult {
+    pub droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet>
+    pub mist_volume_m3: f64
+    pub mist_mass_kg: f64
+    pub squeezed_volume_m3: f64
+}
+
+/// GPU-resident mesher outputs (zero disk bake / ExternalLease / blood-cycles).
+pub struct MesherVramOutputs {
+    pub vertices: ba_fluid_gpu.GpuBuf
+    pub indices: ba_fluid_gpu.GpuBuf
+    pub counters: ba_fluid_gpu.GpuBuf
+    pub sdf: ba_fluid_gpu.GpuBuf
+    pub surf_vel: ba_fluid_gpu.GpuBuf
+    pub vertex_count: u32
+    pub triangle_count: u32
+    pub active_cells: u32
+    pub vertex_stride_bytes: u64
+    pub surface_dx: f32
+    pub surface_scale: u32
+    pub vertex_overflow: bool
+    pub triangle_overflow: bool
+    pub drop_count: u64 = 0u64
+    pub drop_byte_offset: u64 = 0u64
+    pub drop_stride_bytes: u64 = 36u64
+    pub drop_overflow: bool = false
+}
+
+/// GPU Marching Cubes surface extractor bound to one DomainConfig.
+pub struct GpuMesher {
+    pub config: ba_fluid_gpu.config.DomainConfig
+    pub nx: u32
+    pub ny: u32
+    pub nz: u32
+    pub dx: f32
+    pub cells: u64
+    pub active_capacity: u64
+    pub max_vertices: u64
+    pub max_triangles: u64
+    pub no_solids: ba_fluid_gpu.GpuBuf
+    pub volume: ba_fluid_gpu.GpuBuf
+    pub sdf_fixed: ba_fluid_gpu.GpuBuf
+    pub sdf_a: ba_fluid_gpu.GpuBuf
+    pub sdf_b: ba_fluid_gpu.GpuBuf
+    pub surf_vel: ba_fluid_gpu.GpuBuf
+    pub tri_table: ba_fluid_gpu.GpuBuf
+    pub active_cells: ba_fluid_gpu.GpuBuf
+    pub out_vertices: ba_fluid_gpu.GpuBuf
+    pub out_indices: ba_fluid_gpu.GpuBuf
+    pub counters: ba_fluid_gpu.GpuBuf
+    pub mc_dispatch_args: ba_fluid_gpu.GpuBuf
+    pub band: [u32; 4]
+    pub page_limit: u32
+    pub reserved_bytes: u64
+    pub surface_fallback: Option<ba_fluid_gpu.config.SurfaceFallback>
+    pub reuse_field: bool
+    pub scope: str
+    pub staging_bytes: u64 = 0u64
+    pub last_vertex_count: u32 = 0u32
+    pub last_triangle_count: u32 = 0u32
+    pub last_active_cells: u32 = 0u32
+    pub last_vertex_overflow: bool = false
+    pub last_triangle_overflow: bool = false
+    pub last_drop_count: u64 = 0u64
+    pub last_drop_overflow: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Checked size helpers
+// ---------------------------------------------------------------------------
+
+priv fn size_mul(a: u64, b: u64, what: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    std.u64.checked_mul(a, b) catch {
+        _ => fail ba_fluid_gpu.err_config("mesher $what byte size overflows u64")
+    }
+}
+
+priv fn size_add(a: u64, b: u64, what: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    std.u64.checked_add(a, b) catch {
+        _ => fail ba_fluid_gpu.err_config("mesher $what byte size overflows u64")
+    }
+}
+
+priv fn elapsed_ms(start_ns: u64) -> f64 {
+    let now = std.perf.now_ns()
+    if now >= start_ns {
+        (now - start_ns).to_f64() / 1000000.0f64
+    } else {
+        0.0f64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surface page pool / fallback sizing (mesher/pages.rs + config.rs)
+// ---------------------------------------------------------------------------
+
+priv fn cfg_virtual_pages(cfg: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    let total = 1u64
+    let axis = 0u64
+    while axis < 3u64 {
+        let n = cfg.resolution[axis]
+        let tiles = ba_fluid_gpu.div_ceil_u32(n, 4u32).to_u64()
+        total = total.saturating_mul(tiles)
+        axis += 1u64
+    }
+    total
+}
+
+priv fn cfg_surface_pages(cfg: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    let total = cfg_virtual_pages(cfg)
+    let by_slots = ba_fluid_gpu.div_ceil_u64(cfg.liquid.max_particles.to_u64(), 16u64)
+    let slots = ba_fluid_gpu.max_u64(by_slots, 2048u64)
+    ba_fluid_gpu.min_u64(total, slots)
+}
+
+priv fn cfg_page_header_bytes(cfg: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    let tiles = cfg_virtual_pages(cfg)
+    let pages = cfg_surface_pages(cfg)
+    tiles.saturating_add(pages).saturating_add(1u64).saturating_mul(4u64)
+}
+
+priv fn cfg_surface_fixed_bytes(cfg: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    let common = PAGE * SAMPLE_BYTES
+        + VOLUME_BYTES
+        + 16u64
+        + TRI_TABLE_ENTRIES * 4u64
+        + COUNTERS_BYTES
+        + DISPATCH_ARGS_BYTES
+        + 2u64 * SURFACE_PARAMS_BYTES
+        + SUMMARY_BYTES
+        + 2u64 * (
+            ba_fluid_gpu.max_u64(cfg.meshing.max_vertices.to_u64(), DROP_WINDOW) * VERTEX_STRIDE
+            + cfg.meshing.max_triangles.to_u64() * 3u64 * INDEX_STRIDE
+        )
+    common.saturating_add(cfg_virtual_pages(cfg).saturating_add(1u64).saturating_mul(4u64))
+}
+
+priv fn cfg_binding_pages(cfg: ba_fluid_gpu.config.DomainConfig, allowed: u64) -> u64 {
+    let start = cfg_virtual_pages(cfg)
+        .saturating_add(1u64)
+        .saturating_mul(4u64)
+        .saturating_add(PAGE * SDF_FIXED_STRIDE)
+    let lim = ba_fluid_gpu.min_u64(allowed, 4294967295u64)
+    lim.saturating_sub(start) / (PAGE * SDF_FIXED_STRIDE + 4u64)
+}
+
+priv fn cfg_v6_surface_bytes(cfg: ba_fluid_gpu.config.DomainConfig, other: u64) -> u64 {
+    let fixed = cfg_surface_fixed_bytes(cfg)
+    let cap_bytes = if cfg.memory_budget.is_auto() {
+        std.u64.MAX
+    } else {
+        cfg.memory_budget.max_vram_bytes
+    }
+    let free = cap_bytes.saturating_sub(other).saturating_sub(fixed)
+    let by_budget = (free.saturating_sub(free / 8u64)) / PAGE_BYTES
+    let planned = ba_fluid_gpu.min_u64(
+        ba_fluid_gpu.min_u64(by_budget, cfg_virtual_pages(cfg)),
+        cfg_binding_pages(cfg, std.u64.MAX),
+    )
+    let pages = if planned < 1u64 { 1u64 } else { planned }
+    fixed.saturating_add(pages.saturating_mul(PAGE_BYTES))
+}
+
+priv fn cfg_mesher_bytes_at(cfg: ba_fluid_gpu.config.DomainConfig, scale: u32) -> u64 {
+    let solver = cfg.clone()
+    solver.meshing.enabled = false
+    let other = solver.estimate_vram_bytes()
+    if !cfg.meshing.enabled || (cfg.mode is .Gas) {
+        return other
+    }
+    if cfg.liquid.v6 && scale == 2u32 {
+        return other.saturating_add(cfg_v6_surface_bytes(cfg, other))
+    }
+    let cells = match cfg.total_cells() {
+        .Some(c) => c
+        .None => std.u64.MAX
+    }
+    let samples = if scale == 2u32 {
+        cfg_surface_pages(cfg).saturating_add(1u64).saturating_mul(512u64)
+    } else {
+        cells
+    }
+    let v = cfg.meshing.max_vertices.to_u64().saturating_mul(32u64)
+    let t = cfg.meshing.max_triangles.to_u64().saturating_mul(12u64)
+    let header = if scale == 2u32 { cfg_page_header_bytes(cfg) } else { 0u64 }
+    other
+        .saturating_add(samples.saturating_mul(48u64))
+        .saturating_add(v.saturating_add(t).saturating_mul(2u64))
+        .saturating_add(header)
+}
+
+priv fn cfg_surface_fallback(
+    cfg: ba_fluid_gpu.config.DomainConfig,
+    binding: u64,
+    buffer: u64,
+) -> Option<ba_fluid_gpu.config.SurfaceFallback> {
+    if cfg.liquid.v6 || cfg.meshing.surface_scale != 2u32 || !cfg.meshing.enabled || (cfg.mode is .Gas) {
+        return .None
+    }
+    let samples = cfg_surface_pages(cfg).saturating_add(1u64).saturating_mul(512u64)
+    let bytes = samples.saturating_mul(16u64).saturating_add(cfg_page_header_bytes(cfg))
+    let limit = ba_fluid_gpu.min_u64(binding, buffer)
+    let total_cells = match cfg.total_cells() {
+        .Some(c) => c
+        .None => return .None
+    }
+    if bytes > limit && total_cells.saturating_mul(16u64) <= limit {
+        let name = if binding <= buffer {
+            "max_storage_buffer_binding_size"
+        } else {
+            "max_buffer_size"
+        }
+        return .Some(.Device { samples: samples, bytes: bytes, name: name.clone(), limit: limit })
+    }
+    if cfg.memory_budget.is_auto() {
+        return .None
+    }
+    let bytes2 = cfg_mesher_bytes_at(cfg, 2u32)
+    let lim2 = cfg.memory_budget.max_vram_bytes
+    if bytes2 > lim2 && cfg_mesher_bytes_at(cfg, 1u32) < bytes2 {
+        return .Some(.Budget { bytes: bytes2, limit: lim2 })
+    }
+    .None
+}
+
+priv fn cfg_page_pool(
+    cfg: ba_fluid_gpu.config.DomainConfig,
+    allowed: u64,
+) -> (u32, u64) fails { ba_fluid_gpu.FluidError } {
+    let solver = cfg.clone()
+    solver.meshing.enabled = false
+    let other = solver.estimate_vram_bytes()
+    let fixed = cfg_surface_fixed_bytes(cfg)
+    let planned = cfg_v6_surface_bytes(cfg, other).saturating_sub(fixed) / PAGE_BYTES
+    let pages = ba_fluid_gpu.min_u64(planned, cfg_binding_pages(cfg, allowed))
+    if pages == 0u64 {
+        let needed = 4u64 * (2u64 + cfg_virtual_pages(cfg)) + 2u64 * PAGE * SDF_FIXED_STRIDE
+        fail ba_fluid_gpu.err_overflow("surface brick table and one live page", needed, allowed)
+    }
+    let peak = fixed.saturating_add(pages.saturating_mul(PAGE_BYTES))
+    let requested = other.saturating_add(peak)
+    let budget = if cfg.memory_budget.is_auto() { std.u64.MAX } else { cfg.memory_budget.max_vram_bytes }
+    if requested > budget {
+        fail ba_fluid_gpu.err_budget(requested, budget, "half-pitch surface brick pool")
+    }
+    (pages.to_u32(), peak)
+}
+
+
+// ---------------------------------------------------------------------------
+// Solid wall helpers for droplet clearance / tight-gap squeeze
+// ---------------------------------------------------------------------------
+
+priv fn wall_half_box(pose: ba_fluid_gpu.collider.ColliderPose, half_extents: [f32; 3]) -> [f32; 3] {
+    let rx = ba_fluid_gpu.q_rotate(pose.rotation, [1.0f32, 0.0f32, 0.0f32])
+    let ry = ba_fluid_gpu.q_rotate(pose.rotation, [0.0f32, 1.0f32, 0.0f32])
+    let rz = ba_fluid_gpu.q_rotate(pose.rotation, [0.0f32, 0.0f32, 1.0f32])
+    let ax = [std.f32.abs(rx[0]), std.f32.abs(rx[1]), std.f32.abs(rx[2])]
+    let ay = [std.f32.abs(ry[0]), std.f32.abs(ry[1]), std.f32.abs(ry[2])]
+    let az = [std.f32.abs(rz[0]), std.f32.abs(rz[1]), std.f32.abs(rz[2])]
+    let sum = ba_fluid_gpu.v3_add(
+        ba_fluid_gpu.v3_add(
+            ba_fluid_gpu.v3_scale(ax, half_extents[0]),
+            ba_fluid_gpu.v3_scale(ay, half_extents[1]),
+        ),
+        ba_fluid_gpu.v3_scale(az, half_extents[2]),
+    )
+    sum
+}
+
+priv fn wall_bounds_for(
+    shape: ba_fluid_gpu.collider.ColliderShape,
+    pose: ba_fluid_gpu.collider.ColliderPose,
+) -> ([f32; 3], [f32; 3]) {
+    let centre = [0.0f32, 0.0f32, 0.0f32]
+    let half = [0.0f32, 0.0f32, 0.0f32]
+    match shape {
+        .Box { center, half_extents } => {
+            centre = pose.world(center)
+            half = wall_half_box(pose, half_extents)
+        }
+        .Sphere { center, radius } => {
+            centre = pose.world(center)
+            half = [radius, radius, radius]
+        }
+        .Cylinder { center, radius, half_height } => {
+            centre = pose.world(center)
+            let h = std.f32.hypot(radius, half_height)
+            half = [h, h, h]
+        }
+        .Capsule { a, b, radius } => {
+            let wa = pose.world(a)
+            let wb = pose.world(b)
+            centre = ba_fluid_gpu.v3_scale(ba_fluid_gpu.v3_add(wa, wb), 0.5f32)
+            let d = ba_fluid_gpu.v3_sub(wa, wb)
+            half = [
+                std.f32.abs(d[0]) * 0.5f32 + radius,
+                std.f32.abs(d[1]) * 0.5f32 + radius,
+                std.f32.abs(d[2]) * 0.5f32 + radius,
+            ]
+        }
+        _ => {
+            centre = [0.0f32, 0.0f32, 0.0f32]
+            half = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        }
+    }
+    (centre, half)
+}
+
+priv fn build_walls(
+    shapes: [ba_fluid_gpu.collider.ColliderShape],
+    poses: [ba_fluid_gpu.collider.ColliderPose],
+) -> Vec<DropletWall> {
+    let out: Vec<DropletWall> = []
+    let n = ba_fluid_gpu.min_u64(shapes.len(), poses.len())
+    let wi = 0u64
+    while wi < n {
+        let stored = shapes[wi].clone()
+        let pose = poses[wi]
+        let (centre, half) = wall_bounds_for(shapes[wi], pose)
+        out.push(DropletWall { shape: stored, pose: pose, centre: centre, half: half })
+        wi += 1u64
+    }
+    move out
+}
+
+priv fn wall_near(w: DropletWall, p: [f32; 3], band: f32) -> bool {
+    let dx = std.f32.abs(p[0] - w.centre[0]) - w.half[0]
+    let dy = std.f32.abs(p[1] - w.centre[1]) - w.half[1]
+    let dz = std.f32.abs(p[2] - w.centre[2]) - w.half[2]
+    std.f32.max(dx, std.f32.max(dy, dz)) < band
+}
+
+// ---------------------------------------------------------------------------
+// Coalescing drops (median-split BVH, fits wall clearance)
+// ---------------------------------------------------------------------------
+
+priv fn bounds_empty() -> Bounds {
+    Bounds {
+        lo: [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY],
+        hi: [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY],
+    }
+}
+
+priv fn bounds_union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        lo: [
+            std.f32.min(a.lo[0], b.lo[0]),
+            std.f32.min(a.lo[1], b.lo[1]),
+            std.f32.min(a.lo[2], b.lo[2]),
+        ],
+        hi: [
+            std.f32.max(a.hi[0], b.hi[0]),
+            std.f32.max(a.hi[1], b.hi[1]),
+            std.f32.max(a.hi[2], b.hi[2]),
+        ],
+    }
+}
+
+priv fn bounds_intersects(a: Bounds, b: Bounds) -> bool {
+    a.lo[0] <= b.hi[0] && b.lo[0] <= a.hi[0]
+        && a.lo[1] <= b.hi[1] && b.lo[1] <= a.hi[1]
+        && a.lo[2] <= b.hi[2] && b.lo[2] <= a.hi[2]
+}
+
+priv fn drop_support(d: Drop) -> f32 {
+    let cx = std.f32.abs(d.centre[0].to_f32())
+    let cy = std.f32.abs(d.centre[1].to_f32())
+    let cz = std.f32.abs(d.centre[2].to_f32())
+    let scale = std.f32.max(d.radius, std.f32.max(cx, std.f32.max(cy, cz)))
+    d.radius + 4.0f32 * std.f32.EPSILON * scale
+}
+
+priv fn drop_bounds(d: Drop) -> Bounds {
+    let p = [d.centre[0].to_f32(), d.centre[1].to_f32(), d.centre[2].to_f32()]
+    let r = drop_support(d)
+    Bounds {
+        lo: [p[0] - r, p[1] - r, p[2] - r],
+        hi: [p[0] + r, p[1] + r, p[2] + r],
+    }
+}
+
+priv fn drop_fit(mut d: Drop, walls: [DropletWall]) {
+    d.radius = std.f64.cbrt(d.volume / FOUR_THIRDS_PI_F64).to_f32()
+    if walls.len() == 0u64 {
+        return
+    }
+    let iter = 0u32
+    while iter < 16u32 {
+        let moved = false
+        let wi = 0u64
+        while wi < walls.len() {
+            let p = [d.centre[0].to_f32(), d.centre[1].to_f32(), d.centre[2].to_f32()]
+            let r = drop_support(d)
+            if wall_near(walls[wi], p, r) {
+                let res = walls[wi].pose.evaluate(walls[wi].shape, p)
+                let n = res.0
+                let dist = res.1
+                if dist < r {
+                    let step = (r - dist) + (r - d.radius)
+                    d.centre[0] += n[0].to_f64() * step.to_f64()
+                    d.centre[1] += n[1].to_f64() * step.to_f64()
+                    d.centre[2] += n[2].to_f64() * step.to_f64()
+                    moved = true
+                }
+            }
+            wi += 1u64
+        }
+        if !moved {
+            return
+        }
+        iter += 1u32
+    }
+}
+
+priv fn drop_less(a: Drop, b: Drop, axis: u32) -> bool {
+    let x = a.centre[axis.to_u64()]
+    let y = b.centre[axis.to_u64()]
+    if x < y {
+        return true
+    }
+    if x > y {
+        return false
+    }
+    a.id < b.id
+}
+
+priv fn swap_drop(mut drops: Vec<Drop>, i: u64, j: u64) {
+    if i == j {
+        return
+    }
+    let a = drops[i].clone()
+    let b = drops[j].clone()
+    let _ = std.mem.replace(mut drops[i], move b)
+    let _ = std.mem.replace(mut drops[j], move a)
+}
+
+priv fn drop_nth_element(mut drops: Vec<Drop>, lo_in: u64, hi_in: u64, nth: u64, axis: u32) {
+    let lo = lo_in
+    let hi = hi_in
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        swap_drop(mut drops, mid, hi - 1u64)
+        let pivot = drops[hi - 1u64].clone()
+        let store = lo
+        let i = lo
+        while i < hi - 1u64 {
+            if drop_less(drops[i].clone(), pivot, axis) {
+                swap_drop(mut drops, i, store)
+                store += 1u64
+            }
+            i += 1u64
+        }
+        swap_drop(mut drops, store, hi - 1u64)
+        if nth == store {
+            return
+        }
+        if nth < store {
+            hi = store
+        } else {
+            lo = store + 1u64
+        }
+    }
+}
+
+priv fn drop_partition(mut drops: Vec<Drop>, lo: u64, hi: u64, axis: u32) {
+    if hi - lo < 2u64 {
+        return
+    }
+    let mid = lo + (hi - lo) / 2u64
+    drop_nth_element(mut drops, lo, hi, mid, axis)
+    let next_axis = (axis + 1u32) % 3u32
+    drop_partition(mut drops, lo, mid, next_axis)
+    drop_partition(mut drops, mid, hi, next_axis)
+}
+
+priv fn bvh_refit(mut tree: Vec<Bounds>, base: u64, n: u64, i: u64, bounds: Bounds) {
+    if n == 1u64 {
+        let bcopy = bounds
+        let _ = std.mem.replace(mut tree[base], move bcopy)
+        return
+    }
+    let mid = n / 2u64
+    if i < mid {
+        bvh_refit(mut tree, base + 1u64, mid, i, bounds)
+    } else {
+        bvh_refit(mut tree, base + 2u64 * mid, n - mid, i - mid, bounds)
+    }
+    let merged = bounds_union(tree[base + 1u64], tree[base + 2u64 * mid])
+    let _ = std.mem.replace(mut tree[base], move merged)
+}
+
+priv fn bvh_contact(
+    tree: [Bounds],
+    tbase: u64,
+    drops: [Drop],
+    dbase: u64,
+    n: u64,
+    p: Drop,
+    bounds: Bounds,
+) -> Option<u64> {
+    if !bounds_intersects(tree[tbase], bounds) {
+        return .None
+    }
+    if n == 1u64 {
+        let q = drops[dbase].clone()
+        let r = drop_support(p) + drop_support(q)
+        let dx = p.centre[0].to_f32() - q.centre[0].to_f32()
+        let dy = p.centre[1].to_f32() - q.centre[1].to_f32()
+        let dz = p.centre[2].to_f32() - q.centre[2].to_f32()
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= r * r {
+            return .Some(dbase)
+        }
+        return .None
+    }
+    let mid = n / 2u64
+    let left = bvh_contact(tree, tbase + 1u64, drops, dbase, mid, p, bounds)
+    if left is .Some(j) {
+        return .Some(j)
+    }
+    bvh_contact(tree, tbase + 2u64 * mid, drops, dbase + mid, n - mid, p, bounds)
+}
+
+priv fn coalesce(records: [DropRecord], walls: [DropletWall]) -> Vec<Drop> {
+    let drops: Vec<Drop> = []
+    let ri = 0u64
+    while ri < records.len() {
+        let r = records[ri]
+        let vol = r.pos[3].to_f64()
+        let mass = r.velocity[3].to_f64()
+        if std.f64.is_finite(vol) && vol > 0.0f64 {
+            let m = if std.f64.is_finite(mass) && mass > 0.0f64 { mass } else { 0.0f64 }
+            drops.push(Drop {
+                centre: [r.pos[0].to_f64(), r.pos[1].to_f64(), r.pos[2].to_f64()],
+                volume: vol,
+                mass: m,
+                momentum: [
+                    r.velocity[0].to_f64() * m,
+                    r.velocity[1].to_f64() * m,
+                    r.velocity[2].to_f64() * m,
+                ],
+                radius: 0.0f32,
+                id: r.id,
+            })
+        }
+        ri += 1u64
+    }
+    let n = drops.len()
+    if n == 0u64 {
+        return move drops
+    }
+    drop_partition(mut drops, 0u64, n, 0u32)
+    let tree = Vec.filled<Bounds>(2u64 * n - 1u64, bounds_empty())
+    let i = 0u64
+    while i < n {
+        let p = drops[i].clone()
+        drop_fit(mut p, walls)
+        let searching = true
+        while searching {
+            let bounds = drop_bounds(p)
+            let hit = bvh_contact(tree.view_of(), 0u64, drops.view_of(), 0u64, n, p, bounds)
+            if hit is .Some(j) {
+                bvh_refit(mut tree, 0u64, n, j, bounds_empty())
+                let q = drops[j].clone()
+                let volume = p.volume + q.volume
+                let frac = q.volume / volume
+                p.centre[0] += (q.centre[0] - p.centre[0]) * frac
+                p.centre[1] += (q.centre[1] - p.centre[1]) * frac
+                p.centre[2] += (q.centre[2] - p.centre[2]) * frac
+                p.volume = volume
+                p.mass += q.mass
+                p.momentum[0] += q.momentum[0]
+                p.momentum[1] += q.momentum[1]
+                p.momentum[2] += q.momentum[2]
+                if q.id < p.id {
+                    p.id = q.id
+                }
+                let zeroed = Drop {
+                    centre: q.centre,
+                    volume: 0.0f64,
+                    mass: q.mass,
+                    momentum: q.momentum,
+                    radius: q.radius,
+                    id: q.id,
+                }
+                let _ = std.mem.replace(mut drops[j], move zeroed)
+                drop_fit(mut p, walls)
+            } else {
+                searching = false
+            }
+        }
+        let _ = std.mem.replace(mut drops[i], move p)
+        let bounds_i = drop_bounds(drops[i].clone())
+        bvh_refit(mut tree, 0u64, n, i, bounds_i)
+        i += 1u64
+    }
+    let active: Vec<Drop> = []
+    for d in move drops {
+        if d.volume > 0.0f64 {
+            active.push(d)
+        }
+    }
+    let n2 = active.len()
+    let order = Vec.with_capacity<u64>(n2)
+    let k = 0u64
+    while k < n2 {
+        order.push(k)
+        k += 1u64
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => drop_id_order(active.view_of(), a, b) }
+    let out = Vec.with_capacity<Drop>(n2)
+    for idx in order {
+        out.push(active[idx].clone())
+    }
+    move out
+}
+
+priv fn drop_id_order(drops: [Drop], a: u64, b: u64) -> std.Ordering {
+    let ia = drops[a].id
+    let ib = drops[b].id
+    if ia < ib {
+        return std.Ordering.Less
+    }
+    if ia > ib {
+        return std.Ordering.Greater
+    }
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+// ---------------------------------------------------------------------------
+// Droplet wall projection + tight-gap squeeze
+// ---------------------------------------------------------------------------
+
+priv fn droplet_support(d: ba_fluid_gpu.droplet_physics.BallisticDroplet) -> f32 {
+    let maxr = d.max_radius()
+    let cx = std.f32.abs(d.centre[0])
+    let cy = std.f32.abs(d.centre[1])
+    let cz = std.f32.abs(d.centre[2])
+    let scale = std.f32.max(maxr, std.f32.max(cx, std.f32.max(cy, cz)))
+    maxr + 4.0f32 * std.f32.EPSILON * scale
+}
+
+priv fn project_droplet(
+    d_in: ba_fluid_gpu.droplet_physics.BallisticDroplet,
+    walls: [DropletWall],
+) -> Option<ba_fluid_gpu.droplet_physics.BallisticDroplet> {
+    let d = d_in
+    if walls.len() == 0u64 {
+        return .Some(d)
+    }
+    let iter = 0u32
+    while iter < 16u32 {
+        let moved = false
+        let support = droplet_support(d)
+        let p = d.centre
+        let wi = 0u64
+        while wi < walls.len() {
+            if wall_near(walls[wi], p, support) {
+                let res = walls[wi].pose.evaluate(walls[wi].shape, p)
+                let n = res.0
+                let dist = res.1
+                if dist < support {
+                    let eps = support - d.r_eq
+                    let step = (support - dist) + eps
+                    d.centre = [
+                        d.centre[0] + n[0] * step,
+                        d.centre[1] + n[1] * step,
+                        d.centre[2] + n[2] * step,
+                    ]
+                    moved = true
+                }
+            }
+            wi += 1u64
+        }
+        if !moved {
+            return .Some(d)
+        }
+        iter += 1u32
+    }
+    let support = droplet_support(d)
+    let p = d.centre
+    let blocked = false
+    let best_dist = std.f32.INFINITY
+    let best_n = [0.0f32, 0.0f32, 1.0f32]
+    let wi = 0u64
+    while wi < walls.len() {
+        if wall_near(walls[wi], p, support) {
+            let res = walls[wi].pose.evaluate(walls[wi].shape, p)
+            if res.1 < support {
+                blocked = true
+                if res.1 < best_dist {
+                    best_dist = res.1
+                    best_n = res.0
+                }
+            }
+        }
+        wi += 1u64
+    }
+    if !blocked {
+        return .Some(d)
+    }
+    ba_fluid_gpu.droplet_physics.squeeze_into_gap(d, best_n, best_dist)
+}
+
+// ---------------------------------------------------------------------------
+// Polydisperse Villermaux droplet extraction
+// ---------------------------------------------------------------------------
+
+priv fn droplets_from_records(
+    cfg: ba_fluid_gpu.config.DomainConfig,
+    records: [DropRecord],
+    shapes: [ba_fluid_gpu.collider.ColliderShape],
+    poses: [ba_fluid_gpu.collider.ColliderPose],
+) -> DropletBuildResult fails { ba_fluid_gpu.FluidError } {
+    let out_droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    let mist_vol = 0.0f64
+    let mist_mass = 0.0f64
+    let squeezed_vol = 0.0f64
+    if records.len() == 0u64 {
+        return DropletBuildResult {
+            droplets: move out_droplets,
+            mist_volume_m3: mist_vol,
+            mist_mass_kg: mist_mass,
+            squeezed_volume_m3: squeezed_vol,
+        }
+    }
+    let walls = build_walls(shapes, poses)
+    let coalesced = coalesce(records, walls.view_of())
+    let sigma = cfg.liquid.surface_tension
+    let rho_l = cfg.liquid.rest_density
+    let mu_l = cfg.liquid.viscosity
+    let wind = cfg.wind
+    if cfg.meshing.fragment_droplets && coalesced.len() > 0u64 {
+        let parcels: Vec<ba_fluid_gpu.droplet_physics.DetachParcel> = []
+        let ci = 0u64
+        while ci < coalesced.len() {
+            let d = coalesced[ci].clone()
+            let vel = if d.mass > 0.0f64 {
+                [
+                    (d.momentum[0] / d.mass).to_f32(),
+                    (d.momentum[1] / d.mass).to_f32(),
+                    (d.momentum[2] / d.mass).to_f32(),
+                ]
+            } else {
+                [0.0f32, 0.0f32, 0.0f32]
+            }
+            parcels.push(ba_fluid_gpu.droplet_physics.DetachParcel {
+                pos: [d.centre[0].to_f32(), d.centre[1].to_f32(), d.centre[2].to_f32()],
+                vel: vel,
+                volume: d.volume,
+                mass: d.mass,
+                id: d.id,
+                age: 0.0f32,
+            })
+            ci += 1u64
+        }
+        let fcfg = ba_fluid_gpu.droplet_physics.FragmentConfig {
+            shape_n: cfg.meshing.fragment_shape_n,
+            mean_radius_ratio: cfg.meshing.fragment_mean_radius_ratio,
+            min_resolved_radius_m: cfg.meshing.fragment_min_radius_m,
+            pool_radius_m: 0.0f32,
+            cv_tol: cfg.meshing.fragment_cv_tol,
+            detach_gen: 0u32,
+            seed: cfg.seed,
+            rho_l: rho_l,
+            mu_l: mu_l,
+            sigma: sigma,
+            extensional_relaxation_s: cfg.liquid.extensional_relaxation_s,
+            wind: wind,
+        }
+        let res = ba_fluid_gpu.droplet_physics.fragment_parcels_pooled(parcels.view_of(), fcfg)?
+        mist_vol = res.mist_volume_m3
+        mist_mass = res.mist_mass_kg
+        for cand in res.droplets {
+            if !std.f32.is_finite(cand.r_eq) || cand.r_eq <= 0.0f32
+                || !ba_fluid_gpu.v3_finite(cand.centre) || !ba_fluid_gpu.v3_finite(cand.velocity)
+            {
+                squeezed_vol += cand.volume()
+                continue
+            }
+            let projected = project_droplet(cand, walls.view_of())
+            if projected is .Some(pd) {
+                out_droplets.push(pd)
+            } else {
+                squeezed_vol += cand.volume()
+            }
+        }
+    } else {
+        let ci = 0u64
+        while ci < coalesced.len() {
+            let d = coalesced[ci].clone()
+            let r_eq = d.radius
+            if !std.f32.is_finite(r_eq) || r_eq <= 0.0f32 {
+                squeezed_vol += d.volume
+                ci += 1u64
+                continue
+            }
+            let vel = if d.mass > 0.0f64 {
+                [
+                    (d.momentum[0] / d.mass).to_f32(),
+                    (d.momentum[1] / d.mass).to_f32(),
+                    (d.momentum[2] / d.mass).to_f32(),
+                ]
+            } else {
+                [0.0f32, 0.0f32, 0.0f32]
+            }
+            let v_rel = [
+                vel[0] - wind[0],
+                vel[1] - wind[1],
+                vel[2] - wind[2],
+            ]
+            let quat = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir(v_rel, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            let speed = ba_fluid_gpu.v3_len(v_rel)
+            let diam = 2.0f32 * r_eq
+            let we = ba_fluid_gpu.droplet_physics.weber_number(speed, diam, sigma)
+            let e_eq = ba_fluid_gpu.droplet_physics.beard_chuang_e_eq(we)
+            let scales = ba_fluid_gpu.droplet_physics.oblate_scales(e_eq)
+            let qx = 0i16
+            let qy = 0i16
+            let packed = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(scales[0], scales[1])
+            if packed is .Some(pp) {
+                qx = pp.0
+                qy = pp.1
+            }
+            let cand = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+                centre: [d.centre[0].to_f32(), d.centre[1].to_f32(), d.centre[2].to_f32()],
+                velocity: vel,
+                r_eq: r_eq,
+                orientation: ba_fluid_gpu.droplet_physics.pack_quat_smallest3(quat),
+                stretch_qx: qx,
+                stretch_qy: qy,
+                archetype_id: 0u8,
+                flags: 0u8,
+                osc_phase: 0u16,
+                osc_amp_f16: 0u16,
+                age_f16: 0u16,
+                id: d.id,
+            }
+            let projected = project_droplet(cand, walls.view_of())
+            if projected is .Some(pd) {
+                out_droplets.push(pd)
+            } else {
+                squeezed_vol += d.volume
+            }
+            ci += 1u64
+        }
+    }
+    DropletBuildResult {
+        droplets: move out_droplets,
+        mist_volume_m3: mist_vol,
+        mist_mass_kg: mist_mass,
+        squeezed_volume_m3: squeezed_vol,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// GpuMesher construction / lifetime / accessors
+// ---------------------------------------------------------------------------
+
+pub fn GpuMesher.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: ba_fluid_gpu.config.DomainConfig,
+) -> GpuMesher needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    config.validate()?
+    let cfg = config.clone()
+    let binding_limit = ctx.caps.max_storage_buffer_binding_size
+    let buffer_limit = ctx.caps.max_buffer_size
+    let fallback = cfg_surface_fallback(cfg, binding_limit, buffer_limit)
+    let scale = if fallback is .Some(_) { 1u32 } else { cfg.meshing.surface_scale }
+    let paged_v6 = cfg.liquid.v6 && scale == 2u32
+    cfg.meshing.surface_scale = scale
+    let nx = cfg.resolution[0] * scale
+    let ny = cfg.resolution[1] * scale
+    let nz = cfg.resolution[2] * scale
+    if nx < 2u32 || ny < 2u32 || nz < 2u32 {
+        fail ba_fluid_gpu.err_config("surface extraction needs at least 2 voxels per axis (got ${nx}x${ny}x${nz})")
+    }
+    let dx = cfg.voxel_size() / scale.to_f32()
+    if ctx.caps.max_storage_buffers_per_stage > 0u32 && ctx.caps.max_storage_buffers_per_stage < 8u32 {
+        fail ba_fluid_gpu.err_gpu_unavailable("Marching Cubes needs 8 storage buffers per compute stage, device allows ${ctx.caps.max_storage_buffers_per_stage}")
+    }
+    let allowed = ba_fluid_gpu.min_u64(ctx.caps.max_storage_buffer_binding_size, ctx.caps.max_buffer_size)
+    let page_limit = 0u32
+    let reserved_pages = 0u64
+    let pool_cap_limit = 0u32
+    if paged_v6 {
+        let pp = cfg_page_pool(cfg, allowed)?
+        page_limit = pp.0
+        pool_cap_limit = pp.0
+        reserved_pages = pp.1
+    }
+    let band = [0u32, 0u32, 0u32, 0u32]
+    let cells = 0u64
+    let active_capacity = 0u64
+    let header_bytes = 0u64
+    if scale == 2u32 {
+        let bx = ba_fluid_gpu.div_ceil_u32(nx, 8u32)
+        let by = ba_fluid_gpu.div_ceil_u32(ny, 8u32)
+        let bz = ba_fluid_gpu.div_ceil_u32(nz, 8u32)
+        let total = bx * by * bz
+        let cap_u64 = if paged_v6 {
+            ba_fluid_gpu.min_u64(pool_cap_limit.to_u64(), INITIAL_PAGES.to_u64())
+        } else {
+            cfg_surface_pages(cfg)
+        }
+        let cap = if cap_u64 > 4294967295u64 { 4294967295u32 } else { cap_u64.to_u32() }
+        let pool = (cap.to_u64() + 1u64) * 512u64
+        band[0] = bx
+        band[1] = by
+        band[2] = total
+        band[3] = cap
+        cells = pool
+        active_capacity = pool
+        header_bytes = (1u64 + total.to_u64() + cap.to_u64()) * 4u64
+    } else {
+        cells = nx.to_u64() * ny.to_u64() * nz.to_u64()
+        active_capacity = (nx - 1u32).to_u64() * (ny - 1u32).to_u64() * (nz - 1u32).to_u64()
+    }
+    let _ = ba_fluid_gpu.dispatch_1d(cells, WORKGROUP_SIZE)?
+    let max_vertices_full = cfg.meshing.max_vertices.to_u64()
+    let max_triangles_full = cfg.meshing.max_triangles.to_u64()
+    let fixed_cell_bytes = size_mul(cells, SDF_FIXED_STRIDE, "sdf fixed")?
+    let sdf_fixed_bytes = size_add(header_bytes, fixed_cell_bytes, "sdf fixed")?
+    let sdf_scalar_bytes = size_mul(cells, SDF_SCALAR_STRIDE, "surface field")?
+    let surf_vel_bytes = size_mul(cells, SURF_VEL_STRIDE, "surface velocity")?
+    let reuse_field = paged_v6 || (nx.to_u64() * ny.to_u64() * nz.to_u64() <= 16777216u64)
+    let active_bytes = if reuse_field {
+        0u64
+    } else {
+        size_mul(active_capacity, ACTIVE_CELL_STRIDE, "active cells")?
+    }
+    let vertex_slots = ba_fluid_gpu.max_u64(max_vertices_full, DROP_WINDOW)
+    let vertex_bytes_full = size_mul(vertex_slots, VERTEX_STRIDE, "vertex buffer")?
+    let index_stride_elems = size_mul(max_triangles_full, 3u64, "index buffer")?
+    let index_bytes_full = size_mul(index_stride_elems, INDEX_STRIDE, "index buffer")?
+    let tri_table_bytes = TRI_TABLE_ENTRIES * 4u64
+    let readback_bytes = size_add(vertex_bytes_full, index_bytes_full, "read-back staging buffer")?
+    let double_scalar_bytes = size_mul(sdf_scalar_bytes, 2u64, "surface field buffers")?
+    let plan: [u64; 14] = [
+        sdf_fixed_bytes,
+        VOLUME_BYTES,
+        16u64,
+        double_scalar_bytes,
+        surf_vel_bytes,
+        active_bytes,
+        vertex_bytes_full,
+        index_bytes_full,
+        tri_table_bytes,
+        COUNTERS_BYTES,
+        DISPATCH_ARGS_BYTES,
+        2u64 * SURFACE_PARAMS_BYTES,
+        SUMMARY_BYTES,
+        readback_bytes,
+    ]
+    let total_bytes = 0u64
+    for part in plan {
+        total_bytes = size_add(total_bytes, part, "allocation plan")?
+    }
+    let budget_bytes = if cfg.memory_budget.is_auto() {
+        std.u64.MAX
+    } else {
+        cfg.memory_budget.max_vram_bytes
+    }
+    if total_bytes > budget_bytes {
+        fail ba_fluid_gpu.err_budget(total_bytes, budget_bytes, "surface meshing ${nx}x${ny}x${nz}")
+    }
+    let bind_names: [str; 8] = [
+        "SDF accumulation buffer",
+        "SDF field buffer",
+        "surface velocity buffer",
+        "active cell buffer",
+        "mesh vertex buffer",
+        "mesh index buffer",
+        "triangle table buffer",
+        "read-back staging buffer",
+    ]
+    let bind_sizes: [u64; 8] = [
+        sdf_fixed_bytes,
+        sdf_scalar_bytes,
+        surf_vel_bytes,
+        active_bytes,
+        vertex_bytes_full,
+        index_bytes_full,
+        tri_table_bytes,
+        readback_bytes,
+    ]
+    let bi = 0u64
+    while bi < 8u64 {
+        let needed = bind_sizes[bi]
+        if needed > ctx.caps.max_storage_buffer_binding_size {
+            fail ba_fluid_gpu.err_overflow(bind_names[bi], needed, ctx.caps.max_storage_buffer_binding_size)
+        }
+        if needed > ctx.caps.max_buffer_size {
+            fail ba_fluid_gpu.err_overflow(bind_names[bi], needed, ctx.caps.max_buffer_size)
+        }
+        bi += 1u64
+    }
+    let scope = ctx.alloc_scope("mesher")
+    let no_solids = ctx.alloc_buf(scope, "no_solids", 16u64)?
+    let volume = ctx.alloc_buf(scope, "volume", VOLUME_BYTES)?
+    let sdf_fixed = ctx.alloc_buf(scope, "sdf_fixed", sdf_fixed_bytes)?
+    let sdf_a = ctx.alloc_buf(scope, "sdf_a", sdf_scalar_bytes)?
+    let sdf_b = ctx.alloc_buf(scope, "sdf_b", sdf_scalar_bytes)?
+    let surf_vel = ctx.alloc_buf(scope, "surf_vel", surf_vel_bytes)?
+    let tri_words = ba_fluid_gpu.tri_table_flat_words()
+    let tri_table = ctx.alloc_buf_init(scope, "tri_table", tri_words.view_of())?
+    let active_cells = if reuse_field {
+        if cfg.meshing.sdf_smoothing_iters % 2u32 == 0u32 {
+            sdf_b.clone()
+        } else {
+            sdf_a.clone()
+        }
+    } else {
+        ctx.alloc_buf(scope, "active_cells", active_bytes)?
+    }
+    let initial_max_vertices = ba_fluid_gpu.min_u64(max_vertices_full, 524288u64)
+    let initial_max_triangles = ba_fluid_gpu.min_u64(max_triangles_full, 1048576u64)
+    let out_v_slots = ba_fluid_gpu.max_u64(initial_max_vertices, DROP_WINDOW)
+    let out_v_bytes = size_mul(out_v_slots, VERTEX_STRIDE, "vertex buffer")?
+    let out_i_elems = size_mul(initial_max_triangles, 3u64, "index buffer")?
+    let out_i_bytes = size_mul(out_i_elems, INDEX_STRIDE, "index buffer")?
+    let out_vertices = ctx.alloc_buf(scope, "out_vertices", out_v_bytes)?
+    let out_indices = ctx.alloc_buf(scope, "out_indices", out_i_bytes)?
+    let counters = ctx.alloc_buf(scope, "counters", COUNTERS_BYTES)?
+    let args_init: Vec<u32> = [1u32, 1u32, 1u32, 0u32]
+    let mc_dispatch_args = ctx.alloc_buf_init(scope, "mc_dispatch_args", args_init.view_of(), true)?
+    let reserved = if paged_v6 { reserved_pages } else { total_bytes }
+    GpuMesher {
+        config: move cfg,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        dx: dx,
+        cells: cells,
+        active_capacity: active_capacity,
+        max_vertices: initial_max_vertices,
+        max_triangles: initial_max_triangles,
+        no_solids: move no_solids,
+        volume: move volume,
+        sdf_fixed: move sdf_fixed,
+        sdf_a: move sdf_a,
+        sdf_b: move sdf_b,
+        surf_vel: move surf_vel,
+        tri_table: move tri_table,
+        active_cells: move active_cells,
+        out_vertices: move out_vertices,
+        out_indices: move out_indices,
+        counters: move counters,
+        mc_dispatch_args: move mc_dispatch_args,
+        band: band,
+        page_limit: page_limit,
+        reserved_bytes: reserved,
+        surface_fallback: move fallback,
+        reuse_field: reuse_field,
+        scope: move scope,
+    }
+}
+
+pub fn GpuMesher.destroy(m: GpuMesher, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(m.scope)
+}
+
+pub fn GpuMesher.empty_obstacles(m: GpuMesher) -> ba_fluid_gpu.GpuBuf {
+    m.no_solids.clone()
+}
+
+pub fn GpuMesher.surface_scale(m: GpuMesher) -> u32 {
+    m.config.meshing.surface_scale
+}
+
+pub fn GpuMesher.surface_dx(m: GpuMesher) -> f32 {
+    m.dx
+}
+
+pub fn GpuMesher.fallback(m: GpuMesher) -> Option<ba_fluid_gpu.config.SurfaceFallback> {
+    m.surface_fallback.clone()
+}
+
+pub fn GpuMesher.reserved_bytes(m: GpuMesher) -> u64 {
+    m.reserved_bytes
+}
+
+pub fn GpuMesher.set_domain_bounds(mut m: GpuMesher, domain_min: [f32; 3], domain_max: [f32; 3]) {
+    m.config.domain_min = domain_min
+    m.config.domain_max = domain_max
+}
+
+pub fn GpuMesher.vram_bytes(m: GpuMesher) -> u64 {
+    let total = 0u64
+    total = total.saturating_add(m.no_solids.bytes)
+    total = total.saturating_add(m.volume.bytes)
+    total = total.saturating_add(m.sdf_fixed.bytes)
+    total = total.saturating_add(m.sdf_a.bytes)
+    total = total.saturating_add(m.sdf_b.bytes)
+    total = total.saturating_add(m.surf_vel.bytes)
+    total = total.saturating_add(m.tri_table.bytes)
+    total = total.saturating_add(m.out_vertices.bytes)
+    total = total.saturating_add(m.out_indices.bytes)
+    total = total.saturating_add(m.counters.bytes)
+    total = total.saturating_add(m.mc_dispatch_args.bytes)
+    total = total.saturating_add(m.staging_bytes)
+    if !m.reuse_field {
+        total = total.saturating_add(m.active_cells.bytes)
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Uniform parameter blocks
+// ---------------------------------------------------------------------------
+
+priv fn GpuMesher.surface_params(m: GpuMesher, particle_count: u32) -> ba_fluid_gpu.GpuSurfaceParams {
+    let kernel_x = if m.band[2] > 0u32 {
+        std.f32.min(m.config.meshing.particle_radius_voxels * 1.82f32, 3.0f32)
+    } else {
+        m.config.meshing.particle_radius_voxels
+    }
+    let vel_unit = std.f32.ceil(m.config.max_speed / 64.0f32).to_u32()
+    let aniso = if m.config.meshing.anisotropic { 1u32 } else { 0u32 }
+    let caps_z = aniso | (vel_unit << 1u32)
+    let rho_q = ba_fluid_gpu.clamp_f32(
+        (m.config.liquid.rest_density * 100.0f32).round(),
+        100.0f32,
+        1.0e8f32,
+    ).to_u32()
+    let v6 = if m.config.liquid.v6 { 1u32 } else { 0u32 }
+    ba_fluid_gpu.GpuSurfaceParams {
+        grid_dims: [m.nx, m.ny, m.nz, particle_count],
+        domain_min_dx: [
+            m.config.domain_min[0],
+            m.config.domain_min[1],
+            m.config.domain_min[2],
+            m.dx,
+        ],
+        kernel: [
+            kernel_x,
+            m.config.meshing.iso_level,
+            m.config.meshing.anisotropic_kr,
+            1.0f32,
+        ],
+        caps: [v6, m.config.meshing.sdf_smoothing_iters, caps_z, rho_q],
+        band: m.band,
+    }
+}
+
+priv fn GpuMesher.mc_params(m: GpuMesher) -> ba_fluid_gpu.GpuSurfaceParams {
+    let active_cap = if m.active_capacity > 4294967295u64 { 4294967295u32 } else { m.active_capacity.to_u32() }
+    let max_v = if m.max_vertices > 4294967295u64 { 4294967295u32 } else { m.max_vertices.to_u32() }
+    let max_t = if m.max_triangles > 4294967295u64 { 4294967295u32 } else { m.max_triangles.to_u32() }
+    let cells32 = if m.cells > 4294967295u64 { 4294967295u32 } else { m.cells.to_u32() }
+    let flags = if m.page_limit > 0u32 {
+        2u32
+    } else if m.reuse_field {
+        1u32
+    } else {
+        0u32
+    }
+    ba_fluid_gpu.GpuSurfaceParams {
+        grid_dims: [m.nx, m.ny, m.nz, active_cap],
+        domain_min_dx: [
+            m.config.domain_min[0],
+            m.config.domain_min[1],
+            m.config.domain_min[2],
+            m.dx,
+        ],
+        kernel: [m.config.meshing.iso_level, 1.0f32, 1.0f32, 0.0f32],
+        caps: [max_v, max_t, cells32, flags],
+        band: m.band,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bind lists and dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn surface_binds(
+    m: GpuMesher,
+    particles: ba_fluid_gpu.GpuBuf,
+    solids: ba_fluid_gpu.GpuBuf,
+    interior: ba_fluid_gpu.GpuBuf,
+    reverse: bool,
+) -> Vec<ba_fluid_gpu.BufBind> {
+    let read_field = if reverse { m.sdf_b.clone() } else { m.sdf_a.clone() }
+    let write_field = if reverse { m.sdf_a.clone() } else { m.sdf_b.clone() }
+    let out: Vec<ba_fluid_gpu.BufBind> = []
+    out.push(ba_fluid_gpu.bind_ro_f(0u32, solids))
+    out.push(ba_fluid_gpu.bind_ro_u(0u32, particles))
+    out.push(ba_fluid_gpu.bind_ro_u(1u32, interior))
+    out.push(ba_fluid_gpu.bind_rw_f(0u32, read_field))
+    out.push(ba_fluid_gpu.bind_rw_f(1u32, write_field))
+    out.push(ba_fluid_gpu.bind_rw_f(2u32, m.surf_vel))
+    out.push(ba_fluid_gpu.bind_rw_u(0u32, m.sdf_fixed))
+    out.push(ba_fluid_gpu.bind_rw_u(1u32, read_field))
+    out.push(ba_fluid_gpu.bind_rw_u(2u32, write_field))
+    out.push(ba_fluid_gpu.bind_rw_u(3u32, m.volume))
+    out.push(ba_fluid_gpu.bind_rw_u(4u32, m.counters))
+    out.push(ba_fluid_gpu.bind_rw_u(5u32, m.out_vertices))
+    move out
+}
+
+priv fn marching_cube_binds(
+    m: GpuMesher,
+    field: ba_fluid_gpu.GpuBuf,
+) -> Vec<ba_fluid_gpu.BufBind> {
+    let out: Vec<ba_fluid_gpu.BufBind> = []
+    out.push(ba_fluid_gpu.bind_ro_f(0u32, field))
+    out.push(ba_fluid_gpu.bind_ro_f(1u32, m.surf_vel))
+    out.push(ba_fluid_gpu.bind_ro_u(0u32, m.tri_table))
+    out.push(ba_fluid_gpu.bind_rw_f(0u32, m.out_vertices))
+    out.push(ba_fluid_gpu.bind_rw_u(0u32, m.active_cells))
+    out.push(ba_fluid_gpu.bind_rw_u(1u32, m.out_indices))
+    out.push(ba_fluid_gpu.bind_rw_u(2u32, m.counters))
+    out.push(ba_fluid_gpu.bind_rw_u(3u32, m.sdf_fixed))
+    move out
+}
+
+priv fn mc_filter_binds(m: GpuMesher) -> Vec<ba_fluid_gpu.BufBind> {
+    let out: Vec<ba_fluid_gpu.BufBind> = []
+    out.push(ba_fluid_gpu.bind_rw_u(0u32, m.counters))
+    out.push(ba_fluid_gpu.bind_rw_u(1u32, m.sdf_fixed))
+    out.push(ba_fluid_gpu.bind_rw_u(2u32, m.out_indices))
+    out.push(ba_fluid_gpu.bind_rw_f(3u32, m.out_vertices))
+    move out
+}
+
+priv fn dispatch_surface(
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    entry: str,
+    groups: (u32, u32, u32),
+    binds: [ba_fluid_gpu.BufBind],
+    sp: ba_fluid_gpu.GpuSurfaceParams,
+    particle_buf: ba_fluid_gpu.GpuBuf,
+    solids: ba_fluid_gpu.GpuBuf,
+    interior_buf: ba_fluid_gpu.GpuBuf,
+    out_vertices: ba_fluid_gpu.GpuBuf,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let sig = ctx.ensure_kernel("surface_sdf", entry)?
+    let pw = sp.to_words()
+    pw.push((particle_buf.words() / 20u64).to_u32())
+    pw.push((solids.words() / 4u64).to_u32())
+    pw.push((interior_buf.words() / 4u64).to_u32())
+    pw.push(out_vertices.words().to_u32())
+    batch.dispatch(mut ctx, sig, groups, binds, move pw)?
+}
+
+priv fn dispatch_mc(
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    entry: str,
+    groups: (u32, u32, u32),
+    binds: [ba_fluid_gpu.BufBind],
+    sp: ba_fluid_gpu.GpuSurfaceParams,
+    field: ba_fluid_gpu.GpuBuf,
+    tri_table: ba_fluid_gpu.GpuBuf,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let sig = ctx.ensure_kernel("marching_cubes", entry)?
+    let pw = sp.to_words()
+    pw.push(field.words().to_u32())
+    pw.push(tri_table.words().to_u32())
+    pw.push(0u32)
+    pw.push(0u32)
+    batch.dispatch(mut ctx, sig, groups, binds, move pw)?
+}
+
+priv fn dispatch_mc_indirect(
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    entry: str,
+    args_buf: ba_fluid_gpu.GpuBuf,
+    binds: [ba_fluid_gpu.BufBind],
+    sp: ba_fluid_gpu.GpuSurfaceParams,
+    field: ba_fluid_gpu.GpuBuf,
+    tri_table: ba_fluid_gpu.GpuBuf,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let sig = ctx.ensure_kernel("marching_cubes", entry)?
+    let pw = sp.to_words()
+    pw.push(field.words().to_u32())
+    pw.push(tri_table.words().to_u32())
+    pw.push(0u32)
+    pw.push(0u32)
+    batch.dispatch_indirect(mut ctx, sig, args_buf, 0u64, binds, move pw)?
+}
+
+priv fn dispatch_mc_filter(
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    entry: str,
+    groups: (u32, u32, u32),
+    binds: [ba_fluid_gpu.BufBind],
+    sp: ba_fluid_gpu.GpuSurfaceParams,
+    sdf_fixed: ba_fluid_gpu.GpuBuf,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let sig = ctx.ensure_kernel("mc_filter", entry)?
+    let pw = sp.to_words()
+    pw.push((sdf_fixed.words() / 4u64).to_u32())
+    pw.push(0u32)
+    pw.push(0u32)
+    pw.push(0u32)
+    batch.dispatch(mut ctx, sig, groups, binds, move pw)?
+}
+
+priv fn dispatch_mc_filter_indirect(
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    entry: str,
+    args_buf: ba_fluid_gpu.GpuBuf,
+    binds: [ba_fluid_gpu.BufBind],
+    sp: ba_fluid_gpu.GpuSurfaceParams,
+    sdf_fixed: ba_fluid_gpu.GpuBuf,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let sig = ctx.ensure_kernel("mc_filter", entry)?
+    let pw = sp.to_words()
+    pw.push((sdf_fixed.words() / 4u64).to_u32())
+    pw.push(0u32)
+    pw.push(0u32)
+    pw.push(0u32)
+    batch.dispatch_indirect(mut ctx, sig, args_buf, 0u64, binds, move pw)?
+}
+
+priv fn dispatch_build_mc_dispatch(
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    counters: ba_fluid_gpu.GpuBuf,
+    args_buf: ba_fluid_gpu.GpuBuf,
+    active_cells: ba_fluid_gpu.GpuBuf,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let sig = ctx.ensure_kernel("mc_dispatch", "build_mc_dispatch")?
+    let binds: Vec<ba_fluid_gpu.BufBind> = []
+    binds.push(ba_fluid_gpu.bind_rw_u(0u32, counters))
+    binds.push(ba_fluid_gpu.bind_rw_u(1u32, args_buf))
+    let pw: Vec<u32> = [active_cells.words().to_u32(), 0u32, 0u32, 0u32]
+    batch.dispatch(mut ctx, sig, (1u32, 1u32, 1u32), binds.view_of(), move pw)?
+}
+
+priv fn read_gpu_summary(
+    m: GpuMesher,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> RawSummary needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cw = ctx.read_buf(m.counters)?
+    let counters = ba_fluid_gpu.GpuCounters.from_words(cw.view_of(), 0u64)
+    let vw = ctx.read_range(m.volume, 2048u64, 36u64)?
+    let units = vw[0].to_u64() | (vw[1].to_u64() << 32u64)
+    let dx64 = m.dx.to_f64()
+    let rest_volume = units.to_f64() * dx64 * dx64 * dx64 / 196608.0f64
+    let support: [f32; 6] = [
+        std.f32.from_bits(vw[3]),
+        std.f32.from_bits(vw[4]),
+        std.f32.from_bits(vw[5]),
+        std.f32.from_bits(vw[6]),
+        std.f32.from_bits(vw[7]),
+        std.f32.from_bits(vw[8]),
+    ]
+    RawSummary {
+        counters: counters,
+        rest_volume: rest_volume,
+        support: support,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Page growth
+// ---------------------------------------------------------------------------
+
+priv fn grow_pages(
+    mut m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    needed: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if needed <= m.band[3] || needed > m.page_limit {
+        fail ba_fluid_gpu.err_overflow("half-pitch surface bricks", needed.to_u64(), m.page_limit.to_u64())
+    }
+    let extra = ba_fluid_gpu.div_ceil_u32(needed, 4u32)
+    let cap = needed + extra
+    if cap > m.page_limit {
+        cap = m.page_limit
+    }
+    m.band[3] = cap
+    m.cells = (cap.to_u64() + 1u64) * 512u64
+    m.active_capacity = m.cells
+    let header = (1u64 + m.band[2].to_u64() + cap.to_u64()) * 4u64
+    let sc = m.scope.clone()
+    ctx.free_buf(m.sdf_fixed)
+    ctx.free_buf(m.sdf_a)
+    ctx.free_buf(m.sdf_b)
+    ctx.free_buf(m.surf_vel)
+    let fixed_cells_bytes = size_mul(m.cells, SDF_FIXED_STRIDE, "sdf fixed")?
+    let fixed_bytes = size_add(header, fixed_cells_bytes, "sdf fixed")?
+    let scalar_bytes = size_mul(m.cells, SDF_SCALAR_STRIDE, "surface field")?
+    let vel_bytes = size_mul(m.cells, SURF_VEL_STRIDE, "surface velocity")?
+    m.sdf_fixed = ctx.alloc_buf(sc, "sdf_fixed", fixed_bytes)?
+    m.sdf_a = ctx.alloc_buf(sc, "sdf_a", scalar_bytes)?
+    m.sdf_b = ctx.alloc_buf(sc, "sdf_b", scalar_bytes)?
+    m.surf_vel = ctx.alloc_buf(sc, "surf_vel", vel_bytes)?
+    m.active_cells = if m.config.meshing.sdf_smoothing_iters % 2u32 == 0u32 {
+        m.sdf_b.clone()
+    } else {
+        m.sdf_a.clone()
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Drop record replay windows
+// ---------------------------------------------------------------------------
+
+priv fn read_drop_windows(
+    m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particle_buf: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+    count: u64,
+) -> Vec<DropRecord> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let records: Vec<DropRecord> = []
+    if count == 0u64 {
+        return move records
+    }
+    let total = particle_count.to_u64()
+    let scratch_bytes: u64 = ba_fluid_gpu.min_u64(
+        total.saturating_mul(DROP_STRIDE),
+        ba_fluid_gpu.max_u64(m.out_vertices.bytes, DROP_STRIDE),
+    )
+    if ctx.caps.max_storage_buffer_binding_size > 0u64 && scratch_bytes > ctx.caps.max_storage_buffer_binding_size {
+        scratch_bytes = ctx.caps.max_storage_buffer_binding_size
+    }
+    if ctx.caps.max_buffer_size > 0u64 && scratch_bytes > ctx.caps.max_buffer_size {
+        scratch_bytes = ctx.caps.max_buffer_size
+    }
+    scratch_bytes = (scratch_bytes / DROP_STRIDE) * DROP_STRIDE
+    if scratch_bytes < DROP_STRIDE {
+        scratch_bytes = DROP_STRIDE
+    }
+    let rscope = ctx.alloc_scope("mesher_drop_replay")
+    let out_records: Result<Vec<DropRecord>, ba_fluid_gpu.FluidError> = try {
+        let scratch = ctx.alloc_buf(rscope, "drop_replay", scratch_bytes)?
+        let window = scratch.bytes / DROP_STRIDE
+        let binds: Vec<ba_fluid_gpu.BufBind> = []
+        binds.push(ba_fluid_gpu.bind_ro_u(0u32, particle_buf))
+        binds.push(ba_fluid_gpu.bind_rw_u(4u32, m.counters))
+        binds.push(ba_fluid_gpu.bind_rw_u(5u32, scratch))
+        let dummy = m.no_solids.clone()
+        let parsed: Vec<DropRecord> = []
+        let first = 0u64
+        while first < total {
+            let len = ba_fluid_gpu.min_u64(window, total - first).to_u32()
+            let sp = m.surface_params(len)
+            sp.caps[0] = 2u32
+            sp.band[0] = first.to_u32()
+            let groups = ba_fluid_gpu.dispatch_1d(len.to_u64(), WORKGROUP_SIZE)?
+            let batch = ba_fluid_gpu.CmdBatch.new()
+            dispatch_surface(
+                mut batch,
+                mut ctx,
+                "collect_primary_drops",
+                groups,
+                binds.view_of(),
+                sp,
+                particle_buf,
+                dummy,
+                dummy,
+                scratch,
+            )?
+            batch.flush(mut ctx)?
+            let bytes = len.to_u64() * DROP_STRIDE
+            let raw = ctx.read_range(scratch, 0u64, bytes)?
+            let lane = 0u64
+            while lane < len.to_u64() {
+                let base = lane * 9u64
+                let vol = std.f32.from_bits(raw[base + 3u64])
+                if vol > 0.0f32 {
+                    parsed.push(DropRecord {
+                        pos: [
+                            std.f32.from_bits(raw[base]),
+                            std.f32.from_bits(raw[base + 1u64]),
+                            std.f32.from_bits(raw[base + 2u64]),
+                            vol,
+                        ],
+                        velocity: [
+                            std.f32.from_bits(raw[base + 4u64]),
+                            std.f32.from_bits(raw[base + 5u64]),
+                            std.f32.from_bits(raw[base + 6u64]),
+                            std.f32.from_bits(raw[base + 7u64]),
+                        ],
+                        id: raw[base + 8u64],
+                    })
+                }
+                lane += 1u64
+            }
+            if parsed.len() == count {
+                break
+            }
+            first += window
+        }
+        move parsed
+    }
+    ctx.free_scope(rscope)
+    let records = match out_records {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    if records.len() != count {
+        fail ba_fluid_gpu.err_gpu("ballistic record count changed during replay")
+    }
+    move records
+}
+
+// ---------------------------------------------------------------------------
+// Thin-pane side preservation
+// ---------------------------------------------------------------------------
+
+priv fn box_pane_dims(
+    shape: ba_fluid_gpu.collider.ColliderShape,
+) -> Option<([f32; 3], [f32; 3])> {
+    match shape {
+        .Box { center, half_extents } => .Some((center, half_extents))
+        _ => .None
+    }
+}
+
+priv fn GpuMesher_keep_pane_side(
+    m: GpuMesher,
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    support: [f32; 6],
+    shapes: [ba_fluid_gpu.collider.ColliderShape],
+    poses: [ba_fluid_gpu.collider.ColliderPose],
+) {
+    let origin = m.config.domain_min
+    let dims = [m.nx.to_f32(), m.ny.to_f32(), m.nz.to_f32()]
+    let hi = [
+        origin[0] + support[0] * m.dx,
+        origin[1] + support[1] * m.dx,
+        origin[2] + support[2] * m.dx,
+    ]
+    let lo = [
+        origin[0] + (dims[0] - support[3]) * m.dx,
+        origin[1] + (dims[1] - support[4]) * m.dx,
+        origin[2] + (dims[2] - support[5]) * m.dx,
+    ]
+    if !(lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
+        return
+    }
+    let center = [
+        0.5f32 * (hi[0] + lo[0]),
+        0.5f32 * (hi[1] + lo[1]),
+        0.5f32 * (hi[2] + lo[2]),
+    ]
+    let extent = [
+        0.5f32 * (hi[0] - lo[0]),
+        0.5f32 * (hi[1] - lo[1]),
+        0.5f32 * (hi[2] - lo[2]),
+    ]
+    let changed = false
+    let n_shapes = ba_fluid_gpu.min_u64(shapes.len(), poses.len())
+    let si = 0u64
+    while si < n_shapes {
+        let pose = poses[si]
+        let pane = box_pane_dims(shapes[si])
+        if pane is .Some(pp) {
+                let local = pp.0
+                let wall = pose.world(local)
+                let half = pp.1
+                let k = 0u64
+                while k < 3u64 {
+                    if half[k] < m.dx {
+                        let axis = if k == 0u64 {
+                            [1.0f32, 0.0f32, 0.0f32]
+                        } else if k == 1u64 {
+                            [0.0f32, 1.0f32, 0.0f32]
+                        } else {
+                            [0.0f32, 0.0f32, 1.0f32]
+                        }
+                        let n = ba_fluid_gpu.q_rotate(pose.rotation, axis)
+                        let offset_c = ba_fluid_gpu.v3_sub(center, wall)
+                        let side = ba_fluid_gpu.v3_dot(offset_c, n)
+                        let nabs = [std.f32.abs(n[0]), std.f32.abs(n[1]), std.f32.abs(n[2])]
+                        let ext = ba_fluid_gpu.v3_dot(extent, nabs)
+                        if std.f32.abs(side) - ext >= half[k] {
+                            let sign = std.f32.signum(side)
+                            let normal = ba_fluid_gpu.v3_scale(n, sign)
+                            let pi = 0u64
+                            while pi < mesh.positions.len() {
+                                let point = mesh.positions[pi]
+                                let off = ba_fluid_gpu.v3_sub(point, wall)
+                                let signed = ba_fluid_gpu.v3_dot(off, normal) - half[k]
+                                if signed < 0.0f32 {
+                                    let q = ba_fluid_gpu.q_rotate(
+                                        ba_fluid_gpu.q_conj(pose.rotation),
+                                        off,
+                                    )
+                                    let a = (k + 1u64) % 3u64
+                                    let b = (k + 2u64) % 3u64
+                                    if std.f32.abs(q[a]) <= half[a] + m.dx
+                                        && std.f32.abs(q[b]) <= half[b] + m.dx
+                                    {
+                                        mesh.positions[pi] = ba_fluid_gpu.v3_add(
+                                            point,
+                                            ba_fluid_gpu.v3_scale(normal, 0.025f32 * m.dx - signed),
+                                        )
+                                        changed = true
+                                    }
+                                }
+                                pi += 1u64
+                            }
+                        }
+                    }
+                    k += 1u64
+                }
+        }
+        si += 1u64
+    }
+    if changed {
+        ba_fluid_gpu.mesh_ops.recompute_normals(mut mesh)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Full GPU pipeline
+// ---------------------------------------------------------------------------
+
+priv fn run_gpu_pipeline(
+    mut m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particle_buf: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+    solids_in: ba_fluid_gpu.GpuBuf,
+    interior: Option<ba_fluid_gpu.GpuBuf>,
+) -> GpuRunSummary needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let particle_bytes = particle_count.to_u64() * PARTICLE_STRIDE
+    if particle_buf.bytes < particle_bytes {
+        fail ba_fluid_gpu.err_state("particle buffer holds ${particle_buf.bytes} bytes but $particle_count particles need $particle_bytes")
+    }
+    let solids = solids_in.clone()
+    let interior_present = interior is .Some(_)
+    let interior_buf = if interior_present {
+        match interior.clone() {
+            .Some(b) => b
+            .None => m.no_solids.clone()
+        }
+    } else {
+        m.no_solids.clone()
+    }
+    let interior_groups: Option<(u32, u32, u32)> = if interior_present {
+        .Some(ba_fluid_gpu.dispatch_1d(interior_buf.bytes / 16u64, WORKGROUP_SIZE)?)
+    } else {
+        .None
+    }
+    let cell_groups = ba_fluid_gpu.dispatch_1d(m.cells, WORKGROUP_SIZE)?
+    let splat_groups = ba_fluid_gpu.dispatch_1d(particle_count.to_u64(), WORKGROUP_SIZE)?
+    let classify_groups = ba_fluid_gpu.dispatch_1d(m.active_capacity, WORKGROUP_SIZE)?
+    let sp = m.surface_params(particle_count)
+    let mc_sp = m.mc_params()
+    let smooth_iters = m.config.meshing.sdf_smoothing_iters
+    let closing_iters = if m.config.liquid.v6 {
+        m.config.meshing.effective_closing_iters()
+    } else {
+        0u32
+    }
+    let field_is_b = (smooth_iters % 2u32) != 0u32
+    let final_field = if field_is_b { m.sdf_b.clone() } else { m.sdf_a.clone() }
+    let surface_fwd = surface_binds(m, particle_buf, solids, interior_buf, false)
+    let surface_rev = surface_binds(m, particle_buf, solids, interior_buf, true)
+    let mc_binds = marching_cube_binds(m, final_field)
+    let filter_binds = mc_filter_binds(m)
+    let out_v = m.out_vertices.clone()
+    let counters_b = m.counters.clone()
+    let args_b = m.mc_dispatch_args.clone()
+    let active_b = m.active_cells.clone()
+    let sdf_fixed_b = m.sdf_fixed.clone()
+    let tri_b = m.tri_table.clone()
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.fill(mut ctx, m.volume, 0u32)?
+    if m.band[2] > 0u32 {
+        let clear_bytes = (1u64 + m.band[2].to_u64()) * 4u64
+        batch.fill(mut ctx, m.sdf_fixed, 0u32, 0u64, .Some(clear_bytes))?
+    }
+    batch.fill(mut ctx, m.counters, 0u32)?
+    if interior_groups is .Some(ig) {
+        dispatch_surface(
+            mut batch, mut ctx, "mark_interior", ig, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+    }
+    if m.band[2] > 0u32 {
+        dispatch_surface(
+            mut batch, mut ctx, "mark_surface_band", splat_groups, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+        let pages_groups = ba_fluid_gpu.dispatch_1d(m.band[2].to_u64(), WORKGROUP_SIZE)?
+        dispatch_surface(
+            mut batch, mut ctx, "compact_surface_band", pages_groups, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+    }
+    dispatch_surface(
+        mut batch, mut ctx, "clear_surface", cell_groups, surface_fwd.view_of(), sp,
+        particle_buf, solids, interior_buf, out_v,
+    )?
+    if m.config.meshing.anisotropic && m.config.meshing.anisotropic_kr > 1.01f32 {
+        dispatch_surface(
+            mut batch, mut ctx, "accumulate_moments", splat_groups, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+        dispatch_surface(
+            mut batch, mut ctx, "finalize_moments", cell_groups, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+    }
+    dispatch_surface(
+        mut batch, mut ctx, "splat_particles_sdf", splat_groups, surface_fwd.view_of(), sp,
+        particle_buf, solids, interior_buf, out_v,
+    )?
+    if interior_groups is .Some(ig) {
+        dispatch_surface(
+            mut batch, mut ctx, "splat_interior", ig, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+    }
+    dispatch_surface(
+        mut batch, mut ctx, "finalize_sdf", cell_groups, surface_fwd.view_of(), sp,
+        particle_buf, solids, interior_buf, out_v,
+    )?
+    if smooth_iters > 0u32 || closing_iters > 0u32 {
+        let smoothing_groups = if smooth_iters == 0u32 || m.band[2] == 0u32 {
+            cell_groups
+        } else {
+            let items = (m.band[3].to_u64() + 1u64) * WORKGROUP_SIZE.to_u64()
+            ba_fluid_gpu.dispatch_1d(items, WORKGROUP_SIZE)?
+        }
+        let reversed = false
+        let ci = 0u32
+        while ci < closing_iters {
+            if reversed {
+                dispatch_surface(
+                    mut batch, mut ctx, "dilate_sdf", cell_groups, surface_rev.view_of(), sp,
+                    particle_buf, solids, interior_buf, out_v,
+                )?
+            } else {
+                dispatch_surface(
+                    mut batch, mut ctx, "dilate_sdf", cell_groups, surface_fwd.view_of(), sp,
+                    particle_buf, solids, interior_buf, out_v,
+                )?
+            }
+            reversed = !reversed
+            ci += 1u32
+        }
+        if smooth_iters > 0u32 {
+            let smooth_entry = if m.config.meshing.surface_scale == 2u32 {
+                "smooth_page"
+            } else {
+                "smooth_sdf_narrow_band"
+            }
+            let si = 0u32
+            while si < smooth_iters {
+                if reversed {
+                    dispatch_surface(
+                        mut batch, mut ctx, smooth_entry, smoothing_groups, surface_rev.view_of(), sp,
+                        particle_buf, solids, interior_buf, out_v,
+                    )?
+                } else {
+                    dispatch_surface(
+                        mut batch, mut ctx, smooth_entry, smoothing_groups, surface_fwd.view_of(), sp,
+                        particle_buf, solids, interior_buf, out_v,
+                    )?
+                }
+                reversed = !reversed
+                si += 1u32
+            }
+        }
+        let ei = 0u32
+        while ei < closing_iters {
+            if reversed {
+                dispatch_surface(
+                    mut batch, mut ctx, "erode_sdf", cell_groups, surface_rev.view_of(), sp,
+                    particle_buf, solids, interior_buf, out_v,
+                )?
+            } else {
+                dispatch_surface(
+                    mut batch, mut ctx, "erode_sdf", cell_groups, surface_fwd.view_of(), sp,
+                    particle_buf, solids, interior_buf, out_v,
+                )?
+            }
+            reversed = !reversed
+            ei += 1u32
+        }
+    }
+    if field_is_b {
+        dispatch_surface(
+            mut batch, mut ctx, "volume_histogram", cell_groups, surface_rev.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+        dispatch_surface(
+            mut batch, mut ctx, "match_volume", (1u32, 1u32, 1u32), surface_rev.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+        dispatch_surface(
+            mut batch, mut ctx, "apply_volume_and_solids", cell_groups, surface_rev.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+    } else {
+        dispatch_surface(
+            mut batch, mut ctx, "volume_histogram", cell_groups, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+        dispatch_surface(
+            mut batch, mut ctx, "match_volume", (1u32, 1u32, 1u32), surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+        dispatch_surface(
+            mut batch, mut ctx, "apply_volume_and_solids", cell_groups, surface_fwd.view_of(), sp,
+            particle_buf, solids, interior_buf, out_v,
+        )?
+    }
+    dispatch_mc(
+        mut batch, mut ctx, "classify_active_cells", classify_groups, mc_binds.view_of(),
+        mc_sp, final_field, tri_b,
+    )?
+    dispatch_build_mc_dispatch(mut batch, mut ctx, counters_b, args_b, active_b)?
+    dispatch_mc_indirect(
+        mut batch, mut ctx, "extract_triangles", args_b, mc_binds.view_of(),
+        mc_sp, final_field, tri_b,
+    )?
+    let taubin_iters = m.config.meshing.taubin_iters
+    if taubin_iters > 0u32 {
+        dispatch_mc_filter_indirect(
+            mut batch, mut ctx, "clear_rings", args_b, filter_binds.view_of(),
+            mc_sp, sdf_fixed_b,
+        )?
+        let ti = 0u32
+        while ti < taubin_iters {
+            dispatch_mc_filter_indirect(
+                mut batch, mut ctx, "gather_rings", args_b, filter_binds.view_of(),
+                mc_sp, sdf_fixed_b,
+            )?
+            dispatch_mc_filter_indirect(
+                mut batch, mut ctx, "shrink_rings", args_b, filter_binds.view_of(),
+                mc_sp, sdf_fixed_b,
+            )?
+            dispatch_mc_filter_indirect(
+                mut batch, mut ctx, "gather_rings", args_b, filter_binds.view_of(),
+                mc_sp, sdf_fixed_b,
+            )?
+            dispatch_mc_filter_indirect(
+                mut batch, mut ctx, "expand_rings", args_b, filter_binds.view_of(),
+                mc_sp, sdf_fixed_b,
+            )?
+            ti += 1u32
+        }
+    }
+    dispatch_surface(
+        mut batch, mut ctx, "collect_primary_drops", splat_groups, surface_fwd.view_of(), sp,
+        particle_buf, solids, interior_buf, out_v,
+    )?
+    batch.flush(mut ctx)?
+    let raw = read_gpu_summary(m, ctx)?
+    let counters = raw.counters
+    if (counters.overflow_flags & COUNTER_PAGE_OVERFLOW) != 0u32 {
+        if m.page_limit > 0u32 {
+            grow_pages(mut m, mut ctx, counters.active_brick_count)?
+            return run_gpu_pipeline(mut m, mut ctx, particle_buf, particle_count, solids, interior)?
+        }
+        fail ba_fluid_gpu.err_config("surface band exceeded ${m.band[3]} pages: tighten domain bounds or raise the particle/memory budget")
+    }
+    if (counters.overflow_flags & COUNTER_ACTIVE_OVERFLOW) != 0u32 {
+        fail ba_fluid_gpu.err_overflow(
+            "marching cubes active cells",
+            counters.active_cell_count.to_u64(),
+            m.active_capacity,
+        )
+    }
+    let active_limit = if m.active_capacity > 4294967295u64 { 4294967295u64 } else { m.active_capacity }
+    let active_cells = ba_fluid_gpu.min_u32(counters.active_cell_count, active_limit.to_u32())
+    let drop_count = counters.whitewater_count.to_u64()
+    let vertex_overflow = (counters.overflow_flags & COUNTER_VERTEX_OVERFLOW) != 0u32
+    let triangle_overflow = (counters.overflow_flags & COUNTER_TRIANGLE_OVERFLOW) != 0u32
+    let cap_v = m.config.meshing.max_vertices.to_u64()
+    let cap_t = m.config.meshing.max_triangles.to_u64()
+    if (vertex_overflow && m.max_vertices < cap_v) || (triangle_overflow && m.max_triangles < cap_t) {
+        m.max_vertices = cap_v
+        m.max_triangles = cap_t
+        let old_v_bytes = m.out_vertices.bytes
+        let old_i_bytes = m.out_indices.bytes
+        ctx.free_buf(m.out_vertices)
+        ctx.free_buf(m.out_indices)
+        let sc = m.scope.clone()
+        let v_slots = ba_fluid_gpu.max_u64(m.max_vertices, DROP_WINDOW)
+        let new_v_bytes = size_mul(v_slots, VERTEX_STRIDE, "vertex buffer")?
+        let i_elems = size_mul(m.max_triangles, 3u64, "index buffer")?
+        let new_i_bytes = size_mul(i_elems, INDEX_STRIDE, "index buffer")?
+        let final_v_bytes = ba_fluid_gpu.max_u64(old_v_bytes, new_v_bytes)
+        let final_i_bytes = ba_fluid_gpu.max_u64(old_i_bytes, new_i_bytes)
+        m.out_vertices = ctx.alloc_buf(sc, "out_vertices", final_v_bytes)?
+        m.out_indices = ctx.alloc_buf(sc, "out_indices", final_i_bytes)?
+        return run_gpu_pipeline(mut m, mut ctx, particle_buf, particle_count, solids, interior)?
+    }
+    let vertex_count = ba_fluid_gpu.min_u64(counters.vertex_count.to_u64(), m.max_vertices)
+    let triangle_count = ba_fluid_gpu.min_u64(counters.triangle_count.to_u64(), m.max_triangles)
+    GpuRunSummary {
+        rest_volume: raw.rest_volume,
+        support: raw.support,
+        active_cells: active_cells,
+        drop_count: drop_count,
+        vertex_count: vertex_count,
+        triangle_count: triangle_count,
+        vertex_overflow: vertex_overflow,
+        triangle_overflow: triangle_overflow,
+    }
+}
+
+priv fn drop_replay_needed(
+    m: GpuMesher,
+    vertex_count: u64,
+    drop_count: u64,
+    vertex_overflow: bool,
+) -> bool {
+    let vbytes = vertex_count.saturating_mul(VERTEX_STRIDE)
+    let dbytes = drop_count.saturating_mul(DROP_STRIDE)
+    vbytes.saturating_add(dbytes) > m.out_vertices.bytes || (vertex_overflow && drop_count != 0u64)
+}
+
+priv fn record_counts(
+    mut m: GpuMesher,
+    vertex_count: u64,
+    triangle_count: u64,
+    active_cells: u32,
+    vertex_overflow: bool,
+    triangle_overflow: bool,
+    drop_count: u64,
+    drop_overflow: bool,
+) {
+    m.last_vertex_count = if vertex_count > 4294967295u64 {
+        4294967295u32
+    } else {
+        vertex_count.to_u32()
+    }
+    m.last_triangle_count = if triangle_count > 4294967295u64 {
+        4294967295u32
+    } else {
+        triangle_count.to_u32()
+    }
+    m.last_active_cells = active_cells
+    m.last_vertex_overflow = vertex_overflow
+    m.last_triangle_overflow = triangle_overflow
+    m.last_drop_count = drop_count
+    m.last_drop_overflow = drop_overflow
+}
+
+// ---------------------------------------------------------------------------
+// Public extraction entry points
+// ---------------------------------------------------------------------------
+
+pub fn GpuMesher.vram_outputs(m: GpuMesher) -> MesherVramOutputs {
+    let final_field = if m.config.meshing.sdf_smoothing_iters % 2u32 == 0u32 {
+        m.sdf_a.clone()
+    } else {
+        m.sdf_b.clone()
+    }
+    let drop_offset = if !m.last_drop_overflow && m.last_drop_count > 0u64 {
+        m.last_vertex_count.to_u64().saturating_mul(VERTEX_STRIDE)
+    } else {
+        0u64
+    }
+    MesherVramOutputs {
+        vertices: m.out_vertices.clone(),
+        indices: m.out_indices.clone(),
+        counters: m.counters.clone(),
+        sdf: final_field,
+        surf_vel: m.surf_vel.clone(),
+        vertex_count: m.last_vertex_count,
+        triangle_count: m.last_triangle_count,
+        active_cells: m.last_active_cells,
+        vertex_stride_bytes: VERTEX_STRIDE,
+        surface_dx: m.dx,
+        surface_scale: m.config.meshing.surface_scale,
+        vertex_overflow: m.last_vertex_overflow,
+        triangle_overflow: m.last_triangle_overflow,
+        drop_count: m.last_drop_count,
+        drop_byte_offset: drop_offset,
+        drop_stride_bytes: DROP_STRIDE,
+        drop_overflow: m.last_drop_overflow,
+    }
+}
+
+pub fn GpuMesher.extract_gpu_resident(
+    mut m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+    solids: Option<ba_fluid_gpu.GpuBuf>,
+    interior: Option<ba_fluid_gpu.GpuBuf>,
+    interior_volume: f64,
+) -> MesherVramOutputs needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let _ = interior_volume
+    let solids_buf = match solids.clone() {
+        .Some(b) => b
+        .None => m.no_solids.clone()
+    }
+    let summary = run_gpu_pipeline(mut m, mut ctx, particles, particle_count, solids_buf, interior)?
+    let drop_overflow = drop_replay_needed(m, summary.vertex_count, summary.drop_count, summary.vertex_overflow)
+    record_counts(
+        mut m,
+        summary.vertex_count,
+        summary.triangle_count,
+        summary.active_cells,
+        summary.vertex_overflow,
+        summary.triangle_overflow,
+        summary.drop_count,
+        drop_overflow,
+    )
+    m.vram_outputs()
+}
+
+pub fn GpuMesher.extract_with_solids_parts(
+    mut m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particle_buf: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+    solids: ba_fluid_gpu.GpuBuf,
+    interior: Option<ba_fluid_gpu.GpuBuf>,
+    shapes: [ba_fluid_gpu.collider.ColliderShape],
+    poses: [ba_fluid_gpu.collider.ColliderPose],
+    canonical: bool = false,
+) -> ba_fluid_gpu.ExtractedFluidMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    let have_interior = interior is .Some(_)
+    if (particle_count == 0u32 && !have_interior) || !m.config.meshing.enabled {
+        return ba_fluid_gpu.ExtractedFluidMesh {}
+    }
+    let summary = run_gpu_pipeline(mut m, mut ctx, particle_buf, particle_count, solids, interior)?
+    let active_cells = summary.active_cells
+    let drop_count = summary.drop_count
+    if active_cells == 0u32 && drop_count == 0u64 {
+        let mesh = ba_fluid_gpu.FluidMesh {}
+        mesh.active_cells = 0u32
+        mesh.extract_ms = elapsed_ms(started)
+        record_counts(mut m, 0u64, 0u64, 0u32, false, false, 0u64, false)
+        return ba_fluid_gpu.ExtractedFluidMesh { mesh: move mesh }
+    }
+    let vertex_overflow = summary.vertex_overflow
+    let triangle_overflow = summary.triangle_overflow
+    let vertex_count = summary.vertex_count
+    let triangle_count = summary.triangle_count
+    if drop_count == 0u64 && (vertex_count == 0u64 || triangle_count == 0u64) {
+        let mesh = ba_fluid_gpu.FluidMesh {}
+        mesh.active_cells = active_cells
+        mesh.vertex_overflow = vertex_overflow
+        mesh.triangle_overflow = triangle_overflow
+        mesh.extract_ms = elapsed_ms(started)
+        record_counts(mut m, vertex_count, triangle_count, active_cells, vertex_overflow, triangle_overflow, 0u64, false)
+        return ba_fluid_gpu.ExtractedFluidMesh { mesh: move mesh }
+    }
+    let replay = drop_replay_needed(m, vertex_count, drop_count, vertex_overflow)
+    let packed = if replay { 0u64 } else { drop_count }
+    let vertex_bytes = size_mul(vertex_count, VERTEX_STRIDE, "vertex readback")?
+    let drop_bytes = size_mul(packed, DROP_STRIDE, "drop readback")?
+    let vertex_read_bytes = size_add(vertex_bytes, drop_bytes, "vertex readback")?
+    let index_elems = size_mul(triangle_count, 3u64, "index readback")?
+    let index_read_bytes = size_mul(index_elems, INDEX_STRIDE, "index readback")?
+    let read_need = size_add(vertex_read_bytes, index_read_bytes, "read-back staging buffer")?
+    if read_need > 0u64 {
+        let raw_need = if read_need < 4u64 { 4u64 } else { read_need }
+        let pow = 4u64
+        while pow < raw_need {
+            pow = pow.saturating_mul(2u64)
+        }
+        let cap = m.out_vertices.bytes.saturating_add(m.out_indices.bytes)
+        let lim = ctx.caps.max_buffer_size
+        let size = ba_fluid_gpu.min_u64(ba_fluid_gpu.min_u64(pow, cap), lim)
+        if size > m.staging_bytes {
+            m.staging_bytes = size
+        }
+    }
+    let vwords: Vec<u32> = if vertex_read_bytes > 0u64 {
+        ctx.read_range(m.out_vertices, 0u64, vertex_read_bytes)?
+    } else {
+        []
+    }
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let near: Vec<bool> = if shapes.len() > 0u64 {
+        Vec.with_capacity<bool>(vertex_count)
+    } else {
+        []
+    }
+    let need_near = shapes.len() > 0u64
+    let vi = 0u64
+    while vi < vertex_count {
+        let base = vi * 8u64
+        let px = std.f32.from_bits(vwords[base])
+        let py = std.f32.from_bits(vwords[base + 1u64])
+        let pz = std.f32.from_bits(vwords[base + 2u64])
+        let contact = std.f32.from_bits(vwords[base + 3u64])
+        positions.push([px, py, pz])
+        velocities.push([
+            std.f32.from_bits(vwords[base + 4u64]),
+            std.f32.from_bits(vwords[base + 5u64]),
+            std.f32.from_bits(vwords[base + 6u64]),
+        ])
+        if need_near {
+            near.push(contact > 0.0f32 || m.config.meshing.taubin_iters > 1u32)
+        }
+        vi += 1u64
+    }
+    let drops: Vec<DropRecord> = if replay {
+        read_drop_windows(m, mut ctx, particle_buf, particle_count, drop_count)?
+    } else {
+        let parsed: Vec<DropRecord> = Vec.with_capacity<DropRecord>(drop_count)
+        let wbase = vertex_count * 8u64
+        let di = 0u64
+        while di < drop_count {
+            let b = wbase + di * 9u64
+            parsed.push(DropRecord {
+                pos: [
+                    std.f32.from_bits(vwords[b]),
+                    std.f32.from_bits(vwords[b + 1u64]),
+                    std.f32.from_bits(vwords[b + 2u64]),
+                    std.f32.from_bits(vwords[b + 3u64]),
+                ],
+                velocity: [
+                    std.f32.from_bits(vwords[b + 4u64]),
+                    std.f32.from_bits(vwords[b + 5u64]),
+                    std.f32.from_bits(vwords[b + 6u64]),
+                    std.f32.from_bits(vwords[b + 7u64]),
+                ],
+                id: vwords[b + 8u64],
+            })
+            di += 1u64
+        }
+        move parsed
+    }
+    let indices: Vec<u32> = if index_read_bytes > 0u64 {
+        ctx.read_range(m.out_indices, 0u64, index_read_bytes)?
+    } else {
+        []
+    }
+    let need_filter = vertex_overflow
+    if !need_filter {
+        let ii = 0u64
+        while ii < indices.len() {
+            if indices[ii].to_u64() >= vertex_count {
+                need_filter = true
+                break
+            }
+            ii += 1u64
+        }
+    }
+    if need_filter {
+        let filtered: Vec<u32> = Vec.with_capacity<u32>(indices.len())
+        let ti = 0u64
+        while ti * 3u64 + 2u64 < indices.len() {
+            let a = indices[ti * 3u64]
+            let b = indices[ti * 3u64 + 1u64]
+            let c = indices[ti * 3u64 + 2u64]
+            if a.to_u64() < vertex_count && b.to_u64() < vertex_count && c.to_u64() < vertex_count {
+                filtered.push(a)
+                filtered.push(b)
+                filtered.push(c)
+            }
+            ti += 1u64
+        }
+        indices = move filtered
+    }
+    if !vertex_overflow && indices.len() != 3u64 * triangle_count {
+        fail ba_fluid_gpu.err_gpu("invalid indexed MC vertex reference")
+    }
+    let mesh = ba_fluid_gpu.FluidMesh {
+        positions: move positions,
+        normals: [],
+        velocities: move velocities,
+        indices: move indices,
+        active_cells: active_cells,
+        vertex_overflow: vertex_overflow,
+        triangle_overflow: triangle_overflow,
+        extract_ms: 0.0f64,
+    }
+    if canonical {
+        ba_fluid_gpu.mesh_ops.canonicalize(mut mesh, mut near)
+    }
+    if vertex_overflow || triangle_overflow || vertex_count * 16u64 > m.sdf_fixed.bytes {
+        ba_fluid_gpu.mesh_ops.smooth_indexed(mut mesh, m.config.meshing.taubin_iters)
+    }
+    if triangle_overflow || vertex_overflow {
+        ba_fluid_gpu.mesh_ops.recompute_normals(mut mesh)
+    } else {
+        ba_fluid_gpu.mesh_ops.finish_surface(
+            mut mesh,
+            summary.rest_volume,
+            m.dx,
+            shapes,
+            poses,
+            near.view_of(),
+        )
+    }
+    if m.config.liquid.v6 && shapes.len() > 0u64 {
+        GpuMesher_keep_pane_side(m, mut mesh, summary.support, shapes, poses)
+    }
+    if m.config.meshing.cull_interior_cavities && !mesh.is_empty()
+        && !mesh.vertex_overflow && !mesh.triangle_overflow
+    {
+        let _ = ba_fluid_gpu.mesh_ops.cull_interior_cavities(mut mesh)
+    }
+    if m.config.meshing.simplify_error_voxels > 0.0f32 && !mesh.is_empty()
+        && !mesh.vertex_overflow && !mesh.triangle_overflow
+    {
+        ba_fluid_gpu.mesh_ops.simplify_absolute(
+            mut mesh,
+            m.config.meshing.simplify_error_voxels * m.dx,
+        )?
+    }
+    let dres = droplets_from_records(m.config, drops.view_of(), shapes, poses)?
+    mesh.extract_ms = elapsed_ms(started)
+    record_counts(mut m, vertex_count, triangle_count, active_cells, vertex_overflow, triangle_overflow, drop_count, replay)
+    let DropletBuildResult { droplets, mist_volume_m3, mist_mass_kg, squeezed_volume_m3 } = move dres
+    ba_fluid_gpu.ExtractedFluidMesh {
+        mesh: move mesh,
+        spheres: [],
+        droplets: move droplets,
+        mist_volume_m3: mist_volume_m3,
+        mist_mass_kg: mist_mass_kg,
+        squeezed_volume_m3: squeezed_volume_m3,
+    }
+}
+
+pub fn GpuMesher.extract_with_solids(
+    mut m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particle_buf: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+    solids: ba_fluid_gpu.GpuBuf,
+    interior: Option<ba_fluid_gpu.GpuBuf>,
+    shapes: [ba_fluid_gpu.collider.ColliderShape],
+    poses: [ba_fluid_gpu.collider.ColliderPose],
+    canonical: bool = false,
+) -> ba_fluid_gpu.FluidMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let parts = m.extract_with_solids_parts(
+        mut ctx,
+        particle_buf,
+        particle_count,
+        solids,
+        interior,
+        shapes,
+        poses,
+        canonical,
+    )?
+    let mesh = std.mem.replace(mut parts.mesh, ba_fluid_gpu.FluidMesh {})
+    let spheres = std.mem.replace(mut parts.spheres, Vec.new<ba_fluid_gpu.BallisticSphere>())
+    let droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+    if spheres.len() > 0u64 {
+        ba_fluid_gpu.mesh_ops.append_ballistic_spheres(
+            mut mesh,
+            spheres.view_of(),
+            ba_fluid_gpu.transform.DomainTransform.identity(),
+        )?
+    }
+    if droplets.len() > 0u64 {
+        let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+        ba_fluid_gpu.bainst.expand_droplets_to_mesh(mut mesh, droplets.view_of(), 0u8, mut bank)?
+    }
+    move mesh
+}
+
+pub fn GpuMesher.extract(
+    mut m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particle_buf: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+) -> ba_fluid_gpu.FluidMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let solids = m.empty_obstacles()
+    let no_interior: Option<ba_fluid_gpu.GpuBuf> = .None
+    let shapes: [ba_fluid_gpu.collider.ColliderShape] = []
+    let poses: [ba_fluid_gpu.collider.ColliderPose] = []
+    let mesh = m.extract_with_solids(
+        mut ctx,
+        particle_buf,
+        particle_count,
+        solids,
+        no_interior,
+        shapes,
+        poses,
+        false,
+    )?
+    move mesh
+}
+
+pub fn GpuMesher.extract_from_particles(
+    mut m: GpuMesher,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: [ba_fluid_gpu.GpuParticle],
+) -> ba_fluid_gpu.FluidMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let n = particles.len()
+    if n > 4294967295u64 {
+        fail ba_fluid_gpu.err_overflow("particles", n, 4294967295u64)
+    }
+    let scope = ctx.alloc_scope("mesher_in")
+    let words = ba_fluid_gpu.particles_to_words(particles)
+    let pb = ctx.alloc_buf_init(scope, "particles", words.view_of())?
+    let res: Result<ba_fluid_gpu.FluidMesh, ba_fluid_gpu.FluidError> = try m.extract(
+        mut ctx,
+        pb,
+        n.to_u32(),
+    )
+    ctx.free_scope(scope)
+    let out_mesh: ba_fluid_gpu.FluidMesh = match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    move out_mesh
+}
+
+
+

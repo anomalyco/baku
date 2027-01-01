@@ -1,0 +1,793 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.path
+
+// Cross-platform path helpers. Every std.path call goes through an explicit
+// host-flavor *_in variant so the same code compiles and behaves on Windows.
+
+pub fn flavor() -> std.path.PathFlavor {
+    std.path.host_flavor()
+}
+
+pub fn join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn join3(a: str, b: str, c: str) -> str {
+    let ab: str = join(a, b)
+    join(ab, c)
+}
+
+pub fn parent(p: str) -> Option<str> {
+    match std.path.parent_view_in(std.path.host_flavor(), p) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn parent_or_empty(p: str) -> str {
+    match std.path.parent_view_in(std.path.host_flavor(), p) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+pub fn file_name(p: str) -> Option<str> {
+    match std.path.file_name_view_in(std.path.host_flavor(), p) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn file_stem(p: str) -> Option<str> {
+    let op = std.path.OsPath.from_str(p)
+    let stem_opt = op.file_stem_in(std.path.host_flavor())
+    match move stem_opt {
+        .Some(bs) => {
+            let got: Result<str, std.Malformed> = try std.text.from_utf8_slice(bs)
+            match move got {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn extension(p: str) -> Option<str> {
+    match std.path.extension_view_in(std.path.host_flavor(), p) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn extension_lower(p: str) -> str {
+    match extension(p) {
+        .Some(e) => std.text.ascii_lower_str(e),
+        .None => "",
+    }
+}
+
+pub fn with_extension(p: str, ext: str) -> Option<str> {
+    let r: Option<str> = try { .Some(std.path.with_extension_in(std.path.host_flavor(), p, ext)?) } catch { std.NotFound { .. } => .None }
+    r
+}
+
+pub fn normalize(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+pub fn is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+pub fn is_root(p: str) -> bool {
+    std.path.is_root_in(std.path.host_flavor(), p)
+}
+
+pub fn is_under(path: str, dir: str) -> bool {
+    std.path.is_under_in(std.path.host_flavor(), path, dir)
+}
+
+pub fn relative(base: str, path: str) -> str {
+    std.path.relative_in(std.path.host_flavor(), base, path)
+}
+
+pub fn anchor(base: str, path: str) -> str {
+    std.path.anchor_in(std.path.host_flavor(), base, path)
+}
+
+pub fn trim_dir(p: str) -> str {
+    std.path.trim_dir_in(std.path.host_flavor(), p)
+}
+
+pub fn split_paths(raw: str) -> Vec<str> {
+    std.path.split_paths_in(std.path.host_flavor(), raw)
+}
+
+pub fn is_sep(c: u8) -> bool {
+    std.path.is_sep_in(std.path.host_flavor(), c)
+}
+
+pub fn to_slash(p: str) -> str {
+    std.text.replace(p, "\\", "/")
+}
+
+pub fn plain_file_name(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let n: u64 = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 0u8 || (b == 58u8 && std.os.target() is .Windows) {
+            return false
+        }
+        i = i + 1u64
+    }
+    if std.os.target() is .Windows {
+        let last_b: u8 = name.byte(n - 1u64)
+        if last_b == 32u8 || last_b == 46u8 {
+            return false
+        }
+    }
+    if n >= 2u64 && name.byte(1u64) == 58u8 {
+        let c: u8 = name.byte(0u64)
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn has_parent_component(p: str) -> bool {
+    let n: u64 = p.len()
+    if n == 0 {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        let sep: bool = at_end || is_sep(p.byte(i))
+        if sep {
+            let seg_end: u64 = i
+            if std.os.target() is .Windows {
+                while seg_end > seg_start && p.byte(seg_end - 1u64) == 32u8 {
+                    seg_end = seg_end - 1u64
+                }
+            }
+            let len: u64 = seg_end - seg_start
+            if len == 2u64 && p.byte(seg_start) == 46u8 && p.byte(seg_start + 1u64) == 46u8 {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn cwd() -> Result<str, str> needs { std.sys.Fs } {
+    let got: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+    match move got {
+        .Ok(p) => .Ok(p),
+        .Err(e) => .Err("cannot resolve current directory: ${e}"),
+    }
+}
+
+pub fn absolutize(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    if is_abs(p) {
+        return .Ok(normalize(p))
+    }
+    match cwd() {
+        .Ok(base) => {
+            let joined: str = join(base, p)
+            .Ok(normalize(joined))
+        }
+        .Err(msg) => .Err(msg),
+    }
+}
+
+priv fn phys_win_sep(c: u8) -> bool {
+    c == 47u8 || c == 92u8
+}
+
+priv fn phys_win_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn phys_win_anchor(p: str) -> (str, u64) {
+    let n: u64 = p.len()
+    if n == 0 {
+        return ("", 0u64)
+    }
+    if n >= 4u64 && phys_win_sep(p.byte(0u64)) && phys_win_sep(p.byte(1u64)) &&
+        (p.byte(2u64) == 63u8 || p.byte(2u64) == 46u8) && phys_win_sep(p.byte(3u64)) {
+        let start: u64 = 4u64
+        if n >= start + 4u64 && (p.byte(start) == 85u8 || p.byte(start) == 117u8) &&
+            (p.byte(start + 1u64) == 78u8 || p.byte(start + 1u64) == 110u8) &&
+            (p.byte(start + 2u64) == 67u8 || p.byte(start + 2u64) == 99u8) &&
+            phys_win_sep(p.byte(start + 3u64)) {
+            let qu: u64 = start + 4u64
+            while qu < n && !phys_win_sep(p.byte(qu)) {
+                qu = qu + 1u64
+            }
+            if qu < n {
+                qu = qu + 1u64
+                while qu < n && !phys_win_sep(p.byte(qu)) {
+                    qu = qu + 1u64
+                }
+                if qu < n {
+                    let end: u64 = qu + 1u64
+                    return (p[0..end].clone(), end)
+                }
+                return (p[0..qu].clone(), qu)
+            }
+            return (p[0..n].clone(), n)
+        }
+        if n >= start + 2u64 && p.byte(start + 1u64) == 58u8 && phys_win_alpha(p.byte(start)) {
+            if n >= start + 3u64 && phys_win_sep(p.byte(start + 2u64)) {
+                let end: u64 = start + 3u64
+                return (p[0..end].clone(), end)
+            }
+            let end: u64 = start + 2u64
+            return (p[0..end].clone(), end)
+        }
+        let qv: u64 = start
+        while qv < n && !phys_win_sep(p.byte(qv)) {
+            qv = qv + 1u64
+        }
+        if qv < n {
+            let end: u64 = qv + 1u64
+            return (p[0..end].clone(), end)
+        }
+        return (p[0..n].clone(), n)
+    }
+    if n >= 2u64 && phys_win_sep(p.byte(0u64)) && phys_win_sep(p.byte(1u64)) {
+        let qn: u64 = 2u64
+        while qn < n && !phys_win_sep(p.byte(qn)) {
+            qn = qn + 1u64
+        }
+        if qn < n {
+            qn = qn + 1u64
+            while qn < n && !phys_win_sep(p.byte(qn)) {
+                qn = qn + 1u64
+            }
+            if qn < n {
+                let end: u64 = qn + 1u64
+                return (p[0..end].clone(), end)
+            }
+            return (p[0..qn].clone(), qn)
+        }
+        return (p[0..n].clone(), n)
+    }
+    if n >= 2u64 && p.byte(1u64) == 58u8 && phys_win_alpha(p.byte(0u64)) {
+        if n >= 3u64 && phys_win_sep(p.byte(2u64)) {
+            return (p[0..3u64].clone(), 3u64)
+        }
+        return (p[0..2u64].clone(), 2u64)
+    }
+    if phys_win_sep(p.byte(0u64)) {
+        return (p[0..1u64].clone(), 1u64)
+    }
+    ("", 0u64)
+}
+
+priv fn phys_anchor(f: std.path.PathFlavor, p: str) -> (str, u64) {
+    match f {
+        .Posix => {
+            if p.len() > 0 && p.byte(0) == 47u8 {
+                ("/", 1u64)
+            } else {
+                ("", 0u64)
+            }
+        }
+        .Windows => phys_win_anchor(p),
+    }
+}
+
+pub fn physical(p: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    let f = flavor()
+    let input: str = if is_abs(p) {
+        p.clone()
+    } else {
+        let cwd_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+        match move cwd_res {
+            .Ok(c) => join(c, p),
+            .Err(e) => { return .Err(e) },
+        }
+    }
+    let attempts: u64 = 0u64
+    while attempts <= std.path.MAX_SYMLINKS {
+        let (real, start) = phys_anchor(f, input)
+        let i: u64 = start
+        let seg_start: u64 = start
+        let restarted: bool = false
+        let n: u64 = input.len()
+        while i <= n {
+            let at_end: bool = i == n
+            let at_sep: bool = at_end || is_sep(input.byte(i))
+            if at_sep {
+                if i > seg_start {
+                    let seg: str = input[seg_start..i].clone()
+                    if seg == ".." {
+                        let par_opt: Option<str> = try { .Some(std.path.parent_in(f, real)?) } catch { std.NotFound { .. } => .None }
+                        match move par_opt {
+                            .Some(pv) => {
+                                real = pv
+                            }
+                            .None => {}
+                        }
+                    } else if seg != "." {
+                        let next_real: str = join(real, seg)
+                        real = next_real
+                        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_os(std.path.OsPath.from_str(real))
+                        match move st_res {
+                            .Ok(meta) => {
+                                if meta.kind is .Symlink {
+                                    let lr: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(real)
+                                    let target: str = match move lr {
+                                        .Ok(t) => t,
+                                        .Err(e) => { return .Err(e) },
+                                    }
+                                    let base_real: str = parent_or_empty(real)
+                                    let joined1: str = join(base_real, target)
+                                    let rem_start: u64 = i
+                                    let q: u64 = rem_start
+                                    while q < n {
+                                        if is_sep(input.byte(q)) {
+                                            q = q + 1u64
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    let rem: str = input[q..n].clone()
+                                    let rebuilt: str = join(joined1, rem)
+                                    input = rebuilt
+                                    restarted = true
+                                    break
+                                } else {
+                                    let cr: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(real)
+                                    match move cr {
+                                        .Ok(c) => {
+                                            real = c
+                                        }
+                                        .Err(e) => { return .Err(e) },
+                                    }
+                                }
+                            }
+                            .Err(e) => {
+                                if !(e.kind is .NotFound || e.kind is .NotDir) {
+                                    return .Err(e)
+                                }
+                            }
+                        }
+                    }
+                }
+                seg_start = i + 1u64
+            }
+            i = i + 1u64
+        }
+        if !restarted {
+            return .Ok(real)
+        }
+        attempts = attempts + 1u64
+    }
+    .Err(std.sys.IoError { kind: .Other { code: 40i32 }, path: p.clone() })
+}
+
+pub fn confine_to_root(root: str, p: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let root_abs: str = if is_abs(root) {
+        root.clone()
+    } else {
+        match cwd() {
+            .Ok(base) => join(base, root),
+            .Err(msg) => { return .Err(confine_invalid("Invalid root: ${msg}")) },
+        }
+    }
+    let full: str = join(root_abs, p)
+    let outside_msg: str = "'${p}' is outside the root '${root_abs}'"
+    let real_root: str = match physical(root_abs) {
+        .Ok(r) => r,
+        .Err(_) => { return .Err(confine_invalid(outside_msg)) },
+    }
+    let real: str = match physical(full) {
+        .Ok(r) => r,
+        .Err(_) => { return .Err(confine_invalid(outside_msg)) },
+    }
+    let inside: str = match strip_prefix_path(real, real_root) {
+        .Some(rel) => rel,
+        .None => { return .Err(confine_invalid(outside_msg)) },
+    }
+    let spelling: str = normalize(full)
+    let spelled: Option<str> = match strip_prefix_path(spelling, root_abs) {
+        .Some(rel) => .Some(rel),
+        .None => strip_prefix_path(full, real_root),
+    }
+    match move spelled {
+        .Some(relative) => {
+            let same_rel: bool = (relative == inside) || (relative == "." && inside == "") || (relative == "" && inside == ".")
+            if same_rel {
+                .Ok(join(root_abs, relative))
+            } else {
+                .Ok(real)
+            }
+        }
+        .None => .Ok(real),
+    }
+}
+
+priv fn confine_invalid(message: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, message).with_hint("Pass a path inside the command's root directory.")
+}
+
+pub fn path_params() -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    out.push(("asset.catalog", "path"))
+    out.push(("asset.export", "path"))
+    out.push(("asset.import", "path"))
+    out.push(("asset.library", "path"))
+    out.push(("asset.load", "path"))
+    out.push(("bake.cycles", "path"))
+    out.push(("bake.maps", "directory"))
+    out.push(("bake.snow", "cache_dir"))
+    out.push(("bake.snow", "output_dir"))
+    out.push(("camera.fit", "reference"))
+    out.push(("camera.fit", "render"))
+    out.push(("config.set", "cache_dir"))
+    out.push(("config.set", "gpu_slot_prefix"))
+    out.push(("export.glb", "path"))
+    out.push(("image.stats", "path"))
+    out.push(("image.stats", "paths"))
+    out.push(("image.diff", "a"))
+    out.push(("image.diff", "b"))
+    out.push(("image.diff", "sequence"))
+    out.push(("image.resize", "path"))
+    out.push(("image.resize", "out"))
+    out.push(("image.save", "path"))
+    out.push(("render.contact_sheet", "images"))
+    out.push(("render.contact_sheet", "path"))
+    out.push(("render.frame", "path"))
+    out.push(("render.frame", "reference"))
+    out.push(("render.sequence", "audio"))
+    out.push(("render.sequence", "encode_mp4"))
+    out.push(("render.sequence", "out_dir"))
+    out.push(("scene.lint", "baseline"))
+    out.push(("scene.lint", "save_baseline"))
+    out.push(("scene.lint", "crops"))
+    out.push(("program.run", "cwd"))
+    out.push(("program.run", "path"))
+    out.push(("program.run", "plugin"))
+    out.push(("program.run", "render"))
+    out.push(("program.run", "root"))
+    out.push(("session.open", "path"))
+    out.push(("session.save", "path"))
+    out.push(("snow.solve", "output_dir"))
+    out.push(("spatial.lasso", "cam_meta"))
+    out.push(("spatial.lasso", "image"))
+    out.push(("spatial.lasso", "out_crop"))
+    out.push(("spatial.lasso", "scene"))
+    out.push(("texture.delight", "image"))
+    out.push(("texture.delight", "out"))
+    out.push(("texture.extract", "image"))
+    out.push(("texture.extract", "out"))
+    out.push(("mesh.compare", "heatmap_out"))
+    out.push(("mocap.apply_bmot", "path"))
+    out.push(("mocap.export_bmot", "path"))
+    out.push(("mocap.import_bvh", "bvh_path"))
+    out.push(("mocap.import_bvh", "out_path"))
+    out.push(("mocap.import_smpl", "smpl_path"))
+    out.push(("mocap.import_smpl", "out_path"))
+    out.push(("mocap.info", "path"))
+    out.push(("spatial.visual_diff", "before"))
+    out.push(("spatial.visual_diff", "after"))
+    out.push(("spatial.visual_diff", "out"))
+    out.push(("spatial.visual_diff", "path"))
+    out.push(("diff.visual", "before"))
+    out.push(("diff.visual", "after"))
+    out.push(("diff.visual", "out"))
+    out.push(("diff.visual", "path"))
+    out.push(("texture.project", "mesh"))
+    out.push(("texture.project", "mask"))
+    out.push(("texture.project", "views"))
+    out.push(("texture.project", "out"))
+    out
+}
+
+pub fn expand_path(raw: str, blend_file: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Env } {
+    let path: str = if raw == "~" || std.text.starts_with(raw, "~/") || (ba_protocol.is_windows() && std.text.starts_with(raw, "~\\")) {
+        ba_protocol.expand_home(raw)
+    } else {
+        raw.clone()
+    }
+    if std.text.starts_with(path, "//") {
+        if blend_file.len() == 0 {
+            return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, "Cannot resolve Blender-relative path '${raw}': no .blend file is open or saved yet"))
+        }
+        let rest: str = path[2..].clone()
+        let par: str = parent_or_empty(blend_file)
+        let joined: str = join(par, rest)
+        return .Ok(normalize(joined))
+    }
+    .Ok(path)
+}
+
+priv fn path_expand_string(value: std.json.Value, allow_relative: bool, blend_file: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env } {
+    let raw_opt: Option<str> = value.as_str()
+    match move raw_opt {
+        .None => .Ok(value.clone()),
+        .Some(raw) => {
+            let home: bool = raw == "~" || std.text.starts_with(raw, "~/") || (ba_protocol.is_windows() && std.text.starts_with(raw, "~\\"))
+            let relative: bool = std.text.starts_with(raw, "//") && allow_relative
+            if !home && !relative {
+                return .Ok(value.clone())
+            }
+            let expanded_res: Result<str, ba_protocol.CommandError> = if allow_relative {
+                expand_path(raw, blend_file)
+            } else {
+                expand_path(raw, "")
+            }
+            match move expanded_res {
+                .Ok(expanded) => .Ok(std.json.Value.Str { value: expanded }),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+}
+
+priv fn path_expand_value(value: std.json.Value, allow_relative: bool, blend_file: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env } {
+    match value {
+        .Str { .. } => path_expand_string(value, allow_relative, blend_file),
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            let n: u64 = items.len()
+            let i: u64 = 0u64
+            while i < n {
+                if items[i].is_str() {
+                    let nv = path_expand_string(items[i], allow_relative, blend_file)?
+                    std.buf.push(mut out, move nv)
+                } else if items[i].is_object() {
+                    let updated = items[i].clone()
+                    if updated.get_view("path") is .Some(_) {
+                        let cur: std.json.Value = ba_protocol.json_obj_get(updated, "path") ?? .Null
+                        let nv = path_expand_string(cur, allow_relative, blend_file)?
+                        ba_protocol.json_obj_set(mut updated, "path", move nv)
+                    }
+                    std.buf.push(mut out, move updated)
+                } else {
+                    std.buf.push(mut out, items[i].clone())
+                }
+                i = i + 1u64
+            }
+            .Ok(.List { items: out })
+        }
+        _ => .Ok(value.clone()),
+    }
+}
+
+pub fn expand_path_params(cmd: str, mut params: std.json.Value, blend_file: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Env } {
+    if !params.is_object() {
+        return .Ok(())
+    }
+    if cmd == "asset.load" {
+        let link: bool = ba_protocol.json_bool(params, "link") ?? false
+        if link {
+            let p_opt: Option<str> = ba_protocol.json_str(params, "path")
+            if p_opt is .Some(ps) {
+                if std.text.starts_with(ps, "//") {
+                    if ba_protocol.json_obj_get(params, "relative") is .None {
+                        ba_protocol.json_obj_set(mut params, "relative", .Bool { value: true })
+                    }
+                }
+            }
+        }
+    }
+    let allow_relative: bool = cmd != "config.set"
+    let defs = path_params()
+    for def in defs {
+        if def.0 != cmd {
+            continue
+        }
+        let key: str = def.1.clone()
+        let dot_opt: Option<u64> = try { .Some(std.text.find(key, ".")?) } catch { std.NotFound { .. } => .None }
+        match dot_opt {
+            .Some(at) => {
+                let outer: str = key[0..at].clone()
+                let inner: str = key[at + 1u64..].clone()
+                let outer_opt: Option<std.json.Value> = ba_protocol.json_obj_get(params, outer)
+                match move outer_opt {
+                    .Some(ov) => {
+                        if ov.is_object() {
+                            let cur_opt: Option<std.json.Value> = ba_protocol.json_obj_get(ov, inner)
+                            match move cur_opt {
+                                .Some(cur) => {
+                                    let nv = path_expand_value(cur, allow_relative, blend_file)?
+                                    let updated = ov
+                                    ba_protocol.json_obj_set(mut updated, inner, move nv)
+                                    ba_protocol.json_obj_set(mut params, outer, move updated)
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {
+                let cur_opt: Option<std.json.Value> = ba_protocol.json_obj_get(params, key)
+                match move cur_opt {
+                    .Some(cur) => {
+                        let nv = path_expand_value(cur, allow_relative, blend_file)?
+                        ba_protocol.json_obj_set(mut params, key, move nv)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn ensure_parent(p: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let par: str = parent_or_empty(p)
+    if par.len() == 0 {
+        return .Ok(())
+    }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(par)
+    match made {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, "cannot create parent directory '${par}': ${e}")),
+    }
+}
+
+pub fn exists(p: str) -> bool needs { std.sys.Fs } {
+    let got: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(p)
+    match got {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(p) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+pub fn is_file(p: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(p) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+pub fn is_symlink(p: str) -> bool needs { std.sys.Fs } {
+    match stat_nofollow(p) {
+        .Ok(st) => st.kind is .Symlink,
+        .Err(_) => false,
+    }
+}
+
+pub fn stat_nofollow(p: str) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_os(std.path.OsPath.from_str(p))
+    r
+}
+
+pub fn stat_follow(p: str) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))
+    r
+}
+
+pub fn remove_quiet(p: str) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(p)
+}
+
+pub fn remove_tree_quiet(p: str) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(p)
+}
+
+pub fn write_atomic(p: str, data: [u8], tag: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let name: str = match file_name(p) {
+        .Some(n) => n,
+        .None => { return .Err(std.sys.IoError { kind: .Invalid, path: p.clone() }) },
+    }
+    let dir_raw: str = parent_or_empty(p)
+    let ns: u64 = std.sys.Clock.now()
+    let tmp_name: str = temp_file_name(name, tag, ns)
+    let tmp: str = join(dir_raw, tmp_name)
+    let dir: str = if dir_raw.len() == 0 { "." } else { dir_raw }
+    let fd = try {
+        std.sys.Fs.open(tmp, .CreateNew)?
+    } catch { e => { return .Err(e) } }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    match move wrote {
+        .Ok(_) => {}
+        .Err(e) => {
+            remove_quiet(tmp)
+            return .Err(e)
+        }
+    }
+    let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, p)
+    match move renamed {
+        .Ok(_) => {}
+        .Err(e) => {
+            remove_quiet(tmp)
+            return .Err(e)
+        }
+    }
+    sync_dir_quiet(dir)
+    .Ok(())
+}
+
+pub fn read_bytes(p: str) -> Result<Vec<u8>, std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p)
+    r
+}
+
+pub fn read_text(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    let r: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read '${p}': ${std.sys.IoKind.message(kind)}")
+        std.Malformed { .. } => .Err("cannot read '${p}': invalid UTF-8")
+    }
+    r
+}
+
+pub fn write_bytes(p: str, data: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(p, data.to_vec())
+    r
+}
+
+pub fn write_text(p: str, text: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(p, std.bytes.of_str(text))
+    r
+}
+
+pub fn copy_file(src: str, dst: str) -> Result<u64, std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(src, dst)
+    r
+}
+
+pub fn list_dir(dir: str) -> Result<Vec<std.sys.DirEntry>, std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    r
+}
+
+pub fn sync_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+}
+
+pub fn temp_file_name(stem: str, tag: str, seq: u64) -> str needs { std.sys.Process } {
+    let pid: u32 = std.sys.Process.pid()
+    ".${stem}.${tag}-${pid}-${seq}.tmp"
+}
+
+pub fn strip_prefix_path(path: str, base: str) -> Option<str> {
+    let f = flavor()
+    let b: str = std.path.trim_dir_in(f, base)
+    let p: str = std.path.trim_dir_in(f, path)
+    let same: bool = if f is .Windows {
+        std.text.eq_ignore_ascii_case(p, b)
+    } else {
+        p == b
+    }
+    if same {
+        return .Some("")
+    }
+    if std.path.is_under_in(f, p, b) {
+        let rel: str = std.path.relative_in(f, b, p)
+        return .Some(rel)
+    }
+    .None
+}

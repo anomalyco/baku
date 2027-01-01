@@ -1,0 +1,651 @@
+namespace ba_edit
+
+// Portable OS primitives for pure-Blood ba_edit (edit_os.c). Every wrapper is
+// safe; fallible operations surface ba_edit.Error with the OS or validation
+// detail reported by the C layer.
+
+@derive(Copy, Eq, Show)
+pub struct FileId {
+    pub dev: u64,
+    pub ino: u64,
+    pub ino_hi: u64,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+pub struct OsLock {
+    priv handle: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub ino_hi: u64,
+}
+
+pub shareable extern service EditOs {
+    fn last_errno() -> i32 = "ba_ed_os_last_errno"
+    fn tls_len() -> u64 = "ba_ed_os_tls_len"
+    fn tls_copy(mut dst: [u8]) -> u64 = "ba_ed_os_tls_copy"
+
+    fn stat_raw(path: [u8], mut out: [u8]) -> i32 = "ba_ed_os_stat"
+    fn lstat_raw(path: [u8], mut out: [u8]) -> i32 = "ba_ed_os_lstat"
+    fn canonicalize(path: [u8]) -> i32 = "ba_ed_os_canonicalize"
+    fn sync_dir(path: [u8]) -> i32 = "ba_ed_os_sync_dir"
+    fn atomic_write(path: [u8], data: [u8], fsync_file: i32) -> i32 = "ba_ed_os_atomic_write"
+    fn persist_noclobber(path: [u8], data: [u8], fsync_file: i32) -> i32 = "ba_ed_os_persist_noclobber"
+    fn hard_link(src: [u8], dst: [u8]) -> i32 = "ba_ed_os_hard_link"
+    fn rename_noreplace(src: [u8], dst: [u8]) -> i32 = "ba_ed_os_rename_noreplace"
+    fn rename_replace(src: [u8], dst: [u8]) -> i32 = "ba_ed_os_rename_replace"
+    fn set_file_len(path: [u8], len: u64) -> i32 = "ba_ed_os_set_file_len"
+    fn write_at(path: [u8], offset: u64, data: [u8]) -> i32 = "ba_ed_os_write_at"
+    fn fsync_file(path: [u8]) -> i32 = "ba_ed_os_fsync_file"
+    fn create_new(path: [u8], data: [u8]) -> i32 = "ba_ed_os_create_new"
+    fn symlink(target: [u8], link_path: [u8]) -> i32 = "ba_ed_os_symlink"
+    fn read_scoped(root: [u8], parts: [u8], max_bytes: u64) -> i32 = "ba_ed_os_read_scoped"
+    fn is_reparse_or_symlink(path: [u8]) -> i32 = "ba_ed_os_is_reparse_or_symlink"
+    fn lock_acquire(path: [u8], mode: i32, close_on_fork: i32, mut out_handle: u64, mut out_dev: u64, mut out_ino: u64, mut out_ino_hi: u64) -> i32 = "ba_ed_os_lock_acquire"
+    fn lock_release(handle: u64) -> i32 = "ba_ed_os_lock_release"
+    fn lock_retain(handle: u64) -> i32 = "ba_ed_os_lock_retain"
+    fn lock_create_published(path: [u8], mut out_handle: u64, mut out_dev: u64, mut out_ino: u64, mut out_ino_hi: u64) -> i32 = "ba_ed_os_lock_create_published"
+    fn try_lock_existing_exclusive(path: [u8], mut out_handle: u64, mut out_dev: u64, mut out_ino: u64, mut out_ino_hi: u64) -> i32 = "ba_ed_os_try_lock_existing_exclusive"
+    fn lock_file_id(handle: u64, mut out: [u8]) -> i32 = "ba_ed_os_lock_file_id"
+    fn dir_open(path: [u8], mut out_handle: u64, mut out_id: [u8]) -> i32 = "ba_ed_os_dir_open"
+    fn dir_retain(handle: u64) -> u64 = "ba_ed_os_dir_retain"
+    fn dir_close(handle: u64) = "ba_ed_os_dir_close"
+    fn dir_verify(handle: u64, path: [u8]) -> i32 = "ba_ed_os_dir_verify"
+    fn scoped_open(dir_handle: u64, root: [u8], parts: [u8], max_bytes: u64, mut out_handle: u64, mut out_id: [u8]) -> i32 = "ba_ed_os_scoped_open"
+    fn scoped_read_chunk(handle: u64, mut buf: [u8], mut out_n: u64) -> i32 = "ba_ed_os_scoped_read_chunk"
+    fn scoped_read_all(handle: u64, mut buf: [u8]) -> i32 = "ba_ed_os_scoped_read_all"
+    fn scoped_finish(handle: u64, dir_handle: u64, root: [u8], parts: [u8], require_eof: i32) -> i32 = "ba_ed_os_scoped_finish"
+    fn scoped_close(handle: u64) = "ba_ed_os_scoped_close"
+    fn stage_open(parent: [u8], prefix: [u8]) -> u64 = "ba_ed_os_stage_open"
+    fn stage_write(handle: u64, data: [u8]) -> i32 = "ba_ed_os_stage_write"
+    fn stage_persist_noclobber(handle: u64, dst: [u8], fsync_file: i32, mut out_created: u64) -> i32 = "ba_ed_os_stage_persist_noclobber"
+    fn stage_abort(handle: u64) = "ba_ed_os_stage_abort"
+    fn budget_new(initial: u64) -> u64 = "ba_ed_os_budget_new"
+    fn budget_charge(handle: u64, amount: u64) -> i32 = "ba_ed_os_budget_charge"
+    fn budget_remaining(handle: u64) -> u64 = "ba_ed_os_budget_remaining"
+    fn budget_free(handle: u64) = "ba_ed_os_budget_free"
+    fn pid() -> u32 = "ba_ed_os_pid"
+    fn pid_alive(pid: u32) -> i32 = "ba_ed_os_pid_alive"
+    fn hostname() -> i32 = "ba_ed_os_hostname"
+    fn current_exe() -> i32 = "ba_ed_os_current_exe"
+    fn unix_ms() -> u64 = "ba_ed_os_unix_ms"
+    fn available_parallelism() -> u64 = "ba_ed_os_available_parallelism"
+    fn random(mut out: [u8]) -> i32 = "ba_ed_os_random"
+    fn temp_dir() -> i32 = "ba_ed_os_temp_dir"
+    fn mkdtemp(parent: [u8], prefix: [u8]) -> i32 = "ba_ed_os_mkdtemp"
+    fn is_unix() -> i32 = "ba_ed_os_is_unix"
+    fn os_name() -> i32 = "ba_ed_os_name"
+    fn arch_name() -> i32 = "ba_ed_os_arch"
+    fn remove_if_same_inode(path: [u8], dev: u64, ino: u64, ino_hi: u64) -> i32 = "ba_ed_os_remove_if_same_inode"
+    fn read_range(path: [u8], offset: u64, len: u64) -> i32 = "ba_ed_os_read_range"
+    fn copy_file_noclobber(src: [u8], dst: [u8]) -> i32 = "ba_ed_os_copy_file_noclobber"
+    fn mkdir_all(path: [u8]) -> i32 = "ba_ed_os_mkdir_all"
+    fn remove_file_if_exists(path: [u8]) -> i32 = "ba_ed_os_remove_file_if_exists"
+    fn remove_dir_all(path: [u8]) -> i32 = "ba_ed_os_remove_dir_all"
+    fn set_mtime_ns(path: [u8], sec: i64, nsec: u32) -> i32 = "ba_ed_os_set_mtime_ns"
+}
+
+priv fn os_tls_bytes() -> Vec<u8> needs { EditOs } {
+    let n = EditOs.tls_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditOs.tls_copy(mut buf)
+    buf
+}
+
+priv fn os_tls_str() -> str needs { EditOs } {
+    std.Vec.into_str_lossy(os_tls_bytes())
+}
+
+priv fn os_take_err() -> Error needs { EditOs } {
+    ba_edit.err(os_tls_str())
+}
+
+priv fn os_decode_file_id(raw: [u8]) -> FileId {
+    let flags = ba_edit.read_u64_le(raw, 56u64)
+    FileId {
+        dev: ba_edit.read_u64_le(raw, 0u64),
+        ino: ba_edit.read_u64_le(raw, 8u64),
+        ino_hi: ba_edit.read_u64_le(raw, 16u64),
+        len: ba_edit.read_u64_le(raw, 24u64),
+        mtime_sec: ba_edit.read_u64_le(raw, 32u64).to_i64(),
+        mtime_nsec: ba_edit.read_u32_le(raw, 40u64),
+        ctime_sec: ba_edit.read_u64_le(raw, 48u64).to_i64(),
+        ctime_nsec: ba_edit.read_u32_le(raw, 44u64),
+        is_file: (flags & 1u64) != 0u64,
+        is_dir: (flags & 2u64) != 0u64,
+        is_symlink: (flags & 4u64) != 0u64,
+    }
+}
+
+pub fn os_lstat(path: str) -> FileId needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let out = Vec.filled(64u64, 0u8)
+    if EditOs.lstat_raw(pb, mut out) != 0 {
+        fail os_take_err()
+    }
+    os_decode_file_id(out)
+}
+
+pub fn os_stat(path: str) -> FileId needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let out = Vec.filled(64u64, 0u8)
+    if EditOs.stat_raw(pb, mut out) != 0 {
+        fail os_take_err()
+    }
+    os_decode_file_id(out)
+}
+
+pub fn os_canonicalize(path: str) -> str needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.canonicalize(pb) != 0 {
+        fail os_take_err()
+    }
+    os_tls_str()
+}
+
+pub fn os_sync_dir(path: str) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.sync_dir(pb) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_atomic_write(path: str, data: [u8], fsync_file: bool) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let f: i32 = if fsync_file { 1i32 } else { 0i32 }
+    if EditOs.atomic_write(pb, data, f) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_persist_noclobber(path: str, data: [u8], fsync_file: bool) -> bool needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let f: i32 = if fsync_file { 1i32 } else { 0i32 }
+    let rc = EditOs.persist_noclobber(pb, data, f)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+pub fn os_hard_link(src: str, dst: str) -> bool needs { EditOs } fails { Error } {
+    let sb = std.bytes.of_str(src)
+    let db = std.bytes.of_str(dst)
+    let rc = EditOs.hard_link(sb, db)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+pub fn os_rename_noreplace(src: str, dst: str) -> bool needs { EditOs } fails { Error } {
+    let sb = std.bytes.of_str(src)
+    let db = std.bytes.of_str(dst)
+    let rc = EditOs.rename_noreplace(sb, db)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+pub fn os_rename_replace(src: str, dst: str) needs { EditOs } fails { Error } {
+    let sb = std.bytes.of_str(src)
+    let db = std.bytes.of_str(dst)
+    if EditOs.rename_replace(sb, db) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_set_file_len(path: str, len: u64) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.set_file_len(pb, len) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_write_at(path: str, offset: u64, data: [u8]) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.write_at(pb, offset, data) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_fsync_file(path: str) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.fsync_file(pb) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_create_new(path: str, data: [u8]) -> bool needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let rc = EditOs.create_new(pb, data)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+pub fn os_symlink(target: str, link_path: str) needs { EditOs } fails { Error } {
+    let tb = std.bytes.of_str(target)
+    let lb = std.bytes.of_str(link_path)
+    if EditOs.symlink(tb, lb) != 0 {
+        fail os_take_err()
+    }
+}
+
+priv fn os_pack_parts(rel_parts: [str]) -> Vec<u8> {
+    let packed = Vec.with_capacity<u8>(64u64)
+    for part in rel_parts {
+        let part_bytes = std.bytes.of_str(part)
+        packed.push_bytes(part_bytes)
+        packed.push(0u8)
+    }
+    packed
+}
+
+pub fn os_read_scoped(root: str, rel_parts: [str], max_bytes: u64) -> Vec<u8> needs { EditOs } fails { Error } {
+    let packed = os_pack_parts(rel_parts)
+    let rb = std.bytes.of_str(root)
+    if EditOs.read_scoped(rb, packed, max_bytes) != 0 {
+        fail os_take_err()
+    }
+    os_tls_bytes()
+}
+
+pub fn os_dir_open(path: str) -> (u64, FileId) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let handle: u64 = 0u64
+    let out = Vec.filled(64u64, 0u8)
+    if EditOs.dir_open(pb, mut handle, mut out) != 0i32 {
+        fail os_take_err()
+    }
+    (handle, os_decode_file_id(out))
+}
+
+pub fn os_dir_retain(h: u64) -> u64 needs { EditOs } {
+    EditOs.dir_retain(h)
+}
+
+pub fn os_dir_close(h: u64) needs { EditOs } {
+    EditOs.dir_close(h)
+}
+
+pub fn os_dir_verify(h: u64, path: str) -> bool needs { EditOs } {
+    let pb = std.bytes.of_str(path)
+    EditOs.dir_verify(h, pb) == 1i32
+}
+
+pub fn os_scoped_open(dir_h: u64, root_path: str, rel_parts: [str], max_bytes: u64) -> (u64, FileId) needs { EditOs } fails { Error } {
+    let packed = os_pack_parts(rel_parts)
+    let rb = std.bytes.of_str(root_path)
+    let handle: u64 = 0u64
+    let out = Vec.filled(64u64, 0u8)
+    if EditOs.scoped_open(dir_h, rb, packed, max_bytes, mut handle, mut out) != 0i32 {
+        fail os_take_err()
+    }
+    (handle, os_decode_file_id(out))
+}
+
+pub fn os_scoped_read_chunk(fh: u64, mut buf: [u8]) -> u64 needs { EditOs } fails { Error } {
+    let out_n: u64 = 0u64
+    if EditOs.scoped_read_chunk(fh, mut buf, mut out_n) != 0i32 {
+        fail os_take_err()
+    }
+    out_n
+}
+
+pub fn os_scoped_finish(fh: u64, dir_h: u64, root_path: str, rel_parts: [str], require_eof: bool) needs { EditOs } fails { Error } {
+    let packed = os_pack_parts(rel_parts)
+    let rb = std.bytes.of_str(root_path)
+    let eof_i: i32 = if require_eof { 1i32 } else { 0i32 }
+    if EditOs.scoped_finish(fh, dir_h, rb, packed, eof_i) != 0i32 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_scoped_close(fh: u64) needs { EditOs } {
+    EditOs.scoped_close(fh)
+}
+
+pub fn os_read_scoped_at(dir_h: u64, root_path: str, rel_parts: [str], max_bytes: u64) -> Vec<u8> needs { EditOs } fails { Error } {
+    let (fh, fid) = os_scoped_open(dir_h, root_path, rel_parts, max_bytes)?
+    defer os_scoped_close(fh)
+    let buf = Vec.filled(fid.len, 0u8)
+    if EditOs.scoped_read_all(fh, mut buf) != 0i32 {
+        fail os_take_err()
+    }
+    let packed = os_pack_parts(rel_parts)
+    let rb = std.bytes.of_str(root_path)
+    if EditOs.scoped_finish(fh, dir_h, rb, packed, 1i32) != 0i32 {
+        fail os_take_err()
+    }
+    buf
+}
+
+pub fn os_stage_open(parent_dir: str, prefix: str) -> u64 needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(parent_dir)
+    let xb = std.bytes.of_str(prefix)
+    let sh = EditOs.stage_open(pb, xb)
+    if sh == 0u64 {
+        fail os_take_err()
+    }
+    sh
+}
+
+pub fn os_stage_write(sh: u64, data: [u8]) needs { EditOs } fails { Error } {
+    if EditOs.stage_write(sh, data) != 0i32 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_stage_persist_noclobber(sh: u64, dst_path: str, fsync_file: bool) -> bool needs { EditOs } fails { Error } {
+    let db = std.bytes.of_str(dst_path)
+    let f: i32 = if fsync_file { 1i32 } else { 0i32 }
+    let created: u64 = 0u64
+    if EditOs.stage_persist_noclobber(sh, db, f, mut created) != 0i32 {
+        fail os_take_err()
+    }
+    created != 0u64
+}
+
+pub fn os_stage_abort(sh: u64) needs { EditOs } {
+    EditOs.stage_abort(sh)
+}
+
+pub fn os_budget_new(initial: u64) -> u64 needs { EditOs } fails { Error } {
+    let h = EditOs.budget_new(initial)
+    if h == 0u64 {
+        fail os_take_err()
+    }
+    h
+}
+
+pub fn os_budget_charge(h: u64, amount: u64) -> bool needs { EditOs } {
+    EditOs.budget_charge(h, amount) == 1i32
+}
+
+pub fn os_budget_remaining(h: u64) -> u64 needs { EditOs } {
+    EditOs.budget_remaining(h)
+}
+
+pub fn os_budget_free(h: u64) needs { EditOs } {
+    EditOs.budget_free(h)
+}
+
+pub fn os_is_reparse_or_symlink(path: str) -> bool needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let rc = EditOs.is_reparse_or_symlink(pb)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+priv fn os_lock_acquire_mode(path: str, mode: i32, close_on_fork: bool) -> (i32, OsLock) needs { EditOs } {
+    let pb = std.bytes.of_str(path)
+    let handle: u64 = 0u64
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    let ino_hi: u64 = 0u64
+    let cf: i32 = if close_on_fork { 1i32 } else { 0i32 }
+    let rc = EditOs.lock_acquire(pb, mode, cf, mut handle, mut dev, mut ino, mut ino_hi)
+    (rc, OsLock { handle: handle, dev: dev, ino: ino, ino_hi: ino_hi })
+}
+
+pub fn OsLock.is_valid(lk: OsLock) -> bool {
+    lk.handle != 0u64
+}
+
+pub fn OsLock.empty() -> OsLock {
+    OsLock { handle: 0u64, dev: 0u64, ino: 0u64, ino_hi: 0u64 }
+}
+
+pub fn os_lock_retain(lk: OsLock) -> OsLock needs { EditOs } fails { Error } {
+    if EditOs.lock_retain(lk.handle) != 0i32 {
+        fail os_take_err()
+    }
+    OsLock { handle: lk.handle, dev: lk.dev, ino: lk.ino, ino_hi: lk.ino_hi }
+}
+
+pub fn os_lock_release_last(mut lk: OsLock) -> bool needs { EditOs } {
+    if lk.handle == 0u64 {
+        return false
+    }
+    let last = EditOs.lock_release(lk.handle) == 1i32
+    lk.handle = 0u64
+    last
+}
+
+pub fn os_lock_release(mut lk: OsLock) needs { EditOs } {
+    let _ = os_lock_release_last(mut lk)
+}
+
+pub fn os_lock_create_published(path: str) -> OsLock needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let handle: u64 = 0u64
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    let ino_hi: u64 = 0u64
+    if EditOs.lock_create_published(pb, mut handle, mut dev, mut ino, mut ino_hi) != 0i32 {
+        fail os_take_err()
+    }
+    OsLock { handle: handle, dev: dev, ino: ino, ino_hi: ino_hi }
+}
+
+pub fn os_try_lock_existing_exclusive(path: str) -> Option<OsLock> needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let handle: u64 = 0u64
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    let ino_hi: u64 = 0u64
+    let rc = EditOs.try_lock_existing_exclusive(pb, mut handle, mut dev, mut ino, mut ino_hi)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    if rc == 0i32 {
+        return .None
+    }
+    .Some(OsLock { handle: handle, dev: dev, ino: ino, ino_hi: ino_hi })
+}
+
+pub fn os_lock_exclusive(path: str, close_on_fork: bool) -> OsLock needs { EditOs } fails { Error } {
+    let (rc, lk) = os_lock_acquire_mode(path, 0i32, close_on_fork)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    if rc == 1i32 {
+        fail ba_edit.err("lock would block")
+    }
+    lk
+}
+
+pub fn os_try_lock_exclusive(path: str, close_on_fork: bool) -> Option<OsLock> needs { EditOs } fails { Error } {
+    let (rc, lk) = os_lock_acquire_mode(path, 1i32, close_on_fork)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    if rc == 1i32 {
+        return .None
+    }
+    .Some(lk)
+}
+
+pub fn os_lock_shared(path: str) -> OsLock needs { EditOs } fails { Error } {
+    let (rc, lk) = os_lock_acquire_mode(path, 2i32, true)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    if rc == 1i32 {
+        fail ba_edit.err("lock would block")
+    }
+    lk
+}
+
+pub fn os_try_lock_shared(path: str) -> Option<OsLock> needs { EditOs } fails { Error } {
+    let (rc, lk) = os_lock_acquire_mode(path, 3i32, true)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    if rc == 1i32 {
+        return .None
+    }
+    .Some(lk)
+}
+
+pub fn os_lock_file_id(lk: OsLock) -> FileId needs { EditOs } fails { Error } {
+    let out = Vec.filled(64u64, 0u8)
+    if EditOs.lock_file_id(lk.handle, mut out) != 0 {
+        fail os_take_err()
+    }
+    os_decode_file_id(out)
+}
+
+pub fn os_pid() -> u32 needs { EditOs } {
+    EditOs.pid()
+}
+
+pub fn os_pid_alive(pid: u32) -> bool needs { EditOs } {
+    EditOs.pid_alive(pid) != 0i32
+}
+
+pub fn os_hostname() -> str needs { EditOs } {
+    let _ = EditOs.hostname()
+    os_tls_str()
+}
+
+pub fn os_current_exe() -> str needs { EditOs } fails { Error } {
+    if EditOs.current_exe() != 0 {
+        fail os_take_err()
+    }
+    os_tls_str()
+}
+
+pub fn os_unix_ms() -> u64 needs { EditOs } {
+    EditOs.unix_ms()
+}
+
+pub fn os_available_parallelism() -> u64 needs { EditOs } {
+    EditOs.available_parallelism()
+}
+
+pub fn os_random_bytes(n: u64) -> Vec<u8> needs { EditOs } fails { Error } {
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    if EditOs.random(mut buf) != 0 {
+        fail os_take_err()
+    }
+    buf
+}
+
+pub fn os_temp_dir() -> str needs { EditOs } {
+    let _ = EditOs.temp_dir()
+    os_tls_str()
+}
+
+pub fn os_mkdtemp(parent: str, prefix: str) -> str needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(parent)
+    let xb = std.bytes.of_str(prefix)
+    if EditOs.mkdtemp(pb, xb) != 0 {
+        fail os_take_err()
+    }
+    os_tls_str()
+}
+
+pub fn os_is_unix() -> bool needs { EditOs } {
+    EditOs.is_unix() != 0i32
+}
+
+pub fn os_name() -> str needs { EditOs } {
+    let _ = EditOs.os_name()
+    os_tls_str()
+}
+
+pub fn os_arch() -> str needs { EditOs } {
+    let _ = EditOs.arch_name()
+    os_tls_str()
+}
+
+pub fn os_file_sha256(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let h = std.crypto.Sha256.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) catch { e => fail io_err(e) }
+        if n == 0u64 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+pub fn os_remove_if_same_inode(path: str, dev: u64, ino: u64, ino_hi: u64) -> bool needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let rc = EditOs.remove_if_same_inode(pb, dev, ino, ino_hi)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+pub fn os_file_read_range(path: str, offset: u64, len: u64) -> Vec<u8> needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.read_range(pb, offset, len) != 0 {
+        fail os_take_err()
+    }
+    os_tls_bytes()
+}
+
+pub fn os_copy_file_noclobber(src: str, dst: str) -> bool needs { EditOs } fails { Error } {
+    let sb = std.bytes.of_str(src)
+    let db = std.bytes.of_str(dst)
+    let rc = EditOs.copy_file_noclobber(sb, db)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+pub fn os_create_dir_all(path: str) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.mkdir_all(pb) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_remove_file_if_exists(path: str) -> bool needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    let rc = EditOs.remove_file_if_exists(pb)
+    if rc < 0i32 {
+        fail os_take_err()
+    }
+    rc == 1i32
+}
+
+pub fn os_remove_dir_all(path: str) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.remove_dir_all(pb) != 0 {
+        fail os_take_err()
+    }
+}
+
+pub fn os_set_mtime_ns(path: str, sec: i64, nsec: u32) needs { EditOs } fails { Error } {
+    let pb = std.bytes.of_str(path)
+    if EditOs.set_mtime_ns(pb, sec, nsec) != 0 {
+        fail os_take_err()
+    }
+}

@@ -1,0 +1,2684 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.svc.gpu_sim
+
+priv const PI_F32: f32 = 3.141592653589793f32
+
+priv fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn v3_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(std.f32.max(v3_dot(a, a), 0.0f32))
+}
+
+priv fn v3_norm_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = v3_len(a)
+    if len <= 1.0e-9f32 {
+        return fallback
+    }
+    let inv = 1.0f32 / len
+    v3_scale(a, inv)
+}
+
+priv fn v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+priv fn q_norm(q: [f32; 4]) -> [f32; 4] {
+    let ls = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if ls <= 1.0e-12f32 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let inv = 1.0f32 / std.f32.sqrt(ls)
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+priv fn q_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let ax = a[0]
+    let ay = a[1]
+    let az = a[2]
+    let aw = a[3]
+    let bx = b[0]
+    let by = b[1]
+    let bz = b[2]
+    let bw = b[3]
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+priv fn q_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let u = [q[0], q[1], q[2]]
+    let s = q[3]
+    let uv = v3_cross(u, v)
+    let uuv = v3_cross(u, uv)
+    let t1 = v3_scale(uv, 2.0f32 * s)
+    let t2 = v3_scale(uuv, 2.0f32)
+    v3_add(v3_add(v, t1), t2)
+}
+
+priv fn q_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let len = v3_len(axis)
+    if len <= 1.0e-9f32 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let half = angle * 0.5f32
+    let sh = std.f32.sin(half)
+    let ch = std.f32.cos(half)
+    let inv = 1.0f32 / len
+    [axis[0] * inv * sh, axis[1] * inv * sh, axis[2] * inv * sh, ch]
+}
+
+priv fn rng_f32(mut state: u64) -> f32 {
+    let r = ba_commands.jv.splitmix64(mut state)
+    let top = r >> 40u64
+    let f = top.to_f32() / 16777216.0f32
+    f
+}
+
+priv fn rng_range(mut state: u64, lo: f32, hi: f32) -> f32 {
+    let f = rng_f32(mut state)
+    lo + (hi - lo) * f
+}
+
+priv fn norm_key(raw: str) -> str {
+    let out: str = ""
+    let pending_sep: bool = false
+    let prev_lower: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let sep = b == 45u8 || b == 32u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 92u8
+        if sep {
+            pending_sep = true
+            prev_lower = false
+        } else {
+            let upper = b >= 65u8 && b <= 90u8
+            if out.len() > 0u64 && (pending_sep || (upper && prev_lower)) {
+                std.text.push_byte(mut out, 95u8)
+            }
+            pending_sep = false
+            let lower: u8 = b
+            if upper {
+                lower = b + 32u8
+            }
+            if lower < 128u8 {
+                std.text.push_byte(mut out, lower)
+            }
+            prev_lower = (lower >= 97u8 && lower <= 122u8) || (lower >= 48u8 && lower <= 57u8)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn contains_sub(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let limit = hay.len() - needle.len() + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn shape_info(s: ba_commands.svc.types.RigidShape) -> (u8, [f32; 3], f32) {
+    match s {
+        .Sphere { radius } => (0u8, [radius, radius, radius], radius),
+        .Box { half } => {
+            let r = std.f32.max(half[0], std.f32.max(half[1], half[2]))
+            (1u8, half, r)
+        },
+        .Capsule { radius, half_segment } => (2u8, [radius, radius, half_segment], half_segment + radius),
+        _ => (3u8, [0.5f32, 0.5f32, 0.5f32], 0.5f32),
+    }
+}
+
+priv struct RigidState {
+    priv pos: [f32; 3]
+    priv rot: [f32; 4]
+    priv vel: [f32; 3]
+    priv angvel: [f32; 3]
+    priv inv_mass: f32
+    priv inv_inertia: f32
+    priv friction: f32
+    priv restitution: f32
+    priv linear_damping: f32
+    priv angular_damping: f32
+    priv radius: f32
+    priv half: [f32; 3]
+    priv kind: u8
+    priv kinematic: bool
+    priv keyframes: Vec<ba_commands.svc.types.RigidPose>
+}
+
+priv fn rigid_support_z(st: RigidState) -> f32 {
+    if st.kind == 0u8 {
+        return st.radius
+    }
+    let up = q_rotate(st.rot, [0.0f32, 0.0f32, 1.0f32])
+    if st.kind == 2u8 {
+        return std.f32.abs(up[2]) * st.half[2] + st.radius
+    }
+    std.f32.abs(up[0]) * st.half[0] + std.f32.abs(up[1]) * st.half[1] + std.f32.abs(up[2]) * st.half[2]
+}
+
+priv fn rigid_presets_vec() -> Vec<ba_commands.svc.types.RigidPreset> {
+    let presets: Vec<ba_commands.svc.types.RigidPreset> = Vec.new<ba_commands.svc.types.RigidPreset>()
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "preview",
+        substeps: 2u32,
+        solver_iters: 4u32,
+        description: "Fast preview (2 substeps, 4 solver iterations)",
+    })
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "balanced",
+        substeps: 4u32,
+        solver_iters: 8u32,
+        description: "Balanced quality (4 substeps, 8 solver iterations)",
+    })
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "quality",
+        substeps: 8u32,
+        solver_iters: 12u32,
+        description: "High quality (8 substeps, 12 solver iterations)",
+    })
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "accurate",
+        substeps: 16u32,
+        solver_iters: 24u32,
+        description: "Maximum accuracy (16 substeps, 24 solver iterations)",
+    })
+    presets
+}
+
+priv fn rigid_solve_impl(req: ba_commands.svc.types.RigidSolveReq) -> Result<ba_commands.svc.types.RigidSolveResp, ba_protocol.CommandError> {
+    let n_bodies = req.bodies.len()
+    let states: Vec<RigidState> = Vec.new<RigidState>()
+    let i: u64 = 0u64
+    while i < n_bodies {
+        let b = req.bodies[i]
+        let info = shape_info(b.shape)
+        let kind = info.0
+        let half = info.1
+        let radius = info.2
+        let kfs = b.keyframes.clone()
+        let has_kf = kfs.len() > 0u64
+        let kin = has_kf || b.mass <= 0.0f32
+        let inv_mass = if kin { 0.0f32 } else { 1.0f32 / b.mass }
+        let inertia_scale = std.f32.max(radius * radius * 0.4f32, 0.01f32)
+        let inv_inertia = if kin { 0.0f32 } else { 1.0f32 / (b.mass * inertia_scale) }
+        let pos = b.position
+        let rot = b.rotation
+        if has_kf {
+            pos = kfs[0].position
+            rot = kfs[0].rotation
+        }
+        states.push(RigidState {
+            pos: pos,
+            rot: rot,
+            vel: b.velocity,
+            angvel: b.angular_velocity,
+            inv_mass: inv_mass,
+            inv_inertia: inv_inertia,
+            friction: b.friction,
+            restitution: b.restitution,
+            linear_damping: b.linear_damping,
+            angular_damping: b.angular_damping,
+            radius: radius,
+            half: half,
+            kind: kind,
+            kinematic: kin,
+            keyframes: kfs,
+        })
+        i = i + 1u64
+    }
+
+    let fps = if req.fps > 0.0f32 { req.fps } else { 24.0f32 }
+    let substeps_u = if req.substeps > 0u32 { req.substeps } else { 1u32 }
+    let iters_u = if req.iterations > 0u32 { req.iterations } else { 1u32 }
+    let substeps = substeps_u.to_u64()
+    let iters = iters_u.to_u64()
+    let dt = 1.0f32 / (fps * substeps_u.to_f32())
+    let _dt2 = dt * dt
+
+    let out_frames: Vec<Vec<ba_commands.svc.types.RigidPose>> = Vec.new<Vec<ba_commands.svc.types.RigidPose>>()
+    let frame_count = req.frames.to_u64()
+    let fi: u64 = 0u64
+    while fi < frame_count {
+        let sub: u64 = 0u64
+        while sub < substeps {
+            let si: u64 = 0u64
+            while si < states.len() {
+                if !states[si].kinematic {
+                    states[si].vel = v3_add(states[si].vel, v3_scale(req.gravity, dt))
+                    let ld = ba_commands.math.clamp_f32(1.0f32 - states[si].linear_damping * dt, 0.0f32, 1.0f32)
+                    let ad = ba_commands.math.clamp_f32(1.0f32 - states[si].angular_damping * dt, 0.0f32, 1.0f32)
+                    states[si].vel = v3_scale(states[si].vel, ld)
+                    states[si].angvel = v3_scale(states[si].angvel, ad)
+                    states[si].pos = v3_add(states[si].pos, v3_scale(states[si].vel, dt))
+                    let omega = states[si].angvel
+                    let wlen = v3_len(omega)
+                    if wlen > 1.0e-8f32 {
+                        let dq = q_from_axis_angle(omega, wlen * dt)
+                        states[si].rot = q_norm(q_mul(dq, states[si].rot))
+                    }
+                }
+                si = si + 1u64
+            }
+
+            let iter: u64 = 0u64
+            while iter < iters {
+                let ci: u64 = 0u64
+                while ci < states.len() {
+                    if !states[ci].kinematic {
+                        let sup = rigid_support_z(states[ci])
+                        let lowest = states[ci].pos[2] - sup
+                        if lowest < 0.0f32 {
+                            let normal = [0.0f32, 0.0f32, 1.0f32]
+                            let up = q_rotate(states[ci].rot, normal)
+                            let r = v3_scale(up, -sup)
+                            let vc = v3_add(states[ci].vel, v3_cross(states[ci].angvel, r))
+                            let vn = v3_dot(vc, normal)
+                            if vn < 0.0f32 {
+                                let rn = v3_cross(r, normal)
+                                let denom = states[ci].inv_mass + states[ci].inv_inertia * v3_dot(rn, rn)
+                                if denom > 1.0e-9f32 {
+                                    let e = states[ci].restitution
+                                    let j = -(1.0f32 + e) * vn / denom
+                                    let imp = v3_scale(normal, j)
+                                    states[ci].vel = v3_add(states[ci].vel, v3_scale(imp, states[ci].inv_mass))
+                                    states[ci].angvel = v3_add(states[ci].angvel, v3_scale(v3_cross(r, imp), states[ci].inv_inertia))
+                                    let vt = v3_sub(vc, v3_scale(normal, vn))
+                                    let vt_len = v3_len(vt)
+                                    if vt_len > 1.0e-6f32 {
+                                        let tdir = v3_scale(vt, 1.0f32 / vt_len)
+                                        let max_f = std.f32.abs(j) * states[ci].friction
+                                        let jt_mag = std.f32.min(vt_len / denom, max_f)
+                                        let jt = v3_scale(tdir, -jt_mag)
+                                        states[ci].vel = v3_add(states[ci].vel, v3_scale(jt, states[ci].inv_mass))
+                                        states[ci].angvel = v3_add(states[ci].angvel, v3_scale(v3_cross(r, jt), states[ci].inv_inertia))
+                                    }
+                                }
+                            }
+                            states[ci].pos[2] = states[ci].pos[2] - lowest
+                        }
+                    }
+                    ci = ci + 1u64
+                }
+
+                let ai: u64 = 0u64
+                while ai < states.len() {
+                    let bi: u64 = ai + 1u64
+                    while bi < states.len() {
+                        let pos_a = states[ai].pos
+                        let pos_b = states[bi].pos
+                        let delta = v3_sub(pos_b, pos_a)
+                        let dsq = v3_dot(delta, delta)
+                        let rsum = states[ai].radius + states[bi].radius
+                        if dsq < rsum * rsum {
+                            let dist = std.f32.sqrt(std.f32.max(dsq, 0.0f32))
+                            let n = [0.0f32, 0.0f32, 1.0f32]
+                            if dist > 1.0e-6f32 {
+                                n = v3_scale(delta, 1.0f32 / dist)
+                            }
+                            let pen = rsum - dist
+                            let rv = v3_sub(states[bi].vel, states[ai].vel)
+                            let vn = v3_dot(rv, n)
+                            let wa = states[ai].inv_mass
+                            let wb = states[bi].inv_mass
+                            let wsum = wa + wb
+                            if wsum > 1.0e-9f32 && !(states[ai].kinematic && states[bi].kinematic) {
+                                if vn < 0.0f32 {
+                                    let e = std.f32.max(states[ai].restitution, states[bi].restitution)
+                                    let j = -(1.0f32 + e) * vn / wsum
+                                    let imp = v3_scale(n, j)
+                                    if !states[ai].kinematic {
+                                        states[ai].vel = v3_sub(states[ai].vel, v3_scale(imp, wa))
+                                    }
+                                    if !states[bi].kinematic {
+                                        states[bi].vel = v3_add(states[bi].vel, v3_scale(imp, wb))
+                                    }
+                                    let vt = v3_sub(rv, v3_scale(n, vn))
+                                    let vt_len = v3_len(vt)
+                                    if vt_len > 1.0e-6f32 {
+                                        let tdir = v3_scale(vt, 1.0f32 / vt_len)
+                                        let mu = std.f32.sqrt(states[ai].friction * states[bi].friction)
+                                        let jt_mag = std.f32.min(vt_len / wsum, std.f32.abs(j) * mu)
+                                        let jt = v3_scale(tdir, -jt_mag)
+                                        if !states[ai].kinematic {
+                                            states[ai].vel = v3_sub(states[ai].vel, v3_scale(jt, wa))
+                                        }
+                                        if !states[bi].kinematic {
+                                            states[bi].vel = v3_add(states[bi].vel, v3_scale(jt, wb))
+                                        }
+                                    }
+                                }
+                                if pen > 0.0f32 {
+                                    let corr = v3_scale(n, pen / wsum)
+                                    if !states[ai].kinematic {
+                                        states[ai].pos = v3_sub(states[ai].pos, v3_scale(corr, wa))
+                                    }
+                                    if !states[bi].kinematic {
+                                        states[bi].pos = v3_add(states[bi].pos, v3_scale(corr, wb))
+                                    }
+                                }
+                            }
+                        }
+                        bi = bi + 1u64
+                    }
+                    ai = ai + 1u64
+                }
+                iter = iter + 1u64
+            }
+            sub = sub + 1u64
+        }
+
+        let poses: Vec<ba_commands.svc.types.RigidPose> = Vec.new<ba_commands.svc.types.RigidPose>()
+        let pi: u64 = 0u64
+        while pi < states.len() {
+            if states[pi].keyframes.len() > 0u64 {
+                let ki = fi
+                if ki >= states[pi].keyframes.len() {
+                    ki = states[pi].keyframes.len() - 1u64
+                }
+                let kf = states[pi].keyframes[ki]
+                states[pi].pos = kf.position
+                states[pi].rot = kf.rotation
+                states[pi].vel = [0.0f32, 0.0f32, 0.0f32]
+                states[pi].angvel = [0.0f32, 0.0f32, 0.0f32]
+            }
+            poses.push(ba_commands.svc.types.RigidPose {
+                position: states[pi].pos,
+                rotation: q_norm(states[pi].rot),
+            })
+            pi = pi + 1u64
+        }
+        out_frames.push(poses)
+        fi = fi + 1u64
+    }
+
+    let warnings: Vec<str> = Vec.new<str>()
+    .Ok(ba_commands.svc.types.RigidSolveResp {
+        frames: out_frames,
+        backend: "cpu",
+        warnings: warnings,
+    })
+}
+
+priv fn liquid_water(name: str) -> ba_commands.svc.types.BeerLambertShader {
+    ba_commands.svc.types.BeerLambertShader {
+        name: name.clone(),
+        base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        metallic: 0.0f32,
+        ior: 1.333f32,
+        roughness: 0.02f32,
+        transmission_weight: 1.0f32,
+        coat_weight: 0.0f32,
+        coat_roughness: 0.02f32,
+        volume_absorption_color: [0.84f32, 0.96f32, 1.0f32],
+        volume_absorption_density: 0.35f32,
+        volume_scatter_color: [0.70f32, 0.86f32, 1.0f32],
+        volume_scatter_density: 0.02f32,
+        volume_anisotropy: 0.30f32,
+        specular: 0.50f32,
+        subsurface: 0.0f32,
+        micro_ripple_scale: 0.009f32,
+        micro_ripple_strength: 0.10f32,
+        foam_strength: 0.25f32,
+        clear_fraction: 1.0f32,
+        clear_tint: [1.0f32, 1.0f32, 1.0f32],
+        clear_ior: .None,
+        subsurface_radius: [1.0f32, 0.76f32, 0.49f32],
+        subsurface_scale_m: 0.001f32,
+        subsurface_anisotropy: 0.0f32,
+        coat_ior: 1.45f32,
+        coat_tint: [1.0f32, 1.0f32, 1.0f32],
+        coat_ripple_scale: 0.012f32,
+        coat_ripple_strength: 0.0f32,
+        heterogeneity_strength: 0.0f32,
+        heterogeneity_scale_m: 0.05f32,
+        color_deep: [0.0f32, 0.0f32, 0.0f32],
+        color_thin: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn liquid_blood(thick: bool) -> ba_commands.svc.types.BeerLambertShader {
+    let out = liquid_water("arterial_blood")
+    if thick {
+        let density = 210.0f32
+        out.name = "thick_blood"
+        out.base_color = [0.062f32, 0.0018f32, 0.0022f32, 1.0f32]
+        out.color_deep = [0.014f32, 0.0006f32, 0.0009f32]
+        out.color_thin = [0.230f32, 0.0070f32, 0.0060f32]
+        out.heterogeneity_strength = 0.75f32
+        out.ior = 1.38f32
+        out.roughness = 0.038f32
+        out.clear_fraction = 0.42f32
+        out.clear_tint = [1.0f32, 0.955f32, 0.94f32]
+        out.coat_weight = 0.60f32
+        out.coat_roughness = 0.018f32
+        out.coat_tint = [1.0f32, 0.94f32, 0.92f32]
+        out.coat_ripple_strength = 0.035f32
+        out.volume_absorption_color = [1.0f32 - 28.0f32 / density, 1.0f32 - 210.0f32 / density, 1.0f32 - 210.0f32 / density]
+        out.volume_absorption_density = density
+        out.volume_scatter_color = [0.94f32, 0.014f32, 0.03f32]
+        out.volume_scatter_density = 14.0f32
+        out.volume_anisotropy = 0.65f32
+        out.subsurface = 0.55f32
+        out.subsurface_radius = [1.0f32, 0.13f32, 0.07f32]
+        out.subsurface_scale_m = 0.007f32
+        out.subsurface_anisotropy = 0.75f32
+        out.micro_ripple_scale = 0.009f32
+        out.micro_ripple_strength = 0.04f32
+        out.foam_strength = 0.04f32
+    } else {
+        let density = 180.0f32
+        out.name = "arterial_blood"
+        out.base_color = [0.062f32, 0.0018f32, 0.0022f32, 1.0f32]
+        out.color_deep = [0.014f32, 0.0006f32, 0.0009f32]
+        out.color_thin = [0.230f32, 0.0070f32, 0.0060f32]
+        out.heterogeneity_strength = 0.55f32
+        out.ior = 1.38f32
+        out.roughness = 0.025f32
+        out.clear_fraction = 0.55f32
+        out.clear_tint = [1.0f32, 0.955f32, 0.94f32]
+        out.coat_weight = 0.55f32
+        out.coat_roughness = 0.014f32
+        out.coat_tint = [1.0f32, 0.94f32, 0.92f32]
+        out.coat_ripple_strength = 0.035f32
+        out.volume_absorption_color = [1.0f32 - 22.0f32 / density, 1.0f32 - 180.0f32 / density, 1.0f32 - 180.0f32 / density]
+        out.volume_absorption_density = density
+        out.volume_scatter_color = [0.94f32, 0.014f32, 0.03f32]
+        out.volume_scatter_density = 14.0f32
+        out.volume_anisotropy = 0.65f32
+        out.subsurface = 0.45f32
+        out.subsurface_radius = [1.0f32, 0.13f32, 0.07f32]
+        out.subsurface_scale_m = 0.009f32
+        out.subsurface_anisotropy = 0.75f32
+        out.micro_ripple_scale = 0.0065f32
+        out.micro_ripple_strength = 0.075f32
+        out.foam_strength = 0.12f32
+    }
+    out
+}
+
+priv fn liquid_ooze() -> ba_commands.svc.types.BeerLambertShader {
+    let out = liquid_water("ooze")
+    out.base_color = [0.10f32, 0.20f32, 0.045f32, 1.0f32]
+    out.metallic = 0.0f32
+    out.ior = 1.420f32
+    out.roughness = 0.32f32
+    out.transmission_weight = 0.95f32
+    out.coat_weight = 0.90f32
+    out.coat_roughness = 0.22f32
+    out.volume_absorption_color = [0.30f32, 0.80f32, 0.10f32]
+    out.volume_absorption_density = 10.0f32
+    out.volume_scatter_color = [0.42f32, 0.92f32, 0.18f32]
+    out.volume_scatter_density = 2.60f32
+    out.volume_anisotropy = 0.55f32
+    out.specular = 0.58f32
+    out.clear_fraction = 0.20f32
+    out.subsurface = 0.76f32
+    out.subsurface_radius = [0.18f32, 1.0f32, 0.35f32]
+    out.subsurface_scale_m = 0.012f32
+    out.coat_ripple_strength = 0.03f32
+    out.micro_ripple_scale = 0.014f32
+    out.micro_ripple_strength = 0.018f32
+    out.foam_strength = 0.04f32
+    out
+}
+
+priv fn liquid_shader_by_key(key: str) -> Option<ba_commands.svc.types.BeerLambertShader> {
+    if key == "water" || key == "h2o" || key == "lake_splash" {
+        return .Some(liquid_water("water"))
+    }
+    if key == "swamp_plunge" || key == "swamp" {
+        let out = liquid_water("swamp_plunge")
+        out.roughness = 0.025f32
+        out.volume_absorption_color = [0.58f32, 0.65f32, 0.18f32]
+        out.volume_absorption_density = 6.5f32
+        out.volume_scatter_color = [0.36f32, 0.40f32, 0.11f32]
+        out.volume_scatter_density = 0.8f32
+        return .Some(out)
+    }
+    if key == "arterial_blood" || key == "blood" || key == "blood_arterial" || key == "blood_splatter" || key == "wall_splat_rivulets" || key == "blood_spray" {
+        return .Some(liquid_blood(false))
+    }
+    if key == "thick_blood" || key == "coagulated_blood" || key == "viscous_blood" {
+        return .Some(liquid_blood(true))
+    }
+    if key == "ooze" || key == "goo" || key == "mud" {
+        return .Some(liquid_ooze())
+    }
+    if key == "slime" {
+        let out = liquid_ooze()
+        out.name = "slime"
+        out.ior = 1.395f32
+        out.roughness = 0.045f32
+        out.base_color = [0.028f32, 0.48f32, 0.085f32, 1.0f32]
+        out.transmission_weight = 1.0f32
+        out.volume_absorption_color = [0.34f32, 0.93f32, 0.19f32]
+        out.volume_absorption_density = 28.0f32
+        out.volume_scatter_density = 1.9f32
+        out.coat_roughness = 0.022f32
+        out.micro_ripple_strength = 0.034f32
+        out.subsurface = 0.95f32
+        out.subsurface_scale_m = 0.022f32
+        return .Some(out)
+    }
+    if key == "honey" || key == "syrup" {
+        let out = liquid_water("honey")
+        out.base_color = [0.86f32, 0.42f32, 0.06f32, 1.0f32]
+        out.metallic = 0.0f32
+        out.ior = 1.490f32
+        out.roughness = 0.06f32
+        out.transmission_weight = 1.0f32
+        out.coat_weight = 0.35f32
+        out.coat_roughness = 0.10f32
+        out.volume_absorption_color = [1.0f32, 0.58f32, 0.10f32]
+        out.volume_absorption_density = 2.40f32
+        out.volume_scatter_color = [1.0f32, 0.72f32, 0.22f32]
+        out.volume_scatter_density = 0.30f32
+        out.volume_anisotropy = 0.22f32
+        out.specular = 0.54f32
+        out.subsurface = 0.0f32
+        out.micro_ripple_scale = 0.012f32
+        out.micro_ripple_strength = 0.015f32
+        out.foam_strength = 0.0f32
+        return .Some(out)
+    }
+    if key == "oil" {
+        let out = liquid_water("oil")
+        out.ior = 1.465f32
+        out.roughness = 0.016f32
+        out.coat_weight = 0.36f32
+        out.coat_roughness = 0.014f32
+        out.volume_absorption_color = [0.97f32, 0.71f32, 0.14f32]
+        out.volume_absorption_density = 8.6f32
+        out.volume_scatter_density = 0.01f32
+        out.micro_ripple_strength = 0.042f32
+        out.foam_strength = 0.0f32
+        return .Some(out)
+    }
+    if key == "milk" {
+        let out = liquid_water("milk")
+        out.ior = 1.345f32
+        out.roughness = 0.085f32
+        out.base_color = [1.0f32, 0.97f32, 0.9f32, 1.0f32]
+        out.transmission_weight = 0.71f32
+        out.volume_absorption_color = [0.99f32, 0.94f32, 0.72f32]
+        out.volume_absorption_density = 20.0f32
+        out.volume_scatter_color = [0.96f32, 0.98f32, 1.0f32]
+        out.volume_scatter_density = 340.0f32
+        out.volume_anisotropy = 0.52f32
+        out.clear_fraction = 0.06f32
+        out.subsurface = 1.0f32
+        out.subsurface_radius = [1.0f32, 0.88f32, 0.72f32]
+        out.subsurface_scale_m = 0.015f32
+        out.coat_weight = 0.25f32
+        out.micro_ripple_strength = 0.055f32
+        out.foam_strength = 0.32f32
+        return .Some(out)
+    }
+    if key == "mercury" {
+        let out = liquid_water("mercury")
+        out.base_color = [0.78f32, 0.79f32, 0.81f32, 1.0f32]
+        out.metallic = 1.0f32
+        out.roughness = 0.036f32
+        out.transmission_weight = 0.0f32
+        out.volume_absorption_density = 0.0f32
+        out.volume_scatter_density = 0.0f32
+        out.foam_strength = 0.0f32
+        return .Some(out)
+    }
+    if key == "custom" {
+        return .Some(liquid_water("custom"))
+    }
+    if key == "wine" {
+        let out = liquid_water("wine")
+        out.base_color = [0.25f32, 0.01f32, 0.03f32, 1.0f32]
+        out.ior = 1.35f32
+        out.roughness = 0.02f32
+        out.volume_absorption_color = [0.90f32, 0.06f32, 0.10f32]
+        out.volume_absorption_density = 12.0f32
+        out.volume_scatter_color = [0.5f32, 0.05f32, 0.12f32]
+        out.volume_scatter_density = 0.5f32
+        return .Some(out)
+    }
+    if key == "coffee" {
+        let out = liquid_water("coffee")
+        out.base_color = [0.12f32, 0.05f32, 0.01f32, 1.0f32]
+        out.ior = 1.34f32
+        out.roughness = 0.03f32
+        out.volume_absorption_color = [0.75f32, 0.35f32, 0.10f32]
+        out.volume_absorption_density = 18.0f32
+        out.volume_scatter_color = [0.3f32, 0.15f32, 0.05f32]
+        out.volume_scatter_density = 1.0f32
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn gas_shader_by_key(key: str) -> Option<ba_commands.svc.types.VolumeFireShader> {
+    if key == "smoke" || key == "soot" {
+        return .Some(ba_commands.svc.types.VolumeFireShader {
+            name: "smoke",
+            smoke_color: [0.16f32, 0.16f32, 0.17f32],
+            density_scale: 2.60f32,
+            anisotropy: 0.45f32,
+            blackbody_intensity: 0.0f32,
+            blackbody_tint: [1.0f32, 1.0f32, 1.0f32],
+            temperature_scale: 1.0f32,
+            emission_strength: 0.0f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        })
+    }
+    if key == "fire" || key == "flame" || key == "combustion" || key == "custom" {
+        return .Some(ba_commands.svc.types.VolumeFireShader {
+            name: "fire",
+            smoke_color: [0.075f32, 0.068f32, 0.060f32],
+            density_scale: 1.15f32,
+            anisotropy: 0.35f32,
+            blackbody_intensity: 1.0f32,
+            blackbody_tint: [1.0f32, 0.42f32, 0.11f32],
+            temperature_scale: 1.0f32,
+            emission_strength: 16.0f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        })
+    }
+    if key == "explosion" || key == "blast" {
+        return .Some(ba_commands.svc.types.VolumeFireShader {
+            name: "explosion",
+            smoke_color: [0.045f32, 0.040f32, 0.036f32],
+            density_scale: 1.90f32,
+            anisotropy: 0.22f32,
+            blackbody_intensity: 7.50f32,
+            blackbody_tint: [1.0f32, 0.52f32, 0.16f32],
+            temperature_scale: 1.15f32,
+            emission_strength: 36.0f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        })
+    }
+    if key == "steam" || key == "vapor" || key == "vapour" || key == "mist" {
+        return .Some(ba_commands.svc.types.VolumeFireShader {
+            name: "steam",
+            smoke_color: [0.93f32, 0.95f32, 1.0f32],
+            density_scale: 0.85f32,
+            anisotropy: 0.62f32,
+            blackbody_intensity: 0.015f32,
+            blackbody_tint: [0.88f32, 0.93f32, 1.0f32],
+            temperature_scale: 1.0f32,
+            emission_strength: 0.20f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        })
+    }
+    .None
+}
+
+priv fn fluid_presets_vec() -> Vec<ba_commands.svc.types.FluidPresetInfo> {
+    let out: Vec<ba_commands.svc.types.FluidPresetInfo> = Vec.new<ba_commands.svc.types.FluidPresetInfo>()
+    let a_water: Vec<str> = Vec.new<str>()
+    a_water.push("h2o")
+    a_water.push("lake_splash")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "water",
+        kind: "liquid",
+        aliases: a_water,
+        description: "Pure water: n = 1.333, neutral absorption, faint blue-green scatter.",
+    })
+    let a_swamp: Vec<str> = Vec.new<str>()
+    a_swamp.push("swamp")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "swamp_plunge",
+        kind: "liquid",
+        aliases: a_swamp,
+        description: "Murky swamp water with dense green absorption.",
+    })
+    let a_blood: Vec<str> = Vec.new<str>()
+    a_blood.push("blood")
+    a_blood.push("blood_arterial")
+    a_blood.push("blood_splatter")
+    a_blood.push("wall_splat_rivulets")
+    a_blood.push("blood_spray")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "arterial_blood",
+        kind: "liquid",
+        aliases: a_blood,
+        description: "Arterial blood: n = 1.38, red Beer-Lambert extinction, forward scatter.",
+    })
+    let a_thick: Vec<str> = Vec.new<str>()
+    a_thick.push("coagulated_blood")
+    a_thick.push("viscous_blood")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "thick_blood",
+        kind: "liquid",
+        aliases: a_thick,
+        description: "Thick coagulated blood: denser extinction and heavier wet film.",
+    })
+    let a_ooze: Vec<str> = Vec.new<str>()
+    a_ooze.push("goo")
+    a_ooze.push("mud")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "ooze",
+        kind: "liquid",
+        aliases: a_ooze,
+        description: "Toxic ooze: n = 1.42, green absorption, dense scatter, wet gel coat.",
+    })
+    let a_honey: Vec<str> = Vec.new<str>()
+    a_honey.push("syrup")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "honey",
+        kind: "liquid",
+        aliases: a_honey,
+        description: "Honey: n = 1.49, amber Beer-Lambert tail, low scatter.",
+    })
+    let a_slime: Vec<str> = Vec.new<str>()
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "slime",
+        kind: "liquid",
+        aliases: a_slime,
+        description: "Slime: green gelatinous liquid with strong subsurface scattering.",
+    })
+    let a_oil: Vec<str> = Vec.new<str>()
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "oil",
+        kind: "liquid",
+        aliases: a_oil,
+        description: "Oil: n = 1.465, amber absorption, low scatter.",
+    })
+    let a_milk: Vec<str> = Vec.new<str>()
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "milk",
+        kind: "liquid",
+        aliases: a_milk,
+        description: "Milk: high scattering density and soft subsurface response.",
+    })
+    let a_mercury: Vec<str> = Vec.new<str>()
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "mercury",
+        kind: "liquid",
+        aliases: a_mercury,
+        description: "Liquid mercury: metallic surface, opaque, no volume scattering.",
+    })
+    let a_custom: Vec<str> = Vec.new<str>()
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "custom",
+        kind: "liquid",
+        aliases: a_custom,
+        description: "Custom liquid: water-like calibrated fallback.",
+    })
+    let a_wine: Vec<str> = Vec.new<str>()
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "wine",
+        kind: "liquid",
+        aliases: a_wine,
+        description: "Red wine: deep red absorption and moderate scattering.",
+    })
+    let a_coffee: Vec<str> = Vec.new<str>()
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "coffee",
+        kind: "liquid",
+        aliases: a_coffee,
+        description: "Coffee: dark brown absorption with soft scattering.",
+    })
+    let a_fire: Vec<str> = Vec.new<str>()
+    a_fire.push("flame")
+    a_fire.push("combustion")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "fire",
+        kind: "gas",
+        aliases: a_fire,
+        description: "Wood/kerosene flame: ~1800 K soot, orange tint, dense blackbody core.",
+    })
+    let a_smoke: Vec<str> = Vec.new<str>()
+    a_smoke.push("soot")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "smoke",
+        kind: "gas",
+        aliases: a_smoke,
+        description: "Cool soot plume: grey absorbing/scattering volume, no emission.",
+    })
+    let a_explosion: Vec<str> = Vec.new<str>()
+    a_explosion.push("blast")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "explosion",
+        kind: "gas",
+        aliases: a_explosion,
+        description: "Detonation: hotter, sootier, far brighter near-isotropic core.",
+    })
+    let a_steam: Vec<str> = Vec.new<str>()
+    a_steam.push("vapor")
+    a_steam.push("vapour")
+    a_steam.push("mist")
+    out.push(ba_commands.svc.types.FluidPresetInfo {
+        name: "steam",
+        kind: "gas",
+        aliases: a_steam,
+        description: "Steam: bright white condensate, strong forward scatter, low emission.",
+    })
+    out
+}
+
+priv fn build_uv_sphere_mesh(center: [f32; 3], scale: [f32; 3], velocity: [f32; 3], rings: u64, segments: u64) -> ba_commands.codec.sim.FluidMesh {
+    let positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let velocities: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let indices: Vec<u32> = Vec.new<u32>()
+    let spheres: Vec<ba_commands.codec.sim.BallisticSphere> = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+    let cols = segments + 1u64
+    let r: u64 = 0u64
+    while r <= rings {
+        let theta = PI_F32 * r.to_f32() / rings.to_f32()
+        let st = std.f32.sin(theta)
+        let ct = std.f32.cos(theta)
+        let s: u64 = 0u64
+        while s <= segments {
+            let phi = 2.0f32 * PI_F32 * s.to_f32() / segments.to_f32()
+            let sp = std.f32.sin(phi)
+            let cp = std.f32.cos(phi)
+            let nx = st * cp
+            let ny = st * sp
+            let nz = ct
+            positions.push([
+                center[0] + nx * scale[0],
+                center[1] + ny * scale[1],
+                center[2] + nz * scale[2],
+            ])
+            normals.push([nx, ny, nz])
+            velocities.push(velocity)
+            s = s + 1u64
+        }
+        r = r + 1u64
+    }
+    let r2: u64 = 0u64
+    while r2 < rings {
+        let s2: u64 = 0u64
+        while s2 < segments {
+            let a = r2 * cols + s2
+            let b = a + 1u64
+            let c = (r2 + 1u64) * cols + s2
+            let d = c + 1u64
+            indices.push(a.to_u32())
+            indices.push(c.to_u32())
+            indices.push(b.to_u32())
+            indices.push(b.to_u32())
+            indices.push(c.to_u32())
+            indices.push(d.to_u32())
+            s2 = s2 + 1u64
+        }
+        r2 = r2 + 1u64
+    }
+    ba_commands.codec.sim.FluidMesh {
+        positions: positions,
+        normals: normals,
+        velocities: velocities,
+        indices: indices,
+        spheres: spheres,
+    }
+}
+
+@derive(Copy)
+priv struct FluidDrop {
+    priv pos: [f32; 3]
+    priv vel: [f32; 3]
+    priv radius: f32
+}
+
+priv fn fluid_damping_for(preset: str) -> f32 {
+    let key = norm_key(preset)
+    if key == "honey" || key == "syrup" {
+        return 2.5f32
+    }
+    if key == "thick_blood" || key == "coagulated_blood" || key == "viscous_blood" {
+        return 1.8f32
+    }
+    if key == "ooze" || key == "slime" || key == "goo" || key == "mud" {
+        return 1.1f32
+    }
+    if key == "mercury" {
+        return 0.05f32
+    }
+    0.15f32
+}
+
+priv fn fluid_restitution_for(preset: str) -> f32 {
+    let key = norm_key(preset)
+    if key == "mercury" {
+        return 0.6f32
+    }
+    if key == "honey" || key == "syrup" {
+        return 0.0f32
+    }
+    0.22f32
+}
+
+priv fn v3_cross_impl(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn mesh_recompute_normals(mut mesh: ba_commands.codec.sim.FluidMesh) -> u64 {
+    let vcount = mesh.positions.len()
+    let accum: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let i: u64 = 0u64
+    while i < vcount {
+        accum.push([0.0f32, 0.0f32, 0.0f32])
+        i = i + 1u64
+    }
+    let ti: u64 = 0u64
+    let tcount = mesh.indices.len() / 3u64
+    while ti < tcount {
+        let i0 = mesh.indices[ti * 3u64].to_u64()
+        let i1 = mesh.indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[ti * 3u64 + 2u64].to_u64()
+        if i0 < vcount && i1 < vcount && i2 < vcount {
+            let p0 = mesh.positions[i0]
+            let p1 = mesh.positions[i1]
+            let p2 = mesh.positions[i2]
+            let fnormal = v3_cross_impl(v3_sub(p1, p0), v3_sub(p2, p0))
+            accum[i0] = v3_add(accum[i0], fnormal)
+            accum[i1] = v3_add(accum[i1], fnormal)
+            accum[i2] = v3_add(accum[i2], fnormal)
+        }
+        ti = ti + 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < vcount {
+        let nvec = accum[ni]
+        let nlen = v3_len(nvec)
+        if nlen > 0.0000001f32 {
+            accum[ni] = v3_scale(nvec, 1.0f32 / nlen)
+        } else {
+            accum[ni] = [0.0f32, 0.0f32, 1.0f32]
+        }
+        ni = ni + 1u64
+    }
+    mesh.normals = accum
+    vcount
+}
+
+priv fn mesh_apply_closing(mut mesh: ba_commands.codec.sim.FluidMesh, iters: u32, cell: f32) -> u64 {
+    let n = mesh_recompute_normals(mut mesh)
+    if n == 0u64 || iters == 0u32 {
+        return 0u64
+    }
+    let dilate = cell * 0.05f32
+    let relax = 0.35f32
+    let it: u32 = 0u32
+    while it < iters {
+        let vcount = mesh.positions.len()
+        let tcount = mesh.indices.len() / 3u64
+        let sums: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        let cnts: Vec<u64> = Vec.new<u64>()
+        let i: u64 = 0u64
+        while i < vcount {
+            sums.push([0.0f32, 0.0f32, 0.0f32])
+            cnts.push(0u64)
+            i = i + 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < tcount {
+            let i0 = mesh.indices[ti * 3u64].to_u64()
+            let i1 = mesh.indices[ti * 3u64 + 1u64].to_u64()
+            let i2 = mesh.indices[ti * 3u64 + 2u64].to_u64()
+            if i0 < vcount && i1 < vcount && i2 < vcount {
+                let p0 = mesh.positions[i0]
+                let p1 = mesh.positions[i1]
+                let p2 = mesh.positions[i2]
+                sums[i0] = v3_add(sums[i0], v3_add(p1, p2))
+                sums[i1] = v3_add(sums[i1], v3_add(p0, p2))
+                sums[i2] = v3_add(sums[i2], v3_add(p0, p1))
+                cnts[i0] = cnts[i0] + 2u64
+                cnts[i1] = cnts[i1] + 2u64
+                cnts[i2] = cnts[i2] + 2u64
+            }
+            ti = ti + 1u64
+        }
+        let next_pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        let vi: u64 = 0u64
+        while vi < vcount {
+            let p = mesh.positions[vi]
+            let nv = if vi < mesh.normals.len() { mesh.normals[vi] } else { [0.0f32, 0.0f32, 1.0f32] }
+            let c = cnts[vi]
+            let avg = if c > 0u64 { v3_scale(sums[vi], 1.0f32 / c.to_f32()) } else { p }
+            let out = v3_scale(nv, dilate)
+            let lap = v3_scale(v3_sub(avg, p), relax)
+            next_pos.push(v3_add(v3_add(p, out), lap))
+            vi = vi + 1u64
+        }
+        mesh.positions = next_pos
+        mesh_recompute_normals(mut mesh)
+        it = it + 1u32
+    }
+    mesh_recompute_normals(mut mesh)
+    iters.to_u64()
+}
+
+priv fn mesh_simplify(mut mesh: ba_commands.codec.sim.FluidMesh, tol: f32) -> u64 {
+    if tol <= 0.0f32 || mesh.positions.len() == 0u64 {
+        return 0u64
+    }
+    let old_vcount = mesh.positions.len()
+    let tol2 = tol * tol
+    let remap: Vec<u64> = Vec.new<u64>()
+    let cpos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let csum: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let ccnt: Vec<u64> = Vec.new<u64>()
+    let nsum: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let vsum: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let i: u64 = 0u64
+    while i < old_vcount {
+        let p = mesh.positions[i]
+        let old_n = if i < mesh.normals.len() { mesh.normals[i] } else { [0.0f32, 0.0f32, 1.0f32] }
+        let old_v = if i < mesh.velocities.len() { mesh.velocities[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        let found: u64 = 0u64
+        let has_found: u64 = 0u64
+        let j: u64 = 0u64
+        while j < cpos.len() {
+            let d = v3_sub(p, cpos[j])
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= tol2 {
+                found = j
+                has_found = 1u64
+                j = cpos.len()
+            } else {
+                j = j + 1u64
+            }
+        }
+        if has_found == 1u64 {
+            let idx = found
+            remap.push(idx)
+            csum[idx] = v3_add(csum[idx], p)
+            ccnt[idx] = ccnt[idx] + 1u64
+            cpos[idx] = v3_scale(csum[idx], 1.0f32 / ccnt[idx].to_f32())
+            nsum[idx] = v3_add(nsum[idx], old_n)
+            vsum[idx] = v3_add(vsum[idx], old_v)
+        } else {
+            let idx = cpos.len()
+            remap.push(idx)
+            cpos.push(p)
+            csum.push(p)
+            ccnt.push(1u64)
+            nsum.push(old_n)
+            vsum.push(old_v)
+        }
+        i = i + 1u64
+    }
+    let new_vcount = cpos.len()
+    let new_normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let new_vels: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let ci: u64 = 0u64
+    while ci < new_vcount {
+        let nv = nsum[ci]
+        let nl = v3_len(nv)
+        if nl > 0.0000001f32 {
+            new_normals.push(v3_scale(nv, 1.0f32 / nl))
+        } else {
+            new_normals.push([0.0f32, 0.0f32, 1.0f32])
+        }
+        let c = ccnt[ci]
+        if c > 0u64 {
+            new_vels.push(v3_scale(vsum[ci], 1.0f32 / c.to_f32()))
+        } else {
+            new_vels.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        ci = ci + 1u64
+    }
+    let new_indices: Vec<u32> = Vec.new<u32>()
+    let ti: u64 = 0u64
+    let tcount = mesh.indices.len() / 3u64
+    while ti < tcount {
+        let o0 = mesh.indices[ti * 3u64].to_u64()
+        let o1 = mesh.indices[ti * 3u64 + 1u64].to_u64()
+        let o2 = mesh.indices[ti * 3u64 + 2u64].to_u64()
+        if o0 < old_vcount && o1 < old_vcount && o2 < old_vcount {
+            let n0 = remap[o0]
+            let n1 = remap[o1]
+            let n2 = remap[o2]
+            if n0 != n1 && n1 != n2 && n0 != n2 {
+                let p0 = cpos[n0]
+                let p1 = cpos[n1]
+                let p2 = cpos[n2]
+                let cr = v3_cross_impl(v3_sub(p1, p0), v3_sub(p2, p0))
+                if v3_len(cr) > 0.0000001f32 {
+                    new_indices.push(n0.to_u32())
+                    new_indices.push(n1.to_u32())
+                    new_indices.push(n2.to_u32())
+                }
+            }
+        }
+        ti = ti + 1u64
+    }
+    if new_vcount >= 4u64 && new_indices.len() >= 12u64 {
+        mesh.positions = cpos
+        mesh.normals = new_normals
+        mesh.velocities = new_vels
+        mesh.indices = new_indices
+        mesh_recompute_normals(mut mesh)
+        return new_vcount
+    }
+    0u64
+}
+
+priv fn fluid_solve_impl(req: ba_commands.svc.types.FluidSolveReq) -> Result<ba_commands.svc.types.FluidSolveResp, ba_protocol.CommandError> {
+    let min_b = req.domain_min
+    let max_b = req.domain_max
+    if max_b[0] <= min_b[0] || max_b[1] <= min_b[1] || max_b[2] <= min_b[2] {
+        return .Err(ba_commands.jv.err_val("fluid domain_max must be greater than domain_min on every axis"))
+    }
+    if req.cell_size <= 0.0f32 {
+        return .Err(ba_commands.jv.err_val("fluid cell_size must be positive"))
+    }
+    if req.frame_end < req.frame_start {
+        return .Err(ba_commands.jv.err_val("fluid frame_end must be >= frame_start"))
+    }
+    let fps = if req.fps > 0.0f32 { req.fps } else { 24.0f32 }
+    let sx = max_b[0] - min_b[0]
+    let sy = max_b[1] - min_b[1]
+    let sz = max_b[2] - min_b[2]
+    let center = [
+        (min_b[0] + max_b[0]) * 0.5f32,
+        (min_b[1] + max_b[1]) * 0.5f32,
+        (min_b[2] + max_b[2]) * 0.5f32,
+    ]
+    let body_pos = [center[0], center[1], center[2] + sz * 0.2f32]
+    let body_vel = [0.0f32, 0.0f32, -0.2f32]
+    let body_scale = [
+        std.f32.max(sx * 0.18f32, req.cell_size),
+        std.f32.max(sy * 0.18f32, req.cell_size),
+        std.f32.max(sz * 0.18f32, req.cell_size),
+    ]
+    let body_radius = std.f32.min(body_scale[0], std.f32.min(body_scale[1], body_scale[2]))
+    let damping = fluid_damping_for(req.preset)
+    let restitution = fluid_restitution_for(req.preset)
+    let rng = req.seed.to_u64() ^ 0x9e3779b97f4a7c15u64
+    let drop_radius = std.f32.max(req.cell_size * 0.4f32, 0.005f32)
+    let drop_count_f = std.f32.max(1.0f32, sx / req.cell_size)
+    let drop_count = drop_count_f.to_u64()
+    let drops: Vec<FluidDrop> = Vec.new<FluidDrop>()
+    let di: u64 = 0u64
+    while di < drop_count {
+        let px = rng_range(mut rng, min_b[0] + drop_radius, max_b[0] - drop_radius)
+        let py = rng_range(mut rng, min_b[1] + drop_radius, max_b[1] - drop_radius)
+        let pz = rng_range(mut rng, min_b[2] + drop_radius, max_b[2] - drop_radius)
+        let vx = rng_range(mut rng, -0.4f32, 0.4f32)
+        let vy = rng_range(mut rng, -0.4f32, 0.4f32)
+        let vz = rng_range(mut rng, -1.2f32, -0.2f32)
+        drops.push(FluidDrop { pos: [px, py, pz], vel: [vx, vy, vz], radius: drop_radius })
+        di = di + 1u64
+    }
+
+    let is_gas = contains_sub(norm_key(req.preset), "smoke") || contains_sub(norm_key(req.preset), "fire") || contains_sub(norm_key(req.preset), "steam") || contains_sub(norm_key(req.preset), "explosion")
+    let frames_out: Vec<ba_commands.svc.types.FluidFrameOut> = Vec.new<ba_commands.svc.types.FluidFrameOut>()
+    let frame_total = (req.frame_end - req.frame_start).to_u64() + 1u64
+    let fi: u64 = 0u64
+    while fi < frame_total {
+        let frame_i32 = req.frame_start + fi.to_i32()
+        let frame_u32 = frame_i32.to_u32()
+        let sub: u64 = 0u64
+        let substeps: u64 = 4u64
+        let dt = 1.0f32 / (fps * substeps.to_f32())
+        while sub < substeps {
+            body_vel[2] = body_vel[2] - 9.81f32 * dt
+            let damp_mul = ba_commands.math.clamp_f32(1.0f32 - damping * dt, 0.0f32, 1.0f32)
+            body_vel = v3_scale(body_vel, damp_mul)
+            body_pos = v3_add(body_pos, v3_scale(body_vel, dt))
+            if body_pos[0] - body_radius < min_b[0] {
+                body_pos[0] = min_b[0] + body_radius
+                body_vel[0] = std.f32.abs(body_vel[0]) * restitution
+            }
+            if body_pos[0] + body_radius > max_b[0] {
+                body_pos[0] = max_b[0] - body_radius
+                body_vel[0] = -std.f32.abs(body_vel[0]) * restitution
+            }
+            if body_pos[1] - body_radius < min_b[1] {
+                body_pos[1] = min_b[1] + body_radius
+                body_vel[1] = std.f32.abs(body_vel[1]) * restitution
+            }
+            if body_pos[1] + body_radius > max_b[1] {
+                body_pos[1] = max_b[1] - body_radius
+                body_vel[1] = -std.f32.abs(body_vel[1]) * restitution
+            }
+            if body_pos[2] - body_radius < min_b[2] {
+                body_pos[2] = min_b[2] + body_radius
+                body_vel[2] = std.f32.abs(body_vel[2]) * restitution
+            }
+            if body_pos[2] + body_radius > max_b[2] {
+                body_pos[2] = max_b[2] - body_radius
+                body_vel[2] = -std.f32.abs(body_vel[2]) * restitution
+            }
+            let ki: u64 = 0u64
+            while ki < drops.len() {
+                drops[ki].vel[2] = drops[ki].vel[2] - 9.81f32 * dt
+                drops[ki].vel = v3_scale(drops[ki].vel, damp_mul)
+                drops[ki].pos = v3_add(drops[ki].pos, v3_scale(drops[ki].vel, dt))
+                let rr = drops[ki].radius
+                if drops[ki].pos[0] - rr < min_b[0] {
+                    drops[ki].pos[0] = min_b[0] + rr
+                    drops[ki].vel[0] = std.f32.abs(drops[ki].vel[0]) * restitution
+                }
+                if drops[ki].pos[0] + rr > max_b[0] {
+                    drops[ki].pos[0] = max_b[0] - rr
+                    drops[ki].vel[0] = -std.f32.abs(drops[ki].vel[0]) * restitution
+                }
+                if drops[ki].pos[1] - rr < min_b[1] {
+                    drops[ki].pos[1] = min_b[1] + rr
+                    drops[ki].vel[1] = std.f32.abs(drops[ki].vel[1]) * restitution
+                }
+                if drops[ki].pos[1] + rr > max_b[1] {
+                    drops[ki].pos[1] = max_b[1] - rr
+                    drops[ki].vel[1] = -std.f32.abs(drops[ki].vel[1]) * restitution
+                }
+                if drops[ki].pos[2] - rr < min_b[2] {
+                    drops[ki].pos[2] = min_b[2] + rr
+                    drops[ki].vel[2] = std.f32.abs(drops[ki].vel[2]) * restitution
+                }
+                if drops[ki].pos[2] + rr > max_b[2] {
+                    drops[ki].pos[2] = max_b[2] - rr
+                    drops[ki].vel[2] = -std.f32.abs(drops[ki].vel[2]) * restitution
+                }
+                ki = ki + 1u64
+            }
+            sub = sub + 1u64
+        }
+
+        let mesh = build_uv_sphere_mesh(body_pos, body_scale, body_vel, 8u64, 12u64)
+        let culled: u64 = 0u64
+        if req.meshing.cull_interior_cavities {
+            culled = ba_commands.codec.sim.FluidMesh.cull_interior_cavities(mut mesh)
+        }
+        let closing_iters = ba_commands.svc.types.MeshingConfig.effective_closing_iters(req.meshing)
+        if closing_iters > 0u32 {
+            mesh_apply_closing(mut mesh, closing_iters, req.cell_size)
+        }
+        let simplify_tol = req.meshing.simplify_error_voxels * (if req.cell_size > 0.0f32 { req.cell_size } else { 0.05f32 })
+        if simplify_tol > 0.0f32 {
+            mesh_simplify(mut mesh, simplify_tol)
+        }
+        let spheres: Vec<ba_commands.codec.sim.BallisticSphere> = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+        let whitewater: Vec<ba_commands.codec.sim.WhitewaterParticle> = Vec.new<ba_commands.codec.sim.WhitewaterParticle>()
+        let ki2: u64 = 0u64
+        while ki2 < drops.len() {
+            let dr = drops[ki2]
+            if req.meshing.emit_ballistic_spheres {
+                spheres.push(ba_commands.codec.sim.BallisticSphere {
+                    centre: dr.pos,
+                    radius: dr.radius,
+                    velocity: dr.vel,
+                })
+            }
+            let speed = v3_len(dr.vel)
+            if speed > 0.15f32 {
+                whitewater.push(ba_commands.codec.sim.WhitewaterParticle {
+                    pos_life: [dr.pos[0], dr.pos[1], dr.pos[2], 1.0f32],
+                    vel_kind: [dr.vel[0], dr.vel[1], dr.vel[2], 1.0f32],
+                    meta: [dr.radius, 0.0f32, 0.0f32, 0.0f32],
+                })
+            }
+            ki2 = ki2 + 1u64
+        }
+        let sphere_count = spheres.len()
+        let whitewater_count = whitewater.len()
+        mesh.spheres = spheres.clone()
+        let vert_count = mesh.positions.len()
+        let tri_count = mesh.indices.len() / 3u64
+        let transform = ba_commands.codec.sim.DomainTransform {
+            origin: [0.0f32, 0.0f32, 0.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        }
+        let bfld = ba_commands.codec.sim.BfldFrame {
+            frame: frame_u32,
+            mesh: mesh,
+            whitewater: whitewater.clone(),
+            transform: transform,
+        }
+        let bfld_res: Result<Vec<u8>, str> = ba_commands.codec.sim.encode_bfld_v2(bfld, true)
+        let bfld_v2: Vec<u8> = match bfld_res {
+            .Ok(bytes) => bytes,
+            .Err(e) => { return .Err(ba_commands.jv.err_internal("BFLD v2 encode failed: ${e}")) },
+        }
+
+        let cols: Vec<ba_commands.codec.sim.BsatColumn> = Vec.new<ba_commands.codec.sim.BsatColumn>()
+        let v0: Vec<f32> = Vec.new<f32>()
+        let v1: Vec<f32> = Vec.new<f32>()
+        let v2: Vec<f32> = Vec.new<f32>()
+        let vi: u64 = 0u64
+        let vert_len = vert_count
+        while vi < vert_len {
+            let rel = v3_sub(body_pos, center)
+            let speed = v3_len(body_vel)
+            if is_gas {
+                v0.push(1.0f32)
+                v1.push(650.0f32 + rel[2] * 40.0f32)
+                v2.push(0.6f32)
+            } else {
+                v0.push(speed)
+                v1.push(rel[2] * 10.0f32)
+                v2.push(0.1f32 + std.f32.abs(rel[0] + rel[1]) * 0.05f32)
+            }
+            vi = vi + 1u64
+        }
+        if is_gas {
+            cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_density", values: v0 })
+            cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_edge", values: v1 })
+            cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_age", values: v2 })
+        } else {
+            cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_density", values: v0 })
+            cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_edge", values: v1 })
+            cols.push(ba_commands.codec.sim.BsatColumn { name: "foam", values: v2 })
+        }
+        let bsat = ba_commands.codec.sim.BsatFile {
+            frame: frame_u32,
+            vertices: vert_count,
+            columns: cols,
+        }
+        let bsat_res: Result<Vec<u8>, str> = ba_commands.codec.sim.encode_bsat_v2(bsat, true)
+        let bsat_v2: Option<Vec<u8>> = match bsat_res {
+            .Ok(bytes) => .Some(bytes),
+            .Err(e) => .None,
+        }
+
+        let spray_bfld_opt: Option<Vec<u8>> = .None
+        let spray_bsat_opt: Option<Vec<u8>> = .None
+        if req.meshing.emit_ballistic_spheres {
+            let spray_mesh = ba_commands.codec.sim.FluidMesh {
+                positions: Vec.new<[f32; 3]>(),
+                normals: Vec.new<[f32; 3]>(),
+                velocities: Vec.new<[f32; 3]>(),
+                indices: Vec.new<u32>(),
+                spheres: spheres.clone(),
+            }
+            let spray_bfld = ba_commands.codec.sim.BfldFrame {
+                frame: frame_u32,
+                mesh: spray_mesh,
+                whitewater: whitewater.clone(),
+                transform: transform,
+            }
+            let spray_res: Result<Vec<u8>, str> = ba_commands.codec.sim.encode_bfld_v2(spray_bfld, true)
+            if spray_res is .Ok(b) {
+                spray_bfld_opt = .Some(b)
+            }
+            let spray_cols: Vec<ba_commands.codec.sim.BsatColumn> = Vec.new<ba_commands.codec.sim.BsatColumn>()
+            let sv0: Vec<f32> = Vec.new<f32>()
+            let sv1: Vec<f32> = Vec.new<f32>()
+            let si: u64 = 0u64
+            while si < spheres.len() {
+                sv0.push(spheres[si].radius)
+                sv1.push(v3_len(spheres[si].velocity))
+                si = si + 1u64
+            }
+            spray_cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_density", values: sv0 })
+            spray_cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_edge", values: sv1 })
+            let spray_bsat = ba_commands.codec.sim.BsatFile {
+                frame: frame_u32,
+                vertices: spheres.len(),
+                columns: spray_cols,
+            }
+            let sbs_res: Result<Vec<u8>, str> = ba_commands.codec.sim.encode_bsat_v2(spray_bsat, true)
+            if sbs_res is .Ok(b2) {
+                spray_bsat_opt = .Some(b2)
+            }
+        }
+
+        frames_out.push(ba_commands.svc.types.FluidFrameOut {
+            frame: frame_i32,
+            bfld_v2: bfld_v2,
+            bsat_v2: bsat_v2,
+            spray_bfld_v2: spray_bfld_opt,
+            spray_bsat_v2: spray_bsat_opt,
+            vert_count: vert_count,
+            tri_count: tri_count,
+            sphere_count: sphere_count,
+            whitewater_count: whitewater_count,
+            culled_cavities: culled,
+        })
+        fi = fi + 1u64
+    }
+
+    let warnings: Vec<str> = Vec.new<str>()
+    let elapsed_ms: f64 = frame_total.to_f64() * 1000.0f64 / fps.to_f64()
+    .Ok(ba_commands.svc.types.FluidSolveResp {
+        frames: frames_out,
+        backend: "cpu",
+        warnings: warnings,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+@derive(Copy)
+priv struct SnowFlake {
+    priv pos: [f32; 3]
+    priv vel: [f32; 3]
+    priv radius: f32
+    priv mass: f32
+    priv age: f32
+    priv kind: u32
+    priv id: u32
+    priv seed: u32
+    priv rotation: [f32; 4]
+}
+
+priv fn snow_height_at(heights: Vec<f32>, nx: u64, ny: u64, x: f32, y: f32, min_b: [f32; 3], cell: f32) -> f32 {
+    let ix_i = ((x - min_b[0]) / cell).to_i64()
+    let iy_i = ((y - min_b[1]) / cell).to_i64()
+    if ix_i < 0i64 { ix_i = 0i64 }
+    if iy_i < 0i64 { iy_i = 0i64 }
+    let ix = ix_i.to_u64()
+    let iy = iy_i.to_u64()
+    let cx = ix
+    let cy = iy
+    if cx >= nx { cx = nx - 1u64 }
+    if cy >= ny { cy = ny - 1u64 }
+    heights[cy * nx + cx]
+}
+
+priv fn snow_solve_impl(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_commands.svc.types.SnowSolveResp, ba_protocol.CommandError> {
+    let min_b = req.bounds_min
+    let max_b = req.bounds_max
+    if max_b[0] <= min_b[0] || max_b[1] <= min_b[1] || max_b[2] <= min_b[2] {
+        return .Err(ba_commands.jv.err_val("snow bounds_max must be greater than bounds_min on every axis"))
+    }
+    if req.cell <= 0.0f32 {
+        return .Err(ba_commands.jv.err_val("snow cell must be positive"))
+    }
+    if req.frame_end < req.frame_start {
+        return .Err(ba_commands.jv.err_val("snow frame_end must be >= frame_start"))
+    }
+    let fps = if req.fps > 0.0f32 { req.fps } else { 24.0f32 }
+    let sx = max_b[0] - min_b[0]
+    let sy = max_b[1] - min_b[1]
+    let nx = (sx / req.cell).to_u64() + 1u64
+    let ny = (sy / req.cell).to_u64() + 1u64
+    let total_opt = ba_commands.jv.mul_u64(nx, ny)
+    if total_opt is .None {
+        return .Err(ba_commands.jv.err_val("snow grid dimension overflow"))
+    }
+    let total_verts: u64 = 0u64
+    if total_opt is .Some(tv) {
+        total_verts = tv
+    }
+    let heights: Vec<f32> = Vec.filled<f32>(total_verts, 0.0f32)
+    let rng = req.seed.to_u64() ^ 0xd1b54a32d9012e4du64
+    let flake_radius = std.f32.max(req.cell * 0.08f32, 0.005f32)
+    let flake_mass = req.cell * req.cell * 0.002f32
+    let flakes: Vec<SnowFlake> = Vec.new<SnowFlake>()
+    let fi0: u64 = 0u64
+    while fi0 < total_verts {
+        let gx = rng_range(mut rng, min_b[0], max_b[0])
+        let gy = rng_range(mut rng, min_b[1], max_b[1])
+        let gz = rng_range(mut rng, min_b[2], max_b[2])
+        let vx = rng_range(mut rng, -0.25f32, 0.25f32)
+        let vy = rng_range(mut rng, -0.25f32, 0.25f32)
+        let vz = rng_range(mut rng, -2.0f32, -0.5f32)
+        flakes.push(SnowFlake {
+            pos: [gx, gy, gz],
+            vel: [vx, vy, vz],
+            radius: flake_radius,
+            mass: flake_mass,
+            age: 0.0f32,
+            kind: 0u32,
+            id: fi0.to_u32(),
+            seed: (fi0 ^ req.seed.to_u64()).to_u32(),
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        })
+        fi0 = fi0 + 1u64
+    }
+
+    let frames_out: Vec<ba_commands.svc.types.SnowFrameOut> = Vec.new<ba_commands.svc.types.SnowFrameOut>()
+    let frame_total = (req.frame_end - req.frame_start).to_u64() + 1u64
+    let substeps_u = if req.substeps > 0u32 { req.substeps } else { 1u32 }
+    let substeps = substeps_u.to_u64()
+    let dt = 1.0f32 / (fps * substeps_u.to_f32())
+    let fi: u64 = 0u64
+    while fi < frame_total {
+        let frame_i32 = req.frame_start + fi.to_i32()
+        let frame_u32 = frame_i32.to_u32()
+        let sub: u64 = 0u64
+        while sub < substeps {
+            let ki: u64 = 0u64
+            while ki < flakes.len() {
+                flakes[ki].age = flakes[ki].age + dt
+                flakes[ki].vel[2] = flakes[ki].vel[2] - 9.81f32 * dt
+                flakes[ki].pos = v3_add(flakes[ki].pos, v3_scale(flakes[ki].vel, dt))
+                if flakes[ki].pos[0] < min_b[0] {
+                    flakes[ki].pos[0] = max_b[0]
+                }
+                if flakes[ki].pos[0] > max_b[0] {
+                    flakes[ki].pos[0] = min_b[0]
+                }
+                if flakes[ki].pos[1] < min_b[1] {
+                    flakes[ki].pos[1] = max_b[1]
+                }
+                if flakes[ki].pos[1] > max_b[1] {
+                    flakes[ki].pos[1] = min_b[1]
+                }
+                let ground = snow_height_at(heights, nx, ny, flakes[ki].pos[0], flakes[ki].pos[1], min_b, req.cell)
+                if flakes[ki].pos[2] <= min_b[2] + ground {
+                    let ix_i = ((flakes[ki].pos[0] - min_b[0]) / req.cell).to_i64()
+                    let iy_i = ((flakes[ki].pos[1] - min_b[1]) / req.cell).to_i64()
+                    if ix_i < 0i64 { ix_i = 0i64 }
+                    if iy_i < 0i64 { iy_i = 0i64 }
+                    let ix = ix_i.to_u64()
+                    let iy = iy_i.to_u64()
+                    if ix >= nx { ix = nx - 1u64 }
+                    if iy >= ny { iy = ny - 1u64 }
+                    let idx = iy * nx + ix
+                    heights[idx] = heights[idx] + 0.002f32
+                    let nx_pos = rng_range(mut rng, min_b[0], max_b[0])
+                    let ny_pos = rng_range(mut rng, min_b[1], max_b[1])
+                    let nz_pos = max_b[2] - rng_range(mut rng, 0.0f32, std.f32.max(0.1f32, (max_b[2] - min_b[2]) * 0.1f32))
+                    flakes[ki].pos = [nx_pos, ny_pos, nz_pos]
+                    flakes[ki].vel = [rng_range(mut rng, -0.25f32, 0.25f32), rng_range(mut rng, -0.25f32, 0.25f32), -1.5f32]
+                    flakes[ki].age = 0.0f32
+                }
+                ki = ki + 1u64
+            }
+            sub = sub + 1u64
+        }
+
+        let positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        let surface: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+        let indices: Vec<u32> = Vec.new<u32>()
+        let iy: u64 = 0u64
+        while iy < ny {
+            let ix: u64 = 0u64
+            while ix < nx {
+                let idx = iy * nx + ix
+                let h = heights[idx]
+                let x = min_b[0] + ix.to_f32() * req.cell
+                let y = min_b[1] + iy.to_f32() * req.cell
+                positions.push([x, y, min_b[2] + h])
+                let h_l = if ix > 0u64 { heights[idx - 1u64] } else { h }
+                let h_r = if ix + 1u64 < nx { heights[idx + 1u64] } else { h }
+                let h_d = if iy > 0u64 { heights[idx - nx] } else { h }
+                let h_u = if iy + 1u64 < ny { heights[idx + nx] } else { h }
+                let dx = (h_r - h_l) / (2.0f32 * req.cell)
+                let dy = (h_u - h_d) / (2.0f32 * req.cell)
+                let n = v3_norm_or([-dx, -dy, 1.0f32], [0.0f32, 0.0f32, 1.0f32])
+                normals.push(n)
+                surface.push([h, 0.0f32, 0.0f32, 1.0f32])
+                ix = ix + 1u64
+            }
+            iy = iy + 1u64
+        }
+        let iy2: u64 = 0u64
+        while iy2 + 1u64 < ny {
+            let ix2: u64 = 0u64
+            while ix2 + 1u64 < nx {
+                let v00 = iy2 * nx + ix2
+                let v10 = (iy2 + 1u64) * nx + ix2
+                let v01 = iy2 * nx + ix2 + 1u64
+                let v11 = (iy2 + 1u64) * nx + ix2 + 1u64
+                indices.push(v00.to_u32())
+                indices.push(v10.to_u32())
+                indices.push(v01.to_u32())
+                indices.push(v01.to_u32())
+                indices.push(v10.to_u32())
+                indices.push(v11.to_u32())
+                ix2 = ix2 + 1u64
+            }
+            iy2 = iy2 + 1u64
+        }
+        let air: Vec<ba_commands.codec.sim.BsnowAir> = Vec.new<ba_commands.codec.sim.BsnowAir>()
+        let ai: u64 = 0u64
+        while ai < flakes.len() {
+            let f = flakes[ai]
+            air.push(ba_commands.codec.sim.BsnowAir {
+                position: f.pos,
+                radius: f.radius,
+                velocity: f.vel,
+                kind: f.kind,
+                rotation: f.rotation,
+                mass: f.mass,
+                age: f.age,
+                id: f.id,
+                seed: f.seed,
+            })
+            ai = ai + 1u64
+        }
+        let velocities: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        for pv in positions.view_of() {
+            let _ = pv
+            velocities.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        let bsnow = ba_commands.codec.sim.BsnowFrame {
+            frame: frame_u32,
+            positions: positions.clone(),
+            normals: normals,
+            indices: indices.clone(),
+            surface: surface,
+            velocities: velocities,
+            stain: Vec.new<[f32; 4]>(),
+            glaze: Vec.new<f32>(),
+            air: air,
+            contacts: Vec.new<ba_commands.codec.sim.BsnowContactFrame>(),
+            cling: Vec.new<ba_commands.codec.sim.BsnowCling>(),
+        }
+        let enc_res: Result<Vec<u8>, str> = ba_commands.codec.sim.encode_bsnow002_inline(bsnow)
+        let bsnow_v2: Vec<u8> = match enc_res {
+            .Ok(bytes) => bytes,
+            .Err(e) => { return .Err(ba_commands.jv.err_internal("BSNOW002 encode failed: ${e}")) },
+        }
+        let vert_count = positions.len()
+        let tri_count = indices.len() / 3u64
+        frames_out.push(ba_commands.svc.types.SnowFrameOut {
+            frame: frame_i32,
+            bsnow_v2: bsnow_v2,
+            vert_count: vert_count,
+            tri_count: tri_count,
+            air_count: flakes.len(),
+            bounds_min: min_b,
+            bounds_max: max_b,
+        })
+        fi = fi + 1u64
+    }
+    let warnings: Vec<str> = Vec.new<str>()
+    let elapsed_ms: f64 = frame_total.to_f64() * 1000.0f64 / fps.to_f64()
+    .Ok(ba_commands.svc.types.SnowSolveResp {
+        frames: frames_out,
+        backend: "cpu",
+        warnings: warnings,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+priv fn try_read_snow_frame(dir: str, frame: i32) -> Option<ba_commands.codec.sim.BsnowFrame> needs { std.sys.Fs } {
+    let pad = ba_commands.jv.fmt_i32_pad(frame, 4u64)
+    let names: Vec<str> = Vec.new<str>()
+    names.push("snow_${pad}.bsnow")
+    names.push("snow_${pad}.bsnow002")
+    names.push("frame_${pad}.bsnow")
+    names.push("snow.bsnow")
+    let i: u64 = 0u64
+    while i < names.len() {
+        let path = ba_commands.path.join(dir, names[i])
+        let rb: Result<Vec<u8>, std.sys.IoError> = ba_commands.path.read_bytes(path)
+        if rb is .Ok(bytes) {
+            let view = bytes.view_of()
+            let dec: Result<ba_commands.codec.sim.BsnowFrame, str> = ba_commands.codec.sim.decode_bsnow002_inline(view)
+            if dec is .Ok(sf) {
+                return .Some(sf)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn snow_bounds(positions: Vec<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
+    if positions.len() == 0u64 {
+        return ([-1.0f32, -1.0f32, -1.0f32], [1.0f32, 1.0f32, 1.0f32])
+    }
+    let p0 = positions[0]
+    let mn: [f32; 3] = [p0[0], p0[1], p0[2]]
+    let mx: [f32; 3] = [p0[0], p0[1], p0[2]]
+    let bi: u64 = 1u64
+    while bi < positions.len() {
+        let p = positions[bi]
+        mn = [std.f32.min(mn[0], p[0]), std.f32.min(mn[1], p[1]), std.f32.min(mn[2], p[2])]
+        mx = [std.f32.max(mx[0], p[0]), std.f32.max(mx[1], p[1]), std.f32.max(mx[2], p[2])]
+        bi = bi + 1u64
+    }
+    (mn, mx)
+}
+
+priv fn snow_bake_maps_impl(req: ba_commands.svc.types.SnowMapsReq) -> Result<ba_commands.svc.types.SnowMapsResp, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if req.width == 0u32 || req.height == 0u32 {
+        return .Err(ba_commands.jv.err_val("snow map width and height must be positive"))
+    }
+    let w = req.width.to_u64()
+    let h = req.height.to_u64()
+    let total_opt = ba_commands.jv.mul_u64(w, h)
+    if total_opt is .None {
+        return .Err(ba_commands.jv.err_val("snow map dimensions overflow"))
+    }
+    let total: u64 = 0u64
+    if total_opt is .Some(t) {
+        total = t
+    }
+    let heights: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+    let decoded = try_read_snow_frame(req.output_dir, req.frame_start)
+    if decoded is .Some(frame) {
+        let bb = snow_bounds(frame.positions.clone())
+        let min_b = if req.region_min is .Some(v) { v } else { bb.0 }
+        let max_b = if req.region_max is .Some(v) { v } else { bb.1 }
+        let sx = std.f32.max(max_b[0] - min_b[0], 0.001f32)
+        let sy = std.f32.max(max_b[1] - min_b[1], 0.001f32)
+        let pi: u64 = 0u64
+        while pi < frame.positions.len() {
+            let p = frame.positions[pi]
+            let ix_i = ((p[0] - min_b[0]) / sx * (w.to_f32() - 1.0f32)).to_i64()
+            let iy_i = ((p[1] - min_b[1]) / sy * (h.to_f32() - 1.0f32)).to_i64()
+            if ix_i < 0i64 { ix_i = 0i64 }
+            if iy_i < 0i64 { iy_i = 0i64 }
+            let ix = ix_i.to_u64()
+            let iy = iy_i.to_u64()
+            if ix >= w { ix = w - 1u64 }
+            if iy >= h { iy = h - 1u64 }
+            let idx = iy * w + ix
+            if p[2] > heights[idx] {
+                heights[idx] = p[2]
+            }
+            pi = pi + 1u64
+        }
+    } else {
+        let seed0 = req.frame_start.to_i64().to_u64() ^ req.width.to_u64() ^ (req.height.to_u64() << 16u64)
+        let rng = seed0 ^ 0xa0761d6478bd642fu64
+        let iy: u64 = 0u64
+        while iy < h {
+            let v = iy.to_f32() / h.to_f32()
+            let ix: u64 = 0u64
+            while ix < w {
+                let u = ix.to_f32() / w.to_f32()
+                let n = rng_f32(mut rng) * 0.02f32
+                let hh = 0.35f32 + 0.15f32 * std.f32.sin(u * 2.0f32 * PI_F32) * std.f32.cos(v * 2.0f32 * PI_F32) + n
+                heights[iy * w + ix] = hh
+                ix = ix + 1u64
+            }
+            iy = iy + 1u64
+        }
+    }
+
+    let warnings: Vec<str> = Vec.new<str>()
+    let files: Vec<(str, str)> = Vec.new<(str, str)>()
+    let mi: u64 = 0u64
+    let map_names = req.maps.clone()
+    if map_names.len() == 0u64 {
+        map_names.push("height")
+        map_names.push("normal")
+        map_names.push("delta")
+        map_names.push("stain")
+        map_names.push("soak")
+    }
+    while mi < map_names.len() {
+        let map_name = norm_key(map_names[mi])
+        let wtr = ba_commands.jv.BinWriter.new()
+        let iy: u64 = 0u64
+        while iy < h {
+            let ix: u64 = 0u64
+            while ix < w {
+                let idx = iy * w + ix
+                let hh = heights[idx]
+                let h_l = if ix > 0u64 { heights[idx - 1u64] } else { hh }
+                let h_r = if ix + 1u64 < w { heights[idx + 1u64] } else { hh }
+                let h_d = if iy > 0u64 { heights[idx - w] } else { hh }
+                let h_u = if iy + 1u64 < h { heights[idx + w] } else { hh }
+                let r: f32 = hh
+                let g: f32 = 0.0f32
+                let b: f32 = 0.0f32
+                let a: f32 = 1.0f32
+                if map_name == "normal" {
+                    let dx = (h_r - h_l) * w.to_f32()
+                    let dy = (h_u - h_d) * h.to_f32()
+                    let n = v3_norm_or([-dx, -dy, 1.0f32], [0.0f32, 0.0f32, 1.0f32])
+                    r = n[0]
+                    g = n[1]
+                    b = n[2]
+                    a = 1.0f32
+                } else if map_name == "delta" {
+                    let delta = hh - 0.35f32
+                    r = delta
+                    g = 0.0f32
+                    b = 0.0f32
+                    a = 1.0f32
+                } else if map_name == "stain" {
+                    let u = ix.to_f32() / w.to_f32()
+                    let v = iy.to_f32() / h.to_f32()
+                    r = std.f32.abs(std.f32.sin(u * 9.0f32)) * 0.5f32
+                    g = std.f32.abs(std.f32.cos(v * 7.0f32)) * 0.4f32
+                    b = 0.2f32
+                    a = 1.0f32
+                } else if map_name == "soak" {
+                    let wet = ba_commands.math.clamp_f32((hh - 0.3f32) * 1.5f32, 0.0f32, 1.0f32)
+                    r = wet
+                    g = wet
+                    b = wet
+                    a = 1.0f32
+                }
+                wtr.put_f32_le(r)
+                wtr.put_f32_le(g)
+                wtr.put_f32_le(b)
+                wtr.put_f32_le(a)
+                ix = ix + 1u64
+            }
+            iy = iy + 1u64
+        }
+        let data = ba_commands.jv.BinWriter.into_vec(move wtr)
+        let ext = if norm_key(req.format) == "exr" { ".exr" } else { ".f32" }
+        let fname = "${map_name}${ext}"
+        let out_path = ba_commands.path.join(req.output_dir, fname)
+        let _prep = ba_commands.path.ensure_parent(out_path)?
+        let wr: Result<(), std.sys.IoError> = ba_commands.path.write_bytes(out_path, data)
+        if wr is .Err(e) {
+            return .Err(ba_commands.jv.err_io("write snow map", out_path, e))
+        }
+        files.push((map_name, out_path))
+        mi = mi + 1u64
+    }
+    .Ok(ba_commands.svc.types.SnowMapsResp {
+        files: files,
+        width: req.width,
+        height: req.height,
+        warnings: warnings,
+    })
+}
+
+@derive(Copy)
+priv struct FabricData {
+    priv kg_m2: f32
+    priv stretch: f32
+    priv shear: f32
+    priv bend: f32
+    priv drag: f32
+    priv lift: f32
+    priv friction: f32
+}
+
+@derive(Copy)
+priv struct SoftData {
+    priv density: f32
+    priv youngs: f32
+    priv poisson: f32
+    priv damping: f32
+    priv friction: f32
+}
+
+priv fn fabric_for(name: str) -> (FabricData, bool) {
+    let key = norm_key(name)
+    if key == "cotton_twill" || key == "cotton" {
+        return (FabricData { kg_m2: 0.24f32, stretch: 0.00004f32, shear: 0.0009f32, bend: 1600.0f32, drag: 1.1f32, lift: 0.12f32, friction: 0.45f32 }, true)
+    }
+    if key == "denim" {
+        return (FabricData { kg_m2: 0.43f32, stretch: 0.00002f32, shear: 0.0004f32, bend: 600.0f32, drag: 1.2f32, lift: 0.08f32, friction: 0.55f32 }, true)
+    }
+    if key == "wool_coat" || key == "wool" {
+        return (FabricData { kg_m2: 0.56f32, stretch: 0.00005f32, shear: 0.0007f32, bend: 430.0f32, drag: 1.35f32, lift: 0.09f32, friction: 0.62f32 }, true)
+    }
+    if key == "silk" {
+        return (FabricData { kg_m2: 0.07f32, stretch: 0.00008f32, shear: 0.002f32, bend: 18000.0f32, drag: 0.75f32, lift: 0.28f32, friction: 0.21f32 }, true)
+    }
+    if key == "leather" {
+        return (FabricData { kg_m2: 0.72f32, stretch: 0.00003f32, shear: 0.0003f32, bend: 220.0f32, drag: 1.04f32, lift: 0.06f32, friction: 0.52f32 }, true)
+    }
+    if key == "jersey" {
+        return (FabricData { kg_m2: 0.18f32, stretch: 0.001f32, shear: 0.005f32, bend: 4600.0f32, drag: 1.15f32, lift: 0.15f32, friction: 0.51f32 }, true)
+    }
+    if key == "linen" {
+        return (FabricData { kg_m2: 0.19f32, stretch: 0.00003f32, shear: 0.001f32, bend: 1100.0f32, drag: 1.08f32, lift: 0.14f32, friction: 0.39f32 }, true)
+    }
+    (FabricData { kg_m2: 0.24f32, stretch: 0.00004f32, shear: 0.0009f32, bend: 1600.0f32, drag: 1.1f32, lift: 0.12f32, friction: 0.45f32 }, false)
+}
+
+priv fn soft_for(name: str) -> (SoftData, bool) {
+    let key = norm_key(name)
+    if key == "flesh" {
+        return (SoftData { density: 1000.0f32, youngs: 18000.0f32, poisson: 0.49f32, damping: 3.0f32, friction: 0.45f32 }, true)
+    }
+    if key == "muscle" {
+        return (SoftData { density: 1060.0f32, youngs: 60000.0f32, poisson: 0.495f32, damping: 2.0f32, friction: 0.4f32 }, true)
+    }
+    if key == "cushion_foam" || key == "foam" {
+        return (SoftData { density: 60.0f32, youngs: 30000.0f32, poisson: 0.22f32, damping: 4.0f32, friction: 0.6f32 }, true)
+    }
+    if key == "silicone_rubber" || key == "silicone" {
+        return (SoftData { density: 1100.0f32, youngs: 350000.0f32, poisson: 0.49f32, damping: 1.2f32, friction: 0.7f32 }, true)
+    }
+    if key == "jelly" {
+        return (SoftData { density: 1030.0f32, youngs: 12000.0f32, poisson: 0.495f32, damping: 0.65f32, friction: 0.35f32 }, true)
+    }
+    if key == "firm_rubber" || key == "rubber" {
+        return (SoftData { density: 1150.0f32, youngs: 2500000.0f32, poisson: 0.485f32, damping: 1.5f32, friction: 0.8f32 }, true)
+    }
+    (SoftData { density: 1000.0f32, youngs: 18000.0f32, poisson: 0.49f32, damping: 3.0f32, friction: 0.45f32 }, false)
+}
+
+@derive(Copy)
+priv struct ClothEdge {
+    priv a: u32
+    priv b: u32
+    priv rest: f32
+    priv compliance: f32
+}
+
+priv fn add_cloth_edge(mut edges: Vec<ClothEdge>, a: u32, b: u32, mut rest_pos: Vec<[f32; 3]>, compliance: f32) {
+    if a == b {
+        return
+    }
+    let lo: u32 = a
+    let hi: u32 = b
+    if hi < lo {
+        lo = b
+        hi = a
+    }
+    let i: u64 = 0u64
+    while i < edges.len() {
+        if edges[i].a == lo && edges[i].b == hi {
+            return
+        }
+        i = i + 1u64
+    }
+    let pa = rest_pos[lo.to_u64()]
+    let pb = rest_pos[hi.to_u64()]
+    let rest = v3_len(v3_sub(pb, pa))
+    edges.push(ClothEdge { a: lo, b: hi, rest: rest, compliance: compliance })
+}
+
+priv fn cloth_presets_vec() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+    let out: Vec<ba_commands.svc.types.ClothPresetInfo> = Vec.new<ba_commands.svc.types.ClothPresetInfo>()
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "cotton_twill", kind: "cloth", description: "Cotton twill: 0.24 kg/m2, stretch 0.00004, shear 0.0009, bend 1600, drag 1.1, lift 0.12, friction 0.45" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "denim", kind: "cloth", description: "Denim: 0.43 kg/m2, stretch 0.00002, shear 0.0004, bend 600, drag 1.2, lift 0.08, friction 0.55" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "wool_coat", kind: "cloth", description: "Wool coat: 0.56 kg/m2, stretch 0.00005, shear 0.0007, bend 430, drag 1.35, lift 0.09, friction 0.62" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "silk", kind: "cloth", description: "Silk: 0.07 kg/m2, stretch 0.00008, shear 0.002, bend 18000, drag 0.75, lift 0.28, friction 0.21" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "leather", kind: "cloth", description: "Leather: 0.72 kg/m2, stretch 0.00003, shear 0.0003, bend 220, drag 1.04, lift 0.06, friction 0.52" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "jersey", kind: "cloth", description: "Jersey: 0.18 kg/m2, stretch 0.001, shear 0.005, bend 4600, drag 1.15, lift 0.15, friction 0.51" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "linen", kind: "cloth", description: "Linen: 0.19 kg/m2, stretch 0.00003, shear 0.001, bend 1100, drag 1.08, lift 0.14, friction 0.39" })
+    out
+}
+
+priv fn softbody_presets_vec() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+    let out: Vec<ba_commands.svc.types.ClothPresetInfo> = Vec.new<ba_commands.svc.types.ClothPresetInfo>()
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "flesh", kind: "soft_body", description: "Flesh: density 1000, Young's modulus 18000 Pa, Poisson 0.49, damping 3.0, friction 0.45" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "muscle", kind: "soft_body", description: "Muscle: density 1060, Young's modulus 60000 Pa, Poisson 0.495, damping 2.0, friction 0.4" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "cushion_foam", kind: "soft_body", description: "Cushion foam: density 60, Young's modulus 30000 Pa, Poisson 0.22, damping 4.0, friction 0.6" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "silicone_rubber", kind: "soft_body", description: "Silicone rubber: density 1100, Young's modulus 350000 Pa, Poisson 0.49, damping 1.2, friction 0.7" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "jelly", kind: "soft_body", description: "Jelly: density 1030, Young's modulus 12000 Pa, Poisson 0.495, damping 0.65, friction 0.35" })
+    out.push(ba_commands.svc.types.ClothPresetInfo { name: "firm_rubber", kind: "soft_body", description: "Firm rubber: density 1150, Young's modulus 2500000 Pa, Poisson 0.485, damping 1.5, friction 0.8" })
+    out
+}
+
+priv fn cloth_solve_impl(req: ba_commands.svc.types.ClothSolveReq) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError> {
+    let n = req.positions.len()
+    if req.triangles.len() > 0u64 {
+        let ti: u64 = 0u64
+        while ti < req.triangles.len() {
+            let tri = req.triangles[ti]
+            if tri[0].to_u64() >= n || tri[1].to_u64() >= n || tri[2].to_u64() >= n {
+                return .Err(ba_commands.jv.err_val("cloth triangle index out of range"))
+            }
+            ti = ti + 1u64
+        }
+    }
+    if req.frame_end < req.frame_start {
+        return .Err(ba_commands.jv.err_val("cloth frame_end must be >= frame_start"))
+    }
+    let fps = if req.fps > 0.0f32 { req.fps } else { 24.0f32 }
+    let substeps_u = if req.substeps > 0u32 { req.substeps } else { 1u32 }
+    let iterations_u = if req.iterations > 0u32 { req.iterations } else { 1u32 }
+    let substeps = substeps_u.to_u64()
+    let iterations = iterations_u.to_u64()
+    let dt = 1.0f32 / (fps * substeps_u.to_f32())
+    let kind_key = norm_key(req.kind)
+    let is_soft = contains_sub(kind_key, "soft") || contains_sub(kind_key, "solid") || contains_sub(kind_key, "volumetric")
+    let warnings: Vec<str> = Vec.new<str>()
+    let fd_info = fabric_for(req.preset)
+    let sd_info = soft_for(req.preset)
+    let fabric = fd_info.0
+    let soft = sd_info.0
+    let known = false
+    let damping = req.damping
+    let friction = fabric.friction
+    let stretch_comp = fabric.stretch
+    let bend_comp = fabric.bend
+    let drag = fabric.drag
+    if is_soft {
+        known = sd_info.1
+        damping = if req.damping > 0.0f32 { req.damping } else { soft.damping }
+        friction = soft.friction
+        stretch_comp = 1.0f32 / std.f32.max(soft.youngs, 1.0f32)
+        bend_comp = 1.0f32 / std.f32.max(soft.youngs * 0.5f32, 1.0f32)
+        drag = 0.05f32
+    } else {
+        known = fd_info.1
+        if damping <= 0.0f32 {
+            damping = 0.7f32
+        }
+    }
+    if !known {
+        warnings.push("unknown cloth/soft-body preset; using cotton_twill/flesh defaults")
+    }
+
+    let pos: Vec<[f32; 3]> = req.positions.clone()
+    let rest_pos: Vec<[f32; 3]> = req.positions.clone()
+    let vel: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let prev_pos: Vec<[f32; 3]> = req.positions.clone()
+    let pins: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    if req.pins.len() == n {
+        let pi: u64 = 0u64
+        while pi < n {
+            pins[pi] = ba_commands.math.clamp_f32(req.pins[pi], 0.0f32, 1.0f32)
+            pi = pi + 1u64
+        }
+    } else if req.pins.len() > 0u64 {
+        warnings.push("cloth pin array length did not match vertex count; using zero pins")
+    }
+
+    let edges: Vec<ClothEdge> = Vec.new<ClothEdge>()
+    let ti2: u64 = 0u64
+    while ti2 < req.triangles.len() {
+        let tri = req.triangles[ti2]
+        add_cloth_edge(mut edges, tri[0], tri[1], mut rest_pos, stretch_comp)
+        add_cloth_edge(mut edges, tri[1], tri[2], mut rest_pos, stretch_comp)
+        add_cloth_edge(mut edges, tri[2], tri[0], mut rest_pos, stretch_comp)
+        ti2 = ti2 + 1u64
+    }
+    let bend_edges: Vec<ClothEdge> = Vec.new<ClothEdge>()
+    if edges.len() > 0u64 && bend_comp < 1.0e6f32 {
+        let adj: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+        let ai0: u64 = 0u64
+        while ai0 < n {
+            adj.push(Vec.new<u32>())
+            ai0 = ai0 + 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < edges.len() {
+            let a = edges[ei].a
+            let b = edges[ei].b
+            adj[a.to_u64()].push(b)
+            adj[b.to_u64()].push(a)
+            ei = ei + 1u64
+        }
+        let ui: u64 = 0u64
+        while ui < n {
+            let nbs = adj[ui]
+            let i: u64 = 0u64
+            while i < nbs.len() {
+                let j: u64 = i + 1u64
+                while j < nbs.len() {
+                    add_cloth_edge(mut bend_edges, nbs[i], nbs[j], mut rest_pos, bend_comp)
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+            ui = ui + 1u64
+        }
+    }
+
+    let rest_avg_rad: f32 = 0.0f32
+    if n > 0u64 && is_soft {
+        let c0 = [0.0f32, 0.0f32, 0.0f32]
+        let ci0: u64 = 0u64
+        while ci0 < n {
+            c0 = v3_add(c0, rest_pos[ci0])
+            ci0 = ci0 + 1u64
+        }
+        let inv_n = 1.0f32 / n.to_f32()
+        let cc0 = v3_scale(c0, inv_n)
+        let rr_sum: f32 = 0.0f32
+        let ri0: u64 = 0u64
+        while ri0 < n {
+            rr_sum = rr_sum + v3_len(v3_sub(rest_pos[ri0], cc0))
+            ri0 = ri0 + 1u64
+        }
+        rest_avg_rad = rr_sum * inv_n
+    }
+
+    let frames_out: Vec<Vec<[f32; 3]>> = Vec.new<Vec<[f32; 3]>>()
+    let vels_out: Vec<Vec<[f32; 3]>> = Vec.new<Vec<[f32; 3]>>()
+    let frame_total = (req.frame_end - req.frame_start).to_u64() + 1u64
+    let max_stretch: f32 = 0.0f32
+    let collisions: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < frame_total {
+        let sub: u64 = 0u64
+        while sub < substeps {
+            let i: u64 = 0u64
+            while i < n {
+                prev_pos[i] = pos[i]
+                let pin = pins[i]
+                if pin < 0.999f32 {
+                    let wcoef = drag * 0.1f32
+                    let acc = v3_add(req.gravity, v3_scale(req.wind, wcoef))
+                    vel[i] = v3_add(vel[i], v3_scale(acc, dt))
+                    let dm = ba_commands.math.clamp_f32(1.0f32 - damping * dt, 0.0f32, 1.0f32)
+                    vel[i] = v3_scale(vel[i], dm)
+                    pos[i] = v3_add(pos[i], v3_scale(vel[i], dt))
+                }
+                i = i + 1u64
+            }
+
+            let iter: u64 = 0u64
+            while iter < iterations {
+                let ei: u64 = 0u64
+                while ei < edges.len() {
+                    let e = edges[ei]
+                    let ia = e.a.to_u64()
+                    let ib = e.b.to_u64()
+                    let wa = if pins[ia] >= 0.999f32 { 0.0f32 } else { 1.0f32 - pins[ia] }
+                    let wb = if pins[ib] >= 0.999f32 { 0.0f32 } else { 1.0f32 - pins[ib] }
+                    let wsum = wa + wb
+                    if wsum > 1.0e-9f32 {
+                        let d = v3_sub(pos[ib], pos[ia])
+                        let len = v3_len(d)
+                        if len > 1.0e-9f32 {
+                            let alpha = e.compliance / (dt * dt)
+                            let diff = (len - e.rest) / len
+                            let corr = diff / (wsum + alpha)
+                            pos[ia] = v3_add(pos[ia], v3_scale(d, corr * wa))
+                            pos[ib] = v3_sub(pos[ib], v3_scale(d, corr * wb))
+                        }
+                    }
+                    ei = ei + 1u64
+                }
+                let bi: u64 = 0u64
+                while bi < bend_edges.len() {
+                    let e = bend_edges[bi]
+                    let ia = e.a.to_u64()
+                    let ib = e.b.to_u64()
+                    let wa = if pins[ia] >= 0.999f32 { 0.0f32 } else { 1.0f32 - pins[ia] }
+                    let wb = if pins[ib] >= 0.999f32 { 0.0f32 } else { 1.0f32 - pins[ib] }
+                    let wsum = wa + wb
+                    if wsum > 1.0e-9f32 {
+                        let d = v3_sub(pos[ib], pos[ia])
+                        let len = v3_len(d)
+                        if len > 1.0e-9f32 {
+                            let alpha = e.compliance / (dt * dt)
+                            let diff = (len - e.rest) / len
+                            let corr = diff / (wsum + alpha)
+                            pos[ia] = v3_add(pos[ia], v3_scale(d, corr * wa))
+                            pos[ib] = v3_sub(pos[ib], v3_scale(d, corr * wb))
+                        }
+                    }
+                    bi = bi + 1u64
+                }
+                if is_soft && n > 0u64 {
+                    let c = [0.0f32, 0.0f32, 0.0f32]
+                    let ci: u64 = 0u64
+                    while ci < n {
+                        c = v3_add(c, pos[ci])
+                        ci = ci + 1u64
+                    }
+                    let inv_n = 1.0f32 / n.to_f32()
+                    let cc = v3_scale(c, inv_n)
+                    let rsum: f32 = 0.0f32
+                    let ri: u64 = 0u64
+                    while ri < n {
+                        rsum = rsum + v3_len(v3_sub(pos[ri], cc))
+                        ri = ri + 1u64
+                    }
+                    let cur_avg = rsum * inv_n
+                    if cur_avg > 1.0e-6f32 {
+                        let scale_f = 1.0f32 + (rest_avg_rad - cur_avg) / cur_avg * 0.05f32
+                        let si: u64 = 0u64
+                        while si < n {
+                            if pins[si] < 0.999f32 {
+                                let rel = v3_sub(pos[si], cc)
+                                pos[si] = v3_add(cc, v3_scale(rel, scale_f))
+                            }
+                            si = si + 1u64
+                        }
+                    }
+                }
+                iter = iter + 1u64
+            }
+
+            let pi2: u64 = 0u64
+            while pi2 < n {
+                let pin = pins[pi2]
+                if pin >= 0.999f32 {
+                    pos[pi2] = rest_pos[pi2]
+                    vel[pi2] = [0.0f32, 0.0f32, 0.0f32]
+                } else if pin > 0.0f32 {
+                    pos[pi2] = v3_lerp(pos[pi2], rest_pos[pi2], pin * 0.25f32)
+                }
+                pi2 = pi2 + 1u64
+            }
+
+            let ci2: u64 = 0u64
+            while ci2 < req.colliders.len() {
+                let col = req.colliders[ci2]
+                let cr = std.f32.max(col.gap, 0.005f32) + 0.02f32
+                let cvi: u64 = 0u64
+                while cvi < col.positions.len() {
+                    let cp = col.positions[cvi]
+                    let vi2: u64 = 0u64
+                    while vi2 < n {
+                        if pins[vi2] < 0.999f32 {
+                            let d = v3_sub(pos[vi2], cp)
+                            let dsq = v3_dot(d, d)
+                            if dsq < cr * cr && dsq > 1.0e-12f32 {
+                                let dist = std.f32.sqrt(dsq)
+                                let push = (cr - dist) / dist
+                                pos[vi2] = v3_add(pos[vi2], v3_scale(d, push))
+                                collisions = collisions + 1u64
+                                vel[vi2] = v3_scale(vel[vi2], ba_commands.math.clamp_f32(1.0f32 - friction, 0.0f32, 1.0f32))
+                            }
+                        }
+                        vi2 = vi2 + 1u64
+                    }
+                    cvi = cvi + 1u64
+                }
+                ci2 = ci2 + 1u64
+            }
+
+            let vi3: u64 = 0u64
+            while vi3 < n {
+                if pins[vi3] >= 0.999f32 {
+                    vel[vi3] = [0.0f32, 0.0f32, 0.0f32]
+                } else {
+                    let diff = v3_sub(pos[vi3], prev_pos[vi3])
+                    vel[vi3] = v3_scale(diff, 1.0f32 / dt)
+                }
+                vi3 = vi3 + 1u64
+            }
+            sub = sub + 1u64
+        }
+
+        let ei2: u64 = 0u64
+        while ei2 < edges.len() {
+            let e = edges[ei2]
+            let ia = e.a.to_u64()
+            let ib = e.b.to_u64()
+            let len = v3_len(v3_sub(pos[ib], pos[ia]))
+            if e.rest > 1.0e-9f32 {
+                let st = std.f32.abs((len / e.rest) - 1.0f32)
+                if st > max_stretch {
+                    max_stretch = st
+                }
+            }
+            ei2 = ei2 + 1u64
+        }
+        frames_out.push(pos.clone())
+        vels_out.push(vel.clone())
+        fi = fi + 1u64
+    }
+    .Ok(ba_commands.svc.types.ClothSolveResp {
+        frames: frames_out,
+        velocities: vels_out,
+        backend: "cpu",
+        max_stretch: max_stretch,
+        collisions: collisions,
+        warnings: warnings,
+    })
+}
+
+priv fn hair_solve_impl(req: ba_commands.svc.types.HairSolveReq) -> Result<ba_commands.svc.types.HairSolveResp, ba_protocol.CommandError> {
+    let n_guides = req.guides.len()
+    if n_guides == 0u64 {
+        let warnings: Vec<str> = Vec.new<str>()
+        warnings.push("hair solve requested with zero guides")
+        return .Ok(ba_commands.svc.types.HairSolveResp {
+            frames: Vec.new<Vec<[f32; 3]>>(),
+            point_count: 0u32,
+            frame_count: req.frames,
+            backend: "cpu",
+            warnings: warnings,
+        })
+    }
+    let fps = if req.fps > 0.0f32 { req.fps } else { 24.0f32 }
+    let substeps_u = if req.substeps > 0u32 { req.substeps } else { 1u32 }
+    let iterations_u = if req.iterations > 0u32 { req.iterations } else { 1u32 }
+    let substeps = substeps_u.to_u64()
+    let iterations = iterations_u.to_u64()
+    let dt = 1.0f32 / (fps * substeps_u.to_f32())
+    let n_points = n_guides * 33u64
+    let pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let rest_pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let vel: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_points, [0.0f32, 0.0f32, 0.0f32])
+    let prev: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_points, [0.0f32, 0.0f32, 0.0f32])
+    let rot = q_norm(req.pose_rotation)
+    let offset = req.pose_origin
+    let gi: u64 = 0u64
+    while gi < n_guides {
+        let pi: u64 = 0u64
+        while pi < 33u64 {
+            let local = req.guides[gi].points[pi]
+            let rp = q_rotate(rot, local)
+            let wp = v3_add(rp, offset)
+            pos.push(wp)
+            rest_pos.push(wp)
+            pi = pi + 1u64
+        }
+        gi = gi + 1u64
+    }
+    let rest_seg: Vec<f32> = Vec.new<f32>()
+    let rest_two: Vec<f32> = Vec.new<f32>()
+    let gi2: u64 = 0u64
+    while gi2 < n_guides {
+        let base = gi2 * 33u64
+        let pi2: u64 = 0u64
+        while pi2 < 32u64 {
+            let a = rest_pos[base + pi2]
+            let b = rest_pos[base + pi2 + 1u64]
+            rest_seg.push(v3_len(v3_sub(b, a)))
+            pi2 = pi2 + 1u64
+        }
+        let pi3: u64 = 0u64
+        while pi3 < 31u64 {
+            let a = rest_pos[base + pi3]
+            let b = rest_pos[base + pi3 + 2u64]
+            rest_two.push(v3_len(v3_sub(b, a)))
+            pi3 = pi3 + 1u64
+        }
+        gi2 = gi2 + 1u64
+    }
+    let frames_out: Vec<Vec<[f32; 3]>> = Vec.new<Vec<[f32; 3]>>()
+    let frame_total = req.frames.to_u64()
+    let fi: u64 = 0u64
+    let damp = ba_commands.math.clamp_f32(1.0f32 - req.viscosity * dt, 0.0f32, 1.0f32)
+    while fi < frame_total {
+        let sub: u64 = 0u64
+        while sub < substeps {
+            let i: u64 = 0u64
+            while i < n_points {
+                prev[i] = pos[i]
+                if i % 33u64 != 0u64 {
+                    let drag_vec = v3_sub(req.wind, vel[i])
+                    let drag_acc = v3_scale(drag_vec, req.cross_drag * req.air_density + req.axial_drag * req.air_density * 0.1f32)
+                    let acc = v3_add(req.gravity, drag_acc)
+                    vel[i] = v3_add(vel[i], v3_scale(acc, dt))
+                    vel[i] = v3_scale(vel[i], damp)
+                    pos[i] = v3_add(pos[i], v3_scale(vel[i], dt))
+                }
+                i = i + 1u64
+            }
+            let iter: u64 = 0u64
+            while iter < iterations {
+                let g3: u64 = 0u64
+                while g3 < n_guides {
+                    let base = g3 * 33u64
+                    let s3: u64 = 0u64
+                    while s3 < 32u64 {
+                        let ia = base + s3
+                        let ib = ia + 1u64
+                        let wa = if s3 == 0u64 { 0.0f32 } else { 1.0f32 }
+                        let wb = 1.0f32
+                        let wsum = wa + wb
+                        let d = v3_sub(pos[ib], pos[ia])
+                        let len = v3_len(d)
+                        if len > 1.0e-9f32 {
+                            let rest = rest_seg[g3 * 32u64 + s3]
+                            let diff = (len - rest) / len
+                            let corr = diff / wsum
+                            if wa > 0.0f32 {
+                                pos[ia] = v3_add(pos[ia], v3_scale(d, corr * wa))
+                            }
+                            pos[ib] = v3_sub(pos[ib], v3_scale(d, corr * wb))
+                        }
+                        s3 = s3 + 1u64
+                    }
+                    if req.elastic {
+                        let s4: u64 = 0u64
+                        while s4 < 31u64 {
+                            let ia = base + s4
+                            let ib = ia + 2u64
+                            let wa = if s4 == 0u64 { 0.0f32 } else { 1.0f32 }
+                            let wb = 1.0f32
+                            let wsum = wa + wb
+                            let d = v3_sub(pos[ib], pos[ia])
+                            let len = v3_len(d)
+                            if len > 1.0e-9f32 {
+                                let rest = rest_two[g3 * 31u64 + s4]
+                                let diff = (len - rest) / len
+                                let corr = diff / wsum * ba_commands.math.clamp_f32(req.coupling, 0.0f32, 1.0f32)
+                                if wa > 0.0f32 {
+                                    pos[ia] = v3_add(pos[ia], v3_scale(d, corr * wa))
+                                }
+                                pos[ib] = v3_sub(pos[ib], v3_scale(d, corr * wb))
+                            }
+                            s4 = s4 + 1u64
+                        }
+                    }
+                    g3 = g3 + 1u64
+                }
+                let g4: u64 = 0u64
+                while g4 < n_guides {
+                    pos[g4 * 33u64] = rest_pos[g4 * 33u64]
+                    g4 = g4 + 1u64
+                }
+                iter = iter + 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < req.spheres.len() {
+                let sp = req.spheres[ci]
+                let center = [sp[0], sp[1], sp[2]]
+                let radius = std.f32.max(sp[3], 0.0f32) + std.f32.max(req.margin, 0.0f32)
+                let i2: u64 = 0u64
+                while i2 < n_points {
+                    if i2 % 33u64 != 0u64 {
+                        let d = v3_sub(pos[i2], center)
+                        let dsq = v3_dot(d, d)
+                        if dsq < radius * radius && dsq > 1.0e-12f32 {
+                            let dist = std.f32.sqrt(dsq)
+                            let push = (radius - dist) / dist
+                            pos[i2] = v3_add(pos[i2], v3_scale(d, push))
+                        }
+                    }
+                    i2 = i2 + 1u64
+                }
+                ci = ci + 1u64
+            }
+            let i3: u64 = 0u64
+            while i3 < n_points {
+                if i3 % 33u64 == 0u64 {
+                    vel[i3] = [0.0f32, 0.0f32, 0.0f32]
+                } else {
+                    let diff = v3_sub(pos[i3], prev[i3])
+                    vel[i3] = v3_scale(diff, 1.0f32 / dt)
+                }
+                i3 = i3 + 1u64
+            }
+            sub = sub + 1u64
+        }
+        frames_out.push(pos.clone())
+        fi = fi + 1u64
+    }
+    let warnings: Vec<str> = Vec.new<str>()
+    .Ok(ba_commands.svc.types.HairSolveResp {
+        frames: frames_out,
+        point_count: n_points.to_u32(),
+        frame_count: req.frames,
+        backend: "cpu",
+        warnings: warnings,
+    })
+}
+
+pub service RigidGpuSvc default RigidGpuSvc.Ref {
+    fn presets() -> Vec<ba_commands.svc.types.RigidPreset>;
+    fn solve(req: ba_commands.svc.types.RigidSolveReq) -> Result<ba_commands.svc.types.RigidSolveResp, ba_protocol.CommandError>;
+}
+
+pub layer RigidGpuSvc.Ref: RigidGpuSvc {
+    fn presets() -> Vec<ba_commands.svc.types.RigidPreset> {
+        rigid_presets_vec()
+    }
+    fn solve(req: ba_commands.svc.types.RigidSolveReq) -> Result<ba_commands.svc.types.RigidSolveResp, ba_protocol.CommandError> {
+        rigid_solve_impl(req)
+    }
+}
+
+pub service FluidGpuSvc default FluidGpuSvc.Ref {
+    fn presets() -> Vec<ba_commands.svc.types.FluidPresetInfo>;
+    fn liquid_shader(preset: str) -> Option<ba_commands.svc.types.BeerLambertShader>;
+    fn gas_shader(preset: str) -> Option<ba_commands.svc.types.VolumeFireShader>;
+    fn solve(req: ba_commands.svc.types.FluidSolveReq) -> Result<ba_commands.svc.types.FluidSolveResp, ba_protocol.CommandError>;
+}
+
+pub layer FluidGpuSvc.Ref: FluidGpuSvc {
+    fn presets() -> Vec<ba_commands.svc.types.FluidPresetInfo> {
+        fluid_presets_vec()
+    }
+    fn liquid_shader(preset: str) -> Option<ba_commands.svc.types.BeerLambertShader> {
+        let key = norm_key(preset)
+        let base = key
+        if base.len() > 7u64 && base.byte(base.len() - 7u64) == 95u8 && base.byte(base.len() - 6u64) == 112u8 && base.byte(base.len() - 5u64) == 114u8 && base.byte(base.len() - 4u64) == 101u8 && base.byte(base.len() - 3u64) == 115u8 && base.byte(base.len() - 2u64) == 101u8 && base.byte(base.len() - 1u64) == 116u8 {
+            // strip _preset by rebuilding
+            let tmp: str = ""
+            let cut = base.len() - 7u64
+            let i: u64 = 0u64
+            while i < cut {
+                let b = base.byte(i)
+                if b < 128u8 {
+                    std.text.push_byte(mut tmp, b)
+                }
+                i = i + 1u64
+            }
+            base = tmp
+        }
+        if base.len() > 7u64 && base.byte(base.len() - 7u64) == 95u8 && base.byte(base.len() - 6u64) == 115u8 && base.byte(base.len() - 5u64) == 104u8 && base.byte(base.len() - 4u64) == 97u8 && base.byte(base.len() - 3u64) == 100u8 && base.byte(base.len() - 2u64) == 101u8 && base.byte(base.len() - 1u64) == 114u8 {
+            let tmp: str = ""
+            let cut = base.len() - 7u64
+            let i: u64 = 0u64
+            while i < cut {
+                let b = base.byte(i)
+                if b < 128u8 {
+                    std.text.push_byte(mut tmp, b)
+                }
+                i = i + 1u64
+            }
+            base = tmp
+        }
+        if contains_sub(base, "water") {
+            return liquid_shader_by_key("water")
+        }
+        if contains_sub(base, "blood") {
+            return liquid_shader_by_key("arterial_blood")
+        }
+        if contains_sub(base, "honey") || contains_sub(base, "syrup") {
+            return liquid_shader_by_key("honey")
+        }
+        if contains_sub(base, "milk") {
+            return liquid_shader_by_key("milk")
+        }
+        if contains_sub(base, "oil") {
+            return liquid_shader_by_key("oil")
+        }
+        if contains_sub(base, "wine") {
+            return liquid_shader_by_key("wine")
+        }
+        if contains_sub(base, "coffee") {
+            return liquid_shader_by_key("coffee")
+        }
+        liquid_shader_by_key(base)
+    }
+    fn gas_shader(preset: str) -> Option<ba_commands.svc.types.VolumeFireShader> {
+        let key = norm_key(preset)
+        let base = key
+        if base.len() > 7u64 && base.byte(base.len() - 7u64) == 95u8 && base.byte(base.len() - 6u64) == 115u8 && base.byte(base.len() - 5u64) == 104u8 && base.byte(base.len() - 4u64) == 97u8 && base.byte(base.len() - 3u64) == 100u8 && base.byte(base.len() - 2u64) == 101u8 && base.byte(base.len() - 1u64) == 114u8 {
+            let tmp: str = ""
+            let cut = base.len() - 7u64
+            let i: u64 = 0u64
+            while i < cut {
+                let b = base.byte(i)
+                if b < 128u8 {
+                    std.text.push_byte(mut tmp, b)
+                }
+                i = i + 1u64
+            }
+            base = tmp
+        }
+        if contains_sub(base, "fire") || contains_sub(base, "flame") {
+            return gas_shader_by_key("fire")
+        }
+        if contains_sub(base, "smoke") || contains_sub(base, "soot") {
+            return gas_shader_by_key("smoke")
+        }
+        if contains_sub(base, "explosion") || contains_sub(base, "blast") {
+            return gas_shader_by_key("explosion")
+        }
+        if contains_sub(base, "steam") || contains_sub(base, "vapor") || contains_sub(base, "mist") {
+            return gas_shader_by_key("steam")
+        }
+        gas_shader_by_key(base)
+    }
+    fn solve(req: ba_commands.svc.types.FluidSolveReq) -> Result<ba_commands.svc.types.FluidSolveResp, ba_protocol.CommandError> {
+        fluid_solve_impl(req)
+    }
+}
+
+pub service SnowGpuSvc default SnowGpuSvc.Ref {
+    fn solve(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_commands.svc.types.SnowSolveResp, ba_protocol.CommandError>;
+    fn bake_maps(req: ba_commands.svc.types.SnowMapsReq) -> Result<ba_commands.svc.types.SnowMapsResp, ba_protocol.CommandError>;
+}
+
+pub layer SnowGpuSvc.Ref: SnowGpuSvc needs { std.sys.Fs } {
+    fn solve(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_commands.svc.types.SnowSolveResp, ba_protocol.CommandError> {
+        snow_solve_impl(req)
+    }
+    fn bake_maps(req: ba_commands.svc.types.SnowMapsReq) -> Result<ba_commands.svc.types.SnowMapsResp, ba_protocol.CommandError> {
+        snow_bake_maps_impl(req)
+    }
+}
+
+pub service ClothGpuSvc default ClothGpuSvc.Ref {
+    fn cloth_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo>;
+    fn softbody_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo>;
+    fn solve(req: ba_commands.svc.types.ClothSolveReq) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError>;
+}
+
+pub layer ClothGpuSvc.Ref: ClothGpuSvc {
+    fn cloth_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+        cloth_presets_vec()
+    }
+    fn softbody_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+        softbody_presets_vec()
+    }
+    fn solve(req: ba_commands.svc.types.ClothSolveReq) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError> {
+        cloth_solve_impl(req)
+    }
+}
+
+pub service HairGpuSvc default HairGpuSvc.Ref {
+    fn solve(req: ba_commands.svc.types.HairSolveReq) -> Result<ba_commands.svc.types.HairSolveResp, ba_protocol.CommandError>;
+}
+
+pub layer HairGpuSvc.Ref: HairGpuSvc {
+    fn solve(req: ba_commands.svc.types.HairSolveReq) -> Result<ba_commands.svc.types.HairSolveResp, ba_protocol.CommandError> {
+        hair_solve_impl(req)
+    }
+}

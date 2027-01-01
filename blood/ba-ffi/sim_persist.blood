@@ -1,0 +1,1009 @@
+// SPDX-License-Identifier: MIT
+// Packed, versioned, little-endian binary persistence (`BASIMSRC` v1) for
+// disk-backed snow and coupled liquid sources, plus cross-OS cache-path helpers
+// and SimBackend frame solving. Pure-Blood port of sim_persist.rs (zero JSON).
+namespace ba_ffi
+
+pub const SIM_SOURCES_PROP: str = "baku_sim_sources"
+pub const SIM_SOURCES_MAGIC: str = "BASIMSRC"
+pub const SIM_SOURCES_VERSION: u32 = 1u32
+pub const BFLUID01_MAGIC: str = "BFLUID01"
+
+@derive(Eq)
+pub struct PersistedContactTarget {
+    pub collider_index: u32
+    pub object_name: str
+    pub vertex_offset: u32
+    pub vertex_count: u32
+}
+
+pub struct PersistedSnowSource {
+    pub index: u32
+    pub cache_dir: str
+    pub fps: f32
+    pub last_frame: u32
+    pub show_powder_mesh: bool
+    pub mist_density: f32
+    pub mist_cell: f32
+    pub snow_material: str
+    pub flake_material: str
+    pub powder_material: str
+    pub contact_targets: Vec<PersistedContactTarget>
+}
+
+pub struct PersistedLiquidSource {
+    pub index: u32
+    pub cache_dir: str
+    pub fps: f32
+    pub body_material: str
+    pub spray_material: str
+    pub pool_material: str
+}
+
+pub struct PersistedSimSources {
+    pub snow: Vec<PersistedSnowSource>
+    pub liquids: Vec<PersistedLiquidSource>
+}
+
+pub fn PersistedSimSources.new() -> PersistedSimSources {
+    PersistedSimSources {
+        snow: Vec.new<PersistedSnowSource>(),
+        liquids: Vec.new<PersistedLiquidSource>(),
+    }
+}
+
+pub fn PersistedSimSources.is_empty(p: PersistedSimSources) -> bool {
+    p.snow.is_empty() && p.liquids.is_empty()
+}
+
+// ---- Path / platform helpers (cross-OS, host-flavor path helpers only) ----
+
+priv fn sim_persist_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn sim_persist_home_dir() -> Option<str> needs { std.sys.Env } {
+    let win = std.sys.host_is_windows()
+    if sim_persist_env_nonempty("HOME") is .Some(h) {
+        if !win || path_is_abs(h) {
+            return .Some(h)
+        }
+    }
+    if win {
+        if sim_persist_env_nonempty("USERPROFILE") is .Some(h) {
+            return .Some(h)
+        }
+        if sim_persist_env_nonempty("HOMEDRIVE") is .Some(drive) {
+            if sim_persist_env_nonempty("HOMEPATH") is .Some(rest) {
+                return .Some(path_join(drive, rest))
+            }
+        }
+    }
+    .None
+}
+
+priv fn sim_persist_abs_path(p: str) -> str needs { std.sys.Env } {
+    if path_is_abs(p) { return path_normalize(p) }
+    if sim_persist_env_nonempty("PWD") is .Some(cwd) {
+        if path_is_abs(cwd) {
+            return path_normalize(path_join(cwd, p))
+        }
+    }
+    if sim_persist_env_nonempty("CD") is .Some(cwd) {
+        if path_is_abs(cwd) {
+            return path_normalize(path_join(cwd, p))
+        }
+    }
+    path_normalize(p)
+}
+
+priv fn sim_persist_config_dir() -> str needs { std.sys.Env } {
+    if sim_persist_env_nonempty("XDG_CONFIG_HOME") is .Some(d) {
+        return path_join(d, "baku")
+    }
+    if std.sys.host_is_windows() {
+        if sim_persist_env_nonempty("APPDATA") is .Some(d) {
+            return path_join(d, "baku")
+        }
+    }
+    if sim_persist_home_dir() is .Some(h) {
+        return path_join(path_join(h, ".config"), "baku")
+    }
+    path_join(host_temp_dir(), "baku")
+}
+
+priv fn sim_persist_state_dir() -> str needs { std.sys.Env } {
+    if sim_persist_env_nonempty("BAKU_STATE_DIR") is .Some(d) {
+        return sim_persist_abs_path(d)
+    }
+    if sim_persist_env_nonempty("XDG_STATE_HOME") is .Some(d) {
+        return path_join(d, "baku")
+    }
+    if std.sys.host_is_windows() {
+        if sim_persist_env_nonempty("LOCALAPPDATA") is .Some(d) {
+            return path_join(d, "baku")
+        }
+    }
+    if sim_persist_home_dir() is .Some(h) {
+        return path_join(path_join(path_join(h, ".local"), "state"), "baku")
+    }
+    path_join(host_temp_dir(), "baku")
+}
+
+priv fn sim_persist_runtime_dir() -> str needs { std.sys.Env } {
+    if sim_persist_env_nonempty("BAKU_RUNTIME_DIR") is .Some(d) {
+        return sim_persist_abs_path(d)
+    }
+    if sim_persist_env_nonempty("BAKU_STATE_DIR") is .Some(d) {
+        return sim_persist_abs_path(path_join(d, "runtime"))
+    }
+    if sim_persist_home_dir() is .Some(h) {
+        return path_join(h, ".baku")
+    }
+    path_join("/", ".baku")
+}
+
+priv fn sim_persist_seg_is_dot_baku(p: str, start: u64, end: u64) -> bool {
+    if end - start != 5u64 { return false }
+    if p.byte(start) != 46u8 { return false }
+    let want: [u8; 4] = [98u8, 97u8, 107u8, 117u8]
+    for k in 0u64..4u64 {
+        let c = p.byte(start + 1u64 + k)
+        if c >= 65u8 && c <= 90u8 { c = c + 32u8 }
+        if c != want[k] { return false }
+    }
+    true
+}
+
+priv fn sim_persist_has_baku_component(p: str) -> bool {
+    let start: u64 = 0u64
+    let n = p.len()
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = !at_end && (p.byte(i) == 47u8 || p.byte(i) == 92u8)
+        if at_end || is_sep {
+            if i > start {
+                if sim_persist_seg_is_dot_baku(p, start, i) {
+                    return true
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sim_persist_path_starts_with(p_norm: str, base_norm: str) -> bool {
+    if p_norm == base_norm { return true }
+    if base_norm.is_empty() || !p_norm.starts_with(base_norm) { return false }
+    if base_norm.len() >= p_norm.len() { return false }
+    let last = base_norm.byte(base_norm.len() - 1u64)
+    if std.path.is_sep_in(std.path.host_flavor(), last) {
+        return true
+    }
+    let next = p_norm.byte(base_norm.len())
+    std.path.is_sep_in(std.path.host_flavor(), next)
+}
+
+pub fn is_protected_baku_cache_path(dir: str) -> bool needs { std.sys.Env } {
+    if sim_persist_has_baku_component(dir) {
+        return true
+    }
+    let abs = sim_persist_abs_path(dir)
+    let config = sim_persist_abs_path(sim_persist_config_dir())
+    if sim_persist_path_starts_with(abs, config) { return true }
+    let state = sim_persist_abs_path(sim_persist_state_dir())
+    if sim_persist_path_starts_with(abs, state) { return true }
+    let runtime = sim_persist_abs_path(sim_persist_runtime_dir())
+    if sim_persist_path_starts_with(abs, runtime) { return true }
+    false
+}
+
+pub fn default_snow_cache_root() -> str needs { std.sys.Env } {
+    if !std.sys.host_is_windows() {
+        if sim_persist_home_dir() is .Some(h) {
+            let candidate = path_join(path_join(path_join(h, ".cache"), "baku-sim"), "snow")
+            if !is_protected_baku_cache_path(candidate) {
+                return candidate
+            }
+        }
+    }
+    let tmp = path_join(path_join(host_temp_dir(), "baku-sim"), "snow")
+    if !is_protected_baku_cache_path(tmp) {
+        return tmp
+    }
+    tmp
+}
+
+pub fn blend_snow_cache_dir(blend_path: str) -> str {
+    if blend_path.is_empty() { return "" }
+    let abs = path_normalize(blend_path)
+    let .Some(parent) = path_parent(abs) else { return "" }
+    let .Some(stem) = path_file_stem(abs) else { return "" }
+    if stem.is_empty() { return "" }
+    let cache_name = "blendcache_$stem"
+    let base = if parent.is_empty() { cache_name } else { path_join(parent, cache_name) }
+    path_join(base, "snow")
+}
+
+priv fn sim_persist_resolve_auto_root(s: SceneState) -> str needs { std.sys.Env } {
+    if s.overlay.snow_cache_dir is .Some(d) {
+        if !d.is_empty() { return d.clone() }
+    }
+    if s.source_path is .Some(fp) {
+        if !fp.is_empty() {
+            let d = blend_snow_cache_dir(fp)
+            if !d.is_empty() { return d }
+        }
+    }
+    default_snow_cache_root()
+}
+
+priv fn sim_persist_current_dir_env() -> Option<str> needs { FfiOs } {
+    match current_dir() {
+        .Some(cwd) => if !cwd.is_empty() && path_is_abs(cwd) { .Some(cwd) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn sim_persist_persisted_cache_dir(dir: str, cwd: Option<str>) -> str {
+    if path_is_abs(dir) { return dir.clone() }
+    if cwd is .Some(base) {
+        return path_join(base, dir)
+    }
+    dir.clone()
+}
+
+// ---- BASIMSRC v1 encode / decode ----
+
+priv fn sim_persist_push_u32_checked(mut b: std.bytes.Bytes, n: u64, label: str) fails { FfiError } {
+    if n > std.u32.MAX.to_u64() { fail err_invalid("BASIMSRC $label overflow") }
+    b.push_u32_le(n.to_u32())
+}
+
+pub fn encode_persisted_sim_sources(p: PersistedSimSources) -> Vec<u8> fails { FfiError } {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(SIM_SOURCES_MAGIC)
+    out.push_u32_le(SIM_SOURCES_VERSION)
+    sim_persist_push_u32_checked(mut out, p.snow.len(), "snow count")?
+    for i in 0u64..p.snow.len() {
+        let s = p.snow[i]
+        if !std.f32.is_finite(s.fps) || s.fps < 0.0f32 {
+            fail err_invalid("invalid snow fps")
+        }
+        if !std.f32.is_finite(s.mist_density) || s.mist_density < 0.0f32
+            || !std.f32.is_finite(s.mist_cell) || s.mist_cell < 0.0f32 {
+            fail err_invalid("invalid snow mist parameters")
+        }
+        out.push_u32_le(s.index)
+        bin_push_lp_str(mut out, s.cache_dir)?
+        bin_push_f32(mut out, s.fps)
+        out.push_u32_le(s.last_frame)
+        let flags: u32 = 0u32
+        if s.show_powder_mesh { flags = flags | 1u32 }
+        if !s.contact_targets.is_empty() { flags = flags | 2u32 }
+        out.push_u32_le(flags)
+        bin_push_f32(mut out, s.mist_density)
+        bin_push_f32(mut out, s.mist_cell)
+        bin_push_lp_str(mut out, s.snow_material)?
+        bin_push_lp_str(mut out, s.flake_material)?
+        bin_push_lp_str(mut out, s.powder_material)?
+        if !s.contact_targets.is_empty() {
+            sim_persist_push_u32_checked(mut out, s.contact_targets.len(), "snow contact target")?
+            for j in 0u64..s.contact_targets.len() {
+                let t = s.contact_targets[j]
+                out.push_u32_le(t.collider_index)
+                bin_push_lp_str(mut out, t.object_name)?
+                out.push_u32_le(t.vertex_offset)
+                out.push_u32_le(t.vertex_count)
+            }
+        }
+    }
+    sim_persist_push_u32_checked(mut out, p.liquids.len(), "liquid count")?
+    for i in 0u64..p.liquids.len() {
+        let l = p.liquids[i]
+        if !std.f32.is_finite(l.fps) || l.fps < 0.0f32 {
+            fail err_invalid("invalid liquid fps")
+        }
+        out.push_u32_le(l.index)
+        bin_push_lp_str(mut out, l.cache_dir)?
+        bin_push_f32(mut out, l.fps)
+        bin_push_lp_str(mut out, l.body_material)?
+        bin_push_lp_str(mut out, l.spray_material)?
+        bin_push_lp_str(mut out, l.pool_material)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_persisted_sim_sources(bytes: [u8]) -> PersistedSimSources fails { FfiError } {
+    if bytes.len() < 20u64 {
+        fail err_invalid("truncated BASIMSRC")
+    }
+    if !has_magic(bytes, SIM_SOURCES_MAGIC) {
+        fail err_invalid("bad BASIMSRC magic")
+    }
+    let version = load_u32_le(bytes, 8u64)
+    if version != SIM_SOURCES_VERSION {
+        fail err_invalid("unsupported BASIMSRC version $version")
+    }
+    let body = bytes
+    let r = BinReader.new()
+    r.pos = 12u64
+    let snow_count = r.read_u32(body, "BASIMSRC snow count")?.to_u64()
+    let snow_remain = r.remaining(body)
+    if snow_count > snow_remain / 40u64 {
+        fail err_invalid("truncated BASIMSRC snow source table")
+    }
+    let snow = Vec.with_capacity<PersistedSnowSource>(snow_count)
+    for _ in 0u64..snow_count {
+        let index = r.read_u32(body, "BASIMSRC snow source")?
+        let cache_dir = r.read_lp_str(body, "BASIMSRC snow cache_dir")?
+        let fps = r.read_f32(body, "BASIMSRC snow fps")?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 {
+            fail err_invalid("invalid BASIMSRC snow fps")
+        }
+        let last_frame = r.read_u32(body, "BASIMSRC snow last_frame")?
+        let flags = r.read_u32(body, "BASIMSRC snow flags")?
+        if (flags & 0xFFFFFFFCu32) != 0u32 {
+            fail err_invalid("unknown BASIMSRC snow flags $flags")
+        }
+        let mist_density = r.read_f32(body, "BASIMSRC snow mist_density")?
+        let mist_cell = r.read_f32(body, "BASIMSRC snow mist_cell")?
+        if !std.f32.is_finite(mist_density) || mist_density < 0.0f32
+            || !std.f32.is_finite(mist_cell) || mist_cell < 0.0f32 {
+            fail err_invalid("invalid BASIMSRC snow mist parameters")
+        }
+        let snow_material = r.read_lp_str(body, "BASIMSRC snow_material")?
+        let flake_material = r.read_lp_str(body, "BASIMSRC flake_material")?
+        let powder_material = r.read_lp_str(body, "BASIMSRC powder_material")?
+        let contact_targets = Vec.new<PersistedContactTarget>()
+        if (flags & 2u32) != 0u32 {
+            let target_count = r.read_u32(body, "BASIMSRC snow contact target count")?.to_u64()
+            let target_remain = r.remaining(body)
+            if target_count > target_remain / 16u64 {
+                fail err_invalid("truncated BASIMSRC snow contact target table")
+            }
+            for _ in 0u64..target_count {
+                let collider_index = r.read_u32(body, "BASIMSRC contact collider_index")?
+                let object_name = r.read_lp_str(body, "BASIMSRC contact object_name")?
+                let vertex_offset = r.read_u32(body, "BASIMSRC contact vertex_offset")?
+                let vertex_count = r.read_u32(body, "BASIMSRC contact vertex_count")?
+                contact_targets.push(PersistedContactTarget {
+                    collider_index: collider_index,
+                    object_name: object_name,
+                    vertex_offset: vertex_offset,
+                    vertex_count: vertex_count,
+                })
+            }
+        }
+        snow.push(PersistedSnowSource {
+            index: index,
+            cache_dir: cache_dir,
+            fps: fps,
+            last_frame: last_frame,
+            show_powder_mesh: (flags & 1u32) != 0u32,
+            mist_density: mist_density,
+            mist_cell: mist_cell,
+            snow_material: snow_material,
+            flake_material: flake_material,
+            powder_material: powder_material,
+            contact_targets: contact_targets,
+        })
+    }
+    let liq_count = r.read_u32(body, "BASIMSRC liquid count")?.to_u64()
+    let liq_remain = r.remaining(body)
+    if liq_count > liq_remain / 24u64 {
+        fail err_invalid("truncated BASIMSRC liquid source table")
+    }
+    let liquids = Vec.with_capacity<PersistedLiquidSource>(liq_count)
+    for _ in 0u64..liq_count {
+        let index = r.read_u32(body, "BASIMSRC liquid source")?
+        let cache_dir = r.read_lp_str(body, "BASIMSRC liquid cache_dir")?
+        let fps = r.read_f32(body, "BASIMSRC liquid fps")?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 {
+            fail err_invalid("invalid BASIMSRC liquid fps")
+        }
+        let body_material = r.read_lp_str(body, "BASIMSRC body_material")?
+        let spray_material = r.read_lp_str(body, "BASIMSRC spray_material")?
+        let pool_material = r.read_lp_str(body, "BASIMSRC pool_material")?
+        liquids.push(PersistedLiquidSource {
+            index: index,
+            cache_dir: cache_dir,
+            fps: fps,
+            body_material: body_material,
+            spray_material: spray_material,
+            pool_material: pool_material,
+        })
+    }
+    if r.pos != body.len() {
+        fail err_invalid("trailing bytes in BASIMSRC")
+    }
+    PersistedSimSources { snow: snow, liquids: liquids }
+}
+
+pub fn PersistedSimSources.encode(p: PersistedSimSources) -> Vec<u8> fails { FfiError } {
+    encode_persisted_sim_sources(p)?
+}
+
+pub fn PersistedSimSources.decode(bytes: [u8]) -> PersistedSimSources fails { FfiError } {
+    decode_persisted_sim_sources(bytes)?
+}
+
+// ---- SceneState IDProperty persistence ----
+
+pub fn read_persisted_sim_sources(s: SceneState) -> Option<PersistedSimSources> fails { FfiError } {
+    let prop = match s.idprops.get_cloned(SIM_SOURCES_PROP) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match prop {
+        .Bytes { value } => {
+            let decoded = decode_persisted_sim_sources(value.view_of())?
+            if decoded.is_empty() { .None } else { .Some(decoded) }
+        },
+        _ => fail err_invalid("baku_sim_sources IDProperty is not binary bytes"),
+    }
+}
+
+pub fn write_persisted_sim_sources(mut s: SceneState, p: PersistedSimSources) fails { FfiError } {
+    let has_existing = s.idprops.contains_str(SIM_SOURCES_PROP)
+    if p.is_empty() {
+        if has_existing {
+            let _ = s.idprops.remove(SIM_SOURCES_PROP.clone())
+            s.edited = true
+        }
+        return
+    }
+    let encoded = encode_persisted_sim_sources(p)?
+    let same = match s.idprops.get_cloned(SIM_SOURCES_PROP) {
+        .Some(.Bytes { value }) => bytes_eq(value.view_of(), encoded.view_of()),
+        _ => false,
+    }
+    if same { return }
+    s.idprops.insert(SIM_SOURCES_PROP.clone(), IdProp.Bytes { value: encoded })
+    s.edited = true
+}
+
+// ---- Material / cache-key helpers ----
+
+priv fn sim_persist_material_fallback(prefix: str, index: u32) -> str {
+    "$prefix.$index"
+}
+
+priv fn sim_persist_ensure_material_name(mut s: SceneState, doc_index: u32, prefix: str) -> str fails { FfiError } {
+    if doc_index != std.u32.MAX {
+        let idx = doc_index.to_u64()
+        if idx < s.materials.len() {
+            let existing = s.materials[idx].name.clone()
+            let nm = existing
+            if nm.is_empty() {
+                nm = sim_persist_material_fallback(prefix, doc_index)
+                s.materials[idx].name = nm.clone()
+                s.edited = true
+            }
+            if s.materials[idx].users == 0u32 {
+                s.materials[idx].users = 1u32
+                s.edited = true
+            }
+            return nm
+        }
+    }
+    let fallback = sim_persist_material_fallback(prefix, doc_index)
+    for i in 0u64..s.materials.len() {
+        if s.materials[i].name == fallback {
+            if s.materials[i].users == 0u32 {
+                s.materials[i].users = 1u32
+                s.edited = true
+            }
+            return fallback
+        }
+    }
+    let id = s.alloc_id()?
+    let mat = MaterialData.new(id, fallback.clone())
+    mat.users = 1u32
+    s.materials.push(mat)
+    s.edited = true
+    fallback
+}
+
+priv fn sim_persist_key16(digest: [u8; 32]) -> str {
+    let hex = std.enc.hex_str(digest)
+    if hex.len() <= 16u64 { hex } else { hex[0u64..16u64].clone() }
+}
+
+priv fn sim_persist_snow_key_hex(snow: SnowSource) -> str {
+    sim_persist_key16(snow_source_config_hash(snow))
+}
+
+priv fn sim_persist_liquid_key_hex(src: LiquidSource) -> str {
+    sim_persist_key16(src.config_hash)
+}
+
+priv fn sim_persist_snow_keyed_dir(snow: SnowSource) -> Option<str> {
+    if snow.cache_dir is .Some(root) {
+        if root.is_empty() { return .None }
+        let key = sim_persist_snow_key_hex(snow)
+        return .Some(path_join(root, key))
+    }
+    .None
+}
+
+priv fn sim_persist_liquid_keyed_dir(src: LiquidSource) -> Option<str> {
+    if src.cache_dir is .Some(root) {
+        if root.is_empty() { return .None }
+        let key = sim_persist_liquid_key_hex(src)
+        return .Some(path_join(root, key))
+    }
+    .None
+}
+
+// ---- Filesystem copy helpers ----
+
+priv fn sim_persist_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn sim_persist_fs_mkdir_all(path: str) needs { std.sys.Fs } fails { FfiError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match r {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
+priv fn sim_persist_fs_write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { FfiError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, bytes)
+    match r {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
+priv fn sim_persist_link_or_copy_file(src: str, dst: str, overwrite: bool) needs { std.sys.Fs } fails { FfiError } {
+    if sim_persist_fs_exists(dst) {
+        if !overwrite { return }
+        let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(dst)
+        let _ = rm_res
+    }
+    let c_res: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(src, dst)
+    match c_res {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
+priv fn sim_persist_copy_sim_cache_dir(src: str, dst: str) needs { std.sys.Fs } fails { FfiError } {
+    if path_normalize(src) == path_normalize(dst) { return }
+    let s_canon_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(src)
+    let d_canon_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(dst)
+    if s_canon_res is .Ok(sc) {
+        if d_canon_res is .Ok(dc) {
+            if sc == dc { return }
+        }
+    }
+    let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(src)
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(_) => return,
+    }
+    if !(meta.kind is .Dir) { return }
+    sim_persist_fs_mkdir_all(dst)?
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(src)
+    let entries = match entries_res {
+        .Ok(e) => e,
+        .Err(e) => fail err_io_sys(e),
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        let path = path_join(src, name)
+        let dst_path = path_join(dst, name)
+        let emeta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+        let emeta = match emeta_res {
+            .Ok(m) => m,
+            .Err(e) => fail err_io_sys(e),
+        }
+        if emeta.kind is .File {
+            let ext_ok = match path_extension(path) {
+                .Some(ext) => ext == "bsnow" || ext == "bfluid",
+                .None => false,
+            }
+            if ext_ok {
+                sim_persist_link_or_copy_file(path, dst_path, true)?
+            }
+        } else if emeta.kind is .Dir && name == "chunks" {
+            sim_persist_fs_mkdir_all(dst_path)?
+            let chunk_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
+            let chunks = match chunk_res {
+                .Ok(c) => c,
+                .Err(e) => fail err_io_sys(e),
+            }
+            for j in 0u64..chunks.len() {
+                let cname = chunks[j].name.clone()
+                let cpath = path_join(path, cname)
+                let cdst = path_join(dst_path, cname)
+                let cmeta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(cpath)
+                let cmeta = match cmeta_res {
+                    .Ok(m) => m,
+                    .Err(e) => fail err_io_sys(e),
+                }
+                if cmeta.kind is .File {
+                    let cext_ok = match path_extension(cpath) {
+                        .Some(ext) => ext == "bchk",
+                        .None => false,
+                    }
+                    if cext_ok {
+                        sim_persist_link_or_copy_file(cpath, cdst, false)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Auto cache dirs and persistence pipeline ----
+
+priv fn sim_persist_assign_auto_cache_dirs(mut s: SceneState, auto_root: str) {
+    for i in 0u64..s.snows.len() {
+        let need = match s.snows[i].cache_dir {
+            .Some(d) => d.is_empty(),
+            .None => true,
+        }
+        if need {
+            s.snows[i].cache_dir = .Some(auto_root.clone())
+        }
+    }
+    let liquid_root = path_join(auto_root, "liquid")
+    for i in 0u64..s.liquids.len() {
+        if s.liquids[i].kind != "jet" { continue }
+        let need = match s.liquids[i].cache_dir {
+            .Some(d) => d.is_empty(),
+            .None => true,
+        }
+        if need {
+            s.liquids[i].cache_dir = .Some(liquid_root.clone())
+        }
+    }
+}
+
+priv fn sim_persist_is_auto_snow(snow: SnowSource, auto_root: str) -> bool {
+    if snow.cache_dir is .Some(d) {
+        return d.is_empty() || path_normalize(d) == path_normalize(auto_root)
+    }
+    true
+}
+
+priv fn sim_persist_is_auto_liquid(src: LiquidSource, auto_root: str) -> bool {
+    if src.kind != "jet" { return false }
+    let liquid_root = path_join(auto_root, "liquid")
+    if src.cache_dir is .Some(d) {
+        return d.is_empty() || path_normalize(d) == path_normalize(liquid_root)
+    }
+    true
+}
+
+priv fn sim_persist_persist_inner(
+    mut s: SceneState,
+    auto_root: str,
+    cwd: Option<str>,
+) fails { FfiError } {
+    if s.snows.is_empty() && s.liquids.is_empty() {
+        write_persisted_sim_sources(mut s, PersistedSimSources.new())?
+        return
+    }
+    sim_persist_assign_auto_cache_dirs(mut s, auto_root)
+    let out = PersistedSimSources.new()
+    for i in 0u64..s.snows.len() {
+        let snow = s.snows[i].clone()
+        let dir_opt = sim_persist_snow_keyed_dir(snow)
+        let .Some(dir) = dir_opt else {
+            fail err_invalid("snow source $i has no .bsnow cache directory")
+        }
+        let snow_material = sim_persist_ensure_material_name(mut s, snow.look.snow_material, "Snow")?
+        let flake_material = sim_persist_ensure_material_name(mut s, snow.look.flake_material, "Snow.Flake")?
+        let powder_material = sim_persist_ensure_material_name(mut s, snow.look.powder_material, "Snow.Powder")?
+        if i > std.u32.MAX.to_u64() {
+            fail err_invalid("snow source index overflow")
+        }
+        let idx = i.to_u32()
+        out.snow.push(PersistedSnowSource {
+            index: idx,
+            cache_dir: sim_persist_persisted_cache_dir(dir, cwd),
+            fps: snow.config.fps,
+            last_frame: snow.config.last_frame,
+            show_powder_mesh: snow.look.show_powder_mesh != 0u32,
+            mist_density: snow.look.mist_density,
+            mist_cell: snow.look.mist_cell,
+            snow_material: snow_material,
+            flake_material: flake_material,
+            powder_material: powder_material,
+            contact_targets: Vec.new<PersistedContactTarget>(),
+        })
+    }
+    for i in 0u64..s.liquids.len() {
+        let liq = s.liquids[i].clone()
+        if liq.kind != "jet" { continue }
+        let dir_opt = sim_persist_liquid_keyed_dir(liq)
+        let .Some(dir) = dir_opt else { continue }
+        let body_material = sim_persist_ensure_material_name(mut s, liq.material, "Liquid.Body")?
+        let spray_material = sim_persist_ensure_material_name(mut s, liq.spray_material, "Liquid.Spray")?
+        let pool_material = sim_persist_ensure_material_name(mut s, liq.material, "Liquid.Pool")?
+        if i > std.u32.MAX.to_u64() {
+            fail err_invalid("liquid source index overflow")
+        }
+        let idx = i.to_u32()
+        let fps = if std.f32.is_finite(liq.fps) && liq.fps >= 0.0f32 { liq.fps } else { 0.0f32 }
+        out.liquids.push(PersistedLiquidSource {
+            index: idx,
+            cache_dir: sim_persist_persisted_cache_dir(dir, cwd),
+            fps: fps,
+            body_material: body_material,
+            spray_material: spray_material,
+            pool_material: pool_material,
+        })
+    }
+    write_persisted_sim_sources(mut s, out)?
+}
+
+priv fn sim_persist_persist_for_save(
+    mut s: SceneState,
+    dest_blend: str,
+    is_copy: bool,
+) needs { std.sys.Env, std.sys.Fs, FfiOs } fails { FfiError } {
+    if s.snows.is_empty() && s.liquids.is_empty() {
+        write_persisted_sim_sources(mut s, PersistedSimSources.new())?
+        return
+    }
+    let auto_root = sim_persist_resolve_auto_root(s)
+    let cwd = sim_persist_current_dir_env()
+    let snow_auto = Vec.new<bool>()
+    for i in 0u64..s.snows.len() {
+        snow_auto.push(sim_persist_is_auto_snow(s.snows[i], auto_root))
+    }
+    let liquid_auto = Vec.new<bool>()
+    for i in 0u64..s.liquids.len() {
+        liquid_auto.push(sim_persist_is_auto_liquid(s.liquids[i], auto_root))
+    }
+    sim_persist_assign_auto_cache_dirs(mut s, auto_root)
+    let save_root_opt = blend_snow_cache_dir(dest_blend)
+    let has_save_root = !save_root_opt.is_empty()
+    let relocated_live_root: Option<str> = .None
+    let out = PersistedSimSources.new()
+    for i in 0u64..s.snows.len() {
+        let snow = s.snows[i].clone()
+        let dir0_opt = sim_persist_snow_keyed_dir(snow)
+        let .Some(dir0) = dir0_opt else {
+            fail err_invalid("snow source $i has no .bsnow cache directory")
+        }
+        let dir = dir0
+        if snow_auto[i] && has_save_root {
+            let key = sim_persist_snow_key_hex(snow)
+            let target_dir = path_join(save_root_opt, key)
+            sim_persist_copy_sim_cache_dir(dir, target_dir)?
+            if !is_copy {
+                s.snows[i].cache_dir = .Some(save_root_opt.clone())
+                relocated_live_root = .Some(save_root_opt.clone())
+                s.edited = true
+            }
+            dir = target_dir
+        }
+        let snow_material = sim_persist_ensure_material_name(mut s, snow.look.snow_material, "Snow")?
+        let flake_material = sim_persist_ensure_material_name(mut s, snow.look.flake_material, "Snow.Flake")?
+        let powder_material = sim_persist_ensure_material_name(mut s, snow.look.powder_material, "Snow.Powder")?
+        if i > std.u32.MAX.to_u64() {
+            fail err_invalid("snow source index overflow")
+        }
+        let idx = i.to_u32()
+        out.snow.push(PersistedSnowSource {
+            index: idx,
+            cache_dir: sim_persist_persisted_cache_dir(dir, cwd),
+            fps: snow.config.fps,
+            last_frame: snow.config.last_frame,
+            show_powder_mesh: snow.look.show_powder_mesh != 0u32,
+            mist_density: snow.look.mist_density,
+            mist_cell: snow.look.mist_cell,
+            snow_material: snow_material,
+            flake_material: flake_material,
+            powder_material: powder_material,
+            contact_targets: Vec.new<PersistedContactTarget>(),
+        })
+    }
+    for i in 0u64..s.liquids.len() {
+        let liq = s.liquids[i].clone()
+        if liq.kind != "jet" { continue }
+        let dir0_opt = sim_persist_liquid_keyed_dir(liq)
+        let .Some(dir0) = dir0_opt else { continue }
+        let dir = dir0
+        if liquid_auto[i] && has_save_root {
+            let key = sim_persist_liquid_key_hex(liq)
+            let target_root = path_join(save_root_opt, "liquid")
+            let target_dir = path_join(target_root, key)
+            sim_persist_copy_sim_cache_dir(dir, target_dir)?
+            if !is_copy {
+                s.liquids[i].cache_dir = .Some(target_root.clone())
+                relocated_live_root = .Some(save_root_opt.clone())
+                s.edited = true
+            }
+            dir = target_dir
+        }
+        let body_material = sim_persist_ensure_material_name(mut s, liq.material, "Liquid.Body")?
+        let spray_material = sim_persist_ensure_material_name(mut s, liq.spray_material, "Liquid.Spray")?
+        let pool_material = sim_persist_ensure_material_name(mut s, liq.material, "Liquid.Pool")?
+        if i > std.u32.MAX.to_u64() {
+            fail err_invalid("liquid source index overflow")
+        }
+        let idx = i.to_u32()
+        let fps = if std.f32.is_finite(liq.fps) && liq.fps >= 0.0f32 { liq.fps } else { 0.0f32 }
+        out.liquids.push(PersistedLiquidSource {
+            index: idx,
+            cache_dir: sim_persist_persisted_cache_dir(dir, cwd),
+            fps: fps,
+            body_material: body_material,
+            spray_material: spray_material,
+            pool_material: pool_material,
+        })
+    }
+    if relocated_live_root is .Some(root) {
+        s.overlay.snow_cache_dir = .Some(root.clone())
+    }
+    write_persisted_sim_sources(mut s, out)?
+}
+
+pub fn engine_persist_sim_sources(mut s: SceneState) needs { std.sys.Env, FfiOs } fails { FfiError } {
+    let auto_root = sim_persist_resolve_auto_root(s)
+    let cwd = sim_persist_current_dir_env()
+    sim_persist_persist_inner(mut s, auto_root, cwd)?
+}
+
+pub fn engine_persist_sim_sources_for_save(
+    mut s: SceneState,
+    dest_blend: str,
+    is_copy: bool,
+) needs { std.sys.Env, std.sys.Fs, FfiOs } fails { FfiError } {
+    sim_persist_persist_for_save(mut s, dest_blend, is_copy)?
+}
+
+// ---- Frame naming + solve/ensure pipeline ----
+
+priv fn sim_persist_zero6(v: u32) -> str {
+    let dec = "$v"
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    if dec.len() < 6u64 {
+        for _ in 0u64..(6u64 - dec.len()) {
+            out.push_byte(48u8)
+        }
+    }
+    out.push_str(dec)
+    out.to_str() ?? dec
+}
+
+priv fn sim_persist_snow_frame_name(frame: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("snow_")
+    b.push_str(sim_persist_zero6(frame))
+    b.push_str(".bsnow")
+    b.to_str() ?? ""
+}
+
+priv fn sim_persist_fluid_frame_name(frame: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("fluid_")
+    b.push_str(sim_persist_zero6(frame))
+    b.push_str(".bfluid")
+    b.to_str() ?? ""
+}
+
+pub fn engine_ensure_sim_frames(
+    mut s: SceneState,
+    frames: [u32],
+) needs { SimBackend, std.sys.Fs, std.sys.Env } fails { FfiError } {
+    if frames.is_empty() { return }
+    if s.snows.is_empty() && s.liquids.is_empty() { return }
+    let auto_root = sim_persist_resolve_auto_root(s)
+    sim_persist_assign_auto_cache_dirs(mut s, auto_root)
+    let ordered = Vec.with_capacity<u32>(frames.len())
+    for f in frames { ordered.push(f) }
+    ordered.sort_by { a, b =>
+        if a < b { .Less }
+        else if a > b { .Greater }
+        else { .Equal }
+    }
+    let unique = Vec.new<u32>()
+    for i in 0u64..ordered.len() {
+        if i == 0u64 || ordered[i] != ordered[i - 1u64] {
+            unique.push(ordered[i])
+        }
+    }
+    for ui in 0u64..unique.len() {
+        let frame = unique[ui]
+        for si in 0u64..s.snows.len() {
+            let last_frame = s.snows[si].config.last_frame
+            if frame > last_frame {
+                fail err_invalid("snow frame $frame exceeds last_frame $last_frame")
+            }
+            let source = s.snows[si].clone()
+            let dir_opt = sim_persist_snow_keyed_dir(source)
+            let .Some(dir) = dir_opt else {
+                fail err_invalid("snow source $si has no .bsnow cache directory")
+            }
+            let frame_path = path_join(dir, sim_persist_snow_frame_name(frame))
+            if sim_persist_fs_exists(frame_path) { continue }
+            sim_persist_fs_mkdir_all(dir)?
+            let solved = try SimBackend.solve_snow_frame(source, frame)
+            match solved {
+                .Ok(result) => {
+                    let stats = result.stats
+                    let raw_bytes = result.frame_bytes.clone()
+                    if raw_bytes.is_empty() { fail err_engine("snow solver returned no frame") }
+                    let decoded = snow_decode_frame_bytes(raw_bytes.view_of(), Option<str>.Some(dir.clone()))?
+                    if decoded.frame != frame { fail err_engine("snow session frame mismatch") }
+                    let inline_bytes = encode_bsnow002_inline(decoded)?
+                    let flags = load_u32_le(raw_bytes.view_of(), 12u64)
+                    let bytes = if (flags & 1u32) == 0u32 { raw_bytes } else { inline_bytes }
+                    sim_persist_fs_write_atomic(frame_path, bytes.view_of())?
+                    let contacts = result.contacts.clone()
+                    for ci in 0u64..contacts.len() {
+                        let pair = contacts[ci]
+                        s.snows[si].contacts.insert(pair.0, pair.1)
+                    }
+                    let vcontacts = result.vertex_contacts.clone()
+                    for vi in 0u64..vcontacts.len() {
+                        let pair = vcontacts[vi]
+                        s.snows[si].vertex_contacts.insert(pair.0, pair.1.clone())
+                    }
+                    for ci in 0u64..decoded.contacts.len() {
+                        let collider_index = decoded.contacts[ci].collider_index
+                        let verts = decoded.contacts[ci].vertices.clone()
+                        let flat = Vec.with_capacity<f32>(verts.len() * 6u64)
+                        for vi in 0u64..verts.len() {
+                            let v = verts[vi]
+                            flat.push(v.snow_pack)
+                            flat.push(v.snow_wet)
+                            for a in 0u64..4u64 { flat.push(v.snow_stain[a]) }
+                        }
+                        s.snows[si].vertex_contacts.insert(collider_index, flat)
+                    }
+                    let fluid = FluidMesh {
+                        positions: decoded.mesh.positions.clone(),
+                        normals: decoded.mesh.normals.clone(),
+                        velocities: decoded.mesh.velocities.clone(),
+                        indices: decoded.mesh.indices.clone(),
+                    }
+                    s.snows[si].frame_meshes.insert(frame, fluid)
+                    s.snows[si].frame_bytes.insert(frame, bytes)
+                    s.snows[si].stats = stats
+                    s.edited = true
+                },
+                .Err(e) => fail e.clone(),
+            }
+        }
+        for li in 0u64..s.liquids.len() {
+            if s.liquids[li].kind != "jet" { continue }
+            let dir_opt = sim_persist_liquid_keyed_dir(s.liquids[li])
+            let .Some(dir) = dir_opt else { continue }
+            let frame_path = path_join(dir, sim_persist_fluid_frame_name(frame))
+            if sim_persist_fs_exists(frame_path) { continue }
+            sim_persist_fs_mkdir_all(dir)?
+            let snapshot = s.liquids[li].clone()
+            let solved = try SimBackend.solve_liquid_frame(snapshot, frame)
+            match solved {
+                .Ok(surface) => {
+                    let bytes = encode_bfluid_v2(frame, surface.clone())?
+                    sim_persist_fs_write_atomic(frame_path, bytes.view_of())?
+                    s.liquids[li].frames.insert(frame, surface)
+                    s.edited = true
+                },
+                .Err(e) => fail e.clone(),
+            }
+        }
+    }
+    sim_persist_persist_inner(mut s, auto_root, Option<str>.None)?
+}

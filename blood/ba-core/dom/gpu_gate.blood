@@ -1,0 +1,105 @@
+//! Machine GPU admission for solvers that run inside a host process.
+//!
+//! The process that hosts a solver knows how the machine queues GPU work; the solver does
+//! not. The host installs a gate once, and every solve enters it before touching the GPU and
+//! holds what it gets until it is done. Without a gate a solve runs at once.
+
+namespace ba_core.dom.gpu_gate
+
+/// What a solve holds while it uses the GPU. Releasing it gives the slot back.
+@derive(Copy, Eq, Show)
+pub struct GateGuard {
+    /// Nonzero when the host gate granted a held slot; zero is the pass-through guard.
+    pub handle: u64
+}
+
+/// A guard that holds nothing: the solve runs at once.
+pub fn GateGuard.none() -> GateGuard {
+    GateGuard { handle: 0u64 }
+}
+
+/// Whether this guard holds a host GPU slot.
+pub fn GateGuard.is_held(g: GateGuard) -> bool {
+    g.handle != 0u64
+}
+
+/// Give a held slot back to the host. Dropping a plain value in Blood has no destructor, so
+/// callers release explicitly when their GPU work is done.
+pub fn GateGuard.release(g: GateGuard) -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    if g.handle == 0u64 {
+        return .Ok(())
+    }
+    let input = Vec.with_capacity<u8>(8u64)
+    ba_core.push_u64_le(mut input, g.handle)
+    let reply = ba_core.os_cp_hook_call(ba_core.COS_CP_GPU_SLOT_RELEASE, input)?
+    match reply {
+        .Some(pair) => {
+            let _rc = pair.0
+            .Ok(())
+        }
+        .None => .Ok(()),
+    }
+}
+
+/// The GPU admission interface. A host supplies a layer; the default passes solves through.
+pub service GpuGate default NoopGpuGate {
+    fn enter(op: str) -> Result<GateGuard, ba_core.Error>
+    fn is_installed() -> bool
+}
+
+/// Default pass-through layer: without a host gate a solve runs at once.
+pub layer NoopGpuGate: GpuGate {
+    fn enter(_op: str) -> Result<GateGuard, ba_core.Error> {
+        .Ok(GateGuard.none())
+    }
+    fn is_installed() -> bool {
+        false
+    }
+}
+
+/// Install the gate of this process. The first one stays.
+pub fn install() -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    let changed = ba_core.os_slot_cas(ba_core.COS_SLOT_GPU_GATE, 0u64, 1u64)?
+    let _first = changed
+    .Ok(())
+}
+
+/// Whether a host gate has been installed in this process.
+pub fn is_installed() -> bool needs { ba_core.CoreOs } {
+    ba_core.CoreOs.slot_load(ba_core.COS_SLOT_GPU_GATE) != 0u64
+}
+
+/// Waits for the GPU on behalf of `workload`. A guard with handle zero means nothing has to
+/// be held. The host gate is reached through the control-plane hook: a length-prefixed
+/// workload string goes out and either an 8-byte admission handle or a refusal text comes
+/// back.
+pub fn enter(op: str) -> Result<GateGuard, ba_core.Error> needs { ba_core.CoreOs } {
+    if ba_core.CoreOs.slot_load(ba_core.COS_SLOT_GPU_GATE) == 0u64 {
+        return .Ok(GateGuard.none())
+    }
+    let input = Vec.with_capacity<u8>(4u64 + op.len())
+    ba_core.push_u32_le(mut input, op.len().to_u32())
+    input.push_str(op)
+    let reply = ba_core.os_cp_hook_call(ba_core.COS_CP_GPU_GATE_ENTER, input)?
+    match reply {
+        .None => .Ok(GateGuard.none()),
+        .Some(pair) => {
+            let (rc, out) = pair
+            if rc == 0i32 {
+                if out.len() < 8u64 {
+                    return .Err(ba_core.err("malformed GPU gate admission payload"))
+                }
+                let handle = ba_core.load_u64_le(out, 0u64)
+                if handle == 0u64 {
+                    return .Ok(GateGuard.none())
+                }
+                return .Ok(GateGuard { handle: handle })
+            }
+            let text = ba_core.str_from_utf8_lossy(out)
+            if text.is_empty() {
+                return .Err(ba_core.err("GPU gate admission refused"))
+            }
+            .Err(ba_core.err(text))
+        }
+    }
+}

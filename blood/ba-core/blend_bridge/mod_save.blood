@@ -1,0 +1,1937 @@
+namespace ba_core.blend_bridge
+
+// Saved-frame lowering, sidecar patching, fresh 5.3 scene writing, studio
+// template overrides and direct polygon-mesh evaluation over the authored
+// document.
+
+priv fn bbs_u32_le(v: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let shift: u32 = (i * 8u64).to_u32()
+        out[i] = ((v >> shift) & 0xffu32).to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn bbs_u64_le(v: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = i * 8u64
+        out[i] = ((v >> shift) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn bbs_cleanup_temp(path: str) needs { std.sys.Fs } {
+    match ba_core.fs_remove(path) {
+        .Ok(_) => {}
+        .Err(_e) => {}
+    }
+}
+
+priv fn bbs_temp_path(parent: str, pid: u64) -> Result<str, ba_core.Error> needs { std.sys.Fs } {
+    let n = std.sync.next_unique_id()
+    let done = false
+    let out: str = ""
+    while !done {
+        let candidate = ba_core.path_join(parent, ".tmp${pid}-${n}")
+        match ba_core.fs_exists(candidate) {
+            .Ok(exists) => {
+                if !exists {
+                    out = candidate
+                    break
+                }
+            }
+            .Err(e) => return .Err(e),
+        }
+        n = n + 1u64
+    }
+    return .Ok(out)
+}
+
+pub fn lower_existing_blend_cached(
+    blend: ba_blend.Blend,
+    dir: str,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    mut cache: Option<EvalCache>,
+) -> Result<(ba_scene_graph.Snapshot, Vec<str>), ba_core.Error>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let lowered = lower_cached_snapshot(
+        blend,
+        document_id,
+        ns,
+        dir,
+        mut cache,
+        Option<u64>.None,
+    )?
+    return .Ok((lowered.0, lowered.1))
+}
+
+pub fn lower_existing_blend_cached_with_polygons_rev(
+    blend: ba_blend.Blend,
+    dir: str,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    mut cache: Option<EvalCache>,
+    authored_rev: Option<u64>,
+) -> Result<(ba_scene_graph.Snapshot, Vec<str>, Option<Map<ba_scene_graph.IdKey16, PreviewPolygons>>), ba_core.Error>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return lower_cached_snapshot(blend, document_id, ns, dir, mut cache, authored_rev)
+}
+
+pub fn lower_existing_blend_cached_with_polygons(
+    blend: ba_blend.Blend,
+    dir: str,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    mut cache: Option<EvalCache>,
+) -> Result<(ba_scene_graph.Snapshot, Vec<str>, Option<Map<ba_scene_graph.IdKey16, PreviewPolygons>>), ba_core.Error>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return lower_cached_snapshot(
+        blend,
+        document_id,
+        ns,
+        dir,
+        mut cache,
+        Option<u64>.None,
+    )
+}
+
+pub fn load_blend_bytes_cached(
+    bytes: [u8],
+    dir: str,
+    ns_param: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<EvalCache>,
+) -> Result<LoadedBlend, ba_core.Error>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let blend_owned = match ba_blend.BlendOwned.parse_with_limit(bytes, std.u64.MAX) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    return load_blend_cached_rev(
+        move blend_owned,
+        dir,
+        ns_param,
+        document_id,
+        mut cache,
+        Option<u64>.None,
+    )
+}
+
+pub fn load_blend_cached(
+    move blend_owned: ba_blend.BlendOwned,
+    dir: str,
+    ns_param: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<EvalCache>,
+) -> Result<LoadedBlend, ba_core.Error>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return load_blend_cached_rev(
+        move blend_owned,
+        dir,
+        ns_param,
+        document_id,
+        mut cache,
+        Option<u64>.None,
+    )
+}
+
+pub fn load_blend_cached_rev(
+    move blend_owned: ba_blend.BlendOwned,
+    dir: str,
+    ns_param: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<EvalCache>,
+    authored_rev: Option<u64>,
+) -> Result<LoadedBlend, ba_core.Error>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let blend = ba_blend.BlendOwned.as_view(blend_owned)
+    let ids = derive_identity(blend, ns_param, document_id)
+    let ns = ids.0
+    let doc_id = ids.1
+    let lowered = lower_existing_blend_cached_with_polygons_rev(
+        blend,
+        dir,
+        ns,
+        doc_id,
+        mut cache,
+        authored_rev,
+    )?
+    let original = lowered.0
+    let warnings = lowered.1
+    let polygons = lowered.2
+    let revision = original.revision()
+    return .Ok(LoadedBlend {
+        revision: revision,
+        sidecar: BlendSidecar {
+            blend_owned: blend_owned,
+            ns: ns,
+            document_id: doc_id,
+            dir: dir.clone(),
+            original: original,
+            warnings: warnings,
+            polygons: polygons,
+        },
+    })
+}
+
+/// Pass .None to construct a fresh 5.3 file. Edits to a supplied sidecar
+/// are staged on a copy and installed by replace only after encoding succeeds.
+pub fn save_store_to_blend(
+    store: ba_core.store.SceneStore,
+    revision: u64,
+    sidecar: Option<BlendSidecar>,
+    out_path: str,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    let snapshot_opt = ba_core.store.SceneStore.snapshot(store, revision)
+    let .Some(snapshot) = snapshot_opt else {
+        return ba_core.bail("unknown revision")
+    }
+    let bytes: Vec<u8> = match sidecar {
+        .Some(original) => patch(snapshot, original)?,
+        .None => fresh(snapshot)?,
+    }
+    let path = out_path
+    let parent_opt = ba_core.path_parent(path)
+    let parent: str = match parent_opt {
+        .Some(p) => if p.is_empty() { "." } else { p },
+        .None => ".",
+    }
+    let pid = ba_core.os_pid()
+    let temp = bbs_temp_path(parent, pid)?
+    errdefer bbs_cleanup_temp(temp)
+    ba_core.fs_write(temp, bytes.view_of())?
+    ba_core.os_replace_file(temp, path)?
+    return .Ok(())
+}
+
+pub fn tri_to_quat(v1: math.Vec3, v2: math.Vec3, v3: math.Vec3) -> math.Quat {
+    let e1 = math.Vec3.sub(v2, v1)
+    let e2 = math.Vec3.sub(v3, v1)
+    let no_orig: math.Vec3 = if math.Vec3.try_normalize(math.Vec3.cross(e1, e2)) is .Some(v) {
+        v
+    } else {
+        math.Vec3.Z
+    }
+    let n: math.Vec3 = if math.Vec3.try_normalize(math.Vec3.new(no_orig.y, -no_orig.x, 0.0f32)) is .Some(v) {
+        v
+    } else {
+        math.Vec3.ZERO
+    }
+    if n.x == 0.0f32 && n.y == 0.0f32 {
+        n.x = 1.0f32
+    }
+    let a1 = -0.5f32 * std.f32.acos(std.f32.clamp(no_orig.z, -1.0f32, 1.0f32))
+    let q1 = math.Quat.from_xyzw(
+        n.x * std.f32.sin(a1),
+        n.y * std.f32.sin(a1),
+        0.0f32,
+        std.f32.cos(a1),
+    )
+    let q1m = math.Mat3.from_quat(q1)
+    let imat: math.Mat3 = if math.Mat3.try_inverse(q1m) is .Some(v) {
+        v
+    } else {
+        math.Mat3.IDENTITY
+    }
+    let vec0 = math.Mat3.mul_vec3(imat, math.Vec3.sub(v2, v1))
+    let vec: math.Vec3 = if math.Vec3.try_normalize(math.Vec3.new(vec0.x, vec0.y, 0.0f32)) is .Some(v) {
+        v
+    } else {
+        math.Vec3.X
+    }
+    let a2 = 0.5f32 * std.f32.atan2(vec.y, vec.x)
+    let q2 = math.Quat.from_xyzw(0.0f32, 0.0f32, std.f32.sin(a2), std.f32.cos(a2))
+    return math.Quat.normalize_or_identity(math.Quat.mul(q1, q2))
+}
+
+pub fn matrix(t: [f32; 12]) -> math.Mat4 {
+    return ba_core.mat4_from_affine12(t)
+}
+
+pub fn decompose(m: math.Mat4) -> Result<ba_blend.WriterTransform, ba_core.Error> {
+    let srt = ba_core.mat4_to_scale_rotation_translation(m)
+    let scale_v = srt.0
+    let q = srt.1
+    let p = srt.2
+    let dq = math.DQuat.from_f32(q)
+    let e = math.DQuat.to_euler(dq, math.EulerRot.Zyx)
+    let t = ba_blend.WriterTransform {
+        location: [p.x, p.y, p.z],
+        rotation: [e.z.to_f32(), e.y.to_f32(), e.x.to_f32()],
+        scale: [scale_v.x, scale_v.y, scale_v.z],
+    }
+    let actual = ba_blend.mat4_from_trs(t.location, t.rotation, t.scale)
+    let mcols = ba_core.mat4_to_cols16(m)
+    let ok = true
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let a = mcols[r * 4u64 + c]
+            let b = actual[r][c]
+            if std.f32.abs(a - b) > 2.0e-5f32 * std.f32.max(std.f32.abs(a), 1.0f32) {
+                ok = false
+                break
+            }
+            c += 1u64
+        }
+        if !ok {
+            break
+        }
+        r += 1u64
+    }
+    ba_core.ensure(ok, "transform cannot be represented as Blender TRS")?
+    return .Ok(t)
+}
+
+priv fn bbs_value_eq(a: ba_scene_graph.ShaderValue, b: ba_scene_graph.ShaderValue) -> bool {
+    match a.clone() {
+        .Bool(x) => {
+            match b.clone() {
+                .Bool(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .I32(x) => {
+            match b.clone() {
+                .I32(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .U32(x) => {
+            match b.clone() {
+                .U32(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .F32(x) => {
+            match b.clone() {
+                .F32(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .F2(x) => {
+            match b.clone() {
+                .F2(y) => { return x[0] == y[0] && x[1] == y[1] }
+                _ => { return false }
+            }
+        }
+        .F3(x) => {
+            match b.clone() {
+                .F3(y) => { return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] }
+                _ => { return false }
+            }
+        }
+        .Enum(x) => {
+            match b.clone() {
+                .Enum(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .Str(x) => {
+            match b.clone() {
+                .Str(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .Affine(x) => {
+            match b.clone() {
+                .Affine(y) => {
+                    let i: u64 = 0u64
+                    while i < 12u64 {
+                        if x[i] != y[i] {
+                            return false
+                        }
+                        i += 1u64
+                    }
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+        .Asset(x) => {
+            match b.clone() {
+                .Asset(y) => {
+                    let i: u64 = 0u64
+                    while i < 32u64 {
+                        if x[i] != y[i] {
+                            return false
+                        }
+                        i += 1u64
+                    }
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+        .Array(x) => {
+            match b.clone() {
+                .Array(y) => {
+                    let i: u64 = 0u64
+                    while i < 32u64 {
+                        if x[i] != y[i] {
+                            return false
+                        }
+                        i += 1u64
+                    }
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+        .U64(x) => {
+            match b.clone() {
+                .U64(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+    }
+    return false
+}
+
+priv fn bbs_params_eq(
+    a: Map<str, ba_scene_graph.ShaderValue>,
+    b: Map<str, ba_scene_graph.ShaderValue>,
+) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let av_opt = a.lookup(key)
+        let bv_opt = b.lookup(key)
+        match av_opt {
+            .Some(av) => {
+                match bv_opt {
+                    .Some(bv) => {
+                        if !bbs_value_eq(av, bv) {
+                            return false
+                        }
+                    }
+                    .None => { return false }
+                }
+            }
+            .None => { return false }
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn bbs_node_eq(a: ba_scene_graph.ShaderNode, b: ba_scene_graph.ShaderNode) -> bool {
+    if a.ty != b.ty {
+        return false
+    }
+    return bbs_params_eq(a.params, b.params)
+}
+
+priv fn bbs_graph_get(g: ba_scene_graph.MaterialGraph, id: u32) -> Option<ba_scene_graph.ShaderNode> {
+    let i: u64 = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].0 == id {
+            return .Some(g.nodes[i].1.clone())
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn bbs_graph_eq(a: ba_scene_graph.MaterialGraph, b: ba_scene_graph.MaterialGraph) -> bool {
+    if a.links.len() != b.links.len() {
+        return false
+    }
+    let li: u64 = 0u64
+    while li < a.links.len() {
+        let al = a.links[li]
+        let bl = b.links[li]
+        if al.src != bl.src || al.out != bl.out || al.dst != bl.dst || al.inlet != bl.inlet {
+            return false
+        }
+        li += 1u64
+    }
+    if a.nodes.len() != b.nodes.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.nodes.len() {
+        let id = a.nodes[i].0
+        let bnode_opt = bbs_graph_get(b, id)
+        match bnode_opt {
+            .Some(bnode) => {
+                if !bbs_node_eq(a.nodes[i].1, bnode) {
+                    return false
+                }
+            }
+            .None => { return false }
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn bbs_graph_opt_eq(
+    a: Option<ba_scene_graph.MaterialGraph>,
+    b: Option<ba_scene_graph.MaterialGraph>,
+) -> bool {
+    match a {
+        .Some(ga) => {
+            match b {
+                .Some(gb) => { return bbs_graph_eq(ga, gb) }
+                .None => { return false }
+            }
+        }
+        .None => {
+            match b {
+                .Some(_) => { return false }
+                .None => { return true }
+            }
+        }
+    }
+    return false
+}
+
+priv fn bbs_data_has_key(blend: ba_blend.Blend, old: u64) -> bool {
+    let v_opt = blend.get(old)
+    if v_opt is .Some(v) {
+        if v.ptr("key") != 0u64 {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn bbs_entity_transform(s: ba_scene_graph.Snapshot, id: [u8; 16]) -> Option<[f32; 12]> {
+    let ent_opt = s.entity(id)
+    match ent_opt {
+        .Some(e) => { return .Some(e.transform) }
+        .None => { return .None }
+    }
+}
+
+priv fn bbs_transform_owner_fields(
+    blend: ba_blend.Blend,
+    old: u64,
+) -> Result<(u64, u64, i64), ba_core.Error> {
+    let v_opt = blend.get(old)
+    let .Some(v) = v_opt else {
+        return ba_core.bail("missing transform owner")
+    }
+    return .Ok((v.ptr("constraints.first"), v.ptr("adt"), v.int("partype")))
+}
+
+priv fn bbs_parentinv(blend: ba_blend.Blend, old: u64) -> Result<[f32; 16], ba_core.Error> {
+    let v_opt = blend.get(old)
+    let .Some(v) = v_opt else {
+        return ba_core.bail("missing transform owner")
+    }
+    return .Ok(v.floats16("parentinv"))
+}
+
+priv fn bbs_find_authored_mesh(blend: ba_blend.Blend, address: u64) -> Result<ba_blend.Mesh, ba_core.Error> {
+    let entries = blend.meshes()
+    for entry in move entries {
+        match entry {
+            .Ok(m) => {
+                if m.old == address {
+                    return .Ok(m)
+                }
+            }
+            .Err(e) => { return .Err(ba_core.from_blend(e)) }
+        }
+    }
+    return ba_core.bail("missing authored mesh")
+}
+
+pub fn patch(s: ba_scene_graph.Snapshot, sidecar: BlendSidecar) -> Result<Vec<u8>, ba_core.Error> {
+    let original = sidecar.original.clone()
+    let ns = sidecar.ns
+    let orig_blend = ba_blend.BlendOwned.as_view(sidecar.blend_owned)
+    ba_core.ensure(
+        s.root_record().document_id == original.root_record().document_id,
+        "wrong blend sidecar"
+    )?
+    let blend = sidecar.blend_owned.clone()
+    if s.root() == original.root() {
+        let early_bytes = ba_core.lift_blend(
+            ba_blend.Blend.to_bytes(ba_blend.BlendOwned.as_view(blend), ba_blend.Compression.Raw)
+        )?
+        return .Ok(early_bytes)
+    }
+    ba_core.ensure(
+        ba_core.scene.entities(s).len() == ba_core.scene.entities(original).len(),
+        "object list changed: realize instances or use a fresh export"
+    )?
+    let root = s.root_record()
+    let prior = original.root_record()
+    let root_check = root.clone()
+    root_check.pages = prior.pages
+    root_check.geometry = prior.geometry
+    root_check.materials = prior.materials
+    ba_core.ensure(root_check == prior, "unsupported scene settings edit in sidecar")?
+    ba_core.ensure(
+        ba_core.scene.ids(s, root.materials) == ba_core.scene.ids(original, prior.materials),
+        "material list changed: use a fresh export"
+    )?
+    let material_ids = Vec.new<[u8; 16]>()
+    let ma_vals = ba_blend.Blend.ids(orig_blend, "MA")
+    let mi: u64 = 0u64
+    while mi < ma_vals.len() {
+        let m = ma_vals[mi]
+        material_ids.push(key(ns, b"MA", m.old))
+        mi += 1u64
+    }
+    let desired_mats = ba_core.scene.ids(s, root.materials)
+    let di: u64 = 0u64
+    while di < desired_mats.len() {
+        let id = desired_mats[di]
+        let found = false
+        let fi: u64 = 0u64
+        while fi < material_ids.len() {
+            if material_ids[fi] == id {
+                found = true
+                break
+            }
+            fi += 1u64
+        }
+        if !found {
+            let same = bbs_graph_opt_eq(original.material(id), s.material(id))
+            ba_core.ensure(same, "edited synthetic material requires a fresh export")?
+        }
+        di += 1u64
+    }
+    let meshes = std.BTreeMap.new<u64, ([u8; 16], [u8; 16])>()
+    let off_scene_data = Set.new<u64>()
+    let blend_objects = orig_blend.objects()
+    for o in move blend_objects {
+        let id = key(ns, b"OB", o.old)
+        let old_opt = original.entity(id)
+        if old_opt is .None {
+            // Off-scene objects cannot be compensated with a new local
+            // transform and have no independent edited mesh in this view.
+            off_scene_data.insert(o.data)
+            let parent = key(ns, b"OB", o.parent_old)
+            ba_core.ensure(
+                bbs_entity_transform(original, parent) == bbs_entity_transform(s, parent),
+                "transform would move an off-scene child: use a fresh export"
+            )?
+            continue
+        }
+        let .Some(old) = old_opt else {
+            continue
+        }
+        let entity_opt = s.entity(id)
+        let .Some(entity) = entity_opt else {
+            return .Err(ba_core.err("deleted object: use a fresh export"))
+        }
+        let check_entity = entity.clone()
+        check_entity.transform = old.transform
+        check_entity.geometry = old.geometry
+        ba_core.ensure(
+            (old.geometry == [0u8; 16]) == (entity.geometry == [0u8; 16])
+                && check_entity == old,
+            "unsupported object edit on ${o.name}"
+        )?
+        let parent = key(ns, b"OB", o.parent_old)
+        // Never write the non-singular display proxy into an unedited
+        // zero-scale child just because its authored parent moved.
+        if math.Mat4.determinant(matrix(world_transform(o))) == 0.0f32 {
+            ba_core.ensure(
+                old.transform == entity.transform,
+                "cannot edit a singular transform proxy"
+            )?
+        } else if old.transform != entity.transform
+            || bbs_entity_transform(s, parent) != bbs_entity_transform(original, parent)
+        {
+            let owner_fields = bbs_transform_owner_fields(
+                ba_blend.BlendOwned.as_view(blend),
+                o.old,
+            )?
+            ba_core.ensure(
+                owner_fields.0 == 0u64,
+                "cannot write evaluated transform to constrained object ${o.name}"
+            )?
+            ba_core.ensure(
+                owner_fields.1 == 0u64 && (owner_fields.2 & 15i64) != 7i64,
+                "cannot write evaluated transform to animated or bone-parented object ${o.name}"
+            )?
+            let local = matrix(entity.transform)
+            ba_core.ensure(
+                o.parent_old == 0u64 || bbs_entity_transform(s, parent) is .Some(_),
+                "cannot reconstruct an off-scene parent transform"
+            )?
+            let pose_opt = bbs_entity_transform(s, parent)
+            if pose_opt is .Some(pose) {
+                let inv = bbs_parentinv(ba_blend.BlendOwned.as_view(blend), o.old)?
+                let inverse: math.Mat4 = if inv == [0.0f32; 16] {
+                    math.Mat4.IDENTITY
+                } else {
+                    ba_core.mat4_from_cols16(inv)
+                }
+                let pm = math.Mat4.mul(matrix(pose), inverse)
+                let inv_pm_opt = math.Mat4.try_inverse(pm)
+                let .Some(inv_pm) = inv_pm_opt else {
+                    return .Err(ba_core.err("transform cannot be represented as Blender TRS"))
+                }
+                local = math.Mat4.mul(inv_pm, local)
+            }
+            let t = decompose(local)?
+            let _ = ba_core.lift_blend(
+                ba_blend.BlendOwned.set_transform(mut blend, o.old, t.location, t.rotation, t.scale)
+            )?
+            let _ = ba_core.lift_blend(
+                ba_blend.BlendOwned.set_rotation_mode(mut blend, o.old, 1i16)
+            )?
+        }
+        if old.geometry != [0u8; 16] {
+            let view_opt = s.mesh_view(entity.geometry)
+            let .Some(view) = view_opt else {
+                return .Err(ba_core.err("missing replacement mesh"))
+            }
+            let orig_mesh_opt = original.mesh(old.geometry)
+            let .Some(orig_mesh) = orig_mesh_opt else {
+                return .Err(ba_core.err("missing mesh"))
+            }
+            ba_core.ensure(
+                orig_mesh.slots == view.record.slots,
+                "material slot rebinding requires a fresh export"
+            )?
+            // Evaluated vertices are not editable cage coordinates. A
+            // transform-only save must not write them into a shared Mesh ID.
+            let eval_key = key(ns, b"evaluated", o.old)
+            let is_evaluated = old.geometry == eval_key
+                || bbs_data_has_key(ba_blend.BlendOwned.as_view(blend), o.data)
+            if is_evaluated {
+                let same = match original.mesh(old.geometry) {
+                    .Some(m) => m == view.record,
+                    .None => false,
+                }
+                ba_core.ensure(same, "editing evaluated geometry requires a fresh export")?
+                continue
+            }
+            let shared_opt = meshes.get_cloned(o.data)
+            if shared_opt is .Some(pair) {
+                let other = pair.1
+                let other_opt = s.mesh(other)
+                let .Some(a) = other_opt else {
+                    return .Err(ba_core.err("missing shared mesh"))
+                }
+                let a_check = a.clone()
+                a_check.slots = view.record.slots
+                ba_core.ensure(
+                    a_check == view.record,
+                    "divergent shared mesh users: use a fresh export"
+                )?
+            } else {
+                meshes.insert(o.data, (old.geometry, entity.geometry))
+            }
+        }
+    }
+    let after_objects = ba_blend.BlendOwned.as_view(blend).objects()
+    for o in move after_objects {
+        let id = key(ns, b"OB", o.old)
+        let orig_ent_opt = original.entity(id)
+        if orig_ent_opt is .None {
+            continue
+        }
+        let .Some(orig_ent) = orig_ent_opt else {
+            continue
+        }
+        let expected_ent_opt = s.entity(id)
+        let .Some(expected_ent) = expected_ent_opt else {
+            continue
+        }
+        let expected = expected_ent.transform
+        let parent = key(ns, b"OB", o.parent_old)
+        if expected == orig_ent.transform
+            && (math.Mat4.determinant(matrix(world_transform(o))) == 0.0f32
+                || bbs_entity_transform(s, parent) == bbs_entity_transform(original, parent))
+        {
+            continue
+        }
+        let all_ok = true
+        let ei: u64 = 0u64
+        while ei < 12u64 {
+            let x = expected[ei]
+            let actual = o.matrix_world[ei % 4u64][ei / 4u64]
+            if std.f32.abs(actual - x) > 5.0e-5f32 * std.f32.max(std.f32.abs(x), 1.0f32) {
+                all_ok = false
+                break
+            }
+            ei += 1u64
+        }
+        ba_core.ensure(all_ok, "unsupported delta transform on ${o.name}")?
+    }
+    let material_list = orig_blend.materials()
+    for m in move material_list {
+        let id = key(ns, b"MA", m.old)
+        let before_opt = original.material(id)
+        let after_opt = s.material(id)
+        let .Some(before_m) = before_opt else {
+            return .Err(ba_core.err("unknown material"))
+        }
+        let .Some(after_m) = after_opt else {
+            return .Err(ba_core.err("removed material"))
+        }
+        if !bbs_graph_eq(before_m, after_m) {
+            ba_core.blend_bridge.surface.patch(mut blend, m.old, before_m, after_m)?
+        }
+    }
+    let replacements = Vec.new<(u64, ba_scene_graph.MeshView)>()
+    let mesh_pairs = meshes.entries_cloned()
+    for pair in move mesh_pairs {
+        let address = pair.0
+        let old_id = pair.1.0
+        let new_id = pair.1.1
+        let before_opt = original.mesh(old_id)
+        let .Some(before) = before_opt else {
+            return .Err(ba_core.err("missing mesh"))
+        }
+        let after_opt = s.mesh_view(new_id)
+        let .Some(after) = after_opt else {
+            return .Err(ba_core.err("missing replacement mesh"))
+        }
+        let current = after.record.clone()
+        if before == current {
+            continue
+        }
+        ba_core.ensure(
+            !off_scene_data.contains(address),
+            "mesh shared with an off-scene object: use a fresh export"
+        )?
+        ba_core.ensure(
+            before.attrs == current.attrs && before.deform == current.deform,
+            "unsupported mesh attribute or motion edit"
+        )?
+        ba_core.ensure(
+            before.positions != current.positions
+                || before.indices != current.indices
+                || before.uv != current.uv
+                || before.tri_flags != current.tri_flags
+                || before.tri_material != current.tri_material,
+            "unsupported normals-only edit"
+        )?
+        let flags_ok = true
+        if current.tri_flags != before.tri_flags {
+            let fi: u64 = 0u64
+            while fi < after.tri_flags.len() {
+                if after.tri_flags[fi] > 1u8 {
+                    flags_ok = false
+                    break
+                }
+                fi += 1u64
+            }
+        }
+        ba_core.ensure(
+            current.tri_flags == before.tri_flags || flags_ok,
+            "unsupported triangle flag edit"
+        )?
+        if before.positions != current.positions
+            && before.normals == current.normals
+            && before.flags == current.flags
+            && before.vertices == current.vertices
+            && before.indices == current.indices
+            && before.tri_material == current.tri_material
+            && before.tri_flags == current.tri_flags
+            && before.uv == current.uv
+        {
+            let authored = bbs_find_authored_mesh(orig_blend, address)?
+            ba_core.ensure(
+                authored.custom_normals is .None,
+                "custom normals require explicit re-evaluation"
+            )?
+            let positions = Vec.with_capacity<[f32; 3]>(after.positions.len())
+            let pi: u64 = 0u64
+            while pi < after.positions.len() {
+                match after.position(pi) {
+                    .Some(p) => positions.push(p),
+                    .None => { return .Err(ba_core.err("invalid evaluated position")) }
+                }
+                pi += 1u64
+            }
+            let _ = ba_core.lift_blend(
+                ba_blend.BlendOwned.set_positions(mut blend, address, positions)
+            )?
+        } else {
+            replacements.push((address, move after))
+        }
+    }
+    let bytes_raw = ba_core.lift_blend(
+        ba_blend.Blend.to_bytes(ba_blend.BlendOwned.as_view(blend), ba_blend.Compression.Raw)
+    )?
+    let bytes = bytes_raw
+    for item in move replacements {
+        let address = item.0
+        let mesh = item.1
+        let next = ba_core.blend_bridge.topology.replace(move bytes, address, mesh)?
+        bytes = ba_core.blend_bridge.smooth.add_sharp_faces(
+            move next,
+            address,
+            mesh.tri_flags.view_of(),
+        )?
+    }
+    return .Ok(bytes)
+}
+
+priv fn bbs_pad3(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 3u64, std.text.Char(48u32))
+    return s
+}
+
+priv fn bbs_entity_name(s: ba_scene_graph.Snapshot, e: ba_scene_graph.Entity) -> Option<str> {
+    let bytes_opt = s.bytes(e.name)
+    let .Some(b) = bytes_opt else {
+        return .None
+    }
+    if b.len() < 8u64 {
+        return .None
+    }
+    let full = b.view_of()
+    let tail = full[8u64..full.len()]
+    let text: str = std.text.from_utf8_slice(tail) catch {
+        std.Malformed { .. } => return .None
+    }
+    if text.is_empty() {
+        return .None
+    }
+    return .Some(text)
+}
+
+pub fn fresh(s: ba_scene_graph.Snapshot) -> Result<Vec<u8>, ba_core.Error> {
+    let out = ba_blend.WriterScene.default()
+    let world = s.world()
+    let wc = out.world_color
+    out.world_color = [
+        wc[0] * world.strength,
+        wc[1] * world.strength,
+        wc[2] * world.strength,
+    ]
+    let shader_bytes_opt = s.bytes(world.shader)
+    if shader_bytes_opt is .Some(shader_bytes) {
+        ba_core.ensure(shader_bytes.len() >= 64u64, "missing background strings")?
+        let str_hash: [u8; 32] = [0u8; 32]
+        let k: u64 = 0u64
+        while k < 32u64 {
+            str_hash[k] = shader_bytes[32u64 + k]
+            k += 1u64
+        }
+        let strings_opt = s.bytes(str_hash)
+        let .Some(strings) = strings_opt else {
+            return .Err(ba_core.err("missing background strings"))
+        }
+        let graph = match ba_scene_graph.MaterialGraph.decode(
+            shader_bytes.view_of(),
+            strings.view_of(),
+        ) {
+            .Ok(g) => g,
+            .Err(e) => return .Err(ba_core.from_bsg(e)),
+        }
+        let color_opt: Option<[f32; 3]> = .None
+        let strength_opt: Option<f32> = .None
+        let ni: u64 = 0u64
+        while ni < graph.nodes.len() {
+            if graph.nodes[ni].1.ty == "background_shader" {
+                match graph.nodes[ni].1.params.lookup("color") {
+                    .Some(v) => match v {
+                        .F3(c) => { color_opt = .Some(c) }
+                        _ => {}
+                    },
+                    .None => {}
+                }
+                match graph.nodes[ni].1.params.lookup("strength") {
+                    .Some(v) => match v {
+                        .F32(st) => { strength_opt = .Some(st) }
+                        _ => {}
+                    },
+                    .None => {}
+                }
+                break
+            }
+            ni += 1u64
+        }
+        if color_opt is .Some(col) {
+            if strength_opt is .Some(st) {
+                out.world_color = [
+                    col[0] * st * world.strength,
+                    col[1] * st * world.strength,
+                    col[2] * st * world.strength,
+                ]
+            }
+        }
+    }
+    let slots = Map.new<ba_scene_graph.IdKey16, i32>()
+    let mat_ids = ba_core.scene.ids(s, s.root_record().materials)
+    let mi: u64 = 0u64
+    while mi < mat_ids.len() {
+        let mat_id = mat_ids[mi]
+        ba_core.ensure(mi <= 2147483647u64, "material index overflow")?
+        slots.insert(ba_core.id_key(mat_id), mi.to_i32())
+        let graph_opt = s.material(mat_id)
+        let .Some(graph) = graph_opt else {
+            return .Err(ba_core.err("missing material"))
+        }
+        let idx_text = bbs_pad3(mi)
+        let mat_name = "Material.${idx_text}"
+        let shader = ba_core.blend_bridge.surface.fresh(mat_name, graph)?
+        out.materials.push(move shader)
+        mi += 1u64
+    }
+    let rs = s.render_settings()
+    let cam_opt = s.camera(rs.camera)
+    if cam_opt is .None {
+        let cam_ids = ba_core.scene.ids(s, s.root_record().cameras)
+        if cam_ids.len() > 0u64 {
+            cam_opt = s.camera(cam_ids[0u64])
+        }
+    }
+    if cam_opt is .Some(c) {
+        let cam_ent_opt = s.entity(c.entity)
+        let .Some(cam_ent) = cam_ent_opt else {
+            return .Err(ba_core.err("missing camera entity"))
+        }
+        out.camera = decompose(matrix(cam_ent.transform))?
+        out.lens = c.lens_mm
+    }
+    let light_ids = ba_core.scene.ids(s, s.root_record().lights)
+    if light_ids.len() > 0u64 {
+        let light_opt = s.light(light_ids[0u64])
+        let .Some(light) = light_opt else {
+            return .Err(ba_core.err("missing light"))
+        }
+        let light_ent_opt = s.entity(light.entity)
+        let .Some(light_ent) = light_ent_opt else {
+            return .Err(ba_core.err("missing light entity"))
+        }
+        out.light = decompose(matrix(light_ent.transform))?
+        out.light_color = light.rgb
+        out.energy = light.energy
+    } else {
+        out.energy = 0.0f32
+    }
+    let shading = Vec.new<Vec<u8>>()
+    let names = Set.new<str>()
+    names.insert("Camera")
+    names.insert("Light")
+    let ents = ba_core.scene.entities(s)
+    let ei: u64 = 0u64
+    while ei < ents.len() {
+        let e = ents[ei]
+        if e.geometry != [0u8; 16] && e.visibility != 0u32 {
+            let m_opt = s.mesh_view(e.geometry)
+            let .Some(m) = m_opt else {
+                return .Err(ba_core.err("missing evaluated mesh"))
+            }
+            shading.push(m.tri_flags.clone())
+            let effective = Vec.new<[u8; 16]>()
+            let override_opt = s.bytes(e.override_slots)
+            if override_opt is .Some(ob) {
+                let chunks = ob.len() / 16u64
+                let ci: u64 = 0u64
+                while ci < chunks {
+                    let chunk: [u8; 16] = [0u8; 16]
+                    let j: u64 = 0u64
+                    while j < 16u64 {
+                        chunk[j] = ob[ci * 16u64 + j]
+                        j += 1u64
+                    }
+                    effective.push(chunk)
+                    ci += 1u64
+                }
+            } else {
+                let si: u64 = 0u64
+                while si < m.slots.len() {
+                    effective.push(m.slots[si])
+                    si += 1u64
+                }
+            }
+            let slot_map = Vec.with_capacity<i32>(effective.len())
+            let smi: u64 = 0u64
+            while smi < effective.len() {
+                let sid = effective[smi]
+                match slots.lookup(ba_core.id_key(sid)) {
+                    .Some(v) => slot_map.push(v),
+                    .None => { return .Err(ba_core.err("missing material slot")) }
+                }
+                smi += 1u64
+            }
+            let name_opt = bbs_entity_name(s, e)
+            let base_hex = ba_core.id_to_hex(e.id)
+            let name: str = match name_opt {
+                .Some(n) => n,
+                .None => "Mesh.${base_hex}",
+            }
+            if name.len() > 63u64 {
+                let cut = std.text.floor_char_boundary(name, 63u64)
+                name = name[0u64..cut].clone()
+            }
+            if !names.insert(name.clone()) {
+                let base = "Mesh.${base_hex}"
+                name = base.clone()
+                let i: u64 = 1u64
+                while !names.insert(name.clone()) {
+                    name = "${base}.${i}"
+                    i += 1u64
+                }
+            }
+            let tf = decompose(matrix(e.transform))?
+            let geo = ba_core.blend_bridge.geometry.fresh(m, slot_map.view_of())?
+            out.meshes.push(ba_blend.WriterMeshObject {
+                name: name,
+                transform: tf,
+                geometry: geo,
+            })
+        }
+        ei += 1u64
+    }
+    let bytes_raw = ba_core.lift_blend(
+        ba_blend.WriterScene.encode(out, ba_blend.Compression.Raw)
+    )?
+    let parsed_owned = ba_core.lift_blend(
+        ba_blend.BlendOwned.parse(bytes_raw.view_of())
+    )?
+    let parsed = ba_blend.BlendOwned.as_view(parsed_owned)
+    let me_ids = ba_blend.Blend.ids(parsed, "ME")
+    let addresses = Vec.with_capacity<u64>(me_ids.len())
+    let ai: u64 = 0u64
+    while ai < me_ids.len() {
+        addresses.push(me_ids[ai].old)
+        ai += 1u64
+    }
+    let bytes = bytes_raw
+    let n = if addresses.len() < shading.len() { addresses.len() } else { shading.len() }
+    let si: u64 = 0u64
+    while si < n {
+        bytes = ba_core.blend_bridge.smooth.add_sharp_faces(
+            move bytes,
+            addresses[si],
+            shading[si].view_of(),
+        )?
+        si += 1u64
+    }
+    return .Ok(bytes)
+}
+
+priv fn bbs_scene_field_span(
+    blend: ba_blend.Blend,
+    field: str,
+) -> Result<(u64, u64, u64), ba_core.Error> {
+    let scs = ba_blend.Blend.ids(blend, "SC")
+    if scs.len() == 0u64 {
+        return ba_core.bail("missing studio scene")
+    }
+    let scene = scs[0u64]
+    let field_opt = scene.field(field)
+    let .Some(value) = field_opt else {
+        return ba_core.bail("missing studio render setting")
+    }
+    return .Ok((scene.old, value.offset, value.data.len()))
+}
+
+priv fn bbs_find_object_id(blend: ba_blend.Blend, name: str) -> Result<u64, ba_core.Error> {
+    let objs = blend.objects()
+    let i: u64 = 0u64
+    while i < objs.len() {
+        if objs[i].name == name {
+            return .Ok(objs[i].old)
+        }
+        i += 1u64
+    }
+    return ba_core.bail("missing studio device")
+}
+
+priv fn bbs_visibility_span(blend: ba_blend.Blend, id: u64) -> Result<(u64, u64), ba_core.Error> {
+    let v_opt = blend.get(id)
+    let .Some(v) = v_opt else {
+        return ba_core.bail("missing visibility")
+    }
+    let f1_opt = v.field("visibility_flag")
+    if f1_opt is .Some(f) {
+        return .Ok((f.offset, f.data.len()))
+    }
+    let f2_opt = v.field("restrictflag")
+    if f2_opt is .Some(f) {
+        return .Ok((f.offset, f.data.len()))
+    }
+    return ba_core.bail("missing visibility")
+}
+
+/// Rendering overrides for the studio writer, whose template otherwise has
+/// fixed resolution and frame rate. Only patch these fields on a freshly
+/// generated document; arbitrary input SDNA never supplies write offsets.
+pub fn studio_bytes(
+    path: str,
+    settings: std.json.Value,
+    compressed: bool,
+) -> Result<Vec<u8>, ba_core.Error> needs { std.sys.Fs } {
+    let file_bytes = ba_core.fs_read(path)?
+    let file = ba_core.lift_blend(
+        ba_blend.BlendOwned.parse_with_limit(file_bytes.view_of(), std.u64.MAX)
+    )?
+    let keys: [str; 4] = ["width", "height", "fps", "samples"]
+    let fields: [str; 4] = ["r.xsch", "r.ysch", "r.frs_sec", "eevee.taa_render_samples"]
+    let ki: u64 = 0u64
+    while ki < 4u64 {
+        let key = keys[ki]
+        let field = fields[ki]
+        let number_opt = ba_core.j_get_u64(settings, key)
+        if number_opt is .Some(number) {
+            let span = bbs_scene_field_span(ba_blend.BlendOwned.as_view(file), field)?
+            let id = span.0
+            let start = span.1
+            let len = span.2
+            let len_ok = len == 2u64 || len == 4u64
+            ba_core.ensure(len_ok, "invalid ${key}")?
+            let limit = 1u64 << (len * 8u64 - 1u64)
+            ba_core.ensure(number < limit, "invalid ${key}")?
+            let le = bbs_u64_le(number)
+            let patch = Vec.with_capacity<u8>(len)
+            let pi: u64 = 0u64
+            while pi < len {
+                patch.push(le[pi])
+                pi += 1u64
+            }
+            let _ = ba_core.lift_blend(
+                ba_blend.BlendOwned.patch_bytes_in(mut file, 0u64, id, start, patch.view_of())
+            )?
+        }
+        ki += 1u64
+    }
+    // The schema template requires camera and light IDs. Keep absent
+    // devices hidden and unselectable; importing this exact template
+    // restores their absence instead of fabricating two authored objects.
+    let placeholder_names = Vec.new<str>()
+    let ph_value_opt = ba_core.j_get(settings, "placeholders")
+    if ph_value_opt is .Some(ph_value) {
+        match ph_value {
+            .List { items } => {
+                let pi: u64 = 0u64
+                while pi < items.len() {
+                    let item = items[pi].clone()
+                    match item.as_str() {
+                        .Some(name) => placeholder_names.push(name),
+                        .None => { return .Err(ba_core.err("missing studio device")) }
+                    }
+                    pi += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    let ni: u64 = 0u64
+    while ni < placeholder_names.len() {
+        let name = placeholder_names[ni]
+        let id = bbs_find_object_id(ba_blend.BlendOwned.as_view(file), name)?
+        let span = bbs_visibility_span(ba_blend.BlendOwned.as_view(file), id)?
+        let offset = span.0
+        let len = span.1
+        ba_core.ensure(len == 1u64 || len == 2u64 || len == 4u64, "unexpected visibility size")?
+        let le = bbs_u32_le(7u32)
+        let patch = Vec.with_capacity<u8>(len)
+        let pi: u64 = 0u64
+        while pi < len {
+            patch.push(le[pi])
+            pi += 1u64
+        }
+        let _ = ba_core.lift_blend(
+            ba_blend.BlendOwned.patch_bytes_in(mut file, 0u64, id, offset, patch.view_of())
+        )?
+        ni += 1u64
+    }
+    let mode: ba_blend.Compression = if compressed {
+        ba_blend.Compression.Zstd
+    } else {
+        ba_blend.Compression.Raw
+    }
+    return ba_core.lift_blend(
+        ba_blend.Blend.to_bytes(ba_blend.BlendOwned.as_view(file), mode)
+    )
+}
+
+priv fn bbs_in_scene(membership: Option<Set<u64>>, old: u64) -> bool {
+    if membership is .Some(ids) {
+        return ids.contains(old)
+    }
+    return true
+}
+
+priv fn bbs_vertex_at(verts: [[f32; 3]], idx: i64) -> Option<math.Vec3> {
+    if idx < 0i64 {
+        return .None
+    }
+    let i = idx.to_u64()
+    if i >= verts.len() {
+        return .None
+    }
+    let v = verts[i]
+    return .Some(math.Vec3.new(v[0u64], v[1u64], v[2u64]))
+}
+
+priv fn bbs_temp_id(old: u64) -> [u8; 16] {
+    let id: [u8; 16] = [0u8; 16]
+    let le = bbs_u64_le(old)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        id[i] = le[i]
+        i += 1u64
+    }
+    id[8u64] = 0x43u8
+    return id
+}
+
+priv fn bbs_normalize_affine(object: ba_blend.Object) -> [f32; 12] {
+    let t = world_transform(object)
+    if math.Mat4.determinant(matrix(t)) == 0.0f32 {
+        t = ba_scene_graph.IDENTITY
+        let i: u64 = 0u64
+        while i < 3u64 {
+            t[i * 4u64 + 3u64] = object.matrix_world[3u64][i]
+            i += 1u64
+        }
+    }
+    return t
+}
+
+/// Evaluate world matrices for targets at each frame in frames directly
+/// from the parsed .blend document without flushing the document, lowering
+/// to a BSG1 snapshot, skinning meshes, or evaluating unrelated actors.
+///
+/// Only the transitive dependency closure (parents, constraint targets, and
+/// armatures referenced by bone parenting or constraint subtargets) is
+/// evaluated. Returns one entry per target in targets order; .None means the
+/// object does not exist or is not a member of the active scene.
+pub fn sample_object_world_matrices(
+    blend: ba_blend.Blend,
+    dir: str,
+    targets: [u64],
+    frames: [f32],
+) -> Vec<Option<Vec<math.Mat4>>> needs { ba_core.CoreOs, std.sys.Fs } {
+    if targets.len() == 0u64 {
+        return Vec.new<Option<Vec<math.Mat4>>>()
+    }
+    let membership: Option<Set<u64>> = match source_scene(blend) {
+        .Some(sc) => members(sc),
+        .None => .None,
+    }
+    let closure = Set.new<u64>()
+    let stack = Vec.with_capacity<u64>(targets.len())
+    let ti0: u64 = 0u64
+    while ti0 < targets.len() {
+        let old = targets[ti0]
+        if bbs_in_scene(membership, old) && closure.insert(old) {
+            stack.push(old)
+        }
+        ti0 += 1u64
+    }
+    let needed_rigs = std.BTreeSet.new<u64>()
+    let needs_constraints = false
+    let vertex_parents = std.BTreeSet.new<u64>()
+    let any_action = false
+    while stack.len() > 0u64 {
+        let .Some(old) = stack.try_pop() else {
+            break
+        }
+        let raw_opt = blend.get(old)
+        if raw_opt is .None {
+            continue
+        }
+        let .Some(raw) = raw_opt else {
+            continue
+        }
+        if raw.ty != "Object" {
+            continue
+        }
+        if !any_action {
+            let data_opt = ba_core.anim.anim_data(raw)
+            if data_opt is .Some(data) {
+                if data.action != 0u64 || data.tracks.len() > 0u64 {
+                    any_action = true
+                }
+            }
+        }
+        let parent = raw.ptr("parent")
+        if parent != 0u64 {
+            let partype = raw.int("partype") & 15i64
+            if partype == 7i64 && !raw.string("parsubstr").is_empty() {
+                needs_constraints = true
+                needed_rigs.insert(parent)
+            } else if partype == 5i64 || partype == 6i64 {
+                vertex_parents.insert(parent)
+            }
+            if closure.insert(parent) {
+                stack.push(parent)
+            }
+        }
+        if raw.ptr("constraints.first") != 0u64 {
+            needs_constraints = true
+            let ct_opt = ba_core.blend_bridge.constraints.constraint_targets(raw)
+            if ct_opt is .Some(list) {
+                let li: u64 = 0u64
+                while li < list.len() {
+                    let target = list[li]
+                    if target != 0u64 && closure.insert(target) {
+                        stack.push(target)
+                    }
+                    li += 1u64
+                }
+            }
+            let cons = raw.list("constraints")
+            for con in move cons {
+                let data_opt = con.follow("data")
+                if data_opt is .Some(data) {
+                    if !data.string("subtarget").is_empty() && data.ptr("tar") != 0u64 {
+                        let tar = data.ptr("tar")
+                        needed_rigs.insert(tar)
+                        if closure.insert(tar) {
+                            stack.push(tar)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let base_objects = Vec.with_capacity<ba_blend.Object>(closure.len())
+    let closure_items = closure.items()
+    for old in move closure_items {
+        match blend.object(old) {
+            .Some(obj) => base_objects.push(move obj),
+            .None => {}
+        }
+    }
+    let present = Set.new<u64>()
+    let bo_i: u64 = 0u64
+    while bo_i < base_objects.len() {
+        let old = base_objects[bo_i].old
+        if bbs_in_scene(membership, old) {
+            present.insert(old)
+        }
+        bo_i += 1u64
+    }
+    let empty_results = Vec.with_capacity<Option<Vec<math.Mat4>>>(targets.len())
+    let ri0: u64 = 0u64
+    while ri0 < targets.len() {
+        let old = targets[ri0]
+        if present.contains(old) {
+            empty_results.push(.Some(Vec.with_capacity<math.Mat4>(frames.len())))
+        } else {
+            empty_results.push(.None)
+        }
+        ri0 += 1u64
+    }
+    if frames.len() == 0u64 || present.is_empty() {
+        return empty_results
+    }
+    let cached_action_list: Vec<ba_blend.Action> = if any_action {
+        blend.actions()
+    } else {
+        Vec.new<ba_blend.Action>()
+    }
+    let cached_action_stacks: Option<ba_core.anim.Stacks> = if any_action {
+        .Some(ba_core.anim.stacks(blend, cached_action_list))
+    } else {
+        .None
+    }
+    let bone_rigs = ba_core.blend_bridge.rigs.BoneRigs.prepare(
+        blend,
+        dir,
+        base_objects.view_of(),
+        needed_rigs,
+    )
+    // Pre-fetch static or actor-driven parent vertices only when vertex parenting
+    // is actually used in the target closure.
+    let static_parent_verts = Map.new<u64, Vec<[f32; 3]>>()
+    let dynamic_parent_verts = Set.new<u64>()
+    let actor_parent_ids = Vec.new<u64>()
+    let vp_list = vertex_parents.to_vec_cloned()
+    for parent in move vp_list {
+        let raw_opt = blend.get(parent)
+        if raw_opt is .None {
+            continue
+        }
+        let .Some(raw) = raw_opt else {
+            continue
+        }
+        let is_actor = false
+        if ba_core.dom.frame_data.binding(raw) is .Some(_) {
+            is_actor = true
+        }
+        if !is_actor {
+            let pp = raw.ptr("parent")
+            if pp != 0u64 {
+                let pv_opt = blend.get(pp)
+                if pv_opt is .Some(pv) {
+                    if ba_core.dom.frame_data.binding(pv) is .Some(_) {
+                        is_actor = true
+                    }
+                }
+            }
+        }
+        if is_actor {
+            actor_parent_ids.push(parent)
+            continue
+        }
+        let obj_opt: Option<ba_blend.Object> = .None
+        let oi: u64 = 0u64
+        while oi < base_objects.len() {
+            if base_objects[oi].old == parent {
+                obj_opt = .Some(base_objects[oi].clone())
+                break
+            }
+            oi += 1u64
+        }
+        let .Some(obj) = obj_opt else {
+            continue
+        }
+        if obj.ty != ba_blend.ObjectType.Mesh || obj.data == 0u64 {
+            continue
+        }
+        let has_mods = false
+        let mi: u64 = 0u64
+        while mi < obj.modifiers.len() {
+            let m = obj.modifiers[mi]
+            if m.show_render && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM" {
+                has_mods = true
+                break
+            }
+            mi += 1u64
+        }
+        let has_keys = bbs_data_has_key(blend, object_mesh_data_old(blend, obj))
+        if has_mods || has_keys {
+            dynamic_parent_verts.insert(parent)
+        } else {
+            match ba_blend.Blend.mesh(blend, object_mesh_data_old(blend, obj)) {
+                .Ok(mesh) => {
+                    static_parent_verts.insert(parent, move mesh.positions)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    let actor_samples = if actor_parent_ids.len() == 0u64 {
+        Vec.new<ba_core.dom.frame_data.DeformSample>()
+    } else {
+        match ba_core.dom.frame_data.sample_targets(blend, actor_parent_ids.view_of(), frames) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<ba_core.dom.frame_data.DeformSample>(),
+        }
+    }
+    let worlds = Map.new<u64, math.Mat4>()
+    let out_lists = Vec.with_capacity<Vec<math.Mat4>>(targets.len())
+    let oi_init: u64 = 0u64
+    while oi_init < targets.len() {
+        out_lists.push(Vec.with_capacity<math.Mat4>(frames.len()))
+        oi_init += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        let frame = frames[fi]
+        let objects = base_objects.clone()
+        let influences = {
+            let objects_slice: [ba_blend.Object] = objects.view_of_mut()
+            let cached_actions: Option<([ba_blend.Action], ba_core.anim.Stacks)> = match cached_action_stacks {
+                .Some(stacks) => .Some((cached_action_list.view_of(), stacks.clone())),
+                .None => .None,
+            }
+            ba_core.blend_bridge.animation.sample_actions(
+                blend,
+                mut objects_slice,
+                frame,
+                cached_actions,
+            )
+        }
+        worlds.clear()
+        if needs_constraints {
+            let bone_targets = needed_rigs.to_vec_cloned()
+            let sampled_bones = ba_core.dom.frame_data.sample_bones_for(
+                blend,
+                bone_targets.view_of(),
+                frame,
+            )
+            let poses = ba_core.blend_bridge.rigs.BoneRigs.evaluate(
+                mut bone_rigs,
+                frame,
+                sampled_bones,
+            )
+            let probe = ba_core.scene.default_scene()
+            let whole = std.f32.floor(frame)
+            probe.frame = whole.to_i32()
+            probe.subframe = frame - whole
+            let oi: u64 = 0u64
+            while oi < objects.len() {
+                let object = objects[oi]
+                if bbs_in_scene(membership, object.old) {
+                    let id = bbs_temp_id(object.old)
+                    let entity = ba_scene_graph.Entity.new(id)
+                    entity.transform = bbs_normalize_affine(object)
+                    probe.entities.insert(ba_core.id_key(id), move entity)
+                }
+                oi += 1u64
+            }
+            let _unposed = ba_core.blend_bridge.constraints.solve(
+                blend,
+                mut probe,
+                poses,
+                influences,
+                { old => bbs_temp_id(old) },
+            )
+            let oi2: u64 = 0u64
+            while oi2 < objects.len() {
+                let object = objects[oi2]
+                let eid = bbs_temp_id(object.old)
+                match probe.entities.get_view(ba_core.id_key(eid)) {
+                    .Some(entity) => {
+                        worlds.insert(object.old, matrix(entity.transform))
+                    }
+                    .None => {}
+                }
+                oi2 += 1u64
+            }
+        } else {
+            let oi: u64 = 0u64
+            while oi < objects.len() {
+                let object = objects[oi]
+                if bbs_in_scene(membership, object.old) {
+                    worlds.insert(object.old, matrix(bbs_normalize_affine(object)))
+                }
+                oi += 1u64
+            }
+        }
+        if !vertex_parents.is_empty() {
+            let eval_verts = Map.new<u64, Vec<[f32; 3]>>()
+            let dyn_list = dynamic_parent_verts.items()
+            for parent in move dyn_list {
+                match evaluate_polygon_mesh_at(blend, dir, parent, .Some(frame)) {
+                    .Ok(mesh) => {
+                        eval_verts.insert(parent, move mesh.positions)
+                    }
+                    .Err(_) => {}
+                }
+            }
+            let oi: u64 = 0u64
+            while oi < objects.len() {
+                let object = objects[oi]
+                let raw_opt = blend.get(object.old)
+                if raw_opt is .None {
+                    oi += 1u64
+                    continue
+                }
+                let .Some(raw) = raw_opt else {
+                    oi += 1u64
+                    continue
+                }
+                let partype = raw.int("partype") & 15i64
+                if !(partype == 5i64 || partype == 6i64) {
+                    oi += 1u64
+                    continue
+                }
+                let parent = raw.ptr("parent")
+                let verts_vec: Option<Vec<[f32; 3]>> = .None
+                if fi < actor_samples.len() {
+                    match actor_samples[fi].lookup(parent) {
+                        .Some(v) => { verts_vec = .Some(v) }
+                        .None => {}
+                    }
+                }
+                if verts_vec is .None {
+                    match eval_verts.lookup(parent) {
+                        .Some(v) => { verts_vec = .Some(v) }
+                        .None => {}
+                    }
+                }
+                if verts_vec is .None {
+                    match static_parent_verts.lookup(parent) {
+                        .Some(v) => { verts_vec = .Some(v) }
+                        .None => {}
+                    }
+                }
+                let .Some(verts) = verts_vec else {
+                    oi += 1u64
+                    continue
+                }
+                let par_world_opt = worlds.get_cloned(parent)
+                let parent_local_opt = ba_core.blend_bridge.animation.parent_local(blend, raw, frame)
+                if par_world_opt is .None || parent_local_opt is .None {
+                    oi += 1u64
+                    continue
+                }
+                let .Some(par_world) = par_world_opt else {
+                    oi += 1u64
+                    continue
+                }
+                let .Some(parent_local) = parent_local_opt else {
+                    oi += 1u64
+                    continue
+                }
+                let parmat_opt: Option<math.Mat4> = .None
+                if partype == 5i64 {
+                    let v1_opt = bbs_vertex_at(verts.view_of(), raw.int("par1"))
+                    if v1_opt is .Some(v1) {
+                        let p = math.Mat4.transform_point3(par_world, v1)
+                        parmat_opt = .Some(math.Mat4.from_translation(p))
+                    }
+                } else {
+                    let v1_opt = bbs_vertex_at(verts.view_of(), raw.int("par1"))
+                    let v2_opt = bbs_vertex_at(verts.view_of(), raw.int("par2"))
+                    let v3_opt = bbs_vertex_at(verts.view_of(), raw.int("par3"))
+                    if v1_opt is .Some(v1) {
+                        if v2_opt is .Some(v2) {
+                            if v3_opt is .Some(v3) {
+                                let q = tri_to_quat(v1, v2, v3)
+                                let local_tri = math.Mat4.from_quat(q)
+                                let sum = math.Vec3.add(math.Vec3.add(v1, v2), v3)
+                                let avg = math.Vec3.div(
+                                    sum,
+                                    math.Vec3.new(3.0f32, 3.0f32, 3.0f32),
+                                )
+                                local_tri.w_axis = math.Vec4.new(avg.x, avg.y, avg.z, 1.0f32)
+                                parmat_opt = .Some(math.Mat4.mul(par_world, local_tri))
+                            }
+                        }
+                    }
+                }
+                if parmat_opt is .Some(parmat) {
+                    let solved = math.Mat4.mul(parmat, parent_local)
+                    if math.Mat4.is_finite(solved) && math.Mat4.determinant(solved) != 0.0f32 {
+                        worlds.insert(object.old, solved)
+                    }
+                }
+                oi += 1u64
+            }
+        }
+        let ti: u64 = 0u64
+        while ti < targets.len() && ti < out_lists.len() {
+            let old = targets[ti]
+            if present.contains(old) {
+                match worlds.lookup(old) {
+                    .Some(m) => out_lists[ti].push(m),
+                    .None => {}
+                }
+            }
+            ti += 1u64
+        }
+        fi += 1u64
+    }
+    let results = Vec.with_capacity<Option<Vec<math.Mat4>>>(targets.len())
+    let ri: u64 = 0u64
+    while ri < targets.len() {
+        let old = targets[ri]
+        let vals = std.mem.take(mut out_lists[ri])
+        if present.contains(old) {
+            results.push(.Some(move vals))
+        } else {
+            results.push(.None)
+        }
+        ri += 1u64
+    }
+    return results
+}
+
+pub fn evaluate_polygon_mesh(
+    blend: ba_blend.Blend,
+    dir: str,
+    object_old: u64,
+) -> Result<ba_blend.Mesh, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    return evaluate_polygon_mesh_at(blend, dir, object_old, Option<f32>.None)
+}
+
+pub fn sample_shape_key_positions(
+    blend: ba_blend.Blend,
+    object_old: u64,
+    frames: [f32],
+) -> Result<Vec<Vec<[f32; 3]>>, ba_core.Error> needs { ba_core.CoreOs } {
+    let objects = blend.objects()
+    let owner_opt: Option<ba_blend.Object> = .None
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        if objects[oi].old == object_old {
+            owner_opt = .Some(objects[oi].clone())
+            break
+        }
+        oi += 1u64
+    }
+    let .Some(owner) = owner_opt else {
+        return ba_core.bail("missing object")
+    }
+    if owner.ty != ba_blend.ObjectType.Mesh || owner.data == 0u64 {
+        return .Err(ba_core.err("the object has no mesh"))
+    }
+    let mesh = match ba_blend.Blend.mesh(blend, object_mesh_data_old(blend, owner)) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    return ba_core.blend_bridge.shapes.positions_batch_for_object(
+        blend,
+        owner.old,
+        mesh,
+        frames,
+    )
+}
+
+pub fn evaluate_polygon_mesh_at(
+    blend: ba_blend.Blend,
+    dir: str,
+    object_old: u64,
+    frame_override: Option<f32>,
+) -> Result<ba_blend.Mesh, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    let source = source_scene(blend)
+    let frame: f32 = if frame_override is .Some(ov) {
+        ov
+    } else {
+        1.0f32
+    }
+    if frame_override is .None {
+        if source is .Some(sc) {
+            match sc.field("r") {
+                .Some(r) => {
+                    frame = r.int("cfra").to_f32() + r.float("subframe")
+                }
+                .None => {}
+            }
+        }
+    }
+    let objects = blend.objects()
+    let _sampled = {
+        let objects_slice: [ba_blend.Object] = objects.view_of_mut()
+        ba_core.blend_bridge.animation.sample(blend, mut objects_slice, frame)
+    }
+    let rig_sample = ba_core.blend_bridge.rigs.evaluate(blend, dir, objects.view_of(), frame)
+    let skins = rig_sample.skins
+    let poses = rig_sample.poses
+    let worlds = Map.new<u64, math.Mat4>()
+    let wi: u64 = 0u64
+    while wi < objects.len() {
+        let o = objects[wi]
+        worlds.insert(o.old, matrix(world_transform(o)))
+        wi += 1u64
+    }
+    let owner_opt: Option<ba_blend.Object> = .None
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        if objects[oi].old == object_old {
+            owner_opt = .Some(objects[oi].clone())
+            break
+        }
+        oi += 1u64
+    }
+    let .Some(owner) = owner_opt else {
+        return ba_core.bail("missing object")
+    }
+    if owner.ty != ba_blend.ObjectType.Mesh || owner.data == 0u64 {
+        return .Err(ba_core.err("the object has no mesh"))
+    }
+    let mesh = match ba_blend.Blend.mesh(blend, object_mesh_data_old(blend, owner)) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    let skin = skins.get_cloned(owner.old)
+    if skin is .None && bbs_data_has_key(blend, mesh.old) {
+        let pos_res = ba_core.blend_bridge.shapes.positions_for_object(
+            blend,
+            owner.old,
+            mesh,
+            frame,
+        )
+        match pos_res {
+            .Ok(positions) => {
+                mesh.positions = positions
+                mesh.normals.clear()
+                mesh.custom_normals = .None
+            }
+            .Err(_) => {}
+        }
+    }
+    let has_active = false
+    let mi: u64 = 0u64
+    while mi < owner.modifiers.len() {
+        let m = owner.modifiers[mi]
+        if m.show_render && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM" {
+            has_active = true
+            break
+        }
+        mi += 1u64
+    }
+    if !has_active {
+        return .Ok(mesh)
+    }
+    let slot_count = owner.material_slots.len()
+    if slot_count < 1u64 {
+        slot_count = 1u64
+    }
+    let slots = Vec.with_capacity<[u8; 16]>(slot_count)
+    let si: u64 = 0u64
+    while si < slot_count {
+        slots.push([0u8; 16])
+        si += 1u64
+    }
+    let nodes = ba_core.blend_bridge.nodes_mesh.NodesContext.new(
+        objects,
+        skins,
+        worlds,
+        poses,
+    )
+    nodes = nodes.with_base_dir(dir)
+    let remaining = std.u64.MAX
+    let eval_cage: Option<ba_blend.Mesh> = .None
+    let warnings = Vec.new<str>()
+    let lower_res = ba_core.blend_bridge.eval.lower_in_with_cage_warnings(
+        blend,
+        mut mesh,
+        owner,
+        slots.view_of(),
+        skin,
+        mut remaining,
+        mut nodes,
+        mut eval_cage,
+        mut warnings,
+    )
+    match lower_res {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let .Some(cage) = eval_cage else {
+        return .Err(ba_core.err("the modifiers leave no polygon mesh"))
+    }
+    return .Ok(cage)
+}
+
+pub fn studio_settings(path: str) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let bytes = ba_core.fs_read(path)?
+    let file = ba_core.lift_blend(
+        ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX)
+    )?
+    let view = ba_blend.BlendOwned.as_view(file)
+    let scs = ba_blend.Blend.ids(view, "SC")
+    if scs.len() == 0u64 {
+        return ba_core.bail("no scene")
+    }
+    let sc = scs[0u64]
+    let placeholder_names = Vec.new<str>()
+    let objects = ba_blend.Blend.objects(view)
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        if (o.name == "Camera" || o.name == "Light")
+            && o.hide_render
+            && o.hide_viewport
+            && o.hide_select
+        {
+            placeholder_names.push(o.name.clone())
+        }
+        oi += 1u64
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("placeholders", ba_core.j_str_arr(placeholder_names.view_of())))
+    fields.push(("width", ba_core.j_i64(sc.int("r.xsch"))))
+    fields.push(("height", ba_core.j_i64(sc.int("r.ysch"))))
+    fields.push(("fps", ba_core.j_i64(sc.int("r.frs_sec"))))
+    fields.push(("samples", ba_core.j_i64(sc.int("eevee.taa_render_samples"))))
+    return .Ok(ba_core.j_obj(move fields))
+}

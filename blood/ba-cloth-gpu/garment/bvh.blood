@@ -1,0 +1,651 @@
+namespace ba_cloth_gpu.garment
+
+// Box hierarchy over triangles or edges whose vertices move but whose topology
+// does not.
+//
+// The leaves are ordered once so that every subtree is a compact patch of the
+// surface. Nodes are numbered from the root down, children of n are 4n + 1 to
+// 4n + 4, so nothing but boxes is stored and refitting takes two dispatches up
+// to a million primitives.
+//
+// An edge is the triangle [a, b, b], a point [a, a, a]. A leaf box covers the
+// straight path of its vertices over the given number of substeps, the current
+// one included. For cloth that is origin to origin + n (x - origin), so 0 fits
+// the start of the substep and 1 the substep itself. Frame takes any two
+// per-vertex path buffers that hold the start and end of the frame.
+
+/// One 32-byte, 8-word box node; primitive is bvh_NONE in inner nodes.
+@derive(Copy, Eq, Show)
+pub struct BvhNode {
+    pub lo: [f32; 3]
+    pub primitive: u32
+    pub hi: [f32; 3]
+    pub unused: u32
+}
+
+/// Where the vertices are, and how many substeps ahead the boxes reach.
+pub enum BvhMotion {
+    /// Per-vertex start and per-substep way, packed as two vec4f words.
+    Own { buf: GpuBuf }
+    /// Boxes of what the primitives move from the start to the end of a frame.
+    Way { start: GpuBuf, end: GpuBuf }
+    /// Cloth positions x and origin, with the substep count given to the build.
+    Cloth
+    /// Arbitrary per-vertex start and end buffers, with a substep count.
+    Frame { start: GpuBuf, end: GpuBuf }
+}
+
+/// Which primitives are kept in leaf boxes; unkept primitives get an empty box.
+pub enum BvhKeep {
+    All
+    /// Keep a triangle or edge only when its ridge sharpness is positive.
+    Ridges { ridges: GpuBuf }
+}
+
+/// One refit dispatch level, in the five words of the Level uniform.
+@derive(Copy, Eq, Show)
+priv struct bvh_Level {
+    priv first: u32
+    priv count: u32
+    priv leaves: u32
+    priv substeps: f32
+    priv margin: f32
+}
+
+pub struct Bvh {
+    pub nodes: GpuBuf
+    pub primitives: GpuBuf
+    priv levels: Vec<bvh_Level>
+    pub first_leaf: u32
+    priv leaves: u32
+    priv refit: graphics.dispatch.Kernel
+    priv motion: BvhMotion
+    priv keep: BvhKeep
+    priv count: u64
+}
+
+priv const bvh_NONE: u32 = 0xffffffffu32
+/// Nodes of one level that a workgroup of the refit covers.
+priv const bvh_GROUP: u64 = 1024u64
+
+priv fn bvh_buf_copy(b: GpuBuf) -> GpuBuf {
+    GpuBuf {
+        name: b.name.clone()
+        bytes: b.bytes
+        gen: b.gen
+    }
+}
+
+priv fn bvh_motion_copy(m: BvhMotion) -> BvhMotion {
+    match m {
+        .Own { buf } => {
+            BvhMotion.Own { buf: bvh_buf_copy(buf) }
+        }
+        .Way { start, end } => {
+            BvhMotion.Way {
+                start: bvh_buf_copy(start)
+                end: bvh_buf_copy(end)
+            }
+        }
+        .Cloth => {
+            BvhMotion.Cloth
+        }
+        .Frame { start, end } => {
+            BvhMotion.Frame {
+                start: bvh_buf_copy(start)
+                end: bvh_buf_copy(end)
+            }
+        }
+    }
+}
+
+priv fn bvh_keep_copy(k: BvhKeep) -> BvhKeep {
+    match k {
+        .All => BvhKeep.All
+        .Ridges { ridges } => BvhKeep.Ridges { ridges: bvh_buf_copy(ridges) }
+    }
+}
+
+/// Substeps ahead the boxes reach for each motion, matching the Rust Motion arms.
+priv fn bvh_motion_substeps(motion: BvhMotion, substeps: f32) -> f32 {
+    match motion {
+        .Own { .. } => 1.0f32
+        .Way { .. } => 0.0f32
+        .Cloth => substeps
+        .Frame { .. } => substeps
+    }
+}
+
+/// Short name of the kernel variant for scoped buffer names.
+priv fn bvh_tag(motion: BvhMotion, keep: BvhKeep) -> str {
+    let m = match motion {
+        .Own { .. } => "own"
+        .Way { .. } => "way"
+        .Cloth => "cloth"
+        .Frame { .. } => "frame"
+    }
+    match keep {
+        .All => m
+        .Ridges { .. } => {
+            if m == "way" {
+                return "way_ridge"
+            }
+            if m == "frame" {
+                return "frame_ridge"
+            }
+            m
+        }
+    }
+}
+
+priv fn bvh_point_at(rest: [[f32; 3]], v: u32) -> [f32; 3] {
+    let i = v.to_u64()
+    if i < rest.len() {
+        return rest[i]
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Total order of two primitives along one centroid axis, ties by primitive id.
+priv fn bvh_less(a: u32, b: u32, centers: [[f32; 3]], axis: u64) -> bool {
+    let ca = centers[a.to_u64()][axis]
+    let cb = centers[b.to_u64()][axis]
+    match ba_cloth_gpu.f32_cmp(ca, cb) {
+        .Less => true
+        .Greater => false
+        .Equal => a < b
+    }
+}
+
+/// Median-of-three pivot index for quickselect over [lo, hi).
+priv fn bvh_pivot_index(items: Vec<u32>, centers: [[f32; 3]], lo: u64, hi: u64, axis: u64) -> u64 {
+    let mid = lo + (hi - lo) / 2u64
+    let last = hi - 1u64
+    let a = items[lo]
+    let b = items[mid]
+    let c = items[last]
+    if bvh_less(b, a, centers, axis) {
+        if bvh_less(c, b, centers, axis) {
+            return mid
+        }
+        if bvh_less(c, a, centers, axis) {
+            return last
+        }
+        return lo
+    }
+    if bvh_less(c, a, centers, axis) {
+        return lo
+    }
+    if bvh_less(c, b, centers, axis) {
+        return last
+    }
+    mid
+}
+
+/// Places the nth smallest item at items[nth], smaller before it, larger after.
+priv fn bvh_select_nth(
+    mut items: Vec<u32>,
+    centers: [[f32; 3]],
+    mut lo: u64,
+    mut hi: u64,
+    nth: u64,
+    axis: u64,
+) {
+    while hi - lo > 1u64 {
+        let last = hi - 1u64
+        let pidx = bvh_pivot_index(items, centers, lo, hi, axis)
+        if pidx != last {
+            let tmp = items[pidx]
+            items[pidx] = items[last]
+            items[last] = tmp
+        }
+        let pivot = items[last]
+        let store = lo
+        let i = lo
+        while i < last {
+            if bvh_less(items[i], pivot, centers, axis) {
+                if store != i {
+                    let t = items[store]
+                    items[store] = items[i]
+                    items[i] = t
+                }
+                store = store + 1u64
+            }
+            i = i + 1u64
+        }
+        items[last] = items[store]
+        items[store] = pivot
+        if nth == store {
+            return
+        }
+        if nth < store {
+            hi = store
+        } else {
+            lo = store + 1u64
+        }
+    }
+}
+
+/// Brings the first cut items, ordered along the widest centroid axis, to the front.
+priv fn bvh_arrange(mut items: Vec<u32>, centers: [[f32; 3]], lo: u64, hi: u64, cut: u64) {
+    let lo_v = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi_v = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let i = lo
+    while i < hi {
+        let c = centers[items[i].to_u64()]
+        lo_v[0u64] = std.f32.min(lo_v[0u64], c[0u64])
+        lo_v[1u64] = std.f32.min(lo_v[1u64], c[1u64])
+        lo_v[2u64] = std.f32.min(lo_v[2u64], c[2u64])
+        hi_v[0u64] = std.f32.max(hi_v[0u64], c[0u64])
+        hi_v[1u64] = std.f32.max(hi_v[1u64], c[1u64])
+        hi_v[2u64] = std.f32.max(hi_v[2u64], c[2u64])
+        i = i + 1u64
+    }
+    let span = ba_cloth_gpu.v3_sub(hi_v, lo_v)
+    let axis = 0u64
+    let best = span[0u64]
+    if span[1u64] > best {
+        best = span[1u64]
+        axis = 1u64
+    }
+    if span[2u64] > best {
+        axis = 2u64
+    }
+    let sel_lo = lo
+    let sel_hi = hi
+    bvh_select_nth(mut items, centers, mut sel_lo, mut sel_hi, lo + cut, axis)
+}
+
+/// Deterministic sequential recursion; the parallel scopes of Rust only split
+/// the same independent ranges and never reorder them.
+priv fn bvh_split(mut items: Vec<u32>, centers: [[f32; 3]], lo: u64, hi: u64) {
+    let n = hi - lo
+    if n <= 4u64 {
+        return
+    }
+    let child = 4u64
+    while child * 4u64 < n {
+        child = child * 4u64
+    }
+    let cut = ba_cloth_gpu.div_ceil_u64(ba_cloth_gpu.div_ceil_u64(n, child), 2u64) * child
+    bvh_arrange(mut items, centers, lo, hi, cut)
+    bvh_split(mut items, centers, lo, lo + cut)
+    bvh_split(mut items, centers, lo + cut, hi)
+}
+
+/// Primitives in leaf order. Consecutive blocks are cut along the widest
+/// centroid axis, so every subtree is a compact spatial patch of the surface.
+priv fn bvh_order(primitives: [[u32; 3]], rest: [[f32; 3]]) -> Vec<u32> {
+    let count = primitives.len()
+    if count == 0u64 {
+        return Vec.new<u32>()
+    }
+    let centers = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let face = primitives[i]
+        let a = bvh_point_at(rest, face[0u64])
+        let b = bvh_point_at(rest, face[1u64])
+        let c = bvh_point_at(rest, face[2u64])
+        let sum = ba_cloth_gpu.v3_add(ba_cloth_gpu.v3_add(a, b), c)
+        centers.push(ba_cloth_gpu.v3_div_s(sum, 3.0f32))
+    }
+    let items = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        items.push(i.to_u32())
+    }
+    bvh_split(mut items, centers.view_of(), 0u64, count)
+    items
+}
+
+priv fn bvh_push_node(mut out: Vec<u32>, node: BvhNode) {
+    out.push(std.f32.to_bits(node.lo[0u64]))
+    out.push(std.f32.to_bits(node.lo[1u64]))
+    out.push(std.f32.to_bits(node.lo[2u64]))
+    out.push(node.primitive)
+    out.push(std.f32.to_bits(node.hi[0u64]))
+    out.push(std.f32.to_bits(node.hi[1u64]))
+    out.push(std.f32.to_bits(node.hi[2u64]))
+    out.push(node.unused)
+}
+
+/// All-empty node buffer: empty leaf boxes at 3e38 / -3e38.
+priv fn bvh_nodes_words(first: u64, count: u64) -> Vec<u32> {
+    let at_least = if count == 0u64 { 1u64 } else { count }
+    let rounded = ba_cloth_gpu.div_ceil_u64(at_least, 4u64) * 4u64
+    let node_count = first + rounded
+    let out = Vec.with_capacity<u32>(node_count * 8u64)
+    let empty = BvhNode {
+        lo: [3e38f32, 3e38f32, 3e38f32]
+        primitive: bvh_NONE
+        hi: [-3e38f32, -3e38f32, -3e38f32]
+        unused: 0u32
+    }
+    for _ in 0u64..node_count {
+        bvh_push_node(mut out, empty)
+    }
+    out
+}
+
+/// Leaf list as 4-word primitives: [a, b, c, original index] in leaf order.
+priv fn bvh_primitives_words(primitives: [[u32; 3]], order: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(order.len() * 4u64)
+    for i in 0u64..order.len() {
+        let idx = order[i]
+        let face = primitives[idx.to_u64()]
+        out.push(face[0u64])
+        out.push(face[1u64])
+        out.push(face[2u64])
+        out.push(idx)
+    }
+    out
+}
+
+/// Registers and selects the refit kernel variant for the motion and keep mode.
+priv fn bvh_ensure_refit(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    motion: BvhMotion,
+    keep: BvhKeep,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let sig = match motion {
+        .Own { .. } => {
+            match keep {
+                .All => {
+                    g_ensure(
+                        mut cache,
+                        mut runner,
+                        "garment.bvh_refit.own",
+                        ba_cloth_gpu.garment.prog_bvh_refit_own(),
+                        ba_cloth_gpu.garment.PW_BVH_REFIT_OWN,
+                        ba_cloth_gpu.MSL_BVH_REFIT_OWN,
+                        ba_cloth_gpu.SPV_BVH_REFIT_OWN_B64,
+                    )?
+                }
+                .Ridges { .. } => {
+                    fail ba_cloth_gpu.err("bvh ridge filter needs way or frame motion")
+                }
+            }
+        }
+        .Way { .. } => {
+            match keep {
+                .All => {
+                    g_ensure(
+                        mut cache,
+                        mut runner,
+                        "garment.bvh_refit.way",
+                        ba_cloth_gpu.garment.prog_bvh_refit_way(),
+                        ba_cloth_gpu.garment.PW_BVH_REFIT_WAY,
+                        ba_cloth_gpu.MSL_BVH_REFIT_WAY,
+                        ba_cloth_gpu.SPV_BVH_REFIT_WAY_B64,
+                    )?
+                }
+                .Ridges { .. } => {
+                    g_ensure(
+                        mut cache,
+                        mut runner,
+                        "garment.bvh_refit.way_ridge",
+                        ba_cloth_gpu.garment.prog_bvh_refit_way_ridge(),
+                        ba_cloth_gpu.garment.PW_BVH_REFIT_WAY_RIDGE,
+                        ba_cloth_gpu.MSL_BVH_REFIT_WAY_RIDGE,
+                        ba_cloth_gpu.SPV_BVH_REFIT_WAY_RIDGE_B64,
+                    )?
+                }
+            }
+        }
+        .Cloth => {
+            match keep {
+                .All => {
+                    g_ensure(
+                        mut cache,
+                        mut runner,
+                        "garment.bvh_refit.cloth",
+                        ba_cloth_gpu.garment.prog_bvh_refit_cloth(),
+                        ba_cloth_gpu.garment.PW_BVH_REFIT_CLOTH,
+                        ba_cloth_gpu.MSL_BVH_REFIT_CLOTH,
+                        ba_cloth_gpu.SPV_BVH_REFIT_CLOTH_B64,
+                    )?
+                }
+                .Ridges { .. } => {
+                    fail ba_cloth_gpu.err("bvh ridge filter needs way or frame motion")
+                }
+            }
+        }
+        .Frame { .. } => {
+            match keep {
+                .All => {
+                    g_ensure(
+                        mut cache,
+                        mut runner,
+                        "garment.bvh_refit.frame",
+                        ba_cloth_gpu.garment.prog_bvh_refit_frame(),
+                        ba_cloth_gpu.garment.PW_BVH_REFIT_FRAME,
+                        ba_cloth_gpu.MSL_BVH_REFIT_FRAME,
+                        ba_cloth_gpu.SPV_BVH_REFIT_FRAME_B64,
+                    )?
+                }
+                .Ridges { .. } => {
+                    g_ensure(
+                        mut cache,
+                        mut runner,
+                        "garment.bvh_refit.frame_ridge",
+                        ba_cloth_gpu.garment.prog_bvh_refit_frame_ridge(),
+                        ba_cloth_gpu.garment.PW_BVH_REFIT_FRAME_RIDGE,
+                        ba_cloth_gpu.MSL_BVH_REFIT_FRAME_RIDGE,
+                        ba_cloth_gpu.SPV_BVH_REFIT_FRAME_RIDGE_B64,
+                    )?
+                }
+            }
+        }
+    }
+    sig
+}
+
+/// A tree over all primitives. label distinguishes buffers within core.scope.
+priv fn bvh_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    label: str,
+    primitives: [[u32; 3]],
+    rest: [[f32; 3]],
+    motion: BvhMotion,
+    substeps: f32,
+    margin: f32,
+) -> Bvh needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    bvh_filtered(
+        mut runner,
+        mut cache,
+        core,
+        label,
+        primitives,
+        rest,
+        motion,
+        substeps,
+        margin,
+        BvhKeep.All,
+    )?
+}
+
+/// A tree over a changing part of the primitives.
+priv fn bvh_filtered(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    label: str,
+    primitives: [[u32; 3]],
+    rest: [[f32; 3]],
+    motion: BvhMotion,
+    substeps: f32,
+    margin: f32,
+    keep: BvhKeep,
+) -> Bvh needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let refit = bvh_ensure_refit(mut cache, mut runner, motion, keep)?
+    let tag = bvh_tag(motion, keep)
+    let count = primitives.len()
+    let order = bvh_order(primitives, rest)
+    let first = 1u64
+    while 3u64 * first + 1u64 < count {
+        first = 4u64 * first + 1u64
+    }
+    let at_least = if count == 0u64 { 1u64 } else { count }
+    let rounded = ba_cloth_gpu.checked_mul_u64(
+        ba_cloth_gpu.div_ceil_u64(at_least, 4u64),
+        4u64,
+    )?
+    let node_count = ba_cloth_gpu.checked_add_u64(first, rounded)?
+    let node_word_count = ba_cloth_gpu.checked_mul_u64(node_count, 8u64)?
+    let node_bytes = ba_cloth_gpu.checked_mul_u64(node_word_count, 4u64)?
+    let prim_word_count = ba_cloth_gpu.checked_mul_u64(count, 4u64)?
+    let prim_bytes = ba_cloth_gpu.checked_mul_u64(prim_word_count, 4u64)?
+    ba_cloth_gpu.check_u32_words(node_bytes, "bvh nodes buffer")?
+    ba_cloth_gpu.check_u32_words(prim_bytes, "bvh primitives buffer")?
+    let limit = ba_cloth_gpu.storage_limit(core.caps)
+    if node_bytes > limit {
+        fail ba_cloth_gpu.err("bvh nodes buffer of ${node_bytes} bytes exceeds adapter storage limit ${limit}")
+    }
+    if prim_bytes > limit {
+        fail ba_cloth_gpu.err("bvh primitives buffer of ${prim_bytes} bytes exceeds adapter storage limit ${limit}")
+    }
+    let node_words = bvh_nodes_words(first, count)
+    let prim_words = bvh_primitives_words(primitives, order.view_of())
+    let base = "${label}.${tag}"
+    let nodes = gb_upload(mut runner, core.scope, "${base}.nodes", node_words.view_of())
+    let primitives_buf = gb_upload(mut runner, core.scope, "${base}.primitives", prim_words.view_of())
+    let level_substeps = bvh_motion_substeps(motion, substeps)
+    let levels: Vec<bvh_Level> = []
+    let current = bvh_Level {
+        first: first.to_u32()
+        count: count.to_u32()
+        leaves: 1u32
+        substeps: level_substeps
+        margin: margin
+    }
+    while current.count > 0u32 {
+        levels.push(current)
+        if current.first <= (bvh_GROUP / 3u64).to_u32() {
+            break
+        }
+        for _ in 0u32..5u32 {
+            current.first = (current.first - 1u32) / 4u32
+        }
+        current.count = ba_cloth_gpu.div_ceil_u32(current.count, bvh_GROUP.to_u32())
+        current.leaves = 0u32
+    }
+    Bvh {
+        nodes: nodes
+        primitives: primitives_buf
+        levels: levels
+        first_leaf: first.to_u32()
+        leaves: first.to_u32()
+        refit: refit
+        motion: bvh_motion_copy(motion)
+        keep: bvh_keep_copy(keep)
+        count: count
+    }
+}
+
+/// The 24 words of Substep followed by Level: first, count, leaves, substeps,
+/// margin and three zero pad words.
+priv fn bvh_level_params(tick: Tick, level: bvh_Level) -> Vec<u32> {
+    let extra: Vec<u32> = [
+        level.first,
+        level.count,
+        level.leaves,
+        std.f32.to_bits(level.substeps),
+        std.f32.to_bits(level.margin),
+        0u32,
+        0u32,
+        0u32,
+    ]
+    tick_params(tick, extra.view_of())
+}
+
+/// Binds primitives, nodes and the motion/keep buffers in exact slot_map slots.
+priv fn bvh_refit_slots(
+    bvh: Bvh,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let prim_id = gb_id(mut list, bvh.primitives)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, prim_id))
+    let nodes_id = gb_id(mut list, bvh.nodes)
+    slots.push(ba_cloth_gpu.sb_rw_w(2u32, nodes_id))
+    match bvh.motion {
+        .Own { buf } => {
+            let own_id = gb_id(mut list, buf)
+            slots.push(ba_cloth_gpu.sb_ro_f(0u32, own_id))
+        }
+        .Way { start, end } => {
+            let start_id = gb_id(mut list, start)
+            slots.push(ba_cloth_gpu.sb_ro_f(0u32, start_id))
+            let end_id = gb_id(mut list, end)
+            slots.push(ba_cloth_gpu.sb_ro_f(1u32, end_id))
+        }
+        .Cloth => {
+            let x_id = gb_id(mut list, core.position)
+            slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+            let origin_id = gb_id(mut list, core.origin)
+            slots.push(ba_cloth_gpu.sb_rw_f(1u32, origin_id))
+        }
+        .Frame { start, end } => {
+            let start_id = gb_id(mut list, start)
+            slots.push(ba_cloth_gpu.sb_ro_f(0u32, start_id))
+            let end_id = gb_id(mut list, end)
+            slots.push(ba_cloth_gpu.sb_ro_f(1u32, end_id))
+        }
+    }
+    match bvh.keep {
+        .All => {}
+        .Ridges { ridges } => {
+            let ridge_id = gb_id(mut list, ridges)
+            slots.push(ba_cloth_gpu.sb_ro_u(1u32, ridge_id))
+        }
+    }
+    slots
+}
+
+/// Dispatches every level from the leaves up with inline level uniforms.
+priv fn bvh_encode(
+    bvh: Bvh,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    let slots = bvh_refit_slots(bvh, mut list, core)
+    for k in 0u64..bvh.levels.len() {
+        let level = bvh.levels[k]
+        let params = bvh_level_params(tick, level)
+        let groups = ba_cloth_gpu.div_ceil_u64(level.count.to_u64(), bvh_GROUP)
+        g_dispatch_groups(mut list, bvh.refit, groups, params.view_of(), slots.view_of())?
+    }
+}
+
+/// Refits each level with indirect dispatch args stored as consecutive 16-byte
+/// slots starting at base_byte_offset.
+priv fn bvh_encode_indirect(
+    bvh: Bvh,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+    sizes_id: graphics.dispatch.ResourceId,
+    base_byte_offset: u64,
+) fails { ba_cloth_gpu.Error } {
+    let slots = bvh_refit_slots(bvh, mut list, core)
+    for k in 0u64..bvh.levels.len() {
+        let level = bvh.levels[k]
+        let params = bvh_level_params(tick, level)
+        let at = base_byte_offset + 16u64 * k
+        g_dispatch_indirect(mut list, bvh.refit, sizes_id, at, params.view_of(), slots.view_of())?
+    }
+}
+
+/// Node of the first leaf. The others follow, four to a parent.
+priv fn bvh_leaves(bvh: Bvh) -> u32 {
+    bvh.leaves
+}
+
+/// Number of primitives the tree was built over.
+priv fn bvh_count(bvh: Bvh) -> u64 {
+    bvh.count
+}

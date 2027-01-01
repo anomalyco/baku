@@ -1,0 +1,510 @@
+/// Multires modifier evaluation: Catmull-Clark subdivision of the authored
+/// cage followed by tangent-space displacement grids from CD_MDISPS.
+namespace ba_core.blend_bridge.multires_geometry
+
+/// Decoded multires stage: settings from the modifier and, when present, the
+/// per-corner displacement grids from the source mesh.
+pub struct Multires {
+    pub settings: ba_blend.MultiresSettings
+    pub grids: Option<ba_blend.DisplacementGrids>
+}
+
+pub fn Multires.decode(
+    file: ba_blend.Blend,
+    mesh: ba_blend.Mesh,
+    m: ba_blend.ModifierSummary,
+) -> Result<Option<Multires>, ba_core.Error> {
+    if m.kind != "MULTIRES" {
+        return .Ok(.None)
+    }
+    let v_opt = file.get(m.old)
+    let .Some(v) = v_opt else {
+        return .Err(ba_core.err("missing multires modifier"))
+    }
+    let settings_opt = ba_blend.MultiresSettings.read(v)
+    let .Some(settings) = settings_opt else {
+        return .Err(ba_core.err("invalid multires modifier"))
+    }
+    ba_core.ensure(
+        settings.boundary_smooth == 0i32,
+        "unsupported multires boundary smoothing"
+    )?
+    // Bit 4 (eMultiresModifierFlag_UseSculptBaseMesh) only affects
+    // interactive sculpt mode, not object/render evaluation.
+    let flags = settings.flags
+    ba_core.ensure(
+        (flags & 8u32) == 0u32,
+        "unsupported multires custom normal flag"
+    )?
+    let render = file.evaluation is ba_blend.InstanceMode.Render
+    let grids: Option<ba_blend.DisplacementGrids> = if settings.active_level(render) == 0u32 {
+        .None
+    } else {
+        ba_core.lift_blend(file.multires_displacements(mesh))?
+    }
+    return .Ok(.Some(Multires { settings: settings, grids: grids }))
+}
+
+/// Active evaluation level for render or viewport.
+pub fn Multires.level(m: Multires, render: bool) -> u32 {
+    return m.settings.active_level(render)
+}
+
+/// Evaluate at the modifier's render/viewport level.
+pub fn Multires.evaluate(
+    m: Multires,
+    source: ba_blend.Mesh,
+    render: bool,
+    mut remaining: u64,
+) -> Result<ba_blend.Mesh, ba_core.Error> {
+    let level = m.level(render)
+    return m.evaluate_level(source, level, mut remaining)
+}
+
+/// Evaluate at an explicit level, clamped to total_level for displacement
+/// sampling. Level 0 returns the authored cage unchanged.
+pub fn Multires.evaluate_level(
+    m: Multires,
+    source: ba_blend.Mesh,
+    level: u32,
+    mut remaining: u64,
+) -> Result<ba_blend.Mesh, ba_core.Error> {
+    let settings = m.settings
+    if level == 0u32 {
+        let cost = std.num.max(source.positions.len(), source.corner_verts.len())
+        ba_core.blend_bridge.eval.charge(mut remaining, cost)?
+        return .Ok(source.clone())
+    }
+    ba_core.ensure(!source.corner_verts.is_empty(), "empty multires cage")?
+    let quality = std.num.clamp(settings.quality, 1u32, 10u32)
+    let uv_smooth = std.num.clamp(settings.uv_smooth, 0i32, 5i32).to_u8()
+    let steps = Vec.new<ba_core.blend_bridge.eval.Step>()
+    steps.push(ba_core.blend_bridge.eval.Step.SubdivisionUv(
+        ba_core.geonodes.Modifier.Subsurf(ba_core.geonodes.Subsurf {
+            levels: level,
+            simple: settings.simple
+        }),
+        quality,
+        uv_smooth,
+        Vec.new<(u32, u32, f32)>()
+    ))
+    let scratch = ba_core.blend_bridge.subdivision.LimitTangentScratch.new()
+    ba_core.blend_bridge.subdivision.begin_limit_tangents(mut scratch)
+    let evaluated = ba_core.blend_bridge.eval.evaluate(source, steps.view_of(), mut remaining)
+    let tangents = ba_core.blend_bridge.subdivision.take_limit_tangents(mut scratch)
+    let output = evaluated?
+    if m.grids is .Some(grids) {
+        if mg_has_any_grid(grids) {
+            mg_apply_displacements(
+                source,
+                mut output,
+                grids,
+                settings.total_level,
+                level,
+                tangents
+            )?
+        }
+    }
+    ba_core.blend_bridge.subdivision.restore_loop_order(source, level, mut output)
+    if level == 1u32 {
+        mg_rebuild_level_one_edges(source, mut output)
+    }
+    return .Ok(output)
+}
+
+priv fn mg_has_any_grid(grids: ba_blend.DisplacementGrids) -> bool {
+    let i = 0u64
+    while i < grids.grids.len() {
+        if grids.grids[i].is_some() {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn mg_center_weight(index: u64, arity: u64) -> f32 {
+    if arity <= 1u64 {
+        return 1.0f32
+    }
+    if index <= 1u64 {
+        let e = (arity - 1u64).to_i32()
+        return ba_core.powi_f32(0.5f32, e)
+    }
+    let e2 = (arity - index).to_i32()
+    return ba_core.powi_f32(0.5f32, e2)
+}
+
+priv fn mg_offset(c: u64) -> (u64, u64) {
+    let du = if c == 1u64 || c == 2u64 { 1u64 } else { 0u64 }
+    let dv = if c >= 2u64 { 1u64 } else { 0u64 }
+    return (du, dv)
+}
+
+priv fn mg_lookup_tangent(
+    tangents: Option<ba_core.blend_bridge.subdivision.LimitTangents>,
+    vertex: u32,
+    neighbor: u32,
+) -> Option<math.Vec3> {
+    if tangents is .Some(t) {
+        let res = t.lookup(vertex, neighbor)
+        return res
+    }
+    return .None
+}
+
+priv fn mg_apply_displacements(
+    source: ba_blend.Mesh,
+    mut output: ba_blend.Mesh,
+    grids: ba_blend.DisplacementGrids,
+    total: u32,
+    level: u32,
+    tangents: Option<ba_core.blend_bridge.subdivision.LimitTangents>,
+) -> Result<(), ba_core.Error> {
+    let corners = source.corner_verts.len()
+    let side_ok = match ba_blend.DisplacementGrids.side_for_level(total) {
+        .Some(s) => s == grids.grid_size
+        .None => false
+    }
+    ba_core.ensure(
+        grids.len() == corners && total >= level && side_ok,
+        "multires grid layout mismatch"
+    )?
+    let corner_index = Vec.filled<u32>(corners, 0u32)
+    let face_arity = Vec.filled<u32>(corners, 0u32)
+    let fi = 0u64
+    while fi < source.face_count() {
+        let face_opt = source.face_verts(fi)
+        let .Some(face) = face_opt else {
+            return .Err(ba_core.err("missing multires source face"))
+        }
+        let start = source.face_offsets[fi].to_u64()
+        let n = face.len()
+        ba_core.ensure(start + n <= corners, "multires corner layout mismatch")?
+        let c = 0u64
+        while c < n {
+            corner_index[start + c] = c.to_u32()
+            face_arity[start + c] = n.to_u32()
+            c += 1u64
+        }
+        fi += 1u64
+    }
+    let last_shift = (level - 1u32).to_u64()
+    let last = 1u64 << last_shift
+    let step_shift = (total - level).to_u64()
+    let step = 1u64 << step_shift
+    let n = last + 1u64
+    let cv_len = output.corner_verts.len()
+    let layout_ok = if cv_len % 4u64 == 0u64 {
+        let qcount = cv_len / 4u64
+        let exp_opt = ba_core.checked_mul_u64(corners, last)
+        match exp_opt {
+            .Some(v0) => {
+                let exp2_opt = ba_core.checked_mul_u64(v0, last)
+                match exp2_opt {
+                    .Some(exp2) => qcount == exp2
+                    .None => false
+                }
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    ba_core.ensure(layout_ok, "multires subdivision layout mismatch")?
+    let n2_opt = ba_core.checked_mul_u64(n, n)
+    let .Some(n2) = n2_opt else {
+        return .Err(ba_core.err("multires subdivision layout mismatch"))
+    }
+    let indices = Vec.filled<u64>(n2, 0u64)
+    // Tangential and analytic-frame offsets, then the normals and heights
+    // of charts without limit tangents, then the weight.
+    let zero_sum = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32, 0.0f32)
+    let sums = Vec.filled<(math.Vec3, math.Vec3, f32, f32)>(output.positions.len(), zero_sum)
+    let block_quads = last * last
+    let corner = 0u64
+    while corner < corners {
+        let block_start_quad = corner * block_quads
+        let ordinal = 0u64
+        while ordinal < block_quads {
+            let quad_base = (block_start_quad + ordinal) * 4u64
+            let start = 0u64
+            let u = 0u64
+            let v = 0u64
+            let depth_left = level - 1u32
+            while depth_left > 0u32 {
+                depth_left -= 1u32
+                let depth = depth_left.to_u64()
+                let child = (ordinal >> (2u64 * depth)) & 3u64
+                start = (start + child) & 3u64
+                let off = mg_offset(start)
+                u = 2u64 * u + off.0
+                v = 2u64 * v + off.1
+            }
+            let k = 0u64
+            while k < 4u64 {
+                let id = output.corner_verts[quad_base + k]
+                let off = mg_offset((start + k) & 3u64)
+                // Grid (0,0) is the face center; X points toward the
+                // outgoing edge, Y toward the preceding edge.
+                let ix = (last - u - off.0) * n + last - v - off.1
+                indices[ix] = id.to_u64()
+                k += 1u64
+            }
+            let y = 0u64
+            while y < n {
+                let x = 0u64
+                while x < n {
+                    let id = indices[y * n + x]
+                    let sample = grids.sample(corner, x * step, y * step)
+                    let a = sample[0]
+                    let b = sample[1]
+                    let cval = sample[2]
+                    let xp = std.num.min(x + 1u64, last)
+                    let xm = if x > 0u64 { x - 1u64 } else { 0u64 }
+                    let yp = std.num.min(y + 1u64, last)
+                    let ym = if y > 0u64 { y - 1u64 } else { 0u64 }
+                    let p_xp = ba_core.v3_arr(output.positions[indices[y * n + xp]])
+                    let p_xm = ba_core.v3_arr(output.positions[indices[y * n + xm]])
+                    let p_yp = ba_core.v3_arr(output.positions[indices[yp * n + x]])
+                    let p_ym = ba_core.v3_arr(output.positions[indices[ym * n + x]])
+                    let old_dx = p_xp.sub(p_xm)
+                    let old_dy = p_yp.sub(p_ym)
+                    let vertex = id.to_u32()
+                    let limit_x = if x + 1u64 < n {
+                        mg_lookup_tangent(
+                            tangents,
+                            vertex,
+                            indices[y * n + x + 1u64].to_u32()
+                        )
+                    } else if x > 0u64 {
+                        match mg_lookup_tangent(
+                            tangents,
+                            vertex,
+                            indices[y * n + x - 1u64].to_u32()
+                        ) {
+                            .Some(tv) => Option.Some(tv.neg())
+                            .None => Option<math.Vec3>.None
+                        }
+                    } else {
+                        Option<math.Vec3>.None
+                    }
+                    let limit_y = if y + 1u64 < n {
+                        mg_lookup_tangent(
+                            tangents,
+                            vertex,
+                            indices[(y + 1u64) * n + x].to_u32()
+                        )
+                    } else if y > 0u64 {
+                        match mg_lookup_tangent(
+                            tangents,
+                            vertex,
+                            indices[(y - 1u64) * n + x].to_u32()
+                        ) {
+                            .Some(tv) => Option.Some(tv.neg())
+                            .None => Option<math.Vec3>.None
+                        }
+                    } else {
+                        Option<math.Vec3>.None
+                    }
+                    let analytic = limit_x.is_some() && limit_y.is_some()
+                    let dx_raw = match limit_x {
+                        .Some(tv) => tv
+                        .None => old_dx
+                    }
+                    let dy_raw = match limit_y {
+                        .Some(tv) => tv
+                        .None => old_dy
+                    }
+                    let dx = dx_raw.normalize_or_zero()
+                    let dy = dy_raw.normalize_or_zero()
+                    let normal = dy.cross(dx).normalize_or_zero()
+                    let weight = if x == 0u64 && y == 0u64 {
+                        let ci = if corner < corner_index.len() {
+                            corner_index[corner].to_u64()
+                        } else {
+                            0u64
+                        }
+                        let ai = if corner < face_arity.len() {
+                            face_arity[corner].to_u64()
+                        } else {
+                            4u64
+                        }
+                        mg_center_weight(ci, ai)
+                    } else {
+                        1.0f32
+                    }
+                    let cur = sums[id]
+                    let delta = dx.scale(a).add(dy.scale(b)).scale(weight)
+                    let s0 = cur.0.add(delta)
+                    let s1 = cur.1
+                    let s2 = cur.2
+                    let s3 = cur.3 + weight
+                    if analytic {
+                        // Every chart at this vertex shares the limit plane.
+                        let s0b = s0.add(normal.scale(cval).scale(weight))
+                        sums[id] = (s0b, s1, s2, s3)
+                    } else {
+                        // One-sided chords tilt per chart: average the frame
+                        // normals before applying the height.
+                        sums[id] = (
+                            s0,
+                            s1.add(normal.scale(weight)),
+                            s2 + cval * weight,
+                            s3
+                        )
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            ordinal += 1u64
+        }
+        corner += 1u64
+    }
+    let pi = 0u64
+    while pi < output.positions.len() {
+        let cur = sums[pi]
+        let sum = cur.0
+        let normals = cur.1
+        let height = cur.2
+        let weight = cur.3
+        if weight != 0.0f32 {
+            let offset = sum
+                .add(normals.normalize_or_zero().scale(height))
+                .div(math.Vec3.splat(weight))
+            let q = ba_core.v3_arr(output.positions[pi]).add(offset)
+            ba_core.ensure(q.is_finite(), "non-finite multires position")?
+            output.positions[pi] = [q.x, q.y, q.z]
+        }
+        pi += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn mg_edge_key_i32(a: i32, b: i32) -> u64 {
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    return (lo.to_u32().to_u64() << 32u64) | hi.to_u32().to_u64()
+}
+
+priv fn mg_has_true(xs: Vec<bool>) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// Blender's subdiv_to_mesh edge order: first the source edge chains in
+/// authored edge order, then per source face the center-to-edge links in
+/// corner order.
+priv fn mg_rebuild_level_one_edges(source: ba_blend.Mesh, mut output: ba_blend.Mesh) {
+    let v = source.positions.len()
+    let e = source.edges.len()
+    let f = source.face_count()
+    if output.positions.len() != v + e + f
+        || output.face_offsets.len() != source.corner_verts.len() + 1u64 {
+        return
+    }
+    let source_edges = Map.with_capacity<u64, u64>(e)
+    let ei = 0u64
+    while ei < source.edges.len() {
+        let ed = source.edges[ei]
+        let a = ed[0]
+        let b = ed[1]
+        if a < 0i32 || b < 0i32 {
+            return
+        }
+        let key = mg_edge_key_i32(a, b)
+        source_edges.insert(key, ei)
+        ei += 1u64
+    }
+    let edges = Vec.with_capacity<[i32; 2]>(e * 2u64 + source.corner_verts.len())
+    let ei2 = 0u64
+    while ei2 < source.edges.len() {
+        let ed = source.edges[ei2]
+        let a = ed[0]
+        let b = ed[1]
+        let mid = (v + ei2).to_i32()
+        edges.push([a, mid])
+        edges.push([mid, b])
+        ei2 += 1u64
+    }
+    let fi = 0u64
+    while fi < f {
+        let face_opt = source.face_verts(fi)
+        let .Some(face) = face_opt else {
+            return
+        }
+        let center = (v + e + fi).to_i32()
+        let flen = face.len()
+        let c = 0u64
+        while c < flen {
+            let a = face[c]
+            let b = face[(c + 1u64) % flen]
+            let key = mg_edge_key_i32(a, b)
+            let ei_opt = source_edges.lookup(key)
+            let .Some(eidx) = ei_opt else {
+                return
+            }
+            edges.push([(v + eidx).to_i32(), center])
+            c += 1u64
+        }
+        fi += 1u64
+    }
+    let edge_ids = Map.with_capacity<u64, i32>(edges.len())
+    let ei3 = 0u64
+    while ei3 < edges.len() {
+        let ed = edges[ei3]
+        let a = ed[0]
+        let b = ed[1]
+        let key = mg_edge_key_i32(a, b)
+        let old = edge_ids.replace(key, ei3.to_i32())
+        if old is .Some(_) {
+            return
+        }
+        ei3 += 1u64
+    }
+    let cv_len = output.corner_verts.len()
+    if cv_len % 4u64 != 0u64 || cv_len / 4u64 + 1u64 != output.face_offsets.len() {
+        return
+    }
+    let quad_count = cv_len / 4u64
+    let corner_edges = Vec.with_capacity<i32>(cv_len)
+    let q = 0u64
+    while q < quad_count {
+        let base = q * 4u64
+        let k = 0u64
+        while k < 4u64 {
+            let a = output.corner_verts[base + k]
+            let b = output.corner_verts[base + (k + 1u64) % 4u64]
+            let key = mg_edge_key_i32(a, b)
+            let ei_opt = edge_ids.lookup(key)
+            let .Some(eidx) = ei_opt else {
+                return
+            }
+            corner_edges.push(eidx)
+            k += 1u64
+        }
+        q += 1u64
+    }
+    // Both halves of an authored sharp edge stay sharp. The links to a face
+    // center are new and smooth.
+    if mg_has_true(source.sharp_edge) {
+        let sharp = Vec.filled<bool>(edges.len(), false)
+        let si = 0u64
+        while si < e && si < source.sharp_edge.len() {
+            let flag = source.sharp_edge[si]
+            sharp[2u64 * si] = flag
+            sharp[2u64 * si + 1u64] = flag
+            si += 1u64
+        }
+        output.sharp_edge = sharp
+    }
+    output.edges = edges
+    output.corner_edges = corner_edges
+}

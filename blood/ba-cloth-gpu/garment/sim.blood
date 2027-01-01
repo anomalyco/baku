@@ -1,0 +1,1507 @@
+namespace ba_cloth_gpu.garment
+
+// Substep loop for the garment simulation: builds the stage graph, runs a
+// frame's substeps in batches of fixed-size lists, retries after buffer growth,
+// checkpoints state for rollback, and sews closed seams into a new assembly.
+
+/// Steps per second that falling, swinging and folding need.
+priv const sim_RATE: f32 = 960.0f32
+/// Share of the pull a substep takes over from the last one.
+priv const sim_KEEP: f32 = 0.5f32
+/// Substeps encoded per GPU dispatch list. Not a cap: a frame is run in as many
+/// batches as needed, with every buffer persistent across batches.
+priv const sim_BATCH: u64 = 16u64
+
+/// What one stage cost in the last frame.
+@derive(Show)
+pub struct Part {
+    pub name: str
+    /// On the GPU. 0 unless timings are collected.
+    pub ms: f32
+    pub dispatches: u32
+}
+
+priv struct sim_Stages {
+    priv air: Air
+    priv chambers: Chambers
+    priv attachments: Attachments
+    priv bending: Bending
+    priv tension: Tension
+    priv membrane: Membrane
+    priv seams: Seams
+    priv bodies_stage: Option<Bodies>
+    priv contact: Option<ClothContact>
+    priv fence: Option<Fence>
+}
+
+pub struct Simulation {
+    priv core: Core
+    priv config: Config
+    priv garments: Vec<Garment>
+    priv bodies: Vec<Body>
+    priv assembly: Assembly
+    priv ranges: Vec<[u64; 2]>
+    /// Vertex of the solver for every vertex given, and back for targets.
+    priv vertex_of: Vec<u32>
+    priv target_of: Vec<u32>
+    /// Solver vertices pinned only because all their triangles are slivers.
+    priv sliver_only: Vec<bool>
+    priv masses: Vec<f32>
+    /// Per seam pair of all garments.
+    priv closed: Vec<bool>
+    priv seams: Vec<SeamPair>
+    priv goal: GpuBuf
+    /// Two vec4 per solver vertex: start [x, y, z, hold], end [x, y, z, stiffness].
+    priv goals: Vec<[f32; 4]>
+    priv step_predict: graphics.dispatch.Kernel
+    priv step_finish: graphics.dispatch.Kernel
+    priv step_fence: graphics.dispatch.Kernel
+    priv air: Air
+    priv chambers: Chambers
+    priv attachments: Attachments
+    priv bending: Bending
+    priv tension: Tension
+    priv membrane: Membrane
+    priv seams_stage: Seams
+    priv bodies_stage: Option<Bodies>
+    priv contact: Option<ClothContact>
+    priv fence: Option<Fence>
+    priv saved: Vec<GpuBuf>
+    priv began_air: bool
+    priv began_att: bool
+    priv began_body: bool
+    priv began_cc: bool
+    /// Substeps of the current frame, packed once and reused on retry.
+    priv tick_words: Vec<[u32; 16]>
+    priv edge: f32
+    priv way: f32
+    priv dt: f32
+    priv last: Vec<[f32; 4]>
+    priv frame: u32
+    priv last_passes: u32
+    priv last_body_touches: u32
+    priv costs: Vec<Part>
+    priv timeout_ns: Option<u64>
+    priv cancel: Option<fn() -> bool>
+    priv cancelled: bool
+    priv adapter: str
+    priv encoding_ms: f32
+}
+
+priv fn sim_v4_words(vals: [[f32; 4]]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        let v = vals[i]
+        out.push(std.f32.to_bits(v[0u64]))
+        out.push(std.f32.to_bits(v[1u64]))
+        out.push(std.f32.to_bits(v[2u64]))
+        out.push(std.f32.to_bits(v[3u64]))
+    }
+    out
+}
+
+priv fn sim_words_to_v4(words: [u32]) -> Vec<[f32; 4]> {
+    let count = words.len() / 4u64
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    for i in 0u64..count {
+        let at = i * 4u64
+        out.push([
+            std.f32.from_bits(words[at]),
+            std.f32.from_bits(words[at + 1u64]),
+            std.f32.from_bits(words[at + 2u64]),
+            std.f32.from_bits(words[at + 3u64]),
+        ])
+    }
+    out
+}
+
+/// Edge length that nine in ten triangles exceed. A few slivers do not count.
+priv fn sim_usual_edge(cloth: Assembly) -> f32 {
+    let root = std.f32.sqrt(3.0f32)
+    let edges = Vec.with_capacity<f32>(cloth.corners.len())
+    for i in 0u64..cloth.corners.len() {
+        let c = cloth.corners[i]
+        let ax = c[1u64][0u64] - c[0u64][0u64]
+        let ay = c[1u64][1u64] - c[0u64][1u64]
+        let bx = c[2u64][0u64] - c[0u64][0u64]
+        let by = c[2u64][1u64] - c[0u64][1u64]
+        let cross = ax * by - ay * bx
+        let area = 0.5f32 * std.f32.abs(cross)
+        edges.push(std.f32.sqrt(area * 4.0f32 / root))
+    }
+    edges.sort_by { a, b => ba_cloth_gpu.f32_cmp(a, b) }
+    edges[edges.len() / 10u64]
+}
+
+/// Substeps for a frame of seconds in which nothing moves further than way.
+priv fn sim_choose(edge: f32, seconds: f32, way: f32) -> u32 {
+    let steps = std.f32.max(way / edge, sim_RATE * seconds)
+    let rounded = std.f32.ceil(steps - 1e-3f32)
+    std.f32.to_u32_sat(std.f32.max(rounded, 1.0f32))
+}
+
+/// Substeps for the coming frame. Depends only on what is known before it.
+priv fn sim_plan(s: Simulation, frame: Frame) -> u32 {
+    let seconds = 1.0f32 / s.config.fps
+    let g = s.config.gravity
+    let fall = ba_cloth_gpu.v3_len(g) * seconds * seconds
+    let way = s.way + fall
+    let body_sq: f32 = 0.0f32
+    let at = 0u64
+    for bi in 0u64..s.bodies.len() {
+        let pts = s.bodies[bi].positions
+        for pi in 0u64..pts.len() {
+            if at < frame.bodies.len() {
+                let a = pts[pi]
+                let b = frame.bodies[at]
+                let dx = a[0u64] - b[0u64]
+                let dy = a[1u64] - b[1u64]
+                let dz = a[2u64] - b[2u64]
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 > body_sq {
+                    body_sq = d2
+                }
+                at = at + 1u64
+            }
+        }
+    }
+    let body_way = std.f32.sqrt(body_sq)
+    if body_way > way {
+        way = body_way
+    }
+    for i in 0u64..s.target_of.len() {
+        let gi = i * 2u64
+        if s.goals[gi][3u64] > 0.0f32 {
+            let ti = s.target_of[i].to_u64()
+            if ti < frame.targets.len() {
+                let there = frame.targets[ti]
+                let g1 = s.goals[gi + 1u64]
+                let dx = there[0u64] - g1[0u64]
+                let dy = there[1u64] - g1[1u64]
+                let dz = there[2u64] - g1[2u64]
+                let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist > way {
+                    way = dist
+                }
+            }
+        }
+    }
+    sim_choose(s.edge, seconds, way)
+}
+
+priv fn sim_has_body_faces(bodies: [Body]) -> bool {
+    for b in bodies {
+        if b.triangles.len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sim_adapter_label() -> str needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    "GPU (${ba_cloth_gpu.backend_label(caps.backend)})"
+}
+
+priv fn sim_is_cancelled(s: Simulation) -> bool {
+    if s.cancelled {
+        return true
+    }
+    if s.cancel is .Some(f) {
+        if f() {
+            return true
+        }
+    }
+    false
+}
+
+/// Names of every part in order, matching the stage graph.
+priv fn sim_parts(s: Simulation) -> Vec<str> {
+    let out = Vec.with_capacity<str>(14u64)
+    out.push("Air")
+    out.push("Chambers")
+    out.push("Flight")
+    if s.attachments.has_pre {
+        out.push("AttachmentsPre")
+    }
+    out.push("Bending")
+    out.push("Tension")
+    out.push("Membrane")
+    out.push("Seams")
+    if s.attachments.has_post {
+        out.push("Attachments")
+    }
+    if s.bodies_stage is .Some(_) {
+        out.push("Bodies")
+    }
+    if s.contact is .Some(_) {
+        out.push("ClothContact")
+    }
+    out.push("Finish")
+    out
+}
+
+priv fn sim_make_costs(parts: [str], counts: [u32]) -> Vec<Part> {
+    let out = Vec.with_capacity<Part>(parts.len())
+    for i in 0u64..parts.len() {
+        out.push(Part {
+            name: parts[i].clone()
+            ms: 0.0f32
+            dispatches: counts[i]
+        })
+    }
+    out
+}
+
+/// Every GPU buffer saved in the frame checkpoint, in a stable order.
+priv fn sim_live_buffers(mut s: Simulation) -> Vec<GpuBuf> {
+    let out = Vec.with_capacity<GpuBuf>(16u64)
+    out.push(s.core.position.clone())
+    out.push(s.core.velocity.clone())
+    out.push(s.core.pulled.clone())
+    out.push(s.core.pushed.clone())
+    let air_bufs = air_state(s.air)
+    for i in 0u64..air_bufs.len() {
+        out.push(air_bufs[i].clone())
+    }
+    let bnd_bufs = bnd_state(s.bending)
+    for i in 0u64..bnd_bufs.len() {
+        out.push(bnd_bufs[i].clone())
+    }
+    let ten_bufs = crs_state(s.tension)
+    for i in 0u64..ten_bufs.len() {
+        out.push(ten_bufs[i].clone())
+    }
+    let staged_b = move s.bodies_stage
+    s.bodies_stage = .None
+    match move staged_b {
+        .Some(b) => {
+            let body_bufs = bdy_state(b)
+            for i in 0u64..body_bufs.len() {
+                out.push(body_bufs[i].clone())
+            }
+            s.bodies_stage = .Some(b)
+        }
+        .None => {}
+    }
+    let staged_c = move s.contact
+    s.contact = .None
+    match move staged_c {
+        .Some(c) => {
+            let contact_bufs = cc_state(c)
+            for i in 0u64..contact_bufs.len() {
+                out.push(contact_bufs[i].clone())
+            }
+            s.contact = .Some(c)
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn sim_step_slots(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    goal: GpuBuf,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let goal_id = gb_id(mut list, goal)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, goal_id))
+    let pushed_id = gb_id(mut list, core.pushed)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, pushed_id))
+    slots
+}
+
+priv fn sim_make_stages(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    config: Config,
+    cloth: Assembly,
+    bodies: [Body],
+) -> sim_Stages needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let attachments = att_new(mut runner, mut cache, core, config, cloth, bodies)?
+    let bending = bnd_new(mut runner, mut cache, core, cloth)?
+    let tension = crs_new(mut runner, mut cache, core, cloth)?
+    let membrane = mem_new(mut runner, mut cache, core, cloth, tension)?
+    let seams = sem_new(mut runner, mut cache, core, config, cloth, membrane.slopes.view_of())?
+    let bodies_stage: Option<Bodies> = .None
+    let contact: Option<ClothContact> = .None
+    let fence: Option<Fence> = .None
+    if sim_has_body_faces(bodies) {
+        let b = bdy_new(mut runner, mut cache, core, config, cloth, bodies)?
+        fence = .Some(bdy_fence(b))
+        bodies_stage = .Some(b)
+    }
+    if config.self_collision {
+        let c = cc_new(mut runner, mut cache, core, config, cloth)?
+        if fence is .Some(f) {
+            cc_keep_out(mut c, f)
+        }
+        contact = .Some(c)
+    }
+    let chambers = chm_new(mut runner, mut cache, core, config, cloth)?
+    let air = air_new(mut runner, mut cache, core, config, cloth, bodies)?
+    sim_Stages {
+        air: air
+        chambers: chambers
+        attachments: attachments
+        bending: bending
+        tension: tension
+        membrane: membrane
+        seams: seams
+        bodies_stage: bodies_stage
+        contact: contact
+        fence: fence
+    }
+}
+
+priv fn sim_build(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    config: Config,
+    garments: [Garment],
+    bodies: [Body],
+    closed: [bool],
+    cloth: Assembly,
+) -> Simulation needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let step_predict = g_ensure(
+        mut cache,
+        mut runner,
+        "garment.step.predict",
+        ba_cloth_gpu.garment.prog_step_predict(),
+        ba_cloth_gpu.garment.PW_STEP_PREDICT,
+        ba_cloth_gpu.MSL_STEP_PREDICT,
+        ba_cloth_gpu.SPV_STEP_PREDICT_B64,
+    )?
+    let step_finish = g_ensure(
+        mut cache,
+        mut runner,
+        "garment.step.finish",
+        ba_cloth_gpu.garment.prog_step_finish(),
+        ba_cloth_gpu.garment.PW_STEP_FINISH,
+        ba_cloth_gpu.MSL_STEP_FINISH,
+        ba_cloth_gpu.SPV_STEP_FINISH_B64,
+    )?
+    let step_fence = g_ensure(
+        mut cache,
+        mut runner,
+        "garment.step.fence",
+        ba_cloth_gpu.garment.prog_step_fence(),
+        ba_cloth_gpu.garment.PW_STEP_FENCE,
+        ba_cloth_gpu.MSL_STEP_FENCE,
+        ba_cloth_gpu.SPV_STEP_FENCE_B64,
+    )?
+    let scope = cache.alloc_scope("garment")
+    let n = cloth.positions.len()
+    let positions = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let p = cloth.positions[i]
+        let pin = cloth.pins[i]
+        let w = cloth.inverse_mass[i]
+        let hold = if pin == 1.0f32 {
+            0.0f32
+        } else {
+            w
+        }
+        positions.push([p[0u64], p[1u64], p[2u64], hold])
+    }
+    let pos_words = sim_v4_words(positions.view_of())
+    let core = Core {
+        scope: scope.clone()
+        vertices: n
+        triangles: cloth.triangles.len()
+        caps: graphics.gpu.Gpu.capabilities()
+        position: gb_upload(mut runner, scope.clone(), "position", pos_words.view_of())
+        origin: gb_upload(mut runner, scope.clone(), "origin", pos_words.view_of())
+        velocity: gb_zero(mut runner, scope.clone(), "velocity", n * 16u64)
+        repair: gb_zero(mut runner, scope.clone(), "repair", n * 16u64)
+        pushed: gb_zero(mut runner, scope.clone(), "pushed", n * 16u64)
+        body_carry: gb_zero(mut runner, scope.clone(), "body_carry", 2u64 * n * 16u64)
+        status: gb_zero(mut runner, scope.clone(), "status", STATUS_WORDS * 4u64)
+        pulled: gb_zero(mut runner, scope.clone(), "pulled", n * 16u64)
+    }
+    let goals = Vec.with_capacity<[f32; 4]>(2u64 * n)
+    for i in 0u64..n {
+        let p = cloth.positions[i]
+        let pin = cloth.pins[i]
+        let k = cloth.pin_stiffness[i]
+        goals.push([p[0u64], p[1u64], p[2u64], pin])
+        goals.push([p[0u64], p[1u64], p[2u64], k])
+    }
+    let goal_words = sim_v4_words(goals.view_of())
+    let goal = gb_upload(mut runner, scope.clone(), "goals", goal_words.view_of())
+    let stages_result: Result<sim_Stages, ba_cloth_gpu.Error> = try {
+        sim_make_stages(mut runner, mut cache, core, config, cloth, bodies)?
+    }
+    let stages = match move stages_result {
+        .Ok(built) => built
+        .Err(e) => {
+            let _ = runner.remove_prefix(scope.clone())
+            fail e
+        }
+    }
+    let sim_Stages {
+        air,
+        chambers,
+        attachments,
+        bending,
+        tension,
+        membrane,
+        seams,
+        bodies_stage,
+        contact,
+        fence,
+    } = move stages
+    let ranges = Vec.with_capacity<[u64; 2]>(garments.len())
+    let given = 0u64
+    for gi in 0u64..garments.len() {
+        let count = garments[gi].positions.len()
+        ranges.push([given, given + count])
+        given = given + count
+    }
+    let masses = Vec.with_capacity<f32>(cloth.inverse_mass.len())
+    for i in 0u64..cloth.inverse_mass.len() {
+        masses.push(1.0f32 / cloth.inverse_mass[i])
+    }
+    let timeout_ns = config.timeout_ns
+    let cancel = config.cancel
+    let built_sim = Simulation {
+        core: core
+        config: config.clone()
+        garments: garments.to_vec()
+        bodies: bodies.to_vec()
+        assembly: cloth.clone()
+        ranges: ranges
+        vertex_of: cloth.vertex_of.clone()
+        target_of: cloth.target_of.clone()
+        sliver_only: cloth.sliver_only.clone()
+        masses: masses
+        closed: closed.to_vec()
+        seams: cloth.seams.clone()
+        goal: goal
+        goals: goals
+        step_predict: step_predict
+        step_finish: step_finish
+        step_fence: step_fence
+        air: air
+        chambers: chambers
+        attachments: attachments
+        bending: bending
+        tension: tension
+        membrane: membrane
+        seams_stage: seams
+        bodies_stage: bodies_stage
+        contact: contact
+        fence: fence
+        saved: Vec.new<GpuBuf>()
+        began_air: false
+        began_att: false
+        began_body: false
+        began_cc: false
+        tick_words: Vec.new<[u32; 16]>()
+        edge: sim_usual_edge(cloth)
+        way: 0.0f32
+        dt: 0.0f32
+        last: positions.clone()
+        frame: 0u32
+        last_passes: 0u32
+        last_body_touches: 0u32
+        costs: Vec.new<Part>()
+        timeout_ns: timeout_ns
+        cancel: cancel
+        cancelled: false
+        adapter: sim_adapter_label()
+        encoding_ms: 0.0f32
+    }
+    let live = sim_live_buffers(mut built_sim)
+    let saved = Vec.with_capacity<GpuBuf>(live.len())
+    for i in 0u64..live.len() {
+        saved.push(gb_zero(mut runner, scope, "checkpoint.${i}", live[i].bytes))
+    }
+    built_sim.saved = saved
+    built_sim
+}
+
+priv fn sim_prepare(mut s: Simulation, mut list: graphics.dispatch.List) {
+    att_prepare(mut s.attachments, mut list)
+    let staged_b = move s.bodies_stage
+    s.bodies_stage = .None
+    match move staged_b {
+        .Some(b) => {
+            bdy_prepare(mut b, mut list)
+            s.bodies_stage = .Some(b)
+        }
+        .None => {}
+    }
+    let staged_c = move s.contact
+    s.contact = .None
+    match move staged_c {
+        .Some(c) => {
+            cc_prepare(mut c, mut list)
+            s.contact = .Some(c)
+        }
+        .None => {}
+    }
+}
+
+priv fn sim_begin_frame(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    frame: Frame,
+    count: u32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    s.began_air = false
+    s.began_att = false
+    s.began_body = false
+    s.began_cc = false
+    if frame.wind is .Some(w) {
+        w.validate()?
+    }
+    let dt = 1.0f32 / (s.config.fps * count.to_f32())
+    let seconds = s.frame.to_f32() / s.config.fps
+    let n = s.core.vertices
+    for i in 0u64..n {
+        let gi = i * 2u64
+        let hold = s.goals[gi][3u64]
+        let end = s.goals[gi + 1u64]
+        s.goals[gi] = [end[0u64], end[1u64], end[2u64], hold]
+        let ti = s.target_of[i].to_u64()
+        if ti < frame.targets.len() {
+            let t = frame.targets[ti]
+            let k = end[3u64]
+            s.goals[gi + 1u64] = [t[0u64], t[1u64], t[2u64], k]
+        }
+    }
+    let change = if s.dt > 0.0f32 {
+        let ratio = dt / s.dt
+        ratio * ratio
+    } else {
+        1.0f32
+    }
+    s.dt = dt
+    let g = s.config.gravity
+    let tick_words = Vec.with_capacity<[u32; 16]>(count.to_u64())
+    for k in 0u32..count {
+        let keep: [f32; 4] = if k == 0u32 {
+            [sim_KEEP * change, change, 0.0f32, 0.0f32]
+        } else {
+            [sim_KEEP, 1.0f32, 0.0f32, 0.0f32]
+        }
+        let words = core_substep_words(
+            [g[0u64], g[1u64], g[2u64]],
+            dt,
+            k,
+            count,
+            seconds,
+            n.to_u32(),
+            s.core.triangles.to_u32(),
+            keep,
+        )
+        tick_words.push(words)
+    }
+    s.tick_words = tick_words
+    let goal_words = sim_v4_words(s.goals.view_of())
+    gb_write(mut runner, s.goal, goal_words.view_of())
+    air_begin_frame(mut s.air, mut runner, s.core, frame, dt, seconds)?
+    s.began_air = true
+    chm_begin_frame(mut s.chambers, mut runner, s.core, frame, dt, seconds)?
+    att_begin_frame(mut s.attachments, mut runner, s.core, frame, dt, seconds)?
+    s.began_att = true
+    bnd_begin_frame(mut s.bending, mut runner, s.core, frame, dt, seconds)?
+    sem_begin_frame(mut s.seams_stage, mut runner, s.core, frame, dt, seconds)?
+    let staged_b = move s.bodies_stage
+    s.bodies_stage = .None
+    match move staged_b {
+        .Some(b) => {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try {
+                bdy_begin_frame(mut b, mut runner, s.core, frame, dt, seconds)?
+                ()
+            }
+            s.bodies_stage = .Some(b)
+            match move outcome {
+                .Ok(_) => {
+                    s.began_body = true
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+    let staged_c = move s.contact
+    s.contact = .None
+    match move staged_c {
+        .Some(c) => {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try {
+                cc_begin_frame(mut c, mut runner, s.core, frame, dt, seconds)?
+                ()
+            }
+            s.contact = .Some(c)
+            match move outcome {
+                .Ok(_) => {
+                    s.began_cc = true
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sim_encode_tick(
+    mut s: Simulation,
+    mut list: graphics.dispatch.List,
+    tick: Tick,
+    mut counts: Vec<u32>,
+) fails { ba_cloth_gpu.Error } {
+    let pi = 0u64
+    let before = list.steps.len()
+    air_encode(s.air, mut list, s.core, tick)?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+
+    before = list.steps.len()
+    chm_encode(s.chambers, mut list, s.core, tick)?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+
+    before = list.steps.len()
+    let predict_slots = sim_step_slots(mut list, s.core, s.goal)
+    let predict_params = tick_params_only(tick)
+    g_dispatch(mut list, s.step_predict, s.core.vertices, 256u32, predict_params.view_of(), predict_slots.view_of())?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+
+    if s.attachments.has_pre {
+        before = list.steps.len()
+        att_encode_pre(s.attachments, mut list, s.core, tick)?
+        counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+        pi = pi + 1u64
+    }
+
+    before = list.steps.len()
+    bnd_encode(s.bending, mut list, s.core, tick)?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+
+    before = list.steps.len()
+    crs_encode(s.tension, mut list, s.core, tick)?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+
+    before = list.steps.len()
+    mem_encode(s.membrane, mut list, s.core, tick)?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+
+    before = list.steps.len()
+    sem_encode(s.seams_stage, mut list, s.core, tick)?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+
+    if s.attachments.has_post {
+        before = list.steps.len()
+        att_encode_post(s.attachments, mut list, s.core, tick)?
+        counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+        pi = pi + 1u64
+    }
+
+    let staged_b = move s.bodies_stage
+    s.bodies_stage = .None
+    match move staged_b {
+        .Some(b) => {
+            let before_b = list.steps.len()
+            let outcome: Result<(), ba_cloth_gpu.Error> = try {
+                bdy_encode(b, mut list, s.core, tick)?
+                ()
+            }
+            s.bodies_stage = .Some(b)
+            match move outcome {
+                .Ok(_) => {
+                    counts[pi] = counts[pi] + (list.steps.len() - before_b).to_u32()
+                    pi = pi + 1u64
+                    ()
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+
+    let staged_c = move s.contact
+    s.contact = .None
+    match move staged_c {
+        .Some(c) => {
+            let before_c = list.steps.len()
+            let outcome: Result<(), ba_cloth_gpu.Error> = try {
+                cc_encode(c, mut list, s.core, tick, s.fence)?
+                ()
+            }
+            s.contact = .Some(c)
+            match move outcome {
+                .Ok(_) => {
+                    counts[pi] = counts[pi] + (list.steps.len() - before_c).to_u32()
+                    pi = pi + 1u64
+                    ()
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+
+    before = list.steps.len()
+    let finish_slots = sim_step_slots(mut list, s.core, s.goal)
+    let finish_params = tick_params_only(tick)
+    g_dispatch(mut list, s.step_finish, s.core.vertices, 256u32, finish_params.view_of(), finish_slots.view_of())?
+    counts[pi] = counts[pi] + (list.steps.len() - before).to_u32()
+    pi = pi + 1u64
+    ()
+}
+
+priv fn sim_run(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    count: u32,
+    restore: bool,
+    mut ran: bool,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let parts = sim_parts(s)
+    let counts = Vec.filled<u32>(parts.len(), 0u32)
+    let total = count.to_u64()
+    let start = 0u64
+    let encoding_ns = 0u64
+    let run_start = std.perf.now_ns()
+    while start < total {
+        let batch_start = std.perf.now_ns()
+        let end = start + sim_BATCH
+        if end > total {
+            end = total
+        }
+        let list = graphics.dispatch.List {}
+        if start == 0u64 {
+            g_fill(mut list, s.core.status, 0u64, s.core.status.bytes, 0u32)
+            if !restore {
+                sim_prepare(mut s, mut list)
+            }
+            let live = sim_live_buffers(mut s)
+            if live.len() != s.saved.len() {
+                fail ba_cloth_gpu.err("cloth checkpoint lost its state")
+            }
+            for ci in 0u64..live.len() {
+                if live[ci].bytes != s.saved[ci].bytes {
+                    fail ba_cloth_gpu.err("cloth checkpoint changed its size")
+                }
+                if restore {
+                    g_copy(mut list, s.saved[ci], 0u64, live[ci], 0u64, live[ci].bytes)
+                } else {
+                    g_copy(mut list, live[ci], 0u64, s.saved[ci], 0u64, live[ci].bytes)
+                }
+            }
+        }
+        let k = start
+        while k < end {
+            let tick = Tick {
+                index: k.to_u32()
+                count: count
+                substep_words: s.tick_words[k]
+            }
+            sim_encode_tick(mut s, mut list, tick, mut counts)?
+            k = k + 1u64
+        }
+        encoding_ns = encoding_ns + (std.perf.now_ns() - batch_start)
+        ba_cloth_gpu.runner_run(mut runner, list)?
+        ran = true
+        start = end
+        if sim_is_cancelled(s) {
+            fail ba_cloth_gpu.err("cloth simulation cancelled")
+        }
+        if s.timeout_ns is .Some(limit) {
+            if std.perf.now_ns() - run_start >= limit {
+                fail ba_cloth_gpu.err("cloth simulation timed out")
+            }
+        }
+    }
+    s.encoding_ms = (encoding_ns.to_f64() / 1000000.0f64).to_f32()
+    s.costs = sim_make_costs(parts.view_of(), counts.view_of())
+}
+
+priv fn sim_done(mut s: Simulation, status: [u32]) {
+    bnd_done(mut s.bending, status)
+    let staged_c = move s.contact
+    s.contact = .None
+    match move staged_c {
+        .Some(c) => {
+            cc_done(mut c, status)
+            s.contact = .Some(c)
+        }
+        .None => {}
+    }
+}
+
+priv fn sim_grow(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    status: [u32],
+) -> bool needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let grew = false
+    let staged_b = move s.bodies_stage
+    s.bodies_stage = .None
+    match move staged_b {
+        .Some(b) => {
+            let outcome: Result<bool, ba_cloth_gpu.Error> = try {
+                bdy_grow(mut b, mut runner, s.core, status)?
+            }
+            s.bodies_stage = .Some(b)
+            match move outcome {
+                .Ok(g) => {
+                    if g {
+                        grew = true
+                    }
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+    let staged_c = move s.contact
+    s.contact = .None
+    match move staged_c {
+        .Some(c) => {
+            let outcome: Result<bool, ba_cloth_gpu.Error> = try {
+                cc_grow(mut c, mut runner, s.core, status)?
+            }
+            s.contact = .Some(c)
+            match move outcome {
+                .Ok(g) => {
+                    if g {
+                        grew = true
+                    }
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+    grew
+}
+
+priv fn sim_restore_checkpoint(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    prev_goals: [[f32; 4]],
+    prev_dt: f32,
+    had_run: bool,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    s.goals = prev_goals.to_vec()
+    s.dt = prev_dt
+    let goal_words = sim_v4_words(s.goals.view_of())
+    gb_write(mut runner, s.goal, goal_words.view_of())
+    if had_run {
+        let live = sim_live_buffers(mut s)
+        if live.len() != s.saved.len() {
+            fail ba_cloth_gpu.err("cloth checkpoint lost its state")
+        }
+        let list = graphics.dispatch.List {}
+        for i in 0u64..live.len() {
+            if live[i].bytes != s.saved[i].bytes {
+                fail ba_cloth_gpu.err("cloth checkpoint changed its size")
+            }
+            g_copy(mut list, s.saved[i], 0u64, live[i], 0u64, live[i].bytes)
+        }
+        ba_cloth_gpu.runner_run(mut runner, list)?
+    }
+    if s.began_air {
+        air_rollback(mut s.air)
+        s.began_air = false
+    }
+    if s.began_att {
+        att_rollback(mut s.attachments, mut runner, s.core)?
+        s.began_att = false
+    }
+    let staged_b = move s.bodies_stage
+    s.bodies_stage = .None
+    match move staged_b {
+        .Some(b) => {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try {
+                if s.began_body {
+                    bdy_rollback(mut b, mut runner, s.core)?
+                }
+                ()
+            }
+            s.bodies_stage = .Some(b)
+            match move outcome {
+                .Ok(_) => {
+                    s.began_body = false
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+    let staged_c = move s.contact
+    s.contact = .None
+    match move staged_c {
+        .Some(c) => {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try {
+                if s.began_cc {
+                    cc_rollback(mut c, mut runner, s.core)?
+                }
+                ()
+            }
+            s.contact = .Some(c)
+            match move outcome {
+                .Ok(_) => {
+                    s.began_cc = false
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sim_try_restore(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    prev_goals: [[f32; 4]],
+    prev_dt: f32,
+    had_run: bool,
+) needs { graphics.gpu.Gpu } {
+    let outcome: Result<(), ba_cloth_gpu.Error> = try {
+        sim_restore_checkpoint(mut s, mut runner, prev_goals, prev_dt, had_run)?
+        ()
+    }
+    match move outcome {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn sim_resume_state_buffers(
+    mut runner: graphics.dispatch.gpu.Runner,
+    old_bufs: [GpuBuf],
+    new_bufs: [GpuBuf],
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if old_bufs.len() != new_bufs.len() {
+        fail ba_cloth_gpu.err("a cloth stage lost its state where a seam closed")
+    }
+    let list = graphics.dispatch.List {}
+    for i in 0u64..old_bufs.len() {
+        if old_bufs[i].bytes != new_bufs[i].bytes {
+            fail ba_cloth_gpu.err("a cloth stage lost its state where a seam closed")
+        }
+        g_copy(mut list, old_bufs[i], 0u64, new_bufs[i], 0u64, old_bufs[i].bytes)
+    }
+    ba_cloth_gpu.runner_run(mut runner, list)?
+}
+
+/// Builds the cloth anew with these seams closed: joined vertices meet at
+/// their center of mass and keep their momentum.
+priv fn sim_sew(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    closed: [bool],
+    points: [[f32; 4]],
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let vel_words = ba_cloth_gpu.runner_read(runner, s.core.velocity.name)?
+    let pull_words = ba_cloth_gpu.runner_read(runner, s.core.pulled.name)?
+    let velocities = sim_words_to_v4(vel_words.view_of())
+    let pulled = sim_words_to_v4(pull_words.view_of())
+    let new_assembly = ba_cloth_gpu.garment.Assembly.sewn(s.garments.view_of(), closed)?
+    let next = sim_build(
+        mut runner,
+        mut cache,
+        s.config,
+        s.garments.view_of(),
+        s.bodies.view_of(),
+        closed,
+        new_assembly,
+    )?
+    let n_new = next.core.vertices
+    let x = Vec.filled<[f32; 4]>(n_new, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let v = Vec.filled<[f32; 4]>(n_new, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let p = Vec.filled<[f32; 4]>(n_new, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let mass = Vec.filled<f32>(n_new, 0.0f32)
+    let joined = Vec.filled<bool>(s.core.vertices, false)
+    for i in 0u64..s.vertex_of.len() {
+        let old_index = s.vertex_of[i].to_u64()
+        let new_index = next.vertex_of[i].to_u64()
+        if !joined[old_index] {
+            joined[old_index] = true
+            let w = s.masses[old_index]
+            mass[new_index] = mass[new_index] + w
+            let share = w / mass[new_index]
+            let cx = x[new_index]
+            let px = points[old_index]
+            x[new_index] = [
+                cx[0u64] + (px[0u64] - cx[0u64]) * share,
+                cx[1u64] + (px[1u64] - cx[1u64]) * share,
+                cx[2u64] + (px[2u64] - cx[2u64]) * share,
+                cx[3u64] + (px[3u64] - cx[3u64]) * share,
+            ]
+            let cv = v[new_index]
+            let pv = velocities[old_index]
+            v[new_index] = [
+                cv[0u64] + (pv[0u64] - cv[0u64]) * share,
+                cv[1u64] + (pv[1u64] - cv[1u64]) * share,
+                cv[2u64] + (pv[2u64] - cv[2u64]) * share,
+                cv[3u64] + (pv[3u64] - cv[3u64]) * share,
+            ]
+            let cp = p[new_index]
+            let pp = pulled[old_index]
+            p[new_index] = [
+                cp[0u64] + (pp[0u64] - cp[0u64]) * share,
+                cp[1u64] + (pp[1u64] - cp[1u64]) * share,
+                cp[2u64] + (pp[2u64] - cp[2u64]) * share,
+                cp[3u64] + (pp[3u64] - cp[3u64]) * share,
+            ]
+        }
+    }
+    for i in 0u64..n_new {
+        let gi = i * 2u64
+        let held = next.goals[gi][3u64] == 1.0f32
+        let cur = x[i]
+        x[i] = [
+            cur[0u64],
+            cur[1u64],
+            cur[2u64],
+            if held {
+                0.0f32
+            } else {
+                1.0f32 / next.masses[i]
+            },
+        ]
+    }
+    let p_words = sim_v4_words(p.view_of())
+    gb_write(mut runner, next.core.pulled, p_words.view_of())
+    for ti in 0u64..next.target_of.len() {
+        let given = next.target_of[ti].to_u64()
+        let old_vertex = s.vertex_of[given].to_u64()
+        let last = s.goals[old_vertex * 2u64 + 1u64]
+        let g0 = next.goals[ti * 2u64]
+        let g1 = next.goals[ti * 2u64 + 1u64]
+        next.goals[ti * 2u64] = [last[0u64], last[1u64], last[2u64], g0[3u64]]
+        next.goals[ti * 2u64 + 1u64] = [last[0u64], last[1u64], last[2u64], g1[3u64]]
+    }
+    let x_words = sim_v4_words(x.view_of())
+    gb_write(mut runner, next.core.position, x_words.view_of())
+    let v_words = sim_v4_words(v.view_of())
+    gb_write(mut runner, next.core.velocity, v_words.view_of())
+    let resumed: Result<(), ba_cloth_gpu.Error> = try {
+        air_resume(mut next.air, mut runner, next.core, s.air, s.assembly, new_assembly)?
+        chm_resume(mut next.chambers, mut runner, next.core, s.chambers, s.assembly, new_assembly)?
+        bnd_resume(mut next.bending, mut runner, next.core, s.bending, s.assembly, new_assembly)?
+        let old_pulls = crs_state(s.tension)
+        let new_pulls = crs_state(next.tension)
+        sim_resume_state_buffers(mut runner, old_pulls.view_of(), new_pulls.view_of())?
+        let old_staged = move s.bodies_stage
+        s.bodies_stage = .None
+        let new_staged = move next.bodies_stage
+        next.bodies_stage = .None
+        match move old_staged {
+            .Some(old_b) => {
+                match move new_staged {
+                    .Some(new_b) => {
+                        let body_outcome: Result<(), ba_cloth_gpu.Error> = try {
+                            bdy_resume(mut new_b, mut runner, next.core, old_b, s.assembly, new_assembly)?
+                            ()
+                        }
+                        next.bodies_stage = .Some(new_b)
+                        s.bodies_stage = .Some(old_b)
+                        match move body_outcome {
+                            .Ok(_) => {}
+                            .Err(e) => fail e
+                        }
+                    }
+                    .None => {
+                        s.bodies_stage = .Some(old_b)
+                    }
+                }
+            }
+            .None => {
+                match move new_staged {
+                    .Some(new_b) => {
+                        next.bodies_stage = .Some(new_b)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        ()
+    }
+    match move resumed {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = runner.remove_prefix(next.core.scope.clone())
+            let _ = runner.remove_prefix(next.air.scope.clone())
+            fail e
+        }
+    }
+    next.frame = s.frame
+    next.way = s.way
+    next.dt = s.dt
+    next.last_passes = s.last_passes
+    next.last_body_touches = s.last_body_touches
+    next.last = x.clone()
+    next.timeout_ns = s.timeout_ns
+    next.cancel = s.cancel
+    next.cancelled = s.cancelled
+    next.config.timeout_ns = s.timeout_ns
+    next.config.cancel = s.cancel
+    next.adapter = s.adapter.clone()
+    let _ = runner.remove_prefix(s.core.scope.clone())
+    let _ = runner.remove_prefix(s.air.scope.clone())
+    s = move next
+    x
+}
+
+
+pub fn Simulation.new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    config: Config,
+    garments: [Garment],
+    bodies: [Body],
+) -> Simulation needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    for b in bodies {
+        b.validate()?
+    }
+    config.validate_with(garments, bodies)?
+    let closed = closed_from_start(garments)
+    let assembly = ba_cloth_gpu.garment.Assembly.sewn(garments, closed.view_of())?
+    sim_build(
+        mut runner,
+        mut cache,
+        config,
+        garments,
+        bodies,
+        closed.view_of(),
+        assembly,
+    )?
+}
+
+pub fn Simulation.advance(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    frame: Frame,
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if frame.targets.len() > 0u64 {
+        ba_cloth_gpu.check_points(frame.targets, s.vertex_of.len())?
+    }
+    if frame.bodies.len() > 0u64 {
+        let body_count = 0u64
+        for bi in 0u64..s.bodies.len() {
+            body_count = body_count + s.bodies[bi].positions.len()
+        }
+        ba_cloth_gpu.check_points(frame.bodies, body_count)?
+    }
+    let seconds_frame = 1.0f32 / s.config.fps
+    let count = match s.config.substeps {
+        .Some(n) => n
+        .None => {
+            let planned = sim_plan(s, frame)
+            let want_chambers = chm_substeps(s.chambers, seconds_frame)
+            let want_bend = bnd_substeps(s.bending, seconds_frame)
+            std.num.max(std.num.max(std.num.max(planned, 1u32), want_chambers), want_bend)
+        }
+    }
+    if sim_is_cancelled(s) {
+        fail ba_cloth_gpu.err("cloth simulation cancelled")
+    }
+    let prev_goals = s.goals.clone()
+    let prev_dt = s.dt
+    let begun: Result<(), ba_cloth_gpu.Error> = try {
+        sim_begin_frame(mut s, mut runner, frame, count)?
+        ()
+    }
+    match move begun {
+        .Ok(_) => {}
+        .Err(e) => {
+            sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, false)
+            fail e
+        }
+    }
+    let passes = 1u32
+    let ran = false
+    let first_run: Result<(), ba_cloth_gpu.Error> = try {
+        sim_run(mut s, mut runner, count, false, mut ran)?
+        ()
+    }
+    match move first_run {
+        .Ok(_) => {}
+        .Err(e) => {
+            sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, ran)
+            fail e
+        }
+    }
+    loop {
+        if sim_is_cancelled(s) {
+            sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+            fail ba_cloth_gpu.err("cloth simulation cancelled")
+        }
+        let status_words: Vec<u32> = []
+        let position_words: Vec<u32> = []
+        let t0 = std.perf.now_ns()
+        let read_outcome: Result<(), ba_cloth_gpu.Error> = try {
+            status_words = ba_cloth_gpu.runner_read_range(
+                runner,
+                s.core.status.name,
+                0u64,
+                s.core.status.bytes,
+            )?
+            position_words = ba_cloth_gpu.runner_read_range(
+                runner,
+                s.core.position.name,
+                0u64,
+                s.core.vertices * 16u64,
+            )?
+            ()
+        }
+        let read_ns = std.perf.now_ns() - t0
+        match move read_outcome {
+            .Ok(_) => {}
+            .Err(e) => {
+                sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+                fail e
+            }
+        }
+        if s.timeout_ns is .Some(limit) {
+            if read_ns >= limit {
+                sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+                fail ba_cloth_gpu.err("cloth read-back timed out")
+            }
+        }
+        if sim_is_cancelled(s) {
+            sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+            fail ba_cloth_gpu.err("cloth simulation cancelled")
+        }
+        let flags = status_words[STATUS_FLAGS.to_u64()]
+        if (flags & FAIL_STATE) != 0u32 {
+            sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+            fail ba_cloth_gpu.err("cloth became unstable in frame ${s.frame + 1u32}")
+        }
+        if (flags & FAIL_CAPACITY) != 0u32 {
+            if sim_is_cancelled(s) {
+                sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+                fail ba_cloth_gpu.err("cloth simulation cancelled")
+            }
+            let grow_outcome: Result<bool, ba_cloth_gpu.Error> = try {
+                sim_grow(mut s, mut runner, status_words.view_of())?
+            }
+            let grew = match move grow_outcome {
+                .Ok(g) => g
+                .Err(e) => {
+                    sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+                    fail e
+                }
+            }
+            if !grew {
+                sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+                fail ba_cloth_gpu.err("cloth ran out of GPU memory for its contacts")
+            }
+            passes = passes + 1u32
+            let retry_ran = false
+            let retry_outcome: Result<(), ba_cloth_gpu.Error> = try {
+                sim_run(mut s, mut runner, count, true, mut retry_ran)?
+                ()
+            }
+            match move retry_outcome {
+                .Ok(_) => {}
+                .Err(e) => {
+                    sim_try_restore(mut s, mut runner, prev_goals.view_of(), prev_dt, true)
+                    fail e
+                }
+            }
+            continue
+        }
+        s.last_passes = passes
+        s.last_body_touches = status_words[STATUS_BODY_TOUCH_COUNT.to_u64()]
+        sim_done(mut s, status_words.view_of())
+        let points_new = sim_words_to_v4(position_words.view_of())
+        let way_sq = 0.0f32
+        for i in 0u64..points_new.len() {
+            let a = points_new[i]
+            let b = s.last[i]
+            let dx = a[0u64] - b[0u64]
+            let dy = a[1u64] - b[1u64]
+            let dz = a[2u64] - b[2u64]
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > way_sq {
+                way_sq = d2
+            }
+        }
+        s.way = std.f32.sqrt(way_sq)
+        s.last = points_new.clone()
+        s.frame = s.frame + 1u32
+        if frame.bodies.len() > 0u64 {
+            let at = 0u64
+            for bi in 0u64..s.bodies.len() {
+                let count_b = s.bodies[bi].positions.len()
+                let pts = frame.bodies[at..at + count_b].to_vec()
+                s.bodies[bi].positions = pts
+                at = at + count_b
+            }
+        }
+        let met = sem_met(
+            s.seams.view_of(),
+            s.closed.view_of(),
+            s.frame,
+            points_new.view_of(),
+        )
+        let result_points = points_new.clone()
+        match move met {
+            .Some(closed_now) => {
+                result_points = sim_sew(
+                    mut s,
+                    mut runner,
+                    mut cache,
+                    closed_now.view_of(),
+                    points_new.view_of(),
+                )?
+            }
+            .None => {}
+        }
+        let out = Vec.with_capacity<[f32; 3]>(s.vertex_of.len())
+        for i in 0u64..s.vertex_of.len() {
+            let k = s.vertex_of[i].to_u64()
+            let p = result_points[k]
+            out.push([p[0u64], p[1u64], p[2u64]])
+        }
+        return out
+    }
+}
+
+pub fn Simulation.settle(
+    mut s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    frame: Frame,
+    max_steps: u32,
+    max_disp_m: f32,
+) -> (Vec<[f32; 3]>, u32) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if !std.f32.is_finite(max_disp_m) || max_disp_m < 0.0f32 {
+        fail ba_cloth_gpu.err("settle tolerance must be finite and non-negative")
+    }
+    let points = Simulation.positions(s)
+    let steps = 0u32
+    while steps < max_steps {
+        let next = Simulation.advance(mut s, mut runner, mut cache, frame)?
+        let peak = 0.0f32
+        for i in 0u64..next.len() {
+            let a = next[i]
+            let b = points[i]
+            let dx = a[0u64] - b[0u64]
+            let dy = a[1u64] - b[1u64]
+            let dz = a[2u64] - b[2u64]
+            let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            if d > peak {
+                peak = d
+            }
+        }
+        points = next
+        steps = steps + 1u32
+        if peak < max_disp_m {
+            break
+        }
+    }
+    (points, steps)
+}
+
+pub fn Simulation.positions(s: Simulation) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(s.vertex_of.len())
+    for i in 0u64..s.vertex_of.len() {
+        let k = s.vertex_of[i].to_u64()
+        let p = s.last[k]
+        out.push([p[0u64], p[1u64], p[2u64]])
+    }
+    out
+}
+
+pub fn Simulation.pinned_slivers(s: Simulation) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(s.vertex_of.len())
+    for i in 0u64..s.vertex_of.len() {
+        let v = s.vertex_of[i].to_u64()
+        if v < s.sliver_only.len() {
+            out.push(s.sliver_only[v])
+        } else {
+            out.push(false)
+        }
+    }
+    out
+}
+
+pub fn Simulation.open_seams(s: Simulation) -> Vec<[u32; 2]> {
+    let given = Vec.filled<u32>(s.core.vertices, 0u32)
+    let i = s.vertex_of.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let k = s.vertex_of[i].to_u64()
+        given[k] = i.to_u32()
+    }
+    let out = Vec.with_capacity<[u32; 2]>(s.seams.len())
+    for si in 0u64..s.seams.len() {
+        let ids = s.seams[si].ids
+        out.push([given[ids[0u64].to_u64()], given[ids[1u64].to_u64()]])
+    }
+    out
+}
+
+pub fn Simulation.ranges(s: Simulation) -> Vec<[u64; 2]> {
+    s.ranges.clone()
+}
+
+pub fn Simulation.costs(s: Simulation) -> Vec<Part> {
+    s.costs.clone()
+}
+
+pub fn Simulation.adapter(s: Simulation) -> str {
+    s.adapter.clone()
+}
+
+pub fn Simulation.frame(s: Simulation) -> u32 {
+    s.frame
+}
+
+pub fn Simulation.last_passes(s: Simulation) -> u32 {
+    s.last_passes
+}
+
+pub fn Simulation.last_body_touches(s: Simulation) -> u32 {
+    s.last_body_touches
+}
+
+pub fn Simulation.recording(s: Simulation) -> f32 {
+    s.encoding_ms
+}
+
+pub fn Simulation.set_timeout(
+    mut s: Simulation,
+    timeout_ns: Option<u64>,
+) {
+    s.timeout_ns = timeout_ns
+    s.config.timeout_ns = timeout_ns
+}
+
+pub fn Simulation.set_cancel(
+    mut s: Simulation,
+    cancel: Option<fn() -> bool>,
+) {
+    s.cancel = cancel
+    s.config.cancel = cancel
+}
+
+pub fn Simulation.set_cancelled(mut s: Simulation, cancelled: bool) {
+    s.cancelled = cancelled
+}
+
+pub fn Simulation.destroy(
+    move s: Simulation,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut _cache: ba_cloth_gpu.KernelCache,
+) needs { graphics.gpu.Gpu } {
+    let _ = runner.remove_prefix(s.core.scope.clone())
+    let _ = runner.remove_prefix(s.air.scope.clone())
+}

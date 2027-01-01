@@ -1,0 +1,2130 @@
+namespace ba_core.blend_bridge.osl
+
+// Blender 5.3 `ShaderNodeScript` (OSL) parser, native SVM lowerer, and
+// `BAOSL001` Cycles OSL runtime transport.
+//
+// Dual-path execution:
+// 1. Native GPU+CPU SVM lowering: Pure procedural OSL shaders (math,
+//    vectors, mix/clamp/smoothstep, noise/snoise/cellnoise/pnoise, globals
+//    P/N/Ng/I/u/v, if/else, constant-bound for loops, helper functions, and
+//    standard closures) compile directly into native BSG1 Cycles shader
+//    nodes so they run on OptiX, CUDA, Metal, and CPU SVM at full speed.
+// 2. Full Cycles OSL runtime (`BAOSL001`): Precompiled `.oso` bytecode
+//    and `.osl` shaders using features outside the pure SVM subset (such as
+//    trace, getattribute, texture, derivatives, matrix, or dynamic loops)
+//    are packed into a content-addressed `BAOSL001` asset with type-safe
+//    adapter chains so `ba-cycles-worker` compiles and executes them through
+//    Cycles' `OSLManager` / `OSLShaderManager` when built with
+//    `WITH_CYCLES_OSL`.
+
+priv const OSLA_SOCK_SHADER: i32 = 3i32
+priv const OSLA_SOCK_INT: i32 = 6i32
+priv const OSLA_SOCK_STRING: i32 = 7i32
+
+priv const OSLA_NODE_SCRIPT_INTERNAL: i64 = 0i64
+priv const OSLA_NODE_SCRIPT_EXTERNAL: i64 = 1i64
+
+/// Magic header for serialized Cycles OSL script assets in BSG1.
+pub const BAOSL_MAGIC: [u8; 8] = b"BAOSL001"
+
+/// Parsed OSL parameter/value type.
+@derive(Copy, Eq)
+pub enum OslType {
+    Float
+    Int
+    Color
+    Point
+    Vector
+    Normal
+    String
+    Closure
+    Matrix
+    Void
+}
+
+pub fn OslType.is_vec3(t: OslType) -> bool {
+    match t {
+        .Color | .Point | .Vector | .Normal => true
+        _ => false,
+    }
+}
+
+pub fn OslType.wire_tag(t: OslType) -> u32 {
+    match t {
+        .Float => 0u32,
+        .Int => 1u32,
+        .Color => 2u32,
+        .Vector => 3u32,
+        .Point => 4u32,
+        .Normal => 5u32,
+        .String => 6u32,
+        .Closure => 7u32,
+        .Matrix | .Void => 0u32,
+    }
+}
+
+pub fn OslType.from_socket_type(code: i32) -> Option<OslType> {
+    if code == ba_blend.SOCK_FLOAT {
+        return .Some(OslType.Float)
+    }
+    if code == OSLA_SOCK_INT {
+        return .Some(OslType.Int)
+    }
+    if code == ba_blend.SOCK_RGBA {
+        return .Some(OslType.Color)
+    }
+    if code == ba_blend.SOCK_VECTOR {
+        return .Some(OslType.Vector)
+    }
+    if code == OSLA_SOCK_STRING {
+        return .Some(OslType.String)
+    }
+    if code == OSLA_SOCK_SHADER {
+        return .Some(OslType.Closure)
+    }
+    .None
+}
+
+/// Default value extracted from an OSL parameter declaration.
+@derive(Eq)
+pub enum OslDefault {
+    Float(f32)
+    Int(i32)
+    Vec3([f32; 3])
+    String(str)
+    Global(str)
+    None
+}
+
+/// One declared parameter (input or output) of an OSL shader.
+pub struct OslParam {
+    pub name: str
+    pub ty: OslType
+    pub is_output: bool
+    pub default: OslDefault
+    pub default_expr: Option<Expr>
+}
+
+/// Parsed OSL shader unit (optional helper functions + main shader).
+pub struct OslShader {
+    pub kind: str
+    pub name: str
+    pub params: Vec<OslParam>
+    pub helpers: Map<str, OslFunc>
+    pub body: Vec<Stmt>
+    pub has_unknown_include: bool
+}
+
+pub struct OslFunc {
+    pub ret: OslType
+    pub params: Vec<(OslType, str, bool)>
+    pub body: Vec<Stmt>
+}
+
+/// Source payload loaded from a Blender `ShaderNodeScript`.
+pub enum ScriptSource {
+    /// Embedded or external `.osl` source text (with optional original path).
+    Osl {
+        name: str
+        filepath: str
+        source: str
+        bytecode_hash: str
+        bytecode: str
+    }
+    /// Precompiled `.oso` bytecode (embedded or read from disk).
+    Oso {
+        name: str
+        filepath: str
+        bytecode_hash: str
+        bytecode: str
+    }
+    /// External path that could not be read locally (forwarded to worker).
+    ExternalPath { name: str, filepath: str }
+}
+
+/// Which execution path lowered a `ShaderNodeScript`.
+@derive(Copy, Eq)
+pub enum LowerPath {
+    /// Compiled directly into native BSG1 Cycles SVM nodes.
+    Svm
+    /// Packed as a `BAOSL001` asset for Cycles' OSL runtime.
+    OslRuntime
+}
+
+/// Result of inserting a `ShaderNodeScript` into a `MaterialGraph`.
+pub struct LoweredScript {
+    pub path: LowerPath
+    /// Map from Blender output socket name/identifier to `(node_id, out_socket)`.
+    pub outputs: Map<str, (u32, str)>
+    /// For each linked Blender input socket (by `socket.old`), the list of
+    /// `(dst_node_id, inlet_key, expected_kind)` sinks to connect upstream.
+    pub input_sinks: Vec<(u64, u32, str, ba_scene_graph.LinkKind)>
+    /// Optional `BAOSL001` asset to stage into the scene.
+    pub asset: Option<([u8; 32], Vec<u8>)>
+}
+
+priv fn osla_read_c_string_ptr(owner: ba_blend.Value, field: str) -> Option<str> {
+    if owner.ptr(field) == 0u64 {
+        return .None
+    }
+    let raw_opt = owner.data_bytes(field)
+    let raw: [u8] = match raw_opt {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let end: u64 = raw.len()
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let parsed = ba_core.str_from_utf8(raw[0u64..end])
+    let s: str = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if s.is_empty() {
+        return .None
+    }
+    .Some(s.clone())
+}
+
+priv fn osla_resolve_blend_path(raw: str, base: str) -> str {
+    let rel_opt = ba_core.str_strip_prefix(raw, "//")
+    if rel_opt is .Some(rel) {
+        return ba_core.path_join(base, rel)
+    }
+    if ba_core.path_is_abs(raw) {
+        return raw.clone()
+    }
+    ba_core.path_join(base, raw)
+}
+
+/// Read the `NodeShaderScript` source (internal `Text` block or external
+/// `.osl`/`.oso` file) from a `.blend` document.
+pub fn load_script_source(
+    file: ba_blend.Blend,
+    node: ba_blend.Node,
+    base: str,
+) -> Option<ScriptSource> needs { std.sys.Fs } {
+    let owner = match file.get(node.old) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let storage = match owner.follow("storage") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let mode: i64 = storage.int("mode")
+    let bytecode_hash: str = storage.string("bytecode_hash").clone()
+    let bytecode: str = match osla_read_c_string_ptr(storage, "bytecode") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let name: str = if node.name.is_empty() {
+        "script"
+    } else {
+        node.name.clone()
+    }
+    if mode == OSLA_NODE_SCRIPT_INTERNAL {
+        let bytes = Vec.new<u8>()
+        let text_name: str = name.clone()
+        let text_opt = file.get(node.id)
+        if text_opt is .Some(text) {
+            if text.ty_eq("Text") {
+                let nm = text.id_name()
+                if !nm.is_empty() {
+                    text_name = nm
+                }
+                let lines = text.list("lines")
+                for line in move lines {
+                    let raw_len: i64 = line.int("len")
+                    let len: u64 = if raw_len < 0i64 { 0u64 } else { raw_len.to_u64() }
+                    if len > 0u64 {
+                        let data_opt = line.data_bytes("line")
+                        if data_opt is .Some(raw) {
+                            if len <= raw.len() {
+                                bytes.push_bytes(raw[0u64..len])
+                            }
+                        }
+                    }
+                    bytes.push_byte(10u8)
+                }
+            }
+        }
+        let source: str = ba_core.str_from_utf8_lossy(bytes.view_of())
+        if !std.text.trim(source).is_empty() {
+            return .Some(ScriptSource.Osl {
+                name: text_name.clone(),
+                filepath: "",
+                source: source.clone(),
+                bytecode_hash: bytecode_hash.clone(),
+                bytecode: bytecode.clone(),
+            })
+        }
+        if !bytecode.is_empty() {
+            return .Some(ScriptSource.Oso {
+                name: text_name.clone(),
+                filepath: "",
+                bytecode_hash: bytecode_hash.clone(),
+                bytecode: bytecode.clone(),
+            })
+        }
+        return .None
+    }
+    if mode == OSLA_NODE_SCRIPT_EXTERNAL {
+        let raw: str = storage.string("filepath")
+        if raw.is_empty() {
+            if !bytecode.is_empty() {
+                return .Some(ScriptSource.Oso {
+                    name: name.clone(),
+                    filepath: "",
+                    bytecode_hash: bytecode_hash.clone(),
+                    bytecode: bytecode.clone(),
+                })
+            }
+            return .None
+        }
+        let resolved: str = osla_resolve_blend_path(raw, base)
+        let path_str: str = resolved.clone()
+        let is_oso: bool = ba_core.path_has_ext_icase(resolved, "oso")
+        let read_res = ba_core.fs_read(path_str)
+        match read_res {
+            .Ok(bytes) => {
+                let text: str = ba_core.str_from_utf8_lossy(bytes.view_of())
+                if is_oso {
+                    let hash: str = if bytecode_hash.is_empty() {
+                        std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+                    } else {
+                        bytecode_hash.clone()
+                    }
+                    return .Some(ScriptSource.Oso {
+                        name: name.clone(),
+                        filepath: path_str.clone(),
+                        bytecode_hash: hash.clone(),
+                        bytecode: text.clone(),
+                    })
+                }
+                return .Some(ScriptSource.Osl {
+                    name: name.clone(),
+                    filepath: path_str.clone(),
+                    source: text.clone(),
+                    bytecode_hash: bytecode_hash.clone(),
+                    bytecode: bytecode.clone(),
+                })
+            }
+            .Err(_) => {}
+        }
+        if !bytecode.is_empty() {
+            return .Some(ScriptSource.Oso {
+                name: name.clone(),
+                filepath: path_str.clone(),
+                bytecode_hash: bytecode_hash.clone(),
+                bytecode: bytecode.clone(),
+            })
+        }
+        return .Some(ScriptSource.ExternalPath { name: name.clone(), filepath: path_str.clone() })
+    }
+    .None
+}
+
+/// Lower a `ShaderNodeScript` into `graph`, preferring native SVM lowering and
+/// falling back to `BAOSL001` when the shader needs the Cycles OSL runtime (or
+/// when `force_osl_runtime` is true).
+pub fn lower_script_node(
+    file: ba_blend.Blend,
+    node: ba_blend.Node,
+    base: str,
+    linked_inputs: Set<u64>,
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut next_id: u32,
+    force_osl_runtime: bool,
+) -> Option<LoweredScript> needs { std.sys.Fs } {
+    let source = match load_script_source(file, node, base) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    lower_script_source(source, node, linked_inputs, mut graph, mut next_id, force_osl_runtime)
+}
+
+/// Lower an already-loaded `ScriptSource` into `graph`.
+pub fn lower_script_source(
+    source: ScriptSource,
+    node: ba_blend.Node,
+    linked_inputs: Set<u64>,
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut next_id: u32,
+    force_osl_runtime: bool,
+) -> Option<LoweredScript> {
+    let parsed: Option<OslShader> = match source {
+        .Osl { source: text, .. } => {
+            match parse_osl(text) {
+                .Ok(sh) => .Some(sh),
+                .Err(_) => .None,
+            }
+        }
+        _ => .None,
+    }
+    if !force_osl_runtime {
+        let parsed_copy = parsed.clone()
+        match parsed_copy {
+            .Some(shader) => {
+                if !shader.has_unknown_include {
+                    let scratch_nodes = std.BTreeMap.new<u32, ba_scene_graph.ShaderNode>()
+                    let scratch_links = Vec.new<ba_scene_graph.ShaderLink>()
+                    let scratch_id = next_id
+                    let lower_res = lower_to_svm(
+                        shader,
+                        node.inputs.view_of(),
+                        node.outputs.view_of(),
+                        linked_inputs,
+                        mut scratch_nodes,
+                        mut scratch_links,
+                        mut scratch_id,
+                    )
+                    match lower_res {
+                        .Ok(lowered) => {
+                            let entries: Vec<(u32, ba_scene_graph.ShaderNode)> = scratch_nodes.entries_cloned()
+                            for entry in move entries {
+                                graph.nodes.push(move entry)
+                            }
+                            for lk in move scratch_links {
+                                graph.links.push(move lk)
+                            }
+                            next_id = scratch_id
+                            return .Some(move lowered)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    osla_lower_to_osl_runtime(source, parsed, node, linked_inputs, mut graph, mut next_id)
+}
+
+/// Remove nodes unreachable from output node `0` and renumber surviving node
+/// IDs contiguously `1..=N`.
+pub fn prune_and_compact(mut graph: ba_scene_graph.MaterialGraph) {
+    let by_dst = Map.new<u32, Vec<u32>>()
+    let li = 0u64
+    while li < graph.links.len() {
+        by_dst.push_entry(graph.links[li].dst, graph.links[li].src)
+        li = li + 1u64
+    }
+    let reachable = Set.new<u32>()
+    let queue = std.VecDeque.new<u32>()
+    queue.push_back(0u32)
+    loop {
+        let id_opt = queue.pop_front()
+        let id: u32 = match id_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let srcs_opt = by_dst.lookup(id)
+        match srcs_opt {
+            .Some(srcs) => {
+                let si = 0u64
+                while si < srcs.len() {
+                    let src: u32 = srcs[si]
+                    if src != 0u32 {
+                        if reachable.insert(src) {
+                            queue.push_back(src)
+                        }
+                    }
+                    si = si + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    let remap = Map.with_capacity<u32, u32>(reachable.len() + 1u64)
+    remap.insert(0u32, 0u32)
+    let new_nodes_vec = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let new_id = 1u32
+    let old_nodes: Vec<(u32, ba_scene_graph.ShaderNode)> = std.mem.take(mut graph.nodes)
+    old_nodes.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in move old_nodes {
+        let (old_id, node) = entry
+        if reachable.contains(old_id) {
+            remap.insert(old_id, new_id)
+            new_nodes_vec.push((new_id, move node))
+            new_id = new_id + 1u32
+        }
+    }
+    let old_links: Vec<ba_scene_graph.ShaderLink> = std.mem.take(mut graph.links)
+    let new_links = Vec.with_capacity<ba_scene_graph.ShaderLink>(old_links.len())
+    for link in move old_links {
+        let src_opt = remap.lookup(link.src)
+        let dst_opt = remap.lookup(link.dst)
+        if src_opt is .Some(src) {
+            if dst_opt is .Some(dst) {
+                new_links.push(ba_scene_graph.ShaderLink {
+                    src: src,
+                    out: link.out,
+                    dst: dst,
+                    inlet: link.inlet,
+                })
+            }
+        }
+    }
+    graph.nodes = move new_nodes_vec
+    graph.links = move new_links
+}
+
+// ---------------------------------------------------------------------------
+// Path 2: BAOSL001 Cycles OSL runtime encoding
+
+priv fn osla_push_text(mut buf: Vec<u8>, s: str) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
+}
+
+priv fn osla_push_f32(mut buf: Vec<u8>, v: f32) {
+    let vv: f32 = if std.f32.is_finite(v) {
+        if v == 0.0f32 { 0.0f32 } else { v }
+    } else {
+        0.0f32
+    }
+    buf.push_u32_le(std.f32.to_bits(vv))
+}
+
+priv fn osla_alloc_node(
+    mut next_id: u32,
+    mut nodes: Vec<(u32, ba_scene_graph.ShaderNode)>,
+    move node: ba_scene_graph.ShaderNode,
+) -> u32 {
+    let id: u32 = next_id
+    next_id = next_id + 1u32
+    let entry: (u32, ba_scene_graph.ShaderNode) = (id, move node)
+    nodes.push(move entry)
+    id
+}
+
+priv fn osla_lower_to_osl_runtime(
+    source: ScriptSource,
+    parsed: Option<OslShader>,
+    node: ba_blend.Node,
+    linked_inputs: Set<u64>,
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut next_id: u32,
+) -> Option<LoweredScript> {
+    let (kind, name, filepath, bytecode_hash, code) = match source {
+        .Osl {
+            name: o_name,
+            filepath: o_path,
+            source: o_src,
+            bytecode_hash: o_bh,
+            bytecode: o_bc,
+        } => {
+            if !o_bc.is_empty() && !o_bh.is_empty() && std.text.trim(o_src).is_empty() {
+                (1u32, o_name.clone(), o_path.clone(), o_bh.clone(), o_bc.clone())
+            } else {
+                (0u32, o_name.clone(), o_path.clone(), o_bh.clone(), o_src.clone())
+            }
+        }
+        .Oso {
+            name: o_name,
+            filepath: o_path,
+            bytecode_hash: o_bh,
+            bytecode: o_bc,
+        } => (1u32, o_name.clone(), o_path.clone(), o_bh.clone(), o_bc.clone()),
+        .ExternalPath { name: o_name, filepath: o_path } => (2u32, o_name.clone(), o_path.clone(), "", ""),
+    }
+
+    let shader_params = Vec.new<OslParam>()
+    let has_shader = false
+    match parsed {
+        .Some(sh) => {
+            has_shader = true
+            let pi = 0u64
+            while pi < sh.params.len() {
+                let par_opt = sh.params.get_cloned(pi)
+                match par_opt {
+                    .Some(par) => shader_params.push(move par),
+                    .None => {}
+                }
+                pi = pi + 1u64
+            }
+        }
+        .None => {}
+    }
+
+    // Collect output descriptors from Blender node sockets (or parsed OSL if empty).
+    let out_specs = Vec.new<(str, str, OslType)>()
+    for s in node.outputs {
+        let ty_opt: Option<OslType> = .None
+        if has_shader {
+            let pi = 0u64
+            while pi < shader_params.len() {
+                if shader_params[pi].is_output
+                    && (shader_params[pi].name == s.name || shader_params[pi].name == s.identifier)
+                {
+                    ty_opt = .Some(shader_params[pi].ty)
+                    break
+                }
+                pi = pi + 1u64
+            }
+        }
+        if ty_opt is .None {
+            ty_opt = OslType.from_socket_type(s.type_code)
+        }
+        let ty: OslType = match ty_opt {
+            .Some(v) => v,
+            .None => OslType.Float,
+        }
+        out_specs.push((s.name.clone(), s.identifier.clone(), ty))
+    }
+    if out_specs.is_empty() {
+        if has_shader {
+            let pi = 0u64
+            while pi < shader_params.len() {
+                if shader_params[pi].is_output {
+                    out_specs.push((
+                        shader_params[pi].name.clone(),
+                        shader_params[pi].name.clone(),
+                        shader_params[pi].ty,
+                    ))
+                }
+                pi = pi + 1u64
+            }
+        }
+    }
+    if out_specs.is_empty() {
+        return .None
+    }
+
+    // Partition linked inputs into numeric vs closure.
+    let linked_numeric = Vec.new<(str, u64)>()
+    let linked_closure = Vec.new<(str, u64)>()
+    let unlinked_params = Vec.new<(str, OslType, ba_blend.Socket)>()
+    for s in node.inputs {
+        let ty_opt: Option<OslType> = .None
+        if has_shader {
+            let pi = 0u64
+            while pi < shader_params.len() {
+                if !shader_params[pi].is_output
+                    && (shader_params[pi].name == s.name || shader_params[pi].name == s.identifier)
+                {
+                    ty_opt = .Some(shader_params[pi].ty)
+                    break
+                }
+                pi = pi + 1u64
+            }
+        }
+        if ty_opt is .None {
+            ty_opt = OslType.from_socket_type(s.type_code)
+        }
+        let ty: OslType = match ty_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let pname: str = if s.name.is_empty() {
+            s.identifier.clone()
+        } else {
+            s.name.clone()
+        }
+        if linked_inputs.contains(s.old) {
+            if ty == OslType.Closure {
+                linked_closure.push((pname.clone(), s.old))
+            } else if ty != OslType.String {
+                linked_numeric.push((pname.clone(), s.old))
+            }
+        } else if ty != OslType.Closure {
+            // Skip parameters whose OSL default is a shading global (P, N, etc.)
+            // when the Blender socket still carries its zero placeholder, so
+            // Cycles keeps the shader's `= P` / `= N` initializer.
+            let is_global_default = false
+            if has_shader {
+                let placeholder = match s.default.clone() {
+                    .None => true,
+                    .Vector(v) => {
+                        v[0] == 0.0f32 && v[1] == 0.0f32 && v[2] == 0.0f32
+                    }
+                    _ => false,
+                }
+                if placeholder {
+                    let pi = 0u64
+                    while pi < shader_params.len() {
+                        if !shader_params[pi].is_output
+                            && shader_params[pi].name == pname
+                            && shader_params[pi].default is .Global(_)
+                        {
+                            is_global_default = true
+                            break
+                        }
+                        pi = pi + 1u64
+                    }
+                }
+            }
+            if !is_global_default {
+                unlinked_params.push((pname.clone(), ty, s.clone()))
+            }
+        }
+    }
+
+    let payload = Vec.new<u8>()
+    payload.push_bytes(BAOSL_MAGIC)
+    payload.push_u32_le(kind)
+    osla_push_text(mut payload, name)
+    osla_push_text(mut payload, filepath)
+    osla_push_text(mut payload, bytecode_hash)
+    osla_push_text(mut payload, code)
+
+    payload.push_u32_le(unlinked_params.len().to_u32())
+    let ui = 0u64
+    while ui < unlinked_params.len() {
+        osla_push_text(mut payload, unlinked_params[ui].0)
+        let ty: OslType = unlinked_params[ui].1
+        payload.push_u32_le(ty.wire_tag())
+        match ty {
+            .Float => osla_push_f32(mut payload, unlinked_params[ui].2.float()),
+            .Int => {
+                let v: i32 = match unlinked_params[ui].2.default.clone() {
+                    .Int(i) => i,
+                    .Bool(b) => if b { 1i32 } else { 0i32 },
+                    .Float(f) => f.to_i32(),
+                    _ => 0i32,
+                }
+                payload.push_u32_le(v.to_u32())
+            }
+            .Color | .Vector | .Point | .Normal => {
+                let v: [f32; 3] = unlinked_params[ui].2.vector()
+                osla_push_f32(mut payload, v[0])
+                osla_push_f32(mut payload, v[1])
+                osla_push_f32(mut payload, v[2])
+            }
+            .String => {
+                let text: str = match unlinked_params[ui].2.default.clone() {
+                    .String(t) => t.clone(),
+                    _ => "",
+                }
+                osla_push_text(mut payload, text)
+            }
+            _ => osla_push_f32(mut payload, 0.0f32),
+        }
+        ui = ui + 1u64
+    }
+
+    payload.push_u32_le(linked_numeric.len().to_u32())
+    let lni = 0u64
+    while lni < linked_numeric.len() {
+        osla_push_text(mut payload, linked_numeric[lni].0)
+        lni = lni + 1u64
+    }
+    payload.push_u32_le(linked_closure.len().to_u32())
+    let lci = 0u64
+    while lci < linked_closure.len() {
+        osla_push_text(mut payload, linked_closure[lci].0)
+        lci = lci + 1u64
+    }
+    payload.push_u32_le(out_specs.len().to_u32())
+    let oi = 0u64
+    while oi < out_specs.len() {
+        osla_push_text(mut payload, out_specs[oi].0)
+        payload.push_u32_le(out_specs[oi].2.wire_tag())
+        oi = oi + 1u64
+    }
+
+    let hash: [u8; 32] = ba_scene_graph.slab_hash(
+        13u16,
+        1u16,
+        1u32,
+        payload.len(),
+        payload.view_of(),
+    )
+
+    let marker_params = Map.new<str, ba_scene_graph.ShaderValue>()
+    marker_params.insert("filename", ba_scene_graph.ShaderValue.Asset(hash))
+    marker_params.insert("colorspace", ba_scene_graph.ShaderValue.Str("Linear Rec.709"))
+    marker_params.insert("alpha_type", ba_scene_graph.ShaderValue.Enum("auto"))
+    let marker = osla_alloc_node(
+        mut next_id,
+        mut graph.nodes,
+        ba_scene_graph.ShaderNode {
+            ty: "environment_texture",
+            params: marker_params,
+        },
+    )
+
+    let input_sinks = Vec.new<(u64, u32, str, ba_scene_graph.LinkKind)>()
+    // Chain linked numeric inputs into marker.vector via mix_color nodes.
+    let prev_dst: (u32, str) = (marker, "vector")
+    let k = 0u64
+    while k < linked_numeric.len() {
+        let sock_old: u64 = linked_numeric[k].1
+        let params = Map.new<str, ba_scene_graph.ShaderValue>()
+        params.insert("fac", ba_scene_graph.ShaderValue.F32(k.to_f32()))
+        params.insert("a", ba_scene_graph.ShaderValue.F3([0.0f32, 0.0f32, 0.0f32]))
+        params.insert("b", ba_scene_graph.ShaderValue.F3([0.0f32, 0.0f32, 0.0f32]))
+        let cid = osla_alloc_node(
+            mut next_id,
+            mut graph.nodes,
+            ba_scene_graph.ShaderNode { ty: "mix_color", params: params },
+        )
+        graph.links.push(ba_scene_graph.ShaderLink {
+            src: cid,
+            out: "result",
+            dst: prev_dst.0,
+            inlet: prev_dst.1.clone(),
+        })
+        let pni = 0u64
+        while pni < graph.nodes.len() {
+            if graph.nodes[pni].0 == prev_dst.0 {
+                let _ = graph.nodes[pni].1.params.remove(prev_dst.1.clone())
+                break
+            }
+            pni = pni + 1u64
+        }
+        input_sinks.push((sock_old, cid, "a", ba_scene_graph.LinkKind.Color))
+        prev_dst = (cid, "b")
+        k = k + 1u64
+    }
+
+    // Create one typed output adapter per output socket.
+    let outputs = Map.new<str, (u32, str)>()
+    let attached_closures = false
+    let m = 0u64
+    while m < out_specs.len() {
+        let oname: str = out_specs[m].0.clone()
+        let oident: str = out_specs[m].1.clone()
+        let ty: OslType = out_specs[m].2
+        let out_id: u32 = 0u32
+        let out_key: str = ""
+        if ty == OslType.Float || ty == OslType.Int {
+            let params = Map.new<str, ba_scene_graph.ShaderValue>()
+            params.insert("fac", ba_scene_graph.ShaderValue.F32(m.to_f32()))
+            params.insert("a", ba_scene_graph.ShaderValue.F32(0.0f32))
+            let aid = osla_alloc_node(
+                mut next_id,
+                mut graph.nodes,
+                ba_scene_graph.ShaderNode { ty: "mix_float", params: params },
+            )
+            graph.links.push(ba_scene_graph.ShaderLink {
+                src: marker,
+                out: "alpha",
+                dst: aid,
+                inlet: "b",
+            })
+            out_id = aid
+            out_key = "result"
+        } else if ty == OslType.Closure {
+            let params = Map.new<str, ba_scene_graph.ShaderValue>()
+            params.insert("strength", ba_scene_graph.ShaderValue.F32(m.to_f32()))
+            let aid = osla_alloc_node(
+                mut next_id,
+                mut graph.nodes,
+                ba_scene_graph.ShaderNode { ty: "emission", params: params },
+            )
+            graph.links.push(ba_scene_graph.ShaderLink {
+                src: marker,
+                out: "color",
+                dst: aid,
+                inlet: "color",
+            })
+            let cur_id = aid
+            let cur_out: str = "emission"
+            if !attached_closures && !linked_closure.is_empty() {
+                attached_closures = true
+                let j = 0u64
+                while j < linked_closure.len() {
+                    let sock_old: u64 = linked_closure[j].1
+                    let cparams = Map.new<str, ba_scene_graph.ShaderValue>()
+                    cparams.insert("fac", ba_scene_graph.ShaderValue.F32(j.to_f32()))
+                    let mcid = osla_alloc_node(
+                        mut next_id,
+                        mut graph.nodes,
+                        ba_scene_graph.ShaderNode { ty: "mix_closure", params: cparams },
+                    )
+                    graph.links.push(ba_scene_graph.ShaderLink {
+                        src: cur_id,
+                        out: cur_out.clone(),
+                        dst: mcid,
+                        inlet: "closure1",
+                    })
+                    input_sinks.push((sock_old, mcid, "closure2", ba_scene_graph.LinkKind.Closure))
+                    cur_id = mcid
+                    cur_out = "closure"
+                    j = j + 1u64
+                }
+            }
+            out_id = cur_id
+            out_key = cur_out
+        } else {
+            let params = Map.new<str, ba_scene_graph.ShaderValue>()
+            params.insert("fac", ba_scene_graph.ShaderValue.F32(m.to_f32()))
+            params.insert("a", ba_scene_graph.ShaderValue.F3([0.0f32, 0.0f32, 0.0f32]))
+            let aid = osla_alloc_node(
+                mut next_id,
+                mut graph.nodes,
+                ba_scene_graph.ShaderNode { ty: "mix_color", params: params },
+            )
+            graph.links.push(ba_scene_graph.ShaderLink {
+                src: marker,
+                out: "color",
+                dst: aid,
+                inlet: "b",
+            })
+            out_id = aid
+            out_key = "result"
+        }
+        outputs.insert(oname.clone(), (out_id, out_key.clone()))
+        if oident != oname {
+            outputs.insert(oident.clone(), (out_id, out_key.clone()))
+        }
+        m = m + 1u64
+    }
+
+    let asset_opt: Option<([u8; 32], Vec<u8>)> = .Some((hash, move payload))
+    .Some(LoweredScript {
+        path: LowerPath.OslRuntime,
+        outputs: outputs,
+        input_sinks: input_sinks,
+        asset: asset_opt,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OSL AST
+
+@derive(Copy, Eq)
+pub enum AssignOp {
+    Set
+    Add
+    Sub
+    Mul
+    Div
+}
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+@derive(Copy, Eq)
+pub enum UnOp {
+    Neg
+    Not
+}
+
+pub enum Expr {
+    Num(f32)
+    Str(str)
+    Ident(str)
+    Unary(UnOp, Box<Expr>)
+    Binary(BinOp, Box<Expr>, Box<Expr>)
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>)
+    Call(str, Vec<Expr>)
+    Construct(OslType, Vec<Expr>)
+    Index(Box<Expr>, Box<Expr>)
+    Comp(Box<Expr>, u64)
+}
+
+pub enum Stmt {
+    Decl(OslType, Vec<(str, Option<Expr>)>)
+    Assign {
+        name: str
+        comp: Option<u64>
+        op: AssignOp
+        value: Expr
+    }
+    If {
+        cond: Expr
+        then_b: Vec<Stmt>
+        else_b: Vec<Stmt>
+    }
+    For {
+        init: Option<Box<Stmt>>
+        cond: Option<Expr>
+        step: Option<Box<Stmt>>
+        body: Vec<Stmt>
+    }
+    Return(Option<Expr>)
+    Expr(Expr)
+    Unsupported
+}
+
+// ---------------------------------------------------------------------------
+// OSL Preprocessor & Lexer
+
+@derive(Eq)
+pub enum Tok {
+    Eof
+    Num(f32, bool)
+    Str(str)
+    Ident(str)
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Semi
+    Dot
+    Question
+    Colon
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Bang
+    Assign
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PlusPlus
+    MinusMinus
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+    Other
+}
+
+priv fn osla_tok_debug(t: Tok) -> str {
+    match t {
+        .Eof => "Eof"
+        .Num(v, is_int) => "Num(${v}, ${is_int})"
+        .Str(s) => "Str(\"${s}\")"
+        .Ident(s) => "Ident(\"${s}\")"
+        .LParen => "LParen"
+        .RParen => "RParen"
+        .LBrace => "LBrace"
+        .RBrace => "RBrace"
+        .LBracket => "LBracket"
+        .RBracket => "RBracket"
+        .Comma => "Comma"
+        .Semi => "Semi"
+        .Dot => "Dot"
+        .Question => "Question"
+        .Colon => "Colon"
+        .Plus => "Plus"
+        .Minus => "Minus"
+        .Star => "Star"
+        .Slash => "Slash"
+        .Percent => "Percent"
+        .Bang => "Bang"
+        .Assign => "Assign"
+        .PlusEq => "PlusEq"
+        .MinusEq => "MinusEq"
+        .StarEq => "StarEq"
+        .SlashEq => "SlashEq"
+        .PlusPlus => "PlusPlus"
+        .MinusMinus => "MinusMinus"
+        .Eq => "Eq"
+        .Ne => "Ne"
+        .Lt => "Lt"
+        .Le => "Le"
+        .Gt => "Gt"
+        .Ge => "Ge"
+        .And => "And"
+        .Or => "Or"
+        .Other => "Other"
+    }
+}
+
+priv fn osla_trim_include(raw: str) -> str {
+    let s0: str = std.text.trim(raw)
+    let start = 0u64
+    let end = s0.len()
+    while start < end {
+        let c: u8 = s0.byte(start)
+        if c == 34u8 || c == 60u8 || c == 62u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let c: u8 = s0.byte(end - 1u64)
+        if c == 34u8 || c == 60u8 || c == 62u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s0[start..end].clone()
+}
+
+priv fn osla_preprocess(src: str) -> (str, Map<str, str>, bool) {
+    // Strip // and /* */ comments while preserving strings and newlines.
+    let len: u64 = src.len()
+    let clean: str = std.text.with_capacity(len)
+    let i = 0u64
+    while i < len {
+        let b: u8 = src.byte(i)
+        if b == 34u8 {
+            clean.push_scalar(34u32)
+            i = i + 1u64
+            while i < len {
+                let c: u8 = src.byte(i)
+                clean.push_scalar(c.to_u32())
+                i = i + 1u64
+                if c == 92u8 {
+                    if i < len {
+                        clean.push_scalar(src.byte(i).to_u32())
+                        i = i + 1u64
+                    }
+                } else if c == 34u8 {
+                    break
+                }
+            }
+        } else if b == 47u8 && i + 1u64 < len && src.byte(i + 1u64) == 47u8 {
+            i = i + 2u64
+            while i < len && src.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+        } else if b == 47u8 && i + 1u64 < len && src.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < len && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                if src.byte(i) == 10u8 {
+                    clean.push_scalar(10u32)
+                }
+                i = i + 1u64
+            }
+            let ni = i + 2u64
+            if ni < len {
+                i = ni
+            } else {
+                i = len
+            }
+            clean.push_scalar(32u32)
+        } else {
+            clean.push_scalar(b.to_u32())
+            i = i + 1u64
+        }
+    }
+
+    let macros = Map.new<str, str>()
+    let unknown_include = false
+    let out: str = std.text.with_capacity(clean.len())
+    let lines = std.text.lines(clean)
+    for line in move lines {
+        let trimmed: str = std.text.trim_start(line)
+        let hash_opt = ba_core.str_strip_prefix(trimmed, "#")
+        if hash_opt is .Some(rest0) {
+            let rest: str = std.text.trim_start(rest0)
+            let inc_opt = ba_core.str_strip_prefix(rest, "include")
+            if inc_opt is .Some(inc_raw) {
+                let inc: str = osla_trim_include(inc_raw)
+                if !(inc == "stdosl.h" || inc == "stdcycles.h") {
+                    unknown_include = true
+                }
+            } else {
+                let def_opt = ba_core.str_strip_prefix(rest, "define")
+                if def_opt is .Some(def_raw) {
+                    let def: str = std.text.trim_start(def_raw)
+                    let end = def.len()
+                    let j = 0u64
+                    while j < def.len() {
+                        let c: u8 = def.byte(j)
+                        let is_alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+                        let is_digit = c >= 48u8 && c <= 57u8
+                        if !(is_alpha || is_digit || c == 95u8) {
+                            end = j
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    let name: str = def[0u64..end].clone()
+                    let after: str = def[end..].clone()
+                    let starts_lparen = after.len() > 0u64 && after.byte(0u64) == 40u8
+                    if !name.is_empty() && !starts_lparen {
+                        let val: str = std.text.trim(after)
+                        if !val.is_empty() {
+                            macros.insert(name.clone(), val.clone())
+                        }
+                    } else if starts_lparen {
+                        unknown_include = true
+                    }
+                }
+            }
+            out.push("\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    (out, macros, unknown_include)
+}
+
+priv fn osla_lex_osl(src: str, macros: Map<str, str>) -> Vec<Tok> {
+    let toks = Vec.new<Tok>()
+    osla_lex_into(src, macros, 0u64, mut toks)
+    toks.push(Tok.Eof)
+    toks
+}
+
+priv fn osla_lex_into(src: str, macros: Map<str, str>, depth: u64, mut out: Vec<Tok>) {
+    let len: u64 = src.len()
+    let i = 0u64
+    while i < len {
+        let b: u8 = src.byte(i)
+        if ba_core.str_is_ascii_ws(b) {
+            i = i + 1u64
+            continue
+        }
+        let is_digit_here = b >= 48u8 && b <= 57u8
+        let dot_digit = b == 46u8 && i + 1u64 < len && src.byte(i + 1u64) >= 48u8 && src.byte(i + 1u64) <= 57u8
+        if is_digit_here || dot_digit {
+            let start = i
+            let is_float = false
+            while i < len && src.byte(i) >= 48u8 && src.byte(i) <= 57u8 {
+                i = i + 1u64
+            }
+            if i < len && src.byte(i) == 46u8 {
+                is_float = true
+                i = i + 1u64
+                while i < len && src.byte(i) >= 48u8 && src.byte(i) <= 57u8 {
+                    i = i + 1u64
+                }
+            }
+            if i < len && (src.byte(i) == 101u8 || src.byte(i) == 69u8) {
+                is_float = true
+                i = i + 1u64
+                if i < len && (src.byte(i) == 43u8 || src.byte(i) == 45u8) {
+                    i = i + 1u64
+                }
+                while i < len && src.byte(i) >= 48u8 && src.byte(i) <= 57u8 {
+                    i = i + 1u64
+                }
+            }
+            let text: str = src[start..i].clone()
+            if i < len && (src.byte(i) == 102u8 || src.byte(i) == 70u8) {
+                is_float = true
+                i = i + 1u64
+            }
+            let val: f32 = match ba_core.parse_f32(text) {
+                .Ok(v) => v,
+                .Err(_) => 0.0f32,
+            }
+            out.push(Tok.Num(val, !is_float))
+            continue
+        }
+        if b == 34u8 {
+            i = i + 1u64
+            let s: str = std.text.with_capacity(len - i)
+            while i < len && src.byte(i) != 34u8 {
+                let c0: u8 = src.byte(i)
+                if c0 == 92u8 && i + 1u64 < len {
+                    i = i + 1u64
+                    let c: u8 = src.byte(i)
+                    if c == 110u8 {
+                        s.push_scalar(10u32)
+                    } else if c == 116u8 {
+                        s.push_scalar(9u32)
+                    } else if c == 114u8 {
+                        s.push_scalar(13u32)
+                    } else {
+                        s.push_scalar(c.to_u32())
+                    }
+                } else {
+                    s.push_scalar(c0.to_u32())
+                }
+                i = i + 1u64
+            }
+            if i < len {
+                i = i + 1u64
+            }
+            out.push(Tok.Str(s))
+            continue
+        }
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if is_alpha || b == 95u8 {
+            let start = i
+            while i < len {
+                let c: u8 = src.byte(i)
+                let alnum = (c >= 65u8 && c <= 90u8)
+                    || (c >= 97u8 && c <= 122u8)
+                    || (c >= 48u8 && c <= 57u8)
+                    || c == 95u8
+                if alnum {
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            let ident: str = src[start..i].clone()
+            let expanded_opt: Option<str> = if depth < 8u64 {
+                let exp_opt = macros.get_view_str(ident)
+                match exp_opt {
+                    .Some(exp) => .Some(exp.to_owned()),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            if expanded_opt is .Some(expanded) {
+                osla_lex_into(expanded, macros, depth + 1u64, mut out)
+                continue
+            }
+            out.push(Tok.Ident(ident))
+            continue
+        }
+        if i + 1u64 < len {
+            let n: u8 = src.byte(i + 1u64)
+            let two: Option<Tok> = .None
+            if b == 43u8 && n == 61u8 {
+                two = .Some(Tok.PlusEq)
+            } else if b == 45u8 && n == 61u8 {
+                two = .Some(Tok.MinusEq)
+            } else if b == 42u8 && n == 61u8 {
+                two = .Some(Tok.StarEq)
+            } else if b == 47u8 && n == 61u8 {
+                two = .Some(Tok.SlashEq)
+            } else if b == 43u8 && n == 43u8 {
+                two = .Some(Tok.PlusPlus)
+            } else if b == 45u8 && n == 45u8 {
+                two = .Some(Tok.MinusMinus)
+            } else if b == 61u8 && n == 61u8 {
+                two = .Some(Tok.Eq)
+            } else if b == 33u8 && n == 61u8 {
+                two = .Some(Tok.Ne)
+            } else if b == 60u8 && n == 61u8 {
+                two = .Some(Tok.Le)
+            } else if b == 62u8 && n == 61u8 {
+                two = .Some(Tok.Ge)
+            } else if b == 38u8 && n == 38u8 {
+                two = .Some(Tok.And)
+            } else if b == 124u8 && n == 124u8 {
+                two = .Some(Tok.Or)
+            }
+            match two {
+                .Some(tok) => {
+                    out.push(tok)
+                    i = i + 2u64
+                    continue
+                }
+                .None => {}
+            }
+        }
+        let one: Tok = if b == 40u8 {
+            Tok.LParen
+        } else if b == 41u8 {
+            Tok.RParen
+        } else if b == 123u8 {
+            Tok.LBrace
+        } else if b == 125u8 {
+            Tok.RBrace
+        } else if b == 91u8 {
+            Tok.LBracket
+        } else if b == 93u8 {
+            Tok.RBracket
+        } else if b == 44u8 {
+            Tok.Comma
+        } else if b == 59u8 {
+            Tok.Semi
+        } else if b == 46u8 {
+            Tok.Dot
+        } else if b == 63u8 {
+            Tok.Question
+        } else if b == 58u8 {
+            Tok.Colon
+        } else if b == 43u8 {
+            Tok.Plus
+        } else if b == 45u8 {
+            Tok.Minus
+        } else if b == 42u8 {
+            Tok.Star
+        } else if b == 47u8 {
+            Tok.Slash
+        } else if b == 37u8 {
+            Tok.Percent
+        } else if b == 33u8 {
+            Tok.Bang
+        } else if b == 61u8 {
+            Tok.Assign
+        } else if b == 60u8 {
+            Tok.Lt
+        } else if b == 62u8 {
+            Tok.Gt
+        } else {
+            Tok.Other
+        }
+        out.push(one)
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OSL Parser
+
+/// Parse an OSL shader source string into its declaration and body AST.
+pub fn parse_osl(source: str) -> Result<OslShader, str> {
+    let (clean, macros, has_unknown_include) = osla_preprocess(source)
+    let toks = osla_lex_osl(clean, macros)
+    let p = OslParser { toks: toks, pos: 0u64 }
+    let helpers = Map.new<str, OslFunc>()
+    while !(p.peek(0u64) == Tok.Eof) {
+        let tkw = p.peek(0u64)
+        let kw_opt: Option<str> = match tkw {
+            .Ident(kw) => .Some(kw.clone()),
+            _ => .None,
+        }
+        if kw_opt is .Some(kw) {
+            if kw == "shader" || kw == "surface" || kw == "displacement" || kw == "volume" {
+                let kind: str = kw.clone()
+                p.pos = p.pos + 1u64
+                let name = p.expect_ident()?
+                p.skip_metadata()
+                let params = p.parse_shader_params()?
+                let body = p.parse_block()?
+                return .Ok(OslShader {
+                    kind: kind,
+                    name: name,
+                    params: params,
+                    helpers: helpers,
+                    body: body,
+                    has_unknown_include: has_unknown_include,
+                })
+            }
+        }
+        let ret_opt = p.try_parse_type()
+        if ret_opt is .Some(ret) {
+            let fname_res = p.expect_ident()
+            if fname_res is .Ok(fname) {
+                if p.peek(0u64) == Tok.LParen {
+                    let fparams = p.parse_func_params()?
+                    p.skip_metadata()
+                    if p.peek(0u64) == Tok.Semi {
+                        p.pos = p.pos + 1u64
+                        continue
+                    }
+                    let body = p.parse_block()?
+                    helpers.insert(
+                        fname.clone(),
+                        OslFunc { ret: ret, params: fparams, body: body },
+                    )
+                    continue
+                }
+            }
+        }
+        return .Err("unexpected top-level token ${osla_tok_debug(p.peek(0u64))}")
+    }
+    .Err("no shader declaration found")
+}
+
+pub struct OslParser {
+    pub toks: Vec<Tok>
+    pub pos: u64
+}
+
+pub fn OslParser.peek(s: OslParser, off: u64) -> Tok {
+    let idx: u64 = s.pos + off
+    if idx < s.toks.len() {
+        return s.toks[idx].clone()
+    }
+    Tok.Eof
+}
+
+pub fn OslParser.expect(mut s: OslParser, expected: Tok) -> Result<(), str> {
+    if s.peek(0u64) == expected {
+        s.pos = s.pos + 1u64
+        return .Ok(())
+    }
+    .Err("expected ${osla_tok_debug(expected)}, got ${osla_tok_debug(s.peek(0u64))}")
+}
+
+pub fn OslParser.expect_ident(mut s: OslParser) -> Result<str, str> {
+    let t = s.peek(0u64)
+    match t {
+        .Ident(name) => {
+            s.pos = s.pos + 1u64
+            .Ok(name.clone())
+        }
+        _ => .Err("expected identifier, got ${osla_tok_debug(s.peek(0u64))}"),
+    }
+}
+
+pub fn OslParser.skip_metadata(mut s: OslParser) {
+    while s.peek(0u64) == Tok.LBracket && s.peek(1u64) == Tok.LBracket {
+        s.pos = s.pos + 2u64
+        let depth = 2u64
+        while depth > 0u64 && s.peek(0u64) != Tok.Eof {
+            let t = s.peek(0u64)
+            match t {
+                .LBracket => depth = depth + 1u64,
+                .RBracket => depth = depth - 1u64,
+                _ => {}
+            }
+            s.pos = s.pos + 1u64
+        }
+    }
+}
+
+pub fn OslParser.try_parse_type(mut s: OslParser) -> Option<OslType> {
+    let t = s.peek(0u64)
+    let word: str = match t {
+        .Ident(w) => w,
+        _ => return .None,
+    }
+    if word == "float" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Float)
+    }
+    if word == "int" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Int)
+    }
+    if word == "color" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Color)
+    }
+    if word == "point" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Point)
+    }
+    if word == "vector" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Vector)
+    }
+    if word == "normal" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Normal)
+    }
+    if word == "string" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.String)
+    }
+    if word == "matrix" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Matrix)
+    }
+    if word == "void" {
+        s.pos = s.pos + 1u64
+        return .Some(OslType.Void)
+    }
+    if word == "closure" {
+        let next_is_color = match s.peek(1u64) {
+            .Ident(c) => c == "color",
+            _ => false,
+        }
+        if next_is_color {
+            s.pos = s.pos + 2u64
+            return .Some(OslType.Closure)
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn OslParser.parse_shader_params(mut s: OslParser) -> Result<Vec<OslParam>, str> {
+    s.expect(Tok.LParen)?
+    let params = Vec.new<OslParam>()
+    while !(s.peek(0u64) == Tok.RParen || s.peek(0u64) == Tok.Eof) {
+        let is_output = false
+        let t0 = s.peek(0u64)
+        match t0 {
+            .Ident(w) => {
+                if w == "output" {
+                    s.pos = s.pos + 1u64
+                    is_output = true
+                }
+            }
+            _ => {}
+        }
+        let ty_opt = s.try_parse_type()
+        let ty: OslType = match ty_opt {
+            .Some(t) => t,
+            .None => return .Err("expected parameter type, got ${osla_tok_debug(s.peek(0u64))}"),
+        }
+        let name = s.expect_ident()?
+        if s.peek(0u64) == Tok.LBracket && s.peek(1u64) != Tok.LBracket {
+            return .Err("array shader parameters require OSL runtime")
+        }
+        let default_expr: Option<Expr> = .None
+        if s.peek(0u64) == Tok.Assign {
+            s.pos = s.pos + 1u64
+            default_expr = .Some(s.parse_expr()?)
+        }
+        s.skip_metadata()
+        let default = extract_default(ty, default_expr)
+        params.push(OslParam {
+            name: name,
+            ty: ty,
+            is_output: is_output,
+            default: default,
+            default_expr: default_expr,
+        })
+        if s.peek(0u64) == Tok.Comma {
+            s.pos = s.pos + 1u64
+        } else {
+            break
+        }
+    }
+    s.expect(Tok.RParen)?
+    .Ok(params)
+}
+
+pub fn OslParser.parse_func_params(mut s: OslParser) -> Result<Vec<(OslType, str, bool)>, str> {
+    s.expect(Tok.LParen)?
+    let params = Vec.new<(OslType, str, bool)>()
+    while !(s.peek(0u64) == Tok.RParen || s.peek(0u64) == Tok.Eof) {
+        let is_out = false
+        let t0 = s.peek(0u64)
+        match t0 {
+            .Ident(w) => {
+                if w == "output" {
+                    s.pos = s.pos + 1u64
+                    is_out = true
+                }
+            }
+            _ => {}
+        }
+        let ty_opt = s.try_parse_type()
+        let ty: OslType = match ty_opt {
+            .Some(t) => t,
+            .None => return .Err("expected helper param type, got ${osla_tok_debug(s.peek(0u64))}"),
+        }
+        let name = s.expect_ident()?
+        params.push((ty, move name, is_out))
+        if s.peek(0u64) == Tok.Comma {
+            s.pos = s.pos + 1u64
+        } else {
+            break
+        }
+    }
+    s.expect(Tok.RParen)?
+    .Ok(params)
+}
+
+pub fn OslParser.parse_block(mut s: OslParser) -> Result<Vec<Stmt>, str> {
+    s.expect(Tok.LBrace)?
+    let stmts = Vec.new<Stmt>()
+    while !(s.peek(0u64) == Tok.RBrace || s.peek(0u64) == Tok.Eof) {
+        let st = s.parse_stmt()?
+        stmts.push(move st)
+    }
+    s.expect(Tok.RBrace)?
+    .Ok(stmts)
+}
+
+pub fn OslParser.parse_stmt_or_block(mut s: OslParser) -> Result<Vec<Stmt>, str> {
+    if s.peek(0u64) == Tok.LBrace {
+        return s.parse_block()
+    }
+    let out = Vec.new<Stmt>()
+    let st = s.parse_stmt()?
+    out.push(move st)
+    .Ok(out)
+}
+
+pub fn OslParser.parse_stmt(mut s: OslParser) -> Result<Stmt, str> {
+    if s.peek(0u64) == Tok.Semi {
+        s.pos = s.pos + 1u64
+        return .Ok(Stmt.Expr(Expr.Num(0.0f32)))
+    }
+    let tkw = s.peek(0u64)
+    let kw_opt: Option<str> = match tkw {
+        .Ident(kw) => .Some(kw.clone()),
+        _ => .None,
+    }
+    if kw_opt is .Some(kw) {
+        if kw == "if" {
+            s.pos = s.pos + 1u64
+            s.expect(Tok.LParen)?
+            let cond = s.parse_expr()?
+            s.expect(Tok.RParen)?
+            let then_b = s.parse_stmt_or_block()?
+            let else_b = Vec.new<Stmt>()
+            let is_else = match s.peek(0u64) {
+                .Ident(w) => w == "else",
+                _ => false,
+            }
+            if is_else {
+                s.pos = s.pos + 1u64
+                else_b = s.parse_stmt_or_block()?
+            }
+            return .Ok(Stmt.If {
+                cond: cond,
+                then_b: then_b,
+                else_b: else_b,
+            })
+        }
+        if kw == "for" {
+            s.pos = s.pos + 1u64
+            s.expect(Tok.LParen)?
+            let init: Option<Box<Stmt>> = .None
+            if s.peek(0u64) == Tok.Semi {
+                s.pos = s.pos + 1u64
+            } else {
+                let st = s.parse_stmt()?
+                init = .Some(Box.new(move st))
+            }
+            let cond: Option<Expr> = .None
+            if s.peek(0u64) != Tok.Semi {
+                let e = s.parse_expr()?
+                cond = .Some(move e)
+            }
+            s.expect(Tok.Semi)?
+            let step: Option<Box<Stmt>> = .None
+            if s.peek(0u64) != Tok.RParen {
+                let st = s.parse_simple_stmt()?
+                step = .Some(Box.new(move st))
+            }
+            s.expect(Tok.RParen)?
+            let body = s.parse_stmt_or_block()?
+            return .Ok(Stmt.For {
+                init: init,
+                cond: cond,
+                step: step,
+                body: body,
+            })
+        }
+        if kw == "while" || kw == "do" {
+            // Skip cleanly so header/params remain parsed for Path 2.
+            s.pos = s.pos + 1u64
+            if s.peek(0u64) == Tok.LParen {
+                s.skip_balanced(Tok.LParen, Tok.RParen)
+            }
+            if s.peek(0u64) == Tok.LBrace {
+                s.skip_balanced(Tok.LBrace, Tok.RBrace)
+            } else {
+                while !(s.peek(0u64) == Tok.Semi || s.peek(0u64) == Tok.Eof) {
+                    s.pos = s.pos + 1u64
+                }
+                if s.peek(0u64) == Tok.Semi {
+                    s.pos = s.pos + 1u64
+                }
+            }
+            return .Ok(Stmt.Unsupported)
+        }
+        if kw == "return" {
+            s.pos = s.pos + 1u64
+            if s.peek(0u64) == Tok.Semi {
+                s.pos = s.pos + 1u64
+                return .Ok(Stmt.Return(.None))
+            }
+            let e = s.parse_expr()?
+            s.expect(Tok.Semi)?
+            return .Ok(Stmt.Return(.Some(move e)))
+        }
+    }
+    let saved = s.pos
+    let ty_opt = s.try_parse_type()
+    if ty_opt is .Some(ty) {
+        let is_ident = match s.peek(0u64) {
+            .Ident(_) => true,
+            _ => false,
+        }
+        if is_ident {
+            let items = Vec.new<(str, Option<Expr>)>()
+            loop {
+                let name = s.expect_ident()?
+                if s.peek(0u64) == Tok.LBracket {
+                    while !(s.peek(0u64) == Tok.Semi || s.peek(0u64) == Tok.Eof) {
+                        s.pos = s.pos + 1u64
+                    }
+                    if s.peek(0u64) == Tok.Semi {
+                        s.pos = s.pos + 1u64
+                    }
+                    return .Ok(Stmt.Unsupported)
+                }
+                let init: Option<Expr> = .None
+                if s.peek(0u64) == Tok.Assign {
+                    s.pos = s.pos + 1u64
+                    let e = s.parse_expr()?
+                    init = .Some(move e)
+                }
+                items.push((move name, move init))
+                if s.peek(0u64) == Tok.Comma {
+                    s.pos = s.pos + 1u64
+                } else {
+                    break
+                }
+            }
+            s.expect(Tok.Semi)?
+            return .Ok(Stmt.Decl(ty, move items))
+        }
+        s.pos = saved
+    }
+    let stmt = s.parse_simple_stmt()?
+    s.expect(Tok.Semi)?
+    .Ok(stmt)
+}
+
+pub fn OslParser.skip_balanced(mut s: OslParser, open: Tok, close: Tok) {
+    let depth = 0u64
+    while s.peek(0u64) != Tok.Eof {
+        let t = s.peek(0u64)
+        if t == open {
+            depth = depth + 1u64
+        } else if t == close {
+            depth = depth - 1u64
+            s.pos = s.pos + 1u64
+            if depth == 0u64 {
+                return
+            }
+            continue
+        }
+        s.pos = s.pos + 1u64
+    }
+}
+
+pub fn OslParser.parse_simple_stmt(mut s: OslParser) -> Result<Stmt, str> {
+    let first = s.peek(0u64)
+    if first == Tok.PlusPlus || first == Tok.MinusMinus {
+        let second = s.peek(1u64)
+        if second is .Ident(name) {
+            let op = if first == Tok.PlusPlus {
+                AssignOp.Add
+            } else {
+                AssignOp.Sub
+            }
+            s.pos = s.pos + 2u64
+            return .Ok(Stmt.Assign {
+                name: name.clone(),
+                comp: .None,
+                op: op,
+                value: Expr.Num(1.0f32),
+            })
+        }
+    }
+    let t0 = s.peek(0u64)
+    if t0 is .Ident(name) {
+        let t1 = s.peek(1u64)
+        if t1 == Tok.PlusPlus || t1 == Tok.MinusMinus {
+            let op = if t1 == Tok.PlusPlus {
+                AssignOp.Add
+            } else {
+                AssignOp.Sub
+            }
+            s.pos = s.pos + 2u64
+            return .Ok(Stmt.Assign {
+                name: name.clone(),
+                comp: .None,
+                op: op,
+                value: Expr.Num(1.0f32),
+            })
+        }
+        let op_opt = assign_op(t1)
+        if op_opt is .Some(op) {
+            s.pos = s.pos + 2u64
+            let value = s.parse_expr()?
+            return .Ok(Stmt.Assign {
+                name: name.clone(),
+                comp: .None,
+                op: op,
+                value: value,
+            })
+        }
+        if t1 == Tok.LBracket {
+            let p2 = s.peek(2u64)
+            let is_int_lit = false
+            let idx: f32 = 0.0f32
+            match p2 {
+                .Num(v, is_int) => {
+                    idx = v
+                    is_int_lit = is_int
+                }
+                _ => {}
+            }
+            if is_int_lit && s.peek(3u64) == Tok.RBracket {
+                let op2_opt = assign_op(s.peek(4u64))
+                if op2_opt is .Some(op) {
+                    let c: u64 = idx.to_u64()
+                    if c < 3u64 {
+                        s.pos = s.pos + 5u64
+                        let value = s.parse_expr()?
+                        return .Ok(Stmt.Assign {
+                            name: name.clone(),
+                            comp: .Some(c),
+                            op: op,
+                            value: value,
+                        })
+                    }
+                }
+            }
+        }
+        if t1 == Tok.Dot {
+            let p2 = s.peek(2u64)
+            let field_opt: Option<str> = match p2 {
+                .Ident(f) => .Some(f.clone()),
+                _ => .None,
+            }
+            if field_opt is .Some(field) {
+                let c_opt = comp_index(field)
+                if c_opt is .Some(c) {
+                    let op3_opt = assign_op(s.peek(3u64))
+                    if op3_opt is .Some(op) {
+                        s.pos = s.pos + 4u64
+                        let value = s.parse_expr()?
+                        return .Ok(Stmt.Assign {
+                            name: name.clone(),
+                            comp: .Some(c),
+                            op: op,
+                            value: value,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let e = s.parse_expr()?
+    .Ok(Stmt.Expr(move e))
+}
+
+pub fn OslParser.parse_expr(mut s: OslParser) -> Result<Expr, str> {
+    let cond = s.parse_or()?
+    if s.peek(0u64) == Tok.Question {
+        s.pos = s.pos + 1u64
+        let t = s.parse_expr()?
+        s.expect(Tok.Colon)?
+        let e = s.parse_expr()?
+        return .Ok(Expr.Ternary(Box.new(move cond), Box.new(move t), Box.new(move e)))
+    }
+    .Ok(cond)
+}
+
+pub fn OslParser.parse_or(mut s: OslParser) -> Result<Expr, str> {
+    let l = s.parse_and()?
+    while s.peek(0u64) == Tok.Or {
+        s.pos = s.pos + 1u64
+        let r = s.parse_and()?
+        let prev = l
+        l = Expr.Binary(BinOp.Or, Box.new(move prev), Box.new(move r))
+    }
+    .Ok(l)
+}
+
+pub fn OslParser.parse_and(mut s: OslParser) -> Result<Expr, str> {
+    let l = s.parse_eq()?
+    while s.peek(0u64) == Tok.And {
+        s.pos = s.pos + 1u64
+        let r = s.parse_eq()?
+        let prev = l
+        l = Expr.Binary(BinOp.And, Box.new(move prev), Box.new(move r))
+    }
+    .Ok(l)
+}
+
+pub fn OslParser.parse_eq(mut s: OslParser) -> Result<Expr, str> {
+    let l = s.parse_rel()?
+    loop {
+        let t = s.peek(0u64)
+        let op: BinOp = BinOp.Eq
+        if t == Tok.Eq {
+            op = BinOp.Eq
+        } else if t == Tok.Ne {
+            op = BinOp.Ne
+        } else {
+            break
+        }
+        s.pos = s.pos + 1u64
+        let r = s.parse_rel()?
+        let prev = l
+        l = Expr.Binary(op, Box.new(move prev), Box.new(move r))
+    }
+    .Ok(l)
+}
+
+pub fn OslParser.parse_rel(mut s: OslParser) -> Result<Expr, str> {
+    let l = s.parse_add()?
+    loop {
+        let t = s.peek(0u64)
+        let op: BinOp = BinOp.Lt
+        if t == Tok.Lt {
+            op = BinOp.Lt
+        } else if t == Tok.Le {
+            op = BinOp.Le
+        } else if t == Tok.Gt {
+            op = BinOp.Gt
+        } else if t == Tok.Ge {
+            op = BinOp.Ge
+        } else {
+            break
+        }
+        s.pos = s.pos + 1u64
+        let r = s.parse_add()?
+        let prev = l
+        l = Expr.Binary(op, Box.new(move prev), Box.new(move r))
+    }
+    .Ok(l)
+}
+
+pub fn OslParser.parse_add(mut s: OslParser) -> Result<Expr, str> {
+    let l = s.parse_mul()?
+    loop {
+        let t = s.peek(0u64)
+        let op: BinOp = BinOp.Add
+        if t == Tok.Plus {
+            op = BinOp.Add
+        } else if t == Tok.Minus {
+            op = BinOp.Sub
+        } else {
+            break
+        }
+        s.pos = s.pos + 1u64
+        let r = s.parse_mul()?
+        let prev = l
+        l = Expr.Binary(op, Box.new(move prev), Box.new(move r))
+    }
+    .Ok(l)
+}
+
+pub fn OslParser.parse_mul(mut s: OslParser) -> Result<Expr, str> {
+    let l = s.parse_unary()?
+    loop {
+        let t = s.peek(0u64)
+        let op: BinOp = BinOp.Mul
+        if t == Tok.Star {
+            op = BinOp.Mul
+        } else if t == Tok.Slash {
+            op = BinOp.Div
+        } else if t == Tok.Percent {
+            op = BinOp.Mod
+        } else {
+            break
+        }
+        s.pos = s.pos + 1u64
+        let r = s.parse_unary()?
+        let prev = l
+        l = Expr.Binary(op, Box.new(move prev), Box.new(move r))
+    }
+    .Ok(l)
+}
+
+pub fn OslParser.parse_unary(mut s: OslParser) -> Result<Expr, str> {
+    let t = s.peek(0u64)
+    match t {
+        .Plus => {
+            s.pos = s.pos + 1u64
+            return s.parse_unary()
+        }
+        .Minus => {
+            s.pos = s.pos + 1u64
+            let inner = s.parse_unary()?
+            return .Ok(Expr.Unary(UnOp.Neg, Box.new(move inner)))
+        }
+        .Bang => {
+            s.pos = s.pos + 1u64
+            let inner = s.parse_unary()?
+            return .Ok(Expr.Unary(UnOp.Not, Box.new(move inner)))
+        }
+        .LParen => {
+            let saved = s.pos
+            s.pos = s.pos + 1u64
+            let ty_opt = s.try_parse_type()
+            if ty_opt is .Some(ty) {
+                if s.peek(0u64) == Tok.RParen {
+                    s.pos = s.pos + 1u64
+                    let inner = s.parse_unary()?
+                    let args = Vec.new<Expr>()
+                    args.push(move inner)
+                    return .Ok(Expr.Construct(ty, move args))
+                }
+            }
+            s.pos = saved
+            return s.parse_postfix()
+        }
+        _ => return s.parse_postfix(),
+    }
+}
+
+pub fn OslParser.parse_postfix(mut s: OslParser) -> Result<Expr, str> {
+    let e = s.parse_primary()?
+    loop {
+        let t = s.peek(0u64)
+        if t == Tok.LBracket {
+            let p1 = s.peek(1u64)
+            if p1 != Tok.LBracket {
+                s.pos = s.pos + 1u64
+                let idx = s.parse_expr()?
+                s.expect(Tok.RBracket)?
+                let prev = e
+                e = Expr.Index(Box.new(move prev), Box.new(move idx))
+                continue
+            }
+        }
+        if t == Tok.Dot {
+            s.pos = s.pos + 1u64
+            let f = s.expect_ident()?
+            let c_opt = comp_index(f)
+            let c: u64 = match c_opt {
+                .Some(v) => v,
+                .None => return .Err("unknown field '.${f}'"),
+            }
+            let prev = e
+            e = Expr.Comp(Box.new(move prev), c)
+            continue
+        }
+        break
+    }
+    .Ok(e)
+}
+
+pub fn OslParser.parse_primary(mut s: OslParser) -> Result<Expr, str> {
+    let t = s.peek(0u64)
+    match t {
+        .Num(v, _) => {
+            s.pos = s.pos + 1u64
+            .Ok(Expr.Num(v))
+        }
+        .Str(st) => {
+            s.pos = s.pos + 1u64
+            .Ok(Expr.Str(st.clone()))
+        }
+        .LParen => {
+            s.pos = s.pos + 1u64
+            let e = s.parse_expr()?
+            s.expect(Tok.RParen)?
+            .Ok(e)
+        }
+        .Ident(name) => {
+            let saved = s.pos
+            let ty_opt = s.try_parse_type()
+            if ty_opt is .Some(ty) {
+                if s.peek(0u64) == Tok.LParen {
+                    let args = s.parse_args()?
+                    return .Ok(Expr.Construct(ty, move args))
+                }
+            }
+            s.pos = saved + 1u64
+            if s.peek(0u64) == Tok.LParen {
+                let args = s.parse_args()?
+                return .Ok(Expr.Call(name.clone(), move args))
+            }
+            .Ok(Expr.Ident(name.clone()))
+        }
+        _ => .Err("unexpected token in expression: ${osla_tok_debug(s.peek(0u64))}"),
+    }
+}
+
+pub fn OslParser.parse_args(mut s: OslParser) -> Result<Vec<Expr>, str> {
+    s.expect(Tok.LParen)?
+    let args = Vec.new<Expr>()
+    while !(s.peek(0u64) == Tok.RParen || s.peek(0u64) == Tok.Eof) {
+        let e = s.parse_expr()?
+        args.push(move e)
+        if s.peek(0u64) == Tok.Comma {
+            s.pos = s.pos + 1u64
+        } else {
+            break
+        }
+    }
+    s.expect(Tok.RParen)?
+    .Ok(args)
+}

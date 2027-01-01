@@ -1,0 +1,3804 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.dom
+
+// Mesh, point cloud, curves, vertex group and shape key operations for the in-memory DOM engine.
+
+priv fn dm_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dm_valid_attr_name(s: str) -> bool {
+    s.len() > 0u64 && !dm_has_nul(s)
+}
+
+priv fn dm_valid_group_name(s: str) -> bool {
+    s.len() > 0u64 && s.len() < 64u64 && !dm_has_nul(s)
+}
+
+priv fn dm_touch(mut e: NativeEngine) {
+    e.doc.generation = e.doc.generation + 1u64
+    e.doc_gen = e.doc_gen + 1u64
+    e.authored_rev_val = e.authored_rev_val + 1u64
+    e.eval_dirty = true
+}
+
+priv fn dm_str_bytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let b = std.bytes.of_str(s)
+    out.push_bytes(b.view_of())
+    out
+}
+
+priv fn dm_object_idx_by_id(e: NativeEngine, id: u64) -> Result<u64, ShimError> {
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].id == id {
+            return .Ok(i)
+        }
+        i = i + 1u64
+    }
+    .Err(ShimError.missing("object not found"))
+}
+
+priv fn dm_object_idx(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    if h.kind == .Object {
+        return dm_object_idx_by_id(e, h.id)
+    }
+    if h.kind == .Unknown && h.id != 0u64 {
+        return dm_object_idx_by_id(e, h.id)
+    }
+    .Err(ShimError.missing("object not found"))
+}
+
+priv fn dm_mesh_idx_by_id(e: NativeEngine, id: u64) -> Result<u64, ShimError> {
+    let i: u64 = 0u64
+    while i < e.doc.meshes.len() {
+        if e.doc.meshes[i].id == id {
+            return .Ok(i)
+        }
+        i = i + 1u64
+    }
+    .Err(ShimError.missing("mesh not found"))
+}
+
+priv fn dm_pointcloud_idx_by_id(e: NativeEngine, id: u64) -> Result<u64, ShimError> {
+    let i: u64 = 0u64
+    while i < e.doc.pointclouds.len() {
+        if e.doc.pointclouds[i].id == id {
+            return .Ok(i)
+        }
+        i = i + 1u64
+    }
+    .Err(ShimError.missing("point cloud not found"))
+}
+
+priv fn dm_curves_idx_by_id(e: NativeEngine, id: u64) -> Result<u64, ShimError> {
+    let i: u64 = 0u64
+    while i < e.doc.curves.len() {
+        if e.doc.curves[i].id == id {
+            return .Ok(i)
+        }
+        i = i + 1u64
+    }
+    .Err(ShimError.missing("curves not found"))
+}
+
+priv fn dm_mesh_idx(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    if h.kind == .Mesh {
+        return dm_mesh_idx_by_id(e, h.id)
+    }
+    if h.kind == .Object {
+        let oi = dm_object_idx_by_id(e, h.id)?
+        let obj = e.doc.objects[oi].clone()
+        if obj.data_kind != .Mesh {
+            return .Err(ShimError.new(BA_ERR_INVALID_STATE, RNA_INVALID, "Object is not a MESH"))
+        }
+        if obj.data_id == 0u64 {
+            return .Err(ShimError.new(BA_ERR_INVALID_STATE, RNA_INVALID, "Object has no mesh data"))
+        }
+        return dm_mesh_idx_by_id(e, obj.data_id)
+    }
+    .Err(ShimError.value("expected a mesh object or mesh"))
+}
+
+priv fn dm_pointcloud_idx(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    if h.kind == .PointCloud {
+        return dm_pointcloud_idx_by_id(e, h.id)
+    }
+    if h.kind == .Object {
+        let oi = dm_object_idx_by_id(e, h.id)?
+        let obj = e.doc.objects[oi].clone()
+        if obj.data_kind != .PointCloud {
+            return .Err(ShimError.new(BA_ERR_INVALID_STATE, RNA_INVALID, "Object is not a POINTCLOUD"))
+        }
+        if obj.data_id == 0u64 {
+            return .Err(ShimError.new(BA_ERR_INVALID_STATE, RNA_INVALID, "Object has no point cloud data"))
+        }
+        return dm_pointcloud_idx_by_id(e, obj.data_id)
+    }
+    .Err(ShimError.value("expected a point cloud object or point cloud"))
+}
+
+priv fn dm_curves_idx(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    if h.kind == .Curves || h.kind == .Curve {
+        return dm_curves_idx_by_id(e, h.id)
+    }
+    if h.kind == .Object {
+        let oi = dm_object_idx_by_id(e, h.id)?
+        let obj = e.doc.objects[oi].clone()
+        if obj.data_kind != .Curves && obj.data_kind != .Curve {
+            return .Err(ShimError.new(BA_ERR_INVALID_STATE, RNA_INVALID, "Object is not CURVES"))
+        }
+        if obj.data_id == 0u64 {
+            return .Err(ShimError.new(BA_ERR_INVALID_STATE, RNA_INVALID, "Object has no curves data"))
+        }
+        return dm_curves_idx_by_id(e, obj.data_id)
+    }
+    .Err(ShimError.value("expected a curves object or curves"))
+}
+
+priv fn dm_group_context(e: NativeEngine, h: Handle) -> Result<(u64, u64), ShimError> {
+    if h.kind == .Object {
+        let oi = dm_object_idx_by_id(e, h.id)?
+        let obj = e.doc.objects[oi].clone()
+        if obj.data_kind != .Mesh {
+            return .Err(ShimError.invalid("expected a mesh Object"))
+        }
+        let mi = dm_mesh_idx_by_id(e, obj.data_id)?
+        return .Ok((oi, mi))
+    }
+    if h.kind == .Mesh {
+        let mi = dm_mesh_idx_by_id(e, h.id)?
+        let i: u64 = 0u64
+        while i < e.doc.objects.len() {
+            if e.doc.objects[i].data_kind == .Mesh && e.doc.objects[i].data_id == h.id {
+                return .Ok((i, mi))
+            }
+            i = i + 1u64
+        }
+        return .Err(ShimError.invalid("mesh has no object for vertex groups"))
+    }
+    .Err(ShimError.invalid("expected a mesh Object"))
+}
+
+priv fn dm_names_contains(names: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dm_truncate_bytes(s: str, max_len: u64) -> str {
+    if s.len() <= max_len {
+        return s.clone()
+    }
+    let end: u64 = max_len
+    while end > 0u64 && !s.is_char_boundary(end) {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn dm_pad3(n: u64) -> str {
+    if n < 10u64 {
+        "00${n}"
+    } else if n < 100u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+priv fn dm_unique_name_in(base: str, existing: [str], max_len: u64) -> str {
+    let trimmed = dm_truncate_bytes(base, max_len)
+    if !dm_names_contains(existing, trimmed) {
+        return trimmed
+    }
+    let n: u64 = 1u64
+    loop {
+        let suffix = ".${dm_pad3(n)}"
+        let suffix_len = suffix.len()
+        let keep = if max_len > suffix_len { max_len - suffix_len } else { 0u64 }
+        let stem = dm_truncate_bytes(trimmed, keep)
+        let cand = "${stem}${suffix}"
+        if !dm_names_contains(existing, cand) {
+            return cand
+        }
+        n = n + 1u64
+    }
+    trimmed
+}
+
+priv fn dm_domain_count(g: MeshGeometry, domain: MeshAttributeDomain) -> u64 {
+    match domain {
+        .Point => g.positions.len(),
+        .Edge => g.edges.len(),
+        .Face => g.face_count(),
+        .Corner => g.corner_verts.len(),
+    }
+}
+
+priv fn dm_values_len(v: MeshAttributeValues) -> u64 {
+    match v {
+        .Floats { data } => data.len(),
+        .Ints { data } => data.len(),
+        .Bytes { data } => data.len(),
+    }
+}
+
+priv fn dm_values_finite(v: MeshAttributeValues) -> bool {
+    match v {
+        .Floats { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                if !std.f32.is_finite(data[i]) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        },
+        .Ints { data } => true,
+        .Bytes { data } => true,
+    }
+}
+
+priv fn dm_values_floats(v: MeshAttributeValues) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    match v {
+        .Floats { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i])
+                i = i + 1u64
+            }
+        },
+        .Ints { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i].to_f32())
+                i = i + 1u64
+            }
+        },
+        .Bytes { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i].to_f32())
+                i = i + 1u64
+            }
+        },
+    }
+    out
+}
+
+priv fn dm_values_ints(v: MeshAttributeValues) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    match v {
+        .Ints { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i])
+                i = i + 1u64
+            }
+        },
+        .Floats { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i].to_i32())
+                i = i + 1u64
+            }
+        },
+        .Bytes { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i].to_i32())
+                i = i + 1u64
+            }
+        },
+    }
+    out
+}
+
+priv fn dm_values_bools(v: MeshAttributeValues) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    match v {
+        .Ints { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i] != 0i32)
+                i = i + 1u64
+            }
+        },
+        .Floats { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i] != 0.0f32)
+                i = i + 1u64
+            }
+        },
+        .Bytes { data } => {
+            let i: u64 = 0u64
+            while i < data.len() {
+                out.push(data[i] != 0u8)
+                i = i + 1u64
+            }
+        },
+    }
+    out
+}
+
+priv fn dm_face_newell(g: MeshGeometry, face: u64) -> ba_commands.math.Vec3 {
+    let n: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+    if g.face_offsets.len() < face + 2u64 {
+        return n
+    }
+    let start = g.face_offsets[face].to_u64()
+    let end = g.face_offsets[face + 1u64].to_u64()
+    let c: u64 = start
+    while c < end {
+        let va = g.corner_verts[c]
+        let vb = g.corner_verts[if c + 1u64 == end { start } else { c + 1u64 }]
+        if va >= 0i32 && vb >= 0i32 && va.to_u64() < g.positions.len() && vb.to_u64() < g.positions.len() {
+            let pa = ba_commands.math.Vec3.from_f32(g.positions[va.to_u64()])
+            let pb = ba_commands.math.Vec3.from_f32(g.positions[vb.to_u64()])
+            n = n.add(pa.cross(pb))
+        }
+        c = c + 1u64
+    }
+    n
+}
+
+priv fn dm_normal_f32(v: ba_commands.math.Vec3) -> [f32; 3] {
+    let l = v.len()
+    if l > 0.0000001 && std.f64.is_finite(l) {
+        return v.scale(1.0 / l).to_f32()
+    }
+    [0.0f32, 0.0f32, 1.0f32]
+}
+
+priv fn dm_face_normal(g: MeshGeometry, face: u64) -> [f32; 3] {
+    dm_normal_f32(dm_face_newell(g, face))
+}
+
+priv fn dm_face_center(g: MeshGeometry, face: u64) -> [f32; 3] {
+    let acc: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+    if g.face_offsets.len() < face + 2u64 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let start = g.face_offsets[face].to_u64()
+    let end = g.face_offsets[face + 1u64].to_u64()
+    let count = end - start
+    if count == 0u64 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let c: u64 = start
+    while c < end {
+        let v = g.corner_verts[c]
+        if v >= 0i32 && v.to_u64() < g.positions.len() {
+            acc = acc.add(ba_commands.math.Vec3.from_f32(g.positions[v.to_u64()]))
+        }
+        c = c + 1u64
+    }
+    acc.scale(1.0 / count.to_f64()).to_f32()
+}
+
+priv fn dm_face_area(g: MeshGeometry, face: u64) -> f32 {
+    (0.5 * dm_face_newell(g, face).len()).to_f32()
+}
+
+priv fn dm_flatten_positions(ps: [[f32; 3]]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(ps.len() * 3u64)
+    let i: u64 = 0u64
+    while i < ps.len() {
+        let p = ps[i]
+        out.push(p[0])
+        out.push(p[1])
+        out.push(p[2])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dm_flatten_edges(es: [[i32; 2]]) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(es.len() * 2u64)
+    let i: u64 = 0u64
+    while i < es.len() {
+        let e = es[i]
+        out.push(e[0])
+        out.push(e[1])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dm_flatten_uvs(uvs: [[f32; 2]]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(uvs.len() * 2u64)
+    let i: u64 = 0u64
+    while i < uvs.len() {
+        let uv = uvs[i]
+        out.push(uv[0])
+        out.push(uv[1])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dm_flatten_vec3s(ps: [[f32; 3]]) -> Vec<f32> {
+    dm_flatten_positions(ps)
+}
+
+priv fn dm_positions_from_floats(fs: [f32]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(fs.len() / 3u64)
+    let i: u64 = 0u64
+    while i + 2u64 < fs.len() {
+        out.push([fs[i], fs[i + 1u64], fs[i + 2u64]])
+        i = i + 3u64
+    }
+    out
+}
+
+priv fn dm_uvs_from_floats(fs: [f32]) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(fs.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < fs.len() {
+        out.push([fs[i], fs[i + 1u64]])
+        i = i + 2u64
+    }
+    out
+}
+
+priv fn dm_corner_edges(g: MeshGeometry) -> Vec<i32> {
+    let map = std.BTreeMap.new<u64, i32>()
+    let i: u64 = 0u64
+    while i < g.edges.len() {
+        let e = g.edges[i]
+        let a: u64 = if e[0] < e[1] { e[0].to_u64() } else { e[1].to_u64() }
+        let b: u64 = if e[0] < e[1] { e[1].to_u64() } else { e[0].to_u64() }
+        map.insert((a << 32u64) | b, i.to_i32())
+        i = i + 1u64
+    }
+    let out = Vec.with_capacity<i32>(g.corner_verts.len())
+    let fc = g.face_count()
+    let f: u64 = 0u64
+    while f < fc {
+        let start = g.face_offsets[f].to_u64()
+        let end = g.face_offsets[f + 1u64].to_u64()
+        let c: u64 = start
+        while c < end {
+            let va = g.corner_verts[c]
+            let vb = g.corner_verts[if c + 1u64 == end { start } else { c + 1u64 }]
+            let a: u64 = if va < vb { va.to_u64() } else { vb.to_u64() }
+            let b: u64 = if va < vb { vb.to_u64() } else { va.to_u64() }
+            let key = (a << 32u64) | b
+            match map.get_cloned(key) {
+                .Some(idx) => out.push(idx),
+                .None => out.push(-1i32),
+            }
+            c = c + 1u64
+        }
+        f = f + 1u64
+    }
+    out
+}
+
+priv fn dm_attr_values_at(attrs: [MeshAttribute], name: str) -> Option<MeshAttribute> {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            return .Some(attrs[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dm_attrs_upsert(attrs: Vec<MeshAttribute>, attr: MeshAttribute) -> Vec<MeshAttribute> {
+    let out = Vec.with_capacity<MeshAttribute>(attrs.len() + 1u64)
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == attr.name {
+            out.push(attr.clone())
+            found = true
+        } else {
+            out.push(attrs[i].clone())
+        }
+        i = i + 1u64
+    }
+    if !found {
+        out.push(attr.clone())
+    }
+    out
+}
+
+priv fn dm_attrs_remove(attrs: Vec<MeshAttribute>, name: str) -> (Vec<MeshAttribute>, bool) {
+    let out = Vec.with_capacity<MeshAttribute>(attrs.len())
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            removed = true
+        } else {
+            out.push(attrs[i].clone())
+        }
+        i = i + 1u64
+    }
+    (out, removed)
+}
+
+priv fn dm_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if std.text.ends_with(s, suffix) {
+        .Some(s[0u64..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn dm_component_base(name: str) -> Option<str> {
+    let suffixes = [".vector", ".color_srgb", ".color", ".value", ".data", ".uv", ".co"]
+    let i: u64 = 0u64
+    while i < suffixes.len() {
+        let hit = dm_strip_suffix(name, suffixes[i])
+        if hit is .Some(base) {
+            if base.len() > 0u64 {
+                return .Some(base)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dm_attr_collection_candidates(collection: str, attribute: str) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    if collection == "attributes" || collection == "attribute" || collection == "color_attributes" || collection == "color_attribute" {
+        if attribute.len() > 0u64 {
+            out.push(attribute.clone())
+            let base = dm_component_base(attribute)
+            if base is .Some(b) {
+                if b != attribute {
+                    out.push(b)
+                }
+            }
+            return .Some(out)
+        }
+        return .Some(out)
+    }
+    let prefixes = ["attributes.", "attribute.", "color_attributes.", "color_attribute."]
+    let i: u64 = 0u64
+    while i < prefixes.len() {
+        let pref = prefixes[i]
+        if std.text.starts_with(collection, pref) {
+            let rest = collection[pref.len()..].clone()
+            let is_comp = attribute.len() == 0u64 || attribute == "vector" || attribute == "color" || attribute == "color_srgb" || attribute == "value" || attribute == "uv" || attribute == "co" || attribute == "data"
+            if is_comp {
+                if rest.len() > 0u64 {
+                    out.push(rest.clone())
+                }
+            } else {
+                out.push("${rest}.${attribute}")
+            }
+            let base = dm_component_base(rest)
+            if base is .Some(b) {
+                if b != rest && !dm_names_contains(out.view_of(), b) {
+                    out.push(b)
+                }
+            }
+            return .Some(out)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dm_uv_request(collection: str, attribute: str) -> Result<Option<str>, ShimError> {
+    if collection == "uv_layers" || collection == "uv_layer" {
+        let is_comp = attribute == "uv" || attribute == "UV" || attribute == "vector" || attribute == "uvs" || attribute == ""
+        if is_comp {
+            return .Ok(.None)
+        }
+        if attribute == "data" || attribute == "value" {
+            return .Err(ShimError.value("unsupported UV property"))
+        }
+        return .Ok(.Some(attribute.clone()))
+    }
+    let rest_opt: Option<str> = if std.text.starts_with(collection, "uv_layers") {
+        .Some(collection[9u64..].clone())
+    } else if std.text.starts_with(collection, "uv_layer") {
+        .Some(collection[8u64..].clone())
+    } else {
+        .None
+    }
+    let rest = match rest_opt {
+        .Some(r) => r,
+        .None => return .Ok(.None),
+    }
+    if rest.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let first = rest.byte(0u64)
+    if first != 46u8 && first != 58u8 && first != 47u8 && first != 91u8 {
+        return .Ok(.None)
+    }
+    let layer_raw: str = if first == 91u8 && rest.len() >= 2u64 && rest.byte(rest.len() - 1u64) == 93u8 {
+        rest[1u64..rest.len() - 1u64].clone()
+    } else if first == 91u8 {
+        rest[1u64..].clone()
+    } else {
+        rest[1u64..].clone()
+    }
+    let layer = match dm_strip_suffix(layer_raw.clone(), ".uv") {
+        .Some(x) => x,
+        .None => match dm_strip_suffix(layer_raw.clone(), ".data") {
+            .Some(x) => x,
+            .None => layer_raw,
+        },
+    }
+    let is_comp = attribute == "uv" || attribute == "UV" || attribute == "vector" || attribute == "uvs" || attribute == ""
+    if !is_comp {
+        if layer.len() == 0u64 {
+            return .Ok(.Some(attribute.clone()))
+        }
+        return .Err(ShimError.value("unsupported UV property"))
+    }
+    if layer.len() == 0u64 {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(layer))
+    }
+}
+
+priv fn dm_group_request(collection: str, attribute: str) -> Result<Option<str>, ShimError> {
+    let rest: str = if std.text.starts_with(collection, "vertex_groups") {
+        collection[13u64..].clone()
+    } else if std.text.starts_with(collection, "vertex_group") {
+        collection[12u64..].clone()
+    } else {
+        return .Ok(.None)
+    }
+    let group: Option<str> = .None
+    if rest.len() > 0u64 {
+        let first = rest.byte(0u64)
+        if first != 46u8 && first != 58u8 && first != 47u8 && first != 91u8 {
+            return .Ok(.None)
+        }
+        let raw: str = if first == 91u8 && rest.len() >= 2u64 && rest.byte(rest.len() - 1u64) == 93u8 {
+            rest[1u64..rest.len() - 1u64].clone()
+        } else if first == 91u8 {
+            rest[1u64..].clone()
+        } else {
+            rest[1u64..].clone()
+        }
+        let trimmed = match dm_strip_suffix(raw.clone(), ".weights") {
+            .Some(x) => x,
+            .None => match dm_strip_suffix(raw.clone(), ".weight") {
+                .Some(x) => x,
+                .None => raw,
+            },
+        }
+        if trimmed.len() > 0u64 {
+            group = .Some(trimmed)
+        }
+    }
+    let is_w = attribute == "weights" || attribute == "weight" || attribute == "w" || attribute == "value"
+    if !is_w {
+        let base_opt = match dm_strip_suffix(attribute.clone(), ".weights") {
+            .Some(x) => Option.Some(x),
+            .None => dm_strip_suffix(attribute.clone(), ".weight"),
+        }
+        match base_opt {
+            .Some(base) => {
+                if group is .Some(g) {
+                    let gv = match group {
+                        .Some(x) => x,
+                        .None => "",
+                    }
+                    if gv != base {
+                        return .Err(ShimError.value("conflicting vertex group names"))
+                    }
+                } else {
+                    group = .Some(base)
+                }
+            },
+            .None => return .Err(ShimError.value("unsupported vertex group property")),
+        }
+    }
+    match group {
+        .Some(g) => .Ok(.Some(g)),
+        .None => .Err(ShimError.value("missing vertex group name")),
+    }
+}
+
+priv fn dm_modifier_supported(kind: str) -> bool {
+    if kind == "SUBSURF" || kind == "ARRAY" || kind == "BEVEL" || kind == "SOLIDIFY" || kind == "MIRROR" || kind == "SKIN" || kind == "WELD" || kind == "EDGE_SPLIT" || kind == "TRIANGULATE" || kind == "DISPLACE" || kind == "DECIMATE" || kind == "CAST" || kind == "SMOOTH" || kind == "CURVE" || kind == "LATTICE" {
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// MeshGeometry methods
+// ---------------------------------------------------------------------------
+
+pub fn MeshGeometry.rebuild_edges(mut g: MeshGeometry) {
+    let out = Vec.new<[i32; 2]>()
+    g.edges = out
+    let fc = g.face_count()
+    if fc == 0u64 {
+        return
+    }
+    let keys = Vec.new<u64>()
+    let f: u64 = 0u64
+    while f < fc {
+        let start = g.face_offsets[f].to_u64()
+        let end = g.face_offsets[f + 1u64].to_u64()
+        if end >= start + 2u64 {
+            let c: u64 = start
+            while c < end {
+                let va = g.corner_verts[c]
+                let vb = g.corner_verts[if c + 1u64 == end { start } else { c + 1u64 }]
+                if va >= 0i32 && vb >= 0i32 && va.to_u64() < g.positions.len() && vb.to_u64() < g.positions.len() {
+                    let a: u64 = if va < vb { va.to_u64() } else { vb.to_u64() }
+                    let b: u64 = if va < vb { vb.to_u64() } else { va.to_u64() }
+                    keys.push((a << 32u64) | b)
+                }
+                c = c + 1u64
+            }
+        }
+        f = f + 1u64
+    }
+    keys.sort()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if i == 0u64 || keys[i] != keys[i - 1u64] {
+            let k = keys[i]
+            g.edges.push([(k >> 32u64).to_i32(), (k & 0xffffffffu64).to_i32()])
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn MeshGeometry.ensure_edges(mut g: MeshGeometry) {
+    if g.edges.len() == 0u64 {
+        g.rebuild_edges()
+    }
+}
+
+pub fn MeshGeometry.compute_vertex_normals(g: MeshGeometry) -> Vec<[f32; 3]> {
+    let n = g.positions.len()
+    let acc = Vec.filled<ba_commands.math.Vec3>(n, ba_commands.math.Vec3.zero())
+    let fc = g.face_count()
+    let f: u64 = 0u64
+    while f < fc {
+        let fnorm = dm_face_newell(g, f)
+        let start = g.face_offsets[f].to_u64()
+        let end = g.face_offsets[f + 1u64].to_u64()
+        let c: u64 = start
+        while c < end {
+            let v = g.corner_verts[c]
+            if v >= 0i32 && v.to_u64() < n {
+                let vi = v.to_u64()
+                acc[vi] = acc[vi].add(fnorm)
+            }
+            c = c + 1u64
+        }
+        f = f + 1u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let l = acc[i].len()
+        if l > 0.0000001 && std.f64.is_finite(l) {
+            out.push(acc[i].scale(1.0 / l).to_f32())
+        } else {
+            out.push([0.0f32, 0.0f32, 1.0f32])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn MeshGeometry.triangulate(g: MeshGeometry) -> (Vec<[u32; 3]>, Vec<[u32; 3]>, Vec<u32>) {
+    let vout = Vec.new<[u32; 3]>()
+    let cout = Vec.new<[u32; 3]>()
+    let fout = Vec.new<u32>()
+    let fc = g.face_count()
+    let f: u64 = 0u64
+    while f < fc {
+        let start = g.face_offsets[f].to_u64()
+        let end = g.face_offsets[f + 1u64].to_u64()
+        if end >= start + 3u64 {
+            let n = end - start
+            if n == 3u64 {
+                let va = g.corner_verts[start]
+                let vb = g.corner_verts[start + 1u64]
+                let vc = g.corner_verts[start + 2u64]
+                if va >= 0i32 && vb >= 0i32 && vc >= 0i32 && va.to_u64() < g.positions.len() && vb.to_u64() < g.positions.len() && vc.to_u64() < g.positions.len() {
+                    vout.push([va.to_u32(), vb.to_u32(), vc.to_u32()])
+                    cout.push([start.to_u32(), (start + 1u64).to_u32(), (start + 2u64).to_u32()])
+                    fout.push(f.to_u32())
+                }
+            } else {
+                let pts = Vec.with_capacity<ba_commands.math.Vec3>(n)
+                let c: u64 = start
+                while c < end {
+                    let v = g.corner_verts[c]
+                    if v >= 0i32 && v.to_u64() < g.positions.len() {
+                        pts.push(ba_commands.math.Vec3.from_f32(g.positions[v.to_u64()]))
+                    }
+                    c = c + 1u64
+                }
+                if pts.len() == n {
+                    let pv = pts.view_of()
+                    let tris = ba_commands.math.triangulate_polygon_3d(pv)
+                    let t: u64 = 0u64
+                    while t < tris.len() {
+                        let tri = tris[t]
+                        let i0 = tri[0].to_u64()
+                        let i1 = tri[1].to_u64()
+                        let i2 = tri[2].to_u64()
+                        if i0 < n && i1 < n && i2 < n {
+                            let c0 = g.corner_verts[start + i0]
+                            let c1 = g.corner_verts[start + i1]
+                            let c2 = g.corner_verts[start + i2]
+                            if c0 >= 0i32 && c1 >= 0i32 && c2 >= 0i32 {
+                                vout.push([c0.to_u32(), c1.to_u32(), c2.to_u32()])
+                                cout.push([(start + i0).to_u32(), (start + i1).to_u32(), (start + i2).to_u32()])
+                                fout.push(f.to_u32())
+                            }
+                        }
+                        t = t + 1u64
+                    }
+                }
+            }
+        }
+        f = f + 1u64
+    }
+    (vout, cout, fout)
+}
+
+pub fn MeshGeometry.from_triangles(positions: Vec<[f32; 3]>, tris: Vec<[u32; 3]>) -> MeshGeometry {
+    let g = MeshGeometry.empty()
+    g.positions = positions.clone()
+    let offsets = Vec.with_capacity<i32>(tris.len() + 1u64)
+    let corners = Vec.with_capacity<i32>(tris.len() * 3u64)
+    offsets.push(0i32)
+    let i: u64 = 0u64
+    let off: u64 = 0u64
+    while i < tris.len() {
+        let t = tris[i]
+        corners.push(t[0].to_i32())
+        corners.push(t[1].to_i32())
+        corners.push(t[2].to_i32())
+        off = off + 3u64
+        offsets.push(off.to_i32())
+        i = i + 1u64
+    }
+    g.face_offsets = offsets
+    g.corner_verts = corners
+    g.rebuild_edges()
+    g
+}
+
+pub fn MeshGeometry.make_cube(size: f32) -> MeshGeometry {
+    let h: f32 = size * 0.5f32
+    let g = MeshGeometry.empty()
+    g.positions.push([-h, -h, -h])
+    g.positions.push([h, -h, -h])
+    g.positions.push([h, h, -h])
+    g.positions.push([-h, h, -h])
+    g.positions.push([-h, -h, h])
+    g.positions.push([h, -h, h])
+    g.positions.push([h, h, h])
+    g.positions.push([-h, h, h])
+    g.face_offsets.push(0i32)
+    g.face_offsets.push(4i32)
+    g.face_offsets.push(8i32)
+    g.face_offsets.push(12i32)
+    g.face_offsets.push(16i32)
+    g.face_offsets.push(20i32)
+    g.face_offsets.push(24i32)
+    let corners = [4i32, 5i32, 6i32, 7i32, 0i32, 3i32, 2i32, 1i32, 1i32, 2i32, 6i32, 5i32, 0i32, 4i32, 7i32, 3i32, 3i32, 7i32, 6i32, 2i32, 0i32, 1i32, 5i32, 4i32]
+    let ci: u64 = 0u64
+    while ci < corners.len() {
+        g.corner_verts.push(corners[ci])
+        ci = ci + 1u64
+    }
+    let uv_quad = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]]
+    let f: u64 = 0u64
+    while f < 6u64 {
+        let k: u64 = 0u64
+        while k < 4u64 {
+            g.uvs.push(uv_quad[k])
+            k = k + 1u64
+        }
+        g.material_indices.push(0i32)
+        g.sharp_face.push(true)
+        f = f + 1u64
+    }
+    g.rebuild_edges()
+    let se = Vec.filled<bool>(g.edges.len(), false)
+    g.sharp_edge = se
+    g
+}
+
+pub fn MeshGeometry.make_plane(size: f32) -> MeshGeometry {
+    let h: f32 = size * 0.5f32
+    let g = MeshGeometry.empty()
+    g.positions.push([-h, -h, 0.0f32])
+    g.positions.push([h, -h, 0.0f32])
+    g.positions.push([h, h, 0.0f32])
+    g.positions.push([-h, h, 0.0f32])
+    g.face_offsets.push(0i32)
+    g.face_offsets.push(4i32)
+    g.corner_verts.push(0i32)
+    g.corner_verts.push(1i32)
+    g.corner_verts.push(2i32)
+    g.corner_verts.push(3i32)
+    g.uvs.push([0.0f32, 0.0f32])
+    g.uvs.push([1.0f32, 0.0f32])
+    g.uvs.push([1.0f32, 1.0f32])
+    g.uvs.push([0.0f32, 1.0f32])
+    g.material_indices.push(0i32)
+    g.sharp_face.push(true)
+    g.rebuild_edges()
+    let se = Vec.filled<bool>(g.edges.len(), false)
+    g.sharp_edge = se
+    g
+}
+
+pub fn MeshGeometry.make_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshGeometry {
+    let g = MeshGeometry.empty()
+    let seg: u64 = segments.to_u64()
+    if seg < 3u64 {
+        seg = 3u64
+    }
+    let rg: u64 = rings.to_u64()
+    if rg < 2u64 {
+        rg = 2u64
+    }
+    let r: f64 = radius.to_f64()
+    g.positions.push([0.0f32, 0.0f32, radius])
+    let i: u64 = 1u64
+    while i < rg {
+        let phi: f64 = std.f64.PI * i.to_f64() / rg.to_f64()
+        let sp = std.f64.sin(phi)
+        let cp = std.f64.cos(phi)
+        let j: u64 = 0u64
+        while j < seg {
+            let theta: f64 = 2.0 * std.f64.PI * j.to_f64() / seg.to_f64()
+            let x: f64 = r * sp * std.f64.cos(theta)
+            let y: f64 = r * sp * std.f64.sin(theta)
+            let z: f64 = r * cp
+            g.positions.push([x.to_f32(), y.to_f32(), z.to_f32()])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let bottom_idx = g.positions.len()
+    g.positions.push([0.0f32, 0.0f32, -radius])
+    g.face_offsets.push(0i32)
+    let corner_offset: u64 = 0u64
+    // Top cap
+    let j: u64 = 0u64
+    while j < seg {
+        let a = 1u64 + j
+        let b = 1u64 + (j + 1u64) % seg
+        g.corner_verts.push(0i32)
+        g.corner_verts.push(a.to_i32())
+        g.corner_verts.push(b.to_i32())
+        let u0: f32 = ((j.to_f64() + 0.5) / seg.to_f64()).to_f32()
+        let ua: f32 = (j.to_f64() / seg.to_f64()).to_f32()
+        let ub: f32 = ((j + 1u64).to_f64() / seg.to_f64()).to_f32()
+        let v1: f32 = (1.0 - 1.0 / rg.to_f64()).to_f32()
+        g.uvs.push([u0, 1.0f32])
+        g.uvs.push([ua, v1])
+        g.uvs.push([ub, v1])
+        corner_offset = corner_offset + 3u64
+        g.face_offsets.push(corner_offset.to_i32())
+        g.material_indices.push(0i32)
+        g.sharp_face.push(false)
+        j = j + 1u64
+    }
+    // Middle bands
+    let i2: u64 = 1u64
+    while i2 + 1u64 < rg {
+        let ring_a: u64 = 1u64 + (i2 - 1u64) * seg
+        let ring_b: u64 = 1u64 + i2 * seg
+        let va: f32 = (1.0 - i2.to_f64() / rg.to_f64()).to_f32()
+        let vb: f32 = (1.0 - (i2 + 1u64).to_f64() / rg.to_f64()).to_f32()
+        let j2: u64 = 0u64
+        while j2 < seg {
+            let jn = (j2 + 1u64) % seg
+            let aj = ring_a + j2
+            let bj = ring_b + j2
+            let bjn = ring_b + jn
+            let ajn = ring_a + jn
+            g.corner_verts.push(aj.to_i32())
+            g.corner_verts.push(bj.to_i32())
+            g.corner_verts.push(bjn.to_i32())
+            g.corner_verts.push(ajn.to_i32())
+            let ua: f32 = (j2.to_f64() / seg.to_f64()).to_f32()
+            let ub: f32 = ((j2 + 1u64).to_f64() / seg.to_f64()).to_f32()
+            g.uvs.push([ua, va])
+            g.uvs.push([ua, vb])
+            g.uvs.push([ub, vb])
+            g.uvs.push([ub, va])
+            corner_offset = corner_offset + 4u64
+            g.face_offsets.push(corner_offset.to_i32())
+            g.material_indices.push(0i32)
+            g.sharp_face.push(false)
+            j2 = j2 + 1u64
+        }
+        i2 = i2 + 1u64
+    }
+    // Bottom cap
+    let ring_last: u64 = 1u64 + (rg - 2u64) * seg
+    let v_last: f32 = (1.0 / rg.to_f64()).to_f32()
+    let j3: u64 = 0u64
+    while j3 < seg {
+        let a = ring_last + j3
+        let b = ring_last + (j3 + 1u64) % seg
+        g.corner_verts.push(a.to_i32())
+        g.corner_verts.push(bottom_idx.to_i32())
+        g.corner_verts.push(b.to_i32())
+        let ua: f32 = (j3.to_f64() / seg.to_f64()).to_f32()
+        let ub: f32 = ((j3 + 1u64).to_f64() / seg.to_f64()).to_f32()
+        let u0: f32 = ((j3.to_f64() + 0.5) / seg.to_f64()).to_f32()
+        g.uvs.push([ua, v_last])
+        g.uvs.push([u0, 0.0f32])
+        g.uvs.push([ub, v_last])
+        corner_offset = corner_offset + 3u64
+        g.face_offsets.push(corner_offset.to_i32())
+        g.material_indices.push(0i32)
+        g.sharp_face.push(false)
+        j3 = j3 + 1u64
+    }
+    g.rebuild_edges()
+    g.sharp_edge = Vec.filled<bool>(g.edges.len(), false)
+    g
+}
+
+pub fn MeshGeometry.bounds(g: MeshGeometry) -> ba_commands.math.Aabb {
+    let b = ba_commands.math.Aabb.empty()
+    let i: u64 = 0u64
+    while i < g.positions.len() {
+        b = ba_commands.math.Aabb.expand(b, ba_commands.math.Vec3.from_f32(g.positions[i]))
+        i = i + 1u64
+    }
+    b
+}
+
+pub fn MeshGeometry.validate(g: MeshGeometry) -> Result<(), str> {
+    let n = g.positions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p = g.positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err("non-finite vertex position")
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < g.uvs.len() {
+        let uv = g.uvs[i]
+        if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+            return .Err("non-finite uv")
+        }
+        i = i + 1u64
+    }
+    let edge_keys = Vec.with_capacity<u64>(g.edges.len())
+    i = 0u64
+    while i < g.edges.len() {
+        let e = g.edges[i]
+        if e[0] < 0i32 || e[1] < 0i32 || e[0].to_u64() >= n || e[1].to_u64() >= n {
+            return .Err("edge vertex index out of range")
+        }
+        let a: u64 = if e[0] < e[1] { e[0].to_u64() } else { e[1].to_u64() }
+        let b: u64 = if e[0] < e[1] { e[1].to_u64() } else { e[0].to_u64() }
+        let key = (a << 32u64) | b
+        let k: u64 = 0u64
+        while k < edge_keys.len() {
+            if edge_keys[k] == key {
+                return .Err("duplicate edge")
+            }
+            k = k + 1u64
+        }
+        edge_keys.push(key)
+        i = i + 1u64
+    }
+    let corner_count = g.corner_verts.len()
+    let face_count: u64 = if g.face_offsets.len() == 0u64 {
+        if corner_count != 0u64 {
+            return .Err("missing face offsets")
+        }
+        0u64
+    } else {
+        if g.face_offsets[0] != 0i32 {
+            return .Err("invalid face offsets")
+        }
+        let last = g.face_offsets[g.face_offsets.len() - 1u64]
+        if last < 0i32 || last.to_u64() != corner_count {
+            return .Err("invalid face offsets")
+        }
+        let f: u64 = 0u64
+        while f + 1u64 < g.face_offsets.len() {
+            let a = g.face_offsets[f]
+            let b = g.face_offsets[f + 1u64]
+            if a < 0i32 || b < 0i32 || b < a || b - a < 3i32 {
+                return .Err("invalid face offset span")
+            }
+            f = f + 1u64
+        }
+        g.face_offsets.len() - 1u64
+    }
+    if g.material_indices.len() != 0u64 && g.material_indices.len() != face_count {
+        return .Err("material index count does not match faces")
+    }
+    i = 0u64
+    while i < g.material_indices.len() {
+        if g.material_indices[i] < 0i32 {
+            return .Err("material slot index out of range")
+        }
+        i = i + 1u64
+    }
+    if g.sharp_face.len() != 0u64 && g.sharp_face.len() != face_count {
+        return .Err("sharp face count does not match faces")
+    }
+    if g.sharp_edge.len() != 0u64 && g.sharp_edge.len() != g.edges.len() {
+        return .Err("sharp edge count does not match edges")
+    }
+    if g.uvs.len() != 0u64 && g.uvs.len() != corner_count {
+        return .Err("uv count does not match corner count")
+    }
+    if g.corner_normals.len() != 0u64 && g.corner_normals.len() != corner_count {
+        return .Err("corner normal count does not match corners")
+    }
+    if g.point_normals.len() != 0u64 && g.point_normals.len() != n {
+        return .Err("point normal count does not match vertices")
+    }
+    i = 0u64
+    while i < corner_count {
+        let v = g.corner_verts[i]
+        if v < 0i32 || v.to_u64() >= n {
+            return .Err("corner vertex index out of range")
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// NativeEngine resolution and mesh data
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.resolve_mesh_idx(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    dm_mesh_idx(e, h)
+}
+
+pub fn NativeEngine.resolve_pointcloud_idx(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    dm_pointcloud_idx(e, h)
+}
+
+pub fn NativeEngine.resolve_curves_idx(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    dm_curves_idx(e, h)
+}
+
+pub fn mesh_data(e: NativeEngine, h: Handle) -> Result<MeshData, ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    .Ok(e.doc.meshes[mi].clone())
+}
+
+pub fn set_mesh_data(mut e: NativeEngine, h: Handle, move md: MeshData) -> Result<(), ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    let layers = md.uv_layers.clone()
+    let old_geom = md.geom.clone()
+    let synced = dm_sync_active_uv(layers, old_geom)
+    md.geom = synced
+    e.doc.meshes[mi] = md
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn mesh_geometry(e: NativeEngine, h: Handle) -> Result<MeshGeometry, ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    let g = e.doc.meshes[mi].geom.clone()
+    g.ensure_edges()
+    .Ok(g)
+}
+
+priv fn dm_preserve_uv_layers(layers: [UvLayer], g: MeshGeometry, drop_all: bool) -> Vec<UvLayer> {
+    let out = Vec.new<UvLayer>()
+    if drop_all {
+        return out
+    }
+    let cc = g.corner_verts.len()
+    let i: u64 = 0u64
+    while i < layers.len() {
+        if layers[i].uvs.len() == cc {
+            out.push(layers[i].clone())
+        }
+        i = i + 1u64
+    }
+    if g.uvs.len() == cc && cc >= 0u64 {
+        let active_ok: bool = false
+        let k: u64 = 0u64
+        while k < out.len() {
+            if out[k].active && out[k].uvs.len() == cc {
+                out[k].uvs = g.uvs.clone()
+                out[k].active = true
+                out[k].active_render = true
+                active_ok = true
+                break
+            }
+            k = k + 1u64
+        }
+        if !active_ok {
+            let k1: u64 = 0u64
+            while k1 < out.len() {
+                if out[k1].name == "UVMap" && out[k1].uvs.len() == cc {
+                    out[k1].uvs = g.uvs.clone()
+                    out[k1].active = true
+                    out[k1].active_render = true
+                    active_ok = true
+                    break
+                }
+                k1 = k1 + 1u64
+            }
+        }
+        if !active_ok {
+            let layer = UvLayer.new("UVMap")
+            layer.uvs = g.uvs.clone()
+            layer.active = true
+            layer.active_render = true
+            let k2: u64 = 0u64
+            while k2 < out.len() {
+                out[k2].active = false
+                k2 = k2 + 1u64
+            }
+            out.push(layer)
+        }
+    }
+    out
+}
+
+priv fn dm_sync_active_uv(layers: Vec<UvLayer>, g: MeshGeometry) -> MeshGeometry {
+    // If geometry carries no uvs, inherit the active layer.
+    let result = g.clone()
+    if result.uvs.len() == 0u64 && result.corner_verts.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < layers.len() {
+            if layers[i].active && layers[i].uvs.len() == result.corner_verts.len() {
+                result.uvs = layers[i].uvs.clone()
+                return result
+            }
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < layers.len() {
+            if layers[i].uvs.len() == result.corner_verts.len() {
+                result.uvs = layers[i].uvs.clone()
+                return result
+            }
+            i = i + 1u64
+        }
+    }
+    result
+}
+
+pub fn mesh_replace(mut e: NativeEngine, h: Handle, geom: MeshGeometry) -> Result<(), ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    let g = geom.clone()
+    g.ensure_edges()
+    match MeshGeometry.validate(g) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(ShimError.value(msg)),
+    }
+    let old = e.doc.meshes[mi].clone()
+    // preserve materials; check material indices against slots
+    if old.materials.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < g.material_indices.len() {
+            if g.material_indices[i].to_u64() >= old.materials.len() {
+                return .Err(ShimError.range("material slot index out of range"))
+            }
+            i = i + 1u64
+        }
+    }
+    let layers = dm_preserve_uv_layers(old.uv_layers.view_of(), g, false)
+    let newg = dm_sync_active_uv(layers.clone(), g)
+    newg.ensure_edges()
+    let kept_attrs = Vec.new<MeshAttribute>()
+    let verts = newg.positions.len()
+    let edges = newg.edges.len()
+    let faces = newg.face_count()
+    let corners = newg.corner_verts.len()
+    let ai: u64 = 0u64
+    while ai < old.attributes.len() {
+        let a = old.attributes[ai].clone()
+        let count: u64 = match a.domain {
+            .Point => verts,
+            .Edge => edges,
+            .Face => faces,
+            .Corner => corners,
+        }
+        let w = a.data_type.width()
+        if count * w == dm_values_len(a.values) || dm_values_len(a.values) == count {
+            kept_attrs.push(a)
+        }
+        ai = ai + 1u64
+    }
+    let kept_keys = Vec.new<ShapeKey>()
+    let ki: u64 = 0u64
+    while ki < old.shape_keys.len() {
+        if old.shape_keys[ki].positions.len() == verts {
+            kept_keys.push(old.shape_keys[ki].clone())
+        }
+        ki = ki + 1u64
+    }
+    e.doc.meshes[mi].geom = newg
+    e.doc.meshes[mi].uv_layers = layers
+    e.doc.meshes[mi].attributes = kept_attrs
+    e.doc.meshes[mi].shape_keys = kept_keys
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn mesh_replace_dropping_attrs(mut e: NativeEngine, h: Handle, geom: MeshGeometry) -> Result<(), ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    let g = geom.clone()
+    g.ensure_edges()
+    match MeshGeometry.validate(g) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(ShimError.value(msg)),
+    }
+    let old = e.doc.meshes[mi].clone()
+    if old.materials.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < g.material_indices.len() {
+            if g.material_indices[i].to_u64() >= old.materials.len() {
+                return .Err(ShimError.range("material slot index out of range"))
+            }
+            i = i + 1u64
+        }
+    }
+    let empty_layers = Vec.new<UvLayer>()
+    let newg = g
+    e.doc.meshes[mi].geom = newg
+    e.doc.meshes[mi].uv_layers = empty_layers
+    e.doc.meshes[mi].attributes = Vec.new<MeshAttribute>()
+    e.doc.meshes[mi].shape_keys = Vec.new<ShapeKey>()
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn mesh_set_smooth(mut e: NativeEngine, obj: str, smooth: bool) -> Result<(), ShimError> {
+    let oi: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].name == obj {
+            oi = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .Err(ShimError.missing("object not found"))
+    }
+    if e.doc.objects[oi].data_kind != .Mesh {
+        return .Err(ShimError.invalid("expected a mesh object"))
+    }
+    let mi = dm_mesh_idx_by_id(e, e.doc.objects[oi].data_id)?
+    let fc = e.doc.meshes[mi].geom.face_count()
+    let flags = Vec.filled<bool>(fc, !smooth)
+    e.doc.meshes[mi].geom.sharp_face = flags.clone()
+    // keep stored sharp_face attribute compatible when present
+    let attrs = e.doc.meshes[mi].attributes.clone()
+    let idx: u64 = 0u64
+    let has_attr: bool = false
+    while idx < attrs.len() {
+        if attrs[idx].name == "sharp_face" {
+            has_attr = true
+            break
+        }
+        idx = idx + 1u64
+    }
+    if has_attr {
+        let ints = Vec.with_capacity<i32>(fc)
+        let k: u64 = 0u64
+        while k < fc {
+            if flags[k] { ints.push(1i32) } else { ints.push(0i32) }
+            k = k + 1u64
+        }
+        let attr = MeshAttribute.new("sharp_face", .Face, .Bool, .Ints { data: ints })
+        let old_attrs = e.doc.meshes[mi].attributes.clone()
+        e.doc.meshes[mi].attributes = dm_attrs_upsert(old_attrs, attr)
+    }
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn mesh_upload(mut e: NativeEngine, obj_name: str, verts_xyz: [f32], face_verts: [i32], face_sizes: [i32], smooth: bool) -> Result<(), ShimError> {
+    if verts_xyz.len() % 3u64 != 0u64 {
+        return .Err(ShimError.value("verts_xyz length must be a multiple of 3"))
+    }
+    let vc = verts_xyz.len() / 3u64
+    let corners: u64 = 0u64
+    let si: u64 = 0u64
+    while si < face_sizes.len() {
+        if face_sizes[si] < 3i32 {
+            return .Err(ShimError.value("face_sizes must be at least 3 each"))
+        }
+        corners = corners + face_sizes[si].to_u64()
+        si = si + 1u64
+    }
+    if corners != face_verts.len() {
+        return .Err(ShimError.value("face_sizes must sum to face_vertices' length"))
+    }
+    let fi: u64 = 0u64
+    while fi < face_verts.len() {
+        if face_verts[fi] < 0i32 || face_verts[fi].to_u64() >= vc {
+            return .Err(ShimError.value("face_vertices holds an index outside positions"))
+        }
+        fi = fi + 1u64
+    }
+    let xi: u64 = 0u64
+    while xi < verts_xyz.len() {
+        if !std.f32.is_finite(verts_xyz[xi]) {
+            return .Err(ShimError.value("non-finite vertex position"))
+        }
+        xi = xi + 1u64
+    }
+    let g = MeshGeometry.empty()
+    g.positions = dm_positions_from_floats(verts_xyz)
+    let offsets = Vec.with_capacity<i32>(face_sizes.len() + 1u64)
+    if face_sizes.len() > 0u64 {
+        offsets.push(0i32)
+        let off: i32 = 0i32
+        let i: u64 = 0u64
+        while i < face_sizes.len() {
+            off = off + face_sizes[i]
+            offsets.push(off)
+            i = i + 1u64
+        }
+    }
+    g.face_offsets = offsets
+    let cverts = Vec.with_capacity<i32>(face_verts.len())
+    let i2: u64 = 0u64
+    while i2 < face_verts.len() {
+        cverts.push(face_verts[i2])
+        i2 = i2 + 1u64
+    }
+    g.corner_verts = cverts
+    let fc = g.face_count()
+    if fc > 0u64 {
+        g.sharp_face = Vec.filled<bool>(fc, !smooth)
+    }
+    g.rebuild_edges()
+    if g.edges.len() > 0u64 && g.sharp_edge.len() == 0u64 {
+        g.sharp_edge = Vec.filled<bool>(g.edges.len(), false)
+    }
+    match MeshGeometry.validate(g) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(ShimError.value(msg)),
+    }
+    // existing object by name?
+    let found_oi: Option<u64> = .None
+    let oi: u64 = 0u64
+    while oi < e.doc.objects.len() {
+        if e.doc.objects[oi].name == obj_name {
+            found_oi = .Some(oi)
+            break
+        }
+        oi = oi + 1u64
+    }
+    if found_oi is .Some(oi_found) {
+        let obj = e.doc.objects[oi_found].clone()
+        if obj.data_kind != .Mesh {
+            return .Err(dm_invalid_mesh_object())
+        }
+        let hnd = Handle { id: obj.id, kind: .Object, generation: e.doc.generation, owner_id: 0u64 }
+        return mesh_replace(mut e, hnd, g)
+    }
+    // create mesh and object
+    let mesh_names = Vec.new<str>()
+    let mi2: u64 = 0u64
+    while mi2 < e.doc.meshes.len() {
+        mesh_names.push(e.doc.meshes[mi2].name.clone())
+        mi2 = mi2 + 1u64
+    }
+    let mesh_name = dm_unique_name_in(obj_name, mesh_names.view_of(), 63u64)
+    let obj_names = Vec.new<str>()
+    let oj: u64 = 0u64
+    while oj < e.doc.objects.len() {
+        obj_names.push(e.doc.objects[oj].name.clone())
+        oj = oj + 1u64
+    }
+    let object_name = dm_unique_name_in(obj_name, obj_names.view_of(), 63u64)
+    let mesh_id = e.doc.next_id
+    e.doc.next_id = mesh_id + 1u64
+    let obj_id = e.doc.next_id
+    e.doc.next_id = obj_id + 1u64
+    let md = MeshData.new(mesh_id, mesh_name)
+    md.geom = g
+    let layers2 = Vec.new<UvLayer>()
+    if md.geom.uvs.len() == md.geom.corner_verts.len() && md.geom.uvs.len() > 0u64 {
+        let layer = UvLayer.new("UVMap")
+        layer.uvs = md.geom.uvs.clone()
+        layer.active = true
+        layer.active_render = true
+        layers2.push(layer)
+    }
+    md.uv_layers = layers2
+    e.doc.meshes.push(md)
+    let ob = ObjectData.new(obj_id, object_name, "MESH")
+    ob.data_id = mesh_id
+    ob.data_kind = .Mesh
+    e.doc.objects.push(ob)
+    dm_touch(mut e)
+    .Ok(())
+}
+
+priv fn dm_invalid_mesh_object() -> ShimError {
+    ShimError.new(BA_ERR_INVALID_STATE, RNA_INVALID, "Object is not a MESH")
+}
+
+pub fn mesh_stack_decline(e: NativeEngine, object: Handle) -> Result<Option<StackDecline>, ShimError> {
+    let oi = dm_object_idx(e, object)?
+    let obj = e.doc.objects[oi].clone()
+    if obj.data_kind != .Mesh && obj.obj_type != "MESH" {
+        return .Err(ShimError.invalid("expected a mesh object"))
+    }
+    if obj.hide_viewport && obj.hide_render {
+        return .Ok(.Some(.Disabled))
+    }
+    let active = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < obj.modifiers.len() {
+        let m = obj.modifiers[i].clone()
+        if m.show_render && m.kind != "COLLISION" {
+            active.push(i)
+        }
+        i = i + 1u64
+    }
+    if active.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let k: u64 = 0u64
+    while k < active.len() {
+        let mi = active[k]
+        let m = obj.modifiers[mi].clone()
+        if !dm_modifier_supported(m.kind.clone()) {
+            let decline = StackDecline.Modifier { name: m.name.clone(), kind: m.kind.clone(), index: mi }
+            return .Ok(.Some(decline))
+        }
+        k = k + 1u64
+    }
+    .Ok(.None)
+}
+pub fn foreach_get_floats(e: NativeEngine, h: Handle, collection: str, attribute: str, width: u64) -> Result<Vec<f32>, ShimError> {
+    if width == 0u64 {
+        return .Err(ShimError.value("buffer width must be positive"))
+    }
+    let mi = dm_mesh_idx(e, h)?
+    let mesh = e.doc.meshes[mi].clone()
+    let g = mesh.geom.clone()
+    // UV requests
+    let uv_req = dm_uv_request(collection, attribute)?
+    // We cannot distinguish None layer vs no request; re-detect whether collection is a uv collection.
+    let is_uv_coll = collection == "uv_layers" || collection == "uv_layer" || std.text.starts_with(collection, "uv_layers.") || std.text.starts_with(collection, "uv_layers[") || std.text.starts_with(collection, "uv_layer.") || std.text.starts_with(collection, "uv_layer[")
+    if is_uv_coll {
+        if width != 2u64 {
+            return .Err(ShimError.value("UV buffers have width 2"))
+        }
+        let layer_opt: Option<str> = match uv_req {
+            .Some(name) => .Some(name),
+            .None => .None,
+        }
+        match layer_opt {
+            .Some(name) => {
+                let li: u64 = 0u64
+                while li < mesh.uv_layers.len() {
+                    if mesh.uv_layers[li].name == name {
+                        let uvs = dm_flatten_uvs(mesh.uv_layers[li].uvs.view_of())
+                        return .Ok(uvs)
+                    }
+                    li = li + 1u64
+                }
+                if name == "UVMap" && g.uvs.len() > 0u64 {
+                    return .Ok(dm_flatten_uvs(g.uvs.view_of()))
+                }
+                return .Err(ShimError.missing("UV layer not found"))
+            },
+            .None => {
+                let li: u64 = 0u64
+                while li < mesh.uv_layers.len() {
+                    if mesh.uv_layers[li].active {
+                        return .Ok(dm_flatten_uvs(mesh.uv_layers[li].uvs.view_of()))
+                    }
+                    li = li + 1u64
+                }
+                if mesh.uv_layers.len() > 0u64 {
+                    return .Ok(dm_flatten_uvs(mesh.uv_layers[0u64].uvs.view_of()))
+                }
+                if g.uvs.len() > 0u64 {
+                    return .Ok(dm_flatten_uvs(g.uvs.view_of()))
+                }
+                return .Err(ShimError.missing("no UV layer"))
+            },
+        }
+    }
+    let grp_opt = dm_group_request(collection, attribute)?
+    if grp_opt is .Some(group) {
+        if width != 1u64 {
+            return .Err(ShimError.value("vertex group weights have width 1"))
+        }
+        let verts = g.positions.len()
+        return vertex_group_weights(e, h, group, verts)
+    }
+    let coll: str = collection.clone()
+    if collection == "verts" { coll = "vertices" }
+    else if collection == "corners" { coll = "loops" }
+    else if collection == "faces" { coll = "polygons" }
+    else if collection == "face_vertices" { coll = "loops" }
+    else if collection == "face_sizes" { coll = "polygons" }
+    let attr: str = attribute.clone()
+    if coll == "loops" && attribute == "face_vertices" { attr = "vertex_index" }
+    if coll == "polygons" && (attribute == "face_sizes" || attribute == "face_size") { attr = "loop_total" }
+    let cand_opt = dm_attr_collection_candidates(collection, attribute)
+    if cand_opt is .Some(cands) {
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            match dm_attr_values_at(mesh.attributes.view_of(), cands[ci]) {
+                .Some(a) => {
+                    if a.data_type.width() != width {
+                        return .Err(ShimError.value("attribute width mismatch"))
+                    }
+                    let fl = dm_values_floats(a.values)
+                    return .Ok(fl)
+                },
+                .None => {},
+            }
+            ci = ci + 1u64
+        }
+        // builtins via mesh_attribute_get
+        ci = 0u64
+        while ci < cands.len() {
+            match mesh_attribute_get(e, h, cands[ci])? {
+                .Some(a) => {
+                    if a.data_type.width() != width {
+                        return .Err(ShimError.value("attribute width mismatch"))
+                    }
+                    return .Ok(dm_values_floats(a.values))
+                },
+                .None => {},
+            }
+            ci = ci + 1u64
+        }
+        return .Err(ShimError.missing("attribute not found"))
+    }
+    if coll == "vertices" || coll == "vertex" || coll == "vertex_normals" || coll == "normals" {
+        if attr == "co" || attr == "position" || attr == "undeformed_co" {
+            if width != 3u64 {
+                return .Err(ShimError.value("vertex coordinates have width 3"))
+            }
+            return .Ok(dm_flatten_positions(g.positions.view_of()))
+        }
+        if attr == "normal" || attr == "vector" {
+            if width != 3u64 {
+                return .Err(ShimError.value("normals have width 3"))
+            }
+            if g.point_normals.len() == g.positions.len() && g.point_normals.len() > 0u64 {
+                return .Ok(dm_flatten_vec3s(g.point_normals.view_of()))
+            }
+            let ns = g.compute_vertex_normals()
+            return .Ok(dm_flatten_vec3s(ns.view_of()))
+        }
+        return .Err(ShimError.value("unsupported vertex property"))
+    }
+    if coll == "polygons" || coll == "polygon" {
+        if attr == "normal" {
+            if width != 3u64 {
+                return .Err(ShimError.value("polygon normals have width 3"))
+            }
+            let out = Vec.new<f32>()
+            let fc = g.face_count()
+            let f: u64 = 0u64
+            while f < fc {
+                let n = dm_face_normal(g, f)
+                out.push(n[0])
+                out.push(n[1])
+                out.push(n[2])
+                f = f + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "center" {
+            if width != 3u64 {
+                return .Err(ShimError.value("polygon centers have width 3"))
+            }
+            let out = Vec.new<f32>()
+            let fc = g.face_count()
+            let f: u64 = 0u64
+            while f < fc {
+                let c = dm_face_center(g, f)
+                out.push(c[0])
+                out.push(c[1])
+                out.push(c[2])
+                f = f + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "area" {
+            if width != 1u64 {
+                return .Err(ShimError.value("polygon areas have width 1"))
+            }
+            let out = Vec.new<f32>()
+            let fc = g.face_count()
+            let f: u64 = 0u64
+            while f < fc {
+                out.push(dm_face_area(g, f))
+                f = f + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    if coll == "edges" || coll == "edge" {
+        if attr == "crease" || attr == "bevel_weight" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge property has width 1"))
+            }
+            let aname: str = if attr == "crease" { "crease_edge" } else { "bevel_weight_edge" }
+            match dm_attr_values_at(mesh.attributes.view_of(), aname) {
+                .Some(a) => return .Ok(dm_values_floats(a.values)),
+                .None => {
+                    return .Ok(Vec.filled<f32>(g.edges.len(), 0.0f32))
+                },
+            }
+        }
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    if coll == "loop_triangles" || coll == "loop_triangle" {
+        let (vt, ct, ft) = g.triangulate()
+        if attr == "normal" {
+            if width != 3u64 {
+                return .Err(ShimError.value("loop triangle normals have width 3"))
+            }
+            let out = Vec.new<f32>()
+            let i: u64 = 0u64
+            while i < vt.len() {
+                let tri = vt[i]
+                let pa = ba_commands.math.Vec3.from_f32(g.positions[tri[0].to_u64()])
+                let pb = ba_commands.math.Vec3.from_f32(g.positions[tri[1].to_u64()])
+                let pc = ba_commands.math.Vec3.from_f32(g.positions[tri[2].to_u64()])
+                let n = dm_normal_f32(pb.sub(pa).cross(pc.sub(pa)))
+                out.push(n[0])
+                out.push(n[1])
+                out.push(n[2])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "area" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle areas have width 1"))
+            }
+            let out = Vec.new<f32>()
+            let i: u64 = 0u64
+            while i < vt.len() {
+                let tri = vt[i]
+                let pa = ba_commands.math.Vec3.from_f32(g.positions[tri[0].to_u64()])
+                let pb = ba_commands.math.Vec3.from_f32(g.positions[tri[1].to_u64()])
+                let pc = ba_commands.math.Vec3.from_f32(g.positions[tri[2].to_u64()])
+                let area = (0.5 * pb.sub(pa).cross(pc.sub(pa)).len()).to_f32()
+                out.push(area)
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    if coll == "loops" || coll == "loop" {
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    .Err(ShimError.unsupported("unsupported mesh collection"))
+}
+
+pub fn foreach_get_ints(e: NativeEngine, h: Handle, collection: str, attribute: str, width: u64) -> Result<Vec<i32>, ShimError> {
+    if width == 0u64 {
+        return .Err(ShimError.value("buffer width must be positive"))
+    }
+    let mi = dm_mesh_idx(e, h)?
+    let mesh = e.doc.meshes[mi].clone()
+    let g = mesh.geom.clone()
+    let is_uv_coll = collection == "uv_layers" || collection == "uv_layer" || std.text.starts_with(collection, "uv_layers.") || std.text.starts_with(collection, "uv_layers[") || std.text.starts_with(collection, "uv_layer.") || std.text.starts_with(collection, "uv_layer[")
+    if is_uv_coll {
+        return .Err(ShimError.value("UV buffers are float arrays"))
+    }
+    let grp_opt = dm_group_request(collection, attribute)?
+    if grp_opt is .Some(group) {
+        if width != 1u64 {
+            return .Err(ShimError.value("vertex group weights have width 1"))
+        }
+        let verts = g.positions.len()
+        let ws = vertex_group_weights(e, h, group.clone(), verts)?
+        let out = Vec.with_capacity<i32>(ws.len())
+        let i: u64 = 0u64
+        while i < ws.len() {
+            if ws[i] != 0.0f32 { out.push(1i32) } else { out.push(0i32) }
+            i = i + 1u64
+        }
+        return .Ok(out)
+    }
+    let coll: str = collection.clone()
+    if collection == "verts" { coll = "vertices" }
+    else if collection == "corners" { coll = "loops" }
+    else if collection == "faces" { coll = "polygons" }
+    else if collection == "face_vertices" { coll = "loops" }
+    else if collection == "face_sizes" { coll = "polygons" }
+    let attr: str = attribute.clone()
+    if coll == "loops" && attribute == "face_vertices" { attr = "vertex_index" }
+    if coll == "polygons" && (attribute == "face_sizes" || attribute == "face_size") { attr = "loop_total" }
+    let cand_opt = dm_attr_collection_candidates(collection, attribute)
+    if cand_opt is .Some(cands) {
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            match dm_attr_values_at(mesh.attributes.view_of(), cands[ci]) {
+                .Some(a) => {
+                    if a.data_type.width() != width {
+                        return .Err(ShimError.value("attribute width mismatch"))
+                    }
+                    return .Ok(dm_values_ints(a.values))
+                },
+                .None => {},
+            }
+            ci = ci + 1u64
+        }
+        ci = 0u64
+        while ci < cands.len() {
+            match mesh_attribute_get(e, h, cands[ci])? {
+                .Some(a) => {
+                    if a.data_type.width() != width {
+                        return .Err(ShimError.value("attribute width mismatch"))
+                    }
+                    return .Ok(dm_values_ints(a.values))
+                },
+                .None => {},
+            }
+            ci = ci + 1u64
+        }
+        return .Err(ShimError.missing("attribute not found"))
+    }
+    if coll == "edges" || coll == "edge" {
+        if attr == "vertices" {
+            if width != 2u64 {
+                return .Err(ShimError.value("edge vertices have width 2"))
+            }
+            return .Ok(dm_flatten_edges(g.edges.view_of()))
+        }
+        if attr == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(g.edges.len())
+            let i: u64 = 0u64
+            while i < g.edges.len() {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "use_seam" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge seam flags have width 1"))
+            }
+            match dm_attr_values_at(mesh.attributes.view_of(), ".uv_seam") {
+                .Some(a) => {
+                    let bs = dm_values_bools(a.values)
+                    let out = Vec.with_capacity<i32>(g.edges.len())
+                    let i: u64 = 0u64
+                    while i < g.edges.len() {
+                        if i < bs.len() && bs[i] { out.push(1i32) } else { out.push(0i32) }
+                        i = i + 1u64
+                    }
+                    return .Ok(out)
+                },
+                .None => return .Ok(Vec.filled<i32>(g.edges.len(), 0i32)),
+            }
+        }
+        if attr == "use_edge_sharp" || attr == "sharp_edge" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge sharp flags have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(g.edges.len())
+            let i: u64 = 0u64
+            while i < g.edges.len() {
+                if i < g.sharp_edge.len() && g.sharp_edge[i] { out.push(1i32) } else { out.push(0i32) }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "select" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge select flags have width 1"))
+            }
+            return .Ok(Vec.filled<i32>(g.edges.len(), 0i32))
+        }
+        return .Err(ShimError.value("unsupported edge property"))
+    }
+    if coll == "loop_triangles" || coll == "loop_triangle" {
+        let (vt, ct, ft) = g.triangulate()
+        if attr == "vertices" {
+            if width != 3u64 {
+                return .Err(ShimError.value("loop triangle vertices have width 3"))
+            }
+            let out = Vec.with_capacity<i32>(vt.len() * 3u64)
+            let i: u64 = 0u64
+            while i < vt.len() {
+                let t = vt[i]
+                out.push(t[0].to_i32())
+                out.push(t[1].to_i32())
+                out.push(t[2].to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "loops" {
+            if width != 3u64 {
+                return .Err(ShimError.value("loop triangle loops have width 3"))
+            }
+            let out = Vec.with_capacity<i32>(ct.len() * 3u64)
+            let i: u64 = 0u64
+            while i < ct.len() {
+                let t = ct[i]
+                out.push(t[0].to_i32())
+                out.push(t[1].to_i32())
+                out.push(t[2].to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "polygon_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle polygon_index has width 1"))
+            }
+            let out = Vec.with_capacity<i32>(ft.len())
+            let i: u64 = 0u64
+            while i < ft.len() {
+                out.push(ft[i].to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "material_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle material_index has width 1"))
+            }
+            let out = Vec.with_capacity<i32>(ft.len())
+            let i: u64 = 0u64
+            while i < ft.len() {
+                let f = ft[i].to_u64()
+                if f < g.material_indices.len() { out.push(g.material_indices[f]) } else { out.push(0i32) }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "use_smooth" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle use_smooth has width 1"))
+            }
+            let out = Vec.with_capacity<i32>(ft.len())
+            let i: u64 = 0u64
+            while i < ft.len() {
+                let f = ft[i].to_u64()
+                let sharp = f < g.sharp_face.len() && g.sharp_face[f]
+                if sharp { out.push(0i32) } else { out.push(1i32) }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(vt.len())
+            let i: u64 = 0u64
+            while i < vt.len() {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("unsupported loop_triangle property"))
+    }
+    if coll == "loops" || coll == "loop" {
+        if attr == "vertex_index" || attr == "vertex_vert" {
+            if width != 1u64 {
+                return .Err(ShimError.value("corner vertex indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(g.corner_verts.len())
+            let i: u64 = 0u64
+            while i < g.corner_verts.len() {
+                out.push(g.corner_verts[i])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "edge_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("corner edge indices have width 1"))
+            }
+            return .Ok(dm_corner_edges(g))
+        }
+        if attr == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(g.corner_verts.len())
+            let i: u64 = 0u64
+            while i < g.corner_verts.len() {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("unsupported loop property"))
+    }
+    if coll == "polygons" || coll == "polygon" {
+        let fc = g.face_count()
+        if attr == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("polygon indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(fc)
+            let i: u64 = 0u64
+            while i < fc {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "loop_total" {
+            if width != 1u64 {
+                return .Err(ShimError.value("face sizes have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(fc)
+            let i: u64 = 0u64
+            while i < fc {
+                out.push(g.face_offsets[i + 1u64] - g.face_offsets[i])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "loop_start" {
+            if width != 1u64 {
+                return .Err(ShimError.value("face offsets have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(fc)
+            let i: u64 = 0u64
+            while i < fc {
+                out.push(g.face_offsets[i])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "material_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("material indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(fc)
+            let i: u64 = 0u64
+            while i < fc {
+                if i < g.material_indices.len() { out.push(g.material_indices[i]) } else { out.push(0i32) }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "sharp_face" {
+            if width != 1u64 {
+                return .Err(ShimError.value("sharp face flags have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(fc)
+            let i: u64 = 0u64
+            while i < fc {
+                if i < g.sharp_face.len() && g.sharp_face[i] { out.push(1i32) } else { out.push(0i32) }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attr == "use_smooth" {
+            if width != 1u64 {
+                return .Err(ShimError.value("smooth face flags have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(fc)
+            let i: u64 = 0u64
+            while i < fc {
+                let sharp = i < g.sharp_face.len() && g.sharp_face[i]
+                if sharp { out.push(0i32) } else { out.push(1i32) }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("unsupported polygon property"))
+    }
+    .Err(ShimError.unsupported("unsupported mesh collection"))
+}
+
+pub fn foreach_set_floats(mut e: NativeEngine, h: Handle, collection: str, attribute: str, values: [f32]) -> Result<(), ShimError> {
+    let grp_opt = dm_group_request(collection, attribute)?
+    if grp_opt is .Some(group) {
+        let idx = Vec.new<i32>()
+        let r = vertex_group_assign(mut e, h, group, idx.view_of(), values, 0)
+        match r {
+            .Ok(_) => return .Ok(()),
+            .Err(err) => return .Err(err),
+        }
+    }
+    let mi = dm_mesh_idx(e, h)?
+    let mesh = e.doc.meshes[mi].clone()
+    let g = mesh.geom.clone()
+    let is_uv_coll = collection == "uv_layers" || collection == "uv_layer" || std.text.starts_with(collection, "uv_layers.") || std.text.starts_with(collection, "uv_layers[") || std.text.starts_with(collection, "uv_layer.") || std.text.starts_with(collection, "uv_layer[")
+    if is_uv_coll {
+        let uv_req = dm_uv_request(collection, attribute)?
+        let layer_opt: Option<str> = match uv_req {
+            .Some(name) => .Some(name),
+            .None => .None,
+        }
+        let has_layer_opt: bool = layer_opt is .Some(_)
+        let name: str = match layer_opt.clone() {
+            .Some(n) => n,
+            .None => {
+                let active_name: str = "UVMap"
+                let li: u64 = 0u64
+                let found: bool = false
+                while li < mesh.uv_layers.len() {
+                    if mesh.uv_layers[li].active {
+                        active_name = mesh.uv_layers[li].name.clone()
+                        found = true
+                        break
+                    }
+                    li = li + 1u64
+                }
+                if found { active_name } else if mesh.uv_layers.len() > 0u64 { mesh.uv_layers[0u64].name.clone() } else { "UVMap" }
+            },
+        }
+        if values.len() % 2u64 != 0u64 {
+            return .Err(ShimError.value("UV values must be pairs"))
+        }
+        let uvs = dm_uvs_from_floats(values)
+        let exists: bool = false
+        let is_active: bool = false
+        let li2: u64 = 0u64
+        while li2 < mesh.uv_layers.len() {
+            if mesh.uv_layers[li2].name == name {
+                exists = true
+                is_active = mesh.uv_layers[li2].active
+            }
+            li2 = li2 + 1u64
+        }
+        let make_active = !exists || is_active || !has_layer_opt
+        return mesh_uv_layer_set(mut e, h, name, uvs, make_active)
+    }
+    let coll: str = collection.clone()
+    if collection == "verts" { coll = "vertices" }
+    else if collection == "corners" { coll = "loops" }
+    else if collection == "faces" { coll = "polygons" }
+    else if collection == "face_vertices" { coll = "loops" }
+    else if collection == "face_sizes" { coll = "polygons" }
+    let attr: str = attribute.clone()
+    if coll == "loops" && attribute == "face_vertices" { attr = "vertex_index" }
+    if coll == "polygons" && (attribute == "face_sizes" || attribute == "face_size") { attr = "loop_total" }
+    let cand_opt = dm_attr_collection_candidates(collection, attribute)
+    if cand_opt is .Some(cands) {
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            match dm_attr_values_at(mesh.attributes.view_of(), cands[ci]) {
+                .Some(a) => {
+                    let width = a.data_type.width()
+                    if values.len() != dm_domain_count(g, a.domain) * width {
+                        return .Err(ShimError.value("attribute value count mismatch"))
+                    }
+                    let vv = Vec.with_capacity<f32>(values.len())
+                    let k: u64 = 0u64
+                    while k < values.len() {
+                        vv.push(values[k])
+                        k = k + 1u64
+                    }
+                    let vals = MeshAttributeValues.Floats { data: vv }
+                    return mesh_attribute_set(mut e, h, a.name.clone(), a.domain, a.data_type, move vals)
+                },
+                .None => {},
+            }
+            ci = ci + 1u64
+        }
+        // Create attribute (or builtin) from candidate name
+        let name = cands[0u64].clone()
+        let dom: MeshAttributeDomain = .Point
+        let c = g.corner_verts.len()
+        if name == "position" || name == "custom_normal" { dom = .Point; c = g.positions.len() }
+        else if name == "sharp_face" || name == "material_index" { dom = .Face; c = g.face_count() }
+        else if name == "sharp_edge" { dom = .Edge; c = g.edges.len() }
+        else if name == "UVMap" { dom = .Corner; c = g.corner_verts.len() }
+        if c == 0u64 || values.len() % c != 0u64 {
+            return .Err(ShimError.value("attribute value count mismatch"))
+        }
+        let width = values.len() / c
+        let ty: MeshAttributeType = if width == 1u64 { .Float } else if width == 2u64 { .Float2 } else if width == 3u64 { .FloatVector } else if width == 4u64 { .FloatColor } else { return .Err(ShimError.unsupported("unsupported attribute width")) }
+        let vv = Vec.with_capacity<f32>(values.len())
+        let k: u64 = 0u64
+        while k < values.len() {
+            vv.push(values[k])
+            k = k + 1u64
+        }
+        let vals = MeshAttributeValues.Floats { data: vv }
+        return mesh_attribute_set(mut e, h, name, dom, ty, move vals)
+    }
+    if coll == "vertices" || coll == "vertex" || coll == "vertex_normals" || coll == "normals" {
+        if attr == "co" || attr == "position" || attr == "undeformed_co" {
+            if values.len() != g.positions.len() * 3u64 {
+                return .Err(ShimError.value("vertex coordinates need 3 floats per vertex"))
+            }
+            let i: u64 = 0u64
+            while i < values.len() {
+                if !std.f32.is_finite(values[i]) {
+                    return .Err(ShimError.value("non-finite vertex position"))
+                }
+                i = i + 1u64
+            }
+            let ps = dm_positions_from_floats(values)
+            e.doc.meshes[mi].geom.positions = ps
+            dm_touch(mut e)
+            return .Ok(())
+        }
+        if attr == "normal" || attr == "vector" {
+            if values.len() != g.positions.len() * 3u64 {
+                return .Err(ShimError.value("vertex normals need 3 floats per vertex"))
+            }
+            let i: u64 = 0u64
+            while i < values.len() {
+                if !std.f32.is_finite(values[i]) {
+                    return .Err(ShimError.value("non-finite normal"))
+                }
+                i = i + 1u64
+            }
+            let ps = dm_positions_from_floats(values)
+            e.doc.meshes[mi].geom.point_normals = ps.clone()
+            let attr_obj = MeshAttribute.new("custom_normal", .Point, .FloatVector, .Floats { data: dm_flatten_vec3s(ps.view_of()) })
+            let old_attrs = e.doc.meshes[mi].attributes.clone()
+            e.doc.meshes[mi].attributes = dm_attrs_upsert(old_attrs, attr_obj)
+            dm_touch(mut e)
+            return .Ok(())
+        }
+        return .Err(ShimError.value("unsupported vertex property"))
+    }
+    if coll == "edges" || coll == "edge" {
+        if attr == "crease" || attr == "bevel_weight" {
+            if values.len() != g.edges.len() {
+                return .Err(ShimError.value("edge property needs one float per edge"))
+            }
+            let aname: str = if attr == "crease" { "crease_edge" } else { "bevel_weight_edge" }
+            let vv = Vec.with_capacity<f32>(values.len())
+            let i: u64 = 0u64
+            while i < values.len() {
+                vv.push(values[i])
+                i = i + 1u64
+            }
+            let vals = MeshAttributeValues.Floats { data: vv }
+            return mesh_attribute_set(mut e, h, aname, .Edge, .Float, move vals)
+        }
+        return .Err(ShimError.value("unsupported edge property"))
+    }
+    .Err(ShimError.unsupported("unsupported mesh collection"))
+}
+
+pub fn mesh_attributes(e: NativeEngine, h: Handle) -> Result<Vec<MeshAttributeInfo>, ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    let mesh = e.doc.meshes[mi].clone()
+    let g = mesh.geom.clone()
+    let out = Vec.new<MeshAttributeInfo>()
+    let seen = Vec.new<str>()
+    let _fc = g.face_count()
+    out.push(MeshAttributeInfo.new("position", "POINT", "FLOAT_VECTOR", g.positions.len()))
+    seen.push("position")
+    out.push(MeshAttributeInfo.new(".edge_verts", "EDGE", "INT32_2D", g.edges.len()))
+    seen.push(".edge_verts")
+    out.push(MeshAttributeInfo.new(".corner_vert", "CORNER", "INT", g.corner_verts.len()))
+    seen.push(".corner_vert")
+    out.push(MeshAttributeInfo.new(".corner_edge", "CORNER", "INT", g.corner_verts.len()))
+    seen.push(".corner_edge")
+    if g.material_indices.len() > 0u64 {
+        out.push(MeshAttributeInfo.new("material_index", "FACE", "INT", g.material_indices.len()))
+        seen.push("material_index")
+    }
+    if g.sharp_face.len() > 0u64 {
+        out.push(MeshAttributeInfo.new("sharp_face", "FACE", "BOOLEAN", g.sharp_face.len()))
+        seen.push("sharp_face")
+    }
+    if g.sharp_edge.len() > 0u64 {
+        out.push(MeshAttributeInfo.new("sharp_edge", "EDGE", "BOOLEAN", g.sharp_edge.len()))
+        seen.push("sharp_edge")
+    }
+    let ui: u64 = 0u64
+    while ui < mesh.uv_layers.len() {
+        let nm = mesh.uv_layers[ui].name.clone()
+        if !dm_names_contains(seen.view_of(), nm.clone()) {
+            out.push(MeshAttributeInfo.new(nm.clone(), "CORNER", "FLOAT2", mesh.uv_layers[ui].uvs.len()))
+            seen.push(nm)
+        }
+        ui = ui + 1u64
+    }
+    if mesh.uv_layers.len() == 0u64 && g.uvs.len() > 0u64 {
+        if !dm_names_contains(seen.view_of(), "UVMap") {
+            out.push(MeshAttributeInfo.new("UVMap", "CORNER", "FLOAT2", g.uvs.len()))
+            seen.push("UVMap")
+        }
+    }
+    let ai: u64 = 0u64
+    while ai < mesh.attributes.len() {
+        let a = mesh.attributes[ai].clone()
+        if !dm_names_contains(seen.view_of(), a.name.clone()) {
+            let w = a.data_type.width()
+            let len = if w > 0u64 { dm_values_len(a.values) / w } else { 0u64 }
+            out.push(MeshAttributeInfo.new(a.name.clone(), a.domain.as_str(), a.data_type.as_str(), len))
+            seen.push(a.name.clone())
+        }
+        ai = ai + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn mesh_attribute_get(e: NativeEngine, h: Handle, name: str) -> Result<Option<MeshAttribute>, ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    let mesh = e.doc.meshes[mi].clone()
+    let g = mesh.geom.clone()
+    if name == "position" {
+        let vals = MeshAttributeValues.Floats { data: dm_flatten_positions(g.positions.view_of()) }
+        return .Ok(.Some(MeshAttribute.new("position", .Point, .FloatVector, vals)))
+    }
+    if name == ".corner_vert" {
+        let vals = MeshAttributeValues.Ints { data: g.corner_verts.clone() }
+        return .Ok(.Some(MeshAttribute.new(".corner_vert", .Corner, .Int, vals)))
+    }
+    if name == ".edge_verts" {
+        let vals = MeshAttributeValues.Ints { data: dm_flatten_edges(g.edges.view_of()) }
+        return .Ok(.Some(MeshAttribute.new(".edge_verts", .Edge, .Int, vals)))
+    }
+    if name == ".corner_edge" {
+        let vals = MeshAttributeValues.Ints { data: dm_corner_edges(g) }
+        return .Ok(.Some(MeshAttribute.new(".corner_edge", .Corner, .Int, vals)))
+    }
+    if name == "material_index" && g.material_indices.len() > 0u64 {
+        let vals = MeshAttributeValues.Ints { data: g.material_indices.clone() }
+        return .Ok(.Some(MeshAttribute.new("material_index", .Face, .Int, vals)))
+    }
+    if name == "sharp_face" && g.sharp_face.len() > 0u64 {
+        let ints = Vec.with_capacity<i32>(g.sharp_face.len())
+        let i: u64 = 0u64
+        while i < g.sharp_face.len() {
+            if g.sharp_face[i] { ints.push(1i32) } else { ints.push(0i32) }
+            i = i + 1u64
+        }
+        let vals = MeshAttributeValues.Ints { data: ints }
+        return .Ok(.Some(MeshAttribute.new("sharp_face", .Face, .Bool, vals)))
+    }
+    if name == "sharp_edge" && g.sharp_edge.len() > 0u64 {
+        let ints = Vec.with_capacity<i32>(g.sharp_edge.len())
+        let i: u64 = 0u64
+        while i < g.sharp_edge.len() {
+            if g.sharp_edge[i] { ints.push(1i32) } else { ints.push(0i32) }
+            i = i + 1u64
+        }
+        let vals = MeshAttributeValues.Ints { data: ints }
+        return .Ok(.Some(MeshAttribute.new("sharp_edge", .Edge, .Bool, vals)))
+    }
+    if name == "custom_normal" {
+        if g.point_normals.len() > 0u64 {
+            let vals = MeshAttributeValues.Floats { data: dm_flatten_vec3s(g.point_normals.view_of()) }
+            return .Ok(.Some(MeshAttribute.new("custom_normal", .Point, .FloatVector, vals)))
+        }
+        if g.corner_normals.len() > 0u64 {
+            let vals = MeshAttributeValues.Floats { data: dm_flatten_vec3s(g.corner_normals.view_of()) }
+            return .Ok(.Some(MeshAttribute.new("custom_normal", .Corner, .FloatVector, vals)))
+        }
+    }
+    let li: u64 = 0u64
+    while li < mesh.uv_layers.len() {
+        if mesh.uv_layers[li].name == name {
+            let vals = MeshAttributeValues.Floats { data: dm_flatten_uvs(mesh.uv_layers[li].uvs.view_of()) }
+            return .Ok(.Some(MeshAttribute.new(name.clone(), .Corner, .Float2, vals)))
+        }
+        li = li + 1u64
+    }
+    if name == "UVMap" && g.uvs.len() > 0u64 {
+        let vals = MeshAttributeValues.Floats { data: dm_flatten_uvs(g.uvs.view_of()) }
+        return .Ok(.Some(MeshAttribute.new("UVMap", .Corner, .Float2, vals)))
+    }
+    match dm_attr_values_at(mesh.attributes.view_of(), name) {
+        .Some(a) => .Ok(.Some(a)),
+        .None => .Ok(.None),
+    }
+}
+
+pub fn mesh_attribute_set(mut e: NativeEngine, h: Handle, name: str, domain: MeshAttributeDomain, ty: MeshAttributeType, move values: MeshAttributeValues) -> Result<(), ShimError> {
+    if !dm_valid_attr_name(name) {
+        return .Err(ShimError.value("expected an attribute name"))
+    }
+    if name == "position" && !(domain == .Point && ty == .FloatVector) {
+        return .Err(ShimError.value("attribute 'position' is FLOAT_VECTOR on POINT"))
+    }
+    if name == "material_index" && !(domain == .Face && ty == .Int) {
+        return .Err(ShimError.value("attribute 'material_index' is INT on FACE"))
+    }
+    if name == "sharp_face" && !(domain == .Face && ty == .Bool) {
+        return .Err(ShimError.value("attribute 'sharp_face' is BOOLEAN on FACE"))
+    }
+    if name == "sharp_edge" && !(domain == .Edge && ty == .Bool) {
+        return .Err(ShimError.value("attribute 'sharp_edge' is BOOLEAN on EDGE"))
+    }
+    if name == "custom_normal" && !(ty == .FloatVector && (domain == .Point || domain == .Corner)) {
+        return .Err(ShimError.value("attribute 'custom_normal' is FLOAT_VECTOR on POINT or CORNER"))
+    }
+    let mi = dm_mesh_idx(e, h)?
+    let g = e.doc.meshes[mi].geom.clone()
+    g.ensure_edges()
+    let count = dm_domain_count(g, domain)
+    let expected = count * ty.width()
+    let got = dm_values_len(values)
+    if got != expected {
+        return .Err(ShimError.value("attribute value count mismatch"))
+    }
+    if !dm_values_finite(values) {
+        return .Err(ShimError.value("non-finite float in buffer"))
+    }
+    let flo = dm_values_floats(values)
+    let ints = dm_values_ints(values)
+    let bools = dm_values_bools(values)
+    let new_layers = e.doc.meshes[mi].uv_layers.clone()
+    let newg = g.clone()
+    if name == "position" {
+        newg.positions = dm_positions_from_floats(flo.view_of())
+    } else if name == "material_index" {
+        let v = Vec.with_capacity<i32>(ints.len())
+        let i: u64 = 0u64
+        while i < ints.len() {
+            v.push(ints[i])
+            i = i + 1u64
+        }
+        newg.material_indices = v
+    } else if name == "sharp_face" {
+        let v = Vec.with_capacity<bool>(bools.len())
+        let i: u64 = 0u64
+        while i < bools.len() {
+            v.push(bools[i])
+            i = i + 1u64
+        }
+        newg.sharp_face = v
+    } else if name == "sharp_edge" {
+        let v = Vec.with_capacity<bool>(bools.len())
+        let i: u64 = 0u64
+        while i < bools.len() {
+            v.push(bools[i])
+            i = i + 1u64
+        }
+        newg.sharp_edge = v
+    } else if name == "custom_normal" {
+        let ps = dm_positions_from_floats(flo.view_of())
+        if domain == .Point {
+            newg.point_normals = ps
+        } else {
+            newg.corner_normals = ps
+        }
+    }
+    if domain == .Corner && ty == .Float2 {
+        let uvs = dm_uvs_from_floats(flo.view_of())
+        let found: bool = false
+        let active_found: bool = false
+        let i: u64 = 0u64
+        while i < new_layers.len() {
+            if new_layers[i].active { active_found = true }
+            i = i + 1u64
+        }
+        let make_active = name == "UVMap" || !active_found
+        i = 0u64
+        while i < new_layers.len() {
+            if new_layers[i].name == name {
+                new_layers[i].uvs = uvs.clone()
+                found = true
+                if make_active {
+                    new_layers[i].active = true
+                    new_layers[i].active_render = true
+                }
+            }
+            i = i + 1u64
+        }
+        if !found {
+            let layer = UvLayer.new(name.clone())
+            layer.uvs = uvs.clone()
+            if make_active {
+                layer.active = true
+                layer.active_render = true
+            }
+            new_layers.push(layer)
+        }
+        if make_active {
+            let j: u64 = 0u64
+            while j < new_layers.len() {
+                if new_layers[j].name != name {
+                    new_layers[j].active = false
+                }
+                j = j + 1u64
+            }
+        }
+        let j2: u64 = 0u64
+        while j2 < new_layers.len() {
+            if new_layers[j2].name == name {
+                if make_active || new_layers[j2].active {
+                    newg.uvs = new_layers[j2].uvs.clone()
+                }
+            }
+            j2 = j2 + 1u64
+        }
+    }
+    let attr = MeshAttribute.new(name, domain, ty, values)
+    let cur_attrs = e.doc.meshes[mi].attributes.clone()
+    let new_attrs = dm_attrs_upsert(cur_attrs, attr)
+    e.doc.meshes[mi].geom = newg
+    e.doc.meshes[mi].uv_layers = new_layers
+    e.doc.meshes[mi].attributes = new_attrs
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn mesh_attribute_remove(mut e: NativeEngine, h: Handle, name: str) -> Result<(), ShimError> {
+    if !dm_valid_attr_name(name) {
+        return .Err(ShimError.value("expected an attribute name"))
+    }
+    if name == "position" || name == ".edge_verts" || name == ".corner_vert" || name == ".corner_edge" {
+        return .Err(ShimError.invalid("Attribute is required and cannot be removed"))
+    }
+    let mi = dm_mesh_idx(e, h)?
+    let mesh = e.doc.meshes[mi].clone()
+    let (new_attrs, removed_attr) = dm_attrs_remove(mesh.attributes.clone(), name)
+    let removed = removed_attr
+    let newg = mesh.geom.clone()
+    let new_layers = mesh.uv_layers.clone()
+    if name == "sharp_face" && newg.sharp_face.len() > 0u64 {
+        newg.sharp_face = Vec.new<bool>()
+        removed = true
+    }
+    if name == "sharp_edge" && newg.sharp_edge.len() > 0u64 {
+        newg.sharp_edge = Vec.new<bool>()
+        removed = true
+    }
+    if name == "material_index" && newg.material_indices.len() > 0u64 {
+        newg.material_indices = Vec.new<i32>()
+        removed = true
+    }
+    if name == "custom_normal" {
+        if newg.point_normals.len() > 0u64 {
+            newg.point_normals = Vec.new<[f32; 3]>()
+            removed = true
+        }
+        if newg.corner_normals.len() > 0u64 {
+            newg.corner_normals = Vec.new<[f32; 3]>()
+            removed = true
+        }
+    }
+    // remove uv layer named name
+    let filtered = Vec.new<UvLayer>()
+    let uv_active_name: str = ""
+    let had_active: bool = false
+    let li: u64 = 0u64
+    while li < new_layers.len() {
+        if new_layers[li].name == name {
+            removed = true
+            if new_layers[li].active {
+                had_active = true
+            }
+        } else {
+            if new_layers[li].active {
+                had_active = true
+                uv_active_name = new_layers[li].name.clone()
+            }
+            filtered.push(new_layers[li].clone())
+        }
+        li = li + 1u64
+    }
+    if removed || had_active || name == "UVMap" {
+        new_layers = filtered
+        if name == "UVMap" || had_active {
+            let new_uvs = Vec.new<[f32; 2]>()
+            let found_active = false
+            if uv_active_name.len() > 0u64 {
+                let lj: u64 = 0u64
+                while lj < new_layers.len() {
+                    if new_layers[lj].name == uv_active_name {
+                        new_uvs = new_layers[lj].uvs.clone()
+                        found_active = true
+                    }
+                    lj = lj + 1u64
+                }
+            }
+            if !found_active && new_layers.len() > 0u64 {
+                new_layers[0u64].active = true
+                new_layers[0u64].active_render = true
+                new_uvs = new_layers[0u64].uvs.clone()
+            }
+            newg.uvs = new_uvs
+        }
+    }
+    if !removed {
+        return .Err(ShimError.missing("Attribute not found on mesh"))
+    }
+    e.doc.meshes[mi].geom = newg
+    e.doc.meshes[mi].uv_layers = new_layers
+    e.doc.meshes[mi].attributes = new_attrs
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn mesh_uv_layer_set(mut e: NativeEngine, h: Handle, name: str, uvs: Vec<[f32; 2]>, make_active: bool) -> Result<(), ShimError> {
+    if !dm_valid_attr_name(name) {
+        return .Err(ShimError.value("expected a UV layer name"))
+    }
+    let mi = dm_mesh_idx(e, h)?
+    let g = e.doc.meshes[mi].geom.clone()
+    let cc = g.corner_verts.len()
+    if uvs.len() != cc {
+        return .Err(ShimError.value("UV layer corner count mismatch"))
+    }
+    let i: u64 = 0u64
+    while i < uvs.len() {
+        if !std.f32.is_finite(uvs[i][0]) || !std.f32.is_finite(uvs[i][1]) {
+            return .Err(ShimError.value("non-finite uv"))
+        }
+        i = i + 1u64
+    }
+    let old_layers = e.doc.meshes[mi].uv_layers.clone()
+    let new_layers = Vec.new<UvLayer>()
+    let found: bool = false
+    let i2: u64 = 0u64
+    while i2 < old_layers.len() {
+        let layer = old_layers[i2].clone()
+        if layer.name == name {
+            layer.uvs = uvs.clone()
+            if make_active {
+                layer.active = true
+                layer.active_render = true
+            }
+            found = true
+        } else if make_active {
+            layer.active = false
+        }
+        new_layers.push(layer)
+        i2 = i2 + 1u64
+    }
+    if !found {
+        let layer = UvLayer.new(name.clone())
+        layer.uvs = uvs.clone()
+        if make_active || old_layers.len() == 0u64 {
+            layer.active = true
+            layer.active_render = true
+        } else {
+            layer.active = false
+        }
+        if make_active {
+            let j: u64 = 0u64
+            while j < new_layers.len() {
+                new_layers[j].active = false
+                j = j + 1u64
+            }
+        }
+        new_layers.push(layer)
+    }
+    let active_idx: u64 = 0u64
+    let has_active: bool = false
+    let i3: u64 = 0u64
+    while i3 < new_layers.len() {
+        if new_layers[i3].active {
+            active_idx = i3
+            has_active = true
+        }
+        i3 = i3 + 1u64
+    }
+    let newg = g
+    if name == "UVMap" || make_active {
+        let target: u64 = 0u64
+        let ok: bool = false
+        let i4: u64 = 0u64
+        while i4 < new_layers.len() {
+            if new_layers[i4].name == name {
+                target = i4
+                ok = true
+            }
+            i4 = i4 + 1u64
+        }
+        if ok {
+            newg.uvs = new_layers[target].uvs.clone()
+        }
+    } else if has_active {
+        newg.uvs = new_layers[active_idx].uvs.clone()
+    }
+    e.doc.meshes[mi].geom = newg
+    e.doc.meshes[mi].uv_layers = new_layers
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn mesh_uv_layer_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    let mi = dm_mesh_idx(e, h)?
+    let mesh = e.doc.meshes[mi].clone()
+    let out = Vec.with_capacity<str>(mesh.uv_layers.len())
+    let i: u64 = 0u64
+    while i < mesh.uv_layers.len() {
+        out.push(mesh.uv_layers[i].name.clone())
+        i = i + 1u64
+    }
+    if out.len() == 0u64 && mesh.geom.uvs.len() > 0u64 {
+        out.push("UVMap")
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Vertex groups
+// ---------------------------------------------------------------------------
+
+pub fn mesh_vertex_group_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    let ctx = dm_group_context(e, h)?
+    let oi = ctx.0
+    let obj = e.doc.objects[oi].clone()
+    let out = Vec.with_capacity<str>(obj.vertex_groups.len())
+    let i: u64 = 0u64
+    while i < obj.vertex_groups.len() {
+        out.push(obj.vertex_groups[i].name.clone())
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn mesh_vertex_group_weights(e: NativeEngine, h: Handle, group: str) -> Result<Vec<f32>, ShimError> {
+    let ctx = dm_group_context(e, h)?
+    let oi = ctx.0
+    let mi = ctx.1
+    let obj = e.doc.objects[oi].clone()
+    let verts = e.doc.meshes[mi].geom.positions.len()
+    let gi: u64 = 0u64
+    let found: bool = false
+    while gi < obj.vertex_groups.len() {
+        if obj.vertex_groups[gi].name == group {
+            found = true
+            break
+        }
+        gi = gi + 1u64
+    }
+    if !found {
+        return .Err(ShimError.missing("vertex group not found"))
+    }
+    let out = Vec.filled<f32>(verts, 0.0f32)
+    let w = obj.vertex_groups[gi].weights.clone()
+    let i: u64 = 0u64
+    while i < w.len() {
+        let vi = w[i].0.to_u64()
+        if vi < verts {
+            out[vi] = w[i].1
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn vertex_group_new(mut e: NativeEngine, h: Handle, name: str) -> Result<Handle, ShimError> {
+    let base: str = if name.len() == 0u64 { "Group" } else { name.clone() }
+    if !dm_valid_group_name(base) {
+        return .Err(ShimError.value("vertex group name must be 1..63 bytes without NUL"))
+    }
+    let ctx = dm_group_context(e, h)?
+    let oi = ctx.0
+    let obj = e.doc.objects[oi].clone()
+    let names = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < obj.vertex_groups.len() {
+        names.push(obj.vertex_groups[i].name.clone())
+        i = i + 1u64
+    }
+    let unique = dm_unique_name_in(base, names.view_of(), 63u64)
+    let idx = obj.vertex_groups.len().to_u32()
+    let group = VertexGroup.new(unique, idx)
+    e.doc.objects[oi].vertex_groups.push(group)
+    dm_touch(mut e)
+    let hnd = Handle { id: idx.to_u64() + 1u64, kind: .VertexGroup, generation: e.doc.generation, owner_id: e.doc.objects[oi].id }
+    .Ok(hnd)
+}
+
+priv fn dm_assign_group_impl(mut e: NativeEngine, oi: u64, mi: u64, group: str, indices: [i32], weights: [f32], mode: i32) -> Result<i32, ShimError> {
+    if !dm_valid_group_name(group) {
+        return .Err(ShimError.value("vertex group name must be 1..63 bytes without NUL"))
+    }
+    if mode < 0i32 || mode > 2i32 {
+        return .Err(ShimError.value("mode must be 0 (replace), 1 (add) or 2 (subtract)"))
+    }
+    let wi: u64 = 0u64
+    while wi < weights.len() {
+        if !std.f32.is_finite(weights[wi]) || weights[wi] < 0.0f32 || weights[wi] > 1.0f32 {
+            return .Err(ShimError.range("vertex weights must be finite and in [0, 1]"))
+        }
+        wi = wi + 1u64
+    }
+    let nverts = e.doc.meshes[mi].geom.positions.len()
+    let obj = e.doc.objects[oi].clone()
+    let names = Vec.new<str>()
+    let gi: u64 = 0u64
+    while gi < obj.vertex_groups.len() {
+        names.push(obj.vertex_groups[gi].name.clone())
+        gi = gi + 1u64
+    }
+    let gidx: u64 = 0u64
+    let exists: bool = false
+    let j: u64 = 0u64
+    while j < names.len() {
+        if names[j] == group {
+            gidx = j
+            exists = true
+            break
+        }
+        j = j + 1u64
+    }
+    if !exists {
+        gidx = obj.vertex_groups.len()
+        let ng = VertexGroup.new(group.clone(), gidx.to_u32())
+        e.doc.objects[oi].vertex_groups.push(ng)
+    }
+    let upd_v = Vec.new<u64>()
+    let upd_w = Vec.new<f32>()
+    if indices.len() == 0u64 {
+        if weights.len() != nverts {
+            return .Err(ShimError.value("weights must have one entry per vertex"))
+        }
+        let i: u64 = 0u64
+        while i < nverts {
+            upd_v.push(i)
+            upd_w.push(weights[i])
+            i = i + 1u64
+        }
+    } else {
+        if weights.len() == 0u64 || (weights.len() != 1u64 && weights.len() != indices.len()) {
+            return .Err(ShimError.value("weights must match indices, or be one scalar weight"))
+        }
+        let i: u64 = 0u64
+        while i < indices.len() {
+            let idx = indices[i]
+            if idx < 0i32 || idx.to_u64() >= nverts {
+                return .Err(ShimError.range("vertex index out of range"))
+            }
+            let wv: f32 = if weights.len() == 1u64 { weights[0] } else { weights[i] }
+            upd_v.push(idx.to_u64())
+            upd_w.push(wv)
+            i = i + 1u64
+        }
+    }
+    let touched_v = Vec.new<u64>()
+    let k: u64 = 0u64
+    while k < upd_v.len() {
+        let vi = upd_v[k]
+        let wv = upd_w[k]
+        let weights_old = e.doc.objects[oi].vertex_groups[gidx].weights.clone()
+        let cur: f32 = {
+            let found_cur = false
+            let cv: f32 = 0.0f32
+            let m: u64 = 0u64
+            while m < weights_old.len() {
+                if weights_old[m].0.to_u64() == vi {
+                    cv = weights_old[m].1
+                    found_cur = true
+                    break
+                }
+                m = m + 1u64
+            }
+            if found_cur { cv } else { 0.0f32 }
+        }
+        let nv: f32 = if mode == 0i32 { wv } else if mode == 1i32 { cur + wv } else { cur - wv }
+        if nv < 0.0f32 { nv = 0.0f32 }
+        if nv > 1.0f32 { nv = 1.0f32 }
+        let new_weights = Vec.new<(u32, f32)>()
+        let m2: u64 = 0u64
+        while m2 < weights_old.len() {
+            if weights_old[m2].0.to_u64() == vi {
+                if nv > 0.0f32 {
+                    new_weights.push((vi.to_u32(), nv))
+                }
+            } else {
+                new_weights.push(weights_old[m2])
+            }
+            m2 = m2 + 1u64
+        }
+        if nv > 0.0f32 && nv == wv && mode == 0i32 {
+            // may not have existed
+            let has_it = false
+            let q: u64 = 0u64
+            while q < new_weights.len() {
+                if new_weights[q].0.to_u64() == vi { has_it = true }
+                q = q + 1u64
+            }
+            if !has_it {
+                new_weights.push((vi.to_u32(), nv))
+            }
+        } else if nv > 0.0f32 {
+            let has_it2 = false
+            let q2: u64 = 0u64
+            while q2 < new_weights.len() {
+                if new_weights[q2].0.to_u64() == vi { has_it2 = true }
+                q2 = q2 + 1u64
+            }
+            if !has_it2 {
+                new_weights.push((vi.to_u32(), nv))
+            }
+        }
+        e.doc.objects[oi].vertex_groups[gidx].weights = new_weights
+        if !dm_contains_u64(touched_v.view_of(), vi) {
+            touched_v.push(vi)
+        }
+        k = k + 1u64
+    }
+    // count touched vertices holding positive weight
+    let assigned: i32 = 0i32
+    let weights_final = e.doc.objects[oi].vertex_groups[gidx].weights.clone()
+    let t: u64 = 0u64
+    while t < touched_v.len() {
+        let vi = touched_v[t]
+        let m: u64 = 0u64
+        let positive = false
+        while m < weights_final.len() {
+            if weights_final[m].0.to_u64() == vi && weights_final[m].1 > 0.0f32 {
+                positive = true
+            }
+            m = m + 1u64
+        }
+        if positive { assigned = assigned + 1i32 }
+        t = t + 1u64
+    }
+    dm_touch(mut e)
+    .Ok(assigned)
+}
+
+priv fn dm_contains_u64(xs: [u64], v: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn vertex_group_assign(mut e: NativeEngine, h: Handle, group: str, indices: [i32], weights: [f32], mode: i32) -> Result<i32, ShimError> {
+    let ctx = dm_group_context(e, h)?
+    dm_assign_group_impl(mut e, ctx.0, ctx.1, group, indices, weights, mode)
+}
+
+pub fn vertex_group_weights(e: NativeEngine, h: Handle, group: str, vertices: u64) -> Result<Vec<f32>, ShimError> {
+    let ctx = dm_group_context(e, h)?
+    let oi = ctx.0
+    let mi = ctx.1
+    let verts = e.doc.meshes[mi].geom.positions.len()
+    if vertices > verts {
+        return .Err(ShimError.range("vertex count exceeds mesh vertex count"))
+    }
+    let obj = e.doc.objects[oi].clone()
+    let gi: u64 = 0u64
+    let found: bool = false
+    while gi < obj.vertex_groups.len() {
+        if obj.vertex_groups[gi].name == group {
+            found = true
+            break
+        }
+        gi = gi + 1u64
+    }
+    if !found {
+        return .Err(ShimError.missing("vertex group not found"))
+    }
+    let out = Vec.filled<f32>(vertices, 0.0f32)
+    let w = obj.vertex_groups[gi].weights.clone()
+    let i: u64 = 0u64
+    while i < w.len() {
+        let vi = w[i].0.to_u64()
+        if vi < vertices {
+            out[vi] = w[i].1
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn vertex_groups_assign_batch(mut e: NativeEngine, h: Handle, groups: [(str, Vec<i32>, Vec<f32>)]) -> Result<(), ShimError> {
+    if groups.len() == 0u64 {
+        return .Ok(())
+    }
+    let ctx = dm_group_context(e, h)?
+    let oi = ctx.0
+    let mi = ctx.1
+    let i: u64 = 0u64
+    while i < groups.len() {
+        let name = groups[i].0.clone()
+        let iv = groups[i].1.view_of()
+        let wv = groups[i].2.view_of()
+        if iv.len() == 0u64 && wv.len() == 0u64 {
+            // ensure exists but no weights
+            let obj = e.doc.objects[oi].clone()
+            let found = false
+            let g: u64 = 0u64
+            while g < obj.vertex_groups.len() {
+                if obj.vertex_groups[g].name == name { found = true }
+                g = g + 1u64
+            }
+            if !found {
+                let idx = obj.vertex_groups.len().to_u32()
+                e.doc.objects[oi].vertex_groups.push(VertexGroup.new(name, idx))
+            }
+        } else {
+            let r = dm_assign_group_impl(mut e, oi, mi, name, iv, wv, 0i32)
+            match r {
+                .Ok(_) => {},
+                .Err(err) => return .Err(err),
+            }
+        }
+        i = i + 1u64
+    }
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn vertex_groups_remove(mut e: NativeEngine, h: Handle, names: [str], all: bool) -> Result<Vec<str>, ShimError> {
+    let ctx = dm_group_context(e, h)?
+    let oi = ctx.0
+    let obj = e.doc.objects[oi].clone()
+    let existing = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < obj.vertex_groups.len() {
+        existing.push(obj.vertex_groups[i].name.clone())
+        i = i + 1u64
+    }
+    let picked = Vec.new<u64>()
+    if all {
+        let k: u64 = 0u64
+        while k < existing.len() {
+            picked.push(k)
+            k = k + 1u64
+        }
+    } else {
+        let k: u64 = 0u64
+        while k < names.len() {
+            let name = names[k]
+            let p: u64 = 0u64
+            let found: bool = false
+            while p < existing.len() {
+                if existing[p] == name {
+                    found = true
+                    break
+                }
+                p = p + 1u64
+            }
+            if !found {
+                return .Err(ShimError.missing("vertex group not found"))
+            }
+            if !dm_contains_u64(picked.view_of(), p) {
+                picked.push(p)
+            }
+            k = k + 1u64
+        }
+    }
+    picked.sort()
+    let removed_names = Vec.with_capacity<str>(picked.len())
+    let p2: u64 = 0u64
+    while p2 < picked.len() {
+        removed_names.push(existing[picked[p2]].clone())
+        p2 = p2 + 1u64
+    }
+    if picked.len() == 0u64 {
+        return .Ok(removed_names)
+    }
+    let remaining = Vec.new<VertexGroup>()
+    let r: u64 = 0u64
+    let new_idx: u32 = 0u32
+    while r < obj.vertex_groups.len() {
+        let is_removed = false
+        let q: u64 = 0u64
+        while q < picked.len() {
+            if picked[q] == r {
+                is_removed = true
+            }
+            q = q + 1u64
+        }
+        if !is_removed {
+            let g = obj.vertex_groups[r].clone()
+            g.index = new_idx
+            remaining.push(g)
+            new_idx = new_idx + 1u32
+        }
+        r = r + 1u64
+    }
+    e.doc.objects[oi].vertex_groups = remaining
+    dm_touch(mut e)
+    .Ok(removed_names)
+}
+
+// ---------------------------------------------------------------------------
+// Shape keys
+// ---------------------------------------------------------------------------
+
+pub fn shape_key_add(mut e: NativeEngine, object: Handle, name: str, from_mix: bool) -> Result<Handle, ShimError> {
+    let oi = dm_object_idx(e, object)?
+    let obj = e.doc.objects[oi].clone()
+    if obj.data_kind != .Mesh {
+        return .Err(ShimError.invalid("shape keys require a Mesh object"))
+    }
+    let mi = dm_mesh_idx_by_id(e, obj.data_id)?
+    let mesh = e.doc.meshes[mi].clone()
+    let base_positions = mesh.geom.positions.clone()
+    let points = base_positions
+    if from_mix && mesh.shape_keys.len() > 0u64 {
+        let basis = mesh.shape_keys[0u64].clone()
+        if basis.positions.len() == points.len() {
+            let bp = basis.positions.clone()
+            let q: u64 = 0u64
+            while q < bp.len() {
+                points[q] = bp[q]
+                q = q + 1u64
+            }
+            let bi: u64 = 1u64
+            while bi < mesh.shape_keys.len() {
+                let blk = mesh.shape_keys[bi].clone()
+                if !blk.mute && blk.value != 0.0f32 && blk.positions.len() == points.len() {
+                    let rel_pts = basis.positions.clone()
+                    let ri: u64 = 0u64
+                    while ri < mesh.shape_keys.len() {
+                        if mesh.shape_keys[ri].name == blk.relative_key {
+                            rel_pts = mesh.shape_keys[ri].positions.clone()
+                            break
+                        }
+                        ri = ri + 1u64
+                    }
+                    if rel_pts.len() == points.len() {
+                        let q2: u64 = 0u64
+                        while q2 < points.len() {
+                            let p = points[q2]
+                            let b = blk.positions[q2]
+                            let r = rel_pts[q2]
+                            points[q2] = [p[0] + blk.value * (b[0] - r[0]), p[1] + blk.value * (b[1] - r[1]), p[2] + blk.value * (b[2] - r[2])]
+                            q2 = q2 + 1u64
+                        }
+                    }
+                }
+                bi = bi + 1u64
+            }
+        }
+    }
+    let requested: str = if name.len() == 0u64 { "Key" } else { name.clone() }
+    if dm_has_nul(requested) {
+        return .Err(ShimError.value("expected a shape key name"))
+    }
+    let names = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < mesh.shape_keys.len() {
+        names.push(mesh.shape_keys[i].name.clone())
+        i = i + 1u64
+    }
+    let unique = dm_unique_name_in(requested, names.view_of(), 63u64)
+    let sk = ShapeKey.new(unique)
+    sk.value = 1.0f32
+    sk.positions = points
+    if mesh.shape_keys.len() > 0u64 {
+        sk.relative_key = mesh.shape_keys[0u64].name.clone()
+    }
+    let new_index = mesh.shape_keys.len()
+    e.doc.meshes[mi].shape_keys.push(sk)
+    dm_touch(mut e)
+    let hnd = Handle { id: new_index + 1u64, kind: .ShapeKey, generation: e.doc.generation, owner_id: e.doc.meshes[mi].id }
+    .Ok(hnd)
+}
+
+pub fn shape_key_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    let mi: u64 = if h.kind == .ShapeKey || h.kind == .Key {
+        dm_mesh_idx_by_id(e, h.owner_id)?
+    } else {
+        dm_mesh_idx(e, h)?
+    }
+    let mesh = e.doc.meshes[mi].clone()
+    let out = Vec.with_capacity<str>(mesh.shape_keys.len())
+    let i: u64 = 0u64
+    while i < mesh.shape_keys.len() {
+        out.push(mesh.shape_keys[i].name.clone())
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn key_block_points(e: NativeEngine, kb: Handle) -> Result<Vec<[f32; 3]>, ShimError> {
+    let mi = dm_mesh_idx_by_id(e, kb.owner_id)?
+    let idx = kb.id
+    if idx == 0u64 {
+        return .Err(ShimError.invalid("expected a ShapeKey"))
+    }
+    let ki = idx - 1u64
+    if ki >= e.doc.meshes[mi].shape_keys.len() {
+        return .Err(ShimError.missing("ShapeKey not found"))
+    }
+    let pts = e.doc.meshes[mi].shape_keys[ki].positions.clone()
+    .Ok(pts)
+}
+
+pub fn key_block_set_points_flat(mut e: NativeEngine, kb: Handle, flat: [f32]) -> Result<(), ShimError> {
+    let i: u64 = 0u64
+    while i < flat.len() {
+        if !std.f32.is_finite(flat[i]) {
+            return .Err(ShimError.value("non-finite shape key coordinate"))
+        }
+        i = i + 1u64
+    }
+    let mi = dm_mesh_idx_by_id(e, kb.owner_id)?
+    if kb.id == 0u64 {
+        return .Err(ShimError.invalid("expected a ShapeKey"))
+    }
+    let ki = kb.id - 1u64
+    if ki >= e.doc.meshes[mi].shape_keys.len() {
+        return .Err(ShimError.missing("ShapeKey not found"))
+    }
+    let count = e.doc.meshes[mi].shape_keys[ki].positions.len()
+    if flat.len() != count * 3u64 {
+        return .Err(ShimError.value("shape key coordinate count mismatch"))
+    }
+    let ps = dm_positions_from_floats(flat)
+    e.doc.meshes[mi].shape_keys[ki].positions = ps
+    dm_touch(mut e)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Point clouds and instances
+// ---------------------------------------------------------------------------
+
+pub fn pointcloud_point_count(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    let pi = dm_pointcloud_idx(e, h)?
+    let pc = e.doc.pointclouds[pi].clone()
+    .Ok(pc.positions.len())
+}
+
+pub fn pointcloud_attribute_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    let pi = dm_pointcloud_idx(e, h)?
+    let pc = e.doc.pointclouds[pi].clone()
+    let out = Vec.with_capacity<str>(pc.attributes.len())
+    let i: u64 = 0u64
+    while i < pc.attributes.len() {
+        out.push(pc.attributes[i].name.clone())
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn pointcloud_get_attribute(e: NativeEngine, h: Handle, name: str) -> Result<Option<MeshAttribute>, ShimError> {
+    let pi = dm_pointcloud_idx(e, h)?
+    let pc = e.doc.pointclouds[pi].clone()
+    if name == "position" && pc.positions.len() > 0u64 {
+        let vals = MeshAttributeValues.Floats { data: dm_flatten_positions(pc.positions.view_of()) }
+        return .Ok(.Some(MeshAttribute.new("position", .Point, .FloatVector, vals)))
+    }
+    if name == "velocity" && pc.velocities.len() > 0u64 {
+        let vals = MeshAttributeValues.Floats { data: dm_flatten_positions(pc.velocities.view_of()) }
+        return .Ok(.Some(MeshAttribute.new("velocity", .Point, .FloatVector, vals)))
+    }
+    if name == "drop_axes" && pc.drop_axes.len() > 0u64 {
+        let vals = MeshAttributeValues.Floats { data: dm_flatten_positions(pc.drop_axes.view_of()) }
+        return .Ok(.Some(MeshAttribute.new("drop_axes", .Point, .FloatVector, vals)))
+    }
+    let i: u64 = 0u64
+    while i < pc.attributes.len() {
+        if pc.attributes[i].name == name {
+            return .Ok(.Some(pc.attributes[i].clone()))
+        }
+        i = i + 1u64
+    }
+    .Ok(.None)
+}
+
+pub fn pointcloud_set_attribute(mut e: NativeEngine, h: Handle, name: str, ty: MeshAttributeType, move values: MeshAttributeValues) -> Result<(), ShimError> {
+    if !dm_valid_attr_name(name) {
+        return .Err(ShimError.value("expected a point attribute name"))
+    }
+    if std.text.starts_with(name, ".baku_inst_") {
+        return .Err(ShimError.value("point attribute name is reserved for bulk instancing"))
+    }
+    if name == "position" && ty != .FloatVector {
+        return .Err(ShimError.value("point attribute 'position' must be FLOAT_VECTOR"))
+    }
+    if name == "radius" && ty != .Float {
+        return .Err(ShimError.value("point attribute 'radius' must be FLOAT"))
+    }
+    let pi = dm_pointcloud_idx(e, h)?
+    let pc = e.doc.pointclouds[pi].clone()
+    let count = pc.positions.len()
+    let expected = count * ty.width()
+    let got = dm_values_len(values)
+    if got != expected {
+        return .Err(ShimError.value("point attribute value count mismatch"))
+    }
+    if !dm_values_finite(values) {
+        return .Err(ShimError.value("non-finite float in buffer"))
+    }
+    if count == 0u64 {
+        return .Ok(())
+    }
+    let flo = dm_values_floats(values)
+    if name == "position" {
+        let ps = dm_positions_from_floats(flo.view_of())
+        e.doc.pointclouds[pi].positions = ps
+    } else if name == "velocity" {
+        let ps = dm_positions_from_floats(flo.view_of())
+        e.doc.pointclouds[pi].velocities = ps
+    } else if name == "drop_axes" {
+        let ps = dm_positions_from_floats(flo.view_of())
+        e.doc.pointclouds[pi].drop_axes = ps
+    }
+    let attr = MeshAttribute.new(name, .Point, ty, values)
+    let cur = e.doc.pointclouds[pi].attributes.clone()
+    let new_attrs = Vec.with_capacity<MeshAttribute>(cur.len() + 1u64)
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < cur.len() {
+        if cur[i].name == name {
+            new_attrs.push(attr.clone())
+            found = true
+        } else {
+            new_attrs.push(cur[i].clone())
+        }
+        i = i + 1u64
+    }
+    if !found {
+        new_attrs.push(attr)
+    }
+    e.doc.pointclouds[pi].attributes = new_attrs
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn pointcloud_upload(mut e: NativeEngine, h: Handle, positions: [[f32; 3]], velocities: [[f32; 3]], scalars: [(str, Vec<f32>)], drop_axes: Option<Vec<[f32; 3]>>) -> Result<(), ShimError> {
+    let count = positions.len()
+    if velocities.len() != 0u64 && velocities.len() != count {
+        return .Err(ShimError.value("point cloud velocity count does not match point count"))
+    }
+    if drop_axes is .Some(axes) {
+        if axes.len() != count {
+            return .Err(ShimError.value("point cloud drop_axes count does not match point count"))
+        }
+    }
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(ShimError.value("non-finite point position"))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < velocities.len() {
+        let p = velocities[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(ShimError.value("non-finite point velocity"))
+        }
+        i = i + 1u64
+    }
+    let si: u64 = 0u64
+    while si < scalars.len() {
+        let nm = scalars[si].0
+        if !dm_valid_attr_name(nm) {
+            return .Err(ShimError.value("expected a point attribute name"))
+        }
+        if scalars[si].1.len() != count {
+            return .Err(ShimError.value("point cloud attribute count does not match point count"))
+        }
+        let k: u64 = 0u64
+        while k < scalars[si].1.len() {
+            if !std.f32.is_finite(scalars[si].1[k]) {
+                return .Err(ShimError.value("non-finite point attribute value"))
+            }
+            k = k + 1u64
+        }
+        si = si + 1u64
+    }
+    let pi = dm_pointcloud_idx(e, h)?
+    let ps = Vec.with_capacity<[f32; 3]>(count)
+    let vs = Vec.with_capacity<[f32; 3]>(velocities.len())
+    let axes_v = Vec.new<[f32; 3]>()
+    i = 0u64
+    while i < count {
+        ps.push(positions[i])
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < velocities.len() {
+        vs.push(velocities[i])
+        i = i + 1u64
+    }
+    if drop_axes is .Some(axes) {
+        let ai: u64 = 0u64
+        while ai < axes.len() {
+            axes_v.push(axes[ai])
+            ai = ai + 1u64
+        }
+    }
+    let attrs = Vec.new<MeshAttribute>()
+    if count > 0u64 {
+        attrs.push(MeshAttribute.new("position", .Point, .FloatVector, .Floats { data: dm_flatten_positions(ps.view_of()) }))
+        if vs.len() > 0u64 {
+            attrs.push(MeshAttribute.new("velocity", .Point, .FloatVector, .Floats { data: dm_flatten_positions(vs.view_of()) }))
+        }
+        if drop_axes is .Some(_) {
+            attrs.push(MeshAttribute.new("drop_axes", .Point, .FloatVector, .Floats { data: dm_flatten_positions(axes_v.view_of()) }))
+        }
+        let sk: u64 = 0u64
+        while sk < scalars.len() {
+            let nm = scalars[sk].0.clone()
+            if nm != "position" && nm != "velocity" && nm != "drop_axes" {
+                let vv = Vec.with_capacity<f32>(scalars[sk].1.len())
+                let x: u64 = 0u64
+                while x < scalars[sk].1.len() {
+                    vv.push(scalars[sk].1[x])
+                    x = x + 1u64
+                }
+                attrs.push(MeshAttribute.new(nm, .Point, .Float, .Floats { data: vv }))
+            }
+            sk = sk + 1u64
+        }
+    }
+    e.doc.pointclouds[pi].positions = ps
+    e.doc.pointclouds[pi].velocities = vs
+    e.doc.pointclouds[pi].drop_axes = axes_v
+    e.doc.pointclouds[pi].attributes = attrs
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn instance_cloud_upload(mut e: NativeEngine, h: Handle, proto_object_name: str, proto_mesh_name: Option<str>, transforms: [[f32; 12]]) -> Result<(), ShimError> {
+    if !dm_valid_attr_name(proto_object_name) {
+        return .Err(ShimError.value("expected a prototype object name"))
+    }
+    if proto_mesh_name is .Some(pm) {
+        if !dm_valid_attr_name(pm) {
+            return .Err(ShimError.value("expected a prototype mesh name"))
+        }
+    }
+    let i: u64 = 0u64
+    while i < transforms.len() {
+        let t = transforms[i]
+        let k: u64 = 0u64
+        while k < 12u64 {
+            if !std.f32.is_finite(t[k]) {
+                return .Err(ShimError.value("non-finite instance transform"))
+            }
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    let pi = dm_pointcloud_idx(e, h)?
+    let count = transforms.len()
+    let ps = Vec.with_capacity<[f32; 3]>(count)
+    let ts = Vec.with_capacity<[f32; 12]>(count)
+    i = 0u64
+    while i < count {
+        let t = transforms[i]
+        ps.push([t[3], t[7], t[11]])
+        ts.push(t)
+        i = i + 1u64
+    }
+    let attrs = Vec.new<MeshAttribute>()
+    if count > 0u64 {
+        attrs.push(MeshAttribute.new("position", .Point, .FloatVector, .Floats { data: dm_flatten_positions(ps.view_of()) }))
+    }
+    e.doc.pointclouds[pi].positions = ps
+    e.doc.pointclouds[pi].attributes = attrs
+    e.doc.pointclouds[pi].instance_proto_object = .Some(proto_object_name.clone())
+    e.doc.pointclouds[pi].instance_proto_mesh = proto_mesh_name.clone()
+    e.doc.pointclouds[pi].instance_transforms = ts
+    let pb = dm_str_bytes(proto_object_name)
+    e.doc.pointclouds[pi].idprop_bytes.insert(INSTANCE_PROTO_PROP.clone(), pb.clone())
+    if proto_mesh_name is .Some(pm2) {
+        let mb = dm_str_bytes(pm2)
+        e.doc.pointclouds[pi].idprop_bytes.insert(INSTANCE_MESH_PROP.clone(), mb.clone())
+    } else {
+        e.doc.pointclouds[pi].idprop_bytes.remove(INSTANCE_MESH_PROP)
+    }
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn is_instance_cloud(e: NativeEngine, h: Handle) -> bool {
+    let pi = match dm_pointcloud_idx(e, h) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    e.doc.pointclouds[pi].idprop_bytes.contains(INSTANCE_PROTO_PROP)
+}
+
+// ---------------------------------------------------------------------------
+// Curves
+// ---------------------------------------------------------------------------
+
+pub fn curves_add(mut e: NativeEngine, curves: Handle, sizes: [i32]) -> Result<(), ShimError> {
+    let ci = dm_curves_idx(e, curves)?
+    let total = Vec.new<i32>()
+    let i: u64 = 0u64
+    let sum: i32 = 0i32
+    while i < sizes.len() {
+        if sizes[i] < 1i32 {
+            return .Err(ShimError.value("each curve requires at least 1 control point"))
+        }
+        sum = sum + sizes[i]
+        total.push(sizes[i])
+        i = i + 1u64
+    }
+    let point_count = sum.to_u64()
+    if point_count > 2147483647u64 {
+        return .Err(ShimError.range("curve points overflow"))
+    }
+    let attrs = Vec.new<MeshAttribute>()
+    let zeros = Vec.filled<f32>(point_count * 3u64, 0.0f32)
+    attrs.push(MeshAttribute.new("position", .Point, .FloatVector, .Floats { data: zeros }))
+    e.doc.curves[ci].curve_sizes = total
+    e.doc.curves[ci].attributes = attrs
+    dm_touch(mut e)
+    .Ok(())
+}
+
+pub fn curves_point_count(e: NativeEngine, curves: Handle) -> Result<u64, ShimError> {
+    let ci = dm_curves_idx(e, curves)?
+    let cv = e.doc.curves[ci].clone()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cv.curve_sizes.len() {
+        if cv.curve_sizes[i] > 0i32 {
+            total = total + cv.curve_sizes[i].to_u64()
+        }
+        i = i + 1u64
+    }
+    if total == 0u64 {
+        // fall back to position attribute length
+        let ai: u64 = 0u64
+        while ai < cv.attributes.len() {
+            if cv.attributes[ai].name == "position" {
+                let w = cv.attributes[ai].data_type.width()
+                if w > 0u64 {
+                    total = dm_values_len(cv.attributes[ai].values) / w
+                }
+            }
+            ai = ai + 1u64
+        }
+    }
+    .Ok(total)
+}
+
+pub fn curves_attribute_set_floats(mut e: NativeEngine, curves: Handle, attr_name: str, domain: str, width: u64, values: [f32]) -> Result<(), ShimError> {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if !std.f32.is_finite(values[i]) {
+            return .Err(ShimError.value("non-finite curves attribute float"))
+        }
+        i = i + 1u64
+    }
+    let ci = dm_curves_idx(e, curves)?
+    let cv = e.doc.curves[ci].clone()
+    let elem_count: u64 = if domain == "POINT" {
+        let total: u64 = 0u64
+        let k: u64 = 0u64
+        while k < cv.curve_sizes.len() {
+            if cv.curve_sizes[k] > 0i32 {
+                total = total + cv.curve_sizes[k].to_u64()
+            }
+            k = k + 1u64
+        }
+        total
+    } else if domain == "CURVE" {
+        cv.curve_sizes.len()
+    } else {
+        return .Err(ShimError.value("Curves domain must be POINT or CURVE"))
+    }
+    let expected = elem_count * width
+    if values.len() != expected {
+        return .Err(ShimError.value("Curves attribute float count mismatch"))
+    }
+    let ty: MeshAttributeType = if width == 1u64 { .Float } else if width == 2u64 { .Float2 } else if width == 3u64 { .FloatVector } else if width == 4u64 { .FloatColor } else { return .Err(ShimError.unsupported("unsupported Curves float width")) }
+    let dom: MeshAttributeDomain = if domain == "CURVE" { .Edge } else { .Point }
+    let vv = Vec.with_capacity<f32>(values.len())
+    i = 0u64
+    while i < values.len() {
+        vv.push(values[i])
+        i = i + 1u64
+    }
+    let attr = MeshAttribute.new(attr_name, dom, ty, .Floats { data: vv })
+    let cur = e.doc.curves[ci].attributes.clone()
+    let new_attrs = Vec.with_capacity<MeshAttribute>(cur.len() + 1u64)
+    let found: bool = false
+    let j: u64 = 0u64
+    while j < cur.len() {
+        if cur[j].name == attr_name {
+            new_attrs.push(attr.clone())
+            found = true
+        } else {
+            new_attrs.push(cur[j].clone())
+        }
+        j = j + 1u64
+    }
+    if !found {
+        new_attrs.push(attr)
+    }
+    e.doc.curves[ci].attributes = new_attrs
+    dm_touch(mut e)
+    .Ok(())
+}
+
+// Companion method forwarders
+
+pub fn NativeEngine.mesh_data(e: NativeEngine, h: Handle) -> Result<MeshData, ShimError> {
+    mesh_data(e, h)
+}
+
+pub fn NativeEngine.set_mesh_data(mut e: NativeEngine, h: Handle, move md: MeshData) -> Result<(), ShimError> {
+    set_mesh_data(mut e, h, move md)
+}
+
+pub fn NativeEngine.mesh_geometry(e: NativeEngine, h: Handle) -> Result<MeshGeometry, ShimError> {
+    mesh_geometry(e, h)
+}
+
+pub fn NativeEngine.mesh_replace(mut e: NativeEngine, h: Handle, geom: MeshGeometry) -> Result<(), ShimError> {
+    mesh_replace(mut e, h, geom)
+}
+
+pub fn NativeEngine.mesh_replace_dropping_attrs(mut e: NativeEngine, h: Handle, geom: MeshGeometry) -> Result<(), ShimError> {
+    mesh_replace_dropping_attrs(mut e, h, geom)
+}
+
+pub fn NativeEngine.mesh_set_smooth(mut e: NativeEngine, obj: str, smooth: bool) -> Result<(), ShimError> {
+    mesh_set_smooth(mut e, obj, smooth)
+}
+
+pub fn NativeEngine.mesh_upload(mut e: NativeEngine, obj_name: str, verts_xyz: [f32], face_verts: [i32], face_sizes: [i32], smooth: bool) -> Result<(), ShimError> {
+    mesh_upload(mut e, obj_name, verts_xyz, face_verts, face_sizes, smooth)
+}
+
+pub fn NativeEngine.mesh_stack_decline(e: NativeEngine, object: Handle) -> Result<Option<StackDecline>, ShimError> {
+    mesh_stack_decline(e, object)
+}
+
+pub fn NativeEngine.foreach_get_floats(e: NativeEngine, h: Handle, collection: str, attribute: str, width: u64) -> Result<Vec<f32>, ShimError> {
+    foreach_get_floats(e, h, collection, attribute, width)
+}
+
+pub fn NativeEngine.foreach_get_ints(e: NativeEngine, h: Handle, collection: str, attribute: str, width: u64) -> Result<Vec<i32>, ShimError> {
+    foreach_get_ints(e, h, collection, attribute, width)
+}
+
+pub fn NativeEngine.foreach_set_floats(mut e: NativeEngine, h: Handle, collection: str, attribute: str, values: [f32]) -> Result<(), ShimError> {
+    foreach_set_floats(mut e, h, collection, attribute, values)
+}
+
+pub fn NativeEngine.mesh_attributes(e: NativeEngine, h: Handle) -> Result<Vec<MeshAttributeInfo>, ShimError> {
+    mesh_attributes(e, h)
+}
+
+pub fn NativeEngine.mesh_attribute_get(e: NativeEngine, h: Handle, name: str) -> Result<Option<MeshAttribute>, ShimError> {
+    mesh_attribute_get(e, h, name)
+}
+
+pub fn NativeEngine.mesh_attribute_set(mut e: NativeEngine, h: Handle, name: str, domain: MeshAttributeDomain, ty: MeshAttributeType, move values: MeshAttributeValues) -> Result<(), ShimError> {
+    mesh_attribute_set(mut e, h, name, domain, ty, move values)
+}
+
+pub fn NativeEngine.mesh_attribute_remove(mut e: NativeEngine, h: Handle, name: str) -> Result<(), ShimError> {
+    mesh_attribute_remove(mut e, h, name)
+}
+
+pub fn NativeEngine.mesh_uv_layer_set(mut e: NativeEngine, h: Handle, name: str, uvs: Vec<[f32; 2]>, make_active: bool) -> Result<(), ShimError> {
+    mesh_uv_layer_set(mut e, h, name, uvs, make_active)
+}
+
+pub fn NativeEngine.mesh_uv_layer_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    mesh_uv_layer_names(e, h)
+}
+
+pub fn NativeEngine.mesh_vertex_group_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    mesh_vertex_group_names(e, h)
+}
+
+pub fn NativeEngine.mesh_vertex_group_weights(e: NativeEngine, h: Handle, group: str) -> Result<Vec<f32>, ShimError> {
+    mesh_vertex_group_weights(e, h, group)
+}
+
+pub fn NativeEngine.vertex_group_new(mut e: NativeEngine, h: Handle, name: str) -> Result<Handle, ShimError> {
+    vertex_group_new(mut e, h, name)
+}
+
+pub fn NativeEngine.vertex_group_assign(mut e: NativeEngine, h: Handle, group: str, indices: [i32], weights: [f32], mode: i32) -> Result<i32, ShimError> {
+    vertex_group_assign(mut e, h, group, indices, weights, mode)
+}
+
+pub fn NativeEngine.vertex_group_weights(e: NativeEngine, h: Handle, group: str, vertices: u64) -> Result<Vec<f32>, ShimError> {
+    vertex_group_weights(e, h, group, vertices)
+}
+
+pub fn NativeEngine.vertex_groups_assign_batch(mut e: NativeEngine, h: Handle, groups: [(str, Vec<i32>, Vec<f32>)]) -> Result<(), ShimError> {
+    vertex_groups_assign_batch(mut e, h, groups)
+}
+
+pub fn NativeEngine.vertex_groups_remove(mut e: NativeEngine, h: Handle, names: [str], all: bool) -> Result<Vec<str>, ShimError> {
+    vertex_groups_remove(mut e, h, names, all)
+}
+
+pub fn NativeEngine.shape_key_add(mut e: NativeEngine, object: Handle, name: str, from_mix: bool) -> Result<Handle, ShimError> {
+    shape_key_add(mut e, object, name, from_mix)
+}
+
+pub fn NativeEngine.shape_key_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    shape_key_names(e, h)
+}
+
+pub fn NativeEngine.key_block_points(e: NativeEngine, kb: Handle) -> Result<Vec<[f32; 3]>, ShimError> {
+    key_block_points(e, kb)
+}
+
+pub fn NativeEngine.key_block_set_points_flat(mut e: NativeEngine, kb: Handle, flat: [f32]) -> Result<(), ShimError> {
+    key_block_set_points_flat(mut e, kb, flat)
+}
+
+pub fn NativeEngine.pointcloud_point_count(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    pointcloud_point_count(e, h)
+}
+
+pub fn NativeEngine.pointcloud_attribute_names(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    pointcloud_attribute_names(e, h)
+}
+
+pub fn NativeEngine.pointcloud_get_attribute(e: NativeEngine, h: Handle, name: str) -> Result<Option<MeshAttribute>, ShimError> {
+    pointcloud_get_attribute(e, h, name)
+}
+
+pub fn NativeEngine.pointcloud_set_attribute(mut e: NativeEngine, h: Handle, name: str, ty: MeshAttributeType, move values: MeshAttributeValues) -> Result<(), ShimError> {
+    pointcloud_set_attribute(mut e, h, name, ty, move values)
+}
+
+pub fn NativeEngine.pointcloud_upload(mut e: NativeEngine, h: Handle, positions: [[f32; 3]], velocities: [[f32; 3]], scalars: [(str, Vec<f32>)], drop_axes: Option<Vec<[f32; 3]>>) -> Result<(), ShimError> {
+    pointcloud_upload(mut e, h, positions, velocities, scalars, drop_axes)
+}
+
+pub fn NativeEngine.instance_cloud_upload(mut e: NativeEngine, h: Handle, proto_object_name: str, proto_mesh_name: Option<str>, transforms: [[f32; 12]]) -> Result<(), ShimError> {
+    instance_cloud_upload(mut e, h, proto_object_name, proto_mesh_name, transforms)
+}
+
+pub fn NativeEngine.is_instance_cloud(e: NativeEngine, h: Handle) -> bool {
+    is_instance_cloud(e, h)
+}
+
+pub fn NativeEngine.curves_add(mut e: NativeEngine, curves: Handle, sizes: [i32]) -> Result<(), ShimError> {
+    curves_add(mut e, curves, sizes)
+}
+
+pub fn NativeEngine.curves_point_count(e: NativeEngine, curves: Handle) -> Result<u64, ShimError> {
+    curves_point_count(e, curves)
+}
+
+pub fn NativeEngine.curves_attribute_set_floats(mut e: NativeEngine, curves: Handle, attr_name: str, domain: str, width: u64, values: [f32]) -> Result<(), ShimError> {
+    curves_attribute_set_floats(mut e, curves, attr_name, domain, width, values)
+}

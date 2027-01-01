@@ -1,0 +1,25 @@
+Package {
+    name: "ba_ffi"
+    version: "0.7.5"
+    caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Process]
+    test_caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Process]
+    ffi: Ffi {
+        symbols: ["ba_*", "@indirect"]
+        common: Link {
+            c_sources: ["ffi_os.c", "host_vtable.c"]
+            include_dirs: ["include"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+        macos: Link {
+            c_flags: ["-fPIC"]
+            libs: ["pthread"]
+        }
+        linux: Link {
+            c_flags: ["-fPIC"]
+            libs: ["pthread", "dl", "m"]
+        }
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

@@ -1,0 +1,334 @@
+namespace ba_blend
+
+// Blender corner-normal spaces. A short2 encodes angles relative to the
+// ordered smooth fan at a vertex, not an octahedral world-space vector.
+
+priv const msp_NONE: u32 = 4294967295u32
+priv const msp_SHARP: u32 = 4294967294u32
+
+priv fn msp_position_at(positions: [[f32; 3]], index: i32) -> Result<[f32; 3], BlendError> {
+    if index < 0i32 {
+        return .Err(err_invalid("invalid corner vertex"))
+    }
+    let i = index.to_u64()
+    if i >= positions.len() {
+        return .Err(err_invalid("invalid corner vertex"))
+    }
+    .Ok(positions[i])
+}
+
+priv fn msp_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn msp_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn msp_normalize(vector: [f32; 3]) -> [f32; 3] {
+    let length = std.f32.sqrt(msp_dot(vector, vector))
+    if length > 0.0f32 {
+        [vector[0] / length, vector[1] / length, vector[2] / length]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn msp_corner_angle(dot: f32) -> f32 {
+    let m = 1.0f32 - (1.0f32 - std.f32.min(std.f32.abs(dot), 1.0f32))
+    let inner = 0.07798048f32 - m * 0.02164095f32
+    let angle = std.f32.sqrt(1.0f32 - m) * (std.f32.HALF_PI + m * (-0.21330099f32 + m * inner))
+    if dot < 0.0f32 {
+        std.f32.PI - angle
+    } else {
+        angle
+    }
+}
+
+priv fn msp_face_normal(positions: [[f32; 3]], verts: [i32]) -> Result<[f32; 3], BlendError> {
+    let n0: f32 = 0.0f32
+    let n1: f32 = 0.0f32
+    let n2: f32 = 0.0f32
+    let a = msp_position_at(positions, verts[verts.len() - 1u64])?
+    for i in 0u64..verts.len() {
+        let b = msp_position_at(positions, verts[i])?
+        n0 += (a[1] - b[1]) * (a[2] + b[2])
+        n1 += (a[2] - b[2]) * (a[0] + b[0])
+        n2 += (a[0] - b[0]) * (a[1] + b[1])
+        a = b
+    }
+    let d = n0 * n0 + n1 * n1 + n2 * n2
+    if d > 1e-35f32 {
+        let scale = 1.0f32 / std.f32.sqrt(d)
+        return .Ok([n0 * scale, n1 * scale, n2 * scale])
+    }
+    .Ok([0.0f32, 0.0f32, 1.0f32])
+}
+
+priv fn msp_point_at(positions: [[f32; 3]], corner_verts: [i32], i: u64) -> [f32; 3] {
+    let vi = corner_verts[i].to_u64()
+    positions[vi]
+}
+
+priv fn msp_direction(positions: [[f32; 3]], corner_verts: [i32], center: [f32; 3], i: u64) -> [f32; 3] {
+    msp_normalize(msp_sub(msp_point_at(positions, corner_verts, i), center))
+}
+
+priv fn msp_corner_next(f_index: u32, face_offsets: [i32], c: u64) -> u64 {
+    let f = f_index.to_u64()
+    let end = face_offsets[f + 1u64].to_u64()
+    if c + 1u64 == end {
+        face_offsets[f].to_u64()
+    } else {
+        c + 1u64
+    }
+}
+
+priv fn msp_corner_prev(f_index: u32, face_offsets: [i32], c: u64) -> u64 {
+    let f = f_index.to_u64()
+    let start = face_offsets[f].to_u64()
+    if c == start {
+        face_offsets[f + 1u64].to_u64() - 1u64
+    } else {
+        c - 1u64
+    }
+}
+
+priv fn msp_decode(n: [f32; 3], first: [f32; 3], last: [f32; 3], alpha: f32, pair: [i16; 2]) -> [f32; 3] {
+    let limit = 1.0f32 - 1e-4f32
+    let a = msp_dot(n, first)
+    let b = msp_dot(n, last)
+    if pair[0] == 0i16 || std.f32.abs(a) >= limit || std.f32.abs(b) >= limit || alpha == 0.0f32 {
+        return n
+    }
+    let ax: [f32; 3] = [n[0] * a, n[1] * a, n[2] * a]
+    let x = msp_normalize(msp_sub(first, ax))
+    let y = msp_normalize([
+        n[1] * x[2] - n[2] * x[1],
+        n[2] * x[0] - n[0] * x[2],
+        n[0] * x[1] - n[1] * x[0],
+    ])
+    let bx: [f32; 3] = [n[0] * b, n[1] * b, n[2] * b]
+    let end = msp_normalize(msp_sub(last, bx))
+    let cos = msp_dot(x, end)
+    let beta = if cos >= limit {
+        std.f32.TAU
+    } else if msp_dot(y, end) < 0.0f32 {
+        std.f32.TAU - msp_corner_angle(cos)
+    } else {
+        msp_corner_angle(cos)
+    }
+    let q0 = pair[0].to_f32() / 32767.0f32
+    let q1 = pair[1].to_f32() / 32767.0f32
+    let a0 = q0 * (if pair[0] > 0i16 { alpha } else { std.f32.TAU - alpha })
+    let a1 = q1 * (if pair[1] > 0i16 { beta } else { std.f32.TAU - beta })
+    let (sa, ca) = std.f32.sin_cos(a0)
+    let (sb, cb) = std.f32.sin_cos(a1)
+    [
+        ca * n[0] + sa * (cb * x[0] + sb * y[0]),
+        ca * n[1] + sa * (cb * x[1] + sb * y[1]),
+        ca * n[2] + sa * (cb * x[2] + sb * y[2]),
+    ]
+}
+
+pub fn msp_resolve(mut m: Mesh) -> Result<(), BlendError> {
+    let pairs: Vec<[i16; 2]> = Vec.new<[i16; 2]>()
+    let is_corner_encoded: bool = false
+    if m.custom_normals is .Some(cn) {
+        match cn {
+            .Encoded { domain, values } => {
+                if domain == MeshDomain.Corner {
+                    is_corner_encoded = true
+                    pairs = values.clone()
+                }
+            }
+            .Float { domain, values } => {}
+        }
+    }
+    if !is_corner_encoded {
+        return .Ok(())
+    }
+    let all_zero: bool = true
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        if p[0] != 0i16 || p[1] != 0i16 {
+            all_zero = false
+            break
+        }
+    }
+    if all_zero {
+        return .Ok(())
+    }
+    let count = m.corner_verts.len()
+    if m.corner_edges.len() != count || pairs.len() != count || m.face_offsets.len() < 2u64 {
+        return .Err(err_invalid("missing custom normal topology"))
+    }
+    for fi in 0u64..m.face_offsets.len() {
+        if m.face_offsets[fi] < 0i32 {
+            return .Err(err_invalid("missing custom normal topology"))
+        }
+        if fi > 0u64 && m.face_offsets[fi] < m.face_offsets[fi - 1u64] {
+            return .Err(err_invalid("missing custom normal topology"))
+        }
+    }
+    let last_f = m.face_offsets[m.face_offsets.len() - 1u64]
+    if count > 2147483647u64 || last_f != count.to_i32() {
+        return .Err(err_invalid("missing custom normal topology"))
+    }
+    let face_count = m.face_offsets.len() - 1u64
+    let faces = Vec.with_capacity<[f32; 3]>(face_count)
+    let owner = Vec.with_capacity<u32>(count)
+    for _ in 0u64..count {
+        owner.push(0u32)
+    }
+    let sides = Vec.with_capacity<[u32; 2]>(m.edges.len())
+    for _ in 0u64..m.edges.len() {
+        sides.push([msp_NONE, msp_NONE])
+    }
+    for f in 0u64..face_count {
+        let start = m.face_offsets[f].to_u64()
+        let end = m.face_offsets[f + 1u64].to_u64()
+        if start > end || end > count {
+            return .Err(err_invalid("missing custom normal topology"))
+        }
+        faces.push(msp_face_normal(m.positions, m.corner_verts[start..end])?)
+        for ci in start..end {
+            owner[ci] = f.to_u32()
+        }
+        for ci in start..end {
+            let edge_i = m.corner_edges[ci]
+            if edge_i < 0i32 {
+                return .Err(err_invalid("invalid custom normal edge"))
+            }
+            let edge = edge_i.to_u64()
+            if edge >= sides.len() {
+                return .Err(err_invalid("invalid custom normal edge"))
+            }
+            let sharp: bool = false
+            if f < m.sharp_face.len() && m.sharp_face[f] {
+                sharp = true
+            }
+            if edge < m.sharp_edge.len() && m.sharp_edge[edge] {
+                sharp = true
+            }
+            let side = sides[edge]
+            if sharp || side[1] != msp_NONE {
+                sides[edge] = [msp_SHARP, msp_SHARP]
+            } else if side[0] == msp_NONE {
+                sides[edge] = [ci.to_u32(), side[1]]
+            } else {
+                sides[edge] = [side[0], ci.to_u32()]
+            }
+        }
+    }
+    let link = Vec.with_capacity<u32>(count)
+    for _ in 0u64..count {
+        link.push(msp_NONE)
+    }
+    let boundary = Vec.with_capacity<bool>(count)
+    for _ in 0u64..count {
+        boundary.push(true)
+    }
+    for si in 0u64..sides.len() {
+        let side = sides[si]
+        if side[1] >= msp_SHARP {
+            continue
+        }
+        let a = side[0].to_u64()
+        let b = side[1].to_u64()
+        if a >= count || b >= count {
+            return .Err(err_invalid("invalid custom normal edge"))
+        }
+        let next_a = msp_corner_next(owner[a], m.face_offsets, a)
+        let next_b = msp_corner_next(owner[b], m.face_offsets, b)
+        if m.corner_verts[a] == m.corner_verts[next_b] && m.corner_verts[b] == m.corner_verts[next_a] {
+            link[next_a] = b.to_u32()
+            link[next_b] = a.to_u32()
+            boundary[a] = false
+            boundary[b] = false
+        }
+    }
+    let result = Vec.with_capacity<[f32; 3]>(count)
+    for _ in 0u64..count {
+        result.push([0.0f32, 0.0f32, 0.0f32])
+    }
+    let fan: Vec<u64> = Vec.new<u64>()
+    for open_i in 0u64..2u64 {
+        let open = open_i == 0u64
+        for start in 0u64..count {
+            if boundary[start] != open {
+                continue
+            }
+            if link[start] == msp_SHARP {
+                continue
+            }
+            let center = msp_point_at(m.positions, m.corner_verts, start)
+            fan.clear()
+            let c: u64 = start
+            let n0: f32 = 0.0f32
+            let n1: f32 = 0.0f32
+            let n2: f32 = 0.0f32
+            let sum0: i64 = 0i64
+            let sum1: i64 = 0i64
+            while true {
+                fan.push(c)
+                let pc = msp_corner_prev(owner[c], m.face_offsets, c)
+                let nc = msp_corner_next(owner[c], m.face_offsets, c)
+                let dprev = msp_direction(m.positions, m.corner_verts, center, pc)
+                let dnext = msp_direction(m.positions, m.corner_verts, center, nc)
+                let angle = msp_corner_angle(msp_dot(dprev, dnext))
+                let normal = faces[owner[c].to_u64()]
+                n0 += normal[0] * angle
+                n1 += normal[1] * angle
+                n2 += normal[2] * angle
+                let q = pairs[c]
+                sum0 += q[0].to_i64()
+                sum1 += q[1].to_i64()
+                let other = link[c]
+                link[c] = msp_SHARP
+                if other == msp_NONE || other.to_u64() == start {
+                    break
+                }
+                if other == msp_SHARP || fan.len() > count {
+                    return .Err(err_invalid("invalid corner fan"))
+                }
+                c = other.to_u64()
+            }
+            let n: [f32; 3] = [n0, n1, n2]
+            let start_face = owner[start].to_u64()
+            if fan.len() == 1u64 || msp_dot(n, n) == 0.0f32 {
+                n = faces[start_face]
+            } else {
+                n = msp_normalize(n)
+            }
+            let next_start = msp_corner_next(owner[start], m.face_offsets, start)
+            let prev_c = msp_corner_prev(owner[c], m.face_offsets, c)
+            let first = msp_direction(m.positions, m.corner_verts, center, next_start)
+            let last = msp_direction(m.positions, m.corner_verts, center, prev_c)
+            let alpha: f32 = 0.0f32
+            for fi in 0u64..fan.len() {
+                let ci = fan[fi]
+                let ni = msp_corner_next(owner[ci], m.face_offsets, ci)
+                let di = msp_direction(m.positions, m.corner_verts, center, ni)
+                alpha += msp_corner_angle(msp_dot(n, di))
+            }
+            let extra = open && (fan.len() == 1u64 || m.corner_verts[prev_c] != m.corner_verts[next_start])
+            if extra {
+                alpha += msp_corner_angle(msp_dot(n, last))
+            }
+            let denom: u64 = fan.len()
+            if extra {
+                denom += 1u64
+            }
+            alpha /= denom.to_f32()
+            let flen = fan.len().to_i64()
+            let avg: [i16; 2] = [(sum0 / flen).to_i16(), (sum1 / flen).to_i16()]
+            let value = msp_decode(n, first, last, alpha, avg)
+            for fi in 0u64..fan.len() {
+                result[fan[fi]] = value
+            }
+        }
+    }
+    m.custom_normals = .Some(CustomNormals.Float { domain: MeshDomain.Corner, values: result })
+    .Ok(())
+}

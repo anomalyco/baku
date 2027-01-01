@@ -1,0 +1,84 @@
+// CONTRACT:
+//   namespace: ba_fluid_gpu.k.droplets
+//   source WGSL: crates/ba-fluid-gpu/src/precipitation/droplets.wgsl
+//
+//   Entry points:
+//     main  workgroup_size = (128, 1, 1)  param_words = 4
+//       direct 1D dispatch: dispatch_workgroups(ceil(count / 128), 1, 1)
+//       (linear id via kc.flat_id(128u32), identical to id.x under 1D dispatch)
+//
+//   pr_params layout (4 words, padded to a multiple of 4):
+//     word 0      : target_data_len = arrayLength(&target_data) in f32 elements
+//     word 1..3   : _pad (unused)
+//
+//   Buffer slots (per entry point):
+//     main:
+//       slot 0  ro_f  source       = array<Streak>, 12 f32 words per Streak
+//                                    { head: vec4f (words 0..3), tail: vec4f (4..7),
+//                                      motion: vec4f (8..11) }; only head is read
+//       slot 1  rw_f  target_data  = array<f32>, 10 f32 elements per streak:
+//                                    [6*i .. 6*i+3]   = min AABB (p - r)
+//                                    [6*i+3 .. 6*i+6] = max AABB (p + r)
+//                                    [6*count + 4*i .. +3] = p.xyz, r
+//
+//   Exact WGSL semantics ported:
+//     count = target_data_len / 10u; if i >= count return;
+//     p = source[i].head; r = p.w * 0.5;
+//     offset = 6u*count + 4u*i;
+//     for j in 0..3:
+//       target_data[6u*i + j]     = p[j] - r
+//       target_data[6u*i + 3u + j] = p[j] + r
+//       target_data[offset + j]   = p[j]
+//     target_data[offset + 3u]    = r
+
+namespace ba_fluid_gpu.k.droplets
+
+pub const PARAM_WORDS: u32 = 4u32
+
+pub const PARAM_TARGET_DATA_LEN: u32 = 0u32
+
+pub const SLOT_SOURCE: u32 = 0u32
+pub const SLOT_TARGET_DATA: u32 = 1u32
+
+pub fn main_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let data_len = ba_fluid_gpu.kc.pu(PARAM_TARGET_DATA_LEN)
+        let count = data_len.div(ba_fluid_gpu.kc.u(10u32))
+        graphics.shaders.return_if(i.ge(count))
+
+        let p = ba_fluid_gpu.kc.ro_f_v4(SLOT_SOURCE, i.mul(ba_fluid_gpu.kc.u(3u32)))
+        let r = p.w.mul(ba_fluid_gpu.kc.f(0.5f32))
+        let six_i = i.mul(ba_fluid_gpu.kc.u(6u32))
+        let offset = count.mul(ba_fluid_gpu.kc.u(6u32)).add(i.mul(ba_fluid_gpu.kc.u(4u32)))
+        let target = graphics.shaders.rw_buffer_f32(SLOT_TARGET_DATA)
+
+        let j = graphics.shaders.begin_for(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(3u32), 3u32)
+            let pj = ba_fluid_gpu.kc.vec4_at(p, j)
+            target.store(six_i.add(j), pj.sub(r))
+            target.store(six_i.add(ba_fluid_gpu.kc.u(3u32)).add(j), pj.add(r))
+            target.store(offset.add(j), pj)
+        graphics.shaders.end_for()
+
+        target.store(offset.add(ba_fluid_gpu.kc.u(3u32)), r)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "droplets.main")?
+    }
+}
+
+pub fn kernel_names() -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("main")
+    move names
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "main" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "droplets",
+            name: "main",
+            param_words: PARAM_WORDS,
+            program: main_program()?,
+        })
+    }
+    .None
+}

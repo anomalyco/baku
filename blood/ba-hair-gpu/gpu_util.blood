@@ -1,0 +1,447 @@
+namespace ba_hair_gpu
+
+// Shared GPU dispatch and shader plumbing for the hair kernels.
+
+@derive(Eq, Show)
+pub struct ShaderSource {
+    pub group: str
+    pub name: str
+    pub slang: str
+    pub hash: str
+}
+
+pub fn wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, param_words: u32) -> str fails { Error } {
+    let uniform_args: Vec<str> = Vec.with_capacity(param_words.to_u64())
+    let k = 0u32
+    while k < param_words {
+        uniform_args.push("pr_params.p${k}")
+        k = k + 1u32
+    }
+    let cs = try {
+        prog.slang("cs_main", uniform_args)?
+    } catch {
+        graphics.shaders.MissingInput { index } => fail err_gpu("shader is missing uniform input lane ${index}")
+    }
+    if param_words == 0u32 {
+        return cs.source.clone()
+    }
+    let out = ""
+    out.push("struct PrParams {\n")
+    let j = 0u32
+    while j < param_words {
+        out.push("    uint p${j};\n")
+        j = j + 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(cs.source)
+    out
+}
+
+pub fn make_manifest(prog: graphics.shaders.ComputeProgram, param_words: u32) -> graphics.shaders.BindingManifest fails { Error } {
+    let m = prog.manifest()
+    if param_words == 0u32 {
+        return m
+    }
+    let bytes = checked_mul_u32(param_words, 4u32) ?? fail err_invalid("uniform parameter block is too large")
+    try {
+        m.add_uniform("pr_params", 0u32, 0u32, 0u32, bytes, graphics.shaders.StageMask.compute())?
+    } catch {
+        _ => fail err_gpu("uniform parameter block could not be declared")
+    }
+    m
+}
+
+pub fn make_kernel_module(
+    backend: graphics.gpu.BackendKind,
+    msl: str,
+    spv_b64: str,
+) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    match backend {
+        .Metal => graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(msl)
+            params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+        }
+        .Vulkan => {
+            let encoded = std.bytes.of_str(spv_b64)
+            let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+                std.Malformed { .. } => fail err_gpu("vulkan shader SPIR-V base64 is invalid")
+            }
+            graphics.dispatch.gpu.KernelModule {
+                format: .Spirv
+                entry: "main"
+                bytes: move decoded
+                params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+            }
+        }
+        _ => fail err_invalid("unsupported shader backend: ${backend}")
+    }
+}
+
+pub fn gpu_err(cause: graphics.gpu.Error) -> Error {
+    err_gpu("gpu error: ${cause}")
+}
+
+pub fn gpu_err_with_detail(cause: graphics.gpu.Error) -> Error needs { graphics.gpu.Gpu } {
+    let detail = graphics.gpu.Gpu.last_error_detail()
+    match detail {
+        .Some(d) => err_gpu("gpu error: ${cause} (${d})")
+        .None => gpu_err(cause)
+    }
+}
+
+pub fn dispatch_err(e: graphics.dispatch.Error) -> Error {
+    err_gpu("dispatch error: ${e}")
+}
+
+// ---------------------------------------------------------------------------
+// Kernel cache
+// ---------------------------------------------------------------------------
+
+pub struct KernelCache {
+    pub sigs: Map<str, graphics.dispatch.Kernel>
+    pub next_id: u64
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    KernelCache { sigs: Map.new<str, graphics.dispatch.Kernel>(), next_id: 0u64 }
+}
+
+pub fn KernelCache.alloc_scope(mut c: KernelCache, prefix: str) -> str {
+    let id = c.next_id
+    c.next_id = id + 1u64
+    "${prefix}${id}/"
+}
+
+pub fn KernelCache.get(c: KernelCache, name: str) -> Option<graphics.dispatch.Kernel> {
+    c.sigs.get_cloned(name)
+}
+
+pub fn KernelCache.ensure_prog(
+    mut c: KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    prog: graphics.shaders.ComputeProgram,
+    module: graphics.dispatch.gpu.KernelModule,
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    if c.sigs.contains(name) {
+        return
+    }
+    let sig = try {
+        runner.set_kernel(name, prog, module)?
+    } catch {
+        e => fail err_gpu("failed to register gpu kernel ${name}: ${e}")
+    }
+    c.sigs.insert(name.clone(), move sig)
+}
+
+pub fn KernelCache.ensure_cpu(
+    mut c: KernelCache,
+    mut runner: graphics.dispatch.cpu.Runner,
+    name: str,
+    move prog: graphics.shaders.ComputeProgram,
+) -> () fails { Error } {
+    if c.sigs.contains(name) {
+        return
+    }
+    let sig = try {
+        runner.set_kernel(name, move prog)?
+    } catch {
+        graphics.dispatch.cpu.Error { .. } => fail err_gpu("failed to register cpu kernel ${name}")
+    }
+    c.sigs.insert(name.clone(), move sig)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch bindings and lists
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SlotBind {
+    pub group: u32
+    pub binding: u32
+    pub access: graphics.dispatch.Access
+    pub resource: graphics.dispatch.ResourceId
+    pub offset: u64
+    pub size: Option<u64>
+    pub needs_prior: bool
+}
+
+priv fn sb_make(
+    group: u32,
+    binding: u32,
+    resource: graphics.dispatch.ResourceId,
+    access: graphics.dispatch.Access,
+    offset: u64,
+    size: Option<u64>,
+    needs_prior: bool,
+) -> SlotBind {
+    SlotBind { group, binding, access, resource, offset, size, needs_prior }
+}
+
+pub fn sb_ro_f(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 1u32 + slot, resource, .Read, 0u64, .None, false)
+}
+
+pub fn sb_ro_w(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 1u32 + slot, resource, .Read, 0u64, .None, false)
+}
+
+pub fn sb_ro_u(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 8u32 + slot, resource, .Read, 0u64, .None, false)
+}
+
+pub fn sb_rw_f(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + slot, resource, .ReadWrite, 0u64, .None, true)
+}
+
+pub fn sb_rw_w(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + slot, resource, .ReadWrite, 0u64, .None, true)
+}
+
+pub fn sb_rw_u(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + slot, resource, .ReadWrite, 0u64, .None, true)
+}
+
+pub fn sb_rw_i(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + slot, resource, .ReadWrite, 0u64, .None, true)
+}
+
+pub fn sb_ro_f_slice(slot: u32, resource: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(0u32, 1u32 + slot, resource, .Read, offset, .Some(size), false)
+}
+
+pub fn sb_ro_w_slice(slot: u32, resource: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(0u32, 1u32 + slot, resource, .Read, offset, .Some(size), false)
+}
+
+pub fn sb_ro_u_slice(slot: u32, resource: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(0u32, 8u32 + slot, resource, .Read, offset, .Some(size), false)
+}
+
+pub fn sb_rw_f_slice(slot: u32, resource: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 16u32 + slot, resource, .ReadWrite, offset, .Some(size), true)
+}
+
+pub fn sb_rw_w_slice(slot: u32, resource: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 16u32 + slot, resource, .ReadWrite, offset, .Some(size), true)
+}
+
+pub fn sb_rw_u_slice(slot: u32, resource: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 24u32 + slot, resource, .ReadWrite, offset, .Some(size), true)
+}
+
+pub fn sb_rw_i_slice(slot: u32, resource: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 24u32 + slot, resource, .ReadWrite, offset, .Some(size), true)
+}
+
+pub fn sb_rw_f_out(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + slot, resource, .ReadWrite, 0u64, .None, false)
+}
+
+pub fn sb_rw_w_out(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + slot, resource, .ReadWrite, 0u64, .None, false)
+}
+
+pub fn sb_rw_u_out(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + slot, resource, .ReadWrite, 0u64, .None, false)
+}
+
+pub fn sb_rw_i_out(slot: u32, resource: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + slot, resource, .ReadWrite, 0u64, .None, false)
+}
+
+pub fn bind_for_sig(sig: graphics.dispatch.Kernel, slot_binds: Vec<SlotBind>) -> Vec<graphics.dispatch.Binding> fails { Error } {
+    let out: Vec<graphics.dispatch.Binding> = Vec.with_capacity(slot_binds.len())
+    for sb in slot_binds {
+        let found = for kb in sig.bindings {
+            if kb.group != sb.group || kb.binding != sb.binding { continue }
+            if kb.access != sb.access {
+                fail err_invalid("binding (${sb.group}, ${sb.binding}) access disagrees with kernel ${sig.name}")
+            }
+            break true
+        } else { false }
+        if !found {
+            fail err_invalid("kernel ${sig.name} has no binding (${sb.group}, ${sb.binding})")
+        }
+        let kind = graphics.dispatch.BindingKind.Buffer {
+            resource: sb.resource
+            offset: sb.offset
+            size: sb.size
+            access: sb.access
+            needs_prior: sb.needs_prior
+        }
+        out.push(graphics.dispatch.Binding { group: sb.group, binding: sb.binding, kind: move kind })
+    }
+    out
+}
+
+pub fn push_dispatch(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    extent: graphics.dispatch.Extent,
+    binds: Vec<SlotBind>,
+    words: Vec<u32>,
+) -> () fails { Error } {
+    let kernel_name = sig.name.clone()
+    let bindings = bind_for_sig(sig, binds)?
+    list.declare(sig.clone())
+    let uniforms: Vec<graphics.dispatch.UniformBinding> = []
+    if !words.is_empty() {
+        uniforms.push(graphics.dispatch.UniformBinding.inline(0u32, 0u32, words.clone()))
+    }
+    let dispatch = graphics.dispatch.Dispatch {
+        kernel: kernel_name
+        extent
+        bindings: move bindings
+        uniforms: move uniforms
+        params: .None
+    }
+    list.compute(move dispatch)
+}
+
+pub fn push_dispatch_ubo_buf(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    extent: graphics.dispatch.Extent,
+    binds: Vec<SlotBind>,
+    ubo: graphics.dispatch.ResourceId,
+    offset: u64,
+    size: u64,
+) -> () fails { Error } {
+    let kernel_name = sig.name.clone()
+    let bindings = bind_for_sig(sig, binds)?
+    list.declare(sig.clone())
+    let uniforms: Vec<graphics.dispatch.UniformBinding> = []
+    uniforms.push(graphics.dispatch.UniformBinding.buffer(0u32, 0u32, ubo, offset, size))
+    let dispatch = graphics.dispatch.Dispatch {
+        kernel: kernel_name
+        extent
+        bindings: move bindings
+        uniforms: move uniforms
+        params: .None
+    }
+    list.compute(move dispatch)
+}
+
+pub fn push_persistent(mut list: graphics.dispatch.List, name: str, size: u64) -> graphics.dispatch.ResourceId {
+    list.push(graphics.dispatch.Resource {
+        name: name.clone()
+        kind: .Buffer { size }
+        lifetime: .Persistent
+        seed: .Host
+    })
+}
+
+pub fn push_persistent_zero(mut list: graphics.dispatch.List, name: str, size: u64) -> graphics.dispatch.ResourceId {
+    list.push(graphics.dispatch.Resource {
+        name: name.clone()
+        kind: .Buffer { size }
+        lifetime: .Persistent
+        seed: .Zero
+    })
+}
+
+pub fn push_input(mut list: graphics.dispatch.List, name: str, size: u64) -> graphics.dispatch.ResourceId {
+    list.push_resource(name, size, .Input)
+}
+
+pub fn push_output(mut list: graphics.dispatch.List, name: str, size: u64) -> graphics.dispatch.ResourceId {
+    list.push_resource(name, size, .Output)
+}
+
+pub fn push_scratch(mut list: graphics.dispatch.List, name: str, size: u64) -> graphics.dispatch.ResourceId {
+    list.push_resource(name, size, .Scratch)
+}
+
+// ---------------------------------------------------------------------------
+// Device limits and runner wrappers
+// ---------------------------------------------------------------------------
+
+pub fn backend_label(caps: graphics.gpu.DeviceCapabilities) -> str {
+    match caps.backend {
+        .Metal => "metal"
+        .Vulkan => "vulkan"
+        .D3d12 => "d3d12"
+        .WebGpu => "webgpu"
+        .Sim => "sim"
+    }
+}
+
+pub fn storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    let max_buffer = caps.max_buffer_size
+    let binding = caps.max_storage_buffer_binding_size
+    if binding == 0u64 {
+        return max_buffer
+    }
+    if max_buffer == 0u64 {
+        return binding
+    }
+    std.num.min(max_buffer, binding)
+}
+
+pub fn uniform_align(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    let raw = caps.min_uniform_offset_align.to_u64()
+    let floor = graphics.dispatch.BINDING_ALIGNMENT
+    if raw > floor { raw } else { floor }
+}
+
+pub fn runner_write(
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    words: [u32],
+    generation: Option<u64> = .None,
+) -> () needs { graphics.gpu.Gpu } {
+    runner.write(name, words, generation)
+}
+
+pub fn runner_write_range(
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    offset: u64,
+    words: [u32],
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.write_range(name, offset, words)?
+    } catch {
+        e => fail err_gpu("runner write_range ${name}: ${e}")
+    }
+}
+
+pub fn runner_read(
+    runner: graphics.dispatch.gpu.Runner,
+    name: str,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        graphics.dispatch.gpu.Runner.read(runner, name)?
+    } catch {
+        e => fail err_gpu("runner read ${name}: ${e}")
+    }
+}
+
+pub fn runner_read_range(
+    runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    offset: u64,
+    size: u64,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        graphics.dispatch.gpu.Runner.read_range(runner, name, offset, size)?
+    } catch {
+        e => fail err_gpu("runner read_range ${name}: ${e}")
+    }
+}
+
+pub fn runner_run(
+    mut runner: graphics.dispatch.gpu.Runner,
+    list: graphics.dispatch.List,
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        graphics.dispatch.gpu.Runner.run(mut runner, list)?
+    } catch {
+        graphics.dispatch.Error { kind, step } => fail err_gpu("dispatch error ${std.text.show(kind)} at step ${std.text.show(step)}")
+        graphics.dispatch.gpu.Error { .. } => fail err_gpu("gpu runner failed on list")
+    }
+}

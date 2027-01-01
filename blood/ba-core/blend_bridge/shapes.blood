@@ -1,0 +1,457 @@
+namespace ba_core.blend_bridge.shapes
+
+// Standalone shape-key evaluation at a saved frame.
+
+/// Cached shape-key metadata and precomputed delta streams for one mesh
+/// across an authored revision, avoiding per-frame `.blend` key-block decoding
+/// and delta recomputation.
+pub struct PreparedShapes {
+    pub mesh_old: u64
+    pub key_old: u64
+    pub keys: ba_blend.ShapeKeys
+    pub shapes: ba_core.anim.Shapes
+    pub vertex_count: u64
+}
+
+priv fn shp_copy_positions(v: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(v.len())
+    let i = 0u64
+    while i < v.len() {
+        out.push(v[i])
+        i += 1u64
+    }
+    return out
+}
+
+pub fn PreparedShapes.build(blend: ba_blend.Blend, mesh: ba_blend.Mesh) -> Result<Option<PreparedShapes>, ba_core.Error> {
+    let .Some(mesh_value) = blend.get(mesh.old) else {
+        return .Ok(.None)
+    }
+    if !mesh_value.ty_eq("Mesh") {
+        return .Ok(.None)
+    }
+    let keys_opt = match ba_core.anim.shape_keys(mesh_value) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.ctx(e, "invalid shape key data"))
+    }
+    let .Some(keys) = keys_opt else {
+        return .Ok(.None)
+    }
+    let .Some(key_val) = mesh_value.follow("key") else {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    if !key_val.ty_eq("Key") {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    let key_old = key_val.old
+    let shapes = ba_core.anim.prepare(keys, mesh)?
+    let prepared = PreparedShapes {
+        mesh_old: mesh.old
+        key_old: key_old
+        keys: keys
+        shapes: shapes
+        vertex_count: mesh.positions.len()
+    }
+    return .Ok(.Some(prepared))
+}
+
+pub fn PreparedShapes.evaluate(
+    s: PreparedShapes,
+    blend: ba_blend.Blend,
+    frame: f32,
+    cached_actions: Option<([ba_blend.Action], ba_core.anim.Stacks)>,
+) -> Result<Vec<[f32; 3]>, ba_core.Error> needs { ba_core.CoreOs } {
+    ba_core.ensure(std.f32.is_finite(frame), "invalid shape key animation frame")?
+    let .Some(key) = blend.get(s.key_old) else {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    if !key.ty_eq("Key") {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    let weights = Vec.with_capacity<f32>(s.keys.blocks.len())
+    let bi = 0u64
+    while bi < s.keys.blocks.len() {
+        weights.push(s.keys.blocks[bi].value)
+        bi += 1u64
+    }
+    let time = s.keys.time
+    if ba_core.anim.anim_data(key) is .Some(data) {
+        let values: ba_core.anim.Values = ba_core.anim.Values.new()
+        if cached_actions is .Some(pair) {
+            match ba_core.anim.evaluate_with(data, pair.0, frame, ba_core.anim.Values.new(), pair.1) {
+                .Ok(v) => values = v
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            let pair = shp_file_actions(blend)
+            match ba_core.anim.evaluate_with(data, pair.0, frame, ba_core.anim.Values.new(), pair.1) {
+                .Ok(v) => values = v
+                .Err(e) => return .Err(e)
+            }
+        }
+        let has_drivers = false
+        if key.follow("adt") is .Some(a) {
+            if a.ptr("drivers.first") != 0u64 {
+                has_drivers = true
+            }
+        }
+        if has_drivers {
+            match ba_core.anim.Drivers.read_at(key, frame) {
+                .Ok(drivers) => {
+                    let driven = values.clone()
+                    let eval_res = drivers.evaluate(frame, mut driven)
+                    match eval_res {
+                        .Ok(_) => {
+                            values = driven
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        ba_core.anim.apply_shapes(values, s.keys, mut weights, mut time)?
+    }
+    let coefficients = ba_core.anim.coefficients(s.keys, weights, time)?
+    ba_core.ensure(
+        coefficients.len() == s.shapes.deltas.len(),
+        "shape key coefficient count mismatch"
+    )?
+    // Filter to non-zero active delta streams while preserving exact
+    // block addition order for deterministic floating-point parity.
+    let active = Vec.with_capacity<(f32, u64)>(coefficients.len())
+    let ci = 0u64
+    while ci < coefficients.len() {
+        let c = coefficients[ci]
+        if c != 0.0f32 {
+            active.push((c, ci))
+        }
+        ci += 1u64
+    }
+    let n = s.shapes.basis.len()
+    ba_core.ensure(n == s.vertex_count, "shape key result vertex count mismatch")?
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    let all_finite = true
+    let vi = 0u64
+    while vi < n {
+        let p0: math.Vec3 = s.shapes.basis[vi]
+        let p = p0
+        let ai = 0u64
+        while ai < active.len() {
+            let c = active[ai].0
+            let di = active[ai].1
+            let delta_v: math.Vec3 = s.shapes.deltas[di][vi]
+            p = p.add(delta_v.scale(c))
+            ai += 1u64
+        }
+        if !math.Vec3.is_finite(p) {
+            all_finite = false
+        }
+        out.push([p.x, p.y, p.z])
+        vi += 1u64
+    }
+    ba_core.ensure(all_finite, "invalid shape key result position")?
+    return .Ok(out)
+}
+
+priv fn shp_file_actions(blend: ba_blend.Blend) -> (Vec<ba_blend.Action>, ba_core.anim.Stacks) {
+    let actions = blend.actions()
+    let stacks = ba_core.anim.stacks(blend, actions)
+    return (actions, stacks)
+}
+
+/// Evaluate a mesh's shape keys for `object_old` at `frame`, honoring
+/// `Object.show_only_shape_key` (`OB_SHAPE_LOCK = 1`).
+pub fn positions_for_object(
+    blend: ba_blend.Blend,
+    object_old: u64,
+    mesh: ba_blend.Mesh,
+    frame: f32,
+) -> Result<Vec<[f32; 3]>, ba_core.Error> needs { ba_core.CoreOs } {
+    let ob_opt: Option<ba_blend.Value> = .None
+    if blend.get(object_old) is .Some(v) {
+        if v.ty_eq("Object") {
+            ob_opt = .Some(v)
+        }
+    }
+    if ob_opt is .Some(ob) {
+        if (ob.int("shapeflag") & 1i64) != 0i64 {
+            let .Some(mesh_value) = blend.get(mesh.old) else {
+                return .Err(ba_core.err("missing mesh for shape keys"))
+            }
+            if !mesh_value.ty_eq("Mesh") {
+                return .Err(ba_core.err("missing mesh for shape keys"))
+            }
+            let keys_opt = match ba_core.anim.shape_keys(mesh_value) {
+                .Ok(v) => v
+                .Err(e) => return .Err(ba_core.ctx(e, "invalid shape key data"))
+            }
+            let .Some(keys) = keys_opt else {
+                return .Err(ba_core.err("mesh has no shape keys"))
+            }
+            let shapenr = ob.int("shapenr")
+            let idx: u64 = if shapenr > 1i64 { (shapenr - 1i64).to_u64() } else { 0u64 }
+            if idx < keys.blocks.len() {
+                let block = keys.blocks[idx]
+                if block.positions.len() == mesh.positions.len() {
+                    return .Ok(shp_copy_positions(block.positions.view_of()))
+                }
+            }
+        }
+    }
+    return positions(blend, mesh, frame)
+}
+
+/// Evaluate a mesh's shape keys at `frame` and return vertex positions.
+pub fn positions(
+    blend: ba_blend.Blend,
+    mesh: ba_blend.Mesh,
+    frame: f32,
+) -> Result<Vec<[f32; 3]>, ba_core.Error> needs { ba_core.CoreOs } {
+    ba_core.ensure(std.f32.is_finite(frame), "invalid shape key animation frame")?
+    let .Some(mesh_value) = blend.get(mesh.old) else {
+        return .Err(ba_core.err("missing mesh for shape keys"))
+    }
+    if !mesh_value.ty_eq("Mesh") {
+        return .Err(ba_core.err("missing mesh for shape keys"))
+    }
+    let keys_opt = match ba_core.anim.shape_keys(mesh_value) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.ctx(e, "invalid shape key data"))
+    }
+    let .Some(keys) = keys_opt else {
+        return .Err(ba_core.err("mesh has no shape keys"))
+    }
+    let .Some(key) = mesh_value.follow("key") else {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    if !key.ty_eq("Key") {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    let prepared = ba_core.anim.prepare(keys, mesh)?
+    let weights = Vec.with_capacity<f32>(keys.blocks.len())
+    let bi = 0u64
+    while bi < keys.blocks.len() {
+        weights.push(keys.blocks[bi].value)
+        bi += 1u64
+    }
+    let time = keys.time
+    if ba_core.anim.anim_data(key) is .Some(data) {
+        let actions = blend.actions()
+        let stacks = ba_core.anim.stacks(blend, actions)
+        let values: ba_core.anim.Values = match ba_core.anim.evaluate_with(data, actions, frame, ba_core.anim.Values.new(), stacks) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let has_drivers = false
+        if key.follow("adt") is .Some(a) {
+            if a.ptr("drivers.first") != 0u64 {
+                has_drivers = true
+            }
+        }
+        if has_drivers {
+            match ba_core.anim.Drivers.read_at(key, frame) {
+                .Ok(drivers) => {
+                    let driven = values.clone()
+                    let eval_res = drivers.evaluate(frame, mut driven)
+                    match eval_res {
+                        .Ok(_) => {
+                            values = driven
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        ba_core.anim.apply_shapes(values, keys, mut weights, mut time)?
+    }
+    let coefficients = ba_core.anim.coefficients(keys, weights, time)?
+    let blended = ba_core.anim.blend(prepared, coefficients)?
+    ba_core.ensure(
+        blended.len() == mesh.positions.len(),
+        "shape key result vertex count mismatch"
+    )?
+    let all_finite = true
+    let vi = 0u64
+    while vi < blended.len() {
+        if !math.Vec3.is_finite(blended[vi]) {
+            all_finite = false
+        }
+        vi += 1u64
+    }
+    ba_core.ensure(all_finite, "invalid shape key result position")?
+    let out = Vec.with_capacity<[f32; 3]>(blended.len())
+    let oi = 0u64
+    while oi < blended.len() {
+        let p = blended[oi]
+        out.push([p.x, p.y, p.z])
+        oi += 1u64
+    }
+    return .Ok(out)
+}
+
+/// Batch-evaluate a mesh's shape keys across `frames`, reading and preparing
+/// the shape-key blocks and action/fmodifier tables once instead of per frame,
+/// and reusing the previous blended buffer whenever coefficients are unchanged.
+pub fn positions_batch_for_object(
+    blend: ba_blend.Blend,
+    object_old: u64,
+    mesh: ba_blend.Mesh,
+    frames: [f32],
+) -> Result<Vec<Vec<[f32; 3]>>, ba_core.Error> needs { ba_core.CoreOs } {
+    if frames.len() == 0u64 {
+        return .Ok(Vec.new<Vec<[f32; 3]>>())
+    }
+    let .Some(mesh_value) = blend.get(mesh.old) else {
+        return .Err(ba_core.err("missing mesh for shape keys"))
+    }
+    if !mesh_value.ty_eq("Mesh") {
+        return .Err(ba_core.err("missing mesh for shape keys"))
+    }
+    let keys_opt = match ba_core.anim.shape_keys(mesh_value) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.ctx(e, "invalid shape key data"))
+    }
+    let .Some(keys) = keys_opt else {
+        return .Err(ba_core.err("mesh has no shape keys"))
+    }
+    let ob_opt: Option<ba_blend.Value> = .None
+    if blend.get(object_old) is .Some(v) {
+        if v.ty_eq("Object") {
+            ob_opt = .Some(v)
+        }
+    }
+    if ob_opt is .Some(ob) {
+        if (ob.int("shapeflag") & 1i64) != 0i64 {
+            let shapenr = ob.int("shapenr")
+            let idx: u64 = if shapenr > 1i64 { (shapenr - 1i64).to_u64() } else { 0u64 }
+            if idx < keys.blocks.len() {
+                let block = keys.blocks[idx]
+                if block.positions.len() == mesh.positions.len() {
+                    let out = Vec.with_capacity<Vec<[f32; 3]>>(frames.len())
+                    let fi = 0u64
+                    while fi < frames.len() {
+                        out.push(shp_copy_positions(block.positions.view_of()))
+                        fi += 1u64
+                    }
+                    return .Ok(out)
+                }
+            }
+        }
+    }
+    let .Some(key) = mesh_value.follow("key") else {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    if !key.ty_eq("Key") {
+        return .Err(ba_core.err("missing shape key owner"))
+    }
+    let prepared = ba_core.anim.prepare(keys, mesh)?
+    let base_weights = Vec.with_capacity<f32>(keys.blocks.len())
+    let bi = 0u64
+    while bi < keys.blocks.len() {
+        base_weights.push(keys.blocks[bi].value)
+        bi += 1u64
+    }
+    let anim_data = ba_core.anim.anim_data(key)
+    let actions = Vec.new<ba_blend.Action>()
+    let stacks_opt: Option<ba_core.anim.Stacks> = .None
+    if anim_data is .Some(_) {
+        actions = blend.actions()
+        stacks_opt = .Some(ba_core.anim.stacks(blend, actions))
+    }
+    let has_drivers = false
+    if key.follow("adt") is .Some(a) {
+        if a.ptr("drivers.first") != 0u64 {
+            has_drivers = true
+        }
+    }
+    let empty_values = ba_core.anim.Values.new()
+    let out = Vec.with_capacity<Vec<[f32; 3]>>(frames.len())
+    let prev_coeffs: Option<Vec<f32>> = .None
+    let prev_pos: Option<Vec<[f32; 3]>> = .None
+    let fi = 0u64
+    while fi < frames.len() {
+        let frame = frames[fi]
+        ba_core.ensure(std.f32.is_finite(frame), "invalid shape key animation frame")?
+        let weights = Vec.with_capacity<f32>(base_weights.len())
+        let wi = 0u64
+        while wi < base_weights.len() {
+            weights.push(base_weights[wi])
+            wi += 1u64
+        }
+        let time = keys.time
+        if anim_data is .Some(data) {
+            if stacks_opt is .Some(stacks) {
+                let values: ba_core.anim.Values = match ba_core.anim.evaluate_with(data, actions, frame, empty_values, stacks) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if has_drivers {
+                    match ba_core.anim.Drivers.read_at(key, frame) {
+                        .Ok(drivers) => {
+                            let driven = values.clone()
+                            let eval_res = drivers.evaluate(frame, mut driven)
+                            match eval_res {
+                                .Ok(_) => {
+                                    values = driven
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                ba_core.anim.apply_shapes(values, keys, mut weights, mut time)?
+            }
+        }
+        let coefficients = ba_core.anim.coefficients(keys, weights, time)?
+        if prev_coeffs is .Some(pc) {
+            if prev_pos is .Some(pp) {
+                let same = pc.len() == coefficients.len()
+                if same {
+                    let pi = 0u64
+                    while pi < coefficients.len() {
+                        if pc[pi] != coefficients[pi] {
+                            same = false
+                            break
+                        }
+                        pi += 1u64
+                    }
+                }
+                if same {
+                    out.push(shp_copy_positions(pp.view_of()))
+                    fi += 1u64
+                    continue
+                }
+            }
+        }
+        let blended = ba_core.anim.blend(prepared, coefficients)?
+        ba_core.ensure(
+            blended.len() == mesh.positions.len(),
+            "shape key result vertex count mismatch"
+        )?
+        let all_finite = true
+        let vi = 0u64
+        while vi < blended.len() {
+            if !math.Vec3.is_finite(blended[vi]) {
+                all_finite = false
+            }
+            vi += 1u64
+        }
+        ba_core.ensure(all_finite, "invalid shape key result position")?
+        let pos = Vec.with_capacity<[f32; 3]>(blended.len())
+        let pj = 0u64
+        while pj < blended.len() {
+            let p = blended[pj]
+            pos.push([p.x, p.y, p.z])
+            pj += 1u64
+        }
+        let saved = shp_copy_positions(pos.view_of())
+        prev_coeffs = .Some(coefficients)
+        prev_pos = .Some(saved)
+        out.push(pos)
+        fi += 1u64
+    }
+    return .Ok(out)
+}

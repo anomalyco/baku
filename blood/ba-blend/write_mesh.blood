@@ -1,0 +1,403 @@
+namespace ba_blend
+
+// Build Blender 5.3 Mesh records from validated polygon geometry.
+
+/// Indexed polygon mesh data in Blender's face-offset (CSR) form.
+///
+/// face_offsets has one more entry than there are faces, starting at zero
+/// and ending at corner_verts.len(); each face has at least three corners.
+/// An empty face_offsets denotes a mesh without faces.
+///
+/// edges are explicit undirected edges and keep their order. Edges implied
+/// by faces but missing from edges are appended in face/corner order.
+///
+/// uvs, when nonempty, has one UV per face corner. material_indices, when
+/// nonempty, has one slot index per face and must reference an entry in the
+/// material list on WriterScene.
+pub struct WriterGeometry {
+    pub positions: Vec<[f32; 3]> = []
+    pub edges: Vec<[i32; 2]> = []
+    pub face_offsets: Vec<i32> = []
+    pub corner_verts: Vec<i32> = []
+    pub uvs: Vec<[f32; 2]> = []
+    pub material_indices: Vec<i32> = []
+}
+
+pub fn WriterGeometry.default() -> WriterGeometry {
+    WriterGeometry {}
+}
+
+priv struct wrm_Topology {
+    edges: Vec<[i32; 2]>
+    corner_edges: Vec<i32>
+    face_count: u64
+}
+
+priv fn wrm_to_i32(value: u64) -> Result<i32, BlendError> {
+    if value > 2147483647u64 {
+        return .Err(err_invalid("mesh too large"))
+    }
+    .Ok(value.to_i32())
+}
+
+priv fn wrm_edge_pair_key(a: i32, b: i32) -> u64 {
+    let lo = a
+    let hi = b
+    if b < a {
+        lo = b
+        hi = a
+    }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn wrm_validate(geo: WriterGeometry, materials: [u64]) -> Result<wrm_Topology, BlendError> {
+    let nverts = geo.positions.len()
+    let _ = wrm_to_i32(nverts)?
+    let _ = wrm_to_i32(geo.corner_verts.len())?
+    let _ = wrm_to_i32(geo.edges.len())?
+
+    if materials.len() > 32767u64 {
+        return .Err(err_invalid("too many material slots"))
+    }
+    let pi: u64 = 0u64
+    while pi < geo.positions.len() {
+        let p = geo.positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(err_invalid("non-finite vertex position"))
+        }
+        pi += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < geo.uvs.len() {
+        let uv = geo.uvs[ui]
+        if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+            return .Err(err_invalid("non-finite uv"))
+        }
+        ui += 1u64
+    }
+
+    let corner_count = geo.corner_verts.len()
+    let has_uvs = !geo.uvs.is_empty()
+    if has_uvs && geo.uvs.len() != corner_count {
+        return .Err(err_invalid("uv count does not match corner count"))
+    }
+
+    let face_count: u64 = 0u64
+    if geo.face_offsets.is_empty() {
+        if corner_count != 0u64 {
+            return .Err(err_invalid("missing face offsets"))
+        }
+    } else {
+        let fi: u64 = 0u64
+        while fi < geo.face_offsets.len() {
+            if geo.face_offsets[fi] < 0i32 {
+                return .Err(err_invalid("negative face offset"))
+            }
+            fi += 1u64
+        }
+        let last = geo.face_offsets.len() - 1u64
+        if geo.face_offsets[0u64] != 0i32 || geo.face_offsets[last].to_u64() != corner_count {
+            return .Err(err_invalid("invalid face offsets"))
+        }
+        let fi2: u64 = 0u64
+        while fi2 + 1u64 < geo.face_offsets.len() {
+            let a = geo.face_offsets[fi2]
+            let b = geo.face_offsets[fi2 + 1u64]
+            if b < a || b - a < 3i32 {
+                return .Err(err_invalid("invalid face offset span"))
+            }
+            fi2 += 1u64
+        }
+        face_count = last
+    }
+    let _ = wrm_to_i32(face_count)?
+
+    let cv_i: u64 = 0u64
+    while cv_i < corner_count {
+        let v = geo.corner_verts[cv_i]
+        if v < 0i32 || v.to_u64() >= nverts {
+            return .Err(err_invalid("corner vertex index out of range"))
+        }
+        cv_i += 1u64
+    }
+
+    if !geo.material_indices.is_empty() {
+        if geo.material_indices.len() != face_count {
+            return .Err(err_invalid("material index count does not match faces"))
+        }
+        let mi: u64 = 0u64
+        while mi < geo.material_indices.len() {
+            let index = geo.material_indices[mi]
+            if index < 0i32 || index.to_u64() >= materials.len() {
+                return .Err(err_invalid("material slot index out of range"))
+            }
+            mi += 1u64
+        }
+    }
+
+    let edge_lookup: Map<u64, i32> = Map.new<u64, i32>()
+    let edges: Vec<[i32; 2]> = Vec.with_capacity<[i32; 2]>(geo.edges.len())
+    let ei: u64 = 0u64
+    while ei < geo.edges.len() {
+        let e = geo.edges[ei]
+        let a = e[0u64]
+        let b = e[1u64]
+        if a < 0i32 || b < 0i32 || a.to_u64() >= nverts || b.to_u64() >= nverts {
+            return .Err(err_invalid("edge vertex index out of range"))
+        }
+        let key = wrm_edge_pair_key(a, b)
+        if edge_lookup.contains(key) {
+            return .Err(err_invalid("duplicate edge"))
+        }
+        let index = wrm_to_i32(edges.len())?
+        edge_lookup.insert(key, index)
+        edges.push([a, b])
+        ei += 1u64
+    }
+
+    let corner_edges: Vec<i32> = Vec.new<i32>()
+    if corner_count != 0u64 {
+        corner_edges = Vec.with_capacity<i32>(corner_count)
+        let face: u64 = 0u64
+        while face < face_count {
+            let start = geo.face_offsets[face].to_u64()
+            let end = geo.face_offsets[face + 1u64].to_u64()
+            let corner = start
+            while corner < end {
+                let a = geo.corner_verts[corner]
+                let next_corner = if corner + 1u64 == end { start } else { corner + 1u64 }
+                let b = geo.corner_verts[next_corner]
+                let key = wrm_edge_pair_key(a, b)
+                let index = match edge_lookup.lookup(key) {
+                    .Some(v) => v
+                    .None => {
+                        if edges.len() >= 2147483647u64 {
+                            return .Err(err_invalid("mesh too large"))
+                        }
+                        let new_index = wrm_to_i32(edges.len())?
+                        edge_lookup.insert(key, new_index)
+                        edges.push([a, b])
+                        new_index
+                    }
+                }
+                corner_edges.push(index)
+                corner += 1u64
+            }
+            face += 1u64
+        }
+    }
+
+    let _ = wrm_to_i32(edges.len())?
+    .Ok(wrm_Topology {
+        edges: edges
+        corner_edges: corner_edges
+        face_count: face_count
+    })
+}
+
+priv fn wrm_byte_buffer(len: u64) -> Result<Vec<u8>, BlendError> {
+    .Ok(Vec.with_capacity<u8>(len))
+}
+
+priv fn wrm_cstr(name: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(name.len() + 1u64)
+    out.push_str(name)
+    out.push_byte(0u8)
+    out
+}
+
+priv fn wrm_attribute_record(mut w: wrt_Writer, name: str, data_type: i32, domain: i32, move data: Vec<u8>, size: i32) -> Result<wrt_Record, BlendError> {
+    let name_bytes = wrm_cstr(name)
+    let name_old = w.raw(move name_bytes)
+    let data_old = w.raw(move data)
+
+    let array = w.record("AttributeArray")?
+    array.ptr(w.dna, "data", data_old)?
+    array.int(w.dna, "size", size)?
+    array.int(w.dna, "is_single", 0i32)?
+    let array_items = Vec.with_capacity<wrt_Record>(1u64)
+    array_items.push(move array)
+    let array_old = w.array(move array_items)?
+
+    let attribute = w.record("Attribute")?
+    attribute.ptr(w.dna, "name", name_old)?
+    attribute.int(w.dna, "data_type", data_type)?
+    attribute.int(w.dna, "domain", domain)?
+    attribute.int(w.dna, "storage_type", 0i32)?
+    attribute.ptr(w.dna, "data", array_old)?
+    .Ok(attribute)
+}
+
+/// Emit a Mesh ID and its attribute, material and face-offset DATA blocks.
+///
+/// materials holds material ID addresses in slot order. The mesh uses the
+/// 5.3 AttributeStorage layout: position, .edge_verts, .corner_vert,
+/// .corner_edge, optional UVMap and optional material_index.
+pub fn wrm_emit(mut w: wrt_Writer, id: u64, name: str, geo: WriterGeometry, materials: [u64]) -> Result<(), BlendError> {
+    let topology = wrm_validate(geo, materials)?
+    let nverts = wrm_to_i32(geo.positions.len())?
+    let ncorners = wrm_to_i32(geo.corner_verts.len())?
+    let nfaces = wrm_to_i32(topology.face_count)?
+    let nedges = wrm_to_i32(topology.edges.len())?
+    let nslots = wrm_to_i32(materials.len())?
+    let has_uvs = !geo.uvs.is_empty()
+    let has_material_indices = !geo.material_indices.is_empty()
+
+    let pos_len = match bl_checked_mul(geo.positions.len(), 12u64) {
+        .Some(v) => v
+        .None => return .Err(err_invalid("mesh too large"))
+    }
+    let position_data = wrm_byte_buffer(pos_len)?
+    let pi: u64 = 0u64
+    while pi < geo.positions.len() {
+        let p = geo.positions[pi]
+        bl_push_f32_le(mut position_data, p[0])
+        bl_push_f32_le(mut position_data, p[1])
+        bl_push_f32_le(mut position_data, p[2])
+        pi += 1u64
+    }
+
+    let edge_len = match bl_checked_mul(topology.edges.len(), 8u64) {
+        .Some(v) => v
+        .None => return .Err(err_invalid("mesh too large"))
+    }
+    let edge_data = wrm_byte_buffer(edge_len)?
+    let ei: u64 = 0u64
+    while ei < topology.edges.len() {
+        let e = topology.edges[ei]
+        bl_push_i32_le(mut edge_data, e[0u64])
+        bl_push_i32_le(mut edge_data, e[1u64])
+        ei += 1u64
+    }
+
+    let cv_len = match bl_checked_mul(geo.corner_verts.len(), 4u64) {
+        .Some(v) => v
+        .None => return .Err(err_invalid("mesh too large"))
+    }
+    let corner_vert_data = wrm_byte_buffer(cv_len)?
+    let cvi: u64 = 0u64
+    while cvi < geo.corner_verts.len() {
+        bl_push_i32_le(mut corner_vert_data, geo.corner_verts[cvi])
+        cvi += 1u64
+    }
+
+    let ce_len = match bl_checked_mul(topology.corner_edges.len(), 4u64) {
+        .Some(v) => v
+        .None => return .Err(err_invalid("mesh too large"))
+    }
+    let corner_edge_data = wrm_byte_buffer(ce_len)?
+    let cei: u64 = 0u64
+    while cei < topology.corner_edges.len() {
+        bl_push_i32_le(mut corner_edge_data, topology.corner_edges[cei])
+        cei += 1u64
+    }
+
+    let uv_data = Vec.new<u8>()
+    if has_uvs {
+        let uv_len = match bl_checked_mul(geo.uvs.len(), 8u64) {
+            .Some(v) => v
+            .None => return .Err(err_invalid("mesh too large"))
+        }
+        uv_data = wrm_byte_buffer(uv_len)?
+        let uvi: u64 = 0u64
+        while uvi < geo.uvs.len() {
+            let uv = geo.uvs[uvi]
+            bl_push_f32_le(mut uv_data, uv[0u64])
+            bl_push_f32_le(mut uv_data, uv[1u64])
+            uvi += 1u64
+        }
+    }
+
+    let material_index_data = Vec.new<u8>()
+    if has_material_indices {
+        let mi_len = match bl_checked_mul(geo.material_indices.len(), 4u64) {
+            .Some(v) => v
+            .None => return .Err(err_invalid("mesh too large"))
+        }
+        material_index_data = wrm_byte_buffer(mi_len)?
+        let mii: u64 = 0u64
+        while mii < geo.material_indices.len() {
+            bl_push_i32_le(mut material_index_data, geo.material_indices[mii])
+            mii += 1u64
+        }
+    }
+
+    let face_offset_data = Vec.new<u8>()
+    if topology.face_count != 0u64 {
+        let fo_len = match bl_checked_mul(geo.face_offsets.len(), 4u64) {
+            .Some(v) => v
+            .None => return .Err(err_invalid("mesh too large"))
+        }
+        face_offset_data = wrm_byte_buffer(fo_len)?
+        let foi: u64 = 0u64
+        while foi < geo.face_offsets.len() {
+            bl_push_i32_le(mut face_offset_data, geo.face_offsets[foi])
+            foi += 1u64
+        }
+    }
+
+    let material_data = Vec.new<u8>()
+    if !materials.is_empty() {
+        let mat_len = match bl_checked_mul(materials.len(), 8u64) {
+            .Some(v) => v
+            .None => return .Err(err_invalid("mesh too large"))
+        }
+        material_data = wrm_byte_buffer(mat_len)?
+        let mat_i: u64 = 0u64
+        while mat_i < materials.len() {
+            material_data.push_u64_le(materials[mat_i])
+            mat_i += 1u64
+        }
+    }
+
+    let slot = w.reserve("ME", id, "Mesh")?
+
+    let active_uv_old: u64 = 0u64
+    let default_uv_old: u64 = 0u64
+    if has_uvs {
+        let active_name = wrm_cstr("UVMap")
+        active_uv_old = w.raw(move active_name)
+        let default_name = wrm_cstr("UVMap")
+        default_uv_old = w.raw(move default_name)
+    }
+    let material_old = w.raw(move material_data)
+    let face_offsets_old = w.raw(move face_offset_data)
+
+    let attributes = Vec.with_capacity<wrt_Record>(6u64)
+    let position_rec = wrm_attribute_record(mut w, "position", 7i32, 0i32, move position_data, nverts)?
+    attributes.push(move position_rec)
+    let edge_rec = wrm_attribute_record(mut w, ".edge_verts", 4i32, 1i32, move edge_data, nedges)?
+    attributes.push(move edge_rec)
+    let cv_rec = wrm_attribute_record(mut w, ".corner_vert", 3i32, 3i32, move corner_vert_data, ncorners)?
+    attributes.push(move cv_rec)
+    let ce_rec = wrm_attribute_record(mut w, ".corner_edge", 3i32, 3i32, move corner_edge_data, ncorners)?
+    attributes.push(move ce_rec)
+    if has_uvs {
+        let uv_rec = wrm_attribute_record(mut w, "UVMap", 6i32, 3i32, move uv_data, ncorners)?
+        attributes.push(move uv_rec)
+    }
+    if has_material_indices {
+        let mi_rec = wrm_attribute_record(mut w, "material_index", 3i32, 2i32, move material_index_data, nfaces)?
+        attributes.push(move mi_rec)
+    }
+    let attribute_count = wrm_to_i32(attributes.len())?
+    let attributes_old = w.array(move attributes)?
+
+    let mesh = w.record("Mesh")?
+    mesh.id(w.dna, "ME", name)?
+    mesh.ptr(w.dna, "mat", material_old)?
+    mesh.int(w.dna, "totvert", nverts)?
+    mesh.int(w.dna, "totedge", nedges)?
+    mesh.int(w.dna, "totpoly", nfaces)?
+    mesh.int(w.dna, "totloop", ncorners)?
+    mesh.ptr(w.dna, "poly_offset_indices", face_offsets_old)?
+    mesh.ptr(w.dna, "attribute_storage.dna_attributes", attributes_old)?
+    mesh.int(w.dna, "attribute_storage.dna_attributes_num", attribute_count)?
+    mesh.int(w.dna, "totcol", nslots)?
+    if has_uvs {
+        mesh.ptr(w.dna, "active_uv_map_attribute", active_uv_old)?
+        mesh.ptr(w.dna, "default_uv_map_attribute", default_uv_old)?
+    }
+    w.fill(slot, move mesh)
+    .Ok(())
+}

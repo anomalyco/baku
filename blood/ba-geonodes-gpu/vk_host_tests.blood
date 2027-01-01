@@ -1,0 +1,374 @@
+// The test executable owns indirect Vulkan calls. Applications using the Git package
+// can use this same layer in their root package, with their own namespace.
+namespace ba_geonodes_gpu
+
+pub layer VulkanHost: graphics.gpu_runtime.VkDispatch needs { graphics.gpu_runtime.VkCalls } {
+    // ---- Global and instance entry points -----------------------------------
+    fn get_instance_proc_addr(fp: graphics.gpu_runtime.VkProc, instance: u64, name: std.ffi.CStr) -> u64 {
+        graphics.gpu_runtime.VkCalls.get_instance_proc_addr(fp.address(), instance, name)
+    }
+    fn enumerate_instance_extension_properties_null(fp: graphics.gpu_runtime.VkProc, layer_name: u64, mut count: u32, properties: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.enumerate_instance_extension_properties_null(fp.address(), layer_name, mut count, properties)
+    }
+    fn enumerate_instance_extension_properties_arr(fp: graphics.gpu_runtime.VkProc, layer_name: u64, mut count: u32, mut properties: [u8]) -> i32 {
+        graphics.gpu_runtime.VkCalls.enumerate_instance_extension_properties_arr(fp.address(), layer_name, mut count, mut properties)
+    }
+    fn create_instance(fp: graphics.gpu_runtime.VkProc, create_info: [graphics.gpu_runtime.VkInstanceCreateInfo], allocator: u64, mut instance: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_instance(fp.address(), create_info, allocator, mut instance)
+    }
+    fn destroy_instance(fp: graphics.gpu_runtime.VkProc, instance: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_instance(fp.address(), instance, allocator)
+    }
+    fn enumerate_physical_devices_null(fp: graphics.gpu_runtime.VkProc, instance: u64, mut count: u32, devices: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.enumerate_physical_devices_null(fp.address(), instance, mut count, devices)
+    }
+    fn enumerate_physical_devices_arr(fp: graphics.gpu_runtime.VkProc, instance: u64, mut count: u32, mut devices: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.enumerate_physical_devices_arr(fp.address(), instance, mut count, mut devices)
+    }
+    fn get_physical_device_properties(fp: graphics.gpu_runtime.VkProc, physical_device: u64, mut properties: [u32]) {
+        graphics.gpu_runtime.VkCalls.get_physical_device_properties(fp.address(), physical_device, mut properties)
+    }
+    fn get_physical_device_properties2(fp: graphics.gpu_runtime.VkProc, physical_device: u64, mut properties: [u64]) {
+        graphics.gpu_runtime.VkCalls.get_physical_device_properties2(fp.address(), physical_device, mut properties)
+    }
+    fn get_physical_device_format_properties(fp: graphics.gpu_runtime.VkProc, physical_device: u64, format: u32, mut properties: [graphics.gpu_runtime.VkFormatProperties]) {
+        graphics.gpu_runtime.VkCalls.get_physical_device_format_properties(fp.address(), physical_device, format, mut properties)
+    }
+    fn get_physical_device_image_format_properties(fp: graphics.gpu_runtime.VkProc, physical_device: u64, format: u32, image_type: u32, tiling: u32, usage: u32, flags: u32, mut properties: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_physical_device_image_format_properties(fp.address(), physical_device, format, image_type, tiling, usage, flags, mut properties)
+    }
+    fn get_physical_device_features2(fp: graphics.gpu_runtime.VkProc, physical_device: u64, mut features: [graphics.gpu_runtime.VkPhysicalDeviceFeatures2]) {
+        graphics.gpu_runtime.VkCalls.get_physical_device_features2(fp.address(), physical_device, mut features)
+    }
+    fn get_physical_device_memory_properties(fp: graphics.gpu_runtime.VkProc, physical_device: u64, mut properties: [graphics.gpu_runtime.VkPhysicalDeviceMemoryProperties]) {
+        graphics.gpu_runtime.VkCalls.get_physical_device_memory_properties(fp.address(), physical_device, mut properties)
+    }
+    fn get_physical_device_queue_family_properties_null(fp: graphics.gpu_runtime.VkProc, physical_device: u64, mut count: u32, properties: u64) {
+        graphics.gpu_runtime.VkCalls.get_physical_device_queue_family_properties_null(fp.address(), physical_device, mut count, properties)
+    }
+    fn get_physical_device_queue_family_properties_arr(fp: graphics.gpu_runtime.VkProc, physical_device: u64, mut count: u32, mut properties: [u32]) {
+        graphics.gpu_runtime.VkCalls.get_physical_device_queue_family_properties_arr(fp.address(), physical_device, mut count, mut properties)
+    }
+    fn enumerate_device_extension_properties_null(fp: graphics.gpu_runtime.VkProc, physical_device: u64, layer_name: u64, mut count: u32, properties: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.enumerate_device_extension_properties_null(fp.address(), physical_device, layer_name, mut count, properties)
+    }
+    fn enumerate_device_extension_properties_arr(fp: graphics.gpu_runtime.VkProc, physical_device: u64, layer_name: u64, mut count: u32, mut properties: [u8]) -> i32 {
+        graphics.gpu_runtime.VkCalls.enumerate_device_extension_properties_arr(fp.address(), physical_device, layer_name, mut count, mut properties)
+    }
+    fn create_device(fp: graphics.gpu_runtime.VkProc, physical_device: u64, create_info: [graphics.gpu_runtime.VkDeviceCreateInfo], allocator: u64, mut device: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_device(fp.address(), physical_device, create_info, allocator, mut device)
+    }
+    fn get_device_proc_addr(fp: graphics.gpu_runtime.VkProc, device: u64, name: std.ffi.CStr) -> u64 {
+        graphics.gpu_runtime.VkCalls.get_device_proc_addr(fp.address(), device, name)
+    }
+
+    // ---- Optional instance-level KHR entry points ---------------------------
+    fn destroy_surface_khr(fp: graphics.gpu_runtime.VkProc, instance: u64, surface: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_surface_khr(fp.address(), instance, surface, allocator)
+    }
+    fn create_wayland_surface_khr(fp: graphics.gpu_runtime.VkProc, instance: u64, create_info: [graphics.gpu_runtime.VkWaylandSurfaceCreateInfoKHR], allocator: u64, mut surface: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_wayland_surface_khr(fp.address(), instance, create_info, allocator, mut surface)
+    }
+    fn create_xcb_surface_khr(fp: graphics.gpu_runtime.VkProc, instance: u64, create_info: [graphics.gpu_runtime.VkXcbSurfaceCreateInfoKHR], allocator: u64, mut surface: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_xcb_surface_khr(fp.address(), instance, create_info, allocator, mut surface)
+    }
+    fn create_win32_surface_khr(fp: graphics.gpu_runtime.VkProc, instance: u64, create_info: [graphics.gpu_runtime.VkWin32SurfaceCreateInfoKHR], allocator: u64, mut surface: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_win32_surface_khr(fp.address(), instance, create_info, allocator, mut surface)
+    }
+    fn get_physical_device_surface_capabilities_khr(fp: graphics.gpu_runtime.VkProc, physical_device: u64, surface: u64, mut capabilities: [u32]) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_physical_device_surface_capabilities_khr(fp.address(), physical_device, surface, mut capabilities)
+    }
+    fn get_physical_device_surface_support_khr(fp: graphics.gpu_runtime.VkProc, physical_device: u64, family: u32, surface: u64, mut supported: u32) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_physical_device_surface_support_khr(fp.address(), physical_device, family, surface, mut supported)
+    }
+    // Surface formats are pairs of u32s; present modes are single u32s. Counts are in elements.
+    fn get_surface_values_khr_null(fp: graphics.gpu_runtime.VkProc, physical_device: u64, surface: u64, mut count: u32, values: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_surface_values_khr_null(fp.address(), physical_device, surface, mut count, values)
+    }
+    fn get_surface_values_khr_arr(fp: graphics.gpu_runtime.VkProc, physical_device: u64, surface: u64, mut count: u32, mut values: [u32]) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_surface_values_khr_arr(fp.address(), physical_device, surface, mut count, mut values)
+    }
+
+    // ---- Device and queue entry points --------------------------------------
+    fn destroy_device(fp: graphics.gpu_runtime.VkProc, device: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_device(fp.address(), device, allocator)
+    }
+    fn get_device_queue(fp: graphics.gpu_runtime.VkProc, device: u64, queue_family_index: u32, queue_index: u32, mut queue: u64) {
+        graphics.gpu_runtime.VkCalls.get_device_queue(fp.address(), device, queue_family_index, queue_index, mut queue)
+    }
+    fn device_wait_idle(fp: graphics.gpu_runtime.VkProc, device: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.device_wait_idle(fp.address(), device)
+    }
+    fn queue_submit(fp: graphics.gpu_runtime.VkProc, queue: u64, submit_count: u32, submits: [graphics.gpu_runtime.VkSubmitInfo], fence: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.queue_submit(fp.address(), queue, submit_count, submits, fence)
+    }
+    fn queue_wait_idle(fp: graphics.gpu_runtime.VkProc, queue: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.queue_wait_idle(fp.address(), queue)
+    }
+
+    // ---- Memory entry points ------------------------------------------------
+    fn allocate_memory(fp: graphics.gpu_runtime.VkProc, device: u64, allocate_info: [graphics.gpu_runtime.VkMemoryAllocateInfo], allocator: u64, mut memory: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.allocate_memory(fp.address(), device, allocate_info, allocator, mut memory)
+    }
+    fn free_memory(fp: graphics.gpu_runtime.VkProc, device: u64, memory: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.free_memory(fp.address(), device, memory, allocator)
+    }
+    fn map_memory(fp: graphics.gpu_runtime.VkProc, device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut data: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.map_memory(fp.address(), device, memory, offset, size, flags, mut data)
+    }
+    fn unmap_memory(fp: graphics.gpu_runtime.VkProc, device: u64, memory: u64) {
+        graphics.gpu_runtime.VkCalls.unmap_memory(fp.address(), device, memory)
+    }
+
+    // ---- Buffer entry points ------------------------------------------------
+    fn create_buffer(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkBufferCreateInfo], allocator: u64, mut buffer: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_buffer(fp.address(), device, create_info, allocator, mut buffer)
+    }
+    fn destroy_buffer(fp: graphics.gpu_runtime.VkProc, device: u64, buffer: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_buffer(fp.address(), device, buffer, allocator)
+    }
+    fn get_buffer_memory_requirements(fp: graphics.gpu_runtime.VkProc, device: u64, buffer: u64, mut requirements: [graphics.gpu_runtime.VkMemoryRequirements]) {
+        graphics.gpu_runtime.VkCalls.get_buffer_memory_requirements(fp.address(), device, buffer, mut requirements)
+    }
+    fn bind_buffer_memory(fp: graphics.gpu_runtime.VkProc, device: u64, buffer: u64, memory: u64, memory_offset: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.bind_buffer_memory(fp.address(), device, buffer, memory, memory_offset)
+    }
+
+    // ---- Image, image view, and sampler entry points ------------------------
+    fn create_image(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkImageCreateInfo], allocator: u64, mut image: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_image(fp.address(), device, create_info, allocator, mut image)
+    }
+    fn destroy_image(fp: graphics.gpu_runtime.VkProc, device: u64, image: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_image(fp.address(), device, image, allocator)
+    }
+    fn get_image_memory_requirements(fp: graphics.gpu_runtime.VkProc, device: u64, image: u64, mut requirements: [graphics.gpu_runtime.VkMemoryRequirements]) {
+        graphics.gpu_runtime.VkCalls.get_image_memory_requirements(fp.address(), device, image, mut requirements)
+    }
+    fn bind_image_memory(fp: graphics.gpu_runtime.VkProc, device: u64, image: u64, memory: u64, memory_offset: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.bind_image_memory(fp.address(), device, image, memory, memory_offset)
+    }
+    fn create_image_view(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkImageViewCreateInfo], allocator: u64, mut view: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_image_view(fp.address(), device, create_info, allocator, mut view)
+    }
+    fn destroy_image_view(fp: graphics.gpu_runtime.VkProc, device: u64, view: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_image_view(fp.address(), device, view, allocator)
+    }
+    fn create_sampler(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkSamplerCreateInfo], allocator: u64, mut sampler: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_sampler(fp.address(), device, create_info, allocator, mut sampler)
+    }
+    fn destroy_sampler(fp: graphics.gpu_runtime.VkProc, device: u64, sampler: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_sampler(fp.address(), device, sampler, allocator)
+    }
+
+    // ---- Shader, pipeline, and cache entry points ---------------------------
+    fn create_shader_module(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkShaderModuleCreateInfo], allocator: u64, mut shader_module: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_shader_module(fp.address(), device, create_info, allocator, mut shader_module)
+    }
+    fn destroy_shader_module(fp: graphics.gpu_runtime.VkProc, device: u64, shader_module: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_shader_module(fp.address(), device, shader_module, allocator)
+    }
+    fn create_pipeline_cache(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkPipelineCacheCreateInfo], allocator: u64, mut pipeline_cache: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_pipeline_cache(fp.address(), device, create_info, allocator, mut pipeline_cache)
+    }
+    fn destroy_pipeline_cache(fp: graphics.gpu_runtime.VkProc, device: u64, pipeline_cache: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_pipeline_cache(fp.address(), device, pipeline_cache, allocator)
+    }
+    fn get_pipeline_cache_data_null(fp: graphics.gpu_runtime.VkProc, device: u64, pipeline_cache: u64, mut data_size: u64, data: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_pipeline_cache_data_null(fp.address(), device, pipeline_cache, mut data_size, data)
+    }
+    fn get_pipeline_cache_data_arr(fp: graphics.gpu_runtime.VkProc, device: u64, pipeline_cache: u64, mut data_size: u64, mut data: [u8]) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_pipeline_cache_data_arr(fp.address(), device, pipeline_cache, mut data_size, mut data)
+    }
+    fn create_descriptor_set_layout(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkDescriptorSetLayoutCreateInfo], allocator: u64, mut set_layout: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_descriptor_set_layout(fp.address(), device, create_info, allocator, mut set_layout)
+    }
+    fn destroy_descriptor_set_layout(fp: graphics.gpu_runtime.VkProc, device: u64, set_layout: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_descriptor_set_layout(fp.address(), device, set_layout, allocator)
+    }
+    fn create_pipeline_layout(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkPipelineLayoutCreateInfo], allocator: u64, mut pipeline_layout: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_pipeline_layout(fp.address(), device, create_info, allocator, mut pipeline_layout)
+    }
+    fn destroy_pipeline_layout(fp: graphics.gpu_runtime.VkProc, device: u64, pipeline_layout: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_pipeline_layout(fp.address(), device, pipeline_layout, allocator)
+    }
+    fn create_compute_pipelines(fp: graphics.gpu_runtime.VkProc, device: u64, pipeline_cache: u64, create_info_count: u32, create_infos: [graphics.gpu_runtime.VkComputePipelineCreateInfo], allocator: u64, mut pipelines: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_compute_pipelines(fp.address(), device, pipeline_cache, create_info_count, create_infos, allocator, mut pipelines)
+    }
+    fn create_graphics_pipelines(fp: graphics.gpu_runtime.VkProc, device: u64, pipeline_cache: u64, create_info_count: u32, create_infos: [graphics.gpu_runtime.VkGraphicsPipelineCreateInfo], allocator: u64, mut pipelines: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_graphics_pipelines(fp.address(), device, pipeline_cache, create_info_count, create_infos, allocator, mut pipelines)
+    }
+    fn destroy_pipeline(fp: graphics.gpu_runtime.VkProc, device: u64, pipeline: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_pipeline(fp.address(), device, pipeline, allocator)
+    }
+
+    // ---- Descriptor entry points --------------------------------------------
+    fn create_descriptor_pool(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkDescriptorPoolCreateInfo], allocator: u64, mut descriptor_pool: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_descriptor_pool(fp.address(), device, create_info, allocator, mut descriptor_pool)
+    }
+    fn destroy_descriptor_pool(fp: graphics.gpu_runtime.VkProc, device: u64, descriptor_pool: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_descriptor_pool(fp.address(), device, descriptor_pool, allocator)
+    }
+    fn reset_descriptor_pool(fp: graphics.gpu_runtime.VkProc, device: u64, descriptor_pool: u64, flags: u32) -> i32 {
+        graphics.gpu_runtime.VkCalls.reset_descriptor_pool(fp.address(), device, descriptor_pool, flags)
+    }
+    fn allocate_descriptor_sets(fp: graphics.gpu_runtime.VkProc, device: u64, allocate_info: [graphics.gpu_runtime.VkDescriptorSetAllocateInfo], mut descriptor_sets: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.allocate_descriptor_sets(fp.address(), device, allocate_info, mut descriptor_sets)
+    }
+    fn update_descriptor_sets(fp: graphics.gpu_runtime.VkProc, device: u64, descriptor_write_count: u32, descriptor_writes: [graphics.gpu_runtime.VkWriteDescriptorSet], descriptor_copy_count: u32, descriptor_copies: u64) {
+        graphics.gpu_runtime.VkCalls.update_descriptor_sets(fp.address(), device, descriptor_write_count, descriptor_writes, descriptor_copy_count, descriptor_copies)
+    }
+
+    // ---- Command pool and command buffer entry points -----------------------
+    fn create_command_pool(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkCommandPoolCreateInfo], allocator: u64, mut command_pool: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_command_pool(fp.address(), device, create_info, allocator, mut command_pool)
+    }
+    fn destroy_command_pool(fp: graphics.gpu_runtime.VkProc, device: u64, command_pool: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_command_pool(fp.address(), device, command_pool, allocator)
+    }
+    fn allocate_command_buffers(fp: graphics.gpu_runtime.VkProc, device: u64, allocate_info: [graphics.gpu_runtime.VkCommandBufferAllocateInfo], mut command_buffers: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.allocate_command_buffers(fp.address(), device, allocate_info, mut command_buffers)
+    }
+    fn free_command_buffers(fp: graphics.gpu_runtime.VkProc, device: u64, command_pool: u64, command_buffer_count: u32, command_buffers: [u64]) {
+        graphics.gpu_runtime.VkCalls.free_command_buffers(fp.address(), device, command_pool, command_buffer_count, command_buffers)
+    }
+    fn begin_command_buffer(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, begin_info: [graphics.gpu_runtime.VkCommandBufferBeginInfo]) -> i32 {
+        graphics.gpu_runtime.VkCalls.begin_command_buffer(fp.address(), command_buffer, begin_info)
+    }
+    fn end_command_buffer(fp: graphics.gpu_runtime.VkProc, command_buffer: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.end_command_buffer(fp.address(), command_buffer)
+    }
+    fn reset_command_buffer(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, flags: u32) -> i32 {
+        graphics.gpu_runtime.VkCalls.reset_command_buffer(fp.address(), command_buffer, flags)
+    }
+
+    // ---- Command recording entry points -------------------------------------
+    fn cmd_pipeline_barrier2(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, dependency_info: [graphics.gpu_runtime.VkDependencyInfo]) {
+        graphics.gpu_runtime.VkCalls.cmd_pipeline_barrier2(fp.address(), command_buffer, dependency_info)
+    }
+    fn cmd_copy_buffer(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, src_buffer: u64, dst_buffer: u64, region_count: u32, regions: [graphics.gpu_runtime.VkBufferCopy]) {
+        graphics.gpu_runtime.VkCalls.cmd_copy_buffer(fp.address(), command_buffer, src_buffer, dst_buffer, region_count, regions)
+    }
+    fn cmd_fill_buffer(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, dst_buffer: u64, dst_offset: u64, size: u64, data: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_fill_buffer(fp.address(), command_buffer, dst_buffer, dst_offset, size, data)
+    }
+    fn cmd_copy_buffer_to_image(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, src_buffer: u64, dst_image: u64, dst_image_layout: u32, region_count: u32, regions: [graphics.gpu_runtime.VkBufferImageCopy]) {
+        graphics.gpu_runtime.VkCalls.cmd_copy_buffer_to_image(fp.address(), command_buffer, src_buffer, dst_image, dst_image_layout, region_count, regions)
+    }
+    fn cmd_copy_image_to_buffer(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, src_image: u64, src_image_layout: u32, dst_buffer: u64, region_count: u32, regions: [graphics.gpu_runtime.VkBufferImageCopy]) {
+        graphics.gpu_runtime.VkCalls.cmd_copy_image_to_buffer(fp.address(), command_buffer, src_image, src_image_layout, dst_buffer, region_count, regions)
+    }
+    fn cmd_copy_image(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, src_image: u64, src_image_layout: u32, dst_image: u64, dst_image_layout: u32, region_count: u32, regions: [graphics.gpu_runtime.VkImageCopy]) {
+        graphics.gpu_runtime.VkCalls.cmd_copy_image(fp.address(), command_buffer, src_image, src_image_layout, dst_image, dst_image_layout, region_count, regions)
+    }
+    fn cmd_bind_pipeline(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, pipeline_bind_point: u32, pipeline: u64) {
+        graphics.gpu_runtime.VkCalls.cmd_bind_pipeline(fp.address(), command_buffer, pipeline_bind_point, pipeline)
+    }
+    fn cmd_bind_descriptor_sets(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, pipeline_bind_point: u32, pipeline_layout: u64, first_set: u32, descriptor_set_count: u32, descriptor_sets: [u64], dynamic_offset_count: u32, dynamic_offsets: u64) {
+        graphics.gpu_runtime.VkCalls.cmd_bind_descriptor_sets(fp.address(), command_buffer, pipeline_bind_point, pipeline_layout, first_set, descriptor_set_count, descriptor_sets, dynamic_offset_count, dynamic_offsets)
+    }
+    fn cmd_push_constants(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, pipeline_layout: u64, stage_flags: u32, offset: u32, size: u32, values: [u8]) {
+        graphics.gpu_runtime.VkCalls.cmd_push_constants(fp.address(), command_buffer, pipeline_layout, stage_flags, offset, size, values)
+    }
+    fn cmd_dispatch(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_dispatch(fp.address(), command_buffer, group_count_x, group_count_y, group_count_z)
+    }
+    fn cmd_dispatch_indirect(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, buffer: u64, offset: u64) {
+        graphics.gpu_runtime.VkCalls.cmd_dispatch_indirect(fp.address(), command_buffer, buffer, offset)
+    }
+    fn cmd_begin_rendering(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, rendering_info: [graphics.gpu_runtime.VkRenderingInfo]) {
+        graphics.gpu_runtime.VkCalls.cmd_begin_rendering(fp.address(), command_buffer, rendering_info)
+    }
+    fn cmd_end_rendering(fp: graphics.gpu_runtime.VkProc, command_buffer: u64) {
+        graphics.gpu_runtime.VkCalls.cmd_end_rendering(fp.address(), command_buffer)
+    }
+    fn cmd_set_viewport(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, first_viewport: u32, viewport_count: u32, viewports: [graphics.gpu_runtime.VkViewport]) {
+        graphics.gpu_runtime.VkCalls.cmd_set_viewport(fp.address(), command_buffer, first_viewport, viewport_count, viewports)
+    }
+    fn cmd_set_scissor(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, first_scissor: u32, scissor_count: u32, scissors: [graphics.gpu_runtime.VkRect2D]) {
+        graphics.gpu_runtime.VkCalls.cmd_set_scissor(fp.address(), command_buffer, first_scissor, scissor_count, scissors)
+    }
+    fn cmd_set_stencil_reference(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, face_mask: u32, reference: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_set_stencil_reference(fp.address(), command_buffer, face_mask, reference)
+    }
+    fn cmd_bind_vertex_buffers(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, first_binding: u32, binding_count: u32, buffers: [u64], offsets: [u64]) {
+        graphics.gpu_runtime.VkCalls.cmd_bind_vertex_buffers(fp.address(), command_buffer, first_binding, binding_count, buffers, offsets)
+    }
+    fn cmd_bind_index_buffer(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, buffer: u64, offset: u64, index_type: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_bind_index_buffer(fp.address(), command_buffer, buffer, offset, index_type)
+    }
+    fn cmd_draw(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_draw(fp.address(), command_buffer, vertex_count, instance_count, first_vertex, first_instance)
+    }
+    fn cmd_draw_indexed(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_draw_indexed(fp.address(), command_buffer, index_count, instance_count, first_index, vertex_offset, first_instance)
+    }
+    fn cmd_draw_indirect(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, buffer: u64, offset: u64, draw_count: u32, stride: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_draw_indirect(fp.address(), command_buffer, buffer, offset, draw_count, stride)
+    }
+    fn cmd_draw_indexed_indirect(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, buffer: u64, offset: u64, draw_count: u32, stride: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_draw_indexed_indirect(fp.address(), command_buffer, buffer, offset, draw_count, stride)
+    }
+    fn cmd_reset_query_pool(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, query_pool: u64, first_query: u32, query_count: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_reset_query_pool(fp.address(), command_buffer, query_pool, first_query, query_count)
+    }
+    fn cmd_write_timestamp2(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, stage: u64, query_pool: u64, query: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_write_timestamp2(fp.address(), command_buffer, stage, query_pool, query)
+    }
+    fn cmd_copy_query_pool_results(fp: graphics.gpu_runtime.VkProc, command_buffer: u64, query_pool: u64, first_query: u32, query_count: u32, dst_buffer: u64, dst_offset: u64, stride: u64, flags: u32) {
+        graphics.gpu_runtime.VkCalls.cmd_copy_query_pool_results(fp.address(), command_buffer, query_pool, first_query, query_count, dst_buffer, dst_offset, stride, flags)
+    }
+
+    // ---- Synchronization entry points ---------------------------------------
+    fn create_fence(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkFenceCreateInfo], allocator: u64, mut fence: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_fence(fp.address(), device, create_info, allocator, mut fence)
+    }
+    fn destroy_fence(fp: graphics.gpu_runtime.VkProc, device: u64, fence: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_fence(fp.address(), device, fence, allocator)
+    }
+    fn reset_fences(fp: graphics.gpu_runtime.VkProc, device: u64, fence_count: u32, fences: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.reset_fences(fp.address(), device, fence_count, fences)
+    }
+    fn get_fence_status(fp: graphics.gpu_runtime.VkProc, device: u64, fence: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_fence_status(fp.address(), device, fence)
+    }
+    fn wait_for_fences(fp: graphics.gpu_runtime.VkProc, device: u64, fence_count: u32, fences: [u64], wait_all: u32, timeout: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.wait_for_fences(fp.address(), device, fence_count, fences, wait_all, timeout)
+    }
+    fn create_semaphore(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkSemaphoreCreateInfo], allocator: u64, mut semaphore: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_semaphore(fp.address(), device, create_info, allocator, mut semaphore)
+    }
+    fn destroy_semaphore(fp: graphics.gpu_runtime.VkProc, device: u64, semaphore: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_semaphore(fp.address(), device, semaphore, allocator)
+    }
+
+    // ---- Query pool entry points --------------------------------------------
+    fn create_query_pool(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkQueryPoolCreateInfo], allocator: u64, mut query_pool: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_query_pool(fp.address(), device, create_info, allocator, mut query_pool)
+    }
+    fn destroy_query_pool(fp: graphics.gpu_runtime.VkProc, device: u64, query_pool: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_query_pool(fp.address(), device, query_pool, allocator)
+    }
+
+    // ---- Optional device-level KHR entry points -----------------------------
+    fn create_swapchain_khr(fp: graphics.gpu_runtime.VkProc, device: u64, create_info: [graphics.gpu_runtime.VkSwapchainCreateInfoKHR], allocator: u64, mut swapchain: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.create_swapchain_khr(fp.address(), device, create_info, allocator, mut swapchain)
+    }
+    fn destroy_swapchain_khr(fp: graphics.gpu_runtime.VkProc, device: u64, swapchain: u64, allocator: u64) {
+        graphics.gpu_runtime.VkCalls.destroy_swapchain_khr(fp.address(), device, swapchain, allocator)
+    }
+    fn get_swapchain_images_khr_null(fp: graphics.gpu_runtime.VkProc, device: u64, swapchain: u64, mut count: u32, images: u64) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_swapchain_images_khr_null(fp.address(), device, swapchain, mut count, images)
+    }
+    fn get_swapchain_images_khr_arr(fp: graphics.gpu_runtime.VkProc, device: u64, swapchain: u64, mut count: u32, mut images: [u64]) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_swapchain_images_khr_arr(fp.address(), device, swapchain, mut count, mut images)
+    }
+    fn acquire_next_image_khr(fp: graphics.gpu_runtime.VkProc, device: u64, swapchain: u64, timeout: u64, semaphore: u64, fence: u64, mut image_index: u32) -> i32 {
+        graphics.gpu_runtime.VkCalls.acquire_next_image_khr(fp.address(), device, swapchain, timeout, semaphore, fence, mut image_index)
+    }
+    fn queue_present_khr(fp: graphics.gpu_runtime.VkProc, queue: u64, present_info: [graphics.gpu_runtime.VkPresentInfoKHR]) -> i32 {
+        graphics.gpu_runtime.VkCalls.queue_present_khr(fp.address(), queue, present_info)
+    }
+    fn get_memory_fd_khr(fp: graphics.gpu_runtime.VkProc, device: u64, get_fd_info: [graphics.gpu_runtime.VkMemoryGetFdInfoKHR], mut fd: i32) -> i32 {
+        graphics.gpu_runtime.VkCalls.get_memory_fd_khr(fp.address(), device, get_fd_info, mut fd)
+    }
+}

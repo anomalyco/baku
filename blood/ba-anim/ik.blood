@@ -1,0 +1,982 @@
+namespace ba_anim.ik
+
+// Inverse kinematics for bone chains.
+//
+// Each matrix in a chain is a posed armature-space bone transform ordered from
+// root to tip. Bones follow the pose convention: the translation is the bone
+// head and local +Y runs along the bone. Local +X and +Z define roll; the pole
+// angle uses up = X * cos(angle) + Z * sin(angle) aligned to the pole target.
+//
+// Two-bone chains use an exact analytic solve. Chains with three or more bones
+// use FABRIK, keeping intermediate joints in the pole plane when a pole target
+// is supplied. One-bone chains orient the single bone at the target.
+
+/// Relative tolerance used for length-scale comparisons.
+pub const REL_EPS: f32 = 1.0e-6f32
+/// Tolerance for deciding that a unit direction projection is degenerate.
+pub const DIR_EPS: f32 = 1.0e-7f32
+/// Smallest accepted column length when extracting a bone rotation.
+pub const MIN_AXIS: f32 = 1.0e-8f32
+/// Upper iteration bound used by the constraint solver for FABRIK refinement.
+pub const MAX_FABRIK_ITERATIONS: u64 = 10000u64
+
+@derive(Copy)
+pub struct BoneFrame {
+    pub rotation: math.Quat
+    /// Local axis scales, with a negative Z scale representing reflection.
+    pub scale: math.Vec3
+    pub translation: math.Vec3
+}
+
+@derive(Copy)
+priv struct ik_PoleFrame {
+    /// Rigid rotation about the root-to-target axis that aligns the root
+    /// bone's pole reference with the pole target.
+    priv pre_rotation: math.Quat
+    /// Effective pole/bend direction after applying the pole angle.
+    priv bend: math.Vec3
+}
+
+/// Solve an IK chain in posed armature space.
+///
+/// chain contains one pose matrix per bone from root to tip; lengths has one
+/// finite, positive bone length per matrix. Matrices use the pose convention:
+/// translation at the bone head, local +Y along the bone. Local axis scales
+/// are preserved in magnitude (a reflected basis keeps a negative Z scale),
+/// and bone heads after the root are moved to the preceding bone's tail.
+///
+/// target and the optional (pole point, pole angle) are in the same armature
+/// space as chain. The pole angle is in radians. With a pole target, angle
+/// zero places the bending plane toward the pole point; positive angles follow
+/// the +X * cos(angle) + Z * sin(angle) pole-reference convention.
+///
+/// Two-bone chains are solved analytically and ignore iterations. Longer
+/// chains use FABRIK; zero iterations is treated as one so the returned chain
+/// still satisfies its bone lengths, and values above the upper bound are
+/// capped at MAX_FABRIK_ITERATIONS.
+///
+/// Invalid input (empty chain, mismatched lengths, non-finite values, or a
+/// degenerate bone basis) returns an error without modifying chain.
+/// Degenerate geometry such as a target at the root, an unreachable target, or
+/// a pole point on the root-to-target axis is handled without producing NaNs.
+pub fn solve(
+    mut chain: [math.Mat4],
+    lengths: [f32],
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    iterations: u64,
+) -> () fails { ba_anim.AnimError } {
+    ik_solve_impl(mut chain, lengths, target, pole, iterations, false)?
+}
+
+/// Saved-constraint solve using a damped position task. Its stopping point
+/// need not coincide with the analytic solution of an isolated chain.
+pub fn solve_saved(
+    mut chain: [math.Mat4],
+    lengths: [f32],
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    iterations: u64,
+) -> () fails { ba_anim.AnimError } {
+    ik_solve_impl(mut chain, lengths, target, pole, iterations, true)?
+}
+
+priv fn ik_solve_impl(
+    mut chain: [math.Mat4],
+    lengths: [f32],
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    iterations: u64,
+    saved_constraint: bool,
+) -> () fails { ba_anim.AnimError } {
+    if chain.len() == 0u64 {
+        fail ba_anim.err("IK chain must contain at least one bone")
+    }
+    if lengths.len() != chain.len() {
+        fail ba_anim.err("IK chain has ${chain.len()} bone matrices but ${lengths.len()} lengths")
+    }
+    if !math.Vec3.is_finite(target) {
+        fail ba_anim.err("IK target must be finite")
+    }
+    if pole is .Some(entry) {
+        let point = entry.0
+        let angle = entry.1
+        if !math.Vec3.is_finite(point) {
+            fail ba_anim.err("IK pole target must be finite")
+        }
+        if !std.f32.is_finite(angle) {
+            fail ba_anim.err("IK pole angle must be finite")
+        }
+    }
+    let total_length = 0.0f32
+    for index in 0u64..lengths.len() {
+        let length = lengths[index]
+        if !(std.f32.is_finite(length) && length > 0.0f32) {
+            fail ba_anim.err("IK bone ${index} length must be finite and positive")
+        }
+        total_length = total_length + length
+        if !std.f32.is_finite(total_length) {
+            fail ba_anim.err("IK chain total length must be finite")
+        }
+    }
+
+    let frames: Vec<BoneFrame> = Vec.with_capacity<BoneFrame>(chain.len())
+    for index in 0u64..chain.len() {
+        let frame = ik_decompose(chain[index], index)?
+        frames.push(frame)
+    }
+
+    let solved: Vec<math.Mat4> = if saved_constraint {
+        iks_solve(frames, lengths, target, pole, iterations)
+    } else {
+        let pole_basis = frames[0].rotation
+        match frames.len() {
+            1u64 => ik_solve_single(frames[0], lengths[0], target, pole),
+            2u64 => ik_solve_two_bone(frames, lengths, target, pole, pole_basis),
+            _ => ik_solve_fabrik(frames, lengths, target, pole, iterations, pole_basis),
+        }
+    }
+
+    if !ik_matrices_finite(solved) {
+        fail ba_anim.err("IK solve produced a non-finite transform")
+    }
+
+    // Commit only after a complete finite result is available, so an error
+    // never leaves the caller with a half-updated chain.
+    for index in 0u64..chain.len() {
+        chain[index] = solved[index]
+    }
+}
+
+priv fn ik_matrices_finite(matrices: [math.Mat4]) -> bool {
+    for index in 0u64..matrices.len() {
+        if !ik_matrix_is_finite(matrices[index]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ik_matrix_is_finite(matrix: math.Mat4) -> bool {
+    let cols = [matrix.x_axis, matrix.y_axis, matrix.z_axis, matrix.w_axis]
+    for index in 0u64..4u64 {
+        let col = cols[index]
+        if !(std.f32.is_finite(col.x)
+            && std.f32.is_finite(col.y)
+            && std.f32.is_finite(col.z)
+            && std.f32.is_finite(col.w)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ik_truncate_vec4(v: math.Vec4) -> math.Vec3 {
+    math.Vec3.new(v.x, v.y, v.z)
+}
+
+priv fn ik_unit(vector: math.Vec3) -> Option<math.Vec3> {
+    let length = math.Vec3.length(vector)
+    if std.f32.is_finite(length) && length > 1.0e-12f32 {
+        .Some(math.Vec3.div(vector, math.Vec3.splat(length)))
+    } else {
+        .None
+    }
+}
+
+priv fn ik_project_perp(vector: math.Vec3, axis: math.Vec3) -> math.Vec3 {
+    let projection = math.Vec3.scale(axis, math.Vec3.dot(vector, axis))
+    math.Vec3.sub(vector, projection)
+}
+
+priv fn ik_any_perp(axis: math.Vec3) -> math.Vec3 {
+    let ax = std.f32.abs(axis.x)
+    let ay = std.f32.abs(axis.y)
+    let az = std.f32.abs(axis.z)
+    let helper = if ax <= ay && ax <= az {
+        math.Vec3.X
+    } else if ay <= az {
+        math.Vec3.Y
+    } else {
+        math.Vec3.Z
+    }
+    let cross = math.Vec3.cross(axis, helper)
+    match ik_unit(cross) {
+        .Some(direction) => direction
+        .None => math.Vec3.X,
+    }
+}
+
+priv fn ik_decompose(matrix: math.Mat4, index: u64) -> BoneFrame fails { ba_anim.AnimError } {
+    if !ik_matrix_is_finite(matrix) {
+        fail ba_anim.err("IK bone ${index} matrix must be finite")
+    }
+    let x_raw = ik_truncate_vec4(matrix.x_axis)
+    let y_raw = ik_truncate_vec4(matrix.y_axis)
+    let z_raw = ik_truncate_vec4(matrix.z_axis)
+    let sx = math.Vec3.length(x_raw)
+    let sy = math.Vec3.length(y_raw)
+    let sz = math.Vec3.length(z_raw)
+    if !(sx > MIN_AXIS && sy > MIN_AXIS && sz > MIN_AXIS) {
+        fail ba_anim.err("IK bone ${index} has a degenerate basis")
+    }
+
+    let y = math.Vec3.div(y_raw, math.Vec3.splat(sy))
+    let x_projected = math.Vec3.sub(x_raw, math.Vec3.scale(y, math.Vec3.dot(x_raw, y)))
+    let x = match ik_unit(x_projected) {
+        .Some(axis) => axis
+        .None => {
+            let z_projected = math.Vec3.sub(z_raw, math.Vec3.scale(y, math.Vec3.dot(z_raw, y)))
+            match ik_unit(z_projected) {
+                .Some(z_axis) => {
+                    match ik_unit(math.Vec3.cross(y, z_axis)) {
+                        .Some(x_axis) => x_axis
+                        .None => ik_any_perp(y),
+                    }
+                }
+                .None => ik_any_perp(y),
+            }
+        }
+    }
+    let z = match ik_unit(math.Vec3.cross(x, y)) {
+        .Some(z_axis) => z_axis
+        .None => ik_any_perp(y),
+    }
+    let z_sign = if math.Vec3.dot(z_raw, z) < 0.0f32 {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let basis = math.Mat3.from_cols(x, y, z)
+    let rotation = ba_anim.q_normalize(ba_anim.q_from_mat3(basis))
+
+    BoneFrame {
+        rotation: rotation,
+        scale: math.Vec3.new(sx, sy, sz * z_sign),
+        translation: ik_truncate_vec4(matrix.w_axis),
+    }
+}
+
+priv fn ik_bone_matrix(rotation: math.Quat, scale: math.Vec3, translation: math.Vec3) -> math.Mat4 {
+    let x = math.Vec3.scale(math.Quat.mul_vec3(rotation, math.Vec3.X), scale.x)
+    let y = math.Vec3.scale(math.Quat.mul_vec3(rotation, math.Vec3.Y), scale.y)
+    let z = math.Vec3.scale(math.Quat.mul_vec3(rotation, math.Vec3.Z), scale.z)
+    math.Mat4.from_cols(
+        math.Vec3.extend(x, 0.0f32),
+        math.Vec3.extend(y, 0.0f32),
+        math.Vec3.extend(z, 0.0f32),
+        math.Vec3.extend(translation, 1.0f32),
+    )
+}
+
+/// Shortest-arc rotation taking unit from to unit to. For antiparallel
+/// directions the 180-degree axis is selected from hint to keep roll stable.
+priv fn ik_shortest_arc(from: math.Vec3, to: math.Vec3, hint: math.Vec3) -> math.Quat {
+    let dot = ba_anim.safe_clamp_f32(math.Vec3.dot(from, to), -1.0f32, 1.0f32)
+    let cross = math.Vec3.cross(from, to)
+    let sine = math.Vec3.length(cross)
+
+    if sine <= DIR_EPS {
+        if dot >= 0.0f32 {
+            return math.Quat.IDENTITY
+        }
+        let axis0 = ik_project_perp(hint, from)
+        let axis1 = if math.Vec3.length_sq(axis0) <= 1.0e-12f32 {
+            ik_project_perp(math.Vec3.X, from)
+        } else {
+            axis0
+        }
+        let axis2 = if math.Vec3.length_sq(axis1) <= 1.0e-12f32 {
+            ik_any_perp(from)
+        } else {
+            axis1
+        }
+        let axis = match ik_unit(axis2) {
+            .Some(direction) => direction
+            .None => ik_any_perp(from),
+        }
+        return math.Quat.from_axis_angle(axis, std.f32.PI)
+    }
+
+    let axis = math.Vec3.div(cross, math.Vec3.splat(sine))
+    let angle = std.f32.atan2(sine, dot)
+    math.Quat.from_axis_angle(axis, angle)
+}
+
+/// Rotation about axis taking the projected direction from to to.
+priv fn ik_twist_between(axis: math.Vec3, from: math.Vec3, to: math.Vec3) -> math.Quat {
+    let from_u = ik_unit(from)
+    let to_u = ik_unit(to)
+    if from_u is .Some(from_dir) {
+        if to_u is .Some(to_dir) {
+            let sine = math.Vec3.dot(axis, math.Vec3.cross(from_dir, to_dir))
+            let cosine = ba_anim.safe_clamp_f32(math.Vec3.dot(from_dir, to_dir), -1.0f32, 1.0f32)
+            let angle = std.f32.atan2(sine, cosine)
+            if std.f32.abs(angle) <= DIR_EPS {
+                return math.Quat.IDENTITY
+            }
+            return math.Quat.from_axis_angle(axis, angle)
+        }
+    }
+    math.Quat.IDENTITY
+}
+
+/// Compute the pole pre-rotation and the effective bending direction.
+///
+/// up = X cos(angle) + Z sin(angle) in the root bone's frame is rotated about
+/// the root-to-target axis until it points at the projected pole target. The
+/// root bone's +X axis after that rotation gives the bending side, so angle
+/// zero follows the pole target and a positive angle rotates the pole offset
+/// around the target axis.
+priv fn ik_pole_frame(
+    axis: math.Vec3,
+    root_rotation: math.Quat,
+    pole_point: math.Vec3,
+    pole_angle: f32,
+    origin: math.Vec3,
+    pole_eps: f32,
+) -> Option<ik_PoleFrame> {
+    let pole = ik_project_perp(math.Vec3.sub(pole_point, origin), axis)
+    if math.Vec3.length(pole) <= pole_eps {
+        return .None
+    }
+    let pole_dir = match ik_unit(pole) {
+        .Some(direction) => direction
+        .None => return .None,
+    }
+
+    let x0 = math.Quat.mul_vec3(root_rotation, math.Vec3.X)
+    let z0 = math.Quat.mul_vec3(root_rotation, math.Vec3.Z)
+    let sc = std.f32.sin_cos(pole_angle)
+    let sin_angle = sc.0
+    let cos_angle = sc.1
+    let up = math.Vec3.add(
+        math.Vec3.scale(x0, cos_angle),
+        math.Vec3.scale(z0, sin_angle),
+    )
+    let mut_ref = ik_project_perp(up, axis)
+    let ref0 = if math.Vec3.length(mut_ref) <= DIR_EPS {
+        let p1 = ik_project_perp(x0, axis)
+        if math.Vec3.length(p1) <= DIR_EPS {
+            let p2 = ik_project_perp(z0, axis)
+            if math.Vec3.length(p2) <= DIR_EPS {
+                ik_any_perp(axis)
+            } else {
+                p2
+            }
+        } else {
+            p1
+        }
+    } else {
+        mut_ref
+    }
+    let reference = match ik_unit(ref0) {
+        .Some(direction) => direction
+        .None => ik_any_perp(axis),
+    }
+    let pre_rotation = ik_twist_between(axis, reference, pole_dir)
+
+    let mut_bend: Option<math.Vec3> = .None
+    let candidates = [
+        math.Quat.mul_vec3(pre_rotation, x0),
+        math.Quat.mul_vec3(pre_rotation, z0),
+    ]
+    for cand_index in 0u64..2u64 {
+        let candidate = candidates[cand_index]
+        let projected = ik_project_perp(candidate, axis)
+        if math.Vec3.length(projected) > DIR_EPS {
+            match ik_unit(projected) {
+                .Some(direction) => {
+                    mut_bend = .Some(direction)
+                    break
+                }
+                .None => {}
+            }
+        }
+    }
+    let bend = match mut_bend {
+        .Some(direction) => direction
+        .None => ik_any_perp(axis),
+    }
+
+    .Some(ik_PoleFrame {
+        pre_rotation: pre_rotation,
+        bend: bend,
+    })
+}
+
+/// Align the original root-to-tip ray first. Pole roll operates around
+/// that aligned ray, not around the root's local X axis. Preserve the
+/// actual pre-bend (for example a hinge whose elbow is in local Z).
+priv fn ik_chain_pole_frame(
+    frames: [BoneFrame],
+    lengths: [f32],
+    axis: math.Vec3,
+    point: math.Vec3,
+    angle: f32,
+    eps: f32,
+    pole_basis: math.Quat,
+) -> Option<ik_PoleFrame> {
+    if frames.len() == 0u64 || lengths.len() == 0u64 {
+        return .None
+    }
+    let root = frames[0]
+    let tip = frames[frames.len() - 1u64]
+    let last_length = lengths[lengths.len() - 1u64]
+    let tip_dir = math.Vec3.scale(
+        math.Quat.mul_vec3(tip.rotation, math.Vec3.Y),
+        last_length,
+    )
+    let end = math.Vec3.add(tip.translation, tip_dir)
+    let initial = match ik_unit(math.Vec3.sub(end, root.translation)) {
+        .Some(direction) => direction
+        .None => axis,
+    }
+    let hint = math.Quat.mul_vec3(pole_basis, math.Vec3.X)
+    let swing = ik_shortest_arc(initial, axis, hint)
+    let frame = match ik_pole_frame(
+        axis,
+        math.Quat.mul(swing, pole_basis),
+        point,
+        angle,
+        root.translation,
+        eps,
+    ) {
+        .Some(existing) => existing
+        .None => return .None,
+    }
+    let pre_rotation = math.Quat.mul(frame.pre_rotation, swing)
+    let result = ik_PoleFrame {
+        pre_rotation: pre_rotation,
+        bend: frame.bend,
+    }
+    for joint_index in 1u64..frames.len() {
+        let joint = frames[joint_index]
+        let relative = math.Vec3.sub(joint.translation, root.translation)
+        let rotated = math.Quat.mul_vec3(result.pre_rotation, relative)
+        let projected = ik_project_perp(rotated, axis)
+        if math.Vec3.length(projected) > eps {
+            match ik_unit(projected) {
+                .Some(direction) => {
+                    return .Some(ik_PoleFrame {
+                        pre_rotation: result.pre_rotation,
+                        bend: direction,
+                    })
+                }
+                .None => {}
+            }
+        }
+    }
+    .Some(result)
+}
+
+/// Bending direction without a usable pole target: preserve the current bend
+/// if there is one, otherwise prefer the root bone's local +X reference.
+priv fn ik_default_bend(axis: math.Vec3, root_rotation: math.Quat, current_bend: math.Vec3, eps: f32) -> math.Vec3 {
+    let current = ik_project_perp(current_bend, axis)
+    if math.Vec3.length(current) > eps {
+        match ik_unit(current) {
+            .Some(direction) => return direction
+            .None => {}
+        }
+    }
+    let candidates = [
+        math.Quat.mul_vec3(root_rotation, math.Vec3.X),
+        math.Quat.mul_vec3(root_rotation, math.Vec3.Z),
+    ]
+    for candidate_index in 0u64..2u64 {
+        let projected = ik_project_perp(candidates[candidate_index], axis)
+        match ik_unit(projected) {
+            .Some(direction) => return direction
+            .None => {}
+        }
+    }
+    ik_any_perp(axis)
+}
+
+priv fn ik_orient_bone(frame: BoneFrame, direction: math.Vec3, pre_rotation: math.Quat, translation: math.Vec3) -> math.Mat4 {
+    let pre_rotated = math.Quat.mul(pre_rotation, frame.rotation)
+    let from = math.Quat.mul_vec3(pre_rotated, math.Vec3.Y)
+    let to = match ik_unit(direction) {
+        .Some(direction_unit) => direction_unit
+        .None => from,
+    }
+    let hint = math.Quat.mul_vec3(pre_rotated, math.Vec3.X)
+    let swing = ik_shortest_arc(from, to, hint)
+    let rotation = ba_anim.q_normalize(math.Quat.mul(swing, pre_rotated))
+    ik_bone_matrix(rotation, frame.scale, translation)
+}
+
+priv fn ik_solve_single(
+    frame: BoneFrame,
+    length: f32,
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+) -> Vec<math.Mat4> {
+    let head = frame.translation
+    let axis_opt = ik_unit(math.Vec3.sub(target, head))
+    let result: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(1u64)
+    if axis_opt is .None {
+        result.push(ik_bone_matrix(frame.rotation, frame.scale, head))
+        return result
+    }
+    let axis = match axis_opt {
+        .Some(value) => value
+        .None => math.Vec3.Y,
+    }
+    let pole_eps = std.f32.max(length * REL_EPS, 1.0e-9f32)
+    let pre_rotation = if pole is .Some(entry) {
+        let point = entry.0
+        let angle = entry.1
+        let single_frames: Vec<BoneFrame> = Vec.with_capacity<BoneFrame>(1u64)
+        single_frames.push(frame)
+        let single_lengths: Vec<f32> = Vec.with_capacity<f32>(1u64)
+        single_lengths.push(length)
+        match ik_chain_pole_frame(
+            single_frames,
+            single_lengths,
+            axis,
+            point,
+            angle,
+            pole_eps,
+            frame.rotation,
+        ) {
+            .Some(pole_frame) => pole_frame.pre_rotation
+            .None => math.Quat.IDENTITY,
+        }
+    } else {
+        math.Quat.IDENTITY
+    }
+    result.push(ik_orient_bone(frame, axis, pre_rotation, head))
+    result
+}
+
+priv fn ik_solve_two_bone(
+    frames: [BoneFrame],
+    lengths: [f32],
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    pole_basis: math.Quat,
+) -> Vec<math.Mat4> {
+    let l1 = lengths[0]
+    let l2 = lengths[1]
+    let root = frames[0].translation
+    let initial_elbow = frames[1].translation
+    let total = l1 + l2
+    let min_reach = std.f32.abs(l1 - l2)
+    let max_reach = total
+    let reach_eps = std.f32.max(total * REL_EPS, 1.0e-9f32)
+    let zero_eps = std.f32.max(total * 1.0e-8f32, 1.0e-12f32)
+
+    let target_offset = math.Vec3.sub(target, root)
+    let target_distance = math.Vec3.length(target_offset)
+    let axis = match ik_unit(target_offset) {
+        .Some(direction) => direction
+        .None => {
+            let root_dir = math.Quat.mul_vec3(frames[0].rotation, math.Vec3.Y)
+            match ik_unit(root_dir) {
+                .Some(direction) => direction
+                .None => math.Vec3.Y,
+            }
+        }
+    }
+    let distance = ba_anim.safe_clamp_f32(target_distance, min_reach, max_reach)
+    let tip = math.Vec3.add(root, math.Vec3.scale(axis, distance))
+
+    let pole_eps = std.f32.max(total * REL_EPS, 1.0e-9f32)
+    let pole_frame: Option<ik_PoleFrame> = if pole is .Some(entry) {
+        ik_chain_pole_frame(
+            frames,
+            lengths,
+            axis,
+            entry.0,
+            entry.1,
+            pole_eps,
+            pole_basis,
+        )
+    } else {
+        .None
+    }
+    let pre_rotation = math.Quat.IDENTITY
+    let bend = math.Vec3.X
+    match pole_frame {
+        .Some(pf) => {
+            pre_rotation = pf.pre_rotation
+            bend = pf.bend
+        }
+        .None => {
+            let current = math.Vec3.sub(initial_elbow, root)
+            bend = ik_default_bend(axis, frames[0].rotation, current, reach_eps)
+        }
+    }
+
+    let elbow = math.Vec3.ZERO
+    let root_direction = axis
+    let child_direction = math.Vec3.neg(axis)
+    if distance <= zero_eps && min_reach <= zero_eps {
+        elbow = math.Vec3.add(root, math.Vec3.scale(axis, l1))
+        root_direction = axis
+        child_direction = math.Vec3.neg(axis)
+    } else {
+        let along = (l1 * l1 - l2 * l2 + distance * distance) / (2.0f32 * distance)
+        let height_sq = std.f32.max(l1 * l1 - along * along, 0.0f32)
+        let height = std.f32.sqrt(height_sq)
+        elbow = math.Vec3.add(
+            math.Vec3.add(root, math.Vec3.scale(axis, along)),
+            math.Vec3.scale(bend, height),
+        )
+        root_direction = match ik_unit(math.Vec3.sub(elbow, root)) {
+            .Some(direction) => direction
+            .None => axis,
+        }
+        child_direction = match ik_unit(math.Vec3.sub(tip, elbow)) {
+            .Some(direction) => direction
+            .None => axis,
+        }
+    }
+
+    let result: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(2u64)
+    result.push(ik_orient_bone(frames[0], root_direction, pre_rotation, root))
+    result.push(ik_orient_bone(frames[1], child_direction, pre_rotation, elbow))
+    result
+}
+
+/// Solve sin(alpha) / alpha = chord_ratio for a circular arc seed.
+/// alpha approaches zero for a straight chord and pi for a closed loop.
+priv fn ik_circular_arc_angle(chord_ratio: f32) -> f32 {
+    if chord_ratio >= 1.0f32 {
+        return 0.0f32
+    }
+    if chord_ratio <= 0.0f32 {
+        return std.f32.PI
+    }
+    let low = 0.0f32
+    let high = std.f32.PI
+    for _iteration in 0u64..32u64 {
+        let middle = 0.5f32 * (low + high)
+        let value = if middle < 1.0e-5f32 {
+            1.0f32 - middle * middle / 6.0f32
+        } else {
+            std.f32.sin(middle) / middle
+        }
+        if value > chord_ratio {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    0.5f32 * (low + high)
+}
+
+/// Seed a collinear chain on a circular arc from root to target in the
+/// root-target / bend plane. This gives FABRIK a well-conditioned bending
+/// direction instead of the symmetry it cannot break from a straight chain.
+priv fn ik_seed_planar_arc(
+    mut joints: [math.Vec3],
+    lengths: [f32],
+    root: math.Vec3,
+    axis: math.Vec3,
+    bend: math.Vec3,
+    target_distance: f32,
+    target: math.Vec3,
+) {
+    let count = lengths.len()
+    let total = 0.0f32
+    for index in 0u64..lengths.len() {
+        total = total + lengths[index]
+    }
+    let ratio = ba_anim.safe_clamp_f32(target_distance / total, 0.0f32, 1.0f32)
+    let alpha = ik_circular_arc_angle(ratio)
+    if alpha <= 1.0e-4f32 {
+        let arc = 0.0f32
+        let amplitude = total * 1.0e-3f32
+        for index in 1u64..count {
+            arc = arc + lengths[index - 1u64]
+            let phase = std.f32.PI * arc / total
+            let lateral = math.Vec3.scale(bend, amplitude * std.f32.sin(phase))
+            joints[index] = math.Vec3.add(
+                math.Vec3.add(root, math.Vec3.scale(axis, arc)),
+                lateral,
+            )
+        }
+        joints[count] = target
+        return
+    }
+
+    let radius = total / (2.0f32 * alpha)
+    let sin_alpha = std.f32.sin(alpha)
+    let cos_alpha = std.f32.cos(alpha)
+    let arc = 0.0f32
+    for index in 1u64..count {
+        arc = arc + lengths[index - 1u64]
+        let theta = -alpha + 2.0f32 * alpha * arc / total
+        let along = radius * (std.f32.sin(theta) + sin_alpha)
+        let lateral = radius * (std.f32.cos(theta) - cos_alpha)
+        joints[index] = math.Vec3.add(
+            math.Vec3.add(root, math.Vec3.scale(axis, along)),
+            math.Vec3.scale(bend, lateral),
+        )
+    }
+    joints[count] = target
+}
+
+priv fn ik_solve_fabrik(
+    frames: [BoneFrame],
+    lengths: [f32],
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    iterations: u64,
+    pole_basis: math.Quat,
+) -> Vec<math.Mat4> {
+    let count = frames.len()
+    let total = 0.0f32
+    for index in 0u64..lengths.len() {
+        total = total + lengths[index]
+    }
+    let root = frames[0].translation
+    let reach_eps = std.f32.max(total * 1.0e-7f32, 1.0e-9f32)
+    let pole_eps = std.f32.max(total * REL_EPS, 1.0e-9f32)
+
+    let max_length = 0.0f32
+    let max_index = 0u64
+    for index in 0u64..lengths.len() {
+        let length = lengths[index]
+        if length > max_length {
+            max_length = length
+            max_index = index
+        }
+    }
+    let folded_rest = total - max_length
+    let min_reach = if max_length > folded_rest {
+        max_length - folded_rest
+    } else {
+        0.0f32
+    }
+    let max_reach = total
+
+    let joints: Vec<math.Vec3> = Vec.filled<math.Vec3>(count + 1u64, math.Vec3.ZERO)
+    joints[0] = root
+    for index in 1u64..count {
+        joints[index] = frames[index].translation
+    }
+    let last_dir_raw = math.Quat.mul_vec3(frames[count - 1u64].rotation, math.Vec3.Y)
+    let last_direction = match ik_unit(last_dir_raw) {
+        .Some(direction) => direction
+        .None => math.Vec3.Y,
+    }
+    joints[count] = math.Vec3.add(
+        frames[count - 1u64].translation,
+        math.Vec3.scale(last_direction, lengths[count - 1u64]),
+    )
+
+    let target_offset = math.Vec3.sub(target, root)
+    let target_distance = math.Vec3.length(target_offset)
+    let axis = match ik_unit(target_offset) {
+        .Some(direction) => direction
+        .None => {
+            let chain_dir = ik_unit(math.Vec3.sub(joints[count], root))
+            let root_dir = ik_unit(math.Quat.mul_vec3(frames[0].rotation, math.Vec3.Y))
+            if chain_dir is .Some(direction) {
+                direction
+            } else if root_dir is .Some(direction) {
+                direction
+            } else {
+                math.Vec3.Y
+            }
+        }
+    }
+    let clamped_distance = ba_anim.safe_clamp_f32(target_distance, min_reach, max_reach)
+    let effective_target = if std.f32.abs(target_distance - clamped_distance) > reach_eps {
+        math.Vec3.add(root, math.Vec3.scale(axis, clamped_distance))
+    } else {
+        target
+    }
+
+    let pole_frame: Option<ik_PoleFrame> = if pole is .Some(entry) {
+        ik_chain_pole_frame(
+            frames,
+            lengths,
+            axis,
+            entry.0,
+            entry.1,
+            pole_eps,
+            pole_basis,
+        )
+    } else {
+        .None
+    }
+    let pre_rotation = math.Quat.IDENTITY
+    let bend = math.Vec3.X
+    let has_pole_frame = false
+    match pole_frame {
+        .Some(pf) => {
+            has_pole_frame = true
+            pre_rotation = pf.pre_rotation
+            bend = pf.bend
+        }
+        .None => {
+            let initial_bend = math.Vec3.sub(joints[1], root)
+            bend = ik_default_bend(axis, frames[0].rotation, initial_bend, reach_eps)
+        }
+    }
+
+    let solved_joints: Vec<math.Vec3> = Vec.filled<math.Vec3>(count + 1u64, math.Vec3.ZERO)
+    if min_reach > reach_eps && target_distance <= min_reach + reach_eps {
+        // Too close to the root to reach: the longest bone points along the
+        // target axis and every other bone folds back along it.
+        solved_joints[0] = root
+        for index in 0u64..count {
+            let direction = if index == max_index {
+                axis
+            } else {
+                math.Vec3.neg(axis)
+            }
+            solved_joints[index + 1u64] = math.Vec3.add(
+                solved_joints[index],
+                math.Vec3.scale(direction, lengths[index]),
+            )
+        }
+    } else if target_distance >= max_reach - reach_eps {
+        // Fully extended, including all targets beyond maximum reach.
+        solved_joints[0] = root
+        for index in 0u64..count {
+            solved_joints[index + 1u64] = math.Vec3.add(
+                solved_joints[index],
+                math.Vec3.scale(axis, lengths[index]),
+            )
+        }
+    } else {
+        // Reachable interior target. A valid pole target keeps the chain in
+        // the root-target / pole plane; without one, preserve the 3D shape.
+        if has_pole_frame {
+            for index in 1u64..count {
+                let relative_raw = math.Vec3.sub(joints[index], root)
+                let relative = math.Quat.mul_vec3(pre_rotation, relative_raw)
+                let along = math.Vec3.dot(relative, axis)
+                let lateral = math.Vec3.dot(relative, bend)
+                joints[index] = math.Vec3.add(
+                    math.Vec3.add(root, math.Vec3.scale(axis, along)),
+                    math.Vec3.scale(bend, lateral),
+                )
+            }
+            joints[count] = effective_target
+
+            let max_lateral = 0.0f32
+            for index in 1u64..count {
+                let rel = math.Vec3.sub(joints[index], root)
+                max_lateral = std.f32.max(max_lateral, std.f32.abs(math.Vec3.dot(rel, bend)))
+            }
+            if max_lateral < total * 1.0e-4f32 {
+                ik_seed_planar_arc(
+                    mut joints,
+                    lengths,
+                    root,
+                    axis,
+                    bend,
+                    target_distance,
+                    effective_target,
+                )
+            } else {
+                let highest_lateral = std.f32.NEG_INFINITY
+                for index in 1u64..count {
+                    let rel = math.Vec3.sub(joints[index], root)
+                    highest_lateral = std.f32.max(highest_lateral, math.Vec3.dot(rel, bend))
+                }
+                if highest_lateral <= 0.0f32 {
+                    for index in 1u64..count {
+                        let relative = math.Vec3.sub(joints[index], root)
+                        let along = math.Vec3.dot(relative, axis)
+                        let lateral = math.Vec3.dot(relative, bend)
+                        joints[index] = math.Vec3.sub(
+                            math.Vec3.add(root, math.Vec3.scale(axis, along)),
+                            math.Vec3.scale(bend, lateral),
+                        )
+                    }
+                }
+            }
+        } else {
+            let max_perpendicular = 0.0f32
+            for index in 1u64..count {
+                let relative = math.Vec3.sub(joints[index], root)
+                max_perpendicular = std.f32.max(
+                    max_perpendicular,
+                    math.Vec3.length(ik_project_perp(relative, axis)),
+                )
+            }
+            if max_perpendicular < total * 1.0e-4f32 {
+                ik_seed_planar_arc(
+                    mut joints,
+                    lengths,
+                    root,
+                    axis,
+                    bend,
+                    target_distance,
+                    effective_target,
+                )
+            }
+        }
+
+        let max_iterations = if iterations < 1u64 {
+            1u64
+        } else if iterations > MAX_FABRIK_ITERATIONS {
+            MAX_FABRIK_ITERATIONS
+        } else {
+            iterations
+        }
+        let tol_base = std.f32.max(total * REL_EPS, 1.0e-8f32)
+        let tolerance_sq = tol_base * tol_base
+        for _iteration in 0u64..max_iterations {
+            // Backward pass: pin the tip to the target and pull toward root.
+            joints[count] = effective_target
+            for step in 0u64..count {
+                let index = count - 1u64 - step
+                let raw = math.Vec3.sub(joints[index], joints[index + 1u64])
+                let direction = match ik_unit(raw) {
+                    .Some(value) => value
+                    .None => math.Vec3.neg(axis),
+                }
+                joints[index] = math.Vec3.add(
+                    joints[index + 1u64],
+                    math.Vec3.scale(direction, lengths[index]),
+                )
+            }
+
+            // Forward pass: restore the root and push toward the tip.
+            joints[0] = root
+            for index in 0u64..count {
+                let raw = math.Vec3.sub(joints[index + 1u64], joints[index])
+                let direction = match ik_unit(raw) {
+                    .Some(value) => value
+                    .None => axis,
+                }
+                joints[index + 1u64] = math.Vec3.add(
+                    joints[index],
+                    math.Vec3.scale(direction, lengths[index]),
+                )
+            }
+
+            if math.Vec3.distance_sq(joints[count], effective_target) <= tolerance_sq {
+                break
+            }
+        }
+        for index in 0u64..(count + 1u64) {
+            solved_joints[index] = joints[index]
+        }
+    }
+
+    let result: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(count)
+    for index in 0u64..count {
+        let raw = math.Vec3.sub(solved_joints[index + 1u64], solved_joints[index])
+        let direction = match ik_unit(raw) {
+            .Some(value) => value
+            .None => axis,
+        }
+        result.push(ik_orient_bone(
+            frames[index],
+            direction,
+            pre_rotation,
+            solved_joints[index],
+        ))
+    }
+    result
+}

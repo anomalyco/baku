@@ -1,0 +1,296 @@
+namespace ba_blend
+
+// Blender Multires (`CD_MDISPS`) displacement grids and modifier settings.
+// MDisps stores one tangent-space displacement grid per mesh corner. Each grid
+// is `grid_size * grid_size` float3 values, row-major with the side
+// `(1 << (level - 1)) + 1`. The data lives in legacy `CustomData`
+// (`corner_data` in 5.x, `ldata` in 2.7-4.x), not in the named attribute storage.
+
+priv const MR_CD_MDISPS: i64 = 19i64
+
+/// Decoded `MultiresModifierData` fields needed for evaluation.
+@derive(Copy, Eq, Show)
+pub struct MultiresSettings {
+    /// Viewport display level.
+    pub level: u32,
+    /// Sculpt level.
+    pub sculpt_level: u32,
+    /// Render level.
+    pub render_level: u32,
+    /// Highest stored displacement level.
+    pub total_level: u32,
+    /// Adaptive subdivision isolation quality.
+    pub quality: u32,
+    /// `MultiresModifierFlag` bits.
+    pub flags: u32,
+    /// Boundary smoothing mode (`SUBSURF_BOUNDARY_SMOOTH_ALL` is 0).
+    pub boundary_smooth: i32,
+    /// UV smoothing mode.
+    pub uv_smooth: i32,
+    /// Deprecated simple-subdivision flag.
+    pub simple: bool,
+}
+
+priv fn mr_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+priv fn mr_clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+/// Decode a `MultiresModifierData` block. Returns `.None` for any other
+/// DNA type so callers can dispatch on the value.
+pub fn MultiresSettings.read(v: Value) -> Option<MultiresSettings> {
+    if v.ty != "MultiresModifierData" {
+        return .None
+    }
+    let level = mr_clamp_i64(v.int("lvl"), 0i64, 255i64).to_u32()
+    let sculpt_level = mr_clamp_i64(v.int("sculptlvl"), 0i64, 255i64).to_u32()
+    let render_level = mr_clamp_i64(v.int("renderlvl"), 0i64, 255i64).to_u32()
+    let total_level = mr_clamp_i64(v.int("totlvl"), 0i64, 255i64).to_u32()
+    let quality: u32 = 1u32
+    if v.field("quality").is_some() {
+        quality = mr_clamp_i64(v.int("quality"), 1i64, 10i64).to_u32()
+    } else {
+        quality = mr_clamp_u32(render_level, 1u32, 3u32)
+    }
+    let flags = mr_clamp_i64(v.int("flags"), 0i64, 4294967295i64).to_u32()
+    let settings = MultiresSettings {
+        level: level,
+        sculpt_level: sculpt_level,
+        render_level: render_level,
+        total_level: total_level,
+        quality: quality,
+        flags: flags,
+        boundary_smooth: v.int("boundary_smooth").to_i32(),
+        uv_smooth: v.int("uv_smooth").to_i32(),
+        simple: v.int("simple") != 0i64,
+    }
+    return .Some(settings)
+}
+
+/// Level used for render or viewport evaluation, clamped to the stored
+/// total level.
+pub fn MultiresSettings.active_level(s: MultiresSettings, render: bool) -> u32 {
+    let level = if render {
+        s.render_level
+    } else {
+        s.level
+    }
+    if level < s.total_level {
+        return level
+    }
+    return s.total_level
+}
+
+pub fn MultiresSettings.use_creases(s: MultiresSettings) -> bool {
+    return (s.flags & 4u32) != 0u32
+}
+
+pub fn MultiresSettings.control_edges(s: MultiresSettings) -> bool {
+    return (s.flags & 1u32) != 0u32
+}
+
+/// Real `CD_MDISPS` displacement data extracted from a mesh.
+pub struct DisplacementGrids {
+    /// Side length of the stored grids (`sqrt(totdisp)`), zero if every grid
+    /// is missing/null.
+    pub grid_size: u64,
+    /// One entry per source mesh corner (or face-split corner). Each nonempty
+    /// grid has `grid_size * grid_size` tangent-space float3 values stored
+    /// row-major at `y * grid_size + x`.
+    pub grids: Vec<Option<Vec<[f32; 3]>>>,
+}
+
+/// Grid side length for a multires level (1 => 2, 2 => 3, 3 => 5, 4 => 9).
+pub fn DisplacementGrids.side_for_level(level: u32) -> Option<u64> {
+    if level < 1u32 || level > 13u32 {
+        return .None
+    }
+    let shift = level.to_u64() - 1u64
+    return .Some((1u64 << shift) + 1u64)
+}
+
+pub fn DisplacementGrids.len(g: DisplacementGrids) -> u64 {
+    return g.grids.len()
+}
+
+pub fn DisplacementGrids.is_empty(g: DisplacementGrids) -> bool {
+    return g.grids.is_empty()
+}
+
+/// Sample one tangent-space vector. Missing grids and out-of-range
+/// corners return zero, matching Blender's null `disps` handling.
+pub fn DisplacementGrids.sample(g: DisplacementGrids, corner: u64, x: u64, y: u64) -> [f32; 3] {
+    let zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if corner >= g.grids.len() {
+        return zero
+    }
+    if g.grid_size == 0u64 || x >= g.grid_size || y >= g.grid_size {
+        return zero
+    }
+    if g.grids[corner] is .Some(grid) {
+        let .Some(row) = bl_checked_mul(y, g.grid_size) else {
+            return zero
+        }
+        let .Some(idx) = bl_checked_add(row, x) else {
+            return zero
+        }
+        if idx < grid.len() {
+            return grid[idx]
+        }
+    }
+    return zero
+}
+
+priv fn mr_grid_side(count: u64) -> Result<u64, BlendError> {
+    let side: u64 = std.f64.sqrt(count.to_f64()).to_u64()
+    if side > 4294967295u64 {
+        side = 4294967295u64
+    }
+    let down = true
+    while down && side > 0u64 {
+        let sq_opt = bl_checked_mul(side, side)
+        if sq_opt is .Some(sq) {
+            if sq <= count {
+                down = false
+            } else {
+                side -= 1u64
+            }
+        } else {
+            side -= 1u64
+        }
+    }
+    let up = true
+    while up && side < 4294967295u64 {
+        let next = side + 1u64
+        let sq_opt = bl_checked_mul(next, next)
+        if sq_opt is .Some(sq) {
+            if sq <= count {
+                side = next
+            } else {
+                up = false
+            }
+        } else {
+            up = false
+        }
+    }
+    if side < 2u64 {
+        return .Err(err_invalid("invalid multires grid size"))
+    }
+    let minus = side - 1u64
+    if (minus & (minus - 1u64)) != 0u64 {
+        return .Err(err_invalid("invalid multires grid size"))
+    }
+    let .Some(sq) = bl_checked_mul(side, side) else {
+        return .Err(err_invalid("invalid multires grid size"))
+    }
+    if sq != count {
+        return .Err(err_invalid("invalid multires grid size"))
+    }
+    return .Ok(side)
+}
+
+priv fn mr_find_layer(id: Value, field: str) -> Option<Value> from { id } {
+    let items = id.array(field)
+    let i = 0u64
+    while i < items.len() {
+        let v = items[i]
+        if v.int("type") == MR_CD_MDISPS {
+            return .Some(v)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// Decode owner-scoped corner grids. Charge decoded samples even when pointers
+/// alias.
+pub fn Blend.multires_displacements(f: Blend, mesh: Mesh) -> Result<Option<DisplacementGrids>, BlendError> {
+    let .Some(id) = f.get(mesh.old) else {
+        return .Err(err_invalid("missing multires mesh ID"))
+    }
+    if id.ty != "Mesh" {
+        return .Err(err_invalid("missing multires mesh ID"))
+    }
+    let layer_opt = mr_find_layer(id, "corner_data.layers")
+    let layer_v: Option<Value> = layer_opt
+    if layer_v is .None {
+        layer_v = mr_find_layer(id, "ldata.layers")
+    }
+    if layer_v is .None {
+        return .Ok(.None)
+    }
+    let .Some(layer) = layer_v else {
+        return .Ok(.None)
+    }
+    let corners = mesh.corner_verts.len()
+    let grids = Vec.with_capacity<Option<Vec<[f32; 3]>>>(corners)
+    let grid_size: u64 = 0u64
+    let records = layer.array("data")
+    for i in 0u64..corners {
+        if i >= records.len() {
+            return .Err(err_invalid("missing MDisps record"))
+        }
+        let record = records[i]
+        if record.ty != "MDisps" {
+            return .Err(err_invalid("missing MDisps record"))
+        }
+        let count_raw = record.int("totdisp")
+        if count_raw < 0i64 {
+            return .Err(err_invalid("negative multires grid size"))
+        }
+        let count = count_raw.to_u64()
+        if count == 0u64 || record.ptr("disps") == 0u64 {
+            grids.push(.None)
+            continue
+        }
+        let side = mr_grid_side(count)?
+        if grid_size != 0u64 && grid_size != side {
+            return .Err(err_invalid("inconsistent multires grid sizes"))
+        }
+        grid_size = side
+        let .Some(byte_count) = bl_checked_mul(count, 12u64) else {
+            return .Err(err_invalid("mesh too large"))
+        }
+        let .Some(data) = record.data_bytes("disps") else {
+            return .Err(err_invalid("truncated multires displacement grid"))
+        }
+        if data.len() < byte_count {
+            return .Err(err_invalid("truncated multires displacement grid"))
+        }
+        let grid = Vec.with_capacity<[f32; 3]>(count)
+        for j in 0u64..count {
+            let at = j * 12u64
+            let px = bl_load_f32_le(data, at)
+            let py = bl_load_f32_le(data, at + 4u64)
+            let pz = bl_load_f32_le(data, at + 8u64)
+            if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz) {
+                return .Err(err_invalid("non-finite multires displacement"))
+            }
+            grid.push([px, py, pz])
+        }
+        grids.push(.Some(grid))
+    }
+    if records.len() != corners {
+        return .Err(err_invalid("multires layer length mismatch"))
+    }
+    let out = DisplacementGrids {
+        grid_size: grid_size,
+        grids: grids,
+    }
+    return .Ok(.Some(out))
+}

@@ -1,0 +1,933 @@
+// SPDX-License-Identifier: MIT
+// Direct light and camera authoring ABI matching the document fallback and
+// native engine light/camera helpers.
+namespace ba_ffi
+
+priv fn engine_light_cam_finite3(what: str, v: [f32; 3]) fails { FfiError } {
+    check_finite_f32(what, v[0u64])?
+    check_finite_f32(what, v[1u64])?
+    check_finite_f32(what, v[2u64])?
+}
+
+priv fn engine_light_cam_aim(eye: [f32; 3], target: [f32; 3]) -> Transform fails { FfiError } {
+    let e = Vec3.from_arr(eye)
+    let t = Vec3.from_arr(target)
+    let d = match t.sub(e).try_normalize() {
+        .Some(v) => v,
+        .None => fail err_invalid("the look_at target is the position itself, so there is no direction to face | fix: move the position or the target"),
+    }
+    let up = if std.f32.abs(d.z) > 0.99999f32 {
+        Vec3.unit_y()
+    } else {
+        Vec3.unit_z()
+    }
+    let right = d.cross(up).normalize_or(Vec3.unit_x())
+    let up_cam = right.cross(d)
+    let rot_mat = Mat4.from_cols(
+        [right.x, right.y, right.z, 0.0f32],
+        [up_cam.x, up_cam.y, up_cam.z, 0.0f32],
+        [-d.x, -d.y, -d.z, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    let rot = rot_mat.to_quat().to_euler_xyz()
+    Transform {
+        location: eye,
+        rotation: rot,
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn engine_light_cam_kelvin_to_rgb(kelvin: f32) -> [f32; 3] {
+    if !std.f32.is_finite(kelvin) {
+        return [1.0f32, 1.0f32, 1.0f32]
+    }
+    let t = std.f32.clamp(kelvin, 1000.0f32, 40000.0f32) / 100.0f32
+    let red = if t <= 66.0f32 {
+        255.0f32
+    } else {
+        329.69873f32 * std.f32.pow(t - 60.0f32, -0.1332f32)
+    }
+    let green = if t <= 66.0f32 {
+        99.4708f32 * std.f32.ln(t) - 161.1196f32
+    } else {
+        288.12216f32 * std.f32.pow(t - 60.0f32, -0.0755f32)
+    }
+    let blue = if t >= 66.0f32 {
+        255.0f32
+    } else if t <= 19.0f32 {
+        0.0f32
+    } else {
+        138.51773f32 * std.f32.ln(t - 10.0f32) - 305.0448f32
+    }
+    [
+        std.f32.clamp(red / 255.0f32, 0.0f32, 1.0f32),
+        std.f32.clamp(green / 255.0f32, 0.0f32, 1.0f32),
+        std.f32.clamp(blue / 255.0f32, 0.0f32, 1.0f32),
+    ]
+}
+
+priv fn engine_light_cam_find_data_object_idx(s: SceneState, kind: u32, data_id: u32) -> Option<u64> {
+    for i in 0u64..s.objects.len() {
+        let o = s.objects[i]
+        if o.kind == kind {
+            if o.data_id is .Some(did) {
+                if did == data_id { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn engine_light_cam_light_idx(s: SceneState, id: u32) -> u64 fails { FfiError } {
+    let .Some(i) = s.find_light_idx(id) else {
+        fail err_invalid("light id out of range")
+    }
+    i
+}
+
+priv fn engine_light_cam_camera_idx(s: SceneState, id: u32) -> u64 fails { FfiError } {
+    let .Some(i) = s.find_camera_idx(id) else {
+        fail err_invalid("camera id out of range")
+    }
+    i
+}
+
+priv fn engine_light_cam_sync_location(mut s: SceneState, kind: u32, data_id: u32, pos: [f32; 3]) {
+    for i in 0u64..s.objects.len() {
+        let o = s.objects[i]
+        if o.kind == kind {
+            if o.data_id is .Some(did) {
+                if did == data_id {
+                    s.objects[i].transform.location = pos
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn engine_light_cam_sync_rotation(mut s: SceneState, kind: u32, data_id: u32, rot: [f32; 3]) {
+    for i in 0u64..s.objects.len() {
+        let o = s.objects[i]
+        if o.kind == kind {
+            if o.data_id is .Some(did) {
+                if did == data_id {
+                    s.objects[i].transform.rotation = rot
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn engine_light_cam_ensure_light_object(mut s: SceneState, light_id: u32) -> u32 fails { FfiError } {
+    let li = engine_light_cam_light_idx(s, light_id)?
+    if engine_light_cam_find_data_object_idx(s, BA_OBJ_LIGHT, light_id) is .Some(oi) {
+        return s.objects[oi].id
+    }
+    let lname = s.lights[li].name.clone()
+    let lpos = s.lights[li].position
+    let lrot = s.lights[li].rotation
+    let oid = s.alloc_obj_id()?
+    let obj = SceneObject.new(oid, lname, BA_OBJ_LIGHT, .Some(light_id))
+    obj.transform = Transform {
+        location: lpos,
+        rotation: lrot,
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+    s.objects.push(move obj)
+    s.edited = true
+    oid
+}
+
+priv fn engine_light_cam_ensure_camera_object(mut s: SceneState, cam_id: u32) -> u32 fails { FfiError } {
+    let ci = engine_light_cam_camera_idx(s, cam_id)?
+    if engine_light_cam_find_data_object_idx(s, BA_OBJ_CAMERA, cam_id) is .Some(oi) {
+        return s.objects[oi].id
+    }
+    let cname = s.cameras[ci].name.clone()
+    let eye = s.cameras[ci].cam.eye
+    let target = s.cameras[ci].cam.target
+    let aim_res = try engine_light_cam_aim(eye, target)
+    let rot = match aim_res {
+        .Ok(pose) => pose.rotation,
+        .Err(_) => [0.0f32, 0.0f32, 0.0f32],
+    }
+    let oid = s.alloc_obj_id()?
+    let obj = SceneObject.new(oid, cname, BA_OBJ_CAMERA, .Some(cam_id))
+    obj.transform = Transform {
+        location: eye,
+        rotation: rot,
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+    s.objects.push(move obj)
+    s.edited = true
+    oid
+}
+
+priv fn engine_light_cam_name_used(s: SceneState, name: str) -> bool {
+    for i in 0u64..s.cameras.len() {
+        if s.cameras[i].name == name { return true }
+    }
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].name == name { return true }
+    }
+    false
+}
+
+priv fn engine_light_cam_strip_numeric_suffix(base: str) -> str {
+    let n = base.len()
+    if n == 0u64 { return base.clone() }
+    let dot: Option<u64> = .None
+    for i in 0u64..n {
+        if base.byte(i) == 46u8 { dot = .Some(i) }
+    }
+    if dot is .Some(d) {
+        if d + 1u64 < n {
+            let all_digits = true
+            for j in (d + 1u64)..n {
+                let c = base.byte(j)
+                if c < 48u8 || c > 57u8 { all_digits = false }
+            }
+            if all_digits {
+                return base[0u64..d].clone()
+            }
+        }
+    }
+    base.clone()
+}
+
+priv fn engine_light_cam_unique_camera_name(s: SceneState, base: str) -> str {
+    if !engine_light_cam_name_used(s, base) {
+        return base.clone()
+    }
+    let stem = engine_light_cam_strip_numeric_suffix(base)
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(stem, n)
+        if !engine_light_cam_name_used(s, cand) {
+            return cand
+        }
+        n += 1u32
+    }
+    base.clone()
+}
+
+priv fn engine_light_cam_check_interval(duration: f32, open: f32, close: f32) fails { FfiError } {
+    if !std.f32.is_finite(duration) || !std.f32.is_finite(open) || !std.f32.is_finite(close)
+        || duration < 0.0f32 || open > 0.0f32 || close < 0.0f32
+        || (open != 0.0f32 && close != 0.0f32 && open != -close)
+        || !std.f32.is_finite(close - open) {
+        fail err_invalid("shutter must be centered, leading or trailing")
+    }
+}
+
+priv fn engine_light_cam_check_dof(focus_m: f32, fstop: f32) fails { FfiError } {
+    check_within("camera focus distance in metres", focus_m, 0.0f32, std.f32.MAX)?
+    check_within("camera f-stop", fstop, 0.0f32, std.f32.MAX)?
+    let focus_zero = focus_m == 0.0f32
+    let fstop_zero = fstop == 0.0f32
+    if focus_zero != fstop_zero {
+        fail err_invalid("depth of field got focus $focus_m m and f-stop $fstop | fix: pass both above 0, or both 0 for everything sharp")
+    }
+}
+
+priv fn engine_light_cam_validate_camera(spec: BaCamera) fails { FfiError } {
+    engine_light_cam_check_interval(spec.shutter, spec.shutter_open, spec.shutter_close)?
+    engine_light_cam_finite3("camera position", spec.eye)?
+    engine_light_cam_finite3("camera look_at target", spec.target)?
+    check_above_zero("camera lens in mm", spec.lens_mm)?
+    engine_light_cam_check_dof(spec.focus_m, spec.fstop)?
+    if spec.continuous > 1u32 {
+        fail err_invalid("invalid camera continuity flag")
+    }
+}
+
+priv fn engine_light_cam_make_camera_data(id: u32, name: str, spec: BaCamera) -> CameraData {
+    let effective = if spec.shutter_open != 0.0f32 || spec.shutter_close != 0.0f32 {
+        spec.shutter_close - spec.shutter_open
+    } else {
+        spec.shutter
+    }
+    let dof_on = spec.focus_m != 0.0f32
+    CameraData {
+        id: id,
+        name: name.clone(),
+        cam: spec,
+        ex: .None,
+        clip_start: 0.1f32,
+        clip_end: 1000.0f32,
+        sensor_width: 36.0f32,
+        shift_x: 0.0f32,
+        shift_y: 0.0f32,
+        ortho: false,
+        ortho_scale: 6.0f32,
+        dof_enabled: dof_on,
+        dof_distance: spec.focus_m,
+        dof_fstop: spec.fstop,
+        dof_blades: 0u32,
+        dof_ratio: 1.0f32,
+        dof_rotation: 0.0f32,
+        dof_target: .None,
+        shutter: effective,
+        keys_loc: Vec.new<(u32, [f32; 3])>(),
+        keys_target: Vec.new<(u32, [f32; 3])>(),
+        keys_lens: Vec.new<(u32, f32)>(),
+        keys_focus: Vec.new<(u32, f32)>(),
+        keys_fstop: Vec.new<(u32, f32)>(),
+    }
+}
+
+priv fn engine_light_cam_camera_basis(back: Vec3) -> (Vec3, Vec3) {
+    let up = if std.f32.abs(back.z) > 0.99999f32 {
+        Vec3.unit_y()
+    } else {
+        Vec3.unit_z()
+    }
+    let right = up.cross(back).normalize_or(Vec3.unit_x())
+    (right, back.cross(right))
+}
+
+priv fn engine_light_cam_bounds_points(b: Aabb) -> Vec<Vec3> fails { FfiError } {
+    if !b.valid {
+        fail err_invalid("target object has no bounds")
+    }
+    engine_light_cam_finite3("bounds min", b.min.to_arr())?
+    engine_light_cam_finite3("bounds max", b.max.to_arr())?
+    if b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z {
+        fail err_invalid("invalid bounds")
+    }
+    let out = Vec.with_capacity<Vec3>(8u64)
+    for i in 0u64..8u64 {
+        let x = if (i & 1u64) == 0u64 { b.min.x } else { b.max.x }
+        let y = if (i & 2u64) == 0u64 { b.min.y } else { b.max.y }
+        let z = if (i & 4u64) == 0u64 { b.min.z } else { b.max.z }
+        out.push(Vec3.new(x, y, z))
+    }
+    out
+}
+
+priv fn engine_light_cam_points_bounds(points: [Vec3]) -> (Vec3, Vec3) {
+    let lo = Vec3.new(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let hi = Vec3.new(std.f32.MIN, std.f32.MIN, std.f32.MIN)
+    for p in points {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    (lo, hi)
+}
+
+priv fn engine_light_cam_fit_camera(
+    points: [Vec3],
+    back: Vec3,
+    fill: f32,
+    lens: f32,
+    width: f32,
+    height: f32,
+) -> ([f32; 3], [f32; 3]) fails { FfiError } {
+    let min_dim = std.f32.min(width, height)
+    let max_dim = std.f32.max(width, height)
+    if !back.is_finite() || !std.f32.is_finite(fill) || fill <= 0.0f32
+        || !std.f32.is_finite(lens) || lens <= 0.0f32
+        || !std.f32.is_finite(width) || !std.f32.is_finite(height)
+        || min_dim <= 0.0f32 || points.is_empty() {
+        fail err_invalid("invalid camera parameters")
+    }
+    for p in points {
+        if !p.is_finite() {
+            fail err_invalid("invalid camera parameters")
+        }
+    }
+    let (lo, hi) = engine_light_cam_points_bounds(points)
+    let center = lo.add(hi).scale(0.5f32)
+    let (u, v) = engine_light_cam_camera_basis(back)
+    let multiplier = 2.0f32 * lens * max_dim / (36.0f32 * fill)
+    let min_depth = hi.sub(lo).length() * std.f32.sqrt(std.f32.EPSILON)
+    let distance = 0.0f32
+    for p in points {
+        let q = p.sub(center)
+        let ex = std.f32.abs(q.dot(u)) / width
+        let ey = std.f32.abs(q.dot(v)) / height
+        let extent = std.f32.max(ex, ey)
+        let candidate = q.dot(back) + std.f32.max(extent * multiplier, min_depth)
+        distance = std.f32.max(distance, candidate)
+    }
+    let eye = center.add(back.scale(distance))
+    if !eye.is_finite() || (eye.x == center.x && eye.y == center.y && eye.z == center.z) {
+        fail err_invalid("the target has no size, so no distance frames it | fix: frame an object with a size above 0")
+    }
+    (eye.to_arr(), center.to_arr())
+}
+
+priv fn engine_light_cam_light_find(s: SceneState, name: str) -> u32 fails { FfiError } {
+    for i in 0u64..s.lights.len() {
+        if s.lights[i].name == name { return s.lights[i].id }
+    }
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].kind == BA_OBJ_LIGHT && s.objects[i].name == name {
+            if s.objects[i].data_id is .Some(did) {
+                if s.find_light_idx(did) is .Some(_) { return did }
+            }
+        }
+    }
+    let names = Vec.new<str>()
+    for i in 0u64..s.lights.len() {
+        names.push(s.lights[i].name.clone())
+    }
+    fail unknown_name("light", name, names.view_of())
+}
+
+priv fn engine_light_cam_light_name(s: SceneState, id: u32) -> str fails { FfiError } {
+    let li = engine_light_cam_light_idx(s, id)?
+    s.lights[li].name.clone()
+}
+
+priv fn engine_light_cam_light_as_object(mut s: SceneState, id: u32) -> u32 fails { FfiError } {
+    engine_light_cam_ensure_light_object(mut s, id)?
+}
+
+priv fn engine_light_cam_light_get_pos(s: SceneState, id: u32) -> [f32; 3] fails { FfiError } {
+    let li = engine_light_cam_light_idx(s, id)?
+    let p = s.lights[li].position
+    engine_light_cam_finite3("vector", p)?
+    p
+}
+
+priv fn engine_light_cam_light_set_pos(mut s: SceneState, id: u32, x: f32, y: f32, z: f32) fails { FfiError } {
+    let pos = [x, y, z]
+    engine_light_cam_finite3("light position", pos)?
+    let li = engine_light_cam_light_idx(s, id)?
+    s.lights[li].position = pos
+    engine_light_cam_sync_location(mut s, BA_OBJ_LIGHT, id, pos)
+    s.edited = true
+}
+
+priv fn engine_light_cam_light_look_at(mut s: SceneState, id: u32, tx: f32, ty: f32, tz: f32) fails { FfiError } {
+    let target = [tx, ty, tz]
+    engine_light_cam_finite3("light target", target)?
+    let li = engine_light_cam_light_idx(s, id)?
+    let eye = s.lights[li].position
+    let pose = engine_light_cam_aim(eye, target)?
+    s.lights[li].target = target
+    s.lights[li].rotation = pose.rotation
+    engine_light_cam_sync_rotation(mut s, BA_OBJ_LIGHT, id, pose.rotation)
+    s.edited = true
+}
+
+priv fn engine_light_cam_light_set_energy(mut s: SceneState, id: u32, watts: f32) fails { FfiError } {
+    check_within("light energy", watts, 0.0f32, std.f32.MAX)?
+    let li = engine_light_cam_light_idx(s, id)?
+    s.lights[li].energy = watts
+    s.edited = true
+}
+
+priv fn engine_light_cam_light_get_energy(s: SceneState, id: u32) -> f32 fails { FfiError } {
+    let li = engine_light_cam_light_idx(s, id)?
+    let e = s.lights[li].energy
+    check_finite_f32("light energy", e)?
+    e
+}
+
+priv fn engine_light_cam_light_set_color(mut s: SceneState, id: u32, r: f32, g: f32, b: f32) fails { FfiError } {
+    let color = [r, g, b]
+    engine_light_cam_finite3("light color", color)?
+    if r < 0.0f32 || g < 0.0f32 || b < 0.0f32 {
+        fail err_invalid("light color is [$r, $g, $b] | fix: pass three numbers of 0 or more")
+    }
+    let li = engine_light_cam_light_idx(s, id)?
+    s.lights[li].color = color
+    s.edited = true
+}
+
+priv fn engine_light_cam_light_get_color(s: SceneState, id: u32) -> [f32; 3] fails { FfiError } {
+    let li = engine_light_cam_light_idx(s, id)?
+    let c = s.lights[li].color
+    engine_light_cam_finite3("light color", c)?
+    c
+}
+
+priv fn engine_light_cam_light_set_temperature(mut s: SceneState, id: u32, kelvin: f32) fails { FfiError } {
+    check_above_zero("light temperature in kelvin", kelvin)?
+    let li = engine_light_cam_light_idx(s, id)?
+    s.lights[li].temperature = .Some(kelvin)
+    s.lights[li].color = engine_light_cam_kelvin_to_rgb(kelvin)
+    s.edited = true
+}
+
+priv fn engine_light_cam_light_set_shadow(mut s: SceneState, id: u32, enabled: u32) fails { FfiError } {
+    let li = engine_light_cam_light_idx(s, id)?
+    s.lights[li].shadow = enabled != 0u32
+    s.edited = true
+}
+
+priv fn engine_light_cam_camera_find(s: SceneState, name: str) -> u32 fails { FfiError } {
+    for i in 0u64..s.cameras.len() {
+        if s.cameras[i].name == name { return s.cameras[i].id }
+    }
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].kind == BA_OBJ_CAMERA && s.objects[i].name == name {
+            if s.objects[i].data_id is .Some(did) {
+                if s.find_camera_idx(did) is .Some(_) { return did }
+            }
+        }
+    }
+    let names = Vec.new<str>()
+    for i in 0u64..s.cameras.len() {
+        names.push(s.cameras[i].name.clone())
+    }
+    fail unknown_name("camera", name, names.view_of())
+}
+
+priv fn engine_light_cam_camera_active(s: SceneState) -> u32 {
+    if s.active_camera is .Some(raw) {
+        if s.find_camera_idx(raw) is .Some(_) { return raw }
+        if s.find_object_idx(raw) is .Some(oi) {
+            if s.objects[oi].kind == BA_OBJ_CAMERA {
+                if s.objects[oi].data_id is .Some(did) {
+                    if s.find_camera_idx(did) is .Some(_) { return did }
+                }
+            }
+        }
+    }
+    BA_INVALID_ID
+}
+
+priv fn engine_light_cam_camera_set_active(mut s: SceneState, id: u32) fails { FfiError } {
+    if id == BA_INVALID_ID {
+        s.active_camera = .None
+        s.edited = true
+        return
+    }
+    let _ci = engine_light_cam_camera_idx(s, id)?
+    s.active_camera = .Some(id)
+    s.edited = true
+}
+
+priv fn engine_light_cam_camera_add(mut s: SceneState, name: str, spec: BaCamera) -> u32 fails { FfiError } {
+    engine_light_cam_validate_camera(spec)?
+    let pose = engine_light_cam_aim(spec.eye, spec.target)?
+    let unique = engine_light_cam_unique_camera_name(s, name)
+    let cid = s.alloc_id()?
+    let oid = s.alloc_obj_id()?
+    let data = engine_light_cam_make_camera_data(cid, unique, spec)
+    let obj = SceneObject.new(oid, unique, BA_OBJ_CAMERA, .Some(cid))
+    obj.transform = Transform {
+        location: pose.location,
+        rotation: pose.rotation,
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+    s.cameras.push(move data)
+    s.objects.push(move obj)
+    if s.active_camera is .None {
+        s.active_camera = .Some(cid)
+    }
+    s.edited = true
+    cid
+}
+
+priv fn engine_light_cam_camera_name(s: SceneState, id: u32) -> str fails { FfiError } {
+    let ci = engine_light_cam_camera_idx(s, id)?
+    s.cameras[ci].name.clone()
+}
+
+priv fn engine_light_cam_camera_as_object(mut s: SceneState, id: u32) -> u32 fails { FfiError } {
+    engine_light_cam_ensure_camera_object(mut s, id)?
+}
+
+priv fn engine_light_cam_camera_get_pos(s: SceneState, id: u32) -> [f32; 3] fails { FfiError } {
+    let ci = engine_light_cam_camera_idx(s, id)?
+    let p = s.cameras[ci].cam.eye
+    engine_light_cam_finite3("vector", p)?
+    p
+}
+
+priv fn engine_light_cam_camera_set_pos(mut s: SceneState, id: u32, x: f32, y: f32, z: f32) fails { FfiError } {
+    let pos = [x, y, z]
+    engine_light_cam_finite3("camera position", pos)?
+    let ci = engine_light_cam_camera_idx(s, id)?
+    s.cameras[ci].cam.eye = pos
+    engine_light_cam_sync_location(mut s, BA_OBJ_CAMERA, id, pos)
+    s.edited = true
+}
+
+priv fn engine_light_cam_camera_look_at(mut s: SceneState, id: u32, tx: f32, ty: f32, tz: f32) fails { FfiError } {
+    let target = [tx, ty, tz]
+    engine_light_cam_finite3("camera target", target)?
+    let ci = engine_light_cam_camera_idx(s, id)?
+    let eye = s.cameras[ci].cam.eye
+    let pose = engine_light_cam_aim(eye, target)?
+    s.cameras[ci].cam.target = target
+    engine_light_cam_sync_rotation(mut s, BA_OBJ_CAMERA, id, pose.rotation)
+    s.edited = true
+}
+
+priv fn engine_light_cam_camera_set_lens(mut s: SceneState, id: u32, lens_mm: f32) fails { FfiError } {
+    check_above_zero("camera lens in mm", lens_mm)?
+    let ci = engine_light_cam_camera_idx(s, id)?
+    s.cameras[ci].cam.lens_mm = lens_mm
+    s.edited = true
+}
+
+priv fn engine_light_cam_camera_get_lens(s: SceneState, id: u32) -> f32 fails { FfiError } {
+    let ci = engine_light_cam_camera_idx(s, id)?
+    let lens = s.cameras[ci].cam.lens_mm
+    check_finite_f32("camera lens", lens)?
+    lens
+}
+
+priv fn engine_light_cam_camera_set_dof(mut s: SceneState, id: u32, focus_m: f32, fstop: f32) fails { FfiError } {
+    engine_light_cam_check_dof(focus_m, fstop)?
+    let ci = engine_light_cam_camera_idx(s, id)?
+    s.cameras[ci].cam.focus_m = focus_m
+    s.cameras[ci].cam.fstop = fstop
+    s.cameras[ci].dof_distance = focus_m
+    s.cameras[ci].dof_fstop = fstop
+    s.cameras[ci].dof_enabled = focus_m != 0.0f32
+    if focus_m != 0.0f32 {
+        let cur = s.cameras[ci].dof_ratio
+        let ratio = if std.f32.is_finite(cur) && cur >= 0.01f32 { cur } else { 1.0f32 }
+        s.cameras[ci].dof_ratio = std.f32.max(ratio, 0.01f32)
+    }
+    s.edited = true
+}
+
+priv fn engine_light_cam_update_ex_shift(mut s: SceneState, ci: u64, sx: f32, sy: f32) {
+    let ex_opt = s.cameras[ci].ex
+    match ex_opt {
+        .Some(ex) => {
+            s.cameras[ci].ex = .Some(BaCameraEx {
+                projection: ex.projection,
+                sensor_fit: ex.sensor_fit,
+                sensor_x_mm: ex.sensor_x_mm,
+                sensor_y_mm: ex.sensor_y_mm,
+                shift_x: sx,
+                shift_y: sy,
+                ortho_scale: ex.ortho_scale,
+                near: ex.near,
+                far: ex.far,
+                blades: ex.blades,
+                blade_rotation: ex.blade_rotation,
+                aperture_ratio: ex.aperture_ratio,
+            })
+        },
+        .None => {},
+    }
+}
+
+priv fn engine_light_cam_camera_set_shift(mut s: SceneState, id: u32, shift_x: f32, shift_y: f32) fails { FfiError } {
+    check_finite_f32("shift_x", shift_x)?
+    check_finite_f32("shift_y", shift_y)?
+    let ci = engine_light_cam_camera_idx(s, id)?
+    s.cameras[ci].shift_x = shift_x
+    s.cameras[ci].shift_y = shift_y
+    engine_light_cam_update_ex_shift(mut s, ci, shift_x, shift_y)
+    s.edited = true
+}
+
+priv fn engine_light_cam_camera_frame_object(mut s: SceneState, cam_id: u32, obj_id: u32, margin: f32) fails { FfiError } {
+    check_finite_f32("margin", margin)?
+    if margin <= 0.0f32 {
+        fail err_invalid("invalid camera frame margin")
+    }
+    let ci = engine_light_cam_camera_idx(s, cam_id)?
+    if s.find_object_idx(obj_id) is .None {
+        fail err_invalid("unknown object id $obj_id")
+    }
+    let bounds = s.object_world_aabb(obj_id)?
+    let points = engine_light_cam_bounds_points(bounds)?
+    let lens = s.cameras[ci].cam.lens_mm
+    if !std.f32.is_finite(lens) || lens <= 0.0f32 {
+        fail err_invalid("camera lens must be positive")
+    }
+    let eye = s.cameras[ci].cam.eye
+    let (lo, hi) = engine_light_cam_points_bounds(points.view_of())
+    let center = lo.add(hi).scale(0.5f32)
+    let eye_v = Vec3.from_arr(eye)
+    let back = match eye_v.sub(center).try_normalize() {
+        .Some(v) => v,
+        .None => Vec3.new(0.0f32, -1.0f32, 0.0f32),
+    }
+    let (new_eye, new_target) = engine_light_cam_fit_camera(points.view_of(), back, 1.0f32 / margin, lens, 1.0f32, 1.0f32)?
+    let pose = engine_light_cam_aim(new_eye, new_target)?
+    s.cameras[ci].cam.eye = pose.location
+    s.cameras[ci].cam.target = new_target
+    engine_light_cam_sync_location(mut s, BA_OBJ_CAMERA, cam_id, pose.location)
+    engine_light_cam_sync_rotation(mut s, BA_OBJ_CAMERA, cam_id, pose.rotation)
+    s.edited = true
+}
+
+pub fn impl_ba_light_find(scene: u64, name: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    let text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_find(st, text)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+pub fn impl_ba_light_name(scene: u64, id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_name(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let name = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_str_buf(name, out_buf, cap, out_len)?
+}
+
+pub fn impl_ba_light_as_object(scene: u64, id: u32, out_obj_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_as_object(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let obj_id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_obj_id, obj_id)?
+}
+
+pub fn impl_ba_light_get_pos(scene: u64, id: u32, out_xyz: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_get_pos(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let pos = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32_3(out_xyz, pos)?
+}
+
+pub fn impl_ba_light_set_pos(scene: u64, id: u32, x: f32, y: f32, z: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_set_pos(mut st, id, x, y, z)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_light_look_at(scene: u64, id: u32, tx: f32, ty: f32, tz: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_look_at(mut st, id, tx, ty, tz)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_light_set_energy(scene: u64, id: u32, watts: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_set_energy(mut st, id, watts)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_light_get_energy(scene: u64, id: u32, out_watts: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_get_energy(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let watts = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32(out_watts, watts)?
+}
+
+pub fn impl_ba_light_set_color(scene: u64, id: u32, r: f32, g: f32, b: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_set_color(mut st, id, r, g, b)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_light_get_color(scene: u64, id: u32, out_rgb: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_get_color(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let color = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32_3(out_rgb, color)?
+}
+
+pub fn impl_ba_light_set_temperature(scene: u64, id: u32, kelvin: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_set_temperature(mut st, id, kelvin)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_light_set_shadow(scene: u64, id: u32, enabled: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_light_set_shadow(mut st, id, enabled)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_camera_find(scene: u64, name: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    let text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_find(st, text)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+pub fn impl_ba_camera_active(scene: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let id = engine_light_cam_camera_active(st)
+    scene_put(s_idx, s_bid, move st)
+    write_out_u32(out_id, id)?
+}
+
+pub fn impl_ba_camera_set_active(scene: u64, id: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_set_active(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_camera_add(scene: u64, name: u64, cam: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    let cname = read_text(name)?
+    let spec = read_BaCamera(cam)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_add(mut st, cname, spec)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+pub fn impl_ba_camera_name(scene: u64, id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_name(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let name = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_str_buf(name, out_buf, cap, out_len)?
+}
+
+pub fn impl_ba_camera_as_object(scene: u64, id: u32, out_obj_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_as_object(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let obj_id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_obj_id, obj_id)?
+}
+
+pub fn impl_ba_camera_get_pos(scene: u64, id: u32, out_xyz: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_get_pos(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let pos = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32_3(out_xyz, pos)?
+}
+
+pub fn impl_ba_camera_set_pos(scene: u64, id: u32, x: f32, y: f32, z: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_set_pos(mut st, id, x, y, z)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_camera_look_at(scene: u64, id: u32, tx: f32, ty: f32, tz: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_look_at(mut st, id, tx, ty, tz)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_camera_set_lens(scene: u64, id: u32, lens_mm: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_set_lens(mut st, id, lens_mm)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_camera_get_lens(scene: u64, id: u32, out_lens_mm: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_get_lens(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let lens = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32(out_lens_mm, lens)?
+}
+
+pub fn impl_ba_camera_set_dof(scene: u64, id: u32, focus_m: f32, fstop: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_set_dof(mut st, id, focus_m, fstop)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_camera_set_shift(scene: u64, id: u32, shift_x: f32, shift_y: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_set_shift(mut st, id, shift_x, shift_y)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_camera_frame_object(scene: u64, cam_id: u32, obj_id: u32, margin: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_light_cam_camera_frame_object(mut st, cam_id, obj_id, margin)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}

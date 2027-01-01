@@ -1,0 +1,371 @@
+namespace ba_cloth_gpu.garment
+
+// Shared host-side GPU orchestration contract for the garment simulation:
+// scoped persistent buffer descriptors with generations, the core cloth state
+// buffers, per-substep uniform packing, core slot bindings, dispatch-list
+// helpers, kernel registration, copies and fills.
+
+// Status buffer word count (matches sim.rs STATUS_WORDS and core.wgsl).
+// 80 u32 words = 320 bytes, read back as the first STATUS_WORDS / 4 vec4f words.
+priv const STATUS_WORDS: u64 = 80u64
+
+// A host-side persistent buffer descriptor. The runner stores contents under
+// name; gen changes whenever the buffer is replaced or grown so stale stored
+// contents are dropped and the new buffer starts zeroed.
+priv struct GpuBuf {
+    priv name: str
+    priv bytes: u64
+    priv gen: u64
+}
+
+// Buffer sizes must be nonzero multiples of 4 bytes (graphics.dispatch.WORD_ALIGNMENT).
+priv fn cg_align_bytes(bytes: u64) -> u64 {
+    if bytes < 4u64 {
+        return 4u64
+    }
+    ba_cloth_gpu.align_up_u64(bytes, 4u64)
+}
+
+priv fn gb_new(scope: str, label: str, bytes: u64, gen: u64) -> GpuBuf {
+    GpuBuf {
+        name: "${scope}${label}"
+        bytes: cg_align_bytes(bytes)
+        gen: gen
+    }
+}
+
+// Uploads words as a new scoped buffer at generation 0. Empty uploads become
+// one zero word so every buffer is at least 4 bytes.
+priv fn gb_upload(
+    mut runner: graphics.dispatch.gpu.Runner,
+    scope: str,
+    label: str,
+    words: [u32],
+) -> GpuBuf needs { graphics.gpu.Gpu } {
+    let padded = ba_cloth_gpu.ensure_nonzero_words(words.to_vec())
+    let b = gb_new(scope, label, padded.len() * 4u64, 0u64)
+    ba_cloth_gpu.runner_write(mut runner, b.name, padded.view_of(), b.gen)
+    b
+}
+
+// Creates a zero-initialized scoped buffer at generation 0, with a nonzero
+// size of at least 4 bytes.
+priv fn gb_zero(
+    mut runner: graphics.dispatch.gpu.Runner,
+    scope: str,
+    label: str,
+    bytes: u64,
+) -> GpuBuf needs { graphics.gpu.Gpu } {
+    let size = cg_align_bytes(bytes)
+    let b = gb_new(scope, label, size, 0u64)
+    let zeros = Vec.filled(size / 4u64, 0u32)
+    ba_cloth_gpu.runner_write(mut runner, b.name, zeros.view_of(), b.gen)
+    b
+}
+
+// Writes the whole buffer contents for the current generation. Words past
+// the given ones stay zero, so the stored size always matches the declared one.
+priv fn gb_write(
+    mut runner: graphics.dispatch.gpu.Runner,
+    b: GpuBuf,
+    words: [u32],
+) needs { graphics.gpu.Gpu } {
+    let count = b.bytes / 4u64
+    if words.len() == count {
+        ba_cloth_gpu.runner_write(mut runner, b.name, words, b.gen)
+        return
+    }
+    let full = Vec.filled<u32>(count, 0u32)
+    let n = std.num.min(words.len(), count)
+    for i in 0u64..n {
+        full[i] = words[i]
+    }
+    ba_cloth_gpu.runner_write(mut runner, b.name, full.view_of(), b.gen)
+}
+
+// Overwrites part of the buffer, starting byte_off bytes in. A buffer that is
+// only declared (zero-seeded) has its zeros materialized first.
+priv fn gb_write_range(
+    mut runner: graphics.dispatch.gpu.Runner,
+    b: GpuBuf,
+    byte_off: u64,
+    words: [u32],
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if words.len() == 0u64 {
+        return
+    }
+    let byte_len = words.len() * 4u64
+    if byte_off % 4u64 != 0u64 || byte_off > b.bytes || byte_len > b.bytes - byte_off {
+        fail ba_cloth_gpu.err("write range at ${byte_off} (${byte_len} bytes) is outside ${b.name} (${b.bytes} bytes)")
+    }
+    try {
+        runner.write_range(b.name, byte_off, words)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind: .NotStored, .. } => {
+            let full = Vec.filled(b.bytes / 4u64, 0u32)
+            let at = byte_off / 4u64
+            for i in 0u64..words.len() {
+                full[at + i] = words[i]
+            }
+            ba_cloth_gpu.runner_write(mut runner, b.name, full.view_of(), b.gen)
+        }
+        graphics.dispatch.gpu.Error { kind, step } => {
+            fail ba_cloth_gpu.gpu_err("write range ${b.name}", graphics.dispatch.gpu.Error { kind: kind, step: step })
+        }
+    }
+}
+
+// Grows a buffer in place to at least new_bytes, incrementing gen so stale
+// stored contents are discarded and the new buffer starts zeroed.
+priv fn gb_grow_zero(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut b: GpuBuf,
+    new_bytes: u64,
+) needs { graphics.gpu.Gpu } {
+    let size = cg_align_bytes(new_bytes)
+    if size <= b.bytes {
+        return
+    }
+    let _ = runner.remove(b.name)
+    b.bytes = size
+    b.gen = b.gen + 1u64
+}
+
+// Declares a persistent zero-seeded resource for b, or returns the resource
+// already declared under the same name so multi-stage lists never double-declare.
+priv fn gb_id(mut list: graphics.dispatch.List, b: GpuBuf) -> graphics.dispatch.ResourceId {
+    if list.find(b.name) is .Some(id) {
+        return id
+    }
+    ba_cloth_gpu.push_persistent(mut list, b.name, b.bytes, b.gen, false)
+}
+
+priv fn gb_declare(mut list: graphics.dispatch.List, b: GpuBuf) -> graphics.dispatch.ResourceId {
+    gb_id(mut list, b)
+}
+
+// Shared cloth state buffers. Garments are concatenated in input order.
+// pulled is its own n * 16-byte buffer (matching sim.rs Core.pulled); it is not
+// a slice of body_carry. body_carry is one 2 * n * 16-byte buffer holding the
+// body stage carry in [0..n) and the exact tensile restoring acceleration in
+// [n..2n). Both halves stay in one buffer because body.wgsl reads carry[n + i].
+priv struct Core {
+    priv scope: str
+    priv vertices: u64
+    priv triangles: u64
+    priv caps: graphics.gpu.DeviceCapabilities
+    priv position: GpuBuf
+    priv origin: GpuBuf
+    priv velocity: GpuBuf
+    priv repair: GpuBuf
+    priv pushed: GpuBuf
+    priv body_carry: GpuBuf
+    priv status: GpuBuf
+    priv pulled: GpuBuf
+}
+
+// One substep as seen by a stage encoding its dispatches. substep_words holds
+// the exact 16-word Substep uniform block (core.wgsl) for this tick.
+priv struct Tick {
+    priv index: u32
+    priv count: u32
+    priv substep_words: [u32; 16]
+}
+
+// Packs the 16-word Substep uniform block in core.wgsl / sim.rs layout:
+// 0..2 gravity, 3 dt, 4..7 time (x = k/count, y = (k+1)/count, z = 1/dt,
+// w = t + (k+1) dt where t is the seconds at the start of the frame),
+// 8..11 counts (vertices, triangles, k, count), 12..15 keep.
+priv fn core_substep_words(
+    gravity: [f32; 3],
+    dt: f32,
+    k: u32,
+    count: u32,
+    t: f32,
+    verts: u32,
+    tris: u32,
+    keep: [f32; 4],
+) -> [u32; 16] {
+    let fk = k.to_f32()
+    let fc = count.to_f32()
+    let k1 = (k + 1u32).to_f32()
+    let time_x = fk / fc
+    let time_y = k1 / fc
+    let time_z = 1.0f32 / dt
+    let time_w = t + k1 * dt
+    [
+        std.f32.to_bits(gravity[0u64]),
+        std.f32.to_bits(gravity[1u64]),
+        std.f32.to_bits(gravity[2u64]),
+        std.f32.to_bits(dt),
+        std.f32.to_bits(time_x),
+        std.f32.to_bits(time_y),
+        std.f32.to_bits(time_z),
+        std.f32.to_bits(time_w),
+        verts,
+        tris,
+        k,
+        count,
+        std.f32.to_bits(keep[0u64]),
+        std.f32.to_bits(keep[1u64]),
+        std.f32.to_bits(keep[2u64]),
+        std.f32.to_bits(keep[3u64]),
+    ]
+}
+
+priv fn cg_push_substep(mut out: Vec<u32>, tick: Tick) {
+    for i in 0u64..16u64 {
+        out.push(tick.substep_words[i])
+    }
+}
+
+// Substep uniform words followed by a stage's own uniform words starting at 16.
+priv fn tick_params(tick: Tick, extra: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(16u64 + extra.len())
+    cg_push_substep(mut out, tick)
+    for i in 0u64..extra.len() {
+        out.push(extra[i])
+    }
+    out
+}
+
+priv fn tick_params_only(tick: Tick) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(16u64)
+    cg_push_substep(mut out, tick)
+    out
+}
+
+// Appends the five core.wgsl buffer slots: x RW_F32(0), origin RW_F32(1),
+// v RW_F32(2), repair RW_F32(3), status RW_U32(0).
+priv fn core_push_slots(
+    mut slots: Vec<ba_cloth_gpu.SlotBind>,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) {
+    let x_id = gb_id(mut list, core.position)
+    slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+    let origin_id = gb_id(mut list, core.origin)
+    slots.push(ba_cloth_gpu.sb_rw_f(1u32, origin_id))
+    let v_id = gb_id(mut list, core.velocity)
+    slots.push(ba_cloth_gpu.sb_rw_f(2u32, v_id))
+    let repair_id = gb_id(mut list, core.repair)
+    slots.push(ba_cloth_gpu.sb_rw_f(3u32, repair_id))
+    let status_id = gb_id(mut list, core.status)
+    slots.push(ba_cloth_gpu.sb_rw_u(0u32, status_id))
+}
+
+priv fn core_slots(mut list: graphics.dispatch.List, core: Core) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    core_push_slots(mut slots, mut list, core)
+    slots
+}
+
+// Direct dispatch over items invocations of workgroup size wg. Skips empty work.
+priv fn g_dispatch(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    items: u64,
+    wg: u32,
+    params: [u32],
+    slots: [ba_cloth_gpu.SlotBind],
+) fails { ba_cloth_gpu.Error } {
+    if items == 0u64 {
+        return
+    }
+    let ext = ba_cloth_gpu.extent_1d(items, wg)?
+    ba_cloth_gpu.push_dispatch(mut list, sig, ext, params, slots)?
+}
+
+// Dispatch over an explicit number of workgroups. Skips zero groups.
+priv fn g_dispatch_groups(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    groups: u64,
+    params: [u32],
+    slots: [ba_cloth_gpu.SlotBind],
+) fails { ba_cloth_gpu.Error } {
+    if groups == 0u64 {
+        return
+    }
+    let ext = ba_cloth_gpu.extent_groups(groups)?
+    ba_cloth_gpu.push_dispatch(mut list, sig, ext, params, slots)?
+}
+
+// Dispatch whose group counts are read from three u32 words at byte_offset in args.
+priv fn g_dispatch_indirect(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    args: graphics.dispatch.ResourceId,
+    byte_offset: u64,
+    params: [u32],
+    slots: [ba_cloth_gpu.SlotBind],
+) fails { ba_cloth_gpu.Error } {
+    if byte_offset % 4u64 != 0u64 {
+        fail ba_cloth_gpu.err("indirect dispatch offset ${byte_offset} is not a multiple of 4 bytes")
+    }
+    let ext = graphics.dispatch.Extent.Indirect { args: args, offset: byte_offset }
+    ba_cloth_gpu.push_dispatch(mut list, sig, ext, params, slots)?
+}
+
+// Registers a compiled compute program in the kernel cache under name.
+priv fn g_ensure(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    prog: graphics.shaders.ComputeProgram,
+    pw: u32,
+    msl: str,
+    spv: str,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    cache.ensure_prog(mut runner, name, prog, pw, msl, spv)?
+}
+
+// GPU-side buffer copy; source and target ranges must not overlap.
+priv fn g_copy(
+    mut list: graphics.dispatch.List,
+    src: GpuBuf,
+    src_off: u64,
+    dst: GpuBuf,
+    dst_off: u64,
+    bytes: u64,
+) {
+    if bytes == 0u64 {
+        return
+    }
+    let src_id = gb_id(mut list, src)
+    let dst_id = gb_id(mut list, dst)
+    list.copy_range(graphics.dispatch.BufferCopy {
+        source: src_id
+        source_offset: src_off
+        target: dst_id
+        target_offset: dst_off
+        size: bytes
+    })
+}
+
+// GPU-side fill of bytes at byte_off with the 32-bit word val.
+priv fn g_fill(
+    mut list: graphics.dispatch.List,
+    dst: GpuBuf,
+    byte_off: u64,
+    bytes: u64,
+    val: u32,
+) {
+    if bytes == 0u64 {
+        return
+    }
+    let dst_id = gb_id(mut list, dst)
+    list.fill(graphics.dispatch.Fill {
+        resource: dst_id
+        offset: byte_off
+        size: .Some(bytes)
+        value: val
+    })
+}
+
+// A live GPU buffer paired with its same-sized checkpoint twin for save/restore
+// copies around a frame retry.
+priv struct Checkpoint {
+    priv live: GpuBuf
+    priv saved: GpuBuf
+}

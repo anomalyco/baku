@@ -1,0 +1,840 @@
+namespace ba_shape.gn
+
+@derive(Eq, Show)
+pub struct GnError {
+    pub message: str
+}
+
+pub fn GnError.new(message: str) -> GnError {
+    GnError { message: message.clone() }
+}
+
+priv fn gnm_ensure(cond: bool, message: str) -> () fails { GnError } {
+    if !cond {
+        fail GnError { message: message.clone() }
+    }
+}
+
+pub fn check_size(n: u64) -> () fails { GnError } {
+    if n > std.u32.MAX.to_u64() {
+        fail GnError { message: "element count ${n} exceeds the u32 index range" }
+    }
+}
+
+pub struct Topology {
+    pub indices: Vec<u32>
+    pub face_offsets: Vec<u32>
+}
+
+pub fn Topology.default() -> Topology {
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    offsets.push(0u32)
+    Topology { indices: Vec.new<u32>(), face_offsets: offsets }
+}
+
+pub fn Topology.face_count(t: Topology) -> u64 {
+    let n = t.face_offsets.len()
+    if n == 0u64 { 0u64 } else { n - 1u64 }
+}
+
+pub fn Topology.face(t: Topology, i: u64) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if i >= Topology.face_count(t) {
+        return out
+    }
+    let start = t.face_offsets[i].to_u64()
+    let end = t.face_offsets[i + 1u64].to_u64()
+    if start <= end && end <= t.indices.len() {
+        let j: u64 = start
+        while j < end {
+            out.push(t.indices[j])
+            j += 1u64
+        }
+    }
+    out
+}
+
+pub fn Topology.faces(t: Topology) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(Topology.face_count(t))
+    let i: u64 = 0u64
+    while i + 1u64 < t.face_offsets.len() {
+        out.push(Topology.face(t, i))
+        i += 1u64
+    }
+    out
+}
+
+pub fn Topology.push(mut t: Topology, face: [u32]) -> () {
+    if t.face_offsets.len() == 0u64 {
+        t.face_offsets.push(0u32)
+    }
+    let i: u64 = 0u64
+    while i < face.len() {
+        t.indices.push(face[i])
+        i += 1u64
+    }
+    let len = t.indices.len()
+    let end: u32 = if len > std.u32.MAX.to_u64() { std.u32.MAX } else { len.to_u32() }
+    t.face_offsets.push(end)
+}
+
+pub fn Topology.push_vec(mut t: Topology, face: Vec<u32>) -> () {
+    if t.face_offsets.len() == 0u64 {
+        t.face_offsets.push(0u32)
+    }
+    let i: u64 = 0u64
+    while i < face.len() {
+        t.indices.push(face[i])
+        i += 1u64
+    }
+    let len = t.indices.len()
+    let end: u32 = if len > std.u32.MAX.to_u64() { std.u32.MAX } else { len.to_u32() }
+    t.face_offsets.push(end)
+}
+
+pub fn Topology.push_tri(mut t: Topology, a: u32, b: u32, c: u32) -> () {
+    let face: [u32; 3] = [a, b, c]
+    t.push(face)
+}
+
+pub fn validate_topology(topology: Topology, vertex_count: u64) -> () fails { GnError } {
+    check_size(topology.indices.len())?
+    if topology.face_offsets.len() == 0u64 {
+        fail GnError { message: "topology face offsets must not be empty" }
+    }
+    if topology.face_offsets[0] != 0u32 {
+        fail GnError { message: "topology face offsets must start at 0" }
+    }
+    let face_count = Topology.face_count(topology)
+    check_size(face_count)?
+    let last = topology.face_offsets[topology.face_offsets.len() - 1u64]
+    if last.to_u64() != topology.indices.len() {
+        fail GnError { message: "topology final face offset ${last} must equal index count ${topology.indices.len()}" }
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < topology.face_offsets.len() {
+        let start = topology.face_offsets[i].to_u64()
+        let end = topology.face_offsets[i + 1u64].to_u64()
+        if start > end {
+            fail GnError { message: "topology face offsets must be nondecreasing" }
+        }
+        if end > topology.indices.len() {
+            fail GnError { message: "topology face offset out of range" }
+        }
+        if end - start < 3u64 {
+            fail GnError { message: "topology faces must have at least 3 vertices" }
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < topology.indices.len() {
+        let index = topology.indices[k]
+        if index.to_u64() >= vertex_count {
+            fail GnError { message: "topology index ${index} out of range for ${vertex_count} vertices" }
+        }
+        k += 1u64
+    }
+}
+
+pub struct Mesh {
+    pub positions: Vec<math.Vec4>
+    pub normals: Vec<math.Vec4>
+    pub uvs: Vec<math.Vec2>
+    pub topology: Topology
+    pub indices: Vec<u32>
+    pub face_offsets: Vec<u32>
+    pub materials: Vec<u32>
+    pub smooth: Vec<u32>
+}
+
+priv fn gnm_copy_vec2(xs: [math.Vec2]) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = Vec.with_capacity<math.Vec2>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn gnm_copy_vec3(xs: [math.Vec3]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn gnm_copy_vec4(xs: [math.Vec4]) -> Vec<math.Vec4> {
+    let out: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn gnm_copy_u32(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn gnm_half_point(p: math.Vec4) -> math.Vec3 {
+    math.Vec3.scale(math.Vec4.truncate(p), 0.5f32)
+}
+
+priv fn gnm_cross_f32(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    math.Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+priv fn gnm_length_f32(v: math.Vec3) -> f32 {
+    std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+priv fn gnm_max_element(v: math.Vec3) -> f32 {
+    let a = math.Vec3.abs(v)
+    std.f32.max(std.f32.max(a.x, a.y), a.z)
+}
+
+priv fn gnm_normalize_or_zero(v: math.Vec3) -> math.Vec3 {
+    let len = gnm_length_f32(v)
+    let rcp = 1.0f32 / len
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        math.Vec3.scale(v, rcp)
+    } else {
+        math.Vec3.ZERO
+    }
+}
+
+priv fn gnm_unit_normal(v: math.Vec3) -> math.Vec3 {
+    let max = gnm_max_element(v)
+    if max == 0.0f32 {
+        return math.Vec3.ZERO
+    }
+    if max < 1e-8f32 || max > 1e8f32 {
+        gnm_normalize_or_zero(math.Vec3.div(v, math.Vec3.splat(max)))
+    } else {
+        gnm_normalize_or_zero(v)
+    }
+}
+
+priv fn gnm_face_normal_range(positions: [math.Vec4], indices: [u32], start: u64, end: u64) -> math.Vec3 {
+    let origin = gnm_half_point(positions[indices[start].to_u64()])
+    let extent: f32 = 0.0f32
+    let j: u64 = start + 1u64
+    while j < end {
+        let pt = gnm_half_point(positions[indices[j].to_u64()])
+        let diff = math.Vec3.sub(pt, origin)
+        extent = std.f32.max(extent, gnm_max_element(diff))
+        j += 1u64
+    }
+    let factor: f32 = if extent > 1e30f32 {
+        1e-30f32
+    } else if extent > 1e8f32 {
+        1e6f32 / extent
+    } else if extent > 0.0f32 && extent < 1e-8f32 {
+        1.0f32 / std.f32.max(extent, std.f32.MIN_POSITIVE)
+    } else {
+        1.0f32
+    }
+    let acc: math.Vec3 = math.Vec3.ZERO
+    let k: u64 = start + 1u64
+    while k + 1u64 < end {
+        let a = math.Vec3.sub(gnm_half_point(positions[indices[k].to_u64()]), origin)
+        let b = math.Vec3.sub(gnm_half_point(positions[indices[k + 1u64].to_u64()]), origin)
+        let af = math.Vec3.scale(a, factor)
+        let bf = math.Vec3.scale(b, factor)
+        acc = math.Vec3.add(acc, gnm_cross_f32(af, bf))
+        k += 1u64
+    }
+    gnm_unit_normal(acc)
+}
+
+pub fn compute_normals(positions: [math.Vec4], topology: Topology) -> Vec<math.Vec4> fails { GnError } {
+    validate_topology(topology, positions.len())?
+    let n = positions.len()
+    let f = Topology.face_count(topology)
+    check_size(f)?
+    let out: Vec<math.Vec4> = Vec.filled<math.Vec4>(n, math.Vec4.ZERO)
+    let incidence: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let ii: u64 = 0u64
+    while ii < topology.indices.len() {
+        let id = topology.indices[ii].to_u64()
+        incidence[id] = incidence[id] + 1u32
+        ii += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < f {
+        let start = topology.face_offsets[fi].to_u64()
+        let end = topology.face_offsets[fi + 1u64].to_u64()
+        let flen = end - start
+        let normal = gnm_face_normal_range(positions, topology.indices.view_of(), start, end)
+        let i: u64 = 0u64
+        while i < flen {
+            let vid = topology.indices[start + i]
+            let v = vid.to_u64()
+            if incidence[v] == 1u32 {
+                out[v] = math.Vec3.extend(normal, 0.0f32)
+            } else {
+                let origin = gnm_half_point(positions[v])
+                let prev_id = topology.indices[start + ((i + flen - 1u64) % flen)]
+                let next_id = topology.indices[start + ((i + 1u64) % flen)]
+                let u = gnm_unit_normal(math.Vec3.sub(gnm_half_point(positions[prev_id.to_u64()]), origin))
+                let vn = gnm_unit_normal(math.Vec3.sub(gnm_half_point(positions[next_id.to_u64()]), origin))
+                let dot = math.Vec3.dot(u, vn)
+                let m = 1.0f32 - (1.0f32 - std.f32.min(std.f32.abs(dot), 1.0f32))
+                let half_chord: f32 = if m > 0.9f32 {
+                    let d = math.Vec3.sub(u, math.Vec3.scale(vn, std.f32.signum(dot)))
+                    let dmax = gnm_max_element(d)
+                    let len: f32 = if dmax > 0.0f32 && dmax < 1e-8f32 {
+                        gnm_length_f32(math.Vec3.div(d, math.Vec3.splat(dmax))) * dmax
+                    } else {
+                        gnm_length_f32(d)
+                    }
+                    len * 0.70710677f32
+                } else {
+                    std.f32.sqrt(1.0f32 - m)
+                }
+                let a = half_chord * (1.5707964f32 + m * (-0.21330099f32 + m * (0.07798048f32 - m * 0.02164095f32)))
+                let angle: f32 = if dot < 0.0f32 { 3.1415927f32 - a } else { a }
+                out[v] = math.Vec4.add(out[v], math.Vec3.extend(math.Vec3.scale(normal, angle), 0.0f32))
+            }
+            i += 1u64
+        }
+        fi += 1u64
+    }
+    let i2: u64 = 0u64
+    while i2 < n {
+        if incidence[i2] == 0u32 {
+            out[i2] = math.Vec3.extend(math.Vec4.truncate(positions[i2]), 0.0f32)
+        }
+        let un = gnm_unit_normal(math.Vec4.truncate(out[i2]))
+        out[i2] = math.Vec3.extend(un, 0.0f32)
+        i2 += 1u64
+    }
+    out
+}
+
+pub fn Mesh.new(positions: [math.Vec3], topology: Topology, uvs: [math.Vec2]) -> Mesh fails { GnError } {
+    let vertex_count = positions.len()
+    let finite_ok: bool = true
+    let i: u64 = 0u64
+    while i < positions.len() {
+        if !math.Vec3.is_finite(positions[i]) {
+            finite_ok = false
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < uvs.len() {
+        if !math.Vec2.is_finite(uvs[j]) {
+            finite_ok = false
+        }
+        j += 1u64
+    }
+    gnm_ensure(finite_ok, "non-finite mesh data")?
+    check_size(vertex_count)?
+    gnm_ensure(uvs.len() == 0u64 || uvs.len() == vertex_count, "uv count ${uvs.len()} must be 0 or match vertex count ${vertex_count}")?
+    validate_topology(topology, vertex_count)?
+
+    let position_data: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(vertex_count)
+    let p: u64 = 0u64
+    while p < vertex_count {
+        position_data.push(math.Vec3.extend(positions[p], 1.0f32))
+        p += 1u64
+    }
+    let uv_data: Vec<math.Vec2> = if uvs.len() == 0u64 {
+        Vec.filled<math.Vec2>(vertex_count, math.Vec2.ZERO)
+    } else {
+        gnm_copy_vec2(uvs)
+    }
+    let normals = compute_normals(position_data.view_of(), topology)?
+    let face_count = Topology.face_count(topology)
+    let materials: Vec<u32> = Vec.filled<u32>(face_count, 0u32)
+    let smooth: Vec<u32> = Vec.filled<u32>(face_count, 1u32)
+    Mesh {
+        positions: position_data,
+        normals: normals,
+        uvs: uv_data,
+        topology: topology.clone(),
+        indices: gnm_copy_u32(topology.indices.view_of()),
+        face_offsets: gnm_copy_u32(topology.face_offsets.view_of()),
+        materials: materials,
+        smooth: smooth,
+    }
+}
+
+pub fn Mesh.from_parts(positions: Vec<math.Vec4>, uvs: Vec<math.Vec2>, topology: Topology, materials: Vec<u32>, smooth: Vec<u32>) -> Mesh fails { GnError } {
+    let vertex_count = positions.len()
+    check_size(vertex_count)?
+    validate_topology(topology, vertex_count)?
+    let uv_out: Vec<math.Vec2> = if vertex_count > 0u64 && uvs.len() == 0u64 {
+        Vec.filled<math.Vec2>(vertex_count, math.Vec2.ZERO)
+    } else {
+        gnm_ensure(uvs.len() == vertex_count, "uv count ${uvs.len()} must match vertex count ${vertex_count}")?
+        gnm_copy_vec2(uvs.view_of())
+    }
+    let face_count = Topology.face_count(topology)
+    gnm_ensure(materials.len() == face_count, "material count ${materials.len()} must match face count ${face_count}")?
+    gnm_ensure(smooth.len() == face_count, "smooth count ${smooth.len()} must match face count ${face_count}")?
+    let normals = compute_normals(positions.view_of(), topology)?
+    Mesh {
+        positions: gnm_copy_vec4(positions.view_of()),
+        normals: normals,
+        uvs: uv_out,
+        topology: topology.clone(),
+        indices: gnm_copy_u32(topology.indices.view_of()),
+        face_offsets: gnm_copy_u32(topology.face_offsets.view_of()),
+        materials: gnm_copy_u32(materials.view_of()),
+        smooth: gnm_copy_u32(smooth.view_of()),
+    }
+}
+
+pub fn Mesh.with_positions(m: Mesh, positions: Vec<math.Vec4>) -> Mesh fails { GnError } {
+    m.validate()?
+    let vertex_count = Mesh.vertex_count(m)
+    gnm_ensure(positions.len() == vertex_count, "positions length ${positions.len()} must match vertex count ${vertex_count}")?
+    let normals = compute_normals(positions.view_of(), m.topology)?
+    Mesh {
+        positions: gnm_copy_vec4(positions.view_of()),
+        normals: normals,
+        uvs: gnm_copy_vec2(m.uvs.view_of()),
+        topology: m.topology.clone(),
+        indices: gnm_copy_u32(m.topology.indices.view_of()),
+        face_offsets: gnm_copy_u32(m.topology.face_offsets.view_of()),
+        materials: gnm_copy_u32(m.materials.view_of()),
+        smooth: gnm_copy_u32(m.smooth.view_of()),
+    }
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 {
+    m.positions.len()
+}
+
+pub fn Mesh.validate(m: Mesh) -> () fails { GnError } {
+    let vertex_count = Mesh.vertex_count(m)
+    check_size(vertex_count)?
+    validate_topology(m.topology, vertex_count)?
+    gnm_ensure(m.normals.len() == vertex_count, "normal count ${m.normals.len()} must match vertex count ${vertex_count}")?
+    gnm_ensure(m.uvs.len() == vertex_count, "uv count ${m.uvs.len()} must match vertex count ${vertex_count}")?
+    gnm_ensure(m.indices.len() == m.topology.indices.len(), "index buffer length ${m.indices.len()} must match topology index count ${m.topology.indices.len()}")?
+    gnm_ensure(m.face_offsets.len() == m.topology.face_offsets.len(), "face offset buffer length ${m.face_offsets.len()} must match topology offset count ${m.topology.face_offsets.len()}")?
+    let ii = 0u64
+    while ii < m.topology.indices.len() {
+        if m.indices[ii] != m.topology.indices[ii] {
+            fail GnError { message: "index buffer element ${ii} does not match topology" }
+        }
+        ii += 1u64
+    }
+    let oi = 0u64
+    while oi < m.topology.face_offsets.len() {
+        if m.face_offsets[oi] != m.topology.face_offsets[oi] {
+            fail GnError { message: "face offset buffer element ${oi} does not match topology" }
+        }
+        oi += 1u64
+    }
+    let face_count = Topology.face_count(m.topology)
+    gnm_ensure(m.materials.len() == face_count, "material count ${m.materials.len()} must match face count ${face_count}")?
+    gnm_ensure(m.smooth.len() == face_count, "smooth count ${m.smooth.len()} must match face count ${face_count}")?
+}
+
+pub fn Mesh.vertex_normals(m: Mesh) -> Vec<math.Vec4> fails { GnError } {
+    m.validate()?
+    compute_normals(m.positions.view_of(), m.topology)?
+}
+
+pub fn Mesh.face_normals(m: Mesh) -> Vec<math.Vec3> fails { GnError } {
+    m.validate()?
+    let f = Topology.face_count(m.topology)
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(f)
+    let fi: u64 = 0u64
+    while fi < f {
+        let start = m.topology.face_offsets[fi].to_u64()
+        let end = m.topology.face_offsets[fi + 1u64].to_u64()
+        out.push(gnm_face_normal_range(m.positions.view_of(), m.topology.indices.view_of(), start, end))
+        fi += 1u64
+    }
+    out
+}
+
+pub fn Mesh.recompute_normals(m: Mesh) -> Mesh fails { GnError } {
+    let positions = gnm_copy_vec4(m.positions.view_of())
+    Mesh.with_positions(m, positions)?
+}
+
+pub fn Mesh.from_triangles(positions: [math.Vec3], triangles: [[u32; 3]]) -> Mesh fails { GnError } {
+    let topo = Topology.default()
+    let i: u64 = 0u64
+    while i < triangles.len() {
+        let tri = triangles[i]
+        let face: [u32; 3] = [tri[0], tri[1], tri[2]]
+        topo.push(face)
+        i += 1u64
+    }
+    let empty_uvs = Vec.new<math.Vec2>()
+    Mesh.new(positions, topo, empty_uvs.view_of())?
+}
+
+pub fn Mesh.from_triangles_vec(positions: Vec<math.Vec3>, triangles: Vec<[u32; 3]>) -> Mesh fails { GnError } {
+    Mesh.from_triangles(positions.view_of(), triangles.view_of())?
+}
+
+pub fn Mesh.from_triangle_arrays(positions: [[f32; 3]], triangles: [[u32; 3]]) -> Mesh fails { GnError } {
+    let converted: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(positions.len())
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        converted.push(math.Vec3.new(p[0], p[1], p[2]))
+        i += 1u64
+    }
+    Mesh.from_triangles(converted.view_of(), triangles)?
+}
+
+pub fn Mesh.to_triangles(m: Mesh) -> (Vec<math.Vec3>, Vec<[u32; 3]>) fails { GnError } {
+    m.validate()?
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(m.positions.len())
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        let p = math.Vec4.truncate(m.positions[i])
+        let ap = math.Vec3.abs(p)
+        if !math.Vec3.is_finite(p) || ap.x > 1e30f32 || ap.y > 1e30f32 || ap.z > 1e30f32 {
+            fail GnError { message: "vertex position out of range" }
+        }
+        positions.push(p)
+        i += 1u64
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let f = Topology.face_count(m.topology)
+    let fi: u64 = 0u64
+    while fi < f {
+        let start = m.topology.face_offsets[fi].to_u64()
+        let end = m.topology.face_offsets[fi + 1u64].to_u64()
+        if end - start < 3u64 {
+            fail GnError { message: "topology faces must have at least 3 vertices" }
+        }
+        let a = m.topology.indices[start]
+        let k: u64 = start + 1u64
+        while k + 1u64 < end {
+            triangles.push([a, m.topology.indices[k], m.topology.indices[k + 1u64]])
+            check_size(triangles.len())?
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    (positions, triangles)
+}
+
+pub fn Mesh.to_triangle_arrays(m: Mesh) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) fails { GnError } {
+    let (positions, triangles) = Mesh.to_triangles(m)?
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(positions.len())
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        out.push([p.x, p.y, p.z])
+        i += 1u64
+    }
+    (out, triangles)
+}
+
+pub fn compute_face_normals(positions: [math.Vec4], topology: Topology) -> Vec<math.Vec3> fails { GnError } {
+    validate_topology(topology, positions.len())?
+    let f = Topology.face_count(topology)
+    check_size(f)?
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(f)
+    let fi: u64 = 0u64
+    while fi < f {
+        let start = topology.face_offsets[fi].to_u64()
+        let end = topology.face_offsets[fi + 1u64].to_u64()
+        out.push(gnm_face_normal_range(positions, topology.indices.view_of(), start, end))
+        fi += 1u64
+    }
+    out
+}
+
+pub fn gather(src: [u32], ids: [u32]) -> Vec<u32> fails { GnError } {
+    check_size(ids.len())?
+    let source_len = src.len()
+    let out: Vec<u32> = Vec.with_capacity<u32>(ids.len())
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id.to_u64() >= source_len {
+            fail GnError { message: "gather index ${id} out of range for length ${source_len}" }
+        }
+        out.push(src[id.to_u64()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn gather_u32(src: [u32], ids: [u32]) -> Vec<u32> fails { GnError } {
+    gather(src, ids)?
+}
+
+pub fn gather_f32(src: [f32], ids: [u32]) -> Vec<f32> fails { GnError } {
+    check_size(ids.len())?
+    let source_len = src.len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(ids.len())
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id.to_u64() >= source_len {
+            fail GnError { message: "gather index ${id} out of range for length ${source_len}" }
+        }
+        out.push(src[id.to_u64()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn gather_vec2(src: [math.Vec2], ids: [u32]) -> Vec<math.Vec2> fails { GnError } {
+    check_size(ids.len())?
+    let source_len = src.len()
+    let out: Vec<math.Vec2> = Vec.with_capacity<math.Vec2>(ids.len())
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id.to_u64() >= source_len {
+            fail GnError { message: "gather index ${id} out of range for length ${source_len}" }
+        }
+        out.push(src[id.to_u64()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn gather_vec3(src: [math.Vec3], ids: [u32]) -> Vec<math.Vec3> fails { GnError } {
+    check_size(ids.len())?
+    let source_len = src.len()
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(ids.len())
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id.to_u64() >= source_len {
+            fail GnError { message: "gather index ${id} out of range for length ${source_len}" }
+        }
+        out.push(src[id.to_u64()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn gather_vec4(src: [math.Vec4], ids: [u32]) -> Vec<math.Vec4> fails { GnError } {
+    check_size(ids.len())?
+    let source_len = src.len()
+    let out: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(ids.len())
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id.to_u64() >= source_len {
+            fail GnError { message: "gather index ${id} out of range for length ${source_len}" }
+        }
+        out.push(src[id.to_u64()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn edge_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+pub fn norm_bits(x: f32) -> u32 {
+    if x == 0.0f32 { 0.0f32.to_bits() } else { x.to_bits() }
+}
+
+pub fn pos_key(p: math.Vec4) -> [u32; 4] {
+    [norm_bits(p.x), norm_bits(p.y), norm_bits(p.z), norm_bits(p.w)]
+}
+
+pub fn repeat_ids(len: u64, count: u64) -> Vec<u32> {
+    let cap = std.u64.saturating_mul(len, count)
+    let ids: Vec<u32> = Vec.with_capacity<u32>(cap)
+    if len == 0u64 || count == 0u64 {
+        return ids
+    }
+    let end: u64 = len.to_u32().to_u64()
+    let c: u64 = 0u64
+    while c < count {
+        let j: u64 = 0u64
+        while j < end {
+            ids.push(j.to_u32())
+            j += 1u64
+        }
+        c += 1u64
+    }
+    ids
+}
+
+pub fn sorted_u32(xs: [u32]) -> Vec<u32> {
+    let out = gnm_copy_u32(xs)
+    out.sort()
+    out
+}
+
+pub fn sorted_unique_u32(xs: [u32]) -> Vec<u32> {
+    let out = sorted_u32(xs)
+    out.dedup()
+    out
+}
+
+pub fn det_mix(state: u64, word: u64) -> u64 {
+    (state.rotate_left(5u64) ^ word).wrapping_mul(0x517cc1b727220a95u64)
+}
+
+pub fn det_finish(state: u64) -> u64 {
+    let x0 = (state ^ (state >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let x1 = (x0 ^ (x0 >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    x1 ^ (x1 >> 31u64)
+}
+
+pub fn det_hash_u32(value: u32) -> u64 {
+    det_finish(det_mix(0x9e3779b97f4a7c15u64, value.to_u64()))
+}
+
+pub fn det_hash_u64(value: u64) -> u64 {
+    det_finish(det_mix(0x9e3779b97f4a7c15u64, value))
+}
+
+pub fn det_hash_i32(value: i32) -> u64 {
+    det_finish(det_mix(0x9e3779b97f4a7c15u64, value.to_i64().to_u64()))
+}
+
+pub fn det_hash_i64(value: i64) -> u64 {
+    det_finish(det_mix(0x9e3779b97f4a7c15u64, value.to_u64()))
+}
+
+pub fn det_hash_bytes(bytes: [u8]) -> u64 {
+    let state: u64 = 0x9e3779b97f4a7c15u64
+    let n = bytes.len()
+    let full = n / 8u64
+    let i: u64 = 0u64
+    while i < full {
+        let base = i * 8u64
+        let word: u64 = bytes[base].to_u64()
+            | (bytes[base + 1u64].to_u64() << 8u64)
+            | (bytes[base + 2u64].to_u64() << 16u64)
+            | (bytes[base + 3u64].to_u64() << 24u64)
+            | (bytes[base + 4u64].to_u64() << 32u64)
+            | (bytes[base + 5u64].to_u64() << 40u64)
+            | (bytes[base + 6u64].to_u64() << 48u64)
+            | (bytes[base + 7u64].to_u64() << 56u64)
+        state = det_mix(state, word)
+        i += 1u64
+    }
+    let rest = n - full * 8u64
+    if rest > 0u64 {
+        let base = full * 8u64
+        let word: u64 = 0u64
+        let k: u64 = 0u64
+        while k < rest {
+            word |= bytes[base + k].to_u64() << (k * 8u64)
+            k += 1u64
+        }
+        state = det_mix(state, word)
+    }
+    det_finish(state)
+}
+
+pub fn det_hash_u32x3(a: u32, b: u32, c: u32) -> u64 {
+    let s0 = det_mix(0x9e3779b97f4a7c15u64, a.to_u64())
+    let s1 = det_mix(s0, b.to_u64())
+    let s2 = det_mix(s1, c.to_u64())
+    det_finish(s2)
+}
+
+pub struct Array {
+    pub count: u32
+    pub constant: math.Vec3
+    pub relative: math.Vec3
+    pub object: math.Mat4
+    pub merge: Option<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum BevelMode {
+    Edges,
+    Vertices,
+}
+
+@derive(Copy)
+pub struct Bevel {
+    pub width: f32
+    pub segments: u32
+    pub mode: BevelMode
+}
+
+pub fn Bevel.default() -> Bevel {
+    Bevel { width: 0.1f32, segments: 1u32, mode: .Edges }
+}
+
+pub fn Bevel.edges(width: f32, segments: u32) -> Bevel {
+    Bevel { width: width, segments: segments, mode: .Edges }
+}
+
+pub fn Bevel.vertices(width: f32, segments: u32) -> Bevel {
+    Bevel { width: width, segments: segments, mode: .Vertices }
+}
+
+pub enum Texture {
+    Noise { scale: f32, detail: u32, roughness: f32 },
+    Voronoi { scale: f32 },
+    Wave { scale: f32, distortion: f32, phase: f32 },
+    Height { size: [u32; 2], pixels: Vec<f32> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Normal,
+    X,
+    Y,
+    Z,
+}
+
+pub struct Displace {
+    pub texture: Texture
+    pub direction: Direction
+    pub strength: f32
+    pub midlevel: f32
+}
+
+@derive(Copy)
+pub struct Mirror {
+    pub axes: [bool; 3]
+    pub bisect: bool
+    pub merge: Option<f32>
+}
+
+@derive(Copy)
+pub struct Solidify {
+    pub thickness: f32
+    pub offset: f32
+    pub rim: bool
+}
+
+@derive(Copy)
+pub struct Subsurf {
+    pub levels: u32
+    pub simple: bool
+}
+
+pub enum Modifier {
+    Subsurf(Subsurf),
+    Mirror(Mirror),
+    Array(Array),
+    Solidify(Solidify),
+    Bevel(Bevel),
+    Displace(Displace),
+}

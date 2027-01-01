@@ -1,0 +1,621 @@
+namespace ba_core.blend_bridge.world_view
+
+// Blender applies view curves to scene-linear pixels *before* OCIO.
+// Bake the RGB channels followed by the combined curve, as in
+// BKE_curvemapping_premultiply (the opposite order to a shader RGB curve).
+
+pub struct Channel {
+    lo: f32 = 0.0f32
+    hi: f32 = 0.0f32
+    left: f32 = 0.0f32
+    right: f32 = 0.0f32
+    lut: [f32; 257] = [0.0f32; 257]
+}
+
+pub fn Channel.eval(c: Channel, x: f32) -> f32 {
+    if x <= c.lo {
+        return c.lut[0u64] + (x - c.lo) * c.left
+    }
+    if x >= c.hi {
+        return c.lut[256u64] + (x - c.hi) * c.right
+    }
+    let f = (x - c.lo) * (256.0f32 / (c.hi - c.lo))
+    let fi = wv_f32_to_u32(f)
+    let i: u64 = if fi > 255u32 { 255u64 } else { fi.to_u64() }
+    c.lut[i] + (c.lut[i + 1u64] - c.lut[i]) * (f - i.to_f32())
+}
+
+priv fn wv_f32_to_u32(v: f32) -> u32 {
+    if std.f32.is_nan(v) {
+        return 0u32
+    }
+    if v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= 4294967295.0f32 {
+        return 4294967295u32
+    }
+    v.to_u32()
+}
+
+priv fn channel(map: ba_blend.Value, index: u64) -> Option<Channel> {
+    let .Some(cm_root) = map.field("cm") else {
+        return .None
+    }
+    let .Some(cm) = cm_root.at(index) else {
+        return .None
+    }
+    let tot = cm.int("totpoint")
+    if tot < 0i64 {
+        return .None
+    }
+    let n = tot.to_u64()
+    if n < 2u64 {
+        return .None
+    }
+    let items = cm.array("curve")
+    if items.len() < n {
+        return .None
+    }
+    let points = Vec.with_capacity<(math.Vec2, i64)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p = items[i]
+        points.push((math.Vec2.new(p.float("x"), p.float("y")), p.int("flag")))
+        i += 1u64
+    }
+    bake(
+        points.view_of(),
+        [map.float("clipr.xmin"), map.float("clipr.xmax")],
+        (map.int("flag") & 16i64) != 0i64,
+    )
+}
+
+priv fn wv_slope(v: math.Vec2, extend: bool) -> f32 {
+    if !extend || v.x == 0.0f32 {
+        return 0.0f32
+    }
+    v.y / v.x
+}
+
+pub fn bake(points: [(math.Vec2, i64)], clip: [f32; 2], extend: bool) -> Option<Channel> {
+    let n = points.len()
+    if n < 2u64 {
+        return .None
+    }
+    let pi: u64 = 0u64
+    while pi < n {
+        let p = points[pi].0
+        if !(std.f32.is_finite(p.x) && std.f32.is_finite(p.y)) {
+            return .None
+        }
+        pi += 1u64
+    }
+    let wi: u64 = 0u64
+    while wi + 1u64 < n {
+        if points[wi].0.x > points[wi + 1u64].0.x {
+            return .None
+        }
+        wi += 1u64
+    }
+    let lo = std.f32.min(clip[0u64], points[0u64].0.x)
+    let hi = std.f32.max(clip[1u64], points[n - 1u64].0.x)
+    if hi <= lo || !std.f32.is_finite(hi - lo) {
+        return .None
+    }
+    let handles = Vec.with_capacity<[math.Vec2; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p = points[i].0
+        let flags = points[i].1
+        let a: math.Vec2 = if i > 0u64 {
+            math.Vec2.sub(p, points[i - 1u64].0)
+        } else {
+            math.Vec2.sub(points[1u64].0, p)
+        }
+        let b: math.Vec2 = if i + 1u64 < n {
+            math.Vec2.sub(points[i + 1u64].0, p)
+        } else {
+            a
+        }
+        let dir0 = math.Vec2.add(math.Vec2.normalize_or_zero(a), math.Vec2.normalize_or_zero(b))
+        let dir = math.Vec2.div(math.Vec2.normalize_or_zero(dir0), math.Vec2.splat(2.5614f32))
+        let left0: math.Vec2 = if (flags & 2i64) != 0i64 {
+            math.Vec2.sub(p, math.Vec2.div(a, math.Vec2.splat(3.0f32)))
+        } else {
+            math.Vec2.sub(p, math.Vec2.scale(dir, math.Vec2.length(a)))
+        }
+        let right0: math.Vec2 = if (flags & 2i64) != 0i64 {
+            math.Vec2.add(p, math.Vec2.div(b, math.Vec2.splat(3.0f32)))
+        } else {
+            math.Vec2.add(p, math.Vec2.scale(dir, math.Vec2.length(b)))
+        }
+        let left = left0
+        let right = right0
+        if (flags & 6i64) == 4i64 && i > 0u64 && i + 1u64 < n {
+            if a.y * b.y <= 0.0f32 {
+                left = math.Vec2.new(left.x, p.y)
+                right = math.Vec2.new(right.x, p.y)
+            } else {
+                let prev_y = points[i - 1u64].0.y
+                let next_y = points[i + 1u64].0.y
+                let ly = std.f32.clamp(left.y, std.f32.min(p.y, prev_y), std.f32.max(p.y, prev_y))
+                left = math.Vec2.new(left.x, ly)
+                let ry = std.f32.clamp(right.y, std.f32.min(p.y, next_y), std.f32.max(p.y, next_y))
+                right = math.Vec2.new(right.x, ry)
+            }
+        }
+        handles.push([left, p, right])
+        i += 1u64
+    }
+    if n > 2u64 {
+        let idxs: [u64; 2] = [0u64, n - 1u64]
+        let jdxs: [u64; 2] = [1u64, n - 2u64]
+        let sides: [u64; 2] = [2u64, 0u64]
+        let es: u64 = 0u64
+        while es < 2u64 {
+            let i = idxs[es]
+            let j = jdxs[es]
+            let side = sides[es]
+            if (points[i].1 & 6i64) == 0i64 {
+                let p = points[i].0
+                let hj = handles[j]
+                let v0 = math.Vec2.sub(hj[2u64 - side], p)
+                let vx: f32 = if i == 0u64 {
+                    std.f32.max(v0.x, 0.0f32)
+                } else {
+                    std.f32.min(v0.x, 0.0f32)
+                }
+                let v = math.Vec2.new(vx, v0.y)
+                if math.Vec2.length(v) > std.f32.EPSILON {
+                    let hi0 = handles[i]
+                    let k = math.Vec2.distance(hi0[side], p) / math.Vec2.length(v)
+                    let vv = math.Vec2.scale(v, k)
+                    let hi = hi0
+                    hi[side] = math.Vec2.add(p, vv)
+                    hi[2u64 - side] = math.Vec2.sub(p, vv)
+                    let _ = std.Vec.replace(mut handles, i, move hi) ?? [math.Vec2.new(0.0f32, 0.0f32), math.Vec2.new(0.0f32, 0.0f32), math.Vec2.new(0.0f32, 0.0f32)]
+                }
+            }
+            es += 1u64
+        }
+    }
+    let hfirst = handles[0u64]
+    let hlast = handles[n - 1u64]
+    let left = wv_slope(math.Vec2.sub(hfirst[0u64], points[0u64].0), extend)
+    let right = wv_slope(math.Vec2.sub(hlast[2u64], points[n - 1u64].0), extend)
+    let samples = Vec.with_capacity<math.Vec2>((n - 1u64) * 32u64)
+    let pair_i: u64 = 0u64
+    while pair_i + 1u64 < handles.len() {
+        let hp = handles[pair_i]
+        let hq = handles[pair_i + 1u64]
+        let p = hp[1u64]
+        let a0 = hp[2u64]
+        let b0 = hq[0u64]
+        let q = hq[1u64]
+        let width = q.x - p.x
+        let extent = std.f32.abs(a0.x - p.x) + std.f32.abs(b0.x - q.x)
+        let a = if extent > width {
+            math.Vec2.add(p, math.Vec2.scale(math.Vec2.sub(a0, p), width / extent))
+        } else {
+            a0
+        }
+        let b = if extent > width {
+            math.Vec2.add(q, math.Vec2.scale(math.Vec2.sub(b0, q), width / extent))
+        } else {
+            b0
+        }
+        let d1 = math.Vec2.div(math.Vec2.scale(math.Vec2.sub(a, p), 3.0f32), math.Vec2.splat(31.0f32))
+        let d2_num = math.Vec2.add(math.Vec2.sub(p, math.Vec2.scale(a, 2.0f32)), b)
+        let d2 = math.Vec2.div(math.Vec2.scale(d2_num, 3.0f32), math.Vec2.splat(961.0f32))
+        let d3_num = math.Vec2.add(math.Vec2.sub(q, p), math.Vec2.scale(math.Vec2.sub(a, b), 3.0f32))
+        let d3 = math.Vec2.div(d3_num, math.Vec2.splat(29791.0f32))
+        let pos = p
+        let step = math.Vec2.add(math.Vec2.add(d1, d2), d3)
+        let delta = math.Vec2.add(math.Vec2.scale(d2, 2.0f32), math.Vec2.scale(d3, 6.0f32))
+        let k: u64 = 0u64
+        while k < 32u64 {
+            samples.push(pos)
+            pos = math.Vec2.add(pos, step)
+            step = math.Vec2.add(step, delta)
+            delta = math.Vec2.add(delta, math.Vec2.scale(d3, 6.0f32))
+            k += 1u64
+        }
+        pair_i += 1u64
+    }
+    let j: u64 = 0u64
+    let lut: [f32; 257] = [0.0f32; 257]
+    let li: u64 = 0u64
+    while li < 257u64 {
+        let x = lo + ((hi - lo) / 256.0f32) * li.to_f32()
+        while j + 1u64 < samples.len() && samples[j].x <= x {
+            j = j + 1u64
+        }
+        let bb = samples[j]
+        if j == 0u64 || x >= bb.x {
+            if std.f32.abs(x - bb.x) < 1e-6f32 {
+                lut[li] = bb.y
+            } else {
+                let slope_side: f32 = if j == 0u64 { left } else { right }
+                lut[li] = bb.y + (x - bb.x) * slope_side
+            }
+        } else {
+            let aa = samples[j - 1u64]
+            let t: f32 = if bb.x == aa.x { 0.0f32 } else { (x - aa.x) / (bb.x - aa.x) }
+            lut[li] = aa.y * (1.0f32 - t) + bb.y * t
+        }
+        li += 1u64
+    }
+    .Some(Channel {
+        lo: lo
+        hi: hi
+        left: left
+        right: right
+        lut: lut
+    })
+}
+
+priv fn wv_active_scene(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let g0 = globs[0u64]
+        let old = g0.ptr("curscene")
+        if old != 0u64 {
+            if file.get(old) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    let scs = file.ids("SC")
+    if scs.len() > 0u64 {
+        return .Some(scs[0u64])
+    }
+    .None
+}
+
+pub fn bake_bytes(file: ba_blend.Blend) -> Option<Vec<u8>> {
+    let .Some(scene) = wv_active_scene(file) else {
+        return .None
+    }
+    let .Some(vw) = scene.field("view_settings") else {
+        return .None
+    }
+    if (vw.int("flag") & 1i64) == 0i64 {
+        return .None
+    }
+    let .Some(map) = vw.follow("curve_mapping") else {
+        return .None
+    }
+    if map.ty != "CurveMapping" || (map.int("flag") & 32i64) != 0i64 {
+        return .None
+    }
+    encode(
+        map.int("tone") == 2i64,
+        map.floats3("black"),
+        map.floats3("white"),
+        { i => channel(map, i) },
+    )
+}
+
+priv fn encode(
+    film: bool,
+    black: [f32; 3],
+    white: [f32; 3],
+    channel: u64 -> Option<Channel>,
+) -> Option<Vec<u8>> {
+    let .Some(combined) = channel(3u64) else {
+        return .None
+    }
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(b"BAVIEW01")
+    bytes.push_u32_le(if film { 1u32 } else { 0u32 })
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let idx = if film { 3u64 } else { i }
+        let .Some(c0) = channel(idx) else {
+            return .None
+        }
+        let c = c0
+        if !film {
+            let k: u64 = 0u64
+            while k < 257u64 {
+                c.lut[k] = Channel.eval(combined, c.lut[k])
+                k += 1u64
+            }
+            c.left = c.left * combined.left
+            c.right = c.right * combined.right
+        }
+        let denom = std.f32.max(white[i] - black[i], 1e-5f32)
+        let multiplier = 1.0f32 / denom
+        let heads: [f32; 6] = [black[i], multiplier, c.lo, c.hi, c.left, c.right]
+        let hi_i: u64 = 0u64
+        while hi_i < 6u64 {
+            let v = heads[hi_i]
+            if !std.f32.is_finite(v) || std.f32.abs(v) > 1e10f32 {
+                return .None
+            }
+            bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(v))
+            hi_i += 1u64
+        }
+        let k2: u64 = 0u64
+        while k2 < 257u64 {
+            let v2 = c.lut[k2]
+            if !std.f32.is_finite(v2) || std.f32.abs(v2) > 1e10f32 {
+                return .None
+            }
+            bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(v2))
+            k2 += 1u64
+        }
+        i += 1u64
+    }
+    .Some(bytes)
+}
+
+/// How the handles of a [`ViewCurvePoint`] lie, as `CurveMapPoint.handle_type` in Blender.
+@derive(Copy, Eq, Show)
+pub enum CurveHandle {
+    Auto,
+    AutoClamped,
+    Vector,
+}
+
+pub fn CurveHandle.default() -> CurveHandle {
+    .Auto
+}
+
+@derive(Copy, Eq, Show)
+pub struct ViewCurvePoint {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub handle: CurveHandle = .Auto
+}
+
+/// The curves of Blender's colour management (`view_settings.curve_mapping`), which act on
+/// scene-linear colour before exposure and view transform.
+@derive(Eq, Show)
+pub struct ViewCurves {
+    /// `FILMLIKE`: the combined curve alone, on the strongest and the weakest channel, which
+    /// keeps the hue.
+    pub film_like: bool = false
+    /// Past its ends a curve goes on straight (`EXTRAPOLATED`), or level (`HORIZONTAL`).
+    pub extrapolate: bool = false
+    /// Red, green, blue and combined. An empty one is the straight line that changes nothing.
+    pub curves: [Vec<ViewCurvePoint>; 4]
+    pub black_level: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub white_level: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+}
+
+priv const WV_MOST_POINTS: u64 = 32767u64
+
+/// The curves as a renderer reads them, or what is wrong with them.
+pub fn ViewCurves.bake(c: ViewCurves) -> Result<Vec<u8>, str> {
+    let names: [str; 4] = ["red", "green", "blue", "combined"]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let name = names[ci]
+        let points = c.curves[ci].clone()
+        if points.len() == 1u64 {
+            return .Err("the ${name} curve needs two points or more, or none")
+        }
+        if points.len() > WV_MOST_POINTS {
+            return .Err("the ${name} curve has ${points.len()} points, a file holds ${WV_MOST_POINTS}")
+        }
+        let pi: u64 = 0u64
+        while pi < points.len() {
+            let p = points[pi]
+            if !(std.f32.is_finite(p.x) && std.f32.is_finite(p.y)) {
+                return .Err("point ${pi} of the ${name} curve is not a finite number")
+            }
+            pi += 1u64
+        }
+        let wi: u64 = 0u64
+        while wi + 1u64 < points.len() {
+            if points[wi + 1u64].x <= points[wi].x {
+                let idx = wi + 1u64
+                let bx = points[idx].x
+                let ax = points[wi].x
+                return .Err("point ${idx} of the ${name} curve, at x ${bx}, does not lie right of the one before, at x ${ax}")
+            }
+            wi += 1u64
+        }
+        ci += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let name = names[bi]
+        let black = c.black_level[bi]
+        let white = c.white_level[bi]
+        if !(std.f32.is_finite(black) && std.f32.is_finite(white) && white > black) {
+            return .Err("the white level of ${name}, ${white}, is not above its black level, ${black}")
+        }
+        bi += 1u64
+    }
+    let res = encode(c.film_like, c.black_level, c.white_level, { i =>
+        let stored = c.stored(i)
+        let pts = Vec.with_capacity<(math.Vec2, i64)>(stored.len())
+        let k: u64 = 0u64
+        while k < stored.len() {
+            pts.push((math.Vec2.new(stored[k].0, stored[k].1), stored[k].2.to_i64()))
+            k += 1u64
+        }
+        bake(pts.view_of(), [0.0f32, 1.0f32], c.extrapolate)
+    })
+    if res is .Some(bytes) {
+        return .Ok(bytes)
+    }
+    .Err("the curves are too steep or too large to be used")
+}
+
+/// Points of one curve as `CurveMapPoint` keeps them, with `CUMA_HANDLE_*`.
+pub fn ViewCurves.stored(c: ViewCurves, curve: u64) -> Vec<(f32, f32, i16)> {
+    let out = Vec.new<(f32, f32, i16)>()
+    let pts = c.curves[curve].clone()
+    if pts.len() == 0u64 {
+        let low: f32 = 0.0f32
+        let high: f32 = 1.0f32
+        if !c.extrapolate {
+            let ci: u64 = 0u64
+            while ci < 4u64 {
+                let other = c.curves[ci].clone()
+                let pi: u64 = 0u64
+                while pi < other.len() {
+                    let p = other[pi]
+                    low = std.f32.min(std.f32.min(low, p.x), p.y)
+                    high = std.f32.max(std.f32.max(high, p.x), p.y)
+                    pi += 1u64
+                }
+                ci += 1u64
+            }
+        }
+        out.push((low, low, 0i16))
+        out.push((high, high, 0i16))
+        return out
+    }
+    let pi: u64 = 0u64
+    while pi < pts.len() {
+        let p = pts[pi]
+        let flag: i16 = match p.handle {
+            .Auto => 0i16
+            .Vector => 2i16
+            .AutoClamped => 4i16
+        }
+        out.push((p.x, p.y, flag))
+        pi += 1u64
+    }
+    out
+}
+
+/// Whether all points lie from 0 to 1, where Blender keeps them while `use_clip` is on.
+pub fn ViewCurves.clipped(c: ViewCurves) -> bool {
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let pts = c.curves[ci].clone()
+        let pi: u64 = 0u64
+        while pi < pts.len() {
+            let p = pts[pi]
+            if !(p.x >= 0.0f32 && p.x <= 1.0f32) {
+                return false
+            }
+            if !(p.y >= 0.0f32 && p.y <= 1.0f32) {
+                return false
+            }
+            pi += 1u64
+        }
+        ci += 1u64
+    }
+    true
+}
+
+/// Gives a scene curves that do not come from its file, instead of those it has.
+pub fn set_view_curves(mut scene: ba_scene_graph.Scene, move baked: Vec<u8>) {
+    let keys = scene.assets.map.keys()
+    let to_remove = Vec.new<ba_scene_graph.IdKey16>()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        if scene.assets.map.lookup(k) is .Some(asset) {
+            if std.bytes.starts_with(asset.view_of(), b"BAVIEW01") {
+                to_remove.push(k)
+            }
+        }
+        ki += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < to_remove.len() {
+        scene.assets.map.remove(to_remove[ri])
+        ri += 1u64
+    }
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, baked.len(), baked.view_of())
+    scene.assets.insert(ba_core.id_from_slice(hash, 0u64), move baked)
+}
+
+pub fn stage(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene) -> Option<()> {
+    let .Some(baked) = bake_bytes(file) else {
+        return .None
+    }
+    set_view_curves(mut scene, move baked)
+    .Some(())
+}
+
+/// For a shader, sample the combined curve first, then individual channels.
+/// Keep the varying factor and input as graph links, not baked-in defaults.
+pub fn shader(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let kind: u32 = 0u32
+    let count: u64 = 0u64
+    if n.idname == "ShaderNodeRGBCurve" {
+        kind = 0u32
+        count = 4u64
+    } else if n.idname == "ShaderNodeVectorCurve" {
+        kind = 1u32
+        count = 3u64
+    } else if n.idname == "ShaderNodeFloatCurve" {
+        kind = 2u32
+        count = 1u64
+    } else {
+        return .None
+    }
+    let .Some(node_val) = file.get(n.old) else {
+        return .None
+    }
+    let .Some(map) = node_val.follow("storage") else {
+        return .None
+    }
+    if map.ty != "CurveMapping" || (map.int("flag") & 32i64) != 0i64 {
+        return .None
+    }
+    let curves = Vec.with_capacity<Channel>(count)
+    let ci: u64 = 0u64
+    while ci < count {
+        let .Some(ch) = channel(map, ci) else {
+            return .None
+        }
+        curves.push(ch)
+        ci += 1u64
+    }
+    let lo: f32 = std.f32.MAX
+    let hi: f32 = std.f32.MIN
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(cm) = map.field("cm") else {
+            return .None
+        }
+        let .Some(cmi) = cm.at(i) else {
+            return .None
+        }
+        let points = cmi.array("curve")
+        if points.len() < 2u64 {
+            return .None
+        }
+        lo = std.f32.min(lo, points[0u64].float("x"))
+        hi = std.f32.max(hi, points[points.len() - 1u64].float("x"))
+        i += 1u64
+    }
+    if hi <= lo || !std.f32.is_finite(hi - lo) {
+        return .None
+    }
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(b"BACRV001")
+    bytes.push_u32_le(kind)
+    bytes.push_u32_le(if (map.int("flag") & 16i64) != 0i64 { 1u32 } else { 0u32 })
+    bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(lo))
+    bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(hi))
+    let nch: u64 = if curves.len() < 3u64 { curves.len() } else { 3u64 }
+    let si: u64 = 0u64
+    while si <= 256u64 {
+        let x0 = lo + (si.to_f32() / 256.0f32) * (hi - lo)
+        let x: f32 = if kind == 0u32 { Channel.eval(curves[3u64], x0) } else { x0 }
+        let cc: u64 = 0u64
+        while cc < nch {
+            let y = Channel.eval(curves[cc], x)
+            if !std.f32.is_finite(y) || std.f32.abs(y) > 1e10f32 {
+                return .None
+            }
+            bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(y))
+            cc += 1u64
+        }
+        si += 1u64
+    }
+    let def = ba_core.blend_bridge.surface.Definition.new(if kind == 2u32 { "mix_float" } else { "mix_color" }).at(0u64, "fac").at(1u64, "a").output_at(0u64, "result")
+    def.curve = .Some(bytes)
+    .Some(def)
+}

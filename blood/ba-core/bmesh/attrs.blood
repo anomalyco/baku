@@ -1,0 +1,781 @@
+/// CustomData / AttributeStorage layers, vertex group weights, and shape keys
+/// carried across `bmesh` topology and deformation operations.
+namespace ba_core.bmesh
+
+@derive(Copy, Eq)
+pub enum AttrElem {
+    Bool(bool),
+    Int8(i8),
+    Int16_2([i16; 2]),
+    Int(i32),
+    Int2([i32; 2]),
+    Float(f32),
+    Float2([f32; 2]),
+    Float3([f32; 3]),
+    Float4x4([f32; 16]),
+    ColorFloat([f32; 4]),
+    ColorByte([u8; 4]),
+}
+
+pub fn AttrElem.zero_like(e: AttrElem) -> AttrElem {
+    match e {
+        .Bool(_) => return AttrElem.Bool(false),
+        .Int8(_) => return AttrElem.Int8(0i8),
+        .Int16_2(_) => return AttrElem.Int16_2([0i16, 0i16]),
+        .Int(_) => return AttrElem.Int(0i32),
+        .Int2(_) => return AttrElem.Int2([0i32, 0i32]),
+        .Float(_) => return AttrElem.Float(0.0f32),
+        .Float2(_) => return AttrElem.Float2([0.0f32, 0.0f32]),
+        .Float3(_) => return AttrElem.Float3([0.0f32, 0.0f32, 0.0f32]),
+        .Float4x4(_) => return AttrElem.Float4x4([0.0f32; 16]),
+        .ColorFloat(_) => return AttrElem.ColorFloat([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        .ColorByte(_) => return AttrElem.ColorByte([0u8, 0u8, 0u8, 255u8]),
+    }
+}
+
+pub fn AttrElem.lerp(a: AttrElem, b: AttrElem, t: f32, is_normal: bool) -> AttrElem {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => {
+            if t < 0.5f32 {
+                return AttrElem.Bool(x)
+            }
+            return AttrElem.Bool(y)
+        }
+        (.Int(x), .Int(y)) => {
+            let diff: i32 = ba_core.wrap_sub_i32(y, x)
+            let v: f32 = x.to_f32() + diff.to_f32() * t
+            return AttrElem.Int(std.f32.round(v).to_i32())
+        }
+        (.Int2(x), .Int2(y)) => {
+            let d0: i32 = ba_core.wrap_sub_i32(y[0u64], x[0u64])
+            let d1: i32 = ba_core.wrap_sub_i32(y[1u64], x[1u64])
+            let v0: f32 = x[0u64].to_f32() + d0.to_f32() * t
+            let v1: f32 = x[1u64].to_f32() + d1.to_f32() * t
+            return AttrElem.Int2([std.f32.round(v0).to_i32(), std.f32.round(v1).to_i32()])
+        }
+        (.Float(x), .Float(y)) => {
+            return AttrElem.Float(x + (y - x) * t)
+        }
+        (.Float2(x), .Float2(y)) => {
+            return AttrElem.Float2([
+                x[0u64] + (y[0u64] - x[0u64]) * t,
+                x[1u64] + (y[1u64] - x[1u64]) * t,
+            ])
+        }
+        (.Float3(x), .Float3(y)) => {
+            let vx: math.Vec3 = math.Vec3.new(x[0u64], x[1u64], x[2u64])
+            let vy: math.Vec3 = math.Vec3.new(y[0u64], y[1u64], y[2u64])
+            let v: math.Vec3 = math.Vec3.lerp(vx, vy, t)
+            let out: math.Vec3 = if is_normal { math.Vec3.normalize_or_zero(v) } else { v }
+            return AttrElem.Float3([out.x, out.y, out.z])
+        }
+        (.ColorFloat(x), .ColorFloat(y)) => {
+            return AttrElem.ColorFloat([
+                x[0u64] + (y[0u64] - x[0u64]) * t,
+                x[1u64] + (y[1u64] - x[1u64]) * t,
+                x[2u64] + (y[2u64] - x[2u64]) * t,
+                x[3u64] + (y[3u64] - x[3u64]) * t,
+            ])
+        }
+        (.ColorByte(x), .ColorByte(y)) => {
+            let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            let i: u64 = 0u64
+            while i < 4u64 {
+                let xf: f32 = x[i].to_f32()
+                let v: f32 = std.f32.round(xf + (y[i].to_f32() - xf) * t)
+                out[i] = std.f32.clamp(v, 0.0f32, 255.0f32).to_u8()
+                i = i + 1u64
+            }
+            return AttrElem.ColorByte(out)
+        }
+        _ => return a,
+    }
+}
+
+pub fn AttrElem.bary(items: [(AttrElem, f32)], is_normal: bool) -> Option<AttrElem> {
+    let first_pair = match items.first() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let first: AttrElem = first_pair.0
+    let wsum: f32 = 0.0f32
+    for pair in items {
+        wsum = wsum + pair.1
+    }
+    if wsum <= 1e-12f32 {
+        return .Some(first)
+    }
+    let inv: f32 = 1.0f32 / wsum
+    match first {
+        .Bool(_) => {
+            let t_w: f32 = 0.0f32
+            for pair in items {
+                match pair.0 {
+                    .Bool(v) => {
+                        if v {
+                            t_w = t_w + pair.1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return .Some(AttrElem.Bool(t_w * inv >= 0.5f32))
+        }
+        .Int(_) => {
+            let sum: f32 = 0.0f32
+            for pair in items {
+                match pair.0 {
+                    .Int(v) => {
+                        sum = sum + v.to_f32() * pair.1
+                    }
+                    _ => {}
+                }
+            }
+            return .Some(AttrElem.Int(std.f32.round(sum * inv).to_i32()))
+        }
+        .Int2(_) => {
+            let acc: [f32; 2] = [0.0f32, 0.0f32]
+            for pair in items {
+                match pair.0 {
+                    .Int2(v) => {
+                        acc[0u64] = acc[0u64] + v[0u64].to_f32() * pair.1
+                        acc[1u64] = acc[1u64] + v[1u64].to_f32() * pair.1
+                    }
+                    _ => {}
+                }
+            }
+            return .Some(AttrElem.Int2([
+                std.f32.round(acc[0u64] * inv).to_i32(),
+                std.f32.round(acc[1u64] * inv).to_i32(),
+            ]))
+        }
+        .Float(_) => {
+            let sum: f32 = 0.0f32
+            for pair in items {
+                match pair.0 {
+                    .Float(v) => {
+                        sum = sum + v * pair.1
+                    }
+                    _ => {}
+                }
+            }
+            return .Some(AttrElem.Float(sum * inv))
+        }
+        .Float2(_) => {
+            let acc: [f32; 2] = [0.0f32, 0.0f32]
+            for pair in items {
+                match pair.0 {
+                    .Float2(v) => {
+                        acc[0u64] = acc[0u64] + v[0u64] * pair.1
+                        acc[1u64] = acc[1u64] + v[1u64] * pair.1
+                    }
+                    _ => {}
+                }
+            }
+            return .Some(AttrElem.Float2([acc[0u64] * inv, acc[1u64] * inv]))
+        }
+        .Float3(_) => {
+            let acc: math.Vec3 = math.Vec3.ZERO
+            for pair in items {
+                match pair.0 {
+                    .Float3(v) => {
+                        let p: math.Vec3 = math.Vec3.new(v[0u64], v[1u64], v[2u64])
+                        acc = acc.add(p.scale(pair.1))
+                    }
+                    _ => {}
+                }
+            }
+            let out: math.Vec3 = if is_normal { math.Vec3.normalize_or_zero(acc) } else { acc.scale(inv) }
+            return .Some(AttrElem.Float3([out.x, out.y, out.z]))
+        }
+        .ColorFloat(_) => {
+            let acc: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            for pair in items {
+                match pair.0 {
+                    .ColorFloat(v) => {
+                        let k: u64 = 0u64
+                        while k < 4u64 {
+                            acc[k] = acc[k] + v[k] * pair.1
+                            k = k + 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                out[k] = acc[k] * inv
+                k = k + 1u64
+            }
+            return .Some(AttrElem.ColorFloat(out))
+        }
+        .Int8(_) | .Int16_2(_) | .Float4x4(_) => {
+            return .Some(first)
+        }
+        .ColorByte(_) => {
+            let acc: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            for pair in items {
+                match pair.0 {
+                    .ColorByte(v) => {
+                        let k: u64 = 0u64
+                        while k < 4u64 {
+                            acc[k] = acc[k] + v[k].to_f32() * pair.1
+                            k = k + 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let v: f32 = std.f32.round(acc[k] * inv)
+                out[k] = std.f32.clamp(v, 0.0f32, 255.0f32).to_u8()
+                k = k + 1u64
+            }
+            return .Some(AttrElem.ColorByte(out))
+        }
+    }
+}
+
+pub fn AttrElem.tangent_step(b: AttrElem, a: AttrElem, d: AttrElem, w1: f32, w2: f32, is_normal: bool) -> AttrElem {
+    match (b, a, d) {
+        (.Float(vb), .Float(va), .Float(vd)) => {
+            return AttrElem.Float(vb + (va - vb) * w1 + (vd - vb) * w2)
+        }
+        (.Float2(vb), .Float2(va), .Float2(vd)) => {
+            return AttrElem.Float2([
+                vb[0u64] + (va[0u64] - vb[0u64]) * w1 + (vd[0u64] - vb[0u64]) * w2,
+                vb[1u64] + (va[1u64] - vb[1u64]) * w1 + (vd[1u64] - vb[1u64]) * w2,
+            ])
+        }
+        (.Float3(vb), .Float3(va), .Float3(vd)) => {
+            let pb: math.Vec3 = math.Vec3.new(vb[0u64], vb[1u64], vb[2u64])
+            let pa: math.Vec3 = math.Vec3.new(va[0u64], va[1u64], va[2u64])
+            let pd: math.Vec3 = math.Vec3.new(vd[0u64], vd[1u64], vd[2u64])
+            let v: math.Vec3 = pb.add(pa.sub(pb).scale(w1)).add(pd.sub(pb).scale(w2))
+            let out: math.Vec3 = if is_normal { math.Vec3.normalize_or_zero(v) } else { v }
+            return AttrElem.Float3([out.x, out.y, out.z])
+        }
+        (.ColorFloat(vb), .ColorFloat(va), .ColorFloat(vd)) => {
+            let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                out[k] = vb[k] + (va[k] - vb[k]) * w1 + (vd[k] - vb[k]) * w2
+                k = k + 1u64
+            }
+            return AttrElem.ColorFloat(out)
+        }
+        (.ColorByte(vb), .ColorByte(va), .ColorByte(vd)) => {
+            let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let fb: f32 = vb[k].to_f32()
+                let fa: f32 = va[k].to_f32()
+                let fd: f32 = vd[k].to_f32()
+                let v: f32 = std.f32.round(fb + (fa - fb) * w1 + (fd - fb) * w2)
+                out[k] = std.f32.clamp(v, 0.0f32, 255.0f32).to_u8()
+                k = k + 1u64
+            }
+            return AttrElem.ColorByte(out)
+        }
+        _ => return b,
+    }
+}
+
+@derive(Eq)
+pub struct DomainAttr {
+    pub name: str,
+    pub data_type: i16,
+    pub values: Vec<AttrElem>,
+}
+
+@derive(Eq)
+pub struct EdgeDomainAttr {
+    pub name: str,
+    pub data_type: i16,
+    pub default: AttrElem,
+    pub values: std.BTreeMap<ba_core.U64Pair, AttrElem>,
+}
+
+@derive(Eq)
+pub struct CornerDomainAttr {
+    pub name: str,
+    pub data_type: i16,
+    pub default: AttrElem,
+    /// Outer index = face index, inner index = corner index within that face.
+    pub values: Vec<Vec<AttrElem>>,
+}
+
+@derive(Eq)
+pub struct ShapeKeyLayer {
+    pub name: str,
+    pub block_old: u64,
+    pub is_basis: bool,
+    /// Per-vertex offset relative to basis position (`key_pos - basis_pos`).
+    pub deltas: Vec<math.Vec3>,
+}
+
+@derive(Eq)
+pub struct MeshAttrs {
+    pub vertex_group_names: Vec<str> = []
+    pub vertex_weights: Vec<Vec<(u32, f32)>> = []
+    pub shape_keys: Vec<ShapeKeyLayer> = []
+    pub point_attrs: Vec<DomainAttr> = []
+    pub edge_attrs: Vec<EdgeDomainAttr> = []
+    pub face_attrs: Vec<DomainAttr> = []
+    pub corner_attrs: Vec<CornerDomainAttr> = []
+}
+
+impl Default for MeshAttrs {
+    fn default() -> MeshAttrs {
+        MeshAttrs {}
+    }
+}
+
+pub fn blend_weights(sources: [(u64, f32)], all: [Vec<(u32, f32)>]) -> Vec<(u32, f32)> {
+    let wsum: f32 = 0.0f32
+    for s in sources {
+        wsum = wsum + s.1
+    }
+    if wsum <= 1e-12f32 {
+        let out: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+        if sources.len() > 0u64 {
+            let v: u64 = sources[0u64].0
+            if v < all.len() {
+                for pair in all[v] {
+                    let g: u32 = pair.0
+                    let gw: f32 = pair.1
+                    out.push((g, gw))
+                }
+            }
+        }
+        return out
+    }
+    let inv: f32 = 1.0f32 / wsum
+    let acc: std.BTreeMap<u32, f32> = std.BTreeMap.new<u32, f32>()
+    for s in sources {
+        let v: u64 = s.0
+        let w: f32 = s.1
+        if v < all.len() {
+            for pair in all[v] {
+                let group: u32 = pair.0
+                let gw: f32 = pair.1
+                let prev: f32 = acc.get_cloned(group) ?? 0.0f32
+                acc.insert(group, prev + gw * w * inv)
+            }
+        }
+    }
+    let out: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+    for pair in acc.entries_cloned() {
+        if pair.1 > 1e-6f32 {
+            out.push((pair.0, pair.1))
+        }
+    }
+    return out
+}
+
+pub fn MeshAttrs.is_empty(attrs: MeshAttrs) -> bool {
+    return attrs.vertex_group_names.is_empty()
+        && attrs.vertex_weights.is_empty()
+        && attrs.shape_keys.is_empty()
+        && attrs.point_attrs.is_empty()
+        && attrs.edge_attrs.is_empty()
+        && attrs.face_attrs.is_empty()
+        && attrs.corner_attrs.is_empty()
+}
+
+pub fn MeshAttrs.push_vert_default(mut attrs: MeshAttrs) {
+    if !attrs.vertex_weights.is_empty() || !attrs.vertex_group_names.is_empty() {
+        attrs.vertex_weights.push(Vec.new<(u32, f32)>())
+    }
+    for sk in mut attrs.shape_keys {
+        sk.deltas.push(math.Vec3.ZERO)
+    }
+    for attr in mut attrs.point_attrs {
+        let z: AttrElem = if attr.values.len() > 0u64 {
+            attr.values[0u64].zero_like()
+        } else {
+            AttrElem.Float(0.0f32)
+        }
+        attr.values.push(z)
+    }
+}
+
+pub fn MeshAttrs.push_vert_copy(mut attrs: MeshAttrs, src: u64) {
+    if !attrs.vertex_weights.is_empty() || !attrs.vertex_group_names.is_empty() {
+        let row: Vec<(u32, f32)> = attrs.vertex_weights.get_cloned(src) ?? Vec.new<(u32, f32)>()
+        attrs.vertex_weights.push(row)
+    }
+    for sk in mut attrs.shape_keys {
+        let d: math.Vec3 = sk.deltas.get_cloned(src) ?? math.Vec3.ZERO
+        sk.deltas.push(d)
+    }
+    for attr in mut attrs.point_attrs {
+        let v: AttrElem = attr.values.get_cloned(src) ?? AttrElem.Float(0.0f32)
+        attr.values.push(v)
+    }
+}
+
+pub fn MeshAttrs.push_vert_lerp(mut attrs: MeshAttrs, a: u64, b: u64, t: f32) {
+    if !attrs.vertex_weights.is_empty() || !attrs.vertex_group_names.is_empty() {
+        let row: Vec<(u32, f32)> = blend_weights([(a, 1.0f32 - t), (b, t)], attrs.vertex_weights)
+        attrs.vertex_weights.push(row)
+    }
+    for sk in mut attrs.shape_keys {
+        let da: math.Vec3 = sk.deltas.get_cloned(a) ?? math.Vec3.ZERO
+        let db: math.Vec3 = sk.deltas.get_cloned(b) ?? math.Vec3.ZERO
+        sk.deltas.push(math.Vec3.lerp(da, db, t))
+    }
+    for attr in mut attrs.point_attrs {
+        let is_normal: bool = attr.name == "custom_normal"
+        let va: AttrElem = attr.values.get_cloned(a) ?? AttrElem.Float(0.0f32)
+        let vb: AttrElem = match attr.values.get_cloned(b) {
+            .Some(v) => v,
+            .None => va,
+        }
+        let out: AttrElem = AttrElem.lerp(va, vb, t, is_normal)
+        attr.values.push(out)
+    }
+}
+
+pub fn MeshAttrs.push_vert_bary(mut attrs: MeshAttrs, sources: [(u64, f32)]) {
+    if sources.is_empty() {
+        attrs.push_vert_default()
+        return
+    }
+    if !attrs.vertex_weights.is_empty() || !attrs.vertex_group_names.is_empty() {
+        let row: Vec<(u32, f32)> = blend_weights(sources, attrs.vertex_weights)
+        attrs.vertex_weights.push(row)
+    }
+    let wsum: f32 = 0.0f32
+    for s in sources {
+        wsum = wsum + s.1
+    }
+    let inv: f32 = if wsum > 1e-12f32 { 1.0f32 / wsum } else { 0.0f32 }
+    for sk in mut attrs.shape_keys {
+        let acc: math.Vec3 = math.Vec3.ZERO
+        for s in sources {
+            let d: math.Vec3 = sk.deltas.get_cloned(s.0) ?? math.Vec3.ZERO
+            acc = acc.add(d.scale(s.1))
+        }
+        sk.deltas.push(acc.scale(inv))
+    }
+    for attr in mut attrs.point_attrs {
+        let is_normal: bool = attr.name == "custom_normal"
+        let items: Vec<(AttrElem, f32)> = Vec.new<(AttrElem, f32)>()
+        for s in sources {
+            match attr.values.get_cloned(s.0) {
+                .Some(el) => {
+                    items.push((el, s.1))
+                }
+                .None => {}
+            }
+        }
+        let val: AttrElem = AttrElem.bary(items, is_normal) ?? AttrElem.Float(0.0f32)
+        attr.values.push(val)
+    }
+}
+
+pub fn MeshAttrs.compact_verts(mut attrs: MeshAttrs, keep: [bool]) {
+    if !attrs.vertex_weights.is_empty() {
+        let limit: u64 = if attrs.vertex_weights.len() < keep.len() { attrs.vertex_weights.len() } else { keep.len() }
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < limit {
+            if keep[i] {
+                std.Vec.swap(mut attrs.vertex_weights, n, i)
+                n = n + 1u64
+            }
+            i = i + 1u64
+        }
+        attrs.vertex_weights.truncate(n)
+    }
+    for sk in mut attrs.shape_keys {
+        let limit: u64 = if sk.deltas.len() < keep.len() { sk.deltas.len() } else { keep.len() }
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < limit {
+            if keep[i] {
+                let v: math.Vec3 = sk.deltas[i]
+                sk.deltas[n] = v
+                n = n + 1u64
+            }
+            i = i + 1u64
+        }
+        sk.deltas.truncate(n)
+    }
+    for attr in mut attrs.point_attrs {
+        let limit: u64 = if attr.values.len() < keep.len() { attr.values.len() } else { keep.len() }
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < limit {
+            if keep[i] {
+                let v: AttrElem = attr.values[i]
+                attr.values[n] = v
+                n = n + 1u64
+            }
+            i = i + 1u64
+        }
+        attr.values.truncate(n)
+    }
+}
+
+pub fn MeshAttrs.remap_edges(mut attrs: MeshAttrs, map: [u64]) {
+    for attr in mut attrs.edge_attrs {
+        let old: std.BTreeMap<ba_core.U64Pair, AttrElem> = std.mem.take(mut attr.values)
+        for pair in old.entries_cloned() {
+            let k: ba_core.U64Pair = pair.0
+            let v: AttrElem = pair.1
+            let na: u64 = map[k.a]
+            let nb: u64 = map[k.b]
+            if na != nb {
+                let nk: ba_core.U64Pair = key(na, nb)
+                if !attr.values.contains(nk) {
+                    attr.values.insert(nk, v)
+                }
+            }
+        }
+    }
+}
+
+pub fn MeshAttrs.propagate_edge_split(mut attrs: MeshAttrs, orig: [u64; 2], chain: [u64]) {
+    for attr in mut attrs.edge_attrs {
+        let orig_key: ba_core.U64Pair = key(orig[0u64], orig[1u64])
+        match attr.values.get_cloned(orig_key) {
+            .Some(val) => {
+                let i: u64 = 0u64
+                while i + 1u64 < chain.len() {
+                    let k: ba_core.U64Pair = key(chain[i], chain[i + 1u64])
+                    attr.values.insert(k, val)
+                    i = i + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn MeshAttrs.transform_linear(mut attrs: MeshAttrs, ids: std.BTreeSet<u64>, rot: math.Quat, scale: math.Vec3) {
+    let id_list: Vec<u64> = ids.to_vec_cloned()
+    for sk in mut attrs.shape_keys {
+        if sk.is_basis {
+            continue
+        }
+        for i in id_list {
+            if i < sk.deltas.len() {
+                let d: math.Vec3 = sk.deltas[i]
+                let scaled: math.Vec3 = math.Vec3.mul(d, scale)
+                sk.deltas[i] = math.Quat.mul_vec3(rot, scaled)
+            }
+        }
+    }
+    let inv_scale: math.Vec3 = math.Vec3.new(
+        if std.f32.abs(scale.x) > 1e-8f32 { 1.0f32 / scale.x } else { 1.0f32 },
+        if std.f32.abs(scale.y) > 1e-8f32 { 1.0f32 / scale.y } else { 1.0f32 },
+        if std.f32.abs(scale.z) > 1e-8f32 { 1.0f32 / scale.z } else { 1.0f32 },
+    )
+    for attr in mut attrs.point_attrs {
+        if attr.name == "custom_normal" {
+            for i in id_list {
+                if i < attr.values.len() {
+                    let cur: AttrElem = attr.values[i]
+                    match cur {
+                        .Float3(n) => {
+                            let v0: math.Vec3 = math.Vec3.new(n[0u64], n[1u64], n[2u64])
+                            let v1: math.Vec3 = math.Vec3.mul(v0, inv_scale)
+                            let v: math.Vec3 = math.Vec3.normalize_or_zero(math.Quat.mul_vec3(rot, v1))
+                            attr.values[i] = AttrElem.Float3([v.x, v.y, v.z])
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn MeshAttrs.capture_face(attrs: MeshAttrs, fi: u64) -> Vec<AttrElem> {
+    let out: Vec<AttrElem> = Vec.with_capacity(attrs.face_attrs.len())
+    for a in attrs.face_attrs {
+        let v: AttrElem = a.values.get_cloned(fi) ?? AttrElem.Float(0.0f32)
+        out.push(v)
+    }
+    return out
+}
+
+pub fn MeshAttrs.default_face(attrs: MeshAttrs) -> Vec<AttrElem> {
+    let out: Vec<AttrElem> = Vec.with_capacity(attrs.face_attrs.len())
+    for a in attrs.face_attrs {
+        let v: AttrElem = if a.values.len() > 0u64 {
+            a.values[0u64].zero_like()
+        } else {
+            AttrElem.Float(0.0f32)
+        }
+        out.push(v)
+    }
+    return out
+}
+
+pub fn MeshAttrs.capture_face_corners(attrs: MeshAttrs, fi: u64, len: u64) -> Vec<Vec<AttrElem>> {
+    let out: Vec<Vec<AttrElem>> = Vec.with_capacity(len)
+    if attrs.corner_attrs.is_empty() {
+        let i: u64 = 0u64
+        while i < len {
+            out.push(Vec.new<AttrElem>())
+            i = i + 1u64
+        }
+        return out
+    }
+    let ci: u64 = 0u64
+    while ci < len {
+        let row: Vec<AttrElem> = Vec.with_capacity(attrs.corner_attrs.len())
+        for a in attrs.corner_attrs {
+            let v: AttrElem = if fi < a.values.len() {
+                let r = a.values[fi]
+                if ci < r.len() {
+                    r[ci]
+                } else {
+                    a.default
+                }
+            } else {
+                a.default
+            }
+            row.push(v)
+        }
+        out.push(row)
+        ci = ci + 1u64
+    }
+    return out
+}
+
+pub fn MeshAttrs.default_corner(attrs: MeshAttrs) -> Vec<AttrElem> {
+    let out: Vec<AttrElem> = Vec.with_capacity(attrs.corner_attrs.len())
+    for a in attrs.corner_attrs {
+        out.push(a.default)
+    }
+    return out
+}
+
+pub fn MeshAttrs.lerp_corner(attrs: MeshAttrs, a: [AttrElem], b: [AttrElem], t: f32) -> Vec<AttrElem> {
+    let out: Vec<AttrElem> = Vec.with_capacity(attrs.corner_attrs.len())
+    let k: u64 = 0u64
+    while k < attrs.corner_attrs.len() {
+        let layer = attrs.corner_attrs[k]
+        let va: AttrElem = if k < a.len() {
+            a[k]
+        } else {
+            layer.default
+        }
+        let vb: AttrElem = if k < b.len() {
+            b[k]
+        } else {
+            va
+        }
+        out.push(AttrElem.lerp(va, vb, t, layer.name == "custom_normal"))
+        k = k + 1u64
+    }
+    return out
+}
+
+pub fn MeshAttrs.bary_corner(attrs: MeshAttrs, items: [([AttrElem], f32)]) -> Vec<AttrElem> {
+    let out: Vec<AttrElem> = Vec.with_capacity(attrs.corner_attrs.len())
+    let k: u64 = 0u64
+    while k < attrs.corner_attrs.len() {
+        let layer = attrs.corner_attrs[k]
+        let pairs: Vec<(AttrElem, f32)> = Vec.with_capacity(items.len())
+        for it in items {
+            let row = it.0
+            let w: f32 = it.1
+            let v: AttrElem = if k < row.len() {
+                row[k]
+            } else {
+                layer.default
+            }
+            pairs.push((v, w))
+        }
+        let val: AttrElem = AttrElem.bary(pairs, layer.name == "custom_normal") ?? layer.default
+        out.push(val)
+        k = k + 1u64
+    }
+    return out
+}
+
+pub fn MeshAttrs.tangent_corner(
+    attrs: MeshAttrs,
+    b: [AttrElem],
+    a: [AttrElem],
+    d: [AttrElem],
+    w1: f32,
+    w2: f32,
+) -> Vec<AttrElem> {
+    let out: Vec<AttrElem> = Vec.with_capacity(attrs.corner_attrs.len())
+    let k: u64 = 0u64
+    while k < attrs.corner_attrs.len() {
+        let layer = attrs.corner_attrs[k]
+        let vb: AttrElem = if k < b.len() {
+            b[k]
+        } else {
+            layer.default
+        }
+        let va: AttrElem = if k < a.len() {
+            a[k]
+        } else {
+            vb
+        }
+        let vd: AttrElem = if k < d.len() {
+            d[k]
+        } else {
+            vb
+        }
+        out.push(AttrElem.tangent_step(vb, va, vd, w1, w2, layer.name == "custom_normal"))
+        k = k + 1u64
+    }
+    return out
+}
+
+pub fn MeshAttrs.clear_faces(mut attrs: MeshAttrs) {
+    for attr in mut attrs.face_attrs {
+        attr.values.clear()
+    }
+    for attr in mut attrs.corner_attrs {
+        attr.values.clear()
+    }
+}
+
+pub fn MeshAttrs.push_face(mut attrs: MeshAttrs, face_vals: [AttrElem], corner_vals: [Vec<AttrElem>]) {
+    let k: u64 = 0u64
+    while k < attrs.face_attrs.len() {
+        let v: AttrElem = if k < face_vals.len() {
+            face_vals[k]
+        } else {
+            AttrElem.Float(0.0f32)
+        }
+        attrs.face_attrs[k].values.push(v)
+        k = k + 1u64
+    }
+    let ck: u64 = 0u64
+    while ck < attrs.corner_attrs.len() {
+        let def: AttrElem = attrs.corner_attrs[ck].default
+        let row: Vec<AttrElem> = Vec.with_capacity(corner_vals.len())
+        for c in corner_vals {
+            let v: AttrElem = if ck < c.len() {
+                c[ck]
+            } else {
+                def
+            }
+            row.push(v)
+        }
+        attrs.corner_attrs[ck].values.push(row)
+        ck = ck + 1u64
+    }
+}
+
+pub fn MeshAttrs.reverse_face_corners(mut attrs: MeshAttrs, fi: u64) {
+    for attr in mut attrs.corner_attrs {
+        if fi < attr.values.len() {
+            attr.values[fi].reverse()
+        }
+    }
+}

@@ -1,0 +1,3080 @@
+namespace ba_fluid_gpu.mesh_ops
+
+// CPU fluid-mesh geometry, ballistic droplet expansion, and whitewater/foam
+// reconciliation. All normal and sphere-template arithmetic matches the Rust
+// reference exactly (bit-for-bit), including the 42-vertex / 80-triangle
+// closed watertight subdivided icosahedron.
+
+pub const BALLISTIC_SPHERE_VERTICES: u64 = 42u64
+pub const BALLISTIC_SPHERE_TRIANGLES: u64 = 80u64
+pub const BALLISTIC_SPHERE_INDICES: u64 = 240u64
+
+priv const PI_F64: f64 = 3.141592653589793f64
+priv const MIN_POSITIVE_F32: f32 = 1.1754943508222875e-38f32
+
+// ---------------------------------------------------------------------------
+// Low-level f32/f64 helpers matching glam arithmetic order
+// ---------------------------------------------------------------------------
+
+priv fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn v3_mul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+priv fn v3_neg(a: [f32; 3]) -> [f32; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+priv fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] * b[0]) + (a[1] * b[1])) + (a[2] * b[2])
+}
+
+priv fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - b[1] * a[2],
+        a[2] * b[0] - b[2] * a[0],
+        a[0] * b[1] - b[0] * a[1],
+    ]
+}
+
+priv fn v3_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(v3_dot(a, a))
+}
+
+priv fn v3_normalize(a: [f32; 3]) -> [f32; 3] {
+    let inv = 1.0f32 / v3_len(a)
+    [a[0] * inv, a[1] * inv, a[2] * inv]
+}
+
+priv fn v3_max_element(a: [f32; 3]) -> f32 {
+    std.f32.max(a[0], std.f32.max(a[1], a[2]))
+}
+
+priv fn d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] * b[0]) + (a[1] * b[1])) + (a[2] * b[2])
+}
+
+priv fn d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - b[1] * a[2],
+        a[2] * b[0] - b[2] * a[0],
+        a[0] * b[1] - b[0] * a[1],
+    ]
+}
+
+priv fn d3_to_f32(a: [f64; 3]) -> [f32; 3] {
+    [a[0].to_f32(), a[1].to_f32(), a[2].to_f32()]
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn compare_tri3(a: [u32; 3], b: [u32; 3]) -> Ordering {
+    let c0 = cmp_u32(a[0], b[0])
+    if c0 != std.Ordering.Equal {
+        return c0
+    }
+    let c1 = cmp_u32(a[1], b[1])
+    if c1 != std.Ordering.Equal {
+        return c1
+    }
+    cmp_u32(a[2], b[2])
+}
+
+// ---------------------------------------------------------------------------
+// 42-vertex / 80-triangle closed watertight icosphere template
+// ---------------------------------------------------------------------------
+
+priv struct SphereTemplate {
+    pub normals: Vec<[f32; 3]>
+    pub indices: Vec<u32>
+    pub unit_volume: f64
+}
+
+/// Build the exact subdivided-icosahedron template used for ballistic spheres.
+priv fn sphere_template() -> SphereTemplate {
+    let t = (1.0f32 + std.f32.sqrt(5.0f32)) * 0.5f32
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(42u64)
+    let signs_a: [f32; 2] = [-1.0f32, 1.0f32]
+    let signs_b: [f32; 2] = [-t, t]
+    for a in signs_a {
+        for b in signs_b {
+            normals.push(v3_normalize([0.0f32, a, b]))
+            normals.push(v3_normalize([b, 0.0f32, a]))
+            normals.push(v3_normalize([a, b, 0.0f32]))
+        }
+    }
+    let mid = [[0u32; 12]; 12]
+    let i = 0u64
+    while i < 12u64 {
+        let j = 0u64
+        while j < i {
+            let ni = normals[i]
+            let nj = normals[j]
+            if v3_dot(ni, nj) > 0.0f32 {
+                mid[i][j] = normals.len().to_u32()
+                normals.push(v3_normalize(v3_add(ni, nj)))
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(240u64)
+    let unit_volume = 0.0f64
+    i = 0u64
+    while i < 12u64 {
+        let j = 0u64
+        while j < i {
+            let k = 0u64
+            while k < j {
+                let a = mid[i][j]
+                let b = mid[j][k]
+                let c = mid[i][k]
+                if a != 0u32 && b != 0u32 && c != 0u32 {
+                    let tris: [[u32; 3]; 4] = [
+                        [i.to_u32(), a, c],
+                        [j.to_u32(), b, a],
+                        [k.to_u32(), c, b],
+                        [a, b, c],
+                    ]
+                    for tri in tris {
+                        let p = tri[0].to_u64()
+                        let q = tri[1].to_u64()
+                        let r = tri[2].to_u64()
+                        let volume = v3_dot(normals[p], v3_cross(normals[q], normals[r])) / 6.0f32
+                        unit_volume += std.f32.abs(volume).to_f64()
+                        if volume > 0.0f32 {
+                            indices.push(tri[0])
+                            indices.push(tri[1])
+                            indices.push(tri[2])
+                        } else {
+                            indices.push(tri[0])
+                            indices.push(tri[2])
+                            indices.push(tri[1])
+                        }
+                    }
+                }
+                k += 1u64
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    SphereTemplate { normals, indices, unit_volume }
+}
+
+/// Unit normals of the closed 42-vertex icosphere.
+pub fn ballistic_sphere_unit_normals() -> Vec<[f32; 3]> {
+    sphere_template().normals
+}
+
+/// Closed 240-index triangle list of the 42-vertex icosphere.
+pub fn ballistic_sphere_indices() -> Vec<u32> {
+    sphere_template().indices
+}
+
+/// Volume of the unit-radius subdivided icosahedron.
+pub fn ballistic_sphere_unit_volume() -> f64 {
+    sphere_template().unit_volume
+}
+
+/// Scale factor converting a 42v/80t subdivided-icosahedron circumradius into
+/// the radius of a mathematically smooth sphere with the exact same volume.
+pub fn ballistic_sphere_true_radius_scale() -> f32 {
+    let shell = sphere_template()
+    let smooth_unit = (4.0f64 / 3.0f64) * PI_F64
+    std.f64.cbrt(shell.unit_volume / smooth_unit).to_f32()
+}
+
+/// Volume-preserving smooth analytic radius of a parametric ballistic sphere.
+pub fn true_radius(s: ba_fluid_gpu.BallisticSphere) -> f32 {
+    let shell = sphere_template()
+    let smooth_unit = (4.0f64 / 3.0f64) * PI_F64
+    let scale = std.f64.cbrt(shell.unit_volume / smooth_unit).to_f32()
+    s.radius * scale
+}
+
+pub fn BallisticSphere.true_radius(s: ba_fluid_gpu.BallisticSphere) -> f32 {
+    true_radius(s)
+}
+
+/// Shared closed watertight unit sphere mesh for instanced smooth rendering.
+pub fn shared_unit_sphere_mesh() -> ba_fluid_gpu.FluidMesh {
+    let shell = sphere_template()
+    let positions = shell.normals.clone()
+    let normals = shell.normals.clone()
+    let velocities = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    ba_fluid_gpu.FluidMesh {
+        positions,
+        normals,
+        velocities,
+        indices: shell.indices,
+        active_cells: 0u32,
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: 0.0f64,
+    }
+}
+
+pub fn unit_sphere_mesh() -> ba_fluid_gpu.FluidMesh {
+    shared_unit_sphere_mesh()
+}
+
+// ---------------------------------------------------------------------------
+// Normals (bit-exact with mesher.rs compute_normals_with_fallback)
+// ---------------------------------------------------------------------------
+
+/// Area-weighted smooth normals from triangle geometry, assigning fallback
+/// [0, 0, 1] to isolated or degenerate vertices.
+pub fn compute_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32; 3]> {
+    compute_normals_inner(positions, indices, [0.0f32, 0.0f32, 1.0f32])
+}
+
+/// Area-weighted smooth normals with explicit fallback for isolated or
+/// degenerate vertices.
+pub fn compute_normals_with_fallback(
+    positions: [[f32; 3]],
+    indices: [u32],
+    fallback: [f32; 3],
+) -> Vec<[f32; 3]> {
+    compute_normals_inner(positions, indices, fallback)
+}
+
+priv fn compute_normals_inner(
+    positions: [[f32; 3]],
+    indices: [u32],
+    fallback: [f32; 3],
+) -> Vec<[f32; 3]> {
+    let normals = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    let tri_count = indices.len() / 3u64
+    let t = 0u64
+    while t < tri_count {
+        let a = indices[t * 3u64].to_u64()
+        let b = indices[t * 3u64 + 1u64].to_u64()
+        let c = indices[t * 3u64 + 2u64].to_u64()
+        if a < positions.len() && b < positions.len() && c < positions.len() {
+            let pa = positions[a]
+            let pb = positions[b]
+            let pc = positions[c]
+            let face = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+            normals[a] = [normals[a][0] + face[0], normals[a][1] + face[1], normals[a][2] + face[2]]
+            normals[b] = [normals[b][0] + face[0], normals[b][1] + face[1], normals[b][2] + face[2]]
+            normals[c] = [normals[c][0] + face[0], normals[c][1] + face[1], normals[c][2] + face[2]]
+        }
+        t += 1u64
+    }
+    let i = 0u64
+    while i < normals.len() {
+        let n = normals[i]
+        let length = std.f32.sqrt(((n[0] * n[0]) + (n[1] * n[1])) + (n[2] * n[2]))
+        if length > 1.0e-20f32 && std.f32.is_finite(length) {
+            normals[i] = [n[0] / length, n[1] / length, n[2] / length]
+        } else {
+            normals[i] = fallback
+        }
+        i += 1u64
+    }
+    normals
+}
+
+priv fn fluid_recompute_normals(mut mesh: ba_fluid_gpu.FluidMesh) {
+    let n = compute_normals(mesh.positions.view_of(), mesh.indices.view_of())
+    mesh.normals = n
+}
+
+pub fn recompute_normals(mut mesh: ba_fluid_gpu.FluidMesh) {
+    fluid_recompute_normals(mut mesh)
+}
+
+priv fn fluid_recompute_normals_for(mut mesh: ba_fluid_gpu.FluidMesh, transform: ba_fluid_gpu.transform.DomainTransform) {
+    let fallback = if transform.is_identity() {
+        [0.0f32, 0.0f32, 1.0f32]
+    } else {
+        transform.dir_local_to_world([0.0f32, 0.0f32, 1.0f32])
+    }
+    let n = compute_normals_inner(mesh.positions.view_of(), mesh.indices.view_of(), fallback)
+    mesh.normals = n
+}
+
+pub fn recompute_normals_for(mut mesh: ba_fluid_gpu.FluidMesh, transform: ba_fluid_gpu.transform.DomainTransform) {
+    fluid_recompute_normals_for(mut mesh, transform)
+}
+
+priv fn fluid_recompute_normals_for_transform(mut mesh: ba_fluid_gpu.FluidMesh, transform: ba_fluid_gpu.transform.DomainTransform) {
+    recompute_normals_for(mut mesh, transform)
+}
+
+pub fn recompute_normals_for_transform(mut mesh: ba_fluid_gpu.FluidMesh, transform: ba_fluid_gpu.transform.DomainTransform) {
+    fluid_recompute_normals_for_transform(mut mesh, transform)
+}
+
+// ---------------------------------------------------------------------------
+// Welding, Taubin smoothing, volumes, bounds, transforms
+// ---------------------------------------------------------------------------
+
+priv fn quantized_axis(value: f32, inv_quantum: f64) -> i64 {
+    let scaled = value.to_f64() * inv_quantum
+    if std.f64.is_finite(scaled) {
+        ba_fluid_gpu.clamp_f64(std.f64.round(scaled), -9.0e15f64, 9.0e15f64).to_i64()
+    } else {
+        0i64
+    }
+}
+
+priv fn quantized_key(p: [f32; 3], inv_quantum: f64) -> (i64, i64, i64) {
+    (quantized_axis(p[0], inv_quantum), quantized_axis(p[1], inv_quantum), quantized_axis(p[2], inv_quantum))
+}
+
+priv struct WeldTable {
+    pub mask: u64
+    pub key_x: Vec<i64>
+    pub key_y: Vec<i64>
+    pub key_z: Vec<i64>
+    pub slots: Vec<u32>
+    pub filled: u64
+}
+
+priv fn weld_table_new(capacity: u64) -> WeldTable {
+    let want = capacity * 2u64
+    let base = if want < 16u64 { 16u64 } else { want }
+    let size = 1u64
+    while size < base {
+        size = size << 1u64
+    }
+    WeldTable {
+        mask: size - 1u64,
+        key_x: Vec.filled<i64>(size, 0i64),
+        key_y: Vec.filled<i64>(size, 0i64),
+        key_z: Vec.filled<i64>(size, 0i64),
+        slots: Vec.filled<u32>(size, 4294967295u32),
+        filled: 0u64,
+    }
+}
+
+priv fn weld_hash(kx: i64, ky: i64, kz: i64) -> u64 {
+    let prime = 0x517cc1b727220a95u64
+    let mixed0 = std.u64.wrapping_mul(std.i64.cast_unsigned(kx), prime)
+    let mixed1 = std.u64.wrapping_mul(mixed0 ^ std.i64.cast_unsigned(ky), prime)
+    let mixed2 = std.u64.wrapping_mul(mixed1 ^ std.i64.cast_unsigned(kz), prime)
+    (mixed2 >> 32u64) ^ mixed2
+}
+
+priv fn weld_table_grow(mut t: WeldTable) {
+    let old_size = t.key_x.len()
+    let size = old_size * 2u64
+    let new_x = Vec.filled<i64>(size, 0i64)
+    let new_y = Vec.filled<i64>(size, 0i64)
+    let new_z = Vec.filled<i64>(size, 0i64)
+    let new_slots = Vec.filled<u32>(size, 4294967295u32)
+    t.mask = size - 1u64
+    let i = 0u64
+    while i < old_size {
+        let slot = t.slots[i]
+        if slot != 4294967295u32 {
+            let kx = t.key_x[i]
+            let ky = t.key_y[i]
+            let kz = t.key_z[i]
+            let probe = weld_hash(kx, ky, kz) & t.mask
+            while new_slots[probe] != 4294967295u32 {
+                probe = (probe + 1u64) & t.mask
+            }
+            new_x[probe] = kx
+            new_y[probe] = ky
+            new_z[probe] = kz
+            new_slots[probe] = slot
+        }
+        i += 1u64
+    }
+    t.key_x = new_x
+    t.key_y = new_y
+    t.key_z = new_z
+    t.slots = new_slots
+}
+
+priv fn weld_slot_for(mut t: WeldTable, kx: i64, ky: i64, kz: i64) -> (u32, bool) {
+    if (t.filled + 1u64) * 2u64 > t.key_x.len() {
+        weld_table_grow(mut t)
+    }
+    let probe = weld_hash(kx, ky, kz) & t.mask
+    while true {
+        let slot = t.slots[probe]
+        if slot == 4294967295u32 {
+            let assigned = t.filled.to_u32()
+            t.key_x[probe] = kx
+            t.key_y[probe] = ky
+            t.key_z[probe] = kz
+            t.slots[probe] = assigned
+            t.filled += 1u64
+            return (assigned, true)
+        }
+        if t.key_x[probe] == kx && t.key_y[probe] == ky && t.key_z[probe] == kz {
+            return (slot, false)
+        }
+        probe = (probe + 1u64) & t.mask
+    }
+    (0u32, false)
+}
+
+priv fn fluid_weld_vertices(mut mesh: ba_fluid_gpu.FluidMesh) {
+    if mesh.positions.is_empty() {
+        mesh.normals.clear()
+        mesh.velocities.clear()
+        mesh.indices.clear()
+        return
+    }
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        let ax = 0u64
+        while ax < 3u64 {
+            lo[ax] = std.f32.min(lo[ax], p[ax])
+            hi[ax] = std.f32.max(hi[ax], p[ax])
+            ax += 1u64
+        }
+        pi += 1u64
+    }
+    let ex = hi[0] - lo[0]
+    let ey = hi[1] - lo[1]
+    let ez = hi[2] - lo[2]
+    let diagonal = std.f32.sqrt((ex * ex + ey * ey) + ez * ez)
+    let quantum = diagonal * 1.0e-6f32
+    if !std.f32.is_finite(quantum) || quantum < 1.0e-7f32 {
+        quantum = 1.0e-7f32
+    }
+    let inv_quantum = (1.0f32 / quantum).to_f64()
+
+    let source_count = mesh.positions.len()
+    let has_velocity = mesh.velocities.len() == source_count
+    let lattice = weld_table_new(source_count)
+    let remap = Vec.filled<u32>(source_count, 0u32)
+    let position_sums: Vec<[f64; 3]> = Vec.with_capacity<[f64; 3]>(source_count)
+    let velocity_sums: Vec<[f64; 3]> = Vec.with_capacity<[f64; 3]>(source_count)
+    let weights: Vec<u32> = Vec.with_capacity<u32>(source_count)
+
+    let i = 0u64
+    while i < source_count {
+        let p = mesh.positions[i]
+        let k = quantized_key(p, inv_quantum)
+        let (slot, inserted) = weld_slot_for(mut lattice, k.0, k.1, k.2)
+        if inserted {
+            position_sums.push([0.0f64, 0.0f64, 0.0f64])
+            velocity_sums.push([0.0f64, 0.0f64, 0.0f64])
+            weights.push(0u32)
+        }
+        remap[i] = slot
+        let target = slot.to_u64()
+        let ps = position_sums[target]
+        position_sums[target] = [ps[0] + p[0].to_f64(), ps[1] + p[1].to_f64(), ps[2] + p[2].to_f64()]
+        if has_velocity {
+            let v = mesh.velocities[i]
+            let vs = velocity_sums[target]
+            velocity_sums[target] = [vs[0] + v[0].to_f64(), vs[1] + v[1].to_f64(), vs[2] + v[2].to_f64()]
+        }
+        weights[target] = weights[target] + 1u32
+        i += 1u64
+    }
+
+    let welded = position_sums.len()
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(welded)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(welded)
+    let wi = 0u64
+    while wi < welded {
+        let weight = weights[wi]
+        let w = if weight == 0u32 { 1.0f64 } else { weight.to_f64() }
+        let ps = position_sums[wi]
+        positions.push([(ps[0] / w).to_f32(), (ps[1] / w).to_f32(), (ps[2] / w).to_f32()])
+        if has_velocity {
+            let vs = velocity_sums[wi]
+            velocities.push([(vs[0] / w).to_f32(), (vs[1] / w).to_f32(), (vs[2] / w).to_f32()])
+        } else {
+            velocities.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        wi += 1u64
+    }
+
+    let indices: Vec<u32> = Vec.with_capacity<u32>(mesh.indices.len())
+    let tri_count = mesh.indices.len() / 3u64
+    let t = 0u64
+    while t < tri_count {
+        let ia = mesh.indices[t * 3u64].to_u64()
+        let ib = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let ic = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if ia < remap.len() && ib < remap.len() && ic < remap.len() {
+            let a = remap[ia]
+            let b = remap[ib]
+            let c = remap[ic]
+            if a != b && b != c && a != c {
+                indices.push(a)
+                indices.push(b)
+                indices.push(c)
+            }
+        }
+        t += 1u64
+    }
+    mesh.positions = positions
+    mesh.velocities = velocities
+    mesh.normals = []
+    mesh.indices = indices
+}
+
+pub fn weld_vertices(mut mesh: ba_fluid_gpu.FluidMesh) {
+    fluid_weld_vertices(mut mesh)
+}
+
+pub fn weld(mut mesh: ba_fluid_gpu.FluidMesh) {
+    fluid_weld_vertices(mut mesh)
+}
+
+priv fn sanitize_factor(value: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(value) {
+        ba_fluid_gpu.clamp_f32(value, -1.5f32, 1.5f32)
+    } else {
+        fallback
+    }
+}
+
+priv fn mesh_adjacency(mesh: ba_fluid_gpu.FluidMesh) -> Vec<Vec<u32>> {
+    let adjacency: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(mesh.positions.len())
+    let i = 0u64
+    while i < mesh.positions.len() {
+        adjacency.push(Vec.new<u32>())
+        i += 1u64
+    }
+    let tri_count = mesh.indices.len() / 3u64
+    let t = 0u64
+    while t < tri_count {
+        let a = mesh.indices[t * 3u64]
+        let b = mesh.indices[t * 3u64 + 1u64]
+        let c = mesh.indices[t * 3u64 + 2u64]
+        mesh_adj_edge(mut adjacency, a, b)
+        mesh_adj_edge(mut adjacency, b, c)
+        mesh_adj_edge(mut adjacency, c, a)
+        t += 1u64
+    }
+    adjacency
+}
+
+priv fn mesh_adj_edge(mut adjacency: Vec<Vec<u32>>, a: u32, b: u32) {
+    if a == b {
+        return
+    }
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai < adjacency.len() {
+        let found = false
+        let k = 0u64
+        while k < adjacency[ai].len() {
+            if adjacency[ai][k] == b { found = true }
+            k += 1u64
+        }
+        if !found { adjacency[ai].push(b) }
+    }
+    if bi < adjacency.len() {
+        let found = false
+        let k = 0u64
+        while k < adjacency[bi].len() {
+            if adjacency[bi][k] == a { found = true }
+            k += 1u64
+        }
+        if !found { adjacency[bi].push(a) }
+    }
+}
+
+priv fn laplacian_step(
+    source: [[f32; 3]],
+    adjacency: Vec<Vec<u32>>,
+    factor: f32,
+    mut target: Vec<[f32; 3]>,
+) {
+    target.clear()
+    let f64_factor = factor.to_f64()
+    let i = 0u64
+    while i < source.len() {
+        let p = source[i]
+        let target_p = p
+        if i < adjacency.len() && adjacency[i].len() > 0 {
+            let sum = [0.0f64, 0.0f64, 0.0f64]
+            let used = 0u32
+            let neighbours = adjacency[i]
+            let j = 0u64
+            while j < neighbours.len() {
+                let ni = neighbours[j].to_u64()
+                if ni < source.len() {
+                    let q = source[ni]
+                    sum[0] = sum[0] + q[0].to_f64()
+                    sum[1] = sum[1] + q[1].to_f64()
+                    sum[2] = sum[2] + q[2].to_f64()
+                    used = used + 1u32
+                }
+                j += 1u64
+            }
+            if used > 0u32 {
+                let inv = 1.0f64 / used.to_f64()
+                let px = p[0].to_f64()
+                let py = p[1].to_f64()
+                let pz = p[2].to_f64()
+                target_p = [
+                    (px + f64_factor * (sum[0] * inv - px)).to_f32(),
+                    (py + f64_factor * (sum[1] * inv - py)).to_f32(),
+                    (pz + f64_factor * (sum[2] * inv - pz)).to_f32(),
+                ]
+            }
+        }
+        target.push(target_p)
+        i += 1u64
+    }
+}
+
+pub fn smooth_indexed(mut mesh: ba_fluid_gpu.FluidMesh, iterations: u32) {
+    if iterations == 0u32 || mesh.is_empty() {
+        return
+    }
+    let sums = Vec.filled<[f32; 4]>(mesh.positions.len(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let it = 0u32
+    while it < iterations {
+        let factors: [f32; 2] = [0.5f32, -0.53f32]
+        for factor in factors {
+            let zi = 0u64
+            while zi < sums.len() {
+                sums[zi] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                zi += 1u64
+            }
+            let tri_count = mesh.indices.len() / 3u64
+            let t = 0u64
+            while t < tri_count {
+                let a = mesh.indices[t * 3u64].to_u64()
+                let b = mesh.indices[t * 3u64 + 1u64].to_u64()
+                let c = mesh.indices[t * 3u64 + 2u64].to_u64()
+                if a < sums.len() && b < sums.len() && c < sums.len() {
+                    let pb = mesh.positions[b]
+                    sums[a] = [sums[a][0] + pb[0], sums[a][1] + pb[1], sums[a][2] + pb[2], sums[a][3] + 1.0f32]
+                    let pc = mesh.positions[c]
+                    sums[b] = [sums[b][0] + pc[0], sums[b][1] + pc[1], sums[b][2] + pc[2], sums[b][3] + 1.0f32]
+                    let pa = mesh.positions[a]
+                    sums[c] = [sums[c][0] + pa[0], sums[c][1] + pa[1], sums[c][2] + pa[2], sums[c][3] + 1.0f32]
+                }
+                t += 1u64
+            }
+            let pi = 0u64
+            while pi < mesh.positions.len() && pi < sums.len() {
+                let p = mesh.positions[pi]
+                let v = sums[pi]
+                if v[3] > 0.0f32 {
+                    let rx = v[0] / v[3]
+                    let ry = v[1] / v[3]
+                    let rz = v[2] / v[3]
+                    let one_minus = 1.0f32 - factor
+                    mesh.positions[pi] = [
+                        p[0] * one_minus + rx * factor,
+                        p[1] * one_minus + ry * factor,
+                        p[2] * one_minus + rz * factor,
+                    ]
+                }
+                pi += 1u64
+            }
+        }
+        it += 1u32
+    }
+}
+
+priv fn fluid_taubin_smooth(mut mesh: ba_fluid_gpu.FluidMesh, iters: u32, lambda: f32, mu: f32) {
+    weld_vertices(mut mesh)
+    if mesh.positions.is_empty() {
+        mesh.normals.clear()
+        return
+    }
+    if iters == 0u32 || mesh.indices.is_empty() {
+        recompute_normals(mut mesh)
+        return
+    }
+    let lam = sanitize_factor(lambda, 0.5f32)
+    let muf = sanitize_factor(mu, -0.53f32)
+    let adjacency = mesh_adjacency(mesh)
+    let scratch: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let it = 0u32
+    while it < iters {
+        laplacian_step(mesh.positions.view_of(), adjacency, lam, mut scratch)
+        laplacian_step(scratch.view_of(), adjacency, muf, mut mesh.positions)
+        it += 1u32
+    }
+    recompute_normals(mut mesh)
+}
+
+pub fn taubin_smooth(mut mesh: ba_fluid_gpu.FluidMesh, iters: u32, lambda: f32, mu: f32) {
+    fluid_taubin_smooth(mut mesh, iters, lambda, mu)
+}
+
+pub fn open_boundary_stats(mesh: ba_fluid_gpu.FluidMesh) -> (u64, u64) {
+    let edge_lookup = Map.new<u64, u64>()
+    let edge_uv: Vec<[u32; 2]> = []
+    let edge_counts: Vec<u32> = []
+    let tri_count = mesh.indices.len() / 3u64
+    let t = 0u64
+    while t < tri_count {
+        let a = mesh.indices[t * 3u64]
+        let b = mesh.indices[t * 3u64 + 1u64]
+        let c = mesh.indices[t * 3u64 + 2u64]
+        let edges: [[u32; 2]; 3] = [[a, b], [b, c], [c, a]]
+        for e in edges {
+            let u = e[0]
+            let v = e[1]
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            if edge_lookup.lookup(key) is .Some(idx) {
+                let j = idx
+                edge_counts[j] = edge_counts[j] + 1u32
+            } else {
+                let j = edge_counts.len()
+                edge_lookup.insert(key, j)
+                edge_uv.push([u, v])
+                edge_counts.push(1u32)
+            }
+        }
+        t += 1u64
+    }
+    let open: Vec<[u32; 2]> = []
+    let oi = 0u64
+    while oi < edge_uv.len() {
+        if edge_counts[oi] == 1u32 {
+            open.push(edge_uv[oi])
+        }
+        oi += 1u64
+    }
+    if open.is_empty() {
+        return (0u64, 0u64)
+    }
+    let adj_lookup = Map.new<u32, u64>()
+    let adj_nodes: Vec<u32> = []
+    let adj: Vec<Vec<u32>> = []
+    let ei = 0u64
+    while ei < open.len() {
+        let u = open[ei][0]
+        let v = open[ei][1]
+        open_adj_add(mut adj_lookup, mut adj_nodes, mut adj, u, v)
+        open_adj_add(mut adj_lookup, mut adj_nodes, mut adj, v, u)
+        ei += 1u64
+    }
+    let visited = Set.new<u32>()
+    let loops = 0u64
+    let ni = 0u64
+    while ni < adj_nodes.len() {
+        let start = adj_nodes[ni]
+        if !visited.contains(start) {
+            loops += 1u64
+            let stack: Vec<u32> = []
+            stack.push(start)
+            while !stack.is_empty() {
+                let node = stack.pop() ?? 0u32
+                if visited.contains(node) {
+                    continue
+                }
+                let _ = visited.insert(node)
+                if adj_lookup.lookup(node) is .Some(ai) {
+                    let list = adj[ai]
+                    let j = 0u64
+                    while j < list.len() {
+                        let nb = list[j]
+                        if !visited.contains(nb) {
+                            stack.push(nb)
+                        }
+                        j += 1u64
+                    }
+                }
+            }
+        }
+        ni += 1u64
+    }
+    (open.len(), loops)
+}
+
+priv fn open_adj_add(
+    mut lookup: Map<u32, u64>,
+    mut nodes: Vec<u32>,
+    mut adj: Vec<Vec<u32>>,
+    src_node: u32,
+    dst_node: u32,
+) {
+    if lookup.lookup(src_node) is .Some(idx) {
+        adj[idx].push(dst_node)
+    } else {
+        let idx = adjacency_len(adj)
+        lookup.insert(src_node, idx)
+        nodes.push(src_node)
+        let list: Vec<u32> = []
+        list.push(dst_node)
+        adj.push(list)
+    }
+}
+
+priv fn adjacency_len(adj: Vec<Vec<u32>>) -> u64 {
+    adj.len()
+}
+
+priv fn fluid_signed_volume(mesh: ba_fluid_gpu.FluidMesh) -> f64 {
+    let vol6 = 0.0f64
+    let tri_count = mesh.indices.len() / 3u64
+    let t = 0u64
+    while t < tri_count {
+        let ia = mesh.indices[t * 3u64].to_u64()
+        let ib = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let ic = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if ia < mesh.positions.len() && ib < mesh.positions.len() && ic < mesh.positions.len() {
+            let a = mesh.positions[ia]
+            let b = mesh.positions[ib]
+            let c = mesh.positions[ic]
+            let ax = a[0].to_f64()
+            let ay = a[1].to_f64()
+            let az = a[2].to_f64()
+            let bx = b[0].to_f64()
+            let by = b[1].to_f64()
+            let bz = b[2].to_f64()
+            let cx = c[0].to_f64()
+            let cy = c[1].to_f64()
+            let cz = c[2].to_f64()
+            let crx = by * cz - bz * cy
+            let cry = bz * cx - bx * cz
+            let crz = bx * cy - by * cx
+            vol6 += ax * crx + ay * cry + az * crz
+        }
+        t += 1u64
+    }
+    vol6 / 6.0f64
+}
+
+pub fn signed_volume(mesh: ba_fluid_gpu.FluidMesh) -> f64 {
+    fluid_signed_volume(mesh)
+}
+
+priv fn fluid_bounds(mesh: ba_fluid_gpu.FluidMesh) -> ([f32; 3], [f32; 3]) {
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let i = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        let ax = 0u64
+        while ax < 3u64 {
+            lo[ax] = std.f32.min(lo[ax], p[ax])
+            hi[ax] = std.f32.max(hi[ax], p[ax])
+            ax += 1u64
+        }
+        i += 1u64
+    }
+    (lo, hi)
+}
+
+pub fn bounds(mesh: ba_fluid_gpu.FluidMesh) -> ([f32; 3], [f32; 3]) {
+    fluid_bounds(mesh)
+}
+
+pub fn extracted_bounds(e: ba_fluid_gpu.ExtractedFluidMesh) -> ([f32; 3], [f32; 3]) {
+    let (lo, hi) = fluid_bounds(e.mesh)
+    let out_lo = lo
+    let out_hi = hi
+    let i = 0u64
+    while i < e.spheres.len() {
+        let s = e.spheres[i]
+        let ax = 0u64
+        while ax < 3u64 {
+            out_lo[ax] = std.f32.min(out_lo[ax], s.centre[ax] - s.radius)
+            out_hi[ax] = std.f32.max(out_hi[ax], s.centre[ax] + s.radius)
+            ax += 1u64
+        }
+        i += 1u64
+    }
+    (out_lo, out_hi)
+}
+
+priv fn fluid_transform_in_place(mut mesh: ba_fluid_gpu.FluidMesh, transform: ba_fluid_gpu.transform.DomainTransform) {
+    if transform.is_identity() {
+        return
+    }
+    let i = 0u64
+    while i < mesh.positions.len() {
+        mesh.positions[i] = transform.point_local_to_world(mesh.positions[i])
+        i += 1u64
+    }
+    let ni = 0u64
+    while ni < mesh.normals.len() {
+        mesh.normals[ni] = transform.dir_local_to_world(mesh.normals[ni])
+        ni += 1u64
+    }
+    let vi = 0u64
+    while vi < mesh.velocities.len() {
+        mesh.velocities[vi] = transform.dir_local_to_world(mesh.velocities[vi])
+        vi += 1u64
+    }
+}
+
+pub fn transform_in_place(mut mesh: ba_fluid_gpu.FluidMesh, transform: ba_fluid_gpu.transform.DomainTransform) {
+    fluid_transform_in_place(mut mesh, transform)
+}
+
+pub fn transform_mesh(mesh: ba_fluid_gpu.FluidMesh, transform: ba_fluid_gpu.transform.DomainTransform) -> ba_fluid_gpu.FluidMesh {
+    let out_mesh = mesh.clone()
+    transform_in_place(mut out_mesh, transform)
+    out_mesh
+}
+
+// ---------------------------------------------------------------------------
+// Interior cavity culling
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CavityHalfEdge {
+    pub key: u64
+    pub dir: u8
+}
+
+priv fn cavity_find(mut parent: Vec<u32>, x_in: u32) -> u32 {
+    let x = x_in
+    while parent[x.to_u64()] != x {
+        let px = parent[x.to_u64()]
+        let gp = parent[px.to_u64()]
+        parent[x.to_u64()] = gp
+        x = gp
+    }
+    x
+}
+
+priv fn cavity_union(mut parent: Vec<u32>, mut rank: Vec<u8>, a: u32, b: u32) {
+    let ra0 = cavity_find(mut parent, a)
+    let rb0 = cavity_find(mut parent, b)
+    if ra0 == rb0 {
+        return
+    }
+    let ra = ra0
+    let rb = rb0
+    if rank[ra.to_u64()] < rank[rb.to_u64()] {
+        let tmp = ra
+        ra = rb
+        rb = tmp
+    }
+    parent[rb.to_u64()] = ra
+    if rank[ra.to_u64()] == rank[rb.to_u64()] {
+        rank[ra.to_u64()] = rank[ra.to_u64()] + 1u8
+    }
+}
+
+priv fn cavity_push_half_edge(mut edges: Vec<CavityHalfEdge>, u: u32, v: u32) {
+    if u < v {
+        let key = (u.to_u64() << 32u64) | v.to_u64()
+        edges.push(CavityHalfEdge { key, dir: 0u8 })
+    } else {
+        let key = (v.to_u64() << 32u64) | u.to_u64()
+        edges.push(CavityHalfEdge { key, dir: 1u8 })
+    }
+}
+
+/// Remove closed, consistently oriented, edge-manifold connected components
+/// with strictly negative signed volume (inward-facing interior air cavities),
+/// returning the number of culled components.
+///
+/// Every surviving vertex position, normal, velocity, and triangle winding is
+/// left bit-for-bit untouched in its original relative order. Open shells,
+/// non-manifold components, and positive/zero-volume components are preserved.
+pub fn cull_interior_cavities(mut mesh: ba_fluid_gpu.FluidMesh) -> u64 {
+    let n = mesh.positions.len()
+    if n == 0u64 || mesh.indices.is_empty() || mesh.indices.len() % 3u64 != 0u64 {
+        return 0u64
+    }
+    if n > 4294967295u64 {
+        return 0u64
+    }
+    let tri_total = mesh.indices.len() / 3u64
+    let check_t = 0u64
+    while check_t < tri_total {
+        let base = check_t * 3u64
+        if mesh.indices[base].to_u64() >= n
+            || mesh.indices[base + 1u64].to_u64() >= n
+            || mesh.indices[base + 2u64].to_u64() >= n
+        {
+            return 0u64
+        }
+        check_t += 1u64
+    }
+
+    let parent: Vec<u32> = Vec.with_capacity<u32>(n)
+    let rank: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let pi = 0u64
+    while pi < n {
+        parent.push(pi.to_u32())
+        pi += 1u64
+    }
+    let ut = 0u64
+    while ut < tri_total {
+        let base = ut * 3u64
+        let a = mesh.indices[base]
+        let b = mesh.indices[base + 1u64]
+        let c = mesh.indices[base + 2u64]
+        cavity_union(mut parent, mut rank, a, b)
+        cavity_union(mut parent, mut rank, b, c)
+        ut += 1u64
+    }
+
+    let root_to_comp: Vec<u32> = Vec.filled<u32>(n, 4294967295u32)
+    let vert_comp: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let num_comps = 0u64
+    let v = 0u64
+    while v < n {
+        let r = cavity_find(mut parent, v.to_u32()).to_u64()
+        let cid = root_to_comp[r]
+        if cid == 4294967295u32 {
+            let new_cid = num_comps.to_u32()
+            root_to_comp[r] = new_cid
+            num_comps += 1u64
+            vert_comp[v] = new_cid
+        } else {
+            vert_comp[v] = cid
+        }
+        v += 1u64
+    }
+
+    let tri_count: Vec<u32> = Vec.filled<u32>(num_comps, 0u32)
+    let origin: Vec<[f64; 3]> = Vec.filled<[f64; 3]>(num_comps, [0.0f64, 0.0f64, 0.0f64])
+    let vol6: Vec<f64> = Vec.filled<f64>(num_comps, 0.0f64)
+    let degenerate: Vec<bool> = Vec.filled<bool>(num_comps, false)
+    let t = 0u64
+    while t < tri_total {
+        let base = t * 3u64
+        let a = mesh.indices[base]
+        let b = mesh.indices[base + 1u64]
+        let c = mesh.indices[base + 2u64]
+        let cid = vert_comp[a.to_u64()].to_u64()
+        if a == b || b == c || c == a {
+            degenerate[cid] = true
+        }
+        let pa = mesh.positions[a.to_u64()]
+        let pa0 = pa[0].to_f64()
+        let pa1 = pa[1].to_f64()
+        let pa2 = pa[2].to_f64()
+        if tri_count[cid] == 0u32 {
+            origin[cid] = [pa0, pa1, pa2]
+        }
+        tri_count[cid] = tri_count[cid] + 1u32
+        let o = origin[cid]
+        let pb = mesh.positions[b.to_u64()]
+        let pc = mesh.positions[c.to_u64()]
+        let ax = pa0 - o[0]
+        let ay = pa1 - o[1]
+        let az = pa2 - o[2]
+        let bx = pb[0].to_f64() - o[0]
+        let by = pb[1].to_f64() - o[1]
+        let bz = pb[2].to_f64() - o[2]
+        let cx = pc[0].to_f64() - o[0]
+        let cy = pc[1].to_f64() - o[1]
+        let cz = pc[2].to_f64() - o[2]
+        vol6[cid] = vol6[cid]
+            + ax * (by * cz - bz * cy)
+            + ay * (bz * cx - bx * cz)
+            + az * (bx * cy - by * cx)
+        t += 1u64
+    }
+
+    let drop_comp: Vec<bool> = Vec.filled<bool>(num_comps, false)
+    let candidate_edges = 0u64
+    let cid_i = 0u64
+    while cid_i < num_comps {
+        if tri_count[cid_i] >= 4u32
+            && !degenerate[cid_i]
+            && std.f64.is_finite(vol6[cid_i])
+            && vol6[cid_i] < 0.0f64
+        {
+            drop_comp[cid_i] = true
+            candidate_edges = candidate_edges + tri_count[cid_i].to_u64() * 3u64
+        }
+        cid_i += 1u64
+    }
+    if candidate_edges == 0u64 {
+        return 0u64
+    }
+
+    // Verify closure and oriented 2-manifoldness only on negative-volume
+    // candidates so the exterior shell is never hashed or sorted.
+    let half_edges: Vec<CavityHalfEdge> = Vec.with_capacity<CavityHalfEdge>(candidate_edges)
+    let ht = 0u64
+    while ht < tri_total {
+        let base = ht * 3u64
+        let a = mesh.indices[base]
+        let b = mesh.indices[base + 1u64]
+        let c = mesh.indices[base + 2u64]
+        let cid = vert_comp[a.to_u64()].to_u64()
+        if drop_comp[cid] {
+            cavity_push_half_edge(mut half_edges, a, b)
+            cavity_push_half_edge(mut half_edges, b, c)
+            cavity_push_half_edge(mut half_edges, c, a)
+        }
+        ht += 1u64
+    }
+    half_edges.sort_by { (a: CavityHalfEdge, b: CavityHalfEdge) -> Ordering => cmp_u64(a.key, b.key) }
+    let he_len = half_edges.len()
+    let i = 0u64
+    while i < he_len {
+        let key = half_edges[i].key
+        let j = i + 1u64
+        while j < he_len && half_edges[j].key == key {
+            j += 1u64
+        }
+        if j - i != 2u64 || half_edges[i].dir == half_edges[i + 1u64].dir {
+            let lo = key >> 32u64
+            let cid = vert_comp[lo].to_u64()
+            drop_comp[cid] = false
+        }
+        i = j
+    }
+
+    let culled = 0u64
+    let cc = 0u64
+    while cc < num_comps {
+        if drop_comp[cc] {
+            culled += 1u64
+        }
+        cc += 1u64
+    }
+    if culled == 0u64 {
+        return 0u64
+    }
+
+    let remap: Vec<u32> = Vec.filled<u32>(n, 4294967295u32)
+    let new_n = 0u64
+    let has_normals = mesh.normals.len() == n
+    let has_velocities = mesh.velocities.len() == n
+    let rv = 0u64
+    while rv < n {
+        if !drop_comp[vert_comp[rv].to_u64()] {
+            remap[rv] = new_n.to_u32()
+            if new_n != rv {
+                mesh.positions[new_n] = mesh.positions[rv]
+                if has_normals {
+                    mesh.normals[new_n] = mesh.normals[rv]
+                }
+                if has_velocities {
+                    mesh.velocities[new_n] = mesh.velocities[rv]
+                }
+            }
+            new_n += 1u64
+        }
+        rv += 1u64
+    }
+    mesh.positions.truncate(new_n)
+    if has_normals {
+        mesh.normals.truncate(new_n)
+    }
+    if has_velocities {
+        mesh.velocities.truncate(new_n)
+    }
+
+    let write = 0u64
+    let wt = 0u64
+    while wt < tri_total {
+        let base = wt * 3u64
+        let a = mesh.indices[base]
+        if !drop_comp[vert_comp[a.to_u64()].to_u64()] {
+            let b = mesh.indices[base + 1u64]
+            let c = mesh.indices[base + 2u64]
+            mesh.indices[write] = remap[a.to_u64()]
+            mesh.indices[write + 1u64] = remap[b.to_u64()]
+            mesh.indices[write + 2u64] = remap[c.to_u64()]
+            write += 3u64
+        }
+        wt += 1u64
+    }
+    mesh.indices.truncate(write)
+    culled
+}
+
+// ---------------------------------------------------------------------------
+// Canonicalization (order-independent float accumulation)
+// ---------------------------------------------------------------------------
+
+priv fn mesh_order_cmp(mesh: ba_fluid_gpu.FluidMesh, ia: u64, ib: u64) -> Ordering {
+    let a = mesh.positions[ia]
+    let b = mesh.positions[ib]
+    let ax = 0u64
+    while ax < 3u64 {
+        let ab = std.f32.to_bits(a[ax])
+        let bb = std.f32.to_bits(b[ax])
+        if ab < bb { return std.Ordering.Less }
+        if ab > bb { return std.Ordering.Greater }
+        ax += 1u64
+    }
+    if ia < mesh.velocities.len() && ib < mesh.velocities.len() {
+        let va = mesh.velocities[ia]
+        let vb = mesh.velocities[ib]
+        let vx = 0u64
+        while vx < 3u64 {
+            let ab = std.f32.to_bits(va[vx])
+            let bb = std.f32.to_bits(vb[vx])
+            if ab < bb { return std.Ordering.Less }
+            if ab > bb { return std.Ordering.Greater }
+            vx += 1u64
+        }
+    }
+    std.Ordering.Equal
+}
+
+priv fn fluid_canonicalize(mut mesh: ba_fluid_gpu.FluidMesh, mut near: Vec<bool>) {
+    let n = mesh.positions.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    order.sort_by { (a: u64, b: u64) -> Ordering => mesh_order_cmp(mesh, a, b) }
+    let remap = Vec.filled<u32>(n, 0u32)
+    let new_i = 0u64
+    while new_i < order.len() {
+        remap[order[new_i]] = new_i.to_u32()
+        new_i += 1u64
+    }
+    let new_positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let new_velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let k = 0u64
+    while k < order.len() {
+        let old = order[k]
+        new_positions.push(mesh.positions[old])
+        if old < mesh.velocities.len() {
+            new_velocities.push(mesh.velocities[old])
+        } else {
+            new_velocities.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        k += 1u64
+    }
+    if !near.is_empty() {
+        let old_near = near.clone()
+        let j = 0u64
+        while j < near.len() && j < order.len() {
+            near[j] = old_near[order[j]]
+            j += 1u64
+        }
+    }
+    let tri_count = mesh.indices.len() / 3u64
+    let faces: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(tri_count)
+    let t = 0u64
+    while t < tri_count {
+        let a = mesh.indices[t * 3u64].to_u64()
+        let b = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let c = mesh.indices[t * 3u64 + 2u64].to_u64()
+        faces.push([remap[a], remap[b], remap[c]])
+        t += 1u64
+    }
+    faces.sort_by { (a: [u32; 3], b: [u32; 3]) -> Ordering => compare_tri3(a, b) }
+    let new_indices: Vec<u32> = Vec.with_capacity<u32>(mesh.indices.len())
+    let f = 0u64
+    while f < faces.len() {
+        new_indices.push(faces[f][0])
+        new_indices.push(faces[f][1])
+        new_indices.push(faces[f][2])
+        f += 1u64
+    }
+    mesh.positions = new_positions
+    mesh.velocities = new_velocities
+    mesh.indices = new_indices
+}
+
+pub fn canonicalize(mut mesh: ba_fluid_gpu.FluidMesh, mut near: Vec<bool>) {
+    fluid_canonicalize(mut mesh, mut near)
+}
+
+// ---------------------------------------------------------------------------
+// Cache optimization and QEM simplification via ba_fluid_gpu.meshopt
+// ---------------------------------------------------------------------------
+
+priv fn fluid_optimize_for_cache(mut mesh: ba_fluid_gpu.FluidMesh) -> Option<Vec<u32>> fails { ba_fluid_gpu.FluidError } {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return .None
+    }
+    let n = mesh.positions.len()
+    let m = mesh.indices.len()
+    let bad = m % 3u64 != 0u64 || mesh.normals.len() != n || mesh.velocities.len() != n || n > 4294967295u64
+    if !bad {
+        let i = 0u64
+        while i < m {
+            if mesh.indices[i].to_u64() >= n {
+                bad = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if bad {
+        fail ba_fluid_gpu.err_geom("mesh cache optimization requires valid parallel arrays and indices")
+    }
+    let cached = ba_fluid_gpu.meshopt.optimize_vertex_cache(mesh.indices.view_of(), n)
+    mesh.indices = cached
+    let (remap, next) = ba_fluid_gpu.meshopt.optimize_vertex_fetch_remap(mesh.indices.view_of(), n)
+    let i = 0u64
+    while i < remap.len() {
+        if remap[i] == 4294967295u32 {
+            if next > 4294967295u64 {
+                fail ba_fluid_gpu.err_geom("vertex remap exceeds u32")
+            }
+            remap[i] = next.to_u32()
+            next += 1u64
+        }
+        i += 1u64
+    }
+    let positions = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let normals = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let velocities = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let old = 0u64
+    while old < n {
+        let new_i = remap[old].to_u64()
+        positions[new_i] = mesh.positions[old]
+        normals[new_i] = mesh.normals[old]
+        velocities[new_i] = mesh.velocities[old]
+        old += 1u64
+    }
+    let idx = 0u64
+    while idx < mesh.indices.len() {
+        mesh.indices[idx] = remap[mesh.indices[idx].to_u64()]
+        idx += 1u64
+    }
+    mesh.positions = positions
+    mesh.normals = normals
+    mesh.velocities = velocities
+    .Some(remap)
+}
+
+pub fn optimize_for_cache(mut mesh: ba_fluid_gpu.FluidMesh) -> Option<Vec<u32>> fails { ba_fluid_gpu.FluidError } {
+    fluid_optimize_for_cache(mut mesh)?
+}
+
+priv fn fluid_simplify(mut mesh: ba_fluid_gpu.FluidMesh, target_error: f32) -> () fails { ba_fluid_gpu.FluidError } {
+    fluid_simplify_absolute(mut mesh, target_error)?
+}
+
+pub fn simplify(mut mesh: ba_fluid_gpu.FluidMesh, target_error: f32) -> () fails { ba_fluid_gpu.FluidError } {
+    fluid_simplify(mut mesh, target_error)?
+}
+
+priv fn fluid_simplify_absolute(mut mesh: ba_fluid_gpu.FluidMesh, target_error: f32) -> () fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(target_error) || target_error < 0.0f32 {
+        fail ba_fluid_gpu.err_config("mesh simplify target error must be finite and >= 0.0")
+    }
+    if target_error == 0.0f32 || mesh.is_empty() {
+        return
+    }
+    let n = mesh.positions.len()
+    let m = mesh.indices.len()
+    let bad = m % 3u64 != 0u64 || mesh.velocities.len() != n
+    if !bad {
+        let i = 0u64
+        while i < m {
+            if mesh.indices[i].to_u64() >= n {
+                bad = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if bad {
+        fail ba_fluid_gpu.err_geom("mesh simplification requires valid parallel arrays and indices")
+    }
+    let dst = ba_fluid_gpu.meshopt.simplify_mesh(mesh.positions.view_of(), mesh.indices.view_of(), target_error)
+    if dst.len() == m {
+        return
+    }
+    if dst.len() == 0u64 {
+        mesh.positions.clear()
+        mesh.normals.clear()
+        mesh.velocities.clear()
+        mesh.indices.clear()
+        return
+    }
+    let (remap, unique) = ba_fluid_gpu.meshopt.optimize_vertex_fetch_remap(dst.view_of(), n)
+    let positions = Vec.filled<[f32; 3]>(unique, [0.0f32, 0.0f32, 0.0f32])
+    let velocities = Vec.filled<[f32; 3]>(unique, [0.0f32, 0.0f32, 0.0f32])
+    let old = 0u64
+    while old < remap.len() {
+        let new_i = remap[old]
+        if new_i != 4294967295u32 {
+            let ni = new_i.to_u64()
+            positions[ni] = mesh.positions[old]
+            velocities[ni] = mesh.velocities[old]
+        }
+        old += 1u64
+    }
+    let idx = 0u64
+    while idx < dst.len() {
+        dst[idx] = remap[dst[idx].to_u64()]
+        idx += 1u64
+    }
+    mesh.positions = positions
+    mesh.velocities = velocities
+    mesh.indices = dst
+    recompute_normals(mut mesh)
+}
+
+pub fn simplify_absolute(mut mesh: ba_fluid_gpu.FluidMesh, target_error: f32) -> () fails { ba_fluid_gpu.FluidError } {
+    fluid_simplify_absolute(mut mesh, target_error)?
+}
+
+// ---------------------------------------------------------------------------
+// Ballistic sphere expansion / splitting
+// ---------------------------------------------------------------------------
+
+priv fn sphere_expansion_is_finite_with_dirs(
+    s: ba_fluid_gpu.BallisticSphere,
+    dirs: [[f32; 3]],
+) -> bool {
+    let c = s.centre
+    let small = std.f32.abs(c[0]) <= 1.0e37f32 && std.f32.abs(c[1]) <= 1.0e37f32
+        && std.f32.abs(c[2]) <= 1.0e37f32 && s.radius <= 1.0e37f32
+    if small {
+        return true
+    }
+    let i = 0u64
+    while i < dirs.len() {
+        let n = dirs[i]
+        let p0 = c[0] + n[0] * s.radius
+        let p1 = c[1] + n[1] * s.radius
+        let p2 = c[2] + n[2] * s.radius
+        if !std.f32.is_finite(p0) || !std.f32.is_finite(p1) || !std.f32.is_finite(p2) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn sphere_expansion_is_finite(
+    s: ba_fluid_gpu.BallisticSphere,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> bool {
+    let c = s.centre
+    if !std.f32.is_finite(c[0]) || !std.f32.is_finite(c[1]) || !std.f32.is_finite(c[2]) {
+        return false
+    }
+    if !std.f32.is_finite(s.radius) || s.radius < 0.0f32 {
+        return false
+    }
+    if std.f32.abs(c[0]) <= 1.0e37f32 && std.f32.abs(c[1]) <= 1.0e37f32
+        && std.f32.abs(c[2]) <= 1.0e37f32 && s.radius <= 1.0e37f32
+    {
+        return true
+    }
+    let shell = sphere_template()
+    let dirs = if transform.is_identity() {
+        shell.normals
+    } else {
+        let rotated: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(shell.normals.len())
+        let i = 0u64
+        while i < shell.normals.len() {
+            rotated.push(transform.dir_local_to_world(shell.normals[i]))
+            i += 1u64
+        }
+        rotated
+    }
+    sphere_expansion_is_finite_with_dirs(s, dirs.view_of())
+}
+
+pub fn append_ballistic_spheres(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    spheres: [ba_fluid_gpu.BallisticSphere],
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> () fails { ba_fluid_gpu.FluidError } {
+    if spheres.len() == 0u64 {
+        return
+    }
+    if mesh.normals.len() != mesh.positions.len() || mesh.velocities.len() != mesh.positions.len() {
+        fail ba_fluid_gpu.err_geom("ballistic spheres: mesh positions, normals and velocities must have equal length")
+    }
+    let si = 0u64
+    while si < spheres.len() {
+        let s = spheres[si]
+        let c = s.centre
+        let v = s.velocity
+        if !std.f32.is_finite(c[0]) || !std.f32.is_finite(c[1]) || !std.f32.is_finite(c[2])
+            || !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2])
+            || !std.f32.is_finite(s.radius) || s.radius < 0.0f32
+        {
+            fail ba_fluid_gpu.err_geom("ballistic spheres: sphere centre, velocity and radius must be finite and radius >= 0")
+        }
+        si += 1u64
+    }
+    let add_verts = std.u64.checked_mul(spheres.len(), BALLISTIC_SPHERE_VERTICES) catch {
+        _ => fail ba_fluid_gpu.err_geom("ballistic spheres: vertex count overflow")
+    }
+    let total_verts = std.u64.checked_add(mesh.positions.len(), add_verts) catch {
+        _ => fail ba_fluid_gpu.err_geom("ballistic spheres: vertex count overflow")
+    }
+    if total_verts > 4294967295u64 {
+        fail ba_fluid_gpu.err_geom("ballistic spheres: vertex count exceeds u32")
+    }
+    let add_idx = std.u64.checked_mul(spheres.len(), BALLISTIC_SPHERE_INDICES) catch {
+        _ => fail ba_fluid_gpu.err_geom("ballistic spheres: index count overflow")
+    }
+    let total_idx = std.u64.checked_add(mesh.indices.len(), add_idx) catch {
+        _ => fail ba_fluid_gpu.err_geom("ballistic spheres: index count overflow")
+    }
+    let _ = total_idx
+
+    let shell = sphere_template()
+    let dirs: Vec<[f32; 3]> = if transform.is_identity() {
+        shell.normals.clone()
+    } else {
+        let rotated: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(shell.normals.len())
+        let k = 0u64
+        while k < shell.normals.len() {
+            rotated.push(transform.dir_local_to_world(shell.normals[k]))
+            k += 1u64
+        }
+        rotated
+    }
+    for s in spheres {
+        if !sphere_expansion_is_finite_with_dirs(s, dirs.view_of()) {
+            fail ba_fluid_gpu.err_geom("ballistic sphere expands to non-finite vertex coordinates")
+        }
+    }
+    let offset = mesh.positions.len().to_u32()
+    for s in spheres {
+        let c = s.centre
+        let k = 0u64
+        while k < dirs.len() {
+            let n = dirs[k]
+            mesh.positions.push([c[0] + n[0] * s.radius, c[1] + n[1] * s.radius, c[2] + n[2] * s.radius])
+            mesh.normals.push(n)
+            mesh.velocities.push(s.velocity)
+            k += 1u64
+        }
+        let j = 0u64
+        while j < shell.indices.len() {
+            mesh.indices.push(offset + shell.indices[j])
+            j += 1u64
+        }
+        offset += BALLISTIC_SPHERE_VERTICES.to_u32()
+    }
+}
+
+pub fn append_ballistic_spheres_identity(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    spheres: [ba_fluid_gpu.BallisticSphere],
+) -> () fails { ba_fluid_gpu.FluidError } {
+    append_ballistic_spheres(mut mesh, spheres, ba_fluid_gpu.transform.DomainTransform.identity())?
+}
+
+pub fn append_spheres(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    spheres: [ba_fluid_gpu.BallisticSphere],
+) -> () fails { ba_fluid_gpu.FluidError } {
+    append_ballistic_spheres_identity(mut mesh, spheres)?
+}
+
+pub fn append_spheres_with_transform(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    spheres: [ba_fluid_gpu.BallisticSphere],
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> () fails { ba_fluid_gpu.FluidError } {
+    append_ballistic_spheres(mut mesh, spheres, transform)?
+}
+
+pub fn collect_ballistic_spheres(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    mut spheres: Vec<ba_fluid_gpu.BallisticSphere>,
+    max_vertices: u32,
+    max_triangles: u32,
+) -> Vec<ba_fluid_gpu.BallisticSphere> {
+    // Parametric ballistic droplets are not bounded by the Marching Cubes
+    // vertex/triangle buffer; keep every droplet instead of truncating.
+    let _ = mesh
+    let _ = max_vertices
+    let _ = max_triangles
+    spheres.clone()
+}
+
+pub fn collect_and_append(
+    move mesh: ba_fluid_gpu.FluidMesh,
+    mut spheres: Vec<ba_fluid_gpu.BallisticSphere>,
+    max_vertices: u32,
+    max_triangles: u32,
+) -> ba_fluid_gpu.FluidMesh fails { ba_fluid_gpu.FluidError } {
+    let kept = collect_ballistic_spheres(mut mesh, mut spheres, max_vertices, max_triangles)
+    append_ballistic_spheres_identity(mut mesh, kept.view_of())?
+    mesh
+}
+
+pub fn total_vertex_count(e: ba_fluid_gpu.ExtractedFluidMesh) -> Option<u64> {
+    if e.spheres.len() > 18446744073709551615u64 / BALLISTIC_SPHERE_VERTICES {
+        return .None
+    }
+    let balls = e.spheres.len() * BALLISTIC_SPHERE_VERTICES
+    if e.mesh.positions.len() > 18446744073709551615u64 - balls {
+        return .None
+    }
+    return .Some(balls + e.mesh.positions.len())
+}
+
+pub fn total_triangle_count(e: ba_fluid_gpu.ExtractedFluidMesh) -> Option<u64> {
+    if e.spheres.len() > 18446744073709551615u64 / BALLISTIC_SPHERE_TRIANGLES {
+        return .None
+    }
+    let balls = e.spheres.len() * BALLISTIC_SPHERE_TRIANGLES
+    if e.mesh.triangle_count() > 18446744073709551615u64 - balls {
+        return .None
+    }
+    return .Some(balls + e.mesh.triangle_count())
+}
+
+pub fn expand_into_mesh(
+    move e: ba_fluid_gpu.ExtractedFluidMesh,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> ba_fluid_gpu.FluidMesh fails { ba_fluid_gpu.FluidError } {
+    let spheres = e.spheres.clone()
+    let mesh = e.mesh.clone()
+    append_ballistic_spheres(mut mesh, spheres.view_of(), transform)?
+    mesh
+}
+
+pub fn into_mesh(
+    move e: ba_fluid_gpu.ExtractedFluidMesh,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> ba_fluid_gpu.FluidMesh fails { ba_fluid_gpu.FluidError } {
+    expand_into_mesh(move e, transform)?
+}
+
+pub fn expand(
+    move e: ba_fluid_gpu.ExtractedFluidMesh,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> ba_fluid_gpu.FluidMesh fails { ba_fluid_gpu.FluidError } {
+    expand_into_mesh(move e, transform)?
+}
+
+pub fn into_expanded(
+    move e: ba_fluid_gpu.ExtractedFluidMesh,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> ba_fluid_gpu.FluidMesh fails { ba_fluid_gpu.FluidError } {
+    expand_into_mesh(move e, transform)?
+}
+
+pub fn infer_trailing_sphere_transform(
+    mesh: ba_fluid_gpu.FluidMesh,
+) -> Option<ba_fluid_gpu.transform.DomainTransform> {
+    if mesh.positions.len() < BALLISTIC_SPHERE_VERTICES
+        || mesh.normals.len() != mesh.positions.len()
+        || mesh.indices.len() < BALLISTIC_SPHERE_INDICES
+    {
+        return .None
+    }
+    let shell = sphere_template()
+    let v_base = mesh.positions.len() - BALLISTIC_SPHERE_VERTICES
+    if v_base > 4294967295u64 {
+        return .None
+    }
+    let v_base_u32 = v_base.to_u32()
+    let ib = mesh.indices.len() - BALLISTIC_SPHERE_INDICES
+    let k = 0u64
+    while k < shell.indices.len() {
+        if shell.indices[k] > 4294967295u32 - v_base_u32 {
+            return .None
+        }
+        let expected = v_base_u32 + shell.indices[k]
+        if mesh.indices[ib + k] != expected {
+            return .None
+        }
+        k += 1u64
+    }
+    let identity = ba_fluid_gpu.transform.DomainTransform.identity()
+    if trailing_sphere_matches(mesh, shell, v_base, identity, 1.0e-4f32) {
+        return .Some(identity)
+    }
+    let best_i = 0u64
+    let best_j = 0u64
+    let best_k = 0u64
+    let best_det = -1.0f64
+    let i = 0u64
+    while i < 12u64 {
+        let j = i + 1u64
+        while j < 12u64 {
+            let k2 = j + 1u64
+            while k2 < 12u64 {
+                let ni = shell.normals[i]
+                let nj = shell.normals[j]
+                let nk = shell.normals[k2]
+                let det = std.f64.abs(d3_dot(
+                    [ni[0].to_f64(), ni[1].to_f64(), ni[2].to_f64()],
+                    d3_cross(
+                        [nj[0].to_f64(), nj[1].to_f64(), nj[2].to_f64()],
+                        [nk[0].to_f64(), nk[1].to_f64(), nk[2].to_f64()],
+                    ),
+                ))
+                if best_det < 0.0f64 || det > best_det {
+                    best_det = det
+                    best_i = i
+                    best_j = j
+                    best_k = k2
+                }
+                k2 += 1u64
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if best_det <= 0.1f64 {
+        return .None
+    }
+    let ni = shell.normals[best_i]
+    let nj = shell.normals[best_j]
+    let nk = shell.normals[best_k]
+    let mi = mesh.normals[v_base + best_i]
+    let mj = mesh.normals[v_base + best_j]
+    let mk = mesh.normals[v_base + best_k]
+    let n_mat = mat3_from_cols(
+        [ni[0].to_f64(), ni[1].to_f64(), ni[2].to_f64()],
+        [nj[0].to_f64(), nj[1].to_f64(), nj[2].to_f64()],
+        [nk[0].to_f64(), nk[1].to_f64(), nk[2].to_f64()],
+    )
+    let m_mat = mat3_from_cols(
+        [mi[0].to_f64(), mi[1].to_f64(), mi[2].to_f64()],
+        [mj[0].to_f64(), mj[1].to_f64(), mj[2].to_f64()],
+        [mk[0].to_f64(), mk[1].to_f64(), mk[2].to_f64()],
+    )
+    let n_inv = mat3_inverse(n_mat)
+    let rotation = mat3_mul(m_mat, n_inv)
+    let x_col = [rotation[0][0].to_f32(), rotation[1][0].to_f32(), rotation[2][0].to_f32()]
+    let y_col = [rotation[0][1].to_f32(), rotation[1][1].to_f32(), rotation[2][1].to_f32()]
+    let z_col = [rotation[0][2].to_f32(), rotation[1][2].to_f32(), rotation[2][2].to_f32()]
+    let transform_r: Result<ba_fluid_gpu.transform.DomainTransform, ba_fluid_gpu.FluidError> = try ba_fluid_gpu.transform.DomainTransform.from_basis(
+        [0.0f32, 0.0f32, 0.0f32], x_col, y_col, z_col,
+    )
+    let .Ok(transform) = transform_r else {
+        return .None
+    }
+    if trailing_sphere_matches(mesh, shell, v_base, transform, 1.0e-3f32) {
+        .Some(transform)
+    } else {
+        .None
+    }
+}
+
+priv fn trailing_sphere_matches(
+    mesh: ba_fluid_gpu.FluidMesh,
+    shell: SphereTemplate,
+    v_base: u64,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+    tolerance: f32,
+) -> bool {
+    let k = 0u64
+    while k < shell.normals.len() {
+        let expected = transform.dir_local_to_world(shell.normals[k])
+        let got = mesh.normals[v_base + k]
+        let ax = 0u64
+        while ax < 3u64 {
+            if std.f32.abs(got[ax] - expected[ax]) > tolerance {
+                return false
+            }
+            ax += 1u64
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn mat3_from_cols(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [[f64; 3]; 3] {
+    [
+        [a[0], b[0], c[0]],
+        [a[1], b[1], c[1]],
+        [a[2], b[2], c[2]],
+    ]
+}
+
+priv fn mat3_inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let a = m[0][0]
+    let b = m[0][1]
+    let c = m[0][2]
+    let d = m[1][0]
+    let e = m[1][1]
+    let f = m[1][2]
+    let g = m[2][0]
+    let h = m[2][1]
+    let i = m[2][2]
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    [
+        [(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det],
+        [(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det],
+        [(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det],
+    ]
+}
+
+priv fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let out = [[0.0f64; 3]; 3]
+    let r = 0u64
+    while r < 3u64 {
+        let c = 0u64
+        while c < 3u64 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+pub fn split_trailing_ballistic_spheres(
+    mesh: ba_fluid_gpu.FluidMesh,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+    exact: bool,
+) -> (u64, u64, Vec<ba_fluid_gpu.BallisticSphere>) {
+    if mesh.normals.len() != mesh.positions.len() || mesh.velocities.len() != mesh.positions.len() {
+        return (mesh.positions.len(), mesh.indices.len(), [])
+    }
+    let shell = sphere_template()
+    let rn: Vec<[f32; 3]> = if transform.is_identity() {
+        shell.normals.clone()
+    } else {
+        let rotated: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(shell.normals.len())
+        let k = 0u64
+        while k < shell.normals.len() {
+            rotated.push(transform.dir_local_to_world(shell.normals[k]))
+            k += 1u64
+        }
+        rotated
+    }
+    let v_end = mesh.positions.len()
+    let i_end = mesh.indices.len()
+    let spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+    while v_end >= BALLISTIC_SPHERE_VERTICES && i_end >= BALLISTIC_SPHERE_INDICES {
+        let vb = v_end - BALLISTIC_SPHERE_VERTICES
+        let ib = i_end - BALLISTIC_SPHERE_INDICES
+        if vb > 4294967295u64 - BALLISTIC_SPHERE_VERTICES {
+            break
+        }
+        let vb_u32 = vb.to_u32()
+        let shell_matches = true
+        let k = 0u64
+        while k < shell.indices.len() {
+            let expected = vb_u32 + shell.indices[k]
+            if mesh.indices[ib + k] != expected {
+                shell_matches = false
+                break
+            }
+            k += 1u64
+        }
+        if !shell_matches {
+            break
+        }
+        let velocity = mesh.velocities[vb]
+        let v_bad = false
+        let vx = 0u64
+        while vx < 3u64 {
+            if !std.f32.is_finite(velocity[vx]) {
+                v_bad = true
+            }
+            vx += 1u64
+        }
+        if v_bad {
+            break
+        }
+        let v_bits: [u32; 3] = [std.f32.to_bits(velocity[0]), std.f32.to_bits(velocity[1]), std.f32.to_bits(velocity[2])]
+        let vp = vb
+        while vp < v_end {
+            let vv = mesh.velocities[vp]
+            if std.f32.to_bits(vv[0]) != v_bits[0] || std.f32.to_bits(vv[1]) != v_bits[1] || std.f32.to_bits(vv[2]) != v_bits[2] {
+                v_bad = true
+                break
+            }
+            vp += 1u64
+        }
+        if v_bad {
+            break
+        }
+        let centre_d = [0.0f64, 0.0f64, 0.0f64]
+        let pp = vb
+        while pp < v_end {
+            let p = mesh.positions[pp]
+            centre_d[0] = centre_d[0] + p[0].to_f64()
+            centre_d[1] = centre_d[1] + p[1].to_f64()
+            centre_d[2] = centre_d[2] + p[2].to_f64()
+            pp += 1u64
+        }
+        centre_d[0] = centre_d[0] / 42.0f64
+        centre_d[1] = centre_d[1] / 42.0f64
+        centre_d[2] = centre_d[2] / 42.0f64
+        let centre = d3_to_f32(centre_d)
+        let radius_d = 0.0f64
+        let q = 0u64
+        while q < BALLISTIC_SPHERE_VERTICES {
+            let p = mesh.positions[vb + q]
+            let dp = [
+                p[0].to_f64() - centre_d[0],
+                p[1].to_f64() - centre_d[1],
+                p[2].to_f64() - centre_d[2],
+            ]
+            let n = rn[q]
+            radius_d = radius_d + d3_dot(dp, [n[0].to_f64(), n[1].to_f64(), n[2].to_f64()])
+            q += 1u64
+        }
+        let radius = (radius_d / 42.0f64).to_f32()
+        if !std.f32.is_finite(centre[0]) || !std.f32.is_finite(centre[1]) || !std.f32.is_finite(centre[2])
+            || !std.f32.is_finite(radius) || radius <= 0.0f32
+        {
+            break
+        }
+        let matches = if exact {
+            split_matches_exact(mesh, centre, radius, rn, vb)
+        } else {
+            split_matches_approx(mesh, centre, radius, rn, vb)
+        }
+        if !matches {
+            break
+        }
+        spheres.push(ba_fluid_gpu.BallisticSphere { centre, radius, velocity })
+        v_end = vb
+        i_end = ib
+    }
+    if spheres.is_empty() {
+        return (mesh.positions.len(), mesh.indices.len(), spheres)
+    }
+    if i_end > 0u64 {
+        let max_ref = mesh.indices[0]
+        let mi = 1u64
+        while mi < i_end {
+            if mesh.indices[mi] > max_ref { max_ref = mesh.indices[mi] }
+            mi += 1u64
+        }
+        while max_ref.to_u64() >= v_end && !spheres.is_empty() {
+            let _ = spheres.pop() ?? ba_fluid_gpu.BallisticSphere {}
+            v_end += BALLISTIC_SPHERE_VERTICES
+            i_end += BALLISTIC_SPHERE_INDICES
+        }
+        if spheres.is_empty() {
+            return (mesh.positions.len(), mesh.indices.len(), [])
+        }
+    }
+    spheres.reverse()
+    (v_end, i_end, spheres)
+}
+
+priv fn split_matches_exact(
+    mesh: ba_fluid_gpu.FluidMesh,
+    centre: [f32; 3],
+    radius: f32,
+    rn: Vec<[f32; 3]>,
+    vb: u64,
+) -> bool {
+    let k = 0u64
+    while k < rn.len() {
+        let n = rn[k]
+        let e0 = centre[0] + n[0] * radius
+        let e1 = centre[1] + n[1] * radius
+        let e2 = centre[2] + n[2] * radius
+        let p = mesh.positions[vb + k]
+        if std.f32.to_bits(p[0]) != std.f32.to_bits(e0)
+            || std.f32.to_bits(p[1]) != std.f32.to_bits(e1)
+            || std.f32.to_bits(p[2]) != std.f32.to_bits(e2)
+            || std.f32.to_bits(n[0]) != std.f32.to_bits(mesh.normals[vb + k][0])
+            || std.f32.to_bits(n[1]) != std.f32.to_bits(mesh.normals[vb + k][1])
+            || std.f32.to_bits(n[2]) != std.f32.to_bits(mesh.normals[vb + k][2])
+        {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn split_matches_approx(
+    mesh: ba_fluid_gpu.FluidMesh,
+    centre: [f32; 3],
+    radius: f32,
+    rn: Vec<[f32; 3]>,
+    vb: u64,
+) -> bool {
+    let k = 0u64
+    while k < rn.len() {
+        let n = rn[k]
+        let e0 = centre[0] + n[0] * radius
+        let e1 = centre[1] + n[1] * radius
+        let e2 = centre[2] + n[2] * radius
+        let p = mesh.positions[vb + k]
+        let got = p
+        let scale = std.f32.max(
+            std.f32.max(std.f32.abs(got[0]), std.f32.max(std.f32.abs(got[1]), std.f32.abs(got[2]))),
+            std.f32.max(radius, MIN_POSITIVE_F32),
+        )
+        let d0 = std.f32.abs(got[0] - e0)
+        let d1 = std.f32.abs(got[1] - e1)
+        let d2 = std.f32.abs(got[2] - e2)
+        let max_d = std.f32.max(d0, std.f32.max(d1, d2))
+        if max_d > 64.0f32 * std.f32.EPSILON * scale {
+            return false
+        }
+        let nm = mesh.normals[vb + k]
+        let nd0 = std.f32.abs(nm[0] - n[0])
+        let nd1 = std.f32.abs(nm[1] - n[1])
+        let nd2 = std.f32.abs(nm[2] - n[2])
+        if std.f32.max(nd0, std.f32.max(nd1, nd2)) > 1.0e-3f32 {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+pub fn detect_trailing_ballistic_spheres(
+    mesh: ba_fluid_gpu.FluidMesh,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+    exact: bool,
+) -> (u64, u64, Vec<ba_fluid_gpu.BallisticSphere>) {
+    split_trailing_ballistic_spheres(mesh, transform, exact)
+}
+
+pub fn extract_ballistic_spheres(
+    move mesh: ba_fluid_gpu.FluidMesh,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+    exact: bool,
+) -> (ba_fluid_gpu.FluidMesh, Vec<ba_fluid_gpu.BallisticSphere>) {
+    let (v_end, i_end, spheres) = split_trailing_ballistic_spheres(mesh, transform, exact)
+    if !spheres.is_empty() {
+        mesh.positions.truncate(v_end)
+        mesh.normals.truncate(v_end)
+        mesh.velocities.truncate(v_end)
+        mesh.indices.truncate(i_end)
+    }
+    (mesh, spheres)
+}
+
+// ---------------------------------------------------------------------------
+// Post-filter surface finishing (volume correction and collider clearance)
+// ---------------------------------------------------------------------------
+
+priv fn v3_div_scalar(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] / s, a[1] / s, a[2] / s]
+}
+
+priv fn v3_normalize_or_zero(a: [f32; 3]) -> [f32; 3] {
+    let len = v3_len(a)
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        let rcp = 1.0f32 / len
+        [a[0] * rcp, a[1] * rcp, a[2] * rcp]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn v3_any_gt(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] > b[0] || a[1] > b[1] || a[2] > b[2]
+}
+
+priv fn v3_any_lt(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] < b[0] || a[1] < b[1] || a[2] < b[2]
+}
+
+priv fn v3_min_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2])]
+}
+
+priv fn v3_max_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1]), std.f32.max(a[2], b[2])]
+}
+
+priv fn qem_min_sq(a: [f32; 3]) -> f32 {
+    let x = std.f32.min(a[0], 0.0f32)
+    let y = std.f32.min(a[1], 0.0f32)
+    let z = std.f32.min(a[2], 0.0f32)
+    ((x * x) + (y * y)) + (z * z)
+}
+
+priv struct Barrier {
+    pub shape: ba_fluid_gpu.collider.ColliderShape
+    pub pose: ba_fluid_gpu.collider.ColliderPose
+    pub centre: [f32; 3]
+    pub half: [f32; 3]
+}
+
+priv fn barrier_new(
+    shape: ba_fluid_gpu.collider.ColliderShape,
+    pose: ba_fluid_gpu.collider.ColliderPose,
+) -> Barrier {
+    let stored = shape.clone()
+    let centre = [0.0f32, 0.0f32, 0.0f32]
+    let half = [0.0f32, 0.0f32, 0.0f32]
+    match shape {
+        .Box { center, half_extents } => {
+            centre = pose.world(center)
+            let rx = ba_fluid_gpu.q_rotate(pose.rotation, [1.0f32, 0.0f32, 0.0f32])
+            let ry = ba_fluid_gpu.q_rotate(pose.rotation, [0.0f32, 1.0f32, 0.0f32])
+            let rz = ba_fluid_gpu.q_rotate(pose.rotation, [0.0f32, 0.0f32, 1.0f32])
+            let ax = [std.f32.abs(rx[0]), std.f32.abs(rx[1]), std.f32.abs(rx[2])]
+            let ay = [std.f32.abs(ry[0]), std.f32.abs(ry[1]), std.f32.abs(ry[2])]
+            let az = [std.f32.abs(rz[0]), std.f32.abs(rz[1]), std.f32.abs(rz[2])]
+            let sum = v3_add(
+                v3_add(v3_scale(ax, half_extents[0]), v3_scale(ay, half_extents[1])),
+                v3_scale(az, half_extents[2]),
+            )
+            half = sum
+        }
+        .Sphere { center, radius } => {
+            centre = pose.world(center)
+            half = [radius, radius, radius]
+        }
+        .Cylinder { center, radius, half_height } => {
+            centre = pose.world(center)
+            let h = std.f32.hypot(radius, half_height)
+            half = [h, h, h]
+        }
+        .Capsule { a, b, radius } => {
+            let wa = pose.world(a)
+            let wb = pose.world(b)
+            centre = v3_scale(v3_add(wa, wb), 0.5f32)
+            let d = v3_sub(wa, wb)
+            half = [
+                std.f32.abs(d[0]) * 0.5f32 + radius,
+                std.f32.abs(d[1]) * 0.5f32 + radius,
+                std.f32.abs(d[2]) * 0.5f32 + radius,
+            ]
+        }
+        _ => {
+            centre = [0.0f32, 0.0f32, 0.0f32]
+            half = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        }
+    }
+    Barrier { shape: stored, pose, centre, half }
+}
+
+priv fn barrier_near(w: Barrier, p: [f32; 3], band: f32) -> bool {
+    let v = [
+        std.f32.abs(p[0] - w.centre[0]) - w.half[0],
+        std.f32.abs(p[1] - w.centre[1]) - w.half[1],
+        std.f32.abs(p[2] - w.centre[2]) - w.half[2],
+    ]
+    std.f32.max(v[0], std.f32.max(v[1], v[2])) < band
+}
+
+priv fn barrier_free(walls: [Barrier], q: [f32; 3], skin: f32) -> bool {
+    let i = 0u64
+    while i < walls.len() {
+        if barrier_near(walls[i], q, skin) {
+            let res = walls[i].pose.evaluate(walls[i].shape, q)
+            if res.1 < skin {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mesh_constrain(
+    point: [f32; 3],
+    inward: [f32; 3],
+    dx: f32,
+    walls: [Barrier],
+    mask: u64,
+) -> [f32; 3] {
+    let skin = 0.025f32 * dx
+    let p = point
+    let iter = 0u32
+    while iter < 3u32 {
+        let moved = false
+        let i = 0u64
+        while i < walls.len() && i < 64u64 {
+            if (mask & (1u64 << i)) != 0u64 {
+                if barrier_near(walls[i], p, skin) {
+                    let res = walls[i].pose.evaluate(walls[i].shape, p)
+                    let n = res.0
+                    let d = res.1
+                    if d < skin {
+                        p = v3_add(p, v3_scale(n, skin - d + dx * 1.0e-5f32))
+                        moved = true
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if !moved {
+            return p
+        }
+        iter += 1u32
+    }
+    if barrier_free(walls, p, skin) {
+        return p
+    }
+    let axis = v3_normalize_or_zero(inward)
+    let radii: [f32; 7] = [0.04f32, 0.08f32, 0.16f32, 0.32f32, 0.64f32, 1.28f32, 2.56f32]
+    for r in radii {
+        let len = dx * r
+        let along = v3_add(point, v3_scale(axis, len))
+        if barrier_free(walls, along, skin) {
+            return along
+        }
+        let best_q = [0.0f32, 0.0f32, 0.0f32]
+        let best_found = false
+        let score = -2.0f32
+        let k = 0u32
+        while k < 27u32 {
+            if k != 13u32 {
+                let dir = v3_normalize([
+                    (k % 3u32).to_f32() - 1.0f32,
+                    ((k / 3u32) % 3u32).to_f32() - 1.0f32,
+                    (k / 9u32).to_f32() - 1.0f32,
+                ])
+                let candidate = v3_add(point, v3_scale(dir, len))
+                if v3_dot(dir, axis) > score && barrier_free(walls, candidate, skin) {
+                    best_q = candidate
+                    score = v3_dot(dir, axis)
+                    best_found = true
+                }
+            }
+            k += 1u32
+        }
+        if best_found {
+            return best_q
+        }
+    }
+    p
+}
+
+priv fn protect_faces(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    walls: [Barrier],
+    candidates: [u64],
+    dx: f32,
+) {
+    if walls.is_empty() {
+        return
+    }
+    let touched: Vec<([u64; 3], u64)> = []
+    let tri_count = mesh.indices.len() / 3u64
+    let ti = 0u64
+    while ti < tri_count {
+        let ia = mesh.indices[ti * 3u64].to_u64()
+        let ib = mesh.indices[ti * 3u64 + 1u64].to_u64()
+        let ic = mesh.indices[ti * 3u64 + 2u64].to_u64()
+        if ia < candidates.len() && ib < candidates.len() && ic < candidates.len()
+            && ia < mesh.positions.len() && ib < mesh.positions.len() && ic < mesh.positions.len()
+        {
+            let mask = candidates[ia] & candidates[ib] & candidates[ic]
+            if mask != 0u64 {
+                let x = mesh.positions[ia]
+                let y = mesh.positions[ib]
+                let z = mesh.positions[ic]
+                let lo = v3_min_f32(v3_min_f32(x, y), z)
+                let hi = v3_max_f32(v3_max_f32(x, y), z)
+                let wi = 0u64
+                while wi < walls.len() && wi < 64u64 {
+                    if (mask & (1u64 << wi)) != 0u64 {
+                        let c1 = v3_max_f32(v3_sub(lo, walls[wi].centre), v3_sub(walls[wi].centre, hi))
+                        let clear = v3_sub(c1, walls[wi].half)
+                        let skip = false
+                        if v3_max_element(clear) > dx {
+                            skip = true
+                        }
+                        if !skip {
+                            match walls[wi].shape {
+                                .Box { half_extents, .. } => {
+                                    let centre = v3_div_scalar(v3_add(v3_add(x, y), z), 3.0f32)
+                                    let local = ba_fluid_gpu.q_rotate(
+                                        ba_fluid_gpu.q_conj(walls[wi].pose.rotation),
+                                        v3_sub(centre, walls[wi].centre),
+                                    )
+                                    let q = [
+                                        std.f32.abs(local[0]) - half_extents[0],
+                                        std.f32.abs(local[1]) - half_extents[1],
+                                        std.f32.abs(local[2]) - half_extents[2],
+                                    ]
+                                    let count = 0u32
+                                    let ax = 0u64
+                                    while ax < 3u64 {
+                                        if q[ax] > -2.0f32 * dx {
+                                            count += 1u32
+                                        }
+                                        ax += 1u64
+                                    }
+                                    if count < 2u32 && v3_max_element(clear) > 0.0f32 {
+                                        skip = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !skip {
+                            touched.push(([ia, ib, ic], wi))
+                        }
+                    }
+                    wi += 1u64
+                }
+            }
+        }
+        ti += 1u64
+    }
+    let pending: Vec<(u64, [f32; 3])> = []
+    let iter = 0u32
+    while iter < 6u32 {
+        pending.clear()
+        let ti2 = 0u64
+        while ti2 < touched.len() {
+            let ids = touched[ti2].0
+            let k = touched[ti2].1
+            let v0 = mesh.positions[ids[0]]
+            let v1 = mesh.positions[ids[1]]
+            let v2 = mesh.positions[ids[2]]
+            let lo = v3_min_f32(v3_min_f32(v0, v1), v2)
+            let hi = v3_max_f32(v3_max_f32(v0, v1), v2)
+            let wall_lo = v3_sub(walls[k].centre, walls[k].half)
+            let wall_hi = v3_add(walls[k].centre, walls[k].half)
+            if v3_any_gt(lo, wall_hi) || v3_any_lt(hi, wall_lo) {
+                ti2 += 1u64
+                continue
+            }
+            let mid = v3_div_scalar(v3_add(v3_add(v0, v1), v2), 3.0f32)
+            let ev = walls[k].pose.evaluate(walls[k].shape, mid)
+            let n = ev.0
+            let d = ev.1
+            let s = [
+                d + v3_dot(v3_sub(v0, mid), n),
+                d + v3_dot(v3_sub(v1, mid), n),
+                d + v3_dot(v3_sub(v2, mid), n),
+            ]
+            if s[0] >= 0.0f32 && s[1] >= 0.0f32 && s[2] >= 0.0f32 {
+                ti2 += 1u64
+                continue
+            }
+            match walls[k].shape {
+                .Box { half_extents, .. } => {
+                    let q0 = ba_fluid_gpu.q_rotate(
+                        ba_fluid_gpu.q_conj(walls[k].pose.rotation),
+                        v3_sub(v0, walls[k].centre),
+                    )
+                    let q1 = ba_fluid_gpu.q_rotate(
+                        ba_fluid_gpu.q_conj(walls[k].pose.rotation),
+                        v3_sub(v1, walls[k].centre),
+                    )
+                    let q2 = ba_fluid_gpu.q_rotate(
+                        ba_fluid_gpu.q_conj(walls[k].pose.rotation),
+                        v3_sub(v2, walls[k].centre),
+                    )
+                    let qarr = [q0, q1, q2]
+                    let varr = [v0, v1, v2]
+                    let qsum = v3_add(v3_add(q0, q1), q2)
+                    let sign = [
+                        std.f32.signum(qsum[0]),
+                        std.f32.signum(qsum[1]),
+                        std.f32.signum(qsum[2]),
+                    ]
+                    let axes: [[f32; 3]; 7] = [
+                        [1.0f32, 0.0f32, 0.0f32],
+                        [0.0f32, 1.0f32, 0.0f32],
+                        [0.0f32, 0.0f32, 1.0f32],
+                        [1.0f32, 1.0f32, 0.0f32],
+                        [1.0f32, 0.0f32, 1.0f32],
+                        [0.0f32, 1.0f32, 1.0f32],
+                        [1.0f32, 1.0f32, 1.0f32],
+                    ]
+                    let best = std.f32.INFINITY
+                    for axis in axes {
+                        let local = v3_normalize(v3_mul(axis, sign))
+                        let alocal = [std.f32.abs(local[0]), std.f32.abs(local[1]), std.f32.abs(local[2])]
+                        let lh = v3_dot(alocal, half_extents)
+                        let trial = [0.0f32, 0.0f32, 0.0f32]
+                        let j = 0u64
+                        while j < 3u64 {
+                            trial[j] = v3_dot(qarr[j], local) - lh
+                            j += 1u64
+                        }
+                        let outward = ba_fluid_gpu.q_rotate(walls[k].pose.rotation, local)
+                        let score = qem_min_sq(trial)
+                        if score >= best {
+                            continue
+                        }
+                        let penalty = 0.0f32
+                        let jj = 0u64
+                        while jj < 3u64 {
+                            if trial[jj] < 0.0f32 {
+                                let vv = varr[jj]
+                                let p = v3_add(vv, v3_scale(outward, 0.04f32 * dx - trial[jj]))
+                                let other_i = 0u64
+                                while other_i < walls.len() {
+                                    if k != other_i {
+                                        if barrier_near(walls[other_i], p, 0.0f32) {
+                                            let ares = walls[other_i].pose.evaluate(walls[other_i].shape, p)
+                                            if ares.1 < 0.0f32 {
+                                                if v3_dot(ares.0, outward) < -0.9f32 {
+                                                    penalty += dx * dx * 16.0f32
+                                                } else {
+                                                    penalty += ares.1 * ares.1
+                                                }
+                                            }
+                                        }
+                                    }
+                                    other_i += 1u64
+                                }
+                            }
+                            jj += 1u64
+                        }
+                        if score + penalty < best {
+                            best = score + penalty
+                            s = trial
+                            n = outward
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let j = 0u64
+            while j < 3u64 {
+                if s[j] < -dx * 1.0e-5f32 {
+                    pending.push((ids[j], v3_scale(n, 0.04f32 * dx - s[j])))
+                }
+                j += 1u64
+            }
+            ti2 += 1u64
+        }
+        if pending.is_empty() {
+            break
+        }
+        pending.sort_by { (a: (u64, [f32; 3]), b: (u64, [f32; 3])) -> Ordering => cmp_u64(a.0, b.0) }
+        let g = 0u64
+        while g < pending.len() {
+            let gid = pending[g].0
+            let point = mesh.positions[gid]
+            let delta = [0.0f32, 0.0f32, 0.0f32]
+            while g < pending.len() && pending[g].0 == gid {
+                let offset = pending[g].1
+                let normal = v3_normalize_or_zero(offset)
+                let mag = std.f32.max(v3_len(offset) - v3_dot(normal, delta), 0.0f32)
+                delta = v3_add(delta, v3_scale(normal, mag))
+                g += 1u64
+            }
+            mesh.positions[gid] = mesh_constrain(
+                v3_add(point, delta), delta, dx, walls, candidates[gid],
+            )
+        }
+        iter += 1u32
+    }
+}
+
+priv fn fluid_finish_free_surface(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    target: f64,
+    dx: f32,
+    floor: f32,
+) {
+    let gradient = Vec.filled<[f32; 3]>(mesh.vertex_count(), [0.0f32, 0.0f32, 0.0f32])
+    let pass = 0u32
+    while pass < 3u32 {
+        if pass > 0u32 {
+            let zi = 0u64
+            while zi < gradient.len() {
+                gradient[zi] = [0.0f32, 0.0f32, 0.0f32]
+                zi += 1u64
+            }
+        }
+        let sum = 0.0f64
+        let tri_count = mesh.indices.len() / 3u64
+        let t = 0u64
+        while t < tri_count {
+            let i = mesh.indices[t * 3u64].to_u64()
+            let j = mesh.indices[t * 3u64 + 1u64].to_u64()
+            let k = mesh.indices[t * 3u64 + 2u64].to_u64()
+            if i < mesh.positions.len() && j < mesh.positions.len() && k < mesh.positions.len()
+                && i < gradient.len() && j < gradient.len() && k < gradient.len()
+            {
+                let u = mesh.positions[i]
+                let v = mesh.positions[j]
+                let w = mesh.positions[k]
+                let area = v3_div_scalar(v3_cross(v3_sub(v, u), v3_sub(w, u)), 6.0f32)
+                gradient[i] = v3_add(gradient[i], area)
+                gradient[j] = v3_add(gradient[j], area)
+                gradient[k] = v3_add(gradient[k], area)
+                let vd = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
+                let wd = [w[0].to_f64(), w[1].to_f64(), w[2].to_f64()]
+                let ud = [u[0].to_f64(), u[1].to_f64(), u[2].to_f64()]
+                let h = d3_cross(vd, wd)
+                sum += d3_dot(ud, h)
+            }
+            t += 1u64
+        }
+        let volume = sum / 6.0f64
+        if volume <= 0.35f64 * target || target <= 0.0f64 || std.f64.abs(volume - target) < 0.001f64 * target {
+            break
+        }
+        let free_area = 0.0f64
+        let gi = 0u64
+        while gi < gradient.len() {
+            let g = gradient[gi]
+            let len = v3_len(g)
+            let divisor = std.f32.max(len, floor)
+            let scaled = v3_div_scalar(g, divisor)
+            gradient[gi] = scaled
+            free_area += (len * v3_len(scaled)).to_f64()
+            gi += 1u64
+        }
+        if free_area <= 0.0f64 {
+            break
+        }
+        let shift = ba_fluid_gpu.clamp_f32(
+            ((target - volume) / free_area).to_f32(),
+            -0.10f32 * dx,
+            0.14f32 * dx,
+        )
+        let pi = 0u64
+        while pi < mesh.positions.len() && pi < gradient.len() {
+            let p = mesh.positions[pi]
+            mesh.positions[pi] = v3_add(p, v3_scale(gradient[pi], shift))
+            pi += 1u64
+        }
+        if pass == 0u32 && std.f32.abs(shift) < 0.08f32 * dx {
+            break
+        }
+        pass += 1u32
+    }
+    recompute_normals(mut mesh)
+}
+
+pub fn finish_free_surface(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    target: f64,
+    dx: f32,
+    floor: f32,
+) {
+    fluid_finish_free_surface(mut mesh, target, dx, floor)
+}
+
+priv fn fluid_finish_surface(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    target: f64,
+    dx: f32,
+    shapes: [ba_fluid_gpu.collider.ColliderShape],
+    poses: [ba_fluid_gpu.collider.ColliderPose],
+    near: [bool],
+) {
+    if mesh.vertex_overflow || mesh.triangle_overflow || mesh.is_empty() {
+        return
+    }
+    let floor = 0.12f32 * dx * dx
+    let walls: Vec<Barrier> = Vec.with_capacity<Barrier>(shapes.len())
+    let wi = 0u64
+    while wi < shapes.len() {
+        walls.push(barrier_new(shapes[wi], poses[wi]))
+        wi += 1u64
+    }
+    if walls.is_empty() {
+        finish_free_surface(mut mesh, target, dx, floor)
+        return
+    }
+    let candidates = Vec.filled<u64>(mesh.vertex_count(), 0u64)
+    let pi = 0u64
+    while pi < mesh.positions.len() && pi < near.len() {
+        if near[pi] {
+            let point = mesh.positions[pi]
+            let mask = 0u64
+            let wide = 3.0f32 * dx
+            let wj = 0u64
+            while wj < walls.len() && wj < 64u64 {
+                if barrier_near(walls[wj], point, wide) {
+                    mask = mask | (1u64 << wj)
+                }
+                wj += 1u64
+            }
+            candidates[pi] = mask
+            if mask != 0u64 {
+                mesh.positions[pi] = mesh_constrain(point, [0.0f32, 0.0f32, 0.0f32], dx, walls.view_of(), mask)
+            }
+        } else {
+            candidates[pi] = 0u64
+        }
+        pi += 1u64
+    }
+    let gradient = Vec.filled<[f32; 3]>(mesh.vertex_count(), [0.0f32, 0.0f32, 0.0f32])
+    let pass = 0u32
+    while pass < 3u32 {
+        let volume = signed_volume(mesh)
+        if volume <= 0.35f64 * target || target <= 0.0f64 || std.f64.abs(volume - target) < 0.001f64 * target {
+            break
+        }
+        let zi = 0u64
+        while zi < gradient.len() {
+            gradient[zi] = [0.0f32, 0.0f32, 0.0f32]
+            zi += 1u64
+        }
+        let tri_count = mesh.indices.len() / 3u64
+        let t = 0u64
+        while t < tri_count {
+            let i = mesh.indices[t * 3u64].to_u64()
+            let j = mesh.indices[t * 3u64 + 1u64].to_u64()
+            let k = mesh.indices[t * 3u64 + 2u64].to_u64()
+            if i < mesh.positions.len() && j < mesh.positions.len() && k < mesh.positions.len()
+                && i < gradient.len() && j < gradient.len() && k < gradient.len()
+            {
+                let u = mesh.positions[i]
+                let v = mesh.positions[j]
+                let w = mesh.positions[k]
+                let area = v3_div_scalar(v3_cross(v3_sub(v, u), v3_sub(w, u)), 6.0f32)
+                gradient[i] = v3_add(gradient[i], area)
+                gradient[j] = v3_add(gradient[j], area)
+                gradient[k] = v3_add(gradient[k], area)
+            }
+            t += 1u64
+        }
+        let sign = if target > volume { 1.0f32 } else { -1.0f32 }
+        let free_area = 0.0f64
+        let gi = 0u64
+        while gi < mesh.positions.len() && gi < gradient.len() {
+            let p = mesh.positions[gi]
+            let mask = candidates[gi]
+            let g = gradient[gi]
+            if mask != 0u64 {
+                let wj = 0u64
+                while wj < walls.len() && wj < 64u64 {
+                    if (mask & (1u64 << wj)) != 0u64 {
+                        if barrier_near(walls[wj], p, 0.055f32 * dx) {
+                            let ev = walls[wj].pose.evaluate(walls[wj].shape, p)
+                            let n = ev.0
+                            let d = ev.1
+                            let proj = v3_dot(n, g)
+                            if d < 0.055f32 * dx && proj * sign < 0.0f32 {
+                                g = v3_sub(g, v3_scale(n, proj))
+                            }
+                        }
+                    }
+                    wj += 1u64
+                }
+            }
+            let len = v3_len(g)
+            let divisor = std.f32.max(len, floor)
+            g = v3_div_scalar(g, divisor)
+            gradient[gi] = g
+            free_area += (len * v3_len(g)).to_f64()
+            gi += 1u64
+        }
+        if free_area <= 0.0f64 {
+            break
+        }
+        let shift = ba_fluid_gpu.clamp_f32(
+            ((target - volume) / free_area).to_f32(),
+            -0.10f32 * dx,
+            0.14f32 * dx,
+        )
+        let pi2 = 0u64
+        while pi2 < mesh.positions.len() && pi2 < gradient.len() {
+            let p = mesh.positions[pi2]
+            let g = gradient[pi2]
+            let moved = v3_add(p, v3_scale(g, shift))
+            let mask = candidates[pi2]
+            if mask != 0u64 {
+                mesh.positions[pi2] = mesh_constrain(moved, v3_neg(g), dx, walls.view_of(), mask)
+            } else {
+                mesh.positions[pi2] = moved
+            }
+            pi2 += 1u64
+        }
+        if pass == 0u32 && std.f32.abs(shift) < 0.08f32 * dx {
+            break
+        }
+        pass += 1u32
+    }
+    protect_faces(mut mesh, walls.view_of(), candidates.view_of(), dx)
+    recompute_normals(mut mesh)
+}
+
+pub fn finish_surface(
+    mut mesh: ba_fluid_gpu.FluidMesh,
+    target: f64,
+    dx: f32,
+    shapes: [ba_fluid_gpu.collider.ColliderShape],
+    poses: [ba_fluid_gpu.collider.ColliderPose],
+    near: [bool],
+) {
+    fluid_finish_surface(mut mesh, target, dx, shapes, poses, near)
+}
+
+// ---------------------------------------------------------------------------
+// Foam / whitewater reconciliation against the final welded mesh
+// ---------------------------------------------------------------------------
+
+priv fn foam_key(cell: [i32; 2]) -> u64 {
+    let xu = cell[0].to_i64().to_u64() & 4294967295u64
+    let yu = cell[1].to_i64().to_u64() & 4294967295u64
+    (xu << 32u64) | yu
+}
+
+priv fn foam_cell(p: [f32; 3], dx: f32) -> [i32; 2] {
+    [std.f32.floor(p[0] / dx).to_i32(), std.f32.floor(p[1] / dx).to_i32()]
+}
+
+priv struct FoamGrid {
+    pub columns: Vec<Vec<u32>>
+    pub lookup: Map<u64, u64>
+    pub dx: f32
+}
+
+priv fn foam_triangle(mesh: ba_fluid_gpu.FluidMesh, id: u32) -> [[f32; 3]; 3] {
+    let base = id.to_u64() * 3u64
+    let ia = mesh.indices[base].to_u64()
+    let ib = mesh.indices[base + 1u64].to_u64()
+    let ic = mesh.indices[base + 2u64].to_u64()
+    [mesh.positions[ia], mesh.positions[ib], mesh.positions[ic]]
+}
+
+priv fn foam_grid_new(mesh: ba_fluid_gpu.FluidMesh, dx: f32) -> FoamGrid {
+    let grid = FoamGrid { columns: [], lookup: Map.new<u64, u64>(), dx }
+    let tri_count = mesh.triangle_count()
+    let ti = 0u64
+    while ti < tri_count {
+        let id = ti.to_u32()
+        let tri = foam_triangle(mesh, id)
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let lo3 = [
+            std.f32.min(a[0], std.f32.min(b[0], c[0])),
+            std.f32.min(a[1], std.f32.min(b[1], c[1])),
+            std.f32.min(a[2], std.f32.min(b[2], c[2])),
+        ]
+        let hi3 = [
+            std.f32.max(a[0], std.f32.max(b[0], c[0])),
+            std.f32.max(a[1], std.f32.max(b[1], c[1])),
+            std.f32.max(a[2], std.f32.max(b[2], c[2])),
+        ]
+        let lo = foam_cell(lo3, dx)
+        let hi = foam_cell(hi3, dx)
+        let y = lo[1]
+        while y <= hi[1] {
+            let x = lo[0]
+            while x <= hi[0] {
+                let key = foam_key([x, y])
+                if grid.lookup.lookup(key) is .Some(col) {
+                    grid.columns[col].push(id)
+                } else {
+                    let col = grid.columns.len()
+                    grid.lookup.insert(key, col)
+                    let colvec: Vec<u32> = []
+                    colvec.push(id)
+                    grid.columns.push(colvec)
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        ti += 1u64
+    }
+    grid
+}
+
+priv fn foam_submerged(
+    mesh: ba_fluid_gpu.FluidMesh,
+    grid: FoamGrid,
+    p: [f32; 3],
+) -> bool {
+    let key = foam_key(foam_cell(p, grid.dx))
+    if grid.lookup.lookup(key) is .None {
+        return false
+    }
+    let col = grid.lookup.lookup(key) ?? 0u64
+    let winding = 0i32
+    let ci = 0u64
+    while ci < grid.columns[col].len() {
+        let id = grid.columns[col][ci]
+        let tri = foam_triangle(mesh, id)
+        let a = tri[0]
+        let b0 = tri[1]
+        let c0 = tri[2]
+        if std.f32.max(std.f32.max(a[2], b0[2]), c0[2]) <= p[2] {
+            ci += 1u64
+            continue
+        }
+        let a64 = [
+            a[0].to_f64() - p[0].to_f64(),
+            a[1].to_f64() - p[1].to_f64(),
+            a[2].to_f64() - p[2].to_f64(),
+        ]
+        let b64 = [
+            b0[0].to_f64() - p[0].to_f64(),
+            b0[1].to_f64() - p[1].to_f64(),
+            b0[2].to_f64() - p[2].to_f64(),
+        ]
+        let c64 = [
+            c0[0].to_f64() - p[0].to_f64(),
+            c0[1].to_f64() - p[1].to_f64(),
+            c0[2].to_f64() - p[2].to_f64(),
+        ]
+        let area = (b64[0] - a64[0]) * (c64[1] - a64[1]) - (b64[1] - a64[1]) * (c64[0] - a64[0])
+        if area == 0.0f64 {
+            ci += 1u64
+            continue
+        }
+        if area < 0.0f64 {
+            let tmp = b64
+            b64 = c64
+            c64 = tmp
+        }
+        let height = 0.0f64
+        let inside = true
+        let pairs: [([f64; 3], [f64; 3], f64); 3] = [
+            (b64, c64, a64[2]),
+            (c64, a64, b64[2]),
+            (a64, b64, c64[2]),
+        ]
+        for pair in pairs {
+            let u = pair.0
+            let v = pair.1
+            let z = pair.2
+            let edge = u[0] * v[1] - u[1] * v[0]
+            if edge < 0.0f64 || (edge == 0.0f64 && (u[1] > v[1] || (u[1] == v[1] && u[0] >= v[0]))) {
+                inside = false
+                break
+            }
+            height += edge * z
+        }
+        if inside && height > 0.0f64 {
+            winding += if area > 0.0f64 { 1i32 } else { -1i32 }
+        }
+        ci += 1u64
+    }
+    winding != 0i32
+}
+
+priv fn foam_closest(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let n = v3_cross(v3_sub(b, a), v3_sub(c, a))
+    let area2 = v3_dot(n, n)
+    let side_ab = v3_dot(v3_cross(v3_sub(b, a), v3_sub(p, a)), n)
+    let side_bc = v3_dot(v3_cross(v3_sub(c, b), v3_sub(p, b)), n)
+    let side_ca = v3_dot(v3_cross(v3_sub(a, c), v3_sub(p, c)), n)
+    if area2 > 0.0f32 && side_ab >= 0.0f32 && side_bc >= 0.0f32 && side_ca >= 0.0f32 {
+        let t = v3_dot(v3_sub(p, a), n) / area2
+        return [
+            p[0] - n[0] * t,
+            p[1] - n[1] * t,
+            p[2] - n[2] * t,
+        ]
+    }
+    let q = a
+    // Explicit edge list to preserve the Rust (a,b), (b,c), (c,a) order.
+    let pairs: [[[f32; 3]; 2]; 3] = [[a, b], [b, c], [c, a]]
+    for pair in pairs {
+        let u = pair[0]
+        let v = pair[1]
+        let edge = v3_sub(v, u)
+        let l2 = v3_dot(edge, edge)
+        let denom = std.f32.max(l2, MIN_POSITIVE_F32)
+        let t = ba_fluid_gpu.clamp_f32(v3_dot(v3_sub(p, u), edge) / denom, 0.0f32, 1.0f32)
+        let candidate = v3_add(u, v3_scale(edge, t))
+        let dc = v3_dot(v3_sub(candidate, p), v3_sub(candidate, p))
+        let dq = v3_dot(v3_sub(q, p), v3_sub(q, p))
+        if dc < dq {
+            q = candidate
+        }
+    }
+    q
+}
+
+priv fn foam_contact_col(
+    mesh: ba_fluid_gpu.FluidMesh,
+    grid: FoamGrid,
+    p: [f32; 3],
+    band: f32,
+    col: u64,
+    mut best: f32,
+    mut hit: Option<[f32; 3]>,
+) -> (f32, Option<[f32; 3]>, bool) {
+    let ci = 0u64
+    while ci < grid.columns[col].len() {
+        let id = grid.columns[col][ci]
+        let tri = foam_triangle(mesh, id)
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let lo = [
+            std.f32.min(a[0], std.f32.min(b[0], c[0])),
+            std.f32.min(a[1], std.f32.min(b[1], c[1])),
+            std.f32.min(a[2], std.f32.min(b[2], c[2])),
+        ]
+        let hi = [
+            std.f32.max(a[0], std.f32.max(b[0], c[0])),
+            std.f32.max(a[1], std.f32.max(b[1], c[1])),
+            std.f32.max(a[2], std.f32.max(b[2], c[2])),
+        ]
+        let bounds = [
+            ba_fluid_gpu.clamp_f32(p[0], lo[0], hi[0]),
+            ba_fluid_gpu.clamp_f32(p[1], lo[1], hi[1]),
+            ba_fluid_gpu.clamp_f32(p[2], lo[2], hi[2]),
+        ]
+        let bd = v3_sub(p, bounds)
+        if v3_dot(bd, bd) > best {
+            ci += 1u64
+            continue
+        }
+        let q = foam_closest(p, a, b, c)
+        let diff = v3_sub(p, q)
+        let d2 = v3_dot(diff, diff)
+        if d2 <= band * band {
+            return (best, .Some(q), true)
+        }
+        if d2 <= best {
+            best = d2
+            hit = .Some(q)
+        }
+        ci += 1u64
+    }
+    (best, hit, false)
+}
+
+priv fn foam_contact(
+    mesh: ba_fluid_gpu.FluidMesh,
+    grid: FoamGrid,
+    p: [f32; 3],
+    band: f32,
+    reach: f32,
+) -> Option<[f32; 3]> {
+    let cell = foam_cell(p, grid.dx)
+    let lo = foam_cell([p[0] - reach, p[1] - reach, p[2] - reach], grid.dx)
+    let hi = foam_cell([p[0] + reach, p[1] + reach, p[2] + reach], grid.dx)
+    let best = reach * reach
+    let hit: Option<[f32; 3]> = .None
+    let home_key = foam_key(cell)
+    if grid.lookup.lookup(home_key) is .Some(col) {
+        let res = foam_contact_col(mesh, grid, p, band, col, mut best, mut hit)
+        best = res.0
+        hit = res.1
+        if res.2 {
+            return hit
+        }
+    }
+    let y = lo[1]
+    while y <= hi[1] {
+        let x = lo[0]
+        while x <= hi[0] {
+            let key = foam_key([x, y])
+            if key != home_key {
+                if grid.lookup.lookup(key) is .Some(col) {
+                    let res = foam_contact_col(mesh, grid, p, band, col, mut best, mut hit)
+                    best = res.0
+                    hit = res.1
+                    if res.2 {
+                        return hit
+                    }
+                }
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    hit
+}
+
+/// Reconcile the exported whitewater/foam copy against the final welded mesh.
+pub fn reconcile_foam(
+    mesh: ba_fluid_gpu.FluidMesh,
+    mut points: Vec<ba_fluid_gpu.GpuWhitewater>,
+    mut fields: Vec<ba_fluid_gpu.PointField>,
+    dx: f32,
+) {
+    let any_kind = false
+    let ai = 0u64
+    while ai < points.len() {
+        if points[ai].vel_kind[3] != 0.0f32 {
+            any_kind = true
+        }
+        ai += 1u64
+    }
+    if !any_kind {
+        return
+    }
+    let grid = foam_grid_new(mesh, dx)
+    let band = 0.8f32 * dx
+    let reach = 1.5f32 * dx
+    let wall_idx = -1i64
+    let fog_idx = -1i64
+    let fi = 0u64
+    while fi < fields.len() {
+        if fields[fi].name == "wall_limit" {
+            wall_idx = fi.to_i64()
+        } else if fields[fi].name == "fog_radius" {
+            fog_idx = fi.to_i64()
+        }
+        fi += 1u64
+    }
+    let i = 0u64
+    while i < points.len() {
+        let w = points[i]
+        let p = [w.pos_life[0], w.pos_life[1], w.pos_life[2]]
+        let bubble = w.vel_kind[3] == 2.0f32
+        let moved = 0.0f32
+        if w.vel_kind[3] != 0.0f32 && !(bubble && foam_submerged(mesh, grid, p)) {
+            let hit = foam_contact(mesh, grid, p, band, reach)
+            let hit_in_band = false
+            if hit is .Some(q) {
+                let dq = v3_sub(q, p)
+                if v3_dot(dq, dq) <= band * band {
+                    hit_in_band = true
+                }
+            }
+            if hit_in_band {
+                w.vel_kind[3] = 1.0f32
+            } else if !bubble && foam_submerged(mesh, grid, p) {
+                w.vel_kind[3] = 2.0f32
+            } else {
+                w.vel_kind[3] = 0.0f32
+                if hit is .Some(q) {
+                    let gap = if wall_idx >= 0i64 {
+                        fields[wall_idx.to_u64()].values[i]
+                    } else {
+                        std.f32.INFINITY
+                    }
+                    let d = std.f32.sqrt(v3_dot(v3_sub(p, q), v3_sub(p, q)))
+                    let raw_travel = std.f32.max(gap - w.meta[0], 0.0f32)
+                    let travel = std.f32.min(0.75f32 * d, raw_travel)
+                    let frac = travel / d
+                    let projected = [
+                        p[0] + (q[0] - p[0]) * frac,
+                        p[1] + (q[1] - p[1]) * frac,
+                        p[2] + (q[2] - p[2]) * frac,
+                    ]
+                    let pd = v3_sub(projected, q)
+                    if v3_dot(pd, pd) <= band * band {
+                        moved = std.f32.sqrt(v3_dot(v3_sub(projected, p), v3_sub(projected, p)))
+                        w.pos_life[0] = projected[0]
+                        w.pos_life[1] = projected[1]
+                        w.pos_life[2] = projected[2]
+                        w.vel_kind[3] = 1.0f32
+                        if wall_idx >= 0i64 {
+                            let wi = wall_idx.to_u64()
+                            let old_wall = fields[wi].values[i]
+                            fields[wi].values[i] = old_wall - moved
+                        }
+                    }
+                }
+            }
+        }
+        if fog_idx >= 0i64 {
+            let fi = fog_idx.to_u64()
+            if w.vel_kind[3] == 1.0f32 {
+                let old_fog = fields[fi].values[i]
+                fields[fi].values[i] = std.f32.max(old_fog - moved, 0.0f32)
+            } else {
+                fields[fi].values[i] = 0.0f32
+            }
+        }
+        points[i] = w
+        i += 1u64
+    }
+}
+
+pub fn reconcile(
+    mesh: ba_fluid_gpu.FluidMesh,
+    mut points: Vec<ba_fluid_gpu.GpuWhitewater>,
+    mut fields: Vec<ba_fluid_gpu.PointField>,
+    dx: f32,
+) {
+    reconcile_foam(mesh, mut points, mut fields, dx)
+}

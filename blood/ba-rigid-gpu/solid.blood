@@ -1,0 +1,216 @@
+namespace ba_rigid_gpu
+
+// Mass, centroid, and inertia tensor of closed triangle meshes. All
+// volume, centroid, covariance, and tensor arithmetic is done in f64.
+
+@derive(Eq, Show)
+pub struct SolidProps {
+    pub com: [f32; 3]
+    /// Symmetric inertia tensor about com: [ixx, iyy, izz, ixy, ixz, iyz].
+    pub inertia: [f32; 6]
+    /// Inverse inertia tensor about com, row-major 3x3 (zero when mass <= 0).
+    pub inv_inertia: [[f32; 3]; 3]
+    /// Maximum vertex distance from com.
+    pub bounding: f32
+}
+
+priv fn solid_v3d(v: [f32; 3]) -> V3d {
+    V3d.new(v[0].to_f64(), v[1].to_f64(), v[2].to_f64())
+}
+
+/// Signed volume of a closed triangle mesh (positive for CCW outward winding).
+pub fn signed_volume(vertices: [[f32; 3]], faces: [[u32; 3]]) -> f64 {
+    let vol = 0.0f64
+    let i = 0u64
+    while i < faces.len() {
+        let f = faces[i]
+        let a = solid_v3d(vertices[f[0].to_u64()])
+        let b = solid_v3d(vertices[f[1].to_u64()])
+        let c = solid_v3d(vertices[f[2].to_u64()])
+        vol += V3d.dot(a, V3d.cross(b, c)) / 6.0f64
+        i += 1u64
+    }
+    vol
+}
+
+/// Invert a symmetric positive-definite 3x3 matrix.
+pub fn invert_symmetric_3x3(m: [[f64; 3]; 3]) -> [[f32; 3]; 3] fails { Error } {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1]
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0])
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0]
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0]
+    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0])
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0]
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02
+    let trace = m[0][0] + m[1][1] + m[2][2]
+    if !std.f64.is_finite(det) || !std.f64.is_finite(trace) || trace <= 0.0f64 || det <= 1.0e-30f64 * (trace * trace * trace) {
+        fail err("mesh inertia tensor is degenerate or non-positive-definite")
+    }
+    let inv = 1.0f64 / det
+    let o00 = (c00 * inv).to_f32()
+    let o01 = (c01 * inv).to_f32()
+    let o02 = (c02 * inv).to_f32()
+    let o11 = (c11 * inv).to_f32()
+    let o12 = (c12 * inv).to_f32()
+    let o22 = (c22 * inv).to_f32()
+    if !std.f32.is_finite(o00) || !std.f32.is_finite(o01) || !std.f32.is_finite(o02) || !std.f32.is_finite(o11) || !std.f32.is_finite(o12) || !std.f32.is_finite(o22) {
+        fail err("mesh inverse inertia is not finite")
+    }
+    [
+        [o00, o01, o02],
+        [o01, o11, o12],
+        [o02, o12, o22],
+    ]
+}
+
+priv fn solid_bounding_radius(vertices: [[f32; 3]], com: [f32; 3]) -> f32 {
+    let bounding = 0.0f32
+    let i = 0u64
+    while i < vertices.len() {
+        let v = vertices[i]
+        let dx = v[0] - com[0]
+        let dy = v[1] - com[1]
+        let dz = v[2] - com[2]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > bounding {
+            bounding = d
+        }
+        i += 1u64
+    }
+    bounding
+}
+
+/// Compute centroid, inertia tensor, inverse inertia, and bounding radius for
+/// a uniform-density triangle mesh.
+pub fn solid_props(vertices: [[f32; 3]], faces: [[u32; 3]], mass: f32, closed: bool) -> SolidProps fails { Error } {
+    if !closed && mass > 0.0f32 {
+        fail err("dynamic triangle mesh must be closed with consistent outward winding")
+    }
+    let vol = signed_volume(vertices, faces)
+    if !std.f64.is_finite(vol) {
+        fail err("mesh volume is not finite")
+    }
+    if closed && vol <= 0.0f64 {
+        fail err("shape winding is inward; faces must be counter-clockwise viewed from outside")
+    }
+    if mass <= 0.0f32 {
+        let com = [0.0f32, 0.0f32, 0.0f32]
+        if closed && vol > 0.0f64 {
+            let csum = V3d.zero()
+            let i = 0u64
+            while i < faces.len() {
+                let f = faces[i]
+                let a = solid_v3d(vertices[f[0].to_u64()])
+                let b = solid_v3d(vertices[f[1].to_u64()])
+                let c = solid_v3d(vertices[f[2].to_u64()])
+                let vt = V3d.dot(a, V3d.cross(b, c)) / 6.0f64
+                let s = V3d.add(V3d.add(a, b), c)
+                csum = V3d.add(csum, V3d.new(vt * s.x / 4.0f64, vt * s.y / 4.0f64, vt * s.z / 4.0f64))
+                i += 1u64
+            }
+            let cx = csum.x / vol
+            let cy = csum.y / vol
+            let cz = csum.z / vol
+            com = [cx.to_f32(), cy.to_f32(), cz.to_f32()]
+            if !std.f32.is_finite(com[0]) || !std.f32.is_finite(com[1]) || !std.f32.is_finite(com[2]) {
+                fail err("mesh centroid is not finite")
+            }
+        }
+        let bounding = solid_bounding_radius(vertices, com)
+        if !std.f32.is_finite(bounding) || bounding <= 0.0f32 {
+            fail err("mesh has degenerate bounding radius")
+        }
+        return SolidProps {
+            com: com,
+            inertia: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            inv_inertia: [
+                [0.0f32, 0.0f32, 0.0f32],
+                [0.0f32, 0.0f32, 0.0f32],
+                [0.0f32, 0.0f32, 0.0f32],
+            ],
+            bounding: bounding,
+        }
+    }
+    if vol <= 0.0f64 {
+        fail err("shape has non-positive volume")
+    }
+    let csum = V3d.zero()
+    let second = [
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+    ]
+    let i = 0u64
+    while i < faces.len() {
+        let f = faces[i]
+        let a = solid_v3d(vertices[f[0].to_u64()])
+        let b = solid_v3d(vertices[f[1].to_u64()])
+        let c = solid_v3d(vertices[f[2].to_u64()])
+        let vt = V3d.dot(a, V3d.cross(b, c)) / 6.0f64
+        let s = V3d.add(V3d.add(a, b), c)
+        csum = V3d.add(csum, V3d.new(vt * s.x / 4.0f64, vt * s.y / 4.0f64, vt * s.z / 4.0f64))
+        let scale = vt / 20.0f64
+        let ii = 0u64
+        while ii < 3u64 {
+            let jj = 0u64
+            while jj < 3u64 {
+                let prod = 0.0f64
+                prod += V3d.at(a, ii) * V3d.at(a, jj)
+                prod += V3d.at(b, ii) * V3d.at(b, jj)
+                prod += V3d.at(c, ii) * V3d.at(c, jj)
+                prod += V3d.at(s, ii) * V3d.at(s, jj)
+                second[ii][jj] = second[ii][jj] + scale * prod
+                jj += 1u64
+            }
+            ii += 1u64
+        }
+        i += 1u64
+    }
+    let c = V3d.new(csum.x / vol, csum.y / vol, csum.z / vol)
+    let com = [c.x.to_f32(), c.y.to_f32(), c.z.to_f32()]
+    if !std.f32.is_finite(com[0]) || !std.f32.is_finite(com[1]) || !std.f32.is_finite(com[2]) {
+        fail err("mesh centroid is not finite")
+    }
+    let density = mass.to_f64() / vol
+    let m = mass.to_f64()
+    let cs = [c.x, c.y, c.z]
+    let centered = [
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 0.0f64],
+    ]
+    let ci = 0u64
+    while ci < 3u64 {
+        let cj = 0u64
+        while cj < 3u64 {
+            centered[ci][cj] = second[ci][cj] * density - m * cs[ci] * cs[cj]
+            cj += 1u64
+        }
+        ci += 1u64
+    }
+    let trace = centered[0][0] + centered[1][1] + centered[2][2]
+    let inertia_mat = [
+        [trace - centered[0][0], -centered[0][1], -centered[0][2]],
+        [-centered[1][0], trace - centered[1][1], -centered[1][2]],
+        [-centered[2][0], -centered[2][1], trace - centered[2][2]],
+    ]
+    let inv_inertia = invert_symmetric_3x3(inertia_mat)?
+    let bounding = solid_bounding_radius(vertices, com)
+    if !std.f32.is_finite(bounding) || bounding <= 0.0f32 {
+        fail err("mesh has degenerate bounding radius")
+    }
+    let inertia = [
+        inertia_mat[0][0].to_f32(),
+        inertia_mat[1][1].to_f32(),
+        inertia_mat[2][2].to_f32(),
+        inertia_mat[0][1].to_f32(),
+        inertia_mat[0][2].to_f32(),
+        inertia_mat[1][2].to_f32(),
+    ]
+    SolidProps {
+        com: com,
+        inertia: inertia,
+        inv_inertia: inv_inertia,
+        bounding: bounding,
+    }
+}

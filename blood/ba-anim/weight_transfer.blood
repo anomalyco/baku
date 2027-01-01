@@ -1,0 +1,1748 @@
+namespace ba_anim.weight_transfer
+
+// Garment and accessory weight transfer, rigid-island binding, game-skeleton
+// reduction, covered body-face masking and posed poke-through QA.
+// Uses a flat contiguous bounding-volume hierarchy with normal-filtered
+// barycentric support-triangle projection so inner sleeves near the ribcage
+// or adjacent fingers/thighs never bleed across opposing surfaces.
+
+pub const DEFAULT_MAX_INFLUENCES: u64 = 4u64
+pub const DEFAULT_MIN_WEIGHT: f32 = 1e-4
+pub const DEFAULT_MIN_NORMAL_DOT: f32 = -0.15
+pub const DEFAULT_SMOOTH_ITERS: u64 = 2u64
+pub const DEFAULT_SMOOTH_ALPHA: f32 = 0.35
+pub const DEFAULT_MASK_MARGIN_M: f32 = 0.012
+pub const DEFAULT_POKE_SHELL_M: f32 = 0.025
+pub const DEFAULT_POKE_TOL_M: f32 = 0.0005
+priv const wt_BVH_LEAF_SIZE: u64 = 4u64
+
+/// How projected weights are post-processed across the target mesh.
+@derive(Copy, Eq, Hash, Show)
+pub enum TransferMode {
+    /// Barycentric support-triangle interpolation followed by Laplacian edge smoothing.
+    Smooth
+    /// Connected mesh components bind 100% to their single dominant bone.
+    RigidIslands
+    /// Entire target mesh binds 100% to a single bone.
+    SingleBone
+}
+
+pub fn TransferMode.default() -> TransferMode {
+    .Smooth
+}
+
+/// Target skeleton profile for optional game-engine bone reduction.
+@derive(Copy, Eq, Hash, Show)
+pub enum GameRigPreset {
+    Mixamo
+    UeMannequin
+    MhrCore
+}
+
+pub fn GameRigPreset.parse(s: str) -> GameRigPreset fails { ba_anim.AnimError } {
+    let lower = std.text.ascii_lower_str(std.text.trim(s))
+    match lower {
+        "mixamo" => .Mixamo,
+        "ue_mannequin" | "ue5" | "ue" | "mannequin" => .UeMannequin,
+        "mhr_core" | "core" => .MhrCore,
+        _ => fail ba_anim.err("unknown game rig preset `${lower}` (expected mixamo, ue_mannequin or mhr_core)"),
+    }
+}
+
+/// Configuration for `transfer_weights`.
+pub struct WeightTransferOptions {
+    pub mode: TransferMode = .Smooth
+    pub max_influences: u64 = DEFAULT_MAX_INFLUENCES
+    pub min_weight: f32 = DEFAULT_MIN_WEIGHT
+    pub min_normal_dot: f32 = DEFAULT_MIN_NORMAL_DOT
+    pub smooth_iters: u64 = DEFAULT_SMOOTH_ITERS
+    pub smooth_alpha: f32 = DEFAULT_SMOOTH_ALPHA
+    pub single_bone: Option<str> = .None
+    pub reduce_to: Option<GameRigPreset> = .None
+    pub mask_covered_body: bool = false
+    pub mask_margin_m: f32 = DEFAULT_MASK_MARGIN_M
+}
+
+pub fn WeightTransferOptions.default() -> WeightTransferOptions {
+    WeightTransferOptions {}
+}
+
+/// Per-group sparse output column ready for batch vertex-group assignment.
+pub struct BoneWeightGroup {
+    pub name: str
+    pub indices: Vec<i32>
+    pub weights: Vec<f32>
+}
+
+/// Result of pure weight transfer.
+pub struct WeightTransferOutput {
+    pub bone_names: Vec<str>
+    /// Normalized sparse `(bone_index, weight)` per target vertex (`1..=max_influences`, sum = 1.0).
+    pub vertex_weights: Vec<Vec<(u32, f32)>>
+    pub groups: Vec<BoneWeightGroup>
+    pub island_count: u64
+    pub fallback_vertices: u64
+    pub max_projection_distance_m: f32
+    pub covered_body_vertices: Vec<i32>
+    pub transfer_us: u64
+}
+
+/// One detected skin-through-garment penetration sample.
+@derive(Copy)
+pub struct PokeThroughSample {
+    pub body_triangle: u64
+    pub garment_triangle: u64
+    pub penetration_mm: f32
+    pub position: [f32; 3]
+}
+
+/// Result of a posed skin-vs-garment poke-through audit.
+pub struct PokeThroughReport {
+    pub ok: bool
+    pub penetrating_triangles: u64
+    pub penetrating_vertices: u64
+    pub max_penetration_mm: f32
+    pub samples: Vec<PokeThroughSample>
+    pub check_us: u64
+}
+
+/// Project the report's sorted samples to at most `limit` entries at a
+/// command/wire boundary; the core report keeps the full uncapped sample list.
+pub fn PokeThroughReport.top_samples(r: PokeThroughReport, limit: u64) -> Vec<PokeThroughSample> {
+    let count = if limit < r.samples.len() { limit } else { r.samples.len() }
+    let out = Vec.with_capacity<PokeThroughSample>(count)
+    for i in 0u64..count {
+        out.push(r.samples[i])
+    }
+    out
+}
+
+priv struct wt_prim_tri {
+    priv a: math.Vec3
+    priv b: math.Vec3
+    priv c: math.Vec3
+    priv normal: math.Vec3
+    priv verts: [u32; 3]
+    priv orig_idx: u64
+}
+
+@derive(Copy)
+priv struct wt_aabb {
+    priv min: math.Vec3
+    priv max: math.Vec3
+}
+
+priv fn wt_aabb_empty() -> wt_aabb {
+    wt_aabb {
+        min: math.Vec3.splat(std.f32.INFINITY),
+        max: math.Vec3.splat(std.f32.NEG_INFINITY),
+    }
+}
+
+priv fn wt_aabb_grow_point(mut bb: wt_aabb, p: math.Vec3) {
+    bb.min = math.Vec3.min(bb.min, p)
+    bb.max = math.Vec3.max(bb.max, p)
+}
+
+priv fn wt_aabb_union(a: wt_aabb, b: wt_aabb) -> wt_aabb {
+    wt_aabb {
+        min: math.Vec3.min(a.min, b.min),
+        max: math.Vec3.max(a.max, b.max),
+    }
+}
+
+priv fn wt_aabb_dist_sq(bb: wt_aabb, p: math.Vec3) -> f32 {
+    let clamped = math.Vec3.clamp(p, bb.min, bb.max)
+    math.Vec3.distance_sq(p, clamped)
+}
+
+@derive(Copy)
+priv struct wt_bvh_node {
+    priv bounds: wt_aabb
+    priv left_or_start: u32
+    priv right: u32
+    priv count: u32
+}
+
+priv struct wt_tri_bvh {
+    priv nodes: Vec<wt_bvh_node>
+    priv prims: Vec<wt_prim_tri>
+}
+
+@derive(Copy)
+priv struct wt_tri_hit {
+    priv orig_idx: u64
+    priv verts: [u32; 3]
+    priv closest: math.Vec3
+    priv normal: math.Vec3
+    priv bary: [f32; 3]
+    priv dist_sq: f32
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct wt_edge_key {
+    priv a: u32
+    priv b: u32
+}
+
+/// Exact Voronoi-region closest point on triangle `(a, b, c)` with barycentric coordinates `(u, v, w)`.
+priv fn wt_closest_point_on_triangle(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (math.Vec3, [f32; 3], f32) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = math.Vec3.dot(ab, ap)
+    let d2 = math.Vec3.dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (a, [1.0f32, 0.0f32, 0.0f32], math.Vec3.distance_sq(p, a))
+    }
+
+    let bp = p.sub(b)
+    let d3 = math.Vec3.dot(ab, bp)
+    let d4 = math.Vec3.dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (b, [0.0f32, 1.0f32, 0.0f32], math.Vec3.distance_sq(p, b))
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let denom = d1 - d3
+        let v = if std.f32.abs(denom) > 1e-12f32 { d1 / denom } else { 0.0f32 }
+        let pt = a.add(ab.scale(v))
+        return (pt, [1.0f32 - v, v, 0.0f32], math.Vec3.distance_sq(p, pt))
+    }
+
+    let cp = p.sub(c)
+    let d5 = math.Vec3.dot(ab, cp)
+    let d6 = math.Vec3.dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (c, [0.0f32, 0.0f32, 1.0f32], math.Vec3.distance_sq(p, c))
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let denom = d2 - d6
+        let w = if std.f32.abs(denom) > 1e-12f32 { d2 / denom } else { 0.0f32 }
+        let pt = a.add(ac.scale(w))
+        return (pt, [1.0f32 - w, 0.0f32, w], math.Vec3.distance_sq(p, pt))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if std.f32.abs(denom) > 1e-12f32 {
+            (d4 - d3) / denom
+        } else {
+            0.0f32
+        }
+        let pt = b.add(c.sub(b).scale(w))
+        return (pt, [0.0f32, 1.0f32 - w, w], math.Vec3.distance_sq(p, pt))
+    }
+
+    let sum = va + vb + vc
+    if std.f32.abs(sum) <= 1e-12f32 {
+        return (a, [1.0f32, 0.0f32, 0.0f32], math.Vec3.distance_sq(p, a))
+    }
+    let inv_denom = 1.0f32 / sum
+    let v = std.f32.clamp(vb * inv_denom, 0.0f32, 1.0f32)
+    let w = std.f32.clamp(vc * inv_denom, 0.0f32, 1.0f32)
+    let u = std.f32.max(1.0f32 - v - w, 0.0f32)
+    let norm = u + v + w
+    let uu = if norm > 1e-8f32 { u / norm } else { 1.0f32 }
+    let vv = if norm > 1e-8f32 { v / norm } else { 0.0f32 }
+    let ww = if norm > 1e-8f32 { w / norm } else { 0.0f32 }
+    let pt = a.scale(uu).add(b.scale(vv)).add(c.scale(ww))
+    (pt, [uu, vv, ww], math.Vec3.distance_sq(p, pt))
+}
+
+priv fn wt_v3_axis(v: math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 {
+        v.x
+    } else if axis == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+priv fn wt_bvh_build_recursive(
+    mut nodes: Vec<wt_bvh_node>,
+    mut indices: Vec<u64>,
+    centroids: [math.Vec3],
+    tri_bounds: [wt_aabb],
+    start: u64,
+    end: u64,
+) -> u32 {
+    let node_idx = nodes.len().to_u32()
+    nodes.push(wt_bvh_node {
+        bounds: wt_aabb_empty(),
+        left_or_start: 0u32,
+        right: 0u32,
+        count: 0u32,
+    })
+
+    let bounds = wt_aabb_empty()
+    let c_bounds = wt_aabb_empty()
+    for j in start..end {
+        let idx = indices[j]
+        let merged = wt_aabb_union(bounds, tri_bounds[idx])
+        bounds.min = merged.min
+        bounds.max = merged.max
+        wt_aabb_grow_point(mut c_bounds, centroids[idx])
+    }
+
+    let count = end - start
+    if count <= wt_BVH_LEAF_SIZE {
+        nodes[node_idx.to_u64()] = wt_bvh_node {
+            bounds: bounds,
+            left_or_start: start.to_u32(),
+            right: 0u32,
+            count: count.to_u32(),
+        }
+        return node_idx
+    }
+
+    let extent = c_bounds.max.sub(c_bounds.min)
+    let axis = if extent.x >= extent.y && extent.x >= extent.z {
+        0u64
+    } else if extent.y >= extent.z {
+        1u64
+    } else {
+        2u64
+    }
+
+    let mid = start + count / 2u64
+    if wt_v3_axis(extent, axis) > 1e-7f32 {
+        let seg = Vec.with_capacity<u64>(count)
+        for j in start..end {
+            seg.push(indices[j])
+        }
+        seg.sort_by { a, b =>
+            ba_anim.f32_total_cmp(wt_v3_axis(centroids[a], axis), wt_v3_axis(centroids[b], axis))
+        }
+        for j in 0..seg.len() {
+            indices[start + j] = seg[j]
+        }
+    }
+
+    let left = wt_bvh_build_recursive(mut nodes, mut indices, centroids, tri_bounds, start, mid)
+    let right = wt_bvh_build_recursive(mut nodes, mut indices, centroids, tri_bounds, mid, end)
+    nodes[node_idx.to_u64()] = wt_bvh_node {
+        bounds: bounds,
+        left_or_start: left,
+        right: right,
+        count: 0u32,
+    }
+    node_idx
+}
+
+priv fn wt_tri_bvh_build(positions: [[f32; 3]], triangles: [[u32; 3]]) -> Result<wt_tri_bvh, ba_anim.AnimError> {
+    if !(positions.len() > 0u64 && triangles.len() > 0u64) {
+        return .Err(ba_anim.err("BVH source mesh must contain vertices and triangles"))
+    }
+    let n_verts = positions.len()
+    let prims = Vec.with_capacity<wt_prim_tri>(triangles.len())
+    let centroids = Vec.with_capacity<math.Vec3>(triangles.len())
+    let tri_bounds = Vec.with_capacity<wt_aabb>(triangles.len())
+
+    for orig_idx in 0..triangles.len() {
+        let tri = triangles[orig_idx]
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        if !(i0 < n_verts && i1 < n_verts && i2 < n_verts) {
+            return .Err(ba_anim.err("triangle index out of bounds"))
+        }
+        let a = ba_anim.v3_from_arr(positions[i0])
+        let b = ba_anim.v3_from_arr(positions[i1])
+        let c = ba_anim.v3_from_arr(positions[i2])
+        let n_raw = b.sub(a).cross(c.sub(a))
+        let normal = if math.Vec3.length_sq(n_raw) > 1e-16f32 {
+            math.Vec3.normalize_or_zero(n_raw)
+        } else {
+            math.Vec3.ZERO
+        }
+        let bb = wt_aabb_empty()
+        wt_aabb_grow_point(mut bb, a)
+        wt_aabb_grow_point(mut bb, b)
+        wt_aabb_grow_point(mut bb, c)
+        prims.push(wt_prim_tri {
+            a: a,
+            b: b,
+            c: c,
+            normal: normal,
+            verts: tri,
+            orig_idx: orig_idx,
+        })
+        centroids.push(a.add(b).add(c).scale(1.0f32 / 3.0f32))
+        tri_bounds.push(bb)
+    }
+
+    let indices = Vec.with_capacity<u64>(prims.len())
+    for j in 0..prims.len() {
+        indices.push(j)
+    }
+    let nodes = Vec.with_capacity<wt_bvh_node>(prims.len() * 2u64)
+    wt_bvh_build_recursive(mut nodes, mut indices, centroids.view_of(), tri_bounds.view_of(), 0u64, prims.len())
+
+    let ordered_prims = Vec.with_capacity<wt_prim_tri>(prims.len())
+    for j in 0..indices.len() {
+        ordered_prims.push(prims[indices[j]].clone())
+    }
+    .Ok(wt_tri_bvh { nodes: nodes, prims: ordered_prims })
+}
+
+priv fn wt_bvh_nearest_filtered(
+    bvh: wt_tri_bvh,
+    p: math.Vec3,
+    n_target: Option<math.Vec3>,
+    min_normal_dot: f32,
+    max_dist_sq: f32,
+) -> Option<wt_tri_hit> {
+    if bvh.nodes.len() == 0u64 {
+        return .None
+    }
+    let best: Option<wt_tri_hit> = .None
+    let best_d2 = max_dist_sq
+    let stack = Vec.with_capacity<u32>(64u64)
+    stack.push(0u32)
+
+    while stack.len() > 0u64 {
+        let node_u32 = stack.pop() ?? 0u32
+        let node = bvh.nodes[node_u32.to_u64()]
+        if wt_aabb_dist_sq(node.bounds, p) >= best_d2 {
+            continue
+        }
+        if node.count > 0u32 {
+            let start = node.left_or_start.to_u64()
+            let end = start + node.count.to_u64()
+            for k in start..end {
+                let prim = bvh.prims[k]
+                if n_target is .Some(nt) {
+                    if math.Vec3.length_sq(prim.normal) > 0.5f32 && math.Vec3.dot(nt, prim.normal) <= min_normal_dot {
+                        continue
+                    }
+                }
+                let tri = wt_closest_point_on_triangle(p, prim.a, prim.b, prim.c)
+                let closest = tri.0
+                let bary = tri.1
+                let d2 = tri.2
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best = .Some(wt_tri_hit {
+                        orig_idx: prim.orig_idx,
+                        verts: prim.verts,
+                        closest: closest,
+                        normal: prim.normal,
+                        bary: bary,
+                        dist_sq: d2,
+                    })
+                }
+            }
+        } else {
+            let l_idx = node.left_or_start
+            let r_idx = node.right
+            let dl = wt_aabb_dist_sq(bvh.nodes[l_idx.to_u64()].bounds, p)
+            let dr = wt_aabb_dist_sq(bvh.nodes[r_idx.to_u64()].bounds, p)
+            // Push farther child first so the nearer child is popped and tightens `best_d2` immediately.
+            if dl <= dr {
+                if dr < best_d2 {
+                    stack.push(r_idx)
+                }
+                if dl < best_d2 {
+                    stack.push(l_idx)
+                }
+            } else {
+                if dl < best_d2 {
+                    stack.push(l_idx)
+                }
+                if dr < best_d2 {
+                    stack.push(r_idx)
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Compute smooth area-weighted vertex normals for a triangle mesh.
+pub fn compute_vertex_normals(positions: [[f32; 3]], triangles: [[u32; 3]]) -> Vec<Option<math.Vec3>> {
+    let n = positions.len()
+    let accum = Vec.with_capacity<math.Vec3>(n)
+    for _ in 0..n {
+        accum.push(math.Vec3.ZERO)
+    }
+    for t_idx in 0..triangles.len() {
+        let tri = triangles[t_idx]
+        let u0 = tri[0].to_u64()
+        let u1 = tri[1].to_u64()
+        let u2 = tri[2].to_u64()
+        if u0 >= n || u1 >= n || u2 >= n {
+            continue
+        }
+        let a = ba_anim.v3_from_arr(positions[u0])
+        let b = ba_anim.v3_from_arr(positions[u1])
+        let c = ba_anim.v3_from_arr(positions[u2])
+        let fn_area = b.sub(a).cross(c.sub(a))
+        accum[u0] = accum[u0].add(fn_area)
+        accum[u1] = accum[u1].add(fn_area)
+        accum[u2] = accum[u2].add(fn_area)
+    }
+    let out = Vec.with_capacity<Option<math.Vec3>>(n)
+    for i in 0..n {
+        let v = accum[i]
+        if math.Vec3.length_sq(v) > 1e-14f32 {
+            out.push(.Some(math.Vec3.normalize_or_zero(v)))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+priv fn wt_build_adjacency(n_verts: u64, triangles: [[u32; 3]]) -> Vec<Vec<u64>> {
+    let adj = Vec.with_capacity<Vec<u64>>(n_verts)
+    for _ in 0..n_verts {
+        adj.push(Vec.new<u64>())
+    }
+    for t_idx in 0..triangles.len() {
+        let tri = triangles[t_idx]
+        let a = tri[0].to_u64()
+        let b = tri[1].to_u64()
+        let c = tri[2].to_u64()
+        if a >= n_verts || b >= n_verts || c >= n_verts {
+            continue
+        }
+        if a != b {
+            adj[a].push(b)
+            adj[b].push(a)
+        }
+        if b != c {
+            adj[b].push(c)
+            adj[c].push(b)
+        }
+        if c != a {
+            adj[c].push(a)
+            adj[a].push(c)
+        }
+    }
+    for i in 0..n_verts {
+        adj[i].sort_unstable()
+        adj[i].dedup()
+    }
+    adj
+}
+
+priv fn wt_connected_islands(n_verts: u64, adj: [Vec<u64>]) -> Vec<Vec<u64>> {
+    let visited = Vec.filled<bool>(n_verts, false)
+    let islands = Vec.with_capacity<Vec<u64>>(1u64)
+    let queue = Vec.with_capacity<u64>(16u64)
+    for start in 0..n_verts {
+        if visited[start] {
+            continue
+        }
+        visited[start] = true
+        queue.clear()
+        queue.push(start)
+        let comp = Vec.with_capacity<u64>(1u64)
+        let head = 0u64
+        while head < queue.len() {
+            let u = queue[head]
+            head = head + 1u64
+            comp.push(u)
+            let n_nb = adj[u].len()
+            for k in 0..n_nb {
+                let v = adj[u][k]
+                if !visited[v] {
+                    visited[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+        islands.push(comp)
+    }
+    islands
+}
+
+priv fn wt_add_sparse_weight(mut dst: Vec<(u32, f32)>, bone: u32, w: f32) {
+    if !std.f32.is_finite(w) || w <= 0.0f32 {
+        return
+    }
+    for j in 0..dst.len() {
+        if dst[j].0 == bone {
+            let old = dst[j].1
+            dst[j] = (bone, old + w)
+            return
+        }
+    }
+    dst.push((bone, w))
+}
+
+/// Prune dust `< min_weight`, keep top `max_influences`, and normalize to exact sum `1.0`.
+pub fn prune_and_normalize_weights(
+    mut weights: Vec<Vec<(u32, f32)>>,
+    max_influences: u64,
+    min_weight: f32,
+    fallback_bone: u32,
+) {
+    let cap = if max_influences < 1u64 { 1u64 } else { max_influences }
+    for i in 0..weights.len() {
+        let best_before: u32 = fallback_bone
+        let best_w: f32 = std.f32.NEG_INFINITY
+        let has_best = false
+        for j in 0..weights[i].len() {
+            let b = weights[i][j].0
+            let w = weights[i][j].1
+            if std.f32.is_finite(w) && w > 0.0f32 {
+                let ord = ba_anim.f32_total_cmp(w, best_w)
+                if !has_best {
+                    best_before = b
+                    best_w = w
+                    has_best = true
+                } else if ord is .Greater {
+                    best_before = b
+                    best_w = w
+                } else if ord is .Equal && b < best_before {
+                    best_before = b
+                }
+            }
+        }
+
+        weights[i].retain { p => std.f32.is_finite(p.1) && p.1 >= min_weight }
+        weights[i].sort_by { a, b =>
+            let cw = ba_anim.f32_total_cmp(b.1, a.1)
+            if cw is .Equal {
+                if a.0 < b.0 {
+                    .Less
+                } else if a.0 > b.0 {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            } else {
+                cw
+            }
+        }
+        if weights[i].len() > cap {
+            weights[i].truncate(cap)
+        }
+        let sum64 = 0.0f64
+        let max_w = 0.0f32
+        for j in 0..weights[i].len() {
+            let w = weights[i][j].1
+            sum64 = sum64 + w.to_f64()
+            if w > max_w {
+                max_w = w
+            }
+        }
+        if std.f64.is_finite(sum64) {
+            if sum64 > 1.0e-12f64 {
+                let inv64 = 1.0f64 / sum64
+                for j in 0..weights[i].len() {
+                    let b = weights[i][j].0
+                    let w = weights[i][j].1
+                    weights[i][j] = (b, (w.to_f64() * inv64).to_f32())
+                }
+            } else {
+                weights[i].clear()
+                weights[i].push((best_before, 1.0f32))
+            }
+        } else if max_w > 0.0f32 {
+            let max64 = max_w.to_f64()
+            let scaled_sum = 0.0f64
+            for j in 0..weights[i].len() {
+                scaled_sum = scaled_sum + (weights[i][j].1.to_f64() / max64)
+            }
+            if std.f64.is_finite(scaled_sum) && scaled_sum > 0.0f64 {
+                for j in 0..weights[i].len() {
+                    let b = weights[i][j].0
+                    let w = weights[i][j].1
+                    weights[i][j] = (b, ((w.to_f64() / max64) / scaled_sum).to_f32())
+                }
+            } else {
+                weights[i].clear()
+                weights[i].push((best_before, 1.0f32))
+            }
+        } else {
+            weights[i].clear()
+            weights[i].push((best_before, 1.0f32))
+        }
+    }
+}
+
+priv fn wt_laplacian_smooth_weights(
+    mut weights: Vec<Vec<(u32, f32)>>,
+    adj: [Vec<u64>],
+    iters: u64,
+    alpha: f32,
+) {
+    let clamped_alpha = std.f32.clamp(alpha, 0.0f32, 1.0f32)
+    if iters == 0u64 || clamped_alpha <= 1e-6f32 {
+        return
+    }
+    let n = weights.len()
+    let next = Vec.with_capacity<Vec<(u32, f32)>>(n)
+    for _ in 0..n {
+        next.push(Vec.new<(u32, f32)>())
+    }
+    for _ in 0..iters {
+        for i in 0..n {
+            next[i].clear()
+            let nbrs = adj[i].view_of()
+            if nbrs.len() == 0u64 {
+                for j in 0..weights[i].len() {
+                    let p = weights[i][j]
+                    next[i].push((p.0, p.1))
+                }
+                continue
+            }
+            let keep = 1.0f32 - clamped_alpha
+            for j in 0..weights[i].len() {
+                let p = weights[i][j]
+                wt_add_sparse_weight(mut next[i], p.0, p.1 * keep)
+            }
+            let nbr_scale = clamped_alpha / (nbrs.len().to_f32())
+            for k in 0..nbrs.len() {
+                let nb = nbrs[k]
+                for j in 0..weights[nb].len() {
+                    let p = weights[nb][j]
+                    wt_add_sparse_weight(mut next[i], p.0, p.1 * nbr_scale)
+                }
+            }
+        }
+        for i in 0..n {
+            weights[i].clear()
+            for j in 0..next[i].len() {
+                let p = next[i][j]
+                weights[i].push((p.0, p.1))
+            }
+        }
+    }
+}
+
+priv fn wt_normalize_token(name: str) -> str {
+    let s0 = std.text.ascii_lower_str(std.text.trim(name))
+    let s1 = try { std.text.rsplit_once(s0, ":")?.after.clone() } catch {
+        std.NotFound { .. } => s0.clone(),
+    }
+    let s2 = try { std.text.rsplit_once(s1, "|")?.after.clone() } catch {
+        std.NotFound { .. } => s1.clone(),
+    }
+    let s3 = std.text.replace(s2, " ", "_")
+    let s4 = std.text.replace(s3, "-", "_")
+    std.text.replace(s4, ".", "_")
+}
+
+priv fn wt_is_helper_bone_token(t: str) -> bool {
+    if t == "body_world" {
+        return true
+    }
+    if std.text.contains(t, "_twist") {
+        return true
+    }
+    if std.text.ends_with(t, "_proc") || std.text.ends_with(t, "_null") || std.text.ends_with(t, "_end") {
+        return true
+    }
+    if std.text.contains(t, "talocrural")
+        || std.text.contains(t, "subtalar")
+        || std.text.contains(t, "transversetarsal")
+        || std.text.contains(t, "tongue")
+        || std.text.contains(t, "teeth")
+    {
+        return true
+    }
+    t == "c_jaw" || t == "jaw" || t == "l_eye" || t == "r_eye" || t == "eye_l" || t == "eye_r"
+}
+
+priv fn wt_hand_name(preset: GameRigPreset, is_left: bool) -> str {
+    match preset {
+        .Mixamo => if is_left { "mixamorig:LeftHand" } else { "mixamorig:RightHand" },
+        .UeMannequin => if is_left { "hand_l" } else { "hand_r" },
+        .MhrCore => if is_left { "l_wrist" } else { "r_wrist" },
+    }
+}
+
+priv fn wt_finger_name(preset: GameRigPreset, is_left: bool, digit: str, seg: u64) -> str {
+    match preset {
+        .Mixamo => {
+            let side = if is_left { "Left" } else { "Right" }
+            let d = match digit {
+                "thumb" => "Thumb",
+                "index" => "Index",
+                "middle" => "Middle",
+                "ring" => "Ring",
+                _ => "Pinky",
+            }
+            "mixamorig:${side}Hand${d}${seg}"
+        }
+        .UeMannequin => {
+            let s = if is_left { "l" } else { "r" }
+            let seg2 = if seg < 10u64 { "0${seg}" } else { "${seg}" }
+            "${digit}_${seg2}_${s}"
+        }
+        .MhrCore => {
+            let s = if is_left { "l" } else { "r" }
+            "${s}_${digit}${seg}"
+        }
+    }
+}
+
+priv fn wt_core_role_name(preset: GameRigPreset, role: ba_anim.fullbody_ik.HumanoidRole) -> str {
+    match preset {
+        .Mixamo => match role {
+            .Pelvis => "mixamorig:Hips",
+            .Spine => "mixamorig:Spine",
+            .Spine1 => "mixamorig:Spine1",
+            .Chest => "mixamorig:Spine2",
+            .Neck => "mixamorig:Neck",
+            .Head => "mixamorig:Head",
+            .LShoulder => "mixamorig:LeftShoulder",
+            .LUpperArm => "mixamorig:LeftArm",
+            .LForearm => "mixamorig:LeftForeArm",
+            .LHand => "mixamorig:LeftHand",
+            .RShoulder => "mixamorig:RightShoulder",
+            .RUpperArm => "mixamorig:RightArm",
+            .RForearm => "mixamorig:RightForeArm",
+            .RHand => "mixamorig:RightHand",
+            .LThigh => "mixamorig:LeftUpLeg",
+            .LShin => "mixamorig:LeftLeg",
+            .LFoot => "mixamorig:LeftFoot",
+            .LToe => "mixamorig:LeftToeBase",
+            .RThigh => "mixamorig:RightUpLeg",
+            .RShin => "mixamorig:RightLeg",
+            .RFoot => "mixamorig:RightFoot",
+            .RToe => "mixamorig:RightToeBase",
+        },
+        .UeMannequin => match role {
+            .Pelvis => "pelvis",
+            .Spine => "spine_01",
+            .Spine1 => "spine_02",
+            .Chest => "spine_03",
+            .Neck => "neck_01",
+            .Head => "head",
+            .LShoulder => "clavicle_l",
+            .LUpperArm => "upperarm_l",
+            .LForearm => "lowerarm_l",
+            .LHand => "hand_l",
+            .RShoulder => "clavicle_r",
+            .RUpperArm => "upperarm_r",
+            .RForearm => "lowerarm_r",
+            .RHand => "hand_r",
+            .LThigh => "thigh_l",
+            .LShin => "calf_l",
+            .LFoot => "foot_l",
+            .LToe => "ball_l",
+            .RThigh => "thigh_r",
+            .RShin => "calf_r",
+            .RFoot => "foot_r",
+            .RToe => "ball_r",
+        },
+        .MhrCore => match role {
+            .Pelvis => "root",
+            .Spine => "c_spine0",
+            .Spine1 => "c_spine1",
+            .Chest => "c_spine3",
+            .Neck => "c_neck",
+            .Head => "c_head",
+            .LShoulder => "l_clavicle",
+            .LUpperArm => "l_uparm",
+            .LForearm => "l_lowarm",
+            .LHand => "l_wrist",
+            .RShoulder => "r_clavicle",
+            .RUpperArm => "r_uparm",
+            .RForearm => "r_lowarm",
+            .RHand => "r_wrist",
+            .LThigh => "l_upleg",
+            .LShin => "l_lowleg",
+            .LFoot => "l_foot",
+            .LToe => "l_ball",
+            .RThigh => "r_upleg",
+            .RShin => "r_lowleg",
+            .RFoot => "r_foot",
+            .RToe => "r_ball",
+        },
+    }
+}
+
+priv fn wt_canonical_game_bone_name(token: str, preset: GameRigPreset) -> Option<str> {
+    if wt_is_helper_bone_token(token) {
+        return .None
+    }
+
+    // Finger mapping (5 digits x 3 phalanges per hand; metacarpal `*0` collapses to hand/wrist except thumb0->thumb1!).
+    for si in 0..2u64 {
+        let is_left = si == 0u64
+        let matches_side = if is_left {
+            std.text.starts_with(token, "l_")
+                || std.text.ends_with(token, "_l")
+                || std.text.starts_with(token, "left")
+        } else {
+            std.text.starts_with(token, "r_")
+                || std.text.ends_with(token, "_r")
+                || std.text.starts_with(token, "right")
+        }
+        if matches_side {
+            for di in 0..5u64 {
+                let digit = if di == 0u64 {
+                    "thumb"
+                } else if di == 1u64 {
+                    "index"
+                } else if di == 2u64 {
+                    "middle"
+                } else if di == 3u64 {
+                    "ring"
+                } else {
+                    "pinky"
+                }
+                if std.text.contains(token, digit) {
+                    // Metacarpal `pinky0`/`index0`/`ring0`/`middle0` collapse to wrist/hand; `thumb0`/`thumb1` -> phalanx 1.
+                    let seg: u64 = if std.text.ends_with(token, "0") || std.text.contains(token, "0_") {
+                        if digit == "thumb" { 1u64 } else { 0u64 }
+                    } else if std.text.ends_with(token, "3") || std.text.contains(token, "3_") || std.text.contains(token, "_03") {
+                        3u64
+                    } else if std.text.ends_with(token, "2") || std.text.contains(token, "2_") || std.text.contains(token, "_02") {
+                        2u64
+                    } else {
+                        1u64
+                    }
+                    if seg == 0u64 {
+                        return .Some(wt_hand_name(preset, is_left))
+                    }
+                    return .Some(wt_finger_name(preset, is_left, digit, seg))
+                }
+            }
+        }
+    }
+
+    // Core body role mapping.
+    let role_opt = ba_anim.fullbody_ik.HumanoidRole.from_bone_name(token)
+    let role = match role_opt {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    .Some(wt_core_role_name(preset, role))
+}
+
+priv fn wt_infer_helper_fallback(token: str, preset: GameRigPreset) -> str {
+    let left = std.text.starts_with(token, "l_") || std.text.ends_with(token, "_l") || std.text.contains(token, "left")
+    let stripped = if std.text.contains(token, "uparm") || std.text.contains(token, "upperarm") {
+        if left { "l_uparm" } else { "r_uparm" }
+    } else if std.text.contains(token, "lowarm") || std.text.contains(token, "forearm") || std.text.contains(token, "lowerarm") {
+        if left { "l_lowarm" } else { "r_lowarm" }
+    } else if std.text.contains(token, "wrist") {
+        if left { "l_wrist" } else { "r_wrist" }
+    } else if std.text.contains(token, "upleg") || std.text.contains(token, "thigh") {
+        if left { "l_upleg" } else { "r_upleg" }
+    } else if std.text.contains(token, "lowleg") || std.text.contains(token, "shin") || std.text.contains(token, "calf") {
+        if left { "l_lowleg" } else { "r_lowleg" }
+    } else if std.text.contains(token, "talocrural")
+        || std.text.contains(token, "subtalar")
+        || std.text.contains(token, "transversetarsal")
+        || std.text.contains(token, "foot")
+        || std.text.contains(token, "ankle")
+    {
+        if left { "l_foot" } else { "r_foot" }
+    } else if std.text.contains(token, "neck") {
+        "c_neck"
+    } else if std.text.contains(token, "head")
+        || std.text.contains(token, "jaw")
+        || std.text.contains(token, "teeth")
+        || std.text.contains(token, "tongue")
+        || std.text.contains(token, "eye")
+    {
+        "c_head"
+    } else {
+        "root"
+    }
+    match wt_canonical_game_bone_name(stripped, preset) {
+        .Some(c) => c,
+        .None => match preset {
+            .Mixamo => "mixamorig:Hips",
+            .UeMannequin => "pelvis",
+            .MhrCore => "root",
+        },
+    }
+}
+
+/// Collapse helper/twist/procedural bones into a clean game skeleton (`mixamo`, `ue_mannequin`,
+/// or `mhr_core`), merging weights and re-normalizing to `max_influences` (default `4`).
+pub fn reduce_weights_to_game_rig(
+    bone_names: [str],
+    bone_parents: Option<[Option<u64>]>,
+    vertex_weights: [Vec<(u32, f32)>],
+    preset: GameRigPreset,
+    max_influences: u64,
+    min_weight: f32,
+) -> (Vec<str>, Vec<Vec<(u32, f32)>>) {
+    let tokens = Vec.with_capacity<str>(bone_names.len())
+    for i in 0..bone_names.len() {
+        tokens.push(wt_normalize_token(bone_names[i]))
+    }
+    let new_names = Vec.with_capacity<str>(bone_names.len())
+    let name_to_new: Map<str, u32> = Map.new<str, u32>()
+    let old_to_new = Vec.with_capacity<u32>(bone_names.len())
+
+    for i in 0..bone_names.len() {
+        let target: str = ""
+        let canon_opt = wt_canonical_game_bone_name(tokens[i], preset)
+        if canon_opt is .Some(c) {
+            target = c
+        } else {
+            // Walk parent hierarchy if provided to find nearest retained ancestor.
+            let mapped: Option<str> = .None
+            if bone_parents is .Some(parents) {
+                let cur: Option<u64> = if i < parents.len() { parents[i] } else { .None }
+                let guard = 0u64
+                let walking = true
+                while walking {
+                    if cur is .Some(p) {
+                        if guard > bone_names.len() || p >= bone_names.len() {
+                            break
+                        }
+                        guard = guard + 1u64
+                        if wt_canonical_game_bone_name(tokens[p], preset) is .Some(canon_p) {
+                            mapped = .Some(canon_p)
+                            break
+                        }
+                        cur = if p < parents.len() { parents[p] } else { .None }
+                    } else {
+                        break
+                    }
+                }
+            }
+            match mapped {
+                .Some(m) => target = m,
+                .None => target = wt_infer_helper_fallback(tokens[i], preset),
+            }
+        }
+        match name_to_new.lookup(target) {
+            .Some(id) => old_to_new.push(id),
+            .None => {
+                let id = new_names.len().to_u32()
+                new_names.push(target.clone())
+                name_to_new.insert(target.clone(), id)
+                old_to_new.push(id)
+            }
+        }
+    }
+
+    if new_names.len() == 0u64 {
+        let root_name = match preset {
+            .Mixamo => "mixamorig:Hips",
+            .UeMannequin => "pelvis",
+            .MhrCore => "root",
+        }
+        new_names.push(root_name)
+    }
+
+    let out_weights = Vec.with_capacity<Vec<(u32, f32)>>(vertex_weights.len())
+    for i in 0..vertex_weights.len() {
+        let merged = Vec.with_capacity<(u32, f32)>(vertex_weights[i].len())
+        for j in 0..vertex_weights[i].len() {
+            let b = vertex_weights[i][j].0
+            let w = vertex_weights[i][j].1
+            if b.to_u64() < old_to_new.len() {
+                let nb = old_to_new[b.to_u64()]
+                wt_add_sparse_weight(mut merged, nb, w)
+            }
+        }
+        out_weights.push(merged)
+    }
+    prune_and_normalize_weights(mut out_weights, max_influences, min_weight, 0u32)
+    (new_names, out_weights)
+}
+
+/// Pack per-vertex sparse weights into per-bone `BoneWeightGroup` columns, omitting empty groups.
+pub fn pack_weight_groups(
+    bone_names: [str],
+    vertex_weights: [Vec<(u32, f32)>],
+) -> Vec<BoneWeightGroup> {
+    let cols_idx = Vec.with_capacity<Vec<i32>>(bone_names.len())
+    let cols_w = Vec.with_capacity<Vec<f32>>(bone_names.len())
+    for _ in 0..bone_names.len() {
+        cols_idx.push(Vec.new<i32>())
+        cols_w.push(Vec.new<f32>())
+    }
+    for v_idx in 0..vertex_weights.len() {
+        let vi = v_idx.to_i32()
+        for j in 0..vertex_weights[v_idx].len() {
+            let b = vertex_weights[v_idx][j].0
+            let w = vertex_weights[v_idx][j].1
+            if w > 0.0f32 && b.to_u64() < bone_names.len() {
+                cols_idx[b.to_u64()].push(vi)
+                cols_w[b.to_u64()].push(w)
+            }
+        }
+    }
+    let out = Vec.with_capacity<BoneWeightGroup>(bone_names.len())
+    for i in 0..bone_names.len() {
+        if cols_idx[i].len() > 0u64 {
+            let indices = std.mem.replace(mut cols_idx[i], move Vec.new<i32>())
+            let weights = std.mem.replace(mut cols_w[i], move Vec.new<f32>())
+            out.push(BoneWeightGroup {
+                name: bone_names[i].clone(),
+                indices: indices,
+                weights: weights,
+            })
+        }
+    }
+    out
+}
+
+priv fn wt_boundary_vertices(n_verts: u64, triangles: [[u32; 3]]) -> Vec<bool> {
+    let edge_counts: Map<wt_edge_key, u32> = Map.new<wt_edge_key, u32>()
+    for t_idx in 0..triangles.len() {
+        let tri = triangles[t_idx]
+        for k in 0..3u64 {
+            let u = tri[k]
+            let v = if k == 0u64 { tri[1] } else if k == 1u64 { tri[2] } else { tri[0] }
+            if u == v {
+                continue
+            }
+            let key = if u < v {
+                wt_edge_key { a: u, b: v }
+            } else {
+                wt_edge_key { a: v, b: u }
+            }
+            let old: u32 = match edge_counts.lookup(key) {
+                .Some(c) => c,
+                .None => 0u32,
+            }
+            edge_counts.insert(key, old.wrapping_add(1u32))
+        }
+    }
+    let is_boundary = Vec.filled<bool>(n_verts, false)
+    edge_counts.for_each { key, count =>
+        if count == 1u32 {
+            let u = key.a.to_u64()
+            let v = key.b.to_u64()
+            if u < n_verts {
+                is_boundary[u] = true
+            }
+            if v < n_verts {
+                is_boundary[v] = true
+            }
+        }
+    }
+    is_boundary
+}
+
+/// Identify body vertices whose incident body triangles are all strictly enclosed beneath the
+/// garment shell within `margin_m` (used to populate a `Mask` vertex group preventing poke-through).
+pub fn compute_covered_body_mask(
+    body_positions: [[f32; 3]],
+    body_triangles: [[u32; 3]],
+    garment_positions: [[f32; 3]],
+    garment_triangles: [[u32; 3]],
+    margin_m: f32,
+) -> Result<Vec<i32>, ba_anim.AnimError> {
+    if body_positions.len() == 0u64
+        || body_triangles.len() == 0u64
+        || garment_positions.len() == 0u64
+        || garment_triangles.len() == 0u64
+    {
+        return .Ok(Vec.new<i32>())
+    }
+    let garment_bvh = wt_tri_bvh_build(garment_positions, garment_triangles)?
+    let garment_boundary = wt_boundary_vertices(garment_positions.len(), garment_triangles)
+    let body_normals = compute_vertex_normals(body_positions, body_triangles)
+    let m = std.f32.max(margin_m, 0.001f32)
+    let max_d2 = m * m
+
+    let n_body = body_positions.len()
+    let vert_covered = Vec.filled<bool>(n_body, false)
+    for i in 0..n_body {
+        let p = ba_anim.v3_from_arr(body_positions[i])
+        let hit_opt = wt_bvh_nearest_filtered(garment_bvh, p, body_normals[i], 0.1f32, max_d2)
+        if hit_opt is .None {
+            continue
+        }
+        let .Some(hit) = hit_opt else {
+            continue
+        }
+        // Keep a safety collar around open garment borders (necklines, cuffs, hems) unmasked.
+        let near_border = false
+        for k in 0..3u64 {
+            let gv = hit.verts[k].to_u64()
+            if hit.bary[k] > 0.15f32 && gv < garment_boundary.len() && garment_boundary[gv] {
+                near_border = true
+            }
+        }
+        if near_border {
+            continue
+        }
+        let signed = math.Vec3.dot(p.sub(hit.closest), hit.normal)
+        if signed <= 0.0015f32 {
+            vert_covered[i] = true
+        }
+    }
+
+    // Only mask a vertex when every incident body triangle has all 3 corners covered,
+    // guaranteeing no exposed hole appears at garment edges.
+    let has_incident = Vec.filled<bool>(n_body, false)
+    let all_tris_covered = Vec.filled<bool>(n_body, true)
+    for t_idx in 0..body_triangles.len() {
+        let tri = body_triangles[t_idx]
+        let ua = tri[0].to_u64()
+        let ub = tri[1].to_u64()
+        let uc = tri[2].to_u64()
+        if ua >= n_body || ub >= n_body || uc >= n_body {
+            continue
+        }
+        let tri_cov = vert_covered[ua] && vert_covered[ub] && vert_covered[uc]
+        let idxs = [ua, ub, uc]
+        for k in 0..3u64 {
+            let u = idxs[k]
+            has_incident[u] = true
+            if !tri_cov {
+                all_tris_covered[u] = false
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<i32>(n_body)
+    for i in 0..n_body {
+        if has_incident[i] && all_tris_covered[i] {
+            out.push(i.to_i32())
+        }
+    }
+    .Ok(out)
+}
+
+priv fn wt_or_option(a: Option<math.Vec3>, b: Option<math.Vec3>) -> Option<math.Vec3> {
+    match a {
+        .Some(v) => .Some(v),
+        .None => b,
+    }
+}
+
+priv fn wt_check_poke_through_impl(
+    body_positions: [[f32; 3]],
+    body_triangles: [[u32; 3]],
+    garment_positions: [[f32; 3]],
+    garment_triangles: [[u32; 3]],
+    shell_thickness_m: f32,
+    tolerance_m: f32,
+) -> Result<PokeThroughReport, ba_anim.AnimError> {
+    if body_positions.len() == 0u64
+        || body_triangles.len() == 0u64
+        || garment_positions.len() == 0u64
+        || garment_triangles.len() == 0u64
+    {
+        return .Ok(PokeThroughReport {
+            ok: true,
+            penetrating_triangles: 0u64,
+            penetrating_vertices: 0u64,
+            max_penetration_mm: 0.0f32,
+            samples: Vec.new<PokeThroughSample>(),
+            check_us: 0u64,
+        })
+    }
+
+    let shell = if shell_thickness_m > 0.0f32 {
+        shell_thickness_m
+    } else {
+        DEFAULT_POKE_SHELL_M
+    }
+    let tol = if tolerance_m >= 0.0f32 {
+        tolerance_m
+    } else {
+        DEFAULT_POKE_TOL_M
+    }
+    let max_d2 = shell * shell
+
+    let garment_bvh = wt_tri_bvh_build(garment_positions, garment_triangles)?
+    let garment_boundary = wt_boundary_vertices(garment_positions.len(), garment_triangles)
+    let body_normals = compute_vertex_normals(body_positions, body_triangles)
+
+    let garment_aabb = wt_aabb_empty()
+    for gp_idx in 0..garment_positions.len() {
+        wt_aabb_grow_point(mut garment_aabb, ba_anim.v3_from_arr(garment_positions[gp_idx]))
+    }
+    garment_aabb.min = garment_aabb.min.sub(math.Vec3.splat(shell))
+    garment_aabb.max = garment_aabb.max.add(math.Vec3.splat(shell))
+
+    let n_body = body_positions.len()
+    let bad_verts: Set<u64> = Set.new<u64>()
+    let samples = Vec.with_capacity<PokeThroughSample>(1u64)
+    let max_pen_mm = 0.0f32
+
+    for t_idx in 0..body_triangles.len() {
+        let tri = body_triangles[t_idx]
+        let u0 = tri[0].to_u64()
+        let u1 = tri[1].to_u64()
+        let u2 = tri[2].to_u64()
+        if u0 >= n_body || u1 >= n_body || u2 >= n_body {
+            continue
+        }
+        let a = ba_anim.v3_from_arr(body_positions[u0])
+        let b = ba_anim.v3_from_arr(body_positions[u1])
+        let c = ba_anim.v3_from_arr(body_positions[u2])
+        let centroid = a.add(b).add(c).scale(1.0f32 / 3.0f32)
+        if centroid.x < garment_aabb.min.x
+            || centroid.x > garment_aabb.max.x
+            || centroid.y < garment_aabb.min.y
+            || centroid.y > garment_aabb.max.y
+            || centroid.z < garment_aabb.min.z
+            || centroid.z > garment_aabb.max.z
+        {
+            continue
+        }
+        let fn_raw = b.sub(a).cross(c.sub(a))
+        let tri_n: Option<math.Vec3> = if math.Vec3.length_sq(fn_raw) > 1e-16f32 {
+            .Some(math.Vec3.normalize_or_zero(fn_raw))
+        } else {
+            body_normals[u0]
+        }
+
+        let worst_sample: Option<(f32, u64, math.Vec3)> = .None
+        for pk in 0..4u64 {
+            let pt = if pk == 0u64 { centroid } else if pk == 1u64 { a } else if pk == 2u64 { b } else { c }
+            let vn: Option<math.Vec3> = if pk == 0u64 {
+                tri_n
+            } else if pk == 1u64 {
+                wt_or_option(body_normals[u0], tri_n)
+            } else if pk == 2u64 {
+                wt_or_option(body_normals[u1], tri_n)
+            } else {
+                wt_or_option(body_normals[u2], tri_n)
+            }
+            let v_opt: Option<u64> = if pk == 0u64 {
+                .None
+            } else if pk == 1u64 {
+                .Some(u0)
+            } else if pk == 2u64 {
+                .Some(u1)
+            } else {
+                .Some(u2)
+            }
+            let hit_opt = wt_bvh_nearest_filtered(garment_bvh, pt, vn, 0.25f32, max_d2)
+            if hit_opt is .None {
+                continue
+            }
+            let .Some(hit) = hit_opt else {
+                continue
+            }
+            // Ignore points clamped onto an open garment boundary edge (cuff/collar opening).
+            let on_open_border = false
+            for k in 0..3u64 {
+                let gv = hit.verts[k].to_u64()
+                if hit.bary[k] > 0.05f32 && gv < garment_boundary.len() && garment_boundary[gv] {
+                    on_open_border = true
+                }
+            }
+            if on_open_border {
+                continue
+            }
+            let delta = pt.sub(hit.closest)
+            let signed_outward = math.Vec3.dot(delta, hit.normal)
+            let tangential = math.Vec3.length(delta.sub(hit.normal.scale(signed_outward)))
+            if signed_outward > tol && signed_outward <= shell && tangential <= 0.004f32 {
+                if v_opt is .Some(vi) {
+                    bad_verts.insert(vi)
+                }
+                let pen_mm = signed_outward * 1000.0f32
+                let replace = match worst_sample {
+                    .None => true,
+                    .Some(ws) => pen_mm > ws.0,
+                }
+                if replace {
+                    worst_sample = .Some((pen_mm, hit.orig_idx, pt))
+                }
+            }
+        }
+
+        if worst_sample is .Some(ws) {
+            let pen_mm = ws.0
+            let g_tri = ws.1
+            let pos = ws.2
+            max_pen_mm = std.f32.max(max_pen_mm, pen_mm)
+            samples.push(PokeThroughSample {
+                body_triangle: t_idx,
+                garment_triangle: g_tri,
+                penetration_mm: pen_mm,
+                position: ba_anim.v3_to_arr(pos),
+            })
+        }
+    }
+
+    samples.sort_by { a, b => ba_anim.f32_total_cmp(b.penetration_mm, a.penetration_mm) }
+    let penetrating_triangles = samples.len()
+
+    .Ok(PokeThroughReport {
+        ok: penetrating_triangles == 0u64,
+        penetrating_triangles: penetrating_triangles,
+        penetrating_vertices: bad_verts.len(),
+        max_penetration_mm: max_pen_mm,
+        samples: samples,
+        check_us: 0u64,
+    })
+}
+
+/// Fast geometric audit detecting any body triangles poking outside a fitted garment shell.
+/// Pure variant: always reports `check_us = 0`; callers that need elapsed
+/// microseconds should use `check_poke_through_timed`.
+pub fn check_poke_through(
+    body_positions: [[f32; 3]],
+    body_triangles: [[u32; 3]],
+    garment_positions: [[f32; 3]],
+    garment_triangles: [[u32; 3]],
+    shell_thickness_m: f32,
+    tolerance_m: f32,
+) -> Result<PokeThroughReport, ba_anim.AnimError> {
+    wt_check_poke_through_impl(
+        body_positions,
+        body_triangles,
+        garment_positions,
+        garment_triangles,
+        shell_thickness_m,
+        tolerance_m,
+    )
+}
+
+/// Timed variant of `check_poke_through`; fills `check_us` from the monotonic clock.
+pub fn check_poke_through_timed(
+    body_positions: [[f32; 3]],
+    body_triangles: [[u32; 3]],
+    garment_positions: [[f32; 3]],
+    garment_triangles: [[u32; 3]],
+    shell_thickness_m: f32,
+    tolerance_m: f32,
+) -> Result<PokeThroughReport, ba_anim.AnimError> needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let out = wt_check_poke_through_impl(
+        body_positions,
+        body_triangles,
+        garment_positions,
+        garment_triangles,
+        shell_thickness_m,
+        tolerance_m,
+    )?
+    let t1 = std.sys.Clock.now()
+    out.check_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    .Ok(out)
+}
+
+priv fn wt_dominant_bone(totals: [f32]) -> u32 {
+    if totals.len() == 0u64 {
+        return 0u32
+    }
+    let best_idx: u32 = 0u32
+    let best_w = totals[0]
+    for i in 1..totals.len() {
+        let w = totals[i]
+        if ba_anim.f32_total_cmp(w, best_w) is .Greater {
+            best_idx = i.to_u32()
+            best_w = w
+        }
+    }
+    best_idx
+}
+
+priv fn wt_transfer_weights_impl(
+    source_positions: [[f32; 3]],
+    source_triangles: [[u32; 3]],
+    source_bone_names: [str],
+    source_bone_parents: Option<[Option<u64>]>,
+    source_weights: [Vec<(u32, f32)>],
+    target_positions: [[f32; 3]],
+    target_triangles: [[u32; 3]],
+    opts: WeightTransferOptions,
+) -> Result<WeightTransferOutput, ba_anim.AnimError> {
+    if !(source_positions.len() > 0u64 && source_triangles.len() > 0u64) {
+        return .Err(ba_anim.err("source mesh must have vertices and triangles"))
+    }
+    if source_bone_names.len() == 0u64 {
+        return .Err(ba_anim.err("source mesh has no bone vertex groups to transfer"))
+    }
+    if source_weights.len() != source_positions.len() {
+        return .Err(ba_anim.err("source_weights length (${source_weights.len()}) must match source_positions (${source_positions.len()})"))
+    }
+    if target_positions.len() == 0u64 {
+        return .Err(ba_anim.err("target mesh must contain at least one vertex"))
+    }
+    if opts.max_influences < 1u64 {
+        return .Err(ba_anim.err("max_influences must be at least 1"))
+    }
+
+    let n_bones = source_bone_names.len()
+    let n_target = target_positions.len()
+
+    // Fast path when explicit `single_bone` is requested in `SingleBone` mode.
+    if opts.mode == TransferMode.SingleBone {
+        if opts.single_bone is .Some(explicit_name) {
+            let found: Option<u64> = .None
+            for j in 0..source_bone_names.len() {
+                if source_bone_names[j] == explicit_name {
+                    found = .Some(j)
+                    break
+                }
+            }
+            let bone_idx_u64: u64 = match found {
+                .Some(j) => j,
+                .None => return .Err(ba_anim.err("single_bone `${explicit_name}` not found")),
+            }
+            let bone_idx = bone_idx_u64.to_u32()
+            let vertex_weights = Vec.with_capacity<Vec<(u32, f32)>>(n_target)
+            for _ in 0..n_target {
+                let w = Vec.with_capacity<(u32, f32)>(1u64)
+                w.push((bone_idx, 1.0f32))
+                vertex_weights.push(w)
+            }
+            let bone_names = Vec.with_capacity<str>(source_bone_names.len())
+            for j in 0..source_bone_names.len() {
+                bone_names.push(source_bone_names[j].clone())
+            }
+            if opts.reduce_to is .Some(preset) {
+                let reduced = reduce_weights_to_game_rig(
+                    bone_names.view_of(),
+                    source_bone_parents,
+                    vertex_weights.view_of(),
+                    preset,
+                    opts.max_influences,
+                    opts.min_weight,
+                )
+                let (rb, rw) = reduced
+                let groups = pack_weight_groups(rb.view_of(), rw.view_of())
+                let covered_body_vertices: Vec<i32> = if opts.mask_covered_body {
+                    compute_covered_body_mask(
+                        source_positions,
+                        source_triangles,
+                        target_positions,
+                        target_triangles,
+                        opts.mask_margin_m,
+                    )?
+                } else {
+                    Vec.new<i32>()
+                }
+                return .Ok(WeightTransferOutput {
+                    bone_names: rb,
+                    vertex_weights: rw,
+                    groups: groups,
+                    island_count: 1u64,
+                    fallback_vertices: 0u64,
+                    max_projection_distance_m: 0.0f32,
+                    covered_body_vertices: covered_body_vertices,
+                    transfer_us: 0u64,
+                })
+            }
+            let groups = pack_weight_groups(bone_names.view_of(), vertex_weights.view_of())
+            let covered_body_vertices: Vec<i32> = if opts.mask_covered_body {
+                compute_covered_body_mask(
+                    source_positions,
+                    source_triangles,
+                    target_positions,
+                    target_triangles,
+                    opts.mask_margin_m,
+                )?
+            } else {
+                Vec.new<i32>()
+            }
+            return .Ok(WeightTransferOutput {
+                bone_names: bone_names,
+                vertex_weights: vertex_weights,
+                groups: groups,
+                island_count: 1u64,
+                fallback_vertices: 0u64,
+                max_projection_distance_m: 0.0f32,
+                covered_body_vertices: covered_body_vertices,
+                transfer_us: 0u64,
+            })
+        }
+    }
+
+    let bvh = wt_tri_bvh_build(source_positions, source_triangles)?
+    let target_normals = compute_vertex_normals(target_positions, target_triangles)
+
+    let projected = Vec.with_capacity<Vec<(u32, f32)>>(n_target)
+    let fallback_vertices = 0u64
+    let max_d2 = 0.0f32
+
+    for vi in 0..n_target {
+        let p = ba_anim.v3_from_arr(target_positions[vi])
+        let nt = target_normals[vi]
+        let hit: wt_tri_hit = match wt_bvh_nearest_filtered(bvh, p, nt, opts.min_normal_dot, std.f32.INFINITY) {
+            .Some(h) => h,
+            .None => {
+                fallback_vertices = fallback_vertices + 1u64
+                match wt_bvh_nearest_filtered(bvh, p, .None, -2.0f32, std.f32.INFINITY) {
+                    .Some(h2) => h2,
+                    .None => return .Err(ba_anim.err("BVH projection found no source triangle")),
+                }
+            }
+        }
+        max_d2 = std.f32.max(max_d2, hit.dist_sq)
+
+        let row = Vec.with_capacity<(u32, f32)>(8u64)
+        for corner in 0..3u64 {
+            let bc = hit.bary[corner]
+            if bc <= 1e-7f32 {
+                continue
+            }
+            let sv = hit.verts[corner].to_u64()
+            if sv < source_weights.len() {
+                let n_src = source_weights[sv].len()
+                for k in 0..n_src {
+                    let bone = source_weights[sv][k].0
+                    let wt = source_weights[sv][k].1
+                    if bone.to_u64() < n_bones {
+                        wt_add_sparse_weight(mut row, bone, wt * bc)
+                    }
+                }
+            }
+        }
+        projected.push(row)
+    }
+
+    let adj = wt_build_adjacency(n_target, target_triangles)
+    let island_count = 1u64
+
+    match opts.mode {
+        .Smooth => {
+            wt_laplacian_smooth_weights(mut projected, adj, opts.smooth_iters, opts.smooth_alpha)
+        }
+        .RigidIslands => {
+            let islands = wt_connected_islands(n_target, adj)
+            island_count = islands.len()
+            let totals = Vec.filled<f32>(n_bones, 0.0f32)
+            for i in 0..islands.len() {
+                for j in 0..n_bones {
+                    totals[j] = 0.0f32
+                }
+                for c_idx in 0..islands[i].len() {
+                    let v = islands[i][c_idx]
+                    for k in 0..projected[v].len() {
+                        let b = projected[v][k].0
+                        let w = projected[v][k].1
+                        if b.to_u64() < n_bones {
+                            totals[b.to_u64()] = totals[b.to_u64()] + w
+                        }
+                    }
+                }
+                let dominant = wt_dominant_bone(totals.view_of())
+                for c_idx in 0..islands[i].len() {
+                    let v = islands[i][c_idx]
+                    projected[v].clear()
+                    projected[v].push((dominant, 1.0f32))
+                }
+            }
+        }
+        .SingleBone => {
+            let totals = Vec.filled<f32>(n_bones, 0.0f32)
+            for v in 0..n_target {
+                for k in 0..projected[v].len() {
+                    let b = projected[v][k].0
+                    let w = projected[v][k].1
+                    if b.to_u64() < n_bones {
+                        totals[b.to_u64()] = totals[b.to_u64()] + w
+                    }
+                }
+            }
+            let dominant = wt_dominant_bone(totals.view_of())
+            for v in 0..n_target {
+                projected[v].clear()
+                projected[v].push((dominant, 1.0f32))
+            }
+        }
+    }
+
+    prune_and_normalize_weights(mut projected, opts.max_influences, opts.min_weight, 0u32)
+
+    let final_bones: Vec<str> = Vec.new<str>()
+    let final_weights: Vec<Vec<(u32, f32)>> = Vec.new<Vec<(u32, f32)>>()
+    if opts.reduce_to is .Some(preset) {
+        let reduced = reduce_weights_to_game_rig(
+            source_bone_names,
+            source_bone_parents,
+            projected.view_of(),
+            preset,
+            opts.max_influences,
+            opts.min_weight,
+        )
+        let (rb, rw) = reduced
+        final_bones = rb
+        final_weights = rw
+    } else {
+        let bn = Vec.with_capacity<str>(source_bone_names.len())
+        for j in 0..source_bone_names.len() {
+            bn.push(source_bone_names[j].clone())
+        }
+        final_bones = bn
+        final_weights = projected
+    }
+
+    let groups = pack_weight_groups(final_bones.view_of(), final_weights.view_of())
+    let covered_body_vertices: Vec<i32> = if opts.mask_covered_body {
+        compute_covered_body_mask(
+            source_positions,
+            source_triangles,
+            target_positions,
+            target_triangles,
+            opts.mask_margin_m,
+        )?
+    } else {
+        Vec.new<i32>()
+    }
+
+    .Ok(WeightTransferOutput {
+        bone_names: final_bones,
+        vertex_weights: final_weights,
+        groups: groups,
+        island_count: island_count,
+        fallback_vertices: fallback_vertices,
+        max_projection_distance_m: std.f32.sqrt(max_d2),
+        covered_body_vertices: covered_body_vertices,
+        transfer_us: 0u64,
+    })
+}
+
+/// Transfer skinning weights from a rigged source body mesh onto a target garment or accessory mesh.
+/// Pure variant: always reports `transfer_us = 0`; callers that need elapsed
+/// microseconds should use `transfer_weights_timed`.
+pub fn transfer_weights(
+    source_positions: [[f32; 3]],
+    source_triangles: [[u32; 3]],
+    source_bone_names: [str],
+    source_bone_parents: Option<[Option<u64>]>,
+    source_weights: [Vec<(u32, f32)>],
+    target_positions: [[f32; 3]],
+    target_triangles: [[u32; 3]],
+    opts: WeightTransferOptions,
+) -> Result<WeightTransferOutput, ba_anim.AnimError> {
+    wt_transfer_weights_impl(
+        source_positions,
+        source_triangles,
+        source_bone_names,
+        source_bone_parents,
+        source_weights,
+        target_positions,
+        target_triangles,
+        opts,
+    )
+}
+
+/// Timed variant of `transfer_weights`; fills `transfer_us` from the monotonic clock.
+pub fn transfer_weights_timed(
+    source_positions: [[f32; 3]],
+    source_triangles: [[u32; 3]],
+    source_bone_names: [str],
+    source_bone_parents: Option<[Option<u64>]>,
+    source_weights: [Vec<(u32, f32)>],
+    target_positions: [[f32; 3]],
+    target_triangles: [[u32; 3]],
+    opts: WeightTransferOptions,
+) -> Result<WeightTransferOutput, ba_anim.AnimError> needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let out = wt_transfer_weights_impl(
+        source_positions,
+        source_triangles,
+        source_bone_names,
+        source_bone_parents,
+        source_weights,
+        target_positions,
+        target_triangles,
+        opts,
+    )?
+    let t1 = std.sys.Clock.now()
+    out.transfer_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    .Ok(out)
+}

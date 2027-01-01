@@ -1,0 +1,582 @@
+namespace ba_shape.primitives
+
+// Native Blender-compatible icosphere, cone and grid primitives. Ported from
+// crates/ba-shape/src/primitives.rs with identical option validation, vertex
+// and index ordering, UV projection and error messages.
+
+@derive(Copy, Eq, Hash)
+priv struct PmEdgeKey {
+    pub lo: u32
+    pub hi: u32
+}
+
+@derive(Copy, Eq)
+priv enum PmFill {
+    Ngon,
+    Trifan,
+    Nothing,
+}
+
+priv fn pm_positive(p: ba_shape.Value, key: str, default: f32) -> f32 fails { ba_shape.ShapeError } {
+    let value: f32 = match p.get(key) {
+        .Some(raw) => match raw.as_f64() {
+            .Some(f) => f.to_f32(),
+            .None => fail ba_shape.err("expected number"),
+        },
+        .None => default,
+    }
+    if !(std.f32.is_finite(value) && value > 0.0f32) {
+        fail ba_shape.err("expected positive ${key}")
+    }
+    value
+}
+
+priv fn pm_nonnegative(p: ba_shape.Value, key: str, default: f32) -> f32 fails { ba_shape.ShapeError } {
+    let value: f32 = match p.get(key) {
+        .Some(raw) => match raw.as_f64() {
+            .Some(f) => f.to_f32(),
+            .None => fail ba_shape.err("expected number"),
+        },
+        .None => default,
+    }
+    if !(std.f32.is_finite(value) && value >= 0.0f32) {
+        fail ba_shape.err("expected non-negative ${key}")
+    }
+    value
+}
+
+priv fn pm_count(p: ba_shape.Value, key: str, default: u64, min: u64) -> u64 fails { ba_shape.ShapeError } {
+    let raw = match p.get(key) {
+        .Some(v) => v,
+        .None => return default,
+    }
+    let n: u64 = match raw.as_u64() {
+        .Some(v) => v,
+        .None => fail ba_shape.err("expected segment count"),
+    }
+    if n < min {
+        fail ba_shape.err("invalid ${key}")
+    }
+    n
+}
+
+priv fn pm_edge_midpoint(
+    a: u32,
+    b: u32,
+    mut positions: Vec<[f32; 3]>,
+    mut cache: Map<PmEdgeKey, u32>,
+    radius: f32,
+) -> u32 {
+    let key = if a < b {
+        PmEdgeKey { lo: a, hi: b }
+    } else {
+        PmEdgeKey { lo: b, hi: a }
+    }
+    if cache.lookup(key) is .Some(index) {
+        return index
+    }
+    let pa = positions[a.to_u64()]
+    let pb = positions[b.to_u64()]
+    let mid: [f32; 3] = [
+        (pa[0] + pb[0]) * 0.5f32,
+        (pa[1] + pb[1]) * 0.5f32,
+        (pa[2] + pb[2]) * 0.5f32,
+    ]
+    let length = std.f32.sqrt(mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2])
+    mid[0] = mid[0] / length * radius
+    mid[1] = mid[1] / length * radius
+    mid[2] = mid[2] / length * radius
+    let index = positions.len().to_u32()
+    positions.push(mid)
+    cache.insert(key, index)
+    index
+}
+
+/// Vertex and triangle counts for an icosphere subdivision level (20 faces at level 1).
+pub fn icosphere_counts(subdivisions: u64) -> (u64, u64) fails { ba_shape.ShapeError } {
+    if subdivisions < 1u64 {
+        fail ba_shape.err("invalid subdivisions")
+    }
+    let faces = 20u64
+    let refinements = subdivisions - 1u64
+    let step = 0u64
+    while step < refinements {
+        faces = std.u64.checked_mul(faces, 4u64) ?? fail ba_shape.err("icosphere subdivision count overflow")
+        step += 1u64
+    }
+    let verts = std.u64.checked_add(faces / 2u64, 2u64) ?? fail ba_shape.err("icosphere subdivision count overflow")
+    ba_shape.shape.check_size(verts, faces)?
+    (verts, faces)
+}
+
+pub fn ico_sphere(p: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let subdivisions = pm_count(p, "subdivisions", 2u64, 1u64)?
+    let counts = icosphere_counts(subdivisions)?
+    let _ = counts
+    let radius = pm_positive(p, "radius", 1.0f32)?
+    let z = 1.0f32 / std.f32.sqrt(5.0f32)
+    let ring_radius = 2.0f32 * z
+    let step = std.f32.TAU / 5.0f32
+    let positions = Vec.with_capacity<[f32; 3]>(12u64)
+    positions.push([0.0f32, 0.0f32, -radius])
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let angle = -0.5f32 * step - step * i.to_f32()
+        let (sin, cos) = std.f32.sin_cos(angle)
+        positions.push([
+            ring_radius * cos * radius,
+            ring_radius * sin * radius,
+            -z * radius,
+        ])
+        i += 1u64
+    }
+    let i2: u64 = 0u64
+    while i2 < 5u64 {
+        let angle = -step - step * i2.to_f32()
+        let (sin, cos) = std.f32.sin_cos(angle)
+        positions.push([
+            ring_radius * cos * radius,
+            ring_radius * sin * radius,
+            z * radius,
+        ])
+        i2 += 1u64
+    }
+    positions.push([0.0f32, 0.0f32, radius])
+    let faces = Vec.with_capacity<[u32; 3]>(20u64)
+    faces.push([0u32, 1u32, 2u32])
+    faces.push([1u32, 0u32, 5u32])
+    faces.push([0u32, 2u32, 3u32])
+    faces.push([0u32, 3u32, 4u32])
+    faces.push([0u32, 4u32, 5u32])
+    faces.push([1u32, 5u32, 10u32])
+    faces.push([2u32, 1u32, 6u32])
+    faces.push([3u32, 2u32, 7u32])
+    faces.push([4u32, 3u32, 8u32])
+    faces.push([5u32, 4u32, 9u32])
+    faces.push([1u32, 10u32, 6u32])
+    faces.push([2u32, 6u32, 7u32])
+    faces.push([3u32, 7u32, 8u32])
+    faces.push([4u32, 8u32, 9u32])
+    faces.push([5u32, 9u32, 10u32])
+    faces.push([6u32, 10u32, 11u32])
+    faces.push([7u32, 6u32, 11u32])
+    faces.push([8u32, 7u32, 11u32])
+    faces.push([9u32, 8u32, 11u32])
+    faces.push([10u32, 9u32, 11u32])
+    let iter: u64 = 1u64
+    while iter < subdivisions {
+        let cache: Map<PmEdgeKey, u32> = Map.new()
+        let next = Vec.with_capacity<[u32; 3]>(faces.len() * 4u64)
+        for face in faces {
+            let a = face[0]
+            let b = face[1]
+            let c = face[2]
+            let ab = pm_edge_midpoint(a, b, mut positions, mut cache, radius)
+            let bc = pm_edge_midpoint(b, c, mut positions, mut cache, radius)
+            let ca = pm_edge_midpoint(c, a, mut positions, mut cache, radius)
+            next.push([a, ab, ca])
+            next.push([b, bc, ab])
+            next.push([c, ca, bc])
+            next.push([ab, bc, ca])
+        }
+        faces = next
+        iter += 1u64
+    }
+    ba_shape.Geometry { positions: positions, indices: faces }
+}
+
+priv fn pm_fill_type(p: ba_shape.Value) -> PmFill fails { ba_shape.ShapeError } {
+    let raw = match p.get("end_fill_type") {
+        .Some(v) => v,
+        .None => return PmFill.Ngon,
+    }
+    let text = match raw.as_str() {
+        .Some(s) => s,
+        .None => fail ba_shape.err("expected end_fill_type string"),
+    }
+    if text == "NGON" {
+        PmFill.Ngon
+    } else if text == "TRIFAN" {
+        PmFill.Trifan
+    } else if text == "NOTHING" {
+        PmFill.Nothing
+    } else {
+        fail ba_shape.fallback("unsupported end_fill_type: ${text}")
+    }
+}
+
+priv fn pm_push_ring(
+    mut positions: Vec<[f32; 3]>,
+    n: u64,
+    radius: f32,
+    z: f32,
+) -> u32 {
+    let start = positions.len().to_u32()
+    let i: u64 = 0u64
+    while i < n {
+        let angle = std.f32.TAU * i.to_f32() / n.to_f32()
+        let (sin, cos) = std.f32.sin_cos(angle)
+        positions.push([radius * cos, radius * sin, z])
+        i += 1u64
+    }
+    start
+}
+
+pub fn cone(p: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let n: u64 = if p.get("vertices") is .Some(_) {
+        pm_count(p, "vertices", 32u64, 3u64)?
+    } else {
+        pm_count(p, "segments", 32u64, 3u64)?
+    }
+    let vmax = std.u32.MAX.to_u64()
+    if n > (vmax - 2u64) / 2u64 {
+        fail ba_shape.err("cone vertex count exceeds the u32 index range")
+    }
+    if n > vmax / 4u64 {
+        fail ba_shape.err("cone index count exceeds the u32 index range")
+    }
+    let vertex_capacity = n * 2u64 + 2u64
+    let index_capacity = n * 4u64
+    let radius1: f32 = if p.get("radius1") is .Some(_) {
+        pm_nonnegative(p, "radius1", 1.0f32)?
+    } else {
+        pm_nonnegative(p, "radius", 1.0f32)?
+    }
+    let radius2 = pm_nonnegative(p, "radius2", 0.0f32)?
+    if !(radius1 > 0.0f32 || radius2 > 0.0f32) {
+        fail ba_shape.err("cone requires a positive radius")
+    }
+    let depth = pm_positive(p, "depth", 2.0f32)?
+    let fill = pm_fill_type(p)?
+    let half = depth * 0.5f32
+    let bottom_ring = radius1 > 0.0f32
+    let top_ring = radius2 > 0.0f32
+    let positions = Vec.with_capacity<[f32; 3]>(vertex_capacity)
+    let bottom_start = positions.len().to_u32()
+    if bottom_ring {
+        let ignored = pm_push_ring(mut positions, n, radius1, -half)
+        let _ = ignored
+    } else {
+        positions.push([0.0f32, 0.0f32, -half])
+    }
+    let top_start = positions.len().to_u32()
+    if top_ring {
+        let ignored = pm_push_ring(mut positions, n, radius2, half)
+        let _ = ignored
+    } else {
+        positions.push([0.0f32, 0.0f32, half])
+    }
+    let indices = Vec.with_capacity<[u32; 3]>(index_capacity)
+    let i: u64 = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let bi = if bottom_ring { bottom_start + i.to_u32() } else { bottom_start }
+        let bj = if bottom_ring { bottom_start + j.to_u32() } else { bottom_start }
+        let ti = if top_ring { top_start + i.to_u32() } else { top_start }
+        let tj = if top_ring { top_start + j.to_u32() } else { top_start }
+        if bottom_ring && top_ring {
+            indices.push([bi, bj, tj])
+            indices.push([bi, tj, ti])
+        } else if bottom_ring {
+            indices.push([bi, bj, ti])
+        } else {
+            indices.push([bi, tj, ti])
+        }
+        i += 1u64
+    }
+    match fill {
+        .Ngon => {
+            if bottom_ring {
+                let k: u64 = 1u64
+                while k < n - 1u64 {
+                    indices.push([bottom_start, bottom_start + (k + 1u64).to_u32(), bottom_start + k.to_u32()])
+                    k += 1u64
+                }
+            }
+            if top_ring {
+                let k: u64 = 1u64
+                while k < n - 1u64 {
+                    indices.push([top_start, top_start + k.to_u32(), top_start + (k + 1u64).to_u32()])
+                    k += 1u64
+                }
+            }
+        }
+        .Trifan => {
+            if bottom_ring {
+                let center = positions.len().to_u32()
+                positions.push([0.0f32, 0.0f32, -half])
+                let k: u64 = 0u64
+                while k < n {
+                    let next = (k + 1u64) % n
+                    indices.push([center, bottom_start + next.to_u32(), bottom_start + k.to_u32()])
+                    k += 1u64
+                }
+            }
+            if top_ring {
+                let center = positions.len().to_u32()
+                positions.push([0.0f32, 0.0f32, half])
+                let k: u64 = 0u64
+                while k < n {
+                    let next = (k + 1u64) % n
+                    indices.push([center, top_start + k.to_u32(), top_start + next.to_u32()])
+                    k += 1u64
+                }
+            }
+        }
+        .Nothing => {}
+    }
+    ba_shape.Geometry { positions: positions, indices: indices }
+}
+
+pub fn grid(p: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let nx = pm_count(p, "x_subdivisions", 10u64, 1u64)?
+    let ny = pm_count(p, "y_subdivisions", 10u64, 1u64)?
+    let size = pm_positive(p, "size", 2.0f32)?
+    let vmax = std.u32.MAX.to_u64()
+    if nx == std.u64.MAX {
+        fail ba_shape.err("grid row count overflow")
+    }
+    if ny == std.u64.MAX {
+        fail ba_shape.err("grid row count overflow")
+    }
+    let cols = nx + 1u64
+    let rows = ny + 1u64
+    if cols > vmax / rows {
+        fail ba_shape.err("grid vertex count exceeds the u32 index range")
+    }
+    let vertex_count = cols * rows
+    let index_ok = if nx > vmax / ny {
+        false
+    } else {
+        nx * ny <= vmax / 2u64
+    }
+    if !index_ok {
+        fail ba_shape.err("grid index count exceeds the u32 index range")
+    }
+    let index_count = nx * ny * 2u64
+    let half = size * 0.5f32
+    if nx > vmax {
+        fail ba_shape.err("grid subdivision count exceeds u32 range")
+    }
+    if ny > vmax {
+        fail ba_shape.err("grid subdivision count exceeds u32 range")
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let y: u64 = 0u64
+    while y < rows {
+        let fy = -half + size * y.to_f32() / ny.to_f32()
+        let x: u64 = 0u64
+        while x < cols {
+            let fx = -half + size * x.to_f32() / nx.to_f32()
+            positions.push([fx, fy, 0.0f32])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if cols > vmax {
+        fail ba_shape.err("grid row count exceeds u32 range")
+    }
+    let row = cols.to_u32()
+    let indices = Vec.with_capacity<[u32; 3]>(index_count)
+    let iy: u64 = 0u64
+    while iy < ny {
+        let ix: u64 = 0u64
+        while ix < nx {
+            let a = (iy * row.to_u64() + ix).to_u32()
+            let b = a + 1u32
+            let c = a + row + 1u32
+            let d = a + row
+            indices.push([a, b, c])
+            indices.push([a, c, d])
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    ba_shape.Geometry { positions: positions, indices: indices }
+}
+
+priv fn pm_spherical_uv(point: [f32; 3]) -> [f32; 2] {
+    let x = point[0]
+    let y = point[1]
+    let z = point[2]
+    let length = std.f32.sqrt(x * x + y * y + z * z)
+    if length <= 1e-12f32 {
+        return [0.5f32, 0.5f32]
+    }
+    let u = std.f32.clamp(std.f32.atan2(y, x) / std.f32.TAU + 0.5f32, 0.0f32, 1.0f32)
+    let zc = std.f32.clamp(z / length, -1.0f32, 1.0f32)
+    let v = std.f32.clamp(0.5f32 + std.f32.asin(zc) / std.f32.PI, 0.0f32, 1.0f32)
+    [u, v]
+}
+
+priv fn pm_box_uvs(g: ba_shape.Geometry) -> Vec<[f32; 2]> {
+    let lo0 = std.f32.INFINITY
+    let lo1 = std.f32.INFINITY
+    let lo2 = std.f32.INFINITY
+    let hi0 = std.f32.NEG_INFINITY
+    let hi1 = std.f32.NEG_INFINITY
+    let hi2 = std.f32.NEG_INFINITY
+    for p in g.positions {
+        lo0 = std.f32.min(lo0, p[0])
+        lo1 = std.f32.min(lo1, p[1])
+        lo2 = std.f32.min(lo2, p[2])
+        hi0 = std.f32.max(hi0, p[0])
+        hi1 = std.f32.max(hi1, p[1])
+        hi2 = std.f32.max(hi2, p[2])
+    }
+    let span0 = std.f32.max(hi0 - lo0, 1e-12f32)
+    let span1 = std.f32.max(hi1 - lo1, 1e-12f32)
+    let span2 = std.f32.max(hi2 - lo2, 1e-12f32)
+    let _ = span2
+    let out = Vec.with_capacity<[f32; 2]>(g.indices.len() * 3u64)
+    for tri in g.indices {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let p = g.positions[tri[k].to_u64()]
+            out.push([
+                std.f32.clamp((p[0] - lo0) / span0, 0.0f32, 1.0f32),
+                std.f32.clamp((p[1] - lo1) / span1, 0.0f32, 1.0f32),
+            ])
+            k += 1u64
+        }
+    }
+    out
+}
+
+pub fn primitive_uvs(
+    cmd: str,
+    p: ba_shape.Value,
+    g: ba_shape.Geometry,
+) -> Option<Vec<[f32; 2]>> {
+    if cmd == "mesh.primitive_grid_add" {
+        let nx_u64: u64 = match p.get("x_subdivisions") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => n,
+                .None => 10u64,
+            },
+            .None => 10u64,
+        }
+        let ny_u64: u64 = match p.get("y_subdivisions") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => n,
+                .None => 10u64,
+            },
+            .None => 10u64,
+        }
+        let size: f32 = match p.get("size") {
+            .Some(v) => match v.as_f64() {
+                .Some(s) => s.to_f32(),
+                .None => 2.0f32,
+            },
+            .None => 2.0f32,
+        }
+        let nx = nx_u64.to_f32()
+        let ny = ny_u64.to_f32()
+        let half = size * 0.5f32
+        let nx_denom = std.f32.max(nx, 1.0f32)
+        let ny_denom = std.f32.max(ny, 1.0f32)
+        let out = Vec.with_capacity<[f32; 2]>(g.indices.len() * 3u64)
+        for tri in g.indices {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let point = g.positions[tri[k].to_u64()]
+                out.push([
+                    std.f32.clamp(((point[0] + half) / size * nx) / nx_denom, 0.0f32, 1.0f32),
+                    std.f32.clamp(((point[1] + half) / size * ny) / ny_denom, 0.0f32, 1.0f32),
+                ])
+                k += 1u64
+            }
+        }
+        return .Some(out)
+    }
+    if cmd == "mesh.primitive_ico_sphere_add" {
+        let out = Vec.with_capacity<[f32; 2]>(g.indices.len() * 3u64)
+        for tri in g.indices {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                out.push(pm_spherical_uv(g.positions[tri[k].to_u64()]))
+                k += 1u64
+            }
+        }
+        return .Some(out)
+    }
+    if cmd == "mesh.primitive_cone_add" {
+        let zlo = std.f32.INFINITY
+        let zhi = std.f32.NEG_INFINITY
+        for point in g.positions {
+            zlo = std.f32.min(zlo, point[2])
+            zhi = std.f32.max(zhi, point[2])
+        }
+        let span = std.f32.max(zhi - zlo, 1e-12f32)
+        let out = Vec.with_capacity<[f32; 2]>(g.indices.len() * 3u64)
+        for tri in g.indices {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let point = g.positions[tri[k].to_u64()]
+                let angle = std.f32.atan2(point[1], point[0]) / std.f32.TAU + 0.5f32
+                out.push([
+                    std.f32.clamp(angle, 0.0f32, 1.0f32),
+                    std.f32.clamp((point[2] - zlo) / span, 0.0f32, 1.0f32),
+                ])
+                k += 1u64
+            }
+        }
+        return .Some(out)
+    }
+    .Some(pm_box_uvs(g))
+}
+
+pub fn primitive(cmd: str, p: ba_shape.Value) -> (str, ba_shape.Geometry) fails { ba_shape.ShapeError } {
+    if cmd == "mesh.primitive_ico_sphere_add" {
+        ba_shape.only(p, [
+            "name",
+            "location",
+            "rotation",
+            "rotation_euler",
+            "scale",
+            "material",
+            "calc_uvs",
+            "radius",
+            "subdivisions",
+        ])?
+        let geometry = ico_sphere(p)?
+        return ("Icosphere", geometry)
+    }
+    if cmd == "mesh.primitive_cone_add" {
+        ba_shape.only(p, [
+            "name",
+            "location",
+            "rotation",
+            "rotation_euler",
+            "scale",
+            "material",
+            "calc_uvs",
+            "radius1",
+            "radius2",
+            "radius",
+            "depth",
+            "vertices",
+            "segments",
+            "end_fill_type",
+        ])?
+        let geometry = cone(p)?
+        return ("Cone", geometry)
+    }
+    if cmd == "mesh.primitive_grid_add" {
+        ba_shape.only(p, [
+            "name",
+            "location",
+            "rotation",
+            "rotation_euler",
+            "scale",
+            "material",
+            "calc_uvs",
+            "size",
+            "x_subdivisions",
+            "y_subdivisions",
+        ])?
+        let geometry = grid(p)?
+        return ("Grid", geometry)
+    }
+    fail ba_shape.fallback(cmd)
+}

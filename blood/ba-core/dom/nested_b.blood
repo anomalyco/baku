@@ -1,0 +1,1960 @@
+// Nested typed CRUD for modifiers, constraints, shader node trees and
+// armature bones. Every record is written with the real SDNA layouts and is
+// owned by its enclosing ID; mutations stage through `Edit` and publish
+// atomically through `NativeEngine`.
+
+namespace ba_core.dom
+
+priv const dnb_CHILDOF_SET_INVERSE: i64 = 512i64
+
+priv fn dnb_has_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dnb_cstr_field(item: ba_blend.Value, field: str) -> str {
+    let raw_opt = item.data_bytes(field)
+    if raw_opt is .Some(raw) {
+        let end = raw.len()
+        let i = 0u64
+        while i < raw.len() {
+            if raw[i] == 0u8 {
+                end = i
+                break
+            }
+            i += 1u64
+        }
+        return std.text.from_utf8_lossy(raw[0u64..end])
+    }
+    item.string(field)
+}
+
+priv fn dnb_cstr_raw(mut e: Edit, owner: u64, text: str) -> Result<u64, ShimError> {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0u8)
+    let key = e.raw(owner, bytes)?
+    .Ok(key.old)
+}
+
+priv fn dnb_socket_value_key_indexed(
+    eng: NativeEngine,
+    socket: Handle,
+    expected: str,
+    index: Option<i32>,
+) -> Result<Key, ShimError> {
+    let value = eng.value(socket)?
+    if value.ty_str() != "bNodeSocket" {
+        return .Err(ShimError.invalid("expected a socket"))
+    }
+    if (value.int("in_out") & 1i64) != 0i64
+        && ((value.int("flag") & SOCK_IS_LINKED) != 0i64 || value.ptr("link") != 0u64)
+    {
+        return .Err(ShimError.linked("linked socket has no writable default"))
+    }
+    eng.check_driven_indexed(socket, "default_value", index)?
+    let old = value.ptr("default_value")
+    if old == 0u64 {
+        return .Err(ShimError.missing("socket has no default value"))
+    }
+    let key = Key.data(socket.key.owner, old)
+    let handle = eng.handle(key)?
+    let target = eng.value(handle)?
+    if target.ty_str() != expected {
+        return .Err(ShimError.invalid("expected ${expected}, got ${target.ty_str()}"))
+    }
+    .Ok(key)
+}
+
+priv fn dnb_recompute_bone_subtree(
+    mut e: Edit,
+    owner: u64,
+    bone_key: Key,
+    override_self: Option<([f32; 3], [f32; 3], f32, i64, u64)>,
+    parent_state: Option<([f32; 3], [f32; 9])>,
+) -> Result<(), ShimError> {
+    let child_vals = e.value(bone_key)?.list("childbase")
+    let children = Vec.with_capacity<u64>(child_vals.len())
+    for c in child_vals {
+        children.push(c.old)
+    }
+    let arm_head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let arm_tail: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let arm_roll = 0.0f32
+    let flag = 0i64
+    let parent_old = 0u64
+    if override_self is .Some(s) {
+        arm_head = s.0
+        arm_tail = s.1
+        arm_roll = s.2
+        flag = s.3
+        parent_old = s.4
+    } else {
+        let v = e.value(bone_key)?
+        arm_head = v.floats3("arm_head")
+        arm_tail = v.floats3("arm_tail")
+        arm_roll = v.float("arm_roll")
+        flag = v.int("flag")
+        parent_old = v.ptr("parent")
+    }
+    let resolved_parent: Option<([f32; 3], [f32; 9])> = .None
+    if parent_state is .Some(ps) {
+        resolved_parent = .Some(ps)
+    } else if parent_old != 0u64 {
+        let pv = e.value(Key.data(owner, parent_old))?
+        resolved_parent = .Some((pv.floats3("arm_tail"), mat3_from_arm_mat(pv.floats16("arm_mat"))))
+    }
+    if resolved_parent is .Some(ps) {
+        if (flag & 16i64) != 0i64 {
+            arm_head = ps.0
+        }
+    }
+    let avx = arm_tail[0u64] - arm_head[0u64]
+    let avy = arm_tail[1u64] - arm_head[1u64]
+    let avz = arm_tail[2u64] - arm_head[2u64]
+    let length = std.f32.sqrt(avx * avx + avy * avy + avz * avz)
+    let arm_vec: [f32; 3] = [avx, avy, avz]
+    let arm_orientation = vec_roll_to_mat3(arm_vec, arm_roll)
+    let local_head: [f32; 3] = arm_head
+    let local_tail: [f32; 3] = arm_tail
+    let local_orientation: [f32; 9] = arm_orientation
+    if resolved_parent is .Some(ps) {
+        let parent_tail: [f32; 3] = ps.0
+        let parent_inv = mat3_transpose(ps.1)
+        local_head = mat3_apply(parent_inv, [
+            arm_head[0u64] - parent_tail[0u64],
+            arm_head[1u64] - parent_tail[1u64],
+            arm_head[2u64] - parent_tail[2u64],
+        ])
+        local_tail = mat3_apply(parent_inv, [
+            arm_tail[0u64] - parent_tail[0u64],
+            arm_tail[1u64] - parent_tail[1u64],
+            arm_tail[2u64] - parent_tail[2u64],
+        ])
+        local_orientation = mat3_mul(parent_inv, arm_orientation)
+    }
+    let lvx = local_tail[0u64] - local_head[0u64]
+    let lvy = local_tail[1u64] - local_head[1u64]
+    let lvz = local_tail[2u64] - local_head[2u64]
+    let local_vec: [f32; 3] = [lvx, lvy, lvz]
+    let local_zero = vec_roll_to_mat3(local_vec, 0.0f32)
+    let relative = mat3_mul(mat3_transpose(local_zero), local_orientation)
+    let local_roll = std.f32.atan2(relative[6u64], relative[8u64])
+    let bone_mat = vec_roll_to_mat3(local_vec, local_roll)
+    let arm_mat = arm_mat_from(arm_orientation, arm_head)
+    e.floats(bone_key, "head", local_head)?
+    e.floats(bone_key, "tail", local_tail)?
+    e.floats(bone_key, "roll", [local_roll])?
+    e.floats(bone_key, "arm_head", arm_head)?
+    e.floats(bone_key, "arm_tail", arm_tail)?
+    e.floats(bone_key, "arm_roll", [arm_roll])?
+    e.floats(bone_key, "length", [length])?
+    e.floats(bone_key, "arm_mat", arm_mat)?
+    e.floats(bone_key, "bone_mat", bone_mat)?
+    let my_state: Option<([f32; 3], [f32; 9])> = .Some((arm_tail, arm_orientation))
+    for child_old in children {
+        dnb_recompute_bone_subtree(
+            mut e,
+            owner,
+            Key.data(owner, child_old),
+            Option<([f32; 3], [f32; 3], f32, i64, u64)>.None,
+            my_state,
+        )?
+    }
+    .Ok(())
+}
+
+priv fn dnb_apply_node_removal(
+    mut e: Edit,
+    plan: NodeRemovalPlan,
+    remove_tree: bool,
+    owner: Option<Key>,
+) -> Result<(), ShimError> {
+    for link in plan.links {
+        e.unlink(plan.tree, "links", link)?
+    }
+    for link in plan.links {
+        e.delete(link)?
+    }
+    for update in plan.socket_updates {
+        if update.link is .Some(old) {
+            e.ptr(update.key, "link", old)?
+        }
+        e.int(update.key, "flag", update.flag)?
+    }
+    for item in plan.sockets {
+        let (node, list, socket) = item
+        let list_s = list.clone()
+        e.unlink(node, list_s, socket)?
+    }
+    for item in plan.sockets {
+        let (_, _, socket) = item
+        e.delete(socket)?
+    }
+    for data in plan.data_delete {
+        if e.bytes(data).is_ok() {
+            e.delete(data)?
+        }
+    }
+    for node in plan.nodes {
+        e.unlink(plan.tree, "nodes", node)?
+    }
+    for node in plan.nodes {
+        e.delete(node)?
+    }
+    if remove_tree {
+        e.delete(plan.tree)?
+        if owner is .Some(owner_key) {
+            e.ptr(owner_key, "nodetree", 0u64)?
+            e.int(owner_key, "use_nodes", 0i64)?
+        }
+    }
+    .Ok(())
+}
+
+pub fn NativeEngine.child_of_set_inverse(
+    mut eng: NativeEngine,
+    constraint: Handle,
+    inverse: [f32; 16],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let value = eng.value(constraint)?
+    let data = match value.follow("data") {
+        .Some(d) => d,
+        .None => return .Err(ShimError.invalid("expected a Child Of constraint")),
+    }
+    if value.ty_str() != "bConstraint" || data.ty_str() != "bChildOfConstraint" {
+        return .Err(ShimError.invalid("expected a Child Of constraint"))
+    }
+    let flag = data.int("flag") & ~dnb_CHILDOF_SET_INVERSE
+    let key = Key.data(constraint.key.owner, data.old)
+    eng.writable(constraint)?
+    eng.edit({ mut e =>
+        e.floats(key, "invmat", inverse)?
+        e.int(key, "flag", flag)
+    })
+}
+
+/// Set the tracking and up axes of a Track To constraint
+/// (`bTrackToConstraint.reserved1` / `reserved2`).
+pub fn NativeEngine.track_to_set_axes(
+    mut eng: NativeEngine,
+    constraint: Handle,
+    track_axis: i32,
+    up_axis: i32,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if track_axis < 0i32 || track_axis > 5i32 {
+        return .Err(ShimError.value("track_axis must be 0..=5"))
+    }
+    if up_axis < 0i32 || up_axis > 2i32 {
+        return .Err(ShimError.value("up_axis must be 0..=2"))
+    }
+    let value = eng.value(constraint)?
+    let data = match value.follow("data") {
+        .Some(d) => d,
+        .None => return .Err(ShimError.invalid("expected a Track To constraint")),
+    }
+    if value.ty_str() != "bConstraint" || data.ty_str() != "bTrackToConstraint" {
+        return .Err(ShimError.invalid("expected a Track To constraint"))
+    }
+    let key = Key.data(constraint.key.owner, data.old)
+    eng.writable(constraint)?
+    eng.edit({ mut e =>
+        e.int(key, "reserved1", track_axis.to_i64())?
+        e.int(key, "reserved2", up_axis.to_i64())
+    })
+}
+
+/// Unlink and delete a constraint and its typed data block.
+pub fn NativeEngine.remove_constraint(
+    mut eng: NativeEngine,
+    owner_handle: Handle,
+    constraint: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let owner_ty = eng.value(owner_handle)?.ty_str()
+    if owner_ty != "Object" && owner_ty != "bPoseChannel" {
+        return .Err(ShimError.invalid("expected an Object or pose channel"))
+    }
+    eng.writable(owner_handle)?
+    let value = eng.value(constraint)?
+    if value.ty_str() != "bConstraint" {
+        return .Err(ShimError.invalid("expected a constraint"))
+    }
+    let data_old = value.ptr("data")
+    let items = eng.collection_items(owner_handle, "constraints")?
+    let found = false
+    for handle in items {
+        if handle.key == constraint.key {
+            found = true
+        }
+    }
+    if !found {
+        return .Err(ShimError.missing("constraint is not on this owner"))
+    }
+    let owner_key = owner_handle.key
+    let constraint_key = constraint.key
+    let id_owner = owner_handle.key.owner
+    eng.edit({ mut e =>
+        e.unlink(owner_key, "constraints", constraint_key)?
+        if data_old != 0u64 {
+            let data_key = Key.data(id_owner, data_old)
+            if e.bytes(data_key).is_ok() {
+                e.delete(data_key)?
+            }
+        }
+        e.delete(constraint_key)
+    })
+}
+
+/// Ensure an Object has an allocated `SoftBody` (`Object.soft`) with Blender defaults.
+pub fn NativeEngine.ensure_object_softbody(
+    mut eng: NativeEngine,
+    object: Handle,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.writable(object)?
+    let existing_opt = eng.ptr(object, "soft_body")?
+    if existing_opt is .Some(existing) {
+        return .Ok(existing)
+    }
+    let ob_key = object.key
+    let owner_old = ob_key.owner
+    let sb_key = eng.edit({ mut e =>
+        let sb = e.add(owner_old, "SoftBody", 1u64)?
+        floats_if(mut e, sb, "SoftBody", "nodemass", [1.0f32])?
+        floats_if(mut e, sb, "SoftBody", "grav", [9.8f32])?
+        floats_if(mut e, sb, "SoftBody", "mediafrict", [0.5f32])?
+        floats_if(mut e, sb, "SoftBody", "rklimit", [0.1f32])?
+        floats_if(mut e, sb, "SoftBody", "physics_speed", [1.0f32])?
+        floats_if(mut e, sb, "SoftBody", "goalspring", [0.5f32])?
+        floats_if(mut e, sb, "SoftBody", "goalfrict", [0.0f32])?
+        floats_if(mut e, sb, "SoftBody", "mingoal", [0.0f32])?
+        floats_if(mut e, sb, "SoftBody", "maxgoal", [1.0f32])?
+        floats_if(mut e, sb, "SoftBody", "defgoal", [0.7f32])?
+        int_if(mut e, sb, "SoftBody", "fuzzyness", 1i64)?
+        floats_if(mut e, sb, "SoftBody", "inspring", [0.5f32])?
+        floats_if(mut e, sb, "SoftBody", "infrict", [0.5f32])?
+        floats_if(mut e, sb, "SoftBody", "inpush", [0.5f32])?
+        floats_if(mut e, sb, "SoftBody", "shearstiff", [1.0f32])?
+        int_if(mut e, sb, "SoftBody", "solverflags", 2i64)?
+        floats_if(mut e, sb, "SoftBody", "colball", [0.49f32])?
+        floats_if(mut e, sb, "SoftBody", "balldamp", [0.5f32])?
+        floats_if(mut e, sb, "SoftBody", "ballstiff", [1.0f32])?
+        int_if(mut e, sb, "SoftBody", "sbc_mode", 1i64)?
+        int_if(mut e, sb, "SoftBody", "minloops", 10i64)?
+        int_if(mut e, sb, "SoftBody", "maxloops", 300i64)?
+        int_if(mut e, sb, "SoftBody", "choke", 3i64)?
+        int_if(mut e, sb, "SoftBody", "last_frame", 1i64)?
+        if e.owned.dna.find("PointCache").is_some() {
+            let pt = e.add(owner_old, "PointCache", 1u64)?
+            int_if(mut e, pt, "PointCache", "step", 1i64)?
+            int_if(mut e, pt, "PointCache", "simframe", 1i64)?
+            int_if(mut e, pt, "PointCache", "startframe", 1i64)?
+            int_if(mut e, pt, "PointCache", "endframe", 250i64)?
+            int_if(mut e, pt, "PointCache", "index", -1i64)?
+            ptr_if(mut e, sb, "SoftBody", "pointcache", pt.old)?
+            if e.owned.dna.find("SoftBody_Shared").is_some() {
+                let sh = e.add(owner_old, "SoftBody_Shared", 1u64)?
+                ptr_if(mut e, sh, "SoftBody_Shared", "pointcache", pt.old)?
+                e.push(sh, "ptcaches", pt)?
+                ptr_if(mut e, sb, "SoftBody", "shared", sh.old)?
+            }
+        }
+        if e.owned.dna.find("EffectorWeights").is_some() {
+            let ew = e.add(owner_old, "EffectorWeights", 1u64)?
+            floats_if(mut e, ew, "EffectorWeights", "weight", [1.0f32; 14])?
+            floats_if(mut e, ew, "EffectorWeights", "global_gravity", [1.0f32])?
+            ptr_if(mut e, sb, "SoftBody", "effector_weights", ew.old)?
+        }
+        e.ptr(ob_key, "soft", sb.old)?
+        int_if(mut e, ob_key, "Object", "softflag", 6i64)?
+        .Ok(sb)
+    })?
+    eng.handle(sb_key)
+}
+
+/// Return the embedded shader node tree of a Material or World, if present.
+pub fn NativeEngine.node_tree(eng: NativeEngine, owner: Handle) -> Result<Option<Handle>, ShimError> {
+    let ty = eng.value(owner)?.ty_str()
+    if ty != "Material" && ty != "World" && ty != "Scene" {
+        return .Err(ShimError.invalid("expected a Material, World or Scene"))
+    }
+    eng.ptr(owner, "nodetree")
+}
+
+/// Create an embedded shader `bNodeTree` and attach it to a Material or
+/// World through `nodetree`, enabling `use_nodes`.
+pub fn NativeEngine.create_node_tree(
+    mut eng: NativeEngine,
+    owner: Handle,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    text_arg(name, MAX_TEXT, "node tree name")?
+    let owner_ty = eng.value(owner)?.ty_str()
+    if owner_ty != "Material" && owner_ty != "World" && owner_ty != "Scene" {
+        return .Err(ShimError.invalid("expected a Material, World or Scene"))
+    }
+    let is_scene = owner_ty == "Scene"
+    eng.writable(owner)?
+    if eng.value(owner)?.ptr("nodetree") != 0u64 {
+        return .Err(ShimError.value("owner already has a node tree"))
+    }
+    let id_owner = owner.key.owner
+    let owner_key = owner.key
+    let owner_old = owner.key.old
+    let full_name = "NT${name}"
+    let tree_idname = if is_scene { "CompositorNodeTree" } else { "ShaderNodeTree" }
+    let tree_type = if is_scene { 1i64 } else { 0i64 }
+    let key = eng.edit({ mut e =>
+        let tree = e.add(id_owner, "bNodeTree", 1u64)?
+        e.string(tree, "id.name", full_name)?
+        e.int(tree, "id.flag", 1024i64)?
+        e.int(tree, "id.us", 1i64)?
+        e.string(tree, "idname", tree_idname)?
+        e.int(tree, "type", tree_type)?
+        int_if(mut e, tree, "bNodeTree", "next_node_identifier_seed", 1i64)?
+        int_if(mut e, tree, "bNodeTree", "default_group_node_width", 140i64)?
+        ptr_if(mut e, tree, "bNodeTree", "owner_id", owner_old)?
+        e.ptr(owner_key, "nodetree", tree.old)?
+        e.int(owner_key, "use_nodes", 1i64)?
+        .Ok(tree)
+    })?
+    eng.handle(key)
+}
+
+/// Return an existing embedded tree or create one when absent.
+pub fn NativeEngine.ensure_node_tree(
+    mut eng: NativeEngine,
+    owner: Handle,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let existing_opt = eng.node_tree(owner)?
+    if existing_opt is .Some(tree) {
+        return .Ok(tree)
+    }
+    eng.create_node_tree(owner, name)
+}
+
+/// Create a top-level `bNodeTree` node group (`"ShaderNodeTree"`, `"CompositorNodeTree"`, or `"GeometryNodeTree"`).
+pub fn NativeEngine.create_node_group(
+    mut eng: NativeEngine,
+    name: str,
+    tree_idname: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let tree_type: i64 = match tree_idname {
+        "ShaderNodeTree" => 0i64,
+        "CompositorNodeTree" => 1i64,
+        "GeometryNodeTree" => 3i64,
+        _ => {
+            return .Err(ShimError.unsupported("unsupported node tree type ${std.text.fmt_quoted(tree_idname)}"))
+        }
+    }
+    let tree = eng.create(Kind.ShaderNodeTree, name)?
+    if tree_type != 0i64 {
+        let key = tree.key
+        let idname = tree_idname.clone()
+        eng.edit({ mut e =>
+            e.string(key, "idname", idname)?
+            e.int(key, "type", tree_type)?
+            .Ok(())
+        })?
+    }
+    .Ok(tree)
+}
+
+/// List a tree's nodes in ListBase order.
+pub fn NativeEngine.nodes(eng: NativeEngine, tree: Handle) -> Result<Vec<Handle>, ShimError> {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.collection_items(tree, "nodes")
+}
+
+/// List a tree's links in ListBase order.
+pub fn NativeEngine.links(eng: NativeEngine, tree: Handle) -> Result<Vec<Handle>, ShimError> {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.collection_items(tree, "links")
+}
+
+/// Find a node by name (or user label).
+pub fn NativeEngine.find_node(eng: NativeEngine, tree: Handle, name: str) -> Result<Handle, ShimError> {
+    for handle in eng.nodes(tree)? {
+        let value = eng.value(handle)?
+        if value.string("name") == name || value.string("label") == name {
+            return .Ok(handle)
+        }
+    }
+    .Err(ShimError.missing("node ${std.text.fmt_quoted(name)}"))
+}
+
+/// List a node's input sockets.
+pub fn NativeEngine.inputs(eng: NativeEngine, node: Handle) -> Result<Vec<Handle>, ShimError> {
+    if eng.value(node)?.ty_str() != "bNode" {
+        return .Err(ShimError.invalid("expected a node"))
+    }
+    eng.collection_items(node, "inputs")
+}
+
+/// List a node's output sockets.
+pub fn NativeEngine.outputs(eng: NativeEngine, node: Handle) -> Result<Vec<Handle>, ShimError> {
+    if eng.value(node)?.ty_str() != "bNode" {
+        return .Err(ShimError.invalid("expected a node"))
+    }
+    eng.collection_items(node, "outputs")
+}
+
+/// List all sockets of a node: inputs first, then outputs.
+pub fn NativeEngine.sockets(eng: NativeEngine, node: Handle) -> Result<Vec<Handle>, ShimError> {
+    let all = eng.inputs(node)?
+    for handle in eng.outputs(node)? {
+        all.push(handle)
+    }
+    .Ok(all)
+}
+
+/// Find a socket on a node by identifier, display name, or idname.
+pub fn NativeEngine.find_socket(eng: NativeEngine, node: Handle, name: str) -> Result<Handle, ShimError> {
+    for handle in eng.sockets(node)? {
+        let value = eng.value(handle)?
+        if value.string("identifier") == name
+            || value.string("name") == name
+            || value.string("idname") == name
+        {
+            return .Ok(handle)
+        }
+    }
+    .Err(ShimError.missing("socket ${std.text.fmt_quoted(name)}"))
+}
+
+/// Create a node record in a tree, at the origin.
+pub fn NativeEngine.create_node(
+    mut eng: NativeEngine,
+    tree: Handle,
+    idname: str,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.create_node_at(tree, idname, name, [0.0f32, 0.0f32])
+}
+
+/// Create a node record at a UI location. The node name is made unique in
+/// the tree and its identifier is allocated monotonically.
+pub fn NativeEngine.create_node_at(
+    mut eng: NativeEngine,
+    tree: Handle,
+    idname: str,
+    name: str,
+    location: [f32; 2],
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    text_arg(idname, MAX_TEXT, "node idname")?
+    text_arg(name, MAX_TEXT, "node name")?
+    if !std.f32.is_finite(location[0u64]) || !std.f32.is_finite(location[1u64]) {
+        return .Err(ShimError.value("non-finite node location"))
+    }
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.writable(tree)?
+    let owner = tree.key.owner
+    let tree_key = tree.key
+    let idname_s = idname.clone()
+    let name_s = name.clone()
+    let key = eng.edit({ mut e =>
+        let view = e.value(tree_key)?
+        let existing = Vec.new<str>()
+        let max_identifier = 0i64
+        let count = 0i64
+        let has_seed = view.field("next_node_identifier_seed").is_some()
+        for item in view.list("nodes") {
+            existing.push(item.string("name"))
+            max_identifier = std.num.max(max_identifier, item.int("identifier"))
+            count += 1i64
+        }
+        if max_identifier >= std.i32.MAX.to_i64() {
+            return .Err(ShimError.range("node identifier space exhausted"))
+        }
+        let unique = unique_child_name(name_s, MAX_TEXT, existing)
+        let identifier = std.num.max(std.i64.saturating_add(max_identifier, 1i64), 1i64)
+        let node = e.add(owner, "bNode", 1u64)?
+        e.string(node, "name", unique)?
+        e.string(node, "idname", idname_s)?
+        e.int(node, "type", legacy_node_type(idname_s).to_i64())?
+        int_if(mut e, node, "bNode", "identifier", identifier)?
+        let flag = if idname_s.starts_with("ShaderNodeOutput") {
+            NODE_FLAG_OUTPUT
+        } else {
+            NODE_FLAG_DEFAULT
+        }
+        e.int(node, "flag", flag)?
+        int_if(mut e, node, "bNode", "ui_order", count)?
+        let c1 = 0i64
+        let c2 = 0i64
+        match idname_s {
+            "ShaderNodeBsdfPrincipled" => {
+                c1 = 4i64
+                c2 = 6i64
+            }
+            "ShaderNodeBsdfGlass" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => {
+                c1 = 4i64
+                c2 = 0i64
+            }
+            "ShaderNodeBsdfMetallic" => {
+                c1 = 4i64
+                c2 = 1i64
+            }
+            "ShaderNodeBsdfSheen" | "ShaderNodeDisplacement" => {
+                c1 = 1i64
+                c2 = 0i64
+            }
+            "ShaderNodeSubsurfaceScattering" => {
+                c1 = 6i64
+                c2 = 0i64
+            }
+            "ShaderNodeAmbientOcclusion" => {
+                c1 = 16i64
+                c2 = 0i64
+            }
+            "ShaderNodeBevel" => {
+                c1 = 4i64
+                c2 = 0i64
+            }
+            "ShaderNodeTexWhiteNoise" => {
+                c1 = 3i64
+                c2 = 0i64
+            }
+            "ShaderNodeBsdfRefraction" => {
+                c1 = 0i64
+                c2 = 0i64
+            }
+            _ => {
+                c1 = 0i64
+                c2 = 0i64
+            }
+        }
+        e.int(node, "custom1", c1)?
+        e.int(node, "custom2", c2)?
+        floats_if(mut e, node, "bNode", "location", location)?
+        floats_if(mut e, node, "bNode", "locx", [location[0u64]])?
+        floats_if(mut e, node, "bNode", "locy", [location[1u64]])?
+        e.floats(node, "width", [160.0f32])?
+        e.floats(node, "height", [100.0f32])?
+        e.floats(node, "color", [0.608f32, 0.608f32, 0.608f32])?
+        if has_seed {
+            e.int(
+                tree_key,
+                "next_node_identifier_seed",
+                std.num.min(std.i64.saturating_add(identifier, 1i64), std.i32.MAX.to_i64()),
+            )?
+        }
+        e.push(tree_key, "nodes", node)?
+        .Ok(node)
+    })?
+    eng.handle(key)
+}
+
+/// Create a typed node socket. The type code must be one of the
+/// `SOCKET_*` constants. The identifier is made unique on the node.
+pub fn NativeEngine.create_socket_typed(
+    mut eng: NativeEngine,
+    node: Handle,
+    input: bool,
+    socket_type: i16,
+    idname: str,
+    identifier: str,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if socket_type < 0i16 || socket_type > SOCKET_CLOSURE || socket_type == 5i16 {
+        return .Err(ShimError.value("invalid socket type ${socket_type}"))
+    }
+    text_arg(idname, MAX_TEXT, "socket idname")?
+    text_arg(identifier, MAX_TEXT, "socket identifier")?
+    text_arg(name, MAX_TEXT, "socket name")?
+    if eng.value(node)?.ty_str() != "bNode" {
+        return .Err(ShimError.invalid("expected a node"))
+    }
+    eng.writable(node)?
+    let owner = node.key.owner
+    let node_key = node.key
+    let idname_s = idname.clone()
+    let identifier_s = identifier.clone()
+    let name_s = name.clone()
+    let list = if input { "inputs" } else { "outputs" }
+    let key = eng.edit({ mut e =>
+        let view = e.value(node_key)?
+        let existing = Vec.new<str>()
+        for item in view.list(list) {
+            existing.push(item.string("identifier"))
+        }
+        let unique_id = unique_child_name(identifier_s, MAX_TEXT, existing)
+        let socket = e.add(owner, "bNodeSocket", 1u64)?
+        e.string(socket, "identifier", unique_id)?
+        e.string(socket, "name", name_s)?
+        e.string(socket, "idname", idname_s)?
+        e.int(socket, "type", socket_type.to_i64())?
+        e.int(socket, "flag", SOCK_COLLAPSED)?
+        e.int(socket, "limit", if input { 1i64 } else { 4095i64 })?
+        e.int(socket, "in_out", if input { 1i64 } else { 2i64 })?
+        if socket_default_type(socket_type) is .Some(value_ty) {
+            let value = e.add(owner, value_ty, 1u64)?
+            e.ptr(socket, "default_value", value.old)?
+            init_socket_value(mut e, value, socket_type)?
+        }
+        e.push(node_key, list, socket)?
+        .Ok(socket)
+    })?
+    eng.handle(key)
+}
+
+/// Infer the socket type from its `NodeSocket*` idname and create it.
+pub fn NativeEngine.create_socket(
+    mut eng: NativeEngine,
+    node: Handle,
+    input: bool,
+    idname: str,
+    identifier: str,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let socket_type = socket_type_from_idname(idname)?
+    eng.create_socket_typed(node, input, socket_type, idname, identifier, name)
+}
+
+pub fn NativeEngine.create_input_socket(
+    mut eng: NativeEngine,
+    node: Handle,
+    idname: str,
+    identifier: str,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.create_socket(node, true, idname, identifier, name)
+}
+
+pub fn NativeEngine.create_output_socket(
+    mut eng: NativeEngine,
+    node: Handle,
+    idname: str,
+    identifier: str,
+    name: str,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.create_socket(node, false, idname, identifier, name)
+}
+
+pub fn NativeEngine.set_socket_float(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: f32,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.set_socket_float_indexed(socket, value, Option<i32>.None)
+}
+
+/// Set the hard bounds of a float socket's default value, where the
+/// document's `bNodeSocketValueFloat` carries them.
+pub fn NativeEngine.set_socket_float_range(
+    mut eng: NativeEngine,
+    socket: Handle,
+    min: Option<f32>,
+    max: Option<f32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if min is .Some(v) {
+        if !std.f32.is_finite(v) {
+            return .Err(ShimError.value("non-finite float socket range"))
+        }
+    }
+    if max is .Some(v) {
+        if !std.f32.is_finite(v) {
+            return .Err(ShimError.value("non-finite float socket range"))
+        }
+    }
+    let value = eng.value(socket)?
+    let old = value.ptr("default_value")
+    if old == 0u64 {
+        return .Err(ShimError.missing("socket has no default value"))
+    }
+    let key = Key.data(socket.key.owner, old)
+    let target = eng.value(eng.handle(key)?)?
+    if target.ty_str() != "bNodeSocketValueFloat" {
+        return .Err(ShimError.invalid("float socket has no float default value"))
+    }
+    eng.writable(socket)?
+    eng.edit({ mut e =>
+        if min is .Some(m) {
+            e.floats(key, "min", [m])?
+        }
+        if max is .Some(m) {
+            e.floats(key, "max", [m])?
+        }
+        .Ok(())
+    })
+}
+
+pub fn NativeEngine.set_socket_float_indexed(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: f32,
+    index: Option<i32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !std.f32.is_finite(value) {
+        return .Err(ShimError.value("non-finite float socket value"))
+    }
+    let key = dnb_socket_value_key_indexed(eng, socket, "bNodeSocketValueFloat", index)?
+    eng.writable(socket)?
+    eng.edit({ mut e => e.floats(key, "value", [value]) })?
+    let anim_index: i32 = match index {
+        .Some(i) => i,
+        .None => -1i32,
+    }
+    eng.note_animated_write(socket, "default_value", anim_index)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_socket_int(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: i32,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.set_socket_int_indexed(socket, value, Option<i32>.None)
+}
+
+pub fn NativeEngine.set_socket_int_indexed(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: i32,
+    index: Option<i32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let key = dnb_socket_value_key_indexed(eng, socket, "bNodeSocketValueInt", index)?
+    eng.writable(socket)?
+    eng.edit({ mut e => e.int(key, "value", value.to_i64()) })?
+    let anim_index: i32 = match index {
+        .Some(i) => i,
+        .None => -1i32,
+    }
+    eng.note_animated_write(socket, "default_value", anim_index)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_socket_bool(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.set_socket_bool_indexed(socket, value, Option<i32>.None)
+}
+
+pub fn NativeEngine.set_socket_bool_indexed(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: bool,
+    index: Option<i32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let key = dnb_socket_value_key_indexed(eng, socket, "bNodeSocketValueBoolean", index)?
+    eng.writable(socket)?
+    let raw: i64 = if value { 1i64 } else { 0i64 }
+    eng.edit({ mut e => e.int(key, "value", raw) })?
+    let anim_index: i32 = match index {
+        .Some(i) => i,
+        .None => -1i32,
+    }
+    eng.note_animated_write(socket, "default_value", anim_index)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_socket_vector(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: [f32; 3],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.set_socket_vector_indexed(socket, value, Option<i32>.None)
+}
+
+pub fn NativeEngine.set_socket_vector_indexed(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: [f32; 3],
+    index: Option<i32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !std.f32.is_finite(value[0u64])
+        || !std.f32.is_finite(value[1u64])
+        || !std.f32.is_finite(value[2u64])
+    {
+        return .Err(ShimError.value("non-finite vector socket value"))
+    }
+    let key = dnb_socket_value_key_indexed(eng, socket, "bNodeSocketValueVector", index)?
+    eng.writable(socket)?
+    eng.edit({ mut e =>
+        let width: u64 = match e.value(key)?.field("value") {
+            .Some(field) => field.data.len(),
+            .None => 0u64,
+        }
+        match width {
+            16u64 => {
+                let w = e.value(key)?.floats4("value")[3u64]
+                e.floats(key, "value", [value[0u64], value[1u64], value[2u64], w])?
+            }
+            12u64 => e.floats(key, "value", [value[0u64], value[1u64], value[2u64]])?,
+            _ => return .Err(ShimError.value("invalid vector socket value width")),
+        }
+        .Ok(())
+    })?
+    let anim_index: i32 = match index {
+        .Some(i) => i,
+        .None => -1i32,
+    }
+    eng.note_animated_write(socket, "default_value", anim_index)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_socket_color(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: [f32; 4],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.set_socket_color_indexed(socket, value, Option<i32>.None)
+}
+
+pub fn NativeEngine.set_socket_color_indexed(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: [f32; 4],
+    index: Option<i32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !std.f32.is_finite(value[0u64])
+        || !std.f32.is_finite(value[1u64])
+        || !std.f32.is_finite(value[2u64])
+        || !std.f32.is_finite(value[3u64])
+    {
+        return .Err(ShimError.value("non-finite color socket value"))
+    }
+    let key = dnb_socket_value_key_indexed(eng, socket, "bNodeSocketValueRGBA", index)?
+    eng.writable(socket)?
+    eng.edit({ mut e => e.floats(key, "value", value) })?
+    let anim_index: i32 = match index {
+        .Some(i) => i,
+        .None => -1i32,
+    }
+    eng.note_animated_write(socket, "default_value", anim_index)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_socket_string(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: str,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.set_socket_string_indexed(socket, value, Option<i32>.None)
+}
+
+pub fn NativeEngine.set_socket_string_indexed(
+    mut eng: NativeEngine,
+    socket: Handle,
+    value: str,
+    index: Option<i32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if dnb_has_nul(value) || value.len() >= 1024u64 {
+        return .Err(ShimError.value("invalid string socket value"))
+    }
+    let key = dnb_socket_value_key_indexed(eng, socket, "bNodeSocketValueString", index)?
+    eng.writable(socket)?
+    let value_s = value.clone()
+    eng.edit({ mut e => e.string(key, "value", value_s) })?
+    let anim_index: i32 = match index {
+        .Some(i) => i,
+        .None => -1i32,
+    }
+    eng.note_animated_write(socket, "default_value", anim_index)
+    .Ok(())
+}
+
+/// Create a bNodeLink between an output and input socket and push it onto
+/// `bNodeTree.links`. Socket link flags and the input's link pointer are
+/// updated to match Blender's stored representation.
+pub fn NativeEngine.create_link(
+    mut eng: NativeEngine,
+    tree: Handle,
+    from_node: Handle,
+    from_socket: Handle,
+    to_node: Handle,
+    to_socket: Handle,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.writable(tree)?
+    if eng.value(from_node)?.ty_str() != "bNode"
+        || eng.value(to_node)?.ty_str() != "bNode"
+        || eng.value(from_socket)?.ty_str() != "bNodeSocket"
+        || eng.value(to_socket)?.ty_str() != "bNodeSocket"
+    {
+        return .Err(ShimError.invalid("link endpoints must be nodes and sockets"))
+    }
+    if from_socket.key == to_socket.key {
+        return .Err(ShimError.value("cannot link a socket to itself"))
+    }
+    let owner = tree.key.owner
+    if from_node.key.owner != owner
+        || to_node.key.owner != owner
+        || from_socket.key.owner != owner
+        || to_socket.key.owner != owner
+    {
+        return .Err(ShimError.invalid("link endpoints belong to another ID"))
+    }
+    let tree_nodes = eng.collection_items(tree, "nodes")?
+    let has_from_node = false
+    let has_to_node = false
+    for node in tree_nodes {
+        if node.key == from_node.key {
+            has_from_node = true
+        }
+        if node.key == to_node.key {
+            has_to_node = true
+        }
+    }
+    if !has_from_node || !has_to_node {
+        return .Err(ShimError.missing("node is not in this tree"))
+    }
+    let from_is_output = false
+    for socket in eng.collection_items(from_node, "outputs")? {
+        if socket.key == from_socket.key {
+            from_is_output = true
+        }
+    }
+    if !from_is_output {
+        return .Err(ShimError.invalid("from socket is not an output of from node"))
+    }
+    let to_is_input = false
+    for socket in eng.collection_items(to_node, "inputs")? {
+        if socket.key == to_socket.key {
+            to_is_input = true
+        }
+    }
+    if !to_is_input {
+        return .Err(ShimError.invalid("to socket is not an input of to node"))
+    }
+    let from_value = eng.value(from_socket)?
+    if (from_value.int("in_out") & 2i64) == 0i64 {
+        return .Err(ShimError.invalid("from socket is not an output"))
+    }
+    let to_value = eng.value(to_socket)?
+    if (to_value.int("in_out") & 1i64) == 0i64 {
+        return .Err(ShimError.invalid("to socket is not an input"))
+    }
+    let from_flag = from_value.int("flag")
+    let to_flag = to_value.int("flag")
+    let tree_key = tree.key
+    let from_node_key = from_node.key
+    let to_node_key = to_node.key
+    let from_socket_key = from_socket.key
+    let to_socket_key = to_socket.key
+    let key = eng.edit({ mut e =>
+        let link = e.add(owner, "bNodeLink", 1u64)?
+        e.ptr(link, "fromnode", from_node_key.old)?
+        e.ptr(link, "tonode", to_node_key.old)?
+        e.ptr(link, "fromsock", from_socket_key.old)?
+        e.ptr(link, "tosock", to_socket_key.old)?
+        e.int(link, "flag", 2i64)?
+        e.int(link, "multi_input_socket_index", 0i64)?
+        e.push(tree_key, "links", link)?
+        e.int(from_socket_key, "flag", from_flag | SOCK_IS_LINKED)?
+        e.int(to_socket_key, "flag", to_flag | SOCK_IS_LINKED)?
+        e.ptr(to_socket_key, "link", link.old)?
+        .Ok(link)
+    })?
+    eng.handle(key)
+}
+
+/// Delete a link and repair the endpoint sockets' flags and link pointer.
+pub fn NativeEngine.remove_link(
+    mut eng: NativeEngine,
+    tree: Handle,
+    link: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.writable(tree)?
+    if eng.value(link)?.ty_str() != "bNodeLink" {
+        return .Err(ShimError.invalid("expected a node link"))
+    }
+    let infos = eng.tree_link_infos(tree)?
+    let present = false
+    for info in infos {
+        if info.key == link.key {
+            present = true
+        }
+    }
+    if !present {
+        return .Err(ShimError.missing("link is not in this tree"))
+    }
+    let removed = Set.new<Key>()
+    let _ = removed.insert(link.key)
+    let empty_sockets = Set.new<Key>()
+    let updates = eng.socket_updates_for_removed_links(tree, infos, removed, empty_sockets)?
+    let tree_key = tree.key
+    let link_key = link.key
+    eng.edit({ mut e =>
+        e.unlink(tree_key, "links", link_key)?
+        for update in updates {
+            if update.link is .Some(old) {
+                e.ptr(update.key, "link", old)?
+            }
+            e.int(update.key, "flag", update.flag)?
+        }
+        e.delete(link_key)
+    })
+}
+
+/// Remove a socket from a node, deleting links that touched it and its
+/// default-value block when present.
+pub fn NativeEngine.remove_socket(
+    mut eng: NativeEngine,
+    tree: Handle,
+    node: Handle,
+    socket: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.writable(tree)?
+    if eng.value(node)?.ty_str() != "bNode" || eng.value(socket)?.ty_str() != "bNodeSocket" {
+        return .Err(ShimError.invalid("expected a node and socket"))
+    }
+    let tree_nodes = eng.collection_items(tree, "nodes")?
+    let node_present = false
+    for handle in tree_nodes {
+        if handle.key == node.key {
+            node_present = true
+        }
+    }
+    if !node_present {
+        return .Err(ShimError.missing("node is not in this tree"))
+    }
+    let inputs = eng.collection_items(node, "inputs")?
+    let outputs = eng.collection_items(node, "outputs")?
+    let in_inputs = false
+    for handle in inputs {
+        if handle.key == socket.key {
+            in_inputs = true
+        }
+    }
+    let in_outputs = false
+    for handle in outputs {
+        if handle.key == socket.key {
+            in_outputs = true
+        }
+    }
+    let list = if in_inputs {
+        "inputs"
+    } else if in_outputs {
+        "outputs"
+    } else {
+        return .Err(ShimError.missing("socket is not on this node"))
+    }
+    let socket_value = eng.value(socket)?
+    let default_old = socket_value.ptr("default_value")
+    let owner = tree.key.owner
+    let infos = eng.tree_link_infos(tree)?
+    let removed = Set.new<Key>()
+    let removed_sockets = Set.new<Key>()
+    let _ = removed_sockets.insert(socket.key)
+    for info in infos {
+        if info.fromsock == socket.key.old || info.tosock == socket.key.old {
+            let _ = removed.insert(info.key)
+        }
+    }
+    let updates = eng.socket_updates_for_removed_links(tree, infos, removed, removed_sockets)?
+    let links = Vec.with_capacity<Key>(removed.len())
+    for key in removed.items_view() {
+        links.push(key)
+    }
+    let tree_key = tree.key
+    let node_key = node.key
+    let socket_key = socket.key
+    eng.edit({ mut e =>
+        for link in links {
+            e.unlink(tree_key, "links", link)?
+        }
+        for update in updates {
+            if update.link is .Some(old) {
+                e.ptr(update.key, "link", old)?
+            }
+            e.int(update.key, "flag", update.flag)?
+        }
+        for link in links {
+            e.delete(link)?
+        }
+        e.unlink(node_key, list, socket_key)?
+        e.delete(socket_key)?
+        if default_old != 0u64 {
+            let data = Key.data(owner, default_old)
+            if e.bytes(data).is_ok() {
+                e.delete(data)?
+            }
+        }
+        .Ok(())
+    })
+}
+
+/// Remove a node from a tree, together with its sockets, storage,
+/// default-value blocks, and every link that referenced it.
+pub fn NativeEngine.remove_node(
+    mut eng: NativeEngine,
+    tree: Handle,
+    node: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.writable(tree)?
+    if eng.value(node)?.ty_str() != "bNode" {
+        return .Err(ShimError.invalid("expected a node"))
+    }
+    let tree_nodes = eng.collection_items(tree, "nodes")?
+    let node_present = false
+    for handle in tree_nodes {
+        if handle.key == node.key {
+            node_present = true
+        }
+    }
+    if !node_present {
+        return .Err(ShimError.missing("node is not in this tree"))
+    }
+    let plan = eng.node_removal_plan(tree, [node], false)?
+    eng.edit({ mut e => dnb_apply_node_removal(mut e, plan, false, Option<Key>.None) })
+}
+
+/// Detach and delete an owner's entire node tree and all of its records.
+pub fn NativeEngine.remove_node_tree(
+    mut eng: NativeEngine,
+    owner: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let ty = eng.value(owner)?.ty_str()
+    if ty != "Material" && ty != "World" {
+        return .Err(ShimError.invalid("expected a Material or World"))
+    }
+    eng.writable(owner)?
+    let tree_opt = eng.ptr(owner, "nodetree")?
+    let tree = match tree_opt {
+        .Some(t) => t,
+        .None => return .Ok(()),
+    }
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("nodetree does not point to a node tree"))
+    }
+    let nodes = eng.collection_items(tree, "nodes")?
+    let plan = eng.node_removal_plan(tree, nodes, true)?
+    let owner_key = owner.key
+    eng.edit({ mut e => dnb_apply_node_removal(mut e, plan, true, .Some(owner_key)) })
+}
+
+/// Root bones in `bArmature.bonebase` order.
+pub fn NativeEngine.root_bones(eng: NativeEngine, armature: Handle) -> Result<Vec<Handle>, ShimError> {
+    if eng.value(armature)?.ty_str() != "bArmature" {
+        return .Err(ShimError.invalid("expected an armature"))
+    }
+    eng.collection_items(armature, "bonebase")
+}
+
+/// All bones in depth-first order, matching the armature snapshot order.
+pub fn NativeEngine.bones(eng: NativeEngine, armature: Handle) -> Result<Vec<Handle>, ShimError> {
+    eng.collect_bone_tree(armature)
+}
+
+/// Direct child bones in `Bone.childbase` order.
+pub fn NativeEngine.bone_children(eng: NativeEngine, bone: Handle) -> Result<Vec<Handle>, ShimError> {
+    if eng.value(bone)?.ty_str() != "Bone" {
+        return .Err(ShimError.invalid("expected a bone"))
+    }
+    eng.collection_items(bone, "childbase")
+}
+
+/// Find a bone by its unique name within an armature.
+pub fn NativeEngine.find_bone(eng: NativeEngine, armature: Handle, name: str) -> Result<Handle, ShimError> {
+    for handle in eng.bones(armature)? {
+        if eng.value(handle)?.string("name") == name {
+            return .Ok(handle)
+        }
+    }
+    .Err(ShimError.missing("bone ${std.text.fmt_quoted(name)}"))
+}
+
+/// Put an armature skeleton on an Empty object (converting it to an
+/// armature) or replace the bones of an existing armature object. The
+/// replacement is atomic; pose channels, constraints and action/NLA keys
+/// of bones whose names are kept survive, while obsolete channels are
+/// removed.
+pub fn NativeEngine.armature_put(
+    mut eng: NativeEngine,
+    obj: u64,
+    bones: [BoneSpec],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let (order, parents) = validate_bone_specs(bones)?
+    let prepared = prepare_bone_specs(bones, order, parents)?
+    let object = eng.handle(Key.id(obj))?
+    let object_value = eng.value(object)?
+    if object_value.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    let object_type = object_value.int("type")
+    if object_type != 0i64 && object_type != 25i64 {
+        return .Err(ShimError.invalid("object must be an Empty or an Armature to hold bones"))
+    }
+    eng.writable(object)?
+    eng.transaction({ mut engine =>
+        let object = engine.handle(Key.id(obj))?
+        let armature = {
+            let value = engine.value(object)?
+            let object_type = value.int("type")
+            if object_type == 25i64 {
+                let data_old = value.ptr("data")
+                if data_old == 0u64 {
+                    return .Err(ShimError.invalid("armature object has no armature data"))
+                }
+                let arm = engine.handle(Key.id(data_old))?
+                if engine.value(arm)?.ty_str() != "bArmature" {
+                    return .Err(ShimError.invalid("armature object data is not an armature"))
+                }
+                engine.writable(arm)?
+                arm
+            } else {
+                let name = value.id_name()
+                let arm = engine.create(Kind.Armature, name)?
+                let armature_old = arm.old()
+                let object_key = object.key
+                engine.edit({ mut e =>
+                    e.int(object_key, "type", 25i64)?
+                    e.ptr(object_key, "data", armature_old)?
+                    let armature_key = Key.id(armature_old)
+                    let users = std.i64.saturating_add(e.value(armature_key)?.int("id.us"), 1i64)
+                    e.int(armature_key, "id.us", users)?
+                    .Ok(())
+                })?
+                arm
+            }
+        }
+        let armature_key = armature.key
+        let owner = armature.key.owner
+        let old_bones = Vec.new<(Key, u64)>()
+        for bone in engine.bones(armature)? {
+            let value = engine.value(bone)?
+            old_bones.push((bone.key, value.ptr("parent")))
+        }
+        engine.edit({ mut e =>
+            for pair in old_bones {
+                let (bone_key, parent_old) = pair
+                if parent_old == 0u64 {
+                    e.unlink(armature_key, "bonebase", bone_key)?
+                } else {
+                    e.unlink(Key.data(owner, parent_old), "childbase", bone_key)?
+                }
+            }
+            for pair in old_bones {
+                let (bone_key, _) = pair
+                e.delete(bone_key)?
+            }
+            let keys = Vec.with_capacity<Key>(prepared.len())
+            let bi = 0u64
+            while bi < prepared.len() {
+                let bone = prepared[bi]
+                let record = e.add(owner, "Bone", 1u64)?
+                e.string(record, "name", bone.name)?
+                let parent_opt: Option<Key> = match bone.parent {
+                    .Some(index) => .Some(keys[index]),
+                    .None => .None,
+                }
+                let parent_old: u64 = match parent_opt {
+                    .Some(parent_key) => parent_key.old,
+                    .None => 0u64,
+                }
+                e.ptr(record, "parent", parent_old)?
+                e.floats(record, "head", bone.local_head)?
+                e.floats(record, "tail", bone.local_tail)?
+                e.floats(record, "roll", [bone.local_roll])?
+                e.floats(record, "arm_head", bone.head)?
+                e.floats(record, "arm_tail", bone.tail)?
+                e.floats(record, "arm_roll", [bone.roll])?
+                e.floats(record, "length", [bone.length])?
+                e.floats(record, "arm_mat", bone.arm_mat)?
+                e.floats(record, "bone_mat", bone.bone_mat)?
+                e.int(record, "segments", 1i64)?
+                e.int(record, "inherit_scale_mode", 0i64)?
+                e.int(record, "flag", 0i64)?
+                floats_if(mut e, record, "Bone", "dist", [0.25f32])?
+                floats_if(mut e, record, "Bone", "weight", [1.0f32])?
+                floats_if(mut e, record, "Bone", "rad_head", [0.1f32])?
+                floats_if(mut e, record, "Bone", "rad_tail", [0.05f32])?
+                floats_if(mut e, record, "Bone", "xwidth", [0.1f32])?
+                floats_if(mut e, record, "Bone", "zwidth", [0.1f32])?
+                floats_if(mut e, record, "Bone", "ease1", [1.0f32])?
+                floats_if(mut e, record, "Bone", "ease2", [1.0f32])?
+                floats_if(mut e, record, "Bone", "scale_in", [1.0f32, 1.0f32, 1.0f32])?
+                floats_if(mut e, record, "Bone", "scale_out", [1.0f32, 1.0f32, 1.0f32])?
+                if parent_opt is .Some(parent_key) {
+                    e.push(parent_key, "childbase", record)?
+                } else {
+                    e.push(armature_key, "bonebase", record)?
+                }
+                keys.push(record)
+                bi += 1u64
+            }
+            .Ok(())
+        })?
+        engine.sync_armature_poses(armature)
+    })
+}
+
+/// Create a real `Bone` record under an armature, optionally parented to
+/// another bone. Head and tail are in armature space.
+pub fn NativeEngine.create_bone(
+    mut eng: NativeEngine,
+    armature: Handle,
+    name: str,
+    head: [f32; 3],
+    tail: [f32; 3],
+    parent: Option<Handle>,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    text_arg(name, MAX_TEXT, "bone name")?
+    finite3(head, "bone head")?
+    finite3(tail, "bone tail")?
+    if eng.value(armature)?.ty_str() != "bArmature" {
+        return .Err(ShimError.invalid("expected an armature"))
+    }
+    eng.writable(armature)?
+    let all_bones = eng.collect_bone_tree(armature)?
+    let existing_names = Vec.with_capacity<str>(all_bones.len())
+    for bone in all_bones {
+        existing_names.push(eng.value(bone)?.string("name"))
+    }
+    if parent is .Some(parent_handle) {
+        if eng.value(parent_handle)?.ty_str() != "Bone" {
+            return .Err(ShimError.invalid("parent is not a bone"))
+        }
+        let parent_in_tree = false
+        for handle in all_bones {
+            if handle.key == parent_handle.key {
+                parent_in_tree = true
+            }
+        }
+        if !parent_in_tree {
+            return .Err(ShimError.missing("parent bone is not in this armature"))
+        }
+        if parent_handle.key.owner != armature.key.owner {
+            return .Err(ShimError.invalid("parent bone belongs to another armature"))
+        }
+    }
+    let owner = armature.key.owner
+    let armature_key = armature.key
+    let parent_key: Option<Key> = match parent {
+        .Some(handle) => .Some(handle.key),
+        .None => .None,
+    }
+    let name_s = name.clone()
+    let arm_vec: [f32; 3] = [tail[0u64] - head[0u64], tail[1u64] - head[1u64], tail[2u64] - head[2u64]]
+    let length = std.f32.sqrt(
+        arm_vec[0u64] * arm_vec[0u64] + arm_vec[1u64] * arm_vec[1u64] + arm_vec[2u64] * arm_vec[2u64],
+    )
+    if length <= 0.00000001f32 {
+        return .Err(ShimError.value("zero-length bone"))
+    }
+    let arm_orientation = vec_roll_to_mat3(arm_vec, 0.0f32)
+    let local_head: [f32; 3] = head
+    let local_tail: [f32; 3] = tail
+    let local_orientation: [f32; 9] = arm_orientation
+    if parent is .Some(parent_handle) {
+        let parent_value = eng.value(parent_handle)?
+        let parent_tail = parent_value.floats3("arm_tail")
+        let parent_rot = mat3_from_arm_mat(parent_value.floats16("arm_mat"))
+        let parent_rot_inv = mat3_transpose(parent_rot)
+        local_head = mat3_apply(parent_rot_inv, [
+            head[0u64] - parent_tail[0u64],
+            head[1u64] - parent_tail[1u64],
+            head[2u64] - parent_tail[2u64],
+        ])
+        local_tail = mat3_apply(parent_rot_inv, [
+            tail[0u64] - parent_tail[0u64],
+            tail[1u64] - parent_tail[1u64],
+            tail[2u64] - parent_tail[2u64],
+        ])
+        local_orientation = mat3_mul(parent_rot_inv, arm_orientation)
+    }
+    let local_vec: [f32; 3] = [
+        local_tail[0u64] - local_head[0u64],
+        local_tail[1u64] - local_head[1u64],
+        local_tail[2u64] - local_head[2u64],
+    ]
+    let local_zero = vec_roll_to_mat3(local_vec, 0.0f32)
+    let relative = mat3_mul(mat3_transpose(local_zero), local_orientation)
+    let local_roll = std.f32.atan2(relative[6u64], relative[8u64])
+    let bone_mat = vec_roll_to_mat3(local_vec, local_roll)
+    let arm_mat = arm_mat_from(arm_orientation, head)
+    let key = eng.edit({ mut e =>
+        let unique = unique_child_name(name_s, MAX_TEXT, existing_names)
+        let bone = e.add(owner, "Bone", 1u64)?
+        e.string(bone, "name", unique)?
+        let p_old: u64 = match parent_key {
+            .Some(k) => k.old,
+            .None => 0u64,
+        }
+        e.ptr(bone, "parent", p_old)?
+        e.floats(bone, "head", local_head)?
+        e.floats(bone, "tail", local_tail)?
+        e.floats(bone, "roll", [local_roll])?
+        e.floats(bone, "arm_head", head)?
+        e.floats(bone, "arm_tail", tail)?
+        e.floats(bone, "arm_roll", [0.0f32])?
+        e.floats(bone, "length", [length])?
+        e.floats(bone, "arm_mat", arm_mat)?
+        e.floats(bone, "bone_mat", bone_mat)?
+        e.int(bone, "segments", 1i64)?
+        e.int(bone, "inherit_scale_mode", 0i64)?
+        e.int(bone, "flag", 0i64)?
+        floats_if(mut e, bone, "Bone", "dist", [0.25f32])?
+        floats_if(mut e, bone, "Bone", "weight", [1.0f32])?
+        floats_if(mut e, bone, "Bone", "rad_head", [0.1f32])?
+        floats_if(mut e, bone, "Bone", "rad_tail", [0.05f32])?
+        floats_if(mut e, bone, "Bone", "xwidth", [0.1f32])?
+        floats_if(mut e, bone, "Bone", "zwidth", [0.1f32])?
+        floats_if(mut e, bone, "Bone", "ease1", [1.0f32])?
+        floats_if(mut e, bone, "Bone", "ease2", [1.0f32])?
+        floats_if(mut e, bone, "Bone", "scale_in", [1.0f32, 1.0f32, 1.0f32])?
+        floats_if(mut e, bone, "Bone", "scale_out", [1.0f32, 1.0f32, 1.0f32])?
+        if parent_key is .Some(parent_handle) {
+            e.push(parent_handle, "childbase", bone)?
+        } else {
+            e.push(armature_key, "bonebase", bone)?
+        }
+        .Ok(bone)
+    })?
+    eng.handle(key)
+}
+
+/// Remove a bone and its descendant subtree, keeping both bone lists valid
+/// and dropping the matching stale pose channels and constraints.
+pub fn NativeEngine.remove_bone(
+    mut eng: NativeEngine,
+    armature: Handle,
+    bone: Handle,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(armature)?.ty_str() != "bArmature" {
+        return .Err(ShimError.invalid("expected an armature"))
+    }
+    eng.writable(armature)?
+    if eng.value(bone)?.ty_str() != "Bone" {
+        return .Err(ShimError.invalid("expected a bone"))
+    }
+    let all_bones = eng.collect_bone_tree(armature)?
+    let present = false
+    for handle in all_bones {
+        if handle.key == bone.key {
+            present = true
+        }
+    }
+    if !present {
+        return .Err(ShimError.missing("bone is not in this armature"))
+    }
+    eng.transaction({ mut engine =>
+        let removal = Vec.new<Handle>()
+        let seen = Set.new<Key>()
+        let stack = Vec.new<Handle>()
+        stack.push(bone)
+        while stack.try_pop() is .Some(handle) {
+            if !seen.insert(handle.key) {
+                continue
+            }
+            removal.push(handle)
+            for child in engine.bone_children(handle)? {
+                stack.push(child)
+            }
+        }
+        let links = Vec.with_capacity<(Key, u64)>(removal.len())
+        for handle in removal {
+            let parent = engine.value(handle)?.ptr("parent")
+            links.push((handle.key, parent))
+        }
+        let owner = armature.key.owner
+        let armature_key = armature.key
+        engine.edit({ mut e =>
+            for pair in links {
+                let (bone_key, parent_old) = pair
+                if parent_old == 0u64 {
+                    e.unlink(armature_key, "bonebase", bone_key)?
+                } else {
+                    let parent_key = Key.data(owner, parent_old)
+                    e.unlink(parent_key, "childbase", bone_key)?
+                }
+            }
+            for pair in links {
+                let (bone_key, _) = pair
+                e.delete(bone_key)?
+            }
+            .Ok(())
+        })?
+        engine.sync_armature_poses(armature)
+    })
+}
+
+/// Armature-space EditBone properties: (arm_head, arm_tail, arm_roll, length, use_connect, parent).
+pub fn NativeEngine.edit_bone_info(
+    eng: NativeEngine,
+    bone: Handle,
+) -> Result<([f32; 3], [f32; 3], f32, f32, bool, Option<Handle>), ShimError> {
+    let v = eng.value(bone)?
+    if v.ty_str() != "Bone" {
+        return .Err(ShimError.invalid("expected a bone"))
+    }
+    let head = v.floats3("arm_head")
+    let tail = v.floats3("arm_tail")
+    let roll = v.float("arm_roll")
+    let length = v.float("length")
+    let use_connect = (v.int("flag") & 16i64) != 0i64
+    let parent_old = v.ptr("parent")
+    let parent: Option<Handle> = if parent_old == 0u64 {
+        .None
+    } else {
+        .Some(eng.handle(Key.data(bone.key.owner, parent_old))?)
+    }
+    .Ok((head, tail, roll, length, use_connect, parent))
+}
+
+pub fn NativeEngine.set_edit_bone_geometry(
+    mut eng: NativeEngine,
+    bone: Handle,
+    arm_head: [f32; 3],
+    arm_tail: [f32; 3],
+    arm_roll: f32,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    finite3(arm_head, "bone head")?
+    finite3(arm_tail, "bone tail")?
+    if !std.f32.is_finite(arm_roll) {
+        return .Err(ShimError.value("non-finite bone roll"))
+    }
+    let v = eng.value(bone)?
+    if v.ty_str() != "Bone" {
+        return .Err(ShimError.invalid("expected a bone"))
+    }
+    let flag = v.int("flag")
+    let parent_old = v.ptr("parent")
+    eng.writable(bone)?
+    let owner = bone.key.owner
+    let bone_key = bone.key
+    eng.edit({ mut e =>
+        dnb_recompute_bone_subtree(
+            mut e,
+            owner,
+            bone_key,
+            .Some((arm_head, arm_tail, arm_roll, flag, parent_old)),
+            Option<([f32; 3], [f32; 9])>.None,
+        )
+    })
+}
+
+pub fn NativeEngine.set_edit_bone_use_connect(
+    mut eng: NativeEngine,
+    bone: Handle,
+    connect: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let v = eng.value(bone)?
+    if v.ty_str() != "Bone" {
+        return .Err(ShimError.invalid("expected a bone"))
+    }
+    let arm_head = v.floats3("arm_head")
+    let arm_tail = v.floats3("arm_tail")
+    let arm_roll = v.float("arm_roll")
+    let old_flag = v.int("flag")
+    let parent_old = v.ptr("parent")
+    eng.writable(bone)?
+    let owner = bone.key.owner
+    let bone_key = bone.key
+    let flag = if connect && parent_old != 0u64 {
+        old_flag | 16i64
+    } else {
+        old_flag & ~16i64
+    }
+    eng.edit({ mut e =>
+        e.int(bone_key, "flag", flag)?
+        dnb_recompute_bone_subtree(
+            mut e,
+            owner,
+            bone_key,
+            .Some((arm_head, arm_tail, arm_roll, flag, parent_old)),
+            Option<([f32; 3], [f32; 9])>.None,
+        )
+    })
+}
+
+pub fn NativeEngine.set_edit_bone_parent(
+    mut eng: NativeEngine,
+    bone: Handle,
+    parent: Option<Handle>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let v = eng.value(bone)?
+    if v.ty_str() != "Bone" {
+        return .Err(ShimError.invalid("expected a bone"))
+    }
+    let arm_head = v.floats3("arm_head")
+    let arm_tail = v.floats3("arm_tail")
+    let arm_roll = v.float("arm_roll")
+    let old_flag = v.int("flag")
+    let old_parent = v.ptr("parent")
+    eng.writable(bone)?
+    let owner = bone.key.owner
+    let armature = eng.handle(Key.id(owner))?
+    if eng.value(armature)?.ty_str() != "bArmature" {
+        return .Err(ShimError.invalid("expected an armature owner"))
+    }
+    if parent is .Some(p) {
+        if eng.value(p)?.ty_str() != "Bone" || p.key.owner != owner {
+            return .Err(ShimError.value("parent bone belongs to another armature"))
+        }
+        let cursor: Option<Handle> = .Some(p)
+        let depth = 0u64
+        while cursor is .Some(cur) {
+            if cur.key == bone.key || depth > 4096u64 {
+                return .Err(ShimError.value("bone parent cycle"))
+            }
+            depth += 1u64
+            let p_old = eng.value(cur)?.ptr("parent")
+            if p_old == 0u64 {
+                cursor = Option<Handle>.None
+            } else {
+                cursor = .Some(eng.handle(Key.data(owner, p_old))?)
+            }
+        }
+    }
+    let new_parent: u64 = match parent {
+        .Some(p) => p.old(),
+        .None => 0u64,
+    }
+    if old_parent == new_parent {
+        return .Ok(())
+    }
+    let flag = if new_parent == 0u64 {
+        old_flag & ~16i64
+    } else {
+        old_flag
+    }
+    let bone_key = bone.key
+    let arm_key = armature.key
+    eng.edit({ mut e =>
+        if old_parent == 0u64 {
+            e.unlink(arm_key, "bonebase", bone_key)?
+        } else {
+            e.unlink(Key.data(owner, old_parent), "childbase", bone_key)?
+        }
+        e.ptr(bone_key, "parent", new_parent)?
+        e.int(bone_key, "flag", flag)?
+        if new_parent == 0u64 {
+            e.push(arm_key, "bonebase", bone_key)?
+        } else {
+            e.push(Key.data(owner, new_parent), "childbase", bone_key)?
+        }
+        dnb_recompute_bone_subtree(
+            mut e,
+            owner,
+            bone_key,
+            .Some((arm_head, arm_tail, arm_roll, flag, new_parent)),
+            Option<([f32; 3], [f32; 9])>.None,
+        )
+    })?
+    eng.sync_armature_poses(armature)?
+    .Ok(())
+}
+
+/// List interface sockets of a `bNodeTree` as `(identifier, name, socket_type, description, is_output)`.
+pub fn NativeEngine.tree_interface_sockets(
+    eng: NativeEngine,
+    tree: Handle,
+) -> Result<Vec<(str, str, str, str, bool)>, ShimError> {
+    let out = Vec.new<(str, str, str, str, bool)>()
+    let view = eng.value(tree)?
+    if view.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    let iface = match view.field("tree_interface") {
+        .Some(i) => i,
+        .None => return .Ok(out),
+    }
+    let root = match iface.field("root_panel") {
+        .Some(r) => r,
+        .None => return .Ok(out),
+    }
+    let count_raw = root.int("items_num")
+    let count: u64 = if count_raw > 0i64 { count_raw.to_u64() } else { 0u64 }
+    let all_addrs = root.pointers("items_array")
+    let take_n = if count < all_addrs.len() { count } else { all_addrs.len() }
+    let pending = Vec.with_capacity<u64>(take_n)
+    let pi = 0u64
+    while pi < take_n {
+        pending.push(all_addrs[pi])
+        pi += 1u64
+    }
+    pending.reverse()
+    let seen = Set.new<u64>()
+    let doc = eng.document()
+    while pending.try_pop() is .Some(addr) {
+        if addr == 0u64 || !seen.insert(addr) {
+            continue
+        }
+        let item = match doc.get(addr) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        match item.ty_str() {
+            "bNodeTreeInterfacePanel" => {
+                let raw_n = item.int("items_num")
+                let n: u64 = if raw_n > 0i64 { raw_n.to_u64() } else { 0u64 }
+                let all = item.pointers("items_array")
+                let take = if n < all.len() { n } else { all.len() }
+                let ci = take
+                while ci > 0u64 {
+                    ci -= 1u64
+                    pending.push(all[ci])
+                }
+            }
+            "bNodeTreeInterfaceSocket" => {
+                let flag = item.int("flag")
+                out.push((
+                    dnb_cstr_field(item, "identifier"),
+                    dnb_cstr_field(item, "name"),
+                    dnb_cstr_field(item, "socket_type"),
+                    dnb_cstr_field(item, "description"),
+                    (flag & 2i64) != 0i64,
+                ))
+            }
+            _ => {}
+        }
+    }
+    .Ok(out)
+}
+
+/// Add an interface socket to `tree.tree_interface.root_panel` and sync any existing
+/// `NodeGroupInput` / `NodeGroupOutput` nodes in `tree`.
+pub fn NativeEngine.tree_interface_new_socket(
+    mut eng: NativeEngine,
+    tree: Handle,
+    name: str,
+    in_out: str,
+    socket_type: str,
+    description: str,
+) -> Result<(str, str, str, bool), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    eng.writable(tree)?
+    if dnb_has_nul(name) || dnb_has_nul(description) || dnb_has_nul(socket_type) {
+        return .Err(ShimError.value("NUL byte in socket metadata"))
+    }
+    let is_output: bool = match in_out {
+        "OUTPUT" => true,
+        "INPUT" => false,
+        _ => {
+            return .Err(ShimError.value("in_out must be 'INPUT' or 'OUTPUT', got '${in_out}'"))
+        }
+    }
+    let sock_code = socket_type_from_idname(socket_type)?
+    let existing = eng.tree_interface_sockets(tree)?
+    let idx = existing.len()
+    let identifier = ""
+    loop {
+        let candidate = "Socket_${idx}"
+        let used = false
+        for pair in existing {
+            if pair.0 == candidate {
+                used = true
+            }
+        }
+        if !used {
+            identifier = candidate.clone()
+            break
+        }
+        idx += 1u64
+    }
+    let owner = tree.key.owner
+    let tree_key = tree.key
+    let name_s = name.clone()
+    let desc_s = description.clone()
+    let stype_s = socket_type.clone()
+    let id_s = identifier.clone()
+    eng.transaction({ mut engine =>
+        engine.edit({ mut e =>
+            let header = e.owned.header
+            let view = e.value(tree_key)?
+            let iface = match view.field("tree_interface") {
+                .Some(i) => i,
+                .None => return .Err(ShimError.unsupported("bNodeTree has no tree_interface.root_panel")),
+            }
+            let root = match iface.field("root_panel") {
+                .Some(r) => r,
+                .None => return .Err(ShimError.unsupported("bNodeTree has no tree_interface.root_panel")),
+            }
+            let raw_n = root.int("items_num")
+            let n: u64 = if raw_n > 0i64 { raw_n.to_u64() } else { 0u64 }
+            let all_addrs = root.pointers("items_array")
+            let take_n = if n < all_addrs.len() { n } else { all_addrs.len() }
+            let addrs = Vec.with_capacity<u64>(take_n)
+            let ai = 0u64
+            while ai < take_n {
+                addrs.push(all_addrs[ai])
+                ai += 1u64
+            }
+            let old_array_ptr = root.ptr("items_array")
+            let next_uid = match view.field("tree_interface") {
+                .Some(i) => i.int("next_uid"),
+                .None => 0i64,
+            }
+            let sock = e.add(owner, "bNodeTreeInterfaceSocket", 1u64)?
+            e.int(sock, "item.item_type", 0i64)?
+            let name_ptr = dnb_cstr_raw(mut e, owner, name_s)?
+            let desc_ptr = dnb_cstr_raw(mut e, owner, desc_s)?
+            let stype_ptr = dnb_cstr_raw(mut e, owner, stype_s)?
+            let id_ptr = dnb_cstr_raw(mut e, owner, id_s)?
+            e.ptr(sock, "name", name_ptr)?
+            e.ptr(sock, "description", desc_ptr)?
+            e.ptr(sock, "socket_type", stype_ptr)?
+            e.ptr(sock, "identifier", id_ptr)?
+            e.int(sock, "flag", if is_output { 2i64 } else { 1i64 })?
+            addrs.push(sock.old)
+            let item_count = addrs.len().to_i64()
+            let raw_ptrs = Vec.with_capacity<u8>(addrs.len() * header.pointer_size)
+            for addr in addrs {
+                match (header.endian, header.pointer_size) {
+                    (ba_blend.Endian.Little, 4u64) => raw_ptrs.push_u32_le(addr.to_u32()),
+                    (ba_blend.Endian.Big, 4u64) => raw_ptrs.push_u32_be(addr.to_u32()),
+                    (ba_blend.Endian.Little, _) => raw_ptrs.push_u64_le(addr),
+                    (ba_blend.Endian.Big, _) => raw_ptrs.push_u64_be(addr),
+                }
+            }
+            let arr_key = e.raw(owner, raw_ptrs)?
+            e.ptr(tree_key, "tree_interface.root_panel.items_array", arr_key.old)?
+            e.int(tree_key, "tree_interface.root_panel.items_num", item_count)?
+            if has_field(e, "bNodeTree", "tree_interface.next_uid") {
+                e.int(
+                    tree_key,
+                    "tree_interface.next_uid",
+                    std.i64.saturating_add(next_uid, 1i64),
+                )?
+            }
+            if old_array_ptr != 0u64 {
+                let _ = e.delete(Key.data(owner, old_array_ptr))
+            }
+            .Ok(())
+        })?
+        let target_idname = if is_output { "NodeGroupOutput" } else { "NodeGroupInput" }
+        let nodes = engine.nodes(tree)?
+        for n in nodes {
+            let matches = match engine.value(n) {
+                .Ok(v) => v.string("idname") == target_idname,
+                .Err(_) => false,
+            }
+            if matches {
+                engine.create_socket_typed(n, is_output, sock_code, stype_s, id_s, name_s)?
+            }
+        }
+        .Ok(())
+    })?
+    .Ok((identifier, name.clone(), socket_type.clone(), is_output))
+}

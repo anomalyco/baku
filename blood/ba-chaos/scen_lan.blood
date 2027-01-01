@@ -1,0 +1,1094 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Faithful port of crates/ba-chaos/src/scenarios/lan.rs (excluding unit tests).
+
+priv const SL_MIN_STALE_LIVE_SECS: f64 = 120.0f64
+priv const SL_TARGET_STALE_LIVE_SECS: f64 = 160.0f64
+// Matches the ba-farm broker and config.Workload.frames upper bound.
+priv const SL_MAX_WORKLOAD_FRAMES: u32 = 100000u32
+
+priv struct sl_Prov {
+    pub sha: str
+    pub received: u64
+}
+
+priv fn sl_elapsed_s(start_ns: u64) -> f64 needs { ChaosOs } {
+    let now = now_mono_ns()
+    let delta = if now >= start_ns { now - start_ns } else { 0u64 }
+    delta.to_f64() / 1000000000.0f64
+}
+
+priv fn sl_sanitize(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < value.len() {
+        let ch = value.byte(i)
+        if str_is_ascii_alnum(ch) || ch == '-' || ch == '_' {
+            out.push_byte(ch)
+        } else {
+            out.push_byte('_')
+        }
+        if out.len() >= 48u64 {
+            break
+        }
+        i = i + 1u64
+    }
+    if out.len() == 0u64 {
+        out.push_byte('x')
+    }
+    std.bytes.Bytes.into_str_lossy(out)
+}
+
+priv fn sl_unique_out(h: Harness, w: Workload, lane_idx: u64, tag: str) -> str needs { std.sys.Fs } {
+    let lane_name = sl_sanitize(h.workers[lane_idx].worker.name)
+    let lane_id = sl_sanitize(h.workers[lane_idx].id)
+    let workload_name = sl_sanitize(w.name)
+    let stem = "${tag}-${lane_name}-${lane_id}-${workload_name}"
+    let path = path_join(h.root, stem)
+    let n: u32 = 1u32
+    while fs_exists(path) {
+        n = n + 1u32
+        path = path_join(h.root, "${stem}-${n}")
+    }
+    path
+}
+
+priv fn sl_status(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let last: Option<ChaosError> = .None
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(h.status()?) } catch { e => .Err(e) }
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                last = .Some(e)
+                h.pause(25u64)?
+            }
+        }
+        i = i + 1u64
+    }
+    match last {
+        .Some(e) => fail e,
+        .None => fail cerr("farm status unavailable")
+    }
+}
+
+priv fn sl_id_match(candidate: Option<str>, lane_id: str) -> bool {
+    match candidate {
+        .None => false,
+        .Some(id) => {
+            if lane_id.len() == 0u64 {
+                return false
+            }
+            id == lane_id || std.text.starts_with(id, lane_id) || std.text.starts_with(lane_id, id)
+        }
+    }
+}
+
+priv fn sl_worker_list(s: std.json.Value) -> Vec<std.json.Value> {
+    match j_get(s, "workers") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+}
+
+priv fn sl_lane_worker(s: std.json.Value, lane_id: str) -> Option<std.json.Value> {
+    for worker in sl_worker_list(s) {
+        if sl_id_match(j_str_at(worker, "id"), lane_id) {
+            return .Some(worker.clone())
+        }
+    }
+    .None
+}
+
+priv fn sl_lane_entries(s: std.json.Value, lane_id: str) -> u64 {
+    let count: u64 = 0u64
+    for worker in sl_worker_list(s) {
+        if sl_id_match(j_str_at(worker, "id"), lane_id) {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn sl_worker_leased(worker: std.json.Value) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    match j_get(worker, "leased") {
+        .Some(items) => {
+            if items.is_array() {
+                for item in j_arr_items(items) {
+                    match item.as_u64() {
+                        .Some(n) => {
+                            if n <= std.u32.MAX.to_u64() {
+                                out.push(n.to_u32())
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn sl_job_active(s: std.json.Value, w: Workload) -> Option<std.json.Value> {
+    let total = w.frames.to_u64()
+    match j_get(s, "jobs") {
+        .Some(jobs_val) => {
+            if jobs_val.is_array() {
+                for job in j_arr_items(jobs_val) {
+                    let total_ok = match j_u64_at(job, "total") {
+                        .Some(v) => v == total,
+                        .None => false
+                    }
+                    let stage_ok = match j_str_at(job, "stage") {
+                        .Some(st) => st == "render",
+                        .None => false
+                    }
+                    if total_ok && stage_ok {
+                        return .Some(job.clone())
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn sl_job_current(s: std.json.Value, w: Workload) -> Option<std.json.Value> {
+    match sl_job_active(s, w) {
+        .Some(job) => return .Some(job),
+        .None => {}
+    }
+    let total = w.frames.to_u64()
+    let jobs_opt = j_get(s, "jobs")
+    let .Some(jobs_val) = jobs_opt else { return .None }
+    if !jobs_val.is_array() {
+        return .None
+    }
+    let jobs = j_arr_items(jobs_val)
+    if jobs.len() == 0u64 {
+        return .None
+    }
+    match j_u64_at(jobs[0u64], "total") {
+        .Some(v) => {
+            if v == total {
+                return .Some(jobs[0u64].clone())
+            }
+        }
+        .None => {}
+    }
+    for job in jobs {
+        match j_u64_at(job, "total") {
+            .Some(v) => {
+                if v == total {
+                    return .Some(job.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn sl_provenance(job: std.json.Value) -> std.BTreeMap<u32, sl_Prov> {
+    let out = std.BTreeMap.new<u32, sl_Prov>()
+    let items_opt = j_get(job, "provenance")
+    let .Some(items_val) = items_opt else { return out }
+    if !items_val.is_array() {
+        return out
+    }
+    for item in j_arr_items(items_val) {
+        let frame_res = j_i64_at(item, "frame")
+        let frame: u32 = match frame_res {
+            .Some(n) => {
+                if n < 0i64 || n > std.u32.MAX.to_i64() {
+                    continue
+                }
+                n.to_u32()
+            }
+            .None => continue
+        }
+        let sha = match j_str_at(item, "sha256") {
+            .Some(s) => s,
+            .None => continue
+        }
+        let received = j_u64_at(item, "received_ms") ?? 0u64
+        std.BTreeMap.insert(mut out, frame, sl_Prov { sha: sha, received: received })
+    }
+    out
+}
+
+priv fn sl_lane_contrib(job: std.json.Value, lane_id: str) -> u64 {
+    let total: u64 = 0u64
+    match j_get(job, "lanes") {
+        .Some(items_val) => {
+            if items_val.is_array() {
+                for item in j_arr_items(items_val) {
+                    if sl_id_match(j_str_at(item, "id"), lane_id) {
+                        let verified = j_u64_at(item, "verified") ?? 0u64
+                        total = std.u64.saturating_add(total, verified)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    total
+}
+
+priv fn sl_job_u64(job: std.json.Value, key: str) -> u64 {
+    j_u64_at(job, key) ?? 0u64
+}
+
+priv fn sl_hex_sha(bytes: [u8]) -> str {
+    sha256_bytes_hex(bytes)
+}
+
+priv fn sl_verify_frame_file(out: str, frame: u32, expected: str, w: Workload) -> () needs { std.sys.Fs } fails { ChaosError } {
+    let path = path_join(out, "frame_${fmt_u64_pad(frame.to_u64(), 4u64)}.png")
+    let bytes = try {
+        fs_read(path)?
+    } catch {
+        e => fail cerr("replacement frame ${frame} unreadable: ${e.message}")
+    }
+    let got = sl_hex_sha(bytes.view_of())
+    ensure_ok(std.text.eq_ignore_ascii_case(got, expected), "replacement frame ${frame} SHA-256 does not match provenance")?
+    let img = try {
+        img_decode_any(bytes.view_of())?
+    } catch {
+        e => fail cerr("replacement frame ${frame} does not decode: ${e.message}")
+    }
+    ensure_ok(img.w == w.width && img.h == w.height, "replacement frame ${frame} dimensions differ from workload")?
+}
+
+priv fn sl_final_status(mut h: Harness, w: Workload) -> std.json.Value needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let started = now_mono_ns()
+    loop {
+        h.check()?
+        let snapshot = sl_status(mut h)?
+        match sl_job_current(snapshot, w) {
+            .Some(job) => {
+                let total = sl_job_u64(job, "total")
+                let verified = sl_job_u64(job, "verified")
+                let in_flight = sl_job_u64(job, "in_flight")
+                let stage = j_str_at(job, "stage") ?? ""
+                if total == w.frames.to_u64() && verified == total && in_flight == 0u64 && stage == "complete" {
+                    return snapshot
+                }
+            }
+            .None => {}
+        }
+        ensure_ok(sl_elapsed_s(started) < 15.0f64, "job did not reach complete status")?
+        h.pause(100u64)?
+    }
+}
+
+priv fn sl_wait_lane_render(mut h: Harness, mut r: Render, w: Workload, lane_idx: u64, exclude: std.BTreeSet<u32>) -> (std.json.Value, Vec<u32>) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let started = now_mono_ns()
+    let lane_id = h.workers[lane_idx].id
+    loop {
+        h.check()?
+        let snapshot = sl_status(mut h)?
+        let job_opt = sl_job_active(snapshot, w)
+        let worker_opt = sl_lane_worker(snapshot, lane_id)
+        if job_opt is .Some(job) && worker_opt is .Some(worker) {
+            let state_rendering = match j_str_at(worker, "state") {
+                .Some(st) => st == "rendering",
+                .None => false
+            }
+            if state_rendering {
+                let prov = sl_provenance(job)
+                let leased = sl_worker_leased(worker)
+                let targets = Vec.new<u32>()
+                for frame in leased {
+                    if frame >= 1u32 && frame <= w.frames && !std.BTreeSet.contains(exclude, frame) && !std.BTreeMap.contains(prov, frame) {
+                        targets.push(frame)
+                    }
+                }
+                if targets.len() > 0u64 {
+                    return (snapshot, targets)
+                }
+            }
+        }
+        ensure_ok(sl_elapsed_s(started) < 300.0f64, "timed out waiting for lane production lease")?
+        if r.finished()? {
+            ensure_ok(false, "render finished before lane acquired production work")?
+        }
+        h.pause(80u64)?
+    }
+}
+
+priv fn sl_wait_finish(mut h: Harness, mut r: Render) -> () needs { ChaosOs } fails { ChaosError } {
+    let started = now_mono_ns()
+    loop {
+        h.check()?
+        if r.finished()? {
+            return
+        }
+        ensure_ok(sl_elapsed_s(started) < 900.0f64, "render did not finish in time")?
+        h.pause(60u64)?
+    }
+}
+
+priv fn sl_stop_guard_drop(h: Harness, lane_idx: u64, mut held: bool) needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    if held {
+        let _ = try {
+            h.workers[lane_idx].signal("CONT")?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+        held = false
+    }
+}
+
+priv fn sl_any_in_set(xs: [u32], set: std.BTreeSet<u32>) -> bool {
+    for x in xs {
+        if std.BTreeSet.contains(set, x) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sl_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn sl_opt_f64_debug(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => "Some(${fmt_f64(x, 3u8)})",
+        .None => "None"
+    }
+}
+
+priv fn sl_vec_u32_debug(xs: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${xs[i]}")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn sl_empty_flags() -> Vec<str> {
+    Vec.new<str>()
+}
+
+priv fn sl_flap(mut h: Harness, w: Workload, lane_idx: u64) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let lane_id = h.workers[lane_idx].id
+    let out = sl_unique_out(h, w, lane_idx, "f1_flap")
+    let empty_flags = sl_empty_flags()
+    let r = h.render(w, out, empty_flags.view_of())?
+    defer { r.close() }
+    let wave_frames = Vec.new<Vec<u32>>()
+    let wave_seconds = Vec.new<f64>()
+    let wave_reconnecting = Vec.new<bool>()
+    let previous_targets = std.BTreeSet.new<u32>()
+    let lane_verified_before: u64 = 0u64
+    let seized = false
+
+    let wave: u64 = 0u64
+    while wave < 2u64 {
+        let (snapshot, targets) = sl_wait_lane_render(mut h, mut r, w, lane_idx, previous_targets)?
+        if wave == 0u64 {
+            match sl_job_active(snapshot, w) {
+                .Some(job) => {
+                    lane_verified_before = sl_lane_contrib(job, lane_id)
+                }
+                .None => {}
+            }
+        }
+        let target_set = std.BTreeSet.new<u32>()
+        for frame in targets {
+            let _ = std.BTreeSet.insert(mut target_set, frame)
+        }
+        let stop_at = now_mono_ns()
+        h.workers[lane_idx].signal("STOP")?
+        let guard_held = true
+        defer sl_stop_guard_drop(h, lane_idx, mut guard_held)
+        let target_seconds: f64 = if wave == 0u64 { 12.0f64 } else { 20.0f64 }
+        let held = false
+        let reconnecting = false
+        loop {
+            h.check()?
+            let current = sl_status(mut h)?
+            match sl_job_active(current, w) {
+                .Some(job) => {
+                    ensure_ok(sl_job_u64(job, "retries") == 0u64, "retry recorded during STOP wave ${wave + 1u64}")?
+                }
+                .None => {}
+            }
+            let worker_opt = sl_lane_worker(current, lane_id)
+            ensure_ok(worker_opt.is_some(), "lane identity vanished during STOP wave")?
+            if worker_opt is .Some(worker) {
+                let leased = sl_worker_leased(worker)
+                if sl_any_in_set(leased.view_of(), target_set) {
+                    held = true
+                }
+                match j_str_at(worker, "state") {
+                    .Some(st) => {
+                        if st == "reconnecting" {
+                            reconnecting = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            for other in sl_worker_list(current) {
+                if sl_id_match(j_str_at(other, "id"), lane_id) {
+                    continue
+                }
+                let leased = sl_worker_leased(other)
+                if sl_any_in_set(leased.view_of(), target_set) {
+                    seized = true
+                }
+            }
+            if sl_elapsed_s(stop_at) >= target_seconds {
+                break
+            }
+            if r.finished()? {
+                ensure_ok(false, "render finished during STOP wave")?
+            }
+            h.pause(80u64)?
+        }
+        let held_seconds = sl_elapsed_s(stop_at)
+        ensure_ok(held_seconds >= target_seconds, "STOP wave was shorter than required")?
+        ensure_ok(held, "lane lease was not held during STOP wave")?
+        ensure_ok(!seized, "paused lane lease was reassigned")?
+        h.workers[lane_idx].signal("CONT")?
+        guard_held = false
+        wave_seconds.push(held_seconds)
+        wave_reconnecting.push(reconnecting)
+        wave_frames.push(targets.clone())
+        for frame in std.BTreeSet.to_vec_cloned(target_set) {
+            let _ = std.BTreeSet.insert(mut previous_targets, frame)
+        }
+        wave = wave + 1u64
+    }
+
+    sl_wait_finish(mut h, mut r)?
+    let _summary = r.wait(h.deadline_ns)?
+    let hashes = h.audit(w, out)?
+    ensure_ok(hashes.len() == w.frames.to_u64(), "audited frame count differs from workload")?
+    let snapshot = sl_final_status(mut h, w)?
+    let job = match sl_job_current(snapshot, w) {
+        .Some(j) => j,
+        .None => fail cerr("completed job missing from status")
+    }
+    ensure_ok(sl_job_u64(job, "verified") == w.frames.to_u64(), "job verified count differs from workload")?
+    ensure_ok(sl_job_u64(job, "retries") == 0u64, "false retry recorded after resumed pauses")?
+    let lane_verified_after = sl_lane_contrib(job, lane_id)
+    let all_targets = std.BTreeSet.new<u32>()
+    for frames in wave_frames {
+        for frame in frames {
+            let _ = std.BTreeSet.insert(mut all_targets, frame)
+        }
+    }
+    let target_count = all_targets.len()
+    let expected_min = std.u64.saturating_add(lane_verified_before, target_count)
+    ensure_ok(lane_verified_after >= expected_min, "paused frames were not verified by the same lane identity")?
+    ensure_ok(sl_lane_entries(snapshot, lane_id) == 1u64, "lane identity count changed after pause waves")?
+    for worker in sl_worker_list(snapshot) {
+        ensure_ok(sl_worker_leased(worker).len() == 0u64, "lease still present after completion")?
+    }
+
+    let res = j_obj()
+    j_set(mut res, "fault", j_str("flap"))
+    j_set(mut res, "waves", j_u64(wave_seconds.len()))
+    let stop_seconds_json = j_arr()
+    for sec in wave_seconds {
+        j_push(mut stop_seconds_json, j_f64(sec))
+    }
+    j_set(mut res, "stop_seconds", stop_seconds_json)
+    let target_frames_json = j_arr()
+    for frames in wave_frames {
+        j_push(mut target_frames_json, j_u32_vec(frames.view_of()))
+    }
+    j_set(mut res, "target_frames", target_frames_json)
+    let reconnecting_json = j_arr()
+    for flag in wave_reconnecting {
+        j_push(mut reconnecting_json, j_bool(flag))
+    }
+    j_set(mut res, "reconnecting_observed", reconnecting_json)
+    j_set(mut res, "same_owner", j_bool(true))
+    j_set(mut res, "retries", j_u64(sl_job_u64(job, "retries")))
+    j_set(mut res, "verified", j_u64(sl_job_u64(job, "verified")))
+    j_set(mut res, "lane_verified_before", j_u64(lane_verified_before))
+    j_set(mut res, "lane_verified_after", j_u64(lane_verified_after))
+    j_set(mut res, "audit_frames", j_u64(hashes.len()))
+    res
+}
+
+// Scale the frame count (rather than samples, which Cycles adaptive sampling
+// can cap early on simple scenes) when the unfrozen lanes would drain the
+// configured workload before the ~65-80 s freeze, replacement, and thaw window.
+pub fn size_stale_freeze_frames(base_frames: u32, frame_ms: f64, active_lanes: u64) -> u32 {
+    if !std.f64.is_finite(frame_ms) || frame_ms <= 0.0f64 {
+        return base_frames
+    }
+    let lanes = (if active_lanes < 1u64 { 1u64 } else { active_lanes }).to_f64()
+    let frame_s = std.f64.max(frame_ms, 4.0f64) / 1000.0f64
+    let estimated_s = (base_frames.to_f64() * frame_s) / lanes
+    if estimated_s >= SL_MIN_STALE_LIVE_SECS {
+        return base_frames
+    }
+    let needed = std.f64.ceil((SL_TARGET_STALE_LIVE_SECS * lanes) / frame_s)
+    let clamped = std.f64.min(needed, SL_MAX_WORKLOAD_FRAMES.to_f64()).to_u32()
+    if clamped > base_frames { clamped } else { base_frames }
+}
+
+priv fn sl_probe_args(device: str, width: u32, height: u32, samples: u32, path: str) -> Vec<str> {
+    let a = Vec.new<str>()
+    a.push("--daemon")
+    a.push("render.frame")
+    a.push("--device")
+    a.push(device.clone())
+    a.push("--width")
+    a.push("${width}")
+    a.push("--height")
+    a.push("${height}")
+    a.push("--samples")
+    a.push("${samples}")
+    a.push("--path")
+    a.push(path.clone())
+    a
+}
+
+priv fn sl_parse_render_ms(out: str, fallback: f64) -> f64 {
+    let parsed: Result<std.json.Value, ChaosError> = try { .Ok(j_parse(out)?) } catch { e => .Err(e) }
+    match parsed {
+        .Ok(v) => {
+            match j_f64_at(v, "render_ms") {
+                .Some(x) => {
+                    if std.f64.is_finite(x) && x > 0.0f64 {
+                        return x
+                    }
+                }
+                .None => {}
+            }
+            fallback
+        }
+        .Err(_) => fallback
+    }
+}
+
+priv fn sl_probe_home_frame_ms(h: Harness, w: Workload) -> f64 needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let probe_dir = path_join2(h.private_dir, "tmp", "f2-probe")
+    fs_mkdir_all(probe_dir)?
+    let probe_png = path_join(probe_dir, "probe.png")
+    let device: str = if h.cfg.home.device == "CPU" { "CPU" } else { "GPU" }
+    let warmup_spp: u32 = if w.samples < 4u32 { w.samples } else { 4u32 }
+    let warm_args = sl_probe_args(device, w.width, w.height, warmup_spp, probe_png)
+    // Warm the daemon renderer worker once (BVH/kernel cache) before timing.
+    let _ = h.ba(warm_args)?
+    // Take the fastest of up to 3 warm probes so a transient spike on a shared
+    // GPU does not under-size the workload; stop early on genuinely slow hosts.
+    let best_ms = std.f64.INFINITY
+    let probe: u64 = 0u64
+    while probe < 3u64 {
+        let t0 = now_mono_ns()
+        let args = sl_probe_args(device, w.width, w.height, w.samples, probe_png)
+        let out = h.ba(args)?
+        let wall_ms = sl_elapsed_s(t0) * 1000.0f64
+        let ms = sl_parse_render_ms(out, wall_ms)
+        best_ms = std.f64.min(best_ms, ms)
+        if best_ms >= 5000.0f64 {
+            break
+        }
+        probe = probe + 1u64
+    }
+    best_ms
+}
+
+priv fn sl_stale_freeze(mut h: Harness, w: Workload, lane_idx: u64) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let lane_id = h.workers[lane_idx].id
+    let probe_ms = sl_probe_home_frame_ms(h, w)?
+    let ww = w.clone()
+    // While the lane is stopped, Home plus the remaining paired workers stay active.
+    ww.frames = size_stale_freeze_frames(w.frames, probe_ms, h.workers.len())
+    let out = sl_unique_out(h, ww, lane_idx, "f2_stale_freeze")
+    let empty_flags = sl_empty_flags()
+    let r = h.render(ww, out, empty_flags.view_of())?
+    defer { r.close() }
+    let empty_excl = std.BTreeSet.new<u32>()
+    let (snapshot, targets) = sl_wait_lane_render(mut h, mut r, ww, lane_idx, empty_excl)?
+    let stop_snapshot_job = match sl_job_active(snapshot, ww) {
+        .Some(j) => j,
+        .None => fail cerr("active job missing before freeze")
+    }
+    let prov_seen = std.BTreeSet.new<u32>()
+    for frame in std.BTreeMap.keys_cloned(sl_provenance(stop_snapshot_job)) {
+        let _ = std.BTreeSet.insert(mut prov_seen, frame)
+    }
+    let target_set = std.BTreeSet.new<u32>()
+    for frame in targets {
+        let _ = std.BTreeSet.insert(mut target_set, frame)
+    }
+
+    let stop_at = now_mono_ns()
+    h.workers[lane_idx].signal("STOP")?
+    let guard_held = true
+    defer sl_stop_guard_drop(h, lane_idx, mut guard_held)
+    let saw_reconnecting = false
+    let expired = false
+    let candidates = std.BTreeSet.new<u32>()
+    let replacement: Option<(u32, str)> = .None
+    let replacement_at: Option<f64> = .None
+
+    loop {
+        h.check()?
+        let current = sl_status(mut h)?
+        let job = match sl_job_active(current, ww) {
+            .Some(j) => j,
+            .None => fail cerr("render job left live state before stale replacement")
+        }
+        ensure_ok(sl_elapsed_s(stop_at) < 180.0f64, "timed out waiting for expired lease replacement")?
+        let worker_opt = sl_lane_worker(current, lane_id)
+        let lane_state: str = match worker_opt {
+            .Some(item) => j_str_at(item, "state") ?? "",
+            .None => ""
+        }
+        if lane_state == "reconnecting" {
+            saw_reconnecting = true
+        }
+        let lane_holds = match worker_opt {
+            .Some(item) => sl_any_in_set(sl_worker_leased(item).view_of(), target_set),
+            .None => false
+        }
+        let other_holds = false
+        for item in sl_worker_list(current) {
+            if sl_id_match(j_str_at(item, "id"), lane_id) {
+                continue
+            }
+            if sl_any_in_set(sl_worker_leased(item).view_of(), target_set) {
+                other_holds = true
+            }
+        }
+        let gone = worker_opt.is_none() || lane_state == "offline"
+        let prov = sl_provenance(job)
+
+        if !expired {
+            if (saw_reconnecting && !lane_holds) || (gone && !lane_holds) || (other_holds && !lane_holds) {
+                expired = true
+                candidates = std.BTreeSet.new<u32>()
+                for frame in targets {
+                    if !std.BTreeSet.contains(prov_seen, frame) {
+                        let _ = std.BTreeSet.insert(mut candidates, frame)
+                    }
+                }
+                ensure_ok(!std.BTreeSet.is_empty(candidates), "all paused frames committed before lease expiry")?
+            } else {
+                for frame in std.BTreeMap.keys_cloned(prov) {
+                    let _ = std.BTreeSet.insert(mut prov_seen, frame)
+                }
+            }
+        }
+
+        if expired && replacement.is_none() {
+            for frame in std.BTreeSet.to_vec_cloned(candidates) {
+                match std.BTreeMap.get_cloned(prov, frame) {
+                    .Some(item) => {
+                        let stage_ok = match j_str_at(job, "stage") {
+                            .Some(st) => st == "render",
+                            .None => false
+                        }
+                        ensure_ok(stage_ok, "replacement was published after job left live state")?
+                        let verified = sl_job_u64(job, "verified")
+                        let total = sl_job_u64(job, "total")
+                        ensure_ok(verified < total, "replacement frame committed last instead of prior to fresh frames")?
+                        // Before publication the journal SHA is authoritative; the
+                        // public path must remain absent until the whole run is ready.
+                        replacement = .Some((frame, item.sha))
+                        replacement_at = .Some(sl_elapsed_s(stop_at))
+                        break
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if replacement.is_some() {
+            break
+        }
+        if r.finished()? {
+            ensure_ok(false, "render finished while frozen before replacement completed")?
+        }
+        h.pause(80u64)?
+    }
+
+    let (frame, pre_sha) = match replacement {
+        .Some(pair) => pair,
+        .None => fail cerr("replacement frame missing")
+    }
+    let replacement_at_val = match replacement_at {
+        .Some(x) => x,
+        .None => sl_elapsed_s(stop_at)
+    }
+    loop {
+        h.check()?
+        if sl_elapsed_s(stop_at) >= 66.0f64 {
+            let current = sl_status(mut h)?
+            let job = match sl_job_active(current, ww) {
+                .Some(j) => j,
+                .None => fail cerr("job not live at thaw")
+            }
+            ensure_ok(sl_job_u64(job, "verified") < ww.frames.to_u64(), "job completed before thaw, expected live run")?
+            let prov_ok = match std.BTreeMap.get_cloned(sl_provenance(job), frame) {
+                .Some(item) => item.sha == pre_sha,
+                .None => false
+            }
+            ensure_ok(prov_ok, "replacement provenance changed before thaw")?
+            break
+        }
+        if r.finished()? {
+            ensure_ok(false, "render finished before expired freeze exceeded 65 seconds while live")?
+        }
+        h.pause(60u64)?
+    }
+    let stop_seconds = sl_elapsed_s(stop_at)
+    ensure_ok(stop_seconds > 65.0f64, "stale freeze was not held beyond 65 seconds")?
+
+    let before_thaw = sl_status(mut h)?
+    let job_before: u64 = match sl_job_current(before_thaw, ww) {
+        .Some(job) => j_u64_at(job, "stale_rejections") ?? 0u64,
+        .None => 0u64
+    }
+    h.workers[lane_idx].signal("CONT")?
+    guard_held = false
+    let thaw_at = now_mono_ns()
+    let finished = false
+    let job_stale = job_before
+
+    loop {
+        h.check()?
+        let current = sl_status(mut h)?
+        match sl_job_current(current, ww) {
+            .Some(job) => {
+                let sr = j_u64_at(job, "stale_rejections") ?? 0u64
+                if sr > job_stale {
+                    job_stale = sr
+                }
+            }
+            .None => {}
+        }
+        let stale_ok = job_stale > job_before
+        if !finished && r.finished()? {
+            finished = true
+        }
+        if finished && stale_ok {
+            break
+        }
+        if !stale_ok {
+            ensure_ok(sl_elapsed_s(thaw_at) < 45.0f64, "no server stale_rejections recorded after thaw")?
+        }
+        h.pause(80u64)?
+    }
+
+    let _summary = r.wait(h.deadline_ns)?
+    let hashes = h.audit(ww, out)?
+    ensure_ok(hashes.len() == ww.frames.to_u64(), "audited frame count differs from workload")?
+
+    sl_verify_frame_file(out, frame, pre_sha, ww)?
+    let idx: u64 = if frame >= 1u32 { (frame - 1u32).to_u64() } else { std.u64.MAX }
+    let final_hash = if idx < hashes.len() {
+        hashes[idx].clone()
+    } else {
+        fail cerr("replacement frame missing from audit")
+    }
+    ensure_ok(std.text.eq_ignore_ascii_case(final_hash, pre_sha), "final replacement SHA changed after thaw")?
+    let current = sl_final_status(mut h, ww)?
+    let job = match sl_job_current(current, ww) {
+        .Some(j) => j,
+        .None => fail cerr("completed job missing from status")
+    }
+    ensure_ok(sl_job_u64(job, "verified") == ww.frames.to_u64(), "job verified count differs from workload")?
+    ensure_ok(job_stale > job_before, "server stale_rejections below one")?
+    for worker in sl_worker_list(current) {
+        ensure_ok(sl_worker_leased(worker).len() == 0u64, "lease still present after completion")?
+    }
+
+    let res = j_obj()
+    j_set(mut res, "fault", j_str("stale_freeze"))
+    j_set(mut res, "frame", j_u64(frame.to_u64()))
+    j_set(mut res, "stop_seconds", j_f64(stop_seconds))
+    j_set(mut res, "expired_observed", j_bool(expired))
+    j_set(mut res, "replacement_seconds", j_f64(replacement_at_val))
+    j_set(mut res, "replacement_count", j_u64(candidates.len()))
+    j_set(mut res, "replacement_sha256", j_str(pre_sha))
+    j_set(mut res, "replacement_verified_before_thaw", j_bool(true))
+    j_set(mut res, "priority_replacement_live", j_bool(true))
+    j_set(mut res, "stale_rejections_job", j_u64(job_stale))
+    j_set(mut res, "stale_rejections", j_u64(job_stale - job_before))
+    j_set(mut res, "final_sha_unchanged", j_bool(true))
+    j_set(mut res, "retries", j_u64(sl_job_u64(job, "retries")))
+    j_set(mut res, "verified", j_u64(sl_job_u64(job, "verified")))
+    j_set(mut res, "audit_frames", j_u64(hashes.len()))
+    res
+}
+
+priv fn sl_lane_disrupted(job: std.json.Value, worker: Option<std.json.Value>, before_leased: std.BTreeSet<u32>, before_retries: u64) -> bool {
+    if sl_job_u64(job, "retries") > before_retries {
+        return true
+    }
+    let wv = match worker {
+        .Some(item) => item,
+        .None => return true
+    }
+    match j_get(wv, "ineligibility") {
+        .Some(value) => {
+            if !value.is_null() {
+                return true
+            }
+        }
+        .None => {}
+    }
+    let is_rendering = match j_str_at(wv, "state") {
+        .Some(st) => st == "rendering",
+        .None => false
+    }
+    if !is_rendering {
+        return true
+    }
+    let leased = sl_worker_leased(wv)
+    !std.BTreeSet.is_empty(before_leased) && !sl_any_in_set(leased.view_of(), before_leased)
+}
+
+priv fn sl_kill_recovery(mut h: Harness, w: Workload, lane_idx: u64, fault: str) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let lane_id = h.workers[lane_idx].id
+    let out = sl_unique_out(h, w, lane_idx, "f3_${fault}")
+    let empty_flags = sl_empty_flags()
+    let r = h.render(w, out, empty_flags.view_of())?
+    defer { r.close() }
+    let empty_excl = std.BTreeSet.new<u32>()
+    let (snapshot, _) = sl_wait_lane_render(mut h, mut r, w, lane_idx, empty_excl)?
+    let job = match sl_job_active(snapshot, w) {
+        .Some(j) => j,
+        .None => fail cerr("active job missing before kill")
+    }
+    let initial = sl_provenance(job)
+    let initial_contrib = sl_lane_contrib(job, lane_id)
+    let initial_retries = sl_job_u64(job, "retries")
+    let initial_leased = std.BTreeSet.new<u32>()
+    match sl_lane_worker(snapshot, lane_id) {
+        .Some(worker) => {
+            for frame in sl_worker_leased(worker) {
+                let _ = std.BTreeSet.insert(mut initial_leased, frame)
+            }
+        }
+        .None => {}
+    }
+
+    // Full sigkill restarts the worker daemon, reconnects (potentially over
+    // a p2p relay), runs the GPU warmup probe (e.g. 64x64 OptiX), re-leases,
+    // and finishes a production frame on a possibly shared GPU.
+    let deadline_s: f64 = if fault == "sigkill" { 60.0f64 } else { 35.0f64 }
+    let fault_at = now_mono_ns()
+    match fault {
+        "sigkill" => {
+            h.workers[lane_idx].signal("KILL")?
+            h.workers[lane_idx].restart()?
+        }
+        "child_kill" => {
+            h.workers[lane_idx].kill_child()?
+        }
+        _ => fail cerr("unsupported LAN fault: ${fault}")
+    }
+    let restart_s = sl_elapsed_s(fault_at)
+
+    let settle_until = now_mono_ns() + 150000000u64
+    let base_frames = std.BTreeMap.new<u32, sl_Prov>()
+    let base_contrib: u64 = 0u64
+    let base_max_received: u64 = 0u64
+    let disrupted = false
+    loop {
+        h.check()?
+        let current = sl_status(mut h)?
+        let job_now = match sl_job_current(current, w) {
+            .Some(j) => j,
+            .None => fail cerr("job missing after kill")
+        }
+        let disrupted_now = sl_lane_disrupted(job_now, sl_lane_worker(current, lane_id), initial_leased, initial_retries)
+        if disrupted_now || now_mono_ns() >= settle_until {
+            let frames = sl_provenance(job_now)
+            let contrib = sl_lane_contrib(job_now, lane_id)
+            let max_received: u64 = 0u64
+            for pair in std.BTreeMap.entries_cloned(frames) {
+                if pair.1.received > max_received {
+                    max_received = pair.1.received
+                }
+            }
+            base_frames = frames
+            base_contrib = contrib
+            base_max_received = max_received
+            disrupted = disrupted_now
+            break
+        }
+        if r.finished()? {
+            ensure_ok(false, "render finished before killed lane could recover")?
+        }
+        h.pause(20u64)?
+    }
+
+    let production_frame: Option<u32> = .None
+    let production_seconds: Option<f64> = .None
+    let post_leased = std.BTreeSet.new<u32>()
+    let first_rejoin_s: Option<f64> = .None
+    let first_render_s: Option<f64> = .None
+    let last_state = ""
+    let last_reason = ""
+    let last_leased = Vec.new<u32>()
+    loop {
+        h.check()?
+        let current = sl_status(mut h)?
+        let job_now = match sl_job_current(current, w) {
+            .Some(j) => j,
+            .None => fail cerr("job disappeared during recovery")
+        }
+        let elapsed = sl_elapsed_s(fault_at)
+        match sl_lane_worker(current, lane_id) {
+            .Some(worker) => {
+                let state = j_str_at(worker, "state") ?? "unknown"
+                last_state = state.clone()
+                let reason: Option<std.json.Value> = .None
+                match j_get(worker, "ineligibility") {
+                    .Some(v) => {
+                        if !v.is_null() {
+                            reason = .Some(v)
+                        }
+                    }
+                    .None => {}
+                }
+                if reason is .None {
+                    match j_get(worker, "reason") {
+                        .Some(v) => {
+                            if !v.is_null() {
+                                reason = .Some(v)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                match reason {
+                    .Some(v) => { last_reason = j_encode(v) }
+                    .None => { last_reason = "none" }
+                }
+                let leased_now = sl_worker_leased(worker)
+                last_leased = leased_now.clone()
+                if state == "idle" || state == "rendering" {
+                    if first_rejoin_s is .None {
+                        first_rejoin_s = .Some(elapsed)
+                    }
+                }
+                if state == "rendering" {
+                    if first_render_s is .None {
+                        first_render_s = .Some(elapsed)
+                    }
+                    if disrupted {
+                        for frame in leased_now {
+                            let _ = std.BTreeSet.insert(mut post_leased, frame)
+                        }
+                    }
+                }
+            }
+            .None => {
+                last_state = "missing"
+                last_reason = "none"
+                last_leased.clear()
+            }
+        }
+        let prov = sl_provenance(job_now)
+        let contrib = sl_lane_contrib(job_now, lane_id)
+        if contrib > base_contrib {
+            for pair in std.BTreeMap.entries_cloned(prov) {
+                let frame = pair.0
+                if std.BTreeMap.contains(base_frames, frame) {
+                    continue
+                }
+                let observed_lease = std.BTreeSet.contains(post_leased, frame)
+                if pair.1.received > base_max_received || observed_lease {
+                    production_frame = .Some(frame)
+                    production_seconds = .Some(sl_elapsed_s(fault_at))
+                    break
+                }
+            }
+        }
+        if production_frame.is_some() {
+            break
+        }
+        let elapsed = sl_elapsed_s(fault_at)
+        let job_verified = sl_job_u64(job_now, "verified")
+        let job_in_flight = sl_job_u64(job_now, "in_flight")
+        let msg = "restarted lane did not publish production work within ${fmt_f64(deadline_s, 0u8)} seconds (fault=${fault}, elapsed=${fmt_f64(elapsed, 2u8)}s, restart=${fmt_f64(restart_s, 2u8)}s, first_rejoin=${sl_opt_f64_debug(first_rejoin_s)}, first_render=${sl_opt_f64_debug(first_render_s)}, disrupted=${sl_bool_str(disrupted)}, state=${last_state}, reason=${last_reason}, leased=${sl_vec_u32_debug(last_leased.view_of())}, contrib=${base_contrib}->${contrib}, job_verified=${job_verified}, job_in_flight=${job_in_flight})"
+        ensure_ok(elapsed < deadline_s, msg)?
+        if r.finished()? {
+            ensure_ok(false, "render finished before restarted lane published production work (fault=${fault}, elapsed=${fmt_f64(elapsed, 2u8)}s, state=${last_state}, reason=${last_reason})")?
+        }
+        h.pause(25u64)?
+    }
+
+    let production_frame = match production_frame {
+        .Some(f) => f,
+        .None => fail cerr("production frame missing")
+    }
+    let production_seconds = match production_seconds {
+        .Some(x) => x,
+        .None => fail cerr("production time missing")
+    }
+    ensure_ok(production_seconds < deadline_s, "restarted lane production took ${fmt_f64(production_seconds, 3u8)}s (limit ${fmt_f64(deadline_s, 0u8)}s, fault=${fault}, restart=${fmt_f64(restart_s, 2u8)}s, first_rejoin=${sl_opt_f64_debug(first_rejoin_s)}, first_render=${sl_opt_f64_debug(first_render_s)}, state=${last_state}, reason=${last_reason})")?
+
+    sl_wait_finish(mut h, mut r)?
+    let _summary = r.wait(h.deadline_ns)?
+    let hashes = h.audit(w, out)?
+    ensure_ok(hashes.len() == w.frames.to_u64(), "audited frame count differs from workload")?
+    let snapshot = sl_final_status(mut h, w)?
+    let job = match sl_job_current(snapshot, w) {
+        .Some(j) => j,
+        .None => fail cerr("completed job missing from status")
+    }
+    ensure_ok(sl_job_u64(job, "verified") == w.frames.to_u64(), "job verified count differs from workload")?
+    ensure_ok(sl_job_u64(job, "in_flight") == 0u64, "job still reports in-flight work after completion")?
+    let entries = sl_lane_entries(snapshot, lane_id)
+    ensure_ok(entries == 1u64, "ghost or missing lane identity after restart")?
+    for worker in sl_worker_list(snapshot) {
+        ensure_ok(sl_worker_leased(worker).len() == 0u64, "ghost lease remains after restart and completion")?
+    }
+    let lane_state: str = match sl_lane_worker(snapshot, lane_id) {
+        .Some(worker) => j_str_at(worker, "state") ?? "",
+        .None => ""
+    }
+    ensure_ok(lane_state != "offline" && lane_state != "reconnecting", "lane remains disconnected after restart")?
+
+    let res = j_obj()
+    j_set(mut res, "fault", j_str(fault))
+    j_set(mut res, "disruption_observed", j_bool(disrupted))
+    j_set(mut res, "production_frame", j_u64(production_frame.to_u64()))
+    j_set(mut res, "recovery_seconds", j_f64(production_seconds))
+    j_set(mut res, "initial_frames", j_u64(initial.len()))
+    j_set(mut res, "initial_lane_verified", j_u64(initial_contrib))
+    j_set(mut res, "final_lane_verified", j_u64(sl_lane_contrib(job, lane_id)))
+    j_set(mut res, "retries", j_u64(sl_job_u64(job, "retries")))
+    j_set(mut res, "verified", j_u64(sl_job_u64(job, "verified")))
+    j_set(mut res, "audit_frames", j_u64(hashes.len()))
+    j_set(mut res, "lane_identities", j_u64(entries))
+    j_set(mut res, "ghost_leases", j_u64(0u64))
+    res
+}
+
+pub fn scen_lan_exercise(mut h: Harness, w: Workload, lane_idx: u64, fault: str) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    match fault {
+        "flap" => sl_flap(mut h, w, lane_idx)?
+        "stale_freeze" => sl_stale_freeze(mut h, w, lane_idx)?
+        "sigkill" | "child_kill" => sl_kill_recovery(mut h, w, lane_idx, fault)?
+        other => fail cerr("unsupported LAN fault: ${other}")
+    }
+}

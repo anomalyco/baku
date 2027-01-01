@@ -1,0 +1,1538 @@
+//! Static glTF 2.0 export of the evaluated, world-space BSG1 frame.
+//! Keep the BIN chunk on disk: peak scratch memory depends on the largest
+//! primitive, not on the total number of instances in the scene.
+namespace ba_core.glb
+
+/// A user mesh attribute expanded to the BSG1 triangle corners.
+pub struct CustomAttributeNote {
+    /// glTF attribute semantic (e.g. `_WEIGHT`).
+    pub name: str = ""
+    pub width: u64 = 0u64
+    /// One value per element per corner: `3 * triangles * width` floats.
+    pub values: Vec<f32> = []
+}
+
+/// What the authored document adds to one evaluated mesh.
+pub struct MeshNote {
+    /// UV layers in authored `mesh.uv_maps` order, per BSG1 triangle corner.
+    pub uv_layers: Vec<Vec<[f32; 2]>> = []
+    /// Linear RGBA vertex color layers, per BSG1 triangle corner.
+    pub colors: Vec<Vec<[f32; 4]>> = []
+    pub custom: Vec<CustomAttributeNote> = []
+    pub extras: Option<std.json.Value> = .None
+}
+
+/// Per-entity metadata from the authored document.
+pub struct EntityNote {
+    pub node_extras: Option<std.json.Value> = .None
+    pub mesh: Option<MeshNote> = .None
+    pub camera_extras: Option<std.json.Value> = .None
+    pub light_extras: Option<std.json.Value> = .None
+    /// Optional KHR_lights_punctual range (cutoff distance) for point/spot lights.
+    pub light_range: Option<f32> = .None
+}
+
+/// Options for the glTF writer beyond geometry and material notes.
+pub struct ExportOptions {
+    /// Default true: +Y up. False writes Blender's +Z up unconverted.
+    pub y_up: bool = true
+    pub cameras: bool = true
+    pub lights: bool = true
+    pub extras: bool = false
+    pub texcoords: bool = true
+    pub normals: bool = true
+    pub tangents: bool = false
+    pub materials: bool = true
+    pub copyright: Option<str> = .None
+    pub scene_extras: Option<std.json.Value> = .None
+}
+
+pub fn ExportOptions.default() -> ExportOptions {
+    ExportOptions {}
+}
+
+pub fn EntityNote.default() -> EntityNote {
+    EntityNote {}
+}
+
+pub fn MeshNote.default() -> MeshNote {
+    MeshNote {}
+}
+
+pub fn CustomAttributeNote.default() -> CustomAttributeNote {
+    CustomAttributeNote {}
+}
+
+pub struct Document {
+    pub bin: Vec<u8> = []
+    pub spool_path: str = ""
+    pub spool_len: u64 = 0u64
+    pub size: u32 = 0u32
+    pub stats: Option<Stats> = .None
+    pub views: Vec<std.json.Value> = []
+    pub accessors: Vec<std.json.Value> = []
+    pub materials: Vec<std.json.Value> = []
+    pub bindings: std.BTreeMap<(ba_core.OrdId16, bool), u64> = std.BTreeMap.new<(ba_core.OrdId16, bool), u64>()
+    pub images: Vec<std.json.Value> = []
+    pub image_ids: Map<ba_scene_graph.HashKey32, u64> = Map.new<ba_scene_graph.HashKey32, u64>()
+    pub textures: Vec<std.json.Value> = []
+    pub texture_ids: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new<(u64, u64), u64>()
+    pub samplers: Vec<std.json.Value> = []
+    pub sampler_ids: std.BTreeMap<SamplerNote, u64> = std.BTreeMap.new<SamplerNote, u64>()
+    pub assets: Option<Map<ba_scene_graph.HashKey32, [u8; 16]>> = .None
+    pub notes: std.BTreeMap<ba_core.OrdId16, MaterialNote> = std.BTreeMap.new<ba_core.OrdId16, MaterialNote>()
+    pub entities: std.BTreeMap<ba_core.OrdId16, EntityNote> = std.BTreeMap.new<ba_core.OrdId16, EntityNote>()
+    pub options: ExportOptions = ExportOptions {}
+    pub extensions_used: std.BTreeSet<str> = std.BTreeSet.new<str>()
+}
+
+pub fn exportable(entity: ba_scene_graph.Entity) -> bool {
+    entity.visibility != 0u32
+        || (entity.flags & ba_scene_graph.ENTITY_AUTHORED_HIDDEN) != 0u32
+}
+
+pub fn name(
+    scene: ba_scene_graph.Scene,
+    entity: ba_scene_graph.Entity,
+) -> Result<Option<str>, ba_core.Error> {
+    if ba_scene_graph.h_is_null(entity.name) {
+        return .Ok(.None)
+    }
+    let bytes_opt = scene.resources.bytes(entity.name)
+    let bytes = match bytes_opt {
+        .Some(b) => b
+        .None => return .Err(ba_core.err("missing entity name"))
+    }
+    let decoded = ba_core.scene.decode_string(bytes.view_of(), "entity name")?
+    .Ok(.Some(decoded))
+}
+
+priv fn glbm_bits(x: f32) -> u32 {
+    if x == 0.0f32 { 0u32 } else { std.f32.to_bits(x) }
+}
+
+priv fn glbm_transform_col(t: [f64; 12], y_up: bool, i: u64) -> math.DVec3 {
+    let y = if y_up { t[i + 8u64] } else { t[i + 4u64] }
+    let z = if y_up { -t[i + 4u64] } else { t[i + 8u64] }
+    math.DVec3.new(t[i], y, z)
+}
+
+priv fn glbm_d3_xyz(x: f32, y: f32, z: f32) -> math.DVec3 {
+    math.DVec3.new(x.to_f64(), y.to_f64(), z.to_f64())
+}
+
+priv fn glbm_tangent_fallback(n: math.DVec3) -> math.DVec3 {
+    let axis = if std.f64.abs(n.x) < 0.9f64 {
+        math.DVec3.X
+    } else {
+        math.DVec3.Y
+    }
+    n.cross(axis).normalize_or_zero()
+}
+
+/// MikkTSpace-compliant per-vertex tangent frame from triangle geometry and UV set:
+/// evaluates per-face orthogonalized tangents weighted by interior corner angle (matching
+/// Mikkelsen 2008 / Blender MikkTSpace smoothing), preserving handedness sign (+1/-1).
+priv fn glbm_compute_tangents(
+    positions: [[f32; 3]],
+    normals: [[f32; 3]],
+    uvs: [[f32; 2]],
+    indices: [u32],
+) -> Vec<[f32; 4]> {
+    let n = positions.len()
+    let t_acc = Vec.filled<math.DVec3>(n, math.DVec3.ZERO)
+    let b_acc = Vec.filled<math.DVec3>(n, math.DVec3.ZERO)
+    let w_pos = Vec.filled<f64>(n, 0.0f64)
+    let w_neg = Vec.filled<f64>(n, 0.0f64)
+    let ti: u64 = 0u64
+    while ti + 3u64 <= indices.len() {
+        let ia = indices[ti].to_u64()
+        let ib = indices[ti + 1u64].to_u64()
+        let ic = indices[ti + 2u64].to_u64()
+        ti = ti + 3u64
+        if ia >= positions.len() || ib >= positions.len() || ic >= positions.len()
+            || ia >= uvs.len() || ib >= uvs.len() || ic >= uvs.len()
+        {
+            continue
+        }
+        let idx: [u64; 3] = [ia, ib, ic]
+        let pa = positions[ia]
+        let pb = positions[ib]
+        let pc = positions[ic]
+        let p: [math.DVec3; 3] = [
+            glbm_d3_xyz(pa[0u64], pa[1u64], pa[2u64]),
+            glbm_d3_xyz(pb[0u64], pb[1u64], pb[2u64]),
+            glbm_d3_xyz(pc[0u64], pc[1u64], pc[2u64]),
+        ]
+        let ua = uvs[ia]
+        let ub = uvs[ib]
+        let uc = uvs[ic]
+        let uv: [[f64; 2]; 3] = [
+            [ua[0u64].to_f64(), ua[1u64].to_f64()],
+            [ub[0u64].to_f64(), ub[1u64].to_f64()],
+            [uc[0u64].to_f64(), uc[1u64].to_f64()],
+        ]
+        let e1 = p[1u64].sub(p[0u64])
+        let e2 = p[2u64].sub(p[0u64])
+        let face_n = e1.cross(e2)
+        let area2 = face_n.length()
+        if !std.f64.is_finite(area2) || area2 <= 1e-18f64 {
+            continue
+        }
+        let du1 = uv[1u64][0u64] - uv[0u64][0u64]
+        let dv1 = uv[1u64][1u64] - uv[0u64][1u64]
+        let du2 = uv[2u64][0u64] - uv[0u64][0u64]
+        let dv2 = uv[2u64][1u64] - uv[0u64][1u64]
+        let det = du1 * dv2 - dv1 * du2
+        if !std.f64.is_finite(det) || std.f64.abs(det) <= 1e-18f64 {
+            continue
+        }
+        let inv = 1.0f64 / det
+        let face_t = e1.scale(dv2).sub(e2.scale(dv1)).scale(inv)
+        let face_b = e2.scale(du1).sub(e1.scale(du2)).scale(inv)
+        let face_t_unit = face_t.normalize_or_zero()
+        let face_b_unit = face_b.normalize_or_zero()
+        if face_t_unit.length_sq() <= 1e-18f64
+            || face_b_unit.length_sq() <= 1e-18f64
+        {
+            continue
+        }
+        // Compute interior corner angle at each of the 3 corners (MikkTSpace angular weighting).
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let v_curr = idx[c]
+            let p_curr = p[c]
+            let c1 = (c + 1u64) % 3u64
+            let c2 = (c + 2u64) % 3u64
+            let a_edge = p[c1].sub(p_curr).normalize_or_zero()
+            let b_edge = p[c2].sub(p_curr).normalize_or_zero()
+            let angle_dot = std.f64.clamp(a_edge.dot(b_edge), -1.0f64, 1.0f64)
+            let angle = std.f64.acos(angle_dot)
+            let weight = if std.f64.is_finite(angle) && angle > 0.0f64 {
+                angle
+            } else {
+                1.0f64
+            }
+            let nf = normals[v_curr]
+            let n = glbm_d3_xyz(nf[0u64], nf[1u64], nf[2u64]).normalize_or_zero()
+            // Project face tangent onto the corner's normal tangent plane before accumulating.
+            let proj_t = face_t_unit.sub(n.scale(n.dot(face_t_unit))).normalize_or_zero()
+            let proj_b = face_b_unit.sub(n.scale(n.dot(face_b_unit))).normalize_or_zero()
+            if proj_t.length_sq() > 1e-18f64 {
+                t_acc[v_curr] = t_acc[v_curr].add(proj_t.scale(weight))
+            }
+            if proj_b.length_sq() > 1e-18f64 {
+                b_acc[v_curr] = b_acc[v_curr].add(proj_b.scale(weight))
+            }
+            let sign_dot = n.cross(proj_t).dot(proj_b)
+            if sign_dot < 0.0f64 {
+                w_neg[v_curr] = w_neg[v_curr] + weight
+            } else {
+                w_pos[v_curr] = w_pos[v_curr] + weight
+            }
+            c = c + 1u64
+        }
+    }
+    let out = Vec.with_capacity<[f32; 4]>(positions.len())
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let rf = normals[i]
+        let raw_n = glbm_d3_xyz(rf[0u64], rf[1u64], rf[2u64])
+        let n: math.DVec3 = if raw_n.is_finite() && raw_n.length_sq() > 1e-18f64 {
+            match raw_n.try_normalize() {
+                .Some(v) => v
+                .None => math.DVec3.Y
+            }
+        } else {
+            math.DVec3.Y
+        }
+        let t0 = t_acc[i]
+        let t1 = if t0.is_finite() && t0.length_sq() > 1e-18f64 {
+            t0.sub(n.scale(n.dot(t0)))
+        } else {
+            t0
+        }
+        let t_final: math.DVec3 = if t1.is_finite() && t1.length_sq() > 1e-18f64 {
+            match t1.try_normalize() {
+                .Some(v) => v
+                .None => {
+                    let f = glbm_tangent_fallback(n)
+                    if f.length_sq() > 1e-18f64 { f } else { math.DVec3.X }
+                }
+            }
+        } else {
+            let f = glbm_tangent_fallback(n)
+            if f.length_sq() > 1e-18f64 { f } else { math.DVec3.X }
+        }
+        let sign: f32 = if w_neg[i] > w_pos[i] {
+            -1.0f32
+        } else if w_pos[i] > w_neg[i] {
+            1.0f32
+        } else {
+            let bt = b_acc[i]
+            if bt.is_finite() && bt.length_sq() > 1e-18f64
+                && n.cross(t_final).dot(bt) < 0.0f64
+            {
+                -1.0f32
+            } else {
+                1.0f32
+            }
+        }
+        let tf = t_final.to_f32()
+        out.push([tf.x, tf.y, tf.z, sign])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn glbm_attribute_finish(
+    mut doc: Document,
+    move bytes: std.bytes.Bytes,
+    count: u64,
+    width: u64,
+    bounds: bool,
+    min: Vec<f32>,
+    max: Vec<f32>,
+    kind: str,
+) -> Result<u64, ba_core.Error> {
+    let view = doc.view(bytes.len(), .Some(34962u32))?
+    ba_core.push_bytes(mut doc.bin, bytes.view_of())
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("bufferView", ba_core.j_u64(view)))
+    fields.push(("componentType", ba_core.j_u32(5126u32)))
+    fields.push(("count", ba_core.j_u64(count)))
+    fields.push(("type", ba_core.j_str(kind)))
+    let accessor = ba_core.j_obj(move fields)
+    if bounds {
+        ba_core.j_set(mut accessor, "min", ba_core.j_f32_arr(min.view_of()))
+        ba_core.j_set(mut accessor, "max", ba_core.j_f32_arr(max.view_of()))
+    }
+    doc.accessors.push(accessor)
+    .Ok(doc.accessors.len() - 1u64)
+}
+
+pub fn Document.view(
+    mut doc: Document,
+    len: u64,
+    target: Option<u32>,
+) -> Result<u64, ba_core.Error> {
+    let start = doc.size
+    if len > std.u32.MAX.to_u64() {
+        return .Err(ba_core.err("oversized GLB view"))
+    }
+    let count = len.to_u32()
+    let added_opt = ba_core.checked_add_u64(start.to_u64(), count.to_u64())
+    let .Some(added) = added_opt else {
+        return .Err(ba_core.err("GLB exceeds 4 GiB"))
+    }
+    let round_opt = ba_core.checked_add_u64(added, 3u64)
+    let .Some(round_add) = round_opt else {
+        return .Err(ba_core.err("GLB exceeds 4 GiB"))
+    }
+    let next = (round_add / 4u64) * 4u64
+    if next > std.u32.MAX.to_u64() {
+        return .Err(ba_core.err("GLB exceeds 4 GiB"))
+    }
+    doc.size = next.to_u32()
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("buffer", ba_core.j_u32(0u32)))
+    fields.push(("byteOffset", ba_core.j_u64(start.to_u64())))
+    fields.push(("byteLength", ba_core.j_u64(len)))
+    let view = ba_core.j_obj(move fields)
+    if target is .Some(t) {
+        ba_core.j_set(mut view, "target", ba_core.j_u32(t))
+    }
+    doc.views.push(view)
+    .Ok(doc.views.len() - 1u64)
+}
+
+pub fn Document.attribute_f2(
+    mut doc: Document,
+    values: [[f32; 2]],
+    bounds: bool,
+) -> Result<u64, ba_core.Error> {
+    let count = values.len()
+    let byte_len_opt = ba_core.checked_mul_u64(count, 8u64)
+    let .Some(byte_len) = byte_len_opt else {
+        return .Err(ba_core.err("oversized GLB view"))
+    }
+    let bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let min = Vec.filled<f32>(2u64, std.f32.INFINITY)
+    let max = Vec.filled<f32>(2u64, std.f32.NEG_INFINITY)
+    let i: u64 = 0u64
+    while i < count {
+        let v = values[i]
+        let x0 = v[0u64]
+        let x1 = v[1u64]
+        if !std.f32.is_finite(x0) || !std.f32.is_finite(x1) {
+            return .Err(ba_core.err("non-finite GLB attribute"))
+        }
+        if bounds {
+            min[0u64] = std.f32.min(min[0u64], x0)
+            min[1u64] = std.f32.min(min[1u64], x1)
+            max[0u64] = std.f32.max(max[0u64], x0)
+            max[1u64] = std.f32.max(max[1u64], x1)
+        }
+        bytes.push_u32_le(std.f32.to_bits(x0))
+        bytes.push_u32_le(std.f32.to_bits(x1))
+        i = i + 1u64
+    }
+    glbm_attribute_finish(mut doc, move bytes, count, 2u64, bounds, min, max, "VEC2")
+}
+
+pub fn Document.attribute_f3(
+    mut doc: Document,
+    values: [[f32; 3]],
+    bounds: bool,
+) -> Result<u64, ba_core.Error> {
+    let count = values.len()
+    let byte_len_opt = ba_core.checked_mul_u64(count, 12u64)
+    let .Some(byte_len) = byte_len_opt else {
+        return .Err(ba_core.err("oversized GLB view"))
+    }
+    let bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let min = Vec.filled<f32>(3u64, std.f32.INFINITY)
+    let max = Vec.filled<f32>(3u64, std.f32.NEG_INFINITY)
+    let i: u64 = 0u64
+    while i < count {
+        let v = values[i]
+        let x0 = v[0u64]
+        let x1 = v[1u64]
+        let x2 = v[2u64]
+        if !std.f32.is_finite(x0) || !std.f32.is_finite(x1) || !std.f32.is_finite(x2) {
+            return .Err(ba_core.err("non-finite GLB attribute"))
+        }
+        if bounds {
+            min[0u64] = std.f32.min(min[0u64], x0)
+            min[1u64] = std.f32.min(min[1u64], x1)
+            min[2u64] = std.f32.min(min[2u64], x2)
+            max[0u64] = std.f32.max(max[0u64], x0)
+            max[1u64] = std.f32.max(max[1u64], x1)
+            max[2u64] = std.f32.max(max[2u64], x2)
+        }
+        bytes.push_u32_le(std.f32.to_bits(x0))
+        bytes.push_u32_le(std.f32.to_bits(x1))
+        bytes.push_u32_le(std.f32.to_bits(x2))
+        i = i + 1u64
+    }
+    glbm_attribute_finish(mut doc, move bytes, count, 3u64, bounds, min, max, "VEC3")
+}
+
+pub fn Document.attribute_f4(
+    mut doc: Document,
+    values: [[f32; 4]],
+    bounds: bool,
+) -> Result<u64, ba_core.Error> {
+    let count = values.len()
+    let byte_len_opt = ba_core.checked_mul_u64(count, 16u64)
+    let .Some(byte_len) = byte_len_opt else {
+        return .Err(ba_core.err("oversized GLB view"))
+    }
+    let bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let min = Vec.filled<f32>(4u64, std.f32.INFINITY)
+    let max = Vec.filled<f32>(4u64, std.f32.NEG_INFINITY)
+    let i: u64 = 0u64
+    while i < count {
+        let v = values[i]
+        let x0 = v[0u64]
+        let x1 = v[1u64]
+        let x2 = v[2u64]
+        let x3 = v[3u64]
+        if !std.f32.is_finite(x0) || !std.f32.is_finite(x1)
+            || !std.f32.is_finite(x2) || !std.f32.is_finite(x3)
+        {
+            return .Err(ba_core.err("non-finite GLB attribute"))
+        }
+        if bounds {
+            min[0u64] = std.f32.min(min[0u64], x0)
+            min[1u64] = std.f32.min(min[1u64], x1)
+            min[2u64] = std.f32.min(min[2u64], x2)
+            min[3u64] = std.f32.min(min[3u64], x3)
+            max[0u64] = std.f32.max(max[0u64], x0)
+            max[1u64] = std.f32.max(max[1u64], x1)
+            max[2u64] = std.f32.max(max[2u64], x2)
+            max[3u64] = std.f32.max(max[3u64], x3)
+        }
+        bytes.push_u32_le(std.f32.to_bits(x0))
+        bytes.push_u32_le(std.f32.to_bits(x1))
+        bytes.push_u32_le(std.f32.to_bits(x2))
+        bytes.push_u32_le(std.f32.to_bits(x3))
+        i = i + 1u64
+    }
+    glbm_attribute_finish(mut doc, move bytes, count, 4u64, bounds, min, max, "VEC4")
+}
+
+pub fn Document.attribute_dynamic(
+    mut doc: Document,
+    values: [f32],
+    width: u64,
+    bounds: bool,
+) -> Result<u64, ba_core.Error> {
+    ba_core.ensure(
+        width >= 1u64 && width <= 4u64, "invalid GLB attribute width",
+    )?
+    if values.len() % width != 0u64 {
+        return .Err(ba_core.err("invalid GLB attribute length"))
+    }
+    let count = values.len() / width
+    let byte_len_opt = ba_core.checked_mul_u64(values.len(), 4u64)
+    let .Some(byte_len) = byte_len_opt else {
+        return .Err(ba_core.err("oversized GLB view"))
+    }
+    let bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let min = Vec.filled<f32>(width, std.f32.INFINITY)
+    let max = Vec.filled<f32>(width, std.f32.NEG_INFINITY)
+    let vi: u64 = 0u64
+    while vi < values.len() {
+        let v = values[vi]
+        if !std.f32.is_finite(v) {
+            return .Err(ba_core.err("non-finite GLB attribute"))
+        }
+        if bounds {
+            let comp = vi % width
+            min[comp] = std.f32.min(min[comp], v)
+            max[comp] = std.f32.max(max[comp], v)
+        }
+        bytes.push_u32_le(std.f32.to_bits(v))
+        vi = vi + 1u64
+    }
+    let kind: str = if width == 1u64 {
+        "SCALAR"
+    } else if width == 2u64 {
+        "VEC2"
+    } else if width == 3u64 {
+        "VEC3"
+    } else {
+        "VEC4"
+    }
+    glbm_attribute_finish(mut doc, move bytes, count, width, bounds, min, max, kind)
+}
+
+pub fn Document.indices(
+    mut doc: Document,
+    values: [u32],
+) -> Result<u64, ba_core.Error> {
+    let byte_len_opt = ba_core.checked_mul_u64(values.len(), 4u64)
+    let .Some(byte_len) = byte_len_opt else {
+        return .Err(ba_core.err("oversized GLB view"))
+    }
+    let view = doc.view(byte_len, .Some(34963u32))?
+    let bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let i: u64 = 0u64
+    while i < values.len() {
+        bytes.push_u32_le(values[i])
+        i = i + 1u64
+    }
+    ba_core.push_bytes(mut doc.bin, bytes.view_of())
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("bufferView", ba_core.j_u64(view)))
+    fields.push(("componentType", ba_core.j_u32(5125u32)))
+    fields.push(("count", ba_core.j_u64(values.len())))
+    fields.push(("type", ba_core.j_str("SCALAR")))
+    doc.accessors.push(ba_core.j_obj(move fields))
+    .Ok(doc.accessors.len() - 1u64)
+}
+
+priv struct GlbmCustomLayer {
+    name: str
+    width: u64
+    values: Vec<f32>
+}
+
+priv fn glbm_get_f2(layer: [[f32; 2]], c: u64) -> [f32; 2] {
+    if c < layer.len() {
+        let v = layer[c]
+        [v[0u64], v[1u64]]
+    } else {
+        [0.0f32, 0.0f32]
+    }
+}
+
+priv fn glbm_get_f4(layer: [[f32; 4]], c: u64) -> [f32; 4] {
+    if c < layer.len() {
+        let v = layer[c]
+        [v[0u64], v[1u64], v[2u64], v[3u64]]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn glbm_spool_flush(mut doc: Document) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    if doc.bin.len() == 0u64 {
+        return .Ok(())
+    }
+    let fd_res: Result<std.os.Fd, ba_core.Error> = try {
+        .Ok(std.sys.Fs.open(doc.spool_path, std.sys.OpenHow.Append)?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    let fd = match fd_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let wres: Result<(), ba_core.Error> = try {
+        .Ok(std.sys.Fs.write_all(fd, doc.bin.view_of())?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    match wres {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    doc.spool_len = doc.spool_len + doc.bin.len()
+    doc.bin.clear()
+    .Ok(())
+}
+
+pub fn Document.mesh(
+    mut doc: Document,
+    scene: ba_scene_graph.Scene,
+    entity: ba_scene_graph.Entity,
+    mesh: ba_scene_graph.Mesh,
+) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let slots: Vec<[u8; 16]> = if ba_scene_graph.h_is_null(entity.override_slots) {
+        mesh.slots.clone()
+    } else {
+        let bytes_opt = scene.resources.bytes(entity.override_slots)
+        let bytes = match bytes_opt {
+            .Some(b) => b
+            .None => return .Err(ba_core.err("missing slot override"))
+        }
+        if bytes.len() % 16u64 != 0u64
+            || bytes.len() / 16u64 != mesh.slots.len()
+        {
+            return .Err(ba_core.err("invalid slot override"))
+        }
+        let out_slots = Vec.with_capacity<[u8; 16]>(mesh.slots.len())
+        let oi: u64 = 0u64
+        while oi < mesh.slots.len() {
+            let chunk = [0u8; 16]
+            let k: u64 = 0u64
+            while k < 16u64 {
+                chunk[k] = bytes[oi * 16u64 + k]
+                k = k + 1u64
+            }
+            out_slots.push(chunk)
+            oi = oi + 1u64
+        }
+        out_slots
+    }
+    let triangles = mesh.indices.len()
+    let corners_opt = ba_core.checked_mul_u64(triangles, 3u64)
+    let .Some(corners) = corners_opt else {
+        return .Err(ba_core.err("too many triangles"))
+    }
+    if !mesh.uv.is_empty() && mesh.uv.len() != corners {
+        return .Err(ba_core.err("invalid corner UV count"))
+    }
+    let expected_normals = if mesh.corner_normals {
+        corners
+    } else {
+        mesh.positions.len()
+    }
+    if !mesh.normals.is_empty() && mesh.normals.len() != expected_normals {
+        return .Err(ba_core.err("invalid normal count"))
+    }
+    if !mesh.tri_material.is_empty() && mesh.tri_material.len() != triangles {
+        return .Err(ba_core.err("invalid triangle material count"))
+    }
+    let mesh_note: Option<MeshNote> = match doc.entities.get_cloned(ba_core.OrdId16.from_id(entity.id)) {
+        .Some(note) => note.mesh
+        .None => .None
+    }
+    let uv_layers = Vec.new<Vec<[f32; 2]>>()
+    let colors = Vec.new<Vec<[f32; 4]>>()
+    let custom_layers = Vec.new<GlbmCustomLayer>()
+    let mesh_extras: Option<std.json.Value> = .None
+    let used_note_uv = false
+    if mesh_note is .Some(note) {
+        if note.uv_layers.len() > 0u64 {
+            used_note_uv = true
+            if doc.options.texcoords {
+                let li: u64 = 0u64
+                while li < note.uv_layers.len() {
+                    if note.uv_layers[li].len() == corners {
+                        uv_layers.push(note.uv_layers[li].clone())
+                    }
+                    li = li + 1u64
+                }
+            }
+        }
+        let ci: u64 = 0u64
+        while ci < note.colors.len() {
+            if note.colors[ci].len() == corners {
+                let layer = Vec.with_capacity<[f32; 4]>(corners)
+                let k: u64 = 0u64
+                while k < corners {
+                    let c = note.colors[ci][k]
+                    let out_c = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    let j: u64 = 0u64
+                    while j < 4u64 {
+                        let v = c[j]
+                        if std.f32.is_finite(v) {
+                            out_c[j] = std.f32.clamp(v, 0.0f32, 1.0f32)
+                        } else {
+                            out_c[j] = 0.0f32
+                        }
+                        j = j + 1u64
+                    }
+                    layer.push(out_c)
+                    k = k + 1u64
+                }
+                colors.push(layer)
+            }
+            ci = ci + 1u64
+        }
+        let ai: u64 = 0u64
+        while ai < note.custom.len() {
+            let attr = note.custom[ai]
+            let width = attr.width
+            let wanted = std.u64.saturating_mul(corners, width)
+            if width >= 1u64 && width <= 4u64
+                && attr.values.len() == wanted
+                && !attr.name.is_empty()
+            {
+                let copied = Vec.with_capacity<f32>(attr.values.len())
+                let vi: u64 = 0u64
+                while vi < attr.values.len() {
+                    copied.push(attr.values[vi])
+                    vi = vi + 1u64
+                }
+                custom_layers.push(GlbmCustomLayer {
+                    name: attr.name.clone(),
+                    width: width,
+                    values: copied,
+                })
+            }
+            ai = ai + 1u64
+        }
+        if note.extras is .Some(extras) {
+            mesh_extras = .Some(extras.clone())
+        }
+    }
+    if doc.options.texcoords && !used_note_uv && !mesh.uv.is_empty() {
+        uv_layers.push(mesh.uv.clone())
+    }
+    let groups = Map.new<u32, Vec<u64>>()
+    let fi: u64 = 0u64
+    while fi < triangles {
+        let slot = match mesh.tri_material.get_cloned(fi) {
+            .Some(v) => v
+            .None => 0u32
+        }
+        let max_slots = if slots.len() > 1u64 { slots.len() } else { 1u64 }
+        if slot.to_u64() >= max_slots {
+            return .Err(ba_core.err("invalid material slot"))
+        }
+        groups.push_entry(slot, fi)
+        fi = fi + 1u64
+    }
+    // Blender Z-up -> glTF Y-up is a proper rotation. Only the original
+    // instance determinant can change winding when baking world matrices.
+    let t: [f64; 12] = [0.0f64; 12]
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        t[ti] = entity.transform[ti].to_f64()
+        ti = ti + 1u64
+    }
+    let y_up = doc.options.y_up
+    let linear = math.DMat3.from_cols(
+        glbm_transform_col(t, y_up, 0u64),
+        glbm_transform_col(t, y_up, 1u64),
+        glbm_transform_col(t, y_up, 2u64),
+    )
+    let det = linear.determinant()
+    if !std.f64.is_finite(det) || det == 0.0f64 {
+        return .Err(ba_core.err("invalid GLB transform"))
+    }
+    let inv_opt = linear.try_inverse()
+    let normal_matrix = match inv_opt {
+        .Some(inv) => inv.transpose()
+        .None => return .Err(ba_core.err("invalid GLB transform"))
+    }
+    let order: [u64; 3] = if det < 0.0f64 {
+        [0u64, 2u64, 1u64]
+    } else {
+        [0u64, 1u64, 2u64]
+    }
+    let col3 = glbm_transform_col(t, y_up, 3u64)
+    let push_normals = doc.options.normals && !mesh.normals.is_empty()
+    let stats: Option<Stats> = std.Option.take(mut doc.stats)
+    let weld = Weld {}
+    let primitives = Vec.with_capacity<std.json.Value>(groups.len())
+    let slot_keys = groups.keys()
+    slot_keys.sort()
+    let ski: u64 = 0u64
+    while ski < slot_keys.len() {
+        let slot = slot_keys[ski]
+        ski = ski + 1u64
+        let faces = match groups.get_cloned(slot) {
+            .Some(v) => v
+            .None => continue
+        }
+        let has_material_id = slot.to_u64() < slots.len()
+        let material_id: [u8; 16] = if has_material_id {
+            slots[slot.to_u64()]
+        } else {
+            [0u8; 16]
+        }
+        let has_normal_texture = false
+        let tangent_uv: u64 = 0u64
+        if has_material_id {
+            let note_opt = doc.notes.get_view(ba_core.OrdId16.from_id(material_id))
+            if note_opt is .Some(note) {
+                if note.normal is .Some(tex) {
+                    if tex.bytes is .Some(_) {
+                        has_normal_texture = true
+                    }
+                    let idx = tex.tex_coord.to_u64()
+                    if idx < uv_layers.len() {
+                        tangent_uv = idx
+                    }
+                }
+            }
+        }
+        let positions = Vec.new<[f32; 3]>()
+        let normals = Vec.new<[f32; 3]>()
+        let uvs_out = Vec.with_capacity<Vec<[f32; 2]>>(uv_layers.len())
+        let uli: u64 = 0u64
+        while uli < uv_layers.len() {
+            uvs_out.push(Vec.new<[f32; 2]>())
+            uli = uli + 1u64
+        }
+        let colors_out = Vec.with_capacity<Vec<[f32; 4]>>(colors.len())
+        let cli: u64 = 0u64
+        while cli < colors.len() {
+            colors_out.push(Vec.new<[f32; 4]>())
+            cli = cli + 1u64
+        }
+        let custom_out = Vec.with_capacity<Vec<f32>>(custom_layers.len())
+        let cco: u64 = 0u64
+        while cco < custom_layers.len() {
+            custom_out.push(Vec.new<f32>())
+            cco = cco + 1u64
+        }
+        let face_cap_opt = ba_core.checked_mul_u64(faces.len(), 3u64)
+        let .Some(face_cap) = face_cap_opt else {
+            return .Err(ba_core.err("too many triangles"))
+        }
+        let indices = Vec.with_capacity<u32>(face_cap)
+        // A glTF vertex has one index across all attributes. Split only
+        // on attribute seams, never weld distinct IDs.
+        let seen = Map.new<Vec<u32>, u32>()
+        let fidx: u64 = 0u64
+        while fidx < faces.len() {
+            let face = faces[fidx]
+            fidx = fidx + 1u64
+            let ordi: u64 = 0u64
+            while ordi < 3u64 {
+                let i = order[ordi]
+                ordi = ordi + 1u64
+                let tri = mesh.indices[face]
+                let v = tri[i].to_u64()
+                let c = 3u64 * face + i
+                let p_opt = mesh.positions.get_view(v)
+                let .Some(p) = p_opt else {
+                    return .Err(ba_core.err("invalid triangle index"))
+                }
+                let n_opt = if mesh.corner_normals {
+                    mesh.normals.get_view(c)
+                } else {
+                    mesh.normals.get_view(v)
+                }
+                let n_arr = [0.0f32, 0.0f32, 0.0f32]
+                let has_n = false
+                if n_opt is .Some(nv) {
+                    has_n = true
+                    n_arr[0u64] = nv[0u64]
+                    n_arr[1u64] = nv[1u64]
+                    n_arr[2u64] = nv[2u64]
+                }
+                let key = Vec.new<u32>()
+                key.push(v.to_u32())
+                if push_normals && has_n {
+                    key.push(glbm_bits(n_arr[0u64]))
+                    key.push(glbm_bits(n_arr[1u64]))
+                    key.push(glbm_bits(n_arr[2u64]))
+                }
+                let uli2: u64 = 0u64
+                while uli2 < uv_layers.len() {
+                    let uv = glbm_get_f2(uv_layers[uli2], c)
+                    key.push(glbm_bits(uv[0u64]))
+                    key.push(glbm_bits(1.0f32 - uv[1u64]))
+                    uli2 = uli2 + 1u64
+                }
+                let cli2: u64 = 0u64
+                while cli2 < colors.len() {
+                    let col = glbm_get_f4(colors[cli2], c)
+                    key.push(glbm_bits(col[0u64]))
+                    key.push(glbm_bits(col[1u64]))
+                    key.push(glbm_bits(col[2u64]))
+                    key.push(glbm_bits(col[3u64]))
+                    cli2 = cli2 + 1u64
+                }
+                let cci: u64 = 0u64
+                while cci < custom_layers.len() {
+                    let attr = custom_layers[cci]
+                    let start = c * attr.width
+                    let kk: u64 = 0u64
+                    while kk < attr.width {
+                        key.push(glbm_bits(attr.values[start + kk]))
+                        kk = kk + 1u64
+                    }
+                    cci = cci + 1u64
+                }
+                let found = seen.lookup(key)
+                let index: u32 = if found is .Some(existing) {
+                    existing
+                } else {
+                    if positions.len() > std.u32.MAX.to_u64() {
+                        return .Err(ba_core.err("too many vertices"))
+                    }
+                    let idx = positions.len().to_u32()
+                    let world = linear.mul_vec3(
+                        glbm_d3_xyz(p[0u64], p[1u64], p[2u64]),
+                    ).add(col3)
+                    let wf = world.to_f32()
+                    positions.push([wf.x, wf.y, wf.z])
+                    if push_normals {
+                        let n_vec = normal_matrix.mul_vec3(
+                            glbm_d3_xyz(n_arr[0u64], n_arr[1u64], n_arr[2u64]),
+                        )
+                        if !n_vec.is_finite() {
+                            return .Err(ba_core.err("invalid normal"))
+                        }
+                        let nf = match n_vec.try_normalize() {
+                            .Some(nv) => nv.to_f32()
+                            .None => math.Vec3.Y
+                        }
+                        normals.push([nf.x, nf.y, nf.z])
+                    }
+                    let uli3: u64 = 0u64
+                    while uli3 < uv_layers.len() {
+                        let uv = glbm_get_f2(uv_layers[uli3], c)
+                        uvs_out[uli3].push([uv[0u64], 1.0f32 - uv[1u64]])
+                        uli3 = uli3 + 1u64
+                    }
+                    let cli3: u64 = 0u64
+                    while cli3 < colors.len() {
+                        colors_out[cli3].push(glbm_get_f4(colors[cli3], c))
+                        cli3 = cli3 + 1u64
+                    }
+                    let cci2: u64 = 0u64
+                    while cci2 < custom_layers.len() {
+                        let attr = custom_layers[cci2]
+                        let start = c * attr.width
+                        let kk: u64 = 0u64
+                        while kk < attr.width {
+                            custom_out[cci2].push(attr.values[start + kk])
+                            kk = kk + 1u64
+                        }
+                        cci2 = cci2 + 1u64
+                    }
+                    seen.insert(move key, idx)
+                    idx
+                }
+                indices.push(index)
+            }
+        }
+        let st_cur: Option<Stats> = std.Option.take(mut stats)
+        if st_cur is .Some(st0) {
+            let st = st0
+            st.primitive(mut weld, positions.view_of(), indices.view_of())
+            stats = .Some(st)
+        } else {
+            stats = .None
+        }
+        let pos_index = doc.attribute_f3(positions.view_of(), true)?
+        let attributes = ba_core.j_obj_empty()
+        ba_core.j_set(mut attributes, "POSITION", ba_core.j_u64(pos_index))
+        if push_normals && !normals.is_empty() {
+            let nidx = doc.attribute_f3(normals.view_of(), false)?
+            ba_core.j_set(mut attributes, "NORMAL", ba_core.j_u64(nidx))
+        }
+        let ulo: u64 = 0u64
+        while ulo < uvs_out.len() {
+            if !uvs_out[ulo].is_empty() {
+                let aidx = doc.attribute_f2(uvs_out[ulo].view_of(), false)?
+                let attr_name = "TEXCOORD_${ulo}"
+                ba_core.j_set(mut attributes, attr_name, ba_core.j_u64(aidx))
+            }
+            ulo = ulo + 1u64
+        }
+        let clo: u64 = 0u64
+        while clo < colors_out.len() {
+            if !colors_out[clo].is_empty() {
+                let aidx = doc.attribute_f4(colors_out[clo].view_of(), false)?
+                let attr_name = "COLOR_${clo}"
+                ba_core.j_set(mut attributes, attr_name, ba_core.j_u64(aidx))
+            }
+            clo = clo + 1u64
+        }
+        let cco2: u64 = 0u64
+        while cco2 < custom_out.len() {
+            if !custom_out[cco2].is_empty() {
+                let aidx = doc.attribute_dynamic(
+                    custom_out[cco2].view_of(), custom_layers[cco2].width, false,
+                )?
+                ba_core.j_set(
+                    mut attributes, custom_layers[cco2].name, ba_core.j_u64(aidx),
+                )
+            }
+            cco2 = cco2 + 1u64
+        }
+        if (doc.options.tangents || has_normal_texture)
+            && push_normals
+            && !normals.is_empty()
+            && !uvs_out.is_empty()
+            && tangent_uv < uvs_out.len()
+            && uvs_out[tangent_uv].len() == positions.len()
+        {
+            let tangents = glbm_compute_tangents(
+                positions.view_of(),
+                normals.view_of(),
+                uvs_out[tangent_uv].view_of(),
+                indices.view_of(),
+            )
+            let tidx = doc.attribute_f4(tangents.view_of(), false)?
+            ba_core.j_set(mut attributes, "TANGENT", ba_core.j_u64(tidx))
+        }
+        let indices_index = doc.indices(indices.view_of())?
+        let prim_fields = Vec.new<(str, std.json.Value)>()
+        prim_fields.push(("attributes", attributes))
+        prim_fields.push(("indices", ba_core.j_u64(indices_index)))
+        let prim = ba_core.j_obj(move prim_fields)
+        if doc.options.materials && has_material_id {
+            let mat_index = doc.material(scene, material_id, !uvs_out.is_empty())?
+            ba_core.j_set(mut prim, "material", ba_core.j_u64(mat_index))
+        }
+        primitives.push(prim)
+        glbm_spool_flush(mut doc)?
+    }
+    let st_cur2: Option<Stats> = std.Option.take(mut stats)
+    if st_cur2 is .Some(st1) {
+        let st = st1
+        st.node(weld)
+        stats = .Some(st)
+    } else {
+        stats = .None
+    }
+    doc.stats = stats
+    let value_fields = Vec.new<(str, std.json.Value)>()
+    value_fields.push(("primitives", ba_core.j_arr(move primitives)))
+    let value = ba_core.j_obj(move value_fields)
+    if mesh_extras is .Some(extras) {
+        ba_core.j_set(mut value, "extras", extras.clone())
+    }
+    .Ok(value)
+}
+
+priv fn glbm_merge_extensions(
+    mut root: std.json.Value,
+    mut used: std.BTreeSet<str>,
+) {
+    let list_opt = ba_core.j_get(root, "extensionsUsed")
+    if list_opt is .Some(list_val) {
+        let vals = ba_core.j_as_vec(list_val)
+        for v in move vals {
+            match v {
+                .Str(value) => {
+                    let _ = used.insert(value)
+                }
+                _ => {}
+            }
+        }
+    }
+    if !used.is_empty() {
+        let out = Vec.new<std.json.Value>()
+        while used.pop_first() is .Some(nm) {
+            out.push(ba_core.j_str(nm))
+        }
+        ba_core.j_set(mut root, "extensionsUsed", ba_core.j_arr(move out))
+    }
+}
+
+priv fn glbm_stage_write(
+    staged: std.sys.AtomicFile,
+    bytes: [u8],
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let res: Result<(), ba_core.Error> = try {
+        .Ok(std.sys.AtomicFile.write_all(staged, bytes)?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    res
+}
+
+priv fn glbm_copy_prefix(
+    staged: std.sys.AtomicFile,
+    path: str,
+    count: u64,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let open_res: Result<std.os.Fd, ba_core.Error> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    let fd = match open_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
+    let pos: u64 = 0u64
+    while pos < count {
+        let rem = count - pos
+        let want = if rem > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { rem }
+        chunk.clear()
+        let read_res: Result<u64, ba_core.Error> = try {
+            .Ok(std.sys.Fs.read_at(fd, pos, want, mut chunk)?)
+        } catch {
+            e => .Err(ba_core.from_io(e))
+        }
+        let got = match read_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if got == 0u64 {
+            return .Err(ba_core.err("inconsistent GLB buffer length"))
+        }
+        let wr = glbm_stage_write(staged, chunk.view_of())
+        match wr {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        pos = pos + got
+    }
+    .Ok(())
+}
+
+priv fn glbm_json_sorted(move v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+        let i: u64 = 0u64
+        while i < keys.len() && i < values.len() {
+            pairs.push((keys[i].clone(), glbm_json_sorted(values[i].clone())))
+            i = i + 1u64
+        }
+        pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        return ba_core.j_obj(move pairs)
+    }
+    if v is .List { items } {
+        let out = Vec.with_capacity<std.json.Value>(items.len())
+        let i: u64 = 0u64
+        while i < items.len() {
+            out.push(glbm_json_sorted(items[i].clone()))
+            i = i + 1u64
+        }
+        return ba_core.j_arr(move out)
+    }
+    v
+}
+
+pub fn Document.finish(
+    mut doc: Document,
+    mut root: std.json.Value,
+    path: str,
+    overwrite: bool,
+) -> Result<u64, ba_core.Error> needs { std.sys.Fs } {
+    if doc.size != 0u32 {
+        let buf_fields = Vec.new<(str, std.json.Value)>()
+        buf_fields.push(("byteLength", ba_core.j_u32(doc.size)))
+        let buffers = Vec.new<std.json.Value>()
+        buffers.push(ba_core.j_obj(move buf_fields))
+        ba_core.j_set(mut root, "buffers", ba_core.j_arr(move buffers))
+    }
+    let textures = std.mem.replace(mut doc.textures, Vec.new<std.json.Value>())
+    let samplers = std.mem.replace(mut doc.samplers, Vec.new<std.json.Value>())
+    let images = std.mem.replace(mut doc.images, Vec.new<std.json.Value>())
+    if textures.len() > 0u64 {
+        ba_core.j_set(mut root, "textures", ba_core.j_arr(move textures))
+    } else if images.len() > 0u64 {
+        let list = Vec.with_capacity<std.json.Value>(images.len())
+        let i: u64 = 0u64
+        while i < images.len() {
+            let tf = Vec.new<(str, std.json.Value)>()
+            tf.push(("source", ba_core.j_u64(i)))
+            list.push(ba_core.j_obj(move tf))
+            i = i + 1u64
+        }
+        ba_core.j_set(mut root, "textures", ba_core.j_arr(move list))
+    }
+    if samplers.len() > 0u64 {
+        ba_core.j_set(mut root, "samplers", ba_core.j_arr(move samplers))
+    }
+    let used_clone = doc.extensions_used.clone()
+    glbm_merge_extensions(mut root, mut used_clone)
+    let views = std.mem.replace(mut doc.views, Vec.new<std.json.Value>())
+    if views.len() > 0u64 {
+        ba_core.j_set(mut root, "bufferViews", ba_core.j_arr(move views))
+    }
+    let accessors = std.mem.replace(mut doc.accessors, Vec.new<std.json.Value>())
+    if accessors.len() > 0u64 {
+        ba_core.j_set(mut root, "accessors", ba_core.j_arr(move accessors))
+    }
+    let materials = std.mem.replace(mut doc.materials, Vec.new<std.json.Value>())
+    if materials.len() > 0u64 {
+        ba_core.j_set(mut root, "materials", ba_core.j_arr(move materials))
+    }
+    if images.len() > 0u64 {
+        ba_core.j_set(mut root, "images", ba_core.j_arr(move images))
+    }
+    let json_text = ba_core.j_encode(glbm_json_sorted(root.clone()))
+    let text = std.bytes.Bytes.new()
+    text.push_str(json_text)
+    while text.len() % 4u64 != 0u64 {
+        text.push_byte(32u8)
+    }
+    let text_len = text.len()
+    let size64 = doc.size.to_u64()
+    let tail = if size64 > 0u64 { 8u64 + size64 } else { 0u64 }
+    let header_opt = ba_core.checked_add_u64(20u64, text_len)
+    let .Some(header_len) = header_opt else {
+        return .Err(ba_core.err("GLB exceeds 4 GiB"))
+    }
+    let total_opt = ba_core.checked_add_u64(header_len, tail)
+    let .Some(total) = total_opt else {
+        return .Err(ba_core.err("GLB exceeds 4 GiB"))
+    }
+    if total > std.u32.MAX.to_u64() {
+        return .Err(ba_core.err("GLB exceeds 4 GiB"))
+    }
+    let bin_len_opt = ba_core.checked_add_u64(doc.spool_len, doc.bin.len())
+    let bin_len = match bin_len_opt {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("inconsistent GLB buffer length"))
+    }
+    if bin_len != size64 {
+        return .Err(ba_core.err("inconsistent GLB buffer length"))
+    }
+    let staged_res: Result<std.sys.AtomicFile, ba_core.Error> = try {
+        .Ok(std.sys.AtomicFile.create(path, 420u32)?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    let staged = match staged_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let head = std.bytes.Bytes.with_capacity(16u64)
+    head.push_bytes(b"glTF\x02\0\0\0")
+    head.push_u32_le(total.to_u32())
+    head.push_u32_le(text_len.to_u32())
+    head.push_bytes(b"JSON")
+    let head_wr = glbm_stage_write(staged, head.view_of())
+    match head_wr {
+        .Ok(()) => {}
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            return .Err(e)
+        }
+    }
+    let text_wr = glbm_stage_write(staged, text.view_of())
+    match text_wr {
+        .Ok(()) => {}
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            return .Err(e)
+        }
+    }
+    if size64 > 0u64 {
+        let bin_head = std.bytes.Bytes.with_capacity(8u64)
+        bin_head.push_u32_le(doc.size)
+        bin_head.push_bytes(b"BIN\0")
+        let bh_wr = glbm_stage_write(staged, bin_head.view_of())
+        match bh_wr {
+            .Ok(()) => {}
+            .Err(e) => {
+                std.sys.AtomicFile.abort(move staged)
+                return .Err(e)
+            }
+        }
+        if doc.spool_len > 0u64 {
+            let cp_res = glbm_copy_prefix(staged, doc.spool_path, doc.spool_len)
+            match cp_res {
+                .Ok(()) => {}
+                .Err(e) => {
+                    std.sys.AtomicFile.abort(move staged)
+                    return .Err(e)
+                }
+            }
+        }
+        if doc.bin.len() > 0u64 {
+            let b_wr = glbm_stage_write(staged, doc.bin.view_of())
+            match b_wr {
+                .Ok(()) => {}
+                .Err(e) => {
+                    std.sys.AtomicFile.abort(move staged)
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    if overwrite {
+        let c_res: Result<(), ba_core.Error> = try {
+            .Ok(std.sys.AtomicFile.commit(move staged)?)
+        } catch {
+            e => .Err(ba_core.from_io(e))
+        }
+        match c_res {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        let tmp_os = std.sys.AtomicFile.temp_path(staged)
+        let tgt_os = std.path.OsPath.from_str(path)
+        let l_res: Result<(), ba_core.Error> = try {
+            .Ok(std.sys.Fs.link_os(tmp_os, tgt_os)?)
+        } catch {
+            e => .Err(ba_core.from_io(e))
+        }
+        match l_res {
+            .Ok(()) => {
+                std.sys.AtomicFile.abort(move staged)
+            }
+            .Err(e) => {
+                std.sys.AtomicFile.abort(move staged)
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(total)
+}
+
+priv fn glbm_bin_cleanup(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Atomically publish the current evaluated frame. A failed export never
+/// truncates an existing destination. No authoring document is required.
+pub fn write(
+    scene: ba_scene_graph.Scene,
+    path: str,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let stats: Option<Stats> = .None
+    let notes = std.BTreeMap.new<ba_core.OrdId16, MaterialNote>()
+    let entities = std.BTreeMap.new<ba_core.OrdId16, EntityNote>()
+    let options = ExportOptions.default()
+    let _ = glbm_publish(
+        scene, path, true, move stats, move notes, move entities, move options,
+    )?
+    .Ok(())
+}
+
+/// Export with geometric QA for the native export.glb command.
+pub fn export(
+    scene: ba_scene_graph.Scene,
+    path: str,
+    overwrite: bool,
+) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let notes = std.BTreeMap.new<ba_core.OrdId16, MaterialNote>()
+    export_noted(scene, path, overwrite, move notes)
+}
+
+/// [`export`], with what the authored document adds to the frame's materials.
+pub fn export_noted(
+    scene: ba_scene_graph.Scene,
+    path: str,
+    overwrite: bool,
+    move notes: std.BTreeMap<ba_core.OrdId16, MaterialNote>,
+) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let entities = std.BTreeMap.new<ba_core.OrdId16, EntityNote>()
+    let options = ExportOptions.default()
+    export_with(
+        scene, path, overwrite, move notes, move entities, move options,
+    )
+}
+
+/// [`export_noted`] with per-entity attributes, extras and export options.
+pub fn export_with(
+    scene: ba_scene_graph.Scene,
+    path: str,
+    overwrite: bool,
+    move notes: std.BTreeMap<ba_core.OrdId16, MaterialNote>,
+    move entities: std.BTreeMap<ba_core.OrdId16, EntityNote>,
+    move options: ExportOptions,
+) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let stats: Option<Stats> = .Some(Stats {})
+    glbm_publish(
+        scene, path, overwrite, move stats, move notes, move entities, move options,
+    )
+}
+
+priv fn glbm_publish(
+    scene: ba_scene_graph.Scene,
+    path: str,
+    overwrite: bool,
+    move stats: Option<Stats>,
+    move notes: std.BTreeMap<ba_core.OrdId16, MaterialNote>,
+    move entities: std.BTreeMap<ba_core.OrdId16, EntityNote>,
+    move options: ExportOptions,
+) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let parent_opt = ba_core.path_parent(path)
+    let dir = match parent_opt {
+        .Some(p) => {
+            if p.len() == 0u64 { "." } else { p }
+        }
+        .None => "."
+    }
+    ba_core.fs_mkdir_all(dir)?
+    let seed = std.sys.Fs.temp_seed("glb-bin")
+    let pid = seed.0
+    let attempt = seed.1
+    let spool_path: str = ""
+    let spool_ready = false
+    while !spool_ready {
+        let candidate = std.os.temp_name(dir, "glb-bin", pid, attempt)
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(
+                candidate, std.sys.OpenHow.ReadWriteCreateNew,
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        match open_res {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                spool_path = candidate
+                spool_ready = true
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.Exists {
+                    attempt = std.u64.wrapping_add(attempt, 1u64)
+                } else {
+                    return .Err(ba_core.from_io(e))
+                }
+            }
+        }
+    }
+    defer glbm_bin_cleanup(spool_path)
+    let doc = Document {
+        bin: Vec.new<u8>(),
+        spool_path: spool_path.clone(),
+        spool_len: 0u64,
+        size: 0u32,
+        stats: move stats,
+        views: Vec.new<std.json.Value>(),
+        accessors: Vec.new<std.json.Value>(),
+        materials: Vec.new<std.json.Value>(),
+        bindings: std.BTreeMap.new<(ba_core.OrdId16, bool), u64>(),
+        images: Vec.new<std.json.Value>(),
+        image_ids: Map.new<ba_scene_graph.HashKey32, u64>(),
+        textures: Vec.new<std.json.Value>(),
+        texture_ids: std.BTreeMap.new<(u64, u64), u64>(),
+        samplers: Vec.new<std.json.Value>(),
+        sampler_ids: std.BTreeMap.new<SamplerNote, u64>(),
+        assets: Option<Map<ba_scene_graph.HashKey32, [u8; 16]>>.None,
+        notes: move notes,
+        entities: move entities,
+        options: move options,
+        extensions_used: std.BTreeSet.new<str>(),
+    }
+    let asset_fields = Vec.new<(str, std.json.Value)>()
+    asset_fields.push(("version", ba_core.j_str("2.0")))
+    asset_fields.push(("generator", ba_core.j_str("ba-core")))
+    let asset = ba_core.j_obj(move asset_fields)
+    if doc.options.copyright is .Some(cp) {
+        if cp.len() > 0u64 {
+            ba_core.j_set(mut asset, "copyright", ba_core.j_str(cp))
+        }
+    }
+    let scene0 = ba_core.j_obj_empty()
+    if doc.options.scene_extras is .Some(extras) {
+        ba_core.j_set(mut scene0, "extras", extras.clone())
+    }
+    let scenes = Vec.new<std.json.Value>()
+    scenes.push(scene0)
+    let root_fields = Vec.new<(str, std.json.Value)>()
+    root_fields.push(("asset", asset))
+    root_fields.push(("scene", ba_core.j_u32(0u32)))
+    root_fields.push(("scenes", ba_core.j_arr(move scenes)))
+    let root = ba_core.j_obj(move root_fields)
+    let meshes = Vec.new<std.json.Value>()
+    let nodes = Vec.new<std.json.Value>()
+    let ent_keys = scene.entities.keys_view()
+    let ent_ids = Vec.with_capacity<[u8; 16]>(ent_keys.len())
+    let eki: u64 = 0u64
+    while eki < ent_keys.len() {
+        ent_ids.push(ba_core.key_id(ent_keys[eki]))
+        eki = eki + 1u64
+    }
+    ba_scene_graph.slb_sort_ids(mut ent_ids)
+    let ei: u64 = 0u64
+    while ei < ent_ids.len() {
+        let eid = ent_ids[ei]
+        ei = ei + 1u64
+        let entity_opt = scene.entities.get_cloned(ba_core.id_key(eid))
+        let .Some(entity) = entity_opt else {
+            continue
+        }
+        if ba_scene_graph.id_eq(entity.geometry, [0u8; 16]) || !exportable(entity) {
+            continue
+        }
+        let mesh_opt = scene.meshes.get_view(ba_core.id_key(entity.geometry))
+        let .Some(mesh) = mesh_opt else {
+            return .Err(ba_core.err("missing entity mesh"))
+        }
+        if mesh.indices.len() == 0u64 {
+            continue
+        }
+        let node = ba_core.j_obj_empty()
+        ba_core.j_set(mut node, "mesh", ba_core.j_u64(meshes.len()))
+        let nm_opt = name(scene, entity)?
+        if nm_opt is .Some(nm) {
+            ba_core.j_set(mut node, "name", ba_core.j_str(nm))
+        }
+        let note_opt = doc.entities.get_cloned(ba_core.OrdId16.from_id(entity.id))
+        if note_opt is .Some(note) {
+            if note.node_extras is .Some(extras) {
+                ba_core.j_set(mut node, "extras", extras.clone())
+            }
+        }
+        let mesh_val = doc.mesh(scene, entity, mesh)?
+        meshes.push(mesh_val)
+        nodes.push(node)
+    }
+    if !meshes.is_empty() {
+        ba_core.j_set(mut root, "meshes", ba_core.j_arr(move meshes))
+    }
+    append_with(scene, mut root, mut nodes, doc.options, doc.entities)?
+    if !nodes.is_empty() {
+        let scenes_opt = ba_core.j_get(root, "scenes")
+        let .Some(scenes_val) = scenes_opt else {
+            return .Err(ba_core.err("missing GLB scenes"))
+        }
+        let scene0_opt = ba_core.j_at(scenes_val, 0u64)
+        let scene_val0 = match scene0_opt {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("missing GLB scene"))
+        }
+        let scene_val = scene_val0
+        let node_ids = Vec.with_capacity<std.json.Value>(nodes.len())
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            node_ids.push(ba_core.j_u64(ni))
+            ni = ni + 1u64
+        }
+        ba_core.j_set(mut scene_val, "nodes", ba_core.j_arr(move node_ids))
+        let scene_list = Vec.new<std.json.Value>()
+        scene_list.push(scene_val)
+        ba_core.j_set(mut root, "scenes", ba_core.j_arr(move scene_list))
+        ba_core.j_set(mut root, "nodes", ba_core.j_arr(move nodes))
+    }
+    let used_clone2 = doc.extensions_used.clone()
+    glbm_merge_extensions(mut root, mut used_clone2)
+    let stats_taken: Option<Stats> = std.Option.take(mut doc.stats)
+    let len = doc.finish(mut root, path, overwrite)?
+    let report = match stats_taken {
+        .Some(st) => st.report(path, len)
+        .None => ba_core.j_null()
+    }
+    .Ok(report)
+}

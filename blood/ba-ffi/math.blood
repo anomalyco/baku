@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood 3D vector, quaternion, 4x4 matrix (column-major, matching glam/Blender),
+// transform, and AABB math for ba_ffi.
+namespace ba_ffi
+
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.zero() -> Vec3 { Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 } }
+pub fn Vec3.one() -> Vec3 { Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 } }
+pub fn Vec3.unit_x() -> Vec3 { Vec3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 } }
+pub fn Vec3.unit_y() -> Vec3 { Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 } }
+pub fn Vec3.unit_z() -> Vec3 { Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 } }
+pub fn Vec3.from_arr(a: [f32; 3]) -> Vec3 { Vec3 { x: a[0u64], y: a[1u64], z: a[2u64] } }
+pub fn Vec3.to_arr(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.mul(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn Vec3.neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+pub fn Vec3.len_sq(a: Vec3) -> f32 { a.x * a.x + a.y * a.y + a.z * a.z }
+pub fn Vec3.length(a: Vec3) -> f32 { std.f32.sqrt(a.len_sq()) }
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+}
+pub fn Vec3.try_normalize(a: Vec3) -> Option<Vec3> {
+    let l2 = a.len_sq()
+    if !std.f32.is_finite(l2) || l2 <= 1e-24f32 { return .None }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    .Some(a.scale(inv))
+}
+pub fn Vec3.normalize_or(a: Vec3, fb: Vec3) -> Vec3 {
+    a.try_normalize() ?? fb
+}
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y), z: std.f32.min(a.z, b.z) }
+}
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y), z: std.f32.max(a.z, b.z) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub fn Quat.identity() -> Quat { Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 } }
+pub fn Quat.from_xyzw(a: [f32; 4]) -> Quat { Quat { x: a[0u64], y: a[1u64], z: a[2u64], w: a[3u64] } }
+pub fn Quat.to_xyzw(q: Quat) -> [f32; 4] { [q.x, q.y, q.z, q.w] }
+pub fn Quat.is_finite(q: Quat) -> bool {
+    std.f32.is_finite(q.x) && std.f32.is_finite(q.y) && std.f32.is_finite(q.z) && std.f32.is_finite(q.w)
+}
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let l2 = q.dot(q)
+    if !std.f32.is_finite(l2) || l2 <= 1e-24f32 { return Quat.identity() }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+pub fn Quat.conjugate(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+pub fn Quat.rotate(q: Quat, v: Vec3) -> Vec3 {
+    let u = Vec3.new(q.x, q.y, q.z)
+    let t = u.cross(v).scale(2.0f32)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let a = axis.normalize_or(Vec3.unit_z())
+    let (s, c) = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: a.x * s, y: a.y * s, z: a.z * s, w: c }
+}
+/// Intrinsic XYZ / extrinsic ZYX Euler (matches Blender `'XYZ'` rotation_euler: Rz * Ry * Rx).
+pub fn Quat.from_euler_xyz(rx: f32, ry: f32, rz: f32) -> Quat {
+    let qx = Quat.from_axis_angle(Vec3.unit_x(), rx)
+    let qy = Quat.from_axis_angle(Vec3.unit_y(), ry)
+    let qz = Quat.from_axis_angle(Vec3.unit_z(), rz)
+    qz.mul(qy).mul(qx).normalize()
+}
+pub fn Quat.to_euler_xyz(q: Quat) -> [f32; 3] {
+    let n = q.normalize()
+    let sinr_cosp = 2.0f32 * (n.w * n.x + n.y * n.z)
+    let cosr_cosp = 1.0f32 - 2.0f32 * (n.x * n.x + n.y * n.y)
+    let rx = std.f32.atan2(sinr_cosp, cosr_cosp)
+    let sinp = 2.0f32 * (n.w * n.y - n.z * n.x)
+    let ry = std.f32.asin(std.f32.clamp(sinp, -1.0f32, 1.0f32))
+    let siny_cosp = 2.0f32 * (n.w * n.z + n.x * n.y)
+    let cosy_cosp = 1.0f32 - 2.0f32 * (n.y * n.y + n.z * n.z)
+    let rz = std.f32.atan2(siny_cosp, cosy_cosp)
+    [rx, ry, rz]
+}
+pub fn Quat.from_rotation_arc(from_v: Vec3, to_v: Vec3) -> Quat {
+    let a = from_v.normalize_or(Vec3.unit_z())
+    let b = to_v.normalize_or(Vec3.unit_z())
+    let d = a.dot(b)
+    if d > 0.999999f32 { return Quat.identity() }
+    if d < -0.999999f32 {
+        let ortho = if std.f32.abs(a.x) < 0.9f32 { Vec3.unit_x() } else { Vec3.unit_y() }
+        let axis = a.cross(ortho).normalize_or(Vec3.unit_z())
+        return Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0f32 }
+    }
+    let c = a.cross(b)
+    Quat { x: c.x, y: c.y, z: c.z, w: 1.0f32 + d }.normalize()
+}
+pub fn Quat.slerp(a: Quat, b_in: Quat, t: f32) -> Quat {
+    let qa = a.normalize()
+    let qb = b_in.normalize()
+    let d = qa.dot(qb)
+    if d < 0.0f32 {
+        qb = Quat { x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+        d = -d
+    }
+    if d > 0.9995f32 {
+        return Quat {
+            x: qa.x + (qb.x - qa.x) * t,
+            y: qa.y + (qb.y - qa.y) * t,
+            z: qa.z + (qb.z - qa.z) * t,
+            w: qa.w + (qb.w - qa.w) * t,
+        }.normalize()
+    }
+    let theta = std.f32.acos(std.f32.clamp(d, -1.0f32, 1.0f32))
+    let sin_t = std.f32.sin(theta)
+    let wa = std.f32.sin((1.0f32 - t) * theta) / sin_t
+    let wb = std.f32.sin(t * theta) / sin_t
+    Quat {
+        x: qa.x * wa + qb.x * wb,
+        y: qa.y * wa + qb.y * wb,
+        z: qa.z * wa + qb.z * wb,
+        w: qa.w * wa + qb.w * wb,
+    }.normalize()
+}
+
+/// Column-major 4x4 matrix (`m[col * 4 + row]`, 64 bytes -> Copy).
+@derive(Copy, Eq, Show)
+pub struct Mat4 {
+    pub m: [f32; 16]
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ],
+    }
+}
+
+pub fn Mat4.from_cols(c0: [f32; 4], c1: [f32; 4], c2: [f32; 4], c3: [f32; 4]) -> Mat4 {
+    Mat4 {
+        m: [
+            c0[0u64], c0[1u64], c0[2u64], c0[3u64],
+            c1[0u64], c1[1u64], c1[2u64], c1[3u64],
+            c2[0u64], c2[1u64], c2[2u64], c2[3u64],
+            c3[0u64], c3[1u64], c3[2u64], c3[3u64],
+        ],
+    }
+}
+
+pub fn Mat4.from_trs(loc: [f32; 3], rot_euler: [f32; 3], scale: [f32; 3]) -> Mat4 {
+    let q = Quat.from_euler_xyz(rot_euler[0u64], rot_euler[1u64], rot_euler[2u64])
+    Mat4.from_tqs(loc, q, scale)
+}
+
+pub fn Mat4.from_tqs(loc: [f32; 3], q_in: Quat, scale: [f32; 3]) -> Mat4 {
+    let q = q_in.normalize()
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+    let sx = scale[0u64]
+    let sy = scale[1u64]
+    let sz = scale[2u64]
+    Mat4 {
+        m: [
+            (1.0f32 - 2.0f32 * (yy + zz)) * sx, (2.0f32 * (xy + wz)) * sx, (2.0f32 * (xz - wy)) * sx, 0.0f32,
+            (2.0f32 * (xy - wz)) * sy, (1.0f32 - 2.0f32 * (xx + zz)) * sy, (2.0f32 * (yz + wx)) * sy, 0.0f32,
+            (2.0f32 * (xz + wy)) * sz, (2.0f32 * (yz - wx)) * sz, (1.0f32 - 2.0f32 * (xx + yy)) * sz, 0.0f32,
+            loc[0u64], loc[1u64], loc[2u64], 1.0f32,
+        ],
+    }
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    for c in 0u64..4u64 {
+        for r in 0u64..4u64 {
+            let s = a.m[r] * b.m[c * 4u64]
+                + a.m[4u64 + r] * b.m[c * 4u64 + 1u64]
+                + a.m[8u64 + r] * b.m[c * 4u64 + 2u64]
+                + a.m[12u64 + r] * b.m[c * 4u64 + 3u64]
+            out[c * 4u64 + r] = s
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.transform_point(a: Mat4, p: Vec3) -> Vec3 {
+    let x = a.m[0u64] * p.x + a.m[4u64] * p.y + a.m[8u64] * p.z + a.m[12u64]
+    let y = a.m[1u64] * p.x + a.m[5u64] * p.y + a.m[9u64] * p.z + a.m[13u64]
+    let z = a.m[2u64] * p.x + a.m[6u64] * p.y + a.m[10u64] * p.z + a.m[14u64]
+    let w = a.m[3u64] * p.x + a.m[7u64] * p.y + a.m[11u64] * p.z + a.m[15u64]
+    if std.f32.abs(w) > 1e-12f32 && w != 1.0f32 {
+        Vec3.new(x / w, y / w, z / w)
+    } else {
+        Vec3.new(x, y, z)
+    }
+}
+
+pub fn Mat4.transform_vec(a: Mat4, v: Vec3) -> Vec3 {
+    Vec3.new(
+        a.m[0u64] * v.x + a.m[4u64] * v.y + a.m[8u64] * v.z,
+        a.m[1u64] * v.x + a.m[5u64] * v.y + a.m[9u64] * v.z,
+        a.m[2u64] * v.x + a.m[6u64] * v.y + a.m[10u64] * v.z,
+    )
+}
+
+/// Convert column-major `Mat4` to row-major 3x4 affine `[f32; 12]` (BSG1 / BAINST01).
+pub fn Mat4.to_affine_3x4(a: Mat4) -> [f32; 12] {
+    [
+        a.m[0u64], a.m[4u64], a.m[8u64], a.m[12u64],
+        a.m[1u64], a.m[5u64], a.m[9u64], a.m[13u64],
+        a.m[2u64], a.m[6u64], a.m[10u64], a.m[14u64],
+    ]
+}
+
+/// Invert a rigid/affine 4x4 matrix (returns `None` when singular).
+pub fn Mat4.inverse_affine(a: Mat4) -> Option<Mat4> {
+    let a00 = a.m[0u64]
+    let a10 = a.m[1u64]
+    let a20 = a.m[2u64]
+    let a01 = a.m[4u64]
+    let a11 = a.m[5u64]
+    let a21 = a.m[6u64]
+    let a02 = a.m[8u64]
+    let a12 = a.m[9u64]
+    let a22 = a.m[10u64]
+    let c00 = a11 * a22 - a12 * a21
+    let c01 = -(a10 * a22 - a12 * a20)
+    let c02 = a10 * a21 - a11 * a20
+    let det = a00 * c00 + a01 * c01 + a02 * c02
+    if !std.f32.is_finite(det) || std.f32.abs(det) <= 1e-20f32 {
+        return .None
+    }
+    let inv = 1.0f32 / det
+    let i00 = c00 * inv
+    let i01 = -(a01 * a22 - a02 * a21) * inv
+    let i02 = (a01 * a12 - a02 * a11) * inv
+    let i10 = c01 * inv
+    let i11 = (a00 * a22 - a02 * a20) * inv
+    let i12 = -(a00 * a12 - a02 * a10) * inv
+    let i20 = c02 * inv
+    let i21 = -(a00 * a21 - a01 * a20) * inv
+    let i22 = (a00 * a11 - a01 * a10) * inv
+    let tx = a.m[12u64]
+    let ty = a.m[13u64]
+    let tz = a.m[14u64]
+    let itx = -(i00 * tx + i01 * ty + i02 * tz)
+    let ity = -(i10 * tx + i11 * ty + i12 * tz)
+    let itz = -(i20 * tx + i21 * ty + i22 * tz)
+    .Some(Mat4 {
+        m: [
+            i00, i10, i20, 0.0f32,
+            i01, i11, i21, 0.0f32,
+            i02, i12, i22, 0.0f32,
+            itx, ity, itz, 1.0f32,
+        ],
+    })
+}
+
+pub fn Mat4.to_quat(a: Mat4) -> Quat {
+    let m00 = a.m[0u64]
+    let m10 = a.m[1u64]
+    let m20 = a.m[2u64]
+    let m01 = a.m[4u64]
+    let m11 = a.m[5u64]
+    let m21 = a.m[6u64]
+    let m02 = a.m[8u64]
+    let m12 = a.m[9u64]
+    let m22 = a.m[10u64]
+    let sx = std.f32.sqrt(m00 * m00 + m10 * m10 + m20 * m20)
+    let sy = std.f32.sqrt(m01 * m01 + m11 * m11 + m21 * m21)
+    let sz = std.f32.sqrt(m02 * m02 + m12 * m12 + m22 * m22)
+    if sx <= 1e-12f32 || sy <= 1e-12f32 || sz <= 1e-12f32 { return Quat.identity() }
+    let r00 = m00 / sx
+    let r10 = m10 / sx
+    let r20 = m20 / sx
+    let r01 = m01 / sy
+    let r11 = m11 / sy
+    let r21 = m21 / sy
+    let r02 = m02 / sz
+    let r12 = m12 / sz
+    let r22 = m22 / sz
+    let trace = r00 + r11 + r22
+    if trace > 0.0f32 {
+        let s = std.f32.sqrt(trace + 1.0f32) * 2.0f32
+        Quat { x: (r21 - r12) / s, y: (r02 - r20) / s, z: (r10 - r01) / s, w: 0.25f32 * s }.normalize()
+    } else if r00 > r11 && r00 > r22 {
+        let s = std.f32.sqrt(1.0f32 + r00 - r11 - r22) * 2.0f32
+        Quat { x: 0.25f32 * s, y: (r01 + r10) / s, z: (r02 + r20) / s, w: (r21 - r12) / s }.normalize()
+    } else if r11 > r22 {
+        let s = std.f32.sqrt(1.0f32 + r11 - r00 - r22) * 2.0f32
+        Quat { x: (r01 + r10) / s, y: 0.25f32 * s, z: (r12 + r21) / s, w: (r02 - r20) / s }.normalize()
+    } else {
+        let s = std.f32.sqrt(1.0f32 + r22 - r00 - r11) * 2.0f32
+        Quat { x: (r02 + r20) / s, y: (r12 + r21) / s, z: 0.25f32 * s, w: (r10 - r01) / s }.normalize()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub location: [f32; 3]
+    pub rotation: [f32; 3]
+    pub scale: [f32; 3]
+}
+
+pub fn Transform.identity() -> Transform {
+    Transform {
+        location: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+pub fn Transform.to_mat4(t: Transform) -> Mat4 {
+    Mat4.from_trs(t.location, t.rotation, t.scale)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+    pub valid: bool
+}
+
+pub fn Aabb.empty() -> Aabb {
+    Aabb { min: Vec3.zero(), max: Vec3.zero(), valid: false }
+}
+
+pub fn Aabb.include(mut b: Aabb, p: Vec3) {
+    if !b.valid {
+        b.min = p
+        b.max = p
+        b.valid = true
+    } else {
+        b.min = b.min.min(p)
+        b.max = b.max.max(p)
+    }
+}
+
+pub fn Aabb.merge(mut b: Aabb, other: Aabb) {
+    if !other.valid { return }
+    b.include(other.min)
+    b.include(other.max)
+}
+
+pub fn Aabb.to_ba(b: Aabb) -> BaBounds {
+    if !b.valid { return BaBounds.zero() }
+    BaBounds { min: b.min.to_arr(), max: b.max.to_arr() }
+}
+
+/// Signed AABB gap (positive = separated, negative = overlapping depth).
+pub fn Aabb.signed_gap(a: Aabb, b: Aabb) -> f32 {
+    if !a.valid || !b.valid { return 0.0f32 }
+    let dx = std.f32.max(a.min.x - b.max.x, b.min.x - a.max.x)
+    let dy = std.f32.max(a.min.y - b.max.y, b.min.y - a.max.y)
+    let dz = std.f32.max(a.min.z - b.max.z, b.min.z - a.max.z)
+    if dx > 0.0f32 || dy > 0.0f32 || dz > 0.0f32 {
+        let ox = std.f32.max(dx, 0.0f32)
+        let oy = std.f32.max(dy, 0.0f32)
+        let oz = std.f32.max(dz, 0.0f32)
+        std.f32.sqrt(ox * ox + oy * oy + oz * oz)
+    } else {
+        std.f32.max(dx, std.f32.max(dy, dz))
+    }
+}
+
+/// sRGB u8 -> linear f32 (exact IEC 61966-2-1).
+pub fn srgb_to_linear_u8(c: u8) -> f32 {
+    let x = c.to_f32() / 255.0f32
+    if x <= 0.04045f32 {
+        x / 12.92f32
+    } else {
+        std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+/// Linear f32 -> sRGB u8 (exact IEC 61966-2-1).
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
+    let x = std.f32.clamp(v, 0.0f32, 1.0f32)
+    let s = if x <= 0.0031308f32 {
+        x * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32
+    }
+    std.f32.round(std.f32.clamp(s, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+}

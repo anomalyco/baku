@@ -1,0 +1,155 @@
+namespace ba_imaging
+
+// Pixel differences between two 8-bit renders of the same state, and how far
+// they may differ.
+
+/// How far two 8-bit renders of the same state may differ.
+@derive(Copy, Eq, Show)
+pub struct PixelTolerance {
+    /// Largest allowed per-channel difference (0..255).
+    pub max: u8
+    /// Largest allowed share of pixels differing by more than 1/255 on some
+    /// channel, in percent.
+    pub pct_gt1: f64
+}
+
+/// Bit for bit: Cycles CPU, Workbench, and any two renders from one process.
+pub const PixelTolerance.EXACT: PixelTolerance = PixelTolerance { max: 0u8, pct_gt1: 0.0f64 }
+
+/// Frames of one state rendered by different processes, where the engine is
+/// not bit-exact across them: seven fresh stock renders of one multi-light
+/// file differed by up to 10/255, with at most 0.19% of pixels off by more
+/// than 1/255; this bound leaves headroom and still fails a visible change.
+pub const PixelTolerance.CROSS_PROCESS: PixelTolerance = PixelTolerance { max: 12u8, pct_gt1: 0.5f64 }
+
+/// Whether diff is within this tolerance.
+pub fn PixelTolerance.allows(t: PixelTolerance, diff: PixelDiff) -> bool {
+    diff.max <= t.max && diff.pct_gt1 <= t.pct_gt1
+}
+
+/// Serialize `PixelTolerance` matching Rust `serde` field order (`max`, `pct_gt1`).
+pub fn PixelTolerance.to_json(t: PixelTolerance) -> std.json.Value {
+    let o = std.json.object()
+    o.push("max", std.json.Value.from_u64(t.max.to_u64()))
+    o.push("pct_gt1", cmp_json_f64(t.pct_gt1))
+    o.finish()
+}
+
+priv fn cmp_json_f64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) {
+        return std.json.Value.Null
+    }
+    std.json.Value.Number { value: std.json.Number { text: serde_f64_str(v) } }
+}
+
+priv fn cmp_json_rgba(px: [u8; 4]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(std.json.Value.from_u64(px[0].to_u64()))
+    b.push(std.json.Value.from_u64(px[1].to_u64()))
+    b.push(std.json.Value.from_u64(px[2].to_u64()))
+    b.push(std.json.Value.from_u64(px[3].to_u64()))
+    std.json.Value.List { items: b }
+}
+
+/// The difference between two equally sized RGBA8 images.
+@derive(Copy, Eq)
+pub struct PixelDiff {
+    /// Largest per-channel difference.
+    pub max: u8
+    /// Share of pixels differing by more than 1/255 on some channel, in percent.
+    pub pct_gt1: f64
+    /// First differing pixel: x, y, RGBA in a, RGBA in b.
+    pub first: Option<(u32, u32, [u8; 4], [u8; 4])>
+}
+
+/// Serialize `PixelDiff` matching Rust `serde` field order (`max`, `pct_gt1`, `first`).
+pub fn PixelDiff.to_json(d: PixelDiff) -> std.json.Value {
+    let o = std.json.object()
+    o.push("max", std.json.Value.from_u64(d.max.to_u64()))
+    o.push("pct_gt1", cmp_json_f64(d.pct_gt1))
+    let first_val = if d.first is .Some(t) {
+        let b = std.buf.new<std.json.Value>()
+        b.push(std.json.Value.from_u64(t.0.to_u64()))
+        b.push(std.json.Value.from_u64(t.1.to_u64()))
+        b.push(cmp_json_rgba(t.2))
+        b.push(cmp_json_rgba(t.3))
+        std.json.Value.List { items: b }
+    } else {
+        std.json.Value.Null
+    }
+    o.push("first", first_val)
+    o.finish()
+}
+
+impl std.Show for PixelDiff {
+    fn show(x: PixelDiff, mut s: str) {
+        s.push("PixelDiff { max: ${x.max}, pct_gt1: ${x.pct_gt1}, first: ")
+        cmp_show_first(x.first, mut s)
+        s.push(" }")
+    }
+}
+
+priv fn cmp_show_rgba(a: [u8; 4], mut s: str) {
+    s.push("[${a[0]}, ${a[1]}, ${a[2]}, ${a[3]}]")
+}
+
+priv fn cmp_show_first(v: Option<(u32, u32, [u8; 4], [u8; 4])>, mut s: str) {
+    if v is .Some(t) {
+        let x = t.0
+        let y = t.1
+        let pa = t.2
+        let pb = t.3
+        s.push("Some((")
+        s.push("${x}, ${y}, ")
+        cmp_show_rgba(pa, mut s)
+        s.push(", ")
+        cmp_show_rgba(pb, mut s)
+        s.push("))")
+    } else {
+        s.push("None")
+    }
+}
+
+/// Per-pixel difference of two RGBA8 buffers of the same size, width pixels
+/// wide; alpha is compared only when alpha.
+pub fn diff_rgba8(a: [u8], b: [u8], width: u32, alpha: bool) -> PixelDiff fails { Error } {
+    if a.len() != b.len() {
+        fail err("images differ in size")
+    }
+    let ch: u64 = if alpha { 4u64 } else { 3u64 }
+    let max: u8 = 0u8
+    let gt1: u64 = 0u64
+    let first: Option<(u32, u32, [u8; 4], [u8; 4])> = .None
+    let chunks = a.len() / 4u64
+    let wdiv: u32 = if width == 0u32 { 1u32 } else { width }
+    let i: u64 = 0u64
+    while i < chunks {
+        let base = i * 4u64
+        let p = [a[base], a[base + 1u64], a[base + 2u64], a[base + 3u64]]
+        let q = [b[base], b[base + 1u64], b[base + 2u64], b[base + 3u64]]
+        let m: u8 = 0u8
+        let c: u64 = 0u64
+        while c < ch {
+            let d: u8 = if p[c] >= q[c] { p[c] - q[c] } else { q[c] - p[c] }
+            if d > m {
+                m = d
+            }
+            c += 1u64
+        }
+        if m > 0u8 && first is .None {
+            let x = i.to_u32() % wdiv
+            let y = i.to_u32() / wdiv
+            first = .Some((x, y, p, q))
+        }
+        if m > max {
+            max = m
+        }
+        if m > 1u8 {
+            gt1 += 1u64
+        }
+        i += 1u64
+    }
+    let denom: u64 = if chunks > 0u64 { chunks } else { 1u64 }
+    let pct = gt1.to_f64() * 100.0f64 / denom.to_f64()
+    PixelDiff { max: max, pct_gt1: pct, first: first }
+}

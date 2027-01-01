@@ -1,0 +1,416 @@
+/// Shared data model for `ba.csg`: `f64` geometry, watertight manifold `Mesh`,
+/// boolean operations, errors, and corefinement results.
+namespace ba_core.csg
+
+/// A 64-bit 2D vector and point used for projections and polygon work.
+@repr(C)
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+@inline
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+
+@inline
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+
+@inline
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+@inline
+pub fn Vec2.scale(a: Vec2, s: f64) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+
+@inline
+pub fn Vec2.neg(a: Vec2) -> Vec2 { Vec2 { x: -a.x, y: -a.y } }
+
+@inline
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 { a.x * b.x + a.y * b.y }
+
+/// Signed 2D cross product `a.x * b.y - a.y * b.x`; positive when `b` is counter-clockwise from `a`.
+@inline
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f64 { a.x * b.y - a.y * b.x }
+
+@inline
+pub fn Vec2.length_sq(a: Vec2) -> f64 { a.x * a.x + a.y * a.y }
+
+@inline
+pub fn Vec2.length(a: Vec2) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
+
+@inline
+pub fn Vec2.distance(a: Vec2, b: Vec2) -> f64 { a.sub(b).length() }
+
+@inline
+pub fn Vec2.is_finite(a: Vec2) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) }
+
+/// A 64-bit 3D vector and point.
+@repr(C)
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const Vec3.ONE: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+pub const Vec3.X: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+pub const Vec3.Y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const Vec3.Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+pub const Vec3.NEG_X: Vec3 = Vec3 { x: -1.0, y: 0.0, z: 0.0 }
+pub const Vec3.NEG_Y: Vec3 = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+pub const Vec3.NEG_Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+
+@inline
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+
+@inline
+pub fn Vec3.splat(v: f64) -> Vec3 { Vec3 { x: v, y: v, z: v } }
+
+@inline
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@inline
+pub fn Vec3.neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline
+pub fn Vec3.length_sq(a: Vec3) -> f64 { a.x * a.x + a.y * a.y + a.z * a.z }
+
+@inline
+pub fn Vec3.length(a: Vec3) -> f64 { (a.x * a.x + a.y * a.y + a.z * a.z).sqrt() }
+
+@inline
+pub fn Vec3.distance_sq(a: Vec3, b: Vec3) -> f64 { a.sub(b).length_sq() }
+
+@inline
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f64 { a.sub(b).length() }
+
+@inline
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+@inline
+pub fn Vec3.abs(a: Vec3) -> Vec3 { Vec3 { x: a.x.abs(), y: a.y.abs(), z: a.z.abs() } }
+
+@inline
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y), z: std.f64.min(a.z, b.z) }
+}
+
+@inline
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y), z: std.f64.max(a.z, b.z) }
+}
+
+/// Component by axis index: 0 is `x`, 1 is `y`, 2 is `z`; any other index yields `0.0`.
+@inline
+pub fn Vec3.component(a: Vec3, axis: u64) -> f64 {
+    if axis == 0u64 { a.x } else if axis == 1u64 { a.y } else if axis == 2u64 { a.z } else { 0.0 }
+}
+
+/// Copy of `a` with axis `axis` (`0 = x`, `1 = y`, `2 = z`) replaced by `value`.
+@inline
+pub fn Vec3.with_component(a: Vec3, axis: u64, value: f64) -> Vec3 {
+    if axis == 0u64 { Vec3 { x: value, y: a.y, z: a.z } } else if axis == 1u64 { Vec3 { x: a.x, y: value, z: a.z } } else if axis == 2u64 { Vec3 { x: a.x, y: a.y, z: value } } else { a }
+}
+
+@inline
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+/// Unit vector along `a`, scaled by its largest component to avoid overflow and underflow.
+/// Returns `.None` for zero or any non-finite component.
+pub fn Vec3.try_normalize(a: Vec3) -> Option<Vec3> {
+    if !a.is_finite() { return .None }
+    let m = std.f64.max(std.f64.max(a.x.abs(), a.y.abs()), a.z.abs())
+    if m == 0.0 { return .None }
+    let x = a.x / m
+    let y = a.y / m
+    let z = a.z / m
+    let d = (x * x + y * y + z * z).sqrt()
+    .Some(Vec3 { x: x / d, y: y / d, z: z / d })
+}
+
+@inline
+pub fn Vec3.normalize_or_zero(a: Vec3) -> Vec3 { a.try_normalize() ?? Vec3.ZERO }
+
+/// Row-major 3x3 `f64` linear map acting on column vectors: `x`, `y`, `z` are the rows.
+@repr(C)
+pub struct Mat3 {
+    pub x: [f64; 3] = [0.0, 0.0, 0.0]
+    pub y: [f64; 3] = [0.0, 0.0, 0.0]
+    pub z: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+@inline
+pub fn Mat3.new(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Mat3 { Mat3 { x, y, z } }
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }
+}
+
+@inline
+pub fn Mat3.mul_vec(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.x[0] * v.x + m.x[1] * v.y + m.x[2] * v.z
+        y: m.y[0] * v.x + m.y[1] * v.y + m.y[2] * v.z
+        z: m.z[0] * v.x + m.z[1] * v.y + m.z[2] * v.z
+    }
+}
+
+@inline
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.x[0] * (m.y[1] * m.z[2] - m.y[2] * m.z[1])
+        - m.x[1] * (m.y[0] * m.z[2] - m.y[2] * m.z[0])
+        + m.x[2] * (m.y[0] * m.z[1] - m.y[1] * m.z[0])
+}
+
+/// Right-handed rotation about `axis` by `angle` radians (Rodrigues formula).
+/// Returns `.None` when `axis` is zero or non-finite or `angle` is non-finite.
+pub fn Mat3.rotation_axis_angle(axis: Vec3, angle: f64) -> Option<Mat3> {
+    if !std.f64.is_finite(angle) { return .None }
+    let .Some(u) = axis.try_normalize() else { return .None }
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let t = 1.0 - c
+    .Some(Mat3 {
+        x: [u.x * u.x * t + c, u.x * u.y * t - u.z * s, u.x * u.z * t + u.y * s]
+        y: [u.y * u.x * t + u.z * s, u.y * u.y * t + c, u.y * u.z * t - u.x * s]
+        z: [u.z * u.x * t - u.y * s, u.z * u.y * t + u.x * s, u.z * u.z * t + c]
+    })
+}
+
+/// Closed axis-aligned 3D bounding box. Defaults to the empty box (`min = +inf`, `max = -inf`).
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    pub min: Vec3 = Vec3 { x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY }
+    pub max: Vec3 = Vec3 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY }
+}
+
+pub const Bounds.EMPTY: Bounds = Bounds {
+    min: Vec3 { x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY }
+    max: Vec3 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY }
+}
+
+@inline
+pub fn Bounds.new(min: Vec3, max: Vec3) -> Bounds { Bounds { min, max } }
+
+@inline
+pub fn Bounds.empty() -> Bounds { Bounds.EMPTY }
+
+@inline
+pub fn Bounds.from_point(p: Vec3) -> Bounds { Bounds.EMPTY.expand(p) }
+
+@inline
+pub fn Bounds.from_triangle(a: Vec3, b: Vec3, c: Vec3) -> Bounds {
+    Bounds.EMPTY.expand(a).expand(b).expand(c)
+}
+
+@inline
+pub fn Bounds.is_empty(b: Bounds) -> bool {
+    !(b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z)
+}
+
+@inline
+pub fn Bounds.is_finite(b: Bounds) -> bool { b.min.is_finite() && b.max.is_finite() }
+
+/// Smallest box containing `b` and finite point `p`. Non-finite points leave `b` unchanged.
+pub fn Bounds.expand(b: Bounds, p: Vec3) -> Bounds {
+    if !p.is_finite() { return b }
+    if b.is_empty() { return Bounds { min: p, max: p } }
+    Bounds {
+        min: Vec3 {
+            x: if p.x < b.min.x { p.x } else { b.min.x }
+            y: if p.y < b.min.y { p.y } else { b.min.y }
+            z: if p.z < b.min.z { p.z } else { b.min.z }
+        }
+        max: Vec3 {
+            x: if p.x > b.max.x { p.x } else { b.max.x }
+            y: if p.y > b.max.y { p.y } else { b.max.y }
+            z: if p.z > b.max.z { p.z } else { b.max.z }
+        }
+    }
+}
+
+/// Union of two boxes; an empty operand yields the other box.
+pub fn Bounds.include(a: Bounds, b: Bounds) -> Bounds {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Bounds {
+        min: Vec3 {
+            x: if b.min.x < a.min.x { b.min.x } else { a.min.x }
+            y: if b.min.y < a.min.y { b.min.y } else { a.min.y }
+            z: if b.min.z < a.min.z { b.min.z } else { a.min.z }
+        }
+        max: Vec3 {
+            x: if b.max.x > a.max.x { b.max.x } else { a.max.x }
+            y: if b.max.y > a.max.y { b.max.y } else { a.max.y }
+            z: if b.max.z > a.max.z { b.max.z } else { a.max.z }
+        }
+    }
+}
+
+/// Box expanded by a non-negative finite margin on every side; empty boxes and bad margins pass through.
+pub fn Bounds.grow(b: Bounds, margin: f64) -> Bounds {
+    if b.is_empty() || !b.is_finite() || !std.f64.is_finite(margin) || margin <= 0.0 { return b }
+    let m = Vec3.splat(margin)
+    Bounds { min: b.min.sub(m), max: b.max.add(m) }
+}
+
+/// Whether `p` lies in the closed box `b`; false for empty boxes or `NaN` comparisons.
+@inline
+pub fn Bounds.contains(b: Bounds, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x &&
+        p.y >= b.min.y && p.y <= b.max.y &&
+        p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Whether closed boxes share at least one point (touching faces, edges or corners count).
+@inline
+pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
+    !a.is_empty() && !b.is_empty() &&
+        a.min.x <= b.max.x && a.max.x >= b.min.x &&
+        a.min.y <= b.max.y && a.max.y >= b.min.y &&
+        a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+/// Midpoint of `b`, or `Vec3.ZERO` when `b` is empty or non-finite.
+pub fn Bounds.center(b: Bounds) -> Vec3 {
+    if b.is_empty() || !b.is_finite() { return Vec3.ZERO }
+    Vec3 {
+        x: b.min.x * 0.5 + b.max.x * 0.5
+        y: b.min.y * 0.5 + b.max.y * 0.5
+        z: b.min.z * 0.5 + b.max.z * 0.5
+    }
+}
+
+/// Full side lengths `max - min`, or `Vec3.ZERO` when `b` is empty or non-finite.
+pub fn Bounds.extents(b: Bounds) -> Vec3 {
+    if b.is_empty() || !b.is_finite() { return Vec3.ZERO }
+    b.max.sub(b.min)
+}
+
+/// A triangle surface mesh with `f64` vertex positions and outward counter-clockwise triangles.
+///
+/// Closed manifold orientation follow the right-hand rule: an outward-facing triangle
+/// `(a, b, c)` has normal `(b - a) x (c - a)` pointing out of the solid, and `signed_volume`
+/// is positive.
+pub struct Mesh {
+    pub positions: Vec<Vec3>
+    pub triangles: Vec<[u32; 3]>
+}
+
+/// Closed failure set for `ba.csg`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A coordinate, matrix entry, angle or margin was `NaN` or infinite.
+    NonFinite
+    /// Triangle `at` referenced vertex index `index` outside `positions`.
+    InvalidIndex { at: u64, index: u32 }
+    /// Triangle `at` was degenerate (repeated vertex or zero area).
+    DegenerateTriangle { at: u64 }
+    /// Triangle `at` repeated an earlier triangle's vertex set.
+    DuplicateTriangle { at: u64 }
+    /// Mesh is not closed: some directed half-edge has no single twin.
+    OpenMesh
+    /// Mesh is closed but not a consistently oriented 2-manifold (vertex pinch, non-manifold edge or duplicate).
+    NotManifold
+    /// A transform matrix was singular (zero determinant or zero scale component) or rotated
+    /// about a zero axis.
+    InvalidTransform
+    /// A primitive builder received a non-finite, non-positive size or too few segments.
+    InvalidPrimitive
+    /// `extrude` or `triangulate_polygon` received fewer than three vertices, repeated consecutive
+    /// vertices, zero area, or a polygon that cannot be triangulated.
+    InvalidPolygon
+    /// Constrained 2D triangulation could not recover the constraints or produced no triangles.
+    TriangulationFailed
+    /// Corefinement could not build a consistent split for the input meshes.
+    CorefinementFailed
+}
+
+/// Boolean operation on two closed manifold meshes.
+@derive(Copy, Eq, Show)
+pub enum BooleanOp {
+    /// All of `a` and `b`.
+    Union
+    /// `a` with the interior of `b` removed.
+    Difference
+    /// Only the common interior of `a` and `b`.
+    Intersection
+}
+
+/// Coplanar overlap relation of a triangle with the other mesh during corefinement.
+@derive(Copy, Eq, Show)
+pub enum CoplanarKind {
+    /// No coplanar overlap with the other mesh.
+    Absent
+    /// Overlaps an identically oriented coplanar face of the other mesh.
+    SameNormal
+    /// Overlaps an oppositely oriented coplanar face of the other mesh.
+    OppositeNormal
+}
+
+/// Quantized grid cell key for spatial vertex welding.
+@derive(Copy, Eq, Hash)
+priv struct GridKey {
+    priv x: i64 = 0
+    priv y: i64 = 0
+    priv z: i64 = 0
+}
+
+/// Canonical welded vertex pool shared by both meshes during corefinement.
+///
+/// Points closer than `tolerance` are welded by a deterministic quantized-cell hash so both
+/// meshes reference the same split vertex id on every intersection curve.
+pub struct VertexPool {
+    priv points: Vec<Vec3>
+    priv next: Vec<u32>
+    priv buckets: Map<GridKey, u32>
+    priv tolerance: f64
+    priv cell_size: f64
+}
+
+/// Per-triangle corefinement split: the points to include and the constrained edges to respect.
+pub struct SplitTriangle {
+    /// Coplanar relation of the original triangle with the other mesh.
+    pub coplanar: CoplanarKind
+    /// Pool ids on or inside the triangle; the first three are its corner ids in triangle order,
+    /// followed by unique split vertices (including original vertices and intersections from the other mesh).
+    pub points: Vec<u32>
+    /// Pool-id edge pairs to preserve during retriangulation: boundary edges split at every
+    /// boundary point plus all intersection segments and coplanar overlap edges lying in the triangle.
+    pub constraints: Vec<(u32, u32)>
+}
+
+/// Result of corefining two closed manifold meshes into one shared split representation.
+pub struct Corefinement {
+    /// Canonical welded vertices shared by both meshes and all split points.
+    pub pool: VertexPool
+    /// Pool id for each vertex of the first mesh.
+    pub a_vertex_ids: Vec<u32>
+    /// Pool id for each vertex of the second mesh.
+    pub b_vertex_ids: Vec<u32>
+    /// Split description for every triangle of the first mesh, in triangle index order.
+    pub a_splits: Vec<SplitTriangle>
+    /// Split description for every triangle of the second mesh, in triangle index order.
+    pub b_splits: Vec<SplitTriangle>
+}

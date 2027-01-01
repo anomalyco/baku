@@ -1,0 +1,2050 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Self-contained BKU1 client wire codec and farm watch v2 decoder ported from
+// crates/ba-chaos/src/wire.rs. Zero JSON on the wire; BKU1 framing plus v2
+// packed farm snapshot deltas.
+
+pub const MAGIC: [u8; 4] = [0x42u8, 0x4bu8, 0x55u8, 0x31u8]
+pub const HEADER: u64 = 4194304u64
+pub const TOTAL: u64 = 134217728u64
+pub const MAX_FRAME_BYTES: u64 = HEADER + TOTAL
+pub const MAX_COUNT: u64 = 65536u64
+pub const MAX_ITEMS: u64 = 262144u64
+pub const MAX_SOCKET_PATH_BYTES: u64 = if std.os.windows() { 107u64 } else { 100u64 }
+
+pub const OP_FARM_WATCH: u8 = 0x30u8
+pub const OP_SESSION_INFO: u8 = 0x0fu8
+pub const OP_RENDER_FRAME: u8 = 0x10u8
+pub const OP_RENDER_SEQUENCE: u8 = 0x1au8
+pub const OP_RESPONSE_FARM_WATCH: u8 = 0xb0u8
+pub const OP_ERROR: u8 = 0x80u8
+pub const OP_HEARTBEAT: u8 = 0x81u8
+pub const OP_RESPONSE_SESSION_INFO: u8 = 0x8fu8
+pub const OP_RESPONSE_RENDER_FRAME: u8 = 0x90u8
+pub const OP_RESPONSE_RENDER_SEQUENCE: u8 = 0x9au8
+
+pub const VERSION: u32 = 2u32
+pub const SECTION_NODES: u8 = 1u8
+pub const SECTION_LINKS: u8 = 2u8
+pub const SECTION_JOBS: u8 = 4u8
+pub const ALL_SECTIONS: u8 = 7u8
+pub const NO_NODE: u8 = 255u8
+pub const MAX_NODES: u64 = 255u64
+pub const UNKNOWN_HEADROOM: u64 = std.u64.MAX
+
+pub const OBSERVE_READ_TIMEOUT_MS: u64 = 35000u64
+pub const OBSERVE_WRITE_TIMEOUT_MS: u64 = 5000u64
+pub const BROKER_READ_TIMEOUT_MS: u64 = 45000u64
+pub const BROKER_WRITE_TIMEOUT_MS: u64 = 5000u64
+
+pub enum MockReadStep {
+    Data(Vec<u8>)
+    Err(ChaosIoKind)
+    Eof
+}
+
+pub enum WireReader {
+    Fd { fd: i64, buf: Vec<u8>, pos: u64 }
+    Mock { steps: Vec<MockReadStep>, idx: u64, buf: Vec<u8>, pos: u64 }
+}
+
+pub struct RenderedFrame {
+    pub frame: i32,
+    pub path: str,
+    pub cached: bool,
+}
+
+pub enum Call {
+    FarmWatch {}
+    SessionInfo {
+        session: str,
+        want_digest: bool,
+        camera: Option<str>,
+    }
+    RenderFrame {
+        session: str,
+        frame: i32,
+        width: u32,
+        height: u32,
+        percentage: u32,
+        samples: u32,
+        engine: u8,
+        device: u8,
+        file_format: u8,
+        film_transparent: bool,
+        camera: Option<str>,
+        scene: Option<str>,
+        passes: Vec<str>,
+        path: Option<str>,
+        use_cache: bool,
+    }
+    RenderSequence {
+        session: str,
+        start: Option<i32>,
+        end: Option<i32>,
+        step: Option<i32>,
+        frames: Vec<i32>,
+        width: u32,
+        height: u32,
+        percentage: u32,
+        samples: u32,
+        engine: u8,
+        device: u8,
+        file_format: u8,
+        film_transparent: bool,
+        camera: Option<str>,
+        scene: Option<str>,
+        passes: Vec<str>,
+        output_dir: Option<str>,
+        use_cache: bool,
+    }
+}
+
+pub enum Response {
+    FarmWatch {}
+    Error {
+        code: str,
+        message: str,
+        fix_hint: str,
+    }
+    Heartbeat {}
+    SessionInfo {
+        session_id: str,
+        pid: u32,
+        producer_generation: u64,
+        scene: str,
+        filepath: str,
+        dirty: bool,
+        sequence_digest: Option<str>,
+    }
+    RenderFrame {
+        path: str,
+        frame: i32,
+        width: u32,
+        height: u32,
+        file_format: u8,
+        bytes: u64,
+        producer_generation: u64,
+        cached: bool,
+    }
+    RenderSequence {
+        sequence_digest: str,
+        producer_generation: u64,
+        cached_count: u32,
+        rendered_count: u32,
+        frames: Vec<RenderedFrame>,
+    }
+}
+
+pub struct Frame {
+    pub response: Response,
+    pub buffers: Vec<Vec<u8>>,
+}
+
+pub struct FarmNode {
+    pub id: str,
+    pub label: str,
+    pub role: str,
+    pub cycles: str,
+    pub state: str,
+    pub path: str,
+    pub congestion: str,
+    pub active_job_session: str,
+    pub provider: str,
+    pub preset: str,
+    pub last_error: str,
+    pub leased_frames: Vec<i32>,
+    pub verified_frames: u32,
+    pub frame_ms_ema: u64,
+    pub rtt_us: u64,
+    pub rtt_baseline_us: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub peer_tx_bps: u64,
+    pub peer_rx_bps: u64,
+    pub cache_used_bytes: u64,
+    pub cache_budget_bytes: u64,
+    pub cache_hit_bytes: u64,
+    pub warm_remaining_s: u64,
+    pub rate_micro_hr: u64,
+    pub relay_peer_id: str,
+    pub health_status: str,
+    pub outbox_frames: u32,
+    pub grace_remaining_s: u64,
+}
+
+pub struct FarmLink {
+    pub from: u8,
+    pub to: u8,
+    pub kind: str,
+    pub path: str,
+    pub bytes_per_sec: u64,
+    pub bytes_transferred: u64,
+    pub bytes_total: u64,
+    pub rtt_us: u64,
+    pub congested: bool,
+    pub active: bool,
+}
+
+@derive(Copy) pub struct FarmCalibration {
+    pub owner: u8,
+    pub mae_milli: u32,
+    pub max: u8,
+    pub ok: bool,
+}
+
+@derive(Copy) pub struct FarmFrame {
+    pub number: i32,
+    pub state: u8,
+    pub owner: u8,
+    pub ms: u32,
+}
+
+pub struct FarmJob {
+    pub session: str,
+    pub scene_label: str,
+    pub stage: str,
+    pub verified: u32,
+    pub total: u32,
+    pub in_flight: u32,
+    pub retries: u32,
+    pub eta_s: u64,
+    pub elapsed_s: u64,
+    pub home_bytes_sent: u64,
+    pub peer_bytes_transferred: u64,
+    pub p2p_saved_bytes: u64,
+    pub cache_hit_bytes: u64,
+    pub fluid_sample_bytes: u64,
+    pub output_bytes: u64,
+    pub relay_bytes: u64,
+    pub calibration: Vec<FarmCalibration>,
+    pub frames: Vec<FarmFrame>,
+}
+
+pub struct FarmSnapshot {
+    pub active_pods: u32,
+    pub hourly_micro: u64,
+    pub spent_micro: u64,
+    pub headroom_micro: Option<u64>,
+    pub nodes: Vec<FarmNode>,
+    pub links: Vec<FarmLink>,
+    pub jobs: Vec<FarmJob>,
+}
+
+pub struct FarmUpdate {
+    pub sequence: u64,
+    pub active_pods: u32,
+    pub hourly_micro: u64,
+    pub spent_micro: u64,
+    pub headroom_micro: Option<u64>,
+    pub nodes: Option<Vec<FarmNode>>,
+    pub links: Option<Vec<FarmLink>>,
+    pub jobs: Option<Vec<FarmJob>>,
+}
+
+pub struct Watch {
+    priv snapshot: FarmSnapshot,
+    priv sequence: Option<u64>,
+}
+
+priv struct wire_Encoder {
+    pub bytes: Vec<u8>,
+    pub items: u64,
+}
+
+@derive(Copy) priv struct wire_Decoder {
+    pub input: [u8],
+    pub pos: u64,
+    pub items: u64,
+}
+
+priv fn wire_invalid() -> ChaosError {
+    cerr_io(.Other, "invalid baku.bin-rpc/1 frame")
+}
+
+priv fn wire_check(ok: bool) fails { ChaosError } {
+    if !ok { fail wire_invalid() }
+}
+
+priv fn wire_str_has_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn wire_ok_opt_str(v: Option<str>) -> bool {
+    match v {
+        .None => true,
+        .Some(s) => s.len() > 0u64 && !wire_str_has_nul(s),
+    }
+}
+
+priv fn wire_frame_in_range(f: i32) -> bool {
+    f >= -1048574i32 && f <= 1048574i32
+}
+
+priv fn wire_Encoder.new() -> wire_Encoder {
+    wire_Encoder { bytes: Vec.with_capacity<u8>(64u64), items: 0u64 }
+}
+
+priv fn wire_Encoder.put_u8(mut e: wire_Encoder, v: u8) fails { ChaosError } {
+    e.bytes.push_byte(v)
+    wire_check(e.bytes.len() <= HEADER)?
+}
+
+priv fn wire_Encoder.put_bool(mut e: wire_Encoder, v: bool) fails { ChaosError } {
+    if v { e.put_u8(1u8)? } else { e.put_u8(0u8)? }
+}
+
+priv fn wire_Encoder.put_u32(mut e: wire_Encoder, v: u32) fails { ChaosError } {
+    e.bytes.push_u32_le(v)
+    wire_check(e.bytes.len() <= HEADER)?
+}
+
+priv fn wire_Encoder.put_i32(mut e: wire_Encoder, v: i32) fails { ChaosError } {
+    e.put_u32(v.to_u32())?
+}
+
+priv fn wire_Encoder.put_u64(mut e: wire_Encoder, v: u64) fails { ChaosError } {
+    e.bytes.push_u64_le(v)
+    wire_check(e.bytes.len() <= HEADER)?
+}
+
+priv fn wire_Encoder.put_i64(mut e: wire_Encoder, v: i64) fails { ChaosError } {
+    e.put_u64(v.to_u64())?
+}
+
+priv fn wire_Encoder.put_f32(mut e: wire_Encoder, v: f32) fails { ChaosError } {
+    if !std.f32.is_finite(v) { fail wire_invalid() }
+    e.put_u32(std.f32.to_bits(v))?
+}
+
+priv fn wire_Encoder.put_f64(mut e: wire_Encoder, v: f64) fails { ChaosError } {
+    if !std.f64.is_finite(v) { fail wire_invalid() }
+    e.put_u64(std.f64.to_bits(v))?
+}
+
+priv fn wire_Encoder.blob(mut e: wire_Encoder, data: [u8]) fails { ChaosError } {
+    wire_check(data.len() <= HEADER)?
+    e.put_u32(data.len().to_u32())?
+    e.bytes.push_bytes(data)
+    wire_check(e.bytes.len() <= HEADER)?
+}
+
+priv fn wire_Encoder.put_str(mut e: wire_Encoder, s: str) fails { ChaosError } {
+    wire_check(s.len() <= HEADER)?
+    e.put_u32(s.len().to_u32())?
+    e.bytes.push_str(s)
+    wire_check(e.bytes.len() <= HEADER)?
+}
+
+priv fn wire_Encoder.count(mut e: wire_Encoder, n: u64) fails { ChaosError } {
+    wire_check(n <= MAX_COUNT)?
+    e.items = e.items + n
+    wire_check(e.items <= MAX_ITEMS)?
+    e.put_u32(n.to_u32())?
+}
+
+priv fn wire_Encoder.put_opt_str(mut e: wire_Encoder, v: Option<str>) fails { ChaosError } {
+    match v {
+        .Some(s) => {
+            e.put_bool(true)?
+            e.put_str(s)?
+        }
+        .None => e.put_bool(false)?,
+    }
+}
+
+priv fn wire_Encoder.put_opt_i32(mut e: wire_Encoder, v: Option<i32>) fails { ChaosError } {
+    match v {
+        .Some(x) => {
+            e.put_bool(true)?
+            e.put_i32(x)?
+        }
+        .None => e.put_bool(false)?,
+    }
+}
+
+priv fn wire_Encoder.put_opt_u64(mut e: wire_Encoder, v: Option<u64>) fails { ChaosError } {
+    match v {
+        .Some(x) => {
+            e.put_bool(true)?
+            e.put_u64(x)?
+        }
+        .None => e.put_bool(false)?,
+    }
+}
+
+priv fn wire_Encoder.put_vec_str(mut e: wire_Encoder, xs: Vec<str>) fails { ChaosError } {
+    e.count(xs.len())?
+    let i = 0u64
+    while i < xs.len() {
+        e.put_str(xs[i])?
+        i = i + 1u64
+    }
+}
+
+priv fn wire_Encoder.put_vec_i32(mut e: wire_Encoder, xs: Vec<i32>) fails { ChaosError } {
+    e.count(xs.len())?
+    let i = 0u64
+    while i < xs.len() {
+        e.put_i32(xs[i])?
+        i = i + 1u64
+    }
+}
+
+priv fn wire_Decoder.new(input: [u8]) -> wire_Decoder {
+    wire_Decoder { input: input, pos: 0u64, items: MAX_ITEMS }
+}
+
+priv fn wire_Decoder.left(d: wire_Decoder) -> u64 {
+    d.input.len() - d.pos
+}
+
+priv fn wire_Decoder.take(mut d: wire_Decoder, n: u64) fails { ChaosError } {
+    if n > d.input.len() - d.pos {
+        fail cerr_io(.UnexpectedEof, "unexpected end of baku.bin-rpc/1 frame")
+    }
+    d.pos = d.pos + n
+}
+
+priv fn wire_Decoder.rd_u8(mut d: wire_Decoder) -> u8 fails { ChaosError } {
+    if d.input.len() - d.pos < 1u64 {
+        fail cerr_io(.UnexpectedEof, "unexpected end of baku.bin-rpc/1 frame")
+    }
+    let v = d.input[d.pos]
+    d.pos = d.pos + 1u64
+    v
+}
+
+priv fn wire_Decoder.rd_u32(mut d: wire_Decoder) -> u32 fails { ChaosError } {
+    if d.input.len() - d.pos < 4u64 {
+        fail cerr_io(.UnexpectedEof, "unexpected end of baku.bin-rpc/1 frame")
+    }
+    let v = std.bytes.load_u32_le(d.input, d.pos)
+    d.pos = d.pos + 4u64
+    v
+}
+
+priv fn wire_Decoder.rd_i32(mut d: wire_Decoder) -> i32 fails { ChaosError } {
+    d.rd_u32()?.to_i32()
+}
+
+priv fn wire_Decoder.rd_u64(mut d: wire_Decoder) -> u64 fails { ChaosError } {
+    if d.input.len() - d.pos < 8u64 {
+        fail cerr_io(.UnexpectedEof, "unexpected end of baku.bin-rpc/1 frame")
+    }
+    let v = std.bytes.load_u64_le(d.input, d.pos)
+    d.pos = d.pos + 8u64
+    v
+}
+
+priv fn wire_Decoder.rd_i64(mut d: wire_Decoder) -> i64 fails { ChaosError } {
+    d.rd_u64()?.to_i64()
+}
+
+priv fn wire_Decoder.rd_f32(mut d: wire_Decoder) -> f32 fails { ChaosError } {
+    let bits = d.rd_u32()?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) { fail wire_invalid() }
+    v
+}
+
+priv fn wire_Decoder.rd_f64(mut d: wire_Decoder) -> f64 fails { ChaosError } {
+    let bits = d.rd_u64()?
+    let v = std.f64.from_bits(bits)
+    if !std.f64.is_finite(v) { fail wire_invalid() }
+    v
+}
+
+priv fn wire_Decoder.rd_bool(mut d: wire_Decoder) -> bool fails { ChaosError } {
+    let b = d.rd_u8()?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail wire_invalid()
+}
+
+priv fn wire_Decoder.count(mut d: wire_Decoder) -> u64 fails { ChaosError } {
+    let n = d.rd_u32()?.to_u64()
+    wire_check(n <= MAX_COUNT && n <= d.input.len() - d.pos)?
+    if n > d.items { fail wire_invalid() }
+    d.items = d.items - n
+    n
+}
+
+priv fn wire_Decoder.rd_bytes(mut d: wire_Decoder) -> Vec<u8> fails { ChaosError } {
+    let n = d.rd_u32()?.to_u64()
+    wire_check(n <= d.input.len() - d.pos)?
+    let out = d.input[d.pos..d.pos + n].to_vec()
+    d.pos = d.pos + n
+    out
+}
+
+priv fn wire_Decoder.rd_str(mut d: wire_Decoder) -> str fails { ChaosError } {
+    let bytes = d.rd_bytes()?
+    let s = try {
+        let parsed = std.text.from_utf8(bytes)?
+        parsed
+    } catch {
+        std.Malformed { .. } => fail wire_invalid(),
+    }
+    s
+}
+
+priv fn wire_Decoder.rd_opt_str(mut d: wire_Decoder) -> Option<str> fails { ChaosError } {
+    if d.rd_bool()? {
+        .Some(d.rd_str()?)
+    } else {
+        .None
+    }
+}
+
+priv fn wire_Decoder.rd_opt_i32(mut d: wire_Decoder) -> Option<i32> fails { ChaosError } {
+    if d.rd_bool()? {
+        .Some(d.rd_i32()?)
+    } else {
+        .None
+    }
+}
+
+priv fn wire_Decoder.rd_opt_u64(mut d: wire_Decoder) -> Option<u64> fails { ChaosError } {
+    if d.rd_bool()? {
+        .Some(d.rd_u64()?)
+    } else {
+        .None
+    }
+}
+
+priv fn wire_Decoder.rd_vec_str(mut d: wire_Decoder) -> Vec<str> fails { ChaosError } {
+    let n = d.count()?
+    let out = Vec.with_capacity<str>(n)
+    let i = 0u64
+    while i < n {
+        out.push(d.rd_str()?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn wire_Decoder.rd_vec_i32(mut d: wire_Decoder) -> Vec<i32> fails { ChaosError } {
+    let n = d.count()?
+    let out = Vec.with_capacity<i32>(n)
+    let i = 0u64
+    while i < n {
+        out.push(d.rd_i32()?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn wire_write_envelope(mut out: Vec<u8>, op: u8, flags: u8, id: u32, len: u64) fails { ChaosError } {
+    wire_check(len <= MAX_FRAME_BYTES)?
+    out.push_byte(op)
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(id)
+    out.push_u32_le(len.to_u32())
+}
+
+priv fn wire_put_rendered_frame(mut e: wire_Encoder, f: RenderedFrame) fails { ChaosError } {
+    e.put_i32(f.frame)?
+    e.put_str(f.path)?
+    e.put_bool(f.cached)?
+}
+
+priv fn wire_dec_rendered_frame(mut d: wire_Decoder) -> RenderedFrame fails { ChaosError } {
+    RenderedFrame {
+        frame: d.rd_i32()?,
+        path: d.rd_str()?,
+        cached: d.rd_bool()?,
+    }
+}
+
+priv fn wire_put_call(mut e: wire_Encoder, c: Call) fails { ChaosError } {
+    match c {
+        .FarmWatch { .. } => {}
+        .SessionInfo { session, want_digest, camera } => {
+            e.put_str(session)?
+            e.put_bool(want_digest)?
+            e.put_opt_str(camera)?
+        }
+        .RenderFrame {
+            session, frame, width, height, percentage, samples, engine, device,
+            file_format, film_transparent, camera, scene, passes, path, use_cache,
+        } => {
+            e.put_str(session)?
+            e.put_i32(frame)?
+            e.put_u32(width)?
+            e.put_u32(height)?
+            e.put_u32(percentage)?
+            e.put_u32(samples)?
+            e.put_u8(engine)?
+            e.put_u8(device)?
+            e.put_u8(file_format)?
+            e.put_bool(film_transparent)?
+            e.put_opt_str(camera)?
+            e.put_opt_str(scene)?
+            e.put_vec_str(passes)?
+            e.put_opt_str(path)?
+            e.put_bool(use_cache)?
+        }
+        .RenderSequence {
+            session, start, end, step, frames, width, height, percentage, samples,
+            engine, device, file_format, film_transparent, camera, scene, passes,
+            output_dir, use_cache,
+        } => {
+            e.put_str(session)?
+            e.put_opt_i32(start)?
+            e.put_opt_i32(end)?
+            e.put_opt_i32(step)?
+            e.put_vec_i32(frames)?
+            e.put_u32(width)?
+            e.put_u32(height)?
+            e.put_u32(percentage)?
+            e.put_u32(samples)?
+            e.put_u8(engine)?
+            e.put_u8(device)?
+            e.put_u8(file_format)?
+            e.put_bool(film_transparent)?
+            e.put_opt_str(camera)?
+            e.put_opt_str(scene)?
+            e.put_vec_str(passes)?
+            e.put_opt_str(output_dir)?
+            e.put_bool(use_cache)?
+        }
+    }
+}
+
+pub fn Call.op(c: Call) -> u8 {
+    match c {
+        .FarmWatch { .. } => OP_FARM_WATCH,
+        .SessionInfo { .. } => OP_SESSION_INFO,
+        .RenderFrame { .. } => OP_RENDER_FRAME,
+        .RenderSequence { .. } => OP_RENDER_SEQUENCE,
+    }
+}
+
+pub fn Call.session(c: Call) -> Option<str> {
+    match c {
+        .FarmWatch { .. } => .None,
+        .SessionInfo { session, .. } => .Some(session.clone()),
+        .RenderFrame { session, .. } => .Some(session.clone()),
+        .RenderSequence { session, .. } => .Some(session.clone()),
+    }
+}
+
+pub fn Call.requires_control(c: Call) -> bool {
+    match c {
+        .FarmWatch { .. } | .SessionInfo { .. } => false,
+        .RenderFrame { .. } | .RenderSequence { .. } => true,
+    }
+}
+
+pub fn Call.valid(c: Call) -> bool {
+    match c.session() {
+        .Some(s) => {
+            if s.len() == 0u64 || wire_str_has_nul(s) { return false }
+        }
+        .None => {}
+    }
+    match c {
+        .FarmWatch { .. } => true,
+        .SessionInfo { camera, .. } => wire_ok_opt_str(camera),
+        .RenderFrame {
+            frame, width, height, percentage, samples, engine, device, file_format,
+            camera, scene, passes, path, ..
+        } => {
+            if !wire_frame_in_range(frame) { return false }
+            if !(width == 0u32 || (width >= 4u32 && width <= 65536u32)) { return false }
+            if !(height == 0u32 || (height >= 4u32 && height <= 65536u32)) { return false }
+            if !(percentage == 0u32 || (percentage >= 1u32 && percentage <= 32767u32)) { return false }
+            if !(samples == 0u32 || (samples >= 1u32 && samples <= 16777216u32)) { return false }
+            if engine > 3u8 || device > 4u8 || file_format > 2u8 { return false }
+            if !wire_ok_opt_str(camera) { return false }
+            if !wire_ok_opt_str(scene) { return false }
+            if !wire_ok_opt_str(path) { return false }
+            let i = 0u64
+            while i < passes.len() {
+                if passes[i].len() == 0u64 || wire_str_has_nul(passes[i]) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .RenderSequence {
+            start, end, step, frames, width, height, percentage, samples, engine,
+            device, file_format, camera, scene, passes, output_dir, ..
+        } => {
+            match start {
+                .Some(f) => if !wire_frame_in_range(f) { return false },
+                .None => {}
+            }
+            match end {
+                .Some(f) => if !wire_frame_in_range(f) { return false },
+                .None => {}
+            }
+            match step {
+                .Some(s) => if !(s >= 1i32 && s <= 1048574i32) { return false },
+                .None => {}
+            }
+            let fi = 0u64
+            while fi < frames.len() {
+                if !wire_frame_in_range(frames[fi]) { return false }
+                fi = fi + 1u64
+            }
+            if !(width == 0u32 || (width >= 4u32 && width <= 65536u32)) { return false }
+            if !(height == 0u32 || (height >= 4u32 && height <= 65536u32)) { return false }
+            if !(percentage == 0u32 || (percentage >= 1u32 && percentage <= 32767u32)) { return false }
+            if !(samples == 0u32 || (samples >= 1u32 && samples <= 16777216u32)) { return false }
+            if engine > 3u8 || device > 4u8 || file_format > 2u8 { return false }
+            if !wire_ok_opt_str(camera) { return false }
+            if !wire_ok_opt_str(scene) { return false }
+            if !wire_ok_opt_str(output_dir) { return false }
+            let i = 0u64
+            while i < passes.len() {
+                if passes[i].len() == 0u64 || wire_str_has_nul(passes[i]) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+    }
+}
+
+pub fn Call.request(c: Call, id: u32, token: Option<str>, peer: Option<str>) -> Vec<u8> fails { ChaosError } {
+    wire_check(c.valid() && !(token.is_some() && peer.is_some()))?
+    let e = wire_Encoder.new()
+    match token {
+        .Some(s) => e.blob(s)?
+        .None => match peer {
+            .Some(p) => e.blob(p)?
+            .None => {}
+        }
+    }
+    wire_put_call(mut e, c)?
+    let flags = (if token.is_some() { 1u8 } else { 0u8 }) | (if peer.is_some() { 2u8 } else { 0u8 })
+    let bytes = Vec.with_capacity<u8>(16u64 + e.bytes.len())
+    let mi = 0u64
+    while mi < 4u64 {
+        bytes.push_byte(MAGIC[mi])
+        mi = mi + 1u64
+    }
+    wire_write_envelope(mut bytes, c.op(), flags, id, e.bytes.len())?
+    bytes.push_bytes(e.bytes)
+    bytes
+}
+
+pub fn wire_encode_request(c: Call, id: u32, token: Option<str>, peer: Option<str>) -> Vec<u8> fails { ChaosError } {
+    c.request(id, token, peer)?
+}
+
+priv fn wire_encode_response(mut e: wire_Encoder, r: Response) fails { ChaosError } {
+    match r {
+        .FarmWatch { .. } | .Heartbeat { .. } => {}
+        .Error { code, message, fix_hint } => {
+            e.put_str(code)?
+            e.put_str(message)?
+            e.put_str(fix_hint)?
+        }
+        .SessionInfo {
+            session_id, pid, producer_generation, scene, filepath, dirty, sequence_digest,
+        } => {
+            e.put_str(session_id)?
+            e.put_u32(pid)?
+            e.put_u64(producer_generation)?
+            e.put_str(scene)?
+            e.put_str(filepath)?
+            e.put_bool(dirty)?
+            e.put_opt_str(sequence_digest)?
+        }
+        .RenderFrame {
+            path, frame, width, height, file_format, bytes, producer_generation, cached,
+        } => {
+            e.put_str(path)?
+            e.put_i32(frame)?
+            e.put_u32(width)?
+            e.put_u32(height)?
+            e.put_u8(file_format)?
+            e.put_u64(bytes)?
+            e.put_u64(producer_generation)?
+            e.put_bool(cached)?
+        }
+        .RenderSequence {
+            sequence_digest, producer_generation, cached_count, rendered_count, frames,
+        } => {
+            e.put_str(sequence_digest)?
+            e.put_u64(producer_generation)?
+            e.put_u32(cached_count)?
+            e.put_u32(rendered_count)?
+            e.count(frames.len())?
+            let i = 0u64
+            while i < frames.len() {
+                wire_put_rendered_frame(mut e, frames[i])?
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+priv fn wire_decode_response(op: u8, mut d: wire_Decoder) -> Response fails { ChaosError } {
+    if op == OP_RESPONSE_FARM_WATCH { return Response.FarmWatch {} }
+    if op == OP_ERROR {
+        let code = d.rd_str()?
+        let message = d.rd_str()?
+        let fix_hint = d.rd_str()?
+        return Response.Error { code: code, message: message, fix_hint: fix_hint }
+    }
+    if op == OP_HEARTBEAT { return Response.Heartbeat {} }
+    if op == OP_RESPONSE_SESSION_INFO {
+        let session_id = d.rd_str()?
+        let pid = d.rd_u32()?
+        let producer_generation = d.rd_u64()?
+        let scene = d.rd_str()?
+        let filepath = d.rd_str()?
+        let dirty = d.rd_bool()?
+        let sequence_digest = d.rd_opt_str()?
+        return Response.SessionInfo {
+            session_id: session_id,
+            pid: pid,
+            producer_generation: producer_generation,
+            scene: scene,
+            filepath: filepath,
+            dirty: dirty,
+            sequence_digest: sequence_digest,
+        }
+    }
+    if op == OP_RESPONSE_RENDER_FRAME {
+        let path = d.rd_str()?
+        let frame = d.rd_i32()?
+        let width = d.rd_u32()?
+        let height = d.rd_u32()?
+        let file_format = d.rd_u8()?
+        let bytes = d.rd_u64()?
+        let producer_generation = d.rd_u64()?
+        let cached = d.rd_bool()?
+        return Response.RenderFrame {
+            path: path,
+            frame: frame,
+            width: width,
+            height: height,
+            file_format: file_format,
+            bytes: bytes,
+            producer_generation: producer_generation,
+            cached: cached,
+        }
+    }
+    if op == OP_RESPONSE_RENDER_SEQUENCE {
+        let sequence_digest = d.rd_str()?
+        let producer_generation = d.rd_u64()?
+        let cached_count = d.rd_u32()?
+        let rendered_count = d.rd_u32()?
+        let n = d.count()?
+        let frames = Vec.with_capacity<RenderedFrame>(n)
+        let i = 0u64
+        while i < n {
+            frames.push(wire_dec_rendered_frame(mut d)?)
+            i = i + 1u64
+        }
+        return Response.RenderSequence {
+            sequence_digest: sequence_digest,
+            producer_generation: producer_generation,
+            cached_count: cached_count,
+            rendered_count: rendered_count,
+            frames: frames,
+        }
+    }
+    fail wire_invalid()
+}
+
+priv fn Response.op(r: Response) -> u8 {
+    match r {
+        .FarmWatch { .. } => OP_RESPONSE_FARM_WATCH,
+        .Error { .. } => OP_ERROR,
+        .Heartbeat { .. } => OP_HEARTBEAT,
+        .SessionInfo { .. } => OP_RESPONSE_SESSION_INFO,
+        .RenderFrame { .. } => OP_RESPONSE_RENDER_FRAME,
+        .RenderSequence { .. } => OP_RESPONSE_RENDER_SEQUENCE,
+    }
+}
+
+priv fn wire_response_payloads(r: Response, n: u64, metadata: u64) fails { ChaosError } {
+    match r {
+        .FarmWatch { .. } => {
+            wire_check(n >= 44u64 && n <= HEADER)?
+        }
+        .RenderFrame { file_format, .. } => {
+            wire_check(n == 0u64 && file_format <= 2u8)?
+        }
+        _ => {
+            wire_check(n == 0u64)?
+        }
+    }
+    wire_check(metadata <= HEADER)?
+}
+
+priv fn Response.prefix(r: Response, id: u32, remaining: u64) -> Vec<u8> fails { ChaosError } {
+    wire_check(remaining <= MAX_FRAME_BYTES)?
+    let e = wire_Encoder.new()
+    wire_encode_response(mut e, r)?
+    wire_response_payloads(r, remaining, e.bytes.len())?
+    let bytes = Vec.with_capacity<u8>(12u64 + e.bytes.len())
+    wire_write_envelope(mut bytes, r.op(), 0u8, id, e.bytes.len() + remaining)?
+    bytes.push_bytes(e.bytes)
+    bytes
+}
+
+pub fn wire_encode_frame(response: Response, id: u32, remaining: u64) -> Vec<u8> fails { ChaosError } {
+    response.prefix(id, remaining)?
+}
+
+pub fn wire_encode_frame_payload(response: Response, id: u32, payload: [u8]) -> Vec<u8> fails { ChaosError } {
+    let out = response.prefix(id, payload.len())?
+    out.push_bytes(payload)
+    out
+}
+
+pub fn wire_encode_response_frame(response: Response, id: u32, payload: [u8]) -> Vec<u8> fails { ChaosError } {
+    wire_encode_frame_payload(response, id, payload)?
+}
+
+pub fn wire_encode_watch_frame(update_bytes: [u8], id: u32) -> Vec<u8> fails { ChaosError } {
+    let out = Response.FarmWatch {}.prefix(id, update_bytes.len())?
+    out.push_bytes(update_bytes)
+    out
+}
+
+priv fn wire_encode_heartbeat_frame(id: u32) -> Vec<u8> fails { ChaosError } {
+    Response.Heartbeat {}.prefix(id, 0u64)?
+}
+
+pub fn WireReader.from_fd(fd: i64) -> WireReader {
+    WireReader.Fd { fd: fd, buf: Vec.new<u8>(), pos: 0u64 }
+}
+
+pub fn WireReader.has_buffered(r: WireReader) -> bool {
+    match r {
+        .Fd { buf, pos, .. } => pos < buf.len()
+        .Mock { buf, pos, .. } => pos < buf.len()
+    }
+}
+
+priv fn wire_reader_from_mock(steps: Vec<MockReadStep>) -> WireReader {
+    WireReader.Mock { steps: steps.clone(), idx: 0u64, buf: Vec.new<u8>(), pos: 0u64 }
+}
+
+priv fn wire_fd_read_retry(fd: i64, mut dst: [u8]) -> u64 needs { ChaosOs } fails { ChaosError } {
+    let done = false
+    let out = 0u64
+    while !done {
+        let res = try os_fd_read(fd, mut dst)
+        match res {
+            .Ok(n) => {
+                out = n
+                done = true
+            }
+            .Err(e) => {
+                if e.io_kind != .Interrupted { fail e }
+            }
+        }
+    }
+    out
+}
+
+pub fn WireReader.read_some(mut r: WireReader, mut dst: [u8]) -> u64 needs { ChaosOs } fails { ChaosError } {
+    if dst.len() == 0u64 { return 0u64 }
+    let result = 0u64
+    match move r {
+        .Fd { fd, buf, pos } => {
+            if pos < buf.len() {
+                let avail = buf.len() - pos
+                let take = if avail < dst.len() { avail } else { dst.len() }
+                let i = 0u64
+                while i < take {
+                    dst[i] = buf[pos + i]
+                    i = i + 1u64
+                }
+                r = WireReader.Fd { fd: fd, buf: buf, pos: pos + take }
+                result = take
+            } else {
+                let res = try wire_fd_read_retry(fd, mut dst)
+                match res {
+                    .Ok(n) => {
+                        r = WireReader.Fd { fd: fd, buf: buf, pos: pos }
+                        result = n
+                    }
+                    .Err(e) => {
+                        r = WireReader.Fd { fd: fd, buf: buf, pos: pos }
+                        fail e
+                    }
+                }
+            }
+        }
+        .Mock { steps, idx, buf, pos } => {
+            if pos < buf.len() {
+                let avail = buf.len() - pos
+                let take = if avail < dst.len() { avail } else { dst.len() }
+                let i = 0u64
+                while i < take {
+                    dst[i] = buf[pos + i]
+                    i = i + 1u64
+                }
+                r = WireReader.Mock { steps: steps, idx: idx, buf: buf, pos: pos + take }
+                result = take
+            } else if idx >= steps.len() {
+                r = WireReader.Mock { steps: steps, idx: idx, buf: buf, pos: pos }
+                result = 0u64
+            } else {
+                let kind = 0u8
+                let err_kind: ChaosIoKind = .Other
+                match steps.get_view(idx) {
+                    .Some(st) => {
+                        match st {
+                            .Data(bytes) => {
+                                kind = 1u8
+                                buf.clear()
+                                buf.push_bytes(bytes)
+                            }
+                            .Err(k) => {
+                                kind = 2u8
+                                err_kind = k
+                            }
+                            .Eof => {
+                                kind = 3u8
+                            }
+                        }
+                    }
+                    .None => {
+                        kind = 3u8
+                    }
+                }
+                let next_idx = idx + 1u64
+                if kind == 1u8 {
+                    let take = if buf.len() < dst.len() { buf.len() } else { dst.len() }
+                    let i = 0u64
+                    while i < take {
+                        dst[i] = buf[i]
+                        i = i + 1u64
+                    }
+                    r = WireReader.Mock { steps: steps, idx: next_idx, buf: buf, pos: take }
+                    result = take
+                } else if kind == 2u8 {
+                    r = WireReader.Mock { steps: steps, idx: next_idx, buf: buf, pos: pos }
+                    fail cerr_io(err_kind, "mock read error")
+                } else {
+                    r = WireReader.Mock { steps: steps, idx: next_idx, buf: buf, pos: pos }
+                    result = 0u64
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn WireReader.read_exact(mut r: WireReader, n: u64) -> Vec<u8> needs { ChaosOs } fails { ChaosError } {
+    let out = Vec.zeroed_u8(n)
+    let got = 0u64
+    while got < n {
+        let chunk = out.slice_mut(got, n)
+        let res = try r.read_some(mut chunk)
+        match res {
+            .Ok(k) => {
+                if k == 0u64 {
+                    fail cerr_io(.UnexpectedEof, "failed to fill whole buffer")
+                }
+                got = got + k
+            }
+            .Err(e) => {
+                if e.io_kind != .Interrupted { fail e }
+            }
+        }
+    }
+    out
+}
+
+pub fn WireReader.read_first_byte_poll(mut r: WireReader) -> Option<u8> needs { ChaosOs } fails { ChaosError } {
+    let result: Option<u8> = .None
+    match move r {
+        .Fd { fd, buf, pos } => {
+            if pos < buf.len() {
+                let b = buf[pos]
+                r = WireReader.Fd { fd: fd, buf: buf, pos: pos }
+                result = .Some(b)
+            } else {
+                let one = Vec.filled<u8>(1u64, 0u8)
+                let slice = one.slice_mut(0u64, 1u64)
+                let res = try wire_fd_read_retry(fd, mut slice)
+                match res {
+                    .Ok(got) => {
+                        if got == 0u64 {
+                            r = WireReader.Fd { fd: fd, buf: buf, pos: pos }
+                            fail cerr_io(.UnexpectedEof, "watch stream closed")
+                        }
+                        let b = one[0u64]
+                        buf.clear()
+                        buf.push_byte(b)
+                        r = WireReader.Fd { fd: fd, buf: buf, pos: 0u64 }
+                        result = .Some(b)
+                    }
+                    .Err(e) => {
+                        if e.io_kind == .WouldBlock || e.io_kind == .TimedOut {
+                            r = WireReader.Fd { fd: fd, buf: buf, pos: pos }
+                            return .None
+                        }
+                        r = WireReader.Fd { fd: fd, buf: buf, pos: pos }
+                        fail e
+                    }
+                }
+            }
+        }
+        .Mock { steps, idx, buf, pos } => {
+            if pos < buf.len() {
+                let b = buf[pos]
+                r = WireReader.Mock { steps: steps, idx: idx, buf: buf, pos: pos }
+                result = .Some(b)
+            } else if idx >= steps.len() {
+                r = WireReader.Mock { steps: steps, idx: idx, buf: buf, pos: pos }
+                fail cerr_io(.UnexpectedEof, "watch stream closed")
+            } else {
+                let kind = 0u8
+                let err_kind: ChaosIoKind = .Other
+                match steps.get_view(idx) {
+                    .Some(st) => {
+                        match st {
+                            .Data(bytes) => {
+                                kind = 1u8
+                                buf.clear()
+                                buf.push_bytes(bytes)
+                            }
+                            .Err(k) => {
+                                kind = 2u8
+                                err_kind = k
+                            }
+                            .Eof => {
+                                kind = 3u8
+                            }
+                        }
+                    }
+                    .None => {
+                        kind = 3u8
+                    }
+                }
+                let next_idx = idx + 1u64
+                if kind == 1u8 {
+                    if buf.len() == 0u64 {
+                        r = WireReader.Mock { steps: steps, idx: next_idx, buf: buf, pos: 0u64 }
+                        fail cerr_io(.UnexpectedEof, "watch stream closed")
+                    }
+                    let b = buf[0u64]
+                    r = WireReader.Mock { steps: steps, idx: next_idx, buf: buf, pos: 0u64 }
+                    result = .Some(b)
+                } else if kind == 2u8 {
+                    r = WireReader.Mock { steps: steps, idx: next_idx, buf: buf, pos: pos }
+                    if err_kind == .WouldBlock || err_kind == .TimedOut {
+                        return .None
+                    }
+                    fail cerr_io(err_kind, "mock read error")
+                } else {
+                    r = WireReader.Mock { steps: steps, idx: next_idx, buf: buf, pos: pos }
+                    fail cerr_io(.UnexpectedEof, "watch stream closed")
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn Frame.read(mut r: WireReader, id: u32) -> Frame needs { ChaosOs } fails { ChaosError } {
+    wire_read_frame_from_reader(mut r, id)?
+}
+
+pub fn wire_read_frame_from_reader(mut r: WireReader, expected_id: u32) -> Frame needs { ChaosOs } fails { ChaosError } {
+    let h = r.read_exact(12u64)?
+    wire_check(h[2u64] == 0u8 && h[3u64] == 0u8 && h[1u64] == 0u8)?
+    let op = h[0u64]
+    let frame_id = std.bytes.load_u32_le(h, 4u64)
+    wire_check(frame_id == expected_id)?
+    let len = std.bytes.load_u32_le(h, 8u64).to_u64()
+    wire_check(len <= MAX_FRAME_BYTES)?
+    let body = r.read_exact(len)?
+    let meta_len = if len < HEADER { len } else { HEADER }
+    let meta = body[0u64..meta_len]
+    let d = wire_Decoder.new(meta)
+    let response = wire_decode_response(op, mut d)?
+    let used = d.pos
+    let remaining = len - used
+    wire_response_payloads(response, remaining, used)?
+    let buffers = Vec.new<Vec<u8>>()
+    match response {
+        .FarmWatch { .. } => {
+            buffers.push(body[used..len].to_vec())
+        }
+        _ => {}
+    }
+    Frame { response: response, buffers: buffers }
+}
+
+pub fn wire_read_frame(fd: i64, expected_id: u32) -> Frame needs { ChaosOs } fails { ChaosError } {
+    let r = WireReader.from_fd(fd)
+    wire_read_frame_from_reader(mut r, expected_id)?
+}
+
+pub fn wire_read_frame_poll(mut r: WireReader, expected_id: u32) -> Option<Frame> needs { ChaosOs } fails { ChaosError } {
+    match r.read_first_byte_poll()? {
+        .None => return .None,
+        .Some(_) => {}
+    }
+    .Some(wire_read_frame_from_reader(mut r, expected_id)?)
+}
+
+pub fn wire_read_response_from_reader(mut r: WireReader, expected_id: u32) -> Response needs { ChaosOs } fails { ChaosError } {
+    loop {
+        let frame = wire_read_frame_from_reader(mut r, expected_id)?
+        match move frame.response {
+            .Heartbeat { .. } => {}
+            .FarmWatch { .. } => return Response.FarmWatch {},
+            .Error { code, message, fix_hint } => {
+                return Response.Error { code: code, message: message, fix_hint: fix_hint }
+            }
+            .SessionInfo {
+                session_id, pid, producer_generation, scene, filepath, dirty, sequence_digest,
+            } => {
+                return Response.SessionInfo {
+                    session_id: session_id,
+                    pid: pid,
+                    producer_generation: producer_generation,
+                    scene: scene,
+                    filepath: filepath,
+                    dirty: dirty,
+                    sequence_digest: sequence_digest,
+                }
+            }
+            .RenderFrame {
+                path, frame, width, height, file_format, bytes, producer_generation, cached,
+            } => {
+                return Response.RenderFrame {
+                    path: path,
+                    frame: frame,
+                    width: width,
+                    height: height,
+                    file_format: file_format,
+                    bytes: bytes,
+                    producer_generation: producer_generation,
+                    cached: cached,
+                }
+            }
+            .RenderSequence {
+                sequence_digest, producer_generation, cached_count, rendered_count, frames,
+            } => {
+                return Response.RenderSequence {
+                    sequence_digest: sequence_digest,
+                    producer_generation: producer_generation,
+                    cached_count: cached_count,
+                    rendered_count: rendered_count,
+                    frames: frames,
+                }
+            }
+        }
+    }
+}
+
+pub fn wire_read_response(fd: i64, expected_id: u32) -> Response needs { ChaosOs } fails { ChaosError } {
+    let r = WireReader.from_fd(fd)
+    wire_read_response_from_reader(mut r, expected_id)?
+}
+
+pub fn wire_read_response_poll(mut r: WireReader, expected_id: u32) -> Option<Response> needs { ChaosOs } fails { ChaosError } {
+    match wire_read_frame_poll(mut r, expected_id)? {
+        .None => .None,
+        .Some(frame) => match move frame.response {
+            .Heartbeat { .. } => .None,
+            .FarmWatch { .. } => .Some(Response.FarmWatch {}),
+            .Error { code, message, fix_hint } => {
+                .Some(Response.Error { code: code, message: message, fix_hint: fix_hint })
+            }
+            .SessionInfo {
+                session_id, pid, producer_generation, scene, filepath, dirty, sequence_digest,
+            } => {
+                .Some(Response.SessionInfo {
+                    session_id: session_id,
+                    pid: pid,
+                    producer_generation: producer_generation,
+                    scene: scene,
+                    filepath: filepath,
+                    dirty: dirty,
+                    sequence_digest: sequence_digest,
+                })
+            }
+            .RenderFrame {
+                path, frame, width, height, file_format, bytes, producer_generation, cached,
+            } => {
+                .Some(Response.RenderFrame {
+                    path: path,
+                    frame: frame,
+                    width: width,
+                    height: height,
+                    file_format: file_format,
+                    bytes: bytes,
+                    producer_generation: producer_generation,
+                    cached: cached,
+                })
+            }
+            .RenderSequence {
+                sequence_digest, producer_generation, cached_count, rendered_count, frames,
+            } => {
+                .Some(Response.RenderSequence {
+                    sequence_digest: sequence_digest,
+                    producer_generation: producer_generation,
+                    cached_count: cached_count,
+                    rendered_count: rendered_count,
+                    frames: frames,
+                })
+            }
+        }
+    }
+}
+
+priv fn wire_hash_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn wire_validate_node_fields(id: str, relay_peer_id: str, health_status: str) fails { ChaosError } {
+    wire_check(wire_hash_hex(id))?
+    wire_check(relay_peer_id.len() == 0u64 || wire_hash_hex(relay_peer_id))?
+    match health_status {
+        "healthy" | "unhealthy" | "terminated" | "unknown" => {}
+        _ => fail wire_invalid(),
+    }
+}
+
+priv fn wire_validate_owner(has_nodes: bool, nodes: [FarmNode], owner: u8) fails { ChaosError } {
+    if owner != NO_NODE && has_nodes {
+        wire_check(owner.to_u64() < nodes.len())?
+    }
+}
+
+priv fn wire_validate_links(has_nodes: bool, nodes: [FarmNode], links: [FarmLink]) fails { ChaosError } {
+    let i = 0u64
+    while i < links.len() {
+        wire_check(links[i].from != NO_NODE && links[i].to != NO_NODE)?
+        if has_nodes {
+            wire_check(links[i].from.to_u64() < nodes.len() && links[i].to.to_u64() < nodes.len())?
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn wire_validate_jobs(has_nodes: bool, nodes: [FarmNode], jobs: [FarmJob]) fails { ChaosError } {
+    let i = 0u64
+    while i < jobs.len() {
+        let fi = 0u64
+        while fi < jobs[i].frames.len() {
+            wire_check(jobs[i].frames[fi].state <= 3u8)?
+            fi = fi + 1u64
+        }
+        let ci = 0u64
+        while ci < jobs[i].calibration.len() {
+            wire_validate_owner(has_nodes, nodes, jobs[i].calibration[ci].owner)?
+            ci = ci + 1u64
+        }
+        let fj = 0u64
+        while fj < jobs[i].frames.len() {
+            wire_validate_owner(has_nodes, nodes, jobs[i].frames[fj].owner)?
+            fj = fj + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn FarmSnapshot.new() -> FarmSnapshot {
+    FarmSnapshot {
+        active_pods: 0u32,
+        hourly_micro: 0u64,
+        spent_micro: 0u64,
+        headroom_micro: .None,
+        nodes: Vec.new<FarmNode>(),
+        links: Vec.new<FarmLink>(),
+        jobs: Vec.new<FarmJob>(),
+    }
+}
+
+pub fn FarmUpdate.new() -> FarmUpdate {
+    FarmUpdate {
+        sequence: 0u64,
+        active_pods: 0u32,
+        hourly_micro: 0u64,
+        spent_micro: 0u64,
+        headroom_micro: .None,
+        nodes: .None,
+        links: .None,
+        jobs: .None,
+    }
+}
+
+pub fn FarmUpdate.mask(u: FarmUpdate) -> u8 {
+    let m = 0u8
+    if u.nodes.is_some() { m = m | SECTION_NODES }
+    if u.links.is_some() { m = m | SECTION_LINKS }
+    if u.jobs.is_some() { m = m | SECTION_JOBS }
+    m
+}
+
+pub fn FarmUpdate.validate(u: FarmUpdate) fails { ChaosError } {
+    match u.headroom_micro {
+        .Some(v) => wire_check(v != UNKNOWN_HEADROOM)?,
+        .None => {}
+    }
+    match u.nodes {
+        .Some(ns) => {
+            wire_check(ns.len() <= MAX_NODES)?
+            let i = 0u64
+            while i < ns.len() {
+                wire_validate_node_fields(ns[i].id, ns[i].relay_peer_id, ns[i].health_status)?
+                i = i + 1u64
+            }
+            match u.links {
+                .Some(ls) => wire_validate_links(true, ns, ls)?,
+                .None => {}
+            }
+            match u.jobs {
+                .Some(js) => wire_validate_jobs(true, ns, js)?,
+                .None => {}
+            }
+        }
+        .None => {
+            match u.links {
+                .Some(ls) => {
+                    let empty_nodes = Vec.new<FarmNode>()
+                    wire_validate_links(false, empty_nodes, ls)?
+                }
+                .None => {}
+            }
+            match u.jobs {
+                .Some(js) => {
+                    let empty_nodes2 = Vec.new<FarmNode>()
+                    wire_validate_jobs(false, empty_nodes2, js)?
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn wire_put_node(mut e: wire_Encoder, n: FarmNode) fails { ChaosError } {
+    e.put_str(n.id)?
+    e.put_str(n.label)?
+    e.put_str(n.role)?
+    e.put_str(n.cycles)?
+    e.put_str(n.state)?
+    e.put_str(n.path)?
+    e.put_str(n.congestion)?
+    e.put_str(n.active_job_session)?
+    e.put_str(n.provider)?
+    e.put_str(n.preset)?
+    e.put_str(n.last_error)?
+    e.put_vec_i32(n.leased_frames)?
+    e.put_u32(n.verified_frames)?
+    e.put_u64(n.frame_ms_ema)?
+    e.put_u64(n.rtt_us)?
+    e.put_u64(n.rtt_baseline_us)?
+    e.put_u64(n.tx_bps)?
+    e.put_u64(n.rx_bps)?
+    e.put_u64(n.peer_tx_bps)?
+    e.put_u64(n.peer_rx_bps)?
+    e.put_u64(n.cache_used_bytes)?
+    e.put_u64(n.cache_budget_bytes)?
+    e.put_u64(n.cache_hit_bytes)?
+    e.put_u64(n.warm_remaining_s)?
+    e.put_u64(n.rate_micro_hr)?
+    e.put_str(n.relay_peer_id)?
+    e.put_str(n.health_status)?
+    e.put_u32(n.outbox_frames)?
+    e.put_u64(n.grace_remaining_s)?
+}
+
+priv fn wire_dec_node(mut d: wire_Decoder) -> FarmNode fails { ChaosError } {
+    let id = d.rd_str()?
+    let label = d.rd_str()?
+    let role = d.rd_str()?
+    let cycles = d.rd_str()?
+    let state = d.rd_str()?
+    let path = d.rd_str()?
+    let congestion = d.rd_str()?
+    let active_job_session = d.rd_str()?
+    let provider = d.rd_str()?
+    let preset = d.rd_str()?
+    let last_error = d.rd_str()?
+    let leased_frames = d.rd_vec_i32()?
+    let verified_frames = d.rd_u32()?
+    let frame_ms_ema = d.rd_u64()?
+    let rtt_us = d.rd_u64()?
+    let rtt_baseline_us = d.rd_u64()?
+    let tx_bps = d.rd_u64()?
+    let rx_bps = d.rd_u64()?
+    let peer_tx_bps = d.rd_u64()?
+    let peer_rx_bps = d.rd_u64()?
+    let cache_used_bytes = d.rd_u64()?
+    let cache_budget_bytes = d.rd_u64()?
+    let cache_hit_bytes = d.rd_u64()?
+    let warm_remaining_s = d.rd_u64()?
+    let rate_micro_hr = d.rd_u64()?
+    let relay_peer_id = d.rd_str()?
+    let health_status = d.rd_str()?
+    let outbox_frames = d.rd_u32()?
+    let grace_remaining_s = d.rd_u64()?
+    FarmNode {
+        id: id,
+        label: label,
+        role: role,
+        cycles: cycles,
+        state: state,
+        path: path,
+        congestion: congestion,
+        active_job_session: active_job_session,
+        provider: provider,
+        preset: preset,
+        last_error: last_error,
+        leased_frames: leased_frames,
+        verified_frames: verified_frames,
+        frame_ms_ema: frame_ms_ema,
+        rtt_us: rtt_us,
+        rtt_baseline_us: rtt_baseline_us,
+        tx_bps: tx_bps,
+        rx_bps: rx_bps,
+        peer_tx_bps: peer_tx_bps,
+        peer_rx_bps: peer_rx_bps,
+        cache_used_bytes: cache_used_bytes,
+        cache_budget_bytes: cache_budget_bytes,
+        cache_hit_bytes: cache_hit_bytes,
+        warm_remaining_s: warm_remaining_s,
+        rate_micro_hr: rate_micro_hr,
+        relay_peer_id: relay_peer_id,
+        health_status: health_status,
+        outbox_frames: outbox_frames,
+        grace_remaining_s: grace_remaining_s,
+    }
+}
+
+priv fn wire_put_link(mut e: wire_Encoder, l: FarmLink) fails { ChaosError } {
+    e.put_u8(l.from)?
+    e.put_u8(l.to)?
+    e.put_str(l.kind)?
+    e.put_str(l.path)?
+    e.put_u64(l.bytes_per_sec)?
+    e.put_u64(l.bytes_transferred)?
+    e.put_u64(l.bytes_total)?
+    e.put_u64(l.rtt_us)?
+    e.put_bool(l.congested)?
+    e.put_bool(l.active)?
+}
+
+priv fn wire_dec_link(mut d: wire_Decoder) -> FarmLink fails { ChaosError } {
+    let from = d.rd_u8()?
+    let to = d.rd_u8()?
+    let kind = d.rd_str()?
+    let path = d.rd_str()?
+    let bytes_per_sec = d.rd_u64()?
+    let bytes_transferred = d.rd_u64()?
+    let bytes_total = d.rd_u64()?
+    let rtt_us = d.rd_u64()?
+    let congested = d.rd_bool()?
+    let active = d.rd_bool()?
+    FarmLink {
+        from: from,
+        to: to,
+        kind: kind,
+        path: path,
+        bytes_per_sec: bytes_per_sec,
+        bytes_transferred: bytes_transferred,
+        bytes_total: bytes_total,
+        rtt_us: rtt_us,
+        congested: congested,
+        active: active,
+    }
+}
+
+priv fn wire_put_calibration(mut e: wire_Encoder, c: FarmCalibration) fails { ChaosError } {
+    e.put_u8(c.owner)?
+    e.put_u32(c.mae_milli)?
+    e.put_u8(c.max)?
+    e.put_bool(c.ok)?
+}
+
+priv fn wire_dec_calibration(mut d: wire_Decoder) -> FarmCalibration fails { ChaosError } {
+    let owner = d.rd_u8()?
+    let mae_milli = d.rd_u32()?
+    let max = d.rd_u8()?
+    let ok = d.rd_bool()?
+    FarmCalibration { owner: owner, mae_milli: mae_milli, max: max, ok: ok }
+}
+
+priv fn wire_put_frame(mut e: wire_Encoder, f: FarmFrame) fails { ChaosError } {
+    e.put_i32(f.number)?
+    e.put_u8(f.state)?
+    e.put_u8(f.owner)?
+    e.put_u32(f.ms)?
+}
+
+priv fn wire_dec_frame(mut d: wire_Decoder) -> FarmFrame fails { ChaosError } {
+    let number = d.rd_i32()?
+    let state = d.rd_u8()?
+    let owner = d.rd_u8()?
+    let ms = d.rd_u32()?
+    FarmFrame { number: number, state: state, owner: owner, ms: ms }
+}
+
+priv fn wire_put_job(mut e: wire_Encoder, j: FarmJob) fails { ChaosError } {
+    e.put_str(j.session)?
+    e.put_str(j.scene_label)?
+    e.put_str(j.stage)?
+    e.put_u32(j.verified)?
+    e.put_u32(j.total)?
+    e.put_u32(j.in_flight)?
+    e.put_u32(j.retries)?
+    e.put_u64(j.eta_s)?
+    e.put_u64(j.elapsed_s)?
+    e.put_u64(j.home_bytes_sent)?
+    e.put_u64(j.peer_bytes_transferred)?
+    e.put_u64(j.p2p_saved_bytes)?
+    e.put_u64(j.cache_hit_bytes)?
+    e.put_u64(j.fluid_sample_bytes)?
+    e.put_u64(j.output_bytes)?
+    e.put_u64(j.relay_bytes)?
+    e.count(j.calibration.len())?
+    let ci = 0u64
+    while ci < j.calibration.len() {
+        wire_put_calibration(mut e, j.calibration[ci])?
+        ci = ci + 1u64
+    }
+    e.count(j.frames.len())?
+    let fi = 0u64
+    while fi < j.frames.len() {
+        wire_put_frame(mut e, j.frames[fi])?
+        fi = fi + 1u64
+    }
+}
+
+priv fn wire_dec_job(mut d: wire_Decoder) -> FarmJob fails { ChaosError } {
+    let session = d.rd_str()?
+    let scene_label = d.rd_str()?
+    let stage = d.rd_str()?
+    let verified = d.rd_u32()?
+    let total = d.rd_u32()?
+    let in_flight = d.rd_u32()?
+    let retries = d.rd_u32()?
+    let eta_s = d.rd_u64()?
+    let elapsed_s = d.rd_u64()?
+    let home_bytes_sent = d.rd_u64()?
+    let peer_bytes_transferred = d.rd_u64()?
+    let p2p_saved_bytes = d.rd_u64()?
+    let cache_hit_bytes = d.rd_u64()?
+    let fluid_sample_bytes = d.rd_u64()?
+    let output_bytes = d.rd_u64()?
+    let relay_bytes = d.rd_u64()?
+    let cn = d.count()?
+    let calibration = Vec.with_capacity<FarmCalibration>(cn)
+    let ci = 0u64
+    while ci < cn {
+        calibration.push(wire_dec_calibration(mut d)?)
+        ci = ci + 1u64
+    }
+    let fn_count = d.count()?
+    let frames = Vec.with_capacity<FarmFrame>(fn_count)
+    let fi = 0u64
+    while fi < fn_count {
+        frames.push(wire_dec_frame(mut d)?)
+        fi = fi + 1u64
+    }
+    FarmJob {
+        session: session,
+        scene_label: scene_label,
+        stage: stage,
+        verified: verified,
+        total: total,
+        in_flight: in_flight,
+        retries: retries,
+        eta_s: eta_s,
+        elapsed_s: elapsed_s,
+        home_bytes_sent: home_bytes_sent,
+        peer_bytes_transferred: peer_bytes_transferred,
+        p2p_saved_bytes: p2p_saved_bytes,
+        cache_hit_bytes: cache_hit_bytes,
+        fluid_sample_bytes: fluid_sample_bytes,
+        output_bytes: output_bytes,
+        relay_bytes: relay_bytes,
+        calibration: calibration,
+        frames: frames,
+    }
+}
+
+pub fn FarmUpdate.decode(bytes: [u8]) -> FarmUpdate fails { ChaosError } {
+    wire_check(bytes.len() <= HEADER)?
+    let d = wire_Decoder.new(bytes)
+    let version = d.rd_u32()?
+    wire_check(version == VERSION)?
+    let sequence = d.rd_u64()?
+    let mask = d.rd_u32()?
+    wire_check(mask <= ALL_SECTIONS.to_u32())?
+    let active_pods = d.rd_u32()?
+    let hourly_micro = d.rd_u64()?
+    let spent_micro = d.rd_u64()?
+    let headroom_raw = d.rd_u64()?
+    let headroom_micro: Option<u64> = if headroom_raw == UNKNOWN_HEADROOM { .None } else { .Some(headroom_raw) }
+    let nodes: Option<Vec<FarmNode>> = if (mask & 1u32) != 0u32 {
+        .Some(wire_dec_vec_node(mut d)?)
+    } else {
+        .None
+    }
+    let links: Option<Vec<FarmLink>> = if (mask & 2u32) != 0u32 {
+        .Some(wire_dec_vec_link(mut d)?)
+    } else {
+        .None
+    }
+    let jobs: Option<Vec<FarmJob>> = if (mask & 4u32) != 0u32 {
+        .Some(wire_dec_vec_job(mut d)?)
+    } else {
+        .None
+    }
+    wire_check(d.left() == 0u64)?
+    let update = FarmUpdate {
+        sequence: sequence,
+        active_pods: active_pods,
+        hourly_micro: hourly_micro,
+        spent_micro: spent_micro,
+        headroom_micro: headroom_micro,
+        nodes: nodes,
+        links: links,
+        jobs: jobs,
+    }
+    update.validate()?
+    update
+}
+
+priv fn wire_dec_vec_node(mut d: wire_Decoder) -> Vec<FarmNode> fails { ChaosError } {
+    let n = d.count()?
+    let out = Vec.with_capacity<FarmNode>(n)
+    let i = 0u64
+    while i < n {
+        out.push(wire_dec_node(mut d)?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn wire_dec_vec_link(mut d: wire_Decoder) -> Vec<FarmLink> fails { ChaosError } {
+    let n = d.count()?
+    let out = Vec.with_capacity<FarmLink>(n)
+    let i = 0u64
+    while i < n {
+        out.push(wire_dec_link(mut d)?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn wire_dec_vec_job(mut d: wire_Decoder) -> Vec<FarmJob> fails { ChaosError } {
+    let n = d.count()?
+    let out = Vec.with_capacity<FarmJob>(n)
+    let i = 0u64
+    while i < n {
+        out.push(wire_dec_job(mut d)?)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn FarmUpdate.encode(u: FarmUpdate) -> Vec<u8> fails { ChaosError } {
+    let e = wire_Encoder.new()
+    e.put_u32(VERSION)?
+    e.put_u64(u.sequence)?
+    e.put_u32(u.mask().to_u32())?
+    e.put_u32(u.active_pods)?
+    e.put_u64(u.hourly_micro)?
+    e.put_u64(u.spent_micro)?
+    match u.headroom_micro {
+        .Some(v) => e.put_u64(v)?
+        .None => e.put_u64(UNKNOWN_HEADROOM)?
+    }
+    match u.nodes {
+        .Some(ns) => {
+            let count_val = ns.len()
+            e.count(count_val)?
+            let i = 0u64
+            while i < count_val {
+                wire_put_node(mut e, ns[i])?
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    match u.links {
+        .Some(ls) => {
+            let count_val = ls.len()
+            e.count(count_val)?
+            let i = 0u64
+            while i < count_val {
+                wire_put_link(mut e, ls[i])?
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    match u.jobs {
+        .Some(js) => {
+            let count_val = js.len()
+            e.count(count_val)?
+            let i = 0u64
+            while i < count_val {
+                wire_put_job(mut e, js[i])?
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    e.bytes
+}
+
+pub fn Watch.new() -> Watch {
+    Watch { snapshot: FarmSnapshot.new(), sequence: .None }
+}
+
+pub fn Watch.snapshot(w: Watch) -> FarmSnapshot {
+    w.snapshot.clone()
+}
+
+pub fn Watch.into_snapshot(move w: Watch) -> FarmSnapshot {
+    w.snapshot
+}
+
+pub fn Watch.sequence(w: Watch) -> Option<u64> {
+    w.sequence
+}
+
+pub fn Watch.apply(mut w: Watch, bytes: [u8]) -> FarmSnapshot fails { ChaosError } {
+    let update = FarmUpdate.decode(bytes)?
+    let sequence = update.sequence
+    match w.sequence {
+        .None => wire_check(sequence == 0u64 && update.mask() == ALL_SECTIONS)?,
+        .Some(last) => wire_check(last != std.u64.MAX && last + 1u64 == sequence)?,
+    }
+    let has_nodes = update.nodes.is_some()
+    let has_links = update.links.is_some()
+    let has_jobs = update.jobs.is_some()
+    if has_nodes != has_links {
+        if has_nodes {
+            match update.nodes {
+                .Some(ns) => wire_validate_links(true, ns, w.snapshot.links)?,
+                .None => {}
+            }
+        } else {
+            match update.links {
+                .Some(ls) => wire_validate_links(true, w.snapshot.nodes, ls)?,
+                .None => {}
+            }
+        }
+    }
+    if has_nodes != has_jobs {
+        if has_nodes {
+            match update.nodes {
+                .Some(ns) => wire_validate_jobs(true, ns, w.snapshot.jobs)?,
+                .None => {}
+            }
+        } else {
+            match update.jobs {
+                .Some(js) => wire_validate_jobs(true, w.snapshot.nodes, js)?,
+                .None => {}
+            }
+        }
+    }
+    w.snapshot.active_pods = update.active_pods
+    w.snapshot.hourly_micro = update.hourly_micro
+    w.snapshot.spent_micro = update.spent_micro
+    w.snapshot.headroom_micro = update.headroom_micro
+    match move update.nodes {
+        .Some(ns) => { w.snapshot.nodes = ns }
+        .None => {}
+    }
+    match move update.links {
+        .Some(ls) => { w.snapshot.links = ls }
+        .None => {}
+    }
+    match move update.jobs {
+        .Some(js) => { w.snapshot.jobs = js }
+        .None => {}
+    }
+    w.sequence = .Some(sequence)
+    w.snapshot.clone()
+}
+
+priv fn wire_valid_session_id(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 { return false }
+    let first = name.byte(0u64)
+    let first_ok = (first >= 48u8 && first <= 57u8) || (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !first_ok { return false }
+    let i = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let ok = alnum || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn wire_socket_path(root: str, name: str) -> str {
+    path_join(path_join(root, "sessions"), "${name}.json")
+}
+
+pub fn wire_broker_socket(root: str, kind: str) -> str {
+    let plain = path_join(path_join(root, "farm"), "${kind}.sock")
+    if plain.len() <= MAX_SOCKET_PATH_BYTES { return plain }
+    let key = Vec.new<u8>()
+    key.push_str(root)
+    key.push_byte(0u8)
+    key.push_str(kind)
+    let hash = fnv1a64(key)
+    let hex = fmt_hex_u64(hash)
+    path_join(path_join(root, "s"), "f${hex}.sock")
+}
+
+pub fn wire_observe_socket(root: str, name: str) -> (i64, str) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    if !wire_valid_session_id(name) {
+        fail cerr_io(.Other, "invalid session id")
+    }
+    let path = wire_socket_path(root, name)
+    let raw_res = try fs_read_text(path)
+    let raw = match raw_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.io_kind == .NotFound {
+                fail cerr_io(.NotFound, "session not running")
+            }
+            fail e
+        }
+    }
+    let doc_res = try j_parse(raw)
+    let doc = match doc_res {
+        .Ok(v) => v,
+        .Err(_) => fail cerr_io(.Other, "invalid session record"),
+    }
+    let socket_path = match j_str_at(doc, "socket_path") {
+        .Some(s) => s,
+        .None => fail cerr_io(.Other, "session record missing socket_path"),
+    }
+    let token = match j_str_at(doc, "token") {
+        .Some(s) => s,
+        .None => fail cerr_io(.Other, "session record missing token"),
+    }
+    let fd = os_uds_connect(socket_path)?
+    let t_res = try os_uds_set_timeouts(fd, OBSERVE_READ_TIMEOUT_MS, OBSERVE_WRITE_TIMEOUT_MS)
+    match t_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    (fd, token)
+}
+
+pub fn wire_connect(root: str, peer: Option<str>, id: u32, call: Call) -> i64 needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    match peer {
+        .None => {
+            match call.session() {
+                .Some(name) => {
+                    let (fd, token) = wire_observe_socket(root, name)?
+                    let req_res = try call.request(id, .Some(token), .None)
+                    match req_res {
+                        .Ok(req) => {
+                            let w_res = try os_fd_write_all(fd, req)
+                            match w_res {
+                                .Ok(_) => return fd,
+                                .Err(e) => {
+                                    os_fd_close(fd)
+                                    fail e
+                                }
+                            }
+                        }
+                        .Err(e) => {
+                            os_fd_close(fd)
+                            fail e
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Some(_) => {}
+    }
+    let kind = if call.requires_control() { "control" } else { "watch" }
+    let path = wire_broker_socket(root, kind)
+    let fd = os_uds_connect(path)?
+    let t_res = try os_uds_set_timeouts(fd, BROKER_READ_TIMEOUT_MS, BROKER_WRITE_TIMEOUT_MS)
+    match t_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    let cap_path = "${path}.cap"
+    let key_res = try fs_read(cap_path)
+    let key = match key_res {
+        .Ok(k) => k,
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    if key.len() != 32u64 {
+        os_fd_close(fd)
+        fail cerr_io(.Other, "invalid farm socket capability")
+    }
+    let kw_res = try os_fd_write_all(fd, key)
+    match kw_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    let req_res = try call.request(id, .None, peer)
+    let req = match req_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    let rw_res = try os_fd_write_all(fd, req)
+    match rw_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    fd
+}
+
+pub fn wire_call(root: str, peer: Option<str>, id: u32, call: Call) -> Response needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let fd = wire_connect(root, peer, id, call)?
+    let r = WireReader.from_fd(fd)
+    let res = try wire_read_response_from_reader(mut r, id)
+    os_fd_close(fd)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}

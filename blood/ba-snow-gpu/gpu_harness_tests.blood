@@ -1,0 +1,20 @@
+namespace ba_snow_gpu
+
+// Cross-platform GPU test runner helpers (Vulkan on Linux/Windows, Metal on macOS).
+// Honors BLOOD_REQUIRE_GPU=1 (or "true") so missing hardware fails instead of skipping.
+
+priv fn gth_require_gpu_flag() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_REQUIRE_GPU") {
+        .Some(s) => s == "1" || std.text.eq_ignore_ascii_case(s, "true")
+        .None => false
+    }
+}
+
+priv fn gth_report_skip(label: str, backend: str, req: bool) -> bool needs { std.sys.Stdio } {
+    if req {
+        std.sys.Stdio.eprintln("FAIL [${label}]: BLOOD_REQUIRE_GPU is set but no ${backend} device is available")
+        false
+    } else {
+        true
+    }
+}

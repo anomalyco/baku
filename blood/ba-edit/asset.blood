@@ -1,0 +1,525 @@
+namespace ba_edit
+
+// Facts about one asset's immutable bytes: duration, keyframes, peak pyramid
+// and a paged thumbnail atlas. Everything is keyed by BLAKE3 content and kind
+// under the project's own media/index/ tree, so a new ID over identical
+// bytes reuses one entry while an ID or a revision is never trusted.
+
+priv const ast_SCHEMA: str = "baku.media-index/2"
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Music,
+    Dialogue,
+    Sfx,
+    Ambience,
+    Texture,
+    Image,
+    Video,
+    Title,
+    Reference
+}
+
+pub fn MediaKind.slug(k: MediaKind) -> str {
+    match k {
+        .Music => "music",
+        .Dialogue => "dialogue",
+        .Sfx => "sfx",
+        .Ambience => "ambience",
+        .Texture => "texture",
+        .Image => "image",
+        .Video => "video",
+        .Title => "title",
+        .Reference => "reference"
+    }
+}
+
+pub fn MediaKind.to_json(k: MediaKind) -> std.json.Value {
+    ba_edit.j_str(MediaKind.slug(k))
+}
+
+pub fn MediaKind.from_json(v: std.json.Value) -> MediaKind fails { Error } {
+    let s = ba_edit.j_as_str(v)?
+    if s == "music" {
+        MediaKind.Music
+    } else if s == "dialogue" {
+        MediaKind.Dialogue
+    } else if s == "sfx" {
+        MediaKind.Sfx
+    } else if s == "ambience" {
+        MediaKind.Ambience
+    } else if s == "texture" {
+        MediaKind.Texture
+    } else if s == "image" {
+        MediaKind.Image
+    } else if s == "video" {
+        MediaKind.Video
+    } else if s == "title" {
+        MediaKind.Title
+    } else if s == "reference" {
+        MediaKind.Reference
+    } else {
+        fail ba_edit.err("unknown variant `${s}`, expected one of `music`, `dialogue`, `sfx`, `ambience`, `texture`, `image`, `video`, `title`, `reference`")
+    }
+}
+
+pub struct Asset {
+    pub kind: MediaKind,
+    pub origin: str,
+    pub blob: Blob,
+    pub revision: u64,
+    pub duration_samples: Option<u64>
+}
+
+pub struct AssetIndex {
+    pub id: str,
+    pub revision: u64,
+    pub hash: str,
+    pub kind: MediaKind,
+    pub bytes: u64,
+    pub duration_samples: Option<u64>,
+    pub keyframes: Vec<u32>,
+    pub peak_levels: Vec<ba_edit.evidence.PeakLevel>,
+    pub thumbnail_pages: Vec<ba_edit.evidence.ThumbPage>,
+    pub directory: str
+}
+
+priv struct ast_Evidence {
+    schema: str,
+    source_blake3: str,
+    kind: MediaKind,
+    bytes: u64,
+    duration_samples: Option<u64>,
+    keyframes: Vec<u32>,
+    peak_levels: Vec<ba_edit.evidence.PeakLevel>,
+    thumbnail_pages: Vec<ba_edit.evidence.ThumbPage>
+}
+
+impl PageDecode for Asset {
+    fn page_from_json(v: std.json.Value) -> Self fails { Error } {
+        Asset.from_json(v)?
+    }
+}
+
+impl PageEncode for Asset {
+    fn page_to_json(x: Self) -> std.json.Value {
+        Asset.to_json(x)
+    }
+}
+
+// ---- JSON helpers ----
+
+priv fn ast_opt_u64_to_json(o: Option<u64>) -> std.json.Value {
+    match o {
+        .Some(v) => ba_edit.j_u64(v),
+        .None => ba_edit.j_null()
+    }
+}
+
+priv fn ast_opt_u64_field(v: std.json.Value, key: str) -> Option<u64> fails { Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            return .None
+        }
+        return .Some(ba_edit.j_as_u64(x)?)
+    }
+    .None
+}
+
+priv fn ast_u32_vec_to_json(xs: Vec<u32>) -> std.json.Value {
+    let n = xs.len()
+    let items = Vec.with_capacity<std.json.Value>(n)
+    let i: u64 = 0u64
+    while i < n {
+        items.push(ba_edit.j_u32(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn ast_u32_vec_from_json(v: std.json.Value) -> Vec<u32> fails { Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<u32>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.j_as_u32(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn ast_peak_levels_to_json(xs: Vec<ba_edit.evidence.PeakLevel>) -> std.json.Value {
+    let n = xs.len()
+    let items = Vec.with_capacity<std.json.Value>(n)
+    let i: u64 = 0u64
+    while i < n {
+        items.push(ba_edit.evidence.PeakLevel.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn ast_peak_levels_from_json(v: std.json.Value) -> Vec<ba_edit.evidence.PeakLevel> fails { Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.evidence.PeakLevel>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.evidence.PeakLevel.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn ast_thumb_pages_to_json(xs: Vec<ba_edit.evidence.ThumbPage>) -> std.json.Value {
+    let n = xs.len()
+    let items = Vec.with_capacity<std.json.Value>(n)
+    let i: u64 = 0u64
+    while i < n {
+        items.push(ba_edit.evidence.ThumbPage.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn ast_thumb_pages_from_json(v: std.json.Value) -> Vec<ba_edit.evidence.ThumbPage> fails { Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.evidence.ThumbPage>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.evidence.ThumbPage.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn Asset.to_json(a: Asset) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("kind", MediaKind.to_json(a.kind)))
+    pairs.push(("origin", ba_edit.j_str(a.origin)))
+    pairs.push(("blob", Blob.to_json(a.blob)))
+    pairs.push(("revision", ba_edit.j_u64(a.revision)))
+    pairs.push(("duration_samples", ast_opt_u64_to_json(a.duration_samples)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Asset.from_json(v: std.json.Value) -> Asset fails { Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        ["kind", "origin", "blob", "revision", "duration_samples"],
+        "asset"
+    )?
+    let kind = MediaKind.from_json(ba_edit.j_req(v, "kind")?)?
+    let origin = ba_edit.j_req_str(v, "origin")?
+    let blob = Blob.from_json(ba_edit.j_req(v, "blob")?)?
+    let revision = ba_edit.j_req_u64(v, "revision")?
+    let duration_samples = ast_opt_u64_field(v, "duration_samples")?
+    Asset {
+        kind: kind,
+        origin: origin,
+        blob: blob,
+        revision: revision,
+        duration_samples: duration_samples
+    }
+}
+
+pub fn AssetIndex.to_json(a: AssetIndex) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(10u64)
+    pairs.push(("id", ba_edit.j_str(a.id)))
+    pairs.push(("revision", ba_edit.j_u64(a.revision)))
+    pairs.push(("hash", ba_edit.j_str(a.hash)))
+    pairs.push(("kind", MediaKind.to_json(a.kind)))
+    pairs.push(("bytes", ba_edit.j_u64(a.bytes)))
+    pairs.push(("duration_samples", ast_opt_u64_to_json(a.duration_samples)))
+    pairs.push(("keyframes", ast_u32_vec_to_json(a.keyframes)))
+    pairs.push(("peak_levels", ast_peak_levels_to_json(a.peak_levels)))
+    pairs.push(("thumbnail_pages", ast_thumb_pages_to_json(a.thumbnail_pages)))
+    pairs.push(("directory", ba_edit.j_str(a.directory)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn AssetIndex.from_json(v: std.json.Value) -> AssetIndex fails { Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "id",
+            "revision",
+            "hash",
+            "kind",
+            "bytes",
+            "duration_samples",
+            "keyframes",
+            "peak_levels",
+            "thumbnail_pages",
+            "directory"
+        ],
+        "asset index"
+    )?
+    let id = ba_edit.j_req_str(v, "id")?
+    let revision = ba_edit.j_req_u64(v, "revision")?
+    let hash = ba_edit.j_req_str(v, "hash")?
+    let kind = MediaKind.from_json(ba_edit.j_req(v, "kind")?)?
+    let bytes = ba_edit.j_req_u64(v, "bytes")?
+    let duration_samples = ast_opt_u64_field(v, "duration_samples")?
+    let keyframes = ast_u32_vec_from_json(ba_edit.j_req(v, "keyframes")?)?
+    let peak_levels = ast_peak_levels_from_json(ba_edit.j_req(v, "peak_levels")?)?
+    let thumbnail_pages = ast_thumb_pages_from_json(ba_edit.j_req(v, "thumbnail_pages")?)?
+    let directory = ba_edit.j_req_str(v, "directory")?
+    AssetIndex {
+        id: id,
+        revision: revision,
+        hash: hash,
+        kind: kind,
+        bytes: bytes,
+        duration_samples: duration_samples,
+        keyframes: keyframes,
+        peak_levels: peak_levels,
+        thumbnail_pages: thumbnail_pages,
+        directory: directory
+    }
+}
+
+priv fn ast_evidence_to_json(e: ast_Evidence) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("schema", ba_edit.j_str(e.schema)))
+    pairs.push(("source_blake3", ba_edit.j_str(e.source_blake3)))
+    pairs.push(("kind", MediaKind.to_json(e.kind)))
+    pairs.push(("bytes", ba_edit.j_u64(e.bytes)))
+    pairs.push(("duration_samples", ast_opt_u64_to_json(e.duration_samples)))
+    pairs.push(("keyframes", ast_u32_vec_to_json(e.keyframes)))
+    pairs.push(("peak_levels", ast_peak_levels_to_json(e.peak_levels)))
+    pairs.push(("thumbnail_pages", ast_thumb_pages_to_json(e.thumbnail_pages)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn ast_evidence_from_json(v: std.json.Value) -> ast_Evidence fails { Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "schema",
+            "source_blake3",
+            "kind",
+            "bytes",
+            "duration_samples",
+            "keyframes",
+            "peak_levels",
+            "thumbnail_pages"
+        ],
+        "asset evidence"
+    )?
+    let schema = ba_edit.j_req_str(v, "schema")?
+    let source_blake3 = if ba_edit.j_get(v, "source_blake3") is .Some(x) {
+        ba_edit.j_as_str(x)?
+    } else {
+        ""
+    }
+    let kind = MediaKind.from_json(ba_edit.j_req(v, "kind")?)?
+    let bytes = ba_edit.j_req_u64(v, "bytes")?
+    let duration_samples = ast_opt_u64_field(v, "duration_samples")?
+    let keyframes = ast_u32_vec_from_json(ba_edit.j_req(v, "keyframes")?)?
+    let peak_levels = ast_peak_levels_from_json(ba_edit.j_req(v, "peak_levels")?)?
+    let thumbnail_pages = ast_thumb_pages_from_json(ba_edit.j_req(v, "thumbnail_pages")?)?
+    ast_Evidence {
+        schema: schema,
+        source_blake3: source_blake3,
+        kind: kind,
+        bytes: bytes,
+        duration_samples: duration_samples,
+        keyframes: keyframes,
+        peak_levels: peak_levels,
+        thumbnail_pages: thumbnail_pages
+    }
+}
+
+// ---- Index path / validation helpers ----
+
+priv fn ast_digest(hash: str) -> str fails { Error } {
+    if !ba_edit.is_hex64(hash) {
+        fail ba_edit.err("blob hash is not BLAKE3 hex")
+    }
+    std.text.ascii_lower_str(hash)
+}
+
+priv fn ast_plain(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if c == 0u8 || c == 0x2fu8 || c == 0x5cu8 || c == 0x3au8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ast_step(frames: u32) -> u32 {
+    let tiles: u32 = ba_edit.evidence.ATLAS_TILES.to_u32()
+    let q: u32 = frames / tiles
+    let r: u32 = frames % tiles
+    let v: u32 = if r != 0u32 { q + 1u32 } else { q }
+    if v == 0u32 { 1u32 } else { v }
+}
+
+priv fn ast_read(dir: str, asset: Asset) -> Option<ast_Evidence> needs { std.sys.Fs, EditOs } fails { Error } {
+    let path = ba_edit.path_join(dir.clone(), "index.json")
+    let exists = std.sys.Fs.exists(path.clone()) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let raw = ba_edit.j_parse_bytes(bytes.view_of())?
+    let ev = ast_evidence_from_json(raw)?
+    if ev.schema != ast_SCHEMA {
+        return .None
+    }
+    if ev.kind != asset.kind {
+        return .None
+    }
+    if ev.bytes != asset.blob.bytes {
+        return .None
+    }
+    if ev.source_blake3 != asset.blob.blake3 {
+        return .None
+    }
+    let pi: u64 = 0u64
+    while pi < ev.thumbnail_pages.len() {
+        let page = ev.thumbnail_pages[pi].clone()
+        if !ast_plain(page.file.clone()) {
+            fail ba_edit.err("media index page must be a bare filename")
+        }
+        let ppath = ba_edit.path_join(dir, page.file.clone())
+        let pbytes = std.sys.Fs.read(ppath) catch {
+            e => fail ba_edit.io_err(e)
+        }
+        if ba_edit.blake3_hex(pbytes.view_of()) != page.blake3 {
+            fail ba_edit.err("damaged media index page ${page.file}")
+        }
+        pi += 1u64
+    }
+    .Some(ev)
+}
+
+priv fn ast_derive(
+    p: Project,
+    dir: str,
+    source: str,
+    asset: Asset
+) -> ast_Evidence needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let ev = ast_Evidence {
+        schema: ast_SCHEMA,
+        source_blake3: asset.blob.blake3.clone(),
+        kind: asset.kind,
+        bytes: asset.blob.bytes,
+        duration_samples: .None,
+        keyframes: Vec.new<u32>(),
+        peak_levels: Vec.new<ba_edit.evidence.PeakLevel>(),
+        thumbnail_pages: Vec.new<ba_edit.evidence.ThumbPage>()
+    }
+    match asset.kind {
+        .Reference => {},
+        .Music | .Dialogue | .Sfx | .Ambience => {
+            let pcm = ba_edit.ingest.pinned(p, source.clone(), asset.blob.sha256.clone())?
+            ev.duration_samples = .Some(pcm.len() / 2u64)
+            ev.peak_levels = ba_edit.evidence.peaks(pcm.view_of())?
+        },
+        .Texture | .Image | .Title => {
+            let bytes = std.sys.Fs.read(source.clone()) catch {
+                e => fail ba_edit.io_err(e)
+            }
+            let picture: ba_imaging.RgbImage = if ba_imaging.exr_io.is_exr_bytes(bytes.view_of()) {
+                let decoded = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes.view_of(), .None) catch {
+                    e => fail ba_edit.img_err(e)
+                }
+                decoded.to_agx_rgb8() catch {
+                    e => fail ba_edit.img_err(e)
+                }
+            } else {
+                ba_imaging.decode_rgb8(bytes.view_of()) catch {
+                    e => fail ba_edit.img_err(e)
+                }
+            }
+            ev.thumbnail_pages = ba_edit.evidence.atlas(
+                dir.clone(),
+                1u32,
+                1u32,
+                { _f => .Ok(picture.clone()) }
+            )?
+        },
+        .Video => {
+            let timing = ba_edit.mp4.inspect(source.clone())?
+            let spec = ba_edit.codec.Video {
+                rate: ba_edit.time.Rate.new(timing.video_timescale, timing.frame_delta)?,
+                size: timing.size,
+                hdr: timing.codec == "hvc1",
+                crf: 18u8
+            }
+            let step = ast_step(timing.frames)
+            let atlas = ba_edit.evidence.Atlas.new(dir.clone(), step)
+            let pcm = ba_edit.codec.decode(
+                source.clone(),
+                spec,
+                timing.frames,
+                timing.audio_samples,
+                { index, planes => {
+                    let r: Result<(), Error> = try {
+                        if index % step == 0u32 {
+                            let rgb = ba_edit.color.to_rgb(spec.size, planes, spec.hdr)?
+                            atlas.push(index, move rgb)?
+                        }
+                    }
+                    r
+                } }
+            )?
+            ev.duration_samples = .Some(pcm.len() / 2u64)
+            ev.peak_levels = ba_edit.evidence.peaks(pcm.view_of())?
+            ev.keyframes = timing.keyframes.clone()
+            ev.thumbnail_pages = atlas.finish()?
+        }
+    }
+    ev
+}
+
+// ---- Project.asset_index ----
+
+pub fn Project.asset_index(p: Project, id: str) -> AssetIndex needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    if id.is_empty() {
+        fail ba_edit.err("asset ID must not be empty")
+    }
+    let asset = p.asset(id.clone())?
+    let hash = ast_digest(asset.blob.blake3.clone())?
+    let source = p.check_blob(asset.blob.clone())?
+    let meta = ba_edit.os_stat(source.clone())?
+    if meta.len != asset.blob.bytes {
+        fail ba_edit.err("blob changed")
+    }
+    let directory = "media/index/${hash}/${MediaKind.slug(asset.kind)}"
+    let dir = p.local(ba_edit.path_join(p.root.clone(), directory.clone()))?
+    let evidence = match ast_read(dir.clone(), asset.clone())? {
+        .Some(cached) => cached,
+        .None => {
+            ba_edit.os_create_dir_all(dir.clone())?
+            let ev = ast_derive(p, dir.clone(), source.clone(), asset.clone())?
+            let data = ba_edit.j_encode_pretty_bytes(ast_evidence_to_json(ev.clone()))
+            ba_edit.os_atomic_write(ba_edit.path_join(dir.clone(), "index.json"), data.view_of(), true)?
+            ev
+        }
+    }
+    AssetIndex {
+        id: id.clone(),
+        revision: asset.revision,
+        hash: hash,
+        kind: asset.kind,
+        bytes: asset.blob.bytes,
+        duration_samples: evidence.duration_samples,
+        keyframes: evidence.keyframes.clone(),
+        peak_levels: evidence.peak_levels.clone(),
+        thumbnail_pages: evidence.thumbnail_pages.clone(),
+        directory: directory
+    }
+}

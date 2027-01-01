@@ -1,0 +1,1084 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_export.linked
+
+pub struct Entry {
+    pub slot: str
+    pub canonical: str
+    pub owner_blends: Vec<str>
+    pub is_library: bool
+    pub rewrites: std.BTreeMap<str, str>
+}
+
+pub struct BundlePlan {
+    pub blend: str
+    pub scene: str
+    pub main_rewrites: std.BTreeMap<str, str>
+    pub library_slots: std.BTreeMap<str, str>
+    pub entries: Vec<Entry>
+    pub external_bytes: u64
+    pub warnings: Vec<str>
+}
+
+pub struct Plan {
+    pub inner: Option<BundlePlan>
+}
+
+pub struct Root {
+    pub path: str
+    pub discovered: bool
+}
+
+pub struct Project {
+    pub dir: str
+}
+
+pub struct Grant {
+    pub project_dir: str
+    pub root: Root
+}
+
+pub const LOCAL_ONLY: str = "LOCAL_ONLY"
+
+pub struct ExternalRef {
+    pub raw: str
+    pub resolved: str
+    pub canonical: str
+    pub owner_base: str
+    pub owner_library: Option<str>
+    pub is_library: bool
+}
+
+pub struct Collected {
+    pub refs: Vec<ExternalRef>
+    pub absent_ies: Vec<str>
+    pub warnings: Vec<str>
+}
+
+priv fn narrow_root(path: str) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    if !ba_commands.path.is_abs(path) {
+        return false;
+    }
+    if ba_commands.path.has_parent_component(path) {
+        return false;
+    }
+    true
+}
+
+priv fn export_size(size: u64) -> Result<u64, str> {
+    if size > ba_farm.MAX_SCENE_BYTES {
+        return .Err(ba_commands.render_export.policy.TOO_LARGE);
+    }
+    .Ok(size)
+}
+
+priv fn eligible_with_mode(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Collected, ba_commands.render_export.policy.ExportError> {
+    .Ok(Collected {
+        refs: Vec.new<ExternalRef>(),
+        absent_ies: Vec.new<str>(),
+        warnings: engine.warnings_list.clone(),
+    })
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len());
+    let i: u64 = 0;
+    while i < s.len() {
+        out.push(s.byte(i));
+        i = i + 1;
+    }
+    out
+}
+
+priv fn split_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>();
+    let n: u64 = s.len();
+    let i: u64 = 0;
+    let start: u64 = 0;
+    while i <= n {
+        let is_end: bool = if i == n {
+            true
+        } else {
+            let b: u8 = s.byte(i);
+            b == '/' || b == '\\'
+        };
+        if is_end {
+            if i > start {
+                let piece: str = s[start..i].clone();
+                out.push(move piece);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+priv fn count_slash(s: str) -> u64 {
+    let count: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len() {
+        if s.byte(i) == '/' {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    count
+}
+
+priv fn path_eq(a: str, b: str) -> bool {
+    ba_commands.path.normalize(a) == ba_commands.path.normalize(b)
+}
+
+priv fn path_starts_with(path: str, root: str) -> bool {
+    let p: str = ba_commands.path.normalize(path);
+    let r: str = ba_commands.path.normalize(root);
+    if p == r {
+        return true;
+    }
+    ba_commands.path.is_under(p, r)
+}
+
+priv fn set_add(mut s: std.BTreeMap<str, bool>, key: str) -> bool {
+    if s.contains(key) {
+        return false;
+    }
+    let k: str = key.clone();
+    s.insert(move k, true);
+    true
+}
+
+priv fn record_rewrite(mut map: std.BTreeMap<str, str>, raw: str, target: str) {
+    let k: str = raw.clone();
+    let v: str = target.clone();
+    map.insert(move k, move v);
+}
+
+priv fn io_to_export(path: str, e: std.sys.IoError) -> ba_commands.render_export.policy.ExportError {
+    if ba_commands.render_export.policy.is_io_not_found(e) {
+        return ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.MISSING_DATA);
+    }
+    if ba_commands.render_export.policy.is_io_permission_denied(e) {
+        return ba_commands.render_export.policy.ExportError.denied(path);
+    }
+    ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.MISSING_DATA)
+}
+
+priv fn read_verified_file(path: str, limit: u64) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs } {
+    let st = match ba_commands.path.stat_nofollow(path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(io_to_export(path, e)),
+    };
+    let is_file: bool = match st.kind {
+        .File => true,
+        _ => false,
+    };
+    if !is_file {
+        return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.MISSING_DATA));
+    }
+    let real = match ba_commands.path.physical(path) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(io_to_export(path, e)),
+    };
+    if !path_eq(real, path) {
+        return .Err(ba_commands.render_export.policy.ExportError.denied_symlink(path, real));
+    }
+    let bytes = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_to_export(path, e)),
+    };
+    if bytes.len() > limit {
+        return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE));
+    }
+    .Ok(bytes)
+}
+
+priv fn sort_entries(mut xs: Vec<Entry>) {
+    let n: u64 = xs.len();
+    let i: u64 = 1;
+    while i < n {
+        let j: u64 = i;
+        while j > 0 {
+            let left_slot: str = xs[j - 1].slot.clone();
+            let right_slot: str = xs[j].slot.clone();
+            let ord: Ordering = ba_commands.jv.cmp_str(left_slot, right_slot);
+            let greater: bool = match ord {
+                .Greater => true,
+                _ => false,
+            };
+            if !greater {
+                break;
+            }
+            let tmp_entry: Entry = xs[j - 1].clone();
+            xs[j - 1] = xs[j].clone();
+            xs[j] = tmp_entry;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+pub fn resolve(raw: str, base: str, root_opt: Option<str>) -> Result<str, str> {
+    let tail = match ba_commands.jv.strip_prefix(raw, "//") {
+        .Some(t) => t,
+        .None => return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT),
+    };
+    if tail.len() == 0 {
+        return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+    }
+    let first: u8 = tail.byte(0);
+    if first == '/' || first == '\\' {
+        return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+    }
+    let base_parent = match ba_commands.path.parent(base) {
+        .Some(p) => p,
+        .None => return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT),
+    };
+    let root_raw = match root_opt {
+        .Some(r) => r,
+        .None => return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT),
+    };
+    if !narrow_root(root_raw) {
+        return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+    }
+    let root: str = ba_commands.path.normalize(root_raw);
+    let path0: str = ba_commands.path.normalize(base_parent);
+    if !path_starts_with(path0, root) || ba_commands.path.has_parent_component(base_parent) {
+        return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+    }
+    let path: str = path0;
+    let parts: Vec<str> = split_parts(tail);
+    for part in parts {
+        if part.len() == 0 || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if path_eq(path, root) {
+                return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+            }
+            let parent = match ba_commands.path.parent(path) {
+                .Some(p) => p,
+                .None => return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT),
+            };
+            if !path_starts_with(parent, root) {
+                return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+            }
+            path = parent;
+        } else if ba_farm.linked_name_portable(part) {
+            path = ba_commands.path.join(path, part);
+        } else {
+            return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+        }
+    }
+    if !path_starts_with(path, root) || path_eq(path, root) {
+        return .Err(ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT);
+    }
+    .Ok(path)
+}
+
+priv fn marker(path: str, directory: bool) -> bool needs { std.sys.Fs } {
+    let st = match ba_commands.path.stat_nofollow(path) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    };
+    if directory {
+        match st.kind {
+            .Dir => true,
+            _ => false,
+        }
+    } else {
+        match st.kind {
+            .File => true,
+            _ => false,
+        }
+    }
+}
+
+priv fn private_root(canonical: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !narrow_root(canonical) {
+        return false;
+    }
+    let dirs: Vec<str> = ba_commands.render_export.policy.protected_dirs();
+    for d in dirs {
+        let real = match ba_commands.path.physical(d) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        };
+        if path_eq(real, canonical) || ba_commands.path.is_under(real, canonical) {
+            return false;
+        }
+    }
+    let norm: str = ba_commands.path.normalize(canonical);
+    if norm == "/tmp" || norm == "/private/tmp" || norm == "/var/tmp" || norm == "/private/var/tmp" {
+        return false;
+    }
+    true
+}
+
+priv fn studio_root(blend: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let shot = match ba_commands.path.parent(blend) {
+        .Some(p) => p,
+        .None => return .None,
+    };
+    let shots = match ba_commands.path.parent(shot) {
+        .Some(p) => p,
+        .None => return .None,
+    };
+    let root = match ba_commands.path.parent(shots) {
+        .Some(p) => p,
+        .None => return .None,
+    };
+    let shots_name = match ba_commands.path.file_name(shots) {
+        .Some(n) => n,
+        .None => return .None,
+    };
+    if shots_name != "shots" {
+        return .None;
+    }
+    if !narrow_root(root) {
+        return .None;
+    }
+    let ext = match ba_commands.path.extension(blend) {
+        .Some(e) => e,
+        .None => return .None,
+    };
+    if !ba_commands.jv.eq_ci(ext, "blend") {
+        return .None;
+    }
+    if !ba_commands.path.is_file(blend) {
+        return .None;
+    }
+    let canonical = match ba_commands.path.physical(root) {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    };
+    if !private_root(canonical) {
+        return .None;
+    }
+    if !marker(root, true) {
+        return .None;
+    }
+    let blend_real = match ba_commands.path.physical(blend) {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    };
+    let rel = match ba_commands.path.strip_prefix_path(blend, root) {
+        .Some(r) => r,
+        .None => return .None,
+    };
+    let expected: str = ba_commands.path.join(canonical, rel);
+    if !path_eq(blend_real, expected) {
+        return .None;
+    }
+    let project_pj: str = ba_commands.path.join(root, "project.json");
+    let edit_dir: str = ba_commands.path.join(root, "edit");
+    let edit_pj: str = ba_commands.path.join3(root, "edit", "project.json");
+    let git_dir: str = ba_commands.path.join(root, ".git");
+    let assets_dir: str = ba_commands.path.join(root, "assets");
+    if marker(project_pj, false) {
+        return .Some(root.clone());
+    }
+    if marker(edit_dir, true) && marker(edit_pj, false) {
+        return .Some(root.clone());
+    }
+    if marker(git_dir, true) {
+        return .Some(root.clone());
+    }
+    if marker(assets_dir, true) {
+        return .Some(root.clone());
+    }
+    .None
+}
+
+pub fn project_root(blend: str) -> Option<Root> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var(ba_commands.render_export.policy.BAKU_FARM_ASSET_ROOT) {
+        .Some(v) => .Some(Root { path: v.clone(), discovered: false }),
+        .None => match studio_root(blend) {
+            .Some(p) => .Some(Root { path: p, discovered: true }),
+            .None => .None,
+        },
+    }
+}
+
+pub fn Project.open(path: str) -> Result<Project, str> needs { std.sys.Fs } {
+    if !ba_commands.path.is_dir(path) {
+        return .Err("not a directory");
+    }
+    let real = match ba_commands.path.physical(path) {
+        .Ok(p) => p,
+        .Err(_) => return .Err("cannot open project"),
+    };
+    .Ok(Project { dir: real })
+}
+
+pub fn Project.directory(p: Project) -> str {
+    p.dir.clone()
+}
+
+pub fn Project.read_scoped(p: Project, rel: str, max: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env } {
+    if ba_commands.path.has_parent_component(rel) || ba_commands.path.is_abs(rel) {
+        return .Err("outside root");
+    }
+    let full: str = ba_commands.path.join(p.dir, rel);
+    match ba_commands.render_export.policy.check_symlink_confinement(full) {
+        .Some(msg) => return .Err(msg),
+        .None => {}
+    }
+    let real = match ba_commands.path.physical(full) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("io"),
+    };
+    if !path_starts_with(real, p.dir) {
+        return .Err("outside root");
+    }
+    let bytes = match ba_commands.path.read_bytes(real) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("io"),
+    };
+    if bytes.len() > max {
+        return .Err("too large");
+    }
+    .Ok(bytes)
+}
+
+pub fn Root.explicit(path: str) -> Root {
+    Root { path: path.clone(), discovered: false }
+}
+
+pub fn Root.open(mut r: Root, base: str) -> Option<(Project, Root)> needs { std.sys.Fs } {
+    if !narrow_root(r.path) {
+        return .None;
+    }
+    if !ba_commands.path.is_dir(r.path) {
+        return .None;
+    }
+    if !ba_commands.path.is_abs(base) {
+        return .None;
+    }
+    let project = match Project.open(r.path) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    };
+    let canonical: str = project.dir.clone();
+    if !narrow_root(canonical) {
+        return .None;
+    }
+    if !path_starts_with(base, r.path) {
+        let cur: str = base.clone();
+        let found: Option<str> = .None;
+        loop {
+            if path_eq(cur, canonical) {
+                found = .Some(cur.clone());
+                break;
+            }
+            match ba_commands.path.physical(cur) {
+                .Ok(real) => {
+                    if path_eq(real, canonical) {
+                        found = .Some(cur.clone());
+                        break;
+                    }
+                }
+                .Err(_) => {}
+            }
+            match ba_commands.path.parent(cur) {
+                .Some(p) => cur = p,
+                .None => break,
+            }
+        }
+        match found {
+            .Some(prefix) => r.path = prefix,
+            .None => {
+                if r.discovered {
+                    return .None;
+                }
+            }
+        }
+    }
+    .Some((project, r.clone()))
+}
+
+priv fn sanitize_blend_slot(blend: str) -> str {
+    let name0: str = ba_commands.render_export.policy.sanitize_portable_filename(blend);
+    let name: str = name0;
+    let low: str = ba_commands.jv.lower(name);
+    if ba_commands.jv.strip_suffix(low, ".blend").is_none() {
+        name = "scene.blend";
+    }
+    if ba_commands.jv.strip_prefix(name, "_ext").is_some() || !ba_farm.linked_name_portable(name) {
+        return "scene.blend";
+    }
+    name
+}
+
+pub fn relative_blender_path(owner_slot: str, target_slot: str) -> str {
+    let depth: u64 = count_slash(owner_slot);
+    let out: str = "//";
+    let i: u64 = 0;
+    while i < depth {
+        out.push("../");
+        i = i + 1;
+    }
+    out.push(target_slot);
+    out
+}
+
+pub fn native_relative_slot(owner_slot: str, raw: str) -> Option<str> {
+    let tail = match ba_commands.jv.strip_prefix(raw, "//") {
+        .Some(t) => t,
+        .None => return .None,
+    };
+    if tail.len() == 0 {
+        return .None;
+    }
+    let first: u8 = tail.byte(0);
+    if first == '/' || first == '\\' {
+        return .None;
+    }
+    let parts: Vec<str> = Vec.new<str>();
+    match ba_commands.jv.rsplit_once(owner_slot, "/") {
+        .Some((dir, _)) => {
+            let dir_parts: Vec<str> = split_parts(dir);
+            for dp in dir_parts {
+                parts.push(dp.clone());
+            }
+        }
+        .None => {}
+    }
+    let tparts: Vec<str> = split_parts(tail);
+    for part in tparts {
+        if part.len() == 0 || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if parts.is_empty() {
+                return .None;
+            }
+            let _: Result<str, std.NotFound> = try parts.pop();
+        } else if ba_farm.linked_name_portable(part) {
+            parts.push(part.clone());
+        } else {
+            return .None;
+        }
+    }
+    if parts.is_empty() {
+        return .None;
+    }
+    let out: str = "";
+    let i: u64 = 0;
+    while i < parts.len() {
+        if i > 0 {
+            out.push("/");
+        }
+        out.push(parts[i]);
+        i = i + 1;
+    }
+    .Some(out)
+}
+
+priv fn is_uncompressed_blend_magic(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 7 {
+        return false;
+    }
+    let magic: [u8; 7] = b"BLENDER";
+    let i: u64 = 0;
+    while i < 7 {
+        if bytes[i] != magic[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+priv fn is_uncompressed_blend(path: str) -> bool needs { std.sys.Fs } {
+    let bytes = match read_verified_file(path, ba_farm.MAX_SCENE_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    };
+    is_uncompressed_blend_magic(bytes)
+}
+
+priv fn unique_external_slot(canonical: str, mut used_lower: std.BTreeMap<str, bool>) -> str {
+    let candidate: str = ba_commands.render_export.policy.external_slot(canonical);
+    let low_c: str = ba_commands.jv.lower(candidate);
+    if set_add(mut used_lower, low_c) {
+        return candidate;
+    }
+    let cb: Vec<u8> = str_bytes(canonical);
+    let hash: str = ba_commands.jv.blake3_hex(cb.view_of());
+    let leaf: str = ba_commands.render_export.policy.sanitize_portable_filename(canonical);
+    let full: str = "_ext/${hash}/${leaf}";
+    let low_full: str = ba_commands.jv.lower(full);
+    set_add(mut used_lower, low_full);
+    full
+}
+
+pub fn Plan.capture(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Plan, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    let blend: str = engine.file_path_val.clone();
+    let collected = match eligible_with_mode(engine, volumes) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    };
+    let refs: Vec<ExternalRef> = collected.refs.clone();
+    let absent: Vec<str> = collected.absent_ies.clone();
+    let warnings: Vec<str> = collected.warnings.clone();
+    if refs.len() == 0 && absent.len() == 0 {
+        return .Ok(Plan { inner: .None });
+    }
+
+    let grant: Option<Grant> = .None;
+    match project_root(blend) {
+        .Some(root) => {
+            match ba_commands.path.parent(blend) {
+                .Some(base_dir) => {
+                    match root.open(base_dir) {
+                        .Some((proj, scope)) => {
+                            if path_starts_with(blend, scope.path) {
+                                grant = .Some(Grant { project_dir: proj.directory(), root: scope });
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let scene_slot: str = "";
+    let scene_in_root: bool = false;
+    match grant {
+        .Some(g) => {
+            match ba_commands.path.strip_prefix_path(blend, g.root.path) {
+                .Some(rel0) => {
+                    let rel: str = ba_commands.path.to_slash(rel0);
+                    if ba_farm.linked_name_portable(rel)
+                        && rel != "_ext"
+                        && ba_commands.jv.strip_prefix(rel, "_ext/").is_none()
+                    {
+                        scene_slot = rel.clone();
+                        scene_in_root = true;
+                    } else {
+                        scene_slot = sanitize_blend_slot(blend);
+                        scene_in_root = false;
+                    }
+                }
+                .None => {
+                    scene_slot = sanitize_blend_slot(blend);
+                    scene_in_root = false;
+                }
+            }
+        }
+        .None => {
+            scene_slot = sanitize_blend_slot(blend);
+            scene_in_root = false;
+        }
+    }
+
+    let used_lower: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>();
+    let scene_low: str = ba_commands.jv.lower(scene_slot);
+    set_add(mut used_lower, scene_low);
+
+    let slot_by_canonical: std.BTreeMap<str, (str, bool, bool)> = std.BTreeMap.new<str, (str, bool, bool)>();
+    let observed_bases: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new<str, Vec<str>>();
+    let main_rewrites: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>();
+    let empty_str: str = "";
+    let ai: u64 = 0;
+    while ai < absent.len() {
+        let raw: str = absent[ai].clone();
+        let ev: str = empty_str.clone();
+        main_rewrites.insert(move raw, move ev);
+        ai = ai + 1;
+    }
+    let lib_rewrites: std.BTreeMap<str, std.BTreeMap<str, str>> = std.BTreeMap.new<str, std.BTreeMap<str, str>>();
+
+    let pending_libs: Vec<u64> = Vec.new<u64>();
+    let ri: u64 = 0;
+    while ri < refs.len() {
+        if refs[ri].is_library {
+            pending_libs.push(ri);
+        }
+        ri = ri + 1;
+    }
+    let placed_libs: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>();
+    let ordered_idx: Vec<u64> = Vec.new<u64>();
+    while pending_libs.len() > 0 {
+        let before: u64 = pending_libs.len();
+        let next_pending: Vec<u64> = Vec.new<u64>();
+        let pi: u64 = 0;
+        while pi < pending_libs.len() {
+            let idx: u64 = pending_libs[pi];
+            let owner_lib_opt: Option<str> = refs[idx].owner_library.clone();
+            let ready: bool = match owner_lib_opt {
+                .None => true,
+                .Some(parent) => placed_libs.contains(parent),
+            };
+            if ready {
+                let canon: str = refs[idx].canonical.clone();
+                placed_libs.insert(move canon, true);
+                ordered_idx.push(idx);
+            } else {
+                next_pending.push(idx);
+            }
+            pi = pi + 1;
+        }
+        if next_pending.len() == before {
+            return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY));
+        }
+        pending_libs = next_pending;
+    }
+    let non_i: u64 = 0;
+    while non_i < refs.len() {
+        if !refs[non_i].is_library {
+            ordered_idx.push(non_i);
+        }
+        non_i = non_i + 1;
+    }
+
+    let oi: u64 = 0;
+    while oi < ordered_idx.len() {
+        let idx: u64 = ordered_idx[oi];
+        let ext_is_library: bool = refs[idx].is_library;
+        let ext_canonical: str = refs[idx].canonical.clone();
+        let ext_resolved: str = refs[idx].resolved.clone();
+        let ext_raw: str = refs[idx].raw.clone();
+        let ext_owner_base: str = refs[idx].owner_base.clone();
+        let ext_owner_library: Option<str> = refs[idx].owner_library.clone();
+
+        if ext_is_library && !is_uncompressed_blend(ext_canonical) {
+            return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY));
+        }
+        if ext_is_library {
+            let bases = match observed_bases.get_cloned(ext_canonical) {
+                .Some(v) => v,
+                .None => Vec.new<str>(),
+            };
+            if !ba_commands.jv.contains_str(bases.view_of(), ext_resolved) {
+                let rval: str = ext_resolved.clone();
+                bases.push(move rval);
+            }
+            let key: str = ext_canonical.clone();
+            observed_bases.insert(move key, move bases);
+        }
+
+        let owner_slot: str = "";
+        let owner_in_root: bool = false;
+        match ext_owner_library {
+            .None => {
+                owner_slot = scene_slot.clone();
+                owner_in_root = scene_in_root;
+            }
+            .Some(lib_canon) => {
+                match slot_by_canonical.get_cloned(lib_canon) {
+                    .Some(t) => {
+                        let (slot_v, in_root_v, _) = t;
+                        owner_slot = slot_v;
+                        owner_in_root = in_root_v;
+                    }
+                    .None => return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY)),
+                }
+            }
+        }
+
+        let slot: str = "";
+        match slot_by_canonical.get_cloned(ext_canonical) {
+            .Some(existing) => {
+                let (s, _, _) = existing;
+                slot = s;
+            }
+            .None => {
+                let chosen: Option<(str, bool)> = .None;
+                if owner_in_root {
+                    match grant {
+                        .Some(g) => {
+                            if ba_commands.jv.strip_prefix(ext_raw, "//").is_some() {
+                                let root_opt: Option<str> = .Some(g.root.path.clone());
+                                match resolve(ext_raw, ext_owner_base, root_opt) {
+                                    .Ok(_) => {
+                                        let rel_lex_opt: Option<str> = ba_commands.path.strip_prefix_path(ext_resolved, g.root.path);
+                                        let rel_canon_opt: Option<str> = ba_commands.path.strip_prefix_path(ext_canonical, g.project_dir);
+                                        match (rel_lex_opt, rel_canon_opt) {
+                                            (.Some(lex_s), .Some(canon_s)) => {
+                                                let lex_norm: str = ba_commands.path.to_slash(lex_s);
+                                                let canon_norm: str = ba_commands.path.to_slash(canon_s);
+                                                let native_ok: bool = match native_relative_slot(owner_slot, ext_raw) {
+                                                    .Some(n) => n == lex_norm,
+                                                    .None => false,
+                                                };
+                                                if lex_norm == canon_norm
+                                                    && ba_farm.linked_name_portable(lex_norm)
+                                                    && lex_norm != "_ext"
+                                                    && ba_commands.jv.strip_prefix(lex_norm, "_ext/").is_none()
+                                                    && native_ok
+                                                {
+                                                    let low_key: str = ba_commands.jv.lower(lex_norm);
+                                                    if set_add(mut used_lower, low_key) {
+                                                        let lex_copy: str = lex_norm.clone();
+                                                        chosen = .Some((lex_copy, true));
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                let (slot_val, in_root_val) = match chosen {
+                    .Some(pair) => pair,
+                    .None => {
+                        let us: str = unique_external_slot(ext_canonical, mut used_lower);
+                        (us, false)
+                    }
+                };
+                let key: str = ext_canonical.clone();
+                let slot_copy: str = slot_val.clone();
+                let value: (str, bool, bool) = (slot_copy, in_root_val, ext_is_library);
+                slot_by_canonical.insert(move key, move value);
+                slot = slot_val;
+            }
+        }
+
+        let native_slot_opt: Option<str> = native_relative_slot(owner_slot, ext_raw);
+        let need_rewrite: bool = match native_slot_opt {
+            .Some(n) => n != slot,
+            .None => true,
+        };
+        if need_rewrite {
+            let target: str = relative_blender_path(owner_slot, slot);
+            if target.len() >= 1024 {
+                return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE));
+            }
+            match ext_owner_library {
+                .None => {
+                    record_rewrite(mut main_rewrites, ext_raw, target);
+                }
+                .Some(lib_canon) => {
+                    let lmap = match lib_rewrites.get_cloned(lib_canon) {
+                        .Some(m) => m,
+                        .None => std.BTreeMap.new<str, str>(),
+                    };
+                    record_rewrite(mut lmap, ext_raw, target);
+                    let lk: str = lib_canon.clone();
+                    lib_rewrites.insert(move lk, move lmap);
+                }
+            }
+        }
+        oi = oi + 1;
+    }
+
+    if slot_by_canonical.len() > ba_farm.linked_MAX_FILES {
+        return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE));
+    }
+
+    let external_bytes: u64 = 0;
+    let library_slots: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>();
+    let entries: Vec<Entry> = Vec.with_capacity<Entry>(slot_by_canonical.len());
+    let sc_entries: Vec<(str, (str, bool, bool))> = slot_by_canonical.entries_cloned();
+    let ei: u64 = 0;
+    while ei < sc_entries.len() {
+        let (canonical, meta_tuple) = sc_entries[ei].clone();
+        let (slot, _in_root, is_library) = meta_tuple;
+        let meta = match ba_commands.path.stat_follow(canonical) {
+            .Ok(m) => m,
+            .Err(e) => return .Err(io_to_export(canonical, e)),
+        };
+        let is_file: bool = match meta.kind {
+            .File => true,
+            _ => false,
+        };
+        if !is_file || meta.len == 0 {
+            return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.MISSING_DATA));
+        }
+        external_bytes = match ba_commands.jv.add_u64(external_bytes, meta.len) {
+            .Some(v) => v,
+            .None => return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE)),
+        };
+        match export_size(external_bytes) {
+            .Ok(_) => {}
+            .Err(code) => return .Err(ba_commands.render_export.policy.ExportError.reason(code)),
+        }
+        let owner_blends = match observed_bases.remove(canonical.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<str>(),
+        };
+        if !ba_commands.jv.contains_str(owner_blends.view_of(), canonical) {
+            let cval: str = canonical.clone();
+            owner_blends.push(move cval);
+        }
+        if is_library {
+            let rel_scene: str = relative_blender_path(scene_slot, slot);
+            if rel_scene.len() >= 1024 {
+                return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE));
+            }
+            let lk: str = canonical.clone();
+            let lv: str = slot.clone();
+            library_slots.insert(move lk, move lv);
+        }
+        let rewrites = match lib_rewrites.remove(canonical.clone()) {
+            .Some(m) => m,
+            .None => std.BTreeMap.new<str, str>(),
+        };
+        entries.push(Entry {
+            slot: slot.clone(),
+            canonical: canonical.clone(),
+            owner_blends: owner_blends,
+            is_library: is_library,
+            rewrites: rewrites,
+        });
+        ei = ei + 1;
+    }
+
+    let lib_entries: Vec<(str, str)> = library_slots.entries_cloned();
+    let li: u64 = 0;
+    while li < lib_entries.len() {
+        let (_, owner_slot_v) = lib_entries[li].clone();
+        let lj: u64 = 0;
+        while lj < lib_entries.len() {
+            let (_, target_slot_v) = lib_entries[lj].clone();
+            let p: str = relative_blender_path(owner_slot_v, target_slot_v);
+            if p.len() >= 1024 {
+                return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE));
+            }
+            lj = lj + 1;
+        }
+        li = li + 1;
+    }
+
+    sort_entries(mut entries);
+    .Ok(Plan {
+        inner: .Some(BundlePlan {
+            blend: blend,
+            scene: scene_slot,
+            main_rewrites: main_rewrites,
+            library_slots: library_slots,
+            entries: entries,
+            external_bytes: external_bytes,
+            warnings: warnings,
+        }),
+    })
+}
+
+pub fn Plan.warnings(p: Plan) -> Vec<str> {
+    if p.inner is .Some(pl) {
+        pl.warnings.clone()
+    } else {
+        Vec.new<str>()
+    }
+}
+
+pub fn Plan.external_bytes(p: Plan) -> u64 {
+    if p.inner is .Some(pl) {
+        pl.external_bytes
+    } else {
+        0u64
+    }
+}
+
+pub fn Plan.rewrite_main(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs } {
+    if p.inner is .Some(plan) {
+        let main_lib_ctx = ba_commands.blend_digest.LibraryRewriteContext {
+            rewrites: plan.main_rewrites.entries_cloned(),
+            base_dir: scratch.clone(),
+        };
+        match ba_commands.blend_digest.copy_with_rewritten_paths(
+            bytes.view_of(),
+            main_lib_ctx,
+        ) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err(ba_commands.render_export.policy.ExportError.reason("export_open_failed")),
+        }
+    } else {
+        .Ok(bytes)
+    }
+}
+
+pub fn Plan.append_linked(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs } {
+    if p.inner is .Some(plan) {
+        if plan.entries.len() == 0 {
+            return .Ok(bytes);
+        }
+        let out: Vec<u8> = bytes;
+        let index = ba_farm.LinkedIndex {
+            scene: plan.scene.clone(),
+            scene_len: out.len(),
+            files: Vec.with_capacity<ba_farm.LinkedEntry>(plan.entries.len()),
+        };
+        let total: u64 = out.len();
+        let max_export: u64 = ba_farm.MAX_SCENE_BYTES;
+        let ei: u64 = 0;
+        while ei < plan.entries.len() {
+            let entry = plan.entries[ei];
+            let remaining: u64 = std.u64.saturating_sub(max_export, total);
+            let file_bytes = match read_verified_file(entry.canonical, remaining) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            };
+            let expected: u64 = file_bytes.len();
+            let written: u64 = 0;
+            if !entry.is_library && entry.rewrites.is_empty() {
+                if expected == 0 {
+                    return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.MISSING_DATA));
+                }
+                written = expected;
+                out.append_move(move file_bytes);
+            } else {
+                if expected == 0 || expected > remaining {
+                    return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.MISSING_DATA));
+                }
+                let lib_ctx = ba_commands.blend_digest.LibraryRewriteContext {
+                    rewrites: entry.rewrites.entries_cloned(),
+                    base_dir: scratch.clone(),
+                };
+                let rewritten = match ba_commands.blend_digest.copy_with_rewritten_paths(
+                    file_bytes.view_of(),
+                    lib_ctx,
+                ) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(ba_commands.render_export.policy.ExportError.reason("export_open_failed")),
+                };
+                written = expected;
+                out.append_move(move rewritten);
+            }
+            total = match ba_commands.jv.add_u64(total, written) {
+                .Some(v) => v,
+                .None => return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE)),
+            };
+            match export_size(total) {
+                .Ok(_) => {}
+                .Err(code) => return .Err(ba_commands.render_export.policy.ExportError.reason(code)),
+            }
+            let entry_out = ba_farm.LinkedEntry { name: entry.slot.clone(), len: written };
+            index.files.push(move entry_out);
+            ei = ei + 1;
+        }
+        let footer: Vec<u8> = ba_farm.linked_index_encode(index, true);
+        let total_with_footer: u64 = match ba_commands.jv.add_u64(total, footer.len()) {
+            .Some(v) => v,
+            .None => return .Err(ba_commands.render_export.policy.ExportError.reason(ba_commands.render_export.policy.TOO_LARGE)),
+        };
+        match export_size(total_with_footer) {
+            .Ok(_) => {}
+            .Err(code) => return .Err(ba_commands.render_export.policy.ExportError.reason(code)),
+        }
+        out.append_move(move footer);
+        .Ok(out)
+    } else {
+        .Ok(bytes)
+    }
+}
+
+pub fn Plan.seal(p: Plan, move bytes: Vec<u8>, scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs } {
+    let rewritten = match Plan.rewrite_main(p, move bytes, scratch) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    };
+    Plan.append_linked(p, move rewritten, scratch)
+}

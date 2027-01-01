@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.gpu_hook
+
+/// Combined GPU buffer budget of one stack, in bytes.
+pub const DEFAULT_BUDGET: u64 = 536870912u64
+
+/// The resident GPU stacks this session installed, keyed by target object name.
+pub struct GpuHooks {
+    pub installed: std.BTreeMap<str, ba_commands.dom.GpuStackSpec>
+}
+
+/// Empty session hook table.
+pub fn GpuHooks.new() -> GpuHooks {
+    GpuHooks { installed: std.BTreeMap.new<str, ba_commands.dom.GpuStackSpec>() }
+}
+
+/// Index of the object named `name` in the engine document, if any.
+pub fn object_index(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n: u64 = e.doc.objects.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.objects.get_view(i) is .Some(o) {
+            if o.name == name {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Mesh datablock id referenced by the object at `idx` (0 when unavailable).
+pub fn object_data_id(e: ba_commands.dom.NativeEngine, idx: u64) -> u64 {
+    if e.doc.objects.get_view(idx) is .Some(o) {
+        return o.data_id
+    }
+    0u64
+}
+
+/// Whether the document contains a mesh datablock with id `mesh_id`.
+pub fn mesh_exists(e: ba_commands.dom.NativeEngine, mesh_id: u64) -> bool {
+    let n: u64 = e.doc.meshes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.meshes.get_view(i) is .Some(m) {
+            if m.id == mesh_id {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether the object named `name` exists and is a MESH object.
+pub fn object_is_mesh(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    let idx_opt: Option<u64> = ba_commands.physics.gpu_hook.object_index(e, name)
+    if idx_opt is .Some(idx) {
+        if e.doc.objects.get_view(idx) is .Some(o) {
+            if o.obj_type == "MESH" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Drop session hooks and engine attachments whose target object is gone or is no longer a mesh.
+pub fn GpuHooks.refresh(
+    mut h: GpuHooks,
+    mut e: ba_commands.dom.NativeEngine
+) -> Result<(), ba_protocol.CommandError> {
+    let engine_changed: bool = false
+    let keys: Vec<str> = h.installed.keys_cloned()
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let k_opt: Option<str> = keys.get_cloned(i)
+        if k_opt is .Some(k) {
+            if !ba_commands.physics.gpu_hook.object_is_mesh(e, k) {
+                if h.installed.remove(k) is .Some(_) {
+                    if e.gpu_stacks.remove(k) is .Some(_) {
+                        engine_changed = true
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let ekeys: Vec<str> = e.gpu_stacks.keys_cloned()
+    let en: u64 = ekeys.len()
+    let j: u64 = 0u64
+    while j < en {
+        let ek_opt: Option<str> = ekeys.get_cloned(j)
+        if ek_opt is .Some(ek) {
+            if !ba_commands.physics.gpu_hook.object_is_mesh(e, ek) {
+                if e.gpu_stacks.remove(ek) is .Some(_) {
+                    engine_changed = true
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    if engine_changed {
+        e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+        e.eval_dirty = true
+    }
+    .Ok(())
+}
+
+/// Attach `spec` to the mesh object `object`, replacing any stack it already has.
+pub fn GpuHooks.install(
+    mut h: GpuHooks,
+    mut e: ba_commands.dom.NativeEngine,
+    object: str,
+    spec: ba_commands.dom.GpuStackSpec
+) -> Result<(), ba_protocol.CommandError> {
+    h.refresh(mut e)?
+    let idx_opt: Option<u64> = ba_commands.physics.gpu_hook.object_index(e, object)
+    let .Some(idx) = idx_opt else {
+        return .Err(ba_commands.jv.err_not_found_hint(
+            "GPU stack target object '${object}' was not found",
+            "Create the mesh object before installing a GPU stack on it."
+        ))
+    }
+    if !ba_commands.physics.gpu_hook.object_is_mesh(e, object) {
+        return .Err(ba_commands.jv.err_state_hint(
+            "GPU stack target '${object}' is not a mesh object",
+            "GPU stacks can only be attached to MESH objects."
+        ))
+    }
+    let data_id: u64 = ba_commands.physics.gpu_hook.object_data_id(e, idx)
+    if data_id != 0u64 {
+        if !ba_commands.physics.gpu_hook.mesh_exists(e, data_id) {
+            return .Err(ba_commands.jv.err_state_hint(
+                "GPU stack target '${object}' has no evaluated mesh data",
+                "Ensure the mesh datablock exists before attaching a GPU stack."
+            ))
+        }
+    }
+    let stored: ba_commands.dom.GpuStackSpec = spec.clone()
+    stored.object = object.clone()
+    let gk: str = object.clone()
+    let gv: ba_commands.dom.GpuStackSpec = stored.clone()
+    e.gpu_stacks.insert(move gk, move gv)
+    let hk: str = object.clone()
+    h.installed.insert(move hk, move stored)
+    e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+    e.eval_dirty = true
+    .Ok(())
+}
+
+/// Detach the stack of `object`. Returns whether this session had one for it.
+pub fn GpuHooks.uninstall(
+    mut h: GpuHooks,
+    mut e: ba_commands.dom.NativeEngine,
+    object: str
+) -> Result<bool, ba_protocol.CommandError> {
+    h.refresh(mut e)?
+    let had_hook: bool = false
+    if h.installed.remove(object) is .Some(_) {
+        had_hook = true
+    }
+    if !had_hook {
+        return .Ok(false)
+    }
+    let removed_engine: bool = false
+    if e.gpu_stacks.remove(object) is .Some(_) {
+        removed_engine = true
+    }
+    if removed_engine {
+        e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+        e.eval_dirty = true
+    }
+    .Ok(true)
+}
+
+/// Reattach all session stacks after reopening the document; returns how many were attached.
+pub fn GpuHooks.reinstall(
+    mut h: GpuHooks,
+    mut e: ba_commands.dom.NativeEngine
+) -> Result<u64, ba_protocol.CommandError> {
+    h.refresh(mut e)?
+    let keys: Vec<str> = h.installed.keys_cloned()
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let k_opt: Option<str> = keys.get_cloned(i)
+        if k_opt is .Some(k) {
+            if !ba_commands.physics.gpu_hook.object_is_mesh(e, k) {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "GPU stack target '${k}' is no longer a mesh object",
+                    "Remove the stale GPU stack or recreate the mesh object."
+                ))
+            }
+            let idx_opt: Option<u64> = ba_commands.physics.gpu_hook.object_index(e, k)
+            if idx_opt is .Some(idx) {
+                let data_id: u64 = ba_commands.physics.gpu_hook.object_data_id(e, idx)
+                if data_id != 0u64 {
+                    if !ba_commands.physics.gpu_hook.mesh_exists(e, data_id) {
+                        return .Err(ba_commands.jv.err_state_hint(
+                            "GPU stack target '${k}' has no evaluated mesh data",
+                            "Ensure the mesh datablock exists before reinstalling the GPU stack."
+                        ))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let count: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let k_opt: Option<str> = keys.get_cloned(j)
+        if k_opt is .Some(k) {
+            let spec_opt: Option<ba_commands.dom.GpuStackSpec> = h.installed.get_cloned(k)
+            if spec_opt is .Some(spec) {
+                let stored: ba_commands.dom.GpuStackSpec = spec.clone()
+                stored.object = k.clone()
+                let gk: str = k.clone()
+                e.gpu_stacks.insert(move gk, move stored)
+                count = count + 1u64
+            }
+        }
+        j = j + 1u64
+    }
+    if count > 0u64 {
+        e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+        e.eval_dirty = true
+    }
+    .Ok(count)
+}
+
+/// Whether this session has a stack installed on `object`.
+pub fn GpuHooks.is_installed(h: GpuHooks, object: str) -> bool {
+    h.installed.contains(object)
+}
+
+/// Names of objects with an installed stack, sorted.
+pub fn GpuHooks.objects(h: GpuHooks) -> Vec<str> {
+    h.installed.keys_cloned()
+}
+
+/// Forget all session hooks without touching the engine.
+pub fn GpuHooks.clear(mut h: GpuHooks) {
+    h.installed.clear()
+}
+
+/// Number of stacks tracked by this session.
+pub fn GpuHooks.len(h: GpuHooks) -> u64 {
+    h.installed.len()
+}

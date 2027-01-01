@@ -1,0 +1,1173 @@
+namespace ba_edit
+
+// Ports of crates/ba-edit/tests/ingest.rs, tests/codec.rs and the embedded
+// codec/movie.rs and codec/sequence.rs tests.
+
+// ---- Shared helpers (priv prefix ict_) ----
+
+priv const ICT_SILENT_MOV_B64: str = "AAAAFGZ0eXBxdCAgIAUDAHF0ICAAAAAIZnJlZQAAALxtZGF0AAAAAgkQAAAAK2WIhAAa/+z/wlX/2PZEor//33y563lyxMgk7iaL1zzhOKNAzUJ/eVzmnf0AAAACCTAAAAAOQZojHQC0INf//tqmWqIAAAACCVAAAAAJQZ5BQg1/AAkpAAAAAglQAAAACQGeYkQa/wAJKAAAAAIJMAAAAA9BmmY0ToBaEGv//tqmWqMAAAACCVAAAAALQZ6ERREsGv8ACSkAAAACCVAAAAAJAZ6lRBr/AAkpAAAD9G1vb3YAAABsbXZoZAAAAADnXLgT51y4EwAACWAAAAK8AAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAANDdHJhawAAAFx0a2hkAAAAB+dcuBPnXLgTAAAAAQAAAAAAAAK8AAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAABgAAAAQAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAAACvAAAAMgAAQAAAAACYm1kaWEAAAAgbWRoZAAAAADnXLgT51y4EwAACWAAAAK8VcQAAAAAAC1oZGxyAAAAAG1obHJ2aWRlAAAAAAAAAAAAAAAADFZpZGVvSGFuZGxlcgAAAg1taW5mAAAAFHZtaGQAAAABAECAAIAAgAAAAAAhaGRscgAAAABkaGxyYWxpcwAAAAAAAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMYWxpcwAAAAEAAAGsc3RibAAAAOBzdHNkAAAAAAAAAAEAAADQYXZjMQAAAAAAAAABAAAAAAAAAAAAAAIAAAACAABgAEAASAAAAEgAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABj//wAAADZhdmNDAWQAFP/hABtnZAAUrNlGJsBagICA0oAAAAMAgAAAGEeKFMsBAARo77yw/fj4AAAAABRidHJ0AAAAAAAgAAAAABNJAAAAEmNvbHJuY2xjAAEAAQABAAAACmZpZWwBAAAAABBwYXNwAAAAAQAAAAEAAAAAAAAAGHN0dHMAAAAAAAAAAQAAAAcAAABkAAAAFHN0c3MAAAAAAAAAAQAAAAEAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAcAAAABAAAAMHN0c3oAAAAAAAAAAAAAAAcAAAA1AAAAGAAAABMAAAATAAAAGQAAABUAAAATAAAAOGN0dHMAAAAAAAAABQAAAAEAAADIAAAAAQAAAZAAAAACAAAAZAAAAAEAAAGQAAAAAgAAAGQAAAAUc3RjbwAAAAAAAAABAAAAJAAAAFl1ZHRhAAAAUW1ldGEAAAAAAAAAIWhkbHIAAAAAbWhscm1kaXIAAAAAAAAAAAAAAAAAAAAAJGlsc3QAAAAcqXRvbwAAABRkYXRhAAAAAQAAAAB4MjY0AAAAPXVkdGEAAAA1bWV0YQAAAAAAAAAhaGRscgAAAABtaGxybWRpcgAAAAAAAAAAAAAAAAAAAAAIaWxzdA=="
+
+priv const ICT_TINY_OGG_B64: str = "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EErKnINQSkqZcxBKSSmUkkpKrYVSSkqptQIAAAocAAACbNCUWByg0JCVAEAqAIDBcSzL80RRNWXZsSTPE0XTVFXbdizL80TRNFXVti3PE0XTVFXX1XXL80TRVFXVdXXdE0XVVFXXlWXf90TRNFXVdWXZ903TdFXXlWXb9n3TNFXXdWVZtn1hdVXXlWXb1m1jWFXXdWXZtm1dOW7d1nXhF4ZhmNq67vu+LwzH8EwDAMATHACACmxYHeGkaCyw0JCVAEAGAABhDEIGIYUMQkghhZRCSCklAABgwAEAIMCEMlBoyEoAIBUAACDEWmuttdZaYqm11lprrbWGSmuttdZaa6211lprrbXWWmuttdZaa6211lprrbXWWmuttZRSSimllFJKKaWUUkoppZRSSimllFJKKaWUUkoppZRSSimllFJKKaWUUkoppZRSSimllFJKKRUA6FfhAOD/YMPqCCdFY4GFhqwEAMIBAABjlGIMOukkpNQw5RiEUlJJpZVGMecglJJSSq1VzklIpaXWWouxck5KSSm1FluMHYSUWmotxhhj7CCklFprMcYYYyilpRhjrDHWWkNJqbUYY4w111pSai3GWmutufeSUosxxlxr7rmX1mKsteacc849tRZjrTXn3HPwqbUYY8619957UK3FWGuuOQfhewEA3A0OABAJNs6wknRWOBpcaMhKACAkAIBAiDHGnHMOQgghREox5pxzEEIIIYRIKcaccw5CCCGEkDHmnHMQQgihlFIyxpxzDkIIJZRQSuaccxBCCKGUUkrJnHMOQgghlFJKKR10EEIIoZRSSimlcw5CCKGUUkoppYQQQiillFJKKaWUEEIIpZRSSimllBJCCKWUUkoppZRSQgihlFJKKaWkUkoIoZRSSimllFJKCSGUUkoppZRSSimhhFJKKaWUUkopJZRQSimllFJKKqUUAABw4AAAEGAEnWRUWYSNJlx4AAoNWQkAAAEAIM5abClGRjHnIIbIIMQghgopxZy1DCmDHKZMKYSUlc4xhoiTFlsLFQMAAEAQAEAgZAKBAigwkAEABwgJUgBAYYGhQ4QIEKPAwLi4tAEACEJkhkhELAaJCdVAUTEdACwuMOQDQIbGRtrFBXQZ4IIu7joQQhCCEMTiAApIwMEJNzzxhifc4ASdolIHAQAAAABwAAAPAADHBhAR0RxHh8cHSIjICElJAAAAAADQAMAHAMBhAkRENMfR4fEBEiIyQlISAAAAAAAAAAAABAQEAAAAAAACAAAABARPZ2dTAAQBAAAAAAAAAByPm1MCAAAArDvU5gIBAQAK"
+priv const ICT_TINY_OGG_B64_LEN: u64 = 3681
+
+priv fn ict_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let v = data.to_vec()
+    std.sys.Fs.write(path, v) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("write failed: ${path}")
+    }
+}
+
+priv fn ict_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("read failed: ${path}")
+    }
+}
+
+priv fn ict_exists(path: str) -> bool needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("exists failed: ${path}")
+    }
+}
+
+priv fn ict_remove(path: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("remove failed: ${path}")
+    }
+}
+
+priv fn ict_mkdir_all(path: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("mkdir failed: ${path}")
+    }
+}
+
+priv fn ict_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ict_u8_abs_diff(a: u8, b: u8) -> u8 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+priv fn ict_json(text: str) -> std.json.Value fails { ba_edit.Error } {
+    ba_edit.j_parse(text)?
+}
+
+priv fn ict_ops(text: str) -> Vec<ba_edit.Op> fails { ba_edit.Error } {
+    let v = ict_json(text)?
+    let items = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.Op>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(ba_edit.Op.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn ict_req_value(action: str, move args: std.json.Value) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("action", ba_edit.j_str(action)))
+    pairs.push(("args", move args))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn ict_req(action: str, move args_pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let args = ba_edit.j_obj(move args_pairs)
+    ict_req_value(action, move args)
+}
+
+priv fn ict_inspect_req(key: str, file: str) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    pairs.push((key.clone(), ba_edit.j_str(file)))
+    ict_req("get", move pairs)
+}
+
+priv fn ict_b64(s: str) -> Vec<u8> fails { ba_edit.Error } {
+    let enc = std.bytes.of_str(s)
+    std.enc.base64_decode_vec(enc.view_of(), .Standard) catch {
+        std.Malformed { .. } => fail ba_edit.err("invalid base64")
+    }
+}
+
+priv fn ict_require_media() -> bool needs { std.sys.Env, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let require = match std.sys.Env.var("BAKU_REQUIRE_MEDIA") {
+        .Some(v) => v == "1",
+        .None => false
+    }
+    if ba_edit.codec.is_available() {
+        return true
+    }
+    if require {
+        fail ba_edit.err("BAKU_REQUIRE_MEDIA=1 but libba_media is unavailable")
+    }
+    false
+}
+
+priv fn ict_exit_ok(ex: std.sys.Exit) -> bool {
+    match ex {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false
+    }
+}
+
+priv fn ict_run_cmd(program: str, args: [str], cwd_opt: Option<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match cwd_opt {
+        .Some(cwd) => std.sys.in_dir(mut cmd, cwd),
+        .None => {}
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out = try {
+        let o = std.sys.Process.run_status(cmd)?
+        .Some(o)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    out
+}
+
+priv fn ict_j_u64(v: std.json.Value) -> u64 fails { ba_edit.Error } {
+    if v.as_u64() is .Some(n) {
+        return n
+    }
+    if v.as_str() is .Some(s) {
+        std.num.parse_u64(s.clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail ba_edit.err("expected u64")
+        }
+    } else {
+        fail ba_edit.err("expected u64")
+    }
+}
+
+priv fn ict_frame_rgb(w: u32, h: u32, rgb: [u8; 3]) -> Result<ba_imaging.RgbImage, ba_edit.Error> {
+    let r: Result<ba_imaging.RgbImage, ba_imaging.Error> = try ba_imaging.RgbImage.from_pixel(w, h, rgb)
+    match r {
+        .Ok(img) => .Ok(img),
+        .Err(e) => .Err(ba_edit.img_err(e))
+    }
+}
+
+priv fn ict_write_png(path: str, img: ba_imaging.RgbImage) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes = ba_imaging.encode_png_rgb8(img) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("png encode failed")
+    }
+    ict_write(path, bytes.view_of())?
+}
+
+priv fn ict_write_png_solid(path: str, w: u32, h: u32, rgb: [u8; 3]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let img = ict_frame_rgb(w, h, rgb)?
+    ict_write_png(path, img)?
+}
+
+priv fn ict_make_wav_bytes(
+    rate: u32,
+    bits: u32,
+    float: bool,
+    channels: u32
+) -> Vec<u8> fails { ba_edit.Error } {
+    let frames: u32 = rate / 10u32
+    let count: u64 = frames.to_u64() * channels.to_u64()
+    let scale: f64 = if bits == 16u32 {
+        32768.0f64
+    } else if bits == 24u32 {
+        8388608.0f64
+    } else {
+        2147483648.0f64
+    }
+    if float {
+        let samples = Vec.with_capacity<f32>(count)
+        let i: u32 = 0u32
+        while i < frames {
+            let v: f64 = 0.25f64 * std.f64.sin(std.f64.TAU * 1000.0f64 * i.to_f64() / rate.to_f64())
+            let c: u32 = 0u32
+            while c < channels {
+                let x: f64 = if c == 0u32 { v } else { -v }
+                samples.push(x.to_f32())
+                c += 1u32
+            }
+            i += 1u32
+        }
+        return ba_edit.wav_encode_f32(samples.view_of(), channels.to_u16(), rate)?
+    }
+    if bits == 16u32 {
+        let samples = Vec.with_capacity<i16>(count)
+        let i: u32 = 0u32
+        while i < frames {
+            let v: f64 = 0.25f64 * std.f64.sin(std.f64.TAU * 1000.0f64 * i.to_f64() / rate.to_f64())
+            let c: u32 = 0u32
+            while c < channels {
+                let x: f64 = if c == 0u32 { v } else { -v }
+                samples.push(std.f64.trunc(x * scale).to_i32().to_i16())
+                c += 1u32
+            }
+            i += 1u32
+        }
+        return ba_edit.wav_encode_pcm16(samples.view_of(), channels.to_u16(), rate)?
+    }
+    let samples = Vec.with_capacity<i32>(count)
+    let i: u32 = 0u32
+    while i < frames {
+        let v: f64 = 0.25f64 * std.f64.sin(std.f64.TAU * 1000.0f64 * i.to_f64() / rate.to_f64())
+        let c: u32 = 0u32
+        while c < channels {
+            let x: f64 = if c == 0u32 { v } else { -v }
+            samples.push(std.f64.trunc(x * scale).to_i32())
+            c += 1u32
+        }
+        i += 1u32
+    }
+    if bits == 24u32 {
+        return ba_edit.wav_encode_pcm24_extensible(samples.view_of(), channels.to_u16(), rate)?
+    }
+    ba_edit.wav_encode_pcm32(samples.view_of(), channels.to_u16(), rate)?
+}
+
+priv fn ict_wav_rate_case(
+    dir: str,
+    rate: u32,
+    bits: u32,
+    float: bool,
+    channels: u32
+) -> () needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    ict_mkdir_all(dir.clone())?
+    let bytes = ict_make_wav_bytes(rate, bits, float, channels)?
+    ict_write(ba_edit.path_join(dir.clone(), "in.wav"), bytes.view_of())?
+    let req = ict_inspect_req("audio", "in.wav")
+    if channels > 2u32 || rate < 8000u32 || rate > 192000u32 {
+        let res: Result<std.json.Value, ba_edit.Error> = try ba_edit.request(dir.clone(), req)
+        assert res.is_err()
+        return
+    }
+    let review = ba_edit.request(dir.clone(), req)?
+    assert ba_edit.j_req_u64(review, "source_channels")? == channels.to_u64()
+    assert ba_edit.j_req_u32(review, "source_sample_rate")? == rate
+    assert ba_edit.j_req_u64(review, "samples")? == 4800u64
+    let peaks = ba_edit.j_as_arr(ba_edit.j_req(review, "hum_peaks")?)?
+    assert peaks.len() > 0u64
+    let hz = ba_edit.j_req_f64(peaks[0].clone(), "hz")?
+    assert std.f64.abs(hz - 1000.0f64) < 0.5f64
+    let objects = ict_exists(ba_edit.path_join(dir.clone(), ".baku-edit/objects"))?
+    assert objects == (rate != 48000u32)
+}
+
+@overflow(wrap)
+priv fn ict_ogg_crc_byte(crc: u32, byte: u8) -> u32 {
+    let c: u32 = crc ^ (byte.to_u32() << 24u32)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if (c & 0x80000000u32) != 0u32 {
+            c = (c << 1u32) ^ 0x04c11db7u32
+        } else {
+            c = c << 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn ict_ogg_crc(bytes: [u8]) -> u32 {
+    let crc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        crc = ict_ogg_crc_byte(crc, bytes[i])
+        i += 1u64
+    }
+    crc
+}
+
+priv fn ict_put_u32_le(mut d: Vec<u8>, at: u64, v: u32) {
+    d[at] = (v & 0xffu32).to_u8()
+    d[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    d[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    d[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn ict_put_u64_le(mut d: Vec<u8>, at: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        d[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+}
+
+priv fn ict_push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xffu32).to_u8())
+    v.push(((x >> 8u32) & 0xffu32).to_u8())
+    v.push(((x >> 16u32) & 0xffu32).to_u8())
+    v.push(((x >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn ict_push_u64_le(mut v: Vec<u8>, x: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v.push(((x >> (i * 8u64)) & 0xffu64).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn ict_ogg_page_end(bytes: [u8], start: u64) -> u64 {
+    let nseg: u64 = bytes[start + 26u64].to_u64()
+    let total: u64 = 27u64 + nseg
+    let i: u64 = 0u64
+    while i < nseg {
+        total += bytes[start + 27u64 + i].to_u64()
+        i += 1u64
+    }
+    start + total
+}
+
+priv fn ict_ogg_fix_crc(mut d: Vec<u8>, start: u64, end: u64) {
+    d[start + 22u64] = 0u8
+    d[start + 23u64] = 0u8
+    d[start + 24u64] = 0u8
+    d[start + 25u64] = 0u8
+    let crc: u32 = ict_ogg_crc(d[start..end])
+    ict_put_u32_le(mut d, start + 22u64, crc)
+}
+
+priv fn ict_ogg_patch_gran(bytes: [u8], page_idx: u64, gran: u64) -> Vec<u8> {
+    let d = bytes.to_vec()
+    let at: u64 = 0u64
+    let pg: u64 = 0u64
+    while at < d.len() {
+        let end: u64 = ict_ogg_page_end(d.view_of(), at)
+        if pg == page_idx {
+            ict_put_u64_le(mut d, at + 6u64, gran)
+            ict_ogg_fix_crc(mut d, at, end)
+            return d
+        }
+        at = end
+        pg += 1u64
+    }
+    d
+}
+
+priv fn ict_ogg_retag(bytes: [u8], serial: u32) -> Vec<u8> {
+    let d = bytes.to_vec()
+    let at: u64 = 0u64
+    while at < d.len() {
+        let end: u64 = ict_ogg_page_end(d.view_of(), at)
+        ict_put_u32_le(mut d, at + 14u64, serial)
+        ict_ogg_fix_crc(mut d, at, end)
+        at = end
+    }
+    d
+}
+
+priv fn ict_append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn ict_ogg_push_page(
+    mut out: Vec<u8>,
+    flags: u8,
+    gran: u64,
+    serial: [u8],
+    seq: u32,
+    lacing: [u8],
+    body: [u8]
+) {
+    let p = Vec.with_capacity<u8>(27u64 + lacing.len() + body.len())
+    p.push(0x4fu8)
+    p.push(0x67u8)
+    p.push(0x67u8)
+    p.push(0x53u8)
+    p.push(0u8)
+    p.push(flags)
+    ict_push_u64_le(mut p, gran)
+    let si: u64 = 0u64
+    while si < 4u64 {
+        p.push(serial[si])
+        si += 1u64
+    }
+    ict_push_u32_le(mut p, seq)
+    ict_push_u32_le(mut p, 0u32)
+    p.push(lacing.len().to_u8())
+    let li: u64 = 0u64
+    while li < lacing.len() {
+        p.push(lacing[li])
+        li += 1u64
+    }
+    ict_append_bytes(mut p, body)
+    let crc: u32 = ict_ogg_crc(p.view_of())
+    ict_put_u32_le(mut p, 22u64, crc)
+    ict_append_bytes(mut out, p.view_of())
+}
+
+priv fn ict_ogg_shifted_tone() -> Vec<u8> fails { ba_edit.Error } {
+    let src = ict_b64(TONE_OGG_B64)?
+    let out = Vec.with_capacity<u8>(src.len() + 64u64)
+    let at: u64 = 0u64
+    let pg: u64 = 0u64
+    while at < src.len() {
+        let nseg: u64 = src[at + 26u64].to_u64()
+        let lace_at: u64 = at + 27u64
+        let body_at: u64 = lace_at + nseg
+        let end: u64 = ict_ogg_page_end(src.view_of(), at)
+        if pg < 2u64 {
+            ict_append_bytes(mut out, src[at..end])
+        } else if pg == 2u64 {
+            let first_n: u64 = 14u64
+            let first_body: u64 = 0u64
+            let i: u64 = 0u64
+            while i < first_n {
+                first_body += src[lace_at + i].to_u64()
+                i += 1u64
+            }
+            let serial: [u8; 4] = [src[at + 14u64], src[at + 15u64], src[at + 16u64], src[at + 17u64]]
+            ict_ogg_push_page(
+                mut out,
+                0u8,
+                60864u64,
+                serial,
+                2u32,
+                src[lace_at..lace_at + first_n],
+                src[body_at..body_at + first_body]
+            )
+            ict_ogg_push_page(
+                mut out,
+                4u8,
+                74460u64,
+                serial,
+                3u32,
+                src[lace_at + first_n..lace_at + nseg],
+                src[body_at + first_body..end]
+            )
+        } else {
+            ict_append_bytes(mut out, src[at..end])
+        }
+        at = end
+        pg += 1u64
+    }
+    out
+}
+
+test "ict ingest rejects chained ogg restarts" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-chain-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let tone = ict_b64(TONE_OGG_B64)?
+        let second = ict_ogg_retag(tone.view_of(), 0x12345678u32)
+        let chain = Vec.with_capacity<u8>(tone.len() + second.len())
+        ict_append_bytes(mut chain, tone.view_of())
+        ict_append_bytes(mut chain, second.view_of())
+        let path = ba_edit.path_join(dir, "chain.ogg")
+        ict_write(path.clone(), chain.view_of())?
+        let r: Result<Vec<f32>, ba_edit.Error> = try ba_edit.decode_audio_48k_stereo(path)
+        match r {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("decoder needs to be reset")
+        }
+    }
+}
+
+test "ict ingest ogg vorbis multi page granule origin" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-vorigin-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let bytes = ict_ogg_shifted_tone()?
+        let path = ba_edit.path_join(dir, "offset.ogg")
+        ict_write(path.clone(), bytes.view_of())?
+        let pcm = ba_edit.decode_audio_48k_stereo(path)?
+        assert pcm.len() / 2u64 == 28800u64
+    }
+}
+
+test "ict ingest rejects ogg eos trim to empty" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-zeroeos-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let tiny = ict_b64(ICT_TINY_OGG_B64)?
+        assert tiny.len() == ICT_TINY_OGG_B64_LEN
+        let zero = ict_ogg_patch_gran(tiny.view_of(), 2u64, 0u64)
+        let path = ba_edit.path_join(dir, "zero.ogg")
+        ict_write(path.clone(), zero.view_of())?
+        let r: Result<Vec<f32>, ba_edit.Error> = try ba_edit.decode_audio_48k_stereo(path)
+        match r {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("empty or invalid decoded audio")
+        }
+    }
+}
+
+test "ict ingest m4a applies stts bound and edit list once" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-m4aedit-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let m4a = ict_b64(TONE_M4A_B64)?
+        assert m4a.len() == TONE_M4A_B64_LEN
+        let noedts = m4a.clone()
+        let free_tag: str = "free"
+        let fi: u64 = 0u64
+        while fi < 4u64 {
+            noedts[5774u64 + fi] = free_tag.byte(fi)
+            fi += 1u64
+        }
+        let p1 = ba_edit.path_join(dir.clone(), "noedts.m4a")
+        ict_write(p1.clone(), noedts.view_of())?
+        let pcm1 = ba_edit.decode_audio_48k_stereo(p1)?
+        assert pcm1.len() / 2u64 == 29915u64
+        let longer = m4a.clone()
+        longer[5797u64] = 0x80u8
+        let p2 = ba_edit.path_join(dir, "longer.m4a")
+        ict_write(p2.clone(), longer.view_of())?
+        let pcm2 = ba_edit.decode_audio_48k_stereo(p2)?
+        assert pcm2.len() / 2u64 == 28800u64
+    }
+}
+
+test "ict ingest flac rejects over budget before decode" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("ba-ed-ict-flacbudget")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = ba_edit.Project.open(root)?
+        let data = ict_b64(TONE_FLAC_B64)?
+        assert data.len() == TONE_FLAC_B64_LEN
+        let path = ba_edit.path_join(root, "tone.flac")
+        ict_write(path.clone(), data.view_of())?
+        let budgeted = p.with_meter_budget(.Some(1u64))?
+        let r: Result<ba_edit.Wave, ba_edit.Error> = try ba_edit.ingest.inspect(budgeted, path)
+        match r {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("meter decode budget exceeded")
+        }
+    }
+}
+
+test "ict ingest vorbis charges only retained frames" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("ba-ed-ict-vorbisbudget")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = ba_edit.Project.open(root)?
+        let tiny = ict_b64(ICT_TINY_OGG_B64)?
+        let path = ba_edit.path_join(root, "tiny.ogg")
+        ict_write(path.clone(), tiny.view_of())?
+        let budgeted = p.with_meter_budget(.Some(1u64))?
+        let wave = ba_edit.ingest.inspect(budgeted, path)?
+        assert wave.rate == 48000u32
+        assert wave.channels == 1u32
+        assert wave.pcm.len() == 2u64
+        assert wave.support.start == 0u64 && wave.support.end == 1u64
+        let rem = budgeted.meter_remaining()
+        match rem {
+            .Some(v) => assert v == 0u64,
+            .None => assert false
+        }
+    }
+}
+
+test "ict ingest explicit local budget threads through decode and resample" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("ba-ed-ict-localbudget")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = ba_edit.Project.open(root)?
+        let bytes = ict_make_wav_bytes(44100u32, 16u32, false, 1u32)?
+        let path = ba_edit.path_join(root, "tone.wav")
+        ict_write(path.clone(), bytes.view_of())?
+        let tight: Option<u64> = .Some(9000u64)
+        let r: Result<ba_edit.Wave, ba_edit.Error> = try ba_edit.ingest.inspect_with_budget(p, path.clone(), mut tight)
+        assert r.is_err()
+        let plenty: Option<u64> = .Some(10000u64)
+        let _wave = ba_edit.ingest.inspect_with_budget(p, path, mut plenty)?
+        match plenty {
+            .Some(v) => assert v == 790u64,
+            .None => assert false
+        }
+    }
+}
+
+test "ict ingest normalized audio uses rust cache key" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("ba-ed-ict-normkey")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = ba_edit.Project.open(root)?
+        let data = ict_b64(TONE_M4A_B64)?
+        let hash: str = ba_edit.sha256_hex(data.view_of())
+        assert hash == "e5e75d109ab18a25ca59745e9786f319c5dabe48bc1891b9388b94153ca2d119"
+        let path = ba_edit.path_join(root.clone(), "tone.m4a")
+        ict_write(path.clone(), data.view_of())?
+        let wave = ba_edit.ingest.inspect(p, path)?
+        assert wave.pcm.len() / 2u64 == 28800u64
+        let id: str = ba_edit.j_key("audio:stereo48:v1", ba_edit.j_str(hash))
+        assert id.starts_with("8a6ba379")
+        let obj = ba_edit.path_join(ba_edit.path_join(root, ".baku-edit/objects"), id)
+        assert ict_exists(obj)?
+    }
+}
+
+// ---- tests/ingest.rs ----
+
+test "ict inspect encoded tones and reject truncation" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-tone-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let exts: [str; 5] = ["mp3", "flac", "ogg", "m4a", "aac"]
+        let codecs: [str; 5] = ["mp3", "flac", "vorbis", "aac", "aac"]
+        let b64s: [str; 5] = [TONE_MP3_B64, TONE_FLAC_B64, TONE_OGG_B64, TONE_M4A_B64, TONE_AAC_B64]
+        let lens: [u64; 5] = [TONE_MP3_B64_LEN, TONE_FLAC_B64_LEN, TONE_OGG_B64_LEN, TONE_M4A_B64_LEN, TONE_AAC_B64_LEN]
+        let i: u64 = 0u64
+        while i < 5u64 {
+            let ext = exts[i].clone()
+            let bytes = ict_b64(b64s[i].clone())?
+            assert bytes.len() == lens[i]
+            let file = "voice.${ext}"
+            ict_write(ba_edit.path_join(dir, file.clone()), bytes.view_of())?
+            let review = ba_edit.request(dir, ict_inspect_req("audio", file.clone()))?
+            let as_wav = ba_edit.request(dir, ict_inspect_req("wav", file.clone()))?
+            assert ba_edit.j_encode(review.clone()) == ba_edit.j_encode(as_wav)
+            assert ba_edit.j_req_u32(review.clone(), "source_sample_rate")? == 44100u32
+            assert ba_edit.j_req_str(review.clone(), "source_codec")? == codecs[i]
+            assert ba_edit.j_req_u64(review.clone(), "source_channels")? == 1u64
+            assert ba_edit.j_req_u32(review.clone(), "sample_rate")? == 48000u32
+            assert ba_edit.j_req_u64(review.clone(), "channels")? == 2u64
+            if ext != "aac" {
+                assert ba_edit.j_req_u64(review.clone(), "samples")? == 28800u64
+            }
+            let peaks = ba_edit.j_as_arr(ba_edit.j_req(review.clone(), "hum_peaks")?)?
+            assert peaks.len() > 0u64
+            let hz = ba_edit.j_req_f64(peaks[0].clone(), "hz")?
+            assert std.f64.abs(hz - 1000.0f64) < 0.5f64
+            let bands = ba_edit.j_req(review, "bands_dbfs")?
+            let speech = ba_edit.j_req_f64(bands, "speech_300_3000hz")?
+            assert speech > -30.0f64
+            let cuts: [u64; 4] = [0u64, 8u64, bytes.len() / 2u64, bytes.len() - 1u64]
+            let ci: u64 = 0u64
+            while ci < 4u64 {
+                let len = cuts[ci]
+                ict_write(ba_edit.path_join(dir, file), bytes[0u64..len])?
+                let res: Result<std.json.Value, ba_edit.Error> = try ba_edit.request(dir, ict_inspect_req("audio", file))
+                assert res.is_err()
+                ci += 1u64
+            }
+            i += 1u64
+        }
+        let junk = std.bytes.of_str("not audio")
+        ict_write(ba_edit.path_join(dir.clone(), "junk.mp3"), junk.view_of())?
+        let r1: Result<std.json.Value, ba_edit.Error> = try ba_edit.request(dir.clone(), ict_inspect_req("audio", "junk.mp3"))
+        assert r1.is_err()
+        let both_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        both_pairs.push(("wav", ba_edit.j_str("junk.mp3")))
+        both_pairs.push(("audio", ba_edit.j_str("junk.mp3")))
+        let r2: Result<std.json.Value, ba_edit.Error> = try ba_edit.request(dir.clone(), ict_req("get", move both_pairs))
+        assert r2.is_err()
+    }
+}
+
+test "ict wav rates depths and native bypass" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-wav-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(base.clone())
+        }
+        let rates: [u32; 8] = [8000u32, 22050u32, 44100u32, 48000u32, 96000u32, 192000u32, 192001u32, 7999u32]
+        let bits_list: [u32; 8] = [16u32, 24u32, 32u32, 32u32, 32u32, 24u32, 16u32, 16u32]
+        let floats: [bool; 8] = [false, false, true, true, false, false, false, false]
+        let channels_list: [u32; 3] = [1u32, 2u32, 3u32]
+        let idx: u64 = 0u64
+        let ri: u64 = 0u64
+        while ri < 8u64 {
+            let ci: u64 = 0u64
+            while ci < 3u64 {
+                let dir = ba_edit.path_join(base, "case_${idx}")
+                ict_wav_rate_case(dir, rates[ri], bits_list[ri], floats[ri], channels_list[ci])?
+                idx += 1u64
+                ci += 1u64
+            }
+            ri += 1u64
+        }
+    }
+}
+
+test "ict pinned sources and media print identical fx across blocks" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-pin-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let tone = ict_b64(TONE_MP3_B64)?
+        assert tone.len() == TONE_MP3_B64_LEN
+        ict_write(ba_edit.path_join(dir.clone(), "cue.mp3"), tone.view_of())?
+        let project = ba_edit.Project.open(dir.clone())?
+        let tl = ict_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[64,64],"shots":{"a":{"pick":"v","takes":{"v":{"available":[0,24],"source":{"kind":"solid","rgb":[1,2,3]}}}}},"clips":[{"id":"a","shot":"a","at":[0,24]}]}"#)?
+        project.init(ba_edit.Timeline.from_json(tl)?)?
+        let ops = ict_ops(r#"[{"op":"media.set","id":"voice","kind":"dialogue","path":"cue.mp3"},{"op":"stem.set","stem":{"id":"a","source":"cue.mp3","fx":[{"kind":"highpass","hz":80,"order":4}]}},{"op":"stem.set","stem":{"id":"b","media":"voice","fx":[{"kind":"highpass","hz":80,"order":4}]}}]"#)?
+        project.apply(0u64, "cues", ops)?
+        ict_remove(ba_edit.path_join(dir.clone(), "cue.mp3"))?
+        let index = project.asset_index("voice")?
+        match index.duration_samples {
+            .Some(v) => assert v == 28800u64,
+            .None => assert false
+        }
+        assert !index.peak_levels.is_empty()
+        let t = project.snapshot()?
+        let s0_sha = t.stems[0].sha256.clone()
+        let s1_sha = t.stems[1].sha256.clone()
+        assert s0_sha == ba_edit.sha256_hex(tone.view_of())
+        assert s0_sha == s1_sha
+        assert t.stems[0].samples == 28800u64
+        let out = ba_edit.path_join(dir.clone(), "out")
+        let _ = project.export_audio(out.clone(), .Some(1u64), [])?
+        let a = ba_edit.path_join(out.clone(), "stem-0.wav")
+        let b = ba_edit.path_join(out.clone(), "stem-1.wav")
+        let wa = ict_read(a.clone())?
+        let wb = ict_read(b)?
+        assert ict_bytes_eq(wa.view_of(), wb.view_of())
+        let h = ba_edit.wav_probe_header(wa.view_of())?
+        assert h.sample_rate == 48000u32 && h.channels == 2u32 && h.bits_per_sample == 24u16
+        assert h.frames == 48000u64
+        let dec = ba_edit.wav_decode(wa.view_of())?
+        let pcm = dec.pcm
+        let thresh: f32 = 100000.0f32 / 8388608.0f32
+        let found: bool = false
+        let k: u64 = 47900u64
+        while k < 48100u64 {
+            if std.f32.abs(pcm[k]) > thresh {
+                found = true
+            }
+            k += 1u64
+        }
+        assert found
+        let z: u64 = 60000u64
+        while z < pcm.len() {
+            assert pcm[z] == 0.0f32
+            z += 1u64
+        }
+    }
+}
+
+// ---- tests/codec.rs ----
+
+test "ict codec edit lists and independent gops" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-codec-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let nums: [u32; 5] = [24u32, 24u32, 24000u32, 30000u32, 24u32]
+        let dens: [u32; 5] = [1u32, 1u32, 1001u32, 1001u32, 1u32]
+        let ns: [u32; 5] = [5u32, 10u32, 13u32, 7u32, 240u32]
+        let hdrs: [bool; 5] = [false, true, false, true, false]
+        let ci: u64 = 0u64
+        while ci < 5u64 {
+            let num = nums[ci]
+            let den = dens[ci]
+            let n = ns[ci]
+            let hdr = hdrs[ci]
+            let v = ba_edit.codec.Video {
+                rate: ba_edit.time.Rate.new(num, den)?,
+                size: [96u32, 64u32],
+                hdr: hdr,
+                crf: 18u8
+            }
+            let samples: i64 = ba_edit.time.Rate.sample(v.rate, n.to_i64())?
+            let step: u32 = std.num.min(32u32, n / 2u32)
+            let start: u32 = 0u32
+            let segments = Vec.new<ba_edit.codec.Packets>()
+            while start < n {
+                let len: u32 = std.num.min(step, n - start)
+                let sstart = start
+                let seg = ba_edit.codec.picture(v, len.to_u64(), { i => {
+                    let sum: u64 = (sstart.to_u64() + i) % 256u64
+                    let r: u8 = (20u32 + (sum / 2u64).to_u32()).to_u8()
+                    ict_frame_rgb(96u32, 64u32, [r, 200u8, 30u8])
+                } })?
+                segments.push(move seg)
+                start += step
+            }
+            let pcm = Vec.with_capacity<f32>((samples.to_u64()) * 2u64)
+            let pi: i64 = 0i64
+            while pi < samples {
+                if pi == 4200i64 {
+                    pcm.push(0.65f32)
+                    pcm.push(0.3f32)
+                } else {
+                    pcm.push(0.0f32)
+                    pcm.push(0.0f32)
+                }
+                pi += 1i64
+            }
+            let a = ba_edit.codec.audio(pcm.view_of())?
+            let path = ba_edit.path_join(dir, "test.mp4")
+            ba_edit.codec.mux(path.clone(), v, segments.view_of(), a, samples)?
+            let timing = ba_edit.mp4.inspect(path.clone())?
+            assert timing.movie_timescale == 48000u32
+            assert timing.audio_samples == samples.to_u64()
+            assert timing.priming == a.priming.to_u32()
+            assert timing.frames == n
+            assert timing.keyframes.len() == segments.len()
+            let args: [str; 7] = ["-v", "error", "-show_streams", "-count_frames", "-of", "json", path.clone()]
+            let probe_opt = ict_run_cmd("ffprobe", args, .None)
+            match probe_opt {
+                .Some(out) => {
+                    assert ict_exit_ok(out.status)
+                    let probe = ba_edit.j_parse(out.stdout)?
+                    let streams = ba_edit.j_as_arr(ba_edit.j_req(probe, "streams")?)?
+                    assert streams.len() >= 2u64
+                    let video = streams[0].clone()
+                    let audio_s = streams[1].clone()
+                    let nb = ict_j_u64(ba_edit.j_req(video.clone(), "nb_read_frames")?)?
+                    assert nb == n.to_u64()
+                    let dur_ts = ict_j_u64(ba_edit.j_req(video.clone(), "duration_ts")?)?
+                    assert dur_ts == n.to_u64() * den.to_u64()
+                    let pix = if hdr { "yuv420p10le" } else { "yuv420p" }
+                    assert ba_edit.j_req_str(video.clone(), "pix_fmt")? == pix
+                    let prim = if hdr { "bt2020" } else { "bt709" }
+                    assert ba_edit.j_req_str(video.clone(), "color_primaries")? == prim
+                    let xfer = if hdr { "smpte2084" } else { "iec61966-2-1" }
+                    assert ba_edit.j_req_str(video.clone(), "color_transfer")? == xfer
+                    let tag = if hdr { "hvc1" } else { "avc1" }
+                    assert ba_edit.j_req_str(video, "codec_tag_string")? == tag
+                    assert ba_edit.j_req_str(audio_s.clone(), "time_base")? == "1/48000"
+                    assert ict_j_u64(ba_edit.j_req(audio_s.clone(), "duration_ts")?)? == samples.to_u64()
+                    assert ict_j_u64(ba_edit.j_req(audio_s, "start_pts")?)? == 0u64
+                },
+                .None => {}
+            }
+            let decoded = ba_edit.codec.decode(path, v, n, samples.to_u64(), { _i, _planes => .Ok(()) })?
+            let best: f32 = -1.0f32
+            let peak: u64 = 0u64
+            let di: u64 = 0u64
+            let count = samples.to_u64()
+            while di < count {
+                let val: f32 = std.f32.abs(decoded[di * 2u64])
+                if val > best {
+                    best = val
+                    peak = di
+                }
+                di += 1u64
+            }
+            assert peak == 4200u64
+            ci += 1u64
+        }
+    }
+}
+
+// ---- codec/movie.rs tests ----
+
+priv fn ict_write_silent_mov(path: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes = ict_b64(ICT_SILENT_MOV_B64)?
+    ict_write(path, bytes.view_of())?
+}
+
+priv fn ict_video(hdr: bool) -> ba_edit.codec.Video {
+    ba_edit.codec.Video { rate: ba_edit.time.Rate.default(), size: [96u32, 64u32], hdr: hdr, crf: 15u8 }
+}
+
+priv fn ict_read_mov_frames(path: str) -> Result<Vec<ba_imaging.RgbImage>, ba_edit.Error> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let frames = Vec.new<ba_imaging.RgbImage>()
+    let res: Result<(), ba_edit.Error> = try ba_edit.codec.import_movie(path, { frame => {
+        frames.push(frame.clone())
+        .Ok(())
+    } } )
+    match res {
+        .Ok(_) => .Ok(frames),
+        .Err(e) => .Err(e)
+    }
+}
+
+test "ict mv reject non files" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let r1: Result<u32, ba_edit.Error> = try ba_edit.codec.probe_movie("relative.mp4")
+        assert r1.is_err()
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-mvdir-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let r2: Result<(), ba_edit.Error> = try ba_edit.codec.import_movie(dir, { _img => .Ok(()) })
+        assert r2.is_err()
+    }
+}
+
+test "ict mv import masters and reject damage" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-mvimp-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let path = ba_edit.path_join(dir, "master.mp4")
+        let hdr_i: u64 = 0u64
+        while hdr_i < 2u64 {
+            let hdr = hdr_i == 1u64
+            let v = ict_video(hdr)
+            let samples: i64 = ba_edit.time.Rate.sample(v.rate, 5i64)?
+            let pcm = Vec.filled<f32>((samples.to_u64()) * 2u64, 0.0f32)
+            let sound = ba_edit.codec.audio(pcm.view_of())?
+            let segment = ba_edit.codec.picture(v, 5u64, { i => {
+                let r: u8 = (40u32 + 40u32 * i.to_u32()).to_u8()
+                ict_frame_rgb(96u32, 64u32, [r, 90u8, 160u8])
+            } } )?
+            let segs = Vec.with_capacity<ba_edit.codec.Packets>(1u64)
+            segs.push(segment)
+            ba_edit.codec.mux(path, v, segs.view_of(), sound, samples)?
+            assert ba_edit.codec.probe_movie(path)? == 5u32
+            let count_holder = Vec.filled<u64>(1u64, 0u64)
+            ba_edit.codec.import_movie(path, { frame => {
+                assert frame.width == 96u32 && frame.height == 64u32
+                let i: u64 = count_holder[0]
+                let r: u8 = (40u32 + 40u32 * i.to_u32()).to_u8()
+                let px: u64 = (32u64 * 96u64 + 32u64) * 3u64
+                assert ict_u8_abs_diff(frame.data[px], r) < 10u8
+                count_holder[0] += 1u64
+                .Ok(())
+            } })? 
+            assert count_holder[0] == 5u64
+            let _ = ba_edit.codec.decode(path, v, 5u32, samples.to_u64(), { _i, _pl => .Ok(()) })?
+            let st = ba_edit.os_stat(path)?
+            ba_edit.os_set_file_len(path, st.len - 128u64)?
+            let r1: Result<u32, ba_edit.Error> = try ba_edit.codec.probe_movie(path)
+            assert r1.is_err()
+            let r2: Result<(), ba_edit.Error> = try ba_edit.codec.import_movie(path, { _img => .Ok(()) })
+            assert r2.is_err()
+            hdr_i += 1u64
+        }
+    }
+}
+
+test "ict mv silent mov in display order" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-silent-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let path = ba_edit.path_join(dir.clone(), "silent.mov")
+        ict_write_silent_mov(path.clone())?
+        assert ba_edit.codec.probe_movie(path.clone())? == 7u32
+        let project = ba_edit.Project.open(dir.clone())?
+        let tl = ba_edit.Timeline.default()
+        tl.canvas = [96u32, 64u32]
+        project.init(tl)?
+        let ops = ict_ops(r#"[{"op":"take.add","shot":"s","take":"base","media":{"available":[0,7],"source":{"kind":"solid","rgb":[0,0,0]}}},{"op":"clip.set","clip":{"id":"c","shot":"s","at":[0,3],"source_in":3}},{"op":"media.set","shot":"s","path":"silent.mov"}]"#)?
+        project.apply(0u64, "trim", ops)?
+        let cut = project.snapshot()?
+        let selected = cut.selected("s")?
+        assert selected.available == [0i32, 7i32]
+        assert cut.clips[0].source_in == 3i32
+        let values = Vec.with_capacity<u8>(7u64)
+        ba_edit.codec.import_movie(path.clone(), { image => {
+            values.push(image.data[0])
+            .Ok(())
+        } } )?
+        assert values.len() == 7u64
+        let vi: u64 = 1u64
+        while vi < 7u64 {
+            assert values[vi - 1u64] < values[vi]
+            vi += 1u64
+        }
+        let calls = Vec.filled<u64>(1u64, 0u64)
+        let err_res: Result<(), ba_edit.Error> = try ba_edit.codec.import_movie(path.clone(), { _image => {
+            calls[0] += 1u64
+            .Err(ba_edit.err("stop here"))
+        } } ) 
+        match err_res {
+            .Err(e) => assert e.message == "stop here",
+            .Ok(_) => assert false
+        }
+        assert calls[0] == 1u64
+        let res: Result<Vec<f32>, ba_edit.Error> = try ba_edit.codec.decode(path, ict_video(false), 7u32, 14000u64, { _i, _pl => .Ok(()) })
+        assert res.is_err()
+    }
+}
+
+test "ict mv bt709 video keeps its codes in and out" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-bt709-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let source = ba_edit.path_join(dir.clone(), "camera.mov")
+        let master = ba_edit.path_join(dir.clone(), "master.mp4")
+        ict_write_silent_mov(source.clone())?
+        let frames = ict_read_mov_frames(source.clone())?
+        assert frames.len() == 7u64
+        let codes = Vec.with_capacity<u8>(7u64)
+        let fi: u64 = 0u64
+        while fi < 7u64 {
+            let code = frames[fi].data[(32u64 * 96u64 + 48u64) * 3u64]
+            codes.push(code)
+            let shown: u8 = std.f64.round(30.0f64 * fi.to_f64() * 255.0f64 / 219.0f64).to_u8()
+            assert ict_u8_abs_diff(code, shown) <= 2u8
+            fi += 1u64
+        }
+        let v = ict_video(false)
+        let samples: i64 = ba_edit.time.Rate.sample(v.rate, 7i64)?
+        let pcm = Vec.filled<f32>((samples.to_u64()) * 2u64, 0.0f32)
+        let sound = ba_edit.codec.audio(pcm.view_of())?
+        let segment = ba_edit.codec.picture(v, 7u64, { i => .Ok(frames[i].clone()) })?
+        let segs = Vec.with_capacity<ba_edit.codec.Packets>(1u64)
+        segs.push(segment)
+        ba_edit.codec.mux(master.clone(), v, segs.view_of(), sound, samples)?
+        let out_frames = ict_read_mov_frames(master)?
+        assert out_frames.len() == 7u64
+        let oi: u64 = 0u64
+        while oi < 7u64 {
+            let code = codes[oi]
+            let base = (32u64 * 96u64 + 48u64) * 3u64
+            let shown = out_frames[oi].data[base]
+            assert ict_u8_abs_diff(shown, code) <= 2u8
+            assert ict_u8_abs_diff(out_frames[oi].data[base + 1u64], code) <= 2u8
+            assert ict_u8_abs_diff(out_frames[oi].data[base + 2u64], code) <= 2u8
+            oi += 1u64
+        }
+    }
+}
+
+// ---- codec/sequence.rs tests ----
+
+test "ict seq preset parser accepts known names and rejects garbage" {
+    assert ba_edit.codec.EncodePreset.from_name("preview")? == ba_edit.codec.EncodePreset.Preview
+    assert ba_edit.codec.EncodePreset.from_name("MASTER")? == ba_edit.codec.EncodePreset.Master
+    assert ba_edit.codec.EncodePreset.from_name("social")? == ba_edit.codec.EncodePreset.Social
+    assert ba_edit.codec.EncodePreset.from_name("prores")? == ba_edit.codec.EncodePreset.ProRes
+    let r: Result<ba_edit.codec.EncodePreset, ba_edit.Error> = try ba_edit.codec.EncodePreset.from_name("unknown")
+    assert r.is_err()
+}
+
+test "ict seq audio mixer places offsets and scales gain db" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-mix-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let wav_path = ba_edit.path_join(dir, "pulse.wav")
+        let samples = Vec.with_capacity<i16>(960u64 * 2u64)
+        let i: u64 = 0u64
+        while i < 480u64 {
+            let v: i16 = if i < 10u64 { 16384i16 } else { 0i16 }
+            samples.push(v)
+            samples.push(v)
+            i += 1u64
+        }
+        let wav = ba_edit.wav_encode_pcm16(samples.view_of(), 2u16, 48000u32)?
+        ict_write(wav_path.clone(), wav.view_of())?
+        let tracks = Vec.with_capacity<ba_edit.codec.AudioTrack>(2u64)
+        tracks.push(ba_edit.codec.AudioTrack { path: wav_path.clone(), start_seconds: 0.01f64, gain_db: 0.0f32 })
+        tracks.push(ba_edit.codec.AudioTrack { path: wav_path, start_seconds: 0.02f64, gain_db: -6.0206f32 })
+        let mix = ba_edit.codec.mix_audio_tracks(tracks.view_of(), 2000u64)?
+        assert mix.len() == 4000u64
+        assert mix[0u64] == 0.0f32
+        assert std.f32.abs(mix[960u64] - 0.5f32) < 0.01f32
+        assert std.f32.abs(mix[1920u64] - 0.25f32) < 0.01f32
+    }
+}
+
+test "ict seq encode sequence h264 and prores when media bundle present" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !ict_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-ict-seq-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let paths = Vec.with_capacity<str>(6u64)
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let name = "frame_000${i + 1u64}.png"
+            let p = ba_edit.path_join(dir, name)
+            let r: u8 = (24u32 + 25u32 * i.to_u32()).to_u8()
+            let b: u8 = (200u32 - 20u32 * i.to_u32()).to_u8()
+            ict_write_png_solid(p.clone(), 128u32, 72u32, [r, 110u8, b])?
+            paths.push(p)
+            i += 1u64
+        }
+        let opts = ba_edit.codec.SequenceEncodeOptions {
+            rate: ba_edit.time.Rate.new(24, 1)?,
+            preset: ba_edit.codec.EncodePreset.Preview,
+            crf_override: .None,
+            audio_tracks: Vec.new<ba_edit.codec.AudioTrack>()
+        }
+        let mp4 = ba_edit.path_join(dir.clone(), "preview.mp4")
+        ba_edit.codec.encode_frame_paths(paths.view_of(), opts, mp4.clone())?
+        let timing = ba_edit.mp4.inspect(mp4)?
+        assert timing.frames == 6u32
+        assert timing.codec == "avc1"
+        assert timing.size == [128u32, 72u32]
+        let opts2 = ba_edit.codec.SequenceEncodeOptions {
+            rate: ba_edit.time.Rate.new(24, 1)?,
+            preset: ba_edit.codec.EncodePreset.ProRes,
+            crf_override: .None,
+            audio_tracks: Vec.new<ba_edit.codec.AudioTrack>()
+        }
+        let mov = ba_edit.path_join(dir, "master.mov")
+        ba_edit.codec.encode_frame_paths(paths.view_of(), opts2, mov.clone())?
+        let st = ba_edit.os_stat(mov)?
+        assert st.len > 1024u64
+    }
+}

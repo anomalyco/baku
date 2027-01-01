@@ -1,0 +1,2449 @@
+namespace ba_frames
+
+// Native Blood tests for ba-frames: binary receipt/manifest/report formats,
+// legacy PNG JSON keys and sidecars, key hashing, store resolution and
+// provenance, pinned reels, versions, staging/sweep, prune accounting,
+// delivery sidecars and uncached rendering.
+
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn tf1_join(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a.clone(), b.clone())
+}
+
+priv fn tf1_rep(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(s.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tf1_bytes_copy(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn tf1_append_byte(data: [u8], value: u8) -> Vec<u8> {
+    let out = tf1_bytes_copy(data)
+    out.push_byte(value)
+    out
+}
+
+priv fn tf1_truncate(data: [u8], n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    out.push_bytes(data[0u64..n])
+    out
+}
+
+priv fn tf1_set_u8(data: [u8], at: u64, value: u8) -> Vec<u8> {
+    let out = tf1_bytes_copy(data)
+    out[at] = value
+    out
+}
+
+priv fn tf1_set_u32_le(data: [u8], at: u64, value: u32) -> Vec<u8> {
+    let out = tf1_bytes_copy(data)
+    out[at] = (value & 255u32).to_u8()
+    out[at + 1u64] = ((value >> 8u32) & 255u32).to_u8()
+    out[at + 2u64] = ((value >> 16u32) & 255u32).to_u8()
+    out[at + 3u64] = ((value >> 24u32) & 255u32).to_u8()
+    out
+}
+
+priv fn tf1_flip(data: [u8], at: u64, mask: u8) -> Vec<u8> {
+    let out = tf1_bytes_copy(data)
+    out[at] = out[at] ^ mask
+    out
+}
+
+priv fn tf1_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf1_write(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path.clone(), tf1_bytes_copy(data))?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(())
+}
+
+priv fn tf1_write_str(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bs = std.bytes.of_str(text)
+    tf1_write(path.clone(), bs.view_of())
+}
+
+priv fn tf1_read(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let got: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(got)
+}
+
+priv fn tf1_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let got: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(got)
+}
+
+priv fn tf1_file_equals(path: str, want: [u8]) -> Result<bool, str> needs { std.sys.Fs } {
+    match tf1_read(path.clone()) {
+        .Ok(got) => .Ok(tf1_bytes_eq(got.view_of(), want))
+        .Err(_) => .Ok(false)
+    }
+}
+
+priv fn tf1_make_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(())
+}
+
+priv fn tf1_remove(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(())
+}
+
+priv fn tf1_list_names(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let listed: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    for e in listed {
+        out.push(e.name.clone())
+    }
+    .Ok(out)
+}
+
+priv fn tf1_count_prefix(dir: str, prefix: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let names = tf1_list_names(dir.clone())?
+    let count: u64 = 0u64
+    for name in names {
+        if std.text.starts_with(name.clone(), prefix.clone()) {
+            count = count + 1u64
+        }
+    }
+    .Ok(count)
+}
+
+priv fn tf1_file_len(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(st.len)
+}
+
+priv fn tf1_set_mtime(path: str, ns: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let ts = std.time.Timestamp { ns: ns }
+    try {
+        std.sys.Fs.set_times(path.clone(), std.sys.FileTime.Omit, std.sys.FileTime.At { value: ts })?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(())
+}
+
+priv fn tf1_copy_file(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.copy_file(src.clone(), dst.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(())
+}
+
+priv fn tf1_png(frame: i32) -> Vec<u8> needs { FramesOs } {
+    let w: u32 = 8u32
+    let h: u32 = 6u32
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let seed: u8 = (frame.to_i64() & 255i64).to_u8()
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            rgb.push_byte(seed)
+            rgb.push_byte((x * 16u32 + 4u32).to_u8())
+            rgb.push_byte((y * 32u32 + 8u32).to_u8())
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    match encode_png_rgb8(w, h, rgb.view_of()) {
+        .Ok(bytes) => bytes
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+}
+
+priv fn tf1_png_rgba(frame: i32) -> Vec<u8> needs { FramesOs } {
+    let w: u32 = 8u32
+    let h: u32 = 6u32
+    let rgba = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    let seed: u8 = (frame.to_i64() & 255i64).to_u8()
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            rgba.push_byte(seed)
+            rgba.push_byte((x * 16u32 + 4u32).to_u8())
+            rgba.push_byte((y * 32u32 + 8u32).to_u8())
+            rgba.push_byte(if (x + y) % 2u32 == 0u32 { 255u8 } else { 128u8 })
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    match encode_png_rgba8(w, h, rgba.view_of()) {
+        .Ok(bytes) => bytes
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+}
+
+// Same pixels, extra ancillary text chunk before IDAT. Distinct bytes and
+// blob digest; identical decoded pixels and stats.
+priv fn tf1_png_with_text(frame: i32) -> Vec<u8> needs { FramesOs } {
+    let base = tf1_png(frame)
+    let n = base.len()
+    if n < 33u64 {
+        return base
+    }
+    let kind = std.bytes.of_str("tEXt")
+    let body = std.bytes.Bytes.with_capacity(16u64)
+    body.push_str("Comment")
+    body.push_byte(0u8)
+    body.push_str("alternate")
+    let crc_in = std.bytes.Bytes.with_capacity(kind.len() + body.view_of().len())
+    crc_in.push_bytes(kind.view_of())
+    crc_in.push_bytes(body.view_of())
+    let crc = std.hash.crc32(crc_in.view_of())
+    let out = std.bytes.Bytes.with_capacity(n + 12u64 + body.view_of().len())
+    out.push_bytes(base[0u64..33u64])
+    out.push_u32_be(body.view_of().len().to_u32())
+    out.push_bytes(kind.view_of())
+    out.push_bytes(body.view_of())
+    out.push_u32_be(crc)
+    out.push_bytes(base[33u64..n])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tf1_write_pngs(run: [i32], dir: str) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    for f in run {
+        let path = frm_frame_path_for(dir.clone(), f, .Png)
+        let bytes = tf1_png(f)
+        tf1_write(path, bytes.view_of())?
+    }
+    .Ok(())
+}
+
+priv fn tf1_write_empties(run: [i32], dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let empty = Vec.new<u8>()
+    for f in run {
+        let path = frm_frame_path_for(dir.clone(), f, .Png)
+        tf1_write(path, empty.view_of())?
+    }
+    .Ok(())
+}
+
+priv fn tf1_dummy_stats() -> ImageStats {
+    ImageStats {
+        width: 8u32,
+        height: 6u32,
+        mean_luma: 0.0f32,
+        min_luma: 0.0f32,
+        max_luma: 0.0f32,
+        std_luma: 0.0f32,
+        clipped_pct: 0.0f32,
+        is_blank: false,
+    }
+}
+
+priv fn tf1_dummy_receipt() -> Receipt {
+    Receipt {
+        frame: 0i32,
+        key: tf1_rep("0", 64u64),
+        blob: tf1_rep("0", 64u64),
+        pixels: tf1_rep("0", 64u64),
+        bytes: 0u64,
+        depth: 8u8,
+        alpha: false,
+        format: .Png,
+        stats: tf1_dummy_stats(),
+    }
+}
+
+priv fn tf1_receipt_try(proof: Frozen, f: i32) -> Result<Receipt, str> needs { FramesOs } {
+    let bytes = tf1_png(f)
+    verify_frame(proof, f, bytes.view_of())
+}
+
+priv fn tf1_receipt_ok(proof: Frozen, f: i32) -> Receipt needs { FramesOs } {
+    match tf1_receipt_try(proof, f) {
+        .Ok(r) => r
+        .Err(_) => { assert false; tf1_dummy_receipt() }
+    }
+}
+
+priv fn tf1_receipt_copy(r: Receipt) -> Receipt {
+    Receipt {
+        frame: r.frame,
+        key: r.key.clone(),
+        blob: r.blob.clone(),
+        pixels: r.pixels.clone(),
+        bytes: r.bytes,
+        depth: r.depth,
+        alpha: r.alpha,
+        format: r.format,
+        stats: r.stats,
+    }
+}
+
+priv fn tf1_frozen_copy(f: Frozen) -> Frozen {
+    let passes = Vec.with_capacity<str>(f.passes.len())
+    let i: u64 = 0u64
+    while i < f.passes.len() {
+        passes.push(f.passes[i].clone())
+        i = i + 1u64
+    }
+    let mapped = Map.new<i32, str>()
+    let keys = Vec.new<i32>()
+    for k in f.mapped.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let j: u64 = 0u64
+    while j < keys.len() {
+        let k: i32 = keys[j]
+        let h = f.mapped.lookup(k) ?? ""
+        mapped.insert(k, h)
+        j = j + 1u64
+    }
+    let camera: Option<str> = match f.camera.clone() {
+        .Some(c) => .Some(c)
+        .None => .None
+    }
+    Frozen {
+        scene: f.scene.clone(),
+        renderer: f.renderer.clone(),
+        size: f.size,
+        file_format: f.file_format,
+        camera: camera,
+        passes: passes,
+        mapped: mapped,
+    }
+}
+
+priv fn tf1_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => b is .None
+    }
+}
+
+priv fn tf1_frozen_eq(a: Frozen, b: Frozen) -> bool {
+    if a.scene != b.scene || a.renderer != b.renderer {
+        return false
+    }
+    if a.size[0] != b.size[0] || a.size[1] != b.size[1] {
+        return false
+    }
+    if a.file_format != b.file_format {
+        return false
+    }
+    if !tf1_opt_str_eq(a.camera.clone(), b.camera.clone()) {
+        return false
+    }
+    if a.passes.len() != b.passes.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.passes.len() {
+        if a.passes[i] != b.passes[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    if a.mapped.len() != b.mapped.len() {
+        return false
+    }
+    for k in a.mapped.keys_view() {
+        let av = a.mapped.lookup(k) ?? ""
+        let bv = b.mapped.lookup(k) ?? ""
+        if av != bv {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tf1_manifest_eq(a: Manifest, b: Manifest) -> bool {
+    if !tf1_frozen_eq(a.frozen, b.frozen) {
+        return false
+    }
+    if a.frames.len() != b.frames.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.frames.len() {
+        if !fst_receipt_eq(a.frames[i], b.frames[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf1_runs_eq(a: Vec<[i32; 3]>, b: Vec<[i32; 3]>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i][0] != b[i][0] || a[i][1] != b[i][1] || a[i][2] != b[i][2] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf1_report_eq(a: Report, b: Report) -> bool {
+    if a.requested != b.requested {
+        return false
+    }
+    if a.hit_verified != b.hit_verified {
+        return false
+    }
+    if a.rematerialized != b.rematerialized {
+        return false
+    }
+    if a.rendered != b.rendered {
+        return false
+    }
+    if a.rejected != b.rejected {
+        return false
+    }
+    tf1_runs_eq(a.runs, b.runs)
+}
+
+priv struct Tf1Fail {
+    pub message: str,
+}
+
+priv fn tf1_ok<T>(move r: Result<T, str>) -> T fails { Tf1Fail } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail Tf1Fail { message: e }
+    }
+}
+
+priv fn tf1_err<T>(move r: Result<T, str>) -> str {
+    match r {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn tf1_sha256_hex_str(s: str) -> str needs { FramesOs } {
+    let bs = std.bytes.of_str(s)
+    frm_sha256_hex(bs.view_of())
+}
+
+priv fn tf1_legacy_proof() -> Frozen {
+    Frozen.from_digests([8u32, 6u32], "toy", "CPU")
+}
+
+priv fn tf1_frames_1_to(n: i32) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(n.to_u64())
+    let i: i32 = 1i32
+    while i <= n {
+        out.push(i)
+        i = i + 1i32
+    }
+    out
+}
+
+priv fn tf1_frame_path_eq(p: str, dir: str, name: str) -> bool {
+    p == tf1_join(dir.clone(), name.clone())
+}
+
+priv fn tf1_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf1_arr32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf1_manifest_head(scene: str, renderer: str, tag: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_bytes(MANIFEST_MAGIC)
+    out.push_u32_le(MANIFEST_VERSION)
+    out.push_u32_le(scene.len().to_u32())
+    out.push_str(scene.clone())
+    out.push_u32_le(renderer.len().to_u32())
+    out.push_str(renderer.clone())
+    out.push_u32_le(8u32)
+    out.push_u32_le(6u32)
+    out.push_byte(tag)
+    out
+}
+
+priv fn tf1_report_sample() -> Report {
+    let runs = Vec.new<[i32; 3]>()
+    runs.push([1i32, 3i32, 1i32])
+    runs.push([-5i32, -1i32, 2i32])
+    Report {
+        requested: 5u64,
+        hit_verified: 1u64,
+        rematerialized: 2u64,
+        rendered: 3u64,
+        rejected: 4u64,
+        runs: runs,
+    }
+}
+
+test "tf1 binary receipt manifest report roundtrip and exact errors" {
+    provide { std.sys.Host, FramesOs } {
+        // hex digest helpers
+        let raw_bytes: [u8; 32] = std.crypto.sha256(std.bytes.of_str("digest").view_of())
+        let hex = bin_hex_from_32(raw_bytes)
+        assert hex.len() == 64u64
+        let back = match bin_hex_to_32(hex.clone()) {
+            .Ok(v) => v
+            .Err(_) => { assert false; raw_bytes }
+        }
+        assert tf1_arr32_eq(raw_bytes, back)
+        assert tf1_err(bin_hex_to_32(tf1_rep("0", 63u64))) == "expected 64-char hex digest, got 63"
+        assert tf1_err(bin_hex_to_32(tf1_rep("0", 65u64))) == "expected 64-char hex digest, got 65"
+        assert tf1_err(bin_hex_to_32(tf1_rep("g", 64u64))) == "invalid hex digit in digest"
+
+        // receipt roundtrip for all formats and field values
+        let proof = tf1_legacy_proof()
+        let base_r = tf1_receipt_ok(proof, 3)
+        let formats: [FrameFormat] = [.Png, .OpenExr, .OpenExrMultilayer]
+        let fi: u64 = 0u64
+        while fi < formats.len() {
+            let r = tf1_receipt_copy(base_r)
+            r.format = formats[fi]
+            r.frame = if fi == 1u64 { -17i32 } else if fi == 2u64 { 2147483647i32 } else { 3i32 }
+            r.depth = if fi == 0u64 { 8u8 } else if fi == 1u64 { 16u8 } else { 32u8 }
+            r.alpha = fi != 0u64
+            r.bytes = 123456789u64
+            r.stats = ImageStats {
+                width: 17u32 + fi.to_u32(),
+                height: 19u32,
+                mean_luma: -0.25f32,
+                min_luma: 0.0f32,
+                max_luma: 1.0f32,
+                std_luma: 0.125f32,
+                clipped_pct: 2.5f32,
+                is_blank: fi == 1u64,
+            }
+            r.key = bin_hex_from_32(std.crypto.sha256(std.bytes.of_str("k${fi}").view_of()))
+            r.blob = bin_hex_from_32(std.crypto.sha256(std.bytes.of_str("b${fi}").view_of()))
+            r.pixels = bin_hex_from_32(std.crypto.sha256(std.bytes.of_str("p${fi}").view_of()))
+            let enc = tf1_ok(bin_encode_receipt(r))?
+            assert enc.len() == RECEIPT_BYTES
+            assert RECEIPT_BYTES == 152u64
+            assert tf1_starts_with(enc.view_of(), RECEIPT_MAGIC)
+            let dec = tf1_ok(bin_decode_receipt(enc.view_of()))?
+            assert fst_receipt_eq(dec, r)
+            let reenc = tf1_ok(bin_encode_receipt(dec))?
+            assert tf1_bytes_eq(enc.view_of(), reenc.view_of())
+            fi = fi + 1u64
+        }
+
+        // corrupt receipts: exact errors
+        let enc_r = tf1_ok(bin_encode_receipt(base_r))?
+        let empty = Vec.new<u8>()
+        assert tf1_err(bin_decode_receipt(empty.view_of())) == "invalid receipt length"
+        let short = Vec.filled<u8>(151u64, 0u8)
+        assert tf1_err(bin_decode_receipt(short.view_of())) == "invalid receipt length"
+        let long = Vec.filled<u8>(153u64, 0u8)
+        assert tf1_err(bin_decode_receipt(long.view_of())) == "invalid receipt length"
+        let bad_magic = tf1_flip(enc_r.view_of(), 0u64, 1u8)
+        assert tf1_err(bin_decode_receipt(bad_magic.view_of())) == "bad receipt magic"
+        let bad_ver = tf1_set_u32_le(enc_r.view_of(), 8u64, 2u32)
+        assert tf1_err(bin_decode_receipt(bad_ver.view_of())) == "unsupported receipt version 2"
+        let bad_tag = tf1_set_u8(enc_r.view_of(), 12u64, 9u8)
+        assert tf1_err(bin_decode_receipt(bad_tag.view_of())) == "unknown frame format tag 9"
+        let bad_alpha = tf1_set_u8(enc_r.view_of(), 14u64, 2u8)
+        assert tf1_err(bin_decode_receipt(bad_alpha.view_of())) == "invalid binary bool 2"
+        let bad_blank = tf1_set_u8(enc_r.view_of(), 15u64, 7u8)
+        assert tf1_err(bin_decode_receipt(bad_blank.view_of())) == "invalid binary bool 7"
+        let nan_mean = tf1_set_u32_le(enc_r.view_of(), 132u64, 0x7fc00000u32)
+        assert tf1_err(bin_decode_receipt(nan_mean.view_of())) == "non-finite float in binary record"
+        let inf_min = tf1_set_u32_le(enc_r.view_of(), 136u64, 0x7f800000u32)
+        assert tf1_err(bin_decode_receipt(inf_min.view_of())) == "non-finite float in binary record"
+        let ninf_max = tf1_set_u32_le(enc_r.view_of(), 140u64, 0xff800000u32)
+        assert tf1_err(bin_decode_receipt(ninf_max.view_of())) == "non-finite float in binary record"
+        let nan_std = tf1_set_u32_le(enc_r.view_of(), 144u64, 0x7fc00001u32)
+        assert tf1_err(bin_decode_receipt(nan_std.view_of())) == "non-finite float in binary record"
+        let nan_clip = tf1_set_u32_le(enc_r.view_of(), 148u64, 0x7fc00000u32)
+        assert tf1_err(bin_decode_receipt(nan_clip.view_of())) == "non-finite float in binary record"
+
+        // encode receipt errors
+        let bad_key_len = tf1_receipt_copy(base_r)
+        bad_key_len.key = "abc"
+        assert tf1_err(bin_encode_receipt(bad_key_len)) == "expected 64-char hex digest, got 3"
+        let bad_key_hex = tf1_receipt_copy(base_r)
+        bad_key_hex.key = tf1_rep("z", 64u64)
+        assert tf1_err(bin_encode_receipt(bad_key_hex)) == "invalid hex digit in digest"
+        let bad_blob_len = tf1_receipt_copy(base_r)
+        bad_blob_len.blob = "x"
+        assert tf1_err(bin_encode_receipt(bad_blob_len)) == "expected 64-char hex digest, got 1"
+        let bad_pixels_hex = tf1_receipt_copy(base_r)
+        bad_pixels_hex.pixels = tf1_rep("G", 64u64)
+        assert tf1_err(bin_encode_receipt(bad_pixels_hex)) == "invalid hex digit in digest"
+        let bad_stat = tf1_receipt_copy(base_r)
+        bad_stat.stats = ImageStats {
+            width: 8u32,
+            height: 6u32,
+            mean_luma: std.f32.from_bits(0x7fc00000u32),
+            min_luma: 0.0f32,
+            max_luma: 1.0f32,
+            std_luma: 0.0f32,
+            clipped_pct: 0.0f32,
+            is_blank: false,
+        }
+        assert tf1_err(bin_encode_receipt(bad_stat)) == "non-finite stat in receipt"
+        let bad_stat2 = tf1_receipt_copy(base_r)
+        bad_stat2.stats = ImageStats {
+            width: 8u32,
+            height: 6u32,
+            mean_luma: 0.5f32,
+            min_luma: 0.0f32,
+            max_luma: 1.0f32,
+            std_luma: 0.0f32,
+            clipped_pct: std.f32.from_bits(0xff800000u32),
+            is_blank: false,
+        }
+        assert tf1_err(bin_encode_receipt(bad_stat2)) == "non-finite stat in receipt"
+
+        // manifest roundtrip
+        let passes = Vec.new<str>()
+        passes.push("normal")
+        passes.push("depth")
+        let mapped = Map.new<i32, str>()
+        mapped.insert(-3i32, "hash-neg")
+        mapped.insert(5i32, "hash-five")
+        let frozen = Frozen {
+            scene: "scene",
+            renderer: "renderer",
+            size: [8u32, 6u32],
+            file_format: .OpenExrMultilayer,
+            camera: .Some("Cam_A"),
+            passes: passes,
+            mapped: mapped,
+        }
+        let frames = Vec.new<Receipt>()
+        frames.push(tf1_receipt_ok(proof, 1))
+        frames.push(tf1_receipt_ok(proof, -2))
+        let manifest = Manifest { frozen: frozen, frames: frames }
+        let enc_m = tf1_ok(bin_encode_manifest(manifest))?
+        assert tf1_starts_with(enc_m.view_of(), MANIFEST_MAGIC)
+        let dec_m = tf1_ok(bin_decode_manifest(enc_m.view_of()))?
+        assert tf1_manifest_eq(dec_m, manifest)
+        let reenc_m = tf1_ok(bin_encode_manifest(dec_m))?
+        assert tf1_bytes_eq(enc_m.view_of(), reenc_m.view_of())
+
+        // manifest corrupt / truncated / trailing / invalid errors
+        let bad_m_magic = tf1_flip(enc_m.view_of(), 0u64, 1u8)
+        assert tf1_err(bin_decode_manifest(bad_m_magic.view_of())) == "bad manifest magic"
+        let bad_m_ver = tf1_set_u32_le(enc_m.view_of(), 8u64, 2u32)
+        assert tf1_err(bin_decode_manifest(bad_m_ver.view_of())) == "unsupported manifest version 2"
+        let trunc_m = tf1_truncate(enc_m.view_of(), enc_m.len() - 1u64)
+        assert tf1_err(bin_decode_manifest(trunc_m.view_of())) == "truncated manifest frames"
+        let trail_m = tf1_append_byte(enc_m.view_of(), 0u8)
+        let trail_msg = "trailing bytes in binary record (${enc_m.len() + 1u64} > ${enc_m.len()})"
+        assert tf1_err(bin_decode_manifest(trail_m.view_of())) == trail_msg
+
+        // tiny manifest truncation in its header
+        let empty_passes = Vec.new<str>()
+        let empty_map = Map.new<i32, str>()
+        let tiny_frozen = Frozen {
+            scene: "s",
+            renderer: "r",
+            size: [8u32, 6u32],
+            file_format: .Png,
+            camera: .None,
+            passes: empty_passes,
+            mapped: empty_map,
+        }
+        let tiny_manifest = Manifest { frozen: tiny_frozen, frames: Vec.new<Receipt>() }
+        let enc_tiny = tf1_ok(bin_encode_manifest(tiny_manifest))?
+        let trunc_tiny = tf1_truncate(enc_tiny.view_of(), enc_tiny.len() - 1u64)
+        assert tf1_err(bin_decode_manifest(trunc_tiny.view_of())) == "truncated binary record"
+
+        // raw header corruptions
+        let head_bool = tf1_manifest_head("s", "r", 0u8)
+        head_bool.push_byte(2u8)
+        assert tf1_err(bin_decode_manifest(head_bool.view_of())) == "invalid binary bool 2"
+
+        let head_tag = tf1_manifest_head("s", "r", 9u8)
+        assert tf1_err(bin_decode_manifest(head_tag.view_of())) == "unknown frame format tag 9"
+
+        let head_pass = tf1_manifest_head("s", "r", 0u8)
+        head_pass.push_byte(0u8)
+        head_pass.push_u32_le(1000u32)
+        assert tf1_err(bin_decode_manifest(head_pass.view_of())) == "truncated pass list"
+
+        let head_map = tf1_manifest_head("s", "r", 0u8)
+        head_map.push_byte(0u8)
+        head_map.push_u32_le(0u32)
+        head_map.push_u32_le(1000u32)
+        assert tf1_err(bin_decode_manifest(head_map.view_of())) == "truncated mapped list"
+
+        let head_dup = tf1_manifest_head("s", "r", 0u8)
+        head_dup.push_byte(0u8)
+        head_dup.push_u32_le(0u32)
+        head_dup.push_u32_le(2u32)
+        head_dup.push_u32_le(1i32.to_u32())
+        head_dup.push_u32_le(1u32)
+        head_dup.push_str("a")
+        head_dup.push_u32_le(1i32.to_u32())
+        head_dup.push_u32_le(1u32)
+        head_dup.push_str("b")
+        head_dup.push_u32_le(0u32)
+        assert tf1_err(bin_decode_manifest(head_dup.view_of())) == "duplicate mapped frame 1"
+
+        let head_dup_neg = tf1_manifest_head("s", "r", 0u8)
+        head_dup_neg.push_byte(0u8)
+        head_dup_neg.push_u32_le(0u32)
+        head_dup_neg.push_u32_le(2u32)
+        head_dup_neg.push_u32_le((-3i32).to_u32())
+        head_dup_neg.push_u32_le(1u32)
+        head_dup_neg.push_str("a")
+        head_dup_neg.push_u32_le((-3i32).to_u32())
+        head_dup_neg.push_u32_le(1u32)
+        head_dup_neg.push_str("b")
+        head_dup_neg.push_u32_le(0u32)
+        assert tf1_err(bin_decode_manifest(head_dup_neg.view_of())) == "duplicate mapped frame -3"
+
+        let head_frames = tf1_manifest_head("s", "r", 0u8)
+        head_frames.push_byte(0u8)
+        head_frames.push_u32_le(0u32)
+        head_frames.push_u32_le(0u32)
+        head_frames.push_u32_le(1u32)
+        assert tf1_err(bin_decode_manifest(head_frames.view_of())) == "truncated manifest frames"
+
+        let head_utf8 = std.bytes.Bytes.with_capacity(32u64)
+        head_utf8.push_bytes(MANIFEST_MAGIC)
+        head_utf8.push_u32_le(MANIFEST_VERSION)
+        head_utf8.push_u32_le(2u32)
+        head_utf8.push_byte(0xffu8)
+        head_utf8.push_byte(0xfeu8)
+        assert tf1_err(bin_decode_manifest(head_utf8.view_of())) == "invalid UTF-8 in binary record"
+
+        let bad_m_receipt = tf1_receipt_copy(base_r)
+        bad_m_receipt.key = "bad"
+        let bad_frames = Vec.new<Receipt>()
+        bad_frames.push(bad_m_receipt)
+        let bad_m = Manifest { frozen: tf1_frozen_copy(manifest.frozen), frames: bad_frames }
+        assert tf1_err(bin_encode_manifest(bad_m)) == "expected 64-char hex digest, got 3"
+
+        // report roundtrip
+        let rep = tf1_report_sample()
+        let enc_p = tf1_ok(bin_encode_report(rep))?
+        assert tf1_starts_with(enc_p.view_of(), REPORT_MAGIC)
+        assert enc_p.len() == 8u64 + 4u64 + 40u64 + 4u64 + 24u64
+        let dec_p = tf1_ok(bin_decode_report(enc_p.view_of()))?
+        assert tf1_report_eq(dec_p, rep)
+        let reenc_p = tf1_ok(bin_encode_report(dec_p))?
+        assert tf1_bytes_eq(enc_p.view_of(), reenc_p.view_of())
+
+        let rep_max = Report {
+            requested: 18446744073709551615u64,
+            hit_verified: 18446744073709551614u64,
+            rematerialized: 0u64,
+            rendered: 18446744073709551613u64,
+            rejected: 7u64,
+            runs: Vec.new<[i32; 3]>(),
+        }
+        let enc_max = tf1_ok(bin_encode_report(rep_max))?
+        assert tf1_report_eq(tf1_ok(bin_decode_report(enc_max.view_of()))?, rep_max)
+
+        let bad_p_magic = tf1_flip(enc_p.view_of(), 0u64, 1u8)
+        assert tf1_err(bin_decode_report(bad_p_magic.view_of())) == "bad report magic"
+        let bad_p_ver = tf1_set_u32_le(enc_p.view_of(), 8u64, 2u32)
+        assert tf1_err(bin_decode_report(bad_p_ver.view_of())) == "unsupported report version 2"
+        let short_p = tf1_truncate(enc_p.view_of(), 15u64)
+        assert tf1_err(bin_decode_report(short_p.view_of())) == "truncated binary record"
+        let trail_p = tf1_append_byte(enc_p.view_of(), 0u8)
+        let trail_p_msg = "trailing bytes in binary record (${enc_p.len() + 1u64} > ${enc_p.len()})"
+        assert tf1_err(bin_decode_report(trail_p.view_of())) == trail_p_msg
+
+        let head_runs = std.bytes.Bytes.with_capacity(64u64)
+        head_runs.push_bytes(REPORT_MAGIC)
+        head_runs.push_u32_le(REPORT_VERSION)
+        head_runs.push_u64_le(0u64)
+        head_runs.push_u64_le(0u64)
+        head_runs.push_u64_le(0u64)
+        head_runs.push_u64_le(0u64)
+        head_runs.push_u64_le(0u64)
+        head_runs.push_u32_le(5u32)
+        assert tf1_err(bin_decode_report(head_runs.view_of())) == "truncated report runs"
+    }
+}
+
+test "tf1 legacy json keys receipts manifests reports and deny unknown" {
+    provide { std.sys.Host, FramesOs } {
+        let f = tf1_legacy_proof()
+        assert Frozen.is_legacy_png(f)
+        assert frm_frozen_take_json(f) == "[\"toy\",\"CPU\",[8,6]]"
+        assert frm_frozen_frame_json(f, -3i32, .None) == "[\"toy\",\"CPU\",[8,6],-3,null]"
+        assert frm_frozen_frame_json(f, 7i32, .Some("plate a")) == "[\"toy\",\"CPU\",[8,6],7,\"plate a\"]"
+
+        let json0 = std.bytes.of_str(frm_frozen_frame_json(f, -3i32, .None))
+        assert tf1_ok(Frozen.frame_key(f, -3i32))? == frm_key_raw("baku.source.png:v1", json0.view_of())
+        let take_json = std.bytes.of_str(frm_frozen_take_json(f))
+        assert tf1_ok(Frozen.take_id(f))? == frm_key_raw("take:v1", take_json.view_of())
+
+        let fm = tf1_frozen_copy(f)
+        fm.mapped.insert(2i32, "plate")
+        assert frm_frozen_frame_json(fm, 2i32, .Some("plate")) == "[\"toy\",\"CPU\",[8,6],2,\"plate\"]"
+        let mapped_json = std.bytes.of_str(frm_frozen_frame_json(fm, 2i32, .Some("plate")))
+        assert tf1_ok(Frozen.frame_key(fm, 2i32))? == frm_key_raw("baku.source.png:v1", mapped_json.view_of())
+        assert tf1_ok(Frozen.frame_key(fm, 3i32))? == tf1_ok(Frozen.frame_key(f, 3i32))?
+        assert Frozen.is_legacy_png(fm)
+
+        // v2 keys via KeyHasher, camera/passes/format/mapped influence
+        let v2 = Frozen.from_digests([8u32, 6u32], "toy", "CPU").with_camera(.Some("Cam"))
+        assert !Frozen.is_legacy_png(v2)
+        let pd_none: Option<str> = .None
+        let h = KeyHasher.new("baku.source.png:v2")
+        h.str(v2.scene.clone())
+        h.str(v2.renderer.clone())
+        h.u32(v2.size[0])
+        h.u32(v2.size[1])
+        h.u8(FrameFormat.tag(v2.file_format))
+        h.opt_str(v2.camera.clone())
+        h.opt_str(pd_none)
+        h.i32(7i32)
+        h.opt_str(pd_none)
+        assert tf1_ok(Frozen.frame_key(v2, 7i32))? == h.finish_hex()
+        let th = KeyHasher.new("take:v2")
+        th.str(v2.scene.clone())
+        th.str(v2.renderer.clone())
+        th.u32(v2.size[0])
+        th.u32(v2.size[1])
+        th.u8(FrameFormat.tag(v2.file_format))
+        th.opt_str(v2.camera.clone())
+        th.opt_str(pd_none)
+        assert tf1_ok(Frozen.take_id(v2))? == th.finish_hex()
+        assert tf1_ok(Frozen.take_id(v2))? != tf1_ok(Frozen.take_id(f))?
+
+        let va = Frozen.from_digests([8u32, 6u32], "toy", "CPU").with_format(.OpenExrMultilayer).with_camera(.Some("Cam")).with_passes(["normal", "depth", "depth"])
+        let vb = Frozen.from_digests([8u32, 6u32], "toy", "CPU").with_format(.OpenExrMultilayer).with_camera(.Some("Cam")).with_passes(["depth", "normal"])
+        let vc = Frozen.from_digests([8u32, 6u32], "toy", "CPU").with_format(.OpenExrMultilayer).with_camera(.Some("Cam")).with_passes(["depth"])
+        assert va.passes.len() == 2u64
+        assert va.passes[0u64] == "depth"
+        assert va.passes[1u64] == "normal"
+        assert Frozen.passes_digest(va) is .Some(_)
+        assert Frozen.passes_digest(f) is .None
+        assert tf1_ok(Frozen.frame_key(va, 1i32))? == tf1_ok(Frozen.frame_key(vb, 1i32))?
+        assert tf1_ok(Frozen.frame_key(va, 1i32))? != tf1_ok(Frozen.frame_key(vc, 1i32))?
+        assert tf1_ok(Frozen.frame_key(va, 1i32))? != tf1_ok(Frozen.frame_key(v2, 1i32))?
+        assert tf1_ok(Frozen.frame_key(v2, 1i32))? != tf1_ok(Frozen.frame_key(f, 1i32))?
+
+        // JSON roundtrips: legacy and extended manifests/receipts/reports
+        let rich = tf1_frozen_copy(va)
+        rich.mapped.insert(-3i32, "hneg")
+        rich.mapped.insert(5i32, "h5")
+        let txt = frm_frozen_to_json(rich)
+        assert std.text.contains(txt.clone(), "\"file_format\": \"OPEN_EXR_MULTILAYER\"")
+        assert std.text.contains(txt.clone(), "\"camera\": \"Cam\"")
+        assert std.text.contains(txt.clone(), "\"passes\"")
+        assert std.text.contains(txt.clone(), "\"mapped\"")
+        let parsed = tf1_ok(frm_frozen_from_json(std.bytes.of_str(txt.clone()).view_of()))?
+        assert tf1_frozen_eq(parsed, rich)
+        assert frm_frozen_to_json(parsed) == txt
+
+        let ftxt = frm_frozen_to_json(f)
+        assert !std.text.contains(ftxt.clone(), "file_format")
+        assert !std.text.contains(ftxt.clone(), "camera")
+        assert !std.text.contains(ftxt.clone(), "passes")
+        assert !std.text.contains(ftxt.clone(), "mapped")
+        let fparsed = tf1_ok(frm_frozen_from_json(std.bytes.of_str(ftxt.clone()).view_of()))?
+        assert tf1_frozen_eq(fparsed, f)
+
+        let r = tf1_receipt_ok(f, 3)
+        let rtxt = frm_receipt_to_json(r)
+        assert !std.text.contains(rtxt.clone(), "\"format\"")
+        let rp = tf1_ok(frm_receipt_from_json(std.bytes.of_str(rtxt.clone()).view_of()))?
+        assert fst_receipt_eq(rp, r)
+        assert frm_receipt_to_json(rp) == rtxt
+
+        let rexr = tf1_receipt_copy(r)
+        rexr.format = .OpenExr
+        rexr.depth = 16u8
+        rexr.alpha = true
+        let rtxt2 = frm_receipt_to_json(rexr)
+        assert std.text.contains(rtxt2.clone(), "\"format\": \"OPEN_EXR\"")
+        let rp2 = tf1_ok(frm_receipt_from_json(std.bytes.of_str(rtxt2.clone()).view_of()))?
+        assert fst_receipt_eq(rp2, rexr)
+
+        let rnan = tf1_receipt_copy(r)
+        rnan.stats = ImageStats {
+            width: 8u32,
+            height: 6u32,
+            mean_luma: std.f32.from_bits(0x7fc00000u32),
+            min_luma: 0.0f32,
+            max_luma: 1.0f32,
+            std_luma: 0.0f32,
+            clipped_pct: 0.0f32,
+            is_blank: false,
+        }
+        let rnan_txt = frm_receipt_to_json(rnan)
+        assert std.text.contains(rnan_txt.clone(), "\"mean_luma\": null")
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str(rnan_txt).view_of())) == "invalid type: expected f32"
+
+        let mframes = Vec.new<Receipt>()
+        mframes.push(tf1_receipt_copy(r))
+        mframes.push(tf1_receipt_ok(f, -2))
+        let man = Manifest { frozen: rich, frames: mframes }
+        let mtxt = frm_manifest_to_json(man)
+        let mp = tf1_ok(frm_manifest_from_json(std.bytes.of_str(mtxt.clone()).view_of()))?
+        assert tf1_manifest_eq(mp, man)
+        assert frm_manifest_to_json(mp) == mtxt
+
+        let rep = tf1_report_sample()
+        let ptxt = frm_report_to_json(rep)
+        let pp = tf1_ok(frm_report_from_json(std.bytes.of_str(ptxt.clone()).view_of()))?
+        assert tf1_report_eq(pp, rep)
+        assert frm_report_to_json(pp) == ptxt
+        assert std.text.contains(ptxt.clone(), "\"requested\": 5")
+        assert std.text.contains(ptxt.clone(), "\"runs\": [")
+
+        // receipt encoding picks JSON for legacy PNG and BAFR0001 otherwise
+        let legacy_enc = tf1_ok(frm_encode_receipt_for(f, r))?
+        assert tf1_bytes_eq(legacy_enc.view_of(), std.bytes.of_str(rtxt.clone()).view_of())
+        let legacy_enc2 = tf1_ok(fst_encode_receipt_for(f, r))?
+        assert tf1_bytes_eq(legacy_enc2.view_of(), legacy_enc.view_of())
+        let bin_enc = tf1_ok(bin_encode_receipt(r))?
+        let v2_enc = tf1_ok(frm_encode_receipt_for(v2, r))?
+        assert tf1_bytes_eq(v2_enc.view_of(), bin_enc.view_of())
+        let v2_enc2 = tf1_ok(fst_encode_receipt_for(v2, r))?
+        assert tf1_bytes_eq(v2_enc2.view_of(), bin_enc.view_of())
+
+        // legacy JSON decoders: deny_unknown_fields, duplicates, missing fields
+        let stats_ok = "{\"width\":8,\"height\":6,\"mean_luma\":1.5,\"min_luma\":0,\"max_luma\":1,\"std_luma\":0.5,\"clipped_pct\":0,\"is_blank\":false}"
+        let frozen_ok = "{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6]}"
+        let receipt_ok = "{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":${stats_ok}}"
+        let manifest_ok = "{\"frozen\":${frozen_ok},\"frames\":[${receipt_ok}]}"
+        let report_ok = "{\"requested\":1,\"hit_verified\":2,\"rematerialized\":3,\"rendered\":4,\"rejected\":5,\"runs\":[[1,2,1]]}"
+        assert Frozen.is_legacy_png(tf1_ok(frm_frozen_from_json(std.bytes.of_str(frozen_ok.clone()).view_of()))?)
+        let rrec = tf1_ok(frm_receipt_from_json(std.bytes.of_str(receipt_ok.clone()).view_of()))?
+        assert rrec.frame == 1i32
+        let mrec = tf1_ok(frm_manifest_from_json(std.bytes.of_str(manifest_ok.clone()).view_of()))?
+        assert mrec.frames.len() == 1u64
+        let prec = tf1_ok(frm_report_from_json(std.bytes.of_str(report_ok.clone()).view_of()))?
+        assert prec.requested == 1u64
+
+        let f_unknown = "{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"bogus\":1}"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str(f_unknown).view_of())) == "unknown field `bogus`"
+        let f_dup = "{\"scene\":\"s\",\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6]}"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str(f_dup).view_of())) == "duplicate field `scene`"
+        let f_missing = "{\"renderer\":\"r\",\"size\":[8,6]}"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str(f_missing).view_of())) == "missing field `scene`"
+        let f_badjson = "{"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str(f_badjson).view_of())) == "invalid JSON"
+        let r_extra_stats = "{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":{\"width\":8,\"height\":6,\"mean_luma\":1.5,\"min_luma\":0,\"max_luma\":1,\"std_luma\":0.5,\"clipped_pct\":0,\"is_blank\":false,\"extra\":1}}"
+        let r_extra = tf1_ok(frm_receipt_from_json(std.bytes.of_str(r_extra_stats).view_of()))?
+        assert r_extra.stats.width == 8u32
+        assert r_extra.stats.height == 6u32
+        let r_unknown = "{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":${stats_ok},\"extra\":1}"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str(r_unknown).view_of())) == "unknown field `extra`"
+        let m_unknown = "{\"frozen\":${frozen_ok},\"frames\":[],\"extra\":1}"
+        assert tf1_err(frm_manifest_from_json(std.bytes.of_str(m_unknown).view_of())) == "unknown field `extra`"
+        let p_unknown = "{\"requested\":1,\"hit_verified\":2,\"rematerialized\":3,\"rendered\":4,\"rejected\":5,\"runs\":[],\"extra\":1}"
+        let punk = tf1_ok(frm_report_from_json(std.bytes.of_str(p_unknown).view_of()))?
+        assert punk.requested == 1u64
+
+        // type / range / structure errors
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("[]").view_of())) == "invalid type: expected object"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8]}").view_of())) == "invalid length for `size`"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[\"a\",6]}").view_of())) == "invalid type: expected u64"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[4294967296,6]}").view_of())) == "number out of range for u32"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"camera\":5}").view_of())) == "invalid type for `camera`"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"file_format\":\"TIFF\"}").view_of())) == "unsupported frame format 'TIFF'"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"file_format\":3}").view_of())) == "invalid type: expected string"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"passes\":\"x\"}").view_of())) == "invalid type: expected array"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"passes\":[1]}").view_of())) == "invalid type: expected string"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"mapped\":[]}").view_of())) == "invalid type for `mapped`"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"mapped\":{\"1\":5}}").view_of())) == "invalid type for `mapped`"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"mapped\":{\"01\":\"h\"}}").view_of())) == "noncanonical frame number"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"mapped\":{\"-0\":\"h\"}}").view_of())) == "noncanonical frame number"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"mapped\":{\"2147483648\":\"h\"}}").view_of())) == "noncanonical frame number"
+        assert tf1_err(frm_frozen_from_json(std.bytes.of_str("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[8,6],\"mapped\":{\"x\":\"h\"}}").view_of())) == "invalid frame number"
+
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":\"1\",\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":${stats_ok}}").view_of())) == "invalid type: expected i32"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":2147483648,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":${stats_ok}}").view_of())) == "number out of range for i32"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":-1,\"depth\":8,\"alpha\":false,\"stats\":${stats_ok}}").view_of())) == "invalid type: expected u64"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":300,\"alpha\":false,\"stats\":${stats_ok}}").view_of())) == "number out of range for u8"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":\"no\",\"stats\":${stats_ok}}").view_of())) == "invalid type: expected boolean"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":{\"width\":4294967296,\"height\":6,\"mean_luma\":1.5,\"min_luma\":0,\"max_luma\":1,\"std_luma\":0.5,\"clipped_pct\":0,\"is_blank\":false}}").view_of())) == "number out of range for u32"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":{\"width\":8,\"height\":6,\"mean_luma\":1.5,\"min_luma\":0,\"max_luma\":1,\"std_luma\":0.5,\"clipped_pct\":0}}").view_of())) == "missing field `is_blank`"
+        assert tf1_err(frm_receipt_from_json(std.bytes.of_str("{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":{\"width\":8,\"height\":6,\"mean_luma\":\"x\",\"min_luma\":0,\"max_luma\":1,\"std_luma\":0.5,\"clipped_pct\":0,\"is_blank\":false}}").view_of())) == "invalid type: expected f32"
+        assert tf1_err(frm_manifest_from_json(std.bytes.of_str("{\"frames\":[]}").view_of())) == "missing field `frozen`"
+        assert tf1_err(frm_manifest_from_json(std.bytes.of_str("{\"frozen\":${frozen_ok},\"frames\":1}").view_of())) == "invalid type: expected array"
+        assert tf1_err(frm_report_from_json(std.bytes.of_str("{\"hit_verified\":2,\"rematerialized\":3,\"rendered\":4,\"rejected\":5,\"runs\":[]}").view_of())) == "missing field `requested`"
+        assert tf1_err(frm_report_from_json(std.bytes.of_str("{\"requested\":1,\"hit_verified\":2,\"rematerialized\":3,\"rendered\":4,\"rejected\":5,\"runs\":[[1,2]]}").view_of())) == "invalid run length"
+        assert tf1_err(frm_report_from_json(std.bytes.of_str("{\"requested\":1,\"hit_verified\":2,\"rematerialized\":3,\"rendered\":4,\"rejected\":5,\"runs\":[1,2,3]}").view_of())) == "invalid type: expected array"
+        assert tf1_err(frm_report_from_json(std.bytes.of_str("{\"requested\":1,\"hit_verified\":2,\"rematerialized\":3,\"rendered\":4,\"rejected\":5,\"runs\":[[1,\"x\",1]]}").view_of())) == "invalid type: expected i32"
+        assert tf1_err(frm_report_from_json(std.bytes.of_str("{\"requested\":-1,\"hit_verified\":2,\"rematerialized\":3,\"rendered\":4,\"rejected\":5,\"runs\":[]}").view_of())) == "invalid type: expected u64"
+    }
+}
+
+test "tf1 key hasher and hash calls counter" {
+    provide { std.sys.Host, FramesOs } {
+        let h0 = KeyHasher.new("dom")
+        let base = h0.finish_hex()
+        assert base.len() == 64u64
+        let h0b = KeyHasher.new("dom")
+        assert h0b.finish_hex() == base
+        let h0c = KeyHasher.new("dom2")
+        assert h0c.finish_hex() != base
+
+        // domain + zero separator with no fields is raw SHA-256
+        let dom_b = std.bytes.Bytes.with_capacity(8u64)
+        dom_b.push_str("dom")
+        dom_b.push_byte(0u8)
+        let h0d = KeyHasher.new("dom")
+        assert h0d.finish_hex() == std.enc.hex_32(std.crypto.sha256(dom_b.view_of()))
+
+        // each typed method changes the digest and distinguishes values
+        let h_u8 = KeyHasher.new("dom")
+        h_u8.u8(1u8)
+        let d_u8 = h_u8.finish_hex()
+        let h_u8b = KeyHasher.new("dom")
+        h_u8b.u8(2u8)
+        let d_u8b = h_u8b.finish_hex()
+        assert d_u8 != d_u8b
+        let h_bt = KeyHasher.new("dom")
+        h_bt.bool(true)
+        assert h_bt.finish_hex() == d_u8
+        let h_bf = KeyHasher.new("dom")
+        h_bf.bool(false)
+        let d_bf = h_bf.finish_hex()
+        let h_u0 = KeyHasher.new("dom")
+        h_u0.u8(0u8)
+        assert d_bf == h_u0.finish_hex()
+        let h_b = KeyHasher.new("dom")
+        h_b.bool(false)
+        assert h_b.finish_hex() != d_u8
+        let h_i = KeyHasher.new("dom")
+        h_i.i32(-1i32)
+        let d_im1 = h_i.finish_hex()
+        let h_u32max = KeyHasher.new("dom")
+        h_u32max.u32(4294967295u32)
+        let d_u32max = h_u32max.finish_hex()
+        assert d_im1 == d_u32max
+        let h_u32p = KeyHasher.new("dom")
+        h_u32p.u32(4294967294u32)
+        assert h_u32p.finish_hex() != d_u32max
+        let h_32 = KeyHasher.new("dom")
+        h_32.u32(7u32)
+        let d_32 = h_32.finish_hex()
+        let h_32b = KeyHasher.new("dom")
+        h_32b.u32(8u32)
+        assert d_32 != h_32b.finish_hex()
+        let h_64 = KeyHasher.new("dom")
+        h_64.u64(7u64)
+        assert h_64.finish_hex() != d_32
+
+        // str and bytes are identical; length-prefixed encodings differ
+        let hs = KeyHasher.new("dom")
+        hs.str("hello")
+        let d_hello = hs.finish_hex()
+        let hello_bytes = std.bytes.of_str("hello")
+        let hb = KeyHasher.new("dom")
+        hb.bytes(hello_bytes.view_of())
+        let d_hello_b = hb.finish_hex()
+        assert d_hello == d_hello_b
+        let h_short = KeyHasher.new("dom")
+        h_short.str("hell")
+        assert h_short.finish_hex() != d_hello_b
+        let h_utf = KeyHasher.new("dom")
+        h_utf.str("h\u{e9}llo")
+        assert h_utf.finish_hex() != d_hello_b
+
+        // option encodings distinguish presence and payload
+        let h_os = KeyHasher.new("dom")
+        h_os.opt_str(.Some("x"))
+        let d_os = h_os.finish_hex()
+        let h_os_none = KeyHasher.new("dom")
+        h_os_none.opt_str(.None)
+        let d_os_none = h_os_none.finish_hex()
+        assert d_os != d_os_none
+        let h_os_empty = KeyHasher.new("dom")
+        h_os_empty.opt_str(.Some(""))
+        assert h_os_empty.finish_hex() != d_os_none
+        let h_oi = KeyHasher.new("dom")
+        h_oi.opt_i32(.Some(0i32))
+        let d_oi = h_oi.finish_hex()
+        let h_oi_none = KeyHasher.new("dom")
+        h_oi_none.opt_i32(.None)
+        assert d_oi != h_oi_none.finish_hex()
+        let h_ob = KeyHasher.new("dom")
+        h_ob.opt_bool(.Some(true))
+        let d_ob = h_ob.finish_hex()
+        let h_obf = KeyHasher.new("dom")
+        h_obf.opt_bool(.Some(false))
+        let d_obf = h_obf.finish_hex()
+        let h_obn = KeyHasher.new("dom")
+        h_obn.opt_bool(.None)
+        let d_obn = h_obn.finish_hex()
+        assert d_ob != d_obf
+        assert d_obf != d_obn
+        let h_seq = KeyHasher.new("dom")
+        h_seq.u8(1u8)
+        h_seq.u8(1u8)
+        let d_seq = h_seq.finish_hex()
+        let h_one = KeyHasher.new("dom")
+        h_one.u8(1u8)
+        assert d_seq != h_one.finish_hex()
+        // HASH_CALLS counts KeyHasher.new, sha256, file_hash and key_raw
+        fos_hash_set(0u64)
+        assert fos_hash_get() == 0u64
+        let hc = KeyHasher.new("counter")
+        assert fos_hash_get() == 1u64
+        let _ = hc.finish_hex()
+        assert fos_hash_get() == 1u64
+        fos_hash_inc()
+        assert fos_hash_get() == 2u64
+        fos_hash_set(100u64)
+        assert fos_hash_get() == 100u64
+        let empty_bytes = Vec.new<u8>()
+        let empty_hex = frm_sha256_hex(empty_bytes.view_of())
+        assert fos_hash_get() == 101u64
+        assert empty_hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let abc_bytes = std.bytes.of_str("abc")
+        let abc_hex = frm_sha256_hex(abc_bytes.view_of())
+        assert fos_hash_get() == 102u64
+        assert abc_hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let td = std.test.TempDir.with_prefix("tf1-hash")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base_dir = std.test.TempDir.path(td)
+        let fpath = tf1_join(base_dir.clone(), "abc.bin")
+        tf1_ok(tf1_write(fpath.clone(), abc_bytes.view_of()))?
+        let file_hex = tf1_ok(frm_file_hash(fpath.clone()))?
+        assert fos_hash_get() == 103u64
+        assert file_hex == abc_hex
+        let missing = tf1_join(base_dir.clone(), "missing.bin")
+        assert tf1_err(frm_file_hash(missing)) != ""
+        assert fos_hash_get() == 104u64
+
+        let raw_json = std.bytes.of_str("[\"x\"]")
+        let raw_key = frm_key_raw("domain:x", raw_json.view_of())
+        assert fos_hash_get() == 105u64
+        let raw_b = std.bytes.Bytes.with_capacity(64u64)
+        raw_b.push_str("domain:x")
+        raw_b.push_byte(0u8)
+        raw_b.push_bytes(raw_json.view_of())
+        assert raw_key == std.enc.hex_32(std.crypto.sha256(raw_b.view_of()))
+        let _ = KeyHasher.new("again")
+        assert fos_hash_get() == 106u64
+    }
+}
+
+test "tf1 frame paths and runs" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-paths")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+
+        assert frm_frame_path(base.clone(), 3i32) == frm_frame_path_for(base.clone(), 3i32, .Png)
+        assert frm_frame_path_for(base.clone(), 0i32, .Png) == tf1_join(base.clone(), "frame_0000.png")
+        assert frm_frame_path_for(base.clone(), 1i32, .Png) == tf1_join(base.clone(), "frame_0001.png")
+        assert frm_frame_path_for(base.clone(), 42i32, .Png) == tf1_join(base.clone(), "frame_0042.png")
+        assert frm_frame_path_for(base.clone(), 9999i32, .Png) == tf1_join(base.clone(), "frame_9999.png")
+        assert frm_frame_path_for(base.clone(), 10000i32, .Png) == tf1_join(base.clone(), "frame_10000.png")
+        assert frm_frame_path_for(base.clone(), -1i32, .Png) == tf1_join(base.clone(), "frame_-001.png")
+        assert frm_frame_path_for(base.clone(), -3i32, .Png) == tf1_join(base.clone(), "frame_-003.png")
+        assert frm_frame_path_for(base.clone(), -12i32, .Png) == tf1_join(base.clone(), "frame_-012.png")
+        assert frm_frame_path_for(base.clone(), -999i32, .Png) == tf1_join(base.clone(), "frame_-999.png")
+        assert frm_frame_path_for(base.clone(), -1000i32, .Png) == tf1_join(base.clone(), "frame_-1000.png")
+        assert frm_frame_path_for(base.clone(), -12345i32, .Png) == tf1_join(base.clone(), "frame_-12345.png")
+        assert frm_frame_path_for(base.clone(), 7i32, .OpenExr) == tf1_join(base.clone(), "frame_0007.exr")
+        assert frm_frame_path_for(base.clone(), -7i32, .OpenExrMultilayer) == tf1_join(base.clone(), "frame_-007.exr")
+
+        let empty = Vec.new<i32>()
+        let r0 = frm_frame_runs(empty.view_of(), 1i32, 10u64)
+        assert r0.len() == 0u64
+
+        let one = [5i32]
+        let r1 = frm_frame_runs(one, 1i32, 10u64)
+        assert r1.len() == 1u64
+        assert r1[0].len() == 1u64
+        assert r1[0][0] == 5i32
+
+        let sparse = [1i32, 3i32, 7i32, 9i32, 11i32]
+        let rs = frm_frame_runs(sparse, 2i32, 64u64)
+        assert rs.len() == 2u64
+        assert rs[0].len() == 2u64
+        assert rs[0][0] == 1i32
+        assert rs[0][1] == 3i32
+        assert rs[1].len() == 3u64
+        assert rs[1][0] == 7i32
+        assert rs[1][1] == 9i32
+        assert rs[1][2] == 11i32
+
+        let dense = [1i32, 2i32, 3i32, 4i32, 5i32]
+        let rc = frm_frame_runs(dense, 1i32, 2u64)
+        assert rc.len() == 3u64
+        assert rc[0].len() == 2u64
+        assert rc[0][0] == 1i32
+        assert rc[0][1] == 2i32
+        assert rc[1][0] == 3i32
+        assert rc[1][1] == 4i32
+        assert rc[2].len() == 1u64
+        assert rc[2][0] == 5i32
+
+        let rzero = frm_frame_runs(dense, 1i32, 0u64)
+        assert rzero.len() == 5u64
+        let zi: u64 = 0u64
+        while zi < rzero.len() {
+            assert rzero[zi].len() == 1u64
+            assert rzero[zi][0] == (zi + 1u64).to_i32()
+            zi = zi + 1u64
+        }
+
+        let same_step = frm_frame_runs(dense, 0i32, 10u64)
+        assert same_step.len() == 5u64
+
+        let desc = [5i32, 4i32, 3i32, 1i32]
+        let rdesc = frm_frame_runs(desc, -1i32, 10u64)
+        assert rdesc.len() == 2u64
+        assert rdesc[0].len() == 3u64
+        assert rdesc[0][0] == 5i32
+        assert rdesc[0][2] == 3i32
+        assert rdesc[1].len() == 1u64
+        assert rdesc[1][0] == 1i32
+
+        let edge = [2147483647i32, -2147483648i32]
+        let redge = frm_frame_runs(edge, 1i32, 64u64)
+        assert redge.len() == 2u64
+        let min_pair = [-2147483648i32, -2147483647i32]
+        let rmin = frm_frame_runs(min_pair, 1i32, 64u64)
+        assert rmin.len() == 1u64
+        assert rmin[0].len() == 2u64
+    }
+}
+test "tf1 verify_frame png and exr errors" {
+    provide { std.sys.Host, FramesOs } {
+        let proof = tf1_legacy_proof()
+        let png = tf1_png(5)
+        let r = tf1_ok(verify_frame(proof, 5i32, png.view_of()))?
+        assert r.frame == 5i32
+        assert r.key == tf1_ok(Frozen.frame_key(proof, 5i32))?
+        assert r.blob == frm_sha256_hex(png.view_of())
+        assert r.bytes == png.len()
+        assert r.depth == 8u8
+        assert !r.alpha
+        assert r.format is .Png
+        assert r.stats.width == 8u32
+        assert r.stats.height == 6u32
+        assert !r.stats.is_blank
+        assert r.stats.max_luma > 0.0f32
+
+        let rgba = tf1_png_rgba(5)
+        let rr = tf1_ok(verify_frame(proof, 5i32, rgba.view_of()))?
+        assert rr.alpha
+        assert rr.pixels != r.pixels
+        assert rr.blob != r.blob
+
+        let alt = tf1_png_with_text(5)
+        let ra = tf1_ok(verify_frame(proof, 5i32, alt.view_of()))?
+        assert ra.pixels == r.pixels
+        assert ra.blob != r.blob
+        assert ra.bytes > r.bytes
+        assert ImageStats.eq(ra.stats, r.stats)
+
+        let wrong = Frozen.from_digests([8u32, 8u32], "toy", "CPU")
+        assert tf1_err(verify_frame(wrong, 5i32, png.view_of())) == "expected PNG dimensions 8x8"
+        let no_iend = tf1_truncate(png.view_of(), png.len() - 12u64)
+        assert tf1_err(verify_frame(proof, 5i32, no_iend.view_of())) == "truncated PNG: missing IEND"
+        let bad_crc = tf1_flip(png.view_of(), png.len() - 1u64, 1u8)
+        assert tf1_err(verify_frame(proof, 5i32, bad_crc.view_of())) == "PNG CRC mismatch"
+        let empty = Vec.new<u8>()
+        assert tf1_err(verify_frame(proof, 5i32, empty.view_of())) == "empty or invalid PNG"
+        let extra = tf1_append_byte(png.view_of(), 0u8)
+        assert tf1_err(verify_frame(proof, 5i32, extra.view_of())) == "invalid PNG end"
+        let idat_len = std.bytes.load_u32_be(png.view_of(), 33u64).to_u64()
+        let half = tf1_truncate(png.view_of(), 33u64 + 12u64 + idat_len / 2u64)
+        assert tf1_err(verify_frame(proof, 5i32, half.view_of())) == "truncated PNG chunk"
+
+        let wrong_rgb = Vec.filled<u8>(10u64, 0u8)
+        assert tf1_err(encode_png_rgb8(8u32, 6u32, wrong_rgb.view_of())) == "RGB buffer has 10 bytes for a 8x6 image"
+        let wrong_rgba = Vec.filled<u8>(5u64, 0u8)
+        assert tf1_err(encode_png_rgba8(8u32, 6u32, wrong_rgba.view_of())) == "RGBA buffer has 5 bytes for a 8x6 image"
+
+        let exr_proof = Frozen.from_digests([8u32, 6u32], "toy", "CPU").with_format(.OpenExr)
+        assert tf1_err(verify_frame(exr_proof, 1i32, png.view_of())) == "EXR callback is not installed"
+        let ml_proof = Frozen.from_digests([8u32, 6u32], "toy", "CPU").with_format(.OpenExrMultilayer)
+        assert tf1_err(verify_frame(ml_proof, 1i32, png.view_of())) == "EXR callback is not installed"
+    }
+}
+
+priv fn tf1_render_shifted(run: [i32], dir: str, delta: i32) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    for f in run {
+        let path = frm_frame_path_for(dir.clone(), f, .Png)
+        let bytes = tf1_png(f + delta)
+        tf1_write(path, bytes.view_of())?
+    }
+    .Ok(())
+}
+
+priv fn tf1_render_holes(run: [i32], dir: str, mut attempts: Vec<Vec<i32>>) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    attempts.push(run.to_vec())
+    tf1_write_pngs(run, dir.clone())?
+    if attempts.len() == 1u64 {
+        let holes = Vec.new<i32>()
+        holes.push(1i32)
+        holes.push(2i32)
+        holes.push(5i32)
+        tf1_write_empties(holes.view_of(), dir)?
+    }
+    .Ok(())
+}
+
+priv fn tf1_render_interrupted(run: [i32], dir: str) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    tf1_write_pngs(run, dir)?
+    if run.len() > 0u64 && run[0] == 18i32 {
+        return .Err("interrupted")
+    }
+    .Ok(())
+}
+
+priv fn tf1_render_empties(run: [i32], dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    tf1_write_empties(run, dir)
+}
+
+priv fn tf1_report_plain(requested: u64, hit_verified: u64, rematerialized: u64, rendered: u64, rejected: u64) -> Report {
+    Report {
+        requested: requested,
+        hit_verified: hit_verified,
+        rematerialized: rematerialized,
+        rendered: rendered,
+        rejected: rejected,
+        runs: Vec.new<[i32; 3]>(),
+    }
+}
+
+priv fn tf1_report_with_runs(requested: u64, hit_verified: u64, rematerialized: u64, rendered: u64, rejected: u64, runs: [[i32; 3]]) -> Report {
+    let out = Vec.with_capacity<[i32; 3]>(runs.len())
+    let i: u64 = 0u64
+    while i < runs.len() {
+        out.push(runs[i])
+        i = i + 1u64
+    }
+    Report {
+        requested: requested,
+        hit_verified: hit_verified,
+        rematerialized: rematerialized,
+        rendered: rendered,
+        rejected: rejected,
+        runs: out,
+    }
+}
+
+priv fn tf1_manifest_for(proof: Frozen, frames_in: [i32]) -> Manifest needs { FramesOs } {
+    let frames = Vec.with_capacity<Receipt>(frames_in.len())
+    for f in frames_in {
+        frames.push(tf1_receipt_ok(proof, f))
+    }
+    Manifest { frozen: tf1_frozen_copy(proof), frames: frames }
+}
+
+test "tf1 store resolve legacy sidecars warm rematerialize and cold retire" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let store_root = tf1_join(base.clone(), "store")
+        let out = tf1_join(base.clone(), "delivery")
+        let store = Store.new(store_root.clone())
+        let proof = tf1_legacy_proof()
+
+        // validation errors before any work
+        let empty_frames = Vec.new<i32>()
+        assert tf1_err(store.resolve(proof, empty_frames.view_of(), 1i32, 2u64, .None, { _r, _d => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        let unordered = [2i32, 1i32]
+        assert tf1_err(store.resolve(proof, unordered, 1i32, 2u64, .None, { _r, _d => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        let duplicate = [1i32, 1i32]
+        assert tf1_err(store.resolve(proof, duplicate, 1i32, 2u64, .None, { _r, _d => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        let ordered = [1i32, 2i32]
+        assert tf1_err(store.resolve(proof, ordered, 0i32, 2u64, .None, { _r, _d => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        assert tf1_err(store.resolve(proof, ordered, -1i32, 2u64, .None, { _r, _d => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        assert tf1_err(store.resolve(proof, ordered, 1i32, 0u64, .None, { _r, _d => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+
+        // cold resolve: renders, materializes and writes legacy JSON sidecars
+        let want_frames = [1i32, 2i32, 3i32]
+        let (m0, r0) = tf1_ok(store.resolve(proof, want_frames, 1i32, 2u64, .Some(out.clone()), { run, dir => tf1_write_pngs(run, dir) }))?
+        let want0 = tf1_report_with_runs(3u64, 0u64, 0u64, 3u64, 0u64, [[1i32, 2i32, 1i32], [3i32, 3i32, 1i32]])
+        assert tf1_report_eq(r0, want0)
+        let want_m0 = tf1_manifest_for(proof, want_frames)
+        assert tf1_manifest_eq(m0, want_m0)
+        assert tf1_ok(tf1_exists(tf1_join(out.clone(), "frame_0001.png")))?
+        let want_png2 = tf1_png(2)
+        assert tf1_ok(tf1_file_equals(tf1_join(out.clone(), "frame_0002.png"), want_png2.view_of()))?
+        let out_manifest_txt = tf1_ok(tf1_read(tf1_join(out.clone(), "frames.json")))?
+        let parsed_m = tf1_ok(frm_manifest_from_json(out_manifest_txt.view_of()))?
+        assert tf1_manifest_eq(parsed_m, want_m0)
+        let out_report_txt = tf1_ok(tf1_read(tf1_join(out.clone(), "frame-report.json")))?
+        let parsed_r = tf1_ok(frm_report_from_json(out_report_txt.view_of()))?
+        assert tf1_report_eq(parsed_r, want0)
+        assert !tf1_ok(tf1_exists(tf1_join(out.clone(), "frames.bfm")))?
+        assert tf1_ok(tf1_count_prefix(store_root.clone(), ".ba-render-"))? == 0u64
+
+        // legacy store receipts are .json, blobs .png, no binary receipts
+        let fnames = tf1_ok(tf1_list_names(tf1_join(store_root.clone(), "frames")))?
+        assert fnames.len() == 3u64
+        for name in fnames {
+            assert std.text.ends_with(name.clone(), ".json")
+            assert name.len() == 69u64
+            assert !std.text.ends_with(name.clone(), ".bfr")
+        }
+        let bnames = tf1_ok(tf1_list_names(tf1_join(store_root.clone(), "blobs")))?
+        assert bnames.len() == 3u64
+        for name in bnames {
+            assert std.text.ends_with(name.clone(), ".png")
+        }
+        let fi: u64 = 0u64
+        while fi < m0.frames.len() {
+            let receipt = tf1_receipt_copy(m0.frames[fi])
+            let rpath = tf1_join(tf1_join(store_root.clone(), "frames"), "${receipt.key}.json")
+            let got_rec = tf1_ok(fst_read_receipt_file(rpath))?
+            assert fst_receipt_eq(got_rec, receipt)
+            let bpath = tf1_ok(store.blob(receipt))?
+            let want_frame_png = tf1_png(receipt.frame)
+            assert tf1_ok(tf1_file_equals(bpath, want_frame_png.view_of()))?
+            fi = fi + 1u64
+        }
+
+        // warm hits do not invoke the renderer
+        let (m1, r1) = tf1_ok(store.resolve(proof, want_frames, 1i32, 2u64, .None, { _r, _d => .Err("unexpected render") }))?
+        assert tf1_manifest_eq(m1, want_m0)
+        assert tf1_report_eq(r1, tf1_report_plain(3u64, 3u64, 0u64, 0u64, 0u64))
+
+        // rematerialize a deleted output frame and a corrupted output frame
+        tf1_ok(tf1_remove(tf1_join(out.clone(), "frame_0002.png")))?
+        let (_m2, r2) = tf1_ok(store.resolve(proof, want_frames, 1i32, 2u64, .Some(out.clone()), { _r, _d => .Err("unexpected render") }))?
+        assert tf1_report_eq(r2, tf1_report_plain(3u64, 3u64, 1u64, 0u64, 0u64))
+        assert tf1_ok(tf1_file_equals(tf1_join(out.clone(), "frame_0002.png"), want_png2.view_of()))?
+        tf1_ok(tf1_write(tf1_join(out.clone(), "frame_0001.png"), tf1_png(9).view_of()))?
+        let (_m3, r3) = tf1_ok(store.resolve(proof, want_frames, 1i32, 2u64, .Some(out.clone()), { _r, _d => .Err("unexpected render") }))?
+        assert tf1_report_eq(r3, tf1_report_plain(3u64, 3u64, 1u64, 0u64, 0u64))
+        let want_png1 = tf1_png(1)
+        assert tf1_ok(tf1_file_equals(tf1_join(out.clone(), "frame_0001.png"), want_png1.view_of()))?
+
+        // cold replacement of a delivery retires the previous proof
+        let _stats = tf1_ok(render_once(out.clone(), .Some([8u32, 6u32]), want_frames, 1i32, 2u64, { run, dir => tf1_render_shifted(run, dir, 10i32) }))?
+        let want_png11 = tf1_png(11)
+        assert tf1_ok(tf1_file_equals(tf1_join(out.clone(), "frame_0001.png"), want_png11.view_of()))?
+        assert !tf1_ok(tf1_exists(tf1_join(out.clone(), "frames.json")))?
+        assert !tf1_ok(tf1_exists(tf1_join(out.clone(), "frame-report.json")))?
+        assert tf1_ok(tf1_count_prefix(out.clone(), ".ba-render-"))? == 0u64
+
+        // a failed cold render must not retire the previous proof
+        let (_m4, _r4) = tf1_ok(store.resolve(proof, want_frames, 1i32, 2u64, .Some(out.clone()), { _r, _d => .Err("unexpected render") }))?
+        assert tf1_ok(tf1_exists(tf1_join(out.clone(), "frames.json")))?
+        let fail_once = [1i32]
+        let fail_out = out.clone()
+        let one_err = tf1_err(render_once(fail_out.clone(), .Some([8u32, 6u32]), fail_once, 1i32, 1u64, { run, dir => tf1_render_empties(run, dir) }))
+        let want_err = "invalid rendered frame 1: ${frm_frame_path_for(fail_out.clone(), 1i32, .Png)}"
+        assert one_err == want_err
+        assert tf1_ok(tf1_exists(tf1_join(out.clone(), "frames.json")))?
+    }
+}
+
+test "tf1 store corrupt rejection retry and failure" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-retry")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let store_root = tf1_join(base.clone(), "store")
+        let out = tf1_join(base.clone(), "delivery")
+        let store = Store.new(store_root.clone())
+        let proof = tf1_legacy_proof()
+
+        // cold six frames, then corrupt blobs and a stale receipt
+        let six = tf1_frames_1_to(6i32)
+        let (m0, r0) = tf1_ok(store.resolve(proof, six.view_of(), 1i32, 10u64, .Some(out.clone()), { run, dir => tf1_write_pngs(run, dir) }))?
+        assert tf1_report_eq(r0, tf1_report_with_runs(6u64, 0u64, 0u64, 6u64, 0u64, [[1i32, 6i32, 1i32]]))
+
+        let b0 = tf1_ok(store.blob(m0.frames[0]))?
+        let p1 = tf1_png(1)
+        let no_iend = tf1_truncate(p1.view_of(), p1.len() - 12u64)
+        tf1_ok(tf1_write(b0, no_iend.view_of()))?
+        let b1 = tf1_ok(store.blob(m0.frames[1]))?
+        let p2 = tf1_png(2)
+        let flipped = tf1_flip(p2.view_of(), p2.len() - 1u64, 1u8)
+        tf1_ok(tf1_write(b1, flipped.view_of()))?
+        let b2 = tf1_ok(store.blob(m0.frames[2]))?
+        let p9 = tf1_png(9)
+        tf1_ok(tf1_write(b2, p9.view_of()))?
+        let rec3 = tf1_receipt_copy(m0.frames[3])
+        let rec4 = tf1_receipt_copy(m0.frames[4])
+        let r4_json = frm_receipt_to_json(rec3)
+        let r5_path = tf1_join(tf1_join(store_root.clone(), "frames"), "${rec4.key}.json")
+        tf1_ok(tf1_write_str(r5_path, r4_json))?
+
+        let (m1, r1) = tf1_ok(store.resolve(proof, six.view_of(), 1i32, 10u64, .Some(out.clone()), { run, dir => tf1_write_pngs(run, dir) }))?
+        assert tf1_report_eq(r1, tf1_report_with_runs(6u64, 2u64, 0u64, 4u64, 4u64, [[1i32, 3i32, 1i32], [5i32, 5i32, 1i32]]))
+        assert tf1_manifest_eq(m1, m0)
+        let invalid = Frozen.from_digests([8u32, 8u32], "toy", "CPU")
+        assert tf1_err(verify_frame(invalid, 1i32, p1.view_of())) == "expected PNG dimensions 8x8"
+
+        // a single bad frame gets exactly one fresh attempt
+        let store2 = Store.new(tf1_join(base.clone(), "store2"))
+        let first = true
+        let seven = [7i32]
+        let (m2, r2) = tf1_ok(store2.resolve(proof, seven, 1i32, 1u64, .None, { run, dir => {
+            if first {
+                first = false
+                tf1_write_empties(run, dir)?
+            } else {
+                tf1_write_pngs(run, dir)?
+            }
+            .Ok(())
+        } }))?
+        assert tf1_report_eq(r2, tf1_report_with_runs(1u64, 0u64, 0u64, 2u64, 1u64, [[7i32, 7i32, 1i32], [7i32, 7i32, 1i32]]))
+        assert tf1_manifest_eq(m2, tf1_manifest_for(proof, seven))
+        let (_m2w, r2w) = tf1_ok(store2.resolve(proof, seven, 1i32, 1u64, .None, { _r, _d => .Err("unexpected render") }))?
+        assert tf1_report_eq(r2w, tf1_report_plain(1u64, 1u64, 0u64, 0u64, 0u64))
+
+        // failure after the retry reports only the public output path
+        let store3 = Store.new(tf1_join(base.clone(), "store3"))
+        let out3 = tf1_join(base.clone(), "out3")
+        let five = [5i32]
+        let msg3 = tf1_err(store3.resolve(proof, five, 1i32, 1u64, .Some(out3.clone()), { run, dir => tf1_render_empties(run, dir) }))
+        let want3 = "invalid rendered frame 5: ${frm_frame_path_for(out3.clone(), 5i32, .Png)} after retry"
+        assert msg3 == want3
+        assert !std.text.contains(msg3.clone(), ".ba-render-")
+        assert !tf1_ok(tf1_exists(tf1_join(out3.clone(), "frame_0005.png")))?
+        assert tf1_ok(tf1_count_prefix(tf1_join(base.clone(), "store3"), ".ba-render-"))? == 0u64
+
+        let store4 = Store.new(tf1_join(base.clone(), "store4"))
+        let msg4 = tf1_err(store4.resolve(proof, five, 1i32, 1u64, .None, { run, dir => tf1_render_empties(run, dir) }))
+        assert msg4 == "invalid rendered frame 5 after retry"
+
+        // a corrupt cached blob is rejected and repaired by one render
+        let store5 = Store.new(tf1_join(base.clone(), "store5"))
+        let one = [1i32]
+        let (m5, _r5) = tf1_ok(store5.resolve(proof, one, 1i32, 1u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        let b5 = tf1_ok(store5.blob(m5.frames[0]))?
+        let p1b = tf1_png(1)
+        let p1_cut = tf1_truncate(p1b.view_of(), p1b.len() - 12u64)
+        tf1_ok(tf1_write(b5, p1_cut.view_of()))?
+        let (m5b, r5b) = tf1_ok(store5.resolve(proof, one, 1i32, 1u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        assert tf1_report_eq(r5b, tf1_report_with_runs(1u64, 0u64, 0u64, 1u64, 1u64, [[1i32, 1i32, 1i32]]))
+        assert tf1_manifest_eq(m5b, m5)
+        let (_m5c, r5c) = tf1_ok(store5.resolve(proof, one, 1i32, 1u64, .None, { _r, _d => .Err("unexpected render") }))?
+        assert tf1_report_eq(r5c, tf1_report_plain(1u64, 1u64, 0u64, 0u64, 0u64))
+    }
+}
+
+priv fn tf1_i32_slice_eq(a: [i32], b: [i32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf1_has_str(items: Vec<str>, want: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == want {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+test "tf1 store partial resume sparse mapped mixed and binary delivery" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-store2")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let proof = tf1_legacy_proof()
+
+        // partial native success checkpoints good frames and retries only holes
+        let store_h = Store.new(tf1_join(base.clone(), "store-holes"))
+        let five = [1i32, 2i32, 3i32, 4i32, 5i32]
+        let attempts = Vec.new<Vec<i32>>()
+        let (mh, rh) = tf1_ok(store_h.resolve(proof, five, 1i32, 5u64, .None, { run, dir => tf1_render_holes(run, dir, mut attempts) }))?
+        assert attempts.len() == 3u64
+        assert tf1_i32_slice_eq(attempts[0].view_of(), five)
+        let want_a1 = [1i32, 2i32]
+        assert tf1_i32_slice_eq(attempts[1].view_of(), want_a1)
+        let want_a2 = [5i32]
+        assert tf1_i32_slice_eq(attempts[2].view_of(), want_a2)
+        assert mh.frames.len() == 5u64
+        assert tf1_manifest_eq(mh, tf1_manifest_for(proof, five))
+        assert tf1_report_eq(rh, tf1_report_with_runs(5u64, 0u64, 0u64, 8u64, 3u64, [[1i32, 5i32, 1i32], [1i32, 2i32, 1i32], [5i32, 5i32, 1i32]]))
+
+        let delivery2 = tf1_join(base.clone(), "delivery2")
+        let six_only = [6i32]
+        let msg6 = tf1_err(store_h.resolve(proof, six_only, 1i32, 5u64, .Some(delivery2.clone()), { _r, _d => .Ok(()) }))
+        let want6 = "invalid rendered frame 6: ${frm_frame_path_for(delivery2.clone(), 6i32, .Png)} after retry"
+        assert msg6 == want6
+        assert !tf1_ok(tf1_exists(tf1_join(delivery2.clone(), "frames.json")))?
+
+        // interrupted take resumes from the last verified run
+        let store_i = Store.new(tf1_join(base.clone(), "store-int"))
+        let fifty = tf1_frames_1_to(50i32)
+        let int_err = tf1_err(store_i.resolve(proof, fifty.view_of(), 1i32, 17u64, .None, { run, dir => tf1_render_interrupted(run, dir) }))
+        assert int_err == "interrupted"
+        let (mi, ri) = tf1_ok(store_i.resolve(proof, fifty.view_of(), 1i32, 50u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        assert tf1_report_eq(ri, tf1_report_with_runs(50u64, 17u64, 0u64, 33u64, 0u64, [[18i32, 50i32, 1i32]]))
+        assert mi.frames.len() == 50u64
+
+        // sparse phase and mapped-frame local influence
+        let store_s = Store.new(tf1_join(base.clone(), "store-sparse"))
+        let sparse = Vec.new<i32>()
+        sparse.push(-3i32)
+        sparse.push(-1i32)
+        sparse.push(1i32)
+        sparse.push(5i32)
+        sparse.push(7i32)
+        let neg1 = [-1i32]
+        let (_sm0, _sr0) = tf1_ok(store_s.resolve(proof, neg1, 1i32, 1u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        let (sm1, sr1) = tf1_ok(store_s.resolve(proof, sparse.view_of(), 2i32, 8u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        assert tf1_report_eq(sr1, tf1_report_with_runs(5u64, 1u64, 0u64, 4u64, 0u64, [[-3i32, -3i32, 2i32], [1i32, 1i32, 2i32], [5i32, 7i32, 2i32]]))
+        assert sm1.frames.len() == 5u64
+        let proof_mapped = tf1_frozen_copy(proof)
+        proof_mapped.mapped.insert(1i32, "new plate")
+        let (sm2, sr2) = tf1_ok(store_s.resolve(proof_mapped, sparse.view_of(), 2i32, 8u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        assert tf1_report_eq(sr2, tf1_report_with_runs(5u64, 4u64, 0u64, 1u64, 0u64, [[1i32, 1i32, 2i32]]))
+        assert sm1.frames[2].key != sm2.frames[2].key
+        assert sm1.frames[2].pixels == sm2.frames[2].pixels
+        assert sm1.frames[0].key == sm2.frames[0].key
+        assert sm2.frames.len() == 5u64
+
+        // mixed provenance delivers pixels without proof; strict rerun re-renders
+        let store_m = Store.new(tf1_join(base.clone(), "store-mixed"))
+        let out_m = tf1_join(base.clone(), "out-mixed")
+        let mixed_frames = [1i32, 2i32, 3i32]
+        let (mm, rm) = tf1_ok(store_m.resolve_with_provenance(proof, mixed_frames, 1i32, 3u64, .Some(out_m.clone()), { run, dir => {
+            tf1_write_pngs(run, dir)?
+            .Ok(.Mixed)
+        } }, { _ev => .Ok(()) }))?
+        assert tf1_report_eq(rm, tf1_report_with_runs(3u64, 0u64, 0u64, 3u64, 0u64, [[1i32, 3i32, 1i32]]))
+        assert mm.frames.len() == 3u64
+        let want_png2m = tf1_png(2)
+        assert tf1_ok(tf1_file_equals(tf1_join(out_m.clone(), "frame_0002.png"), want_png2m.view_of()))?
+        let sidecars_m = tf1_ok(delivery_sidecars(out_m.clone()))?
+        assert sidecars_m.len() == 0u64
+
+        let seen = Vec.new<str>()
+        let (mm2, rm2) = tf1_ok(store_m.resolve_with_progress(proof, mixed_frames, 1i32, 3u64, .Some(out_m.clone()), { run, dir => tf1_write_pngs(run, dir) }, { ev => {
+            match ev {
+                .Hit { frame } => seen.push("hit:${frame}")
+                .Pending { frames } => seen.push("pending:${frames.len()}")
+                .Rendered => seen.push("rendered")
+                .Verified { frame } => seen.push("verified:${frame}")
+            }
+            .Ok(())
+        } }))?
+        assert tf1_report_eq(rm2, tf1_report_with_runs(3u64, 0u64, 0u64, 3u64, 0u64, [[1i32, 3i32, 1i32]]))
+        assert tf1_manifest_eq(mm2, tf1_manifest_for(proof, mixed_frames))
+        assert seen.len() == 5u64
+        assert seen[0] == "pending:3"
+        assert seen[1] == "rendered"
+        assert seen[2] == "verified:1"
+        assert seen[3] == "verified:2"
+        assert seen[4] == "verified:3"
+        let sidecars_m2 = tf1_ok(delivery_sidecars(out_m.clone()))?
+        assert sidecars_m2.len() == 2u64
+        assert tf1_has_str(sidecars_m2.clone(), tf1_join(out_m.clone(), "frames.json"))
+        assert tf1_has_str(sidecars_m2.clone(), tf1_join(out_m.clone(), "frame-report.json"))
+
+        let seen_warm = Vec.new<str>()
+        let (_mm3, rm3) = tf1_ok(store_m.resolve_with_progress(proof, mixed_frames, 1i32, 3u64, .Some(out_m.clone()), { _r, _d => .Err("unexpected render") }, { ev => {
+            match ev {
+                .Hit { frame } => seen_warm.push("hit:${frame}")
+                .Pending { frames } => seen_warm.push("pending:${frames.len()}")
+                .Rendered => seen_warm.push("rendered")
+                .Verified { frame } => seen_warm.push("verified:${frame}")
+            }
+            .Ok(())
+        } }))?
+        assert tf1_report_eq(rm3, tf1_report_plain(3u64, 3u64, 0u64, 0u64, 0u64))
+        assert seen_warm.len() == 4u64
+        assert seen_warm[0] == "hit:1"
+        assert seen_warm[1] == "hit:2"
+        assert seen_warm[2] == "hit:3"
+        assert seen_warm[3] == "pending:0"
+
+        // extended PNG proof uses binary BFM/FRP sidecars and BFR receipts
+        let store_b = Store.new(tf1_join(base.clone(), "store-bin"))
+        let out_b = tf1_join(base.clone(), "out-bin")
+        let proof_cam = Frozen.from_digests([8u32, 6u32], "toy", "CPU").with_camera(.Some("Cam"))
+        let two = [1i32, 2i32]
+        let (mb, rb) = tf1_ok(store_b.resolve(proof_cam, two, 1i32, 2u64, .Some(out_b.clone()), { run, dir => tf1_write_pngs(run, dir) }))?
+        assert tf1_report_eq(rb, tf1_report_with_runs(2u64, 0u64, 0u64, 2u64, 0u64, [[1i32, 2i32, 1i32]]))
+        assert tf1_ok(tf1_exists(tf1_join(out_b.clone(), "frames.bfm")))?
+        assert tf1_ok(tf1_exists(tf1_join(out_b.clone(), "frame-report.bfrp")))?
+        assert !tf1_ok(tf1_exists(tf1_join(out_b.clone(), "frames.json")))?
+        assert !tf1_ok(tf1_exists(tf1_join(out_b.clone(), "frame-report.json")))?
+        let bm_bytes = tf1_ok(tf1_read(tf1_join(out_b.clone(), "frames.bfm")))?
+        assert tf1_starts_with(bm_bytes.view_of(), MANIFEST_MAGIC)
+        let bm = tf1_ok(bin_decode_manifest(bm_bytes.view_of()))?
+        let want_bm = tf1_manifest_for(proof_cam, two)
+        assert tf1_manifest_eq(bm, want_bm)
+        let br_bytes = tf1_ok(tf1_read(tf1_join(out_b.clone(), "frame-report.bfrp")))?
+        assert tf1_starts_with(br_bytes.view_of(), REPORT_MAGIC)
+        let br = tf1_ok(bin_decode_report(br_bytes.view_of()))?
+        assert tf1_report_eq(br, rb)
+        let bin_side = tf1_ok(delivery_sidecars(out_b.clone()))?
+        assert bin_side.len() == 2u64
+        assert tf1_has_str(bin_side.clone(), tf1_join(out_b.clone(), "frames.bfm"))
+        assert tf1_has_str(bin_side.clone(), tf1_join(out_b.clone(), "frame-report.bfrp"))
+        let store_b_root = tf1_join(base.clone(), "store-bin")
+        let bfnames = tf1_ok(tf1_list_names(tf1_join(store_b_root.clone(), "frames")))?
+        assert bfnames.len() == 2u64
+        for name in bfnames {
+            assert std.text.ends_with(name.clone(), ".bfr")
+            assert name.len() == 68u64
+            let rpath = tf1_join(tf1_join(store_b_root.clone(), "frames"), name.clone())
+            assert tf1_ok(tf1_file_len(rpath))? == RECEIPT_BYTES
+        }
+        let bbnames = tf1_ok(tf1_list_names(tf1_join(store_b_root.clone(), "blobs")))?
+        assert bbnames.len() == 2u64
+        for name in bbnames {
+            assert std.text.ends_with(name.clone(), ".png")
+        }
+        let bfi: u64 = 0u64
+        while bfi < bm.frames.len() {
+            let rec = tf1_receipt_copy(bm.frames[bfi])
+            let rpath = tf1_join(tf1_join(store_b_root.clone(), "frames"), "${rec.key}.bfr")
+            let got = tf1_ok(fst_read_receipt_file(rpath))?
+            assert fst_receipt_eq(got, rec)
+            let enc_for = tf1_ok(fst_encode_receipt_for(proof_cam, rec))?
+            let benc = tf1_ok(bin_encode_receipt(rec))?
+            assert tf1_bytes_eq(enc_for.view_of(), benc.view_of())
+            bfi = bfi + 1u64
+        }
+        let (_mbw, rbw) = tf1_ok(store_b.resolve(proof_cam, two, 1i32, 2u64, .Some(out_b.clone()), { _r, _d => .Err("unexpected render") }))?
+        assert tf1_report_eq(rbw, tf1_report_plain(2u64, 2u64, 0u64, 0u64, 0u64))
+        let bin_side2 = tf1_ok(delivery_sidecars(out_b.clone()))?
+        assert bin_side2.len() == 2u64
+    }
+}
+
+test "tf1 pinned resolution versions and drift errors" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-pinned")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let proof = tf1_legacy_proof()
+        let store = Store.new(tf1_join(base.clone(), "store"))
+        let three = [1i32, 2i32, 3i32]
+
+        let empty = Vec.new<i32>()
+        assert tf1_err(store.resolve_pinned(proof, empty.view_of(), { f => tf1_receipt_ok(proof, f) }, { _f => .Err("unexpected restore") })) == "expected ordered unique frames"
+        let dup = [1i32, 1i32]
+        assert tf1_err(store.resolve_pinned(proof, dup, { f => tf1_receipt_ok(proof, f) }, { _f => .Err("unexpected restore") })) == "expected ordered unique frames"
+        let rev = [2i32, 1i32]
+        assert tf1_err(store.resolve_pinned(proof, rev, { f => tf1_receipt_ok(proof, f) }, { _f => .Err("unexpected restore") })) == "expected ordered unique frames"
+
+        // cold pinned restore writes blobs and receipts
+        let versions = Versions.new()
+        let (m0, r0) = tf1_ok(store.resolve_pinned_with(proof, three, { f => tf1_receipt_try(proof, f) }, { f => .Ok(tf1_png(f)) }, mut versions))?
+        assert tf1_report_eq(r0, tf1_report_with_runs(3u64, 0u64, 0u64, 3u64, 0u64, [[1i32, 3i32, 1i32]]))
+        let want_m0 = tf1_manifest_for(proof, three)
+        assert tf1_manifest_eq(m0, want_m0)
+        let snap = Versions.snapshot(versions)
+        assert snap.len() > 0u64
+        assert snap.len() % 32u64 == 0u64
+        let restored_versions = tf1_ok(Versions.restore(snap.view_of()))?
+        assert Versions.has_previous(restored_versions)
+        let fnames = tf1_ok(tf1_list_names(tf1_join(tf1_join(base.clone(), "store"), "frames")))?
+        assert fnames.len() == 3u64
+        for name in fnames {
+            assert std.text.ends_with(name.clone(), ".json")
+        }
+        let bnames = tf1_ok(tf1_list_names(tf1_join(tf1_join(base.clone(), "store"), "blobs")))?
+        assert bnames.len() == 3u64
+
+        // warm pinned hit does not restore
+        let (_m1, r1) = tf1_ok(store.resolve_pinned(proof, three, { f => tf1_receipt_ok(proof, f) }, { _f => .Err("unexpected restore") }))?
+        assert tf1_report_eq(r1, tf1_report_plain(3u64, 3u64, 0u64, 0u64, 0u64))
+
+        // corrupt blob for frame 2 is repaired and counted as rejected
+        let rec2 = tf1_receipt_copy(m0.frames[1])
+        let b2 = tf1_ok(store.blob(rec2))?
+        let p2 = tf1_png(2)
+        let p2_cut = tf1_truncate(p2.view_of(), p2.len() - 12u64)
+        tf1_ok(tf1_write(b2, p2_cut.view_of()))?
+        let dropv = Versions.new()
+        let (m2, r2) = tf1_ok(store.resolve_pinned_with(proof, three, { f => tf1_receipt_try(proof, f) }, { f => .Ok(tf1_png(f)) }, mut dropv))?
+        assert tf1_report_eq(r2, tf1_report_with_runs(3u64, 2u64, 0u64, 1u64, 1u64, [[2i32, 2i32, 1i32]]))
+        assert tf1_manifest_eq(m2, want_m0)
+        assert tf1_ok(tf1_file_equals(b2, p2.view_of()))?
+
+        // corrupt receipt for frame 3 is rewritten atomically
+        let rec3 = tf1_receipt_copy(m0.frames[2])
+        let rec1 = tf1_receipt_copy(m0.frames[0])
+        let r3_path = tf1_join(tf1_join(base.clone(), "store"), "frames/${rec3.key}.json")
+        tf1_ok(tf1_write_str(r3_path.clone(), frm_receipt_to_json(rec1)))?
+        let dropv2 = Versions.new()
+        let (m3, r3) = tf1_ok(store.resolve_pinned_with(proof, three, { f => tf1_receipt_try(proof, f) }, { f => .Ok(tf1_png(f)) }, mut dropv2))?
+        assert tf1_report_eq(r3, tf1_report_with_runs(3u64, 2u64, 0u64, 1u64, 1u64, [[3i32, 3i32, 1i32]]))
+        assert tf1_manifest_eq(m3, want_m0)
+        let rec3_now = tf1_ok(fst_read_receipt_file(r3_path))?
+        assert fst_receipt_eq(rec3_now, rec3)
+
+        // a receipt from a different PNG compression but same pixels is a hit
+        let alt_root = tf1_join(base.clone(), "alt")
+        let alt_store = Store.new(alt_root.clone())
+        tf1_ok(tf1_make_dir(tf1_join(alt_root.clone(), "blobs")))?
+        tf1_ok(tf1_make_dir(tf1_join(alt_root.clone(), "frames")))?
+        let alt_bytes = tf1_png_with_text(1)
+        let alt_r = tf1_ok(verify_frame(proof, 1i32, alt_bytes.view_of()))?
+        let alt_blob = tf1_ok(alt_store.blob(alt_r))?
+        tf1_ok(tf1_write(alt_blob.clone(), alt_bytes.view_of()))?
+        let alt_rpath = tf1_join(tf1_join(alt_root.clone(), "frames"), "${alt_r.key}.json")
+        tf1_ok(tf1_write_str(alt_rpath, frm_receipt_to_json(alt_r)))?
+        let one = [1i32]
+        let (ma, ra) = tf1_ok(alt_store.resolve_pinned(proof, one, { _f => tf1_receipt_ok(proof, 1i32) }, { _f => .Err("unexpected restore") }))?
+        assert tf1_report_eq(ra, tf1_report_plain(1u64, 1u64, 0u64, 0u64, 0u64))
+        assert ma.frames[0].blob == alt_r.blob
+        assert ma.frames[0].pixels == alt_r.pixels
+
+        // different pixels are rejected as drift
+        let drift_root = tf1_join(base.clone(), "drift")
+        let drift_store = Store.new(drift_root.clone())
+        tf1_ok(tf1_make_dir(tf1_join(drift_root.clone(), "blobs")))?
+        tf1_ok(tf1_make_dir(tf1_join(drift_root.clone(), "frames")))?
+        let drift_bytes = tf1_png(11)
+        let drift_r = tf1_ok(verify_frame(proof, 1i32, drift_bytes.view_of()))?
+        let drift_blob = tf1_ok(drift_store.blob(drift_r))?
+        tf1_ok(tf1_write(drift_blob.clone(), drift_bytes.view_of()))?
+        let drift_rpath = tf1_join(tf1_join(drift_root.clone(), "frames"), "${drift_r.key}.json")
+        tf1_ok(tf1_write_str(drift_rpath, frm_receipt_to_json(drift_r)))?
+        assert tf1_err(drift_store.resolve_pinned(proof, one, { _f => tf1_receipt_ok(proof, 1i32) }, { _f => .Err("unexpected restore") })) == "pixel drift at frame 1"
+
+        // wrong pinned frame / key
+        let wrong_root = tf1_join(base.clone(), "wrong")
+        let wrong_store = Store.new(wrong_root.clone())
+        assert tf1_err(wrong_store.resolve_pinned(proof, one, { _f => tf1_receipt_ok(proof, 2i32) }, { _f => .Err("unexpected restore") })) == "wrong pinned frame 1"
+        let proof_other = Frozen.from_digests([8u32, 6u32], "toy", "CPU2")
+        assert tf1_err(wrong_store.resolve_pinned(proof, one, { _f => tf1_receipt_ok(proof_other, 1i32) }, { _f => .Err("unexpected restore") })) == "wrong pinned frame 1"
+
+        // changed pinned frame bytes
+        let changed_root = tf1_join(base.clone(), "changed")
+        let changed_store = Store.new(changed_root.clone())
+        let changed_bytes = tf1_png(11)
+        let changed_r = tf1_ok(verify_frame(proof, 1i32, changed_bytes.view_of()))?
+        let png1 = tf1_png(1)
+        assert tf1_err(changed_store.resolve_pinned(proof, one, { _f => changed_r.clone() }, { _f => .Ok(png1.clone()) })) == "changed pinned frame 1"
+    }
+}
+
+priv fn tf1_hash_or_empty(path: str) -> str needs { FramesOs, std.sys.Fs } {
+    match frm_file_hash(path.clone()) {
+        .Ok(v) => v
+        .Err(_) => ""
+    }
+}
+
+priv fn tf1_concurrent_check(cpath: str, c_hash: str, marker: str) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    let cur = tf1_hash_or_empty(cpath.clone())
+    if cur != c_hash {
+        return .Err("changed")
+    }
+    let seen = tf1_exists(marker.clone())?
+    if !seen {
+        tf1_write_str(marker.clone(), "1")?
+        tf1_write_str(cpath.clone(), "original")?
+    }
+    .Ok(())
+}
+
+priv fn tf1_rewrite_same(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    tf1_write_str(path.clone(), "start")
+}
+
+test "tf1 versions unchanged copy checked published restore snapshot verify" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-vers")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+
+        let v0 = Versions.new()
+        assert !Versions.has_previous(v0)
+        let s0 = Versions.snapshot(v0)
+        assert s0.len() == 0u64
+        let r0 = tf1_ok(Versions.restore(s0.view_of()))?
+        assert !Versions.has_previous(r0)
+        let bad = Vec.filled<u8>(1u64, 0u8)
+        assert tf1_err(Versions.restore(bad.view_of())) == "truncated validation set"
+        let bad2 = Vec.filled<u8>(33u64, 0u8)
+        assert tf1_err(Versions.restore(bad2.view_of())) == "truncated validation set"
+
+        // failed verify never seeds a later hit
+        let path = tf1_join(base.clone(), "frame.dat")
+        tf1_ok(tf1_write_str(path.clone(), "original"))?
+        let expected = tf1_ok(frm_file_hash(path.clone()))?
+        let v1 = Versions.new()
+        assert tf1_err(v1.verify(path.clone(), expected.clone(), { => .Err("bad bytes") })) == "bad bytes"
+        assert Versions.snapshot(v1).len() == 0u64
+        assert !Versions.has_previous(v1)
+
+        // successful verify seeds checked; snapshot restores into previous
+        let v2 = Versions.new()
+        tf1_ok(v2.verify(path.clone(), expected.clone(), { => .Ok(()) }))?
+        let snap = Versions.snapshot(v2)
+        assert snap.len() == 32u64
+        let warm = tf1_ok(Versions.restore(snap.view_of()))?
+        assert Versions.has_previous(warm)
+        assert Versions.unchanged(warm, path.clone(), expected.clone())
+        assert !Versions.unchanged(v2, path.clone(), expected.clone())
+        assert !Versions.unchanged(warm, path.clone(), "other expected")
+        tf1_ok(tf1_write_str(path.clone(), "modified data"))?
+        assert !Versions.unchanged(warm, path.clone(), expected.clone())
+
+        // copy_checked: unknown version returns false; known version checks during copy
+        let src = tf1_join(base.clone(), "src.bin")
+        tf1_ok(tf1_write_str(src.clone(), "hello world"))?
+        let src_hash = tf1_ok(frm_file_hash(src.clone()))?
+        let stage_a = tf1_join(base.clone(), "stage-a.bin")
+        let vc = Versions.new()
+        let copied0 = tf1_ok(Versions.copy_checked(vc, src.clone(), stage_a.clone(), src_hash.clone()))?
+        assert !copied0
+        let hello_bytes = std.bytes.of_str("hello world")
+        assert tf1_ok(tf1_file_equals(stage_a.clone(), hello_bytes.view_of()))?
+
+        let vsrc = Versions.new()
+        tf1_ok(vsrc.verify(src.clone(), src_hash.clone(), { => .Ok(()) }))?
+        let prev_src = tf1_ok(Versions.restore(Versions.snapshot(vsrc).view_of()))?
+        assert Versions.has_previous(prev_src)
+        let stage_b = tf1_join(base.clone(), "stage-b.bin")
+        let copied1 = tf1_ok(Versions.copy_checked(prev_src, src.clone(), stage_b.clone(), src_hash.clone()))?
+        assert copied1
+        assert tf1_ok(tf1_file_equals(stage_b.clone(), hello_bytes.view_of()))?
+
+        tf1_ok(tf1_write_str(src.clone(), "new content!"))?
+        let stage_c = tf1_join(base.clone(), "stage-c.bin")
+        let copied2 = tf1_ok(Versions.copy_checked(prev_src, src.clone(), stage_c.clone(), src_hash.clone()))?
+        assert !copied2
+        let new_bytes = std.bytes.of_str("new content!")
+        assert tf1_ok(tf1_file_equals(stage_c.clone(), new_bytes.view_of()))?
+        let missing = tf1_join(base.clone(), "missing.bin")
+        let stage_d = tf1_join(base.clone(), "stage-d.bin")
+        assert tf1_err(Versions.copy_checked(prev_src, missing, stage_d, src_hash.clone())) != ""
+
+        // published records a checked token keyed by stage metadata and dest name
+        let pub_path = tf1_join(base.clone(), "pub.bin")
+        tf1_ok(tf1_write_str(pub_path.clone(), "published"))?
+        let pub_hash = tf1_ok(frm_file_hash(pub_path.clone()))?
+        let vp = Versions.new()
+        Versions.published(mut vp, pub_path.clone(), pub_path.clone(), pub_hash.clone())
+        let psnap = Versions.snapshot(vp)
+        assert psnap.len() == 32u64
+        let pprev = tf1_ok(Versions.restore(psnap.view_of()))?
+        assert Versions.has_previous(pprev)
+        assert Versions.unchanged(pprev, pub_path.clone(), pub_hash.clone())
+
+        // concurrent restore never memoizes unchecked bytes
+        let cpath = tf1_join(base.clone(), "concurrent.bin")
+        tf1_ok(tf1_write_str(cpath.clone(), "original"))?
+        let c_hash = tf1_ok(frm_file_hash(cpath.clone()))?
+        let cv = Versions.new()
+        let c_marker = tf1_join(base.clone(), "concurrent.marker")
+        tf1_ok(cv.verify(cpath.clone(), c_hash.clone(), { => tf1_concurrent_check(cpath.clone(), c_hash.clone(), c_marker.clone()) }))?
+        let csnap = Versions.snapshot(cv)
+        assert csnap.len() == 32u64
+        let warmc = tf1_ok(Versions.restore(csnap.view_of()))?
+        tf1_ok(tf1_write_str(cpath.clone(), "modified"))?
+        assert tf1_err(warmc.verify(cpath.clone(), c_hash.clone(), { => tf1_concurrent_check(cpath.clone(), c_hash.clone(), c_marker.clone()) })) == "changed"
+
+        // a file rewritten on every check exhausts the bounded revalidation loop
+        let loop_path = tf1_join(base.clone(), "loop.bin")
+        tf1_ok(tf1_write_str(loop_path.clone(), "start"))?
+        let loop_hash = tf1_ok(frm_file_hash(loop_path.clone()))?
+        let lv = Versions.new()
+        let lerr = tf1_err(lv.verify(loop_path.clone(), loop_hash.clone(), { => tf1_rewrite_same(loop_path.clone()) }))
+        assert lerr == "changed during verification: ${loop_path}"
+        assert Versions.snapshot(lv).len() == 0u64
+    }
+}
+
+priv fn tf1_symlink(target: str, link: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.symlink(target.clone(), link.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    .Ok(())
+}
+
+priv fn tf1_write_plate(run: [i32], dir: str, plate: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    for f in run {
+        let path = frm_frame_path_for(dir.clone(), f, .Png)
+        tf1_write(path, plate)?
+    }
+    .Ok(())
+}
+
+test "tf1 stage sweep and store sweep" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-stage")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+
+        let missing_root = tf1_join(base.clone(), "missing-root")
+        assert tf1_err(Stage.new(missing_root)) != ""
+
+        let root = tf1_join(base.clone(), "root")
+        tf1_ok(tf1_make_dir(root.clone()))?
+        let user_dir = tf1_join(root.clone(), ".ba-render-XXXXXXXXXXXXXXXX")
+        tf1_ok(tf1_make_dir(user_dir.clone()))?
+        let plain_dir = tf1_join(root.clone(), ".ba-render-BBBBBBBBBBBBBBBB")
+        tf1_ok(tf1_make_dir(plain_dir.clone()))?
+        let wrong_short = tf1_join(root.clone(), ".ba-render-abc")
+        tf1_ok(tf1_make_dir(wrong_short.clone()))?
+        let orphan = tf1_join(root.clone(), ".ba-render-CCCCCCCCCCCCCCCC")
+        tf1_ok(tf1_make_dir(orphan.clone()))?
+        tf1_ok(tf1_write_str(tf1_join(orphan.clone(), ".ba-stage-v1"), ""))?
+        let nonempty = tf1_join(root.clone(), ".ba-render-DDDDDDDDDDDDDDDD")
+        tf1_ok(tf1_make_dir(nonempty.clone()))?
+        tf1_ok(tf1_write_str(tf1_join(nonempty.clone(), ".ba-stage-v1"), "busy"))?
+
+        let st = tf1_ok(Stage.new(root.clone()))?
+        assert st.lease > 0u64
+        assert std.text.contains(st.dir.clone(), ".ba-render-")
+        let st_dir = st.dir.clone()
+        let st_frames = st.frames.clone()
+        assert tf1_ok(tf1_exists(st_frames.clone()))?
+        assert tf1_ok(tf1_exists(tf1_join(st_dir.clone(), ".ba-stage-v1")))?
+        let st_name = tf1_ok(tf1_list_names(root.clone()))?
+        assert st_name.len() == 6u64
+
+        sweep(root.clone())
+        assert tf1_ok(tf1_exists(st_dir.clone()))?
+        assert !tf1_ok(tf1_exists(orphan.clone()))?
+        assert tf1_ok(tf1_exists(user_dir.clone()))?
+        assert tf1_ok(tf1_exists(plain_dir.clone()))?
+        assert tf1_ok(tf1_exists(nonempty.clone()))?
+        assert tf1_ok(tf1_exists(wrong_short.clone()))?
+
+        Stage.close(move st)
+        assert !tf1_ok(tf1_exists(st_dir.clone()))?
+        sweep(root.clone())
+        assert tf1_ok(tf1_exists(user_dir.clone()))?
+        assert tf1_ok(tf1_exists(plain_dir.clone()))?
+
+        // Store.sweep wraps sweep(root)
+        let sroot = tf1_join(base.clone(), "store-root")
+        tf1_ok(tf1_make_dir(sroot.clone()))?
+        let sstore = Store.new(sroot.clone())
+        let sst = tf1_ok(Stage.new(sroot.clone()))?
+        let sst_dir = sst.dir.clone()
+        let sorp = tf1_join(sroot.clone(), ".ba-render-EEEEEEEEEEEEEEEE")
+        tf1_ok(tf1_make_dir(sorp.clone()))?
+        tf1_ok(tf1_write_str(tf1_join(sorp.clone(), ".ba-stage-v1"), ""))?
+        sstore.sweep()
+        assert tf1_ok(tf1_exists(sst_dir.clone()))?
+        assert !tf1_ok(tf1_exists(sorp.clone()))?
+        Stage.close(move sst)
+        assert !tf1_ok(tf1_exists(sst_dir.clone()))?
+    }
+}
+
+test "tf1 prune shared blob newest first symlink and in-use" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-prune")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let proof = tf1_legacy_proof()
+        let plate = tf1_png(1)
+
+        // shared-blob accounting and in-use rejection
+        let store_root = tf1_join(base.clone(), "store")
+        let store = Store.new(store_root.clone())
+        let frames = [1i32, 2i32]
+        let (m0, _r0) = tf1_ok(store.resolve(proof, frames, 1i32, 2u64, .None, { run, dir => tf1_write_plate(run, dir, plate.view_of()) }))?
+        let pin = tf1_ok(store.pin())?
+        assert pin > 0u64
+        assert tf1_err(store.prune(0u64)) == "frame store in use; prune while idle"
+        Store.unpin(pin)
+
+        let rec0 = tf1_receipt_copy(m0.frames[0])
+        let rec1 = tf1_receipt_copy(m0.frames[1])
+        let r0_path = tf1_join(tf1_join(store_root.clone(), "frames"), "${rec0.key}.json")
+        let r1_path = tf1_join(tf1_join(store_root.clone(), "frames"), "${rec1.key}.json")
+        let r0_len = tf1_ok(tf1_file_len(r0_path.clone()))?
+        let r1_len = tf1_ok(tf1_file_len(r1_path.clone()))?
+        let cap = plate.len() + r0_len + r1_len
+
+        assert tf1_ok(store.prune(cap))? == cap
+        assert tf1_ok(tf1_list_names(tf1_join(store_root.clone(), "frames")))?.len() == 2u64
+        let ret = tf1_ok(store.prune(cap - 1u64))?
+        assert ret < cap
+        assert tf1_ok(tf1_list_names(tf1_join(store_root.clone(), "frames")))?.len() == 1u64
+        let blob_path = tf1_ok(store.blob(rec0))?
+        assert tf1_ok(tf1_exists(blob_path.clone()))?
+
+        let other = tf1_join(tf1_join(store_root.clone(), "blobs"), "manual.png")
+        tf1_ok(tf1_write(other.clone(), plate.view_of()))?
+        assert tf1_ok(store.prune(0u64))? == 0u64
+        assert !tf1_ok(tf1_exists(blob_path.clone()))?
+        assert tf1_ok(tf1_exists(other.clone()))?
+        let lease_names = tf1_ok(tf1_list_names(tf1_join(store_root.clone(), "leases")))?
+        assert lease_names.len() == 0u64
+
+        // pin creates the store root on demand
+        let fresh_root = tf1_join(base.clone(), "fresh-store")
+        let fresh_store = Store.new(fresh_root.clone())
+        let fp = tf1_ok(fresh_store.pin())?
+        assert fp > 0u64
+        Store.unpin(fp)
+        assert tf1_ok(tf1_exists(fresh_root.clone()))?
+
+        // newest receipt is retained first and orphaned blobs are removed
+        let store2_root = tf1_join(base.clone(), "store2")
+        let store2 = Store.new(store2_root.clone())
+        let one = [1i32]
+        let two = [2i32]
+        let (m1, _r1) = tf1_ok(store2.resolve(proof, one, 1i32, 1u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        let (m2, _r2) = tf1_ok(store2.resolve(proof, two, 1i32, 1u64, .None, { run, dir => tf1_write_pngs(run, dir) }))?
+        let p1 = tf1_png(1)
+        let p2 = tf1_png(2)
+        let srec1 = tf1_receipt_copy(m1.frames[0])
+        let srec2 = tf1_receipt_copy(m2.frames[0])
+        let fpath1 = tf1_join(tf1_join(store2_root.clone(), "frames"), "${srec1.key}.json")
+        let fpath2 = tf1_join(tf1_join(store2_root.clone(), "frames"), "${srec2.key}.json")
+        tf1_ok(tf1_set_mtime(fpath1.clone(), 1000000000000i64))?
+        tf1_ok(tf1_set_mtime(fpath2.clone(), 2000000000000i64))?
+        let len1 = tf1_ok(tf1_file_len(fpath1.clone()))?
+        let len2 = tf1_ok(tf1_file_len(fpath2.clone()))?
+        let b1 = tf1_ok(store2.blob(srec1))?
+        let b2 = tf1_ok(store2.blob(srec2))?
+        let cap2 = len2 + p2.len()
+        assert tf1_ok(store2.prune(cap2))? == cap2
+        assert tf1_ok(tf1_exists(fpath2.clone()))?
+        assert !tf1_ok(tf1_exists(fpath1.clone()))?
+        assert tf1_ok(tf1_exists(b2.clone()))?
+        assert !tf1_ok(tf1_exists(b1.clone()))?
+        assert len1 > 0u64
+
+        // symlinked store subdirectories are rejected
+        if !std.os.windows() {
+            let sym_root = tf1_join(base.clone(), "sym-store")
+            tf1_ok(tf1_make_dir(sym_root.clone()))?
+            let target = tf1_join(base.clone(), "target-blobs")
+            tf1_ok(tf1_make_dir(target.clone()))?
+            let sym_blobs = tf1_join(sym_root.clone(), "blobs")
+            tf1_ok(tf1_symlink(target.clone(), sym_blobs.clone()))?
+            let sym_store = Store.new(sym_root.clone())
+            assert tf1_err(sym_store.prune(0u64)) == "linked frame store directory: ${sym_blobs}"
+
+            let sym_root2 = tf1_join(base.clone(), "sym-store2")
+            tf1_ok(tf1_make_dir(sym_root2.clone()))?
+            tf1_ok(tf1_make_dir(tf1_join(sym_root2.clone(), "blobs")))?
+            let target_frames = tf1_join(base.clone(), "target-frames")
+            tf1_ok(tf1_make_dir(target_frames.clone()))?
+            let sym_frames = tf1_join(sym_root2.clone(), "frames")
+            tf1_ok(tf1_symlink(target_frames, sym_frames.clone()))?
+            let sym_store2 = Store.new(sym_root2.clone())
+            assert tf1_err(sym_store2.prune(0u64)) == "linked frame store directory: ${sym_frames}"
+        }
+    }
+}
+
+priv fn tf1_write_raw_frames(run: [i32], dir: str, format: FrameFormat, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    for f in run {
+        let path = frm_frame_path_for(dir.clone(), f, format)
+        tf1_write(path, data)?
+    }
+    .Ok(())
+}
+
+priv fn tf1_render_hole_at(run: [i32], dir: str, hole: i32) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    let empty = Vec.new<u8>()
+    for f in run {
+        let path = frm_frame_path_for(dir.clone(), f, .Png)
+        if f == hole {
+            tf1_write(path, empty.view_of())?
+        } else {
+            let bytes = tf1_png(f)
+            tf1_write(path, bytes.view_of())?
+        }
+    }
+    .Ok(())
+}
+
+test "tf1 delivery sidecars and retire" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-delivery")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let proof = tf1_legacy_proof()
+        let rec = tf1_receipt_ok(proof, 1i32)
+        let mframes = Vec.new<Receipt>()
+        mframes.push(tf1_receipt_copy(rec))
+        let man = Manifest { frozen: tf1_frozen_copy(proof), frames: mframes }
+        let rep = tf1_report_sample()
+
+        // recognized JSON and binary sidecars are found in canonical order
+        let dir_a = tf1_join(base.clone(), "a")
+        tf1_ok(tf1_make_dir(dir_a.clone()))?
+        tf1_ok(tf1_write_str(tf1_join(dir_a.clone(), "frames.json"), frm_manifest_to_json(man)))?
+        tf1_ok(tf1_write_str(tf1_join(dir_a.clone(), "frame-report.json"), frm_report_to_json(rep)))?
+        tf1_ok(tf1_write(tf1_join(dir_a.clone(), "frames.bfm"), tf1_ok(bin_encode_manifest(man))?.view_of()))?
+        tf1_ok(tf1_write(tf1_join(dir_a.clone(), "frame-report.bfrp"), tf1_ok(bin_encode_report(rep))?.view_of()))?
+        tf1_ok(tf1_write_str(tf1_join(dir_a.clone(), "notes.json"), "{}"))?
+        let side_a = tf1_ok(delivery_sidecars(dir_a.clone()))?
+        assert side_a.len() == 4u64
+        assert side_a[0] == tf1_join(dir_a.clone(), "frames.json")
+        assert side_a[1] == tf1_join(dir_a.clone(), "frame-report.json")
+        assert side_a[2] == tf1_join(dir_a.clone(), "frames.bfm")
+        assert side_a[3] == tf1_join(dir_a.clone(), "frame-report.bfrp")
+        assert !tf1_has_str(side_a.clone(), tf1_join(dir_a.clone(), "notes.json"))
+        tf1_ok(retire_delivery(dir_a.clone()))?
+        assert !tf1_ok(tf1_exists(tf1_join(dir_a.clone(), "frames.json")))?
+        assert !tf1_ok(tf1_exists(tf1_join(dir_a.clone(), "frame-report.json")))?
+        assert !tf1_ok(tf1_exists(tf1_join(dir_a.clone(), "frames.bfm")))?
+        assert !tf1_ok(tf1_exists(tf1_join(dir_a.clone(), "frame-report.bfrp")))?
+        assert tf1_ok(tf1_exists(tf1_join(dir_a.clone(), "notes.json")))?
+        assert tf1_ok(delivery_sidecars(dir_a.clone()))?.len() == 0u64
+        tf1_ok(retire_delivery(dir_a.clone()))?
+
+        // corrupt or foreign files named like sidecars are left alone
+        let dir_b = tf1_join(base.clone(), "b")
+        tf1_ok(tf1_make_dir(dir_b.clone()))?
+        tf1_ok(tf1_write_str(tf1_join(dir_b.clone(), "frames.json"), "{not-a-manifest"))?
+        tf1_ok(tf1_write_str(tf1_join(dir_b.clone(), "frame-report.json"), "{}"))?
+        tf1_ok(tf1_write_str(tf1_join(dir_b.clone(), "frames.bfm"), "BAFM0001"))?
+        tf1_ok(tf1_write_str(tf1_join(dir_b.clone(), "frame-report.bfrp"), "nope"))?
+        assert tf1_ok(delivery_sidecars(dir_b.clone()))?.len() == 0u64
+        tf1_ok(retire_delivery(dir_b.clone()))?
+        assert tf1_ok(tf1_exists(tf1_join(dir_b.clone(), "frames.json")))?
+        assert tf1_ok(tf1_exists(tf1_join(dir_b.clone(), "frame-report.json")))?
+        assert tf1_ok(tf1_exists(tf1_join(dir_b.clone(), "frames.bfm")))?
+        assert tf1_ok(tf1_exists(tf1_join(dir_b.clone(), "frame-report.bfrp")))?
+
+        // directories and symlinks with sidecar names are not files
+        let dir_c = tf1_join(base.clone(), "c")
+        tf1_ok(tf1_make_dir(dir_c.clone()))?
+        tf1_ok(tf1_make_dir(tf1_join(dir_c.clone(), "frames.json")))?
+        tf1_ok(tf1_make_dir(tf1_join(dir_c.clone(), "frame-report.bfrp")))?
+        assert tf1_ok(delivery_sidecars(dir_c.clone()))?.len() == 0u64
+        tf1_ok(retire_delivery(dir_c.clone()))?
+        assert tf1_ok(tf1_exists(tf1_join(dir_c.clone(), "frames.json")))?
+
+        if !std.os.windows() {
+            let dir_d = tf1_join(base.clone(), "d")
+            tf1_ok(tf1_make_dir(dir_d.clone()))?
+            let real_manifest = tf1_join(base.clone(), "real-manifest.json")
+            tf1_ok(tf1_write_str(real_manifest.clone(), frm_manifest_to_json(man)))?
+            let link = tf1_join(dir_d.clone(), "frames.json")
+            tf1_ok(tf1_symlink(real_manifest.clone(), link.clone()))?
+            assert tf1_ok(delivery_sidecars(dir_d.clone()))?.len() == 0u64
+            tf1_ok(retire_delivery(dir_d.clone()))?
+            assert tf1_ok(tf1_exists(real_manifest.clone()))?
+            assert tf1_ok(tf1_exists(link.clone()))?
+        }
+
+        // missing directory is empty and retire is a no-op
+        let missing = tf1_join(base.clone(), "missing")
+        assert tf1_ok(delivery_sidecars(missing.clone()))?.len() == 0u64
+        tf1_ok(retire_delivery(missing))?
+    }
+}
+
+test "tf1 render_once_with_format png exr notify and cancellation" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.test.TempDir.with_prefix("tf1-render")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+
+        // invalid arguments fail before creating a stage
+        let out0 = tf1_join(base.clone(), "out0")
+        tf1_ok(tf1_make_dir(out0.clone()))?
+        let empty_frames = Vec.new<i32>()
+        assert tf1_err(render_once_with_format(out0.clone(), .Some([8u32, 6u32]), .Png, empty_frames.view_of(), 1i32, 1u64, { _r, _d => .Ok(()) }, { _e => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        let rev = [2i32, 1i32]
+        assert tf1_err(render_once_with_format(out0.clone(), .Some([8u32, 6u32]), .Png, rev, 1i32, 1u64, { _r, _d => .Ok(()) }, { _e => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        let ok_frames = [1i32]
+        assert tf1_err(render_once_with_format(out0.clone(), .Some([8u32, 6u32]), .Png, ok_frames, 0i32, 1u64, { _r, _d => .Ok(()) }, { _e => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+        assert tf1_err(render_once_with_format(out0.clone(), .Some([8u32, 6u32]), .Png, ok_frames, 1i32, 0u64, { _r, _d => .Ok(()) }, { _e => .Ok(()) })) == "expected ordered unique frames, positive step and chunk size"
+
+        // PNG with explicit size, notify order and stats matching verification
+        let out1 = tf1_join(base.clone(), "out1")
+        tf1_ok(tf1_make_dir(out1.clone()))?
+        let frames4 = [1i32, 2i32, 3i32, 4i32]
+        let events = Vec.new<str>()
+        let stats = tf1_ok(render_once_with_format(out1.clone(), .Some([8u32, 6u32]), .Png, frames4, 1i32, 2u64, { run, dir => tf1_write_pngs(run, dir) }, { ev => {
+            match ev {
+                .Rendered => events.push("rendered")
+                .Verified { frame } => events.push("verified:${frame}")
+                .Hit { .. } => events.push("hit")
+                .Pending { .. } => events.push("pending")
+            }
+            .Ok(())
+        } }))?
+        assert stats.len() == 4u64
+        assert events.len() == 5u64
+        assert events[0] == "rendered"
+        assert events[1] == "verified:1"
+        assert events[2] == "verified:2"
+        assert events[3] == "verified:3"
+        assert events[4] == "verified:4"
+        let fi: u64 = 0u64
+        while fi < stats.len() {
+            assert stats[fi].width == 8u32
+            assert stats[fi].height == 6u32
+            let frame: i32 = (fi + 1u64).to_i32()
+            let png_bytes = tf1_png(frame)
+            let fr = tf1_ok(verify_frame(tf1_legacy_proof(), frame, png_bytes.view_of()))?
+            assert !stats[fi].is_blank
+            assert ImageStats.eq(stats[fi], fr.stats)
+            let pub_path = frm_frame_path_for(out1.clone(), frame, .Png)
+            assert tf1_ok(tf1_exists(pub_path.clone()))?
+            fi = fi + 1u64
+        }
+        assert tf1_ok(tf1_exists(tf1_join(out1.clone(), "frame_0004.png")))?
+        assert tf1_ok(tf1_count_prefix(out1.clone(), ".ba-render-"))? == 0u64
+
+        // size None reads PNG dimensions from IHDR
+        let out2 = tf1_join(base.clone(), "out2")
+        tf1_ok(tf1_make_dir(out2.clone()))?
+        let one5 = [5i32]
+        let stats2 = tf1_ok(render_once_with_format(out2.clone(), .None, .Png, one5, 1i32, 1u64, { run, dir => tf1_write_pngs(run, dir) }, { _e => .Ok(()) }))?
+        assert stats2.len() == 1u64
+        assert stats2[0].width == 8u32
+        assert stats2[0].height == 6u32
+        assert tf1_ok(tf1_exists(tf1_join(out2.clone(), "frame_0005.png")))?
+        assert tf1_ok(tf1_count_prefix(out2.clone(), ".ba-render-"))? == 0u64
+
+        // EXR without a registered callback fails with the public path only
+        let out3 = tf1_join(base.clone(), "out3")
+        tf1_ok(tf1_make_dir(out3.clone()))?
+        let raw_exr = std.bytes.of_str("not-an-exr")
+        let exr_err = tf1_err(render_once_with_format(out3.clone(), .Some([8u32, 6u32]), .OpenExr, one5, 1i32, 1u64, { run, dir => tf1_write_raw_frames(run, dir, .OpenExr, raw_exr.view_of()) }, { _e => .Ok(()) }))
+        let want_exr = "invalid rendered frame 5: ${frm_frame_path_for(out3.clone(), 5i32, .OpenExr)}: EXR callback is not installed"
+        assert exr_err == want_exr
+        assert !std.text.contains(exr_err.clone(), ".ba-render-")
+        assert !tf1_ok(tf1_exists(frm_frame_path_for(out3.clone(), 5i32, .OpenExr)))?
+        assert tf1_ok(tf1_count_prefix(out3.clone(), ".ba-render-"))? == 0u64
+
+        let out3b = tf1_join(base.clone(), "out3b")
+        tf1_ok(tf1_make_dir(out3b.clone()))?
+        let ml_err = tf1_err(render_once_with_format(out3b.clone(), .Some([8u32, 6u32]), .OpenExrMultilayer, one5, 1i32, 1u64, { run, dir => tf1_write_raw_frames(run, dir, .OpenExrMultilayer, raw_exr.view_of()) }, { _e => .Ok(()) }))
+        let want_ml = "invalid rendered frame 5: ${frm_frame_path_for(out3b.clone(), 5i32, .OpenExrMultilayer)}: EXR callback is not installed"
+        assert ml_err == want_ml
+
+        // cancelled notify removes the stage without publishing
+        let out4 = tf1_join(base.clone(), "out4")
+        tf1_ok(tf1_make_dir(out4.clone()))?
+        let cancel_err = tf1_err(render_once_with_progress(out4.clone(), .Some([8u32, 6u32]), frames4, 1i32, 2u64, { run, dir => tf1_write_pngs(run, dir) }, { ev => {
+            match ev {
+                .Verified { .. } => .Err("cancelled")
+                _ => .Ok(())
+            }
+        } }))
+        assert cancel_err == "cancelled"
+        assert tf1_ok(tf1_list_names(out4.clone()))?.len() == 0u64
+
+        // a cold render cannot hide an empty staged write
+        let out5 = tf1_join(base.clone(), "out5")
+        tf1_ok(tf1_make_dir(out5.clone()))?
+        let two = [1i32, 2i32]
+        let hole_err = tf1_err(render_once(out5.clone(), .Some([8u32, 6u32]), two, 1i32, 2u64, { run, dir => tf1_render_hole_at(run, dir, 2i32) }))
+        let want_hole = "invalid rendered frame 2: ${frm_frame_path_for(out5.clone(), 2i32, .Png)}"
+        assert hole_err == want_hole
+        assert tf1_ok(tf1_count_prefix(out5.clone(), ".ba-render-"))? == 0u64
+
+        // a valid replacement retires sidecars; a failed one keeps them
+        let out6 = tf1_join(base.clone(), "out6")
+        tf1_ok(tf1_make_dir(out6.clone()))?
+        let rec = tf1_receipt_ok(tf1_legacy_proof(), 1i32)
+        let mframes = Vec.new<Receipt>()
+        mframes.push(tf1_receipt_copy(rec))
+        let man = Manifest { frozen: tf1_frozen_copy(tf1_legacy_proof()), frames: mframes }
+        let rep = tf1_report_sample()
+        tf1_ok(tf1_write_str(tf1_join(out6.clone(), "frames.json"), frm_manifest_to_json(man)))?
+        tf1_ok(tf1_write_str(tf1_join(out6.clone(), "frame-report.json"), frm_report_to_json(rep)))?
+        tf1_ok(tf1_write_str(tf1_join(out6.clone(), "notes.txt"), "keep"))?
+        let fail_keep = tf1_err(render_once(out6.clone(), .Some([8u32, 6u32]), [9i32], 1i32, 1u64, { run, dir => tf1_render_empties(run, dir) }))
+        assert fail_keep == "invalid rendered frame 9: ${frm_frame_path_for(out6.clone(), 9i32, .Png)}"
+        assert tf1_ok(tf1_exists(tf1_join(out6.clone(), "frames.json")))?
+        assert tf1_ok(tf1_exists(tf1_join(out6.clone(), "frame-report.json")))?
+        let _st6 = tf1_ok(render_once(out6.clone(), .Some([8u32, 6u32]), [10i32], 1i32, 1u64, { run, dir => tf1_render_shifted(run, dir, 10i32) }))?
+        assert !tf1_ok(tf1_exists(tf1_join(out6.clone(), "frames.json")))?
+        assert !tf1_ok(tf1_exists(tf1_join(out6.clone(), "frame-report.json")))?
+        assert tf1_ok(tf1_exists(tf1_join(out6.clone(), "notes.txt")))?
+        let want10 = tf1_png(20)
+        assert tf1_ok(tf1_file_equals(frm_frame_path_for(out6.clone(), 10i32, .Png), want10.view_of()))?
+        assert tf1_ok(tf1_count_prefix(out6.clone(), ".ba-render-"))? == 0u64
+    }
+}
+

@@ -1,0 +1,524 @@
+// CONTRACT: marching_cubes (WGSL shaders/marching_cubes.wgsl)
+//
+// Entry points:
+//   classify_active_cells — workgroup_size (128, 1, 1), param_words = 24
+//   extract_triangles     — workgroup_size (128, 1, 1), param_words = 24
+//
+// pr_params word layout (24 u32 words, multiple of 4, identical for both entries):
+//   Original GpuSurfaceParams uniform (20 words, 0..19):
+//     word  0: grid_dims.x (nx)
+//     word  1: grid_dims.y (ny)
+//     word  2: grid_dims.z (nz)
+//     word  3: grid_dims.w (active_cell_capacity)
+//     word  4: domain_min_dx.x (min_x, f32 bits)
+//     word  5: domain_min_dx.y (min_y, f32 bits)
+//     word  6: domain_min_dx.z (min_z, f32 bits)
+//     word  7: domain_min_dx.w (dx, f32 bits)
+//     word  8: kernel.x (iso_level, f32 bits; unused here)
+//     word  9: kernel.y (normal_eps_scale, f32 bits; unused here)
+//     word 10: kernel.z (vel_scale, f32 bits; unused here)
+//     word 11: kernel.w (reserved, f32 bits; unused here)
+//     word 12: caps.x (max_vertices)
+//     word 13: caps.y (max_triangles)
+//     word 14: caps.z (max_cells; unused here)
+//     word 15: caps.w (flags / vertex packing mode: 0, 1, or 2)
+//     word 16: band.x (splat page grid x)
+//     word 17: band.y (splat page grid y)
+//     word 18: band.z (band mode / page table base)
+//     word 19: band.w (band live page capacity)
+//   Trailing words (replacing WGSL arrayLength and padding):
+//     word 20: sdf_field_len = arrayLength(&sdf_field) in f32 ELEMENTS
+//     word 21: tri_table_len = arrayLength(&tri_table) in i32 ELEMENTS
+//     word 22: _pad (unused)
+//     word 23: _pad (unused)
+//
+// Buffer binding slots ACTUALLY used per entry point:
+//   classify_active_cells:
+//     ro_f(0) = sdf_field     (SLOT_SDF_FIELD = 0; array<f32>, direct + min-clamped reads)
+//     ro_f(1) = surf_vel      (SLOT_SURF_VEL = 1; array<vec4<f32>>, pure f32)
+//     rw_u(0) = active_cells  (SLOT_ACTIVE_CELLS = 0; plain u32 loads/stores)
+//     rw_u(2) = counters      (SLOT_COUNTERS = 2; atomic<u32> add/store/or)
+//     rw_u(3) = edge_slots    (SLOT_EDGE_SLOTS = 3; plain u32 loads/stores)
+//     rw_f(0) = out_vertices  (SLOT_OUT_VERTICES = 0; pure f32, 8 words per vertex:
+//                             words 0..3 = pos.xyz + near, words 4..7 = velocity.xyz + 0)
+//     (tri_table is NOT referenced by classify_active_cells; ro_u(0) not used here.)
+//   extract_triangles:
+//     ro_u(0) = tri_table     (SLOT_TRI_TABLE = 0; array<i32>, read via load_raw_u32 / .to_int())
+//     rw_u(0) = active_cells  (SLOT_ACTIVE_CELLS = 0; plain u32 loads)
+//     rw_u(1) = out_indices   (SLOT_OUT_INDICES = 1; plain u32 loads/stores)
+//     rw_u(2) = counters      (SLOT_COUNTERS = 2; atomic_load/add/or)
+//     rw_u(3) = edge_slots    (SLOT_EDGE_SLOTS = 3; plain u32 loads)
+//     (sdf_field, surf_vel, out_vertices are NOT referenced by extract_triangles.)
+//
+// Dispatch / flattening:
+//   classify_active_cells: 1D flat id via ba_fluid_gpu.kc.flat_id(128) =
+//     gid.x + gid.y * (65535 * 128) (row pitch 65535, matching dispatch_1d(count, 128)).
+//   extract_triangles: 1D flat id via ba_fluid_gpu.kc.flat_id(128) =
+//     gid.x + gid.y * (65535 * 128) (WGSL gid.x + gid.y * (65535u * 128u)).
+//   No num_workgroups(), no arrayLength(), no overrides.
+
+namespace ba_fluid_gpu.k.marching_cubes
+
+pub const PARAM_WORDS: u32 = 24u32
+
+pub const SLOT_SDF_FIELD: u32 = 0u32
+pub const SLOT_SURF_VEL: u32 = 1u32
+pub const SLOT_OUT_VERTICES: u32 = 0u32
+pub const SLOT_TRI_TABLE: u32 = 0u32
+pub const SLOT_ACTIVE_CELLS: u32 = 0u32
+pub const SLOT_OUT_INDICES: u32 = 1u32
+pub const SLOT_COUNTERS: u32 = 2u32
+pub const SLOT_EDGE_SLOTS: u32 = 3u32
+
+pub const WORKGROUP_SIZE: u32 = 128u32
+pub const VERTEX_STRIDE_WORDS: u32 = 8u32
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = ["classify_active_cells", "extract_triangles"]
+    out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "classify_active_cells" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "marching_cubes",
+            name: "classify_active_cells",
+            param_words: PARAM_WORDS,
+            program: classify_program()?,
+        })
+    }
+    if name == "extract_triangles" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "marching_cubes",
+            name: "extract_triangles",
+            param_words: PARAM_WORDS,
+            program: extract_program()?,
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Shared WGSL helpers (exact ports)
+// ---------------------------------------------------------------------------
+
+// select(0u, 1u + params.band.z + params.band.w, params.band.z != 0u)
+priv fn surface_header() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let bz = ba_fluid_gpu.kc.pu(18u32)
+    let bw = ba_fluid_gpu.kc.pu(19u32)
+    let yes = ba_fluid_gpu.kc.u(1u32).add(bz).add(bw)
+    let cond = bz.eq(ba_fluid_gpu.kc.u(0u32)).not()
+    ba_fluid_gpu.kc.wsel_u(ba_fluid_gpu.kc.u(0u32), yes, cond)
+}
+
+// header() + i * select(3u, 4u, params.caps.w == 2u)
+priv fn edge_base(i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let step = ba_fluid_gpu.kc.wsel_u(
+        ba_fluid_gpu.kc.u(3u32),
+        ba_fluid_gpu.kc.u(4u32),
+        ba_fluid_gpu.kc.pu(15u32).eq(ba_fluid_gpu.kc.u(2u32)),
+    )
+    surface_header().add(i.mul(step))
+}
+
+priv fn cell_index(
+    x: graphics.shaders.Uint,
+    y: graphics.shaders.Uint,
+    z: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_u32(ba_fluid_gpu.kc.u(0u32))
+    let bz = ba_fluid_gpu.kc.pu(18u32)
+    graphics.shaders.begin_if(bz.eq(ba_fluid_gpu.kc.u(0u32)))
+        let nx = ba_fluid_gpu.kc.pu(0u32)
+        let ny = ba_fluid_gpu.kc.pu(1u32)
+        let ci = x.add(nx.mul(y.add(ny.mul(z))))
+        out.set(ci)
+    graphics.shaders.begin_else()
+        let edge = graphics.shaders.rw_buffer_u32(SLOT_EDGE_SLOTS)
+        let bx = ba_fluid_gpu.kc.pu(16u32)
+        let by = ba_fluid_gpu.kc.pu(17u32)
+        let page_idx = ba_fluid_gpu.kc.u(1u32)
+            .add(x.div(ba_fluid_gpu.kc.u(8u32)))
+            .add(bx.mul(y.div(ba_fluid_gpu.kc.u(8u32)).add(by.mul(z.div(ba_fluid_gpu.kc.u(8u32))))))
+        let page = edge.load(page_idx)
+        let u7 = ba_fluid_gpu.kc.u(7u32)
+        let ci = ba_fluid_gpu.kc.u(512u32).mul(page)
+            .add(x.bit_and(u7))
+            .add(ba_fluid_gpu.kc.u(8u32).mul(y.bit_and(u7)))
+            .add(ba_fluid_gpu.kc.u(64u32).mul(z.bit_and(u7)))
+        out.set(ci)
+    graphics.shaders.end_if()
+    out.get()
+}
+
+// d.xyz + (vec3<f32>(f32(x), f32(y), f32(z)) + vec3<f32>(0.5)) * d.w
+priv fn node_world(
+    x: graphics.shaders.Uint,
+    y: graphics.shaders.Uint,
+    z: graphics.shaders.Uint,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let min_x = ba_fluid_gpu.kc.pf(4u32)
+    let min_y = ba_fluid_gpu.kc.pf(5u32)
+    let min_z = ba_fluid_gpu.kc.pf(6u32)
+    let dx = ba_fluid_gpu.kc.pf(7u32)
+    let half = ba_fluid_gpu.kc.f(0.5f32)
+    let ox = x.to_f32().add(half).mul(dx).add(min_x)
+    let oy = y.to_f32().add(half).mul(dx).add(min_y)
+    let oz = z.to_f32().add(half).mul(dx).add(min_z)
+    graphics.shaders.Vec3 { x: ox, y: oy, z: oz }
+}
+
+priv fn corner_offset(c: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let one = ba_fluid_gpu.kc.u(1u32)
+    let zero = ba_fluid_gpu.kc.u(0u32)
+    let ox_on = c.eq(one).or(c.eq(ba_fluid_gpu.kc.u(2u32))).or(c.eq(ba_fluid_gpu.kc.u(5u32))).or(c.eq(ba_fluid_gpu.kc.u(6u32)))
+    let oy_on = c.eq(ba_fluid_gpu.kc.u(2u32)).or(c.eq(ba_fluid_gpu.kc.u(3u32))).or(c.eq(ba_fluid_gpu.kc.u(6u32))).or(c.eq(ba_fluid_gpu.kc.u(7u32)))
+    let ox = ox_on.select_uint(one, zero)
+    let oy = oy_on.select_uint(one, zero)
+    let oz = c.ge(ba_fluid_gpu.kc.u(4u32)).select_uint(one, zero)
+    graphics.shaders.uvec3(ox, oy, oz)
+}
+
+// Returns vec3<u32>(lo_corner, hi_corner, axis).
+priv fn edge_canonical(e: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let u0 = ba_fluid_gpu.kc.u(0u32)
+    let u1 = ba_fluid_gpu.kc.u(1u32)
+    let u2 = ba_fluid_gpu.kc.u(2u32)
+    let u3 = ba_fluid_gpu.kc.u(3u32)
+    let u4 = ba_fluid_gpu.kc.u(4u32)
+    let u5 = ba_fluid_gpu.kc.u(5u32)
+    let u6 = ba_fluid_gpu.kc.u(6u32)
+    let u7 = ba_fluid_gpu.kc.u(7u32)
+    let u8 = ba_fluid_gpu.kc.u(8u32)
+    let u9 = ba_fluid_gpu.kc.u(9u32)
+    let u10 = ba_fluid_gpu.kc.u(10u32)
+    let u11 = ba_fluid_gpu.kc.u(11u32)
+
+    let lx = e.eq(u1).select_uint(u1,
+        e.eq(u2).select_uint(u3,
+        e.eq(u4).select_uint(u4,
+        e.eq(u5).select_uint(u5,
+        e.eq(u6).select_uint(u7,
+        e.eq(u7).select_uint(u4,
+        e.eq(u9).select_uint(u1,
+        e.eq(u10).select_uint(u2,
+        e.eq(u11).select_uint(u3, u0)))))))))
+
+    let ly = e.eq(u1).select_uint(u2,
+        e.eq(u2).select_uint(u2,
+        e.eq(u3).select_uint(u3,
+        e.eq(u4).select_uint(u5,
+        e.eq(u5).select_uint(u6,
+        e.eq(u6).select_uint(u6,
+        e.eq(u7).select_uint(u7,
+        e.eq(u8).select_uint(u4,
+        e.eq(u9).select_uint(u5,
+        e.eq(u10).select_uint(u6,
+        e.eq(u11).select_uint(u7, u1)))))))))))
+
+    let is_y = e.eq(u1).or(e.eq(u3)).or(e.eq(u5)).or(e.eq(u7))
+    let lz = e.ge(u8).and(e.le(u11)).select_uint(u2, is_y.select_uint(u1, u0))
+    graphics.shaders.uvec3(lx, ly, lz)
+}
+
+priv fn field_at(
+    ix: graphics.shaders.Uint,
+    iy: graphics.shaders.Uint,
+    iz: graphics.shaders.Uint,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(ba_fluid_gpu.kc.f(1.0f32))
+    let n = ba_fluid_gpu.kc.pu(20u32)
+    graphics.shaders.begin_if(n.eq(ba_fluid_gpu.kc.u(0u32)).not())
+        let ci = cell_index(ix, iy, iz)
+        let clamped = ci.min(n.sub(ba_fluid_gpu.kc.u(1u32)))
+        out.set(graphics.shaders.load_at(SLOT_SDF_FIELD, clamped))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn emit_vertex(a: graphics.shaders.UVec3, axis: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let one = ba_fluid_gpu.kc.u(1u32)
+    let zero = ba_fluid_gpu.kc.u(0u32)
+    let bx = axis.eq(ba_fluid_gpu.kc.u(0u32)).select_uint(one, zero)
+    let by = axis.eq(ba_fluid_gpu.kc.u(1u32)).select_uint(one, zero)
+    let bz = axis.eq(ba_fluid_gpu.kc.u(2u32)).select_uint(one, zero)
+    let b = a.add(graphics.shaders.uvec3(bx, by, bz))
+    let lo = cell_index(a.x, a.y, a.z)
+    let hi = cell_index(b.x, b.y, b.z)
+    let fa = graphics.shaders.load_at(SLOT_SDF_FIELD, lo)
+    let fb = graphics.shaders.load_at(SLOT_SDF_FIELD, hi)
+    let t = fa.div(fa.sub(fb)).clamp(ba_fluid_gpu.kc.f(1.0e-4f32), ba_fluid_gpu.kc.f(0.9999f32))
+    let na = node_world(a.x, a.y, a.z)
+    let nb = node_world(b.x, b.y, b.z)
+    let pos = na.mix(nb, t)
+    let va = ba_fluid_gpu.kc.ro_f_v4(SLOT_SURF_VEL, lo)
+    let vb = ba_fluid_gpu.kc.ro_f_v4(SLOT_SURF_VEL, hi)
+    let eps = ba_fluid_gpu.kc.f(1.0e-4f32)
+    let vb_small = vb.w.abs().lt(eps)
+    let va_small = va.w.abs().lt(eps)
+    let inner = ba_fluid_gpu.kc.wsel_f(t, ba_fluid_gpu.kc.f(0.0f32), vb_small)
+    let blend = ba_fluid_gpu.kc.wsel_f(inner, ba_fluid_gpu.kc.f(1.0f32), va_small)
+    let near = ba_fluid_gpu.kc.wsel_f(
+        ba_fluid_gpu.kc.f(0.0f32),
+        ba_fluid_gpu.kc.f(1.0f32),
+        va.w.min(vb.w).lt(ba_fluid_gpu.kc.f(0.0f32)),
+    )
+    let counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+    let edge = graphics.shaders.rw_buffer_u32(SLOT_EDGE_SLOTS)
+    let vi = counters.atomic_add(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(1u32))
+    edge.store(edge_base(lo).add(axis), vi)
+    graphics.shaders.begin_if(vi.ge(ba_fluid_gpu.kc.pu(12u32)))
+        let _ = counters.atomic_or(ba_fluid_gpu.kc.u(5u32), ba_fluid_gpu.kc.u(2u32))
+    graphics.shaders.begin_else()
+        let out_v = graphics.shaders.rw_buffer_f32(SLOT_OUT_VERTICES)
+        let vbase = vi.mul(ba_fluid_gpu.kc.u(VERTEX_STRIDE_WORDS))
+        let u1 = ba_fluid_gpu.kc.u(1u32)
+        let u2 = ba_fluid_gpu.kc.u(2u32)
+        let u3 = ba_fluid_gpu.kc.u(3u32)
+        let u4 = ba_fluid_gpu.kc.u(4u32)
+        let u5 = ba_fluid_gpu.kc.u(5u32)
+        let u6 = ba_fluid_gpu.kc.u(6u32)
+        let u7 = ba_fluid_gpu.kc.u(7u32)
+        out_v.store(vbase, pos.x)
+        out_v.store(vbase.add(u1), pos.y)
+        out_v.store(vbase.add(u2), pos.z)
+        out_v.store(vbase.add(u3), near)
+        let vax = va.xyz()
+        let vbx = vb.xyz()
+        let vel = vax.mix(vbx, blend)
+        out_v.store(vbase.add(u4), vel.x)
+        out_v.store(vbase.add(u5), vel.y)
+        out_v.store(vbase.add(u6), vel.z)
+        out_v.store(vbase.add(u7), ba_fluid_gpu.kc.f(0.0f32))
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// classify_active_cells
+// ---------------------------------------------------------------------------
+
+priv fn classify_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lin = ba_fluid_gpu.kc.flat_id(WORKGROUP_SIZE)
+        let nx = ba_fluid_gpu.kc.pu(0u32)
+        let ny = ba_fluid_gpu.kc.pu(1u32)
+        let nz = ba_fluid_gpu.kc.pu(2u32)
+        let u0 = ba_fluid_gpu.kc.u(0u32)
+        let u1 = ba_fluid_gpu.kc.u(1u32)
+        let u2 = ba_fluid_gpu.kc.u(2u32)
+        let u3 = ba_fluid_gpu.kc.u(3u32)
+        let u4 = ba_fluid_gpu.kc.u(4u32)
+        let u5 = ba_fluid_gpu.kc.u(5u32)
+        let u7 = ba_fluid_gpu.kc.u(7u32)
+        let u8 = ba_fluid_gpu.kc.u(8u32)
+        let u6 = ba_fluid_gpu.kc.u(6u32)
+
+        let too_small = nx.lt(u2).or(ny.lt(u2)).or(nz.lt(u2))
+        graphics.shaders.return_if(too_small)
+
+        let counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+        let edge = graphics.shaders.rw_buffer_u32(SLOT_EDGE_SLOTS)
+        let active = graphics.shaders.rw_buffer_u32(SLOT_ACTIVE_CELLS)
+
+        let px_l = graphics.shaders.local_u32(u0)
+        let py_l = graphics.shaders.local_u32(u0)
+        let pz_l = graphics.shaders.local_u32(u0)
+        let bz = ba_fluid_gpu.kc.pu(18u32)
+
+        graphics.shaders.begin_if(bz.eq(u0))
+            let mx = nx.sub(u1)
+            let my = ny.sub(u1)
+            let mz = nz.sub(u1)
+            let cells_xy = mx.mul(my)
+            graphics.shaders.return_if(lin.ge(cells_xy.mul(mz)))
+            px_l.set(lin.rem(mx))
+            py_l.set(lin.div(mx).rem(my))
+            pz_l.set(lin.div(cells_xy))
+        graphics.shaders.begin_else()
+            let live = edge.load(u0)
+            let bw = ba_fluid_gpu.kc.pu(19u32)
+            graphics.shaders.begin_if(live.gt(bw))
+                graphics.shaders.begin_if(lin.eq(u0))
+                    counters.atomic_store(u4, live)
+                    let _ = counters.atomic_or(u5, u8)
+                graphics.shaders.end_if()
+                graphics.shaders.return_now()
+            graphics.shaders.end_if()
+            let slot = lin.div(ba_fluid_gpu.kc.u(512u32))
+            let bad_slot = slot.eq(u0).or(slot.gt(live))
+            graphics.shaders.return_if(bad_slot)
+            let id = edge.load(bz.add(slot))
+            let bx = ba_fluid_gpu.kc.pu(16u32)
+            let by = ba_fluid_gpu.kc.pu(17u32)
+            let qx = id.rem(bx)
+            let qy = id.div(bx).rem(by)
+            let qz = id.div(bx.mul(by))
+            let xx = qx.mul(u8).add(lin.bit_and(u7))
+            let yy = qy.mul(u8).add(lin.shr(u3).bit_and(u7))
+            let zz = qz.mul(u8).add(lin.shr(u6).bit_and(u7))
+            let oob = xx.add(u1).ge(nx).or(yy.add(u1).ge(ny)).or(zz.add(u1).ge(nz))
+            graphics.shaders.return_if(oob)
+            px_l.set(xx)
+            py_l.set(yy)
+            pz_l.set(zz)
+        graphics.shaders.end_if()
+
+        let x = px_l.get()
+        let y = py_l.get()
+        let z = pz_l.get()
+
+        let mask_l = graphics.shaders.local_u32(u0)
+        let i = graphics.shaders.begin_for(u0, u8, 8u32)
+        let o = corner_offset(i)
+        let fv = field_at(x.add(o.x), y.add(o.y), z.add(o.z))
+        graphics.shaders.begin_if(fv.lt(ba_fluid_gpu.kc.f(0.0f32)))
+            mask_l.set(mask_l.get().bit_or(u1.shl(i)))
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        let mask = mask_l.get()
+        let trivial = mask.eq(u0).or(mask.eq(ba_fluid_gpu.kc.u(255u32)))
+        graphics.shaders.return_if(trivial)
+
+        let s = counters.atomic_add(u2, u1)
+        let cap_cells = ba_fluid_gpu.kc.pu(3u32)
+        let cw = ba_fluid_gpu.kc.pu(15u32)
+        graphics.shaders.begin_if(s.lt(cap_cells))
+            let ci = x.add(nx.mul(y.add(ny.mul(z))))
+            let twice = s.mul(u2)
+            graphics.shaders.begin_if(cw.eq(u2))
+                active.store(s, ci)
+                edge.store(edge_base(lin).add(u3), mask)
+            graphics.shaders.begin_else()
+                graphics.shaders.begin_if(cw.eq(u1))
+                    active.store(s, ci.bit_or(mask.shl(ba_fluid_gpu.kc.u(24u32))))
+                graphics.shaders.begin_else()
+                    active.store(twice, ci)
+                    active.store(twice.add(u1), mask)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+            let _ = counters.atomic_or(u5, u1)
+        graphics.shaders.end_if()
+
+        let odd = mask.bit_and(u1).eq(u0).not()
+        let delta = ba_fluid_gpu.kc.wsel_u(mask, mask.bit_not(), odd)
+        let pvec = graphics.shaders.uvec3(x, y, z)
+        graphics.shaders.begin_if(delta.bit_and(u2).eq(u0).not())
+            emit_vertex(pvec, u0)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(delta.bit_and(u8).eq(u0).not())
+            emit_vertex(pvec, u1)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(delta.bit_and(ba_fluid_gpu.kc.u(16u32)).eq(u0).not())
+            emit_vertex(pvec, u2)
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.finish_checked(WORKGROUP_SIZE, 1u32, 1u32, "marching_cubes.classify_active_cells")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// extract_triangles
+// ---------------------------------------------------------------------------
+
+priv fn extract_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(WORKGROUP_SIZE)
+        let u0 = ba_fluid_gpu.kc.u(0u32)
+        let u1 = ba_fluid_gpu.kc.u(1u32)
+        let u2 = ba_fluid_gpu.kc.u(2u32)
+        let u3 = ba_fluid_gpu.kc.u(3u32)
+        let u16 = ba_fluid_gpu.kc.u(16u32)
+
+        let nx = ba_fluid_gpu.kc.pu(0u32)
+        let ny = ba_fluid_gpu.kc.pu(1u32)
+        let nz = ba_fluid_gpu.kc.pu(2u32)
+        let cap_cells = ba_fluid_gpu.kc.pu(3u32)
+        let cw = ba_fluid_gpu.kc.pu(15u32)
+
+        let counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+        let active = graphics.shaders.rw_buffer_u32(SLOT_ACTIVE_CELLS)
+        let edge = graphics.shaders.rw_buffer_u32(SLOT_EDGE_SLOTS)
+        let out_idx = graphics.shaders.rw_buffer_u32(SLOT_OUT_INDICES)
+
+        let active_n = counters.atomic_load(u2).min(cap_cells)
+        graphics.shaders.return_if(idx.ge(active_n))
+
+        let ci_l = graphics.shaders.local_u32(u0)
+        let mask_l = graphics.shaders.local_u32(u0)
+        graphics.shaders.begin_if(cw.eq(u2))
+            let civ = active.load(idx)
+            ci_l.set(civ)
+            let cx = civ.rem(nx)
+            let cy = civ.div(nx).rem(ny)
+            let cz = civ.div(nx.mul(ny))
+            let slot = cell_index(cx, cy, cz)
+            mask_l.set(edge.load(edge_base(slot).add(u3)))
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(cw.eq(u1))
+                let packed = active.load(idx)
+                ci_l.set(packed.bit_and(ba_fluid_gpu.kc.u(0xffffffu32)))
+                mask_l.set(packed.shr(ba_fluid_gpu.kc.u(24u32)))
+            graphics.shaders.begin_else()
+                let twice = idx.mul(u2)
+                ci_l.set(active.load(twice))
+                mask_l.set(active.load(twice.add(u1)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        let ci = ci_l.get()
+        let mask = mask_l.get()
+        let bad_mask = mask.eq(u0).or(mask.eq(ba_fluid_gpu.kc.u(255u32)))
+        graphics.shaders.return_if(bad_mask)
+        let too_small = nx.lt(u2).or(ny.lt(u2)).or(nz.lt(u2))
+        graphics.shaders.return_if(too_small)
+
+        let x = ci.rem(nx)
+        let y = ci.div(nx).rem(ny)
+        let z = ci.div(nx.mul(ny))
+        let out_of_grid = x.ge(nx.sub(u1)).or(y.ge(ny.sub(u1))).or(z.ge(nz.sub(u1)))
+        graphics.shaders.return_if(out_of_grid)
+
+        let row = mask.mul(u16)
+        let table_len = ba_fluid_gpu.kc.pu(21u32)
+        let entries_l = graphics.shaders.local_u32(u0)
+        let valid_l = graphics.shaders.local_bool(ba_fluid_gpu.kc.b(true))
+        let k = graphics.shaders.begin_for(u0, u16, 16u32)
+        graphics.shaders.begin_if(valid_l.get())
+            let ti = row.add(k)
+            graphics.shaders.begin_if(ti.ge(table_len))
+                valid_l.set(ba_fluid_gpu.kc.b(false))
+            graphics.shaders.begin_else()
+                let tv = graphics.shaders.load_raw_u32(SLOT_TRI_TABLE, ti).to_int()
+                graphics.shaders.begin_if(tv.lt(ba_fluid_gpu.kc.i(0i32)))
+                    valid_l.set(ba_fluid_gpu.kc.b(false))
+                graphics.shaders.begin_else()
+                    entries_l.set(entries_l.get().add(u1))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        let tri_count = entries_l.get().div(u3)
+        graphics.shaders.return_if(tri_count.eq(u0))
+
+        let base = counters.atomic_add(u1, tri_count)
+        let cap_tri = ba_fluid_gpu.kc.pu(13u32)
+        graphics.shaders.begin_if(base.add(tri_count).gt(cap_tri))
+            let _ = counters.atomic_or(ba_fluid_gpu.kc.u(5u32), ba_fluid_gpu.kc.u(4u32))
+        graphics.shaders.end_if()
+        let room = cap_tri.gt(base).select_uint(cap_tri.sub(base), u0)
+        let trips = tri_count.min(room)
+        let t = graphics.shaders.begin_for(u0, trips, 0xffffffffu32)
+        let j = graphics.shaders.begin_for(u0, u3, 3u32)
+        let ti2 = row.add(u3.mul(t)).add(j)
+        let e = edge_canonical(graphics.shaders.load_raw_u32(SLOT_TRI_TABLE, ti2))
+        let p = graphics.shaders.uvec3(x, y, z).add(corner_offset(e.x))
+        let slot = edge_base(cell_index(p.x, p.y, p.z)).add(e.z)
+        let dst = u3.mul(base.add(t)).add(u2).sub(j)
+        out_idx.store(dst, edge.load(slot))
+        graphics.shaders.end_for()
+        graphics.shaders.end_for()
+
+        ba_fluid_gpu.kc.finish_checked(WORKGROUP_SIZE, 1u32, 1u32, "marching_cubes.extract_triangles")?
+    }
+}

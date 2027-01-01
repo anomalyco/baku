@@ -1,0 +1,1484 @@
+/// Merge by Distance (all vertices): the KD-tree duplicate pass and the
+/// welding topology and attribute mixing of `mesh_merge_verts.cc`.
+namespace ba_core.blend_bridge.gn_merge
+
+priv const OUT_OF_CONTEXT: i32 = -1i32
+priv const ELEM_COLLAPSED: i32 = -2i32
+priv const ELEM_DUPLICATE: i32 = -3i32
+
+@derive(Copy)
+priv struct Removed {
+    priv faces: u64
+    priv corners: u64
+}
+
+@derive(Copy)
+priv struct WeldFace {
+    priv face_dst: i32
+    priv face_src: u64
+    priv corner_start: u64
+    priv corner_end: u64
+    priv corners_num: u64
+}
+
+priv fn grm_rem_euclid(a: i64, n: i64) -> i64 {
+    let r = a % n
+    if r < 0i64 {
+        r + n
+    } else {
+        r
+    }
+}
+
+priv fn grm_norm_bits(v: f32) -> u32 {
+    let n = if v == 0.0f32 { 0.0f32 } else { v }
+    std.f32.to_bits(n)
+}
+
+priv fn grm_within(a: [f32; 3], b: [f32; 3], radius_sq: f32) -> bool {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    dx * dx + dy * dy + dz * dz <= radius_sq
+}
+
+priv fn grm_cell_coord(v: f32, cell: f32) -> i64 {
+    if std.f32.is_infinite(cell) {
+        0i64
+    } else {
+        std.f64.floor(v.to_f64() / cell.to_f64()).to_i64()
+    }
+}
+
+priv fn grm_cell_of(p: [f32; 3], cell: f32) -> ba_core.I64Triple {
+    ba_core.I64Triple {
+        a: grm_cell_coord(p[0], cell)
+        b: grm_cell_coord(p[1], cell)
+        c: grm_cell_coord(p[2], cell)
+    }
+}
+
+priv fn mix_indices(data: ba_core.blend_bridge.mesh_nodes.Data, indices: [u64]) -> ba_core.blend_bridge.mesh_nodes.Data {
+    match data {
+        .Bool(v) => {
+            let any = false
+            let ii = 0u64
+            while ii < indices.len() {
+                if v[indices[ii]] {
+                    any = true
+                    break
+                }
+                ii += 1u64
+            }
+            let out = Vec.new<bool>()
+            out.push(any)
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+        }
+        .Int(v) => {
+            let weight = 1.0f32 / indices.len().to_f32()
+            let acc = 0.0f64
+            let ii = 0u64
+            while ii < indices.len() {
+                acc = acc + v[indices[ii]].to_f64() * weight.to_f64()
+                ii += 1u64
+            }
+            let out = Vec.new<i32>()
+            out.push(std.f64.round(acc).to_i32())
+            ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .Float(v) => {
+            let weight = 1.0f32 / indices.len().to_f32()
+            let acc = 0.0f32
+            let ii = 0u64
+            while ii < indices.len() {
+                acc = acc + v[indices[ii]] * weight
+                ii += 1u64
+            }
+            let out = Vec.new<f32>()
+            out.push(acc)
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Vector(v) => {
+            let weight = 1.0f32 / indices.len().to_f32()
+            let acc: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let ii = 0u64
+            while ii < indices.len() {
+                let p = v[indices[ii]]
+                acc[0] = acc[0] + p[0] * weight
+                acc[1] = acc[1] + p[1] * weight
+                acc[2] = acc[2] + p[2] * weight
+                ii += 1u64
+            }
+            let out = Vec.new<[f32; 3]>()
+            out.push(acc)
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Color(v) => {
+            let w = 1.0f32 / indices.len().to_f32()
+            let acc: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let ii = 0u64
+            while ii < indices.len() {
+                let c = v[indices[ii]]
+                let k = 0u64
+                while k < 4u64 {
+                    acc[k] = acc[k] + c[k] * w
+                    k += 1u64
+                }
+                ii += 1u64
+            }
+            let out = Vec.new<[f32; 4]>()
+            out.push(acc)
+            ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+    }
+}
+
+priv fn scalar_at(data: ba_core.blend_bridge.mesh_nodes.Data, index: u64) -> ba_core.blend_bridge.mesh_nodes.Data {
+    match data {
+        .Bool(v) => {
+            let out = Vec.new<bool>()
+            out.push(v[index])
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+        }
+        .Int(v) => {
+            let out = Vec.new<i32>()
+            out.push(v[index])
+            ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .Float(v) => {
+            let out = Vec.new<f32>()
+            out.push(v[index])
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Vector(v) => {
+            let out = Vec.new<[f32; 3]>()
+            out.push(v[index])
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Color(v) => {
+            let out = Vec.new<[f32; 4]>()
+            out.push(v[index])
+            ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+    }
+}
+
+priv fn uniform_data(
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+    value: ba_core.blend_bridge.mesh_nodes.Data,
+    n: u64,
+) -> ba_core.blend_bridge.mesh_nodes.Data {
+    let v: ba_core.blend_bridge.mesh_nodes.Data = if value.len() == 0u64 {
+        ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, 1u64)
+    } else {
+        scalar_at(value, 0u64)
+    }
+    match v {
+        .Bool(x) => {
+            match kind {
+                .Bool => ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(n, x[0])),
+                _ => ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n),
+            }
+        }
+        .Int(x) => {
+            match kind {
+                .Int => ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(n, x[0])),
+                _ => ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n),
+            }
+        }
+        .Float(x) => {
+            match kind {
+                .Float => ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(n, x[0])),
+                _ => ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n),
+            }
+        }
+        .Vector(x) => {
+            match kind {
+                .Vector => ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(n, x[0])),
+                _ => ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n),
+            }
+        }
+        .Color(x) => {
+            match kind {
+                .Color => ba_core.blend_bridge.mesh_nodes.Data.Color(Vec.filled<[f32; 4]>(n, x[0])),
+                _ => ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n),
+            }
+        }
+    }
+}
+
+priv fn mix_attr(
+    name: str,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+    data: ba_core.blend_bridge.mesh_nodes.Data,
+    storage: ba_core.blend_bridge.mesh_nodes.Storage,
+    dst_to_src: [u64],
+    mixed: Vec<(u64, Vec<u64>)>,
+    dst_len: u64,
+) -> ba_core.blend_bridge.mesh_nodes.Attr {
+    let is_single = match storage {
+        .Single => true,
+        _ => false,
+    }
+    if is_single {
+        return ba_core.blend_bridge.mesh_nodes.Attr {
+            name: name.clone()
+            domain: domain
+            data: uniform_data(kind, data, dst_len)
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Single
+        }
+    }
+    let mixed_map: Map<u64, u64> = Map.new()
+    let mi = 0u64
+    while mi < mixed.len() {
+        mixed_map.insert(mixed[mi].0, mi)
+        mi += 1u64
+    }
+    let out: ba_core.blend_bridge.mesh_nodes.Data = match kind {
+        .Bool => {
+            let vals = Vec.with_capacity<bool>(dst_len)
+            let j = 0u64
+            while j < dst_len {
+                let value: ba_core.blend_bridge.mesh_nodes.Data = match mixed_map.lookup(j) {
+                    .Some(idx) => mix_indices(data, mixed[idx].1.view_of()),
+                    .None => scalar_at(data, dst_to_src[j]),
+                }
+                match value {
+                    .Bool(v) => vals.push(v[0]),
+                    _ => assert false,
+                }
+                j += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(vals)
+        }
+        .Int => {
+            let vals = Vec.with_capacity<i32>(dst_len)
+            let j = 0u64
+            while j < dst_len {
+                let value: ba_core.blend_bridge.mesh_nodes.Data = match mixed_map.lookup(j) {
+                    .Some(idx) => mix_indices(data, mixed[idx].1.view_of()),
+                    .None => scalar_at(data, dst_to_src[j]),
+                }
+                match value {
+                    .Int(v) => vals.push(v[0]),
+                    _ => assert false,
+                }
+                j += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Int(vals)
+        }
+        .Float => {
+            let vals = Vec.with_capacity<f32>(dst_len)
+            let j = 0u64
+            while j < dst_len {
+                let value: ba_core.blend_bridge.mesh_nodes.Data = match mixed_map.lookup(j) {
+                    .Some(idx) => mix_indices(data, mixed[idx].1.view_of()),
+                    .None => scalar_at(data, dst_to_src[j]),
+                }
+                match value {
+                    .Float(v) => vals.push(v[0]),
+                    _ => assert false,
+                }
+                j += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+        }
+        .Vector => {
+            let vals = Vec.with_capacity<[f32; 3]>(dst_len)
+            let j = 0u64
+            while j < dst_len {
+                let value: ba_core.blend_bridge.mesh_nodes.Data = match mixed_map.lookup(j) {
+                    .Some(idx) => mix_indices(data, mixed[idx].1.view_of()),
+                    .None => scalar_at(data, dst_to_src[j]),
+                }
+                match value {
+                    .Vector(v) => vals.push(v[0]),
+                    _ => assert false,
+                }
+                j += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(vals)
+        }
+        .Color => {
+            let vals = Vec.with_capacity<[f32; 4]>(dst_len)
+            let j = 0u64
+            while j < dst_len {
+                let value: ba_core.blend_bridge.mesh_nodes.Data = match mixed_map.lookup(j) {
+                    .Some(idx) => mix_indices(data, mixed[idx].1.view_of()),
+                    .None => scalar_at(data, dst_to_src[j]),
+                }
+                match value {
+                    .Color(v) => vals.push(v[0]),
+                    _ => assert false,
+                }
+                j += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Color(vals)
+        }
+    }
+    let out_storage = match storage {
+        .Single => ba_core.blend_bridge.mesh_nodes.Storage.Single,
+        _ => ba_core.blend_bridge.mesh_nodes.Storage.Array,
+    }
+    ba_core.blend_bridge.mesh_nodes.Attr {
+        name: name.clone()
+        domain: domain
+        data: out
+        storage: out_storage
+    }
+}
+
+priv fn collapse_weld_face(
+    mut face: WeldFace,
+    corner_edges: [i32],
+    edge_target: [i32],
+    mut corner_next: Vec<i32>,
+    mut removed: Removed,
+) -> u64 {
+    let face_size = face.corner_end - face.corner_start + 1u64
+    let corner_prev: i32 = -1i32
+    let changed_corner_start = false
+    let corner = face.corner_start
+    loop {
+        if edge_target[corner_edges[corner].to_u64()] == ELEM_COLLAPSED {
+            if face_size == 3u64 {
+                face.face_dst = ELEM_COLLAPSED
+                removed.faces += 1u64
+                removed.corners += 3u64
+                return 0u64
+            }
+            if corner == face.corner_start {
+                changed_corner_start = true
+            }
+            removed.corners += 1u64
+            face_size -= 1u64
+        } else {
+            if changed_corner_start {
+                face.corner_start = corner
+                changed_corner_start = false
+            }
+            if corner_prev != -1i32 {
+                corner_next[corner_prev.to_u64()] = corner.to_i32()
+            }
+            corner_prev = corner.to_i32()
+        }
+        let was_end = corner == face.corner_end
+        corner += 1u64
+        if was_end {
+            break
+        }
+    }
+    corner_next[corner_prev.to_u64()] = face.corner_start.to_i32()
+    face.corner_end = corner_prev.to_u64()
+    face.corners_num = face_size
+    face_size
+}
+
+priv fn weld_face_split_recursive(
+    face_idx: u64,
+    face_size_in: u64,
+    corner_verts: [i32],
+    vert_target: [i32],
+    vert_affected: [bool],
+    mut weld_faces: Vec<WeldFace>,
+    mut corner_next: Vec<i32>,
+    mut new_faces_num: u64,
+    mut removed: Removed,
+) {
+    if face_size_in < 3u64 {
+        return
+    }
+    let face_size = face_size_in
+    let removed_corners_num = 0u64
+    let corner_end = weld_faces[face_idx].corner_end
+    let corner_a_prev = corner_end
+    let corner_a = weld_faces[face_idx].corner_start
+    let face_src = weld_faces[face_idx].face_src
+    loop {
+        let vert_a = vert_target[corner_verts[corner_a].to_u64()]
+        if !vert_affected[vert_a.to_u64()] {
+            corner_a_prev = corner_a
+            corner_a = corner_next[corner_a].to_u64()
+            if corner_a == corner_end {
+                break
+            }
+            continue
+        }
+        let dist_a = 1u64
+        let lb_prev = corner_a
+        let corner_b = corner_next[corner_a].to_u64()
+        loop {
+            let vert_b = vert_target[corner_verts[corner_b].to_u64()]
+            if vert_a != vert_b {
+                dist_a += 1u64
+                lb_prev = corner_b
+                corner_b = corner_next[corner_b].to_u64()
+            } else {
+                let dist_b = face_size - dist_a
+                if dist_a == 1u64 || dist_b == 1u64 {
+                    assert dist_a != dist_b
+                } else if dist_a == 2u64 && dist_b == 2u64 {
+                    removed_corners_num += 4u64
+                    weld_faces[face_idx].face_dst = ELEM_COLLAPSED
+                    removed.faces += 1u64
+                    removed.corners += removed_corners_num
+                    return
+                } else {
+                    corner_next[corner_a_prev] = corner_b.to_i32()
+                    corner_next[lb_prev] = corner_a.to_i32()
+                    if weld_faces[face_idx].corner_start == corner_a {
+                        weld_faces[face_idx].corner_start = corner_b
+                    }
+                    if dist_a == 2u64 {
+                        removed_corners_num += 2u64
+                    } else if dist_b == 2u64 {
+                        removed_corners_num += 2u64
+                        weld_faces[face_idx].corner_start = corner_a
+                        weld_faces[face_idx].corner_end = lb_prev
+                        corner_end = lb_prev
+                        face_size = dist_a
+                        break
+                    } else {
+                        let new_idx = weld_faces.len()
+                        weld_faces.push(WeldFace {
+                            face_dst: OUT_OF_CONTEXT
+                            face_src: face_src
+                            corner_start: corner_a
+                            corner_end: lb_prev
+                            corners_num: dist_a
+                        })
+                        new_faces_num += 1u64
+                        weld_face_split_recursive(
+                            new_idx,
+                            dist_a,
+                            corner_verts,
+                            vert_target,
+                            vert_affected,
+                            mut weld_faces,
+                            mut corner_next,
+                            mut new_faces_num,
+                            mut removed,
+                        )
+                    }
+                    corner_a = corner_b
+                    face_size = dist_b
+                    dist_a = 1u64
+                }
+                lb_prev = corner_b
+                corner_b = corner_next[corner_b].to_u64()
+            }
+            if lb_prev == corner_end {
+                break
+            }
+        }
+        corner_a_prev = corner_a
+        if corner_a == corner_end {
+            break
+        }
+        corner_a = corner_next[corner_a].to_u64()
+        if corner_a == corner_end {
+            break
+        }
+    }
+    removed.corners += removed_corners_num
+    weld_faces[face_idx].corners_num = face_size
+}
+
+priv fn canonical_face(verts: [i32]) -> Vec<i32> {
+    let n = verts.len()
+    let out = Vec.with_capacity<i32>(n)
+    if n == 0u64 {
+        return out
+    }
+    let i_min = 0u64
+    let i = 1u64
+    while i < n {
+        if verts[i] < verts[i_min] {
+            i_min = i
+        }
+        i += 1u64
+    }
+    let base = (i_min + n).to_i64()
+    let n_i64 = n.to_i64()
+    let prev = grm_rem_euclid(base - 1i64, n_i64).to_u64()
+    let next = grm_rem_euclid(base + 1i64, n_i64).to_u64()
+    let sign: i64 = if verts[next] < verts[prev] { 1i64 } else { -1i64 }
+    let k = 0u64
+    while k < n {
+        let idx = grm_rem_euclid(base + k.to_i64() * sign, n_i64).to_u64()
+        out.push(verts[idx])
+        k += 1u64
+    }
+    out
+}
+
+priv fn mix_weights(group: [u64], src: [Vec<(u32, f32)>]) -> Vec<(u32, f32)> {
+    if group.len() == 1u64 {
+        return src[group[0]].clone()
+    }
+    let inv = 1.0f32 / group.len().to_f32()
+    let dw = Vec.new<(u32, f32)>()
+    let gi = 0u64
+    while gi < group.len() {
+        let src_i = src[group[gi]]
+        let wi = 0u64
+        while wi < src_i.len() {
+            let def_nr = src_i[wi].0
+            let weight = src_i[wi].1
+            let found = false
+            let ei = 0u64
+            while ei < dw.len() {
+                if dw[ei].0 == def_nr {
+                    let old = dw[ei].1
+                    dw[ei] = (def_nr, old + weight * inv)
+                    found = true
+                    break
+                }
+                ei += 1u64
+            }
+            if !found {
+                dw.push((def_nr, weight * inv))
+            }
+            wi += 1u64
+        }
+        gi += 1u64
+    }
+    dw.sort_by { a, b => a.0.cmp(b.0) }
+    dw
+}
+
+priv fn groups_map(
+    src_to_target: [i32],
+    survivors: [u64],
+    src_to_dst: [i32],
+) -> (Vec<u64>, Vec<(u64, Vec<u64>)>) {
+    let merged_by_dst: Map<u64, Vec<u64>> = Map.new()
+    let i = 0u64
+    while i < src_to_target.len() {
+        let target = src_to_target[i]
+        if target != i.to_i32() && target >= 0i32 {
+            let dst = src_to_dst[i]
+            if dst >= 0i32 {
+                std.Map.push_entry(mut merged_by_dst, dst.to_u64(), i)
+            }
+        }
+        i += 1u64
+    }
+    let mixed = Vec.new<(u64, Vec<u64>)>()
+    let keys = merged_by_dst.keys_view()
+    for dst in keys {
+        let .Some(sources) = merged_by_dst.lookup(dst) else {
+            continue
+        }
+        let group = Vec.new<u64>()
+        group.push(survivors[dst])
+        let si = 0u64
+        while si < sources.len() {
+            group.push(sources[si])
+            si += 1u64
+        }
+        mixed.push((dst, move group))
+    }
+    mixed.sort_by { a, b => a.0.cmp(b.0) }
+    (survivors.to_vec(), mixed)
+}
+
+priv fn grm_fill_weld(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    wf_idx: u64,
+    dst_start: u64,
+    weld_faces: Vec<WeldFace>,
+    corner_next: Vec<i32>,
+    corner_verts: [i32],
+    corner_edges: [i32],
+    vert_target: [i32],
+    edge_target: [i32],
+    vert_affected: [bool],
+    vert_src_to_dst: [i32],
+    edge_src_to_dst: [i32],
+    mut dst_corner_verts: Vec<i32>,
+    mut dst_corner_edges: Vec<i32>,
+    mut corner_dst_to_src: Vec<u64>,
+    mut corner_mixed: Vec<(u64, Vec<u64>)>,
+) -> u64 {
+    let wf = weld_faces[wf_idx]
+    let src_start = geo.face_offsets[wf.face_src].to_u64()
+    let src_end = geo.face_offsets[wf.face_src + 1u64].to_u64()
+    let start = wf.corner_start
+    let dst_corner = dst_start
+    let c = start
+    loop {
+        let vert = vert_target[corner_verts[c].to_u64()]
+        let edge = edge_target[corner_edges[c].to_u64()]
+        dst_corner_verts[dst_corner] = vert_src_to_dst[vert.to_u64()]
+        dst_corner_edges[dst_corner] = edge_src_to_dst[edge.to_u64()]
+        let affected = vert_affected[vert.to_u64()]
+        let group = Vec.new<u64>()
+        if !affected {
+            group.push(c)
+        } else {
+            let gc = src_start
+            while gc < src_end {
+                if vert_target[corner_verts[gc].to_u64()] == vert {
+                    group.push(gc)
+                }
+                gc += 1u64
+            }
+        }
+        corner_dst_to_src[dst_corner] = group[0]
+        if group.len() > 1u64 {
+            corner_mixed.push((dst_corner, move group))
+        }
+        dst_corner += 1u64
+        c = corner_next[c].to_u64()
+        if c == start {
+            break
+        }
+    }
+    dst_corner - dst_start
+}
+
+pub fn merge_by_distance_all(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    selection: [bool],
+    distance: f32,
+) -> Result<Option<ba_core.blend_bridge.mesh_nodes.Geo>, ba_core.Error> {
+    ba_core.ensure(
+        geo.instances is .None && !geo.cloud,
+        "unsupported merge by distance geometry",
+    )?
+    let nverts = geo.positions.len()
+    ba_core.ensure(selection.len() == nverts, "merge selection size")?
+    let selected = Vec.new<u64>()
+    let si = 0u64
+    while si < selection.len() {
+        if selection[si] {
+            selected.push(si)
+        }
+        si += 1u64
+    }
+    if selected.is_empty() {
+        return .Ok(.None)
+    }
+    if std.f32.is_nan(distance) {
+        return .Ok(.None)
+    }
+    let radius_sq = distance * distance
+    let vert_target = Vec.filled<i32>(nverts, -1i32)
+    if distance == 0.0f32 {
+        let buckets: Map<ba_core.U32Triple, Vec<u64>> = Map.new()
+        let sa = 0u64
+        while sa < selected.len() {
+            let j = selected[sa]
+            let p = geo.positions[j]
+            let key = ba_core.U32Triple {
+                a: grm_norm_bits(p[0])
+                b: grm_norm_bits(p[1])
+                c: grm_norm_bits(p[2])
+            }
+            buckets.push_entry(key, j)
+            sa += 1u64
+        }
+        let sb = 0u64
+        while sb < selected.len() {
+            let i = selected[sb]
+            if vert_target[i] != -1i32 && vert_target[i] != i.to_i32() {
+                sb += 1u64
+                continue
+            }
+            let found = false
+            let p = geo.positions[i]
+            let key = ba_core.U32Triple {
+                a: grm_norm_bits(p[0])
+                b: grm_norm_bits(p[1])
+                c: grm_norm_bits(p[2])
+            }
+            if buckets.get_view(key) is .Some(list) {
+                let li = 0u64
+                while li < list.len() {
+                    let j = list[li]
+                    if j != i && vert_target[j] == -1i32 {
+                        vert_target[j] = i.to_i32()
+                        found = true
+                    }
+                    li += 1u64
+                }
+            }
+            if found {
+                vert_target[i] = i.to_i32()
+            }
+            sb += 1u64
+        }
+    } else {
+        let cell = std.f32.abs(distance)
+        let grid: Map<ba_core.I64Triple, Vec<u64>> = Map.new()
+        let sc = 0u64
+        while sc < selected.len() {
+            let j = selected[sc]
+            let key = grm_cell_of(geo.positions[j], cell)
+            grid.push_entry(key, j)
+            sc += 1u64
+        }
+        let sd = 0u64
+        while sd < selected.len() {
+            let i = selected[sd]
+            if vert_target[i] != -1i32 && vert_target[i] != i.to_i32() {
+                sd += 1u64
+                continue
+            }
+            let p = geo.positions[i]
+            let c0 = grm_cell_of(p, cell)
+            let cx = c0.a
+            let cy = c0.b
+            let cz = c0.c
+            let found = false
+            let cells = Vec.with_capacity<ba_core.I64Triple>(27u64)
+            if std.f32.is_infinite(cell) {
+                cells.push(ba_core.I64Triple { a: cx, b: cy, c: cz })
+            } else {
+                let dx = -1i64
+                while dx <= 1i64 {
+                    let dy = -1i64
+                    while dy <= 1i64 {
+                        let dz = -1i64
+                        while dz <= 1i64 {
+                            cells.push(ba_core.I64Triple {
+                                a: std.i64.saturating_add(cx, dx)
+                                b: std.i64.saturating_add(cy, dy)
+                                c: std.i64.saturating_add(cz, dz)
+                            })
+                            dz += 1i64
+                        }
+                        dy += 1i64
+                    }
+                    dx += 1i64
+                }
+            }
+            let ci = 0u64
+            while ci < cells.len() {
+                let c = cells[ci]
+                if grid.get_view(c) is .Some(list) {
+                    let li = 0u64
+                    while li < list.len() {
+                        let j = list[li]
+                        if j == i || vert_target[j] != -1i32 {
+                            li += 1u64
+                            continue
+                        }
+                        if grm_within(p, geo.positions[j], radius_sq) {
+                            vert_target[j] = i.to_i32()
+                            found = true
+                        }
+                        li += 1u64
+                    }
+                }
+                ci += 1u64
+            }
+            if found {
+                vert_target[i] = i.to_i32()
+            }
+            sd += 1u64
+        }
+    }
+    let removed_verts = 0u64
+    let vi = 0u64
+    while vi < nverts {
+        if vert_target[vi] == -1i32 {
+            vert_target[vi] = vi.to_i32()
+        } else if vert_target[vi] != vi.to_i32() {
+            removed_verts += 1u64
+        }
+        vi += 1u64
+    }
+    if removed_verts == 0u64 {
+        return .Ok(.None)
+    }
+
+    let vert_affected = Vec.filled<bool>(nverts, false)
+    let vj = 0u64
+    while vj < nverts {
+        let target = vert_target[vj].to_u64()
+        if target != vj {
+            vert_affected[vj] = true
+            vert_affected[target] = true
+        }
+        vj += 1u64
+    }
+    // Edges.
+    let edges = geo.edges.view_of()
+    let edge_target = Vec.with_capacity<i32>(edges.len())
+    let e0 = 0u64
+    while e0 < edges.len() {
+        edge_target.push(e0.to_i32())
+        e0 += 1u64
+    }
+    let weld_edges = Vec.new<u64>()
+    let collapsed_edges_num = 0u64
+    let e1 = 0u64
+    while e1 < edges.len() {
+        let a = edges[e1][0].to_u64()
+        let b = edges[e1][1].to_u64()
+        if !(vert_affected[a] || vert_affected[b]) {
+            e1 += 1u64
+            continue
+        }
+        if vert_target[a] != vert_target[b] {
+            weld_edges.push(e1)
+        } else {
+            edge_target[e1] = ELEM_COLLAPSED
+            collapsed_edges_num += 1u64
+        }
+        e1 += 1u64
+    }
+    let duplicate_edges_num = 0u64
+    {
+        let by_pair: Map<ba_core.I32Pair, u64> = Map.new()
+        let wi = 0u64
+        while wi < weld_edges.len() {
+            let e = weld_edges[wi]
+            let a = vert_target[edges[e][0].to_u64()]
+            let b = vert_target[edges[e][1].to_u64()]
+            let key = if a < b {
+                ba_core.I32Pair { a: a, b: b }
+            } else {
+                ba_core.I32Pair { a: b, b: a }
+            }
+            match by_pair.lookup(key) {
+                .Some(first) => {
+                    edge_target[e] = first.to_i32()
+                    duplicate_edges_num += 1u64
+                }
+                .None => {
+                    by_pair.insert(key, e)
+                }
+            }
+            wi += 1u64
+        }
+    }
+    let removed_edges_num = collapsed_edges_num + duplicate_edges_num
+    let remaining_edge_ctx_num = weld_edges.len() - duplicate_edges_num
+
+    // Weld faces and corners.
+    let faces_num = if geo.face_offsets.is_empty() {
+        0u64
+    } else {
+        geo.face_offsets.len() - 1u64
+    }
+    let corner_next = Vec.filled<i32>(geo.corner_verts.len(), 0i32)
+    let face_to_weld_face = Vec.filled<i32>(faces_num, OUT_OF_CONTEXT)
+    let weld_faces = Vec.new<WeldFace>()
+    let fa = 0u64
+    while fa < faces_num {
+        let fstart = geo.face_offsets[fa].to_u64()
+        let fend = geo.face_offsets[fa + 1u64].to_u64()
+        let affected = false
+        let c = fstart
+        while c < fend {
+            if vert_affected[geo.corner_verts[c].to_u64()] {
+                affected = true
+                break
+            }
+            c += 1u64
+        }
+        if affected {
+            let c = fstart
+            while c + 1u64 < fend {
+                corner_next[c] = (c + 1u64).to_i32()
+                c += 1u64
+            }
+            corner_next[fend - 1u64] = fstart.to_i32()
+            face_to_weld_face[fa] = weld_faces.len().to_i32()
+            weld_faces.push(WeldFace {
+                face_dst: OUT_OF_CONTEXT
+                face_src: fa
+                corner_start: fstart
+                corner_end: fend - 1u64
+                corners_num: fend - fstart
+            })
+        }
+        fa += 1u64
+    }
+    let new_faces_num = 0u64
+    let removed_faces_num = 0u64
+    let removed_corners_num = 0u64
+    if remaining_edge_ctx_num == 0u64 {
+        let corners_removed = 0u64
+        let wi = 0u64
+        while wi < weld_faces.len() {
+            corners_removed += weld_faces[wi].corners_num
+            weld_faces[wi].face_dst = ELEM_COLLAPSED
+            wi += 1u64
+        }
+        removed_faces_num = weld_faces.len()
+        removed_corners_num = corners_removed
+    } else {
+        let src_len = weld_faces.len()
+        let removed = Removed { faces: 0u64, corners: 0u64 }
+        let i0 = 0u64
+        while i0 < src_len {
+            let face_size = collapse_weld_face(
+                mut weld_faces[i0],
+                geo.corner_edges.view_of(),
+                edge_target.view_of(),
+                mut corner_next,
+                mut removed,
+            )
+            if face_size > 0u64 && face_size < 6u64 {
+                weld_face_split_recursive(
+                    i0,
+                    face_size,
+                    geo.corner_verts.view_of(),
+                    vert_target.view_of(),
+                    vert_affected.view_of(),
+                    mut weld_faces,
+                    mut corner_next,
+                    mut new_faces_num,
+                    mut removed,
+                )
+            }
+            i0 += 1u64
+        }
+        let i1 = 0u64
+        while i1 < src_len {
+            if weld_faces[i1].face_dst == OUT_OF_CONTEXT && weld_faces[i1].corners_num >= 6u64 {
+                let size = weld_faces[i1].corners_num
+                weld_face_split_recursive(
+                    i1,
+                    size,
+                    geo.corner_verts.view_of(),
+                    vert_target.view_of(),
+                    vert_affected.view_of(),
+                    mut weld_faces,
+                    mut corner_next,
+                    mut new_faces_num,
+                    mut removed,
+                )
+            }
+            i1 += 1u64
+        }
+        removed_faces_num = removed.faces
+        removed_corners_num = removed.corners
+    }
+    // Duplicate faces among the remaining weld faces.
+    if removed_faces_num != weld_faces.len() {
+        let seen: Map<Vec<i32>, u64> = Map.new()
+        let wi = 0u64
+        while wi < weld_faces.len() {
+            if weld_faces[wi].face_dst == OUT_OF_CONTEXT {
+                let verts = Vec.with_capacity<i32>(weld_faces[wi].corners_num)
+                let start = weld_faces[wi].corner_start
+                let c = start
+                loop {
+                    verts.push(vert_target[geo.corner_verts[c].to_u64()])
+                    c = corner_next[c].to_u64()
+                    if c == start {
+                        break
+                    }
+                }
+                let canon = canonical_face(verts.view_of())
+                match seen.lookup(canon) {
+                    .Some(_) => {
+                        weld_faces[wi].face_dst = ELEM_DUPLICATE
+                        removed_corners_num += weld_faces[wi].corners_num
+                    }
+                    .None => {
+                        seen.insert(move canon, wi)
+                    }
+                }
+            }
+            wi += 1u64
+        }
+    }
+
+    // Vertex propagation.
+    let vert_survivors = Vec.new<u64>()
+    let vk = 0u64
+    while vk < nverts {
+        if vert_target[vk] == vk.to_i32() {
+            vert_survivors.push(vk)
+        }
+        vk += 1u64
+    }
+    let dst_verts_num = nverts - removed_verts
+    ba_core.ensure(
+        vert_survivors.len() == dst_verts_num,
+        "vertex survivor count",
+    )?
+    let vert_src_to_dst = Vec.filled<i32>(nverts, 0i32)
+    let di0 = 0u64
+    while di0 < vert_survivors.len() {
+        let src = vert_survivors[di0]
+        vert_src_to_dst[src] = di0.to_i32()
+        di0 += 1u64
+    }
+    let vl = 0u64
+    while vl < nverts {
+        let t = vert_target[vl]
+        if t != vl.to_i32() {
+            vert_src_to_dst[vl] = if t >= 0i32 {
+                vert_src_to_dst[t.to_u64()]
+            } else {
+                0i32
+            }
+        }
+        vl += 1u64
+    }
+    let (_, vert_mixed) = groups_map(
+        vert_target.view_of(),
+        vert_survivors.view_of(),
+        vert_src_to_dst.view_of(),
+    )
+
+    // Edge propagation.
+    let edge_survivors = Vec.new<u64>()
+    let e2 = 0u64
+    while e2 < edges.len() {
+        if edge_target[e2] == e2.to_i32() {
+            edge_survivors.push(e2)
+        }
+        e2 += 1u64
+    }
+    ba_core.ensure(
+        edge_survivors.len() == edges.len() - removed_edges_num,
+        "edge survivor count",
+    )?
+    let edge_src_to_dst = Vec.filled<i32>(edges.len(), 0i32)
+    let di1 = 0u64
+    while di1 < edge_survivors.len() {
+        let src = edge_survivors[di1]
+        edge_src_to_dst[src] = di1.to_i32()
+        di1 += 1u64
+    }
+    let e3 = 0u64
+    while e3 < edges.len() {
+        let t = edge_target[e3]
+        if t != e3.to_i32() {
+            edge_src_to_dst[e3] = if t >= 0i32 {
+                edge_src_to_dst[t.to_u64()]
+            } else {
+                0i32
+            }
+        }
+        e3 += 1u64
+    }
+    let (_, edge_mixed) = groups_map(
+        edge_target.view_of(),
+        edge_survivors.view_of(),
+        edge_src_to_dst.view_of(),
+    )
+
+    // Attributes: Point.
+    let out_attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    let ai0 = 0u64
+    while ai0 < geo.attrs.len() {
+        let attr = geo.attrs[ai0]
+        let is_point = match attr.domain {
+            .Point => true,
+            _ => false,
+        }
+        if !is_point {
+            ai0 += 1u64
+            continue
+        }
+        if geo.groups.contains(attr.name) {
+            ai0 += 1u64
+            continue
+        }
+        let attr_out = mix_attr(
+            attr.name,
+            ba_core.blend_bridge.mesh_nodes.Domain.Point,
+            attr.data.kind(),
+            attr.data,
+            attr.storage,
+            vert_survivors.view_of(),
+            vert_mixed,
+            dst_verts_num,
+        )
+        out_attrs.push(attr_out)
+        ai0 += 1u64
+    }
+    // Edge attributes.
+    let ai1 = 0u64
+    while ai1 < geo.attrs.len() {
+        let attr = geo.attrs[ai1]
+        let is_edge = match attr.domain {
+            .Edge => true,
+            _ => false,
+        }
+        if !is_edge || attr.name == ".edge_verts" {
+            ai1 += 1u64
+            continue
+        }
+        let attr_out = mix_attr(
+            attr.name,
+            ba_core.blend_bridge.mesh_nodes.Domain.Edge,
+            attr.data.kind(),
+            attr.data,
+            attr.storage,
+            edge_survivors.view_of(),
+            edge_mixed,
+            edge_survivors.len(),
+        )
+        out_attrs.push(attr_out)
+        ai1 += 1u64
+    }
+
+    // Faces and corners.
+    let kept_src_faces = Vec.new<u64>()
+    let fb = 0u64
+    while fb < faces_num {
+        let ctx = face_to_weld_face[fb]
+        if ctx == OUT_OF_CONTEXT || weld_faces[ctx.to_u64()].face_dst == OUT_OF_CONTEXT {
+            kept_src_faces.push(fb)
+        }
+        fb += 1u64
+    }
+    let new_start = weld_faces.len() - new_faces_num
+    let kept_new_faces = Vec.new<u64>()
+    let wi = new_start
+    while wi < weld_faces.len() {
+        if weld_faces[wi].face_dst == OUT_OF_CONTEXT {
+            kept_new_faces.push(wi)
+        }
+        wi += 1u64
+    }
+    let dst_faces_num = kept_src_faces.len() + kept_new_faces.len()
+    let dst_corners_num = geo.corner_verts.len() - removed_corners_num
+    let face_offsets = Vec.with_capacity<i32>(dst_faces_num + 1u64)
+    face_offsets.push(0i32)
+    let acc = 0i32
+    let k0 = 0u64
+    while k0 < kept_src_faces.len() {
+        let src_face = kept_src_faces[k0]
+        let ctx = face_to_weld_face[src_face]
+        let size = if ctx == OUT_OF_CONTEXT {
+            geo.face_offsets[src_face + 1u64].to_u64() - geo.face_offsets[src_face].to_u64()
+        } else {
+            weld_faces[ctx.to_u64()].corners_num
+        }
+        acc += size.to_i32()
+        face_offsets.push(acc)
+        k0 += 1u64
+    }
+    let k1 = 0u64
+    while k1 < kept_new_faces.len() {
+        let wf = kept_new_faces[k1]
+        acc += weld_faces[wf].corners_num.to_i32()
+        face_offsets.push(acc)
+        k1 += 1u64
+    }
+    ba_core.ensure(acc.to_u64() == dst_corners_num, "corner count after merge")?
+    let dst_corner_verts = Vec.filled<i32>(dst_corners_num, 0i32)
+    let dst_corner_edges = Vec.filled<i32>(dst_corners_num, 0i32)
+    let corner_dst_to_src = Vec.filled<u64>(dst_corners_num, 0u64)
+    let corner_mixed = Vec.new<(u64, Vec<u64>)>()
+    let dst_face = 0u64
+    let k2 = 0u64
+    while k2 < kept_src_faces.len() {
+        let src_face = kept_src_faces[k2]
+        let dst_start = face_offsets[dst_face].to_u64()
+        let ctx = face_to_weld_face[src_face]
+        if ctx != OUT_OF_CONTEXT {
+            let n = grm_fill_weld(
+                geo,
+                ctx.to_u64(),
+                dst_start,
+                weld_faces,
+                corner_next,
+                geo.corner_verts.view_of(),
+                geo.corner_edges.view_of(),
+                vert_target.view_of(),
+                edge_target.view_of(),
+                vert_affected.view_of(),
+                vert_src_to_dst.view_of(),
+                edge_src_to_dst.view_of(),
+                mut dst_corner_verts,
+                mut dst_corner_edges,
+                mut corner_dst_to_src,
+                mut corner_mixed,
+            )
+            ba_core.ensure(
+                n == weld_faces[ctx.to_u64()].corners_num,
+                "weld face corners",
+            )?
+        } else {
+            let fstart = geo.face_offsets[src_face].to_u64()
+            let fend = geo.face_offsets[src_face + 1u64].to_u64()
+            let i = 0u64
+            while fstart + i < fend {
+                let c = fstart + i
+                let dst = dst_start + i
+                dst_corner_verts[dst] = vert_src_to_dst[geo.corner_verts[c].to_u64()]
+                dst_corner_edges[dst] = edge_src_to_dst[geo.corner_edges[c].to_u64()]
+                corner_dst_to_src[dst] = c
+                i += 1u64
+            }
+        }
+        dst_face += 1u64
+        k2 += 1u64
+    }
+    let k3 = 0u64
+    while k3 < kept_new_faces.len() {
+        let wf = kept_new_faces[k3]
+        let dst_start = face_offsets[dst_face].to_u64()
+        let _ = grm_fill_weld(
+            geo,
+            wf,
+            dst_start,
+            weld_faces,
+            corner_next,
+            geo.corner_verts.view_of(),
+            geo.corner_edges.view_of(),
+            vert_target.view_of(),
+            edge_target.view_of(),
+            vert_affected.view_of(),
+            vert_src_to_dst.view_of(),
+            edge_src_to_dst.view_of(),
+            mut dst_corner_verts,
+            mut dst_corner_edges,
+            mut corner_dst_to_src,
+            mut corner_mixed,
+        )
+        dst_face += 1u64
+        k3 += 1u64
+    }
+    corner_mixed.sort_by { a, b => a.0.cmp(b.0) }
+
+    // Face attributes: kept values, new faces default.
+    let ai2 = 0u64
+    while ai2 < geo.attrs.len() {
+        let attr = geo.attrs[ai2]
+        let is_face = match attr.domain {
+            .Face => true,
+            _ => false,
+        }
+        if !is_face {
+            ai2 += 1u64
+            continue
+        }
+        let kind = attr.data.kind()
+        let is_single = match attr.storage {
+            .Single => true,
+            _ => false,
+        }
+        if is_single {
+            out_attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: attr.name.clone()
+                domain: ba_core.blend_bridge.mesh_nodes.Domain.Face
+                data: uniform_data(kind, attr.data, dst_faces_num)
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Single
+            })
+            ai2 += 1u64
+            continue
+        }
+        let out: ba_core.blend_bridge.mesh_nodes.Data = match kind {
+            .Bool => {
+                let vals = Vec.filled<bool>(dst_faces_num, false)
+                let di = 0u64
+                while di < kept_src_faces.len() {
+                    let val = scalar_at(attr.data, kept_src_faces[di])
+                    match val {
+                        .Bool(v) => vals[di] = v[0],
+                        _ => assert false,
+                    }
+                    di += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(vals)
+            }
+            .Int => {
+                let vals = Vec.filled<i32>(dst_faces_num, 0i32)
+                let di = 0u64
+                while di < kept_src_faces.len() {
+                    let val = scalar_at(attr.data, kept_src_faces[di])
+                    match val {
+                        .Int(v) => vals[di] = v[0],
+                        _ => assert false,
+                    }
+                    di += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Int(vals)
+            }
+            .Float => {
+                let vals = Vec.filled<f32>(dst_faces_num, 0.0f32)
+                let di = 0u64
+                while di < kept_src_faces.len() {
+                    let val = scalar_at(attr.data, kept_src_faces[di])
+                    match val {
+                        .Float(v) => vals[di] = v[0],
+                        _ => assert false,
+                    }
+                    di += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+            }
+            .Vector => {
+                let vals = Vec.filled<[f32; 3]>(dst_faces_num, [0.0f32, 0.0f32, 0.0f32])
+                let di = 0u64
+                while di < kept_src_faces.len() {
+                    let val = scalar_at(attr.data, kept_src_faces[di])
+                    match val {
+                        .Vector(v) => vals[di] = v[0],
+                        _ => assert false,
+                    }
+                    di += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(vals)
+            }
+            .Color => {
+                let vals = Vec.filled<[f32; 4]>(dst_faces_num, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                let di = 0u64
+                while di < kept_src_faces.len() {
+                    let val = scalar_at(attr.data, kept_src_faces[di])
+                    match val {
+                        .Color(v) => vals[di] = v[0],
+                        _ => assert false,
+                    }
+                    di += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Color(vals)
+            }
+        }
+        out_attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: attr.name.clone()
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Face
+            data: out
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+        })
+        ai2 += 1u64
+    }
+    // Corner attributes.
+    let ai3 = 0u64
+    while ai3 < geo.attrs.len() {
+        let attr = geo.attrs[ai3]
+        let is_corner = match attr.domain {
+            .Corner => true,
+            _ => false,
+        }
+        if !is_corner || attr.name == ".corner_vert" || attr.name == ".corner_edge" {
+            ai3 += 1u64
+            continue
+        }
+        let attr_out = mix_attr(
+            attr.name,
+            ba_core.blend_bridge.mesh_nodes.Domain.Corner,
+            attr.data.kind(),
+            attr.data,
+            attr.storage,
+            corner_dst_to_src.view_of(),
+            corner_mixed,
+            dst_corners_num,
+        )
+        out_attrs.push(attr_out)
+        ai3 += 1u64
+    }
+
+    let positions = Vec.with_capacity<[f32; 3]>(vert_survivors.len())
+    let dst = 0u64
+    while dst < vert_survivors.len() {
+        let src = vert_survivors[dst]
+        let mi = 0u64
+        let found_group = false
+        while mi < vert_mixed.len() {
+            if vert_mixed[mi].0 == dst {
+                let weight = 1.0f32 / vert_mixed[mi].1.len().to_f32()
+                let acc: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let gi = 0u64
+                while gi < vert_mixed[mi].1.len() {
+                    let p = geo.positions[vert_mixed[mi].1[gi]]
+                    acc[0] = acc[0] + p[0] * weight
+                    acc[1] = acc[1] + p[1] * weight
+                    acc[2] = acc[2] + p[2] * weight
+                    gi += 1u64
+                }
+                positions.push(acc)
+                found_group = true
+                break
+            }
+            mi += 1u64
+        }
+        if !found_group {
+            positions.push(geo.positions[src])
+        }
+        dst += 1u64
+    }
+    let dst_edges = Vec.with_capacity<[i32; 2]>(edge_survivors.len())
+    let ei = 0u64
+    while ei < edge_survivors.len() {
+        let e = edge_survivors[ei]
+        let edge = edges[e]
+        dst_edges.push([
+            vert_src_to_dst[edge[0].to_u64()],
+            vert_src_to_dst[edge[1].to_u64()],
+        ])
+        ei += 1u64
+    }
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    if !geo.weights.is_empty() {
+        let dst = 0u64
+        while dst < vert_survivors.len() {
+            let src = vert_survivors[dst]
+            let mi = 0u64
+            let found_group = false
+            while mi < vert_mixed.len() {
+                if vert_mixed[mi].0 == dst {
+                    let group = vert_mixed[mi].1.view_of()
+                    weights.push(mix_weights(group, geo.weights.view_of()))
+                    found_group = true
+                    break
+                }
+                mi += 1u64
+            }
+            if !found_group {
+                weights.push(geo.weights[src].clone())
+            }
+            dst += 1u64
+        }
+    }
+    let result = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: dst_edges
+        corner_verts: dst_corner_verts
+        corner_edges: dst_corner_edges
+        face_offsets: if dst_faces_num == 0u64 { Vec.new<i32>() } else { face_offsets }
+        attrs: out_attrs
+        groups: geo.groups.clone()
+        weights: weights
+        materials: geo.materials.clone()
+        complete: geo.complete
+        unmodeled: geo.unmodeled.clone()
+        active_uv: geo.active_uv.clone()
+        source: false
+        custom_normals: geo.custom_normals
+        cloud: false
+        instances: .None
+        curves: .None
+        volume: .None
+    }
+    let ai4 = 0u64
+    while ai4 < result.attrs.len() {
+        if result.attrs[ai4].name == ba_core.blend_bridge.gn_mesh_ops.CUSTOM_NORMAL_ATTR {
+            let replacement: Option<ba_core.blend_bridge.mesh_nodes.Data> = match result.attrs[ai4].data {
+                .Vector(ns) => {
+                    let new_ns = Vec.with_capacity<[f32; 3]>(ns.len())
+                    let ni = 0u64
+                    while ni < ns.len() {
+                        new_ns.push(ba_core.blend_bridge.mesh_nodes.normalize(ns[ni]))
+                        ni += 1u64
+                    }
+                    .Some(ba_core.blend_bridge.mesh_nodes.Data.Vector(new_ns))
+                }
+                _ => .None,
+            }
+            match replacement {
+                .Some(data) => {
+                    result.attrs[ai4].data = data
+                }
+                .None => {}
+            }
+        }
+        ai4 += 1u64
+    }
+    result.check()?
+    .Ok(.Some(result))
+}

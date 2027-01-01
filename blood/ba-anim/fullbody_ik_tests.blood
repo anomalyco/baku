@@ -1,0 +1,739 @@
+namespace ba_anim.fullbody_ik
+
+// Unit tests for full-body IK solver: bone-role recognition, arm recruitment,
+// clavicle elevation, forearm twist distribution, floor pins, CoM balance,
+// 133-bone MHR humanoid, adversarial fuzz bounds, error rejection and no-cap iterations.
+
+priv fn fbt_joint(id: str, parent: Option<str>, role: Option<HumanoidRole>, local_pos: [f32; 3]) -> JointInput {
+    JointInput {
+        id: id.clone(),
+        parent: parent.clone(),
+        role: role,
+        local_pos: local_pos,
+        local_rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        rest_local_pos: .Some(local_pos),
+        rest_local_rot: .Some([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+    }
+}
+
+priv fn fbt_humanoid() -> Vec<JointInput> {
+    let joints = Vec.with_capacity<JointInput>(22u64)
+    joints.push(fbt_joint("c_hip", .None, .Some(HumanoidRole.Pelvis), [0.0f32, 0.0f32, 1.0f32]))
+    joints.push(fbt_joint("c_spine0", .Some("c_hip"), .Some(HumanoidRole.Spine), [0.0f32, 0.0f32, 0.15f32]))
+    joints.push(fbt_joint("c_spine1", .Some("c_spine0"), .Some(HumanoidRole.Spine1), [0.0f32, 0.0f32, 0.15f32]))
+    joints.push(fbt_joint("c_spine2", .Some("c_spine1"), .Some(HumanoidRole.Chest), [0.0f32, 0.0f32, 0.15f32]))
+    joints.push(fbt_joint("c_neck", .Some("c_spine2"), .Some(HumanoidRole.Neck), [0.0f32, 0.0f32, 0.12f32]))
+    joints.push(fbt_joint("c_head", .Some("c_neck"), .Some(HumanoidRole.Head), [0.0f32, 0.0f32, 0.15f32]))
+    joints.push(fbt_joint("l_clavicle", .Some("c_spine2"), .Some(HumanoidRole.LShoulder), [-0.10f32, 0.0f32, 0.08f32]))
+    joints.push(fbt_joint("l_uparm", .Some("l_clavicle"), .Some(HumanoidRole.LUpperArm), [-0.15f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("l_lowarm", .Some("l_uparm"), .Some(HumanoidRole.LForearm), [-0.30f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("l_wrist", .Some("l_lowarm"), .Some(HumanoidRole.LHand), [-0.28f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("r_clavicle", .Some("c_spine2"), .Some(HumanoidRole.RShoulder), [0.10f32, 0.0f32, 0.08f32]))
+    joints.push(fbt_joint("r_uparm", .Some("r_clavicle"), .Some(HumanoidRole.RUpperArm), [0.15f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("r_lowarm", .Some("r_uparm"), .Some(HumanoidRole.RForearm), [0.30f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("r_wrist", .Some("r_lowarm"), .Some(HumanoidRole.RHand), [0.28f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("l_upleg", .Some("c_hip"), .Some(HumanoidRole.LThigh), [-0.10f32, 0.0f32, -0.05f32]))
+    joints.push(fbt_joint("l_lowleg", .Some("l_upleg"), .Some(HumanoidRole.LShin), [0.0f32, 0.0f32, -0.45f32]))
+    joints.push(fbt_joint("l_ankle", .Some("l_lowleg"), .Some(HumanoidRole.LFoot), [0.0f32, 0.0f32, -0.50f32]))
+    joints.push(fbt_joint("l_ball", .Some("l_ankle"), .Some(HumanoidRole.LToe), [0.0f32, -0.15f32, 0.0f32]))
+    joints.push(fbt_joint("r_upleg", .Some("c_hip"), .Some(HumanoidRole.RThigh), [0.10f32, 0.0f32, -0.05f32]))
+    joints.push(fbt_joint("r_lowleg", .Some("r_upleg"), .Some(HumanoidRole.RShin), [0.0f32, 0.0f32, -0.45f32]))
+    joints.push(fbt_joint("r_ankle", .Some("r_lowleg"), .Some(HumanoidRole.RFoot), [0.0f32, 0.0f32, -0.50f32]))
+    joints.push(fbt_joint("r_ball", .Some("r_ankle"), .Some(HumanoidRole.RToe), [0.0f32, -0.15f32, 0.0f32]))
+    joints
+}
+
+priv fn fbt_humanoid_with_4bone_forearm_twist() -> Vec<JointInput> {
+    let joints = fbt_humanoid()
+    let sides = ["l", "r"]
+    let fores = ["l_lowarm", "r_lowarm"]
+    let signs = [-1.0f32, 1.0f32]
+    for si in 0u64..2u64 {
+        let side = sides[si].clone()
+        let fore = fores[si].clone()
+        let sign = signs[si]
+        for k in 1u64..5u64 {
+            let frac = k.to_f32() * 0.25f32
+            joints.push(fbt_joint(
+                "${side}_forearm_twist_${k}",
+                .Some(fore.clone()),
+                .None,
+                [sign * 0.28f32 * frac, 0.0f32, 0.0f32],
+            ))
+        }
+    }
+    joints
+}
+
+priv fn fbt_rotation_angle(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let qa = math.Quat.from_xyzw(a[0], a[1], a[2], a[3])
+    let qb = math.Quat.from_xyzw(b[0], b[1], b[2], b[3])
+    ba_anim.q_angle_between(qa, qb)
+}
+
+priv fn fbt_find_joint(solved: FullBodyIkResult, id: str) -> SolvedJoint {
+    for i in 0u64..solved.joints.len() {
+        if solved.joints[i].id == id {
+            return solved.joints[i].clone()
+        }
+    }
+    assert false
+    SolvedJoint {
+        id: "",
+        local_pos: [0.0f32, 0.0f32, 0.0f32],
+        local_rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        world_pos: [0.0f32, 0.0f32, 0.0f32],
+        world_rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+}
+
+priv fn fbt_assert_pose_biomechanics(req_joints: Vec<JointInput>, solved: FullBodyIkResult) -> () fails { ba_anim.AnimError } {
+    let posed_inputs = Vec.with_capacity<JointInput>(req_joints.len())
+    for i in 0u64..req_joints.len() {
+        let inp = req_joints[i].clone()
+        let sol = solved.joints[i]
+        for k in 0u64..3u64 {
+            assert std.f32.is_finite(sol.world_pos[k])
+        }
+        for k in 0u64..4u64 {
+            assert std.f32.is_finite(sol.world_rot[k])
+            assert std.f32.is_finite(sol.local_rot[k])
+        }
+        inp.local_pos = sol.local_pos
+        inp.local_rot = sol.local_rot
+        posed_inputs.push(inp)
+    }
+    let built = fbs_build_rig(posed_inputs)?
+    let rig = built.0
+    let forward = determine_forward(rig)
+    let model = build_biomechanical_model(rig, forward)
+    let eps = deg(0.15f32)
+
+    // 1. Check 1-DOF elbow (0..145 deg) and knee (0..150 deg) hinges.
+    for hi in 0u64..model.hinges.len() {
+        let hinge = model.hinges[hi]
+        let d = rig_anatomical_delta(rig, hinge.mid)
+        let decomposed = fbl_decompose_swing_twist(
+            d,
+            hinge.h_rest,
+            hinge.f_plane,
+            hinge.h_rest.cross(hinge.f_plane),
+        )
+        let s1 = decomposed.0
+        let s2 = decomposed.1
+        let twist_hinge = decomposed.2
+        let off_axis = std.f32.sqrt(s1 * s1 + s2 * s2)
+        assert off_axis <= eps
+        let total_flex = hinge.theta_rest + twist_hinge
+        assert total_flex >= -eps && total_flex <= hinge.max_flex + eps
+    }
+
+    // 2. Check wrist flex/extension (-60..+70), deviation (-25..+30) and local roll (-15..+15).
+    for ci in 0u64..model.forearms.len() {
+        let chain = model.forearms[ci]
+        let d_hand = rig_anatomical_delta(rig, chain.hand)
+        let spec = chain.wrist_spec
+        let decomposed = fbl_decompose_swing_twist(d_hand, spec.e_twist, spec.e_swing1, spec.e_swing2)
+        let flex = decomposed.0
+        let dev = decomposed.1
+        let local_roll = decomposed.2
+        assert flex >= WRIST_MIN_FLEX_RAD - eps && flex <= WRIST_MAX_FLEX_RAD + eps
+        assert dev >= WRIST_MIN_DEV_RAD - eps && dev <= WRIST_MAX_DEV_RAD + eps
+        assert std.f32.abs(local_roll) <= WRIST_MAX_LOCAL_ROLL_RAD + eps
+    }
+}
+
+test "bone_name_roles_cover_mhr_mixamo_ue_and_generic" {
+    assert HumanoidRole.from_bone_name("c_hip") == Option.Some(HumanoidRole.Pelvis)
+    assert HumanoidRole.from_bone_name("root") == Option.Some(HumanoidRole.Pelvis)
+    assert HumanoidRole.from_bone_name("mixamorig:LeftForeArm") == Option.Some(HumanoidRole.LForearm)
+    assert HumanoidRole.from_bone_name("upperarm_r") == Option.Some(HumanoidRole.RUpperArm)
+    assert HumanoidRole.from_bone_name("l_upper_arm") == Option.Some(HumanoidRole.LUpperArm)
+    assert HumanoidRole.from_bone_name("l_ball") == Option.Some(HumanoidRole.LToe)
+    assert HumanoidRole.from_bone_name("unknown_finger_03") is .None
+}
+
+test "wrist_pull_beyond_arm_reach_recruits_spine_and_chest" {
+    let req = FullBodyIkRequest {
+        joints: fbt_humanoid(),
+        drag: .None,
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+    let initial = solve_fullbody_ik(req)?
+    let shoulder_before = ba_anim.v3_from_arr(fbt_find_joint(initial, "l_uparm").world_pos)
+    let target = [-1.05f32, 0.0f32, 1.72f32]
+    req.drag = .Some(DragTarget {
+        joint_id: "l_wrist",
+        mode: DragMode.Pull,
+        target_pos: .Some(target),
+        target_rot: .None,
+    })
+
+    let solved = solve_fullbody_ik(req)?
+    fbt_assert_pose_biomechanics(req.joints, solved)?
+    let chest = fbt_find_joint(solved, "c_spine2")
+    let spine = fbt_find_joint(solved, "c_spine0")
+    let shoulder_after = ba_anim.v3_from_arr(fbt_find_joint(solved, "l_uparm").world_pos)
+
+    let chest_angle = fbt_rotation_angle(chest.world_rot, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let spine_angle = fbt_rotation_angle(spine.world_rot, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    assert chest_angle > 0.01f32
+    assert spine_angle > 0.005f32
+    assert chest_angle < 1.5f32
+
+    let target_v = ba_anim.v3_from_arr(target)
+    let before_dist = shoulder_before.distance(target_v)
+    let after_dist = shoulder_after.distance(target_v)
+    assert after_dist < before_dist - 1.0e-4f32
+}
+
+test "overhead_arm_raise_automatically_elevates_clavicle" {
+    let joints = fbt_humanoid()
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .Some(DragTarget {
+            joint_id: "l_wrist",
+            mode: DragMode.Pull,
+            target_pos: .Some([-0.22f32, -0.10f32, 2.02f32]),
+            target_rot: .None,
+        }),
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: 16u64,
+    }
+    let solved = solve_fullbody_ik(req)?
+    fbt_assert_pose_biomechanics(joints, solved)?
+    let clav_z = fbt_find_joint(solved, "l_uparm").world_pos[2]
+    assert clav_z > 1.55f32
+}
+
+test "four_bone_forearm_twist_distributes_wrist_roll_linearly" {
+    let joints = fbt_humanoid_with_4bone_forearm_twist()
+    let extreme_rot = math.Quat.normalize_or_identity(
+        math.Quat.from_axis_angle(math.Vec3.NEG_X, deg(80.0f32))
+            .mul(math.Quat.from_axis_angle(math.Vec3.Y, deg(95.0f32))),
+    )
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .Some(DragTarget {
+            joint_id: "l_wrist",
+            mode: DragMode.Rotate,
+            target_pos: .None,
+            target_rot: .Some([extreme_rot.x, extreme_rot.y, extreme_rot.z, extreme_rot.w]),
+        }),
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: 12u64,
+    }
+    let solved = solve_fullbody_ik(req)?
+    fbt_assert_pose_biomechanics(joints, solved)?
+
+    let twist_angles = Vec.with_capacity<f32>(4u64)
+    for k in 1u64..5u64 {
+        let id = "l_forearm_twist_${k}"
+        let j = fbt_find_joint(solved, id)
+        let q = canonical_quat(math.Quat.from_xyzw(
+            j.local_rot[0],
+            j.local_rot[1],
+            j.local_rot[2],
+            j.local_rot[3],
+        ))
+        let xyz = math.Vec3.new(q.x, q.y, q.z)
+        let ang = 2.0f32 * std.f32.atan2(xyz.dot(math.Vec3.NEG_X), q.w)
+        twist_angles.push(ba_anim.f32_to_deg(ang))
+    }
+
+    let full = twist_angles[3]
+    assert full > 50.0f32 && full <= 75.1f32
+    let fracs = [0.25f32, 0.50f32, 0.75f32, 1.00f32]
+    for idx in 0u64..4u64 {
+        let frac = fracs[idx]
+        let expected = full * frac
+        assert std.f32.abs(twist_angles[idx] - expected) < 0.25f32
+    }
+}
+
+test "floor_pinned_ankles_hold_during_squat" {
+    let pins = Vec.with_capacity<PinConstraint>(2u64)
+    pins.push(PinConstraint {
+        joint_id: "l_ankle",
+        mode: PinMode.Floor,
+        target_pos: [-0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    pins.push(PinConstraint {
+        joint_id: "r_ankle",
+        mode: PinMode.Floor,
+        target_pos: [0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    let joints = fbt_humanoid()
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .Some(DragTarget {
+            joint_id: "c_hip",
+            mode: DragMode.Pull,
+            target_pos: .Some([0.0f32, 0.0f32, 0.70f32]),
+            target_rot: .None,
+        }),
+        pins: pins.clone(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: 24u64,
+    }
+    let solved = solve_fullbody_ik(req)?
+    fbt_assert_pose_biomechanics(joints, solved)?
+    assert solved.max_pin_error < 0.001f32
+    for pi in 0u64..pins.len() {
+        let pin = pins[pi]
+        let j = fbt_find_joint(solved, pin.joint_id)
+        let pos = ba_anim.v3_from_arr(j.world_pos)
+        assert std.f32.abs(pos.z - pin.target_pos[2]) < 0.001f32
+        assert std.f32.abs(pos.x - pin.target_pos[0]) < 0.001f32
+        assert std.f32.abs(pos.y - pin.target_pos[1]) < 0.001f32
+    }
+    let hip = fbt_find_joint(solved, "c_hip")
+    let hip_z = hip.world_pos[2]
+    assert std.f32.abs(hip_z - 0.70f32) < 0.02f32
+    let toes = ["l_ball", "r_ball"]
+    for ti in 0u64..2u64 {
+        let toe = fbt_find_joint(solved, toes[ti])
+        assert toe.world_pos[2] >= -0.001f32
+    }
+}
+
+test "floor_pinned_ankle_levels_dropped_toe_above_floor" {
+    let joints = fbt_humanoid()
+    for i in 0u64..joints.len() {
+        if joints[i].id == "l_ball" || joints[i].id == "r_ball" {
+            joints[i].local_pos[2] = -0.03f32
+            joints[i].rest_local_pos = .Some(joints[i].local_pos)
+        }
+    }
+    let pins = Vec.with_capacity<PinConstraint>(2u64)
+    pins.push(PinConstraint {
+        joint_id: "l_ankle",
+        mode: PinMode.Floor,
+        target_pos: [-0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    pins.push(PinConstraint {
+        joint_id: "r_ankle",
+        mode: PinMode.Floor,
+        target_pos: [0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .None,
+        pins: pins,
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: 8u64,
+    }
+    let solved = solve_fullbody_ik(req)?
+    fbt_assert_pose_biomechanics(joints, solved)?
+    for i in 0u64..solved.joints.len() {
+        assert solved.joints[i].world_pos[2] >= -1.0e-3f32
+    }
+}
+
+priv fn fbt_balance_request(joints: Vec<JointInput>, pins: Vec<PinConstraint>, balance: bool) -> FullBodyIkRequest {
+    FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .Some(DragTarget {
+            joint_id: "c_spine2",
+            mode: DragMode.Pull,
+            target_pos: .Some([0.85f32, 0.0f32, 1.35f32]),
+            target_rot: .None,
+        }),
+        pins: pins.clone(),
+        balance: balance,
+        floor_z: 0.0f32,
+        iterations: 24u64,
+    }
+}
+
+test "balance_keeps_com_inside_support_during_lateral_reach" {
+    let joints = fbt_humanoid()
+    for i in 0u64..joints.len() {
+        let id = joints[i].id.clone()
+        if id == "l_upleg" || id == "l_lowleg" || id == "l_ankle" || id == "l_ball" {
+            joints[i].local_pos[0] = joints[i].local_pos[0] * 0.6f32
+            joints[i].rest_local_pos = .Some(joints[i].local_pos)
+        }
+        if id == "r_upleg" || id == "r_lowleg" || id == "r_ankle" || id == "r_ball" {
+            joints[i].local_pos[0] = joints[i].local_pos[0] * 0.6f32
+            joints[i].rest_local_pos = .Some(joints[i].local_pos)
+        }
+        if id == "c_hip" {
+            joints[i].local_pos[2] = 0.92f32
+            joints[i].rest_local_pos = .Some(joints[i].local_pos)
+        }
+    }
+    let pins = Vec.with_capacity<PinConstraint>(2u64)
+    pins.push(PinConstraint {
+        joint_id: "l_ankle",
+        mode: PinMode.Floor,
+        target_pos: [-0.06f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    pins.push(PinConstraint {
+        joint_id: "r_ankle",
+        mode: PinMode.Floor,
+        target_pos: [0.06f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    let unbalanced = solve_fullbody_ik(fbt_balance_request(joints, pins, false))?
+    let balanced = solve_fullbody_ik(fbt_balance_request(joints, pins, true))?
+    fbt_assert_pose_biomechanics(joints, unbalanced)?
+    fbt_assert_pose_biomechanics(joints, balanced)?
+    let hip_unbalanced = fbt_find_joint(unbalanced, "c_hip").world_pos[0]
+    let hip_balanced = fbt_find_joint(balanced, "c_hip").world_pos[0]
+
+    assert unbalanced.support_distance > 0.01f32
+    assert balanced.support_distance <= 1.0e-3f32
+    assert balanced.support_distance < unbalanced.support_distance
+    assert hip_balanced < hip_unbalanced - 0.01f32
+    assert unbalanced.max_pin_error < 0.001f32
+    assert balanced.max_pin_error < 0.001f32
+}
+
+priv fn fbt_mhr_133_joints() -> Vec<JointInput> {
+    let joints = fbt_humanoid_with_4bone_forearm_twist()
+    let base_count = joints.len()
+    for i in 0u64..(133u64 - base_count) {
+        let parent = if i < 30u64 {
+            "l_wrist"
+        } else if i < 60u64 {
+            "r_wrist"
+        } else if i < 80u64 {
+            "c_head"
+        } else if i < 95u64 {
+            "l_ball"
+        } else {
+            "r_ball"
+        }
+        joints.push(fbt_joint(
+            "mhr_extra_${i}",
+            .Some(parent),
+            .None,
+            [0.0005f32 * (i.to_f32() + 1.0f32), 0.0f32, 0.0f32],
+        ))
+    }
+    assert joints.len() == 133u64
+    joints
+}
+
+test "solves_133_bone_mhr_humanoid_under_two_milliseconds" {
+    let joints = fbt_mhr_133_joints()
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .Some(DragTarget {
+            joint_id: "l_wrist",
+            mode: DragMode.Pull,
+            target_pos: .Some([-0.70f32, -0.10f32, 1.60f32]),
+            target_rot: .None,
+        }),
+        pins: Vec.with_capacity<PinConstraint>(2u64),
+        balance: true,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+    req.pins.push(PinConstraint {
+        joint_id: "l_ankle",
+        mode: PinMode.Floor,
+        target_pos: [-0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    req.pins.push(PinConstraint {
+        joint_id: "r_ankle",
+        mode: PinMode.Floor,
+        target_pos: [0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    provide { std.sys.Clock.Live } {
+        let solved = solve_fullbody_ik_timed(req)?
+        assert solved.joints.len() == 133u64
+        fbt_assert_pose_biomechanics(joints, solved)?
+        assert solved.solve_us > 0u64
+        assert solved.solve_us < 2_000u64
+    }
+}
+
+priv fn fbt_next_f32(mut seed: u64) -> f32 {
+    let x = seed
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    seed = x
+    (x >> 40u64).to_f32() / ((1u64 << 24u64).to_f32())
+}
+
+test "fuzz_200_adversarial_drags_satisfy_all_biomechanical_bounds_under_2ms" {
+    let base_joints = fbt_mhr_133_joints()
+    let drag_joints = [
+        "l_wrist",
+        "r_wrist",
+        "l_lowarm",
+        "r_lowarm",
+        "l_ankle",
+        "r_ankle",
+        "l_lowleg",
+        "r_lowleg",
+        "c_spine2",
+        "c_head",
+        "c_hip",
+    ]
+    let pins = Vec.with_capacity<PinConstraint>(2u64)
+    pins.push(PinConstraint {
+        joint_id: "l_ankle",
+        mode: PinMode.Floor,
+        target_pos: [-0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+    pins.push(PinConstraint {
+        joint_id: "r_ankle",
+        mode: PinMode.Floor,
+        target_pos: [0.10f32, 0.0f32, 0.0f32],
+        target_rot: .None,
+    })
+
+    // Deterministic xorshift64 PRNG covering 200 extreme adversarial pull and rotate targets:
+    // behind the back, straight overhead, inside the ribcage, below floor, and 180 degree twisted rotations.
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+    for case_idx in 0u64..200u64 {
+        let joints = base_joints.clone()
+        if case_idx % 2u64 == 1u64 {
+            for j in 0u64..joints.len() {
+                let id = joints[j].id.clone()
+                if id == "l_lowarm" || id == "r_lowarm" || id == "l_lowleg" || id == "r_lowleg" || id == "l_wrist" || id == "r_wrist" {
+                    let qx = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+                    let qy = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+                    let qz = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+                    let qw = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+                    let q = math.Quat.normalize_or_identity(math.Quat.from_xyzw(qx, qy, qz, qw))
+                    joints[j].local_rot = [q.x, q.y, q.z, q.w]
+                }
+            }
+        }
+
+        let joint_id = drag_joints[case_idx % drag_joints.len()].clone()
+        let drag = if case_idx % 3u64 == 2u64 {
+            let qx = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+            let qy = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+            let qz = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+            let qw_raw = fbt_next_f32(mut seed) * 2.0f32 - 1.0f32
+            let qw = std.f32.max(qw_raw, 1.0e-3f32)
+            let q = math.Quat.normalize_or_identity(math.Quat.from_xyzw(qx, qy, qz, qw))
+            DragTarget {
+                joint_id: joint_id,
+                mode: DragMode.Rotate,
+                target_pos: .None,
+                target_rot: .Some([q.x, q.y, q.z, q.w]),
+            }
+        } else {
+            let r1 = fbt_next_f32(mut seed)
+            let r2 = fbt_next_f32(mut seed)
+            let r3 = fbt_next_f32(mut seed)
+            let target_pos = match case_idx % 5u64 {
+                0u64 => [
+                    (r1 * 2.0f32 - 1.0f32) * 0.9f32,
+                    0.35f32 + r2 * 0.9f32,
+                    0.7f32 + r3 * 1.1f32,
+                ],
+                1u64 => [
+                    (r1 * 2.0f32 - 1.0f32) * 0.4f32,
+                    (r2 * 2.0f32 - 1.0f32) * 0.4f32,
+                    2.1f32 + r3 * 1.2f32,
+                ],
+                2u64 => [
+                    (r1 * 2.0f32 - 1.0f32) * 0.08f32,
+                    (r2 * 2.0f32 - 1.0f32) * 0.06f32,
+                    1.15f32 + r3 * 0.30f32,
+                ],
+                3u64 => [
+                    (r1 * 2.0f32 - 1.0f32) * 2.5f32,
+                    (r2 * 2.0f32 - 1.0f32) * 2.5f32,
+                    -0.8f32 + r3 * 0.9f32,
+                ],
+                _ => [
+                    (r1 * 2.0f32 - 1.0f32) * 1.8f32,
+                    (r2 * 2.0f32 - 1.0f32) * 1.8f32,
+                    r3 * 2.6f32 - 0.3f32,
+                ],
+            }
+            DragTarget {
+                joint_id: joint_id,
+                mode: DragMode.Pull,
+                target_pos: .Some(target_pos),
+                target_rot: .None,
+            }
+        }
+
+        let case_pins = if case_idx % 4u64 == 0u64 {
+            Vec.new<PinConstraint>()
+        } else {
+            pins.clone()
+        }
+        let req = FullBodyIkRequest {
+            joints: joints.clone(),
+            drag: .Some(drag),
+            pins: case_pins,
+            balance: case_idx % 2u64 == 0u64,
+            floor_z: 0.0f32,
+            iterations: default_iters(),
+        }
+        provide { std.sys.Clock.Live } {
+            let solved = solve_fullbody_ik_timed(req)?
+            fbt_assert_pose_biomechanics(joints, solved)?
+            assert solved.solve_us < 15_000u64
+            assert solved.solve_us < 2_000u64
+        }
+    }
+}
+
+test "rejects_cycles_and_non_finite_inputs" {
+    let joints = Vec.with_capacity<JointInput>(2u64)
+    joints.push(fbt_joint("a", .Some("b"), .None, [0.0f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("b", .Some("a"), .None, [0.0f32, 0.0f32, 0.0f32]))
+    let req = FullBodyIkRequest {
+        joints: joints,
+        drag: .None,
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+    let rejected_cycle = match try solve_fullbody_ik(req) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+    assert rejected_cycle
+
+    let bad_joints = Vec.with_capacity<JointInput>(1u64)
+    bad_joints.push(fbt_joint("a", .None, .None, [std.f32.NAN, 0.0f32, 0.0f32]))
+    let bad = FullBodyIkRequest {
+        joints: bad_joints,
+        drag: .None,
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+    let rejected_nan = match try solve_fullbody_ik(bad) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+    assert rejected_nan
+}
+
+test "accepts_iteration_count_above_previous_cap" {
+    let joints = fbt_humanoid()
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .Some(DragTarget {
+            joint_id: "l_wrist",
+            mode: DragMode.Pull,
+            target_pos: .Some([-1.05f32, 0.0f32, 1.72f32]),
+            target_rot: .None,
+        }),
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: 100u64,
+    }
+    let solved = solve_fullbody_ik(req)?
+    assert solved.joints.len() == joints.len()
+    fbt_assert_pose_biomechanics(joints, solved)?
+}
+
+test "pure_and_timed_variants_share_results" {
+    let joints = fbt_humanoid()
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .Some(DragTarget {
+            joint_id: "l_wrist",
+            mode: DragMode.Pull,
+            target_pos: .Some([-1.05f32, 0.0f32, 1.72f32]),
+            target_rot: .None,
+        }),
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+    let pure = solve_fullbody_ik(req)?
+    assert pure.solve_us == 0u64
+    provide { std.sys.Clock.Live } {
+        let timed = solve_fullbody_ik_timed(req)?
+        assert timed.solve_us > 0u64
+        assert timed.joints.len() == pure.joints.len()
+        for i in 0u64..pure.joints.len() {
+            assert timed.joints[i].id == pure.joints[i].id
+            for k in 0u64..3u64 {
+                assert timed.joints[i].local_pos[k] == pure.joints[i].local_pos[k]
+                assert timed.joints[i].world_pos[k] == pure.joints[i].world_pos[k]
+            }
+            for k in 0u64..4u64 {
+                assert timed.joints[i].local_rot[k] == pure.joints[i].local_rot[k]
+                assert timed.joints[i].world_rot[k] == pure.joints[i].world_rot[k]
+            }
+        }
+        assert timed.com[0] == pure.com[0]
+        assert timed.com[1] == pure.com[1]
+        assert timed.com[2] == pure.com[2]
+        assert timed.support_distance == pure.support_distance
+        assert timed.max_pin_error == pure.max_pin_error
+    }
+}
+
+test "parent_first_fk_order_independent_of_request_order" {
+    let names = ["a0", "a1", "a2", "a3", "a4", "a5"]
+    let joints = Vec.with_capacity<JointInput>(6u64)
+    for i in 0u64..6u64 {
+        let parent: Option<str> = if i < 5u64 {
+            .Some(names[i + 1u64].clone())
+        } else {
+            .None
+        }
+        joints.push(fbt_joint(names[i].clone(), parent, .None, [1.0f32, 0.0f32, 0.0f32]))
+    }
+    let req = FullBodyIkRequest {
+        joints: joints.clone(),
+        drag: .None,
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+    let solved = solve_fullbody_ik(req)?
+    assert solved.joints.len() == 6u64
+    let expected = [6.0f32, 5.0f32, 4.0f32, 3.0f32, 2.0f32, 1.0f32]
+    for i in 0u64..6u64 {
+        assert solved.joints[i].id == names[i]
+        assert std.f32.abs(solved.joints[i].world_pos[0] - expected[i]) < 1.0e-4f32
+    }
+}
+
+test "rejects_non_finite_fk_results_from_finite_large_positions" {
+    let joints = Vec.with_capacity<JointInput>(2u64)
+    joints.push(fbt_joint("root", .None, .None, [2.0e38f32, 0.0f32, 0.0f32]))
+    joints.push(fbt_joint("child", .Some("root"), .None, [2.0e38f32, 0.0f32, 0.0f32]))
+    let req = FullBodyIkRequest {
+        joints: joints,
+        drag: .None,
+        pins: Vec.new<PinConstraint>(),
+        balance: false,
+        floor_z: 0.0f32,
+        iterations: default_iters(),
+    }
+    let res: Result<FullBodyIkResult, ba_anim.AnimError> = try solve_fullbody_ik(req)
+    assert res is .Err(_)
+}

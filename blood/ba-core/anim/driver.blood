@@ -1,0 +1,4634 @@
+/// Compiled Blender 5.3 driver expression engine (zero Python runtime).
+///
+/// Drivers are read from the owning ID's AnimData, compiled once into flat
+/// bytecode via CompiledExpr, and evaluated without executing arbitrary Python
+/// code. Expressions that genuinely require Python record a warning and fall
+/// back to the stored curval.
+namespace ba_core.anim
+
+priv const adr_FCURVE_MUTED: i64 = 16i64
+priv const adr_FCURVE_MOD_OFF: i64 = 64i64
+priv const adr_FCURVE_DISABLED: i64 = 1024i64
+priv const adr_FCURVE_INT_VALUES: i64 = 2048i64
+
+priv const adr_DRIVER_FLAG_USE_SELF: i64 = 64i64
+
+priv const adr_FMODIFIER_TYPE_GENERATOR: i64 = 1i64
+priv const adr_FMODIFIER_TYPE_FN_GENERATOR: i64 = 2i64
+priv const adr_FMODIFIER_TYPE_ENVELOPE: i64 = 3i64
+priv const adr_FMODIFIER_TYPE_CYCLES: i64 = 4i64
+priv const adr_FMODIFIER_TYPE_NOISE: i64 = 5i64
+priv const adr_FMODIFIER_TYPE_LIMITS: i64 = 8i64
+priv const adr_FMODIFIER_TYPE_STEPPED: i64 = 9i64
+
+priv const adr_FMODIFIER_FLAG_DISABLED: i64 = 1i64
+priv const adr_FMODIFIER_FLAG_MUTED: i64 = 8i64
+priv const adr_FMODIFIER_FLAG_RANGERESTRICT: i64 = 16i64
+priv const adr_FMODIFIER_FLAG_USEINFLUENCE: i64 = 32i64
+priv const adr_FCM_GENERATOR_ADDITIVE: i64 = 1i64
+priv const adr_FCM_LIMIT_XMIN: i64 = 1i64
+priv const adr_FCM_LIMIT_XMAX: i64 = 2i64
+priv const adr_FCM_LIMIT_YMIN: i64 = 4i64
+priv const adr_FCM_LIMIT_YMAX: i64 = 8i64
+priv const adr_FCM_STEPPED_NO_BEFORE: i64 = 1i64
+priv const adr_FCM_STEPPED_NO_AFTER: i64 = 2i64
+
+priv const adr_CONSTRAINT_OFF: i64 = 512i64
+priv const adr_KEYBLOCK_MUTE: i64 = 1i64
+priv const adr_MODIFIER_MODE_REALTIME: i64 = 1i64
+priv const adr_MODIFIER_MODE_RENDER: i64 = 2i64
+priv const adr_MODIFIER_MODE_EDITMODE: i64 = 4i64
+priv const adr_OB_HIDE_VIEWPORT: i64 = 1i64
+priv const adr_OB_HIDE_RENDER: i64 = 4i64
+priv const adr_VIEW_LAYER_RENDER: i64 = 1i64
+
+priv const adr_IDP_INT: i32 = 1i32
+priv const adr_IDP_FLOAT: i32 = 2i32
+priv const adr_IDP_ARRAY: i32 = 5i32
+priv const adr_IDP_GROUP: i32 = 6i32
+priv const adr_IDP_DOUBLE: i32 = 8i32
+priv const adr_IDP_IDPARRAY: i32 = 9i32
+priv const adr_IDP_BOOLEAN: i32 = 10i32
+
+priv const adr_DTAR_OPTION_USE_FALLBACK: i64 = 1i64
+
+@derive(Copy, Eq, Show)
+priv enum adr_Bad {
+    Fail
+}
+
+@derive(Eq, Hash, Show)
+priv struct adr_Property {
+    bone: str = ""
+    key: str = ""
+}
+
+@derive(Eq, Hash, Show)
+priv struct adr_PoseKey {
+    owner: ba_core.U64Pair = ba_core.U64Pair { a: 0u64, b: 0u64 }
+    property: adr_Property = adr_Property {}
+}
+
+pub struct DriverGuard {
+    pub path: str = ""
+    pub index: i32 = 0i32
+    pub read: f32 = 0.0f32
+}
+
+/// One resolved driver variable target record.
+pub struct DriverTarget {
+    pub id: u64 = 0u64
+    pub id_type: i64 = 0i64
+    pub name: str = ""
+    pub rna_path: str = ""
+    pub fallback_value: f32 = 0.0f32
+    pub options: i64 = 0i64
+    pub flag: i64 = 0i64
+    pub rotation_mode: i64 = 0i64
+    pub trans_chan: i64 = 0i64
+    pub pchan_name: str = ""
+    pub context_property: i64 = 0i64
+    pub transform_space: i64 = 0i64
+}
+
+/// One parsed driver variable record.
+pub struct DriverVar {
+    pub name: str = ""
+    pub var_type: i64 = 0i64
+    pub targets: Vec<DriverTarget> = []
+}
+
+pub fn DriverTarget.read(value: ba_blend.Value) -> DriverTarget {
+    return DriverTarget {
+        id: value.ptr("id")
+        id_type: value.int("idtype")
+        name: value.string("name")
+        rna_path: adr_path_string(value)
+        fallback_value: value.float("fallback_value")
+        options: value.int("options")
+        flag: value.int("flag")
+        rotation_mode: value.int("rotation_mode")
+        trans_chan: value.int("transChan")
+        pchan_name: value.string("pchan_name")
+        context_property: value.int("context_property")
+        transform_space: value.int("transform_space")
+    }
+}
+
+pub fn DriverVar.read(value: ba_blend.Value) -> DriverVar {
+    let targets = Vec.new<DriverTarget>()
+    if value.field("targets") is .Some(arr) {
+        let n = arr.count
+        let i = 0u64
+        while i < n {
+            if arr.at(i) is .Some(t) {
+                targets.push(DriverTarget.read(t))
+            }
+            i += 1u64
+        }
+    }
+    return DriverVar {
+        name: value.string("name")
+        var_type: value.int("type")
+        targets: targets
+    }
+}
+
+/// All driver channels owned by one ID. Construction compiles and validates
+/// every expression once into flat bytecode; evaluation writes the resulting
+/// channel values with zero re-parsing.
+pub struct Drivers {
+    pub drivers: Vec<Driver> = []
+    pub twists: Vec<Twist> = []
+    pub guards: Vec<DriverGuard> = []
+    pub warnings: Vec<str> = []
+}
+
+pub struct Twist {
+    pub channel: u64 = 0u64
+    pub variable: u64 = 0u64
+    pub bone: str = ""
+    pub axis: u64 = 0u64
+    pub constrained_space: bool = false
+}
+
+pub struct Driver {
+    pub path: str = ""
+    pub index: i32 = 0i32
+    pub remap: Option<ba_blend.FCurve> = .None
+    pub modifiers: Option<DriverModifiers> = .None
+    pub kind: DriverKind = .Average
+    pub vars: Vec<f64> = []
+    pub self_vals: Vec<f64> = []
+    pub expr: Option<CompiledExpr> = .None
+}
+
+@derive(Copy, Show)
+pub enum DriverKind {
+    Average
+    Python
+    Sum
+    Min
+    Max
+    Stored(f32)
+}
+
+@derive(Copy, Show)
+pub struct EnvelopePoint {
+    pub min: f32 = 0.0f32
+    pub max: f32 = 0.0f32
+    pub time: f32 = 0.0f32
+}
+
+pub enum DriverModKind {
+    Generator {
+        mode: i64
+        poly_order: u64
+        coefficients: Vec<f32>
+        additive: bool
+    }
+    FnGenerator {
+        fn_type: i64
+        amplitude: f32
+        phase_multiplier: f32
+        phase_offset: f32
+        value_offset: f32
+        additive: bool
+    }
+    Envelope {
+        points: Vec<EnvelopePoint>
+        midval: f32
+        min: f32
+        max: f32
+    }
+    Cycles {
+        before_mode: i64
+        after_mode: i64
+        before_cycles: i32
+        after_cycles: i32
+    }
+    Noise {
+        modern: Noise
+        legacy: bool
+    }
+    Limits {
+        flag: i64
+        xmin: f32
+        xmax: f32
+        ymin: f32
+        ymax: f32
+    }
+    Stepped {
+        step_size: f32
+        offset: f32
+        start_frame: f32
+        end_frame: f32
+        flag: i64
+    }
+}
+
+pub struct DriverMod {
+    pub flag: i64 = 0i64
+    pub influence: f32 = 0.0f32
+    pub sfra: f32 = 0.0f32
+    pub efra: f32 = 0.0f32
+    pub blendin: f32 = 0.0f32
+    pub blendout: f32 = 0.0f32
+    pub kind: DriverModKind = .Stepped { step_size: 0.0f32, offset: 0.0f32, start_frame: 0.0f32, end_frame: 0.0f32, flag: 0i64 }
+}
+
+/// Blender 5.3 F-Curve modifier stack for a driver curve.
+pub struct DriverModifiers {
+    pub stack: Vec<DriverMod> = []
+    pub integer: bool = false
+}
+
+@derive(Eq, Show)
+pub enum PathSegment {
+    Key(str)
+    Index(i64)
+    Member(str)
+}
+
+@derive(Copy, Show)
+pub enum PropValue {
+    Number(f64)
+    NonNumeric
+}
+
+priv struct adr_ActionCurves {
+    animated: Map<adr_Property, Vec<str>> = Map.new<adr_Property, Vec<str>>()
+    unsupported: Set<adr_Property> = Set.new<adr_Property>()
+}
+
+priv struct adr_PoseProperties {
+    groups: Map<str, u64> = Map.new<str, u64>()
+    actions: Vec<ba_core.U64Pair> = []
+    unsupported: Set<adr_Property> = Set.new<adr_Property>()
+}
+
+priv struct adr_Budget {
+    poses: Map<ba_core.U64Pair, Option<adr_PoseProperties>> = Map.new<ba_core.U64Pair, Option<adr_PoseProperties>>()
+    actions: Map<ba_core.U64Pair, adr_ActionCurves> = Map.new<ba_core.U64Pair, adr_ActionCurves>()
+    guarded: Set<adr_PoseKey> = Set.new<adr_PoseKey>()
+}
+
+priv fn adr_try_i32(v: i64) -> Option<i32> {
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn adr_i32_or(v: i64, def: i32) -> i32 {
+    match adr_try_i32(v) {
+        .Some(x) => return x
+        .None => return def
+    }
+}
+
+priv fn adr_try_u64_i64(v: i64) -> Option<u64> {
+    if v < 0i64 {
+        return .None
+    }
+    .Some(v.to_u64())
+}
+
+priv fn adr_try_i16(v: i64) -> Option<i16> {
+    if v < -32768i64 || v > 32767i64 {
+        return .None
+    }
+    .Some(v.to_i16())
+}
+
+priv fn adr_partial_cmp_f32(a: f32, b: f32) -> Option<Ordering> {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return .None
+    }
+    if a < b {
+        return .Some(Ordering.Less)
+    }
+    if a > b {
+        return .Some(Ordering.Greater)
+    }
+    return .Some(Ordering.Equal)
+}
+
+priv fn adr_path_string(value: ba_blend.Value) -> str {
+    if value.field("rna_path") is .Some(_) {
+        return value.string("rna_path")
+    }
+    if value.field("rna_path_ptr") is .Some(_) {
+        return value.string("rna_path_ptr")
+    }
+    return ""
+}
+
+priv fn adr_file_key(value: ba_blend.Value) -> ba_core.U64Pair {
+    return ba_core.U64Pair { a: value.file.bytes.len(), b: value.old }
+}
+
+priv fn adr_field_at(value: ba_blend.Value, field_name: str, index: u64) -> Option<ba_blend.Value> from { value } {
+    let .Some(f) = value.field(field_name) else {
+        return .None
+    }
+    if f.count == 0u64 || index >= f.count {
+        return .None
+    }
+    let size = f.data.len() / f.count
+    let .Some(start) = ba_blend.bl_checked_mul(size, index) else {
+        return .None
+    }
+    let .Some(offset) = ba_blend.bl_checked_add(f.offset, start) else {
+        return .None
+    }
+    let .Some(end) = ba_blend.bl_checked_add(start, size) else {
+        return .None
+    }
+    if end > f.data.len() {
+        return .None
+    }
+    let data = f.data[start..end]
+    return .Some(ba_blend.Value {
+        file: f.file
+        old: f.old
+        start: f.start
+        offset: offset
+        data: data
+        ty: f.ty
+        count: 1u64
+        pointer: f.pointer
+    })
+}
+
+priv fn adr_targets_at(variable: ba_blend.Value, index: u64) -> Option<ba_blend.Value> from { variable } {
+    return adr_field_at(variable, "targets", index)
+}
+
+priv fn adr_values_new() -> Values {
+    return Values.new()
+}
+
+priv fn adr_values_get(values: Values, path: str, index: i32) -> Option<f32> {
+    let key = ChannelKey.new(path, index.to_u32())
+    return match values.get_view(key) {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+priv fn adr_values_insert(mut values: Values, path: str, index: i32, value: f32) {
+    let key = ChannelKey.new(path, index.to_u32())
+    values.insert(move key, value)
+}
+
+/// Read the drivers from id's AnimData. Muted or disabled driver curves are
+/// skipped as Blender does.
+pub fn Drivers.read(id: ba_blend.Value) -> Result<Drivers, ba_core.Error> needs { ba_core.CoreOs } {
+    let visited = Set.new<u64>()
+    return adr_drivers_read_inner(id, .None, mut visited)
+}
+
+/// Read the drivers from id's AnimData, evaluating property, transform,
+/// distance, rotation-difference and context variables at frame.
+pub fn Drivers.read_at(id: ba_blend.Value, frame: f32) -> Result<Drivers, ba_core.Error> needs { ba_core.CoreOs } {
+    let visited = Set.new<u64>()
+    return adr_drivers_read_inner(id, .Some(frame), mut visited)
+}
+
+/// Warnings recorded for expressions that fell back to stored curval
+/// because they require the Python runtime.
+pub fn Drivers.warnings(d: Drivers) -> [str] from { d } {
+    return d.warnings.view_of()
+}
+
+/// Yield the (rna_path, array_index) pair of every active driver channel.
+pub fn Drivers.driven_channels(d: Drivers) -> Vec<(str, i32)> {
+    let out = Vec.with_capacity<(str, i32)>(d.drivers.len())
+    let i = 0u64
+    while i < d.drivers.len() {
+        out.push((d.drivers[i].path.clone(), d.drivers[i].index))
+        i += 1u64
+    }
+    return out
+}
+
+priv fn adr_drivers_read_inner(
+    owner: ba_blend.Value,
+    frame: Option<f32>,
+    mut visited: Set<u64>,
+) -> Result<Drivers, ba_core.Error> needs { ba_core.CoreOs } {
+    let .Some(adt) = owner.follow("adt") else {
+        return .Ok(Drivers { drivers: [], twists: [], guards: [], warnings: [] })
+    }
+    let inserted_owner = frame is .Some(_) && visited.insert(owner.old)
+    let result = adr_drivers_read_inner_body(owner, adt, frame, mut visited)
+    if inserted_owner {
+        let _ = visited.remove(owner.old)
+    }
+    return result
+}
+
+priv fn adr_drivers_read_inner_body(
+    owner: ba_blend.Value,
+    adt: ba_blend.Value,
+    frame: Option<f32>,
+    mut visited: Set<u64>,
+) -> Result<Drivers, ba_core.Error> needs { ba_core.CoreOs } {
+    let curves = adr_list_values(adt, "drivers")?
+    let drivers = Vec.new<Driver>()
+    let twists = Vec.new<Twist>()
+    let guards = Vec.new<DriverGuard>()
+    let warnings = Vec.new<str>()
+    let budget = adr_Budget {}
+    let ci = 0u64
+    while ci < curves.len() {
+        let curve = curves[ci]
+        ci += 1u64
+        let flags = curve.int("flag")
+        if flags & (adr_FCURVE_MUTED | adr_FCURVE_DISABLED) != 0i64 {
+            continue
+        }
+        let .Some(driver) = curve.follow("driver") else {
+            return .Err(ba_core.err("driver FCurve is missing its ChannelDriver"))
+        }
+        if driver.ty != "ChannelDriver" {
+            return ba_core.bail("driver FCurve references an invalid ChannelDriver")
+        }
+        let path = adr_path_string(curve)
+        if path.is_empty() {
+            continue
+        }
+        let variables = adr_list_values(driver, "variables")?
+        let names = Vec.with_capacity<str>(variables.len() + 1u64)
+        names.push("frame")
+        let vars = Vec.with_capacity<f64>(variables.len())
+        let vi = 0u64
+        while vi < variables.len() {
+            let variable = variables[vi]
+            vi += 1u64
+            names.push(variable.string("name"))
+            if variable.int("type") == 3i64 {
+                if adr_targets_at(variable, 0u64) is .Some(target) {
+                    if target.ptr("id") == owner.old
+                        && (target.int("flag") & 4i64) != 0i64
+                        && target.int("rotation_mode") >= 8i64
+                        && target.int("rotation_mode") <= 10i64
+                        && target.int("transChan") == target.int("rotation_mode") - 5i64
+                        && !target.string("pchan_name").is_empty()
+                    {
+                        twists.push(Twist {
+                            channel: drivers.len()
+                            variable: vars.len()
+                            bone: target.string("pchan_name")
+                            axis: (target.int("rotation_mode") - 8i64).to_u64()
+                            constrained_space: (target.int("flag") & 8i64) != 0i64
+                        })
+                    }
+                }
+            }
+            let animated = Vec.new<str>()
+            let indexed_guard: Option<(str, i32)> = .None
+            let value = adr_read_variable(
+                variable,
+                owner,
+                frame,
+                mut budget,
+                mut animated,
+                mut indexed_guard,
+                mut visited,
+            )?
+            let ai = 0u64
+            while ai < animated.len() {
+                guards.push(DriverGuard {
+                    path: animated[ai].clone()
+                    index: 0i32
+                    read: value.to_f32()
+                })
+                ai += 1u64
+            }
+            match indexed_guard {
+                .Some(gkey) => {
+                    let gp = gkey.0
+                    let gi = gkey.1
+                    guards.push(DriverGuard {
+                        path: gp
+                        index: gi
+                        read: value.to_f32()
+                    })
+                }
+                .None => {}
+            }
+            vars.push(value)
+        }
+        let kind = match adr_i32_or(driver.int("type"), -1i32) {
+            0i32 => DriverKind.Average
+            1i32 => DriverKind.Python
+            2i32 => DriverKind.Sum
+            3i32 => DriverKind.Min
+            4i32 => DriverKind.Max
+            _ => DriverKind.Stored(driver.float("curval"))
+        }
+        let use_self = (driver.int("flag") & adr_DRIVER_FLAG_USE_SELF) != 0i64
+        let self_vals = Vec.new<f64>()
+        let expression: Option<CompiledExpr> = .None
+        if kind is .Python {
+            let text = driver.string("expression")
+            if !text.is_empty() {
+                if text.len() > MAX_EXPRESSION_BYTES {
+                    return ba_core.bail("driver expression exceeds the supported length")
+                }
+                match CompiledExpr.compile_with_self(text, names, use_self) {
+                    .Ok(compiled) => {
+                        if use_self && compiled.self_paths().len() > 0u64 {
+                            let prefix = adr_self_owner_prefix(path)
+                            let paths_copy = Vec.new<str>()
+                            let pi = 0u64
+                            while pi < compiled.self_paths().len() {
+                                paths_copy.push(compiled.self_paths()[pi].clone())
+                                pi += 1u64
+                            }
+                            let si = 0u64
+                            while si < paths_copy.len() {
+                                let full = adr_join_self_path(prefix, paths_copy[si])
+                                self_vals.push(adr_resolve_self_prop(
+                                    owner,
+                                    full,
+                                    frame,
+                                    mut budget,
+                                    mut visited,
+                                ))
+                                si += 1u64
+                            }
+                        }
+                        expression = .Some(compiled)
+                    }
+                    .Err(e) => {
+                        match e {
+                            .RequiresPython(reason) => {
+                                warnings.push("driver on '${path}' requires Python (${reason}); using stored value")
+                                kind = DriverKind.Stored(driver.float("curval"))
+                                expression = .None
+                            }
+                            .Syntax(message) => {
+                                return .Err(ba_core.ctx(
+                                    ba_core.err(message),
+                                    "invalid simple driver expression: ${text}",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let index = adr_i32_or(curve.int("array_index"), 0i32)
+        let modifiers = DriverModifiers.read(curve)
+        let remap: Option<ba_blend.FCurve> = .None
+        if curve.int("totvert") > 0i64 {
+            let .Some(rcurve) = ba_blend.rig_driver_curve(curve) else {
+                return .Err(ba_core.err("invalid driver remapping curve"))
+            }
+            let remap_curve = rcurve
+            if modifiers is .Some(_) {
+                remap_curve.flag = remap_curve.flag & (adr_FCURVE_INT_VALUES.to_i32() ^ -1i32)
+                remap_curve.cycles = .None
+            }
+            remap = .Some(remap_curve)
+        }
+        drivers.push(Driver {
+            path: path
+            index: index
+            remap: remap
+            modifiers: modifiers
+            kind: kind
+            vars: vars
+            self_vals: self_vals
+            expr: expression
+        })
+    }
+    let driven = Set.new<str>()
+    let di = 0u64
+    while di < drivers.len() {
+        let parsed = match parse_named(drivers[di].path, "pose.bones") {
+            .Ok(v) => v
+            .Err(_) => Option<(str, str)>.None
+        }
+        match parsed {
+            .Some(named) => {
+                let _ = driven.insert(move named.0)
+            }
+            .None => {}
+        }
+        di += 1u64
+    }
+    let kept = Vec.new<Twist>()
+    let ti = 0u64
+    while ti < twists.len() {
+        if !driven.contains(twists[ti].bone) {
+            kept.push(twists[ti].clone())
+        }
+        ti += 1u64
+    }
+    twists = kept
+    return .Ok(Drivers {
+        drivers: drivers
+        twists: twists
+        guards: guards
+        warnings: warnings
+    })
+}
+
+/// Evaluate all driver channels for frame and write them into values.
+pub fn Drivers.evaluate(d: Drivers, frame: f32, mut values: Values) -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    return Drivers.evaluate_with_pose(d, frame, mut values, .None)
+}
+
+pub fn Drivers.needs_pose(d: Drivers) -> bool {
+    return d.twists.len() > 0u64
+}
+
+/// Whether evaluation has to see every animated channel of the owner.
+pub fn Drivers.reads_animation(d: Drivers) -> bool {
+    return d.guards.len() > 0u64
+}
+
+pub fn Drivers.evaluate_with_pose(
+    d: Drivers,
+    frame: f32,
+    mut values: Values,
+    pose: Option<(PosePlan, [Transform])>,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    let gi = 0u64
+    while gi < d.guards.len() {
+        let g = d.guards[gi]
+        let ok = match adr_values_get(values, g.path, g.index) {
+            .None => true
+            .Some(value) => std.f32.abs(value - g.read) <= 1e-4f32 * std.f32.max(std.f32.abs(g.read), 1.0f32)
+        }
+        if !ok {
+            return ba_core.bail("driver variable reads the animated pose bone property ${g.path}")
+        }
+        gi += 1u64
+    }
+    let target_idx = 0u64
+    let di = 0u64
+    while di < d.drivers.len() {
+        let driver = d.drivers[di]
+        let vars = Vec.with_capacity<f64>(driver.vars.len())
+        let vi = 0u64
+        while vi < driver.vars.len() {
+            vars.push(driver.vars[vi])
+            vi += 1u64
+        }
+        while target_idx < d.twists.len() && d.twists[target_idx].channel == di {
+            let t = d.twists[target_idx]
+            target_idx += 1u64
+            if pose is .Some(pair) {
+                let plan = pair.0
+                let local = pair.1
+                let names = plan.names()
+                let bone_idx_opt: Option<u64> = names.lookup_str(t.bone)
+                if bone_idx_opt is .Some(i) {
+                    if !t.constrained_space || plan.unconstrained(i) {
+                        let transform = local[i].clone()
+                        let matrix = transform.matrix()?
+                        let angles = constraint_driver_rotation_channels(
+                            matrix,
+                            transform.rotation_mode,
+                            8i32 + t.axis.to_i32(),
+                        )?
+                        vars[t.variable] = angles[t.axis].to_f64()
+                    }
+                }
+            }
+        }
+        let input = adr_driver_evaluate(driver, frame, vars)
+        let value = if driver.modifiers is .Some(mods) {
+            adr_modifiers_evaluate_driver_curve(mods, input, driver.remap)?
+        } else if driver.remap is .Some(remap) {
+            fcurve_evaluate(remap, input)?
+        } else {
+            input
+        }
+        if !std.f32.is_finite(value) {
+            return ba_core.bail("nonfinite driver result")
+        }
+        adr_values_insert(mut values, driver.path, driver.index, value)
+        di += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn adr_driver_evaluate(d: Driver, frame: f32, vars: [f64]) -> f32 needs { ba_core.CoreOs } {
+    match d.kind {
+        .Python => {
+            match d.expr {
+                .Some(expr) => return expr.eval_f32(frame.to_f64(), vars, d.self_vals)
+                .None => return 0.0f32
+            }
+        }
+        .Average => return adr_mode_sum(vars, true)
+        .Sum => return adr_mode_sum(vars, false)
+        .Min => return adr_mode_min_max(vars, false)
+        .Max => return adr_mode_min_max(vars, true)
+        .Stored(value) => return value
+    }
+}
+
+priv fn adr_mod_in_range(m: DriverMod, evaltime: f32) -> bool {
+    return (m.flag & adr_FMODIFIER_FLAG_RANGERESTRICT) == 0i64
+        || (m.sfra <= evaltime && m.efra >= evaltime)
+}
+
+priv fn adr_mod_is_active(m: DriverMod) -> bool {
+    return (m.flag & (adr_FMODIFIER_FLAG_DISABLED | adr_FMODIFIER_FLAG_MUTED)) == 0i64
+}
+
+priv fn adr_mod_eval_influence(m: DriverMod, evaltime: f32) -> f32 {
+    let influence = if (m.flag & adr_FMODIFIER_FLAG_USEINFLUENCE) != 0i64 {
+        m.influence
+    } else {
+        1.0f32
+    }
+    if (m.flag & adr_FMODIFIER_FLAG_RANGERESTRICT) != 0i64 {
+        if evaltime < m.sfra || evaltime > m.efra {
+            return 0.0f32
+        }
+        if m.blendin != 0.0f32 && evaltime <= m.sfra + m.blendin {
+            return influence * (evaltime - m.sfra) / m.blendin
+        }
+        if m.blendout != 0.0f32 && evaltime >= m.efra - m.blendout {
+            return influence * (m.efra - evaltime) / m.blendout
+        }
+    }
+    return influence
+}
+
+pub fn DriverModifiers.read(curve: ba_blend.Value) -> Option<DriverModifiers> {
+    if (curve.int("flag") & adr_FCURVE_MOD_OFF) != 0i64 {
+        return .None
+    }
+    let modifiers = match adr_list_values(curve, "modifiers") {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let stack = Vec.new<DriverMod>()
+    let mi = 0u64
+    while mi < modifiers.len() {
+        let modifier = modifiers[mi]
+        mi += 1u64
+        if modifier.ty != "FModifier" {
+            return .None
+        }
+        let flag = modifier.int("flag")
+        let mtype = modifier.int("type")
+        let influence = modifier.float("influence")
+        let sfra = modifier.float("sfra")
+        let efra = modifier.float("efra")
+        let blendin = modifier.float("blendin")
+        let blendout = modifier.float("blendout")
+        let .Some(data) = modifier.follow("data") else {
+            continue
+        }
+        let kind: DriverModKind = if mtype == adr_FMODIFIER_TYPE_GENERATOR && data.ty == "FMod_Generator" {
+            let mode = data.int("mode")
+            if mode != 0i64 && mode != 1i64 {
+                return .None
+            }
+            let count = match adr_try_u64_i64(data.int("arraysize")) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let raw: [u8] = match data.data_bytes("coefficients") {
+                .Some(b) => b
+                .None => []
+            }
+            let needed = match ba_core.checked_mul_u64(count, 4u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            if raw.len() < needed {
+                return .None
+            }
+            let coefficients = Vec.with_capacity<f32>(count)
+            let ci = 0u64
+            while ci < count {
+                let bits = std.bytes.load_u32_le(raw, ci * 4u64)
+                let c = std.f32.from_bits(bits)
+                if !std.f32.is_finite(c) {
+                    return .None
+                }
+                coefficients.push(c)
+                ci += 1u64
+            }
+            let raw_poly = data.int("poly_order")
+            let poly_nonneg = if raw_poly > 0i64 { raw_poly } else { 0i64 }
+            let poly_order = match adr_try_u64_i64(poly_nonneg) {
+                .Some(v) => v
+                .None => return .None
+            }
+            DriverModKind.Generator {
+                mode: mode
+                poly_order: poly_order
+                coefficients: coefficients
+                additive: (data.int("flag") & adr_FCM_GENERATOR_ADDITIVE) != 0i64
+            }
+        } else if mtype == adr_FMODIFIER_TYPE_FN_GENERATOR && data.ty == "FMod_FunctionGenerator" {
+            DriverModKind.FnGenerator {
+                fn_type: data.int("type")
+                amplitude: data.float("amplitude")
+                phase_multiplier: data.float("phase_multiplier")
+                phase_offset: data.float("phase_offset")
+                value_offset: data.float("value_offset")
+                additive: (data.int("flag") & adr_FCM_GENERATOR_ADDITIVE) != 0i64
+            }
+        } else if mtype == adr_FMODIFIER_TYPE_ENVELOPE && data.ty == "FMod_Envelope" {
+            let tv_raw = data.int("totvert")
+            let tv = if tv_raw > 0i64 { tv_raw } else { 0i64 }
+            let totvert = match adr_try_u64_i64(tv) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let points = Vec.with_capacity<EnvelopePoint>(totvert)
+            if totvert > 0u64 {
+                let items = data.array("data")
+                let count = std.num.min(totvert, items.len())
+                let i = 0u64
+                while i < count {
+                    let item = items[i]
+                    points.push(EnvelopePoint {
+                        min: item.float("min")
+                        max: item.float("max")
+                        time: item.float("time")
+                    })
+                    i += 1u64
+                }
+            }
+            DriverModKind.Envelope {
+                points: points
+                midval: data.float("midval")
+                min: data.float("min")
+                max: data.float("max")
+            }
+        } else if mtype == adr_FMODIFIER_TYPE_CYCLES && data.ty == "FMod_Cycles" {
+            DriverModKind.Cycles {
+                before_mode: data.int("before_mode")
+                after_mode: data.int("after_mode")
+                before_cycles: data.int("before_cycles").to_i32()
+                after_cycles: data.int("after_cycles").to_i32()
+            }
+        } else if mtype == adr_FMODIFIER_TYPE_NOISE && data.ty == "FMod_Noise" {
+            let nflag = match adr_try_i32(flag) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let ndepth = match adr_try_i16(data.int("depth")) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let nmod = match adr_try_i16(data.int("modification")) {
+                .Some(v) => v
+                .None => return .None
+            }
+            DriverModKind.Noise {
+                modern: Noise {
+                    flag: nflag
+                    influence: influence
+                    sfra: sfra
+                    efra: efra
+                    blendin: blendin
+                    blendout: blendout
+                    size: data.float("size")
+                    strength: data.float("strength")
+                    phase: data.float("phase")
+                    offset: data.float("offset")
+                    roughness: data.float("roughness")
+                    lacunarity: data.float("lacunarity")
+                    depth: ndepth
+                    modification: nmod
+                }
+                legacy: data.int("legacy_noise") != 0i64
+            }
+        } else if mtype == adr_FMODIFIER_TYPE_LIMITS && data.ty == "FMod_Limits" {
+            DriverModKind.Limits {
+                flag: data.int("flag")
+                xmin: data.float("rect.xmin")
+                xmax: data.float("rect.xmax")
+                ymin: data.float("rect.ymin")
+                ymax: data.float("rect.ymax")
+            }
+        } else if mtype == adr_FMODIFIER_TYPE_STEPPED && data.ty == "FMod_Stepped" {
+            DriverModKind.Stepped {
+                step_size: data.float("step_size")
+                offset: data.float("offset")
+                start_frame: data.float("start_frame")
+                end_frame: data.float("end_frame")
+                flag: data.int("flag")
+            }
+        } else {
+            return .None
+        }
+        if (flag & adr_FMODIFIER_FLAG_USEINFLUENCE) != 0i64 && !std.f32.is_finite(influence) {
+            return .None
+        }
+        stack.push(DriverMod {
+            flag: flag
+            influence: influence
+            sfra: sfra
+            efra: efra
+            blendin: blendin
+            blendout: blendout
+            kind: kind
+        })
+    }
+    if stack.is_empty() {
+        return .None
+    }
+    return .Some(DriverModifiers {
+        stack: stack
+        integer: (curve.int("flag") & adr_FCURVE_INT_VALUES) != 0i64
+    })
+}
+
+/// Mirrors Blender's evaluate_fcurve_driver + evaluate_fcurve_ex.
+pub fn DriverModifiers.from_noise(noise: Vec<Noise>) -> DriverModifiers {
+    let stack = Vec.with_capacity<DriverMod>(noise.len())
+    let i = 0u64
+    while i < noise.len() {
+        let n = noise[i]
+        let f = n.flag.to_i64()
+        let inf = n.influence
+        let sf = n.sfra
+        let ef = n.efra
+        let bi = n.blendin
+        let bo = n.blendout
+        stack.push(DriverMod {
+            flag: f
+            influence: inf
+            sfra: sf
+            efra: ef
+            blendin: bi
+            blendout: bo
+            kind: DriverModKind.Noise { modern: n, legacy: false }
+        })
+        i += 1u64
+    }
+    return DriverModifiers { stack: stack, integer: false }
+}
+
+pub fn DriverModifiers.as_noise(m: DriverModifiers) -> Option<Vec<Noise>> {
+    let out = Vec.with_capacity<Noise>(m.stack.len())
+    let i = 0u64
+    while i < m.stack.len() {
+        let k = m.stack[i].kind.clone()
+        match k {
+            .Noise { modern, legacy } => {
+                if legacy {
+                    return .None
+                }
+                out.push(modern)
+            }
+            _ => return .None
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        return .None
+    }
+    return .Some(out)
+}
+
+pub fn DriverModifiers.evaluate_fcurve(
+    m: DriverModifiers,
+    curve: ba_blend.FCurve,
+    frame: f32,
+) -> Result<f32, ba_core.Error> {
+    if curve.cycles is .Some(_) {
+        let bare = curve.clone()
+        bare.cycles = .None
+        return adr_modifiers_evaluate_driver_curve(m, frame, .Some(bare))
+    }
+    return adr_modifiers_evaluate_driver_curve(m, frame, .Some(curve.clone()))
+}
+
+priv fn adr_modifiers_evaluate_driver_curve(
+    m: DriverModifiers,
+    evaltime_in: f32,
+    remap: Option<ba_blend.FCurve>,
+) -> Result<f32, ba_core.Error> {
+    let cvalue = 0.0f32
+    if remap is .None {
+        let do_linear = true
+        let ii = 0u64
+        while ii < m.stack.len() {
+            if !adr_mod_in_range(m.stack[ii], evaltime_in) {
+                do_linear = false
+                break
+            }
+            ii += 1u64
+        }
+        if do_linear {
+            cvalue = evaltime_in
+        }
+    }
+    let devaltime = evaltime_in
+    let cycyofs = Vec.filled<f32>(m.stack.len(), 0.0f32)
+    let idx = m.stack.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let mod = m.stack[idx]
+        if !adr_mod_in_range(mod, devaltime) || !adr_mod_is_active(mod) {
+            continue
+        }
+        let ntime = 0.0f32
+        let handled = true
+        match mod.kind {
+            .Limits { flag, xmin, xmax, .. } => {
+                if (flag & adr_FCM_LIMIT_XMIN) != 0i64 && devaltime < xmin {
+                    ntime = xmin
+                } else if (flag & adr_FCM_LIMIT_XMAX) != 0i64 && devaltime > xmax {
+                    ntime = xmax
+                } else {
+                    ntime = devaltime
+                }
+            }
+            .Stepped { step_size, offset, start_frame, end_frame, flag } => {
+                if step_size == 0.0f32
+                    || ((flag & adr_FCM_STEPPED_NO_BEFORE) != 0i64 && devaltime < start_frame)
+                    || ((flag & adr_FCM_STEPPED_NO_AFTER) != 0i64 && devaltime > end_frame)
+                {
+                    ntime = devaltime
+                } else {
+                    let snap = ((devaltime - offset) / step_size).to_i32()
+                    ntime = snap.to_f32() * step_size + offset
+                }
+            }
+            .Cycles { before_mode, after_mode, before_cycles, after_cycles } => {
+                if idx != 0u64 {
+                    continue
+                }
+                let cyc = adr_eval_cycles_time(
+                    remap,
+                    devaltime,
+                    before_mode,
+                    after_mode,
+                    before_cycles,
+                    after_cycles,
+                )
+                cycyofs[idx] = cyc.1
+                ntime = cyc.0
+            }
+            _ => {
+                handled = false
+            }
+        }
+        if !handled {
+            continue
+        }
+        let inf = adr_mod_eval_influence(mod, devaltime)
+        devaltime = inf * ntime + (1.0f32 - inf) * devaltime
+    }
+    if remap is .Some(curve) {
+        cvalue = fcurve_evaluate(curve, devaltime)?
+    }
+    let mi = 0u64
+    while mi < m.stack.len() {
+        let mod = m.stack[mi]
+        let mod_index = mi
+        mi += 1u64
+        if !adr_mod_in_range(mod, devaltime) || !adr_mod_is_active(mod) {
+            continue
+        }
+        let nval = cvalue
+        let skip_mod = false
+        match mod.kind {
+            .Generator { mode, poly_order, coefficients, additive } => {
+                if poly_order == 0u64 {
+                    continue
+                }
+                let val = if mode == 0i64 {
+                    let power = 1.0f32
+                    let sum = 0.0f32
+                    let ci = 0u64
+                    while ci < coefficients.len() {
+                        if ci != 0u64 {
+                            power = power * devaltime
+                        }
+                        let c = match coefficients.get_cloned(ci) {
+                            .Some(v) => v
+                            .None => break
+                        }
+                        sum = sum + c * power
+                        ci += 1u64
+                    }
+                    sum
+                } else {
+                    let prod = 1.0f32
+                    let gi = 0u64
+                    while gi < poly_order {
+                        let a_opt = coefficients.get_cloned(gi * 2u64)
+                        let b_opt = coefficients.get_cloned(gi * 2u64 + 1u64)
+                        if a_opt is .Some(a) && b_opt is .Some(b) {
+                            prod = prod * (a * devaltime + b)
+                        }
+                        gi += 1u64
+                    }
+                    prod
+                }
+                if additive {
+                    nval = cvalue + val
+                } else {
+                    nval = val
+                }
+            }
+            .FnGenerator { fn_type, amplitude, phase_multiplier, phase_offset, value_offset, additive } => {
+                let arg = (phase_multiplier * devaltime + phase_offset).to_f64()
+                let have_fval = true
+                let fval = 0.0f64
+                if fn_type == 0i64 {
+                    fval = std.f64.sin(arg)
+                } else if fn_type == 1i64 {
+                    fval = std.f64.cos(arg)
+                } else if fn_type == 2i64 {
+                    let rem = (arg - ba_core.FRAC_PI_2_F64) % ba_core.PI_F64
+                    if std.f64.abs(rem) < 1e-6f64 {
+                        have_fval = false
+                    } else {
+                        fval = std.f64.tan(arg)
+                    }
+                } else if fn_type == 3i64 {
+                    if arg > 0.0f64 {
+                        fval = std.f64.sqrt(arg)
+                    } else {
+                        have_fval = false
+                    }
+                } else if fn_type == 4i64 {
+                    if arg > 1.0f64 {
+                        fval = std.f64.ln(arg)
+                    } else {
+                        have_fval = false
+                    }
+                } else if fn_type == 5i64 {
+                    if std.f64.abs(arg) < 1e-4f64 {
+                        fval = 1.0f64
+                    } else {
+                        fval = std.f64.sin(arg) / arg
+                    }
+                } else {
+                    continue
+                }
+                if have_fval {
+                    let val = amplitude * fval.to_f32() + value_offset
+                    if additive {
+                        nval = cvalue + val
+                    } else {
+                        nval = val
+                    }
+                } else {
+                    if !additive {
+                        nval = 0.0f32
+                    }
+                }
+            }
+            .Envelope { points, midval, min: ref_min, max: ref_max } => {
+                if points.is_empty() {
+                    continue
+                }
+                let first = match points.get_view(0u64) {
+                    .None => continue
+                    .Some(v) => v
+                }
+                let last = match points.get_view(points.len() - 1u64) {
+                    .None => continue
+                    .Some(v) => v
+                }
+                let emin = 0.0f32
+                let emax = 0.0f32
+                if first.time >= devaltime {
+                    emin = first.min
+                    emax = first.max
+                } else if last.time <= devaltime {
+                    emin = last.min
+                    emax = last.max
+                } else {
+                    let pi = 0u64
+                    while pi + 1u64 < points.len() {
+                        let p0 = match points.get_view(pi) {
+                            .Some(v) => v
+                            .None => break
+                        }
+                        let p1 = match points.get_view(pi + 1u64) {
+                            .Some(v) => v
+                            .None => break
+                        }
+                        if p0.time <= devaltime && p1.time >= devaltime {
+                            let diff = p1.time - p0.time
+                            if diff != 0.0f32 {
+                                let afac = (devaltime - p0.time) / diff
+                                let bfac = (p1.time - devaltime) / diff
+                                emin = bfac * p0.min + afac * p1.min
+                                emax = bfac * p0.max + afac * p1.max
+                            } else {
+                                emin = p0.min
+                                emax = p0.max
+                            }
+                            break
+                        }
+                        pi += 1u64
+                    }
+                }
+                let span = ref_max - ref_min
+                if span != 0.0f32 {
+                    let fac = (cvalue - (midval + ref_min)) / span
+                    nval = emin + fac * (emax - emin)
+                }
+            }
+            .Cycles { .. } => {
+                nval = cvalue + cycyofs[mod_index]
+            }
+            .Noise { modern, legacy } => {
+                if legacy {
+                    let noise = legacy_fmod_turbulence(
+                        modern.size,
+                        devaltime - modern.offset,
+                        modern.phase,
+                        0.0f32,
+                        modern.depth.to_i32(),
+                    )
+                    if modern.modification == 1i16 {
+                        nval = cvalue + noise * modern.strength
+                    } else if modern.modification == 2i16 {
+                        nval = cvalue - noise * modern.strength
+                    } else if modern.modification == 3i16 {
+                        nval = cvalue * noise * modern.strength
+                    } else {
+                        nval = cvalue + (noise - 0.5f32) * modern.strength
+                    }
+                } else {
+                    nval = modern.value(cvalue, devaltime)
+                }
+            }
+            .Limits { flag, ymin, ymax, .. } => {
+                if (flag & adr_FCM_LIMIT_YMIN) != 0i64 && nval < ymin {
+                    nval = ymin
+                }
+                if (flag & adr_FCM_LIMIT_YMAX) != 0i64 && nval > ymax {
+                    nval = ymax
+                }
+            }
+            .Stepped { .. } => {
+                skip_mod = true
+            }
+        }
+        if skip_mod {
+            continue
+        }
+        let inf = adr_mod_eval_influence(mod, devaltime)
+        cvalue = inf * nval + (1.0f32 - inf) * cvalue
+    }
+    if m.integer {
+        cvalue = std.f32.floor(cvalue + 0.5f32)
+    }
+    return .Ok(cvalue)
+}
+
+priv fn adr_eval_cycles_time(
+    remap: Option<ba_blend.FCurve>,
+    evaltime_in: f32,
+    before_mode: i64,
+    after_mode: i64,
+    before_cycles: i32,
+    after_cycles: i32,
+) -> (f32, f32) {
+    let evaltime = evaltime_in
+    if remap is .None {
+        return (evaltime, 0.0f32)
+    }
+    let curve = match remap {
+        .Some(c) => c
+        .None => return (evaltime, 0.0f32)
+    }
+    if curve.keyframes.is_empty() {
+        return (evaltime, 0.0f32)
+    }
+    let first = match curve.keyframes.get_view(0u64) {
+        .Some(v) => v
+        .None => return (evaltime, 0.0f32)
+    }
+    let last = match curve.keyframes.get_view(curve.keyframes.len() - 1u64) {
+        .Some(v) => v
+        .None => return (evaltime, 0.0f32)
+    }
+    let first0 = first.co[0u64]
+    let first1 = first.co[1u64]
+    let last0 = last.co[0u64]
+    let last1 = last.co[1u64]
+    let side = 0i32
+    let mode = 0i64
+    let cycles = 0i32
+    let ofs = 0.0f32
+    if evaltime < first0 && before_mode != 0i64 {
+        side = -1i32
+        mode = before_mode
+        cycles = before_cycles
+        ofs = first0
+    } else if evaltime > last0 && after_mode != 0i64 {
+        side = 1i32
+        mode = after_mode
+        cycles = after_cycles
+        ofs = last0
+    } else {
+        return (evaltime, 0.0f32)
+    }
+    let cycdx = last0 - first0
+    let cycdy = last1 - first1
+    if cycdx == 0.0f32 {
+        return (evaltime, 0.0f32)
+    }
+    let cycle = side.to_f64() * (evaltime.to_f64() - ofs.to_f64()) / cycdx.to_f64()
+    let cyct = (evaltime - ofs) % cycdx
+    if cycles != 0i32 && cycle > cycles.to_f64() {
+        return (evaltime, 0.0f32)
+    }
+    let cycyofs = 0.0f32
+    if mode == 2i64 {
+        if side < 0i32 {
+            cycyofs = std.f32.floor((evaltime - ofs) / cycdx) * cycdy
+        } else {
+            cycyofs = std.f32.ceil((evaltime - ofs) / cycdx) * cycdy
+        }
+    }
+    if cyct == 0.0f32 {
+        if side == 1i32 {
+            evaltime = last0
+        } else {
+            evaltime = first0
+        }
+        if mode == 3i64 && (cycle.to_i32() % 2i32) != 0i32 {
+            if side == 1i32 {
+                evaltime = first0
+            } else {
+                evaltime = last0
+            }
+        }
+    } else if mode == 3i64 && ((cycle + 1.0f64).to_i32() % 2i32) != 0i32 {
+        if side < 0i32 {
+            evaltime = first0 - cyct
+        } else {
+            evaltime = last0 - cyct
+        }
+    } else {
+        evaltime = first0 + cyct
+    }
+    if evaltime < first0 {
+        evaltime += cycdx
+    }
+    return (evaltime, cycyofs)
+}
+
+priv fn adr_follow_value(owner: ba_blend.Value, name: str) -> Option<ba_blend.Value> from { owner } {
+    let .Some(field) = owner.field(name) else {
+        return .None
+    }
+    let old = field.ptr("")
+    if owner.file.global_raw(old) is .Some(b) {
+        if ba_blend.Value.from_raw(owner.file, b, 0u64) is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                let data = t.data[0u64..t.data.len()]
+                return .Some(ba_blend.Value {
+                    file: owner.file
+                    old: t.old
+                    start: t.start
+                    offset: t.offset
+                    data: data
+                    ty: t.ty
+                    count: t.count
+                    pointer: t.pointer
+                })
+            }
+        }
+    }
+    if owner.file.resolve_raw(owner.start, old) is .Some(b) {
+        if ba_blend.Value.from_raw(owner.file, b, 0u64) is .Some(t) {
+            let data = t.data[0u64..t.data.len()]
+            return .Some(ba_blend.Value {
+                file: owner.file
+                old: t.old
+                start: t.start
+                offset: t.offset
+                data: data
+                ty: t.ty
+                count: t.count
+                pointer: t.pointer
+            })
+        }
+    }
+    return .None
+}
+
+priv fn adr_has_field(owner: ba_blend.Value, name: str) -> bool {
+    return owner.field(name) is .Some(_)
+}
+
+priv fn adr_list_first_name(owner: ba_blend.Value, list: str) -> Option<str> {
+    let first = "${list}.first"
+    if adr_has_field(owner, first) {
+        if owner.ptr(first) == 0u64 {
+            return .None
+        }
+        return .Some(first)
+    }
+    let first_ = "${list}.first_"
+    if adr_has_field(owner, first_) && owner.ptr(first_) != 0u64 {
+        return .Some(first_)
+    }
+    .None
+}
+
+priv fn adr_has_list_field(owner: ba_blend.Value, list: str) -> bool {
+    let first = "${list}.first"
+    if owner.field(first) is .Some(_) {
+        return true
+    }
+    let first_ = "${list}.first_"
+    return owner.field(first_) is .Some(_)
+}
+
+priv fn adr_follow_old(
+    owner: ba_blend.Value,
+    base_start: u64,
+    old: u64,
+    field_ty: str,
+) -> Option<ba_blend.Value> from { owner } {
+    if owner.file.global_raw(old) is .Some(b) {
+        if ba_blend.Value.from_raw(owner.file, b, 0u64) is .Some(t) {
+            if t.ty == field_ty || field_ty == "ID" || t.ty == "ID" {
+                let data = t.data[0u64..t.data.len()]
+                return .Some(ba_blend.Value {
+                    file: owner.file
+                    old: t.old
+                    start: t.start
+                    offset: t.offset
+                    data: data
+                    ty: t.ty
+                    count: t.count
+                    pointer: t.pointer
+                })
+            }
+        }
+    }
+    if owner.file.resolve_raw(base_start, old) is .Some(b) {
+        if ba_blend.Value.from_raw(owner.file, b, 0u64) is .Some(t) {
+            let data = t.data[0u64..t.data.len()]
+            return .Some(ba_blend.Value {
+                file: owner.file
+                old: t.old
+                start: t.start
+                offset: t.offset
+                data: data
+                ty: t.ty
+                count: t.count
+                pointer: t.pointer
+            })
+        }
+    }
+    return .None
+}
+
+priv fn adr_resolve_block(file: ba_blend.Blend, base_start: u64, old: u64, field_ty: str) -> Option<ba_blend.Block> {
+    if old == 0u64 {
+        return .None
+    }
+    if file.global_raw(old) is .Some(b) {
+        if b.sdna != 0u64 {
+            if file.dna.structure(b.sdna) is .Some(st) {
+                if st.name == field_ty || field_ty == "ID" || st.name == "ID" {
+                    return .Some(b)
+                }
+            }
+        }
+    }
+    file.resolve_raw(base_start, old)
+}
+
+priv fn adr_list_blocks(owner: ba_blend.Value, list: str) -> Result<Vec<ba_blend.Block>, ba_core.Error> {
+    let out = Vec.new<ba_blend.Block>()
+    let seen = Set.new<u64>()
+    let .Some(fnm) = adr_list_first_name(owner, list) else {
+        return .Ok(out)
+    }
+    let .Some(ff) = owner.field(fnm) else {
+        return .Ok(out)
+    }
+    let cur_old = ff.ptr("")
+    let cur_base = owner.start
+    let cur_ty = ff.ty.to_owned()
+    while cur_old != 0u64 {
+        let .Some(blk) = adr_resolve_block(owner.file, cur_base, cur_old, cur_ty) else {
+            return .Err(ba_core.err("invalid list link"))
+        }
+        if !seen.insert(blk.old) {
+            return .Err(ba_core.err("cyclic list in ${list}"))
+        }
+        let .Some(v) = ba_blend.Value.from_raw(owner.file, blk, 0u64) else {
+            return .Err(ba_core.err("invalid list link"))
+        }
+        out.push(blk)
+        let next_ptr = v.ptr("next")
+        if next_ptr == 0u64 {
+            break
+        }
+        let .Some(nf) = v.field("next") else {
+            return .Err(ba_core.err("invalid list link"))
+        }
+        cur_old = nf.ptr("")
+        cur_base = v.start
+        cur_ty = nf.ty.to_owned()
+    }
+    .Ok(out)
+}
+
+priv fn adr_value_from_block_coords(file: ba_blend.Blend, c0: u8, c1: u8, c2: u8, c3: u8, old: u64, sdna: u64, count: u64, len: u64, start: u64) -> Option<ba_blend.Value> from { file } {
+    let blk = ba_blend.Block { code: [c0, c1, c2, c3], old: old, sdna: sdna, count: count, len: len, start: start }
+    ba_blend.Value.from_raw(file, blk, 0u64)
+}
+
+priv fn adr_list_values(
+    owner: ba_blend.Value,
+    list: str,
+) -> Result<Vec<ba_blend.Value>, ba_core.Error> from { owner } {
+    let blocks = adr_list_blocks(owner, list)?
+    let out = Vec.with_capacity<ba_blend.Value>(blocks.len())
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        let c0 = blocks[bi].code[0]
+        let c1 = blocks[bi].code[1]
+        let c2 = blocks[bi].code[2]
+        let c3 = blocks[bi].code[3]
+        let old = blocks[bi].old
+        let sdna = blocks[bi].sdna
+        let count = blocks[bi].count
+        let len = blocks[bi].len
+        let start = blocks[bi].start
+        if adr_value_from_block_coords(owner.file, c0, c1, c2, c3, old, sdna, count, len, start) is .Some(v) {
+            out.push(v)
+        }
+        bi += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn adr_pose_bone_property(segments: [PathSegment]) -> Option<(str, str)> {
+    if segments.len() < 4u64 {
+        return .None
+    }
+    let pose_m = match segments[0u64].clone() {
+        .Member(s) => s
+        _ => return .None
+    }
+    let bones_m = match segments[1u64].clone() {
+        .Member(s) => s
+        _ => return .None
+    }
+    if pose_m != "pose" || bones_m != "bones" {
+        return .None
+    }
+    let bone = match segments[2u64].clone() {
+        .Key(s) => s
+        _ => return .None
+    }
+    let key = match segments[3u64].clone() {
+        .Key(s) => s
+        _ => return .None
+    }
+    return .Some((bone, key))
+}
+
+priv fn adr_written_property(path: str) -> Option<(adr_Property, bool)> {
+    let .Some(segments) = adr_parse_rna_path(path) else {
+        return .None
+    }
+    let pair = match adr_pose_bone_property(segments) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let property = adr_Property { bone: pair.0, key: pair.1 }
+    return .Some((property, segments.len() == 4u64))
+}
+
+priv fn adr_budget_read_pose_properties(
+    mut budget: adr_Budget,
+    id: ba_blend.Value,
+) -> Result<Option<adr_PoseProperties>, ba_core.Error> {
+    let .Some(pose) = id.follow("pose") else {
+        return .Ok(.None)
+    }
+    let properties = adr_PoseProperties {}
+    let channels = adr_list_values(pose, "chanbase")?
+    let ci = 0u64
+    while ci < channels.len() {
+        let channel = channels[ci]
+        ci += 1u64
+        let cname = channel.string("name")
+        if properties.groups.get_view_str(cname) is .None {
+            properties.groups.insert(cname, channel.ptr("prop"))
+        }
+    }
+    let adt_opt = id.follow("adt")
+    if adt_opt is .None {
+        return .Ok(.Some(properties))
+    }
+    let adt = match adt_opt {
+        .Some(v) => v
+        .None => return .Ok(.Some(properties))
+    }
+    let driver_curves = adr_list_values(adt, "drivers")?
+    let di = 0u64
+    while di < driver_curves.len() {
+        let curve = driver_curves[di]
+        di += 1u64
+        let path = adr_path_string(curve)
+        match adr_written_property(path) {
+            .Some(w) => {
+                let _ = properties.unsupported.insert(move w.0)
+            }
+            .None => {}
+        }
+    }
+    let data = match ba_blend.rig_anim_data(adt) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("invalid animation data"))
+    }
+    let action_olds = Vec.new<u64>()
+    action_olds.push(data.action)
+    action_olds.push(adt.ptr("tmpact"))
+    let ti = 0u64
+    while ti < data.tracks.len() {
+        let track = data.tracks[ti]
+        ti += 1u64
+        let si = 0u64
+        while si < track.strips.len() {
+            action_olds.push(track.strips[si].action)
+            si += 1u64
+        }
+    }
+    let seen = Set.new<ba_core.U64Pair>()
+    let oi = 0u64
+    while oi < action_olds.len() {
+        let old = action_olds[oi]
+        oi += 1u64
+        if old == 0u64 {
+            continue
+        }
+        let source = match id.file.get(old) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("missing action of a driver target"))
+        }
+        let source_key = adr_file_key(source)
+        if !seen.insert(source_key) {
+            continue
+        }
+        properties.actions.push(source_key)
+        let already = match budget.actions.get_view(source_key) {
+            .Some(_) => true
+            .None => false
+        }
+        if !already {
+            let action = match ba_blend.rig_action(source) {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("unreadable action of a driver target"))
+            }
+            let curves = adr_ActionCurves {}
+            let fcurves = action.all_fcurves()
+            let fi = 0u64
+            while fi < fcurves.len() {
+                let fc = fcurves[fi]
+                fi += 1u64
+                match adr_written_property(fc.rna_path) {
+                    .Some(w) => {
+                        if w.1 && fc.array_index == 0i32 {
+                            curves.animated.push_entry(move w.0, fc.rna_path.clone())
+                        } else {
+                            let _ = curves.unsupported.insert(move w.0)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            budget.actions.insert(source_key, move curves)
+        }
+    }
+    return .Ok(.Some(properties))
+}
+
+priv fn adr_budget_ensure_pose_properties(
+    mut budget: adr_Budget,
+    id: ba_blend.Value,
+) -> Result<bool, ba_core.Error> {
+    let key = adr_file_key(id)
+    let present = match budget.poses.get_view(key) {
+        .Some(_) => true
+        .None => false
+    }
+    if !present {
+        let properties = adr_budget_read_pose_properties(mut budget, id)?
+        budget.poses.insert(key, move properties)
+    }
+    return match budget.poses.get_view(key) {
+        .Some(entry) => match entry {
+            .Some(_) => .Ok(true)
+            .None => .Ok(false)
+        }
+        .None => .Ok(false)
+    }
+}
+
+priv fn adr_budget_pose_group(budget: adr_Budget, id: ba_blend.Value, bone: str) -> Option<u64> {
+    let key = adr_file_key(id)
+    let entry = match budget.poses.get_view(key) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let props = match entry {
+        .Some(p) => p
+        .None => return .None
+    }
+    return match props.groups.get_view_str(bone) {
+        .Some(g) => .Some(g)
+        .None => .None
+    }
+}
+
+priv fn adr_budget_animation_unsupported(
+    budget: adr_Budget,
+    id_key: ba_core.U64Pair,
+    property: adr_Property,
+) -> bool {
+    let entry = match budget.poses.get_view(id_key) {
+        .Some(v) => v
+        .None => return false
+    }
+    let props = match entry {
+        .Some(p) => p
+        .None => return false
+    }
+    if props.unsupported.contains(property) {
+        return true
+    }
+    let i = 0u64
+    while i < props.actions.len() {
+        let akey = props.actions[i]
+        i += 1u64
+        if budget.actions.get_view(akey) is .Some(ac) {
+            if ac.unsupported.contains(property) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+priv fn adr_budget_animation_has_paths(
+    budget: adr_Budget,
+    id_key: ba_core.U64Pair,
+    property: adr_Property,
+) -> bool {
+    let entry = match budget.poses.get_view(id_key) {
+        .Some(v) => v
+        .None => return false
+    }
+    let props = match entry {
+        .Some(p) => p
+        .None => return false
+    }
+    let i = 0u64
+    while i < props.actions.len() {
+        let akey = props.actions[i]
+        i += 1u64
+        if budget.actions.get_view(akey) is .Some(ac) {
+            if ac.animated.get_view(property) is .Some(_) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+priv fn adr_budget_animation_paths(
+    budget: adr_Budget,
+    id_key: ba_core.U64Pair,
+    property: adr_Property,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let entry = match budget.poses.get_view(id_key) {
+        .Some(v) => v
+        .None => return out
+    }
+    let props = match entry {
+        .Some(p) => p
+        .None => return out
+    }
+    let i = 0u64
+    while i < props.actions.len() {
+        let akey = props.actions[i]
+        i += 1u64
+        if budget.actions.get_view(akey) is .Some(ac) {
+            if ac.animated.get_view(property) is .Some(paths) {
+                let pi = 0u64
+                while pi < paths.len() {
+                    out.push(paths[pi].clone())
+                    pi += 1u64
+                }
+            }
+        }
+    }
+    ba_core.sort_strs(mut out)
+    ba_core.dedup_strs(mut out)
+    return out
+}
+
+priv fn adr_unescape_key(bytes: [u8]) -> str {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let index = 0u64
+    while index < bytes.len() {
+        let byte = bytes[index]
+        if byte == 92u8 && index + 1u64 < bytes.len() {
+            let nxt = bytes[index + 1u64]
+            let mapped_opt: Option<u8> = if nxt == 34u8 {
+                .Some(34u8)
+            } else if nxt == 92u8 {
+                .Some(92u8)
+            } else if nxt == 116u8 {
+                .Some(9u8)
+            } else if nxt == 110u8 {
+                .Some(10u8)
+            } else if nxt == 114u8 {
+                .Some(13u8)
+            } else if nxt == 97u8 {
+                .Some(7u8)
+            } else if nxt == 98u8 {
+                .Some(8u8)
+            } else if nxt == 102u8 {
+                .Some(12u8)
+            } else {
+                .None
+            }
+            if mapped_opt is .Some(value) {
+                out.push(value)
+                index += 2u64
+                continue
+            }
+        }
+        out.push(byte)
+        index += 1u64
+    }
+    return std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn adr_parse_atoi_i64(text: str) -> i64 {
+    let bytes: [u8] = text
+    let index = 0u64
+    while index < bytes.len() && (bytes[index] == 32u8 || bytes[index] == 9u8 || bytes[index] == 10u8 || bytes[index] == 11u8 || bytes[index] == 12u8 || bytes[index] == 13u8) {
+        index += 1u64
+    }
+    let negative = false
+    if index < bytes.len() && (bytes[index] == 43u8 || bytes[index] == 45u8) {
+        negative = bytes[index] == 45u8
+        index += 1u64
+    }
+    let value = 0i64
+    while index < bytes.len() && bytes[index] >= 48u8 && bytes[index] <= 57u8 {
+        let digit = (bytes[index].to_i64()) - 48i64
+        value = std.i64.saturating_mul(value, 10i64)
+        value = std.i64.saturating_add(value, digit)
+        index += 1u64
+    }
+    if negative {
+        return 0i64 - value
+    }
+    return value
+}
+
+priv fn adr_parse_rna_path(path: str) -> Option<Vec<PathSegment>> {
+    let bytes: [u8] = path
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let pos = 0u64
+    let out = Vec.new<PathSegment>()
+    while pos < bytes.len() {
+        if bytes[pos] == 91u8 {
+            pos += 1u64
+            if pos >= bytes.len() {
+                return .None
+            }
+            if bytes[pos] == 34u8 || bytes[pos] == 39u8 {
+                let quote = bytes[pos]
+                pos += 1u64
+                let start = pos
+                let escaped = false
+                let end_opt: Option<u64> = .None
+                while pos < bytes.len() {
+                    let byte = bytes[pos]
+                    if escaped {
+                        escaped = false
+                        pos += 1u64
+                    } else if byte == 92u8 {
+                        escaped = true
+                        pos += 1u64
+                    } else if byte == quote {
+                        end_opt = .Some(pos)
+                        pos += 1u64
+                        break
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                let end = match end_opt {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                if pos >= bytes.len() || bytes[pos] != 93u8 {
+                    return .None
+                }
+                pos += 1u64
+                let key = adr_unescape_key(bytes[start..end])
+                out.push(PathSegment.Key(key))
+            } else {
+                let start = pos
+                while pos < bytes.len() && bytes[pos] != 93u8 {
+                    pos += 1u64
+                }
+                if pos >= bytes.len() || pos == start {
+                    return .None
+                }
+                let text: str = std.text.from_utf8_slice(bytes[start..pos]) catch {
+                    std.Malformed { .. } => return .None
+                }
+                pos += 1u64
+                let index = adr_parse_atoi_i64(text)
+                if index == 0i64 && text != "0" {
+                    return .None
+                }
+                out.push(PathSegment.Index(index))
+            }
+            if pos < bytes.len() && bytes[pos] == 46u8 {
+                pos += 1u64
+            }
+        } else {
+            let start = pos
+            while pos < bytes.len() && bytes[pos] != 46u8 && bytes[pos] != 91u8 {
+                pos += 1u64
+            }
+            if pos == start {
+                return .None
+            }
+            let text: str = std.text.from_utf8_slice(bytes[start..pos]) catch {
+                std.Malformed { .. } => return .None
+            }
+            out.push(PathSegment.Member(text))
+            if pos < bytes.len() && bytes[pos] == 46u8 {
+                pos += 1u64
+            }
+        }
+    }
+    if out.is_empty() {
+        return .None
+    }
+    return .Some(out)
+}
+
+priv fn adr_prop_type(prop: ba_blend.Value) -> i32 {
+    return adr_i32_or(prop.int("type"), -1i32)
+}
+
+priv fn adr_scalar_double(prop: ba_blend.Value) -> Option<f64> {
+    let .Some(data) = prop.field("data") else {
+        return .None
+    }
+    let .Some(val) = data.field("val") else {
+        return .None
+    }
+    if val.offset < data.offset {
+        return .None
+    }
+    let offset = val.offset - data.offset
+    let end = match ba_core.checked_add_u64(offset, 8u64) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if end > data.data.len() {
+        return .None
+    }
+    let bits = std.bytes.load_u64_le(data.data, offset)
+    return .Some(std.f64.from_bits(bits))
+}
+
+priv fn adr_property_number(prop: ba_blend.Value) -> Option<f64> {
+    if prop.ty != "IDProperty" {
+        return .None
+    }
+    let ptype = adr_prop_type(prop)
+    if ptype == adr_IDP_INT {
+        return .Some(prop.int("data.val").to_i32().to_f32().to_f64())
+    }
+    if ptype == adr_IDP_FLOAT {
+        return .Some(prop.float("data.val").to_f64())
+    }
+    if ptype == adr_IDP_DOUBLE {
+        return match adr_scalar_double(prop) {
+            .Some(value) => .Some(value.to_f32().to_f64())
+            .None => .None
+        }
+    }
+    if ptype == adr_IDP_BOOLEAN {
+        if prop.int("data.val") != 0i64 {
+            return .Some(1.0f64)
+        }
+        return .Some(0.0f64)
+    }
+    return .None
+}
+
+priv fn adr_array_len(prop: ba_blend.Value) -> Option<u64> {
+    let len = prop.int("len")
+    if len < 0i64 {
+        return .None
+    }
+    return adr_try_u64_i64(len)
+}
+
+priv fn adr_pointer_at(bytes: [u8], index: u64, pointer_size: u64) -> Option<u64> {
+    let start = match ba_core.checked_mul_u64(index, pointer_size) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let end = match ba_core.checked_add_u64(start, pointer_size) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    if pointer_size == 4u64 {
+        return .Some(std.bytes.load_u32_le(bytes, start).to_u64())
+    }
+    if pointer_size != 8u64 {
+        return .None
+    }
+    return .Some(std.bytes.load_u64_le(bytes, start))
+}
+
+priv fn adr_scalar_array_element(
+    prop: ba_blend.Value,
+    index: u64,
+) -> Result<Option<f64>, adr_Bad> {
+    let len = match adr_array_len(prop) {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    if index >= len {
+        return .Err(adr_Bad.Fail)
+    }
+    let subtype = adr_i32_or(prop.int("subtype"), -1i32)
+    let element_size = if subtype == adr_IDP_INT || subtype == adr_IDP_FLOAT {
+        4u64
+    } else if subtype == adr_IDP_DOUBLE {
+        8u64
+    } else if subtype == adr_IDP_BOOLEAN {
+        1u64
+    } else {
+        return .Ok(.None)
+    }
+    let data: [u8] = match prop.data_bytes("data.pointer") {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    let start = match ba_core.checked_mul_u64(index, element_size) {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    let end = match ba_core.checked_add_u64(start, element_size) {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    if end > data.len() {
+        return .Err(adr_Bad.Fail)
+    }
+    if subtype == adr_IDP_INT {
+        let raw = std.bytes.load_u32_le(data, start)
+        return .Ok(.Some(raw.to_i32().to_f32().to_f64()))
+    }
+    if subtype == adr_IDP_FLOAT {
+        let raw = std.bytes.load_u32_le(data, start)
+        return .Ok(.Some(std.f32.from_bits(raw).to_f64()))
+    }
+    if subtype == adr_IDP_DOUBLE {
+        let raw = std.bytes.load_u64_le(data, start)
+        return .Ok(.Some(std.f64.from_bits(raw).to_f32().to_f64()))
+    }
+    if subtype == adr_IDP_BOOLEAN {
+        if data[start] != 0u8 {
+            return .Ok(.Some(1.0f64))
+        }
+        return .Ok(.Some(0.0f64))
+    }
+    return .Ok(.None)
+}
+
+priv fn adr_id_array_group_item(
+    prop: ba_blend.Value,
+    index: u64,
+) -> Result<Option<ba_blend.Value>, adr_Bad> from { prop } {
+    let len = match adr_array_len(prop) {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    if index >= len {
+        return .Err(adr_Bad.Fail)
+    }
+    let bytes: [u8] = match prop.data_bytes("data.pointer") {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    let pointer_size = prop.file.header.pointer_size
+    let old = match adr_pointer_at(bytes, index, pointer_size) {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    if old == 0u64 {
+        return .Ok(.None)
+    }
+    match prop.get(old) {
+        .Some(child) => {
+            if child.ty == "IDProperty" {
+                return .Ok(.Some(child))
+            }
+            return .Err(adr_Bad.Fail)
+        }
+        .None => return .Err(adr_Bad.Fail)
+    }
+}
+
+priv fn adr_idparray_item(
+    prop: ba_blend.Value,
+    index: u64,
+) -> Result<Option<ba_blend.Value>, adr_Bad> from { prop } {
+    let len = match adr_array_len(prop) {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    if index >= len {
+        return .Err(adr_Bad.Fail)
+    }
+    let items = prop.array("data.pointer")
+    if index < items.len() {
+        let child = items[index]
+        if child.ty == "IDProperty" {
+            return .Ok(.Some(child))
+        }
+    }
+    return .Err(adr_Bad.Fail)
+}
+
+priv fn adr_packed_group_child(
+    group: ba_blend.Value,
+    name: str,
+) -> Option<ba_blend.Value> from { group } {
+    let declared = group.int("len")
+    if declared > 0i64 && group.ptr("data.pointer") != 0u64 {
+        if group.data_bytes("data.pointer") is .Some(bytes) {
+            let pointer_size = group.file.header.pointer_size
+            if pointer_size != 0u64 {
+                let available = bytes.len() / pointer_size
+                let requested = match adr_try_u64_i64(declared) {
+                    .Some(v) => v
+                    .None => std.u64.MAX
+                }
+                let count = std.num.min(requested, available)
+                let index = 0u64
+                while index < count {
+                    let old = match adr_pointer_at(bytes, index, pointer_size) {
+                        .Some(v) => v
+                        .None => break
+                    }
+                    if old != 0u64 {
+                        if group.get(old) is .Some(child) {
+                            if child.ty == "IDProperty" && child.string("name") == name {
+                                return .Some(child)
+                            }
+                        }
+                    }
+                    index += 1u64
+                }
+            }
+        }
+    }
+    let limit = if declared > 0i64 {
+        match adr_try_u64_i64(declared) {
+            .Some(v) => v
+            .None => std.u64.MAX
+        }
+    } else {
+        std.u64.MAX
+    }
+    let items = group.array("data.pointer")
+    let count = std.num.min(limit, items.len())
+    let index = 0u64
+    while index < count {
+        let child = items[index]
+        if child.ty == "IDProperty" && child.string("name") == name {
+            return .Some(child)
+        }
+        index += 1u64
+    }
+    return .None
+}
+
+priv fn adr_find_group_child_block(group: ba_blend.Value, name: str) -> (bool, Option<ba_blend.Block>) {
+    if !adr_has_list_field(group, "data.group") {
+        return (false, .None)
+    }
+    let .Some(fnm) = adr_list_first_name(group, "data.group") else {
+        return (group.int("len") <= 0i64, .None)
+    }
+    let .Some(ff) = group.field(fnm) else {
+        return (group.int("len") <= 0i64, .None)
+    }
+    let cur_old = ff.ptr("")
+    let cur_base = group.start
+    let cur_ty = ff.ty.to_owned()
+    if adr_resolve_block(group.file, cur_base, cur_old, cur_ty) is .None {
+        return (group.int("len") <= 0i64, .None)
+    }
+    let seen = Set.new<u64>()
+    while cur_old != 0u64 {
+        let .Some(blk) = adr_resolve_block(group.file, cur_base, cur_old, cur_ty) else {
+            break
+        }
+        if !seen.insert(blk.old) {
+            return (true, .None)
+        }
+        let .Some(child) = ba_blend.Value.from_raw(group.file, blk, 0u64) else {
+            break
+        }
+        if child.ty == "IDProperty" && child.string("name") == name {
+            return (true, .Some(blk))
+        }
+        if child.ptr("next") == 0u64 {
+            break
+        }
+        let .Some(nf) = child.field("next") else {
+            break
+        }
+        cur_old = nf.ptr("")
+        cur_base = child.start
+        cur_ty = nf.ty.to_owned()
+    }
+    (true, .None)
+}
+
+priv fn adr_find_group_child_in(
+    file: ba_blend.Blend,
+    group: ba_blend.Value,
+    name: str,
+) -> Option<ba_blend.Value> from { file } {
+    if group.ty != "IDProperty" || adr_prop_type(group) != adr_IDP_GROUP {
+        return .None
+    }
+    let found = adr_find_group_child_block(group, name)
+    if found.0 {
+        return match found.1 {
+            .Some(blk) => ba_blend.Value.from_raw(file, blk, 0u64)
+            .None => .None
+        }
+    }
+    let packed = adr_packed_group_child(group, name)
+    match packed {
+        .Some(pv) => {
+            if file.resolve_raw(group.start, pv.old) is .Some(blk) {
+                return ba_blend.Value.from_raw(file, blk, 0u64)
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn adr_find_group_child(
+    group: ba_blend.Value,
+    name: str,
+) -> Option<ba_blend.Value> from { group } {
+    if group.ty != "IDProperty" || adr_prop_type(group) != adr_IDP_GROUP {
+        return .None
+    }
+    let found = adr_find_group_child_block(group, name)
+    if found.0 {
+        return match found.1 {
+            .Some(blk) => ba_blend.Value.from_raw(group.file, blk, 0u64)
+            .None => .None
+        }
+    }
+    return adr_packed_group_child(group, name)
+}
+
+priv fn adr_member_index(name: str, len: u64) -> Option<u64> {
+    let bytes: [u8] = name
+    if bytes.len() != 1u64 {
+        return .None
+    }
+    let b = bytes[0u64]
+    let index = 0u64
+    if b == 120u8 || b == 114u8 {
+        index = 0u64
+    } else if b == 121u8 || b == 103u8 {
+        index = 1u64
+    } else if b == 122u8 || b == 98u8 {
+        index = 2u64
+    } else if b == 119u8 || b == 97u8 {
+        index = 3u64
+    } else {
+        return .None
+    }
+    if index < len {
+        return .Some(index)
+    }
+    return .None
+}
+
+priv fn adr_resolve_array_member(prop: ba_blend.Value, index: u64) -> Result<PropValue, adr_Bad> {
+    let kind = adr_prop_type(prop)
+    if kind == adr_IDP_IDPARRAY {
+        let child = match adr_idparray_item(prop, index)? {
+            .Some(v) => v
+            .None => return .Err(adr_Bad.Fail)
+        }
+        let ckind = adr_prop_type(child)
+        if ckind == adr_IDP_ARRAY || ckind == adr_IDP_IDPARRAY {
+            return .Err(adr_Bad.Fail)
+        }
+        return match adr_property_number(child) {
+            .Some(v) => .Ok(.Number(v))
+            .None => .Ok(.NonNumeric)
+        }
+    }
+    let subtype = adr_i32_or(prop.int("subtype"), -1i32)
+    if subtype == adr_IDP_GROUP {
+        let child = match adr_id_array_group_item(prop, index)? {
+            .Some(v) => v
+            .None => return .Err(adr_Bad.Fail)
+        }
+        let ckind = adr_prop_type(child)
+        if ckind == adr_IDP_ARRAY || ckind == adr_IDP_IDPARRAY {
+            return .Err(adr_Bad.Fail)
+        }
+        return match adr_property_number(child) {
+            .Some(v) => .Ok(.Number(v))
+            .None => .Ok(.NonNumeric)
+        }
+    }
+    return match adr_scalar_array_element(prop, index)? {
+        .Some(value) => .Ok(.Number(value))
+        .None => .Ok(.NonNumeric)
+    }
+}
+
+priv fn adr_resolve_custom_property(
+    id: ba_blend.Value,
+    path: str,
+    budget: adr_Budget,
+) -> Result<PropValue, adr_Bad> {
+    let .Some(segments) = adr_parse_rna_path(path) else {
+        return .Err(adr_Bad.Fail)
+    }
+    let root_opt: Option<ba_blend.Value> = .None
+    let skip = 0u64
+    let pb = adr_pose_bone_property(segments)
+    if pb is .Some(pair) {
+        let group_old = match adr_budget_pose_group(budget, id, pair.0) {
+            .Some(v) => v
+            .None => return .Err(adr_Bad.Fail)
+        }
+        let group_opt = id.file.get(group_old)
+        if group_opt is .None {
+            return .Err(adr_Bad.Fail)
+        }
+        root_opt = group_opt
+        skip = 3u64
+    } else if segments.len() >= 1u64 && adr_seg_is_key(segments[0u64]) {
+        let props_opt = id.follow("id.properties")
+        if props_opt is .None {
+            props_opt = id.follow("properties")
+        }
+        if props_opt is .None {
+            return .Err(adr_Bad.Fail)
+        }
+        root_opt = props_opt
+        skip = 0u64
+    } else {
+        return .Err(adr_Bad.Fail)
+    }
+    let root = match root_opt {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    if skip >= segments.len() {
+        return .Err(adr_Bad.Fail)
+    }
+    let first = match segments[skip].clone() {
+        .Key(k) => k
+        _ => return .Err(adr_Bad.Fail)
+    }
+    if adr_prop_type(root) != adr_IDP_GROUP {
+        return .Err(adr_Bad.Fail)
+    }
+    let prop_opt = adr_find_group_child(root, first)
+    if prop_opt is .None {
+        return .Err(adr_Bad.Fail)
+    }
+    let prop = match prop_opt {
+        .Some(v) => v
+        .None => return .Err(adr_Bad.Fail)
+    }
+    return adr_resolve_custom_step(prop, segments, skip + 1u64)
+}
+
+priv fn adr_resolve_custom_step(
+    prop: ba_blend.Value,
+    segments: [PathSegment],
+    position: u64,
+) -> Result<PropValue, adr_Bad> {
+    if position >= segments.len() {
+        let ptype = adr_prop_type(prop)
+        if ptype == adr_IDP_ARRAY || ptype == adr_IDP_IDPARRAY {
+            return .Err(adr_Bad.Fail)
+        }
+        return match adr_property_number(prop) {
+            .Some(v) => .Ok(.Number(v))
+            .None => .Ok(.NonNumeric)
+        }
+    }
+    let next_pos = position + 1u64
+    let segment = segments[position].clone()
+    match segment {
+        .Key(key) => {
+            if adr_prop_type(prop) != adr_IDP_GROUP {
+                return .Err(adr_Bad.Fail)
+            }
+            let .Some(child) = adr_find_group_child(prop, key) else {
+                return .Err(adr_Bad.Fail)
+            }
+            return adr_resolve_custom_step(child, segments, next_pos)
+        }
+        .Member(name) => {
+            let kind = adr_prop_type(prop)
+            if kind == adr_IDP_GROUP {
+                let .Some(child) = adr_find_group_child(prop, name) else {
+                    return .Err(adr_Bad.Fail)
+                }
+                return adr_resolve_custom_step(child, segments, next_pos)
+            } else if kind == adr_IDP_ARRAY || kind == adr_IDP_IDPARRAY {
+                let .Some(len) = adr_array_len(prop) else {
+                    return .Err(adr_Bad.Fail)
+                }
+                let .Some(index) = adr_member_index(name, len) else {
+                    return .Err(adr_Bad.Fail)
+                }
+                if next_pos != segments.len() {
+                    return .Err(adr_Bad.Fail)
+                }
+                return adr_resolve_array_member(prop, index)
+            } else {
+                return .Err(adr_Bad.Fail)
+            }
+        }
+        .Index(raw) => {
+            let .Some(index) = adr_try_u64_i64(raw) else {
+                return .Err(adr_Bad.Fail)
+            }
+            let kind = adr_prop_type(prop)
+            if kind == adr_IDP_ARRAY {
+                let subtype = adr_i32_or(prop.int("subtype"), -1i32)
+                if subtype == adr_IDP_GROUP {
+                    let .Some(child) = adr_id_array_group_item(prop, index)? else {
+                        return .Err(adr_Bad.Fail)
+                    }
+                    return adr_resolve_custom_step(child, segments, next_pos)
+                } else {
+                    if next_pos != segments.len() {
+                        return .Err(adr_Bad.Fail)
+                    }
+                    return match adr_scalar_array_element(prop, index)? {
+                        .Some(value) => .Ok(.Number(value))
+                        .None => .Ok(.NonNumeric)
+                    }
+                }
+            } else if kind == adr_IDP_IDPARRAY {
+                let .Some(child) = adr_idparray_item(prop, index)? else {
+                    return .Err(adr_Bad.Fail)
+                }
+                return adr_resolve_custom_step(child, segments, next_pos)
+            } else {
+                return .Err(adr_Bad.Fail)
+            }
+        }
+    }
+}
+
+priv fn adr_seg_is_key(seg: PathSegment) -> bool {
+    match seg {
+        .Key(_) => true
+        _ => false
+    }
+}
+
+priv fn adr_index_of(seg: PathSegment, max: u64) -> Option<u64> {
+    match seg {
+        .Index(i) => {
+            if i < 0i64 {
+                return .None
+            }
+            let u = i.to_u64()
+            if u < max {
+                return .Some(u)
+            }
+            return .None
+        }
+        .Member(m) => return adr_member_index(m, max)
+        _ => return .None
+    }
+}
+
+priv fn adr_channel_comp(
+    v: ba_blend.Value,
+    field: str,
+    idx: u64,
+    prefix: str,
+) -> Option<(f64, Option<(str, i32)>)> {
+    let val = 0.0f32
+    if field == "location" {
+        if idx >= 3u64 {
+            return .None
+        }
+        val = v.floats3("loc")[idx]
+    } else if field == "rotation_euler" {
+        if idx >= 3u64 {
+            return .None
+        }
+        if prefix.is_empty() {
+            val = v.floats3("rot")[idx]
+        } else {
+            val = v.floats3("eul")[idx]
+        }
+    } else if field == "rotation_quaternion" {
+        if idx >= 4u64 {
+            return .None
+        }
+        val = v.floats4("quat")[idx]
+    } else if field == "rotation_axis_angle" {
+        if idx >= 4u64 {
+            return .None
+        }
+        let ax = v.floats3("rotAxis")
+        let arr: [f32; 4] = [v.float("rotAngle"), ax[0u64], ax[1u64], ax[2u64]]
+        val = arr[idx]
+    } else if field == "scale" {
+        if idx >= 3u64 {
+            return .None
+        }
+        val = v.floats3("size")[idx]
+    } else {
+        return .None
+    }
+    let key_path = if prefix.is_empty() {
+        field.clone()
+    } else {
+        "${prefix}.${field}"
+    }
+    return .Some((val.to_f64(), .Some((key_path, idx.to_i32()))))
+}
+
+priv fn adr_resolve_builtin_rna(
+    id: ba_blend.Value,
+    path: str,
+) -> Option<(f64, Option<(str, i32)>)> {
+    let .Some(segments) = adr_parse_rna_path(path) else {
+        return .None
+    }
+    if segments.len() == 2u64 && id.ty == "Object" {
+        let field = match segments[0u64].clone() {
+            .Member(f) => f
+            _ => return .None
+        }
+        let max = if field.starts_with("rotation_q") || field.starts_with("rotation_a") {
+            4u64
+        } else {
+            3u64
+        }
+        let idx = match adr_index_of(segments[1u64].clone(), max) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return adr_channel_comp(id, field, idx, "")
+    }
+    if segments.len() == 5u64 {
+        let pose_m = match segments[0u64].clone() {
+            .Member(m) => m
+            _ => return .None
+        }
+        let bones_m = match segments[1u64].clone() {
+            .Member(m) => m
+            _ => return .None
+        }
+        if pose_m == "pose" && bones_m == "bones" {
+            let bone_name = match segments[2u64].clone() {
+                .Key(k) => k
+                _ => return .None
+            }
+            let field = match segments[3u64].clone() {
+                .Member(f) => f
+                _ => return .None
+            }
+            let pose = match id.follow("pose") {
+                .Some(v) => v
+                .None => return .None
+            }
+            let chans = match adr_list_values(pose, "chanbase") {
+                .Ok(v) => v
+                .Err(_) => return .None
+            }
+            let chan_opt: Option<ba_blend.Value> = .None
+            let ci = 0u64
+            while ci < chans.len() {
+                if chans[ci].string("name") == bone_name {
+                    chan_opt = .Some(chans[ci])
+                    break
+                }
+                ci += 1u64
+            }
+            let chan = match chan_opt {
+                .Some(v) => v
+                .None => return .None
+            }
+            let max = if field.starts_with("rotation_q") || field.starts_with("rotation_a") {
+                4u64
+            } else {
+                3u64
+            }
+            let idx = match adr_index_of(segments[4u64].clone(), max) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let escaped = std.text.replace(std.text.replace(bone_name, "\\", "\\\\"), "\"", "\\\"")
+            let prefix = "pose.bones[\"${escaped}\"]"
+            return adr_channel_comp(chan, field, idx, prefix)
+        }
+    }
+    return .None
+}
+
+priv fn adr_sample_datablock_at(
+    target: ba_blend.Value,
+    frame: f32,
+    mut visited: Set<u64>,
+) -> Values needs { ba_core.CoreOs } {
+    let out = adr_values_new()
+    let anim_opt = ba_blend.rig_anim_data(target)
+    if anim_opt is .Some(data) {
+        if data.action != 0u64 || data.tracks.len() > 0u64 {
+            let actions = target.file.actions()
+            let stacks = stacks(target.file, actions)
+            match evaluate_with(data, actions, frame, adr_values_new(), stacks) {
+                .Ok(sampled) => {
+                    out = sampled
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    let has_drivers = match target.follow("adt") {
+        .Some(adt) => adt.ptr("drivers.first") != 0u64
+        .None => false
+    }
+    if has_drivers && visited.insert(target.old) {
+        let drivers_res = adr_drivers_read_inner(target, .Some(frame), mut visited)
+        match drivers_res {
+            .Ok(drivers) => {
+                let driven = out.clone()
+                let eval_res = drivers.evaluate(frame, mut driven)
+                match eval_res {
+                    .Ok(_) => {
+                        out = driven
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        let _ = visited.remove(target.old)
+    }
+    return out
+}
+
+priv fn adr_split_trailing_component(path: str) -> (str, Option<i32>) {
+    let open_opt = ba_core.str_rfind(path, "[")
+    if open_opt is .Some(open) && path.ends_with("]") {
+        if path.len() >= open + 2u64 {
+            let inner = path[open + 1u64..path.len() - 1u64]
+            match ba_core.parse_i32(inner) {
+                .Ok(idx) => {
+                    if idx >= 0i32 {
+                        return (path[0u64..open].clone(), .Some(idx))
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if ba_core.str_rsplit_once(path, ".") is .Some(parts) {
+        let base = parts.0
+        let tail = parts.1
+        if adr_member_index(tail, 4u64) is .Some(idx) {
+            return (base, .Some(idx.to_i32()))
+        }
+    }
+    return (path.clone(), .None)
+}
+
+priv fn adr_resolve_node_tree_value(
+    tree_val: ba_blend.Value,
+    rel_path: str,
+    frame: f32,
+    mut visited: Set<u64>,
+) -> Option<f64> needs { ba_core.CoreOs } {
+    let split = adr_split_trailing_component(rel_path)
+    let socket_path = split.0
+    let comp = split.1
+    let parsed = match parse_node_socket_default_path(socket_path) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let entry = match parsed {
+        .Some(v) => v
+        .None => return .None
+    }
+    let node_name = entry.0
+    let is_output = entry.1
+    let selector = entry.2
+    let tree = ba_blend.NodeTree.from_value(tree_val)
+    let sampled = adr_sample_datablock_at(tree_val, frame, mut visited)
+    let values = sampled.entries_cloned()
+    let vi = 0u64
+    while vi < values.len() {
+        let key = values[vi].0.clone()
+        let property = key.path
+        let index = key.index.to_i32()
+        let value = values[vi].1
+        vi += 1u64
+        let _ = match apply_node_tree(mut tree, property, index, value) {
+            .Ok(b) => b
+            .Err(_) => false
+        }
+    }
+    let node_idx = 0u64
+    let found_idx = 0u64
+    while node_idx < tree.nodes.len() {
+        if tree.nodes[node_idx].name == node_name || tree.nodes[node_idx].label == node_name {
+            found_idx = node_idx + 1u64
+            break
+        }
+        node_idx += 1u64
+    }
+    if found_idx == 0u64 {
+        return .None
+    }
+    let ni = found_idx - 1u64
+    let sock_idx = 0u64
+    let sock_found = 0u64
+    if is_output {
+        let sockets = tree.nodes[ni].outputs
+        let l = sockets.len()
+        let sel = selector.clone()
+        match sel {
+            .Index(i) => {
+                if i < l {
+                    sock_idx = i
+                    sock_found = 1u64
+                }
+            }
+            .Name(name) => {
+                let si = 0u64
+                while si < l {
+                    if sockets[si].identifier == name {
+                        sock_idx = si
+                        sock_found = 1u64
+                        break
+                    }
+                    si += 1u64
+                }
+                if sock_found == 0u64 {
+                    let sj = 0u64
+                    while sj < l {
+                        if sockets[sj].name == name {
+                            sock_idx = sj
+                            sock_found = 1u64
+                            break
+                        }
+                        sj += 1u64
+                    }
+                }
+            }
+        }
+    } else {
+        let sockets = tree.nodes[ni].inputs
+        let l = sockets.len()
+        let sel = selector.clone()
+        match sel {
+            .Index(i) => {
+                if i < l {
+                    sock_idx = i
+                    sock_found = 1u64
+                }
+            }
+            .Name(name) => {
+                let si = 0u64
+                while si < l {
+                    if sockets[si].identifier == name {
+                        sock_idx = si
+                        sock_found = 1u64
+                        break
+                    }
+                    si += 1u64
+                }
+                if sock_found == 0u64 {
+                    let sj = 0u64
+                    while sj < l {
+                        if sockets[sj].name == name {
+                            sock_idx = sj
+                            sock_found = 1u64
+                            break
+                        }
+                        sj += 1u64
+                    }
+                }
+            }
+        }
+    }
+    if sock_found == 0u64 {
+        return .None
+    }
+    let dv = if is_output {
+        tree.nodes[ni].outputs[sock_idx].default.clone()
+    } else {
+        tree.nodes[ni].inputs[sock_idx].default.clone()
+    }
+    let comp_val = match comp {
+        .Some(c) => c
+        .None => 0i32
+    }
+    let idx = comp_val.to_u64()
+    match dv {
+        .Float(v) => {
+            if comp_val == 0i32 {
+                return .Some(v.to_f64())
+            }
+            return .None
+        }
+        .Int(v) => {
+            if comp_val == 0i32 {
+                return .Some(v.to_f64())
+            }
+            return .None
+        }
+        .Menu(v) => {
+            if comp_val == 0i32 {
+                return .Some(v.to_f64())
+            }
+            return .None
+        }
+        .Bool(v) => {
+            if comp_val == 0i32 {
+                if v {
+                    return .Some(1.0f64)
+                }
+                return .Some(0.0f64)
+            }
+            return .None
+        }
+        .Color(c) => {
+            if idx < 4u64 {
+                return .Some(c[idx].to_f64())
+            }
+            return .None
+        }
+        .Vector(v) => {
+            if idx < 3u64 {
+                return .Some(v[idx].to_f64())
+            }
+            return .None
+        }
+        _ => return .None
+    }
+}
+
+priv fn adr_is_zero16(a: [f32; 16]) -> bool {
+    let i = 0u64
+    while i < 16u64 {
+        if a[i] != 0.0f32 {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn adr_object_local_transform_at(
+    ob: ba_blend.Value,
+    frame: f32,
+    mut visited: Set<u64>,
+) -> Option<(Transform, math.Mat4)> needs { ba_core.CoreOs } {
+    let q = ob.floats4("quat")
+    let loc = ob.floats3("loc")
+    let rot = ob.floats3("rot")
+    let axis = ob.floats3("rotAxis")
+    let size = ob.floats3("size")
+    let t = Transform {
+        location: math.Vec3.new(loc[0u64], loc[1u64], loc[2u64])
+        rotation_euler: math.Vec3.new(rot[0u64], rot[1u64], rot[2u64])
+        rotation_quaternion: math.Quat.from_xyzw(q[1u64], q[2u64], q[3u64], q[0u64])
+        axis: math.Vec3.new(axis[0u64], axis[1u64], axis[2u64])
+        angle: ob.float("rotAngle")
+        rotation_mode: ob.int("rotmode").to_i32()
+        scale: math.Vec3.new(size[0u64], size[1u64], size[2u64])
+    }
+    let sampled = adr_sample_datablock_at(ob, frame, mut visited)
+    let values = sampled.entries_cloned()
+    let vi = 0u64
+    while vi < values.len() {
+        let key = values[vi].0.clone()
+        let name = key.path
+        let index = key.index.to_i32()
+        let value = values[vi].1
+        vi += 1u64
+        let _ = match apply_transform(mut t, name, index, value) {
+            .Ok(b) => b
+            .Err(_) => false
+        }
+    }
+    let dq = ob.floats4("dquat")
+    let drot = ob.floats3("drot")
+    let dax = ob.floats3("drotAxis")
+    let delta = Transform {
+        location: math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        rotation_euler: math.Vec3.new(drot[0u64], drot[1u64], drot[2u64])
+        rotation_quaternion: math.Quat.from_xyzw(dq[1u64], dq[2u64], dq[3u64], dq[0u64])
+        axis: math.Vec3.new(dax[0u64], dax[1u64], dax[2u64])
+        angle: ob.float("drotAngle")
+        rotation_mode: t.rotation_mode
+        scale: math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+    }
+    let full = t.clone()
+    let dloc = ob.floats3("dloc")
+    full.location = full.location.add(math.Vec3.new(dloc[0u64], dloc[1u64], dloc[2u64]))
+    if ob.field("dscale") is .Some(_) {
+        let ds = ob.floats3("dscale")
+        full.scale = full.scale.mul(math.Vec3.new(ds[0u64], ds[1u64], ds[2u64]))
+    }
+    let m = match full.matrix() {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let dm = match delta.matrix() {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let prod = dm.mul(m)
+    let local = math.Mat4.from_cols(prod.x_axis, prod.y_axis, prod.z_axis, m.w_axis)
+    return .Some((t, local))
+}
+
+priv fn adr_object_world_matrix_at(
+    ob: ba_blend.Value,
+    frame: f32,
+    mut visited: Set<u64>,
+    mut chain: Set<u64>,
+) -> Option<math.Mat4> needs { ba_core.CoreOs } {
+    if !chain.insert(ob.old) {
+        return .None
+    }
+    let local_res = adr_object_local_transform_at(ob, frame, mut visited)
+    let local = match local_res {
+        .Some(v) => v.1
+        .None => return .None
+    }
+    let out_opt: Option<math.Mat4> = .None
+    let parent_opt = ob.follow("parent")
+    if parent_opt is .Some(parent0) {
+        if parent0.ty == "Object" {
+            let parent = parent0
+            let inv = ob.floats16("parentinv")
+            let with_inv = if !adr_is_zero16(inv) {
+                ba_core.mat4_from_cols16(inv).mul(local)
+            } else {
+                local
+            }
+            let pw_res = adr_object_world_matrix_at(parent, frame, mut visited, mut chain)
+            match pw_res {
+                .Some(pw) => {
+                    out_opt = .Some(pw.mul(with_inv))
+                }
+                .None => return .None
+            }
+        } else {
+            out_opt = .Some(local)
+        }
+    } else {
+        out_opt = .Some(local)
+    }
+    let _ = chain.remove(ob.old)
+    return out_opt
+}
+
+priv fn adr_rig_bone_pose(
+    id: ba_blend.Value,
+    bone_name: str,
+    frame: f32,
+) -> Option<(math.Mat4, math.Mat4)> needs { ba_core.CoreOs } {
+    let data_opt = id.follow("data")
+    if data_opt is .Some(_) {
+        let data = match data_opt {
+            .Some(v) => v
+            .None => return .None
+        }
+        if data.ty != "bArmature" {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let idname = id.id_name()
+    if idname.is_empty() {
+        return .None
+    }
+    let mesh_names: [str] = []
+    let rig_res = Rig.read(id.file, idname, mesh_names)
+    let rig = match rig_res {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let bone_idx_opt: Option<u64> = rig.pose().names().lookup_str(bone_name)
+    let bone_idx = match bone_idx_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    let eval_res = rig.evaluate(frame)
+    let eval = match eval_res {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if bone_idx >= eval.bones.len() {
+        return .None
+    }
+    return .Some((eval.world, eval.bones[bone_idx]))
+}
+
+priv fn adr_bone_local_transform_at(
+    ob: ba_blend.Value,
+    bone_name: str,
+    frame: f32,
+    mut visited: Set<u64>,
+) -> Option<Transform> needs { ba_core.CoreOs } {
+    let .Some(pose) = ob.follow("pose") else {
+        return .None
+    }
+    let chans = match adr_list_values(pose, "chanbase") {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let chan_opt: Option<ba_blend.Value> = .None
+    let ci = 0u64
+    while ci < chans.len() {
+        if chans[ci].string("name") == bone_name {
+            chan_opt = .Some(chans[ci])
+            break
+        }
+        ci += 1u64
+    }
+    let chan = match chan_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    let q = chan.floats4("quat")
+    let loc = chan.floats3("loc")
+    let eul = chan.floats3("eul")
+    let axis = chan.floats3("rotAxis")
+    let size = chan.floats3("size")
+    let t = Transform {
+        location: math.Vec3.new(loc[0u64], loc[1u64], loc[2u64])
+        rotation_euler: math.Vec3.new(eul[0u64], eul[1u64], eul[2u64])
+        rotation_quaternion: math.Quat.from_xyzw(q[1u64], q[2u64], q[3u64], q[0u64])
+        axis: math.Vec3.new(axis[0u64], axis[1u64], axis[2u64])
+        angle: chan.float("rotAngle")
+        rotation_mode: chan.int("rotmode").to_i32()
+        scale: math.Vec3.new(size[0u64], size[1u64], size[2u64])
+    }
+    let sampled = adr_sample_datablock_at(ob, frame, mut visited)
+    let values = sampled.entries_cloned()
+    let escaped = std.text.replace(std.text.replace(bone_name, "\\", "\\\\"), "\"", "\\\"")
+    let prefix_dq = "pose.bones[\"${escaped}\"]"
+    let prefix_sq = "pose.bones['${bone_name}']"
+    let vi = 0u64
+    while vi < values.len() {
+        let key = values[vi].0.clone()
+        let path = key.path
+        let index = key.index.to_i32()
+        let value = values[vi].1
+        vi += 1u64
+        let rest_opt = ba_core.str_strip_prefix(path, prefix_dq)
+        if rest_opt is .None {
+            rest_opt = ba_core.str_strip_prefix(path, prefix_sq)
+        }
+        if rest_opt is .Some(rest) {
+            if ba_core.str_strip_prefix(rest, ".") is .Some(prop) {
+                let _ = match apply_transform(mut t, prop, index, value) {
+                    .Ok(b) => b
+                    .Err(_) => false
+                }
+            }
+        }
+    }
+    return .Some(t)
+}
+
+priv fn adr_target_matrix_and_trs_at(
+    target: ba_blend.Value,
+    frame: f32,
+    mut visited: Set<u64>,
+) -> Option<(math.Mat4, Transform, bool)> needs { ba_core.CoreOs } {
+    let .Some(id) = target.follow("id") else {
+        return .None
+    }
+    if id.ty != "Object" {
+        return .None
+    }
+    let flag = target.int("flag")
+    let local_space = (flag & 4i64) != 0i64
+    let transform_space = local_space && (flag & 8i64) == 0i64
+    let bone_name = target.string("pchan_name")
+    if !bone_name.is_empty() {
+        let bt = adr_bone_local_transform_at(id, bone_name, frame, mut visited)?
+        let bm = match bt.matrix() {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        if local_space {
+            return .Some((bm, bt, transform_space))
+        }
+        let chain = Set.new<u64>()
+        let ob_world = adr_object_world_matrix_at(id, frame, mut visited, mut chain)?
+        if adr_rig_bone_pose(id, bone_name, frame) is .Some(rp) {
+            return .Some((rp.0.mul(rp.1), bt, false))
+        }
+        return .Some((ob_world.mul(bm), bt, false))
+    }
+    let lo = adr_object_local_transform_at(id, frame, mut visited)?
+    let trs = lo.0
+    let local = lo.1
+    if local_space {
+        return .Some((local, trs, transform_space))
+    }
+    let chain = Set.new<u64>()
+    let world = adr_object_world_matrix_at(id, frame, mut visited, mut chain)?
+    return .Some((world, trs, false))
+}
+
+priv fn adr_compatible_eul(mut eul: [f32; 3], oldrot: [f32; 3]) {
+    let pi = ba_core.PI_F32
+    let tau = ba_core.TAU_F32
+    let i = 0u64
+    while i < 3u64 {
+        let deul = eul[i] - oldrot[i]
+        if deul > pi {
+            eul[i] = eul[i] - std.f32.floor((deul + pi) / tau) * tau
+        } else if deul < -pi {
+            eul[i] = eul[i] + std.f32.floor((-deul + pi) / tau) * tau
+        }
+        i += 1u64
+    }
+    let dx = std.f32.abs(eul[0u64] - oldrot[0u64])
+    let dy = std.f32.abs(eul[1u64] - oldrot[1u64])
+    let dz = std.f32.abs(eul[2u64] - oldrot[2u64])
+    let half = ba_core.FRAC_PI_2_F32
+    if dx > half && dy > half && dz > half {
+        let alt = [eul[0u64] + pi, pi - eul[1u64], eul[2u64] + pi]
+        let j = 0u64
+        while j < 3u64 {
+            let deul = alt[j] - oldrot[j]
+            if deul > pi {
+                alt[j] = alt[j] - std.f32.floor((deul + pi) / tau) * tau
+            } else if deul < -pi {
+                alt[j] = alt[j] + std.f32.floor((-deul + pi) / tau) * tau
+            }
+            j += 1u64
+        }
+        let adx = std.f32.abs(alt[0u64] - oldrot[0u64])
+        let ady = std.f32.abs(alt[1u64] - oldrot[1u64])
+        let adz = std.f32.abs(alt[2u64] - oldrot[2u64])
+        if adx + ady + adz < dx + dy + dz {
+            eul[0u64] = alt[0u64]
+            eul[1u64] = alt[1u64]
+            eul[2u64] = alt[2u64]
+        }
+    }
+}
+
+priv fn adr_eval_transform_var_at(
+    variable: ba_blend.Value,
+    frame: f32,
+    mut visited: Set<u64>,
+) -> Option<f64> needs { ba_core.CoreOs } {
+    let .Some(target) = adr_targets_at(variable, 0u64) else {
+        return .None
+    }
+    let res = adr_target_matrix_and_trs_at(target, frame, mut visited)?
+    let mat = res.0
+    let trs = res.1
+    let chan = match adr_try_i32(target.int("transChan")) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let rot_mode = adr_i32_or(target.int("rotation_mode"), 0i32)
+    if chan >= 0i32 && chan <= 2i32 {
+        let col = mat.w_axis.truncate()
+        if chan == 0i32 {
+            return .Some(col.x.to_f64())
+        }
+        if chan == 1i32 {
+            return .Some(col.y.to_f64())
+        }
+        return .Some(col.z.to_f64())
+    }
+    if chan >= 6i32 && chan <= 8i32 {
+        let col = if chan == 6i32 {
+            mat.x_axis.truncate()
+        } else if chan == 7i32 {
+            mat.y_axis.truncate()
+        } else {
+            mat.z_axis.truncate()
+        }
+        return .Some(col.length().to_f64())
+    }
+    if chan == 9i32 {
+        let m3 = math.Mat3.from_cols(
+            mat.x_axis.truncate(),
+            mat.y_axis.truncate(),
+            mat.z_axis.truncate(),
+        )
+        return .Some(std.f32.cbrt(std.f32.abs(m3.determinant())).to_f64())
+    }
+    if (chan >= 3i32 && chan <= 5i32) || chan == 10i32 {
+        if rot_mode == 7i32 {
+            let q = constraint_mat4_to_quat_blender(mat)
+            let qi = if chan == 10i32 {
+                0u64
+            } else {
+                (chan - 2i32).to_u64()
+            }
+            return .Some(q[qi].to_f64())
+        } else if rot_mode >= 8i32 && rot_mode <= 10i32 {
+            let axis = (rot_mode - 8i32).to_u64()
+            let q = constraint_mat4_to_quat_blender(mat)
+            if q[0u64] < 0.0f32 {
+                let j = 0u64
+                while j < 4u64 {
+                    q[j] = -q[j]
+                    j += 1u64
+                }
+            }
+            let t = std.f32.atan2(q[axis + 1u64], q[0u64])
+            if chan != 10i32 && (chan - 3i32).to_u64() == axis {
+                return .Some((2.0f32 * t).to_f64())
+            }
+            let sc = std.f32.sin_cos(t)
+            let sin_t = sc.0
+            let cos_t = sc.1
+            let twist_inv = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            twist_inv[0u64] = cos_t
+            twist_inv[axis + 1u64] = -sin_t
+            let swing = math.Quat.from_xyzw(q[1u64], q[2u64], q[3u64], q[0u64]).mul(
+                math.Quat.from_xyzw(twist_inv[1u64], twist_inv[2u64], twist_inv[3u64], twist_inv[0u64]),
+            )
+            if chan == 10i32 {
+                let w = std.f32.clamp(swing.w, -1.0f32, 1.0f32)
+                return .Some((2.0f32 * std.f32.acos(w)).to_f64())
+            }
+            let ci = (chan - 3i32).to_u64()
+            let comp = if ci == 0u64 {
+                swing.x
+            } else if ci == 1u64 {
+                swing.y
+            } else {
+                swing.z
+            }
+            let cv = std.f32.clamp(comp, -1.0f32, 1.0f32)
+            return .Some((2.0f32 * std.f32.asin(cv)).to_f64())
+        } else if chan == 10i32 {
+            return .Some(0.0f64)
+        } else {
+            let angles_res = constraint_driver_rotation_channels(mat, trs.rotation_mode, rot_mode)
+            let angles = match angles_res {
+                .Ok(v) => v
+                .Err(_) => return .None
+            }
+            let rot_eul = [trs.rotation_euler.x, trs.rotation_euler.y, trs.rotation_euler.z]
+            if rot_mode == 0i32 && trs.rotation_mode > 0i32 {
+                adr_compatible_eul(mut angles, rot_eul)
+            }
+            return .Some(angles[(chan - 3i32).to_u64()].to_f64())
+        }
+    }
+    return .None
+}
+
+priv fn adr_target_rotdiff_matrix_at(
+    target: ba_blend.Value,
+    frame: f32,
+    mut visited: Set<u64>,
+) -> Option<math.Mat4> needs { ba_core.CoreOs } {
+    let .Some(id) = target.follow("id") else {
+        return .None
+    }
+    if id.ty != "Object" {
+        return .None
+    }
+    let bone_name = target.string("pchan_name")
+    if !bone_name.is_empty() {
+        if !visited.contains(id.old) {
+            if adr_rig_bone_pose(id, bone_name, frame) is .Some(rp) {
+                return .Some(rp.1)
+            }
+        }
+        let pose_opt = id.follow("pose")
+        if pose_opt is .Some(pose) {
+            let chans = match adr_list_values(pose, "chanbase") {
+                .Ok(v) => v
+                .Err(_) => return .None
+            }
+            let chan_opt: Option<ba_blend.Value> = .None
+            let ci = 0u64
+            while ci < chans.len() {
+                if chans[ci].string("name") == bone_name {
+                    chan_opt = .Some(chans[ci])
+                    break
+                }
+                ci += 1u64
+            }
+            let chan = match chan_opt {
+                .Some(v) => v
+                .None => return .None
+            }
+            let pm = chan.floats16("pose_mat")
+            if !adr_is_zero16(pm) {
+                return .Some(ba_core.mat4_from_cols16(pm))
+            }
+        }
+        let bt = adr_bone_local_transform_at(id, bone_name, frame, mut visited)?
+        return match bt.matrix() {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+    }
+    let chain = Set.new<u64>()
+    return adr_object_world_matrix_at(id, frame, mut visited, mut chain)
+}
+
+priv fn adr_read_sdna_scalar(
+    owner: ba_blend.Value,
+    field_name: str,
+    idx: u64,
+) -> Option<f64> {
+    let field_opt: Option<ba_blend.Value> = match owner.field(field_name) {
+        .Some(f) => f.at(idx)
+        .None => Option<ba_blend.Value>.None
+    }
+    let .Some(field) = field_opt else {
+        return .None
+    }
+    let ty = field.ty
+    if ty == "float" && field.data.len() == 4u64 {
+        return .Some(field.float("").to_f64())
+    }
+    if ty == "double" && field.data.len() == 8u64 {
+        let bits = std.bytes.load_u64_le(field.data, 0u64)
+        return .Some(std.f64.from_bits(bits))
+    }
+    if ty == "int" || ty == "short" || ty == "char" || ty == "uchar" || ty == "ushort" || ty == "uint" || ty == "int8_t" || ty == "uint8_t" || ty == "int16_t" || ty == "uint16_t" || ty == "int32_t" || ty == "uint32_t" || ty == "bool" {
+        return .Some(field.int("").to_f64())
+    }
+    return .None
+}
+
+priv fn adr_modifier_group(md: ba_blend.Value) -> Option<ba_blend.Value> from { md } {
+    if md.follow("settings.properties") is .Some(g) {
+        return .Some(g)
+    }
+    if md.follow("settings_legacy.properties") is .Some(g) {
+        return .Some(g)
+    }
+    return md.follow("properties")
+}
+
+priv fn adr_resolve_constraint_prop(
+    con: ba_blend.Value,
+    segs: [PathSegment],
+    start: u64,
+) -> Option<f64> {
+    if start > segs.len() {
+        return .None
+    }
+    let count = segs.len() - start
+    if count == 1u64 {
+        let name = match segs[start].clone() {
+            .Member(m) => m
+            _ => return .None
+        }
+        if name == "influence" {
+            return .Some(con.float("enforce").to_f64())
+        }
+        if name == "mute" {
+            if (con.int("flag") & adr_CONSTRAINT_OFF) != 0i64 {
+                return .Some(1.0f64)
+            }
+            return .Some(0.0f64)
+        }
+        if name == "enabled" {
+            if (con.int("flag") & adr_CONSTRAINT_OFF) == 0i64 {
+                return .Some(1.0f64)
+            }
+            return .Some(0.0f64)
+        }
+        if con.follow("data") is .Some(d) {
+            if adr_read_sdna_scalar(d, name, 0u64) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        return adr_read_sdna_scalar(con, name, 0u64)
+    }
+    if count == 2u64 {
+        let name = match segs[start].clone() {
+            .Member(m) => m
+            _ => return .None
+        }
+        let last = segs[start + 1u64].clone()
+        let idx = match last {
+            .Index(i) => {
+                if i < 0i64 {
+                    return .None
+                }
+                i.to_u64()
+            }
+            .Member(m) => match adr_member_index(m, 4u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            _ => return .None
+        }
+        if con.follow("data") is .Some(d) {
+            if adr_read_sdna_scalar(d, name, idx) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        return adr_read_sdna_scalar(con, name, idx)
+    }
+    return .None
+}
+
+priv fn adr_resolve_modifier_prop(
+    md: ba_blend.Value,
+    segs: [PathSegment],
+    start: u64,
+) -> Option<f64> {
+    if start > segs.len() {
+        return .None
+    }
+    let count = segs.len() - start
+    if count == 1u64 {
+        let seg = segs[start].clone()
+        if seg is .Key(key) {
+            let group = match adr_modifier_group(md) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let child = match adr_find_group_child(group, key) {
+                .Some(v) => v
+                .None => return .None
+            }
+            return adr_property_number(child)
+        }
+        let name = match seg {
+            .Member(m) => m
+            _ => return .None
+        }
+        let mode = if md.field("modifier.mode") is .Some(_) {
+            md.int("modifier.mode")
+        } else {
+            md.int("mode")
+        }
+        if name == "show_viewport" {
+            if (mode & adr_MODIFIER_MODE_REALTIME) != 0i64 {
+                return .Some(1.0f64)
+            }
+            return .Some(0.0f64)
+        }
+        if name == "show_render" {
+            if (mode & adr_MODIFIER_MODE_RENDER) != 0i64 {
+                return .Some(1.0f64)
+            }
+            return .Some(0.0f64)
+        }
+        if name == "show_in_editmode" {
+            if (mode & adr_MODIFIER_MODE_EDITMODE) != 0i64 {
+                return .Some(1.0f64)
+            }
+            return .Some(0.0f64)
+        }
+        let ty = md.ty
+        let alias = if name == "render_levels" {
+            "renderLevels"
+        } else if name == "thickness" && md.field("offset") is .Some(_) && ty == "SolidifyModifierData" {
+            "offset"
+        } else if name == "offset" && ty == "SolidifyModifierData" {
+            "offset_fac"
+        } else if name == "width" && ty == "BevelModifierData" {
+            "value"
+        } else if name == "segments" && ty == "BevelModifierData" {
+            "res"
+        } else if name == "angle_limit" && ty == "BevelModifierData" {
+            "bevel_angle"
+        } else if name == "ratio" && ty == "DecimateModifierData" {
+            "percent"
+        } else if name == "mid_level" && ty == "DisplaceModifierData" {
+            "midlevel"
+        } else {
+            name.clone()
+        }
+        if adr_read_sdna_scalar(md, alias, 0u64) is .Some(v) {
+            return .Some(v)
+        }
+        return adr_read_sdna_scalar(md, name, 0u64)
+    }
+    if count == 2u64 {
+        let seg = segs[start].clone()
+        let second = segs[start + 1u64].clone()
+        if seg is .Key(_) {
+            let key = match seg {
+                .Key(k) => k
+                _ => return .None
+            }
+            let idx = match second {
+                .Index(i) => {
+                    if i < 0i64 {
+                        return .None
+                    }
+                    i.to_u64()
+                }
+                _ => return .None
+            }
+            let group = match adr_modifier_group(md) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let child = match adr_find_group_child(group, key) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let member = match adr_resolve_array_member(child, idx) {
+                .Ok(v) => v
+                .Err(_) => return .None
+            }
+            return match member {
+                .Number(v) => .Some(v)
+                .NonNumeric => .Some(0.0f64)
+            }
+        }
+        let name = match seg {
+            .Member(m) => m
+            _ => return .None
+        }
+        let idx = match second {
+            .Index(i) => {
+                if i < 0i64 {
+                    return .None
+                }
+                i.to_u64()
+            }
+            .Member(m) => match adr_member_index(m, 4u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            _ => return .None
+        }
+        return adr_read_sdna_scalar(md, name, idx)
+    }
+    return .None
+}
+
+priv fn adr_resolve_key_block_prop(
+    key: ba_blend.Value,
+    segs: [PathSegment],
+    start: u64,
+) -> Option<f64> {
+    if start >= segs.len() {
+        return .None
+    }
+    let blocks = match adr_list_values(key, "block") {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let selector = segs[start].clone()
+    let kb_opt: Option<ba_blend.Value> = .None
+    match selector {
+        .Key(name) => {
+            let i = 0u64
+            while i < blocks.len() {
+                if blocks[i].string("name") == name {
+                    kb_opt = .Some(blocks[i])
+                    break
+                }
+                i += 1u64
+            }
+        }
+        .Index(raw) => {
+            if raw >= 0i64 {
+                let ui = raw.to_u64()
+                if ui < blocks.len() {
+                    kb_opt = .Some(blocks[ui])
+                }
+            }
+        }
+        _ => return .None
+    }
+    let kb = match kb_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    let rstart = start + 1u64
+    if segs.len() != rstart + 1u64 {
+        return .None
+    }
+    let name = match segs[rstart].clone() {
+        .Member(m) => m
+        _ => return .None
+    }
+    if name == "value" {
+        return .Some(kb.float("curval").to_f64())
+    }
+    if name == "slider_min" {
+        return .Some(kb.float("slidermin").to_f64())
+    }
+    if name == "slider_max" {
+        return .Some(kb.float("slidermax").to_f64())
+    }
+    if name == "mute" {
+        if (kb.int("flag") & adr_KEYBLOCK_MUTE) != 0i64 {
+            return .Some(1.0f64)
+        }
+        return .Some(0.0f64)
+    }
+    return adr_read_sdna_scalar(kb, name, 0u64)
+}
+
+priv fn adr_resolve_view_layer_prop(vl: ba_blend.Value, path: str) -> Option<f64> {
+    let .Some(segments) = adr_parse_rna_path(path) else {
+        return .None
+    }
+    if segments.len() == 1u64 {
+        let seg = segments[0u64].clone()
+        if seg is .Key(_) {
+            let key = match seg {
+                .Key(k) => k
+                _ => return .None
+            }
+            let group = match vl.follow("id_properties") {
+                .Some(v) => v
+                .None => return .None
+            }
+            let child = match adr_find_group_child(group, key) {
+                .Some(v) => v
+                .None => return .None
+            }
+            return adr_property_number(child)
+        }
+        let name = match seg {
+            .Member(m) => m
+            _ => return .None
+        }
+        if name == "use" {
+            if (vl.int("flag") & adr_VIEW_LAYER_RENDER) != 0i64 {
+                return .Some(1.0f64)
+            }
+            return .Some(0.0f64)
+        }
+        if name == "samples" {
+            return adr_read_sdna_scalar(vl, "samples", 0u64)
+        }
+        if name == "pass_alpha_threshold" {
+            if adr_read_sdna_scalar(vl, "passalpha", 0u64) is .Some(v) {
+                return .Some(v)
+            }
+            return adr_read_sdna_scalar(vl, "pass_alpha_threshold", 0u64)
+        }
+        return adr_read_sdna_scalar(vl, name, 0u64)
+    }
+    return .None
+}
+
+priv fn adr_active_scene_of(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let cur_old = globs[0u64].ptr("curscene")
+        if cur_old != 0u64 {
+            if file.get(cur_old) is .Some(cur) {
+                if cur.ty == "Scene" {
+                    return .Some(cur)
+                }
+            }
+        }
+    }
+    let scs = file.ids("SC")
+    if scs.len() > 0u64 {
+        let sc_old = scs[0u64].old
+        return file.get(sc_old)
+    }
+    return .None
+}
+
+priv fn adr_active_view_layer_of(
+    file: ba_blend.Blend,
+    scene: ba_blend.Value,
+) -> Option<ba_blend.Value> from { file, scene } {
+    let layers = match adr_list_values(scene, "view_layers") {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let wms = file.ids("WM")
+    if wms.len() > 0u64 {
+        if adr_list_values(wms[0u64], "windows") is .Ok(windows) {
+            let wi = 0u64
+            while wi < windows.len() {
+                let name = windows[wi].string("view_layer_name")
+                if !name.is_empty() {
+                    let li = 0u64
+                    while li < layers.len() {
+                        if layers[li].string("name") == name {
+                            return .Some(layers[li])
+                        }
+                        li += 1u64
+                    }
+                }
+                wi += 1u64
+            }
+        }
+    }
+    if layers.len() > 0u64 {
+        return .Some(layers[0u64])
+    }
+    return .None
+}
+
+priv fn adr_seg_is_member(seg: PathSegment, name: str) -> bool {
+    match seg {
+        .Member(m) => return m == name
+        _ => return false
+    }
+}
+
+priv fn adr_resolve_static_rna(id: ba_blend.Value, path: str) -> Option<f64> {
+    let .Some(segments) = adr_parse_rna_path(path) else {
+        return .None
+    }
+    let n = segments.len()
+    if n >= 2u64 && id.ty == "Key" && adr_seg_is_member(segments[0u64].clone(), "key_blocks") {
+        return adr_resolve_key_block_prop(id, segments, 1u64)
+    }
+    if n >= 2u64 && id.ty == "Object" && adr_seg_is_member(segments[0u64].clone(), "modifiers") && adr_seg_is_key(segments[1u64].clone()) {
+        let name = match segments[1u64].clone() {
+            .Key(k) => k
+            _ => return .None
+        }
+        let mds = id.list("modifiers")
+        let md_opt: Option<ba_blend.Value> = .None
+        let mi = 0u64
+        while mi < mds.len() {
+            let m = mds[mi]
+            mi += 1u64
+            let n_name = if m.field("modifier.name") is .Some(_) {
+                m.string("modifier.name")
+            } else {
+                m.string("name")
+            }
+            if n_name == name {
+                md_opt = .Some(m)
+                break
+            }
+        }
+        let md = match md_opt {
+            .Some(v) => v
+            .None => return .None
+        }
+        return adr_resolve_modifier_prop(md, segments, 2u64)
+    }
+    if n >= 2u64 && id.ty == "Object" && adr_seg_is_member(segments[0u64].clone(), "constraints") && adr_seg_is_key(segments[1u64].clone()) {
+        let name = match segments[1u64].clone() {
+            .Key(k) => k
+            _ => return .None
+        }
+        let cons = match adr_list_values(id, "constraints") {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        let con_opt: Option<ba_blend.Value> = .None
+        let ci = 0u64
+        while ci < cons.len() {
+            if cons[ci].string("name") == name {
+                con_opt = .Some(cons[ci])
+                break
+            }
+            ci += 1u64
+        }
+        let con = match con_opt {
+            .Some(v) => v
+            .None => return .None
+        }
+        return adr_resolve_constraint_prop(con, segments, 2u64)
+    }
+    if n >= 5u64
+        && adr_seg_is_member(segments[0u64].clone(), "pose")
+        && adr_seg_is_member(segments[1u64].clone(), "bones")
+        && adr_seg_is_key(segments[2u64].clone())
+        && adr_seg_is_member(segments[3u64].clone(), "constraints")
+        && adr_seg_is_key(segments[4u64].clone())
+    {
+        let bone_name = match segments[2u64].clone() {
+            .Key(k) => k
+            _ => return .None
+        }
+        let con_name = match segments[4u64].clone() {
+            .Key(k) => k
+            _ => return .None
+        }
+        let pose = match id.follow("pose") {
+            .Some(v) => v
+            .None => return .None
+        }
+        let chans = match adr_list_values(pose, "chanbase") {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        let chan_opt: Option<ba_blend.Value> = .None
+        let ci = 0u64
+        while ci < chans.len() {
+            if chans[ci].string("name") == bone_name {
+                chan_opt = .Some(chans[ci])
+                break
+            }
+            ci += 1u64
+        }
+        let chan = match chan_opt {
+            .Some(v) => v
+            .None => return .None
+        }
+        let cons = match adr_list_values(chan, "constraints") {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        let con_opt: Option<ba_blend.Value> = .None
+        let cj = 0u64
+        while cj < cons.len() {
+            if cons[cj].string("name") == con_name {
+                con_opt = .Some(cons[cj])
+                break
+            }
+            cj += 1u64
+        }
+        let con = match con_opt {
+            .Some(v) => v
+            .None => return .None
+        }
+        return adr_resolve_constraint_prop(con, segments, 5u64)
+    }
+    if n == 4u64
+        && adr_seg_is_member(segments[0u64].clone(), "pose")
+        && adr_seg_is_member(segments[1u64].clone(), "bones")
+        && adr_seg_is_key(segments[2u64].clone())
+    {
+        let bone_name = match segments[2u64].clone() {
+            .Key(k) => k
+            _ => return .None
+        }
+        let field = match segments[3u64].clone() {
+            .Member(f) => f
+            _ => return .None
+        }
+        let pose = match id.follow("pose") {
+            .Some(v) => v
+            .None => return .None
+        }
+        let chans = match adr_list_values(pose, "chanbase") {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        let chan_opt: Option<ba_blend.Value> = .None
+        let ci = 0u64
+        while ci < chans.len() {
+            if chans[ci].string("name") == bone_name {
+                chan_opt = .Some(chans[ci])
+                break
+            }
+            ci += 1u64
+        }
+        let chan = match chan_opt {
+            .Some(v) => v
+            .None => return .None
+        }
+        if field == "rotation_mode" {
+            return .Some(chan.int("rotmode").to_f64())
+        }
+        return adr_read_sdna_scalar(chan, field, 0u64)
+    }
+    if n >= 2u64
+        && id.ty == "Scene"
+        && adr_seg_is_member(segments[0u64].clone(), "view_layers")
+        && adr_seg_is_key(segments[1u64].clone())
+    {
+        let name = match segments[1u64].clone() {
+            .Key(k) => k
+            _ => return .None
+        }
+        let layers = match adr_list_values(id, "view_layers") {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        let vl_opt: Option<ba_blend.Value> = .None
+        let li = 0u64
+        while li < layers.len() {
+            if layers[li].string("name") == name {
+                vl_opt = .Some(layers[li])
+                break
+            }
+            li += 1u64
+        }
+        let vl = match vl_opt {
+            .Some(v) => v
+            .None => return .None
+        }
+        let after_opt = ba_core.str_find(path, "]")
+        let after = match after_opt {
+            .Some(v) => v + 1u64
+            .None => return .None
+        }
+        if after > path.len() {
+            return .None
+        }
+        let tail_src = path[after..path.len()].clone()
+        let tail = match ba_core.str_strip_prefix(tail_src, ".") {
+            .Some(t) => t
+            .None => tail_src
+        }
+        return adr_resolve_view_layer_prop(vl, tail)
+    }
+    let split = adr_split_trailing_component(path)
+    let base_path = split.0
+    let comp = split.1
+    let idx = match comp {
+        .Some(c) => c.to_u64()
+        .None => 0u64
+    }
+    let ty = id.ty
+    if ty == "Material" && base_path == "diffuse_color" {
+        let rgba = [id.float("r"), id.float("g"), id.float("b"), id.float("a")]
+        if idx < 4u64 {
+            return .Some(rgba[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Material" && base_path == "metallic" && comp is .None {
+        return .Some(id.float("metallic").to_f64())
+    }
+    if ty == "Material" && base_path == "roughness" && comp is .None {
+        return .Some(id.float("roughness").to_f64())
+    }
+    if ty == "Material" && base_path == "specular_intensity" && comp is .None {
+        return .Some(id.float("spec").to_f64())
+    }
+    if ty == "Material" && base_path == "pass_index" && comp is .None {
+        return .Some(id.int("index").to_f64())
+    }
+    if ty == "World" && base_path == "color" {
+        let rgb = [id.float("horr"), id.float("horg"), id.float("horb")]
+        if idx < 3u64 {
+            return .Some(rgb[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Camera" && base_path == "lens" && comp is .None {
+        return .Some(id.float("lens").to_f64())
+    }
+    if ty == "Camera" && base_path == "ortho_scale" && comp is .None {
+        return .Some(id.float("ortho_scale").to_f64())
+    }
+    if ty == "Camera" && base_path == "clip_start" && comp is .None {
+        return .Some(id.float("clipsta").to_f64())
+    }
+    if ty == "Camera" && base_path == "clip_end" && comp is .None {
+        return .Some(id.float("clipend").to_f64())
+    }
+    if ty == "Camera" && base_path == "shift_x" && comp is .None {
+        return .Some(id.float("shiftx").to_f64())
+    }
+    if ty == "Camera" && base_path == "shift_y" && comp is .None {
+        return .Some(id.float("shifty").to_f64())
+    }
+    if ty == "Camera" && base_path == "sensor_width" && comp is .None {
+        return .Some(id.float("sensor_x").to_f64())
+    }
+    if ty == "Camera" && base_path == "sensor_height" && comp is .None {
+        return .Some(id.float("sensor_y").to_f64())
+    }
+    if ty == "Camera" && base_path == "dof.focus_distance" && comp is .None {
+        return .Some(id.float("dof.focus_distance").to_f64())
+    }
+    if ty == "Camera" && base_path == "dof.aperture_fstop" && comp is .None {
+        return .Some(id.float("dof.aperture_fstop").to_f64())
+    }
+    if ty == "Lamp" && base_path == "energy" && comp is .None {
+        if id.field("energy_new") is .Some(_) {
+            return .Some(id.float("energy_new").to_f64())
+        }
+        return .Some(id.float("energy").to_f64())
+    }
+    if ty == "Lamp" && base_path == "color" {
+        let rgb = [id.float("r"), id.float("g"), id.float("b")]
+        if idx < 3u64 {
+            return .Some(rgb[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Lamp" && base_path == "shadow_soft_size" && comp is .None {
+        return .Some(id.float("radius").to_f64())
+    }
+    if ty == "Lamp" && base_path == "spot_size" && comp is .None {
+        return .Some(id.float("spotsize").to_f64())
+    }
+    if ty == "Lamp" && base_path == "spot_blend" && comp is .None {
+        return .Some(id.float("spotblend").to_f64())
+    }
+    if ty == "Lamp" && base_path == "size" && comp is .None {
+        return .Some(id.float("area_size").to_f64())
+    }
+    if ty == "Lamp" && base_path == "size_y" && comp is .None {
+        return .Some(id.float("area_sizey").to_f64())
+    }
+    if ty == "Lamp" && base_path == "angle" && comp is .None {
+        return .Some(id.float("sun_angle").to_f64())
+    }
+    if ty == "Object" && base_path == "delta_location" {
+        let arr = id.floats3("dloc")
+        if idx < 3u64 {
+            return .Some(arr[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Object" && base_path == "delta_rotation_euler" {
+        let arr = id.floats3("drot")
+        if idx < 3u64 {
+            return .Some(arr[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Object" && base_path == "delta_rotation_quaternion" {
+        let arr = id.floats4("dquat")
+        if idx < 4u64 {
+            return .Some(arr[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Object" && base_path == "delta_scale" && id.field("dscale") is .Some(_) {
+        let arr = id.floats3("dscale")
+        if idx < 3u64 {
+            return .Some(arr[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Object" && base_path == "color" && id.field("color") is .Some(_) {
+        let arr = id.floats4("color")
+        if idx < 4u64 {
+            return .Some(arr[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Object" && base_path == "hide_viewport" && comp is .None {
+        if (id.int("visibility_flag") & adr_OB_HIDE_VIEWPORT) != 0i64 {
+            return .Some(1.0f64)
+        }
+        return .Some(0.0f64)
+    }
+    if ty == "Object" && base_path == "hide_render" && comp is .None {
+        if (id.int("visibility_flag") & adr_OB_HIDE_RENDER) != 0i64 {
+            return .Some(1.0f64)
+        }
+        return .Some(0.0f64)
+    }
+    if ty == "Object" && base_path == "pass_index" && comp is .None {
+        return .Some(id.int("index").to_f64())
+    }
+    if ty == "Object" && base_path == "rotation_mode" && comp is .None {
+        return .Some(id.int("rotmode").to_f64())
+    }
+    if ty == "Scene" && base_path == "gravity" {
+        let arr = id.floats3("physics_settings.gravity")
+        if idx < 3u64 {
+            return .Some(arr[idx].to_f64())
+        }
+        return .None
+    }
+    if ty == "Scene" && base_path == "view_settings.exposure" && comp is .None {
+        return .Some(id.float("view_settings.exposure").to_f64())
+    }
+    if ty == "Scene" && base_path == "view_settings.gamma" && comp is .None {
+        return .Some(id.float("view_settings.gamma").to_f64())
+    }
+    return adr_read_sdna_scalar(id, base_path, idx)
+}
+
+priv fn adr_resolve_single_prop_at(
+    id: ba_blend.Value,
+    path: str,
+    frame: f32,
+    mut budget: adr_Budget,
+    mut visited: Set<u64>,
+) -> Option<f64> needs { ba_core.CoreOs } {
+    if path.is_empty() {
+        return .None
+    }
+    if id.ty == "ViewLayer" {
+        return adr_resolve_view_layer_prop(id, path)
+    }
+    if id.ty == "bNodeTree" && path.starts_with("nodes[") {
+        return adr_resolve_node_tree_value(id, path, frame, mut visited)
+    }
+    let nt_rest = ba_core.str_strip_prefix(path, "node_tree.")
+    if nt_rest is .None {
+        nt_rest = ba_core.str_strip_prefix(path, "nodetree.")
+    }
+    if nt_rest is .Some(rest) {
+        if id.follow("nodetree") is .Some(tree) {
+            if tree.ty == "bNodeTree" {
+                return adr_resolve_node_tree_value(tree, rest, frame, mut visited)
+            }
+        }
+    }
+    if id.ty == "Object" {
+        if ba_core.str_strip_prefix(path, "data.") is .Some(rest) {
+            if id.follow("data") is .Some(data) {
+                return adr_resolve_single_prop_at(data, rest, frame, mut budget, mut visited)
+            }
+        }
+        if ba_core.str_strip_prefix(path, "data[") is .Some(rest) {
+            if id.follow("data") is .Some(data) {
+                let newp = "[${rest}"
+                return adr_resolve_single_prop_at(data, newp, frame, mut budget, mut visited)
+            }
+        }
+    }
+    let ty = id.ty
+    if (ty == "Mesh" || ty == "Curve" || ty == "Lattice") && ba_core.str_strip_prefix(path, "shape_keys.") is .Some(rest) {
+        if id.follow("key") is .Some(key) {
+            if key.ty == "Key" {
+                return adr_resolve_single_prop_at(key, rest, frame, mut budget, mut visited)
+            }
+        }
+    }
+    if ty == "Scene" {
+        if ba_core.str_strip_prefix(path, "world.") is .Some(rest) {
+            if id.follow("world") is .Some(world) {
+                return adr_resolve_single_prop_at(world, rest, frame, mut budget, mut visited)
+            }
+        }
+        if ba_core.str_strip_prefix(path, "camera.") is .Some(rest) {
+            if id.follow("camera") is .Some(cam) {
+                return adr_resolve_single_prop_at(cam, rest, frame, mut budget, mut visited)
+            }
+        }
+        if path == "frame_current" {
+            return .Some(std.f32.floor(frame).to_f64())
+        }
+        if path == "frame_subframe" {
+            return .Some((frame - std.f32.floor(frame)).to_f64())
+        }
+        if path == "frame_float" {
+            return .Some(frame.to_f64())
+        }
+        if path == "frame_start" {
+            return .Some(id.int("r.sfra").to_f64())
+        }
+        if path == "frame_end" {
+            return .Some(id.int("r.efra").to_f64())
+        }
+        if path == "render.fps" {
+            return .Some(id.int("r.frs_sec").to_f64())
+        }
+        if path == "render.fps_base" {
+            return .Some(id.float("r.frs_sec_base").to_f64())
+        }
+        if path == "render.resolution_x" {
+            return .Some(id.int("r.xsch").to_f64())
+        }
+        if path == "render.resolution_y" {
+            return .Some(id.int("r.ysch").to_f64())
+        }
+        if path == "render.dither_intensity" && id.field("r.dither_intensity") is .Some(_) {
+            return .Some(id.float("r.dither_intensity").to_f64())
+        }
+    }
+    let sampled = adr_sample_datablock_at(id, frame, mut visited)
+    if adr_values_get(sampled, path, 0i32) is .Some(v) {
+        return .Some(v.to_f64())
+    }
+    let split = adr_split_trailing_component(path)
+    let base_path = split.0
+    let comp = split.1
+    if comp is .Some(idx) {
+        if adr_values_get(sampled, base_path, idx) is .Some(v) {
+            return .Some(v.to_f64())
+        }
+    }
+    if adr_parse_rna_path(path) is .Some(segments) {
+        if adr_pose_bone_property(segments) is .Some(_) {
+            let _ = adr_budget_ensure_pose_properties(mut budget, id)
+        }
+    }
+    let prop_res = adr_resolve_custom_property(id, path, budget)
+    match prop_res {
+        .Ok(.Number(v)) => return .Some(v)
+        .Ok(.NonNumeric) => return .Some(0.0f64)
+        .Err(_) => {}
+    }
+    if adr_resolve_builtin_rna(id, path) is .Some(pair) {
+        let val = pair.0
+        let guard = pair.1
+        if guard is .Some(gkey) {
+            if adr_values_get(sampled, gkey.0, gkey.1) is .Some(anim_val) {
+                return .Some(anim_val.to_f64())
+            }
+        }
+        return .Some(val)
+    }
+    return adr_resolve_static_rna(id, path)
+}
+
+priv fn adr_read_variable(
+    variable: ba_blend.Value,
+    owner_val: ba_blend.Value,
+    frame: Option<f32>,
+    mut budget: adr_Budget,
+    mut animated: Vec<str>,
+    mut indexed_guard: Option<(str, i32)>,
+    mut visited: Set<u64>,
+) -> Result<f64, ba_core.Error> needs { ba_core.CoreOs } {
+    let owner = adr_file_key(owner_val)
+    let kind = adr_i32_or(variable.int("type"), -1i32)
+    if frame is .Some(fr) {
+        if kind == 0i32 {
+            let target_opt = adr_targets_at(variable, 0u64)
+            if target_opt is .None {
+                return .Ok(0.0f64)
+            }
+            let target = match target_opt {
+                .Some(v) => v
+                .None => return .Ok(0.0f64)
+            }
+            let fallback = target.float("fallback_value").to_f64()
+            let use_fallback = (target.int("options") & adr_DTAR_OPTION_USE_FALLBACK) != 0i64
+            let id_opt = target.follow("id")
+            if id_opt is .None {
+                if use_fallback {
+                    return .Ok(fallback)
+                }
+                return .Ok(0.0f64)
+            }
+            let id = match id_opt {
+                .Some(v) => v
+                .None => return .Ok(0.0f64)
+            }
+            let path = adr_path_string(target)
+            let res = adr_resolve_single_prop_at(id, path, fr, mut budget, mut visited)
+            return .Ok(match res {
+                .Some(v) => v
+                .None => if use_fallback { fallback } else { 0.0f64 }
+            })
+        }
+        if kind == 1i32 {
+            let t0_opt = adr_targets_at(variable, 0u64)
+            let t1_opt = adr_targets_at(variable, 1u64)
+            if t0_opt is .None || t1_opt is .None {
+                return .Ok(0.0f64)
+            }
+            let t0 = match t0_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let t1 = match t1_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let m0_opt = adr_target_rotdiff_matrix_at(t0, fr, mut visited)
+            let m1_opt = adr_target_rotdiff_matrix_at(t1, fr, mut visited)
+            if m0_opt is .None || m1_opt is .None {
+                return .Ok(0.0f64)
+            }
+            let m0 = match m0_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let m1 = match m1_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let q0 = constraint_mat4_to_quat_blender(m0)
+            let q1 = constraint_mat4_to_quat_blender(m1)
+            let dot = std.f32.abs(q0[0u64] * q1[0u64] + q0[1u64] * q1[1u64] + q0[2u64] * q1[2u64] + q0[3u64] * q1[3u64])
+            let d = std.f32.clamp(dot, 0.0f32, 1.0f32)
+            return .Ok((2.0f32 * std.f32.acos(d)).to_f64())
+        }
+        if kind == 2i32 {
+            let t0_opt = adr_targets_at(variable, 0u64)
+            let t1_opt = adr_targets_at(variable, 1u64)
+            if t0_opt is .None || t1_opt is .None {
+                return .Ok(0.0f64)
+            }
+            let t0 = match t0_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let t1 = match t1_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let r0_opt = adr_target_matrix_and_trs_at(t0, fr, mut visited)
+            let r1_opt = adr_target_matrix_and_trs_at(t1, fr, mut visited)
+            if r0_opt is .None || r1_opt is .None {
+                return .Ok(0.0f64)
+            }
+            let r0 = match r0_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let r1 = match r1_opt { .Some(v)=>v, .None=>return .Ok(0.0f64) }
+            let m0 = r0.0
+            let trs0 = r0.1
+            let raw0 = r0.2
+            let m1 = r1.0
+            let trs1 = r1.1
+            let raw1 = r1.2
+            let p0 = if raw0 { trs0.location } else { m0.w_axis.truncate() }
+            let p1 = if raw1 { trs1.location } else { m1.w_axis.truncate() }
+            return .Ok(p0.sub(p1).length().to_f64())
+        }
+        if kind == 3i32 {
+            let res = adr_eval_transform_var_at(variable, fr, mut visited)
+            return .Ok(match res {
+                .Some(v) => v
+                .None => 0.0f64
+            })
+        }
+        if kind == 4i32 {
+            let target_opt = adr_targets_at(variable, 0u64)
+            if target_opt is .None {
+                return .Ok(0.0f64)
+            }
+            let target = match target_opt {
+                .Some(v) => v
+                .None => return .Ok(0.0f64)
+            }
+            let fallback = target.float("fallback_value").to_f64()
+            let use_fallback = (target.int("options") & adr_DTAR_OPTION_USE_FALLBACK) != 0i64
+            let file = owner_val.file
+            let path = adr_path_string(target)
+            if adr_active_scene_of(file) is .Some(sc) {
+                let ctx_opt = target.int("context_property")
+                if ctx_opt == 0i64 {
+                    let res = adr_resolve_single_prop_at(sc, path, fr, mut budget, mut visited)
+                    return .Ok(match res {
+                        .Some(v) => v
+                        .None => if use_fallback { fallback } else { 0.0f64 }
+                    })
+                } else if ctx_opt == 1i64 {
+                    if adr_active_view_layer_of(file, sc) is .Some(vl) {
+                        let res = adr_resolve_view_layer_prop(vl, path)
+                        return .Ok(match res {
+                            .Some(v) => v
+                            .None => if use_fallback { fallback } else { 0.0f64 }
+                        })
+                    }
+                }
+            }
+            return .Ok(if use_fallback { fallback } else { 0.0f64 })
+        }
+        return .Ok(0.0f64)
+    }
+    if kind != 0i32 {
+        return .Ok(0.0f64)
+    }
+    let target_opt = adr_targets_at(variable, 0u64)
+    if target_opt is .None {
+        return .Ok(0.0f64)
+    }
+    let target = match target_opt {
+        .Some(v) => v
+        .None => return .Ok(0.0f64)
+    }
+    let fallback = target.float("fallback_value").to_f64()
+    let use_fallback = (target.int("options") & adr_DTAR_OPTION_USE_FALLBACK) != 0i64
+    let id_opt = target.follow("id")
+    if id_opt is .None {
+        if use_fallback {
+            return .Ok(fallback)
+        }
+        return .Ok(0.0f64)
+    }
+    let id = match id_opt {
+        .Some(v) => v
+        .None => return .Ok(0.0f64)
+    }
+    let path = adr_path_string(target)
+    if adr_parse_rna_path(path) is .Some(segments) {
+        if adr_pose_bone_property(segments) is .Some(pb) {
+            let pose_exists = adr_budget_ensure_pose_properties(mut budget, id)?
+            if pose_exists {
+                let property = adr_Property { bone: pb.0, key: pb.1 }
+                let target_key = adr_file_key(id)
+                let unsupported = adr_budget_animation_unsupported(budget, target_key, property)
+                let animates = adr_budget_animation_has_paths(budget, target_key, property)
+                if unsupported || (animates && (target_key != owner || segments.len() != 4u64)) {
+                    return ba_core.bail("driver variable reads the animated pose bone property ${path}")
+                }
+                let first = animates && budget.guarded.insert(adr_PoseKey {
+                    owner: target_key
+                    property: property.clone()
+                })
+                if first {
+                    let paths = adr_budget_animation_paths(budget, target_key, property)
+                    let pi = 0u64
+                    while pi < paths.len() {
+                        animated.push(paths[pi].clone())
+                        pi += 1u64
+                    }
+                }
+            }
+        }
+    }
+    let prop_res = adr_resolve_custom_property(id, path, budget)
+    match prop_res {
+        .Ok(.Number(value)) => return .Ok(value)
+        .Ok(.NonNumeric) => {
+            if animated.len() > 0u64 {
+                return ba_core.bail("driver variable reads the animated pose bone property ${path}")
+            }
+            return .Ok(0.0f64)
+        }
+        .Err(_) => {
+            if animated.len() > 0u64 {
+                return ba_core.bail("driver variable reads the animated pose bone property ${path}")
+            }
+            if adr_resolve_builtin_rna(id, path) is .Some(pair) {
+                let val = pair.0
+                let guard = pair.1
+                if adr_file_key(id) == owner {
+                    indexed_guard = guard
+                }
+                return .Ok(val)
+            }
+            return .Ok(if use_fallback { fallback } else { 0.0f64 })
+        }
+    }
+}
+
+priv fn adr_resolve_self_prop(
+    owner: ba_blend.Value,
+    full_path: str,
+    frame: Option<f32>,
+    mut budget: adr_Budget,
+    mut visited: Set<u64>,
+) -> f64 needs { ba_core.CoreOs } {
+    if frame is .Some(f) {
+        let res = adr_resolve_single_prop_at(owner, full_path, f, mut budget, mut visited)
+        return match res {
+            .Some(v) => v
+            .None => 0.0f64
+        }
+    }
+    if adr_parse_rna_path(full_path) is .Some(segments) {
+        if adr_pose_bone_property(segments) is .Some(_) {
+            let _ = adr_budget_ensure_pose_properties(mut budget, owner)
+        }
+    }
+    let custom_res = adr_resolve_custom_property(owner, full_path, budget)
+    match custom_res {
+        .Ok(.Number(v)) => return v
+        _ => {}
+    }
+    if adr_resolve_builtin_rna(owner, full_path) is .Some(pair) {
+        return pair.0
+    }
+    return match adr_resolve_static_rna(owner, full_path) {
+        .Some(v) => v
+        .None => 0.0f64
+    }
+}
+
+priv fn adr_self_owner_prefix(driven_path: str) -> str {
+    let bytes: [u8] = driven_path
+    let in_quote: Option<u8> = .None
+    let escaped = false
+    let last_dot: Option<u64> = .None
+    let last_bracket: Option<u64> = .None
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_quote is .Some(q) {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == q {
+                in_quote = .None
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            in_quote = .Some(b)
+        } else if b == 46u8 {
+            last_dot = .Some(i)
+        } else if b == 91u8 {
+            last_bracket = .Some(i)
+        }
+        i += 1u64
+    }
+    if driven_path.ends_with("]") {
+        if last_bracket is .Some(lb) {
+            let dot_before = match last_dot {
+                .None => false
+                .Some(d) => lb > d
+            }
+            if !dot_before {
+                return driven_path[0u64..lb].clone()
+            }
+        }
+    }
+    return match last_dot {
+        .Some(d) => driven_path[0u64..d].clone()
+        .None => ""
+    }
+}
+
+priv fn adr_join_self_path(prefix: str, rel: str) -> str {
+    if prefix.is_empty() {
+        return rel.clone()
+    }
+    if rel.starts_with("[") {
+        return "${prefix}${rel}"
+    }
+    return "${prefix}.${rel}"
+}
+
+priv fn adr_mode_sum(vars: [f64], average: bool) -> f32 {
+    if vars.len() == 1u64 {
+        return vars[0u64].to_f32()
+    }
+    let value = 0.0f32
+    let total = 0u32
+    let i = 0u64
+    while i < vars.len() {
+        value = value + vars[i].to_f32()
+        total = std.u32.saturating_add(total, 1u32)
+        i += 1u64
+    }
+    if average {
+        if total == 0u32 {
+            return 0.0f32
+        }
+        return value / total.to_f32()
+    }
+    return value
+}
+
+priv fn adr_mode_min_max(vars: [f64], maximum: bool) -> f32 {
+    if vars.len() == 0u64 {
+        return 0.0f32
+    }
+    let value = vars[0u64].to_f32()
+    let i = 1u64
+    while i < vars.len() {
+        let temp = vars[i].to_f32()
+        if maximum {
+            let is_less = match adr_partial_cmp_f32(temp, value) {
+                .Some(Ordering.Less) => true
+                _ => false
+            }
+            if !is_less {
+                value = temp
+            }
+        } else {
+            let is_less = match adr_partial_cmp_f32(value, temp) {
+                .Some(Ordering.Less) => true
+                _ => false
+            }
+            if !is_less {
+                value = temp
+            }
+        }
+        i += 1u64
+    }
+    return value
+}

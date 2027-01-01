@@ -1,0 +1,430 @@
+namespace ba_shape.primitives
+
+// Unit tests for the Blender-compatible icosphere, cone and grid primitives and
+// their UV projection helpers.
+
+@derive(Copy, Eq, Hash)
+priv struct PmtEdgeKey {
+    pub lo: u32
+    pub hi: u32
+}
+
+@derive(Copy)
+priv struct PmtEdgeStat {
+    pub balance: i32
+    pub count: u64
+}
+
+priv fn pmt_close(actual: f32, expected: f32) {
+    assert std.f32.abs(actual - expected) < 1e-5f32
+}
+
+priv fn pmt_bounds(g: ba_shape.Geometry) -> ([f32; 3], [f32; 3]) {
+    let min: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for p in g.positions {
+        min[0] = std.f32.min(min[0], p[0])
+        min[1] = std.f32.min(min[1], p[1])
+        min[2] = std.f32.min(min[2], p[2])
+        max[0] = std.f32.max(max[0], p[0])
+        max[1] = std.f32.max(max[1], p[1])
+        max[2] = std.f32.max(max[2], p[2])
+    }
+    (min, max)
+}
+
+priv fn pmt_volume(g: ba_shape.Geometry) -> f64 {
+    let total: f64 = 0.0f64
+    for tri in g.indices {
+        let pa = g.positions[tri[0].to_u64()]
+        let pb = g.positions[tri[1].to_u64()]
+        let pc = g.positions[tri[2].to_u64()]
+        let a: [f64; 3] = [pa[0].to_f64(), pa[1].to_f64(), pa[2].to_f64()]
+        let b: [f64; 3] = [pb[0].to_f64(), pb[1].to_f64(), pb[2].to_f64()]
+        let c: [f64; 3] = [pc[0].to_f64(), pc[1].to_f64(), pc[2].to_f64()]
+        total += (
+            a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
+        ) / 6.0f64
+    }
+    total
+}
+
+priv fn pmt_assert_closed_outward(g: ba_shape.Geometry) {
+    let edges: Map<PmtEdgeKey, PmtEdgeStat> = Map.new()
+    for tri in g.indices {
+        let pairs: [[u32; 2]; 3] = [
+            [tri[0], tri[1]],
+            [tri[1], tri[2]],
+            [tri[2], tri[0]],
+        ]
+        for pair in pairs {
+            let a = pair[0]
+            let b = pair[1]
+            assert a != b
+            assert a.to_u64() < g.positions.len() && b.to_u64() < g.positions.len()
+            let key = if a < b {
+                PmtEdgeKey { lo: a, hi: b }
+            } else {
+                PmtEdgeKey { lo: b, hi: a }
+            }
+            let delta: i32 = if a < b { 1i32 } else { -1i32 }
+            match edges.lookup(key) {
+                .Some(stat) => {
+                    edges.insert(key, PmtEdgeStat {
+                        balance: stat.balance + delta,
+                        count: stat.count + 1u64,
+                    })
+                }
+                .None => {
+                    edges.insert(key, PmtEdgeStat { balance: delta, count: 1u64 })
+                }
+            }
+        }
+    }
+    let closed: bool = true
+    for stat in edges.values_view() {
+        if !(stat.balance == 0i32 && stat.count == 2u64) {
+            closed = false
+        }
+    }
+    assert closed
+    assert pmt_volume(g) > 0.0f64
+}
+
+priv fn pmt_has_position(g: ba_shape.Geometry, target: [f32; 3]) -> bool {
+    for p in g.positions {
+        if p[0] == target[0] && p[1] == target[1] && p[2] == target[2] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pmt_primitive(cmd: str, p: ba_shape.Value) -> (str, ba_shape.Geometry) {
+    match try primitive(cmd, p) {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            assert false
+            ("", ba_shape.Geometry { positions: [], indices: [] })
+        }
+    }
+}
+
+priv fn pmt_fails(cmd: str, p: ba_shape.Value) -> bool {
+    match try primitive(cmd, p) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn pmt_is_fallback_err(cmd: str, p: ba_shape.Value) -> bool {
+    match try primitive(cmd, p) {
+        .Ok(_) => false,
+        .Err(e) => ba_shape.ShapeError.is_fallback(e),
+    }
+}
+
+priv fn pmt_obj_bool(key: str, value: bool) -> ba_shape.Value {
+    let p = ba_shape.Value.obj()
+    p.set(key, ba_shape.Value.bool(value))
+    p
+}
+
+priv fn pmt_obj_uint(key: str, value: u64) -> ba_shape.Value {
+    let p = ba_shape.Value.obj()
+    p.set(key, ba_shape.Value.uint(value))
+    p
+}
+
+priv fn pmt_obj_float(key: str, value: f64) -> ba_shape.Value {
+    let p = ba_shape.Value.obj()
+    p.set(key, ba_shape.Value.float(value))
+    p
+}
+
+priv fn pmt_obj_str(key: str, value: str) -> ba_shape.Value {
+    let p = ba_shape.Value.obj()
+    p.set(key, ba_shape.Value.str(value))
+    p
+}
+
+priv fn pmt_assert_flat_up(g: ba_shape.Geometry) {
+    for tri in g.indices {
+        let a = g.positions[tri[0].to_u64()]
+        let b = g.positions[tri[1].to_u64()]
+        let c = g.positions[tri[2].to_u64()]
+        let normal_z = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        assert normal_z > 0.0f32
+        assert a[2] == 0.0f32
+    }
+}
+
+test "ico_sphere_defaults_match_blender" {
+    let (name, g) = pmt_primitive("mesh.primitive_ico_sphere_add", ba_shape.Value.obj())
+    assert name == "Icosphere"
+    assert g.positions.len() == 42u64
+    assert g.indices.len() == 80u64
+    pmt_assert_closed_outward(g)
+    let (min, max) = pmt_bounds(g)
+    pmt_close(min[2], -1.0f32)
+    pmt_close(max[2], 1.0f32)
+    for p in g.positions {
+        let radius = std.f32.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+        pmt_close(radius, 1.0f32)
+        assert p[0] >= -1.0f32 - 1e-6f32 && p[0] <= 1.0f32 + 1e-6f32
+        assert p[1] >= -1.0f32 - 1e-6f32 && p[1] <= 1.0f32 + 1e-6f32
+        assert p[2] >= -1.0f32 - 1e-6f32 && p[2] <= 1.0f32 + 1e-6f32
+    }
+    assert pmt_has_position(g, [0.0f32, 0.0f32, 1.0f32])
+    assert pmt_has_position(g, [0.0f32, 0.0f32, -1.0f32])
+}
+
+test "ico_sphere_options_scale_subdivisions_and_radius" {
+    let p = ba_shape.Value.obj()
+    p.set("subdivisions", ba_shape.Value.uint(1u64))
+    p.set("radius", ba_shape.Value.float(2.5f64))
+    let (_, g) = pmt_primitive("mesh.primitive_ico_sphere_add", p)
+    assert g.positions.len() == 12u64
+    assert g.indices.len() == 20u64
+    pmt_assert_closed_outward(g)
+    let (min, max) = pmt_bounds(g)
+    pmt_close(min[2], -2.5f32)
+    pmt_close(max[2], 2.5f32)
+    for point in g.positions {
+        let radius = std.f32.sqrt(point[0] * point[0] + point[1] * point[1] + point[2] * point[2])
+        pmt_close(radius, 2.5f32)
+    }
+    let p3 = pmt_obj_uint("subdivisions", 3u64)
+    let (_, g3) = pmt_primitive("mesh.primitive_ico_sphere_add", p3)
+    assert g3.positions.len() == 162u64
+    assert g3.indices.len() == 320u64
+    pmt_assert_closed_outward(g3)
+}
+
+test "cone_defaults_match_blender" {
+    let (name, g) = pmt_primitive("mesh.primitive_cone_add", ba_shape.Value.obj())
+    assert name == "Cone"
+    assert g.positions.len() == 33u64
+    assert g.indices.len() == 62u64
+    pmt_assert_closed_outward(g)
+    let (min, max) = pmt_bounds(g)
+    assert min[0] >= -1.0f32 - 1e-6f32 && max[0] <= 1.0f32 + 1e-6f32
+    assert min[1] >= -1.0f32 - 1e-6f32 && max[1] <= 1.0f32 + 1e-6f32
+    pmt_close(min[2], -1.0f32)
+    pmt_close(max[2], 1.0f32)
+    assert pmt_has_position(g, [1.0f32, 0.0f32, -1.0f32])
+    assert pmt_has_position(g, [0.0f32, 0.0f32, 1.0f32])
+    let area = 16.0f64 * std.f64.sin(std.f64.PI / 16.0f64)
+    assert std.f64.abs(pmt_volume(g) - area * 2.0f64 / 3.0f64) < 1e-3f64
+}
+
+test "cone_options_build_frustum_and_inverted_cone" {
+    let p = ba_shape.Value.obj()
+    p.set("vertices", ba_shape.Value.uint(4u64))
+    p.set("radius1", ba_shape.Value.float(2.0f64))
+    p.set("radius2", ba_shape.Value.float(1.0f64))
+    p.set("depth", ba_shape.Value.float(4.0f64))
+    let (_, g) = pmt_primitive("mesh.primitive_cone_add", p)
+    assert g.positions.len() == 8u64
+    assert g.indices.len() == 12u64
+    pmt_assert_closed_outward(g)
+    let (min, max) = pmt_bounds(g)
+    pmt_close(min[2], -2.0f32)
+    pmt_close(max[2], 2.0f32)
+    assert std.f64.abs(pmt_volume(g) - 56.0f64 / 3.0f64) < 1e-3f64
+
+    let p2 = ba_shape.Value.obj()
+    p2.set("vertices", ba_shape.Value.uint(8u64))
+    p2.set("radius1", ba_shape.Value.float(0.0f64))
+    p2.set("radius2", ba_shape.Value.float(1.5f64))
+    p2.set("depth", ba_shape.Value.float(1.0f64))
+    let (_, g2) = pmt_primitive("mesh.primitive_cone_add", p2)
+    assert g2.positions.len() == 9u64
+    assert g2.indices.len() == 14u64
+    pmt_assert_closed_outward(g2)
+    let (min2, max2) = pmt_bounds(g2)
+    pmt_close(min2[2], -0.5f32)
+    pmt_close(max2[2], 0.5f32)
+
+    let p3 = ba_shape.Value.obj()
+    p3.set("radius", ba_shape.Value.float(2.0f64))
+    p3.set("segments", ba_shape.Value.uint(6u64))
+    let (_, g3) = pmt_primitive("mesh.primitive_cone_add", p3)
+    assert g3.positions.len() == 7u64
+    assert g3.indices.len() == 10u64
+    pmt_assert_closed_outward(g3)
+    let (min3, max3) = pmt_bounds(g3)
+    pmt_close(min3[2], -1.0f32)
+    pmt_close(max3[2], 1.0f32)
+    assert max3[0] <= 2.0f32 + 1e-6f32 && min3[0] >= -2.0f32 - 1e-6f32
+}
+
+test "cone_cap_fill_modes_match_blender" {
+    let p = ba_shape.Value.obj()
+    p.set("vertices", ba_shape.Value.uint(4u64))
+    p.set("end_fill_type", ba_shape.Value.str("TRIFAN"))
+    let (_, g) = pmt_primitive("mesh.primitive_cone_add", p)
+    assert g.positions.len() == 6u64
+    assert g.indices.len() == 8u64
+    pmt_assert_closed_outward(g)
+
+    let p2 = ba_shape.Value.obj()
+    p2.set("vertices", ba_shape.Value.uint(4u64))
+    p2.set("end_fill_type", ba_shape.Value.str("NOTHING"))
+    let (_, g2) = pmt_primitive("mesh.primitive_cone_add", p2)
+    assert g2.positions.len() == 5u64
+    assert g2.indices.len() == 4u64
+}
+
+test "grid_defaults_match_blender" {
+    let (name, g) = pmt_primitive("mesh.primitive_grid_add", ba_shape.Value.obj())
+    assert name == "Grid"
+    assert g.positions.len() == 121u64
+    assert g.indices.len() == 200u64
+    let (min, max) = pmt_bounds(g)
+    pmt_close(min[0], -1.0f32)
+    pmt_close(min[1], -1.0f32)
+    pmt_close(min[2], 0.0f32)
+    pmt_close(max[0], 1.0f32)
+    pmt_close(max[1], 1.0f32)
+    pmt_close(max[2], 0.0f32)
+    let p0 = g.positions[0]
+    assert p0[0] == -1.0f32 && p0[1] == -1.0f32 && p0[2] == 0.0f32
+    let p120 = g.positions[120]
+    assert p120[0] == 1.0f32 && p120[1] == 1.0f32 && p120[2] == 0.0f32
+    pmt_assert_flat_up(g)
+}
+
+test "grid_options_respect_subdivisions_and_size" {
+    let p = ba_shape.Value.obj()
+    p.set("x_subdivisions", ba_shape.Value.uint(2u64))
+    p.set("y_subdivisions", ba_shape.Value.uint(3u64))
+    p.set("size", ba_shape.Value.float(4.0f64))
+    let (_, g) = pmt_primitive("mesh.primitive_grid_add", p)
+    assert g.positions.len() == 12u64
+    assert g.indices.len() == 12u64
+    let (min, max) = pmt_bounds(g)
+    pmt_close(min[0], -2.0f32)
+    pmt_close(min[1], -2.0f32)
+    pmt_close(min[2], 0.0f32)
+    pmt_close(max[0], 2.0f32)
+    pmt_close(max[1], 2.0f32)
+    pmt_close(max[2], 0.0f32)
+    pmt_assert_flat_up(g)
+
+    let p2 = ba_shape.Value.obj()
+    p2.set("x_subdivisions", ba_shape.Value.uint(1u64))
+    p2.set("y_subdivisions", ba_shape.Value.uint(1u64))
+    let (_, g2) = pmt_primitive("mesh.primitive_grid_add", p2)
+    assert g2.positions.len() == 4u64
+    assert g2.indices.len() == 2u64
+    pmt_assert_flat_up(g2)
+}
+
+test "grid_and_cone_accept_resolution_above_previous_caps" {
+    let p = ba_shape.Value.obj()
+    p.set("x_subdivisions", ba_shape.Value.uint(5000u64))
+    p.set("y_subdivisions", ba_shape.Value.uint(1u64))
+    let (_, g) = pmt_primitive("mesh.primitive_grid_add", p)
+    assert g.positions.len() == 5001u64 * 2u64
+    assert g.indices.len() == 5000u64 * 2u64
+
+    let pc = ba_shape.Value.obj()
+    pc.set("vertices", ba_shape.Value.uint(2050u64))
+    pc.set("radius1", ba_shape.Value.float(1.0f64))
+    pc.set("radius2", ba_shape.Value.float(0.5f64))
+    pc.set("depth", ba_shape.Value.float(1.0f64))
+    pc.set("end_fill_type", ba_shape.Value.str("NGON"))
+    let (_, cone_mesh) = pmt_primitive("mesh.primitive_cone_add", pc)
+    assert cone_mesh.positions.len() == 2u64 * 2050u64
+    assert cone_mesh.indices.len() == 2u64 * 2050u64 + 2u64 * (2050u64 - 2u64)
+
+    let pg = ba_shape.Value.obj()
+    pg.set("x_subdivisions", ba_shape.Value.uint(std.u64.MAX))
+    pg.set("y_subdivisions", ba_shape.Value.uint(1u64))
+    assert pmt_fails("mesh.primitive_grid_add", pg)
+    assert pmt_fails("mesh.primitive_ico_sphere_add", pmt_obj_uint("subdivisions", 20u64))
+}
+
+test "invalid_options_and_shapes_fall_back" {
+    let cmds: [str] = [
+        "mesh.primitive_ico_sphere_add",
+        "mesh.primitive_cone_add",
+        "mesh.primitive_grid_add",
+    ]
+    for cmd in cmds {
+        assert pmt_is_fallback_err(cmd, pmt_obj_bool("bogus", true))
+    }
+    assert pmt_fails("mesh.primitive_ico_sphere_add", pmt_obj_uint("subdivisions", 0u64))
+    assert pmt_fails("mesh.primitive_ico_sphere_add", pmt_obj_uint("subdivisions", 20u64))
+    assert pmt_fails("mesh.primitive_ico_sphere_add", pmt_obj_float("radius", 0.0f64))
+    assert pmt_fails("mesh.primitive_cone_add", pmt_obj_uint("vertices", 2u64))
+    assert pmt_fails("mesh.primitive_cone_add", pmt_obj_float("radius1", 0.0f64))
+    assert pmt_fails("mesh.primitive_cone_add", pmt_obj_float("depth", 0.0f64))
+    assert pmt_fails("mesh.primitive_cone_add", pmt_obj_str("end_fill_type", "BAD"))
+    assert pmt_fails("mesh.primitive_grid_add", pmt_obj_uint("x_subdivisions", 0u64))
+    assert pmt_fails("mesh.primitive_grid_add", pmt_obj_uint("y_subdivisions", 0u64))
+    assert pmt_fails("mesh.primitive_grid_add", pmt_obj_float("size", 0.0f64))
+    assert pmt_is_fallback_err("mesh.primitive_monkey_add", ba_shape.Value.obj())
+}
+
+test "primitive_uvs_project_each_corner" {
+    let p = ba_shape.Value.obj()
+    p.set("x_subdivisions", ba_shape.Value.uint(1u64))
+    p.set("y_subdivisions", ba_shape.Value.uint(1u64))
+    let (_, g) = pmt_primitive("mesh.primitive_grid_add", p)
+    let uvs = match primitive_uvs("mesh.primitive_grid_add", p, g) {
+        .Some(xs) => xs,
+        .None => {
+            assert false
+            Vec.new<[f32; 2]>()
+        }
+    }
+    assert uvs.len() == 6u64
+    pmt_close(uvs[0][0], 0.0f32)
+    pmt_close(uvs[0][1], 0.0f32)
+    pmt_close(uvs[1][0], 1.0f32)
+    pmt_close(uvs[1][1], 0.0f32)
+    pmt_close(uvs[2][0], 1.0f32)
+    pmt_close(uvs[2][1], 1.0f32)
+    pmt_close(uvs[3][0], 0.0f32)
+    pmt_close(uvs[3][1], 0.0f32)
+    pmt_close(uvs[4][0], 1.0f32)
+    pmt_close(uvs[4][1], 1.0f32)
+    pmt_close(uvs[5][0], 0.0f32)
+    pmt_close(uvs[5][1], 1.0f32)
+
+    let (_, sphere) = pmt_primitive("mesh.primitive_ico_sphere_add", ba_shape.Value.obj())
+    let suv = match primitive_uvs("mesh.primitive_ico_sphere_add", ba_shape.Value.obj(), sphere) {
+        .Some(xs) => xs,
+        .None => {
+            assert false
+            Vec.new<[f32; 2]>()
+        }
+    }
+    assert suv.len() == 80u64 * 3u64
+    pmt_close(suv[0][0], 0.5f32)
+    pmt_close(suv[0][1], 0.0f32)
+
+    let (_, cone_mesh) = pmt_primitive("mesh.primitive_cone_add", ba_shape.Value.obj())
+    let cuv = match primitive_uvs("mesh.primitive_cone_add", ba_shape.Value.obj(), cone_mesh) {
+        .Some(xs) => xs,
+        .None => {
+            assert false
+            Vec.new<[f32; 2]>()
+        }
+    }
+    assert cuv.len() == 62u64 * 3u64
+
+    let cube = ba_shape.unit_cube()
+    let buv = match primitive_uvs("mesh.primitive_other_add", ba_shape.Value.obj(), cube) {
+        .Some(xs) => xs,
+        .None => {
+            assert false
+            Vec.new<[f32; 2]>()
+        }
+    }
+    assert buv.len() == 12u64 * 3u64
+}

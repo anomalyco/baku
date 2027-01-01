@@ -1,0 +1,1948 @@
+namespace ba_hair_gpu
+
+// Dynamic sphere, capsule and stackless-BVH triangle-mesh colliders.
+// Zero hardcoded collider-count caps. Shared by the CPU reference and GPU solver.
+
+pub const BVH_NONE: u32 = 4294967295u32
+pub const TRI_DOUBLE_SIDED: u32 = 1u32
+
+@derive(Copy)
+pub struct SphereCollider {
+    pub prev_center: [f32; 3]
+    pub center: [f32; 3]
+    pub radius: f32
+}
+
+pub fn SphereCollider.stationary(center: [f32; 3], radius: f32) -> SphereCollider {
+    SphereCollider {
+        prev_center: center
+        center: center
+        radius: radius
+    }
+}
+
+pub fn SphereCollider.moving(prev_center: [f32; 3], center: [f32; 3], radius: f32) -> SphereCollider {
+    SphereCollider {
+        prev_center: prev_center
+        center: center
+        radius: radius
+    }
+}
+
+pub fn SphereCollider.validate(s: SphereCollider) -> () fails { Error } {
+    if !v3_is_finite(s.prev_center)
+        || !v3_is_finite(s.center)
+        || !std.f32.is_finite(s.radius)
+        || s.radius <= 0.0f32
+    {
+        fail err_invalid("invalid sphere collider")
+    }
+}
+
+@derive(Copy)
+pub struct CapsuleCollider {
+    pub prev_a: [f32; 3]
+    pub prev_b: [f32; 3]
+    pub a: [f32; 3]
+    pub b: [f32; 3]
+    pub radius: f32
+}
+
+pub fn CapsuleCollider.stationary(a: [f32; 3], b: [f32; 3], radius: f32) -> CapsuleCollider {
+    CapsuleCollider {
+        prev_a: a
+        prev_b: b
+        a: a
+        b: b
+        radius: radius
+    }
+}
+
+pub fn CapsuleCollider.moving(
+    prev_a: [f32; 3],
+    prev_b: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    radius: f32,
+) -> CapsuleCollider {
+    CapsuleCollider {
+        prev_a: prev_a
+        prev_b: prev_b
+        a: a
+        b: b
+        radius: radius
+    }
+}
+
+pub fn CapsuleCollider.validate(c: CapsuleCollider) -> () fails { Error } {
+    if !v3_is_finite(c.prev_a)
+        || !v3_is_finite(c.prev_b)
+        || !v3_is_finite(c.a)
+        || !v3_is_finite(c.b)
+        || !std.f32.is_finite(c.radius)
+        || c.radius <= 0.0f32
+    {
+        fail err_invalid("invalid capsule collider")
+    }
+}
+
+/// 32-byte stackless flat binary BVH node with an escape (skip) pointer.
+/// Internal nodes have `tri == BVH_NONE` and their left child at `idx + 1`;
+/// the right child lives at `nodes[idx + 1].escape`. `escape == BVH_NONE` ends traversal.
+@derive(Copy)
+pub struct BvhNode {
+    pub lo: [f32; 3]
+    pub escape: u32
+    pub hi: [f32; 3]
+    pub tri: u32
+}
+
+/// Deforming triangle-mesh collider accelerated by a stackless BVH.
+/// Each leaf AABB bounds the triangle's full swept path from `prev_positions`
+/// to `positions`, so moving bodies and thin cloth are queried conservatively.
+pub struct MeshCollider {
+    pub prev_positions: Vec<[f32; 3]>
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub tri_flags: Vec<u32>
+    pub nodes: Vec<BvhNode>
+    /// Maximum signed depth (metres) pushed out of a single-sided closed mesh.
+    pub max_penetration_depth: f32
+}
+
+/// Build a stationary mesh collider. `double_sided` should be `true` for
+/// thin open shells (cloth, garments) and `false` for closed outward-wound bodies.
+pub fn MeshCollider.new(
+    move positions: Vec<[f32; 3]>,
+    move triangles: Vec<[u32; 3]>,
+    double_sided: bool,
+) -> MeshCollider fails { Error } {
+    let prev = positions.clone()
+    MeshCollider.moving(move prev, move positions, move triangles, double_sided)?
+}
+
+/// Build a moving/deforming mesh collider from previous and current vertex positions.
+pub fn MeshCollider.moving(
+    move prev_positions: Vec<[f32; 3]>,
+    move positions: Vec<[f32; 3]>,
+    move triangles: Vec<[u32; 3]>,
+    double_sided: bool,
+) -> MeshCollider fails { Error } {
+    let flag = if double_sided { TRI_DOUBLE_SIDED } else { 0u32 }
+    let tri_flags: Vec<u32> = Vec.filled(triangles.len(), flag)
+    MeshCollider.with_flags(move prev_positions, move positions, move triangles, move tri_flags)?
+}
+
+pub fn MeshCollider.with_flags(
+    move prev_positions: Vec<[f32; 3]>,
+    move positions: Vec<[f32; 3]>,
+    move triangles: Vec<[u32; 3]>,
+    move tri_flags: Vec<u32>,
+) -> MeshCollider fails { Error } {
+    if prev_positions.len() != positions.len() || tri_flags.len() != triangles.len() {
+        fail err_invalid("mesh collider buffer length mismatch")
+    }
+    let bad_vertex = false
+    for i in 0u64..positions.len() {
+        if !v3_is_finite(positions[i]) {
+            bad_vertex = true
+        }
+    }
+    for i in 0u64..prev_positions.len() {
+        if !v3_is_finite(prev_positions[i]) {
+            bad_vertex = true
+        }
+    }
+    if bad_vertex {
+        fail err_invalid("non-finite mesh collider vertex")
+    }
+    let vlen = positions.len()
+    if vlen > 4294967295u64 || triangles.len() > 4294967295u64 {
+        fail err_invalid("mesh collider index overflow")
+    }
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        if t[0].to_u64() >= vlen || t[1].to_u64() >= vlen || t[2].to_u64() >= vlen {
+            fail err_invalid("mesh collider triangle index out of bounds")
+        }
+    }
+    let normals = compute_vertex_normals(positions, triangles)
+    let nodes = col_build_bvh(prev_positions, positions, triangles)
+    MeshCollider {
+        prev_positions: prev_positions
+        positions: positions
+        normals: normals
+        triangles: triangles
+        tri_flags: tri_flags
+        nodes: nodes
+        max_penetration_depth: 0.025f32
+    }
+}
+
+pub fn MeshCollider.validate(m: MeshCollider) -> () fails { Error } {
+    if m.prev_positions.len() != m.positions.len() {
+        fail err_invalid("mesh collider prev_positions length mismatch")
+    }
+    if m.normals.len() != m.positions.len() {
+        fail err_invalid("mesh collider normals length mismatch")
+    }
+    if m.tri_flags.len() != m.triangles.len() {
+        fail err_invalid("mesh collider tri_flags length mismatch")
+    }
+    if !std.f32.is_finite(m.max_penetration_depth) || m.max_penetration_depth < 0.0f32 {
+        fail err_invalid("invalid mesh max_penetration_depth")
+    }
+    for i in 0u64..m.positions.len() {
+        if !v3_is_finite(m.positions[i]) {
+            fail err_invalid("non-finite mesh collider vertex")
+        }
+    }
+    for i in 0u64..m.prev_positions.len() {
+        if !v3_is_finite(m.prev_positions[i]) {
+            fail err_invalid("non-finite mesh collider vertex")
+        }
+    }
+    for i in 0u64..m.normals.len() {
+        if !v3_is_finite(m.normals[i]) {
+            fail err_invalid("non-finite mesh collider normal")
+        }
+    }
+    let vlen = m.positions.len()
+    for i in 0u64..m.triangles.len() {
+        let t = m.triangles[i]
+        if t[0].to_u64() >= vlen || t[1].to_u64() >= vlen || t[2].to_u64() >= vlen {
+            fail err_invalid("mesh collider triangle index out of bounds")
+        }
+    }
+    if !m.triangles.is_empty() && m.nodes.is_empty() {
+        fail err_invalid("mesh collider BVH is empty")
+    }
+    if m.triangles.is_empty() && !m.nodes.is_empty() {
+        fail err_invalid("mesh collider BVH has nodes without triangles")
+    }
+    let nlen = m.nodes.len()
+    for i in 0u64..nlen {
+        let node: BvhNode = m.nodes[i]
+        if !v3_is_finite(node.lo) || !v3_is_finite(node.hi) {
+            fail err_invalid("non-finite mesh collider BVH bounds")
+        }
+        if node.escape != BVH_NONE && node.escape.to_u64() >= nlen {
+            fail err_invalid("mesh collider BVH escape out of bounds")
+        }
+        if node.tri == BVH_NONE {
+            if i + 1u64 >= nlen {
+                fail err_invalid("mesh collider BVH internal node missing left child")
+            }
+        } else if node.tri.to_u64() >= m.triangles.len() {
+            fail err_invalid("mesh collider BVH triangle index out of bounds")
+        }
+    }
+}
+
+/// Merge multiple mesh colliders (e.g. closed body + double-sided cloth) into one BVH.
+pub fn MeshCollider.merge(parts: Vec<view MeshCollider>) -> MeshCollider fails { Error } {
+    let prev: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let curr: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let flags: Vec<u32> = Vec.new<u32>()
+    let max_depth = 0.025f32
+    for part in parts {
+        let base = curr.len()
+        if base > 4294967295u64 {
+            fail err_invalid("merged mesh collider vertex overflow")
+        }
+        let base32 = base.to_u32()
+        for i in 0u64..part.prev_positions.len() {
+            prev.push(part.prev_positions[i])
+        }
+        for i in 0u64..part.positions.len() {
+            curr.push(part.positions[i])
+        }
+        for i in 0u64..part.triangles.len() {
+            let t = part.triangles[i]
+            tris.push([t[0] + base32, t[1] + base32, t[2] + base32])
+        }
+        for i in 0u64..part.tri_flags.len() {
+            flags.push(part.tri_flags[i])
+        }
+        max_depth = std.f32.max(max_depth, part.max_penetration_depth)
+    }
+    let merged = MeshCollider.with_flags(move prev, move curr, move tris, move flags)?
+    merged.max_penetration_depth = max_depth
+    merged
+}
+
+/// O(N) refit for a deforming mesh with unchanged topology.
+/// Shifts the previous frame to the old `positions` and updates `positions` to `next`.
+pub fn MeshCollider.advance_positions(mut m: MeshCollider, next: [[f32; 3]]) -> () fails { Error } {
+    if next.len() != m.positions.len() {
+        fail err_invalid("deforming mesh vertex count changed")
+    }
+    for i in 0u64..next.len() {
+        if !v3_is_finite(next[i]) {
+            fail err_invalid("non-finite deformed mesh vertex")
+        }
+    }
+    let old_prev = std.mem.replace<Vec<[f32; 3]>>(mut m.prev_positions, Vec.new<[f32; 3]>())
+    let old_pos = std.mem.replace<Vec<[f32; 3]>>(mut m.positions, move old_prev)
+    m.prev_positions = old_pos
+    m.positions.clear()
+    for i in 0u64..next.len() {
+        m.positions.push(next[i])
+    }
+    let new_normals = compute_vertex_normals(m.positions, m.triangles)
+    m.normals = new_normals
+    m.refit()
+}
+
+/// O(N) refit with explicit `prev` and `curr` positions.
+pub fn MeshCollider.set_positions(mut m: MeshCollider, prev: [[f32; 3]], curr: [[f32; 3]]) -> () fails { Error } {
+    if prev.len() != m.positions.len() || curr.len() != m.positions.len() {
+        fail err_invalid("deforming mesh vertex count changed")
+    }
+    let bad = false
+    for i in 0u64..prev.len() {
+        if !v3_is_finite(prev[i]) || !v3_is_finite(curr[i]) {
+            bad = true
+        }
+    }
+    if bad {
+        fail err_invalid("non-finite deformed mesh vertex")
+    }
+    for i in 0u64..prev.len() {
+        m.prev_positions[i] = prev[i]
+    }
+    for i in 0u64..curr.len() {
+        m.positions[i] = curr[i]
+    }
+    let new_normals = compute_vertex_normals(m.positions, m.triangles)
+    m.normals = new_normals
+    m.refit()
+}
+
+/// Bottom-up O(N) BVH AABB refit.
+pub fn MeshCollider.refit(mut m: MeshCollider) {
+    let count = m.nodes.len()
+    let idx = count
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let tri = m.nodes[idx].tri
+        if tri != BVH_NONE {
+            let (lo, hi) = col_tri_swept_bounds(m.prev_positions, m.positions, m.triangles[tri.to_u64()])
+            m.nodes[idx].lo = lo
+            m.nodes[idx].hi = hi
+        } else {
+            let left = idx + 1u64
+            let right = m.nodes[left].escape.to_u64()
+            let lo = v3_min(m.nodes[left].lo, m.nodes[right].lo)
+            let hi = v3_max(m.nodes[left].hi, m.nodes[right].hi)
+            m.nodes[idx].lo = lo
+            m.nodes[idx].hi = hi
+        }
+    }
+}
+
+pub fn MeshCollider.is_empty(m: MeshCollider) -> bool {
+    m.triangles.is_empty()
+}
+
+/// Pack BVH nodes, triangle indices and vertices into a single `vec4f` GPU buffer.
+/// Returns `(data, tri_offset_vec4, vert_offset_vec4)`.
+pub fn MeshCollider.pack_gpu(m: MeshCollider) -> (Vec<[f32; 4]>, u32, u32) fails { Error } {
+    m.validate()?
+    let node_v4 = m.nodes.len() * 2u64
+    let tri_v4 = m.triangles.len()
+    let vert_v4 = m.positions.len() * 3u64
+    let want = if node_v4 + tri_v4 + vert_v4 < 1u64 { 1u64 } else { node_v4 + tri_v4 + vert_v4 }
+    let out: Vec<[f32; 4]> = Vec.with_capacity(want)
+    for i in 0u64..m.nodes.len() {
+        let n = m.nodes[i]
+        out.push([n.lo[0], n.lo[1], n.lo[2], std.f32.from_bits(n.escape)])
+        out.push([n.hi[0], n.hi[1], n.hi[2], std.f32.from_bits(n.tri)])
+    }
+    let tri_off = out.len().to_u32()
+    for i in 0u64..m.triangles.len() {
+        let t = m.triangles[i]
+        let f = m.tri_flags[i]
+        out.push([
+            std.f32.from_bits(t[0]),
+            std.f32.from_bits(t[1]),
+            std.f32.from_bits(t[2]),
+            std.f32.from_bits(f),
+        ])
+    }
+    let vert_off = out.len().to_u32()
+    for i in 0u64..m.positions.len() {
+        let p0 = m.prev_positions[i]
+        let p1 = m.positions[i]
+        let n = m.normals[i]
+        out.push([p0[0], p0[1], p0[2], 0.0f32])
+        out.push([p1[0], p1[1], p1[2], 0.0f32])
+        out.push([n[0], n[1], n[2], 0.0f32])
+    }
+    if out.is_empty() {
+        out.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    (out, tri_off, vert_off)
+}
+
+/// Complete collider set for a simulation step or settle call.
+pub struct Colliders {
+    pub spheres: Vec<SphereCollider>
+    pub capsules: Vec<CapsuleCollider>
+    pub mesh: Option<MeshCollider>
+}
+
+pub fn Colliders.default() -> Colliders {
+    Colliders {
+        spheres: Vec.new<SphereCollider>()
+        capsules: Vec.new<CapsuleCollider>()
+        mesh: .None
+    }
+}
+
+pub fn Colliders.validate(c: Colliders) -> () fails { Error } {
+    for i in 0u64..c.spheres.len() {
+        c.spheres[i].validate()?
+    }
+    for i in 0u64..c.capsules.len() {
+        c.capsules[i].validate()?
+    }
+    if c.mesh is .Some(m) {
+        m.validate()?
+    }
+}
+
+pub fn Colliders.is_empty(c: Colliders) -> bool {
+    if !c.spheres.is_empty() {
+        return false
+    }
+    if !c.capsules.is_empty() {
+        return false
+    }
+    if c.mesh is .Some(m) {
+        m.is_empty()
+    } else {
+        true
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct col_Key {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+/// Area-weighted smooth vertex normals for reliable inside/outside sign tests on edges/vertices.
+/// Accumulates across coincident (quantized 1e-6 m) vertices so UV-seam / split-normal
+/// duplicates receive the true symmetric outward pseudo-normal.
+pub fn compute_vertex_normals(positions: [[f32; 3]], triangles: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let npos = positions.len()
+    let acc: Vec<[f32; 3]> = Vec.filled(npos, v3_zero())
+    for tidx in 0u64..triangles.len() {
+        let tri = triangles[tidx]
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        let a = positions[i0]
+        let b = positions[i1]
+        let c = positions[i2]
+        let n = v3_cross(v3_sub(b, a), v3_sub(c, a))
+        acc[i0] = v3_add(acc[i0], n)
+        acc[i1] = v3_add(acc[i1], n)
+        acc[i2] = v3_add(acc[i2], n)
+    }
+    let keys: Vec<col_Key> = Vec.with_capacity(npos)
+    for i in 0u64..npos {
+        let p = positions[i]
+        keys.push(col_Key {
+            x: std.f32.round(p[0] * 1000000.0f32).to_i64()
+            y: std.f32.round(p[1] * 1000000.0f32).to_i64()
+            z: std.f32.round(p[2] * 1000000.0f32).to_i64()
+        })
+    }
+    let welded: Map<col_Key, [f32; 3]> = Map.new<col_Key, [f32; 3]>()
+    for i in 0u64..npos {
+        let k = keys[i]
+        let prev_opt = welded.lookup(k)
+        let next_sum = match prev_opt {
+            .Some(v) => v3_add(v, acc[i])
+            .None => acc[i]
+        }
+        welded.insert(k, next_sum)
+    }
+    let normals: Vec<[f32; 3]> = Vec.with_capacity(npos)
+    for i in 0u64..npos {
+        let k = keys[i]
+        let sum_opt = welded.lookup(k)
+        let out = match sum_opt {
+            .Some(s) => v3_normalize_or_zero(s)
+            .None => v3_zero()
+        }
+        normals.push(out)
+    }
+    normals
+}
+
+priv fn col_tri_swept_bounds(prev: [[f32; 3]], curr: [[f32; 3]], tri: [u32; 3]) -> ([f32; 3], [f32; 3]) {
+    let i0 = tri[0].to_u64()
+    let i1 = tri[1].to_u64()
+    let i2 = tri[2].to_u64()
+    let a0 = prev[i0]
+    let b0 = prev[i1]
+    let c0 = prev[i2]
+    let a1 = curr[i0]
+    let b1 = curr[i1]
+    let c1 = curr[i2]
+    let lo = v3_min(v3_min(v3_min(v3_min(v3_min(a0, b0), c0), a1), b1), c1)
+    let hi = v3_max(v3_max(v3_max(v3_max(v3_max(a0, b0), c0), a1), b1), c1)
+    (lo, hi)
+}
+
+priv fn col_f32_total_i32(a: f32) -> i32 {
+    let bits = std.f32.to_bits(a)
+    let t = if (bits & 2147483648u32) != 0u32 {
+        bits ^ 2147483647u32
+    } else {
+        bits
+    }
+    std.u32.cast_signed(t)
+}
+
+priv fn col_bvh_order_before(ia: u32, ib: u32, centroids: Vec<[f32; 3]>, axis: u64) -> bool {
+    let ca = centroids[ia.to_u64()][axis]
+    let cb = centroids[ib.to_u64()][axis]
+    let ka = col_f32_total_i32(ca)
+    let kb = col_f32_total_i32(cb)
+    if ka < kb {
+        return true
+    }
+    if ka > kb {
+        return false
+    }
+    ia < ib
+}
+
+priv fn col_sort_bvh_range(
+    mut order: Vec<u32>,
+    mut scratch: Vec<u32>,
+    start: u64,
+    end: u64,
+    centroids: Vec<[f32; 3]>,
+    axis: u64,
+) {
+    let n = end - start
+    if n <= 1u64 {
+        return
+    }
+    let mid = start + n / 2u64
+    col_sort_bvh_range(mut order, mut scratch, start, mid, centroids, axis)
+    col_sort_bvh_range(mut order, mut scratch, mid, end, centroids, axis)
+    let i = start
+    let j = mid
+    let k = start
+    while i < mid && j < end {
+        let oi = order[i]
+        let oj = order[j]
+        if col_bvh_order_before(oi, oj, centroids, axis) {
+            scratch[k] = oi
+            i = i + 1u64
+        } else {
+            scratch[k] = oj
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+    while i < mid {
+        scratch[k] = order[i]
+        i = i + 1u64
+        k = k + 1u64
+    }
+    while j < end {
+        scratch[k] = order[j]
+        j = j + 1u64
+        k = k + 1u64
+    }
+    let t = start
+    while t < end {
+        order[t] = scratch[t]
+        t = t + 1u64
+    }
+}
+
+priv fn col_emit_bvh(
+    mut order: Vec<u32>,
+    mut scratch: Vec<u32>,
+    start: u64,
+    end: u64,
+    bounds_lo: Vec<[f32; 3]>,
+    bounds_hi: Vec<[f32; 3]>,
+    centroids: Vec<[f32; 3]>,
+    mut nodes: Vec<BvhNode>,
+    escape: u32,
+) {
+    let n = end - start
+    if n == 1u64 {
+        let tri = order[start]
+        let tu = tri.to_u64()
+        nodes.push(BvhNode {
+            lo: bounds_lo[tu]
+            escape: escape
+            hi: bounds_hi[tu]
+            tri: tri
+        })
+        return
+    }
+    let lo = v3_splat(std.f32.INFINITY)
+    let hi = v3_splat(std.f32.NEG_INFINITY)
+    let clo = v3_splat(std.f32.INFINITY)
+    let chi = v3_splat(std.f32.NEG_INFINITY)
+    let k = start
+    while k < end {
+        let t = order[k]
+        let tu = t.to_u64()
+        lo = v3_min(lo, bounds_lo[tu])
+        hi = v3_max(hi, bounds_hi[tu])
+        let c = centroids[tu]
+        clo = v3_min(clo, c)
+        chi = v3_max(chi, c)
+        k = k + 1u64
+    }
+    let ext = v3_sub(chi, clo)
+    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+        0u64
+    } else if ext[1] >= ext[2] {
+        1u64
+    } else {
+        2u64
+    }
+    col_sort_bvh_range(mut order, mut scratch, start, end, centroids, axis)
+    let mid = start + n / 2u64
+    let idx = nodes.len()
+    nodes.push(BvhNode {
+        lo: lo
+        escape: escape
+        hi: hi
+        tri: BVH_NONE
+    })
+    let left_len = mid - start
+    let right_idx = (idx + 2u64 * left_len).to_u32()
+    col_emit_bvh(mut order, mut scratch, start, mid, bounds_lo, bounds_hi, centroids, mut nodes, right_idx)
+    col_emit_bvh(mut order, mut scratch, mid, end, bounds_lo, bounds_hi, centroids, mut nodes, escape)
+}
+
+/// Build a deterministic stackless binary BVH using longest-axis median splits.
+/// Produces exactly `2 * N - 1` nodes for `N >= 1` triangles (0 nodes if empty).
+priv fn col_build_bvh(prev: [[f32; 3]], curr: [[f32; 3]], triangles: [[u32; 3]]) -> Vec<BvhNode> {
+    let n = triangles.len()
+    if n == 0u64 {
+        return Vec.new<BvhNode>()
+    }
+    let bounds_lo: Vec<[f32; 3]> = Vec.with_capacity(n)
+    let bounds_hi: Vec<[f32; 3]> = Vec.with_capacity(n)
+    let centroids: Vec<[f32; 3]> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let t = triangles[i]
+        let (lo, hi) = col_tri_swept_bounds(prev, curr, t)
+        bounds_lo.push(lo)
+        bounds_hi.push(hi)
+        centroids.push(v3_scale(v3_add(lo, hi), 0.5f32))
+    }
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push(i.to_u32())
+    }
+    let scratch: Vec<u32> = Vec.filled(n, 0u32)
+    let nodes: Vec<BvhNode> = Vec.with_capacity(2u64 * n - 1u64)
+    col_emit_bvh(mut order, mut scratch, 0u64, n, bounds_lo, bounds_hi, centroids, mut nodes, BVH_NONE)
+    nodes
+}
+
+/// Closest point on triangle `(a, b, c)` to `p` (Ericson Voronoi-region test).
+/// Returns `(closest_point, bary_w, bary_u, bary_v)` with `closest = w*a + u*b + v*c`.
+pub fn closest_point_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> ([f32; 3], f32, f32, f32) {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let ap = v3_sub(p, a)
+    let d1 = v3_dot(ab, ap)
+    let d2 = v3_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (a, 1.0f32, 0.0f32, 0.0f32)
+    }
+    let bp = v3_sub(p, b)
+    let d3 = v3_dot(ab, bp)
+    let d4 = v3_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (b, 0.0f32, 1.0f32, 0.0f32)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let v = d1 / std.f32.max(d1 - d3, 1.0e-20f32)
+        return (v3_add(a, v3_scale(ab, v)), 1.0f32 - v, v, 0.0f32)
+    }
+    let cp = v3_sub(p, c)
+    let d5 = v3_dot(ab, cp)
+    let d6 = v3_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (c, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let w = d2 / std.f32.max(d2 - d6, 1.0e-20f32)
+        return (v3_add(a, v3_scale(ac, w)), 1.0f32 - w, 0.0f32, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let w = (d4 - d3) / std.f32.max((d4 - d3) + (d5 - d6), 1.0e-20f32)
+        return (v3_add(b, v3_scale(v3_sub(c, b), w)), 0.0f32, 1.0f32 - w, w)
+    }
+    let denom = 1.0f32 / std.f32.max(va + vb + vc, 1.0e-30f32)
+    let bu = vb * denom
+    let bv = vc * denom
+    let bw = 1.0f32 - bu - bv
+    (v3_add(v3_add(a, v3_scale(ab, bu)), v3_scale(ac, bv)), bw, bu, bv)
+}
+
+/// Contact hit returned by [`query_contact`]. `gap < 0` means penetration of `-gap`.
+@derive(Copy)
+pub struct ContactHit {
+    pub gap: f32
+    pub normal: [f32; 3]
+    pub velocity: [f32; 3]
+}
+
+pub fn ContactHit.default() -> ContactHit {
+    ContactHit {
+        gap: 1.0e6f32
+        normal: v3_zero()
+        velocity: v3_zero()
+    }
+}
+
+pub fn safe_unit(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let d2 = v3_len_sq(v)
+    if d2 > 1.0e-18f32 {
+        v3_scale(v, 1.0f32 / std.f32.sqrt(d2))
+    } else {
+        fallback
+    }
+}
+
+priv fn col_v3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn col_v3_div_s(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] / s, a[1] / s, a[2] / s]
+}
+
+priv fn col_node_dist2(node: BvhNode, p: [f32; 3]) -> f32 {
+    let dx = std.f32.max(std.f32.max(node.lo[0] - p[0], 0.0f32), p[0] - node.hi[0])
+    let dy = std.f32.max(std.f32.max(node.lo[1] - p[1], 0.0f32), p[1] - node.hi[1])
+    let dz = std.f32.max(std.f32.max(node.lo[2] - p[2], 0.0f32), p[2] - node.hi[2])
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn col_node_in_box(node: BvhNode, lo: [f32; 3], hi: [f32; 3]) -> bool {
+    node.lo[0] <= hi[0]
+        && node.lo[1] <= hi[1]
+        && node.lo[2] <= hi[2]
+        && node.hi[0] >= lo[0]
+        && node.hi[1] >= lo[1]
+        && node.hi[2] >= lo[2]
+}
+
+/// Query the deepest (most negative `gap`) contact for a particle moving from
+/// `prev_p` (at frame fraction `t0`) to `p` (at frame fraction `t1`), with
+/// effective clearance `clearance = strand_radius + margin`.
+pub fn query_contact(
+    colliders: Colliders,
+    prev_p: [f32; 3],
+    p: [f32; 3],
+    clearance: f32,
+    t0: f32,
+    t1: f32,
+    inv_frame_dt: f32,
+) -> ContactHit {
+    let best = ContactHit.default()
+    for i in 0u64..colliders.spheres.len() {
+        let s = colliders.spheres[i]
+        let c0 = s.prev_center
+        let c1 = s.center
+        let c = v3_lerp(c0, c1, t1)
+        let d = v3_sub(p, c)
+        let dist = v3_len(d)
+        let gap = dist - (s.radius + clearance)
+        if gap < best.gap {
+            best = ContactHit {
+                gap: gap
+                normal: safe_unit(d, [0.0f32, 0.0f32, 1.0f32])
+                velocity: v3_scale(v3_sub(c1, c0), inv_frame_dt)
+            }
+        }
+    }
+    for i in 0u64..colliders.capsules.len() {
+        let cap = colliders.capsules[i]
+        let a0 = cap.prev_a
+        let b0 = cap.prev_b
+        let a1 = cap.a
+        let b1 = cap.b
+        let a = v3_lerp(a0, a1, t1)
+        let b = v3_lerp(b0, b1, t1)
+        let ab = v3_sub(b, a)
+        let denom = std.f32.max(v3_len_sq(ab), 1.0e-20f32)
+        let u = std.f32.clamp(v3_dot(v3_sub(p, a), ab) / denom, 0.0f32, 1.0f32)
+        let q = v3_add(a, v3_scale(ab, u))
+        let d = v3_sub(p, q)
+        let gap = v3_len(d) - (cap.radius + clearance)
+        if gap < best.gap {
+            let va = v3_scale(v3_sub(a1, a0), inv_frame_dt)
+            let vb = v3_scale(v3_sub(b1, b0), inv_frame_dt)
+            best = ContactHit {
+                gap: gap
+                normal: safe_unit(d, [0.0f32, 0.0f32, 1.0f32])
+                velocity: v3_lerp(va, vb, u)
+            }
+        }
+    }
+    if colliders.mesh is .Some(mesh) && !mesh.nodes.is_empty() {
+        let search = std.f32.max(clearance, mesh.max_penetration_depth)
+        let sweep_pad = clearance + 1.0e-4f32
+        let s_lo = v3_sub(v3_min(p, prev_p), v3_splat(sweep_pad))
+        let s_hi = v3_add(v3_max(p, prev_p), v3_splat(sweep_pad))
+        let best_mesh_dist2 = search * search
+        let mesh_hit: Option<ContactHit> = .None
+        let swept_hit: Option<ContactHit> = .None
+        let stack: [u32; 64] = [0u32; 64]
+        let sp = 1u64
+        let p_moved = !col_v3_eq(prev_p, p)
+        let sweep_r2 = sweep_pad * sweep_pad
+        while sp > 0u64 {
+            sp = sp - 1u64
+            let idx = stack[sp].to_u64()
+            let node = mesh.nodes[idx]
+            let near_p = col_node_dist2(node, p) < best_mesh_dist2
+            let in_sweep = col_node_in_box(node, s_lo, s_hi)
+            if !near_p && !in_sweep {
+                continue
+            }
+            if node.tri == BVH_NONE {
+                let left = idx + 1u64
+                let right = mesh.nodes[left].escape.to_u64()
+                let dl = col_node_dist2(mesh.nodes[left], p)
+                let dr = col_node_dist2(mesh.nodes[right], p)
+                let vl = dl < best_mesh_dist2 || (in_sweep && col_node_in_box(mesh.nodes[left], s_lo, s_hi))
+                let vr = dr < best_mesh_dist2 || (in_sweep && col_node_in_box(mesh.nodes[right], s_lo, s_hi))
+                if vl && vr {
+                    if dl <= dr {
+                        if sp + 2u64 <= stack.len() {
+                            stack[sp] = right.to_u32()
+                            stack[sp + 1u64] = left.to_u32()
+                            sp = sp + 2u64
+                        }
+                    } else if sp + 2u64 <= stack.len() {
+                        stack[sp] = left.to_u32()
+                        stack[sp + 1u64] = right.to_u32()
+                        sp = sp + 2u64
+                    }
+                } else if vl && sp < stack.len() {
+                    stack[sp] = left.to_u32()
+                    sp = sp + 1u64
+                } else if vr && sp < stack.len() {
+                    stack[sp] = right.to_u32()
+                    sp = sp + 1u64
+                }
+                continue
+            }
+            let ti = node.tri.to_u64()
+            let tri = mesh.triangles[ti]
+            let i0 = tri[0].to_u64()
+            let i1 = tri[1].to_u64()
+            let i2 = tri[2].to_u64()
+            let flags = mesh.tri_flags[ti]
+            let double_sided = (flags & TRI_DOUBLE_SIDED) != 0u32
+            let pa0 = mesh.prev_positions[i0]
+            let pb0 = mesh.prev_positions[i1]
+            let pc0 = mesh.prev_positions[i2]
+            let pa1 = mesh.positions[i0]
+            let pb1 = mesh.positions[i1]
+            let pc1 = mesh.positions[i2]
+            let tri_static = col_v3_eq(pa0, pa1) && col_v3_eq(pb0, pb1) && col_v3_eq(pc0, pc1)
+            let a = if tri_static { pa1 } else { v3_lerp(pa0, pa1, t1) }
+            let b = if tri_static { pb1 } else { v3_lerp(pb0, pb1, t1) }
+            let c = if tri_static { pc1 } else { v3_lerp(pc0, pc1, t1) }
+            let raw_n = v3_cross(v3_sub(b, a), v3_sub(c, a))
+            let raw_n2 = v3_len_sq(raw_n)
+            if raw_n2 < 1.0e-24f32 {
+                continue
+            }
+            let fn_cur = v3_scale(raw_n, 1.0f32 / std.f32.sqrt(raw_n2))
+            let d0_cached = 0.0f32
+            let need_sweep = in_sweep && (p_moved || !tri_static)
+            if need_sweep || double_sided {
+                let a_prev = a
+                let b_prev = b
+                let c_prev = c
+                let fn_prev = fn_cur
+                if !tri_static {
+                    a_prev = v3_lerp(pa0, pa1, t0)
+                    b_prev = v3_lerp(pb0, pb1, t0)
+                    c_prev = v3_lerp(pc0, pc1, t0)
+                    fn_prev = safe_unit(v3_cross(v3_sub(b_prev, a_prev), v3_sub(c_prev, a_prev)), fn_cur)
+                }
+                let d0 = v3_dot(v3_sub(prev_p, a_prev), fn_prev)
+                d0_cached = d0
+                if need_sweep {
+                    let d1 = v3_dot(v3_sub(p, a), fn_cur)
+                    let crossed = if double_sided {
+                        (d0 > 0.0f32 && d1 < 0.0f32) || (d0 < 0.0f32 && d1 > 0.0f32)
+                    } else {
+                        d0 >= -1.0e-5f32 && d1 < 0.0f32
+                    }
+                    if crossed {
+                        let denom = d0 - d1
+                        if std.f32.abs(denom) > 1.0e-12f32 {
+                            let frac = std.f32.clamp(d0 / denom, 0.0f32, 1.0f32)
+                            let pm = v3_lerp(prev_p, p, frac)
+                            let am = if tri_static { a } else { v3_lerp(a_prev, a, frac) }
+                            let bm = if tri_static { b } else { v3_lerp(b_prev, b, frac) }
+                            let cm = if tri_static { c } else { v3_lerp(c_prev, c, frac) }
+                            let bhit = closest_point_triangle(pm, am, bm, cm)
+                            let qm = bhit.0
+                            let bw = bhit.1
+                            let bu = bhit.2
+                            let bv = bhit.3
+                            if v3_distance_sq(pm, qm) <= sweep_r2 {
+                                let side = if double_sided && d0 < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                                let interior = bw > 1.0e-4f32 && bu > 1.0e-4f32 && bv > 1.0e-4f32
+                                let n = if double_sided || interior {
+                                    v3_scale(fn_cur, side)
+                                } else {
+                                    let vn = v3_add(
+                                        v3_add(
+                                            v3_scale(mesh.normals[i0], bw),
+                                            v3_scale(mesh.normals[i1], bu),
+                                        ),
+                                        v3_scale(mesh.normals[i2], bv),
+                                    )
+                                    safe_unit(vn, fn_cur)
+                                }
+                                let q_cur = v3_add(
+                                    v3_add(v3_scale(a, bw), v3_scale(b, bu)),
+                                    v3_scale(c, bv),
+                                )
+                                let gap = v3_dot(v3_sub(p, q_cur), n) - clearance
+                                let vel = if tri_static {
+                                    v3_zero()
+                                } else {
+                                    v3_scale(
+                                        v3_add(
+                                            v3_add(
+                                                v3_scale(v3_sub(pa1, pa0), bw),
+                                                v3_scale(v3_sub(pb1, pb0), bu),
+                                            ),
+                                            v3_scale(v3_sub(pc1, pc0), bv),
+                                        ),
+                                        inv_frame_dt,
+                                    )
+                                }
+                                let better = if swept_hit is .Some(h) {
+                                    gap < h.gap
+                                } else {
+                                    true
+                                }
+                                if better {
+                                    swept_hit = .Some(ContactHit {
+                                        gap: gap
+                                        normal: n
+                                        velocity: vel
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !near_p {
+                continue
+            }
+            let hit2 = closest_point_triangle(p, a, b, c)
+            let q = hit2.0
+            let bw = hit2.1
+            let bu = hit2.2
+            let bv = hit2.3
+            let diff = v3_sub(p, q)
+            let dist2 = v3_len_sq(diff)
+            if dist2 < best_mesh_dist2 {
+                let dist = std.f32.sqrt(dist2)
+                let vel = if tri_static {
+                    v3_zero()
+                } else {
+                    v3_scale(
+                        v3_add(
+                            v3_add(
+                                v3_scale(v3_sub(pa1, pa0), bw),
+                                v3_scale(v3_sub(pb1, pb0), bu),
+                            ),
+                            v3_scale(v3_sub(pc1, pc0), bv),
+                        ),
+                        inv_frame_dt,
+                    )
+                }
+                if double_sided {
+                    if dist < clearance {
+                        let side = if d0_cached < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                        let n = if dist > 1.0e-7f32 {
+                            let sgn = if v3_dot(diff, fn_cur) * side >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                            v3_scale(diff, sgn / dist)
+                        } else {
+                            v3_scale(fn_cur, side)
+                        }
+                        let signed = if v3_dot(diff, fn_cur) * side >= 0.0f32 { dist } else { -dist }
+                        best_mesh_dist2 = dist2
+                        mesh_hit = .Some(ContactHit {
+                            gap: signed - clearance
+                            normal: n
+                            velocity: vel
+                        })
+                    }
+                } else {
+                    let interior = bw > 1.0e-4f32 && bu > 1.0e-4f32 && bv > 1.0e-4f32
+                    let ref_n = if interior {
+                        fn_cur
+                    } else {
+                        let vn = v3_add(
+                            v3_add(
+                                v3_scale(mesh.normals[i0], bw),
+                                v3_scale(mesh.normals[i1], bu),
+                            ),
+                            v3_scale(mesh.normals[i2], bv),
+                        )
+                        safe_unit(vn, fn_cur)
+                    }
+                    let inside = v3_dot(diff, ref_n) < 0.0f32
+                    if !inside || dist <= mesh.max_penetration_depth {
+                        let signed = if inside { -dist } else { dist }
+                        let n = if dist > 1.0e-7f32 {
+                            if inside {
+                                col_v3_div_s(v3_neg(diff), dist)
+                            } else {
+                                col_v3_div_s(diff, dist)
+                            }
+                        } else {
+                            ref_n
+                        }
+                        best_mesh_dist2 = dist2
+                        mesh_hit = .Some(ContactHit {
+                            gap: signed - clearance
+                            normal: n
+                            velocity: vel
+                        })
+                    }
+                }
+            }
+        }
+        if swept_hit is .Some(h) {
+            if h.gap < best.gap {
+                best = ContactHit {
+                    gap: h.gap
+                    normal: h.normal
+                    velocity: h.velocity
+                }
+            }
+        }
+        if mesh_hit is .Some(h) {
+            if h.gap < best.gap {
+                best = ContactHit {
+                    gap: h.gap
+                    normal: h.normal
+                    velocity: h.velocity
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Closest points between two 3D line segments `(p0, p1)` and `(q0, q1)` (Ericson section 5.1.9).
+/// Returns `(s, t, cp, cq)` with `s, t in [0, 1]`, `cp = p0 + s*(p1-p0)`, `cq = q0 + t*(q1-q0)`.
+pub fn closest_points_segments(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    q0: [f32; 3],
+    q1: [f32; 3],
+) -> (f32, f32, [f32; 3], [f32; 3]) {
+    let d1 = v3_sub(p1, p0)
+    let d2 = v3_sub(q1, q0)
+    let r = v3_sub(p0, q0)
+    let a = v3_dot(d1, d1)
+    let e = v3_dot(d2, d2)
+    let f = v3_dot(d2, r)
+    let eps = 1.0e-18f32
+    let s = 0.0f32
+    let t = 0.0f32
+    if a <= eps && e <= eps {
+        return (0.0f32, 0.0f32, p0, q0)
+    }
+    if a <= eps {
+        s = 0.0f32
+        t = std.f32.clamp(f / e, 0.0f32, 1.0f32)
+    } else {
+        let c = v3_dot(d1, r)
+        if e <= eps {
+            t = 0.0f32
+            s = std.f32.clamp(-c / a, 0.0f32, 1.0f32)
+        } else {
+            let b = v3_dot(d1, d2)
+            let denom = a * e - b * b
+            if denom > 1.0e-18f32 * a * e {
+                s = std.f32.clamp((b * f - c * e) / denom, 0.0f32, 1.0f32)
+            } else {
+                s = 0.0f32
+            }
+            t = (b * s + f) / e
+            if t < 0.0f32 {
+                t = 0.0f32
+                s = std.f32.clamp(-c / a, 0.0f32, 1.0f32)
+            } else if t > 1.0f32 {
+                t = 1.0f32
+                s = std.f32.clamp((b - c) / a, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    (s, t, v3_add(p0, v3_scale(d1, s)), v3_add(q0, v3_scale(d2, t)))
+}
+
+/// Contact hit returned by [`query_segment_contact`] for a rod edge `(a, b)`.
+/// `gap < 0` means penetration of `-gap` at parameter `s in [0, 1]` along `(a, b)`.
+@derive(Copy)
+pub struct SegmentContactHit {
+    pub gap: f32
+    pub s: f32
+    pub normal: [f32; 3]
+    pub velocity: [f32; 3]
+}
+
+pub fn SegmentContactHit.default() -> SegmentContactHit {
+    SegmentContactHit {
+        gap: 1.0e6f32
+        s: 0.5f32
+        normal: v3_zero()
+        velocity: v3_zero()
+    }
+}
+
+/// Moller-Trumbore segment `(a, b)` vs triangle `(v0, v1, v2)` intersection.
+/// Returns `Some(s)` with `s in [0, 1]` when the segment pierces the triangle.
+priv fn col_segment_intersects_triangle(
+    a: [f32; 3],
+    b: [f32; 3],
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+) -> Option<f32> {
+    let dir = v3_sub(b, a)
+    let e1 = v3_sub(v1, v0)
+    let e2 = v3_sub(v2, v0)
+    let pvec = v3_cross(dir, e2)
+    let det = v3_dot(e1, pvec)
+    if std.f32.abs(det) < 1.0e-16f32 {
+        return .None
+    }
+    let inv_det = 1.0f32 / det
+    let tvec = v3_sub(a, v0)
+    let u = v3_dot(tvec, pvec) * inv_det
+    if !(u >= -1.0e-5f32 && u <= 1.0f32 + 1.0e-5f32) {
+        return .None
+    }
+    let qvec = v3_cross(tvec, e1)
+    let v = v3_dot(dir, qvec) * inv_det
+    if v < -1.0e-5f32 || u + v > 1.0f32 + 1.0e-5f32 {
+        return .None
+    }
+    let s = v3_dot(e2, qvec) * inv_det
+    if s >= 0.0f32 && s <= 1.0f32 {
+        .Some(s)
+    } else {
+        .None
+    }
+}
+
+/// Query the deepest (most negative `gap`) continuous segment-vs-collider contact
+/// for a rod edge moving from `(prev_a, prev_b)` (at `t0`) to `(a, b)` (at `t1`),
+/// with endpoint clearances `clear_a = r_a + margin` and `clear_b = r_b + margin`.
+///
+/// Tests spheres, capsules, and BVH triangle faces & edges (including sharp-edge
+/// cutting where both endpoints lie outside the mesh while the segment interior
+/// slices across a mesh edge, plus swept edge-edge crossings).
+pub fn query_segment_contact(
+    colliders: Colliders,
+    prev_a: [f32; 3],
+    prev_b: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    clear_a: f32,
+    clear_b: f32,
+    t0: f32,
+    t1: f32,
+    inv_frame_dt: f32,
+) -> SegmentContactHit {
+    let best = SegmentContactHit.default()
+    let ab = v3_sub(b, a)
+    let ab_len2 = std.f32.max(v3_len_sq(ab), 1.0e-20f32)
+    for i in 0u64..colliders.spheres.len() {
+        let sp = colliders.spheres[i]
+        let c0 = sp.prev_center
+        let c1 = sp.center
+        let c = v3_lerp(c0, c1, t1)
+        let s = std.f32.clamp(v3_dot(v3_sub(c, a), ab) / ab_len2, 0.0f32, 1.0f32)
+        let cp = v3_add(a, v3_scale(ab, s))
+        let clear = clear_a + (clear_b - clear_a) * s
+        let d = v3_sub(cp, c)
+        let gap = v3_len(d) - (sp.radius + clear)
+        if gap < best.gap {
+            best = SegmentContactHit {
+                gap: gap
+                s: s
+                normal: safe_unit(d, [0.0f32, 0.0f32, 1.0f32])
+                velocity: v3_scale(v3_sub(c1, c0), inv_frame_dt)
+            }
+        }
+    }
+    for i in 0u64..colliders.capsules.len() {
+        let cap = colliders.capsules[i]
+        let ca0 = cap.prev_a
+        let cb0 = cap.prev_b
+        let ca1 = cap.a
+        let cb1 = cap.b
+        let ca = v3_lerp(ca0, ca1, t1)
+        let cb = v3_lerp(cb0, cb1, t1)
+        let cpts = closest_points_segments(a, b, ca, cb)
+        let s = cpts.0
+        let t = cpts.1
+        let cp = cpts.2
+        let cq = cpts.3
+        let clear = clear_a + (clear_b - clear_a) * s
+        let d = v3_sub(cp, cq)
+        let gap = v3_len(d) - (cap.radius + clear)
+        if gap < best.gap {
+            let va = v3_scale(v3_sub(ca1, ca0), inv_frame_dt)
+            let vb = v3_scale(v3_sub(cb1, cb0), inv_frame_dt)
+            best = SegmentContactHit {
+                gap: gap
+                s: s
+                normal: safe_unit(d, [0.0f32, 0.0f32, 1.0f32])
+                velocity: v3_lerp(va, vb, t)
+            }
+        }
+    }
+    if colliders.mesh is .Some(mesh) && !mesh.nodes.is_empty() {
+        let max_clear = std.f32.max(clear_a, clear_b)
+        let search = std.f32.max(max_clear, mesh.max_penetration_depth)
+        let search2 = search * search
+        let pad = max_clear + 1.0e-4f32
+        let q_lo = v3_sub(v3_min(v3_min(v3_min(a, b), prev_a), prev_b), v3_splat(pad))
+        let q_hi = v3_add(v3_max(v3_max(v3_max(a, b), prev_a), prev_b), v3_splat(pad))
+        let seg_moved = !col_v3_eq(prev_a, a) || !col_v3_eq(prev_b, b)
+        let max_seg_disp = std.f32.max(v3_distance(prev_a, a), v3_distance(prev_b, b))
+        let pierced = false
+        let pierce_min = 1.0f32
+        let pierce_max = 0.0f32
+        let best_prox: Option<SegmentContactHit> = .None
+        let best_swept: Option<SegmentContactHit> = .None
+        let best_cut_dist2 = search * search
+        let best_cut: Option<SegmentContactHit> = .None
+        let best_face_s = 0.5f32
+        let best_face_n = [0.0f32, 0.0f32, 1.0f32]
+        let best_face_v = v3_zero()
+        let idx = 0u32
+        while idx != BVH_NONE {
+            let node = mesh.nodes[idx.to_u64()]
+            if node.lo[0] > q_hi[0]
+                || node.lo[1] > q_hi[1]
+                || node.lo[2] > q_hi[2]
+                || node.hi[0] < q_lo[0]
+                || node.hi[1] < q_lo[1]
+                || node.hi[2] < q_lo[2]
+            {
+                idx = node.escape
+                continue
+            }
+            if node.tri == BVH_NONE {
+                idx = idx + 1u32
+                continue
+            }
+            let ti = node.tri.to_u64()
+            idx = node.escape
+            let tri = mesh.triangles[ti]
+            let i0 = tri[0].to_u64()
+            let i1 = tri[1].to_u64()
+            let i2 = tri[2].to_u64()
+            let double_sided = (mesh.tri_flags[ti] & TRI_DOUBLE_SIDED) != 0u32
+            let pa0 = mesh.prev_positions[i0]
+            let pb0 = mesh.prev_positions[i1]
+            let pc0 = mesh.prev_positions[i2]
+            let pa1 = mesh.positions[i0]
+            let pb1 = mesh.positions[i1]
+            let pc1 = mesh.positions[i2]
+            let tri_static = col_v3_eq(pa0, pa1) && col_v3_eq(pb0, pb1) && col_v3_eq(pc0, pc1)
+            let v0 = if tri_static { pa1 } else { v3_lerp(pa0, pa1, t1) }
+            let v1 = if tri_static { pb1 } else { v3_lerp(pb0, pb1, t1) }
+            let v2 = if tri_static { pc1 } else { v3_lerp(pc0, pc1, t1) }
+            let raw_n = v3_cross(v3_sub(v1, v0), v3_sub(v2, v0))
+            let raw_n2 = v3_len_sq(raw_n)
+            if raw_n2 < 1.0e-24f32 {
+                continue
+            }
+            let fn_cur = v3_scale(raw_n, 1.0f32 / std.f32.sqrt(raw_n2))
+            let v0_p = if tri_static { v0 } else { v3_lerp(pa0, pa1, t0) }
+            let v1_p = if tri_static { v1 } else { v3_lerp(pb0, pb1, t0) }
+            let v2_p = if tri_static { v2 } else { v3_lerp(pc0, pc1, t0) }
+            let sh_opt = col_segment_intersects_triangle(a, b, v0, v1, v2)
+            if sh_opt is .Some(sh) {
+                pierced = true
+                pierce_min = std.f32.min(pierce_min, sh)
+                pierce_max = std.f32.max(pierce_max, sh)
+                best_face_s = sh
+                best_face_n = fn_cur
+                best_face_v = if tri_static {
+                    v3_zero()
+                } else {
+                    v3_scale(
+                        v3_add(v3_add(v3_sub(pa1, pa0), v3_sub(pb1, pb0)), v3_sub(pc1, pc0)),
+                        inv_frame_dt / 3.0f32,
+                    )
+                }
+            }
+            let n0 = mesh.normals[i0]
+            let n1 = mesh.normals[i1]
+            let n2 = mesh.normals[i2]
+            let any_motion = seg_moved || !tri_static
+            let sweep_lim = if tri_static {
+                std.f32.min(max_seg_disp + pad, search)
+            } else {
+                search
+            }
+            let sweep_lim2 = sweep_lim * sweep_lim
+            let ev0: [[f32; 3]; 3] = [v0, v1, v2]
+            let ev1: [[f32; 3]; 3] = [v1, v2, v0]
+            let e0p: [[f32; 3]; 3] = [v0_p, v1_p, v2_p]
+            let e1p: [[f32; 3]; 3] = [v1_p, v2_p, v0_p]
+            let ea0: [[f32; 3]; 3] = [pa0, pb0, pc0]
+            let ea1: [[f32; 3]; 3] = [pa1, pb1, pc1]
+            let eb0: [[f32; 3]; 3] = [pb0, pc0, pa0]
+            let eb1: [[f32; 3]; 3] = [pb1, pc1, pa1]
+            let en0: [[f32; 3]; 3] = [n0, n1, n2]
+            let en1: [[f32; 3]; 3] = [n1, n2, n0]
+            for ek in 0u64..3u64 {
+                let e0 = ev0[ek]
+                let e1 = ev1[ek]
+                let e0_p = e0p[ek]
+                let e1_p = e1p[ek]
+                let sep = closest_points_segments(a, b, e0, e1)
+                let s = sep.0
+                let t = sep.1
+                let cp = sep.2
+                let cq = sep.3
+                let diff = v3_sub(cp, cq)
+                let dist2 = v3_len_sq(diff)
+                if dist2 >= search2 {
+                    continue
+                }
+                let clear = clear_a + (clear_b - clear_a) * s
+                let in_prox = dist2 < clear * clear
+                let interior_s = s > 1.0e-3f32 && s < 1.0f32 - 1.0e-3f32
+                let can_sweep = interior_s && any_motion && dist2 <= sweep_lim2
+                let can_cut = interior_s && dist2 < best_cut_dist2 && (double_sided || v3_dot(diff, fn_cur) < 0.0f32)
+                if !in_prox && !can_sweep && !can_cut {
+                    continue
+                }
+                let dist = std.f32.sqrt(dist2)
+                let en = safe_unit(v3_lerp(en0[ek], en1[ek], t), fn_cur)
+                let vel = if tri_static {
+                    v3_zero()
+                } else {
+                    v3_scale(
+                        v3_add(
+                            v3_scale(v3_sub(ea1[ek], ea0[ek]), 1.0f32 - t),
+                            v3_scale(v3_sub(eb1[ek], eb0[ek]), t),
+                        ),
+                        inv_frame_dt,
+                    )
+                }
+                let prev_diff = if any_motion {
+                    v3_sub(v3_lerp(prev_a, prev_b, s), v3_lerp(e0_p, e1_p, t))
+                } else {
+                    diff
+                }
+                if dist < clear {
+                    let signed = 0.0f32
+                    let n = v3_zero()
+                    if double_sided {
+                        let ref_dir = safe_unit(prev_diff, en)
+                        let same = v3_dot(diff, ref_dir) >= 0.0f32
+                        let nrm = if dist > 1.0e-7f32 {
+                            if same {
+                                col_v3_div_s(diff, dist)
+                            } else {
+                                col_v3_div_s(v3_neg(diff), dist)
+                            }
+                        } else {
+                            ref_dir
+                        }
+                        signed = if same { dist } else { -dist }
+                        n = nrm
+                    } else {
+                        let inside = v3_dot(diff, en) < 0.0f32 && v3_dot(diff, fn_cur) < 0.0f32
+                        let nrm = if dist > 1.0e-7f32 {
+                            if inside {
+                                col_v3_div_s(v3_neg(diff), dist)
+                            } else {
+                                col_v3_div_s(diff, dist)
+                            }
+                        } else {
+                            en
+                        }
+                        signed = if inside { -dist } else { dist }
+                        n = nrm
+                    }
+                    let gap = signed - clear
+                    let better = if best_prox is .Some(h) {
+                        gap < h.gap
+                    } else {
+                        true
+                    }
+                    if better {
+                        best_prox = .Some(SegmentContactHit {
+                            gap: gap
+                            s: s
+                            normal: n
+                            velocity: vel
+                        })
+                    }
+                }
+                if s > 1.0e-3f32 && s < 1.0f32 - 1.0e-3f32 {
+                    let d_prev_en = v3_dot(prev_diff, en)
+                    let d_curr_en = v3_dot(diff, en)
+                    let crossed = if double_sided {
+                        (d_prev_en > 1.0e-6f32 && d_curr_en < 0.0f32)
+                            || (d_prev_en < -1.0e-6f32 && d_curr_en > 0.0f32)
+                    } else {
+                        d_prev_en >= -1.0e-5f32 && d_curr_en < 0.0f32 && v3_dot(diff, fn_cur) < 0.0f32
+                    }
+                    if crossed {
+                        let denom = d_prev_en - d_curr_en
+                        if std.f32.abs(denom) > 1.0e-12f32 {
+                            let frac = std.f32.clamp(d_prev_en / denom, 0.0f32, 1.0f32)
+                            let mid_diff = v3_lerp(prev_diff, diff, frac)
+                            let mid_lim = clear + 1.0e-4f32
+                            if v3_len_sq(mid_diff) <= mid_lim * mid_lim {
+                                let side = if double_sided && d_prev_en < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                                let n = if dist > 1.0e-7f32 && v3_dot(v3_neg(diff), v3_scale(en, side)) > 0.0f32 {
+                                    col_v3_div_s(v3_neg(diff), dist)
+                                } else {
+                                    v3_scale(en, side)
+                                }
+                                let gap = -dist - clear
+                                let better = if best_swept is .Some(h) {
+                                    gap < h.gap
+                                } else {
+                                    true
+                                }
+                                if better {
+                                    best_swept = .Some(SegmentContactHit {
+                                        gap: gap
+                                        s: s
+                                        normal: n
+                                        velocity: vel
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    if dist2 < best_cut_dist2
+                        && dist <= mesh.max_penetration_depth
+                        && (double_sided || (v3_dot(diff, en) < 0.0f32 && v3_dot(diff, fn_cur) < 0.0f32))
+                    {
+                        let n = if dist > 1.0e-7f32 {
+                            col_v3_div_s(v3_neg(diff), dist)
+                        } else {
+                            en
+                        }
+                        best_cut_dist2 = dist2
+                        best_cut = .Some(SegmentContactHit {
+                            gap: -dist - clear
+                            s: s
+                            normal: n
+                            velocity: vel
+                        })
+                    }
+                }
+            }
+        }
+        if best_prox is .Some(h) {
+            if h.gap < best.gap {
+                best = SegmentContactHit {
+                    gap: h.gap
+                    s: h.s
+                    normal: h.normal
+                    velocity: h.velocity
+                }
+            }
+        }
+        if best_swept is .Some(h) {
+            if h.gap < best.gap {
+                best = SegmentContactHit {
+                    gap: h.gap
+                    s: h.s
+                    normal: h.normal
+                    velocity: h.velocity
+                }
+            }
+        }
+        if pierced {
+            let cut_matched = false
+            if best_cut is .Some(h) {
+                if h.s >= pierce_min - 0.05f32 && h.s <= pierce_max + 0.05f32 {
+                    cut_matched = true
+                    if h.gap < best.gap {
+                        best = SegmentContactHit {
+                            gap: h.gap
+                            s: h.s
+                            normal: h.normal
+                            velocity: h.velocity
+                        }
+                    }
+                }
+            }
+            if !cut_matched {
+                if pierce_max > pierce_min + 1.0e-5f32 {
+                    let sm = 0.5f32 * (pierce_min + pierce_max)
+                    let pm = v3_lerp(a, b, sm)
+                    let prev_pm = v3_lerp(prev_a, prev_b, sm)
+                    let clear = clear_a + (clear_b - clear_a) * sm
+                    let mh = query_contact(colliders, prev_pm, pm, clear, t0, t1, inv_frame_dt)
+                    if mh.gap < best.gap {
+                        best = SegmentContactHit {
+                            gap: mh.gap
+                            s: sm
+                            normal: mh.normal
+                            velocity: mh.velocity
+                        }
+                    }
+                } else if best.gap >= 0.0f32 {
+                    let clear = clear_a + (clear_b - clear_a) * best_face_s
+                    let gap = -clear
+                    if gap < best.gap {
+                        best = SegmentContactHit {
+                            gap: gap
+                            s: best_face_s
+                            normal: best_face_n
+                            velocity: best_face_v
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Apply static + kinetic Coulomb friction in position space against a moving surface.
+pub fn apply_coulomb(
+    p: [f32; 3],
+    prev_p: [f32; 3],
+    surf_vel: [f32; 3],
+    normal: [f32; 3],
+    penetration: f32,
+    h: f32,
+    mu_s: f32,
+    mu_k: f32,
+) -> [f32; 3] {
+    let disp = v3_sub(v3_sub(p, prev_p), v3_scale(surf_vel, h))
+    let rel_t = v3_sub(disp, v3_scale(normal, v3_dot(disp, normal)))
+    let len = v3_len(rel_t)
+    if len <= 1.0e-12f32 {
+        return p
+    }
+    if len <= mu_s * penetration {
+        v3_sub(p, rel_t)
+    } else {
+        let slide = std.f32.min(mu_k * penetration / len, 1.0f32)
+        v3_sub(p, v3_scale(rel_t, slide))
+    }
+}
+
+@derive(Copy)
+priv struct col_MeshClosestHit {
+    priv q: [f32; 3]
+    priv normal: [f32; 3]
+    priv signed: f32
+}
+
+@derive(Copy)
+priv struct col_BestTri {
+    priv ti: u32
+    priv q: [f32; 3]
+    priv bw: f32
+    priv bu: f32
+    priv bv: f32
+    priv face_n: [f32; 3]
+}
+
+/// Closest point, outward smooth normal and signed distance to the current mesh
+/// within `max_search` metres, accelerated by the mesh's stackless BVH.
+priv fn col_query_mesh_closest(mesh: MeshCollider, p: [f32; 3], max_search: f32) -> Option<col_MeshClosestHit> {
+    if mesh.nodes.is_empty()
+        || mesh.triangles.is_empty()
+        || !v3_is_finite(p)
+        || !std.f32.is_finite(max_search)
+        || max_search < 0.0f32
+    {
+        return .None
+    }
+    let best_dist2 = max_search * max_search
+    let best: Option<col_BestTri> = .None
+    let stack: [u32; 64] = [0u32; 64]
+    stack[0] = 0u32
+    let sp = 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let idx = stack[sp].to_u64()
+        if idx >= mesh.nodes.len() {
+            continue
+        }
+        let node = mesh.nodes[idx]
+        if col_node_dist2(node, p) > best_dist2 {
+            continue
+        }
+        if node.tri == BVH_NONE {
+            let left = idx + 1u64
+            if left >= mesh.nodes.len() {
+                continue
+            }
+            let right = mesh.nodes[left].escape.to_u64()
+            let dl = col_node_dist2(mesh.nodes[left], p)
+            let dr = if right < mesh.nodes.len() {
+                col_node_dist2(mesh.nodes[right], p)
+            } else {
+                std.f32.INFINITY
+            }
+            let vl = dl <= best_dist2
+            let vr = dr <= best_dist2
+            if vl && vr {
+                if sp + 2u64 <= stack.len() {
+                    if dl <= dr {
+                        stack[sp] = right.to_u32()
+                        stack[sp + 1u64] = left.to_u32()
+                    } else {
+                        stack[sp] = left.to_u32()
+                        stack[sp + 1u64] = right.to_u32()
+                    }
+                    sp = sp + 2u64
+                }
+            } else if vl && sp < stack.len() {
+                stack[sp] = left.to_u32()
+                sp = sp + 1u64
+            } else if vr && sp < stack.len() {
+                stack[sp] = right.to_u32()
+                sp = sp + 1u64
+            }
+            continue
+        }
+        let ti = node.tri.to_u64()
+        if ti >= mesh.triangles.len() {
+            continue
+        }
+        let tri = mesh.triangles[ti]
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+            continue
+        }
+        let a = mesh.positions[i0]
+        let b = mesh.positions[i1]
+        let c = mesh.positions[i2]
+        let raw_n = v3_cross(v3_sub(b, a), v3_sub(c, a))
+        let n2 = v3_len_sq(raw_n)
+        if n2 < 1.0e-24f32 {
+            continue
+        }
+        let face_n = v3_scale(raw_n, 1.0f32 / std.f32.sqrt(n2))
+        let hit = closest_point_triangle(p, a, b, c)
+        let q = hit.0
+        let bw = hit.1
+        let bu = hit.2
+        let bv = hit.3
+        let dist2 = v3_len_sq(v3_sub(p, q))
+        let take = if best is .Some(prev_best) {
+            dist2 < best_dist2 || (dist2 == best_dist2 && ti.to_u32() < prev_best.ti)
+        } else {
+            dist2 <= best_dist2
+        }
+        if take {
+            best_dist2 = dist2
+            best = .Some(col_BestTri {
+                ti: ti.to_u32()
+                q: q
+                bw: bw
+                bu: bu
+                bv: bv
+                face_n: face_n
+            })
+        }
+    }
+    let chosen = best
+    let .Some(best_hit) = chosen else {
+        return .None
+    }
+    let ti = best_hit.ti.to_u64()
+    let q = best_hit.q
+    let bw = best_hit.bw
+    let bu = best_hit.bu
+    let bv = best_hit.bv
+    let face_n = best_hit.face_n
+    let tri = mesh.triangles[ti]
+    let i0 = tri[0].to_u64()
+    let i1 = tri[1].to_u64()
+    let i2 = tri[2].to_u64()
+    let n0 = if i0 < mesh.normals.len() { mesh.normals[i0] } else { face_n }
+    let n1 = if i1 < mesh.normals.len() { mesh.normals[i1] } else { face_n }
+    let n2 = if i2 < mesh.normals.len() { mesh.normals[i2] } else { face_n }
+    let smooth0 = v3_add(
+        v3_add(v3_scale(n0, bw), v3_scale(n1, bu)),
+        v3_scale(n2, bv),
+    )
+    let sl2 = v3_len_sq(smooth0)
+    let smooth = if sl2 > 1.0e-12f32 {
+        let scaled = v3_scale(smooth0, 1.0f32 / std.f32.sqrt(sl2))
+        if v3_dot(scaled, face_n) < 0.0f32 {
+            v3_neg(scaled)
+        } else {
+            scaled
+        }
+    } else {
+        face_n
+    }
+    let diff = v3_sub(p, q)
+    let dist = v3_len(diff)
+    let signed = if v3_dot(diff, face_n) < 0.0f32 { -dist } else { dist }
+    .Some(col_MeshClosestHit {
+        q: q
+        normal: smooth
+        signed: signed
+    })
+}
+
+priv fn col_lift_point_outside_mesh(
+    mesh: MeshCollider,
+    point: [f32; 3],
+    radius: f32,
+    clearance: f32,
+    max_depth: f32,
+) -> Option<[f32; 3]> {
+    let p = point
+    let need = std.f32.max(radius + clearance, 0.0f32)
+    let search = max_depth + need
+    let hit_opt = col_query_mesh_closest(mesh, p, search)
+    let .Some(hit) = hit_opt else {
+        return .None
+    }
+    if hit.signed < need && hit.signed > -max_depth {
+        let target = v3_add(hit.q, v3_scale(hit.normal, need))
+        if v3_is_finite(target) && v3_distance_sq(target, p) > 1.0e-24f32 {
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+priv fn col_radius_at(radii: [f32], index: u64) -> f32 {
+    if index < radii.len() {
+        let r = radii[index]
+        if std.f32.is_finite(r) && r >= 0.0f32 {
+            return r
+        }
+    }
+    35.0e-6f32
+}
+
+priv fn col_clamp_strand(
+    mut points: [[f32; 3]],
+    start: u64,
+    end: u64,
+    radii: [f32],
+    mesh: MeshCollider,
+    clearance: f32,
+    max_depth: f32,
+    keep_roots: bool,
+    preserve_length: bool,
+) -> u64 {
+    let n = end - start
+    if n == 0u64 {
+        return 0u64
+    }
+    let first = if keep_roots && n > 1u64 { 1u64 } else { 0u64 }
+    let orig_len: Vec<f32> = Vec.with_capacity(n - 1u64)
+    let orig_dir: Vec<[f32; 3]> = Vec.with_capacity(n - 1u64)
+    if preserve_length {
+        let j = 1u64
+        while j < n {
+            let d = v3_sub(points[start + j], points[start + j - 1u64])
+            let len = v3_len(d)
+            if std.f32.is_finite(len) {
+                orig_len.push(len)
+            } else {
+                orig_len.push(0.0f32)
+            }
+            orig_dir.push(safe_unit(d, [0.0f32, 1.0f32, 0.0f32]))
+            j = j + 1u64
+        }
+    }
+    let lifted_flags: Vec<bool> = if preserve_length {
+        Vec.filled(n, false)
+    } else {
+        Vec.new<bool>()
+    }
+    let lifted = 0u64
+    let j = first
+    while j < n {
+        let rad = col_radius_at(radii, start + j)
+        let opt = col_lift_point_outside_mesh(mesh, points[start + j], rad, clearance, max_depth)
+        if opt is .Some(np) {
+            points[start + j] = [np[0], np[1], np[2]]
+            if preserve_length {
+                if !lifted_flags[j] {
+                    lifted_flags[j] = true
+                    lifted = lifted + 1u64
+                }
+            } else {
+                lifted = lifted + 1u64
+            }
+        }
+        j = j + 1u64
+    }
+    if preserve_length {
+        let prev_dir = v3_zero()
+        let have_prev = false
+        let prev_clamped = points[start]
+        let jr = 1u64
+        while jr < n {
+            let cur_clamped = points[start + jr]
+            let raw = v3_sub(cur_clamped, prev_clamped)
+            prev_clamped = cur_clamped
+            let prev = points[start + jr - 1u64]
+            let len = v3_len(raw)
+            let dir0 = if len > 1.0e-9f32 {
+                v3_scale(raw, 1.0f32 / len)
+            } else if have_prev {
+                prev_dir
+            } else {
+                orig_dir[jr - 1u64]
+            }
+            let dir1 = if !v3_is_finite(dir0) || v3_len_sq(dir0) < 1.0e-18f32 {
+                orig_dir[jr - 1u64]
+            } else {
+                dir0
+            }
+            let dir2 = if !v3_is_finite(dir1) || v3_len_sq(dir1) < 1.0e-18f32 {
+                [0.0f32, 1.0f32, 0.0f32]
+            } else {
+                dir1
+            }
+            prev_dir = dir2
+            have_prev = true
+            let target_len = orig_len[jr - 1u64]
+            if std.f32.is_finite(target_len) && target_len >= 0.0f32 {
+                points[start + jr] = v3_add(prev, v3_scale(dir2, target_len))
+            }
+            jr = jr + 1u64
+        }
+        let j2 = first
+        while j2 < n {
+            let rad2 = col_radius_at(radii, start + j2)
+            let opt2 = col_lift_point_outside_mesh(mesh, points[start + j2], rad2, clearance, max_depth)
+            if opt2 is .Some(np2) {
+                points[start + j2] = [np2[0], np2[1], np2[2]]
+                if !lifted_flags[j2] {
+                    lifted_flags[j2] = true
+                    lifted = lifted + 1u64
+                }
+            }
+            j2 = j2 + 1u64
+        }
+    }
+    lifted
+}
+
+/// Clamp every strand point cleanly outside a closed triangle mesh using its BVH.
+///
+/// A point is lifted to `radius + clearance` along the smooth outward vertex-interpolated
+/// normal when its signed distance is below that clearance and above `-max_depth`
+/// (the depth guard avoids snapping points from deep inside a thin head/ear).
+/// When `keep_roots` is true, point `j == 0` of every strand is never moved so
+/// anchored roots stay on the follicle. When `preserve_length` is true, original
+/// segment lengths are restored root->tip after lifting, followed by a light second
+/// clamp pass. Returns the number of distinct points lifted. Runs sequentially in
+/// strand order with deterministic output.
+pub fn clamp_strands_outside_mesh(
+    offsets: [u32],
+    mut positions: [[f32; 3]],
+    radii: [f32],
+    mesh: MeshCollider,
+    clearance: f32,
+    max_depth: f32,
+    keep_roots: bool,
+    preserve_length: bool,
+) -> u64 {
+    if offsets.len() < 2u64 || positions.len() == 0u64 || mesh.nodes.is_empty() {
+        return 0u64
+    }
+    if !std.f32.is_finite(clearance) || !std.f32.is_finite(max_depth) || clearance < 0.0f32 || max_depth < 0.0f32 {
+        return 0u64
+    }
+    let total = positions.len()
+    if offsets[0] != 0u32 {
+        return 0u64
+    }
+    let k = 0u64
+    while k < offsets.len() {
+        if offsets[k].to_u64() > total {
+            return 0u64
+        }
+        k = k + 1u64
+    }
+    let k2 = 1u64
+    while k2 < offsets.len() {
+        if offsets[k2] < offsets[k2 - 1u64] {
+            return 0u64
+        }
+        k2 = k2 + 1u64
+    }
+    if offsets[offsets.len() - 1u64].to_u64() != total {
+        return 0u64
+    }
+    let strand_count = offsets.len() - 1u64
+    let lifted = 0u64
+    let s = 0u64
+    while s < strand_count {
+        let start = offsets[s].to_u64()
+        let end = offsets[s + 1u64].to_u64()
+        lifted = lifted + col_clamp_strand(
+            mut positions,
+            start,
+            end,
+            radii,
+            mesh,
+            clearance,
+            max_depth,
+            keep_roots,
+            preserve_length,
+        )
+        s = s + 1u64
+    }
+    lifted
+}

@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.boolean
+
+priv const CMD: str = "mesh.boolean"
+
+@derive(Copy, Eq)
+priv enum BoolKind {
+    Union
+    Difference
+    Intersect
+    SmoothUnion
+    SmoothDifference
+}
+
+priv struct SlotCombined {
+    priv appended: Vec<Option<ba_commands.dom.Handle>>
+    priv map_a: Vec<u64>
+    priv map_b: Vec<u64>
+}
+
+pub fn handle_boolean(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ba_commands.jv.has(params, "base") {
+        return ba_commands.core.mesh.boolean_csg.handle(mut ctx.engine, params)
+    }
+
+    ba_commands.core.mesh.remesh_shared.params_map(params, CMD)?
+    let a_name: str = ba_commands.core.mesh.remesh_shared.required_object_name(params, "a", CMD)?
+    let b_name: str = ba_commands.core.mesh.remesh_shared.required_object_name(params, "b", CMD)?
+    let op_kind: BoolKind = parse_op(params)?
+
+    let voxel_value: f64 = ba_commands.core.mesh.remesh_shared.positive_mm(params, "voxel_size_mm", .Some(1.0f64), CMD)?
+    let voxel_size: f32 = ba_commands.core.mesh.remesh_shared.voxel_mm(voxel_value, "voxel_size_mm", CMD)?
+    let smooth_value: f64 = ba_commands.core.mesh.remesh_shared.nonnegative_mm(params, "smooth_radius_mm", 2.0f64, CMD)?
+    let _smooth_radius: f32 = ba_commands.core.mesh.remesh_shared.voxel_mm(smooth_value, "smooth_radius_mm", CMD)?
+
+    let mm_per_bu: f64 = ba_commands.core.mesh.remesh_shared.scene_mm_per_bu(ctx.engine, CMD)?
+    let a_targets: (ba_commands.dom.Handle, ba_commands.dom.Handle) = ba_commands.core.mesh.remesh_shared.editable_target(ctx.engine, a_name, CMD)?
+    let a_ob: ba_commands.dom.Handle = a_targets.0
+    let a_mesh: ba_commands.dom.Handle = a_targets.1
+    let b_targets: (ba_commands.dom.Handle, ba_commands.dom.Handle) = ba_commands.core.mesh.remesh_shared.readable_operand(ctx.engine, b_name, CMD)?
+    let b_ob: ba_commands.dom.Handle = b_targets.0
+    let b_mesh: ba_commands.dom.Handle = b_targets.1
+
+    let a: ba_commands.core.mesh.remesh_shared.Operand = ba_commands.core.mesh.remesh_shared.read_operand(ctx.engine, a_ob, a_mesh, a_name, mm_per_bu, true, CMD)?
+    let b: ba_commands.core.mesh.remesh_shared.Operand = ba_commands.core.mesh.remesh_shared.read_operand(ctx.engine, b_ob, b_mesh, b_name, mm_per_bu, true, CMD)?
+
+    let a_empty: bool = a.mesh.triangles.len() == 0u64
+    let b_empty: bool = b.mesh.triangles.len() == 0u64
+    if b_empty && op_kind != .Intersect {
+        return .Ok(ba_commands.core.mesh.remesh_shared.response(a_name, a.mesh.positions.len(), a.mesh.triangles.len()))
+    }
+
+    let uv_name: str = match a.uv_name.clone() {
+        .Some(s) => s,
+        .None => match b.uv_name.clone() {
+            .Some(s2) => s2,
+            .None => "UVMap"
+        }
+    }
+
+    let union: bool = match op_kind {
+        .Union => true,
+        .SmoothUnion => true,
+        _ => false
+    }
+
+    let append_slots: Vec<Option<ba_commands.dom.Handle>> = Vec.new<Option<ba_commands.dom.Handle>>()
+    let slot: std.json.Value = ba_commands.jv.obj()
+    let result: ba_commands.svc.types.TriMesh = empty_trimesh()
+
+    if !(a_empty && b_empty) {
+        if a_empty && union {
+            let picked: SlotCombined = if a.slots.len() == 0u64 {
+                let mb: Vec<u64> = Vec.new<u64>()
+                let n: u64 = if b.slots.len() == 0u64 { 1u64 } else { b.slots.len() }
+                let k: u64 = 0u64
+                while k < n {
+                    mb.push(k)
+                    k = k + 1u64
+                }
+                SlotCombined {
+                    appended: b.slots.clone(),
+                    map_a: Vec.new<u64>(),
+                    map_b: mb
+                }
+            } else {
+                combine_slots(a.slots, b.slots)
+            }
+            let map_b: Vec<u64> = picked.map_b.clone()
+            append_slots = picked.appended.clone()
+            remap_materials(mut b.mesh, map_b)?
+            result = b.mesh.clone()
+        } else if !(a_empty || b_empty) {
+            let combined: SlotCombined = combine_slots(a.slots, b.slots)
+            let map_a: Vec<u64> = combined.map_a.clone()
+            let map_b: Vec<u64> = combined.map_b.clone()
+            append_slots = combined.appended.clone()
+            remap_materials(mut a.mesh, map_a)?
+            remap_materials(mut b.mesh, map_b)?
+            validated(a, a_name)?
+            validated(b, b_name)?
+            let bop: ba_commands.svc.types.BoolOp = match op_kind {
+                .Union => .Union,
+                .SmoothUnion => .Union,
+                .Difference => .Difference,
+                .SmoothDifference => .Difference,
+                .Intersect => .Intersect
+            }
+            let req: ba_commands.svc.types.BooleanReq = ba_commands.svc.types.BooleanReq {
+                op: bop,
+                a: a.mesh.clone(),
+                b: b.mesh.clone(),
+                solver: "voxel",
+                voxel_size: voxel_size,
+                exact: false
+            }
+            let gpu_res: (ba_commands.svc.types.BooleanResp, std.json.Value) = ba_commands.core.mesh.remesh_shared.on_gpu(
+                ctx.config,
+                CMD,
+                "boolean",
+                { => ba_commands.svc.rig.ShapeSvc.boolean_csg(req) }
+            )?
+            slot = gpu_res.1.clone()
+            result = gpu_res.0.mesh.clone()
+        }
+    }
+
+    let slot_count: u64 = a.slots.len() + append_slots.len()
+    ba_commands.core.mesh.remesh_shared.validate_result(result, slot_count, CMD)?
+    let append_view = append_slots.view_of()
+    let counts: (u64, u64) = ba_commands.core.mesh.remesh_shared.commit_result(
+        mut ctx.engine,
+        a_name,
+        a,
+        result,
+        append_view,
+        uv_name,
+        CMD
+    )?
+    let vertices: u64 = counts.0
+    let triangles: u64 = counts.1
+    .Ok(ba_commands.core.mesh.remesh_shared.response_with(a_name, vertices, triangles, slot))
+}
+
+priv fn parse_op(params: std.json.Value) -> Result<BoolKind, ba_protocol.CommandError> {
+    if !ba_commands.jv.has(params, "op") {
+        return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'op' is required"))
+    }
+    let op_opt: Option<str> = ba_commands.jv.str_at(params, "op")
+    let op_str: str = match op_opt {
+        .Some(s) => s,
+        .None => {
+            let raw: std.json.Value = ba_commands.jv.get_or_null(params, "op")
+            let raw_s: str = ba_commands.jv.encode(raw)
+            return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'op' must be a string, got $raw_s"))
+        }
+    }
+    match op_str {
+        "union" => .Ok(.Union),
+        "difference" => .Ok(.Difference),
+        "intersect" => .Ok(.Intersect),
+        "smooth_union" => .Ok(.SmoothUnion),
+        "smooth_difference" => .Ok(.SmoothDifference),
+        other => {
+            let err: ba_protocol.CommandError = ba_commands.core.mesh.remesh_shared.validation(CMD, "unknown boolean op '$other'").with_hint("Use union, difference, intersect, smooth_union or smooth_difference.")
+            .Err(err)
+        }
+    }
+}
+
+priv fn combine_slots(
+    a: Vec<Option<ba_commands.dom.Handle>>,
+    b: Vec<Option<ba_commands.dom.Handle>>
+) -> SlotCombined {
+    let combined: Vec<Option<ba_commands.dom.Handle>> = a.clone()
+    let map_a: Vec<u64> = Vec.new<u64>()
+    if a.len() == 0u64 {
+        map_a.push(0u64)
+    } else {
+        let i: u64 = 0u64
+        while i < a.len() {
+            map_a.push(i)
+            i = i + 1u64
+        }
+    }
+
+    let map_b: Vec<u64> = Vec.new<u64>()
+    if b.len() == 0u64 {
+        if combined.len() == 0u64 {
+            map_b.push(0u64)
+        } else {
+            let found: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < combined.len() {
+                if combined[j] == .None {
+                    found = .Some(j)
+                    break
+                } else {
+                    j = j + 1u64
+                }
+            }
+            match found {
+                .Some(index) => map_b.push(index),
+                .None => {
+                    combined.push(.None)
+                    let index2: u64 = combined.len() - 1u64
+                    map_b.push(index2)
+                }
+            }
+        }
+    } else {
+        if a.len() == 0u64 {
+            combined.push(.None)
+        }
+        let i: u64 = 0u64
+        while i < b.len() {
+            let slot: Option<ba_commands.dom.Handle> = b[i]
+            let found: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < combined.len() {
+                if combined[j] == slot {
+                    found = .Some(j)
+                    break
+                } else {
+                    j = j + 1u64
+                }
+            }
+            match found {
+                .Some(index) => map_b.push(index),
+                .None => {
+                    combined.push(slot)
+                    let index2: u64 = combined.len() - 1u64
+                    map_b.push(index2)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+
+    let start: u64 = a.len()
+    let appended: Vec<Option<ba_commands.dom.Handle>> = Vec.new<Option<ba_commands.dom.Handle>>()
+    let k: u64 = start
+    while k < combined.len() {
+        appended.push(combined[k])
+        k = k + 1u64
+    }
+    SlotCombined {
+        appended: appended,
+        map_a: map_a,
+        map_b: map_b
+    }
+}
+
+priv fn slot_u32(mapped: u64) -> Result<u32, ba_protocol.CommandError> {
+    if mapped > 4294967295u64 {
+        return .Err(ba_commands.core.mesh.remesh_shared.internal_error(CMD, "material slot index overflow"))
+    }
+    .Ok(mapped.to_u32())
+}
+
+priv fn remap_materials(
+    mut mesh: ba_commands.svc.types.TriMesh,
+    map: Vec<u64>
+) -> Result<(), ba_protocol.CommandError> {
+    if mesh.triangles.len() == 0u64 {
+        return .Ok(())
+    }
+    if mesh.material_indices.len() == 0u64 {
+        let first_mapped: u64 = if map.len() > 0u64 { map[0] } else { 0u64 }
+        let material: u32 = slot_u32(first_mapped)?
+        mesh.material_indices = Vec.filled<u32>(mesh.triangles.len(), material)
+        return .Ok(())
+    }
+    let i: u64 = 0u64
+    while i < mesh.material_indices.len() {
+        let mat: u32 = mesh.material_indices[i]
+        let idx: u64 = mat.to_u64()
+        if idx >= map.len() {
+            let msg: str = "material index ${mat} out of range"
+            return .Err(ba_commands.core.mesh.remesh_shared.internal_error(CMD, msg))
+        }
+        let mapped: u64 = map[idx]
+        let new_mat: u32 = slot_u32(mapped)?
+        mesh.material_indices[i] = new_mat
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn validated(
+    operand: ba_commands.core.mesh.remesh_shared.Operand,
+    name: str
+) -> Result<(), ba_protocol.CommandError> {
+    validate_operand_mesh(operand.mesh, name)
+}
+
+priv fn validate_operand_mesh(
+    mesh: ba_commands.svc.types.TriMesh,
+    name: str
+) -> Result<(), ba_protocol.CommandError> {
+    let n: u64 = mesh.positions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p: [f32; 3] = mesh.positions[i]
+        if !(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])) {
+            let msg: str = "input mesh '$name' failed validation: non-finite vertex $i"
+            return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, msg))
+        }
+        i = i + 1u64
+    }
+    let nt: u64 = mesh.triangles.len()
+    let t_i: u64 = 0u64
+    while t_i < nt {
+        let t: [u32; 3] = mesh.triangles[t_i]
+        if t[0].to_u64() >= n || t[1].to_u64() >= n || t[2].to_u64() >= n {
+            let msg: str = "input mesh '$name' failed validation: triangle $t_i references a missing vertex"
+            return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, msg))
+        }
+        t_i = t_i + 1u64
+    }
+    let mi_len: u64 = mesh.material_indices.len()
+    if mi_len > 0u64 && mi_len != nt {
+        let msg: str = "input mesh '$name' failed validation: material index count $mi_len does not match triangle count $nt"
+        return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, msg))
+    }
+    .Ok(())
+}
+
+priv fn empty_trimesh() -> ba_commands.svc.types.TriMesh {
+    ba_commands.svc.types.TriMesh {
+        positions: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        uvs: Vec.new<[f32; 2]>(),
+        material_indices: Vec.new<u32>()
+    }
+}

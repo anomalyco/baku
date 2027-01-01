@@ -1,0 +1,220 @@
+namespace ba_anim.planar
+
+// The planar specialization of Blender's selectively damped least-squares
+// IK step. A fully converged law-of-cosines solution can differ from Blender's
+// stopping point by more than 1e-4 even for a reachable two-segment limb.
+
+priv const pn_frac_pi_4: f64 = 0.7853981633974483f64
+
+priv fn pn_from_angle(angle: f64) -> math.DVec2 {
+    math.DVec2.new(std.f64.cos(angle), std.f64.sin(angle))
+}
+
+priv fn pn_perp(v: math.DVec2) -> math.DVec2 {
+    math.DVec2.new(-v.y, v.x)
+}
+
+priv fn pn_abs_max(v: math.DVec2) -> f64 {
+    std.f64.max(std.f64.abs(v.x), std.f64.abs(v.y))
+}
+
+priv fn pn_clamp_length_max(v: math.DVec2, max: f64) -> math.DVec2 {
+    let len_sq = math.DVec2.length_sq(v)
+    if len_sq > max * max {
+        math.DVec2.scale(math.DVec2.div(v, math.DVec2.splat(std.f64.sqrt(len_sq))), max)
+    } else {
+        v
+    }
+}
+
+priv fn pn_angles(lengths: math.DVec2, distance: f64, angles_in: math.DVec2, iterations: u64) -> math.DVec2 {
+    // In the pole plane the two nonzero singular channels are the two
+    // eigenvectors of J^T J. Units cancel between J and the position error.
+    let clamp = (lengths.x + lengths.y) * 0.25f64
+    let angles = angles_in
+    for iteration in 0u64..iterations {
+        let tip = math.DVec2.scale(pn_from_angle(angles.y), lengths.y)
+        let end = math.DVec2.add(math.DVec2.scale(pn_from_angle(angles.x), lengths.x), tip)
+        let target_point = math.DVec2.new(distance, 0.0f64)
+        let error = pn_clamp_length_max(math.DVec2.sub(target_point, end), clamp)
+        let a = pn_perp(end)
+        let b = pn_perp(tip)
+        let phi = 0.5f64 * std.f64.atan2(
+            2.0f64 * math.DVec2.dot(a, b),
+            math.DVec2.length_sq(a) - math.DVec2.length_sq(b),
+        )
+        let axis = pn_from_angle(phi)
+        let axis_perp = pn_perp(axis)
+        let update = math.DVec2.new(0.0f64, 0.0f64)
+        let vi = 0u64
+        while vi < 2u64 {
+            let v = if vi == 0u64 { axis } else { axis_perp }
+            let col = math.DVec2.add(math.DVec2.scale(a, v.x), math.DVec2.scale(b, v.y))
+            let sigma = math.DVec2.length(col)
+            if sigma > 1e-10f64 {
+                let bound = std.f64.abs(v.x) * math.DVec2.length(a) + std.f64.abs(v.y) * math.DVec2.length(b)
+                let gamma = pn_frac_pi_4 * std.f64.min(sigma / bound, 1.0f64)
+                let step = math.DVec2.scale(v, math.DVec2.dot(col, error) / (sigma * sigma))
+                let peak = pn_abs_max(step)
+                let factor = if peak > gamma {
+                    0.8f64 * gamma / peak
+                } else {
+                    0.8f64
+                }
+                update = math.DVec2.add(update, math.DVec2.scale(step, factor))
+            }
+            vi = vi + 1u64
+        }
+        let peak_update = pn_abs_max(update)
+        if peak_update > pn_frac_pi_4 {
+            update = math.DVec2.scale(update, pn_frac_pi_4 / (pn_frac_pi_4 + peak_update))
+        }
+        angles = math.DVec2.add(angles, math.DVec2.new(update.x, update.x + update.y))
+        if iteration > 10u64 && peak_update < 1e-3f64 {
+            break
+        }
+    }
+    angles
+}
+
+priv fn pn_frame_ok(m: math.Mat4) -> bool {
+    let x = math.Vec3.normalize_or_zero(math.Vec4.truncate(m.x_axis))
+    let y = math.Vec3.normalize_or_zero(math.Vec4.truncate(m.y_axis))
+    let z = math.Vec3.normalize_or_zero(math.Vec4.truncate(m.z_axis))
+    if math.Vec3.dot(math.Vec3.cross(x, y), z) < 0.999999f32 {
+        return false
+    }
+    if std.f32.abs(math.Vec3.dot(x, y)) > 1e-4f32 {
+        return false
+    }
+    if std.f32.abs(math.Vec3.dot(x, z)) > 1e-4f32 {
+        return false
+    }
+    if std.f32.abs(math.Vec3.dot(y, z)) > 1e-4f32 {
+        return false
+    }
+    true
+}
+
+priv fn pn_initial(y: math.Vec3, rest_z: math.Vec3, rest_dir: math.Vec3) -> f64 {
+    std.f64.atan2(
+        std.f32.to_f64(math.Vec3.dot(y, rest_z)),
+        std.f32.to_f64(math.Vec3.dot(y, rest_dir)),
+    )
+}
+
+priv fn pn_vec4(v: math.Vec3, w: f32) -> math.Vec4 {
+    math.Vec4.new(v.x, v.y, v.z, w)
+}
+
+priv fn pn_rotate(m: math.Mat4, angle: f64, e: math.Vec3, z: math.Vec3, hinge: math.Vec3) -> (math.Mat4, math.Vec3) {
+    let sin_cos = std.f32.sin_cos(angle.to_f32())
+    let sin = sin_cos.0
+    let cos = sin_cos.1
+    let y = math.Vec3.add(math.Vec3.scale(e, cos), math.Vec3.scale(z, sin))
+    let x_axis = pn_vec4(
+        math.Vec3.scale(hinge, math.Vec3.length(math.Vec4.truncate(m.x_axis))),
+        0.0f32,
+    )
+    let y_axis = pn_vec4(
+        math.Vec3.scale(y, math.Vec3.length(math.Vec4.truncate(m.y_axis))),
+        0.0f32,
+    )
+    let z_axis = pn_vec4(
+        math.Vec3.scale(math.Vec3.cross(hinge, y), math.Vec3.length(math.Vec4.truncate(m.z_axis))),
+        0.0f32,
+    )
+    (math.Mat4.from_cols(x_axis, y_axis, z_axis, m.w_axis), y)
+}
+
+/// A connected, pre-bent chain with a shared local X hinge and pole up
+/// along ±Z stays planar under the position task. Other configurations
+/// use the general IK solver.
+pub fn solve(
+    mut chain: Vec<math.Mat4>,
+    lengths: Vec<f32>,
+    target: math.Vec3,
+    pole: Option<(math.Vec3, f32)>,
+    iterations: u64,
+) -> bool {
+    if chain.len() != 2u64 || lengths.len() != 2u64 {
+        return false
+    }
+    let .Some(pole_value) = pole else {
+        return false
+    }
+    let (pole_pos, angle) = pole_value
+    let a = lengths[0]
+    let b = lengths[1]
+    if iterations < 1u64 || iterations > 10000u64 {
+        return false
+    }
+    if !std.f32.is_finite(angle) {
+        return false
+    }
+    if std.f32.abs(std.f32.cos(angle)) > 1e-6f32 {
+        return false
+    }
+    if a <= 0.0f32 || b <= 0.0f32 {
+        return false
+    }
+    let root = chain[0]
+    let tip = chain[1]
+    // The hinge reconstruction uses a right-handed orthogonal frame.
+    // Preserve mirrored or sheared inputs via the general solver instead.
+    if !pn_frame_ok(root) || !pn_frame_ok(tip) {
+        return false
+    }
+    let x = math.Vec3.normalize_or_zero(math.Vec4.truncate(root.x_axis))
+    let tip_x = math.Vec3.normalize_or_zero(math.Vec4.truncate(tip.x_axis))
+    if math.Vec3.dot(x, tip_x) < 0.999999f32 {
+        return false
+    }
+    let start = math.Vec4.truncate(root.w_axis)
+    let dir_a = math.Vec3.normalize_or_zero(math.Vec4.truncate(root.y_axis))
+    let dir_b = math.Vec3.normalize_or_zero(math.Vec4.truncate(tip.y_axis))
+    let expected_tip = math.Vec3.add(start, math.Vec3.scale(dir_a, a))
+    if math.Vec3.distance(expected_tip, math.Vec4.truncate(tip.w_axis)) > 1e-5f32 {
+        return false
+    }
+    if math.Vec3.length_sq(math.Vec3.cross(dir_a, dir_b)) < 1e-10f32 {
+        return false
+    }
+    let rest_sum = math.Vec3.add(math.Vec3.scale(dir_a, a), math.Vec3.scale(dir_b, b))
+    let .Some(rest_dir) = math.Vec3.try_normalize(rest_sum) else {
+        return false
+    }
+    let rest_z = math.Vec3.cross(x, rest_dir)
+    let delta = math.Vec3.sub(target, start)
+    let .Some(e) = math.Vec3.try_normalize(delta) else {
+        return false
+    }
+    let pole_delta = math.Vec3.sub(pole_pos, start)
+    let .Some(hinge_raw) = math.Vec3.try_normalize(math.Vec3.cross(e, pole_delta)) else {
+        return false
+    }
+    // The projected pole-up vector reverses when an overfolded longer
+    // distal bone puts the initial tip behind the first segment.
+    let alignment = math.Vec3.dot(dir_a, rest_dir)
+    if std.f32.abs(alignment) < 1e-6f32 {
+        return false
+    }
+    let hinge = math.Vec3.scale(hinge_raw, std.f32.signum(std.f32.sin(angle) * alignment))
+    let z = math.Vec3.cross(hinge, e)
+    let initial_a = pn_initial(dir_a, rest_z, rest_dir)
+    let initial_b = pn_initial(dir_b, rest_z, rest_dir)
+    let result = pn_angles(
+        math.DVec2.new(a.to_f64(), b.to_f64()),
+        math.Vec3.length(delta).to_f64(),
+        math.DVec2.new(initial_a, initial_b),
+        iterations,
+    )
+    let root_rot = pn_rotate(root, result.x, e, z, hinge)
+    let direction = root_rot.1
+    let tip_rot = pn_rotate(tip, result.y, e, z, hinge)
+    let new_tip = tip_rot.0
+    new_tip.w_axis = pn_vec4(math.Vec3.add(start, math.Vec3.scale(direction, a)), 1.0f32)
+    chain[0] = root_rot.0
+    chain[1] = new_tip
+    true
+}

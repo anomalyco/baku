@@ -1,0 +1,116 @@
+namespace ba_cloth_gpu.garment
+
+// Free flight at the start of a substep, velocity at its end.
+// Goal { start: vec4f, end: vec4f }: start.w = 1 when hard-pinned, end.w = soft
+// pin stiffness (N/m).
+//
+// Movement by contacts between cloth in the last substep. They push from the
+// start, so that the threads around share the load.
+
+pub const PW_STEP_PREDICT: u32 = 16u32
+pub const PW_STEP_FINISH: u32 = 16u32
+pub const PW_STEP_FENCE: u32 = 0u32
+
+pub fn prog_step_predict() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(256u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let i4 = i.mul(su(4u32))
+        let gbase = i.mul(su(8u32))
+        let p = rw_f_s4(0u32, i4)
+        rw_f_set_s4(1u32, i4, p)
+        let g0 = ro_s4(0u32, gbase)
+        let g1 = ro_s4(0u32, gbase.add(su(4u32)))
+        let g0_xyz = s3(g0.x, g0.y, g0.z)
+        let g1_xyz = s3(g1.x, g1.y, g1.z)
+        let hold = g0.w
+        let target = l3_new(g1_xyz)
+        graphics.shaders.begin_if(p_f(5u32).lt(sf(1.0f32)))
+            l3_set(target, s3_mix(g0_xyz, g1_xyz, p_f(5u32)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(hold.eq(sf(1.0f32)))
+            let tp = l3_get(target)
+            rw_f_set_s4(0u32, i4, s4(tp.x, tp.y, tp.z, sf(0.0f32)))
+            rw_f_set_s4(3u32, i4, s4_zero())
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let dt = p_f(3u32)
+        let v4 = rw_f_s4(2u32, i4)
+        let vel = s3_add(s3(v4.x, v4.y, v4.z), s3_scale(p_s3(0u32), dt))
+        let way = l3_new(s3_scale(vel, dt))
+        let w_eff = graphics.shaders.local_f32(p.w)
+        let stiff = g1.w
+        graphics.shaders.begin_if(stiff.gt(sf(0.0f32)).and(p.w.gt(sf(0.0f32))))
+            let alpha = stiff.mul(p.w).mul(dt).mul(dt)
+            let denom = sf(1.0f32).add(alpha)
+            let pxyz = s3(p.x, p.y, p.z)
+            l3_set(way, s3_mix(l3_get(way), s3_sub(l3_get(target), pxyz), alpha.div(denom)))
+            w_eff.set(p.w.div(denom))
+        graphics.shaders.end_if()
+        rw_f_set_s4(3u32, i4, s4_zero())
+        let pushed_xyz = ro_s3(1u32, i4)
+        let by = s3_add(l3_get(way), s3_scale(pushed_xyz, p_f(13u32)))
+        let (next_p, repair_add) = core_shift(s4(p.x, p.y, p.z, w_eff.get()), by)
+        rw_f_set_s4(0u32, i4, next_p)
+        let rep_old = rw_f_s4(3u32, i4)
+        rw_f_set_s4(3u32, i4, s4(
+            rep_old.x.add(repair_add.x),
+            rep_old.y.add(repair_add.y),
+            rep_old.z.add(repair_add.z),
+            rep_old.w,
+        ))
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub fn prog_step_finish() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(256u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let i4 = i.mul(su(4u32))
+        let x4 = rw_f_s4(0u32, i4)
+        let origin4 = rw_f_s4(1u32, i4)
+        let rep4 = rw_f_s4(3u32, i4)
+        let p = s3(x4.x, x4.y, x4.z)
+        let o = s3(origin4.x, origin4.y, origin4.z)
+        let r = s3(rep4.x, rep4.y, rep4.z)
+        let vel = s3_scale(s3_sub(s3_sub(p, o), r), p_f(6u32))
+        let exp_mask = su(0x7f800000u32)
+        let px_bad = p.x.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let py_bad = p.y.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let pz_bad = p.z.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let rx_bad = r.x.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let ry_bad = r.y.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let rz_bad = r.z.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let vx_bad = vel.x.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let vy_bad = vel.y.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let vz_bad = vel.z.as_uint().bit_and(exp_mask).eq(exp_mask)
+        let finite = px_bad.not().and(py_bad.not()).and(pz_bad.not()).and(rx_bad.not()).and(ry_bad.not()).and(rz_bad.not()).and(vx_bad.not()).and(vy_bad.not()).and(vz_bad.not())
+        let limit = s3_splat(sf(1e6f32))
+        let pa = s3_abs(p)
+        let inside = pa.x.lt(limit.x).and(pa.y.lt(limit.y)).and(pa.z.lt(limit.z))
+        graphics.shaders.begin_if(finite.not().or(inside.not()))
+            let status = graphics.shaders.rw_buffer_u32(0u32)
+            core_fail(status, FAIL_STATE)
+            rw_f_set_s4(0u32, i4, origin4)
+            rw_f_set_s4(2u32, i4, s4_zero())
+            rw_f_set_s4(3u32, i4, s4_zero())
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        // Restore the true inverse mass after soft-pin/attachment effective-mass coupling.
+        let x_now = rw_f_s4(0u32, i4)
+        rw_f_set_s4(0u32, i4, s4(x_now.x, x_now.y, x_now.z, origin4.w))
+        rw_f_set_s4(2u32, i4, s4(vel.x, vel.y, vel.z, sf(0.0f32)))
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+// Does nothing, but shares its buffers with every stage, so that it only starts
+// once they are done.
+pub fn prog_step_fence() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        core_fail(status, 0u32)
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}

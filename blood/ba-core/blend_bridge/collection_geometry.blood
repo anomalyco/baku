@@ -1,0 +1,1604 @@
+//! Collection instances evaluate each member once in its own coordinates
+//! and emit one BSG1 entity per occurrence. A member that is itself a scene
+//! object shares its evaluated mesh; linked or off-scene members get one
+//! prototype mesh in the defining document's address space.
+namespace ba_core.blend_bridge.collection_geometry
+
+priv const OB_DUPLIVERTS: i64 = 1i64 << 4i64
+priv const OB_DUPLIFACES: i64 = 1i64 << 9i64
+priv const OB_DUPLICOLLECTION: i16 = 1i16 << 8i16
+priv const OB_DUPLI: i16 = (1i16 << 4i16) | OB_DUPLICOLLECTION | (1i16 << 9i16) | (1i16 << 11i16)
+priv const OB_DUPLI_FLAG_RENDER: u8 = 1u8 << 1u8
+
+priv fn cg_pair(a: u64, b: u64) -> ba_core.U64Pair {
+    ba_core.U64Pair { a: a, b: b }
+}
+
+priv fn cg_any_collection_instance(objects: [ba_blend.Object]) -> bool {
+    let i: u64 = 0u64
+    while i < objects.len() {
+        if ba_blend.Object.is_collection_instance(objects[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cg_has_instancer(file: ba_blend.Blend) -> bool {
+    let obs = ba_blend.Blend.ids(file, "OB")
+    let i: u64 = 0u64
+    while i < obs.len() {
+        let v = obs[i]
+        let tf = v.int("transflag").to_i16()
+        let flag_ok = (tf & (1i16 << 8i16)) != 0i16
+        let type_ok = if v.field("instance_type") is .None {
+            true
+        } else {
+            v.int("instance_type") == 3i64
+        }
+        let ptr_ok = v.ptr("instance_collection") != 0u64
+            || v.ptr("dup_group") != 0u64
+            || v.ptr("dupli_group") != 0u64
+        if v.int("type") == 0i64 && flag_ok && type_ok && ptr_ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cg_has_light_linking(file: ba_blend.Blend) -> bool {
+    let obs = ba_blend.Blend.ids(file, "OB")
+    let i: u64 = 0u64
+    while i < obs.len() {
+        let o = obs[i]
+        let ll_opt = o.follow("light_linking")
+        if ll_opt is .Some(l) {
+            if l.ptr("receiver_collection") != 0u64 || l.ptr("blocker_collection") != 0u64 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cg_has_show_render(object: ba_blend.Object) -> bool {
+    let i: u64 = 0u64
+    while i < object.modifiers.len() {
+        if object.modifiers[i].show_render {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cg_ob_id(ns: [u8; 16], old: u64) -> [u8; 16] {
+    ba_core.blend_bridge.key(ns, b"OB", old)
+}
+
+priv fn cg_empty_groups() -> std.BTreeMap<u64, Vec<ba_blend.Instance>> {
+    std.BTreeMap.new<u64, Vec<ba_blend.Instance>>()
+}
+
+priv fn cg_self_contained(direct: Set<u64>, parents: Map<u64, u64>, old_in: u64) -> bool {
+    let old = old_in
+    let seen = Set.new<u64>()
+    loop {
+        if old == 0u64 {
+            return true
+        }
+        if direct.contains(old) || !seen.insert(old) {
+            return false
+        }
+        let parent_opt = parents.lookup(old)
+        let .Some(parent) = parent_opt else {
+            return false
+        }
+        old = parent
+    }
+}
+
+priv fn prototypes(file: ba_blend.Blend, objects: [ba_blend.Object]) -> std.BTreeMap<u64, Vec<ba_blend.Instance>> {
+    if !cg_any_collection_instance(objects) {
+        return cg_empty_groups()
+    }
+    let scene_opt: Option<ba_blend.Value> = .None
+    let globs = ba_blend.Blend.ids(file, "GLOB")
+    if globs.len() > 0u64 {
+        let g = globs[0u64]
+        let cs = g.follow("curscene")
+        if cs is .Some(v) {
+            if v.ty == "Scene" {
+                scene_opt = .Some(v)
+            }
+        }
+    }
+    if scene_opt is .None {
+        let scs = ba_blend.Blend.ids(file, "SC")
+        if scs.len() > 0u64 {
+            scene_opt = .Some(scs[0u64])
+        }
+    }
+    let .Some(scene_val) = scene_opt else {
+        return cg_empty_groups()
+    }
+    let direct_opt = ba_core.blend_bridge.members(scene_val)
+    let .Some(direct) = direct_opt else {
+        return cg_empty_groups()
+    }
+    let seen = Set.new<u64>()
+    let roots = Set.new<u64>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        oi += 1u64
+        if !ba_blend.Object.is_collection_instance(o) {
+            continue
+        }
+        if !direct.contains(o.old) || o.hide_render {
+            continue
+        }
+        let m = ba_core.mat4_from_cols_arr(o.matrix_world)
+        let inv_opt = m.try_inverse()
+        let inv_finite = false
+        if inv_opt is .Some(inv) {
+            inv_finite = inv.is_finite()
+        }
+        if !inv_finite {
+            continue
+        }
+        if !seen.insert(o.instance_collection) {
+            continue
+        }
+        roots.insert(o.old)
+    }
+    let groups = cg_empty_groups()
+    if roots.is_empty() {
+        return groups
+    }
+    let res = ba_blend.Blend.collection_instances_with(
+        file,
+        objects,
+        roots,
+        ba_blend.InstanceMode.Render,
+        ba_blend.InstanceLimits.default(),
+    )
+    if res is .Ok(instances) {
+        let ii: u64 = 0u64
+        while ii < instances.len() {
+            let instance = instances[ii]
+            ii += 1u64
+            if instance.object.object_type == 1i32 {
+                let path_key = instance.path[1u64]
+                let existing = groups.remove(path_key)
+                match move existing {
+                    .Some(members) => {
+                        members.push(instance.clone())
+                        groups.insert(path_key, move members)
+                    }
+                    .None => {
+                        let members = Vec.new<ba_blend.Instance>()
+                        members.push(instance.clone())
+                        groups.insert(path_key, move members)
+                    }
+                }
+            }
+        }
+    }
+    // The current editable sidecar has no way to propagate an edit of
+    // a direct source into its baked copies. Only realize self-contained
+    // prototypes. The raw instance API still exposes the complete graph.
+    let parents = Map.new<u64, u64>()
+    let po: u64 = 0u64
+    while po < objects.len() {
+        let o = objects[po]
+        parents.insert(o.old, o.parent_old)
+        po += 1u64
+    }
+    let keys = groups.keys_cloned()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let path_key = keys[ki]
+        ki += 1u64
+        let keep = true
+        if groups.get_view(path_key) is .Some(members) {
+            let mi: u64 = 0u64
+            while mi < members.len() && keep {
+                let m = members[mi]
+                let pi: u64 = 2u64
+                while pi < m.path.len() {
+                    if !cg_self_contained(direct, parents, m.path[pi]) {
+                        keep = false
+                        break
+                    }
+                    pi += 2u64
+                }
+                mi += 1u64
+            }
+        } else {
+            keep = false
+        }
+        if !keep {
+            let _ = groups.remove(path_key)
+        }
+    }
+    groups
+}
+
+priv fn materials(members: [ba_blend.Instance]) -> Vec<ba_blend.MaterialSlot> {
+    let slots = Vec.new<ba_blend.MaterialSlot>()
+    let seen = Set.new<u64>()
+    let mi: u64 = 0u64
+    while mi < members.len() {
+        let member = members[mi]
+        mi += 1u64
+        let si: u64 = 0u64
+        while si < member.object.material_slots.len() {
+            let slot = member.object.material_slots[si]
+            si += 1u64
+            if seen.insert(slot.material) {
+                let copy = slot.clone()
+                copy.index = slots.len()
+                copy.linked_to_object = false
+                slots.push(copy)
+            }
+        }
+        if member.object.material_slots.is_empty() && seen.insert(0u64) {
+            slots.push(ba_blend.MaterialSlot {
+                index: slots.len(),
+                material: 0u64,
+                name: "",
+                linked_to_object: false,
+            })
+        }
+    }
+    slots
+}
+
+pub fn bind(file: ba_blend.Blend, mut objects: [ba_blend.Object]) {
+    let proto = prototypes(file, objects)
+    let groups = Map.new<u64, Vec<ba_blend.MaterialSlot>>()
+    let keys = proto.keys_cloned()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        ki += 1u64
+        let members_opt = proto.get_cloned(k)
+        match move members_opt {
+            .Some(members) => {
+                groups.insert(k, materials(members))
+            }
+            .None => {}
+        }
+    }
+    for o in mut objects {
+        if ba_blend.Object.is_collection_instance(o) {
+            let slots_opt = groups.get_cloned(o.instance_collection)
+            match move slots_opt {
+                .Some(slots) => {
+                    o.ty = ba_blend.ObjectType.Mesh
+                    o.data = o.instance_collection
+                    o.material_slots = slots
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+pub fn collect(
+    file: ba_blend.Blend,
+    objects: [ba_blend.Object],
+    mut out: std.BTreeMap<u64, ba_blend.Mesh>,
+) {
+    let groups = prototypes(file, objects)
+    if groups.is_empty() {
+        return
+    }
+    let root_index = Map.new<u64, u64>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        if ba_blend.Object.is_collection_instance(o) {
+            root_index.insert(o.old, oi)
+        }
+        oi += 1u64
+    }
+    let keys = groups.keys_cloned()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let group_key = keys[ki]
+        ki += 1u64
+        let members_opt = groups.get_cloned(group_key)
+        let .Some(members) = members_opt else {
+            continue
+        }
+        let root_old = members[0u64].path[0u64]
+        let root_idx_opt = root_index.lookup(root_old)
+        let .Some(root_idx) = root_idx_opt else {
+            continue
+        }
+        let root = objects[root_idx]
+        if root.data != group_key {
+            continue
+        }
+        let inv_opt = ba_core.mat4_from_cols_arr(root.matrix_world).try_inverse()
+        let .Some(inverse) = inv_opt else {
+            continue
+        }
+        if !inverse.is_finite() {
+            continue
+        }
+        let slots = Map.new<u64, i32>()
+        let si: u64 = 0u64
+        while si < root.material_slots.len() {
+            let s = root.material_slots[si]
+            slots.insert(s.material, s.index.to_i32())
+            si += 1u64
+        }
+        let mesh = ba_blend.Mesh.empty()
+        mesh.old = group_key
+        mesh.face_offsets.push(0i32)
+        mesh.name = root.name.clone()
+        let uv = Vec.new<[f32; 2]>()
+        let has_uv = false
+        let mi: u64 = 0u64
+        while mi < members.len() {
+            let member = members[mi]
+            mi += 1u64
+            let member_mat = ba_core.mat4_from_cols_arr(member.matrix)
+            let xform = inverse.mul(member_mat)
+            let det = xform.determinant()
+            if !xform.is_finite() || !std.f32.is_finite(det) || det == 0.0f32 {
+                continue
+            }
+            let base_val_opt = ba_blend.Blend.get(file, member.object.old)
+            let data_opt: Option<ba_blend.Value> = if base_val_opt is .Some(base_val) {
+                let f_opt = base_val.follow("data")
+                if f_opt is .Some(dv) {
+                    if dv.ty == "Mesh" { .Some(dv) } else { .None }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let .Some(data) = data_opt else {
+                continue
+            }
+            let c1 = data.int("verts_num")
+            let c2 = data.int("totvert")
+            let c3 = data.int("corners_num")
+            let c4 = data.int("totloop")
+            let m1 = if c2 > c1 { c2 } else { c1 }
+            let m2 = if c4 > c3 { c4 } else { c3 }
+            let cost_raw = if m2 > m1 { m2 } else { m1 }
+            if cost_raw < 0i64 {
+                continue
+            }
+            let cost = cost_raw.to_u64()
+            if cost == 0u64 {
+                continue
+            }
+            let src_res = ba_blend.Blend.mesh(file, data.old)
+            let .Ok(src) = src_res else {
+                continue
+            }
+            let plen = src.positions.len()
+            let clen = src.corner_verts.len()
+            let max_len = if plen > clen { plen } else { clen }
+            if max_len > cost {
+                continue
+            }
+            let base = mesh.positions.len().to_i32()
+            let pi: u64 = 0u64
+            while pi < src.positions.len() {
+                let p = src.positions[pi]
+                let tp = xform.transform_point3(ba_core.v3_arr(p))
+                mesh.positions.push([tp.x, tp.y, tp.z])
+                pi += 1u64
+            }
+            if src.uvs.len() > 0u64 {
+                has_uv = true
+            }
+            let pair_count = if src.face_offsets.len() > 1u64 { src.face_offsets.len() - 1u64 } else { 0u64 }
+            let f: u64 = 0u64
+            while f < pair_count {
+                let first = src.face_offsets[f].to_u64()
+                let end = src.face_offsets[f + 1u64].to_u64()
+                let i: u64 = first
+                while i < end {
+                    let j = if det < 0.0f32 && i > first { end - (i - first) } else { i }
+                    let cv = src.corner_verts[j]
+                    mesh.corner_verts.push(cv + base)
+                    let uv_pair: [f32; 2] = if j < src.uvs.len() { src.uvs[j] } else { [0.0f32, 0.0f32] }
+                    uv.push(uv_pair)
+                    i += 1u64
+                }
+                mesh.face_offsets.push(mesh.corner_verts.len().to_i32())
+                let sharp: bool = if f < src.sharp_face.len() { src.sharp_face[f] } else { false }
+                mesh.sharp_face.push(sharp)
+                let index: u64 = if f < src.material_indices.len() { src.material_indices[f].to_u64() } else { 0u64 }
+                let old_mat: u64 = if index < member.object.material_slots.len() {
+                    member.object.material_slots[index].material
+                } else {
+                    0u64
+                }
+                let mapped_opt = slots.lookup(old_mat)
+                let mapped: i32 = if mapped_opt is .Some(v) { v } else { 0i32 }
+                mesh.material_indices.push(mapped)
+                f += 1u64
+            }
+        }
+        let finite = true
+        let pi: u64 = 0u64
+        while pi < mesh.positions.len() && finite {
+            let p = mesh.positions[pi]
+            if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+                finite = false
+            }
+            pi += 1u64
+        }
+        if !mesh.corner_verts.is_empty() && finite {
+            if has_uv {
+                mesh.uvs = uv
+            }
+            out.insert(group_key, move mesh)
+        }
+    }
+}
+
+priv fn base_dir(dir: str, linked: ba_blend.LinkedFiles, file: u64) -> str {
+    if file == 0u64 {
+        return dir.clone()
+    }
+    let path_opt = ba_blend.LinkedFiles.path(linked, file)
+    let .Some(path) = path_opt else {
+        return dir.clone()
+    }
+    let joined = ba_core.path_join(dir, path)
+    let parent_opt = ba_core.path_parent(joined)
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            return parent
+        }
+    }
+    dir.clone()
+}
+
+priv fn fallback_material(ns: [u8; 16], mut scene: ba_scene_graph.Scene) -> [u8; 16] {
+    let id = ba_core.blend_bridge.key(ns, b"MA", 0u64)
+    let id_key = ba_core.id_key(id)
+    if scene.materials.get_view(id_key) is .None {
+        scene.materials.insert(id_key, ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32]))
+    }
+    id
+}
+
+priv fn material_id(
+    dir: str,
+    root: ba_blend.Blend,
+    linked: ba_blend.LinkedFiles,
+    ns: [u8; 16],
+    mut scene: ba_scene_graph.Scene,
+    mut cache: Map<ba_core.U64Pair, [u8; 16]>,
+    file: u64,
+    old: u64,
+) -> Result<[u8; 16], ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if old == 0u64 {
+        return .Ok(fallback_material(ns, mut scene))
+    }
+    let resolved_opt = ba_blend.LinkedFiles.resolve(linked, root, file, old)
+    let .Some(resolved) = resolved_opt else {
+        return .Ok(fallback_material(ns, mut scene))
+    }
+    let defining = resolved.0
+    let address = resolved.1
+    let cache_key = cg_pair(defining, address)
+    let cached_opt = cache.lookup(cache_key)
+    if cached_opt is .Some(id) {
+        return .Ok(id)
+    }
+    let id: [u8; 16] = if defining == 0u64 {
+        ba_core.blend_bridge.key(ns, b"MA", address)
+    } else {
+        let lib_ns = ba_core.blend_bridge.key(ns, b"library", defining)
+        ba_core.blend_bridge.key(lib_ns, b"MA", address)
+    }
+    let id_key = ba_core.id_key(id)
+    if scene.materials.get_view(id_key) is .None {
+        let doc_opt = ba_blend.LinkedFiles.blend(linked, root, defining)
+        let .Some(doc) = doc_opt else {
+            return .Ok(fallback_material(ns, mut scene))
+        }
+        let val_opt = ba_blend.Blend.get(doc, address)
+        let .Some(value) = val_opt else {
+            return .Ok(fallback_material(ns, mut scene))
+        }
+        if value.ty != "Material" {
+            return .Ok(fallback_material(ns, mut scene))
+        }
+        let material = ba_blend.Material.from_value(value)
+        let base = base_dir(dir, linked, defining)
+        let graph = ba_core.blend_bridge.surface.lower(doc, material, mut scene, base)?
+        scene.materials.insert(id_key, move graph)
+    }
+    cache.insert(cache_key, id)
+    .Ok(id)
+}
+
+struct Prototypes {
+    materials: Map<ba_core.U64Pair, [u8; 16]>,
+    geometries: Map<ba_core.U64Pair, Option<[u8; 16]>>,
+}
+
+priv fn cg_prototypes_new() -> Prototypes {
+    Prototypes {
+        materials: Map.new<ba_core.U64Pair, [u8; 16]>(),
+        geometries: Map.new<ba_core.U64Pair, Option<[u8; 16]>>(),
+    }
+}
+
+priv fn cg_prototype_inner(
+    dir: str,
+    root: ba_blend.Blend,
+    linked: ba_blend.LinkedFiles,
+    ns: [u8; 16],
+    mut scene: ba_scene_graph.Scene,
+    mut cache: Prototypes,
+    file: u64,
+    member: ba_blend.Object,
+) -> Result<Option<[u8; 16]>, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if member.object_type != 1i32 {
+        return .Ok(.None)
+    }
+    let doc_opt = ba_blend.LinkedFiles.blend(linked, root, file)
+    let .Some(doc) = doc_opt else {
+        return .Ok(.None)
+    }
+    let raw_opt = ba_blend.Blend.get(doc, member.old)
+    let .Some(raw_val) = raw_opt else {
+        return .Ok(.None)
+    }
+    if raw_val.ty != "Object" {
+        return .Ok(.None)
+    }
+    let raw = raw_val
+    let data = raw.ptr("data")
+    let resolved_opt = ba_blend.LinkedFiles.resolve(linked, root, file, data)
+    let .Some(resolved) = resolved_opt else {
+        return .Ok(.None)
+    }
+    let mesh_file = resolved.0
+    let mesh_old = resolved.1
+    let mesh_doc_opt = ba_blend.LinkedFiles.blend(linked, root, mesh_file)
+    let .Some(mesh_doc) = mesh_doc_opt else {
+        return .Ok(.None)
+    }
+    let raw_mesh_opt = ba_blend.Blend.get(mesh_doc, mesh_old)
+    let .Some(raw_mesh_val) = raw_mesh_opt else {
+        return .Ok(.None)
+    }
+    if raw_mesh_val.ty != "Mesh" {
+        return .Ok(.None)
+    }
+    let raw_mesh = raw_mesh_val
+    let mesh_res = ba_blend.Blend.mesh(mesh_doc, mesh_old)
+    let mesh = ba_core.lift_blend(mesh_res)?
+    let frame = scene.frame.to_f32() + scene.subframe
+    if raw_mesh.ptr("key") != 0u64 {
+        let pos_res = ba_core.blend_bridge.shapes.positions(mesh_doc, mesh, frame)
+        match move pos_res {
+            .Ok(positions) => {
+                mesh.positions = positions
+                mesh.normals.clear()
+                mesh.custom_normals = .None
+            }
+            .Err(_) => {}
+        }
+    }
+    let slots = Vec.new<[u8; 16]>()
+    let si: u64 = 0u64
+    while si < member.material_slots.len() {
+        let slot = member.material_slots[si]
+        si += 1u64
+        let mat_id = material_id(dir, root, linked, ns, mut scene, mut cache.materials, file, slot.material)?
+        slots.push(mat_id)
+    }
+    if slots.is_empty() {
+        slots.push(fallback_material(ns, mut scene))
+    }
+    let remaining: u64 = std.u64.MAX
+    let eval_cage: Option<ba_blend.Mesh> = .None
+    let lowered = if cg_has_show_render(member) {
+        let eval_res = ba_core.blend_bridge.eval.lower_with_cage(
+            mesh_doc,
+            mut mesh,
+            member,
+            slots,
+            .None,
+            mut remaining,
+            mut eval_cage,
+        )
+        match eval_res {
+            .Ok(result) => result,
+            .Err(_) => {
+                let lower_slots = slots.clone()
+                ba_core.blend_bridge.geometry.lower(mesh, move lower_slots)?
+            }
+        }
+    } else {
+        let lower_slots = slots.clone()
+        ba_core.blend_bridge.geometry.lower(mesh, move lower_slots)?
+    }
+    if lowered.uv.is_empty() {
+        let needs_uv = false
+        let ssi: u64 = 0u64
+        while ssi < slots.len() && !needs_uv {
+            let mat_opt = scene.materials.get_view(ba_core.id_key(slots[ssi]))
+            ssi += 1u64
+            if mat_opt is .Some(material) {
+                let ni: u64 = 0u64
+                while ni < material.nodes.len() {
+                    let ty = material.nodes[ni].1.ty
+                    if ty == "image_texture" || ty == "normal_map" {
+                        needs_uv = true
+                        break
+                    }
+                    ni += 1u64
+                }
+                if !needs_uv {
+                    let li: u64 = 0u64
+                    while li < material.links.len() {
+                        if material.links[li].out == "UV" {
+                            needs_uv = true
+                            break
+                        }
+                        li += 1u64
+                    }
+                }
+            }
+        }
+        if needs_uv {
+            let target = lowered.indices.len() * 3u64
+            while lowered.uv.len() < target {
+                lowered.uv.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    match move eval_cage {
+        .Some(cage) => {
+            if !cage.colors.is_empty() {
+                ba_core.blend_bridge.geometry.colors(cage, mut lowered, mut scene)?
+            }
+        }
+        .None => {
+            if !mesh.colors.is_empty() {
+                ba_core.blend_bridge.geometry.colors(mesh, mut lowered, mut scene)?
+            }
+        }
+    }
+    let coll_ns = ba_core.blend_bridge.key(ns, b"collection", file)
+    let geometry_key = ba_core.blend_bridge.key(coll_ns, b"ME", member.old)
+    scene.meshes.insert(ba_core.id_key(geometry_key), move lowered)
+    .Ok(.Some(geometry_key))
+}
+
+priv fn prototype(
+    dir: str,
+    root: ba_blend.Blend,
+    linked: ba_blend.LinkedFiles,
+    ns: [u8; 16],
+    mut scene: ba_scene_graph.Scene,
+    mut cache: Prototypes,
+    file: u64,
+    member: ba_blend.Object,
+) -> Result<Option<[u8; 16]>, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let entry = cg_pair(file, member.old)
+    let cached_opt = cache.geometries.lookup(entry)
+    match move cached_opt {
+        .Some(geometry) => {
+            return .Ok(geometry)
+        }
+        .None => {}
+    }
+    let result = cg_prototype_inner(dir, root, linked, ns, mut scene, mut cache, file, member)
+    let stored: Option<[u8; 16]> = match result {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    cache.geometries.insert(entry, stored)
+    result
+}
+
+priv fn rot(value: u32, bits: u32) -> u32 {
+    std.u32.rotate_left(value, bits)
+}
+
+@overflow(wrap)
+priv fn hash_final(mut a: u32, mut b: u32, mut c: u32) {
+    c = c ^ b
+    c = std.u32.wrapping_sub(c, rot(b, 14u32))
+    a = a ^ c
+    a = std.u32.wrapping_sub(a, rot(c, 11u32))
+    b = b ^ a
+    b = std.u32.wrapping_sub(b, rot(a, 25u32))
+    c = c ^ b
+    c = std.u32.wrapping_sub(c, rot(b, 16u32))
+    a = a ^ c
+    a = std.u32.wrapping_sub(a, rot(c, 4u32))
+    b = b ^ a
+    b = std.u32.wrapping_sub(b, rot(a, 14u32))
+    c = c ^ b
+    c = std.u32.wrapping_sub(c, rot(b, 24u32))
+}
+
+@overflow(wrap)
+priv fn hash_int_2d(kx: u32, ky: u32) -> u32 {
+    let base = std.u32.wrapping_add(std.u32.wrapping_add(0xdead_beefu32, 8u32), 13u32)
+    let a = std.u32.wrapping_add(base, kx)
+    let b = std.u32.wrapping_add(base, ky)
+    let c = base
+    hash_final(mut a, mut b, mut c)
+    c
+}
+
+@overflow(wrap)
+priv fn hash_int(k: u32) -> u32 {
+    hash_int_2d(k, 0u32)
+}
+
+@overflow(wrap)
+priv fn hash_string(text: str) -> u32 {
+    let hash: u32 = 0u32
+    let i: u64 = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        hash = std.u32.wrapping_add(std.u32.wrapping_mul(hash, 37u32), byte.to_u32())
+        i += 1u64
+    }
+    hash
+}
+
+@overflow(wrap)
+priv fn random_id(member: str, indices: [u32], root: str, self_instance: bool) -> u32 {
+    let id = hash_string(member)
+    if indices.len() == 0u64 {
+        id = hash_int_2d(id, 0u32)
+    } else {
+        let i = indices.len()
+        while i > 0u64 {
+            i -= 1u64
+            id = hash_int_2d(id, indices[i])
+        }
+    }
+    if !self_instance {
+        id = id ^ hash_int(hash_string(root))
+    }
+    id
+}
+
+priv fn object_color(value_opt: Option<ba_blend.Value>) -> Option<[f32; 4]> {
+    let .Some(value) = value_opt else {
+        return .None
+    }
+    let field_opt: Option<ba_blend.Value> = .None
+    let cf = value.field("color")
+    if cf is .Some(f) {
+        field_opt = .Some(f)
+    } else {
+        let colf = value.field("col")
+        if colf is .Some(f) {
+            field_opt = .Some(f)
+        }
+    }
+    let .Some(field) = field_opt else {
+        return .None
+    }
+    if field.data.len() != 16u64 {
+        return .None
+    }
+    let color = field.floats4("")
+    let finite = true
+    let i: u64 = 0u64
+    while i < 4u64 && finite {
+        if !std.f32.is_finite(color[i]) {
+            finite = false
+        }
+        i += 1u64
+    }
+    if finite {
+        return .Some(color)
+    }
+    .None
+}
+
+priv fn instanced(doc: ba_blend.Blend, object: ba_blend.Object) -> bool {
+    if object.parent_old == 0u64 {
+        return false
+    }
+    let val_opt = ba_blend.Blend.get(doc, object.parent_old)
+    if val_opt is .Some(v) {
+        if v.ty == "Object" {
+            let tf = v.int("transflag")
+            return (tf & (OB_DUPLIVERTS | OB_DUPLIFACES)) != 0i64
+        }
+    }
+    true
+}
+
+/// Whether a shader tree of material reads a value Blender gives every
+/// copy anew: Object Info's Random make_dupli or the Generated
+/// coordinate taken from the instancer. The worker derives both from the
+/// name a copy shares with its prototype.
+priv fn per_copy(file: ba_blend.Blend, material: ba_blend.Value) -> bool {
+    let pending = Vec.new<u64>()
+    pending.push(material.ptr("nodetree"))
+    let seen = Set.new<u64>()
+    while pending.len() > 0u64 {
+        let old_opt = pending.try_pop()
+        let .Some(old) = old_opt else {
+            break
+        }
+        let tree_opt: Option<ba_blend.Value> = .None
+        let got_opt = ba_blend.Blend.get(file, old)
+        if got_opt is .Some(v) {
+            if v.ty == "bNodeTree" {
+                tree_opt = .Some(v)
+            }
+        }
+        if tree_opt is .None {
+            // A group linked from a library cannot be read here.
+            if old != 0u64 {
+                return true
+            }
+            continue
+        }
+        if !seen.insert(old) {
+            continue
+        }
+        let .Some(tree_val) = tree_opt else {
+            continue
+        }
+        let tree = ba_blend.NodeTree.from_value(tree_val)
+        let ni: u64 = 0u64
+        while ni < tree.nodes.len() {
+            let node = tree.nodes[ni]
+            ni += 1u64
+            let output: str = ""
+            if node.idname == "ShaderNodeObjectInfo" {
+                output = "Random"
+            } else if node.idname == "ShaderNodeTexCoord" && node.custom1 != 0i16 {
+                output = "Generated"
+            } else if node.idname == "ShaderNodeGroup" {
+                pending.push(node.id)
+                continue
+            } else {
+                continue
+            }
+            let found_socket = false
+            let sock_old: u64 = 0u64
+            let oi: u64 = 0u64
+            while oi < node.outputs.len() {
+                if node.outputs[oi].identifier == output {
+                    found_socket = true
+                    sock_old = node.outputs[oi].old
+                    break
+                }
+                oi += 1u64
+            }
+            if !found_socket {
+                let oj: u64 = 0u64
+                while oj < node.outputs.len() {
+                    if node.outputs[oj].name == output {
+                        found_socket = true
+                        sock_old = node.outputs[oj].old
+                        break
+                    }
+                    oj += 1u64
+                }
+            }
+            if found_socket {
+                let li: u64 = 0u64
+                while li < tree.links.len() {
+                    if tree.links[li].from_socket == sock_old {
+                        return true
+                    }
+                    li += 1u64
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn cg_hide_duplicator(doc: ba_blend.Blend, member: ba_blend.Object) -> bool {
+    if (member.duplicator_visibility_flag & OB_DUPLI_FLAG_RENDER) != 0u8 {
+        return false
+    }
+    let instancer = member.transflag & OB_DUPLI
+    if instancer != 0i16 {
+        return true
+    }
+    let val_opt = ba_blend.Blend.get(doc, member.old)
+    if val_opt is .Some(v) {
+        if v.list("particlesystem").len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cg_parented(doc: ba_blend.Blend, old_in: u64) -> bool {
+    let current = old_in
+    let seen = Set.new<u64>()
+    while seen.insert(current) {
+        let val_opt = ba_blend.Blend.get(doc, current)
+        let .Some(value) = val_opt else {
+            return false
+        }
+        if value.ty != "Object" {
+            return false
+        }
+        if value.ptr("constraints.first") != 0u64 {
+            return false
+        }
+        let parent = value.ptr("parent")
+        if parent == 0u64 {
+            return true
+        }
+        current = parent
+    }
+    false
+}
+
+priv fn cg_white(file: ba_blend.Blend, old: u64) -> bool {
+    let val_opt = ba_blend.Blend.get(file, old)
+    let .Some(v) = val_opt else {
+        return true
+    }
+    let field_opt: Option<ba_blend.Value> = .None
+    let cf = v.field("color")
+    if cf is .Some(f) {
+        field_opt = .Some(f)
+    } else {
+        let colf = v.field("col")
+        if colf is .Some(f) {
+            field_opt = .Some(f)
+        }
+    }
+    let .Some(field) = field_opt else {
+        return true
+    }
+    if field.data.len() != 16u64 {
+        return true
+    }
+    let color = field.floats4("")
+    color[0] == 1.0f32 && color[1] == 1.0f32 && color[2] == 1.0f32 && color[3] == 1.0f32
+}
+
+priv fn cg_scope_old(scope_in: [u8; 16], old: u64) -> [u8; 16] {
+    ba_core.blend_bridge.key(scope_in, b"instance", old)
+}
+
+priv fn cg_color_bytes(mut out: Vec<u8>, color: [f32; 4]) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b = ba_core.blend_bridge.geometry.color_bytes(color[i])
+        out.push(b[0u64])
+        out.push(b[1u64])
+        out.push(b[2u64])
+        out.push(b[3u64])
+        i += 1u64
+    }
+}
+
+priv fn cg_linked_member(linked: ba_blend.LinkedFiles, root: ba_blend.Blend, file: u64, old: u64) -> Option<ba_blend.Object> {
+    let doc_opt = ba_blend.LinkedFiles.blend(linked, root, file)
+    let .Some(doc) = doc_opt else {
+        return .None
+    }
+    let raw_opt = ba_blend.Blend.object(doc, old)
+    let .Some(object) = raw_opt else {
+        return .None
+    }
+    object.visibility.hide_render = object.hide_render
+    object.visibility.hide_camera = object.hide_camera
+    object.visibility.holdout = object.holdout
+    .Some(object)
+}
+
+/// Expand collection-instancing Empties for the render scene. Linked
+/// libraries are resolved through the same confined graph as the rest of
+/// the bridge; members without a scene entity receive one shared prototype
+/// mesh evaluated in their defining document.
+pub fn render_instances(
+    file: ba_blend.Blend,
+    dir: str,
+    mut scene: ba_scene_graph.Scene,
+    ns: [u8; 16],
+    posed: (u64) -> bool,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let unused = Map.new<u64, Vec<[u8; 16]>>()
+    render_instances_ordered(file, dir, mut scene, ns, posed, mut unused)
+}
+
+pub fn render_instances_ordered(
+    file: ba_blend.Blend,
+    dir: str,
+    mut scene: ba_scene_graph.Scene,
+    ns: [u8; 16],
+    posed: (u64) -> bool,
+    mut dupli_order: Map<u64, Vec<[u8; 16]>>,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if scene.render.shutter[0u64] < scene.render.shutter[1u64]
+        || file.evaluation != ba_blend.InstanceMode.Render
+    {
+        return .Ok(())
+    }
+    if !cg_has_instancer(file) {
+        return .Ok(())
+    }
+    let objects = ba_blend.Blend.objects(file)
+    if !cg_any_collection_instance(objects) {
+        return .Ok(())
+    }
+    if cg_has_light_linking(file) {
+        return .Ok(())
+    }
+    ba_core.blend_bridge.animation.sample(file, mut objects, scene.frame.to_f32() + scene.subframe)
+    let roots = Map.new<u64, (bool, bool)>()
+    let merged_roots = Set.new<u64>()
+    for o in mut objects {
+        let ent_opt = scene.entities.get_view(ba_core.id_key(cg_ob_id(ns, o.old)))
+        if ent_opt is .Some(entity) {
+            if ba_blend.Object.is_collection_instance(o) && entity.visibility != 0u32 {
+                let indirect = o.visibility.hide_camera && !o.hide_camera
+                roots.insert(o.old, (indirect, o.visibility.holdout))
+                if !ba_scene_graph.id_eq(entity.geometry, [0u8; 16]) {
+                    merged_roots.insert(o.old)
+                }
+            }
+        }
+        o.visibility.hide_render = o.hide_render
+        o.visibility.hide_camera = o.hide_camera
+        o.visibility.holdout = o.holdout
+        if ent_opt is .Some(entity) {
+            if ba_core.mat4_from_cols_arr(o.matrix_world).determinant() != 0.0f32 {
+                o.matrix_world = ba_core.mat4_to_cols_arr(ba_core.blend_bridge.matrix(entity.transform))
+            }
+        }
+    }
+    let starts = Set.new<u64>()
+    let rkeys = roots.keys_view()
+    let rki: u64 = 0u64
+    while rki < rkeys.len() {
+        starts.insert(rkeys[rki])
+        rki += 1u64
+    }
+    let linked = ba_blend.Blend.open_linked_files(file, dir)
+    let found_res = ba_blend.LinkedFiles.collection_instances_with(
+        linked,
+        file,
+        objects,
+        starts,
+        ba_blend.InstanceMode.Render,
+        ba_blend.InstanceLimits.default(),
+    )
+    let .Ok(found) = found_res else {
+        return .Ok(())
+    }
+    let authored = Map.new<u64, u64>()
+    let ai: u64 = 0u64
+    while ai < objects.len() {
+        authored.insert(objects[ai].old, ai)
+        ai += 1u64
+    }
+    let color_label = ba_core.lift_bsg(scene.resources.string("color"))?
+    let dupli_label = ba_core.lift_bsg(scene.resources.string("dupli"))?
+    let prototypes_cache = cg_prototypes_new()
+    let linked_objects = Map.new<ba_core.U64Pair, Option<ba_blend.Object>>()
+    let copied_roots = Set.new<u64>()
+    let fi: u64 = 0u64
+    while fi < found.len() {
+        let instance = found[fi]
+        fi += 1u64
+        let empty_idx_opt = authored.lookup(instance.path[0u64])
+        let .Some(empty_idx) = empty_idx_opt else {
+            continue
+        }
+        let root_info_opt = roots.lookup(instance.path[0u64])
+        let .Some(root_info) = root_info_opt else {
+            continue
+        }
+        let indirect = root_info.0
+        let holdout = root_info.1
+        let empty = objects[empty_idx]
+        let member_opt: Option<ba_blend.Object> = if instance.file == 0u64 {
+            let mi_opt = authored.lookup(instance.object.old)
+            match move mi_opt {
+                .Some(mi) => .Some(objects[mi].clone()),
+                .None => .None,
+            }
+        } else {
+            let entry_key = cg_pair(instance.file, instance.object.old)
+            let cached_opt = linked_objects.lookup(entry_key)
+            match move cached_opt {
+                .Some(v) => v,
+                .None => {
+                    let computed = cg_linked_member(linked, file, instance.file, instance.object.old)
+                    linked_objects.insert(entry_key, computed.clone())
+                    computed
+                }
+            }
+        }
+        let .Some(member) = member_opt else {
+            continue
+        }
+        if member.object_type == 5i32 {
+            continue
+        }
+        let member_doc_opt = ba_blend.LinkedFiles.blend(linked, file, instance.file)
+        let .Some(member_doc) = member_doc_opt else {
+            continue
+        }
+        if instanced(member_doc, member) || instanced(file, empty) {
+            continue
+        }
+        if cg_hide_duplicator(member_doc, member) {
+            continue
+        }
+        let path_ok = true
+        let pi: u64 = 0u64
+        while pi < instance.path.len() {
+            let old = instance.path[pi]
+            let defining = if pi < instance.path_files.len() { instance.path_files[pi] } else { 0u64 }
+            let ok = false
+            if defining == 0u64 && scene.entities.contains(ba_core.id_key(cg_ob_id(ns, old))) {
+                ok = posed(old)
+            } else {
+                let doc_opt = ba_blend.LinkedFiles.blend(linked, file, defining)
+                if doc_opt is .Some(doc) {
+                    ok = cg_parented(doc, old)
+                }
+            }
+            if !ok {
+                path_ok = false
+                break
+            }
+            pi += 2u64
+        }
+        if !path_ok {
+            continue
+        }
+        if holdout != member.holdout || (empty.shadow_catcher && !member.shadow_catcher) {
+            continue
+        }
+        let rays0 = ba_core.blend_bridge.visibility(member) & ba_core.blend_bridge.visibility(empty)
+        let rays: u32 = if indirect && !holdout { rays0 & 0xffff_fffeu32 } else { rays0 }
+        if rays == 0u32 {
+            continue
+        }
+        let transform = ba_core.blend_bridge.world_transform(instance.object)
+        let pose = ba_core.blend_bridge.matrix(transform)
+        if !pose.is_finite() || pose.determinant() == 0.0f32 {
+            continue
+        }
+        let geometry: [u8; 16] = [0u8; 16]
+        let override_slots: [u8; 32] = ba_scene_graph.h_null()
+        let light_data: Option<(ba_blend.Blend, u64, ba_blend.Light)> = .None
+        if member.object_type == 10i32 {
+            let raw_opt = ba_blend.Blend.get(member_doc, member.old)
+            let .Some(raw) = raw_opt else {
+                continue
+            }
+            let lres_opt = ba_blend.LinkedFiles.resolve(linked, file, instance.file, raw.ptr("data"))
+            let .Some(lres) = lres_opt else {
+                continue
+            }
+            let light_file = lres.0
+            let light_old = lres.1
+            let ldoc_opt = ba_blend.LinkedFiles.blend(linked, file, light_file)
+            let .Some(ldoc) = ldoc_opt else {
+                continue
+            }
+            let light_opt = ba_blend.Blend.light(ldoc, light_old)
+            let .Some(light) = light_opt else {
+                continue
+            }
+            light_data = .Some((ldoc, light_file, light))
+        } else {
+            let source: Option<([u8; 16], [u8; 32])> = .None
+            if instance.file == 0u64 {
+                let ent_opt = scene.entities.get_view(ba_core.id_key(cg_ob_id(ns, member.old)))
+                if ent_opt is .Some(entity) {
+                    if !ba_scene_graph.id_eq(entity.geometry, [0u8; 16]) {
+                        source = .Some((entity.geometry, entity.override_slots))
+                    }
+                }
+            }
+            match move source {
+                .Some(src) => {
+                    geometry = src.0
+                    override_slots = src.1
+                }
+                .None => {
+                    let proto_res = prototype(dir, file, linked, ns, mut scene, mut prototypes_cache, instance.file, member)?
+                    let proto_opt = proto_res
+                    let .Some(prototype_geometry) = proto_opt else {
+                        continue
+                    }
+                    geometry = prototype_geometry
+                }
+            }
+        }
+        let name: [u8; 32] = if member.name.is_empty() {
+            ba_scene_graph.h_null()
+        } else {
+            ba_core.lift_bsg(scene.resources.string(member.name))?
+        }
+        let attrs = Vec.new<ba_scene_graph.Attribute>()
+        let empty_color_opt = object_color(ba_blend.Blend.get(file, empty.old))
+        if empty_color_opt is .Some(color) {
+            let is_white = color[0] == 1.0f32 && color[1] == 1.0f32 && color[2] == 1.0f32 && color[3] == 1.0f32
+            if !is_white {
+                let bytes = Vec.new<u8>()
+                cg_color_bytes(mut bytes, color)
+                let data = ba_core.lift_bsg(scene.resources.raw(8u16, move bytes))?
+                attrs.push(ba_scene_graph.Attribute {
+                    name: color_label,
+                    domain: 9u16,
+                    format: 8u16,
+                    semantic: 0u16,
+                    flags: 0u16,
+                    count: 1u64,
+                    data: data,
+                })
+            }
+        }
+        let self_instance = instance.file == 0u64 && member.old == empty.old
+        let dupli = random_id(member.name, instance.indices.view_of(), empty.name, self_instance)
+        let split: [f32; 4] = [
+            (dupli & 0xffffu32).to_u16().to_f32(),
+            (dupli >> 16u32).to_u16().to_f32(),
+            0.0f32,
+            0.0f32,
+        ]
+        let dbytes = Vec.new<u8>()
+        cg_color_bytes(mut dbytes, split)
+        let ddata = ba_core.lift_bsg(scene.resources.raw(8u16, move dbytes))?
+        attrs.push(ba_scene_graph.Attribute {
+            name: dupli_label,
+            domain: 9u16,
+            format: 8u16,
+            semantic: 0u16,
+            flags: 0u16,
+            count: 1u64,
+            data: ddata,
+        })
+        let attrs_hash = ba_core.lift_bsg(scene.resources.attributes(mut attrs))?
+        let scope = cg_ob_id(ns, instance.path[0u64])
+        let spi: u64 = 1u64
+        while spi < instance.path.len() {
+            scope = cg_scope_old(scope, instance.path[spi])
+            spi += 1u64
+        }
+        let entity = ba_scene_graph.Entity.new(scope)
+        entity.name = name
+        entity.geometry = geometry
+        entity.override_slots = override_slots
+        entity.visibility = rays
+        entity.transform = transform
+        entity.attrs = attrs_hash
+        let entity_id = entity.id
+        let entity_key = ba_core.id_key(entity_id)
+        let existed = scene.entities.get_view(entity_key) is .Some(_)
+        if !existed {
+            copied_roots.insert(instance.path[0u64])
+            scene.entities.insert(entity_key, move entity)
+        }
+        let existing_vec = dupli_order.remove(instance.path[0u64])
+        match move existing_vec {
+            .Some(entries) => {
+                entries.push(entity_id)
+                dupli_order.insert(instance.path[0u64], move entries)
+            }
+            .None => {
+                let entries = Vec.new<[u8; 16]>()
+                entries.push(entity_id)
+                dupli_order.insert(instance.path[0u64], move entries)
+            }
+        }
+        match move light_data {
+            .Some(ld) => {
+                let ldoc = ld.0
+                let light_file = ld.1
+                let light = ld.2
+                let base = base_dir(dir, linked, light_file)
+                let record = ba_core.blend_bridge.lower_light(ldoc, entity_id, light, pose, mut scene, base)?
+                scene.lights.insert(entity_key, move record)
+            }
+            .None => {}
+        }
+    }
+    let mlist = merged_roots.items()
+    let mi: u64 = 0u64
+    while mi < mlist.len() {
+        let old = mlist[mi]
+        mi += 1u64
+        if copied_roots.contains(old) {
+            let ekey = ba_core.id_key(cg_ob_id(ns, old))
+            let ent_opt = scene.entities.get_cloned(ekey)
+            match move ent_opt {
+                .Some(entity) => {
+                    entity.visibility = 0u32
+                    let _ = scene.entities.insert(ekey, move entity)
+                }
+                .None => {}
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cg_foreign(file: ba_blend.Blend, scene: ba_scene_graph.Scene) -> bool {
+    if ba_blend.Blend.libraries(file).len() == 0u64 {
+        return false
+    }
+    let grs = scene.materials.values_view()
+    let gi: u64 = 0u64
+    while gi < grs.len() {
+        let graph = grs[gi]
+        gi += 1u64
+        let li: u64 = 0u64
+        while li < graph.links.len() {
+            let link = graph.links[li]
+            li += 1u64
+            let ni: u64 = 0u64
+            while ni < graph.nodes.len() {
+                let pair = graph.nodes[ni]
+                ni += 1u64
+                if pair.0 == link.src {
+                    let node = pair.1
+                    if node.ty == "object_info" {
+                        if link.out == "random" {
+                            return true
+                        }
+                    } else if node.ty == "texture_coordinate" {
+                        if link.out == "generated" {
+                            let pv_opt = node.params.lookup_str("from_dupli")
+                            if pv_opt is .Some(pv) {
+                                if pv is .Bool(true) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Blender draws a collection member once for every enclosing Empty and
+/// shares the member's evaluated geometry between the copies. A prototype
+/// that is itself a scene object already owns that geometry, so each
+/// occurrence becomes one more entity bound to it. posed tells whether
+/// an object's entity holds its evaluated world matrix.
+pub fn instances(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    id: (u64) -> [u8; 16],
+    posed: (u64) -> bool,
+) needs { ba_core.CoreOs } {
+    // Instance motion has no shutter samples.
+    if scene.render.shutter[0u64] < scene.render.shutter[1u64]
+        || file.evaluation != ba_blend.InstanceMode.Render
+    {
+        return
+    }
+    if !cg_has_instancer(file) {
+        return
+    }
+    let objects = ba_blend.Blend.objects(file)
+    if !cg_any_collection_instance(objects) {
+        return
+    }
+    // A copy takes its light sets from the Empty or the member; the ray
+    // settings the worker binds by name only describe the member.
+    if cg_has_light_linking(file) {
+        return
+    }
+    ba_core.blend_bridge.animation.sample(file, mut objects, scene.frame.to_f32() + scene.subframe)
+    // Cycles reads Indirect Only and Holdout from the base of the Empty
+    // that starts an expansion, never from a member's or nested Empty's.
+    let roots = Map.new<u64, (bool, bool)>()
+    for o in mut objects {
+        let ent_opt = scene.entities.get_view(ba_core.id_key(id(o.old)))
+        if ent_opt is .Some(entity) {
+            if ba_blend.Object.is_collection_instance(o)
+                && entity.visibility != 0u32
+                && ba_scene_graph.id_eq(entity.geometry, [0u8; 16])
+            {
+                let indirect = o.visibility.hide_camera && !o.hide_camera
+                roots.insert(o.old, (indirect, o.visibility.holdout))
+            }
+        }
+        o.visibility.hide_render = o.hide_render
+        o.visibility.hide_camera = o.hide_camera
+        o.visibility.holdout = o.holdout
+        // Constraints and moved parents are resolved on the entity.
+        if ent_opt is .Some(entity) {
+            if ba_core.mat4_from_cols_arr(o.matrix_world).determinant() != 0.0f32 {
+                o.matrix_world = ba_core.mat4_to_cols_arr(ba_core.blend_bridge.matrix(entity.transform))
+            }
+        }
+    }
+    let starts = Set.new<u64>()
+    let rkeys = roots.keys_view()
+    let rki: u64 = 0u64
+    while rki < rkeys.len() {
+        starts.insert(rkeys[rki])
+        rki += 1u64
+    }
+    let found_res = ba_blend.Blend.collection_instances_with(
+        file,
+        objects,
+        starts,
+        ba_blend.InstanceMode.Render,
+        ba_blend.InstanceLimits.default(),
+    )
+    let .Ok(found) = found_res else {
+        return
+    }
+    let authored = Map.new<u64, u64>()
+    let ai: u64 = 0u64
+    while ai < objects.len() {
+        authored.insert(objects[ai].old, ai)
+        ai += 1u64
+    }
+    let foreign = cg_foreign(file, scene)
+    let shading = Map.new<u64, bool>()
+    // `deg_object_hide_original`: a render hides an object its parent
+    // instances on vertices or faces, as a copy and as an instancer.
+    let fi: u64 = 0u64
+    while fi < found.len() {
+        let instance = found[fi]
+        fi += 1u64
+        let source_key = ba_core.id_key(id(instance.object.old))
+        let source_ent_opt = scene.entities.get_view(source_key)
+        let source_found = false
+        let source_name: [u8; 32] = [0u8; 32]
+        let source_geometry: [u8; 16] = [0u8; 16]
+        let source_override: [u8; 32] = [0u8; 32]
+        if source_ent_opt is .Some(e) {
+            if !ba_scene_graph.id_eq(e.geometry, [0u8; 16]) {
+                source_found = true
+                source_name = e.name
+                source_geometry = e.geometry
+                source_override = e.override_slots
+            }
+        }
+        let member_idx_opt = authored.lookup(instance.object.old)
+        let empty_idx_opt = authored.lookup(instance.path[0u64])
+        if !source_found {
+            continue
+        }
+        let .Some(member_idx) = member_idx_opt else {
+            continue
+        }
+        let .Some(empty_idx) = empty_idx_opt else {
+            continue
+        }
+        let member = objects[member_idx]
+        let empty = objects[empty_idx]
+        // Blender never draws a metaball as a copy.
+        if member.object_type == 5i32 {
+            continue
+        }
+        let skip_copy = false
+        let si: u64 = 0u64
+        while si < member.material_slots.len() && !skip_copy {
+            let mat_old = member.material_slots[si].material
+            si += 1u64
+            let sh_opt = shading.lookup(mat_old)
+            let sh: bool = if sh_opt is .Some(v) {
+                v
+            } else {
+                let computed = false
+                let m_opt = ba_blend.Blend.get(file, mat_old)
+                if m_opt is .Some(mv) {
+                    if mv.ty == "Material" {
+                        computed = per_copy(file, mv)
+                    } else {
+                        computed = foreign
+                    }
+                } else {
+                    computed = foreign
+                }
+                shading.insert(mat_old, computed)
+                computed
+            }
+            if sh {
+                skip_copy = true
+            }
+        }
+        if skip_copy {
+            continue
+        }
+        // Whether a stack evaluates is only known after this point; one
+        // that does not leaves the copy with the authored mesh.
+        if cg_has_show_render(member) {
+            continue
+        }
+        if instanced(file, member) || instanced(file, empty) {
+            continue
+        }
+        if cg_hide_duplicator(file, member) {
+            continue
+        }
+        // The path alternates Empties and collections and ends at the member.
+        // An Empty outside the scene has no entity to hold a solved pose.
+        let path_ok = true
+        let pi: u64 = 0u64
+        while pi < instance.path.len() {
+            let old = instance.path[pi]
+            let ok = false
+            if scene.entities.contains(ba_core.id_key(id(old))) {
+                ok = posed(old)
+            } else {
+                let val_opt = ba_blend.Blend.get(file, old)
+                if val_opt is .Some(v) {
+                    if v.ptr("parent") == 0u64 && v.ptr("constraints.first") == 0u64 {
+                        ok = true
+                    }
+                }
+            }
+            if !ok {
+                path_ok = false
+                break
+            }
+            pi += 2u64
+        }
+        if !path_ok {
+            continue
+        }
+        let root_info_opt = roots.lookup(empty.old)
+        let .Some(root_info) = root_info_opt else {
+            continue
+        }
+        let indirect = root_info.0
+        let holdout = root_info.1
+        if holdout != member.holdout
+            || (empty.shadow_catcher && !member.shadow_catcher)
+            || !cg_white(file, empty.old)
+        {
+            continue
+        }
+        let scope = id(instance.path[0u64])
+        let spi: u64 = 1u64
+        while spi < instance.path.len() {
+            scope = cg_scope_old(scope, instance.path[spi])
+            spi += 1u64
+        }
+        let entity = ba_scene_graph.Entity.new(scope)
+        entity.name = source_name
+        entity.geometry = source_geometry
+        entity.override_slots = source_override
+        let vis0 = ba_core.blend_bridge.visibility(member) & ba_core.blend_bridge.visibility(empty)
+        entity.visibility = if indirect && !holdout { vis0 & 0xffff_fffeu32 } else { vis0 }
+        entity.transform = ba_core.blend_bridge.world_transform(instance.object)
+        let pose = ba_core.blend_bridge.matrix(entity.transform)
+        if entity.visibility != 0u32 && pose.is_finite() && pose.determinant() != 0.0f32 {
+            let ekey = ba_core.id_key(entity.id)
+            if scene.entities.get_view(ekey) is .None {
+                scene.entities.insert(ekey, move entity)
+            }
+        }
+    }
+}

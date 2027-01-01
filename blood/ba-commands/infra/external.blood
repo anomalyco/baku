@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.external
+
+@derive(Copy, Eq)
+pub struct Export {
+    pub handle_id: u64
+    pub fd: i32
+    pub size_bytes: u64
+    pub offset_bytes: u64
+}
+
+pub fn Export.new(handle_id: u64, fd: i32, size_bytes: u64, offset_bytes: u64) -> Export {
+    Export {
+        handle_id: handle_id,
+        fd: fd,
+        size_bytes: size_bytes,
+        offset_bytes: offset_bytes,
+    }
+}
+
+pub struct Surface {
+    pub object: str
+    pub count: u32
+    /// Zero selects sphere points.
+    pub triangles: u32
+    /// Conservative world bounds, including the full radius of every point.
+    pub bounds: [f32; 6]
+}
+
+pub fn Surface.new(object: str, count: u32, triangles: u32, bounds: [f32; 6]) -> Surface {
+    Surface {
+        object: object.clone(),
+        count: count,
+        triangles: triangles,
+        bounds: bounds,
+    }
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn valid_surface(s: Surface) -> bool {
+    if has_nul(s.object) {
+        return false
+    }
+    if s.count < 2u32 {
+        return false
+    }
+    for i in 0u64..6u64 {
+        if !std.f32.is_finite(s.bounds[i]) {
+            return false
+        }
+    }
+    for i in 0u64..3u64 {
+        if s.bounds[i] > s.bounds[i + 3u64] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `false` when the regular datablock path must render the frame.
+pub fn can_register(e: ba_commands.dom.NativeEngine, s: Surface) -> bool {
+    if !e.gpu_on {
+        return false
+    }
+    valid_surface(s)
+}
+
+pub fn attach_surface(mut e: ba_commands.dom.NativeEngine, s: Surface, exp: Export) -> u64 {
+    if !can_register(e, s) {
+        return 0u64
+    }
+    if exp.handle_id == 0u64 {
+        return 0u64
+    }
+    detach_surface(mut e, s.object)
+    let surf: ba_commands.dom.ExternalSurface = ba_commands.dom.ExternalSurface {
+        object: s.object.clone(),
+        count: s.count,
+        triangles: s.triangles,
+        bounds: s.bounds,
+        handle_id: exp.handle_id,
+    }
+    e.external_surfaces.push(surf)
+    exp.handle_id
+}
+
+pub fn detach_surface(mut e: ba_commands.dom.NativeEngine, object: str) {
+    let kept: Vec<ba_commands.dom.ExternalSurface> = Vec.new<ba_commands.dom.ExternalSurface>()
+    for i in 0..e.external_surfaces.len() {
+        if e.external_surfaces[i].object != object {
+            kept.push(e.external_surfaces[i].clone())
+        }
+    }
+    e.external_surfaces = kept
+}
+
+pub fn find_surface(e: ba_commands.dom.NativeEngine, object: str) -> Option<ba_commands.dom.ExternalSurface> {
+    for i in 0..e.external_surfaces.len() {
+        if e.external_surfaces[i].object == object {
+            return .Some(e.external_surfaces[i].clone())
+        }
+    }
+    .None
+}

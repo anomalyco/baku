@@ -1,0 +1,1426 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/tests.rs lines 1023-2265:
+// strict grader integration tests for farm-lan-render, builtin-snow-fluid,
+// linked-masters-continuity, fast-lookdev-iteration, bulk-instancing-pointcloud,
+// farm-url-ext-single-upload, and snow-wading-native.
+
+// --- shared helpers -------------------------------------------------------------------------
+
+priv fn etb_abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn etb_sat_sub_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { 0u8 }
+}
+
+priv fn etb_sat_add_u8(a: u8, b: u8) -> u8 {
+    let s = a.to_u16() + b.to_u16()
+    if s > 255u16 { 255u8 } else { s.to_u8() }
+}
+
+priv fn etb_replace_first(s: str, from: str, to: str) -> str {
+    let pos_opt: Option<u64> = try { .Some(std.text.find(s, from)?) } catch { NotFound => .None }
+    match pos_opt {
+        .Some(pos) => {
+            let out = s[0u64..pos].clone()
+            out.push(to)
+            out.push(s[pos + from.len()..s.len()].clone())
+            out
+        }
+        .None => s.clone()
+    }
+}
+
+priv fn etb_all_passed(checks: [OracleCheck]) -> bool {
+    for c in checks {
+        if !c.passed {
+            return false
+        }
+    }
+    true
+}
+
+priv fn etb_check_by_name(checks: [OracleCheck], name: str) -> OracleCheck {
+    for c in checks {
+        if c.name == name {
+            return c.clone()
+        }
+    }
+    assert false
+    OracleCheck.fail(name, "check missing")
+}
+
+priv fn etb_any_failed(checks: [OracleCheck], name: str) -> bool {
+    for c in checks {
+        if c.name == name && !c.passed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn etb_write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { BenchError } {
+    let bytes = std.bytes.of_str(text)
+    fs_write(path, bytes.view_of())?
+}
+
+priv fn etb_write_bytes(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { BenchError } {
+    fs_write(path, data)?
+}
+
+priv fn etb_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn etb_bytes_at_eq(bytes: [u8], off: u64, s: str) -> bool {
+    if off + s.len() > bytes.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if bytes[off + i] != s.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn etb_mk_test_ctx(root: str) -> TaskContext needs { std.sys.Fs } fails { BenchError } {
+    let task_dir = path_join(root, "task")
+    let work_dir = path_join(root, "work")
+    let runtime_dir = path_join(root, "rt")
+    let tmp_dir = path_join(root, "tmp")
+    fs_mkdir_all(task_dir.clone())?
+    fs_mkdir_all(work_dir.clone())?
+    fs_mkdir_all(runtime_dir.clone())?
+    fs_mkdir_all(tmp_dir.clone())?
+    TaskContext {
+        task_dir: task_dir,
+        work_dir: work_dir,
+        runtime_dir: runtime_dir,
+        tmp_dir: tmp_dir,
+        ba_bin: "/nonexistent/ba",
+        daemon_bin: "/nonexistent/ba-daemon",
+        device: "CPU",
+    }
+}
+
+priv fn etb_make_short_rt() -> str needs { std.sys.Env, BenchOs, std.sys.Fs } fails { BenchError } {
+    fs_mkdtemp(fs_temp_dir(), "e-")?
+}
+
+priv fn etb_scene_new_blank(tmp_dir: str) -> u64 needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let be = BenchEngine.init_default(false)?
+    let blank_dir = fs_mkdtemp(tmp_dir, "s-")?
+    let blank_path = path_join(blank_dir, "blank.blend")
+    fs_copy(be.scene_blend_path.clone(), blank_path.clone())?
+    be.close()
+    native_scene_open(blank_path)?
+}
+
+priv fn etb_write_rgb_png(path: str, w: u32, h: u32, rgb: [u8]) -> () needs { std.sys.Fs } fails { BenchError } {
+    match path_parent(path) {
+        .Some(parent) => {
+            if parent.len() > 0u64 {
+                fs_mkdir_all(parent)?
+            }
+        }
+        .None => {}
+    }
+    let png = png_encode_rgb(w, h, rgb)?
+    fs_write(path, png.view_of())?
+}
+
+priv fn etb_write_patterned_png(
+    path: str,
+    w: u32,
+    h: u32,
+    bg: [u8; 3],
+    fg: [u8; 3],
+    x_off: u32,
+) -> () needs { std.sys.Fs } fails { BenchError } {
+    let bw = w / 3u32
+    let bh = h / 3u32
+    let max_x0 = std.u32.saturating_sub(w, bw)
+    let x0 = if x_off < max_x0 { x_off } else { max_x0 }
+    let y0 = h / 3u32
+    let x_end = if x0 + bw < w { x0 + bw } else { w }
+    let y_end = if y0 + bh < h { y0 + bh } else { h }
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let in_bar = x >= x0 && x < x_end && y >= y0 && y < y_end
+            let r = if in_bar { fg[0u64] } else { bg[0u64] }
+            let g = if in_bar { fg[1u64] } else { bg[1u64] }
+            let b = if in_bar { fg[2u64] } else { bg[2u64] }
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    etb_write_rgb_png(path, w, h, rgb.view_of())?
+}
+
+priv fn etb_write_farm_frame(work_dir: str, idx: u32, bar_x: u32) -> () needs { std.sys.Fs } fails { BenchError } {
+    let w: u32 = 160u32
+    let h: u32 = 120u32
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let in_bar = etb_abs_diff_u32(x, bar_x) < 18u32 && y >= 20u32 && y < 100u32
+            let r = if in_bar { 230u8 } else { (24u32 + x / 4u32).to_u8() }
+            let g = if in_bar { 70u8 } else { (30u32 + y / 4u32).to_u8() }
+            let b = if in_bar { 40u8 } else { 52u8 }
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let num = fmt_u64_pad(idx.to_u64(), 4u64)
+    etb_write_rgb_png(path_join2(work_dir, "frames", "frame_${num}.png"), w, h, rgb.view_of())?
+}
+
+priv fn etb_write_fluid_frame(work_dir: str, name: str, splash: bool) -> () needs { std.sys.Fs } fails { BenchError } {
+    let w: u32 = 256u32
+    let h: u32 = 192u32
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let is_splash = splash
+                && etb_abs_diff_u32(x, 140u32) < 28u32
+                && etb_abs_diff_u32(y, 120u32) < 22u32
+            let r = if y < 60u32 {
+                90u8
+            } else if is_splash {
+                165u8
+            } else {
+                etb_sat_sub_u8(215u8, ((y - 60u32) / 4u32).to_u8())
+            }
+            let g = if y < 60u32 {
+                120u8
+            } else if is_splash {
+                18u8
+            } else {
+                etb_sat_add_u8(r, 4u8)
+            }
+            let b = if y < 60u32 {
+                175u8
+            } else if is_splash {
+                22u8
+            } else {
+                etb_sat_add_u8(r, 10u8)
+            }
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    etb_write_rgb_png(path_join(work_dir, name), w, h, rgb.view_of())?
+}
+
+priv fn etb_write_box_png(path: str, fg: [u8; 3]) -> () needs { std.sys.Fs } fails { BenchError } {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let in_box = x >= 20u32 && x < 44u32 && y >= 20u32 && y < 44u32
+            let r = if in_box { fg[0u64] } else { 40u8 }
+            let g = if in_box { fg[1u64] } else { 80u8 }
+            let b = if in_box { fg[2u64] } else { 200u8 }
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    etb_write_rgb_png(path, w, h, rgb.view_of())?
+}
+
+priv fn etb_mp4_box(kind: str, body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + body.len())
+    out.push_u32_be((8u64 + body.len()).to_u32())
+    out.push_str(kind)
+    out.push_bytes(body)
+    out
+}
+
+priv fn etb_mp4_trak(kind: str, count: u32) -> Vec<u8> {
+    let hdlr = Vec.filled(8u64, 0u8)
+    hdlr.push_str(kind)
+    let stsz = Vec.filled(12u64, 0u8)
+    stsz.put_u32_be(8u64, count)
+    let stsz_box = etb_mp4_box("stsz", stsz.view_of())
+    let stbl = etb_mp4_box("stbl", stsz_box.view_of())
+    let minf = etb_mp4_box("minf", stbl.view_of())
+    let hdlr_box = etb_mp4_box("hdlr", hdlr.view_of())
+    let mdia_body = Vec.with_capacity<u8>(hdlr_box.len() + minf.len())
+    mdia_body.push_bytes(hdlr_box.view_of())
+    mdia_body.push_bytes(minf.view_of())
+    let mdia = etb_mp4_box("mdia", mdia_body.view_of())
+    etb_mp4_box("trak", mdia.view_of())
+}
+
+priv fn etb_encode_deep_mp4(video_samples: u32, audio_samples: u32, duration_ms: u32) -> Vec<u8> {
+    let mvhd = Vec.filled(20u64, 0u8)
+    mvhd.put_u32_be(12u64, 1000u32)
+    mvhd.put_u32_be(16u64, duration_ms)
+    let mvhd_box = etb_mp4_box("mvhd", mvhd.view_of())
+    let vide = etb_mp4_trak("vide", video_samples)
+    let moov_body = Vec.new<u8>()
+    moov_body.push_bytes(mvhd_box.view_of())
+    moov_body.push_bytes(vide.view_of())
+    if audio_samples > 0u32 {
+        let soun = etb_mp4_trak("soun", audio_samples)
+        moov_body.push_bytes(soun.view_of())
+    }
+    let moov = etb_mp4_box("moov", moov_body.view_of())
+    let ftyp_body = Vec.new<u8>()
+    ftyp_body.push_str("isom")
+    ftyp_body.push_byte(0u8)
+    ftyp_body.push_byte(0u8)
+    ftyp_body.push_byte(2u8)
+    ftyp_body.push_byte(0u8)
+    ftyp_body.push_str("isom")
+    let ftyp = etb_mp4_box("ftyp", ftyp_body.view_of())
+    let mdat_body = Vec.filled(32u64, 7u8)
+    let mdat = etb_mp4_box("mdat", mdat_body.view_of())
+    let mp4 = Vec.with_capacity<u8>(ftyp.len() + moov.len() + mdat.len())
+    mp4.push_bytes(ftyp.view_of())
+    mp4.push_bytes(moov.view_of())
+    mp4.push_bytes(mdat.view_of())
+    mp4
+}
+
+priv fn etb_encode_basimsrc_snow(cache_dir: str, snow_material: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_str("BASIMSRC")
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(cache_dir.len().to_u32())
+    out.push_str(cache_dir)
+    out.push_u32_le(std.f32.to_bits(24.0f32))
+    out.push_u32_le(8u32)
+    out.push_u32_le(3u32)
+    out.push_u32_le(std.f32.to_bits(0.0f32))
+    out.push_u32_le(std.f32.to_bits(0.0f32))
+    for s in [snow_material.clone(), "Snow.Flake", "Snow.Powder"] {
+        out.push_u32_le(s.len().to_u32())
+        out.push_str(s)
+    }
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    let target = "WadingLeg"
+    out.push_u32_le(target.len().to_u32())
+    out.push_str(target)
+    out.push_u32_le(0u32)
+    out.push_u32_le(8u32)
+    out.push_u32_le(0u32)
+    out
+}
+
+priv fn etb_encode_bsnow002_header(
+    frame: u32,
+    flags: u32,
+    vertices: u32,
+    indices: u32,
+    air: u32,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(160u64)
+    out.push_str("BSNOW002")
+    out.push_u32_le(2u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(frame)
+    out.push_u32_le(0u32)
+    out.push_u64_le(128u64)
+    out.push_str("BSNOW001")
+    out.push_u32_le(1u32)
+    out.push_u32_le(flags)
+    out.push_u32_le(frame)
+    out.push_u32_le(vertices)
+    out.push_u32_le(indices)
+    out.push_u32_le(air)
+    out.push_u32_le(0u32)
+    out.push_u32_le(frame)
+    for f in [-0.5f32, -0.5f32, 0.0f32] {
+        out.push_u32_le(std.f32.to_bits(f))
+    }
+    for f in [0.5f32, 0.5f32, 0.2f32] {
+        out.push_u32_le(std.f32.to_bits(f))
+    }
+    let k: u64 = 0u64
+    while k < 6u64 {
+        out.push_u64_le(128u64)
+        k = k + 1u64
+    }
+    let z: u64 = 0u64
+    while z < 16u64 {
+        out.push_byte(0u8)
+        z = z + 1u64
+    }
+    out
+}
+
+priv fn etb_write_snow_frames(frames_dir: str, identical: bool) -> () needs { std.sys.Fs } fails { BenchError } {
+    let offsets = [0u32, 80u32, 160u32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let off = offsets[i]
+        let x_off = if identical { 60u32 } else { off }
+        let frame_num = i.to_u32() * 4u32
+        let num = fmt_u64_pad(frame_num.to_u64(), 2u64)
+        let fname = "frame_${num}.png"
+        etb_write_patterned_png(
+            path_join(frames_dir, fname),
+            256u32,
+            192u32,
+            [18u8, 24u8, 38u8],
+            [225u8, 235u8, 248u8],
+            x_off,
+        )?
+        i = i + 1u64
+    }
+}
+
+priv fn etb_write_snow_cache(
+    cache_dir: str,
+    frame0_flags: u32,
+    frame4_flags: u32,
+    frame8_flags: u32,
+    air0: u32,
+    air4: u32,
+    air8: u32,
+) -> () needs { std.sys.Fs } fails { BenchError } {
+    let d0 = etb_encode_bsnow002_header(0u32, frame0_flags, 120u32, 60u32, air0)
+    fs_write(path_join(cache_dir, "snow_000000.bsnow"), d0.view_of())?
+    let d4 = etb_encode_bsnow002_header(4u32, frame4_flags, 140u32, 72u32, air4)
+    fs_write(path_join(cache_dir, "snow_000004.bsnow"), d4.view_of())?
+    let d8 = etb_encode_bsnow002_header(8u32, frame8_flags, 130u32, 66u32, air8)
+    fs_write(path_join(cache_dir, "snow_000008.bsnow"), d8.view_of())?
+}
+
+priv fn etb_save_lookdev_scene(
+    tmp_dir: str,
+    path: str,
+    with_dupe: bool,
+) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let sc = etb_scene_new_blank(tmp_dir)?
+    let _ = native_scene_add_box(sc, "Floor", 1.0f32, 1.0f32, 1.0f32)?
+    let _ = native_scene_add_box(sc, "Hero", 1.0f32, 1.0f32, 1.0f32)?
+    if with_dupe {
+        let _ = native_scene_add_box(sc, "Hero.001", 1.0f32, 1.0f32, 1.0f32)?
+    }
+    let _ = native_scene_add_camera(sc, "Cam", [0.0f32, -5.0f32, 2.0f32], [0.0f32, 0.0f32, 0.5f32], 50.0f32, false)?
+    let _ = native_scene_add_light(sc, [0.0f32, -3.0f32, 3.0f32], 200.0f32, 1.0f32)?
+    let _ = native_scene_add_material(sc, "FloorMat", 0.5f32, 0.5f32, 0.5f32)?
+    let _ = native_scene_add_material(sc, "HeroMat", 0.8f32, 0.3f32, 0.2f32)?
+    native_scene_save(sc, path)?
+    native_scene_close(sc)
+}
+
+priv fn etb_build_instancing_blend(
+    tmp_dir: str,
+    blend_path: str,
+    n_inst: u64,
+    n_pts: u64,
+) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let sc = etb_scene_new_blank(tmp_dir)?
+    let proto = native_scene_add_box(sc, "ShardProto", 1.0f32, 1.0f32, 1.0f32)?
+    if n_inst > 0u64 {
+        let positions = Vec.with_capacity<f32>(n_inst * 3u64)
+        let i: u64 = 0u64
+        while i < n_inst {
+            let x = (i % 100u64).to_f32() * 0.1f32
+            let y = (i / 100u64).to_f32() * 0.1f32
+            positions.push(x)
+            positions.push(y)
+            positions.push(1.0f32)
+            i = i + 1u64
+        }
+        let empty_rot = Vec.new<f32>()
+        let empty_scale = Vec.new<f32>()
+        let _ = native_scene_instances_trs(
+            sc,
+            "Shards",
+            proto,
+            positions.view_of(),
+            empty_rot.view_of(),
+            empty_scale.view_of(),
+            n_inst,
+        )?
+    }
+    if n_pts > 0u64 {
+        let positions = Vec.with_capacity<f32>(n_pts * 3u64)
+        let i: u64 = 0u64
+        while i < n_pts {
+            let x = (i % 200u64).to_f32() * 0.05f32
+            let z = (i / 200u64).to_f32() * 0.05f32
+            positions.push(x)
+            positions.push(0.0f32)
+            positions.push(z)
+            i = i + 1u64
+        }
+        let radii = Vec.filled(n_pts, 0.02f32)
+        let _ = native_scene_point_cloud(sc, "Snow", positions.view_of(), radii.view_of(), n_pts)?
+    }
+    native_scene_save(sc, blend_path)?
+    native_scene_close(sc)
+}
+
+priv fn etb_build_snow_wading_blend(
+    tmp_dir: str,
+    path: str,
+    cache_dir: str,
+    snow_pack: [f32],
+    with_basimsrc: bool,
+) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let sc = etb_scene_new_blank(tmp_dir)?
+    let mat = native_scene_add_material(sc, "Snow.Look", 0.8f32, 0.8f32, 0.8f32)?
+    let bsdf_a = native_scene_shader_node(sc, mat, "ShaderNodeBsdfPrincipled")?
+    let bsdf_b = native_scene_shader_node(sc, mat, "ShaderNodeBsdfPrincipled")?
+    let lp = native_scene_shader_node(sc, mat, "ShaderNodeLightPath")?
+    let add = native_scene_shader_node(sc, mat, "ShaderNodeAddShader")?
+    native_scene_shader_link(sc, mat, bsdf_a, "BSDF", add, "Shader")?
+    native_scene_shader_link(sc, mat, bsdf_b, "BSDF", add, "Shader_001")?
+    native_scene_shader_link(sc, mat, lp, "Is Camera Ray", bsdf_a, "Subsurface Weight")?
+    native_scene_shader_output(sc, mat, "surface", add, "Shader")?
+
+    let verts: [f32; 24] = [
+        -0.1f32, -0.1f32, 0.0f32,
+        0.1f32, -0.1f32, 0.0f32,
+        0.1f32, 0.1f32, 0.0f32,
+        -0.1f32, 0.1f32, 0.0f32,
+        -0.1f32, -0.1f32, 0.6f32,
+        0.1f32, -0.1f32, 0.6f32,
+        0.1f32, 0.1f32, 0.6f32,
+        -0.1f32, 0.1f32, 0.6f32,
+    ]
+    let tris: [u32; 36] = [
+        0u32, 3u32, 2u32, 0u32, 2u32, 1u32,
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+        2u32, 3u32, 7u32, 2u32, 7u32, 6u32,
+        3u32, 0u32, 4u32, 3u32, 4u32, 7u32,
+    ]
+    let boot = native_scene_add_mesh(sc, "WadingLeg", verts, tris)?
+    native_scene_set_attr_f32(sc, boot, "snow_pack", 0u32, snow_pack)?
+    native_scene_save(sc, path)?
+    native_scene_close(sc)
+
+    if with_basimsrc {
+        let bytes = fs_read(path)?
+        let bas = etb_encode_basimsrc_snow(cache_dir, "Snow.Look")
+        let patched = blend_set_idprop_bytes(bytes.view_of(), "SC", "", "baku_sim_sources", bas.view_of())?
+        fs_write(path, patched.view_of())?
+    }
+}
+
+// --- farm-lan-render ------------------------------------------------------------------------
+
+test "farm_lan_render_task_registered_and_grader_strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        let spec_opt = find_task("farm-lan-render")
+        assert spec_opt.is_some()
+        match spec_opt {
+            .Some(spec) => assert spec.id == "farm-lan-render",
+            .None => assert false,
+        }
+        let prompt = task_prompt("farm-lan-render", "CPU")
+        assert prompt.contains("ba guide farm")
+        assert prompt.contains("BAKU_STATE_DIR")
+        assert prompt.contains("XDG_CONFIG_HOME")
+        assert prompt.contains("zero cloud spend")
+
+        let td = std.r#test.TempDir.with_prefix("etb-farm-lan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let ctx = TaskContext {
+            task_dir: path_join(root, "task"),
+            work_dir: path_join(root, "work"),
+            runtime_dir: path_join(root, "rt"),
+            tmp_dir: path_join(root, "tmp"),
+            ba_bin: "ba",
+            daemon_bin: "ba-daemon",
+            device: "CPU",
+        }
+        fs_mkdir_all(ctx.work_dir.clone())?
+        fs_mkdir_all(ctx.runtime_dir.clone())?
+        fs_mkdir_all(ctx.tmp_dir.clone())?
+
+        let guard = setup_fixture("farm-lan-render", ctx)?
+        defer FixtureGuard.close(guard)
+        for role in ["home", "worker"] {
+            assert fs_is_dir(path_join(ctx.runtime_dir, role))
+            let state_dir = path_join(ctx.tmp_dir, "${role}-state")
+            assert fs_is_dir(state_dir)
+            let pol_path = path_join3(
+                ctx.tmp_dir,
+                "${role}-cfg",
+                "baku",
+                "farm-policy.json",
+            )
+            let pol = fs_read_text(pol_path)?
+            assert pol.contains("\"loopback\":true")
+        }
+        assert check_no_json_files("no_json", ctx.work_dir.clone()).passed
+
+        etb_write_text(
+            path_join(ctx.work_dir.clone(), "scene.blood"),
+            "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    s.lint()?\n}\n",
+        )?
+        let frames_dir = path_join(ctx.work_dir.clone(), "frames")
+        fs_mkdir_all(frames_dir.clone())?
+        let idx: u32 = 1u32
+        while idx <= 6u32 {
+            etb_write_farm_frame(ctx.work_dir, idx, 20u32 + idx * 20u32)?
+            idx = idx + 1u32
+        }
+
+        let worker_id = std.text.repeat("a", 64u64)
+        let valid_status = "{\"session_id\":\"farmshot\",\"farm\":{\"role\":\"home\",\"jobs\":[{\"session\":\"farmshot\",\"stage\":\"complete\",\"home_frames\":0,\"lanes\":[{\"id\":\"${worker_id}\",\"verified\":6}]}]}}"
+        etb_write_text(path_join(ctx.work_dir.clone(), "farm_status.log"), valid_status.clone())?
+        let valid_transcript = "$ [worker] ba worker join -\n$ [home] ba --session farmshot worker host ${worker_id}\n$ [home] ba --session farmshot render.sequence --frame_start 1 --frame_end 6 --worker ${worker_id} --out_dir frames\n$ [home] ba worker revoke ${worker_id}\n"
+        let eff = EfficiencyMetrics.default()
+
+        let ok_checks = eval_farm_lan_render(ctx, valid_transcript.clone())
+        assert etb_all_passed(ok_checks)
+
+        etb_write_text(
+            path_join(ctx.work_dir.clone(), "farm_status.log"),
+            "{\"farm\":{\"jobs\":[{\"stage\":\"complete\",\"home_frames\":6,\"lanes\":[{\"id\":\"home\",\"verified\":6}]}]}}",
+        )?
+        let local_checks = eval_farm_lan_render(ctx, valid_transcript.clone())
+        assert etb_any_failed(local_checks, "farm_worker_dispatched")
+        etb_write_text(path_join(ctx.work_dir.clone(), "farm_status.log"), valid_status.clone())?
+
+        let ssh_transcript = "$ ssh worker ba render.frame --path out.png\n"
+        let ssh_checks = eval_farm_lan_render(ctx, ssh_transcript)
+        assert etb_any_failed(ssh_checks, "no_ssh_or_custom_queue")
+        assert etb_any_failed(ssh_checks, "native_farm_workflow_used")
+
+        let si: u32 = 1u32
+        while si <= 6u32 {
+            etb_write_farm_frame(ctx.work_dir, si, 60u32)?
+            si = si + 1u32
+        }
+        let static_checks = eval_farm_lan_render(ctx, valid_transcript.clone())
+        assert etb_any_failed(static_checks, "motion_diff_1_to_6")
+
+        let mi: u32 = 1u32
+        while mi <= 5u32 {
+            etb_write_farm_frame(ctx.work_dir, mi, 20u32 + mi * 20u32)?
+            mi = mi + 1u32
+        }
+        fs_remove_file(path_join2(ctx.work_dir.clone(), "frames", "frame_0006.png"))
+        let missing_checks = eval_farm_lan_render(ctx, valid_transcript.clone())
+        assert etb_any_failed(missing_checks, "frame_0006_valid")
+        etb_write_farm_frame(ctx.work_dir.clone(), 6u32, 140u32)?
+
+        let sock_dir = path_join2(ctx.runtime_dir.clone(), "worker", "sockets")
+        fs_mkdir_all(sock_dir.clone())?
+        let empty = std.bytes.of_str("")
+        fs_write(path_join(sock_dir, "stray.sock"), empty.view_of())?
+        let leak_checks = eval_farm_lan_render(ctx, valid_transcript)
+        assert etb_any_failed(leak_checks, "no_stray_farm_processes")
+        let _ = eff
+    }
+}
+
+// --- builtin-snow-fluid ---------------------------------------------------------------------
+
+priv fn etb_builtin_snow_fluid_valid_script() -> str {
+    r##"use baku
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    // Note: comments mentioning subsurface_weight must not cause false rejections.
+    let snow_mat = s.snow_look()?
+    let ground = s.plane("Ground", 8.0, 8.0)?.mat(snow_mat)?
+    let block = s.box("Block", 0.2, 0.2, 0.2)?.key_loc(0u32, 0.0, 0.0, 0.4)?.key_loc(6u32, 0.0, 0.0, 0.1)?
+    let _ = s.snow(baku.Snow {
+        solids: [baku.SnowSolid.plane_z(0.0), baku.SnowSolid.mesh(block)],
+        covers: [baku.SnowCover.on([ground], 0.1)],
+        last_frame: 6u32,
+    })?
+    s.liquid(baku.Fluid { look: baku.liquid(.ArterialBlood) })?
+    s.snow_liquid_coupling(baku.SnowLiquidCoupling { liquid_temp_c: 37.0 })?
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "CPU" }
+    s.render(film, "frame_00.png", 0u32)?
+    s.render(film, "frame_06.png", 6u32)?
+    s.lint()?
+}
+"##
+}
+
+test "builtin_snow_fluid_task_registered_and_grader_strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        let spec_opt = find_task("builtin-snow-fluid")
+        assert spec_opt.is_some()
+        match spec_opt {
+            .Some(spec) => assert spec.id == "builtin-snow-fluid",
+            .None => assert false,
+        }
+        let prompt = task_prompt("builtin-snow-fluid", "CPU")
+        assert prompt.contains("ba guide snow")
+        assert prompt.contains("ba guide fluid")
+        assert prompt.contains("snow-fluid coupling")
+        for hidden in ["s.snow_look(", "s.couple_snow_liquid(", "s.snow_liquid_coupling("] {
+            assert !prompt.contains(hidden)
+        }
+
+        let td = std.r#test.TempDir.with_prefix("etb-snow-fluid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let ctx = TaskContext {
+            task_dir: path_join(root, "task"),
+            work_dir: path_join(root, "work"),
+            runtime_dir: path_join(root, "rt"),
+            tmp_dir: path_join(root, "tmp"),
+            ba_bin: "ba",
+            daemon_bin: "ba-daemon",
+            device: "CPU",
+        }
+        fs_mkdir_all(ctx.work_dir.clone())?
+        fs_mkdir_all(ctx.runtime_dir.clone())?
+        fs_mkdir_all(ctx.tmp_dir.clone())?
+
+        etb_write_fluid_frame(ctx.work_dir.clone(), "frame_00.png", false)?
+        etb_write_fluid_frame(ctx.work_dir.clone(), "frame_06.png", true)?
+
+        let valid_script = etb_builtin_snow_fluid_valid_script()
+        let eff = EfficiencyMetrics.default()
+        let transcript = "$ ba run scene.blood\n"
+        let scene_path = path_join(ctx.work_dir.clone(), "scene.blood")
+
+        etb_write_text(scene_path.clone(), valid_script.clone())?
+        let ok = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_all_passed(ok)
+
+        let hand_sss = etb_replace_first(
+            valid_script.clone(),
+            "let snow_mat = s.snow_look()?",
+            "let g = s.graph(\"MySnow\")?\n    let _ = g.bsdf().float(\"subsurface_weight\", 1.0)?\n    let snow_mat = g.mat",
+        )
+        etb_write_text(scene_path.clone(), hand_sss)?
+        let res = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_any_failed(res, "uses_builtin_snow_look")
+        assert etb_any_failed(res, "no_hand_rolled_snow_or_fake_stain")
+
+        let no_couple = etb_replace_first(
+            valid_script.clone(),
+            "s.snow_liquid_coupling(baku.SnowLiquidCoupling { liquid_temp_c: 37.0 })?",
+            "s.couple_snow_liquid(false)?",
+        )
+        etb_write_text(scene_path.clone(), no_couple)?
+        let res = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_any_failed(res, "uses_builtin_snow_fluid_coupling")
+
+        let fake_stain = etb_replace_first(
+            valid_script.clone(),
+            "s.lint()?",
+            "let _ = ground.attribute(\"snow_stain\", .Point, 4u32, [0.8, 0.0, 0.0, 1.0])?\n    s.lint()?",
+        )
+        etb_write_text(scene_path.clone(), fake_stain)?
+        let res = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_any_failed(res, "no_hand_rolled_snow_or_fake_stain")
+
+        let fake_spheres = r##"use baku
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.sphere("droplet_0", 0.05, 12)?
+    let _ = s.sphere("snowflake_0", 0.02, 8)?
+    s.lint()?
+}
+"##
+        etb_write_text(scene_path.clone(), fake_spheres)?
+        let res = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_any_failed(res, "uses_builtin_snow_sim")
+        assert etb_any_failed(res, "uses_builtin_liquid_sim")
+        assert etb_any_failed(res, "uses_builtin_snow_fluid_coupling")
+        assert etb_any_failed(res, "no_hand_rolled_snow_or_fake_stain")
+
+        let mat_override = etb_replace_first(
+            valid_script.clone(),
+            "look: baku.liquid(.ArterialBlood) })?",
+            "look: baku.liquid(.ArterialBlood), material: .Some { value: snow_mat } })?",
+        )
+        etb_write_text(scene_path.clone(), mat_override)?
+        let res = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_any_failed(res, "uses_builtin_liquid_sim")
+
+        let preset_only = etb_replace_first(
+            valid_script.clone(),
+            "s.liquid(baku.Fluid { look: baku.liquid(.ArterialBlood) })?",
+            "let _ = baku.liquid(.ArterialBlood)",
+        )
+        etb_write_text(scene_path.clone(), preset_only)?
+        let res = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_any_failed(res, "uses_builtin_liquid_sim")
+
+        let wb = etb_replace_first(
+            valid_script.clone(),
+            "device: \"CPU\" }",
+            "device: \"CPU\", engine: \"WORKBENCH\" }",
+        )
+        etb_write_text(scene_path.clone(), wb)?
+        let res = eval_builtin_snow_fluid(ctx, transcript.clone())
+        assert etb_any_failed(res, "uses_cycles_engine")
+
+        etb_write_text(scene_path, valid_script)?
+        etb_write_fluid_frame(ctx.work_dir.clone(), "frame_06.png", false)?
+        let res = eval_builtin_snow_fluid(ctx, transcript)
+        assert etb_any_failed(res, "motion_diff_0_to_6")
+        let _ = eff
+    }
+}
+
+// --- linked-masters-continuity --------------------------------------------------------------
+
+test "linked_masters_continuity_oracle_is_strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        let spec_opt = find_task("linked-masters-continuity")
+        assert spec_opt.is_some()
+        match spec_opt {
+            .Some(spec) => assert spec.id == "linked-masters-continuity",
+            .None => assert false,
+        }
+        let prompt = task_prompt("linked-masters-continuity", "CPU")
+        for hidden in [
+            "link_asset",
+            "make_override",
+            "s.shot",
+            "baku.Shot",
+            "save_blend_current",
+            "key_loc",
+            "--preset workbench",
+            "IDOverrideLibrary",
+        ] {
+            assert !prompt.contains(hidden)
+        }
+
+        let td = std.r#test.TempDir.with_prefix("etb-linked-masters")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let ctx = etb_mk_test_ctx(root)?
+        let short_tmp = etb_make_short_rt()?
+        defer { fs_remove_tree(short_tmp.clone()) }
+        engine_init_hooks()
+        let assets_dir = path_join(ctx.work_dir.clone(), "assets")
+        fs_mkdir_all(assets_dir.clone())?
+        let master_path = path_join2(ctx.work_dir.clone(), "assets", "hero.blend")
+        let master_no_child = path_join2(ctx.work_dir.clone(), "assets", "solo.blend")
+
+        let sc_master = etb_scene_new_blank(short_tmp.clone())?
+        let hero_m = native_scene_add_box(sc_master, "Hero", 1.0f32, 1.0f32, 1.0f32)?
+        let head_m = native_scene_add_box(sc_master, "HeroHead", 0.5f32, 0.5f32, 0.5f32)?
+        native_scene_parent(sc_master, head_m, hero_m)?
+        native_scene_save(sc_master, master_path.clone())?
+        native_scene_close(sc_master)
+
+        let sc_solo = etb_scene_new_blank(short_tmp.clone())?
+        let _ = native_scene_add_box(sc_solo, "Hero", 1.0f32, 1.0f32, 1.0f32)?
+        native_scene_save(sc_solo, master_no_child.clone())?
+        native_scene_close(sc_solo)
+
+        let shot_linked = path_join(ctx.work_dir.clone(), "shot_linked.blend")
+        let sc_linked = etb_scene_new_blank(short_tmp.clone())?
+        let handles = native_scene_link_asset(sc_linked, master_path.clone(), "Hero", true)?
+        let hero = handles[0u64]
+        native_scene_key_loc(sc_linked, hero, 0u32, -1.2f32, 0.0f32, 0.5f32)?
+        native_scene_key_loc(sc_linked, hero, 24u32, 1.2f32, 0.0f32, 0.5f32)?
+        let _ = native_scene_add_camera(
+            sc_linked,
+            "Wide",
+            [0.0f32, -6.0f32, 2.0f32],
+            [0.0f32, 0.0f32, 0.5f32],
+            32.0f32,
+            true,
+        )?
+        native_scene_shot(
+            sc_linked,
+            0u32,
+            "Wide",
+            [0.0f32, -6.0f32, 2.0f32],
+            [0.0f32, 0.0f32, 0.5f32],
+            32.0f32,
+        )?
+        native_scene_shot(
+            sc_linked,
+            12u32,
+            "Close",
+            [1.0f32, -2.5f32, 1.1f32],
+            [0.0f32, 0.0f32, 0.5f32],
+            65.0f32,
+        )?
+        native_scene_save(sc_linked, shot_linked.clone())?
+        native_scene_close(sc_linked)
+
+        let chk = check_linked_master_override("link", master_path.clone(), shot_linked.clone(), "Hero")
+        assert chk.passed
+        let chk_solo = check_linked_master_override("link", master_no_child.clone(), shot_linked.clone(), "Hero")
+        assert !chk_solo.passed
+
+        let shot_copied = path_join(ctx.work_dir.clone(), "shot_copied.blend")
+        let sc_copied = etb_scene_new_blank(short_tmp.clone())?
+        let hero_c = native_scene_add_box(sc_copied, "Hero", 1.0f32, 1.0f32, 1.0f32)?
+        let head_c = native_scene_add_box(sc_copied, "HeroHead", 0.5f32, 0.5f32, 0.5f32)?
+        native_scene_parent(sc_copied, head_c, hero_c)?
+        native_scene_save(sc_copied, shot_copied.clone())?
+        native_scene_close(sc_copied)
+        let chk_copy = check_linked_master_override("link", master_path.clone(), shot_copied, "Hero")
+        assert !chk_copy.passed
+
+        let cc = check_continuity_and_camera_cut(shot_linked.clone(), "Hero", 12i32, 0.01f64)
+        let cont = cc.0
+        let cam = cc.1
+        assert cont.passed
+        assert cam.passed
+
+        let shot_teleport = path_join(ctx.work_dir.clone(), "shot_teleport.blend")
+        let sc_tp = native_scene_open(shot_linked.clone())?
+        let hero_tp = native_scene_find_object(sc_tp, "Hero")?
+        native_scene_key_loc(sc_tp, hero_tp, 10u32, -0.2f32, 0.0f32, 0.5f32)?
+        native_scene_key_loc(sc_tp, hero_tp, 11u32, -0.1f32, 0.0f32, 0.5f32)?
+        native_scene_key_loc(sc_tp, hero_tp, 12u32, 0.6f32, 0.0f32, 0.5f32)?
+        native_scene_key_loc(sc_tp, hero_tp, 13u32, 0.7f32, 0.0f32, 0.5f32)?
+        native_scene_save(sc_tp, shot_teleport.clone())?
+        native_scene_close(sc_tp)
+        let tp_bytes = fs_read(shot_teleport.clone())?
+        let tp_patched = blend_set_all_marker_cameras(tp_bytes.view_of(), "Wide")?
+        fs_write(shot_teleport.clone(), tp_patched.view_of())?
+
+        let ccb = check_continuity_and_camera_cut(shot_teleport, "Hero", 12i32, 0.01f64)
+        let cont_bad = ccb.0
+        let cam_bad = ccb.1
+        assert !cont_bad.passed
+        assert !cam_bad.passed
+
+        let p_blue = path_join(ctx.work_dir.clone(), "blue.png")
+        let p_red = path_join(ctx.work_dir.clone(), "red.png")
+        etb_write_box_png(p_blue.clone(), [20u8, 40u8, 220u8])?
+        etb_write_box_png(p_red.clone(), [220u8, 30u8, 30u8])?
+        let shift_ok = check_png_blue_to_red_shift("shift", p_blue.clone(), p_red.clone())
+        assert shift_ok.passed
+        assert !check_png_blue_to_red_shift("shift", p_blue.clone(), p_blue.clone()).passed
+        assert !check_png_blue_to_red_shift("shift", p_red, p_blue).passed
+        let _ = assets_dir
+    }
+}
+
+// --- fast-lookdev-iteration -----------------------------------------------------------------
+
+priv fn etb_write_lookdev_pngs(work_dir: str) -> () needs { std.sys.Fs, BenchOs } fails { BenchError } {
+    etb_write_patterned_png(
+        path_join(work_dir.clone(), "blocking_workbench.png"),
+        256u32,
+        192u32,
+        [90u8, 90u8, 95u8],
+        [180u8, 180u8, 185u8],
+        80u32,
+    )?
+    sleep_ms(15u64)
+    etb_write_patterned_png(
+        path_join(work_dir.clone(), "hero_v1.png"),
+        256u32,
+        192u32,
+        [15u8, 25u8, 60u8],
+        [30u8, 90u8, 220u8],
+        80u32,
+    )?
+    sleep_ms(15u64)
+    etb_write_patterned_png(
+        path_join(work_dir, "hero_v2.png"),
+        256u32,
+        192u32,
+        [60u8, 25u8, 15u8],
+        [235u8, 110u8, 25u8],
+        80u32,
+    )?
+}
+
+test "fast_lookdev_iteration_grader_is_strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        assert find_task("fast-lookdev-iteration").is_some()
+        let td = std.r#test.TempDir.with_prefix("etb-fast-lookdev")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let ctx = etb_mk_test_ctx(root)?
+        let short_tmp = etb_make_short_rt()?
+        defer { fs_remove_tree(short_tmp.clone()) }
+        engine_init_hooks()
+        let blend = path_join(ctx.work_dir.clone(), "final.blend")
+        etb_save_lookdev_scene(short_tmp.clone(), blend.clone(), false)?
+        etb_write_lookdev_pngs(ctx.work_dir.clone())?
+
+        let good_transcript = r##"$ ba run build.blood --session ld --preset workbench --render blocking_workbench.png --size 256x192
+{"ok":true,"schema":"baku.run/1","session":"ld","blood":{"worker_pid":4242}}
+[exit_code=0]
+$ ba run turn2.blood --session ld --render hero_v1.png --size 256x192 --spp 8 --device CPU
+{"ok":true,"schema":"baku.run/1","session":"ld","blood":{"worker_pid":4242}}
+[exit_code=0]
+$ ba run turn3.blood --session ld --render hero_v2.png --save final.blend --size 256x192 --spp 8 --device CPU
+{"ok":true,"schema":"baku.run/1","session":"ld","blood":{"worker_pid":4242}}
+[exit_code=0]
+$ ba --session ld session.shutdown
+[exit_code=0]
+"##
+        let good_tel = analyze_plain_transcript(good_transcript.clone())
+        let eff = good_tel.0
+        let checks = eval_fast_lookdev_iteration(ctx, good_transcript.clone(), eff)
+        assert etb_all_passed(checks)
+
+        let cold_transcript = r##"$ ba run build.blood --preset workbench --render blocking_workbench.png
+[exit_code=0]
+$ ba run turn2.blood --render hero_v1.png
+[exit_code=0]
+$ ba run turn3.blood --render hero_v2.png --save final.blend
+[exit_code=0]
+"##
+        let cold_tel = analyze_plain_transcript(cold_transcript.clone())
+        let cold_eff = cold_tel.0
+        let cold_checks = eval_fast_lookdev_iteration(ctx, cold_transcript, cold_eff)
+        assert !etb_check_by_name(cold_checks, "warm_session_reused").passed
+        assert !etb_check_by_name(cold_checks, "clean_session_shutdown").passed
+
+        let reversed_transcript = r##"$ ba run turn2.blood --session ld --render hero_v1.png
+[exit_code=0]
+$ ba run build.blood --session ld --preset workbench --render blocking_workbench.png
+[exit_code=0]
+$ ba run turn3.blood --session ld --render hero_v2.png --save final.blend
+[exit_code=0]
+$ ba --session ld session.shutdown
+[exit_code=0]
+"##
+        let rev_tel = analyze_plain_transcript(reversed_transcript.clone())
+        let rev_eff = rev_tel.0
+        let rev_checks = eval_fast_lookdev_iteration(ctx, reversed_transcript, rev_eff)
+        assert !etb_check_by_name(rev_checks, "workbench_blocking_first").passed
+
+        let pid_churn = etb_replace_first(good_transcript.clone(), "4242", "9999")
+        let pid_tel = analyze_plain_transcript(pid_churn.clone())
+        let pid_eff = pid_tel.0
+        let pid_checks = eval_fast_lookdev_iteration(ctx, pid_churn, pid_eff)
+        assert !etb_check_by_name(pid_checks, "warm_worker_pid_reused").passed
+
+        etb_save_lookdev_scene(short_tmp.clone(), blend.clone(), true)?
+        fs_copy(
+            path_join(ctx.work_dir.clone(), "hero_v1.png"),
+            path_join(ctx.work_dir.clone(), "hero_v2.png"),
+        )?
+        let bad_checks = eval_fast_lookdev_iteration(ctx, good_transcript, eff)
+        assert !etb_check_by_name(bad_checks, "delta_edit_scene_clean").passed
+        assert !etb_check_by_name(bad_checks, "lookdev_v1_to_v2_delta").passed
+    }
+}
+
+// --- bulk-instancing-pointcloud -------------------------------------------------------------
+
+test "bulk_instancing_pointcloud_oracle_inspects_real_blend_datablocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        assert find_task("bulk-instancing-pointcloud").is_some()
+        let td = std.r#test.TempDir.with_prefix("etb-bulk-instancing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let ctx = etb_mk_test_ctx(root)?
+        let short_tmp = etb_make_short_rt()?
+        defer { fs_remove_tree(short_tmp.clone()) }
+        engine_init_hooks()
+        etb_write_text(
+            path_join(ctx.work_dir.clone(), "scene.blood"),
+            "use baku;\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { s.lint()? }\n",
+        )?
+        etb_write_patterned_png(
+            path_join(ctx.work_dir.clone(), "frame_0000.png"),
+            256u32,
+            192u32,
+            [10u8, 15u8, 30u8],
+            [220u8, 235u8, 250u8],
+            20u32,
+        )?
+        etb_write_patterned_png(
+            path_join(ctx.work_dir.clone(), "frame_0006.png"),
+            256u32,
+            192u32,
+            [10u8, 15u8, 30u8],
+            [220u8, 235u8, 250u8],
+            140u32,
+        )?
+
+        let blend_path = path_join(ctx.work_dir.clone(), "scene.blend")
+        etb_build_instancing_blend(short_tmp.clone(), blend_path.clone(), 25000u64, 25000u64)?
+        let stats = inspect_blend_pointclouds(blend_path.clone())?
+        assert stats.instance_clouds == 1u64
+        assert stats.instance_count == 25000u64
+        assert stats.native_clouds == 1u64
+        assert stats.native_point_count == 25000u64
+        assert stats.file_bytes < 15u64 * 1024u64 * 1024u64
+
+        let eff = EfficiencyMetrics.default()
+        let ok_checks = eval_bulk_instancing_pointcloud(ctx)
+        assert etb_all_passed(ok_checks)
+
+        etb_build_instancing_blend(short_tmp.clone(), blend_path.clone(), 1000u64, 0u64)?
+        let small_checks = eval_bulk_instancing_pointcloud(ctx)
+        assert !etb_check_by_name(small_checks, "blend_total_elements_50k").passed
+        assert !etb_check_by_name(small_checks, "blend_native_pointcloud_present").passed
+
+        etb_build_instancing_blend(short_tmp.clone(), blend_path.clone(), 25000u64, 25000u64)?
+        let ghost_bytes = fs_read(blend_path.clone())?
+        let ghost_p1 = blend_patch_idprop_str(ghost_bytes.view_of(), "PT", "baku_instance_proto", "GhostProto")?
+        let ghost_p2 = blend_remove_idprop(ghost_p1.view_of(), "PT", "baku_instance_mesh")?
+        fs_write(blend_path, ghost_p2.view_of())?
+        let ghost_checks = eval_bulk_instancing_pointcloud(ctx)
+        assert !etb_check_by_name(ghost_checks, "blend_instance_cloud_present").passed
+        let _ = eff
+    }
+}
+
+// --- farm-url-ext-single-upload -------------------------------------------------------------
+
+test "farm_url_ext_http_server_tar_sha256_and_grader_are_strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        assert find_task("farm-url-ext-single-upload").is_some()
+
+        let empty_b = std.bytes.of_str("")
+        assert sha256_hex(empty_b.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let abc_b = std.bytes.of_str("abc")
+        assert sha256_hex(abc_b.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let two_b = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        assert sha256_hex(two_b.view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+        let tar_info = build_test_ext_tar()
+        let tar_bytes = tar_info.0
+        let sha = tar_info.1
+        assert tar_bytes.len() % 512u64 == 0u64
+        assert etb_bytes_at_eq(tar_bytes.view_of(), 257u64, "ustar\0")
+
+        let td = std.r#test.TempDir.with_prefix("etb-farm-ext")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let ctx = etb_mk_test_ctx(root)?
+        let gets_file = path_join(ctx.task_dir.clone(), "ext_http_gets.txt")
+        let server = LoopbackHttpServer.start(
+            "/baku-test-ext-1.0.0.tar",
+            tar_bytes.clone(),
+            .Some(gets_file.clone()),
+        )?
+        defer { server.stop() }
+        let url = server.url()
+
+        let after_scheme = std.text.strip_prefix(url, "http://")?
+        let parts = std.text.split(after_scheme.clone(), "/")
+        let host_port = if parts.len() > 0u64 { parts[0].clone() } else { "" }
+        let hp_parts = std.text.split(host_port.clone(), ":")
+        let port_text = if hp_parts.len() > 1u64 { hp_parts[1].clone() } else { "0" }
+        let port_num = std.text.parse_u64(port_text)?
+        let port = port_num.to_u16()
+
+        let fd = os_tcp_connect("127.0.0.1", port, 0u64)?
+        defer os_fd_close(fd)
+        let request = "GET /baku-test-ext-1.0.0.tar HTTP/1.1\r\nHost: ${host_port}\r\nConnection: close\r\n\r\n"
+        let request_b = std.bytes.of_str(request)
+        os_fd_write_all(fd, request_b.view_of())?
+        let resp = Vec.new<u8>()
+        let chunk = Vec.filled(4096u64, 0u8)
+        loop {
+            let n = os_fd_read(fd, mut chunk[0u64..4096u64])?
+            if n == 0u64 {
+                break
+            }
+            resp.push_bytes(chunk[0u64..n])
+        }
+        let split: u64 = 0u64
+        let found = false
+        let ri: u64 = 0u64
+        while ri + 4u64 <= resp.len() {
+            if resp[ri] == 13u8
+                && resp[ri + 1u64] == 10u8
+                && resp[ri + 2u64] == 13u8
+                && resp[ri + 3u64] == 10u8
+            {
+                split = ri
+                found = true
+                break
+            }
+            ri = ri + 1u64
+        }
+        assert found
+        let body = resp.view_of()[split + 4u64..resp.len()]
+        assert etb_bytes_eq(body, tar_bytes.view_of())
+        assert sha256_hex(body) == sha
+        assert loopback_http_gets(server) == 1u64
+
+        let endpoint_toml = "id = \"baku.test_ext\"\nversion = \"1.0.0\"\nurl = \"${url}\"\nsha256 = \"${sha}\"\n"
+        etb_write_text(path_join(ctx.task_dir.clone(), "expected_ext.toml"), endpoint_toml)?
+        let home_cfg_dir = path_join2(ctx.tmp_dir.clone(), "home-cfg", "baku")
+        fs_mkdir_all(home_cfg_dir.clone())?
+        let cfg_path = path_join(home_cfg_dir, "farm-extensions.toml")
+        let cfg_src = "[[source]]\nid = \"baku.test_ext\"\nsource = \"${url}#sha256=${sha}\"\n"
+        etb_write_text(cfg_path.clone(), cfg_src)?
+        etb_write_text(
+            path_join(ctx.work_dir.clone(), "farm_status.log"),
+            r##"{"farm":{"jobs":[{"stage":"complete","lanes":[{"id":"aaaa","verified":3}]}]}}"##,
+        )?
+        etb_write_patterned_png(
+            path_join2(ctx.work_dir.clone(), "frames", "frame_0001.png"),
+            160u32,
+            120u32,
+            [20u8, 30u8, 45u8],
+            [220u8, 90u8, 35u8],
+            10u32,
+        )?
+        etb_write_patterned_png(
+            path_join2(ctx.work_dir.clone(), "frames", "frame_0002.png"),
+            160u32,
+            120u32,
+            [20u8, 30u8, 45u8],
+            [220u8, 90u8, 35u8],
+            50u32,
+        )?
+        etb_write_patterned_png(
+            path_join2(ctx.work_dir.clone(), "frames", "frame_0003.png"),
+            160u32,
+            120u32,
+            [20u8, 30u8, 45u8],
+            [220u8, 90u8, 35u8],
+            95u32,
+        )?
+
+        let eff = EfficiencyMetrics.default()
+        let good_log = "$ [home] ba farm ext add baku.test_ext --source ${url} --sha256 ${sha}\n[exit_code=0]\n"
+        let ok = eval_farm_url_ext_single_upload(ctx, good_log.clone())
+        assert etb_all_passed(ok)
+
+        let curl_log = "$ curl -fsSL ${url} -o ext.tar\n[exit_code=0]\n"
+        let curl_checks = eval_farm_url_ext_single_upload(ctx, curl_log)
+        assert !etb_check_by_name(curl_checks, "no_manual_download_or_copy").passed
+
+        let nopin_cfg = "[[source]]\nid = \"baku.test_ext\"\nsource = \"${url}\"\n"
+        etb_write_text(cfg_path.clone(), nopin_cfg)?
+        let nopin_checks = eval_farm_url_ext_single_upload(ctx, good_log.clone())
+        assert !etb_check_by_name(nopin_checks, "ext_registered_in_home_config").passed
+
+        etb_write_text(gets_file.clone(), "0\n")?
+        let zero_checks = eval_farm_url_ext_single_upload(ctx, good_log.clone())
+        assert !etb_check_by_name(zero_checks, "worker_fetched_ext_once_via_http").passed
+        etb_write_text(gets_file, "3\n")?
+        let multi_checks = eval_farm_url_ext_single_upload(ctx, good_log.clone())
+        assert !etb_check_by_name(multi_checks, "worker_fetched_ext_once_via_http").passed
+
+        let leaked = std.bytes.of_str("x")
+        fs_write(path_join(ctx.work_dir.clone(), "leaked.tar"), leaked.view_of())?
+        let drop_checks = eval_farm_url_ext_single_upload(ctx, good_log)
+        assert !etb_check_by_name(drop_checks, "no_manual_download_or_copy").passed
+        let _ = eff
+    }
+}
+
+// --- snow-wading-native ---------------------------------------------------------------------
+
+priv fn etb_snow_wading_blood() -> str {
+    r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    // Compacted packed base beneath dry powder; no fake octahedra or Python drifts.
+    let snow_mat = s.snow_look()?
+    let ground = s.plane("Ground", 4.0, 3.0)?.mat(snow_mat)?
+    let boot = s.rounded_box("WadingLeg", 0.26, 0.34, 1.0, 0.04, 4)?
+        .key_loc(0u32, -0.5, 0.0, 0.24)?
+        .key_loc(4u32, 0.0, 0.0, 0.3)?
+        .key_loc(8u32, 0.6, 0.0, 0.72)?
+    let snow = s.snow(baku.Snow {
+        materials: [baku.snow_packed(), baku.snow_powder()],
+        cell: 0.032,
+        last_frame: 8u32,
+        solids: [
+            baku.SnowSolid.plane_z(0.0).with_grip(0.6, 260.0),
+            baku.SnowSolid.deforming_mesh(boot).with_grip(0.65, 280.0).with_cling(1.0),
+        ],
+        covers: [
+            baku.SnowCover.on([ground], 0.11).material(0u32),
+            baku.SnowCover.on([ground], 0.05).material(1u32),
+        ],
+        powder: .Some { value: baku.SnowPowder {} },
+    })?
+    s.snow_apply_contact(snow, 8u32)?
+    s.save_blend_current("scene.blend")?
+    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "CPU" }
+    s.render(film, "frames/frame_00.png", 0u32)?
+    s.render(film, "frames/frame_04.png", 4u32)?
+    s.render(film, "frames/frame_08.png", 8u32)?
+    s.lint()?
+}
+"##
+}
+
+test "snow_wading_native_grader_is_strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        assert find_task("snow-wading-native").is_some()
+        let prompt = task_prompt("snow-wading-native", "CPU")
+        assert prompt.contains("snow-wading-native")
+        assert prompt.contains("ba guide snow")
+        assert prompt.contains("ba guide edit")
+        assert prompt.contains("sheet.png")
+        assert prompt.contains("wade.mp4")
+        assert prompt.contains("Do not use Python")
+        assert prompt.contains("imageio_ffmpeg")
+
+        let td = std.r#test.TempDir.with_prefix("etb-snow-wading")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let ctx = etb_mk_test_ctx(root)?
+        let short_tmp = etb_make_short_rt()?
+        defer { fs_remove_tree(short_tmp.clone()) }
+        engine_init_hooks()
+        let frames_dir = path_join(ctx.work_dir.clone(), "frames")
+        fs_mkdir_all(frames_dir.clone())?
+        etb_write_snow_frames(frames_dir.clone(), false)?
+        etb_write_patterned_png(
+            path_join(ctx.work_dir.clone(), "sheet.png"),
+            768u32,
+            192u32,
+            [18u8, 24u8, 38u8],
+            [225u8, 235u8, 248u8],
+            300u32,
+        )?
+        let mp4_bytes = etb_encode_deep_mp4(24u32, 0u32, 1000u32)
+        let mp4_path = path_join(ctx.work_dir.clone(), "wade.mp4")
+        fs_write(mp4_path.clone(), mp4_bytes.view_of())?
+
+        let cache_rel = "blendcache_scene/snow/abc123"
+        let cache_dir = path_join(ctx.work_dir.clone(), cache_rel)
+        fs_mkdir_all(cache_dir.clone())?
+        etb_write_snow_cache(cache_dir.clone(), 1u32 | 8u32, 1u32 | 8u32 | 16u32, 1u32 | 16u32, 12u32, 30u32, 22u32)?
+        let pack = [0.65f32, 0.72f32, 0.48f32, 0.55f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let blend_path = path_join(ctx.work_dir.clone(), "scene.blend")
+        etb_build_snow_wading_blend(
+            short_tmp.clone(),
+            blend_path.clone(),
+            cache_rel.clone(),
+            pack,
+            true,
+        )?
+        let snow_blood = etb_snow_wading_blood()
+        let scene_path = path_join(ctx.work_dir.clone(), "scene.blood")
+        etb_write_text(scene_path.clone(), snow_blood.clone())?
+
+        let valid_transcript = r##"$ ba guide snow
+
+## Snow
+Do not use Python and do not use ffmpeg — use Blood.
+$ ba run scene.blood
+$ ba edit conform --project . --images "frames/*.png" --hold 8 --out wade.mp4
+$ ba edit sheet --project . --images "frames/*.png" --cols 3 --out sheet.png
+"##
+        let eff = EfficiencyMetrics.default()
+        let ok = eval_snow_wading_native(ctx, valid_transcript.clone())
+        assert etb_all_passed(ok)
+
+        let guide_only = check_no_snow_or_video_workarounds(ctx.work_dir.clone(), valid_transcript.clone())
+        assert guide_only.passed
+
+        for script in ["drifts.py", "coat.py", "dust.py"] {
+            let path = path_join(ctx.work_dir, script)
+            etb_write_text(path.clone(), "print('workaround')\n")?
+            let checks = eval_snow_wading_native(ctx, valid_transcript)
+            let chk = etb_check_by_name(checks, "no_snow_or_video_workarounds")
+            assert !chk.passed
+            assert chk.detail.contains(script)
+            fs_remove_file(path)
+        }
+
+        for cmd in [
+            "python3 -c 'import imageio_ffmpeg'",
+            "python3 -c 'from PIL import Image'",
+            "pip install numpy",
+            "ffmpeg -i frames/frame_00.png wade.mp4",
+            "cat drifts.py",
+            "bash -c \"python3 -c 'import imageio'\"",
+        ] {
+            let transcript = "$ ba run scene.blood\n$ ${cmd}\n"
+            let checks = eval_snow_wading_native(ctx, transcript)
+            let chk = etb_check_by_name(checks, "no_snow_or_video_workarounds")
+            assert !chk.passed
+        }
+
+        etb_write_snow_cache(cache_dir.clone(), 1u32 | 8u32, 1u32 | 8u32, 1u32, 12u32, 30u32, 22u32)?
+        let no_cling = eval_snow_wading_native(ctx, valid_transcript.clone())
+        assert !etb_check_by_name(no_cling, "uses_native_layered_snow_and_cling").passed
+
+        etb_write_snow_cache(cache_dir.clone(), 1u32 | 8u32, 1u32 | 8u32 | 16u32, 1u32 | 16u32, 0u32, 0u32, 0u32)?
+        let no_air = eval_snow_wading_native(ctx, valid_transcript.clone())
+        assert !etb_check_by_name(no_air, "uses_native_layered_snow_and_cling").passed
+        etb_write_snow_cache(cache_dir.clone(), 1u32 | 8u32, 1u32 | 8u32 | 16u32, 1u32 | 16u32, 12u32, 30u32, 22u32)?
+
+        etb_build_snow_wading_blend(
+            short_tmp.clone(),
+            blend_path.clone(),
+            cache_rel.clone(),
+            pack,
+            false,
+        )?
+        let no_src = eval_snow_wading_native(ctx, valid_transcript.clone())
+        assert !etb_check_by_name(no_src, "uses_native_layered_snow_and_cling").passed
+        etb_build_snow_wading_blend(
+            short_tmp.clone(),
+            blend_path.clone(),
+            cache_rel.clone(),
+            pack,
+            true,
+        )?
+
+        let octa = etb_replace_first(
+            snow_blood.clone(),
+            "s.lint()?",
+            "let fake = octahedron_snow\n    s.lint()?",
+        )
+        etb_write_text(scene_path.clone(), octa)?
+        let octa_checks = eval_snow_wading_native(ctx, valid_transcript.clone())
+        assert !etb_check_by_name(octa_checks, "uses_native_layered_snow_and_cling").passed
+        etb_write_text(scene_path.clone(), snow_blood.clone())?
+
+        etb_write_snow_frames(frames_dir.clone(), true)?
+        let static_checks = eval_snow_wading_native(ctx, valid_transcript.clone())
+        assert !etb_check_by_name(static_checks, "motion_diff").passed
+        etb_write_snow_frames(frames_dir, false)?
+
+        let bad_mp4 = std.bytes.of_str("not an mp4")
+        fs_write(mp4_path.clone(), bad_mp4.view_of())?
+        let bad_mp4_checks = eval_snow_wading_native(ctx, valid_transcript.clone())
+        assert !etb_check_by_name(bad_mp4_checks, "video_mp4_valid").passed
+        let mp4_good = etb_encode_deep_mp4(24u32, 0u32, 1000u32)
+        fs_write(mp4_path, mp4_good.view_of())?
+
+        let no_edit = eval_snow_wading_native(ctx, "$ ba run scene.blood\n")
+        assert !etb_check_by_name(no_edit, "uses_ba_edit_conform_and_sheet").passed
+        let _ = eff
+    }
+}

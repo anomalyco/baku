@@ -1,0 +1,305 @@
+namespace ba_core.blend_bridge.layer_geometry
+
+// Resolve render visibility from the active view layer's nested
+// LayerCollection tree. Excluded layer collections and collection render
+// restrictions hide objects only for rendering; authored flags and the
+// stored SDNA stay untouched.
+
+priv const COLLECTION_HIDE_VIEWPORT: i64 = 1i64
+priv const LAYER_COLLECTION_HIDE: i64 = 1i64 << 7i64
+priv const COLLECTION_HIDE_RENDER: i64 = 1i64 << 3i64
+priv const LAYER_COLLECTION_EXCLUDE: i64 = 1i64 << 4i64
+
+priv struct Membership {
+    visible: Set<u64>
+    hidden: Set<u64>
+    indirect: Set<u64>
+    holdout: Set<u64>
+}
+
+priv enum lg_Task {
+    Enter(u64, i64)
+    Exit(u64)
+}
+
+priv fn Membership.visit(mut m: Membership, roots: Vec<ba_blend.Value>) -> Option<()> {
+    let pending = Vec.new<lg_Task>()
+    let ri_init = roots.len()
+    let ri = ri_init
+    while ri > 0u64 {
+        ri -= 1u64
+        pending.push(lg_Task.Enter(roots[ri].old, 0i64))
+    }
+    if roots.len() == 0u64 {
+        return .Some(())
+    }
+    let root_base = roots[0u64]
+    let active = Set.new<u64>()
+    while pending.len() > 0u64 {
+        let popped = pending.try_pop()
+        let task = match popped {
+            .Some(v) => v
+            .None => break
+        }
+        let layer_old: u64 = 0u64
+        let layer_opt: Option<ba_blend.Value> = .None
+        let inherited: i64 = 0i64
+        match task {
+            .Exit(old) => {
+                let _ = active.remove(old)
+                continue
+            }
+            .Enter(l, inh) => {
+                layer_old = l
+                inherited = inh
+            }
+        }
+        layer_opt = root_base.get(layer_old)
+        let .Some(lyr) = layer_opt else {
+            continue
+        }
+        if lyr.ty != "LayerCollection" {
+            return .None
+        }
+        if !active.insert(lyr.old) {
+            continue
+        }
+        let .Some(collection) = lyr.follow("collection") else {
+            return .None
+        }
+        if collection.ty != "Collection" {
+            return .None
+        }
+        let flags = inherited | lyr.int("flag")
+        let restricted = match lyr.file.evaluation {
+            ba_blend.InstanceMode.Render => {
+                (collection.int("flag") & COLLECTION_HIDE_RENDER) != 0i64
+            }
+            ba_blend.InstanceMode.Viewport => {
+                (collection.int("flag") & COLLECTION_HIDE_VIEWPORT) != 0i64
+                    || (flags & LAYER_COLLECTION_HIDE) != 0i64
+            }
+        }
+        if restricted {
+            flags = flags | LAYER_COLLECTION_EXCLUDE
+        }
+        let members = collection.list("gobject")
+        let mi = 0u64
+        while mi < members.len() {
+            let member = members[mi]
+            let id = member.ptr("ob")
+            if (flags & LAYER_COLLECTION_EXCLUDE) != 0i64 {
+                let _ = m.hidden.insert(id)
+            } else {
+                let _ = m.visible.insert(id)
+                if (flags & (1i64 << 5i64)) != 0i64 {
+                    let _ = m.holdout.insert(id)
+                }
+                if (flags & (1i64 << 6i64)) != 0i64 {
+                    let _ = m.indirect.insert(id)
+                }
+            }
+            mi += 1u64
+        }
+        let children = lyr.list("layer_collections")
+        pending.push(lg_Task.Exit(lyr.old))
+        let ci_init = children.len()
+        let ci = ci_init
+        while ci > 0u64 {
+            ci -= 1u64
+            pending.push(lg_Task.Enter(children[ci].old, flags))
+        }
+    }
+    return .Some(())
+}
+
+pub fn apply(file: ba_blend.Blend, mut objects: [ba_blend.Object]) {
+    let glob_ids = file.ids("GLOB")
+    let glob_opt: Option<ba_blend.Value> = .None
+    if glob_ids.len() > 0u64 {
+        glob_opt = .Some(glob_ids[0u64])
+    }
+    let scene_follow: Option<ba_blend.Value> = .None
+    if glob_opt is .Some(g) {
+        if g.follow("curscene") is .Some(cs) {
+            if cs.ty_eq("Scene") {
+                scene_follow = .Some(cs)
+            }
+        }
+    }
+    let scene_opt: Option<ba_blend.Value> = .None
+    if scene_follow is .Some(s) {
+        scene_opt = .Some(s)
+    } else {
+        let sc_ids = file.ids("SC")
+        if sc_ids.len() > 0u64 {
+            scene_opt = .Some(sc_ids[0u64])
+        }
+    }
+    let .Some(scene) = scene_opt else {
+        return
+    }
+    let active: u64 = 0u64
+    if glob_opt is .Some(g) {
+        active = g.ptr("cur_view_layer")
+    }
+    let view_layers = scene.list("view_layers")
+    let view_layer_opt: Option<ba_blend.Value> = .None
+    let vli = 0u64
+    while vli < view_layers.len() {
+        if active != 0u64 && view_layers[vli].old == active {
+            view_layer_opt = .Some(view_layers[vli])
+            break
+        }
+        vli += 1u64
+    }
+    if view_layer_opt is .None {
+        if view_layers.len() > 0u64 {
+            view_layer_opt = .Some(view_layers[0u64])
+        }
+    }
+    if scene.field("view_layers") is .None {
+        legacy_layers(file, scene, mut objects)
+        return
+    }
+    let .Some(view_layer) = view_layer_opt else {
+        return
+    }
+    let roots = view_layer.list("layer_collections")
+    if roots.len() == 0u64 {
+        return
+    }
+    let members = Membership {
+        visible: Set.new<u64>()
+        hidden: Set.new<u64>()
+        indirect: Set.new<u64>()
+        holdout: Set.new<u64>()
+    }
+    if members.visit(roots) is .None {
+        return
+    }
+    let oi = 0u64
+    while oi < objects.len() {
+        // A collection instance can use objects outside the active scene.
+        // Layer exclusion never disables the original prototype.
+        let id = objects[oi].old
+        let excluded = members.hidden.contains(id) && !members.visible.contains(id)
+        if file.evaluation == ba_blend.InstanceMode.Viewport {
+            objects[oi].visibility.hide_render = excluded || objects[oi].hide_viewport
+            objects[oi].visible = !objects[oi].visibility.hide_render
+            oi += 1u64
+            continue
+        }
+        if excluded {
+            objects[oi].visibility.hide_render = true
+            objects[oi].visible = false
+        }
+        if members.indirect.contains(id) {
+            objects[oi].visibility.hide_camera = true
+        }
+        if members.holdout.contains(id) {
+            objects[oi].visibility.holdout = true
+        }
+        oi += 1u64
+    }
+}
+
+/// Pre-2.80 files store visibility as twenty scene layers on each legacy
+/// `Base` and a render-layer bitmask. `do_version_layers_to_collections`
+/// creates one collection per used layer (hidden when the scene layer mask
+/// clears it), then marks render layers excluded, holdout or indirect-only.
+priv fn legacy_layers(file: ba_blend.Blend, scene: ba_blend.Value, mut objects: [ba_blend.Object]) {
+    if scene.field("base") is .None || scene.field("lay") is .None {
+        return
+    }
+    let bases = Map.new<u64, Vec<i64>>()
+    let base_list = scene.list("base")
+    let bi = 0u64
+    while bi < base_list.len() {
+        let base = base_list[bi]
+        let object = base.ptr("object")
+        if object != 0u64 {
+            let existing = bases.get_cloned(object)
+            match existing {
+                .Some(list) => {
+                    list.push(base.int("lay"))
+                    bases.insert(object, move list)
+                }
+                .None => {
+                    let list = Vec.new<i64>()
+                    list.push(base.int("lay"))
+                    bases.insert(object, move list)
+                }
+            }
+        }
+        bi += 1u64
+    }
+    let scene_lay = scene.int("lay")
+    let layers = scene.list("r.layers")
+    let active_opt: Option<ba_blend.Value> = .None
+    let act_raw = scene.int("r.actlay")
+    if act_raw >= 0i64 {
+        let index = act_raw.to_u64()
+        if index < layers.len() {
+            active_opt = .Some(layers[index])
+        }
+    }
+    if active_opt is .None {
+        if layers.len() > 0u64 {
+            active_opt = .Some(layers[0u64])
+        }
+    }
+    let layer_lay: i64 = (1i64 << 20i64) - 1i64
+    let layer_exclude: i64 = 0i64
+    let layer_mask: i64 = 0i64
+    if active_opt is .Some(lyr) {
+        layer_lay = lyr.int("lay")
+        layer_exclude = lyr.int("lay_exclude")
+        layer_mask = lyr.int("lay_zmask")
+    }
+    let oi = 0u64
+    while oi < objects.len() {
+        let visible = false
+        let direct = false
+        let holdout = false
+        let base_lays = bases.get_view(objects[oi].old)
+        if base_lays is .Some(lays) {
+            let li = 0u64
+            while li < lays.len() {
+                let base_lay = lays[li]
+                let bits0 = base_lay & scene_lay & ((-1i64) - layer_exclude)
+                let bits_init = bits0 & ((1i64 << 20i64) - 1i64)
+                let bits = bits_init
+                while bits != 0i64 {
+                    let bit = bits & (0i64 - bits)
+                    bits = bits & (bits - 1i64)
+                    visible = true
+                    if (layer_lay & bit) != 0i64 {
+                        direct = true
+                    }
+                    if (layer_mask & bit) != 0i64 {
+                        holdout = true
+                    }
+                }
+                li += 1u64
+            }
+        }
+        let excluded = !visible
+        if file.evaluation == ba_blend.InstanceMode.Viewport {
+            objects[oi].visibility.hide_render = excluded || objects[oi].hide_viewport
+            objects[oi].visible = !objects[oi].visibility.hide_render
+            oi += 1u64
+            continue
+        }
+        if excluded {
+            objects[oi].visibility.hide_render = true
+            objects[oi].visible = false
+        } else if !direct {
+            objects[oi].visibility.hide_camera = true
+        }
+        if holdout {
+            objects[oi].visibility.holdout = true
+        }
+        oi += 1u64
+    }
+}

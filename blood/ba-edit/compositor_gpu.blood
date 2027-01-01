@@ -1,0 +1,962 @@
+namespace ba_edit.compositor
+
+// GPU and shader-IR CPU execution of the ba_edit compositor pipeline.
+// Drives graphics.dispatch.gpu.Runner with the five portable kernels from
+// compositor_kernels.blood, binding the 176-byte parameter block through the
+// manifest uniform entry "pr_params" at (group 0, binding 0, metal slot 0).
+
+pub struct GpuComposeJob {
+    pub params: Vec<u32> = []
+    pub src: Vec<f32> = []
+    pub aux: Vec<f32> = []
+    pub taps_x: Vec<u32> = []
+    pub taps_y: Vec<u32> = []
+    pub levels: Vec<[u32; 2]> = []
+    pub lut: Vec<f32> = []
+    pub layers: Vec<u32> = []
+}
+
+pub struct GpuComposeOutput {
+    pub packed: Vec<u32>
+    pub width: u32
+    pub height: u32
+    pub gpu_time_ns: Option<u64> = .None
+}
+
+pub fn GpuComposeOutput.rgb_bytes(out: GpuComposeOutput) -> Vec<u8> {
+    let n = out.packed.len()
+    let res: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let i = 0u64
+    while i < n {
+        let w = out.packed[i]
+        res.push((w & 255u32).to_u8())
+        res.push(((w >> 8u32) & 255u32).to_u8())
+        res.push(((w >> 16u32) & 255u32).to_u8())
+        i += 1u64
+    }
+    move res
+}
+
+pub fn GpuComposeOutput.rgba_bytes(out: GpuComposeOutput) -> Vec<u8> {
+    let n = out.packed.len()
+    let res: Vec<u8> = Vec.with_capacity(n * 4u64)
+    let i = 0u64
+    while i < n {
+        let w = out.packed[i]
+        res.push((w & 255u32).to_u8())
+        res.push(((w >> 8u32) & 255u32).to_u8())
+        res.push(((w >> 16u32) & 255u32).to_u8())
+        res.push(255u8)
+        i += 1u64
+    }
+    move res
+}
+
+priv struct cg_Meta {
+    src_w: u32
+    src_h: u32
+    dst_w: u32
+    dst_h: u32
+    src_area: u64
+    dst_area: u64
+    mid_area: u64
+}
+
+priv struct cg_KernelCache {
+    horizontal: Option<graphics.dispatch.Kernel>
+    vertical: Option<graphics.dispatch.Kernel>
+    down: Option<graphics.dispatch.Kernel>
+    up: Option<graphics.dispatch.Kernel>
+    finish: Option<graphics.dispatch.Kernel>
+}
+
+priv fn cg_kernel_cache_new() -> cg_KernelCache {
+    cg_KernelCache {
+        horizontal: Option<graphics.dispatch.Kernel>.None
+        vertical: Option<graphics.dispatch.Kernel>.None
+        down: Option<graphics.dispatch.Kernel>.None
+        up: Option<graphics.dispatch.Kernel>.None
+        finish: Option<graphics.dispatch.Kernel>.None
+    }
+}
+
+pub struct GpuCompositor {
+    priv runner: graphics.dispatch.gpu.Runner
+    priv cache: cg_KernelCache
+    priv caps: graphics.gpu.DeviceCapabilities
+    priv hardware_only: bool
+}
+
+priv fn cg_backend_label(backend: graphics.gpu.BackendKind) -> str {
+    match backend {
+        .Sim => "Sim"
+        .Metal => "Metal"
+        .Vulkan => "Vulkan"
+        .D3d12 => "D3D12"
+        .WebGpu => "WebGPU"
+    }
+}
+
+pub fn GpuCompositor.adapter_name(c: GpuCompositor) -> str {
+    cg_backend_label(c.caps.backend)
+}
+
+pub fn GpuCompositor.hardware_only(c: GpuCompositor) -> bool {
+    c.hardware_only
+}
+
+priv fn cg_destroy(move c: GpuCompositor) needs { graphics.gpu.Gpu } {
+    let GpuCompositor { runner, .. } = move c
+    runner.destroy()
+}
+
+pub fn GpuCompositor.destroy(move c: GpuCompositor) needs { graphics.gpu.Gpu } {
+    cg_destroy(move c)
+}
+
+priv fn cg_append_error_detail(msg: str) -> ba_edit.Error needs { graphics.gpu.Gpu } {
+    let detail = graphics.gpu.Gpu.last_error_detail() ?? ""
+    if detail.len() == 0u64 {
+        ba_edit.err(msg)
+    } else {
+        ba_edit.err("${msg}: ${detail}")
+    }
+}
+
+priv fn cg_error_from_kind(kind: graphics.dispatch.gpu.Error.Kind) -> ba_edit.Error needs { graphics.gpu.Gpu } {
+    match kind {
+        .Gpu { cause } => match cause {
+            .NoDevice => ba_edit.err("no GPU adapter available: ${kind}")
+            _ => cg_append_error_detail("GPU dispatch error: ${kind}")
+        }
+        _ => cg_append_error_detail("GPU dispatch error: ${kind}")
+    }
+}
+
+priv fn cg_cpu_step_error(step: Option<u64>) -> ba_edit.Error {
+    match step {
+        .Some(at) => ba_edit.err("compositor CPU dispatch error at step ${at}")
+        .None => ba_edit.err("compositor CPU dispatch error")
+    }
+}
+
+priv fn cg_storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    if caps.max_storage_buffer_binding_size > 0u64 {
+        let a = caps.max_buffer_size
+        let b = caps.max_storage_buffer_binding_size
+        if a < b { a } else { b }
+    } else {
+        caps.max_buffer_size
+    }
+}
+
+priv fn cg_max_dispatch_dim(caps: graphics.gpu.DeviceCapabilities) -> u32 {
+    let raw = caps.max_compute_workgroups_per_dim
+    if raw == 0u32 || raw > graphics.dispatch.MAX_GROUPS {
+        graphics.dispatch.MAX_GROUPS
+    } else {
+        raw
+    }
+}
+
+priv fn cg_check_caps(
+    caps: graphics.gpu.DeviceCapabilities,
+    require_hardware: bool,
+    hardware_verified: bool,
+) fails { ba_edit.Error } {
+    if require_hardware {
+        match caps.backend {
+            .Sim => fail ba_edit.err("software adapter: simulator backend")
+            .Metal => {
+                if caps.max_buffer_size == 0u64 {
+                    fail ba_edit.err("no Metal GPU device available")
+                }
+            }
+            .Vulkan => {
+                if !hardware_verified {
+                    fail ba_edit.err("cannot verify Vulkan hardware adapter without VkDispatch; use new_hardware_vulkan")
+                }
+            }
+            .D3d12 => fail ba_edit.err("cannot verify D3D12 hardware adapter")
+            .WebGpu => fail ba_edit.err("cannot verify WebGPU hardware adapter")
+        }
+    }
+    if caps.max_buffer_size == 0u64 {
+        fail ba_edit.err("no GPU adapter available")
+    }
+    if caps.max_storage_buffers_per_stage < 5u32 {
+        fail ba_edit.err("GPU device supports fewer than 5 storage buffers per stage")
+    }
+    if caps.max_compute_workgroup_invocations < 128u32 {
+        fail ba_edit.err("GPU device supports fewer than 128 compute workgroup invocations")
+    }
+}
+
+priv fn cg_check_words_fit(words: u64, what: str) fails { ba_edit.Error } {
+    if words > std.u32.MAX.to_u64() {
+        fail ba_edit.err("${what} exceeds 32-bit shader indexing")
+    }
+}
+
+priv fn cg_groups_x(w: u32) -> u32 {
+    ((w.to_u64() + 15u64) / 16u64).to_u32()
+}
+
+priv fn cg_groups_y(h: u32) -> u32 {
+    ((h.to_u64() + 7u64) / 8u64).to_u32()
+}
+
+priv fn cg_validate_taps(taps: [u32], headers: u32, limit: u32, what: str) fails { ba_edit.Error } {
+    if taps.len() % 2u64 != 0u64 {
+        fail ba_edit.err("${what} tap table must be pairs of u32")
+    }
+    cg_check_words_fit(taps.len(), what)?
+    let pairs = taps.len() / 2u64
+    let need = headers.to_u64() * 2u64
+    if taps.len() < need {
+        fail ba_edit.err("${what} tap table is missing headers")
+    }
+    let i = 0u64
+    while i < headers.to_u64() {
+        let start = taps[i * 2u64].to_u64()
+        let end = taps[i * 2u64 + 1u64].to_u64()
+        if start < headers.to_u64() || start > end || end > pairs {
+            fail ba_edit.err("${what} tap span is out of range")
+        }
+        let j = start
+        while j < end {
+            let tap = taps[j * 2u64]
+            if tap >= limit {
+                fail ba_edit.err("${what} tap index is out of range")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn cg_validate_levels(job: GpuComposeJob, meta: cg_Meta) fails { ba_edit.Error } {
+    let count = job.levels.len()
+    if count > 6u64 {
+        fail ba_edit.err("invalid bloom pyramid")
+    }
+    let prev_w = meta.dst_w
+    let prev_h = meta.dst_h
+    let i = 0u64
+    while i < count {
+        let lv = job.levels[i]
+        let lw = lv[0]
+        let lh = lv[1]
+        if lw == 0u32 || lh == 0u32 {
+            fail ba_edit.err("invalid bloom level dimensions")
+        }
+        let ew = prev_w / 2u32 + prev_w % 2u32
+        let eh = prev_h / 2u32 + prev_h % 2u32
+        if lw != ew || lh != eh {
+            fail ba_edit.err("invalid bloom pyramid")
+        }
+        let area = ba_edit.checked_mul_u64(lw.to_u64(), lh.to_u64())?
+        let words = ba_edit.checked_mul_u64(area, 4u64)?
+        cg_check_words_fit(words, "compositor bloom level")?
+        prev_w = lw
+        prev_h = lh
+        i += 1u64
+        if prev_w == 1u32 && prev_h == 1u32 && i < count {
+            fail ba_edit.err("invalid bloom pyramid")
+        }
+    }
+    let glow_w = std.f32.from_bits(job.params[39u64])
+    if glow_w != 0.0f32 && count == 0u64 {
+        fail ba_edit.err("active bloom requires bloom levels")
+    }
+}
+
+priv fn cg_validate_layers(job: GpuComposeJob) fails { ba_edit.Error } {
+    let layers = job.layers
+    if layers.len() == 0u64 {
+        return
+    }
+    if layers.len() < 4u64 || layers.len() % 4u64 != 0u64 {
+        fail ba_edit.err("invalid layer buffer")
+    }
+    cg_check_words_fit(layers.len(), "compositor layers")?
+    let count = layers[0u64].to_u64()
+    let header_words = ba_edit.checked_add_u64(4u64, ba_edit.checked_mul_u64(count, 8u64)?)?
+    if header_words > layers.len() {
+        fail ba_edit.err("invalid layer buffer")
+    }
+    let elem_cap = layers.len() / 4u64
+    let i = 0u64
+    while i < count {
+        let base = 4u64 + i * 8u64
+        let scale = std.f32.from_bits(layers[base + 2u64])
+        let opacity = std.f32.from_bits(layers[base + 3u64])
+        if !std.f32.is_finite(scale) || scale < 1.0e-6f32 || scale > 1.0e6f32 {
+            fail ba_edit.err("invalid layer scale")
+        }
+        if !std.f32.is_finite(opacity) || opacity < 0.0f32 || opacity > 1.0f32 {
+            fail ba_edit.err("invalid layer opacity")
+        }
+        let lw = layers[base + 4u64]
+        let lh = layers[base + 5u64]
+        let off = layers[base + 6u64]
+        if lw == 0u32 || lh == 0u32 {
+            fail ba_edit.err("invalid layer dimensions")
+        }
+        let area = ba_edit.checked_mul_u64(lw.to_u64(), lh.to_u64())?
+        let end_elem = ba_edit.checked_add_u64(off.to_u64(), area)?
+        let first_elem = 1u64 + count * 2u64
+        if off.to_u64() < first_elem || end_elem > elem_cap {
+            fail ba_edit.err("invalid layer raster")
+        }
+        let words_end = ba_edit.checked_mul_u64(end_elem, 4u64)?
+        cg_check_words_fit(words_end, "compositor layer raster")?
+        i += 1u64
+    }
+}
+
+priv fn cg_validate_lut(job: GpuComposeJob) fails { ba_edit.Error } {
+    let full_words = 1098500u64
+    let look_on = std.f32.from_bits(job.params[31u64])
+    if job.lut.len() == 0u64 {
+        if look_on != 0.0f32 {
+            fail ba_edit.err("missing compositor LUT")
+        }
+    } else if job.lut.len() != full_words {
+        fail ba_edit.err("wrong compositor LUT size")
+    }
+    if job.lut.len() != 0u64 {
+        cg_check_words_fit(job.lut.len(), "compositor LUT")?
+    }
+}
+
+priv fn cg_validate_job(job: GpuComposeJob) -> cg_Meta fails { ba_edit.Error } {
+    if job.params.len() != 44u64 {
+        fail ba_edit.err("compositor parameters must be 44 words")
+    }
+    let src_w = job.params[0u64]
+    let src_h = job.params[1u64]
+    let dst_w = job.params[2u64]
+    let dst_h = job.params[3u64]
+    if src_w == 0u32 || src_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        fail ba_edit.err("invalid compositor dimensions")
+    }
+    let src_area = ba_edit.checked_mul_u64(src_w.to_u64(), src_h.to_u64())?
+    let dst_area = ba_edit.checked_mul_u64(dst_w.to_u64(), dst_h.to_u64())?
+    let mid_area = ba_edit.checked_mul_u64(dst_w.to_u64(), src_h.to_u64())?
+    let src_words = ba_edit.checked_mul_u64(src_area, 4u64)?
+    let dst_words = ba_edit.checked_mul_u64(dst_area, 4u64)?
+    let mid_words = ba_edit.checked_mul_u64(mid_area, 4u64)?
+    cg_check_words_fit(src_words, "compositor source")?
+    cg_check_words_fit(dst_words, "compositor destination")?
+    cg_check_words_fit(mid_words, "compositor intermediate")?
+    cg_check_words_fit(dst_area, "compositor packed output")?
+    if job.src.len() != src_words {
+        fail ba_edit.err("wrong source raster")
+    }
+    let blend_y = std.f32.from_bits(job.params[5u64])
+    let blend_cut = std.f32.from_bits(job.params[6u64])
+    let blend_w = std.f32.from_bits(job.params[7u64])
+    let simple = blend_y == 0.0f32 && blend_w == 0.0f32 && blend_cut == 0.0f32
+    if job.aux.len() == 0u64 {
+        if !simple {
+            fail ba_edit.err("wrong source raster")
+        }
+    } else if job.aux.len() != job.src.len() {
+        fail ba_edit.err("wrong source raster")
+    }
+    let meta = cg_Meta {
+        src_w: src_w
+        src_h: src_h
+        dst_w: dst_w
+        dst_h: dst_h
+        src_area: src_area
+        dst_area: dst_area
+        mid_area: mid_area
+    }
+    cg_validate_taps(job.taps_x, dst_w, src_w, "horizontal")?
+    cg_validate_taps(job.taps_y, dst_h, src_h, "vertical")?
+    cg_validate_levels(job, meta)?
+    cg_validate_layers(job)?
+    cg_validate_lut(job)?
+    meta
+}
+
+priv fn cg_check_buffer_limit(bytes: u64, limit: u64, what: str) fails { ba_edit.Error } {
+    if bytes > limit {
+        fail ba_edit.err("${what} buffer (${bytes} bytes) exceeds device storage buffer limit (${limit} bytes)")
+    }
+}
+
+priv fn cg_check_groups(w: u32, h: u32, max_dim: u32, what: str) fails { ba_edit.Error } {
+    let gx = cg_groups_x(w).to_u64()
+    let gy = cg_groups_y(h).to_u64()
+    let limit = max_dim.to_u64()
+    if gx > limit || gy > limit {
+        fail ba_edit.err("${what} dispatch (${gx}, ${gy}) exceeds device max_compute_workgroups_per_dim ${max_dim}")
+    }
+}
+
+priv fn cg_check_job_limits(job: GpuComposeJob, meta: cg_Meta, caps: graphics.gpu.DeviceCapabilities) fails { ba_edit.Error } {
+    let limit = cg_storage_limit(caps)
+    let src_bytes = ba_edit.checked_mul_u64(meta.src_area, 16u64)?
+    let dst_bytes = ba_edit.checked_mul_u64(meta.dst_area, 16u64)?
+    let mid_bytes = ba_edit.checked_mul_u64(meta.mid_area, 16u64)?
+    let packed_bytes = ba_edit.checked_mul_u64(meta.dst_area, 4u64)?
+    cg_check_buffer_limit(src_bytes, limit, "compose.src")?
+    cg_check_buffer_limit(dst_bytes, limit, "compose.destination")?
+    cg_check_buffer_limit(mid_bytes, limit, "compose.mid")?
+    cg_check_buffer_limit(packed_bytes, limit, "compose.packed")?
+    let taps_x_bytes = ba_edit.checked_mul_u64(job.taps_x.len(), 4u64)?
+    let taps_y_bytes = ba_edit.checked_mul_u64(job.taps_y.len(), 4u64)?
+    cg_check_buffer_limit(taps_x_bytes, limit, "compose.taps_x")?
+    cg_check_buffer_limit(taps_y_bytes, limit, "compose.taps_y")?
+    let lut_words = if job.lut.len() == 0u64 { 4u64 } else { job.lut.len() }
+    let lut_bytes = ba_edit.checked_mul_u64(lut_words, 4u64)?
+    cg_check_buffer_limit(lut_bytes, limit, "compose.lut")?
+    let layers_words = if job.layers.len() == 0u64 { 4u64 } else { job.layers.len() }
+    let layers_bytes = ba_edit.checked_mul_u64(layers_words, 4u64)?
+    cg_check_buffer_limit(layers_bytes, limit, "compose.layers")?
+    let i = 0u64
+    while i < job.levels.len() {
+        let lv = job.levels[i]
+        let area = ba_edit.checked_mul_u64(lv[0].to_u64(), lv[1].to_u64())?
+        let bytes = ba_edit.checked_mul_u64(area, 16u64)?
+        cg_check_buffer_limit(bytes, limit, "compose.bloom")?
+        i += 1u64
+    }
+    let max_dim = cg_max_dispatch_dim(caps)
+    cg_check_groups(meta.dst_w, meta.src_h, max_dim, "compose.horizontal")?
+    cg_check_groups(meta.dst_w, meta.dst_h, max_dim, "compose.vertical")?
+    let k = 0u64
+    while k < job.levels.len() {
+        let lv = job.levels[k]
+        cg_check_groups(lv[0], lv[1], max_dim, "compose.bloom")?
+        k += 1u64
+    }
+    cg_check_groups(meta.dst_w, meta.dst_h, max_dim, "compose.finish")?
+}
+
+priv fn cg_kernel_module(
+    metal: bool,
+    name: str,
+    msl: str,
+    spv_b64: str,
+) -> graphics.dispatch.gpu.KernelModule fails { ba_edit.Error } {
+    if metal {
+        graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(msl)
+            params: .None
+        }
+    } else {
+        let encoded = std.bytes.of_str(spv_b64)
+        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+            _ => fail ba_edit.err("${name} SPIR-V base64 is invalid")
+        }
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move decoded
+            params: .None
+        }
+    }
+}
+
+priv fn cg_register_kernels(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: cg_KernelCache,
+    caps: graphics.gpu.DeviceCapabilities,
+) needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let metal = caps.backend is .Metal
+    let mh = kernel_manifest(prog_horizontal())?
+    let modh = cg_kernel_module(metal, "compose.horizontal", MSL_HORIZONTAL, SPV_HORIZONTAL_B64)?
+    let sh = try {
+        runner.set_compiled_kernel("compose.horizontal", mh, modh)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail cg_error_from_kind(kind)
+    }
+    cache.horizontal = .Some(move sh)
+    let mv = kernel_manifest(prog_vertical())?
+    let modv = cg_kernel_module(metal, "compose.vertical", MSL_VERTICAL, SPV_VERTICAL_B64)?
+    let sv = try {
+        runner.set_compiled_kernel("compose.vertical", mv, modv)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail cg_error_from_kind(kind)
+    }
+    cache.vertical = .Some(move sv)
+    let md = kernel_manifest(prog_down())?
+    let modd = cg_kernel_module(metal, "compose.down", MSL_DOWN, SPV_DOWN_B64)?
+    let sd = try {
+        runner.set_compiled_kernel("compose.down", md, modd)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail cg_error_from_kind(kind)
+    }
+    cache.down = .Some(move sd)
+    let mu = kernel_manifest(prog_up())?
+    let modu = cg_kernel_module(metal, "compose.up", MSL_UP, SPV_UP_B64)?
+    let su = try {
+        runner.set_compiled_kernel("compose.up", mu, modu)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail cg_error_from_kind(kind)
+    }
+    cache.up = .Some(move su)
+    let mf = kernel_manifest(prog_finish())?
+    let modf = cg_kernel_module(metal, "compose.finish", MSL_FINISH, SPV_FINISH_B64)?
+    let sf = try {
+        runner.set_compiled_kernel("compose.finish", mf, modf)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail cg_error_from_kind(kind)
+    }
+    cache.finish = .Some(move sf)
+}
+
+priv fn cg_register_attempt(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: cg_KernelCache,
+    caps: graphics.gpu.DeviceCapabilities,
+) -> Option<ba_edit.Error> needs { graphics.gpu.Gpu } {
+    try {
+        cg_register_kernels(mut runner, mut cache, caps)?
+        Option<ba_edit.Error>.None
+    } catch {
+        e => Option<ba_edit.Error>.Some(e)
+    }
+}
+
+priv fn cg_new_from_caps(
+    move caps: graphics.gpu.DeviceCapabilities,
+    require_hardware: bool,
+    hardware_verified: bool,
+) -> GpuCompositor needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    cg_check_caps(caps, require_hardware, hardware_verified)?
+    let runner = graphics.dispatch.gpu.Runner.new()
+    let cache = cg_kernel_cache_new()
+    let failed = cg_register_attempt(mut runner, mut cache, caps)
+    if failed is .Some(e) {
+        runner.destroy()
+        fail e
+    }
+    GpuCompositor {
+        runner: move runner
+        cache: move cache
+        caps: move caps
+        hardware_only: require_hardware
+    }
+}
+
+pub fn GpuCompositor.new_verified(
+    require_hardware: bool,
+    hardware_verified: bool,
+) -> GpuCompositor needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    cg_new_from_caps(move caps, require_hardware, hardware_verified)?
+}
+
+pub fn GpuCompositor.new_with_policy(require_hardware: bool) -> GpuCompositor needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    GpuCompositor.new_verified(require_hardware, false)?
+}
+
+pub fn GpuCompositor.new() -> GpuCompositor needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    GpuCompositor.new_with_policy(false)?
+}
+
+pub fn GpuCompositor.new_hardware_only() -> GpuCompositor needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    GpuCompositor.new_with_policy(true)?
+}
+
+pub fn GpuCompositor.new_hardware_vulkan() -> GpuCompositor needs { graphics.gpu.Gpu, graphics.gpu_runtime.VkSys, graphics.gpu_runtime.VkDispatch } fails { ba_edit.Error } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let is_vulkan = match caps.backend {
+        .Vulkan => true
+        .Metal => false
+        .Sim => false
+        .D3d12 => false
+        .WebGpu => false
+    }
+    if !is_vulkan {
+        fail ba_edit.err("hardware Vulkan compositor requires a Vulkan GPU backend")
+    }
+    if !graphics.gpu_runtime.is_vulkan_hardware_available() {
+        fail ba_edit.err("no Vulkan hardware GPU available: CPU/software adapters such as lavapipe are rejected")
+    }
+    cg_new_from_caps(move caps, true, true)?
+}
+
+priv fn cg_sig(opt: Option<graphics.dispatch.Kernel>, name: str) -> graphics.dispatch.Kernel fails { ba_edit.Error } {
+    match opt {
+        .Some(k) => k.clone()
+        .None => fail ba_edit.err("compositor kernel ${name} is not compiled")
+    }
+}
+
+priv fn cg_zero_words(n: u32) -> Vec<u32> {
+    Vec.filled(n.to_u64(), 0u32)
+}
+
+priv fn cg_words_of_f32(values: [f32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(values.len())
+    for v in values {
+        out.push(std.f32.to_bits(v))
+    }
+    move out
+}
+
+priv fn cg_params_size(base: [u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+    let w = base.to_vec()
+    w[0u64] = sw
+    w[1u64] = sh
+    w[2u64] = dw
+    w[3u64] = dh
+    move w
+}
+
+priv fn cg_build_list(job: GpuComposeJob, cache: cg_KernelCache, meta: cg_Meta) -> graphics.dispatch.List fails { ba_edit.Error } {
+    let list = graphics.dispatch.List {}
+    let kh = cg_sig(cache.horizontal, "compose.horizontal")?
+    let kv = cg_sig(cache.vertical, "compose.vertical")?
+    let kd = cg_sig(cache.down, "compose.down")?
+    let ku = cg_sig(cache.up, "compose.up")?
+    let kf = cg_sig(cache.finish, "compose.finish")?
+    list.declare(move kh)
+    list.declare(move kv)
+    list.declare(move kd)
+    list.declare(move ku)
+    list.declare(move kf)
+    let src_words = ba_edit.checked_mul_u64(meta.src_area, 4u64)?
+    let src_bytes = ba_edit.checked_mul_u64(src_words, 4u64)?
+    let dst_words = ba_edit.checked_mul_u64(meta.dst_area, 4u64)?
+    let dst_bytes = ba_edit.checked_mul_u64(dst_words, 4u64)?
+    let mid_words = ba_edit.checked_mul_u64(meta.mid_area, 4u64)?
+    let mid_bytes = ba_edit.checked_mul_u64(mid_words, 4u64)?
+    let packed_bytes = ba_edit.checked_mul_u64(meta.dst_area, 4u64)?
+    let taps_x_bytes = ba_edit.checked_mul_u64(job.taps_x.len(), 4u64)?
+    let taps_y_bytes = ba_edit.checked_mul_u64(job.taps_y.len(), 4u64)?
+    let lut_words = if job.lut.len() == 0u64 { 4u64 } else { job.lut.len() }
+    let lut_bytes = ba_edit.checked_mul_u64(lut_words, 4u64)?
+    let layers_words = if job.layers.len() == 0u64 { 4u64 } else { job.layers.len() }
+    let layers_bytes = ba_edit.checked_mul_u64(layers_words, 4u64)?
+    let src_id = list.push_resource("compose.src", src_bytes, .Input)
+    let aux_id = if job.aux.len() == 0u64 {
+        src_id
+    } else {
+        list.push_resource("compose.aux", src_bytes, .Input)
+    }
+    let taps_x_id = list.push_resource("compose.taps_x", taps_x_bytes, .Input)
+    let taps_y_id = list.push_resource("compose.taps_y", taps_y_bytes, .Input)
+    let lut_id = list.push_resource("compose.lut", lut_bytes, .Input)
+    let layers_id = list.push_resource("compose.layers", layers_bytes, .Input)
+    let mid_id = list.push_resource("compose.mid", mid_bytes, .Scratch)
+    let base_id = list.push_resource("compose.base", dst_bytes, .Scratch)
+    let packed_id = list.push_resource("compose.packed", packed_bytes, .Output)
+    let h_params = job.params.view_of().to_vec()
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: "compose.horizontal"
+        extent: .Groups { x: cg_groups_x(meta.dst_w), y: cg_groups_y(meta.src_h), z: 1u32 }
+        bindings: [
+            graphics.dispatch.Binding.read(0u32, 1u32, src_id),
+            graphics.dispatch.Binding.read(0u32, 2u32, aux_id),
+            graphics.dispatch.Binding.read_write(3u32, 16u32, mid_id),
+            graphics.dispatch.Binding.read(0u32, 8u32, taps_x_id),
+        ]
+        uniforms: [graphics.dispatch.UniformBinding.inline(0u32, 0u32, move h_params)]
+        params: .None
+    })
+    let v_params = job.params.view_of().to_vec()
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: "compose.vertical"
+        extent: .Groups { x: cg_groups_x(meta.dst_w), y: cg_groups_y(meta.dst_h), z: 1u32 }
+        bindings: [
+            graphics.dispatch.Binding.read(0u32, 1u32, mid_id),
+            graphics.dispatch.Binding.read_write(3u32, 16u32, base_id),
+            graphics.dispatch.Binding.read(0u32, 8u32, taps_y_id),
+        ]
+        uniforms: [graphics.dispatch.UniformBinding.inline(0u32, 0u32, move v_params)]
+        params: .None
+    })
+    let level_ids: Vec<graphics.dispatch.ResourceId> = []
+    let level_count = job.levels.len()
+    let i = 0u64
+    while i < level_count {
+        let lv = job.levels[i]
+        let lw = lv[0]
+        let lh = lv[1]
+        let area = ba_edit.checked_mul_u64(lw.to_u64(), lh.to_u64())?
+        let bytes = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(area, 4u64)?, 4u64)?
+        let id = list.push_resource("compose.down${i}", bytes, .Scratch)
+        let prev_id = if i == 0u64 { base_id } else { level_ids[i - 1u64] }
+        let prev_w = meta.dst_w
+        let prev_h = meta.dst_h
+        if i > 0u64 {
+            let prev_lv = job.levels[i - 1u64]
+            prev_w = prev_lv[0]
+            prev_h = prev_lv[1]
+        }
+        let dp = cg_params_size(job.params, prev_w, prev_h, lw, lh)
+        if i > 0u64 {
+            dp[27u64] = 0u32
+        }
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "compose.down"
+            extent: .Groups { x: cg_groups_x(lw), y: cg_groups_y(lh), z: 1u32 }
+            bindings: [
+                graphics.dispatch.Binding.read(0u32, 1u32, prev_id),
+                graphics.dispatch.Binding.read_write(3u32, 16u32, id),
+            ]
+            uniforms: [graphics.dispatch.UniformBinding.inline(0u32, 0u32, move dp)]
+            params: .None
+        })
+        level_ids.push(id)
+        i += 1u64
+    }
+    let glow_id = base_id
+    let glow_w = meta.dst_w
+    let glow_h = meta.dst_h
+    if level_count > 0u64 {
+        let last_lv = job.levels[level_count - 1u64]
+        glow_w = last_lv[0]
+        glow_h = last_lv[1]
+        glow_id = level_ids[level_count - 1u64]
+    }
+    let idx = level_count
+    while idx > 1u64 {
+        let dest_i = idx - 2u64
+        let dlv = job.levels[dest_i]
+        let dw = dlv[0]
+        let dh = dlv[1]
+        let area = ba_edit.checked_mul_u64(dw.to_u64(), dh.to_u64())?
+        let bytes = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(area, 4u64)?, 4u64)?
+        let next_id = list.push_resource("compose.up${dest_i}", bytes, .Scratch)
+        let fine_id = level_ids[dest_i]
+        let up_params = cg_params_size(job.params, glow_w, glow_h, dw, dh)
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "compose.up"
+            extent: .Groups { x: cg_groups_x(dw), y: cg_groups_y(dh), z: 1u32 }
+            bindings: [
+                graphics.dispatch.Binding.read(0u32, 1u32, fine_id),
+                graphics.dispatch.Binding.read(0u32, 2u32, glow_id),
+                graphics.dispatch.Binding.read_write(3u32, 16u32, next_id),
+            ]
+            uniforms: [graphics.dispatch.UniformBinding.inline(0u32, 0u32, move up_params)]
+            params: .None
+        })
+        glow_id = next_id
+        glow_w = dw
+        glow_h = dh
+        idx -= 1u64
+    }
+    let f_params = cg_params_size(job.params, glow_w, glow_h, meta.dst_w, meta.dst_h)
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: "compose.finish"
+        extent: .Groups { x: cg_groups_x(meta.dst_w), y: cg_groups_y(meta.dst_h), z: 1u32 }
+        bindings: [
+            graphics.dispatch.Binding.read(0u32, 1u32, base_id),
+            graphics.dispatch.Binding.read(0u32, 2u32, glow_id),
+            graphics.dispatch.Binding.read_write(3u32, 24u32, packed_id),
+            graphics.dispatch.Binding.read(0u32, 3u32, lut_id),
+            graphics.dispatch.Binding.read(0u32, 8u32, layers_id),
+        ]
+        uniforms: [graphics.dispatch.UniformBinding.inline(0u32, 0u32, move f_params)]
+        params: .None
+    })
+    move list
+}
+
+priv fn cg_run_cpu_list(
+    mut runner: graphics.dispatch.cpu.Runner,
+    list: graphics.dispatch.List,
+) fails { ba_edit.Error } {
+    try {
+        runner.run(list)?
+    } catch {
+        graphics.dispatch.Error { kind, .. } => fail ba_edit.err("dispatch error: ${kind}")
+        graphics.dispatch.cpu.Error { step, .. } => fail cg_cpu_step_error(step)
+    }
+}
+
+priv fn cg_cpu_register(
+    mut runner: graphics.dispatch.cpu.Runner,
+    name: str,
+    move prog: graphics.shaders.ComputeProgram,
+) -> graphics.dispatch.Kernel fails { ba_edit.Error } {
+    let manifest = kernel_manifest(prog)?
+    let sig = try {
+        graphics.dispatch.manifest.kernel(name, manifest)?
+    } catch {
+        _ => fail ba_edit.err("invalid compositor kernel manifest")
+    }
+    try {
+        runner.set_kernel(name, move prog)?
+    } catch {
+        graphics.dispatch.cpu.Error { step, .. } => fail cg_cpu_step_error(step)
+    }
+    sig
+}
+
+pub fn GpuCompositor.render(mut c: GpuCompositor, job: GpuComposeJob) -> GpuComposeOutput needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let meta = cg_validate_job(job)?
+    cg_check_job_limits(job, meta, c.caps)?
+    let list = cg_build_list(job, c.cache, meta)?
+    let src_words = cg_words_of_f32(job.src)
+    c.runner.write("compose.src", src_words)
+    if job.aux.len() != 0u64 {
+        let aux_words = cg_words_of_f32(job.aux)
+        c.runner.write("compose.aux", aux_words)
+    }
+    c.runner.write("compose.taps_x", job.taps_x)
+    c.runner.write("compose.taps_y", job.taps_y)
+    if job.lut.len() == 0u64 {
+        let lut_words = cg_zero_words(4u32)
+        c.runner.write("compose.lut", lut_words)
+    } else {
+        let lut_words = cg_words_of_f32(job.lut)
+        c.runner.write("compose.lut", lut_words)
+    }
+    if job.layers.len() == 0u64 {
+        let layers_words = cg_zero_words(4u32)
+        c.runner.write("compose.layers", layers_words)
+    } else {
+        let layers_words = job.layers.view_of().to_vec()
+        c.runner.write("compose.layers", layers_words)
+    }
+    try {
+        c.runner.run(list)?
+    } catch {
+        graphics.dispatch.Error { kind, .. } => fail ba_edit.err("dispatch error: ${kind}")
+        graphics.dispatch.gpu.Error { kind, .. } => fail cg_error_from_kind(kind)
+    }
+    let packed = try {
+        c.runner.read("compose.packed")?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail cg_error_from_kind(kind)
+    }
+    if packed.len() != meta.dst_area {
+        fail ba_edit.err("compositor readback size mismatch")
+    }
+    let gpu_time_ns = graphics.dispatch.gpu.Runner.last_gpu_time_ns(c.runner)
+    GpuComposeOutput {
+        packed: move packed
+        width: meta.dst_w
+        height: meta.dst_h
+        gpu_time_ns: gpu_time_ns
+    }
+}
+
+priv fn cg_cpu_write_inputs(mut runner: graphics.dispatch.cpu.Runner, job: GpuComposeJob) {
+    let src_words = cg_words_of_f32(job.src)
+    runner.write("compose.src", src_words)
+    if job.aux.len() != 0u64 {
+        let aux_words = cg_words_of_f32(job.aux)
+        runner.write("compose.aux", aux_words)
+    }
+    runner.write("compose.taps_x", job.taps_x)
+    runner.write("compose.taps_y", job.taps_y)
+    if job.lut.len() == 0u64 {
+        let lut_words = cg_zero_words(4u32)
+        runner.write("compose.lut", lut_words)
+    } else {
+        let lut_words = cg_words_of_f32(job.lut)
+        runner.write("compose.lut", lut_words)
+    }
+    if job.layers.len() == 0u64 {
+        let layers_words = cg_zero_words(4u32)
+        runner.write("compose.layers", layers_words)
+    } else {
+        let layers_words = job.layers.view_of().to_vec()
+        runner.write("compose.layers", layers_words)
+    }
+}
+
+pub fn compose_dispatch_cpu(job: GpuComposeJob) -> GpuComposeOutput fails { ba_edit.Error } {
+    let meta = cg_validate_job(job)?
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let h_sig = cg_cpu_register(mut runner, "compose.horizontal", prog_horizontal())?
+    let v_sig = cg_cpu_register(mut runner, "compose.vertical", prog_vertical())?
+    let d_sig = cg_cpu_register(mut runner, "compose.down", prog_down())?
+    let u_sig = cg_cpu_register(mut runner, "compose.up", prog_up())?
+    let f_sig = cg_cpu_register(mut runner, "compose.finish", prog_finish())?
+    let cache = cg_KernelCache {
+        horizontal: .Some(move h_sig)
+        vertical: .Some(move v_sig)
+        down: .Some(move d_sig)
+        up: .Some(move u_sig)
+        finish: .Some(move f_sig)
+    }
+    let list = cg_build_list(job, cache, meta)?
+    cg_cpu_write_inputs(mut runner, job)
+    cg_run_cpu_list(mut runner, list)?
+    let packed = try {
+        runner.read("compose.packed")?
+    } catch {
+        graphics.dispatch.cpu.Error { step, .. } => fail cg_cpu_step_error(step)
+    }
+    if packed.len() != meta.dst_area {
+        fail ba_edit.err("compositor readback size mismatch")
+    }
+    GpuComposeOutput {
+        packed: move packed
+        width: meta.dst_w
+        height: meta.dst_h
+        gpu_time_ns: .None
+    }
+}
+priv fn cg_flatten_taps(taps: Vec<[u32; 2]>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(taps.len() * 2u64)
+    let i = 0u64
+    while i < taps.len() {
+        let t = taps[i]
+        out.push(t[0])
+        out.push(t[1])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn cg_job_from_compositor(comp: Compositor, f: Frame, layers: [Layer]) -> GpuComposeJob fails { ba_edit.Error } {
+    Compositor.validate(comp, f)?
+    let layer_words = pack_layers(layers)?
+    let p = Compositor.params(comp, f.blend)
+    let words = Params.to_words(p)
+    let params: Vec<u32> = Vec.with_capacity(44u64)
+    for w in words {
+        params.push(w)
+    }
+    let taps_x = cg_flatten_taps(comp.x)
+    let taps_y = cg_flatten_taps(comp.y)
+    let levels: Vec<[u32; 2]> = comp.levels.view_of().to_vec()
+    let lut: Vec<f32> = if comp.look is .Some(look) {
+        load_lut_vec4(look)
+    } else {
+        Vec.new<f32>()
+    }
+    GpuComposeJob {
+        params: move params
+        src: f.a.view_of().to_vec()
+        aux: f.b.view_of().to_vec()
+        taps_x: move taps_x
+        taps_y: move taps_y
+        levels: move levels
+        lut: move lut
+        layers: move layer_words
+    }
+}
+
+pub fn GpuCompositor.compose(
+    mut c: GpuCompositor,
+    comp: Compositor,
+    f: Frame,
+    layers: [Layer],
+) -> GpuComposeOutput needs { graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let job = cg_job_from_compositor(comp, f, layers)?
+    c.render(job)?
+}
+
+pub fn compose_dispatch_cpu_frame(
+    comp: Compositor,
+    f: Frame,
+    layers: [Layer],
+) -> GpuComposeOutput fails { ba_edit.Error } {
+    let job = cg_job_from_compositor(comp, f, layers)?
+    compose_dispatch_cpu(job)?
+}

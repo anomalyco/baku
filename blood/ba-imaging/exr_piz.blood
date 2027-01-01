@@ -1,0 +1,1204 @@
+namespace ba_imaging.exr_io
+
+// Standard OpenEXR PIZ compression and decompression:
+// channel scanline geometry, 8192-byte occupancy bitmap with min/max nonzero
+// range and lookup tables, 14/16-bit 2D Haar wavelet, and 16-bit Huffman
+// coding with zero-run packed tables and 14-bit fast decode table.
+
+priv const EXRP_ENCODING_TABLE_SIZE: u64 = 65537u64
+priv const EXRP_DECODING_TABLE_SIZE: u64 = 16384u64
+priv const EXRP_DECODE_BITS: u64 = 14u64
+priv const EXRP_DECODE_MASK: u64 = 16383u64
+priv const EXRP_BITMAP_SIZE: u64 = 8192u64
+priv const EXRP_U16_RANGE: u64 = 65536u64
+priv const EXRP_SHORT_ZEROCODE_RUN: u64 = 59u64
+priv const EXRP_LONG_ZEROCODE_RUN: u64 = 63u64
+priv const EXRP_SHORTEST_LONG_RUN: u64 = 6u64
+priv const EXRP_LONGEST_LONG_RUN: u64 = 261u64
+
+@derive(Copy)
+priv struct exrp_Pair {
+    priv a: u16
+    priv b: u16
+}
+
+@derive(Copy)
+priv struct exrp_ChanInfo {
+    priv start: u64
+    priv end: u64
+    priv limit: u64
+    priv res_x: u64
+    priv res_y: u64
+    priv y_sampling: u32
+    priv spp: u64
+}
+
+@derive(Copy)
+priv struct exrp_Reader {
+    priv pos: u64
+    priv code_bits: u64
+    priv code_bit_count: u64
+}
+
+@derive(Copy)
+priv struct exrp_BitWriter {
+    priv code_bits: u64
+    priv code_bit_count: u64
+}
+
+priv struct exrp_DecTable {
+    priv kind: Vec<u8>
+    priv value: Vec<u32>
+    priv lengths: Vec<u8>
+    priv count: Vec<u32>
+    priv long_list: Vec<u32>
+}
+
+priv struct exrp_BitmapInfo {
+    priv min_index: u64
+    priv max_index: u64
+    priv bitmap: Vec<u8>
+}
+
+priv struct exrp_FwdTable {
+    priv max_value: u16
+    priv table: Vec<u16>
+}
+
+priv struct exrp_RevTable {
+    priv max_value: u16
+    priv table: Vec<u16>
+}
+
+// ---- Wavelet transform ----
+
+priv fn exrp_signed16(v: u16) -> i32 {
+    let x = v.to_i32()
+    if x >= 32768 {
+        x - 65536
+    } else {
+        x
+    }
+}
+
+priv fn exrp_encode_14bit(a: u16, b: u16) -> exrp_Pair {
+    let ai = exrp_signed16(a)
+    let bi = exrp_signed16(b)
+    let m = (ai + bi) >> 1
+    let d = ai - bi
+    exrp_Pair { a: m.to_u16(), b: d.to_u16() }
+}
+
+priv fn exrp_decode_14bit(l: u16, h: u16) -> exrp_Pair {
+    let li = exrp_signed16(l)
+    let hi = exrp_signed16(h)
+    let ai = li + (hi & 1) + (hi >> 1)
+    let a = ai.to_u16()
+    let b = (ai - hi).to_u16()
+    exrp_Pair { a: a, b: b }
+}
+
+priv fn exrp_encode_16bit(a: u16, b: u16) -> exrp_Pair {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let a_offset = (ai + 32768) & 65535
+    let m = (a_offset + bi) >> 1
+    let d = a_offset - bi
+    if d < 0 {
+        m = (m + 32768) & 65535
+    }
+    let dm = d & 65535
+    exrp_Pair { a: m.to_u16(), b: dm.to_u16() }
+}
+
+priv fn exrp_decode_16bit(l: u16, h: u16) -> exrp_Pair {
+    let m = l.to_i32()
+    let d = h.to_i32()
+    let b = (m - (d >> 1)) & 65535
+    let a = (d + b - 32768) & 65535
+    exrp_Pair { a: a.to_u16(), b: b.to_u16() }
+}
+
+priv fn exrp_wav_enc_pair(a: u16, b: u16, is14: bool) -> exrp_Pair {
+    if is14 {
+        exrp_encode_14bit(a, b)
+    } else {
+        exrp_encode_16bit(a, b)
+    }
+}
+
+priv fn exrp_wav_dec_pair(a: u16, b: u16, is14: bool) -> exrp_Pair {
+    if is14 {
+        exrp_decode_14bit(a, b)
+    } else {
+        exrp_decode_16bit(a, b)
+    }
+}
+
+priv fn exrp_wavelet_encode(mut buffer: Vec<u16>, base: u64, count_x: u64, count_y: u64, offset_x: u64, offset_y: u64, max_value: u16) {
+    let is14 = max_value < 16384u16
+    let count = if count_x < count_y { count_x } else { count_y }
+    let p: u64 = 1u64
+    let p2: u64 = 2u64
+    while p2 <= count {
+        let position_y: u64 = 0u64
+        let end_y: u64 = offset_y * (count_y - p2)
+        let offset1_x = offset_x * p
+        let offset1_y = offset_y * p
+        let offset2_x = offset_x * p2
+        let offset2_y = offset_y * p2
+        while position_y <= end_y {
+            let position_x = position_y
+            let end_x = position_x + offset_x * (count_x - p2)
+            while position_x <= end_x {
+                let pos_right = position_x + offset1_x
+                let pos_top = position_x + offset1_y
+                let pos_top_right = pos_top + offset1_x
+                let p0 = exrp_wav_enc_pair(buffer[base + position_x], buffer[base + pos_right], is14)
+                let p1 = exrp_wav_enc_pair(buffer[base + pos_top], buffer[base + pos_top_right], is14)
+                let cp = exrp_wav_enc_pair(p0.a, p1.a, is14)
+                let dp = exrp_wav_enc_pair(p0.b, p1.b, is14)
+                buffer[base + position_x] = cp.a
+                buffer[base + pos_top] = cp.b
+                buffer[base + pos_right] = dp.a
+                buffer[base + pos_top_right] = dp.b
+                position_x += offset2_x
+            }
+            if (count_x & p) != 0u64 {
+                let pos_top = position_x + offset1_y
+                let pair = exrp_wav_enc_pair(buffer[base + position_x], buffer[base + pos_top], is14)
+                buffer[base + position_x] = pair.a
+                buffer[base + pos_top] = pair.b
+            }
+            position_y += offset2_y
+        }
+        if (count_y & p) != 0u64 {
+            let position_x = position_y
+            let end_x = position_y + offset_x * (count_x - p2)
+            while position_x <= end_x {
+                let pos_right = position_x + offset1_x
+                let pair = exrp_wav_enc_pair(buffer[base + position_x], buffer[base + pos_right], is14)
+                buffer[base + position_x] = pair.a
+                buffer[base + pos_right] = pair.b
+                position_x += offset2_x
+            }
+        }
+        p = p2
+        p2 = p2 << 1u64
+    }
+}
+
+priv fn exrp_wavelet_decode(mut buffer: Vec<u16>, base: u64, count_x: u64, count_y: u64, offset_x: u64, offset_y: u64, max_value: u16) {
+    let is14 = max_value < 16384u16
+    let count = if count_x < count_y { count_x } else { count_y }
+    let p: u64 = 1u64
+    while p <= count {
+        p = p << 1u64
+    }
+    p = p >> 1u64
+    let p2 = p
+    p = p >> 1u64
+    while p >= 1u64 {
+        let position_y: u64 = 0u64
+        let end_y: u64 = offset_y * (count_y - p2)
+        let offset1_x = offset_x * p
+        let offset1_y = offset_y * p
+        let offset2_x = offset_x * p2
+        let offset2_y = offset_y * p2
+        while position_y <= end_y {
+            let position_x = position_y
+            let end_x = position_x + offset_x * (count_x - p2)
+            while position_x <= end_x {
+                let pos_right = position_x + offset1_x
+                let pos_top = position_x + offset1_y
+                let pos_top_right = pos_top + offset1_x
+                let q0 = exrp_wav_dec_pair(buffer[base + position_x], buffer[base + pos_top], is14)
+                let q1 = exrp_wav_dec_pair(buffer[base + pos_right], buffer[base + pos_top_right], is14)
+                let q2 = exrp_wav_dec_pair(q0.a, q1.a, is14)
+                let q3 = exrp_wav_dec_pair(q0.b, q1.b, is14)
+                buffer[base + position_x] = q2.a
+                buffer[base + pos_top] = q3.a
+                buffer[base + pos_right] = q2.b
+                buffer[base + pos_top_right] = q3.b
+                position_x += offset2_x
+            }
+            if (count_x & p) != 0u64 {
+                let pos_top = position_x + offset1_y
+                let pair = exrp_wav_dec_pair(buffer[base + position_x], buffer[base + pos_top], is14)
+                buffer[base + position_x] = pair.a
+                buffer[base + pos_top] = pair.b
+            }
+            position_y += offset2_y
+        }
+        if (count_y & p) != 0u64 {
+            let position_x = position_y
+            let end_x = position_x + offset_x * (count_x - p2)
+            while position_x <= end_x {
+                let pos_right = position_x + offset1_x
+                let pair = exrp_wav_dec_pair(buffer[base + position_x], buffer[base + pos_right], is14)
+                buffer[base + position_x] = pair.a
+                buffer[base + pos_right] = pair.b
+                position_x += offset2_x
+            }
+        }
+        p2 = p
+        p = p >> 1u64
+    }
+}
+
+// ---- Occupancy bitmap and lookup tables ----
+
+priv fn exrp_bitmap_from_data(data: [u16]) -> exrp_BitmapInfo {
+    let bitmap = Vec.filled(EXRP_BITMAP_SIZE, 0u8)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let value = data[i].to_u64()
+        let byte_index = value >> 3u64
+        let bit = (value & 7u64).to_u8()
+        bitmap[byte_index] = bitmap[byte_index] | (1u8 << bit)
+        i += 1u64
+    }
+    bitmap[0] = bitmap[0] & 254u8
+    let min_index: u64 = 0u64
+    let found = false
+    let j: u64 = 0u64
+    while j < EXRP_BITMAP_SIZE && !found {
+        if bitmap[j] != 0u8 {
+            min_index = j
+            found = true
+        } else {
+            j += 1u64
+        }
+    }
+    if !found {
+        return exrp_BitmapInfo { min_index: 0u64, max_index: 0u64, bitmap: bitmap }
+    }
+    let max_index = min_index
+    let k: u64 = EXRP_BITMAP_SIZE
+    while k > min_index {
+        k -= 1u64
+        if bitmap[k] != 0u8 {
+            max_index = k
+            break
+        }
+    }
+    exrp_BitmapInfo { min_index: min_index, max_index: max_index, bitmap: bitmap }
+}
+
+priv fn exrp_forward_lookup_table_from_bitmap(bitmap: [u8]) -> exrp_FwdTable {
+    let table = Vec.filled(EXRP_U16_RANGE, 0u16)
+    let count: u64 = 0u64
+    let index: u64 = 0u64
+    while index < EXRP_U16_RANGE {
+        let present = index == 0u64
+        if !present {
+            let byte_value = bitmap[index >> 3u64].to_u64()
+            let bit = index & 7u64
+            present = ((byte_value >> bit) & 1u64) != 0u64
+        }
+        if present {
+            table[index] = count.to_u16()
+            count += 1u64
+        }
+        index += 1u64
+    }
+    let max_value = (count - 1u64).to_u16()
+    exrp_FwdTable { max_value: max_value, table: table }
+}
+
+priv fn exrp_reverse_lookup_table_from_bitmap(bitmap: [u8]) -> exrp_RevTable {
+    let table = Vec.with_capacity<u16>(EXRP_U16_RANGE)
+    let index: u64 = 0u64
+    while index < EXRP_U16_RANGE {
+        let present = index == 0u64
+        if !present {
+            let byte_value = bitmap[index >> 3u64].to_u64()
+            let bit = index & 7u64
+            present = ((byte_value >> bit) & 1u64) != 0u64
+        }
+        if present {
+            table.push(index.to_u16())
+        }
+        index += 1u64
+    }
+    let max_value = (table.len() - 1u64).to_u16()
+    if table.len() < EXRP_U16_RANGE {
+        table.reserve(EXRP_U16_RANGE - table.len())
+        while table.len() < EXRP_U16_RANGE {
+            table.push(0u16)
+        }
+    }
+    exrp_RevTable { max_value: max_value, table: table }
+}
+
+@overflow(wrap)
+priv fn exrp_apply_lookup_table(mut data: Vec<u16>, table: [u16]) {
+    let i: u64 = 0u64
+    while i < data.len() {
+        let v = data[i].to_u64()
+        data[i] = table[v]
+        i += 1u64
+    }
+}
+
+// ---- Huffman bit IO ----
+
+@overflow(wrap)
+priv fn exrp_read_byte(input: [u8], mut r: exrp_Reader) fails { ba_imaging.Error } {
+    if r.pos >= input.len() {
+        fail ba_imaging.err("unexpected end of huffman data")
+    }
+    let b = input[r.pos].to_u64()
+    r.pos += 1u64
+    r.code_bits = (r.code_bits << 8u64) | b
+    r.code_bit_count += 8u64
+}
+
+@overflow(wrap)
+priv fn exrp_read_bits(input: [u8], mut r: exrp_Reader, count: u64) -> u64 fails { ba_imaging.Error } {
+    while r.code_bit_count < count {
+        exrp_read_byte(input, mut r)?
+    }
+    r.code_bit_count -= count
+    let mask = (1u64 << count) - 1u64
+    (r.code_bits >> r.code_bit_count) & mask
+}
+
+@overflow(wrap)
+priv fn exrp_write_bits(mut out: Vec<u8>, w: exrp_BitWriter, count: u64, bits: u64) -> exrp_BitWriter {
+    let cb = (w.code_bits << count) | bits
+    let cc = w.code_bit_count + count
+    let rem = cc
+    while rem >= 8u64 {
+        rem -= 8u64
+        out.push(((cb >> rem) & 255u64).to_u8())
+    }
+    exrp_BitWriter { code_bits: cb, code_bit_count: rem }
+}
+
+@overflow(wrap)
+priv fn exrp_write_code(mut out: Vec<u8>, w: exrp_BitWriter, scode: u64) -> exrp_BitWriter {
+    exrp_write_bits(mut out, w, scode & 63u64, scode >> 6u64)
+}
+
+@overflow(wrap)
+priv fn exrp_send_code(mut out: Vec<u8>, w: exrp_BitWriter, scode: u64, run_count: u64, run_code: u64) -> exrp_BitWriter {
+    let scode_len = scode & 63u64
+    let run_len = run_code & 63u64
+    if scode_len + run_len + 8u64 < scode_len * run_count {
+        let w1 = exrp_write_code(mut out, w, scode)
+        let w2 = exrp_write_code(mut out, w1, run_code)
+        exrp_write_bits(mut out, w2, 8u64, run_count)
+    } else {
+        let cur = w
+        let i: u64 = 0u64
+        while i <= run_count {
+            cur = exrp_write_code(mut out, cur, scode)
+            i += 1u64
+        }
+        cur
+    }
+}
+
+@overflow(wrap)
+priv fn exrp_encode_with_frequencies(frequencies: [u64], uncompressed: [u16], run_length_code: u64, mut out: Vec<u8>) -> u64 {
+    let code_bits: u64 = 0u64
+    let code_bit_count: u64 = 0u64
+    let start_position = out.len()
+    let run_start_value = uncompressed[0].to_u64()
+    let run_length: u64 = 0u64
+    let run_code = frequencies[run_length_code]
+    let i: u64 = 1u64
+    while i < uncompressed.len() {
+        let current_value = uncompressed[i].to_u64()
+        if run_start_value == current_value && run_length < 255u64 {
+            run_length += 1u64
+        } else {
+            let w = exrp_BitWriter { code_bits: code_bits, code_bit_count: code_bit_count }
+            let w2 = exrp_send_code(mut out, w, frequencies[run_start_value], run_length, run_code)
+            code_bits = w2.code_bits
+            code_bit_count = w2.code_bit_count
+            run_length = 0u64
+        }
+        run_start_value = current_value
+        i += 1u64
+    }
+    let w = exrp_BitWriter { code_bits: code_bits, code_bit_count: code_bit_count }
+    let w2 = exrp_send_code(mut out, w, frequencies[run_start_value], run_length, run_code)
+    code_bits = w2.code_bits
+    code_bit_count = w2.code_bit_count
+    let data_length = out.len() - start_position
+    if code_bit_count != 0u64 {
+        let byte = (code_bits << (8u64 - code_bit_count)) & 255u64
+        out.push(byte.to_u8())
+    }
+    data_length * 8u64 + code_bit_count
+}
+
+@overflow(wrap)
+priv fn exrp_pack_encoding_table(frequencies: [u64], min_index: u64, max_index: u64, mut out: Vec<u8>) {
+    let w = exrp_BitWriter { code_bits: 0u64, code_bit_count: 0u64 }
+    let idx = min_index
+    while idx <= max_index {
+        let code_length = frequencies[idx] & 63u64
+        if code_length != 0u64 {
+            w = exrp_write_bits(mut out, w, 6u64, code_length)
+            idx += 1u64
+        } else {
+            let zero_run: u64 = 1u64
+            while idx < max_index && zero_run < EXRP_LONGEST_LONG_RUN {
+                if (frequencies[idx + 1u64] & 63u64) > 0u64 {
+                    break
+                }
+                idx += 1u64
+                zero_run += 1u64
+            }
+            if zero_run >= 2u64 {
+                if zero_run >= EXRP_SHORTEST_LONG_RUN {
+                    w = exrp_write_bits(mut out, w, 6u64, EXRP_LONG_ZEROCODE_RUN)
+                    w = exrp_write_bits(mut out, w, 8u64, zero_run - EXRP_SHORTEST_LONG_RUN)
+                } else {
+                    w = exrp_write_bits(mut out, w, 6u64, EXRP_SHORT_ZEROCODE_RUN + zero_run - 2u64)
+                }
+            } else {
+                w = exrp_write_bits(mut out, w, 6u64, 0u64)
+            }
+            idx += 1u64
+        }
+    }
+    if w.code_bit_count > 0u64 {
+        let left = 8u64 - w.code_bit_count
+        let byte = (w.code_bits << left) & 255u64
+        out.push(byte.to_u8())
+    }
+}
+
+// ---- Huffman tables ----
+
+priv fn exrp_heap_less(frequencies: [u64], a: u64, b: u64) -> bool {
+    let fa = frequencies[a]
+    let fb = frequencies[b]
+    if fa < fb {
+        return true
+    }
+    if fa > fb {
+        return false
+    }
+    a < b
+}
+
+priv fn exrp_heap_push(mut heap: Vec<u64>, frequencies: [u64], position: u64) {
+    heap.push(position)
+    let i = heap.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if exrp_heap_less(frequencies, heap[i], heap[parent]) {
+            let tmp = heap[i]
+            heap[i] = heap[parent]
+            heap[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn exrp_heap_pop(mut heap: Vec<u64>, frequencies: [u64]) -> u64 {
+    let n = heap.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let root = heap[0]
+    let last = heap[n - 1u64]
+    heap.truncate(n - 1u64)
+    if n > 1u64 {
+        heap[0] = last
+        let i: u64 = 0u64
+        let m = heap.len()
+        while true {
+            let left = i * 2u64 + 1u64
+            if left >= m {
+                break
+            }
+            let child = left
+            let right = left + 1u64
+            if right < m && exrp_heap_less(frequencies, heap[right], heap[left]) {
+                child = right
+            }
+            if exrp_heap_less(frequencies, heap[child], heap[i]) {
+                let tmp = heap[i]
+                heap[i] = heap[child]
+                heap[child] = tmp
+                i = child
+            } else {
+                break
+            }
+        }
+    }
+    root
+}
+
+@overflow(wrap)
+priv fn exrp_build_canonical_table(mut code_table: Vec<u64>) fails { ba_imaging.Error } {
+    let count_per_code = Vec.filled(59u64, 0u64)
+    let n = code_table.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = code_table[i]
+        if c > 58u64 {
+            fail ba_imaging.err("invalid code table entry")
+        }
+        count_per_code[c] += 1u64
+        i += 1u64
+    }
+    let code: u64 = 0u64
+    let idx: u64 = 59u64
+    while idx > 0u64 {
+        idx -= 1u64
+        let cnt = count_per_code[idx]
+        let next_code = (code + cnt) >> 1u64
+        count_per_code[idx] = code
+        code = next_code
+    }
+    i = 0u64
+    while i < n {
+        let current_length = code_table[i]
+        if current_length > 0u64 {
+            if current_length > 58u64 {
+                fail ba_imaging.err("invalid code table entry")
+            }
+            let assigned = current_length | (count_per_code[current_length] << 6u64)
+            code_table[i] = assigned
+            count_per_code[current_length] += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn exrp_build_encoding_table(mut frequencies: Vec<u64>) -> (u64, u64) fails { ba_imaging.Error } {
+    let links = Vec.filled(EXRP_ENCODING_TABLE_SIZE, 0u64)
+    let frequency_heap = Vec.filled(EXRP_ENCODING_TABLE_SIZE, 0u64)
+    let min_frequency_index: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < EXRP_ENCODING_TABLE_SIZE && !found {
+        if frequencies[i] != 0u64 {
+            min_frequency_index = i
+            found = true
+        } else {
+            i += 1u64
+        }
+    }
+    if !found {
+        min_frequency_index = 0u64
+    }
+    let max_frequency_index: u64 = 0u64
+    let frequency_count: u64 = 0u64
+    i = min_frequency_index
+    while i < EXRP_ENCODING_TABLE_SIZE {
+        links[i] = i
+        if frequencies[i] != 0u64 {
+            frequency_heap[frequency_count] = i
+            max_frequency_index = i
+            frequency_count += 1u64
+        }
+        i += 1u64
+    }
+    max_frequency_index += 1u64
+    if max_frequency_index >= EXRP_ENCODING_TABLE_SIZE {
+        fail ba_imaging.err("huffman encoding table overflow")
+    }
+    frequencies[max_frequency_index] = 1u64
+    frequency_heap[frequency_count] = max_frequency_index
+    frequency_count += 1u64
+    let heap = Vec.with_capacity<u64>(frequency_count)
+    let j: u64 = 0u64
+    while j < frequency_count {
+        exrp_heap_push(mut heap, frequencies.view_of(), frequency_heap[j])
+        j += 1u64
+    }
+    let s_code = Vec.filled(EXRP_ENCODING_TABLE_SIZE, 0u64)
+    while heap.len() > 1u64 {
+        let low_position = exrp_heap_pop(mut heap, frequencies.view_of())
+        let high_position = exrp_heap_pop(mut heap, frequencies.view_of())
+        frequencies[high_position] = frequencies[high_position] + frequencies[low_position]
+        exrp_heap_push(mut heap, frequencies.view_of(), high_position)
+        let idx = high_position
+        while true {
+            if s_code[idx] >= 58u64 {
+                fail ba_imaging.err("huffman code too long")
+            }
+            s_code[idx] += 1u64
+            if links[idx] == idx {
+                links[idx] = low_position
+                break
+            }
+            idx = links[idx]
+        }
+        idx = low_position
+        while true {
+            if s_code[idx] >= 58u64 {
+                fail ba_imaging.err("huffman code too long")
+            }
+            s_code[idx] += 1u64
+            if links[idx] == idx {
+                break
+            }
+            idx = links[idx]
+        }
+    }
+    exrp_build_canonical_table(mut s_code)?
+    let k: u64 = 0u64
+    while k < EXRP_ENCODING_TABLE_SIZE {
+        frequencies[k] = s_code[k]
+        k += 1u64
+    }
+    (min_frequency_index, max_frequency_index)
+}
+
+priv fn exrp_read_encoding_table(input: [u8], mut r: exrp_Reader, min_code_index: u64, max_code_index: u64) -> Vec<u64> fails { ba_imaging.Error } {
+    let encoding_table = Vec.filled(EXRP_ENCODING_TABLE_SIZE, 0u64)
+    let code_index = min_code_index
+    while code_index <= max_code_index {
+        let code_len = exrp_read_bits(input, mut r, 6u64)?
+        encoding_table[code_index] = code_len
+        if code_len == EXRP_LONG_ZEROCODE_RUN {
+            let zerun_bits = exrp_read_bits(input, mut r, 8u64)?
+            let zerun = zerun_bits + EXRP_SHORTEST_LONG_RUN
+            let end = code_index + zerun
+            if end > max_code_index + 1u64 {
+                fail ba_imaging.err("code table is longer than expected")
+            }
+            let j = code_index
+            while j < end {
+                encoding_table[j] = 0u64
+                j += 1u64
+            }
+            code_index = end
+        } else if code_len >= EXRP_SHORT_ZEROCODE_RUN {
+            let duplication_count = code_len - EXRP_SHORT_ZEROCODE_RUN + 2u64
+            let end = code_index + duplication_count
+            if end > max_code_index + 1u64 {
+                fail ba_imaging.err("code table is longer than expected")
+            }
+            let j = code_index
+            while j < end {
+                encoding_table[j] = 0u64
+                j += 1u64
+            }
+            code_index = end
+        } else {
+            code_index += 1u64
+        }
+    }
+    exrp_build_canonical_table(mut encoding_table)?
+    encoding_table
+}
+
+priv fn exrp_build_decoding_table(encoding_table: [u64], min_code_index: u64, max_code_index: u64) -> exrp_DecTable fails { ba_imaging.Error } {
+    let kind = Vec.filled(EXRP_DECODING_TABLE_SIZE, 0u8)
+    let value = Vec.filled(EXRP_DECODING_TABLE_SIZE, 0u32)
+    let length_arr = Vec.filled(EXRP_DECODING_TABLE_SIZE, 0u8)
+    let count = Vec.filled(EXRP_DECODING_TABLE_SIZE, 0u32)
+    let code_index = min_code_index
+    while code_index <= max_code_index {
+        let encoded = encoding_table[code_index]
+        let code = encoded >> 6u64
+        let length = encoded & 63u64
+        if (code >> length) != 0u64 {
+            fail ba_imaging.err("invalid code table entry")
+        }
+        if length > EXRP_DECODE_BITS {
+            let prefix = code >> (length - EXRP_DECODE_BITS)
+            if prefix >= EXRP_DECODING_TABLE_SIZE {
+                fail ba_imaging.err("invalid code table entry")
+            }
+            if kind[prefix] == 0u8 {
+                kind[prefix] = 2u8
+                count[prefix] = 0u32
+            } else if kind[prefix] == 2u8 {
+            } else {
+                fail ba_imaging.err("invalid code table entry")
+            }
+            count[prefix] += 1u32
+        } else if length != 0u64 {
+            let start_index = code << (EXRP_DECODE_BITS - length)
+            let repeat_count = 1u64 << (EXRP_DECODE_BITS - length)
+            let end_index = start_index + repeat_count
+            if end_index > EXRP_DECODING_TABLE_SIZE {
+                fail ba_imaging.err("invalid code table entry")
+            }
+            let j = start_index
+            while j < end_index {
+                kind[j] = 1u8
+                value[j] = code_index.to_u32()
+                length_arr[j] = length.to_u8()
+                j += 1u64
+            }
+        }
+        code_index += 1u64
+    }
+    let total: u64 = 0u64
+    let p: u64 = 0u64
+    while p < EXRP_DECODING_TABLE_SIZE {
+        if kind[p] == 2u8 {
+            value[p] = total.to_u32()
+            total = ba_imaging.checked_add_u64(total, count[p].to_u64())?
+        }
+        p += 1u64
+    }
+    let long_list = Vec.filled<u32>(total, 0u32)
+    let write_pos = Vec.filled(EXRP_DECODING_TABLE_SIZE, 0u32)
+    let lv = long_list.view_of_mut()
+    let code_index2 = min_code_index
+    while code_index2 <= max_code_index {
+        let encoded = encoding_table[code_index2]
+        let code = encoded >> 6u64
+        let length = encoded & 63u64
+        if length > EXRP_DECODE_BITS {
+            let prefix = code >> (length - EXRP_DECODE_BITS)
+            let dest = ba_imaging.checked_add_u64(value[prefix].to_u64(), write_pos[prefix].to_u64())?
+            lv[dest] = code_index2.to_u32()
+            write_pos[prefix] += 1u32
+        }
+        code_index2 += 1u64
+    }
+    exrp_DecTable { kind: kind, value: value, lengths: length_arr, count: count, long_list: long_list }
+}
+
+@overflow(wrap)
+priv fn exrp_read_code_into_vec(input: [u8], mut r: exrp_Reader, mut out: Vec<u16>, code: u32, run_length_code: u32, max_len: u64) fails { ba_imaging.Error } {
+    if code == run_length_code {
+        if r.code_bit_count < 8u64 {
+            exrp_read_byte(input, mut r)?
+        }
+        if r.code_bit_count < 8u64 {
+            fail ba_imaging.err("unexpected end of huffman data")
+        }
+        r.code_bit_count -= 8u64
+        let repetitions = (r.code_bits >> r.code_bit_count) & 255u64
+        if repetitions > max_len || out.len() > max_len - repetitions {
+            fail ba_imaging.err("decoded data are longer than expected")
+        }
+        if out.is_empty() {
+            fail ba_imaging.err("decoded data are shorter than expected")
+        }
+        let repeated = out[out.len() - 1u64]
+        let k: u64 = 0u64
+        while k < repetitions {
+            out.push(repeated)
+            k += 1u64
+        }
+    } else if out.len() < max_len {
+        if code > 65535u32 {
+            fail ba_imaging.err("invalid huffman symbol")
+        }
+        out.push(code.to_u16())
+    } else {
+        fail ba_imaging.err("decoded data are longer than expected")
+    }
+}
+
+@overflow(wrap)
+priv fn exrp_decode_with_tables(encoding_table: [u64], dec: exrp_DecTable, input: [u8], input_bit_count: u64, run_length_code: u32, expected_output_size: u64) -> Vec<u16> fails { ba_imaging.Error } {
+    let out = Vec.new<u16>()
+    let r = exrp_Reader { pos: 0u64, code_bits: 0u64, code_bit_count: 0u64 }
+    while r.pos < input.len() {
+        exrp_read_byte(input, mut r)?
+        while r.code_bit_count >= EXRP_DECODE_BITS {
+            let shift = r.code_bit_count - EXRP_DECODE_BITS
+            let code_index = (r.code_bits >> shift) & EXRP_DECODE_MASK
+            let kind = dec.kind[code_index]
+            if kind == 1u8 {
+                let code_len = dec.lengths[code_index].to_u64()
+                r.code_bit_count -= code_len
+                let sym = dec.value[code_index]
+                exrp_read_code_into_vec(input, mut r, mut out, sym, run_length_code, expected_output_size)?
+            } else if kind == 2u8 {
+                let list_start = dec.value[code_index].to_u64()
+                let list_count = dec.count[code_index].to_u64()
+                let found = false
+                let selected: u32 = 0u32
+                let k: u64 = 0u64
+                while k < list_count && !found {
+                    let long_symbol = dec.long_list[list_start + k]
+                    let encoded_long = encoding_table[long_symbol.to_u64()]
+                    let code_len = encoded_long & 63u64
+                    while r.code_bit_count < code_len && r.pos < input.len() {
+                        exrp_read_byte(input, mut r)?
+                    }
+                    if r.code_bit_count >= code_len {
+                        let shift2 = r.code_bit_count - code_len
+                        let mask2 = (1u64 << code_len) - 1u64
+                        let required = (r.code_bits >> shift2) & mask2
+                        if (encoded_long >> 6u64) == required {
+                            r.code_bit_count -= code_len
+                            selected = long_symbol
+                            found = true
+                        }
+                    }
+                    if !found {
+                        k += 1u64
+                    }
+                }
+                if !found {
+                    fail ba_imaging.err("invalid code")
+                }
+                exrp_read_code_into_vec(input, mut r, mut out, selected, run_length_code, expected_output_size)?
+            } else {
+                fail ba_imaging.err("invalid code")
+            }
+        }
+    }
+    let rem_mod = input_bit_count % 8u64
+    let count = (16u64 - rem_mod) % 8u64
+    r.code_bits = r.code_bits >> count
+    if r.code_bit_count < count {
+        fail ba_imaging.err("code")
+    }
+    r.code_bit_count -= count
+    while r.code_bit_count > 0u64 {
+        let shift3 = EXRP_DECODE_BITS - r.code_bit_count
+        let index = (r.code_bits << shift3) & EXRP_DECODE_MASK
+        if dec.kind[index] == 1u8 {
+            let short_len = dec.lengths[index].to_u64()
+            if short_len > r.code_bit_count {
+                fail ba_imaging.err("code")
+            }
+            r.code_bit_count -= short_len
+            let sym = dec.value[index]
+            exrp_read_code_into_vec(input, mut r, mut out, sym, run_length_code, expected_output_size)?
+        } else {
+            fail ba_imaging.err("invalid code")
+        }
+    }
+    if out.len() != expected_output_size {
+        fail ba_imaging.err("decoded data are shorter than expected")
+    }
+    out
+}
+
+// ---- Public Huffman API ----
+
+pub fn huf_compress(data: [u16]) -> Vec<u8> fails { ba_imaging.Error } {
+    if data.is_empty() {
+        return Vec.new<u8>()
+    }
+    let frequencies = Vec.filled(EXRP_ENCODING_TABLE_SIZE, 0u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let value = data[i].to_u64()
+        frequencies[value] += 1u64
+        i += 1u64
+    }
+    let bounds = exrp_build_encoding_table(mut frequencies)?
+    let min_code_index = bounds.0
+    let max_code_index = bounds.1
+    let body = Vec.new<u8>()
+    exrp_pack_encoding_table(frequencies.view_of(), min_code_index, max_code_index, mut body)
+    let data_start = body.len()
+    let bit_count = exrp_encode_with_frequencies(frequencies.view_of(), data, max_code_index, mut body)
+    let table_length = data_start
+    if table_length > 4294967295u64 || bit_count > 4294967295u64 {
+        fail ba_imaging.err("huffman compressed data too large")
+    }
+    if min_code_index > 4294967295u64 || max_code_index > 4294967295u64 {
+        fail ba_imaging.err("huffman code index too large")
+    }
+    let result = Vec.with_capacity<u8>(body.len() + 20u64)
+    ba_imaging.push_u32_le(mut result, min_code_index.to_u32())
+    ba_imaging.push_u32_le(mut result, max_code_index.to_u32())
+    ba_imaging.push_u32_le(mut result, table_length.to_u32())
+    ba_imaging.push_u32_le(mut result, bit_count.to_u32())
+    ba_imaging.push_u32_le(mut result, 0u32)
+    let j: u64 = 0u64
+    while j < body.len() {
+        result.push(body[j])
+        j += 1u64
+    }
+    result
+}
+
+pub fn huf_decompress(comp: [u8], expected_u16: u64) -> Vec<u16> fails { ba_imaging.Error } {
+    if comp.len() < 20u64 {
+        fail ba_imaging.err("unexpected end of huffman header")
+    }
+    let min_code_index = ba_imaging.read_u32_le(comp, 0u64).to_u64()
+    let max_code_index_32 = ba_imaging.read_u32_le(comp, 4u64)
+    let max_code_index = max_code_index_32.to_u64()
+    let _ = ba_imaging.read_u32_le(comp, 8u64)
+    let bit_count = ba_imaging.read_u32_le(comp, 12u64).to_u64()
+    let _ = ba_imaging.read_u32_le(comp, 16u64)
+    if min_code_index >= EXRP_ENCODING_TABLE_SIZE || max_code_index >= EXRP_ENCODING_TABLE_SIZE {
+        fail ba_imaging.err("unexpected end of code table data")
+    }
+    let remaining_after_header = comp.len() - 20u64
+    let bit_bytes_up = (bit_count + 7u64) / 8u64
+    if bit_bytes_up > remaining_after_header {
+        fail ba_imaging.err("decoded data are shorter than expected")
+    }
+    let r = exrp_Reader { pos: 20u64, code_bits: 0u64, code_bit_count: 0u64 }
+    let encoding_table = exrp_read_encoding_table(comp, mut r, min_code_index, max_code_index)?
+    let remaining_len = comp.len() - r.pos
+    let needed_bytes = (bit_count + 7u64) / 8u64
+    if needed_bytes > remaining_len {
+        fail ba_imaging.err("invalid number of bits")
+    }
+    let dec = exrp_build_decoding_table(encoding_table.view_of(), min_code_index, max_code_index)?
+    if bit_count > 2147483647u64 {
+        fail ba_imaging.err("invalid number of bits")
+    }
+    let input_slice = comp[r.pos..comp.len()]
+    exrp_decode_with_tables(encoding_table.view_of(), dec, input_slice, bit_count, max_code_index_32, expected_u16)?
+}
+
+// ---- Public PIZ API ----
+
+pub fn piz_compress(channels: [ChannelDesc], raw: [u8], width: u32, height: u32) -> Vec<u8> fails { ba_imaging.Error } {
+    if raw.is_empty() {
+        return Vec.new<u8>()
+    }
+    if (raw.len() % 2u64) != 0u64 {
+        fail ba_imaging.err("piz raw byte length must be even")
+    }
+    let expected_u16 = raw.len() / 2u64
+    let infos = Vec.with_capacity<exrp_ChanInfo>(channels.len())
+    let cursor: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < channels.len() {
+        let ch = channels[ci]
+        let xs = ch.x_sampling
+        let ys = ch.y_sampling
+        if xs == 0u32 || ys == 0u32 {
+            fail ba_imaging.err("invalid channel sampling")
+        }
+        let res_x = (width / xs).to_u64()
+        let res_y = (height / ys).to_u64()
+        let sample_bytes = SampleType.bytes(ch.sample_type)
+        if sample_bytes != 2u64 && sample_bytes != 4u64 {
+            fail ba_imaging.err("invalid channel sample type")
+        }
+        let spp = sample_bytes / 2u64
+        let area = ba_imaging.checked_mul_u64(res_x, res_y)?
+        let count = ba_imaging.checked_mul_u64(area, spp)?
+        let limit = ba_imaging.checked_add_u64(cursor, count)?
+        infos.push(exrp_ChanInfo {
+            start: cursor,
+            end: cursor,
+            limit: limit,
+            res_x: res_x,
+            res_y: res_y,
+            y_sampling: ys,
+            spp: spp
+        })
+        cursor = limit
+        ci += 1u64
+    }
+    if cursor != expected_u16 {
+        fail ba_imaging.err("piz channel layout does not match raw size")
+    }
+    let tmp = Vec.filled(expected_u16, 0u16)
+    let raw_off: u64 = 0u64
+    let y: u64 = 0u64
+    while y < height.to_u64() {
+        let c: u64 = 0u64
+        while c < infos.len() {
+            let ys = infos[c].y_sampling.to_u64()
+            if (y % ys) == 0u64 {
+                let line_u16 = ba_imaging.checked_mul_u64(infos[c].res_x, infos[c].spp)?
+                let start = infos[c].end
+                let next = ba_imaging.checked_add_u64(start, line_u16)?
+                if next > infos[c].limit {
+                    fail ba_imaging.err("piz channel scanline count mismatch")
+                }
+                let line_bytes = ba_imaging.checked_mul_u64(line_u16, 2u64)?
+                let raw_next = ba_imaging.checked_add_u64(raw_off, line_bytes)?
+                if raw_next > raw.len() {
+                    fail ba_imaging.err("piz raw data truncated")
+                }
+                let j: u64 = 0u64
+                while j < line_u16 {
+                    tmp[start + j] = ba_imaging.read_u16_le(raw, raw_off + j * 2u64)
+                    j += 1u64
+                }
+                raw_off = raw_next
+                infos[c].end = next
+            }
+            c += 1u64
+        }
+        y += 1u64
+    }
+    if raw_off != raw.len() {
+        fail ba_imaging.err("piz raw data not fully consumed")
+    }
+    let check_c: u64 = 0u64
+    while check_c < infos.len() {
+        if infos[check_c].end != infos[check_c].limit {
+            fail ba_imaging.err("piz channel scanline count mismatch")
+        }
+        check_c += 1u64
+    }
+    let bm = exrp_bitmap_from_data(tmp.view_of())
+    let fwd = exrp_forward_lookup_table_from_bitmap(bm.bitmap.view_of())
+    let max_value = fwd.max_value
+    let li: u64 = 0u64
+    while li < tmp.len() {
+        let v = tmp[li].to_u64()
+        tmp[li] = fwd.table[v]
+        li += 1u64
+    }
+    let out = Vec.with_capacity<u8>(raw.len() / 2u64)
+    ba_imaging.push_u16_le(mut out, bm.min_index.to_u16())
+    ba_imaging.push_u16_le(mut out, bm.max_index.to_u16())
+    if bm.min_index <= bm.max_index {
+        let k = bm.min_index
+        while k <= bm.max_index {
+            out.push(bm.bitmap[k])
+            k += 1u64
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < infos.len() {
+        let off: u64 = 0u64
+        while off < infos[wi].spp {
+            let base = infos[wi].start + off
+            let offset_y = infos[wi].res_x * infos[wi].spp
+            exrp_wavelet_encode(mut tmp, base, infos[wi].res_x, infos[wi].res_y, infos[wi].spp, offset_y, max_value)
+            off += 1u64
+        }
+        wi += 1u64
+    }
+    let huff = huf_compress(tmp.view_of())?
+    if huff.len() > 2147483647u64 {
+        fail ba_imaging.err("piz huffman data too large")
+    }
+    ba_imaging.push_i32_le(mut out, huff.len().to_i32())
+    let hi: u64 = 0u64
+    while hi < huff.len() {
+        out.push(huff[hi])
+        hi += 1u64
+    }
+    out
+}
+
+pub fn piz_decompress(channels: [ChannelDesc], comp: [u8], width: u32, height: u32, expected_len: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    if comp.is_empty() {
+        return Vec.new<u8>()
+    }
+    if comp.len() < 4u64 {
+        fail ba_imaging.err("piz header truncated")
+    }
+    let min_non_zero = ba_imaging.read_u16_le(comp, 0u64).to_u64()
+    let max_non_zero = ba_imaging.read_u16_le(comp, 2u64).to_u64()
+    if max_non_zero >= EXRP_BITMAP_SIZE || min_non_zero >= EXRP_BITMAP_SIZE {
+        fail ba_imaging.err("invalid piz compression data")
+    }
+    let bitmap = Vec.filled(EXRP_BITMAP_SIZE, 0u8)
+    let pos: u64 = 4u64
+    if min_non_zero <= max_non_zero {
+        let count = max_non_zero - min_non_zero + 1u64
+        let end_pos = ba_imaging.checked_add_u64(pos, count)?
+        if end_pos > comp.len() {
+            fail ba_imaging.err("piz bitmap truncated")
+        }
+        let i: u64 = 0u64
+        while i < count {
+            bitmap[min_non_zero + i] = comp[pos + i]
+            i += 1u64
+        }
+        pos = end_pos
+    }
+    let rev = exrp_reverse_lookup_table_from_bitmap(bitmap.view_of())
+    let max_value = rev.max_value
+    let length_end = ba_imaging.checked_add_u64(pos, 4u64)?
+    if length_end > comp.len() {
+        fail ba_imaging.err("piz huffman length truncated")
+    }
+    let _ = ba_imaging.read_i32_le(comp, pos)
+    pos = length_end
+    let expected_u16_count = expected_len / 2u64
+    let huff_input = comp[pos..comp.len()]
+    let tmp_u16_buffer = huf_decompress(huff_input, expected_u16_count)?
+    let infos = Vec.with_capacity<exrp_ChanInfo>(channels.len())
+    let cursor: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < channels.len() {
+        let ch = channels[ci]
+        let xs = ch.x_sampling
+        let ys = ch.y_sampling
+        if xs == 0u32 || ys == 0u32 {
+            fail ba_imaging.err("invalid channel sampling")
+        }
+        let res_x = (width / xs).to_u64()
+        let res_y = (height / ys).to_u64()
+        let sample_bytes = SampleType.bytes(ch.sample_type)
+        if sample_bytes != 2u64 && sample_bytes != 4u64 {
+            fail ba_imaging.err("invalid channel sample type")
+        }
+        let spp = sample_bytes / 2u64
+        let area = ba_imaging.checked_mul_u64(res_x, res_y)?
+        let count = ba_imaging.checked_mul_u64(area, spp)?
+        let limit = ba_imaging.checked_add_u64(cursor, count)?
+        infos.push(exrp_ChanInfo {
+            start: cursor,
+            end: cursor,
+            limit: limit,
+            res_x: res_x,
+            res_y: res_y,
+            y_sampling: ys,
+            spp: spp
+        })
+        cursor = limit
+        ci += 1u64
+    }
+    if cursor != expected_u16_count || tmp_u16_buffer.len() != expected_u16_count {
+        fail ba_imaging.err("piz channel layout does not match expected size")
+    }
+    let wi: u64 = 0u64
+    while wi < infos.len() {
+        let off: u64 = 0u64
+        while off < infos[wi].spp {
+            let base = infos[wi].start + off
+            let offset_y = infos[wi].res_x * infos[wi].spp
+            exrp_wavelet_decode(mut tmp_u16_buffer, base, infos[wi].res_x, infos[wi].res_y, infos[wi].spp, offset_y, max_value)
+            off += 1u64
+        }
+        wi += 1u64
+    }
+    exrp_apply_lookup_table(mut tmp_u16_buffer, rev.table.view_of())
+    let out = Vec.with_capacity<u8>(expected_len)
+    let y: u64 = 0u64
+    while y < height.to_u64() {
+        let c: u64 = 0u64
+        while c < infos.len() {
+            let ys = infos[c].y_sampling.to_u64()
+            if (y % ys) == 0u64 {
+                let line_u16 = ba_imaging.checked_mul_u64(infos[c].res_x, infos[c].spp)?
+                let start = infos[c].end
+                let next = ba_imaging.checked_add_u64(start, line_u16)?
+                if next > infos[c].limit || next > tmp_u16_buffer.len() {
+                    fail ba_imaging.err("piz channel scanline count mismatch")
+                }
+                let j: u64 = 0u64
+                while j < line_u16 {
+                    ba_imaging.push_u16_le(mut out, tmp_u16_buffer[start + j])
+                    j += 1u64
+                }
+                infos[c].end = next
+            }
+            c += 1u64
+        }
+        y += 1u64
+    }
+    let check_c: u64 = 0u64
+    while check_c < infos.len() {
+        if infos[check_c].end != infos[check_c].limit {
+            fail ba_imaging.err("piz channel scanline count mismatch")
+        }
+        check_c += 1u64
+    }
+    if out.len() != expected_len {
+        fail ba_imaging.err("piz decompressed size mismatch")
+    }
+    out
+}

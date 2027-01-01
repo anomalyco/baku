@@ -1,0 +1,4322 @@
+/// Wave 3 integration ports: strongly-typed, pure-Blood service contracts over the core
+/// foundation (ba_core.Error, ba_blend, ba_scene_graph, math, graphics.gpu).
+/// Optional Wave 3 packages (ba-anim, ba-shape, ba-imaging, ba-gpu, ba-geonodes-gpu, and the
+/// pure-Blood solver packages) provide layers for these services without any Rust FFI.
+namespace ba_core.ports
+
+// ---------------------------------------------------------------------------
+// Shared plain-data descriptors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct FrameTime {
+    pub frame: i32
+    pub subframe: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameSpan {
+    pub start: i32
+    pub end: i32
+    pub step: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum LeaseStatus {
+    Pending
+    Ready
+    Released
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum LeaseBacking {
+    VulkanOpaqueFd { fd: i32, size: u64, memory_type_index: u32, allocation_size: u64 }
+    MetalSharedBuffer { address: u64, length: u64, shared_event_ptr: u64, signal_value: u64 }
+    MetalSharedEvent { shared_event_ptr: u64, signal_value: u64 }
+    DmaBuf { fd: i32, offset: u64, stride: u32, modifier: u64 }
+    DxgiSharedHandle { handle: u64, size: u64 }
+    HostMemory { address: u64, length: u64 }
+}
+
+/// Cross-backend GPU buffer lease descriptor used by cycles_live ExternalLease streaming.
+/// Vulkan exports/imports OPAQUE_FD allocations; Metal exports shared-memory buffers paired with
+/// an MTLSharedEvent and signal value so no disk bounce is ever required.
+@derive(Eq, Show)
+pub struct ExternalLease {
+    pub lease_id: u64
+    pub generation: u64
+    pub byte_len: u64
+    pub element_count: u64
+    pub element_stride: u32
+    pub usage_flags: u32
+    pub backing: LeaseBacking
+    pub event_value: u64
+    pub status: LeaseStatus
+}
+
+pub fn ExternalLease.is_zero_copy(lease: ExternalLease) -> bool {
+    match lease.backing {
+        .VulkanOpaqueFd { .. } => true
+        .MetalSharedBuffer { .. } => true
+        .MetalSharedEvent { .. } => true
+        .DmaBuf { .. } => true
+        .DxgiSharedHandle { .. } => true
+        .HostMemory { .. } => false
+    }
+}
+
+pub fn ExternalLease.is_vulkan_opaque_fd(lease: ExternalLease) -> bool {
+    match lease.backing {
+        .VulkanOpaqueFd { .. } => true
+        _ => false
+    }
+}
+
+pub fn ExternalLease.is_metal_shared(lease: ExternalLease) -> bool {
+    match lease.backing {
+        .MetalSharedBuffer { .. } => true
+        .MetalSharedEvent { .. } => true
+        _ => false
+    }
+}
+
+pub fn ExternalLease.validate(lease: ExternalLease) -> Result<(), ba_core.Error> {
+    if lease.lease_id == 0u64 {
+        return .Err(ba_core.err("external lease id must be non-zero"))
+    }
+    if lease.byte_len == 0u64 {
+        return .Err(ba_core.err("external lease byte_len must be non-zero"))
+    }
+    if lease.element_stride > 0u32 && lease.element_count > 0u64 {
+        let stride = lease.element_stride.to_u64()
+        match ba_core.checked_mul_u64(lease.element_count, stride) {
+            .Some(needed) => {
+                if needed > lease.byte_len {
+                    return .Err(ba_core.err("external lease element range exceeds byte_len"))
+                }
+            }
+            .None => return .Err(ba_core.err("external lease element range overflows"))
+        }
+    }
+    match lease.backing {
+        .VulkanOpaqueFd { fd, size, allocation_size, .. } => {
+            if fd < 0i32 {
+                return .Err(ba_core.err("vulkan opaque fd lease requires a valid fd"))
+            }
+            if size < lease.byte_len || allocation_size < lease.byte_len {
+                return .Err(ba_core.err("vulkan opaque fd lease allocation smaller than byte_len"))
+            }
+            .Ok(())
+        }
+        .MetalSharedBuffer { address, length, shared_event_ptr, .. } => {
+            if address == 0u64 || length < lease.byte_len {
+                return .Err(ba_core.err("metal shared buffer lease range is invalid"))
+            }
+            if shared_event_ptr == 0u64 {
+                return .Err(ba_core.err("metal shared buffer lease requires an MTLSharedEvent pointer"))
+            }
+            .Ok(())
+        }
+        .MetalSharedEvent { shared_event_ptr, .. } => {
+            if shared_event_ptr == 0u64 {
+                return .Err(ba_core.err("metal shared event lease requires an MTLSharedEvent pointer"))
+            }
+            .Ok(())
+        }
+        .DmaBuf { fd, stride, .. } => {
+            if fd < 0i32 || stride == 0u32 {
+                return .Err(ba_core.err("dma-buf lease requires a valid fd and stride"))
+            }
+            .Ok(())
+        }
+        .DxgiSharedHandle { handle, size } => {
+            if handle == 0u64 || size < lease.byte_len {
+                return .Err(ba_core.err("dxgi shared handle lease range is invalid"))
+            }
+            .Ok(())
+        }
+        .HostMemory { address, length } => {
+            if address == 0u64 || length < lease.byte_len {
+                return .Err(ba_core.err("host memory lease range is invalid"))
+            }
+            .Ok(())
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MeshIndexFormat {
+    U16
+    U32
+}
+
+/// Zero-copy solver surface mesh lease. Positions, indices, and optional attributes live directly
+/// in GPU memory described by ExternalLease descriptors for cycles_live streaming.
+pub struct SolverMeshLease {
+    pub lease_id: u64
+    pub generation: u64
+    pub frame: i32
+    pub subframe: f32
+    pub solver_kind: SolverKind
+    pub vertex_count: u64
+    pub index_count: u64
+    pub vertex_stride: u32
+    pub index_format: MeshIndexFormat
+    pub bind_group_slot: u32
+    pub positions: ExternalLease
+    pub indices: ExternalLease
+    pub attributes: Option<ExternalLease>
+    pub status: LeaseStatus
+}
+
+pub fn SolverMeshLease.index_size(lease: SolverMeshLease) -> u64 {
+    match lease.index_format {
+        .U16 => 2u64
+        .U32 => 4u64
+    }
+}
+
+pub fn SolverMeshLease.validate(lease: SolverMeshLease) -> Result<(), ba_core.Error> {
+    if lease.lease_id == 0u64 {
+        return .Err(ba_core.err("solver mesh lease id must be non-zero"))
+    }
+    if lease.vertex_count == 0u64 || lease.vertex_stride == 0u32 {
+        return .Err(ba_core.err("solver mesh lease requires non-zero vertices and stride"))
+    }
+    let pos_bytes = match ba_core.checked_mul_u64(lease.vertex_count, lease.vertex_stride.to_u64()) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("solver mesh vertex byte range overflows"))
+    }
+    if lease.positions.byte_len < pos_bytes {
+        return .Err(ba_core.err("solver mesh position lease is smaller than vertex range"))
+    }
+    let idx_bytes = match ba_core.checked_mul_u64(lease.index_count, lease.index_size()) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("solver mesh index byte range overflows"))
+    }
+    if lease.indices.byte_len < idx_bytes {
+        return .Err(ba_core.err("solver mesh index lease is smaller than index range"))
+    }
+    match lease.attributes.view_of() {
+        .Some(attr) => {
+            if attr.byte_len < pos_bytes {
+                return .Err(ba_core.err("solver mesh attribute lease is smaller than vertex range"))
+            }
+            .Ok(())
+        }
+        .None => .Ok(())
+    }
+}
+
+/// Plain triangle mesh passed across port boundaries.
+pub struct ShapeMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub indices: Vec<u32>
+}
+
+pub fn ShapeMesh.vertex_count(mesh: ShapeMesh) -> u64 {
+    mesh.positions.len()
+}
+
+pub fn ShapeMesh.triangle_count(mesh: ShapeMesh) -> u64 {
+    mesh.indices.len() / 3u64
+}
+
+pub fn ShapeMesh.validate(mesh: ShapeMesh) -> Result<(), ba_core.Error> {
+    if (mesh.indices.len() % 3u64) != 0u64 {
+        return .Err(ba_core.err("mesh index count must be a multiple of three"))
+    }
+    if !mesh.normals.is_empty() && mesh.normals.len() != mesh.positions.len() {
+        return .Err(ba_core.err("mesh normals count must match vertex count"))
+    }
+    if !mesh.uvs.is_empty() && mesh.uvs.len() != mesh.positions.len() {
+        return .Err(ba_core.err("mesh uv count must match vertex count"))
+    }
+    let n = mesh.positions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p = mesh.positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(ba_core.err("mesh vertex coordinate is not finite at index ${i}"))
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < mesh.indices.len() {
+        let idx = mesh.indices[k].to_u64()
+        if idx >= n {
+            return .Err(ba_core.err("mesh index ${idx} out of range for ${n} vertices"))
+        }
+        k += 1u64
+    }
+    .Ok(())
+}
+
+pub fn ShapeMesh.bounds(mesh: ShapeMesh) -> Option<(math.Vec3, math.Vec3)> {
+    if mesh.positions.is_empty() {
+        return .None
+    }
+    let p0 = mesh.positions[0]
+    let min_v = math.Vec3.new(p0[0], p0[1], p0[2])
+    let max_v = math.Vec3.new(p0[0], p0[1], p0[2])
+    let i: u64 = 1u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        min_v.x = std.f32.min(min_v.x, p[0])
+        min_v.y = std.f32.min(min_v.y, p[1])
+        min_v.z = std.f32.min(min_v.z, p[2])
+        max_v.x = std.f32.max(max_v.x, p[0])
+        max_v.y = std.f32.max(max_v.y, p[1])
+        max_v.z = std.f32.max(max_v.z, p[2])
+        i += 1u64
+    }
+    .Some((min_v, max_v))
+}
+
+pub fn ShapeMesh.recompute_normals(mut mesh: ShapeMesh) {
+    let n = mesh.positions.len()
+    let acc = Vec.filled<math.Vec3>(n, math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    let t: u64 = 0u64
+    while t + 2u64 < mesh.indices.len() {
+        let ia = mesh.indices[t].to_u64()
+        let ib = mesh.indices[t + 1u64].to_u64()
+        let ic = mesh.indices[t + 2u64].to_u64()
+        let pa = mesh.positions[ia]
+        let pb = mesh.positions[ib]
+        let pc = mesh.positions[ic]
+        let a = math.Vec3.new(pa[0], pa[1], pa[2])
+        let b = math.Vec3.new(pb[0], pb[1], pb[2])
+        let c = math.Vec3.new(pc[0], pc[1], pc[2])
+        let face_n = b.sub(a).cross(c.sub(a))
+        let na = acc[ia].add(face_n)
+        let nb = acc[ib].add(face_n)
+        let nc = acc[ic].add(face_n)
+        let _ = std.Vec.set(mut acc, ia, na) ?? ()
+        let _ = std.Vec.set(mut acc, ib, nb) ?? ()
+        let _ = std.Vec.set(mut acc, ic, nc) ?? ()
+        t += 3u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let nv = acc[i].normalize_or_zero()
+        out.push([nv.x, nv.y, nv.z])
+        i += 1u64
+    }
+    mesh.normals = out
+}
+
+priv fn ports_shape_from_csg(mesh: ba_core.csg.Mesh) -> ShapeMesh {
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i: u64 = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        positions.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+        i += 1u64
+    }
+    let indices = Vec.with_capacity<u32>(mesh.triangles.len() * 3u64)
+    let t: u64 = 0u64
+    while t < mesh.triangles.len() {
+        let tri = mesh.triangles[t]
+        indices.push(tri[0])
+        indices.push(tri[1])
+        indices.push(tri[2])
+        t += 1u64
+    }
+    let out = ShapeMesh {
+        positions
+        normals: Vec.new<[f32; 3]>()
+        uvs: Vec.new<[f32; 2]>()
+        indices
+    }
+    out.recompute_normals()
+    out
+}
+
+priv fn ports_shape_to_csg(mesh: ShapeMesh) -> Result<ba_core.csg.Mesh, ba_core.Error> {
+    mesh.validate()?
+    let tris = Vec.with_capacity<[u32; 3]>(mesh.indices.len() / 3u64)
+    let t: u64 = 0u64
+    while t + 2u64 < mesh.indices.len() {
+        tris.push([mesh.indices[t], mesh.indices[t + 1u64], mesh.indices[t + 2u64]])
+        t += 3u64
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i: u64 = 0u64
+    while i < mesh.positions.len() {
+        positions.push(mesh.positions[i])
+        i += 1u64
+    }
+    .Ok(ba_core.csg.Mesh.from_f32(positions.view_of(), tris.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// AnimPort: action/NLA evaluation, drivers, rig/IK/retarget/bmot/weight transfer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ActionChannelKind {
+    Location
+    Rotation
+    Scale
+    CustomProperty
+}
+
+@derive(Copy, Eq, Show)
+pub enum InterpMode {
+    Constant
+    Linear
+    Bezier
+    Cubic
+}
+
+@derive(Copy, Eq, Show)
+pub enum NlaBlendMode {
+    Replace
+    Add
+    Multiply
+}
+
+@derive(Copy, Eq, Show)
+pub enum IkSolverKind {
+    Fabrik
+    Ccd
+    Analytic
+}
+
+@derive(Copy)
+pub struct Keyframe {
+    pub frame: i32
+    pub value: [f32; 4]
+    pub interp: InterpMode
+}
+
+pub struct ActionChannel {
+    pub bone_id: u32
+    pub path: str
+    pub kind: ActionChannelKind
+    pub keys: Vec<Keyframe>
+    pub cyclic: bool
+}
+
+@derive(Copy)
+pub struct ChannelSample {
+    pub bone_id: u32
+    pub kind: ActionChannelKind
+    pub value: [f32; 4]
+}
+
+pub struct ActionEvalDesc {
+    pub action_id: [u8; 16]
+    pub frame: i32
+    pub subframe: f32
+    pub blend_weight: f32
+    pub channels: Vec<ActionChannel>
+}
+
+pub struct ActionEvalResult {
+    pub action_id: [u8; 16]
+    pub samples: Vec<ChannelSample>
+    pub revision: u64
+    pub evaluated_frame: f32
+}
+
+pub struct NlaStrip {
+    pub name: str
+    pub start_frame: i32
+    pub end_frame: i32
+    pub action_start_frame: i32
+    pub repeat: f32
+    pub influence: f32
+    pub blend: NlaBlendMode
+    pub enabled: bool
+}
+
+pub struct NlaEvalDesc {
+    pub action_id: [u8; 16]
+    pub frame: i32
+    pub subframe: f32
+    pub strips: Vec<NlaStrip>
+    pub channels: Vec<ActionChannel>
+}
+
+pub struct NlaEvalResult {
+    pub samples: Vec<ChannelSample>
+    pub active_strips: u32
+    pub evaluated_frame: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriverOpKind {
+    Add
+    Subtract
+    Multiply
+    Divide
+    Minimum
+    Maximum
+    Power
+    Clamp
+    Sine
+    Cosine
+    Negate
+    Absolute
+}
+
+pub struct DriverVar {
+    pub name: str
+    pub value: f32
+}
+
+pub struct DriverOp {
+    pub target: str
+    pub kind: DriverOpKind
+    pub a: str
+    pub b: str
+    pub low: f32
+    pub high: f32
+}
+
+pub struct DriverEvalDesc {
+    pub target_id: u32
+    pub frame: i32
+    pub variables: Vec<DriverVar>
+    pub operations: Vec<DriverOp>
+}
+
+pub struct DriverValue {
+    pub name: str
+    pub value: f32
+}
+
+pub struct DriverEvalResult {
+    pub target_id: u32
+    pub values: Vec<DriverValue>
+}
+
+@derive(Copy)
+pub struct IkLink {
+    pub bone_id: u32
+    pub length: f32
+}
+
+@derive(Copy)
+pub struct BonePose {
+    pub bone_id: u32
+    pub translation: math.Vec3
+    pub rotation: math.Quat
+    pub scale: math.Vec3
+}
+
+pub struct RigPose {
+    pub bones: Vec<BonePose>
+    pub root_motion: math.Vec3
+}
+
+pub struct RigIkDesc {
+    pub root: math.Vec3
+    pub links: Vec<IkLink>
+    pub target: math.Vec3
+    pub solver: IkSolverKind
+    pub iterations: u32
+    pub tolerance: f32
+}
+
+pub struct FullBodyIkDesc {
+    pub chains: Vec<RigIkDesc>
+    pub root_motion: math.Vec3
+    pub iterations: u32
+    pub tolerance: f32
+}
+
+pub struct RetargetMap {
+    pub source_bone: u32
+    pub target_bone: u32
+    pub weight: f32
+}
+
+pub struct RetargetDesc {
+    pub source_pose: RigPose
+    pub source_rest: RigPose
+    pub target_rest: RigPose
+    pub mapping: Vec<RetargetMap>
+}
+
+pub struct BmotMarker {
+    pub frame: i32
+    pub name: str
+}
+
+pub struct BmotTrack {
+    pub bone_id: u32
+    pub kind: ActionChannelKind
+    pub keys: Vec<Keyframe>
+}
+
+pub struct BmotAnimation {
+    pub frame_rate: f32
+    pub frame_start: i32
+    pub frame_end: i32
+    pub tracks: Vec<BmotTrack>
+    pub markers: Vec<BmotMarker>
+}
+
+pub struct WeightTransferDesc {
+    pub source_positions: Vec<[f32; 3]>
+    pub source_normals: Vec<[f32; 3]>
+    pub source_indices: Vec<u32>
+    pub source_bone_ids: Vec<u32>
+    pub source_bone_weights: Vec<f32>
+    pub source_influences_per_vertex: u32
+    pub target_positions: Vec<[f32; 3]>
+    pub target_normals: Vec<[f32; 3]>
+    pub target_indices: Vec<u32>
+    pub max_influences: u32
+}
+
+pub struct WeightTransferResult {
+    pub bone_ids: Vec<u32>
+    pub weights: Vec<f32>
+    pub influences_per_vertex: u32
+    pub target_vertex_count: u64
+}
+
+pub service AnimPort default AnimPort.Builtin {
+    fn eval_action(snapshot: ba_scene_graph.Snapshot, desc: ActionEvalDesc) -> Result<ActionEvalResult, ba_core.Error>
+    fn eval_nla(snapshot: ba_scene_graph.Snapshot, desc: NlaEvalDesc) -> Result<NlaEvalResult, ba_core.Error>
+    fn eval_driver(snapshot: ba_scene_graph.Snapshot, desc: DriverEvalDesc) -> Result<DriverEvalResult, ba_core.Error>
+    fn solve_rig_ik(desc: RigIkDesc) -> Result<RigPose, ba_core.Error>
+    fn solve_fullbody_ik(desc: FullBodyIkDesc) -> Result<RigPose, ba_core.Error>
+    fn retarget_pose(desc: RetargetDesc) -> Result<RigPose, ba_core.Error>
+    fn bmot_encode(anim: BmotAnimation) -> Result<Vec<u8>, ba_core.Error>
+    fn bmot_decode(bytes: [u8]) -> Result<BmotAnimation, ba_core.Error>
+    fn transfer_weights(desc: WeightTransferDesc) -> Result<WeightTransferResult, ba_core.Error>
+    fn sample_rig_pose(snapshot: ba_scene_graph.Snapshot, rig_id: [u8; 16], frame: i32, subframe: f32) -> Result<RigPose, ba_core.Error>
+}
+
+priv fn ports_lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t
+    ]
+}
+
+priv fn ports_catmull_component(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5f32 * (2.0f32 * p1 + (0.0f32 - p0 + p2) * t + (2.0f32 * p0 - 5.0f32 * p1 + 4.0f32 * p2 - p3) * t2 + (0.0f32 - p0 + 3.0f32 * p1 - 3.0f32 * p2 + p3) * t3)
+}
+
+priv fn ports_sample_channel(channel: ActionChannel, time_in: f32) -> [f32; 4] {
+    let keys = channel.keys.clone()
+    let n = keys.len()
+    if n == 0u64 {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let first = keys[0].frame.to_f32()
+    let last = keys[n - 1u64].frame.to_f32()
+    let time = time_in
+    if channel.cyclic && last > first {
+        let span = last - first
+        let rel = std.f32.rem_euclid(time - first, span)
+        time = first + rel
+    }
+    if time <= first {
+        return keys[0].value
+    }
+    if time >= last {
+        return keys[n - 1u64].value
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        let f0 = k0.frame.to_f32()
+        let f1 = k1.frame.to_f32()
+        if time >= f0 && time <= f1 {
+            let span = f1 - f0
+            let u = if span > 0.0f32 { (time - f0) / span } else { 0.0f32 }
+            match k0.interp {
+                .Constant => return k0.value
+                .Linear => return ports_lerp4(k0.value, k1.value, u)
+                .Bezier => {
+                    let s = u * u * (3.0f32 - 2.0f32 * u)
+                    return ports_lerp4(k0.value, k1.value, s)
+                }
+                .Cubic => {
+                    let prev = if i > 0u64 { keys[i - 1u64].value } else { k0.value }
+                    let next = if i + 2u64 < n { keys[i + 2u64].value } else { k1.value }
+                    return [
+                        ports_catmull_component(prev[0], k0.value[0], k1.value[0], next[0], u),
+                        ports_catmull_component(prev[1], k0.value[1], k1.value[1], next[1], u),
+                        ports_catmull_component(prev[2], k0.value[2], k1.value[2], next[2], u),
+                        ports_catmull_component(prev[3], k0.value[3], k1.value[3], next[3], u)
+                    ]
+                }
+            }
+        }
+        i += 1u64
+    }
+    keys[n - 1u64].value
+}
+
+priv fn ports_apply_channel_weight(kind: ActionChannelKind, value: [f32; 4], weight: f32) -> [f32; 4] {
+    match kind {
+        .Rotation => {
+            let q = math.Quat.from_xyzw(value[0], value[1], value[2], value[3])
+            let identity = math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+            let w = std.f32.clamp(weight, 0.0f32, 1.0f32)
+            let blended = identity.slerp(q, w)
+            [blended.x, blended.y, blended.z, blended.w]
+        }
+        _ => [value[0] * weight, value[1] * weight, value[2] * weight, value[3] * weight]
+    }
+}
+
+priv fn ports_driver_lookup(values: [DriverValue], name: str) -> Option<f32> {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i].name == name {
+            return .Some(values[i].value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ports_channel_kind_code(kind: ActionChannelKind) -> u8 {
+    match kind {
+        .Location => 0u8
+        .Rotation => 1u8
+        .Scale => 2u8
+        .CustomProperty => 3u8
+    }
+}
+
+priv fn ports_channel_kind_from_code(code: u8) -> Option<ActionChannelKind> {
+    match code {
+        0u8 => .Some(.Location)
+        1u8 => .Some(.Rotation)
+        2u8 => .Some(.Scale)
+        3u8 => .Some(.CustomProperty)
+        _ => .None
+    }
+}
+
+priv fn ports_interp_code(mode: InterpMode) -> u8 {
+    match mode {
+        .Constant => 0u8
+        .Linear => 1u8
+        .Bezier => 2u8
+        .Cubic => 3u8
+    }
+}
+
+priv fn ports_interp_from_code(code: u8) -> Option<InterpMode> {
+    match code {
+        0u8 => .Some(.Constant)
+        1u8 => .Some(.Linear)
+        2u8 => .Some(.Bezier)
+        3u8 => .Some(.Cubic)
+        _ => .None
+    }
+}
+
+priv fn ports_bmot_u8(bs: [u8], at: u64) -> Result<u8, ba_core.Error> {
+    if at >= bs.len() {
+        return .Err(ba_core.err("truncated bmot: byte at ${at}"))
+    }
+    .Ok(bs[at])
+}
+
+priv fn ports_bmot_u16(bs: [u8], at: u64) -> Result<u16, ba_core.Error> {
+    match ba_core.try_load_u16_le(bs, at) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("truncated bmot: u16 at ${at}"))
+    }
+}
+
+priv fn ports_bmot_u32(bs: [u8], at: u64) -> Result<u32, ba_core.Error> {
+    match ba_core.try_load_u32_le(bs, at) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("truncated bmot: u32 at ${at}"))
+    }
+}
+
+priv fn ports_bmot_i32(bs: [u8], at: u64) -> Result<i32, ba_core.Error> {
+    match ba_core.try_load_i32_le(bs, at) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("truncated bmot: i32 at ${at}"))
+    }
+}
+
+priv fn ports_bmot_f32(bs: [u8], at: u64) -> Result<f32, ba_core.Error> {
+    match ba_core.try_load_f32_le(bs, at) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("truncated bmot: f32 at ${at}"))
+    }
+}
+
+priv fn ports_fabrik(desc: RigIkDesc) -> Result<RigPose, ba_core.Error> {
+    let n = desc.links.len()
+    if n == 0u64 {
+        return .Err(ba_core.err("IK chain requires at least one link"))
+    }
+    let pts = Vec.with_capacity<math.Vec3>(n + 1u64)
+    pts.push(desc.root)
+    let i: u64 = 0u64
+    let total: f32 = 0.0f32
+    while i < n {
+        let len = desc.links[i].length
+        if !std.f32.is_finite(len) || len <= 0.0f32 {
+            return .Err(ba_core.err("IK link length must be positive and finite at ${i}"))
+        }
+        total += len
+        let prev = pts[i]
+        pts.push(prev.add(math.Vec3.new(0.0f32, 0.0f32, len)))
+        i += 1u64
+    }
+    let root = desc.root
+    let target = desc.target
+    let reach = target.distance(root)
+    if reach >= total {
+        let dir = target.sub(root).normalize_or_zero()
+        let p: u64 = 0u64
+        let _ = std.Vec.set(mut pts, 0u64, root) ?? ()
+        let acc: f32 = 0.0f32
+        while p < n {
+            acc += desc.links[p].length
+            let next = if dir.length_sq() > 0.0f32 { root.add(dir.scale(acc)) } else { pts[p + 1u64] }
+            let _ = std.Vec.set(mut pts, p + 1u64, next) ?? ()
+            p += 1u64
+        }
+    } else {
+        let max_iter = if desc.iterations == 0u32 { n } else { desc.iterations.to_u64() }
+        let tolerance = std.f32.max(desc.tolerance, 0.0f32)
+        let iter: u64 = 0u64
+        while iter < max_iter {
+            let _ = std.Vec.set(mut pts, n, target) ?? ()
+            let back = n
+            while back > 0u64 {
+                let idx = back - 1u64
+                let dir = pts[idx].sub(pts[back]).normalize_or_zero()
+                let np = pts[back].add(dir.scale(desc.links[idx].length))
+                let _ = std.Vec.set(mut pts, idx, np) ?? ()
+                back -= 1u64
+            }
+            let _ = std.Vec.set(mut pts, 0u64, root) ?? ()
+            let fwd: u64 = 0u64
+            while fwd < n {
+                let dir = pts[fwd + 1u64].sub(pts[fwd]).normalize_or_zero()
+                let np = pts[fwd].add(dir.scale(desc.links[fwd].length))
+                let _ = std.Vec.set(mut pts, fwd + 1u64, np) ?? ()
+                fwd += 1u64
+            }
+            if pts[n].distance(target) <= tolerance {
+                break
+            }
+            iter += 1u64
+        }
+    }
+    let bones = Vec.with_capacity<BonePose>(n)
+    let b: u64 = 0u64
+    let rest_dir = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    while b < n {
+        let dir = pts[b + 1u64].sub(pts[b])
+        let rot = if dir.length_sq() > 0.0f32 {
+            math.Quat.from_rotation_arc(rest_dir, dir.normalize_or_zero())
+        } else {
+            math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        }
+        bones.push(BonePose {
+            bone_id: desc.links[b].bone_id
+            translation: pts[b]
+            rotation: rot
+            scale: math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+        })
+        b += 1u64
+    }
+    .Ok(RigPose { bones, root_motion: math.Vec3.new(0.0f32, 0.0f32, 0.0f32) })
+}
+
+layer AnimPort.Builtin: AnimPort {
+    fn eval_action(snapshot: ba_scene_graph.Snapshot, desc: ActionEvalDesc) -> Result<ActionEvalResult, ba_core.Error> {
+        let t = desc.frame.to_f32() + desc.subframe
+        let samples = Vec.with_capacity<ChannelSample>(desc.channels.len())
+        let i: u64 = 0u64
+        while i < desc.channels.len() {
+            let ch = desc.channels[i]
+            let raw = ports_sample_channel(ch, t)
+            let weighted = ports_apply_channel_weight(ch.kind, raw, desc.blend_weight)
+            samples.push(ChannelSample { bone_id: ch.bone_id, kind: ch.kind, value: weighted })
+            i += 1u64
+        }
+        .Ok(ActionEvalResult {
+            action_id: desc.action_id
+            samples
+            revision: snapshot.revision()
+            evaluated_frame: t
+        })
+    }
+
+    fn eval_nla(snapshot: ba_scene_graph.Snapshot, desc: NlaEvalDesc) -> Result<NlaEvalResult, ba_core.Error> {
+        let _revision = snapshot.revision()
+        let frame = desc.frame.to_f32() + desc.subframe
+        let active = 0u32
+        let s: u64 = 0u64
+        while s < desc.strips.len() {
+            let strip = desc.strips[s]
+            if strip.enabled && frame >= strip.start_frame.to_f32() && frame <= strip.end_frame.to_f32() {
+                active += 1u32
+            }
+            s += 1u64
+        }
+        let samples = Vec.with_capacity<ChannelSample>(desc.channels.len())
+        let c: u64 = 0u64
+        while c < desc.channels.len() {
+            let ch = desc.channels[c]
+            let acc = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let started = false
+            let k: u64 = 0u64
+            while k < desc.strips.len() {
+                let strip = desc.strips[k]
+                if strip.enabled && frame >= strip.start_frame.to_f32() && frame <= strip.end_frame.to_f32() {
+                    let repeat = if strip.repeat > 0.0f32 { strip.repeat } else { 1.0f32 }
+                    let local = strip.action_start_frame.to_f32() + (frame - strip.start_frame.to_f32()) * repeat
+                    let val = ports_sample_channel(ch, local)
+                    let w = std.f32.clamp(strip.influence, 0.0f32, 1.0f32)
+                    if !started {
+                        match strip.blend {
+                            .Replace => {
+                                acc[0] = val[0] * w
+                                acc[1] = val[1] * w
+                                acc[2] = val[2] * w
+                                acc[3] = val[3] * w
+                            }
+                            .Add => {
+                                acc[0] = val[0] * w
+                                acc[1] = val[1] * w
+                                acc[2] = val[2] * w
+                                acc[3] = val[3] * w
+                            }
+                            .Multiply => {
+                                acc[0] = 1.0f32 + (val[0] - 1.0f32) * w
+                                acc[1] = 1.0f32 + (val[1] - 1.0f32) * w
+                                acc[2] = 1.0f32 + (val[2] - 1.0f32) * w
+                                acc[3] = 1.0f32 + (val[3] - 1.0f32) * w
+                            }
+                        }
+                        started = true
+                    } else {
+                        match strip.blend {
+                            .Replace => {
+                                acc[0] = acc[0] * (1.0f32 - w) + val[0] * w
+                                acc[1] = acc[1] * (1.0f32 - w) + val[1] * w
+                                acc[2] = acc[2] * (1.0f32 - w) + val[2] * w
+                                acc[3] = acc[3] * (1.0f32 - w) + val[3] * w
+                            }
+                            .Add => {
+                                acc[0] += val[0] * w
+                                acc[1] += val[1] * w
+                                acc[2] += val[2] * w
+                                acc[3] += val[3] * w
+                            }
+                            .Multiply => {
+                                acc[0] *= 1.0f32 + (val[0] - 1.0f32) * w
+                                acc[1] *= 1.0f32 + (val[1] - 1.0f32) * w
+                                acc[2] *= 1.0f32 + (val[2] - 1.0f32) * w
+                                acc[3] *= 1.0f32 + (val[3] - 1.0f32) * w
+                            }
+                        }
+                    }
+                }
+                k += 1u64
+            }
+            if started {
+                samples.push(ChannelSample { bone_id: ch.bone_id, kind: ch.kind, value: acc })
+            }
+            c += 1u64
+        }
+        .Ok(NlaEvalResult { samples, active_strips: active, evaluated_frame: frame })
+    }
+
+    fn eval_driver(snapshot: ba_scene_graph.Snapshot, desc: DriverEvalDesc) -> Result<DriverEvalResult, ba_core.Error> {
+        let _revision = snapshot.revision()
+        let values = Vec.with_capacity<DriverValue>(desc.variables.len() + desc.operations.len())
+        let v: u64 = 0u64
+        while v < desc.variables.len() {
+            let var = desc.variables[v]
+            values.push(DriverValue { name: var.name.clone(), value: var.value })
+            v += 1u64
+        }
+        let i: u64 = 0u64
+        while i < desc.operations.len() {
+            let op = desc.operations[i]
+            let av = match ports_driver_lookup(values.view_of(), op.a) {
+                .Some(x) => x
+                .None => return .Err(ba_core.err("driver variable not found: ${op.a}"))
+            }
+            let bv = match ports_driver_lookup(values.view_of(), op.b) {
+                .Some(x) => x
+                .None => return .Err(ba_core.err("driver variable not found: ${op.b}"))
+            }
+            let result = match op.kind {
+                .Add => av + bv
+                .Subtract => av - bv
+                .Multiply => av * bv
+                .Divide => {
+                    if bv == 0.0f32 {
+                        return .Err(ba_core.err("driver division by zero"))
+                    }
+                    av / bv
+                }
+                .Minimum => std.f32.min(av, bv)
+                .Maximum => std.f32.max(av, bv)
+                .Power => std.f32.pow(av, bv)
+                .Clamp => {
+                    if op.low > op.high {
+                        return .Err(ba_core.err("driver clamp low exceeds high"))
+                    }
+                    std.f32.clamp(av, op.low, op.high)
+                }
+                .Sine => std.f32.sin(av)
+                .Cosine => std.f32.cos(av)
+                .Negate => 0.0f32 - av
+                .Absolute => std.f32.abs(av)
+            }
+            values.push(DriverValue { name: op.target.clone(), value: result })
+            i += 1u64
+        }
+        .Ok(DriverEvalResult { target_id: desc.target_id, values })
+    }
+
+    fn solve_rig_ik(desc: RigIkDesc) -> Result<RigPose, ba_core.Error> {
+        ports_fabrik(desc)
+    }
+
+    fn solve_fullbody_ik(desc: FullBodyIkDesc) -> Result<RigPose, ba_core.Error> {
+        let bones = Vec.new<BonePose>()
+        let i: u64 = 0u64
+        while i < desc.chains.len() {
+            let chain = desc.chains[i]
+            let solved = ports_fabrik(chain)?
+            let b: u64 = 0u64
+            while b < solved.bones.len() {
+                bones.push(solved.bones[b])
+                b += 1u64
+            }
+            i += 1u64
+        }
+        .Ok(RigPose { bones, root_motion: desc.root_motion })
+    }
+
+    fn retarget_pose(desc: RetargetDesc) -> Result<RigPose, ba_core.Error> {
+        let out_bones = desc.target_rest.bones.clone()
+        let m: u64 = 0u64
+        while m < desc.mapping.len() {
+            let map = desc.mapping[m]
+            let src_idx = -1i64
+            let src_rest_idx = -1i64
+            let tgt_idx = -1i64
+            let i: u64 = 0u64
+            while i < desc.source_pose.bones.len() {
+                if desc.source_pose.bones[i].bone_id == map.source_bone {
+                    src_idx = i.to_i64()
+                }
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < desc.source_rest.bones.len() {
+                if desc.source_rest.bones[j].bone_id == map.source_bone {
+                    src_rest_idx = j.to_i64()
+                }
+                j += 1u64
+            }
+            let k: u64 = 0u64
+            while k < out_bones.len() {
+                if out_bones[k].bone_id == map.target_bone {
+                    tgt_idx = k.to_i64()
+                }
+                k += 1u64
+            }
+            if src_idx < 0i64 || src_rest_idx < 0i64 || tgt_idx < 0i64 {
+                return .Err(ba_core.err("retarget mapping references an unknown bone"))
+            }
+            let sp = desc.source_pose.bones[src_idx.to_u64()]
+            let sr = desc.source_rest.bones[src_rest_idx.to_u64()]
+            let tr = out_bones[tgt_idx.to_u64()]
+            let delta_rot = sp.rotation.mul(sr.rotation.conjugate())
+            let w = std.f32.clamp(map.weight, 0.0f32, 1.0f32)
+            let identity = math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+            let scaled_delta = identity.slerp(delta_rot, w)
+            let delta_pos = sp.translation.sub(sr.translation).scale(w)
+            let _ = std.Vec.set(mut out_bones, tgt_idx.to_u64(), BonePose {
+                bone_id: tr.bone_id
+                translation: tr.translation.add(delta_pos)
+                rotation: scaled_delta.mul(tr.rotation)
+                scale: tr.scale
+            }) ?? ()
+            m += 1u64
+        }
+        .Ok(RigPose { bones: out_bones, root_motion: desc.source_pose.root_motion })
+    }
+
+    fn bmot_encode(anim: BmotAnimation) -> Result<Vec<u8>, ba_core.Error> {
+        let out = Vec.with_capacity<u8>(64u64)
+        out.push_bytes(b"BAMOT001")
+        ba_core.push_f32_le(mut out, anim.frame_rate)
+        ba_core.push_i32_le(mut out, anim.frame_start)
+        ba_core.push_i32_le(mut out, anim.frame_end)
+        ba_core.push_u32_le(mut out, anim.tracks.len().to_u32())
+        ba_core.push_u32_le(mut out, anim.markers.len().to_u32())
+        let i: u64 = 0u64
+        while i < anim.tracks.len() {
+            let track = anim.tracks[i]
+            ba_core.push_u32_le(mut out, track.bone_id)
+            out.push(ports_channel_kind_code(track.kind))
+            ba_core.push_u32_le(mut out, track.keys.len().to_u32())
+            let k: u64 = 0u64
+            while k < track.keys.len() {
+                let key = track.keys[k]
+                ba_core.push_i32_le(mut out, key.frame)
+                out.push(ports_interp_code(key.interp))
+                ba_core.push_f32_le(mut out, key.value[0])
+                ba_core.push_f32_le(mut out, key.value[1])
+                ba_core.push_f32_le(mut out, key.value[2])
+                ba_core.push_f32_le(mut out, key.value[3])
+                k += 1u64
+            }
+            i += 1u64
+        }
+        let m: u64 = 0u64
+        while m < anim.markers.len() {
+            let marker = anim.markers[m]
+            ba_core.push_i32_le(mut out, marker.frame)
+            let byte_len = marker.name.len()
+            if byte_len > 65535u64 {
+                return .Err(ba_core.err("bmot marker name exceeds u16 length"))
+            }
+            ba_core.push_u16_le(mut out, byte_len.to_u16())
+            let b: u64 = 0u64
+            while b < byte_len {
+                out.push(marker.name.byte(b))
+                b += 1u64
+            }
+            m += 1u64
+        }
+        .Ok(out)
+    }
+
+    fn bmot_decode(bytes: [u8]) -> Result<BmotAnimation, ba_core.Error> {
+        if !ba_core.bytes_starts_with(bytes, b"BAMOT001") {
+            return .Err(ba_core.err("bmot: missing BAMOT001 magic"))
+        }
+        let at: u64 = 8u64
+        let frame_rate = ports_bmot_f32(bytes, at)?
+        at += 4u64
+        let frame_start = ports_bmot_i32(bytes, at)?
+        at += 4u64
+        let frame_end = ports_bmot_i32(bytes, at)?
+        at += 4u64
+        let track_count = ports_bmot_u32(bytes, at)?
+        at += 4u64
+        let marker_count = ports_bmot_u32(bytes, at)?
+        at += 4u64
+        let tracks = Vec.new<BmotTrack>()
+        let ti: u64 = 0u64
+        while ti < track_count.to_u64() {
+            let bone_id = ports_bmot_u32(bytes, at)?
+            at += 4u64
+            let kind_code = ports_bmot_u8(bytes, at)?
+            at += 1u64
+            let kind = match ports_channel_kind_from_code(kind_code) {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("bmot: invalid channel kind code"))
+            }
+            let key_count = ports_bmot_u32(bytes, at)?
+            at += 4u64
+            let keys = Vec.new<Keyframe>()
+            let ki: u64 = 0u64
+            while ki < key_count.to_u64() {
+                let kf = ports_bmot_i32(bytes, at)?
+                at += 4u64
+                let ic = ports_bmot_u8(bytes, at)?
+                at += 1u64
+                let interp = match ports_interp_from_code(ic) {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("bmot: invalid interpolation code"))
+                }
+                let v0 = ports_bmot_f32(bytes, at)?
+                at += 4u64
+                let v1 = ports_bmot_f32(bytes, at)?
+                at += 4u64
+                let v2 = ports_bmot_f32(bytes, at)?
+                at += 4u64
+                let v3 = ports_bmot_f32(bytes, at)?
+                at += 4u64
+                keys.push(Keyframe { frame: kf, value: [v0, v1, v2, v3], interp })
+                ki += 1u64
+            }
+            tracks.push(BmotTrack { bone_id, kind, keys })
+            ti += 1u64
+        }
+        let markers = Vec.new<BmotMarker>()
+        let mi: u64 = 0u64
+        while mi < marker_count.to_u64() {
+            let frame = ports_bmot_i32(bytes, at)?
+            at += 4u64
+            let name_len = ports_bmot_u16(bytes, at)?.to_u64()
+            at += 2u64
+            let end = match ba_core.checked_add_u64(at, name_len) {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("bmot: marker name length overflows"))
+            }
+            if end > bytes.len() {
+                return .Err(ba_core.err("bmot: truncated marker name"))
+            }
+            let name = ba_core.str_from_utf8(bytes[at..end])?
+            markers.push(BmotMarker { frame, name })
+            at = end
+            mi += 1u64
+        }
+        .Ok(BmotAnimation { frame_rate, frame_start, frame_end, tracks, markers })
+    }
+
+    fn transfer_weights(desc: WeightTransferDesc) -> Result<WeightTransferResult, ba_core.Error> {
+        let inf = desc.source_influences_per_vertex
+        if inf == 0u32 {
+            return .Err(ba_core.err("weight transfer requires at least one source influence per vertex"))
+        }
+        let max_inf = desc.max_influences
+        if max_inf == 0u32 {
+            return .Err(ba_core.err("weight transfer max_influences must be non-zero"))
+        }
+        let needed = match ba_core.checked_mul_u64(desc.source_positions.len(), inf.to_u64()) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("weight transfer source influence range overflows"))
+        }
+        if desc.source_bone_ids.len() != needed || desc.source_bone_weights.len() != needed {
+            return .Err(ba_core.err("weight transfer source influences do not match source vertex count"))
+        }
+        let out_ids = Vec.with_capacity<u32>(desc.target_positions.len() * max_inf.to_u64())
+        let out_w = Vec.with_capacity<f32>(desc.target_positions.len() * max_inf.to_u64())
+        let copy_count = std.num.min<u32>(inf, max_inf)
+        let t: u64 = 0u64
+        while t < desc.target_positions.len() {
+            let tp = desc.target_positions[t]
+            let p = math.Vec3.new(tp[0], tp[1], tp[2])
+            let best = 0u64
+            let best_d = 3.402823466e38f32
+            let s: u64 = 0u64
+            while s < desc.source_positions.len() {
+                let sp = desc.source_positions[s]
+                let q = math.Vec3.new(sp[0], sp[1], sp[2])
+                let d = p.distance_sq(q)
+                if d < best_d {
+                    best_d = d
+                    best = s
+                }
+                s += 1u64
+            }
+            if desc.source_positions.is_empty() {
+                return .Err(ba_core.err("weight transfer requires at least one source vertex"))
+            }
+            let base = best * inf.to_u64()
+            let sum: f32 = 0.0f32
+            let c: u64 = 0u64
+            while c < copy_count.to_u64() {
+                sum += desc.source_bone_weights[base + c]
+                c += 1u64
+            }
+            if sum <= 0.0f32 {
+                return .Err(ba_core.err("weight transfer nearest source vertex has zero weight sum"))
+            }
+            let c2: u64 = 0u64
+            while c2 < copy_count.to_u64() {
+                out_ids.push(desc.source_bone_ids[base + c2])
+                out_w.push(desc.source_bone_weights[base + c2] / sum)
+                c2 += 1u64
+            }
+            t += 1u64
+        }
+        .Ok(WeightTransferResult {
+            bone_ids: out_ids
+            weights: out_w
+            influences_per_vertex: copy_count
+            target_vertex_count: desc.target_positions.len()
+        })
+    }
+
+    fn sample_rig_pose(snapshot: ba_scene_graph.Snapshot, rig_id: [u8; 16], frame: i32, subframe: f32) -> Result<RigPose, ba_core.Error> {
+        let _revision = snapshot.revision()
+        let _rid = rig_id
+        let _frame = FrameTime { frame, subframe }
+        .Ok(RigPose { bones: Vec.new<BonePose>(), root_motion: math.Vec3.new(0.0f32, 0.0f32, 0.0f32) })
+    }
+}
+
+layer AnimPort.Noop: AnimPort {
+    fn eval_action(snapshot: ba_scene_graph.Snapshot, desc: ActionEvalDesc) -> Result<ActionEvalResult, ba_core.Error> {
+        .Ok(ActionEvalResult {
+            action_id: desc.action_id
+            samples: Vec.new<ChannelSample>()
+            revision: snapshot.revision()
+            evaluated_frame: desc.frame.to_f32() + desc.subframe
+        })
+    }
+
+    fn eval_nla(snapshot: ba_scene_graph.Snapshot, desc: NlaEvalDesc) -> Result<NlaEvalResult, ba_core.Error> {
+        let _revision = snapshot.revision()
+        .Ok(NlaEvalResult { samples: Vec.new<ChannelSample>(), active_strips: 0u32, evaluated_frame: desc.frame.to_f32() + desc.subframe })
+    }
+
+    fn eval_driver(snapshot: ba_scene_graph.Snapshot, desc: DriverEvalDesc) -> Result<DriverEvalResult, ba_core.Error> {
+        let _revision = snapshot.revision()
+        .Ok(DriverEvalResult { target_id: desc.target_id, values: Vec.new<DriverValue>() })
+    }
+
+    fn solve_rig_ik(desc: RigIkDesc) -> Result<RigPose, ba_core.Error> {
+        let _root = desc.root
+        .Ok(RigPose { bones: Vec.new<BonePose>(), root_motion: math.Vec3.new(0.0f32, 0.0f32, 0.0f32) })
+    }
+
+    fn solve_fullbody_ik(desc: FullBodyIkDesc) -> Result<RigPose, ba_core.Error> {
+        .Ok(RigPose { bones: Vec.new<BonePose>(), root_motion: desc.root_motion })
+    }
+
+    fn retarget_pose(desc: RetargetDesc) -> Result<RigPose, ba_core.Error> {
+        .Ok(desc.target_rest.clone())
+    }
+
+    fn bmot_encode(anim: BmotAnimation) -> Result<Vec<u8>, ba_core.Error> {
+        let _tracks = anim.tracks.len()
+        .Ok(Vec.new<u8>())
+    }
+
+    fn bmot_decode(bytes: [u8]) -> Result<BmotAnimation, ba_core.Error> {
+        let _n = bytes.len()
+        .Ok(BmotAnimation {
+            frame_rate: 0.0f32
+            frame_start: 0i32
+            frame_end: 0i32
+            tracks: Vec.new<BmotTrack>()
+            markers: Vec.new<BmotMarker>()
+        })
+    }
+
+    fn transfer_weights(desc: WeightTransferDesc) -> Result<WeightTransferResult, ba_core.Error> {
+        .Ok(WeightTransferResult {
+            bone_ids: Vec.new<u32>()
+            weights: Vec.new<f32>()
+            influences_per_vertex: 0u32
+            target_vertex_count: desc.target_positions.len()
+        })
+    }
+
+    fn sample_rig_pose(snapshot: ba_scene_graph.Snapshot, rig_id: [u8; 16], frame: i32, subframe: f32) -> Result<RigPose, ba_core.Error> {
+        let _revision = snapshot.revision()
+        let _rid = rig_id
+        let _ft = FrameTime { frame, subframe }
+        .Ok(RigPose { bones: Vec.new<BonePose>(), root_motion: math.Vec3.new(0.0f32, 0.0f32, 0.0f32) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShapePort: procedural shapes, SDF, boolean, remesh, sculpt, UV unwrap, decimate
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ShapePrimitiveKind {
+    Cube
+    Box
+    UvSphere
+    Cylinder
+    Cone
+    Tetrahedron
+    Torus
+    Grid
+    Circle
+}
+
+@derive(Copy, Eq)
+pub struct ProceduralShapeDesc {
+    pub kind: ShapePrimitiveKind
+    pub size: math.Vec3
+    pub radius: f32
+    pub height: f32
+    pub segments: u32
+    pub rings: u32
+    pub major_radius: f32
+    pub minor_radius: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum SdfOpKind {
+    Sphere
+    Box
+    Torus
+    Union
+    Intersection
+    Subtract
+    Offset
+    Scale
+}
+
+@derive(Copy)
+pub struct SdfOp {
+    pub kind: SdfOpKind
+    pub a: i32
+    pub b: i32
+    pub params: [f32; 4]
+}
+
+pub struct SdfEvalDesc {
+    pub ops: Vec<SdfOp>
+    pub min: math.Vec3
+    pub max: math.Vec3
+    pub resolution: [u32; 3]
+}
+
+pub struct SdfField {
+    pub resolution: [u32; 3]
+    pub min: math.Vec3
+    pub max: math.Vec3
+    pub values: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShapeBooleanOp {
+    Union
+    Difference
+    Intersection
+}
+
+pub struct ShapeBooleanDesc {
+    pub a: ShapeMesh
+    pub b: ShapeMesh
+    pub op: ShapeBooleanOp
+}
+
+pub struct RemeshDesc {
+    pub mesh: ShapeMesh
+    pub target_edge_length: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum SculptFalloff {
+    Smooth
+    Linear
+    Constant
+    Sharp
+}
+
+pub struct SculptDesc {
+    pub mesh: ShapeMesh
+    pub center: math.Vec3
+    pub radius: f32
+    pub strength: f32
+    pub direction: math.Vec3
+    pub falloff: SculptFalloff
+    pub apply_along_normal: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum UvProjectionKind {
+    Planar
+    Cylindrical
+    Spherical
+    Box
+}
+
+pub struct UvUnwrapDesc {
+    pub mesh: ShapeMesh
+    pub projection: UvProjectionKind
+    pub scale: f32
+    pub offset: [f32; 2]
+}
+
+pub struct DecimateDesc {
+    pub mesh: ShapeMesh
+    pub cell_size: f32
+}
+
+pub service ShapePort default ShapePort.Builtin {
+    fn eval_procedural(desc: ProceduralShapeDesc) -> Result<ShapeMesh, ba_core.Error>
+    fn eval_sdf(desc: SdfEvalDesc) -> Result<SdfField, ba_core.Error>
+    fn boolean(desc: ShapeBooleanDesc) -> Result<ShapeMesh, ba_core.Error>
+    fn remesh(desc: RemeshDesc) -> Result<ShapeMesh, ba_core.Error>
+    fn sculpt(desc: SculptDesc) -> Result<ShapeMesh, ba_core.Error>
+    fn uv_unwrap(desc: UvUnwrapDesc) -> Result<ShapeMesh, ba_core.Error>
+    fn decimate(desc: DecimateDesc) -> Result<ShapeMesh, ba_core.Error>
+}
+
+priv fn ports_csg_cube(size: f32) -> Result<ShapeMesh, ba_core.Error> {
+    try {
+        .Ok(ports_shape_from_csg(ba_core.csg.cube(size.to_f64())?))
+    } catch {
+        e => .Err(ba_core.from_csg(e))
+    }
+}
+
+priv fn ports_csg_box(size: math.Vec3) -> Result<ShapeMesh, ba_core.Error> {
+    try {
+        .Ok(ports_shape_from_csg(ba_core.csg.box_mesh(ba_core.csg.Vec3.new(size.x.to_f64(), size.y.to_f64(), size.z.to_f64()))?))
+    } catch {
+        e => .Err(ba_core.from_csg(e))
+    }
+}
+
+priv fn ports_csg_sphere(radius: f32, rings: u32, segments: u32) -> Result<ShapeMesh, ba_core.Error> {
+    try {
+        .Ok(ports_shape_from_csg(ba_core.csg.sphere(radius.to_f64(), rings, segments)?))
+    } catch {
+        e => .Err(ba_core.from_csg(e))
+    }
+}
+
+priv fn ports_csg_cylinder(radius: f32, height: f32, segments: u32) -> Result<ShapeMesh, ba_core.Error> {
+    try {
+        .Ok(ports_shape_from_csg(ba_core.csg.cylinder(radius.to_f64(), height.to_f64(), segments)?))
+    } catch {
+        e => .Err(ba_core.from_csg(e))
+    }
+}
+
+priv fn ports_csg_cone(radius: f32, height: f32, segments: u32) -> Result<ShapeMesh, ba_core.Error> {
+    try {
+        .Ok(ports_shape_from_csg(ba_core.csg.cone(radius.to_f64(), height.to_f64(), segments)?))
+    } catch {
+        e => .Err(ba_core.from_csg(e))
+    }
+}
+
+priv fn ports_csg_tetra(size: f32) -> Result<ShapeMesh, ba_core.Error> {
+    try {
+        .Ok(ports_shape_from_csg(ba_core.csg.tetrahedron(size.to_f64())?))
+    } catch {
+        e => .Err(ba_core.from_csg(e))
+    }
+}
+
+priv fn ports_make_torus(major: f32, minor: f32, segments: u32, rings: u32) -> Result<ShapeMesh, ba_core.Error> {
+    if segments < 3u32 || rings < 3u32 {
+        return .Err(ba_core.err("torus requires at least three segments and three rings"))
+    }
+    if major <= 0.0f32 || minor <= 0.0f32 {
+        return .Err(ba_core.err("torus radii must be positive"))
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(segments.to_u64() * rings.to_u64())
+    let uvs = Vec.with_capacity<[f32; 2]>(segments.to_u64() * rings.to_u64())
+    let i: u64 = 0u64
+    while i < segments.to_u64() {
+        let theta = 6.283185307179586f32 * i.to_f32() / segments.to_f32()
+        let ct = std.f32.cos(theta)
+        let st = std.f32.sin(theta)
+        let j: u64 = 0u64
+        while j < rings.to_u64() {
+            let phi = 6.283185307179586f32 * j.to_f32() / rings.to_f32()
+            let cp = std.f32.cos(phi)
+            let sp = std.f32.sin(phi)
+            let r = major + minor * cp
+            positions.push([r * ct, minor * sp, r * st])
+            uvs.push([i.to_f32() / segments.to_f32(), j.to_f32() / rings.to_f32()])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let indices = Vec.with_capacity<u32>(segments.to_u64() * rings.to_u64() * 6u64)
+    let s: u64 = 0u64
+    while s < segments.to_u64() {
+        let sn = (s + 1u64) % segments.to_u64()
+        let r: u64 = 0u64
+        while r < rings.to_u64() {
+            let rn = (r + 1u64) % rings.to_u64()
+            let a = (s * rings.to_u64() + r).to_u32()
+            let b = (sn * rings.to_u64() + r).to_u32()
+            let c = (sn * rings.to_u64() + rn).to_u32()
+            let d = (s * rings.to_u64() + rn).to_u32()
+            indices.push(a)
+            indices.push(b)
+            indices.push(c)
+            indices.push(a)
+            indices.push(c)
+            indices.push(d)
+            r += 1u64
+        }
+        s += 1u64
+    }
+    let out = ShapeMesh { positions, normals: Vec.new<[f32; 3]>(), uvs, indices }
+    out.recompute_normals()
+    .Ok(out)
+}
+
+priv fn ports_make_grid(size: math.Vec3, segments: u32, rings: u32) -> Result<ShapeMesh, ba_core.Error> {
+    if segments == 0u32 || rings == 0u32 {
+        return .Err(ba_core.err("grid requires at least one segment and one ring"))
+    }
+    let nx = segments.to_u64() + 1u64
+    let nz = rings.to_u64() + 1u64
+    let positions = Vec.with_capacity<[f32; 3]>(nx * nz)
+    let uvs = Vec.with_capacity<[f32; 2]>(nx * nz)
+    let z: u64 = 0u64
+    while z < nz {
+        let v = z.to_f32() / rings.to_f32()
+        let x: u64 = 0u64
+        while x < nx {
+            let u = x.to_f32() / segments.to_f32()
+            positions.push([size.x * (u - 0.5f32), 0.0f32, size.z * (v - 0.5f32)])
+            uvs.push([u, v])
+            x += 1u64
+        }
+        z += 1u64
+    }
+    let indices = Vec.with_capacity<u32>(segments.to_u64() * rings.to_u64() * 6u64)
+    let j: u64 = 0u64
+    while j < rings.to_u64() {
+        let i: u64 = 0u64
+        while i < segments.to_u64() {
+            let a = (j * nx + i).to_u32()
+            let b = (j * nx + i + 1u64).to_u32()
+            let c = ((j + 1u64) * nx + i + 1u64).to_u32()
+            let d = ((j + 1u64) * nx + i).to_u32()
+            indices.push(a)
+            indices.push(b)
+            indices.push(c)
+            indices.push(a)
+            indices.push(c)
+            indices.push(d)
+            i += 1u64
+        }
+        j += 1u64
+    }
+    let out = ShapeMesh { positions, normals: Vec.new<[f32; 3]>(), uvs, indices }
+    out.recompute_normals()
+    .Ok(out)
+}
+
+priv fn ports_make_circle(radius: f32, segments: u32) -> Result<ShapeMesh, ba_core.Error> {
+    if segments < 3u32 {
+        return .Err(ba_core.err("circle requires at least three segments"))
+    }
+    if radius <= 0.0f32 {
+        return .Err(ba_core.err("circle radius must be positive"))
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(segments.to_u64() + 1u64)
+    let uvs = Vec.with_capacity<[f32; 2]>(segments.to_u64() + 1u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    uvs.push([0.5f32, 0.5f32])
+    let i: u64 = 0u64
+    while i < segments.to_u64() {
+        let theta = 6.283185307179586f32 * i.to_f32() / segments.to_f32()
+        let ct = std.f32.cos(theta)
+        let st = std.f32.sin(theta)
+        positions.push([radius * ct, radius * st, 0.0f32])
+        uvs.push([0.5f32 + 0.5f32 * ct, 0.5f32 + 0.5f32 * st])
+        i += 1u64
+    }
+    let indices = Vec.with_capacity<u32>(segments.to_u64() * 3u64)
+    let k: u64 = 0u64
+    while k < segments.to_u64() {
+        let next = (k + 1u64) % segments.to_u64()
+        indices.push(0u32)
+        indices.push((k + 1u64).to_u32())
+        indices.push((next + 1u64).to_u32())
+        k += 1u64
+    }
+    let out = ShapeMesh { positions, normals: Vec.new<[f32; 3]>(), uvs, indices }
+    out.recompute_normals()
+    .Ok(out)
+}
+
+priv fn ports_sdf_eval_at(ops: [SdfOp], p: math.Vec3) -> Result<f32, ba_core.Error> {
+    if ops.len() == 0u64 {
+        return .Err(ba_core.err("sdf evaluation requires at least one node"))
+    }
+    let vals = Vec.with_capacity<f32>(ops.len())
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op = ops[i]
+        let v = match op.kind {
+            .Sphere => {
+                let r = op.params[0]
+                p.length() - r
+            }
+            .Box => {
+                let half = math.Vec3.new(op.params[0], op.params[1], op.params[2])
+                let q = p.abs().sub(half)
+                let outside = q.max(math.Vec3.new(0.0f32, 0.0f32, 0.0f32)).length()
+                let inside = std.f32.min(std.f32.max(q.x, std.f32.max(q.y, q.z)), 0.0f32)
+                outside + inside
+            }
+            .Torus => {
+                let major = op.params[0]
+                let minor = op.params[1]
+                let ring = std.f32.sqrt(p.x * p.x + p.z * p.z) - major
+                std.f32.sqrt(ring * ring + p.y * p.y) - minor
+            }
+            .Union => {
+                if op.a < 0i32 || op.b < 0i32 {
+                    return .Err(ba_core.err("sdf union requires a and b inputs"))
+                }
+                let ai = op.a.to_u64()
+                let bi = op.b.to_u64()
+                if ai >= vals.len() || bi >= vals.len() {
+                    return .Err(ba_core.err("sdf union input index out of range"))
+                }
+                std.f32.min(vals[ai], vals[bi])
+            }
+            .Intersection => {
+                if op.a < 0i32 || op.b < 0i32 {
+                    return .Err(ba_core.err("sdf intersection requires a and b inputs"))
+                }
+                let ai = op.a.to_u64()
+                let bi = op.b.to_u64()
+                if ai >= vals.len() || bi >= vals.len() {
+                    return .Err(ba_core.err("sdf intersection input index out of range"))
+                }
+                std.f32.max(vals[ai], vals[bi])
+            }
+            .Subtract => {
+                if op.a < 0i32 || op.b < 0i32 {
+                    return .Err(ba_core.err("sdf subtract requires a and b inputs"))
+                }
+                let ai = op.a.to_u64()
+                let bi = op.b.to_u64()
+                if ai >= vals.len() || bi >= vals.len() {
+                    return .Err(ba_core.err("sdf subtract input index out of range"))
+                }
+                std.f32.max(vals[ai], 0.0f32 - vals[bi])
+            }
+            .Offset => {
+                if op.a < 0i32 {
+                    return .Err(ba_core.err("sdf offset requires an a input"))
+                }
+                let ai = op.a.to_u64()
+                if ai >= vals.len() {
+                    return .Err(ba_core.err("sdf offset input index out of range"))
+                }
+                vals[ai] - op.params[0]
+            }
+            .Scale => {
+                if op.a < 0i32 {
+                    return .Err(ba_core.err("sdf scale requires an a input"))
+                }
+                let ai = op.a.to_u64()
+                if ai >= vals.len() {
+                    return .Err(ba_core.err("sdf scale input index out of range"))
+                }
+                let s = op.params[0]
+                if s == 0.0f32 {
+                    return .Err(ba_core.err("sdf scale factor must be non-zero"))
+                }
+                vals[ai] * s
+            }
+        }
+        vals.push(v)
+        i += 1u64
+    }
+    .Ok(vals[vals.len() - 1u64])
+}
+
+priv fn ports_edge_mid(mut positions: Vec<[f32; 3]>, mut edge_map: Map<ba_blend.U32Pair, u32>, a: u32, b: u32, ia: math.Vec3, ib: math.Vec3) -> u32 {
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    let key = ba_blend.U32Pair { a: lo, b: hi }
+    match edge_map.lookup(key) {
+        .Some(idx) => idx
+        .None => {
+            let mid = ia.add(ib).scale(0.5f32)
+            positions.push([mid.x, mid.y, mid.z])
+            let idx = (positions.len() - 1u64).to_u32()
+            edge_map.insert(key, idx)
+            idx
+        }
+    }
+}
+
+priv fn ports_remesh(mesh: ShapeMesh, target_edge_length: f32) -> Result<ShapeMesh, ba_core.Error> {
+    mesh.validate()?
+    if !std.f32.is_finite(target_edge_length) || target_edge_length <= 0.0f32 {
+        return .Err(ba_core.err("remesh target edge length must be positive and finite"))
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i: u64 = 0u64
+    while i < mesh.positions.len() {
+        positions.push(mesh.positions[i])
+        i += 1u64
+    }
+    let indices = mesh.indices.clone()
+    let any = true
+    while any {
+        any = false
+        let next_indices = Vec.with_capacity<u32>(indices.len() * 4u64)
+        let edge_map = Map.new<ba_blend.U32Pair, u32>()
+        let t: u64 = 0u64
+        while t + 2u64 < indices.len() {
+            let ia = indices[t].to_u64()
+            let ib = indices[t + 1u64].to_u64()
+            let ic = indices[t + 2u64].to_u64()
+            let pa = positions[ia]
+            let pb = positions[ib]
+            let pc = positions[ic]
+            let a = math.Vec3.new(pa[0], pa[1], pa[2])
+            let b = math.Vec3.new(pb[0], pb[1], pb[2])
+            let c = math.Vec3.new(pc[0], pc[1], pc[2])
+            let la = a.distance(b)
+            let lb = b.distance(c)
+            let lc = c.distance(a)
+            let split = la > target_edge_length || lb > target_edge_length || lc > target_edge_length
+            if !split {
+                next_indices.push(indices[t])
+                next_indices.push(indices[t + 1u64])
+                next_indices.push(indices[t + 2u64])
+            } else {
+                any = true
+                let ab = ports_edge_mid(mut positions, mut edge_map, indices[t], indices[t + 1u64], a, b)
+                let bc = ports_edge_mid(mut positions, mut edge_map, indices[t + 1u64], indices[t + 2u64], b, c)
+                let ca = ports_edge_mid(mut positions, mut edge_map, indices[t + 2u64], indices[t], c, a)
+                next_indices.push(indices[t])
+                next_indices.push(ab)
+                next_indices.push(ca)
+                next_indices.push(ab)
+                next_indices.push(indices[t + 1u64])
+                next_indices.push(bc)
+                next_indices.push(ca)
+                next_indices.push(bc)
+                next_indices.push(indices[t + 2u64])
+                next_indices.push(ab)
+                next_indices.push(bc)
+                next_indices.push(ca)
+            }
+            t += 3u64
+        }
+        indices = next_indices
+    }
+    let out = ShapeMesh { positions, normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices }
+    out.recompute_normals()
+    .Ok(out)
+}
+
+layer ShapePort.Builtin: ShapePort {
+    fn eval_procedural(desc: ProceduralShapeDesc) -> Result<ShapeMesh, ba_core.Error> {
+        match desc.kind {
+            .Cube => ports_csg_cube(desc.size.x)
+            .Box => ports_csg_box(desc.size)
+            .UvSphere => ports_csg_sphere(desc.radius, desc.rings, desc.segments)
+            .Cylinder => ports_csg_cylinder(desc.radius, desc.height, desc.segments)
+            .Cone => ports_csg_cone(desc.radius, desc.height, desc.segments)
+            .Tetrahedron => ports_csg_tetra(desc.size.x)
+            .Torus => ports_make_torus(desc.major_radius, desc.minor_radius, desc.segments, desc.rings)
+            .Grid => ports_make_grid(desc.size, desc.segments, desc.rings)
+            .Circle => ports_make_circle(desc.radius, desc.segments)
+        }
+    }
+
+    fn eval_sdf(desc: SdfEvalDesc) -> Result<SdfField, ba_core.Error> {
+        if desc.resolution[0] == 0u32 || desc.resolution[1] == 0u32 || desc.resolution[2] == 0u32 {
+            return .Err(ba_core.err("sdf resolution dimensions must be non-zero"))
+        }
+        if desc.max.x <= desc.min.x || desc.max.y <= desc.min.y || desc.max.z <= desc.min.z {
+            return .Err(ba_core.err("sdf bounds must have positive extent"))
+        }
+        let rx = desc.resolution[0].to_u64()
+        let ry = desc.resolution[1].to_u64()
+        let rz = desc.resolution[2].to_u64()
+        let total = match ba_core.checked_mul_u64(rx, ry) {
+            .Some(v) => match ba_core.checked_mul_u64(v, rz) {
+                .Some(t) => t
+                .None => return .Err(ba_core.err("sdf sample count overflows"))
+            }
+            .None => return .Err(ba_core.err("sdf sample count overflows"))
+        }
+        let values = Vec.with_capacity<f32>(total)
+        let extent = desc.max.sub(desc.min)
+        let z: u64 = 0u64
+        while z < rz {
+            let tz = if rz > 1u64 { z.to_f32() / (rz - 1u64).to_f32() } else { 0.0f32 }
+            let y: u64 = 0u64
+            while y < ry {
+                let ty = if ry > 1u64 { y.to_f32() / (ry - 1u64).to_f32() } else { 0.0f32 }
+                let x: u64 = 0u64
+                while x < rx {
+                    let tx = if rx > 1u64 { x.to_f32() / (rx - 1u64).to_f32() } else { 0.0f32 }
+                    let p = desc.min.add(math.Vec3.new(extent.x * tx, extent.y * ty, extent.z * tz))
+                    values.push(ports_sdf_eval_at(desc.ops.view_of(), p)?)
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            z += 1u64
+        }
+        .Ok(SdfField { resolution: desc.resolution, min: desc.min, max: desc.max, values })
+    }
+
+    fn boolean(desc: ShapeBooleanDesc) -> Result<ShapeMesh, ba_core.Error> {
+        let ma = ports_shape_to_csg(desc.a)?
+        let mb = ports_shape_to_csg(desc.b)?
+        let op = match desc.op {
+            .Union => ba_core.csg.BooleanOp.Union
+            .Difference => ba_core.csg.BooleanOp.Difference
+            .Intersection => ba_core.csg.BooleanOp.Intersection
+        }
+        let result: Result<ba_core.csg.Mesh, ba_core.Error> = try {
+            .Ok(ba_core.csg.boolean(ma, mb, op)?)
+        } catch {
+            e => .Err(ba_core.from_csg(e))
+        }
+        match result {
+            .Ok(m) => .Ok(ports_shape_from_csg(m))
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn remesh(desc: RemeshDesc) -> Result<ShapeMesh, ba_core.Error> {
+        ports_remesh(desc.mesh, desc.target_edge_length)
+    }
+
+    fn sculpt(desc: SculptDesc) -> Result<ShapeMesh, ba_core.Error> {
+        desc.mesh.validate()?
+        if !std.f32.is_finite(desc.radius) || desc.radius <= 0.0f32 {
+            return .Err(ba_core.err("sculpt radius must be positive and finite"))
+        }
+        let out = ShapeMesh {
+            positions: desc.mesh.positions.clone()
+            normals: desc.mesh.normals.clone()
+            uvs: desc.mesh.uvs.clone()
+            indices: desc.mesh.indices.clone()
+        }
+        let dir = desc.direction.normalize_or_zero()
+        let i: u64 = 0u64
+        while i < out.positions.len() {
+            let p0 = out.positions[i]
+            let p = math.Vec3.new(p0[0], p0[1], p0[2])
+            let dist = p.distance(desc.center)
+            if dist < desc.radius {
+                let t = dist / desc.radius
+                let w = match desc.falloff {
+                    .Constant => 1.0f32
+                    .Linear => 1.0f32 - t
+                    .Smooth => {
+                        let s = 1.0f32 - t
+                        s * s * (3.0f32 - 2.0f32 * s)
+                    }
+                    .Sharp => {
+                        let s = 1.0f32 - t
+                        s * s * s * s
+                    }
+                }
+                let n = if desc.apply_along_normal && i < out.normals.len() {
+                    let nn = out.normals[i]
+                    math.Vec3.new(nn[0], nn[1], nn[2]).normalize_or_zero()
+                } else {
+                    dir
+                }
+                let delta = n.scale(desc.strength * w)
+                let np = p.add(delta)
+                let _ = std.Vec.set(mut out.positions, i, [np.x, np.y, np.z]) ?? ()
+            }
+            i += 1u64
+        }
+        out.recompute_normals()
+        .Ok(out)
+    }
+
+    fn uv_unwrap(desc: UvUnwrapDesc) -> Result<ShapeMesh, ba_core.Error> {
+        desc.mesh.validate()?
+        if desc.scale == 0.0f32 {
+            return .Err(ba_core.err("uv unwrap scale must be non-zero"))
+        }
+        let out = ShapeMesh {
+            positions: desc.mesh.positions.clone()
+            normals: desc.mesh.normals.clone()
+            uvs: Vec.with_capacity<[f32; 2]>(desc.mesh.positions.len())
+            indices: desc.mesh.indices.clone()
+        }
+        let i: u64 = 0u64
+        while i < out.positions.len() {
+            let p = out.positions[i]
+            let u_v: [f32; 2] = match desc.projection {
+                .Planar => [p[0] * desc.scale, p[1] * desc.scale]
+                .Cylindrical => {
+                    let ang = std.f32.atan2(p[2], p[0]) / 6.283185307179586f32 + 0.5f32
+                    [ang, p[1] * desc.scale]
+                }
+                .Spherical => {
+                    let r = std.f32.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+                    let ang = std.f32.atan2(p[2], p[0]) / 6.283185307179586f32 + 0.5f32
+                    let v = if r > 0.0f32 { std.f32.acos(std.f32.clamp(p[1] / r, -1.0f32, 1.0f32)) / 3.141592653589793f32 } else { 0.5f32 }
+                    [ang, v]
+                }
+                .Box => {
+                    let axis_sel = 0u32
+                    if i < out.normals.len() {
+                        let nn = out.normals[i]
+                        let ax = std.f32.abs(nn[0])
+                        let ay = std.f32.abs(nn[1])
+                        let az = std.f32.abs(nn[2])
+                        if ay >= ax && ay >= az { axis_sel = 1u32 } else if az >= ax { axis_sel = 2u32 }
+                    }
+                    if axis_sel == 1u32 {
+                        [p[0] * desc.scale, p[2] * desc.scale]
+                    } else if axis_sel == 2u32 {
+                        [p[0] * desc.scale, p[1] * desc.scale]
+                    } else {
+                        [p[2] * desc.scale, p[1] * desc.scale]
+                    }
+                }
+            }
+            out.uvs.push([u_v[0] + desc.offset[0], u_v[1] + desc.offset[1]])
+            i += 1u64
+        }
+        .Ok(out)
+    }
+
+    fn decimate(desc: DecimateDesc) -> Result<ShapeMesh, ba_core.Error> {
+        desc.mesh.validate()?
+        if !std.f32.is_finite(desc.cell_size) || desc.cell_size <= 0.0f32 {
+            return .Err(ba_core.err("decimate cell size must be positive and finite"))
+        }
+        let cells = Map.new<ba_core.I32Triple, u32>()
+        let sums = Vec.new<math.Vec3>()
+        let counts = Vec.new<u32>()
+        let remap = Vec.with_capacity<u32>(desc.mesh.positions.len())
+        let i: u64 = 0u64
+        while i < desc.mesh.positions.len() {
+            let p = desc.mesh.positions[i]
+            let key = ba_core.I32Triple {
+                a: (p[0] / desc.cell_size).floor().to_i32()
+                b: (p[1] / desc.cell_size).floor().to_i32()
+                c: (p[2] / desc.cell_size).floor().to_i32()
+            }
+            match cells.lookup(key) {
+                .Some(idx) => {
+                    let ui = idx.to_u64()
+                    let sn = sums[ui].add(math.Vec3.new(p[0], p[1], p[2]))
+                    let cn = counts[ui] + 1u32
+                    let _ = std.Vec.set(mut sums, ui, sn) ?? ()
+                    let _ = std.Vec.set(mut counts, ui, cn) ?? ()
+                    remap.push(idx)
+                }
+                .None => {
+                    let idx = sums.len().to_u32()
+                    cells.insert(key, idx)
+                    sums.push(math.Vec3.new(p[0], p[1], p[2]))
+                    counts.push(1u32)
+                    remap.push(idx)
+                }
+            }
+            i += 1u64
+        }
+        let positions = Vec.with_capacity<[f32; 3]>(sums.len())
+        let c: u64 = 0u64
+        while c < sums.len() {
+            let inv = 1.0f32 / counts[c].to_f32()
+            let p = sums[c].scale(inv)
+            positions.push([p.x, p.y, p.z])
+            c += 1u64
+        }
+        let indices = Vec.new<u32>()
+        let t: u64 = 0u64
+        while t + 2u64 < desc.mesh.indices.len() {
+            let a = remap[desc.mesh.indices[t].to_u64()]
+            let b = remap[desc.mesh.indices[t + 1u64].to_u64()]
+            let cc = remap[desc.mesh.indices[t + 2u64].to_u64()]
+            if a != b && b != cc && a != cc {
+                indices.push(a)
+                indices.push(b)
+                indices.push(cc)
+            }
+            t += 3u64
+        }
+        let out = ShapeMesh { positions, normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices }
+        out.recompute_normals()
+        .Ok(out)
+    }
+}
+
+layer ShapePort.Noop: ShapePort {
+    fn eval_procedural(desc: ProceduralShapeDesc) -> Result<ShapeMesh, ba_core.Error> {
+        let _kind = desc.kind
+        .Ok(ShapeMesh { positions: Vec.new<[f32; 3]>(), normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices: Vec.new<u32>() })
+    }
+
+    fn eval_sdf(desc: SdfEvalDesc) -> Result<SdfField, ba_core.Error> {
+        .Ok(SdfField { resolution: desc.resolution, min: desc.min, max: desc.max, values: Vec.new<f32>() })
+    }
+
+    fn boolean(desc: ShapeBooleanDesc) -> Result<ShapeMesh, ba_core.Error> {
+        .Ok(desc.a.clone())
+    }
+
+    fn remesh(desc: RemeshDesc) -> Result<ShapeMesh, ba_core.Error> {
+        .Ok(desc.mesh.clone())
+    }
+
+    fn sculpt(desc: SculptDesc) -> Result<ShapeMesh, ba_core.Error> {
+        .Ok(desc.mesh.clone())
+    }
+
+    fn uv_unwrap(desc: UvUnwrapDesc) -> Result<ShapeMesh, ba_core.Error> {
+        .Ok(desc.mesh.clone())
+    }
+
+    fn decimate(desc: DecimateDesc) -> Result<ShapeMesh, ba_core.Error> {
+        .Ok(desc.mesh.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ImagingPort: display transform, color conversion, LUT, denoise, image codecs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DisplayTransformKind {
+    Standard
+    Agx
+    Filmic
+    Raw
+    Ocio
+}
+
+pub struct DisplayTransformDesc {
+    pub kind: DisplayTransformKind
+    pub exposure: f32
+    pub gamma: f32
+    pub contrast: f32
+    pub saturation: f32
+    pub look: str
+    pub ocio_config: str
+    pub ocio_display: str
+    pub ocio_view: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorSpace {
+    LinearRec709
+    LinearRec2020
+    DisplayP3
+    Srgb
+    AcesCg
+    Aces2065_1
+    XyzD65
+    XyzD50
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorTransformDesc {
+    pub source: ColorSpace
+    pub destination: ColorSpace
+}
+
+pub struct ColorLut {
+    pub size: u32
+    pub data: Vec<f32>
+    pub domain_min: [f32; 3]
+    pub domain_max: [f32; 3]
+}
+
+pub struct LutApplyDesc {
+    pub lut: ColorLut
+    pub intensity: f32
+}
+
+pub struct DenoiseDesc {
+    pub width: u32
+    pub height: u32
+    pub channels: u32
+    pub radius: u32
+    pub strength: f32
+    pub hdr: bool
+    pub pixels: Vec<f32>
+}
+
+pub struct DenoiseResult {
+    pub width: u32
+    pub height: u32
+    pub channels: u32
+    pub pixels: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat {
+    Png
+    Jpeg
+    Gif
+    Webp
+    Bmp
+    Qoi
+    Ppm
+    Tga
+    Tiff
+    Hdr
+    Exr
+}
+
+@derive(Copy)
+pub struct ImageDecodeDesc {
+    pub format: Option<ImageFormat>
+    pub is_srgb: bool
+}
+
+pub struct ImageBuffer {
+    pub width: u32
+    pub height: u32
+    pub channels: u32
+    pub pixels: Vec<f32>
+    pub is_float: bool
+    pub format: ImageFormat
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImageEncodeDesc {
+    pub format: ImageFormat
+    pub width: u32
+    pub height: u32
+    pub channels: u32
+    pub srgb: bool
+    pub zip_exr: bool
+    pub jpeg_quality: u32
+}
+
+pub struct ImageProbe {
+    pub format: ImageFormat
+    pub width: u32
+    pub height: u32
+    pub channels: u8
+    pub has_alpha: bool
+    pub is_float: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImagingCapabilities {
+    pub ocio: bool
+    pub oidn: bool
+    pub exr: bool
+    pub hdr: bool
+    pub lut3d: bool
+    pub agx: bool
+    pub filmic: bool
+}
+
+pub service ImagingPort default ImagingPort.Builtin {
+    fn display_transform(desc: DisplayTransformDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error>
+    fn convert_color(desc: ColorTransformDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error>
+    fn apply_lut(desc: LutApplyDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error>
+    fn denoise(desc: DenoiseDesc) -> Result<DenoiseResult, ba_core.Error>
+    fn decode_image(desc: ImageDecodeDesc, bytes: [u8]) -> Result<ImageBuffer, ba_core.Error>
+    fn encode_image(desc: ImageEncodeDesc, image: ImageBuffer) -> Result<Vec<u8>, ba_core.Error>
+    fn probe_image(bytes: [u8]) -> Result<ImageProbe, ba_core.Error>
+    fn capabilities() -> ImagingCapabilities
+}
+
+priv fn ports_srgb_to_linear(x: f32) -> f32 {
+    if x <= 0.04045f32 {
+        x / 12.92f32
+    } else {
+        std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+priv fn ports_linear_to_srgb(x: f32) -> f32 {
+    if x <= 0.0031308f32 {
+        x * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(x, 0.4166666567f32) - 0.055f32
+    }
+}
+
+priv fn ports_mat3_mul(m: [f32; 9], x: f32, y: f32, z: f32) -> math.Vec3 {
+    math.Vec3.new(
+        m[0] * x + m[1] * y + m[2] * z,
+        m[3] * x + m[4] * y + m[5] * z,
+        m[6] * x + m[7] * y + m[8] * z
+    )
+}
+
+priv fn ports_to_xyz_d65(space: ColorSpace) -> [f32; 9] {
+    match space {
+        .LinearRec709 => [0.4124564f32, 0.3575761f32, 0.1804375f32, 0.2126729f32, 0.7151522f32, 0.0721750f32, 0.0193339f32, 0.1191920f32, 0.9503041f32]
+        .Srgb => [0.4124564f32, 0.3575761f32, 0.1804375f32, 0.2126729f32, 0.7151522f32, 0.0721750f32, 0.0193339f32, 0.1191920f32, 0.9503041f32]
+        .LinearRec2020 => [0.6369580f32, 0.1446169f32, 0.1688810f32, 0.2627002f32, 0.6779981f32, 0.0593017f32, 0.0f32, 0.0280727f32, 1.0609851f32]
+        .DisplayP3 => [0.4865709f32, 0.2656677f32, 0.1982173f32, 0.2289746f32, 0.6917385f32, 0.0792869f32, 0.0f32, 0.0451134f32, 1.0439444f32]
+        .AcesCg => [0.6624542f32, 0.1340042f32, 0.1561877f32, 0.2722287f32, 0.6740818f32, 0.0536895f32, 0.0f32, 0.0506500f32, 1.0479300f32]
+        .Aces2065_1 => [0.9525524f32, 0.0f32, 0.0000936f32, 0.3439664f32, 0.7281661f32, -0.0721325f32, 0.0f32, 0.0f32, 1.0088252f32]
+        .XyzD65 => [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        .XyzD50 => [0.9554734f32, -0.0230985f32, 0.0632593f32, -0.0283697f32, 1.0099955f32, 0.0210414f32, 0.0123140f32, -0.0205077f32, 1.3303659f32]
+    }
+}
+
+priv fn ports_from_xyz_d65(space: ColorSpace) -> [f32; 9] {
+    match space {
+        .LinearRec709 => [3.2404542f32, -1.5371385f32, -0.4985314f32, -0.9692660f32, 1.8760108f32, 0.0415560f32, 0.0556434f32, -0.2040259f32, 1.0572252f32]
+        .Srgb => [3.2404542f32, -1.5371385f32, -0.4985314f32, -0.9692660f32, 1.8760108f32, 0.0415560f32, 0.0556434f32, -0.2040259f32, 1.0572252f32]
+        .LinearRec2020 => [1.7166512f32, -0.3556708f32, -0.2533663f32, -0.6666844f32, 1.6164812f32, 0.0157685f32, 0.0176399f32, -0.0427706f32, 0.9421031f32]
+        .DisplayP3 => [2.4934969f32, -0.9313836f32, -0.4027108f32, -0.8294890f32, 1.7626641f32, 0.0236247f32, 0.0358458f32, -0.0761724f32, 0.9568845f32]
+        .AcesCg => [1.6410234f32, -0.3248033f32, -0.2364247f32, -0.6636629f32, 1.6153316f32, 0.0167563f32, 0.0117219f32, -0.0082844f32, 0.9883949f32]
+        .Aces2065_1 => [1.0498110f32, 0.0f32, -0.0000973f32, -0.4959030f32, 1.3733130f32, 0.0982400f32, 0.0f32, 0.0f32, 0.9912520f32]
+        .XyzD65 => [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        .XyzD50 => [1.0478112f32, 0.0228866f32, -0.0501270f32, 0.0295424f32, 0.9904844f32, -0.0170491f32, -0.0092345f32, 0.0150436f32, 0.7521316f32]
+    }
+}
+
+priv fn ports_agx_tone(x: f32) -> f32 {
+    let x0 = std.f32.max(x, 0.0f32)
+    let l = std.f32.ln(x0 + 1.0f32)
+    let y = l / (l + 6.5f32)
+    std.f32.pow(y, 1.2f32)
+}
+
+priv fn ports_filmic_tone(x: f32) -> f32 {
+    let x0 = std.f32.max(x, 0.0f32)
+    (x0 * (2.51f32 * x0 + 0.03f32)) / (x0 * (2.43f32 * x0 + 0.59f32) + 0.14f32)
+}
+
+priv fn ports_lut_sample(data: [f32], size: u64, x: u64, y: u64, z: u64, channel: u64) -> f32 {
+    data[((z * size + y) * size + x) * 3u64 + channel]
+}
+
+priv fn ports_img_to_format(fmt: ba_core.img_io.ImgFormat) -> ImageFormat {
+    match fmt {
+        .Png => .Png
+        .Jpeg => .Jpeg
+        .Gif => .Gif
+        .Webp => .Webp
+        .Bmp => .Bmp
+        .Qoi => .Qoi
+        .Ppm => .Ppm
+        .Tga => .Tga
+        .Tiff => .Tiff
+        .Hdr => .Hdr
+        .Exr => .Exr
+    }
+}
+
+priv fn ports_f32_to_u8(x: f32, srgb: bool) -> u8 {
+    let c = std.f32.clamp(x, 0.0f32, 1.0f32)
+    let d = if srgb { ports_linear_to_srgb(c) } else { c }
+    let v = std.f32.clamp(d, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32
+    v.to_u8()
+}
+
+priv fn ports_rgba8_from_f32(pixels: [[f32; 4]], srgb: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pixels.len() * 4u64)
+    let i: u64 = 0u64
+    while i < pixels.len() {
+        let p = pixels[i]
+        out.push(ports_f32_to_u8(p[0], srgb))
+        out.push(ports_f32_to_u8(p[1], srgb))
+        out.push(ports_f32_to_u8(p[2], srgb))
+        out.push(ports_f32_to_u8(p[3], false))
+        i += 1u64
+    }
+    out
+}
+
+layer ImagingPort.Builtin: ImagingPort {
+    fn display_transform(desc: DisplayTransformDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error> {
+        if (pixels.len() % 4u64) != 0u64 {
+            return .Err(ba_core.err("display transform expects RGBA float pixels"))
+        }
+        if !std.f32.is_finite(desc.exposure) || !std.f32.is_finite(desc.contrast) || !std.f32.is_finite(desc.saturation) {
+            return .Err(ba_core.err("display transform parameters must be finite"))
+        }
+        if !std.f32.is_finite(desc.gamma) || desc.gamma <= 0.0f32 {
+            return .Err(ba_core.err("display transform gamma must be positive and finite"))
+        }
+        if desc.kind is .Ocio {
+            return .Err(ba_core.err("OCIO display transform requires an OCIO-capable ImagingPort layer"))
+        }
+        if !desc.look.is_empty() {
+            return .Err(ba_core.err("display look requires an ImagingPort layer with look support"))
+        }
+        let out = Vec.with_capacity<f32>(pixels.len())
+        let scale = std.f32.exp2(desc.exposure)
+        let inv_gamma = 1.0f32 / desc.gamma
+        let i: u64 = 0u64
+        while i < pixels.len() {
+            let r0 = pixels[i] * scale
+            let g0 = pixels[i + 1u64] * scale
+            let b0 = pixels[i + 2u64] * scale
+            let a = pixels[i + 3u64]
+            let luma = 0.2126f32 * r0 + 0.7152f32 * g0 + 0.0722f32 * b0
+            let r1 = luma + (r0 - luma) * desc.saturation
+            let g1 = luma + (g0 - luma) * desc.saturation
+            let b1 = luma + (b0 - luma) * desc.saturation
+            let tm: [f32; 3] = match desc.kind {
+                .Raw => [r1, g1, b1]
+                .Standard => [std.f32.clamp(r1, 0.0f32, 1.0f32), std.f32.clamp(g1, 0.0f32, 1.0f32), std.f32.clamp(b1, 0.0f32, 1.0f32)]
+                .Agx => [ports_agx_tone(r1), ports_agx_tone(g1), ports_agx_tone(b1)]
+                .Filmic => [ports_filmic_tone(r1), ports_filmic_tone(g1), ports_filmic_tone(b1)]
+                .Ocio => [r1, g1, b1]
+            }
+            let enc: [f32; 3] = match desc.kind {
+                .Raw => [tm[0], tm[1], tm[2]]
+                _ => [
+                    ports_linear_to_srgb(std.f32.clamp((tm[0] - 0.5f32) * desc.contrast + 0.5f32, 0.0f32, 1.0f32)),
+                    ports_linear_to_srgb(std.f32.clamp((tm[1] - 0.5f32) * desc.contrast + 0.5f32, 0.0f32, 1.0f32)),
+                    ports_linear_to_srgb(std.f32.clamp((tm[2] - 0.5f32) * desc.contrast + 0.5f32, 0.0f32, 1.0f32))
+                ]
+            }
+            if desc.gamma == 1.0f32 {
+                out.push(enc[0])
+                out.push(enc[1])
+                out.push(enc[2])
+            } else {
+                out.push(std.f32.pow(std.f32.clamp(enc[0], 0.0f32, 1.0f32), inv_gamma))
+                out.push(std.f32.pow(std.f32.clamp(enc[1], 0.0f32, 1.0f32), inv_gamma))
+                out.push(std.f32.pow(std.f32.clamp(enc[2], 0.0f32, 1.0f32), inv_gamma))
+            }
+            out.push(a)
+            i += 4u64
+        }
+        .Ok(out)
+    }
+
+    fn convert_color(desc: ColorTransformDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error> {
+        if (pixels.len() % 4u64) != 0u64 {
+            return .Err(ba_core.err("color conversion expects RGBA float pixels"))
+        }
+        let to_xyz = ports_to_xyz_d65(desc.source)
+        let from_xyz = ports_from_xyz_d65(desc.destination)
+        let out = Vec.with_capacity<f32>(pixels.len())
+        let i: u64 = 0u64
+        while i < pixels.len() {
+            let r0 = pixels[i]
+            let g0 = pixels[i + 1u64]
+            let b0 = pixels[i + 2u64]
+            let src_srgb = desc.source is .Srgb
+            let r1 = if src_srgb { ports_srgb_to_linear(r0) } else { r0 }
+            let g1 = if src_srgb { ports_srgb_to_linear(g0) } else { g0 }
+            let b1 = if src_srgb { ports_srgb_to_linear(b0) } else { b0 }
+            let xyz = ports_mat3_mul(to_xyz, r1, g1, b1)
+            let dst = ports_mat3_mul(from_xyz, xyz.x, xyz.y, xyz.z)
+            let dst_srgb = desc.destination is .Srgb
+            let r2 = if dst_srgb { ports_linear_to_srgb(dst.x) } else { dst.x }
+            let g2 = if dst_srgb { ports_linear_to_srgb(dst.y) } else { dst.y }
+            let b2 = if dst_srgb { ports_linear_to_srgb(dst.z) } else { dst.z }
+            out.push(r2)
+            out.push(g2)
+            out.push(b2)
+            out.push(pixels[i + 3u64])
+            i += 4u64
+        }
+        .Ok(out)
+    }
+
+    fn apply_lut(desc: LutApplyDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error> {
+        if (pixels.len() % 4u64) != 0u64 {
+            return .Err(ba_core.err("LUT application expects RGBA float pixels"))
+        }
+        let size = desc.lut.size.to_u64()
+        if size < 2u64 {
+            return .Err(ba_core.err("3D LUT size must be at least two"))
+        }
+        let cube = match ba_core.checked_mul_u64(size, size) {
+            .Some(v) => match ba_core.checked_mul_u64(v, size) {
+                .Some(t) => t
+                .None => return .Err(ba_core.err("3D LUT cube size overflows"))
+            }
+            .None => return .Err(ba_core.err("3D LUT cube size overflows"))
+        }
+        let need = match ba_core.checked_mul_u64(cube, 3u64) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("3D LUT data size overflows"))
+        }
+        if desc.lut.data.len() != need {
+            return .Err(ba_core.err("3D LUT data length does not match size"))
+        }
+        if desc.lut.domain_max[0] <= desc.lut.domain_min[0] || desc.lut.domain_max[1] <= desc.lut.domain_min[1] || desc.lut.domain_max[2] <= desc.lut.domain_min[2] {
+            return .Err(ba_core.err("3D LUT domain must have positive extent"))
+        }
+        if !std.f32.is_finite(desc.intensity) {
+            return .Err(ba_core.err("3D LUT intensity must be finite"))
+        }
+        let out = Vec.with_capacity<f32>(pixels.len())
+        let lut_data = desc.lut.data.view_of()
+        let max_i = size - 1u64
+        let i: u64 = 0u64
+        while i < pixels.len() {
+            let nr = std.f32.clamp((pixels[i] - desc.lut.domain_min[0]) / (desc.lut.domain_max[0] - desc.lut.domain_min[0]), 0.0f32, 1.0f32)
+            let ng = std.f32.clamp((pixels[i + 1u64] - desc.lut.domain_min[1]) / (desc.lut.domain_max[1] - desc.lut.domain_min[1]), 0.0f32, 1.0f32)
+            let nb = std.f32.clamp((pixels[i + 2u64] - desc.lut.domain_min[2]) / (desc.lut.domain_max[2] - desc.lut.domain_min[2]), 0.0f32, 1.0f32)
+            let fr = nr * max_i.to_f32()
+            let fg = ng * max_i.to_f32()
+            let fb = nb * max_i.to_f32()
+            let x0 = std.num.min<u32>(fr.floor().to_u32(), (size - 2u64).to_u32()).to_u64()
+            let y0 = std.num.min<u32>(fg.floor().to_u32(), (size - 2u64).to_u32()).to_u64()
+            let z0 = std.num.min<u32>(fb.floor().to_u32(), (size - 2u64).to_u32()).to_u64()
+            let x1 = x0 + 1u64
+            let y1 = y0 + 1u64
+            let z1 = z0 + 1u64
+            let tx = fr - x0.to_f32()
+            let ty = fg - y0.to_f32()
+            let tz = fb - z0.to_f32()
+            let ch: u64 = 0u64
+            while ch < 3u64 {
+                let c000 = ports_lut_sample(lut_data, size, x0, y0, z0, ch)
+                let c100 = ports_lut_sample(lut_data, size, x1, y0, z0, ch)
+                let c010 = ports_lut_sample(lut_data, size, x0, y1, z0, ch)
+                let c110 = ports_lut_sample(lut_data, size, x1, y1, z0, ch)
+                let c001 = ports_lut_sample(lut_data, size, x0, y0, z1, ch)
+                let c101 = ports_lut_sample(lut_data, size, x1, y0, z1, ch)
+                let c011 = ports_lut_sample(lut_data, size, x0, y1, z1, ch)
+                let c111 = ports_lut_sample(lut_data, size, x1, y1, z1, ch)
+                let c00 = c000 + (c100 - c000) * tx
+                let c10 = c010 + (c110 - c010) * tx
+                let c01 = c001 + (c101 - c001) * tx
+                let c11 = c011 + (c111 - c011) * tx
+                let c0 = c00 + (c10 - c00) * ty
+                let c1 = c01 + (c11 - c01) * ty
+                let sample = c0 + (c1 - c0) * tz
+                out.push(pixels[i + ch] * (1.0f32 - desc.intensity) + sample * desc.intensity)
+                ch += 1u64
+            }
+            out.push(pixels[i + 3u64])
+            i += 4u64
+        }
+        .Ok(out)
+    }
+
+    fn denoise(desc: DenoiseDesc) -> Result<DenoiseResult, ba_core.Error> {
+        if desc.width == 0u32 || desc.height == 0u32 || desc.channels == 0u32 {
+            return .Err(ba_core.err("denoise dimensions and channels must be non-zero"))
+        }
+        let w = desc.width.to_u64()
+        let h = desc.height.to_u64()
+        let ch = desc.channels.to_u64()
+        let total = match ba_core.checked_mul_u64(w, h) {
+            .Some(v) => match ba_core.checked_mul_u64(v, ch) {
+                .Some(t) => t
+                .None => return .Err(ba_core.err("denoise pixel count overflows"))
+            }
+            .None => return .Err(ba_core.err("denoise pixel count overflows"))
+        }
+        if desc.pixels.len() != total {
+            return .Err(ba_core.err("denoise pixel buffer length does not match dimensions"))
+        }
+        let out = Vec.with_capacity<f32>(total)
+        let radius = desc.radius.to_i64()
+        let y: u64 = 0u64
+        while y < h {
+            let x: u64 = 0u64
+            while x < w {
+                let y0 = y.to_i64()
+                let x0 = x.to_i64()
+                let dy = 0i64 - radius
+                let acc = Vec.filled<f32>(ch, 0.0f32)
+                let wsum: f32 = 0.0f32
+                while dy <= radius {
+                    let yy = y0 + dy
+                    if yy >= 0i64 && yy < h.to_i64() {
+                        let dx = 0i64 - radius
+                        while dx <= radius {
+                            let xx = x0 + dx
+                            if xx >= 0i64 && xx < w.to_i64() {
+                                let nidx = (yy.to_u64() * w + xx.to_u64()) * ch
+                                let cidx = (y * w + x) * ch
+                                let d = std.f32.abs(desc.pixels[nidx] - desc.pixels[cidx])
+                                let weight = if desc.strength > 0.0f32 { 1.0f32 / (1.0f32 + desc.strength * d) } else { 1.0f32 }
+                                let c: u64 = 0u64
+                                while c < ch {
+                                    let nv = acc[c] + desc.pixels[nidx + c] * weight
+                                    let _ = std.Vec.set(mut acc, c, nv) ?? ()
+                                    c += 1u64
+                                }
+                                wsum += weight
+                            }
+                            dx += 1i64
+                        }
+                    }
+                    dy += 1i64
+                }
+                let c2: u64 = 0u64
+                while c2 < ch {
+                    out.push(acc[c2] / wsum)
+                    c2 += 1u64
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        .Ok(DenoiseResult { width: desc.width, height: desc.height, channels: desc.channels, pixels: out })
+    }
+
+    fn decode_image(desc: ImageDecodeDesc, bytes: [u8]) -> Result<ImageBuffer, ba_core.Error> {
+        let img = match desc.format {
+            .Some(f) => match f {
+                .Exr => ba_core.img_io.decode_exr_rgba(bytes)?
+                .Hdr => ba_core.img_io.decode_hdr(bytes)?
+                _ => ba_core.img_io.decode_rgba32f(bytes, desc.is_srgb)?
+            }
+            .None => ba_core.img_io.decode_rgba32f(bytes, desc.is_srgb)?
+        }
+        let fmt = match desc.format {
+            .Some(f) => f
+            .None => match ba_core.img_io.guess_format(bytes) {
+                .Some(f) => ports_img_to_format(f)
+                .None => return .Err(ba_core.err("image format not recognized"))
+            }
+        }
+        let pixels = Vec.with_capacity<f32>(img.pixels.len() * 4u64)
+        let i: u64 = 0u64
+        while i < img.pixels.len() {
+            let p = img.pixels[i]
+            pixels.push(p[0])
+            pixels.push(p[1])
+            pixels.push(p[2])
+            pixels.push(p[3])
+            i += 1u64
+        }
+        .Ok(ImageBuffer {
+            width: img.width
+            height: img.height
+            channels: 4u32
+            pixels
+            is_float: (fmt is .Hdr) || (fmt is .Exr)
+            format: fmt
+        })
+    }
+
+    fn encode_image(desc: ImageEncodeDesc, image: ImageBuffer) -> Result<Vec<u8>, ba_core.Error> {
+        if desc.width != image.width || desc.height != image.height || desc.channels != image.channels {
+            return .Err(ba_core.err("encode descriptor does not match image dimensions"))
+        }
+        if desc.width == 0u32 || desc.height == 0u32 || desc.channels == 0u32 {
+            return .Err(ba_core.err("encode dimensions and channels must be non-zero"))
+        }
+        let pixels_n = desc.width.to_u64() * desc.height.to_u64()
+        let need = match ba_core.checked_mul_u64(pixels_n, desc.channels.to_u64()) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("encode pixel count overflows"))
+        }
+        if image.pixels.len() != need {
+            return .Err(ba_core.err("encode image buffer length does not match dimensions"))
+        }
+        let rgba = Vec.with_capacity<[f32; 4]>(pixels_n)
+        let p: u64 = 0u64
+        while p < pixels_n {
+            let base = p * desc.channels.to_u64()
+            let r = image.pixels[base]
+            let g = if desc.channels >= 3u32 { image.pixels[base + 1u64] } else { r }
+            let b = if desc.channels >= 3u32 { image.pixels[base + 2u64] } else { r }
+            let a = if desc.channels == 2u32 { image.pixels[base + 1u64] } else if desc.channels == 4u32 { image.pixels[base + 3u64] } else { 1.0f32 }
+            rgba.push([r, g, b, a])
+            p += 1u64
+        }
+        match desc.format {
+            .Exr => ba_core.img_io.encode_exr_rgba(desc.width, desc.height, rgba.view_of(), "RGBA", desc.zip_exr)
+            .Hdr => {
+                let img = ba_core.img_io.Rgba32fImage { width: desc.width, height: desc.height, pixels: rgba }
+                ba_core.img_io.encode_hdr(img)
+            }
+            .Png => {
+                let rgba8 = ports_rgba8_from_f32(rgba.view_of(), desc.srgb)
+                ba_core.img_io.encode_png_rgba8(desc.width, desc.height, rgba8.view_of())
+            }
+            .Jpeg => {
+                let rgba8 = ports_rgba8_from_f32(rgba.view_of(), desc.srgb)
+                ba_core.img_io.encode_jpeg_rgba8(desc.width, desc.height, rgba8.view_of(), desc.jpeg_quality)
+            }
+            .Bmp => {
+                let rgba8 = ports_rgba8_from_f32(rgba.view_of(), desc.srgb)
+                ba_core.img_io.encode_bmp_rgba8(desc.width, desc.height, rgba8.view_of())
+            }
+            .Tga => {
+                let rgba8 = ports_rgba8_from_f32(rgba.view_of(), desc.srgb)
+                ba_core.img_io.encode_tga_rgba8(desc.width, desc.height, rgba8.view_of())
+            }
+            _ => .Err(ba_core.err("encode format requires an ImagingPort layer with that codec"))
+        }
+    }
+
+    fn probe_image(bytes: [u8]) -> Result<ImageProbe, ba_core.Error> {
+        let info = ba_core.img_io.probe(bytes)?
+        .Ok(ImageProbe {
+            format: ports_img_to_format(info.format)
+            width: info.width
+            height: info.height
+            channels: info.channels
+            has_alpha: info.has_alpha
+            is_float: info.is_float
+        })
+    }
+
+    fn capabilities() -> ImagingCapabilities {
+        ImagingCapabilities {
+            ocio: false
+            oidn: false
+            exr: true
+            hdr: true
+            lut3d: true
+            agx: true
+            filmic: true
+        }
+    }
+}
+
+layer ImagingPort.Noop: ImagingPort {
+    fn display_transform(desc: DisplayTransformDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error> {
+        let _kind = desc.kind
+        .Ok(pixels.to_vec())
+    }
+
+    fn convert_color(desc: ColorTransformDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error> {
+        let _src = desc.source
+        .Ok(pixels.to_vec())
+    }
+
+    fn apply_lut(desc: LutApplyDesc, pixels: [f32]) -> Result<Vec<f32>, ba_core.Error> {
+        let _i = desc.intensity
+        .Ok(pixels.to_vec())
+    }
+
+    fn denoise(desc: DenoiseDesc) -> Result<DenoiseResult, ba_core.Error> {
+        .Ok(DenoiseResult { width: desc.width, height: desc.height, channels: desc.channels, pixels: desc.pixels.clone() })
+    }
+
+    fn decode_image(desc: ImageDecodeDesc, bytes: [u8]) -> Result<ImageBuffer, ba_core.Error> {
+        let _n = bytes.len()
+        let fmt = match desc.format {
+            .Some(f) => f
+            .None => ImageFormat.Png
+        }
+        .Ok(ImageBuffer {
+            width: 0u32
+            height: 0u32
+            channels: 0u32
+            pixels: Vec.new<f32>()
+            is_float: false
+            format: fmt
+        })
+    }
+
+    fn encode_image(desc: ImageEncodeDesc, image: ImageBuffer) -> Result<Vec<u8>, ba_core.Error> {
+        let _fmt = desc.format
+        let _n = image.pixels.len()
+        .Ok(Vec.new<u8>())
+    }
+
+    fn probe_image(bytes: [u8]) -> Result<ImageProbe, ba_core.Error> {
+        let _n = bytes.len()
+        .Ok(ImageProbe {
+            format: .Png
+            width: 0u32
+            height: 0u32
+            channels: 0u8
+            has_alpha: false
+            is_float: false
+        })
+    }
+
+    fn capabilities() -> ImagingCapabilities {
+        ImagingCapabilities {
+            ocio: false
+            oidn: false
+            exr: false
+            hdr: false
+            lut3d: false
+            agx: false
+            filmic: false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GpuPort: device probe, bake/remesh/rigid dispatch, external lease import/export
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum GpuBufferAccess {
+    ReadOnly
+    ReadWrite
+    WriteOnly
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuDispatchKind {
+    Bake
+    Remesh
+    Rigid
+    Skin
+    General
+}
+
+pub struct GpuDeviceProbe {
+    pub backend: graphics.gpu.BackendKind
+    pub capabilities: graphics.gpu.DeviceCapabilities
+    pub name: str
+    pub vendor_id: u32
+    pub device_id: u32
+    pub driver_version: u32
+    pub discrete: bool
+    pub supports_external_memory: bool
+    pub supports_opaque_fd: bool
+    pub supports_metal_shared_event: bool
+    pub supports_timeline_semaphore: bool
+}
+
+pub struct GpuBufferBinding {
+    pub slot: u32
+    pub lease: ExternalLease
+    pub offset: u64
+    pub size: u64
+    pub access: GpuBufferAccess
+}
+
+pub struct GpuDispatchDesc {
+    pub kind: GpuDispatchKind
+    pub backend: graphics.gpu.BackendKind
+    pub shader_key: [u8; 32]
+    pub entry_point: str
+    pub workgroup: [u32; 3]
+    pub item_count: u64
+    pub push_constants: Vec<u8>
+    pub bindings: Vec<GpuBufferBinding>
+    pub wait_for_completion: bool
+}
+
+pub struct GpuDispatchResult {
+    pub kind: GpuDispatchKind
+    pub dispatch_id: u64
+    pub backend: graphics.gpu.BackendKind
+    pub item_count: u64
+    pub output_leases: Vec<ExternalLease>
+    pub elapsed_ns: Option<u64>
+    pub completed: bool
+}
+
+pub struct GpuBufferExportDesc {
+    pub backend: graphics.gpu.BackendKind
+    pub byte_len: u64
+    pub element_count: u64
+    pub element_stride: u32
+    pub usage_flags: u32
+    pub prefer_opaque_fd: bool
+    pub prefer_metal_shared: bool
+    pub event_value: u64
+}
+
+pub struct GpuBufferImport {
+    pub lease: ExternalLease
+    pub binding_slot: u32
+    pub generation: u64
+    pub ready: bool
+}
+
+pub struct GpuBakeDesc {
+    pub backend: graphics.gpu.BackendKind
+    pub mesh: ShapeMesh
+    pub channels: Vec<str>
+    pub resolution: [u32; 3]
+    pub sample_count: u32
+}
+
+pub struct GpuRemeshDesc {
+    pub backend: graphics.gpu.BackendKind
+    pub mesh: ShapeMesh
+    pub voxel_size: f32
+    pub target_edge_length: f32
+}
+
+pub struct GpuRigidDesc {
+    pub backend: graphics.gpu.BackendKind
+    pub body_count: u64
+    pub constraint_count: u64
+    pub dt: f32
+    pub substeps: u32
+    pub frame: i32
+    pub gravity: math.Vec3
+}
+
+pub service GpuPort default GpuPort.Builtin {
+    fn probe_devices() -> Result<Vec<GpuDeviceProbe>, ba_core.Error>
+    fn dispatch(desc: GpuDispatchDesc) -> Result<GpuDispatchResult, ba_core.Error>
+    fn export_buffer(desc: GpuBufferExportDesc) -> Result<ExternalLease, ba_core.Error>
+    fn import_buffer(lease: ExternalLease) -> Result<GpuBufferImport, ba_core.Error>
+    fn wait_external(lease: ExternalLease) -> Result<(), ba_core.Error>
+    fn release_external(lease_id: u64) -> Result<(), ba_core.Error>
+    fn bake(desc: GpuBakeDesc) -> Result<GpuDispatchResult, ba_core.Error>
+    fn remesh(desc: GpuRemeshDesc) -> Result<GpuDispatchResult, ba_core.Error>
+    fn rigid(desc: GpuRigidDesc) -> Result<GpuDispatchResult, ba_core.Error>
+}
+
+priv fn ports_noop_external_lease(lease_id: u64, byte_len: u64, element_count: u64, element_stride: u32, event_value: u64) -> ExternalLease {
+    let len = if byte_len == 0u64 { 1u64 } else { byte_len }
+    ExternalLease {
+        lease_id
+        generation: 0u64
+        byte_len: len
+        element_count
+        element_stride
+        usage_flags: 0u32
+        backing: .HostMemory { address: 1u64, length: len }
+        event_value
+        status: .Released
+    }
+}
+
+priv fn ports_noop_dispatch_result(kind: GpuDispatchKind, backend: graphics.gpu.BackendKind, item_count: u64) -> GpuDispatchResult {
+    GpuDispatchResult {
+        kind
+        dispatch_id: 0u64
+        backend
+        item_count
+        output_leases: Vec.new<ExternalLease>()
+        elapsed_ns: .None
+        completed: true
+    }
+}
+
+layer GpuPort.Builtin: GpuPort {
+    fn probe_devices() -> Result<Vec<GpuDeviceProbe>, ba_core.Error> {
+        let list = Vec.with_capacity<GpuDeviceProbe>(1u64)
+        list.push(GpuDeviceProbe {
+            backend: .Sim
+            capabilities: graphics.gpu.DeviceCapabilities { backend: .Sim }
+            name: "sim"
+            vendor_id: 0u32
+            device_id: 0u32
+            driver_version: 0u32
+            discrete: false
+            supports_external_memory: false
+            supports_opaque_fd: false
+            supports_metal_shared_event: false
+            supports_timeline_semaphore: false
+        })
+        .Ok(list)
+    }
+
+    fn dispatch(desc: GpuDispatchDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        let _kind = desc.kind
+        .Err(ba_core.err("GPU dispatch requires a hardware GPU provider layer (Vulkan, Metal, D3D12, or WebGPU)"))
+    }
+
+    fn export_buffer(desc: GpuBufferExportDesc) -> Result<ExternalLease, ba_core.Error> {
+        if desc.byte_len == 0u64 {
+            return .Err(ba_core.err("GPU buffer export requires non-zero byte length"))
+        }
+        .Err(ba_core.err("GPU external lease export requires a hardware GPU provider layer"))
+    }
+
+    fn import_buffer(lease: ExternalLease) -> Result<GpuBufferImport, ba_core.Error> {
+        lease.validate()?
+        .Err(ba_core.err("GPU external lease import requires a hardware GPU provider layer"))
+    }
+
+    fn wait_external(lease: ExternalLease) -> Result<(), ba_core.Error> {
+        lease.validate()?
+        match lease.status {
+            .Ready => .Ok(())
+            .Released => .Ok(())
+            .Pending => .Err(ba_core.err("GPU external lease is still pending and requires a GPU provider to wait"))
+            .Failed => .Err(ba_core.err("GPU external lease failed"))
+        }
+    }
+
+    fn release_external(lease_id: u64) -> Result<(), ba_core.Error> {
+        if lease_id == 0u64 {
+            return .Err(ba_core.err("GPU external lease id must be non-zero"))
+        }
+        .Ok(())
+    }
+
+    fn bake(desc: GpuBakeDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        if desc.mesh.positions.is_empty() {
+            return .Err(ba_core.err("GPU bake requires a non-empty mesh"))
+        }
+        .Err(ba_core.err("GPU bake requires a hardware GPU provider layer"))
+    }
+
+    fn remesh(desc: GpuRemeshDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        if !std.f32.is_finite(desc.voxel_size) || desc.voxel_size <= 0.0f32 {
+            return .Err(ba_core.err("GPU remesh voxel size must be positive and finite"))
+        }
+        .Err(ba_core.err("GPU remesh requires a hardware GPU provider layer"))
+    }
+
+    fn rigid(desc: GpuRigidDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        if !std.f32.is_finite(desc.dt) || desc.dt <= 0.0f32 || desc.substeps == 0u32 {
+            return .Err(ba_core.err("GPU rigid dispatch requires positive dt and substeps"))
+        }
+        .Err(ba_core.err("GPU rigid dispatch requires a hardware GPU provider layer"))
+    }
+}
+
+layer GpuPort.Noop: GpuPort {
+    fn probe_devices() -> Result<Vec<GpuDeviceProbe>, ba_core.Error> {
+        .Ok(Vec.new<GpuDeviceProbe>())
+    }
+
+    fn dispatch(desc: GpuDispatchDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        .Ok(ports_noop_dispatch_result(desc.kind, desc.backend, desc.item_count))
+    }
+
+    fn export_buffer(desc: GpuBufferExportDesc) -> Result<ExternalLease, ba_core.Error> {
+        let id = ba_core.next_id()
+        .Ok(ports_noop_external_lease(id, desc.byte_len, desc.element_count, desc.element_stride, desc.event_value))
+    }
+
+    fn import_buffer(lease: ExternalLease) -> Result<GpuBufferImport, ba_core.Error> {
+        let generation = lease.generation
+        .Ok(GpuBufferImport { lease: lease.clone(), binding_slot: 0u32, generation, ready: false })
+    }
+
+    fn wait_external(lease: ExternalLease) -> Result<(), ba_core.Error> {
+        let _id = lease.lease_id
+        .Ok(())
+    }
+
+    fn release_external(lease_id: u64) -> Result<(), ba_core.Error> {
+        let _id = lease_id
+        .Ok(())
+    }
+
+    fn bake(desc: GpuBakeDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        .Ok(ports_noop_dispatch_result(.Bake, desc.backend, desc.mesh.positions.len()))
+    }
+
+    fn remesh(desc: GpuRemeshDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        .Ok(ports_noop_dispatch_result(.Remesh, desc.backend, desc.mesh.positions.len()))
+    }
+
+    fn rigid(desc: GpuRigidDesc) -> Result<GpuDispatchResult, ba_core.Error> {
+        .Ok(ports_noop_dispatch_result(.Rigid, desc.backend, desc.body_count))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GeoNodesPort: GPU-accelerated modifier stack and node graph evaluation
+// ---------------------------------------------------------------------------
+
+pub enum GeoValue {
+    Float { value: f32 }
+    Int { value: i32 }
+    Bool { value: bool }
+    Vector { value: [f32; 3] }
+    Color { value: [f32; 4] }
+    String { value: str }
+    Matrix { value: [f32; 16] }
+    Geometry { mesh: ShapeMesh }
+}
+
+pub struct GeoNodeParam {
+    pub name: str
+    pub value: GeoValue
+}
+
+pub struct GeoNodeInput {
+    pub socket: str
+    pub value: GeoValue
+}
+
+pub struct GeoNodeDesc {
+    pub id: u32
+    pub kind: str
+    pub op: str
+    pub inputs: Vec<GeoNodeInput>
+    pub params: Vec<GeoNodeParam>
+}
+
+pub struct GeoNodeLink {
+    pub from_node: u32
+    pub from_socket: str
+    pub to_node: u32
+    pub to_socket: str
+}
+
+pub struct GeoNodeGraphDesc {
+    pub nodes: Vec<GeoNodeDesc>
+    pub links: Vec<GeoNodeLink>
+    pub output_node: u32
+    pub frame: i32
+    pub use_gpu: bool
+}
+
+pub struct GeoNodeOutput {
+    pub node_id: u32
+    pub socket: str
+    pub value: GeoValue
+}
+
+pub struct GeoNodesEvalResult {
+    pub mesh: ShapeMesh
+    pub outputs: Vec<GeoNodeOutput>
+    pub evaluated_nodes: u32
+    pub cached: bool
+    pub revision: u64
+}
+
+pub struct ModifierDesc {
+    pub name: str
+    pub kind: str
+    pub values: Vec<GeoNodeParam>
+    pub enabled: bool
+}
+
+pub struct ModifierStackDesc {
+    pub object_id: [u8; 16]
+    pub input_mesh: ShapeMesh
+    pub modifiers: Vec<ModifierDesc>
+    pub frame: i32
+    pub use_gpu: bool
+}
+
+pub service GeoNodesPort default GeoNodesPort.Builtin {
+    fn eval_graph(snapshot: ba_scene_graph.Snapshot, desc: GeoNodeGraphDesc) -> Result<GeoNodesEvalResult, ba_core.Error>
+    fn eval_modifier_stack(snapshot: ba_scene_graph.Snapshot, desc: ModifierStackDesc) -> Result<GeoNodesEvalResult, ba_core.Error>
+    fn validate_graph(desc: GeoNodeGraphDesc) -> Result<(), ba_core.Error>
+    fn cache_key(desc: GeoNodeGraphDesc) -> Result<[u8; 32], ba_core.Error>
+}
+
+priv fn ports_geo_value_f32(v: GeoValue) -> Option<f32> {
+    match v {
+        .Float { value } => .Some(value)
+        .Int { value } => .Some(value.to_f32())
+        .Bool { value } => .Some(if value { 1.0f32 } else { 0.0f32 })
+        .Vector { value } => .Some(value[0])
+        .Color { value } => .Some(value[0])
+        _ => .None
+    }
+}
+
+priv fn ports_geo_value_vec3(v: GeoValue) -> Option<math.Vec3> {
+    match v {
+        .Vector { value } => .Some(math.Vec3.new(value[0], value[1], value[2]))
+        .Float { value } => .Some(math.Vec3.new(value, value, value))
+        .Int { value } => {
+            let f = value.to_f32()
+            .Some(math.Vec3.new(f, f, f))
+        }
+        .Color { value } => .Some(math.Vec3.new(value[0], value[1], value[2]))
+        _ => .None
+    }
+}
+
+priv fn ports_geo_value_mesh(v: GeoValue) -> Option<ShapeMesh> {
+    match v {
+        .Geometry { mesh } => .Some(mesh.clone())
+        _ => .None
+    }
+}
+
+priv fn ports_geo_input_f32(desc: GeoNodeGraphDesc, node: GeoNodeDesc, outputs: [GeoNodeOutput], socket: str) -> Option<f32> {
+    match ports_geo_resolve_input(desc, node, outputs, socket) {
+        .Some(v) => ports_geo_value_f32(v)
+        .None => .None
+    }
+}
+
+priv fn ports_geo_input_vec3(desc: GeoNodeGraphDesc, node: GeoNodeDesc, outputs: [GeoNodeOutput], socket: str) -> Option<math.Vec3> {
+    match ports_geo_resolve_input(desc, node, outputs, socket) {
+        .Some(v) => ports_geo_value_vec3(v)
+        .None => .None
+    }
+}
+
+priv fn ports_geo_input_mesh(desc: GeoNodeGraphDesc, node: GeoNodeDesc, outputs: [GeoNodeOutput], socket: str) -> Option<ShapeMesh> {
+    match ports_geo_resolve_input(desc, node, outputs, socket) {
+        .Some(v) => ports_geo_value_mesh(v)
+        .None => .None
+    }
+}
+
+priv fn ports_geo_param_f32(node: GeoNodeDesc, name: str) -> Option<f32> {
+    match ports_geo_param_value(node, name) {
+        .Some(v) => ports_geo_value_f32(v)
+        .None => .None
+    }
+}
+
+priv fn ports_modifier_param_f32(modifier: ModifierDesc, name: str) -> Option<f32> {
+    match ports_modifier_param(modifier, name) {
+        .Some(v) => ports_geo_value_f32(v)
+        .None => .None
+    }
+}
+
+priv fn ports_modifier_param_vec3(modifier: ModifierDesc, name: str) -> Option<math.Vec3> {
+    match ports_modifier_param(modifier, name) {
+        .Some(v) => ports_geo_value_vec3(v)
+        .None => .None
+    }
+}
+
+priv fn ports_geo_node_index(desc: GeoNodeGraphDesc, id: u32) -> i64 {
+    let i: u64 = 0u64
+    while i < desc.nodes.len() {
+        if desc.nodes[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn ports_geo_topological_order(desc: GeoNodeGraphDesc) -> Result<Vec<u32>, ba_core.Error> {
+    let n = desc.nodes.len()
+    if n == 0u64 {
+        return .Err(ba_core.err("geonodes graph has no nodes"))
+    }
+    let indegree = Vec.filled<u32>(n, 0u32)
+    let l: u64 = 0u64
+    while l < desc.links.len() {
+        let link = desc.links[l]
+        let to_i = ports_geo_node_index(desc, link.to_node)
+        if to_i < 0i64 {
+            return .Err(ba_core.err("geonodes link targets an unknown node"))
+        }
+        let from_i = ports_geo_node_index(desc, link.from_node)
+        if from_i < 0i64 {
+            return .Err(ba_core.err("geonodes link starts at an unknown node"))
+        }
+        let idx = to_i.to_u64()
+        let cur = indegree[idx]
+        let _ = std.Vec.set(mut indegree, idx, cur + 1u32) ?? ()
+        l += 1u64
+    }
+    let order = Vec.with_capacity<u32>(n)
+    let done = Vec.filled<bool>(n, false)
+    let processed: u64 = 0u64
+    while processed < n {
+        let found = false
+        let i: u64 = 0u64
+        while i < n {
+            if !done[i] && indegree[i] == 0u32 {
+                let _ = std.Vec.set(mut done, i, true) ?? ()
+                order.push(desc.nodes[i].id)
+                let ll: u64 = 0u64
+                while ll < desc.links.len() {
+                    let link = desc.links[ll]
+                    if link.from_node == desc.nodes[i].id {
+                        let ti = ports_geo_node_index(desc, link.to_node).to_u64()
+                        let d = indegree[ti]
+                        let _ = std.Vec.set(mut indegree, ti, d - 1u32) ?? ()
+                    }
+                    ll += 1u64
+                }
+                found = true
+                processed += 1u64
+            }
+            i += 1u64
+        }
+        if !found {
+            return .Err(ba_core.err("geonodes graph contains a cycle"))
+        }
+    }
+    .Ok(order)
+}
+
+priv fn ports_geo_output_value(outputs: [GeoNodeOutput], node_id: u32) -> Option<GeoValue> {
+    let i: u64 = 0u64
+    while i < outputs.len() {
+        if outputs[i].node_id == node_id {
+            return .Some(outputs[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ports_geo_resolve_input(desc: GeoNodeGraphDesc, node: GeoNodeDesc, outputs: [GeoNodeOutput], socket: str) -> Option<GeoValue> {
+    let l: u64 = 0u64
+    while l < desc.links.len() {
+        let link = desc.links[l]
+        if link.to_node == node.id && link.to_socket == socket {
+            match ports_geo_output_value(outputs, link.from_node) {
+                .Some(v) => return .Some(v)
+                .None => return .None
+            }
+        }
+        l += 1u64
+    }
+    let i: u64 = 0u64
+    while i < node.inputs.len() {
+        if node.inputs[i].socket == socket {
+            return .Some(node.inputs[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ports_geo_param_value(node: GeoNodeDesc, name: str) -> Option<GeoValue> {
+    let i: u64 = 0u64
+    while i < node.params.len() {
+        if node.params[i].name == name {
+            return .Some(node.params[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ports_modifier_param(modifier: ModifierDesc, name: str) -> Option<GeoValue> {
+    let i: u64 = 0u64
+    while i < modifier.values.len() {
+        if modifier.values[i].name == name {
+            return .Some(modifier.values[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ports_subdivide_once(mut mesh: ShapeMesh) -> Result<ShapeMesh, ba_core.Error> {
+    mesh.validate()?
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i: u64 = 0u64
+    while i < mesh.positions.len() {
+        positions.push(mesh.positions[i])
+        i += 1u64
+    }
+    let edge_map = Map.new<ba_blend.U32Pair, u32>()
+    let out_indices = Vec.with_capacity<u32>(mesh.indices.len() * 4u64)
+    let t: u64 = 0u64
+    while t + 2u64 < mesh.indices.len() {
+        let ia = mesh.indices[t].to_u64()
+        let ib = mesh.indices[t + 1u64].to_u64()
+        let ic = mesh.indices[t + 2u64].to_u64()
+        let pa = mesh.positions[ia]
+        let pb = mesh.positions[ib]
+        let pc = mesh.positions[ic]
+        let a = math.Vec3.new(pa[0], pa[1], pa[2])
+        let b = math.Vec3.new(pb[0], pb[1], pb[2])
+        let c = math.Vec3.new(pc[0], pc[1], pc[2])
+        let ab = ports_edge_mid(mut positions, mut edge_map, mesh.indices[t], mesh.indices[t + 1u64], a, b)
+        let bc = ports_edge_mid(mut positions, mut edge_map, mesh.indices[t + 1u64], mesh.indices[t + 2u64], b, c)
+        let ca = ports_edge_mid(mut positions, mut edge_map, mesh.indices[t + 2u64], mesh.indices[t], c, a)
+        out_indices.push(mesh.indices[t])
+        out_indices.push(ab)
+        out_indices.push(ca)
+        out_indices.push(ab)
+        out_indices.push(mesh.indices[t + 1u64])
+        out_indices.push(bc)
+        out_indices.push(ca)
+        out_indices.push(bc)
+        out_indices.push(mesh.indices[t + 2u64])
+        out_indices.push(ab)
+        out_indices.push(bc)
+        out_indices.push(ca)
+        t += 3u64
+    }
+    let out = ShapeMesh { positions, normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices: out_indices }
+    out.recompute_normals()
+    .Ok(out)
+}
+
+priv fn ports_geo_push_value(mut out: Vec<u8>, value: GeoValue) {
+    match value {
+        .Float { value } => {
+            out.push(0u8)
+            ba_core.push_f32_le(mut out, value)
+        }
+        .Int { value } => {
+            out.push(1u8)
+            ba_core.push_i32_le(mut out, value)
+        }
+        .Bool { value } => {
+            out.push(2u8)
+            out.push(if value { 1u8 } else { 0u8 })
+        }
+        .Vector { value } => {
+            out.push(3u8)
+            ba_core.push_f32_le(mut out, value[0])
+            ba_core.push_f32_le(mut out, value[1])
+            ba_core.push_f32_le(mut out, value[2])
+        }
+        .Color { value } => {
+            out.push(4u8)
+            ba_core.push_f32_le(mut out, value[0])
+            ba_core.push_f32_le(mut out, value[1])
+            ba_core.push_f32_le(mut out, value[2])
+            ba_core.push_f32_le(mut out, value[3])
+        }
+        .String { value } => {
+            out.push(5u8)
+            ba_core.push_u32_le(mut out, value.len().to_u32())
+            let i: u64 = 0u64
+            while i < value.len() {
+                out.push(value.byte(i))
+                i += 1u64
+            }
+        }
+        .Matrix { value } => {
+            out.push(6u8)
+            let i: u64 = 0u64
+            while i < 16u64 {
+                ba_core.push_f32_le(mut out, value[i])
+                i += 1u64
+            }
+        }
+        .Geometry { mesh } => {
+            out.push(7u8)
+            ba_core.push_u32_le(mut out, mesh.positions.len().to_u32())
+            let i: u64 = 0u64
+            while i < mesh.positions.len() {
+                let p = mesh.positions[i]
+                ba_core.push_f32_le(mut out, p[0])
+                ba_core.push_f32_le(mut out, p[1])
+                ba_core.push_f32_le(mut out, p[2])
+                i += 1u64
+            }
+            ba_core.push_u32_le(mut out, mesh.indices.len().to_u32())
+            let k: u64 = 0u64
+            while k < mesh.indices.len() {
+                ba_core.push_u32_le(mut out, mesh.indices[k])
+                k += 1u64
+            }
+        }
+    }
+}
+
+priv fn ports_geo_eval_graph(desc: GeoNodeGraphDesc) -> Result<GeoNodesEvalResult, ba_core.Error> {
+    let order = ports_geo_topological_order(desc)?
+    let outputs = Vec.with_capacity<GeoNodeOutput>(order.len())
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let node_id = order[oi]
+        let ni = ports_geo_node_index(desc, node_id).to_u64()
+        let node = desc.nodes[ni]
+        let out_val: GeoValue = if node.kind == "value" {
+            match ports_geo_resolve_input(desc, node, outputs.view_of(), "value") {
+                .Some(v) => v
+                .None => match ports_geo_param_value(node, "value") {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("geonodes value node has no value input"))
+                }
+            }
+        } else if node.kind == "math" {
+            let av = match ports_geo_input_f32(desc, node, outputs.view_of(), "a") {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("geonodes math node requires numeric input a"))
+            }
+            let bv = match ports_geo_input_f32(desc, node, outputs.view_of(), "b") {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("geonodes math node requires numeric input b"))
+            }
+            let r = if node.op == "add" {
+                av + bv
+            } else if node.op == "subtract" {
+                av - bv
+            } else if node.op == "multiply" {
+                av * bv
+            } else if node.op == "divide" {
+                if bv == 0.0f32 { return .Err(ba_core.err("geonodes math division by zero")) }
+                av / bv
+            } else if node.op == "minimum" {
+                std.f32.min(av, bv)
+            } else if node.op == "maximum" {
+                std.f32.max(av, bv)
+            } else if node.op == "power" {
+                std.f32.pow(av, bv)
+            } else if node.op == "sine" {
+                std.f32.sin(av)
+            } else if node.op == "cosine" {
+                std.f32.cos(av)
+            } else {
+                return .Err(ba_core.err("geonodes unknown math operation"))
+            }
+            GeoValue.Float { value: r }
+        } else if node.kind == "combine_xyz" {
+            let x = match ports_geo_input_f32(desc, node, outputs.view_of(), "x") {
+                .Some(v) => v
+                .None => 0.0f32
+            }
+            let y = match ports_geo_input_f32(desc, node, outputs.view_of(), "y") {
+                .Some(v) => v
+                .None => 0.0f32
+            }
+            let z = match ports_geo_input_f32(desc, node, outputs.view_of(), "z") {
+                .Some(v) => v
+                .None => 0.0f32
+            }
+            GeoValue.Vector { value: [x, y, z] }
+        } else if node.kind == "vector_length" {
+            let vec = match ports_geo_input_vec3(desc, node, outputs.view_of(), "vector") {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("geonodes vector_length requires a vector input"))
+            }
+            GeoValue.Float { value: vec.length() }
+        } else if node.kind == "scale_vector" {
+            let vec = match ports_geo_input_vec3(desc, node, outputs.view_of(), "vector") {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("geonodes scale_vector requires a vector input"))
+            }
+            let s = match ports_geo_input_f32(desc, node, outputs.view_of(), "scale") {
+                .Some(v) => v
+                .None => 1.0f32
+            }
+            let r = vec.scale(s)
+            GeoValue.Vector { value: [r.x, r.y, r.z] }
+        } else if node.kind == "set_position" {
+            let src = match ports_geo_input_mesh(desc, node, outputs.view_of(), "mesh") {
+                .Some(m) => m
+                .None => return .Err(ba_core.err("geonodes set_position requires a mesh input"))
+            }
+            let offset = match ports_geo_input_vec3(desc, node, outputs.view_of(), "offset") {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("geonodes set_position requires an offset input"))
+            }
+            let strength = match ports_geo_param_f32(node, "strength") {
+                .Some(v) => v
+                .None => 1.0f32
+            }
+            let mesh = ShapeMesh {
+                positions: src.positions.clone()
+                normals: src.normals.clone()
+                uvs: src.uvs.clone()
+                indices: src.indices.clone()
+            }
+            let i: u64 = 0u64
+            while i < mesh.positions.len() {
+                let p = mesh.positions[i]
+                let np = math.Vec3.new(p[0], p[1], p[2]).add(offset.scale(strength))
+                let _ = std.Vec.set(mut mesh.positions, i, [np.x, np.y, np.z]) ?? ()
+                i += 1u64
+            }
+            mesh.recompute_normals()
+            GeoValue.Geometry { mesh }
+        } else if node.kind == "translate_mesh" {
+            let src = match ports_geo_input_mesh(desc, node, outputs.view_of(), "mesh") {
+                .Some(m) => m
+                .None => return .Err(ba_core.err("geonodes translate_mesh requires a mesh input"))
+            }
+            let offset = match ports_geo_input_vec3(desc, node, outputs.view_of(), "translation") {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("geonodes translate_mesh requires a translation input"))
+            }
+            let mesh = ShapeMesh { positions: src.positions.clone(), normals: src.normals.clone(), uvs: src.uvs.clone(), indices: src.indices.clone() }
+            let i: u64 = 0u64
+            while i < mesh.positions.len() {
+                let p = mesh.positions[i]
+                let np = math.Vec3.new(p[0], p[1], p[2]).add(offset)
+                let _ = std.Vec.set(mut mesh.positions, i, [np.x, np.y, np.z]) ?? ()
+                i += 1u64
+            }
+            mesh.recompute_normals()
+            GeoValue.Geometry { mesh }
+        } else if node.kind == "join_geometry" {
+            let a = match ports_geo_input_mesh(desc, node, outputs.view_of(), "a") {
+                .Some(m) => m
+                .None => ShapeMesh { positions: Vec.new<[f32; 3]>(), normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices: Vec.new<u32>() }
+            }
+            let b = match ports_geo_input_mesh(desc, node, outputs.view_of(), "b") {
+                .Some(m) => m
+                .None => ShapeMesh { positions: Vec.new<[f32; 3]>(), normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices: Vec.new<u32>() }
+            }
+            let off = a.positions.len().to_u32()
+            let positions = Vec.with_capacity<[f32; 3]>(a.positions.len() + b.positions.len())
+            let i: u64 = 0u64
+            while i < a.positions.len() {
+                positions.push(a.positions[i])
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < b.positions.len() {
+                positions.push(b.positions[j])
+                j += 1u64
+            }
+            let indices = Vec.with_capacity<u32>(a.indices.len() + b.indices.len())
+            let k: u64 = 0u64
+            while k < a.indices.len() {
+                indices.push(a.indices[k])
+                k += 1u64
+            }
+            let m: u64 = 0u64
+            while m < b.indices.len() {
+                indices.push(b.indices[m] + off)
+                m += 1u64
+            }
+            let mesh = ShapeMesh { positions, normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices }
+            mesh.recompute_normals()
+            GeoValue.Geometry { mesh }
+        } else if node.kind == "subdivide" {
+            let src = match ports_geo_input_mesh(desc, node, outputs.view_of(), "mesh") {
+                .Some(m) => m
+                .None => return .Err(ba_core.err("geonodes subdivide requires a mesh input"))
+            }
+            let levels = match ports_geo_param_f32(node, "levels") {
+                .Some(v) => v.to_u32()
+                .None => 1u32
+            }
+            let mesh = src
+            let lvl: u32 = 0u32
+            while lvl < levels {
+                mesh = ports_subdivide_once(mut mesh)?
+                lvl += 1u32
+            }
+            GeoValue.Geometry { mesh }
+        } else {
+            return .Err(ba_core.err("geonodes unknown node kind: ${node.kind}"))
+        }
+        outputs.push(GeoNodeOutput { node_id, socket: "out", value: out_val })
+        oi += 1u64
+    }
+    if ports_geo_node_index(desc, desc.output_node) < 0i64 {
+        return .Err(ba_core.err("geonodes output node is not present in the graph"))
+    }
+    let out_value = match ports_geo_output_value(outputs.view_of(), desc.output_node) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("geonodes output node was not evaluated"))
+    }
+    let mesh = match ports_geo_value_mesh(out_value) {
+        .Some(m) => m
+        .None => return .Err(ba_core.err("geonodes output node did not produce geometry"))
+    }
+    .Ok(GeoNodesEvalResult {
+        mesh
+        outputs
+        evaluated_nodes: order.len().to_u32()
+        cached: false
+        revision: 0u64
+    })
+}
+
+layer GeoNodesPort.Builtin: GeoNodesPort {
+    fn eval_graph(snapshot: ba_scene_graph.Snapshot, desc: GeoNodeGraphDesc) -> Result<GeoNodesEvalResult, ba_core.Error> {
+        let r = ports_geo_eval_graph(desc)?
+        r.revision = snapshot.revision()
+        .Ok(r)
+    }
+
+    fn eval_modifier_stack(snapshot: ba_scene_graph.Snapshot, desc: ModifierStackDesc) -> Result<GeoNodesEvalResult, ba_core.Error> {
+        desc.input_mesh.validate()?
+        let mesh = ShapeMesh {
+            positions: desc.input_mesh.positions.clone()
+            normals: desc.input_mesh.normals.clone()
+            uvs: desc.input_mesh.uvs.clone()
+            indices: desc.input_mesh.indices.clone()
+        }
+        let evaluated: u32 = 0u32
+        let i: u64 = 0u64
+        while i < desc.modifiers.len() {
+            let modifier = desc.modifiers[i]
+            if modifier.enabled {
+                if modifier.kind == "translate" {
+                    let offset = match ports_modifier_param_vec3(modifier, "translation") {
+                        .Some(v) => v
+                        .None => return .Err(ba_core.err("geonodes translate modifier requires a translation value"))
+                    }
+                    let p: u64 = 0u64
+                    while p < mesh.positions.len() {
+                        let q = mesh.positions[p]
+                        let np = math.Vec3.new(q[0], q[1], q[2]).add(offset)
+                        let _ = std.Vec.set(mut mesh.positions, p, [np.x, np.y, np.z]) ?? ()
+                        p += 1u64
+                    }
+                    mesh.recompute_normals()
+                } else if modifier.kind == "scale" {
+                    let s = match ports_modifier_param_f32(modifier, "scale") {
+                        .Some(v) => v
+                        .None => return .Err(ba_core.err("geonodes scale modifier requires a scale value"))
+                    }
+                    let p: u64 = 0u64
+                    while p < mesh.positions.len() {
+                        let q = mesh.positions[p]
+                        let _ = std.Vec.set(mut mesh.positions, p, [q[0] * s, q[1] * s, q[2] * s]) ?? ()
+                        p += 1u64
+                    }
+                    mesh.recompute_normals()
+                } else if modifier.kind == "displace" {
+                    let offset = match ports_modifier_param_vec3(modifier, "offset") {
+                        .Some(v) => v
+                        .None => return .Err(ba_core.err("geonodes displace modifier requires an offset value"))
+                    }
+                    let p: u64 = 0u64
+                    while p < mesh.positions.len() {
+                        let q = mesh.positions[p]
+                        let np = math.Vec3.new(q[0], q[1], q[2]).add(offset)
+                        let _ = std.Vec.set(mut mesh.positions, p, [np.x, np.y, np.z]) ?? ()
+                        p += 1u64
+                    }
+                    mesh.recompute_normals()
+                } else if modifier.kind == "smooth" {
+                    let iterations = match ports_modifier_param_f32(modifier, "iterations") {
+                        .Some(v) => v.to_u32()
+                        .None => 1u32
+                    }
+                    let it: u32 = 0u32
+                    while it < iterations {
+                        let n = mesh.positions.len()
+                        let sums = Vec.filled<math.Vec3>(n, math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+                        let counts = Vec.filled<u32>(n, 0u32)
+                        let t: u64 = 0u64
+                        while t + 2u64 < mesh.indices.len() {
+                            let ia = mesh.indices[t].to_u64()
+                            let ib = mesh.indices[t + 1u64].to_u64()
+                            let ic = mesh.indices[t + 2u64].to_u64()
+                            let pa = mesh.positions[ia]
+                            let pb = mesh.positions[ib]
+                            let pc = mesh.positions[ic]
+                            let va = math.Vec3.new(pa[0], pa[1], pa[2])
+                            let vb = math.Vec3.new(pb[0], pb[1], pb[2])
+                            let vc = math.Vec3.new(pc[0], pc[1], pc[2])
+                            let sa = sums[ia].add(vb.add(vc))
+                            let sb = sums[ib].add(va.add(vc))
+                            let sc = sums[ic].add(va.add(vb))
+                            let ca = counts[ia] + 2u32
+                            let cb = counts[ib] + 2u32
+                            let cc = counts[ic] + 2u32
+                            let _ = std.Vec.set(mut sums, ia, sa) ?? ()
+                            let _ = std.Vec.set(mut sums, ib, sb) ?? ()
+                            let _ = std.Vec.set(mut sums, ic, sc) ?? ()
+                            let _ = std.Vec.set(mut counts, ia, ca) ?? ()
+                            let _ = std.Vec.set(mut counts, ib, cb) ?? ()
+                            let _ = std.Vec.set(mut counts, ic, cc) ?? ()
+                            t += 3u64
+                        }
+                        let v: u64 = 0u64
+                        while v < n {
+                            if counts[v] > 0u32 {
+                                let avg = sums[v].scale(1.0f32 / counts[v].to_f32())
+                                let cur = mesh.positions[v]
+                                let mix = math.Vec3.new(cur[0], cur[1], cur[2]).add(avg).scale(0.5f32)
+                                let _ = std.Vec.set(mut mesh.positions, v, [mix.x, mix.y, mix.z]) ?? ()
+                            }
+                            v += 1u64
+                        }
+                        mesh.recompute_normals()
+                        it += 1u32
+                    }
+                } else if modifier.kind == "subdivide" {
+                    let levels = match ports_modifier_param_f32(modifier, "levels") {
+                        .Some(v) => v.to_u32()
+                        .None => 1u32
+                    }
+                    let lvl: u32 = 0u32
+                    while lvl < levels {
+                        mesh = ports_subdivide_once(mut mesh)?
+                        lvl += 1u32
+                    }
+                } else {
+                    return .Err(ba_core.err("geonodes unknown modifier kind: ${modifier.kind}"))
+                }
+                evaluated += 1u32
+            }
+            i += 1u64
+        }
+        .Ok(GeoNodesEvalResult {
+            mesh
+            outputs: Vec.new<GeoNodeOutput>()
+            evaluated_nodes: evaluated
+            cached: false
+            revision: snapshot.revision()
+        })
+    }
+
+    fn validate_graph(desc: GeoNodeGraphDesc) -> Result<(), ba_core.Error> {
+        let n = desc.nodes.len()
+        if n == 0u64 {
+            return .Err(ba_core.err("geonodes graph has no nodes"))
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let j: u64 = i + 1u64
+            while j < n {
+                if desc.nodes[i].id == desc.nodes[j].id {
+                    return .Err(ba_core.err("geonodes graph has duplicate node id"))
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        if ports_geo_node_index(desc, desc.output_node) < 0i64 {
+            return .Err(ba_core.err("geonodes output node is not present in the graph"))
+        }
+        let l: u64 = 0u64
+        while l < desc.links.len() {
+            let link = desc.links[l]
+            if ports_geo_node_index(desc, link.from_node) < 0i64 || ports_geo_node_index(desc, link.to_node) < 0i64 {
+                return .Err(ba_core.err("geonodes link references an unknown node"))
+            }
+            if link.to_socket.is_empty() {
+                return .Err(ba_core.err("geonodes link requires a target socket"))
+            }
+            l += 1u64
+        }
+        let _order = ports_geo_topological_order(desc)?
+        .Ok(())
+    }
+
+    fn cache_key(desc: GeoNodeGraphDesc) -> Result<[u8; 32], ba_core.Error> {
+        let out = Vec.with_capacity<u8>(256u64)
+        out.push_bytes(b"GNK1")
+        ba_core.push_i32_le(mut out, desc.frame)
+        ba_core.push_u32_le(mut out, desc.output_node)
+        out.push(if desc.use_gpu { 1u8 } else { 0u8 })
+        ba_core.push_u32_le(mut out, desc.nodes.len().to_u32())
+        let i: u64 = 0u64
+        while i < desc.nodes.len() {
+            let node = desc.nodes[i]
+            ba_core.push_u32_le(mut out, node.id)
+            ba_core.push_u32_le(mut out, node.kind.len().to_u32())
+            let k: u64 = 0u64
+            while k < node.kind.len() {
+                out.push(node.kind.byte(k))
+                k += 1u64
+            }
+            ba_core.push_u32_le(mut out, node.op.len().to_u32())
+            let o: u64 = 0u64
+            while o < node.op.len() {
+                out.push(node.op.byte(o))
+                o += 1u64
+            }
+            ba_core.push_u32_le(mut out, node.inputs.len().to_u32())
+            let a: u64 = 0u64
+            while a < node.inputs.len() {
+                let inp = node.inputs[a]
+                ba_core.push_u32_le(mut out, inp.socket.len().to_u32())
+                let b: u64 = 0u64
+                while b < inp.socket.len() {
+                    out.push(inp.socket.byte(b))
+                    b += 1u64
+                }
+                ports_geo_push_value(mut out, inp.value)
+                a += 1u64
+            }
+            ba_core.push_u32_le(mut out, node.params.len().to_u32())
+            let p: u64 = 0u64
+            while p < node.params.len() {
+                let par = node.params[p]
+                ba_core.push_u32_le(mut out, par.name.len().to_u32())
+                let q: u64 = 0u64
+                while q < par.name.len() {
+                    out.push(par.name.byte(q))
+                    q += 1u64
+                }
+ports_geo_push_value(mut out, par.value)
+                p += 1u64
+            }
+            i += 1u64
+        }
+        ba_core.push_u32_le(mut out, desc.links.len().to_u32())
+        let li: u64 = 0u64
+        while li < desc.links.len() {
+            let link = desc.links[li]
+            ba_core.push_u32_le(mut out, link.from_node)
+            ba_core.push_u32_le(mut out, link.to_node)
+            ba_core.push_u32_le(mut out, link.from_socket.len().to_u32())
+            let s1: u64 = 0u64
+            while s1 < link.from_socket.len() {
+                out.push(link.from_socket.byte(s1))
+                s1 += 1u64
+            }
+            ba_core.push_u32_le(mut out, link.to_socket.len().to_u32())
+            let s2: u64 = 0u64
+            while s2 < link.to_socket.len() {
+                out.push(link.to_socket.byte(s2))
+                s2 += 1u64
+            }
+            li += 1u64
+        }
+        .Ok(ba_core.blake3_32(out.view_of()))
+    }
+}
+
+layer GeoNodesPort.Noop: GeoNodesPort {
+    fn eval_graph(snapshot: ba_scene_graph.Snapshot, desc: GeoNodeGraphDesc) -> Result<GeoNodesEvalResult, ba_core.Error> {
+        let _out = desc.output_node
+        .Ok(GeoNodesEvalResult {
+            mesh: ShapeMesh { positions: Vec.new<[f32; 3]>(), normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices: Vec.new<u32>() }
+            outputs: Vec.new<GeoNodeOutput>()
+            evaluated_nodes: 0u32
+            cached: false
+            revision: snapshot.revision()
+        })
+    }
+
+    fn eval_modifier_stack(snapshot: ba_scene_graph.Snapshot, desc: ModifierStackDesc) -> Result<GeoNodesEvalResult, ba_core.Error> {
+        let _obj = desc.object_id
+        .Ok(GeoNodesEvalResult {
+            mesh: desc.input_mesh.clone()
+            outputs: Vec.new<GeoNodeOutput>()
+            evaluated_nodes: 0u32
+            cached: false
+            revision: snapshot.revision()
+        })
+    }
+
+    fn validate_graph(desc: GeoNodeGraphDesc) -> Result<(), ba_core.Error> {
+        let _n = desc.nodes.len()
+        .Ok(())
+    }
+
+    fn cache_key(desc: GeoNodeGraphDesc) -> Result<[u8; 32], ba_core.Error> {
+        let _n = desc.nodes.len()
+        .Ok([0u8; 32])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SolverPort: pure-Blood solvers with zero-copy mesh lease streaming
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SolverKind {
+    FluidFlip
+    FluidSwe
+    ClothXpbd
+    SoftBodyFem
+    SnowMpm
+    Hair
+    RigidBody
+}
+
+@derive(Copy, Eq, Show)
+pub enum SolverBackend {
+    Cpu
+    Gpu
+    External
+}
+
+pub struct SolverDescriptor {
+    pub kind: SolverKind
+    pub name: str
+    pub backends: Vec<SolverBackend>
+    pub supports_zero_copy_lease: bool
+    pub supports_bake: bool
+    pub supports_substeps: bool
+    pub particle_based: bool
+}
+
+pub struct SolverParticleSet {
+    pub positions: Vec<f32>
+    pub velocities: Vec<f32>
+    pub inv_masses: Vec<f32>
+    pub radii: Vec<f32>
+}
+
+pub struct SolverState {
+    pub kind: SolverKind
+    pub frame: i32
+    pub time: f32
+    pub particles: SolverParticleSet
+    pub mesh: ShapeMesh
+    pub constraints: Vec<f32>
+    pub rest_volume: f32
+    pub generation: u64
+}
+
+pub struct SolverStepDesc {
+    pub dt: f32
+    pub substeps: u32
+    pub gravity: math.Vec3
+    pub damping: f32
+    pub floor_height: f32
+    pub restitution: f32
+    pub use_gpu: bool
+}
+
+pub struct SolverStepResult {
+    pub state: SolverState
+    pub substeps_done: u32
+    pub active_count: u64
+}
+
+pub struct SolverSampleDesc {
+    pub frame: i32
+    pub subframe: f32
+    pub include_mesh: bool
+    pub include_particles: bool
+    pub acquire_lease: bool
+}
+
+pub struct SolverFrameSample {
+    pub frame: i32
+    pub subframe: f32
+    pub mesh: ShapeMesh
+    pub particle_positions: Vec<f32>
+    pub particle_velocities: Vec<f32>
+    pub lease: Option<SolverMeshLease>
+}
+
+pub struct SolverBakeRequest {
+    pub frames: FrameSpan
+    pub dt: f32
+    pub substeps: u32
+    pub gravity: math.Vec3
+    pub damping: f32
+    pub floor_height: f32
+    pub restitution: f32
+    pub stream_leases: bool
+}
+
+pub struct SolverBakeResult {
+    pub frames_evaluated: u64
+    pub final_state: SolverState
+    pub samples: Vec<SolverFrameSample>
+    pub leases: Vec<SolverMeshLease>
+    pub cache_bytes: u64
+}
+
+pub struct SolverLeaseDesc {
+    pub frame: i32
+    pub subframe: f32
+    pub element_stride: u32
+    pub include_attributes: bool
+    pub prefer_opaque_fd: bool
+    pub prefer_metal_shared: bool
+    pub event_value: u64
+}
+
+pub service SolverPort default SolverPort.Builtin {
+    fn supported_solvers() -> Vec<SolverKind>
+    fn describe(kind: SolverKind) -> Option<SolverDescriptor>
+    fn step(state: SolverState, desc: SolverStepDesc) -> Result<SolverStepResult, ba_core.Error>
+    fn bake(state: SolverState, request: SolverBakeRequest) -> Result<SolverBakeResult, ba_core.Error>
+    fn sample_frame(state: SolverState, desc: SolverSampleDesc) -> Result<SolverFrameSample, ba_core.Error>
+    fn acquire_mesh_lease(state: SolverState, desc: SolverLeaseDesc) -> Result<SolverMeshLease, ba_core.Error>
+    fn release_mesh_lease(lease_id: u64) -> Result<(), ba_core.Error>
+    fn wait_mesh_lease(lease: SolverMeshLease) -> Result<(), ba_core.Error>
+}
+
+priv fn ports_set_f32(mut v: Vec<f32>, i: u64, x: f32) {
+    let _ = std.Vec.set(mut v, i, x) ?? ()
+}
+
+priv fn ports_solver_step(state: SolverState, desc: SolverStepDesc) -> Result<SolverStepResult, ba_core.Error> {
+    if !std.f32.is_finite(desc.dt) || desc.dt <= 0.0f32 {
+        return .Err(ba_core.err("solver dt must be positive and finite"))
+    }
+    if desc.substeps == 0u32 {
+        return .Err(ba_core.err("solver substeps must be non-zero"))
+    }
+    if !std.f32.is_finite(desc.damping) || desc.damping < 0.0f32 {
+        return .Err(ba_core.err("solver damping must be non-negative and finite"))
+    }
+    if !std.f32.is_finite(desc.restitution) || desc.restitution < 0.0f32 {
+        return .Err(ba_core.err("solver restitution must be non-negative and finite"))
+    }
+    let pos = state.particles.positions.clone()
+    let vel = state.particles.velocities.clone()
+    if (pos.len() % 3u64) != 0u64 {
+        return .Err(ba_core.err("solver particle position buffer must hold xyz triples"))
+    }
+    if vel.len() != pos.len() {
+        return .Err(ba_core.err("solver particle velocity buffer must match position count"))
+    }
+    let count = pos.len() / 3u64
+    if state.particles.inv_masses.len() != count {
+        return .Err(ba_core.err("solver inverse mass count must match particle count"))
+    }
+    let have_radii = !state.particles.radii.is_empty()
+    if have_radii && state.particles.radii.len() != count {
+        return .Err(ba_core.err("solver particle radius count must match particle count"))
+    }
+    let active: u64 = 0u64
+    let sub_dt = desc.dt / desc.substeps.to_f32()
+    let damp_factor = std.f32.exp(0.0f32 - desc.damping * sub_dt)
+    let s: u32 = 0u32
+    while s < desc.substeps {
+        let i: u64 = 0u64
+        while i < count {
+            let inv_m = state.particles.inv_masses[i]
+            if inv_m > 0.0f32 {
+                let idx = i * 3u64
+                let vx = (vel[idx] + desc.gravity.x * sub_dt) * damp_factor
+                let vy = (vel[idx + 1u64] + desc.gravity.y * sub_dt) * damp_factor
+                let vz = (vel[idx + 2u64] + desc.gravity.z * sub_dt) * damp_factor
+                let px = pos[idx] + vx * sub_dt
+                let py_raw = pos[idx + 1u64] + vy * sub_dt
+                let pz = pos[idx + 2u64] + vz * sub_dt
+                let radius = if have_radii { state.particles.radii[i] } else { 0.0f32 }
+                let floor = desc.floor_height + radius
+                let py = if py_raw < floor { floor } else { py_raw }
+                let vy2 = if py_raw < floor { 0.0f32 - vy * desc.restitution } else { vy }
+                ports_set_f32(mut pos, idx, px)
+                ports_set_f32(mut pos, idx + 1u64, py)
+                ports_set_f32(mut pos, idx + 2u64, pz)
+                ports_set_f32(mut vel, idx, vx)
+                ports_set_f32(mut vel, idx + 1u64, vy2)
+                ports_set_f32(mut vel, idx + 2u64, vz)
+            }
+            i += 1u64
+        }
+        s += 1u32
+    }
+    let i2: u64 = 0u64
+    while i2 < count {
+        if state.particles.inv_masses[i2] > 0.0f32 {
+            active += 1u64
+        }
+        i2 += 1u64
+    }
+    let mesh = ShapeMesh {
+        positions: state.mesh.positions.clone()
+        normals: state.mesh.normals.clone()
+        uvs: state.mesh.uvs.clone()
+        indices: state.mesh.indices.clone()
+    }
+    if mesh.positions.len() == count && count > 0u64 {
+        let v: u64 = 0u64
+        while v < count {
+            let idx = v * 3u64
+            let _ = std.Vec.set(mut mesh.positions, v, [pos[idx], pos[idx + 1u64], pos[idx + 2u64]]) ?? ()
+            v += 1u64
+        }
+        mesh.recompute_normals()
+    }
+    let next = SolverState {
+        kind: state.kind
+        frame: state.frame + 1i32
+        time: state.time + desc.dt
+        particles: SolverParticleSet {
+            positions: pos
+            velocities: vel
+            inv_masses: state.particles.inv_masses.clone()
+            radii: state.particles.radii.clone()
+        }
+        mesh
+        constraints: state.constraints.clone()
+        rest_volume: state.rest_volume
+        generation: state.generation + 1u64
+    }
+    .Ok(SolverStepResult { state: next, substeps_done: desc.substeps, active_count: active })
+}
+
+priv fn ports_solver_sample(state: SolverState, desc: SolverSampleDesc) -> Result<SolverFrameSample, ba_core.Error> {
+    let mesh = if desc.include_mesh {
+        ShapeMesh {
+            positions: state.mesh.positions.clone()
+            normals: state.mesh.normals.clone()
+            uvs: state.mesh.uvs.clone()
+            indices: state.mesh.indices.clone()
+        }
+    } else {
+        ShapeMesh { positions: Vec.new<[f32; 3]>(), normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices: Vec.new<u32>() }
+    }
+    let ppos = if desc.include_particles { state.particles.positions.clone() } else { Vec.new<f32>() }
+    let pvel = if desc.include_particles { state.particles.velocities.clone() } else { Vec.new<f32>() }
+    .Ok(SolverFrameSample {
+        frame: desc.frame
+        subframe: desc.subframe
+        mesh
+        particle_positions: ppos
+        particle_velocities: pvel
+        lease: .None
+    })
+}
+
+priv fn ports_solver_describe(kind: SolverKind) -> SolverDescriptor {
+    let name = match kind {
+        .FluidFlip => "fluid_flip"
+        .FluidSwe => "fluid_swe"
+        .ClothXpbd => "cloth_xpbd"
+        .SoftBodyFem => "soft_body_fem"
+        .SnowMpm => "snow_mpm"
+        .Hair => "hair"
+        .RigidBody => "rigid_body"
+    }
+    let particle_based = match kind {
+        .SoftBodyFem => false
+        _ => true
+    }
+    let backends = Vec.with_capacity<SolverBackend>(2u64)
+    backends.push(.Cpu)
+    backends.push(.Gpu)
+    SolverDescriptor {
+        kind
+        name
+        backends
+        supports_zero_copy_lease: true
+        supports_bake: true
+        supports_substeps: true
+        particle_based
+    }
+}
+
+layer SolverPort.Builtin: SolverPort {
+    fn supported_solvers() -> Vec<SolverKind> {
+        let list = Vec.with_capacity<SolverKind>(7u64)
+        list.push(.FluidFlip)
+        list.push(.FluidSwe)
+        list.push(.ClothXpbd)
+        list.push(.SoftBodyFem)
+        list.push(.SnowMpm)
+        list.push(.Hair)
+        list.push(.RigidBody)
+        list
+    }
+
+    fn describe(kind: SolverKind) -> Option<SolverDescriptor> {
+        .Some(ports_solver_describe(kind))
+    }
+
+    fn step(state: SolverState, desc: SolverStepDesc) -> Result<SolverStepResult, ba_core.Error> {
+        ports_solver_step(state, desc)
+    }
+
+    fn bake(state: SolverState, request: SolverBakeRequest) -> Result<SolverBakeResult, ba_core.Error> {
+        if request.frames.step <= 0i32 {
+            return .Err(ba_core.err("solver bake frame step must be positive"))
+        }
+        if request.stream_leases {
+            return .Err(ba_core.err("solver bake lease streaming requires a zero-copy GPU SolverPort layer"))
+        }
+        let cur = request.frames.start.to_i64()
+        let end = request.frames.end.to_i64()
+        let step_f = request.frames.step.to_i64()
+        let samples = Vec.new<SolverFrameSample>()
+        let leases = Vec.new<SolverMeshLease>()
+        let frames_evaluated: u64 = 0u64
+        let cache_bytes: u64 = 0u64
+        let cur_state = state.clone()
+        while cur <= end {
+            let sd = SolverStepDesc {
+                dt: request.dt
+                substeps: request.substeps
+                gravity: request.gravity
+                damping: request.damping
+                floor_height: request.floor_height
+                restitution: request.restitution
+                use_gpu: false
+            }
+            let step_res = ports_solver_step(cur_state, sd)?
+            cur_state = step_res.state
+            frames_evaluated += 1u64
+            let sample = ports_solver_sample(cur_state, SolverSampleDesc {
+                frame: cur.to_i32()
+                subframe: 0.0f32
+                include_mesh: true
+                include_particles: true
+                acquire_lease: false
+            })?
+            samples.push(sample)
+            let mesh_bytes = cur_state.mesh.positions.len() * 12u64 + cur_state.mesh.indices.len() * 4u64
+            cache_bytes = ba_core.checked_add_u64(cache_bytes, mesh_bytes) ?? cache_bytes
+            cur += step_f
+        }
+        .Ok(SolverBakeResult {
+            frames_evaluated
+            final_state: cur_state
+            samples
+            leases
+            cache_bytes
+        })
+    }
+
+    fn sample_frame(state: SolverState, desc: SolverSampleDesc) -> Result<SolverFrameSample, ba_core.Error> {
+        if desc.acquire_lease {
+            return .Err(ba_core.err("solver sample lease streaming requires a zero-copy GPU SolverPort layer"))
+        }
+        ports_solver_sample(state, desc)
+    }
+
+    fn acquire_mesh_lease(state: SolverState, desc: SolverLeaseDesc) -> Result<SolverMeshLease, ba_core.Error> {
+        let _kind = state.kind
+        let _frame = desc.frame
+        .Err(ba_core.err("zero-copy solver mesh leases require a Vulkan OPAQUE_FD or Metal shared-memory SolverPort layer"))
+    }
+
+    fn release_mesh_lease(lease_id: u64) -> Result<(), ba_core.Error> {
+        if lease_id == 0u64 {
+            return .Err(ba_core.err("solver mesh lease id must be non-zero"))
+        }
+        .Ok(())
+    }
+
+    fn wait_mesh_lease(lease: SolverMeshLease) -> Result<(), ba_core.Error> {
+        lease.validate()?
+        match lease.status {
+            .Ready => .Ok(())
+            .Released => .Ok(())
+            .Pending => .Err(ba_core.err("solver mesh lease is still pending"))
+            .Failed => .Err(ba_core.err("solver mesh lease failed"))
+        }
+    }
+}
+
+layer SolverPort.Noop: SolverPort {
+    fn supported_solvers() -> Vec<SolverKind> {
+        Vec.new<SolverKind>()
+    }
+
+    fn describe(kind: SolverKind) -> Option<SolverDescriptor> {
+        let _kind = kind
+        .None
+    }
+
+    fn step(state: SolverState, desc: SolverStepDesc) -> Result<SolverStepResult, ba_core.Error> {
+        .Ok(SolverStepResult { state: state.clone(), substeps_done: desc.substeps, active_count: 0u64 })
+    }
+
+    fn bake(state: SolverState, request: SolverBakeRequest) -> Result<SolverBakeResult, ba_core.Error> {
+        let _span = request.frames
+        .Ok(SolverBakeResult {
+            frames_evaluated: 0u64
+            final_state: state.clone()
+            samples: Vec.new<SolverFrameSample>()
+            leases: Vec.new<SolverMeshLease>()
+            cache_bytes: 0u64
+        })
+    }
+
+    fn sample_frame(state: SolverState, desc: SolverSampleDesc) -> Result<SolverFrameSample, ba_core.Error> {
+        let mesh = if desc.include_mesh {
+            ShapeMesh {
+                positions: state.mesh.positions.clone()
+                normals: state.mesh.normals.clone()
+                uvs: state.mesh.uvs.clone()
+                indices: state.mesh.indices.clone()
+            }
+        } else {
+            ShapeMesh { positions: Vec.new<[f32; 3]>(), normals: Vec.new<[f32; 3]>(), uvs: Vec.new<[f32; 2]>(), indices: Vec.new<u32>() }
+        }
+        let ppos = if desc.include_particles { state.particles.positions.clone() } else { Vec.new<f32>() }
+        let pvel = if desc.include_particles { state.particles.velocities.clone() } else { Vec.new<f32>() }
+        .Ok(SolverFrameSample { frame: desc.frame, subframe: desc.subframe, mesh, particle_positions: ppos, particle_velocities: pvel, lease: .None })
+    }
+
+    fn acquire_mesh_lease(state: SolverState, desc: SolverLeaseDesc) -> Result<SolverMeshLease, ba_core.Error> {
+        let stride = if desc.element_stride == 0u32 { 12u32 } else { desc.element_stride }
+        let pos_id = ba_core.next_id()
+        let idx_id = ba_core.next_id()
+        let positions = ports_noop_external_lease(pos_id, stride.to_u64(), 1u64, stride, desc.event_value)
+        let indices = ports_noop_external_lease(idx_id, 4u64, 0u64, 4u32, desc.event_value)
+        let attrs: Option<ExternalLease> = if desc.include_attributes {
+            let attr_id = ba_core.next_id()
+            let attr_lease = ports_noop_external_lease(attr_id, stride.to_u64(), 1u64, stride, desc.event_value)
+            .Some(attr_lease)
+        } else {
+            .None
+        }
+        .Ok(SolverMeshLease {
+            lease_id: pos_id
+            generation: state.generation
+            frame: desc.frame
+            subframe: desc.subframe
+            solver_kind: state.kind
+            vertex_count: 1u64
+            index_count: 0u64
+            vertex_stride: stride
+            index_format: .U32
+            bind_group_slot: 0u32
+            positions
+            indices
+            attributes: attrs
+            status: .Released
+        })
+    }
+
+    fn release_mesh_lease(lease_id: u64) -> Result<(), ba_core.Error> {
+        let _id = lease_id
+        .Ok(())
+    }
+
+    fn wait_mesh_lease(lease: SolverMeshLease) -> Result<(), ba_core.Error> {
+        let _id = lease.lease_id
+        .Ok(())
+    }
+}
+
+/// Default bundle wiring every port to its pure-Blood builtin layer.
+/// Callers can provide { BuiltinPorts } and override a single port by adding its Wave 3 layer
+/// (same-service wrapping layers sit left-to-right above the builtin base).
+pub layer BuiltinPorts = { AnimPort.Builtin, ShapePort.Builtin, ImagingPort.Builtin, GpuPort.Builtin, GeoNodesPort.Builtin, SolverPort.Builtin }
+
+/// Explicit no-op bundle for tests and dry-run graph construction.
+pub layer NoopPorts = { AnimPort.Noop, ShapePort.Noop, ImagingPort.Noop, GpuPort.Noop, GeoNodesPort.Noop, SolverPort.Noop }

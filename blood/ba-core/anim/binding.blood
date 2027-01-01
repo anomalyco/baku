@@ -1,0 +1,1137 @@
+namespace ba_core.anim
+
+priv fn abn_set_vec3(target: math.Vec3, index: i32, value: f32, property: str) -> Result<math.Vec3, ba_core.Error> {
+    ba_core.ensure(index >= 0i32 && index < 3i32, "invalid $property component $index")?
+    ba_core.ensure(std.f32.is_finite(value), "non-finite $property[$index] animation value")?
+    let out: math.Vec3 = math.Vec3.new(target.x, target.y, target.z)
+    if index == 0i32 {
+        out.x = value
+    } else if index == 1i32 {
+        out.y = value
+    } else {
+        out.z = value
+    }
+    return .Ok(out)
+}
+
+priv fn abn_set_scalar(_target: f32, index: i32, value: f32, property: str) -> Result<f32, ba_core.Error> {
+    ba_core.ensure(index == 0i32 || index == -1i32, "invalid $property component $index")?
+    ba_core.ensure(std.f32.is_finite(value), "non-finite $property[$index] animation value")?
+    return .Ok(value)
+}
+
+/// Set one scalar component of an animated object or bone transform.
+///
+/// Returns true when property names a transform channel and the value was
+/// applied, or false for unrelated RNA properties. Quaternion components
+/// follow Blender's RNA order (w, x, y, z); axis-angle components are
+/// (angle, x, y, z).
+pub fn apply_transform(mut transform: Transform, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    match property {
+        "location" => {
+            transform.location = abn_set_vec3(transform.location, index, value, property)?
+            return .Ok(true)
+        }
+        "rotation_euler" => {
+            transform.rotation_euler = abn_set_vec3(transform.rotation_euler, index, value, property)?
+            return .Ok(true)
+        }
+        "rotation_quaternion" => {
+            ba_core.ensure(index >= 0i32 && index < 4i32, "invalid rotation_quaternion component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite rotation_quaternion[$index] animation value")?
+            let q = transform.rotation_quaternion
+            let components: [f32; 4] = [q.x, q.y, q.z, q.w]
+            let component: u64 = (index.to_u64() + 3u64) % 4u64
+            components[component] = value
+            transform.rotation_quaternion = math.Quat.from_xyzw(components[0], components[1], components[2], components[3])
+            return .Ok(true)
+        }
+        "rotation_axis_angle" => {
+            ba_core.ensure(index >= 0i32 && index < 4i32, "invalid rotation_axis_angle component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite rotation_axis_angle[$index] animation value")?
+            let ax = transform.axis
+            if index == 0i32 {
+                transform.angle = value
+            } else if index == 1i32 {
+                transform.axis = math.Vec3.new(value, ax.y, ax.z)
+            } else if index == 2i32 {
+                transform.axis = math.Vec3.new(ax.x, value, ax.z)
+            } else {
+                transform.axis = math.Vec3.new(ax.x, ax.y, value)
+            }
+            return .Ok(true)
+        }
+        "scale" => {
+            transform.scale = abn_set_vec3(transform.scale, index, value, property)?
+            return .Ok(true)
+        }
+        "rotation_mode" => {
+            ba_core.ensure(index == 0i32 || index == -1i32, "invalid rotation_mode component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite rotation_mode animation value")?
+            transform.rotation_mode = std.f32.round(value).to_i32()
+            return .Ok(true)
+        }
+        _ => return .Ok(false)
+    }
+}
+
+priv fn abn_is_transform_property(property: str) -> bool {
+    if property == "location" {
+        return true
+    }
+    if property == "rotation_euler" {
+        return true
+    }
+    if property == "rotation_quaternion" {
+        return true
+    }
+    if property == "rotation_axis_angle" {
+        return true
+    }
+    if property == "rotation_mode" {
+        return true
+    }
+    return property == "scale"
+}
+
+/// Parse head["quoted name"]rest and return the unescaped name and rest.
+/// Returns Ok(None) when the path does not start with this head.
+pub fn parse_named(path: str, head: str) -> Result<Option<(str, str)>, ba_core.Error> {
+    let rest_opt = ba_core.str_strip_prefix(path, head)
+    if rest_opt is .None {
+        return .Ok(.None)
+    }
+    let rest = match rest_opt {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if !std.text.starts_with(rest, "[") {
+        return .Ok(.None)
+    }
+    let base: u64 = 1u64
+    if rest.len() <= base {
+        return .Ok(.None)
+    }
+    let quote: u8 = rest.byte(base)
+    if quote != 34u8 && quote != 39u8 {
+        return .Ok(.None)
+    }
+    let quote_code: u32 = quote.to_u32()
+    let name_b = std.text.Builder.new()
+    let at: u64 = base + 1u64
+    while true {
+        if at >= rest.len() {
+            return .Err(ba_core.err("unterminated quoted name in RNA path $path"))
+        }
+        let dec = std.text.decode_char(rest, at)
+        let ch: u32 = dec.c
+        if ch == 92u32 {
+            let next_at: u64 = at + dec.len
+            if next_at >= rest.len() {
+                return .Err(ba_core.err("trailing escape in RNA path $path"))
+            }
+            let esc = std.text.decode_char(rest, next_at)
+            let _ = name_b.push_scalar(esc.c)
+            at = next_at + esc.len
+        } else if ch == quote_code {
+            let after_at: u64 = at + dec.len
+            if after_at >= rest.len() || rest.byte(after_at) != 93u8 {
+                return .Err(ba_core.err("missing closing bracket in RNA path $path"))
+            }
+            let after: str = rest[after_at + 1u64..rest.len()].clone()
+            let name: str = name_b.to_str()
+            return .Ok(.Some((name, after)))
+        } else {
+            let _ = name_b.push_scalar(ch)
+            at = at + dec.len
+        }
+    }
+    return .Ok(.None)
+}
+
+priv fn abn_strip_datablock_prefix(path: str, prefixes: [str]) -> str {
+    for prefix in prefixes {
+        if std.text.starts_with(path, prefix) {
+            return path[prefix.len()..path.len()].clone()
+        }
+    }
+    return path.clone()
+}
+
+/// Apply an action's object-level transform channels onto base.
+///
+/// Paths that belong to other datablocks (for example pose bones or material
+/// nodes on a shared action evaluation) are ignored.
+pub fn object_transform(values: Values, base: Transform) -> Result<Transform, ba_core.Error> {
+    let transform: Transform = base.clone()
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let index = key.index.to_i32()
+        let property = key.path
+        let value = entry.1
+        let _used = apply_transform(mut transform, property, index, value)?
+    }
+    return .Ok(transform)
+}
+
+/// Apply all pose-bone transform channels in values to the local pose.
+///
+/// Bone paths use pose.bones["name"].property with Blender-style escaped
+/// names. Non-pose curves and non-transform properties such as constraints
+/// are ignored.
+pub fn apply_pose(values: Values, names: Map<str, u64>, mut local: [Transform]) -> Result<(), ba_core.Error> {
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let index = key.index.to_i32()
+        let path = key.path
+        let value = entry.1
+        if !std.text.starts_with(path, "pose.bones[") {
+            continue
+        }
+        let named_opt = parse_named(path, "pose.bones")?
+        let named = match named_opt {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("invalid pose bone RNA path $path")),
+        }
+        let name = named.0
+        let rest = named.1
+        let prop_opt = ba_core.str_strip_prefix(rest, ".")
+        if prop_opt is .None {
+            continue
+        }
+        let prop = match prop_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !abn_is_transform_property(prop) {
+            continue
+        }
+        let bone_opt = names.lookup_str(name)
+        if bone_opt is .None {
+            continue
+        }
+        let bone = match bone_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if bone >= local.len() {
+            return .Err(ba_core.err("pose bone index $bone out of range for $name"))
+        }
+        let channel: Transform = local[bone].clone()
+        let changed = apply_transform(mut channel, prop, index, value)?
+        if !changed {
+            return .Err(ba_core.err("unhandled pose bone property $prop in $path"))
+        }
+        local[bone] = channel
+    }
+    return .Ok(())
+}
+
+/// Apply shape-key influence and evaluation-time channels in values.
+///
+/// Key-block paths use key_blocks["name"].value (and eval_time / time
+/// for absolute shape keys), with escaped names handled like pose bones.
+pub fn apply_shapes(values: Values, keys: ba_blend.ShapeKeys, mut weights: [f32], mut time: f32) -> Result<(), ba_core.Error> {
+    ba_core.ensure(weights.len() == keys.blocks.len(), "shape key weight count mismatch: ${weights.len()} weights for ${keys.blocks.len()} blocks")?
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let index = key.index.to_i32()
+        let raw_path = key.path
+        let value = entry.1
+        let path = abn_strip_datablock_prefix(raw_path, ["shape_keys.", "data.shape_keys."])
+        if path == "eval_time" || path == "time" || path == "ctime" || path == "frame" {
+            ba_core.ensure(index == 0i32 || index == -1i32, "invalid shape key evaluation time component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite shape key evaluation time animation value")?
+            time = value
+            continue
+        }
+        if !std.text.starts_with(path, "key_blocks[") {
+            continue
+        }
+        let block_opt: Option<u64> = .None
+        let named_opt = parse_named(path, "key_blocks")?
+        if named_opt is .Some(named) {
+            let name = named.0.clone()
+            let rest = named.1.clone()
+            if rest != ".value" {
+                continue
+            }
+            ba_core.ensure(index == 0i32 || index == -1i32, "invalid shape key value component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite shape key $name animation value")?
+            let found: Option<u64> = .None
+            let bi: u64 = 0u64
+            while bi < keys.blocks.len() {
+                if keys.blocks[bi].name == name {
+                    found = .Some(bi)
+                    break
+                }
+                bi += 1u64
+            }
+            if found is .None {
+                continue
+            }
+            block_opt = found
+        } else {
+            let inner_opt = ba_core.str_strip_prefix(path, "key_blocks[")
+            let inner = match inner_opt {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("invalid shape key RNA path $path")),
+            }
+            let parts_opt = ba_core.str_split_once(inner, "]")
+            let parts = match parts_opt {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("invalid shape key RNA path $path")),
+            }
+            let digits = parts.0
+            let rest = parts.1
+            let all_digits = digits.len() > 0u64 && abn_all_ascii_digits(digits)
+            if !all_digits {
+                return .Err(ba_core.err("invalid shape key RNA path $path"))
+            }
+            if rest != ".value" {
+                continue
+            }
+            ba_core.ensure(index == 0i32 || index == -1i32, "invalid shape key value component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite shape key [$digits] animation value")?
+            let idx_opt = abn_parse_usize(digits)
+            if idx_opt is .None {
+                continue
+            }
+            let idx = match idx_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if idx >= keys.blocks.len() {
+                continue
+            }
+            block_opt = .Some(idx)
+        }
+        if block_opt is .Some(block) {
+            if block < weights.len() {
+                weights[block] = value
+            }
+        }
+    }
+    return .Ok(())
+}
+
+priv fn abn_all_ascii_digits(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn abn_parse_usize(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let start: u64 = if s.byte(0u64) == 43u8 { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        let mul_opt = ba_core.checked_mul_u64(acc, 10u64)
+        let mul = match mul_opt {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let add_opt = ba_core.checked_add_u64(mul, d)
+        let next = match add_opt {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        acc = next
+        i += 1u64
+    }
+    return .Some(acc)
+}
+
+priv fn abn_strip_data_prefix(property: str) -> str {
+    let stripped = ba_core.str_strip_prefix(property, "data.")
+    match stripped {
+        .Some(v) => return v,
+        .None => return property.clone(),
+    }
+}
+
+priv fn abn_check_value(value: f32, property: str, index: i32) -> Result<f32, ba_core.Error> {
+    ba_core.ensure(std.f32.is_finite(value), "non-finite $property[$index] animation value")?
+    return .Ok(value)
+}
+
+/// Set one animated camera-data property such as lens, shift_x,
+/// clip_start or dof.focus_distance.
+pub fn apply_camera(mut camera: ba_blend.Camera, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    let prop = abn_strip_data_prefix(property)
+    let val = abn_check_value(value, prop, index)?
+    if prop == "lens" {
+        camera.lens = abn_set_scalar(camera.lens, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "sensor_x" || prop == "sensor_width" {
+        camera.sensor_x = abn_set_scalar(camera.sensor_x, index, val, prop)?
+        camera.sensor_width = camera.sensor_x
+        return .Ok(true)
+    }
+    if prop == "sensor_y" || prop == "sensor_height" {
+        camera.sensor_y = abn_set_scalar(camera.sensor_y, index, val, prop)?
+        camera.sensor_height = camera.sensor_y
+        return .Ok(true)
+    }
+    if prop == "shift_x" || prop == "shiftx" {
+        camera.shift_x = abn_set_scalar(camera.shift_x, index, val, prop)?
+        camera.shiftx = camera.shift_x
+        return .Ok(true)
+    }
+    if prop == "shift_y" || prop == "shifty" {
+        camera.shift_y = abn_set_scalar(camera.shift_y, index, val, prop)?
+        camera.shifty = camera.shift_y
+        return .Ok(true)
+    }
+    if prop == "clip_start" || prop == "clipsta" {
+        camera.clip_start = abn_set_scalar(camera.clip_start, index, val, prop)?
+        camera.clipsta = camera.clip_start
+        return .Ok(true)
+    }
+    if prop == "clip_end" || prop == "clipend" {
+        camera.clip_end = abn_set_scalar(camera.clip_end, index, val, prop)?
+        camera.clipend = camera.clip_end
+        return .Ok(true)
+    }
+    if prop == "ortho_scale" {
+        camera.ortho_scale = abn_set_scalar(camera.ortho_scale, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "focus_distance" || prop == "dof.focus_distance" {
+        camera.focus_distance = abn_set_scalar(camera.focus_distance, index, val, prop)?
+        camera.dof.focus_distance = camera.focus_distance
+        return .Ok(true)
+    }
+    if prop == "aperture_fstop" || prop == "dof.aperture_fstop" {
+        camera.aperture_fstop = abn_set_scalar(camera.aperture_fstop, index, val, prop)?
+        camera.dof.aperture_fstop = camera.aperture_fstop
+        return .Ok(true)
+    }
+    if prop == "aperture_rotation" || prop == "dof.aperture_rotation" {
+        camera.aperture_rotation = abn_set_scalar(camera.aperture_rotation, index, val, prop)?
+        camera.dof.aperture_rotation = camera.aperture_rotation
+        return .Ok(true)
+    }
+    if prop == "aperture_ratio" || prop == "dof.aperture_ratio" {
+        camera.aperture_ratio = abn_set_scalar(camera.aperture_ratio, index, val, prop)?
+        camera.dof.aperture_ratio = camera.aperture_ratio
+        return .Ok(true)
+    }
+    if prop == "aperture_blades" || prop == "dof.aperture_blades" {
+        ba_core.ensure(index == 0i32 || index == -1i32, "invalid $prop component $index")?
+        let blades = std.f32.round(val).to_i32()
+        camera.aperture_blades = blades
+        camera.dof.aperture_blades = blades
+        return .Ok(true)
+    }
+    if prop == "use_dof" || prop == "dof.use_dof" {
+        ba_core.ensure(index == 0i32 || index == -1i32, "invalid $prop component $index")?
+        let enabled = val != 0.0f32
+        camera.use_dof = enabled
+        camera.dof.enabled = enabled
+        return .Ok(true)
+    }
+    return .Ok(false)
+}
+
+/// Apply all camera-data channels in values.
+pub fn apply_camera_values(mut camera: ba_blend.Camera, values: Values) -> Result<(), ba_core.Error> {
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let index = key.index.to_i32()
+        let property = key.path
+        let value = entry.1
+        let _used = apply_camera(mut camera, property, index, value)?
+    }
+    return .Ok(())
+}
+
+/// Set one animated light-data property such as energy, color,
+/// spot_size, shadow_soft_size or size.
+pub fn apply_light(mut light: ba_blend.Light, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    let prop = abn_strip_data_prefix(property)
+    let val = abn_check_value(value, prop, index)?
+    if prop == "energy" || prop == "energy_new" {
+        light.energy = abn_set_scalar(light.energy, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "exposure" {
+        light.exposure = abn_set_scalar(light.exposure, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "temperature" {
+        light.temperature = abn_set_scalar(light.temperature, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "radius" || prop == "shadow_soft_size" {
+        light.radius = abn_set_scalar(light.radius, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "spot_size" || prop == "spotsize" {
+        light.spot_size = abn_set_scalar(light.spot_size, index, val, prop)?
+        light.spotsize = light.spot_size
+        return .Ok(true)
+    }
+    if prop == "spot_blend" || prop == "spotblend" {
+        light.spot_blend = abn_set_scalar(light.spot_blend, index, val, prop)?
+        light.spotblend = light.spot_blend
+        return .Ok(true)
+    }
+    if prop == "sun_angle" || prop == "angle" {
+        light.sun_angle = abn_set_scalar(light.sun_angle, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "size" || prop == "area_size" {
+        light.area_size = abn_set_scalar(light.area_size, index, val, prop)?
+        light.area_size_x = light.area_size
+        return .Ok(true)
+    }
+    if prop == "size_y" || prop == "area_sizey" || prop == "area_size_y" {
+        light.area_size_y = abn_set_scalar(light.area_size_y, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "size_z" || prop == "area_sizez" || prop == "area_size_z" {
+        light.area_size_z = abn_set_scalar(light.area_size_z, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "spread" || prop == "area_spread" {
+        light.area_spread = abn_set_scalar(light.area_spread, index, val, prop)?
+        return .Ok(true)
+    }
+    if prop == "color" {
+        ba_core.ensure(index >= 0i32 && index < 3i32, "invalid color component $index")?
+        let channel: u64 = index.to_u64()
+        light.color[channel] = val
+        light.rgb[channel] = val
+        if index == 0i32 {
+            light.r = val
+        } else if index == 1i32 {
+            light.g = val
+        } else {
+            light.b = val
+        }
+        return .Ok(true)
+    }
+    if prop == "r" {
+        light.r = abn_set_scalar(light.r, index, val, prop)?
+        light.color[0u64] = val
+        light.rgb[0u64] = val
+        return .Ok(true)
+    }
+    if prop == "g" {
+        light.g = abn_set_scalar(light.g, index, val, prop)?
+        light.color[1u64] = val
+        light.rgb[1u64] = val
+        return .Ok(true)
+    }
+    if prop == "b" {
+        light.b = abn_set_scalar(light.b, index, val, prop)?
+        light.color[2u64] = val
+        light.rgb[2u64] = val
+        return .Ok(true)
+    }
+    if prop == "use_shadow" {
+        ba_core.ensure(index == 0i32 || index == -1i32, "invalid $prop component $index")?
+        let enabled = val != 0.0f32
+        light.use_shadow = enabled
+        if enabled {
+            light.mode = light.mode | 1u32
+        } else {
+            light.mode = light.mode & 0xffff_fffeu32
+        }
+        return .Ok(true)
+    }
+    if prop == "use_soft_falloff" {
+        ba_core.ensure(index == 0i32 || index == -1i32, "invalid $prop component $index")?
+        let enabled = val != 0.0f32
+        light.use_soft_falloff = enabled
+        if enabled {
+            light.mode = light.mode | 0x0020_0000u32
+        } else {
+            light.mode = light.mode & 0xffdf_ffffu32
+        }
+        return .Ok(true)
+    }
+    if prop == "use_temperature" {
+        ba_core.ensure(index == 0i32 || index == -1i32, "invalid $prop component $index")?
+        let enabled = val != 0.0f32
+        light.use_temperature = enabled
+        if enabled {
+            light.mode = light.mode | 0x0100_0000u32
+        } else {
+            light.mode = light.mode & 0xfeff_ffffu32
+        }
+        return .Ok(true)
+    }
+    if prop == "normalize" || prop == "use_normalize" || prop == "normalized" {
+        ba_core.ensure(index == 0i32 || index == -1i32, "invalid $prop component $index")?
+        let enabled = val != 0.0f32
+        light.normalized = enabled
+        if enabled {
+            light.mode = light.mode & 0xfdff_ffffu32
+        } else {
+            light.mode = light.mode | 0x0200_0000u32
+        }
+        return .Ok(true)
+    }
+    return .Ok(false)
+}
+
+/// Apply all light-data channels in values.
+pub fn apply_light_values(mut light: ba_blend.Light, values: Values) -> Result<(), ba_core.Error> {
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let index = key.index.to_i32()
+        let property = key.path
+        let value = entry.1
+        let _used = apply_light(mut light, property, index, value)?
+    }
+    return .Ok(())
+}
+
+/// Alias for apply_light using Blender's legacy Lamp name.
+pub fn apply_lamp(mut light: ba_blend.Light, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    return apply_light(mut light, property, index, value)
+}
+
+/// Alias for apply_light_values.
+pub fn apply_lamp_values(mut light: ba_blend.Light, values: Values) -> Result<(), ba_core.Error> {
+    return apply_light_values(mut light, values)
+}
+
+/// Types that can receive animated material or shader-node channels.
+pub trait MaterialTarget {
+    fn node_tree_apply(mut m: Self, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error>
+    fn apply_direct(mut m: Self, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error>
+}
+
+impl MaterialTarget for ba_blend.NodeTree {
+    fn node_tree_apply(mut m: ba_blend.NodeTree, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+        return abn_apply_socket_path(mut m, property, index, value)
+    }
+    fn apply_direct(mut m: ba_blend.NodeTree, _property: str, _index: i32, _value: f32) -> Result<bool, ba_core.Error> {
+        return .Ok(false)
+    }
+}
+
+impl MaterialTarget for ba_blend.Material {
+    fn node_tree_apply(mut m: ba_blend.Material, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+        let tree_opt = m.node_tree.clone()
+        match tree_opt {
+            .Some(tree) => {
+                let changed = abn_apply_socket_path(mut tree, property, index, value)?
+                m.node_tree = .Some(tree)
+                return .Ok(changed)
+            }
+            .None => return .Ok(false),
+        }
+    }
+    fn apply_direct(mut m: ba_blend.Material, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+        if property == "diffuse_color" || property == "base_color" {
+            ba_core.ensure(index >= 0i32 && index < 4i32, "invalid $property component $index")?
+            let channel: u64 = index.to_u64()
+            m.base_color[channel] = value
+            if index == 0i32 {
+                m.r = value
+            } else if index == 1i32 {
+                m.g = value
+            } else if index == 2i32 {
+                m.b = value
+            } else {
+                m.a = value
+            }
+            return .Ok(true)
+        }
+        if property == "r" {
+            m.r = abn_set_scalar(m.r, index, value, property)?
+            m.base_color[0u64] = value
+            return .Ok(true)
+        }
+        if property == "g" {
+            m.g = abn_set_scalar(m.g, index, value, property)?
+            m.base_color[1u64] = value
+            return .Ok(true)
+        }
+        if property == "b" {
+            m.b = abn_set_scalar(m.b, index, value, property)?
+            m.base_color[2u64] = value
+            return .Ok(true)
+        }
+        if property == "a" || property == "alpha" {
+            m.a = abn_set_scalar(m.a, index, value, property)?
+            m.base_color[3u64] = value
+            return .Ok(true)
+        }
+        if property == "metallic" {
+            m.metallic = abn_set_scalar(m.metallic, index, value, property)?
+            return .Ok(true)
+        }
+        if property == "roughness" {
+            m.roughness = abn_set_scalar(m.roughness, index, value, property)?
+            return .Ok(true)
+        }
+        return .Ok(false)
+    }
+}
+
+/// Socket selector parsed from a node-tree RNA path (inputs[1] or inputs["Strength"]).
+@derive(Eq, Show)
+pub enum SocketSelector {
+    /// Zero-based index into the node's input or output socket list.
+    Index(u64),
+    /// Socket identifier or UI name.
+    Name(str),
+}
+
+priv fn abn_parse_socket_selector(input: str, path: str) -> Result<(SocketSelector, str), ba_core.Error> {
+    if input.len() == 0u64 {
+        return .Err(ba_core.err("missing closing socket bracket in RNA path $path"))
+    }
+    let first: u8 = input.byte(0u64)
+    if first == 34u8 || first == 39u8 {
+        let quote: u8 = first
+        let quote_code: u32 = quote.to_u32()
+        let name_b = std.text.Builder.new()
+        let at: u64 = 1u64
+        while true {
+            if at >= input.len() {
+                return .Err(ba_core.err("unterminated quoted socket name in RNA path $path"))
+            }
+            let dec = std.text.decode_char(input, at)
+            let ch: u32 = dec.c
+            if ch == 92u32 {
+                let next_at: u64 = at + dec.len
+                if next_at >= input.len() {
+                    return .Err(ba_core.err("trailing escape in RNA path $path"))
+                }
+                let esc = std.text.decode_char(input, next_at)
+                let _ = name_b.push_scalar(esc.c)
+                at = next_at + esc.len
+            } else if ch == quote_code {
+                let after_at: u64 = at + dec.len
+                if after_at >= input.len() || input.byte(after_at) != 93u8 {
+                    return .Err(ba_core.err("missing closing socket bracket in RNA path $path"))
+                }
+                let after: str = input[after_at + 1u64..input.len()].clone()
+                let name: str = name_b.to_str()
+                return .Ok((SocketSelector.Name(name), after))
+            } else {
+                let _ = name_b.push_scalar(ch)
+                at = at + dec.len
+            }
+        }
+    }
+    let close_opt = ba_core.str_find(input, "]")
+    let close = match close_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing closing socket bracket in RNA path $path")),
+    }
+    let digits: str = input[0u64..close].clone()
+    let index_opt = abn_parse_usize(digits)
+    let index = match index_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("invalid socket index in RNA path $path")),
+    }
+    let after: str = input[close + 1u64..input.len()].clone()
+    return .Ok((SocketSelector.Index(index), after))
+}
+
+priv fn abn_socket_index_named(sockets: [ba_blend.Socket], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sockets.len() {
+        if sockets[i].identifier == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < sockets.len() {
+        if sockets[j].name == name {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    return .None
+}
+
+priv fn abn_socket_index_either(sockets: [ba_blend.Socket], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sockets.len() {
+        if sockets[i].identifier == name || sockets[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn abn_find_socket(sockets: [ba_blend.Socket], selector: SocketSelector) -> Option<u64> {
+    let sel = selector.clone()
+    match sel {
+        .Index(index) => {
+            if index < sockets.len() {
+                return .Some(index)
+            }
+            return .None
+        }
+        .Name(name) => return abn_socket_index_named(sockets, name),
+    }
+}
+
+/// Parse a node-tree socket default_value RNA path into (node_name, is_output, selector).
+///
+/// Accepts both nodes["Name"].inputs[0].default_value and
+/// nodes["Name"].outputs["Value"].default_value (with optional node_tree. or
+/// nodetree. prefixes). Returns Ok(None) for non-socket paths.
+pub fn parse_node_socket_default_path(path: str) -> Result<Option<(str, bool, SocketSelector)>, ba_core.Error> {
+    let p1 = abn_strip_data_prefix(path)
+    let p2 = abn_strip_datablock_prefix(p1, ["node_tree.", "nodetree."])
+    if !std.text.starts_with(p2, "nodes[") {
+        return .Ok(.None)
+    }
+    let named_opt = parse_named(p2, "nodes")?
+    let named = match named_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("invalid node RNA path $p2")),
+    }
+    let node_name = named.0
+    let rest0 = named.1
+    let inputs_opt = ba_core.str_strip_prefix(rest0, ".inputs[")
+    let is_output: bool = false
+    let rest1: str = ""
+    match inputs_opt {
+        .Some(v) => rest1 = v,
+        .None => {
+            let outputs_opt = ba_core.str_strip_prefix(rest0, ".outputs[")
+            match outputs_opt {
+                .Some(v) => {
+                    is_output = true
+                    rest1 = v
+                }
+                .None => return .Ok(.None),
+            }
+        }
+    }
+    let parsed = abn_parse_socket_selector(rest1, p2)?
+    let selector = parsed.0
+    let rest = parsed.1
+    if rest != ".default_value" {
+        return .Ok(.None)
+    }
+    return .Ok(.Some((node_name, is_output, selector)))
+}
+
+priv fn abn_set_socket_value(mut socket: ba_blend.Socket, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    let dv = socket.default.clone()
+    match dv {
+        .Float(current) => {
+            let updated = abn_set_scalar(current, index, value, "socket default_value")?
+            socket.default = ba_blend.SocketValue.Float(updated)
+            return .Ok(true)
+        }
+        .Color(color) => {
+            ba_core.ensure(index >= 0i32 && index < 4i32, "invalid color socket component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite color socket animation value")?
+            let c: [f32; 4] = color
+            c[index.to_u64()] = value
+            socket.default = ba_blend.SocketValue.Color(c)
+            return .Ok(true)
+        }
+        .Vector(vector) => {
+            ba_core.ensure(index >= 0i32 && index < 3i32, "invalid vector socket component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite vector socket animation value")?
+            let v: [f32; 4] = vector
+            v[index.to_u64()] = value
+            socket.default = ba_blend.SocketValue.Vector(v)
+            return .Ok(true)
+        }
+        .Int(_current) => {
+            ba_core.ensure(index == 0i32 || index == -1i32, "invalid integer socket component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite integer socket value")?
+            socket.default = ba_blend.SocketValue.Int(std.f32.round(value).to_i32())
+            return .Ok(true)
+        }
+        .Menu(_current) => {
+            ba_core.ensure(index == 0i32 || index == -1i32, "invalid menu socket component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite menu socket value")?
+            socket.default = ba_blend.SocketValue.Menu(std.f32.round(value).to_i32())
+            return .Ok(true)
+        }
+        .Bool(_current) => {
+            ba_core.ensure(index == 0i32 || index == -1i32, "invalid boolean socket component $index")?
+            ba_core.ensure(std.f32.is_finite(value), "non-finite boolean socket value")?
+            socket.default = ba_blend.SocketValue.Bool(value != 0.0f32)
+            return .Ok(true)
+        }
+        other => {
+            socket.default = other
+            return .Ok(false)
+        }
+    }
+}
+
+priv fn abn_sync_typed_node(mut node: ba_blend.Node, socket_index: u64) {
+    if socket_index >= node.inputs.len() {
+        return
+    }
+    let updated = node.inputs[socket_index].clone()
+    let p_opt = node.principled.clone()
+    match p_opt {
+        .Some(principled) => {
+            if socket_index < principled.inputs.len() {
+                principled.inputs[socket_index] = updated
+            }
+            let bc = abn_socket_index_either(principled.inputs.view_of(), "Base Color")
+            if bc is .Some(i) {
+                principled.base_color = principled.inputs[i].color()
+            }
+            let m = abn_socket_index_either(principled.inputs.view_of(), "Metallic")
+            if m is .Some(i) {
+                principled.metallic = principled.inputs[i].float()
+            }
+            let r = abn_socket_index_either(principled.inputs.view_of(), "Roughness")
+            if r is .Some(i) {
+                principled.roughness = principled.inputs[i].float()
+            }
+            let ior = abn_socket_index_either(principled.inputs.view_of(), "IOR")
+            if ior is .Some(i) {
+                principled.ior = principled.inputs[i].float()
+            }
+            let alpha = abn_socket_index_either(principled.inputs.view_of(), "Alpha")
+            if alpha is .Some(i) {
+                principled.alpha = principled.inputs[i].float()
+            }
+            let normal = abn_socket_index_either(principled.inputs.view_of(), "Normal")
+            if normal is .Some(i) {
+                principled.normal = principled.inputs[i].vector()
+            }
+            let ec = abn_socket_index_either(principled.inputs.view_of(), "Emission Color")
+            if ec is .Some(i) {
+                principled.emission_color = principled.inputs[i].color()
+            }
+            let es = abn_socket_index_either(principled.inputs.view_of(), "Emission Strength")
+            if es is .Some(i) {
+                principled.emission_strength = principled.inputs[i].float()
+            }
+            node.principled = .Some(principled)
+        }
+        .None => {}
+    }
+    let sock_name = node.inputs[socket_index].identifier.clone()
+    let sock_vec = node.inputs[socket_index].vector()
+    let sock_float = node.inputs[socket_index].float()
+    let sock_color = node.inputs[socket_index].color()
+    let noise_opt = node.noise.clone()
+    match noise_opt {
+        .Some(noise) => {
+            if sock_name == "Vector" {
+                noise.vector = sock_vec
+            } else if sock_name == "Scale" {
+                noise.scale = sock_float
+            } else if sock_name == "Detail" {
+                noise.detail = sock_float
+            } else if sock_name == "Roughness" {
+                noise.roughness = sock_float
+            } else if sock_name == "Lacunarity" {
+                noise.lacunarity = sock_float
+            } else if sock_name == "Offset" {
+                noise.offset = sock_float
+            } else if sock_name == "Gain" {
+                noise.gain = sock_float
+            } else if sock_name == "Distortion" {
+                noise.distortion = sock_float
+            }
+            node.noise = .Some(noise)
+        }
+        .None => {}
+    }
+    let wave_opt = node.wave.clone()
+    match wave_opt {
+        .Some(wave) => {
+            if sock_name == "Scale" {
+                wave.scale = sock_float
+            } else if sock_name == "Distortion" {
+                wave.distortion = sock_float
+            } else if sock_name == "Detail" {
+                wave.detail = sock_float
+            } else if sock_name == "Detail Scale" {
+                wave.detail_scale = sock_float
+            } else if sock_name == "Detail Roughness" {
+                wave.detail_roughness = sock_float
+            } else if sock_name == "Phase Offset" {
+                wave.phase_offset = sock_float
+            }
+            node.wave = .Some(wave)
+        }
+        .None => {}
+    }
+    let bump_opt = node.bump.clone()
+    match bump_opt {
+        .Some(bump) => {
+            if sock_name == "Strength" {
+                bump.strength = sock_float
+            } else if sock_name == "Distance" {
+                bump.distance = sock_float
+            } else if sock_name == "Filter Width" {
+                bump.filter_width = sock_float
+            } else if sock_name == "Height" {
+                bump.height = sock_float
+            } else if sock_name == "Normal" {
+                bump.normal = sock_vec
+            }
+            node.bump = .Some(bump)
+        }
+        .None => {}
+    }
+    let mix_opt = node.mix.clone()
+    match mix_opt {
+        .Some(mix) => {
+            if sock_name == "Fac" || sock_name == "Factor_Float" {
+                mix.factor = sock_float
+            } else if sock_name == "Factor_Vector" {
+                mix.factor_vector = sock_vec
+            } else if sock_name == "A_Float" {
+                mix.a_float = sock_float
+            } else if sock_name == "B_Float" {
+                mix.b_float = sock_float
+            } else if sock_name == "A_Vector" {
+                mix.a_vector = sock_vec
+            } else if sock_name == "B_Vector" {
+                mix.b_vector = sock_vec
+            } else if sock_name == "A_Color" || sock_name == "Color1" {
+                mix.a_color = sock_color
+            } else if sock_name == "B_Color" || sock_name == "Color2" {
+                mix.b_color = sock_color
+            }
+            node.mix = .Some(mix)
+        }
+        .None => {}
+    }
+}
+
+priv fn abn_apply_socket_path(mut tree: ba_blend.NodeTree, path: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    let parsed_opt = parse_node_socket_default_path(path)?
+    let parsed = match parsed_opt {
+        .Some(v) => v,
+        .None => return .Ok(false),
+    }
+    let node_name = parsed.0
+    let is_output = parsed.1
+    let selector = parsed.2
+    let node_idx_opt: Option<u64> = .None
+    let ni: u64 = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].name == node_name || tree.nodes[ni].label == node_name {
+            node_idx_opt = .Some(ni)
+            break
+        }
+        ni += 1u64
+    }
+    let node_index = match node_idx_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing shader node $node_name")),
+    }
+    if is_output {
+        let socket_idx_opt = abn_find_socket(tree.nodes[node_index].outputs.view_of(), selector)
+        let socket_index = match socket_idx_opt {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("missing output socket on shader node $node_name")),
+        }
+        let sock = tree.nodes[node_index].outputs[socket_index].clone()
+        let changed = abn_set_socket_value(mut sock, index, value)?
+        tree.nodes[node_index].outputs[socket_index] = sock
+        return .Ok(changed)
+    }
+    let socket_idx_opt = abn_find_socket(tree.nodes[node_index].inputs.view_of(), selector)
+    let socket_index = match socket_idx_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing input socket on shader node $node_name")),
+    }
+    let sock = tree.nodes[node_index].inputs[socket_index].clone()
+    let changed = abn_set_socket_value(mut sock, index, value)?
+    tree.nodes[node_index].inputs[socket_index] = sock
+    if changed {
+        let node_copy = tree.nodes[node_index].clone()
+        abn_sync_typed_node(mut node_copy, socket_index)
+        tree.nodes[node_index] = node_copy
+    }
+    return .Ok(changed)
+}
+
+/// Set one animated material or shader-input property.
+///
+/// Node-tree paths are nodes["node"].inputs[0].default_value (or a quoted
+/// input identifier such as nodes["Principled BSDF"].inputs["Base Color"])
+/// with the array component passed as index. Material direct properties such
+/// as diffuse_color, metallic and roughness are also accepted when the
+/// target is a Material.
+pub fn apply_material<T: MaterialTarget + ?Discard>(mut material: T, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    let prop = abn_strip_data_prefix(property)
+    ba_core.ensure(std.f32.is_finite(value), "non-finite $prop[$index] animation value")?
+    let node_path = std.text.starts_with(prop, "nodes[") || std.text.starts_with(prop, "node_tree.nodes[") || std.text.starts_with(prop, "nodetree.nodes[")
+    if node_path {
+        return material.node_tree_apply(prop, index, value)
+    }
+    return material.apply_direct(prop, index, value)
+}
+
+/// Alias for apply_material targeting a node tree directly.
+pub fn apply_node_tree(mut tree: ba_blend.NodeTree, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    return apply_material(mut tree, property, index, value)
+}
+
+/// Apply all material and shader-input channels in values.
+pub fn apply_material_values<T: MaterialTarget + ?Discard>(mut material: T, values: Values) -> Result<(), ba_core.Error> {
+    let entries = values.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let index = key.index.to_i32()
+        let property = key.path
+        let value = entry.1
+        let _used = apply_material(mut material, property, index, value)?
+    }
+    return .Ok(())
+}
+
+/// Alias for applying a single shader input socket channel.
+pub fn apply_shader_input(mut tree: ba_blend.NodeTree, property: str, index: i32, value: f32) -> Result<bool, ba_core.Error> {
+    return apply_material(mut tree, property, index, value)
+}
+
+/// Alias for applying all entries of a value map to a camera.
+pub fn camera_values(mut camera: ba_blend.Camera, values: Values) -> Result<(), ba_core.Error> {
+    return apply_camera_values(mut camera, values)
+}
+
+/// Alias for applying all entries of a value map to a light.
+pub fn light_values(mut light: ba_blend.Light, values: Values) -> Result<(), ba_core.Error> {
+    return apply_light_values(mut light, values)
+}
+
+/// Alias for applying all entries of a value map to a material target.
+pub fn material_values<T: MaterialTarget + ?Discard>(mut material: T, values: Values) -> Result<(), ba_core.Error> {
+    return apply_material_values(mut material, values)
+}

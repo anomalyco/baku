@@ -1,0 +1,1092 @@
+/// Shared data model for 2D/3D geometry, watertight triangle meshes, union-find and AABB BVH.
+namespace ba_shape.csg
+
+/// A 64-bit 2D vector and point used for projections and polygon work.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+@inline
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+
+@inline
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+
+@inline
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+@inline
+pub fn Vec2.scale(a: Vec2, s: f64) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+
+@inline
+pub fn Vec2.neg(a: Vec2) -> Vec2 { Vec2 { x: -a.x, y: -a.y } }
+
+@inline
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 { a.x * b.x + a.y * b.y }
+
+/// Signed 2D cross product; positive when both operands turn counter-clockwise.
+@inline
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f64 { a.x * b.y - a.y * b.x }
+
+@inline
+pub fn Vec2.length_sq(a: Vec2) -> f64 { a.x * a.x + a.y * a.y }
+
+@inline
+pub fn Vec2.length(a: Vec2) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
+
+@inline
+pub fn Vec2.distance(a: Vec2, b: Vec2) -> f64 { a.sub(b).length() }
+
+@inline
+pub fn Vec2.is_finite(a: Vec2) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) }
+
+/// A 64-bit 3D vector and point.
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const Vec3.ONE: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+pub const Vec3.X: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+pub const Vec3.Y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const Vec3.Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+pub const Vec3.NEG_X: Vec3 = Vec3 { x: -1.0, y: 0.0, z: 0.0 }
+pub const Vec3.NEG_Y: Vec3 = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+pub const Vec3.NEG_Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+
+@inline
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+
+@inline
+pub fn Vec3.splat(v: f64) -> Vec3 { Vec3 { x: v, y: v, z: v } }
+
+@inline
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@inline
+pub fn Vec3.neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline
+pub fn Vec3.length_sq(a: Vec3) -> f64 { a.x * a.x + a.y * a.y + a.z * a.z }
+
+@inline
+pub fn Vec3.length(a: Vec3) -> f64 { (a.x * a.x + a.y * a.y + a.z * a.z).sqrt() }
+
+@inline
+pub fn Vec3.distance_sq(a: Vec3, b: Vec3) -> f64 { a.sub(b).length_sq() }
+
+@inline
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f64 { a.sub(b).length() }
+
+@inline
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+@inline
+pub fn Vec3.abs(a: Vec3) -> Vec3 { Vec3 { x: a.x.abs(), y: a.y.abs(), z: a.z.abs() } }
+
+@inline
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y), z: std.f64.min(a.z, b.z) }
+}
+
+@inline
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y), z: std.f64.max(a.z, b.z) }
+}
+
+/// Component by axis index: 0 is x, 1 is y, 2 is z; other indices yield 0.0.
+@inline
+pub fn Vec3.component(a: Vec3, axis: u64) -> f64 {
+    if axis == 0u64 { a.x } else if axis == 1u64 { a.y } else if axis == 2u64 { a.z } else { 0.0 }
+}
+
+/// Copy of a with one axis component replaced.
+@inline
+pub fn Vec3.with_component(a: Vec3, axis: u64, value: f64) -> Vec3 {
+    if axis == 0u64 { Vec3 { x: value, y: a.y, z: a.z } } else if axis == 1u64 { Vec3 { x: a.x, y: value, z: a.z } } else if axis == 2u64 { Vec3 { x: a.x, y: a.y, z: value } } else { a }
+}
+
+@inline
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+/// Unit vector along a scaled by its largest component to avoid overflow and underflow.
+pub fn Vec3.try_normalize(a: Vec3) -> Option<Vec3> {
+    if !a.is_finite() { return .None }
+    let m = std.f64.max(std.f64.max(a.x.abs(), a.y.abs()), a.z.abs())
+    if m == 0.0 { return .None }
+    let x = a.x / m
+    let y = a.y / m
+    let z = a.z / m
+    let d = (x * x + y * y + z * z).sqrt()
+    .Some(Vec3 { x: x / d, y: y / d, z: z / d })
+}
+
+@inline
+pub fn Vec3.normalize_or_zero(a: Vec3) -> Vec3 { a.try_normalize() ?? Vec3.ZERO }
+
+/// Row-major 3x3 f64 linear map acting on column vectors.
+pub struct Mat3 {
+    pub x: [f64; 3] = [0.0, 0.0, 0.0]
+    pub y: [f64; 3] = [0.0, 0.0, 0.0]
+    pub z: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+@inline
+pub fn Mat3.new(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Mat3 { Mat3 { x, y, z } }
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }
+}
+
+@inline
+pub fn Mat3.mul_vec(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.x[0] * v.x + m.x[1] * v.y + m.x[2] * v.z
+        y: m.y[0] * v.x + m.y[1] * v.y + m.y[2] * v.z
+        z: m.z[0] * v.x + m.z[1] * v.y + m.z[2] * v.z
+    }
+}
+
+@inline
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.x[0] * (m.y[1] * m.z[2] - m.y[2] * m.z[1])
+        - m.x[1] * (m.y[0] * m.z[2] - m.y[2] * m.z[0])
+        + m.x[2] * (m.y[0] * m.z[1] - m.y[1] * m.z[0])
+}
+
+/// Right-handed rotation about axis by angle radians (Rodrigues formula).
+pub fn Mat3.rotation_axis_angle(axis: Vec3, angle: f64) -> Option<Mat3> {
+    if !std.f64.is_finite(angle) { return .None }
+    let .Some(u) = axis.try_normalize() else { return .None }
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let t = 1.0 - c
+    .Some(Mat3 {
+        x: [u.x * u.x * t + c, u.x * u.y * t - u.z * s, u.x * u.z * t + u.y * s]
+        y: [u.y * u.x * t + u.z * s, u.y * u.y * t + c, u.y * u.z * t - u.x * s]
+        z: [u.z * u.x * t - u.y * s, u.z * u.y * t + u.x * s, u.z * u.z * t + c]
+    })
+}
+
+/// Closed axis-aligned 3D bounding box. Defaults to the empty box.
+@derive(Copy)
+pub struct Bounds {
+    pub min: Vec3 = Vec3 { x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY }
+    pub max: Vec3 = Vec3 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY }
+}
+
+pub const Bounds.EMPTY: Bounds = Bounds {
+    min: Vec3 { x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY }
+    max: Vec3 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY }
+}
+
+@inline
+pub fn Bounds.new(min: Vec3, max: Vec3) -> Bounds { Bounds { min, max } }
+
+@inline
+pub fn Bounds.empty() -> Bounds { Bounds.EMPTY }
+
+@inline
+pub fn Bounds.from_point(p: Vec3) -> Bounds { Bounds.EMPTY.expand(p) }
+
+@inline
+pub fn Bounds.from_triangle(a: Vec3, b: Vec3, c: Vec3) -> Bounds {
+    Bounds.EMPTY.expand(a).expand(b).expand(c)
+}
+
+@inline
+pub fn Bounds.is_empty(b: Bounds) -> bool {
+    !(b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z)
+}
+
+@inline
+pub fn Bounds.is_finite(b: Bounds) -> bool { b.min.is_finite() && b.max.is_finite() }
+
+/// Smallest box containing b and finite point p.
+pub fn Bounds.expand(b: Bounds, p: Vec3) -> Bounds {
+    if !p.is_finite() { return b }
+    if b.is_empty() { return Bounds { min: p, max: p } }
+    Bounds {
+        min: Vec3 {
+            x: if p.x < b.min.x { p.x } else { b.min.x }
+            y: if p.y < b.min.y { p.y } else { b.min.y }
+            z: if p.z < b.min.z { p.z } else { b.min.z }
+        }
+        max: Vec3 {
+            x: if p.x > b.max.x { p.x } else { b.max.x }
+            y: if p.y > b.max.y { p.y } else { b.max.y }
+            z: if p.z > b.max.z { p.z } else { b.max.z }
+        }
+    }
+}
+
+/// Union of two boxes; an empty operand yields the other box.
+pub fn Bounds.include(a: Bounds, b: Bounds) -> Bounds {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Bounds {
+        min: Vec3 {
+            x: if b.min.x < a.min.x { b.min.x } else { a.min.x }
+            y: if b.min.y < a.min.y { b.min.y } else { a.min.y }
+            z: if b.min.z < a.min.z { b.min.z } else { a.min.z }
+        }
+        max: Vec3 {
+            x: if b.max.x > a.max.x { b.max.x } else { a.max.x }
+            y: if b.max.y > a.max.y { b.max.y } else { a.max.y }
+            z: if b.max.z > a.max.z { b.max.z } else { a.max.z }
+        }
+    }
+}
+
+/// Box expanded by a non-negative finite margin on every side.
+pub fn Bounds.grow(b: Bounds, margin: f64) -> Bounds {
+    if b.is_empty() || !b.is_finite() || !std.f64.is_finite(margin) || margin <= 0.0 { return b }
+    let m = Vec3.splat(margin)
+    Bounds { min: b.min.sub(m), max: b.max.add(m) }
+}
+
+/// Whether p lies in the closed box b.
+@inline
+pub fn Bounds.contains(b: Bounds, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x &&
+        p.y >= b.min.y && p.y <= b.max.y &&
+        p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Whether closed boxes share at least one point.
+@inline
+pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
+    !a.is_empty() && !b.is_empty() &&
+        a.min.x <= b.max.x && a.max.x >= b.min.x &&
+        a.min.y <= b.max.y && a.max.y >= b.min.y &&
+        a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+/// Midpoint of b, or Vec3.ZERO when b is empty or non-finite.
+pub fn Bounds.center(b: Bounds) -> Vec3 {
+    if b.is_empty() || !b.is_finite() { return Vec3.ZERO }
+    Vec3 {
+        x: b.min.x * 0.5 + b.max.x * 0.5
+        y: b.min.y * 0.5 + b.max.y * 0.5
+        z: b.min.z * 0.5 + b.max.z * 0.5
+    }
+}
+
+/// Full side lengths max - min, or Vec3.ZERO when b is empty or non-finite.
+pub fn Bounds.extents(b: Bounds) -> Vec3 {
+    if b.is_empty() || !b.is_finite() { return Vec3.ZERO }
+    b.max.sub(b.min)
+}
+
+/// Closed failure set for CSG operations.
+@derive(Copy, Eq, Show)
+pub enum CsgError {
+    /// A coordinate, matrix entry, angle or margin was NaN or infinite.
+    NonFinite
+    /// Triangle at referenced vertex index outside positions.
+    InvalidIndex { at: u64, index: u32 }
+    /// Triangle at was degenerate (repeated vertex or zero area).
+    DegenerateTriangle { at: u64 }
+    /// Triangle at repeated an earlier triangle's vertex set.
+    DuplicateTriangle { at: u64 }
+    /// Mesh is not closed: some directed half-edge has no single twin.
+    OpenMesh
+    /// Mesh is closed but not a consistently oriented 2-manifold.
+    NotManifold
+    /// A transform matrix was singular or rotated about a zero axis.
+    InvalidTransform
+    /// A primitive builder received a non-finite, non-positive size or too few segments.
+    InvalidPrimitive
+    /// A polygon outline has fewer than three vertices, repeated neighbours, zero area or bad nesting.
+    InvalidPolygon
+    /// Constrained 2D triangulation could not recover constraints or found no triangulation.
+    TriangulationFailed
+    /// Corefinement could not build a consistent split for the input meshes.
+    CorefinementFailed
+}
+
+/// Boolean operation on two closed manifold meshes.
+@derive(Copy, Eq, Show)
+pub enum BooleanOp {
+    /// All of a and b.
+    Union
+    /// a with the interior of b removed.
+    Difference
+    /// Only the common interior of a and b.
+    Intersection
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ct_directed_edge {
+    priv a: u32 = 0
+    priv b: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ct_triangle_key {
+    priv a: u32 = 0
+    priv b: u32 = 0
+    priv c: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ct_link_key {
+    priv center: u32 = 0
+    priv source: u32 = 0
+}
+
+priv fn ct_edge_key(u: u32, v: u32) -> ct_directed_edge {
+    if u <= v { ct_directed_edge { a: u, b: v } } else { ct_directed_edge { a: v, b: u } }
+}
+
+priv fn ct_sorted_tri(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let x = a
+    let y = b
+    let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    (x, y, z)
+}
+
+priv fn ct_mesh_structure_error(m: Mesh) -> Option<CsgError> {
+    let n = m.positions.len()
+    let i: u64 = 0
+    while i < n {
+        let p: Vec3 = m.positions[i]
+        if !p.is_finite() { return .Some(CsgError.NonFinite) }
+        i += 1
+    }
+    let seen: Map<ct_triangle_key, bool> = Map.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        if a.to_u64() >= n { return .Some(CsgError.InvalidIndex { at: t, index: a }) }
+        if b.to_u64() >= n { return .Some(CsgError.InvalidIndex { at: t, index: b }) }
+        if c.to_u64() >= n { return .Some(CsgError.InvalidIndex { at: t, index: c }) }
+        if a == b || b == c || a == c { return .Some(CsgError.DegenerateTriangle { at: t }) }
+        let pa: Vec3 = m.positions[a.to_u64()]
+        let pb: Vec3 = m.positions[b.to_u64()]
+        let pc: Vec3 = m.positions[c.to_u64()]
+        let normal = pb.sub(pa).cross(pc.sub(pa))
+        if normal.x == 0.0 && normal.y == 0.0 && normal.z == 0.0 {
+            return .Some(CsgError.DegenerateTriangle { at: t })
+        }
+        let (ka, kb, kc) = ct_sorted_tri(a, b, c)
+        let key = ct_triangle_key { a: ka, b: kb, c: kc }
+        if seen.contains(key) { return .Some(CsgError.DuplicateTriangle { at: t }) }
+        seen.insert(key, true)
+        t += 1
+    }
+    .None
+}
+
+/// A triangle surface mesh with f64 positions and outward counter-clockwise triangles.
+pub struct Mesh {
+    pub positions: Vec<Vec3>
+    pub triangles: Vec<[u32; 3]>
+}
+
+/// Creates an empty mesh with no vertices or triangles.
+pub fn Mesh.new() -> Mesh {
+    Mesh { positions: Vec.new(), triangles: Vec.new() }
+}
+
+/// Whether the mesh has no triangles.
+pub fn Mesh.is_empty(m: Mesh) -> bool {
+    m.triangles.len() == 0
+}
+
+/// Builds a mesh from positions and triangles after structural validation.
+pub fn Mesh.from_triangles(move positions: Vec<Vec3>, move triangles: Vec<[u32; 3]>) -> Mesh fails { CsgError } {
+    let mesh = Mesh { positions, triangles }
+    if ct_mesh_structure_error(mesh) is .Some(e) { fail e }
+    mesh
+}
+
+/// Validates structural, closedness and 2-manifold requirements; empty mesh is valid.
+pub fn Mesh.validate(m: Mesh) fails { CsgError } {
+    if ct_mesh_structure_error(m) is .Some(e) { fail e }
+    if !m.is_closed() { fail CsgError.OpenMesh }
+    if !m.is_manifold() { fail CsgError.NotManifold }
+}
+
+/// Whether every directed half-edge has exactly one opposite twin.
+pub fn Mesh.is_closed(m: Mesh) -> bool {
+    if ct_mesh_structure_error(m) is .Some(_) { return false }
+    let counts: Map<ct_directed_edge, bool> = Map.new()
+    let keys: Vec<ct_directed_edge> = Vec.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let e0 = ct_directed_edge { a: a, b: b }
+        let e1 = ct_directed_edge { a: b, b: c }
+        let e2 = ct_directed_edge { a: c, b: a }
+        if counts.contains(e0) { return false }
+        if counts.contains(e1) { return false }
+        if counts.contains(e2) { return false }
+        counts.insert(e0, true)
+        counts.insert(e1, true)
+        counts.insert(e2, true)
+        keys.push(e0)
+        keys.push(e1)
+        keys.push(e2)
+        t += 1
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        let e: ct_directed_edge = keys[i]
+        let twin = ct_directed_edge { a: e.b, b: e.a }
+        if !counts.contains(twin) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether the mesh is closed and every incident vertex fan is a single closed cycle.
+pub fn Mesh.is_manifold(m: Mesh) -> bool {
+    if ct_mesh_structure_error(m) is .Some(_) { return false }
+    if !m.is_closed() { return false }
+    let links: Map<ct_link_key, u32> = Map.new()
+    let degree: Map<u32, u64> = Map.new()
+    let first: Map<u32, u32> = Map.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let ka = ct_link_key { center: a, source: b }
+        if links.contains(ka) { return false }
+        links.insert(ka, c)
+        let da = degree.lookup(a) ?? 0
+        degree.insert(a, da + 1)
+        if !first.contains(a) { first.insert(a, b) }
+        let kb = ct_link_key { center: b, source: c }
+        if links.contains(kb) { return false }
+        links.insert(kb, a)
+        let db = degree.lookup(b) ?? 0
+        degree.insert(b, db + 1)
+        if !first.contains(b) { first.insert(b, c) }
+        let kc = ct_link_key { center: c, source: a }
+        if links.contains(kc) { return false }
+        links.insert(kc, b)
+        let dc = degree.lookup(c) ?? 0
+        degree.insert(c, dc + 1)
+        if !first.contains(c) { first.insert(c, a) }
+        t += 1
+    }
+    let vertices = first.keys_view()
+    let i: u64 = 0
+    while i < vertices.len() {
+        let v = vertices[i]
+        let start = first.lookup(v) ?? 0
+        let total = degree.lookup(v) ?? 0
+        let cur = start
+        let steps: u64 = 0
+        loop {
+            let key = ct_link_key { center: v, source: cur }
+            let next = links.lookup(key)
+            let .Some(nxt) = next else { return false }
+            cur = nxt
+            steps += 1
+            if cur == start { break }
+            if steps > total { return false }
+        }
+        if steps != total { return false }
+        i += 1
+    }
+    true
+}
+
+/// Euler characteristic V - E + F using listed positions and distinct undirected edges.
+pub fn Mesh.euler_characteristic(m: Mesh) -> i64 {
+    let edges: Map<ct_directed_edge, bool> = Map.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let k0 = ct_edge_key(a, b)
+        if !edges.contains(k0) { edges.insert(k0, true) }
+        let k1 = ct_edge_key(b, c)
+        if !edges.contains(k1) { edges.insert(k1, true) }
+        let k2 = ct_edge_key(c, a)
+        if !edges.contains(k2) { edges.insert(k2, true) }
+        t += 1
+    }
+    m.positions.len().to_i64() - edges.len().to_i64() + m.triangles.len().to_i64()
+}
+
+/// Signed enclosed volume from the divergence theorem; positive for outward winding.
+pub fn Mesh.signed_volume(m: Mesh) -> f64 {
+    if m.triangles.len() == 0 || m.positions.len() == 0 { return 0.0 }
+    let origin: Vec3 = m.positions[0]
+    let total: f64 = 0.0
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let p0: Vec3 = m.positions[tri[0].to_u64()].sub(origin)
+        let p1: Vec3 = m.positions[tri[1].to_u64()].sub(origin)
+        let p2: Vec3 = m.positions[tri[2].to_u64()].sub(origin)
+        total += p0.dot(p1.cross(p2))
+        t += 1
+    }
+    total / 6.0
+}
+
+/// Total surface area as the sum of triangle areas.
+pub fn Mesh.surface_area(m: Mesh) -> f64 {
+    let total: f64 = 0.0
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        let p0: Vec3 = m.positions[tri[0].to_u64()]
+        let p1: Vec3 = m.positions[tri[1].to_u64()]
+        let p2: Vec3 = m.positions[tri[2].to_u64()]
+        total += p1.sub(p0).cross(p2.sub(p0)).length() * 0.5
+        t += 1
+    }
+    total
+}
+
+/// Bounds of all triangle vertices; None when the mesh has no triangles.
+pub fn Mesh.bounds(m: Mesh) -> Option<Bounds> {
+    if m.triangles.len() == 0 { return .None }
+    let b = Bounds.empty()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        b = b.expand(m.positions[tri[0].to_u64()])
+        b = b.expand(m.positions[tri[1].to_u64()])
+        b = b.expand(m.positions[tri[2].to_u64()])
+        t += 1
+    }
+    .Some(b)
+}
+
+/// Applies linear.mul_vec(p) + translation and reverses winding when det < 0.
+pub fn Mesh.transform(m: Mesh, linear: Mat3, translation: Vec3) -> Mesh fails { CsgError } {
+    let row: u64 = 0
+    while row < 3 {
+        if !std.f64.is_finite(linear.x[row]) || !std.f64.is_finite(linear.y[row]) || !std.f64.is_finite(linear.z[row]) {
+            fail CsgError.NonFinite
+        }
+        row += 1
+    }
+    if !translation.is_finite() { fail CsgError.NonFinite }
+    let det = Mat3.det(linear)
+    if det == 0.0 { fail CsgError.InvalidTransform }
+    let positions: Vec<Vec3> = Vec.new()
+    let i: u64 = 0
+    while i < m.positions.len() {
+        let p: Vec3 = m.positions[i]
+        let q = Mat3.mul_vec(linear, p).add(translation)
+        if !q.is_finite() { fail CsgError.NonFinite }
+        positions.push(q)
+        i += 1
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let t: u64 = 0
+    while t < m.triangles.len() {
+        let tri: [u32; 3] = m.triangles[t]
+        if det < 0.0 {
+            triangles.push([tri[0], tri[2], tri[1]])
+        } else {
+            triangles.push([tri[0], tri[1], tri[2]])
+        }
+        t += 1
+    }
+    Mesh { positions, triangles }
+}
+
+/// Translates every position by a finite delta.
+pub fn Mesh.translate(m: Mesh, delta: Vec3) -> Mesh fails { CsgError } {
+    if !delta.is_finite() { fail CsgError.NonFinite }
+    Mesh.transform(m, Mat3.identity(), delta)?
+}
+
+/// Scales every axis by a finite nonzero factor; negative factors reverse winding.
+pub fn Mesh.scale(m: Mesh, factor: Vec3) -> Mesh fails { CsgError } {
+    if !factor.is_finite() { fail CsgError.NonFinite }
+    if factor.x == 0.0 || factor.y == 0.0 || factor.z == 0.0 { fail CsgError.InvalidTransform }
+    let linear = Mat3.new(
+        [factor.x, 0.0, 0.0],
+        [0.0, factor.y, 0.0],
+        [0.0, 0.0, factor.z],
+    )
+    Mesh.transform(m, linear, Vec3.ZERO)?
+}
+
+/// Rotates about axis through the origin by angle radians using the right-hand rule.
+pub fn Mesh.rotate_axis_angle(m: Mesh, axis: Vec3, angle: f64) -> Mesh fails { CsgError } {
+    if !axis.is_finite() || !std.f64.is_finite(angle) { fail CsgError.NonFinite }
+    let .Some(rotation) = Mat3.rotation_axis_angle(axis, angle) else { fail CsgError.InvalidTransform }
+    Mesh.transform(m, rotation, Vec3.ZERO)?
+}
+
+/// Concatenates meshes into one mesh, offsetting triangle indices.
+/// Fails on u32 vertex index overflow; topology is not validated here.
+pub fn Mesh.compose(meshes: [Mesh]) -> Mesh fails { CsgError } {
+    let total_positions: u64 = 0
+    let total_triangles: u64 = 0
+    for mi in 0..meshes.len() {
+        let m = meshes[mi]
+        total_positions = total_positions.checked_add(m.positions.len()) ?? fail CsgError.InvalidIndex { at: total_triangles, index: 0 }
+        total_triangles = total_triangles.checked_add(m.triangles.len()) ?? fail CsgError.InvalidIndex { at: total_triangles, index: 0 }
+    }
+    if total_positions > std.u32.MAX.to_u64() {
+        fail CsgError.InvalidIndex { at: total_triangles, index: 0 }
+    }
+    let positions: Vec<Vec3> = Vec.with_capacity(total_positions)
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity(total_triangles)
+    let offset: u64 = 0
+    for mi in 0..meshes.len() {
+        let m = meshes[mi]
+        let i: u64 = 0
+        while i < m.positions.len() {
+            positions.push(m.positions[i])
+            i += 1
+        }
+        let t: u64 = 0
+        while t < m.triangles.len() {
+            let tri: [u32; 3] = m.triangles[t]
+            if tri[0].to_u64() >= m.positions.len() || tri[1].to_u64() >= m.positions.len() || tri[2].to_u64() >= m.positions.len() {
+                fail CsgError.InvalidIndex { at: triangles.len(), index: tri[0] }
+            }
+            let a = offset + tri[0].to_u64()
+            let b = offset + tri[1].to_u64()
+            let c = offset + tri[2].to_u64()
+            triangles.push([a.to_u32(), b.to_u32(), c.to_u32()])
+            t += 1
+        }
+        offset = offset + m.positions.len()
+    }
+    Mesh { positions, triangles }
+}
+
+/// Disjoint-set forest with path compression and union by rank.
+pub struct DisjointSets {
+    priv parent: Vec<u32>
+    priv rank: Vec<u8>
+}
+
+/// Creates n singleton sets.
+pub fn DisjointSets.new(n: u64) -> DisjointSets {
+    let parent: Vec<u32> = Vec.with_capacity(n)
+    let rank: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        parent.push(i.to_u32())
+        rank.push(0u8)
+        i += 1
+    }
+    DisjointSets { parent, rank }
+}
+
+/// Number of elements in the forest.
+pub fn DisjointSets.len(s: DisjointSets) -> u64 {
+    s.parent.len()
+}
+
+/// Representative of the set containing x, compressing the path to the root.
+pub fn DisjointSets.find(mut s: DisjointSets, x: u32) -> u32 {
+    let root = x
+    let moving = true
+    while moving {
+        let p = s.parent[root.to_u64()]
+        if p == root { moving = false } else { root = p }
+    }
+    let cur = x
+    let compress = true
+    while compress {
+        if cur == root {
+            compress = false
+        } else {
+            let p = s.parent[cur.to_u64()]
+            s.parent[cur.to_u64()] = root
+            cur = p
+        }
+    }
+    root
+}
+
+/// Joins the sets containing a and b, returning the new representative.
+pub fn DisjointSets.union(mut s: DisjointSets, a: u32, b: u32) -> u32 {
+    let ra = s.find(a)
+    let rb = s.find(b)
+    if ra == rb { return ra }
+    let ra_rank = s.rank[ra.to_u64()]
+    let rb_rank = s.rank[rb.to_u64()]
+    if ra_rank < rb_rank {
+        s.parent[ra.to_u64()] = rb
+        rb
+    } else if ra_rank > rb_rank {
+        s.parent[rb.to_u64()] = ra
+        ra
+    } else {
+        s.parent[rb.to_u64()] = ra
+        s.rank[ra.to_u64()] = ra_rank.saturating_add(1u8)
+        ra
+    }
+}
+
+/// Whether a and b are in the same set.
+pub fn DisjointSets.is_connected(mut s: DisjointSets, a: u32, b: u32) -> bool {
+    s.find(a) == s.find(b)
+}
+
+priv struct ct_bvh_node {
+    priv bounds: Bounds
+    priv start: u64
+    priv count: u64
+    priv left: u32
+    priv right: u32
+    priv leaf: bool
+}
+
+priv fn ct_bvh_key_less(centers: [Vec3], axis: u64, a: u32, b: u32) -> bool {
+    let ca = centers[a.to_u64()].component(axis)
+    let cb = centers[b.to_u64()].component(axis)
+    if ca < cb { return true }
+    if ca > cb { return false }
+    a < b
+}
+
+priv fn ct_bvh_select(mut order: Vec<u32>, centers: [Vec3], axis: u64, lo_in: u64, hi_in: u64, kth: u64) {
+    let lo = lo_in
+    let hi = hi_in
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        let k_lo = order[lo]
+        let k_mid = order[mid]
+        let k_hi = order[hi - 1]
+        let p_idx = mid
+        let a_less_b = ct_bvh_key_less(centers, axis, k_lo, k_mid)
+        let b_less_c = ct_bvh_key_less(centers, axis, k_mid, k_hi)
+        let a_less_c = ct_bvh_key_less(centers, axis, k_lo, k_hi)
+        if a_less_b {
+            if b_less_c { p_idx = mid } else if a_less_c { p_idx = hi - 1 } else { p_idx = lo }
+        } else {
+            if a_less_c { p_idx = lo } else if b_less_c { p_idx = hi - 1 } else { p_idx = mid }
+        }
+        order.swap(p_idx, hi - 1)
+        let pivot = order[hi - 1]
+        let store = lo
+        let i = lo
+        while i + 1 < hi {
+            if ct_bvh_key_less(centers, axis, order[i], pivot) {
+                order.swap(i, store)
+                store = store + 1
+            }
+            i = i + 1
+        }
+        order.swap(store, hi - 1)
+        if kth == store { return }
+        if kth < store { hi = store } else { lo = store + 1 }
+    }
+}
+
+/// AABB hierarchy over a list of bounds for broad-phase overlap queries.
+pub struct AabbCollider {
+    priv boxes: Vec<Bounds>
+    priv order: Vec<u32>
+    priv nodes: Vec<ct_bvh_node>
+}
+
+/// Builds a balanced AABB BVH over boxes using expected O(n log n) median partitioning.
+pub fn AabbCollider.new(boxes: [Bounds]) -> AabbCollider {
+    let n = boxes.len()
+    let stored: Vec<Bounds> = Vec.with_capacity(n)
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let centers: Vec<Vec3> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = boxes[i]
+        stored.push(b)
+        order.push(i.to_u32())
+        centers.push(b.center())
+        i += 1
+    }
+    let nodes: Vec<ct_bvh_node> = Vec.new()
+    if n == 0 {
+        return AabbCollider { boxes: stored, order, nodes }
+    }
+    nodes.push(ct_bvh_node {
+        bounds: Bounds.EMPTY
+        start: 0
+        count: n
+        left: 0
+        right: 0
+        leaf: false
+    })
+    let stack: Vec<u32> = Vec.new()
+    stack.push(0u32)
+    let centers_view = centers.view_of()
+    while stack.len() > 0 {
+        let ni = stack.pop() ?? 0u32
+        let start = nodes[ni.to_u64()].start
+        let count = nodes[ni.to_u64()].count
+        let b = Bounds.EMPTY
+        let k: u64 = 0
+        while k < count {
+            let box_idx = order[start + k]
+            b = b.include(stored[box_idx.to_u64()])
+            k += 1
+        }
+        if count <= 1 {
+            nodes[ni.to_u64()] = ct_bvh_node {
+                bounds: b
+                start: start
+                count: count
+                left: 0
+                right: 0
+                leaf: true
+            }
+            continue
+        }
+        let ext = b.extents()
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0u64
+        } else if ext.y >= ext.z {
+            1u64
+        } else {
+            2u64
+        }
+        let left_count = count / 2
+        let split = start + left_count
+        ct_bvh_select(mut order, centers_view, axis, start, start + count, split)
+        let left_idx = nodes.len().to_u32()
+        nodes.push(ct_bvh_node {
+            bounds: Bounds.EMPTY
+            start: start
+            count: left_count
+            left: 0
+            right: 0
+            leaf: false
+        })
+        let right_idx = nodes.len().to_u32()
+        nodes.push(ct_bvh_node {
+            bounds: Bounds.EMPTY
+            start: split
+            count: count - left_count
+            left: 0
+            right: 0
+            leaf: false
+        })
+        nodes[ni.to_u64()] = ct_bvh_node {
+            bounds: b
+            start: start
+            count: count
+            left: left_idx
+            right: right_idx
+            leaf: false
+        }
+        stack.push(left_idx)
+        stack.push(right_idx)
+    }
+    AabbCollider { boxes: stored, order, nodes }
+}
+
+/// Appends indices of boxes intersecting query to out.
+pub fn AabbCollider.query_overlaps(c: AabbCollider, query: Bounds, mut out: Vec<u32>) {
+    if c.nodes.len() == 0 || query.is_empty() { return }
+    let stack: Vec<u32> = Vec.new()
+    stack.push(0u32)
+    while stack.len() > 0 {
+        let ni = stack.pop() ?? 0u32
+        if !c.nodes[ni.to_u64()].bounds.intersects(query) { continue }
+        if c.nodes[ni.to_u64()].leaf {
+            let box_idx = c.order[c.nodes[ni.to_u64()].start]
+            if c.boxes[box_idx.to_u64()].intersects(query) {
+                out.push(box_idx)
+            }
+        } else {
+            stack.push(c.nodes[ni.to_u64()].left)
+            stack.push(c.nodes[ni.to_u64()].right)
+        }
+    }
+}
+
+/// Number of boxes in the collider.
+pub fn AabbCollider.len(c: AabbCollider) -> u64 {
+    c.boxes.len()
+}
+
+priv const ct_tau: f64 = 6.283_185_307_179_586
+
+/// Axis-aligned box centered at center with full extents size.
+pub fn make_box(center: Vec3, size: Vec3) -> Mesh fails { CsgError } {
+    if !center.is_finite() || !size.is_finite() { fail CsgError.NonFinite }
+    if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 { fail CsgError.InvalidPrimitive }
+    let hx = size.x * 0.5
+    let hy = size.y * 0.5
+    let hz = size.z * 0.5
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(center.x - hx, center.y - hy, center.z - hz))
+    positions.push(Vec3.new(center.x + hx, center.y - hy, center.z - hz))
+    positions.push(Vec3.new(center.x + hx, center.y + hy, center.z - hz))
+    positions.push(Vec3.new(center.x - hx, center.y + hy, center.z - hz))
+    positions.push(Vec3.new(center.x - hx, center.y - hy, center.z + hz))
+    positions.push(Vec3.new(center.x + hx, center.y - hy, center.z + hz))
+    positions.push(Vec3.new(center.x + hx, center.y + hy, center.z + hz))
+    positions.push(Vec3.new(center.x - hx, center.y + hy, center.z + hz))
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    triangles.push([4, 5, 6])
+    triangles.push([4, 6, 7])
+    triangles.push([0, 3, 2])
+    triangles.push([0, 2, 1])
+    triangles.push([1, 6, 5])
+    triangles.push([1, 2, 6])
+    triangles.push([0, 7, 3])
+    triangles.push([0, 4, 7])
+    triangles.push([3, 7, 6])
+    triangles.push([3, 6, 2])
+    triangles.push([0, 1, 5])
+    triangles.push([0, 5, 4])
+    Mesh { positions, triangles }
+}
+
+priv fn ct_check_mesh_size(verts: u64, tris: u64) fails { CsgError } {
+    let max_u32 = std.u32.MAX.to_u64()
+    if verts > max_u32 || tris > max_u32 { fail CsgError.InvalidPrimitive }
+    let vbytes = verts.checked_mul(std.mem.size_of<Vec3>()) ?? fail CsgError.InvalidPrimitive
+    let tbytes = tris.checked_mul(std.mem.size_of<[u32; 3]>()) ?? fail CsgError.InvalidPrimitive
+    let bytes = vbytes.checked_add(tbytes) ?? fail CsgError.InvalidPrimitive
+    if bytes > std.i64.MAX.to_u64() { fail CsgError.InvalidPrimitive }
+}
+
+/// UV sphere centered at center with poles on the Z axis and no seam duplicate.
+pub fn make_sphere(center: Vec3, radius: f64, segments: u32, rings: u32) -> Mesh fails { CsgError } {
+    if !center.is_finite() || !std.f64.is_finite(radius) { fail CsgError.NonFinite }
+    if radius <= 0.0 || segments < 3 || rings < 2 { fail CsgError.InvalidPrimitive }
+    let n = segments.to_u64()
+    let nr = rings.to_u64()
+    let count = n.checked_mul(nr - 1u64) ?? fail CsgError.InvalidPrimitive
+    let total_verts = count.checked_add(2u64) ?? fail CsgError.InvalidPrimitive
+    let total_tris = count.checked_mul(2u64) ?? fail CsgError.InvalidPrimitive
+    ct_check_mesh_size(total_verts, total_tris)?
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(center.x, center.y, center.z + radius))
+    let j: u64 = 1
+    while j < nr {
+        let phi = std.f64.PI * j.to_f64() / nr.to_f64()
+        let s = std.f64.sin(phi)
+        let z = std.f64.cos(phi)
+        let i: u64 = 0
+        while i < n {
+            let theta = ct_tau * i.to_f64() / n.to_f64()
+            let x = std.f64.cos(theta)
+            let y = std.f64.sin(theta)
+            positions.push(Vec3.new(
+                center.x + radius * s * x,
+                center.y + radius * s * y,
+                center.z + radius * z,
+            ))
+            i += 1
+        }
+        j += 1
+    }
+    let bottom = (count + 1).to_u32()
+    positions.push(Vec3.new(center.x, center.y, center.z - radius))
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let jj: u64 = 1
+    while jj < nr {
+        let i: u64 = 0
+        while i < n {
+            let a = (1 + (jj - 1) * n + i).to_u32()
+            let b = (1 + (jj - 1) * n + ((i + 1) % n)).to_u32()
+            if jj == 1 {
+                triangles.push([0, a, b])
+            } else {
+                let prev = (a.to_u64() - n).to_u32()
+                triangles.push([prev, a, b])
+                triangles.push([prev, b, (b.to_u64() - n).to_u32()])
+            }
+            if jj == nr - 1 {
+                triangles.push([a, bottom, b])
+            }
+            i += 1
+        }
+        jj += 1
+    }
+    Mesh { positions, triangles }
+}
+
+/// Cylinder centered at center along the Z axis with radius, height and segments.
+pub fn make_cylinder(center: Vec3, radius: f64, height: f64, segments: u32) -> Mesh fails { CsgError } {
+    if !center.is_finite() || !std.f64.is_finite(radius) || !std.f64.is_finite(height) { fail CsgError.NonFinite }
+    if radius <= 0.0 || height <= 0.0 || segments < 3 { fail CsgError.InvalidPrimitive }
+    let n = segments.to_u64()
+    let ring_verts = n.checked_mul(2u64) ?? fail CsgError.InvalidPrimitive
+    let total_verts = ring_verts.checked_add(2u64) ?? fail CsgError.InvalidPrimitive
+    let total_tris = n.checked_mul(4u64) ?? fail CsgError.InvalidPrimitive
+    ct_check_mesh_size(total_verts, total_tris)?
+    let half = height * 0.5
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(center.x, center.y, center.z + half))
+    positions.push(Vec3.new(center.x, center.y, center.z - half))
+    let i: u64 = 0
+    while i < n {
+        let theta = ct_tau * i.to_f64() / n.to_f64()
+        let x = std.f64.cos(theta)
+        let y = std.f64.sin(theta)
+        positions.push(Vec3.new(center.x + radius * x, center.y + radius * y, center.z + half))
+        i += 1
+    }
+    let i2: u64 = 0
+    while i2 < n {
+        let theta = ct_tau * i2.to_f64() / n.to_f64()
+        let x = std.f64.cos(theta)
+        let y = std.f64.sin(theta)
+        positions.push(Vec3.new(center.x + radius * x, center.y + radius * y, center.z - half))
+        i2 += 1
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let top_base: u64 = 2
+    let bottom_base: u64 = 2 + n
+    let k: u64 = 0
+    while k < n {
+        let kn = (k + 1) % n
+        let ti = (top_base + k).to_u32()
+        let tj = (top_base + kn).to_u32()
+        let bi = (bottom_base + k).to_u32()
+        let bj = (bottom_base + kn).to_u32()
+        triangles.push([0, ti, tj])
+        triangles.push([1, bj, bi])
+        triangles.push([ti, bi, bj])
+        triangles.push([ti, bj, tj])
+        k += 1
+    }
+    Mesh { positions, triangles }
+}

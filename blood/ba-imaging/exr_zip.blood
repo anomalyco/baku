@@ -1,0 +1,516 @@
+/// OpenEXR RLE, ZIP/ZIP16, and PXR24 block compression and decompression.
+namespace ba_imaging.exr_io
+
+priv const EXRZ_MIN_RUN_LENGTH: u64 = 3u64
+priv const EXRZ_MAX_RUN_LENGTH: u64 = 127u64
+priv const EXRZ_ZLIB_LEVEL: u8 = 4u8
+
+// ---- Byte prediction and byte-block interleaving ----
+
+priv fn exrz_separate_fragments(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if (i % 2u64) == 0u64 {
+            out.push(src[i])
+        }
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    while j < n {
+        out.push(src[j])
+        j += 2u64
+    }
+    out
+}
+
+priv fn exrz_interleave_blocks(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let second_len = n / 2u64
+    let first_len = n - second_len
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < second_len {
+        out.push(src[i])
+        out.push(src[first_len + i])
+        i += 1u64
+    }
+    if (n % 2u64) == 1u64 {
+        out.push(src[first_len - 1u64])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn exrz_samples_to_differences(mut buf: Vec<u8>) {
+    if buf.is_empty() {
+        return
+    }
+    let prev: u8 = buf[0]
+    let i: u64 = 1u64
+    let n = buf.len()
+    while i < n {
+        let cur = buf[i]
+        buf[i] = cur - prev + 128u8
+        prev = cur
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn exrz_differences_to_samples(mut buf: Vec<u8>) {
+    if buf.is_empty() {
+        return
+    }
+    let prev: u8 = buf[0]
+    let i: u64 = 1u64
+    let n = buf.len()
+    while i < n {
+        let diff = buf[i]
+        let cur = prev + diff - 128u8
+        buf[i] = cur
+        prev = cur
+        i += 1u64
+    }
+}
+
+/// Converts raw little-endian block bytes into the separated, delta-predicted form used by RLE and ZIP.
+pub fn exr_separate_and_predict(raw: [u8]) -> Vec<u8> {
+    let sep = exrz_separate_fragments(raw)
+    exrz_samples_to_differences(mut sep)
+    sep
+}
+
+/// Reverses exr_separate_and_predict: integrates deltas and interleaves byte blocks.
+pub fn exr_unpredict_and_interleave(data: [u8]) -> Vec<u8> {
+    let dec = data.to_vec()
+    exrz_differences_to_samples(mut dec)
+    exrz_interleave_blocks(dec.view_of())
+}
+
+// ---- RLE ----
+
+priv fn exrz_pack_rle_tokens(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let out = Vec.with_capacity<u8>(n)
+    if n == 0u64 {
+        return out
+    }
+    let run_start: u64 = 0u64
+    let run_end: u64 = 1u64
+    while run_start < n {
+        while run_end < n
+            && data[run_start] == data[run_end]
+            && (run_end - run_start) <= EXRZ_MAX_RUN_LENGTH
+        {
+            run_end += 1u64
+        }
+        if (run_end - run_start) >= EXRZ_MIN_RUN_LENGTH {
+            out.push((run_end - run_start - 1u64).to_u8())
+            out.push(data[run_start])
+            run_start = run_end
+        } else {
+            while run_end < n
+                && (run_end + 1u64 >= n
+                    || data[run_end] != data[run_end + 1u64]
+                    || run_end + 2u64 >= n
+                    || data[run_end + 1u64] != data[run_end + 2u64])
+                && (run_end - run_start) < EXRZ_MAX_RUN_LENGTH
+            {
+                run_end += 1u64
+            }
+            out.push((256u64 - (run_end - run_start)).to_u8())
+            let i: u64 = run_start
+            while i < run_end {
+                out.push(data[i])
+                i += 1u64
+            }
+            run_start = run_end
+            run_end += 1u64
+        }
+    }
+    out
+}
+
+priv fn exrz_unpack_rle_tokens(comp: [u8], expected_len: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    let out = Vec.new<u8>()
+    let pos: u64 = 0u64
+    let n = comp.len()
+    while pos < n && out.len() != expected_len {
+        let raw_count = comp[pos]
+        pos += 1u64
+        let count: i32 = if raw_count >= 128u8 {
+            raw_count.to_i32() - 256i32
+        } else {
+            raw_count.to_i32()
+        }
+        if count < 0i32 {
+            let take = (0i32 - count).to_u64()
+            let end = ba_imaging.checked_add_u64(pos, take)?
+            if end > n {
+                fail ba_imaging.err("rle compressed data truncated")
+            }
+            let next_len = ba_imaging.checked_add_u64(out.len(), take)?
+            if next_len > expected_len {
+                fail ba_imaging.err("rle decompressed data exceeds expected size")
+            }
+            let j: u64 = 0u64
+            while j < take {
+                out.push(comp[pos + j])
+                j += 1u64
+            }
+            pos = end
+        } else {
+            if pos >= n {
+                fail ba_imaging.err("rle compressed data truncated")
+            }
+            let value = comp[pos]
+            pos += 1u64
+            let run = count.to_u64() + 1u64
+            let next_len = ba_imaging.checked_add_u64(out.len(), run)?
+            if next_len > expected_len {
+                fail ba_imaging.err("rle decompressed data exceeds expected size")
+            }
+            let k: u64 = 0u64
+            while k < run {
+                out.push(value)
+                k += 1u64
+            }
+        }
+    }
+    if pos < n {
+        fail ba_imaging.err("rle compressed data has trailing bytes")
+    }
+    if out.len() != expected_len {
+        fail ba_imaging.err("rle decompressed size mismatch: ${out.len()} != ${expected_len}")
+    }
+    out
+}
+
+pub fn rle_compress(raw: [u8]) -> Vec<u8> {
+    let predicted = exr_separate_and_predict(raw)
+    exrz_pack_rle_tokens(predicted.view_of())
+}
+
+pub fn rle_decompress(comp: [u8], expected_len: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    let tokens = exrz_unpack_rle_tokens(comp, expected_len)?
+    exr_unpredict_and_interleave(tokens.view_of())
+}
+
+// ---- ZIP / ZIP16 ----
+
+pub fn zip_compress(raw: [u8]) -> Vec<u8> {
+    let predicted = exr_separate_and_predict(raw)
+    std.compress.deflate.deflate_zlib_level(predicted.view_of(), EXRZ_ZLIB_LEVEL)
+}
+
+pub fn zip_decompress(comp: [u8], expected_len: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    let opts = std.compress.deflate.Options {
+        max_out: expected_len,
+        max_blocks: std.u64.MAX,
+        size_hint: if expected_len < 4194304u64 { expected_len } else { 4194304u64 }
+    }
+    let inflated = try {
+        std.compress.deflate.inflate_zlib(comp, opts)?
+    } catch {
+        _ => fail ba_imaging.err("zip-compressed data malformed")
+    }
+    if inflated.len() != expected_len {
+        fail ba_imaging.err("zip decompressed size mismatch: ${inflated.len()} != ${expected_len}")
+    }
+    exr_unpredict_and_interleave(inflated.view_of())
+}
+
+// ---- PXR24 ----
+
+priv fn exrz_pxr24_encoded_sample_bytes(s: SampleType) -> u64 {
+    if s == SampleType.Half {
+        2u64
+    } else if s == SampleType.Float {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+priv fn exrz_pxr24_raw_size(channels: [ChannelDesc], width: u32, height: u32) -> u64 fails { ba_imaging.Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < channels.len() {
+        let ch = channels[ci]
+        let xs = ch.x_sampling.to_u64()
+        let ys = ch.y_sampling.to_u64()
+        if xs == 0u64 || ys == 0u64 {
+            fail ba_imaging.err("invalid channel sampling")
+        }
+        let res_x = w / xs
+        let res_y = h / ys
+        let pixels = ba_imaging.checked_mul_u64(res_x, res_y)?
+        let bytes = ba_imaging.checked_mul_u64(pixels, ch.sample_type.bytes())?
+        total = ba_imaging.checked_add_u64(total, bytes)?
+        ci += 1u64
+    }
+    total
+}
+
+priv fn exrz_pxr24_encoded_size(channels: [ChannelDesc], width: u32, height: u32) -> u64 fails { ba_imaging.Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < channels.len() {
+        let ch = channels[ci]
+        let xs = ch.x_sampling.to_u64()
+        let ys = ch.y_sampling.to_u64()
+        if xs == 0u64 || ys == 0u64 {
+            fail ba_imaging.err("invalid channel sampling")
+        }
+        let res_x = w / xs
+        let res_y = h / ys
+        let pixels = ba_imaging.checked_mul_u64(res_x, res_y)?
+        let sb = exrz_pxr24_encoded_sample_bytes(ch.sample_type)
+        let bytes = ba_imaging.checked_mul_u64(pixels, sb)?
+        total = ba_imaging.checked_add_u64(total, bytes)?
+        ci += 1u64
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn exrz_f32_to_f24(value: f32) -> u32 {
+    let bits = std.f32.to_bits(value)
+    let sign = bits & 0x80000000u32
+    let exponent = bits & 0x7f800000u32
+    let mantissa = bits & 0x007fffffu32
+    let result: u32 = if exponent == 0x7f800000u32 {
+        let m = mantissa >> 8u32
+        if mantissa != 0u32 {
+            (exponent >> 8u32) | m | (if m == 0u32 { 1u32 } else { 0u32 })
+        } else {
+            exponent >> 8u32
+        }
+    } else {
+        let rounded = ((exponent | mantissa) + (mantissa & 0x00000080u32)) >> 8u32
+        if rounded >= 0x007f8000u32 {
+            (exponent | mantissa) >> 8u32
+        } else {
+            rounded
+        }
+    }
+    (sign >> 8u32) | result
+}
+
+@overflow(wrap)
+priv fn exrz_pxr24_compress_half(raw: [u8], raw_off: u64, mut out: Vec<u8>, out_off: u64, width: u64) {
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        let cur = ba_imaging.read_u16_le(raw, raw_off + i * 2u64).to_u32()
+        let diff = cur - prev
+        out[out_off + i] = ((diff >> 8u32) & 0xffu32).to_u8()
+        out[out_off + width + i] = (diff & 0xffu32).to_u8()
+        prev = cur
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn exrz_pxr24_compress_uint(raw: [u8], raw_off: u64, mut out: Vec<u8>, out_off: u64, width: u64) {
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        let cur = ba_imaging.read_u32_le(raw, raw_off + i * 4u64)
+        let diff = cur - prev
+        out[out_off + i] = ((diff >> 24u32) & 0xffu32).to_u8()
+        out[out_off + width + i] = ((diff >> 16u32) & 0xffu32).to_u8()
+        out[out_off + 2u64 * width + i] = ((diff >> 8u32) & 0xffu32).to_u8()
+        out[out_off + 3u64 * width + i] = (diff & 0xffu32).to_u8()
+        prev = cur
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn exrz_pxr24_compress_float(raw: [u8], raw_off: u64, mut out: Vec<u8>, out_off: u64, width: u64) {
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        let cur = exrz_f32_to_f24(ba_imaging.read_f32_le(raw, raw_off + i * 4u64))
+        let diff = cur - prev
+        out[out_off + i] = ((diff >> 16u32) & 0xffu32).to_u8()
+        out[out_off + width + i] = ((diff >> 8u32) & 0xffu32).to_u8()
+        out[out_off + 2u64 * width + i] = (diff & 0xffu32).to_u8()
+        prev = cur
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn exrz_pxr24_decompress_half(enc: [u8], base: u64, width: u64, mut out: Vec<u8>) {
+    let accum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        let b0 = enc[base + i].to_u32()
+        let b1 = enc[base + width + i].to_u32()
+        let diff = (b0 << 8u32) | b1
+        accum = accum + diff
+        ba_imaging.push_u16_le(mut out, accum.to_u16())
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn exrz_pxr24_decompress_uint(enc: [u8], base: u64, width: u64, mut out: Vec<u8>) {
+    let accum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        let b0 = enc[base + i].to_u32()
+        let b1 = enc[base + width + i].to_u32()
+        let b2 = enc[base + 2u64 * width + i].to_u32()
+        let b3 = enc[base + 3u64 * width + i].to_u32()
+        let diff = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        accum = accum + diff
+        ba_imaging.push_u32_le(mut out, accum)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn exrz_pxr24_decompress_float(enc: [u8], base: u64, width: u64, mut out: Vec<u8>) {
+    let accum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        let b0 = enc[base + i].to_u32()
+        let b1 = enc[base + width + i].to_u32()
+        let b2 = enc[base + 2u64 * width + i].to_u32()
+        let diff = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32)
+        accum = accum + diff
+        ba_imaging.push_u32_le(mut out, accum)
+        i += 1u64
+    }
+}
+
+pub fn pxr24_compress(
+    channels: [ChannelDesc], raw: [u8], width: u32, height: u32,
+) -> Vec<u8> fails { ba_imaging.Error } {
+    if raw.is_empty() {
+        return Vec.new<u8>()
+    }
+    let raw_size = exrz_pxr24_raw_size(channels, width, height)?
+    if raw.len() != raw_size {
+        fail ba_imaging.err("pxr24 raw data length ${raw.len()} does not match expected ${raw_size}")
+    }
+    let encoded_size = exrz_pxr24_encoded_size(channels, width, height)?
+    let out = Vec.filled<u8>(encoded_size, 0u8)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let raw_off: u64 = 0u64
+    let out_off: u64 = 0u64
+    let y: u64 = 0u64
+    while y < h {
+        let ci: u64 = 0u64
+        while ci < channels.len() {
+            let ch = channels[ci]
+            let xs = ch.x_sampling.to_u64()
+            let ys = ch.y_sampling.to_u64()
+            if (y % ys) == 0u64 {
+                let width_x = w / xs
+                let raw_bytes = width_x * ch.sample_type.bytes()
+                let enc_bytes = width_x * exrz_pxr24_encoded_sample_bytes(ch.sample_type)
+                if raw_off > raw.len() || raw.len() - raw_off < raw_bytes {
+                    fail ba_imaging.err("pxr24 raw data truncated")
+                }
+                if out_off > encoded_size || encoded_size - out_off < enc_bytes {
+                    fail ba_imaging.err("pxr24 encoded block overflow")
+                }
+                if ch.sample_type == SampleType.Half {
+                    exrz_pxr24_compress_half(raw, raw_off, mut out, out_off, width_x)
+                } else if ch.sample_type == SampleType.Float {
+                    exrz_pxr24_compress_float(raw, raw_off, mut out, out_off, width_x)
+                } else {
+                    exrz_pxr24_compress_uint(raw, raw_off, mut out, out_off, width_x)
+                }
+                raw_off += raw_bytes
+                out_off += enc_bytes
+            }
+            ci += 1u64
+        }
+        y += 1u64
+    }
+    if raw_off != raw.len() {
+        fail ba_imaging.err("pxr24 raw data not fully consumed")
+    }
+    if out_off != encoded_size {
+        fail ba_imaging.err("pxr24 channel geometry mismatch")
+    }
+    std.compress.deflate.deflate_zlib_level(out.view_of(), EXRZ_ZLIB_LEVEL)
+}
+
+pub fn pxr24_decompress(
+    channels: [ChannelDesc], comp: [u8], width: u32, height: u32, expected_len: u64,
+) -> Vec<u8> fails { ba_imaging.Error } {
+    let raw_size = exrz_pxr24_raw_size(channels, width, height)?
+    if expected_len != raw_size {
+        fail ba_imaging.err("pxr24 expected output length ${expected_len} does not match ${raw_size}")
+    }
+    if raw_size == 0u64 {
+        if comp.len() != 0u64 {
+            fail ba_imaging.err("pxr24 compressed data has trailing bytes for an empty block")
+        }
+        return Vec.new<u8>()
+    }
+    let encoded_size = exrz_pxr24_encoded_size(channels, width, height)?
+    let opts = std.compress.deflate.Options {
+        max_out: encoded_size,
+        max_blocks: std.u64.MAX,
+        size_hint: if encoded_size < 4194304u64 { encoded_size } else { 4194304u64 }
+    }
+    let inflated = try {
+        std.compress.deflate.inflate_zlib(comp, opts)?
+    } catch {
+        _ => fail ba_imaging.err("pxr24-compressed data malformed")
+    }
+    if inflated.len() != encoded_size {
+        fail ba_imaging.err("pxr24 encoded size mismatch: ${inflated.len()} != ${encoded_size}")
+    }
+    let out = Vec.with_capacity<u8>(raw_size)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let enc_off: u64 = 0u64
+    let y: u64 = 0u64
+    while y < h {
+        let ci: u64 = 0u64
+        while ci < channels.len() {
+            let ch = channels[ci]
+            let xs = ch.x_sampling.to_u64()
+            let ys = ch.y_sampling.to_u64()
+            if (y % ys) == 0u64 {
+                let width_x = w / xs
+                let enc_bytes = width_x * exrz_pxr24_encoded_sample_bytes(ch.sample_type)
+                if enc_off > inflated.len() || inflated.len() - enc_off < enc_bytes {
+                    fail ba_imaging.err("pxr24 compressed data truncated")
+                }
+                if ch.sample_type == SampleType.Half {
+                    exrz_pxr24_decompress_half(inflated.view_of(), enc_off, width_x, mut out)
+                } else if ch.sample_type == SampleType.Float {
+                    exrz_pxr24_decompress_float(inflated.view_of(), enc_off, width_x, mut out)
+                } else {
+                    exrz_pxr24_decompress_uint(inflated.view_of(), enc_off, width_x, mut out)
+                }
+                enc_off += enc_bytes
+            }
+            ci += 1u64
+        }
+        y += 1u64
+    }
+    if enc_off != inflated.len() {
+        fail ba_imaging.err("pxr24 compressed data has trailing bytes")
+    }
+    if out.len() != expected_len {
+        fail ba_imaging.err("pxr24 decompressed size mismatch")
+    }
+    out
+}

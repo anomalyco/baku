@@ -1,0 +1,1488 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.draco
+
+priv const EXTENSION: str = "KHR_draco_mesh_compression"
+priv const KEY_POSITION_QUANTIZATION: str = "export_draco_position_quantization"
+priv const KEY_NORMAL_QUANTIZATION: str = "export_draco_normal_quantization"
+priv const KEY_TEXCOORD_QUANTIZATION: str = "export_draco_texcoord_quantization"
+priv const KEY_COLOR_QUANTIZATION: str = "export_draco_color_quantization"
+priv const KEY_GENERIC_QUANTIZATION: str = "export_draco_generic_quantization"
+priv const KEY_LEVEL: str = "export_draco_mesh_compression_level"
+priv const SEM_POSITION: str = "POSITION"
+priv const SEM_NORMAL: str = "NORMAL"
+priv const SEM_TEXCOORD: str = "TEXCOORD_0"
+priv const SEM_COLOR: str = "COLOR_0"
+priv const ATTR_ID_POSITION: u64 = 0u64
+priv const ATTR_ID_NORMAL: u64 = 1u64
+priv const ATTR_ID_TEXCOORD: u64 = 2u64
+priv const ATTR_ID_COLOR: u64 = 3u64
+priv const NO_VIEW: u64 = 18446744073709551615u64
+
+@derive(Copy, Eq)
+pub struct DracoSettings {
+    pub position_bits: u32
+    pub normal_bits: u32
+    pub texcoord_bits: u32
+    pub color_bits: u32
+    pub generic_bits: u32
+    pub level: u32
+}
+
+@derive(Copy)
+pub struct Bounds3 {
+    pub has: bool
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+pub struct ReadAccessor {
+    pub count: u64
+    pub components: u64
+    pub width: u64
+    pub element: u64
+    pub component_type: u32
+    pub normalized: bool
+    pub data: Vec<u8>
+}
+
+priv fn put_u64(mut obj: std.json.Value, key: str, value: u64) {
+    let v = ba_commands.jv.u64_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+priv fn put_str(mut obj: std.json.Value, key: str, value: str) {
+    let v = ba_commands.jv.str_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+priv fn put_f32_3(mut obj: std.json.Value, key: str, value: [f32; 3]) {
+    let v = ba_commands.jv.f32_3_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+priv fn put_value(mut obj: std.json.Value, key: str, move value: std.json.Value) {
+    ba_commands.jv.set(mut obj, key, move value)
+}
+
+priv fn put_list(mut obj: std.json.Value, key: str, move items: Vec<std.json.Value>) {
+    let v = ba_commands.jv.list_v(move items)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+priv fn push_value(mut list: std.json.Value, move item: std.json.Value) {
+    ba_commands.jv.push(mut list, move item)
+}
+
+priv fn remove_key(mut obj: std.json.Value, key: str) {
+    ba_commands.jv.remove(mut obj, key)
+}
+
+priv fn is_null_value(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        _ => false
+    }
+}
+
+priv fn is_null_field(obj: std.json.Value, key: str) -> bool {
+    let opt = ba_commands.jv.get(obj, key)
+    match opt {
+        .Some(v) => is_null_value(v)
+        .None => false
+    }
+}
+
+priv fn parse_bits(params: std.json.Value, key: str, default_bits: u32) -> u32 {
+    if !ba_commands.jv.has(params, key) {
+        return default_bits
+    }
+    if is_null_field(params, key) {
+        return default_bits
+    }
+    match ba_commands.jv.u64_at(params, key) {
+        .Some(raw) => {
+            let clamped: u64 = if raw > 30u64 { 30u64 } else { raw }
+            clamped.to_u32()
+        }
+        .None => 0u32
+    }
+}
+
+priv fn parse_level(params: std.json.Value) -> u32 {
+    let raw: u64 = match ba_commands.jv.u64_at(params, KEY_LEVEL) {
+        .Some(v) => v
+        .None => 6u64
+    }
+    let clamped: u64 = if raw > 10u64 { 10u64 } else { raw }
+    clamped.to_u32()
+}
+
+pub fn DracoSettings.default_settings() -> DracoSettings {
+    DracoSettings {
+        position_bits: 14u32,
+        normal_bits: 10u32,
+        texcoord_bits: 12u32,
+        color_bits: 10u32,
+        generic_bits: 12u32,
+        level: 6u32,
+    }
+}
+
+pub fn parse_settings(params: std.json.Value) -> DracoSettings {
+    DracoSettings {
+        position_bits: parse_bits(params, KEY_POSITION_QUANTIZATION, 14u32),
+        normal_bits: parse_bits(params, KEY_NORMAL_QUANTIZATION, 10u32),
+        texcoord_bits: parse_bits(params, KEY_TEXCOORD_QUANTIZATION, 12u32),
+        color_bits: parse_bits(params, KEY_COLOR_QUANTIZATION, 10u32),
+        generic_bits: parse_bits(params, KEY_GENERIC_QUANTIZATION, 12u32),
+        level: parse_level(params),
+    }
+}
+
+priv fn to_options(s: DracoSettings) -> ba_commands.svc.types.DracoOptions {
+    let encode_speed: u32 = 10u32 - s.level
+    ba_commands.svc.types.DracoOptions {
+        encode_speed: encode_speed,
+        decode_speed: 5u32,
+        pos_bits: s.position_bits,
+        norm_bits: s.normal_bits,
+        uv_bits: s.texcoord_bits,
+        color_bits: s.color_bits,
+        generic_bits: s.generic_bits,
+    }
+}
+
+priv fn default_options() -> ba_commands.svc.types.DracoOptions {
+    to_options(DracoSettings.default_settings())
+}
+
+priv fn empty_bounds() -> Bounds3 {
+    Bounds3 {
+        has: false,
+        min: [0.0f32, 0.0f32, 0.0f32],
+        max: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn bounds3_values(vals: Vec<[f32; 3]>) -> Bounds3 {
+    if vals.len() == 0u64 {
+        return empty_bounds()
+    }
+    let min_x: f32 = vals[0u64][0u64]
+    let min_y: f32 = vals[0u64][1u64]
+    let min_z: f32 = vals[0u64][2u64]
+    let max_x: f32 = min_x
+    let max_y: f32 = min_y
+    let max_z: f32 = min_z
+    for i in 1u64..vals.len() {
+        let x: f32 = vals[i][0u64]
+        let y: f32 = vals[i][1u64]
+        let z: f32 = vals[i][2u64]
+        if x < min_x {
+            min_x = x
+        }
+        if y < min_y {
+            min_y = y
+        }
+        if z < min_z {
+            min_z = z
+        }
+        if x > max_x {
+            max_x = x
+        }
+        if y > max_y {
+            max_y = y
+        }
+        if z > max_z {
+            max_z = z
+        }
+    }
+    Bounds3 {
+        has: true,
+        min: [min_x, min_y, min_z],
+        max: [max_x, max_y, max_z],
+    }
+}
+
+priv fn dummy_vec2(n: u64) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(n)
+    for _i in 0..n {
+        out.push([0.0f32, 0.0f32])
+    }
+    out
+}
+
+priv fn dummy_vec3(n: u64) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for _i in 0..n {
+        out.push([0.0f32, 0.0f32, 1.0f32])
+    }
+    out
+}
+
+priv fn dummy_vec4(n: u64) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    for _i in 0..n {
+        out.push([1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    }
+    out
+}
+
+priv fn component_width(ct: u32) -> Option<u64> {
+    if ct == 5120u32 || ct == 5121u32 {
+        return .Some(1u64)
+    }
+    if ct == 5122u32 || ct == 5123u32 {
+        return .Some(2u64)
+    }
+    if ct == 5125u32 || ct == 5126u32 {
+        return .Some(4u64)
+    }
+    .None
+}
+
+priv fn read_u16_le(data: Vec<u8>, off: u64) -> u16 {
+    let b0: u16 = data[off].to_u16()
+    let b1: u16 = data[off + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+priv fn read_u32_le(data: Vec<u8>, off: u64) -> u32 {
+    let b0: u32 = data[off].to_u32()
+    let b1: u32 = data[off + 1u64].to_u32()
+    let b2: u32 = data[off + 2u64].to_u32()
+    let b3: u32 = data[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn decode_component(data: Vec<u8>, off: u64, ct: u32, normalized: bool) -> f32 {
+    if ct == 5120u32 {
+        let v: f32 = data[off].to_i8().to_f32()
+        if normalized {
+            return ba_commands.math.clamp_f32(v / 127.0f32, -1.0f32, 1.0f32)
+        }
+        return v
+    }
+    if ct == 5121u32 {
+        let v: f32 = data[off].to_f32()
+        if normalized {
+            return v / 255.0f32
+        }
+        return v
+    }
+    if ct == 5122u32 {
+        let v: f32 = read_u16_le(data, off).to_i16().to_f32()
+        if normalized {
+            return ba_commands.math.clamp_f32(v / 32767.0f32, -1.0f32, 1.0f32)
+        }
+        return v
+    }
+    if ct == 5123u32 {
+        let v: f32 = read_u16_le(data, off).to_f32()
+        if normalized {
+            return v / 65535.0f32
+        }
+        return v
+    }
+    if ct == 5125u32 {
+        let raw: u32 = read_u32_le(data, off)
+        if normalized {
+            return (raw.to_f64() / 4294967295.0f64).to_f32()
+        }
+        return raw.to_f32()
+    }
+    ba_commands.jv.load_f32_le(data.view_of(), off)
+}
+
+priv fn read_accessor(accessors: [std.json.Value], views: [std.json.Value], bin: [u8], acc_idx: u64) -> Result<ReadAccessor, str> {
+    if acc_idx >= accessors.len() {
+        return .Err("accessor index out of range")
+    }
+    let count = match ba_commands.jv.u64_at(accessors[acc_idx], "count") {
+        .Some(v) => v
+        .None => return .Err("accessor missing count")
+    }
+    let ty = match ba_commands.jv.str_at(accessors[acc_idx], "type") {
+        .Some(v) => v
+        .None => return .Err("accessor missing type")
+    }
+    let components: u64 = if ty == "SCALAR" {
+        1u64
+    } else if ty == "VEC2" {
+        2u64
+    } else if ty == "VEC3" {
+        3u64
+    } else if ty == "VEC4" {
+        4u64
+    } else {
+        return .Err("unsupported accessor type")
+    }
+    let ct_raw = match ba_commands.jv.u64_at(accessors[acc_idx], "componentType") {
+        .Some(v) => v
+        .None => return .Err("accessor missing componentType")
+    }
+    if ct_raw > 4294967295u64 {
+        return .Err("invalid componentType")
+    }
+    let ct: u32 = ct_raw.to_u32()
+    let width = match component_width(ct) {
+        .Some(v) => v
+        .None => return .Err("unsupported componentType")
+    }
+    let element = match ba_commands.jv.mul_u64(components, width) {
+        .Some(v) => v
+        .None => return .Err("accessor element overflow")
+    }
+    if ba_commands.jv.has(accessors[acc_idx], "sparse") {
+        return .Err("sparse accessor is not compressible")
+    }
+    let view_idx = match ba_commands.jv.u64_at(accessors[acc_idx], "bufferView") {
+        .Some(v) => v
+        .None => return .Err("accessor missing bufferView")
+    }
+    if view_idx >= views.len() {
+        return .Err("bufferView index out of range")
+    }
+    let stride_opt = ba_commands.jv.u64_at(views[view_idx], "byteStride")
+    match stride_opt {
+        .Some(s) => {
+            if s != element {
+                return .Err("non-tight byteStride is not compressible")
+            }
+        }
+        .None => {}
+    }
+    let buf_idx = ba_commands.jv.u64_or(views[view_idx], "buffer", 0u64)
+    if buf_idx != 0u64 {
+        return .Err("accessor uses non-zero buffer")
+    }
+    let view_off = ba_commands.jv.u64_or(views[view_idx], "byteOffset", 0u64)
+    let acc_off = ba_commands.jv.u64_or(accessors[acc_idx], "byteOffset", 0u64)
+    let start = match ba_commands.jv.add_u64(view_off, acc_off) {
+        .Some(v) => v
+        .None => return .Err("accessor offset overflow")
+    }
+    let total = match ba_commands.jv.mul_u64(count, element) {
+        .Some(v) => v
+        .None => return .Err("accessor byte length overflow")
+    }
+    let end = match ba_commands.jv.add_u64(start, total) {
+        .Some(v) => v
+        .None => return .Err("accessor range overflow")
+    }
+    if end > bin.len() {
+        return .Err("accessor range out of bounds")
+    }
+    let data = Vec.with_capacity<u8>(total)
+    for i in start..end {
+        let b: u8 = bin[i]
+        data.push(b)
+    }
+    let normalized = ba_commands.jv.bool_or(accessors[acc_idx], "normalized", false)
+    .Ok(ReadAccessor {
+        count: count,
+        components: components,
+        width: width,
+        element: element,
+        component_type: ct,
+        normalized: normalized,
+        data: data,
+    })
+}
+
+priv fn decode_vec2_data(count: u64, element: u64, width: u64, ct: u32, normalized: bool, data: Vec<u8>) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(count)
+    for i in 0..count {
+        let base = i * element
+        let x = decode_component(data, base, ct, normalized)
+        let y = decode_component(data, base + width, ct, normalized)
+        out.push([x, y])
+    }
+    out
+}
+
+priv fn decode_vec3_data(count: u64, element: u64, width: u64, ct: u32, normalized: bool, data: Vec<u8>) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0..count {
+        let base = i * element
+        let x = decode_component(data, base, ct, normalized)
+        let y = decode_component(data, base + width, ct, normalized)
+        let z = decode_component(data, base + width + width, ct, normalized)
+        out.push([x, y, z])
+    }
+    out
+}
+
+priv fn decode_color_data(components: u64, count: u64, element: u64, width: u64, ct: u32, normalized: bool, data: Vec<u8>) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    for i in 0..count {
+        let base = i * element
+        let x = decode_component(data, base, ct, normalized)
+        let y = decode_component(data, base + width, ct, normalized)
+        let z = decode_component(data, base + width + width, ct, normalized)
+        let w: f32 = 1.0f32
+        if components == 4u64 {
+            w = decode_component(data, base + width + width + width, ct, normalized)
+        }
+        out.push([x, y, z, w])
+    }
+    out
+}
+
+priv fn decode_indices_data(count: u64, element: u64, ct: u32, data: Vec<u8>) -> Result<Vec<u32>, str> {
+    let out = Vec.with_capacity<u32>(count)
+    if ct == 5121u32 {
+        for i in 0..count {
+            let off = i * element
+            let v: u8 = data[off]
+            out.push(v.to_u32())
+        }
+        return .Ok(out)
+    }
+    if ct == 5123u32 {
+        for i in 0..count {
+            let off = i * element
+            let v: u16 = read_u16_le(data, off)
+            out.push(v.to_u32())
+        }
+        return .Ok(out)
+    }
+    if ct == 5125u32 {
+        for i in 0..count {
+            let off = i * element
+            let v: u32 = read_u32_le(data, off)
+            out.push(v)
+        }
+        return .Ok(out)
+    }
+    .Err("unsupported index componentType")
+}
+
+priv fn write_vec2_bytes(vals: Vec<[f32; 2]>) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..vals.len() {
+        w.put_f32_le(vals[i][0u64])
+        w.put_f32_le(vals[i][1u64])
+    }
+    ba_commands.jv.BinWriter.into_vec(move w)
+}
+
+priv fn write_vec3_bytes(vals: Vec<[f32; 3]>) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..vals.len() {
+        w.put_f32_le(vals[i][0u64])
+        w.put_f32_le(vals[i][1u64])
+        w.put_f32_le(vals[i][2u64])
+    }
+    ba_commands.jv.BinWriter.into_vec(move w)
+}
+
+priv fn write_vec4_bytes(vals: Vec<[f32; 4]>) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..vals.len() {
+        w.put_f32_le(vals[i][0u64])
+        w.put_f32_le(vals[i][1u64])
+        w.put_f32_le(vals[i][2u64])
+        w.put_f32_le(vals[i][3u64])
+    }
+    ba_commands.jv.BinWriter.into_vec(move w)
+}
+
+priv fn write_u32_list(vals: Vec<u32>) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..vals.len() {
+        w.put_u32_le(vals[i])
+    }
+    ba_commands.jv.BinWriter.into_vec(move w)
+}
+
+priv fn write_triangles_indices(vals: Vec<[u32; 3]>) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..vals.len() {
+        w.put_u32_le(vals[i][0u64])
+        w.put_u32_le(vals[i][1u64])
+        w.put_u32_le(vals[i][2u64])
+    }
+    ba_commands.jv.BinWriter.into_vec(move w)
+}
+
+priv fn append_slice(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        let b: u8 = src[i]
+        dst.push(b)
+    }
+}
+
+priv fn pad_align4(mut dst: Vec<u8>) {
+    while dst.len() % 4u64 != 0u64 {
+        dst.push(0u8)
+    }
+}
+
+priv fn copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        let b: u8 = data[i]
+        out.push(b)
+    }
+    out
+}
+
+priv fn layout_accessor(count: u64, component_type: u64, ty: str, b: Bounds3) -> std.json.Value {
+    let v = ba_commands.jv.obj()
+    put_u64(mut v, "count", count)
+    put_u64(mut v, "componentType", component_type)
+    put_str(mut v, "type", ty)
+    if b.has {
+        put_f32_3(mut v, "min", b.min)
+        put_f32_3(mut v, "max", b.max)
+    }
+    v
+}
+
+priv fn set_accessor_layout(mut accessors: Vec<std.json.Value>, acc_idx: u64, view_idx: u64, count: u64, component_type: u64, ty: str, b: Bounds3) {
+    let acc = accessors[acc_idx].clone()
+    put_u64(mut acc, "count", count)
+    put_u64(mut acc, "componentType", component_type)
+    put_str(mut acc, "type", ty)
+    put_u64(mut acc, "bufferView", view_idx)
+    remove_key(mut acc, "byteOffset")
+    remove_key(mut acc, "normalized")
+    remove_key(mut acc, "sparse")
+    if b.has {
+        put_f32_3(mut acc, "min", b.min)
+        put_f32_3(mut acc, "max", b.max)
+    } else {
+        remove_key(mut acc, "min")
+        remove_key(mut acc, "max")
+    }
+    accessors[acc_idx] = acc
+}
+
+priv fn new_index_accessor(view_idx: u64, count: u64) -> std.json.Value {
+    let acc = ba_commands.jv.obj()
+    put_u64(mut acc, "bufferView", view_idx)
+    put_u64(mut acc, "count", count)
+    put_u64(mut acc, "componentType", 5125u64)
+    put_str(mut acc, "type", "SCALAR")
+    acc
+}
+
+priv fn mark_accessor_dropped(mut dropped: std.BTreeMap<u64, bool>, accessors: [std.json.Value], acc_idx: u64) {
+    let view_opt = ba_commands.jv.u64_at(accessors[acc_idx], "bufferView")
+    match view_opt {
+        .Some(v) => {
+            dropped.insert(v, true)
+        }
+        .None => {}
+    }
+}
+
+priv fn append_buffer_view(mut buffers: Vec<Vec<u8>>, mut views: Vec<std.json.Value>, buf_idx: u64, data: Vec<u8>, target: u64) -> Result<u64, str> {
+    if buf_idx >= buffers.len() {
+        return .Err("buffer index out of range")
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    let dst = std.mem.replace(mut buffers[buf_idx], move empty)
+    pad_align4(mut dst)
+    let offset = dst.len()
+    let length = data.len()
+    append_slice(mut dst, data.view_of())
+    buffers[buf_idx] = dst
+    let view = ba_commands.jv.obj()
+    put_u64(mut view, "buffer", buf_idx)
+    put_u64(mut view, "byteLength", length)
+    put_u64(mut view, "byteOffset", offset)
+    put_u64(mut view, "target", target)
+    let idx = views.len()
+    views.push(view)
+    .Ok(idx)
+}
+
+priv fn compact_single(mut bin: Vec<u8>, views: Vec<std.json.Value>, dropped: std.BTreeMap<u64, bool>) -> Result<(Vec<std.json.Value>, Vec<u64>), str> {
+    let packed_bin: Vec<u8> = Vec.new<u8>()
+    let packed_views = Vec.with_capacity<std.json.Value>(views.len())
+    let remap = Vec.new<u64>()
+    let next: u64 = 0u64
+    for i in 0..views.len() {
+        if dropped.contains(i) {
+            remap.push(NO_VIEW)
+            continue
+        }
+        remap.push(next)
+        next = next + 1u64
+        let view = views[i].clone()
+        let bi = ba_commands.jv.u64_or(view, "buffer", 0u64)
+        if bi != 0u64 {
+            return .Err("compress only supports buffer 0")
+        }
+        let start = ba_commands.jv.u64_or(view, "byteOffset", 0u64)
+        let length = match ba_commands.jv.u64_at(view, "byteLength") {
+            .Some(v) => v
+            .None => return .Err("bufferView missing byteLength")
+        }
+        let end = match ba_commands.jv.add_u64(start, length) {
+            .Some(v) => v
+            .None => return .Err("bufferView range overflow")
+        }
+        if end > bin.len() {
+            return .Err("bufferView range out of bounds")
+        }
+        pad_align4(mut packed_bin)
+        let new_off = packed_bin.len()
+        for k in 0..length {
+            let b: u8 = bin[start + k]
+            packed_bin.push(b)
+        }
+        put_u64(mut view, "byteOffset", new_off)
+        packed_views.push(view)
+    }
+    bin.clear()
+    append_slice(mut bin, packed_bin.view_of())
+    .Ok((packed_views, remap))
+}
+
+priv fn compact_multi(mut buffers: Vec<Vec<u8>>, views: Vec<std.json.Value>, dropped: std.BTreeMap<u64, bool>) -> Result<(Vec<std.json.Value>, Vec<u64>), str> {
+    let packed_bufs = Vec.new<Vec<u8>>()
+    for _i in 0..buffers.len() {
+        packed_bufs.push(Vec.new<u8>())
+    }
+    let packed_views = Vec.with_capacity<std.json.Value>(views.len())
+    let remap = Vec.new<u64>()
+    let next: u64 = 0u64
+    for i in 0..views.len() {
+        if dropped.contains(i) {
+            remap.push(NO_VIEW)
+            continue
+        }
+        remap.push(next)
+        next = next + 1u64
+        let view = views[i].clone()
+        let bi = ba_commands.jv.u64_or(view, "buffer", 0u64)
+        if bi >= buffers.len() {
+            return .Err("bufferView buffer out of range")
+        }
+        let start = ba_commands.jv.u64_or(view, "byteOffset", 0u64)
+        let length = match ba_commands.jv.u64_at(view, "byteLength") {
+            .Some(v) => v
+            .None => return .Err("bufferView missing byteLength")
+        }
+        let end = match ba_commands.jv.add_u64(start, length) {
+            .Some(v) => v
+            .None => return .Err("bufferView range overflow")
+        }
+        if end > buffers[bi].len() {
+            return .Err("bufferView range out of bounds")
+        }
+        let empty: Vec<u8> = Vec.new<u8>()
+        let dst = std.mem.replace(mut packed_bufs[bi], move empty)
+        pad_align4(mut dst)
+        let new_off = dst.len()
+        for k in 0..length {
+            let b: u8 = buffers[bi][start + k]
+            dst.push(b)
+        }
+        packed_bufs[bi] = dst
+        put_u64(mut view, "buffer", bi)
+        put_u64(mut view, "byteOffset", new_off)
+        packed_views.push(view)
+    }
+    buffers.clear()
+    for j in 0..packed_bufs.len() {
+        let empty: Vec<u8> = Vec.new<u8>()
+        let b = std.mem.replace(mut packed_bufs[j], move empty)
+        buffers.push(b)
+    }
+    .Ok((packed_views, remap))
+}
+
+priv fn remap_field(mut obj: std.json.Value, key: str, remap: [u64]) -> Result<(), str> {
+    if !ba_commands.jv.has(obj, key) {
+        return .Ok(())
+    }
+    let val_opt = ba_commands.jv.get(obj, key)
+    match val_opt {
+        .Some(v) => {
+            if is_null_value(v) {
+                return .Ok(())
+            }
+        }
+        .None => return .Ok(())
+    }
+    let old = match ba_commands.jv.u64_at(obj, key) {
+        .Some(v) => v
+        .None => return .Err("invalid bufferView reference")
+    }
+    if old >= remap.len() {
+        return .Err("invalid bufferView reference")
+    }
+    let mapped: u64 = remap[old]
+    if mapped == NO_VIEW {
+        return .Err("reference to a discarded Draco buffer view")
+    }
+    put_u64(mut obj, key, mapped)
+    .Ok(())
+}
+
+priv fn remap_sparse(mut acc: std.json.Value, remap: [u64]) -> Result<(), str> {
+    let sparse_opt = ba_commands.jv.get(acc, "sparse")
+    match sparse_opt {
+        .Some(sparse_val) => {
+            let sparse = sparse_val
+            let changed: bool = false
+            let ind_opt = ba_commands.jv.get(sparse, "indices")
+            match ind_opt {
+                .Some(ind_val) => {
+                    let ind = ind_val
+                    if ba_commands.jv.has(ind, "bufferView") {
+                        remap_field(mut ind, "bufferView", remap)?
+                        put_value(mut sparse, "indices", move ind)
+                        changed = true
+                    }
+                }
+                .None => {}
+            }
+            let val_opt = ba_commands.jv.get(sparse, "values")
+            match val_opt {
+                .Some(val_val) => {
+                    let vals = val_val
+                    if ba_commands.jv.has(vals, "bufferView") {
+                        remap_field(mut vals, "bufferView", remap)?
+                        put_value(mut sparse, "values", move vals)
+                        changed = true
+                    }
+                }
+                .None => {}
+            }
+            if changed {
+                put_value(mut acc, "sparse", move sparse)
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn remap_accessors(mut root: std.json.Value, remap: [u64]) -> Result<(), str> {
+    let acc_opt = ba_commands.jv.get(root, "accessors")
+    match acc_opt {
+        .Some(acc_val) => {
+            let accs = ba_commands.jv.items(acc_val)
+            let out = Vec.with_capacity<std.json.Value>(accs.len())
+            for i in 0..accs.len() {
+                let acc = accs[i].clone()
+                remap_field(mut acc, "bufferView", remap)?
+                remap_sparse(mut acc, remap)?
+                out.push(acc)
+            }
+            put_list(mut root, "accessors", move out)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn remap_images(mut root: std.json.Value, remap: [u64]) -> Result<(), str> {
+    let img_opt = ba_commands.jv.get(root, "images")
+    match img_opt {
+        .Some(img_val) => {
+            let imgs = ba_commands.jv.items(img_val)
+            let out = Vec.with_capacity<std.json.Value>(imgs.len())
+            for i in 0..imgs.len() {
+                let img = imgs[i].clone()
+                remap_field(mut img, "bufferView", remap)?
+                out.push(img)
+            }
+            put_list(mut root, "images", move out)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn remap_extension_named(mut ext: std.json.Value, name: str, remap: [u64]) -> Result<bool, str> {
+    if !ba_commands.jv.has(ext, name) {
+        return .Ok(false)
+    }
+    let sub_opt = ba_commands.jv.get(ext, name)
+    match sub_opt {
+        .Some(sub_val) => {
+            let sub = sub_val
+            if !ba_commands.jv.has(sub, "bufferView") {
+                return .Ok(false)
+            }
+            remap_field(mut sub, "bufferView", remap)?
+            put_value(mut ext, name, move sub)
+            .Ok(true)
+        }
+        .None => .Ok(false)
+    }
+}
+
+priv fn remap_meshes(mut root: std.json.Value, remap: [u64]) -> Result<(), str> {
+    let meshes_opt = ba_commands.jv.get(root, "meshes")
+    match meshes_opt {
+        .Some(meshes_val) => {
+            let meshes = ba_commands.jv.items(meshes_val)
+            let out_meshes = Vec.with_capacity<std.json.Value>(meshes.len())
+            for mi in 0..meshes.len() {
+                let mesh = meshes[mi].clone()
+                let prims_opt = ba_commands.jv.get(mesh, "primitives")
+                match prims_opt {
+                    .Some(prims_val) => {
+                        let prims = ba_commands.jv.items(prims_val)
+                        let out_prims = Vec.with_capacity<std.json.Value>(prims.len())
+                        for pi in 0..prims.len() {
+                            let prim = prims[pi].clone()
+                            let ext_opt = ba_commands.jv.get(prim, "extensions")
+                            match ext_opt {
+                                .Some(ext_val) => {
+                                    let ext = ext_val
+                                    let changed: bool = false
+                                    let c1 = remap_extension_named(mut ext, EXTENSION, remap)?
+                                    if c1 {
+                                        changed = true
+                                    }
+                                    let c2 = remap_extension_named(mut ext, "EXT_meshopt_compression", remap)?
+                                    if c2 {
+                                        changed = true
+                                    }
+                                    if changed {
+                                        put_value(mut prim, "extensions", move ext)
+                                    }
+                                }
+                                .None => {}
+                            }
+                            out_prims.push(prim)
+                        }
+                        put_list(mut mesh, "primitives", move out_prims)
+                    }
+                    .None => {}
+                }
+                out_meshes.push(mesh)
+            }
+            put_list(mut root, "meshes", move out_meshes)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn validate_meshopt_named(ext: std.json.Value, name: str) -> Result<(), str> {
+    if !ba_commands.jv.has(ext, name) {
+        return .Ok(())
+    }
+    let sub_opt = ba_commands.jv.get(ext, name)
+    match sub_opt {
+        .Some(sub_val) => {
+            let sub = sub_val
+            if ba_commands.jv.has(sub, "buffer") {
+                match ba_commands.jv.u64_at(sub, "buffer") {
+                    .Some(_) => {}
+                    .None => return .Err("invalid meshopt buffer reference")
+                }
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn validate_view_extensions(root: std.json.Value) -> Result<(), str> {
+    let views_opt = ba_commands.jv.get(root, "bufferViews")
+    match views_opt {
+        .Some(views_val) => {
+            let views = ba_commands.jv.items(views_val)
+            for i in 0..views.len() {
+                let ext_opt = ba_commands.jv.get(views[i], "extensions")
+                match ext_opt {
+                    .Some(ext_val) => {
+                        let ext = ext_val
+                        validate_meshopt_named(ext, "EXT_meshopt_compression")?
+                        validate_meshopt_named(ext, "KHR_meshopt_compression")?
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn remap_views(mut root: std.json.Value, remap: [u64]) -> Result<(), str> {
+    remap_accessors(mut root, remap)?
+    remap_images(mut root, remap)?
+    remap_meshes(mut root, remap)?
+    validate_view_extensions(root)?
+    .Ok(())
+}
+
+priv fn update_buffers_json(mut root: std.json.Value, buffers: Vec<Vec<u8>>) -> Result<(), str> {
+    let bufs_opt = ba_commands.jv.get(root, "buffers")
+    match bufs_opt {
+        .Some(bufs_val) => {
+            let bufs = ba_commands.jv.items(bufs_val)
+            if bufs.len() < buffers.len() {
+                return .Err("buffers array length mismatch")
+            }
+            for i in 0..buffers.len() {
+                let b = bufs[i].clone()
+                put_u64(mut b, "byteLength", buffers[i].len())
+                bufs[i] = b
+            }
+            put_list(mut root, "buffers", move bufs)
+            .Ok(())
+        }
+        .None => .Err("missing buffers")
+    }
+}
+
+priv fn set_single_buffer_length(mut root: std.json.Value, length: u64) {
+    let bufs_opt = ba_commands.jv.get(root, "buffers")
+    match bufs_opt {
+        .Some(bufs_val) => {
+            let bufs = ba_commands.jv.items(bufs_val)
+            if bufs.len() > 0u64 {
+                let b = bufs[0u64].clone()
+                put_u64(mut b, "byteLength", length)
+                bufs[0u64] = b
+                put_list(mut root, "buffers", move bufs)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn ensure_extension_listed(mut root: std.json.Value, key: str) {
+    let list_opt = ba_commands.jv.get(root, key)
+    match list_opt {
+        .Some(list_val) => {
+            let list = list_val
+            let items = ba_commands.jv.items(list)
+            let ext_val = ba_commands.jv.str_v(EXTENSION)
+            let found: bool = false
+            for i in 0..items.len() {
+                if ba_commands.jv.eq_val(items[i], ext_val) {
+                    found = true
+                }
+            }
+            if !found {
+                let item = ba_commands.jv.str_v(EXTENSION)
+                push_value(mut list, move item)
+            }
+            put_value(mut root, key, move list)
+        }
+        .None => {
+            let list = ba_commands.jv.arr()
+            let item = ba_commands.jv.str_v(EXTENSION)
+            push_value(mut list, move item)
+            put_value(mut root, key, move list)
+        }
+    }
+}
+
+priv fn remove_extension_listed(mut root: std.json.Value, key: str) {
+    let list_opt = ba_commands.jv.get(root, key)
+    match list_opt {
+        .Some(list_val) => {
+            let items = ba_commands.jv.items(list_val)
+            let ext_val = ba_commands.jv.str_v(EXTENSION)
+            let kept = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() {
+                if !ba_commands.jv.eq_val(items[i], ext_val) {
+                    kept.push(items[i].clone())
+                }
+            }
+            put_list(mut root, key, move kept)
+        }
+        .None => {}
+    }
+}
+
+pub fn compress(mut root: std.json.Value, mut bin: Vec<u8>, settings: DracoSettings) -> Result<bool, ba_protocol.CommandError> needs { ba_commands.svc.media.AssetCodecSvc } {
+    if !ba_commands.svc.media.AssetCodecSvc.draco_available() {
+        return .Err(ba_commands.jv.err_val_hint("Draco mesh compression is not available", "Enable a Draco-capable asset codec or disable Draco mesh compression."))
+    }
+    let meshes_opt = ba_commands.jv.get(root, "meshes")
+    let meshes_val = match meshes_opt {
+        .Some(v) => v
+        .None => return .Ok(false)
+    }
+    let meshes = ba_commands.jv.items(meshes_val)
+    if meshes.len() == 0u64 {
+        return .Ok(false)
+    }
+    let accessors_opt = ba_commands.jv.get(root, "accessors")
+    let accessors: Vec<std.json.Value> = match accessors_opt {
+        .Some(v) => ba_commands.jv.items(v)
+        .None => Vec.new<std.json.Value>()
+    }
+    let views_opt = ba_commands.jv.get(root, "bufferViews")
+    let views: Vec<std.json.Value> = match views_opt {
+        .Some(v) => ba_commands.jv.items(v)
+        .None => Vec.new<std.json.Value>()
+    }
+    let dropped: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let options = to_options(settings)
+    for mi in 0..meshes.len() {
+        let mesh_val = meshes[mi].clone()
+        let prims_opt = ba_commands.jv.get(mesh_val, "primitives")
+        let prims_val = match prims_opt {
+            .Some(v) => v
+            .None => continue
+        }
+        let prims = ba_commands.jv.items(prims_val)
+        let mesh_changed: bool = false
+        for pi in 0..prims.len() {
+            let prim = prims[pi].clone()
+            let mode = ba_commands.jv.u64_or(prim, "mode", 4u64)
+            if mode != 4u64 {
+                continue
+            }
+            let attrs_opt = ba_commands.jv.get(prim, "attributes")
+            let attrs_val = match attrs_opt {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: missing attributes"))
+            }
+            let pos_acc = match ba_commands.jv.u64_at(attrs_val, SEM_POSITION) {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: missing POSITION attribute"))
+            }
+            let pos_read = match read_accessor(accessors.view_of(), views.view_of(), bin.view_of(), pos_acc) {
+                .Ok(v) => v
+                .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+            }
+            if pos_read.components != 3u64 || pos_read.component_type != 5126u32 || pos_read.normalized {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: POSITION must be float VEC3"))
+            }
+            let vcount: u64 = pos_read.count
+            if vcount == 0u64 {
+                continue
+            }
+            let positions = decode_vec3_data(pos_read.count, pos_read.element, pos_read.width, pos_read.component_type, pos_read.normalized, pos_read.data)
+            let idx_acc = match ba_commands.jv.u64_at(prim, "indices") {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: missing indices"))
+            }
+            let idx_read = match read_accessor(accessors.view_of(), views.view_of(), bin.view_of(), idx_acc) {
+                .Ok(v) => v
+                .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+            }
+            if idx_read.components != 1u64 || idx_read.normalized {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: invalid index accessor"))
+            }
+            let indices = match decode_indices_data(idx_read.count, idx_read.element, idx_read.component_type, idx_read.data) {
+                .Ok(v) => v
+                .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+            }
+            if indices.len() == 0u64 {
+                continue
+            }
+            if indices.len() % 3u64 != 0u64 {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: index count not divisible by 3"))
+            }
+            for ii in 0..indices.len() {
+                if indices[ii].to_u64() >= vcount {
+                    return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: index out of range"))
+                }
+            }
+            let index_count: u64 = indices.len()
+            let triangles = Vec.with_capacity<[u32; 3]>(index_count / 3u64)
+            let t: u64 = 0u64
+            while t < index_count {
+                triangles.push([indices[t], indices[t + 1u64], indices[t + 2u64]])
+                t = t + 3u64
+            }
+            let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+            let normal_acc: u64 = 0u64
+            let has_normal: bool = ba_commands.jv.has(attrs_val, SEM_NORMAL)
+            if has_normal {
+                let n_acc = match ba_commands.jv.u64_at(attrs_val, SEM_NORMAL) {
+                    .Some(v) => v
+                    .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: invalid NORMAL attribute"))
+                }
+                normal_acc = n_acc
+                let n_read = match read_accessor(accessors.view_of(), views.view_of(), bin.view_of(), n_acc) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+                }
+                if n_read.components != 3u64 || n_read.count != vcount {
+                    return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: NORMAL must be VEC3 with the vertex count"))
+                }
+                normals = decode_vec3_data(n_read.count, n_read.element, n_read.width, n_read.component_type, n_read.normalized, n_read.data)
+            } else {
+                normals = dummy_vec3(vcount)
+            }
+            let uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+            let texcoord_acc: u64 = 0u64
+            let has_texcoord: bool = ba_commands.jv.has(attrs_val, SEM_TEXCOORD)
+            if has_texcoord {
+                let uv_acc = match ba_commands.jv.u64_at(attrs_val, SEM_TEXCOORD) {
+                    .Some(v) => v
+                    .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: invalid TEXCOORD_0 attribute"))
+                }
+                texcoord_acc = uv_acc
+                let uv_read = match read_accessor(accessors.view_of(), views.view_of(), bin.view_of(), uv_acc) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+                }
+                if uv_read.components != 2u64 || uv_read.count != vcount {
+                    return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: TEXCOORD_0 must be VEC2 with the vertex count"))
+                }
+                uvs = decode_vec2_data(uv_read.count, uv_read.element, uv_read.width, uv_read.component_type, uv_read.normalized, uv_read.data)
+            } else {
+                uvs = dummy_vec2(vcount)
+            }
+            let colors: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+            let color_acc: u64 = 0u64
+            let has_color: bool = ba_commands.jv.has(attrs_val, SEM_COLOR)
+            if has_color {
+                let c_acc = match ba_commands.jv.u64_at(attrs_val, SEM_COLOR) {
+                    .Some(v) => v
+                    .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: invalid COLOR_0 attribute"))
+                }
+                color_acc = c_acc
+                let c_read = match read_accessor(accessors.view_of(), views.view_of(), bin.view_of(), c_acc) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+                }
+                if (c_read.components != 3u64 && c_read.components != 4u64) || c_read.count != vcount {
+                    return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: COLOR_0 must be VEC3 or VEC4 with the vertex count"))
+                }
+                colors = decode_color_data(c_read.components, c_read.count, c_read.element, c_read.width, c_read.component_type, c_read.normalized, c_read.data)
+            } else {
+                colors = dummy_vec4(vcount)
+            }
+            let pos_bounds = bounds3_values(positions)
+            let mesh_req = ba_commands.svc.types.DracoMesh {
+                positions: positions,
+                normals: normals,
+                uvs: uvs,
+                colors: colors,
+                triangles: triangles,
+                indices: indices,
+                encoded: Vec.new<u8>(),
+                options: options,
+            }
+            let enc_res: Result<Vec<u8>, ba_protocol.CommandError> = ba_commands.svc.media.AssetCodecSvc.draco_encode(mesh_req, options)
+            let encoded_bytes = match enc_res {
+                .Ok(v) => v
+                .Err(_) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: draco encode failed"))
+            }
+            mark_accessor_dropped(mut dropped, accessors.view_of(), pos_acc)
+            accessors[pos_acc] = layout_accessor(vcount, 5126u64, "VEC3", pos_bounds)
+            if has_normal {
+                mark_accessor_dropped(mut dropped, accessors.view_of(), normal_acc)
+                accessors[normal_acc] = layout_accessor(vcount, 5126u64, "VEC3", empty_bounds())
+            }
+            if has_texcoord {
+                mark_accessor_dropped(mut dropped, accessors.view_of(), texcoord_acc)
+                accessors[texcoord_acc] = layout_accessor(vcount, 5126u64, "VEC2", empty_bounds())
+            }
+            if has_color {
+                mark_accessor_dropped(mut dropped, accessors.view_of(), color_acc)
+                accessors[color_acc] = layout_accessor(vcount, 5126u64, "VEC4", empty_bounds())
+            }
+            mark_accessor_dropped(mut dropped, accessors.view_of(), idx_acc)
+            accessors[idx_acc] = layout_accessor(index_count, 5125u64, "SCALAR", empty_bounds())
+            let ext_attrs = ba_commands.jv.obj()
+            put_u64(mut ext_attrs, SEM_POSITION, ATTR_ID_POSITION)
+            if has_normal {
+                put_u64(mut ext_attrs, SEM_NORMAL, ATTR_ID_NORMAL)
+            }
+            if has_texcoord {
+                put_u64(mut ext_attrs, SEM_TEXCOORD, ATTR_ID_TEXCOORD)
+            }
+            if has_color {
+                put_u64(mut ext_attrs, SEM_COLOR, ATTR_ID_COLOR)
+            }
+            pad_align4(mut bin)
+            let offset = bin.len()
+            let byte_len = encoded_bytes.len()
+            append_slice(mut bin, encoded_bytes.view_of())
+            let view = ba_commands.jv.obj()
+            put_u64(mut view, "buffer", 0u64)
+            put_u64(mut view, "byteLength", byte_len)
+            put_u64(mut view, "byteOffset", offset)
+            let view_idx = views.len()
+            views.push(view)
+            let draco_ext = ba_commands.jv.obj()
+            put_u64(mut draco_ext, "bufferView", view_idx)
+            put_value(mut draco_ext, "attributes", move ext_attrs)
+            let ext_opt = ba_commands.jv.get(prim, "extensions")
+            let extensions_val = match ext_opt {
+                .Some(v) => v
+                .None => ba_commands.jv.obj()
+            }
+            put_value(mut extensions_val, EXTENSION, move draco_ext)
+            put_value(mut prim, "extensions", move extensions_val)
+            put_u64(mut prim, "mode", 4u64)
+            prims[pi] = prim
+            mesh_changed = true
+        }
+        if mesh_changed {
+            put_list(mut mesh_val, "primitives", move prims)
+            meshes[mi] = mesh_val
+        }
+    }
+    if dropped.is_empty() {
+        return .Ok(false)
+    }
+    let compact_res = compact_single(mut bin, views, dropped)
+    let (new_views, remap) = match compact_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_commands.jv.err_val("Draco compression: ${e}"))
+    }
+    put_list(mut root, "meshes", move meshes)
+    put_list(mut root, "accessors", move accessors)
+    put_list(mut root, "bufferViews", move new_views)
+    let remap_res = remap_views(mut root, remap.view_of())
+    match remap_res {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.jv.err_val("Draco compression: ${e}"))
+    }
+    set_single_buffer_length(mut root, bin.len())
+    ensure_extension_listed(mut root, "extensionsUsed")
+    ensure_extension_listed(mut root, "extensionsRequired")
+    .Ok(true)
+}
+
+pub fn decompress_all(mut root: std.json.Value, mut buffers: Vec<Vec<u8>>) -> Result<bool, ba_protocol.CommandError> needs { ba_commands.svc.media.AssetCodecSvc } {
+    if !ba_commands.svc.media.AssetCodecSvc.draco_available() {
+        return .Err(ba_commands.jv.err_val_hint("Draco mesh decompression is not available", "Enable a Draco-capable asset codec to import compressed meshes."))
+    }
+    let meshes_opt = ba_commands.jv.get(root, "meshes")
+    let meshes_val = match meshes_opt {
+        .Some(v) => v
+        .None => return .Ok(false)
+    }
+    let meshes = ba_commands.jv.items(meshes_val)
+    if meshes.len() == 0u64 {
+        return .Ok(false)
+    }
+    let accessors_opt = ba_commands.jv.get(root, "accessors")
+    let accessors: Vec<std.json.Value> = match accessors_opt {
+        .Some(v) => ba_commands.jv.items(v)
+        .None => Vec.new<std.json.Value>()
+    }
+    let views_opt = ba_commands.jv.get(root, "bufferViews")
+    let views: Vec<std.json.Value> = match views_opt {
+        .Some(v) => ba_commands.jv.items(v)
+        .None => Vec.new<std.json.Value>()
+    }
+    let dropped: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let changed: bool = false
+    let decode_opts = default_options()
+    for mi in 0..meshes.len() {
+        let mesh_val = meshes[mi].clone()
+        let prims_opt = ba_commands.jv.get(mesh_val, "primitives")
+        let prims_val = match prims_opt {
+            .Some(v) => v
+            .None => continue
+        }
+        let prims = ba_commands.jv.items(prims_val)
+        let mesh_changed: bool = false
+        for pi in 0..prims.len() {
+            let prim = prims[pi].clone()
+            let extensions_opt = ba_commands.jv.get(prim, "extensions")
+            let extensions_val = match extensions_opt {
+                .Some(v) => v
+                .None => continue
+            }
+            let draco_opt = ba_commands.jv.get(extensions_val, EXTENSION)
+            let draco_val = match draco_opt {
+                .Some(v) => v
+                .None => continue
+            }
+            if ba_commands.jv.u64_or(prim, "mode", 4u64) != 4u64 {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: Draco primitive is not TRIANGLES"))
+            }
+            let ext_view_idx = match ba_commands.jv.u64_at(draco_val, "bufferView") {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: extension missing bufferView"))
+            }
+            if ext_view_idx >= views.len() {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: bufferView out of range"))
+            }
+            let ext_view = views[ext_view_idx].clone()
+            let buf_idx = ba_commands.jv.u64_or(ext_view, "buffer", 0u64)
+            if buf_idx >= buffers.len() {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: buffer out of range"))
+            }
+            let start = ba_commands.jv.u64_or(ext_view, "byteOffset", 0u64)
+            let length = match ba_commands.jv.u64_at(ext_view, "byteLength") {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: bufferView missing byteLength"))
+            }
+            let end = match ba_commands.jv.add_u64(start, length) {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: bufferView range overflow"))
+            }
+            if end > buffers[buf_idx].len() {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: bufferView range out of bounds"))
+            }
+            let empty_src: Vec<u8> = Vec.new<u8>()
+            let src_buf = std.mem.replace(mut buffers[buf_idx], move empty_src)
+            let bitstream = copy_slice(src_buf.view_of(), start, end)
+            buffers[buf_idx] = src_buf
+            let ext_attrs_opt = ba_commands.jv.get(draco_val, "attributes")
+            let ext_attrs = match ext_attrs_opt {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: extension missing attributes"))
+            }
+            let semantics = ba_commands.jv.keys(ext_attrs)
+            if semantics.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: extension has no attributes"))
+            }
+            let prim_attrs_opt = ba_commands.jv.get(prim, "attributes")
+            let prim_attrs = match prim_attrs_opt {
+                .Some(v) => v
+                .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: missing attributes"))
+            }
+            let req = ba_commands.svc.types.DracoMesh {
+                positions: Vec.new<[f32; 3]>(),
+                normals: Vec.new<[f32; 3]>(),
+                uvs: Vec.new<[f32; 2]>(),
+                colors: Vec.new<[f32; 4]>(),
+                triangles: Vec.new<[u32; 3]>(),
+                indices: Vec.new<u32>(),
+                encoded: bitstream,
+                options: decode_opts,
+            }
+            let dec_res: Result<ba_commands.svc.types.DracoMesh, ba_protocol.CommandError> = ba_commands.svc.media.AssetCodecSvc.draco_decode(req.encoded)
+            let decoded = match dec_res {
+                .Ok(v) => v
+                .Err(_) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: draco decode failed"))
+            }
+            for si in 0..semantics.len() {
+                let sem = semantics[si]
+                let acc_idx = match ba_commands.jv.u64_at(prim_attrs, sem) {
+                    .Some(v) => v
+                    .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: semantic missing from primitive attributes"))
+                }
+                if acc_idx >= accessors.len() {
+                    return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: accessor out of range"))
+                }
+                let old_count = match ba_commands.jv.u64_at(accessors[acc_idx], "count") {
+                    .Some(v) => v
+                    .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: accessor missing count"))
+                }
+                let count: u64 = 0u64
+                let ty: str = ""
+                let b3: Bounds3 = empty_bounds()
+                let bytes: Vec<u8> = Vec.new<u8>()
+                if sem == SEM_POSITION {
+                    count = decoded.positions.len()
+                    ty = "VEC3"
+                    b3 = bounds3_values(decoded.positions)
+                    bytes = write_vec3_bytes(decoded.positions)
+                } else if sem == SEM_NORMAL {
+                    count = decoded.normals.len()
+                    ty = "VEC3"
+                    bytes = write_vec3_bytes(decoded.normals)
+                } else if sem == SEM_TEXCOORD {
+                    count = decoded.uvs.len()
+                    ty = "VEC2"
+                    bytes = write_vec2_bytes(decoded.uvs)
+                } else if sem == SEM_COLOR {
+                    count = decoded.colors.len()
+                    ty = "VEC4"
+                    bytes = write_vec4_bytes(decoded.colors)
+                } else {
+                    return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: unsupported Draco attribute semantic ${sem}"))
+                }
+                if count != old_count {
+                    return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: decoded attribute count mismatch"))
+                }
+                let new_view_res = append_buffer_view(mut buffers, mut views, buf_idx, bytes, 34962u64)
+                let new_view = match new_view_res {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+                }
+                set_accessor_layout(mut accessors, acc_idx, new_view, count, 5126u64, ty, b3)
+            }
+            let idx_len: u64 = 0u64
+            let idx_bytes: Vec<u8> = Vec.new<u8>()
+            if decoded.indices.len() > 0u64 {
+                idx_len = decoded.indices.len()
+                idx_bytes = write_u32_list(decoded.indices)
+            } else if decoded.triangles.len() > 0u64 {
+                idx_len = match ba_commands.jv.mul_u64(decoded.triangles.len(), 3u64) {
+                    .Some(v) => v
+                    .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: index count overflow"))
+                }
+                idx_bytes = write_triangles_indices(decoded.triangles)
+            }
+            if idx_len == 0u64 {
+                return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: Draco mesh has no indices"))
+            }
+            let idx_view_res = append_buffer_view(mut buffers, mut views, buf_idx, idx_bytes, 34963u64)
+            let idx_view = match idx_view_res {
+                .Ok(v) => v
+                .Err(e) => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: ${e}"))
+            }
+            let idx_opt = ba_commands.jv.u64_at(prim, "indices")
+            match idx_opt {
+                .Some(idx_acc) => {
+                    if idx_acc >= accessors.len() {
+                        return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: index accessor out of range"))
+                    }
+                    let old_idx_count = match ba_commands.jv.u64_at(accessors[idx_acc], "count") {
+                        .Some(v) => v
+                        .None => return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: index accessor missing count"))
+                    }
+                    if old_idx_count != idx_len {
+                        return .Err(ba_commands.jv.err_val("Draco mesh ${mi}, primitive ${pi}: decoded index count mismatch"))
+                    }
+                    set_accessor_layout(mut accessors, idx_acc, idx_view, idx_len, 5125u64, "SCALAR", empty_bounds())
+                }
+                .None => {
+                    let nacc = new_index_accessor(idx_view, idx_len)
+                    let nidx = accessors.len()
+                    accessors.push(nacc)
+                    put_u64(mut prim, "indices", nidx)
+                }
+            }
+            let mut_ext = extensions_val
+            remove_key(mut mut_ext, EXTENSION)
+            if ba_commands.jv.keys(mut_ext).len() == 0u64 {
+                remove_key(mut prim, "extensions")
+            } else {
+                put_value(mut prim, "extensions", move mut_ext)
+            }
+            prims[pi] = prim
+            mesh_changed = true
+            dropped.insert(ext_view_idx, true)
+            changed = true
+        }
+        if mesh_changed {
+            put_list(mut mesh_val, "primitives", move prims)
+            meshes[mi] = mesh_val
+        }
+    }
+    if !changed {
+        return .Ok(false)
+    }
+    let compact_res = compact_multi(mut buffers, views, dropped)
+    let (new_views, remap) = match compact_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_commands.jv.err_val("Draco decompression: ${e}"))
+    }
+    put_list(mut root, "meshes", move meshes)
+    put_list(mut root, "accessors", move accessors)
+    put_list(mut root, "bufferViews", move new_views)
+    let remap_res = remap_views(mut root, remap.view_of())
+    match remap_res {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.jv.err_val("Draco decompression: ${e}"))
+    }
+    let buf_res = update_buffers_json(mut root, buffers)
+    match buf_res {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.jv.err_val("Draco decompression: ${e}"))
+    }
+    remove_extension_listed(mut root, "extensionsUsed")
+    remove_extension_listed(mut root, "extensionsRequired")
+    .Ok(true)
+}

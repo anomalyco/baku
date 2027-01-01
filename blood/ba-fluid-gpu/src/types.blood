@@ -1,0 +1,453 @@
+namespace ba_fluid_gpu
+
+// Strictly 16-byte-aligned GPU structs mirroring crates/ba-fluid-gpu/src/types.rs
+// word-for-word across Vulkan, Metal, and CPU simulation.
+
+pub const GPU_PARTICLE_WORDS: u64 = 20u64       // 80 bytes
+pub const GPU_WHITEWATER_WORDS: u64 = 12u64     // 48 bytes
+pub const PACKED_DROP_WORDS: u64 = 6u64         // 24 bytes
+pub const GPU_SIM_PARAMS_WORDS: u32 = 100u32    // 400 bytes
+pub const GPU_GAS_PARAMS_WORDS: u32 = 40u32     // 160 bytes
+pub const GPU_GAS_EMITTER_WORDS: u64 = 16u64    // 64 bytes
+pub const GPU_COLLIDER_PRIM_WORDS: u64 = 32u64  // 128 bytes
+pub const GPU_SURFACE_PARAMS_WORDS: u32 = 20u32 // 80 bytes
+pub const GPU_MESH_VERTEX_WORDS: u64 = 12u64    // 48 bytes
+pub const GPU_DISPATCH_ARGS_WORDS: u64 = 4u64   // 16 bytes
+pub const GPU_SPARSE_PARAMS_WORDS: u32 = 16u32  // 64 bytes
+pub const GPU_COUNTERS_WORDS: u64 = 8u64        // 32 bytes
+pub const GPU_PRESSURE_PARAMS_WORDS: u32 = 16u32 // 64 bytes
+pub const GPU_SORT_PARAMS_WORDS: u32 = 12u32    // 48 bytes
+pub const GPU_COLLIDER_PARAMS_WORDS: u32 = 12u32 // 48 bytes
+
+pub const GPU_PARTICLE_BYTES: u64 = 80u64
+pub const GPU_WHITEWATER_BYTES: u64 = 48u64
+pub const PACKED_DROP_BYTES: u64 = 24u64
+pub const GPU_GAS_EMITTER_BYTES: u64 = 64u64
+pub const GPU_COLLIDER_PRIM_BYTES: u64 = 128u64
+pub const GPU_MESH_VERTEX_BYTES: u64 = 48u64
+pub const GPU_DISPATCH_ARGS_BYTES: u64 = 16u64
+pub const GPU_COUNTERS_BYTES: u64 = 32u64
+
+pub const FIXED_POINT_MASS_SCALE: f32 = 262144.0f32
+pub const FIXED_POINT_VEL_SCALE: f32 = 4096.0f32
+
+/// Liquid particle with full 3x3 APIC affine velocity matrix `C` (80 bytes = 20 words).
+/// `c2_flags[3]` stores the bitcast `u32` flag word (bit0=active, bit1=stuck, bit2=spawn, 3..18=phase).
+/// Note: use `flags_bits` when preserving arbitrary NaN-like bit patterns; `c2_flags` stays synced.
+@derive(Eq, Show)
+pub struct GpuParticle {
+    pub pos_mass: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub vel_vol: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub c0_wet: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub c1_age: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub c2_flags: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuParticle.default() -> GpuParticle { GpuParticle {} }
+
+pub fn GpuParticle.flags(p: GpuParticle) -> u32 { std.f32.to_bits(p.c2_flags[3]) }
+
+pub fn GpuParticle.set_flags(mut p: GpuParticle, bits: u32) {
+    p.c2_flags[3] = std.f32.from_bits(bits)
+}
+
+pub fn GpuParticle.is_active(p: GpuParticle) -> bool {
+    (std.f32.to_bits(p.c2_flags[3]) & 1u32) != 0u32 && p.pos_mass[3] > 0.0f32
+}
+
+pub fn GpuParticle.push_words(p: GpuParticle, mut out: Vec<u32>) {
+    push_f32x4_words(mut out, p.pos_mass)
+    push_f32x4_words(mut out, p.vel_vol)
+    push_f32x4_words(mut out, p.c0_wet)
+    push_f32x4_words(mut out, p.c1_age)
+    push_f32x4_words(mut out, p.c2_flags)
+}
+
+pub fn GpuParticle.from_words(words: [u32], base: u64) -> GpuParticle {
+    GpuParticle {
+        pos_mass: load_f32x4_words(words, base),
+        vel_vol: load_f32x4_words(words, base + 4u64),
+        c0_wet: load_f32x4_words(words, base + 8u64),
+        c1_age: load_f32x4_words(words, base + 12u64),
+        c2_flags: load_f32x4_words(words, base + 16u64),
+    }
+}
+
+pub fn particles_to_words(ps: [GpuParticle]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(ps.len() * GPU_PARTICLE_WORDS)
+    for p in ps { p.push_words(mut out) }
+    move out
+}
+
+pub fn words_to_particles(words: [u32]) -> Vec<GpuParticle> {
+    let n = words.len() / GPU_PARTICLE_WORDS
+    let out = Vec.with_capacity<GpuParticle>(n)
+    for i in 0..n { out.push(GpuParticle.from_words(words, i * GPU_PARTICLE_WORDS)) }
+    move out
+}
+
+/// Secondary spray / foam / bubble particle (48 bytes = 12 words).
+@derive(Copy, Eq, Show)
+pub struct GpuWhitewater {
+    pub pos_life: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub vel_kind: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub meta: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuWhitewater.default() -> GpuWhitewater { GpuWhitewater {} }
+
+pub fn GpuWhitewater.push_words(w: GpuWhitewater, mut out: Vec<u32>) {
+    push_f32x4_words(mut out, w.pos_life)
+    push_f32x4_words(mut out, w.vel_kind)
+    push_f32x4_words(mut out, w.meta)
+}
+
+pub fn GpuWhitewater.from_words(words: [u32], base: u64) -> GpuWhitewater {
+    GpuWhitewater {
+        pos_life: load_f32x4_words(words, base),
+        vel_kind: load_f32x4_words(words, base + 4u64),
+        meta: load_f32x4_words(words, base + 8u64),
+    }
+}
+
+/// Resident 6-word (24-byte) packed secondary particle matching `packed_drop.wgsl`.
+@derive(Copy, Eq, Show)
+pub struct PackedDrop {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub z: u32 = 0u32
+    pub vxy: u32 = 0u32
+    pub vz_time: u32 = 0u32
+    pub birth: f32 = 0.0f32
+}
+
+pub fn PackedDrop.push_words(d: PackedDrop, mut out: Vec<u32>) {
+    out.push(d.x)
+    out.push(d.y)
+    out.push(d.z)
+    out.push(d.vxy)
+    out.push(d.vz_time)
+    out.push(std.f32.to_bits(d.birth))
+}
+
+pub fn PackedDrop.from_words(words: [u32], base: u64) -> PackedDrop {
+    PackedDrop {
+        x: words[base],
+        y: words[base + 1u64],
+        z: words[base + 2u64],
+        vxy: words[base + 3u64],
+        vz_time: words[base + 4u64],
+        birth: std.f32.from_bits(words[base + 5u64]),
+    }
+}
+
+/// Uniform parameters for Liquid P2G, Grid Update, G2P, and Whitewater (400 bytes = 100 words).
+@derive(Eq, Show)
+pub struct GpuSimParams {
+    pub grid_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub domain_min_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub domain_max_inv_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub gravity_dt: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub fluid_phys: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub rheology: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub adhesion_a: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub adhesion_b: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    /// `[emit_vel_thresh, emit_crest_thresh, air_drag, 0.0]`; word 35 is emitted verbatim from `whitewater_capacity` (exact u32).
+    pub whitewater_cfg: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    /// Exact u32 whitewater slot capacity serialized at uniform word 35 (avoids f32 precision loss above 2^24).
+    pub whitewater_capacity: u32 = 0u32
+    pub force_field: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub bounds_flags: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub extra: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub witness_min: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub witness_max: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub foam_a: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub foam_b: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub densities: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub viscosities: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub exponents: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub yields: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub tensions: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub mixing: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub zero_mu: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub inf_mu: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub seconds: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuSimParams.push_words(p: GpuSimParams, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, p.grid_dims)
+    push_f32x4_words(mut out, p.domain_min_dx)
+    push_f32x4_words(mut out, p.domain_max_inv_dx)
+    push_f32x4_words(mut out, p.gravity_dt)
+    push_f32x4_words(mut out, p.fluid_phys)
+    push_f32x4_words(mut out, p.rheology)
+    push_f32x4_words(mut out, p.adhesion_a)
+    push_f32x4_words(mut out, p.adhesion_b)
+    out.push(std.f32.to_bits(p.whitewater_cfg[0]))
+    out.push(std.f32.to_bits(p.whitewater_cfg[1]))
+    out.push(std.f32.to_bits(p.whitewater_cfg[2]))
+    out.push(p.whitewater_capacity)
+    push_f32x4_words(mut out, p.force_field)
+    push_u32x4_words(mut out, p.bounds_flags)
+    push_f32x4_words(mut out, p.extra)
+    push_f32x4_words(mut out, p.witness_min)
+    push_f32x4_words(mut out, p.witness_max)
+    push_f32x4_words(mut out, p.foam_a)
+    push_f32x4_words(mut out, p.foam_b)
+    push_f32x4_words(mut out, p.densities)
+    push_f32x4_words(mut out, p.viscosities)
+    push_f32x4_words(mut out, p.exponents)
+    push_f32x4_words(mut out, p.yields)
+    push_f32x4_words(mut out, p.tensions)
+    push_f32x4_words(mut out, p.mixing)
+    push_f32x4_words(mut out, p.zero_mu)
+    push_f32x4_words(mut out, p.inf_mu)
+    push_f32x4_words(mut out, p.seconds)
+}
+
+pub fn GpuSimParams.to_words(p: GpuSimParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(100u64)
+    p.push_words(mut out)
+    move out
+}
+
+/// Uniform parameters for Gas/Smoke/Fire compute passes (160 bytes = 40 words).
+@derive(Eq, Show)
+pub struct GpuGasParams {
+    pub grid_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub domain_min_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub gravity_dt: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub buoyancy_vort: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub dissipation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub combustion: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub expansion_wind: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub radiative: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub bounds_flags: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub sor_extra: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuGasParams.push_words(p: GpuGasParams, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, p.grid_dims)
+    push_f32x4_words(mut out, p.domain_min_dx)
+    push_f32x4_words(mut out, p.gravity_dt)
+    push_f32x4_words(mut out, p.buoyancy_vort)
+    push_f32x4_words(mut out, p.dissipation)
+    push_f32x4_words(mut out, p.combustion)
+    push_f32x4_words(mut out, p.expansion_wind)
+    push_f32x4_words(mut out, p.radiative)
+    push_u32x4_words(mut out, p.bounds_flags)
+    push_f32x4_words(mut out, p.sor_extra)
+}
+
+pub fn GpuGasParams.to_words(p: GpuGasParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(40u64)
+    p.push_words(mut out)
+    move out
+}
+
+/// Gas/smoke/fire voxel emitter on GPU (64 bytes = 16 words).
+@derive(Copy, Eq, Show)
+pub struct GpuGasEmitter {
+    pub shape_flags: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub pos_radius: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub extents_rate: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub fields: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuGasEmitter.push_words(e: GpuGasEmitter, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, e.shape_flags)
+    push_f32x4_words(mut out, e.pos_radius)
+    push_f32x4_words(mut out, e.extents_rate)
+    push_f32x4_words(mut out, e.fields)
+}
+
+/// Analytic / keyed-mesh collider primitive (128 bytes = 32 words).
+@derive(Eq, Show)
+pub struct GpuColliderPrim {
+    pub kind_flags: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub p0: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub p1: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub vel_lin: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub vel_ang_adh: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub pivot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub translation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuColliderPrim.default() -> GpuColliderPrim { GpuColliderPrim {} }
+
+pub fn GpuColliderPrim.push_words(c: GpuColliderPrim, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, c.kind_flags)
+    push_f32x4_words(mut out, c.p0)
+    push_f32x4_words(mut out, c.p1)
+    push_f32x4_words(mut out, c.vel_lin)
+    push_f32x4_words(mut out, c.vel_ang_adh)
+    push_f32x4_words(mut out, c.rotation)
+    push_f32x4_words(mut out, c.pivot)
+    push_f32x4_words(mut out, c.translation)
+}
+
+pub fn collider_prims_to_words(prims: [GpuColliderPrim]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(prims.len() * GPU_COLLIDER_PRIM_WORDS)
+    for p in prims { p.push_words(mut out) }
+    move out
+}
+
+/// Uniform parameters for GPU SDF + Marching Cubes (80 bytes = 20 words).
+@derive(Eq, Show)
+pub struct GpuSurfaceParams {
+    pub grid_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub domain_min_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub kernel: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub caps: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub band: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+}
+
+pub fn GpuSurfaceParams.push_words(p: GpuSurfaceParams, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, p.grid_dims)
+    push_f32x4_words(mut out, p.domain_min_dx)
+    push_f32x4_words(mut out, p.kernel)
+    push_u32x4_words(mut out, p.caps)
+    push_u32x4_words(mut out, p.band)
+}
+
+pub fn GpuSurfaceParams.to_words(p: GpuSurfaceParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(20u64)
+    p.push_words(mut out)
+    move out
+}
+
+/// Extracted fluid surface mesh vertex (48 bytes = 12 words).
+@derive(Copy, Eq, Show)
+pub struct GpuMeshVertex {
+    pub pos: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub normal: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub velocity: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuMeshVertex.from_words(words: [u32], base: u64) -> GpuMeshVertex {
+    GpuMeshVertex {
+        pos: load_f32x4_words(words, base),
+        normal: load_f32x4_words(words, base + 4u64),
+        velocity: load_f32x4_words(words, base + 8u64),
+    }
+}
+
+/// GPU indirect compute dispatch arguments (16 bytes = 4 words).
+@derive(Copy, Eq, Show)
+pub struct GpuDispatchArgs {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub z: u32 = 0u32
+    pub pad: u32 = 0u32
+}
+
+/// Sparse 8^3-brick page table & compaction uniforms (64 bytes = 16 words).
+@derive(Copy, Eq, Show)
+pub struct GpuSparseParams {
+    pub grid_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub brick_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub pool: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub domain_min_inv_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn GpuSparseParams.push_words(p: GpuSparseParams, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, p.grid_dims)
+    push_u32x4_words(mut out, p.brick_dims)
+    push_u32x4_words(mut out, p.pool)
+    push_f32x4_words(mut out, p.domain_min_inv_dx)
+}
+
+pub fn GpuSparseParams.to_words(p: GpuSparseParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(16u64)
+    p.push_words(mut out)
+    move out
+}
+
+/// GPU atomic counters (32 bytes = 8 words).
+@derive(Copy, Eq, Show)
+pub struct GpuCounters {
+    pub vertex_count: u32 = 0u32
+    pub triangle_count: u32 = 0u32
+    pub active_cell_count: u32 = 0u32
+    pub whitewater_count: u32 = 0u32
+    pub active_brick_count: u32 = 0u32
+    pub overflow_flags: u32 = 0u32
+    pub max_speed_fixed: u32 = 0u32
+    pub stuck_particle_count: u32 = 0u32
+}
+
+pub fn GpuCounters.from_words(words: [u32], base: u64) -> GpuCounters {
+    GpuCounters {
+        vertex_count: words[base],
+        triangle_count: words[base + 1u64],
+        active_cell_count: words[base + 2u64],
+        whitewater_count: words[base + 3u64],
+        active_brick_count: words[base + 4u64],
+        overflow_flags: words[base + 5u64],
+        max_speed_fixed: words[base + 6u64],
+        stuck_particle_count: words[base + 7u64],
+    }
+}
+
+/// Uniform parameters for shared pressure solve (64 bytes = 16 words).
+@derive(Copy, Eq, Show)
+pub struct GpuPressureParams {
+    pub grid_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub domain_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub solver: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub flags: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+}
+
+pub fn GpuPressureParams.push_words(p: GpuPressureParams, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, p.grid_dims)
+    push_f32x4_words(mut out, p.domain_dx)
+    push_f32x4_words(mut out, p.solver)
+    push_u32x4_words(mut out, p.flags)
+}
+
+pub fn GpuPressureParams.to_words(p: GpuPressureParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(16u64)
+    p.push_words(mut out)
+    move out
+}
+
+/// Uniform parameters for Morton sort (48 bytes = 12 words).
+@derive(Copy, Eq, Show)
+pub struct GpuSortParams {
+    pub counts: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub domain_min_inv_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub grid_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+}
+
+pub fn GpuSortParams.push_words(p: GpuSortParams, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, p.counts)
+    push_f32x4_words(mut out, p.domain_min_inv_dx)
+    push_u32x4_words(mut out, p.grid_dims)
+}
+
+pub fn GpuSortParams.to_words(p: GpuSortParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(12u64)
+    p.push_words(mut out)
+    move out
+}
+
+/// Uniform parameters for collider SDF (48 bytes = 12 words).
+@derive(Copy, Eq, Show)
+pub struct GpuColliderParams {
+    pub grid_dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub domain_min_dx: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub flags: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+}
+
+pub fn GpuColliderParams.push_words(p: GpuColliderParams, mut out: Vec<u32>) {
+    push_u32x4_words(mut out, p.grid_dims)
+    push_f32x4_words(mut out, p.domain_min_dx)
+    push_u32x4_words(mut out, p.flags)
+}
+
+pub fn GpuColliderParams.to_words(p: GpuColliderParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(12u64)
+    p.push_words(mut out)
+    move out
+}

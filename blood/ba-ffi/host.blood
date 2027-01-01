@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT
+// Host script argument storage, live scene checkpoint/rollback helpers, host
+// context scoping, and render device normalization for pure-Blood ba_ffi.
+namespace ba_ffi
+
+priv struct host_ArgsStore {
+    priv items: Vec<(str, str)>
+}
+
+priv fn host_args_new_box(move args: Vec<(str, str)>) -> u64 needs { FfiOs } {
+    let store = host_ArgsStore { items: move args }
+    match std.hot.try_box_new<host_ArgsStore>(move store) {
+        .Ok(id) => id,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Read the current thread's CLI key=value arguments.
+pub fn get_host_args() -> Vec<(str, str)> needs { FfiOs } {
+    let bid = FfiOs.tls_slot_get(TLS_HOST_ARGS)
+    if bid == 0u64 {
+        return Vec.new<(str, str)>()
+    }
+    let got = std.hot.try_with_box<host_ArgsStore, Vec<(str, str)>>(bid) { store =>
+        store.items.clone()
+    }
+    match got {
+        .Some(v) => v,
+        .None => Vec.new<(str, str)>(),
+    }
+}
+
+/// Replace the current thread's CLI key=value arguments.
+pub fn set_host_args(move args: Vec<(str, str)>) needs { FfiOs } {
+    let next_bid = host_args_new_box(move args)
+    let prev_bid = FfiOs.tls_slot_swap(TLS_HOST_ARGS, next_bid)
+    if prev_bid != 0u64 {
+        let _ = std.hot.try_box_drop<host_ArgsStore>(prev_bid)
+    }
+}
+
+/// Bind CLI key=value arguments for the duration of a call, restoring the
+/// previous argument set on both success and failure.
+pub fn with_host_args<R>(
+    move args: Vec<(str, str)>,
+    f: () -> R from { f } fails E,
+) -> R needs { FfiOs } fails E {
+    let prev = get_host_args()
+    set_host_args(move args)
+    defer { set_host_args(move prev) }
+    f()?
+}
+
+priv fn host_args_find(key: str) -> Option<str> needs { FfiOs } {
+    let args = get_host_args()
+    let n = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        let idx = n - 1u64 - i
+        if args[idx].0 == key {
+            return .Some(args[idx].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return the number of CLI arguments bound to the active script invocation.
+pub fn impl_ba_host_arg_count(out_count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_count, 4u64)?
+    let args = get_host_args()
+    if args.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("too many host arguments")
+    }
+    raw_write_u32(out_count, args.len().to_u32())
+}
+
+/// Look up the last CLI argument matching `key` for the active script invocation.
+/// Writes `*out_found = 1` and copies UTF-8 bytes into `out_buf` (setting
+/// `*out_len` to the required byte length, returning `BA_BUFFER_TOO_SMALL` if
+/// `cap < len`), or writes `*out_found = 0` and `*out_len = 0` when absent.
+pub fn impl_ba_host_arg_get(
+    key: u64,
+    out_buf: u64,
+    cap: u64,
+    out_len: u64,
+    out_found: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let key_str = read_text(key)?
+    check_ptr(out_len, 8u64)?
+    check_ptr(out_found, 4u64)?
+    match host_args_find(key_str) {
+        .None => {
+            raw_write_u64(out_len, 0u64)
+            raw_write_u32(out_found, 0u32)
+        },
+        .Some(value) => {
+            let bytes = std.bytes.of_str(value)
+            let n = bytes.len()
+            raw_write_u64(out_len, n)
+            raw_write_u32(out_found, 1u32)
+            if cap < n {
+                fail err_too_small("host arg buffer too small")
+            }
+            if n > 0u64 {
+                check_ptr(out_buf, 1u64)?
+                FfiOs.copy_to_raw(out_buf, bytes.view_of())
+            }
+        },
+    }
+}
+
+/// Read the `(key, value)` CLI argument at zero-based `index`.
+pub fn impl_ba_host_arg_at(
+    index: u32,
+    out_key: u64,
+    key_cap: u64,
+    out_key_len: u64,
+    out_val: u64,
+    val_cap: u64,
+    out_val_len: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_key_len, 8u64)?
+    check_ptr(out_val_len, 8u64)?
+    let args = get_host_args()
+    let idx = index.to_u64()
+    if idx >= args.len() {
+        fail err_invalid("host arg index out of range")
+    }
+    let kb = std.bytes.of_str(args[idx].0.clone())
+    let vb = std.bytes.of_str(args[idx].1.clone())
+    let kn = kb.len()
+    let vn = vb.len()
+    raw_write_u64(out_key_len, kn)
+    raw_write_u64(out_val_len, vn)
+    if key_cap < kn || val_cap < vn {
+        fail err_too_small("host arg buffer too small")
+    }
+    if kn > 0u64 {
+        check_ptr(out_key, 1u64)?
+        FfiOs.copy_to_raw(out_key, kb.view_of())
+    }
+    if vn > 0u64 {
+        check_ptr(out_val, 1u64)?
+        FfiOs.copy_to_raw(out_val, vb.view_of())
+    }
+}
+
+/// Run `f` with `base_dir` installed as the thread's path resolution root,
+/// restoring the previous base directory on both success and failure.
+pub fn with_host_context<R>(
+    base_dir: Option<str>,
+    f: () -> R from { f } fails E,
+) -> R needs { FfiOs } fails E {
+    let prev = get_base_dir()
+    set_base_dir(base_dir)
+    defer { set_base_dir(prev) }
+    f()?
+}
+
+/// Snapshot of a live host scene for O(1) rollback.
+pub struct LiveCheckpoint {
+    priv scene: SceneState
+}
+
+/// A borrowed live scene owned by an embedding host session.
+@derive(Copy)
+pub struct LiveScene {
+    priv handle: u64
+}
+
+/// Create a fresh borrowed live scene in the scene handle table.
+pub fn LiveScene.new() -> LiveScene needs { FfiOs } fails { FfiError } {
+    let st = SceneState.new(.EngineBorrowed)
+    let handle = scene_insert(move st, SCENE_TAG_ENGINE_BORROWED)?
+    LiveScene { handle: handle }
+}
+
+/// Return the raw scene handle passed to hot-loaded scripts.
+pub fn LiveScene.handle(s: LiveScene) -> u64 {
+    s.handle
+}
+
+/// Clear the scene's edited flag.
+pub fn LiveScene.clear_edited(s: LiveScene) -> () needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(s.handle)?
+    st.edited = false
+    scene_put(s_idx, s_bid, move st)
+}
+
+/// Read and clear the scene's edited flag.
+pub fn LiveScene.take_edited(s: LiveScene) -> bool needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(s.handle)?
+    let was = st.edited
+    st.edited = false
+    scene_put(s_idx, s_bid, move st)
+    was
+}
+
+/// Read the live scene's current frame number.
+pub fn LiveScene.current_frame(s: LiveScene) -> u32 needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(s.handle)?
+    let frame = if st.frame_current < 0i32 { 0u32 } else { st.frame_current.to_u32() }
+    scene_put(s_idx, s_bid, move st)
+    frame
+}
+
+/// Set the live scene's current frame number.
+pub fn LiveScene.set_frame(s: LiveScene, frame: u32) -> () needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(s.handle)?
+    st.frame_current = frame.to_i32()
+    scene_put(s_idx, s_bid, move st)
+}
+
+/// Clone the live scene state for later atomic restore.
+/// Drop a thread-local `host_ArgsStore` box during thread-exit cleanup.
+pub fn host_args_drop_box(bid: u64) {
+    if bid != 0u64 {
+        let _ = std.hot.try_box_drop<host_ArgsStore>(bid)
+    }
+}
+
+pub fn LiveScene.checkpoint(s: LiveScene) -> LiveCheckpoint needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(s.handle)?
+    let snapshot = st.clone()
+    snapshot.warm_worker_id = 0u64
+    scene_put(s_idx, s_bid, move st)
+    LiveCheckpoint { scene: snapshot }
+}
+
+/// Restore the live scene atomically from a checkpoint and keep it borrowed.
+pub fn LiveScene.restore(s: LiveScene, move cp: LiveCheckpoint) -> () needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(s.handle)?
+    let cur_warm = st.warm_worker_id
+    let restored = cp.scene
+    restored.live_borrowed = true
+    restored.warm_worker_id = cur_warm
+    scene_put(s_idx, s_bid, move restored)
+}
+
+/// Remove a live scene from the handle table.
+pub fn LiveScene.close(s: LiveScene) -> () needs { FfiOs, RenderBackend } fails { FfiError } {
+    let wid = warm_worker_take(s.handle)
+    let removed = table_remove_unless_tag<SceneState>(SLOT_SCENES, s.handle, 0xFFFFFFFFu32, "")?
+    let wid2 = match removed { .Some(st) => st.warm_worker_id, .None => 0u64 }
+    if wid != 0u64 { RenderBackend.warm_close(wid) }
+    if wid2 != 0u64 && wid2 != wid { RenderBackend.warm_close(wid2) }
+}
+
+priv fn host_finish_borrowed_scene(handle: u64) -> SceneState needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(handle)?
+    let snapshot = st.clone()
+    scene_put(s_idx, s_bid, move st)
+    let _ = table_remove<SceneState>(SLOT_SCENES, handle)?
+    snapshot
+}
+
+/// Run `f` against a temporary borrowed engine-scene handle backed by
+/// `engine`, returning the updated scene, result, and edited flag.
+pub fn with_engine_scene<R>(
+    move engine: SceneState,
+    f: (u64) -> Result<R, FfiError> from { f },
+) -> (SceneState, R, bool) needs { FfiOs } fails { FfiError } {
+    let was_engine = engine.is_engine
+    let was_borrowed = engine.live_borrowed
+    engine.is_engine = true
+    engine.live_borrowed = true
+    engine.edited = false
+    let handle = scene_insert(move engine, SCENE_TAG_ENGINE_BORROWED)?
+    let res = f(handle)
+    let out_state = host_finish_borrowed_scene(handle)?
+    out_state.is_engine = was_engine
+    out_state.live_borrowed = was_borrowed
+    let was_edited = out_state.edited
+    match move res {
+        .Ok(v) => (move out_state, move v, was_edited),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Run `f` against a temporary borrowed engine-scene handle with a separate
+/// persistent overlay, returning updated engine state, overlay, result, and
+/// edited flag.
+pub fn with_engine_scene_overlay<R>(
+    move engine: SceneState,
+    move overlay: EngineOverlay,
+    f: (u64) -> Result<R, FfiError> from { f },
+) -> (SceneState, EngineOverlay, R, bool) needs { FfiOs } fails { FfiError } {
+    let original_overlay = engine.overlay.clone()
+    engine.overlay = move overlay
+    let was_engine = engine.is_engine
+    let was_borrowed = engine.live_borrowed
+    engine.is_engine = true
+    engine.live_borrowed = true
+    engine.edited = false
+    let handle = scene_insert(move engine, SCENE_TAG_ENGINE_BORROWED)?
+    let res = f(handle)
+    let out_state = host_finish_borrowed_scene(handle)?
+    let updated_overlay = out_state.overlay.clone()
+    out_state.overlay = move original_overlay
+    out_state.is_engine = was_engine
+    out_state.live_borrowed = was_borrowed
+    let was_edited = out_state.edited
+    match move res {
+        .Ok(v) => (move out_state, move updated_overlay, move v, was_edited),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn host_worker_executable(path: str) -> bool needs { std.sys.Fs, FfiOs } {
+    if path.is_empty() {
+        return false
+    }
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match stat_res {
+        .Ok(st) => if st.kind is .File { is_executable_path(path) } else { false },
+        .Err(_) => false,
+    }
+}
+
+priv fn host_default_render_device() -> str {
+    if std.os.macos() {
+        "METAL"
+    } else {
+        "OPTIX"
+    }
+}
+
+priv fn host_find_worker() -> Option<str> needs { std.sys.Fs, std.sys.Env, FfiOs } {
+    let exe_name = if std.os.windows() {
+        "ba-cycles-worker.exe"
+    } else {
+        "ba-cycles-worker"
+    }
+    let env_keys: [str; 4] = [
+        "BAKU_CYCLES_WORKER",
+        "BA_CORE_CYCLES_WORKER",
+        "BA_CYCLES_WORKER",
+        "BA_CCL_WORKER",
+    ]
+    for key in env_keys {
+        if std.sys.Env.var(key) is .Some(raw) {
+            if !raw.is_empty() {
+                if host_worker_executable(raw) {
+                    return .Some(raw)
+                }
+                if !raw.contains("/") && !raw.contains("\\") {
+                    if std.sys.Env.var("PATH") is .Some(path_env) {
+                        for dir in path_split_paths(path_env) {
+                            if dir.is_empty() {
+                                continue
+                            }
+                            let cand = path_join(dir, raw)
+                            if host_worker_executable(cand) {
+                                return .Some(cand)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if self_library_path() is .Some(library) {
+        if path_parent(library) is .Some(dir) {
+            let c1 = path_join(path_join(dir, "cycles"), exe_name)
+            if host_worker_executable(c1) {
+                return .Some(c1)
+            }
+            if path_file_name(dir) is .Some(dir_name) {
+                if ascii_lower(dir_name) == "bin" {
+                    if path_parent(dir) is .Some(prefix) {
+                        let c2 = path_join(
+                            path_join(path_join(prefix, "lib"), "cycles"),
+                            exe_name,
+                        )
+                        if host_worker_executable(c2) {
+                            return .Some(c2)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_split_paths(path_env) {
+            if dir.is_empty() {
+                continue
+            }
+            let cand = path_join(dir, exe_name)
+            if host_worker_executable(cand) {
+                return .Some(cand)
+            }
+        }
+    }
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+        .None => match std.sys.Env.var("USERPROFILE") {
+            .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+            .None => .None,
+        },
+    }
+    if home is .Some(home_dir) {
+        let base = path_join(home_dir, ".local")
+        let share = path_join(base, "share")
+        let baku = path_join(share, "baku")
+        let current = path_join(baku, "current")
+        let lib = path_join(current, "lib")
+        let cycles = path_join(lib, "cycles")
+        let cand = path_join(cycles, exe_name)
+        if host_worker_executable(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn host_exit_success(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        .Signal { number } => {
+            let _ = number
+            false
+        },
+        .Unknown => false,
+    }
+}
+
+priv fn host_parse_devices(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("devices=") {
+            if trimmed.len() > 8u64 {
+                let rest = trimmed[8u64..trimmed.len()].clone()
+                for part in rest.split(",") {
+                    let up = ascii_upper(part.trim())
+                    if !up.is_empty() {
+                        out.push(up)
+                    }
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Normalize a render device name, resolving GPU/AUTO by querying the worker.
+pub fn normalize_render_device(device: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs } fails { FfiError } {
+    let up = ascii_upper(device.trim())
+    match up {
+        "CPU" => return "CPU",
+        "OPTIX" => return "OPTIX",
+        "METAL" => return "METAL",
+        "CUDA" => return "CUDA",
+        "HIP" => return "HIP",
+        "ONEAPI" => return "ONEAPI",
+        "GPU" => {},
+        "AUTO" => {},
+        _ => fail err_invalid("device \"$device\" does not exist | fix: pass \"CPU\", \"GPU\", \"AUTO\", \"OPTIX\", \"CUDA\", \"HIP\", \"METAL\" or \"ONEAPI\""),
+    }
+    if std.sys.Env.var("BAKU_GPU") is .Some(gpu) {
+        if gpu == "0" {
+            return "CPU"
+        }
+    }
+    let found = host_find_worker()
+    let binary = match found {
+        .Some(b) => b,
+        .None => return host_default_render_device(),
+    }
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "--list-devices")
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let devices = match run_res {
+        .Ok(out) => if host_exit_success(out.status) { host_parse_devices(out.stdout) } else { Vec.new<str>() },
+        .Err(_) => Vec.new<str>(),
+    }
+    let prefs: [str; 5] = ["METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"]
+    for want in prefs {
+        for d in devices.view_of() {
+            if d == want {
+                return want.clone()
+            }
+        }
+    }
+    "CPU"
+}

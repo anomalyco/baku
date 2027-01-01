@@ -1,0 +1,1075 @@
+namespace ba_anim.retarget
+
+// Unit tests for BVH/SMPL/npz import, .bmot wire round-trip and the full
+// retarget pipeline onto the 127/133-bone MHR skeleton including anatomy and
+// floor-contact QA checks.
+
+priv fn rtt_push3(mut v: Vec<f32>, a: f32, b: f32, c: f32) {
+    v.push(a)
+    v.push(b)
+    v.push(c)
+}
+
+priv fn rtt_f32_le_bytes(floats: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(floats.len() * 4u64)
+    let i = 0u64
+    while i < floats.len() {
+        out.push_u32_le(std.f32.to_bits(floats[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn rtt_synthetic_walk_bvh(frames: u64, include_bad_hyperext: bool) -> str {
+    let s = """
+HIERARCHY
+ROOT Hips
+{
+  OFFSET 0.0 94.0 0.0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Spine
+  {
+    OFFSET 0.0 12.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT Chest
+    {
+      OFFSET 0.0 18.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT Neck
+      {
+        OFFSET 0.0 15.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT Head
+        {
+          OFFSET 0.0 10.0 0.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          End Site
+          {
+            OFFSET 0.0 16.0 0.0
+          }
+        }
+      }
+      JOINT LeftCollar
+      {
+        OFFSET 6.0 12.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT LeftShoulder
+        {
+          OFFSET 11.0 0.0 0.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          JOINT LeftElbow
+          {
+            OFFSET 26.0 0.0 0.0
+            CHANNELS 3 Zrotation Xrotation Yrotation
+            JOINT LeftWrist
+            {
+              OFFSET 25.0 0.0 0.0
+              CHANNELS 3 Zrotation Xrotation Yrotation
+              End Site
+              {
+                OFFSET 12.0 0.0 0.0
+              }
+            }
+          }
+        }
+      }
+      JOINT RightCollar
+      {
+        OFFSET -6.0 12.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT RightShoulder
+        {
+          OFFSET -11.0 0.0 0.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          JOINT RightElbow
+          {
+            OFFSET -26.0 0.0 0.0
+            CHANNELS 3 Zrotation Xrotation Yrotation
+            JOINT RightWrist
+            {
+              OFFSET -25.0 0.0 0.0
+              CHANNELS 3 Zrotation Xrotation Yrotation
+              End Site
+              {
+                OFFSET -12.0 0.0 0.0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  JOINT LeftHip
+  {
+    OFFSET 9.0 -4.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT LeftKnee
+    {
+      OFFSET 0.0 -41.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT LeftAnkle
+      {
+        OFFSET 0.0 -41.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT LeftToe
+        {
+          OFFSET 0.0 -6.0 13.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          End Site
+          {
+            OFFSET 0.0 0.0 8.0
+          }
+        }
+      }
+    }
+  }
+  JOINT RightHip
+  {
+    OFFSET -9.0 -4.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT RightKnee
+    {
+      OFFSET 0.0 -41.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT RightAnkle
+      {
+        OFFSET 0.0 -41.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT RightToe
+        {
+          OFFSET 0.0 -6.0 13.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          End Site
+          {
+            OFFSET 0.0 0.0 8.0
+          }
+        }
+      }
+    }
+  }
+}
+MOTION
+"""
+    std.text.push(mut s, "\nFrames: ${frames}\nFrame Time: 0.0333333\n")
+    for f in 0u64..frames {
+        let t = f.to_f32() / 30.0f32
+        let phase = t * std.f32.TAU
+        let hip_l = -22.0f32 * std.f32.sin(phase)
+        let hip_r = 22.0f32 * std.f32.sin(phase)
+        // Intentionally inject backward knee/elbow and 95 deg wrist when testing projection.
+        let knee_l = if include_bad_hyperext && f % 7u64 == 0u64 {
+            -35.0f32
+        } else {
+            28.0f32 * std.f32.max(std.f32.cos(phase), 0.0f32) + 5.0f32
+        }
+        let knee_r = 28.0f32 * std.f32.max(-std.f32.cos(phase), 0.0f32) + 5.0f32
+        let elb_l = if include_bad_hyperext && f % 5u64 == 0u64 {
+            45.0f32
+        } else {
+            -30.0f32
+        }
+        let wrist_bad = if include_bad_hyperext { 95.0f32 } else { 8.0f32 }
+        let vals = Vec.with_capacity<f32>(66u64)
+        rtt_push3(mut vals, 0.0f32, 92.0f32 - 4.0f32 * std.f32.cos(phase * 2.0f32), t * 110.0f32)
+        rtt_push3(mut vals, 0.0f32, 0.0f32, 3.0f32 * std.f32.sin(phase))
+        for _ in 0u64..4u64 {
+            rtt_push3(mut vals, 0.0f32, 1.5f32 * std.f32.sin(phase), 0.0f32)
+        }
+        rtt_push3(mut vals, 0.0f32, 0.0f32, 0.0f32)
+        rtt_push3(mut vals, -38.0f32, 12.0f32 * std.f32.sin(phase), 0.0f32)
+        rtt_push3(mut vals, 0.0f32, 0.0f32, elb_l)
+        rtt_push3(mut vals, wrist_bad, wrist_bad, 0.0f32)
+        rtt_push3(mut vals, 0.0f32, 0.0f32, 0.0f32)
+        rtt_push3(mut vals, 38.0f32, -12.0f32 * std.f32.sin(phase), 0.0f32)
+        rtt_push3(mut vals, 0.0f32, 0.0f32, 30.0f32)
+        rtt_push3(mut vals, 0.0f32, 0.0f32, 0.0f32)
+        rtt_push3(mut vals, 0.0f32, hip_l, 0.0f32)
+        rtt_push3(mut vals, 0.0f32, knee_l, 0.0f32)
+        rtt_push3(mut vals, 0.0f32, -6.0f32 * std.f32.sin(phase), 0.0f32)
+        rtt_push3(mut vals, 0.0f32, 0.0f32, 0.0f32)
+        rtt_push3(mut vals, 0.0f32, hip_r, 0.0f32)
+        rtt_push3(mut vals, 0.0f32, knee_r, 0.0f32)
+        rtt_push3(mut vals, 0.0f32, 6.0f32 * std.f32.sin(phase), 0.0f32)
+        rtt_push3(mut vals, 0.0f32, 0.0f32, 0.0f32)
+
+        let i = 0u64
+        while i < vals.len() {
+            if i > 0u64 {
+                std.text.push(mut s, " ")
+            }
+            std.text.push_f32(mut s, vals[i], 4u8)
+            i += 1u64
+        }
+        std.text.push(mut s, "\n")
+    }
+    s
+}
+
+priv fn rtt_make_npy_v1(shape: [u64], data: [f32]) -> Vec<u8> {
+    let shape_str = ""
+    if shape.len() == 1u64 {
+        std.text.push(mut shape_str, "(${shape[0]},)")
+    } else {
+        let parts = Vec.with_capacity<str>(shape.len())
+        let i = 0u64
+        while i < shape.len() {
+            parts.push("${shape[i]}")
+            i += 1u64
+        }
+        std.text.push(mut shape_str, "(${std.text.join(parts, ", ")})")
+    }
+    let hdr_dict = "{'descr': '<f4', 'fortran_order': False, 'shape': ${shape_str}, }"
+    let npy = Vec.new<u8>()
+    npy.push_byte(0x93u8)
+    npy.push_byte(78u8)
+    npy.push_byte(85u8)
+    npy.push_byte(77u8)
+    npy.push_byte(80u8)
+    npy.push_byte(89u8)
+    npy.push_byte(1u8)
+    npy.push_byte(0u8)
+    let hdr_bytes = hdr_dict
+    while (10u64 + hdr_bytes.len() + 1u64) % 64u64 != 0u64 {
+        std.text.push(mut hdr_bytes, " ")
+    }
+    std.text.push(mut hdr_bytes, "\n")
+    let hlen = hdr_bytes.len().to_u16()
+    npy.push_u16_le(hlen)
+    npy.push_str(hdr_bytes)
+    let j = 0u64
+    while j < data.len() {
+        npy.push_u32_le(std.f32.to_bits(data[j]))
+        j += 1u64
+    }
+    npy
+}
+
+priv fn rtt_pack_deflate_npz(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let zip = Vec.new<u8>()
+    let cd = Vec.new<u8>()
+    let entry_count = entries.len().to_u16()
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].0.clone()
+        let raw = entries[i].1.clone()
+        let local_off = zip.len().to_u32()
+        let comp = std.compress.deflate.deflate_level(raw.view_of(), 1u8)
+        let name_len = name.len().to_u16()
+
+        // Local file header
+        zip.push_byte(0x50u8)
+        zip.push_byte(0x4bu8)
+        zip.push_byte(0x03u8)
+        zip.push_byte(0x04u8)
+        zip.push_u16_le(20u16)
+        zip.push_u16_le(0u16)
+        zip.push_u16_le(8u16)
+        zip.push_u32_le(0u32)
+        zip.push_u32_le(0u32)
+        zip.push_u32_le(comp.len().to_u32())
+        zip.push_u32_le(raw.len().to_u32())
+        zip.push_u16_le(name_len)
+        zip.push_u16_le(0u16)
+        zip.push_str(name)
+        zip.push_bytes(comp.view_of())
+
+        // Central directory header
+        cd.push_byte(0x50u8)
+        cd.push_byte(0x4bu8)
+        cd.push_byte(0x01u8)
+        cd.push_byte(0x02u8)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(8u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(comp.len().to_u32())
+        cd.push_u32_le(raw.len().to_u32())
+        cd.push_u16_le(name_len)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(local_off)
+        cd.push_str(name)
+        i += 1u64
+    }
+    let cd_off = zip.len().to_u32()
+    let cd_len = cd.len().to_u32()
+    zip.push_bytes(cd.view_of())
+    // End of central directory record
+    zip.push_byte(0x50u8)
+    zip.push_byte(0x4bu8)
+    zip.push_byte(0x05u8)
+    zip.push_byte(0x06u8)
+    zip.push_u16_le(0u16)
+    zip.push_u16_le(0u16)
+    zip.push_u16_le(entry_count)
+    zip.push_u16_le(entry_count)
+    zip.push_u32_le(cd_len)
+    zip.push_u32_le(cd_off)
+    zip.push_u16_le(0u16)
+    zip
+}
+
+test "bvh_to_bmot_to_mhr_133_projects_hinges_wrists_4bone_twist_and_pins_floor" {
+    let bvh = rtt_synthetic_walk_bvh(60u64, true)
+    let .Ok(src_bmot) = try bvh_to_bmot(bvh, BvhImportOptions.default()) else { assert false; return }
+    assert src_bmot.frame_count() == 60u64
+    assert src_bmot.rig_kind == ba_anim.bmot.RigKind.Bvh
+
+    // Encode and decode .bmot v1 binary buffer to exercise the full wire pipeline.
+    let .Ok(wire) = try src_bmot.encode() else { assert false; return }
+    let .Ok(decoded) = try ba_anim.bmot.BmotClip.decode(wire) else { assert false; return }
+
+    // Retarget onto full 127+6 = 133-bone MHR skeleton.
+    let mhr_133 = TargetSkeleton.canonical_mhr(true)
+    assert mhr_133.bones.len() == 133u64
+    let .Ok(res) = try retarget_bmot_to_mhr(decoded, mhr_133, RetargetOptions {}) else { assert false; return }
+
+    assert res.mhr_clip.joint_count() == 133u64
+    assert res.mhr_clip.frame_count() == 60u64
+    assert res.mhr_clip.rig_kind == ba_anim.bmot.RigKind.Mhr
+    assert res.anatomy_qa.pass
+    assert res.anatomy_qa.backward_elbow_frames == 0u64
+    assert res.anatomy_qa.backward_knee_frames == 0u64
+    assert res.anatomy_qa.wrist_violation_frames == 0u64
+    assert res.anatomy_qa.forearm_twist_bones_driven == 8u64
+    assert res.contact_qa.min_foot_z >= -1e-4f32
+    assert res.contact_qa.pass
+}
+
+test "raw_binary_smpl_and_npy_to_bmot_to_mhr_pass" {
+    let frames = 48u64
+    // Build raw packed 24-joint axis-angle + root trans (75 f32/frame).
+    let raw_f32 = Vec.with_capacity<f32>(frames * 75u64)
+    for f in 0u64..frames {
+        let t = f.to_f32() / 30.0f32
+        let phase = t * std.f32.TAU
+        rtt_push3(mut raw_f32, 0.02f32 * std.f32.sin(phase), 0.92f32, t * 1.1f32)
+        for j in 0u64..24u64 {
+            let aa: [f32; 3] = match j {
+                1u64 => [-0.35f32 * std.f32.sin(phase), 0.0f32, 0.0f32]
+                2u64 => [0.35f32 * std.f32.sin(phase), 0.0f32, 0.0f32]
+                4u64 => [0.45f32 * std.f32.max(std.f32.cos(phase), 0.0f32) + 0.1f32, 0.0f32, 0.0f32]
+                5u64 => [0.45f32 * std.f32.max(-std.f32.cos(phase), 0.0f32) + 0.1f32, 0.0f32, 0.0f32]
+                16u64 => [0.0f32, 0.0f32, -0.55f32]
+                17u64 => [0.0f32, 0.0f32, 0.55f32]
+                18u64 => [0.0f32, -0.45f32, 0.35f32]
+                19u64 => [0.0f32, 0.45f32, -0.35f32]
+                _ => [0.0f32, 0.0f32, 0.0f32]
+            }
+            rtt_push3(mut raw_f32, aa[0], aa[1], aa[2])
+        }
+    }
+    let raw_bytes = rtt_f32_le_bytes(raw_f32)
+
+    let .Ok(smpl_bmot) = try smpl_bytes_to_bmot(raw_bytes, SmplImportOptions.default()) else { assert false; return }
+    assert smpl_bmot.rig_kind == ba_anim.bmot.RigKind.Smpl
+    assert smpl_bmot.joint_count() == 24u64
+    assert smpl_bmot.frame_count() == frames
+
+    let .Ok(wire) = try smpl_bmot.encode() else { assert false; return }
+    let .Ok(decoded) = try ba_anim.bmot.BmotClip.decode(wire) else { assert false; return }
+
+    let mhr_127 = TargetSkeleton.canonical_mhr(false)
+    let .Ok(res) = try retarget_bmot_to_mhr(decoded, mhr_127, RetargetOptions {}) else { assert false; return }
+    assert res.anatomy_qa.pass
+    assert res.anatomy_qa.backward_elbow_frames == 0u64
+    assert res.anatomy_qa.backward_knee_frames == 0u64
+    assert res.anatomy_qa.wrist_violation_frames == 0u64
+    assert res.contact_qa.min_foot_z >= -1e-4f32
+    assert res.contact_qa.pass
+
+    // Verify .npy v1.0 binary container round-trip on the exact same 48 x 75 tensor.
+    let npy = rtt_make_npy_v1([frames, 75u64], raw_f32)
+    let .Ok(npy_bmot) = try smpl_bytes_to_bmot(npy, SmplImportOptions.default()) else { assert false; return }
+    assert npy_bmot.frame_count() == frames
+    assert npy_bmot.joint_count() == 24u64
+}
+
+test "wham_kimodo_compressed_npz_to_bmot_to_mhr_pass" {
+    let frames = 36u64
+    let orient = Vec.with_capacity<f32>(frames * 3u64)
+    let body = Vec.with_capacity<f32>(frames * 63u64)
+    let trans = Vec.with_capacity<f32>(frames * 3u64)
+    let contacts = Vec.with_capacity<f32>(frames * 4u64)
+    for f in 0u64..frames {
+        let t = f.to_f32() / 30.0f32
+        let phase = t * std.f32.TAU
+        rtt_push3(mut orient, 0.0f32, 0.25f32 * std.f32.sin(phase), 0.0f32)
+        rtt_push3(mut trans, 0.0f32, 0.93f32, t * 0.6f32)
+        for j in 1u64..22u64 {
+            let aa: [f32; 3] = match j {
+                1u64 => [-0.25f32 * std.f32.sin(phase), 0.0f32, 0.0f32]
+                2u64 => [0.25f32 * std.f32.sin(phase), 0.0f32, 0.0f32]
+                4u64 => [0.35f32 * std.f32.max(std.f32.cos(phase), 0.0f32) + 0.08f32, 0.0f32, 0.0f32]
+                5u64 => [0.35f32 * std.f32.max(-std.f32.cos(phase), 0.0f32) + 0.08f32, 0.0f32, 0.0f32]
+                16u64 => [0.0f32, 0.0f32, -0.50f32]
+                17u64 => [0.0f32, 0.0f32, 0.50f32]
+                _ => [0.0f32, 0.0f32, 0.0f32]
+            }
+            rtt_push3(mut body, aa[0], aa[1], aa[2])
+        }
+        let l = if std.f32.sin(phase) >= 0.0f32 { 1.0f32 } else { 0.0f32 }
+        contacts.push(l)
+        contacts.push(l)
+        contacts.push(1.0f32 - l)
+        contacts.push(1.0f32 - l)
+    }
+    let entries = Vec.new<(str, Vec<u8>)>()
+    entries.push(("global_orient.npy", rtt_make_npy_v1([frames, 3u64], orient)))
+    entries.push(("body_pose.npy", rtt_make_npy_v1([frames, 63u64], body)))
+    entries.push(("trans.npy", rtt_make_npy_v1([frames, 3u64], trans)))
+    entries.push(("contacts.npy", rtt_make_npy_v1([frames, 4u64], contacts)))
+    entries.push(("fps.npy", rtt_make_npy_v1([1u64], [30.0f32])))
+    let npz = rtt_pack_deflate_npz(entries)
+    let .Ok(bmot) = try smpl_bytes_to_bmot(npz, SmplImportOptions.default()) else { assert false; return }
+    assert bmot.frame_count() == frames
+    assert bmot.joint_count() == 22u64
+    let mhr = TargetSkeleton.canonical_mhr(true)
+    let .Ok(res) = try retarget_bmot_to_mhr(bmot, mhr, RetargetOptions {}) else { assert false; return }
+    assert res.anatomy_qa.pass
+    assert res.contact_qa.pass
+}
+
+priv fn rtt_emit_starter_assets(out_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, ba_anim.AnimError } {
+    let out_path = out_dir
+    std.sys.Fs.make_dir_all(out_path)?
+    let mhr = TargetSkeleton.canonical_mhr(false)
+
+    // 1. walk.bmot (32 frames at 30 fps, cyclic stride)
+    let walk_bvh = rtt_synthetic_walk_bvh(32u64, false)
+    let walk_src = bvh_to_bmot(walk_bvh, BvhImportOptions { unit_scale: .None, looping: true })?
+    let walk_mhr = retarget_bmot_to_mhr(walk_src, mhr, RetargetOptions {})?
+    assert walk_mhr.anatomy_qa.pass && walk_mhr.contact_qa.pass
+    let _walk_path = std.path.join_in(std.path.host_flavor(), out_path, "walk.bmot")
+    let _walk_out = walk_mhr.mhr_clip.write_to_file(_walk_path)?
+
+    // 2. idle.bmot (48 frames at 30 fps, subtle cyclic breathing and weight shift)
+    let idle_f32 = Vec.with_capacity<f32>(48u64 * 75u64)
+    for f in 0u64..48u64 {
+        let t = f.to_f32() / 47.0f32
+        let s = std.f32.sin(t * std.f32.TAU)
+        let b = std.f32.sin(t * std.f32.TAU * 2.0f32)
+        rtt_push3(mut idle_f32, 0.012f32 * s, 0.935f32 + 0.004f32 * b, 0.0f32)
+        for j in 0u64..24u64 {
+            let aa: [f32; 3] = match j {
+                0u64 => [0.015f32 * b, 0.025f32 * s, 0.012f32 * s]
+                3u64 => [0.02f32 * b, -0.015f32 * s, 0.0f32]
+                6u64 => [0.025f32 * b, -0.015f32 * s, 0.0f32]
+                12u64 => [-0.015f32 * b, 0.03f32 * s, 0.0f32]
+                15u64 => [-0.01f32 * b, 0.04f32 * s, 0.0f32]
+                16u64 => [0.02f32 * s, 0.0f32, -0.62f32]
+                17u64 => [-0.02f32 * s, 0.0f32, 0.62f32]
+                18u64 => [0.0f32, -0.22f32 - 0.03f32 * b, 0.0f32]
+                19u64 => [0.0f32, 0.22f32 + 0.03f32 * b, 0.0f32]
+                1u64 => [-0.03f32, 0.0f32, 0.0f32]
+                2u64 => [-0.03f32, 0.0f32, 0.0f32]
+                4u64 => [0.06f32, 0.0f32, 0.0f32]
+                5u64 => [0.06f32, 0.0f32, 0.0f32]
+                _ => [0.0f32, 0.0f32, 0.0f32]
+            }
+            rtt_push3(mut idle_f32, aa[0], aa[1], aa[2])
+        }
+    }
+    let idle_raw = rtt_f32_le_bytes(idle_f32)
+    let idle_src = smpl_bytes_to_bmot(
+        idle_raw,
+        SmplImportOptions { fps: 30.0f32, has_trans: true, z_up: false, looping: true },
+    )?
+    assert idle_src.joint_count() == 24u64
+    let idle_mhr2 = retarget_bmot_to_mhr(idle_src, mhr, RetargetOptions {})?
+    assert idle_mhr2.anatomy_qa.pass && idle_mhr2.contact_qa.pass
+    let _idle_path = std.path.join_in(std.path.host_flavor(), out_path, "idle.bmot")
+    let _idle_out = idle_mhr2.mhr_clip.write_to_file(_idle_path)?
+
+    // 3. turn.bmot (36 frames at 30 fps, smooth 90-degree left pivot turn)
+    let turn_f32 = Vec.with_capacity<f32>(36u64 * 75u64)
+    for f in 0u64..36u64 {
+        let u = f.to_f32() / 35.0f32
+        let ease = u * u * (3.0f32 - 2.0f32 * u)
+        let yaw = ease * std.f32.HALF_PI
+        let step = std.f32.sin(u * std.f32.PI)
+        rtt_push3(mut turn_f32, 0.12f32 * (1.0f32 - std.f32.cos(yaw)), 0.93f32 - 0.015f32 * step, 0.12f32 * std.f32.sin(yaw))
+        for j in 0u64..24u64 {
+            let w2 = u * std.f32.TAU
+            let sw = std.f32.sin(w2)
+            let aa: [f32; 3] = match j {
+                0u64 => [0.03f32 * step, yaw, 0.0f32]
+                3u64 => [0.02f32 * step, 0.08f32 * sw, 0.0f32]
+                6u64 => [0.02f32 * step, 0.08f32 * sw, 0.0f32]
+                15u64 => [0.0f32, 0.14f32 * (1.0f32 - ease) * step, 0.0f32]
+                1u64 => [-0.22f32 * std.f32.max(sw, 0.0f32), 0.0f32, 0.0f32]
+                2u64 => [-0.22f32 * std.f32.max(-sw, 0.0f32), 0.0f32, 0.0f32]
+                4u64 => [0.38f32 * std.f32.max(sw, 0.0f32) + 0.07f32, 0.0f32, 0.0f32]
+                5u64 => [0.38f32 * std.f32.max(-sw, 0.0f32) + 0.07f32, 0.0f32, 0.0f32]
+                16u64 => [0.08f32 * step, 0.0f32, -0.58f32]
+                17u64 => [-0.08f32 * step, 0.0f32, 0.58f32]
+                18u64 => [0.0f32, -0.32f32, 0.0f32]
+                19u64 => [0.0f32, 0.32f32, 0.0f32]
+                _ => [0.0f32, 0.0f32, 0.0f32]
+            }
+            rtt_push3(mut turn_f32, aa[0], aa[1], aa[2])
+        }
+    }
+    let turn_raw = rtt_f32_le_bytes(turn_f32)
+    let turn_src = smpl_bytes_to_bmot(
+        turn_raw,
+        SmplImportOptions { fps: 30.0f32, has_trans: true, z_up: false, looping: false },
+    )?
+    let turn_mhr = retarget_bmot_to_mhr(turn_src, mhr, RetargetOptions {})?
+    assert turn_mhr.anatomy_qa.pass && turn_mhr.contact_qa.pass
+    let _turn_path = std.path.join_in(std.path.host_flavor(), out_path, "turn.bmot")
+    let _turn_out = turn_mhr.mhr_clip.write_to_file(_turn_path)?
+}
+
+test "maybe_emit_starter_mhr_bmot_assets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let env_res = try std.os.env("BAKU_EMIT_STARTER_BMOT_DIR")
+        assert env_res is .Ok(_) || env_res is .Err(_)
+        match env_res {
+            .Ok(out_dir) => rtt_emit_starter_assets(out_dir)?
+            .Err(_) => {}
+        }
+    }
+}
+
+test "bvh_import_preserves_frame_rate_above_previous_clamp" {
+    let bvh = std.text.replace(rtt_synthetic_walk_bvh(4u64, false), "Frame Time: 0.0333333", "Frame Time: 0.0004")
+    let .Ok(clip) = try bvh_to_bmot(bvh, BvhImportOptions.default()) else { assert false; return }
+    assert std.f32.abs(clip.fps - 2500.0f32) < 1.0f32
+}
+
+test "retarget_preserves_target_fps_and_scale_override_above_previous_clamps" {
+    let bvh = rtt_synthetic_walk_bvh(8u64, false)
+    let .Ok(src) = try bvh_to_bmot(bvh, BvhImportOptions.default()) else { assert false; return }
+    let mhr = TargetSkeleton.canonical_mhr(false)
+    let opts = RetargetOptions {
+        target_fps: .Some(1500.0f32),
+        scale_override: .Some(100.0f32),
+        smooth: false,
+        pin_contacts: false,
+    }
+    let .Ok(res) = try retarget_bmot_to_mhr(src, mhr, opts) else { assert false; return }
+    assert std.f32.abs(res.mhr_clip.fps - 1500.0f32) < 1e-3f32
+    assert std.f32.abs(res.root_scale - 100.0f32) < 1e-3f32
+}
+priv fn rtt_make_npy_from_dict(hdr_dict: str, data: [f32]) -> Vec<u8> {
+    let npy = Vec.new<u8>()
+    npy.push_byte(0x93u8)
+    npy.push_byte(78u8)
+    npy.push_byte(85u8)
+    npy.push_byte(77u8)
+    npy.push_byte(80u8)
+    npy.push_byte(89u8)
+    npy.push_byte(1u8)
+    npy.push_byte(0u8)
+    let hdr_bytes = hdr_dict.clone()
+    while (10u64 + hdr_bytes.len() + 1u64) % 64u64 != 0u64 {
+        std.text.push(mut hdr_bytes, " ")
+    }
+    std.text.push(mut hdr_bytes, "\n")
+    let hlen = hdr_bytes.len().to_u16()
+    npy.push_u16_le(hlen)
+    npy.push_str(hdr_bytes)
+    let j = 0u64
+    while j < data.len() {
+        npy.push_u32_le(std.f32.to_bits(data[j]))
+        j += 1u64
+    }
+    npy
+}
+
+priv fn rtt_cd_entry_offset(zip: [u8], entry_index: u64) -> u64 fails { ba_anim.AnimError } {
+    let eocd = zip.len() - 22u64
+    let cd_off = ba_anim.read_u32_le_at(zip, eocd + 16u64)?.to_u64()
+    let cur = cd_off
+    let i = 0u64
+    while i < entry_index {
+        let nl = ba_anim.read_u16_le_at(zip, cur + 28u64)?.to_u64()
+        let el = ba_anim.read_u16_le_at(zip, cur + 30u64)?.to_u64()
+        let cl = ba_anim.read_u16_le_at(zip, cur + 32u64)?.to_u64()
+        cur = cur + 46u64 + nl + el + cl
+        i += 1u64
+    }
+    cur
+}
+
+priv fn rtt_local_payload_offset(zip: [u8], entry_index: u64) -> u64 fails { ba_anim.AnimError } {
+    let cd_ent = rtt_cd_entry_offset(zip, entry_index)?
+    let local_off = ba_anim.read_u32_le_at(zip, cd_ent + 42u64)?.to_u64()
+    let l_name = ba_anim.read_u16_le_at(zip, local_off + 26u64)?.to_u64()
+    let l_extra = ba_anim.read_u16_le_at(zip, local_off + 28u64)?.to_u64()
+    local_off + 30u64 + l_name + l_extra
+}
+
+priv fn rtt_write_u16_le(mut v: Vec<u8>, off: u64, val: u16) {
+    v[off] = (val & 255u16).to_u8()
+    v[off + 1u64] = (val >> 8u16).to_u8()
+}
+
+priv fn rtt_write_u32_le(mut v: Vec<u8>, off: u64, val: u32) {
+    v[off] = (val & 255u32).to_u8()
+    v[off + 1u64] = ((val >> 8u32) & 255u32).to_u8()
+    v[off + 2u64] = ((val >> 16u32) & 255u32).to_u8()
+    v[off + 3u64] = ((val >> 24u32) & 255u32).to_u8()
+}
+
+priv fn rtt_pack_stored_npz(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let zip = Vec.new<u8>()
+    let cd = Vec.new<u8>()
+    let entry_count = entries.len().to_u16()
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].0.clone()
+        let raw = entries[i].1.clone()
+        let local_off = zip.len().to_u32()
+        let name_len = name.len().to_u16()
+        zip.push_byte(0x50u8)
+        zip.push_byte(0x4bu8)
+        zip.push_byte(0x03u8)
+        zip.push_byte(0x04u8)
+        zip.push_u16_le(20u16)
+        zip.push_u16_le(0u16)
+        zip.push_u16_le(0u16)
+        zip.push_u32_le(0u32)
+        zip.push_u32_le(0u32)
+        zip.push_u32_le(raw.len().to_u32())
+        zip.push_u32_le(raw.len().to_u32())
+        zip.push_u16_le(name_len)
+        zip.push_u16_le(0u16)
+        zip.push_str(name)
+        zip.push_bytes(raw.view_of())
+
+        cd.push_byte(0x50u8)
+        cd.push_byte(0x4bu8)
+        cd.push_byte(0x01u8)
+        cd.push_byte(0x02u8)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(raw.len().to_u32())
+        cd.push_u32_le(raw.len().to_u32())
+        cd.push_u16_le(name_len)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(local_off)
+        cd.push_str(name)
+        i += 1u64
+    }
+    let cd_off = zip.len().to_u32()
+    let cd_len = cd.len().to_u32()
+    zip.push_bytes(cd.view_of())
+    zip.push_byte(0x50u8)
+    zip.push_byte(0x4bu8)
+    zip.push_byte(0x05u8)
+    zip.push_byte(0x06u8)
+    zip.push_u16_le(0u16)
+    zip.push_u16_le(0u16)
+    zip.push_u16_le(entry_count)
+    zip.push_u16_le(entry_count)
+    zip.push_u32_le(cd_len)
+    zip.push_u32_le(cd_off)
+    zip.push_u16_le(0u16)
+    zip
+}
+
+priv fn rtt_minimal_bvh(frames_decl: str, row_text: str) -> str {
+    let out = "HIERARCHY\nROOT Hips\n{\n  OFFSET 0.0 94.0 0.0\n  CHANNELS 3 Xposition Yposition Zposition\n}\nMOTION\n"
+    std.text.push(mut out, "Frames: ${frames_decl}\nFrame Time: 0.0333333\n")
+    std.text.push(mut out, row_text)
+    std.text.push(mut out, "\n")
+    out
+}
+
+priv fn rtt_three_joint_clip(swapped: bool) -> ba_anim.bmot.BmotClip {
+    let names = Vec.with_capacity<str>(3u64)
+    let parents = Vec.with_capacity<i16>(3u64)
+    let rest = Vec.with_capacity<[f32; 3]>(3u64)
+    if swapped {
+        names.push("Head")
+        names.push("Neck")
+        names.push("Hips")
+        parents.push(1i16)
+        parents.push(2i16)
+        parents.push(-1i16)
+        rest.push([0.0f32, 0.0f32, 0.2f32])
+        rest.push([0.0f32, 0.0f32, 0.2f32])
+        rest.push([0.0f32, 0.0f32, 1.0f32])
+    } else {
+        names.push("Hips")
+        names.push("Neck")
+        names.push("Head")
+        parents.push(-1i16)
+        parents.push(0i16)
+        parents.push(1i16)
+        rest.push([0.0f32, 0.0f32, 1.0f32])
+        rest.push([0.0f32, 0.0f32, 0.2f32])
+        rest.push([0.0f32, 0.0f32, 0.2f32])
+    }
+    let root_pos = Vec.with_capacity<[f32; 3]>(2u64)
+    root_pos.push([0.0f32, 0.0f32, 1.0f32])
+    root_pos.push([0.0f32, 0.0f32, 1.0f32])
+    let q_hips = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let q_neck = ba_anim.q_to_xyzw_arr(
+        math.Quat.from_axis_angle(math.Vec3.X, 0.4f32),
+    )
+    let q_head = ba_anim.q_to_xyzw_arr(
+        math.Quat.from_axis_angle(math.Vec3.Y, 0.5f32),
+    )
+    let joint_rot = Vec.with_capacity<[f32; 4]>(6u64)
+    for _f in 0u64..2u64 {
+        if swapped {
+            joint_rot.push(q_head)
+            joint_rot.push(q_neck)
+            joint_rot.push(q_hips)
+        } else {
+            joint_rot.push(q_hips)
+            joint_rot.push(q_neck)
+            joint_rot.push(q_head)
+        }
+    }
+    ba_anim.bmot.BmotClip {
+        fps: 30.0f32,
+        rig_kind: ba_anim.bmot.RigKind.Canonical,
+        looping: false,
+        joint_names: names,
+        parent_indices: parents,
+        rest_offsets: rest,
+        blendshape_names: Vec.new<str>(),
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .None,
+        key_author: .None,
+        blendshapes: Vec.new<f32>(),
+    }
+}
+
+test "smpl_npy_rejects_huge_shape_before_allocation" {
+    let hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (18446744073709551615,), }"
+    let empty = Vec.new<f32>()
+    let npy = rtt_make_npy_from_dict(hdr, empty.view_of())
+    let res: Result<ba_anim.bmot.BmotClip, ba_anim.AnimError> =
+        try smpl_bytes_to_bmot(npy, SmplImportOptions.default())
+    assert res is .Err(_)
+}
+
+test "smpl_npy_fortran_order_requires_explicit_false" {
+    let data = Vec.filled<f32>(144u64, 0.0f32)
+    let bad_headers = [
+        "{'descr': '<f4', 'fortran_order':True, 'shape': (2, 72), }",
+        "{'descr': '<f4', 'fortran_order': \"True\", 'shape': (2, 72), }",
+        "{'descr': '<f4', 'fortran_order' : 'True' , 'shape': (2, 72), }",
+        "{'descr': '<f4', 'shape': (2, 72), }",
+    ]
+    for hdr in bad_headers {
+        let npy = rtt_make_npy_from_dict(hdr, data.view_of())
+        let res: Result<ba_anim.bmot.BmotClip, ba_anim.AnimError> =
+            try smpl_bytes_to_bmot(npy, SmplImportOptions.default())
+        assert res is .Err(_)
+    }
+    let good_hdr = "{'descr': '<f4', 'fortran_order':False, 'shape': (2, 72), }"
+    let good = rtt_make_npy_from_dict(good_hdr, data.view_of())
+    let clip = smpl_bytes_to_bmot(good, SmplImportOptions.default())?
+    assert clip.frame_count() == 2u64
+    assert clip.joint_count() == 24u64
+}
+
+test "smpl_npz_rejects_69_column_pose_with_external_translation" {
+    let poses69 = Vec.filled<f32>(69u64, 0.0f32)
+    let trans3 = Vec.with_capacity<f32>(3u64)
+    trans3.push(0.0f32)
+    trans3.push(0.93f32)
+    trans3.push(0.0f32)
+    let pose_npy = rtt_make_npy_v1([1u64, 69u64], poses69.view_of())
+    let entries = Vec.new<(str, Vec<u8>)>()
+    entries.push(("poses.npy", pose_npy.clone()))
+    entries.push(("trans.npy", rtt_make_npy_v1([1u64, 3u64], trans3.view_of())))
+    let npz = rtt_pack_deflate_npz(entries)
+    let res: Result<ba_anim.bmot.BmotClip, ba_anim.AnimError> =
+        try smpl_bytes_to_bmot(npz, SmplImportOptions.default())
+    assert res is .Err(_)
+
+    // The distinct packed 69-column layout without external translation stays supported.
+    let entries2 = Vec.new<(str, Vec<u8>)>()
+    entries2.push(("poses.npy", pose_npy))
+    let npz2 = rtt_pack_deflate_npz(entries2)
+    let clip = smpl_bytes_to_bmot(npz2, SmplImportOptions.default())?
+    assert clip.frame_count() == 1u64
+    assert clip.joint_count() == 22u64
+}
+
+test "smpl_npz_rejects_overlapping_members_and_skips_unused_before_inflate" {
+    let poses72 = Vec.filled<f32>(72u64, 0.0f32)
+    let entries = Vec.new<(str, Vec<u8>)>()
+    entries.push(("poses.npy", rtt_make_npy_v1([1u64, 72u64], poses72.view_of())))
+    entries.push(("trans.npy", rtt_make_npy_v1([1u64, 3u64], [0.0f32, 0.0f32, 0.0f32])))
+    let zip = rtt_pack_deflate_npz(entries)
+    let cd1 = rtt_cd_entry_offset(zip.view_of(), 1u64)?
+    rtt_write_u32_le(mut zip, cd1 + 42u64, 0u32)
+    let res: Result<ba_anim.bmot.BmotClip, ba_anim.AnimError> =
+        try smpl_bytes_to_bmot(zip, SmplImportOptions.default())
+    assert res is .Err(_)
+
+    let betas10 = Vec.filled<f32>(10u64, 0.0f32)
+    let entries3 = Vec.new<(str, Vec<u8>)>()
+    entries3.push(("poses.npy", rtt_make_npy_v1([1u64, 72u64], poses72.view_of())))
+    entries3.push(("notes.txt", Vec.with_capacity<u8>(4u64)))
+    entries3.push(("betas.npy", rtt_make_npy_v1([1u64, 10u64], betas10.view_of())))
+    let zip3 = rtt_pack_deflate_npz(entries3)
+    let off1 = rtt_local_payload_offset(zip3.view_of(), 1u64)?
+    let off2 = rtt_local_payload_offset(zip3.view_of(), 2u64)?
+    zip3[off1] = 7u8
+    zip3[off2] = 7u8
+    let clip = smpl_bytes_to_bmot(zip3, SmplImportOptions.default())?
+    assert clip.frame_count() == 1u64
+    assert clip.joint_count() == 24u64
+}
+
+test "smpl_npz_rejects_bad_central_directory_sizes_and_zip64" {
+    let poses72 = Vec.filled<f32>(72u64, 0.0f32)
+    let entries = Vec.new<(str, Vec<u8>)>()
+    entries.push(("poses.npy", rtt_make_npy_v1([1u64, 72u64], poses72.view_of())))
+    let base = rtt_pack_deflate_npz(entries)
+
+    let bad_len = base.clone()
+    let cd0 = rtt_cd_entry_offset(bad_len.view_of(), 0u64)?
+    rtt_write_u32_le(mut bad_len, cd0 + 24u64, 4096u32)
+    assert (try smpl_bytes_to_bmot(bad_len, SmplImportOptions.default())) is .Err(_)
+
+    let extra_overrun = base.clone()
+    let cd0b = rtt_cd_entry_offset(extra_overrun.view_of(), 0u64)?
+    rtt_write_u16_le(mut extra_overrun, cd0b + 30u64, 255u16)
+    assert (try smpl_bytes_to_bmot(extra_overrun, SmplImportOptions.default())) is .Err(_)
+
+    let cd_span = base.clone()
+    let eocd = cd_span.len() - 22u64
+    let cd_len = ba_anim.read_u32_le_at(cd_span.view_of(), eocd + 12u64)?
+    rtt_write_u32_le(mut cd_span, eocd + 12u64, cd_len + 32u32)
+    assert (try smpl_bytes_to_bmot(cd_span, SmplImportOptions.default())) is .Err(_)
+
+    let cd_cursor = base.clone()
+    let eocd2 = cd_cursor.len() - 22u64
+    let cd_len2 = ba_anim.read_u32_le_at(cd_cursor.view_of(), eocd2 + 12u64)?
+    rtt_write_u32_le(mut cd_cursor, eocd2 + 12u64, cd_len2 - 1u32)
+    assert (try smpl_bytes_to_bmot(cd_cursor, SmplImportOptions.default())) is .Err(_)
+
+    let zip64_count = base.clone()
+    let eocd3 = zip64_count.len() - 22u64
+    rtt_write_u16_le(mut zip64_count, eocd3 + 10u64, 65535u16)
+    assert (try smpl_bytes_to_bmot(zip64_count, SmplImportOptions.default())) is .Err(_)
+
+    let zip64_size = base.clone()
+    let cd0c = rtt_cd_entry_offset(zip64_size.view_of(), 0u64)?
+    rtt_write_u32_le(mut zip64_size, cd0c + 20u64, 4294967295u32)
+    assert (try smpl_bytes_to_bmot(zip64_size, SmplImportOptions.default())) is .Err(_)
+
+    let stored = rtt_pack_stored_npz(entries)
+    let stored_bad = stored.clone()
+    let cd0s = rtt_cd_entry_offset(stored_bad.view_of(), 0u64)?
+    let uncomp = ba_anim.read_u32_le_at(stored_bad.view_of(), cd0s + 24u64)?
+    rtt_write_u32_le(mut stored_bad, cd0s + 24u64, uncomp + 1u32)
+    assert (try smpl_bytes_to_bmot(stored_bad, SmplImportOptions.default())) is .Err(_)
+}
+
+test "smpl_npz_propagates_errors_for_all_translation_aliases" {
+    let poses72 = Vec.filled<f32>(72u64, 0.0f32)
+    let bad_trans = rtt_make_npy_v1([1u64, 3u64], [0.0f32, 0.0f32])
+    for alias in ["trans.npy", "transl.npy", "trans_world.npy", "root_trans.npy"] {
+        let entries = Vec.new<(str, Vec<u8>)>()
+        entries.push(("poses.npy", rtt_make_npy_v1([1u64, 72u64], poses72.view_of())))
+        entries.push((alias.clone(), bad_trans.clone()))
+        let npz = rtt_pack_deflate_npz(entries)
+        let res: Result<ba_anim.bmot.BmotClip, ba_anim.AnimError> =
+            try smpl_bytes_to_bmot(npz, SmplImportOptions.default())
+        assert res is .Err(_)
+    }
+}
+
+test "retarget_rejects_unrepresentable_fps_and_retains_high_valid_fps" {
+    let bvh = rtt_synthetic_walk_bvh(2u64, false)
+    let src = bvh_to_bmot(bvh, BvhImportOptions.default())?
+    let mhr = TargetSkeleton.canonical_mhr(false)
+    let huge = RetargetOptions {
+        target_fps: .Some(1.0e25f32),
+        smooth: false,
+        pin_contacts: false,
+        floor_z: 0.0f32,
+        scale_override: .None,
+    }
+    assert (try retarget_bmot_to_mhr(src, mhr, huge)) is .Err(_)
+    let high = RetargetOptions {
+        target_fps: .Some(5000.0f32),
+        smooth: false,
+        pin_contacts: false,
+        floor_z: 0.0f32,
+        scale_override: .None,
+    }
+    let res = retarget_bmot_to_mhr(src, mhr, high)?
+    assert std.f32.abs(res.mhr_clip.fps - 5000.0f32) < 1e-3f32
+    assert res.mhr_clip.frame_count() == 168u64
+}
+
+test "target_skeleton_validation_rejects_bad_graphs_and_accepts_parent_after_child" {
+    let mhr = TargetSkeleton.canonical_mhr(false)
+    let order = mhr.validate_topo_order()?
+    assert order.len() == 127u64
+    let seen = Vec.filled<bool>(127u64, false)
+    for k in 0u64..order.len() {
+        let idx = order[k]
+        match mhr.bones[idx].parent {
+            .Some(p) => assert seen[p]
+            .None => {}
+        }
+        seen[idx] = true
+    }
+
+    let oob_parent = TargetSkeleton.canonical_mhr(false)
+    oob_parent.bones[0u64].parent = .Some(127u64)
+    assert (try oob_parent.validate_topo_order()) is .Err(_)
+
+    let cycle = TargetSkeleton.canonical_mhr(false)
+    cycle.bones[0u64].parent = .Some(0u64)
+    assert (try cycle.validate_topo_order()) is .Err(_)
+    assert cycle.topo_order().len() == 0u64
+
+    let bad_map = TargetSkeleton.canonical_mhr(false)
+    bad_map.by_name.insert("ghost", 999u64)
+    assert (try bad_map.validate_topo_order()) is .Err(_)
+
+    let bones = Vec.with_capacity<TargetBone>(2u64)
+    bones.push(TargetBone {
+        name: "child",
+        parent: .Some(1u64),
+        arm_head: math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        arm_tail: math.Vec3.new(0.0f32, 0.0f32, 1.1f32),
+        rest_rot: math.Mat3.IDENTITY,
+    })
+    bones.push(TargetBone {
+        name: "root",
+        parent: .None,
+        arm_head: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        arm_tail: math.Vec3.new(0.0f32, 0.0f32, 0.1f32),
+        rest_rot: math.Mat3.IDENTITY,
+    })
+    let small = TargetSkeleton.from_bones(move bones)
+    let small_order = small.validate_topo_order()?
+    assert small_order.len() == 2u64
+    assert small_order[0u64] == 1u64 && small_order[1u64] == 0u64
+    let small_order2 = small.topo_order()
+    assert small_order2[0u64] == 1u64 && small_order2[1u64] == 0u64
+
+    let too_many = Vec.with_capacity<TargetBone>(32768u64)
+    for i in 0u64..32768u64 {
+        too_many.push(TargetBone {
+            name: "b${i}",
+            parent: .None,
+            arm_head: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            arm_tail: math.Vec3.new(0.0f32, 0.0f32, 0.1f32),
+            rest_rot: math.Mat3.IDENTITY,
+        })
+    }
+    let big = TargetSkeleton.from_bones(move too_many)
+    assert (try big.validate_topo_order()) is .Err(_)
+
+    let bvh = rtt_synthetic_walk_bvh(2u64, false)
+    let src = bvh_to_bmot(bvh, BvhImportOptions.default())?
+    let opts = RetargetOptions {
+        target_fps: .None,
+        smooth: false,
+        pin_contacts: false,
+        floor_z: 0.0f32,
+        scale_override: .None,
+    }
+    let bad_target = TargetSkeleton.canonical_mhr(false)
+    bad_target.bones[0u64].parent = .Some(127u64)
+    assert (try retarget_bmot_to_mhr(src, bad_target, opts)) is .Err(_)
+}
+
+test "retarget_uses_parent_first_source_order_for_permuted_clip" {
+    let canonical = rtt_three_joint_clip(false)
+    assert (try canonical.validate()) is .Ok(_)
+    let swapped = rtt_three_joint_clip(true)
+    assert (try swapped.validate()) is .Ok(_)
+    let mhr = TargetSkeleton.canonical_mhr(false)
+    let opts = RetargetOptions {
+        target_fps: .None,
+        smooth: false,
+        pin_contacts: false,
+        floor_z: 0.0f32,
+        scale_override: .Some(1.0f32),
+    }
+    let res_a = retarget_bmot_to_mhr(canonical, mhr, opts)?
+    let res_b = retarget_bmot_to_mhr(swapped, mhr, opts)?
+    assert res_a.mhr_clip.frame_count() == res_b.mhr_clip.frame_count()
+    let frames = res_a.mhr_clip.frame_count()
+    let jn = res_a.mhr_clip.joint_count()
+    assert jn == res_b.mhr_clip.joint_count()
+    for f in 0u64..frames {
+        for j in 0u64..jn {
+            let qa = res_a.mhr_clip.joint_rot[f * jn + j]
+            let qb = res_b.mhr_clip.joint_rot[f * jn + j]
+            for k in 0u64..4u64 {
+                assert std.f32.abs(qa[k] - qb[k]) < 1.0e-4f32
+            }
+        }
+    }
+}
+
+test "retarget_rejects_nonfinite_floor_even_when_pinning_disabled" {
+    let bvh = rtt_synthetic_walk_bvh(2u64, false)
+    let src = bvh_to_bmot(bvh, BvhImportOptions.default())?
+    let mhr = TargetSkeleton.canonical_mhr(false)
+    let bad = RetargetOptions {
+        target_fps: .None,
+        smooth: false,
+        pin_contacts: false,
+        floor_z: std.f32.NAN,
+        scale_override: .None,
+    }
+    assert (try retarget_bmot_to_mhr(src, mhr, bad)) is .Err(_)
+    let bad_inf = RetargetOptions {
+        target_fps: .None,
+        smooth: false,
+        pin_contacts: false,
+        floor_z: std.f32.INFINITY,
+        scale_override: .None,
+    }
+    assert (try retarget_bmot_to_mhr(src, mhr, bad_inf)) is .Err(_)
+}
+
+test "bvh_rejects_truncated_declared_frames_and_wrong_row_widths" {
+    let valid = rtt_minimal_bvh("1", "0.0 0.0 0.0")
+    let ok = bvh_to_bmot(valid, BvhImportOptions.default())?
+    assert ok.frame_count() == 1u64
+
+    let truncated = rtt_minimal_bvh("3", "0.0 0.0 0.0")
+    assert (try bvh_to_bmot(truncated, BvhImportOptions.default())) is .Err(_)
+
+    let wide = rtt_minimal_bvh("1", "0.0 0.0 0.0 5.0")
+    assert (try bvh_to_bmot(wide, BvhImportOptions.default())) is .Err(_)
+
+    let narrow = rtt_minimal_bvh("1", "0.0 0.0")
+    assert (try bvh_to_bmot(narrow, BvhImportOptions.default())) is .Err(_)
+}
+
+test "bvh_enforces_joint_and_frame_limits_before_expansion" {
+    let too_many_joints = "HIERARCHY\nROOT j0\n{\n  OFFSET 0.0 0.0 0.0\n  CHANNELS 3 Xposition Yposition Zposition\n"
+    for i in 1u64..32768u64 {
+        std.text.push(mut too_many_joints, "JOINT j${i}\n{\n  OFFSET 0.0 0.0 0.0\n}\n")
+    }
+    std.text.push(mut too_many_joints, "}\nMOTION\nFrames: 1\nFrame Time: 0.0333333\n0.0 0.0 0.0\n")
+    assert (try bvh_to_bmot(too_many_joints, BvhImportOptions.default())) is .Err(_)
+
+    let too_many_frames = rtt_minimal_bvh("4294967296", "0.0 0.0 0.0")
+    assert (try bvh_to_bmot(too_many_frames, BvhImportOptions.default())) is .Err(_)
+}

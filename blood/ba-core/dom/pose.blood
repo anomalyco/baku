@@ -1,0 +1,623 @@
+//! Armature poses as the scene evaluator solves them.
+
+namespace ba_core.dom
+
+priv const dps_ARM_RESTPOS: i64 = 1i64
+
+priv const dps_IDENTITY4: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32,
+]
+
+/// One bone of an evaluated armature.
+pub struct EvaluatedBone {
+    pub name: str
+    /// The bone's matrix in armature space.
+    pub matrix: math.Mat4
+}
+
+/// The pose of an armature object at one frame.
+pub struct EvaluatedPose {
+    /// The armature object's world matrix.
+    pub world: math.Mat4
+    /// In the armature's bone order: parents before children.
+    pub bones: Vec<EvaluatedBone>
+}
+
+priv fn dps_unsolved(name: str, error: str) -> ShimError {
+    ShimError.unsupported("armature '${name}' cannot be posed: ${error}")
+}
+
+priv fn dps_bone_specs(eng: NativeEngine, armature: Handle) -> Result<Vec<(str, Option<str>)>, ShimError> {
+    let bones = eng.bones(armature)?
+    let bone_specs = Vec.with_capacity<(str, Option<str>)>(bones.len())
+    let bi = 0u64
+    while bi < bones.len() {
+        let b = bones[bi]
+        let bv = eng.value(b)?
+        let bname = bv.string("name").clone()
+        let parent_name: Option<str> = match bv.follow("parent") {
+            .Some(p) => if p.ty == "Bone" { .Some(p.string("name").clone()) } else { .None }
+            .None => .None
+        }
+        bone_specs.push((bname, parent_name))
+        bi += 1u64
+    }
+    .Ok(bone_specs)
+}
+
+/// Ensure an armature Object owns a `bPose` whose `chanbase` matches its `bArmature`'s
+/// bones in depth-first order. Does not touch the document when the pose already matches.
+pub fn NativeEngine.ensure_object_pose(mut eng: NativeEngine, object: Handle) -> Result<Option<Handle>, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let pre = {
+        let obj = eng.value(object)?
+        if obj.ty != "Object" {
+            return .Ok(.None)
+        }
+        let data_opt: Option<ba_blend.Value> = match obj.follow("data") {
+            .Some(d) => if d.ty == "bArmature" { .Some(d) } else { .None }
+            .None => .None
+        }
+        let data = match data_opt {
+            .Some(d) => d
+            .None => return .Ok(.None)
+        }
+        let arm_handle = eng.handle(Key.id(data.old))?
+        let bone_specs = dps_bone_specs(eng, arm_handle)?
+        let matches = match obj.follow("pose") {
+            .Some(pose) => {
+                if pose.ty != "bPose" {
+                    false
+                } else {
+                    let channels = pose.list("chanbase")
+                    if channels.len() != bone_specs.len() {
+                        false
+                    } else {
+                        let addr_by_name = Map.new<str, u64>()
+                        let ok = true
+                        let ci = 0u64
+                        while ci < channels.len() {
+                            let ch = channels[ci]
+                            if ch.ty != "bPoseChannel" || ch.string("name") != bone_specs[ci].0 {
+                                ok = false
+                                break
+                            }
+                            let wanted_parent: u64 = match bone_specs[ci].1 {
+                                .Some(pn) => match addr_by_name.lookup_str(pn) {
+                                    .Some(addr) => addr
+                                    .None => 0u64
+                                }
+                                .None => 0u64
+                            }
+                            if ch.ptr("parent") != wanted_parent {
+                                ok = false
+                                break
+                            }
+                            addr_by_name.insert(ch.string("name").clone(), ch.old)
+                            ci += 1u64
+                        }
+                        ok
+                    }
+                }
+            }
+            .None => false
+        }
+        (arm_handle, matches)
+    }
+    let armature = pre.0
+    let up_to_date = pre.1
+    if up_to_date {
+        return eng.ptr(object, "pose")
+    }
+    eng.writable(object)?
+    let fresh_specs = dps_bone_specs(eng, armature)?
+    let owner = object.key.owner
+    let object_key = object.key
+    let pose_result_key = eng.edit { mut e => {
+        let pose_old = e.value(object_key)?.ptr("pose")
+        let pose_key: Key = if pose_old == 0u64 {
+            let pose = e.add(owner, "bPose", 1u64)?
+            e.ptr(object_key, "pose", pose.old)?
+            pose
+        } else {
+            Key.data(owner, pose_old)
+        }
+        let existing = Vec.new<(u64, str, Vec<(u64, u64)>)>()
+        if pose_old != 0u64 {
+            let pv = e.value(pose_key)?
+            let chans = pv.list("chanbase")
+            let ci = 0u64
+            while ci < chans.len() {
+                let ch = chans[ci]
+                let cons = Vec.new<(u64, u64)>()
+                let clist = ch.list("constraints")
+                let kj = 0u64
+                while kj < clist.len() {
+                    let c = clist[kj]
+                    cons.push((c.old, c.ptr("data")))
+                    kj += 1u64
+                }
+                existing.push((ch.old, ch.string("name").clone(), cons))
+                ci += 1u64
+            }
+        }
+        let ei = 0u64
+        while ei < existing.len() {
+            e.unlink(pose_key, "chanbase", Key.data(owner, existing[ei].0))?
+            ei += 1u64
+        }
+        let keep_names = Set.new<str>()
+        let si = 0u64
+        while si < fresh_specs.len() {
+            let _ = keep_names.insert(fresh_specs[si].0.clone())
+            si += 1u64
+        }
+        let reusable = Map.new<str, u64>()
+        let ei2 = 0u64
+        while ei2 < existing.len() {
+            let ch_old = existing[ei2].0
+            let name = existing[ei2].1
+            if keep_names.contains_str(name) && reusable.lookup_str(name) is .None {
+                reusable.insert(name.clone(), ch_old)
+            } else {
+                let constraints = existing[ei2].2
+                let ci = 0u64
+                while ci < constraints.len() {
+                    let cons = constraints[ci]
+                    if cons.1 != 0u64 {
+                        let _ = e.delete(Key.data(owner, cons.1))
+                    }
+                    let _ = e.delete(Key.data(owner, cons.0))
+                    ci += 1u64
+                }
+                let _ = e.delete(Key.data(owner, ch_old))
+            }
+            ei2 += 1u64
+        }
+        let dna_flags = {
+            let dna = e.owned.dna
+            let bpc_sdna = dna.find("bPoseChannel")
+            let has_custom_scale = match bpc_sdna {
+                .Some(s) => match dna.field(s, "custom_scale") {
+                    .Some(_) => true
+                    .None => false
+                }
+                .None => false
+            }
+            let has_custom_scale_xyz = match bpc_sdna {
+                .Some(s) => match dna.field(s, "custom_scale_xyz") {
+                    .Some(_) => true
+                    .None => false
+                }
+                .None => false
+            }
+            let has_scale = match bpc_sdna {
+                .Some(s) => match dna.field(s, "scale") {
+                    .Some(_) => true
+                    .None => false
+                }
+                .None => false
+            }
+            let size_field: str = if has_scale { "scale" } else { "size" }
+            let has_scale_in = match bpc_sdna {
+                .Some(s) => match dna.field(s, "scale_in") {
+                    .Some(_) => true
+                    .None => false
+                }
+                .None => false
+            }
+            let has_scale_out = match bpc_sdna {
+                .Some(s) => match dna.field(s, "scale_out") {
+                    .Some(_) => true
+                    .None => false
+                }
+                .None => false
+            }
+            let has_limitmin = match bpc_sdna {
+                .Some(s) => match dna.field(s, "limitmin") {
+                    .Some(_) => true
+                    .None => false
+                }
+                .None => false
+            }
+            (has_custom_scale, has_custom_scale_xyz, size_field, has_scale_in, has_scale_out, has_limitmin)
+        }
+        let has_custom_scale = dna_flags.0
+        let has_custom_scale_xyz = dna_flags.1
+        let size_field = dna_flags.2
+        let has_scale_in = dna_flags.3
+        let has_scale_out = dna_flags.4
+        let has_limitmin = dna_flags.5
+        let channel_addrs = Map.new<str, u64>()
+        let ci2 = 0u64
+        while ci2 < fresh_specs.len() {
+            let bname = fresh_specs[ci2].0
+            let parent_name = fresh_specs[ci2].1
+            let ch_key: Key = match reusable.lookup_str(bname) {
+                .Some(old_ch) => {
+                    let _ = reusable.remove(bname)
+                    Key.data(owner, old_ch)
+                }
+                .None => {
+                    let ch = e.add(owner, "bPoseChannel", 1u64)?
+                    e.string(ch, "name", bname)?
+                    e.floats(ch, "loc", [0.0f32, 0.0f32, 0.0f32])?
+                    e.floats(ch, size_field, [1.0f32, 1.0f32, 1.0f32])?
+                    e.floats(ch, "eul", [0.0f32, 0.0f32, 0.0f32])?
+                    e.floats(ch, "quat", [1.0f32, 0.0f32, 0.0f32, 0.0f32])?
+                    e.floats(ch, "rotAxis", [0.0f32, 1.0f32, 0.0f32])?
+                    e.floats(ch, "rotAngle", [0.0f32])?
+                    e.int(ch, "rotmode", 0i64)?
+                    if has_custom_scale {
+                        e.floats(ch, "custom_scale", [1.0f32])?
+                    }
+                    if has_custom_scale_xyz {
+                        e.floats(ch, "custom_scale_xyz", [1.0f32, 1.0f32, 1.0f32])?
+                    }
+                    if has_scale_in {
+                        e.floats(ch, "scale_in", [1.0f32, 1.0f32, 1.0f32])?
+                    }
+                    if has_scale_out {
+                        e.floats(ch, "scale_out", [1.0f32, 1.0f32, 1.0f32])?
+                    }
+                    if has_limitmin {
+                        let p = std.f32.PI
+                        e.floats(ch, "limitmin", [-p, -p, -p])?
+                        e.floats(ch, "limitmax", [p, p, p])?
+                    }
+                    e.floats(ch, "chan_mat", dps_IDENTITY4)?
+                    e.floats(ch, "pose_mat", dps_IDENTITY4)?
+                    e.floats(ch, "constinv", dps_IDENTITY4)?
+                    ch
+                }
+            }
+            let parent_old: u64 = match parent_name {
+                .Some(pn) => match channel_addrs.lookup_str(pn) {
+                    .Some(a) => a
+                    .None => 0u64
+                }
+                .None => 0u64
+            }
+            e.ptr(ch_key, "parent", parent_old)?
+            e.push(pose_key, "chanbase", ch_key)?
+            channel_addrs.insert(bname.clone(), ch_key.old)
+            ci2 += 1u64
+        }
+        .Ok(pose_key)
+    }}?
+    let pose_handle = eng.handle(pose_result_key)?
+    return .Ok(.Some(pose_handle))
+}
+
+/// Mirror armature-space bone matrices onto matching `bPoseChannel.pose_mat`
+/// records so the stored pose and Blender both see the actor's evaluate pose.
+pub fn NativeEngine.set_pose_channel_matrices(
+    mut eng: NativeEngine,
+    object: Handle,
+    matrices: frame_data.BoneMatrices,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let vals = matrices.map.values_view()
+    let mi = 0u64
+    while mi < vals.len() {
+        if !math.Mat4.is_finite(vals[mi]) {
+            return .Err(ShimError.value("non-finite pose channel matrix"))
+        }
+        mi += 1u64
+    }
+    let pose_opt = eng.ensure_object_pose(object)?
+    let pose = match pose_opt {
+        .Some(p) => p
+        .None => return .Err(ShimError.invalid("expected an armature object"))
+    }
+    eng.writable(object)?
+    let owner = object.key.owner
+    let channels = Vec.new<(Key, str)>()
+    {
+        let value = eng.value(pose)?
+        let chans = value.list("chanbase")
+        let ci = 0u64
+        while ci < chans.len() {
+            let ch = chans[ci]
+            channels.push((Key.data(owner, ch.old), ch.string("name").clone()))
+            ci += 1u64
+        }
+    }
+    let flat = Map.new<str, [f32; 16]>()
+    let keys = matrices.map.keys_view()
+    let ki = 0u64
+    while ki < keys.len() {
+        let nm = keys[ki]
+        match matrices.map.lookup_str(nm) {
+            .Some(m) => flat.insert(nm.clone(), ba_core.mat4_to_cols16(m))
+            .None => {}
+        }
+        ki += 1u64
+    }
+    let changes = Vec.new<(Key, [f32; 16])>()
+    let chi = 0u64
+    while chi < channels.len() {
+        let key = channels[chi].0
+        let name = channels[chi].1
+        match flat.lookup_str(name) {
+            .Some(matrix) => changes.push((key, matrix))
+            .None => {}
+        }
+        chi += 1u64
+    }
+    if changes.len() == 0u64 {
+        return .Ok(())
+    }
+    return eng.edit { mut e => {
+        let ci = 0u64
+        while ci < changes.len() {
+            let key = changes[ci].0
+            let matrix = changes[ci].1
+            e.floats(key, "pose_mat", matrix)?
+            ci += 1u64
+        }
+        .Ok(())
+    }}
+}
+
+/// Sync `bPose` on every editable Object referencing `armature`.
+pub fn NativeEngine.sync_armature_poses(mut eng: NativeEngine, armature: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let arm_old = armature.old()
+    let all = eng.items(Kind.Object)
+    let users = Vec.new<Handle>()
+    let oi = 0u64
+    while oi < all.len() {
+        let ob = all[oi]
+        match eng.value(ob) {
+            .Ok(v) => {
+                if v.ptr("id.lib") == 0u64 && v.ptr("data") == arm_old {
+                    users.push(ob)
+                }
+            }
+            .Err(_e) => {}
+        }
+        oi += 1u64
+    }
+    let ui = 0u64
+    while ui < users.len() {
+        let _ = eng.ensure_object_pose(users[ui])?
+        ui += 1u64
+    }
+    .Ok(())
+}
+
+/// Replace the evaluator-owned bone pose attached to an armature object
+/// with `BAB1` bytes (`ba_actor_bones`). Passing the same bytes is a no-op.
+pub fn NativeEngine.set_actor_bones(
+    mut eng: NativeEngine,
+    object: Handle,
+    bones: [(str, [f32; 12])],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    {
+        let value = eng.value(object)?
+        if value.ty != "Object" {
+            return .Err(ShimError.invalid("expected an Object"))
+        }
+    }
+    let bi = 0u64
+    while bi < bones.len() {
+        let rows = bones[bi].1
+        let ri = 0u64
+        while ri < 12u64 {
+            if !std.f32.is_finite(rows[ri]) {
+                return .Err(ShimError.value("non-finite actor bone matrix"))
+            }
+            ri += 1u64
+        }
+        bi += 1u64
+    }
+    let bytes = frame_data.encode_actor_bones(bones)
+    let same = {
+        let value = eng.value(object)?
+        match frame_data.actor_bones(value) {
+            .Some(existing) => existing.len() == bytes.len() && ba_core.bytes_eq(existing.view_of(), bytes.view_of())
+            .None => false
+        }
+    }
+    if same {
+        return .Ok(())
+    }
+    eng.writable(object)?
+    return eng.idprop_set_bytes(object, frame_data.ACTOR_BONES_KEY, bytes.view_of())
+}
+
+/// Replace the evaluator-owned bone pose attached to an armature object
+/// with a decoded bone-name map (`ba_actor_bones`).
+pub fn NativeEngine.set_actor_bone_matrices(
+    mut eng: NativeEngine,
+    object: Handle,
+    bones: frame_data.BoneMatrices,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    {
+        let value = eng.value(object)?
+        if value.ty != "Object" {
+            return .Err(ShimError.invalid("expected an Object"))
+        }
+    }
+    let vals = bones.map.values_view()
+    let vi = 0u64
+    while vi < vals.len() {
+        if !math.Mat4.is_finite(vals[vi]) {
+            return .Err(ShimError.value("non-finite actor bone matrix"))
+        }
+        vi += 1u64
+    }
+    let bytes = frame_data.encode_bone_matrices(bones)
+    let same = {
+        let value = eng.value(object)?
+        match frame_data.actor_bones(value) {
+            .Some(existing) => existing.len() == bytes.len() && ba_core.bytes_eq(existing.view_of(), bytes.view_of())
+            .None => false
+        }
+    }
+    if same {
+        return .Ok(())
+    }
+    eng.writable(object)?
+    return eng.idprop_set_bytes(object, frame_data.ACTOR_BONES_KEY, bytes.view_of())
+}
+
+/// Remove a stored `ba_actor_bones` override from an armature object.
+pub fn NativeEngine.clear_actor_bones(mut eng: NativeEngine, object: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let has = {
+        let value = eng.value(object)?
+        if value.ty != "Object" {
+            return .Err(ShimError.invalid("expected an Object"))
+        }
+        match frame_data.actor_bones(value) {
+            .Some(_) => true
+            .None => false
+        }
+    }
+    if !has {
+        return .Ok(())
+    }
+    eng.writable(object)?
+    return eng.idprop_remove(object, frame_data.ACTOR_BONES_KEY)
+}
+
+/// The bones of armature object `armature` at the scene's frame, subframe included:
+/// its stored channels, then actions, drivers, bone constraints and IK, as the scene
+/// evaluator poses the rig for skinning. An armature in rest position is at rest.
+///
+/// Fails with the evaluator's reason when it cannot solve the rig: a constraint kind
+/// or space it does not know, a missing target, or a transform that is no number.
+pub fn NativeEngine.evaluated_bone_matrices(eng: NativeEngine, armature: Handle) -> Result<EvaluatedPose, ShimError> needs { ba_core.CoreOs } {
+    let frame = eng.frame().to_f32() + eng.subframe()
+    return dps_evaluated_bone_matrices_handle_at(eng, armature, frame)
+}
+
+/// Evaluate an armature object at `frame` (including fractional subframes)
+/// without changing the scene's current frame. Actor bone-pose overrides
+/// from the installed evaluator or a stored `ba_actor_bones` IDProperty
+/// replace the bare solved rig for the bones they name.
+pub fn NativeEngine.evaluated_bone_matrices_at(eng: NativeEngine, obj: u64, frame: f32) -> Result<EvaluatedPose, ShimError> needs { ba_core.CoreOs } {
+    if !std.f32.is_finite(frame) {
+        return .Err(ShimError.value("non-finite bone evaluation frame"))
+    }
+    let armature = eng.handle(Key.id(obj))?
+    return dps_evaluated_bone_matrices_handle_at(eng, armature, frame)
+}
+
+priv fn dps_evaluate_with_file(
+    file: ba_blend.Blend,
+    name: str,
+    object_old: u64,
+    frame: f32,
+    rest: bool,
+    actor_bones_bytes: Option<Vec<u8>>,
+) -> Result<EvaluatedPose, ShimError> needs { ba_core.CoreOs } {
+    let no_meshes = Vec.new<str>()
+    let rig = match ba_core.anim.Rig.read(file, name, no_meshes.view_of()) {
+        .Ok(r) => r
+        .Err(error) => return .Err(dps_unsolved(name, ba_core.Error.format(error)))
+    }
+    let evaluated = match ba_core.anim.Rig.evaluate(rig, frame) {
+        .Ok(ev) => ev
+        .Err(error) => return .Err(dps_unsolved(name, ba_core.Error.format(error)))
+    }
+    let plan = rig.pose()
+    let arm = plan.armature()
+    let world = evaluated.world
+    let eval_bones = evaluated.bones
+    let n = arm.bones.len()
+    if n != eval_bones.len() {
+        return .Err(dps_unsolved(name, "the evaluator returned another bone count"))
+    }
+    let targets = [object_old]
+    let sample_map = frame_data.sample_bones_for(file, targets, frame)
+    let override_opt: Option<frame_data.BoneMatrices> = match frame_data.BoneSampleMap.lookup(sample_map, object_old) {
+        .Some(boned) => .Some(boned)
+        .None => match actor_bones_bytes {
+            .Some(bytes) => match frame_data.decode_actor_bones(bytes.view_of()) {
+                .Ok(boned) => .Some(boned)
+                .Err(error) => return .Err(dps_unsolved(name, error.message))
+            }
+            .None => .None
+        }
+    }
+    let out = Vec.with_capacity<EvaluatedBone>(n)
+    match override_opt {
+        .Some(overrides) => {
+            let bi = 0u64
+            while bi < n {
+                let bone = arm.bones[bi]
+                let fallback = if rest { ba_core.mat4_from_cols_arr(bone.rest) } else { eval_bones[bi] }
+                let chosen = match frame_data.BoneMatrices.lookup(overrides, bone.name) {
+                    .Some(m) => m
+                    .None => fallback
+                }
+                out.push(EvaluatedBone { name: bone.name.clone(), matrix: chosen })
+                bi += 1u64
+            }
+        }
+        .None => {
+            let bi = 0u64
+            while bi < n {
+                let bone = arm.bones[bi]
+                let chosen = if rest { ba_core.mat4_from_cols_arr(bone.rest) } else { eval_bones[bi] }
+                out.push(EvaluatedBone { name: bone.name.clone(), matrix: chosen })
+                bi += 1u64
+            }
+        }
+    }
+    .Ok(EvaluatedPose { world: world, bones: out })
+}
+
+priv fn dps_evaluated_bone_matrices_handle_at(eng: NativeEngine, armature: Handle, frame: f32) -> Result<EvaluatedPose, ShimError> needs { ba_core.CoreOs } {
+    let object = eng.value(armature)?
+    let data_opt: Option<ba_blend.Value> = if object.ty == "Object" {
+        match object.follow("data") {
+            .Some(d) => if d.ty == "bArmature" { .Some(d) } else { .None }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let data = match data_opt {
+        .Some(d) => d
+        .None => return .Err(ShimError.invalid("expected an armature object"))
+    }
+    let name = object.id_name().clone()
+    let object_old = object.old
+    let rest = (data.int("flag") & dps_ARM_RESTPOS) != 0i64
+    let actor_bones_bytes = frame_data.actor_bones(object)
+    let file = object.file
+    let others = ba_blend.Blend.ids(file, "OB")
+    let matched = false
+    let first_old = 0u64
+    let oi = 0u64
+    while oi < others.len() {
+        let other = others[oi]
+        if other.id_name() == name {
+            if !matched {
+                matched = true
+                first_old = other.old
+            }
+        }
+        oi += 1u64
+    }
+    if !matched || first_old != object_old {
+        return .Err(dps_unsolved(name, "another object has its name"))
+    }
+    let needs_pose = object.ptr("pose") == 0u64
+    if needs_pose {
+        let editor = Edit.new(file)
+        let pose = editor.add(object_old, "bPose", 1u64)?
+        editor.ptr(Key.id(object_old), "pose", pose.old)?
+        let staged = editor.finish()?
+        let parsed_owned = match ba_blend.BlendOwned.parse(staged.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(dps_unsolved(name, ba_blend.BlendError.format(e)))
+        }
+        let stretched = ba_blend.BlendOwned.as_view(parsed_owned)
+        return dps_evaluate_with_file(stretched, name, object_old, frame, rest, actor_bones_bytes)
+    }
+    return dps_evaluate_with_file(file, name, object_old, frame, rest, actor_bones_bytes)
+}

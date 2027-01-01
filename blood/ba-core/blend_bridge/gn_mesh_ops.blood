@@ -1,0 +1,2449 @@
+/// Mesh topology, primitive, boolean, transform, element-extraction, and
+/// instance-transform operations for the Geometry Nodes interpreter.
+namespace ba_core.blend_bridge.gn_mesh_ops
+
+/// Internal attribute name carrying resolved custom split normals in `Geo`.
+pub const CUSTOM_NORMAL_ATTR: str = ".ba_custom_normal"
+
+priv fn gmo_empty_geo() -> ba_core.blend_bridge.mesh_nodes.Geo {
+    ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: Vec.new<[f32; 3]>()
+        edges: Vec.new<[i32; 2]>()
+        corner_verts: Vec.new<i32>()
+        corner_edges: Vec.new<i32>()
+        face_offsets: Vec.new<i32>()
+        attrs: Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        groups: Vec.new<str>()
+        weights: Vec.new<Vec<(u32, f32)>>()
+        materials: Vec.new<u64>()
+        complete: false
+        unmodeled: Vec.new<str>()
+        active_uv: .None
+        source: false
+        custom_normals: false
+        cloud: false
+        instances: .None
+        curves: .None
+        volume: .None
+    }
+}
+
+priv fn gmo_v3(a: [f32; 3]) -> math.Vec3 {
+    return math.Vec3.new(a[0], a[1], a[2])
+}
+
+priv fn gmo_a3(v: math.Vec3) -> [f32; 3] {
+    return [v.x, v.y, v.z]
+}
+
+priv fn gmo_max_i32(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+priv fn gmo_gather(d: ba_core.blend_bridge.mesh_nodes.Data, indices: [u64]) -> ba_core.blend_bridge.mesh_nodes.Data {
+    let out: ba_core.blend_bridge.mesh_nodes.Data = match d {
+        .Bool(v) => {
+            let o = Vec.with_capacity<bool>(indices.len())
+            for i in indices {
+                o.push(v[i])
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(o)
+        }
+        .Int(v) => {
+            let o = Vec.with_capacity<i32>(indices.len())
+            for i in indices {
+                o.push(v[i])
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Int(o)
+        }
+        .Float(v) => {
+            let o = Vec.with_capacity<f32>(indices.len())
+            for i in indices {
+                o.push(v[i])
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(o)
+        }
+        .Vector(v) => {
+            let o = Vec.with_capacity<[f32; 3]>(indices.len())
+            for i in indices {
+                o.push(v[i])
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(o)
+        }
+        .Color(v) => {
+            let o = Vec.with_capacity<[f32; 4]>(indices.len())
+            for i in indices {
+                o.push(v[i])
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Color(o)
+        }
+    }
+    return out
+}
+
+priv fn gmo_reverse_i32(mut v: Vec<i32>, start: u64, end: u64) {
+    if end <= start {
+        return
+    }
+    let i = start
+    let j = end - 1u64
+    while i < j {
+        let tmp = v[i]
+        v[i] = v[j]
+        v[j] = tmp
+        i += 1u64
+        j -= 1u64
+    }
+}
+
+priv fn gmo_reverse_u64(mut v: Vec<u64>, start: u64, end: u64) {
+    if end <= start {
+        return
+    }
+    let i = start
+    let j = end - 1u64
+    while i < j {
+        let tmp = v[i]
+        v[i] = v[j]
+        v[j] = tmp
+        i += 1u64
+        j -= 1u64
+    }
+}
+
+priv fn gmo_find(mut p: Vec<u64>, x_in: u64) -> u64 {
+    let x = x_in
+    while p[x] != x {
+        p[x] = p[p[x]]
+        x = p[x]
+    }
+    return x
+}
+
+priv fn gmo_union(mut p: Vec<u64>, a: u64, b: u64) {
+    let ra = gmo_find(mut p, a)
+    let rb = gmo_find(mut p, b)
+    if ra != rb {
+        p[rb] = ra
+    }
+}
+
+/// Transform all components of `geo` by `mat` (`GeometryNodeTransform`).
+pub fn transform_geo(mut geo: ba_core.blend_bridge.mesh_nodes.Geo, mat: math.Mat4) {
+    let lin = math.Mat3.from_mat4(mat)
+    let det = math.Mat3.determinant(lin)
+    let nmat: math.Mat3 = if std.f32.abs(det) > 1.0e-12f32 {
+        let inv_opt = math.Mat3.try_inverse(lin)
+        match inv_opt {
+            .Some(inv) => math.Mat3.transpose(inv)
+            .None => lin
+        }
+    } else {
+        lin
+    }
+    let pi = 0u64
+    while pi < geo.positions.len() {
+        let p = gmo_v3(geo.positions[pi])
+        let tp = math.Mat4.transform_point3(mat, p)
+        geo.positions[pi] = gmo_a3(tp)
+        pi += 1u64
+    }
+    let ai = 0u64
+    let done = false
+    while ai < geo.attrs.len() && !done {
+        if geo.attrs[ai].name == CUSTOM_NORMAL_ATTR {
+            done = true
+            if geo.attrs[ai].data is .Vector(_) {
+                let d = geo.attrs[ai].data.clone()
+                match move d {
+                    .Vector(ns) => {
+                        let out = Vec.with_capacity<[f32; 3]>(ns.len())
+                        let ni = 0u64
+                        while ni < ns.len() {
+                            let nv = gmo_v3(ns[ni])
+                            let tn = math.Mat3.mul_vec3(nmat, nv).normalize_or_zero()
+                            out.push(gmo_a3(tn))
+                            ni += 1u64
+                        }
+                        geo.attrs[ai].data = ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ai += 1u64
+    }
+    if det < 0.0f32 && geo.face_count() > 0u64 {
+        let all = Vec.filled<bool>(geo.face_count(), true)
+        flip_faces_in_place(mut geo, all.view_of(), false)
+    }
+    let curves_opt = std.mem.replace(mut geo.curves, Option<ba_core.blend_bridge.gn_curves.CurvesGeo>.None)
+    match move curves_opt {
+        .Some(c) => {
+            c.transform(mat)
+            geo.curves = .Some(c)
+        }
+        .None => {}
+    }
+    let inst_opt = std.mem.replace(mut geo.instances, Option<ba_core.blend_bridge.mesh_nodes.Instances>.None)
+    match move inst_opt {
+        .Some(inst) => {
+            let ti = 0u64
+            while ti < inst.transforms.len() {
+                inst.transforms[ti] = math.Mat4.mul(mat, inst.transforms[ti])
+                ti += 1u64
+            }
+            geo.instances = .Some(inst)
+        }
+        .None => {}
+    }
+    let vol_opt = std.mem.replace(mut geo.volume, Option<ba_core.blend_bridge.gn_volume.VolumeGeo>.None)
+    match move vol_opt {
+        .Some(vol) => {
+            let gi = 0u64
+            while gi < vol.grids.len() {
+                let g = vol.grids[gi].1.clone()
+                g.transform = math.Mat4.mul(mat, g.transform)
+                vol.grids[gi].1 = g
+                gi += 1u64
+            }
+            geo.volume = .Some(vol)
+        }
+        .None => {}
+    }
+}
+
+/// Flip the winding of selected faces, preserving corner attributes and
+/// optionally negating custom normals on flipped faces.
+pub fn flip_faces_in_place(mut geo: ba_core.blend_bridge.mesh_nodes.Geo, selection: [bool], negate_custom_normals: bool) {
+    let corner_order = Vec.with_capacity<u64>(geo.corner_verts.len())
+    let ci = 0u64
+    while ci < geo.corner_verts.len() {
+        corner_order.push(ci)
+        ci += 1u64
+    }
+    let any = false
+    let nf_all = geo.face_count()
+    let f = 0u64
+    while f < nf_all && f < selection.len() {
+        let sel = selection[f]
+        if !sel {
+            f += 1u64
+            continue
+        }
+        any = true
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let n = end - start
+        if n < 3u64 {
+            f += 1u64
+            continue
+        }
+        gmo_reverse_i32(mut geo.corner_verts, start + 1u64, end)
+        gmo_reverse_i32(mut geo.corner_edges, start, end)
+        gmo_reverse_u64(mut corner_order, start + 1u64, end)
+        f += 1u64
+    }
+    if !any {
+        return
+    }
+    let nf = geo.face_count()
+    let ai = 0u64
+    while ai < geo.attrs.len() {
+        let domain = geo.attrs[ai].domain
+        let name = geo.attrs[ai].name.clone()
+        if domain == ba_core.blend_bridge.mesh_nodes.Domain.Corner {
+            let gathered = gmo_gather(geo.attrs[ai].data, corner_order.view_of())
+            geo.attrs[ai].data = gathered
+        }
+        if negate_custom_normals && name == CUSTOM_NORMAL_ATTR {
+            if geo.attrs[ai].data is .Vector(_) {
+                let d = geo.attrs[ai].data.clone()
+                match move d {
+                    .Vector(ns) => {
+                        let out = ns
+                        if domain == ba_core.blend_bridge.mesh_nodes.Domain.Corner {
+                            let f2 = 0u64
+                            while f2 < nf && f2 < selection.len() {
+                                if selection[f2] {
+                                    let start = geo.face_offsets[f2].to_u64()
+                                    let end = geo.face_offsets[f2 + 1u64].to_u64()
+                                    let k = start
+                                    while k < end {
+                                        let nv = out[k]
+                                        out[k] = [-nv[0], -nv[1], -nv[2]]
+                                        k += 1u64
+                                    }
+                                }
+                                f2 += 1u64
+                            }
+                        } else if domain == ba_core.blend_bridge.mesh_nodes.Domain.Face {
+                            let f2 = 0u64
+                            while f2 < selection.len() && f2 < out.len() {
+                                if selection[f2] {
+                                    let nv = out[f2]
+                                    out[f2] = [-nv[0], -nv[1], -nv[2]]
+                                }
+                                f2 += 1u64
+                            }
+                        }
+                        geo.attrs[ai].data = ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ai += 1u64
+    }
+}
+
+/// `GeometryNodeSplitEdges`: splits selected edges so adjacent faces no longer
+/// share them, duplicating vertices wherever a vertex's incident faces become
+/// disconnected across split edges.
+pub fn split_edges(geo: ba_core.blend_bridge.mesh_nodes.Geo, selection: [bool]) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if geo.positions.is_empty() || geo.edges.is_empty() {
+        return .Ok(geo.clone())
+    }
+    let any_sel = false
+    let si = 0u64
+    while si < selection.len() && !any_sel {
+        if selection[si] {
+            any_sel = true
+        }
+        si += 1u64
+    }
+    if !any_sel {
+        return .Ok(geo.clone())
+    }
+    let nv = geo.positions.len()
+    let ne = geo.edges.len()
+    let nf = geo.face_count()
+    let nc = geo.corner_verts.len()
+
+    let corner_prev_edge = Vec.filled<u64>(nc, 0u64)
+    let edge_to_corners = Vec.filled<Vec<u64>>(ne, Vec.new<u64>())
+    let vert_to_corners = Vec.filled<Vec<u64>>(nv, Vec.new<u64>())
+    let f = 0u64
+    while f < nf {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let n = end - start
+        let i = 0u64
+        while i < n {
+            let c = start + i
+            let cp = start + (i + n - 1u64) % n
+            let e = geo.corner_edges[c].to_u64()
+            let ep = geo.corner_edges[cp].to_u64()
+            corner_prev_edge[c] = ep
+            edge_to_corners[e].push(c)
+            vert_to_corners[geo.corner_verts[c].to_u64()].push(c)
+            i += 1u64
+        }
+        f += 1u64
+    }
+
+    let parent = Vec.with_capacity<u64>(nc)
+    let pj = 0u64
+    while pj < nc {
+        parent.push(pj)
+        pj += 1u64
+    }
+
+    let e = 0u64
+    while e < ne {
+        let sel_e = if e < selection.len() { selection[e] } else { false }
+        if sel_e {
+            e += 1u64
+            continue
+        }
+        let cs = edge_to_corners[e].view_of()
+        if cs.len() < 2u64 {
+            e += 1u64
+            continue
+        }
+        let by_v = Vec.with_capacity<(i32, u64)>(cs.len() * 2u64)
+        for c in cs {
+            by_v.push((geo.corner_verts[c], c))
+        }
+        for c in cs {
+            let ev = geo.edges[e]
+            let other = if ev[0] == geo.corner_verts[c] { ev[1] } else { ev[0] }
+            for oc in vert_to_corners[other.to_u64()].view_of() {
+                if corner_prev_edge[oc] == e {
+                    by_v.push((other, oc))
+                }
+            }
+        }
+        let ev = geo.edges[e]
+        let ti = 0u64
+        while ti < 2u64 {
+            let target_v = ev[ti]
+            let first: Option<u64> = .None
+            for pair in by_v.view_of() {
+                if pair.0 == target_v {
+                    if first is .Some(f0) {
+                        gmo_union(mut parent, f0, pair.1)
+                    } else {
+                        first = .Some(pair.1)
+                    }
+                }
+            }
+            ti += 1u64
+        }
+        e += 1u64
+    }
+
+    let new_positions = geo.positions.clone()
+    let vert_src = Vec.with_capacity<u64>(nv)
+    let vj = 0u64
+    while vj < nv {
+        vert_src.push(vj)
+        vj += 1u64
+    }
+    let new_corner_verts = geo.corner_verts.clone()
+    let root_to_vert: Map<u64, i32> = Map.new<u64, i32>()
+    let v = 0u64
+    while v < nv {
+        let cs = vert_to_corners[v].view_of()
+        if cs.is_empty() {
+            v += 1u64
+            continue
+        }
+        root_to_vert.clear()
+        for c in cs {
+            let r = gmo_find(mut parent, c)
+            let assigned: i32 = match root_to_vert.lookup(r) {
+                .Some(id) => id
+                .None => {
+                    let id: i32 = if root_to_vert.is_empty() {
+                        v.to_i32()
+                    } else {
+                        let nid = new_positions.len().to_i32()
+                        new_positions.push(geo.positions[v])
+                        vert_src.push(v)
+                        nid
+                    }
+                    root_to_vert.insert(r, id)
+                    id
+                }
+            }
+            new_corner_verts[c] = assigned
+        }
+        v += 1u64
+    }
+
+    let new_edges = Vec.with_capacity<[i32; 2]>(ne)
+    let edge_src = Vec.with_capacity<u64>(ne)
+    let new_corner_edges = Vec.filled<i32>(nc, 0i32)
+    let unsplit_map = Vec.filled<i32>(ne, -1i32)
+    let f2 = 0u64
+    while f2 < nf {
+        let start = geo.face_offsets[f2].to_u64()
+        let end = geo.face_offsets[f2 + 1u64].to_u64()
+        let n = end - start
+        let i = 0u64
+        while i < n {
+            let c = start + i
+            let cn = start + (i + 1u64) % n
+            let oe = geo.corner_edges[c].to_u64()
+            let a = new_corner_verts[c]
+            let b = new_corner_verts[cn]
+            let sel_oe = if oe < selection.len() { selection[oe] } else { false }
+            if sel_oe {
+                let id = new_edges.len().to_i32()
+                new_edges.push([a, b])
+                edge_src.push(oe)
+                new_corner_edges[c] = id
+            } else if unsplit_map[oe] >= 0i32 {
+                new_corner_edges[c] = unsplit_map[oe]
+            } else {
+                let id = new_edges.len().to_i32()
+                new_edges.push([a, b])
+                edge_src.push(oe)
+                unsplit_map[oe] = id
+                new_corner_edges[c] = id
+            }
+            i += 1u64
+        }
+        f2 += 1u64
+    }
+    let e2 = 0u64
+    while e2 < ne {
+        if edge_to_corners[e2].is_empty() {
+            new_edges.push(geo.edges[e2])
+            edge_src.push(e2)
+        }
+        e2 += 1u64
+    }
+
+    let attrs = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Attr>(geo.attrs.len())
+    let ai = 0u64
+    while ai < geo.attrs.len() {
+        let domain = geo.attrs[ai].domain
+        if domain != ba_core.blend_bridge.mesh_nodes.Domain.Curve && domain != ba_core.blend_bridge.mesh_nodes.Domain.Instance {
+            let data: ba_core.blend_bridge.mesh_nodes.Data = if domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                gmo_gather(geo.attrs[ai].data, vert_src.view_of())
+            } else if domain == ba_core.blend_bridge.mesh_nodes.Domain.Edge {
+                gmo_gather(geo.attrs[ai].data, edge_src.view_of())
+            } else {
+                geo.attrs[ai].data.clone()
+            }
+            attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: geo.attrs[ai].name.clone()
+                domain: domain
+                data: data
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+            })
+        }
+        ai += 1u64
+    }
+    let weights: Vec<Vec<(u32, f32)>> = if geo.weights.is_empty() {
+        Vec.new<Vec<(u32, f32)>>()
+    } else {
+        let ws = Vec.with_capacity<Vec<(u32, f32)>>(vert_src.len())
+        let wi = 0u64
+        while wi < vert_src.len() {
+            ws.push(geo.weights[vert_src[wi]].clone())
+            wi += 1u64
+        }
+        ws
+    }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: new_positions
+        edges: new_edges
+        corner_verts: new_corner_verts
+        corner_edges: new_corner_edges
+        face_offsets: geo.face_offsets.clone()
+        attrs: attrs
+        groups: geo.groups.clone()
+        weights: weights
+        materials: geo.materials.clone()
+        complete: geo.complete
+        unmodeled: geo.unmodeled.clone()
+        active_uv: geo.active_uv.clone()
+        custom_normals: geo.custom_normals
+        ..gmo_empty_geo()
+    }
+    out.check()?
+    return .Ok(out)
+}
+
+/// `GeometryNodeDualMesh`.
+pub fn dual_mesh(geo: ba_core.blend_bridge.mesh_nodes.Geo, keep_boundaries: bool) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    let nf = geo.face_count()
+    let nv = geo.positions.len()
+    let ne = geo.edges.len()
+    if nf == 0u64 || nv == 0u64 {
+        return .Ok(gmo_empty_geo())
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(nf + if keep_boundaries { ne } else { 0u64 })
+    let f = 0u64
+    while f < nf {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let n = end - start
+        let sum = math.Vec3.ZERO
+        let c = start
+        while c < end {
+            let v = gmo_v3(geo.positions[geo.corner_verts[c].to_u64()])
+            sum = math.Vec3.add(sum, v)
+            c += 1u64
+        }
+        let d = n.to_f32()
+        let avg = math.Vec3.new(sum.x / d, sum.y / d, sum.z / d)
+        positions.push(gmo_a3(avg))
+        f += 1u64
+    }
+
+    let edge_faces = Vec.filled<Vec<u64>>(ne, Vec.new<u64>())
+    let vert_corners = Vec.filled<Vec<(u64, u64, u64)>>(nv, Vec.new<(u64, u64, u64)>())
+    let f2 = 0u64
+    while f2 < nf {
+        let start = geo.face_offsets[f2].to_u64()
+        let end = geo.face_offsets[f2 + 1u64].to_u64()
+        let n = end - start
+        let i = 0u64
+        while i < n {
+            let c = start + i
+            let cp = start + (i + n - 1u64) % n
+            let v = geo.corner_verts[c].to_u64()
+            let e_next = geo.corner_edges[c].to_u64()
+            let e_prev = geo.corner_edges[cp].to_u64()
+            edge_faces[e_next].push(f2)
+            vert_corners[v].push((f2, e_prev, e_next))
+            i += 1u64
+        }
+        f2 += 1u64
+    }
+
+    let boundary_edge_vert = Vec.filled<i32>(ne, -1i32)
+    let boundary_vert_id = Vec.filled<i32>(nv, -1i32)
+    if keep_boundaries {
+        let e = 0u64
+        while e < ne {
+            if edge_faces[e].len() == 1u64 {
+                let edge = geo.edges[e]
+                let a = gmo_v3(geo.positions[edge[0].to_u64()])
+                let b = gmo_v3(geo.positions[edge[1].to_u64()])
+                let mid = math.Vec3.add(a, b).scale(0.5f32)
+                boundary_edge_vert[e] = positions.len().to_i32()
+                positions.push(gmo_a3(mid))
+            }
+            e += 1u64
+        }
+    }
+
+    let corner_verts = Vec.new<i32>()
+    let face_offsets = Vec.with_capacity<i32>(1u64)
+    face_offsets.push(0i32)
+    let v = 0u64
+    while v < nv {
+        let fan = vert_corners[v].view_of()
+        if fan.is_empty() {
+            v += 1u64
+            continue
+        }
+        let is_non_manifold = false
+        for ft in fan {
+            if edge_faces[ft.1].len() > 2u64 || edge_faces[ft.2].len() > 2u64 {
+                is_non_manifold = true
+                break
+            }
+        }
+        if is_non_manifold {
+            v += 1u64
+            continue
+        }
+        let boundary_start: Option<u64> = .None
+        let fi = 0u64
+        while fi < fan.len() {
+            let ft = fan[fi]
+            if edge_faces[ft.2].len() == 1u64 {
+                boundary_start = .Some(fi)
+                break
+            }
+            fi += 1u64
+        }
+        if boundary_start is .Some(start_idx) {
+            if !keep_boundaries {
+                v += 1u64
+                continue
+            }
+            let ring = Vec.with_capacity<i32>(fan.len() + 3u64)
+            let first = fan[start_idx]
+            let f0 = first.0
+            let cur_ep = first.1
+            let first_en = first.2
+            ring.push(boundary_edge_vert[first_en])
+            ring.push(f0.to_i32())
+            let visited = 1u64
+            while edge_faces[cur_ep].len() == 2u64 && visited < fan.len() {
+                let found: Option<(u64, u64, u64)> = .None
+                for ft in fan {
+                    if ft.2 == cur_ep {
+                        found = .Some(ft)
+                        break
+                    }
+                }
+                let next: Option<(u64, u64, u64)> = found
+                if next is .Some(tup) {
+                    ring.push(tup.0.to_i32())
+                    cur_ep = tup.1
+                    visited += 1u64
+                } else {
+                    break
+                }
+            }
+            if edge_faces[cur_ep].len() == 1u64 {
+                ring.push(boundary_edge_vert[cur_ep])
+                if fan.len() == 1u64 {
+                    if boundary_vert_id[v] < 0i32 {
+                        boundary_vert_id[v] = positions.len().to_i32()
+                        positions.push(geo.positions[v])
+                    }
+                    ring.push(boundary_vert_id[v])
+                }
+            }
+            ring.dedup()
+            if ring.len() >= 3u64 && ring[0] != ring[ring.len() - 1u64] {
+                for x in ring.view_of() {
+                    corner_verts.push(x)
+                }
+                face_offsets.push(corner_verts.len().to_i32())
+            }
+        } else {
+            let ring = Vec.with_capacity<i32>(fan.len())
+            let first = fan[0]
+            let f0 = first.0
+            let cur_ep = first.1
+            ring.push(f0.to_i32())
+            while ring.len() < fan.len() {
+                let found: Option<(u64, u64, u64)> = .None
+                for ft in fan {
+                    if ft.2 == cur_ep {
+                        found = .Some(ft)
+                        break
+                    }
+                }
+                let next: Option<(u64, u64, u64)> = found
+                if next is .Some(tup) {
+                    if tup.0 == f0 {
+                        break
+                    }
+                    ring.push(tup.0.to_i32())
+                    cur_ep = tup.1
+                } else {
+                    break
+                }
+            }
+            if ring.len() >= 3u64 {
+                for x in ring.view_of() {
+                    corner_verts.push(x)
+                }
+                face_offsets.push(corner_verts.len().to_i32())
+            }
+        }
+        v += 1u64
+    }
+
+    if corner_verts.is_empty() {
+        return .Ok(gmo_empty_geo())
+    }
+    let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+    let (edges, corner_edges) = built
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        materials: geo.materials.clone()
+        complete: true
+        ..gmo_empty_geo()
+    }
+    out.check()?
+    return .Ok(out)
+}
+
+priv struct gmo_Island {
+    center: math.Vec3
+    scale: f32
+    axis: math.Vec3
+    count: u64
+    verts: Vec<u64>
+}
+
+priv fn gmo_scale_pt(p: math.Vec3, center: math.Vec3, s: f32, axis: math.Vec3, single_axis: bool) -> math.Vec3 {
+    let d = math.Vec3.sub(p, center)
+    if single_axis {
+        let a = math.Vec3.normalize_or_zero(axis)
+        let proj = math.Vec3.scale(a, math.Vec3.dot(d, a))
+        return math.Vec3.add(math.Vec3.add(center, math.Vec3.sub(d, proj)), math.Vec3.scale(proj, s))
+    }
+    return math.Vec3.add(center, math.Vec3.scale(d, s))
+}
+
+/// `GeometryNodeScaleElements` on `Domain::Face` or `Domain::Edge`.
+pub fn scale_elements(
+    mut geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    selection: [bool],
+    scales: [f32],
+    centers: [[f32; 3]],
+    single_axis: bool,
+    axes: [[f32; 3]],
+) -> Result<(), ba_core.Error> {
+    let nv = geo.positions.len()
+    if nv == 0u64 {
+        return .Ok(())
+    }
+    let parent = Vec.with_capacity<u64>(nv)
+    let pj = 0u64
+    while pj < nv {
+        parent.push(pj)
+        pj += 1u64
+    }
+    let elem_verts = Vec.new<(u64, Vec<u64>)>()
+    if domain == ba_core.blend_bridge.mesh_nodes.Domain.Face {
+        let f = 0u64
+        let nf = geo.face_count()
+        while f < nf {
+            let sel = if f < selection.len() { selection[f] } else { false }
+            if sel {
+                let start = geo.face_offsets[f].to_u64()
+                let end = geo.face_offsets[f + 1u64].to_u64()
+                let n = end - start
+                let vs = Vec.with_capacity<u64>(n)
+                let c = start
+                while c < end {
+                    vs.push(geo.corner_verts[c].to_u64())
+                    c += 1u64
+                }
+                let wi = 0u64
+                while wi + 1u64 < vs.len() {
+                    gmo_union(mut parent, vs[wi], vs[wi + 1u64])
+                    wi += 1u64
+                }
+                elem_verts.push((f, vs))
+            }
+            f += 1u64
+        }
+    } else if domain == ba_core.blend_bridge.mesh_nodes.Domain.Edge {
+        let e = 0u64
+        while e < geo.edges.len() {
+            let sel = if e < selection.len() { selection[e] } else { false }
+            if sel {
+                let edge = geo.edges[e]
+                let a = edge[0].to_u64()
+                let b = edge[1].to_u64()
+                gmo_union(mut parent, a, b)
+                elem_verts.push((e, [a, b].to_vec()))
+            }
+            e += 1u64
+        }
+    } else {
+        return .Err(ba_core.err("unsupported scale elements domain"))
+    }
+    if elem_verts.is_empty() {
+        return .Ok(())
+    }
+    let root_to_island = Vec.filled<i32>(nv, -1i32)
+    let islands = Vec.new<gmo_Island>()
+    let seen_vert = Vec.filled<bool>(nv, false)
+    let ei = 0u64
+    while ei < elem_verts.len() {
+        let root = gmo_find(mut parent, elem_verts[ei].1[0])
+        if root_to_island[root] < 0i32 {
+            let new_idx = islands.len().to_i32()
+            islands.push(gmo_Island {
+                center: math.Vec3.ZERO
+                scale: 0.0f32
+                axis: math.Vec3.ZERO
+                count: 0u64
+                verts: Vec.new<u64>()
+            })
+            root_to_island[root] = new_idx
+        }
+        let ii = root_to_island[root].to_u64()
+        islands[ii].center = math.Vec3.add(islands[ii].center, gmo_v3(centers[elem_verts[ei].0]))
+        islands[ii].scale = islands[ii].scale + scales[elem_verts[ei].0]
+        islands[ii].axis = math.Vec3.add(islands[ii].axis, gmo_v3(axes[elem_verts[ei].0]))
+        islands[ii].count = islands[ii].count + 1u64
+        for v in elem_verts[ei].1.view_of() {
+            if !seen_vert[v] {
+                seen_vert[v] = true
+                islands[ii].verts.push(v)
+            }
+        }
+        ei += 1u64
+    }
+    let ii = 0u64
+    while ii < islands.len() {
+        let inv = 1.0f32 / islands[ii].count.to_f32()
+        let c = math.Vec3.scale(islands[ii].center, inv)
+        let s = islands[ii].scale * inv
+        let a = math.Vec3.scale(islands[ii].axis, inv)
+        let vi = 0u64
+        while vi < islands[ii].verts.len() {
+            let v = islands[ii].verts[vi]
+            let p = gmo_v3(geo.positions[v])
+            geo.positions[v] = gmo_a3(gmo_scale_pt(p, c, s, a, single_axis))
+            vi += 1u64
+        }
+        ii += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn geo_to_manifold(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Result<Option<(ba_core.csg.Mesh, Vec<u64>)>, ba_core.Error> {
+    if geo.positions.is_empty() || geo.face_count() == 0u64 {
+        return .Ok(.None)
+    }
+    let tri_verts = Vec.with_capacity<[u32; 3]>(geo.face_count() * 2u64)
+    let face_ids = Vec.with_capacity<u64>(geo.face_count() * 2u64)
+    let face_tris = Vec.new<[u64; 3]>()
+    let f = 0u64
+    while f < geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let n = end - start
+        if n == 3u64 {
+            let a = geo.corner_verts[start].to_u32()
+            let b = geo.corner_verts[start + 1u64].to_u32()
+            let c = geo.corner_verts[start + 2u64].to_u32()
+            tri_verts.push([a, b, c])
+            face_ids.push(f)
+        } else {
+            ba_core.triangulate.triangles(n, { i => geo.positions[geo.corner_verts[start + i].to_u64()] }, mut face_tris)?
+            let ti = 0u64
+            while ti < face_tris.len() {
+                let t = face_tris[ti]
+                let a = geo.corner_verts[start + t[0]].to_u32()
+                let b = geo.corner_verts[start + t[1]].to_u32()
+                let c = geo.corner_verts[start + t[2]].to_u32()
+                tri_verts.push([a, b, c])
+                face_ids.push(f)
+                ti += 1u64
+            }
+        }
+        f += 1u64
+    }
+    if tri_verts.is_empty() {
+        return .Ok(.None)
+    }
+    let solid = ba_core.csg.Mesh.from_f32(geo.positions.view_of(), tri_verts.view_of())
+    ba_core.ensure(ba_core.csg.Mesh.is_closed_manifold(solid), "mesh boolean requires manifold input")?
+    return .Ok(.Some((solid, face_ids)))
+}
+
+priv fn gmo_bool_op(
+    mesh_a: ba_core.csg.Mesh,
+    ids_a: [u64],
+    mesh_b: ba_core.csg.Mesh,
+    ids_b: [u64],
+    op: ba_core.csg.BooleanOp,
+    label: str,
+) -> Result<(ba_core.csg.Mesh, Vec<u64>), ba_core.Error> {
+    let res = ba_core.csg.try_boolean_with_face_ids(mesh_a, ids_a, mesh_b, ids_b, op)
+    match res {
+        .Ok(value) => .Ok(value),
+        .Err(e) => .Err(ba_core.ctx(ba_core.from_csg(e), label)),
+    }
+}
+
+/// `GeometryNodeMeshBoolean`. `op`: 0 = INTERSECT, 1 = UNION, 2 = DIFFERENCE.
+pub fn mesh_boolean(
+    op: i32,
+    mesh1: Option<ba_core.blend_bridge.mesh_nodes.Geo>,
+    mesh2s: [ba_core.blend_bridge.mesh_nodes.Geo],
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    let result: Option<(ba_core.csg.Mesh, Vec<u64>)> = .None
+    if op == 0i32 {
+        let have = false
+        let acc_mesh = ba_core.csg.Mesh.new()
+        let acc_ids = Vec.new<u64>()
+        let gi = 0u64
+        while gi < mesh2s.len() {
+            let conv = geo_to_manifold(mesh2s[gi])?
+            match move conv {
+                .Some(pair) => {
+                    let (m_new, ids_new) = pair
+                    if !have {
+                        acc_mesh = m_new
+                        acc_ids = ids_new
+                        have = true
+                    } else {
+                        let op_res = gmo_bool_op(acc_mesh, acc_ids.view_of(), m_new, ids_new.view_of(), ba_core.csg.BooleanOp.Intersection, "boolean intersect failed")?
+                        let (rm, ri) = op_res
+                        acc_mesh = rm
+                        acc_ids = ri
+                    }
+                }
+                .None => {
+                    return .Ok(gmo_empty_geo())
+                }
+            }
+            gi += 1u64
+        }
+        if !have {
+            return .Ok(gmo_empty_geo())
+        }
+        result = .Some((acc_mesh, acc_ids))
+    } else if op == 1i32 {
+        let have = false
+        let acc_mesh = ba_core.csg.Mesh.new()
+        let acc_ids = Vec.new<u64>()
+        let gi = 0u64
+        while gi < mesh2s.len() {
+            let conv = geo_to_manifold(mesh2s[gi])?
+            match move conv {
+                .Some(pair) => {
+                    let (m_new, ids_new) = pair
+                    if !have {
+                        acc_mesh = m_new
+                        acc_ids = ids_new
+                        have = true
+                    } else {
+                        let op_res = gmo_bool_op(acc_mesh, acc_ids.view_of(), m_new, ids_new.view_of(), ba_core.csg.BooleanOp.Union, "boolean union failed")?
+                        let (rm, ri) = op_res
+                        acc_mesh = rm
+                        acc_ids = ri
+                    }
+                }
+                .None => {}
+            }
+            gi += 1u64
+        }
+        if have {
+            result = .Some((acc_mesh, acc_ids))
+        }
+    } else {
+        if mesh1 is .Some(m1_geo) {
+            let conv1 = geo_to_manifold(m1_geo)?
+            let pair1 = match move conv1 {
+                .Some(p) => p
+                .None => return .Ok(gmo_empty_geo())
+            }
+            let (acc_m, acc_i) = pair1
+            let gi = 0u64
+            while gi < mesh2s.len() {
+                let conv = geo_to_manifold(mesh2s[gi])?
+                match move conv {
+                    .Some(pair) => {
+                        let (m_new, ids_new) = pair
+                        let op_res = gmo_bool_op(acc_m, acc_i.view_of(), m_new, ids_new.view_of(), ba_core.csg.BooleanOp.Difference, "boolean difference failed")?
+                        let (rm, ri) = op_res
+                        acc_m = rm
+                        acc_i = ri
+                    }
+                    .None => {}
+                }
+                gi += 1u64
+            }
+            result = .Some((acc_m, acc_i))
+        } else {
+            return .Ok(gmo_empty_geo())
+        }
+    }
+    let pair_res = match move result {
+        .Some(p) => p
+        .None => return .Ok(gmo_empty_geo())
+    }
+    let (solid, _solid_ids) = pair_res
+    if solid.triangles.len() == 0u64 {
+        return .Ok(gmo_empty_geo())
+    }
+    let positions = ba_core.csg.Mesh.to_f32_positions(solid)
+    let corner_verts = Vec.with_capacity<i32>(solid.triangles.len() * 3u64)
+    let face_offsets = Vec.with_capacity<i32>(solid.triangles.len() + 1u64)
+    face_offsets.push(0i32)
+    let ti = 0u64
+    while ti < solid.triangles.len() {
+        let t = solid.triangles[ti]
+        if !(t[0] == t[1] || t[1] == t[2] || t[2] == t[0]) {
+            corner_verts.push(t[0].to_i32())
+            corner_verts.push(t[1].to_i32())
+            corner_verts.push(t[2].to_i32())
+            face_offsets.push(corner_verts.len().to_i32())
+        }
+        ti += 1u64
+    }
+    if corner_verts.is_empty() {
+        return .Ok(gmo_empty_geo())
+    }
+    let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+    let (edges, corner_edges) = built
+    let materials = Vec.new<u64>()
+    if mesh1 is .Some(g) {
+        materials = g.materials.clone()
+    } else if mesh2s.len() > 0u64 {
+        materials = mesh2s[0].materials.clone()
+    }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        materials: materials
+        complete: true
+        ..gmo_empty_geo()
+    }
+    out.check()?
+    return .Ok(out)
+}
+
+/// `GeometryNodeTriangulate`.
+pub fn triangulate_mesh(geo: ba_core.blend_bridge.mesh_nodes.Geo, selection: [bool]) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if geo.face_count() == 0u64 {
+        return .Ok(geo.clone())
+    }
+    let corner_verts = Vec.with_capacity<i32>(geo.corner_verts.len() * 2u64)
+    let face_offsets = Vec.with_capacity<i32>(1u64)
+    face_offsets.push(0i32)
+    let face_src = Vec.new<u64>()
+    let corner_src = Vec.new<u64>()
+    let tris = Vec.new<[u64; 3]>()
+    let f = 0u64
+    while f < geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let n = end - start
+        let selected = if f < selection.len() { selection[f] } else { true }
+        if n == 3u64 || !selected {
+            let c = start
+            while c < end {
+                corner_verts.push(geo.corner_verts[c])
+                corner_src.push(c)
+                c += 1u64
+            }
+            face_offsets.push(corner_verts.len().to_i32())
+            face_src.push(f)
+        } else {
+            ba_core.triangulate.triangles(n, { i => geo.positions[geo.corner_verts[start + i].to_u64()] }, mut tris)?
+            let ti = 0u64
+            while ti < tris.len() {
+                let t = tris[ti]
+                let ks = [t[0], t[1], t[2]]
+                let kk = 0u64
+                while kk < 3u64 {
+                    let ci = start + ks[kk]
+                    corner_verts.push(geo.corner_verts[ci])
+                    corner_src.push(ci)
+                    kk += 1u64
+                }
+                face_offsets.push(corner_verts.len().to_i32())
+                face_src.push(f)
+                ti += 1u64
+            }
+        }
+        f += 1u64
+    }
+    let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+    let (edges, corner_edges) = built
+    let attrs = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Attr>(geo.attrs.len())
+    let ai = 0u64
+    while ai < geo.attrs.len() {
+        let domain = geo.attrs[ai].domain
+        let keep = domain == ba_core.blend_bridge.mesh_nodes.Domain.Point || domain == ba_core.blend_bridge.mesh_nodes.Domain.Face || domain == ba_core.blend_bridge.mesh_nodes.Domain.Corner
+        if keep {
+            let data: ba_core.blend_bridge.mesh_nodes.Data = if domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                geo.attrs[ai].data.clone()
+            } else if domain == ba_core.blend_bridge.mesh_nodes.Domain.Face {
+                gmo_gather(geo.attrs[ai].data, face_src.view_of())
+            } else {
+                gmo_gather(geo.attrs[ai].data, corner_src.view_of())
+            }
+            attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: geo.attrs[ai].name.clone()
+                domain: domain
+                data: data
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+            })
+        }
+        ai += 1u64
+    }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: geo.positions.clone()
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        attrs: attrs
+        groups: geo.groups.clone()
+        weights: geo.weights.clone()
+        materials: geo.materials.clone()
+        complete: geo.complete
+        active_uv: geo.active_uv.clone()
+        custom_normals: geo.custom_normals
+        ..gmo_empty_geo()
+    }
+    out.check()?
+    return .Ok(out)
+}
+
+/// Extract a single element `idx` from `geo` on `domain` (used by For-Each Element Zone).
+pub fn extract_single_element(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    idx: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+        if geo.positions.is_empty() {
+            if geo.curves is .Some(curves) {
+                let p = curves.positions[idx]
+                let out = ba_core.blend_bridge.mesh_nodes.Geo {
+                    positions: [p].to_vec()
+                    cloud: true
+                    complete: true
+                    ..gmo_empty_geo()
+                }
+                return .Ok(out)
+            }
+        }
+        let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        let ai = 0u64
+        while ai < geo.attrs.len() {
+            if geo.attrs[ai].domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: geo.attrs[ai].name.clone()
+                    domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+                    data: gmo_gather(geo.attrs[ai].data, [idx])
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Single
+                })
+            }
+            ai += 1u64
+        }
+        let out = ba_core.blend_bridge.mesh_nodes.Geo {
+            positions: [geo.positions[idx]].to_vec()
+            cloud: geo.cloud
+            attrs: attrs
+            complete: geo.complete
+            ..gmo_empty_geo()
+        }
+        return .Ok(out)
+    }
+    if domain == ba_core.blend_bridge.mesh_nodes.Domain.Edge {
+        let edge = geo.edges[idx]
+        let a = edge[0]
+        let b = edge[1]
+        let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        let ai = 0u64
+        while ai < geo.attrs.len() {
+            let d = geo.attrs[ai].domain
+            if d == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: geo.attrs[ai].name.clone()
+                    domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+                    data: gmo_gather(geo.attrs[ai].data, [a.to_u64(), b.to_u64()])
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            } else if d == ba_core.blend_bridge.mesh_nodes.Domain.Edge {
+                attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: geo.attrs[ai].name.clone()
+                    domain: ba_core.blend_bridge.mesh_nodes.Domain.Edge
+                    data: gmo_gather(geo.attrs[ai].data, [idx])
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Single
+                })
+            }
+            ai += 1u64
+        }
+        let out = ba_core.blend_bridge.mesh_nodes.Geo {
+            positions: [geo.positions[a.to_u64()], geo.positions[b.to_u64()]].to_vec()
+            edges: [[0i32, 1i32]].to_vec()
+            attrs: attrs
+            complete: geo.complete
+            ..gmo_empty_geo()
+        }
+        return .Ok(out)
+    }
+    if domain == ba_core.blend_bridge.mesh_nodes.Domain.Face {
+        let start = geo.face_offsets[idx].to_u64()
+        let end = geo.face_offsets[idx + 1u64].to_u64()
+        let n = end - start
+        let v_src = Vec.with_capacity<u64>(n)
+        let e_src = Vec.with_capacity<u64>(n)
+        let c_src = Vec.with_capacity<u64>(n)
+        let c = start
+        while c < end {
+            v_src.push(geo.corner_verts[c].to_u64())
+            e_src.push(geo.corner_edges[c].to_u64())
+            c_src.push(c)
+            c += 1u64
+        }
+        let positions = Vec.with_capacity<[f32; 3]>(n)
+        let edges = Vec.with_capacity<[i32; 2]>(n)
+        let corner_verts = Vec.with_capacity<i32>(n)
+        let corner_edges = Vec.with_capacity<i32>(n)
+        let i = 0u64
+        while i < n {
+            positions.push(geo.positions[v_src[i]])
+            edges.push([i.to_i32(), ((i + 1u64) % n).to_i32()])
+            corner_verts.push(i.to_i32())
+            corner_edges.push(i.to_i32())
+            i += 1u64
+        }
+        let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        let ai = 0u64
+        while ai < geo.attrs.len() {
+            let d = geo.attrs[ai].domain
+            if d == ba_core.blend_bridge.mesh_nodes.Domain.Point || d == ba_core.blend_bridge.mesh_nodes.Domain.Edge || d == ba_core.blend_bridge.mesh_nodes.Domain.Face || d == ba_core.blend_bridge.mesh_nodes.Domain.Corner {
+                let data: ba_core.blend_bridge.mesh_nodes.Data = if d == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                    gmo_gather(geo.attrs[ai].data, v_src.view_of())
+                } else if d == ba_core.blend_bridge.mesh_nodes.Domain.Edge {
+                    gmo_gather(geo.attrs[ai].data, e_src.view_of())
+                } else if d == ba_core.blend_bridge.mesh_nodes.Domain.Face {
+                    gmo_gather(geo.attrs[ai].data, [idx])
+                } else {
+                    gmo_gather(geo.attrs[ai].data, c_src.view_of())
+                }
+                attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: geo.attrs[ai].name.clone()
+                    domain: d
+                    data: data
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            }
+            ai += 1u64
+        }
+        let out = ba_core.blend_bridge.mesh_nodes.Geo {
+            positions: positions
+            edges: edges
+            corner_verts: corner_verts
+            corner_edges: corner_edges
+            face_offsets: [0i32, n.to_i32()].to_vec()
+            attrs: attrs
+            materials: geo.materials.clone()
+            complete: geo.complete
+            custom_normals: geo.custom_normals
+            ..gmo_empty_geo()
+        }
+        return .Ok(out)
+    }
+    if domain == ba_core.blend_bridge.mesh_nodes.Domain.Corner {
+        let v = geo.corner_verts[idx].to_u64()
+        let out = ba_core.blend_bridge.mesh_nodes.Geo {
+            positions: [geo.positions[v]].to_vec()
+            complete: geo.complete
+            ..gmo_empty_geo()
+        }
+        return .Ok(out)
+    }
+    if domain == ba_core.blend_bridge.mesh_nodes.Domain.Curve {
+        if geo.curves is .Some(curves) {
+            let keep = Vec.filled<bool>(curves.curve_count(), false)
+            if idx < keep.len() {
+                keep[idx] = true
+            }
+            let extracted = curves.extract_curves(keep.view_of())
+            let out = ba_core.blend_bridge.mesh_nodes.Geo {
+                curves: .Some(extracted)
+                complete: true
+                ..gmo_empty_geo()
+            }
+            return .Ok(out)
+        }
+        return .Ok(gmo_empty_geo())
+    }
+    if geo.instances is .Some(inst) {
+        let attrs = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Attr>(inst.attrs.len())
+        let ai = 0u64
+        while ai < inst.attrs.len() {
+            attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: inst.attrs[ai].name.clone()
+                domain: inst.attrs[ai].domain
+                data: gmo_gather(inst.attrs[ai].data, [idx])
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Single
+            })
+            ai += 1u64
+        }
+        let out_inst = ba_core.blend_bridge.mesh_nodes.Instances {
+            references: inst.references.clone()
+            handles: [inst.handles[idx]].to_vec()
+            transforms: [inst.transforms[idx]].to_vec()
+            attrs: attrs
+        }
+        let out = ba_core.blend_bridge.mesh_nodes.Geo {
+            instances: .Some(out_inst)
+            complete: true
+            ..gmo_empty_geo()
+        }
+        return .Ok(out)
+    }
+    return .Ok(gmo_empty_geo())
+}
+
+/// `GeometryNodeDuplicateElements`.
+pub fn duplicate_elements(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    selection: [bool],
+    amounts: [i32],
+    dup_attr_name: str,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    let parts = Vec.new<ba_core.blend_bridge.mesh_nodes.Geo>()
+    let dup_indices = Vec.new<i32>()
+    let count = geo.domain_size(domain)
+    let i = 0u64
+    while i < count {
+        let sel = if i < selection.len() { selection[i] } else { false }
+        if sel {
+            let amt_raw = if i < amounts.len() { amounts[i] } else { 1i32 }
+            let amt = gmo_max_i32(amt_raw, 0i32).to_u64()
+            if amt > 0u64 {
+                let elem = extract_single_element(geo, domain, i)?
+                let d = 0u64
+                while d < amt {
+                    parts.push(elem.clone())
+                    dup_indices.push(d.to_i32())
+                    d += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if parts.is_empty() {
+        return .Ok(gmo_empty_geo())
+    }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo.join(parts.view_of(), mut budget)?
+    if domain == ba_core.blend_bridge.mesh_nodes.Domain.Curve {
+        let curves_opt = std.mem.replace(mut out.curves, Option<ba_core.blend_bridge.gn_curves.CurvesGeo>.None)
+        match move curves_opt {
+            .Some(c) => {
+                c.set_attr(dup_attr_name, ba_core.blend_bridge.mesh_nodes.Domain.Curve, ba_core.blend_bridge.mesh_nodes.Data.Int(dup_indices.clone()), ba_core.blend_bridge.mesh_nodes.Storage.Array)
+                out.curves = .Some(c)
+            }
+            .None => {}
+        }
+    } else if domain == ba_core.blend_bridge.mesh_nodes.Domain.Instance {
+        let inst_opt = std.mem.replace(mut out.instances, Option<ba_core.blend_bridge.mesh_nodes.Instances>.None)
+        match move inst_opt {
+            .Some(inst) => {
+                inst.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: dup_attr_name.clone()
+                    domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+                    data: ba_core.blend_bridge.mesh_nodes.Data.Int(dup_indices.clone())
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+                out.instances = .Some(inst)
+            }
+            .None => {}
+        }
+    } else if out.domain_size(domain) == dup_indices.len() {
+        out.set_attr(dup_attr_name, domain, ba_core.blend_bridge.mesh_nodes.Data.Int(dup_indices), ba_core.blend_bridge.mesh_nodes.Storage.Array)
+    }
+    return .Ok(out)
+}
+
+/// `GeometryNodeTranslateInstances`.
+pub fn translate_instances(
+    mut inst: ba_core.blend_bridge.mesh_nodes.Instances,
+    selection: [bool],
+    translations: [[f32; 3]],
+    local_space: [bool],
+) {
+    let i = 0u64
+    while i < inst.transforms.len() {
+        let sel = if i < selection.len() { selection[i] } else { true }
+        if sel {
+            let tr = math.Mat4.from_translation(gmo_v3(translations[i]))
+            let local = if i < local_space.len() { local_space[i] } else { true }
+            if local {
+                inst.transforms[i] = math.Mat4.mul(inst.transforms[i], tr)
+            } else {
+                inst.transforms[i] = math.Mat4.mul(tr, inst.transforms[i])
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// `GeometryNodeRotateInstances`.
+pub fn rotate_instances(
+    mut inst: ba_core.blend_bridge.mesh_nodes.Instances,
+    selection: [bool],
+    rotations: [math.Quat],
+    pivots: [[f32; 3]],
+    local_space: [bool],
+) {
+    let i = 0u64
+    while i < inst.transforms.len() {
+        let sel = if i < selection.len() { selection[i] } else { true }
+        if sel {
+            let rot = math.Mat4.from_quat(rotations[i])
+            let piv = gmo_v3(pivots[i])
+            let xform = math.Mat4.mul(math.Mat4.mul(math.Mat4.from_translation(piv), rot), math.Mat4.from_translation(math.Vec3.neg(piv)))
+            let local = if i < local_space.len() { local_space[i] } else { true }
+            if local {
+                inst.transforms[i] = math.Mat4.mul(inst.transforms[i], xform)
+            } else {
+                inst.transforms[i] = math.Mat4.mul(xform, inst.transforms[i])
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// `GeometryNodeScaleInstances`.
+pub fn scale_instances(
+    mut inst: ba_core.blend_bridge.mesh_nodes.Instances,
+    selection: [bool],
+    scales: [[f32; 3]],
+    centers: [[f32; 3]],
+    local_space: [bool],
+) {
+    let i = 0u64
+    while i < inst.transforms.len() {
+        let sel = if i < selection.len() { selection[i] } else { true }
+        if sel {
+            let sc = math.Mat4.from_scale(gmo_v3(scales[i]))
+            let ctr = gmo_v3(centers[i])
+            let xform = math.Mat4.mul(math.Mat4.mul(math.Mat4.from_translation(ctr), sc), math.Mat4.from_translation(math.Vec3.neg(ctr)))
+            let local = if i < local_space.len() { local_space[i] } else { true }
+            if local {
+                inst.transforms[i] = math.Mat4.mul(inst.transforms[i], xform)
+            } else {
+                inst.transforms[i] = math.Mat4.mul(xform, inst.transforms[i])
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// `GeometryNodeBoundBox`: returns `(box_geo, min, max)`.
+pub fn bound_box(geo: ba_core.blend_bridge.mesh_nodes.Geo, use_radius: bool) -> Result<(ba_core.blend_bridge.mesh_nodes.Geo, [f32; 3], [f32; 3]), ba_core.Error> {
+    let mn = math.Vec3.splat(std.f32.INFINITY)
+    let mx = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let radii_opt: Option<Vec<f32>> = .None
+    if use_radius {
+        let ai = 0u64
+        while ai < geo.attrs.len() {
+            if geo.attrs[ai].name == "radius" {
+                if geo.attrs[ai].data is .Float(_) && geo.attrs[ai].domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                    let d = geo.attrs[ai].data.clone()
+                    match move d {
+                        .Float(v) => radii_opt = .Some(v)
+                        _ => {}
+                    }
+                }
+                break
+            }
+            ai += 1u64
+        }
+    }
+    let radii = match move radii_opt {
+        .Some(rs) => rs
+        .None => Vec.new<f32>()
+    }
+    let i = 0u64
+    while i < geo.positions.len() {
+        let v = gmo_v3(geo.positions[i])
+        let r = if i < radii.len() {
+            std.f32.max(radii[i], 0.0f32)
+        } else {
+            0.0f32
+        }
+        mn = math.Vec3.min(mn, math.Vec3.sub(v, math.Vec3.splat(r)))
+        mx = math.Vec3.max(mx, math.Vec3.add(v, math.Vec3.splat(r)))
+        i += 1u64
+    }
+    if geo.curves is .Some(c) {
+        let ci = 0u64
+        while ci < c.positions.len() {
+            let v = gmo_v3(c.positions[ci])
+            let r = if use_radius { std.f32.max(c.radii[ci], 0.0f32) } else { 0.0f32 }
+            mn = math.Vec3.min(mn, math.Vec3.sub(v, math.Vec3.splat(r)))
+            mx = math.Vec3.max(mx, math.Vec3.add(v, math.Vec3.splat(r)))
+            ci += 1u64
+        }
+    }
+    if geo.volume is .Some(vol) {
+        let gi = 0u64
+        while gi < vol.grids.len() {
+            let wb = vol.grids[gi].1.world_bounds()
+            if wb is .Some(bounds) {
+                mn = math.Vec3.min(mn, bounds.0)
+                mx = math.Vec3.max(mx, bounds.1)
+            }
+            gi += 1u64
+        }
+    }
+    if !math.Vec3.is_finite(mn) {
+        return .Ok((gmo_empty_geo(), [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]))
+    }
+    let size = gmo_a3(math.Vec3.sub(mx, mn))
+    let center = math.Vec3.scale(math.Vec3.add(mn, mx), 0.5f32)
+    let cube = mesh_cube(size, 2i32, 2i32, 2i32, .None)?
+    let pi = 0u64
+    while pi < cube.positions.len() {
+        let p = cube.positions[pi]
+        p[0] = p[0] + center.x
+        p[1] = p[1] + center.y
+        p[2] = p[2] + center.z
+        cube.positions[pi] = p
+        pi += 1u64
+    }
+    return .Ok((cube, gmo_a3(mn), gmo_a3(mx)))
+}
+
+priv fn gmo_cube_get_v(
+    mut vmap: Map<(u64, u64, u64), i32>,
+    mut positions: Vec<[f32; 3]>,
+    ix: u64,
+    iy: u64,
+    iz: u64,
+    size: [f32; 3],
+    nx: u64,
+    ny: u64,
+    nz: u64,
+) -> i32 {
+    let key = (ix, iy, iz)
+    let existing = vmap.lookup(key)
+    if existing is .Some(v) {
+        return v
+    }
+    let hx = size[0] * 0.5f32
+    let hy = size[1] * 0.5f32
+    let hz = size[2] * 0.5f32
+    let x = -hx + size[0] * (ix.to_f32() / (nx - 1u64).to_f32())
+    let y = -hy + size[1] * (iy.to_f32() / (ny - 1u64).to_f32())
+    let z = -hz + size[2] * (iz.to_f32() / (nz - 1u64).to_f32())
+    let id = positions.len().to_i32()
+    positions.push([x, y, z])
+    vmap.insert(key, id)
+    return id
+}
+
+priv fn gmo_push_quad(mut corner_verts: Vec<i32>, mut face_offsets: Vec<i32>, q: [i32; 4]) {
+    let k = 0u64
+    while k < 4u64 {
+        corner_verts.push(q[k])
+        k += 1u64
+    }
+    face_offsets.push(corner_verts.len().to_i32())
+}
+
+/// `GeometryNodeMeshCube`.
+pub fn mesh_cube(
+    size: [f32; 3],
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    uv_name: Option<str>,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    let nx = gmo_max_i32(vx, 2i32).to_u64()
+    let ny = gmo_max_i32(vy, 2i32).to_u64()
+    let nz = gmo_max_i32(vz, 2i32).to_u64()
+    let hx = size[0] * 0.5f32
+    let hy = size[1] * 0.5f32
+    let hz = size[2] * 0.5f32
+    if nx == 2u64 && ny == 2u64 && nz == 2u64 {
+        // Exact Blender 5.3 `GeometryNodeMeshCube` vertex, edge, and face order.
+        let positions: Vec<[f32; 3]> = [
+            [-hx, -hy, -hz],
+            [hx, -hy, -hz],
+            [-hx, hy, -hz],
+            [hx, hy, -hz],
+            [-hx, -hy, hz],
+            [hx, -hy, hz],
+            [-hx, hy, hz],
+            [hx, hy, hz],
+        ].to_vec()
+        let edges: Vec<[i32; 2]> = [
+            [0i32, 1i32], [0i32, 2i32], [2i32, 3i32], [1i32, 3i32],
+            [0i32, 4i32], [1i32, 5i32], [4i32, 5i32], [4i32, 6i32],
+            [5i32, 7i32], [6i32, 7i32], [2i32, 6i32], [3i32, 7i32],
+        ].to_vec()
+        let quads: Vec<[i32; 4]> = [
+            [0i32, 2i32, 3i32, 1i32],
+            [0i32, 1i32, 5i32, 4i32],
+            [4i32, 5i32, 7i32, 6i32],
+            [2i32, 6i32, 7i32, 3i32],
+            [0i32, 4i32, 6i32, 2i32],
+            [1i32, 3i32, 7i32, 5i32],
+        ].to_vec()
+        let corner_verts = Vec.with_capacity<i32>(24u64)
+        let corner_edges = Vec.with_capacity<i32>(24u64)
+        let face_offsets = Vec.with_capacity<i32>(1u64)
+        face_offsets.push(0i32)
+        let uvs = Vec.with_capacity<[f32; 3]>(24u64)
+        let qi = 0u64
+        while qi < quads.len() {
+            let q = quads[qi]
+            let k = 0u64
+            while k < 4u64 {
+                corner_verts.push(q[k])
+                k += 1u64
+            }
+            let i = 0u64
+            while i < 4u64 {
+                let a = q[i]
+                let b = q[(i + 1u64) % 4u64]
+                let found: Option<i32> = .None
+                let eidx = 0u64
+                while eidx < edges.len() {
+                    let e = edges[eidx]
+                    if (e[0] == a && e[1] == b) || (e[0] == b && e[1] == a) {
+                        found = .Some(eidx.to_i32())
+                        break
+                    }
+                    eidx += 1u64
+                }
+                let ei: i32 = match found {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("mesh_cube edge lookup failed"))
+                }
+                corner_edges.push(ei)
+                i += 1u64
+            }
+            face_offsets.push(corner_verts.len().to_i32())
+            uvs.push([0.0f32, 0.0f32, 0.0f32])
+            uvs.push([1.0f32, 0.0f32, 0.0f32])
+            uvs.push([1.0f32, 1.0f32, 0.0f32])
+            uvs.push([0.0f32, 1.0f32, 0.0f32])
+            qi += 1u64
+        }
+        let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        if uv_name is .Some(name) {
+            attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: name.clone()
+                domain: ba_core.blend_bridge.mesh_nodes.Domain.Corner
+                data: ba_core.blend_bridge.mesh_nodes.Data.Vector(uvs)
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+            })
+        }
+        let out = ba_core.blend_bridge.mesh_nodes.Geo {
+            positions: positions
+            edges: edges
+            corner_verts: corner_verts
+            corner_edges: corner_edges
+            face_offsets: face_offsets
+            attrs: attrs
+            complete: true
+            ..gmo_empty_geo()
+        }
+        return .Ok(out)
+    }
+    let vmap: Map<(u64, u64, u64), i32> = Map.new<(u64, u64, u64), i32>()
+    let positions = Vec.new<[f32; 3]>()
+    let corner_verts = Vec.new<i32>()
+    let face_offsets = Vec.with_capacity<i32>(1u64)
+    face_offsets.push(0i32)
+    let iy = 0u64
+    while iy + 1u64 < ny {
+        let ix = 0u64
+        while ix + 1u64 < nx {
+            let a0 = gmo_cube_get_v(mut vmap, mut positions, ix, iy, 0u64, size, nx, ny, nz)
+            let a1 = gmo_cube_get_v(mut vmap, mut positions, ix, iy + 1u64, 0u64, size, nx, ny, nz)
+            let a2 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, iy + 1u64, 0u64, size, nx, ny, nz)
+            let a3 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, iy, 0u64, size, nx, ny, nz)
+            let q0: [i32; 4] = [a0, a1, a2, a3]
+            gmo_push_quad(mut corner_verts, mut face_offsets, q0)
+            let b0 = gmo_cube_get_v(mut vmap, mut positions, ix, iy, nz - 1u64, size, nx, ny, nz)
+            let b1 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, iy, nz - 1u64, size, nx, ny, nz)
+            let b2 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, iy + 1u64, nz - 1u64, size, nx, ny, nz)
+            let b3 = gmo_cube_get_v(mut vmap, mut positions, ix, iy + 1u64, nz - 1u64, size, nx, ny, nz)
+            let q1: [i32; 4] = [b0, b1, b2, b3]
+            gmo_push_quad(mut corner_verts, mut face_offsets, q1)
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    let iz = 0u64
+    while iz + 1u64 < nz {
+        let ix = 0u64
+        while ix + 1u64 < nx {
+            let a0 = gmo_cube_get_v(mut vmap, mut positions, ix, 0u64, iz, size, nx, ny, nz)
+            let a1 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, 0u64, iz, size, nx, ny, nz)
+            let a2 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, 0u64, iz + 1u64, size, nx, ny, nz)
+            let a3 = gmo_cube_get_v(mut vmap, mut positions, ix, 0u64, iz + 1u64, size, nx, ny, nz)
+            let q0: [i32; 4] = [a0, a1, a2, a3]
+            gmo_push_quad(mut corner_verts, mut face_offsets, q0)
+            let b0 = gmo_cube_get_v(mut vmap, mut positions, ix, ny - 1u64, iz, size, nx, ny, nz)
+            let b1 = gmo_cube_get_v(mut vmap, mut positions, ix, ny - 1u64, iz + 1u64, size, nx, ny, nz)
+            let b2 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, ny - 1u64, iz + 1u64, size, nx, ny, nz)
+            let b3 = gmo_cube_get_v(mut vmap, mut positions, ix + 1u64, ny - 1u64, iz, size, nx, ny, nz)
+            let q1: [i32; 4] = [b0, b1, b2, b3]
+            gmo_push_quad(mut corner_verts, mut face_offsets, q1)
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    let iz2 = 0u64
+    while iz2 + 1u64 < nz {
+        let iy2 = 0u64
+        while iy2 + 1u64 < ny {
+            let a0 = gmo_cube_get_v(mut vmap, mut positions, 0u64, iy2, iz2, size, nx, ny, nz)
+            let a1 = gmo_cube_get_v(mut vmap, mut positions, 0u64, iy2, iz2 + 1u64, size, nx, ny, nz)
+            let a2 = gmo_cube_get_v(mut vmap, mut positions, 0u64, iy2 + 1u64, iz2 + 1u64, size, nx, ny, nz)
+            let a3 = gmo_cube_get_v(mut vmap, mut positions, 0u64, iy2 + 1u64, iz2, size, nx, ny, nz)
+            let q0: [i32; 4] = [a0, a1, a2, a3]
+            gmo_push_quad(mut corner_verts, mut face_offsets, q0)
+            let b0 = gmo_cube_get_v(mut vmap, mut positions, nx - 1u64, iy2, iz2, size, nx, ny, nz)
+            let b1 = gmo_cube_get_v(mut vmap, mut positions, nx - 1u64, iy2 + 1u64, iz2, size, nx, ny, nz)
+            let b2 = gmo_cube_get_v(mut vmap, mut positions, nx - 1u64, iy2 + 1u64, iz2 + 1u64, size, nx, ny, nz)
+            let b3 = gmo_cube_get_v(mut vmap, mut positions, nx - 1u64, iy2, iz2 + 1u64, size, nx, ny, nz)
+            let q1: [i32; 4] = [b0, b1, b2, b3]
+            gmo_push_quad(mut corner_verts, mut face_offsets, q1)
+            iy2 += 1u64
+        }
+        iz2 += 1u64
+    }
+    let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+    let (edges, corner_edges) = built
+    let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    if uv_name is .Some(name) {
+        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: name.clone()
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Corner
+            data: ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(corner_verts.len(), [0.0f32, 0.0f32, 0.0f32]))
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+        })
+    }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        attrs: attrs
+        complete: true
+        ..gmo_empty_geo()
+    }
+    return .Ok(out)
+}
+
+/// `GeometryNodeMeshGrid`.
+pub fn mesh_grid(
+    size_x: f32,
+    size_y: f32,
+    vx: i32,
+    vy: i32,
+    uv_name: Option<str>,
+) -> ba_core.blend_bridge.mesh_nodes.Geo {
+    let nx = gmo_max_i32(vx, 1i32).to_u64()
+    let ny = gmo_max_i32(vy, 1i32).to_u64()
+    let positions = Vec.with_capacity<[f32; 3]>(nx * ny)
+    let ix = 0u64
+    while ix < nx {
+        let x = if nx == 1u64 {
+            0.0f32
+        } else {
+            -0.5f32 * size_x + size_x * (ix.to_f32() / (nx - 1u64).to_f32())
+        }
+        let iy = 0u64
+        while iy < ny {
+            let y = if ny == 1u64 {
+                0.0f32
+            } else {
+                -0.5f32 * size_y + size_y * (iy.to_f32() / (ny - 1u64).to_f32())
+            }
+            positions.push([x, y, 0.0f32])
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+    let corner_verts = Vec.new<i32>()
+    let face_offsets = Vec.with_capacity<i32>(1u64)
+    face_offsets.push(0i32)
+    let uvs = Vec.new<[f32; 3]>()
+    if nx >= 2u64 && ny >= 2u64 {
+        let ix2 = 0u64
+        while ix2 + 1u64 < nx {
+            let iy2 = 0u64
+            while iy2 + 1u64 < ny {
+                let v00 = (ix2 * ny + iy2).to_i32()
+                let v10 = ((ix2 + 1u64) * ny + iy2).to_i32()
+                let v11 = ((ix2 + 1u64) * ny + iy2 + 1u64).to_i32()
+                let v01 = (ix2 * ny + iy2 + 1u64).to_i32()
+                corner_verts.push(v00)
+                corner_verts.push(v10)
+                corner_verts.push(v11)
+                corner_verts.push(v01)
+                face_offsets.push(corner_verts.len().to_i32())
+                if uv_name is .Some(_) {
+                    let u0 = ix2.to_f32() / (nx - 1u64).to_f32()
+                    let u1 = (ix2 + 1u64).to_f32() / (nx - 1u64).to_f32()
+                    let v0 = iy2.to_f32() / (ny - 1u64).to_f32()
+                    let v1 = (iy2 + 1u64).to_f32() / (ny - 1u64).to_f32()
+                    uvs.push([u0, v0, 0.0f32])
+                    uvs.push([u1, v0, 0.0f32])
+                    uvs.push([u1, v1, 0.0f32])
+                    uvs.push([u0, v1, 0.0f32])
+                }
+                iy2 += 1u64
+            }
+            ix2 += 1u64
+        }
+    }
+    let edges = Vec.new<[i32; 2]>()
+    let corner_edges = Vec.new<i32>()
+    if corner_verts.is_empty() {
+        if positions.len() > 0u64 {
+            let i = 0u64
+            while i + 1u64 < positions.len() {
+                edges.push([i.to_i32(), i.to_i32() + 1i32])
+                i += 1u64
+            }
+        }
+    } else {
+        let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+        let (b_edges, b_corner_edges) = built
+        edges = b_edges
+        corner_edges = b_corner_edges
+    }
+    let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    if uv_name is .Some(name) {
+        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: name.clone()
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Corner
+            data: ba_core.blend_bridge.mesh_nodes.Data.Vector(uvs)
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+        })
+    }
+    let no_faces = corner_verts.is_empty()
+    let out_face_offsets: Vec<i32> = if no_faces { Vec.new<i32>() } else { face_offsets }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: out_face_offsets
+        attrs: attrs
+        complete: true
+        ..gmo_empty_geo()
+    }
+    return out
+}
+
+/// `GeometryNodeMeshLine`. `mode`: 0 = END_POINTS, 1 = OFFSET. `count_mode`: 0 = TOTAL, 1 = RESOLUTION.
+pub fn mesh_line(
+    mode: i64,
+    count_mode: i64,
+    count: i32,
+    resolution: f32,
+    start: [f32; 3],
+    offset: [f32; 3],
+) -> ba_core.blend_bridge.mesh_nodes.Geo {
+    let s = gmo_v3(start)
+    let o = gmo_v3(offset)
+    let n: u64 = 0u64
+    let step: math.Vec3 = math.Vec3.ZERO
+    if mode == 1i64 {
+        n = gmo_max_i32(count, 1i32).to_u64()
+        step = o
+    } else if count_mode == 1i64 {
+        let len = math.Vec3.length(math.Vec3.sub(o, s))
+        let r = std.f32.max(resolution, 1.0e-5f32)
+        let segs_f = std.f32.max(std.f32.floor(len / r), 1.0f32)
+        let segs = segs_f.to_u64()
+        n = segs + 1u64
+        step = math.Vec3.div(math.Vec3.sub(o, s), math.Vec3.splat(segs.to_f32()))
+    } else {
+        n = gmo_max_i32(count, 1i32).to_u64()
+        if n > 1u64 {
+            step = math.Vec3.div(math.Vec3.sub(o, s), math.Vec3.splat((n - 1u64).to_f32()))
+        } else {
+            step = math.Vec3.ZERO
+        }
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(n)
+    let i = 0u64
+    while i < n {
+        positions.push(gmo_a3(math.Vec3.add(s, math.Vec3.scale(step, i.to_f32()))))
+        i += 1u64
+    }
+    let edges = Vec.with_capacity<[i32; 2]>(if n > 0u64 { n - 1u64 } else { 0u64 })
+    if n > 0u64 {
+        let ei = 0u64
+        while ei + 1u64 < n {
+            edges.push([ei.to_i32(), ei.to_i32() + 1i32])
+            ei += 1u64
+        }
+    }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        complete: true
+        ..gmo_empty_geo()
+    }
+    return out
+}
+
+/// `GeometryNodeMeshCircle`. `fill_type`: 0 = NONE, 1 = NGON, 2 = TRIANGLE_FAN.
+pub fn mesh_circle(vertices: i32, radius: f32, fill_type: i64) -> ba_core.blend_bridge.mesh_nodes.Geo {
+    let n = gmo_max_i32(vertices, 3i32).to_u64()
+    let positions = Vec.with_capacity<[f32; 3]>(n)
+    let i = 0u64
+    while i < n {
+        let a = (i.to_f32() / n.to_f32()) * std.f32.TAU
+        positions.push([std.f32.cos(a) * radius, std.f32.sin(a) * radius, 0.0f32])
+        i += 1u64
+    }
+    match fill_type {
+        1i64 => {
+            let corner_verts = Vec.with_capacity<i32>(n)
+            let ci = 0u64
+            while ci < n {
+                corner_verts.push(ci.to_i32())
+                ci += 1u64
+            }
+            let face_offsets = [0i32, n.to_i32()].to_vec()
+            let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+            let (edges, corner_edges) = built
+            let out = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: positions
+                edges: edges
+                corner_verts: corner_verts
+                corner_edges: corner_edges
+                face_offsets: face_offsets
+                complete: true
+                ..gmo_empty_geo()
+            }
+            return out
+        }
+        2i64 => {
+            let center = positions.len().to_i32()
+            positions.push([0.0f32, 0.0f32, 0.0f32])
+            let corner_verts = Vec.with_capacity<i32>(n * 3u64)
+            let face_offsets = Vec.with_capacity<i32>(n + 1u64)
+            face_offsets.push(0i32)
+            let ci = 0u64
+            while ci < n {
+                corner_verts.push(ci.to_i32())
+                corner_verts.push(((ci + 1u64) % n).to_i32())
+                corner_verts.push(center)
+                face_offsets.push(corner_verts.len().to_i32())
+                ci += 1u64
+            }
+            let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+            let (edges, corner_edges) = built
+            let out = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: positions
+                edges: edges
+                corner_verts: corner_verts
+                corner_edges: corner_edges
+                face_offsets: face_offsets
+                complete: true
+                ..gmo_empty_geo()
+            }
+            return out
+        }
+        _ => {
+            let edges = Vec.with_capacity<[i32; 2]>(n)
+            let ei = 0u64
+            while ei < n {
+                edges.push([ei.to_i32(), ((ei + 1u64) % n).to_i32()])
+                ei += 1u64
+            }
+            let out = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: positions
+                edges: edges
+                complete: true
+                ..gmo_empty_geo()
+            }
+            return out
+        }
+    }
+}
+
+/// `GeometryNodeMeshCone` / `GeometryNodeMeshCylinder`.
+pub fn mesh_cone(
+    vertices: i32,
+    side_segments: i32,
+    radius_top: f32,
+    radius_bottom: f32,
+    depth: f32,
+    fill_type: i64,
+    anon_prefix: Option<str>,
+) -> ba_core.blend_bridge.mesh_nodes.Geo {
+    let n = gmo_max_i32(vertices, 3i32).to_u64()
+    let segs = gmo_max_i32(side_segments, 1i32).to_u64()
+    let hz = depth * 0.5f32
+    let positions = Vec.new<[f32; 3]>()
+    let corner_verts = Vec.new<i32>()
+    let face_offsets = Vec.with_capacity<i32>(1u64)
+    face_offsets.push(0i32)
+    let top_sel = Vec.new<bool>()
+    let side_sel = Vec.new<bool>()
+    let bot_sel = Vec.new<bool>()
+
+    let top_apex = std.f32.abs(radius_top) <= 1.0e-8f32
+    let bot_apex = std.f32.abs(radius_bottom) <= 1.0e-8f32
+    let ring_start = Vec.with_capacity<(i32, bool)>(segs + 1u64)
+    let s = 0u64
+    while s <= segs {
+        let t = s.to_f32() / segs.to_f32()
+        let z = -hz + depth * t
+        let r = radius_bottom + (radius_top - radius_bottom) * t
+        let is_apex = (s == 0u64 && bot_apex) || (s == segs && top_apex)
+        ring_start.push((positions.len().to_i32(), is_apex))
+        if is_apex {
+            positions.push([0.0f32, 0.0f32, z])
+        } else {
+            let i = 0u64
+            while i < n {
+                let a = (i.to_f32() / n.to_f32()) * std.f32.TAU
+                positions.push([std.f32.cos(a) * r, std.f32.sin(a) * r, z])
+                i += 1u64
+            }
+        }
+        s += 1u64
+    }
+    let s2 = 0u64
+    while s2 < segs {
+        let r0 = ring_start[s2]
+        let r1 = ring_start[s2 + 1u64]
+        let b0 = r0.0
+        let a0 = r0.1
+        let b1 = r1.0
+        let a1 = r1.1
+        if !(a0 && a1) {
+            let i = 0u64
+            while i < n {
+                let inx = (i + 1u64) % n
+                if a0 {
+                    corner_verts.push(b0)
+                    corner_verts.push(b1 + inx.to_i32())
+                    corner_verts.push(b1 + i.to_i32())
+                } else if a1 {
+                    corner_verts.push(b0 + i.to_i32())
+                    corner_verts.push(b0 + inx.to_i32())
+                    corner_verts.push(b1)
+                } else {
+                    corner_verts.push(b0 + i.to_i32())
+                    corner_verts.push(b0 + inx.to_i32())
+                    corner_verts.push(b1 + inx.to_i32())
+                    corner_verts.push(b1 + i.to_i32())
+                }
+                face_offsets.push(corner_verts.len().to_i32())
+                top_sel.push(false)
+                side_sel.push(true)
+                bot_sel.push(false)
+                i += 1u64
+            }
+        }
+        s2 += 1u64
+    }
+    if fill_type != 0i64 {
+        if !bot_apex {
+            let b0 = ring_start[0].0
+            if fill_type == 2i64 {
+                let c = positions.len().to_i32()
+                positions.push([0.0f32, 0.0f32, -hz])
+                let i = 0u64
+                while i < n {
+                    corner_verts.push(b0 + ((i + 1u64) % n).to_i32())
+                    corner_verts.push(b0 + i.to_i32())
+                    corner_verts.push(c)
+                    face_offsets.push(corner_verts.len().to_i32())
+                    top_sel.push(false)
+                    side_sel.push(false)
+                    bot_sel.push(true)
+                    i += 1u64
+                }
+            } else {
+                let i = n
+                while i > 0u64 {
+                    i -= 1u64
+                    corner_verts.push(b0 + i.to_i32())
+                }
+                face_offsets.push(corner_verts.len().to_i32())
+                top_sel.push(false)
+                side_sel.push(false)
+                bot_sel.push(true)
+            }
+        }
+        if !top_apex {
+            let b1 = ring_start[segs].0
+            if fill_type == 2i64 {
+                let c = positions.len().to_i32()
+                positions.push([0.0f32, 0.0f32, hz])
+                let i = 0u64
+                while i < n {
+                    corner_verts.push(b1 + i.to_i32())
+                    corner_verts.push(b1 + ((i + 1u64) % n).to_i32())
+                    corner_verts.push(c)
+                    face_offsets.push(corner_verts.len().to_i32())
+                    top_sel.push(true)
+                    side_sel.push(false)
+                    bot_sel.push(false)
+                    i += 1u64
+                }
+            } else {
+                let i = 0u64
+                while i < n {
+                    corner_verts.push(b1 + i.to_i32())
+                    i += 1u64
+                }
+                face_offsets.push(corner_verts.len().to_i32())
+                top_sel.push(true)
+                side_sel.push(false)
+                bot_sel.push(false)
+            }
+        }
+    }
+    let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+    let (edges, corner_edges) = built
+    let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    if anon_prefix is .Some(prefix) {
+        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: "${prefix}Top"
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Face
+            data: ba_core.blend_bridge.mesh_nodes.Data.Bool(top_sel)
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+        })
+        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: "${prefix}Side"
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Face
+            data: ba_core.blend_bridge.mesh_nodes.Data.Bool(side_sel)
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+        })
+        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: "${prefix}Bottom"
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Face
+            data: ba_core.blend_bridge.mesh_nodes.Data.Bool(bot_sel)
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+        })
+    }
+    let no_corners = corner_verts.is_empty()
+    let out_face_offsets: Vec<i32> = if no_corners { Vec.new<i32>() } else { face_offsets }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: out_face_offsets
+        attrs: attrs
+        complete: true
+        ..gmo_empty_geo()
+    }
+    return out
+}
+
+@overflow(wrap)
+priv fn gmo_ico_mid(
+    mut mid_cache: Map<u64, i32>,
+    mut verts: Vec<math.Vec3>,
+    a: i32,
+    b: i32,
+) -> i32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = (lo.to_u32().to_u64() << 32u64) | hi.to_u32().to_u64()
+    let existing = mid_cache.lookup(key)
+    if existing is .Some(v) {
+        return v
+    }
+    let m = math.Vec3.normalize_or_zero(math.Vec3.add(verts[a.to_u64()], verts[b.to_u64()]))
+    let id = verts.len().to_i32()
+    verts.push(m)
+    mid_cache.insert(key, id)
+    return id
+}
+
+/// `GeometryNodeMeshIcoSphere`.
+pub fn mesh_ico_sphere(radius: f32, subdivisions: i32) -> ba_core.blend_bridge.mesh_nodes.Geo {
+    let phi = (1.0f32 + std.f32.sqrt(5.0f32)) * 0.5f32
+    let raw: Vec<[f32; 3]> = [
+        [-1.0f32, phi, 0.0f32], [1.0f32, phi, 0.0f32], [-1.0f32, -phi, 0.0f32], [1.0f32, -phi, 0.0f32],
+        [0.0f32, -1.0f32, phi], [0.0f32, 1.0f32, phi], [0.0f32, -1.0f32, -phi], [0.0f32, 1.0f32, -phi],
+        [phi, 0.0f32, -1.0f32], [phi, 0.0f32, 1.0f32], [-phi, 0.0f32, -1.0f32], [-phi, 0.0f32, 1.0f32],
+    ].to_vec()
+    let verts = Vec.with_capacity<math.Vec3>(12u64)
+    for p in raw.view_of() {
+        verts.push(math.Vec3.normalize_or_zero(gmo_v3(p)))
+    }
+    let tris: Vec<[i32; 3]> = [
+        [0i32, 11i32, 5i32], [0i32, 5i32, 1i32], [0i32, 1i32, 7i32], [0i32, 7i32, 10i32], [0i32, 10i32, 11i32],
+        [1i32, 5i32, 9i32], [5i32, 11i32, 4i32], [11i32, 10i32, 2i32], [10i32, 7i32, 6i32], [7i32, 1i32, 8i32],
+        [3i32, 9i32, 4i32], [3i32, 4i32, 2i32], [3i32, 2i32, 6i32], [3i32, 6i32, 8i32], [3i32, 8i32, 9i32],
+        [4i32, 9i32, 5i32], [2i32, 4i32, 11i32], [6i32, 2i32, 10i32], [8i32, 6i32, 7i32], [9i32, 8i32, 1i32],
+    ].to_vec()
+    let subs = if subdivisions <= 1i32 { 0u64 } else { (subdivisions - 1i32).to_u64() }
+    let level = 0u64
+    while level < subs {
+        let mid_cache: Map<u64, i32> = Map.new<u64, i32>()
+        let next = Vec.with_capacity<[i32; 3]>(tris.len() * 4u64)
+        let ti = 0u64
+        while ti < tris.len() {
+            let tri = tris[ti]
+            let a = tri[0]
+            let b = tri[1]
+            let c = tri[2]
+            let ab = gmo_ico_mid(mut mid_cache, mut verts, a, b)
+            let bc = gmo_ico_mid(mut mid_cache, mut verts, b, c)
+            let ca = gmo_ico_mid(mut mid_cache, mut verts, c, a)
+            next.push([a, ab, ca])
+            next.push([b, bc, ab])
+            next.push([c, ca, bc])
+            next.push([ab, bc, ca])
+            ti += 1u64
+        }
+        tris = next
+        level += 1u64
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(verts.len())
+    let vi = 0u64
+    while vi < verts.len() {
+        positions.push(gmo_a3(math.Vec3.scale(verts[vi], radius)))
+        vi += 1u64
+    }
+    let corner_verts = Vec.with_capacity<i32>(tris.len() * 3u64)
+    let face_offsets = Vec.with_capacity<i32>(tris.len() + 1u64)
+    face_offsets.push(0i32)
+    let ti = 0u64
+    while ti < tris.len() {
+        let t = tris[ti]
+        corner_verts.push(t[0])
+        corner_verts.push(t[1])
+        corner_verts.push(t[2])
+        face_offsets.push(corner_verts.len().to_i32())
+        ti += 1u64
+    }
+    let built = ba_core.blend_bridge.gn_volume.build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+    let (edges, corner_edges) = built
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        complete: true
+        ..gmo_empty_geo()
+    }
+    return out
+}
+
+/// `GeometryNodeInputMeshEdgeAngle`: `(unsigned, signed)` per edge.
+pub fn mesh_edge_angles(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> (Vec<f32>, Vec<f32>) {
+    let ne = geo.edges.len()
+    let ef = Vec.filled<[i32; 2]>(ne, [-1i32, -1i32])
+    let ec = Vec.filled<u8>(ne, 0u8)
+    let f = 0u64
+    while f < geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let c = start
+        while c < end {
+            let e = geo.corner_edges[c].to_u64()
+            if ec[e] < 2u8 {
+                let pair = ef[e]
+                let slot = ec[e].to_u64()
+                pair[slot] = f.to_i32()
+                ef[e] = pair
+            }
+            ec[e] = std.u8.saturating_add(ec[e], 1u8)
+            c += 1u64
+        }
+        f += 1u64
+    }
+    let fnrms = geo.face_normals()
+    let unsigned = Vec.filled<f32>(ne, 0.0f32)
+    let signed = Vec.filled<f32>(ne, 0.0f32)
+    let e2 = 0u64
+    while e2 < ne {
+        if ec[e2] == 2u8 {
+            let f0 = ef[e2][0].to_u64()
+            let f1 = ef[e2][1].to_u64()
+            let n0 = gmo_v3(fnrms[f0])
+            let n1 = gmo_v3(fnrms[f1])
+            let ang = std.f32.acos(std.f32.clamp(math.Vec3.dot(n0, n1), -1.0f32, 1.0f32))
+            unsigned[e2] = ang
+            let edge = geo.edges[e2]
+            let va = edge[0].to_u64()
+            let vb = edge[1].to_u64()
+            let edge_vec = math.Vec3.sub(gmo_v3(geo.positions[vb]), gmo_v3(geo.positions[va]))
+            let s = if math.Vec3.dot(math.Vec3.cross(n0, n1), edge_vec) < 0.0f32 {
+                -ang
+            } else {
+                ang
+            }
+            signed[e2] = s
+        }
+        e2 += 1u64
+    }
+    return (unsigned, signed)
+}
+
+/// `GeometryNodeInputMeshFaceArea`.
+pub fn mesh_face_areas(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(geo.face_count())
+    let f = 0u64
+    while f < geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let n = end - start
+        if n < 3u64 {
+            out.push(0.0f32)
+        } else {
+            let p0 = gmo_v3(geo.positions[geo.corner_verts[start].to_u64()])
+            let sum = math.Vec3.ZERO
+            let c = start + 1u64
+            while c + 1u64 < end {
+                let p1 = gmo_v3(geo.positions[geo.corner_verts[c].to_u64()])
+                let p2 = gmo_v3(geo.positions[geo.corner_verts[c + 1u64].to_u64()])
+                sum = math.Vec3.add(sum, math.Vec3.cross(math.Vec3.sub(p1, p0), math.Vec3.sub(p2, p0)))
+                c += 1u64
+            }
+            out.push(0.5f32 * math.Vec3.length(sum))
+        }
+        f += 1u64
+    }
+    return out
+}
+
+/// `GeometryNodeInputMeshIsland`: `(island_index_per_vert, island_count)`.
+pub fn mesh_islands(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> (Vec<i32>, i32) {
+    let nv = geo.positions.len()
+    if nv == 0u64 {
+        return (Vec.new<i32>(), 0i32)
+    }
+    let parent = Vec.with_capacity<u64>(nv)
+    let pi = 0u64
+    while pi < nv {
+        parent.push(pi)
+        pi += 1u64
+    }
+    let e = 0u64
+    while e < geo.edges.len() {
+        let edge = geo.edges[e]
+        let a = edge[0].to_u64()
+        let b = edge[1].to_u64()
+        let ra = gmo_find(mut parent, a)
+        let rb = gmo_find(mut parent, b)
+        if ra != rb {
+            parent[rb] = ra
+        }
+        e += 1u64
+    }
+    let remap = Vec.filled<i32>(nv, -1i32)
+    let out = Vec.filled<i32>(nv, 0i32)
+    let count = 0i32
+    let v = 0u64
+    while v < nv {
+        let r = gmo_find(mut parent, v)
+        if remap[r] < 0i32 {
+            remap[r] = count
+            count += 1i32
+        }
+        out[v] = remap[r]
+        v += 1u64
+    }
+    return (out, count)
+}
+
+/// Simple wildcard matcher (`*` and `?`) for `GeometryNodeRemoveAttribute`.
+pub fn wildcard_match(pattern: str, text: str) -> bool {
+    let p = Vec.new<u32>()
+    for c in std.text.chars(pattern) {
+        let u: u32 = c
+        p.push(u)
+    }
+    let t = Vec.new<u32>()
+    for c in std.text.chars(text) {
+        let u: u32 = c
+        t.push(u)
+    }
+    let pi = 0u64
+    let ti = 0u64
+    let star: Option<u64> = .None
+    let star_t = 0u64
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == 63u32 || p[pi] == t[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < p.len() && p[pi] == 42u32 {
+            star = .Some(pi)
+            star_t = ti
+            pi += 1u64
+        } else if star is .Some(sp) {
+            pi = sp + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == 42u32 {
+        pi += 1u64
+    }
+    return pi == p.len()
+}
+
+/// Helper to wrap a `CurvesGeo` into a `Geo`.
+pub fn geo_from_curves(curves: ba_core.blend_bridge.gn_curves.CurvesGeo) -> ba_core.blend_bridge.mesh_nodes.Geo {
+    if curves.is_empty() {
+        return gmo_empty_geo()
+    }
+    let out = ba_core.blend_bridge.mesh_nodes.Geo {
+        curves: .Some(curves.clone())
+        complete: true
+        ..gmo_empty_geo()
+    }
+    return out
+}

@@ -1,0 +1,731 @@
+namespace ba_edit
+
+// Real and complex FFTs matching realfft/rustfft unnormalized conventions.
+// Power-of-two lengths use radix-2 Cooley-Tukey with precomputed bit-reversal
+// and twiddles; other complex lengths use Bluestein's chirp-z convolution.
+
+priv struct FftPlan32 {
+    priv n: u64
+    priv fft_len: u64
+    priv pow2: bool
+    priv bitrev: Vec<u64>
+    priv tw_re: Vec<f32>
+    priv tw_im: Vec<f32>
+    priv chirp_re: Vec<f32>
+    priv chirp_im: Vec<f32>
+    priv bfwd_re: Vec<f32>
+    priv bfwd_im: Vec<f32>
+    priv binv_re: Vec<f32>
+    priv binv_im: Vec<f32>
+}
+
+priv struct FftPlan64 {
+    priv n: u64
+    priv fft_len: u64
+    priv pow2: bool
+    priv bitrev: Vec<u64>
+    priv tw_re: Vec<f64>
+    priv tw_im: Vec<f64>
+    priv chirp_re: Vec<f64>
+    priv chirp_im: Vec<f64>
+    priv bfwd_re: Vec<f64>
+    priv bfwd_im: Vec<f64>
+    priv binv_re: Vec<f64>
+    priv binv_im: Vec<f64>
+}
+
+pub struct RealFftF32 {
+    priv n: u64
+    priv m: u64
+    priv plan: FftPlan32
+    priv tw_re: Vec<f32>
+    priv tw_im: Vec<f32>
+}
+
+pub struct RealFftF64 {
+    priv n: u64
+    priv m: u64
+    priv plan: FftPlan64
+    priv tw_re: Vec<f64>
+    priv tw_im: Vec<f64>
+}
+
+priv fn fft_log2_pow2(n: u64) -> u64 {
+    let t = n
+    let lg: u64 = 0u64
+    while t > 1u64 {
+        lg += 1u64
+        t = t >> 1u64
+    }
+    lg
+}
+
+priv fn fft_pow2_32(mut re: [f32], mut im: [f32], n: u64, bitrev: [u64], tw_re: [f32], tw_im: [f32], inverse: bool) {
+    let i: u64 = 0u64
+    while i < n {
+        let j = bitrev[i]
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        i += 1u64
+    }
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let step = n / len
+        let start: u64 = 0u64
+        while start < n {
+            let j: u64 = 0u64
+            while j < half {
+                let idx = j * step
+                let wr = tw_re[idx]
+                let wi0 = tw_im[idx]
+                let wi = if inverse { -wi0 } else { wi0 }
+                let a = start + j
+                let b = a + half
+                let xr = re[a]
+                let xi = im[a]
+                let yr = re[b]
+                let yi = im[b]
+                let tr = yr * wr - yi * wi
+                let ti = yr * wi + yi * wr
+                re[a] = xr + tr
+                im[a] = xi + ti
+                re[b] = xr - tr
+                im[b] = xi - ti
+                j += 1u64
+            }
+            start += len
+        }
+        if len == n {
+            break
+        }
+        len = len * 2u64
+    }
+}
+
+priv fn fft_pow2_64(mut re: [f64], mut im: [f64], n: u64, bitrev: [u64], tw_re: [f64], tw_im: [f64], inverse: bool) {
+    let i: u64 = 0u64
+    while i < n {
+        let j = bitrev[i]
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        i += 1u64
+    }
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let step = n / len
+        let start: u64 = 0u64
+        while start < n {
+            let j: u64 = 0u64
+            while j < half {
+                let idx = j * step
+                let wr = tw_re[idx]
+                let wi0 = tw_im[idx]
+                let wi = if inverse { -wi0 } else { wi0 }
+                let a = start + j
+                let b = a + half
+                let xr = re[a]
+                let xi = im[a]
+                let yr = re[b]
+                let yi = im[b]
+                let tr = yr * wr - yi * wi
+                let ti = yr * wi + yi * wr
+                re[a] = xr + tr
+                im[a] = xi + ti
+                re[b] = xr - tr
+                im[b] = xi - ti
+                j += 1u64
+            }
+            start += len
+        }
+        if len == n {
+            break
+        }
+        len = len * 2u64
+    }
+}
+
+priv fn fft_plan32_new(n: u64) -> FftPlan32 fails { Error } {
+    if n == 0u64 {
+        fail err("fft length must be positive")
+    }
+    let pow2 = (n & (n - 1u64)) == 0u64
+    let fft_len: u64 = if pow2 {
+        n
+    } else {
+        let need = checked_mul_u64(n, 2u64)?
+        let target = need - 1u64
+        let l: u64 = 1u64
+        while l < target {
+            if l > std.u64.MAX / 2u64 {
+                fail err("fft length overflows")
+            }
+            l = l * 2u64
+        }
+        l
+    }
+    let lg = fft_log2_pow2(fft_len)
+    let bitrev = Vec.filled<u64>(fft_len, 0u64)
+    let bi: u64 = 1u64
+    while bi < fft_len {
+        let parent = bitrev[bi >> 1u64]
+        bitrev[bi] = (parent >> 1u64) | ((bi & 1u64) << (lg - 1u64))
+        bi += 1u64
+    }
+    let tw_count = fft_len / 2u64
+    let tw_re = Vec.filled<f32>(tw_count, 0.0f32)
+    let tw_im = Vec.filled<f32>(tw_count, 0.0f32)
+    let k: u64 = 0u64
+    while k < tw_count {
+        let ang: f64 = -(2.0f64 * std.f64.PI) * k.to_f64() / fft_len.to_f64()
+        tw_re[k] = std.f64.cos(ang).to_f32()
+        tw_im[k] = std.f64.sin(ang).to_f32()
+        k += 1u64
+    }
+    if pow2 {
+        return FftPlan32 {
+            n: n,
+            fft_len: fft_len,
+            pow2: true,
+            bitrev: bitrev,
+            tw_re: tw_re,
+            tw_im: tw_im,
+            chirp_re: Vec.new<f32>(),
+            chirp_im: Vec.new<f32>(),
+            bfwd_re: Vec.new<f32>(),
+            bfwd_im: Vec.new<f32>(),
+            binv_re: Vec.new<f32>(),
+            binv_im: Vec.new<f32>()
+        }
+    }
+    let chirp_re = Vec.filled<f32>(n, 0.0f32)
+    let chirp_im = Vec.filled<f32>(n, 0.0f32)
+    let j: u64 = 0u64
+    while j < n {
+        let jf = j.to_f64()
+        let ang: f64 = -std.f64.PI * (jf * jf) / n.to_f64()
+        chirp_re[j] = std.f64.cos(ang).to_f32()
+        chirp_im[j] = std.f64.sin(ang).to_f32()
+        j += 1u64
+    }
+    let bf_r = Vec.filled<f32>(fft_len, 0.0f32)
+    let bf_i = Vec.filled<f32>(fft_len, 0.0f32)
+    let bi_r = Vec.filled<f32>(fft_len, 0.0f32)
+    let bi_i = Vec.filled<f32>(fft_len, 0.0f32)
+    bf_r[0] = 1.0f32
+    bi_r[0] = 1.0f32
+    let m: u64 = 1u64
+    while m < n {
+        let mr = chirp_re[m]
+        let mi = chirp_im[m]
+        bf_r[m] = mr
+        bf_i[m] = -mi
+        bf_r[fft_len - m] = mr
+        bf_i[fft_len - m] = -mi
+        bi_r[m] = mr
+        bi_i[m] = mi
+        bi_r[fft_len - m] = mr
+        bi_i[fft_len - m] = mi
+        m += 1u64
+    }
+    fft_pow2_32(mut bf_r.view_of_mut(), mut bf_i.view_of_mut(), fft_len, bitrev.view_of(), tw_re.view_of(), tw_im.view_of(), false)
+    fft_pow2_32(mut bi_r.view_of_mut(), mut bi_i.view_of_mut(), fft_len, bitrev.view_of(), tw_re.view_of(), tw_im.view_of(), false)
+    let inv_l: f32 = (1.0f64 / fft_len.to_f64()).to_f32()
+    let sc: u64 = 0u64
+    while sc < fft_len {
+        bf_r[sc] = bf_r[sc] * inv_l
+        bf_i[sc] = bf_i[sc] * inv_l
+        bi_r[sc] = bi_r[sc] * inv_l
+        bi_i[sc] = bi_i[sc] * inv_l
+        sc += 1u64
+    }
+    FftPlan32 {
+        n: n,
+        fft_len: fft_len,
+        pow2: false,
+        bitrev: bitrev,
+        tw_re: tw_re,
+        tw_im: tw_im,
+        chirp_re: chirp_re,
+        chirp_im: chirp_im,
+        bfwd_re: bf_r,
+        bfwd_im: bf_i,
+        binv_re: bi_r,
+        binv_im: bi_i
+    }
+}
+
+priv fn fft_plan64_new(n: u64) -> FftPlan64 fails { Error } {
+    if n == 0u64 {
+        fail err("fft length must be positive")
+    }
+    let pow2 = (n & (n - 1u64)) == 0u64
+    let fft_len: u64 = if pow2 {
+        n
+    } else {
+        let need = checked_mul_u64(n, 2u64)?
+        let target = need - 1u64
+        let l: u64 = 1u64
+        while l < target {
+            if l > std.u64.MAX / 2u64 {
+                fail err("fft length overflows")
+            }
+            l = l * 2u64
+        }
+        l
+    }
+    let lg = fft_log2_pow2(fft_len)
+    let bitrev = Vec.filled<u64>(fft_len, 0u64)
+    let bi: u64 = 1u64
+    while bi < fft_len {
+        let parent = bitrev[bi >> 1u64]
+        bitrev[bi] = (parent >> 1u64) | ((bi & 1u64) << (lg - 1u64))
+        bi += 1u64
+    }
+    let tw_count = fft_len / 2u64
+    let tw_re = Vec.filled<f64>(tw_count, 0.0f64)
+    let tw_im = Vec.filled<f64>(tw_count, 0.0f64)
+    let k: u64 = 0u64
+    while k < tw_count {
+        let ang: f64 = -(2.0f64 * std.f64.PI) * k.to_f64() / fft_len.to_f64()
+        tw_re[k] = std.f64.cos(ang)
+        tw_im[k] = std.f64.sin(ang)
+        k += 1u64
+    }
+    if pow2 {
+        return FftPlan64 {
+            n: n,
+            fft_len: fft_len,
+            pow2: true,
+            bitrev: bitrev,
+            tw_re: tw_re,
+            tw_im: tw_im,
+            chirp_re: Vec.new<f64>(),
+            chirp_im: Vec.new<f64>(),
+            bfwd_re: Vec.new<f64>(),
+            bfwd_im: Vec.new<f64>(),
+            binv_re: Vec.new<f64>(),
+            binv_im: Vec.new<f64>()
+        }
+    }
+    let chirp_re = Vec.filled<f64>(n, 0.0f64)
+    let chirp_im = Vec.filled<f64>(n, 0.0f64)
+    let j: u64 = 0u64
+    while j < n {
+        let jf = j.to_f64()
+        let ang: f64 = -std.f64.PI * (jf * jf) / n.to_f64()
+        chirp_re[j] = std.f64.cos(ang)
+        chirp_im[j] = std.f64.sin(ang)
+        j += 1u64
+    }
+    let bf_r = Vec.filled<f64>(fft_len, 0.0f64)
+    let bf_i = Vec.filled<f64>(fft_len, 0.0f64)
+    let bi_r = Vec.filled<f64>(fft_len, 0.0f64)
+    let bi_i = Vec.filled<f64>(fft_len, 0.0f64)
+    bf_r[0] = 1.0f64
+    bi_r[0] = 1.0f64
+    let m: u64 = 1u64
+    while m < n {
+        let mr = chirp_re[m]
+        let mi = chirp_im[m]
+        bf_r[m] = mr
+        bf_i[m] = -mi
+        bf_r[fft_len - m] = mr
+        bf_i[fft_len - m] = -mi
+        bi_r[m] = mr
+        bi_i[m] = mi
+        bi_r[fft_len - m] = mr
+        bi_i[fft_len - m] = mi
+        m += 1u64
+    }
+    fft_pow2_64(mut bf_r.view_of_mut(), mut bf_i.view_of_mut(), fft_len, bitrev.view_of(), tw_re.view_of(), tw_im.view_of(), false)
+    fft_pow2_64(mut bi_r.view_of_mut(), mut bi_i.view_of_mut(), fft_len, bitrev.view_of(), tw_re.view_of(), tw_im.view_of(), false)
+    let inv_l: f64 = 1.0f64 / fft_len.to_f64()
+    let sc: u64 = 0u64
+    while sc < fft_len {
+        bf_r[sc] = bf_r[sc] * inv_l
+        bf_i[sc] = bf_i[sc] * inv_l
+        bi_r[sc] = bi_r[sc] * inv_l
+        bi_i[sc] = bi_i[sc] * inv_l
+        sc += 1u64
+    }
+    FftPlan64 {
+        n: n,
+        fft_len: fft_len,
+        pow2: false,
+        bitrev: bitrev,
+        tw_re: tw_re,
+        tw_im: tw_im,
+        chirp_re: chirp_re,
+        chirp_im: chirp_im,
+        bfwd_re: bf_r,
+        bfwd_im: bf_i,
+        binv_re: bi_r,
+        binv_im: bi_i
+    }
+}
+
+priv fn fft_core32(plan: FftPlan32, mut re: [f32], mut im: [f32], inverse: bool) {
+    if plan.pow2 {
+        fft_pow2_32(mut re, mut im, plan.fft_len, plan.bitrev.view_of(), plan.tw_re.view_of(), plan.tw_im.view_of(), inverse)
+        return
+    }
+    let l = plan.fft_len
+    let ar = Vec.filled<f32>(l, 0.0f32)
+    let ai = Vec.filled<f32>(l, 0.0f32)
+    let j: u64 = 0u64
+    while j < plan.n {
+        let xr = re[j]
+        let xi = im[j]
+        let cr = plan.chirp_re[j]
+        let ci0 = plan.chirp_im[j]
+        let ci = if inverse { -ci0 } else { ci0 }
+        ar[j] = xr * cr - xi * ci
+        ai[j] = xr * ci + xi * cr
+        j += 1u64
+    }
+    fft_pow2_32(mut ar.view_of_mut(), mut ai.view_of_mut(), l, plan.bitrev.view_of(), plan.tw_re.view_of(), plan.tw_im.view_of(), false)
+    let i: u64 = 0u64
+    while i < l {
+        let br0 = plan.bfwd_re[i]
+        let bi0 = plan.bfwd_im[i]
+        let br = if inverse { plan.binv_re[i] } else { br0 }
+        let bi = if inverse { plan.binv_im[i] } else { bi0 }
+        let av_r = ar[i]
+        let av_i = ai[i]
+        ar[i] = av_r * br - av_i * bi
+        ai[i] = av_r * bi + av_i * br
+        i += 1u64
+    }
+    fft_pow2_32(mut ar.view_of_mut(), mut ai.view_of_mut(), l, plan.bitrev.view_of(), plan.tw_re.view_of(), plan.tw_im.view_of(), true)
+    let k: u64 = 0u64
+    while k < plan.n {
+        let cr = plan.chirp_re[k]
+        let ci0 = plan.chirp_im[k]
+        let ci = if inverse { -ci0 } else { ci0 }
+        let av_r = ar[k]
+        let av_i = ai[k]
+        re[k] = av_r * cr - av_i * ci
+        im[k] = av_r * ci + av_i * cr
+        k += 1u64
+    }
+}
+
+priv fn fft_core64(plan: FftPlan64, mut re: [f64], mut im: [f64], inverse: bool) {
+    if plan.pow2 {
+        fft_pow2_64(mut re, mut im, plan.fft_len, plan.bitrev.view_of(), plan.tw_re.view_of(), plan.tw_im.view_of(), inverse)
+        return
+    }
+    let l = plan.fft_len
+    let ar = Vec.filled<f64>(l, 0.0f64)
+    let ai = Vec.filled<f64>(l, 0.0f64)
+    let j: u64 = 0u64
+    while j < plan.n {
+        let xr = re[j]
+        let xi = im[j]
+        let cr = plan.chirp_re[j]
+        let ci0 = plan.chirp_im[j]
+        let ci = if inverse { -ci0 } else { ci0 }
+        ar[j] = xr * cr - xi * ci
+        ai[j] = xr * ci + xi * cr
+        j += 1u64
+    }
+    fft_pow2_64(mut ar.view_of_mut(), mut ai.view_of_mut(), l, plan.bitrev.view_of(), plan.tw_re.view_of(), plan.tw_im.view_of(), false)
+    let i: u64 = 0u64
+    while i < l {
+        let br0 = plan.bfwd_re[i]
+        let bi0 = plan.bfwd_im[i]
+        let br = if inverse { plan.binv_re[i] } else { br0 }
+        let bi = if inverse { plan.binv_im[i] } else { bi0 }
+        let av_r = ar[i]
+        let av_i = ai[i]
+        ar[i] = av_r * br - av_i * bi
+        ai[i] = av_r * bi + av_i * br
+        i += 1u64
+    }
+    fft_pow2_64(mut ar.view_of_mut(), mut ai.view_of_mut(), l, plan.bitrev.view_of(), plan.tw_re.view_of(), plan.tw_im.view_of(), true)
+    let k: u64 = 0u64
+    while k < plan.n {
+        let cr = plan.chirp_re[k]
+        let ci0 = plan.chirp_im[k]
+        let ci = if inverse { -ci0 } else { ci0 }
+        let av_r = ar[k]
+        let av_i = ai[k]
+        re[k] = av_r * cr - av_i * ci
+        im[k] = av_r * ci + av_i * cr
+        k += 1u64
+    }
+}
+
+pub fn fft_f32(mut re: [f32], mut im: [f32], inverse: bool) fails { Error } {
+    if re.len() != im.len() {
+        fail err("fft real and imaginary lengths differ")
+    }
+    let n = re.len()
+    if n == 0u64 {
+        return
+    }
+    let plan = fft_plan32_new(n)?
+    fft_core32(plan, mut re, mut im, inverse)
+}
+
+pub fn fft_f64(mut re: [f64], mut im: [f64], inverse: bool) fails { Error } {
+    if re.len() != im.len() {
+        fail err("fft real and imaginary lengths differ")
+    }
+    let n = re.len()
+    if n == 0u64 {
+        return
+    }
+    let plan = fft_plan64_new(n)?
+    fft_core64(plan, mut re, mut im, inverse)
+}
+
+pub fn RealFftF32.new(n: u64) -> RealFftF32 fails { Error } {
+    if n < 2u64 || (n & 1u64) != 0u64 {
+        fail err("real fft length must be a positive even integer")
+    }
+    let m = n / 2u64
+    let plan = fft_plan32_new(m)?
+    let tw_re = Vec.filled<f32>(m, 0.0f32)
+    let tw_im = Vec.filled<f32>(m, 0.0f32)
+    let k: u64 = 0u64
+    while k < m {
+        let ang: f64 = -(2.0f64 * std.f64.PI) * k.to_f64() / n.to_f64()
+        tw_re[k] = std.f64.cos(ang).to_f32()
+        tw_im[k] = std.f64.sin(ang).to_f32()
+        k += 1u64
+    }
+    RealFftF32 { n: n, m: m, plan: plan, tw_re: tw_re, tw_im: tw_im }
+}
+
+pub fn RealFftF32.forward(p: RealFftF32, input: [f32], mut out_re: [f32], mut out_im: [f32]) fails { Error } {
+    let bins = p.m + 1u64
+    if input.len() != p.n {
+        fail err("real fft input length must be ${p.n}")
+    }
+    if out_re.len() != bins || out_im.len() != bins {
+        fail err("real fft output bounds must have ${bins} bins")
+    }
+    let m = p.m
+    let zr = Vec.filled<f32>(m, 0.0f32)
+    let zi = Vec.filled<f32>(m, 0.0f32)
+    let k: u64 = 0u64
+    while k < m {
+        zr[k] = input[2u64 * k]
+        zi[k] = input[2u64 * k + 1u64]
+        k += 1u64
+    }
+    fft_core32(p.plan, mut zr.view_of_mut(), mut zi.view_of_mut(), false)
+    out_re[0u64] = zr[0u64] + zi[0u64]
+    out_im[0u64] = 0.0f32
+    out_re[m] = zr[0u64] - zi[0u64]
+    out_im[m] = 0.0f32
+    let kk: u64 = 1u64
+    while kk * 2u64 < m {
+        let mr = m - kk
+        let sr = zr[kk] + zr[mr]
+        let si = zi[kk] + zi[mr]
+        let dr = zr[kk] - zr[mr]
+        let di = zi[kk] - zi[mr]
+        let x = p.tw_re[kk]
+        let y = p.tw_im[kk]
+        let half_sum_re = 0.5f32 * sr
+        let half_diff_im = 0.5f32 * di
+        let half_x = 0.5f32 * x
+        let half_y = 0.5f32 * y
+        let out_tw_real = half_x * si + half_y * dr
+        let out_tw_im = half_y * si - half_x * dr
+        out_re[kk] = half_sum_re + out_tw_real
+        out_im[kk] = half_diff_im + out_tw_im
+        out_re[mr] = half_sum_re - out_tw_real
+        out_im[mr] = out_tw_im - half_diff_im
+        kk += 1u64
+    }
+    if m >= 2u64 && (m % 2u64) == 0u64 {
+        let c = m / 2u64
+        out_re[c] = zr[c]
+        out_im[c] = -zi[c]
+    }
+}
+
+pub fn RealFftF32.inverse(p: RealFftF32, in_re: [f32], in_im: [f32], mut out: [f32]) fails { Error } {
+    let bins = p.m + 1u64
+    if in_re.len() != bins || in_im.len() != bins {
+        fail err("real ifft input bounds must have ${bins} bins")
+    }
+    if out.len() != p.n {
+        fail err("real ifft output length must be ${p.n}")
+    }
+    let m = p.m
+    let zr = Vec.filled<f32>(m, 0.0f32)
+    let zi = Vec.filled<f32>(m, 0.0f32)
+    let x0 = in_re[0u64]
+    let xm = in_re[m]
+    zr[0u64] = x0 + xm
+    zi[0u64] = x0 - xm
+    let kk: u64 = 1u64
+    while kk * 2u64 < m {
+        let mr = m - kk
+        let ar = in_re[kk]
+        let ai = in_im[kk]
+        let br = in_re[mr]
+        let bi = in_im[mr]
+        let sr = ar + br
+        let si = ai + bi
+        let dr = ar - br
+        let di = ai - bi
+        let x = p.tw_re[kk]
+        let y = p.tw_im[kk]
+        let out_real = x * si - y * dr
+        let out_im = -y * si - x * dr
+        zr[kk] = sr - out_real
+        zi[kk] = di - out_im
+        zr[mr] = sr + out_real
+        zi[mr] = -out_im - di
+        kk += 1u64
+    }
+    if m >= 2u64 && (m % 2u64) == 0u64 {
+        let c = m / 2u64
+        zr[c] = 2.0f32 * in_re[c]
+        zi[c] = -2.0f32 * in_im[c]
+    }
+    fft_core32(p.plan, mut zr.view_of_mut(), mut zi.view_of_mut(), true)
+    let k: u64 = 0u64
+    while k < m {
+        out[2u64 * k] = zr[k]
+        out[2u64 * k + 1u64] = zi[k]
+        k += 1u64
+    }
+}
+
+pub fn RealFftF64.new(n: u64) -> RealFftF64 fails { Error } {
+    if n < 2u64 || (n & 1u64) != 0u64 {
+        fail err("real fft length must be a positive even integer")
+    }
+    let m = n / 2u64
+    let plan = fft_plan64_new(m)?
+    let tw_re = Vec.filled<f64>(m, 0.0f64)
+    let tw_im = Vec.filled<f64>(m, 0.0f64)
+    let k: u64 = 0u64
+    while k < m {
+        let ang: f64 = -(2.0f64 * std.f64.PI) * k.to_f64() / n.to_f64()
+        tw_re[k] = std.f64.cos(ang)
+        tw_im[k] = std.f64.sin(ang)
+        k += 1u64
+    }
+    RealFftF64 { n: n, m: m, plan: plan, tw_re: tw_re, tw_im: tw_im }
+}
+
+pub fn RealFftF64.forward(p: RealFftF64, input: [f64], mut out_re: [f64], mut out_im: [f64]) fails { Error } {
+    let bins = p.m + 1u64
+    if input.len() != p.n {
+        fail err("real fft input length must be ${p.n}")
+    }
+    if out_re.len() != bins || out_im.len() != bins {
+        fail err("real fft output bounds must have ${bins} bins")
+    }
+    let m = p.m
+    let zr = Vec.filled<f64>(m, 0.0f64)
+    let zi = Vec.filled<f64>(m, 0.0f64)
+    let k: u64 = 0u64
+    while k < m {
+        zr[k] = input[2u64 * k]
+        zi[k] = input[2u64 * k + 1u64]
+        k += 1u64
+    }
+    fft_core64(p.plan, mut zr.view_of_mut(), mut zi.view_of_mut(), false)
+    out_re[0u64] = zr[0u64] + zi[0u64]
+    out_im[0u64] = 0.0f64
+    out_re[m] = zr[0u64] - zi[0u64]
+    out_im[m] = 0.0f64
+    let kk: u64 = 1u64
+    while kk * 2u64 < m {
+        let mr = m - kk
+        let sr = zr[kk] + zr[mr]
+        let si = zi[kk] + zi[mr]
+        let dr = zr[kk] - zr[mr]
+        let di = zi[kk] - zi[mr]
+        let x = p.tw_re[kk]
+        let y = p.tw_im[kk]
+        let half_sum_re = 0.5f64 * sr
+        let half_diff_im = 0.5f64 * di
+        let half_x = 0.5f64 * x
+        let half_y = 0.5f64 * y
+        let out_tw_real = half_x * si + half_y * dr
+        let out_tw_im = half_y * si - half_x * dr
+        out_re[kk] = half_sum_re + out_tw_real
+        out_im[kk] = half_diff_im + out_tw_im
+        out_re[mr] = half_sum_re - out_tw_real
+        out_im[mr] = out_tw_im - half_diff_im
+        kk += 1u64
+    }
+    if m >= 2u64 && (m % 2u64) == 0u64 {
+        let c = m / 2u64
+        out_re[c] = zr[c]
+        out_im[c] = -zi[c]
+    }
+}
+
+pub fn RealFftF64.inverse(p: RealFftF64, in_re: [f64], in_im: [f64], mut out: [f64]) fails { Error } {
+    let bins = p.m + 1u64
+    if in_re.len() != bins || in_im.len() != bins {
+        fail err("real ifft input bounds must have ${bins} bins")
+    }
+    if out.len() != p.n {
+        fail err("real ifft output length must be ${p.n}")
+    }
+    let m = p.m
+    let zr = Vec.filled<f64>(m, 0.0f64)
+    let zi = Vec.filled<f64>(m, 0.0f64)
+    let x0 = in_re[0u64]
+    let xm = in_re[m]
+    zr[0u64] = x0 + xm
+    zi[0u64] = x0 - xm
+    let kk: u64 = 1u64
+    while kk * 2u64 < m {
+        let mr = m - kk
+        let ar = in_re[kk]
+        let ai = in_im[kk]
+        let br = in_re[mr]
+        let bi = in_im[mr]
+        let sr = ar + br
+        let si = ai + bi
+        let dr = ar - br
+        let di = ai - bi
+        let x = p.tw_re[kk]
+        let y = p.tw_im[kk]
+        let out_real = x * si - y * dr
+        let out_im = -y * si - x * dr
+        zr[kk] = sr - out_real
+        zi[kk] = di - out_im
+        zr[mr] = sr + out_real
+        zi[mr] = -out_im - di
+        kk += 1u64
+    }
+    if m >= 2u64 && (m % 2u64) == 0u64 {
+        let c = m / 2u64
+        zr[c] = 2.0f64 * in_re[c]
+        zi[c] = -2.0f64 * in_im[c]
+    }
+    fft_core64(p.plan, mut zr.view_of_mut(), mut zi.view_of_mut(), true)
+    let k: u64 = 0u64
+    while k < m {
+        out[2u64 * k] = zr[k]
+        out[2u64 * k + 1u64] = zi[k]
+        k += 1u64
+    }
+}

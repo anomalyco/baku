@@ -1,0 +1,1007 @@
+namespace ba_anim.fullbody_ik
+
+// Biomechanical joint-limit model (swing-twist cones, 1-DOF elbow/knee hinges,
+// graded forearm twist distribution, wrist limits, clavicle rhythm) and shared
+// solver utilities (input parsing, traversal ordering, aiming, two-bone IK).
+
+priv fn fbl_quat_xyz(q: math.Quat) -> math.Vec3 {
+    math.Vec3.new(q.x, q.y, q.z)
+}
+
+priv fn fbl_quat_is_identity(q: math.Quat) -> bool {
+    q.x == 0.0f32 && q.y == 0.0f32 && q.z == 0.0f32 && q.w == 1.0f32
+}
+
+priv fn fbl_fallback_orthogonal(axis: math.Vec3) -> math.Vec3 {
+    let ref_v = if std.f32.abs(axis.x) < 0.8f32 { math.Vec3.X } else { math.Vec3.Y }
+    axis.cross(ref_v).normalize_or_zero()
+}
+
+/// Build an orthonormal basis (twist, swing1, swing2) around e_twist_raw.
+priv fn fbl_orthonormal_frame(e_twist_raw: math.Vec3, pref_swing1: math.Vec3) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let e_twist = if e_twist_raw.length_sq() > 1.0e-10f32 {
+        e_twist_raw.normalize_or_zero()
+    } else {
+        math.Vec3.Z
+    }
+    let s1_raw = pref_swing1.sub(e_twist.scale(pref_swing1.dot(e_twist)))
+    let s1 = if s1_raw.length_sq() < 1.0e-8f32 {
+        fbl_fallback_orthogonal(e_twist)
+    } else {
+        s1_raw.normalize_or_zero()
+    }
+    let s2 = e_twist.cross(s1).normalize_or_zero()
+    (e_twist, s1, s2)
+}
+
+/// Decompose d = swing * twist around unit axis e_twist into
+/// (swing1_rad, swing2_rad, twist_rad) in the (e_twist, e_swing1, e_swing2) basis.
+priv fn fbl_decompose_swing_twist(d: math.Quat, e_twist: math.Vec3, e_swing1: math.Vec3, e_swing2: math.Vec3) -> (f32, f32, f32) {
+    let d_norm = math.Quat.normalize_or_identity(d)
+    let d_can = canonical_quat(d_norm)
+    let d_xyz = fbl_quat_xyz(d_can)
+    let proj = e_twist.scale(d_xyz.dot(e_twist))
+    let twist_len2 = proj.length_sq() + d_can.w * d_can.w
+    let twist_res = if twist_len2 > 1.0e-12f32 {
+        let twist = canonical_quat(math.Quat.normalize_or_identity(math.Quat.from_xyzw(proj.x, proj.y, proj.z, d_can.w)))
+        let angle = 2.0f32 * std.f32.atan2(fbl_quat_xyz(twist).dot(e_twist), twist.w)
+        let s = canonical_quat(math.Quat.normalize_or_identity(d_can.mul(twist.inverse())))
+        (s, angle)
+    } else {
+        (d_can, 0.0f32)
+    }
+    let swing = twist_res.0
+    let twist_angle = twist_res.1
+    let swing_xyz = fbl_quat_xyz(swing)
+    let sin_half = swing_xyz.length()
+    let thetas = if sin_half > 1.0e-8f32 {
+        let ang = 2.0f32 * std.f32.atan2(sin_half, swing.w)
+        let axis = swing_xyz.scale(1.0f32 / sin_half)
+        (ang * axis.dot(e_swing1), ang * axis.dot(e_swing2))
+    } else {
+        (0.0f32, 0.0f32)
+    }
+    (thetas.0, thetas.1, twist_angle)
+}
+
+priv fn fbl_clamp_elliptical_swing(theta1: f32, theta2: f32, min1: f32, max1: f32, min2: f32, max2: f32) -> (f32, f32) {
+    let mid1 = 0.5f32 * (min1 + max1)
+    let mid2 = 0.5f32 * (min2 + max2)
+    let half1 = std.f32.max(0.5f32 * (max1 - min1), 1.0e-5f32)
+    let half2 = std.f32.max(0.5f32 * (max2 - min2), 1.0e-5f32)
+    let u = (theta1 - mid1) / half1
+    let v = (theta2 - mid2) / half2
+    let r2 = u * u + v * v
+    if r2 > 1.0f32 {
+        let inv_r = 1.0f32 / std.f32.sqrt(r2)
+        let c1 = ba_anim.safe_clamp_f32(mid1 + u * inv_r * half1, min1, max1)
+        let c2 = ba_anim.safe_clamp_f32(mid2 + v * inv_r * half2, min2, max2)
+        (c1, c2)
+    } else {
+        let c1 = ba_anim.safe_clamp_f32(theta1, min1, max1)
+        let c2 = ba_anim.safe_clamp_f32(theta2, min2, max2)
+        (c1, c2)
+    }
+}
+
+priv fn fbl_compose_swing_twist(c1: f32, c2: f32, twist_rad: f32, e_twist: math.Vec3, e_swing1: math.Vec3, e_swing2: math.Vec3) -> math.Quat {
+    let v2 = e_swing1.scale(c1).add(e_swing2.scale(c2))
+    let ang = v2.length()
+    let swing = if ang > 1.0e-8f32 {
+        math.Quat.from_axis_angle(v2.scale(1.0f32 / ang), ang)
+    } else {
+        math.Quat.IDENTITY
+    }
+    let twist = math.Quat.from_axis_angle(e_twist, twist_rad)
+    math.Quat.normalize_or_identity(swing.mul(twist))
+}
+
+priv fn fbl_clamp_swing_twist_quat(d: math.Quat, spec: SwingTwistSpec) -> math.Quat {
+    let dec = fbl_decompose_swing_twist(d, spec.e_twist, spec.e_swing1, spec.e_swing2)
+    let t1 = dec.0
+    let t2 = dec.1
+    let tw = dec.2
+    let clamped = fbl_clamp_elliptical_swing(
+        t1,
+        t2,
+        spec.min_swing1,
+        spec.max_swing1,
+        spec.min_swing2,
+        spec.max_swing2,
+    )
+    let c_tw = ba_anim.safe_clamp_f32(tw, spec.min_twist, spec.max_twist)
+    fbl_compose_swing_twist(clamped.0, clamped.1, c_tw, spec.e_twist, spec.e_swing1, spec.e_swing2)
+}
+
+priv fn fbl_build_hinge_spec(rig: Rig, root: u64, mid: u64, end: u64, flex_pref: math.Vec3, max_flex: f32) -> HingeSpec {
+    let u_raw = rig.rest_world_pos[mid].sub(rig.rest_world_pos[root])
+    let f_raw = rig.rest_world_pos[end].sub(rig.rest_world_pos[mid])
+    let u_rest = if u_raw.length_sq() > 1.0e-10f32 {
+        u_raw.normalize_or_zero()
+    } else {
+        math.Vec3.NEG_Z
+    }
+    let f_rest = if f_raw.length_sq() > 1.0e-10f32 {
+        f_raw.normalize_or_zero()
+    } else {
+        u_rest
+    }
+
+    let cross_rest = u_rest.cross(f_rest)
+    let pref_axis = u_rest.cross(flex_pref)
+    let h_rest = if cross_rest.length() > 0.12f32 {
+        let h0 = cross_rest.normalize_or_zero()
+        if pref_axis.length_sq() > 1.0e-6f32 && h0.dot(pref_axis) < 0.0f32 {
+            h0.neg()
+        } else {
+            h0
+        }
+    } else if pref_axis.length_sq() > 1.0e-8f32 {
+        pref_axis.normalize_or_zero()
+    } else {
+        fbl_fallback_orthogonal(u_rest)
+    }
+
+    let u_p = u_rest.sub(h_rest.scale(u_rest.dot(h_rest))).normalize_or_zero()
+    let f_p = f_rest.sub(h_rest.scale(f_rest.dot(h_rest))).normalize_or_zero()
+    let plane = if u_p.length_sq() > 0.5f32 && f_p.length_sq() > 0.5f32 {
+        let angle = std.f32.atan2(h_rest.dot(u_p.cross(f_p)), u_p.dot(f_p))
+        (f_p, ba_anim.safe_clamp_f32(angle, 0.0f32, max_flex))
+    } else {
+        (fbl_fallback_orthogonal(h_rest), 0.0f32)
+    }
+    let f_plane = plane.0
+    let theta_rest = plane.1
+    let h_in_root = rig.rest_world_rot[root].inverse().mul_vec3(h_rest).normalize_or_zero()
+    HingeSpec {
+        mid: mid,
+        h_rest: h_rest,
+        h_in_root: h_in_root,
+        f_plane: f_plane,
+        theta_rest: theta_rest,
+        max_flex: max_flex,
+    }
+}
+
+priv fn fbl_compute_clamped_hinge_delta(rig: Rig, spec: HingeSpec) -> math.Quat {
+    let d = rig_anatomical_delta(rig, spec.mid)
+    let f_rot = d.mul_vec3(spec.f_plane)
+    let ortho = spec.h_rest.cross(spec.f_plane)
+    let x = f_rot.dot(spec.f_plane)
+    let y = f_rot.dot(ortho)
+    let delta_theta = if x * x + y * y > 1.0e-8f32 {
+        std.f32.atan2(y, x)
+    } else {
+        2.0f32 * std.f32.atan2(fbl_quat_xyz(d).dot(spec.h_rest), d.w)
+    }
+    let total_flex = ba_anim.safe_clamp_f32(spec.theta_rest + delta_theta, 0.0f32, spec.max_flex)
+    math.Quat.from_axis_angle(spec.h_rest, total_flex - spec.theta_rest)
+}
+
+priv fn fbl_clamp_hinge_joint(mut rig: Rig, spec: HingeSpec) {
+    let clamped = fbl_compute_clamped_hinge_delta(rig, spec)
+    rig_set_anatomical_delta(mut rig, spec.mid, clamped)
+}
+
+priv fn fbl_is_forearm_twist_name(token: str) -> bool {
+    std.text.contains(token, "forearm_twist")
+        || std.text.contains(token, "lowarm_twist")
+        || std.text.contains(token, "lowerarm_twist")
+        || std.text.contains(token, "lower_arm_twist")
+        || std.text.contains(token, "wrist_twist")
+}
+
+priv fn fbl_detect_forearm_helpers(rig: Rig, fore: u64, hand: u64, left: bool) -> Vec<TwistHelper> {
+    let p_elbow = rig.rest_world_pos[fore]
+    let p_wrist = rig.rest_world_pos[hand]
+    let seg = p_wrist.sub(p_elbow)
+    let seg_len2 = seg.length_sq()
+
+    let raw = Vec.new<(u64, f32)>()
+    for k in 0u64..rig.order.len() {
+        let i = rig.order[k]
+        if i == fore || i == hand || std.Option.is_some(rig.roles[i]) {
+            continue
+        }
+        let token = rig.tokens[i]
+        let node_f = i
+        let under_this_forearm = if rig_is_ancestor(rig, fore, mut node_f) {
+            let node_h = i
+            !rig_is_ancestor(rig, hand, mut node_h)
+        } else {
+            false
+        }
+        let named_twist = fbl_is_forearm_twist_name(token)
+        if !named_twist && !(under_this_forearm && std.text.contains(token, "twist")) {
+            continue
+        }
+        let belongs_to_side = if under_this_forearm {
+            true
+        } else if left {
+            std.text.starts_with(token, "l_")
+                || std.text.ends_with(token, "_l")
+                || std.text.contains(token, "_l_")
+                || std.text.contains(token, "left")
+        } else {
+            std.text.starts_with(token, "r_")
+                || std.text.ends_with(token, "_r")
+                || std.text.contains(token, "_r_")
+                || std.text.contains(token, "right")
+        }
+        if !belongs_to_side {
+            continue
+        }
+        let alpha = if seg_len2 > 1.0e-8f32 {
+            ba_anim.safe_clamp_f32(rig.rest_world_pos[i].sub(p_elbow).dot(seg) / seg_len2, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        raw.push((i, alpha))
+    }
+
+    if raw.is_empty() {
+        return Vec.new<TwistHelper>()
+    }
+
+    let min_a: f32 = std.f32.INFINITY
+    let max_a: f32 = std.f32.NEG_INFINITY
+    for k in 0u64..raw.len() {
+        let a = raw[k].1
+        if a < min_a {
+            min_a = a
+        }
+        if a > max_a {
+            max_a = a
+        }
+    }
+    let count = raw.len()
+    let colocated = (max_a - min_a) < 1.0e-3f32
+    let out = Vec.new<TwistHelper>()
+    for k in 0u64..count {
+        let idx = raw[k].0
+        let a0 = raw[k].1
+        let alpha = if colocated {
+            (k + 1u64).to_f32() / count.to_f32()
+        } else {
+            a0
+        }
+        out.push(TwistHelper { idx: idx, alpha: alpha })
+    }
+    out
+}
+
+priv fn build_biomechanical_model(rig: Rig, forward: math.Vec3) -> BiomechanicalModel {
+    let model = biomechanical_model_default()
+    let none_h: Option<u64> = .None
+    model.hinge_by_mid = Vec.filled(rig.order.len(), none_h)
+    let lateral_axis = forward.cross(math.Vec3.Z).normalize_or_zero()
+    let lat = if lateral_axis.length_sq() > 0.5f32 {
+        lateral_axis
+    } else {
+        math.Vec3.X
+    }
+
+    // 1. Elbows (1-DOF hinge 0..145 deg) and shoulders + clavicles + wrists + forearm twist.
+    let elbow_flex_pref = forward.scale(0.85f32).add(math.Vec3.Z.scale(0.52f32)).normalize_or_zero()
+    for side in 0u64..2u64 {
+        let left = side == 0u64
+        let clav_role = if left { HumanoidRole.LShoulder } else { HumanoidRole.RShoulder }
+        let upper_role = if left { HumanoidRole.LUpperArm } else { HumanoidRole.RUpperArm }
+        let fore_role = if left { HumanoidRole.LForearm } else { HumanoidRole.RForearm }
+        let hand_role = if left { HumanoidRole.LHand } else { HumanoidRole.RHand }
+        let clav_opt = rig_role_idx(rig, clav_role)
+        let upper_opt = rig_role_idx(rig, upper_role)
+        let fore_opt = rig_role_idx(rig, fore_role)
+        let hand_opt = rig_role_idx(rig, hand_role)
+
+        match (upper_opt, fore_opt, hand_opt) {
+            (.Some(upper), .Some(fore), .Some(hand)) => {
+                let hinge_idx = model.hinges.len()
+                model.hinges.push(fbl_build_hinge_spec(rig, upper, fore, hand, elbow_flex_pref, ELBOW_MAX_FLEX_RAD))
+                model.hinge_by_mid[fore] = .Some(hinge_idx)
+            }
+            _ => {}
+        }
+
+        // Clavicle cone and automatic scapulohumeral elevation coupling.
+        match (clav_opt, upper_opt) {
+            (.Some(clav), .Some(upper)) => {
+                let clav_dir = rig.rest_world_pos[upper].sub(rig.rest_world_pos[clav]).normalize_or_zero()
+                let c_dir = if clav_dir.length_sq() > 0.5f32 {
+                    clav_dir
+                } else if left {
+                    lat.neg()
+                } else {
+                    lat
+                }
+                let a = c_dir.cross(math.Vec3.Z)
+                let elev_axis = if a.length_sq() > 1.0e-8f32 {
+                    a.normalize_or_zero()
+                } else {
+                    forward
+                }
+                let fr = fbl_orthonormal_frame(c_dir, elev_axis)
+                model.swing_twist.push((
+                    clav,
+                    SwingTwistSpec {
+                        e_twist: fr.0,
+                        e_swing1: fr.1,
+                        e_swing2: fr.2,
+                        min_swing1: deg(-10.0f32),
+                        max_swing1: deg(32.0f32),
+                        min_swing2: deg(-20.0f32),
+                        max_swing2: deg(25.0f32),
+                        min_twist: deg(-15.0f32),
+                        max_twist: deg(15.0f32),
+                    },
+                ))
+                match fore_opt {
+                    .Some(fore) => {
+                        model.clavicles.push(ClavicleCoupling {
+                            clav: clav,
+                            upper: upper,
+                            fore: fore,
+                            elev_axis_rest: fr.1,
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+
+        // Glenohumeral shoulder swing-twist cone (adapts automatically to T-pose vs A-pose).
+        match (upper_opt, fore_opt) {
+            (.Some(upper), .Some(fore)) => {
+                let u_dir_raw = rig.rest_world_pos[fore].sub(rig.rest_world_pos[upper])
+                let u_dir = if u_dir_raw.length_sq() > 1.0e-10f32 {
+                    u_dir_raw.normalize_or_zero()
+                } else if left {
+                    lat.neg()
+                } else {
+                    lat
+                }
+                let a = u_dir.cross(math.Vec3.Z)
+                let lift_axis = if a.length_sq() > 1.0e-8f32 {
+                    a.normalize_or_zero()
+                } else {
+                    forward
+                }
+                let fr = fbl_orthonormal_frame(u_dir, lift_axis)
+                let e_tw = fr.0
+                let e_elev = if fr.1.cross(e_tw).dot(math.Vec3.Z) < 0.0f32 { fr.1.neg() } else { fr.1 }
+                let e_horiz = if fr.2.cross(e_tw).dot(forward) < 0.0f32 { fr.2.neg() } else { fr.2 }
+                let rest_elev_from_horiz = std.f32.HALF_PI - ba_anim.v3_angle_between(u_dir, math.Vec3.Z)
+                let min_elev = ba_anim.safe_clamp_f32(deg(-95.0f32) - rest_elev_from_horiz, deg(-115.0f32), deg(-15.0f32))
+                let max_elev = ba_anim.safe_clamp_f32(deg(95.0f32) - rest_elev_from_horiz, deg(45.0f32), deg(145.0f32))
+                model.swing_twist.push((
+                    upper,
+                    SwingTwistSpec {
+                        e_twist: e_tw,
+                        e_swing1: e_elev,
+                        e_swing2: e_horiz,
+                        min_swing1: min_elev,
+                        max_swing1: max_elev,
+                        min_swing2: deg(-55.0f32),
+                        max_swing2: deg(125.0f32),
+                        min_twist: deg(-95.0f32),
+                        max_twist: deg(95.0f32),
+                    },
+                ))
+            }
+            _ => {}
+        }
+
+        // Wrist flex/ext, radial/ulnar deviation, local roll and graded forearm twist.
+        match (fore_opt, hand_opt) {
+            (.Some(fore), .Some(hand)) => {
+                let f_dir_raw = rig.rest_world_pos[hand].sub(rig.rest_world_pos[fore])
+                let f_dir = if f_dir_raw.length_sq() > 1.0e-10f32 {
+                    f_dir_raw.normalize_or_zero()
+                } else {
+                    math.Vec3.X
+                }
+                let fr = fbl_orthonormal_frame(f_dir, forward)
+                let wrist_spec = SwingTwistSpec {
+                    e_twist: fr.0,
+                    e_swing1: fr.1,
+                    e_swing2: fr.2,
+                    min_swing1: WRIST_MIN_FLEX_RAD,
+                    max_swing1: WRIST_MAX_FLEX_RAD,
+                    min_swing2: WRIST_MIN_DEV_RAD,
+                    max_swing2: WRIST_MAX_DEV_RAD,
+                    min_twist: -WRIST_MAX_LOCAL_ROLL_RAD,
+                    max_twist: WRIST_MAX_LOCAL_ROLL_RAD,
+                }
+                let raw_helpers = fbl_detect_forearm_helpers(rig, fore, hand, left)
+                let serial_to_hand = false
+                let hand_copy = hand
+                for hi in 0u64..raw_helpers.len() {
+                    let node_h = hand_copy
+                    if rig_is_ancestor(rig, raw_helpers[hi].idx, mut node_h) {
+                        serial_to_hand = true
+                    }
+                }
+                let helpers = Vec.new<(Option<u64>, TwistHelper)>()
+                for hi in 0u64..raw_helpers.len() {
+                    let h = raw_helpers[hi]
+                    let parent_pos: Option<u64> = .None
+                    match rig.parent[h.idx] {
+                        .Some(p) => {
+                            for hj in 0u64..raw_helpers.len() {
+                                if raw_helpers[hj].idx == p && std.Option.is_none(parent_pos) {
+                                    parent_pos = .Some(hj)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    helpers.push((parent_pos, h))
+                }
+                model.forearms.push(ForearmChain {
+                    fore: fore,
+                    hand: hand,
+                    wrist_spec: wrist_spec,
+                    helpers: helpers,
+                    serial_to_hand: serial_to_hand,
+                })
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Knees (1-DOF hinge 0..150 deg), hips and ankles.
+    for side in 0u64..2u64 {
+        let left = side == 0u64
+        let thigh_role = if left { HumanoidRole.LThigh } else { HumanoidRole.RThigh }
+        let shin_role = if left { HumanoidRole.LShin } else { HumanoidRole.RShin }
+        let foot_role = if left { HumanoidRole.LFoot } else { HumanoidRole.RFoot }
+        let thigh_opt = rig_role_idx(rig, thigh_role)
+        let shin_opt = rig_role_idx(rig, shin_role)
+        let foot_opt = rig_role_idx(rig, foot_role)
+
+        match (thigh_opt, shin_opt, foot_opt) {
+            (.Some(thigh), .Some(shin), .Some(foot)) => {
+                let hinge_idx = model.hinges.len()
+                model.hinges.push(fbl_build_hinge_spec(rig, thigh, shin, foot, forward.neg(), KNEE_MAX_FLEX_RAD))
+                model.hinge_by_mid[shin] = .Some(hinge_idx)
+            }
+            _ => {}
+        }
+
+        match (thigh_opt, shin_opt) {
+            (.Some(thigh), .Some(shin)) => {
+                let t_dir_raw = rig.rest_world_pos[shin].sub(rig.rest_world_pos[thigh])
+                let t_dir = if t_dir_raw.length_sq() > 1.0e-10f32 {
+                    t_dir_raw.normalize_or_zero()
+                } else {
+                    math.Vec3.NEG_Z
+                }
+                let a = t_dir.cross(forward)
+                let hip_flex_axis = if a.length_sq() > 1.0e-8f32 {
+                    a.normalize_or_zero()
+                } else {
+                    lat
+                }
+                let fr = fbl_orthonormal_frame(t_dir, hip_flex_axis)
+                let e_tw = fr.0
+                let e_flex = if fr.1.cross(e_tw).dot(forward) < 0.0f32 { fr.1.neg() } else { fr.1 }
+                let outward = match rig_role_idx(rig, HumanoidRole.Pelvis) {
+                    .Some(pelvis) => {
+                        let d = rig.rest_world_pos[thigh].sub(rig.rest_world_pos[pelvis])
+                        let flat = math.Vec3.new(d.x, d.y, 0.0f32)
+                        if flat.length_sq() > 1.0e-6f32 {
+                            flat.normalize_or_zero()
+                        } else if left {
+                            lat.neg()
+                        } else {
+                            lat
+                        }
+                    }
+                    .None => {
+                        if left {
+                            lat.neg()
+                        } else {
+                            lat
+                        }
+                    }
+                }
+                let e_abd = if fr.2.cross(e_tw).dot(outward) < 0.0f32 { fr.2.neg() } else { fr.2 }
+                model.swing_twist.push((
+                    thigh,
+                    SwingTwistSpec {
+                        e_twist: e_tw,
+                        e_swing1: e_flex,
+                        e_swing2: e_abd,
+                        min_swing1: deg(-45.0f32),
+                        max_swing1: deg(125.0f32),
+                        min_swing2: deg(-35.0f32),
+                        max_swing2: deg(65.0f32),
+                        min_twist: deg(-45.0f32),
+                        max_twist: deg(45.0f32),
+                    },
+                ))
+            }
+            _ => {}
+        }
+
+        match (shin_opt, foot_opt) {
+            (.Some(shin), .Some(foot)) => {
+                let s_dir_raw = rig.rest_world_pos[foot].sub(rig.rest_world_pos[shin])
+                let s_dir = if s_dir_raw.length_sq() > 1.0e-10f32 {
+                    s_dir_raw.normalize_or_zero()
+                } else {
+                    math.Vec3.NEG_Z
+                }
+                let a = forward.cross(math.Vec3.Z)
+                let dorsiflex_axis = if a.length_sq() > 1.0e-8f32 {
+                    a.normalize_or_zero()
+                } else {
+                    math.Vec3.X
+                }
+                let fr = fbl_orthonormal_frame(s_dir, dorsiflex_axis)
+                model.swing_twist.push((
+                    foot,
+                    SwingTwistSpec {
+                        e_twist: fr.0,
+                        e_swing1: fr.1,
+                        e_swing2: fr.2,
+                        min_swing1: deg(-55.0f32),
+                        max_swing1: deg(55.0f32),
+                        min_swing2: deg(-28.0f32),
+                        max_swing2: deg(28.0f32),
+                        min_twist: deg(-30.0f32),
+                        max_twist: deg(30.0f32),
+                    },
+                ))
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Spine, neck and head anatomical cones.
+    for i in 0u64..rig.roles.len() {
+        match rig.roles[i] {
+            .Some(role) => {
+                let is_spine = role == HumanoidRole.Spine || role == HumanoidRole.Spine1 || role == HumanoidRole.Chest
+                if !(is_spine || role == HumanoidRole.Neck || role == HumanoidRole.Head) {
+                    continue
+                }
+                let bounds = if is_spine {
+                    (deg(-22.0f32), deg(30.0f32), deg(22.0f32), deg(25.0f32))
+                } else if role == HumanoidRole.Neck {
+                    (deg(-35.0f32), deg(40.0f32), deg(30.0f32), deg(42.0f32))
+                } else {
+                    (deg(-35.0f32), deg(40.0f32), deg(30.0f32), deg(48.0f32))
+                }
+                let min_flex = bounds.0
+                let max_swing1 = bounds.1
+                let max_lat = bounds.2
+                let max_tw = bounds.3
+                let fr = fbl_orthonormal_frame(math.Vec3.Z, lat)
+                let e_tw = fr.0
+                let e_flex = if fr.1.cross(e_tw).dot(forward) < 0.0f32 { fr.1.neg() } else { fr.1 }
+                model.swing_twist.push((
+                    i,
+                    SwingTwistSpec {
+                        e_twist: e_tw,
+                        e_swing1: e_flex,
+                        e_swing2: fr.2,
+                        min_swing1: min_flex,
+                        max_swing1: max_swing1,
+                        min_swing2: -max_lat,
+                        max_swing2: max_lat,
+                        min_twist: -max_tw,
+                        max_twist: max_tw,
+                    },
+                ))
+            }
+            .None => {}
+        }
+    }
+
+    model
+}
+
+priv fn fbl_clamp_forearm_and_wrist_no_fk(mut rig: Rig, chain: ForearmChain) {
+    let spec = chain.wrist_spec
+    let r_fore = rig.rest_world_rot[chain.fore]
+    let rest_fore_to_hand = r_fore.inverse().mul(rig.rest_world_rot[chain.hand])
+    let cur_fore_to_hand = rig.world_rot[chain.fore].inverse().mul(rig.world_rot[chain.hand])
+    let q_rel = cur_fore_to_hand.mul(rest_fore_to_hand.inverse())
+    let d_total = canonical_quat(math.Quat.normalize_or_identity(r_fore.mul(q_rel).mul(r_fore.inverse())))
+
+    let dec = fbl_decompose_swing_twist(d_total, spec.e_twist, spec.e_swing1, spec.e_swing2)
+    let t1 = dec.0
+    let t2 = dec.1
+    let raw_total_roll = dec.2
+    let swing = fbl_clamp_elliptical_swing(
+        t1,
+        t2,
+        spec.min_swing1,
+        spec.max_swing1,
+        spec.min_swing2,
+        spec.max_swing2,
+    )
+    let c1 = swing.0
+    let c2 = swing.1
+
+    if chain.helpers.is_empty() {
+        let carpal_roll = ba_anim.safe_clamp_f32(raw_total_roll, spec.min_twist, spec.max_twist)
+        let d_clamped = fbl_compose_swing_twist(c1, c2, carpal_roll, spec.e_twist, spec.e_swing1, spec.e_swing2)
+        rig_set_anatomical_delta_no_fk(mut rig, chain.hand, d_clamped)
+        return
+    }
+
+    let total_roll = raw_total_roll
+
+    // When helpers are parallel siblings of hand (not ancestors), include forearm
+    // pronation already distributed onto the helpers so repeated passes stay idempotent.
+    if !chain.serial_to_hand {
+        let top_idx: Option<u64> = .None
+        let top_alpha: f32 = 0.0f32
+        for k in 0u64..chain.helpers.len() {
+            let h = chain.helpers[k].1
+            let better = std.Option.is_none(top_idx) || ba_anim.f32_total_cmp(h.alpha, top_alpha) != std.Ordering.Less
+            if better {
+                top_idx = .Some(h.idx)
+                top_alpha = h.alpha
+            }
+        }
+        match top_idx {
+            .Some(ti) => {
+                if top_alpha > 1.0e-3f32 {
+                    let d_h = rig_anatomical_delta(rig, ti)
+                    let hdec = fbl_decompose_swing_twist(d_h, spec.e_twist, spec.e_swing1, spec.e_swing2)
+                    total_roll = total_roll + hdec.2 / top_alpha
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let max_combined = FOREARM_MAX_TWIST_RAD + WRIST_MAX_LOCAL_ROLL_RAD
+    let clamped_total = ba_anim.safe_clamp_f32(total_roll, -max_combined, max_combined)
+    let forearm_roll = ba_anim.safe_clamp_f32(clamped_total * 0.85f32, -FOREARM_MAX_TWIST_RAD, FOREARM_MAX_TWIST_RAD)
+    let carpal_roll = ba_anim.safe_clamp_f32(clamped_total - forearm_roll, -WRIST_MAX_LOCAL_ROLL_RAD, WRIST_MAX_LOCAL_ROLL_RAD)
+
+    let cums = Vec.filled(chain.helpers.len(), 0.0f32)
+    for pos in 0u64..chain.helpers.len() {
+        let parent_pos = chain.helpers[pos].0
+        let h = chain.helpers[pos].1
+        let parent_cum: f32 = 0.0f32
+        match parent_pos {
+            .Some(p) => {
+                if p < cums.len() {
+                    parent_cum = cums[p]
+                }
+            }
+            .None => {}
+        }
+        let target_cum = h.alpha * forearm_roll
+        let local_twist = target_cum - parent_cum
+        if pos < cums.len() {
+            cums[pos] = target_cum
+        }
+        rig_set_anatomical_delta_no_fk(mut rig, h.idx, math.Quat.from_axis_angle(spec.e_twist, local_twist))
+    }
+
+    let d_hand_local = fbl_compose_swing_twist(c1, c2, carpal_roll, spec.e_twist, spec.e_swing1, spec.e_swing2)
+    rig_set_anatomical_delta_no_fk(mut rig, chain.hand, d_hand_local)
+}
+
+priv fn fbl_apply_scapulohumeral_clavicle_rhythm_no_fk(mut rig: Rig, model: BiomechanicalModel) {
+    for k in 0u64..model.clavicles.len() {
+        let c = model.clavicles[k]
+        let arm_vec = rig.world_pos[c.fore].sub(rig.world_pos[c.upper])
+        if arm_vec.length_sq() < 1.0e-8f32 {
+            continue
+        }
+        let elev_deg = ba_anim.f32_to_deg(ba_anim.v3_angle_between(math.Vec3.NEG_Z, arm_vec.normalize_or_zero()))
+        if elev_deg <= 75.0f32 {
+            continue
+        }
+        let target_lift_rad = deg(ba_anim.safe_clamp_f32((elev_deg - 75.0f32) * 0.30f32, 0.0f32, 28.0f32))
+        let cur_d = rig_anatomical_delta(rig, c.clav)
+        let clav_dir = rig.rest_world_pos[c.upper].sub(rig.rest_world_pos[c.clav]).normalize_or_zero()
+        let base_dir = if clav_dir.length_sq() > 0.5f32 {
+            clav_dir
+        } else {
+            math.Vec3.X
+        }
+        let fr = fbl_orthonormal_frame(base_dir, c.elev_axis_rest)
+        let e_tw = fr.0
+        let e_s1 = fr.1
+        let e_s2 = fr.2
+        let dec = fbl_decompose_swing_twist(cur_d, e_tw, e_s1, e_s2)
+        let s1_0 = dec.0
+        let s2 = dec.1
+        let tw = dec.2
+        let sign = if e_s1.cross(e_tw).dot(math.Vec3.Z) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let s1 = if sign > 0.0f32 {
+            std.f32.max(s1_0, target_lift_rad)
+        } else {
+            std.f32.min(s1_0, -target_lift_rad)
+        }
+        let next_d = fbl_compose_swing_twist(s1, s2, tw, e_tw, e_s1, e_s2)
+        rig_set_anatomical_delta_no_fk(mut rig, c.clav, next_d)
+    }
+}
+
+priv fn enforce_biomechanical_limits(mut rig: Rig, model: BiomechanicalModel) {
+    fbl_apply_scapulohumeral_clavicle_rhythm_no_fk(mut rig, model)
+    for k in 0u64..model.swing_twist.len() {
+        let entry = model.swing_twist[k]
+        let idx = entry.0
+        let spec = entry.1
+        let d = rig_anatomical_delta(rig, idx)
+        let clamped = fbl_clamp_swing_twist_quat(d, spec)
+        rig_set_anatomical_delta_no_fk(mut rig, idx, clamped)
+    }
+    for k in 0u64..model.hinges.len() {
+        let hinge = model.hinges[k]
+        let clamped = fbl_compute_clamped_hinge_delta(rig, hinge)
+        rig_set_anatomical_delta_no_fk(mut rig, hinge.mid, clamped)
+    }
+    rig_fk_active(mut rig)
+    if !model.forearms.is_empty() {
+        for k in 0u64..model.forearms.len() {
+            fbl_clamp_forearm_and_wrist_no_fk(mut rig, model.forearms[k])
+        }
+        rig_fk_active(mut rig)
+    }
+}
+
+priv fn parse_vec3(v: [f32; 3], what: str) -> math.Vec3 fails { ba_anim.AnimError } {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(v[i]) {
+            fail ba_anim.err("${what} must contain finite values")
+        }
+    }
+    math.Vec3.new(v[0], v[1], v[2])
+}
+
+priv fn parse_quat(v: [f32; 4], what: str) -> math.Quat fails { ba_anim.AnimError } {
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(v[i]) {
+            fail ba_anim.err("${what} must contain finite values")
+        }
+    }
+    let q = math.Quat.from_xyzw(v[0], v[1], v[2], v[3])
+    if !(math.Quat.length_sq(q) > 1.0e-12f32) {
+        fail ba_anim.err("${what} must be a non-zero quaternion")
+    }
+    math.Quat.normalize_or_identity(q)
+}
+
+priv fn walk_order(i: u64, children: Vec<Vec<u64>>, mut state: Vec<u8>, mut order: Vec<u64>, mut order_pos: Vec<u64>, mut subtree_end: Vec<u64>) -> () fails { ba_anim.AnimError } {
+    state[i] = 1u8
+    order_pos[i] = order.len()
+    order.push(i)
+    let stack_nodes = Vec.new<u64>()
+    let stack_next = Vec.new<u64>()
+    stack_nodes.push(i)
+    stack_next.push(0u64)
+    while !stack_nodes.is_empty() {
+        let top = stack_nodes.len() - 1u64
+        let node = stack_nodes[top]
+        let ci = stack_next[top]
+        if ci < children[node].len() {
+            stack_next[top] = ci + 1u64
+            let c = children[node][ci]
+            if state[c] == 1u8 {
+                fail ba_anim.err("joint hierarchy contains a cycle")
+            }
+            if state[c] == 0u8 {
+                state[c] = 1u8
+                order_pos[c] = order.len()
+                order.push(c)
+                stack_nodes.push(c)
+                stack_next.push(0u64)
+            }
+        } else {
+            subtree_end[node] = order.len()
+            state[node] = 2u8
+            stack_nodes.truncate(top)
+            stack_next.truncate(top)
+        }
+    }
+}
+
+priv fn arc_between(from: math.Vec3, to: math.Vec3) -> math.Quat {
+    let fl = from.length()
+    let tl = to.length()
+    if fl < 1.0e-7f32 || tl < 1.0e-7f32 {
+        return math.Quat.IDENTITY
+    }
+    let a = from.scale(1.0f32 / fl)
+    let b = to.scale(1.0f32 / tl)
+    let dot = a.dot(b)
+    if dot > 0.999_999f32 {
+        return math.Quat.IDENTITY
+    }
+    if dot < -0.999_999f32 {
+        let axis = a.cross(math.Vec3.X)
+        let axis2 = if axis.length_sq() < 1.0e-8f32 { a.cross(math.Vec3.Y) } else { axis }
+        let axis3 = if axis2.length_sq() < 1.0e-8f32 { a.cross(math.Vec3.Z) } else { axis2 }
+        return math.Quat.from_axis_angle(axis3.normalize_or_zero(), std.f32.PI)
+    }
+    math.Quat.from_rotation_arc(a, b)
+}
+
+priv fn aim_joint(mut rig: Rig, joint: u64, end: u64, target: math.Vec3, weight: f32) {
+    if joint == end || weight <= 0.0f32 {
+        return
+    }
+    let from = rig.world_pos[end].sub(rig.world_pos[joint])
+    let to = target.sub(rig.world_pos[joint])
+    let delta = arc_between(from, to)
+    if fbl_quat_is_identity(delta) {
+        return
+    }
+    let damped = math.Quat.slerp(math.Quat.IDENTITY, delta, ba_anim.safe_clamp_f32(weight, 0.0f32, 1.0f32))
+    rig_rotate_world(mut rig, joint, damped)
+}
+
+priv fn solve_two_bone(mut rig: Rig, model: BiomechanicalModel, root: u64, mid: u64, end: u64, target: math.Vec3, pole: math.Vec3) {
+    let l1 = rig_segment_len(rig, root, mid)
+    let l2 = rig_segment_len(rig, mid, end)
+    if l1 < 1.0e-5f32 || l2 < 1.0e-5f32 {
+        return
+    }
+    let hinge: Option<HingeSpec> = .None
+    if mid < model.hinge_by_mid.len() {
+        match model.hinge_by_mid[mid] {
+            .Some(idx) => {
+                if idx < model.hinges.len() {
+                    hinge = .Some(model.hinges[idx])
+                }
+            }
+            .None => {}
+        }
+    }
+    let root_pos = rig.world_pos[root]
+    let delta = target.sub(root_pos)
+    let raw_dist = delta.length()
+    let dir = if raw_dist > 1.0e-6f32 {
+        delta.scale(1.0f32 / raw_dist)
+    } else {
+        let cur = rig.world_pos[mid].sub(root_pos)
+        if cur.length() > 1.0e-6f32 {
+            cur.normalize_or_zero()
+        } else {
+            math.Vec3.X
+        }
+    }
+    let max_reach = l1 + l2
+    let geom_min = std.f32.abs(l1 - l2) + 1.0e-5f32
+    let min_reach = geom_min
+    match hinge {
+        .Some(h) => {
+            let d2 = l1 * l1 + l2 * l2 + 2.0f32 * l1 * l2 * std.f32.cos(h.max_flex)
+            min_reach = std.f32.max(geom_min, std.f32.sqrt(std.f32.max(d2, 1.0e-8f32)))
+        }
+        .None => {}
+    }
+    let d = ba_anim.safe_clamp_f32(raw_dist, std.f32.min(min_reach, max_reach), max_reach)
+    let cos_a = ba_anim.safe_clamp_f32((l1 * l1 + d * d - l2 * l2) / (2.0f32 * l1 * d), -1.0f32, 1.0f32)
+    let sin_a = std.f32.sqrt(std.f32.max(1.0f32 - cos_a * cos_a, 0.0f32))
+
+    let perpendicular_0 = pole.sub(dir.scale(pole.dot(dir)))
+    let perpendicular_1 = if perpendicular_0.length_sq() < 1.0e-8f32 {
+        let cur_mid = rig.world_pos[mid].sub(root_pos)
+        cur_mid.sub(dir.scale(cur_mid.dot(dir)))
+    } else {
+        perpendicular_0
+    }
+    let perpendicular_2 = if perpendicular_1.length_sq() < 1.0e-8f32 {
+        let alt = if dir.cross(math.Vec3.X).length_sq() > 1.0e-6f32 {
+            math.Vec3.X
+        } else {
+            math.Vec3.Y
+        }
+        dir.cross(alt)
+    } else {
+        perpendicular_1
+    }
+    let perpendicular = perpendicular_2.normalize_or_zero()
+
+    let mid_target = root_pos.add(dir.scale(l1 * cos_a)).add(perpendicular.scale(l1 * sin_a))
+    let end_target = root_pos.add(dir.scale(d))
+
+    let cur1 = rig.world_pos[mid].sub(root_pos)
+    let des1 = mid_target.sub(root_pos)
+    rig_rotate_world(mut rig, root, arc_between(cur1, des1))
+
+    // Align proximal bone twist so mid's 1-DOF hinge axis matches the bend plane
+    // before clamping, then clamp root to its anatomical cone and aim mid via hinge.
+    match hinge {
+        .Some(h) => {
+            let des2 = end_target.sub(mid_target)
+            let plane_n = des1.cross(des2)
+            let axis1 = des1.normalize_or_zero()
+            if plane_n.length_sq() > 1.0e-8f32 && axis1.length_sq() > 0.5f32 {
+                let desired_h = plane_n.normalize_or_zero()
+                let cur_h = rig.world_rot[root].mul_vec3(h.h_in_root)
+                let cur_p = cur_h.sub(axis1.scale(cur_h.dot(axis1))).normalize_or_zero()
+                let des_p = desired_h.sub(axis1.scale(desired_h.dot(axis1))).normalize_or_zero()
+                if cur_p.length_sq() > 0.5f32 && des_p.length_sq() > 0.5f32 {
+                    let twist_angle = std.f32.atan2(axis1.dot(cur_p.cross(des_p)), cur_p.dot(des_p))
+                    rig_rotate_world(mut rig, root, math.Quat.from_axis_angle(axis1, twist_angle))
+                }
+            }
+            for k in 0u64..model.swing_twist.len() {
+                let idx_k = model.swing_twist[k].0
+                if idx_k == root {
+                    let spec = model.swing_twist[k].1
+                    let d_root = rig_anatomical_delta(rig, root)
+                    rig_set_anatomical_delta(mut rig, root, fbl_clamp_swing_twist_quat(d_root, spec))
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let cur2 = rig.world_pos[end].sub(rig.world_pos[mid])
+    let des2b = end_target.sub(rig.world_pos[mid])
+    rig_rotate_world(mut rig, mid, arc_between(cur2, des2b))
+    match hinge {
+        .Some(h) => {
+            fbl_clamp_hinge_joint(mut rig, h)
+        }
+        .None => {}
+    }
+}
+
+priv fn arm_pole(rig: Rig, forward: math.Vec3, left: bool, root: u64, mid: u64) -> math.Vec3 {
+    let v = rig.rest_world_pos[mid].sub(rig.rest_world_pos[root])
+    let flat = math.Vec3.new(v.x, v.y, 0.0f32)
+    let rest_out = if flat.length_sq() > 1.0e-6f32 {
+        flat.normalize_or_zero()
+    } else if left {
+        math.Vec3.NEG_X
+    } else {
+        math.Vec3.X
+    }
+    let pole = forward.neg().scale(0.75f32).add(math.Vec3.NEG_Z.scale(0.55f32)).add(rest_out.scale(0.35f32))
+    if pole.length_sq() < 1.0e-6f32 {
+        forward.neg()
+    } else {
+        pole
+    }
+}
+
+priv fn determine_forward(rig: Rig) -> math.Vec3 {
+    for side in 0u64..2u64 {
+        let foot_role = if side == 0u64 { HumanoidRole.LFoot } else { HumanoidRole.RFoot }
+        let toe_role = if side == 0u64 { HumanoidRole.LToe } else { HumanoidRole.RToe }
+        match (rig_role_idx(rig, foot_role), rig_role_idx(rig, toe_role)) {
+            (.Some(foot), .Some(toe)) => {
+                let offset = rig.rest_world_pos[toe].sub(rig.rest_world_pos[foot])
+                let flat = math.Vec3.new(offset.x, offset.y, 0.0f32)
+                if flat.length() > 1.0e-4f32 {
+                    return flat.normalize_or_zero()
+                }
+            }
+            _ => {}
+        }
+    }
+    math.Vec3.NEG_Y
+}
+
+priv fn flat_foot_rot(rig: Rig, ankle: u64, toe: Option<u64>) -> math.Quat {
+    let rest_rot = rig.rest_world_rot[ankle]
+    match toe {
+        .Some(toe_idx) => {
+            let rest_offset = rig.rest_world_pos[toe_idx].sub(rig.rest_world_pos[ankle])
+            let horizontal = math.Vec3.new(rest_offset.x, rest_offset.y, 0.0f32)
+            if rest_offset.length_sq() > 1.0e-8f32 && horizontal.length_sq() > 1.0e-8f32 {
+                let delta = arc_between(rest_offset, horizontal)
+                return math.Quat.normalize_or_identity(delta.mul(rest_rot))
+            }
+        }
+        .None => {}
+    }
+    rest_rot
+}

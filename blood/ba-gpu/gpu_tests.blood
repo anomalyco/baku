@@ -1,0 +1,4289 @@
+namespace ba_gpu
+
+// Tests for the pure-Blood GPU vertical slice: BGPU wire format, shader source
+// freshness/emission, CPU-only hook ops, and real Metal/Vulkan solver parity.
+
+// ---------------------------------------------------------------------------
+// Small vector, quaternion and math helpers
+// ---------------------------------------------------------------------------
+
+priv fn gt_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+priv fn gt_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn gt_v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0u64] * s, a[1u64] * s, a[2u64] * s]
+}
+
+priv fn gt_v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn gt_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+priv fn gt_v3_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(gt_v3_dot(a, a))
+}
+
+priv fn gt_v3_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    gt_v3_len(gt_v3_sub(a, b))
+}
+
+priv fn gt_v3_normalize(a: [f32; 3]) -> [f32; 3] {
+    let l = gt_v3_len(a)
+    if l == 0.0f32 { return [0.0f32, 0.0f32, 0.0f32] }
+    gt_v3_scale(a, 1.0f32 / l)
+}
+
+priv fn gt_angle_between_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let denom = gt_v3_len(a) * gt_v3_len(b)
+    let c = if denom == 0.0f32 { 0.0f32 } else { gt_v3_dot(a, b) / denom }
+    let clamped = std.f32.clamp(c, -1.0f32, 1.0f32)
+    std.f32.acos(clamped) * (180.0f32 / std.f32.PI)
+}
+
+priv fn gt_d3_from(a: [f32; 3]) -> [f64; 3] {
+    [a[0u64].to_f64(), a[1u64].to_f64(), a[2u64].to_f64()]
+}
+
+priv fn gt_d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+priv fn gt_d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn gt_quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let l = std.f32.sqrt(
+        q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64],
+    )
+    if l == 0.0f32 { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    [q[0u64] / l, q[1u64] / l, q[2u64] / l, q[3u64] / l]
+}
+
+priv fn gt_quat_inv(q: [f32; 4]) -> [f32; 4] {
+    gt_quat_normalize([-q[0u64], -q[1u64], -q[2u64], q[3u64]])
+}
+
+priv fn gt_quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let b = [q[0u64], q[1u64], q[2u64]]
+    let w = q[3u64]
+    let b2 = gt_v3_dot(b, b)
+    let t1 = gt_v3_scale(v, w * w - b2)
+    let t2 = gt_v3_scale(b, 2.0f32 * gt_v3_dot(v, b))
+    let t3 = gt_v3_scale(gt_v3_cross(b, v), 2.0f32 * w)
+    gt_v3_add(gt_v3_add(t1, t2), t3)
+}
+
+priv fn gt_quat_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    let c = std.f32.cos(half)
+    [axis[0u64] * s, axis[1u64] * s, axis[2u64] * s, c]
+}
+
+// Matches glam Quat::from_euler(EulerRot::XYZ, x, y, z).
+priv fn gt_quat_from_euler_xyz(x: f32, y: f32, z: f32) -> [f32; 4] {
+    let ti = x * 0.5f32
+    let tj = -y * 0.5f32
+    let th = z * 0.5f32
+    let si = std.f32.sin(ti)
+    let ci = std.f32.cos(ti)
+    let sj = std.f32.sin(tj)
+    let cj = std.f32.cos(tj)
+    let sh = std.f32.sin(th)
+    let ch = std.f32.cos(th)
+    let cc = ci * ch
+    let cs = ci * sh
+    let sc = si * ch
+    let ss = si * sh
+    [
+        cj * sc - sj * cs,
+        -(cj * ss + sj * cc),
+        cj * cs - sj * sc,
+        cj * cc + sj * ss,
+    ]
+}
+
+priv fn gt_quat_from_rotation_arc(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
+    let one_minus_eps = 1.0f32 - 2.0f32 * std.f32.EPSILON
+    let d = gt_v3_dot(from, to)
+    if d > one_minus_eps {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    if d < -one_minus_eps {
+        return [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let c = gt_v3_cross(from, to)
+    gt_quat_normalize([c[0u64], c[1u64], c[2u64], 1.0f32 + d])
+}
+
+priv fn gt_quat_abs_diff_eq(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+    std.f32.abs(a[0u64] - b[0u64]) <= eps
+        && std.f32.abs(a[1u64] - b[1u64]) <= eps
+        && std.f32.abs(a[2u64] - b[2u64]) <= eps
+        && std.f32.abs(a[3u64] - b[3u64]) <= eps
+}
+
+priv fn gt_require_gpu_value(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1" || std.text.eq_ignore_ascii_case(s, "true")
+        .None => false
+    }
+}
+
+priv fn gt_blake3_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// shader_sources freshness and Slang codegen emitter
+// ---------------------------------------------------------------------------
+
+priv fn gt_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn gt_shader_sources_test() needs { std.sys.Env, std.sys.Fs } {
+    let sources: Vec<(str, str, str, str)> = try {
+        all_shader_sources()?
+    } catch {
+        WireError { .. } => {
+            assert false
+            Vec.new<(str, str, str, str)>()
+        }
+    }
+    assert sources.len() == 9u64
+    match std.sys.Env.var("BAKU_EMIT_SLANG_DIR") {
+        .Some(dir) => {
+            if dir.len() > 0u64 {
+                let made = try {
+                    std.sys.Fs.make_dir_all(dir)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                assert made
+                for entry in sources {
+                    let (pkg, kernel, slang, _expected) = entry
+                    let base = "${pkg}__${kernel}"
+                    gt_write_text(std.path.join_in(std.path.host_flavor(), dir, "${base}.slang"), slang)
+                    gt_write_text(std.path.join_in(std.path.host_flavor(), dir, "${base}.hash"), gt_blake3_hex(slang))
+                }
+                return
+            }
+        }
+        .None => {}
+    }
+    for entry in sources {
+        let (pkg, kernel, slang, hash) = entry
+        assert pkg.len() > 0u64
+        assert kernel.len() > 0u64
+        assert hash.len() == 64u64
+        assert slang.len() > 0u64
+        assert gt_blake3_hex(slang) == hash
+        assert slang.contains("pr_params")
+    }
+}
+
+test "shader_sources freshness and codegen emitter for all nine kernels" {
+    provide { std.sys.Host } {
+        gt_shader_sources_test()
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// BGPU v1 wire codec roundtrip and edge-case tests
+// ---------------------------------------------------------------------------
+
+priv fn gt_wire_bake_run_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_bake_run(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_bake_settings_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_bake_settings(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_probe_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_probe_info(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_remesh_mesh_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_remesh_mesh(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_remesh_run_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_remesh_run(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_remesh_adaptive_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_remesh_adaptive(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_remesh_boolean_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_remesh_boolean(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_remesh_decimate_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_remesh_decimate(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_rigid_req_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_rigid_req(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_points_rejects(data: [u8]) -> bool {
+    let ok = try {
+        let _ = decode_points(data)?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_bool_rejects(b: u8) -> bool {
+    let data = Vec.new<u8>()
+    data.push(b)
+    let r = Reader.new()
+    let ok = try {
+        let _ = r.read_bool(data.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_u32vec_rejects(count: u64) -> bool {
+    let w = Writer.with_header()
+    w.write_u64(count)
+    let bytes = Writer.into_vec(move w)
+    let r = Reader.new()
+    let ok = try {
+        let _ = r.read_header(bytes.view_of())?
+        let _ = r.read_u32_vec(bytes.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_opt_tag_rejects(tag: u8) -> bool {
+    let w = Writer.with_header()
+    w.write_u8(tag)
+    let bytes = Writer.into_vec(move w)
+    let r = Reader.new()
+    let ok = try {
+        let _ = r.read_header(bytes.view_of())?
+        let _ = r.read_opt_f64(bytes.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    !ok
+}
+
+priv fn gt_wire_write_remesh_mesh(mut w: Writer, m: RemeshMesh) {
+    w.write_u64(m.positions.len())
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        w.write_f32x3(m.positions[i])
+        i += 1u64
+    }
+    w.write_u64(m.triangles.len())
+    i = 0u64
+    while i < m.triangles.len() {
+        w.write_u32x3(m.triangles[i])
+        i += 1u64
+    }
+    w.write_u64(m.materials.len())
+    i = 0u64
+    while i < m.materials.len() {
+        w.write_u32(m.materials[i])
+        i += 1u64
+    }
+    w.write_u64(m.uvs.len())
+    i = 0u64
+    while i < m.uvs.len() {
+        let uv = m.uvs[i]
+        w.write_f32x2(uv[0u64])
+        w.write_f32x2(uv[1u64])
+        w.write_f32x2(uv[2u64])
+        i += 1u64
+    }
+}
+
+priv fn gt_wire_write_remesh_settings(mut w: Writer, s: RemeshSettings) {
+    w.write_f32(s.voxel_size)
+    w.write_u32(s.mode)
+    w.write_f32(s.smooth_radius)
+    w.write_bool(s.transfer_attributes)
+    w.write_u64(s.budget_bytes)
+}
+
+priv fn gt_wire_write_rigid_pose(mut w: Writer, p: RigidPose) {
+    w.write_f32x3(p.pos)
+    w.write_f32x4(p.rot)
+}
+
+priv fn gt_wire_write_rigid_shape(mut w: Writer, move s: RigidShape) {
+    match s {
+        .Sphere { radius } => {
+            w.write_u32(0u32)
+            w.write_f32(radius)
+        }
+        .Box { half } => {
+            w.write_u32(1u32)
+            w.write_f32x3(half)
+        }
+        .Capsule { radius, half_segment } => {
+            w.write_u32(2u32)
+            w.write_f32(radius)
+            w.write_f32(half_segment)
+        }
+        .Hull { vertices, faces } => {
+            w.write_u32(3u32)
+            w.write_u64(vertices.len())
+            let i: u64 = 0u64
+            while i < vertices.len() {
+                w.write_f32x3(vertices[i])
+                i += 1u64
+            }
+            w.write_u64(faces.len())
+            i = 0u64
+            while i < faces.len() {
+                w.write_u32x3(faces[i])
+                i += 1u64
+            }
+        }
+        .Mesh { vertices, faces } => {
+            w.write_u32(4u32)
+            w.write_u64(vertices.len())
+            let i: u64 = 0u64
+            while i < vertices.len() {
+                w.write_f32x3(vertices[i])
+                i += 1u64
+            }
+            w.write_u64(faces.len())
+            i = 0u64
+            while i < faces.len() {
+                w.write_u32x3(faces[i])
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn gt_wire_write_rigid_body_tail(
+    mut w: Writer,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    vel: [f32; 3],
+    ang_vel: [f32; 3],
+    mass: f32,
+    friction: f32,
+    restitution: f32,
+    linear_damping: f32,
+    angular_damping: f32,
+    keys: Vec<RigidPose>,
+) {
+    w.write_f32x3(pos)
+    w.write_f32x4(rot)
+    w.write_f32x3(vel)
+    w.write_f32x3(ang_vel)
+    w.write_f32(mass)
+    w.write_f32(friction)
+    w.write_f32(restitution)
+    w.write_f32(linear_damping)
+    w.write_f32(angular_damping)
+    w.write_u64(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        gt_wire_write_rigid_pose(mut w, keys[i])
+        i += 1u64
+    }
+}
+
+priv fn gt_wire_write_rigid_settings(mut w: Writer, s: RigidSettings) {
+    w.write_u32(s.frames)
+    w.write_f32(s.fps)
+    w.write_f32x3(s.gravity)
+    w.write_u32(s.substeps)
+    w.write_u32(s.iterations)
+    w.write_u64(s.budget_bytes)
+}
+
+priv fn gt_wire_write_rigid_empty_body(mut w: Writer, move shape: RigidShape, pos_z: f32, mass: f32) {
+    gt_wire_write_rigid_shape(mut w, move shape)
+    let keys = Vec.new<RigidPose>()
+    gt_wire_write_rigid_body_tail(
+        mut w,
+        [0.0f32, 0.0f32, pos_z],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        mass,
+        0.5f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        keys,
+    )
+}
+
+priv fn gt_wire_rigid_simple_payload() -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_u64(2u64)
+    gt_wire_write_rigid_empty_body(
+        mut w,
+        RigidShape.Box { half: [20.0f32, 20.0f32, 0.01f32] },
+        -0.01f32,
+        0.0f32,
+    )
+    gt_wire_write_rigid_empty_body(
+        mut w,
+        RigidShape.Sphere { radius: 0.25f32 },
+        1.0f32,
+        1.0f32,
+    )
+    let s = RigidSettings {
+        frames: 8u32,
+        fps: 24.0f32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        substeps: 6u32,
+        iterations: 4u32,
+        budget_bytes: 1u64 << 30u64,
+    }
+    gt_wire_write_rigid_settings(mut w, s)
+    Writer.into_vec(move w)
+}
+
+priv fn gt_wire_bake_settings_payload() -> Vec<u8> {
+    let maps = Vec.new<u32>()
+    maps.push(0u32)
+    maps.push(8u32)
+    let s = BakeSettings {
+        resolution: 64u32,
+        maps: maps,
+        format_tag: 2u32,
+        directx: true,
+        aa: 2u32,
+        ao_samples: 8u32,
+        ao_distance: 1.5f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.2f32,
+        margin_px: 4u32,
+    }
+    encode_bake_settings(s)
+}
+
+priv fn gt_wire_bake_run_payload() -> Vec<u8> {
+    let maps = Vec.new<u32>()
+    maps.push(0u32)
+    let settings = BakeSettings {
+        resolution: 16u32,
+        maps: maps,
+        format_tag: 0u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let c0 = BakeCorner {
+        position: [0.0f32, 0.0f32, 0.0f32],
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        uv: [0.0f32, 0.0f32],
+        color: [0.1f32, 0.2f32, 0.3f32],
+    }
+    let c1 = BakeCorner {
+        position: [1.0f32, 0.0f32, 0.0f32],
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        uv: [1.0f32, 0.0f32],
+        color: [0.1f32, 0.2f32, 0.3f32],
+    }
+    let c2 = BakeCorner {
+        position: [0.0f32, 1.0f32, 0.0f32],
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        uv: [0.0f32, 1.0f32],
+        color: [0.1f32, 0.2f32, 0.3f32],
+    }
+    let tris = Vec.new<BakeTriangle>()
+    tris.push(BakeTriangle { corners: [c0, c1, c2], material: 0x432123u32 })
+    let req = BakeRunReq {
+        settings: settings,
+        low: BakeTriSlice { triangles: tris },
+        high: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+        cage: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+    }
+    encode_bake_run(req)
+}
+
+priv fn gt_wire_remesh_mesh_payload() -> Vec<u8> {
+    let m = RemeshMesh {
+        positions: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    encode_remesh_mesh(m)
+}
+
+priv fn gt_wire_points_payload() -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_u64(2u64)
+    w.write_f32x3([0.0f32, 0.0f32, 0.0f32])
+    w.write_f32x3([1.0f32, 2.0f32, 3.0f32])
+    Writer.into_vec(move w)
+}
+
+priv fn gt_wire_edge_checks() {
+    let nan_f32 = std.f32.from_bits(0x7FC12345u32)
+    let inf_f32 = std.f32.from_bits(0x7F800000u32)
+    let ninf_f32 = std.f32.from_bits(0xFF800000u32)
+    let negzero = std.f32.from_bits(0x80000000u32)
+    let nan_f64 = std.f64.from_bits(0x7FF8000012345678u64)
+
+    assert std.f32.to_bits(nan_f32) == 0x7FC12345u32
+    assert std.f32.to_bits(inf_f32) == 0x7F800000u32
+    assert std.f32.to_bits(ninf_f32) == 0xFF800000u32
+    assert std.f32.to_bits(negzero) == 0x80000000u32
+    assert std.f64.to_bits(nan_f64) == 0x7FF8000012345678u64
+
+    // Header magic / version / truncation / trailing checks.
+    let probe = ProbeInfo {
+        available: true,
+        backend: 2u8,
+        max_buffer_size: 1024u64,
+        max_storage_buffers: 8u32,
+        max_wg_storage: 16u32,
+        max_wg_invocations: 64u32,
+        max_wg_per_dim: 1024u32,
+        adapter: "probe",
+    }
+    let probe_bytes = encode_probe_info(probe)
+    assert probe_bytes.len() > 8u64
+    for cut in 0u64..probe_bytes.len() {
+        assert gt_wire_probe_rejects(probe_bytes[0u64..cut])
+    }
+    let bad_magic = Vec.with_capacity<u8>(probe_bytes.len())
+    bad_magic.push_bytes(probe_bytes.view_of())
+    bad_magic[0u64] = bad_magic[0u64] ^ 4u8
+    assert gt_wire_probe_rejects(bad_magic.view_of())
+    let bad_version = Vec.with_capacity<u8>(probe_bytes.len())
+    bad_version.push_bytes(probe_bytes.view_of())
+    bad_version[4u64] = 2u8
+    assert gt_wire_probe_rejects(bad_version.view_of())
+    let trailing = Vec.with_capacity<u8>(probe_bytes.len() + 1u64)
+    trailing.push_bytes(probe_bytes.view_of())
+    trailing.push(0xEEu8)
+    assert gt_wire_probe_rejects(trailing.view_of())
+
+    let bake_settings_bytes = gt_wire_bake_settings_payload()
+    for cut in 0u64..bake_settings_bytes.len() {
+        assert gt_wire_bake_settings_rejects(bake_settings_bytes[0u64..cut])
+    }
+    let bake_run_bytes = gt_wire_bake_run_payload()
+    for cut in 0u64..bake_run_bytes.len() {
+        assert gt_wire_bake_run_rejects(bake_run_bytes[0u64..cut])
+    }
+    let trailing_run = Vec.with_capacity<u8>(bake_run_bytes.len() + 1u64)
+    trailing_run.push_bytes(bake_run_bytes.view_of())
+    trailing_run.push(9u8)
+    assert gt_wire_bake_run_rejects(trailing_run.view_of())
+    let bad_magic_run = Vec.with_capacity<u8>(bake_run_bytes.len())
+    bad_magic_run.push_bytes(bake_run_bytes.view_of())
+    bad_magic_run[1u64] = bad_magic_run[1u64] ^ 1u8
+    assert gt_wire_bake_run_rejects(bad_magic_run.view_of())
+    let bad_version_run = Vec.with_capacity<u8>(bake_run_bytes.len())
+    bad_version_run.push_bytes(bake_run_bytes.view_of())
+    bad_version_run[4u64] = 3u8
+    assert gt_wire_bake_run_rejects(bad_version_run.view_of())
+
+    let rm_bytes = gt_wire_remesh_mesh_payload()
+    for cut in 0u64..rm_bytes.len() {
+        assert gt_wire_remesh_mesh_rejects(rm_bytes[0u64..cut])
+    }
+    let rm_trailing = Vec.with_capacity<u8>(rm_bytes.len() + 1u64)
+    rm_trailing.push_bytes(rm_bytes.view_of())
+    rm_trailing.push(1u8)
+    assert gt_wire_remesh_mesh_rejects(rm_trailing.view_of())
+
+    let pt_bytes = gt_wire_points_payload()
+    for cut in 0u64..pt_bytes.len() {
+        assert gt_wire_points_rejects(pt_bytes[0u64..cut])
+    }
+    let pt_trailing = Vec.with_capacity<u8>(pt_bytes.len() + 1u64)
+    pt_trailing.push_bytes(pt_bytes.view_of())
+    pt_trailing.push(7u8)
+    assert gt_wire_points_rejects(pt_trailing.view_of())
+
+    // Strict boolean / option tags.
+    assert !gt_wire_bool_rejects(0u8)
+    assert !gt_wire_bool_rejects(1u8)
+    assert gt_wire_bool_rejects(2u8)
+    assert gt_wire_bool_rejects(255u8)
+    assert !gt_wire_opt_tag_rejects(0u8)
+    assert gt_wire_opt_tag_rejects(2u8)
+    assert gt_wire_opt_tag_rejects(255u8)
+
+    // Invalid bool tag 2 inside a BakeSettings directx field.
+    let w_bad_bool = Writer.with_header()
+    w_bad_bool.write_u32(16u32)
+    w_bad_bool.write_u64(0u64)
+    w_bad_bool.write_u32(0u32)
+    w_bad_bool.write_u8(2u8)
+    w_bad_bool.write_u32(1u32)
+    w_bad_bool.write_u32(1u32)
+    w_bad_bool.write_f32(1.0f32)
+    w_bad_bool.write_f32(0.1f32)
+    w_bad_bool.write_f32(0.1f32)
+    w_bad_bool.write_u32(0u32)
+    let bad_bool_bytes = Writer.into_vec(move w_bad_bool)
+    assert gt_wire_bake_settings_rejects(bad_bool_bytes.view_of())
+
+    // Invalid RigidShape tag (body payload padded past the 88-byte precheck).
+    let bad_shape_w = Writer.with_header()
+    bad_shape_w.write_u64(1u64)
+    bad_shape_w.write_u32(5u32)
+    let pad_i: u64 = 0u64
+    while pad_i < 24u64 {
+        bad_shape_w.write_u32(0u32)
+        pad_i += 1u64
+    }
+    let bad_shape_bytes = Writer.into_vec(move bad_shape_w)
+    assert gt_wire_rigid_req_rejects(bad_shape_bytes.view_of())
+    let bad_shape_w2 = Writer.with_header()
+    bad_shape_w2.write_u64(1u64)
+    bad_shape_w2.write_u32(999u32)
+    let pad_j: u64 = 0u64
+    while pad_j < 24u64 {
+        bad_shape_w2.write_u32(0u32)
+        pad_j += 1u64
+    }
+    let bad_shape_bytes2 = Writer.into_vec(move bad_shape_w2)
+    assert gt_wire_rigid_req_rejects(bad_shape_bytes2.view_of())
+
+    // Huge u64 counts must fail on overflow or remaining-size checks without allocating.
+    assert gt_wire_u32vec_rejects(0x4000000000000000u64)
+    assert gt_wire_u32vec_rejects(0x3FFFFFFFFFFFFFFFu64)
+    assert gt_wire_u32vec_rejects(0xFFFFFFFFFFFFFFFFu64)
+    assert gt_wire_u32vec_rejects(1u64 << 50u64)
+    let huge_w = Writer.with_header()
+    huge_w.write_u64(0x4000000000000000u64)
+    let huge_bake = Writer.into_vec(move huge_w)
+    assert gt_wire_bake_run_rejects(huge_bake.view_of())
+    let huge_slice_w = Writer.with_header()
+    huge_slice_w.write_u32(8u32)
+    huge_slice_w.write_u64(0u64)
+    huge_slice_w.write_u32(0u32)
+    huge_slice_w.write_bool(false)
+    huge_slice_w.write_u32(1u32)
+    huge_slice_w.write_u32(1u32)
+    huge_slice_w.write_f32(1.0f32)
+    huge_slice_w.write_f32(0.1f32)
+    huge_slice_w.write_f32(0.1f32)
+    huge_slice_w.write_u32(0u32)
+    huge_slice_w.write_u64(0x4000000000000000u64)
+    let huge_slice = Writer.into_vec(move huge_slice_w)
+    assert gt_wire_bake_run_rejects(huge_slice.view_of())
+    let huge_mesh_w = Writer.with_header()
+    huge_mesh_w.write_u64(0x4000000000000000u64)
+    let huge_mesh = Writer.into_vec(move huge_mesh_w)
+    assert gt_wire_remesh_mesh_rejects(huge_mesh.view_of())
+    let huge_mesh_w2 = Writer.with_header()
+    huge_mesh_w2.write_u64(1u64 << 50u64)
+    let huge_mesh2 = Writer.into_vec(move huge_mesh_w2)
+    assert gt_wire_remesh_mesh_rejects(huge_mesh2.view_of())
+    let huge_rigid_w = Writer.with_header()
+    huge_rigid_w.write_u64(1u64 << 50u64)
+    let huge_rigid = Writer.into_vec(move huge_rigid_w)
+    assert gt_wire_rigid_req_rejects(huge_rigid.view_of())
+    let huge_pts_w = Writer.with_header()
+    huge_pts_w.write_u64(0x4000000000000000u64)
+    let huge_pts = Writer.into_vec(move huge_pts_w)
+    assert gt_wire_points_rejects(huge_pts.view_of())
+    // Invalid UTF-8 string.
+    let bad_utf8_w = Writer.with_header()
+    bad_utf8_w.write_u64(1u64)
+    bad_utf8_w.write_u8(0xFFu8)
+    let bad_utf8 = Writer.into_vec(move bad_utf8_w)
+    let r_utf = Reader.new()
+    let utf_ok = try {
+        let _ = r_utf.read_header(bad_utf8.view_of())?
+        let _ = r_utf.read_str(bad_utf8.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert !utf_ok
+}
+
+test "BGPU v1 wire codec roundtrip for every opcode payload and edge cases" {
+    gt_wire_edge_checks()
+
+    // PROBE response/request payload.
+    let probe = ProbeInfo {
+        available: true,
+        backend: 1u8,
+        max_buffer_size: 4294967296u64,
+        max_storage_buffers: 32u32,
+        max_wg_storage: 16384u32,
+        max_wg_invocations: 1024u32,
+        max_wg_per_dim: 65535u32,
+        adapter: "Test Adapter",
+    }
+    let pbytes = encode_probe_info(probe)
+    match (try decode_probe_info(pbytes.view_of())) {
+        .Ok(p) => {
+            assert p.available
+            assert p.backend == 1u8
+            assert p.max_buffer_size == 4294967296u64
+            assert p.max_storage_buffers == 32u32
+            assert p.max_wg_storage == 16384u32
+            assert p.max_wg_invocations == 1024u32
+            assert p.max_wg_per_dim == 65535u32
+            assert p.adapter == "Test Adapter"
+        }
+        .Err(_) => assert false
+    }
+    let empty_probe = ProbeInfo {
+        available: false,
+        backend: 0u8,
+        max_buffer_size: 0u64,
+        max_storage_buffers: 0u32,
+        max_wg_storage: 0u32,
+        max_wg_invocations: 0u32,
+        max_wg_per_dim: 0u32,
+        adapter: "",
+    }
+    let pe = encode_probe_info(empty_probe)
+    match (try decode_probe_info(pe.view_of())) {
+        .Ok(p) => {
+            assert !p.available
+            assert p.backend == 0u8
+            assert p.adapter.len() == 0u64
+        }
+        .Err(_) => assert false
+    }
+
+    // BAKE_VALIDATE settings roundtrip including empty maps and NaN/Inf bit patterns.
+    let maps = Vec.new<u32>()
+    maps.push(0u32)
+    maps.push(7u32)
+    let bs = BakeSettings {
+        resolution: 33u32,
+        maps: maps,
+        format_tag: 1u32,
+        directx: true,
+        aa: 4u32,
+        ao_samples: 16u32,
+        ao_distance: std.f32.from_bits(0x7FC12345u32),
+        cage_extrusion: std.f32.from_bits(0x7F800000u32),
+        max_ray_distance: std.f32.from_bits(0xFF800000u32),
+        margin_px: 64u32,
+    }
+    let bs_bytes = encode_bake_settings(bs)
+    match (try decode_bake_settings(bs_bytes.view_of())) {
+        .Ok(d) => {
+            assert d.resolution == 33u32
+            assert d.maps.len() == 2u64 && d.maps[0u64] == 0u32 && d.maps[1u64] == 7u32
+            assert d.format_tag == 1u32
+            assert d.directx
+            assert d.aa == 4u32
+            assert d.ao_samples == 16u32
+            assert std.f32.to_bits(d.ao_distance) == 0x7FC12345u32
+            assert std.f32.to_bits(d.cage_extrusion) == 0x7F800000u32
+            assert std.f32.to_bits(d.max_ray_distance) == 0xFF800000u32
+            assert d.margin_px == 64u32
+        }
+        .Err(_) => assert false
+    }
+    let maps_empty = Vec.new<u32>()
+    let bs_empty = BakeSettings {
+        resolution: 1u32,
+        maps: maps_empty,
+        format_tag: 0u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.0f32,
+        max_ray_distance: 1.0f32,
+        margin_px: 0u32,
+    }
+    let bse = encode_bake_settings(bs_empty)
+    match (try decode_bake_settings(bse.view_of())) {
+        .Ok(d) => {
+            assert d.maps.len() == 0u64
+            assert d.resolution == 1u32
+            assert !d.directx
+        }
+        .Err(_) => assert false
+    }
+
+    // GPU_BAKE_RUN request roundtrip with empty slices and bit-exact NaN/Inf.
+    let maps2 = Vec.new<u32>()
+    maps2.push(0u32)
+    let bs2 = BakeSettings {
+        resolution: 16u32,
+        maps: maps2,
+        format_tag: 2u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let corner_nan = BakeCorner {
+        position: [std.f32.from_bits(0x7FC12345u32), std.f32.from_bits(0x7F800000u32), std.f32.from_bits(0x80000000u32)],
+        normal: [std.f32.from_bits(0xFF800000u32), 0.5f32, -0.0f32],
+        uv: [std.f32.from_bits(0x7FC00001u32), 1.0f32],
+        color: [0.1f32, 0.2f32, 0.3f32],
+    }
+    let tris = Vec.new<BakeTriangle>()
+    tris.push(BakeTriangle { corners: [corner_nan, corner_nan, corner_nan], material: 0x432123u32 })
+    let empty_low = BakeTriSlice { triangles: Vec.new<BakeTriangle>() }
+    let empty_high = OptBakeTriSlice {
+        value: Option<BakeTriSlice>.Some(BakeTriSlice { triangles: Vec.new<BakeTriangle>() }),
+    }
+    let cage_none = OptBakeTriSlice { value: Option<BakeTriSlice>.None }
+    let req1 = BakeRunReq {
+        settings: bs2,
+        low: BakeTriSlice { triangles: tris },
+        high: empty_high,
+        cage: cage_none,
+    }
+    let bytes1 = encode_bake_run(req1)
+    match (try decode_bake_run(bytes1.view_of())) {
+        .Ok(d) => {
+            assert d.low.triangles.len() == 1u64
+            let c = d.low.triangles[0u64].corners[0u64]
+            assert std.f32.to_bits(c.position[0u64]) == 0x7FC12345u32
+            assert std.f32.to_bits(c.position[1u64]) == 0x7F800000u32
+            assert std.f32.to_bits(c.position[2u64]) == 0x80000000u32
+            assert std.f32.to_bits(c.normal[0u64]) == 0xFF800000u32
+            assert std.f32.to_bits(c.normal[2u64]) == 0x80000000u32
+            assert std.f32.to_bits(c.uv[0u64]) == 0x7FC00001u32
+            assert d.low.triangles[0u64].material == 0x432123u32
+            match d.high.value {
+                .Some(slice) => assert slice.triangles.len() == 0u64
+                .None => assert false
+            }
+            match d.cage.value {
+                .Some(_) => assert false
+                .None => {}
+            }
+        }
+        .Err(_) => assert false
+    }
+    // All-empty bake request.
+    let maps0 = Vec.new<u32>()
+    let bs0 = BakeSettings {
+        resolution: 8u32,
+        maps: maps0,
+        format_tag: 0u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.0f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let req_empty = BakeRunReq {
+        settings: bs0,
+        low: empty_low,
+        high: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+        cage: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+    }
+    let bytes_empty = encode_bake_run(req_empty)
+    match (try decode_bake_run(bytes_empty.view_of())) {
+        .Ok(d) => {
+            assert d.low.triangles.len() == 0u64
+            assert d.settings.maps.len() == 0u64
+        }
+        .Err(_) => assert false
+    }
+    // Direct slice encode functions.
+    let sl = BakeTriSlice { triangles: Vec.new<BakeTriangle>() }
+    let sl_bytes = encode_bake_tri_slice(sl)
+    assert sl_bytes.len() == 16u64
+    match (try decode_bake_tri_slice(sl_bytes.view_of())) {
+        .Ok(s) => assert s.triangles.len() == 0u64
+        .Err(_) => assert false
+    }
+    let opt_none = OptBakeTriSlice { value: Option<BakeTriSlice>.None }
+    let opt_bytes = encode_opt_bake_tri_slice(opt_none)
+    assert opt_bytes.len() == 9u64
+    match (try decode_opt_bake_tri_slice(opt_bytes.view_of())) {
+        .Ok(o) => match o.value {
+            .Some(_) => assert false
+            .None => {}
+        }
+        .Err(_) => assert false
+    }
+    let rs_wire = RemeshSettings {
+        voxel_size: 0.01f32,
+        mode: 0u32,
+        smooth_radius: 0.0f32,
+        transfer_attributes: true,
+        budget_bytes: 512u64 << 20u64,
+    }
+    assert encode_remesh_settings(rs_wire).len() == 29u64
+
+    // BAKE_RUN response encoding (encode_bake_resp) roundtrip via Reader.
+    let bake_maps = Vec.new<ba_bake_gpu.MapKind>()
+    bake_maps.push(ba_bake_gpu.MapKind.Normal)
+    let bake_settings = ba_bake_gpu.Settings.default()
+    bake_settings.resolution = 8u32
+    bake_settings.maps = bake_maps
+    let seeds = Vec.new<u32>()
+    seeds.push(1u32)
+    seeds.push(2u32)
+    let lookup = Vec.new<u32>()
+    lookup.push(0u32)
+    let data = Vec.new<u32>()
+    data.push(0x11223344u32)
+    data.push(0x55667788u32)
+    let bake_obj = ba_bake_gpu.Bake {
+        metrics: ba_bake_gpu.Metrics {
+            adapter: "Adapter",
+            covered: 2u32,
+            build_ms: 1.25f64,
+            gpu_ms: Option<f64>.Some(std.f64.from_bits(0x7FF8000012345678u64)),
+            padding_ms: Option<f64>.None,
+            readback_ms: 0.5f64,
+        },
+        settings: bake_settings,
+        seeds: seeds,
+        lookup: lookup,
+        data: data,
+    }
+    let resp = encode_bake_resp(bake_obj)
+    let rr = Reader.new()
+    let resp_ok = try {
+        let _ = rr.read_header(resp.view_of())?
+        let adapter = rr.read_str(resp.view_of())?
+        assert adapter == "Adapter"
+        let covered = rr.read_u32(resp.view_of())?
+        assert covered == 2u32
+        let build_ms = rr.read_f64(resp.view_of())?
+        assert std.f64.to_bits(build_ms) == std.f64.to_bits(1.25f64)
+        let gpu_ms = rr.read_opt_f64(resp.view_of())?
+        match gpu_ms {
+            .Some(v) => assert std.f64.to_bits(v) == 0x7FF8000012345678u64
+            .None => assert false
+        }
+        let padding_ms = rr.read_opt_f64(resp.view_of())?
+        match padding_ms {
+            .Some(_) => assert false
+            .None => {}
+        }
+        let readback_ms = rr.read_f64(resp.view_of())?
+        assert readback_ms == 0.5f64
+        let sv = rr.read_u32_vec(resp.view_of())?
+        assert sv.len() == 2u64 && sv[0u64] == 1u32 && sv[1u64] == 2u32
+        let lv = rr.read_u32_vec(resp.view_of())?
+        assert lv.len() == 1u64 && lv[0u64] == 0u32
+        let dv = rr.read_u32_vec(resp.view_of())?
+        assert dv.len() == 2u64 && dv[0u64] == 0x11223344u32 && dv[1u64] == 0x55667788u32
+        rr.finish(resp.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert resp_ok
+
+    // GPU_REMESH_RUN / MESH payload roundtrip with NaN bits and empty mesh.
+    let rm_pos = Vec.new<[f32; 3]>()
+    rm_pos.push([std.f32.from_bits(0x7FC12345u32), std.f32.from_bits(0x7F800000u32), std.f32.from_bits(0x80000000u32)])
+    let rm_tri = Vec.new<[u32; 3]>()
+    rm_tri.push([0u32, 1u32, 2u32])
+    let rm_mat = Vec.new<u32>()
+    rm_mat.push(7u32)
+    let rm_uv = Vec.new<[[f32; 2]; 3]>()
+    rm_uv.push([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]])
+    let rm_mesh = RemeshMesh {
+        positions: rm_pos,
+        triangles: rm_tri,
+        materials: rm_mat,
+        uvs: rm_uv,
+    }
+    let rm_mesh_bytes = encode_remesh_mesh(rm_mesh)
+    match (try decode_remesh_mesh(rm_mesh_bytes.view_of())) {
+        .Ok(d) => {
+            assert d.positions.len() == 1u64
+            assert std.f32.to_bits(d.positions[0u64][0u64]) == 0x7FC12345u32
+            assert std.f32.to_bits(d.positions[0u64][1u64]) == 0x7F800000u32
+            assert std.f32.to_bits(d.positions[0u64][2u64]) == 0x80000000u32
+            assert d.triangles[0u64] == [0u32, 1u32, 2u32]
+            assert d.materials[0u64] == 7u32
+            assert d.uvs[0u64][2u64][1u64] == 1.0f32
+        }
+        .Err(_) => assert false
+    }
+    let rm_settings = RemeshSettings {
+        voxel_size: std.f32.from_bits(0x7FC00002u32),
+        mode: 1u32,
+        smooth_radius: std.f32.from_bits(0xFF800000u32),
+        transfer_attributes: true,
+        budget_bytes: 1u64 << 40u64,
+    }
+    let w_run = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut w_run, rm_mesh)
+    gt_wire_write_remesh_settings(mut w_run, rm_settings)
+    let run_bytes = Writer.into_vec(move w_run)
+    for cut in 0u64..run_bytes.len() {
+        assert gt_wire_remesh_run_rejects(run_bytes[0u64..cut])
+    }
+    match (try decode_remesh_run(run_bytes.view_of())) {
+        .Ok(pair) => {
+            let (dmesh, ds) = pair
+            assert dmesh.positions.len() == 1u64
+            assert std.f32.to_bits(ds.voxel_size) == 0x7FC00002u32
+            assert ds.mode == 1u32
+            assert std.f32.to_bits(ds.smooth_radius) == 0xFF800000u32
+            assert ds.transfer_attributes
+            assert ds.budget_bytes == (1u64 << 40u64)
+        }
+        .Err(_) => assert false
+    }
+    // GPU_REMESH_ADAPTIVE.
+    let w_adapt = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut w_adapt, rm_mesh)
+    gt_wire_write_remesh_settings(mut w_adapt, rm_settings)
+    w_adapt.write_f64(std.f64.from_bits(0x7FF8000012345678u64))
+    w_adapt.write_bool(true)
+    let adapt_bytes = Writer.into_vec(move w_adapt)
+    for cut in 0u64..adapt_bytes.len() {
+        assert gt_wire_remesh_adaptive_rejects(adapt_bytes[0u64..cut])
+    }
+    match (try decode_remesh_adaptive(adapt_bytes.view_of())) {
+        .Ok(q) => {
+            let (dmesh, ds, adapt, preserve_sharp) = q
+            assert dmesh.positions.len() == 1u64
+            assert ds.mode == 1u32
+            assert std.f64.to_bits(adapt) == 0x7FF8000012345678u64
+            assert preserve_sharp
+        }
+        .Err(_) => assert false
+    }
+    // GPU_REMESH_BOOLEAN for all op tags, including an empty second mesh.
+    let empty_mesh = RemeshMesh {
+        positions: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let op_values = [1u32, 2u32, 3u32, 4u32, 5u32]
+    for k in 0u64..5u64 {
+        let op = op_values[k]
+        let w_bool = Writer.with_header()
+        gt_wire_write_remesh_mesh(mut w_bool, rm_mesh)
+        gt_wire_write_remesh_mesh(mut w_bool, empty_mesh)
+        w_bool.write_u32(op)
+        gt_wire_write_remesh_settings(mut w_bool, rm_settings)
+        let bool_bytes = Writer.into_vec(move w_bool)
+        match (try decode_remesh_boolean(bool_bytes.view_of())) {
+            .Ok(q) => {
+                let (a, b, dop, ds) = q
+                assert a.positions.len() == 1u64
+                assert b.positions.len() == 0u64
+                assert dop == op
+                assert ds.mode == 1u32
+            }
+            .Err(_) => assert false
+        }
+        let cut = bool_bytes.len() - 1u64
+        assert gt_wire_remesh_boolean_rejects(bool_bytes[0u64..cut])
+    }
+    // GPU_REMESH_DECIMATE (bool tags, invalid bool tag 2).
+    let w_dec = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut w_dec, rm_mesh)
+    w_dec.write_u64(8u64)
+    w_dec.write_bool(true)
+    w_dec.write_bool(false)
+    w_dec.write_bool(true)
+    w_dec.write_bool(true)
+    let dec_bytes = Writer.into_vec(move w_dec)
+    match (try decode_remesh_decimate(dec_bytes.view_of())) {
+        .Ok(q) => {
+            let (dmesh, cfg, exact) = q
+            assert dmesh.positions.len() == 1u64
+            assert cfg.target_tris == 8u64
+            assert cfg.preserve_uv_seams
+            assert !cfg.preserve_boundaries
+            assert cfg.preserve_sharp
+            assert exact
+        }
+        .Err(_) => assert false
+    }
+    let w_dec_bad = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut w_dec_bad, empty_mesh)
+    w_dec_bad.write_u64(4u64)
+    w_dec_bad.write_u8(2u8)
+    w_dec_bad.write_bool(false)
+    w_dec_bad.write_bool(false)
+    w_dec_bad.write_bool(false)
+    let dec_bad = Writer.into_vec(move w_dec_bad)
+    assert gt_wire_remesh_decimate_rejects(dec_bad.view_of())
+    // GPU_REMESH_CHAMFER / CHECK_CLOSED / VALIDATE / REPAIR all use RemeshMesh.
+    let w_ch = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut w_ch, rm_mesh)
+    gt_wire_write_remesh_mesh(mut w_ch, empty_mesh)
+    w_ch.write_f32(std.f32.from_bits(0x7FC12345u32))
+    let ch_bytes = Writer.into_vec(move w_ch)
+    match (try decode_remesh_chamfer(ch_bytes.view_of())) {
+        .Ok(q) => {
+            let (a, b, pitch) = q
+            assert a.positions.len() == 1u64
+            assert b.positions.len() == 0u64
+            assert std.f32.to_bits(pitch) == 0x7FC12345u32
+        }
+        .Err(_) => assert false
+    }
+    // f64 / u64 output payload roundtrips.
+    let f64_bytes = encode_f64(std.f64.from_bits(0x7FF8000012345678u64))
+    let rf = Reader.new()
+    let f64_ok = try {
+        let _ = rf.read_header(f64_bytes.view_of())?
+        let v = rf.read_f64(f64_bytes.view_of())?
+        rf.finish(f64_bytes.view_of())?
+        assert std.f64.to_bits(v) == 0x7FF8000012345678u64
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert f64_ok
+    let u64_bytes = encode_u64(0x1122334455667788u64)
+    let ru = Reader.new()
+    let u64_ok = try {
+        let _ = ru.read_header(u64_bytes.view_of())?
+        let v = ru.read_u64(u64_bytes.view_of())?
+        ru.finish(u64_bytes.view_of())?
+        assert v == 0x1122334455667788u64
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert u64_ok
+
+    // GPU_RIGID_ESTIMATE/SOLVE request covering all five shapes and keys.
+    let keys = Vec.new<RigidPose>()
+    keys.push(RigidPose { pos: [std.f32.from_bits(0x7FC12345u32), 0.0f32, -0.0f32], rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    let w_rigid = Writer.with_header()
+    w_rigid.write_u64(5u64)
+    gt_wire_write_rigid_shape(mut w_rigid, RigidShape.Sphere { radius: 0.25f32 })
+    gt_wire_write_rigid_body_tail(
+        mut w_rigid,
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        1.0f32,
+        0.5f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        keys,
+    )
+    let no_keys = Vec.new<RigidPose>()
+    gt_wire_write_rigid_shape(mut w_rigid, RigidShape.Box { half: [1.0f32, 2.0f32, 3.0f32] })
+    gt_wire_write_rigid_body_tail(
+        mut w_rigid,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        0.0f32,
+        0.5f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        no_keys,
+    )
+    let no_keys2 = Vec.new<RigidPose>()
+    gt_wire_write_rigid_shape(mut w_rigid, RigidShape.Capsule { radius: 0.1f32, half_segment: 2.0f32 })
+    gt_wire_write_rigid_body_tail(
+        mut w_rigid,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        1.0f32,
+        0.5f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        no_keys2,
+    )
+    let h_verts = Vec.new<[f32; 3]>()
+    h_verts.push([0.0f32, 0.0f32, 0.0f32])
+    h_verts.push([1.0f32, 0.0f32, 0.0f32])
+    h_verts.push([0.0f32, 1.0f32, 0.0f32])
+    h_verts.push([0.0f32, 0.0f32, 1.0f32])
+    let h_faces = Vec.new<[u32; 3]>()
+    h_faces.push([0u32, 2u32, 1u32])
+    h_faces.push([0u32, 1u32, 3u32])
+    h_faces.push([0u32, 3u32, 2u32])
+    h_faces.push([1u32, 2u32, 3u32])
+    let no_keys3 = Vec.new<RigidPose>()
+    gt_wire_write_rigid_shape(mut w_rigid, RigidShape.Hull { vertices: h_verts, faces: h_faces })
+    gt_wire_write_rigid_body_tail(
+        mut w_rigid,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        1.0f32,
+        0.5f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        no_keys3,
+    )
+    let mv = Vec.new<[f32; 3]>()
+    mv.push([-10.0f32, -10.0f32, 0.0f32])
+    mv.push([10.0f32, -10.0f32, 0.0f32])
+    mv.push([0.0f32, 10.0f32, 0.0f32])
+    let mf = Vec.new<[u32; 3]>()
+    mf.push([0u32, 1u32, 2u32])
+    let no_keys4 = Vec.new<RigidPose>()
+    gt_wire_write_rigid_shape(mut w_rigid, RigidShape.Mesh { vertices: mv, faces: mf })
+    gt_wire_write_rigid_body_tail(
+        mut w_rigid,
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        0.0f32,
+        0.5f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        no_keys4,
+    )
+    let rset = RigidSettings {
+        frames: 25u32,
+        fps: 24.0f32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        substeps: 6u32,
+        iterations: 4u32,
+        budget_bytes: 1u64 << 30u64,
+    }
+    gt_wire_write_rigid_settings(mut w_rigid, rset)
+    let rreq_bytes = Writer.into_vec(move w_rigid)
+    for cut in 0u64..rreq_bytes.len() {
+        assert gt_wire_rigid_req_rejects(rreq_bytes[0u64..cut])
+    }
+    match (try decode_rigid_req(rreq_bytes.view_of())) {
+        .Ok(pair) => {
+            let (db, ds) = pair
+            assert db.len() == 5u64
+            assert std.f32.to_bits(db[0u64].keys[0u64].pos[0u64]) == 0x7FC12345u32
+            assert std.f32.to_bits(db[0u64].keys[0u64].pos[2u64]) == 0x80000000u32
+            let idx: u64 = 0u64
+            for b in move db {
+                match move b.shape {
+                    .Sphere { radius } => {
+                        assert idx == 0u64 && radius == 0.25f32
+                    }
+                    .Box { half } => {
+                        assert idx == 1u64 && half[0u64] == 1.0f32 && half[2u64] == 3.0f32
+                    }
+                    .Capsule { radius, half_segment } => {
+                        assert idx == 2u64 && radius == 0.1f32 && half_segment == 2.0f32
+                    }
+                    .Hull { vertices, faces } => {
+                        assert idx == 3u64 && vertices.len() == 4u64 && faces.len() == 4u64
+                    }
+                    .Mesh { vertices, faces } => {
+                        assert idx == 4u64 && vertices.len() == 3u64 && faces.len() == 1u64
+                    }
+                }
+                idx += 1u64
+            }
+            assert idx == 5u64
+            assert ds.frames == 25u32
+            assert ds.fps == 24.0f32
+            assert ds.gravity[2u64] == -9.81f32
+            assert ds.substeps == 6u32
+            assert ds.iterations == 4u32
+            assert ds.budget_bytes == (1u64 << 30u64)
+        }
+        .Err(_) => assert false
+    }
+    // Empty rigid list roundtrip.
+    let w_empty_rigid = Writer.with_header()
+    w_empty_rigid.write_u64(0u64)
+    gt_wire_write_rigid_settings(mut w_empty_rigid, rset)
+    let rreq_empty = Writer.into_vec(move w_empty_rigid)
+    match (try decode_rigid_req(rreq_empty.view_of())) {
+        .Ok(pair) => {
+            let (db, _) = pair
+            assert db.len() == 0u64
+        }
+        .Err(_) => assert false
+    }
+    // GPU_RIGID_SOLVE response encoding.
+    let poses = Vec.new<ba_rigid_gpu.Pose>()
+    poses.push(ba_rigid_gpu.Pose { position: [1.0f32, 2.0f32, 3.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    poses.push(ba_rigid_gpu.Pose { position: [std.f32.from_bits(0x7FC12345u32), std.f32.from_bits(0x7F800000u32), std.f32.from_bits(0x80000000u32)], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    let solve_result = ba_rigid_gpu.SolveResult {
+        frames: 1u64,
+        bodies: 2u64,
+        poses: poses,
+        timing_report: Option<str>.None,
+    }
+    let resp_bytes = encode_rigid_resp(solve_result)
+    let rresp = Reader.new()
+    let resp_ok2 = try {
+        let _ = rresp.read_header(resp_bytes.view_of())?
+        let frames = rresp.read_u64(resp_bytes.view_of())?
+        let nbodies = rresp.read_u64(resp_bytes.view_of())?
+        assert frames == 1u64 && nbodies == 2u64
+        let p0 = rresp.read_f32x3(resp_bytes.view_of())?
+        let q0 = rresp.read_f32x4(resp_bytes.view_of())?
+        assert p0[0u64] == 1.0f32 && q0[3u64] == 1.0f32
+        let p1 = rresp.read_f32x3(resp_bytes.view_of())?
+        let _q1 = rresp.read_f32x4(resp_bytes.view_of())?
+        assert std.f32.to_bits(p1[0u64]) == 0x7FC12345u32
+        assert std.f32.to_bits(p1[1u64]) == 0x7F800000u32
+        assert std.f32.to_bits(p1[2u64]) == 0x80000000u32
+        rresp.finish(resp_bytes.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert resp_ok2
+
+    // GPU_RIGID_CONVEX_HULL input points and output hull.
+    let pw = Writer.with_header()
+    pw.write_u64(4u64)
+    pw.write_f32x3([0.0f32, 0.0f32, 0.0f32])
+    pw.write_f32x3([1.0f32, 0.0f32, 0.0f32])
+    pw.write_f32x3([0.0f32, 1.0f32, 0.0f32])
+    pw.write_f32x3([std.f32.from_bits(0x7FC12345u32), std.f32.from_bits(0x7F800000u32), std.f32.from_bits(0x80000000u32)])
+    let pbytes_pts = Writer.into_vec(move pw)
+    match (try decode_points(pbytes_pts.view_of())) {
+        .Ok(pts) => {
+            assert pts.len() == 4u64
+            assert pts[0u64][0u64] == 0.0f32
+            assert std.f32.to_bits(pts[3u64][0u64]) == 0x7FC12345u32
+            assert std.f32.to_bits(pts[3u64][1u64]) == 0x7F800000u32
+            assert std.f32.to_bits(pts[3u64][2u64]) == 0x80000000u32
+        }
+        .Err(_) => assert false
+    }
+    let pw0 = Writer.with_header()
+    pw0.write_u64(0u64)
+    let pbytes0 = Writer.into_vec(move pw0)
+    match (try decode_points(pbytes0.view_of())) {
+        .Ok(pts) => assert pts.len() == 0u64
+        .Err(_) => assert false
+    }
+    let hw = Vec.new<[f32; 3]>()
+    hw.push([0.0f32, 0.0f32, 0.0f32])
+    hw.push([1.0f32, 0.0f32, 0.0f32])
+    hw.push([0.0f32, 1.0f32, 0.0f32])
+    let hf = Vec.new<[u32; 3]>()
+    hf.push([0u32, 1u32, 2u32])
+    let hull_bytes = encode_hull(hw, hf)
+    let rh = Reader.new()
+    let hull_ok = try {
+        let _ = rh.read_header(hull_bytes.view_of())?
+        let nv = rh.read_u64(hull_bytes.view_of())?
+        assert nv == 3u64
+        let v0 = rh.read_f32x3(hull_bytes.view_of())?
+        assert v0[0u64] == 0.0f32
+        let _v1 = rh.read_f32x3(hull_bytes.view_of())?
+        let _v2 = rh.read_f32x3(hull_bytes.view_of())?
+        let nf = rh.read_u64(hull_bytes.view_of())?
+        assert nf == 1u64
+        let f0 = rh.read_u32x3(hull_bytes.view_of())?
+        assert f0[0u64] == 0u32 && f0[1u64] == 1u32 && f0[2u64] == 2u32
+        rh.finish(hull_bytes.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert hull_ok
+    let empty_hull = encode_hull(Vec.new<[f32; 3]>(), Vec.new<[u32; 3]>())
+    assert empty_hull.len() == 24u64
+}
+// ---------------------------------------------------------------------------
+// Analytic bake tests (ported from the former ba-bake-gpu analytic test)
+// ---------------------------------------------------------------------------
+
+priv fn gt_bake_corner(pos: [f32; 3], normal: [f32; 3], u: f32, v: f32) -> ba_bake_gpu.Corner {
+    ba_bake_gpu.Corner {
+        position: pos,
+        normal: normal,
+        uv: [u, v],
+        color: [0.1f32, 0.4f32, 0.7f32],
+    }
+}
+
+priv fn gt_quad(center: [f32; 3], a: [f32; 3], b: [f32; 3]) -> Vec<ba_bake_gpu.Triangle> {
+    let normal = gt_v3_normalize(gt_v3_cross(a, b))
+    let c0 = gt_bake_corner(
+        gt_v3_add(center, gt_v3_add(gt_v3_scale(a, -1.0f32), gt_v3_scale(b, -1.0f32))),
+        normal,
+        0.0f32,
+        0.0f32,
+    )
+    let c1 = gt_bake_corner(
+        gt_v3_add(center, gt_v3_add(a, gt_v3_scale(b, -1.0f32))),
+        normal,
+        1.0f32,
+        0.0f32,
+    )
+    let c2 = gt_bake_corner(
+        gt_v3_add(center, gt_v3_add(a, b)),
+        normal,
+        1.0f32,
+        1.0f32,
+    )
+    let c3 = gt_bake_corner(
+        gt_v3_add(center, gt_v3_add(gt_v3_scale(a, -1.0f32), b)),
+        normal,
+        0.0f32,
+        1.0f32,
+    )
+    let out = Vec.new<ba_bake_gpu.Triangle>()
+    out.push(ba_bake_gpu.Triangle { corners: [c0, c1, c2], material: 0x432123u32 })
+    out.push(ba_bake_gpu.Triangle { corners: [c0, c2, c3], material: 0x432123u32 })
+    out
+}
+
+priv fn gt_dummy_bake(s: ba_bake_gpu.Settings) -> ba_bake_gpu.Bake {
+    ba_bake_gpu.Bake {
+        metrics: ba_bake_gpu.Metrics {
+            adapter: "",
+            covered: 0u32,
+            build_ms: 0.0f64,
+            gpu_ms: Option<f64>.None,
+            padding_ms: Option<f64>.None,
+            readback_ms: 0.0f64,
+        },
+        settings: s.clone(),
+        seeds: Vec.new<u32>(),
+        lookup: Vec.new<u32>(),
+        data: Vec.new<u32>(),
+    }
+}
+
+priv fn gt_bake(
+    low: [ba_bake_gpu.Triangle],
+    high: Option<[ba_bake_gpu.Triangle]>,
+    cage: Option<[ba_bake_gpu.Triangle]>,
+    settings: ba_bake_gpu.Settings,
+) -> ba_bake_gpu.Bake needs { graphics.gpu.Gpu, std.test.Asserts } {
+    match (try ba_bake_gpu.bake(low, high, cage, settings)) {
+        .Ok(b) => b
+        .Err(e) => {
+            assert e.message == "<ok>"
+            gt_dummy_bake(settings)
+        }
+    }
+}
+
+priv fn gt_bake_pixel(b: ba_bake_gpu.Bake, map: ba_bake_gpu.MapKind, x: u32, y: u32) -> [f32; 3] {
+    match b.pixel(map, x, y) {
+        .Some(p) => p
+        .None => {
+            assert false
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+}
+
+priv fn gt_bake_pixel_is_some(b: ba_bake_gpu.Bake, map: ba_bake_gpu.MapKind, x: u32, y: u32) -> bool {
+    match b.pixel(map, x, y) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn gt_analytic_visibility() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let low = gt_quad([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    let maps = Vec.new<ba_bake_gpu.MapKind>()
+    maps.push(ba_bake_gpu.MapKind.Normal)
+    maps.push(ba_bake_gpu.MapKind.Ao)
+    maps.push(ba_bake_gpu.MapKind.Thickness)
+    maps.push(ba_bake_gpu.MapKind.MaterialId)
+    maps.push(ba_bake_gpu.MapKind.VertexColor)
+    let settings = ba_bake_gpu.Settings.default()
+    settings.resolution = 23u32
+    settings.maps = maps
+    settings.ao_distance = 8.0f32
+    settings.format = ba_bake_gpu.Format.Exr32
+    settings.margin_px = 0u32
+
+    let tiny = Vec.new<ba_bake_gpu.Triangle>()
+    for t in low {
+        let c0 = t.corners[0u64]
+        let c1 = t.corners[1u64]
+        let c2 = t.corners[2u64]
+        let n0 = ba_bake_gpu.Corner {
+            position: c0.position,
+            normal: c0.normal,
+            uv: [c0.uv[0u64] * 0.01f32, c0.uv[1u64] * 0.01f32],
+            color: c0.color,
+        }
+        let n1 = ba_bake_gpu.Corner {
+            position: c1.position,
+            normal: c1.normal,
+            uv: [c1.uv[0u64] * 0.01f32, c1.uv[1u64] * 0.01f32],
+            color: c1.color,
+        }
+        let n2 = ba_bake_gpu.Corner {
+            position: c2.position,
+            normal: c2.normal,
+            uv: [c2.uv[0u64] * 0.01f32, c2.uv[1u64] * 0.01f32],
+            color: c2.color,
+        }
+        tiny.push(ba_bake_gpu.Triangle { corners: [n0, n1, n2], material: t.material })
+    }
+    let padded_settings = ba_bake_gpu.Settings.default()
+    padded_settings.resolution = 33u32
+    padded_settings.margin_px = 64u32
+    let padded = gt_bake(
+        tiny.view_of(),
+        Option<[ba_bake_gpu.Triangle]>.None,
+        Option<[ba_bake_gpu.Triangle]>.None,
+        padded_settings,
+    )
+    assert gt_bake_pixel_is_some(padded, ba_bake_gpu.MapKind.Normal, 32u32, 32u32)
+
+    let sky = gt_bake(
+        low.view_of(),
+        Option<[ba_bake_gpu.Triangle]>.None,
+        Option<[ba_bake_gpu.Triangle]>.None,
+        settings,
+    )
+    assert sky.metrics.covered == 23u32 * 23u32
+    for y in 0u32..23u32 {
+        for x in 0u32..23u32 {
+            let ao = gt_bake_pixel(sky, ba_bake_gpu.MapKind.Ao, x, y)
+            assert ao[0u64] == 1.0f32 && ao[1u64] == 1.0f32 && ao[2u64] == 1.0f32
+            let n = gt_bake_pixel(sky, ba_bake_gpu.MapKind.Normal, x, y)
+            assert gt_v3_distance(n, [0.5f32, 0.5f32, 1.0f32]) < 1.0e-6f32
+        }
+    }
+
+    let high = Vec.new<ba_bake_gpu.Triangle>()
+    for t in low {
+        high.push(t)
+    }
+    let axes = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    ]
+    for axis in axes {
+        let u = [axis[1u64], axis[2u64], axis[0u64]]
+        let v = [axis[2u64], axis[0u64], axis[1u64]]
+        for sign in [-1.0f32, 1.0f32] {
+            let q = gt_quad(gt_v3_scale(axis, sign), u, v)
+            for t in q {
+                high.push(t)
+            }
+        }
+    }
+    let closed = gt_bake(
+        low.view_of(),
+        Option<[ba_bake_gpu.Triangle]>.Some(high.view_of()),
+        Option<[ba_bake_gpu.Triangle]>.None,
+        settings,
+    )
+    let c_ao = gt_bake_pixel(closed, ba_bake_gpu.MapKind.Ao, 11u32, 11u32)
+    assert c_ao[0u64] == 0.0f32 && c_ao[1u64] == 0.0f32 && c_ao[2u64] == 0.0f32
+    let c_th = gt_bake_pixel(closed, ba_bake_gpu.MapKind.Thickness, 11u32, 11u32)
+    assert std.f32.abs(c_th[0u64] - 0.125f32) < 1.0e-5f32
+    let c_mid = gt_bake_pixel(closed, ba_bake_gpu.MapKind.MaterialId, 11u32, 11u32)
+    let mid_bytes = [
+        (c_mid[0u64] * 255.0f32).round().to_u8(),
+        (c_mid[1u64] * 255.0f32).round().to_u8(),
+        (c_mid[2u64] * 255.0f32).round().to_u8(),
+    ]
+    assert mid_bytes[0u64] == 0x23u8 && mid_bytes[1u64] == 0x21u8 && mid_bytes[2u64] == 0x43u8
+    let c_vc = gt_bake_pixel(closed, ba_bake_gpu.MapKind.VertexColor, 11u32, 11u32)
+    assert gt_v3_distance(c_vc, [0.1f32, 0.4f32, 0.7f32]) < 1.0e-5f32
+}
+
+priv fn gt_temp_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let pid: u32 = std.os.current_pid()
+    let base = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "ba-gpu-${tag}-${pid}")
+    let ok = try {
+        std.sys.Fs.make_dir_all(base)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+    base
+}
+
+priv fn gt_remove_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+    match r {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn gt_bake_write(b: ba_bake_gpu.Bake, paths: [str]) needs { std.sys.Fs, std.test.Asserts } {
+    let r: Result<(), ba_bake_gpu.Error> = try b.write(paths)
+    match r {
+        .Ok(_) => {}
+        .Err(e) => assert e.message == "<ok>"
+    }
+}
+
+priv fn gt_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn gt_bytes_eq_str(bytes: [u8], start: u64, end: u64, s: str) -> bool {
+    if end - start != s.len() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if bytes[start + i] != std.text.byte(s, i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gt_crc32_range(bytes: [u8], start: u64, count: u64) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    while i < count {
+        crc = crc ^ bytes[start + i].to_u32()
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = 0xEDB88320u32 ^ (crc >> 1u32)
+            } else {
+                crc = crc >> 1u32
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn gt_png_check(bytes: [u8], want_depth: u8) -> bool {
+    let sig = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if bytes.len() < 8u64 { return false }
+    for i in 0u64..8u64 {
+        if bytes[i] != sig[i] { return false }
+    }
+    let pos: u64 = 8u64
+    let saw_ihdr: bool = false
+    let saw_idat: bool = false
+    let saw_iend: bool = false
+    let width_px: u32 = 0u32
+    let height_px: u32 = 0u32
+    let bit_depth: u8 = 0u8
+    let color_type: u8 = 0u8
+    let idat = Vec.new<u8>()
+    while pos + 12u64 <= bytes.len() && !saw_iend {
+        let len = std.bytes.load_u32_be(bytes, pos).to_u64()
+        if pos + 12u64 + len > bytes.len() { return false }
+        let stored_crc = std.bytes.load_u32_be(bytes, pos + 8u64 + len)
+        let crc = gt_crc32_range(bytes, pos + 4u64, len + 4u64)
+        if crc != stored_crc { return false }
+        let is_ihdr = gt_bytes_eq_str(bytes, pos + 4u64, pos + 8u64, "IHDR")
+        let is_idat = gt_bytes_eq_str(bytes, pos + 4u64, pos + 8u64, "IDAT")
+        let is_iend = gt_bytes_eq_str(bytes, pos + 4u64, pos + 8u64, "IEND")
+        if is_ihdr {
+            if len != 13u64 { return false }
+            let w = std.bytes.load_u32_be(bytes, pos + 8u64)
+            let h = std.bytes.load_u32_be(bytes, pos + 12u64)
+            if w != 32u32 || h != 32u32 { return false }
+            width_px = w
+            height_px = h
+            bit_depth = bytes[pos + 16u64]
+            color_type = bytes[pos + 17u64]
+            saw_ihdr = true
+        }
+        if is_idat {
+            let start = pos + 8u64
+            let end = start + len
+            let j = start
+            while j < end {
+                idat.push(bytes[j])
+                j += 1u64
+            }
+            saw_idat = true
+        }
+        if is_iend { saw_iend = true }
+        pos += 12u64 + len
+    }
+    if !(saw_ihdr && saw_idat && saw_iend && pos == bytes.len() && bit_depth == want_depth && color_type == 2u8) {
+        return false
+    }
+    let opts = std.compress.deflate.Options.default()
+    let expected = height_px.to_u64() * (1u64 + width_px.to_u64() * 3u64 * (bit_depth.to_u64() / 8u64))
+    opts.max_out = expected
+    opts.size_hint = expected
+    let inflated: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(idat.view_of(), opts)
+    match inflated {
+        .Ok(decoded) => decoded.len() == expected,
+        .Err(_) => false,
+    }
+}
+
+priv fn gt_exr_check_f32(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    if std.bytes.load_u32_le(bytes, 0u64) != 0x01312f76u32 { return false }
+    if std.bytes.load_u32_le(bytes, 4u64) != 2u32 { return false }
+    let pos: u64 = 8u64
+    let found_channels: bool = false
+    let all_f32: bool = true
+    let saw_term: bool = false
+    let channel_count: u64 = 0u64
+    while pos < bytes.len() && !saw_term {
+        let name_start = pos
+        while pos < bytes.len() && bytes[pos] != 0u8 {
+            pos += 1u64
+        }
+        if pos >= bytes.len() { return false }
+        let name_end = pos
+        pos += 1u64
+        if name_end == name_start {
+            saw_term = true
+        } else {
+            while pos < bytes.len() && bytes[pos] != 0u8 {
+                pos += 1u64
+            }
+            if pos >= bytes.len() { return false }
+            pos += 1u64
+            if pos + 4u64 > bytes.len() { return false }
+            let size = std.bytes.load_u32_le(bytes, pos).to_u64()
+            pos += 4u64
+            if pos + size > bytes.len() { return false }
+            if gt_bytes_eq_str(bytes, name_start, name_end, "channels") {
+                found_channels = true
+                let vp: u64 = pos
+                let vend = pos + size
+                let done: bool = false
+                while vp < vend && !done {
+                    let cs = vp
+                    while vp < vend && bytes[vp] != 0u8 {
+                        vp += 1u64
+                    }
+                    if vp >= vend { return false }
+                    let ce = vp
+                    vp += 1u64
+                    if ce == cs {
+                        done = true
+                    } else {
+                        if vp + 4u64 > vend { return false }
+                        let pixel_type = std.bytes.load_u32_le(bytes, vp)
+                        if pixel_type != 2u32 { all_f32 = false }
+                        vp += 4u64
+                        if vp + 12u64 > vend { return false }
+                        vp += 12u64
+                        channel_count += 1u64
+                    }
+                }
+            }
+            pos += size
+        }
+    }
+    saw_term && found_channels && all_f32 && channel_count >= 3u64
+}
+
+priv fn gt_analytic_mirrored() needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let low = gt_quad([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    let high = gt_quad(
+        [0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.2f32],
+        [0.0f32, 2.0f32, -0.4f32],
+    )
+    let cage = gt_quad(
+        [0.0f32, 0.0f32, 0.5f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    let dir = gt_temp_dir("analytic")
+    for mirror in [false, true] {
+        if mirror {
+            for ti in 0u64..low.len() {
+                let t = low[ti]
+                let tc0 = t.corners[0u64]
+                let tc1 = t.corners[1u64]
+                let tc2 = t.corners[2u64]
+                let e0 = ba_bake_gpu.Corner {
+                    position: tc0.position,
+                    normal: tc0.normal,
+                    uv: [1.0f32 - tc0.uv[0u64], tc0.uv[1u64]],
+                    color: tc0.color,
+                }
+                let e1 = ba_bake_gpu.Corner {
+                    position: tc1.position,
+                    normal: tc1.normal,
+                    uv: [1.0f32 - tc1.uv[0u64], tc1.uv[1u64]],
+                    color: tc1.color,
+                }
+                let e2 = ba_bake_gpu.Corner {
+                    position: tc2.position,
+                    normal: tc2.normal,
+                    uv: [1.0f32 - tc2.uv[0u64], tc2.uv[1u64]],
+                    color: tc2.color,
+                }
+                low[ti] = ba_bake_gpu.Triangle { corners: [e0, e1, e2], material: t.material }
+            }
+        }
+        for directx in [false, true] {
+            let cases_maps = [ba_bake_gpu.Format.Png8, ba_bake_gpu.Format.Png16, ba_bake_gpu.Format.Exr32]
+            let cases_aa = [1u32, 2u32, 4u32]
+            for ci in 0u64..3u64 {
+                let format = cases_maps[ci]
+                let aa = cases_aa[ci]
+                let maps = Vec.new<ba_bake_gpu.MapKind>()
+                maps.push(ba_bake_gpu.MapKind.Normal)
+                maps.push(ba_bake_gpu.MapKind.Height)
+                let settings = ba_bake_gpu.Settings.default()
+                settings.resolution = 32u32
+                settings.maps = maps
+                settings.format = format
+                settings.directx = directx
+                settings.aa = aa
+                settings.max_ray_distance = 0.5f32
+                let img = gt_bake(
+                    low.view_of(),
+                    Option<[ba_bake_gpu.Triangle]>.Some(high.view_of()),
+                    Option<[ba_bake_gpu.Triangle]>.Some(cage.view_of()),
+                    settings,
+                )
+                let worst: f32 = 0.0f32
+                for y in 0u32..32u32 {
+                    for x in 0u32..32u32 {
+                        let n0 = gt_bake_pixel(img, ba_bake_gpu.MapKind.Normal, x, y)
+                        let nx0 = n0[0u64] * 2.0f32 - 1.0f32
+                        let ny0 = n0[1u64] * 2.0f32 - 1.0f32
+                        let nz0 = n0[2u64] * 2.0f32 - 1.0f32
+                        let nx = if mirror { -nx0 } else { nx0 }
+                        let ny = if directx { -ny0 } else { ny0 }
+                        let expected = high[0u64].corners[0u64].normal
+                        let ang = gt_angle_between_deg([nx, ny, nz0], expected)
+                        if ang > worst { worst = ang }
+                        let u = (x.to_f32() + 0.5f32) / 16.0f32 - 1.0f32
+                        let v = 1.0f32 - (y.to_f32() + 0.5f32) / 16.0f32
+                        let hu = if mirror { -u } else { u }
+                        let h = 0.1f32 * hu - 0.2f32 * v
+                        let encoded = if format == ba_bake_gpu.Format.Exr32 { h } else { 0.5f32 + h }
+                        let tol = if format == ba_bake_gpu.Format.Png8 { 0.002f32 } else { 0.00002f32 }
+                        let hp = gt_bake_pixel(img, ba_bake_gpu.MapKind.Height, x, y)
+                        assert std.f32.abs(hp[0u64] - encoded) < tol
+                    }
+                }
+                assert worst < 0.5f32
+                let paths = Vec.new<str>()
+                let ext = ba_bake_gpu.Format.extension(format)
+                paths.push(std.path.join_in(std.path.host_flavor(), dir, "normal.${ext}"))
+                paths.push(std.path.join_in(std.path.host_flavor(), dir, "height.${ext}"))
+                gt_bake_write(img, paths.view_of())
+                if format == ba_bake_gpu.Format.Exr32 {
+                    let raw = gt_read_bytes(paths[1u64].clone())
+                    assert gt_exr_check_f32(raw.view_of())
+                } else {
+                    let raw = gt_read_bytes(paths[0u64].clone())
+                    let depth = if format == ba_bake_gpu.Format.Png8 { 8u8 } else { 16u8 }
+                    assert gt_png_check(raw.view_of(), depth)
+                }
+            }
+        }
+    }
+    assert gt_remove_dir(dir)
+}
+
+// ---------------------------------------------------------------------------
+// Remesh surface tests (ported from the former ba-remesh-gpu surfaces test)
+// ---------------------------------------------------------------------------
+
+priv fn gt_remesh_cube(x: f32, material: u32) -> ba_remesh_gpu.Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    for i in 0u32..8u32 {
+        let ix = (i & 1u32).to_f32()
+        let iy = ((i >> 1u32) & 1u32).to_f32()
+        let iz = ((i >> 2u32) & 1u32).to_f32()
+        positions.push([x + ix, iy, iz])
+    }
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 3u32])
+    triangles.push([0u32, 3u32, 1u32])
+    triangles.push([4u32, 5u32, 7u32])
+    triangles.push([4u32, 7u32, 6u32])
+    triangles.push([0u32, 1u32, 5u32])
+    triangles.push([0u32, 5u32, 4u32])
+    triangles.push([2u32, 6u32, 7u32])
+    triangles.push([2u32, 7u32, 3u32])
+    triangles.push([0u32, 4u32, 6u32])
+    triangles.push([0u32, 6u32, 2u32])
+    triangles.push([1u32, 3u32, 7u32])
+    triangles.push([1u32, 7u32, 5u32])
+    let materials = Vec.new<u32>()
+    let uvs = Vec.new<[[f32; 2]; 3]>()
+    for _i in 0u32..12u32 {
+        materials.push(material)
+        uvs.push([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]])
+    }
+    ba_remesh_gpu.Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: materials,
+        uvs: uvs,
+    }
+}
+
+priv fn gt_remesh_cube_continuous_uv(x: f32, y: f32, z: f32, material: u32) -> ba_remesh_gpu.Mesh {
+    let m = gt_remesh_cube(x, material)
+    for vi in 0u64..m.positions.len() {
+        let p = m.positions[vi]
+        m.positions[vi] = [p[0u64], p[1u64] + y, p[2u64] + z]
+    }
+    for i in 0u64..m.triangles.len() {
+        let tri = m.triangles[i]
+        for k in 0u64..3u64 {
+            let vi = tri[k].to_u64()
+            let p = m.positions[vi]
+            let uv = m.uvs[i]
+            uv[k] = [p[0u64] + 0.3f32 * p[2u64], p[1u64] + 0.7f32 * p[2u64]]
+            m.uvs[i] = uv
+        }
+    }
+    m
+}
+
+priv fn gt_check_closed(m: ba_remesh_gpu.Mesh) {
+    let _ = try { ba_remesh_gpu.check_closed(m)? } catch { ba_remesh_gpu.Error { .. } => { assert false } }
+}
+
+priv fn gt_mesh_volume(m: ba_remesh_gpu.Mesh) -> f64 {
+    gt_check_closed(m)
+    let sum: f64 = 0.0f64
+    for i in 0u64..m.triangles.len() {
+        let f = m.triangles[i]
+        let a = gt_d3_from(m.positions[f[0u64].to_u64()])
+        let b = gt_d3_from(m.positions[f[1u64].to_u64()])
+        let c = gt_d3_from(m.positions[f[2u64].to_u64()])
+        sum += gt_d3_dot(a, gt_d3_cross(b, c)) / 6.0f64
+    }
+    sum
+}
+
+priv fn gt_remesh_ok(
+    move r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error>,
+) -> ba_remesh_gpu.Mesh needs { std.test.Asserts } {
+    match move r {
+        .Ok(m) => m
+        .Err(e) => {
+            assert e.message == "<ok>"
+            ba_remesh_gpu.Mesh.empty()
+        }
+    }
+}
+
+priv fn gt_remesh(a: ba_remesh_gpu.Mesh, s: ba_remesh_gpu.Settings) -> ba_remesh_gpu.Mesh needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh(a, s)
+    gt_remesh_ok(move r)
+}
+
+priv fn gt_remesh_is_err(a: ba_remesh_gpu.Mesh, s: ba_remesh_gpu.Settings) -> bool needs { graphics.gpu.Gpu } {
+    match (try ba_remesh_gpu.remesh(a, s)) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn gt_boolean(
+    a: ba_remesh_gpu.Mesh,
+    b: ba_remesh_gpu.Mesh,
+    op: ba_remesh_gpu.Op,
+    s: ba_remesh_gpu.Settings,
+) -> ba_remesh_gpu.Mesh needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean(a, b, op, s)
+    gt_remesh_ok(move r)
+}
+
+priv fn gt_boolean_is_err(
+    a: ba_remesh_gpu.Mesh,
+    b: ba_remesh_gpu.Mesh,
+    op: ba_remesh_gpu.Op,
+    s: ba_remesh_gpu.Settings,
+) -> bool needs { graphics.gpu.Gpu } {
+    match (try ba_remesh_gpu.boolean(a, b, op, s)) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn gt_surfaces() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let a = gt_remesh_cube(0.0f32, 2u32)
+    let b = gt_remesh_cube(0.5f32, 3u32)
+    let s = ba_remesh_gpu.Settings.default()
+    s.voxel_size = 1.0f32 / 32.0f32
+    s.smooth_radius = 0.125f32
+    let tiny_settings = ba_remesh_gpu.Settings.default()
+    tiny_settings.voxel_size = 1.0f32 / 32.0f32
+    tiny_settings.smooth_radius = 0.125f32
+    tiny_settings.budget_bytes = 1u64
+    assert gt_remesh_is_err(a, tiny_settings)
+    let modes = [ba_remesh_gpu.Mode.DualContour, ba_remesh_gpu.Mode.SurfaceNets]
+    for mode in modes {
+        let ms = ba_remesh_gpu.Settings.default()
+        ms.voxel_size = 1.0f32 / 32.0f32
+        ms.smooth_radius = 0.125f32
+        ms.mode = mode
+        let m = gt_remesh(a, ms)
+        let v = gt_mesh_volume(m)
+        let sum_err: f32 = 0.0f32
+        for i in 0u64..m.positions.len() {
+            let p = m.positions[i]
+            let e0 = std.f32.min(std.f32.abs(p[0u64]), std.f32.abs(1.0f32 - p[0u64]))
+            let e1 = std.f32.min(std.f32.abs(p[1u64]), std.f32.abs(1.0f32 - p[1u64]))
+            let e2 = std.f32.min(std.f32.abs(p[2u64]), std.f32.abs(1.0f32 - p[2u64]))
+            let e = std.f32.min(e0, std.f32.min(e1, e2))
+            sum_err += e
+        }
+        let error = if m.positions.len() == 0u64 { 0.0f32 } else { sum_err / m.positions.len().to_f32() }
+        assert std.f64.abs(v - 1.0f64) < 0.02f64 && error < 0.5f32 * ms.voxel_size
+        assert m.materials.len() == m.triangles.len()
+        for i in 0u64..m.materials.len() {
+            assert m.materials[i] == 2u32
+        }
+        assert m.uvs.len() == m.triangles.len()
+        let again = gt_remesh(a, ms)
+        assert m == again
+        if mode == ba_remesh_gpu.Mode.DualContour {
+            let u = gt_boolean(a, a, ba_remesh_gpu.Op.Union, ms)
+            assert m == u
+        }
+    }
+
+    let ops = [
+        ba_remesh_gpu.Op.Union,
+        ba_remesh_gpu.Op.Intersect,
+        ba_remesh_gpu.Op.Difference,
+        ba_remesh_gpu.Op.SmoothUnion,
+        ba_remesh_gpu.Op.SmoothDifference,
+    ]
+    let targets = [1.5f64, 0.5f64, 0.5f64, 1.5f64, 0.5f64]
+    for i in 0u64..5u64 {
+        let op = ops[i]
+        let target = targets[i]
+        let m = gt_boolean(a, b, op, s)
+        let v = gt_mesh_volume(m)
+        if op == ba_remesh_gpu.Op.Union || op == ba_remesh_gpu.Op.Intersect || op == ba_remesh_gpu.Op.Difference {
+            assert std.f64.abs(v - target) < 0.02f64 * target
+        }
+        if op == ba_remesh_gpu.Op.Union || op == ba_remesh_gpu.Op.Intersect {
+            let reverse = gt_boolean(b, a, op, s)
+            assert m.positions == reverse.positions
+            assert m.triangles == reverse.triangles
+        }
+        if op == ba_remesh_gpu.Op.Union {
+            assert m.materials.contains(2u32) && m.materials.contains(3u32)
+        }
+    }
+    let self_diff = gt_boolean(a, a, ba_remesh_gpu.Op.Difference, s)
+    assert self_diff.triangles.len() == 0u64
+
+    let inner = gt_remesh_cube(0.0f32, 9u32)
+    for i in 0u64..inner.positions.len() {
+        let p = inner.positions[i]
+        inner.positions[i] = [
+            0.003f32 + p[0u64] * 0.994f32,
+            0.003f32 + p[1u64] * 0.994f32,
+            0.003f32 + p[2u64] * 0.994f32,
+        ]
+    }
+    let union = gt_boolean(a, inner, ba_remesh_gpu.Op.Union, s)
+    let leaked: bool = false
+    for i in 0u64..union.materials.len() {
+        if union.materials[i] != 2u32 { leaked = true }
+    }
+    assert !leaked
+
+    let coarse = ba_remesh_gpu.Settings.default()
+    coarse.voxel_size = 0.25f32
+    coarse.smooth_radius = 0.125f32
+    let adaptive_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_adaptive(a, coarse, 0.9f64, true)
+    let adaptive = gt_remesh_ok(move adaptive_r)
+    gt_check_closed(adaptive)
+
+    let sheet = gt_remesh_cube(0.0f32, 2u32)
+    sheet.triangles.truncate(2u64)
+    sheet.uvs.truncate(2u64)
+    sheet.materials.truncate(2u64)
+    assert gt_remesh_is_err(sheet, s)
+
+    let crack = gt_remesh_cube(0.0f32, 2u32)
+    let p0 = crack.positions[0u64]
+    crack.positions.push([p0[0u64], p0[1u64], p0[2u64] + 0.0001f32])
+    let tri0 = crack.triangles[0u64]
+    crack.triangles[0u64] = [8u32, tri0[1u64], tri0[2u64]]
+    let cracked = gt_remesh(crack, s)
+    assert std.f64.abs(gt_mesh_volume(cracked) - 1.0f64) < 0.02f64
+    assert !gt_boolean_is_err(a, b, ba_remesh_gpu.Op.Union, s)
+}
+
+// ---------------------------------------------------------------------------
+// Rigid body tests (ported from the former ba-rigid-gpu rigid/hulls tests)
+// ---------------------------------------------------------------------------
+
+priv fn gt_floor_body() -> ba_rigid_gpu.Body {
+    ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Box { half: [20.0f32, 20.0f32, 0.01f32] },
+        [0.0f32, 0.0f32, -0.01f32],
+        0.0f32,
+    )
+}
+
+priv fn gt_ball_body(z: f32) -> ba_rigid_gpu.Body {
+    ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Sphere { radius: 0.25f32 },
+        [0.0f32, 0.0f32, z],
+        1.0f32,
+    )
+}
+
+priv fn gt_dummy_solve() -> ba_rigid_gpu.SolveResult {
+    ba_rigid_gpu.SolveResult {
+        frames: 0u64,
+        bodies: 0u64,
+        poses: Vec.new<ba_rigid_gpu.Pose>(),
+        timing_report: Option<str>.None,
+    }
+}
+
+priv fn gt_solve(
+    bodies: [ba_rigid_gpu.Body],
+    s: ba_rigid_gpu.Settings,
+) -> ba_rigid_gpu.SolveResult needs { graphics.gpu.Gpu, std.test.Asserts } {
+    match (try ba_rigid_gpu.solve(bodies, s)) {
+        .Ok(r) => r
+        .Err(e) => {
+            assert e.message == "<ok>"
+            gt_dummy_solve()
+        }
+    }
+}
+
+priv fn gt_pose_equal(a: ba_rigid_gpu.Pose, b: ba_rigid_gpu.Pose) -> bool {
+    a.position[0u64] == b.position[0u64]
+        && a.position[1u64] == b.position[1u64]
+        && a.position[2u64] == b.position[2u64]
+        && a.rotation[0u64] == b.rotation[0u64]
+        && a.rotation[1u64] == b.rotation[1u64]
+        && a.rotation[2u64] == b.rotation[2u64]
+        && a.rotation[3u64] == b.rotation[3u64]
+}
+
+priv fn gt_results_equal(a: ba_rigid_gpu.SolveResult, b: ba_rigid_gpu.SolveResult) -> bool {
+    if a.frames != b.frames || a.bodies != b.bodies || a.poses.len() != b.poses.len() {
+        return false
+    }
+    for i in 0u64..a.poses.len() {
+        if !gt_pose_equal(a.poses[i], b.poses[i]) { return false }
+    }
+    true
+}
+
+priv fn gt_rigid_trajectories() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let s = ba_rigid_gpu.Settings.default()
+    s.frames = 25u32
+    let fast = gt_ball_body(1.0f32)
+    fast.velocity = [0.0f32, 0.0f32, -500.0f32]
+    fast.position = [2.0f32, 0.0f32, 1.0f32]
+    let bounce = gt_ball_body(1.25f32)
+    bounce.velocity = [0.0f32, 0.0f32, -6.0f32]
+    bounce.restitution = 1.0f32
+    let ground = gt_floor_body()
+    ground.restitution = 1.0f32
+    let free = gt_ball_body(10.0f32)
+    free.position = [4.0f32, 0.0f32, 10.0f32]
+    let bodies = Vec.new<ba_rigid_gpu.Body>()
+    bodies.push(move ground)
+    bodies.push(move fast)
+    bodies.push(move bounce)
+    bodies.push(move free)
+    let rows = gt_solve(bodies.view_of(), s)
+    let rows2 = gt_solve(bodies.view_of(), s)
+    assert gt_results_equal(rows, rows2)
+    let fi: u64 = 0u64
+    while fi < rows.frames {
+        let t = fi.to_f32() / s.fps
+        let free_pose = rows.at(fi, 3u64)
+        let expect_z = 10.0f32 - 4.905f32 * t * t
+        assert std.f32.abs(free_pose.position[2u64] - expect_z) < 0.0001f32
+        let fast_pose = rows.at(fi, 1u64)
+        assert fast_pose.position[2u64] >= 0.2499f32
+        fi += 1u64
+    }
+    let p6 = rows.at(6u64, 2u64)
+    let p5 = rows.at(5u64, 2u64)
+    let v = (p6.position[2u64] - p5.position[2u64]) * s.fps
+    assert std.f32.abs(v - 6.7f32) < 0.2f32
+}
+
+priv fn gt_rigid_mesh_and_hull() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let s = ba_rigid_gpu.Settings.default()
+    s.frames = 25u32
+    let mesh_verts = Vec.new<[f32; 3]>()
+    mesh_verts.push([-10.0f32, -10.0f32, 0.0f32])
+    mesh_verts.push([10.0f32, -10.0f32, 0.0f32])
+    mesh_verts.push([0.0f32, 10.0f32, 0.0f32])
+    let mesh_faces = Vec.new<[u32; 3]>()
+    mesh_faces.push([0u32, 1u32, 2u32])
+    let tetra_verts = Vec.new<[f32; 3]>()
+    tetra_verts.push([0.0f32, 0.0f32, 0.0f32])
+    tetra_verts.push([1.0f32, 0.0f32, 0.0f32])
+    tetra_verts.push([0.0f32, 1.0f32, 0.0f32])
+    tetra_verts.push([0.0f32, 0.0f32, 1.0f32])
+    let tetra_faces = Vec.new<[u32; 3]>()
+    tetra_faces.push([0u32, 2u32, 1u32])
+    tetra_faces.push([0u32, 1u32, 3u32])
+    tetra_faces.push([0u32, 3u32, 2u32])
+    tetra_faces.push([1u32, 2u32, 3u32])
+    let objects = Vec.new<ba_rigid_gpu.Body>()
+    objects.push(ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Mesh { vertices: mesh_verts, faces: mesh_faces },
+        [0.0f32, 0.0f32, 0.0f32],
+        0.0f32,
+    ))
+    objects.push(gt_ball_body(1.0f32))
+    objects.push(ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Hull { vertices: tetra_verts, faces: tetra_faces },
+        [3.0f32, 0.0f32, 1.0f32],
+        1.0f32,
+    ))
+    let rows = gt_solve(objects.view_of(), s)
+    let ball_pose = rows.at(24u64, 1u64)
+    assert std.f32.abs(ball_pose.position[2u64] - 0.25f32) < 0.002f32
+    let tetra_pose = rows.at(24u64, 2u64)
+    assert std.f32.abs(tetra_pose.position[2u64]) < 0.2f32
+}
+
+priv fn gt_rigid_ten_box_stack_and_incline() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let s = ba_rigid_gpu.Settings.default()
+    let bodies = Vec.new<ba_rigid_gpu.Body>()
+    bodies.push(gt_floor_body())
+    for i in 0u32..10u32 {
+        bodies.push(ba_rigid_gpu.Body.new(
+            ba_rigid_gpu.Shape.Box { half: [0.25f32, 0.25f32, 0.25f32] },
+            [0.0f32, 0.0f32, 0.25f32 + 0.5f32 * i.to_f32()],
+            1.0f32,
+        ))
+    }
+    let rows = gt_solve(bodies.view_of(), s)
+    let fi: u64 = 0u64
+    while fi < rows.frames {
+        let bi: u64 = 0u64
+        while bi < bodies.len() {
+            let pose = rows.at(fi, bi)
+            assert gt_v3_distance(pose.position, bodies[bi].position) < 0.005f32
+            assert gt_quat_abs_diff_eq(pose.rotation, bodies[bi].rotation, 1.0e-5f32)
+            bi += 1u64
+        }
+        fi += 1u64
+    }
+
+    let slopes = [0.3f32, 0.7f32]
+    let slide_flags = [false, true]
+    for si in 0u64..2u64 {
+        let slope = slopes[si]
+        let slides = slide_flags[si]
+        let angle = std.f32.atan(slope)
+        let qrot = gt_quat_from_axis_angle([0.0f32, 1.0f32, 0.0f32], angle)
+        let ramp = gt_floor_body()
+        ramp.position = gt_quat_rotate(qrot, ramp.position)
+        ramp.rotation = qrot
+        let block = ba_rigid_gpu.Body.new(
+            ba_rigid_gpu.Shape.Box { half: [0.6f32, 0.4f32, 0.1f32] },
+            gt_quat_rotate(qrot, [0.0f32, 0.0f32, 0.1f32]),
+            1.0f32,
+        )
+        block.rotation = qrot
+        let pair = Vec.new<ba_rigid_gpu.Body>()
+        pair.push(move ramp)
+        pair.push(move block)
+        let ss = ba_rigid_gpu.Settings.default()
+        ss.frames = 25u32
+        let pair_rows = gt_solve(pair.view_of(), ss)
+        let world = pair_rows.at(24u64, 1u64).position
+        let local = gt_quat_rotate(gt_quat_inv(qrot), world)
+        assert std.f32.abs(local[2u64] - 0.1f32) < 0.005f32
+        if slides {
+            assert local[0u64] > 0.5f32
+        } else {
+            assert std.f32.abs(local[0u64]) < 0.005f32
+        }
+    }
+}
+
+priv fn gt_rigid_corner_and_kinematic_contacts() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let s = ba_rigid_gpu.Settings.default()
+    s.frames = 13u32
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let corner = ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Box { half: [1.0f32, 1.0f32, 0.2f32] },
+        [0.0f32, 0.0f32, 0.0f32],
+        0.0f32,
+    )
+    let cap = ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Capsule { radius: 0.1f32, half_segment: 0.99f32 * std.f32.sqrt(2.0f32) },
+        [0.99f32, 0.99f32, 0.0f32],
+        1.0f32,
+    )
+    let dir = gt_v3_normalize([1.0f32, -1.0f32, 0.0f32])
+    cap.rotation = gt_quat_from_rotation_arc([0.0f32, 0.0f32, 1.0f32], dir)
+    let lift = ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Box { half: [0.5f32, 0.5f32, 0.05f32] },
+        [-4.0f32, 0.0f32, -0.05f32],
+        0.0f32,
+    )
+    for i in 0u32..13u32 {
+        lift.keyframes.push(ba_rigid_gpu.Pose {
+            position: [-4.0f32, 0.0f32, -0.05f32 + i.to_f32() / 24.0f32],
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        })
+    }
+    let sphere = ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Sphere { radius: 0.2f32 },
+        [-4.0f32, 0.0f32, 0.2f32],
+        1.0f32,
+    )
+    let objects = Vec.new<ba_rigid_gpu.Body>()
+    objects.push(move corner)
+    objects.push(move cap)
+    objects.push(move lift)
+    objects.push(move sphere)
+    let rows = gt_solve(objects.view_of(), s)
+    let p = rows.at(1u64, 1u64).position
+    let xy = 1.0f32 + 0.1f32 / std.f32.sqrt(2.0f32)
+    assert gt_v3_distance(p, [xy, xy, 0.0f32]) < 0.002f32
+    for frame in 0u64..rows.frames {
+        let sp = rows.at(frame, 3u64)
+        let lp = rows.at(frame, 2u64)
+        assert std.f32.abs(sp.position[2u64] - lp.position[2u64] - 0.25f32) < 0.01f32
+    }
+}
+
+priv fn gt_rigid_momentum_and_wake() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let s = ba_rigid_gpu.Settings.default()
+    s.frames = 25u32
+    s.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let left = gt_ball_body(1.0f32)
+    left.position = [-0.75f32, 0.0f32, 1.0f32]
+    left.velocity = [1.0f32, 0.0f32, 0.0f32]
+    left.restitution = 1.0f32
+    let right = gt_ball_body(1.0f32)
+    right.position = [0.75f32, 0.0f32, 1.0f32]
+    right.velocity = [-1.0f32, 0.0f32, 0.0f32]
+    right.restitution = 1.0f32
+    let pair = Vec.new<ba_rigid_gpu.Body>()
+    pair.push(move left)
+    pair.push(move right)
+    let poses = gt_solve(pair.view_of(), s)
+    for frame in 0u64..poses.frames {
+        let a = poses.at(frame, 0u64)
+        let b = poses.at(frame, 1u64)
+        assert std.f32.abs(a.position[0u64] + b.position[0u64]) < 1.0e-5f32
+    }
+    let a24 = poses.at(24u64, 0u64)
+    let a23 = poses.at(23u64, 0u64)
+    let b24 = poses.at(24u64, 1u64)
+    let b23 = poses.at(23u64, 1u64)
+    let av = 24.0f32 * (a24.position[0u64] - a23.position[0u64])
+    let bv = 24.0f32 * (b24.position[0u64] - b23.position[0u64])
+    assert std.f32.abs(av + 1.0f32) < 1.0e-4f32 && std.f32.abs(bv - 1.0f32) < 1.0e-4f32
+
+    let base = gt_floor_body()
+    for i in 0u32..49u32 {
+        let dz: f32 = if i > 24u32 { -4.0f32 } else { 0.0f32 }
+        base.keyframes.push(ba_rigid_gpu.Pose {
+            position: [0.0f32, 0.0f32, -0.01f32 + dz],
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        })
+    }
+    let cube = ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Box { half: [0.25f32, 0.25f32, 0.25f32] },
+        [0.0f32, 0.0f32, 0.25f32],
+        1.0f32,
+    )
+    let support = Vec.new<ba_rigid_gpu.Body>()
+    support.push(move base)
+    support.push(move cube)
+    let ss = ba_rigid_gpu.Settings.default()
+    ss.frames = 49u32
+    let poses2 = gt_solve(support.view_of(), ss)
+    let p24 = poses2.at(24u64, 1u64)
+    assert std.f32.abs(p24.position[2u64] - 0.25f32) < 1.0e-5f32
+    let p48 = poses2.at(48u64, 1u64)
+    assert p48.position[2u64] < -3.7f32
+}
+
+priv fn gt_hull_block_shape(half: [f32; 3]) -> ba_rigid_gpu.Shape {
+    let vertices = Vec.new<[f32; 3]>()
+    for i in 0u32..8u32 {
+        let sx = if (i & 1u32) == 0u32 { -1.0f32 } else { 1.0f32 }
+        let sy = if (i & 2u32) == 0u32 { -1.0f32 } else { 1.0f32 }
+        let sz = if (i & 4u32) == 0u32 { -1.0f32 } else { 1.0f32 }
+        vertices.push([half[0u64] * sx, half[1u64] * sy, half[2u64] * sz])
+    }
+    let faces = Vec.new<[u32; 3]>()
+    faces.push([0u32, 2u32, 1u32])
+    faces.push([1u32, 2u32, 3u32])
+    faces.push([4u32, 5u32, 6u32])
+    faces.push([5u32, 7u32, 6u32])
+    faces.push([0u32, 1u32, 4u32])
+    faces.push([1u32, 5u32, 4u32])
+    faces.push([2u32, 6u32, 3u32])
+    faces.push([3u32, 6u32, 7u32])
+    faces.push([0u32, 4u32, 2u32])
+    faces.push([2u32, 4u32, 6u32])
+    faces.push([1u32, 3u32, 5u32])
+    faces.push([3u32, 7u32, 5u32])
+    ba_rigid_gpu.Shape.Hull { vertices: vertices, faces: faces }
+}
+
+priv fn gt_tilted_body(move shape: ba_rigid_gpu.Shape, at: [f32; 3], x: f32, y: f32) -> ba_rigid_gpu.Body {
+    let body = ba_rigid_gpu.Body.new(move shape, at, 1.0f32)
+    body.rotation = gt_quat_from_euler_xyz(x, y, 0.3f32)
+    body.friction = 0.5f32
+    body
+}
+
+priv fn gt_hulls_tilted() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let half = [0.5f32, 0.3f32, 0.2f32]
+    let floor = ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Box { half: [6.0f32, 6.0f32, 0.1f32] },
+        [0.0f32, 0.0f32, 0.0f32],
+        0.0f32,
+    )
+    let bodies = Vec.new<ba_rigid_gpu.Body>()
+    bodies.push(move floor)
+    bodies.push(gt_tilted_body(gt_hull_block_shape(half), [0.0f32, 0.0f32, 1.5f32], 0.4f32, 0.0f32))
+    bodies.push(gt_tilted_body(gt_hull_block_shape(half), [4.0f32, -3.0f32, 1.5f32], 0.4f32, 0.0f32))
+    bodies.push(gt_tilted_body(gt_hull_block_shape(half), [-4.0f32, 3.0f32, 1.5f32], 0.5f32, -0.4f32))
+    bodies.push(gt_tilted_body(gt_hull_block_shape(half), [-3.0f32, -4.0f32, 1.2f32], 0.0f32, 0.0f32))
+    bodies.push(gt_tilted_body(gt_hull_block_shape(half), [-3.0f32, -4.0f32, 1.9f32], 0.1f32, 0.1f32))
+    let s = ba_rigid_gpu.Settings.default()
+    s.frames = 145u32
+    let rows = gt_solve(bodies.view_of(), s)
+    let indices = [1u64, 2u64, 3u64, 4u64, 5u64]
+    let heights = [0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.7f32]
+    for k in 0u64..5u64 {
+        let i = indices[k]
+        let height = heights[k]
+        let late = rows.at(120u64, i)
+        let end = rows.at(144u64, i)
+        assert std.f32.abs(end.position[2u64] - height) < 0.01f32
+        let up = gt_quat_rotate(end.rotation, [0.0f32, 0.0f32, 1.0f32])
+        assert std.f32.abs(up[2u64]) > 0.9995f32
+        let crept = gt_v3_distance(end.position, late.position)
+        let still = if i < 4u64 { 0.002f32 } else { 0.05f32 }
+        assert crept < still
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// BGPU hook CPU-only ops via the real C trampoline
+// ---------------------------------------------------------------------------
+
+priv fn gt_self_call(op: u32, input: [u8]) -> (i32, Vec<u8>) needs { GpuOs } {
+    let rc = GpuOs.self_call(op, input)
+    let n = GpuOs.self_out_len()
+    if n == 0u64 {
+        GpuOs.self_out_clear()
+        return (rc, Vec.new<u8>())
+    }
+    let out = Vec.filled(n, 0u8)
+    let _ = GpuOs.self_out_copy(mut out)
+    GpuOs.self_out_clear()
+    (rc, out)
+}
+
+priv fn gt_closed_cube() -> ba_remesh_gpu.Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    positions.push([1.0f32, 0.0f32, 1.0f32])
+    positions.push([1.0f32, 1.0f32, 1.0f32])
+    positions.push([0.0f32, 1.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([0u32, 3u32, 2u32])
+    triangles.push([4u32, 5u32, 6u32])
+    triangles.push([4u32, 6u32, 7u32])
+    triangles.push([0u32, 1u32, 5u32])
+    triangles.push([0u32, 5u32, 4u32])
+    triangles.push([3u32, 7u32, 6u32])
+    triangles.push([3u32, 6u32, 2u32])
+    triangles.push([0u32, 4u32, 7u32])
+    triangles.push([0u32, 7u32, 3u32])
+    triangles.push([1u32, 2u32, 6u32])
+    triangles.push([1u32, 6u32, 5u32])
+    ba_remesh_gpu.Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+priv fn gt_mesh_to_wire_owned(move m: ba_remesh_gpu.Mesh) -> RemeshMesh {
+    let ba_remesh_gpu.Mesh { positions, triangles, materials, uvs } = move m
+    RemeshMesh {
+        positions: move positions,
+        triangles: move triangles,
+        materials: move materials,
+        uvs: move uvs,
+    }
+}
+
+priv fn gt_bake_slice_from_tris(tris: [ba_bake_gpu.Triangle]) -> BakeTriSlice {
+    let out = Vec.with_capacity<BakeTriangle>(tris.len())
+    for t in tris {
+        let c0 = t.corners[0u64]
+        let c1 = t.corners[1u64]
+        let c2 = t.corners[2u64]
+        let k0 = BakeCorner { position: c0.position, normal: c0.normal, uv: c0.uv, color: c0.color }
+        let k1 = BakeCorner { position: c1.position, normal: c1.normal, uv: c1.uv, color: c1.color }
+        let k2 = BakeCorner { position: c2.position, normal: c2.normal, uv: c2.uv, color: c2.color }
+        out.push(BakeTriangle { corners: [k0, k1, k2], material: t.material })
+    }
+    BakeTriSlice { triangles: out }
+}
+
+priv fn gt_valid_bake_settings_wire() -> BakeSettings {
+    let maps = Vec.new<u32>()
+    maps.push(0u32)
+    BakeSettings {
+        resolution: 16u32,
+        maps: maps,
+        format_tag: 0u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+}
+
+priv fn gt_bad_bake_run_bytes() -> Vec<u8> {
+    let maps = Vec.new<u32>()
+    maps.push(0u32)
+    let settings = BakeSettings {
+        resolution: 0u32,
+        maps: maps,
+        format_tag: 0u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let req = BakeRunReq {
+        settings: settings,
+        low: BakeTriSlice { triangles: Vec.new<BakeTriangle>() },
+        high: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+        cage: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+    }
+    encode_bake_run(req)
+}
+
+priv fn gt_hook_bake_run_bytes() -> Vec<u8> {
+    let low = gt_quad([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    let maps = Vec.new<u32>()
+    maps.push(0u32)
+    let settings = BakeSettings {
+        resolution: 8u32,
+        maps: maps,
+        format_tag: 2u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let req = BakeRunReq {
+        settings: settings,
+        low: gt_bake_slice_from_tris(low.view_of()),
+        high: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+        cage: OptBakeTriSlice { value: Option<BakeTriSlice>.None },
+    }
+    encode_bake_run(req)
+}
+
+priv fn gt_remesh_run_bytes(move mesh: ba_remesh_gpu.Mesh, s: ba_remesh_gpu.Settings) -> Vec<u8> {
+    let w = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut w, gt_mesh_to_wire_owned(move mesh))
+    w.write_f32(s.voxel_size)
+    w.write_u32(s.mode.to_u32())
+    w.write_f32(s.smooth_radius)
+    w.write_bool(s.transfer_attributes)
+    w.write_u64(s.budget_bytes)
+    Writer.into_vec(move w)
+}
+
+priv fn gt_decode_bake_resp(data: [u8]) -> (str, u32, Vec<u32>, Vec<u32>, Vec<u32>) {
+    let r = Reader.new()
+    let ok = try {
+        let _ = r.read_header(data)?
+        let adapter = r.read_str(data)?
+        let covered = r.read_u32(data)?
+        let _build_ms = r.read_f64(data)?
+        let _gpu_ms = r.read_opt_f64(data)?
+        let _padding_ms = r.read_opt_f64(data)?
+        let _readback_ms = r.read_f64(data)?
+        let seeds = r.read_u32_vec(data)?
+        let lookup = r.read_u32_vec(data)?
+        let words = r.read_u32_vec(data)?
+        r.finish(data)?
+        (adapter, covered, seeds, lookup, words)
+    } catch {
+        WireError { .. } => {
+            assert false
+            ("", 0u32, Vec.new<u32>(), Vec.new<u32>(), Vec.new<u32>())
+        }
+    }
+    ok
+}
+
+priv fn gt_decode_rigid_resp(data: [u8]) -> (u64, u64, Vec<ba_rigid_gpu.Pose>) {
+    let r = Reader.new()
+    let ok = try {
+        let _ = r.read_header(data)?
+        let frames = r.read_u64(data)?
+        let bodies = r.read_u64(data)?
+        let total = frames * bodies
+        let poses = Vec.with_capacity<ba_rigid_gpu.Pose>(total)
+        let i: u64 = 0u64
+        while i < total {
+            let p = r.read_f32x3(data)?
+            let q = r.read_f32x4(data)?
+            poses.push(ba_rigid_gpu.Pose { position: p, rotation: q })
+            i += 1u64
+        }
+        r.finish(data)?
+        (frames, bodies, move poses)
+    } catch {
+        WireError { .. } => {
+            assert false
+            (0u64, 0u64, Vec.new<ba_rigid_gpu.Pose>())
+        }
+    }
+    ok
+}
+
+priv fn gt_hook_cpu_test() needs { GpuOs, std.test.Asserts } {
+    let empty = Vec.new<u8>()
+    let (rc_noop, out_noop) = gt_self_call(GPU_NOOP, empty.view_of())
+    assert rc_noop == RC_OK && out_noop.len() == 0u64
+
+    let (rc_idle, out_idle) = gt_self_call(GPU_RELEASE_IDLE, empty.view_of())
+    assert rc_idle == RC_OK && out_idle.len() == 0u64
+
+    // Control opcodes accept an exact 8-byte BGPU v1 header and reject bad framing.
+    let hdr_w = Writer.with_header()
+    let hdr = Writer.into_vec(move hdr_w)
+    assert hdr.len() == 8u64
+    let (rc_noop_hdr, out_noop_hdr) = gt_self_call(GPU_NOOP, hdr.view_of())
+    assert rc_noop_hdr == RC_OK && out_noop_hdr.len() == 0u64
+    let (rc_idle_hdr, out_idle_hdr) = gt_self_call(GPU_RELEASE_IDLE, hdr.view_of())
+    assert rc_idle_hdr == RC_OK && out_idle_hdr.len() == 0u64
+    let bad_ctl = Vec.new<u8>()
+    bad_ctl.push(0u8)
+    let (rc_noop_bad, out_noop_bad) = gt_self_call(GPU_NOOP, bad_ctl.view_of())
+    assert rc_noop_bad == RC_INTERNAL
+    let msg_noop_bad = std.Vec.into_str_lossy(move out_noop_bad)
+    assert msg_noop_bad.contains("BGPU")
+    let (rc_idle_bad, out_idle_bad) = gt_self_call(GPU_RELEASE_IDLE, bad_ctl.view_of())
+    assert rc_idle_bad == RC_INTERNAL
+    let msg_idle_bad = std.Vec.into_str_lossy(move out_idle_bad)
+    assert msg_idle_bad.contains("BGPU")
+    let (rc_probe_bad, out_probe_bad) = gt_self_call(GPU_PROBE, bad_ctl.view_of())
+    assert rc_probe_bad == RC_INTERNAL
+    let msg_probe_bad = std.Vec.into_str_lossy(move out_probe_bad)
+    assert msg_probe_bad.contains("BGPU")
+
+    // try_box_into_inner releases the hot-box slot so later take/drop fails cleanly.
+    let boxed: Result<u64, u64> = std.hot.try_box_new_shared<u64>(4242u64)
+    match boxed {
+        .Ok(h) => {
+            let inner: Option<u64> = std.hot.try_box_into_inner<u64>(h)
+            match inner {
+                .Some(v) => assert v == 4242u64,
+                .None => assert false,
+            }
+            assert !std.hot.try_box_drop<u64>(h)
+            let again: Option<u64> = std.hot.try_box_take<u64>(h)
+            match again {
+                .Some(_) => assert false,
+                .None => (),
+            }
+        }
+        .Err(_) => assert false,
+    }
+
+    // BAKE_VALIDATE valid.
+    let valid_settings = gt_valid_bake_settings_wire()
+    let valid_bytes = encode_bake_settings(valid_settings)
+    let (rc_bv, out_bv) = gt_self_call(GPU_BAKE_VALIDATE, valid_bytes.view_of())
+    assert rc_bv == RC_OK && out_bv.len() == 0u64
+    // BAKE_VALIDATE solver validation error.
+    let maps = Vec.new<u32>()
+    maps.push(0u32)
+    let res0_settings = BakeSettings {
+        resolution: 0u32,
+        maps: maps,
+        format_tag: 0u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let res0_bytes = encode_bake_settings(res0_settings)
+    let (rc_res0, out_res0) = gt_self_call(GPU_BAKE_VALIDATE, res0_bytes.view_of())
+    assert rc_res0 == RC_ERR
+    let msg_res0 = std.Vec.into_str_lossy(move out_res0)
+    assert msg_res0.contains("resolution")
+    // BAKE_VALIDATE invalid map enum tag -> wire/internal error.
+    let maps_bad = Vec.new<u32>()
+    maps_bad.push(9u32)
+    let bad_tag_settings = BakeSettings {
+        resolution: 16u32,
+        maps: maps_bad,
+        format_tag: 0u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let bad_tag_bytes = encode_bake_settings(bad_tag_settings)
+    let (rc_bt, out_bt) = gt_self_call(GPU_BAKE_VALIDATE, bad_tag_bytes.view_of())
+    assert rc_bt == RC_INTERNAL
+    let msg_bt = std.Vec.into_str_lossy(move out_bt)
+    assert msg_bt.contains("map tag")
+    // BAKE_VALIDATE invalid format enum tag.
+    let maps_ok = Vec.new<u32>()
+    maps_ok.push(0u32)
+    let bad_fmt_settings = BakeSettings {
+        resolution: 16u32,
+        maps: maps_ok,
+        format_tag: 7u32,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 1u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 0u32,
+    }
+    let bad_fmt_bytes = encode_bake_settings(bad_fmt_settings)
+    let (rc_bf, out_bf) = gt_self_call(GPU_BAKE_VALIDATE, bad_fmt_bytes.view_of())
+    assert rc_bf == RC_INTERNAL
+    let msg_bf = std.Vec.into_str_lossy(move out_bf)
+    assert msg_bf.contains("format tag")
+
+    // REMESH_CHECK_CLOSED closed cube vs open sheet.
+    let cube_bytes = encode_remesh_mesh(gt_mesh_to_wire_owned(gt_closed_cube()))
+    let (rc_cc, out_cc) = gt_self_call(GPU_REMESH_CHECK_CLOSED, cube_bytes.view_of())
+    assert rc_cc == RC_OK && out_cc.len() == 0u64
+    let sheet = gt_remesh_cube(0.0f32, 2u32)
+    sheet.triangles.truncate(2u64)
+    sheet.uvs.truncate(2u64)
+    sheet.materials.truncate(2u64)
+    let sheet_bytes = encode_remesh_mesh(gt_mesh_to_wire_owned(sheet))
+    let (rc_oc, out_oc) = gt_self_call(GPU_REMESH_CHECK_CLOSED, sheet_bytes.view_of())
+    assert rc_oc == RC_ERR
+    let msg_oc = std.Vec.into_str_lossy(move out_oc)
+    assert msg_oc.len() > 0u64
+
+    // REMESH_VALIDATE valid vs invalid structure.
+    let (rc_vc, out_vc) = gt_self_call(GPU_REMESH_VALIDATE, cube_bytes.view_of())
+    assert rc_vc == RC_OK && out_vc.len() == 0u64
+    let bad_mesh = gt_closed_cube()
+    let bad_t0 = bad_mesh.triangles[0u64]
+    bad_mesh.triangles[0u64] = [bad_t0[0u64], bad_t0[1u64], 99u32]
+    let bad_mesh_bytes = encode_remesh_mesh(gt_mesh_to_wire_owned(bad_mesh))
+    let (rc_vs, out_vs) = gt_self_call(GPU_REMESH_VALIDATE, bad_mesh_bytes.view_of())
+    assert rc_vs == RC_ERR && out_vs.len() > 0u64
+
+    // REMESH_DECIMATE.
+    let dec_w = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut dec_w, gt_mesh_to_wire_owned(gt_remesh_cube(0.0f32, 2u32)))
+    dec_w.write_u64(10u64)
+    dec_w.write_bool(false)
+    dec_w.write_bool(false)
+    dec_w.write_bool(false)
+    dec_w.write_bool(false)
+    let dec_req = Writer.into_vec(move dec_w)
+    let (rc_dec, out_dec) = gt_self_call(GPU_REMESH_DECIMATE, dec_req.view_of())
+    assert rc_dec == RC_OK
+    match (try decode_remesh_mesh(out_dec.view_of())) {
+        .Ok(m) => {
+            assert m.positions.len() > 0u64
+            assert m.triangles.len() > 0u64
+        }
+        .Err(e) => assert e.message == "<ok>"
+    }
+
+    // REMESH_REPAIR on closed cube.
+    let (rc_rep, out_rep) = gt_self_call(GPU_REMESH_REPAIR, cube_bytes.view_of())
+    assert rc_rep == RC_OK
+    match (try decode_remesh_mesh(out_rep.view_of())) {
+        .Ok(m) => assert m.triangles.len() == 12u64
+        .Err(e) => assert e.message == "<ok>"
+    }
+
+    // REMESH_CHAMFER a vs a.
+    let ch_w = Writer.with_header()
+    gt_wire_write_remesh_mesh(mut ch_w, gt_mesh_to_wire_owned(gt_closed_cube()))
+    gt_wire_write_remesh_mesh(mut ch_w, gt_mesh_to_wire_owned(gt_closed_cube()))
+    ch_w.write_f32(1.0f32)
+    let ch_req = Writer.into_vec(move ch_w)
+    let (rc_ch, out_ch) = gt_self_call(GPU_REMESH_CHAMFER, ch_req.view_of())
+    assert rc_ch == RC_OK
+    let ch_r = Reader.new()
+    let ch_ok = try {
+        let _ = ch_r.read_header(out_ch.view_of())?
+        let d = ch_r.read_f64(out_ch.view_of())?
+        ch_r.finish(out_ch.view_of())?
+        assert std.f64.abs(d) < 1.0e-6f64
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert ch_ok
+
+    // RIGID_ESTIMATE.
+    let rigid_bytes = gt_wire_rigid_simple_payload()
+    let (rc_re, out_re) = gt_self_call(GPU_RIGID_ESTIMATE, rigid_bytes.view_of())
+    assert rc_re == RC_OK
+    let re_r = Reader.new()
+    let est_val = try {
+        let _ = re_r.read_header(out_re.view_of())?
+        let v = re_r.read_u64(out_re.view_of())?
+        re_r.finish(out_re.view_of())?
+        v
+    } catch {
+        WireError { .. } => {
+            assert false
+            0u64
+        }
+    }
+    assert est_val > 0u64
+
+    // RIGID_CONVEX_HULL from tetrahedron points.
+    let hull_w = Writer.with_header()
+    hull_w.write_u64(4u64)
+    hull_w.write_f32x3([0.0f32, 0.0f32, 0.0f32])
+    hull_w.write_f32x3([1.0f32, 0.0f32, 0.0f32])
+    hull_w.write_f32x3([0.0f32, 1.0f32, 0.0f32])
+    hull_w.write_f32x3([0.0f32, 0.0f32, 1.0f32])
+    let hull_req = Writer.into_vec(move hull_w)
+    let (rc_h, out_h) = gt_self_call(GPU_RIGID_CONVEX_HULL, hull_req.view_of())
+    assert rc_h == RC_OK
+    let h_r = Reader.new()
+    let hull_ok = try {
+        let _ = h_r.read_header(out_h.view_of())?
+        let nv = h_r.read_u64(out_h.view_of())?
+        assert nv == 4u64
+        let i: u64 = 0u64
+        while i < nv {
+            let _ = h_r.read_f32x3(out_h.view_of())?
+            i += 1u64
+        }
+        let nf = h_r.read_u64(out_h.view_of())?
+        assert nf == 4u64
+        let j: u64 = 0u64
+        while j < nf {
+            let _ = h_r.read_u32x3(out_h.view_of())?
+            j += 1u64
+        }
+        h_r.finish(out_h.view_of())?
+        true
+    } catch {
+        WireError { .. } => false
+    }
+    assert hull_ok
+    // Degenerate convex hull request.
+    let deg_w = Writer.with_header()
+    deg_w.write_u64(2u64)
+    deg_w.write_f32x3([0.0f32, 0.0f32, 0.0f32])
+    deg_w.write_f32x3([1.0f32, 0.0f32, 0.0f32])
+    let deg_req = Writer.into_vec(move deg_w)
+    let (rc_deg, out_deg) = gt_self_call(GPU_RIGID_CONVEX_HULL, deg_req.view_of())
+    assert rc_deg == RC_ERR && out_deg.len() > 0u64
+
+    // Invalid GPU_BAKE_RUN must be rejected on the caller thread (no worker).
+    let bad_run = gt_bad_bake_run_bytes()
+    let (rc_bad, out_bad) = gt_self_call(GPU_BAKE_RUN, bad_run.view_of())
+    assert rc_bad == RC_ERR
+    let msg_bad = std.Vec.into_str_lossy(move out_bad)
+    assert msg_bad.contains("resolution")
+    let bad_wire_bytes = Vec.new<u8>()
+    bad_wire_bytes.push(0u8)
+    let (rc_bw, out_bw) = gt_self_call(GPU_BAKE_RUN, bad_wire_bytes.view_of())
+    assert rc_bw == RC_INTERNAL
+    let msg_bw = std.Vec.into_str_lossy(move out_bw)
+    assert msg_bw.contains("BGPU")
+    let idle_after = GpuOs.worker_release_idle()
+    assert idle_after == 0i32
+}
+
+test "CPU trampoline self-call for CPU-only GPU hook ops" {
+    provide { GpuOs, GpuSyms } {
+        let _ = gpu_hook_tramp_addr()
+    }
+    provide { GpuOs } {
+        gt_hook_cpu_test()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differential dispatch.cpu vs dispatch.gpu tests
+// ---------------------------------------------------------------------------
+
+priv fn gt_all_map_kinds() -> Vec<ba_bake_gpu.MapKind> {
+    let out = Vec.new<ba_bake_gpu.MapKind>()
+    out.push(ba_bake_gpu.MapKind.Normal)
+    out.push(ba_bake_gpu.MapKind.ObjectNormal)
+    out.push(ba_bake_gpu.MapKind.Ao)
+    out.push(ba_bake_gpu.MapKind.BentNormal)
+    out.push(ba_bake_gpu.MapKind.Curvature)
+    out.push(ba_bake_gpu.MapKind.Thickness)
+    out.push(ba_bake_gpu.MapKind.Height)
+    out.push(ba_bake_gpu.MapKind.MaterialId)
+    out.push(ba_bake_gpu.MapKind.VertexColor)
+    out
+}
+
+priv fn gt_bake_result_ok(
+    move r: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error>,
+    s: ba_bake_gpu.Settings,
+) -> ba_bake_gpu.Bake needs { std.test.Asserts } {
+    match move r {
+        .Ok(b) => b
+        .Err(e) => {
+            assert e.message == "<ok>"
+            gt_dummy_bake(s)
+        }
+    }
+}
+
+priv fn gt_u8_abs_diff(a: u8, b: u8) -> u32 {
+    if a >= b {
+        (a - b).to_u32()
+    } else {
+        (b - a).to_u32()
+    }
+}
+
+priv fn gt_bake_diff_case(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_bake_gpu.KernelCache,
+    low: Vec<ba_bake_gpu.Triangle>,
+    high: Vec<ba_bake_gpu.Triangle>,
+    cage: Vec<ba_bake_gpu.Triangle>,
+    s: ba_bake_gpu.Settings,
+) needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let cpu_r: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try ba_bake_gpu.bake_cpu(
+        low.view_of(),
+        Option<[ba_bake_gpu.Triangle]>.Some(high.view_of()),
+        Option<[ba_bake_gpu.Triangle]>.Some(cage.view_of()),
+        s,
+    )
+    let cpu = gt_bake_result_ok(move cpu_r, s)
+    let gpu_r: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try ba_bake_gpu.bake_with_runner(
+        mut runner,
+        mut cache,
+        "gpu-diff",
+        low.view_of(),
+        Option<[ba_bake_gpu.Triangle]>.Some(high.view_of()),
+        Option<[ba_bake_gpu.Triangle]>.Some(cage.view_of()),
+        s,
+    )
+    let gpu = gt_bake_result_ok(move gpu_r, s)
+    gt_bake_compare(cpu, gpu, s)
+}
+
+priv fn gt_bake_compare(cpu: ba_bake_gpu.Bake, gpu: ba_bake_gpu.Bake, s: ba_bake_gpu.Settings) {
+    assert cpu.metrics.covered == gpu.metrics.covered
+    assert cpu.seeds == gpu.seeds
+    assert cpu.lookup == gpu.lookup
+    assert cpu.data.len() == gpu.data.len()
+    for i in 0u64..cpu.data.len() {
+        let a = cpu.data[i]
+        let b = gpu.data[i]
+        if s.format == ba_bake_gpu.Format.Png8 {
+            assert gt_u8_abs_diff((a & 255u32).to_u8(), (b & 255u32).to_u8()) <= 1u32
+            assert gt_u8_abs_diff(((a >> 8u32) & 255u32).to_u8(), ((b >> 8u32) & 255u32).to_u8()) <= 1u32
+            assert gt_u8_abs_diff(((a >> 16u32) & 255u32).to_u8(), ((b >> 16u32) & 255u32).to_u8()) <= 1u32
+            assert gt_u8_abs_diff(((a >> 24u32) & 255u32).to_u8(), ((b >> 24u32) & 255u32).to_u8()) <= 1u32
+        } else {
+            let fa = std.f32.from_bits(a)
+            let fb = std.f32.from_bits(b)
+            let tol = 1.0e-4f32 + 1.0e-4f32 * std.f32.abs(fa)
+            assert std.f32.abs(fa - fb) <= tol
+        }
+    }
+}
+
+priv fn gt_bake_diff_self(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_bake_gpu.KernelCache,
+    low: Vec<ba_bake_gpu.Triangle>,
+    s: ba_bake_gpu.Settings,
+) needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let cpu_r: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try ba_bake_gpu.bake_cpu(
+        low.view_of(),
+        Option<[ba_bake_gpu.Triangle]>.None,
+        Option<[ba_bake_gpu.Triangle]>.None,
+        s,
+    )
+    let cpu = gt_bake_result_ok(move cpu_r, s)
+    let gpu_r: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try ba_bake_gpu.bake_with_runner(
+        mut runner,
+        mut cache,
+        "gpu-diff",
+        low.view_of(),
+        Option<[ba_bake_gpu.Triangle]>.None,
+        Option<[ba_bake_gpu.Triangle]>.None,
+        s,
+    )
+    let gpu = gt_bake_result_ok(move gpu_r, s)
+    gt_bake_compare(cpu, gpu, s)
+}
+
+priv fn gt_scale_uv_tris(tris: [ba_bake_gpu.Triangle], scale: f32, offset: f32) -> Vec<ba_bake_gpu.Triangle> {
+    let out = Vec.with_capacity<ba_bake_gpu.Triangle>(tris.len())
+    for t in tris {
+        let c0 = t.corners[0u64]
+        let c1 = t.corners[1u64]
+        let c2 = t.corners[2u64]
+        let k0 = ba_bake_gpu.Corner {
+            position: c0.position,
+            normal: c0.normal,
+            uv: [c0.uv[0u64] * scale + offset, c0.uv[1u64] * scale + offset],
+            color: c0.color,
+        }
+        let k1 = ba_bake_gpu.Corner {
+            position: c1.position,
+            normal: c1.normal,
+            uv: [c1.uv[0u64] * scale + offset, c1.uv[1u64] * scale + offset],
+            color: c1.color,
+        }
+        let k2 = ba_bake_gpu.Corner {
+            position: c2.position,
+            normal: c2.normal,
+            uv: [c2.uv[0u64] * scale + offset, c2.uv[1u64] * scale + offset],
+            color: c2.color,
+        }
+        out.push(ba_bake_gpu.Triangle { corners: [k0, k1, k2], material: t.material })
+    }
+    out
+}
+
+priv fn gt_bake_differential() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let low = gt_quad([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    let high = gt_quad(
+        [0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.2f32],
+        [0.0f32, 2.0f32, -0.4f32],
+    )
+    let cage = gt_quad(
+        [0.0f32, 0.0f32, 0.5f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_bake_gpu.KernelCache.new()
+    let formats = [ba_bake_gpu.Format.Png8, ba_bake_gpu.Format.Png16, ba_bake_gpu.Format.Exr32]
+    let aa_values = [1u32, 2u32]
+    for fi in 0u64..3u64 {
+        let format = formats[fi]
+        for ai in 0u64..2u64 {
+            let aa = aa_values[ai]
+            let s = ba_bake_gpu.Settings.default()
+            s.resolution = 8u32
+            s.maps = gt_all_map_kinds()
+            s.format = format
+            s.directx = false
+            s.aa = aa
+            s.ao_samples = 2u32
+            s.ao_distance = 2.0f32
+            s.cage_extrusion = 0.1f32
+            s.max_ray_distance = 0.5f32
+            s.margin_px = 2u32
+            gt_bake_diff_case(
+                mut runner,
+                mut cache,
+                low,
+                high,
+                cage,
+                s,
+            )
+        }
+    }
+    // Margin padding: partial UV coverage with a wide margin.
+    let scaled_low = gt_scale_uv_tris(low.view_of(), 0.5f32, 0.25f32)
+    let maps_margin = Vec.new<ba_bake_gpu.MapKind>()
+    maps_margin.push(ba_bake_gpu.MapKind.Normal)
+    maps_margin.push(ba_bake_gpu.MapKind.VertexColor)
+    let sm = ba_bake_gpu.Settings.default()
+    sm.resolution = 8u32
+    sm.maps = maps_margin
+    sm.format = ba_bake_gpu.Format.Exr32
+    sm.directx = false
+    sm.aa = 1u32
+    sm.ao_samples = 1u32
+    sm.ao_distance = 1.0f32
+    sm.cage_extrusion = 0.1f32
+    sm.max_ray_distance = 0.1f32
+    sm.margin_px = 4u32
+    gt_bake_diff_self(mut runner, mut cache, scaled_low, sm)
+}
+
+priv fn gt_mesh_close(a: ba_remesh_gpu.Mesh, b: ba_remesh_gpu.Mesh, tol: f32) {
+    assert a.positions.len() == b.positions.len()
+    assert a.triangles.len() == b.triangles.len()
+    assert a.materials.len() == b.materials.len()
+    assert a.uvs.len() == b.uvs.len()
+    for i in 0u64..a.positions.len() {
+        let pa = a.positions[i]
+        let pb = b.positions[i]
+        assert std.f32.abs(pa[0u64] - pb[0u64]) <= tol
+        assert std.f32.abs(pa[1u64] - pb[1u64]) <= tol
+        assert std.f32.abs(pa[2u64] - pb[2u64]) <= tol
+    }
+    assert a.triangles == b.triangles
+    assert a.materials == b.materials
+    for i in 0u64..a.uvs.len() {
+        let ua = a.uvs[i]
+        let ub = b.uvs[i]
+        for k in 0u64..3u64 {
+            assert std.f32.abs(ua[k][0u64] - ub[k][0u64]) <= tol
+            assert std.f32.abs(ua[k][1u64] - ub[k][1u64]) <= tol
+        }
+    }
+}
+
+priv fn gt_remesh_result_ok(move r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error>) -> ba_remesh_gpu.Mesh needs { std.test.Asserts } {
+    match move r {
+        .Ok(m) => m
+        .Err(e) => {
+            assert e.message == "<ok>"
+            ba_remesh_gpu.Mesh.empty()
+        }
+    }
+}
+
+priv fn gt_mesh_uvs_finite(m: ba_remesh_gpu.Mesh) {
+    for i in 0u64..m.uvs.len() {
+        let uv = m.uvs[i]
+        for k in 0u64..3u64 {
+            assert std.f32.is_finite(uv[k][0u64])
+            assert std.f32.is_finite(uv[k][1u64])
+        }
+    }
+}
+
+priv fn gt_mesh_same(a: ba_remesh_gpu.Mesh, b: ba_remesh_gpu.Mesh) {
+    assert a.positions.len() == b.positions.len()
+    assert a.positions == b.positions
+    assert a.triangles == b.triangles
+    assert a.materials == b.materials
+    assert a.uvs == b.uvs
+}
+
+priv fn gt_mesh_orig_close(
+    cpu: ba_remesh_gpu.Mesh,
+    gpu1: ba_remesh_gpu.Mesh,
+    gpu2: ba_remesh_gpu.Mesh,
+    tol: f32,
+) {
+    assert cpu.positions.len() == gpu1.positions.len()
+    for i in 0u64..cpu.positions.len() {
+        let pa = cpu.positions[i]
+        let pb = gpu1.positions[i]
+        assert std.f32.abs(pa[0u64] - pb[0u64]) <= tol
+        assert std.f32.abs(pa[1u64] - pb[1u64]) <= tol
+        assert std.f32.abs(pa[2u64] - pb[2u64]) <= tol
+    }
+    assert cpu.triangles == gpu1.triangles
+    assert cpu.materials == gpu1.materials
+    assert cpu.uvs.len() == cpu.triangles.len()
+    assert gpu1.uvs.len() == gpu1.triangles.len()
+    gt_mesh_uvs_finite(cpu)
+    gt_mesh_uvs_finite(gpu1)
+    gt_mesh_same(gpu1, gpu2)
+}
+
+priv fn gt_remesh_differential() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let a_disc = gt_remesh_cube(0.0f32, 2u32)
+    let b_disc = gt_remesh_cube(0.5f32, 3u32)
+    // Offset b_cont on all three axes so the two operands do not share exact
+    // coplanar faces where a 1-ULP vertex difference flips sample.source.
+    // The coplanar a_disc/b_disc pair below still checks exact geometry and determinism.
+    let a_cont = gt_remesh_cube_continuous_uv(0.0f32, 0.0f32, 0.0f32, 2u32)
+    let b_cont = gt_remesh_cube_continuous_uv(0.4f32, 0.15f32, 0.2f32, 3u32)
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_remesh_gpu.KernelCache.new()
+    let modes = [ba_remesh_gpu.Mode.DualContour, ba_remesh_gpu.Mode.SurfaceNets]
+    for mode in modes {
+        let s = ba_remesh_gpu.Settings.default()
+        s.voxel_size = 0.4f32
+        s.mode = mode
+        s.smooth_radius = 0.125f32
+        s.transfer_attributes = true
+        s.budget_bytes = 512u64 << 20u64
+        let cpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_cpu(a_cont, s)
+        let cpu_c = gt_remesh_result_ok(move cpu_c_r)
+        let gpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
+            mut runner,
+            mut cache,
+            a_cont,
+            s,
+        )
+        let gpu_c = gt_remesh_result_ok(move gpu_c_r)
+        gt_mesh_close(cpu_c, gpu_c, 1.0e-4f32)
+
+        let cpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_cpu(a_disc, s)
+        let cpu = gt_remesh_result_ok(move cpu_r)
+        let gpu1_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            s,
+        )
+        let gpu1 = gt_remesh_result_ok(move gpu1_r)
+        let gpu2_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            s,
+        )
+        let gpu2 = gt_remesh_result_ok(move gpu2_r)
+        gt_mesh_orig_close(cpu, gpu1, gpu2, 1.0e-4f32)
+    }
+    let sb = ba_remesh_gpu.Settings.default()
+    sb.voxel_size = 0.4f32
+    sb.mode = ba_remesh_gpu.Mode.DualContour
+    sb.smooth_radius = 0.125f32
+    sb.transfer_attributes = true
+    sb.budget_bytes = 512u64 << 20u64
+    let ops = [ba_remesh_gpu.Op.Union, ba_remesh_gpu.Op.Difference, ba_remesh_gpu.Op.Intersect]
+    for op in ops {
+        let cpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_cpu(a_cont, b_cont, op, sb)
+        let cpu_c = gt_remesh_result_ok(move cpu_c_r)
+        let gpu_c_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
+            mut runner,
+            mut cache,
+            a_cont,
+            b_cont,
+            op,
+            sb,
+        )
+        let gpu_c = gt_remesh_result_ok(move gpu_c_r)
+        gt_mesh_close(cpu_c, gpu_c, 1.0e-4f32)
+
+        let cpu_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_cpu(a_disc, b_disc, op, sb)
+        let cpu = gt_remesh_result_ok(move cpu_r)
+        let gpu1_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            b_disc,
+            op,
+            sb,
+        )
+        let gpu1 = gt_remesh_result_ok(move gpu1_r)
+        let gpu2_r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
+            mut runner,
+            mut cache,
+            a_disc,
+            b_disc,
+            op,
+            sb,
+        )
+        let gpu2 = gt_remesh_result_ok(move gpu2_r)
+        gt_mesh_orig_close(cpu, gpu1, gpu2, 1.0e-4f32)
+    }
+}
+
+priv fn gt_rigid_diff_case(bodies: [ba_rigid_gpu.Body], s: ba_rigid_gpu.Settings) needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_rigid_gpu.KernelCache.new()
+    let cpu_r: Result<ba_rigid_gpu.SolveResult, ba_rigid_gpu.Error> = try ba_rigid_gpu.solve_cpu(bodies, s)
+    let cpu = match cpu_r {
+        .Ok(v) => v
+        .Err(e) => {
+            assert e.message == "<ok>"
+            gt_dummy_solve()
+        }
+    }
+    let gpu_r: Result<ba_rigid_gpu.SolveResult, ba_rigid_gpu.Error> = try ba_rigid_gpu.solve_with_runner(
+        mut runner,
+        mut cache,
+        bodies,
+        s,
+        false,
+    )
+    let gpu = match gpu_r {
+        .Ok(v) => v
+        .Err(e) => {
+            assert e.message == "<ok>"
+            gt_dummy_solve()
+        }
+    }
+    assert cpu.frames == gpu.frames
+    assert cpu.bodies == gpu.bodies
+    assert cpu.poses.len() == gpu.poses.len()
+    let tol = 1.0e-3f32
+    for i in 0u64..cpu.poses.len() {
+        let pa = cpu.poses[i]
+        let pb = gpu.poses[i]
+        assert std.f32.abs(pa.position[0u64] - pb.position[0u64]) <= tol
+        assert std.f32.abs(pa.position[1u64] - pb.position[1u64]) <= tol
+        assert std.f32.abs(pa.position[2u64] - pb.position[2u64]) <= tol
+        assert std.f32.abs(pa.rotation[0u64] - pb.rotation[0u64]) <= tol
+        assert std.f32.abs(pa.rotation[1u64] - pb.rotation[1u64]) <= tol
+        assert std.f32.abs(pa.rotation[2u64] - pb.rotation[2u64]) <= tol
+        assert std.f32.abs(pa.rotation[3u64] - pb.rotation[3u64]) <= tol
+    }
+}
+
+priv fn gt_rigid_differential() needs { graphics.gpu.Gpu, std.test.Asserts } {
+    let s = ba_rigid_gpu.Settings.default()
+    s.frames = 8u32
+    let prims = Vec.new<ba_rigid_gpu.Body>()
+    prims.push(gt_floor_body())
+    prims.push(gt_ball_body(1.0f32))
+    prims.push(ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Box { half: [0.25f32, 0.25f32, 0.25f32] },
+        [1.0f32, 0.0f32, 0.8f32],
+        1.0f32,
+    ))
+    prims.push(ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Capsule { radius: 0.1f32, half_segment: 0.2f32 },
+        [-1.0f32, 0.0f32, 0.7f32],
+        1.0f32,
+    ))
+    gt_rigid_diff_case(prims.view_of(), s)
+
+    let poly = Vec.new<ba_rigid_gpu.Body>()
+    poly.push(gt_floor_body())
+    poly.push(gt_tilted_body(gt_hull_block_shape([0.3f32, 0.2f32, 0.25f32]), [0.0f32, 0.0f32, 1.0f32], 0.4f32, 0.2f32))
+    let mv = Vec.new<[f32; 3]>()
+    mv.push([-10.0f32, -10.0f32, 0.0f32])
+    mv.push([10.0f32, -10.0f32, 0.0f32])
+    mv.push([0.0f32, 10.0f32, 0.0f32])
+    let mf = Vec.new<[u32; 3]>()
+    mf.push([0u32, 1u32, 2u32])
+    poly.push(ba_rigid_gpu.Body.new(
+        ba_rigid_gpu.Shape.Mesh { vertices: mv, faces: mf },
+        [0.0f32, 0.0f32, 0.0f32],
+        0.0f32,
+    ))
+    poly.push(gt_ball_body(0.8f32))
+    gt_rigid_diff_case(poly.view_of(), s)
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end hook worker (via GpuOs.self_call)
+// ---------------------------------------------------------------------------
+
+priv fn gt_dummy_probe() -> ProbeInfo {
+    ProbeInfo {
+        available: false,
+        backend: 0u8,
+        max_buffer_size: 0u64,
+        max_storage_buffers: 0u32,
+        max_wg_storage: 0u32,
+        max_wg_invocations: 0u32,
+        max_wg_per_dim: 0u32,
+        adapter: "",
+    }
+}
+
+priv fn gt_hook_worker_test() needs { GpuOs, GpuSyms, std.test.Asserts } {
+    let _ = gpu_hook_tramp_addr()
+    let empty = Vec.new<u8>()
+    // Invalid GPU_BAKE_RUN must not spawn the GPU worker.
+    let bad_run = gt_bad_bake_run_bytes()
+    let (rc_bad, out_bad) = gt_self_call(GPU_BAKE_RUN, bad_run.view_of())
+    if rc_bad != RC_ERR {
+        let msg_unexpected = std.text.from_utf8_lossy(out_bad.view_of())
+        assert msg_unexpected == "<ok>"
+    }
+    assert rc_bad == RC_ERR
+    let msg_bad = std.Vec.into_str_lossy(move out_bad)
+    assert msg_bad.contains("resolution")
+    let idle_empty = GpuOs.worker_release_idle()
+    assert idle_empty == 0i32
+
+    // GPU_PROBE lazy-spawns the worker.
+    let (rc_p0, out_p0) = gt_self_call(GPU_PROBE, empty.view_of())
+    if rc_p0 != RC_OK {
+        let msg_p0 = std.text.from_utf8_lossy(out_p0.view_of())
+        assert msg_p0 == "<ok>"
+    }
+    assert rc_p0 == RC_OK
+    let p0_res: Result<ProbeInfo, WireError> = try decode_probe_info(out_p0.view_of())
+    let p0 = match p0_res {
+        .Ok(p) => p
+        .Err(e) => {
+            assert e.message == "<ok>"
+            gt_dummy_probe()
+        }
+    }
+    assert p0.available
+    assert p0.backend == 1u8 || p0.backend == 2u8
+    assert p0.max_buffer_size > 0u64
+    assert p0.adapter.len() > 0u64
+
+    // GPU_BAKE_RUN.
+    let bake_req = gt_hook_bake_run_bytes()
+    let (rc_b, out_b) = gt_self_call(GPU_BAKE_RUN, bake_req.view_of())
+    if rc_b != RC_OK {
+        let msg_b = std.text.from_utf8_lossy(out_b.view_of())
+        assert msg_b == "<ok>"
+    }
+    assert rc_b == RC_OK
+    let (adapter_b, covered_b, seeds_b, lookup_b, data_b) = gt_decode_bake_resp(out_b.view_of())
+    assert adapter_b == p0.adapter
+    assert covered_b > 0u32
+    assert seeds_b.len() == 64u64
+    assert lookup_b.len() >= 1u64
+    assert data_b.len() > 0u64
+
+    // Repeated bakes release and reuse prepared-bake box slots cleanly.
+    let repeat: u64 = 0u64
+    while repeat < 4u64 {
+        let (rc_br, out_br) = gt_self_call(GPU_BAKE_RUN, bake_req.view_of())
+        if rc_br != RC_OK {
+            let msg_br = std.text.from_utf8_lossy(out_br.view_of())
+            assert msg_br == "<ok>"
+        }
+        assert rc_br == RC_OK
+        let (adapter_br, covered_br, seeds_br, _lookup_br, data_br) = gt_decode_bake_resp(out_br.view_of())
+        assert adapter_br == p0.adapter
+        assert covered_br > 0u32
+        assert seeds_br.len() == 64u64
+        assert data_br.len() > 0u64
+        repeat += 1u64
+    }
+
+    // GPU_REMESH_RUN.
+    let rs = ba_remesh_gpu.Settings.default()
+    rs.voxel_size = 0.4f32
+    rs.mode = ba_remesh_gpu.Mode.DualContour
+    rs.smooth_radius = 0.0f32
+    rs.transfer_attributes = true
+    rs.budget_bytes = 512u64 << 20u64
+    let remesh_req = gt_remesh_run_bytes(gt_remesh_cube(0.0f32, 2u32), rs)
+    let (rc_r, out_r) = gt_self_call(GPU_REMESH_RUN, remesh_req.view_of())
+    if rc_r != RC_OK {
+        let msg_r = std.text.from_utf8_lossy(out_r.view_of())
+        assert msg_r == "<ok>"
+    }
+    assert rc_r == RC_OK
+    match (try decode_remesh_mesh(out_r.view_of())) {
+        .Ok(m) => {
+            assert m.positions.len() > 0u64
+            assert m.triangles.len() > 0u64
+        }
+        .Err(e) => assert e.message == "<ok>"
+    }
+
+    // GPU_RIGID_SOLVE.
+    let rigid_req = gt_wire_rigid_simple_payload()
+    let (rc_rs, out_rs) = gt_self_call(GPU_RIGID_SOLVE, rigid_req.view_of())
+    if rc_rs != RC_OK {
+        let msg_rs = std.text.from_utf8_lossy(out_rs.view_of())
+        assert msg_rs == "<ok>"
+    }
+    assert rc_rs == RC_OK
+    let (frames_rs, bodies_rs, poses_rs) = gt_decode_rigid_resp(out_rs.view_of())
+    assert frames_rs == 8u64
+    assert bodies_rs == 2u64
+    assert poses_rs.len() == 16u64
+    let last_ball = poses_rs[7u64 * 2u64 + 1u64]
+    assert last_ball.position[2u64] < 1.0f32
+
+    // GPU_RELEASE_IDLE stops and joins the worker cleanly.
+    let (rc_rel, out_rel) = gt_self_call(GPU_RELEASE_IDLE, empty.view_of())
+    if rc_rel != RC_OK {
+        let msg_rel = std.text.from_utf8_lossy(out_rel.view_of())
+        assert msg_rel == "<ok>"
+    }
+    assert rc_rel == RC_OK
+    assert out_rel.len() == 0u64
+    let still_running = GpuOs.worker_release_idle()
+    assert still_running == 0i32
+
+    // Clean lazy restart: probe and bake again.
+    let (rc_p1, out_p1) = gt_self_call(GPU_PROBE, empty.view_of())
+    if rc_p1 != RC_OK {
+        let msg_p1 = std.text.from_utf8_lossy(out_p1.view_of())
+        assert msg_p1 == "<ok>"
+    }
+    assert rc_p1 == RC_OK
+    let p1_res: Result<ProbeInfo, WireError> = try decode_probe_info(out_p1.view_of())
+    let p1 = match p1_res {
+        .Ok(p) => p
+        .Err(e) => {
+            assert e.message == "<ok>"
+            gt_dummy_probe()
+        }
+    }
+    assert p1.available
+    assert p1.max_buffer_size > 0u64
+    let (rc_b2, out_b2) = gt_self_call(GPU_BAKE_RUN, bake_req.view_of())
+    if rc_b2 != RC_OK {
+        let msg_b2 = std.text.from_utf8_lossy(out_b2.view_of())
+        assert msg_b2 == "<ok>"
+    }
+    assert rc_b2 == RC_OK
+    let (adapter_b2, covered_b2, seeds_b2, _lookup_b2, data_b2) = gt_decode_bake_resp(out_b2.view_of())
+    assert adapter_b2 == p1.adapter
+    assert covered_b2 > 0u32
+    assert seeds_b2.len() == 64u64
+    assert data_b2.len() > 0u64
+    let (rc_rel2, out_rel2) = gt_self_call(GPU_RELEASE_IDLE, empty.view_of())
+    if rc_rel2 != RC_OK {
+        let msg_rel2 = std.text.from_utf8_lossy(out_rel2.view_of())
+        assert msg_rel2 == "<ok>"
+    }
+    assert rc_rel2 == RC_OK
+    assert out_rel2.len() == 0u64
+    let still_running2 = GpuOs.worker_release_idle()
+    assert still_running2 == 0i32
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: bake analytic visibility" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_analytic_visibility()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: bake analytic mirrored" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_analytic_mirrored()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: remesh surfaces" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_surfaces()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: rigid trajectories" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_rigid_trajectories()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: rigid mesh_and_hull" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_rigid_mesh_and_hull()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: rigid ten_box_stack_and_incline" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_rigid_ten_box_stack_and_incline()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: rigid corner_and_kinematic_contacts" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_rigid_corner_and_kinematic_contacts()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: rigid momentum_and_wake" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_rigid_momentum_and_wake()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: rigid hulls_tilted" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_hulls_tilted()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: bake differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_bake_differential()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: remesh differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_remesh_differential()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: rigid differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+        gt_rigid_differential()
+    }
+}
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hook worker e2e" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { GpuOs, GpuSyms } {
+        gt_hook_worker_test()
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: bake analytic visibility" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_analytic_visibility()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: bake analytic mirrored" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_analytic_mirrored()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: remesh surfaces" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_surfaces()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: rigid trajectories" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_trajectories()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: rigid mesh_and_hull" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_mesh_and_hull()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: rigid ten_box_stack_and_incline" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_ten_box_stack_and_incline()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: rigid corner_and_kinematic_contacts" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_corner_and_kinematic_contacts()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: rigid momentum_and_wake" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_momentum_and_wake()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: rigid hulls_tilted" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_hulls_tilted()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: bake differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_bake_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: remesh differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_remesh_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: rigid differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hook worker e2e" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { GpuOs, GpuSyms } {
+        gt_hook_worker_test()
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: bake analytic visibility" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_analytic_visibility()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: bake analytic mirrored" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_analytic_mirrored()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: remesh surfaces" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_surfaces()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid trajectories" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_trajectories()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid mesh_and_hull" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_mesh_and_hull()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid ten_box_stack_and_incline" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_ten_box_stack_and_incline()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid corner_and_kinematic_contacts" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_corner_and_kinematic_contacts()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid momentum_and_wake" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_momentum_and_wake()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid hulls_tilted" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_hulls_tilted()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: bake differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_bake_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: remesh differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_remesh_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: rigid differential (cpu vs gpu)" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv, GpuOs, GpuSyms } {
+            gt_rigid_differential()
+        }
+    }
+}
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan windows: hook worker e2e" {
+    let require_gpu = provide { std.sys.SystemEnv } { gt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { GpuOs, GpuSyms } {
+        gt_hook_worker_test()
+    }
+}

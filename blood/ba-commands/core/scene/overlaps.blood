@@ -1,0 +1,1046 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.overlaps
+
+priv const EPS: f64 = 0.000000001f64
+
+@derive(Copy)
+priv struct Candidate {
+    pub a: u64,
+    pub b: u64,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    pub volume: f64,
+    pub fraction: f64,
+}
+
+@derive(Copy)
+priv struct GapItem {
+    pub a: u64,
+    pub b: u64,
+    pub d: f64,
+}
+
+priv struct Gaps {
+    pub items: Vec<GapItem>,
+}
+
+priv fn Gaps.new() -> Gaps {
+    Gaps { items: Vec.new<GapItem>() }
+}
+
+priv fn Gaps.note(mut g: Gaps, a: u64, b: u64, distance: f64, limit: Option<u64>) {
+    g.items.push(GapItem { a: a, b: b, d: distance })
+    if limit is .Some(lim) {
+        let cap: u64 = std.u64.saturating_add(std.u64.saturating_mul(lim, 2u64), 1024u64)
+        if g.items.len() >= cap {
+            g.nearest(.Some(lim))
+        }
+    }
+}
+
+priv fn Gaps.nearest(mut g: Gaps, limit: Option<u64>) {
+    g.sort_items()
+    if limit is .Some(lim) {
+        if g.items.len() > lim {
+            g.items.truncate(lim)
+        }
+    }
+}
+
+priv fn gap_less(a: GapItem, b: GapItem) -> bool {
+    if a.d < b.d {
+        return true
+    }
+    if a.d > b.d {
+        return false
+    }
+    if a.a < b.a {
+        return true
+    }
+    if a.a > b.a {
+        return false
+    }
+    a.b < b.b
+}
+
+priv fn Gaps.sort_items(mut g: Gaps) {
+    let n: u64 = g.items.len()
+    if n <= 1u64 {
+        return
+    }
+    let buf: Vec<GapItem> = Vec.filled<GapItem>(n, GapItem { a: 0u64, b: 0u64, d: 0.0f64 })
+    let width: u64 = 1u64
+    while width < n {
+        let i: u64 = 0u64
+        while i < n {
+            let mid0: u64 = i + width
+            let mid: u64 = if mid0 < n { mid0 } else { n }
+            let end0: u64 = std.u64.saturating_add(i, std.u64.saturating_mul(width, 2u64))
+            let end: u64 = if end0 < n { end0 } else { n }
+            let l: u64 = i
+            let r: u64 = mid
+            let k: u64 = i
+            while l < mid && r < end {
+                if gap_less(g.items[l], g.items[r]) {
+                    buf[k] = g.items[l]
+                    l += 1u64
+                } else {
+                    buf[k] = g.items[r]
+                    r += 1u64
+                }
+                k += 1u64
+            }
+            while l < mid {
+                buf[k] = g.items[l]
+                l += 1u64
+                k += 1u64
+            }
+            while r < end {
+                buf[k] = g.items[r]
+                r += 1u64
+                k += 1u64
+            }
+            i = end
+        }
+        let c: u64 = 0u64
+        while c < n {
+            g.items[c] = buf[c]
+            c += 1u64
+        }
+        if width > (n / 2u64) {
+            width = n
+        } else {
+            width = width * 2u64
+        }
+    }
+}
+
+priv struct Pairing {
+    pub candidates: Vec<Candidate>,
+    pub gaps: Gaps,
+    pub skipped_same: u64,
+}
+
+priv struct Request {
+    pub exact: bool,
+    pub gap: bool,
+    pub ignore_same: bool,
+    pub limit: Option<u64>,
+    pub objects: Option<Vec<str>>,
+    pub against: Option<Vec<str>>,
+    pub listed: Option<Vec<str>>,
+    pub hierarchy: Option<ba_commands.core.geom.select.Hierarchy>,
+}
+
+priv struct Checked {
+    pub indices: Vec<u64>,
+    pub in_objects: Vec<bool>,
+    pub in_against: Vec<bool>,
+    pub units: Option<Vec<str>>,
+}
+
+priv struct MeshData {
+    pub surface: ba_commands.core.geom.capture.Surface,
+    pub bvh: ba_commands.math.Bvh,
+    pub min: ba_commands.math.Vec3,
+    pub max: ba_commands.math.Vec3,
+    pub first: ba_commands.math.Vec3,
+}
+
+priv struct ExactResult {
+    pub tris: u64,
+    pub intersection: std.json.Value,
+    pub contained: Option<str>,
+}
+
+priv fn round5(x: f64) -> f64 {
+    let p: f64 = 100000.0f64
+    std.f64.round(x * p) / p
+}
+
+priv fn box_volume(lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+}
+
+priv fn opt_strs_is_some(o: Option<Vec<str>>) -> bool {
+    match o {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn keep_of(o: Option<u64>) -> u64 {
+    match o {
+        .Some(v) => v,
+        .None => std.u64.MAX,
+    }
+}
+
+priv fn int_param(params: std.json.Value, key: str) -> Result<Option<i64>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.i64_at(params, key) {
+        .Some(n) => return .Ok(.Some(n)),
+        .None => (),
+    }
+    match ba_commands.jv.u64_at(params, key) {
+        .Some(_u) => return .Ok(.Some(std.i64.MAX)),
+        .None => (),
+    }
+    .Err(ba_commands.jv.err_val("'${key}' must be an integer"))
+}
+
+priv fn shared_name(name: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(
+        "${name}: more than one object of the scene has this name",
+        "Rename one of them: evaluated geometry is read by name.",
+    )
+}
+
+priv fn missing_objects(missing: Vec<str>) -> ba_protocol.CommandError {
+    let msg: str = "Object(s) not found: "
+    let i: u64 = 0u64
+    while i < missing.len() {
+        if i > 0u64 {
+            msg.push(", ")
+        }
+        msg.push(missing[i])
+        i += 1u64
+    }
+    let det = ba_commands.jv.obj()
+    let arr = ba_commands.jv.str_list_v(missing.view_of())
+    ba_commands.jv.set(mut det, "missing", move arr)
+    ba_commands.jv.err_not_found_hint(
+        msg,
+        "Run `scene.inspect` to list object names.",
+    ).with_details(det)
+}
+
+priv fn shared_in_scene(all: [ba_commands.core.geom.capture.ObjectInfo]) -> std.BTreeMap<str, bool> {
+    let seen = std.BTreeMap.new<str, bool>()
+    let shared = std.BTreeMap.new<str, bool>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i].in_scene {
+            let nm: str = all[i].name
+            if seen.contains(nm) {
+                let key: str = nm.clone()
+                shared.insert(move key, move true)
+            } else {
+                let key: str = nm.clone()
+                seen.insert(move key, move true)
+            }
+        }
+        i += 1u64
+    }
+    shared
+}
+
+priv fn name_set(all: [ba_commands.core.geom.capture.ObjectInfo]) -> std.BTreeMap<str, bool> {
+    let set = std.BTreeMap.new<str, bool>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        let key: str = all[i].name.clone()
+        set.insert(move key, move true)
+        i += 1u64
+    }
+    set
+}
+
+priv fn by_name_index(all: [ba_commands.core.geom.capture.ObjectInfo]) -> std.BTreeMap<str, u64> {
+    let map = std.BTreeMap.new<str, u64>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        let nm: str = all[i].name
+        match map.get_cloned(nm) {
+            .Some(old) => {
+                if !all[old].in_scene && all[i].in_scene {
+                    let key: str = nm.clone()
+                    map.insert(move key, move i)
+                }
+            }
+            .None => {
+                let key: str = nm.clone()
+                map.insert(move key, move i)
+            }
+        }
+        i += 1u64
+    }
+    map
+}
+
+priv fn renders(o: ba_commands.core.geom.capture.ObjectInfo) -> bool {
+    if !o.renders {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if ba_commands.core.geom.select.GEOMETRY_TYPES[i] == o.kind {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn expand_opt(h: ba_commands.core.geom.select.Hierarchy, move names: Option<Vec<str>>) -> Option<Vec<str>> {
+    match names {
+        .Some(o) => {
+            let view = o.view_of()
+            .Some(ba_commands.core.geom.select.expand_members(h, view))
+        }
+        .None => .None,
+    }
+}
+
+priv fn expand_lists(
+    include_children: bool,
+    hierarchy: Option<ba_commands.core.geom.select.Hierarchy>,
+    move objects: Option<Vec<str>>,
+    move against: Option<Vec<str>>,
+) -> (Option<Vec<str>>, Option<Vec<str>>, Option<Vec<str>>) {
+    if !include_children {
+        return (.None, objects, against)
+    }
+    match hierarchy {
+        .Some(h) => {
+            let both: Vec<str> = Vec.new<str>()
+            if objects is .Some(o) {
+                let i: u64 = 0u64
+                while i < o.len() {
+                    both.push(o[i].clone())
+                    i += 1u64
+                }
+            }
+            if against is .Some(a) {
+                let i: u64 = 0u64
+                while i < a.len() {
+                    both.push(a[i].clone())
+                    i += 1u64
+                }
+            }
+            let ex_o = expand_opt(h, move objects)
+            let ex_a = expand_opt(h, move against)
+            (.Some(both), ex_o, ex_a)
+        }
+        .None => (.None, objects, against),
+    }
+}
+
+priv fn read_request(
+    all: [ba_commands.core.geom.capture.ObjectInfo],
+    params: std.json.Value,
+) -> Result<Request, ba_protocol.CommandError> {
+    let objects: Option<Vec<str>> = ba_commands.jv.opt_str_list(params, "objects")?
+    let against: Option<Vec<str>> = ba_commands.jv.opt_str_list(params, "against")?
+    let include_children: bool = ba_commands.jv.flag(params, "include_children", false)?
+    let ignore_same: bool = ba_commands.jv.flag(params, "ignore_same_hierarchy", false)?
+    let limit: Option<u64> = match int_param(params, "limit")? {
+        .Some(v) => {
+            if v < 0i64 {
+                return .Err(ba_commands.jv.err_val("'limit' must not be negative"))
+            }
+            .Some(v.to_u64())
+        }
+        .None => .None,
+    }
+    let shared = shared_in_scene(all)
+    if include_children || ignore_same {
+        let i: u64 = 0u64
+        while i < all.len() {
+            let nm: str = all[i].name
+            if shared.contains(nm) {
+                return .Err(shared_name(nm))
+            }
+            i += 1u64
+        }
+    }
+    let hierarchy: Option<ba_commands.core.geom.select.Hierarchy> = if include_children || ignore_same {
+        let named = by_name_index(all)
+        if named.len() == all.len() {
+            .Some(ba_commands.core.geom.select.Hierarchy.from_objects(all))
+        } else {
+            let held: Vec<ba_commands.core.geom.capture.ObjectInfo> = Vec.new<ba_commands.core.geom.capture.ObjectInfo>()
+            let i: u64 = 0u64
+            while i < all.len() {
+                match named.get_cloned(all[i].name) {
+                    .Some(ci) => {
+                        if ci == i {
+                            held.push(all[i].clone())
+                        }
+                    }
+                    .None => (),
+                }
+                i += 1u64
+            }
+            let held_view = held.view_of()
+            .Some(ba_commands.core.geom.select.Hierarchy.from_objects(held_view))
+        }
+    } else {
+        .None
+    }
+    let prepared = expand_lists(include_children, hierarchy, move objects, move against)
+    let objects2: Option<Vec<str>> = prepared.0
+    let against2: Option<Vec<str>> = prepared.1
+    let listed: Option<Vec<str>> = prepared.2
+    let known = name_set(all)
+    let reported = std.BTreeMap.new<str, bool>()
+    let missing: Vec<str> = Vec.new<str>()
+    if objects2 is .Some(o) {
+        let i: u64 = 0u64
+        while i < o.len() {
+            let nm: str = o[i]
+            if !known.contains(nm) && !reported.contains(nm) {
+                let key: str = nm.clone()
+                reported.insert(move key, move true)
+                missing.push(nm.clone())
+            }
+            i += 1u64
+        }
+    }
+    if against2 is .Some(a) {
+        let i: u64 = 0u64
+        while i < a.len() {
+            let nm: str = a[i]
+            if !known.contains(nm) && !reported.contains(nm) {
+                let key: str = nm.clone()
+                reported.insert(move key, move true)
+                missing.push(nm.clone())
+            }
+            i += 1u64
+        }
+    }
+    if missing.len() > 0u64 {
+        return .Err(missing_objects(missing))
+    }
+    .Ok(Request {
+        exact: ba_commands.jv.flag(params, "exact", false)?,
+        gap: ba_commands.jv.flag(params, "gap", false)?,
+        ignore_same: ignore_same,
+        limit: limit,
+        objects: objects2,
+        against: against2,
+        listed: listed,
+        hierarchy: hierarchy,
+    })
+}
+
+priv fn named_names(request: Request) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let seen = std.BTreeMap.new<str, bool>()
+    if request.objects is .Some(o) {
+        let i: u64 = 0u64
+        while i < o.len() {
+            let nm: str = o[i]
+            if !seen.contains(nm) {
+                let key: str = nm.clone()
+                seen.insert(move key, move true)
+                out.push(nm.clone())
+            }
+            i += 1u64
+        }
+    }
+    if request.against is .Some(a) {
+        let i: u64 = 0u64
+        while i < a.len() {
+            let nm: str = a[i]
+            if !seen.contains(nm) {
+                let key: str = nm.clone()
+                seen.insert(move key, move true)
+                out.push(nm.clone())
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn name_filter(names: Option<Vec<str>>) -> Option<std.BTreeMap<str, bool>> {
+    match names {
+        .Some(ns) => {
+            let m = std.BTreeMap.new<str, bool>()
+            let i: u64 = 0u64
+            while i < ns.len() {
+                let key: str = ns[i].clone()
+                m.insert(move key, move true)
+                i += 1u64
+            }
+            .Some(m)
+        }
+        .None => .None,
+    }
+}
+
+priv fn filter_contains(
+    filter: Option<std.BTreeMap<str, bool>>,
+    name: str,
+    fallback: bool,
+) -> bool {
+    match filter {
+        .Some(m) => m.contains(name),
+        .None => fallback,
+    }
+}
+
+priv fn same_unit(units: Option<Vec<str>>, i: u64, j: u64) -> bool {
+    match units {
+        .Some(u) => u[i] == u[j],
+        .None => false,
+    }
+}
+
+priv fn add_named_indices(
+    mut taken: Vec<bool>,
+    mut objects: Vec<u64>,
+    by_name: std.BTreeMap<str, u64>,
+    names: Option<Vec<str>>,
+) {
+    if names is .Some(ns) {
+        let i: u64 = 0u64
+        while i < ns.len() {
+            let nm: str = ns[i]
+            match by_name.get_cloned(nm) {
+                .Some(idx) => {
+                    if !taken[idx] {
+                        taken[idx] = true
+                        objects.push(idx)
+                    }
+                }
+                .None => (),
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn checked(
+    all: [ba_commands.core.geom.capture.ObjectInfo],
+    request: Request,
+) -> Result<Checked, ba_protocol.CommandError> {
+    let by_name = by_name_index(all)
+    let objects: Vec<u64> = Vec.new<u64>()
+    let taken: Vec<bool> = Vec.filled<bool>(all.len(), false)
+    if !opt_strs_is_some(request.objects) {
+        let i: u64 = 0u64
+        while i < all.len() {
+            if renders(all[i]) {
+                objects.push(i)
+                taken[i] = true
+            }
+            i += 1u64
+        }
+    }
+    add_named_indices(mut taken, mut objects, by_name, request.objects)
+    add_named_indices(mut taken, mut objects, by_name, request.against)
+    let wanted: Option<std.BTreeMap<str, bool>> = name_filter(request.objects)
+    let versus: Option<std.BTreeMap<str, bool>> = name_filter(request.against)
+    let shared = shared_in_scene(all)
+    let i: u64 = 0u64
+    while i < objects.len() {
+        let nm: str = all[objects[i]].name
+        if shared.contains(nm) {
+            return .Err(shared_name(nm))
+        }
+        i += 1u64
+    }
+    let in_objects: Vec<bool> = Vec.new<bool>()
+    let in_against: Vec<bool> = Vec.new<bool>()
+    let units: Option<Vec<str>> = .None
+    if request.ignore_same && request.hierarchy is .Some(h) {
+        let us: Vec<str> = Vec.new<str>()
+        let k: u64 = 0u64
+        while k < objects.len() {
+            let u = h.unit(all[objects[k]].name, request.listed)
+            us.push(u)
+            k += 1u64
+        }
+        units = .Some(us)
+    }
+    let i: u64 = 0u64
+    while i < objects.len() {
+        let nm: str = all[objects[i]].name
+        in_objects.push(filter_contains(wanted, nm, true))
+        in_against.push(filter_contains(versus, nm, false))
+        i += 1u64
+    }
+    .Ok(Checked {
+        indices: objects,
+        in_objects: in_objects,
+        in_against: in_against,
+        units: units,
+    })
+}
+
+priv fn finite_bounds(
+    b: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)>,
+) -> Option<([f64; 3], [f64; 3])> {
+    match b {
+        .Some(pair) => {
+            let lo = pair.0
+            let hi = pair.1
+            if ba_commands.math.Vec3.is_finite(lo) && ba_commands.math.Vec3.is_finite(hi) {
+                .Some((ba_commands.math.Vec3.to_arr(lo), ba_commands.math.Vec3.to_arr(hi)))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn pair_up(
+    all: [ba_commands.core.geom.capture.ObjectInfo],
+    checked: Checked,
+    request: Request,
+) -> Pairing {
+    let boxes: Vec<Option<([f64; 3], [f64; 3])>> = Vec.new<Option<([f64; 3], [f64; 3])>>()
+    let k: u64 = 0u64
+    while k < checked.indices.len() {
+        let idx: u64 = checked.indices[k]
+        let b = all[idx].bounds_world()
+        boxes.push(finite_bounds(b))
+        k += 1u64
+    }
+    let versus: bool = opt_strs_is_some(request.against)
+    let out: Pairing = Pairing {
+        candidates: Vec.new<Candidate>(),
+        gaps: Gaps.new(),
+        skipped_same: 0u64,
+    }
+    let n: u64 = boxes.len()
+    let i: u64 = 0u64
+    while i < n {
+        match boxes[i] {
+            .Some(bound_a) => {
+                let alo: [f64; 3] = bound_a.0
+                let ahi: [f64; 3] = bound_a.1
+                let j: u64 = i + 1u64
+                while j < n {
+                    match boxes[j] {
+                        .Some(bound_b) => {
+                            let blo: [f64; 3] = bound_b.0
+                            let bhi: [f64; 3] = bound_b.1
+                            let versus_ok: bool = !versus
+                                || (checked.in_objects[i] && checked.in_against[j])
+                                || (checked.in_against[i] && checked.in_objects[j])
+                            if versus_ok {
+                                let lo: [f64; 3] = [
+                                    std.f64.max(alo[0], blo[0]),
+                                    std.f64.max(alo[1], blo[1]),
+                                    std.f64.max(alo[2], blo[2]),
+                                ]
+                                let hi: [f64; 3] = [
+                                    std.f64.min(ahi[0], bhi[0]),
+                                    std.f64.min(ahi[1], bhi[1]),
+                                    std.f64.min(ahi[2], bhi[2]),
+                                ]
+                                let apart: bool = hi[0] < lo[0] || hi[1] < lo[1] || hi[2] < lo[2]
+                                if !(apart && !request.gap) {
+                                    if same_unit(checked.units, i, j) {
+                                        if !apart {
+                                            out.skipped_same += 1u64
+                                        }
+                                    } else if apart {
+                                        let dx: f64 = std.f64.max(lo[0] - hi[0], 0.0f64)
+                                        let dy: f64 = std.f64.max(lo[1] - hi[1], 0.0f64)
+                                        let dz: f64 = std.f64.max(lo[2] - hi[2], 0.0f64)
+                                        let between: f64 = dx * dx + dy * dy + dz * dz
+                                        let distance: f64 = std.f64.sqrt(between)
+                                        out.gaps.note(i, j, distance, request.limit)
+                                    } else {
+                                        let volume: f64 = box_volume(lo, hi)
+                                        let smaller: f64 = std.f64.min(box_volume(alo, ahi), box_volume(blo, bhi))
+                                        let fraction: f64 = if smaller > EPS { volume / smaller } else { 1.0f64 }
+                                        out.candidates.push(Candidate {
+                                            a: i,
+                                            b: j,
+                                            lo: lo,
+                                            hi: hi,
+                                            volume: volume,
+                                            fraction: fraction,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        .None => (),
+                    }
+                    j += 1u64
+                }
+            }
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_mesh(engine: ba_commands.dom.NativeEngine, name: str) -> Option<MeshData> {
+    match ba_commands.core.geom.capture.capture_surface(engine, name) {
+        .Ok(surface) => {
+            if surface.is_empty() {
+                return .None
+            }
+            match surface.aabb() {
+                .Some(ab) => {
+                    let tri = surface.tri(0u64)
+                    let first: ba_commands.math.Vec3 = tri[0]
+                    let bvh: ba_commands.math.Bvh = surface.bvh()
+                    .Some(MeshData {
+                        surface: surface,
+                        bvh: bvh,
+                        min: ab.0,
+                        max: ab.1,
+                        first: first,
+                    })
+                }
+                .None => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn mesh_inside(me: MeshData, other: MeshData) -> bool {
+    let a_min: [f64; 3] = ba_commands.math.Vec3.to_arr(me.min)
+    let a_max: [f64; 3] = ba_commands.math.Vec3.to_arr(me.max)
+    let b_min: [f64; 3] = ba_commands.math.Vec3.to_arr(other.min)
+    let b_max: [f64; 3] = ba_commands.math.Vec3.to_arr(other.max)
+    let box_in: bool = a_min[0] >= b_min[0]
+        && a_min[1] >= b_min[1]
+        && a_min[2] >= b_min[2]
+        && a_max[0] <= b_max[0]
+        && a_max[1] <= b_max[1]
+        && a_max[2] <= b_max[2]
+    box_in && ba_commands.math.Bvh.contains_point(other.bvh, me.first)
+}
+
+priv fn tri_intersection_points(
+    t1: [ba_commands.math.Vec3; 3],
+    t2: [ba_commands.math.Vec3; 3],
+) -> Vec<ba_commands.math.Vec3> {
+    let out: Vec<ba_commands.math.Vec3> = Vec.new<ba_commands.math.Vec3>()
+    let n2 = ba_commands.math.tri_normal(t2[0], t2[1], t2[2])
+    let n1 = ba_commands.math.tri_normal(t1[0], t1[1], t1[2])
+    let cr = ba_commands.math.Vec3.cross(n1, n2)
+    if ba_commands.math.Vec3.len_sq(cr) <= 0.000000000000000001f64 {
+        out.push(t1[0])
+        out.push(t1[1])
+        out.push(t1[2])
+        out.push(t2[0])
+        out.push(t2[1])
+        out.push(t2[2])
+        return out
+    }
+    let s1_opt = ba_commands.math.tri_plane_clip(t1[0], t1[1], t1[2], t2[0], n2)
+    let s2_opt = ba_commands.math.tri_plane_clip(t2[0], t2[1], t2[2], t1[0], n1)
+    let s1: (ba_commands.math.Vec3, ba_commands.math.Vec3) = match s1_opt {
+        .Some(s) => s,
+        .None => {
+            out.push(t1[0])
+            out.push(t1[1])
+            out.push(t1[2])
+            out.push(t2[0])
+            out.push(t2[1])
+            out.push(t2[2])
+            return out
+        }
+    }
+    let s2: (ba_commands.math.Vec3, ba_commands.math.Vec3) = match s2_opt {
+        .Some(s) => s,
+        .None => {
+            out.push(t1[0])
+            out.push(t1[1])
+            out.push(t1[2])
+            out.push(t2[0])
+            out.push(t2[1])
+            out.push(t2[2])
+            return out
+        }
+    }
+    let a0: f64 = ba_commands.math.Vec3.dot(s1.0, cr)
+    let a1: f64 = ba_commands.math.Vec3.dot(s1.1, cr)
+    let b0: f64 = ba_commands.math.Vec3.dot(s2.0, cr)
+    let b1: f64 = ba_commands.math.Vec3.dot(s2.1, cr)
+    let alo: f64 = std.f64.min(a0, a1)
+    let ahi: f64 = std.f64.max(a0, a1)
+    let blo: f64 = std.f64.min(b0, b1)
+    let bhi: f64 = std.f64.max(b0, b1)
+    let lo_t: f64 = std.f64.max(alo, blo)
+    let hi_t: f64 = std.f64.min(ahi, bhi)
+    let eps: f64 = 0.000000001f64
+    if lo_t <= hi_t + eps {
+        let pts: [ba_commands.math.Vec3; 4] = [s1.0, s1.1, s2.0, s2.1]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let p = pts[i]
+            let tp: f64 = ba_commands.math.Vec3.dot(p, cr)
+            if tp >= lo_t - eps && tp <= hi_t + eps {
+                out.push(p)
+            }
+            i += 1u64
+        }
+        if out.len() == 0u64 {
+            out.push(s1.0)
+        }
+    }
+    out
+}
+
+priv fn exact_overlap(a: Option<MeshData>, b: Option<MeshData>) -> Option<ExactResult> {
+    match a {
+        .Some(am) => match b {
+            .Some(bm) => {
+                let pairs = ba_commands.math.Bvh.overlaps_bvh(am.bvh, bm.bvh)
+                if pairs.len() == 0u64 {
+                    let contained: str = ""
+                    let has_cont: bool = false
+                    if mesh_inside(am, bm) {
+                        contained = "a_in_b"
+                        has_cont = true
+                    } else if mesh_inside(bm, am) {
+                        contained = "b_in_a"
+                        has_cont = true
+                    }
+                    if !has_cont {
+                        return .None
+                    }
+                    return .Some(ExactResult {
+                        tris: 0u64,
+                        intersection: ba_commands.jv.null_v(),
+                        contained: .Some(contained),
+                    })
+                }
+                let tris_count: u64 = pairs.len()
+                let have: bool = false
+                let lo: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+                let hi: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+                for pair in pairs {
+                    let ia: u64 = pair.0.to_u64()
+                    let ib: u64 = pair.1.to_u64()
+                    let t1 = am.surface.tri(ia)
+                    let t2 = bm.surface.tri(ib)
+                    let pts = tri_intersection_points(t1, t2)
+                    let k: u64 = 0u64
+                    while k < pts.len() {
+                        let pa: [f64; 3] = ba_commands.math.Vec3.to_arr(pts[k])
+                        if !have {
+                            lo = pa
+                            hi = pa
+                            have = true
+                        } else {
+                            lo = [
+                                std.f64.min(lo[0], pa[0]),
+                                std.f64.min(lo[1], pa[1]),
+                                std.f64.min(lo[2], pa[2]),
+                            ]
+                            hi = [
+                                std.f64.max(hi[0], pa[0]),
+                                std.f64.max(hi[1], pa[1]),
+                                std.f64.max(hi[2], pa[2]),
+                            ]
+                        }
+                        k += 1u64
+                    }
+                }
+                if !have {
+                    let amin = ba_commands.math.Vec3.to_arr(am.min)
+                    let amax = ba_commands.math.Vec3.to_arr(am.max)
+                    let bmin = ba_commands.math.Vec3.to_arr(bm.min)
+                    let bmax = ba_commands.math.Vec3.to_arr(bm.max)
+                    lo = [
+                        std.f64.max(amin[0], bmin[0]),
+                        std.f64.max(amin[1], bmin[1]),
+                        std.f64.max(amin[2], bmin[2]),
+                    ]
+                    hi = [
+                        std.f64.min(amax[0], bmax[0]),
+                        std.f64.min(amax[1], bmax[1]),
+                        std.f64.min(amax[2], bmax[2]),
+                    ]
+                    have = true
+                }
+                let inter = ba_commands.jv.obj()
+                let lo_r: [f64; 3] = [round5(lo[0]), round5(lo[1]), round5(lo[2])]
+                let hi_r: [f64; 3] = [round5(hi[0]), round5(hi[1]), round5(hi[2])]
+                ba_commands.jv.set(mut inter, "min", move ba_commands.jv.f64_3_v(lo_r))
+                ba_commands.jv.set(mut inter, "max", move ba_commands.jv.f64_3_v(hi_r))
+                .Some(ExactResult {
+                    tris: tris_count,
+                    intersection: inter,
+                    contained: .None,
+                })
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn aabb_row(
+    all: [ba_commands.core.geom.capture.ObjectInfo],
+    checked: Checked,
+    c: Candidate,
+) -> std.json.Value {
+    let row = ba_commands.jv.obj()
+    let aname: str = all[checked.indices[c.a]].name
+    let bname: str = all[checked.indices[c.b]].name
+    ba_commands.jv.set(mut row, "a", move ba_commands.jv.str_v(aname))
+    ba_commands.jv.set(mut row, "b", move ba_commands.jv.str_v(bname))
+    let ov = ba_commands.jv.obj()
+    let lo_r: [f64; 3] = [round5(c.lo[0]), round5(c.lo[1]), round5(c.lo[2])]
+    let hi_r: [f64; 3] = [round5(c.hi[0]), round5(c.hi[1]), round5(c.hi[2])]
+    ba_commands.jv.set(mut ov, "min", move ba_commands.jv.f64_3_v(lo_r))
+    ba_commands.jv.set(mut ov, "max", move ba_commands.jv.f64_3_v(hi_r))
+    ba_commands.jv.set(mut row, "aabb_overlap", move ov)
+    ba_commands.jv.set(mut row, "aabb_overlap_volume", move ba_commands.jv.f64_v(round5(c.volume)))
+    ba_commands.jv.set(mut row, "aabb_overlap_fraction", move ba_commands.jv.f64_v(round5(c.fraction)))
+    row
+}
+
+priv fn overlaps(
+    engine: ba_commands.dom.NativeEngine,
+    request: Request,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let all = ba_commands.core.geom.capture.objects(engine)?
+    let checked = checked(all, request)?
+    let pairing = pair_up(all, checked, request)
+    let keep: u64 = keep_of(request.limit)
+    let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let overlap_count: u64 = pairing.candidates.len()
+    if !request.exact {
+        let ci: u64 = 0u64
+        while ci < pairing.candidates.len() && ci < keep {
+            let c: Candidate = pairing.candidates[ci]
+            rows.push(aabb_row(all, checked, c))
+            ci += 1u64
+        }
+    } else {
+        overlap_count = 0u64
+        let zero_gaps: Vec<Candidate> = Vec.new<Candidate>()
+        let ci: u64 = 0u64
+        while ci < pairing.candidates.len() {
+            let c: Candidate = pairing.candidates[ci]
+            let am = read_mesh(engine, all[checked.indices[c.a]].name)
+            let bm = read_mesh(engine, all[checked.indices[c.b]].name)
+            match exact_overlap(am, bm) {
+                .Some(res) => {
+                    overlap_count += 1u64
+                    if rows.len() < keep {
+                        let row = aabb_row(all, checked, c)
+                        ba_commands.jv.set(mut row, "intersecting_tris", move ba_commands.jv.u64_v(res.tris))
+                        ba_commands.jv.set(mut row, "intersection", move res.intersection)
+                        let cont_val: std.json.Value = match res.contained {
+                            .Some(s) => ba_commands.jv.str_v(s),
+                            .None => ba_commands.jv.null_v(),
+                        }
+                        ba_commands.jv.set(mut row, "contained", move cont_val)
+                        rows.push(row)
+                    }
+                }
+                .None => {
+                    if request.gap {
+                        zero_gaps.push(c)
+                    }
+                }
+            }
+            ci += 1u64
+        }
+        let zg: u64 = 0u64
+        while zg < zero_gaps.len() {
+            let c: Candidate = zero_gaps[zg]
+            pairing.gaps.note(c.a, c.b, 0.0f64, request.limit)
+            zg += 1u64
+        }
+    }
+    let out = ba_commands.jv.obj()
+    let mode: str = if request.exact { "exact" } else { "aabb" }
+    ba_commands.jv.set(mut out, "mode", move ba_commands.jv.str_v(mode))
+    ba_commands.jv.set(mut out, "frame", move ba_commands.jv.i32_v(engine.frame()))
+    ba_commands.jv.set(mut out, "objects_checked", move ba_commands.jv.u64_v(checked.indices.len()))
+    ba_commands.jv.set(mut out, "aabb_candidates", move ba_commands.jv.u64_v(pairing.candidates.len()))
+    ba_commands.jv.set(mut out, "overlap_count", move ba_commands.jv.u64_v(overlap_count))
+    ba_commands.jv.set(mut out, "pairs", move ba_commands.jv.list_v(move rows))
+    if request.ignore_same {
+        ba_commands.jv.set(mut out, "skipped_same_hierarchy", move ba_commands.jv.u64_v(pairing.skipped_same))
+    }
+    if request.gap {
+        pairing.gaps.nearest(request.limit)
+        let gaps_json: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let gi: u64 = 0u64
+        while gi < pairing.gaps.items.len() {
+            let it: GapItem = pairing.gaps.items[gi]
+            let gobj = ba_commands.jv.obj()
+            let aname: str = all[checked.indices[it.a]].name
+            let bname: str = all[checked.indices[it.b]].name
+            ba_commands.jv.set(mut gobj, "a", move ba_commands.jv.str_v(aname))
+            ba_commands.jv.set(mut gobj, "b", move ba_commands.jv.str_v(bname))
+            ba_commands.jv.set(mut gobj, "distance", move ba_commands.jv.f64_v(round5(it.d)))
+            gaps_json.push(gobj)
+            gi += 1u64
+        }
+        ba_commands.jv.set(mut out, "gaps", move ba_commands.jv.list_v(move gaps_json))
+    }
+    .Ok(out)
+}
+
+pub fn handle_overlaps(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let frame: Option<i32> = match int_param(params, "frame")? {
+        .Some(f) => {
+            let fr_limit: i64 = ba_commands.core.geom.select.FRAME_LIMIT
+            if f < -fr_limit || f > fr_limit {
+                return .Err(ba_commands.jv.err_val(
+                    "'frame' must be a frame from -${fr_limit} to ${fr_limit}",
+                ))
+            }
+            .Some(f.to_i32())
+        }
+        .None => .None,
+    }
+    let all0 = ba_commands.core.geom.capture.objects(ctx.engine)?
+    let request = read_request(all0, params)?
+    let named = named_names(request)
+    let cp = ctx.engine.checkpoint()
+    let apply_err: Option<ba_protocol.CommandError> = .None
+    let ni: u64 = 0u64
+    while ni < named.len() && apply_err is .None {
+        let nm: str = named[ni]
+        match ctx.engine.object_data(nm) {
+            .Some(obj) => {
+                if obj.hide_viewport || obj.hide_render {
+                    obj.hide_viewport = false
+                    obj.hide_render = false
+                    match ctx.engine.set_object_data(move obj) {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            apply_err = .Some(ba_commands.dom.ShimError.to_command_error(e, "show object"))
+                        }
+                    }
+                }
+            }
+            .None => (),
+        }
+        ni += 1u64
+    }
+    if apply_err is .None && frame is .Some(f) {
+        match ctx.engine.frame_set(f) {
+            .Ok(_) => (),
+            .Err(e) => {
+                apply_err = .Some(ba_commands.dom.ShimError.to_command_error(e, "set frame"))
+            }
+        }
+    }
+    let result: Result<std.json.Value, ba_protocol.CommandError> = if apply_err is .Some(e) {
+        .Err(e)
+    } else {
+        overlaps(ctx.engine, request)
+    }
+    match ctx.engine.restore(cp) {
+        .Ok(_) => result,
+        .Err(e) => .Err(ba_commands.dom.ShimError.to_command_error(e, "restore scene state")),
+    }
+}

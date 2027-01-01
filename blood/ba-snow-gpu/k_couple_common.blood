@@ -1,0 +1,811 @@
+namespace ba_snow_gpu
+
+// Shared constants, UBO parameter loader, packing codecs, and physics helpers
+// for k_couple_a.blood and k_couple_b.blood, ported bit-for-bit from
+// crates/ba-snow-gpu/shaders/couple.wgsl (lines 1-206, 545-646, 705-805,
+// 925-1023).
+//
+// UBO layout (binding 0, COUPLE_UBO_WORDS = 76):
+// words 0..27 Frame (k_load_frame in k_common.blood)
+// words 28..31 liq_dims (u32x4: lnx, lny, lnz, flags)
+// words 32..35 liq_min_dx (f32x4: lmin_x, lmin_y, lmin_z, ldx)
+// words 36..39 liq_max_rho (f32x4: lmax_x, lmax_y, lmax_z, liq_rest_density)
+// words 40..43 overlap_min (u32x4: lo_x, lo_y, lo_z, snow_particle_count)
+// words 44..47 overlap_size (u32x4: ox, oy, oz, liq_particle_count)
+// words 48..51 rates (f32x4: momentum_transfer, wet_rate, melt_rate, porosity_drag)
+// words 52..55 stain_cfg (f32x4: stain_r, stain_g, stain_b, stain_absorption)
+// words 56..59 extra (f32x4: stain_wicking, solid_threshold, step_dt, frame_dt)
+// words 60..63 thermal (f32x4: liquid_temp_c, snow_temp_c, thermal_conductance, c_liq_j_per_kg_k)
+// words 64..67 phys (f32x4: mass_unit_kg, inv_mass_unit, mu_ratio_vs_water, dye_strength)
+// words 68..71 sub (f32x4: darcy_dt, stefan_dt, snow_ref_density, rest_pmass_kg)
+// words 72..75 caps: pore_out, liq_particles, full_keys, dead_slots
+//
+// Binding assumptions for the convenience wrappers:
+// kcc_liq_cell_velocity reads liq_vel_prev from RO slot 5 via ro_buf(5u32).
+// kcc_define_directed_flux takes explicit RoBuf/RwBuf handles for pore_in,
+// snow_cell, and liq_obs_sdf (no hidden slots).
+
+// ---------------------------------------------------------------------------
+// Constants (couple.wgsl lines 40-50)
+// ---------------------------------------------------------------------------
+
+pub const KCC_SDF_FAR: f32 = 1.0e6f32
+pub const KCC_RHO_ICE: f32 = 917.0f32
+pub const KCC_GRAV: f32 = 9.80665f32
+pub const KCC_L_FUSION: f32 = 334000.0f32
+pub const KCC_C_ICE: f32 = 2100.0f32
+pub const KCC_S_SAT: f32 = 0.92f32
+pub const KCC_S_RES: f32 = 0.09f32
+pub const KCC_PHI_CRIT: f32 = 0.03f32
+pub const KCC_VG_M: f32 = 0.82f32
+pub const KCC_TEMP_SHIFT: u32 = 23u32
+pub const KCC_TEMP_MASK: u32 = 0x1ffu32
+
+// ---------------------------------------------------------------------------
+// CoupleParams loader (UBO words 28..71)
+// ---------------------------------------------------------------------------
+
+// > 64 bytes: deliberately no @derive(Copy); bare params borrow and .clone() is
+// available.
+pub struct KCoupleParams {
+    pub liq_dims: graphics.shaders.UVec4
+    pub liq_min_dx: graphics.shaders.Vec4
+    pub liq_max_rho: graphics.shaders.Vec4
+    pub overlap_min: graphics.shaders.UVec4
+    pub overlap_size: graphics.shaders.UVec4
+    pub rates: graphics.shaders.Vec4
+    pub stain_cfg: graphics.shaders.Vec4
+    pub extra: graphics.shaders.Vec4
+    pub thermal: graphics.shaders.Vec4
+    pub phys: graphics.shaders.Vec4
+    pub sub: graphics.shaders.Vec4
+}
+
+pub fn kcc_load_params() -> KCoupleParams needs { graphics.shaders.Build } {
+    KCoupleParams {
+        liq_dims: u4_param(28u32),
+        liq_min_dx: f4_param(32u32),
+        liq_max_rho: f4_param(36u32),
+        overlap_min: u4_param(40u32),
+        overlap_size: u4_param(44u32),
+        rates: f4_param(48u32),
+        stain_cfg: f4_param(52u32),
+        extra: f4_param(56u32),
+        thermal: f4_param(60u32),
+        phys: f4_param(64u32),
+        sub: f4_param(68u32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WetStain packing (raw u32x4, bit-exact, zero float round-trip)
+// .x = (S_w, glaze_norm)
+// .y = (stain_amt, reserved=0)
+// .z = (stain_r, stain_g)
+// .w = (stain_b, melt_progress)
+// ---------------------------------------------------------------------------
+
+pub fn kcc_pack_ws(
+    s_w: graphics.shaders.Scalar,
+    glaze: graphics.shaders.Scalar,
+    stain_amt: graphics.shaders.Scalar,
+    rgb: graphics.shaders.Vec3,
+    melt: graphics.shaders.Scalar,
+) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    let cx = rgb.x.clamp(kf(0.0f32), kf(1.0f32))
+    let cy = rgb.y.clamp(kf(0.0f32), kf(1.0f32))
+    let cz = rgb.z.clamp(kf(0.0f32), kf(1.0f32))
+    let wg = graphics.shaders.pack2x16unorm(kv2(
+        s_w.clamp(kf(0.0f32), kf(1.0f32)),
+        glaze.clamp(kf(0.0f32), kf(1.0f32)),
+    ))
+    let sa = graphics.shaders.pack2x16unorm(kv2(
+        stain_amt.clamp(kf(0.0f32), kf(1.0f32)),
+        kf(0.0f32),
+    ))
+    let rg = graphics.shaders.pack2x16unorm(kv2(cx, cy))
+    let bm = graphics.shaders.pack2x16unorm(kv2(
+        cz,
+        melt.clamp(kf(0.0f32), kf(1.0f32)),
+    ))
+    ku4(wg, sa, rg, bm)
+}
+
+pub fn kcc_unpack_ws_wg(ws: graphics.shaders.UVec4) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    graphics.shaders.unpack2x16unorm(ws.x)
+}
+
+pub fn kcc_unpack_ws_stain_amt(ws: graphics.shaders.UVec4) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.unpack2x16unorm(ws.y).x
+}
+
+pub fn kcc_unpack_ws_rgb(ws: graphics.shaders.UVec4) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let rg = graphics.shaders.unpack2x16unorm(ws.z)
+    let bm = graphics.shaders.unpack2x16unorm(ws.w)
+    kv3(rg.x, rg.y, bm.x)
+}
+
+pub fn kcc_unpack_ws_melt(ws: graphics.shaders.UVec4) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.unpack2x16unorm(ws.w).y
+}
+
+// ---------------------------------------------------------------------------
+// Dye packing: .x = f32 m_dye_kg bits, .y = pack4x8unorm(sqrt(rgb), 0)
+// ---------------------------------------------------------------------------
+
+pub fn kcc_pack_dye(m_dye: graphics.shaders.Scalar, rgb: graphics.shaders.Vec3) -> graphics.shaders.UVec2 needs { graphics.shaders.Build } {
+    let cx = rgb.x.clamp(kf(0.0f32), kf(1.0f32)).sqrt()
+    let cy = rgb.y.clamp(kf(0.0f32), kf(1.0f32)).sqrt()
+    let cz = rgb.z.clamp(kf(0.0f32), kf(1.0f32)).sqrt()
+    let mass = m_dye.max(kf(0.0f32)).as_uint()
+    let col = graphics.shaders.pack4x8unorm(kv4(cx, cy, cz, kf(0.0f32)))
+    ku2(mass, col)
+}
+
+pub fn kcc_unpack_dye_mass(d: graphics.shaders.UVec2) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    d.x.as_f32().max(kf(0.0f32))
+}
+
+pub fn kcc_unpack_dye_rgb(d: graphics.shaders.UVec2) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let c = graphics.shaders.unpack4x8unorm(d.y).xyz()
+    kv3(c.x.mul(c.x), c.y.mul(c.y), c.z.mul(c.z))
+}
+
+// ---------------------------------------------------------------------------
+// Liquid temperature codec (flags bits 23..31)
+// ---------------------------------------------------------------------------
+
+pub fn kcc_decode_liq_temp(flags: graphics.shaders.Uint, src_temp_c: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let q = flags.shr(ku(KCC_TEMP_SHIFT)).bit_and(ku(KCC_TEMP_MASK))
+    let val = kf(-60.0f32).add(
+        q.sub(ku(1u32)).to_f32().div(kf(510.0f32)).mul(kf(180.0f32)),
+    )
+    k_sel_f(q.eq(ku(0u32)), src_temp_c, val)
+}
+
+pub fn kcc_encode_liq_temp(flags: graphics.shaders.Uint, t_c: graphics.shaders.Scalar) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let qf = t_c.add(kf(60.0f32)).mul(kf(510.0f32).div(kf(180.0f32))) .round().clamp(kf(0.0f32), kf(510.0f32))
+    let q = ku(1u32).add(qf.to_uint())
+    // ~(0x1ff << 23) = 0x007fffff; (0x1ff << 23) = 0xff800000.
+    flags.bit_and(ku(0x007fffffu32)) .bit_or(q.bit_and(ku(KCC_TEMP_MASK)).shl(ku(KCC_TEMP_SHIFT)))
+}
+
+// ---------------------------------------------------------------------------
+// Physical property helpers
+// ---------------------------------------------------------------------------
+
+// Vogel dynamic viscosity for water (Pa*s), scaled by preset viscosity ratio.
+pub fn kcc_liquid_viscosity(t_c: graphics.shaders.Scalar, mu_ratio: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let tc = t_c.clamp(kf(-20.0f32), kf(100.0f32))
+    let mu_w = kf(2.414e-5f32).mul(
+        kf(10.0f32).pow(kf(247.8f32).div(tc.add(kf(133.15f32)))),
+    )
+    mu_w.mul(mu_ratio.max(kf(0.25f32))).clamp(kf(1.5e-4f32), kf(5.0f32))
+}
+
+// Calonne et al. (2012) intrinsic permeability with glaze percolation cutoff.
+pub fn kcc_snow_ksat(
+    rho_s: graphics.shaders.Scalar,
+    phi_ice: graphics.shaders.Scalar,
+    phi_glaze: graphics.shaders.Scalar,
+    s_w: graphics.shaders.Scalar,
+    t_c: graphics.shaders.Scalar,
+    rho_l: graphics.shaders.Scalar,
+    mu_ratio: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let phi_dry = kf(1.0f32).sub(phi_ice).max(kf(0.0f32))
+    let phi_eff = phi_dry.sub(phi_glaze).max(kf(0.0f32))
+    let closed = phi_eff.le(kf(KCC_PHI_CRIT)).or(
+        phi_dry.le(kf(KCC_PHI_CRIT).add(kf(1.0e-4f32))),
+    )
+    let out = graphics.shaders.local_f32(kf(0.0f32))
+    graphics.shaders.begin_if(closed.not())
+        // Wet-snow metamorphism coarsens optical grain diameter from ~0.48 mm to ~1.15 mm.
+        let d_g = kf(0.00048f32).mix(kf(0.00115f32), s_w.clamp(kf(0.0f32), kf(1.0f32)))
+        let k_dry = kf(0.75f32).mul(d_g).mul(d_g).mul(
+            kf(-0.013f32).mul(rho_s.clamp(kf(50.0f32), kf(900.0f32))).exp(),
+        )
+        let perc = phi_eff.sub(kf(KCC_PHI_CRIT)) .div(phi_dry.sub(kf(KCC_PHI_CRIT))) .clamp(kf(0.0f32), kf(1.0f32)) .pow(kf(4.2f32))
+        // Thin refrozen glaze seals pore throats rapidly in cold snow.
+        let throat_open = kf(1.0f32).sub(k_smoothstep(kf(0.035f32), kf(0.16f32), phi_glaze))
+        let k_eff = k_dry.mul(perc).mul(throat_open)
+        let mu = kcc_liquid_viscosity(t_c, mu_ratio)
+        out.set(k_eff.mul(rho_l).mul(kf(KCC_GRAV)).div(mu))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+pub fn kcc_cell_pore_capacity(
+    m_ice: graphics.shaders.Scalar,
+    snow_occ: graphics.shaders.Scalar,
+    m_glaze: graphics.shaders.Scalar,
+    v_c: graphics.shaders.Scalar,
+    rho_l: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(rho_l.mul(v_c))
+    graphics.shaders.begin_if(snow_occ.lt(kf(0.05f32)).not())
+        let phi_ice = m_ice.div(kf(KCC_RHO_ICE).mul(v_c)).clamp(kf(0.0f32), kf(0.99f32))
+        let phi_glaze = m_glaze.div(kf(KCC_RHO_ICE).mul(v_c)) .clamp(kf(0.0f32), kf(1.0f32).sub(phi_ice))
+        let phi_eff = kf(1.0f32).sub(phi_ice).sub(phi_glaze).max(kf(0.0f32))
+        out.set(rho_l.mul(v_c).mul(phi_eff).mul(kf(KCC_S_SAT)))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+// Matches ba-fluid-gpu collider_sdf.wgsl wall material ABI; returns raw bits.
+pub fn kcc_pack_snow_wall_material(
+    porosity_drag: graphics.shaders.Scalar,
+    glaze_block: graphics.shaders.Scalar,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let adh = kf(2.5f32).add(kf(0.12f32).mul(porosity_drag)) .clamp(kf(0.0f32), kf(18.0f32)) .mix(kf(0.4f32), glaze_block)
+    let fric = kf(0.45f32).add(kf(0.025f32).mul(porosity_drag)) .clamp(kf(0.15f32), kf(1.4f32)) .mix(kf(0.06f32), glaze_block)
+    let qa = adh.mul(kf(20.0f32)).round().clamp(kf(0.0f32), kf(8191.0f32)).to_uint()
+    let qf = fric.mul(kf(100.0f32)).round().clamp(kf(0.0f32), kf(8191.0f32)).to_uint()
+    // 1u | 2u | 4u | 8u = 15u
+    ku(15u32) .bit_or(qa.bit_and(ku(8191u32)).shl(ku(4u32))) .bit_or(qf.bit_and(ku(8191u32)).shl(ku(17u32)))
+}
+
+pub fn kcc_hash_u32(x_in: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let x1 = x_in.bit_xor(x_in.shr(ku(16u32)))
+    let x2 = x1.mul(ku(0x7feb352du32))
+    let x3 = x2.bit_xor(x2.shr(ku(15u32)))
+    let x4 = x3.mul(ku(0x846ca68bu32))
+    x4.bit_xor(x4.shr(ku(16u32)))
+}
+
+// ---------------------------------------------------------------------------
+// Stefan enthalpy phase change (couple.wgsl solve_stefan, lines 549-646)
+// ---------------------------------------------------------------------------
+
+pub struct KPhaseResult {
+    pub m_pore: graphics.shaders.Scalar
+    pub t_pore: graphics.shaders.Scalar
+    pub m_glaze: graphics.shaders.Scalar
+    pub t_snow: graphics.shaders.Scalar
+    pub m_ice_rem: graphics.shaders.Scalar
+    pub dm_ice_melt: graphics.shaders.Scalar
+}
+
+// Exact port of solve_stefan with NO early returns: every output field lives in
+// a local_f32 and all branches use begin_if/begin_else/end_if.
+pub fn kcc_solve_stefan(
+    cp: KCoupleParams,
+    m_l_in: graphics.shaders.Scalar,
+    q_liq_j_in: graphics.shaders.Scalar,
+    m_ice_in: graphics.shaders.Scalar,
+    m_glaze_in: graphics.shaders.Scalar,
+    t_snow_in: graphics.shaders.Scalar,
+    snow_occ: graphics.shaders.Scalar,
+    dt_th: graphics.shaders.Scalar,
+    force_full_if_dry: graphics.shaders.Bool,
+) -> KPhaseResult needs { graphics.shaders.ComputeBuild } {
+    let m_pore = graphics.shaders.local_f32(m_l_in)
+    let t_pore = graphics.shaders.local_f32(kf(0.0f32))
+    let m_glaze = graphics.shaders.local_f32(m_glaze_in)
+    let t_snow = graphics.shaders.local_f32(t_snow_in.min(kf(0.0f32)))
+    let m_ice_rem = graphics.shaders.local_f32(m_ice_in)
+    let dm_ice_melt = graphics.shaders.local_f32(kf(0.0f32))
+
+    let c_liq = cp.thermal.w.max(kf(1000.0f32))
+    let cond = cp.thermal.z
+    let melt_rate = cp.rates.z
+    let m_s = m_ice_in.add(m_glaze_in)
+    let q_liq = graphics.shaders.local_f32(q_liq_j_in)
+
+    let early = m_s.le(kf(1.0e-12f32)).or(cond.le(kf(0.0f32)))
+    graphics.shaders.begin_if(early)
+        let tp = q_liq.get().div(m_l_in.mul(c_liq).max(kf(1.0e-12f32))) .clamp(kf(-60.0f32), kf(120.0f32))
+        t_pore.set(k_sel_f(m_l_in.gt(kf(1.0e-12f32)), tp, t_snow.get()))
+    graphics.shaders.begin_else()
+        let q_cold = m_s.mul(kf(KCC_C_ICE)).mul(t_snow.get().neg().max(kf(0.0f32)))
+        let eq_base = kf(1.0f32).sub(
+            kf(-24.0f32).mul(cond).mul(dt_th).exp(),
+        )
+        let eq = k_sel_f(
+            force_full_if_dry.and(m_l_in.le(kf(1.0e-10f32))),
+            kf(1.0f32),
+            eq_base,
+        )
+
+        let melt_branch = q_liq.get().gt(kf(0.0f32)).and(q_liq.get().ge(q_cold))
+        graphics.shaders.begin_if(melt_branch)
+            let q_xfer = q_liq.get().mul(eq)
+            let q_warm = q_xfer.min(q_cold)
+            t_snow.set(kf(0.0f32).min(
+                t_snow.get().add(
+                    q_warm.div(m_s.mul(kf(KCC_C_ICE)).max(kf(1.0e-12f32))),
+                ),
+            ))
+            let q_used = graphics.shaders.local_f32(q_warm)
+            let q_avail_melt = q_xfer.sub(q_warm).max(kf(0.0f32))
+            graphics.shaders.begin_if(melt_rate.gt(kf(0.0f32)).and(q_avail_melt.gt(kf(0.0f32))))
+                let dm_want = q_avail_melt.mul(melt_rate).div(kf(KCC_L_FUSION))
+                let dm_glaze = m_glaze.get().min(dm_want)
+                let dm_ice = m_ice_rem.get().min(dm_want.sub(dm_glaze))
+                let dm_tot = dm_glaze.add(dm_ice)
+                q_used.set(q_used.get().add(
+                    dm_tot.mul(kf(KCC_L_FUSION)).div(melt_rate.max(kf(1.0e-4f32))),
+                ))
+                m_glaze.set(m_glaze.get().sub(dm_glaze))
+                m_pore.set(m_pore.get().add(dm_glaze))
+                m_ice_rem.set(m_ice_rem.get().sub(dm_ice))
+                dm_ice_melt.set(dm_ice)
+            graphics.shaders.end_if()
+            q_liq.set(kf(0.0f32).max(q_liq.get().sub(q_used.get())))
+            let tp_m = q_liq.get() .div(m_pore.get().mul(c_liq).max(kf(1.0e-12f32))) .clamp(kf(0.0f32), kf(120.0f32))
+            t_pore.set(k_sel_f(m_pore.get().gt(kf(1.0e-12f32)), tp_m, kf(0.0f32)))
+        graphics.shaders.begin_else()
+            // Freezing / cold-content branch.
+            let ldx = cp.liq_min_dx.w
+            let q_amb = graphics.shaders.local_f32(kf(0.0f32))
+            let amb_cond = q_liq.get().le(kf(0.0f32)) .and(cp.thermal.y.lt(kf(-0.05f32))) .and(snow_occ.gt(kf(0.05f32)))
+            graphics.shaders.begin_if(amb_cond)
+                let exposed = kf(1.2f32).sub(snow_occ).clamp(kf(0.25f32), kf(1.0f32))
+                q_amb.set(
+                    kf(2200.0f32).mul(cond).mul(exposed) .mul(ldx.mul(ldx)) .mul(cp.thermal.y.neg().max(kf(0.0f32))) .mul(dt_th),
+                )
+            graphics.shaders.end_if()
+            let q_net_def = q_cold.sub(q_liq.get()).max(kf(0.0f32)).mul(eq).add(q_amb.get())
+            let def_cond = m_pore.get().gt(kf(1.0e-12f32)).and(q_net_def.gt(kf(0.0f32)))
+            graphics.shaders.begin_if(def_cond)
+                let dm_freeze = m_pore.get().min(q_net_def.div(kf(KCC_L_FUSION)))
+                m_pore.set(m_pore.get().sub(dm_freeze))
+                m_glaze.set(m_glaze.get().add(dm_freeze))
+                let q_rel = dm_freeze.mul(kf(KCC_L_FUSION))
+                // q_for_liq = select(0.0, min(-q_liq, q_rel), q_liq < 0.0)
+                let q_for_liq = k_sel_f(
+                    q_liq.get().lt(kf(0.0f32)),
+                    q_liq.get().neg().min(q_rel),
+                    kf(0.0f32),
+                )
+                let q_for_snow = q_rel.sub(q_for_liq).sub(q_amb.get()).max(kf(0.0f32)) .add(q_liq.get().max(kf(0.0f32)).mul(eq))
+                let m_s_new = m_ice_rem.get().add(m_glaze.get()).max(kf(1.0e-12f32))
+                graphics.shaders.begin_if(m_pore.get().le(kf(1.0e-12f32)))
+                    let rem_cold = q_cold.add(q_liq.get().neg().max(kf(0.0f32))).sub(q_rel) .max(kf(0.0f32))
+                    let ts_new = kf(0.0f32).sub(rem_cold) .div(m_s_new.mul(kf(KCC_C_ICE))) .clamp(kf(-100.0f32), kf(0.0f32))
+                    t_snow.set(ts_new)
+                    t_pore.set(t_snow.get())
+                graphics.shaders.begin_else()
+                    t_snow.set(
+                        t_snow.get().add(
+                            q_for_snow.div(m_s.mul(kf(KCC_C_ICE)).max(kf(1.0e-12f32))),
+                        ).clamp(kf(-100.0f32), kf(0.0f32)),
+                    )
+                    let q_liq_after = k_sel_f(
+                        q_liq.get().lt(kf(0.0f32)),
+                        kf(0.0f32).min(q_liq.get().add(q_for_liq)),
+                        q_liq.get().mul(kf(1.0f32).sub(eq)),
+                    )
+                    t_pore.set(
+                        q_liq_after .div(m_pore.get().mul(c_liq).max(kf(1.0e-12f32))) .clamp(kf(-60.0f32), kf(120.0f32)),
+                    )
+                graphics.shaders.end_if()
+            graphics.shaders.begin_else()
+                // No pore liquid to freeze: direct sensible cooling/warming of snow skeleton.
+                let q_xfer = q_liq.get().mul(eq)
+                t_snow.set(
+                    t_snow.get().add(
+                        q_xfer.div(m_s.mul(kf(KCC_C_ICE)).max(kf(1.0e-12f32))),
+                    ).clamp(kf(-100.0f32), kf(0.0f32)),
+                )
+                t_pore.set(t_snow.get())
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    KPhaseResult {
+        m_pore: m_pore.get(),
+        t_pore: t_pore.get(),
+        m_glaze: m_glaze.get(),
+        t_snow: t_snow.get(),
+        m_ice_rem: m_ice_rem.get(),
+        dm_ice_melt: dm_ice_melt.get(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static-ground predicate (couple.wgsl lines 705-721)
+// ---------------------------------------------------------------------------
+
+priv fn kcc_is_static_ground_core(
+    ov_min: graphics.shaders.UVec3,
+    dims: graphics.shaders.UVec3,
+    ldx: graphics.shaders.Scalar,
+    liq_obs_sdf: RoBuf,
+    lx: graphics.shaders.Int,
+    ly: graphics.shaders.Int,
+    lz: graphics.shaders.Int,
+    sc_j: graphics.shaders.Vec4,
+) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let gx = ov_min.x.add(lx.to_uint())
+    let gy = ov_min.y.add(ly.to_uint())
+    let gz = ov_min.z.add(lz.to_uint())
+    let lnx = dims.x
+    let lny = dims.y
+    let lnz = dims.z
+    let res = graphics.shaders.local_bool(kb(true))
+    let oob = gx.ge(lnx).or(gy.ge(lny)).or(gz.ge(lnz))
+    graphics.shaders.begin_if(oob.not())
+        let idx = gx.add(gy.mul(lnx)).add(gz.mul(lnx).mul(lny))
+        let phi = liq_obs_sdf.f(idx.mul(ku(4u32)).add(ku(3u32)))
+        // Open (non-snow) cell with negative SDF is solid ground/rock.
+        let solid_open = sc_j.y.lt(kf(0.05f32)).and(phi.le(kf(0.0f32)))
+        // Snow cell deeply inside a negative SDF, not itself a saturated/glazed barrier.
+        let buried = sc_j.z.lt(kf(0.15f32)).and(phi.le(kf(-0.35f32).mul(ldx)))
+        res.set(solid_open.or(buried))
+    graphics.shaders.end_if()
+    res.get()
+}
+
+pub fn kcc_is_static_ground(
+    cp: KCoupleParams,
+    liq_obs_sdf: RoBuf,
+    lx: graphics.shaders.Int,
+    ly: graphics.shaders.Int,
+    lz: graphics.shaders.Int,
+    sc_j: graphics.shaders.Vec4,
+) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    kcc_is_static_ground_core(
+        k_u4_xyz(cp.overlap_min),
+        k_u4_xyz(cp.liq_dims),
+        cp.liq_min_dx.w,
+        liq_obs_sdf,
+        lx,
+        ly,
+        lz,
+        sc_j,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Directed flux (couple.wgsl lines 723-802) as a reusable ComputeFn
+// ---------------------------------------------------------------------------
+
+// Define the deterministic mass-flux helper once per compute program.
+// Parameters (inputs in order): idx_a u32, idx_b u32, bx i32, by i32, bz i32,
+// is_down bool, v_c f32, ldx f32, rho_l f32, dt_sub f32; output: flux f32.
+// Reads cparams words 28..30 (liq dims), 35 (ldx), 40..42 (overlap_min),
+// 56 (stain_wicking) directly, plus pore_in, snow_cell, liq_obs_sdf.
+pub fn kcc_define_directed_flux(
+    pore_in: RoBuf,
+    snow_cell: RwBuf,
+    liq_obs_sdf: RoBuf,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let bld = graphics.shaders.begin_fn(
+        "kcc_directed_flux",
+        [
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_i32(),
+            graphics.shaders.FnParam.in_i32(),
+            graphics.shaders.FnParam.in_i32(),
+            graphics.shaders.FnParam.in_bool(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.out_f32(),
+        ],
+        .Default,
+    )
+    let idx_a = bld.arg_u32(0u32)
+    let idx_b = bld.arg_u32(1u32)
+    let bx = bld.arg_i32(2u32)
+    let by = bld.arg_i32(3u32)
+    let bz = bld.arg_i32(4u32)
+    let is_down = bld.arg_bool(5u32)
+    let v_c = bld.arg_f32(6u32)
+    let ldx = bld.arg_f32(7u32)
+    let rho_l = bld.arg_f32(8u32)
+    let dt_sub = bld.arg_f32(9u32)
+
+    let ov_min = ku3(u_param(40u32), u_param(41u32), u_param(42u32))
+    let dims = ku3(u_param(28u32), u_param(29u32), u_param(30u32))
+    let ldx_p = f_param(35u32)
+    let wick = f_param(56u32)
+
+    let flow = graphics.shaders.local_f32(kf(0.0f32))
+    let pa = pore_in.f4_at(idx_a)
+    let m_a = pa.x.max(kf(0.0f32))
+    graphics.shaders.begin_if(m_a.gt(kf(1.0e-12f32)))
+        let sc_a = snow_cell.f4_at(idx_a)
+        let sc_b = snow_cell.f4_at(idx_b)
+        let pb = pore_in.f4_at(idx_b)
+        // Never flow laterally/upward into empty air (only into snow pores, or
+        // straight downward through an open melted cavity toward snow/ground below).
+        let b_is_snow = sc_b.y.ge(kf(0.05f32))
+        graphics.shaders.begin_if(b_is_snow.or(is_down))
+            let stat_b = kcc_is_static_ground_core(ov_min, dims, ldx_p, liq_obs_sdf, bx, by, bz, sc_b)
+            graphics.shaders.begin_if(stat_b.not())
+                let cap_a = kcc_cell_pore_capacity(sc_a.x, sc_a.y, pa.z.max(kf(0.0f32)), v_c, rho_l)
+                let cap_b = kcc_cell_pore_capacity(sc_b.x, sc_b.y, pb.z.max(kf(0.0f32)), v_c, rho_l)
+                let m_free_b = cap_b.sub(pb.x.max(kf(0.0f32))).max(kf(0.0f32))
+                graphics.shaders.begin_if(m_free_b.gt(kf(1.0e-12f32)))
+                    let a_is_snow = sc_a.y.ge(kf(0.05f32))
+                    let m_res_a = k_sel_f(
+                        a_is_snow,
+                        kf(KCC_S_RES).mul(cap_a),
+                        kf(0.0f32),
+                    )
+                    let m_mob_a = m_a.sub(m_res_a).max(kf(0.0f32))
+                    graphics.shaders.begin_if(m_mob_a.gt(kf(1.0e-12f32)))
+                        let s_a = k_sel_f(
+                            a_is_snow,
+                            m_a.div(cap_a.max(kf(1.0e-12f32))).clamp(kf(0.0f32), kf(1.0f32)),
+                            kf(1.0f32),
+                        )
+                        let s_b = k_sel_f(
+                            b_is_snow,
+                            pb.x.max(kf(0.0f32)).div(cap_b.max(kf(1.0e-12f32))) .clamp(kf(0.0f32), kf(1.0f32)),
+                            kf(0.0f32),
+                        )
+                        // Blocked if receiver snow is sealed by refrozen glaze.
+                        let k_a = k_sel_f(a_is_snow, sc_a.w, kf(1.4f32))
+                        let k_b = k_sel_f(b_is_snow, sc_b.w, kf(1.4f32))
+                        let blocked = b_is_snow.and(k_b.le(kf(1.0e-7f32)))
+                        graphics.shaders.begin_if(blocked.not())
+                            let f_grav = graphics.shaders.local_f32(kf(0.0f32))
+                            graphics.shaders.begin_if(is_down)
+                                let k_sum = k_a.add(k_b)
+                                let k_face = k_sel_f(
+                                    k_sum.gt(kf(1.0e-9f32)),
+                                    kf(2.0f32).mul(k_a).mul(k_b).div(k_sum),
+                                    kf(0.0f32),
+                                )
+                                let k_r = graphics.shaders.local_f32(kf(1.0f32))
+                                graphics.shaders.begin_if(a_is_snow)
+                                    let s_e = s_a.sub(kf(KCC_S_RES)) .div(kf(1.0f32).sub(kf(KCC_S_RES))) .clamp(kf(0.0f32), kf(0.999f32))
+                                    let inner = kf(1.0f32).sub(
+                                        s_e.pow(kf(1.0f32).div(kf(KCC_VG_M))),
+                                    ).max(kf(0.0f32)).pow(kf(KCC_VG_M))
+                                    let t1 = kf(1.0f32).sub(inner)
+                                    k_r.set(s_e.sqrt().mul(t1).mul(t1))
+                                graphics.shaders.end_if()
+                                let q_g = k_face.mul(k_r.get())
+                                let raw_g = rho_l.mul(q_g).mul(ldx.mul(ldx)).mul(dt_sub)
+                                let lim_g = kf(0.46f32).mul(m_mob_a) .min(kf(0.48f32).mul(m_free_b))
+                                f_grav.set(raw_g.min(lim_g))
+                            graphics.shaders.end_if()
+                            let f_cap = graphics.shaders.local_f32(kf(0.0f32))
+                            let cap_cond = b_is_snow.and(s_a.gt(s_b.add(kf(0.005f32))))
+                            graphics.shaders.begin_if(cap_cond)
+                                let k_sum2 = k_a.add(k_b)
+                                let k_face2 = k_sel_f(
+                                    k_sum2.gt(kf(1.0e-9f32)),
+                                    kf(2.0f32).mul(k_a).mul(k_b).div(k_sum2),
+                                    kf(0.0f32),
+                                )
+                                let wick_scale = wick.div(kf(0.18f32)).clamp(kf(0.0f32), kf(4.0f32))
+                                let s_e2 = s_a.sub(kf(KCC_S_RES)) .div(kf(1.0f32).sub(kf(KCC_S_RES))) .clamp(kf(0.0f32), kf(0.98f32))
+                                let hb = kf(1.0f32).add(
+                                    kf(3.5f32).mul(k_smoothstep(kf(0.55f32), kf(0.95f32), s_a)),
+                                )
+                                let head_boost = k_sel_f(a_is_snow.not(), kf(4.5f32), hb)
+                                let d_cap_raw = k_face2.mul(kf(0.0065f32)) .mul(kf(0.18f32).add(s_e2)) .mul(head_boost) .mul(wick_scale)
+                                let d_cap_lim = kf(0.12f32).mul(ldx).mul(ldx) .div(dt_sub.max(kf(1.0e-6f32)))
+                                let d_cap = d_cap_raw.min(d_cap_lim)
+                                let phi_face = kf(0.5f32).mul(cap_a.add(cap_b)) .div(rho_l.mul(v_c).max(kf(1.0e-12f32)))
+                                let raw_c = rho_l.mul(phi_face).mul(d_cap) .mul(s_a.sub(s_b)).mul(ldx).mul(dt_sub)
+                                let lim_c = kf(0.085f32).mul(m_mob_a) .min(kf(0.085f32).mul(m_free_b))
+                                f_cap.set(raw_c.min(lim_c))
+                            graphics.shaders.end_if()
+                            flow.set(f_grav.get().add(f_cap.get()))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_fn([graphics.shaders.arg_f32(flow.get())])
+}
+
+pub fn kcc_call_directed_flux(
+    h: graphics.shaders.ComputeFn,
+    idx_a: graphics.shaders.Uint,
+    idx_b: graphics.shaders.Uint,
+    b_coord: graphics.shaders.IVec3,
+    is_down: graphics.shaders.Bool,
+    v_c: graphics.shaders.Scalar,
+    ldx: graphics.shaders.Scalar,
+    rho_l: graphics.shaders.Scalar,
+    dt_sub: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_u32(idx_a),
+        graphics.shaders.arg_u32(idx_b),
+        graphics.shaders.arg_i32(b_coord.x),
+        graphics.shaders.arg_i32(b_coord.y),
+        graphics.shaders.arg_i32(b_coord.z),
+        graphics.shaders.arg_bool(is_down),
+        graphics.shaders.arg_f32(v_c),
+        graphics.shaders.arg_f32(ldx),
+        graphics.shaders.arg_f32(rho_l),
+        graphics.shaders.arg_f32(dt_sub),
+    ])
+    r.f32(0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Liquid sampling helpers (couple.wgsl lines 927-1023)
+// ---------------------------------------------------------------------------
+
+pub fn kcc_liq_face_idx(
+    x: graphics.shaders.Uint,
+    y: graphics.shaders.Uint,
+    z: graphics.shaders.Uint,
+    dims: graphics.shaders.UVec3,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let fx = dims.x.add(ku(1u32))
+    let fy = dims.y.add(ku(1u32))
+    x.add(y.mul(fx)).add(z.mul(fx).mul(fy))
+}
+
+// Full version with explicit liq_vel_prev and params.
+priv fn kcc_liq_cell_velocity_cp(
+    liq_vel: RoBuf,
+    liq_vel_prev: RoBuf,
+    cp: KCoupleParams,
+    cx: graphics.shaders.Uint,
+    cy: graphics.shaders.Uint,
+    cz: graphics.shaders.Uint,
+    dims: graphics.shaders.UVec3,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let i000 = kcc_liq_face_idx(cx, cy, cz, dims)
+    let i100 = kcc_liq_face_idx(cx.add(ku(1u32)), cy, cz, dims)
+    let i010 = kcc_liq_face_idx(cx, cy.add(ku(1u32)), cz, dims)
+    let i001 = kcc_liq_face_idx(cx, cy, cz.add(ku(1u32)), dims)
+    let v000 = liq_vel.f4_at(i000)
+    let occ_end = v000.w.clamp(kf(0.0f32), kf(1.5f32))
+    let vxx = liq_vel.f(i100.mul(ku(4u32)))
+    let vyy = liq_vel.f(i010.mul(ku(4u32)).add(ku(1u32)))
+    let vzz = liq_vel.f(i001.mul(ku(4u32)).add(ku(2u32)))
+    let v_post = kv3(
+        kf(0.5f32).mul(v000.x.add(vxx)),
+        kf(0.5f32).mul(v000.y.add(vyy)),
+        kf(0.5f32).mul(v000.z.add(vzz)),
+    )
+    let res = LVec4.new(kv4s(kf(0.0f32)))
+    let handled = graphics.shaders.local_bool(kb(false))
+    let has_impact = cp.liq_dims.w.bit_and(ku(2u32)).eq(ku(0u32)).not()
+    let lo = k_u4_xyz(cp.overlap_min)
+    let sz = k_u4_xyz(cp.overlap_size)
+    let in_range = cx.ge(lo.x).and(cy.ge(lo.y)).and(cz.ge(lo.z)) .and(cx.lt(lo.x.add(sz.x))) .and(cy.lt(lo.y.add(sz.y))) .and(cz.lt(lo.z.add(sz.z)))
+    graphics.shaders.begin_if(has_impact.and(in_range))
+        let oidx = cx.sub(lo.x) .add(cy.sub(lo.y).mul(sz.x)) .add(cz.sub(lo.z).mul(sz.x).mul(sz.y))
+        let acc = liq_vel_prev.f4_at(oidx)
+        let occ = occ_end.max(acc.w.clamp(kf(0.0f32), kf(1.5f32)))
+        graphics.shaders.begin_if(occ.gt(kf(0.003f32)))
+            let cond_acc = acc.w.gt(kf(0.003f32))
+            let aw = acc.w.max(kf(1.0e-5f32))
+            let v_acc = k_sel_v3(
+                cond_acc,
+                kv3(acc.x.div(aw), acc.y.div(aw), acc.z.div(aw)),
+                v_post,
+            )
+            let v_mix = v_acc.times(kf(0.75f32)).add(v_post.times(kf(0.25f32)))
+            let v_sel = k_sel_v3(cond_acc, v_mix, v_post)
+            res.set(kv4(v_sel.x, v_sel.y, v_sel.z, occ))
+        graphics.shaders.end_if()
+        handled.set(kb(true))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(handled.get().not())
+        graphics.shaders.begin_if(occ_end.gt(kf(0.003f32)))
+            res.set(kv4(v_post.x, v_post.y, v_post.z, occ_end))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    res.get()
+}
+
+// Convenience wrapper: reads params from UBO words 28..71 and takes
+// liq_vel_prev from RO binding slot 5 via ro_buf(5u32) (the fixed couple
+// binding map). Use kcc_liq_cell_velocity_cp with explicit handles if needed.
+pub fn kcc_liq_cell_velocity(
+    liq_vel: RoBuf,
+    cx: graphics.shaders.Uint,
+    cy: graphics.shaders.Uint,
+    cz: graphics.shaders.Uint,
+    dims: graphics.shaders.UVec3,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let cp = kcc_load_params()
+    kcc_liq_cell_velocity_cp(liq_vel, ro_buf(5u32), cp, cx, cy, cz, dims)
+}
+
+pub struct KLiqSample {
+    pub vel: graphics.shaders.Vec3
+    pub vel_post: graphics.shaders.Vec3
+    pub occ: graphics.shaders.Scalar
+    pub outward_dir: graphics.shaders.Vec3
+}
+
+pub fn kcc_sample_liquid_contact(
+    liq_vel: RoBuf,
+    liq_vel_prev: RoBuf,
+    cp: KCoupleParams,
+    world_p: graphics.shaders.Vec3,
+) -> KLiqSample needs { graphics.shaders.ComputeBuild } {
+    let vel_res = LVec3.new(kv3s(kf(0.0f32)))
+    let vel_post_res = LVec3.new(kv3s(kf(0.0f32)))
+    let occ_res = graphics.shaders.local_f32(kf(0.0f32))
+    let outdir_res = LVec3.new(kv3s(kf(0.0f32)))
+
+    let ldx = cp.liq_min_dx.w
+    let lmin = cp.liq_min_dx.xyz()
+    let lmax = cp.liq_max_rho.xyz()
+    let pad = ldx.mul(kf(1.5f32))
+    let lo_bound = lmin.sub(kv3s(pad))
+    let hi_bound = lmax.add(kv3s(pad))
+    let oob = k_v3_any_lt(world_p, lo_bound).or(k_v3_any_lt(hi_bound, world_p))
+    graphics.shaders.begin_if(oob.not())
+        let dims = k_u4_xyz(cp.liq_dims)
+        let gx = world_p.x.sub(lmin.x).div(ldx)
+        let gy = world_p.y.sub(lmin.y).div(ldx)
+        let gz = world_p.z.sub(lmin.z).div(ldx)
+        let base = ki3(gx.floor().to_int(), gy.floor().to_int(), gz.floor().to_int())
+        let lnx = cp.liq_dims.x.to_int()
+        let lny = cp.liq_dims.y.to_int()
+        let lnz = cp.liq_dims.z.to_int()
+
+        let best_occ = graphics.shaders.local_f32(kf(0.0f32))
+        let vel_sum = LVec3.new(kv3s(kf(0.0f32)))
+        let w_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let core_offset = LVec3.new(kv3s(kf(0.0f32)))
+
+        let iz_i = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+            let cz = base.z.add(iz_i.to_int().sub(ki(1i32)))
+            graphics.shaders.begin_if(cz.ge(ki(0i32)).and(cz.lt(lnz)))
+                let iy_i = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+                    let cy = base.y.add(iy_i.to_int().sub(ki(1i32)))
+                    graphics.shaders.begin_if(cy.ge(ki(0i32)).and(cy.lt(lny)))
+                        let ix_i = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+                            let cx = base.x.add(ix_i.to_int().sub(ki(1i32)))
+                            graphics.shaders.begin_if(cx.ge(ki(0i32)).and(cx.lt(lnx)))
+                                let cx_u = cx.to_uint()
+                                let cy_u = cy.to_uint()
+                                let cz_u = cz.to_uint()
+                                let s = kcc_liq_cell_velocity_cp(
+                                    liq_vel, liq_vel_prev, cp, cx_u, cy_u, cz_u, dims,
+                                )
+                                graphics.shaders.begin_if(s.w.gt(kf(0.003f32)))
+                                    let cpos = kv3(cx_u.to_f32(), cy_u.to_f32(), cz_u.to_f32()) .add(kv3s(kf(0.5f32))).times(ldx)
+                                    let cell_p = lmin.add(cpos)
+                                    let diff = world_p.sub(cell_p)
+                                    let dist2 = diff.dot(diff).div(ldx.mul(ldx))
+                                    let kernel = kf(1.0f32).div(
+                                        kf(1.0f32).add(kf(0.85f32).mul(dist2)),
+                                    )
+                                    let w = kernel.mul(s.w)
+                                    let sv = kv3(s.x, s.y, s.z)
+                                    vel_sum.set(vel_sum.get().add(sv.times(w)))
+                                    w_sum.set(w_sum.get().add(w))
+                                    best_occ.set(best_occ.get().max(s.w.mul(kernel)))
+                                    core_offset.set(core_offset.get().add(diff.times(w)))
+                                graphics.shaders.end_if()
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_for()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+
+        graphics.shaders.begin_if(w_sum.get().gt(kf(1.0e-5f32)))
+            let ws = w_sum.get()
+            let vs = vel_sum.get()
+            let v = kv3(vs.x.div(ws), vs.y.div(ws), vs.z.div(ws))
+            vel_res.set(v)
+            vel_post_res.set(v)
+            occ_res.set(best_occ.get().clamp(kf(0.0f32), kf(1.0f32)))
+            let co = core_offset.get()
+            let dl = co.dot(co).sqrt()
+            let dl_safe = dl.max(kf(1.0e-6f32))
+            let dir = kv3(co.x.div(dl_safe), co.y.div(dl_safe), co.z.div(dl_safe))
+            outdir_res.set(k_sel_v3(dl.gt(kf(1.0e-5f32)), dir, kv3s(kf(0.0f32))))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    KLiqSample {
+        vel: vel_res.get(),
+        vel_post: vel_post_res.get(),
+        occ: occ_res.get(),
+        outward_dir: outdir_res.get(),
+    }
+}

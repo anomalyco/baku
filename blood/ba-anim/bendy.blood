@@ -1,0 +1,901 @@
+namespace ba_anim.bendy
+
+// Automatic, connected B-Bone handles and rest-space mapping.
+// Expand a group weight into adjacent spline rings at bind time. The GPU
+// consumes ordinary palette indices, without another vertex pass.
+
+priv const by_CONNECTED: i32 = 16i32
+
+priv struct by_Handles {
+    priv rest: [f32; 2]
+    priv offsets: [f32; 2]
+    priv paths: [(str, i32); 2]
+    priv curved: bool
+    priv mapping: Option<by_Mapping>
+}
+
+priv struct by_Mapping {
+    priv planes: Vec<(math.Vec3, f32)>
+    priv inverse_length: f32
+    priv widths: Vec<f32>
+}
+
+pub struct Segments {
+    priv ranges: Vec<(u64, u64)>
+    priv handles: Map<u64, by_Handles>
+    priv rest: Vec<math.Mat4>
+    priv inverse: Vec<math.Mat4>
+}
+
+priv fn by_scale_recip(v: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(1.0f32 / v.x, 1.0f32 / v.y, 1.0f32 / v.z)
+}
+
+priv fn by_normalize_glam(v: math.Vec3) -> math.Vec3 {
+    let len = math.Vec3.length(v)
+    math.Vec3.scale(v, 1.0f32 / len)
+}
+
+// Keep sub-milliradian bends that a near-parallel arc shortcut would drop.
+priv fn by_align_y(axis: math.Vec3) -> math.Quat {
+    let q = math.Quat.from_xyzw(axis.z, 0.0f32, -axis.x, 1.0f32 + axis.y)
+    if math.Quat.length_sq(q) > 1.0e-12f32 {
+        match math.Quat.try_normalize(q) {
+            .Some(n) => n
+            .None => math.Quat.from_rotation_z(std.f32.PI)
+        }
+    } else {
+        math.Quat.from_rotation_z(std.f32.PI)
+    }
+}
+
+priv fn by_roll(m: math.Mat4, axis: math.Vec3) -> f32 {
+    let swing = by_align_y(axis)
+    // Extract twist after removing the tangent frame. Converting the
+    // whole sheared matrix to a quaternion first loses part of the roll.
+    let relative = math.Mat4.mul(math.Mat4.from_quat(math.Quat.conjugate(swing)), m)
+    let decomposed = ba_anim.m4_to_scale_rot_trans(relative)
+    let q = decomposed.1
+    let qw = if q.w < 0.0f32 { -q.w } else { q.w }
+    let qy = if q.w < 0.0f32 { -q.y } else { q.y }
+    2.0f32 * std.f32.atan2(qy, qw)
+}
+
+// BKE ease_handle_axis fades towards the second derivative when the
+// handle is shorter than 10% of it. In particular zero ease does not
+// imply a straight joint when the opposite control point is off-axis.
+priv fn by_endpoint(first: math.Vec3, second: math.Vec3) -> math.Vec3 {
+    let d = math.Vec3.length_sq(second)
+    let axis = first
+    if d > 0.0f32 {
+        let ratio = math.Vec3.length_sq(first) / d
+        if ratio < 0.01f32 {
+            let add = math.Vec3.scale(second, 0.1f32 - std.f32.sqrt(ratio))
+            axis = math.Vec3.add(axis, add)
+        }
+    }
+    match math.Vec3.try_normalize(axis) {
+        .Some(n) => n
+        .None => math.Vec3.Y
+    }
+}
+
+priv fn by_eval_point(p: math.Vec3, q: math.Vec3, end: math.Vec3, t: f32) -> math.Vec3 {
+    let mid = math.Vec3.lerp(p, q, t)
+    let left = math.Vec3.lerp(math.Vec3.scale(p, t), mid, t)
+    let right = math.Vec3.lerp(mid, math.Vec3.lerp(q, end, t), t)
+    math.Vec3.lerp(left, right, t)
+}
+
+priv fn by_eval_axis(p: math.Vec3, q: math.Vec3, end: math.Vec3, t: f32) -> math.Vec3 {
+    let mid = math.Vec3.lerp(p, q, t)
+    let left = math.Vec3.lerp(math.Vec3.scale(p, t), mid, t)
+    let right = math.Vec3.lerp(mid, math.Vec3.lerp(q, end, t), t)
+    let diff = math.Vec3.sub(right, left)
+    match math.Vec3.try_normalize(diff) {
+        .Some(n) => n
+        .None => math.Vec3.Y
+    }
+}
+
+priv fn by_find_connected_child(arm: ba_anim.blend.Armature, children: Vec<u64>) -> Option<u64> {
+    let k = 0u64
+    while k < children.len() {
+        let j = children[k]
+        if (arm.bones[j].flag & by_CONNECTED) != 0i32 {
+            return .Some(j)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn by_partition_point_lt(distances: [f32; 33], d: f32) -> u64 {
+    let lo = 0u64
+    let hi = 33u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if distances[mid] < d {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < 1u64 {
+        1u64
+    } else if lo > 32u64 {
+        32u64
+    } else {
+        lo
+    }
+}
+
+priv fn by_spline(
+    arm: ba_anim.blend.Armature,
+    pose: [math.Mat4],
+    i: u64,
+    count: u64,
+    ease: [f32; 2],
+) -> Vec<math.Mat4> fails { ba_anim.AnimError } {
+    let b = match arm.bones.get_cloned(i) {
+        .Some(v) => v
+        .None => fail ba_anim.err("missing bendy bone")
+    }
+    let matrix = pose[i]
+    if !(std.f32.abs(math.Mat4.determinant(matrix)) > 1.0e-20f32 && b.length > 0.0f32) {
+        fail ba_anim.err("singular bendy bone")
+    }
+    // A non-uniformly scaled pose is fitted in the normalized bone
+    // frame at the scaled length. Restore the scale on the right of
+    // every segment, including its endpoints (BKE armature.cc).
+    let x_axis = math.Vec4.truncate(matrix.x_axis)
+    let y_axis = math.Vec4.truncate(matrix.y_axis)
+    let z_axis = math.Vec4.truncate(matrix.z_axis)
+    let size = math.Vec3.new(
+        math.Vec3.length(x_axis),
+        math.Vec3.length(y_axis),
+        math.Vec3.length(z_axis),
+    )
+    let scale = if std.f32.abs(size.x - size.y) > 1.0e-6f32
+        || std.f32.abs(size.y - size.z) > 1.0e-6f32 {
+        size
+    } else {
+        math.Vec3.ONE
+    }
+    let length = b.length * scale.y
+    let frame = math.Mat4.mul(matrix, math.Mat4.from_scale(by_scale_recip(scale)))
+    let inv: math.Mat4 = match math.Mat4.try_inverse(frame) {
+        .Some(v) => v
+        .None => math.Mat4.ZERO
+    }
+    let end = math.Vec3.scale(math.Vec3.Y, length)
+    let a = math.Vec3.Y
+    let z = math.Vec3.Y
+    let r0: f32 = 0.0f32
+    let r1: f32 = 0.0f32
+    if (b.flag & by_CONNECTED) != 0i32 {
+        if b.parent is .Some(parent) {
+            let prev = math.Mat4.mul(inv, pose[parent])
+            if !(std.f32.abs(math.Mat4.determinant(prev)) > 1.0e-20f32) {
+                fail ba_anim.err("singular previous handle")
+            }
+            let joint = arm.bones[parent].segments > 1i16
+            let base = if joint { end } else { math.Vec3.ZERO }
+            let aim = math.Vec3.sub(base, math.Vec4.truncate(prev.w_axis))
+            a = match math.Vec3.try_normalize(aim) {
+                .Some(n) => n
+                .None => math.Vec3.Y
+            }
+            if !joint {
+                r0 = by_roll(prev, a)
+            }
+        }
+    }
+    let child = by_find_connected_child(arm, b.children)
+    if child is .Some(cj) {
+        let next = math.Mat4.mul(inv, pose[cj])
+        if !(std.f32.abs(math.Mat4.determinant(next)) > 1.0e-20f32) {
+            fail ba_anim.err("singular next handle")
+        }
+        let c = match arm.bones.get_cloned(cj) {
+            .Some(v) => v
+            .None => fail ba_anim.err("missing bendy child bone")
+        }
+        let tail = math.Mat4.transform_point3(next, math.Vec3.scale(math.Vec3.Y, c.length))
+        let target = if c.segments > 1i16 { math.Vec3.ZERO } else { end }
+        z = match math.Vec3.try_normalize(math.Vec3.sub(tail, target)) {
+            .Some(n) => n
+            .None => math.Vec3.Y
+        }
+        r1 = by_roll(next, z)
+    }
+    let cos = ba_anim.safe_clamp_f32(math.Vec3.dot(a, z), -1.0f32, 1.0f32)
+    let radius = length / (1.5f32 * (1.0f32 + std.f32.sqrt((1.0f32 + cos) * 0.5f32)))
+    let p = math.Vec3.scale(a, radius * ease[0])
+    let q = math.Vec3.sub(end, math.Vec3.scale(z, radius * ease[1]))
+    // Equal arc length with the 32-subdivision reference polyline.
+    let distances: [f32; 33] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32,
+    ]
+    let prev = math.Vec3.ZERO
+    let j = 1u64
+    while j <= 32u64 {
+        let point = by_eval_point(p, q, end, j.to_f32() / 32.0f32)
+        distances[j] = distances[j - 1u64] + math.Vec3.distance(point, prev)
+        prev = point
+        j += 1u64
+    }
+    let out = Vec.with_capacity<math.Mat4>(count + 1u64)
+    let jj = 0u64
+    while jj <= count {
+        let fraction = jj.to_f32() / count.to_f32()
+        let d = distances[32] * fraction
+        let hi = by_partition_point_lt(distances, d)
+        let span = distances[hi] - distances[hi - 1u64]
+        let t = (hi.to_f32()
+            - (distances[hi] - d) / std.f32.max(span, std.f32.MIN_POSITIVE))
+            / 32.0f32
+        let point: math.Vec3 = math.Vec3.ZERO
+        let axis: math.Vec3 = math.Vec3.Y
+        if jj == 0u64 {
+            point = math.Vec3.ZERO
+            axis = by_endpoint(p, math.Vec3.sub(q, math.Vec3.scale(p, 2.0f32)))
+        } else if jj == count {
+            point = end
+            axis = by_endpoint(
+                math.Vec3.sub(end, q),
+                math.Vec3.sub(math.Vec3.sub(q, p), math.Vec3.sub(end, q)),
+            )
+        } else {
+            point = by_eval_point(p, q, end, t)
+            axis = by_eval_axis(p, q, end, t)
+        }
+        let rotation = math.Quat.mul(
+            by_align_y(axis),
+            math.Quat.from_rotation_y(r0 + (r1 - r0) * fraction),
+        )
+        let m = math.Mat4.mul(
+            math.Mat4.mul(frame, math.Mat4.from_rotation_translation(rotation, point)),
+            math.Mat4.from_scale(scale),
+        )
+        out.push(m)
+        jj += 1u64
+    }
+    let all_finite = true
+    let oi = 0u64
+    while oi < out.len() {
+        if !math.Mat4.is_finite(out[oi]) {
+            all_finite = false
+            break
+        }
+        oi += 1u64
+    }
+    if !all_finite {
+        fail ba_anim.err("invalid bendy bone transform")
+    }
+    return out
+}
+
+// B-Bone handle lengths and curved rest-space binding. Plane search and
+// smoothing follow Blender BKE armature.cc (B-Bone vertex mapping, #110758).
+
+priv fn by_hex_low(n: u64) -> str {
+    let table = "0123456789abcdef"
+    let out = ""
+    if n < 16u64 {
+        out.push(table[n..n + 1u64])
+    } else {
+        let hi = n / 16u64
+        let lo = n - hi * 16u64
+        out.push(table[hi..hi + 1u64])
+        out.push(table[lo..lo + 1u64])
+    }
+    out
+}
+
+priv fn by_debug_quoted(s: str) -> str {
+    let out = ""
+    out.push("\"")
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+            i += 1u64
+        } else if b == 92u8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == 9u8 {
+            out.push("\\t")
+            i += 1u64
+        } else if b == 13u8 {
+            out.push("\\r")
+            i += 1u64
+        } else if b == 10u8 {
+            out.push("\\n")
+            i += 1u64
+        } else if b == 0u8 {
+            out.push("\\0")
+            i += 1u64
+        } else if b < 32u8 || b == 127u8 {
+            out.push("\\u{")
+            out.push(by_hex_low(b.to_u64()))
+            out.push("}")
+            i += 1u64
+        } else if b < 128u8 {
+            out.push(s[i..i + 1u64])
+            i += 1u64
+        } else {
+            let n = if (b & 240u8) == 240u8 {
+                4u64
+            } else if (b & 224u8) == 224u8 {
+                3u64
+            } else if (b & 192u8) == 192u8 {
+                2u64
+            } else {
+                1u64
+            }
+            out.push(s[i..i + n])
+            i += n
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn by_handles_read(
+    bone: ba_anim.blend.Value,
+    channel: Option<ba_anim.blend.Value>,
+    name: str,
+) -> by_Handles fails { ba_anim.AnimError } {
+    let rest0: f32 = 1.0f32
+    let rest1: f32 = 1.0f32
+    if bone.field("ease1") is .Some(v) {
+        rest0 = v.float("")
+    }
+    if bone.field("ease2") is .Some(v) {
+        rest1 = v.float("")
+    }
+    let off0: f32 = 0.0f32
+    let off1: f32 = 0.0f32
+    if channel is .Some(c) {
+        off0 = c.float("ease1")
+        off1 = c.float("ease2")
+    }
+    if !std.f32.is_finite(rest0)
+        || !std.f32.is_finite(rest1)
+        || !std.f32.is_finite(off0)
+        || !std.f32.is_finite(off1) {
+        fail ba_anim.err("invalid B-Bone ease")
+    }
+    let quoted = by_debug_quoted(name)
+    let path0 = "pose.bones[${quoted}].bbone_easein"
+    let path1 = "pose.bones[${quoted}].bbone_easeout"
+    let curved = bone.int("bbone_mapping_mode") == 1i64
+    return by_Handles {
+        rest: [rest0, rest1],
+        offsets: [off0, off1],
+        paths: [(path0, 0i32), (path1, 0i32)],
+        curved: curved,
+        mapping: .None,
+    }
+}
+
+priv fn by_handles_sample(settings: by_Handles, values: ba_anim.action.Values) -> [f32; 2] {
+    let got0: f32 = settings.offsets[0]
+    let got1: f32 = settings.offsets[1]
+    if ba_anim.action.Values.get(values, settings.paths[0].0, settings.paths[0].1) is .Some(v) {
+        got0 = v
+    }
+    if ba_anim.action.Values.get(values, settings.paths[1].0, settings.paths[1].1) is .Some(v) {
+        got1 = v
+    }
+    [settings.rest[0] + got0, settings.rest[1] + got1]
+}
+
+priv fn by_next_pow2_ilog2(x: u64) -> u64 {
+    let p = 1u64
+    while p < x {
+        p = p * 2u64
+    }
+    let bits = 0u64
+    let t = p
+    while t > 1u64 {
+        t = t / 2u64
+        bits += 1u64
+    }
+    bits
+}
+
+priv fn by_mapping_new(rings: Vec<math.Mat4>) -> by_Mapping fails { ba_anim.AnimError } {
+    let n = rings.len() - 1u64
+    let points = Vec.with_capacity<math.Vec3>(rings.len())
+    let ri = 0u64
+    while ri < rings.len() {
+        let m = rings[ri]
+        points.push(math.Vec4.truncate(m.w_axis))
+        ri += 1u64
+    }
+    let length: f32 = 0.0f32
+    let pi = 1u64
+    while pi <= n {
+        length = length + math.Vec3.distance(points[pi - 1u64], points[pi])
+        pi += 1u64
+    }
+    let chord = math.Vec3.distance(points[0], points[n])
+    if !(std.f32.is_finite(length) && chord > 0.0f32 && length > 0.0f32) {
+        fail ba_anim.err("invalid B-Bone rest curve")
+    }
+    let planes = Vec.with_capacity<(math.Vec3, f32)>(rings.len())
+    let rj = 0u64
+    while rj < rings.len() {
+        let m = rings[rj]
+        let p = points[rj]
+        let normal = by_normalize_glam(math.Vec4.truncate(m.y_axis))
+        planes.push((normal, math.Vec3.dot(normal, p)))
+        rj += 1u64
+    }
+    let depth = by_next_pow2_ilog2(n + 2u64)
+    let radius = n.to_f32() * chord / length * 0.222f32
+    let ratio = std.f32.pow(
+        std.f32.max(radius, 1.0f32),
+        1.0f32 / (depth - 1u64).to_f32(),
+    )
+    let widths = Vec.with_capacity<f32>(depth)
+    let d = 0u64
+    while d < depth {
+        widths.push(n.to_f32() / radius * ba_anim.f32_powi(ratio, d.to_i32()))
+        d += 1u64
+    }
+    return by_Mapping {
+        planes: planes,
+        inverse_length: 1.0f32 / length,
+        widths: widths,
+    }
+}
+
+priv fn by_mapping_index(m: by_Mapping, p: math.Vec3) -> f32 {
+    let count = m.planes.len() - 1u64
+    let path: [(i32, f32); 6] = [
+        (0i32, 0.0f32), (0i32, 0.0f32), (0i32, 0.0f32),
+        (0i32, 0.0f32), (0i32, 0.0f32), (0i32, 0.0f32),
+    ]
+    let lo: i32 = -1i32
+    let hi: i32 = count.to_i32() + 1i32
+    let left: f32 = 0.0f32
+    let right: f32 = 0.0f32
+    let depth: u64 = 0u64
+    let bias: i32 = 0i32
+    while hi - lo > 1i32 {
+        let mid = (lo + hi + bias) / 2i32
+        let plane = m.planes[mid.to_u64()]
+        let distance = math.Vec3.dot(plane.0, p) - plane.1
+        path[depth] = (mid, distance)
+        depth += 1u64
+        if distance < 0.0f32 {
+            hi = mid
+            right = -distance
+            bias = 1i32
+        } else {
+            lo = mid
+            left = distance
+            bias = 0i32
+        }
+    }
+    let scale = 1.0f32 / count.to_f32()
+    let t: f32 = if hi == 0i32 {
+        0.0f32
+    } else if lo == count.to_i32() {
+        1.0f32
+    } else {
+        (lo.to_f32() + left / (left + right)) * scale
+    }
+    let di = depth
+    while di > 0u64 {
+        di -= 1u64
+        let plane = path[di]
+        let ideal = plane.1 * m.inverse_length
+        let origin = plane.0.to_f32() * scale
+        let gap = std.f32.abs(t - origin) - std.f32.abs(ideal)
+        let proximity = 1.0f32 - std.f32.abs(ideal) * m.widths[di]
+        if gap > 0.0f32 && proximity > 0.0f32 {
+            let blend = 3.0f32 * gap / (3.0f32 * gap + std.f32.abs(ideal))
+                * 8.0f32 * proximity * proximity / (7.0f32 * proximity + 1.0f32)
+            t += (origin + ideal - t) * blend
+        }
+    }
+    ba_anim.safe_clamp_f32(t, 0.0f32, 1.0f32) * count.to_f32()
+}
+
+priv fn by_handles_bind(
+    settings: by_Handles,
+    rings: Vec<math.Mat4>,
+) -> by_Handles fails { ba_anim.AnimError } {
+    if settings.curved {
+        let mapping = by_mapping_new(rings)?
+        return by_Handles {
+            rest: settings.rest,
+            offsets: settings.offsets,
+            paths: [(settings.paths[0].0.clone(), settings.paths[0].1),
+                    (settings.paths[1].0.clone(), settings.paths[1].1)],
+            curved: settings.curved,
+            mapping: .Some(mapping),
+        }
+    }
+    return by_Handles {
+        rest: settings.rest,
+        offsets: settings.offsets,
+        paths: [(settings.paths[0].0.clone(), settings.paths[0].1),
+                (settings.paths[1].0.clone(), settings.paths[1].1)],
+        curved: settings.curved,
+        mapping: .None,
+    }
+}
+
+priv fn by_v4_lane(v: math.Vec4, i: u64) -> f32 {
+    if i == 0u64 {
+        v.x
+    } else if i == 1u64 {
+        v.y
+    } else if i == 2u64 {
+        v.z
+    } else {
+        v.w
+    }
+}
+
+priv fn by_pick(
+    a: math.Vec4,
+    b: math.Vec4,
+    l0: u64,
+    l1: u64,
+    l2: u64,
+    l3: u64,
+) -> math.Vec4 {
+    math.Vec4.new(
+        by_v4_lane(a, l0),
+        by_v4_lane(a, l1),
+        by_v4_lane(b, l2),
+        by_v4_lane(b, l3),
+    )
+}
+
+priv fn by_same(v: math.Vec4, l0: u64, l1: u64, l2: u64, l3: u64) -> math.Vec4 {
+    by_pick(v, v, l0, l1, l2, l3)
+}
+
+priv fn by_det2(v: math.Vec4) -> f32 {
+    v.w * v.x - v.y * v.z
+}
+
+priv fn by_mul_m4_m4m4(a: math.Mat4, b: math.Mat4) -> math.Mat4 {
+    let x = math.Vec4.add(
+        math.Vec4.add(
+            math.Vec4.scale(a.x_axis, b.x_axis.x),
+            math.Vec4.scale(a.y_axis, b.x_axis.y),
+        ),
+        math.Vec4.add(
+            math.Vec4.scale(a.z_axis, b.x_axis.z),
+            math.Vec4.scale(a.w_axis, b.x_axis.w),
+        ),
+    )
+    let y = math.Vec4.add(
+        math.Vec4.add(
+            math.Vec4.scale(a.x_axis, b.y_axis.x),
+            math.Vec4.scale(a.y_axis, b.y_axis.y),
+        ),
+        math.Vec4.add(
+            math.Vec4.scale(a.z_axis, b.y_axis.z),
+            math.Vec4.scale(a.w_axis, b.y_axis.w),
+        ),
+    )
+    let z = math.Vec4.add(
+        math.Vec4.add(
+            math.Vec4.scale(a.x_axis, b.z_axis.x),
+            math.Vec4.scale(a.y_axis, b.z_axis.y),
+        ),
+        math.Vec4.add(
+            math.Vec4.scale(a.z_axis, b.z_axis.z),
+            math.Vec4.scale(a.w_axis, b.z_axis.w),
+        ),
+    )
+    let w = math.Vec4.add(
+        math.Vec4.add(
+            math.Vec4.scale(a.x_axis, b.w_axis.x),
+            math.Vec4.scale(a.y_axis, b.w_axis.y),
+        ),
+        math.Vec4.add(
+            math.Vec4.scale(a.z_axis, b.w_axis.z),
+            math.Vec4.scale(a.w_axis, b.w_axis.w),
+        ),
+    )
+    math.Mat4.from_cols(x, y, z, w)
+}
+
+priv fn by_invert_m4_m4(m: math.Mat4) -> Option<math.Mat4> {
+    let a = by_pick(m.x_axis, m.y_axis, 0u64, 1u64, 0u64, 1u64)
+    let b = by_pick(m.x_axis, m.y_axis, 2u64, 3u64, 2u64, 3u64)
+    let c = by_pick(m.z_axis, m.w_axis, 0u64, 1u64, 0u64, 1u64)
+    let d = by_pick(m.z_axis, m.w_axis, 2u64, 3u64, 2u64, 3u64)
+    let ab = math.Vec4.sub(
+        math.Vec4.mul(by_same(a, 3u64, 3u64, 0u64, 0u64), b),
+        math.Vec4.mul(
+            by_same(a, 1u64, 1u64, 2u64, 2u64),
+            by_same(b, 2u64, 3u64, 0u64, 1u64),
+        ),
+    )
+    let dc = math.Vec4.sub(
+        math.Vec4.mul(by_same(d, 3u64, 3u64, 0u64, 0u64), c),
+        math.Vec4.mul(
+            by_same(d, 1u64, 1u64, 2u64, 2u64),
+            by_same(c, 2u64, 3u64, 0u64, 1u64),
+        ),
+    )
+    let da = by_det2(a)
+    let db = by_det2(b)
+    let dc2 = by_det2(c)
+    let dd = by_det2(d)
+    let trace_v = math.Vec4.mul(by_same(dc, 0u64, 2u64, 1u64, 3u64), ab)
+    let trace = (trace_v.x + trace_v.z) + (trace_v.y + trace_v.w)
+    let det = (da * dd + db * dc2) - trace
+    let rd = 1.0f32 / det
+    let rdv = math.Vec4.new(rd, -rd, -rd, rd)
+    let low_ab = by_same(ab, 0u64, 1u64, 0u64, 1u64)
+    let high_ab = by_same(ab, 2u64, 3u64, 2u64, 3u64)
+    let id0 = math.Vec4.add(
+        math.Vec4.mul(by_same(c, 0u64, 0u64, 2u64, 2u64), low_ab),
+        math.Vec4.mul(by_same(c, 1u64, 1u64, 3u64, 3u64), high_ab),
+    )
+    let id = math.Vec4.mul(
+        math.Vec4.sub(math.Vec4.scale(d, da), id0),
+        rdv,
+    )
+    let low_dc = by_same(dc, 0u64, 1u64, 0u64, 1u64)
+    let high_dc = by_same(dc, 2u64, 3u64, 2u64, 3u64)
+    let ia0 = math.Vec4.add(
+        math.Vec4.mul(by_same(b, 0u64, 0u64, 2u64, 2u64), low_dc),
+        math.Vec4.mul(by_same(b, 1u64, 1u64, 3u64, 3u64), high_dc),
+    )
+    let ia = math.Vec4.mul(
+        math.Vec4.sub(math.Vec4.scale(a, dd), ia0),
+        rdv,
+    )
+    let ib0 = math.Vec4.sub(
+        math.Vec4.mul(d, by_same(ab, 3u64, 0u64, 3u64, 0u64)),
+        math.Vec4.mul(
+            by_same(d, 1u64, 0u64, 3u64, 2u64),
+            by_same(ab, 2u64, 1u64, 2u64, 1u64),
+        ),
+    )
+    let ib = math.Vec4.mul(
+        math.Vec4.sub(math.Vec4.scale(c, db), ib0),
+        rdv,
+    )
+    let ic0 = math.Vec4.sub(
+        math.Vec4.mul(a, by_same(dc, 3u64, 0u64, 3u64, 0u64)),
+        math.Vec4.mul(
+            by_same(a, 1u64, 0u64, 3u64, 2u64),
+            by_same(dc, 2u64, 1u64, 2u64, 1u64),
+        ),
+    )
+    let ic = math.Vec4.mul(
+        math.Vec4.sub(math.Vec4.scale(b, dc2), ic0),
+        rdv,
+    )
+    let inverse = math.Mat4.from_cols(
+        by_pick(ia, ib, 3u64, 1u64, 3u64, 1u64),
+        by_pick(ia, ib, 2u64, 0u64, 2u64, 0u64),
+        by_pick(ic, id, 3u64, 1u64, 3u64, 1u64),
+        by_pick(ic, id, 2u64, 0u64, 2u64, 0u64),
+    )
+    if det != 0.0f32 && math.Mat4.is_finite(inverse) {
+        .Some(inverse)
+    } else {
+        .None
+    }
+}
+
+pub fn Segments.new(
+    arm: ba_anim.blend.Armature,
+    data: ba_anim.blend.Value,
+    owner: ba_anim.blend.Value,
+) -> Segments fails { ba_anim.AnimError } {
+    let handles = Map.new<u64, by_Handles>()
+    let channels = Map.new<str, ba_anim.blend.Value>()
+    let any_segments = false
+    let bi = 0u64
+    while bi < arm.bones.len() {
+        if arm.bones[bi].segments > 1i16 {
+            any_segments = true
+            break
+        }
+        bi += 1u64
+    }
+    if any_segments {
+        if owner.follow("pose") is .Some(pose) {
+            let chans = pose.list("chanbase")
+            let ci = 0u64
+            while ci < chans.len() {
+                let channel = chans[ci]
+                channels.insert(channel.string("name"), channel)
+                ci += 1u64
+            }
+        }
+    }
+    let rest = Vec.with_capacity<math.Mat4>(arm.bones.len())
+    let ri = 0u64
+    while ri < arm.bones.len() {
+        rest.push(ba_anim.m4_from_cols_2d(arm.bones[ri].rest))
+        ri += 1u64
+    }
+    let ranges = Vec.with_capacity<(u64, u64)>(arm.bones.len())
+    let i = 0u64
+    while i < arm.bones.len() {
+        if arm.bones[i].segments > 1i16 {
+            let n = arm.bones[i].segments.to_u64()
+            let capped = if n > 32u64 { 32u64 } else { n }
+            ranges.push((rest.len(), capped))
+            let bone_val = data.get(arm.bones[i].old)
+            let found_bone: Option<ba_anim.blend.Value> = .None
+            if bone_val is .Some(v) {
+                if v.ty_eq("Bone") {
+                    found_bone = .Some(v)
+                }
+            }
+            let bone = match found_bone {
+                .Some(v) => v
+                .None => fail ba_anim.err("missing B-Bone data")
+            }
+            let channel = channels.lookup_str(arm.bones[i].name)
+            let settings = by_handles_read(bone, channel, arm.bones[i].name)?
+            let rings = by_spline(arm, rest, i, capped, settings.rest)?
+            let bound = by_handles_bind(settings, rings)?
+            handles.insert(i, bound)
+            rest.append_move(rings)
+        } else {
+            ranges.push((i, 0u64))
+        }
+        i += 1u64
+    }
+    // A bone's deform matrix is Blender's pose_mat * inverse(arm_mat).
+    let bones = arm.bones.len()
+    let inverse = Vec.with_capacity<math.Mat4>(rest.len())
+    let ii = 0u64
+    while ii < rest.len() {
+        let m = rest[ii]
+        let inv: math.Mat4 = math.Mat4.ZERO
+        let found = false
+        if ii < bones {
+            if by_invert_m4_m4(m) is .Some(v) {
+                inv = v
+                found = true
+            }
+        }
+        if !found {
+            inv = match math.Mat4.try_inverse(m) {
+                .Some(v) => v
+                .None => math.Mat4.ZERO
+            }
+        }
+        inverse.push(inv)
+        ii += 1u64
+    }
+    return Segments {
+        ranges: ranges,
+        handles: handles,
+        rest: rest,
+        inverse: inverse,
+    }
+}
+
+pub fn Segments.enabled(s: Segments) -> bool {
+    s.rest.len() != s.ranges.len()
+}
+
+pub fn Segments.rest(s: Segments) -> [math.Mat4] from { s } {
+    return s.rest
+}
+
+priv fn by_split_index(
+    s: Segments,
+    arm: ba_anim.blend.Armature,
+    ri: u64,
+    co: math.Vec3,
+    n: u64,
+) -> f32 {
+    if s.handles.get_view(ri) is .Some(h) {
+        if h.mapping is .Some(mapping) {
+            return by_mapping_index(mapping, co)
+        }
+    }
+    let y = math.Mat4.transform_point3(s.inverse[ri], co).y
+    ba_anim.safe_clamp_f32(y / arm.bones[ri].length, 0.0f32, 1.0f32) * n.to_f32()
+}
+
+pub fn Segments.split(
+    s: Segments,
+    arm: ba_anim.blend.Armature,
+    to_armature: math.Mat4,
+    basis: [math.Vec3],
+    mut weights: Vec<Vec<(u32, f32)>>,
+) {
+    let wi = 0u64
+    while wi < basis.len() && wi < weights.len() {
+        let co = math.Mat4.transform_point3(to_armature, basis[wi])
+        let old_len = weights[wi].len()
+        let old = Vec.with_capacity<(u32, f32)>(old_len)
+        let ei = 0u64
+        while ei < old_len {
+            let e = weights[wi][ei]
+            old.push((e.0, e.1))
+            ei += 1u64
+        }
+        let out = Vec.new<(u32, f32)>()
+        let k = 0u64
+        while k < old.len() {
+            let i = old[k].0
+            let w = old[k].1
+            let range = s.ranges[i.to_u64()]
+            let start = range.0
+            let n = range.1
+            if n == 0u64 {
+                out.push((i, w))
+            } else {
+                let index = by_split_index(s, arm, i.to_u64(), co, n)
+                let whole = if std.f32.is_finite(index) {
+                    index.to_u64()
+                } else {
+                    0u64
+                }
+                let lower = if whole > n - 1u64 { n - 1u64 } else { whole }
+                let frac = index - lower.to_f32()
+                out.push(((start + lower).to_u32(), w * (1.0f32 - frac)))
+                out.push(((start + lower + 1u64).to_u32(), w * frac))
+            }
+            k += 1u64
+        }
+        std.mem.replace(mut weights[wi], move out)
+        wi += 1u64
+    }
+}
+
+pub fn Segments.matrices(
+    s: Segments,
+    arm: ba_anim.blend.Armature,
+    bones: [math.Mat4],
+    values: ba_anim.action.Values,
+) -> Vec<math.Mat4> fails { ba_anim.AnimError } {
+    let palette = Vec.with_capacity<math.Mat4>(s.rest.len())
+    let bi = 0u64
+    while bi < bones.len() && bi < s.inverse.len() {
+        palette.push(by_mul_m4_m4m4(bones[bi], s.inverse[bi]))
+        bi += 1u64
+    }
+    if s.enabled() {
+        let i = 0u64
+        while i < s.ranges.len() {
+            let range = s.ranges[i]
+            let start = range.0
+            let n = range.1
+            if n != 0u64 {
+                let sample: [f32; 2] = if s.handles.get_view(i) is .Some(h) {
+                    by_handles_sample(h, values)
+                } else {
+                    fail ba_anim.err("missing B-Bone handle")
+                }
+                let segments = by_spline(arm, bones, i, n, sample)?
+                let si = 0u64
+                while si < segments.len() && start + si < s.inverse.len() {
+                    palette.push(math.Mat4.mul(segments[si], s.inverse[start + si]))
+                    si += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+    return palette
+}

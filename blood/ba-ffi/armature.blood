@@ -1,0 +1,1519 @@
+// SPDX-License-Identifier: MIT
+// Armature rig C ABI: bone listing, evaluated world bone matrices, bone
+// parenting, armature creation/replacement, batch bone keying, IK constraints,
+// per-bone pose keying, full-body IK solving, and timeline motion helpers.
+// Pure-Blood port of crates/ba-ffi/src/armature.rs + motion.rs + ext.rs
+// (ba_armature_set_bone_pose and ba_anim_solve_fullbody_ik).
+namespace ba_ffi
+
+priv struct armature_bone_spec {
+    priv name: str
+    priv parent: i32
+    priv head: [f32; 3]
+    priv tail: [f32; 3]
+    priv roll: f32
+}
+
+@derive(Copy)
+priv struct armature_ik_meta {
+    priv parent: Option<u64>
+    priv length: f32
+    priv rest: Quat
+}
+
+priv fn armature_optional_text(addr: u64) -> str needs { FfiOs } fails { FfiError } {
+    if addr == 0u64 { return "" }
+    read_cstr(addr)?
+}
+
+priv fn armature_missing_bone(names: [str], bone: str) -> FfiError {
+    if names.is_empty() {
+        return err_invalid("armature has no bone '$bone' (armature has no bones)")
+    }
+    let list = ""
+    for i in 0u64..names.len() {
+        if i > 0u64 { list.push(", ") }
+        list.push(names[i])
+    }
+    err_invalid("armature has no bone '$bone'; bones: $list")
+}
+
+priv fn armature_bone_order(bones: [BoneData]) -> Vec<u64> {
+    let n = bones.len()
+    let order = Vec.with_capacity<u64>(n)
+    let visited = Vec.filled<bool>(n, false)
+    let stack = Vec.new<u64>()
+    for rr in 0u64..n {
+        let i = n - 1u64 - rr
+        if bones[i].parent < 0i32 { stack.push(i) }
+    }
+    while !stack.is_empty() {
+        let top = stack.len() - 1u64
+        let idx = stack[top]
+        stack.truncate(top)
+        if visited[idx] { continue }
+        visited[idx] = true
+        order.push(idx)
+        for rr2 in 0u64..n {
+            let child = n - 1u64 - rr2
+            if bones[child].parent >= 0i32 {
+                if bones[child].parent.to_u64() == idx && !visited[child] {
+                    stack.push(child)
+                }
+            }
+        }
+    }
+    for i in 0u64..n {
+        if !visited[i] {
+            visited[i] = true
+            order.push(i)
+        }
+    }
+    order
+}
+
+priv fn armature_bone_names(bones: [BoneData]) -> Vec<str> {
+    let order = armature_bone_order(bones)
+    let out = Vec.with_capacity<str>(order.len())
+    for i in 0u64..order.len() {
+        out.push(bones[order[i]].name.clone())
+    }
+    out
+}
+
+priv fn armature_find_bone(bones: [BoneData], name: str) -> Option<u64> {
+    for i in 0u64..bones.len() {
+        if bones[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn armature_frame_u32(frame: f32) -> u32 {
+    let r = std.f32.round(frame)
+    if r <= 0.0f32 { return 0u32 }
+    if r >= 4294967295.0f32 { return std.u32.MAX }
+    r.to_u32()
+}
+
+priv fn armature_bone_sample(b: BoneData, frame: f32) -> (Quat, [f32; 3], [f32; 3]) {
+    let q = Quat.from_xyzw(b.pose_quat).normalize()
+    let loc: [f32; 3] = b.pose_loc
+    let scale: [f32; 3] = b.pose_scale
+    let keys = b.keys
+    if !keys.is_empty() {
+        if frame <= keys[0u64].0.to_f32() {
+            q = Quat.from_xyzw(keys[0u64].1).normalize()
+            match keys[0u64].2 {
+                .Some(l) => { loc = l },
+                .None => {},
+            }
+        } else if frame >= keys[keys.len() - 1u64].0.to_f32() {
+            let last = keys[keys.len() - 1u64]
+            q = Quat.from_xyzw(last.1).normalize()
+            match last.2 {
+                .Some(l) => { loc = l },
+                .None => {},
+            }
+        } else {
+            let idx: u64 = 0u64
+            while idx + 1u64 < keys.len() {
+                let f0 = keys[idx].0.to_f32()
+                let f1 = keys[idx + 1u64].0.to_f32()
+                if frame >= f0 && frame <= f1 {
+                    let span = f1 - f0
+                    let t = if span <= 0.0f32 { 0.0f32 } else { (frame - f0) / span }
+                    let q0 = Quat.from_xyzw(keys[idx].1)
+                    let q1 = Quat.from_xyzw(keys[idx + 1u64].1)
+                    q = q0.slerp(q1, t).normalize()
+                    let l0: [f32; 3] = match keys[idx].2 { .Some(l) => l, .None => b.pose_loc }
+                    let l1: [f32; 3] = match keys[idx + 1u64].2 { .Some(l) => l, .None => b.pose_loc }
+                    loc = [
+                        l0[0u64] + (l1[0u64] - l0[0u64]) * t,
+                        l0[1u64] + (l1[1u64] - l0[1u64]) * t,
+                        l0[2u64] + (l1[2u64] - l0[2u64]) * t,
+                    ]
+                    break
+                }
+                idx += 1u64
+            }
+        }
+    }
+    if !b.layer_keys.is_empty() {
+        let layer_names = Vec.new<str>()
+        for li in 0u64..b.layer_keys.len() {
+            let ln = b.layer_keys[li].layer_name.clone()
+            let seen = for ei in 0u64..layer_names.len() {
+                if layer_names[ei] == ln { break true }
+            } else { false }
+            if !seen { layer_names.push(ln.clone()) }
+        }
+        for lni in 0u64..layer_names.len() {
+            let lname = layer_names[lni].clone()
+            let lkeys = Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>()
+            let blend: u32 = 0u32
+            for li in 0u64..b.layer_keys.len() {
+                if b.layer_keys[li].layer_name == lname {
+                    if lkeys.is_empty() { blend = b.layer_keys[li].blend_mode }
+                    lkeys.push((b.layer_keys[li].frame, b.layer_keys[li].quat, b.layer_keys[li].loc))
+                }
+            }
+            if armature_sample_key_list(lkeys.view_of(), frame, loc) is .Some(sample) {
+                let combine = blend == 1u32 || blend == 4u32
+                if combine {
+                    q = q.mul(sample.0).normalize()
+                    if sample.1 is .Some(dl) {
+                        loc = [loc[0u64] + dl[0u64], loc[1u64] + dl[1u64], loc[2u64] + dl[2u64]]
+                    }
+                } else {
+                    q = sample.0
+                    if sample.1 is .Some(dl) {
+                        loc = dl
+                    }
+                }
+            }
+        }
+    }
+    (q, loc, scale)
+}
+
+priv fn armature_sample_key_list(
+    keys: [(u32, [f32; 4], Option<[f32; 3]>)],
+    frame: f32,
+    fallback_loc: [f32; 3],
+) -> Option<(Quat, Option<[f32; 3]>)> {
+    if keys.is_empty() { return .None }
+    let first_key = keys[0u64]
+    if frame <= first_key.0.to_f32() {
+        let loc: Option<[f32; 3]> = match first_key.2 {
+            .Some(l) => .Some(l),
+            .None => .None,
+        }
+        return .Some((Quat.from_xyzw(first_key.1).normalize(), loc))
+    }
+    let last = keys[keys.len() - 1u64]
+    if frame >= last.0.to_f32() {
+        let loc: Option<[f32; 3]> = match last.2 {
+            .Some(l) => .Some(l),
+            .None => .None,
+        }
+        return .Some((Quat.from_xyzw(last.1).normalize(), loc))
+    }
+    let idx: u64 = 0u64
+    while idx + 1u64 < keys.len() {
+        let f0 = keys[idx].0.to_f32()
+        let f1 = keys[idx + 1u64].0.to_f32()
+        if frame >= f0 && frame <= f1 {
+            let span = f1 - f0
+            let t = if span <= 0.0f32 { 0.0f32 } else { (frame - f0) / span }
+            let q0 = Quat.from_xyzw(keys[idx].1)
+            let q1 = Quat.from_xyzw(keys[idx + 1u64].1)
+            let q = q0.slerp(q1, t).normalize()
+            let no_loc = keys[idx].2.is_none() && keys[idx + 1u64].2.is_none()
+            let loc: Option<[f32; 3]> = if no_loc {
+                .None
+            } else {
+                let l0: [f32; 3] = match keys[idx].2 {
+                    .Some(l) => l,
+                    .None => fallback_loc,
+                }
+                let l1: [f32; 3] = match keys[idx + 1u64].2 {
+                    .Some(l) => l,
+                    .None => fallback_loc,
+                }
+                .Some([
+                    l0[0u64] + (l1[0u64] - l0[0u64]) * t,
+                    l0[1u64] + (l1[1u64] - l0[1u64]) * t,
+                    l0[2u64] + (l1[2u64] - l0[2u64]) * t,
+                ])
+            }
+            return .Some((q, loc))
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+priv fn armature_upsert_layer_key(
+    keys: Vec<BoneLayerKey>,
+    layer_name: str,
+    blend_mode: u32,
+    frame: u32,
+    q: [f32; 4],
+    loc: Option<[f32; 3]>,
+) -> Vec<BoneLayerKey> {
+    let out = keys.clone()
+    let found: u64 = for i in 0u64..out.len() {
+        if out[i].layer_name == layer_name && out[i].frame == frame { break i }
+    } else { out.len() }
+    if found < out.len() {
+        let old_loc = out[found].loc
+        let chosen: Option<[f32; 3]> = match loc {
+            .Some(l) => .Some(l),
+            .None => old_loc,
+        }
+        out[found] = BoneLayerKey {
+            layer_name: layer_name.clone(),
+            blend_mode: blend_mode,
+            frame: frame,
+            quat: q,
+            loc: chosen,
+        }
+    } else {
+        out.push(BoneLayerKey {
+            layer_name: layer_name.clone(),
+            blend_mode: blend_mode,
+            frame: frame,
+            quat: q,
+            loc: loc,
+        })
+    }
+    out
+}
+
+priv fn armature_upsert_key(
+    keys: Vec<(u32, [f32; 4], Option<[f32; 3]>)>,
+    frame: u32,
+    q: [f32; 4],
+    loc: Option<[f32; 3]>,
+) -> Vec<(u32, [f32; 4], Option<[f32; 3]>)> {
+    let out = keys.clone()
+    let found: u64 = for i in 0u64..out.len() {
+        if out[i].0 == frame { break i }
+    } else { out.len() }
+    if found < out.len() {
+        let old_loc = out[found].2
+        let chosen: Option<[f32; 3]> = match loc {
+            .Some(l) => .Some(l),
+            .None => old_loc,
+        }
+        out[found] = (frame, q, chosen)
+    } else {
+        out.push((frame, q, loc))
+    }
+    out.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn armature_rest_matrix(b: BoneData) -> Mat4 {
+    let head = Vec3.from_arr(b.head)
+    let tail = Vec3.from_arr(b.tail)
+    let d = tail.sub(head)
+    let y = if d.len_sq() > 1e-24f32 { d.normalize_or(Vec3.unit_y()) } else { Vec3.unit_y() }
+    let base = Quat.from_rotation_arc(Vec3.unit_y(), y)
+    let roll_q = Quat.from_axis_angle(Vec3.unit_y(), b.roll)
+    let rot = base.mul(roll_q).normalize()
+    Mat4.from_tqs(b.head, rot, [1.0f32, 1.0f32, 1.0f32])
+}
+
+priv fn armature_matrix_rotation(m: Mat4) -> Quat {
+    let xr = Vec3.new(m.m[0u64], m.m[1u64], m.m[2u64])
+    let yr = Vec3.new(m.m[4u64], m.m[5u64], m.m[6u64])
+    let zr = Vec3.new(m.m[8u64], m.m[9u64], m.m[10u64])
+    let x = if xr.len_sq() > 1e-12f32 { xr.normalize_or(Vec3.unit_x()) } else { Vec3.unit_x() }
+    let y = if yr.len_sq() > 1e-12f32 { yr.normalize_or(Vec3.unit_y()) } else { Vec3.unit_y() }
+    let z = if zr.len_sq() > 1e-12f32 { zr.normalize_or(Vec3.unit_z()) } else { Vec3.unit_z() }
+    let mm = Mat4.from_cols(
+        [x.x, x.y, x.z, 0.0f32],
+        [y.x, y.y, y.z, 0.0f32],
+        [z.x, z.y, z.z, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    mm.to_quat().normalize()
+}
+
+priv fn armature_normalize_or_zero(v: Vec3) -> Vec3 {
+    match v.try_normalize() {
+        .Some(x) => x,
+        .None => Vec3.zero(),
+    }
+}
+
+priv fn armature_quat_inverse(q: Quat) -> Quat {
+    let n = q.normalize()
+    n.conjugate()
+}
+
+priv fn armature_perpendicular(v: Vec3, axis: Vec3, fallback: Vec3) -> Vec3 {
+    let project = v.sub(axis.scale(v.dot(axis)))
+    if project.len_sq() > 1e-10f32 { return project.normalize_or(Vec3.zero()) }
+    let alt = fallback.sub(axis.scale(fallback.dot(axis)))
+    if alt.len_sq() > 1e-10f32 { return alt.normalize_or(Vec3.zero()) }
+    let seed = if std.f32.abs(axis.x) < 0.9f32 { Vec3.unit_x() } else { Vec3.unit_y() }
+    let side = axis.cross(seed)
+    if side.len_sq() > 1e-10f32 { side.normalize_or(Vec3.zero()) } else { Vec3.unit_z() }
+}
+
+priv fn armature_eval_matrices_ov(
+    arm: ArmatureData,
+    frame: f32,
+    overrides: Vec<Option<Quat>>,
+) -> Vec<Mat4> {
+    let n = arm.bones.len()
+    let rests = Vec.with_capacity<Mat4>(n)
+    let invs = Vec.with_capacity<Mat4>(n)
+    for i in 0u64..n {
+        let r = armature_rest_matrix(arm.bones[i].clone())
+        rests.push(r)
+        let inv = match r.inverse_affine() {
+            .Some(m) => m,
+            .None => Mat4.identity(),
+        }
+        invs.push(inv)
+    }
+    let order = armature_bone_order(arm.bones.view_of())
+    let mats = Vec.filled<Mat4>(n, Mat4.identity())
+    let done = Vec.filled<bool>(n, false)
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        let b = arm.bones[idx].clone()
+        let sample = armature_bone_sample(b, frame)
+        let q0 = sample.0
+        let loc = sample.1
+        let sc = sample.2
+        let q = if idx < overrides.len() {
+            match overrides[idx] {
+                .Some(oq) => oq,
+                .None => q0,
+            }
+        } else { q0 }
+        let basis = Mat4.from_tqs(loc, q, sc)
+        let parent_i = b.parent
+        if parent_i >= 0i32 {
+            let pidx = parent_i.to_u64()
+            if pidx < n && done[pidx] {
+                let local_rest = invs[pidx].mul(rests[idx])
+                mats[idx] = mats[pidx].mul(local_rest).mul(basis)
+                done[idx] = true
+                continue
+            }
+        }
+        mats[idx] = rests[idx].mul(basis)
+        done[idx] = true
+    }
+    mats
+}
+
+priv fn armature_eval_matrices(arm: ArmatureData, frame: f32) -> Vec<Mat4> {
+    armature_eval_matrices_ov(arm, frame, Vec.new<Option<Quat>>())
+}
+
+priv fn armature_build_meta(bones: [BoneData]) -> Vec<armature_ik_meta> {
+    let n = bones.len()
+    let out = Vec.with_capacity<armature_ik_meta>(n)
+    for i in 0u64..n {
+        let b = bones[i].clone()
+        let parent: Option<u64> = if b.parent >= 0i32 {
+            let p = b.parent.to_u64()
+            if p < n { .Some(p) } else { .None }
+        } else { .None }
+        let d = Vec3.from_arr(b.tail).sub(Vec3.from_arr(b.head))
+        let l = d.length()
+        let length = if std.f32.is_finite(l) && l > 1e-6f32 { l } else { 0.0f32 }
+        let rest = armature_matrix_rotation(armature_rest_matrix(b))
+        out.push(armature_ik_meta { parent: parent, length: length, rest: rest })
+    }
+    out
+}
+
+priv fn armature_solve_chain(
+    meta: [armature_ik_meta],
+    matrices: [Mat4],
+    end_idx: u64,
+    chain_len: u32,
+    target: Vec3,
+    pole: Option<Vec3>,
+    pole_angle: f32,
+    iterations: u32,
+) -> Vec<(u64, Quat)> {
+    let chain_raw = Vec.new<u64>()
+    let current = end_idx
+    let limit: u32 = if chain_len < 1u32 { 1u32 } else { chain_len }
+    let step: u32 = 0u32
+    while step < limit {
+        step += 1u32
+        if current >= matrices.len() { break }
+        let seen = for c in 0u64..chain_raw.len() {
+            if chain_raw[c] == current { break true }
+        } else { false }
+        if seen { break }
+        chain_raw.push(current)
+        if current >= meta.len() { break }
+        let info = meta[current]
+        match info.parent {
+            .Some(parent) => { current = parent },
+            .None => { break },
+        }
+    }
+    if chain_raw.is_empty() { return Vec.new<(u64, Quat)>() }
+    let n = chain_raw.len()
+    let chain = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        chain.push(chain_raw[n - 1u64 - i])
+    }
+    let points = Vec.with_capacity<Vec3>(n + 1u64)
+    for i in 0u64..n {
+        let m = matrices[chain[i]]
+        points.push(Vec3.new(m.m[12u64], m.m[13u64], m.m[14u64]))
+    }
+    let end_info = meta[chain[n - 1u64]]
+    let end_len = if end_info.length > 0.0f32 { end_info.length } else { 1e-4f32 }
+    let end_matrix = matrices[chain[n - 1u64]]
+    points.push(end_matrix.transform_point(Vec3.new(0.0f32, end_len, 0.0f32)))
+    let lengths = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let l = points[i + 1u64].sub(points[i]).length()
+        if std.f32.is_finite(l) && l > 1e-6f32 {
+            lengths.push(l)
+        } else if i + 1u64 == n {
+            lengths.push(end_len)
+        } else {
+            lengths.push(1e-4f32)
+        }
+    }
+    let root_position = points[0]
+    if n == 1u64 {
+        let dir_raw = armature_normalize_or_zero(target.sub(root_position))
+        let direction = if dir_raw.len_sq() > 1e-8f32 {
+            dir_raw
+        } else {
+            let fb = armature_matrix_rotation(matrices[chain[0]]).rotate(Vec3.unit_y())
+            if fb.len_sq() > 1e-8f32 { fb.normalize_or(Vec3.unit_y()) } else { Vec3.unit_y() }
+        }
+        points[1u64] = root_position.add(direction.scale(lengths[0]))
+    } else if n == 2u64 {
+        let a = lengths[0]
+        let b = lengths[1]
+        let delta = target.sub(points[0])
+        let raw = delta.length()
+        let axis = if raw > 1e-6f32 {
+            delta.normalize_or(Vec3.unit_y())
+        } else {
+            let fb = armature_normalize_or_zero(points[1u64].sub(points[0]))
+            if fb.len_sq() > 1e-8f32 { fb } else { Vec3.unit_y() }
+        }
+        let soft = 0.01f32
+        let full = (a + b) * (1.0f32 - std.f32.min(0.0005f32, 0.25f32 * soft))
+        let knee = full * (1.0f32 - soft)
+        let ease = full - knee
+        let reach = if raw > knee && ease > 1e-6f32 {
+            knee + ease * (1.0f32 - std.f32.exp(-(raw - knee) / ease))
+        } else {
+            std.f32.max(raw, std.f32.abs(a - b) + 0.01f32)
+        }
+        let fallback_axis = if std.f32.abs(axis.x) < 0.9f32 { Vec3.unit_x() } else { Vec3.unit_y() }
+        let fallback_vec = points[1u64].sub(points[0])
+        let rotated_pole: Option<Vec3> = match pole {
+            .Some(pole_point) => {
+                let rel = pole_point.sub(points[0])
+                let spin = Quat.from_axis_angle(axis, pole_angle)
+                .Some(points[0].add(spin.rotate(rel)))
+            },
+            .None => .None,
+        }
+        let side = match rotated_pole {
+            .Some(pole_point) => {
+                let inner = armature_perpendicular(fallback_vec, axis, fallback_axis)
+                armature_perpendicular(pole_point.sub(points[0]), axis, inner)
+            },
+            .None => armature_perpendicular(fallback_vec, axis, fallback_axis),
+        }
+        let cos_a = std.f32.clamp((a * a + reach * reach - b * b) / (2.0f32 * a * reach), -1.0f32, 1.0f32)
+        let sin_a = std.f32.sqrt(std.f32.max(1.0f32 - cos_a * cos_a, 0.0f32))
+        let up = axis.scale(cos_a).add(side.scale(sin_a))
+        let mid_vector = up.scale(a)
+        let lower_vector = axis.scale(reach).sub(mid_vector)
+        let lower = if lower_vector.len_sq() > 1e-10f32 { lower_vector.normalize_or(axis) } else { axis }
+        points[1u64] = points[0].add(mid_vector)
+        points[2u64] = points[1u64].add(lower.scale(b))
+    } else {
+        let iters: u64 = if iterations < 1u32 { 1u64 } else { iterations.to_u64() }
+        let solved = points.clone()
+        let it: u64 = 0u64
+        while it < iters {
+            it += 1u64
+            solved[n] = target
+            for rr in 0u64..n {
+                let i = n - 1u64 - rr
+                let d = solved[i].sub(solved[i + 1u64])
+                let dir = if d.len_sq() > 1e-12f32 { d.normalize_or(Vec3.unit_y()) } else { Vec3.unit_y() }
+                solved[i] = solved[i + 1u64].add(dir.scale(lengths[i]))
+            }
+            solved[0] = root_position
+            for i in 0u64..n {
+                let d = solved[i + 1u64].sub(solved[i])
+                let dir = if d.len_sq() > 1e-12f32 { d.normalize_or(Vec3.unit_y()) } else { Vec3.unit_y() }
+                solved[i + 1u64] = solved[i].add(dir.scale(lengths[i]))
+            }
+            match pole {
+                .Some(pole_point) => {
+                    let axis = armature_normalize_or_zero(solved[n].sub(solved[0]))
+                    if axis.len_sq() > 0.5f32 {
+                        let seed = if std.f32.abs(axis.x) < 0.9f32 { Vec3.unit_x() } else { Vec3.unit_y() }
+                        let fallback = armature_perpendicular(Vec3.unit_y(), axis, seed)
+                        let cur = armature_perpendicular(solved[1u64].sub(solved[0]), axis, fallback)
+                        let spin = Quat.from_axis_angle(axis, pole_angle)
+                        let spun = solved[0].add(spin.rotate(pole_point.sub(solved[0])))
+                        let want = armature_perpendicular(spun.sub(solved[0]), axis, cur)
+                        let turn = Quat.from_rotation_arc(cur, want)
+                        let origin = solved[0]
+                        for k in 1u64..n {
+                            let d = solved[k].sub(origin)
+                            solved[k] = origin.add(turn.rotate(d))
+                        }
+                    }
+                },
+                .None => {},
+            }
+            let err = solved[n].sub(target).length()
+            if err < 1e-5f32 {
+                let max_joint: f32 = 0.0f32
+                for i in 0u64..=n {
+                    let d = solved[i].sub(points[i]).length()
+                    if d > max_joint { max_joint = d }
+                }
+                if max_joint < 1e-5f32 { break }
+            }
+            for i in 0u64..=n { points[i] = solved[i] }
+        }
+        for i in 0u64..=n { points[i] = solved[i] }
+    }
+    let parent_final = Vec.new<Option<Quat>>()
+    for _ in 0u64..n { parent_final.push(.None) }
+    let out = Vec.with_capacity<(u64, Quat)>(n)
+    for i in 0u64..n {
+        let idx = chain[i]
+        let matrix = matrices[idx]
+        let rot_cur = armature_matrix_rotation(matrix)
+        let info = meta[idx]
+        let parent_old_rot: Option<Quat> = match info.parent {
+            .Some(pidx) => {
+                if pidx < matrices.len() { .Some(armature_matrix_rotation(matrices[pidx])) } else { .None }
+            },
+            .None => .None,
+        }
+        let parent_delta = if i == 0u64 {
+            Quat.identity()
+        } else {
+            let prev_idx = chain[i - 1u64]
+            let old = armature_matrix_rotation(matrices[prev_idx])
+            let newq = match parent_final[i - 1u64] {
+                .Some(x) => x,
+                .None => old,
+            }
+            newq.mul(armature_quat_inverse(old)).normalize()
+        }
+        let carried = parent_delta.mul(rot_cur).normalize()
+        let desired_raw = armature_normalize_or_zero(points[i + 1u64].sub(points[i]))
+        let desired = if desired_raw.len_sq() > 1e-8f32 {
+            desired_raw
+        } else {
+            armature_normalize_or_zero(carried.rotate(Vec3.unit_y()))
+        }
+        let cy_raw = armature_normalize_or_zero(carried.rotate(Vec3.unit_y()))
+        let current_y = if cy_raw.len_sq() > 1e-8f32 { cy_raw } else { Vec3.unit_y() }
+        let turn = Quat.from_rotation_arc(current_y, desired).normalize()
+        let rot_final = turn.mul(carried).normalize()
+        let rest_child = info.rest
+        let rotscale = match info.parent {
+            .Some(pidx) => {
+                let parent_rest = meta[pidx].rest
+                let offs = armature_quat_inverse(parent_rest).mul(rest_child).normalize()
+                let parent_new = if i > 0u64 {
+                    match parent_final[i - 1u64] {
+                        .Some(x) => x,
+                        .None => Quat.identity(),
+                    }
+                } else {
+                    match parent_old_rot {
+                        .Some(x) => x,
+                        .None => Quat.identity(),
+                    }
+                }
+                parent_new.mul(offs).normalize()
+            },
+            .None => rest_child,
+        }
+        let local = armature_quat_inverse(rotscale).mul(rot_final).normalize()
+        parent_final[i] = .Some(rot_final)
+        out.push((idx, local))
+    }
+    out
+}
+
+priv fn armature_require_armature(st: SceneState, object: u32) -> (u64, u64) fails { FfiError } {
+    let .Some(oi) = st.find_object_idx(object) else {
+        fail err_invalid("unknown object id $object")
+    }
+    if st.objects[oi].kind != BA_OBJ_ARMATURE {
+        fail err_invalid("object is not an armature")
+    }
+    let .Some(did) = st.objects[oi].data_id else {
+        fail err_invalid("object is not an armature")
+    }
+    let .Some(ai) = st.find_armature_idx(did) else {
+        fail err_invalid("object is not an armature")
+    }
+    (oi, ai)
+}
+
+priv fn armature_rig_of(st: SceneState, object_id: u32) -> Option<u64> {
+    let .Some(oi) = st.find_object_idx(object_id) else { return .None }
+    if st.objects[oi].kind == BA_OBJ_ARMATURE {
+        if st.objects[oi].data_id is .Some(did) {
+            if st.find_armature_idx(did) is .Some(ai) { return .Some(ai) }
+        }
+    }
+    let obj = st.objects[oi].clone()
+    for mi in 0u64..obj.modifiers.len() {
+        let m = obj.modifiers[mi].clone()
+        if m.kind == BA_MOD_ARMATURE || m.spec.kind == BA_MOD_ARMATURE {
+            let target_oi_opt: Option<u64> = if !m.target_name.is_empty() {
+                st.find_object_by_name(m.target_name)
+            } else if m.spec.target_id != std.u32.MAX && m.spec.target_id != 0u32 {
+                st.find_object_idx(m.spec.target_id)
+            } else {
+                .None
+            }
+            match target_oi_opt {
+                .Some(toi) => {
+                    if st.objects[toi].kind == BA_OBJ_ARMATURE {
+                        if st.objects[toi].data_id is .Some(did) {
+                            if st.find_armature_idx(did) is .Some(ai) { return .Some(ai) }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    .None
+}
+
+priv fn armature_specs_to_bones(specs: [armature_bone_spec], old_bones: [BoneData]) -> Vec<BoneData> {
+    let out = Vec.with_capacity<BoneData>(specs.len())
+    for i in 0u64..specs.len() {
+        let sp = specs[i].clone()
+        let bone = BoneData {
+            name: sp.name.clone(),
+            parent: sp.parent,
+            head: sp.head,
+            tail: sp.tail,
+            roll: sp.roll,
+            flags: 0u32,
+            pose_quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            pose_loc: [0.0f32, 0.0f32, 0.0f32],
+            pose_scale: [1.0f32, 1.0f32, 1.0f32],
+            keys: Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>(),
+            layer_keys: Vec.new<BoneLayerKey>(),
+        }
+        for j in 0u64..old_bones.len() {
+            if old_bones[j].name == sp.name {
+                bone.flags = old_bones[j].flags
+                bone.pose_quat = old_bones[j].pose_quat
+                bone.pose_loc = old_bones[j].pose_loc
+                bone.pose_scale = old_bones[j].pose_scale
+                bone.keys = old_bones[j].keys.clone()
+                bone.layer_keys = old_bones[j].layer_keys.clone()
+                break
+            }
+        }
+        out.push(bone)
+    }
+    out
+}
+
+priv fn armature_parse_bone_names(bytes: [u8], count: u64) -> Vec<str> fails { FfiError } {
+    if count == 0u64 { fail err_invalid("bone_count must be >= 1") }
+    let names = Vec.with_capacity<str>(count)
+    let total = bytes.len()
+    let start: u64 = 0u64
+    while names.len() < count {
+        let pos: Option<u64> = for i in start..total {
+            if bytes[i] == 0u8 { break .Some(i) }
+        } else { .None }
+        match pos {
+            .Some(p) => {
+                if p == start { fail err_invalid("empty bone name") }
+                let raw = bytes[start..p]
+                let name = match (try std.text.from_utf8_slice(raw)) {
+                    .Ok(s) => s,
+                    .Err(_) => fail err_invalid("non-UTF-8 bone name"),
+                }
+                names.push(name)
+                start = p + 1u64
+            },
+            .None => {
+                if start >= total {
+                    fail err_invalid("bone_names has fewer names than bone_count")
+                }
+                let raw = bytes[start..total]
+                let name = match (try std.text.from_utf8_slice(raw)) {
+                    .Ok(s) => s,
+                    .Err(_) => fail err_invalid("non-UTF-8 bone name"),
+                }
+                if name.is_empty() { fail err_invalid("empty bone name") }
+                names.push(name)
+                start = total
+                break
+            },
+        }
+    }
+    if start < total {
+        fail err_invalid("bone_names has more names than bone_count")
+    }
+    names
+}
+
+priv fn armature_bones_inner(st: SceneState, object: u32) -> Vec<str> fails { FfiError } {
+    let (_oi, ai) = armature_require_armature(st, object)?
+    let arm = st.armatures[ai].clone()
+    armature_bone_names(arm.bones.view_of())
+}
+
+priv fn armature_bone_matrix_inner(st: SceneState, object: u32, bone: str, frame: f32) -> [f32; 12] fails { FfiError } {
+    let (oi, ai) = armature_require_armature(st, object)?
+    let arm = st.armatures[ai].clone()
+    let names = armature_bone_names(arm.bones.view_of())
+    let .Some(bi) = armature_find_bone(arm.bones.view_of(), bone) else {
+        fail armature_missing_bone(names.view_of(), bone)
+    }
+    let mats = armature_eval_matrices(arm, frame)
+    let obj_world = st.world_matrix(st.objects[oi].id)?
+    let world = obj_world.mul(mats[bi])
+    world.to_affine_3x4()
+}
+
+priv fn armature_put_inner(mut st: SceneState, object: u32, specs: [armature_bone_spec]) -> () fails { FfiError } {
+    let .Some(oi) = st.find_object_idx(object) else {
+        fail err_invalid("unknown object id $object")
+    }
+    let kind = st.objects[oi].kind
+    if kind == BA_OBJ_ARMATURE {
+        let .Some(did) = st.objects[oi].data_id else {
+            fail err_invalid("object is not an armature")
+        }
+        let .Some(ai) = st.find_armature_idx(did) else {
+            fail err_invalid("object is not an armature")
+        }
+        let old = st.armatures[ai].clone()
+        let bones = armature_specs_to_bones(specs, old.bones.view_of())
+        let next = ArmatureData { id: old.id, name: old.name.clone(), bones: bones, ik: old.ik.clone() }
+        st.armatures[ai] = next
+        st.edited = true
+        return
+    }
+    if kind == BA_OBJ_EMPTY {
+        let new_id = st.alloc_id()?
+        let empty_old = Vec.new<BoneData>()
+        let bones = armature_specs_to_bones(specs, empty_old.view_of())
+        let arm = ArmatureData {
+            id: new_id,
+            name: st.objects[oi].name.clone(),
+            bones: bones,
+            ik: Vec.new<IkConstraint>(),
+        }
+        st.armatures.push(arm)
+        let obj = st.objects[oi].clone()
+        obj.kind = BA_OBJ_ARMATURE
+        obj.data_id = .Some(new_id)
+        st.objects[oi] = obj
+        st.edited = true
+        return
+    }
+    fail err_invalid("expected an Empty or armature object")
+}
+
+priv fn armature_key_bones_inner(
+    mut st: SceneState,
+    object: u32,
+    layer: str,
+    mode: u32,
+    frame_vals: [f32],
+    names: [str],
+    quat_vals: [f32],
+    locations: Vec<f32>,
+) -> () fails { FfiError } {
+    let (_oi, ai) = armature_require_armature(st, object)?
+    let arm = st.armatures[ai].clone()
+    let available = armature_bone_names(arm.bones.view_of())
+    for ni in 0u64..names.len() {
+        if armature_find_bone(arm.bones.view_of(), names[ni]).is_none() {
+            fail armature_missing_bone(available.view_of(), names[ni])
+        }
+    }
+    let has_loc = !locations.is_empty()
+    let frame_count = frame_vals.len()
+    let bone_count = names.len()
+    let next_bones = arm.bones.clone()
+    for bi_name in 0u64..bone_count {
+        let name = names[bi_name]
+        let .Some(bi) = armature_find_bone(next_bones.view_of(), name) else {
+            continue
+        }
+        let bone = next_bones[bi].clone()
+        let keys = bone.keys.clone()
+        let layer_keys = bone.layer_keys.clone()
+        for fi in 0u64..frame_count {
+            let key_frame = armature_frame_u32(frame_vals[fi])
+            let qbase = ((fi * bone_count) + bi_name) * 4u64
+            let raw = Quat.from_xyzw([quat_vals[qbase], quat_vals[qbase + 1u64], quat_vals[qbase + 2u64], quat_vals[qbase + 3u64]])
+            let q = if raw.dot(raw) > 1e-12f32 { raw.normalize() } else { Quat.identity() }
+            let loc: Option<[f32; 3]> = if has_loc {
+                let lbase = ((fi * bone_count) + bi_name) * 3u64
+                .Some([locations[lbase], locations[lbase + 1u64], locations[lbase + 2u64]])
+            } else {
+                .None
+            }
+            if layer.is_empty() {
+                keys = armature_upsert_key(keys, key_frame, [q.x, q.y, q.z, q.w], loc)
+            } else {
+                layer_keys = armature_upsert_layer_key(layer_keys, layer, mode, key_frame, [q.x, q.y, q.z, q.w], loc)
+            }
+        }
+        bone.keys = keys
+        bone.layer_keys = layer_keys
+        next_bones[bi] = bone
+    }
+    let next_arm = ArmatureData { id: arm.id, name: arm.name.clone(), bones: next_bones, ik: arm.ik.clone() }
+    st.armatures[ai] = next_arm
+    st.edited = true
+}
+
+priv fn armature_add_ik_inner(
+    mut st: SceneState,
+    object: u32,
+    bone: str,
+    target: u32,
+    subtarget: str,
+    pole_target: u32,
+    pole_subtarget: str,
+    pole_angle: f32,
+    chain_len: u32,
+    iterations: u32,
+) -> () fails { FfiError } {
+    let (_oi, ai) = armature_require_armature(st, object)?
+    let arm = st.armatures[ai].clone()
+    let names = armature_bone_names(arm.bones.view_of())
+    if armature_find_bone(arm.bones.view_of(), bone).is_none() {
+        fail armature_missing_bone(names.view_of(), bone)
+    }
+    if st.find_object_idx(target).is_none() {
+        fail err_invalid("IK target object is not in this scene")
+    }
+    if !subtarget.is_empty() {
+        let (_toi, tai) = armature_require_armature(st, target)?
+        let tarm = st.armatures[tai].clone()
+        let tnames = armature_bone_names(tarm.bones.view_of())
+        if armature_find_bone(tarm.bones.view_of(), subtarget).is_none() {
+            fail armature_missing_bone(tnames.view_of(), subtarget)
+        }
+    }
+    let pole_opt: Option<u32> = if pole_target == 0u32 {
+        .None
+    } else {
+        if st.find_object_idx(pole_target).is_none() {
+            fail err_invalid("IK pole target object is not in this scene")
+        }
+        if !pole_subtarget.is_empty() {
+            let (_poi, pai) = armature_require_armature(st, pole_target)?
+            let parm = st.armatures[pai].clone()
+            let pnames = armature_bone_names(parm.bones.view_of())
+            if armature_find_bone(parm.bones.view_of(), pole_subtarget).is_none() {
+                fail armature_missing_bone(pnames.view_of(), pole_subtarget)
+            }
+        }
+        .Some(pole_target)
+    }
+    let next_ik = arm.ik.clone()
+    next_ik.push(IkConstraint {
+        bone: bone.clone(),
+        target_obj: target,
+        target_bone: subtarget.clone(),
+        pole_obj: pole_opt,
+        pole_bone: pole_subtarget.clone(),
+        pole_angle: pole_angle,
+        chain_len: chain_len,
+        iterations: iterations,
+        influence: 1.0f32,
+    })
+    let next_arm = ArmatureData { id: arm.id, name: arm.name.clone(), bones: arm.bones.clone(), ik: next_ik }
+    st.armatures[ai] = next_arm
+    st.edited = true
+}
+
+priv fn armature_set_bone_pose_inner(
+    mut st: SceneState,
+    object_id: u32,
+    bone: str,
+    frame: u32,
+    q: [f32; 4],
+    loc: Option<[f32; 3]>,
+) -> () fails { FfiError } {
+    let .Some(ai) = armature_rig_of(st, object_id) else {
+        if st.find_object_idx(object_id).is_none() {
+            fail err_invalid("unknown object id $object_id")
+        }
+        fail err_invalid("expected an armature object")
+    }
+    let arm = st.armatures[ai].clone()
+    let .Some(bi) = armature_find_bone(arm.bones.view_of(), bone) else {
+        fail err_invalid("the rig has no bone '$bone'")
+    }
+    let bone_data = arm.bones[bi].clone()
+    bone_data.keys = armature_upsert_key(bone_data.keys, frame, q, loc)
+    bone_data.pose_quat = q
+    match loc {
+        .Some(l) => { bone_data.pose_loc = l },
+        .None => {},
+    }
+    let next_bones = arm.bones.clone()
+    next_bones[bi] = bone_data
+    let next_arm = ArmatureData { id: arm.id, name: arm.name.clone(), bones: next_bones, ik: arm.ik.clone() }
+    st.armatures[ai] = next_arm
+    st.edited = true
+}
+
+priv fn armature_solve_fullbody_inner(
+    mut st: SceneState,
+    object_id: u32,
+    frame: u32,
+    end_bone: str,
+    chain_len: u32,
+    target_world: Vec3,
+    pole_world: Option<Vec3>,
+    iterations: u32,
+) -> () fails { FfiError } {
+    let (oi, ai) = armature_require_armature(st, object_id)?
+    let arm = st.armatures[ai].clone()
+    let names = armature_bone_names(arm.bones.view_of())
+    let .Some(end_idx) = armature_find_bone(arm.bones.view_of(), end_bone) else {
+        fail armature_missing_bone(names.view_of(), end_bone)
+    }
+    let mats = armature_eval_matrices(arm, frame.to_f32())
+    let world = st.world_matrix(st.objects[oi].id)?
+    let .Some(inv) = world.inverse_affine() else {
+        fail err_invalid("armature world matrix is not invertible")
+    }
+    let target = inv.transform_point(target_world)
+    let pole: Option<Vec3> = match pole_world {
+        .Some(p) => .Some(inv.transform_point(p)),
+        .None => .None,
+    }
+    let meta = armature_build_meta(arm.bones.view_of())
+    let solved = armature_solve_chain(meta.view_of(), mats.view_of(), end_idx, chain_len, target, pole, 0.0f32, iterations)
+    let next_bones = arm.bones.clone()
+    for si in 0u64..solved.len() {
+        let pair = solved[si]
+        let bi = pair.0
+        let q = pair.1
+        let bone = next_bones[bi].clone()
+        let qarr = [q.x, q.y, q.z, q.w]
+        bone.keys = armature_upsert_key(bone.keys, frame, qarr, .None)
+        bone.pose_quat = qarr
+        next_bones[bi] = bone
+    }
+    let next_arm = ArmatureData { id: arm.id, name: arm.name.clone(), bones: next_bones, ik: arm.ik.clone() }
+    st.armatures[ai] = next_arm
+    st.edited = true
+}
+
+// Backend hook: evaluate an armature's bones at `frame`, armature-space
+// column-major 4x4 matrices in the armature's bone order.
+pub fn eval_armature_local(scene: SceneState, armature: str, frame: f32) -> Vec<(str, [f32; 16])> fails { FfiError } {
+    if !std.f32.is_finite(frame) { fail err_invalid("frame must be finite") }
+    let .Some(aoi) = scene.find_object_by_name(armature) else {
+        fail err_engine("missing armature object '$armature'")
+    }
+    if scene.objects[aoi].kind != BA_OBJ_ARMATURE {
+        fail err_engine("object '$armature' is not an armature")
+    }
+    let .Some(did) = scene.objects[aoi].data_id else {
+        fail err_engine("armature object '$armature' has no armature data")
+    }
+    let .Some(ai) = scene.find_armature_idx(did) else {
+        fail err_engine("missing armature data for '$armature'")
+    }
+    let arm = scene.armatures[ai].clone()
+    let arm_obj_id = scene.objects[aoi].id
+    let n = arm.bones.len()
+    let meta = armature_build_meta(arm.bones.view_of())
+    let overrides = Vec.new<Option<Quat>>()
+    for _ in 0u64..n { overrides.push(.None) }
+    let mats = armature_eval_matrices_ov(arm, frame, overrides)
+    if !arm.ik.is_empty() {
+        let arm_world = scene.world_matrix(arm_obj_id)?
+        let .Some(inv) = arm_world.inverse_affine() else {
+            fail err_invalid("armature world matrix is not invertible")
+        }
+        for ci in 0u64..arm.ik.len() {
+            let c = arm.ik[ci].clone()
+            let .Some(end_idx) = armature_find_bone(arm.bones.view_of(), c.bone) else {
+                continue
+            }
+            let .Some(toi) = scene.find_object_idx(c.target_obj) else { continue }
+            let target_obj_world = scene.world_matrix(scene.objects[toi].id)?
+            let tw = target_obj_world
+            if !c.target_bone.is_empty() {
+                let .Some(tai) = armature_rig_of(scene, c.target_obj) else { continue }
+                let tarm = scene.armatures[tai].clone()
+                let .Some(tbi) = armature_find_bone(tarm.bones.view_of(), c.target_bone) else {
+                    continue
+                }
+                let tmat = armature_eval_matrices(tarm, frame)
+                tw = target_obj_world.mul(tmat[tbi])
+            }
+            let target_local = inv.transform_point(Vec3.new(tw.m[12u64], tw.m[13u64], tw.m[14u64]))
+            let pole_local: Option<Vec3> = match c.pole_obj {
+                .Some(pid) => {
+                    match scene.find_object_idx(pid) {
+                        .Some(poi) => {
+                            let pw0 = scene.world_matrix(scene.objects[poi].id)?
+                            let pw = pw0
+                            if !c.pole_bone.is_empty() {
+                                if armature_rig_of(scene, pid) is .Some(pai) {
+                                    let parm = scene.armatures[pai].clone()
+                                    if armature_find_bone(parm.bones.view_of(), c.pole_bone) is .Some(pbi) {
+                                        let pmat = armature_eval_matrices(parm, frame)
+                                        pw = pw0.mul(pmat[pbi])
+                                    }
+                                }
+                            }
+                            .Some(inv.transform_point(Vec3.new(pw.m[12u64], pw.m[13u64], pw.m[14u64])))
+                        },
+                        .None => .None,
+                    }
+                },
+                .None => .None,
+            }
+            let solved = armature_solve_chain(meta.view_of(), mats.view_of(), end_idx, c.chain_len, target_local, pole_local, c.pole_angle, c.iterations)
+            let influence = std.f32.clamp(c.influence, 0.0f32, 1.0f32)
+            for si in 0u64..solved.len() {
+                let pair = solved[si]
+                let bi = pair.0
+                let sq = pair.1
+                let base_q = match overrides[bi] {
+                    .Some(oq) => oq,
+                    .None => {
+                        let sample = armature_bone_sample(arm.bones[bi].clone(), frame)
+                        sample.0
+                    },
+                }
+                let final_q = if influence < 1.0f32 { base_q.slerp(sq, influence).normalize() } else { sq }
+                overrides[bi] = .Some(final_q)
+            }
+            mats = armature_eval_matrices_ov(arm, frame, overrides)
+        }
+    }
+    let out = Vec.with_capacity<(str, [f32; 16])>(n)
+    for i in 0u64..n {
+        let m = mats[i]
+        out.push((arm.bones[i].name.clone(), m.m))
+    }
+    out
+}
+
+// ---- motion.rs helpers ----
+
+priv fn armature_clamp_time(t: f32) -> f32 {
+    if !std.f32.is_finite(t) { return 4294967295.0f32 }
+    if t < 0.0f32 { return 0.0f32 }
+    if t > 4294967295.0f32 { return 4294967295.0f32 }
+    t
+}
+
+pub fn motion_interval(frame: f32, shutter: f32, open: f32, close: f32) -> [f32; 3] fails { FfiError } {
+    if !std.f32.is_finite(frame) { fail err_invalid("frame must be finite") }
+    if !std.f32.is_finite(shutter)
+        || !std.f32.is_finite(open)
+        || !std.f32.is_finite(close)
+        || shutter < 0.0f32
+        || open > 0.0f32
+        || close < 0.0f32
+        || (open != 0.0f32 && close != 0.0f32 && open != -close)
+        || !std.f32.is_finite(close - open)
+    {
+        fail err_invalid("shutter must be centered, leading or trailing")
+    }
+    let start = if open == close { -shutter / 2.0f32 } else { open }
+    let stop = if open == close { shutter / 2.0f32 } else { close }
+    let mid = start + (stop - start) * 0.5f32
+    [armature_clamp_time(frame + start), armature_clamp_time(frame + mid), armature_clamp_time(frame + stop)]
+}
+
+pub fn motion_interpolate_transform(a: Transform, b: Transform, t: f32) -> Transform {
+    if a.location[0u64] == b.location[0u64]
+        && a.location[1u64] == b.location[1u64]
+        && a.location[2u64] == b.location[2u64]
+        && a.scale[0u64] == b.scale[0u64]
+        && a.scale[1u64] == b.scale[1u64]
+        && a.scale[2u64] == b.scale[2u64]
+        && a.rotation[0u64] == b.rotation[0u64]
+        && a.rotation[1u64] == b.rotation[1u64]
+        && a.rotation[2u64] == b.rotation[2u64]
+    {
+        return a
+    }
+    let loc = Vec3.from_arr(a.location).lerp(Vec3.from_arr(b.location), t).to_arr()
+    let scale = Vec3.from_arr(a.scale).lerp(Vec3.from_arr(b.scale), t).to_arr()
+    let qa = Quat.from_euler_xyz(a.rotation[0u64], a.rotation[1u64], a.rotation[2u64])
+    let qb = Quat.from_euler_xyz(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64])
+    let rot = qa.slerp(qb, t).to_euler_xyz()
+    Transform { location: loc, rotation: rot, scale: scale }
+}
+
+// ---- C ABI exports ----
+
+pub fn impl_ba_armature_bones(
+    scene: u64,
+    object: u32,
+    out_ptr: u64,
+    out_cap: u64,
+    out_len: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_len, 8u64)?
+    require_engine_scene(scene, "ba_armature_bones")?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_bones_inner(st, object)
+    scene_put(s_idx, s_bid, move st)
+    let names = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_nul_list_buf(names.view_of(), out_ptr, out_cap, out_len)?
+}
+
+pub fn impl_ba_armature_bone_matrix(
+    scene: u64,
+    object: u32,
+    bone: u64,
+    frame: f32,
+    out_mat3x4: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if !std.f32.is_finite(frame) { fail err_invalid("frame must be finite") }
+    let bone_name = read_text(bone)?
+    check_ptr(out_mat3x4, 4u64)?
+    require_engine_scene(scene, "ba_armature_bone_matrix")?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_bone_matrix_inner(st, object, bone_name, frame)
+    scene_put(s_idx, s_bid, move st)
+    let mat = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    for i in 0u64..12u64 {
+        raw_write_f32(out_mat3x4 + i * 4u64, mat[i])
+    }
+}
+
+pub fn impl_ba_object_parent_bone(
+    scene: u64,
+    object: u32,
+    target: u32,
+    bone: u64,
+) needs { FfiOs } fails { FfiError } {
+    let bone_name = read_text(bone)?
+    require_engine_scene(scene, "ba_object_parent_bone")?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_parent_bone_inner(mut st, object, target, bone_name)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn armature_parent_bone_inner(mut st: SceneState, object: u32, target: u32, bone: str) -> () fails { FfiError } {
+    if object == target {
+        fail err_invalid("an object cannot be its own parent")
+    }
+    let .Some(ci) = st.find_object_idx(object) else {
+        fail err_invalid("unknown object id $object")
+    }
+    let .Some(pi) = st.find_object_idx(target) else {
+        fail err_invalid("unknown object id $target")
+    }
+    let child_name = st.objects[ci].name.clone()
+    let parent_name = st.objects[pi].name.clone()
+    let (_poi, ai) = armature_require_armature(st, target)?
+    let arm = st.armatures[ai].clone()
+    let names = armature_bone_names(arm.bones.view_of())
+    if armature_find_bone(arm.bones.view_of(), bone).is_none() {
+        fail armature_missing_bone(names.view_of(), bone)
+    }
+    let seen = Vec.new<u32>()
+    let current: Option<u32> = .Some(target)
+    while current is .Some(node) {
+        if node == object {
+            fail err_invalid("parenting '$child_name' to '$parent_name' would create a cycle: '$parent_name' is a descendant of '$child_name'")
+        }
+        for i in 0u64..seen.len() {
+            if seen[i] == node {
+                fail err_invalid("existing parent chain has a cycle")
+            }
+        }
+        seen.push(node)
+        let .Some(ni) = st.find_object_idx(node) else { break }
+        match st.objects[ni].parent {
+            .Some(p) => { current = .Some(p) },
+            .None => { current = .None },
+        }
+    }
+    let child = st.objects[ci].clone()
+    child.parent = .Some(target)
+    child.parent_bone = .Some(bone.clone())
+    st.objects[ci] = child
+    st.edited = true
+}
+
+pub fn impl_ba_armature_put(
+    scene: u64,
+    object: u32,
+    bones: u64,
+    bone_count: u64,
+    names: u64,
+    names_len: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if bone_count == 0u64 { fail err_invalid("armature needs at least one bone") }
+    let defs = read_BaBoneDef_slice(bones, bone_count)?
+    let name_bytes = read_u8_slice(names, names_len)?
+    let specs = Vec.with_capacity<armature_bone_spec>(bone_count)
+    for index in 0u64..bone_count {
+        let def = defs[index]
+        let start = def.name_off.to_u64()
+        let name_len = def.name_len.to_u64()
+        if start > std.u64.MAX - name_len {
+            fail err_invalid("bone name range overflow")
+        }
+        let end = start + name_len
+        if end > name_bytes.len() {
+            fail err_invalid("bone name range outside names buffer")
+        }
+        let raw = name_bytes.view_of()[start..end]
+        let name = match (try std.text.from_utf8_slice(raw)) {
+            .Ok(s) => s,
+            .Err(_) => fail err_invalid("non-UTF-8 bone name"),
+        }
+        if name.is_empty() { fail err_invalid("empty bone name") }
+        let has_nul = for ni in 0u64..name.len() {
+            if name.byte(ni) == 0u8 { break true }
+        } else { false }
+        if has_nul { fail err_invalid("bone name contains NUL") }
+        let parent: i32 = -1i32
+        if def.parent >= 0i32 {
+            let pi = def.parent.to_u64()
+            if pi >= bone_count {
+                fail err_invalid("bone '$name' has parent index $pi out of range")
+            }
+            if pi == index {
+                fail err_invalid("bone '$name' is its own parent")
+            }
+            parent = def.parent
+        }
+        let head = def.head
+        let tail = def.tail
+        if !std.f32.is_finite(head[0u64]) || !std.f32.is_finite(head[1u64]) || !std.f32.is_finite(head[2u64])
+            || !std.f32.is_finite(tail[0u64]) || !std.f32.is_finite(tail[1u64]) || !std.f32.is_finite(tail[2u64])
+        {
+            fail err_invalid("non-finite bone head or tail for '$name'")
+        }
+        if !std.f32.is_finite(def.roll) {
+            fail err_invalid("non-finite bone roll for '$name'")
+        }
+        let len_sq = Vec3.from_arr(tail).sub(Vec3.from_arr(head)).len_sq()
+        if !std.f32.is_finite(len_sq) || len_sq <= 0.0f32 {
+            fail err_invalid("bone '$name' has non-finite or zero length")
+        }
+        specs.push(armature_bone_spec {
+            name: name.clone(),
+            parent: parent,
+            head: head,
+            tail: tail,
+            roll: def.roll,
+        })
+    }
+    for index in 0u64..bone_count {
+        let p = specs[index].parent
+        let steps: u64 = 0u64
+        while p >= 0i32 {
+            steps += 1u64
+            if steps > bone_count {
+                fail err_invalid("bone parent indices contain a cycle")
+            }
+            p = specs[p.to_u64()].parent
+        }
+    }
+    require_engine_scene(scene, "ba_armature_put")?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_put_inner(mut st, object, specs.view_of())
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_armature_key_bones(
+    scene: u64,
+    object: u32,
+    a_layer: u64,
+    mode: u32,
+    frames: u64,
+    frame_count: u64,
+    bone_names: u64,
+    bone_names_len: u64,
+    bone_count: u64,
+    quats_xyzw: u64,
+    locations_opt: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if mode > 1u32 { fail err_invalid("mode must be 0 (Replace) or 1 (Combine)") }
+    if frame_count == 0u64 { fail err_invalid("frame_count must be >= 1") }
+    if bone_count == 0u64 { fail err_invalid("bone_count must be >= 1") }
+    let layer: str = if a_layer == 0u64 { "" } else { read_cstr(a_layer)? }
+    let frame_vals = read_f32_slice(frames, frame_count)?
+    for i in 0u64..frame_vals.len() {
+        if !std.f32.is_finite(frame_vals[i]) { fail err_invalid("non-finite frame") }
+    }
+    for i in 1u64..frame_vals.len() {
+        if frame_vals[i - 1u64] >= frame_vals[i] { fail err_invalid("keyframes must rise strictly") }
+    }
+    let name_bytes = read_u8_slice(bone_names, bone_names_len)?
+    let names = armature_parse_bone_names(name_bytes.view_of(), bone_count)?
+    for i in 0u64..names.len() {
+        for j in 0u64..i {
+            if names[j] == names[i] {
+                fail err_invalid("duplicate bone name '${names[i]}'")
+            }
+        }
+    }
+    if frame_count > std.u64.MAX / bone_count { fail err_invalid("too many bone keys") }
+    let pairs = frame_count * bone_count
+    if pairs > std.u64.MAX / 4u64 { fail err_invalid("too many bone keys") }
+    let quat_count = pairs * 4u64
+    let quat_vals = read_f32_slice(quats_xyzw, quat_count)?
+    for i in 0u64..quat_vals.len() {
+        if !std.f32.is_finite(quat_vals[i]) { fail err_invalid("non-finite bone quaternion") }
+    }
+    if pairs > std.u64.MAX / 3u64 { fail err_invalid("too many bone keys") }
+    let loc_count = pairs * 3u64
+    let loc_vals = if locations_opt == 0u64 {
+        Vec.new<f32>()
+    } else {
+        let values = read_f32_slice(locations_opt, loc_count)?
+        for i in 0u64..values.len() {
+            if !std.f32.is_finite(values[i]) { fail err_invalid("non-finite bone location") }
+        }
+        values
+    }
+    require_engine_scene(scene, "ba_armature_key_bones")?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_key_bones_inner(mut st, object, layer, mode, frame_vals.view_of(), names.view_of(), quat_vals.view_of(), loc_vals)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_armature_add_ik(
+    scene: u64,
+    object: u32,
+    bone: u64,
+    target: u32,
+    subtarget_opt: u64,
+    pole_target: u32,
+    pole_subtarget_opt: u64,
+    pole_angle: f32,
+    chain_len: u32,
+    iterations: u32,
+) needs { FfiOs } fails { FfiError } {
+    let bone_name = read_text(bone)?
+    let subtarget = armature_optional_text(subtarget_opt)?
+    let pole_subtarget = armature_optional_text(pole_subtarget_opt)?
+    if !std.f32.is_finite(pole_angle) { fail err_invalid("pole_angle must be finite") }
+    if chain_len > 255u32 { fail err_invalid("chain_len must be <= 255") }
+    if iterations > 10000u32 { fail err_invalid("iterations must be <= 10000") }
+    if pole_target == 0u32 && !pole_subtarget.is_empty() {
+        fail err_invalid("pole_subtarget requires a pole_target")
+    }
+    require_engine_scene(scene, "ba_armature_add_ik")?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_add_ik_inner(mut st, object, bone_name, target, subtarget, pole_target, pole_subtarget, pole_angle, chain_len, iterations)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_armature_set_bone_pose(
+    scene: u64,
+    object_id: u32,
+    bone_name: u64,
+    frame: u32,
+    quat_xyzw: u64,
+    loc_xyz_opt: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let bone = read_text(bone_name)?
+    let q4 = read_f32_4(quat_xyzw)?
+    if !std.f32.is_finite(q4[0u64]) || !std.f32.is_finite(q4[1u64]) || !std.f32.is_finite(q4[2u64]) || !std.f32.is_finite(q4[3u64]) {
+        fail err_invalid("non-finite bone quaternion")
+    }
+    let raw = Quat.from_xyzw(q4)
+    let q = if raw.dot(raw) > 1e-12f32 { raw.normalize() } else { Quat.identity() }
+    let loc: Option<[f32; 3]> = if loc_xyz_opt == 0u64 {
+        .None
+    } else {
+        let l = read_f32_3(loc_xyz_opt)?
+        if !std.f32.is_finite(l[0u64]) || !std.f32.is_finite(l[1u64]) || !std.f32.is_finite(l[2u64]) {
+            fail err_invalid("non-finite bone location")
+        }
+        .Some(l)
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_set_bone_pose_inner(mut st, object_id, bone, frame, [q.x, q.y, q.z, q.w], loc)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_anim_solve_fullbody_ik(
+    scene: u64,
+    object_id: u32,
+    frame: u32,
+    end_bone: u64,
+    chain_len: u32,
+    target_xyz: u64,
+    pole_xyz_opt: u64,
+    iterations: u32,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let bone = read_text(end_bone)?
+    if chain_len == 0u32 { fail err_invalid("chain_len must be >= 1") }
+    let t3 = read_f32_3(target_xyz)?
+    if !std.f32.is_finite(t3[0u64]) || !std.f32.is_finite(t3[1u64]) || !std.f32.is_finite(t3[2u64]) {
+        fail err_invalid("non-finite IK target")
+    }
+    let target = Vec3.from_arr(t3)
+    let pole: Option<Vec3> = if pole_xyz_opt == 0u64 {
+        .None
+    } else {
+        let p3 = read_f32_3(pole_xyz_opt)?
+        if !std.f32.is_finite(p3[0u64]) || !std.f32.is_finite(p3[1u64]) || !std.f32.is_finite(p3[2u64]) {
+            fail err_invalid("non-finite IK pole")
+        }
+        .Some(Vec3.from_arr(p3))
+    }
+    let iters = if iterations < 1u32 { 1u32 } else { iterations }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try armature_solve_fullbody_inner(mut st, object_id, frame, bone, chain_len, target, pole, iters)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}

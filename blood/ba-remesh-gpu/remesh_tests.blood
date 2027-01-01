@@ -1,0 +1,1202 @@
+namespace ba_remesh_gpu
+
+// Pure-CPU tests for Mesh validation, degenerate repair, closedness checks,
+// QEM decimation, shader metadata and small end-to-end CPU remesh/boolean runs.
+// Real Metal/Vulkan execution tests live in blood/ba-gpu/gpu_tests.blood.
+
+priv fn rt_decimate_cfg(target_tris: u64, preserve_uv_seams: bool, preserve_boundaries: bool, preserve_sharp: bool) -> Decimate {
+    Decimate {
+        target_tris: target_tris,
+        preserve_uv_seams: preserve_uv_seams,
+        preserve_boundaries: preserve_boundaries,
+        preserve_sharp: preserve_sharp,
+    }
+}
+
+priv fn rt_make_settings(voxel_size: f32, mode: Mode, smooth_radius: f32, transfer_attributes: bool, budget_bytes: u64) -> Settings {
+    Settings {
+        voxel_size: voxel_size,
+        mode: mode,
+        smooth_radius: smooth_radius,
+        transfer_attributes: transfer_attributes,
+        budget_bytes: budget_bytes,
+    }
+}
+
+// Origin unit cube matching topology.rs winding (outward).
+priv fn rt_check_cube() -> Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    positions.push([1.0f32, 0.0f32, 1.0f32])
+    positions.push([1.0f32, 1.0f32, 1.0f32])
+    positions.push([0.0f32, 1.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([0u32, 3u32, 2u32])
+    triangles.push([4u32, 5u32, 6u32])
+    triangles.push([4u32, 6u32, 7u32])
+    triangles.push([0u32, 1u32, 5u32])
+    triangles.push([0u32, 5u32, 4u32])
+    triangles.push([3u32, 7u32, 6u32])
+    triangles.push([3u32, 6u32, 2u32])
+    triangles.push([0u32, 4u32, 7u32])
+    triangles.push([0u32, 7u32, 3u32])
+    triangles.push([1u32, 2u32, 6u32])
+    triangles.push([1u32, 6u32, 5u32])
+    Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+// Origin unit cube with per-face materials 0..11 and default corner UVs.
+priv fn rt_attr_cube() -> Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    positions.push([1.0f32, 0.0f32, 1.0f32])
+    positions.push([1.0f32, 1.0f32, 1.0f32])
+    positions.push([0.0f32, 1.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([0u32, 3u32, 2u32])
+    triangles.push([4u32, 5u32, 6u32])
+    triangles.push([4u32, 6u32, 7u32])
+    triangles.push([0u32, 1u32, 5u32])
+    triangles.push([0u32, 5u32, 4u32])
+    triangles.push([3u32, 7u32, 6u32])
+    triangles.push([3u32, 6u32, 2u32])
+    triangles.push([0u32, 4u32, 7u32])
+    triangles.push([0u32, 7u32, 3u32])
+    triangles.push([1u32, 2u32, 6u32])
+    triangles.push([1u32, 6u32, 5u32])
+    let materials = Vec.new<u32>()
+    let uvs = Vec.new<[[f32; 2]; 3]>()
+    for i in 0u32..12u32 {
+        materials.push(i)
+        uvs.push([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]])
+    }
+    Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: materials,
+        uvs: uvs,
+    }
+}
+
+// Centered cube matching qem.rs test fixture winding.
+priv fn rt_qem_cube() -> Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([-1.0f32, -1.0f32, -1.0f32])
+    positions.push([1.0f32, -1.0f32, -1.0f32])
+    positions.push([1.0f32, 1.0f32, -1.0f32])
+    positions.push([-1.0f32, 1.0f32, -1.0f32])
+    positions.push([-1.0f32, -1.0f32, 1.0f32])
+    positions.push([1.0f32, -1.0f32, 1.0f32])
+    positions.push([1.0f32, 1.0f32, 1.0f32])
+    positions.push([-1.0f32, 1.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([0u32, 3u32, 2u32])
+    triangles.push([4u32, 5u32, 6u32])
+    triangles.push([4u32, 6u32, 7u32])
+    triangles.push([0u32, 1u32, 5u32])
+    triangles.push([0u32, 5u32, 4u32])
+    triangles.push([2u32, 3u32, 7u32])
+    triangles.push([2u32, 7u32, 6u32])
+    triangles.push([1u32, 2u32, 6u32])
+    triangles.push([1u32, 6u32, 5u32])
+    triangles.push([3u32, 0u32, 4u32])
+    triangles.push([3u32, 4u32, 7u32])
+    Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+priv fn rt_qem_tetrahedron() -> Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([1.0f32, 1.0f32, 1.0f32])
+    positions.push([-1.0f32, -1.0f32, 1.0f32])
+    positions.push([-1.0f32, 1.0f32, -1.0f32])
+    positions.push([1.0f32, -1.0f32, -1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 1u32, 2u32])
+    triangles.push([0u32, 3u32, 1u32])
+    triangles.push([0u32, 2u32, 3u32])
+    triangles.push([1u32, 3u32, 2u32])
+    Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+// Outward unit tetrahedron from topology.rs at the origin.
+priv fn rt_origin_tetrahedron() -> Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([0u32, 1u32, 3u32])
+    triangles.push([0u32, 3u32, 2u32])
+    triangles.push([1u32, 2u32, 3u32])
+    Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+priv fn rt_qem_grid(nx: u64, ny: u64) -> Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    for y in 0u64..=ny {
+        for x in 0u64..=nx {
+            positions.push([x.to_f32(), y.to_f32(), 0.0f32])
+        }
+    }
+    let stride = nx + 1u64
+    let triangles = Vec.new<[u32; 3]>()
+    let uvs = Vec.new<[[f32; 2]; 3]>()
+    for y in 0u64..ny {
+        for x in 0u64..nx {
+            let a = (y * stride + x).to_u32()
+            let b = (y * stride + x + 1u64).to_u32()
+            let c = ((y + 1u64) * stride + x).to_u32()
+            let d = ((y + 1u64) * stride + x + 1u64).to_u32()
+            triangles.push([a, b, d])
+            triangles.push([a, d, c])
+            let uva = [(x.to_f32() / nx.to_f32()), (y.to_f32() / ny.to_f32())]
+            let uvb = [((x + 1u64).to_f32() / nx.to_f32()), (y.to_f32() / ny.to_f32())]
+            let uvc = [(x.to_f32() / nx.to_f32()), ((y + 1u64).to_f32() / ny.to_f32())]
+            let uvd = [((x + 1u64).to_f32() / nx.to_f32()), ((y + 1u64).to_f32() / ny.to_f32())]
+            uvs.push([uva, uvb, uvd])
+            uvs.push([uva, uvd, uvc])
+        }
+    }
+    Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: uvs,
+    }
+}
+
+// Cube matching tests/surfaces.rs, shifted along +X by x with one material.
+priv fn rt_surfaces_cube(x: f32, material: u32) -> Mesh {
+    let positions = Vec.new<[f32; 3]>()
+    for i in 0u32..8u32 {
+        let fx = x + (i & 1u32).to_f32()
+        let fy = ((i >> 1u32) & 1u32).to_f32()
+        let fz = ((i >> 2u32) & 1u32).to_f32()
+        positions.push([fx, fy, fz])
+    }
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 3u32])
+    triangles.push([0u32, 3u32, 1u32])
+    triangles.push([4u32, 5u32, 7u32])
+    triangles.push([4u32, 7u32, 6u32])
+    triangles.push([0u32, 1u32, 5u32])
+    triangles.push([0u32, 5u32, 4u32])
+    triangles.push([2u32, 6u32, 7u32])
+    triangles.push([2u32, 7u32, 3u32])
+    triangles.push([0u32, 4u32, 6u32])
+    triangles.push([0u32, 6u32, 2u32])
+    triangles.push([1u32, 3u32, 7u32])
+    triangles.push([1u32, 7u32, 5u32])
+    Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.filled(12u64, material),
+        uvs: Vec.filled(12u64, [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]]),
+    }
+}
+
+priv fn rt_subdiv_cube(levels: u64) -> Mesh {
+    let base = rt_check_cube()
+    let positions = Vec.new<[f32; 3]>()
+    let pi = 0u64
+    while pi < base.positions.len() {
+        positions.push(base.positions[pi])
+        pi += 1u64
+    }
+    let tris = Vec.new<[u32; 3]>()
+    let ti = 0u64
+    while ti < base.triangles.len() {
+        tris.push(base.triangles[ti])
+        ti += 1u64
+    }
+    let lv = 0u64
+    while lv < levels {
+        let edge_mid = Map.new<u64, u32>()
+        let next_tris = Vec.with_capacity<[u32; 3]>(tris.len() * 4u64)
+        let i = 0u64
+        while i < tris.len() {
+            let t = tris[i]
+            let m0 = rt_edge_mid(t[0u64], t[1u64], mut positions, mut edge_mid)
+            let m1 = rt_edge_mid(t[1u64], t[2u64], mut positions, mut edge_mid)
+            let m2 = rt_edge_mid(t[2u64], t[0u64], mut positions, mut edge_mid)
+            next_tris.push([t[0u64], m0, m2])
+            next_tris.push([m0, t[1u64], m1])
+            next_tris.push([m2, m1, t[2u64]])
+            next_tris.push([m0, m1, m2])
+            i += 1u64
+        }
+        tris.clear()
+        let j = 0u64
+        while j < next_tris.len() {
+            tris.push(next_tris[j])
+            j += 1u64
+        }
+        lv += 1u64
+    }
+    Mesh {
+        positions: positions,
+        triangles: tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+priv fn rt_edge_mid(a: u32, b: u32, mut positions: Vec<[f32; 3]>, mut edge_mid: Map<u64, u32>) -> u32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    match edge_mid.lookup(key) {
+        .Some(v) => v,
+        .None => {
+            let pa = positions[lo.to_u64()]
+            let pb = positions[hi.to_u64()]
+            let mid = [
+                (pa[0u64] + pb[0u64]) * 0.5f32,
+                (pa[1u64] + pb[1u64]) * 0.5f32,
+                (pa[2u64] + pb[2u64]) * 0.5f32,
+            ]
+            let id = positions.len().to_u32()
+            positions.push(mid)
+            edge_mid.insert(key, id)
+            id
+        },
+    }
+}
+
+priv fn rt_validate_rejects(m: Mesh) -> bool {
+    try {
+        let _ = m.validate()?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_repair_rejects(m: Mesh) -> bool {
+    try {
+        let _ = m.repair_degenerates()?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_validate_message(m: Mesh) -> str {
+    try {
+        let _ = m.validate()?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+}
+
+priv fn rt_repair_message(m: Mesh) -> str {
+    try {
+        let _ = m.repair_degenerates()?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+}
+
+priv fn rt_closed_rejects(m: Mesh) -> bool {
+    try {
+        let _ = check_closed(m)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_closed_message(m: Mesh) -> str {
+    try {
+        let _ = check_closed(m)?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+}
+
+priv fn rt_decimate_rejects(m: Mesh, cfg: Decimate) -> bool {
+    try {
+        let _ = decimate(m, cfg)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_decimate_best_effort_rejects(m: Mesh, cfg: Decimate) -> bool {
+    try {
+        let _ = decimate_best_effort(m, cfg)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+}
+
+priv fn rt_tri_centroid_x(m: Mesh, tri: [u32; 3]) -> f64 {
+    let a = m.positions[tri[0u64].to_u64()]
+    let b = m.positions[tri[1u64].to_u64()]
+    let c = m.positions[tri[2u64].to_u64()]
+    (a[0].to_f64() + b[0].to_f64() + c[0].to_f64()) / 3.0f64
+}
+
+priv fn rt_tri_normal_dot_center(m: Mesh, tri: [u32; 3]) -> f64 {
+    let a = m.positions[tri[0u64].to_u64()]
+    let b = m.positions[tri[1u64].to_u64()]
+    let c = m.positions[tri[2u64].to_u64()]
+    let ax = a[0].to_f64()
+    let ay = a[1].to_f64()
+    let az = a[2].to_f64()
+    let bx = b[0].to_f64()
+    let by = b[1].to_f64()
+    let bz = b[2].to_f64()
+    let cx = c[0].to_f64()
+    let cy = c[1].to_f64()
+    let cz = c[2].to_f64()
+    let abx = bx - ax
+    let aby = by - ay
+    let abz = bz - az
+    let acx = cx - ax
+    let acy = cy - ay
+    let acz = cz - az
+    let nx = aby * acz - abz * acy
+    let ny = abz * acx - abx * acz
+    let nz = abx * acy - aby * acx
+    let mx = (ax + bx + cx) / 3.0f64
+    let my = (ay + by + cy) / 3.0f64
+    let mz = (az + bz + cz) / 3.0f64
+    nx * mx + ny * my + nz * mz
+}
+
+priv fn rt_mesh_volume(m: Mesh) -> f64 fails { Error } {
+    check_closed(m)?
+    let total = 0.0f64
+    for i in 0u64..m.triangles.len() {
+        let tri = m.triangles[i]
+        let pa = m.positions[tri[0u64].to_u64()]
+        let pb = m.positions[tri[1u64].to_u64()]
+        let pc = m.positions[tri[2u64].to_u64()]
+        let ax = pa[0].to_f64()
+        let ay = pa[1].to_f64()
+        let az = pa[2].to_f64()
+        let bx = pb[0].to_f64()
+        let by = pb[1].to_f64()
+        let bz = pb[2].to_f64()
+        let cx = pc[0].to_f64()
+        let cy = pc[1].to_f64()
+        let cz = pc[2].to_f64()
+        let cross_x = by * cz - bz * cy
+        let cross_y = bz * cx - bx * cz
+        let cross_z = bx * cy - by * cx
+        let dot = ax * cross_x + ay * cross_y + az * cross_z
+        total += dot / 6.0f64
+    }
+    total
+}
+
+priv fn rt_coincident_cube(neg_zero: bool) -> Mesh {
+    let mesh = rt_attr_cube()
+    let p4 = mesh.positions[4u64]
+    let dup = if neg_zero {
+        [std.f32.from_bits(0x8000_0000u32), p4[1], p4[2]]
+    } else {
+        p4
+    }
+    let v8 = mesh.positions.len().to_u32()
+    mesh.positions.push(dup)
+    mesh.triangles[2u64] = [v8, 5u32, 6u32]
+    mesh.triangles.push([4u32, v8, 6u32])
+    mesh.materials.push(99u32)
+    mesh.uvs.push([[0.5f32, 0.5f32], [0.5f32, 0.5f32], [0.5f32, 0.5f32]])
+    mesh.triangles[5u64] = [0u32, 5u32, v8]
+    mesh.triangles.push([0u32, v8, 4u32])
+    mesh.materials.push(98u32)
+    mesh.uvs.push([[0.5f32, 0.5f32], [0.5f32, 0.5f32], [0.5f32, 0.5f32]])
+    mesh
+}
+
+test "mesh validate rejects malformed and degenerate input" {
+    let cube = rt_attr_cube()
+    let _ = cube.validate()?
+    assert !rt_validate_rejects(cube)
+
+    let empty = Mesh.empty()
+    assert empty.positions.len() == 0u64 && empty.triangles.len() == 0u64
+    assert empty.materials.len() == 0u64 && empty.uvs.len() == 0u64
+    assert rt_validate_rejects(empty)
+
+    let nan_mesh = rt_attr_cube()
+    nan_mesh.positions[0u64] = [std.f32.NAN, 0.0f32, 0.0f32]
+    assert rt_validate_rejects(nan_mesh)
+
+    let inf_mesh = rt_attr_cube()
+    inf_mesh.positions[3u64] = [0.0f32, std.f32.INFINITY, 0.0f32]
+    assert rt_validate_rejects(inf_mesh)
+
+    let nan_uv = rt_attr_cube()
+    nan_uv.uvs[0u64] = [[std.f32.NAN, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]]
+    assert rt_validate_rejects(nan_uv)
+
+    let oob = rt_attr_cube()
+    oob.triangles[0u64] = [0u32, 2u32, 8u32]
+    assert rt_validate_rejects(oob)
+
+    let repeated = rt_attr_cube()
+    repeated.triangles[0u64] = [0u32, 0u32, 1u32]
+    assert rt_validate_rejects(repeated)
+
+    let collinear_positions = Vec.new<[f32; 3]>()
+    collinear_positions.push([0.0f32, 0.0f32, 0.0f32])
+    collinear_positions.push([1.0f32, 0.0f32, 0.0f32])
+    collinear_positions.push([2.0f32, 0.0f32, 0.0f32])
+    let collinear_tris = Vec.new<[u32; 3]>()
+    collinear_tris.push([0u32, 1u32, 2u32])
+    let collinear = Mesh {
+        positions: collinear_positions,
+        triangles: collinear_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    assert rt_validate_rejects(collinear)
+    assert rt_validate_message(collinear).contains("degenerate")
+
+    let bad_attrs = rt_attr_cube()
+    bad_attrs.materials = Vec.new<u32>()
+    bad_attrs.materials.push(0u32)
+    assert rt_validate_rejects(bad_attrs)
+
+    let bad_uvs = rt_attr_cube()
+    bad_uvs.uvs = Vec.new<[[f32; 2]; 3]>()
+    bad_uvs.uvs.push([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]])
+    assert rt_validate_rejects(bad_uvs)
+
+    let flat = rt_attr_cube()
+    flat.positions[1u64] = flat.positions[0u64]
+    assert rt_validate_rejects(flat)
+}
+
+test "repair_degenerates welds -0.0 cancels opposite fins flips caps and peels open caps" {
+    let clean = rt_attr_cube()
+    let borrowed = clean.repair_degenerates()?
+    assert borrowed == clean
+    let _ = borrowed.validate()?
+
+    let invalid = rt_attr_cube()
+    invalid.positions[0u64] = [std.f32.NAN, 0.0f32, 0.0f32]
+    assert rt_repair_rejects(invalid)
+
+    let coincident = rt_coincident_cube(false)
+    assert rt_closed_rejects(coincident)
+    let repaired = coincident.repair_degenerates()?
+    assert repaired.triangles.len() == 12u64
+    assert repaired.materials.len() == 12u64
+    assert repaired.uvs.len() == 12u64
+    assert repaired.positions.len() == 8u64
+    assert !repaired.materials.contains(99u32)
+    assert !repaired.materials.contains(98u32)
+    check_closed(repaired)?
+
+    let neg = rt_coincident_cube(true)
+    assert rt_closed_rejects(neg)
+    let welded = neg.repair_degenerates()?
+    assert welded.positions.len() == 8u64
+    assert std.f32.to_bits(welded.positions[4u64][0u64]) == 0u32
+    check_closed(welded)?
+
+    let fins = rt_coincident_cube(false)
+    fins.triangles.push([0u32, 1u32, 6u32])
+    fins.materials.push(105u32)
+    fins.uvs.push([[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]])
+    fins.triangles.push([0u32, 6u32, 1u32])
+    fins.materials.push(106u32)
+    fins.uvs.push([[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]])
+    let canceled = fins.repair_degenerates()?
+    assert canceled.triangles.len() == 12u64
+    assert !canceled.materials.contains(105u32)
+    assert !canceled.materials.contains(106u32)
+    check_closed(canceled)?
+
+    let collinear = rt_attr_cube()
+    let mid = collinear.positions.len().to_u32()
+    collinear.positions.push([0.5f32, 0.0f32, 1.0f32])
+    collinear.triangles[2u64] = [4u32, mid, 6u32]
+    collinear.triangles.push([mid, 5u32, 6u32])
+    collinear.materials.push(2u32)
+    collinear.uvs.push([[0.5f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]])
+    collinear.materials[5u64] = 42u32
+    collinear.uvs[5u64] = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32]]
+    let cap_idx = collinear.triangles.len()
+    collinear.triangles.push([5u32, mid, 4u32])
+    collinear.materials.push(77u32)
+    collinear.uvs.push([[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]])
+    assert rt_closed_rejects(collinear)
+    let flipped = collinear.repair_degenerates()?
+    assert flipped.triangles.len() == 14u64
+    assert flipped.materials[cap_idx] == 42u32
+    assert flipped.materials[5u64] == 42u32
+    assert flipped.uvs[cap_idx] == [[1.0f32, 0.0f32], [0.5f32, 0.5f32], [0.0f32, 0.0f32]]
+    assert flipped.uvs[5u64] == [[0.5f32, 0.5f32], [0.0f32, 1.0f32], [0.0f32, 0.0f32]]
+    check_closed(flipped)?
+
+    let open_positions = Vec.new<[f32; 3]>()
+    open_positions.push([0.0f32, 0.0f32, 0.0f32])
+    open_positions.push([1.0f32, 0.0f32, 0.0f32])
+    open_positions.push([1.0f32, 1.0f32, 0.0f32])
+    open_positions.push([0.0f32, 1.0f32, 0.0f32])
+    open_positions.push([2.0f32, 0.0f32, 0.0f32])
+    open_positions.push([3.0f32, 0.0f32, 0.0f32])
+    open_positions.push([4.0f32, 0.0f32, 0.0f32])
+    let open_tris = Vec.new<[u32; 3]>()
+    open_tris.push([0u32, 1u32, 2u32])
+    open_tris.push([0u32, 2u32, 3u32])
+    open_tris.push([4u32, 5u32, 6u32])
+    let open = Mesh {
+        positions: open_positions,
+        triangles: open_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    assert rt_validate_rejects(open)
+    let peeled = open.repair_degenerates()?
+    assert peeled.triangles.len() == 2u64
+    let _ = peeled.validate()?
+    assert rt_closed_rejects(peeled)
+
+    let bad_positions = Vec.new<[f32; 3]>()
+    bad_positions.push([0.0f32, 0.0f32, 0.0f32])
+    bad_positions.push([1.0f32, 0.0f32, 0.0f32])
+    bad_positions.push([2.0f32, 0.0f32, 0.0f32])
+    let bad_tris = Vec.new<[u32; 3]>()
+    bad_tris.push([0u32, 1u32, 2u32])
+    bad_tris.push([0u32, 0u32, 1u32])
+    let bad = Mesh {
+        positions: bad_positions,
+        triangles: bad_tris,
+        materials: Vec.filled(2u64, 1u32),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    assert rt_repair_message(bad).contains("degenerate")
+}
+
+test "check_closed accepts solids and cavities and rejects topology errors" {
+    let cube = rt_check_cube()
+    let _ = check_closed(cube)?
+
+    let tetra = rt_origin_tetrahedron()
+    let _ = check_closed(tetra)?
+
+    let outer = rt_check_cube()
+    let hollow_positions = Vec.new<[f32; 3]>()
+    for i in 0u64..outer.positions.len() {
+        let p = outer.positions[i]
+        hollow_positions.push(p)
+    }
+    for i in 0u64..outer.positions.len() {
+        let p = outer.positions[i]
+        hollow_positions.push([0.25f32 + p[0] * 0.5f32, 0.25f32 + p[1] * 0.5f32, 0.25f32 + p[2] * 0.5f32])
+    }
+    let hollow_triangles = Vec.new<[u32; 3]>()
+    for i in 0u64..outer.triangles.len() {
+        let t = outer.triangles[i]
+        hollow_triangles.push(t)
+    }
+    let offset = outer.positions.len().to_u32()
+    for i in 0u64..outer.triangles.len() {
+        let t = outer.triangles[i]
+        hollow_triangles.push([t[0u64] + offset, t[2u64] + offset, t[1u64] + offset])
+    }
+    let hollow = Mesh {
+        positions: hollow_positions,
+        triangles: hollow_triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let _ = check_closed(hollow)?
+
+    let outer_only = rt_check_cube()
+    let offset2 = outer_only.positions.len().to_u32()
+    let inner_same_positions = Vec.new<[f32; 3]>()
+    for i in 0u64..outer_only.positions.len() {
+        let p = outer_only.positions[i]
+        inner_same_positions.push(p)
+    }
+    for i in 0u64..outer_only.positions.len() {
+        let p = outer_only.positions[i]
+        inner_same_positions.push([0.25f32 + p[0] * 0.5f32, 0.25f32 + p[1] * 0.5f32, 0.25f32 + p[2] * 0.5f32])
+    }
+    let inner_wrong_triangles = Vec.new<[u32; 3]>()
+    for i in 0u64..outer_only.triangles.len() {
+        let t = outer_only.triangles[i]
+        inner_wrong_triangles.push(t)
+    }
+    for i in 0u64..outer_only.triangles.len() {
+        let t = outer_only.triangles[i]
+        inner_wrong_triangles.push([t[0u64] + offset2, t[1u64] + offset2, t[2u64] + offset2])
+    }
+    let inner_wrong = Mesh {
+        positions: inner_same_positions,
+        triangles: inner_wrong_triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    assert rt_closed_rejects(inner_wrong)
+
+    let two_cubes_positions = Vec.new<[f32; 3]>()
+    let cube2 = rt_check_cube()
+    for i in 0u64..cube2.positions.len() {
+        let p = cube2.positions[i]
+        two_cubes_positions.push(p)
+    }
+    for i in 0u64..cube2.positions.len() {
+        let p = cube2.positions[i]
+        two_cubes_positions.push([p[0] + 5.0f32, p[1], p[2]])
+    }
+    let two_cubes_tris = Vec.new<[u32; 3]>()
+    for i in 0u64..cube2.triangles.len() {
+        let t = cube2.triangles[i]
+        two_cubes_tris.push(t)
+    }
+    for i in 0u64..cube2.triangles.len() {
+        let t = cube2.triangles[i]
+        two_cubes_tris.push([t[0u64] + 8u32, t[1u64] + 8u32, t[2u64] + 8u32])
+    }
+    let two_cubes = Mesh {
+        positions: two_cubes_positions,
+        triangles: two_cubes_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let _ = check_closed(two_cubes)?
+
+    let duplicate = rt_check_cube()
+    let d0 = duplicate.triangles[0u64]
+    duplicate.triangles.push(d0)
+    assert rt_closed_message(duplicate).contains("duplicate face")
+
+    let open = rt_check_cube()
+    let popped = try {
+        let _ = open.triangles.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    assert popped
+    assert rt_closed_rejects(open)
+
+    let flipped_face = rt_check_cube()
+    let f0 = flipped_face.triangles[0u64]
+    flipped_face.triangles[0u64] = [f0[0u64], f0[2u64], f0[1u64]]
+    assert rt_closed_rejects(flipped_face)
+
+    let inward = rt_check_cube()
+    for i in 0u64..inward.triangles.len() {
+        let t = inward.triangles[i]
+        inward.triangles[i] = [t[0u64], t[2u64], t[1u64]]
+    }
+    let inward_msg = rt_closed_message(inward)
+    assert inward_msg.contains("inverted") || inward_msg.contains("edge")
+
+    let loose = rt_check_cube()
+    loose.positions.push([1.0e8f32, 3.0e7f32, 7.0e7f32])
+    assert rt_closed_message(loose).contains("unreferenced")
+
+    let fan = rt_origin_tetrahedron()
+    let fan_positions = Vec.new<[f32; 3]>()
+    for i in 0u64..fan.positions.len() {
+        fan_positions.push(fan.positions[i])
+    }
+    fan_positions.push([-1.0f32, 0.0f32, 0.0f32])
+    fan_positions.push([0.0f32, -1.0f32, 0.0f32])
+    fan_positions.push([0.0f32, 0.0f32, -1.0f32])
+    let fan_tris = Vec.new<[u32; 3]>()
+    for i in 0u64..fan.triangles.len() {
+        fan_tris.push(fan.triangles[i])
+    }
+    fan_tris.push([0u32, 4u32, 5u32])
+    fan_tris.push([0u32, 5u32, 6u32])
+    fan_tris.push([0u32, 6u32, 4u32])
+    fan_tris.push([4u32, 6u32, 5u32])
+    let bowtie = Mesh {
+        positions: fan_positions,
+        triangles: fan_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    assert rt_closed_message(bowtie).contains("vertex fan")
+
+    let zero_positions = Vec.new<[f32; 3]>()
+    zero_positions.push([0.0f32, 0.0f32, 0.0f32])
+    zero_positions.push([0.0f32, 0.0f32, 0.0f32])
+    zero_positions.push([0.5f32, 0.0f32, 0.0f32])
+    zero_positions.push([-0.5f32, 0.0f32, 0.0f32])
+    zero_positions.push([0.0f32, 0.5f32, 0.0f32])
+    zero_positions.push([0.0f32, -0.5f32, 0.0f32])
+    let zero_tris = Vec.new<[u32; 3]>()
+    zero_tris.push([0u32, 2u32, 4u32])
+    zero_tris.push([0u32, 4u32, 3u32])
+    zero_tris.push([0u32, 3u32, 5u32])
+    zero_tris.push([0u32, 5u32, 2u32])
+    zero_tris.push([1u32, 4u32, 2u32])
+    zero_tris.push([1u32, 3u32, 4u32])
+    zero_tris.push([1u32, 5u32, 3u32])
+    zero_tris.push([1u32, 2u32, 5u32])
+    let flattened = Mesh {
+        positions: zero_positions,
+        triangles: zero_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    assert rt_closed_message(flattened).contains("volume")
+
+    let degenerate = rt_check_cube()
+    degenerate.positions[1u64] = degenerate.positions[0u64]
+    assert rt_closed_rejects(degenerate)
+
+    let bad_index = rt_check_cube()
+    bad_index.triangles[0u64] = [0u32, 0u32, 1u32]
+    assert rt_closed_rejects(bad_index)
+}
+
+test "qem decimate exact target determinism and target validation" {
+    let mesh = rt_qem_grid(8u64, 8u64)
+    let cfg = rt_decimate_cfg(70u64, false, false, false)
+    let a = decimate(mesh, cfg)?
+    let b = decimate(mesh, cfg)?
+    assert a.triangles.len() == 70u64
+    assert a == b
+    assert a.uvs.len() == a.triangles.len()
+    let _ = a.validate()?
+
+    let tetra = rt_qem_tetrahedron()
+    assert rt_decimate_rejects(tetra, rt_decimate_cfg(0u64, true, true, true))
+    assert rt_decimate_rejects(tetra, rt_decimate_cfg(5u64, true, true, true))
+    assert rt_decimate_best_effort_rejects(tetra, rt_decimate_cfg(5u64, true, true, true))
+    let same = decimate(tetra, rt_decimate_cfg(4u64, true, true, true))?
+    assert same == tetra
+    let odd = rt_decimate_rejects(tetra, rt_decimate_cfg(3u64, true, true, true))
+    assert odd
+}
+
+test "qem decimate preserves boundaries materials uvs sharp creases and closedness" {
+    let boundary_mesh = rt_qem_grid(5u64, 5u64)
+    let boundary_out = decimate(boundary_mesh, rt_decimate_cfg(30u64, false, true, false))?
+    assert boundary_out.triangles.len() == 30u64
+    let _ = boundary_out.validate()?
+    for y in 0u64..=5u64 {
+        for x in 0u64..=5u64 {
+            if x == 0u64 || y == 0u64 || x == 5u64 || y == 5u64 {
+                assert boundary_out.positions.contains([x.to_f32(), y.to_f32(), 0.0f32])
+            }
+        }
+    }
+
+    let material_mesh = rt_qem_grid(6u64, 6u64)
+    let materials = Vec.new<u32>()
+    for i in 0u64..material_mesh.triangles.len() {
+        let tri = material_mesh.triangles[i]
+        let x = rt_tri_centroid_x(material_mesh, tri)
+        if x >= 3.0f64 {
+            materials.push(1u32)
+        } else {
+            materials.push(0u32)
+        }
+    }
+    material_mesh.materials = materials
+    let material_out = decimate(material_mesh, rt_decimate_cfg(40u64, false, true, false))?
+    assert material_out.triangles.len() == 40u64
+    assert material_out.materials.contains(0u32)
+    assert material_out.materials.contains(1u32)
+    let _ = material_out.validate()?
+    for y in 0u64..=6u64 {
+        assert material_out.positions.contains([3.0f32, y.to_f32(), 0.0f32])
+    }
+
+    let uv_mesh = rt_qem_grid(6u64, 6u64)
+    for i in 0u64..uv_mesh.triangles.len() {
+        let tri = uv_mesh.triangles[i]
+        let x = rt_tri_centroid_x(uv_mesh, tri)
+        if x >= 3.0f64 {
+            let corners = uv_mesh.uvs[i]
+            let a = [corners[0u64][0u64] + 0.5f32, corners[0u64][1u64]]
+            let b = [corners[1u64][0u64] + 0.5f32, corners[1u64][1u64]]
+            let c = [corners[2u64][0u64] + 0.5f32, corners[2u64][1u64]]
+            uv_mesh.uvs[i] = [a, b, c]
+        }
+    }
+    let uv_out = decimate(uv_mesh, rt_decimate_cfg(40u64, true, true, false))?
+    assert uv_out.triangles.len() == 40u64
+    let _ = uv_out.validate()?
+    assert uv_out.uvs.len() == uv_out.triangles.len()
+    for y in 0u64..=6u64 {
+        assert uv_out.positions.contains([3.0f32, y.to_f32(), 0.0f32])
+    }
+
+    let sharp_mesh = rt_qem_grid(6u64, 6u64)
+    for i in 0u64..sharp_mesh.positions.len() {
+        let p = sharp_mesh.positions[i]
+        sharp_mesh.positions[i] = [p[0u64], p[1u64], -std.f32.abs(p[0u64] - 3.0f32)]
+    }
+    let sharp_out = decimate(sharp_mesh, rt_decimate_cfg(40u64, false, true, true))?
+    assert sharp_out.triangles.len() == 40u64
+    let _ = sharp_out.validate()?
+    for y in 0u64..=6u64 {
+        assert sharp_out.positions.contains([3.0f32, y.to_f32(), 0.0f32])
+    }
+
+    let cube = rt_qem_cube()
+    assert rt_decimate_rejects(cube, rt_decimate_cfg(10u64, true, true, true))
+    let cube_out = decimate(cube, rt_decimate_cfg(10u64, true, true, false))?
+    assert cube_out.triangles.len() == 10u64
+    let _ = cube_out.validate()?
+    check_closed(cube_out)?
+    for i in 0u64..cube_out.triangles.len() {
+        assert rt_tri_normal_dot_center(cube_out, cube_out.triangles[i]) > 0.0f64
+    }
+
+    let best_cube = decimate_best_effort(cube, rt_decimate_cfg(10u64, true, true, true))?
+    assert best_cube.triangles.len() == 12u64
+    assert best_cube == cube
+    let best_exact_cube = decimate_best_effort(cube, rt_decimate_cfg(10u64, true, true, false))?
+    assert best_exact_cube.triangles.len() == 10u64
+
+    let invalid = rt_qem_tetrahedron()
+    invalid.positions[0u64] = [std.f32.NAN, 0.0f32, 0.0f32]
+    assert rt_decimate_rejects(invalid, rt_decimate_cfg(2u64, true, true, true))
+
+    let chart_mesh = rt_qem_grid(6u64, 6u64)
+    for i in 0u64..chart_mesh.triangles.len() {
+        let tri = chart_mesh.triangles[i]
+        let x = rt_tri_centroid_x(chart_mesh, tri)
+        if x >= 3.0f64 {
+            let corners = chart_mesh.uvs[i]
+            let a = [corners[0u64][0u64] + 10.0f32, corners[0u64][1u64]]
+            let b = [corners[1u64][0u64] + 10.0f32, corners[1u64][1u64]]
+            let c = [corners[2u64][0u64] + 10.0f32, corners[2u64][1u64]]
+            chart_mesh.uvs[i] = [a, b, c]
+        }
+    }
+    let chart_out = decimate(chart_mesh, rt_decimate_cfg(40u64, false, true, false))?
+    for i in 0u64..chart_out.uvs.len() {
+        let corners = chart_out.uvs[i]
+        let all_left = corners[0u64][0u64] < 5.0f32 && corners[1u64][0u64] < 5.0f32 && corners[2u64][0u64] < 5.0f32
+        let all_right = corners[0u64][0u64] > 5.0f32 && corners[1u64][0u64] > 5.0f32 && corners[2u64][0u64] > 5.0f32
+        assert all_left || all_right
+    }
+}
+
+test "prog_extract manifest and shader_sources match contract" {
+    let program = prog_extract()
+    let threads = program.threads()
+    assert threads[0u64] == 64u32
+    assert threads[1u64] == 1u32
+    assert threads[2u64] == 1u32
+    assert program.is_precise_all()
+    assert program.shared_bytes() <= 16384u32
+    assert program.shared_bytes() > 0u32
+
+    let manifest = program.manifest()
+    assert manifest.workgroup_size.x == 64u32
+    assert manifest.workgroup_size.y == 1u32
+    assert manifest.workgroup_size.z == 1u32
+    assert manifest.shared_bytes <= 16384u32
+    assert manifest.precise
+    assert manifest.bindings.len() == 5u64
+    let ro = 0u32
+    let rw = 0u32
+    for i in 0u64..manifest.bindings.len() {
+        let kind = manifest.bindings[i].kind
+        if kind == .StorageBufferRo {
+            ro += 1u32
+        } else if kind == .StorageBufferRw || kind == .AtomicBufferU32 {
+            rw += 1u32
+        } else {
+            assert false
+        }
+    }
+    assert ro == 3u32
+    assert rw == 2u32
+
+    let sources = shader_sources()?
+    assert sources.len() == 1u64
+    for (name, slang, hash) in sources {
+        assert name == "extract"
+        assert slang.len() > 0u64
+        assert slang.contains("pr_params")
+        assert slang.contains("pr_ubuf0")
+        assert slang.contains("pr_rwu0")
+        assert hash.len() == 0u64 || hash.len() == 64u64
+    }
+}
+
+test "remesh_cpu and boolean_cpu end to end at coarse voxel size" {
+    let defaults = Settings.default()
+    assert defaults.voxel_size == 0.01f32
+    assert defaults.mode == Mode.DualContour
+    assert defaults.smooth_radius == 0.0f32
+    assert defaults.transfer_attributes
+    assert defaults.budget_bytes == (512u64 << 20u64)
+
+    let a = rt_surfaces_cube(0.0f32, 2u32)
+    let b = rt_surfaces_cube(0.5f32, 3u32)
+    let budget = 512u64 << 20u64
+
+    let s_dc = rt_make_settings(0.4f32, Mode.DualContour, 0.0f32, true, budget)
+    let s_sn = rt_make_settings(0.2f32, Mode.SurfaceNets, 0.0f32, true, budget)
+
+    let dc = remesh_cpu(a, s_dc)?
+    check_closed(dc)?
+    let v_dc = rt_mesh_volume(dc)?
+    assert v_dc > 0.85f64 && v_dc < 1.15f64
+    assert dc.materials.len() == dc.triangles.len()
+    assert dc.uvs.len() == dc.triangles.len()
+    for i in 0u64..dc.materials.len() {
+        assert dc.materials[i] == 2u32
+    }
+    let dc_again = remesh_cpu(a, s_dc)?
+    assert dc == dc_again
+
+    let sn = remesh_cpu(a, s_sn)?
+    check_closed(sn)?
+    let v_sn = rt_mesh_volume(sn)?
+    assert v_sn > 0.85f64 && v_sn < 1.15f64
+    assert sn.materials.len() == sn.triangles.len()
+    for i in 0u64..sn.materials.len() {
+        assert sn.materials[i] == 2u32
+    }
+    assert sn.uvs.len() == sn.triangles.len()
+
+    let s_bool = rt_make_settings(0.25f32, Mode.DualContour, 0.125f32, true, budget)
+    let union = boolean_cpu(a, b, Op.Union, s_bool)?
+    check_closed(union)?
+    let v_union = rt_mesh_volume(union)?
+    assert v_union > 1.2f64 && v_union < 1.8f64
+    assert union.materials.contains(2u32)
+    assert union.materials.contains(3u32)
+    let union_rev = boolean_cpu(b, a, Op.Union, s_bool)?
+    assert union.positions == union_rev.positions
+    assert union.triangles == union_rev.triangles
+
+    let difference = boolean_cpu(a, b, Op.Difference, s_bool)?
+    check_closed(difference)?
+    let v_diff = rt_mesh_volume(difference)?
+    assert v_diff > 0.4f64 && v_diff < 0.6f64
+
+    let intersection = boolean_cpu(a, b, Op.Intersect, s_bool)?
+    check_closed(intersection)?
+    let v_inter = rt_mesh_volume(intersection)?
+    assert v_inter > 0.4f64 && v_inter < 0.6f64
+    let intersection_rev = boolean_cpu(b, a, Op.Intersect, s_bool)?
+    assert intersection.positions == intersection_rev.positions
+    assert intersection.triangles == intersection_rev.triangles
+
+    let far = rt_surfaces_cube(2.0f32, 4u32)
+    let empty_intersect = boolean_cpu(a, far, Op.Intersect, s_bool)?
+    assert empty_intersect.triangles.len() == 0u64
+    let self_diff = boolean_cpu(a, a, Op.Difference, s_bool)?
+    assert self_diff.triangles.len() == 0u64
+
+    let chamfer_self = sampled_chamfer(a, a, 1.0f32)?
+    assert std.f64.abs(chamfer_self) < 1.0e-6f64
+    let chamfer_ab = sampled_chamfer(a, b, 1.0f32)?
+    assert std.f64.abs(chamfer_ab - 0.25f64) < 1.0e-4f64
+    let chamfer_ba = sampled_chamfer(b, a, 1.0f32)?
+    assert std.f64.abs(chamfer_ba - chamfer_ab) < 1.0e-6f64
+
+    let tiny = rt_make_settings(0.4f32, Mode.DualContour, 0.0f32, true, 1u64)
+    let budget_rejected = try {
+        let _ = remesh_cpu(a, tiny)?
+        false
+    } catch {
+        Error { message, gpu_unavailable, .. } => !gpu_unavailable && message.contains("budget")
+    }
+    assert budget_rejected
+    let boolean_budget_rejected = try {
+        let _ = boolean_cpu(a, b, Op.Union, tiny)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert boolean_budget_rejected
+
+    let _ = validate_remesh_inputs(a, .None, 0u32, s_dc)?
+    let boolean_valid = try {
+        let _ = validate_remesh_inputs(a, .Some(rt_surfaces_cube(0.5f32, 3u32)), 1u32, s_bool)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert boolean_valid
+    let voxel_rejected = try {
+        let _ = validate_remesh_inputs(a, .None, 0u32, rt_make_settings(0.0f32, Mode.DualContour, 0.0f32, true, budget))?
+        false
+    } catch {
+        Error { message, .. } => message.contains("voxel")
+    }
+    assert voxel_rejected
+    let radius_rejected = try {
+        let _ = validate_remesh_inputs(a, .None, 0u32, rt_make_settings(0.4f32, Mode.DualContour, -1.0f32, true, budget))?
+        false
+    } catch {
+        Error { message, .. } => message.contains("radius")
+    }
+    assert radius_rejected
+    let budget_input_rejected = try {
+        let _ = validate_remesh_inputs(a, .None, 0u32, tiny)?
+        false
+    } catch {
+        Error { message, .. } => message.contains("budget")
+    }
+    assert budget_input_rejected
+}
+
+test "qem candidate ordering keeps dense cube volume when decimating to 12 tris" {
+    let cube = rt_subdiv_cube(1u64)
+    let _ = check_closed(cube)?
+    assert cube.triangles.len() == 48u64
+    let out = decimate(cube, rt_decimate_cfg(12u64, false, false, false))?
+    assert out.triangles.len() == 12u64
+    check_closed(out)?
+    let volume = rt_mesh_volume(out)?
+    assert std.f64.abs(volume - 1.0f64) < 0.05f64
+}
+
+test "validate_remesh_inputs repairs degenerate inputs like remesh" {
+    let budget = 512u64 << 20u64
+    let settings = rt_make_settings(0.4f32, Mode.DualContour, 0.0f32, true, budget)
+    let coincident = rt_coincident_cube(false)
+    let _ = validate_remesh_inputs(coincident, Option<Mesh>.None, 0u32, settings)?
+    let neg = rt_coincident_cube(true)
+    let _ = validate_remesh_inputs(neg, Option<Mesh>.None, 0u32, settings)?
+    let both = try {
+        let _ = validate_remesh_inputs(coincident, Option<Mesh>.Some(rt_coincident_cube(false)), 1u32, settings)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    assert both
+}
+
+test "sampled_chamfer handles far apart finite triangles in f64" {
+    let near_pos = Vec.new<[f32; 3]>()
+    near_pos.push([0.0f32, 0.0f32, 0.0f32])
+    near_pos.push([0.0f32, 1.0f32, 0.0f32])
+    near_pos.push([0.0f32, 0.0f32, 1.0f32])
+    let near_tris = Vec.new<[u32; 3]>()
+    near_tris.push([0u32, 1u32, 2u32])
+    let near = Mesh {
+        positions: near_pos,
+        triangles: near_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let far_pos = Vec.new<[f32; 3]>()
+    far_pos.push([1.0e20f32, 0.0f32, 0.0f32])
+    far_pos.push([1.0e20f32, 1.0f32, 0.0f32])
+    far_pos.push([1.0e20f32, 0.0f32, 1.0f32])
+    let far_tris = Vec.new<[u32; 3]>()
+    far_tris.push([0u32, 1u32, 2u32])
+    let far = Mesh {
+        positions: far_pos,
+        triangles: far_tris,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let d = sampled_chamfer(near, far, 1.0f32)?
+    assert std.f64.is_finite(d)
+    assert std.f64.abs(d - 1.0e20f64) < 1.0e15f64
+}
+
+test "brick cover counts touched bricks rather than AABB candidates" {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([24.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 24.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    positions.push([24.0f32, 0.0f32, 1.0f32])
+    positions.push([0.0f32, 24.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([3u32, 4u32, 5u32])
+    triangles.push([0u32, 1u32, 4u32])
+    triangles.push([0u32, 4u32, 3u32])
+    triangles.push([1u32, 2u32, 5u32])
+    triangles.push([1u32, 5u32, 4u32])
+    triangles.push([2u32, 0u32, 3u32])
+    triangles.push([2u32, 3u32, 5u32])
+    let prism = Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let _ = prism.validate()?
+    let budget = 12u64 * 16400u64 + 8u64 * 112u64
+    let settings = rt_make_settings(1.0f32, Mode.DualContour, 0.0f32, false, budget)
+    let scene = Scene.new(prism, Option<Mesh>.None, 0u32, settings, [0.413f32, 0.521f32, 0.639f32])?
+    assert scene.brick_count() == 10u64
+    assert scene.triangle_count() == 8u64
+}
+
+
+test "nearest f64 ignores synthetic boundary cap fan" {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([-1.0f32, -1.0f32, 0.0f32])
+    positions.push([1.0f32, -1.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([-1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 1u32, 4u32])
+    triangles.push([1u32, 2u32, 4u32])
+    triangles.push([2u32, 3u32, 4u32])
+    triangles.push([3u32, 0u32, 4u32])
+    let pyramid = Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let _ = pyramid.validate()?
+    let budget = 12u64 * 16400u64 + 8u64 * 112u64
+    let settings = rt_make_settings(3.0f32, Mode.DualContour, 0.0f32, false, budget)
+    let scene = Scene.new(pyramid, Option<Mesh>.None, 0u32, settings, [0.0f32, 0.0f32, 0.0f32])?
+    let grid_center = [1.0f64 / 3.0f64, 1.0f64 / 3.0f64, 0.0f64]
+    let d = sc_distance_f64(scene, grid_center, Option<u32>.None)?
+    let expected = 1.0f64 / (3.0f64 * std.f64.sqrt(2.0f64))
+    assert std.f64.abs(d - expected) < 1.0e-6f64
+}

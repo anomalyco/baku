@@ -1,0 +1,2340 @@
+//! Bulk mesh collection reads over SDNA, without a Blender runtime.
+//!
+//! The native engine reads Blender 5.3's AttributeStorage for geometry/uv/material layers and
+//! legacy CustomData/MVert/MLoop/MPoly fields as a fallback. Reads resolve the mesh OR
+//! object's data block and decode typed collections in the file's endianness.
+
+namespace ba_core.dom
+
+priv const dba_CD_MDEFORMVERT: i64 = 2i64
+
+priv const dba_DOMAIN_POINT: i64 = 0i64
+priv const dba_DOMAIN_EDGE: i64 = 1i64
+priv const dba_DOMAIN_FACE: i64 = 2i64
+priv const dba_DOMAIN_CORNER: i64 = 3i64
+
+priv const dba_DT_BOOL: i64 = 0i64
+priv const dba_DT_INT8: i64 = 1i64
+priv const dba_DT_INT16_2D: i64 = 2i64
+priv const dba_DT_INT32: i64 = 3i64
+priv const dba_DT_INT32_2D: i64 = 4i64
+priv const dba_DT_FLOAT: i64 = 5i64
+priv const dba_DT_FLOAT2: i64 = 6i64
+priv const dba_DT_FLOAT3: i64 = 7i64
+priv const dba_DT_BYTE_COLOR: i64 = 9i64
+priv const dba_DT_FLOAT_COLOR: i64 = 10i64
+priv const dba_DT_QUATERNION: i64 = 11i64
+
+@derive(Copy, Eq)
+pub enum BulkScalar {
+    Float
+    Int
+}
+
+@derive(Copy)
+pub struct BulkAttrLayout {
+    pub scalar: BulkScalar
+    pub width: u64
+    pub stride: u64
+}
+
+pub fn bulk_attr_layout(data_type: i64) -> Option<BulkAttrLayout> {
+    let scalar = BulkScalar.Int
+    let width: u64 = 0u64
+    let stride: u64 = 0u64
+    if data_type == dba_DT_BOOL {
+        scalar = BulkScalar.Int
+        width = 1u64
+        stride = 1u64
+    } else if data_type == dba_DT_INT8 {
+        scalar = BulkScalar.Int
+        width = 1u64
+        stride = 1u64
+    } else if data_type == dba_DT_INT16_2D {
+        scalar = BulkScalar.Int
+        width = 2u64
+        stride = 4u64
+    } else if data_type == dba_DT_INT32 {
+        scalar = BulkScalar.Int
+        width = 1u64
+        stride = 4u64
+    } else if data_type == dba_DT_INT32_2D {
+        scalar = BulkScalar.Int
+        width = 2u64
+        stride = 8u64
+    } else if data_type == dba_DT_FLOAT {
+        scalar = BulkScalar.Float
+        width = 1u64
+        stride = 4u64
+    } else if data_type == dba_DT_FLOAT2 {
+        scalar = BulkScalar.Float
+        width = 2u64
+        stride = 8u64
+    } else if data_type == dba_DT_FLOAT3 {
+        scalar = BulkScalar.Float
+        width = 3u64
+        stride = 12u64
+    } else if data_type == 8i64 {
+        scalar = BulkScalar.Float
+        width = 16u64
+        stride = 64u64
+    } else if data_type == dba_DT_BYTE_COLOR {
+        scalar = BulkScalar.Float
+        width = 4u64
+        stride = 4u64
+    } else if data_type == dba_DT_FLOAT_COLOR || data_type == dba_DT_QUATERNION {
+        scalar = BulkScalar.Float
+        width = 4u64
+        stride = 16u64
+    } else if data_type == 13i64 {
+        scalar = BulkScalar.Float
+        width = 4u64
+        stride = 16u64
+    } else {
+        return .None
+    }
+    .Some(BulkAttrLayout {
+        scalar: scalar
+        width: width
+        stride: stride
+    })
+}
+
+@derive(Copy)
+pub struct BulkMeshCounts {
+    pub verts: u64
+    pub edges: u64
+    pub faces: u64
+    pub corners: u64
+}
+
+priv fn dba_mesh_count_field(mesh: ba_blend.Value, new_name: str, old_name: str) -> Result<u64, ShimError> {
+    let found: Option<ba_blend.Value> = .None
+    match mesh.field(new_name) {
+        .Some(v) => {
+            found = .Some(v)
+        }
+        .None => {}
+    }
+    if found is .None {
+        match mesh.field(old_name) {
+            .Some(v) => {
+                found = .Some(v)
+            }
+            .None => {}
+        }
+    }
+    let count: i64 = match found {
+        .Some(v) => v.int("")
+        .None => 0i64
+    }
+    if count < 0i64 {
+        return .Err(ShimError.invalid("negative mesh count"))
+    }
+    .Ok(count.to_u64())
+}
+
+pub fn bulk_mesh_counts(mesh: ba_blend.Value) -> Result<BulkMeshCounts, ShimError> {
+    let verts = dba_mesh_count_field(mesh, "verts_num", "totvert")?
+    let edges = dba_mesh_count_field(mesh, "edges_num", "totedge")?
+    let faces = dba_mesh_count_field(mesh, "faces_num", "totpoly")?
+    let corners = dba_mesh_count_field(mesh, "corners_num", "totloop")?
+    .Ok(BulkMeshCounts {
+        verts: verts
+        edges: edges
+        faces: faces
+        corners: corners
+    })
+}
+
+pub fn bulk_local_payload(mesh: ba_blend.Value, old: u64) -> Result<[u8], ShimError> from { mesh } {
+    match mesh.file.local_payload(mesh.old, old) {
+        .Some(p) => .Ok(p)
+        .None => .Err(ShimError.removed("missing mesh data block"))
+    }
+}
+
+priv fn dba_mul(a: u64, b: u64, msg: str) -> Result<u64, ShimError> {
+    match ba_core.checked_mul_u64(a, b) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ShimError.range(msg))
+    }
+}
+
+priv fn dba_add(a: u64, b: u64, msg: str) -> Result<u64, ShimError> {
+    match ba_core.checked_add_u64(a, b) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ShimError.range(msg))
+    }
+}
+
+priv fn dba_u64_to_i64(value: u64, msg: str) -> Result<i64, ShimError> {
+    if value > std.i64.MAX.to_u64() {
+        return .Err(ShimError.range(msg))
+    }
+    .Ok(value.to_i64())
+}
+
+pub fn bulk_draw_i16(endian: ba_blend.Endian, bytes: [u8], offset: u64) -> i16 {
+    match endian {
+        .Little => std.bytes.load_i16_le(bytes, offset)
+        .Big => std.bytes.load_i16_be(bytes, offset)
+    }
+}
+
+pub fn bulk_draw_u32(endian: ba_blend.Endian, bytes: [u8], offset: u64) -> u32 {
+    match endian {
+        .Little => std.bytes.load_u32_le(bytes, offset)
+        .Big => std.bytes.load_u32_be(bytes, offset)
+    }
+}
+
+pub fn bulk_draw_i32(endian: ba_blend.Endian, bytes: [u8], offset: u64) -> i32 {
+    match endian {
+        .Little => std.bytes.load_i32_le(bytes, offset)
+        .Big => std.bytes.load_i32_be(bytes, offset)
+    }
+}
+
+pub fn bulk_draw_u64(endian: ba_blend.Endian, bytes: [u8], offset: u64) -> u64 {
+    match endian {
+        .Little => std.bytes.load_u64_le(bytes, offset)
+        .Big => std.bytes.load_u64_be(bytes, offset)
+    }
+}
+
+pub fn bulk_draw_i64(endian: ba_blend.Endian, bytes: [u8], offset: u64) -> i64 {
+    match endian {
+        .Little => std.bytes.load_i64_le(bytes, offset)
+        .Big => std.bytes.load_i64_be(bytes, offset)
+    }
+}
+
+pub fn bulk_draw_f32(endian: ba_blend.Endian, bytes: [u8], offset: u64) -> f32 {
+    std.f32.from_bits(bulk_draw_u32(endian, bytes, offset))
+}
+
+pub fn bulk_draw_ptr(endian: ba_blend.Endian, pointer_size: u64, bytes: [u8], offset: u64) -> Result<u64, ShimError> {
+    if pointer_size == 4u64 {
+        return .Ok(bulk_draw_u32(endian, bytes, offset).to_u64())
+    }
+    if pointer_size == 8u64 {
+        return .Ok(bulk_draw_u64(endian, bytes, offset))
+    }
+    .Err(ShimError.invalid("invalid pointer size"))
+}
+
+priv fn dba_put_u16(endian: ba_blend.Endian, mut dst: [u8], value: u16) {
+    match endian {
+        .Little => {
+            dst[0u64] = (value & 255u16).to_u8()
+            dst[1u64] = (value >> 8u16).to_u8()
+        }
+        .Big => {
+            dst[0u64] = (value >> 8u16).to_u8()
+            dst[1u64] = (value & 255u16).to_u8()
+        }
+    }
+}
+
+priv fn dba_put_u32(endian: ba_blend.Endian, mut dst: [u8], value: u32) {
+    match endian {
+        .Little => {
+            dst[0u64] = (value & 255u32).to_u8()
+            dst[1u64] = ((value >> 8u32) & 255u32).to_u8()
+            dst[2u64] = ((value >> 16u32) & 255u32).to_u8()
+            dst[3u64] = ((value >> 24u32) & 255u32).to_u8()
+        }
+        .Big => {
+            dst[0u64] = ((value >> 24u32) & 255u32).to_u8()
+            dst[1u64] = ((value >> 16u32) & 255u32).to_u8()
+            dst[2u64] = ((value >> 8u32) & 255u32).to_u8()
+            dst[3u64] = (value & 255u32).to_u8()
+        }
+    }
+}
+
+priv fn dba_put_u64(endian: ba_blend.Endian, mut dst: [u8], value: u64) {
+    match endian {
+        .Little => {
+            dst[0u64] = (value & 255u64).to_u8()
+            dst[1u64] = ((value >> 8u64) & 255u64).to_u8()
+            dst[2u64] = ((value >> 16u64) & 255u64).to_u8()
+            dst[3u64] = ((value >> 24u64) & 255u64).to_u8()
+            dst[4u64] = ((value >> 32u64) & 255u64).to_u8()
+            dst[5u64] = ((value >> 40u64) & 255u64).to_u8()
+            dst[6u64] = ((value >> 48u64) & 255u64).to_u8()
+            dst[7u64] = ((value >> 56u64) & 255u64).to_u8()
+        }
+        .Big => {
+            dst[0u64] = ((value >> 56u64) & 255u64).to_u8()
+            dst[1u64] = ((value >> 48u64) & 255u64).to_u8()
+            dst[2u64] = ((value >> 40u64) & 255u64).to_u8()
+            dst[3u64] = ((value >> 32u64) & 255u64).to_u8()
+            dst[4u64] = ((value >> 24u64) & 255u64).to_u8()
+            dst[5u64] = ((value >> 16u64) & 255u64).to_u8()
+            dst[6u64] = ((value >> 8u64) & 255u64).to_u8()
+            dst[7u64] = (value & 255u64).to_u8()
+        }
+    }
+}
+
+pub fn bulk_put_i16(endian: ba_blend.Endian, mut dst: [u8], value: i16) {
+    dba_put_u16(endian, mut dst, value.to_u16())
+}
+
+pub fn bulk_put_i32(endian: ba_blend.Endian, mut dst: [u8], value: i32) {
+    dba_put_u32(endian, mut dst, value.to_u32())
+}
+
+pub fn bulk_put_i64(endian: ba_blend.Endian, mut dst: [u8], value: i64) {
+    dba_put_u64(endian, mut dst, value.to_u64())
+}
+
+pub fn bulk_put_f32(endian: ba_blend.Endian, mut dst: [u8], value: f32) {
+    dba_put_u32(endian, mut dst, std.f32.to_bits(value))
+}
+
+pub fn bulk_put_ptr(endian: ba_blend.Endian, pointer_size: u64, mut dst: [u8], value: u64) -> Result<(), ShimError> {
+    if pointer_size == 4u64 {
+        if value > 4294967295u64 {
+            return .Err(ShimError.range("pointer out of range"))
+        }
+        dba_put_u32(endian, mut dst, value.to_u32())
+        return .Ok(())
+    }
+    if pointer_size == 8u64 {
+        dba_put_u64(endian, mut dst, value)
+        return .Ok(())
+    }
+    .Err(ShimError.invalid("invalid pointer size"))
+}
+
+pub fn bulk_field_offset(dna: ba_blend.Dna, ty: str, field: str) -> Result<u64, ShimError> {
+    let .Some(index) = dna.find(ty) else {
+        return .Err(ShimError.unsupported("missing SDNA type ${ty}"))
+    }
+    let .Some(found) = dna.field(index, field) else {
+        return .Err(ShimError.unsupported("missing SDNA field ${ty}.${field}"))
+    }
+    .Ok(found.offset)
+}
+
+pub struct BulkAttrInfo {
+    pub index: u64
+    pub name: str
+    pub data_type: i64
+    pub domain: i64
+    pub values_old: u64
+    pub data_ptr: u64
+    pub storage_type: i64
+    pub size: u64
+    pub single: bool
+}
+
+pub fn bulk_collect_attrs(mesh: ba_blend.Value, counts: BulkMeshCounts) -> Result<Vec<BulkAttrInfo>, ShimError> {
+    let raw_count = mesh.int("attribute_storage.dna_attributes_num")
+    if raw_count <= 0i64 {
+        return .Ok(Vec.new<BulkAttrInfo>())
+    }
+    let count = raw_count.to_u64()
+    let cap = if count < 65536u64 { count } else { 65536u64 }
+    let out = Vec.with_capacity<BulkAttrInfo>(cap)
+    let arr = mesh.array("attribute_storage.dna_attributes")
+    let lim = if count < arr.len() { count } else { arr.len() }
+    let index: u64 = 0u64
+    while index < lim {
+        let attr = arr[index]
+        let name = attr.string("name")
+        if !name.is_empty() {
+            let data_type = attr.int("data_type")
+            let domain = attr.int("domain")
+            let storage_type = attr.int("storage_type")
+            let data_ptr = attr.ptr("data")
+            if data_ptr != 0u64 {
+                let domain_count: u64 = if domain == dba_DOMAIN_POINT {
+                    counts.verts
+                } else if domain == dba_DOMAIN_EDGE {
+                    counts.edges
+                } else if domain == dba_DOMAIN_FACE {
+                    counts.faces
+                } else if domain == dba_DOMAIN_CORNER {
+                    counts.corners
+                } else {
+                    1u64
+                }
+                let values_old: u64 = 0u64
+                let size: i64 = 0i64
+                let single: bool = false
+                if storage_type == 0i64 {
+                    let followed = attr.follow("data")
+                    if followed is .Some(array) && array.ty == "AttributeArray" {
+                        values_old = array.ptr("data")
+                        size = array.int("size")
+                        single = array.int("is_single") != 0i64
+                    } else {
+                        let bytes = bulk_local_payload(mesh, data_ptr)?
+                        let endian = mesh.file.header.endian
+                        let pointer = mesh.file.header.pointer_size
+                        let data_off = bulk_field_offset(mesh.file.dna, "AttributeArray", "data")?
+                        let size_off = bulk_field_offset(mesh.file.dna, "AttributeArray", "size")?
+                        let single_off = bulk_field_offset(mesh.file.dna, "AttributeArray", "is_single")?
+                        values_old = bulk_draw_ptr(endian, pointer, bytes, data_off)?
+                        size = bulk_draw_i64(endian, bytes, size_off)
+                        if single_off < bytes.len() && bytes[single_off] != 0u8 {
+                            single = true
+                        }
+                    }
+                } else if storage_type == 1i64 {
+                    let followed = attr.follow("data")
+                    if followed is .Some(single_val) && single_val.ty == "AttributeSingle" {
+                        values_old = single_val.ptr("data")
+                        size = dba_u64_to_i64(domain_count, "attribute too large")?
+                        single = true
+                    } else {
+                        let bytes = bulk_local_payload(mesh, data_ptr)?
+                        let endian = mesh.file.header.endian
+                        let pointer = mesh.file.header.pointer_size
+                        let data_off = bulk_field_offset(mesh.file.dna, "AttributeSingle", "data")?
+                        values_old = bulk_draw_ptr(endian, pointer, bytes, data_off)?
+                        size = dba_u64_to_i64(domain_count, "attribute too large")?
+                        single = true
+                    }
+                } else {
+                    size = 0i64
+                }
+                if storage_type == 0i64 || storage_type == 1i64 {
+                    if size < 0i64 {
+                        return .Err(ShimError.invalid("negative attribute size"))
+                    }
+                    let size_u = size.to_u64()
+                    if !(values_old == 0u64 && size_u != 0u64) {
+                        out.push(BulkAttrInfo {
+                            index: index
+                            name: name
+                            data_type: data_type
+                            domain: domain
+                            values_old: values_old
+                            data_ptr: data_ptr
+                            storage_type: storage_type
+                            size: size_u
+                            single: single
+                        })
+                    }
+                }
+            }
+        }
+        index = index + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dba_opt_i64_matches(opt: Option<i64>, value: i64) -> bool {
+    match opt {
+        .Some(v) => v == value
+        .None => true
+    }
+}
+
+pub fn bulk_find_attr(attrs: [BulkAttrInfo], name: str, domain: Option<i64>, data_type: Option<i64>) -> Option<BulkAttrInfo> {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let a = attrs[i]
+        if a.name == name && dba_opt_i64_matches(domain, a.domain) && dba_opt_i64_matches(data_type, a.data_type) {
+            return .Some(a.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn bulk_attr_name_exists(attrs: [BulkAttrInfo], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn bulk_read_attr_floats(mesh: ba_blend.Value, attr: BulkAttrInfo, expected: Option<u64>, width: u64) -> Result<Vec<f32>, ShimError> {
+    let .Some(layout) = bulk_attr_layout(attr.data_type) else {
+        return .Err(ShimError.value("unsupported attribute type ${attr.data_type}"))
+    }
+    if layout.scalar != BulkScalar.Float {
+        return .Err(ShimError.value("expected a float collection, got integer attribute '${attr.name}'"))
+    }
+    if layout.width != width {
+        return .Err(ShimError.value("${attr.name}: expected width ${layout.width}, got ${width}"))
+    }
+    match expected {
+        .Some(exp) => {
+            if attr.size != exp {
+                return .Err(ShimError.value("${attr.name}: attribute has ${attr.size} items, expected ${exp}"))
+            }
+        }
+        .None => {}
+    }
+    let count = attr.size
+    if count == 0u64 {
+        return .Ok(Vec.new<f32>())
+    }
+    let bytes = bulk_local_payload(mesh, attr.values_old)?
+    let items: u64 = if attr.single { 1u64 } else { attr.size }
+    let need = dba_mul(items, layout.stride, "attribute too large")?
+    if bytes.len() < need {
+        return .Err(ShimError.value("truncated attribute '${attr.name}'"))
+    }
+    let endian = mesh.file.header.endian
+    let out = Vec.with_capacity<f32>(std.u64.saturating_mul(count, width))
+    let i: u64 = 0u64
+    while i < count {
+        let item: u64 = if attr.single { 0u64 } else { i }
+        let base = item * layout.stride
+        if attr.data_type == dba_DT_FLOAT || attr.data_type == dba_DT_FLOAT2 || attr.data_type == dba_DT_FLOAT3 || attr.data_type == dba_DT_FLOAT_COLOR || attr.data_type == dba_DT_QUATERNION || attr.data_type == 13i64 {
+            let c: u64 = 0u64
+            while c < width {
+                out.push(bulk_draw_f32(endian, bytes, base + c * 4u64))
+                c = c + 1u64
+            }
+        } else if attr.data_type == dba_DT_BYTE_COLOR {
+            let c: u64 = 0u64
+            while c < 4u64 {
+                let byte = bytes[base + c]
+                if c < 3u64 {
+                    out.push(dba_srgb_to_linear(byte))
+                } else {
+                    out.push(byte.to_f32() / 255.0f32)
+                }
+                c = c + 1u64
+            }
+        } else {
+            return .Err(ShimError.value("unsupported float attribute type"))
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dba_srgb_to_linear(byte: u8) -> f32 {
+    let value = byte.to_f32() / 255.0f32
+    if value <= 0.04045f32 {
+        value / 12.92f32
+    } else {
+        std.f32.pow((value + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+pub fn bulk_read_attr_ints(mesh: ba_blend.Value, attr: BulkAttrInfo, expected: Option<u64>, width: u64) -> Result<Vec<i32>, ShimError> {
+    let .Some(layout) = bulk_attr_layout(attr.data_type) else {
+        return .Err(ShimError.value("unsupported attribute type ${attr.data_type}"))
+    }
+    if layout.scalar != BulkScalar.Int {
+        return .Err(ShimError.value("expected an integer collection, got float attribute '${attr.name}'"))
+    }
+    if layout.width != width {
+        return .Err(ShimError.value("${attr.name}: expected width ${layout.width}, got ${width}"))
+    }
+    match expected {
+        .Some(exp) => {
+            if attr.size != exp {
+                return .Err(ShimError.value("${attr.name}: attribute has ${attr.size} items, expected ${exp}"))
+            }
+        }
+        .None => {}
+    }
+    let count = attr.size
+    if count == 0u64 {
+        return .Ok(Vec.new<i32>())
+    }
+    let bytes = bulk_local_payload(mesh, attr.values_old)?
+    let items: u64 = if attr.single { 1u64 } else { attr.size }
+    let need = dba_mul(items, layout.stride, "attribute too large")?
+    if bytes.len() < need {
+        return .Err(ShimError.value("truncated attribute '${attr.name}'"))
+    }
+    let endian = mesh.file.header.endian
+    let out = Vec.with_capacity<i32>(std.u64.saturating_mul(count, width))
+    let i: u64 = 0u64
+    while i < count {
+        let item: u64 = if attr.single { 0u64 } else { i }
+        let base = item * layout.stride
+        if attr.data_type == dba_DT_BOOL {
+            if bytes[base] != 0u8 {
+                out.push(1i32)
+            } else {
+                out.push(0i32)
+            }
+        } else if attr.data_type == dba_DT_INT8 {
+            out.push(bytes[base].to_i8().to_i32())
+        } else if attr.data_type == dba_DT_INT16_2D {
+            let c: u64 = 0u64
+            while c < 2u64 {
+                out.push(bulk_draw_i16(endian, bytes, base + c * 2u64).to_i32())
+                c = c + 1u64
+            }
+        } else if attr.data_type == dba_DT_INT32 {
+            out.push(bulk_draw_i32(endian, bytes, base))
+        } else if attr.data_type == dba_DT_INT32_2D {
+            let c: u64 = 0u64
+            while c < 2u64 {
+                out.push(bulk_draw_i32(endian, bytes, base + c * 4u64))
+                c = c + 1u64
+            }
+        } else {
+            return .Err(ShimError.value("unsupported integer attribute type"))
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_extracted_mesh(mesh: ba_blend.Value) -> Result<ba_blend.Mesh, ShimError> {
+    match mesh.file.mesh(mesh.old) {
+        .Ok(m) => .Ok(m)
+        .Err(e) => .Err(ShimError.from_blend(e))
+    }
+}
+
+pub fn bulk_read_positions(mesh: ba_blend.Value, attrs: [BulkAttrInfo], verts: u64) -> Result<Vec<f32>, ShimError> {
+    match bulk_find_attr(attrs, "position", .Some(dba_DOMAIN_POINT), .Some(dba_DT_FLOAT3)) {
+        .Some(attr) => {
+            return bulk_read_attr_floats(mesh, attr, .Some(verts), 3u64)
+        }
+        .None => {}
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.positions.len() != verts {
+        return .Err(ShimError.value("mesh position count mismatch"))
+    }
+    let out = Vec.with_capacity<f32>(std.u64.saturating_mul(verts, 3u64))
+    let i: u64 = 0u64
+    while i < extracted.positions.len() {
+        let p = extracted.positions[i]
+        out.push(p[0u64])
+        out.push(p[1u64])
+        out.push(p[2u64])
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_read_normals(mesh: ba_blend.Value, attrs: [BulkAttrInfo], verts: u64) -> Result<Vec<f32>, ShimError> {
+    match bulk_find_attr(attrs, "custom_normal", .Some(dba_DOMAIN_POINT), .Some(dba_DT_FLOAT3)) {
+        .Some(attr) => {
+            return bulk_read_attr_floats(mesh, attr, .Some(verts), 3u64)
+        }
+        .None => {}
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.normals.len() != verts {
+        return .Err(ShimError.value("mesh normal count mismatch"))
+    }
+    let out = Vec.with_capacity<f32>(std.u64.saturating_mul(verts, 3u64))
+    let i: u64 = 0u64
+    while i < extracted.normals.len() {
+        let n = extracted.normals[i]
+        out.push(n[0u64])
+        out.push(n[1u64])
+        out.push(n[2u64])
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_read_corner_verts(mesh: ba_blend.Value, attrs: [BulkAttrInfo], corners: u64) -> Result<Vec<i32>, ShimError> {
+    let found = bulk_find_attr(attrs, ".corner_vert", .Some(dba_DOMAIN_CORNER), Option<i64>.None)
+    if found is .Some(attr) {
+        match bulk_attr_layout(attr.data_type) {
+            .Some(layout) => {
+                if layout.scalar == BulkScalar.Int && layout.width == 1u64 {
+                    return bulk_read_attr_ints(mesh, attr, .Some(corners), 1u64)
+                }
+            }
+            .None => {}
+        }
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.corner_verts.len() != corners {
+        return .Err(ShimError.value("mesh corner vertex count mismatch"))
+    }
+    .Ok(extracted.corner_verts.clone())
+}
+
+pub fn bulk_read_corner_edges(mesh: ba_blend.Value, attrs: [BulkAttrInfo], corners: u64) -> Result<Vec<i32>, ShimError> {
+    let found = bulk_find_attr(attrs, ".corner_edge", .Some(dba_DOMAIN_CORNER), Option<i64>.None)
+    if found is .Some(attr) {
+        match bulk_attr_layout(attr.data_type) {
+            .Some(layout) => {
+                if layout.scalar == BulkScalar.Int && layout.width == 1u64 {
+                    return bulk_read_attr_ints(mesh, attr, .Some(corners), 1u64)
+                }
+            }
+            .None => {}
+        }
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.corner_edges.len() != corners {
+        return .Err(ShimError.value("mesh corner edge count mismatch"))
+    }
+    .Ok(extracted.corner_edges.clone())
+}
+
+priv fn dba_try_face_offsets(mesh: ba_blend.Value, name: str, faces: u64) -> Result<Option<Vec<i32>>, ShimError> {
+    let old = mesh.ptr(name)
+    if old == 0u64 {
+        return .Ok(.None)
+    }
+    let bytes = bulk_local_payload(mesh, old)?
+    let need = dba_mul(faces + 1u64, 4u64, "mesh too large")?
+    if bytes.len() < need {
+        return .Ok(.None)
+    }
+    let endian = mesh.file.header.endian
+    let out = Vec.with_capacity<i32>(faces + 1u64)
+    let i: u64 = 0u64
+    while i <= faces {
+        out.push(bulk_draw_i32(endian, bytes, i * 4u64))
+        i = i + 1u64
+    }
+    .Ok(.Some(out))
+}
+
+pub fn bulk_read_face_offsets(mesh: ba_blend.Value, faces: u64) -> Result<Vec<i32>, ShimError> {
+    let first = dba_try_face_offsets(mesh, "poly_offset_indices", faces)?
+    if first is .Some(v) {
+        return .Ok(v)
+    }
+    let second = dba_try_face_offsets(mesh, "face_offset_indices", faces)?
+    if second is .Some(v) {
+        return .Ok(v)
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if faces == 0u64 {
+        return .Ok(Vec.new<i32>())
+    }
+    if extracted.face_offsets.len() != faces + 1u64 {
+        return .Err(ShimError.value("missing mesh face offsets"))
+    }
+    .Ok(extracted.face_offsets.clone())
+}
+
+pub fn bulk_read_material_indices(mesh: ba_blend.Value, attrs: [BulkAttrInfo], faces: u64) -> Result<Vec<i32>, ShimError> {
+    match bulk_find_attr(attrs, "material_index", .Some(dba_DOMAIN_FACE), .Some(dba_DT_INT32)) {
+        .Some(attr) => {
+            return bulk_read_attr_ints(mesh, attr, .Some(faces), 1u64)
+        }
+        .None => {}
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.material_indices.len() != faces {
+        return .Err(ShimError.value("mesh material index count mismatch"))
+    }
+    .Ok(extracted.material_indices.clone())
+}
+
+priv fn dba_poly_at(positions: [f32], v: i32) -> Result<[f64; 3], ShimError> {
+    if v < 0i32 {
+        return .Err(ShimError.invalid("polygon vertex index out of range"))
+    }
+    let i = v.to_u64()
+    let nverts = positions.len() / 3u64
+    if i >= nverts {
+        return .Err(ShimError.invalid("polygon vertex index out of range"))
+    }
+    .Ok([
+        positions[i * 3u64].to_f64()
+        positions[i * 3u64 + 1u64].to_f64()
+        positions[i * 3u64 + 2u64].to_f64()
+    ])
+}
+
+pub fn bulk_newell_polygon_vec(positions: [f32], verts: [i32]) -> Result<[f64; 3], ShimError> {
+    if verts.is_empty() {
+        return .Ok([0.0f64, 0.0f64, 0.0f64])
+    }
+    let sum = [0.0f64, 0.0f64, 0.0f64]
+    let prev: [f64; 3] = dba_poly_at(positions, verts[verts.len() - 1u64])?
+    let i: u64 = 0u64
+    while i < verts.len() {
+        let curr = dba_poly_at(positions, verts[i])?
+        sum[0u64] = sum[0u64] + (prev[1u64] - curr[1u64]) * (prev[2u64] + curr[2u64])
+        sum[1u64] = sum[1u64] + (prev[2u64] - curr[2u64]) * (prev[0u64] + curr[0u64])
+        sum[2u64] = sum[2u64] + (prev[0u64] - curr[0u64]) * (prev[1u64] + curr[1u64])
+        prev = curr
+        i = i + 1u64
+    }
+    .Ok(sum)
+}
+
+pub fn bulk_read_polygon_normals(mesh: ba_blend.Value, attrs: [BulkAttrInfo], counts: BulkMeshCounts) -> Result<Vec<f32>, ShimError> {
+    if counts.faces == 0u64 {
+        return .Ok(Vec.new<f32>())
+    }
+    let positions = bulk_read_positions(mesh, attrs, counts.verts)?
+    let corners = bulk_read_corner_verts(mesh, attrs, counts.corners)?
+    let offsets = bulk_read_face_offsets(mesh, counts.faces)?
+    let out = Vec.with_capacity<f32>(std.u64.saturating_mul(counts.faces, 3u64))
+    let k: u64 = 0u64
+    while k + 1u64 < offsets.len() {
+        let start_i = offsets[k]
+        let end_i = offsets[k + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .Err(ShimError.invalid("negative face offset"))
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > corners.len() {
+            return .Err(ShimError.invalid("face offset outside corners"))
+        }
+        let n = bulk_newell_polygon_vec(positions.view_of(), corners[start..end])?
+        let n0 = n[0u64]
+        let n1 = n[1u64]
+        let n2 = n[2u64]
+        let length = std.f64.sqrt(n0 * n0 + n1 * n1 + n2 * n2)
+        if length > 0.0f64 && std.f64.is_finite(length) {
+            out.push((n0 / length).to_f32())
+            out.push((n1 / length).to_f32())
+            out.push((n2 / length).to_f32())
+        } else {
+            out.push(0.0f32)
+            out.push(0.0f32)
+            out.push(0.0f32)
+        }
+        k = k + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_read_polygon_centers(mesh: ba_blend.Value, attrs: [BulkAttrInfo], counts: BulkMeshCounts) -> Result<Vec<f32>, ShimError> {
+    if counts.faces == 0u64 {
+        return .Ok(Vec.new<f32>())
+    }
+    let positions = bulk_read_positions(mesh, attrs, counts.verts)?
+    let nverts = positions.len() / 3u64
+    let corners = bulk_read_corner_verts(mesh, attrs, counts.corners)?
+    let offsets = bulk_read_face_offsets(mesh, counts.faces)?
+    let out = Vec.with_capacity<f32>(std.u64.saturating_mul(counts.faces, 3u64))
+    let k: u64 = 0u64
+    while k + 1u64 < offsets.len() {
+        let start_i = offsets[k]
+        let end_i = offsets[k + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .Err(ShimError.invalid("negative face offset"))
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > corners.len() {
+            return .Err(ShimError.invalid("face offset outside corners"))
+        }
+        if start == end {
+            out.push(0.0f32)
+            out.push(0.0f32)
+            out.push(0.0f32)
+        } else {
+            let sum = [0.0f64, 0.0f64, 0.0f64]
+            let ci: u64 = start
+            while ci < end {
+                let v = corners[ci]
+                if v < 0i32 {
+                    return .Err(ShimError.invalid("polygon vertex index out of range"))
+                }
+                let i = v.to_u64()
+                if i >= nverts {
+                    return .Err(ShimError.invalid("polygon vertex index out of range"))
+                }
+                sum[0u64] = sum[0u64] + positions[i * 3u64].to_f64()
+                sum[1u64] = sum[1u64] + positions[i * 3u64 + 1u64].to_f64()
+                sum[2u64] = sum[2u64] + positions[i * 3u64 + 2u64].to_f64()
+                ci = ci + 1u64
+            }
+            let inv = 1.0f64 / (end - start).to_f64()
+            out.push((sum[0u64] * inv).to_f32())
+            out.push((sum[1u64] * inv).to_f32())
+            out.push((sum[2u64] * inv).to_f32())
+        }
+        k = k + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_read_polygon_areas(mesh: ba_blend.Value, attrs: [BulkAttrInfo], counts: BulkMeshCounts) -> Result<Vec<f32>, ShimError> {
+    if counts.faces == 0u64 {
+        return .Ok(Vec.new<f32>())
+    }
+    let positions = bulk_read_positions(mesh, attrs, counts.verts)?
+    let corners = bulk_read_corner_verts(mesh, attrs, counts.corners)?
+    let offsets = bulk_read_face_offsets(mesh, counts.faces)?
+    let out = Vec.with_capacity<f32>(counts.faces)
+    let k: u64 = 0u64
+    while k + 1u64 < offsets.len() {
+        let start_i = offsets[k]
+        let end_i = offsets[k + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .Err(ShimError.invalid("negative face offset"))
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > corners.len() {
+            return .Err(ShimError.invalid("face offset outside corners"))
+        }
+        let n = bulk_newell_polygon_vec(positions.view_of(), corners[start..end])?
+        let n0 = n[0u64]
+        let n1 = n[1u64]
+        let n2 = n[2u64]
+        let length = std.f64.sqrt(n0 * n0 + n1 * n1 + n2 * n2)
+        out.push((0.5f64 * length).to_f32())
+        k = k + 1u64
+    }
+    .Ok(out)
+}
+
+/// One loop-triangle produced by polygon triangulation, matching Blender's
+/// `MeshLoopTriangle` RNA record.
+pub struct MeshLoopTriangle {
+    pub vertices: [i32; 3]
+    pub loops: [i32; 3]
+    pub polygon_index: i32
+    pub material_index: i32
+    pub use_smooth: bool
+    pub normal: [f32; 3]
+    pub area: f32
+}
+
+pub fn bulk_read_edge_verts(mesh: ba_blend.Value, attrs: [BulkAttrInfo], edges: u64) -> Result<Vec<i32>, ShimError> {
+    match bulk_find_attr(attrs, ".edge_verts", .Some(dba_DOMAIN_EDGE), .Some(dba_DT_INT32_2D)) {
+        .Some(attr) => {
+            return bulk_read_attr_ints(mesh, attr, .Some(edges), 2u64)
+        }
+        .None => {}
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.edges.len() != edges {
+        return .Err(ShimError.value("mesh edge count mismatch"))
+    }
+    let out = Vec.with_capacity<i32>(std.u64.saturating_mul(edges, 2u64))
+    let i: u64 = 0u64
+    while i < extracted.edges.len() {
+        let e = extracted.edges[i]
+        out.push(e[0u64])
+        out.push(e[1u64])
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_read_edge_bool_attr(mesh: ba_blend.Value, attrs: [BulkAttrInfo], name: str, edges: u64) -> Result<Vec<i32>, ShimError> {
+    match bulk_find_attr(attrs, name, .Some(dba_DOMAIN_EDGE), .Some(dba_DT_BOOL)) {
+        .Some(attr) => {
+            return bulk_read_attr_ints(mesh, attr, .Some(edges), 1u64)
+        }
+        .None => {}
+    }
+    if name == "sharp_edge" {
+        let extracted = bulk_extracted_mesh(mesh)?
+        if extracted.sharp_edge.len() == edges {
+            let out = Vec.with_capacity<i32>(edges)
+            let i: u64 = 0u64
+            while i < edges {
+                if extracted.sharp_edge[i] {
+                    out.push(1i32)
+                } else {
+                    out.push(0i32)
+                }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+    }
+    .Ok(Vec.filled<i32>(edges, 0i32))
+}
+
+pub fn bulk_read_edge_float_attr(mesh: ba_blend.Value, attrs: [BulkAttrInfo], name: str, edges: u64) -> Result<Vec<f32>, ShimError> {
+    match bulk_find_attr(attrs, name, .Some(dba_DOMAIN_EDGE), .Some(dba_DT_FLOAT)) {
+        .Some(attr) => {
+            return bulk_read_attr_floats(mesh, attr, .Some(edges), 1u64)
+        }
+        .None => {}
+    }
+    .Ok(Vec.filled<f32>(edges, 0.0f32))
+}
+
+priv fn dba_tri_pos(positions: [f32], v: i32) -> [f64; 3] {
+    let nverts = positions.len() / 3u64
+    if v >= 0i32 {
+        let i = v.to_u64()
+        if i < nverts {
+            return [
+                positions[i * 3u64].to_f64()
+                positions[i * 3u64 + 1u64].to_f64()
+                positions[i * 3u64 + 2u64].to_f64()
+            ]
+        }
+    }
+    [0.0f64, 0.0f64, 0.0f64]
+}
+
+pub fn bulk_tri_normal_area(positions: [f32], v0: i32, v1: i32, v2: i32) -> ([f32; 3], f32) {
+    let a = dba_tri_pos(positions, v0)
+    let b = dba_tri_pos(positions, v1)
+    let c = dba_tri_pos(positions, v2)
+    let ab = [b[0u64] - a[0u64], b[1u64] - a[1u64], b[2u64] - a[2u64]]
+    let ac = [c[0u64] - a[0u64], c[1u64] - a[1u64], c[2u64] - a[2u64]]
+    let cross = [
+        ab[1u64] * ac[2u64] - ab[2u64] * ac[1u64]
+        ab[2u64] * ac[0u64] - ab[0u64] * ac[2u64]
+        ab[0u64] * ac[1u64] - ab[1u64] * ac[0u64]
+    ]
+    let length = std.f64.sqrt(cross[0u64] * cross[0u64] + cross[1u64] * cross[1u64] + cross[2u64] * cross[2u64])
+    if length > 1e-30f64 {
+        return (
+            [
+                (cross[0u64] / length).to_f32()
+                (cross[1u64] / length).to_f32()
+                (cross[2u64] / length).to_f32()
+            ],
+            (0.5f64 * length).to_f32()
+        )
+    }
+    ([0.0f32, 0.0f32, 1.0f32], 0.0f32)
+}
+
+priv fn dba_tri_p2(positions: [f32], v: i32, u_axis: u64, v_axis: u64, flip: bool) -> [f64; 2] {
+    let nverts = positions.len() / 3u64
+    if v >= 0i32 {
+        let i = v.to_u64()
+        if i < nverts {
+            let x = positions[i * 3u64 + u_axis].to_f64()
+            let y = positions[i * 3u64 + v_axis].to_f64()
+            if flip {
+                return [y, x]
+            }
+            return [x, y]
+        }
+    }
+    [0.0f64, 0.0f64]
+}
+
+priv fn dba_tri_cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0u64] - a[0u64]) * (c[1u64] - a[1u64]) - (b[1u64] - a[1u64]) * (c[0u64] - a[0u64])
+}
+
+priv fn dba_tri_in_tri(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let c1 = dba_tri_cross2(a, b, p)
+    let c2 = dba_tri_cross2(b, c, p)
+    let c3 = dba_tri_cross2(c, a, p)
+    c1 >= -1e-12f64 && c2 >= -1e-12f64 && c3 >= -1e-12f64
+}
+
+pub fn bulk_triangulate_face_loops(positions: [f32], verts: [i32], start_loop: u64) -> Vec<[u64; 3]> {
+    let n = verts.len()
+    let tris = Vec.new<[u64; 3]>()
+    if n < 3u64 {
+        return tris
+    }
+    if n == 3u64 {
+        if verts[0u64] != verts[1u64] && verts[1u64] != verts[2u64] && verts[0u64] != verts[2u64] {
+            tris.push([start_loop, start_loop + 1u64, start_loop + 2u64])
+        }
+        return tris
+    }
+    let ring = Vec.with_capacity<(u64, i32)>(n)
+    let offset: u64 = 0u64
+    while offset < n {
+        let v = verts[offset]
+        let keep = true
+        if ring.len() > 0u64 {
+            let last = ring[ring.len() - 1u64]
+            if last.1 == v {
+                keep = false
+            }
+        }
+        if keep {
+            ring.push((start_loop + offset, v))
+        }
+        offset = offset + 1u64
+    }
+    if ring.len() > 1u64 && ring[0u64].1 == ring[ring.len() - 1u64].1 {
+        std.Vec.truncate(mut ring, ring.len() - 1u64)
+    }
+    let m = ring.len()
+    if m < 3u64 {
+        return tris
+    }
+    if m == 3u64 {
+        if ring[0u64].1 != ring[1u64].1 && ring[1u64].1 != ring[2u64].1 && ring[0u64].1 != ring[2u64].1 {
+            tris.push([ring[0u64].0, ring[1u64].0, ring[2u64].0])
+        }
+        return tris
+    }
+    if m == 4u64 {
+        tris.push([ring[0u64].0, ring[1u64].0, ring[2u64].0])
+        tris.push([ring[0u64].0, ring[2u64].0, ring[3u64].0])
+        return tris
+    }
+    let ring_verts = Vec.with_capacity<i32>(m)
+    let ri: u64 = 0u64
+    while ri < m {
+        ring_verts.push(ring[ri].1)
+        ri = ri + 1u64
+    }
+    let normal: [f64; 3] = match bulk_newell_polygon_vec(positions, ring_verts.view_of()) {
+        .Ok(v) => v
+        .Err(_) => [0.0f64, 0.0f64, 1.0f64]
+    }
+    let ax = std.f64.abs(normal[0u64])
+    let ay = std.f64.abs(normal[1u64])
+    let az = std.f64.abs(normal[2u64])
+    let u_axis: u64 = 0u64
+    let v_axis: u64 = 1u64
+    let flip: bool = false
+    if az >= ax && az >= ay {
+        u_axis = 0u64
+        v_axis = 1u64
+        flip = normal[2u64] < 0.0f64
+    } else if ax >= ay {
+        u_axis = 1u64
+        v_axis = 2u64
+        flip = normal[0u64] < 0.0f64
+    } else {
+        u_axis = 2u64
+        v_axis = 0u64
+        flip = normal[1u64] < 0.0f64
+    }
+    let rem = Vec.with_capacity<(u64, i32)>(m)
+    ri = 0u64
+    while ri < m {
+        rem.push(ring[ri])
+        ri = ri + 1u64
+    }
+    while rem.len() > 3u64 {
+        let len = rem.len()
+        let clipped = false
+        let i: u64 = 0u64
+        while i < len {
+            let prev_idx = (i + len - 1u64) % len
+            let next_idx = (i + 1u64) % len
+            let prev = rem[prev_idx]
+            let curr = rem[i]
+            let next = rem[next_idx]
+            let pa = dba_tri_p2(positions, prev.1, u_axis, v_axis, flip)
+            let pb = dba_tri_p2(positions, curr.1, u_axis, v_axis, flip)
+            let pc = dba_tri_p2(positions, next.1, u_axis, v_axis, flip)
+            if dba_tri_cross2(pa, pb, pc) <= 1e-12f64 {
+                i = i + 1u64
+                continue
+            }
+            let has_inside = false
+            let j: u64 = 0u64
+            while j < len {
+                if j != prev_idx && j != i && j != next_idx {
+                    let vj = rem[j].1
+                    if vj != prev.1 && vj != curr.1 && vj != next.1 {
+                        let pj = dba_tri_p2(positions, vj, u_axis, v_axis, flip)
+                        if dba_tri_in_tri(pj, pa, pb, pc) {
+                            has_inside = true
+                            break
+                        }
+                    }
+                }
+                j = j + 1u64
+            }
+            if !has_inside {
+                if prev.1 != curr.1 && curr.1 != next.1 && prev.1 != next.1 {
+                    tris.push([prev.0, curr.0, next.0])
+                }
+                let shift = i
+                while shift + 1u64 < rem.len() {
+                    let next_item = rem[shift + 1u64]
+                    rem[shift] = next_item
+                    shift = shift + 1u64
+                }
+                std.Vec.truncate(mut rem, rem.len() - 1u64)
+                clipped = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !clipped {
+            let first = rem[0u64]
+            let k: u64 = 1u64
+            while k + 1u64 < rem.len() {
+                let a = rem[k]
+                let b = rem[k + 1u64]
+                if first.1 != a.1 && a.1 != b.1 && first.1 != b.1 {
+                    tris.push([first.0, a.0, b.0])
+                }
+                k = k + 1u64
+            }
+            return tris
+        }
+    }
+    if rem.len() == 3u64 && rem[0u64].1 != rem[1u64].1 && rem[1u64].1 != rem[2u64].1 && rem[0u64].1 != rem[2u64].1 {
+        tris.push([rem[0u64].0, rem[1u64].0, rem[2u64].0])
+    }
+    tris
+}
+
+priv fn dba_flatten_positions(mesh: ba_blend.Mesh) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(std.u64.saturating_mul(mesh.positions.len(), 3u64))
+    let i: u64 = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        out.push(p[0u64])
+        out.push(p[1u64])
+        out.push(p[2u64])
+        i = i + 1u64
+    }
+    out
+}
+
+/// The faces of a mesh in triangles: three corners each, and the face they are from.
+pub fn face_triangles(mesh: ba_blend.Mesh) -> Vec<([u64; 3], u64)> {
+    let positions = dba_flatten_positions(mesh)
+    let out = Vec.with_capacity<([u64; 3], u64)>(mesh.corner_verts.len())
+    let face: u64 = 0u64
+    let face_count = mesh.face_count()
+    while face < face_count {
+        match mesh.face_verts(face) {
+            .Some(verts) => {
+                let start_i = mesh.face_offsets[face]
+                if start_i >= 0i32 {
+                    let start = start_i.to_u64()
+                    let triangles = bulk_triangulate_face_loops(positions.view_of(), verts, start)
+                    let ti: u64 = 0u64
+                    while ti < triangles.len() {
+                        out.push((triangles[ti], face))
+                        ti = ti + 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+        face = face + 1u64
+    }
+    out
+}
+
+pub fn bulk_compute_loop_triangles(mesh: ba_blend.Value, attrs: [BulkAttrInfo], counts: BulkMeshCounts) -> Result<Vec<MeshLoopTriangle>, ShimError> {
+    if counts.faces == 0u64 || counts.corners == 0u64 {
+        return .Ok(Vec.new<MeshLoopTriangle>())
+    }
+    let positions = bulk_read_positions(mesh, attrs, counts.verts)?
+    let corners = bulk_read_corner_verts(mesh, attrs, counts.corners)?
+    let offsets = bulk_read_face_offsets(mesh, counts.faces)?
+    let mat_indices = bulk_read_material_indices(mesh, attrs, counts.faces)?
+    let sharp_faces = bulk_read_sharp_faces(mesh, attrs, counts.faces)?
+    let two_faces = counts.faces * 2u64
+    let cap = if counts.corners > two_faces { counts.corners - two_faces } else { 0u64 }
+    let out = Vec.with_capacity<MeshLoopTriangle>(cap)
+    let k: u64 = 0u64
+    while k + 1u64 < offsets.len() {
+        let start_i = offsets[k]
+        let end_i = offsets[k + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .Err(ShimError.invalid("negative face offset"))
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > corners.len() {
+            return .Err(ShimError.invalid("face offset outside corners"))
+        }
+        let mat: i32 = if k < mat_indices.len() { mat_indices[k] } else { 0i32 }
+        let smooth: bool = if k < sharp_faces.len() { sharp_faces[k] == 0i32 } else { true }
+        let tris = bulk_triangulate_face_loops(positions.view_of(), corners[start..end], start)
+        let ti: u64 = 0u64
+        while ti < tris.len() {
+            let tl = tris[ti]
+            let v0 = corners[tl[0u64]]
+            let v1 = corners[tl[1u64]]
+            let v2 = corners[tl[2u64]]
+            let na = bulk_tri_normal_area(positions.view_of(), v0, v1, v2)
+            out.push(MeshLoopTriangle {
+                vertices: [v0, v1, v2]
+                loops: [tl[0u64].to_i32(), tl[1u64].to_i32(), tl[2u64].to_i32()]
+                polygon_index: k.to_i32()
+                material_index: mat
+                use_smooth: smooth
+                normal: na.0
+                area: na.1
+            })
+            ti = ti + 1u64
+        }
+        k = k + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_read_sharp_faces(mesh: ba_blend.Value, attrs: [BulkAttrInfo], faces: u64) -> Result<Vec<i32>, ShimError> {
+    match bulk_find_attr(attrs, "sharp_face", .Some(dba_DOMAIN_FACE), .Some(dba_DT_BOOL)) {
+        .Some(attr) => {
+            return bulk_read_attr_ints(mesh, attr, .Some(faces), 1u64)
+        }
+        .None => {}
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.sharp_face.len() != faces {
+        return .Err(ShimError.value("mesh sharp face count mismatch"))
+    }
+    let out = Vec.with_capacity<i32>(faces)
+    let i: u64 = 0u64
+    while i < faces {
+        if extracted.sharp_face[i] {
+            out.push(1i32)
+        } else {
+            out.push(0i32)
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_is_uv_component(name: str) -> bool {
+    name == "vector" || name == "uv" || name == "UV" || name == "uvs"
+}
+
+pub struct BulkUvRequest {
+    pub layer: Option<str>
+}
+
+priv fn dba_is_layer_sep(b: u8) -> bool {
+    b == 46u8 || b == 58u8 || b == 47u8 || b == 91u8
+}
+
+priv fn dba_trim_layer_end(s: str, start: u64, end_in: u64) -> u64 {
+    let end = end_in
+    while end > start && s.byte(end - 1u64) == 93u8 {
+        end = end - 1u64
+    }
+    end
+}
+
+pub fn bulk_uv_request(collection: str, attribute: str) -> Result<Option<BulkUvRequest>, ShimError> {
+    let first = ba_core.str_strip_prefix(collection, "uv_layers")
+    let second = if first is .None {
+        ba_core.str_strip_prefix(collection, "uv_layer")
+    } else {
+        Option<str>.None
+    }
+    let rest: str = match first {
+        .Some(r) => r
+        .None => match second {
+            .Some(r) => r
+            .None => return .Ok(Option<BulkUvRequest>.None)
+        }
+    }
+    if !rest.is_empty() {
+        let b = rest.byte(0u64)
+        if !dba_is_layer_sep(b) {
+            return .Ok(Option<BulkUvRequest>.None)
+        }
+    }
+    let start: u64 = 0u64
+    while start < rest.len() {
+        let b = rest.byte(start)
+        if dba_is_layer_sep(b) {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    let end = dba_trim_layer_end(rest, start, rest.len())
+    let trimmed0 = rest[start..end].clone()
+    let uv_stripped = ba_core.str_strip_suffix(trimmed0, ".uv")
+    let data_stripped = if uv_stripped is .None {
+        ba_core.str_strip_suffix(trimmed0, ".data")
+    } else {
+        Option<str>.None
+    }
+    let trimmed: str = match uv_stripped {
+        .Some(t) => t
+        .None => match data_stripped {
+            .Some(t) => t
+            .None => trimmed0.clone()
+        }
+    }
+    let layer_name: Option<str> = if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed.clone())
+    }
+    let component = attribute.clone()
+    let valid: bool = true
+    let split = ba_core.str_rsplit_once(attribute, ".")
+    match split {
+        .Some(pair) => {
+            let (base, last) = pair
+            if bulk_is_uv_component(last) {
+                if layer_name is .Some(l) && l != base {
+                    return .Err(ShimError.value("conflicting UV layer names"))
+                }
+                if layer_name is .None {
+                    layer_name = .Some(base.clone())
+                }
+                component = last
+            }
+        }
+        .None => {}
+    }
+    if !bulk_is_uv_component(component) {
+        if layer_name is .None && !attribute.is_empty() {
+            layer_name = .Some(attribute.clone())
+        } else {
+            valid = attribute.is_empty() && layer_name is .Some(_)
+        }
+    }
+    if !valid {
+        return .Err(ShimError.value("unsupported UV property '${attribute}' (expected 'vector' or 'uv')"))
+    }
+    .Ok(.Some(BulkUvRequest { layer: layer_name }))
+}
+
+pub fn bulk_active_uv_name(mesh: ba_blend.Value, attrs: [BulkAttrInfo]) -> Option<str> {
+    let active = mesh.string("active_uv_map_attribute")
+    if !active.is_empty() {
+        return .Some(active)
+    }
+    let default = mesh.string("default_uv_map_attribute")
+    if !default.is_empty() {
+        return .Some(default)
+    }
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == "UVMap" && attrs[i].domain == dba_DOMAIN_CORNER && attrs[i].data_type == dba_DT_FLOAT2 {
+            return .Some("UVMap")
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < attrs.len() {
+        if attrs[i].domain == dba_DOMAIN_CORNER && attrs[i].data_type == dba_DT_FLOAT2 {
+            return .Some(attrs[i].name.clone())
+        }
+        i = i + 1u64
+    }
+    Option<str>.None
+}
+
+priv fn dba_uv_layer_floats(attr_val: ba_blend.Float2Attribute, corners: u64) -> Result<Vec<f32>, ShimError> {
+    if attr_val.values.len() != corners {
+        return .Err(ShimError.value("UV layer corner count mismatch"))
+    }
+    let out = Vec.with_capacity<f32>(std.u64.saturating_mul(corners, 2u64))
+    let i: u64 = 0u64
+    while i < attr_val.values.len() {
+        let uv = attr_val.values[i]
+        out.push(uv[0u64])
+        out.push(uv[1u64])
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bulk_read_uvs(mesh: ba_blend.Value, attrs: [BulkAttrInfo], corners: u64, requested: Option<str>) -> Result<Vec<f32>, ShimError> {
+    if requested is .Some(name) {
+        match bulk_find_attr(attrs, name, .Some(dba_DOMAIN_CORNER), .Some(dba_DT_FLOAT2)) {
+            .Some(attr) => {
+                return bulk_read_attr_floats(mesh, attr, .Some(corners), 2u64)
+            }
+            .None => {}
+        }
+        let extracted = bulk_extracted_mesh(mesh)?
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < extracted.uv_maps.len() {
+            if extracted.uv_maps[i].name == name {
+                found = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        match found {
+            .Some(idx) => {
+                return dba_uv_layer_floats(extracted.uv_maps[idx], corners)
+            }
+            .None => {}
+        }
+        return .Err(ShimError.missing("UV layer \"${name}\""))
+    }
+    let active_opt = bulk_active_uv_name(mesh, attrs)
+    if active_opt is .Some(name) {
+        match bulk_find_attr(attrs, name, .Some(dba_DOMAIN_CORNER), .Some(dba_DT_FLOAT2)) {
+            .Some(attr) => {
+                return bulk_read_attr_floats(mesh, attr, .Some(corners), 2u64)
+            }
+            .None => {}
+        }
+        let extracted = bulk_extracted_mesh(mesh)?
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < extracted.uv_maps.len() {
+            if extracted.uv_maps[i].name == name {
+                found = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        match found {
+            .Some(idx) => {
+                return dba_uv_layer_floats(extracted.uv_maps[idx], corners)
+            }
+            .None => {}
+        }
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.uv_maps.len() > 0u64 {
+        return dba_uv_layer_floats(extracted.uv_maps[0u64], corners)
+    }
+    .Err(ShimError.missing("no UV layer"))
+}
+
+pub fn bulk_push_candidate(mut candidates: Vec<str>, name: str) {
+    if !name.is_empty() {
+        let i: u64 = 0u64
+        while i < candidates.len() {
+            if candidates[i] == name {
+                return
+            }
+            i = i + 1u64
+        }
+        candidates.push(name.clone())
+    }
+}
+
+priv fn dba_is_attr_component(last: str) -> bool {
+    last == "vector" || last == "color" || last == "color_srgb" || last == "value" || last == "uv" || last == "co" || last == "data"
+}
+
+pub fn bulk_component_split(name: str, mut candidates: Vec<str>) {
+    let split = ba_core.str_rsplit_once(name, ".")
+    match split {
+        .Some(pair) => {
+            let (base, last) = pair
+            if dba_is_attr_component(last) {
+                bulk_push_candidate(mut candidates, base)
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn bulk_attribute_candidates(collection: str, attribute: str) -> Result<Option<Vec<str>>, ShimError> {
+    let candidates = Vec.new<str>()
+    if collection == "attributes" || collection == "attribute" || collection == "color_attributes" || collection == "color_attribute" {
+        bulk_push_candidate(mut candidates, attribute)
+        bulk_component_split(attribute, mut candidates)
+        return .Ok(.Some(candidates))
+    }
+    let prefixes = ["attributes.", "attribute.", "color_attributes.", "color_attribute."]
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        let stripped = ba_core.str_strip_prefix(collection, prefixes[pi])
+        if stripped is .Some(rest) {
+            if attribute.is_empty() || dba_is_attr_component(attribute) {
+                bulk_push_candidate(mut candidates, rest)
+            } else {
+                bulk_push_candidate(mut candidates, "${rest}.${attribute}")
+            }
+            bulk_component_split(rest, mut candidates)
+            return .Ok(.Some(candidates))
+        }
+        pi = pi + 1u64
+    }
+    let colon_prefixes = ["attributes:", "attribute:", "color_attributes:", "color_attribute:"]
+    pi = 0u64
+    while pi < 4u64 {
+        let stripped = ba_core.str_strip_prefix(collection, colon_prefixes[pi])
+        if stripped is .Some(rest) {
+            bulk_push_candidate(mut candidates, "${rest}.${attribute}")
+            bulk_push_candidate(mut candidates, rest)
+            return .Ok(.Some(candidates))
+        }
+        pi = pi + 1u64
+    }
+    .Ok(Option<Vec<str>>.None)
+}
+
+priv fn dba_is_weight_component(s: str) -> bool {
+    s == "weights" || s == "weight" || s == "w" || s == "value"
+}
+
+pub fn bulk_group_request(collection: str, attribute: str) -> Result<Option<str>, ShimError> {
+    let first = ba_core.str_strip_prefix(collection, "vertex_groups")
+    let second = if first is .None {
+        ba_core.str_strip_prefix(collection, "vertex_group")
+    } else {
+        Option<str>.None
+    }
+    let rest: str = match first {
+        .Some(r) => r
+        .None => match second {
+            .Some(r) => r
+            .None => return .Ok(Option<str>.None)
+        }
+    }
+    if !rest.is_empty() {
+        let b = rest.byte(0u64)
+        if !dba_is_layer_sep(b) {
+            return .Ok(Option<str>.None)
+        }
+    }
+    let start: u64 = 0u64
+    while start < rest.len() {
+        let b = rest.byte(start)
+        if dba_is_layer_sep(b) {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    let end = dba_trim_layer_end(rest, start, rest.len())
+    let trimmed0 = rest[start..end].clone()
+    let weights_stripped = ba_core.str_strip_suffix(trimmed0, ".weights")
+    let weight_stripped = if weights_stripped is .None {
+        ba_core.str_strip_suffix(trimmed0, ".weight")
+    } else {
+        Option<str>.None
+    }
+    let trimmed: str = match weights_stripped {
+        .Some(t) => t
+        .None => match weight_stripped {
+            .Some(t) => t
+            .None => trimmed0.clone()
+        }
+    }
+    let group: Option<str> = if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed.clone())
+    }
+    let split = ba_core.str_rsplit_once(attribute, ".")
+    match split {
+        .Some(pair) => {
+            let (base, last) = pair
+            if dba_is_weight_component(last) {
+                if group is .Some(g) && g != base {
+                    return .Err(ShimError.value("conflicting vertex group names"))
+                }
+                if group is .None {
+                    group = .Some(base.clone())
+                }
+            } else if group is .None || !dba_is_weight_component(attribute) {
+                return .Err(ShimError.value("unsupported vertex group property '${attribute}'"))
+            }
+        }
+        .None => {
+            if !dba_is_weight_component(attribute) {
+                return .Err(ShimError.value("unsupported vertex group property '${attribute}'"))
+            }
+        }
+    }
+    let .Some(group_name) = group else {
+        return .Err(ShimError.value("missing vertex group name"))
+    }
+    if group_name.is_empty() || ba_core.str_has_nul(group_name) {
+        return .Err(ShimError.value("invalid vertex group name"))
+    }
+    .Ok(.Some(group_name))
+}
+
+@derive(Copy, Eq)
+pub enum BulkPlacement {
+    MeshNames
+    MeshDefbase
+    ObjectDefbase
+}
+
+pub fn bulk_group_names(mesh: ba_blend.Value, object: Option<ba_blend.Value>) -> (Vec<str>, BulkPlacement, Option<u64>) {
+    let names = Vec.new<str>()
+    let list = mesh.list("vertex_group_names")
+    let i: u64 = 0u64
+    while i < list.len() {
+        names.push(list[i].string("name"))
+        i = i + 1u64
+    }
+    if !names.is_empty() {
+        return (names, BulkPlacement.MeshNames, Option<u64>.None)
+    }
+    match object {
+        .Some(obj) => {
+            let onames = Vec.new<str>()
+            let olist = obj.list("defbase")
+            let j: u64 = 0u64
+            while j < olist.len() {
+                onames.push(olist[j].string("name"))
+                j = j + 1u64
+            }
+            if !onames.is_empty() {
+                return (onames, BulkPlacement.ObjectDefbase, .Some(obj.old))
+            }
+        }
+        .None => {}
+    }
+    let mnames = Vec.new<str>()
+    let mlist = mesh.list("defbase")
+    let k: u64 = 0u64
+    while k < mlist.len() {
+        mnames.push(mlist[k].string("name"))
+        k = k + 1u64
+    }
+    if !mnames.is_empty() {
+        return (mnames, BulkPlacement.MeshDefbase, Option<u64>.None)
+    }
+    let placement = BulkPlacement.MeshNames
+    if mesh.field("vertex_group_names") is .Some(_) {
+        placement = BulkPlacement.MeshNames
+    } else if object is .Some(o) && o.field("defbase") is .Some(_) {
+        placement = BulkPlacement.ObjectDefbase
+    } else if mesh.field("defbase") is .Some(_) {
+        placement = BulkPlacement.MeshDefbase
+    } else {
+        placement = BulkPlacement.MeshNames
+    }
+    let placed: Option<u64> = if placement == BulkPlacement.ObjectDefbase {
+        match object {
+            .Some(o) => .Some(o.old)
+            .None => Option<u64>.None
+        }
+    } else {
+        Option<u64>.None
+    }
+    (Vec.new<str>(), placement, placed)
+}
+
+pub fn bulk_read_group_weights(mesh: ba_blend.Value, object: Option<ba_blend.Value>, group: str, vertices: u64, verts: u64) -> Result<Vec<f32>, ShimError> {
+    if vertices > verts {
+        return .Err(ShimError.range("vertex count ${vertices} exceeds mesh vertex count ${verts}"))
+    }
+    let gn = bulk_group_names(mesh, object)
+    let names = gn.0
+    let index_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == group {
+            index_opt = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(index) = index_opt else {
+        return .Err(ShimError.missing("vertex group \"${group}\""))
+    }
+    let out = Vec.filled<f32>(vertices, 0.0f32)
+    if vertices == 0u64 {
+        return .Ok(out)
+    }
+    let extracted = bulk_extracted_mesh(mesh)?
+    if extracted.weights.is_empty() {
+        return .Ok(out)
+    }
+    if extracted.weights.len() != verts {
+        return .Err(ShimError.value("vertex weight count mismatch"))
+    }
+    let vi: u64 = 0u64
+    while vi < vertices && vi < extracted.weights.len() {
+        let entries = extracted.weights[vi]
+        let j: u64 = 0u64
+        while j < entries.len() {
+            let entry = entries[j]
+            if entry.0.to_u64() == index {
+                out[vi] = entry.1
+                break
+            }
+            j = j + 1u64
+        }
+        vi = vi + 1u64
+    }
+    .Ok(out)
+}
+
+@derive(Copy)
+pub struct BulkLayerInfo {
+    pub data_old: u64
+    pub layers_old: u64
+    pub index: u64
+}
+
+priv fn dba_utf8_or_empty(bs: [u8]) -> str {
+    try {
+        return std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { .. } => {
+            return ""
+        }
+    }
+}
+
+pub fn bulk_find_layer(mesh: ba_blend.Value, domain_field: str, layer_type: i64, name: Option<str>) -> Result<Option<BulkLayerInfo>, ShimError> {
+    let .Some(custom) = mesh.field(domain_field) else {
+        return .Ok(Option<BulkLayerInfo>.None)
+    }
+    let raw_count = custom.int("totlayer")
+    if raw_count <= 0i64 {
+        return .Ok(Option<BulkLayerInfo>.None)
+    }
+    let count = raw_count.to_u64()
+    let layers_old = custom.ptr("layers")
+    if layers_old == 0u64 {
+        return .Ok(Option<BulkLayerInfo>.None)
+    }
+    let sdna: u64 = match mesh.local_block_meta(layers_old) {
+        .Some(meta) => meta.sdna
+        .None => return .Err(ShimError.removed("missing custom data layers"))
+    }
+    if sdna != 0u64 {
+        let arr = custom.array("layers")
+        let lim = if count < arr.len() { count } else { arr.len() }
+        let index: u64 = 0u64
+        while index < lim {
+            let layer_val = arr[index]
+            if layer_val.int("type") == layer_type {
+                let name_ok = if name is .Some(wanted) {
+                    layer_val.string("name") == wanted
+                } else {
+                    true
+                }
+                if name_ok {
+                    let data_old = layer_val.ptr("data")
+                    if data_old != 0u64 {
+                        return .Ok(.Some(BulkLayerInfo {
+                            data_old: data_old
+                            layers_old: layers_old
+                            index: index
+                        }))
+                    }
+                }
+            }
+            index = index + 1u64
+        }
+        return .Ok(Option<BulkLayerInfo>.None)
+    }
+    let endian = mesh.file.header.endian
+    let pointer = mesh.file.header.pointer_size
+    let dna = mesh.file.dna
+    let .Some(layer_sdna) = dna.find("CustomDataLayer") else {
+        return .Err(ShimError.unsupported("missing SDNA type CustomDataLayer"))
+    }
+    let layer_size: u64 = match dna.structure(layer_sdna) {
+        .Some(s) => s.size
+        .None => 0u64
+    }
+    let type_off = bulk_field_offset(dna, "CustomDataLayer", "type")?
+    let name_off = bulk_field_offset(dna, "CustomDataLayer", "name")?
+    let name_size: u64 = match dna.field(layer_sdna, "name") {
+        .Some(field) => field.size
+        .None => 0u64
+    }
+    let data_off = bulk_field_offset(dna, "CustomDataLayer", "data")?
+    let bytes = bulk_local_payload(mesh, layers_old)?
+    let index: u64 = 0u64
+    while index < count {
+        let base = dba_mul(index, layer_size, "layer offset overflow")?
+        let layer_end = dba_add(base, layer_size, "layer offset overflow")?
+        if layer_end > bytes.len() {
+            return .Err(ShimError.value("truncated custom data layers"))
+        }
+        let layer_bytes = bytes[base..layer_end]
+        let ty = bulk_draw_i32(endian, layer_bytes, type_off).to_i64()
+        if ty == layer_type {
+            let name_ok = true
+            if name is .Some(wanted) {
+                let name_end = dba_add(name_off, name_size, "layer offset overflow")?
+                if name_end > layer_bytes.len() {
+                    return .Err(ShimError.value("truncated custom data layer"))
+                }
+                let raw = layer_bytes[name_off..name_end]
+                let slen: u64 = match raw.find_index({ b => b == 0u8 }) {
+                    .Some(pos) => pos
+                    .None => raw.len()
+                }
+                let actual = dba_utf8_or_empty(raw[0u64..slen])
+                if actual != wanted {
+                    name_ok = false
+                }
+            }
+            if name_ok {
+                let data_old = bulk_draw_ptr(endian, pointer, layer_bytes, data_off)?
+                if data_old != 0u64 {
+                    return .Ok(.Some(BulkLayerInfo {
+                        data_old: data_old
+                        layers_old: layers_old
+                        index: index
+                    }))
+                }
+            }
+        }
+        index = index + 1u64
+    }
+    .Ok(Option<BulkLayerInfo>.None)
+}
+
+pub fn bulk_unit_to_byte(value: f32) -> u8 {
+    let v = std.f32.clamp(value, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32
+    v.to_u8()
+}
+
+pub fn bulk_linear_to_srgb(value: f32) -> f32 {
+    if value <= 0.0031308f32 {
+        value * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(value, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+pub fn bulk_read_floats(mesh: ba_blend.Value, object: Option<ba_blend.Value>, collection_in: str, attribute_in: str, width: u64) -> Result<Vec<f32>, ShimError> {
+    let counts = bulk_mesh_counts(mesh)?
+    let attrs = bulk_collect_attrs(mesh, counts)?
+    let uv_opt = bulk_uv_request(collection_in, attribute_in)?
+    if uv_opt is .Some(uv_req) {
+        if width != 2u64 {
+            return .Err(ShimError.value("UV buffers have width 2"))
+        }
+        return bulk_read_uvs(mesh, attrs.view_of(), counts.corners, uv_req.layer)
+    }
+    let group_req = bulk_group_request(collection_in, attribute_in)?
+    if group_req is .Some(group) {
+        if width != 1u64 {
+            return .Err(ShimError.value("vertex group weights have width 1"))
+        }
+        return bulk_read_group_weights(mesh, object, group, counts.verts, counts.verts)
+    }
+    let collection: str = if collection_in == "verts" {
+        "vertices"
+    } else if collection_in == "corners" {
+        "loops"
+    } else if collection_in == "faces" {
+        "polygons"
+    } else if collection_in == "face_vertices" {
+        "loops"
+    } else if collection_in == "face_sizes" {
+        "polygons"
+    } else {
+        collection_in
+    }
+    let attribute: str = if collection == "loops" && attribute_in == "face_vertices" {
+        "vertex_index"
+    } else if collection == "polygons" && (attribute_in == "face_sizes" || attribute_in == "face_size") {
+        "loop_total"
+    } else {
+        attribute_in
+    }
+    if collection == "vertices" || collection == "vertex" || collection == "vertex_normals" || collection == "normals" {
+        if attribute == "co" || attribute == "position" || attribute == "undeformed_co" {
+            if collection != "vertices" && collection != "vertex" {
+                return .Err(ShimError.value("expected vertex property"))
+            }
+            if width != 3u64 {
+                return .Err(ShimError.value("vertex coordinates have width 3"))
+            }
+            return bulk_read_positions(mesh, attrs.view_of(), counts.verts)
+        }
+        if attribute == "normal" || attribute == "vector" {
+            if width != 3u64 {
+                return .Err(ShimError.value("normals have width 3"))
+            }
+            return bulk_read_normals(mesh, attrs.view_of(), counts.verts)
+        }
+        return .Err(ShimError.value("unsupported vertex property '${attribute}'"))
+    }
+    if collection == "polygons" || collection == "polygon" {
+        if attribute == "normal" {
+            if width != 3u64 {
+                return .Err(ShimError.value("polygon normals have width 3"))
+            }
+            return bulk_read_polygon_normals(mesh, attrs.view_of(), counts)
+        }
+        if attribute == "center" {
+            if width != 3u64 {
+                return .Err(ShimError.value("polygon centers have width 3"))
+            }
+            return bulk_read_polygon_centers(mesh, attrs.view_of(), counts)
+        }
+        if attribute == "area" {
+            if width != 1u64 {
+                return .Err(ShimError.value("polygon areas have width 1"))
+            }
+            return bulk_read_polygon_areas(mesh, attrs.view_of(), counts)
+        }
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    if collection == "edges" || collection == "edge" {
+        if attribute == "crease" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge crease has width 1"))
+            }
+            return bulk_read_edge_float_attr(mesh, attrs.view_of(), "crease_edge", counts.edges)
+        }
+        if attribute == "bevel_weight" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge bevel_weight has width 1"))
+            }
+            return bulk_read_edge_float_attr(mesh, attrs.view_of(), "bevel_weight_edge", counts.edges)
+        }
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    if collection == "loop_triangles" || collection == "loop_triangle" {
+        if attribute == "normal" {
+            if width != 3u64 {
+                return .Err(ShimError.value("loop triangle normals have width 3"))
+            }
+            let tris = bulk_compute_loop_triangles(mesh, attrs.view_of(), counts)?
+            let out = Vec.with_capacity<f32>(std.u64.saturating_mul(tris.len(), 3u64))
+            let i: u64 = 0u64
+            while i < tris.len() {
+                let n = tris[i].normal
+                out.push(n[0u64])
+                out.push(n[1u64])
+                out.push(n[2u64])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "area" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle areas have width 1"))
+            }
+            let tris = bulk_compute_loop_triangles(mesh, attrs.view_of(), counts)?
+            let out = Vec.with_capacity<f32>(tris.len())
+            let i: u64 = 0u64
+            while i < tris.len() {
+                out.push(tris[i].area)
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    if collection == "loops" || collection == "loop" {
+        return .Err(ShimError.value("integer collection; use foreach_get_ints"))
+    }
+    let candidates_opt = bulk_attribute_candidates(collection, attribute)?
+    if candidates_opt is .Some(candidates) {
+        let ci: u64 = 0u64
+        while ci < candidates.len() {
+            match bulk_find_attr(attrs.view_of(), candidates[ci], Option<i64>.None, Option<i64>.None) {
+                .Some(attr) => {
+                    let .Some(layout) = bulk_attr_layout(attr.data_type) else {
+                        return .Err(ShimError.value("unsupported attribute type ${attr.data_type}"))
+                    }
+                    if layout.width != width {
+                        return .Err(ShimError.value("${attr.name}: expected width ${layout.width}, got ${width}"))
+                    }
+                    let values = bulk_read_attr_floats(mesh, attr, Option<u64>.None, width)?
+                    let color_srgb = attribute == "color_srgb" || std.text.ends_with(attribute, ".color_srgb") || collection == "color_srgb" || std.text.ends_with(collection, ".color_srgb")
+                    if color_srgb && width == 4u64 {
+                        let chunks = values.len() / 4u64
+                        let k: u64 = 0u64
+                        while k < chunks {
+                            let base = k * 4u64
+                            values[base] = bulk_linear_to_srgb(values[base])
+                            values[base + 1u64] = bulk_linear_to_srgb(values[base + 1u64])
+                            values[base + 2u64] = bulk_linear_to_srgb(values[base + 2u64])
+                            k = k + 1u64
+                        }
+                    }
+                    return .Ok(values)
+                }
+                .None => {}
+            }
+            ci = ci + 1u64
+        }
+        return .Err(ShimError.missing("attribute \"${attribute}\""))
+    }
+    .Err(ShimError.unsupported("unsupported mesh collection '${collection}'"))
+}
+
+pub fn bulk_read_ints(mesh: ba_blend.Value, object: Option<ba_blend.Value>, collection_in: str, attribute_in: str, width: u64) -> Result<Vec<i32>, ShimError> {
+    let counts = bulk_mesh_counts(mesh)?
+    let attrs = bulk_collect_attrs(mesh, counts)?
+    if bulk_uv_request(collection_in, attribute_in)? is .Some(_uv) {
+        return .Err(ShimError.value("UV buffers are float arrays"))
+    }
+    let group_req = bulk_group_request(collection_in, attribute_in)?
+    if group_req is .Some(group) {
+        if width != 1u64 {
+            return .Err(ShimError.value("vertex group weights have width 1"))
+        }
+        let weights = bulk_read_group_weights(mesh, object, group, counts.verts, counts.verts)?
+        let out = Vec.with_capacity<i32>(weights.len())
+        let i: u64 = 0u64
+        while i < weights.len() {
+            if weights[i] != 0.0f32 {
+                out.push(1i32)
+            } else {
+                out.push(0i32)
+            }
+            i = i + 1u64
+        }
+        return .Ok(out)
+    }
+    let collection: str = if collection_in == "verts" {
+        "vertices"
+    } else if collection_in == "corners" {
+        "loops"
+    } else if collection_in == "faces" {
+        "polygons"
+    } else if collection_in == "face_vertices" {
+        "loops"
+    } else if collection_in == "face_sizes" {
+        "polygons"
+    } else {
+        collection_in
+    }
+    let attribute: str = if collection == "loops" && attribute_in == "face_vertices" {
+        "vertex_index"
+    } else if collection == "polygons" && (attribute_in == "face_sizes" || attribute_in == "face_size") {
+        "loop_total"
+    } else {
+        attribute_in
+    }
+    if collection == "edges" || collection == "edge" {
+        if attribute == "vertices" {
+            if width != 2u64 {
+                return .Err(ShimError.value("edge vertices have width 2"))
+            }
+            return bulk_read_edge_verts(mesh, attrs.view_of(), counts.edges)
+        }
+        if attribute == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(counts.edges)
+            let i: u64 = 0u64
+            while i < counts.edges {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "use_seam" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge seam flags have width 1"))
+            }
+            return bulk_read_edge_bool_attr(mesh, attrs.view_of(), ".uv_seam", counts.edges)
+        }
+        if attribute == "use_edge_sharp" || attribute == "sharp_edge" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge sharp flags have width 1"))
+            }
+            return bulk_read_edge_bool_attr(mesh, attrs.view_of(), "sharp_edge", counts.edges)
+        }
+        if attribute == "select" {
+            if width != 1u64 {
+                return .Err(ShimError.value("edge select flags have width 1"))
+            }
+            return bulk_read_edge_bool_attr(mesh, attrs.view_of(), ".select_edge", counts.edges)
+        }
+        return .Err(ShimError.value("unsupported edge property '${attribute}'"))
+    }
+    if collection == "loop_triangles" || collection == "loop_triangle" {
+        let tris = bulk_compute_loop_triangles(mesh, attrs.view_of(), counts)?
+        if attribute == "vertices" {
+            if width != 3u64 {
+                return .Err(ShimError.value("loop triangle vertices have width 3"))
+            }
+            let out = Vec.with_capacity<i32>(std.u64.saturating_mul(tris.len(), 3u64))
+            let i: u64 = 0u64
+            while i < tris.len() {
+                let v = tris[i].vertices
+                out.push(v[0u64])
+                out.push(v[1u64])
+                out.push(v[2u64])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "loops" {
+            if width != 3u64 {
+                return .Err(ShimError.value("loop triangle loops have width 3"))
+            }
+            let out = Vec.with_capacity<i32>(std.u64.saturating_mul(tris.len(), 3u64))
+            let i: u64 = 0u64
+            while i < tris.len() {
+                let l = tris[i].loops
+                out.push(l[0u64])
+                out.push(l[1u64])
+                out.push(l[2u64])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "polygon_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle polygon_index has width 1"))
+            }
+            let out = Vec.with_capacity<i32>(tris.len())
+            let i: u64 = 0u64
+            while i < tris.len() {
+                out.push(tris[i].polygon_index)
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "material_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle material_index has width 1"))
+            }
+            let out = Vec.with_capacity<i32>(tris.len())
+            let i: u64 = 0u64
+            while i < tris.len() {
+                out.push(tris[i].material_index)
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "use_smooth" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle use_smooth has width 1"))
+            }
+            let out = Vec.with_capacity<i32>(tris.len())
+            let i: u64 = 0u64
+            while i < tris.len() {
+                if tris[i].use_smooth {
+                    out.push(1i32)
+                } else {
+                    out.push(0i32)
+                }
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop triangle indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(tris.len())
+            let i: u64 = 0u64
+            while i < tris.len() {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("unsupported loop_triangle property '${attribute}'"))
+    }
+    if collection == "loops" || collection == "loop" {
+        if attribute == "vertex_index" || attribute == "vertex_vert" {
+            if width != 1u64 {
+                return .Err(ShimError.value("corner vertex indices have width 1"))
+            }
+            return bulk_read_corner_verts(mesh, attrs.view_of(), counts.corners)
+        }
+        if attribute == "edge_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("corner edge indices have width 1"))
+            }
+            return bulk_read_corner_edges(mesh, attrs.view_of(), counts.corners)
+        }
+        if attribute == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("loop indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(counts.corners)
+            let i: u64 = 0u64
+            while i < counts.corners {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        return .Err(ShimError.value("unsupported loop property '${attribute}'"))
+    }
+    if collection == "polygons" || collection == "polygon" {
+        if attribute == "index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("polygon indices have width 1"))
+            }
+            let out = Vec.with_capacity<i32>(counts.faces)
+            let i: u64 = 0u64
+            while i < counts.faces {
+                out.push(i.to_i32())
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "loop_total" {
+            if width != 1u64 {
+                return .Err(ShimError.value("face sizes have width 1"))
+            }
+            let offsets = bulk_read_face_offsets(mesh, counts.faces)?
+            if counts.faces == 0u64 {
+                return .Ok(Vec.new<i32>())
+            }
+            let out = Vec.with_capacity<i32>(counts.faces)
+            let k: u64 = 0u64
+            while k + 1u64 < offsets.len() {
+                out.push(offsets[k + 1u64] - offsets[k])
+                k = k + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "loop_start" {
+            if width != 1u64 {
+                return .Err(ShimError.value("face offsets have width 1"))
+            }
+            let offsets = bulk_read_face_offsets(mesh, counts.faces)?
+            if counts.faces == 0u64 {
+                return .Ok(Vec.new<i32>())
+            }
+            let out = Vec.with_capacity<i32>(counts.faces)
+            let i: u64 = 0u64
+            while i < counts.faces && i < offsets.len() {
+                out.push(offsets[i])
+                i = i + 1u64
+            }
+            return .Ok(out)
+        }
+        if attribute == "material_index" {
+            if width != 1u64 {
+                return .Err(ShimError.value("material indices have width 1"))
+            }
+            return bulk_read_material_indices(mesh, attrs.view_of(), counts.faces)
+        }
+        if attribute == "sharp_face" {
+            if width != 1u64 {
+                return .Err(ShimError.value("sharp face flags have width 1"))
+            }
+            return bulk_read_sharp_faces(mesh, attrs.view_of(), counts.faces)
+        }
+        if attribute == "use_smooth" {
+            if width != 1u64 {
+                return .Err(ShimError.value("smooth face flags have width 1"))
+            }
+            let sharp = bulk_read_sharp_faces(mesh, attrs.view_of(), counts.faces)?
+            let i: u64 = 0u64
+            while i < sharp.len() {
+                if sharp[i] == 0i32 {
+                    sharp[i] = 1i32
+                } else {
+                    sharp[i] = 0i32
+                }
+                i = i + 1u64
+            }
+            return .Ok(sharp)
+        }
+        return .Err(ShimError.value("unsupported polygon property '${attribute}'"))
+    }
+    let candidates_opt = bulk_attribute_candidates(collection, attribute)?
+    if candidates_opt is .Some(candidates) {
+        let ci: u64 = 0u64
+        while ci < candidates.len() {
+            match bulk_find_attr(attrs.view_of(), candidates[ci], Option<i64>.None, Option<i64>.None) {
+                .Some(attr) => {
+                    let .Some(layout) = bulk_attr_layout(attr.data_type) else {
+                        return .Err(ShimError.value("unsupported attribute type ${attr.data_type}"))
+                    }
+                    if layout.width != width {
+                        return .Err(ShimError.value("${attr.name}: expected width ${layout.width}, got ${width}"))
+                    }
+                    return bulk_read_attr_ints(mesh, attr, Option<u64>.None, width)
+                }
+                .None => {}
+            }
+            ci = ci + 1u64
+        }
+        return .Err(ShimError.missing("attribute \"${attribute}\""))
+    }
+    .Err(ShimError.unsupported("unsupported mesh collection '${collection}'"))
+}

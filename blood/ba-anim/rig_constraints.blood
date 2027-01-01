@@ -1,0 +1,907 @@
+namespace ba_anim.constraints
+
+/// Constraint type code for Action.
+pub const ACTION_KIND: i32 = 12i32
+/// Constraint type code for Locked Track.
+pub const LOCKED_TRACK_KIND: i32 = 13i32
+/// Constraint type code for Limit Distance.
+pub const LIMIT_DISTANCE_KIND: i32 = 14i32
+/// Constraint type code for Floor.
+pub const FLOOR_KIND: i32 = 16i32
+
+priv const rc_ACTCON_BONE_USE_OBJECT_ACTION: i32 = 1i32
+priv const rc_ACTCON_USE_EVAL_TIME: i32 = 2i32
+priv const rc_ACTCON_MIX_AFTER_FULL: i32 = 0i32
+priv const rc_ACTCON_MIX_AFTER: i32 = 1i32
+priv const rc_ACTCON_MIX_BEFORE: i32 = 2i32
+priv const rc_ACTCON_MIX_BEFORE_FULL: i32 = 3i32
+priv const rc_ACTCON_MIX_AFTER_SPLIT: i32 = 4i32
+priv const rc_ACTCON_MIX_BEFORE_SPLIT: i32 = 5i32
+priv const rc_ACTCON_MIX_REPLACE: i32 = 6i32
+
+priv const rc_MINMAX_USEROT: i32 = 4i32
+
+priv const rc_LIMITDIST_USESOFT: i32 = 1i32
+priv const rc_LIMITDIST_INSIDE: i32 = 0i32
+priv const rc_LIMITDIST_OUTSIDE: i32 = 1i32
+
+priv const rc_FCURVE_MUTED: i32 = 16i32
+priv const rc_FCURVE_DISABLED: i32 = 1024i32
+priv const rc_AGRP_MUTED: i64 = 16i64
+priv const rc_FCURVE_MOD_OFF: i64 = 64i64
+
+priv const rc_CONSTRAINT_DISABLE: i32 = 4i32
+priv const rc_CONSTRAINT_OFF: i32 = 512i32
+
+/// `bActionConstraint`, with the action as an index into the decoded list.
+@derive(Copy, Eq, Show)
+pub struct ActionData {
+    /// Target channel: 0..=2 rotation, 10..=12 scale, 20..=22 location.
+    pub channel: i32
+    pub start: i32
+    pub end: i32
+    pub min: f32
+    pub max: f32
+    pub flag: i32
+    pub mix_mode: i32
+    pub eval_time: f32
+    pub action: Option<u64>
+    pub slot: i32
+    /// The owner's channel group is muted or holds no curve.
+    pub muted: bool
+}
+
+/// Type-specific constraint fields.
+@derive(Copy, Eq, Show)
+pub enum Data {
+    Action(ActionData)
+    LockedTrack { track: i32, lock: i32 }
+    LimitDistance { distance: f32, soft: f32, flag: i32, mode: i32 }
+    Floor { axis: i32, offset: f32, flag: i32 }
+}
+
+/// One decoded constraint in pose-channel order.
+@derive(Eq, Show)
+pub struct Decoded {
+    /// Serialized target Object address from the data block's `tar`.
+    pub target: u64
+    /// Target bone or vertex group name.
+    pub subtarget: str
+    pub data: Data
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionSourceKey {
+    pub source_id: u64 = 0u64,
+    pub old: u64 = 0u64,
+    pub start: u64 = 0u64,
+}
+
+pub fn action_source_key(source: ba_anim.blend.Value) -> ActionSourceKey {
+    return ActionSourceKey {
+        source_id: ba_anim.blend.Value.source_id(source),
+        old: source.old,
+        start: source.start,
+    }
+}
+
+/// The pose channel an Action constraint evaluates its action for.
+@derive(Eq, Show)
+pub struct Owner {
+    pub name: str
+    pub rotation_mode: i32
+    /// `BONE_CONNECTED`: the action cannot move the bone.
+    pub connected: bool
+}
+
+priv fn rc_float(data: ba_anim.blend.Value, name: str) -> f32 fails { ba_anim.AnimError } {
+    if data.field(name).is_none() {
+        fail ba_anim.err("missing constraint field ${name}")
+    }
+    let value = data.float(name)
+    if !std.f32.is_finite(value) {
+        fail ba_anim.err("non-finite constraint field ${name}")
+    }
+    return value
+}
+
+priv fn rc_int(data: ba_anim.blend.Value, name: str) -> i32 fails { ba_anim.AnimError } {
+    if data.field(name).is_none() {
+        fail ba_anim.err("missing constraint field ${name}")
+    }
+    let value = data.int(name)
+    if value < -2147483648i64 || value > 2147483647i64 {
+        fail ba_anim.err("invalid constraint field ${name}")
+    }
+    return value.to_i32()
+}
+
+priv fn rc_int_or(data: ba_anim.blend.Value, name: str, fallback: i32) -> i32 {
+    let res = try rc_int(data, name)
+    match res {
+        .Ok(v) => return v
+        .Err(_) => return fallback
+    }
+}
+
+priv fn rc_float_or(data: ba_anim.blend.Value, name: str, fallback: f32) -> f32 {
+    let res = try rc_float(data, name)
+    match res {
+        .Ok(v) => return v
+        .Err(_) => return fallback
+    }
+}
+
+priv fn rc_wanted(c: ba_anim.blend.Constraint) -> bool {
+    let ok = c.kind == ACTION_KIND
+        || c.kind == LOCKED_TRACK_KIND
+        || c.kind == LIMIT_DISTANCE_KIND
+        || c.kind == FLOOR_KIND
+    return ok && (c.flags & (rc_CONSTRAINT_DISABLE | rc_CONSTRAINT_OFF)) == 0i32
+}
+
+/// Whether the curve is evaluated from its keys alone: it has no F-Modifier,
+/// or the curve switches its modifiers off.
+priv fn rc_unmodified(source: ba_anim.blend.Value, curve: ba_anim.blend.FCurve) -> bool {
+    let raw_opt = source.file.get(curve.old)
+    let .Some(raw) = raw_opt else {
+        return false
+    }
+    if !(raw.ty_eq("FCurve") && raw.int("array_index") == curve.array_index.to_i64()) {
+        return false
+    }
+    if (raw.int("flag") & rc_FCURVE_MOD_OFF) != 0i64 {
+        return true
+    }
+    return raw.list("modifiers").len() == 0u64
+}
+
+priv fn rc_raw_group(source: ba_anim.blend.Value, old: u64) -> ba_anim.blend.Value fails { ba_anim.AnimError } {
+    let raw_opt = source.file.get(old)
+    let .Some(raw) = raw_opt else {
+        fail ba_anim.err("missing channel group of a constraint action")
+    }
+    if !raw.ty_eq("bActionGroup") {
+        fail ba_anim.err("missing channel group of a constraint action")
+    }
+    return raw
+}
+
+priv fn rc_group_flag_muted(raw: ba_anim.blend.Value) -> bool {
+    return (raw.int("flag") & rc_AGRP_MUTED) != 0i64
+}
+
+/// Whether the action evaluates nothing for the channel group `group`.
+priv fn rc_group_muted(
+    source: ba_anim.blend.Value,
+    action: ba_anim.blend.Action,
+    slot: i32,
+    group: str,
+) -> bool fails { ba_anim.AnimError } {
+    if action.layers.len() == 0u64 {
+        return false
+    }
+    if action.layers.len() != 1u64 {
+        fail ba_anim.err("unsupported layered constraint action")
+    }
+    let layer = action.layers[0]
+    if layer.strips.len() != 1u64 {
+        fail ba_anim.err("unsupported layered constraint action")
+    }
+    let strip = layer.strips[0]
+    if strip.strip_type != 0i8 {
+        fail ba_anim.err("unsupported layered constraint action")
+    }
+    let bag_index: Option<u64> = .None
+    if slot != 0i32 {
+        let bi = 0u64
+        while bi < strip.channelbags.len() {
+            let bag = strip.channelbags[bi]
+            if bag.slot_handle == slot {
+                bag_index = .Some(bi)
+                break
+            }
+            bi += 1u64
+        }
+    }
+    let .Some(bidx) = bag_index else {
+        return false
+    }
+    let bag = strip.channelbags[bidx]
+    let first: Option<u64> = .None
+    let matches = 0u64
+    let gi = 0u64
+    while gi < bag.groups.len() {
+        let g = bag.groups[gi]
+        if g.name == group {
+            if matches == 0u64 {
+                first = .Some(gi)
+            }
+            matches += 1u64
+        }
+        gi += 1u64
+    }
+    if matches == 1u64 {
+        let .Some(fidx) = first else {
+            fail ba_anim.err("ambiguous channel group in a constraint action")
+        }
+        let g = bag.groups[fidx]
+        let raw = rc_raw_group(source, g.old)?
+        return rc_group_flag_muted(raw) || g.fcurve_range_length <= 0i32
+    }
+    if matches == 0u64 {
+        if !(strip.frame_start == std.f32.NEG_INFINITY
+            && strip.frame_end == std.f32.INFINITY
+            && strip.frame_offset == 0.0f32
+            && layer.influence == 1.0f32)
+        {
+            fail ba_anim.err("unsupported layered constraint action")
+        }
+        let gj = 0u64
+        while gj < bag.groups.len() {
+            let g = bag.groups[gj]
+            let raw = rc_raw_group(source, g.old)?
+            if rc_group_flag_muted(raw) {
+                fail ba_anim.err("unsupported muted channels in a constraint action")
+            }
+            gj += 1u64
+        }
+        let fj = 0u64
+        while fj < bag.fcurves.len() {
+            let fc = bag.fcurves[fj]
+            if (fc.flag & rc_FCURVE_DISABLED) != 0i32 {
+                fail ba_anim.err("unsupported muted channels in a constraint action")
+            }
+            fj += 1u64
+        }
+        return false
+    }
+    fail ba_anim.err("ambiguous channel group in a constraint action")
+}
+
+/// F-Curves evaluated for a pose channel: its channel group in the slot's
+/// channel bag, or every curve of the slot without one.
+priv fn rc_curves(
+    action: ba_anim.blend.Action,
+    slot: i32,
+    group: str,
+) -> Vec<ba_anim.blend.FCurve> {
+    let out = Vec.new<ba_anim.blend.FCurve>()
+    if slot == 0i32 {
+        return out
+    }
+    let li = 0u64
+    while li < action.layers.len() {
+        let layer = action.layers[li]
+        let si = 0u64
+        while si < layer.strips.len() {
+            let strip = layer.strips[si]
+            if strip.strip_type == 0i8 {
+                let bi = 0u64
+                while bi < strip.channelbags.len() {
+                    let bag = strip.channelbags[bi]
+                    if bag.slot_handle == slot {
+                        let gidx: Option<u64> = .None
+                        let gi = 0u64
+                        while gi < bag.groups.len() {
+                            let g = bag.groups[gi]
+                            if g.name == group {
+                                gidx = .Some(gi)
+                                break
+                            }
+                            gi += 1u64
+                        }
+                        match gidx {
+                            .Some(gii) => {
+                                let g = bag.groups[gii]
+                                let start = if g.fcurve_range_start < 0i32 {
+                                    std.u64.MAX
+                                } else {
+                                    g.fcurve_range_start.to_u64()
+                                }
+                                let length = if g.fcurve_range_length < 0i32 {
+                                    0u64
+                                } else {
+                                    g.fcurve_range_length.to_u64()
+                                }
+                                let pushed = 0u64
+                                let fi = 0u64
+                                while fi < bag.fcurves.len() {
+                                    if fi >= start && pushed < length {
+                                        if bag.fcurves.get_cloned(fi) is .Some(fc) {
+                                            out.push(fc)
+                                            pushed += 1u64
+                                        }
+                                    }
+                                    fi += 1u64
+                                }
+                                return out
+                            }
+                            .None => {
+                                let fi = 0u64
+                                while fi < bag.fcurves.len() {
+                                    if bag.fcurves.get_cloned(fi) is .Some(fc) {
+                                        out.push(fc)
+                                    }
+                                    fi += 1u64
+                                }
+                                return out
+                            }
+                        }
+                    }
+                    bi += 1u64
+                }
+            }
+            si += 1u64
+        }
+        li += 1u64
+    }
+    return out
+}
+
+priv fn rc_channel_matrix(
+    curves: Vec<ba_anim.blend.FCurve>,
+    owner: Owner,
+    time: f32,
+) -> math.Mat4 fails { ba_anim.AnimError } {
+    let values = ba_anim.action.Values.new()
+    let i = 0u64
+    while i < curves.len() {
+        let curve = curves[i]
+        let usable = (curve.flag & rc_FCURVE_MUTED) == 0i32 && curve.keyframes.len() > 0u64
+        if usable {
+            let parsed_res = ba_anim.binding.parse_named(curve.rna_path, "pose.bones")
+            let none_pair: Option<(str, str)> = .None
+            let parsed = match parsed_res {
+                .Ok(o) => o
+                .Err(_) => none_pair
+            }
+            if parsed is .Some(pair) {
+                let name = pair.0
+                let rest = pair.1
+                if name == owner.name {
+                    if std.text.starts_with(rest, ".") {
+                        let property = rest[1u64..].clone()
+                        let value = ba_anim.fcurve.evaluate(curve, time)?
+                        values.insert(property, curve.array_index, value)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let channel = ba_anim.armature.Transform.default()
+    channel.rotation_mode = owner.rotation_mode
+    channel.axis = math.Vec3.Y
+    let entries = values.sorted_entries()
+    let j = 0u64
+    while j < entries.len() {
+        let e = entries[j]
+        let _ = ba_anim.binding.apply_transform(mut channel, e.path, e.index, e.value)?
+        j += 1u64
+    }
+    let matrix = ba_anim.armature.Transform.matrix(channel)?
+    if owner.connected {
+        matrix.w_axis = math.Vec4.W
+    }
+    return matrix
+}
+
+/// The owner's channel matrix after evaluating `action` at `time` on a pose
+/// that holds nothing but a fresh channel of the same name.
+pub fn action_matrix(
+    action: ba_anim.blend.Action,
+    slot: i32,
+    owner: Owner,
+    time: f32,
+) -> math.Mat4 fails { ba_anim.AnimError } {
+    let list = rc_curves(action, slot, owner.name)
+    return rc_channel_matrix(list, owner, time)?
+}
+
+/// Action time selected by the target transform.
+pub fn ActionData.time(data: ActionData, target: Option<math.Mat4>) -> f32 {
+    let s = if (data.flag & rc_ACTCON_USE_EVAL_TIME) != 0i32 {
+        data.eval_time
+    } else {
+        let target_mat = match target {
+            .Some(v) => v
+            .None => math.Mat4.IDENTITY
+        }
+        let vector = math.Vec3.ZERO
+        let axis = 0i32
+        if data.channel < 10i32 {
+            let euler = cs_mat4_to_eul_ordered(target_mat, 1i32)
+            let degrees = 180.0f32 / std.f32.PI
+            vector = math.Vec3.new(euler[0] * degrees, euler[1] * degrees, euler[2] * degrees)
+            axis = data.channel
+        } else if data.channel < 20i32 {
+            vector = cs_mat4_to_size(target_mat)
+            axis = data.channel - 10i32
+        } else {
+            vector = math.Vec4.truncate(target_mat.w_axis)
+            axis = data.channel - 20i32
+        }
+        let range = data.max - data.min
+        if range == 0.0f32 || !(axis >= 0i32 && axis <= 2i32) {
+            0.0f32
+        } else {
+            (cs_axis(vector, axis.to_u64()) - data.min) / range
+        }
+    }
+    let clamped = std.f32.clamp(s, 0.0f32, 1.0f32)
+    return clamped * data.end.wrapping_sub(data.start).to_f32() + data.start.to_f32()
+}
+
+/// Evaluate an Action constraint on the owner and target transforms.
+pub fn ActionData.evaluate(
+    data: ActionData,
+    actions: [ba_anim.blend.Action],
+    bone: Owner,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> math.Mat4 fails { ba_anim.AnimError } {
+    let timed = (data.flag & rc_ACTCON_USE_EVAL_TIME) != 0i32
+    if target is .None && !timed {
+        return owner
+    }
+    let matrix = match data.action {
+        .None => math.Mat4.IDENTITY
+        .Some(index) => {
+            if (data.flag & rc_ACTCON_BONE_USE_OBJECT_ACTION) != 0i32 {
+                fail ba_anim.err("unsupported Action constraint object action")
+            }
+            if index >= actions.len() {
+                fail ba_anim.err("missing constraint action")
+            }
+            let action = actions[index]
+            if data.muted {
+                let none = Vec.new<ba_anim.blend.FCurve>()
+                rc_channel_matrix(none, bone, 0.0f32)?
+            } else {
+                action_matrix(action, data.slot, bone, ActionData.time(data, target))?
+            }
+        }
+    }
+    let mix = data.mix_mode
+    let out = if mix == rc_ACTCON_MIX_REPLACE {
+        matrix
+    } else if mix == rc_ACTCON_MIX_BEFORE_FULL {
+        math.Mat4.mul(matrix, owner)
+    } else if mix == rc_ACTCON_MIX_AFTER_FULL {
+        math.Mat4.mul(owner, matrix)
+    } else if mix == rc_ACTCON_MIX_BEFORE {
+        cs_mul_aligned_scale(matrix, owner)
+    } else if mix == rc_ACTCON_MIX_AFTER {
+        cs_mul_aligned_scale(owner, matrix)
+    } else if mix == rc_ACTCON_MIX_BEFORE_SPLIT {
+        cs_mul_split_channels(matrix, owner)
+    } else if mix == rc_ACTCON_MIX_AFTER_SPLIT {
+        cs_mul_split_channels(owner, matrix)
+    } else {
+        fail ba_anim.err("invalid Action constraint mix mode ${mix}")
+    }
+    return out
+}
+
+priv fn rc_normalized(v: math.Vec3) -> math.Vec3 {
+    let d = math.Vec3.dot(v, v)
+    if d > 1.0e-35f32 {
+        return math.Vec3.scale(v, 1.0f32 / std.f32.sqrt(d))
+    }
+    return math.Vec3.ZERO
+}
+
+/// Adjoint scaled by the reciprocal determinant, or the bare adjoint of a
+/// singular matrix.
+priv fn rc_invert_m3(m: math.Mat3) -> math.Mat3 {
+    let a = cs_mat3_array(m)
+    let m00 = a[0][0]
+    let m01 = a[0][1]
+    let m02 = a[0][2]
+    let m10 = a[1][0]
+    let m11 = a[1][1]
+    let m12 = a[1][2]
+    let m20 = a[2][0]
+    let m21 = a[2][1]
+    let m22 = a[2][2]
+    let adj = [
+        m11 * m22 - m12 * m21,
+        -m01 * m22 + m02 * m21,
+        m01 * m12 - m02 * m11,
+        -m10 * m22 + m12 * m20,
+        m00 * m22 - m02 * m20,
+        -m00 * m12 + m02 * m10,
+        m10 * m21 - m11 * m20,
+        -m00 * m21 + m01 * m20,
+        m00 * m11 - m01 * m10,
+    ]
+    let adj_m = cs_mat3_from_array([
+        [adj[0], adj[1], adj[2]],
+        [adj[3], adj[4], adj[5]],
+        [adj[6], adj[7], adj[8]],
+    ])
+    let det = m00 * (m11 * m22 - m12 * m21)
+        - m10 * (m01 * m22 - m02 * m21)
+        + m20 * (m01 * m12 - m02 * m11)
+    if det == 0.0f32 {
+        return adj_m
+    }
+    let inv = 1.0f32 / det
+    return math.Mat3.from_cols(
+        math.Vec3.scale(adj_m.x_axis, inv),
+        math.Vec3.scale(adj_m.y_axis, inv),
+        math.Vec3.scale(adj_m.z_axis, inv),
+    )
+}
+
+priv fn rc_locked_track(track: i32, lock: i32, owner: math.Mat4, target: math.Mat4) -> math.Mat4 {
+    let vector = math.Vec3.sub(
+        math.Vec4.truncate(target.w_axis),
+        math.Vec4.truncate(owner.w_axis),
+    )
+    let axes = [
+        math.Vec4.truncate(owner.x_axis),
+        math.Vec4.truncate(owner.y_axis),
+        math.Vec4.truncate(owner.z_axis),
+    ]
+    let total = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    let lock_i = lock
+    let track_i = track
+    if lock_i >= 0i32 && lock_i < 3i32 && track_i >= 0i32 && track_i < 6i32 {
+        if (track_i % 3i32) != lock_i {
+            let lock_u = lock_i.to_u64()
+            let tracked = (track_i % 3i32).to_u64()
+            let fixed = axes[lock_u]
+            let projected = math.Vec3.scale(
+                fixed,
+                math.Vec3.dot(vector, fixed) / math.Vec3.dot(fixed, fixed),
+            )
+            total[tracked] = rc_normalized(math.Vec3.sub(vector, projected))
+            if track_i >= 3i32 {
+                total[tracked] = math.Vec3.neg(total[tracked])
+            }
+            total[lock_u] = rc_normalized(fixed)
+            let third = 3u64 - lock_u - tracked
+            total[third] = math.Vec3.cross(total[(third + 1u64) % 3u64], total[(third + 2u64) % 3u64])
+        }
+    }
+    let basis = math.Mat3.from_cols(
+        rc_normalized(axes[0]),
+        rc_normalized(axes[1]),
+        rc_normalized(axes[2]),
+    )
+    let rotation = math.Mat3.mul(
+        math.Mat3.from_cols(total[0], total[1], total[2]),
+        rc_invert_m3(basis),
+    )
+    if math.Mat3.determinant(rotation) == 0.0f32 {
+        rotation = math.Mat3.IDENTITY
+    }
+    let rotated = math.Mat3.mul(rotation, cs_mat3_of(owner))
+    return math.Mat4.from_cols(
+        math.Vec3.extend(rotated.x_axis, owner.x_axis.w),
+        math.Vec3.extend(rotated.y_axis, owner.y_axis.w),
+        math.Vec3.extend(rotated.z_axis, owner.z_axis.w),
+        owner.w_axis,
+    )
+}
+
+priv fn rc_limit_distance(
+    distance: f32,
+    soft: f32,
+    flag: i32,
+    mode: i32,
+    owner: math.Mat4,
+    target: math.Mat4,
+) -> math.Mat4 {
+    let own = math.Vec4.truncate(owner.w_axis)
+    let tar = math.Vec4.truncate(target.w_axis)
+    let delta = math.Vec3.sub(own, tar)
+    let dist = std.f32.sqrt(math.Vec3.dot(delta, delta))
+    let radius = if distance == 0.0f32 { dist } else { distance }
+    let factor = 1.0f32
+    let clamp = false
+    if mode == rc_LIMITDIST_OUTSIDE {
+        if dist <= radius {
+            clamp = true
+            if dist != 0.0f32 {
+                factor = radius / dist
+            }
+        }
+    } else if mode == rc_LIMITDIST_INSIDE {
+        if dist >= radius {
+            clamp = true
+            if dist != 0.0f32 {
+                factor = radius / dist
+            }
+        } else if (flag & rc_LIMITDIST_USESOFT) != 0i32 && dist >= radius - soft {
+            factor = soft * (1.0f32 - std.f32.exp(-(dist - radius) / soft)) + radius
+            if dist != 0.0f32 {
+                factor = factor / dist
+            }
+            clamp = true
+        }
+    } else if std.f32.abs(dist - radius) >= std.f32.EPSILON {
+        clamp = true
+        if dist != 0.0f32 {
+            factor = radius / dist
+        }
+    }
+    if !clamp {
+        return owner
+    }
+    let location = math.Vec3.add(
+        math.Vec3.scale(tar, 1.0f32 - factor),
+        math.Vec3.scale(own, factor),
+    )
+    return math.Mat4.from_cols(
+        owner.x_axis,
+        owner.y_axis,
+        owner.z_axis,
+        math.Vec3.extend(location, owner.w_axis.w),
+    )
+}
+
+priv fn rc_floor(
+    axis: i32,
+    offset: f32,
+    flag: i32,
+    owner: math.Mat4,
+    target: math.Mat4,
+) -> math.Mat4 fails { ba_anim.AnimError } {
+    if !(axis >= 0i32 && axis < 6i32) {
+        return owner
+    }
+    let rotated = (flag & rc_MINMAX_USEROT) != 0i32
+    let obmat = owner
+    let tarmat = target
+    if rotated {
+        if !(std.f32.abs(math.Mat4.determinant(target)) > 1.0e-20f32) {
+            fail ba_anim.err("singular Floor constraint target")
+        }
+        let inv_opt = math.Mat4.try_inverse(target)
+        let .Some(inv) = inv_opt else {
+            fail ba_anim.err("singular Floor constraint target")
+        }
+        obmat = math.Mat4.mul(inv, owner)
+        tarmat = math.Mat4.IDENTITY
+    }
+    let idx = (axis % 3i32).to_u64()
+    let ob3 = math.Vec4.truncate(obmat.w_axis)
+    let tar3 = math.Vec4.truncate(tarmat.w_axis)
+    let obv = cs_axis(ob3, idx) - offset
+    let tarv = cs_axis(tar3, idx)
+    let value1 = if axis < 3i32 { tarv } else { obv }
+    let value2 = if axis < 3i32 { obv } else { tarv }
+    if value1 <= value2 {
+        return owner
+    }
+    let new_w = cs_set_axis(ob3, idx, tarv + offset)
+    obmat = math.Mat4.from_cols(
+        obmat.x_axis,
+        obmat.y_axis,
+        obmat.z_axis,
+        math.Vec3.extend(new_w, obmat.w_axis.w),
+    )
+    if rotated {
+        return math.Mat4.mul(target, obmat)
+    }
+    return math.Mat4.from_cols(
+        owner.x_axis,
+        owner.y_axis,
+        owner.z_axis,
+        math.Vec3.extend(new_w, owner.w_axis.w),
+    )
+}
+
+/// Evaluate on `owner` and `target`, both already in the constraint's owner
+/// and target space. Without a target the owner is returned.
+pub fn Data.evaluate(
+    data: Data,
+    actions: [ba_anim.blend.Action],
+    bone: Owner,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> math.Mat4 fails { ba_anim.AnimError } {
+    if target is .Some(t) {
+        if !math.Mat4.is_finite(t) {
+            fail ba_anim.err("non-finite constraint target")
+        }
+    }
+    let result = match data {
+        .Action(ad) => ActionData.evaluate(ad, actions, bone, owner, target)?
+        .LockedTrack { track, lock } => match target {
+            .Some(t) => rc_locked_track(track, lock, owner, t)
+            .None => owner
+        }
+        .LimitDistance { distance, soft, flag, mode } => match target {
+            .Some(t) => rc_limit_distance(distance, soft, flag, mode, owner, t)
+            .None => owner
+        }
+        .Floor { axis, offset, flag } => match target {
+            .Some(t) => rc_floor(axis, offset, flag, owner, t)?
+            .None => owner
+        }
+    }
+    if !math.Mat4.is_finite(result) {
+        fail ba_anim.err("constraint produced a non-finite transform")
+    }
+    return result
+}
+
+/// Decode the constraints of a pose that this module evaluates, aligned with
+/// the pose channels and each channel's constraint list. `resolve` maps a raw
+/// constraint action value to the datablock it stands for. Actions are
+/// appended to `actions` once each.
+pub fn decode_pose(
+    owner: ba_anim.blend.Value,
+    pose: ba_anim.blend.Pose,
+    resolve: (ba_anim.blend.Value) -> Result<ba_anim.blend.Value, ba_anim.AnimError>,
+    mut actions: Vec<ba_anim.blend.Action>,
+) -> Vec<Vec<Option<Decoded>>> fails { ba_anim.AnimError } {
+    let has_wanted = false
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        let channel = pose.channels[ci]
+        let cj = 0u64
+        while cj < channel.constraints.len() {
+            let c = channel.constraints[cj]
+            if rc_wanted(c) {
+                has_wanted = true
+            }
+            cj += 1u64
+        }
+        ci += 1u64
+    }
+    if !has_wanted {
+        return []
+    }
+    let pose_raw_opt = owner.follow("pose")
+    let .Some(pose_raw) = pose_raw_opt else {
+        fail ba_anim.err("missing pose block for constraint decoding")
+    }
+    if !pose_raw.ty_eq("bPose") {
+        fail ba_anim.err("not a pose block")
+    }
+    let raw_channels = pose_raw.list("chanbase")
+    if raw_channels.len() != pose.channels.len() {
+        fail ba_anim.err("pose channel list mismatch")
+    }
+    let sources = Vec.new<ActionSourceKey>()
+    let out = Vec.with_capacity<Vec<Option<Decoded>>>(pose.channels.len())
+    let out_i = 0u64
+    while out_i < pose.channels.len() {
+        let raw_channel = raw_channels[out_i]
+        let channel = pose.channels[out_i]
+        if raw_channel.string("name") != channel.name {
+            fail ba_anim.err("pose channel order mismatch")
+        }
+        let raw_constraints = raw_channel.list("constraints")
+        if raw_constraints.len() != channel.constraints.len() {
+            fail ba_anim.err("constraint list mismatch for ${channel.name}")
+        }
+        let row = Vec.with_capacity<Option<Decoded>>(channel.constraints.len())
+        let cj = 0u64
+        while cj < channel.constraints.len() {
+            let raw = raw_constraints[cj]
+            let c = channel.constraints[cj]
+            if !rc_wanted(c) {
+                row.push(.None)
+            } else {
+                let data_opt = raw.follow("data")
+                let .Some(data) = data_opt else {
+                    fail ba_anim.err("missing constraint data")
+                }
+                let expected = if c.kind == ACTION_KIND {
+                    "bActionConstraint"
+                } else if c.kind == LOCKED_TRACK_KIND {
+                    "bLockTrackConstraint"
+                } else if c.kind == LIMIT_DISTANCE_KIND {
+                    "bDistLimitConstraint"
+                } else {
+                    "bMinMaxConstraint"
+                }
+                if !data.ty_eq(expected) {
+                    fail ba_anim.err("wrong constraint data type")
+                }
+                if !(data.field("tar").is_some() && data.field("subtarget").is_some()) {
+                    fail ba_anim.err("missing constraint target")
+                }
+                let decoded_data = if c.kind == ACTION_KIND {
+                    let slot = rc_int_or(data, "action_slot_handle", 0i32)
+                    let action_index: Option<u64> = .None
+                    let muted = false
+                    let act_old = data.ptr("act")
+                    if act_old != 0u64 {
+                        let raw_action_opt = data.file.get(act_old)
+                        let .Some(raw_action) = raw_action_opt else {
+                            fail ba_anim.err("missing constraint action")
+                        }
+                        let resolved = resolve(raw_action)
+                        let source = match resolved {
+                            .Ok(v) => v
+                            .Err(e) => {
+                                let msg = e.message.clone()
+                                fail ba_anim.err(msg)
+                            }
+                        }
+                        let key = action_source_key(source)
+                        let found: Option<u64> = .None
+                        let si = 0u64
+                        while si < sources.len() {
+                            let sk = sources[si]
+                            if sk.source_id == key.source_id && sk.old == key.old && sk.start == key.start {
+                                found = .Some(si)
+                                break
+                            }
+                            si += 1u64
+                        }
+                        let index = match found {
+                            .Some(fi) => fi
+                            .None => {
+                                sources.push(key)
+                                let decoded_opt = ba_anim.blend.rig_action(source)
+                                let .Some(decoded) = decoded_opt else {
+                                    fail ba_anim.err("expected constraint action")
+                                }
+                                let all = ba_anim.blend.Action.all_fcurves(decoded)
+                                let ai = 0u64
+                                while ai < all.len() {
+                                    if !rc_unmodified(source, all[ai]) {
+                                        fail ba_anim.err("unsupported Action constraint F-Modifier")
+                                    }
+                                    ai += 1u64
+                                }
+                                actions.push(decoded)
+                                actions.len() - 1u64
+                            }
+                        }
+                        action_index = .Some(index)
+                        muted = rc_group_muted(source, actions[index], slot, channel.name)?
+                    }
+                    Data.Action(ActionData {
+                        channel: rc_int(data, "type")?,
+                        start: rc_int(data, "start")?,
+                        end: rc_int(data, "end")?,
+                        min: rc_float(data, "min")?,
+                        max: rc_float(data, "max")?,
+                        flag: rc_int(data, "flag")?,
+                        mix_mode: rc_int_or(data, "mix_mode", 0i32),
+                        eval_time: rc_float_or(data, "eval_time", 0.0f32),
+                        action: action_index,
+                        slot: slot,
+                        muted: muted,
+                    })
+                } else if c.kind == LOCKED_TRACK_KIND {
+                    Data.LockedTrack {
+                        track: rc_int(data, "trackflag")?,
+                        lock: rc_int(data, "lockflag")?,
+                    }
+                } else if c.kind == LIMIT_DISTANCE_KIND {
+                    Data.LimitDistance {
+                        distance: rc_float(data, "dist")?,
+                        soft: rc_float(data, "soft")?,
+                        flag: rc_int(data, "flag")?,
+                        mode: rc_int(data, "mode")?,
+                    }
+                } else {
+                    Data.Floor {
+                        axis: rc_int(data, "minmaxflag")?,
+                        offset: rc_float(data, "offset")?,
+                        flag: rc_int(data, "flag")?,
+                    }
+                }
+                row.push(.Some(Decoded {
+                    target: data.ptr("tar"),
+                    subtarget: data.string("subtarget").clone(),
+                    data: decoded_data,
+                }))
+            }
+            cj += 1u64
+        }
+        out.push(row)
+        out_i += 1u64
+    }
+    return out
+}

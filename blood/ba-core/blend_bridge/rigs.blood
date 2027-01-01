@@ -1,0 +1,1220 @@
+namespace ba_core.blend_bridge.rigs
+
+// Bind each armature once per import, then evaluate its pose and skins at
+// the saved sample. The CPU backend avoids a GPU context and readback for
+// an import whose result must immediately be available to the BSG1 writer.
+
+pub struct Pose {
+    pub world: math.Mat4
+    pub bones: Map<str, (math.Mat4, f32)>
+}
+
+pub fn Pose.new() -> Pose {
+    return Pose {
+        world: math.Mat4.IDENTITY,
+        bones: Map.new<str, (math.Mat4, f32)>(),
+    }
+}
+
+pub fn Pose.default() -> Pose {
+    return Pose.new()
+}
+
+pub struct ObjectNames {
+    priv local: Map<str, u64>
+    priv linked: Map<str, u64>
+}
+
+pub fn ObjectNames.new() -> ObjectNames {
+    return ObjectNames {
+        local: Map.new<str, u64>(),
+        linked: Map.new<str, u64>(),
+    }
+}
+
+pub fn ObjectNames.default() -> ObjectNames {
+    return ObjectNames.new()
+}
+
+pub fn ObjectNames.from_file(file: ba_blend.Blend) -> ObjectNames {
+    let names = ObjectNames.new()
+    let obs = file.ids("OB")
+    let i: u64 = 0u64
+    while i < obs.len() {
+        let value = obs[i]
+        names.add(value.id_name(), value.ptr("id.lib") == 0u64)
+        i += 1u64
+    }
+    return names
+}
+
+priv fn rigs_mesh_counts(data: ba_blend.Value) -> Option<(u64, u64, u64)> {
+    let int_a = data.int("verts_num")
+    let int_b = data.int("totvert")
+    let n_raw = if int_a > int_b { int_a } else { int_b }
+    if n_raw < 0i64 {
+        return .None
+    }
+    let n = n_raw.to_u64()
+    let int_c = data.int("corners_num")
+    let int_d = data.int("totloop")
+    let corners_raw = if int_c > int_d { int_c } else { int_d }
+    if corners_raw < 0i64 {
+        return .None
+    }
+    let corners = corners_raw.to_u64()
+    let keys_i: i64 = 0i64
+    if data.follow("key") is .Some(key_val) {
+        keys_i = key_val.int("totkey")
+    }
+    if keys_i < 0i64 {
+        return .None
+    }
+    return .Some((n, corners, keys_i.to_u64()))
+}
+
+priv fn ObjectNames.add(mut s: ObjectNames, name: str, local: bool) {
+    if local {
+        let next: u64 = 1u64
+        if s.local.lookup_str(name) is .Some(v) {
+            next = v + 1u64
+        }
+        s.local.insert(name.clone(), next)
+    } else {
+        let next2: u64 = 1u64
+        if s.linked.lookup_str(name) is .Some(v) {
+            next2 = v + 1u64
+        }
+        s.linked.insert(name.clone(), next2)
+    }
+}
+
+/// A local override (id.lib == 0) shadows its linked reference of the same
+/// name; a linked-only ID is unique only when no local ID shares its name.
+pub fn ObjectNames.unique(s: ObjectNames, file: ba_blend.Blend, name: str, old: u64) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let is_local = false
+    if file.get(old) is .Some(v) {
+        if v.ptr("id.lib") == 0u64 {
+            is_local = true
+        }
+    }
+    if is_local {
+        if s.local.lookup_str(name) is .Some(count) {
+            return count == 1u64
+        }
+        return false
+    }
+    if s.local.contains_str(name) {
+        return false
+    }
+    if s.linked.lookup_str(name) is .Some(count) {
+        return count == 1u64
+    }
+    return false
+}
+
+priv fn apply_bone_overrides(mut pose: Pose, overrides: ba_core.dom.frame_data.BoneMatrices) {
+    let keys = overrides.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let name = keys[i]
+        if overrides.lookup(name) is .Some(matrix) {
+            if matrix.is_finite() {
+                if pose.bones.lookup_str(name) is .Some(entry) {
+                    pose.bones.insert(name.clone(), (matrix, entry.1))
+                } else {
+                    pose.bones.insert(name.clone(), (matrix, 0.0f32))
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn stored_bone_override(file: ba_blend.Blend, id: u64) -> Option<ba_core.dom.frame_data.BoneMatrices> {
+    let raw_opt = file.get(id)
+    if raw_opt is .None {
+        return .None
+    }
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let bytes_opt = ba_core.dom.frame_data.actor_bones(raw)
+    if bytes_opt is .None {
+        return .None
+    }
+    let .Some(bytes) = bytes_opt else {
+        return .None
+    }
+    let decoded = ba_core.dom.frame_data.decode_actor_bones(bytes.view_of())
+    return match decoded {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub struct Sample {
+    pub skins: Map<u64, Vec<[f32; 3]>>
+    pub poses: Map<u64, Pose>
+    pub linked: std.BTreeMap<u64, ba_blend.Mesh>
+    pub cache_meshes: Map<u64, ba_core.blend_bridge.cache_geometry.StagedCache>
+    pub cache_warnings: Vec<str>
+}
+
+pub fn Sample.new() -> Sample {
+    return Sample {
+        skins: Map.new<u64, Vec<[f32; 3]>>(),
+        poses: Map.new<u64, Pose>(),
+        linked: std.BTreeMap.new<u64, ba_blend.Mesh>(),
+        cache_meshes: Map.new<u64, ba_core.blend_bridge.cache_geometry.StagedCache>(),
+        cache_warnings: Vec.new<str>(),
+    }
+}
+
+pub fn Sample.default() -> Sample {
+    return Sample.new()
+}
+
+pub fn evaluate(
+    file: ba_blend.Blend,
+    dir: str,
+    objects: [ba_blend.Object],
+    frame: f32,
+) -> Sample needs { std.sys.Fs, ba_core.CoreOs } {
+    let sample = evaluate_pose(file, dir, objects, frame)
+    ba_core.blend_bridge.cache_geometry.stage(
+        file,
+        dir,
+        objects,
+        frame,
+        mut sample.skins,
+        mut sample.cache_meshes,
+        mut sample.cache_warnings,
+    )
+    return sample
+}
+
+priv fn rigs_bind(
+    file: ba_blend.Blend,
+    name: str,
+    meshes: [str],
+    graph_opt: Option<ba_blend.LinkedGraph>,
+    files: Vec<ba_blend.BlendOwned>,
+) -> Result<ba_core.anim.Rig, ba_core.Error> needs { ba_core.CoreOs } {
+    if graph_opt is .Some(graph) {
+        let views = Vec.with_capacity<ba_blend.Blend>(files.len())
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            views.push(ba_blend.BlendOwned.as_view(files[fi]))
+            fi += 1u64
+        }
+        return ba_core.anim.Rig.read_linked(graph, views.view_of(), name, meshes)
+    }
+    return ba_core.anim.Rig.read(file, name, meshes)
+}
+
+priv fn rigs_group_add(mut groups: std.BTreeMap<u64, Vec<u64>>, key: u64) {
+    if groups.get_view(key) is .None {
+        groups.insert(key, Vec.new<u64>())
+    }
+}
+
+priv fn rigs_group_push(mut groups: std.BTreeMap<u64, Vec<u64>>, key: u64, idx: u64) {
+    let list = Vec.new<u64>()
+    if groups.get_cloned(key) is .Some(existing) {
+        list = existing
+    }
+    list.push(idx)
+    groups.insert(key, move list)
+}
+
+priv fn rigs_world(
+    old: u64,
+    by_old: Map<u64, u64>,
+    objects: [ba_blend.Object],
+) -> Option<math.Mat4> {
+    if by_old.lookup(old) is .Some(idx) {
+        if idx < objects.len() {
+            return .Some(ba_core.mat4_from_cols_arr(objects[idx].matrix_world))
+        }
+    }
+    return .None
+}
+
+priv fn rigs_pose_from_parts(
+    player: ba_core.geonodes.AnimatedRig,
+    world: math.Mat4,
+    pose_bones: Vec<math.Mat4>,
+) -> Pose {
+    let rig_ref = player.rig()
+    let plan = rig_ref.pose()
+    let arm = plan.armature()
+    let n = if arm.bones.len() < pose_bones.len() { arm.bones.len() } else { pose_bones.len() }
+    let bones = Map.with_capacity<str, (math.Mat4, f32)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = arm.bones[i]
+        bones.insert(b.name.clone(), (pose_bones[i], b.length))
+        i += 1u64
+    }
+    return Pose { world: world, bones: bones }
+}
+
+// Shutter samples only consume armature skins. Keep disk cache I/O in
+// the saved-frame evaluation, outside this per-sample hot path.
+pub fn evaluate_pose(
+    file: ba_blend.Blend,
+    dir: str,
+    objects: [ba_blend.Object],
+    frame: f32,
+) -> Sample needs { std.sys.Fs, ba_core.CoreOs } {
+    let sample = Sample.new()
+    ba_core.blend_bridge.nonmesh.collect(file, objects, mut sample.linked)
+    let linked_entries = sample.linked.entries_cloned()
+    let updated_linked = std.BTreeMap.new<u64, ba_blend.Mesh>()
+    let li: u64 = 0u64
+    while li < linked_entries.len() {
+        let entry = linked_entries[li]
+        let key = entry.0
+        let mesh = entry.1.clone()
+        let split_needed = false
+        if mesh.sharp_edge.contains(true) {
+            if file.get(mesh.old) is .Some(v) {
+                if v.ty == "Object" && v.int("type") == 1i64 {
+                    split_needed = true
+                }
+            }
+        }
+        if split_needed {
+            ba_core.blend_bridge.cap_geometry.split(mut mesh)
+        }
+        updated_linked.insert(key, move mesh)
+        li += 1u64
+    }
+    sample.linked = updated_linked
+    let groups = std.BTreeMap.new<u64, Vec<u64>>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        // A rig can drive an entire hierarchy via a bone target on an
+        // object constraint, without having any skin or parent binding.
+        if file.get(o.old) is .Some(v) {
+            if v.ptr("constraints.first") != 0u64 {
+                for constraint in v.list("constraints") {
+                    if constraint.follow("data") is .Some(data) {
+                        if !data.string("subtarget").is_empty() && data.ptr("tar") != 0u64 {
+                            rigs_group_add(mut groups, data.ptr("tar"))
+                        }
+                    }
+                }
+            }
+        }
+        if file.get(o.old) is .Some(v) {
+            if (v.int("partype") & 15i64) == 7i64 && !v.string("parsubstr").is_empty() {
+                rigs_group_add(mut groups, o.parent_old)
+            }
+        }
+        if o.ty != ba_blend.ObjectType.Mesh {
+            oi += 1u64
+            continue
+        }
+        let mi: u64 = 0u64
+        while mi < o.modifiers.len() {
+            let m = o.modifiers[mi]
+            if m.show_render && m.kind == "ARMATURE" {
+                if m.target is .Some(target) {
+                    rigs_group_add(mut groups, target)
+                }
+            }
+            mi += 1u64
+        }
+        let first_idx: Option<u64> = .None
+        let mi2: u64 = 0u64
+        while mi2 < o.modifiers.len() {
+            if o.modifiers[mi2].show_render {
+                first_idx = .Some(mi2)
+                break
+            }
+            mi2 += 1u64
+        }
+        if first_idx is .None {
+            oi += 1u64
+            continue
+        }
+        let .Some(fi) = first_idx else {
+            oi += 1u64
+            continue
+        }
+        let first = o.modifiers[fi]
+        let arm_count = 0u64
+        let mi3: u64 = 0u64
+        while mi3 < o.modifiers.len() {
+            let m = o.modifiers[mi3]
+            if m.show_render && m.kind == "ARMATURE" {
+                arm_count += 1u64
+            }
+            mi3 += 1u64
+        }
+        if first.kind != "ARMATURE" || arm_count != 1u64 {
+            oi += 1u64
+            continue
+        }
+        if first.target is .Some(target2) {
+            if file.get(first.old) is .Some(m_raw) {
+                if (m_raw.int("deformflag") & 3i64) == 1i64 {
+                    rigs_group_push(mut groups, target2, oi)
+                }
+            }
+        }
+        oi += 1u64
+    }
+    if groups.is_empty() || !std.f32.is_finite(frame) {
+        return sample
+    }
+    let needed = groups.keys_cloned()
+    let sampled_bones = ba_core.dom.frame_data.sample_bones_for(file, needed, frame)
+    let by_old = Map.new<u64, u64>()
+    let bi: u64 = 0u64
+    while bi < objects.len() {
+        by_old.insert(objects[bi].old, bi)
+        bi += 1u64
+    }
+    let names = ObjectNames.from_file(file)
+    let linked_graph: Option<ba_blend.LinkedGraph> = .None
+    let linked_files: Vec<ba_blend.BlendOwned> = Vec.new<ba_blend.BlendOwned>()
+    if file.libraries().len() > 0u64 {
+        let resolved = ba_blend.resolve_file_libraries(file, dir)
+        match resolved {
+            .Some(pair) => {
+                linked_graph = .Some(pair.0)
+                linked_files = pair.1
+            }
+            .None => {}
+        }
+    }
+    let engine = ba_core.geonodes.Engine.cpu()
+    // Rig::read materializes a separate basis and key deltas per skinned
+    // object, even for linked users of one cage. Account before binding.
+    let remaining: u64 = std.u64.MAX
+    let group_entries = groups.entries_cloned()
+    let gi: u64 = 0u64
+    while gi < group_entries.len() {
+        let entry = group_entries[gi]
+        let id = entry.0
+        let users = entry.1
+        let arm_idx_opt = by_old.lookup(id)
+        if arm_idx_opt is .None {
+            gi += 1u64
+            continue
+        }
+        let .Some(arm_idx) = arm_idx_opt else {
+            gi += 1u64
+            continue
+        }
+        if arm_idx >= objects.len() {
+            gi += 1u64
+            continue
+        }
+        let arm = objects[arm_idx]
+        if !names.unique(file, arm.name, arm.old) || arm.ty != ba_blend.ObjectType.Armature {
+            gi += 1u64
+            continue
+        }
+        let cost_ok = true
+        let cost_sum: u64 = 0u64
+        let ui: u64 = 0u64
+        while ui < users.len() {
+            let user_idx = users[ui]
+            if user_idx >= objects.len() {
+                cost_ok = false
+                break
+            }
+            let o = objects[user_idx]
+            if !names.unique(file, o.name, o.old) {
+                cost_ok = false
+                break
+            }
+            let data_first = file.get(o.data)
+            if data_first is .None {
+                cost_ok = false
+                break
+            }
+            let .Some(data0) = data_first else {
+                cost_ok = false
+                break
+            }
+            let counts_opt: Option<(u64, u64, u64)> = .None
+            if data0.ty == "ID" {
+                if linked_graph is .Some(graph) {
+                    if linked_files.len() > 0u64 {
+                        let info_opt = ba_blend.LinkedGraph.id(graph, 0u64, o.data)
+                        if info_opt is .Some(info) {
+                            if info.original is .Some(loc) {
+                                if loc.file < linked_files.len() {
+                                    let lib_view = ba_blend.BlendOwned.as_view(linked_files[loc.file])
+                                    if lib_view.get(loc.old) is .Some(v) {
+                                        counts_opt = rigs_mesh_counts(v)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                counts_opt = rigs_mesh_counts(data0)
+            }
+            if counts_opt is .None {
+                cost_ok = false
+                break
+            }
+            let .Some(counts) = counts_opt else {
+                cost_ok = false
+                break
+            }
+            let n = counts.0
+            let corners = counts.1
+            let keys = counts.2
+            let kp1 = ba_core.checked_add_u64(keys, 1u64)
+            if kp1 is .None {
+                cost_ok = false
+                break
+            }
+            let .Some(keys_plus) = kp1 else {
+                cost_ok = false
+                break
+            }
+            let prod_opt = ba_core.checked_mul_u64(n, keys_plus)
+            if prod_opt is .None {
+                cost_ok = false
+                break
+            }
+            let .Some(prod) = prod_opt else {
+                cost_ok = false
+                break
+            }
+            let term = if corners > prod { corners } else { prod }
+            let sum_opt = ba_core.checked_add_u64(cost_sum, term)
+            if sum_opt is .None {
+                cost_ok = false
+                break
+            }
+            let .Some(new_sum) = sum_opt else {
+                cost_ok = false
+                break
+            }
+            cost_sum = new_sum
+            ui += 1u64
+        }
+        let cost: Option<u64> = if cost_ok { .Some(cost_sum) } else { .None }
+        let skinned: Option<ba_core.anim.Rig> = .None
+        if cost is .Some(ncost) && users.len() > 0u64 {
+            if remaining >= ncost {
+                let left = remaining - ncost
+                let names_vec = Vec.with_capacity<str>(users.len())
+                let uj: u64 = 0u64
+                while uj < users.len() {
+                    names_vec.push(objects[users[uj]].name.clone())
+                    uj += 1u64
+                }
+                let bind_res = rigs_bind(
+                    file,
+                    arm.name,
+                    names_vec,
+                    linked_graph,
+                    linked_files,
+                )
+                match bind_res {
+                    .Ok(rig) => {
+                        remaining = left
+                        skinned = .Some(rig)
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        let rig_opt: Option<ba_core.anim.Rig> = skinned
+        if rig_opt is .None {
+            let bind_empty = rigs_bind(file, arm.name, [], linked_graph, linked_files)
+            match bind_empty {
+                .Ok(rig2) => {
+                    rig_opt = .Some(rig2)
+                }
+                .Err(_) => {}
+            }
+        }
+        if rig_opt is .None {
+            gi += 1u64
+            continue
+        }
+        let .Some(rig3) = rig_opt else {
+            gi += 1u64
+            continue
+        }
+        let player_res = ba_core.geonodes.AnimatedRig.prepare(engine, rig3)
+        if player_res is .Err(_) {
+            gi += 1u64
+            continue
+        }
+        let .Ok(player) = player_res else {
+            gi += 1u64
+            continue
+        }
+        let eval_res = player.evaluate(frame)
+        if eval_res is .Err(_) {
+            gi += 1u64
+            continue
+        }
+        let .Ok(eval_pair) = eval_res else {
+            gi += 1u64
+            continue
+        }
+        let pose_frame = eval_pair.0
+        let meshes = eval_pair.1
+        let rig_pose = rigs_pose_from_parts(player, pose_frame.world, pose_frame.bones)
+        let fallback = stored_bone_override(file, id)
+        let overrides_opt: Option<ba_core.dom.frame_data.BoneMatrices> = .None
+        match sampled_bones.lookup(id) {
+            .Some(sb) => {
+                overrides_opt = .Some(sb)
+            }
+            .None => {
+                match fallback {
+                    .Some(fb) => {
+                        overrides_opt = .Some(fb)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if overrides_opt is .Some(ov) {
+            apply_bone_overrides(mut rig_pose, ov)
+        }
+        let uii: u64 = 0u64
+        while uii < users.len() && uii < meshes.len() {
+            let user_idx = users[uii]
+            if user_idx >= objects.len() {
+                uii += 1u64
+                continue
+            }
+            let user = objects[user_idx]
+            let mesh = meshes[uii]
+            let points_res = mesh.download_positions(engine)
+            if points_res is .Err(_) {
+                uii += 1u64
+                continue
+            }
+            let .Ok(points_vec4) = points_res else {
+                uii += 1u64
+                continue
+            }
+            let all_finite = true
+            let pi: u64 = 0u64
+            while pi < points_vec4.len() {
+                if !points_vec4[pi].is_finite() {
+                    all_finite = false
+                    break
+                }
+                pi += 1u64
+            }
+            if !all_finite {
+                uii += 1u64
+                continue
+            }
+            let points_triples = Vec.with_capacity<[f32; 3]>(points_vec4.len())
+            let pi2: u64 = 0u64
+            while pi2 < points_vec4.len() {
+                let p3 = points_vec4[pi2].truncate()
+                points_triples.push([p3.x, p3.y, p3.z])
+                pi2 += 1u64
+            }
+            // Lattices that follow this rig deform with its evaluated pose.
+            // A skin that cannot go through all of them is not published.
+            let lattices = ba_core.blend_bridge.lattice_geometry.following(file, user)
+            if lattices.len() > 0u64 {
+                let deformed = false
+                let cage_res = file.mesh(user.data)
+                if cage_res is .Ok(cage) {
+                    deformed = true
+                    let lj: u64 = 0u64
+                    while lj < lattices.len() {
+                        let m = lattices[lj]
+                        let posed_res = ba_core.blend_bridge.lattice_geometry.posed(
+                            file,
+                            user,
+                            m.old,
+                            cage,
+                            mut points_triples,
+                            id,
+                            rig_pose,
+                            { old => rigs_world(old, by_old, objects) },
+                        )
+                        if posed_res is .None {
+                            deformed = false
+                            break
+                        }
+                        lj += 1u64
+                    }
+                }
+                if !deformed {
+                    uii += 1u64
+                    continue
+                }
+            }
+            if linked_graph is .Some(graph2) {
+                if file.get(user.data) is .Some(v2) {
+                    if v2.ty == "ID" {
+                        let info_opt2 = ba_blend.LinkedGraph.id(graph2, 0u64, user.data)
+                        if info_opt2 is .Some(info2) {
+                            if info2.original is .Some(loc2) {
+                                if loc2.file < linked_files.len() {
+                                    let lib_view2 = ba_blend.BlendOwned.as_view(linked_files[loc2.file])
+                                    let cage_res2 = lib_view2.mesh(loc2.old)
+                                    if cage_res2 is .Ok(cage2) {
+                                        cage2.old = user.data
+                                        sample.linked.insert(user.data, move cage2)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sample.skins.insert(user.old, move points_triples)
+            uii += 1u64
+        }
+        sample.poses.insert(id, move rig_pose)
+        gi += 1u64
+    }
+    return sample
+}
+
+/// Pre-bound armature rigs with zero skinned meshes, used to sample bone poses
+/// across many frames for bone-parented or bone-constrained objects without
+/// skinning geometry or building a BSG1 snapshot.
+pub struct BoneRigs {
+    priv players: Vec<(u64, ba_core.geonodes.AnimatedRig)>
+    priv fallbacks: Map<u64, ba_core.dom.frame_data.BoneMatrices>
+}
+
+pub fn BoneRigs.prepare(
+    file: ba_blend.Blend,
+    dir: str,
+    objects: [ba_blend.Object],
+    needed: std.BTreeSet<u64>,
+) -> BoneRigs needs { std.sys.Fs, ba_core.CoreOs } {
+    if needed.is_empty() {
+        return BoneRigs {
+            players: Vec.new<(u64, ba_core.geonodes.AnimatedRig)>(),
+            fallbacks: Map.new<u64, ba_core.dom.frame_data.BoneMatrices>(),
+        }
+    }
+    let by_old = Map.new<u64, u64>()
+    let bi: u64 = 0u64
+    while bi < objects.len() {
+        by_old.insert(objects[bi].old, bi)
+        bi += 1u64
+    }
+    let names = ObjectNames.from_file(file)
+    let linked_graph: Option<ba_blend.LinkedGraph> = .None
+    let linked_files: Vec<ba_blend.BlendOwned> = Vec.new<ba_blend.BlendOwned>()
+    if file.libraries().len() > 0u64 {
+        let resolved = ba_blend.resolve_file_libraries(file, dir)
+        match resolved {
+            .Some(pair) => {
+                linked_graph = .Some(pair.0)
+                linked_files = pair.1
+            }
+            .None => {}
+        }
+    }
+    let engine = ba_core.geonodes.Engine.cpu()
+    let needed_ids = needed.to_vec_cloned()
+    let players = Vec.with_capacity<(u64, ba_core.geonodes.AnimatedRig)>(needed_ids.len())
+    let fallbacks = Map.new<u64, ba_core.dom.frame_data.BoneMatrices>()
+    let ni: u64 = 0u64
+    while ni < needed_ids.len() {
+        let id = needed_ids[ni]
+        let arm_idx_opt = by_old.lookup(id)
+        if arm_idx_opt is .None {
+            ni += 1u64
+            continue
+        }
+        let .Some(arm_idx) = arm_idx_opt else {
+            ni += 1u64
+            continue
+        }
+        if arm_idx >= objects.len() {
+            ni += 1u64
+            continue
+        }
+        let arm = objects[arm_idx]
+        if arm.ty != ba_blend.ObjectType.Armature
+            || arm.name.is_empty()
+            || !names.unique(file, arm.name, arm.old)
+        {
+            ni += 1u64
+            continue
+        }
+        let rig_res = rigs_bind(file, arm.name, [], linked_graph, linked_files)
+        if rig_res is .Err(_) {
+            ni += 1u64
+            continue
+        }
+        let .Ok(rig) = rig_res else {
+            ni += 1u64
+            continue
+        }
+        let fallback_opt = stored_bone_override(file, id)
+        match fallback_opt {
+            .Some(fb) => {
+                fallbacks.insert(id, fb)
+            }
+            .None => {}
+        }
+        let player_res = ba_core.geonodes.AnimatedRig.prepare(engine, rig)
+        if player_res is .Err(_) {
+            ni += 1u64
+            continue
+        }
+        let .Ok(player) = player_res else {
+            ni += 1u64
+            continue
+        }
+        players.push((id, player))
+        ni += 1u64
+    }
+    return BoneRigs { players: players, fallbacks: fallbacks }
+}
+
+pub fn BoneRigs.evaluate(
+    mut s: BoneRigs,
+    frame: f32,
+    sampled_bones: ba_core.dom.frame_data.BoneSampleMap,
+) -> Map<u64, Pose> needs { ba_core.CoreOs } {
+    let poses = Map.with_capacity<u64, Pose>(s.players.len())
+    if !std.f32.is_finite(frame) {
+        return poses
+    }
+    let pi: u64 = 0u64
+    while pi < s.players.len() {
+        let id = s.players[pi].0
+        let eval_res = s.players[pi].1.evaluate(frame)
+        if eval_res is .Err(_) {
+            pi += 1u64
+            continue
+        }
+        let .Ok(eval_pair) = eval_res else {
+            pi += 1u64
+            continue
+        }
+        let pose_frame = eval_pair.0
+        let rig_pose = rigs_pose_from_parts(s.players[pi].1, pose_frame.world, pose_frame.bones)
+        let overrides_opt: Option<ba_core.dom.frame_data.BoneMatrices> = .None
+        match sampled_bones.lookup(id) {
+            .Some(sb) => {
+                overrides_opt = .Some(sb)
+            }
+            .None => {
+                match s.fallbacks.lookup(id) {
+                    .Some(fb) => {
+                        overrides_opt = .Some(fb)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if overrides_opt is .Some(ov) {
+            apply_bone_overrides(mut rig_pose, ov)
+        }
+        poses.insert(id, move rig_pose)
+        pi += 1u64
+    }
+    return poses
+}
+
+/// Work skin_generated spends binding the object: its base mesh and every
+/// shape key are read, as for the skins of evaluate_pose.
+pub fn generated_skin_cost(file: ba_blend.Blend, object: ba_blend.Object) -> Result<u64, ba_core.Error> {
+    let data_opt = file.get(object.data)
+    if data_opt is .None {
+        return .Err(ba_core.err("unsupported skinned mesh"))
+    }
+    let .Some(data) = data_opt else {
+        return .Err(ba_core.err("unsupported skinned mesh"))
+    }
+    if data.ty != "Mesh" {
+        return .Err(ba_core.err("unsupported skinned mesh"))
+    }
+    let int_a = data.int("verts_num")
+    let int_b = data.int("totvert")
+    let n_raw = if int_a > int_b { int_a } else { int_b }
+    if n_raw < 0i64 {
+        return .Err(ba_core.err("vertex count"))
+    }
+    let verts = n_raw.to_u64()
+    let int_c = data.int("corners_num")
+    let int_d = data.int("totloop")
+    let corners_raw = if int_c > int_d { int_c } else { int_d }
+    if corners_raw < 0i64 {
+        return .Err(ba_core.err("corner count"))
+    }
+    let corners = corners_raw.to_u64()
+    let keys_i: i64 = 0i64
+    if data.follow("key") is .Some(key_val) {
+        keys_i = key_val.int("totkey")
+    }
+    if keys_i < 0i64 {
+        return .Err(ba_core.err("shape key count"))
+    }
+    let keys = keys_i.to_u64()
+    let kp1 = std.u64.saturating_add(keys, 1u64)
+    let prod = std.u64.saturating_mul(verts, kp1)
+    let out = if corners > prod { corners } else { prod }
+    return .Ok(out)
+}
+
+/// Deform a mesh generated earlier in the object's stack with its armature
+/// modifier at the saved frame. The base mesh skin of evaluate cannot be
+/// reused: the generated vertices carry their own weights.
+pub fn skin_generated(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    modifier: ba_blend.ModifierSummary,
+    mesh: ba_blend.Mesh,
+    prev_positions: Option<[[f32; 3]]>,
+    nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Result<Vec<[f32; 3]>, ba_core.Error> needs { ba_core.CoreOs } {
+    let obj_local = false
+    if file.get(object.old) is .Some(v) {
+        if v.ptr("id.lib") == 0u64 {
+            obj_local = true
+        }
+    }
+    ba_core.ensure(obj_local, "linked rig")?
+    let raw_opt = file.get(modifier.old)
+    if raw_opt is .None {
+        return .Err(ba_core.err("missing armature modifier"))
+    }
+    let .Some(raw) = raw_opt else {
+        return .Err(ba_core.err("missing armature modifier"))
+    }
+    if (raw.int("deformflag") & 3i64) == 0i64 {
+        return .Ok(mesh.positions.clone())
+    }
+    ba_core.ensure((raw.int("deformflag") & 3i64) == 1i64, "unsupported armature binding")?
+    let target_opt = modifier.target
+    if target_opt is .None {
+        return .Err(ba_core.err("armature modifier without target"))
+    }
+    let .Some(target) = target_opt else {
+        return .Err(ba_core.err("armature modifier without target"))
+    }
+    let same_target_count = 0u64
+    let mi: u64 = 0u64
+    while mi < object.modifiers.len() {
+        let m = object.modifiers[mi]
+        if m.show_render && m.kind == "ARMATURE" {
+            if m.target is .Some(t2) {
+                if t2 == target {
+                    same_target_count += 1u64
+                }
+            }
+        }
+        mi += 1u64
+    }
+    ba_core.ensure(same_target_count == 1u64, "several armature modifiers for the same rig")?
+    let objects = Vec.new<ba_blend.Object>()
+    if nodes.objects.is_empty() {
+        objects = file.objects()
+    } else {
+        objects = nodes.objects.clone()
+    }
+    let arm_idx: Option<u64> = .None
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        if o.old == target && o.ty == ba_blend.ObjectType.Armature {
+            arm_idx = .Some(oi)
+            break
+        }
+        oi += 1u64
+    }
+    if arm_idx is .None {
+        return .Err(ba_core.err("missing armature"))
+    }
+    let .Some(ai) = arm_idx else {
+        return .Err(ba_core.err("missing armature"))
+    }
+    let arm = objects[ai]
+    let arm_local = false
+    if file.get(arm.old) is .Some(v) {
+        if v.ptr("id.lib") == 0u64 {
+            arm_local = true
+        }
+    }
+    ba_core.ensure(arm_local, "linked rig")?
+    let names = ObjectNames.from_file(file)
+    ba_core.ensure(
+        names.unique(file, arm.name, arm.old) && names.unique(file, object.name, object.old),
+        "ambiguous rig names"
+    )?
+    let source: Option<ba_blend.Value> = .None
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        if globs[0u64].follow("curscene") is .Some(value) {
+            if value.ty == "Scene" {
+                source = .Some(value)
+            }
+        }
+    }
+    if source is .None {
+        let scs = file.ids("SC")
+        if scs.len() > 0u64 {
+            source = .Some(scs[0u64])
+        }
+    }
+    if source is .None {
+        return .Err(ba_core.err("missing scene"))
+    }
+    let .Some(scene) = source else {
+        return .Err(ba_core.err("missing scene"))
+    }
+    let frame = scene.int("r.cfra").to_i32().to_f32() + scene.float("r.subframe")
+
+    if nodes.worlds.is_empty() {
+        let reached = Set.new<u64>()
+        let pending = Vec.new<u64>()
+        pending.push(object.old)
+        pending.push(arm.old)
+        while pending.len() > 0u64 {
+            let last = pending.len() - 1u64
+            let old = pending[last]
+            pending.truncate(last)
+            if old == 0u64 || !reached.insert(old) {
+                continue
+            }
+            let value_opt = file.get(old)
+            if value_opt is .None {
+                return .Err(ba_core.err("missing object in the skin's dependencies"))
+            }
+            let .Some(value) = value_opt else {
+                return .Err(ba_core.err("missing object in the skin's dependencies"))
+            }
+            if value.ty != "Object" {
+                return .Err(ba_core.err("missing object in the skin's dependencies"))
+            }
+            let parent_opt = value.follow("parent")
+            let parent_ok = false
+            if value.ptr("parent") == 0u64 {
+                parent_ok = true
+            } else if parent_opt is .Some(p) {
+                if p.ty == "Object" {
+                    parent_ok = true
+                }
+            }
+            let parent_pred_ok = true
+            if parent_opt is .Some(p2) {
+                let kind = value.int("partype") & 15i64
+                let kind_ok = kind == 0i64 || (kind == 4i64 && old != object.old)
+                if !(kind_ok && p2.int("type") != 2i64) {
+                    parent_pred_ok = false
+                }
+            }
+            let any_constrains = false
+            let clist = value.list("constraints")
+            let cj: u64 = 0u64
+            while cj < clist.len() {
+                if ba_core.blend_bridge.lattice_geometry.constrains(clist[cj]) {
+                    any_constrains = true
+                    break
+                }
+                cj += 1u64
+            }
+            ba_core.ensure(
+                parent_ok && parent_pred_ok && !any_constrains,
+                "unsupported generated skin space"
+            )?
+            pending.push(value.ptr("parent"))
+            if value.follow("pose") is .Some(pose_val) {
+                let channels = pose_val.list("chanbase")
+                let chi: u64 = 0u64
+                while chi < channels.len() {
+                    let constraints = channels[chi].list("constraints")
+                    let cji: u64 = 0u64
+                    while cji < constraints.len() {
+                        if constraints[cji].follow("data") is .Some(data) {
+                            pending.push(data.ptr("tar"))
+                            pending.push(data.ptr("poletar"))
+                            let targets = data.list("targets")
+                            let ti: u64 = 0u64
+                            while ti < targets.len() {
+                                pending.push(targets[ti].ptr("tar"))
+                                ti += 1u64
+                            }
+                        }
+                        cji += 1u64
+                    }
+                    chi += 1u64
+                }
+            }
+        }
+    }
+    let mesh_names = Vec.new<str>()
+    mesh_names.push(object.name.clone())
+    let rig = ba_core.anim.Rig.read(file, arm.name, mesh_names)?
+    let rig_skins = rig.skins()
+    if rig_skins.len() == 0u64 {
+        return .Err(ba_core.err("missing skin"))
+    }
+    let skin = rig_skins[0u64]
+    let use_multi = false
+    if raw.int("multi") != 0i64 {
+        if prev_positions is .Some(prev) {
+            if prev.len() == mesh.positions.len() {
+                use_multi = true
+            }
+        }
+    }
+    let input_coords: [[f32; 3]] = if use_multi {
+        if prev_positions is .None {
+            return .Err(ba_core.err("missing previous positions"))
+        }
+        let .Some(prev2) = prev_positions else {
+            return .Err(ba_core.err("missing previous positions"))
+        }
+        prev2
+    } else {
+        mesh.positions.view_of()
+    }
+    let positions_vec = Vec.with_capacity<math.Vec3>(input_coords.len())
+    let pi: u64 = 0u64
+    while pi < input_coords.len() {
+        let p = input_coords[pi]
+        positions_vec.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+        pi += 1u64
+    }
+    let weights = rig.bind_weights(0u64, mesh.vertex_groups, mesh.weights, positions_vec)?
+    let pose = rig.evaluate(frame)?
+    if pose.skins.len() == 0u64 {
+        return .Err(ba_core.err("missing skin frame"))
+    }
+    let space = pose.skins[0u64]
+    let to_armature_0 = space.to_armature
+    let to_mesh_0 = space.to_mesh
+    let to_armature = to_armature_0
+    let to_mesh = to_mesh_0
+    let obj_w_opt = nodes.worlds.get_cloned(object.old)
+    let arm_w_opt = nodes.worlds.get_cloned(arm.old)
+    if obj_w_opt is .Some(obj_w) && arm_w_opt is .Some(arm_w) {
+        if obj_w.determinant() != 0.0f32 && arm_w.determinant() != 0.0f32 {
+            let obj_inv = obj_w.try_inverse()
+            if obj_inv is .Some(obj_inv_m) {
+                let arm_to_obj = obj_inv_m.mul(arm_w)
+                let obj_to_arm_opt = arm_to_obj.try_inverse()
+                if obj_to_arm_opt is .Some(obj_to_arm) {
+                    if arm_to_obj.is_finite() && obj_to_arm.is_finite() {
+                        to_armature = obj_to_arm
+                        to_mesh = arm_to_obj
+                    }
+                }
+            }
+        }
+    }
+    let engine = ba_core.geonodes.Engine.cpu()
+    let indices = Vec.with_capacity<u32>(mesh.corner_verts.len())
+    let ci: u64 = 0u64
+    while ci < mesh.corner_verts.len() {
+        indices.push(mesh.corner_verts[ci].to_u32())
+        ci += 1u64
+    }
+    let face_offsets = Vec.new<u32>()
+    if mesh.corner_verts.is_empty() {
+        face_offsets.push(0u32)
+    } else {
+        let fi: u64 = 0u64
+        while fi < mesh.face_offsets.len() {
+            face_offsets.push(mesh.face_offsets[fi].to_u32())
+            fi += 1u64
+        }
+    }
+    let topology = ba_core.geonodes.Topology { indices: indices, face_offsets: face_offsets }
+    let cage = ba_core.geonodes.Mesh.new(engine, positions_vec, topology, [])?
+    let rest_len = rig.palette_rest().len()
+    let armature = ba_core.geonodes.Armature {
+        bones: Vec.filled<math.Mat4>(rest_len, math.Mat4.IDENTITY),
+        weights: weights,
+        dual_quaternion: skin.dual_quaternion,
+    }
+    let program_res = armature.prepare_deform(engine, cage, [])
+    let program = program_res?
+    program.bind_rest(rig.palette_rest())
+    let deformed = program.run_in_space(engine, space.palette, [], to_armature, to_mesh)?
+    let points_vec4 = deformed.download_positions(engine)?
+    let all_finite2 = true
+    let qi: u64 = 0u64
+    while qi < points_vec4.len() {
+        if !points_vec4[qi].is_finite() {
+            all_finite2 = false
+            break
+        }
+        qi += 1u64
+    }
+    ba_core.ensure(all_finite2, "non-finite skin")?
+
+    let defgrp_name = raw.string("defgrp_name")
+    let invert_vg = (raw.int("deformflag") & (1i64 << 4i64)) != 0i64
+    let mask_group: Option<u32> = .None
+    if !defgrp_name.is_empty() {
+        let gi: u64 = 0u64
+        while gi < mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp_name {
+                if gi <= std.u32.MAX.to_u64() {
+                    mask_group = .Some(gi.to_u32())
+                }
+                break
+            }
+            gi += 1u64
+        }
+    }
+    let has_dvert = mesh.weights.len() > 0u64
+
+    let out = Vec.with_capacity<[f32; 3]>(points_vec4.len())
+    let i: u64 = 0u64
+    while i < points_vec4.len() {
+        let pco = points_vec4[i].truncate()
+        let co_arm = math.Vec3.new(pco.x, pco.y, pco.z)
+        if mask_group is .Some(g) && has_dvert {
+            let mask_w: f32 = 0.0f32
+            if i < mesh.weights.len() {
+                let list = mesh.weights[i]
+                let k: u64 = 0u64
+                while k < list.len() {
+                    let pair = list[k]
+                    if pair.0 == g {
+                        mask_w = pair.1
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+            let cur_p = mesh.positions[i]
+            let cur = math.Vec3.new(cur_p[0u64], cur_p[1u64], cur_p[2u64])
+            if use_multi {
+                let prevco_w = if invert_vg { mask_w } else { 1.0f32 - mask_w }
+                let blended = co_arm.lerp(cur, prevco_w)
+                out.push([blended.x, blended.y, blended.z])
+            } else {
+                let arm_w = if invert_vg { 1.0f32 - mask_w } else { mask_w }
+                let blended2 = cur.lerp(co_arm, arm_w)
+                out.push([blended2.x, blended2.y, blended2.z])
+            }
+        } else {
+            out.push([co_arm.x, co_arm.y, co_arm.z])
+        }
+        i += 1u64
+    }
+    return .Ok(out)
+}

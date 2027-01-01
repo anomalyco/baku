@@ -1,0 +1,460 @@
+namespace wire_ext
+
+// Pure-Blood BEV2 version 3 writer fixture for the Baku ba-ext ABI v3 (ba_ext_init_blood).
+// Zero C, zero headers, zero JSON. Registers evaluator "wire.eval".
+
+pub const ABI_BLOOD: u32 = 3u32
+pub const OK: i32 = 0i32
+pub const ERR_INVALID_ARG: i32 = 1i32
+pub const ERR_INVALID_HANDLE: i32 = 2i32
+pub const ERR_BUFFER_TOO_SMALL: i32 = 3i32
+pub const ERR_ENGINE: i32 = 5i32
+
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const MAGIC_INPUTS_V1: u32 = 0x31494342u32
+pub const EXTRA_SIM: u32 = 0x314D4953u32
+
+pub const MESH_TOPOLOGY: u32 = 1u32
+pub const MESH_QUADS: u32 = 2u32
+pub const MESH_CORNER_NORMALS: u32 = 8u32
+pub const MESH_FACE_MASK: u32 = 16u32
+pub const MESH_COLLIDER: u32 = 128u32
+pub const CURVES_TOPOLOGY: u32 = 1u32
+pub const CURVES_SURFACE_UV: u32 = 4u32
+pub const DOMAIN_POINT: u8 = 0u8
+pub const DOMAIN_CORNER: u8 = 1u8
+pub const DOMAIN_FACE: u8 = 2u8
+pub const DOMAIN_STRAND: u8 = 3u8
+pub const EVAL_OUTPUTS_MESH: u32 = 1u32
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_shutdown(fp: u64, reg_ctx: u64, shutdown: u64) -> i32;
+    @indirect fn reg_eval(fp: u64, reg_ctx: u64, eval_id: [u8], slot_id: [u8], flags: u32, eval: u64) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_len(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_cap(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_reserve(fp: u64, buf: u64, min_cap: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+    @indirect fn buf_patch(fp: u64, buf: u64, offset: u64, data: [u8]) -> i32;
+}
+
+pub extern service SelfSyms {
+    @c_symbol("wire_shutdown")
+    fn shutdown_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("wire_eval")
+    fn eval_sym() -> std.ffi.CFn<fn(u64, [u8], f32, [u8], u64) -> i32>;
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_len: u64
+    pub buf_cap: u64
+    pub buf_reserve: u64
+    pub buf_write: u64
+    pub buf_patch: u64
+}
+
+pub struct ExtBox {
+    pub addrs: Addrs
+}
+
+priv fn drop_ext(move b: ExtBox) {
+    let _ = b
+}
+
+priv fn push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn pad4(mut v: Vec<u8>) {
+    while (v.len() % 4u64) != 0u64 {
+        v.push_byte(0u8)
+    }
+}
+
+priv fn push_str_aligned(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+    pad4(mut v)
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn box_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, Addrs>(ctx, |b| -> Addrs { b.addrs })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn out_clear_write(addrs: Addrs, out: u64, data: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let st = HostRaw.buf_clear(addrs.buf_clear, out)
+    if st != OK {
+        return st
+    }
+    HostRaw.buf_write(addrs.buf_write, out, data)
+}
+
+priv fn push_record(mut out: Vec<u8>, body: Vec<u8>) {
+    out.push_u32_le((body.len() + 4u64).to_u32())
+    out.push_bytes(body.view_of())
+}
+
+priv fn load_u32(s: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(s, off)
+}
+
+priv fn inputs_resident(inputs: [u8], hash: u64) -> bool {
+    let len = inputs.len()
+    if len < 24u64 {
+        return false
+    }
+    if load_u32(inputs, 0u64) != MAGIC_INPUTS_V1 {
+        return false
+    }
+    let channels = load_u32(inputs, 16u64).to_u64()
+    let max_channels = (len - 24u64) / 40u64
+    if channels > max_channels {
+        return false
+    }
+    let residents = load_u32(inputs, 20u64).to_u64()
+    for i in 0..residents {
+        let at = 24u64 + channels * 40u64 + i * 8u64
+        if at + 8u64 > len {
+            return false
+        }
+        let lo = load_u32(inputs, at).to_u64()
+        let hi = load_u32(inputs, at + 4u64).to_u64()
+        let h = lo | (hi << 32u64)
+        if h == hash {
+            return hash != 0u64
+        }
+    }
+    false
+}
+
+priv fn write_attribute(mut body: Vec<u8>, name: str, domain: u8, components: u8, values: [f32]) {
+    push_str_aligned(mut body, name)
+    body.push_byte(domain)
+    body.push_byte(components)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    for x in values {
+        push_f32(mut body, x)
+    }
+}
+
+priv fn mesh_record(resident: bool, frame: f32) -> Vec<u8> {
+    let topology = !resident
+    let flags = MESH_QUADS | MESH_COLLIDER
+    if topology {
+        flags = flags | MESH_TOPOLOGY | MESH_CORNER_NORMALS
+    }
+    if frame > 0.0f32 {
+        flags = flags | MESH_FACE_MASK
+    }
+    let body = Vec.new<u8>()
+    body.push_u32_le(flags)
+    body.push_u64_le(7u64)
+    body.push_u32_le(5u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(7u32)
+    body.push_u32_le(if topology { 1u32 } else { 0u32 })
+    body.push_u32_le(if resident { 1u32 } else { 3u32 })
+    body.push_u32_le(2u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(2u32)
+    body.push_byte(1u8)
+    body.push_byte(2u8)
+    body.push_byte(3u8)
+    body.push_byte(4u8)
+    push_f32(mut body, 0.4f32)
+    push_f32(mut body, 0.1f32)
+    push_str_aligned(mut body, "Sheet")
+    push_str_aligned(mut body, "Outer")
+    push_str_aligned(mut body, "")
+    let positions: [[f32; 3]; 5] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32]
+    ]
+    for p in positions {
+        push_f32(mut body, p[0])
+        push_f32(mut body, p[1])
+        push_f32(mut body, p[2])
+    }
+    if !resident {
+        let normals: [[f32; 3]; 7] = [
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [1.0f32, 0.0f32, 0.0f32]
+        ]
+        for n in normals {
+            push_f32(mut body, n[0])
+            push_f32(mut body, n[1])
+            push_f32(mut body, n[2])
+        }
+    }
+    if topology {
+        let faces: [[u32; 4]; 2] = [
+            [0u32, 1u32, 2u32, 3u32],
+            [1u32, 4u32, 2u32, 0xFFFFFFFFu32]
+        ]
+        for face in faces {
+            for idx in face {
+                body.push_u32_le(idx)
+            }
+        }
+        body.push_u32_le(0u32)
+        body.push_u32_le(1u32)
+        if frame > 0.0f32 {
+            body.push_byte(1u8)
+            pad4(mut body)
+        }
+        push_str_aligned(mut body, "Main")
+        let uv: [[f32; 2]; 7] = [
+            [0.0f32, 0.0f32],
+            [1.0f32, 0.0f32],
+            [1.0f32, 1.0f32],
+            [0.0f32, 1.0f32],
+            [0.5f32, 0.0f32],
+            [0.5f32, 1.0f32],
+            [0.25f32, 1.0f32]
+        ]
+        for u in uv {
+            push_f32(mut body, u[0])
+            push_f32(mut body, u[1])
+        }
+    }
+    let weights: [f32; 5] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    write_attribute(mut body, "weight", DOMAIN_POINT, 1u8, weights)
+    if !resident {
+        let paint: [f32; 28] = [
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.1f32, 0.2f32, 0.3f32, 1.0f32,
+            0.4f32, 0.5f32, 0.6f32, 1.0f32,
+            0.7f32, 0.8f32, 0.9f32, 1.0f32
+        ]
+        write_attribute(mut body, "paint", DOMAIN_CORNER, 4u8, paint)
+        let ids: [f32; 2] = [10.0f32, 11.0f32]
+        write_attribute(mut body, "id", DOMAIN_FACE, 1u8, ids)
+    }
+    body.push_u32_le(EXTRA_SIM)
+    body.push_u32_le(52u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(4u32)
+    push_f32(mut body, 0.5f32)
+    push_f32(mut body, 0.1f32)
+    push_f32(mut body, 1.0f32)
+    push_f32(mut body, 0.002f32)
+    push_f32(mut body, 0.3f32)
+    push_f32(mut body, 0.2f32)
+    push_str_aligned(mut body, "weight")
+    body.push_u32_le(0u32)
+    pad4(mut body)
+    body
+}
+
+priv fn curves_record() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(CURVES_TOPOLOGY | CURVES_SURFACE_UV)
+    body.push_u64_le(8u64)
+    body.push_u32_le(5u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(1u32)
+    body.push_byte(5u8)
+    body.push_byte(6u8)
+    body.push_byte(7u8)
+    body.push_byte(8u8)
+    push_f32(mut body, 0.3f32)
+    push_str_aligned(mut body, "Fibres")
+    push_str_aligned(mut body, "Fibre")
+    let points: [[f32; 3]; 5] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 2.0f32]
+    ]
+    for p in points {
+        push_f32(mut body, p[0])
+        push_f32(mut body, p[1])
+        push_f32(mut body, p[2])
+    }
+    let radii: [f32; 5] = [0.1f32, 0.0f32, 0.2f32, 0.1f32, 0.0f32]
+    for r in radii {
+        push_f32(mut body, r)
+    }
+    body.push_u32_le(0u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(5u32)
+    let root_uv: [[f32; 2]; 2] = [
+        [0.1f32, 0.2f32],
+        [0.3f32, 0.4f32]
+    ]
+    for uv in root_uv {
+        push_f32(mut body, uv[0])
+        push_f32(mut body, uv[1])
+    }
+    let tone: [f32; 2] = [0.6f32, 0.9f32]
+    write_attribute(mut body, "tone", DOMAIN_STRAND, 1u8, tone)
+    pad4(mut body)
+    body
+}
+
+priv fn bone_record() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    push_str_aligned(mut body, "root")
+    body.push_u32_le(0xFFFFFFFFu32)
+    let head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let tail: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let world: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32
+    ]
+    for v in head {
+        push_f32(mut body, v)
+    }
+    for v in tail {
+        push_f32(mut body, v)
+    }
+    for v in world {
+        push_f32(mut body, v)
+    }
+    pad4(mut body)
+    body
+}
+
+priv fn metric_record() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    push_str_aligned(mut body, "vertices")
+    push_f32(mut body, 5.0f32)
+    pad4(mut body)
+    body
+}
+
+priv fn init_impl(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 needs { HostRaw, SelfSyms, std.Unsafe } {
+    let _ = assets_dir
+    if abi_version != ABI_BLOOD {
+        return ERR_INVALID_ARG
+    }
+    let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+    let f_shutdown = lookup_addr(host_lookup, "ba_ext_reg_shutdown")
+    let f_eval = lookup_addr(host_lookup, "ba_ext_reg_eval")
+    let a = Addrs {
+        buf_clear: lookup_addr(host_lookup, "ba_ext_buf_clear")
+        buf_len: lookup_addr(host_lookup, "ba_ext_buf_len")
+        buf_cap: lookup_addr(host_lookup, "ba_ext_buf_cap")
+        buf_reserve: lookup_addr(host_lookup, "ba_ext_buf_reserve")
+        buf_write: lookup_addr(host_lookup, "ba_ext_buf_write")
+        buf_patch: lookup_addr(host_lookup, "ba_ext_buf_patch")
+    }
+    if f_meta == 0u64 || f_shutdown == 0u64 || f_eval == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    if a.buf_clear == 0u64 || a.buf_len == 0u64 || a.buf_cap == 0u64 || a.buf_reserve == 0u64 || a.buf_write == 0u64 || a.buf_patch == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    let s = std.hot.try_box_new_shared<ExtBox>(ExtBox { addrs: a })
+    let h = 0u64
+    match move s {
+        .Ok(v) => { h = v },
+        .Err(b) => {
+            drop_ext(move b)
+            return ERR_ENGINE
+        }
+    }
+    if h == 0u64 {
+        return ERR_ENGINE
+    }
+    let st_meta = HostRaw.reg_meta(f_meta, reg_ctx, "wire", "1.0.0", "Wire", "", h)
+    if st_meta != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_meta
+    }
+    let st_shutdown = HostRaw.reg_shutdown(f_shutdown, reg_ctx, SelfSyms.shutdown_sym().raw())
+    if st_shutdown != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_shutdown
+    }
+    let st = HostRaw.reg_eval(f_eval, reg_ctx, "wire.eval", "", EVAL_OUTPUTS_MESH, SelfSyms.eval_sym().raw())
+    if st != OK { return st }
+    OK
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            init_impl(abi_version, assets_dir, host_lookup, reg_ctx)
+        }
+    }
+}
+
+@export("wire_shutdown")
+pub fn wire_shutdown(ctx: u64) {
+    let got = std.hot.try_box_into_inner<ExtBox>(ctx)
+    match move got {
+        .Some(b) => { drop_ext(move b) },
+        .None => ()
+    }
+}
+
+priv fn eval_impl(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = slot
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let resident = inputs_resident(inputs, 7u64)
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(MAGIC_EVAL_V2)
+    payload.push_u16_le(3u16)
+    payload.push_u16_le(0u16)
+    payload.push_u64_le(42u64)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(4u32)
+    payload.push_u32_le(0u32)
+    push_record(mut payload, mesh_record(resident, frame))
+    push_record(mut payload, curves_record())
+    push_record(mut payload, bone_record())
+    push_record(mut payload, metric_record())
+    payload.push_str("blob")
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("wire_eval")
+pub fn wire_eval(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            eval_impl(ctx, slot, frame, inputs, out)
+        }
+    }
+}

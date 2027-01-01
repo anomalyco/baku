@@ -1,0 +1,1495 @@
+namespace ba_core.t_cycles_live
+
+// Runtime tests for ba_core.cycles_live, cycles_live_lease and the OS shim
+// paths they exercise. All helpers are priv with unique tcl_ prefixes.
+
+priv fn tcl_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(raw) => ba_core.cycles_live.is_env_truthy(raw)
+        .None => false
+    }
+}
+
+priv fn tcl_temp_dir(prefix: str) -> Result<str, ba_core.Error> needs { std.sys.Env, ba_core.CoreOs } {
+    let base = ba_core.path_temp_dir()
+    let full = ba_core.path_join(base, prefix)
+    ba_core.os_mkdtemp(full)
+}
+
+priv fn tcl_triangle_mesh(material_id: [u8; 16], tri_flag: u8) -> ba_scene_graph.Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let indices = Vec.with_capacity<[u32; 3]>(1u64)
+    indices.push([0u32, 1u32, 2u32])
+    let tri_material = Vec.with_capacity<u32>(1u64)
+    tri_material.push(0u32)
+    let tri_flags = Vec.with_capacity<u8>(1u64)
+    tri_flags.push(tri_flag)
+    let slots = Vec.with_capacity<[u8; 16]>(1u64)
+    slots.push(material_id)
+    ba_scene_graph.Mesh {
+        positions: move positions
+        indices: move indices
+        tri_material: move tri_material
+        tri_flags: move tri_flags
+        slots: move slots
+    }
+}
+
+priv fn tcl_bainst_payload(entity_id: [u8; 16], geometry_id: [u8; 16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(96u64)
+    out.push_str("BAINST01")
+    out.push_bytes(entity_id)
+    out.push_bytes(geometry_id)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    let tf = [0.1f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.1f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32, 0.0f32]
+    let i = 0u64
+    while i < 12u64 {
+        ba_core.push_f32_le(mut out, tf[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tcl_verify_carrier(force_rewrite: bool) -> Result<(), ba_core.Error> {
+    let material_id: [u8; 16] = [5u8; 16]
+    let proto_mesh_id: [u8; 16] = [3u8; 16]
+    let mini_mesh_id: [u8; 16] = [7u8; 16]
+    let parent_id: [u8; 16] = [9u8; 16]
+    let carrier_id: [u8; 16] = [1u8; 16]
+    let asset_id: [u8; 16] = [6u8; 16]
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    scene.materials.insert(ba_scene_graph.id_to_key(material_id), ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32]))
+    scene.meshes.insert(ba_scene_graph.id_to_key(proto_mesh_id), move tcl_triangle_mesh(material_id, 1u8))
+    let parent = ba_scene_graph.Entity.new(parent_id)
+    parent.visibility = 63u32
+    if force_rewrite {
+        scene.meshes.insert(ba_scene_graph.id_to_key(mini_mesh_id), move tcl_triangle_mesh(material_id, 0u8))
+        parent.geometry = mini_mesh_id
+        parent.transform = [0.0001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0001f32, 0.0f32]
+    }
+    scene.entities.insert(ba_scene_graph.id_to_key(parent_id), move parent)
+    let carrier = ba_scene_graph.Entity.new(carrier_id)
+    carrier.parent = parent_id
+    carrier.geometry = proto_mesh_id
+    carrier.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(carrier_id), move carrier)
+    let payload = tcl_bainst_payload(carrier_id, proto_mesh_id)
+    scene.assets.insert(asset_id, move payload)
+    let snapshot = ba_core.lift_bsg(scene.build())?
+    let source_entity = match snapshot.entity(carrier_id) {
+        .Some(e) => e
+        .None => return .Err(ba_core.err("missing source carrier"))
+    }
+    assert ba_scene_graph.id_eq(source_entity.geometry, proto_mesh_id)
+    let projected = ba_core.cycles_live.render_view(snapshot)?
+    let projected_entity = match projected.entity(carrier_id) {
+        .Some(e) => e
+        .None => return .Err(ba_core.err("missing projected carrier"))
+    }
+    assert ba_scene_graph.id_is_zero(projected_entity.geometry)
+    assert ba_scene_graph.id_is_zero(projected_entity.parent)
+    assert ba_scene_graph.h_is_null(projected_entity.override_slots)
+    assert projected.mesh(proto_mesh_id) is .Some(_)
+    .Ok(())
+}
+
+test "render_view detaches BAINST01 carrier for incremental and forced rewrite paths" {
+    tcl_verify_carrier(false)?
+    tcl_verify_carrier(true)?
+}
+
+test "render_view drops hidden entities and unused meshes" {
+    let material_id: [u8; 16] = [5u8; 16]
+    let mesh3_id: [u8; 16] = [3u8; 16]
+    let mesh4_id: [u8; 16] = [4u8; 16]
+    let entity1_id: [u8; 16] = [1u8; 16]
+    let entity2_id: [u8; 16] = [2u8; 16]
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    scene.materials.insert(ba_scene_graph.id_to_key(material_id), ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32]))
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh3_id), move tcl_triangle_mesh(material_id, 0u8))
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh4_id), move tcl_triangle_mesh(material_id, 0u8))
+    let e1 = ba_scene_graph.Entity.new(entity1_id)
+    e1.geometry = mesh3_id
+    e1.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(entity1_id), move e1)
+    let e2 = ba_scene_graph.Entity.new(entity2_id)
+    e2.geometry = mesh4_id
+    e2.visibility = 0u32
+    scene.entities.insert(ba_scene_graph.id_to_key(entity2_id), move e2)
+    let snapshot = ba_core.lift_bsg(scene.build())?
+    let projected = ba_core.cycles_live.render_view(snapshot)?
+    assert projected.entity(entity1_id) is .Some(_)
+    assert projected.entity(entity2_id) is .None
+    assert projected.mesh(mesh3_id) is .Some(_)
+    assert projected.mesh(mesh4_id) is .None
+}
+
+test "render_view keeps camera and light actors clears parents and drops inactive cameras" {
+    let material_id: [u8; 16] = [5u8; 16]
+    let mesh3_id: [u8; 16] = [3u8; 16]
+    let parent_id: [u8; 16] = [9u8; 16]
+    let child_id: [u8; 16] = [1u8; 16]
+    let cam_id: [u8; 16] = [0x22u8; 16]
+    let other_cam_id: [u8; 16] = [0x23u8; 16]
+    let light_id: [u8; 16] = [0x33u8; 16]
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    scene.materials.insert(ba_scene_graph.id_to_key(material_id), ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32]))
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh3_id), move tcl_triangle_mesh(material_id, 0u8))
+    let parent = ba_scene_graph.Entity.new(parent_id)
+    scene.entities.insert(ba_scene_graph.id_to_key(parent_id), move parent)
+    let child = ba_scene_graph.Entity.new(child_id)
+    child.parent = parent_id
+    child.geometry = mesh3_id
+    child.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(child_id), move child)
+    let cam_ent = ba_scene_graph.Entity.new(cam_id)
+    cam_ent.visibility = 0u32
+    scene.entities.insert(ba_scene_graph.id_to_key(cam_id), move cam_ent)
+    let other_ent = ba_scene_graph.Entity.new(other_cam_id)
+    other_ent.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(other_cam_id), move other_ent)
+    let light_ent = ba_scene_graph.Entity.new(light_id)
+    light_ent.visibility = 0u32
+    light_ent.transform[11] = 4.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(light_id), move light_ent)
+    let cam = ba_scene_graph.Camera.new()
+    cam.entity = cam_id
+    cam.projection = 1u32
+    cam.lens_mm = 50.0f32
+    cam.sensor_x_mm = 36.0f32
+    cam.sensor_y_mm = 24.0f32
+    cam.ortho_scale = 6.0f32
+    cam.near = 0.1f32
+    cam.far = 100.0f32
+    cam.aperture_ratio = 1.0f32
+    scene.cameras.insert(ba_scene_graph.id_to_key(cam_id), move cam)
+    let cam2 = ba_scene_graph.Camera.new()
+    cam2.entity = other_cam_id
+    cam2.projection = 1u32
+    cam2.lens_mm = 50.0f32
+    cam2.sensor_x_mm = 36.0f32
+    cam2.sensor_y_mm = 24.0f32
+    cam2.ortho_scale = 6.0f32
+    cam2.near = 0.1f32
+    cam2.far = 100.0f32
+    cam2.aperture_ratio = 1.0f32
+    scene.cameras.insert(ba_scene_graph.id_to_key(other_cam_id), move cam2)
+    let light = ba_scene_graph.Light.new()
+    light.entity = light_id
+    light.kind = 1u32
+    light.rgb = [1.0f32, 1.0f32, 1.0f32]
+    light.energy = 100.0f32
+    scene.lights.insert(ba_scene_graph.id_to_key(light_id), move light)
+    scene.render.camera = cam_id
+    let snapshot = ba_core.lift_bsg(scene.build())?
+    let projected = ba_core.cycles_live.render_view(snapshot)?
+    assert projected.entity(cam_id) is .Some(_)
+    assert projected.entity(light_id) is .Some(_)
+    assert projected.entity(other_cam_id) is .None
+    assert projected.camera(cam_id) is .Some(_)
+    assert projected.camera(other_cam_id) is .None
+    assert projected.entity(parent_id) is .None
+    let .Some(projected_child) = projected.entity(child_id) else {
+        assert false
+        return
+    }
+    assert ba_scene_graph.id_is_zero(projected_child.parent)
+    assert ba_scene_graph.id_eq(projected_child.geometry, mesh3_id)
+}
+
+test "render_view prunes zero-triangle meshes" {
+    let material_id: [u8; 16] = [5u8; 16]
+    let mesh_id: [u8; 16] = [8u8; 16]
+    let entity_id: [u8; 16] = [3u8; 16]
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    scene.materials.insert(ba_scene_graph.id_to_key(material_id), ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32]))
+    let empty_mesh = ba_scene_graph.Mesh {}
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh_id), move empty_mesh)
+    let ent = ba_scene_graph.Entity.new(entity_id)
+    ent.geometry = mesh_id
+    ent.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(entity_id), move ent)
+    let snapshot = ba_core.lift_bsg(scene.build())?
+    let projected = ba_core.cycles_live.render_view(snapshot)?
+    assert projected.entity(entity_id) is .None
+    assert projected.mesh(mesh_id) is .None
+}
+
+test "render_view clones override slots into a rewritten mesh" {
+    let material_a: [u8; 16] = [0x55u8; 16]
+    let material_b: [u8; 16] = [0x56u8; 16]
+    let base_mesh_id: [u8; 16] = [3u8; 16]
+    let entity_id: [u8; 16] = [1u8; 16]
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    scene.materials.insert(ba_scene_graph.id_to_key(material_a), ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32]))
+    scene.materials.insert(ba_scene_graph.id_to_key(material_b), ba_scene_graph.MaterialGraph.principled([0.2f32, 0.7f32, 0.3f32]))
+    scene.meshes.insert(ba_scene_graph.id_to_key(base_mesh_id), move tcl_triangle_mesh(material_a, 0u8))
+    let slot_bytes = Vec.with_capacity<u8>(16u64)
+    slot_bytes.push_bytes(material_b)
+    let override_hash = ba_core.lift_bsg(scene.resources.raw(1u16, move slot_bytes))?
+    let ent = ba_scene_graph.Entity.new(entity_id)
+    ent.geometry = base_mesh_id
+    ent.override_slots = override_hash
+    ent.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(entity_id), move ent)
+    let snapshot = ba_core.lift_bsg(scene.build())?
+    let projected = ba_core.cycles_live.render_view(snapshot)?
+    let .Some(projected_entity) = projected.entity(entity_id) else {
+        assert false
+        return
+    }
+    assert ba_scene_graph.h_is_null(projected_entity.override_slots)
+    assert !ba_scene_graph.id_eq(projected_entity.geometry, base_mesh_id)
+    let .Some(rewritten) = projected.mesh(projected_entity.geometry) else {
+        assert false
+        return
+    }
+    let .Some(slot_data) = projected.bytes(rewritten.slots) else {
+        assert false
+        return
+    }
+    assert slot_data.len() >= 16u64
+    assert ba_scene_graph.id_eq(ba_core.id_from_slice(slot_data.view_of(), 0u64), material_b)
+}
+
+priv fn tcl_triangle_positions(center_x: f32) -> Vec<[f32; 3]> {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([center_x - 0.9f32, -0.8f32, 0.0f32])
+    positions.push([center_x + 0.9f32, -0.8f32, 0.0f32])
+    positions.push([center_x, 0.9f32, 0.0f32])
+    positions
+}
+
+priv fn tcl_triangle_indices() -> Vec<[u32; 3]> {
+    let indices = Vec.with_capacity<[u32; 3]>(1u64)
+    indices.push([0u32, 1u32, 2u32])
+    indices
+}
+
+priv fn tcl_render_scene(
+    entity_id: [u8; 16],
+    mesh_id: [u8; 16],
+    move positions: Vec<[f32; 3]>,
+    move indices: Vec<[u32; 3]>,
+    translate: [f32; 3],
+    color: [f32; 3],
+) -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let material_id: [u8; 16] = [0x55u8; 16]
+    let camera_id: [u8; 16] = [0x22u8; 16]
+    let light_id: [u8; 16] = [0x33u8; 16]
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("AgX"))?
+    scene.materials.insert(ba_scene_graph.id_to_key(material_id), ba_scene_graph.MaterialGraph.principled(color))
+    let ntri = indices.len()
+    let tri_material = Vec.with_capacity<u32>(ntri)
+    let tri_flags = Vec.with_capacity<u8>(ntri)
+    let i = 0u64
+    while i < ntri {
+        tri_material.push(0u32)
+        tri_flags.push(0u8)
+        i = i + 1u64
+    }
+    let slots = Vec.with_capacity<[u8; 16]>(1u64)
+    slots.push(material_id)
+    let mesh = ba_scene_graph.Mesh {
+        positions: move positions
+        indices: move indices
+        tri_material: move tri_material
+        tri_flags: move tri_flags
+        slots: move slots
+    }
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh_id), move mesh)
+    let ent = ba_scene_graph.Entity.new(entity_id)
+    ent.geometry = mesh_id
+    ent.visibility = 63u32
+    ent.transform = [1.0f32, 0.0f32, 0.0f32, translate[0], 0.0f32, 1.0f32, 0.0f32, translate[1], 0.0f32, 0.0f32, 1.0f32, translate[2]]
+    scene.entities.insert(ba_scene_graph.id_to_key(entity_id), move ent)
+    let cam_ent = ba_scene_graph.Entity.new(camera_id)
+    cam_ent.transform[11] = 6.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(camera_id), move cam_ent)
+    let cam = ba_scene_graph.Camera.new()
+    cam.entity = camera_id
+    cam.projection = 1u32
+    cam.lens_mm = 50.0f32
+    cam.sensor_x_mm = 36.0f32
+    cam.sensor_y_mm = 24.0f32
+    cam.ortho_scale = 6.0f32
+    cam.near = 0.1f32
+    cam.far = 1000.0f32
+    cam.aperture_ratio = 1.0f32
+    scene.cameras.insert(ba_scene_graph.id_to_key(camera_id), move cam)
+    let light_ent = ba_scene_graph.Entity.new(light_id)
+    light_ent.transform[7] = 3.0f32
+    light_ent.transform[11] = 6.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(light_id), move light_ent)
+    let light = ba_scene_graph.Light.new()
+    light.entity = light_id
+    light.kind = 1u32
+    light.rgb = [1.0f32, 1.0f32, 1.0f32]
+    light.energy = 1000.0f32
+    scene.lights.insert(ba_scene_graph.id_to_key(light_id), move light)
+    scene.render.width = 64u32
+    scene.render.height = 48u32
+    scene.render.samples = 1u32
+    scene.render.camera = camera_id
+    ba_core.lift_bsg(scene.build())
+}
+
+priv fn tcl_staged_checks(staged: ba_core.cycles_live.StagedInput, expected_view: ba_scene_graph.Snapshot) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    assert staged.dir.len() > 0u64
+    let staged_is_dir = ba_core.fs_is_dir(staged.dir)?
+    let staged_has_bsg = ba_core.fs_is_file(staged.bsg)?
+    let staged_has_arena = ba_core.fs_is_file(staged.arena)?
+    assert staged_is_dir
+    assert staged_has_bsg
+    assert staged_has_arena
+    let descriptor = ba_core.fs_read(staged.bsg)?
+    let arena = ba_core.fs_read(staged.arena)?
+    assert descriptor.len() >= 64u64
+    assert std.bytes.starts_with(descriptor.view_of(), b"BSG1")
+    assert arena.len() % 64u64 == 0u64
+    let parsed = match ba_scene_graph.wire_parse(descriptor.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.from_bsg(e))
+    }
+    let wire_revision = parsed.0
+    let wire_root = parsed.1
+    let entries = parsed.2
+    assert wire_revision == 7u64
+    assert ba_scene_graph.h_eq(wire_root, expected_view.root)
+    let packed = Vec.new<u8>()
+    let arena_view = arena.view_of()
+    let cursor = 0u64
+    let expected_arena = 0u64
+    let ei = 0u64
+    while ei < entries.len() {
+        let e = entries[ei]
+        let size = e.byte_len
+        let padded: u64 = if size == 0u64 { 64u64 } else { ((size + 63u64) / 64u64) * 64u64 }
+        assert cursor + size <= arena.len()
+        packed.push_bytes(arena_view[cursor..cursor + size])
+        let pad_start = cursor + size
+        let pad_end = cursor + padded
+        assert pad_end <= arena.len()
+        let zi = pad_start
+        while zi < pad_end {
+            assert arena_view[zi] == 0u8
+            zi = zi + 1u64
+        }
+        expected_arena = expected_arena + padded
+        cursor = cursor + padded
+        ei = ei + 1u64
+    }
+    assert cursor == arena.len()
+    assert expected_arena == arena.len()
+    let restored = match ba_scene_graph.Snapshot.read_payloads(descriptor.view_of(), packed.view_of(), packed.len()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(ba_core.from_bsg(e))
+    }
+    assert restored.revision == 7u64
+    assert ba_scene_graph.h_eq(restored_root(restored), expected_view.root)
+    assert restored.entity([0x41u8; 16]) is .Some(_)
+    assert restored.camera([0x22u8; 16]) is .Some(_)
+    let rec = match restored.mesh([0x44u8; 16]) {
+        .Some(r) => r
+        .None => return .Err(ba_core.err("missing staged mesh"))
+    }
+    assert rec.vertices == 3u32
+    assert rec.triangles == 1u32
+    assert ba_scene_graph.id_eq(restored.render_settings().camera, [0x22u8; 16])
+    .Ok(())
+}
+
+priv fn restored_root(s: ba_scene_graph.Snapshot) -> [u8; 32] {
+    s.root
+}
+
+priv fn tcl_run_staged() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let pos = tcl_triangle_positions(0.0f32)
+    let idx = tcl_triangle_indices()
+    let built = tcl_render_scene([0x41u8; 16], [0x44u8; 16], move pos, move idx, [0.0f32, 0.0f32, 0.0f32], [0.8f32, 0.8f32, 0.8f32])?
+    let snapshot = ba_core.store.retag(built, 7u64)?
+    let expected_view = ba_core.cycles_live.render_view(snapshot)?
+    let staged = ba_core.cycles_live.StagedInput.create(snapshot)?
+    let checks = tcl_staged_checks(staged, expected_view)
+    let dir = staged.dir.clone()
+    ba_core.cycles_live.StagedInput.cleanup(staged)
+    let still_exists = ba_core.fs_exists(dir)?
+    assert !still_exists
+    checks
+}
+
+test "StagedInput writes valid BSG1 descriptor and arena and cleanup deletes the directory" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        tcl_run_staged()?
+    }
+}
+
+priv fn tcl_shm_header(
+    seq: u64,
+    revision: u64,
+    samples_done: u32,
+    width: u32,
+    height: u32,
+    denoised: u32,
+    elapsed_ms: f64,
+    request_id: u64,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64u64)
+    out.push_u64_le(seq)
+    out.push_u64_le(revision)
+    out.push_u32_le(samples_done)
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    out.push_u32_le(denoised)
+    ba_core.push_f64_le(mut out, elapsed_ms)
+    out.push_u64_le(request_id)
+    ba_core.push_zeros(mut out, 16u64)
+    out
+}
+
+priv fn tcl_write_shm(path: str, header: Vec<u8>, rgba: Vec<u8>, linear: Vec<u8>) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let file = Vec.with_capacity<u8>(header.len() + rgba.len() + linear.len())
+    file.push_bytes(header.view_of())
+    file.push_bytes(rgba.view_of())
+    file.push_bytes(linear.view_of())
+    ba_core.fs_write(path, file.view_of())
+}
+
+priv fn tcl_shm_checks(dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let header = tcl_shm_header(7u64, 99u64, 4u32, 3u32, 2u32, 0u32, 12.5f64, 1234u64)
+    let rgba = Vec.with_capacity<u8>(24u64)
+    let i = 0u64
+    while i < 24u64 {
+        rgba.push_byte(((i * 7u64 + 3u64) % 256u64).to_u8())
+        i = i + 1u64
+    }
+    let linear = Vec.with_capacity<u8>(96u64)
+    let k = 0u64
+    while k < 24u64 {
+        ba_core.push_f32_le(mut linear, k.to_f32() * 0.5f32 + 1.25f32)
+        k = k + 1u64
+    }
+    let frame_path = ba_core.path_join(dir, "frame.shm")
+    tcl_write_shm(frame_path, header, rgba, linear)?
+    let out_hdr = Vec.filled<u8>(64u64, 0u8)
+    let out_rgba = Vec.filled<u8>(24u64, 0u8)
+    let out_lin = Vec.filled<u8>(96u64, 0u8)
+    let status = ba_core.os_shm_read_frame(frame_path, 7u64, 3u32, 2u32, true, mut out_hdr, mut out_rgba, mut out_lin)?
+    assert status is .Complete
+    assert std.bytes.eq(out_hdr.view_of(), header.view_of())
+    assert std.bytes.eq(out_rgba.view_of(), rgba.view_of())
+    assert std.bytes.eq(out_lin.view_of(), linear.view_of())
+    let hv = out_hdr.view_of()
+    assert ba_core.load_u64_le(hv, 0u64) == 7u64
+    assert ba_core.load_u64_le(hv, 8u64) == 99u64
+    assert ba_core.load_u32_le(hv, 16u64) == 4u32
+    assert ba_core.load_u32_le(hv, 20u64) == 3u32
+    assert ba_core.load_u32_le(hv, 24u64) == 2u32
+    assert ba_core.load_u32_le(hv, 28u64) == 0u32
+    assert ba_core.load_f64_le(hv, 32u64) == 12.5f64
+    assert ba_core.load_u64_le(hv, 40u64) == 1234u64
+    assert ba_core.load_f32_le(out_lin.view_of(), 0u64) == 1.25f32
+    assert ba_core.load_f32_le(out_lin.view_of(), 92u64) == 12.75f32
+    let torn_hdr = Vec.filled<u8>(64u64, 0u8)
+    let torn_rgba = Vec.filled<u8>(24u64, 0u8)
+    let torn_lin = Vec.filled<u8>(96u64, 0u8)
+    let torn_status = ba_core.os_shm_read_frame(frame_path, 8u64, 3u32, 2u32, true, mut torn_hdr, mut torn_rgba, mut torn_lin)?
+    assert torn_status is .Torn
+    let zero_header = tcl_shm_header(0u64, 99u64, 4u32, 3u32, 2u32, 0u32, 12.5f64, 1234u64)
+    let zero_path = ba_core.path_join(dir, "zero.shm")
+    tcl_write_shm(zero_path, zero_header, rgba, linear)?
+    let zhdr = Vec.filled<u8>(64u64, 0u8)
+    let zrgba = Vec.filled<u8>(24u64, 0u8)
+    let zlin = Vec.filled<u8>(96u64, 0u8)
+    let zero_status = ba_core.os_shm_read_frame(zero_path, 1u64, 3u32, 2u32, true, mut zhdr, mut zrgba, mut zlin)?
+    assert zero_status is .Torn
+    let missing_path = ba_core.path_join(dir, "missing.shm")
+    let mhdr = Vec.filled<u8>(64u64, 0u8)
+    let mrgba = Vec.filled<u8>(24u64, 0u8)
+    let mlin = Vec.filled<u8>(96u64, 0u8)
+    let missing_status = ba_core.os_shm_read_frame(missing_path, 1u64, 3u32, 2u32, true, mut mhdr, mut mrgba, mut mlin)?
+    assert missing_status is .NotFound
+    let short_path = ba_core.path_join(dir, "short.shm")
+    ba_core.fs_write(short_path, zero_header.view_of())?
+    let shdr = Vec.filled<u8>(64u64, 0u8)
+    let srgba = Vec.filled<u8>(24u64, 0u8)
+    let slin = Vec.filled<u8>(96u64, 0u8)
+    let size_res = ba_core.os_shm_read_frame(short_path, 0u64, 3u32, 2u32, true, mut shdr, mut srgba, mut slin)
+    assert size_res.is_err()
+    let bhdr = Vec.filled<u8>(63u64, 0u8)
+    let brgba = Vec.filled<u8>(24u64, 0u8)
+    let blin = Vec.filled<u8>(96u64, 0u8)
+    let hdr_res = ba_core.os_shm_read_frame(frame_path, 7u64, 3u32, 2u32, true, mut bhdr, mut brgba, mut blin)
+    assert hdr_res.is_err()
+    let chdr = Vec.filled<u8>(64u64, 0u8)
+    let crgba = Vec.filled<u8>(23u64, 0u8)
+    let clin = Vec.filled<u8>(96u64, 0u8)
+    let rgba_res = ba_core.os_shm_read_frame(frame_path, 7u64, 3u32, 2u32, true, mut chdr, mut crgba, mut clin)
+    assert rgba_res.is_err()
+    let dhdr = Vec.filled<u8>(64u64, 0u8)
+    let drgba = Vec.filled<u8>(24u64, 0u8)
+    let dlin = Vec.filled<u8>(95u64, 0u8)
+    let lin_res = ba_core.os_shm_read_frame(frame_path, 7u64, 3u32, 2u32, true, mut dhdr, mut drgba, mut dlin)
+    assert lin_res.is_err()
+    let nhdr = Vec.filled<u8>(64u64, 0u8)
+    let nrgba = Vec.filled<u8>(24u64, 0u8)
+    let nlin = Vec.new<u8>()
+    let no_lin_status = ba_core.os_shm_read_frame(frame_path, 7u64, 3u32, 2u32, false, mut nhdr, mut nrgba, mut nlin)?
+    assert no_lin_status is .Complete
+    assert std.bytes.eq(nrgba.view_of(), rgba.view_of())
+    .Ok(())
+}
+
+test "os_shm_read_frame validates sequences sizes and pixel layout" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = tcl_temp_dir("tcl-shm-")?
+        let checks = tcl_shm_checks(dir)
+        let _ = ba_core.fs_remove_tree(dir)
+        checks?
+    }
+}
+
+priv fn tcl_vk_desc() -> ba_core.cycles_live.ExternalLeaseDesc {
+    ba_core.cycles_live.ExternalLeaseDesc {
+        backend: ba_core.cycles_live.LeaseBackend.VulkanOpaqueFd
+        memory_fd: 5i32
+        semaphore_fd: 6i32
+        device_uuid: [0xABu8; 16]
+        registry_id: 0u64
+        shared_event_ptr: 0u64
+        shared_event_value: 0u64
+        vertices: 3u32
+        triangles: 1u32
+        bytes: 60u64
+        value: 1u64
+    }
+}
+
+priv fn tcl_metal_desc() -> ba_core.cycles_live.ExternalLeaseDesc {
+    ba_core.cycles_live.ExternalLeaseDesc {
+        backend: ba_core.cycles_live.LeaseBackend.MetalShared
+        memory_fd: 7i32
+        semaphore_fd: -1i32
+        device_uuid: [0u8; 16]
+        registry_id: 9u64
+        shared_event_ptr: 0x1000u64
+        shared_event_value: 1u64
+        vertices: 3u32
+        triangles: 1u32
+        bytes: 16384u64
+        value: 1u64
+    }
+}
+
+test "ExternalLeaseDesc validation enforces external.cpp invariants" {
+    let vk = tcl_vk_desc()
+    assert vk.validate().is_ok()
+    let bad_mem = tcl_vk_desc()
+    bad_mem.memory_fd = -1i32
+    assert bad_mem.validate().is_err()
+    let bad_sem = tcl_vk_desc()
+    bad_sem.semaphore_fd = -1i32
+    assert bad_sem.validate().is_err()
+    let bad_val = tcl_vk_desc()
+    bad_val.value = 0u64
+    assert bad_val.validate().is_err()
+    let bad_size = tcl_vk_desc()
+    bad_size.bytes = 59u64
+    assert bad_size.validate().is_err()
+    let bad_verts = tcl_vk_desc()
+    bad_verts.vertices = 2147483648u32
+    assert bad_verts.validate().is_err()
+    let bad_tris = tcl_vk_desc()
+    bad_tris.triangles = 715827883u32
+    assert bad_tris.validate().is_err()
+    let metal = tcl_metal_desc()
+    assert metal.validate().is_ok()
+    let metal_val = tcl_metal_desc()
+    metal_val.value = 2u64
+    assert metal_val.validate().is_err()
+    let metal_align = tcl_metal_desc()
+    metal_align.bytes = 1000u64
+    assert metal_align.validate().is_err()
+    let metal_zero = tcl_metal_desc()
+    metal_zero.bytes = 0u64
+    assert metal_zero.validate().is_err()
+    let metal_reg = tcl_metal_desc()
+    metal_reg.registry_id = 0u64
+    assert metal_reg.validate().is_err()
+    let metal_mem = tcl_metal_desc()
+    metal_mem.memory_fd = -1i32
+    assert metal_mem.validate().is_err()
+}
+
+priv fn tcl_desc_eq(a: ba_core.cycles_live.ExternalLeaseDesc, b: ba_core.cycles_live.ExternalLeaseDesc) -> bool {
+    a.backend == b.backend
+        && a.memory_fd == b.memory_fd
+        && a.semaphore_fd == b.semaphore_fd
+        && ba_core.hex_encode_lower(a.device_uuid) == ba_core.hex_encode_lower(b.device_uuid)
+        && a.registry_id == b.registry_id
+        && a.shared_event_ptr == b.shared_event_ptr
+        && a.shared_event_value == b.shared_event_value
+        && a.vertices == b.vertices
+        && a.triangles == b.triangles
+        && a.bytes == b.bytes
+        && a.value == b.value
+}
+
+priv fn tcl_run_lease_wire() -> Result<(), ba_core.Error> {
+    let vk = tcl_vk_desc()
+    let vk_json = vk.to_worker_json()?
+    let vv = ba_core.j_parse(vk_json)?
+    assert ba_core.j_get_u64(vv, "memory_fd") is .Some(v0) && v0 == 5u64
+    assert ba_core.j_get_u64(vv, "bytes") is .Some(v1) && v1 == 60u64
+    assert ba_core.j_get_u64(vv, "vertices") is .Some(v2) && v2 == 3u64
+    assert ba_core.j_get_u64(vv, "triangles") is .Some(v3) && v3 == 1u64
+    assert ba_core.j_get_u64(vv, "value") is .Some(v4) && v4 == 1u64
+    assert ba_core.j_get_u64(vv, "semaphore_fd") is .Some(v5) && v5 == 6u64
+    assert !ba_core.j_has(vv, "registry_id")
+    let uuid_str = match ba_core.j_get_str(vv, "uuid") {
+        .Some(s) => s
+        .None => return .Err(ba_core.err("missing lease uuid"))
+    }
+    assert uuid_str.len() == 32u64
+    assert uuid_str == "abababababababababababababababab"
+    let vfds = vk.keep_fds()
+    assert vfds.len() == 2u64
+    assert vfds[0u64] == 5i32
+    assert vfds[1u64] == 6i32
+    let bad = tcl_vk_desc()
+    bad.value = 0u64
+    assert bad.to_worker_json().is_err()
+    let metal = tcl_metal_desc()
+    let metal_json = metal.to_worker_json()?
+    let mv = ba_core.j_parse(metal_json)?
+    assert ba_core.j_get_u64(mv, "memory_fd") is .Some(m0) && m0 == 7u64
+    assert ba_core.j_get_u64(mv, "registry_id") is .Some(m1) && m1 == 9u64
+    assert ba_core.j_get_u64(mv, "bytes") is .Some(m2) && m2 == 16384u64
+    assert ba_core.j_get_u64(mv, "value") is .Some(m3) && m3 == 1u64
+    assert !ba_core.j_has(mv, "semaphore_fd")
+    assert !ba_core.j_has(mv, "uuid")
+    let mfds = metal.keep_fds()
+    assert mfds.len() == 1u64
+    assert mfds[0u64] == 7i32
+    let port = vk.to_port_lease(11u64, 2u64)?
+    assert port.validate().is_ok()
+    assert port.lease_id == 11u64
+    assert port.generation == 2u64
+    assert port.byte_len == 60u64
+    assert port.element_count == 3u64
+    assert port.element_stride == 16u32
+    assert port.event_value == 1u64
+    assert port.status == ba_core.ports.LeaseStatus.Ready
+    assert port.is_zero_copy()
+    assert port.is_vulkan_opaque_fd()
+    match port.backing {
+        .VulkanOpaqueFd { fd, size, memory_type_index, allocation_size } => {
+            assert fd == 5i32
+            assert size == 60u64
+            assert memory_type_index == 0u32
+            assert allocation_size == 60u64
+        }
+        _ => assert false
+    }
+    let back = ba_core.cycles_live.ExternalLeaseDesc.from_port_lease(port, 6i32, vk.device_uuid, 3u32, 1u32, 0u64)?
+    assert tcl_desc_eq(back, vk)
+    let mport = metal.to_port_lease(12u64, 3u64)?
+    assert mport.validate().is_ok()
+    assert mport.is_zero_copy()
+    assert !mport.is_vulkan_opaque_fd()
+    match mport.backing {
+        .MetalSharedBuffer { address, length, shared_event_ptr, signal_value } => {
+            assert address == 7u64
+            assert length == 16384u64
+            assert shared_event_ptr == 0x1000u64
+            assert signal_value == 1u64
+        }
+        _ => assert false
+    }
+    let zero_uuid: [u8; 16] = [0u8; 16]
+    let mback = ba_core.cycles_live.ExternalLeaseDesc.from_port_lease(mport, -1i32, zero_uuid, 3u32, 1u32, 9u64)?
+    assert tcl_desc_eq(mback, metal)
+    let bad_port = vk.to_port_lease(13u64, 4u64)?
+    bad_port.backing = ba_core.ports.LeaseBacking.DmaBuf { fd: 3i32, offset: 0u64, stride: 16u32, modifier: 0u64 }
+    assert ba_core.cycles_live.ExternalLeaseDesc.from_port_lease(bad_port, 6i32, vk.device_uuid, 3u32, 1u32, 0u64).is_err()
+    bad_port.backing = ba_core.ports.LeaseBacking.MetalSharedEvent { shared_event_ptr: 1u64, signal_value: 1u64 }
+    assert ba_core.cycles_live.ExternalLeaseDesc.from_port_lease(bad_port, 6i32, vk.device_uuid, 3u32, 1u32, 0u64).is_err()
+    bad_port.backing = ba_core.ports.LeaseBacking.HostMemory { address: 1u64, length: 60u64 }
+    assert ba_core.cycles_live.ExternalLeaseDesc.from_port_lease(bad_port, 6i32, vk.device_uuid, 3u32, 1u32, 0u64).is_err()
+    bad_port.backing = ba_core.ports.LeaseBacking.MetalSharedBuffer { address: 2147483648u64, length: 16384u64, shared_event_ptr: 0u64, signal_value: 1u64 }
+    assert ba_core.cycles_live.ExternalLeaseDesc.from_port_lease(bad_port, 6i32, vk.device_uuid, 3u32, 1u32, 0u64).is_err()
+    bad_port.backing = ba_core.ports.LeaseBacking.MetalSharedBuffer { address: 7u64, length: 1000u64, shared_event_ptr: 0u64, signal_value: 1u64 }
+    assert ba_core.cycles_live.ExternalLeaseDesc.from_port_lease(bad_port, -1i32, zero_uuid, 3u32, 1u32, 9u64).is_err()
+    .Ok(())
+}
+
+test "ExternalLeaseDesc wire JSON keep_fds and port lease conversions round-trip" {
+    tcl_run_lease_wire()?
+}
+
+priv fn tcl_run_pack_mesh() -> Result<(), ba_core.Error> {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let indices = Vec.with_capacity<[u32; 3]>(1u64)
+    indices.push([0u32, 1u32, 2u32])
+    let packed_len = ba_core.cycles_live.lease_packed_bytes(3u64, 1u64)?
+    let empty_len = ba_core.cycles_live.lease_packed_bytes(0u64, 0u64)?
+    assert packed_len == 60u64
+    assert empty_len == 0u64
+    let packed = ba_core.cycles_live.pack_lease_mesh(positions.view_of(), indices.view_of())?
+    assert packed.len() == 60u64
+    let expected = Vec.with_capacity<u8>(60u64)
+    let pf = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let i = 0u64
+    while i < 9u64 {
+        ba_core.push_f32_le(mut expected, pf[i])
+        i = i + 1u64
+    }
+    expected.push_u32_le(0u32)
+    expected.push_u32_le(1u32)
+    expected.push_u32_le(2u32)
+    expected.push_u32_le(0x80008000u32)
+    expected.push_u32_le(0x80008000u32)
+    expected.push_u32_le(0x80008000u32)
+    assert std.bytes.eq(packed.view_of(), expected.view_of())
+    assert ba_core.load_u32_le(packed.view_of(), 36u64) == 0u32
+    assert ba_core.load_u32_le(packed.view_of(), 40u64) == 1u32
+    assert ba_core.load_u32_le(packed.view_of(), 44u64) == 2u32
+    assert ba_core.load_u32_le(packed.view_of(), 48u64) == 0x80008000u32
+    let reversed = Vec.with_capacity<[u32; 3]>(1u64)
+    reversed.push([0u32, 2u32, 1u32])
+    let packed_rev = ba_core.cycles_live.pack_lease_mesh(positions.view_of(), reversed.view_of())?
+    assert packed_rev.len() == 60u64
+    assert ba_core.load_u32_le(packed_rev.view_of(), 48u64) == 0xffffffffu32
+    assert ba_core.load_u32_le(packed_rev.view_of(), 52u64) == 0xffffffffu32
+    assert ba_core.load_u32_le(packed_rev.view_of(), 56u64) == 0xffffffffu32
+    let out = Vec.with_capacity<u8>(8u64)
+    out.push_byte(1u8)
+    ba_core.cycles_live.pack_lease_mesh_into(positions.view_of(), indices.view_of(), mut out)?
+    assert std.bytes.eq(out.view_of(), packed.view_of())
+    let nan_pos = Vec.with_capacity<[f32; 3]>(3u64)
+    nan_pos.push([std.f32.NAN, 0.0f32, 0.0f32])
+    nan_pos.push([1.0f32, 0.0f32, 0.0f32])
+    nan_pos.push([0.0f32, 1.0f32, 0.0f32])
+    assert ba_core.cycles_live.pack_lease_mesh(nan_pos.view_of(), indices.view_of()).is_err()
+    let bad_idx = Vec.with_capacity<[u32; 3]>(1u64)
+    bad_idx.push([0u32, 1u32, 3u32])
+    assert ba_core.cycles_live.pack_lease_mesh(positions.view_of(), bad_idx.view_of()).is_err()
+    assert ba_core.cycles_live.lease_packed_bytes(std.u64.MAX, 0u64).is_err()
+    assert ba_core.cycles_live.lease_packed_bytes(0u64, std.u64.MAX).is_err()
+    .Ok(())
+}
+
+test "pack_lease_mesh emits exact packed positions indices and oct normals" {
+    tcl_run_pack_mesh()?
+}
+
+test "lease response parsers extract stats and release lines" {
+    let stats = ba_core.cycles_live.parse_lease_stats("{\"host_readback_bytes\":0,\"vertices\":3,\"triangles\":1}\n")?
+    assert stats.host_readback_bytes == 0u64
+    assert stats.vertices == 3u32
+    assert stats.triangles == 1u32
+    let stats2 = ba_core.cycles_live.parse_lease_stats("log noise\n{\"host_readback_bytes\":64,\"vertices\":8,\"triangles\":12}\n\n")?
+    assert stats2.host_readback_bytes == 64u64
+    assert stats2.vertices == 8u32
+    assert stats2.triangles == 12u32
+    let release = ba_core.cycles_live.parse_lease_release("{\"released\":42,\"request_id\":7,\"stats\":{\"host_readback_bytes\":64,\"vertices\":8,\"triangles\":12}}\n")?
+    assert release.released == 42u64
+    assert release.request_id == 7u64
+    assert release.stats.host_readback_bytes == 64u64
+    assert release.stats.vertices == 8u32
+    assert release.stats.triangles == 12u32
+    assert ba_core.cycles_live.parse_lease_stats("").is_err()
+    assert ba_core.cycles_live.parse_lease_stats("{\"vertices\":3,\"triangles\":1}").is_err()
+    assert ba_core.cycles_live.parse_lease_stats("{\"host_readback_bytes\":0,\"vertices\":4294967296,\"triangles\":1}").is_err()
+    assert ba_core.cycles_live.parse_lease_release("").is_err()
+    assert ba_core.cycles_live.parse_lease_release("{\"released\":1,\"request_id\":2}").is_err()
+    assert ba_core.cycles_live.parse_lease_release("{\"released\":1,\"stats\":{\"host_readback_bytes\":0,\"vertices\":1,\"triangles\":0}}").is_err()
+}
+
+priv fn tcl_uuid_nonzero(u: [u8; 16]) -> bool {
+    let i = 0u64
+    while i < 16u64 {
+        if u[i] != 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tcl_run_vulkan_lease(require_gpu: bool) -> Result<(), ba_core.Error> needs { std.sys.Stdio, ba_core.CoreOs } {
+    assert ba_core.cycles_live.ExternalLease.allocate_vulkan(0u64).is_err()
+    let alloc_res = ba_core.cycles_live.ExternalLease.allocate_vulkan(4096u64)
+    let lease_opt: Option<ba_core.cycles_live.ExternalLease> = match alloc_res {
+        .Ok(l) => .Some(l)
+        .Err(e) => {
+            if require_gpu {
+                std.sys.Stdio.eprintln("allocate_vulkan failed: ${e.message}")
+            }
+            .None
+        }
+    }
+    assert !(lease_opt is .None && require_gpu)
+    let .Some(lease) = lease_opt else { return .Ok(()) }
+    assert !lease.destroyed
+    assert lease.owned
+    assert lease.backend == ba_core.cycles_live.LeaseBackend.VulkanOpaqueFd
+    assert lease.handle != 0u64
+    assert lease.memory_fd >= 0i32
+    assert lease.semaphore_fd >= 0i32
+    assert lease.alloc_bytes >= 4096u64
+    assert tcl_uuid_nonzero(lease.device_uuid)
+    assert lease.describe(3u32, 1u32).is_err()
+    let p1 = tcl_triangle_positions(0.0f32)
+    let indices = tcl_triangle_indices()
+    let desc1 = ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, p1.view_of(), indices.view_of())?
+    assert desc1.value == 1u64
+    assert desc1.validate().is_ok()
+    assert ba_core.cycles_live.ExternalLease.wait_producer(desc1).is_ok()
+    assert desc1.vertices == 3u32
+    assert desc1.triangles == 1u32
+    assert desc1.bytes == lease.alloc_bytes
+    assert desc1.memory_fd == lease.memory_fd
+    assert desc1.semaphore_fd == lease.semaphore_fd
+    assert ba_core.hex_encode_lower(desc1.device_uuid) == ba_core.hex_encode_lower(lease.device_uuid)
+    assert lease.value == 1u64
+    let p2 = tcl_triangle_positions(0.5f32)
+    let desc2 = ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, p2.view_of(), indices.view_of())?
+    assert desc2.value == 2u64
+    assert desc2.value > desc1.value
+    assert lease.value == 2u64
+    let desc3 = ba_core.cycles_live.ExternalLease.signal_ready(mut lease, 3u32, 1u32)?
+    assert desc3.value == 3u64
+    assert desc3.validate().is_ok()
+    assert lease.value == 3u64
+    let desc4 = lease.describe(3u32, 1u32)?
+    assert desc4.value == 3u64
+    assert desc4.bytes == lease.alloc_bytes
+    let short = Vec.filled<u8>(59u64, 0u8)
+    assert ba_core.cycles_live.ExternalLease.upload_packed(mut lease, short.view_of(), 3u32, 1u32).is_err()
+    ba_core.cycles_live.ExternalLease.destroy(mut lease)
+    assert lease.destroyed
+    assert lease.memory_fd == -1i32
+    assert lease.semaphore_fd == -1i32
+    assert lease.handle == 0u64
+    ba_core.cycles_live.ExternalLease.destroy(mut lease)
+    assert lease.destroyed
+    assert lease.describe(3u32, 1u32).is_err()
+    assert ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, p1.view_of(), indices.view_of()).is_err()
+    assert ba_core.cycles_live.ExternalLease.signal_ready(mut lease, 3u32, 1u32).is_err()
+    .Ok(())
+}
+
+@target(os: "linux")
+test "Vulkan OPAQUE_FD ExternalLease uploads frames signals and destroys idempotently" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let require_gpu = tcl_env_flag("BAKU_REQUIRE_GPU")
+        tcl_run_vulkan_lease(require_gpu)?
+    }
+}
+
+priv fn tcl_count_lit_rgba8(frame: ba_core.cycles_live.LiveFrame) -> u64 {
+    let pixels = frame.rgba8.len() / 4u64
+    let count = 0u64
+    let i = 0u64
+    while i < pixels {
+        let base = i * 4u64
+        let sum = frame.rgba8[base].to_u64() + frame.rgba8[base + 1u64].to_u64() + frame.rgba8[base + 2u64].to_u64()
+        if sum > 24u64 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn tcl_count_lit_linear(frame: ba_core.cycles_live.LiveFrame) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < frame.linear.len() {
+        let p = frame.linear[i]
+        if p[0] + p[1] + p[2] > 0.01f32 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn tcl_linear_all_finite(frame: ba_core.cycles_live.LiveFrame) -> bool {
+    let i = 0u64
+    while i < frame.linear.len() {
+        let p = frame.linear[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) || !std.f32.is_finite(p[3]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tcl_linear_differs(a: ba_core.cycles_live.LiveFrame, b: ba_core.cycles_live.LiveFrame) -> bool {
+    if a.linear.len() != b.linear.len() {
+        return true
+    }
+    let i = 0u64
+    while i < a.linear.len() {
+        let pa = a.linear[i]
+        let pb = b.linear[i]
+        let d0 = std.f32.abs(pa[0] - pb[0])
+        let d1 = std.f32.abs(pa[1] - pb[1])
+        let d2 = std.f32.abs(pa[2] - pb[2])
+        if d0 > 0.001f32 || d1 > 0.001f32 || d2 > 0.001f32 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tcl_wait_frame(
+    r: ba_core.cycles_live.LiveRenderer,
+    request_id: u64,
+    want_samples: u32,
+) -> Result<ba_core.cycles_live.LiveFrame, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    loop {
+        let f = ba_core.cycles_live.LiveRenderer.recv_request_timeout(r, request_id, std.time.seconds(60i64))?
+        if f.samples_done == want_samples {
+            return .Ok(f)
+        }
+    }
+}
+
+priv fn tcl_discover_worker(required: bool) -> Result<Option<str>, ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, ba_core.CoreOs } {
+    let requested: str = match std.sys.Env.var_non_empty("BA_CYCLES_WORKER") {
+        .Some(v) => v
+        .None => ""
+    }
+    let maybe: Option<str> = match ba_core.cycles_live.discover_binary(requested) {
+        .Ok(b) => .Some(b)
+        .Err(_e) => .None
+    }
+    assert !(maybe is .None && required)
+    .Ok(maybe)
+}
+
+@timeout(ms: 120000)
+test "worker probe reports BSG1 version features and devices" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let require_cycles = tcl_env_flag("BAKU_REQUIRE_CYCLES")
+        let binary_opt = tcl_discover_worker(require_cycles)?
+        let .Some(binary) = binary_opt else { return }
+        let features = ba_core.cycles_live.worker_features(binary)
+        assert features.external_lease
+        assert features.request_id
+        assert features.delta_arena
+        assert features.profile_v2
+        let argv = Vec.with_capacity<str>(2u64)
+        argv.push("--version")
+        argv.push("--features")
+        let env_delta = Vec.with_capacity<str>(2u64)
+        env_delta.push("LD_LIBRARY_PATH")
+        env_delta.push("DYLD_LIBRARY_PATH")
+        let keep_fds = Vec.new<i32>()
+        let cap = ba_core.os_proc_run_capture(binary, argv, env_delta, "", keep_fds)?
+        assert cap.code == 0i32
+        let text = ba_core.str_from_utf8_lossy(cap.stdout.view_of())
+        assert std.text.contains(text, "features=")
+        assert std.text.contains(text, "serve")
+        assert std.text.contains(text, "external_lease")
+        assert std.text.contains(text, "request_id")
+        assert std.text.contains(text, "delta_arena")
+        let version = ba_core.cycles_live.probe_worker_version(binary)?
+        assert version.len() > 0u64
+        assert std.text.contains(version, "BSG1")
+        let devices = ba_core.cycles_live.probe_worker_devices(binary)?
+        assert devices.len() > 0u64
+        assert devices.contains("CPU")
+        assert ba_core.cycles_live.is_executable_file(binary)
+    }
+}
+
+priv fn tcl_live_steps(
+    mut r: ba_core.cycles_live.LiveRenderer,
+    snapshot1: ba_scene_graph.Snapshot,
+    snapshot2: ba_scene_graph.Snapshot,
+    samples: Vec<u32>,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let pid1 = match ba_core.cycles_live.LiveRenderer.worker_pid(r) {
+        .Some(p) => p
+        .None => return .Err(ba_core.err("worker pid missing before first render"))
+    }
+    let id1 = ba_core.cycles_live.LiveRenderer.submit_render(mut r, snapshot1, 64u32, 48u32, samples, false)?
+    let frame1 = tcl_wait_frame(r, id1, 4u32)?
+    assert frame1.width == 64u32
+    assert frame1.height == 48u32
+    assert frame1.samples_done == 4u32
+    assert frame1.rgba8.len() == 64u64 * 48u64 * 4u64
+    assert frame1.linear.len() == 64u64 * 48u64
+    assert frame1.elapsed_ms >= 0.0f64
+    assert tcl_linear_all_finite(frame1)
+    assert tcl_count_lit_rgba8(frame1) > 0u64
+    assert tcl_count_lit_linear(frame1) > 0u64
+    let id2 = ba_core.cycles_live.LiveRenderer.submit_render(mut r, snapshot2, 64u32, 48u32, samples, false)?
+    let frame2 = tcl_wait_frame(r, id2, 4u32)?
+    assert ba_core.cycles_live.LiveRenderer.worker_pid(r) is .Some(p2) && p2 == pid1
+    assert frame2.width == 64u32
+    assert frame2.height == 48u32
+    assert frame2.samples_done == 4u32
+    assert frame2.rgba8.len() == 64u64 * 48u64 * 4u64
+    assert frame2.linear.len() == 64u64 * 48u64
+    assert tcl_linear_all_finite(frame2)
+    assert tcl_count_lit_rgba8(frame2) > 0u64
+    assert tcl_count_lit_linear(frame2) > 0u64
+    assert !std.bytes.eq(frame1.rgba8.view_of(), frame2.rgba8.view_of())
+    assert tcl_linear_differs(frame1, frame2)
+    ba_core.cycles_live.LiveRenderer.cancel(mut r)
+    assert ba_core.cycles_live.LiveRenderer.is_running(r)
+    assert ba_core.cycles_live.LiveRenderer.worker_pid(r) is .Some(p3) && p3 == pid1
+    .Ok(())
+}
+
+priv fn tcl_run_live_flow(binary: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, ba_core.CoreOs } {
+    let pos1 = tcl_triangle_positions(0.0f32)
+    let idx1 = tcl_triangle_indices()
+    let snap1 = tcl_render_scene([0x11u8; 16], [0x44u8; 16], move pos1, move idx1, [0.0f32, 0.0f32, 0.0f32], [0.8f32, 0.8f32, 0.8f32])?
+    let pos2 = tcl_triangle_positions(0.75f32)
+    let idx2 = tcl_triangle_indices()
+    let snap2 = tcl_render_scene([0x11u8; 16], [0x44u8; 16], move pos2, move idx2, [0.0f32, 0.0f32, 0.0f32], [0.8f32, 0.4f32, 0.4f32])?
+    let samples = Vec.with_capacity<u32>(2u64)
+    samples.push(1u32)
+    samples.push(4u32)
+    let cfg = ba_core.cycles_live.LiveConfig.new(binary, 64u32, 48u32, samples)
+    cfg.device = "CPU"
+    cfg.denoise = false
+    cfg.need_linear = true
+    let store = ba_core.store.SceneStore.new(snap1)
+    let r = ba_core.cycles_live.LiveRenderer.start_idle(store, cfg)?
+    let outcome = tcl_live_steps(mut r, snap1, snap2, samples)
+    ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+    assert ba_core.cycles_live.LiveRenderer.is_closed(r)
+    assert !ba_core.cycles_live.LiveRenderer.is_running(r)
+    assert ba_core.cycles_live.LiveRenderer.worker_pid(r) is .None
+    let after = ba_core.cycles_live.LiveRenderer.submit_render(mut r, snap1, 64u32, 48u32, samples, false)
+    assert after is .Err(_)
+    outcome
+}
+
+@timeout(ms: 120000)
+test "LiveRenderer renders progressive lit frames on one persistent worker and shuts down" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let require_cycles = tcl_env_flag("BAKU_REQUIRE_CYCLES")
+        let binary_opt = tcl_discover_worker(require_cycles)?
+        let .Some(binary) = binary_opt else { return }
+        tcl_run_live_flow(binary)?
+    }
+}
+
+priv fn tcl_run_lease_flow(binary: str, require_lease: bool) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    let object_id: [u8; 16] = [0x41u8; 16]
+    let mesh_id: [u8; 16] = [0x44u8; 16]
+    let placed = tcl_triangle_positions(-0.9f32)
+    let idx = tcl_triangle_indices()
+    let built = tcl_render_scene(object_id, mesh_id, move placed, move idx, [0.0f32, 0.0f32, 0.0f32], [0.8f32, 0.8f32, 0.8f32])?
+    let snap = ba_core.store.retag(built, 7u64)?
+    let alloc_res = ba_core.cycles_live.ExternalLease.allocate_vulkan(4096u64)
+    let lease_opt: Option<ba_core.cycles_live.ExternalLease> = match alloc_res {
+        .Ok(l) => .Some(l)
+        .Err(e) => {
+            if require_lease {
+                std.sys.Stdio.eprintln("allocate_vulkan failed: ${e.message}")
+            }
+            .None
+        }
+    }
+    assert !(lease_opt is .None && require_lease)
+    let .Some(lease) = lease_opt else { return .Ok(()) }
+    let left_pos = tcl_triangle_positions(-0.9f32)
+    let indices = tcl_triangle_indices()
+    let desc1 = match ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, left_pos.view_of(), indices.view_of()) {
+        .Ok(d) => d
+        .Err(e) => {
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            return .Err(e)
+        }
+    }
+    assert desc1.value == 1u64
+    let cfg_samples = Vec.with_capacity<u32>(1u64)
+    cfg_samples.push(1u32)
+    let cfg = ba_core.cycles_live.LiveConfig.new(binary, 64u32, 48u32, cfg_samples)
+    cfg.device = "OPTIX"
+    cfg.denoise = false
+    cfg.need_linear = true
+    let store = ba_core.store.SceneStore.new(snap)
+    let started = ba_core.cycles_live.LiveRenderer.start_idle(store, cfg)
+    let r = match started {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            return .Err(e)
+        }
+    }
+    let r1_res = ba_core.cycles_live.LiveRenderer.render_leased(mut r, snap, 64u32, 48u32, 1u32, object_id, desc1)
+    let r1 = match r1_res {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            return .Err(e)
+        }
+    }
+    let pid1 = match ba_core.cycles_live.LiveRenderer.worker_pid(r) {
+        .Some(p) => p
+        .None => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            return .Err(ba_core.err("lease worker pid missing"))
+        }
+    }
+    assert r1.stats.host_readback_bytes == 0u64
+    assert r1.stats.vertices == 3u32
+    assert r1.stats.triangles == 1u32
+    assert r1.release.released == 7u64
+    assert r1.release.stats.host_readback_bytes == 0u64
+    assert r1.frame.samples_done == 1u32
+    assert r1.frame.width == 64u32
+    assert r1.frame.height == 48u32
+    assert r1.frame.rgba8.len() == 64u64 * 48u64 * 4u64
+    assert r1.frame.linear.len() == 64u64 * 48u64
+    assert tcl_linear_all_finite(r1.frame)
+    assert tcl_count_lit_rgba8(r1.frame) > 0u64
+    assert tcl_count_lit_linear(r1.frame) > 0u64
+    let right_pos = tcl_triangle_positions(0.9f32)
+    let desc2 = match ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, right_pos.view_of(), indices.view_of()) {
+        .Ok(d) => d
+        .Err(e) => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            return .Err(e)
+        }
+    }
+    assert desc2.value == 2u64
+    assert desc2.value > desc1.value
+    let r2_res = ba_core.cycles_live.LiveRenderer.render_leased(mut r, snap, 64u32, 48u32, 1u32, object_id, desc2)
+    let r2 = match r2_res {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            return .Err(e)
+        }
+    }
+    assert ba_core.cycles_live.LiveRenderer.worker_pid(r) is .Some(pid2) && pid2 == pid1
+    assert r2.stats.host_readback_bytes == 0u64
+    assert r2.stats.vertices == 3u32
+    assert r2.stats.triangles == 1u32
+    assert r2.release.stats.host_readback_bytes == 0u64
+    assert r2.frame.samples_done == 1u32
+    assert r2.frame.rgba8.len() == 64u64 * 48u64 * 4u64
+    assert r2.frame.linear.len() == 64u64 * 48u64
+    assert tcl_linear_all_finite(r2.frame)
+    assert tcl_count_lit_rgba8(r2.frame) > 0u64
+    assert tcl_count_lit_linear(r2.frame) > 0u64
+    assert !std.bytes.eq(r1.frame.rgba8.view_of(), r2.frame.rgba8.view_of())
+    assert tcl_linear_differs(r1.frame, r2.frame)
+    ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+    ba_core.cycles_live.ExternalLease.destroy(mut lease)
+    assert ba_core.cycles_live.LiveRenderer.is_closed(r)
+    assert !ba_core.cycles_live.LiveRenderer.is_running(r)
+    assert ba_core.cycles_live.LiveRenderer.worker_pid(r) is .None
+    assert lease.destroyed
+    assert lease.memory_fd == -1i32
+    assert lease.semaphore_fd == -1i32
+    .Ok(())
+}
+
+@timeout(ms: 180000)
+@target(os: "linux")
+test "LiveRenderer renders two leased OPTIX frames from one ExternalLease with zero readback" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let require_cycles = tcl_env_flag("BAKU_REQUIRE_CYCLES")
+        let require_lease = tcl_env_flag("BAKU_REQUIRE_LEASE")
+        let binary_opt = tcl_discover_worker(require_cycles || require_lease)?
+        let .Some(binary) = binary_opt else { return }
+        let features = ba_core.cycles_live.worker_features(binary)
+        let devices = match ba_core.cycles_live.probe_worker_devices(binary) {
+            .Ok(d) => d
+            .Err(_e) => Vec.new<str>()
+        }
+        let has_optix = devices.contains("OPTIX")
+        let capable = features.external_lease && has_optix
+        assert !(!capable && require_lease)
+        if !capable {
+            return
+        }
+        tcl_run_lease_flow(binary, require_lease)?
+    }
+}
+
+priv fn tcl_run_metal_lease_unit() -> Result<(), ba_core.Error> needs { std.sys.Stdio, ba_core.CoreOs } {
+    assert ba_core.cycles_live.ExternalLease.allocate_metal(0u64).is_err()
+    let alloc_res = ba_core.cycles_live.ExternalLease.allocate_metal(4096u64)
+    let lease = match alloc_res {
+        .Ok(l) => l
+        .Err(e) => {
+            std.sys.Stdio.eprintln("allocate_metal failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    assert !lease.destroyed
+    assert lease.owned
+    assert lease.backend == ba_core.cycles_live.LeaseBackend.MetalShared
+    assert lease.handle != 0u64
+    assert lease.memory_fd >= 0i32
+    assert lease.semaphore_fd == -1i32
+    assert lease.alloc_bytes >= 4096u64
+    assert lease.alloc_bytes % 16384u64 == 0u64
+    assert lease.registry_id != 0u64
+    assert lease.value == 0u64
+    let p1 = tcl_triangle_positions(0.0f32)
+    let indices = tcl_triangle_indices()
+    let desc1 = match ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, p1.view_of(), indices.view_of()) {
+        .Ok(d) => d
+        .Err(e) => {
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("upload_mesh failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    assert desc1.value == 1u64
+    assert desc1.validate().is_ok()
+    assert desc1.backend == ba_core.cycles_live.LeaseBackend.MetalShared
+    assert desc1.memory_fd == lease.memory_fd
+    assert desc1.semaphore_fd == -1i32
+    assert desc1.registry_id == lease.registry_id
+    assert desc1.bytes == lease.alloc_bytes
+    assert desc1.vertices == 3u32
+    assert desc1.triangles == 1u32
+    assert desc1.keep_fds().len() == 1u64
+    let json = match desc1.to_worker_json() {
+        .Ok(j) => j
+        .Err(e) => {
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("to_worker_json failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    let parsed = match ba_core.j_parse(json) {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("j_parse failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    assert ba_core.j_get_u64(parsed, "registry_id") is .Some(r) && r == lease.registry_id
+    assert ba_core.j_get_u64(parsed, "memory_fd") is .Some(m) && m == lease.memory_fd.to_u64()
+    assert ba_core.j_get_u64(parsed, "bytes") is .Some(b) && b == lease.alloc_bytes
+    assert ba_core.j_get_u64(parsed, "value") is .Some(v) && v == 1u64
+    assert !ba_core.j_has(parsed, "semaphore_fd")
+    ba_core.cycles_live.ExternalLease.destroy(mut lease)
+    assert lease.destroyed
+    assert lease.memory_fd == -1i32
+    assert lease.semaphore_fd == -1i32
+    assert lease.handle == 0u64
+    ba_core.cycles_live.ExternalLease.destroy(mut lease)
+    assert lease.destroyed
+    assert lease.memory_fd == -1i32
+    assert lease.handle == 0u64
+    assert ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, p1.view_of(), indices.view_of()).is_err()
+    .Ok(())
+}
+
+@target(os: "macos")
+test "Metal shared ExternalLease allocates writes and destroys idempotently" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        tcl_run_metal_lease_unit()?
+    }
+}
+
+priv fn tcl_run_metal_lease_flow(binary: str, require_lease: bool) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    let object_id: [u8; 16] = [0x41u8; 16]
+    let mesh_id: [u8; 16] = [0x44u8; 16]
+    let placed = tcl_triangle_positions(-0.9f32)
+    let idx = tcl_triangle_indices()
+    let built = match tcl_render_scene(object_id, mesh_id, move placed, move idx, [0.0f32, 0.0f32, 0.0f32], [0.8f32, 0.8f32, 0.8f32]) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("render scene failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    let snap = match ba_core.store.retag(built, 7u64) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("retag failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    let alloc_res = ba_core.cycles_live.ExternalLease.allocate_metal(4096u64)
+    let lease_opt: Option<ba_core.cycles_live.ExternalLease> = match alloc_res {
+        .Ok(l) => .Some(l)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("allocate_metal failed: ${e.message}")
+            .None
+        }
+    }
+    assert !(lease_opt is .None && require_lease)
+    let .Some(lease) = lease_opt else { return .Ok(()) }
+    let left_pos = tcl_triangle_positions(-0.9f32)
+    let indices = tcl_triangle_indices()
+    let desc1 = match ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, left_pos.view_of(), indices.view_of()) {
+        .Ok(d) => d
+        .Err(e) => {
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("upload left triangle failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    assert desc1.value == 1u64
+    assert desc1.validate().is_ok()
+    let cfg_samples = Vec.with_capacity<u32>(1u64)
+    cfg_samples.push(1u32)
+    let cfg = ba_core.cycles_live.LiveConfig.new(binary, 64u32, 48u32, cfg_samples)
+    cfg.device = "METAL"
+    cfg.denoise = false
+    cfg.need_linear = true
+    let store = ba_core.store.SceneStore.new(snap)
+    let started = ba_core.cycles_live.LiveRenderer.start_idle(store, cfg)
+    let r = match started {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("start_idle failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    let r1_res = ba_core.cycles_live.LiveRenderer.render_leased(mut r, snap, 64u32, 48u32, 1u32, object_id, desc1)
+    let r1 = match r1_res {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("render_leased left frame failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    let pid1 = match ba_core.cycles_live.LiveRenderer.worker_pid(r) {
+        .Some(p) => p
+        .None => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("lease worker pid missing")
+            return .Err(ba_core.err("lease worker pid missing"))
+        }
+    }
+    assert r1.stats.host_readback_bytes == 0u64
+    assert r1.stats.vertices == 3u32
+    assert r1.stats.triangles == 1u32
+    assert r1.release.released == 7u64
+    assert r1.release.stats.host_readback_bytes == 0u64
+    assert r1.frame.samples_done == 1u32
+    assert r1.frame.width == 64u32
+    assert r1.frame.height == 48u32
+    assert r1.frame.rgba8.len() == 64u64 * 48u64 * 4u64
+    assert r1.frame.linear.len() == 64u64 * 48u64
+    assert tcl_linear_all_finite(r1.frame)
+    assert tcl_count_lit_rgba8(r1.frame) > 0u64
+    assert tcl_count_lit_linear(r1.frame) > 0u64
+    let right_pos = tcl_triangle_positions(0.9f32)
+    let desc2 = match ba_core.cycles_live.ExternalLease.upload_mesh(mut lease, right_pos.view_of(), indices.view_of()) {
+        .Ok(d) => d
+        .Err(e) => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("upload right triangle failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    assert desc2.value == 1u64
+    assert desc2.validate().is_ok()
+    let r2_res = ba_core.cycles_live.LiveRenderer.render_leased(mut r, snap, 64u32, 48u32, 1u32, object_id, desc2)
+    let r2 = match r2_res {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+            ba_core.cycles_live.ExternalLease.destroy(mut lease)
+            std.sys.Stdio.eprintln("render_leased right frame failed: ${e.message}")
+            return .Err(e)
+        }
+    }
+    assert ba_core.cycles_live.LiveRenderer.worker_pid(r) is .Some(pid2) && pid2 == pid1
+    assert r2.stats.host_readback_bytes == 0u64
+    assert r2.stats.vertices == 3u32
+    assert r2.stats.triangles == 1u32
+    assert r2.release.stats.host_readback_bytes == 0u64
+    assert r2.frame.samples_done == 1u32
+    assert r2.frame.rgba8.len() == 64u64 * 48u64 * 4u64
+    assert r2.frame.linear.len() == 64u64 * 48u64
+    assert tcl_linear_all_finite(r2.frame)
+    assert tcl_count_lit_rgba8(r2.frame) > 0u64
+    assert tcl_count_lit_linear(r2.frame) > 0u64
+    assert !std.bytes.eq(r1.frame.rgba8.view_of(), r2.frame.rgba8.view_of())
+    assert tcl_linear_differs(r1.frame, r2.frame)
+    ba_core.cycles_live.LiveRenderer.shutdown(mut r)
+    ba_core.cycles_live.ExternalLease.destroy(mut lease)
+    assert ba_core.cycles_live.LiveRenderer.is_closed(r)
+    assert !ba_core.cycles_live.LiveRenderer.is_running(r)
+    assert ba_core.cycles_live.LiveRenderer.worker_pid(r) is .None
+    assert lease.destroyed
+    assert lease.memory_fd == -1i32
+    assert lease.semaphore_fd == -1i32
+    .Ok(())
+}
+
+@timeout(ms: 180000)
+@target(os: "macos")
+test "LiveRenderer renders two leased METAL frames from one ExternalLease with zero readback" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let require_cycles = tcl_env_flag("BAKU_REQUIRE_CYCLES")
+        let require_lease = tcl_env_flag("BAKU_REQUIRE_LEASE")
+        let binary_opt = tcl_discover_worker(require_cycles || require_lease)?
+        let .Some(binary) = binary_opt else { return }
+        let features = ba_core.cycles_live.worker_features(binary)
+        let devices = match ba_core.cycles_live.probe_worker_devices(binary) {
+            .Ok(d) => d
+            .Err(e) => {
+                std.sys.Stdio.eprintln("probe_worker_devices failed: ${e.message}")
+                Vec.new<str>()
+            }
+        }
+        let has_metal = devices.contains("METAL")
+        let capable = features.external_lease && has_metal
+        assert !(!capable && require_lease)
+        if !capable {
+            return
+        }
+        tcl_run_metal_lease_flow(binary, require_lease)?
+    }
+}
+

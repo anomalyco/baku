@@ -1,0 +1,873 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.compact
+
+// Compact results: what reaches the model by default. Drop unset values, documented
+// defaults, request echoes and listings a dedicated read command gives. Inside script.run
+// calls default to detail: true because results go to the program, not the model.
+
+/// Maximum rows a compact scene.inspect lists when no limit is given.
+pub const COMPACT_ROWS: u64 = 100u64
+
+priv const SCENE_BYTES: u64 = 10240u64
+priv const SECTION_CAP: u64 = 48u64
+
+priv const OVERVIEW_KEYS: [str; 14] = [
+    "cameras",
+    "lights",
+    "materials",
+    "collections",
+    "armatures",
+    "actions",
+    "anchors",
+    "markers",
+    "shots",
+    "parents",
+    "custom_props",
+    "libraries",
+    "objects_unlinked",
+    "collections_unlinked",
+]
+
+priv const CONTACT_SHEET_KEEP: [str; 25] = [
+    "stale_dependencies",
+    "auto_bake_skipped",
+    "stale_scene",
+    "source_warnings",
+    "canonical_path",
+    "blake3",
+    "shot",
+    "auto_baked",
+    "device_fallback_reason",
+    "path",
+    "preview",
+    "cells",
+    "source",
+    "width",
+    "height",
+    "cols",
+    "rows",
+    "frames",
+    "elapsed_ms",
+    "gpu_wait_ms",
+    "kernel_compile_ms",
+    "queue_wait_ms",
+    "eval_ms",
+    "exec_ms",
+    "warnings",
+]
+
+priv const ROW_DROP_KEYS: [str; 7] = [
+    "parent",
+    "hide_render",
+    "hide_viewport",
+    "modifiers",
+    "constraints",
+    "materials",
+    "custom_props",
+]
+
+priv const SHORTEN_KEYS: [str; 3] = ["custom_props", "modifiers", "constraints"]
+priv const TRANSFORM_KEYS: [str; 3] = ["location", "rotation_euler", "rotation_degrees"]
+
+priv struct CompactGroup {
+    priv key: str,
+    priv total: u64,
+    priv items: Vec<std.json.Value>,
+    priv cursor: u64,
+    priv kept: Vec<std.json.Value>,
+}
+
+/// The compact form of cmd's result (unchanged for commands without one).
+pub fn compact(cmd: str, params: std.json.Value, mut out: std.json.Value) {
+    if !out.is_object() {
+        return
+    }
+    match cmd {
+        "scene.inspect" => scene_inspect(mut out, params),
+        "render.contact_sheet" => contact_sheet(mut out, params),
+        "render.sequence" => sequence(mut out, params),
+        _ => {}
+    }
+}
+
+priv fn cpt_index(v: std.json.Value, key: str) -> std.json.Value {
+    match ba_protocol.json_obj_get(v, key) {
+        .Some(x) => x,
+        .None => .Null,
+    }
+}
+
+priv fn cpt_remove(mut obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match ba_protocol.json_obj_get(obj.clone(), key) {
+        .Some(v) => {
+            ba_protocol.json_obj_remove(mut obj, key)
+            .Some(v)
+        },
+        .None => .None,
+    }
+}
+
+priv fn cpt_list_from(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        std.buf.push(mut out, items[i].clone())
+        i = i + 1u64
+    }
+    .List { items: out }
+}
+
+priv fn cpt_bytes(value: std.json.Value) -> u64 {
+    std.json.encode(value).len()
+}
+
+priv fn cpt_in_strs(keys: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn cpt_join(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(parts[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn cpt_is_unset(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        .Bool { value: b } => !b,
+        .List { items } => items.len() == 0u64,
+        .Object { keys, values } => keys.len() == 0u64 && values.len() == 0u64,
+        .Number { .. } | .Str { .. } => false,
+    }
+}
+
+priv fn cpt_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() {
+        let av: Option<f64> = a.as_f64()
+        let bv: Option<f64> = b.as_f64()
+        match av {
+            .Some(x) => match bv {
+                .Some(y) => return x == y,
+                .None => return false,
+            },
+            .None => match bv {
+                .None => return true,
+                .Some(_) => return false,
+            },
+        }
+    }
+    if a.is_array() && b.is_array() {
+        let ai = ba_commands.jv.items(a)
+        let bi = ba_commands.jv.items(b)
+        if ai.len() != bi.len() {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < ai.len() {
+            if !cpt_same(ai[i].clone(), bi[i].clone()) {
+                return false
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    std.Eq.eq(a, b)
+}
+
+/// Remove each of keys whose value is null, false, an empty array or an empty object.
+pub fn drop_unset(mut obj: std.json.Value, keys: [str]) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key: str = keys[i].clone()
+        match ba_protocol.json_obj_get(obj.clone(), key.clone()) {
+            .Some(v) => {
+                if cpt_is_unset(v) {
+                    ba_protocol.json_obj_remove(mut obj, key)
+                }
+            },
+            .None => {}
+        }
+        i = i + 1u64
+    }
+}
+
+/// Remove key when its value equals default_val (numbers compared by value).
+pub fn drop_default(mut obj: std.json.Value, key: str, default_val: std.json.Value) {
+    match ba_protocol.json_obj_get(obj.clone(), key) {
+        .Some(value) => {
+            if cpt_same(value, default_val) {
+                ba_protocol.json_obj_remove(mut obj, key)
+            }
+        },
+        .None => {}
+    }
+}
+
+/// Each control without default UI metadata (step 1, subtype NONE, precision 3, soft limits
+/// equal to the hard ones, a value equal to the default); no empty lists or echoed object.
+pub fn wants_detail(params: std.json.Value) -> bool {
+    match ba_protocol.json_obj_get(params, "detail") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// The request's own params with detail: true.
+pub fn with_detail(params: std.json.Value) -> std.json.Value {
+    let full: std.json.Value = params.clone()
+    if full.is_object() {
+        let out: std.json.Value = full
+        ba_protocol.json_obj_set(mut out, "detail", .Bool { value: true })
+        return out
+    }
+    full
+}
+
+/// Say what a compact result left out and the exact call that returns it.
+pub fn more(mut obj: std.json.Value, omitted: str, command: str, params: std.json.Value) {
+    let m = std.json.object()
+    m.push("omitted", .Str { value: omitted.clone() })
+    m.push("command", .Str { value: command.clone() })
+    m.push("params", params.clone())
+    let mv: std.json.Value = m.finish()
+    ba_protocol.json_obj_set(mut obj, "more", move mv)
+}
+
+priv fn cpt_fitting_prefix(rows: Vec<std.json.Value>, budget: u64) -> u64 {
+    let used: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let cost: u64 = cpt_bytes(rows[i].clone()) + 1u64
+        used = used + cost
+        if used > budget {
+            break
+        }
+        count = count + 1u64
+        i = i + 1u64
+    }
+    count
+}
+
+/// Prefer more named transforms and evaluated bounds over verbose attachments.
+priv fn cpt_shorten_row(row: std.json.Value) -> (bool, std.json.Value) {
+    if !row.is_object() {
+        return (false, row.clone())
+    }
+    let out: std.json.Value = row.clone()
+    let changed: bool = false
+    let ki: u64 = 0u64
+    while ki < SHORTEN_KEYS.len() {
+        let key: str = SHORTEN_KEYS[ki].clone()
+        match ba_protocol.json_obj_get(out.clone(), key.clone()) {
+            .Some(value) => {
+                if cpt_bytes(value.clone()) > 256u64 {
+                    let count_opt: Option<u64> = .None
+                    match value {
+                        .Object { keys, .. } => count_opt = .Some(keys.len()),
+                        .List { items } => count_opt = .Some(items.len()),
+                        _ => {}
+                    }
+                    match count_opt {
+                        .Some(count) => {
+                            ba_protocol.json_obj_remove(mut out, key.clone())
+                            let ckey: str = "${key}_count"
+                            ba_protocol.json_obj_set(mut out, ckey, std.json.Value.from_u64(count))
+                            changed = true
+                        },
+                        .None => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+        ki = ki + 1u64
+    }
+    match ba_protocol.json_obj_get(out.clone(), "materials") {
+        .Some(slots) => {
+            if slots.is_array() {
+                let list = ba_commands.jv.items(slots)
+                if list.len() > 4u64 {
+                    let extra: u64 = list.len() - 4u64
+                    let trimmed: Vec<std.json.Value> = list
+                    trimmed.truncate(4u64)
+                    let lv: std.json.Value = cpt_list_from(trimmed)
+                    ba_protocol.json_obj_set(mut out, "materials", move lv)
+                    ba_protocol.json_obj_set(mut out, "materials_omitted", std.json.Value.from_u64(extra))
+                    changed = true
+                }
+            }
+        },
+        .None => {}
+    }
+    (changed, out)
+}
+
+priv fn cpt_transform_defaults(mut obj: std.json.Value) {
+    let zero = Vec.new<std.json.Value>()
+    zero.push(std.json.Value.from_u64(0u64))
+    zero.push(std.json.Value.from_u64(0u64))
+    zero.push(std.json.Value.from_u64(0u64))
+    let zero_list: std.json.Value = cpt_list_from(zero)
+    let ki: u64 = 0u64
+    while ki < TRANSFORM_KEYS.len() {
+        drop_default(mut obj, TRANSFORM_KEYS[ki].clone(), zero_list)
+        ki = ki + 1u64
+    }
+    let one = Vec.new<std.json.Value>()
+    one.push(std.json.Value.from_u64(1u64))
+    one.push(std.json.Value.from_u64(1u64))
+    one.push(std.json.Value.from_u64(1u64))
+    let one_list: std.json.Value = cpt_list_from(one)
+    drop_default(mut obj, "scale", one_list)
+}
+
+priv fn cpt_concat2(a: str, b: str) -> str {
+    let out: str = ""
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+priv fn cpt_trim_collection_names(item: std.json.Value) -> std.json.Value {
+    if !item.is_object() {
+        return item.clone()
+    }
+    match ba_protocol.json_obj_get(item.clone(), "names") {
+        .Some(names) => {
+            if !names.is_object() {
+                return item.clone()
+            }
+            let by_type: std.json.Value = names
+            let keys = ba_commands.jv.keys(by_type.clone())
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                let k: str = keys[ki].clone()
+                match ba_protocol.json_obj_get(by_type.clone(), k.clone()) {
+                    .Some(cur) => {
+                        if cur.is_array() {
+                            let list = ba_commands.jv.items(cur)
+                            let trimmed: Vec<std.json.Value> = list
+                            if trimmed.len() > 24u64 {
+                                trimmed.truncate(24u64)
+                            }
+                            let nv: std.json.Value = cpt_list_from(trimmed)
+                            ba_protocol.json_obj_set(mut by_type, k, move nv)
+                        }
+                    },
+                    .None => {}
+                }
+                ki = ki + 1u64
+            }
+            if cpt_bytes(by_type.clone()) > 3072u64 {
+                let key_count: u64 = ba_commands.jv.keys(by_type.clone()).len()
+                let max_one: u64 = if key_count > 1u64 { key_count } else { 1u64 }
+                let share: u64 = 3072u64 / max_one
+                let keys2 = ba_commands.jv.keys(by_type.clone())
+                let kj: u64 = 0u64
+                while kj < keys2.len() {
+                    let k2: str = keys2[kj].clone()
+                    match ba_protocol.json_obj_get(by_type.clone(), k2.clone()) {
+                        .Some(cur2) => {
+                            if cur2.is_array() {
+                                let list2 = ba_commands.jv.items(cur2)
+                                let fit: u64 = cpt_fitting_prefix(list2.clone(), share)
+                                let trimmed2: Vec<std.json.Value> = list2
+                                trimmed2.truncate(fit)
+                                let nv2: std.json.Value = cpt_list_from(trimmed2)
+                                ba_protocol.json_obj_set(mut by_type, k2, move nv2)
+                            }
+                        },
+                        .None => {}
+                    }
+                    kj = kj + 1u64
+                }
+            }
+            let out: std.json.Value = item.clone()
+            ba_protocol.json_obj_set(mut out, "names", move by_type)
+            out
+        },
+        .None => item.clone(),
+    }
+}
+
+priv fn cpt_slots(mat: std.json.Value) -> Option<u64> {
+    match cpt_index(mat, "slots").as_u64() {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
+priv fn cpt_slots_cmp(a: Option<u64>, b: Option<u64>) -> Ordering {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => {
+                if x > y {
+                    .Less
+                } else if x < y {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            },
+            .None => .Less,
+        },
+        .None => match b {
+            .Some(_) => .Greater,
+            .None => .Equal,
+        },
+    }
+}
+
+/// Share one budget across all variable-length sections.
+pub fn bound_overview(mut obj: std.json.Value) {
+    let groups = Vec.new<CompactGroup>()
+    let names_omitted: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < OVERVIEW_KEYS.len() {
+        let key: str = OVERVIEW_KEYS[oi].clone()
+        let removed = cpt_remove(mut obj, key.clone())
+        let is_array_value: bool = false
+        let items = Vec.new<std.json.Value>()
+        match removed {
+            .Some(v) => {
+                if v.is_array() {
+                    items = ba_commands.jv.items(v)
+                    is_array_value = true
+                }
+            },
+            .None => {}
+        }
+        if !is_array_value {
+            oi = oi + 1u64
+            continue
+        }
+        let total: u64 = items.len()
+        if key == "cameras" {
+            match ba_protocol.json_obj_get(obj.clone(), "camera") {
+                .Some(active) => {
+                    let found: Option<u64> = .None
+                    let ci: u64 = 0u64
+                    while ci < items.len() {
+                        let cam_name: std.json.Value = cpt_index(items[ci].clone(), "name")
+                        if std.Eq.eq(cam_name, active) {
+                            found = .Some(ci)
+                            break
+                        }
+                        ci = ci + 1u64
+                    }
+                    match found {
+                        .Some(i) => {
+                            let last_item: std.json.Value = items[i].clone()
+                            let j: u64 = i
+                            while j > 0u64 {
+                                items[j] = items[j - 1u64].clone()
+                                j = j - 1u64
+                            }
+                            items[0u64] = last_item
+                        },
+                        .None => {}
+                    }
+                },
+                .None => {}
+            }
+        } else if key == "materials" && total > SECTION_CAP {
+            let sort_i: u64 = 1u64
+            while sort_i < items.len() {
+                let key_item: std.json.Value = items[sort_i].clone()
+                let key_slots: Option<u64> = cpt_slots(items[sort_i].clone())
+                let j: u64 = sort_i
+                let go: bool = true
+                while j > 0u64 && go {
+                    let prev_slots: Option<u64> = cpt_slots(items[j - 1u64].clone())
+                    if cpt_slots_cmp(key_slots, prev_slots) == .Less {
+                        items[j] = items[j - 1u64].clone()
+                        j = j - 1u64
+                    } else {
+                        go = false
+                    }
+                }
+                items[j] = key_item
+                sort_i = sort_i + 1u64
+            }
+        } else if key == "collections" {
+            let ci2: u64 = 0u64
+            while ci2 < items.len() {
+                match cpt_index(items[ci2].clone(), "objects").as_u64() {
+                    .Some(n) => names_omitted = std.u64.saturating_add(names_omitted, n),
+                    .None => {}
+                }
+                ci2 = ci2 + 1u64
+            }
+        }
+        items.truncate(SECTION_CAP)
+        groups.push(CompactGroup {
+            key: key,
+            total: total,
+            items: items,
+            cursor: 0u64,
+            kept: Vec.new<std.json.Value>(),
+        })
+        oi = oi + 1u64
+    }
+    let obj_bytes: u64 = cpt_bytes(obj.clone())
+    let remaining: u64 = std.u64.saturating_sub(SCENE_BYTES, obj_bytes)
+    let pass: u64 = 0u64
+    while pass < SECTION_CAP {
+        let gi: u64 = 0u64
+        while gi < groups.len() {
+            if groups[gi].cursor < groups[gi].items.len() {
+                let idx: u64 = groups[gi].cursor
+                groups[gi].cursor = idx + 1u64
+                let key: str = groups[gi].key.clone()
+                let item: std.json.Value = groups[gi].items[idx].clone()
+                if key == "collections" {
+                    item = cpt_trim_collection_names(item)
+                }
+                let cost: u64 = cpt_bytes(item.clone()) + 1u64
+                if cost > remaining {
+                    if key == "collections" {
+                        groups[gi].cursor = groups[gi].items.len()
+                    }
+                    gi = gi + 1u64
+                    continue
+                }
+                remaining = remaining - cost
+                if key == "collections" {
+                    match ba_protocol.json_obj_get(item.clone(), "names") {
+                        .Some(names) => {
+                            if names.is_object() {
+                                let nkeys = ba_commands.jv.keys(names.clone())
+                                let nki: u64 = 0u64
+                                while nki < nkeys.len() {
+                                    let nk: str = nkeys[nki].clone()
+                                    match ba_protocol.json_obj_get(names, nk) {
+                                        .Some(lv) => {
+                                            if lv.is_array() {
+                                                let ln: u64 = ba_commands.jv.items(lv).len()
+                                                names_omitted = std.u64.saturating_sub(names_omitted, ln)
+                                            }
+                                        },
+                                        .None => {}
+                                    }
+                                    nki = nki + 1u64
+                                }
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+                groups[gi].kept.push(item)
+            }
+            gi = gi + 1u64
+        }
+        pass = pass + 1u64
+    }
+    let gi2: u64 = 0u64
+    while gi2 < groups.len() {
+        let key: str = groups[gi2].key.clone()
+        let total: u64 = groups[gi2].total
+        let kept_len: u64 = groups[gi2].kept.len()
+        if kept_len < total {
+            let omitted: u64 = total - kept_len
+            let okey: str = cpt_concat2(key.clone(), "_omitted")
+            ba_protocol.json_obj_set(mut obj, okey, std.json.Value.from_u64(omitted))
+        }
+        if kept_len > 0u64 {
+            let kv: std.json.Value = cpt_list_from(groups[gi2].kept.clone())
+            ba_protocol.json_obj_set(mut obj, key, move kv)
+        }
+        gi2 = gi2 + 1u64
+    }
+    if names_omitted > 0u64 {
+        ba_protocol.json_obj_set(mut obj, "names_omitted", std.json.Value.from_u64(names_omitted))
+    }
+}
+
+priv fn cpt_scene_inspect(mut obj: std.json.Value, params: std.json.Value) {
+    if !ba_commands.jv.has(obj.clone(), "objects") {
+        let omitted = Vec.new<str>()
+        omitted.push("each object's own row")
+        let okeys = ba_commands.jv.keys_sorted(obj.clone())
+        let oi: u64 = 0u64
+        while oi < okeys.len() {
+            let key: str = okeys[oi].clone()
+            match ba_commands.jv.strip_suffix(key.clone(), "_omitted") {
+                .Some(section) => {
+                    let count: std.json.Value = ba_protocol.json_obj_get(obj, key.clone()) ?? .Null
+                    let at_cap: bool = false
+                    match ba_protocol.json_obj_get(obj, section.clone()) {
+                        .Some(sv) => {
+                            if sv.is_array() && sv.len() == SECTION_CAP {
+                                at_cap = true
+                            }
+                        },
+                        .None => {}
+                    }
+                    let count_text: str = std.json.encode(count)
+                    if at_cap {
+                        omitted.push("${count_text} ${section} past the first ${SECTION_CAP}")
+                    } else {
+                        omitted.push("${count_text} ${section}")
+                    }
+                },
+                .None => {}
+            }
+            oi = oi + 1u64
+        }
+        omitted.push("use scene.object_inspect with name for one, scene.inspect with name_prefix or type_filter for a group")
+        let msg: str = cpt_join(omitted, "; ")
+        more(mut obj, msg, "scene.inspect", with_detail(params))
+        return
+    }
+    let lists = Vec.new<str>()
+    match cpt_remove(mut obj, "collections") {
+        .Some(v) => {
+            if !cpt_is_unset(v) {
+                lists.push("collection")
+            }
+        },
+        .None => {}
+    }
+    match cpt_remove(mut obj, "materials") {
+        .Some(v) => {
+            if !cpt_is_unset(v) {
+                lists.push("material")
+            }
+        },
+        .None => {}
+    }
+    drop_unset(mut obj, ["camera", "world"])
+    let left_out = Vec.new<str>()
+    if lists.len() > 0u64 {
+        let joined: str = cpt_join(lists, " and the ")
+        left_out.push("the ${joined} list")
+    }
+    let removed_rows = cpt_remove(mut obj, "objects")
+    let has_rows: bool = false
+    let rows = Vec.new<std.json.Value>()
+    match removed_rows {
+        .Some(v) => {
+            if v.is_array() {
+                rows = ba_commands.jv.items(v)
+                has_rows = true
+            }
+        },
+        .None => {}
+    }
+    if has_rows {
+        let selected: u64 = rows.len()
+        let obj_bytes: u64 = cpt_bytes(obj.clone())
+        let budget: u64 = std.u64.saturating_sub(SCENE_BYTES, obj_bytes)
+        let max_rows: u64 = if ba_commands.jv.has(params.clone(), "limit") {
+            selected
+        } else if selected < COMPACT_ROWS {
+            selected
+        } else {
+            COMPACT_ROWS
+        }
+        let candidates = Vec.new<std.json.Value>()
+        let ci: u64 = 0u64
+        while ci < max_rows {
+            let row: std.json.Value = rows[ci].clone()
+            drop_unset(mut row, ROW_DROP_KEYS)
+            drop_default(mut row, "modifiers_count", std.json.Value.from_u64(0u64))
+            drop_default(mut row, "drivers_count", std.json.Value.from_u64(0u64))
+            cpt_transform_defaults(mut row)
+            candidates.push(row)
+            ci = ci + 1u64
+        }
+        let keep: u64 = cpt_fitting_prefix(candidates.clone(), budget)
+        if keep < candidates.len() {
+            let remaining: u64 = budget
+            let shortened: bool = false
+            keep = 0u64
+            let ri: u64 = 0u64
+            while ri < candidates.len() {
+                let (changed, new_row): (bool, std.json.Value) = cpt_shorten_row(candidates[ri].clone())
+                candidates[ri] = new_row
+                let row_cost: u64 = cpt_bytes(candidates[ri].clone()) + 1u64
+                if row_cost > remaining {
+                    break
+                }
+                remaining = remaining - row_cost
+                if changed {
+                    shortened = true
+                }
+                keep = keep + 1u64
+                ri = ri + 1u64
+            }
+            if shortened {
+                left_out.push("long row lists/properties (counts shown); narrow with name_prefix")
+            }
+        }
+        let ui: u64 = 0u64
+        while ui < candidates.len() {
+            rows[ui] = candidates[ui].clone()
+            ui = ui + 1u64
+        }
+        if keep < rows.len() {
+            let omitted_count: u64 = selected - keep
+            ba_protocol.json_obj_set(mut obj, "objects_omitted", std.json.Value.from_u64(omitted_count))
+            let missing_name: std.json.Value = cpt_index(rows[keep].clone(), "name")
+            let missing_text: str = std.json.encode(missing_name)
+            left_out.push("${omitted_count} object rows starting at ${missing_text}; use scene.object_inspect with name")
+            rows.truncate(keep)
+        }
+        let objects_val: std.json.Value = cpt_list_from(rows)
+        ba_protocol.json_obj_set(mut obj, "objects", move objects_val)
+    }
+    if left_out.len() > 0u64 {
+        let recovery: std.json.Value = with_detail(params.clone())
+        if cpt_bytes(params.clone()) > 1024u64 {
+            left_out.push("filters too long to echo; recovery covers all objects")
+            let rec = std.json.object()
+            rec.push("detail", .Bool { value: true })
+            rec.push("name_prefix", .Str { value: "" })
+            let inc_bool: bool = false
+            match ba_protocol.json_obj_get(params.clone(), "include_bounds") {
+                .Some(iv) => {
+                    match iv {
+                        .Bool { value } => inc_bool = value,
+                        _ => {}
+                    }
+                },
+                .None => {}
+            }
+            rec.push("include_bounds", .Bool { value: inc_bool })
+            recovery = rec.finish()
+        }
+        let msg: str = cpt_join(left_out, "; ")
+        more(mut obj, msg, "scene.inspect", recovery)
+    }
+}
+
+pub fn scene_inspect(mut obj: std.json.Value, params: std.json.Value) {
+    cpt_scene_inspect(mut obj, params)
+}
+
+priv fn cpt_retain(obj: std.json.Value, keep: [str]) -> std.json.Value {
+    let nk = std.buf.new<str>()
+    let nv = std.buf.new<std.json.Value>()
+    if obj is .Object { keys, values } {
+        let n: u64 = keys.len()
+        let limit: u64 = n
+        if values.len() < limit {
+            limit = values.len()
+        }
+        let i: u64 = 0u64
+        while i < limit {
+            if cpt_in_strs(keep, keys[i].clone()) {
+                std.buf.push(mut nk, keys[i].clone())
+                std.buf.push(mut nv, values[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    .Object { keys: nk, values: nv }
+}
+
+pub fn contact_sheet(mut obj: std.json.Value, params: std.json.Value) {
+    let before: u64 = obj.len()
+    let cache_val: Option<std.json.Value> = .None
+    match ba_protocol.json_obj_get(obj.clone(), "cache") {
+        .Some(c) => {
+            let co = std.json.object()
+            co.push("tiles_rendered", cpt_index(c.clone(), "tiles_rendered"))
+            co.push("tiles_reused", cpt_index(c.clone(), "tiles_reused"))
+            cache_val = .Some(co.finish())
+        },
+        .None => {}
+    }
+    let retained: std.json.Value = cpt_retain(obj.clone(), CONTACT_SHEET_KEEP)
+    obj = retained
+    match cache_val {
+        .Some(cv) => ba_protocol.json_obj_set(mut obj, "cache", move cv),
+        .None => {}
+    }
+    drop_unset(mut obj, ["warnings"])
+    match ba_protocol.json_obj_get(obj.clone(), "gpu_wait_ms") {
+        .Some(gw) => {
+            match gw.as_f64() {
+                .Some(ms) => {
+                    if ms < 1.0 {
+                        ba_protocol.json_obj_remove(mut obj, "gpu_wait_ms")
+                    }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if obj.len() < before {
+        let msg: str = "render timings, tile layout, sheet statistics, the shot report and the rest of the cache report (labels and per-cell luminance are in cells)"
+        more(mut obj, msg, "render.contact_sheet", with_detail(params))
+    }
+}
+
+pub fn sequence(mut obj: std.json.Value, params: std.json.Value) {
+    let before: u64 = obj.len()
+    let blank = Vec.new<std.json.Value>()
+    match ba_protocol.json_obj_get(obj.clone(), "frames") {
+        .Some(fv) => {
+            if fv.is_array() {
+                let rows = ba_commands.jv.items(fv)
+                let ri: u64 = 0u64
+                while ri < rows.len() {
+                    let row: std.json.Value = rows[ri].clone()
+                    let is_blank: bool = false
+                    match cpt_index(row.clone(), "is_blank") {
+                        .Bool { value } => is_blank = value,
+                        _ => {}
+                    }
+                    if is_blank {
+                        blank.push(cpt_index(row, "frame"))
+                    }
+                    ri = ri + 1u64
+                }
+            }
+        },
+        .None => {}
+    }
+    ba_protocol.json_obj_remove(mut obj, "frames")
+    ba_protocol.json_obj_remove(mut obj, "chunks")
+    if blank.len() > 0u64 {
+        let bv: std.json.Value = cpt_list_from(blank)
+        ba_protocol.json_obj_set(mut obj, "blank_frames", move bv)
+    }
+    drop_unset(mut obj, ["warnings", "video_path"])
+    match ba_protocol.json_obj_get(obj.clone(), "gpu_wait_ms") {
+        .Some(gw) => {
+            match gw.as_f64() {
+                .Some(ms) => {
+                    if ms < 1.0 {
+                        ba_protocol.json_obj_remove(mut obj, "gpu_wait_ms")
+                    }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if obj.len() < before || ba_commands.jv.has(obj.clone(), "more") {
+        let msg: str = "the per-frame rows (frame, path, luminance) and the per-chunk timings"
+        more(mut obj, msg, "render.sequence", with_detail(params))
+    }
+}

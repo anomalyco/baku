@@ -1,0 +1,61 @@
+namespace ba_core.blend_bridge.shader_normals
+
+// Cycles uses geometric normals for entirely flat surfaces. A custom
+// split-normal layer takes precedence even when all faces are sharp.
+
+priv fn split(mesh: ba_blend.Value) -> bool {
+    let attrs = mesh.array("attribute_storage.dna_attributes")
+    for a in attrs {
+        if a.string("name") == "custom_normal" && a.int("domain") == 3i64 {
+            return true
+        }
+    }
+    let keys = ["corner_data", "ldata"]
+    for key in keys {
+        match mesh.field(key) {
+            .Some(layer) => {
+                let layers = layer.array("layers")
+                for a in layers {
+                    let ty = a.int("type")
+                    if ty == 8i64 || ty == 41i64 || a.string("name") == "custom_normal" {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+pub fn stage(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene) {
+    let custom = Set.new<u64>()
+    let meshes = file.ids("ME")
+    for m in meshes {
+        if split(m) {
+            let _ = custom.insert(m.old)
+        }
+    }
+    if custom.is_empty() {
+        return
+    }
+    let data = std.bytes.of_str("BACNR001")
+    let objects = file.ids("OB")
+    for obj in objects {
+        let name = obj.id_name()
+        if custom.contains(obj.ptr("data")) && !name.is_empty() {
+            data.push_u32_le(name.len().to_u32())
+            data.push_str(name)
+        }
+    }
+    if data.len() > 8u64 {
+        let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+        let id16: [u8; 16] = [0u8; 16]
+        let i = 0u64
+        while i < 16u64 {
+            id16[i] = hash[i]
+            i = i + 1u64
+        }
+        scene.assets.insert(id16, move data)
+    }
+}

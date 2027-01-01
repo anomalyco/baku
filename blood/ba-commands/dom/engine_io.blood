@@ -1,0 +1,4575 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.dom
+
+// Packed binary I/O, hashing, .blend parsing, MemDoc codec and engine persistence.
+
+priv const dio_MAGIC: [u8; 8] = b"BKMDC001"
+priv const dio_VERSION: u32 = 1u32
+priv const dio_BLENDER_MAGIC: [u8; 7] = b"BLENDER"
+priv const dio_MAX_BLOCK_COUNT: u64 = 4294967295u64
+
+// ---------------------------------------------------------------------------
+// Hashing and magic detection
+// ---------------------------------------------------------------------------
+
+pub fn hash32_of(data: [u8]) -> [u8; 32] {
+    std.hash.blake3(data)
+}
+
+pub fn id16_of(kind: str, name: str, id: u64) -> [u8; 16] {
+    let total: u64 = std.u64.saturating_add(kind.len(), name.len())
+    let cap: u64 = std.u64.saturating_add(total, 17u64)
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_str(kind)
+    b.push_byte(0u8)
+    b.push_str(name)
+    b.push_byte(0u8)
+    b.push_u64_le(id)
+    let full: [u8; 32] = std.hash.blake3(b.view_of())
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0
+    while i < 16u64 {
+        out[i] = full[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn is_zstd_bytes(data: [u8]) -> bool {
+    if data.len() < 4u64 { return false }
+    data[0] == 0x28u8 && data[1] == 0xb5u8 && data[2] == 0x2fu8 && data[3] == 0xfdu8
+}
+
+pub fn is_gzip_bytes(data: [u8]) -> bool {
+    if data.len() < 2u64 { return false }
+    data[0] == 0x1fu8 && data[1] == 0x8bu8
+}
+
+pub fn is_memdoc_bytes(data: [u8]) -> bool {
+    ba_commands.jv.bytes_starts_with(data, b"BKMDC001")
+}
+
+pub fn is_blend_bytes(data: [u8]) -> bool {
+    if ba_commands.jv.bytes_starts_with(data, dio_BLENDER_MAGIC) { return true }
+    if is_memdoc_bytes(data) { return true }
+    is_zstd_bytes(data)
+}
+
+// ---------------------------------------------------------------------------
+// Zstandard helper (unbounded output using frame header)
+// ---------------------------------------------------------------------------
+
+priv fn dio_zstd_decode(data: [u8]) -> Result<Vec<u8>, str> {
+    let out = Vec.new<u8>()
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    let saw_frame: bool = false
+    while pos < n {
+        if n - pos < 4u64 {
+            return .Err("corrupt or truncated zstd stream")
+        }
+        let magic: u32 = std.bytes.load_u32_le(data, pos)
+        // RFC 8878 skippable frames: 0x184D2A50..=0x184D2A5F (includes Blender seekable footer 0x184D2A5E)
+        if magic >= 0x184D2A50u32 && magic <= 0x184D2A5Fu32 {
+            if n - pos < 8u64 {
+                return .Err("corrupt or truncated zstd skippable frame")
+            }
+            let skip_len: u64 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+            if skip_len > n - (pos + 8u64) {
+                return .Err("corrupt or truncated zstd skippable frame")
+            }
+            pos = pos + 8u64 + skip_len
+            continue
+        }
+        if magic != 0xFD2FB528u32 {
+            return .Err("invalid zstd frame magic")
+        }
+        let tail = data[pos..n]
+        let scan_res: Result<(std.compress.zstd.FrameHeaderInfo, u64), std.compress.zstd.Error> = try std.compress.zstd.scan_frame(tail)
+        let (info, frame_len) = match scan_res {
+            .Ok(v) => v,
+            .Err(_) => return .Err("corrupt or truncated zstd stream"),
+        }
+        if frame_len == 0u64 || frame_len > tail.len() {
+            return .Err("corrupt or truncated zstd stream")
+        }
+        if info.window > std.compress.zstd.MAX_DECODE_WINDOW {
+            return .Err("zstd frame window too large")
+        }
+        let frame_max: u64 = match info.content_size {
+            .Some(cs) => cs,
+            .None => std.u64.MAX,
+        }
+        let dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(tail[0u64..frame_len], frame_max)
+        match dec_res {
+            .Ok(chunk) => {
+                Vec.append_move(mut out, move chunk)
+            },
+            .Err(_) => return .Err("corrupt or truncated zstd stream"),
+        }
+        saw_frame = true
+        pos = pos + frame_len
+    }
+    if !saw_frame {
+        return .Err("empty zstd stream")
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// .blend header and block parsing
+// ---------------------------------------------------------------------------
+
+priv fn dio_load_u32(data: [u8], at: u64, le: bool) -> u32 {
+    if le { std.bytes.load_u32_le(data, at) } else { std.bytes.load_u32_be(data, at) }
+}
+
+priv fn dio_load_u64(data: [u8], at: u64, le: bool) -> u64 {
+    if le { std.bytes.load_u64_le(data, at) } else { std.bytes.load_u64_be(data, at) }
+}
+
+priv fn dio_digits_at(data: [u8], start: u64, count: u64) -> Result<u32, str> {
+    let v: u32 = 0u32
+    let i: u64 = 0
+    while i < count {
+        let b: u8 = data[start + i]
+        if b < 48u8 || b > 57u8 {
+            return .Err("non-numeric blend version")
+        }
+        let d: u32 = (b - 48u8).to_u32()
+        v = v * 10u32 + d
+        i = i + 1u64
+    }
+    .Ok(v)
+}
+
+priv fn dio_code_at(data: [u8], at: u64) -> Result<str, str> {
+    let raw = data[at..at + 4u64]
+    let code_len: u64 = 4u64
+    while code_len > 0u64 {
+        let b: u8 = raw[code_len - 1u64]
+        if b == 0u8 || b == 32u8 {
+            code_len = code_len - 1u64
+        } else {
+            break
+        }
+    }
+    let r: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw[0..code_len])
+    match r {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid block code")
+    }
+}
+
+pub fn parse_blend_bytes(data: [u8]) -> Result<BlendDoc, str> {
+    if data.len() == 0u64 {
+        return .Err("empty blend data")
+    }
+    let compressed: bool = is_zstd_bytes(data)
+    let plain: Vec<u8> = if compressed {
+        dio_zstd_decode(data)?
+    } else {
+        data.to_vec()
+    }
+    let p = plain.view_of()
+    if p.len() < 12u64 {
+        return .Err("truncated blend header")
+    }
+    if !ba_commands.jv.bytes_starts_with(p, dio_BLENDER_MAGIC) {
+        if is_gzip_bytes(p) {
+            return .Err("gzip-compressed blend streams are not supported")
+        }
+        return .Err("invalid blend header magic")
+    }
+    let modern: bool = p.len() >= 17u64 && p[7] == 49u8 && p[8] == 55u8 && p[9] == 45u8 && p[10] == 48u8 && p[11] == 49u8 && (p[12] == 118u8 || p[12] == 86u8)
+    let version: u32 = 0u32
+    let pointer_size: u8 = 8u8
+    let little: bool = true
+    let block_hdr: u64 = 24u64
+    let header_len: u64 = 12u64
+    if modern {
+        little = p[12] == 118u8
+        version = dio_digits_at(p, 13u64, 4u64)?
+        pointer_size = 8u8
+        block_hdr = 32u64
+        header_len = 17u64
+    } else {
+        let style: u8 = p[7]
+        if style != 45u8 && style != 95u8 {
+            return .Err("invalid blend header pointer style")
+        }
+        let endc: u8 = p[8]
+        if endc != 118u8 && endc != 86u8 {
+            return .Err("invalid blend header endianness")
+        }
+        little = endc == 118u8
+        version = dio_digits_at(p, 9u64, 3u64)?
+        if style == 45u8 {
+            pointer_size = 8u8
+            block_hdr = 24u64
+        } else {
+            pointer_size = 4u8
+            block_hdr = 20u64
+        }
+        header_len = 12u64
+    }
+    let blocks = Vec.new<BlendBlock>()
+    let scan_pos: u64 = header_len
+    let found_end: bool = false
+    while scan_pos < p.len() {
+        if block_hdr > p.len() - scan_pos {
+            return .Err("truncated blend block header")
+        }
+        let code: str = dio_code_at(p, scan_pos)?
+        let payload_start: u64 = scan_pos + block_hdr
+        let size: u64 = 0u64
+        let old: u64 = 0u64
+        let sdna: u32 = 0u32
+        let count: u32 = 0u32
+        if modern {
+            sdna = dio_load_u32(p, scan_pos + 4u64, little)
+            old = dio_load_u64(p, scan_pos + 8u64, little)
+            let size64: u64 = dio_load_u64(p, scan_pos + 16u64, little)
+            let count64: u64 = dio_load_u64(p, scan_pos + 24u64, little)
+            if size64 > 9223372036854775807u64 {
+                return .Err("negative 64-bit blend block size")
+            }
+            if count64 > dio_MAX_BLOCK_COUNT {
+                return .Err("blend block count out of range")
+            }
+            size = size64
+            count = count64.to_u32()
+        } else if pointer_size == 8u8 {
+            size = dio_load_u32(p, scan_pos + 4u64, little).to_u64()
+            old = dio_load_u64(p, scan_pos + 8u64, little)
+            sdna = dio_load_u32(p, scan_pos + 16u64, little)
+            count = dio_load_u32(p, scan_pos + 20u64, little)
+        } else {
+            size = dio_load_u32(p, scan_pos + 4u64, little).to_u64()
+            old = dio_load_u32(p, scan_pos + 8u64, little).to_u64()
+            sdna = dio_load_u32(p, scan_pos + 12u64, little)
+            count = dio_load_u32(p, scan_pos + 16u64, little)
+        }
+        if size > p.len() - payload_start {
+            return .Err("truncated blend block payload")
+        }
+        let payload = Vec.with_capacity<u8>(size)
+        payload.push_bytes(p[payload_start..payload_start + size])
+        blocks.push(BlendBlock.new(code, size, old, sdna, count, payload))
+        scan_pos = payload_start + size
+        if code == "ENDB" {
+            found_end = true
+            break
+        }
+    }
+    if !found_end {
+        return .Err("missing ENDB block")
+    }
+    .Ok(BlendDoc {
+        version: version,
+        pointer_size: pointer_size,
+        little_endian: little,
+        compressed: compressed,
+        blocks: blocks,
+        raw: data.to_vec()
+    })
+}
+// ---------------------------------------------------------------------------
+// Primitive binary helpers
+// ---------------------------------------------------------------------------
+
+priv fn dio_w_str(mut w: ba_commands.jv.BinWriter, s: str) {
+    let b = std.bytes.of_str(s)
+    w.put_u64_le(b.len())
+    w.raw(b.view_of())
+}
+
+priv fn dio_r_str(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<str, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated string")
+    }
+    let raw: Vec<u8> = c.bytes(data, n)?
+    let r: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+    match r {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid UTF-8 string")
+    }
+}
+
+priv fn dio_w_opt_str(mut w: ba_commands.jv.BinWriter, s: Option<str>) {
+    match s {
+        .None => w.put_u8(0u8),
+        .Some(v) => {
+            w.put_u8(1u8)
+            dio_w_str(mut w, v)
+        }
+    }
+}
+
+priv fn dio_r_opt_str(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Option<str>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<str> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let s: str = dio_r_str(mut c, data)?
+        let out: Option<str> = .Some(s)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+priv fn dio_w_vec_u8(mut w: ba_commands.jv.BinWriter, xs: Vec<u8>) {
+    w.put_u64_le(xs.len())
+    w.raw(xs.view_of())
+}
+
+priv fn dio_r_vec_u8(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<u8>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated byte vector")
+    }
+    c.bytes(data, n)
+}
+
+priv fn dio_w_opt_vec_u8(mut w: ba_commands.jv.BinWriter, o: Option<Vec<u8>>) {
+    match o {
+        .None => w.put_u8(0u8),
+        .Some(v) => {
+            w.put_u8(1u8)
+            dio_w_vec_u8(mut w, v)
+        }
+    }
+}
+
+priv fn dio_r_opt_vec_u8(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Option<Vec<u8>>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<Vec<u8>> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let v: Vec<u8> = dio_r_vec_u8(mut c, data)?
+        let out: Option<Vec<u8>> = .Some(v)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+priv fn dio_w_vec_i32(mut w: ba_commands.jv.BinWriter, xs: Vec<i32>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        w.put_i32_le(xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_i32(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<i32>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 4u64 {
+        return .Err("truncated integer vector")
+    }
+    let out = Vec.new<i32>()
+    let i: u64 = 0
+    while i < n {
+        out.push(c.read_i32_le(data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_f32(mut w: ba_commands.jv.BinWriter, xs: Vec<f32>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        w.put_f32_le(xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_f32(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<f32>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 4u64 {
+        return .Err("truncated float vector")
+    }
+    let out = Vec.new<f32>()
+    let i: u64 = 0
+    while i < n {
+        out.push(c.read_f32_le(data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_bool(mut w: ba_commands.jv.BinWriter, xs: Vec<bool>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        w.put_bool(xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_bool(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<bool>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated bool vector")
+    }
+    let out = Vec.new<bool>()
+    let i: u64 = 0
+    while i < n {
+        out.push(c.read_bool_v(data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_str(mut w: ba_commands.jv.BinWriter, xs: Vec<str>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_str(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_str(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<str>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 8u64 {
+        return .Err("truncated string vector")
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_str(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_f32_2(mut w: ba_commands.jv.BinWriter, a: [f32; 2]) {
+    w.put_f32_le(a[0])
+    w.put_f32_le(a[1])
+}
+
+priv fn dio_r_f32_2(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<[f32; 2], str> {
+    let out: [f32; 2] = [0.0f32; 2]
+    let i: u64 = 0
+    while i < 2u64 {
+        out[i] = c.read_f32_le(data)?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_f32_3(mut w: ba_commands.jv.BinWriter, a: [f32; 3]) {
+    let i: u64 = 0
+    while i < 3u64 {
+        w.put_f32_le(a[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_f32_3(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<[f32; 3], str> {
+    let out: [f32; 3] = [0.0f32; 3]
+    let i: u64 = 0
+    while i < 3u64 {
+        out[i] = c.read_f32_le(data)?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_f32_4(mut w: ba_commands.jv.BinWriter, a: [f32; 4]) {
+    let i: u64 = 0
+    while i < 4u64 {
+        w.put_f32_le(a[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_f32_4(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<[f32; 4], str> {
+    let out: [f32; 4] = [0.0f32; 4]
+    let i: u64 = 0
+    while i < 4u64 {
+        out[i] = c.read_f32_le(data)?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_f32_12(mut w: ba_commands.jv.BinWriter, a: [f32; 12]) {
+    let i: u64 = 0
+    while i < 12u64 {
+        w.put_f32_le(a[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_f32_12(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<[f32; 12], str> {
+    let out: [f32; 12] = [0.0f32; 12]
+    let i: u64 = 0
+    while i < 12u64 {
+        out[i] = c.read_f32_le(data)?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_f32_16(mut w: ba_commands.jv.BinWriter, a: [f32; 16]) {
+    let i: u64 = 0
+    while i < 16u64 {
+        w.put_f32_le(a[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_f32_16(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<[f32; 16], str> {
+    let out: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0
+    while i < 16u64 {
+        out[i] = c.read_f32_le(data)?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_i32_2(mut w: ba_commands.jv.BinWriter, a: [i32; 2]) {
+    w.put_i32_le(a[0])
+    w.put_i32_le(a[1])
+}
+
+priv fn dio_r_i32_2(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<[i32; 2], str> {
+    let out: [i32; 2] = [0i32; 2]
+    out[0] = c.read_i32_le(data)?
+    out[1] = c.read_i32_le(data)?
+    .Ok(out)
+}
+
+priv fn dio_w_vec_f32_2(mut w: ba_commands.jv.BinWriter, xs: Vec<[f32; 2]>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_f32_2(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_f32_2(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<[f32; 2]>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 8u64 {
+        return .Err("truncated float2 vector")
+    }
+    let out = Vec.new<[f32; 2]>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_f32_2(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_f32_3(mut w: ba_commands.jv.BinWriter, xs: Vec<[f32; 3]>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_f32_3(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_f32_3(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<[f32; 3]>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 12u64 {
+        return .Err("truncated float3 vector")
+    }
+    let out = Vec.new<[f32; 3]>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_f32_3(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_f32_12(mut w: ba_commands.jv.BinWriter, xs: Vec<[f32; 12]>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_f32_12(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_f32_12(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<[f32; 12]>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 48u64 {
+        return .Err("truncated affine vector")
+    }
+    let out = Vec.new<[f32; 12]>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_f32_12(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_i32_2(mut w: ba_commands.jv.BinWriter, xs: Vec<[i32; 2]>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_i32_2(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_i32_2(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<[i32; 2]>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 8u64 {
+        return .Err("truncated edge vector")
+    }
+    let out = Vec.new<[i32; 2]>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_i32_2(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_weight(mut w: ba_commands.jv.BinWriter, xs: Vec<(u32, f32)>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        let p = xs[i]
+        w.put_u32_le(p.0)
+        w.put_f32_le(p.1)
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_weight(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<(u32, f32)>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 8u64 {
+        return .Err("truncated weight vector")
+    }
+    let out = Vec.new<(u32, f32)>()
+    let i: u64 = 0
+    while i < n {
+        let idx: u32 = c.read_u32_le(data)?
+        let wv: f32 = c.read_f32_le(data)?
+        out.push((idx, wv))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_color_ramp(mut w: ba_commands.jv.BinWriter, xs: Vec<(f32, [f32; 4])>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        let p = xs[i]
+        w.put_f32_le(p.0)
+        dio_w_f32_4(mut w, p.1)
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_color_ramp(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<(f32, [f32; 4])>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 20u64 {
+        return .Err("truncated color ramp")
+    }
+    let out = Vec.new<(f32, [f32; 4])>()
+    let i: u64 = 0
+    while i < n {
+        let pos: f32 = c.read_f32_le(data)?
+        let col: [f32; 4] = dio_r_f32_4(mut c, data)?
+        out.push((pos, col))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vec_vec_f32_2(mut w: ba_commands.jv.BinWriter, xs: Vec<Vec<[f32; 2]>>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_vec_f32_2(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_vec_f32_2(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<Vec<[f32; 2]>>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) / 8u64 {
+        return .Err("truncated curve point list")
+    }
+    let out = Vec.new<Vec<[f32; 2]>>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_vec_f32_2(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_map_json(mut w: ba_commands.jv.BinWriter, m: std.BTreeMap<str, std.json.Value>) {
+    let es = std.BTreeMap.entries_cloned(m)
+    w.put_u64_le(es.len())
+    for e in es {
+        dio_w_str(mut w, e.0)
+        dio_w_json(mut w, e.1)
+    }
+}
+
+priv fn dio_r_map_json(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<std.BTreeMap<str, std.json.Value>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated property map")
+    }
+    let m = std.BTreeMap.new<str, std.json.Value>()
+    let i: u64 = 0
+    while i < n {
+        let k: str = dio_r_str(mut c, data)?
+        let v: std.json.Value = dio_r_json(mut c, data)?
+        m.insert(k, v)
+        i = i + 1u64
+    }
+    .Ok(m)
+}
+
+priv fn dio_w_map_bytes(mut w: ba_commands.jv.BinWriter, m: std.BTreeMap<str, Vec<u8>>) {
+    let es = std.BTreeMap.entries_cloned(m)
+    w.put_u64_le(es.len())
+    for e in es {
+        dio_w_str(mut w, e.0)
+        dio_w_vec_u8(mut w, e.1)
+    }
+}
+
+priv fn dio_r_map_bytes(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<std.BTreeMap<str, Vec<u8>>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated byte property map")
+    }
+    let m = std.BTreeMap.new<str, Vec<u8>>()
+    let i: u64 = 0
+    while i < n {
+        let k: str = dio_r_str(mut c, data)?
+        let v: Vec<u8> = dio_r_vec_u8(mut c, data)?
+        m.insert(k, v)
+        i = i + 1u64
+    }
+    .Ok(m)
+}
+
+// ---------------------------------------------------------------------------
+// Tagged binary std.json.Value codec
+// ---------------------------------------------------------------------------
+
+priv fn dio_w_json(mut w: ba_commands.jv.BinWriter, v: std.json.Value) {
+    match v {
+        .Null => w.put_u8(0u8),
+        .Bool { value } => {
+            w.put_u8(1u8)
+            w.put_bool(value)
+        },
+        .Number { value } => {
+            w.put_u8(5u8)
+            dio_w_str(mut w, value.text)
+        },
+        .Str { value } => {
+            w.put_u8(6u8)
+            dio_w_str(mut w, value)
+        },
+        .List { items } => {
+            w.put_u8(7u8)
+            let n: u64 = std.buf.len(items)
+            w.put_u64_le(n)
+            let i: u64 = 0
+            while i < n {
+                dio_w_json(mut w, items[i])
+                i = i + 1u64
+            }
+        },
+        .Object { keys, values } => {
+            w.put_u8(8u8)
+            let nk: u64 = std.buf.len(keys)
+            w.put_u64_le(nk)
+            let i: u64 = 0
+            while i < nk {
+                dio_w_str(mut w, keys[i])
+                i = i + 1u64
+            }
+            let nv: u64 = std.buf.len(values)
+            w.put_u64_le(nv)
+            let j: u64 = 0
+            while j < nv {
+                dio_w_json(mut w, values[j])
+                j = j + 1u64
+            }
+        }
+    }
+}
+
+priv fn dio_r_json(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<std.json.Value, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 { return .Ok(.Null) }
+    if tag == 1u8 {
+        let b: bool = c.read_bool_v(data)?
+        return .Ok(.Bool { value: b })
+    }
+    if tag == 2u8 {
+        let n: i64 = c.read_i64_le(data)?
+        return .Ok(std.json.Value.from_i64(n))
+    }
+    if tag == 3u8 {
+        let n: u64 = c.read_u64_le(data)?
+        return .Ok(std.json.Value.from_u64(n))
+    }
+    if tag == 4u8 {
+        let x: f64 = c.read_f64_le(data)?
+        return .Ok(std.json.Value.from_f64(x))
+    }
+    if tag == 5u8 {
+        let s: str = dio_r_str(mut c, data)?
+        return .Ok(.Number { value: std.json.Number { text: s } })
+    }
+    if tag == 6u8 {
+        let s: str = dio_r_str(mut c, data)?
+        return .Ok(.Str { value: s })
+    }
+    if tag == 7u8 {
+        let n: u64 = c.read_u64_le(data)?
+        if n > c.remaining(data) {
+            return .Err("truncated json list")
+        }
+        let items = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < n {
+            let item: std.json.Value = dio_r_json(mut c, data)?
+            std.buf.push(mut items, item)
+            i = i + 1u64
+        }
+        return .Ok(.List { items: items })
+    }
+    if tag == 8u8 {
+        let nk: u64 = c.read_u64_le(data)?
+        if nk > c.remaining(data) / 8u64 {
+            return .Err("truncated json object keys")
+        }
+        let keys = std.buf.new<str>()
+        let i: u64 = 0
+        while i < nk {
+            let k: str = dio_r_str(mut c, data)?
+            std.buf.push(mut keys, k)
+            i = i + 1u64
+        }
+        let nv: u64 = c.read_u64_le(data)?
+        if nv > c.remaining(data) {
+            return .Err("truncated json object values")
+        }
+        let values = std.buf.new<std.json.Value>()
+        let j: u64 = 0
+        while j < nv {
+            let v: std.json.Value = dio_r_json(mut c, data)?
+            std.buf.push(mut values, v)
+            j = j + 1u64
+        }
+        return .Ok(.Object { keys: keys, values: values })
+    }
+    .Err("invalid json value tag")
+}
+
+// ---------------------------------------------------------------------------
+// Handle, BoundAction, Mesh leaf structs
+// ---------------------------------------------------------------------------
+
+priv fn dio_w_handle(mut w: ba_commands.jv.BinWriter, h: Handle) {
+    w.put_u64_le(h.id)
+    dio_w_str(mut w, Kind.as_str(h.kind))
+    w.put_u64_le(h.generation)
+    w.put_u64_le(h.owner_id)
+}
+
+priv fn dio_r_handle(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Handle, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let ks: str = dio_r_str(mut c, data)?
+    let kind_opt: Option<Kind> = Kind.from_str(ks)
+    let kind: Kind = match kind_opt {
+        .Some(k) => k,
+        .None => return .Err("invalid handle kind")
+    }
+    let gen: u64 = c.read_u64_le(data)?
+    let owner: u64 = c.read_u64_le(data)?
+    .Ok(Handle { id: id, kind: kind, generation: gen, owner_id: owner })
+}
+
+priv fn dio_w_bound_action(mut w: ba_commands.jv.BinWriter, a: BoundAction) {
+    dio_w_handle(mut w, a.action)
+    w.put_i32_le(a.slot)
+}
+
+priv fn dio_r_bound_action(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<BoundAction, str> {
+    let action: Handle = dio_r_handle(mut c, data)?
+    let slot: i32 = c.read_i32_le(data)?
+    .Ok(BoundAction { action: action, slot: slot })
+}
+
+priv fn dio_w_opt_bound_action(mut w: ba_commands.jv.BinWriter, o: Option<BoundAction>) {
+    match o {
+        .None => w.put_u8(0u8),
+        .Some(v) => {
+            w.put_u8(1u8)
+            dio_w_bound_action(mut w, v)
+        }
+    }
+}
+
+priv fn dio_r_opt_bound_action(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Option<BoundAction>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<BoundAction> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let v: BoundAction = dio_r_bound_action(mut c, data)?
+        let out: Option<BoundAction> = .Some(v)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+priv fn dio_w_attr_domain(mut w: ba_commands.jv.BinWriter, d: MeshAttributeDomain) {
+    dio_w_str(mut w, MeshAttributeDomain.as_str(d))
+}
+
+priv fn dio_r_attr_domain(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MeshAttributeDomain, str> {
+    let s: str = dio_r_str(mut c, data)?
+    let o: Option<MeshAttributeDomain> = MeshAttributeDomain.from_name(s)
+    match o {
+        .Some(d) => .Ok(d),
+        .None => .Err("invalid attribute domain")
+    }
+}
+
+priv fn dio_w_attr_type(mut w: ba_commands.jv.BinWriter, t: MeshAttributeType) {
+    dio_w_str(mut w, MeshAttributeType.as_str(t))
+}
+
+priv fn dio_r_attr_type(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MeshAttributeType, str> {
+    let s: str = dio_r_str(mut c, data)?
+    let o: Option<MeshAttributeType> = MeshAttributeType.from_name(s)
+    match o {
+        .Some(t) => .Ok(t),
+        .None => .Err("invalid attribute type")
+    }
+}
+
+priv fn dio_w_attr_values(mut w: ba_commands.jv.BinWriter, vals: MeshAttributeValues) {
+    match vals {
+        .Floats { data } => {
+            w.put_u8(0u8)
+            dio_w_vec_f32(mut w, data)
+        },
+        .Ints { data } => {
+            w.put_u8(1u8)
+            dio_w_vec_i32(mut w, data)
+        },
+        .Bytes { data } => {
+            w.put_u8(2u8)
+            dio_w_vec_u8(mut w, data)
+        }
+    }
+}
+
+priv fn dio_r_attr_values(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MeshAttributeValues, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 { return .Ok(.Floats { data: dio_r_vec_f32(mut c, data)? }) }
+    if tag == 1u8 { return .Ok(.Ints { data: dio_r_vec_i32(mut c, data)? }) }
+    if tag == 2u8 { return .Ok(.Bytes { data: dio_r_vec_u8(mut c, data)? }) }
+    .Err("invalid attribute values tag")
+}
+
+priv fn dio_w_mesh_attribute(mut w: ba_commands.jv.BinWriter, a: MeshAttribute) {
+    dio_w_str(mut w, a.name)
+    dio_w_attr_domain(mut w, a.domain)
+    dio_w_attr_type(mut w, a.data_type)
+    dio_w_attr_values(mut w, a.values)
+}
+
+priv fn dio_r_mesh_attribute(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MeshAttribute, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let domain: MeshAttributeDomain = dio_r_attr_domain(mut c, data)?
+    let data_type: MeshAttributeType = dio_r_attr_type(mut c, data)?
+    let values: MeshAttributeValues = dio_r_attr_values(mut c, data)?
+    .Ok(MeshAttribute {
+        name: name,
+        domain: domain,
+        data_type: data_type,
+        values: values
+    })
+}
+
+priv fn dio_w_vec_attr(mut w: ba_commands.jv.BinWriter, xs: Vec<MeshAttribute>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_mesh_attribute(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_attr(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<MeshAttribute>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated attribute list")
+    }
+    let out = Vec.new<MeshAttribute>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_mesh_attribute(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_vertex_group(mut w: ba_commands.jv.BinWriter, g: VertexGroup) {
+    dio_w_str(mut w, g.name)
+    w.put_u32_le(g.index)
+    w.put_bool(g.locked)
+    dio_w_vec_weight(mut w, g.weights)
+}
+
+priv fn dio_r_vertex_group(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<VertexGroup, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let index: u32 = c.read_u32_le(data)?
+    let locked: bool = c.read_bool_v(data)?
+    let weights: Vec<(u32, f32)> = dio_r_vec_weight(mut c, data)?
+    .Ok(VertexGroup { name: name, index: index, locked: locked, weights: weights })
+}
+
+priv fn dio_w_vec_vertex_group(mut w: ba_commands.jv.BinWriter, xs: Vec<VertexGroup>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_vertex_group(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_vertex_group(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<VertexGroup>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated vertex group list")
+    }
+    let out = Vec.new<VertexGroup>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_vertex_group(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_shape_key(mut w: ba_commands.jv.BinWriter, s: ShapeKey) {
+    dio_w_str(mut w, s.name)
+    w.put_f32_le(s.value)
+    w.put_f32_le(s.min_val)
+    w.put_f32_le(s.max_val)
+    w.put_bool(s.mute)
+    dio_w_str(mut w, s.relative_key)
+    dio_w_vec_f32_3(mut w, s.positions)
+}
+
+priv fn dio_r_shape_key(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ShapeKey, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let value: f32 = c.read_f32_le(data)?
+    let min_val: f32 = c.read_f32_le(data)?
+    let max_val: f32 = c.read_f32_le(data)?
+    let mute: bool = c.read_bool_v(data)?
+    let relative_key: str = dio_r_str(mut c, data)?
+    let positions: Vec<[f32; 3]> = dio_r_vec_f32_3(mut c, data)?
+    .Ok(ShapeKey {
+        name: name,
+        value: value,
+        min_val: min_val,
+        max_val: max_val,
+        mute: mute,
+        relative_key: relative_key,
+        positions: positions
+    })
+}
+
+priv fn dio_w_vec_shape_key(mut w: ba_commands.jv.BinWriter, xs: Vec<ShapeKey>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_shape_key(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_shape_key(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ShapeKey>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated shape key list")
+    }
+    let out = Vec.new<ShapeKey>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_shape_key(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_uv_layer(mut w: ba_commands.jv.BinWriter, l: UvLayer) {
+    dio_w_str(mut w, l.name)
+    w.put_bool(l.active)
+    w.put_bool(l.active_render)
+    dio_w_vec_f32_2(mut w, l.uvs)
+}
+
+priv fn dio_r_uv_layer(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<UvLayer, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let active: bool = c.read_bool_v(data)?
+    let active_render: bool = c.read_bool_v(data)?
+    let uvs: Vec<[f32; 2]> = dio_r_vec_f32_2(mut c, data)?
+    .Ok(UvLayer { name: name, active: active, active_render: active_render, uvs: uvs })
+}
+
+priv fn dio_w_vec_uv_layer(mut w: ba_commands.jv.BinWriter, xs: Vec<UvLayer>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_uv_layer(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_uv_layer(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<UvLayer>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated uv layer list")
+    }
+    let out = Vec.new<UvLayer>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_uv_layer(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_mesh_geom(mut w: ba_commands.jv.BinWriter, g: MeshGeometry) {
+    dio_w_vec_f32_3(mut w, g.positions)
+    dio_w_vec_i32_2(mut w, g.edges)
+    dio_w_vec_i32(mut w, g.face_offsets)
+    dio_w_vec_i32(mut w, g.corner_verts)
+    dio_w_vec_f32_2(mut w, g.uvs)
+    dio_w_vec_i32(mut w, g.material_indices)
+    dio_w_vec_bool(mut w, g.sharp_face)
+    dio_w_vec_bool(mut w, g.sharp_edge)
+    dio_w_vec_f32_3(mut w, g.corner_normals)
+    dio_w_vec_f32_3(mut w, g.point_normals)
+}
+
+priv fn dio_r_mesh_geom(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MeshGeometry, str> {
+    let positions: Vec<[f32; 3]> = dio_r_vec_f32_3(mut c, data)?
+    let edges: Vec<[i32; 2]> = dio_r_vec_i32_2(mut c, data)?
+    let face_offsets: Vec<i32> = dio_r_vec_i32(mut c, data)?
+    let corner_verts: Vec<i32> = dio_r_vec_i32(mut c, data)?
+    let uvs: Vec<[f32; 2]> = dio_r_vec_f32_2(mut c, data)?
+    let material_indices: Vec<i32> = dio_r_vec_i32(mut c, data)?
+    let sharp_face: Vec<bool> = dio_r_vec_bool(mut c, data)?
+    let sharp_edge: Vec<bool> = dio_r_vec_bool(mut c, data)?
+    let corner_normals: Vec<[f32; 3]> = dio_r_vec_f32_3(mut c, data)?
+    let point_normals: Vec<[f32; 3]> = dio_r_vec_f32_3(mut c, data)?
+    .Ok(MeshGeometry {
+        positions: positions,
+        edges: edges,
+        face_offsets: face_offsets,
+        corner_verts: corner_verts,
+        uvs: uvs,
+        material_indices: material_indices,
+        sharp_face: sharp_face,
+        sharp_edge: sharp_edge,
+        corner_normals: corner_normals,
+        point_normals: point_normals
+    })
+}
+
+priv fn dio_w_mesh(mut w: ba_commands.jv.BinWriter, m: MeshData) {
+    w.put_u64_le(m.id)
+    dio_w_str(mut w, m.name)
+    dio_w_mesh_geom(mut w, m.geom)
+    dio_w_vec_uv_layer(mut w, m.uv_layers)
+    dio_w_vec_attr(mut w, m.attributes)
+    dio_w_vec_shape_key(mut w, m.shape_keys)
+    dio_w_vec_str(mut w, m.materials)
+    w.put_bool(m.use_fake_user)
+    w.put_u32_le(m.users)
+    dio_w_opt_str(mut w, m.library)
+    dio_w_str(mut w, m.active_color)
+    dio_w_str(mut w, m.default_color)
+    dio_w_map_json(mut w, m.idprops)
+    dio_w_map_bytes(mut w, m.idprop_bytes)
+    dio_w_map_json(mut w, m.props)
+}
+
+priv fn dio_r_mesh(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MeshData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let geom: MeshGeometry = dio_r_mesh_geom(mut c, data)?
+    let uv_layers: Vec<UvLayer> = dio_r_vec_uv_layer(mut c, data)?
+    let attributes: Vec<MeshAttribute> = dio_r_vec_attr(mut c, data)?
+    let shape_keys: Vec<ShapeKey> = dio_r_vec_shape_key(mut c, data)?
+    let materials: Vec<str> = dio_r_vec_str(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let users: u32 = c.read_u32_le(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let active_color: str = dio_r_str(mut c, data)?
+    let default_color: str = dio_r_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let idprop_bytes: std.BTreeMap<str, Vec<u8>> = dio_r_map_bytes(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(MeshData {
+        id: id,
+        name: name,
+        geom: geom,
+        uv_layers: uv_layers,
+        attributes: attributes,
+        shape_keys: shape_keys,
+        materials: materials,
+        use_fake_user: use_fake_user,
+        users: users,
+        library: library,
+        active_color: active_color,
+        default_color: default_color,
+        idprops: idprops,
+        idprop_bytes: idprop_bytes,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_mesh(mut w: ba_commands.jv.BinWriter, xs: Vec<MeshData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_mesh(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_mesh(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<MeshData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated mesh list")
+    }
+    let out = Vec.new<MeshData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_mesh(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+// ---------------------------------------------------------------------------
+// Node trees, materials, cameras, lights, worlds, scene
+// ---------------------------------------------------------------------------
+
+priv fn dio_w_shader_socket(mut w: ba_commands.jv.BinWriter, s: ShaderSocket) {
+    w.put_u64_le(s.id)
+    dio_w_str(mut w, s.name)
+    dio_w_str(mut w, s.identifier)
+    dio_w_str(mut w, s.socket_type)
+    w.put_bool(s.is_output)
+    dio_w_json(mut w, s.default_value)
+    w.put_bool(s.enabled)
+    w.put_bool(s.hide)
+}
+
+priv fn dio_r_shader_socket(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ShaderSocket, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let identifier: str = dio_r_str(mut c, data)?
+    let socket_type: str = dio_r_str(mut c, data)?
+    let is_output: bool = c.read_bool_v(data)?
+    let default_value: std.json.Value = dio_r_json(mut c, data)?
+    let enabled: bool = c.read_bool_v(data)?
+    let hide: bool = c.read_bool_v(data)?
+    .Ok(ShaderSocket {
+        id: id,
+        name: name,
+        identifier: identifier,
+        socket_type: socket_type,
+        is_output: is_output,
+        default_value: default_value,
+        enabled: enabled,
+        hide: hide
+    })
+}
+
+priv fn dio_w_vec_shader_socket(mut w: ba_commands.jv.BinWriter, xs: Vec<ShaderSocket>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_shader_socket(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_shader_socket(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ShaderSocket>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated shader socket list")
+    }
+    let out = Vec.new<ShaderSocket>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_shader_socket(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_shader_link(mut w: ba_commands.jv.BinWriter, l: ShaderLink) {
+    w.put_u64_le(l.src_node)
+    dio_w_str(mut w, l.src_socket)
+    w.put_u32_le(l.src_index)
+    w.put_u64_le(l.dst_node)
+    dio_w_str(mut w, l.dst_socket)
+    w.put_u32_le(l.dst_index)
+    w.put_bool(l.muted)
+}
+
+priv fn dio_r_shader_link(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ShaderLink, str> {
+    let src_node: u64 = c.read_u64_le(data)?
+    let src_socket: str = dio_r_str(mut c, data)?
+    let src_index: u32 = c.read_u32_le(data)?
+    let dst_node: u64 = c.read_u64_le(data)?
+    let dst_socket: str = dio_r_str(mut c, data)?
+    let dst_index: u32 = c.read_u32_le(data)?
+    let muted: bool = c.read_bool_v(data)?
+    .Ok(ShaderLink {
+        src_node: src_node,
+        src_socket: src_socket,
+        src_index: src_index,
+        dst_node: dst_node,
+        dst_socket: dst_socket,
+        dst_index: dst_index,
+        muted: muted
+    })
+}
+
+priv fn dio_w_vec_shader_link(mut w: ba_commands.jv.BinWriter, xs: Vec<ShaderLink>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_shader_link(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_shader_link(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ShaderLink>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated shader link list")
+    }
+    let out = Vec.new<ShaderLink>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_shader_link(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_shader_node(mut w: ba_commands.jv.BinWriter, n: ShaderNode) {
+    w.put_u64_le(n.id)
+    dio_w_str(mut w, n.name)
+    dio_w_str(mut w, n.label)
+    dio_w_str(mut w, n.bl_idname)
+    dio_w_f32_2(mut w, n.location)
+    w.put_bool(n.mute)
+    dio_w_str(mut w, n.parent)
+    dio_w_vec_shader_socket(mut w, n.inputs)
+    dio_w_vec_shader_socket(mut w, n.outputs)
+    dio_w_map_json(mut w, n.props)
+    dio_w_opt_str(mut w, n.image)
+    dio_w_opt_str(mut w, n.node_tree)
+    dio_w_vec_color_ramp(mut w, n.color_ramp)
+    dio_w_str(mut w, n.color_ramp_interp)
+    dio_w_vec_vec_f32_2(mut w, n.curve_points)
+}
+
+priv fn dio_r_shader_node(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ShaderNode, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let label: str = dio_r_str(mut c, data)?
+    let bl_idname: str = dio_r_str(mut c, data)?
+    let location: [f32; 2] = dio_r_f32_2(mut c, data)?
+    let mute: bool = c.read_bool_v(data)?
+    let parent: str = dio_r_str(mut c, data)?
+    let inputs: Vec<ShaderSocket> = dio_r_vec_shader_socket(mut c, data)?
+    let outputs: Vec<ShaderSocket> = dio_r_vec_shader_socket(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let image: Option<str> = dio_r_opt_str(mut c, data)?
+    let node_tree: Option<str> = dio_r_opt_str(mut c, data)?
+    let color_ramp: Vec<(f32, [f32; 4])> = dio_r_vec_color_ramp(mut c, data)?
+    let color_ramp_interp: str = dio_r_str(mut c, data)?
+    let curve_points: Vec<Vec<[f32; 2]>> = dio_r_vec_vec_f32_2(mut c, data)?
+    .Ok(ShaderNode {
+        id: id,
+        name: name,
+        label: label,
+        bl_idname: bl_idname,
+        location: location,
+        mute: mute,
+        parent: parent,
+        inputs: inputs,
+        outputs: outputs,
+        props: props,
+        image: image,
+        node_tree: node_tree,
+        color_ramp: color_ramp,
+        color_ramp_interp: color_ramp_interp,
+        curve_points: curve_points
+    })
+}
+
+priv fn dio_w_vec_shader_node(mut w: ba_commands.jv.BinWriter, xs: Vec<ShaderNode>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_shader_node(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_shader_node(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ShaderNode>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated shader node list")
+    }
+    let out = Vec.new<ShaderNode>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_shader_node(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_node_tree(mut w: ba_commands.jv.BinWriter, t: NodeTreeData) {
+    w.put_u64_le(t.id)
+    dio_w_str(mut w, t.name)
+    dio_w_str(mut w, t.tree_type)
+    dio_w_vec_shader_node(mut w, t.nodes)
+    dio_w_vec_shader_link(mut w, t.links)
+    dio_w_map_json(mut w, t.idprops)
+    dio_w_map_json(mut w, t.props)
+}
+
+priv fn dio_r_node_tree(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<NodeTreeData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let tree_type: str = dio_r_str(mut c, data)?
+    let nodes: Vec<ShaderNode> = dio_r_vec_shader_node(mut c, data)?
+    let links: Vec<ShaderLink> = dio_r_vec_shader_link(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(NodeTreeData {
+        id: id,
+        name: name,
+        tree_type: tree_type,
+        nodes: nodes,
+        links: links,
+        idprops: idprops,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_node_tree(mut w: ba_commands.jv.BinWriter, xs: Vec<NodeTreeData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_node_tree(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_node_tree(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<NodeTreeData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated node tree list")
+    }
+    let out = Vec.new<NodeTreeData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_node_tree(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_opt_node_tree(mut w: ba_commands.jv.BinWriter, o: Option<NodeTreeData>) {
+    match o {
+        .None => w.put_u8(0u8),
+        .Some(v) => {
+            w.put_u8(1u8)
+            dio_w_node_tree(mut w, v)
+        }
+    }
+}
+
+priv fn dio_r_opt_node_tree(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Option<NodeTreeData>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<NodeTreeData> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let v: NodeTreeData = dio_r_node_tree(mut c, data)?
+        let out: Option<NodeTreeData> = .Some(v)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+priv fn dio_w_material(mut w: ba_commands.jv.BinWriter, m: MaterialData) {
+    w.put_u64_le(m.id)
+    dio_w_str(mut w, m.name)
+    w.put_bool(m.use_nodes)
+    dio_w_node_tree(mut w, m.node_tree)
+    dio_w_f32_4(mut w, m.diffuse_color)
+    w.put_f32_le(m.metallic)
+    w.put_f32_le(m.roughness)
+    w.put_f32_le(m.specular_ior_level)
+    dio_w_str(mut w, m.blend_method)
+    dio_w_str(mut w, m.surface_render_method)
+    w.put_bool(m.use_backface_culling)
+    w.put_f32_le(m.alpha_threshold)
+    w.put_bool(m.use_fake_user)
+    w.put_u32_le(m.users)
+    dio_w_opt_str(mut w, m.library)
+    dio_w_vec_str(mut w, m.asset_tags)
+    dio_w_str(mut w, m.asset_catalog)
+    dio_w_map_json(mut w, m.idprops)
+    dio_w_map_bytes(mut w, m.idprop_bytes)
+    dio_w_map_json(mut w, m.props)
+}
+
+priv fn dio_r_material(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MaterialData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let use_nodes: bool = c.read_bool_v(data)?
+    let node_tree: NodeTreeData = dio_r_node_tree(mut c, data)?
+    let diffuse_color: [f32; 4] = dio_r_f32_4(mut c, data)?
+    let metallic: f32 = c.read_f32_le(data)?
+    let roughness: f32 = c.read_f32_le(data)?
+    let specular_ior_level: f32 = c.read_f32_le(data)?
+    let blend_method: str = dio_r_str(mut c, data)?
+    let surface_render_method: str = dio_r_str(mut c, data)?
+    let use_backface_culling: bool = c.read_bool_v(data)?
+    let alpha_threshold: f32 = c.read_f32_le(data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let users: u32 = c.read_u32_le(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let asset_tags: Vec<str> = dio_r_vec_str(mut c, data)?
+    let asset_catalog: str = dio_r_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let idprop_bytes: std.BTreeMap<str, Vec<u8>> = dio_r_map_bytes(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(MaterialData {
+        id: id,
+        name: name,
+        use_nodes: use_nodes,
+        node_tree: node_tree,
+        diffuse_color: diffuse_color,
+        metallic: metallic,
+        roughness: roughness,
+        specular_ior_level: specular_ior_level,
+        blend_method: blend_method,
+        surface_render_method: surface_render_method,
+        use_backface_culling: use_backface_culling,
+        alpha_threshold: alpha_threshold,
+        use_fake_user: use_fake_user,
+        users: users,
+        library: library,
+        asset_tags: asset_tags,
+        asset_catalog: asset_catalog,
+        idprops: idprops,
+        idprop_bytes: idprop_bytes,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_material(mut w: ba_commands.jv.BinWriter, xs: Vec<MaterialData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_material(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_material(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<MaterialData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated material list")
+    }
+    let out = Vec.new<MaterialData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_material(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_camera(mut w: ba_commands.jv.BinWriter, camera: CameraData) {
+    w.put_u64_le(camera.id)
+    dio_w_str(mut w, camera.name)
+    dio_w_str(mut w, camera.cam_type)
+    w.put_f32_le(camera.lens)
+    w.put_f32_le(camera.ortho_scale)
+    w.put_f32_le(camera.sensor_width)
+    w.put_f32_le(camera.sensor_height)
+    dio_w_str(mut w, camera.sensor_fit)
+    w.put_f32_le(camera.shift_x)
+    w.put_f32_le(camera.shift_y)
+    w.put_f32_le(camera.clip_start)
+    w.put_f32_le(camera.clip_end)
+    w.put_bool(camera.dof_use)
+    w.put_f32_le(camera.dof_distance)
+    w.put_f32_le(camera.dof_fstop)
+    dio_w_opt_str(mut w, camera.dof_object)
+    w.put_bool(camera.use_fake_user)
+    dio_w_opt_str(mut w, camera.library)
+    dio_w_map_json(mut w, camera.idprops)
+    dio_w_map_json(mut w, camera.props)
+}
+priv fn dio_r_camera(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<CameraData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let cam_type: str = dio_r_str(mut c, data)?
+    let lens: f32 = c.read_f32_le(data)?
+    let ortho_scale: f32 = c.read_f32_le(data)?
+    let sensor_width: f32 = c.read_f32_le(data)?
+    let sensor_height: f32 = c.read_f32_le(data)?
+    let sensor_fit: str = dio_r_str(mut c, data)?
+    let shift_x: f32 = c.read_f32_le(data)?
+    let shift_y: f32 = c.read_f32_le(data)?
+    let clip_start: f32 = c.read_f32_le(data)?
+    let clip_end: f32 = c.read_f32_le(data)?
+    let dof_use: bool = c.read_bool_v(data)?
+    let dof_distance: f32 = c.read_f32_le(data)?
+    let dof_fstop: f32 = c.read_f32_le(data)?
+    let dof_object: Option<str> = dio_r_opt_str(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(CameraData {
+        id: id,
+        name: name,
+        cam_type: cam_type,
+        lens: lens,
+        ortho_scale: ortho_scale,
+        sensor_width: sensor_width,
+        sensor_height: sensor_height,
+        sensor_fit: sensor_fit,
+        shift_x: shift_x,
+        shift_y: shift_y,
+        clip_start: clip_start,
+        clip_end: clip_end,
+        dof_use: dof_use,
+        dof_distance: dof_distance,
+        dof_fstop: dof_fstop,
+        dof_object: dof_object,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_camera(mut w: ba_commands.jv.BinWriter, xs: Vec<CameraData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_camera(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_camera(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<CameraData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated camera list")
+    }
+    let out = Vec.new<CameraData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_camera(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_light(mut w: ba_commands.jv.BinWriter, l: LightData) {
+    w.put_u64_le(l.id)
+    dio_w_str(mut w, l.name)
+    dio_w_str(mut w, l.light_type)
+    dio_w_f32_3(mut w, l.color)
+    w.put_f32_le(l.energy)
+    w.put_f32_le(l.exposure)
+    w.put_f32_le(l.shadow_soft_size)
+    w.put_f32_le(l.size)
+    w.put_f32_le(l.size_y)
+    dio_w_str(mut w, l.shape)
+    w.put_f32_le(l.spot_size)
+    w.put_f32_le(l.spot_blend)
+    w.put_f32_le(l.angle)
+    w.put_f32_le(l.spread)
+    w.put_bool(l.use_shadow)
+    w.put_bool(l.use_nodes)
+    dio_w_opt_node_tree(mut w, l.node_tree)
+    w.put_bool(l.use_fake_user)
+    dio_w_opt_str(mut w, l.library)
+    dio_w_map_json(mut w, l.idprops)
+    dio_w_map_json(mut w, l.props)
+}
+
+priv fn dio_r_light(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<LightData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let light_type: str = dio_r_str(mut c, data)?
+    let color: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let energy: f32 = c.read_f32_le(data)?
+    let exposure: f32 = c.read_f32_le(data)?
+    let shadow_soft_size: f32 = c.read_f32_le(data)?
+    let size: f32 = c.read_f32_le(data)?
+    let size_y: f32 = c.read_f32_le(data)?
+    let shape: str = dio_r_str(mut c, data)?
+    let spot_size: f32 = c.read_f32_le(data)?
+    let spot_blend: f32 = c.read_f32_le(data)?
+    let angle: f32 = c.read_f32_le(data)?
+    let spread: f32 = c.read_f32_le(data)?
+    let use_shadow: bool = c.read_bool_v(data)?
+    let use_nodes: bool = c.read_bool_v(data)?
+    let node_tree: Option<NodeTreeData> = dio_r_opt_node_tree(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(LightData {
+        id: id,
+        name: name,
+        light_type: light_type,
+        color: color,
+        energy: energy,
+        exposure: exposure,
+        shadow_soft_size: shadow_soft_size,
+        size: size,
+        size_y: size_y,
+        shape: shape,
+        spot_size: spot_size,
+        spot_blend: spot_blend,
+        angle: angle,
+        spread: spread,
+        use_shadow: use_shadow,
+        use_nodes: use_nodes,
+        node_tree: node_tree,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_light(mut w: ba_commands.jv.BinWriter, xs: Vec<LightData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_light(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_light(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<LightData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated light list")
+    }
+    let out = Vec.new<LightData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_light(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_world(mut w: ba_commands.jv.BinWriter, wd: WorldData) {
+    w.put_u64_le(wd.id)
+    dio_w_str(mut w, wd.name)
+    dio_w_f32_3(mut w, wd.color)
+    w.put_bool(wd.use_nodes)
+    dio_w_node_tree(mut w, wd.node_tree)
+    w.put_bool(wd.use_fake_user)
+    dio_w_opt_str(mut w, wd.library)
+    dio_w_map_json(mut w, wd.idprops)
+    dio_w_map_json(mut w, wd.props)
+}
+
+priv fn dio_r_world(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<WorldData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let color: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let use_nodes: bool = c.read_bool_v(data)?
+    let node_tree: NodeTreeData = dio_r_node_tree(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(WorldData {
+        id: id,
+        name: name,
+        color: color,
+        use_nodes: use_nodes,
+        node_tree: node_tree,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_world(mut w: ba_commands.jv.BinWriter, xs: Vec<WorldData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_world(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_world(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<WorldData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated world list")
+    }
+    let out = Vec.new<WorldData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_world(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_color_settings(mut w: ba_commands.jv.BinWriter, s: SceneColorSettings) {
+    dio_w_str(mut w, s.display_device)
+    dio_w_str(mut w, s.view_transform)
+    dio_w_str(mut w, s.look)
+    w.put_f32_le(s.exposure)
+    w.put_f32_le(s.gamma)
+    w.put_bool(s.use_whitebalance)
+    w.put_f32_le(s.whitebalance_temp)
+    w.put_f32_le(s.whitebalance_tint)
+    w.put_bool(s.use_curve_mapping)
+}
+
+priv fn dio_r_color_settings(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<SceneColorSettings, str> {
+    let display_device: str = dio_r_str(mut c, data)?
+    let view_transform: str = dio_r_str(mut c, data)?
+    let look: str = dio_r_str(mut c, data)?
+    let exposure: f32 = c.read_f32_le(data)?
+    let gamma: f32 = c.read_f32_le(data)?
+    let use_whitebalance: bool = c.read_bool_v(data)?
+    let whitebalance_temp: f32 = c.read_f32_le(data)?
+    let whitebalance_tint: f32 = c.read_f32_le(data)?
+    let use_curve_mapping: bool = c.read_bool_v(data)?
+    .Ok(SceneColorSettings {
+        display_device: display_device,
+        view_transform: view_transform,
+        look: look,
+        exposure: exposure,
+        gamma: gamma,
+        use_whitebalance: use_whitebalance,
+        whitebalance_temp: whitebalance_temp,
+        whitebalance_tint: whitebalance_tint,
+        use_curve_mapping: use_curve_mapping
+    })
+}
+
+priv fn dio_w_render_settings(mut w: ba_commands.jv.BinWriter, r: RenderSettings) {
+    dio_w_str(mut w, r.engine)
+    w.put_i32_le(r.resolution_x)
+    w.put_i32_le(r.resolution_y)
+    w.put_i32_le(r.resolution_percentage)
+    w.put_f32_le(r.pixel_aspect_x)
+    w.put_f32_le(r.pixel_aspect_y)
+    w.put_i32_le(r.fps)
+    w.put_f32_le(r.fps_base)
+    w.put_i32_le(r.frame_map_old)
+    w.put_i32_le(r.frame_map_new)
+    dio_w_str(mut w, r.file_format)
+    dio_w_str(mut w, r.color_mode)
+    dio_w_str(mut w, r.color_depth)
+    w.put_i32_le(r.compression)
+    w.put_i32_le(r.quality)
+    dio_w_str(mut w, r.exr_codec)
+    dio_w_str(mut w, r.filepath)
+    w.put_bool(r.film_transparent)
+    w.put_bool(r.use_border)
+    w.put_bool(r.use_crop_to_border)
+    w.put_f32_le(r.border_min_x)
+    w.put_f32_le(r.border_max_x)
+    w.put_f32_le(r.border_min_y)
+    w.put_f32_le(r.border_max_y)
+    w.put_bool(r.use_multiview)
+    w.put_bool(r.use_motion_blur)
+    w.put_f32_le(r.motion_blur_shutter)
+    w.put_bool(r.use_simplify)
+    w.put_i32_le(r.simplify_subdivision)
+    w.put_i32_le(r.simplify_subdivision_render)
+    w.put_bool(r.use_compositing)
+    w.put_bool(r.use_sequencer)
+    w.put_bool(r.use_stamp)
+    dio_w_str(mut w, r.threads_mode)
+    w.put_i32_le(r.threads)
+    w.put_f32_le(r.dither_intensity)
+    w.put_i32_le(r.eevee_samples)
+    w.put_i32_le(r.eevee_viewport_samples)
+    w.put_i32_le(r.cycles_samples)
+    dio_w_str(mut w, r.cycles_device)
+    w.put_bool(r.cycles_use_denoising)
+    dio_w_str(mut w, r.cycles_denoiser)
+    dio_w_str(mut w, r.cycles_denoising_input_passes)
+    w.put_bool(r.cycles_denoising_use_gpu)
+    w.put_bool(r.cycles_use_adaptive_sampling)
+    w.put_f32_le(r.cycles_adaptive_threshold)
+    w.put_i32_le(r.cycles_max_bounces)
+    w.put_i32_le(r.cycles_diffuse_bounces)
+    w.put_i32_le(r.cycles_glossy_bounces)
+    w.put_i32_le(r.cycles_transmission_bounces)
+    w.put_i32_le(r.cycles_volume_bounces)
+    w.put_i32_le(r.cycles_transparent_max_bounces)
+    w.put_i32_le(r.cycles_tile_size)
+    w.put_bool(r.cycles_use_auto_tile)
+    w.put_i32_le(r.cycles_seed)
+    w.put_bool(r.cycles_use_animated_seed)
+    w.put_f32_le(r.cycles_time_limit)
+    dio_w_map_json(mut w, r.cycles_extra)
+    dio_w_str(mut w, r.workbench_lighting)
+    dio_w_str(mut w, r.workbench_color_type)
+    dio_w_str(mut w, r.workbench_render_aa)
+    dio_w_vec_str(mut w, r.passes)
+}
+
+priv fn dio_r_render_settings(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<RenderSettings, str> {
+    let engine: str = dio_r_str(mut c, data)?
+    let resolution_x: i32 = c.read_i32_le(data)?
+    let resolution_y: i32 = c.read_i32_le(data)?
+    let resolution_percentage: i32 = c.read_i32_le(data)?
+    let pixel_aspect_x: f32 = c.read_f32_le(data)?
+    let pixel_aspect_y: f32 = c.read_f32_le(data)?
+    let fps: i32 = c.read_i32_le(data)?
+    let fps_base: f32 = c.read_f32_le(data)?
+    let frame_map_old: i32 = c.read_i32_le(data)?
+    let frame_map_new: i32 = c.read_i32_le(data)?
+    let file_format: str = dio_r_str(mut c, data)?
+    let color_mode: str = dio_r_str(mut c, data)?
+    let color_depth: str = dio_r_str(mut c, data)?
+    let compression: i32 = c.read_i32_le(data)?
+    let quality: i32 = c.read_i32_le(data)?
+    let exr_codec: str = dio_r_str(mut c, data)?
+    let filepath: str = dio_r_str(mut c, data)?
+    let film_transparent: bool = c.read_bool_v(data)?
+    let use_border: bool = c.read_bool_v(data)?
+    let use_crop_to_border: bool = c.read_bool_v(data)?
+    let border_min_x: f32 = c.read_f32_le(data)?
+    let border_max_x: f32 = c.read_f32_le(data)?
+    let border_min_y: f32 = c.read_f32_le(data)?
+    let border_max_y: f32 = c.read_f32_le(data)?
+    let use_multiview: bool = c.read_bool_v(data)?
+    let use_motion_blur: bool = c.read_bool_v(data)?
+    let motion_blur_shutter: f32 = c.read_f32_le(data)?
+    let use_simplify: bool = c.read_bool_v(data)?
+    let simplify_subdivision: i32 = c.read_i32_le(data)?
+    let simplify_subdivision_render: i32 = c.read_i32_le(data)?
+    let use_compositing: bool = c.read_bool_v(data)?
+    let use_sequencer: bool = c.read_bool_v(data)?
+    let use_stamp: bool = c.read_bool_v(data)?
+    let threads_mode: str = dio_r_str(mut c, data)?
+    let threads: i32 = c.read_i32_le(data)?
+    let dither_intensity: f32 = c.read_f32_le(data)?
+    let eevee_samples: i32 = c.read_i32_le(data)?
+    let eevee_viewport_samples: i32 = c.read_i32_le(data)?
+    let cycles_samples: i32 = c.read_i32_le(data)?
+    let cycles_device: str = dio_r_str(mut c, data)?
+    let cycles_use_denoising: bool = c.read_bool_v(data)?
+    let cycles_denoiser: str = dio_r_str(mut c, data)?
+    let cycles_denoising_input_passes: str = dio_r_str(mut c, data)?
+    let cycles_denoising_use_gpu: bool = c.read_bool_v(data)?
+    let cycles_use_adaptive_sampling: bool = c.read_bool_v(data)?
+    let cycles_adaptive_threshold: f32 = c.read_f32_le(data)?
+    let cycles_max_bounces: i32 = c.read_i32_le(data)?
+    let cycles_diffuse_bounces: i32 = c.read_i32_le(data)?
+    let cycles_glossy_bounces: i32 = c.read_i32_le(data)?
+    let cycles_transmission_bounces: i32 = c.read_i32_le(data)?
+    let cycles_volume_bounces: i32 = c.read_i32_le(data)?
+    let cycles_transparent_max_bounces: i32 = c.read_i32_le(data)?
+    let cycles_tile_size: i32 = c.read_i32_le(data)?
+    let cycles_use_auto_tile: bool = c.read_bool_v(data)?
+    let cycles_seed: i32 = c.read_i32_le(data)?
+    let cycles_use_animated_seed: bool = c.read_bool_v(data)?
+    let cycles_time_limit: f32 = c.read_f32_le(data)?
+    let cycles_extra: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let workbench_lighting: str = dio_r_str(mut c, data)?
+    let workbench_color_type: str = dio_r_str(mut c, data)?
+    let workbench_render_aa: str = dio_r_str(mut c, data)?
+    let passes: Vec<str> = dio_r_vec_str(mut c, data)?
+    .Ok(RenderSettings {
+        engine: engine,
+        resolution_x: resolution_x,
+        resolution_y: resolution_y,
+        resolution_percentage: resolution_percentage,
+        pixel_aspect_x: pixel_aspect_x,
+        pixel_aspect_y: pixel_aspect_y,
+        fps: fps,
+        fps_base: fps_base,
+        frame_map_old: frame_map_old,
+        frame_map_new: frame_map_new,
+        file_format: file_format,
+        color_mode: color_mode,
+        color_depth: color_depth,
+        compression: compression,
+        quality: quality,
+        exr_codec: exr_codec,
+        filepath: filepath,
+        film_transparent: film_transparent,
+        use_border: use_border,
+        use_crop_to_border: use_crop_to_border,
+        border_min_x: border_min_x,
+        border_max_x: border_max_x,
+        border_min_y: border_min_y,
+        border_max_y: border_max_y,
+        use_multiview: use_multiview,
+        use_motion_blur: use_motion_blur,
+        motion_blur_shutter: motion_blur_shutter,
+        use_simplify: use_simplify,
+        simplify_subdivision: simplify_subdivision,
+        simplify_subdivision_render: simplify_subdivision_render,
+        use_compositing: use_compositing,
+        use_sequencer: use_sequencer,
+        use_stamp: use_stamp,
+        threads_mode: threads_mode,
+        threads: threads,
+        dither_intensity: dither_intensity,
+        eevee_samples: eevee_samples,
+        eevee_viewport_samples: eevee_viewport_samples,
+        cycles_samples: cycles_samples,
+        cycles_device: cycles_device,
+        cycles_use_denoising: cycles_use_denoising,
+        cycles_denoiser: cycles_denoiser,
+        cycles_denoising_input_passes: cycles_denoising_input_passes,
+        cycles_denoising_use_gpu: cycles_denoising_use_gpu,
+        cycles_use_adaptive_sampling: cycles_use_adaptive_sampling,
+        cycles_adaptive_threshold: cycles_adaptive_threshold,
+        cycles_max_bounces: cycles_max_bounces,
+        cycles_diffuse_bounces: cycles_diffuse_bounces,
+        cycles_glossy_bounces: cycles_glossy_bounces,
+        cycles_transmission_bounces: cycles_transmission_bounces,
+        cycles_volume_bounces: cycles_volume_bounces,
+        cycles_transparent_max_bounces: cycles_transparent_max_bounces,
+        cycles_tile_size: cycles_tile_size,
+        cycles_use_auto_tile: cycles_use_auto_tile,
+        cycles_seed: cycles_seed,
+        cycles_use_animated_seed: cycles_use_animated_seed,
+        cycles_time_limit: cycles_time_limit,
+        cycles_extra: cycles_extra,
+        workbench_lighting: workbench_lighting,
+        workbench_color_type: workbench_color_type,
+        workbench_render_aa: workbench_render_aa,
+        passes: passes
+    })
+}
+
+priv fn dio_w_time_marker(mut w: ba_commands.jv.BinWriter, m: TimeMarkerData) {
+    dio_w_str(mut w, m.name)
+    w.put_i32_le(m.frame)
+    dio_w_opt_str(mut w, m.camera)
+    w.put_bool(m.select)
+}
+
+priv fn dio_r_time_marker(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<TimeMarkerData, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let frame: i32 = c.read_i32_le(data)?
+    let camera: Option<str> = dio_r_opt_str(mut c, data)?
+    let select: bool = c.read_bool_v(data)?
+    .Ok(TimeMarkerData { name: name, frame: frame, camera: camera, select: select })
+}
+
+priv fn dio_w_vec_time_marker(mut w: ba_commands.jv.BinWriter, xs: Vec<TimeMarkerData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_time_marker(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_time_marker(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<TimeMarkerData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated time marker list")
+    }
+    let out = Vec.new<TimeMarkerData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_time_marker(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_scene(mut w: ba_commands.jv.BinWriter, s: SceneData) {
+    w.put_u64_le(s.id)
+    dio_w_str(mut w, s.name)
+    w.put_i32_le(s.frame_current)
+    w.put_f32_le(s.frame_subframe)
+    w.put_i32_le(s.frame_start)
+    w.put_i32_le(s.frame_end)
+    w.put_i32_le(s.frame_step)
+    dio_w_opt_str(mut w, s.camera)
+    dio_w_opt_str(mut w, s.world)
+    dio_w_str(mut w, s.master_collection)
+    dio_w_f32_3(mut w, s.gravity)
+    w.put_bool(s.use_gravity)
+    w.put_f32_le(s.unit_scale)
+    dio_w_str(mut w, s.unit_system)
+    dio_w_render_settings(mut w, s.render)
+    dio_w_color_settings(mut w, s.color)
+    w.put_bool(s.use_nodes)
+    dio_w_opt_node_tree(mut w, s.compositor_tree)
+    dio_w_vec_time_marker(mut w, s.markers)
+    w.put_bool(s.rigidbody_world_enabled)
+    w.put_i32_le(s.rigidbody_substeps)
+    w.put_i32_le(s.rigidbody_solver_iters)
+    dio_w_opt_str(mut w, s.rigidbody_collection)
+    w.put_i32_le(s.rigidbody_point_cache_start)
+    w.put_i32_le(s.rigidbody_point_cache_end)
+    dio_w_opt_bound_action(mut w, s.action)
+    dio_w_map_json(mut w, s.idprops)
+    dio_w_map_bytes(mut w, s.idprop_bytes)
+    dio_w_map_json(mut w, s.props)
+}
+
+priv fn dio_r_scene(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<SceneData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let frame_current: i32 = c.read_i32_le(data)?
+    let frame_subframe: f32 = c.read_f32_le(data)?
+    let frame_start: i32 = c.read_i32_le(data)?
+    let frame_end: i32 = c.read_i32_le(data)?
+    let frame_step: i32 = c.read_i32_le(data)?
+    let camera: Option<str> = dio_r_opt_str(mut c, data)?
+    let world: Option<str> = dio_r_opt_str(mut c, data)?
+    let master_collection: str = dio_r_str(mut c, data)?
+    let gravity: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let use_gravity: bool = c.read_bool_v(data)?
+    let unit_scale: f32 = c.read_f32_le(data)?
+    let unit_system: str = dio_r_str(mut c, data)?
+    let render: RenderSettings = dio_r_render_settings(mut c, data)?
+    let color: SceneColorSettings = dio_r_color_settings(mut c, data)?
+    let use_nodes: bool = c.read_bool_v(data)?
+    let compositor_tree: Option<NodeTreeData> = dio_r_opt_node_tree(mut c, data)?
+    let markers: Vec<TimeMarkerData> = dio_r_vec_time_marker(mut c, data)?
+    let rigidbody_world_enabled: bool = c.read_bool_v(data)?
+    let rigidbody_substeps: i32 = c.read_i32_le(data)?
+    let rigidbody_solver_iters: i32 = c.read_i32_le(data)?
+    let rigidbody_collection: Option<str> = dio_r_opt_str(mut c, data)?
+    let rigidbody_point_cache_start: i32 = c.read_i32_le(data)?
+    let rigidbody_point_cache_end: i32 = c.read_i32_le(data)?
+    let action: Option<BoundAction> = dio_r_opt_bound_action(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let idprop_bytes: std.BTreeMap<str, Vec<u8>> = dio_r_map_bytes(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(SceneData {
+        id: id,
+        name: name,
+        frame_current: frame_current,
+        frame_subframe: frame_subframe,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        frame_step: frame_step,
+        camera: camera,
+        world: world,
+        master_collection: master_collection,
+        gravity: gravity,
+        use_gravity: use_gravity,
+        unit_scale: unit_scale,
+        unit_system: unit_system,
+        render: render,
+        color: color,
+        use_nodes: use_nodes,
+        compositor_tree: compositor_tree,
+        markers: markers,
+        rigidbody_world_enabled: rigidbody_world_enabled,
+        rigidbody_substeps: rigidbody_substeps,
+        rigidbody_solver_iters: rigidbody_solver_iters,
+        rigidbody_collection: rigidbody_collection,
+        rigidbody_point_cache_start: rigidbody_point_cache_start,
+        rigidbody_point_cache_end: rigidbody_point_cache_end,
+        action: action,
+        idprops: idprops,
+        idprop_bytes: idprop_bytes,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_scene(mut w: ba_commands.jv.BinWriter, xs: Vec<SceneData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_scene(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_scene(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<SceneData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated scene list")
+    }
+    let out = Vec.new<SceneData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_scene(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+// ---------------------------------------------------------------------------
+// Armatures, animation, drivers, modifiers, objects
+// ---------------------------------------------------------------------------
+
+priv fn dio_w_bone(mut w: ba_commands.jv.BinWriter, b: BoneData) {
+    dio_w_str(mut w, b.name)
+    dio_w_opt_str(mut w, b.parent)
+    dio_w_f32_3(mut w, b.head)
+    dio_w_f32_3(mut w, b.tail)
+    w.put_f32_le(b.roll)
+    w.put_f32_le(b.head_radius)
+    w.put_f32_le(b.tail_radius)
+    w.put_bool(b.use_connect)
+    w.put_bool(b.use_deform)
+    w.put_bool(b.hide)
+    dio_w_f32_16(mut w, b.matrix_local)
+    w.put_f32_le(b.length)
+    dio_w_map_json(mut w, b.props)
+}
+
+priv fn dio_r_bone(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<BoneData, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let parent: Option<str> = dio_r_opt_str(mut c, data)?
+    let head: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let tail: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let roll: f32 = c.read_f32_le(data)?
+    let head_radius: f32 = c.read_f32_le(data)?
+    let tail_radius: f32 = c.read_f32_le(data)?
+    let use_connect: bool = c.read_bool_v(data)?
+    let use_deform: bool = c.read_bool_v(data)?
+    let hide: bool = c.read_bool_v(data)?
+    let matrix_local: [f32; 16] = dio_r_f32_16(mut c, data)?
+    let length: f32 = c.read_f32_le(data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(BoneData {
+        name: name,
+        parent: parent,
+        head: head,
+        tail: tail,
+        roll: roll,
+        head_radius: head_radius,
+        tail_radius: tail_radius,
+        use_connect: use_connect,
+        use_deform: use_deform,
+        hide: hide,
+        matrix_local: matrix_local,
+        length: length,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_bone(mut w: ba_commands.jv.BinWriter, xs: Vec<BoneData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_bone(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_bone(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<BoneData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated bone list")
+    }
+    let out = Vec.new<BoneData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_bone(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_constraint(mut w: ba_commands.jv.BinWriter, con: ConstraintData) {
+    w.put_u64_le(con.id)
+    dio_w_str(mut w, con.name)
+    dio_w_str(mut w, con.kind)
+    w.put_bool(con.mute)
+    w.put_f32_le(con.influence)
+    dio_w_opt_str(mut w, con.target)
+    dio_w_str(mut w, con.subtarget)
+    dio_w_str(mut w, con.owner_space)
+    dio_w_str(mut w, con.target_space)
+    dio_w_map_json(mut w, con.props)
+}
+
+priv fn dio_r_constraint(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ConstraintData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let kind: str = dio_r_str(mut c, data)?
+    let mute: bool = c.read_bool_v(data)?
+    let influence: f32 = c.read_f32_le(data)?
+    let target: Option<str> = dio_r_opt_str(mut c, data)?
+    let subtarget: str = dio_r_str(mut c, data)?
+    let owner_space: str = dio_r_str(mut c, data)?
+    let target_space: str = dio_r_str(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(ConstraintData {
+        id: id,
+        name: name,
+        kind: kind,
+        mute: mute,
+        influence: influence,
+        target: target,
+        subtarget: subtarget,
+        owner_space: owner_space,
+        target_space: target_space,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_constraint(mut w: ba_commands.jv.BinWriter, xs: Vec<ConstraintData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_constraint(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_constraint(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ConstraintData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated constraint list")
+    }
+    let out = Vec.new<ConstraintData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_constraint(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_pose_bone(mut w: ba_commands.jv.BinWriter, p: PoseBoneData) {
+    dio_w_str(mut w, p.name)
+    dio_w_f32_3(mut w, p.location)
+    dio_w_str(mut w, p.rotation_mode)
+    dio_w_f32_3(mut w, p.rotation_euler)
+    dio_w_f32_4(mut w, p.rotation_quaternion)
+    dio_w_f32_4(mut w, p.rotation_axis_angle)
+    dio_w_f32_3(mut w, p.scale)
+    dio_w_f32_16(mut w, p.matrix)
+    dio_w_f32_16(mut w, p.matrix_basis)
+    dio_w_vec_constraint(mut w, p.constraints)
+    dio_w_map_json(mut w, p.idprops)
+    dio_w_map_json(mut w, p.props)
+}
+
+priv fn dio_r_pose_bone(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<PoseBoneData, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let location: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let rotation_mode: str = dio_r_str(mut c, data)?
+    let rotation_euler: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let rotation_quaternion: [f32; 4] = dio_r_f32_4(mut c, data)?
+    let rotation_axis_angle: [f32; 4] = dio_r_f32_4(mut c, data)?
+    let scale: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let matrix: [f32; 16] = dio_r_f32_16(mut c, data)?
+    let matrix_basis: [f32; 16] = dio_r_f32_16(mut c, data)?
+    let constraints: Vec<ConstraintData> = dio_r_vec_constraint(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(PoseBoneData {
+        name: name,
+        location: location,
+        rotation_mode: rotation_mode,
+        rotation_euler: rotation_euler,
+        rotation_quaternion: rotation_quaternion,
+        rotation_axis_angle: rotation_axis_angle,
+        scale: scale,
+        matrix: matrix,
+        matrix_basis: matrix_basis,
+        constraints: constraints,
+        idprops: idprops,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_pose_bone(mut w: ba_commands.jv.BinWriter, xs: Vec<PoseBoneData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_pose_bone(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_pose_bone(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<PoseBoneData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated pose bone list")
+    }
+    let out = Vec.new<PoseBoneData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_pose_bone(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_armature(mut w: ba_commands.jv.BinWriter, a: ArmatureData) {
+    w.put_u64_le(a.id)
+    dio_w_str(mut w, a.name)
+    dio_w_vec_bone(mut w, a.bones)
+    dio_w_str(mut w, a.pose_position)
+    w.put_bool(a.use_fake_user)
+    dio_w_opt_str(mut w, a.library)
+    dio_w_map_json(mut w, a.idprops)
+    dio_w_map_json(mut w, a.props)
+}
+
+priv fn dio_r_armature(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ArmatureData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let bones: Vec<BoneData> = dio_r_vec_bone(mut c, data)?
+    let pose_position: str = dio_r_str(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(ArmatureData {
+        id: id,
+        name: name,
+        bones: bones,
+        pose_position: pose_position,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_armature(mut w: ba_commands.jv.BinWriter, xs: Vec<ArmatureData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_armature(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_armature(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ArmatureData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated armature list")
+    }
+    let out = Vec.new<ArmatureData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_armature(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_keyframe(mut w: ba_commands.jv.BinWriter, k: KeyframeData) {
+    w.put_f32_le(k.frame)
+    w.put_f32_le(k.value)
+    dio_w_str(mut w, k.interpolation)
+    dio_w_f32_2(mut w, k.handle_left)
+    dio_w_f32_2(mut w, k.handle_right)
+    dio_w_str(mut w, k.handle_left_type)
+    dio_w_str(mut w, k.handle_right_type)
+    dio_w_str(mut w, k.easing)
+}
+
+priv fn dio_r_keyframe(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<KeyframeData, str> {
+    let frame: f32 = c.read_f32_le(data)?
+    let value: f32 = c.read_f32_le(data)?
+    let interpolation: str = dio_r_str(mut c, data)?
+    let handle_left: [f32; 2] = dio_r_f32_2(mut c, data)?
+    let handle_right: [f32; 2] = dio_r_f32_2(mut c, data)?
+    let handle_left_type: str = dio_r_str(mut c, data)?
+    let handle_right_type: str = dio_r_str(mut c, data)?
+    let easing: str = dio_r_str(mut c, data)?
+    .Ok(KeyframeData {
+        frame: frame,
+        value: value,
+        interpolation: interpolation,
+        handle_left: handle_left,
+        handle_right: handle_right,
+        handle_left_type: handle_left_type,
+        handle_right_type: handle_right_type,
+        easing: easing
+    })
+}
+
+priv fn dio_w_vec_keyframe(mut w: ba_commands.jv.BinWriter, xs: Vec<KeyframeData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_keyframe(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_keyframe(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<KeyframeData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated keyframe list")
+    }
+    let out = Vec.new<KeyframeData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_keyframe(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_fcurve(mut w: ba_commands.jv.BinWriter, fc: FCurveData) {
+    w.put_u64_le(fc.id)
+    dio_w_str(mut w, fc.data_path)
+    w.put_i32_le(fc.array_index)
+    dio_w_str(mut w, fc.group)
+    w.put_i32_le(fc.slot)
+    w.put_bool(fc.mute)
+    dio_w_str(mut w, fc.extrapolation)
+    dio_w_vec_keyframe(mut w, fc.keyframes)
+}
+
+priv fn dio_r_fcurve(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<FCurveData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let data_path: str = dio_r_str(mut c, data)?
+    let array_index: i32 = c.read_i32_le(data)?
+    let group: str = dio_r_str(mut c, data)?
+    let slot: i32 = c.read_i32_le(data)?
+    let mute: bool = c.read_bool_v(data)?
+    let extrapolation: str = dio_r_str(mut c, data)?
+    let keyframes: Vec<KeyframeData> = dio_r_vec_keyframe(mut c, data)?
+    .Ok(FCurveData {
+        id: id,
+        data_path: data_path,
+        array_index: array_index,
+        group: group,
+        slot: slot,
+        mute: mute,
+        extrapolation: extrapolation,
+        keyframes: keyframes
+    })
+}
+
+priv fn dio_w_vec_fcurve(mut w: ba_commands.jv.BinWriter, xs: Vec<FCurveData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_fcurve(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_fcurve(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<FCurveData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated fcurve list")
+    }
+    let out = Vec.new<FCurveData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_fcurve(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_driver_var(mut w: ba_commands.jv.BinWriter, v: DriverVar) {
+    dio_w_str(mut w, v.name)
+    dio_w_str(mut w, v.var_type)
+    dio_w_str(mut w, v.target_id)
+    dio_w_str(mut w, v.target_kind)
+    dio_w_str(mut w, v.data_path)
+    dio_w_str(mut w, v.bone_target)
+    dio_w_str(mut w, v.transform_type)
+    dio_w_str(mut w, v.transform_space)
+}
+
+priv fn dio_r_driver_var(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<DriverVar, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let var_type: str = dio_r_str(mut c, data)?
+    let target_id: str = dio_r_str(mut c, data)?
+    let target_kind: str = dio_r_str(mut c, data)?
+    let data_path: str = dio_r_str(mut c, data)?
+    let bone_target: str = dio_r_str(mut c, data)?
+    let transform_type: str = dio_r_str(mut c, data)?
+    let transform_space: str = dio_r_str(mut c, data)?
+    .Ok(DriverVar {
+        name: name,
+        var_type: var_type,
+        target_id: target_id,
+        target_kind: target_kind,
+        data_path: data_path,
+        bone_target: bone_target,
+        transform_type: transform_type,
+        transform_space: transform_space
+    })
+}
+
+priv fn dio_w_vec_driver_var(mut w: ba_commands.jv.BinWriter, xs: Vec<DriverVar>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_driver_var(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_driver_var(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<DriverVar>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated driver variable list")
+    }
+    let out = Vec.new<DriverVar>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_driver_var(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_driver(mut w: ba_commands.jv.BinWriter, d: DriverData) {
+    w.put_u64_le(d.id)
+    w.put_u64_le(d.owner_id)
+    dio_w_str(mut w, d.owner_name)
+    dio_w_str(mut w, d.owner_kind)
+    dio_w_str(mut w, d.data_path)
+    w.put_i32_le(d.array_index)
+    dio_w_str(mut w, d.driver_type)
+    dio_w_str(mut w, d.expression)
+    w.put_bool(d.use_self)
+    w.put_bool(d.is_valid)
+    w.put_bool(d.mute)
+    dio_w_vec_driver_var(mut w, d.variables)
+}
+
+priv fn dio_r_driver(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<DriverData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let owner_id: u64 = c.read_u64_le(data)?
+    let owner_name: str = dio_r_str(mut c, data)?
+    let owner_kind: str = dio_r_str(mut c, data)?
+    let data_path: str = dio_r_str(mut c, data)?
+    let array_index: i32 = c.read_i32_le(data)?
+    let driver_type: str = dio_r_str(mut c, data)?
+    let expression: str = dio_r_str(mut c, data)?
+    let use_self: bool = c.read_bool_v(data)?
+    let is_valid: bool = c.read_bool_v(data)?
+    let mute: bool = c.read_bool_v(data)?
+    let variables: Vec<DriverVar> = dio_r_vec_driver_var(mut c, data)?
+    .Ok(DriverData {
+        id: id,
+        owner_id: owner_id,
+        owner_name: owner_name,
+        owner_kind: owner_kind,
+        data_path: data_path,
+        array_index: array_index,
+        driver_type: driver_type,
+        expression: expression,
+        use_self: use_self,
+        is_valid: is_valid,
+        mute: mute,
+        variables: variables
+    })
+}
+
+priv fn dio_w_vec_driver(mut w: ba_commands.jv.BinWriter, xs: Vec<DriverData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_driver(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_driver(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<DriverData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated driver list")
+    }
+    let out = Vec.new<DriverData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_driver(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_nla_strip(mut w: ba_commands.jv.BinWriter, s: NlaStripData) {
+    dio_w_str(mut w, s.name)
+    dio_w_str(mut w, s.action)
+    w.put_i32_le(s.slot)
+    w.put_f32_le(s.frame_start)
+    w.put_f32_le(s.frame_end)
+    w.put_f32_le(s.action_frame_start)
+    w.put_f32_le(s.action_frame_end)
+    w.put_f32_le(s.scale)
+    w.put_f32_le(s.repeat)
+    w.put_bool(s.mute)
+    dio_w_str(mut w, s.blend_type)
+    w.put_f32_le(s.influence)
+}
+
+priv fn dio_r_nla_strip(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<NlaStripData, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let action: str = dio_r_str(mut c, data)?
+    let slot: i32 = c.read_i32_le(data)?
+    let frame_start: f32 = c.read_f32_le(data)?
+    let frame_end: f32 = c.read_f32_le(data)?
+    let action_frame_start: f32 = c.read_f32_le(data)?
+    let action_frame_end: f32 = c.read_f32_le(data)?
+    let scale: f32 = c.read_f32_le(data)?
+    let repeat: f32 = c.read_f32_le(data)?
+    let mute: bool = c.read_bool_v(data)?
+    let blend_type: str = dio_r_str(mut c, data)?
+    let influence: f32 = c.read_f32_le(data)?
+    .Ok(NlaStripData {
+        name: name,
+        action: action,
+        slot: slot,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        action_frame_start: action_frame_start,
+        action_frame_end: action_frame_end,
+        scale: scale,
+        repeat: repeat,
+        mute: mute,
+        blend_type: blend_type,
+        influence: influence
+    })
+}
+
+priv fn dio_w_vec_nla_strip(mut w: ba_commands.jv.BinWriter, xs: Vec<NlaStripData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_nla_strip(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_nla_strip(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<NlaStripData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated nla strip list")
+    }
+    let out = Vec.new<NlaStripData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_nla_strip(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_nla_track(mut w: ba_commands.jv.BinWriter, t: NlaTrackData) {
+    dio_w_str(mut w, t.name)
+    w.put_bool(t.mute)
+    w.put_bool(t.is_solo)
+    dio_w_vec_nla_strip(mut w, t.strips)
+}
+
+priv fn dio_r_nla_track(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<NlaTrackData, str> {
+    let name: str = dio_r_str(mut c, data)?
+    let mute: bool = c.read_bool_v(data)?
+    let is_solo: bool = c.read_bool_v(data)?
+    let strips: Vec<NlaStripData> = dio_r_vec_nla_strip(mut c, data)?
+    .Ok(NlaTrackData { name: name, mute: mute, is_solo: is_solo, strips: strips })
+}
+
+priv fn dio_w_vec_nla_track(mut w: ba_commands.jv.BinWriter, xs: Vec<NlaTrackData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_nla_track(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_nla_track(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<NlaTrackData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated nla track list")
+    }
+    let out = Vec.new<NlaTrackData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_nla_track(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_action_slot(mut w: ba_commands.jv.BinWriter, s: ActionSlotData) {
+    w.put_i32_le(s.handle)
+    dio_w_str(mut w, s.name)
+    dio_w_str(mut w, s.target_id_type)
+}
+
+priv fn dio_r_action_slot(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ActionSlotData, str> {
+    let handle: i32 = c.read_i32_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let target_id_type: str = dio_r_str(mut c, data)?
+    .Ok(ActionSlotData { handle: handle, name: name, target_id_type: target_id_type })
+}
+
+priv fn dio_w_vec_action_slot(mut w: ba_commands.jv.BinWriter, xs: Vec<ActionSlotData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_action_slot(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_action_slot(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ActionSlotData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated action slot list")
+    }
+    let out = Vec.new<ActionSlotData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_action_slot(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_action(mut w: ba_commands.jv.BinWriter, a: ActionData) {
+    w.put_u64_le(a.id)
+    dio_w_str(mut w, a.name)
+    dio_w_vec_action_slot(mut w, a.slots)
+    dio_w_vec_fcurve(mut w, a.fcurves)
+    w.put_f32_le(a.frame_start)
+    w.put_f32_le(a.frame_end)
+    w.put_bool(a.use_frame_range)
+    w.put_bool(a.use_cyclic)
+    w.put_bool(a.use_fake_user)
+    dio_w_opt_str(mut w, a.library)
+    dio_w_map_json(mut w, a.idprops)
+}
+
+priv fn dio_r_action(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ActionData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let slots: Vec<ActionSlotData> = dio_r_vec_action_slot(mut c, data)?
+    let fcurves: Vec<FCurveData> = dio_r_vec_fcurve(mut c, data)?
+    let frame_start: f32 = c.read_f32_le(data)?
+    let frame_end: f32 = c.read_f32_le(data)?
+    let use_frame_range: bool = c.read_bool_v(data)?
+    let use_cyclic: bool = c.read_bool_v(data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(ActionData {
+        id: id,
+        name: name,
+        slots: slots,
+        fcurves: fcurves,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        use_frame_range: use_frame_range,
+        use_cyclic: use_cyclic,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops
+    })
+}
+
+priv fn dio_w_vec_action(mut w: ba_commands.jv.BinWriter, xs: Vec<ActionData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_action(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_action(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ActionData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated action list")
+    }
+    let out = Vec.new<ActionData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_action(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_modifier(mut w: ba_commands.jv.BinWriter, m: ModifierData) {
+    w.put_u64_le(m.id)
+    dio_w_str(mut w, m.name)
+    dio_w_str(mut w, m.kind)
+    w.put_bool(m.show_viewport)
+    w.put_bool(m.show_render)
+    w.put_bool(m.show_in_editmode)
+    dio_w_opt_str(mut w, m.object)
+    dio_w_str(mut w, m.vertex_group)
+    dio_w_map_json(mut w, m.props)
+    dio_w_map_json(mut w, m.idprops)
+}
+
+priv fn dio_r_modifier(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ModifierData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let kind: str = dio_r_str(mut c, data)?
+    let show_viewport: bool = c.read_bool_v(data)?
+    let show_render: bool = c.read_bool_v(data)?
+    let show_in_editmode: bool = c.read_bool_v(data)?
+    let object: Option<str> = dio_r_opt_str(mut c, data)?
+    let vertex_group: str = dio_r_str(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(ModifierData {
+        id: id,
+        name: name,
+        kind: kind,
+        show_viewport: show_viewport,
+        show_render: show_render,
+        show_in_editmode: show_in_editmode,
+        object: object,
+        vertex_group: vertex_group,
+        props: props,
+        idprops: idprops
+    })
+}
+
+priv fn dio_w_vec_modifier(mut w: ba_commands.jv.BinWriter, xs: Vec<ModifierData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_modifier(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_modifier(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ModifierData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated modifier list")
+    }
+    let out = Vec.new<ModifierData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_modifier(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_rigid_body(mut w: ba_commands.jv.BinWriter, r: RigidBodyData) {
+    w.put_bool(r.enabled)
+    dio_w_str(mut w, r.body_type)
+    dio_w_str(mut w, r.collision_shape)
+    w.put_f32_le(r.mass)
+    w.put_f32_le(r.friction)
+    w.put_f32_le(r.restitution)
+    w.put_f32_le(r.linear_damping)
+    w.put_f32_le(r.angular_damping)
+    w.put_bool(r.kinematic)
+    w.put_f32_le(r.collision_margin)
+    w.put_bool(r.use_margin)
+    w.put_u32_le(r.collision_collections)
+    dio_w_str(mut w, r.mesh_source)
+    w.put_bool(r.use_deactivation)
+}
+
+priv fn dio_r_rigid_body(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<RigidBodyData, str> {
+    let enabled: bool = c.read_bool_v(data)?
+    let body_type: str = dio_r_str(mut c, data)?
+    let collision_shape: str = dio_r_str(mut c, data)?
+    let mass: f32 = c.read_f32_le(data)?
+    let friction: f32 = c.read_f32_le(data)?
+    let restitution: f32 = c.read_f32_le(data)?
+    let linear_damping: f32 = c.read_f32_le(data)?
+    let angular_damping: f32 = c.read_f32_le(data)?
+    let kinematic: bool = c.read_bool_v(data)?
+    let collision_margin: f32 = c.read_f32_le(data)?
+    let use_margin: bool = c.read_bool_v(data)?
+    let collision_collections: u32 = c.read_u32_le(data)?
+    let mesh_source: str = dio_r_str(mut c, data)?
+    let use_deactivation: bool = c.read_bool_v(data)?
+    .Ok(RigidBodyData {
+        enabled: enabled,
+        body_type: body_type,
+        collision_shape: collision_shape,
+        mass: mass,
+        friction: friction,
+        restitution: restitution,
+        linear_damping: linear_damping,
+        angular_damping: angular_damping,
+        kinematic: kinematic,
+        collision_margin: collision_margin,
+        use_margin: use_margin,
+        collision_collections: collision_collections,
+        mesh_source: mesh_source,
+        use_deactivation: use_deactivation
+    })
+}
+
+priv fn dio_w_opt_rigid_body(mut w: ba_commands.jv.BinWriter, o: Option<RigidBodyData>) {
+    match o {
+        .None => w.put_u8(0u8),
+        .Some(v) => {
+            w.put_u8(1u8)
+            dio_w_rigid_body(mut w, v)
+        }
+    }
+}
+
+priv fn dio_r_opt_rigid_body(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Option<RigidBodyData>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<RigidBodyData> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let v: RigidBodyData = dio_r_rigid_body(mut c, data)?
+        let out: Option<RigidBodyData> = .Some(v)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+priv fn dio_w_opt_f32_16(mut w: ba_commands.jv.BinWriter, o: Option<[f32; 16]>) {
+    match o {
+        .None => w.put_u8(0u8),
+        .Some(v) => {
+            w.put_u8(1u8)
+            dio_w_f32_16(mut w, v)
+        }
+    }
+}
+
+priv fn dio_r_opt_f32_16(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Option<[f32; 16]>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<[f32; 16]> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let v: [f32; 16] = dio_r_f32_16(mut c, data)?
+        let out: Option<[f32; 16]> = .Some(v)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+priv fn dio_w_kind(mut w: ba_commands.jv.BinWriter, k: Kind) {
+    dio_w_str(mut w, Kind.as_str(k))
+}
+
+priv fn dio_r_kind(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Kind, str> {
+    let s: str = dio_r_str(mut c, data)?
+    let o: Option<Kind> = Kind.from_str(s)
+    match o {
+        .Some(k) => .Ok(k),
+        .None => .Err("invalid kind")
+    }
+}
+
+priv fn dio_w_object(mut w: ba_commands.jv.BinWriter, o: ObjectData) {
+    w.put_u64_le(o.id)
+    dio_w_str(mut w, o.name)
+    dio_w_str(mut w, o.obj_type)
+    w.put_u64_le(o.data_id)
+    dio_w_kind(mut w, o.data_kind)
+    dio_w_opt_str(mut w, o.parent)
+    dio_w_str(mut w, o.parent_type)
+    dio_w_str(mut w, o.parent_bone)
+    dio_w_f32_16(mut w, o.matrix_parent_inverse)
+    dio_w_f32_3(mut w, o.location)
+    dio_w_str(mut w, o.rotation_mode)
+    dio_w_f32_3(mut w, o.rotation_euler)
+    dio_w_f32_4(mut w, o.rotation_quaternion)
+    dio_w_f32_4(mut w, o.rotation_axis_angle)
+    dio_w_f32_3(mut w, o.scale)
+    dio_w_opt_f32_16(mut w, o.matrix_world_override)
+    w.put_bool(o.hide_viewport)
+    w.put_bool(o.hide_render)
+    w.put_bool(o.hide_set)
+    w.put_bool(o.hide_select)
+    w.put_u32_le(o.mode)
+    dio_w_str(mut w, o.instance_type)
+    dio_w_opt_str(mut w, o.instance_collection)
+    w.put_i32_le(o.pass_index)
+    dio_w_f32_4(mut w, o.color)
+    dio_w_vec_str(mut w, o.material_slots)
+    dio_w_vec_vertex_group(mut w, o.vertex_groups)
+    dio_w_vec_modifier(mut w, o.modifiers)
+    dio_w_vec_constraint(mut w, o.constraints)
+    dio_w_vec_pose_bone(mut w, o.pose_bones)
+    dio_w_opt_rigid_body(mut w, o.rigid_body)
+    dio_w_opt_bound_action(mut w, o.action)
+    dio_w_vec_nla_track(mut w, o.nla_tracks)
+    w.put_bool(o.use_fake_user)
+    dio_w_opt_str(mut w, o.library)
+    w.put_bool(o.is_override)
+    dio_w_opt_str(mut w, o.override_ref)
+    dio_w_vec_str(mut w, o.asset_tags)
+    dio_w_str(mut w, o.asset_catalog)
+    dio_w_map_json(mut w, o.idprops)
+    dio_w_map_bytes(mut w, o.idprop_bytes)
+    dio_w_map_json(mut w, o.props)
+}
+
+priv fn dio_r_object(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ObjectData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let obj_type: str = dio_r_str(mut c, data)?
+    let data_id: u64 = c.read_u64_le(data)?
+    let data_kind: Kind = dio_r_kind(mut c, data)?
+    let parent: Option<str> = dio_r_opt_str(mut c, data)?
+    let parent_type: str = dio_r_str(mut c, data)?
+    let parent_bone: str = dio_r_str(mut c, data)?
+    let matrix_parent_inverse: [f32; 16] = dio_r_f32_16(mut c, data)?
+    let location: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let rotation_mode: str = dio_r_str(mut c, data)?
+    let rotation_euler: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let rotation_quaternion: [f32; 4] = dio_r_f32_4(mut c, data)?
+    let rotation_axis_angle: [f32; 4] = dio_r_f32_4(mut c, data)?
+    let scale: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let matrix_world_override: Option<[f32; 16]> = dio_r_opt_f32_16(mut c, data)?
+    let hide_viewport: bool = c.read_bool_v(data)?
+    let hide_render: bool = c.read_bool_v(data)?
+    let hide_set: bool = c.read_bool_v(data)?
+    let hide_select: bool = c.read_bool_v(data)?
+    let mode: u32 = c.read_u32_le(data)?
+    let instance_type: str = dio_r_str(mut c, data)?
+    let instance_collection: Option<str> = dio_r_opt_str(mut c, data)?
+    let pass_index: i32 = c.read_i32_le(data)?
+    let color: [f32; 4] = dio_r_f32_4(mut c, data)?
+    let material_slots: Vec<str> = dio_r_vec_str(mut c, data)?
+    let vertex_groups: Vec<VertexGroup> = dio_r_vec_vertex_group(mut c, data)?
+    let modifiers: Vec<ModifierData> = dio_r_vec_modifier(mut c, data)?
+    let constraints: Vec<ConstraintData> = dio_r_vec_constraint(mut c, data)?
+    let pose_bones: Vec<PoseBoneData> = dio_r_vec_pose_bone(mut c, data)?
+    let rigid_body: Option<RigidBodyData> = dio_r_opt_rigid_body(mut c, data)?
+    let action: Option<BoundAction> = dio_r_opt_bound_action(mut c, data)?
+    let nla_tracks: Vec<NlaTrackData> = dio_r_vec_nla_track(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let is_override: bool = c.read_bool_v(data)?
+    let override_ref: Option<str> = dio_r_opt_str(mut c, data)?
+    let asset_tags: Vec<str> = dio_r_vec_str(mut c, data)?
+    let asset_catalog: str = dio_r_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let idprop_bytes: std.BTreeMap<str, Vec<u8>> = dio_r_map_bytes(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(ObjectData {
+        id: id,
+        name: name,
+        obj_type: obj_type,
+        data_id: data_id,
+        data_kind: data_kind,
+        parent: parent,
+        parent_type: parent_type,
+        parent_bone: parent_bone,
+        matrix_parent_inverse: matrix_parent_inverse,
+        location: location,
+        rotation_mode: rotation_mode,
+        rotation_euler: rotation_euler,
+        rotation_quaternion: rotation_quaternion,
+        rotation_axis_angle: rotation_axis_angle,
+        scale: scale,
+        matrix_world_override: matrix_world_override,
+        hide_viewport: hide_viewport,
+        hide_render: hide_render,
+        hide_set: hide_set,
+        hide_select: hide_select,
+        mode: mode,
+        instance_type: instance_type,
+        instance_collection: instance_collection,
+        pass_index: pass_index,
+        color: color,
+        material_slots: material_slots,
+        vertex_groups: vertex_groups,
+        modifiers: modifiers,
+        constraints: constraints,
+        pose_bones: pose_bones,
+        rigid_body: rigid_body,
+        action: action,
+        nla_tracks: nla_tracks,
+        use_fake_user: use_fake_user,
+        library: library,
+        is_override: is_override,
+        override_ref: override_ref,
+        asset_tags: asset_tags,
+        asset_catalog: asset_catalog,
+        idprops: idprops,
+        idprop_bytes: idprop_bytes,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_object(mut w: ba_commands.jv.BinWriter, xs: Vec<ObjectData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_object(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_object(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ObjectData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated object list")
+    }
+    let out = Vec.new<ObjectData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_object(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+// ---------------------------------------------------------------------------
+// Collections, images, texts, volumes, point clouds, curves, libraries
+// ---------------------------------------------------------------------------
+
+priv fn dio_w_collection(mut w: ba_commands.jv.BinWriter, c: CollectionData) {
+    w.put_u64_le(c.id)
+    dio_w_str(mut w, c.name)
+    dio_w_vec_str(mut w, c.objects)
+    dio_w_vec_str(mut w, c.children)
+    w.put_bool(c.hide_viewport)
+    w.put_bool(c.hide_render)
+    w.put_bool(c.exclude)
+    dio_w_f32_3(mut w, c.instance_offset)
+    dio_w_opt_str(mut w, c.library)
+    w.put_bool(c.is_override)
+    w.put_bool(c.use_fake_user)
+    dio_w_map_json(mut w, c.idprops)
+}
+
+priv fn dio_r_collection(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<CollectionData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let objects: Vec<str> = dio_r_vec_str(mut c, data)?
+    let children: Vec<str> = dio_r_vec_str(mut c, data)?
+    let hide_viewport: bool = c.read_bool_v(data)?
+    let hide_render: bool = c.read_bool_v(data)?
+    let exclude: bool = c.read_bool_v(data)?
+    let instance_offset: [f32; 3] = dio_r_f32_3(mut c, data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let is_override: bool = c.read_bool_v(data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(CollectionData {
+        id: id,
+        name: name,
+        objects: objects,
+        children: children,
+        hide_viewport: hide_viewport,
+        hide_render: hide_render,
+        exclude: exclude,
+        instance_offset: instance_offset,
+        library: library,
+        is_override: is_override,
+        use_fake_user: use_fake_user,
+        idprops: idprops
+    })
+}
+
+priv fn dio_w_vec_collection(mut w: ba_commands.jv.BinWriter, xs: Vec<CollectionData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_collection(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_collection(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<CollectionData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated collection list")
+    }
+    let out = Vec.new<CollectionData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_collection(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_image_pixels(mut w: ba_commands.jv.BinWriter, p: ImagePixels) {
+    w.put_u32_le(p.width)
+    w.put_u32_le(p.height)
+    dio_w_vec_f32(mut w, p.rgba)
+}
+
+priv fn dio_r_image_pixels(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ImagePixels, str> {
+    let width: u32 = c.read_u32_le(data)?
+    let height: u32 = c.read_u32_le(data)?
+    let rgba: Vec<f32> = dio_r_vec_f32(mut c, data)?
+    .Ok(ImagePixels { width: width, height: height, rgba: rgba })
+}
+
+priv fn dio_w_opt_image_pixels(mut w: ba_commands.jv.BinWriter, o: Option<ImagePixels>) {
+    match o {
+        .None => w.put_u8(0u8),
+        .Some(v) => {
+            w.put_u8(1u8)
+            dio_w_image_pixels(mut w, v)
+        }
+    }
+}
+
+priv fn dio_r_opt_image_pixels(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Option<ImagePixels>, str> {
+    let tag: u8 = c.read_u8(data)?
+    if tag == 0u8 {
+        let out: Option<ImagePixels> = .None
+        return .Ok(out)
+    }
+    if tag == 1u8 {
+        let v: ImagePixels = dio_r_image_pixels(mut c, data)?
+        let out: Option<ImagePixels> = .Some(v)
+        return .Ok(out)
+    }
+    .Err("invalid option tag")
+}
+
+priv fn dio_w_image(mut w: ba_commands.jv.BinWriter, im: ImageData) {
+    w.put_u64_le(im.id)
+    dio_w_str(mut w, im.name)
+    dio_w_str(mut w, im.filepath)
+    dio_w_str(mut w, im.source)
+    dio_w_str(mut w, im.file_format)
+    dio_w_str(mut w, im.colorspace)
+    dio_w_str(mut w, im.alpha_mode)
+    w.put_u32_le(im.width)
+    w.put_u32_le(im.height)
+    w.put_bool(im.is_float)
+    w.put_bool(im.packed)
+    dio_w_vec_u8(mut w, im.packed_bytes)
+    dio_w_opt_image_pixels(mut w, im.pixels)
+    w.put_bool(im.dirty)
+    w.put_bool(im.was_unpacked)
+    dio_w_vec_i32(mut w, im.tiles)
+    w.put_bool(im.use_fake_user)
+    dio_w_opt_str(mut w, im.library)
+    dio_w_map_json(mut w, im.idprops)
+    dio_w_map_json(mut w, im.props)
+}
+
+priv fn dio_r_image(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<ImageData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let filepath: str = dio_r_str(mut c, data)?
+    let source: str = dio_r_str(mut c, data)?
+    let file_format: str = dio_r_str(mut c, data)?
+    let colorspace: str = dio_r_str(mut c, data)?
+    let alpha_mode: str = dio_r_str(mut c, data)?
+    let width: u32 = c.read_u32_le(data)?
+    let height: u32 = c.read_u32_le(data)?
+    let is_float: bool = c.read_bool_v(data)?
+    let packed: bool = c.read_bool_v(data)?
+    let packed_bytes: Vec<u8> = dio_r_vec_u8(mut c, data)?
+    let pixels: Option<ImagePixels> = dio_r_opt_image_pixels(mut c, data)?
+    let dirty: bool = c.read_bool_v(data)?
+    let was_unpacked: bool = c.read_bool_v(data)?
+    let tiles: Vec<i32> = dio_r_vec_i32(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(ImageData {
+        id: id,
+        name: name,
+        filepath: filepath,
+        source: source,
+        file_format: file_format,
+        colorspace: colorspace,
+        alpha_mode: alpha_mode,
+        width: width,
+        height: height,
+        is_float: is_float,
+        packed: packed,
+        packed_bytes: packed_bytes,
+        pixels: pixels,
+        dirty: dirty,
+        was_unpacked: was_unpacked,
+        tiles: tiles,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops,
+        props: props
+    })
+}
+
+priv fn dio_w_vec_image(mut w: ba_commands.jv.BinWriter, xs: Vec<ImageData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_image(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_image(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<ImageData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated image list")
+    }
+    let out = Vec.new<ImageData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_image(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_text(mut w: ba_commands.jv.BinWriter, t: TextData) {
+    w.put_u64_le(t.id)
+    dio_w_str(mut w, t.name)
+    dio_w_str(mut w, t.filepath)
+    dio_w_str(mut w, t.content)
+    w.put_bool(t.use_module)
+    dio_w_opt_str(mut w, t.library)
+}
+
+priv fn dio_r_text(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<TextData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let filepath: str = dio_r_str(mut c, data)?
+    let content: str = dio_r_str(mut c, data)?
+    let use_module: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    .Ok(TextData {
+        id: id,
+        name: name,
+        filepath: filepath,
+        content: content,
+        use_module: use_module,
+        library: library
+    })
+}
+
+priv fn dio_w_vec_text(mut w: ba_commands.jv.BinWriter, xs: Vec<TextData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_text(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_text(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<TextData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated text list")
+    }
+    let out = Vec.new<TextData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_text(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_volume(mut w: ba_commands.jv.BinWriter, v: VolumeData) {
+    w.put_u64_le(v.id)
+    dio_w_str(mut w, v.name)
+    dio_w_str(mut w, v.filepath)
+    w.put_bool(v.is_sequence)
+    w.put_i32_le(v.frame_start)
+    w.put_i32_le(v.frame_duration)
+    w.put_i32_le(v.frame_offset)
+    dio_w_vec_str(mut w, v.materials)
+    dio_w_opt_str(mut w, v.library)
+    dio_w_map_json(mut w, v.idprops)
+}
+
+priv fn dio_r_volume(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<VolumeData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let filepath: str = dio_r_str(mut c, data)?
+    let is_sequence: bool = c.read_bool_v(data)?
+    let frame_start: i32 = c.read_i32_le(data)?
+    let frame_duration: i32 = c.read_i32_le(data)?
+    let frame_offset: i32 = c.read_i32_le(data)?
+    let materials: Vec<str> = dio_r_vec_str(mut c, data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(VolumeData {
+        id: id,
+        name: name,
+        filepath: filepath,
+        is_sequence: is_sequence,
+        frame_start: frame_start,
+        frame_duration: frame_duration,
+        frame_offset: frame_offset,
+        materials: materials,
+        library: library,
+        idprops: idprops
+    })
+}
+
+priv fn dio_w_vec_volume(mut w: ba_commands.jv.BinWriter, xs: Vec<VolumeData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_volume(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_volume(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<VolumeData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated volume list")
+    }
+    let out = Vec.new<VolumeData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_volume(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_pointcloud(mut w: ba_commands.jv.BinWriter, p: PointCloudData) {
+    w.put_u64_le(p.id)
+    dio_w_str(mut w, p.name)
+    dio_w_vec_f32_3(mut w, p.positions)
+    dio_w_vec_f32(mut w, p.radii)
+    dio_w_vec_f32_3(mut w, p.velocities)
+    dio_w_vec_f32_3(mut w, p.drop_axes)
+    dio_w_vec_attr(mut w, p.attributes)
+    dio_w_vec_str(mut w, p.materials)
+    dio_w_opt_str(mut w, p.instance_proto_object)
+    dio_w_opt_str(mut w, p.instance_proto_mesh)
+    dio_w_vec_f32_12(mut w, p.instance_transforms)
+    w.put_bool(p.use_fake_user)
+    dio_w_opt_str(mut w, p.library)
+    dio_w_map_json(mut w, p.idprops)
+    dio_w_map_bytes(mut w, p.idprop_bytes)
+}
+
+priv fn dio_r_pointcloud(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<PointCloudData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let positions: Vec<[f32; 3]> = dio_r_vec_f32_3(mut c, data)?
+    let radii: Vec<f32> = dio_r_vec_f32(mut c, data)?
+    let velocities: Vec<[f32; 3]> = dio_r_vec_f32_3(mut c, data)?
+    let drop_axes: Vec<[f32; 3]> = dio_r_vec_f32_3(mut c, data)?
+    let attributes: Vec<MeshAttribute> = dio_r_vec_attr(mut c, data)?
+    let materials: Vec<str> = dio_r_vec_str(mut c, data)?
+    let instance_proto_object: Option<str> = dio_r_opt_str(mut c, data)?
+    let instance_proto_mesh: Option<str> = dio_r_opt_str(mut c, data)?
+    let instance_transforms: Vec<[f32; 12]> = dio_r_vec_f32_12(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let idprop_bytes: std.BTreeMap<str, Vec<u8>> = dio_r_map_bytes(mut c, data)?
+    .Ok(PointCloudData {
+        id: id,
+        name: name,
+        positions: positions,
+        radii: radii,
+        velocities: velocities,
+        drop_axes: drop_axes,
+        attributes: attributes,
+        materials: materials,
+        instance_proto_object: instance_proto_object,
+        instance_proto_mesh: instance_proto_mesh,
+        instance_transforms: instance_transforms,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops,
+        idprop_bytes: idprop_bytes
+    })
+}
+
+priv fn dio_w_vec_pointcloud(mut w: ba_commands.jv.BinWriter, xs: Vec<PointCloudData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_pointcloud(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_pointcloud(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<PointCloudData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated point cloud list")
+    }
+    let out = Vec.new<PointCloudData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_pointcloud(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_curves(mut w: ba_commands.jv.BinWriter, cv: CurvesData) {
+    w.put_u64_le(cv.id)
+    dio_w_str(mut w, cv.name)
+    dio_w_vec_i32(mut w, cv.curve_sizes)
+    dio_w_vec_attr(mut w, cv.attributes)
+    dio_w_vec_str(mut w, cv.materials)
+    dio_w_str(mut w, cv.curve_type)
+    w.put_bool(cv.is_2d)
+    w.put_f32_le(cv.extrude)
+    w.put_f32_le(cv.bevel_depth)
+    w.put_i32_le(cv.resolution_u)
+    dio_w_str(mut w, cv.fill_mode)
+    dio_w_vec_bool(mut w, cv.cyclic)
+    w.put_bool(cv.use_fake_user)
+    dio_w_opt_str(mut w, cv.library)
+    dio_w_map_json(mut w, cv.idprops)
+    dio_w_map_bytes(mut w, cv.idprop_bytes)
+}
+
+priv fn dio_r_curves(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<CurvesData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let curve_sizes: Vec<i32> = dio_r_vec_i32(mut c, data)?
+    let attributes: Vec<MeshAttribute> = dio_r_vec_attr(mut c, data)?
+    let materials: Vec<str> = dio_r_vec_str(mut c, data)?
+    let curve_type: str = dio_r_str(mut c, data)?
+    let is_2d: bool = c.read_bool_v(data)?
+    let extrude: f32 = c.read_f32_le(data)?
+    let bevel_depth: f32 = c.read_f32_le(data)?
+    let resolution_u: i32 = c.read_i32_le(data)?
+    let fill_mode: str = dio_r_str(mut c, data)?
+    let cyclic: Vec<bool> = dio_r_vec_bool(mut c, data)?
+    let use_fake_user: bool = c.read_bool_v(data)?
+    let library: Option<str> = dio_r_opt_str(mut c, data)?
+    let idprops: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    let idprop_bytes: std.BTreeMap<str, Vec<u8>> = dio_r_map_bytes(mut c, data)?
+    .Ok(CurvesData {
+        id: id,
+        name: name,
+        curve_sizes: curve_sizes,
+        attributes: attributes,
+        materials: materials,
+        curve_type: curve_type,
+        is_2d: is_2d,
+        extrude: extrude,
+        bevel_depth: bevel_depth,
+        resolution_u: resolution_u,
+        fill_mode: fill_mode,
+        cyclic: cyclic,
+        use_fake_user: use_fake_user,
+        library: library,
+        idprops: idprops,
+        idprop_bytes: idprop_bytes
+    })
+}
+
+priv fn dio_w_vec_curves(mut w: ba_commands.jv.BinWriter, xs: Vec<CurvesData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_curves(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_curves(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<CurvesData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated curves list")
+    }
+    let out = Vec.new<CurvesData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_curves(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dio_w_library(mut w: ba_commands.jv.BinWriter, lib: LibraryData) {
+    w.put_u64_le(lib.id)
+    dio_w_str(mut w, lib.name)
+    dio_w_str(mut w, lib.filepath)
+    dio_w_opt_str(mut w, lib.parent)
+    w.put_bool(lib.packed)
+    w.put_i32_le(lib.version)
+}
+
+priv fn dio_r_library(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<LibraryData, str> {
+    let id: u64 = c.read_u64_le(data)?
+    let name: str = dio_r_str(mut c, data)?
+    let filepath: str = dio_r_str(mut c, data)?
+    let parent: Option<str> = dio_r_opt_str(mut c, data)?
+    let packed: bool = c.read_bool_v(data)?
+    let version: i32 = c.read_i32_le(data)?
+    .Ok(LibraryData {
+        id: id,
+        name: name,
+        filepath: filepath,
+        parent: parent,
+        packed: packed,
+        version: version
+    })
+}
+
+priv fn dio_w_vec_library(mut w: ba_commands.jv.BinWriter, xs: Vec<LibraryData>) {
+    w.put_u64_le(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        dio_w_library(mut w, xs[i])
+        i = i + 1u64
+    }
+}
+
+priv fn dio_r_vec_library(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<LibraryData>, str> {
+    let n: u64 = c.read_u64_le(data)?
+    if n > c.remaining(data) {
+        return .Err("truncated library list")
+    }
+    let out = Vec.new<LibraryData>()
+    let i: u64 = 0
+    while i < n {
+        out.push(dio_r_library(mut c, data)?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// MemDoc codec
+// ---------------------------------------------------------------------------
+
+priv fn dio_w_memdoc(mut w: ba_commands.jv.BinWriter, doc: MemDoc) {
+    w.put_u64_le(doc.next_id)
+    w.put_u64_le(doc.generation)
+    dio_w_str(mut w, doc.active_scene_name)
+    dio_w_vec_scene(mut w, doc.scenes)
+    dio_w_vec_object(mut w, doc.objects)
+    dio_w_vec_mesh(mut w, doc.meshes)
+    dio_w_vec_material(mut w, doc.materials)
+    dio_w_vec_node_tree(mut w, doc.node_groups)
+    dio_w_vec_camera(mut w, doc.cameras)
+    dio_w_vec_light(mut w, doc.lights)
+    dio_w_vec_world(mut w, doc.worlds)
+    dio_w_vec_armature(mut w, doc.armatures)
+    dio_w_vec_action(mut w, doc.actions)
+    dio_w_vec_driver(mut w, doc.drivers)
+    dio_w_vec_collection(mut w, doc.collections)
+    dio_w_vec_image(mut w, doc.images)
+    dio_w_vec_text(mut w, doc.texts)
+    dio_w_vec_volume(mut w, doc.volumes)
+    dio_w_vec_pointcloud(mut w, doc.pointclouds)
+    dio_w_vec_curves(mut w, doc.curves)
+    dio_w_vec_library(mut w, doc.libraries)
+    dio_w_vec_str(mut w, doc.selected)
+    dio_w_opt_str(mut w, doc.active_object)
+    dio_w_opt_vec_u8(mut w, doc.raw_blend)
+    dio_w_map_json(mut w, doc.extra_props)
+}
+
+priv fn dio_r_memdoc(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<MemDoc, str> {
+    let next_id: u64 = c.read_u64_le(data)?
+    let generation: u64 = c.read_u64_le(data)?
+    let active_scene_name: str = dio_r_str(mut c, data)?
+    let scenes: Vec<SceneData> = dio_r_vec_scene(mut c, data)?
+    let objects: Vec<ObjectData> = dio_r_vec_object(mut c, data)?
+    let meshes: Vec<MeshData> = dio_r_vec_mesh(mut c, data)?
+    let materials: Vec<MaterialData> = dio_r_vec_material(mut c, data)?
+    let node_groups: Vec<NodeTreeData> = dio_r_vec_node_tree(mut c, data)?
+    let cameras: Vec<CameraData> = dio_r_vec_camera(mut c, data)?
+    let lights: Vec<LightData> = dio_r_vec_light(mut c, data)?
+    let worlds: Vec<WorldData> = dio_r_vec_world(mut c, data)?
+    let armatures: Vec<ArmatureData> = dio_r_vec_armature(mut c, data)?
+    let actions: Vec<ActionData> = dio_r_vec_action(mut c, data)?
+    let drivers: Vec<DriverData> = dio_r_vec_driver(mut c, data)?
+    let collections: Vec<CollectionData> = dio_r_vec_collection(mut c, data)?
+    let images: Vec<ImageData> = dio_r_vec_image(mut c, data)?
+    let texts: Vec<TextData> = dio_r_vec_text(mut c, data)?
+    let volumes: Vec<VolumeData> = dio_r_vec_volume(mut c, data)?
+    let pointclouds: Vec<PointCloudData> = dio_r_vec_pointcloud(mut c, data)?
+    let curves: Vec<CurvesData> = dio_r_vec_curves(mut c, data)?
+    let libraries: Vec<LibraryData> = dio_r_vec_library(mut c, data)?
+    let selected: Vec<str> = dio_r_vec_str(mut c, data)?
+    let active_object: Option<str> = dio_r_opt_str(mut c, data)?
+    let raw_blend: Option<Vec<u8>> = dio_r_opt_vec_u8(mut c, data)?
+    let extra_props: std.BTreeMap<str, std.json.Value> = dio_r_map_json(mut c, data)?
+    .Ok(MemDoc {
+        next_id: next_id,
+        generation: generation,
+        active_scene_name: active_scene_name,
+        scenes: scenes,
+        objects: objects,
+        meshes: meshes,
+        materials: materials,
+        node_groups: node_groups,
+        cameras: cameras,
+        lights: lights,
+        worlds: worlds,
+        armatures: armatures,
+        actions: actions,
+        drivers: drivers,
+        collections: collections,
+        images: images,
+        texts: texts,
+        volumes: volumes,
+        pointclouds: pointclouds,
+        curves: curves,
+        libraries: libraries,
+        selected: selected,
+        active_object: active_object,
+        raw_blend: raw_blend,
+        extra_props: extra_props
+    })
+}
+
+pub fn encode_memdoc(doc: MemDoc) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    dio_w_memdoc(mut w, doc)
+    let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+    let checksum: [u8; 32] = hash32_of(payload.view_of())
+    let out = ba_commands.jv.BinWriter.with_capacity(44u64 + payload.len())
+    out.raw(dio_MAGIC)
+    out.put_u32_le(dio_VERSION)
+    out.raw(checksum)
+    out.raw(payload.view_of())
+    ba_commands.jv.BinWriter.into_vec(move out)
+}
+
+pub fn encode_memdoc_or_raw(doc: MemDoc) -> Vec<u8> {
+    if doc.raw_blend is .Some(raw) {
+        if raw.len() > 0u64 {
+            return raw.clone()
+        }
+    }
+    encode_memdoc(doc)
+}
+
+pub fn decode_memdoc(data: [u8]) -> Result<MemDoc, str> {
+    let c = ba_commands.jv.BinCursor.new()
+    let magic: [u8; 8] = c.arr8(data)?
+    if !ba_commands.jv.bytes_eq(magic, dio_MAGIC) {
+        return .Err("invalid memdoc magic")
+    }
+    let version: u32 = c.read_u32_le(data)?
+    if version != dio_VERSION {
+        return .Err("unsupported memdoc version")
+    }
+    let checksum: [u8; 32] = c.arr32(data)?
+    let start: u64 = c.pos
+    let payload = data[start..data.len()]
+    let actual: [u8; 32] = hash32_of(payload)
+    if !ba_commands.jv.bytes_eq(actual, checksum) {
+        return .Err("memdoc checksum mismatch")
+    }
+    let pc = ba_commands.jv.BinCursor.new()
+    let doc: MemDoc = dio_r_memdoc(mut pc, payload)?
+    if !pc.at_end(payload) {
+        return .Err("trailing bytes after memdoc payload")
+    }
+    .Ok(doc)
+}
+// ---------------------------------------------------------------------------
+// Factory document
+// ---------------------------------------------------------------------------
+
+priv fn dio_cube_geometry() -> MeshGeometry {
+    let g = MeshGeometry.empty()
+    g.positions.push([-1.0f32, -1.0f32, -1.0f32])
+    g.positions.push([1.0f32, -1.0f32, -1.0f32])
+    g.positions.push([-1.0f32, 1.0f32, -1.0f32])
+    g.positions.push([1.0f32, 1.0f32, -1.0f32])
+    g.positions.push([-1.0f32, -1.0f32, 1.0f32])
+    g.positions.push([1.0f32, -1.0f32, 1.0f32])
+    g.positions.push([-1.0f32, 1.0f32, 1.0f32])
+    g.positions.push([1.0f32, 1.0f32, 1.0f32])
+    g.edges.push([0i32, 1i32])
+    g.edges.push([1i32, 3i32])
+    g.edges.push([3i32, 2i32])
+    g.edges.push([2i32, 0i32])
+    g.edges.push([4i32, 5i32])
+    g.edges.push([5i32, 7i32])
+    g.edges.push([7i32, 6i32])
+    g.edges.push([6i32, 4i32])
+    g.edges.push([0i32, 4i32])
+    g.edges.push([1i32, 5i32])
+    g.edges.push([2i32, 6i32])
+    g.edges.push([3i32, 7i32])
+    g.face_offsets.push(0i32)
+    g.face_offsets.push(4i32)
+    g.face_offsets.push(8i32)
+    g.face_offsets.push(12i32)
+    g.face_offsets.push(16i32)
+    g.face_offsets.push(20i32)
+    g.face_offsets.push(24i32)
+    g.corner_verts.push(0i32)
+    g.corner_verts.push(2i32)
+    g.corner_verts.push(3i32)
+    g.corner_verts.push(1i32)
+    g.corner_verts.push(4i32)
+    g.corner_verts.push(5i32)
+    g.corner_verts.push(7i32)
+    g.corner_verts.push(6i32)
+    g.corner_verts.push(0i32)
+    g.corner_verts.push(1i32)
+    g.corner_verts.push(5i32)
+    g.corner_verts.push(4i32)
+    g.corner_verts.push(2i32)
+    g.corner_verts.push(6i32)
+    g.corner_verts.push(7i32)
+    g.corner_verts.push(3i32)
+    g.corner_verts.push(0i32)
+    g.corner_verts.push(4i32)
+    g.corner_verts.push(6i32)
+    g.corner_verts.push(2i32)
+    g.corner_verts.push(1i32)
+    g.corner_verts.push(3i32)
+    g.corner_verts.push(7i32)
+    g.corner_verts.push(5i32)
+    let f: u64 = 0
+    while f < 6u64 {
+        g.uvs.push([0.0f32, 0.0f32])
+        g.uvs.push([1.0f32, 0.0f32])
+        g.uvs.push([1.0f32, 1.0f32])
+        g.uvs.push([0.0f32, 1.0f32])
+        f = f + 1u64
+    }
+    g
+}
+
+pub fn make_factory_doc(spec: ResetSpec) -> MemDoc {
+    let doc = MemDoc.empty()
+    doc.active_scene_name = "Scene"
+    doc.generation = 0u64
+    let scene = SceneData.new(1u64, "Scene")
+    scene.master_collection = "Scene Collection"
+    scene.render.resolution_x = spec.width
+    scene.render.resolution_y = spec.height
+    scene.render.resolution_percentage = 100i32
+    scene.render.fps = spec.fps
+    scene.render.fps_base = 1.0f32
+    scene.render.eevee_samples = spec.samples
+    scene.render.cycles_samples = spec.samples
+    let world = WorldData.new(3u64, "World")
+    doc.worlds.push(world)
+    scene.world = .Some("World")
+    let coll = CollectionData.new(2u64, "Scene Collection")
+    if spec.factory {
+        let mesh = MeshData.new(4u64, "Cube")
+        mesh.geom = dio_cube_geometry()
+        doc.meshes.push(mesh)
+        let cube = ObjectData.new(5u64, "Cube", "MESH")
+        cube.data_id = 4u64
+        cube.data_kind = .Mesh
+        doc.objects.push(cube)
+        let cam_data = CameraData.new(6u64, "Camera")
+        doc.cameras.push(cam_data)
+        let cam_obj = ObjectData.new(7u64, "Camera", "CAMERA")
+        cam_obj.data_id = 6u64
+        cam_obj.data_kind = .Camera
+        doc.objects.push(cam_obj)
+        let light_data = LightData.new(8u64, "Light", "POINT")
+        doc.lights.push(light_data)
+        let light_obj = ObjectData.new(9u64, "Light", "LIGHT")
+        light_obj.data_id = 8u64
+        light_obj.data_kind = .Light
+        doc.objects.push(light_obj)
+        coll.objects.push("Cube")
+        coll.objects.push("Camera")
+        coll.objects.push("Light")
+        scene.camera = .Some("Camera")
+        doc.next_id = 10u64
+    } else {
+        doc.next_id = 4u64
+    }
+    doc.collections.push(coll)
+    doc.scenes.push(scene)
+    doc
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic BlendDoc view
+// ---------------------------------------------------------------------------
+
+priv fn dio_synthetic_blend(doc: MemDoc) -> BlendDoc {
+    let mem: Vec<u8> = encode_memdoc(doc)
+    let blocks = Vec.new<BlendBlock>()
+    let i0: u64 = 0
+    while i0 < doc.scenes.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_scene(mut w, doc.scenes[i0])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("SC", payload.len(), doc.scenes[i0].id, 0u32, 1u32, payload))
+        i0 = i0 + 1u64
+    }
+    let i1: u64 = 0
+    while i1 < doc.objects.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_object(mut w, doc.objects[i1])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("OB", payload.len(), doc.objects[i1].id, 0u32, 1u32, payload))
+        i1 = i1 + 1u64
+    }
+    let i2: u64 = 0
+    while i2 < doc.meshes.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_mesh(mut w, doc.meshes[i2])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("ME", payload.len(), doc.meshes[i2].id, 0u32, 1u32, payload))
+        i2 = i2 + 1u64
+    }
+    let i3: u64 = 0
+    while i3 < doc.materials.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_material(mut w, doc.materials[i3])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("MA", payload.len(), doc.materials[i3].id, 0u32, 1u32, payload))
+        i3 = i3 + 1u64
+    }
+    let i4: u64 = 0
+    while i4 < doc.cameras.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_camera(mut w, doc.cameras[i4])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("CA", payload.len(), doc.cameras[i4].id, 0u32, 1u32, payload))
+        i4 = i4 + 1u64
+    }
+    let i5: u64 = 0
+    while i5 < doc.lights.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_light(mut w, doc.lights[i5])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("LA", payload.len(), doc.lights[i5].id, 0u32, 1u32, payload))
+        i5 = i5 + 1u64
+    }
+    let i6: u64 = 0
+    while i6 < doc.worlds.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_world(mut w, doc.worlds[i6])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("WO", payload.len(), doc.worlds[i6].id, 0u32, 1u32, payload))
+        i6 = i6 + 1u64
+    }
+    let i7: u64 = 0
+    while i7 < doc.armatures.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_armature(mut w, doc.armatures[i7])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("AR", payload.len(), doc.armatures[i7].id, 0u32, 1u32, payload))
+        i7 = i7 + 1u64
+    }
+    let i8: u64 = 0
+    while i8 < doc.actions.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_action(mut w, doc.actions[i8])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("AC", payload.len(), doc.actions[i8].id, 0u32, 1u32, payload))
+        i8 = i8 + 1u64
+    }
+    let i9: u64 = 0
+    while i9 < doc.collections.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_collection(mut w, doc.collections[i9])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("GR", payload.len(), doc.collections[i9].id, 0u32, 1u32, payload))
+        i9 = i9 + 1u64
+    }
+    let i10: u64 = 0
+    while i10 < doc.images.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_image(mut w, doc.images[i10])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("IM", payload.len(), doc.images[i10].id, 0u32, 1u32, payload))
+        i10 = i10 + 1u64
+    }
+    let i11: u64 = 0
+    while i11 < doc.texts.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_text(mut w, doc.texts[i11])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("TX", payload.len(), doc.texts[i11].id, 0u32, 1u32, payload))
+        i11 = i11 + 1u64
+    }
+    let i12: u64 = 0
+    while i12 < doc.volumes.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_volume(mut w, doc.volumes[i12])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("VO", payload.len(), doc.volumes[i12].id, 0u32, 1u32, payload))
+        i12 = i12 + 1u64
+    }
+    let i13: u64 = 0
+    while i13 < doc.pointclouds.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_pointcloud(mut w, doc.pointclouds[i13])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("PT", payload.len(), doc.pointclouds[i13].id, 0u32, 1u32, payload))
+        i13 = i13 + 1u64
+    }
+    let i14: u64 = 0
+    while i14 < doc.curves.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_curves(mut w, doc.curves[i14])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("CV", payload.len(), doc.curves[i14].id, 0u32, 1u32, payload))
+        i14 = i14 + 1u64
+    }
+    let i15: u64 = 0
+    while i15 < doc.libraries.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_library(mut w, doc.libraries[i15])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("LI", payload.len(), doc.libraries[i15].id, 0u32, 1u32, payload))
+        i15 = i15 + 1u64
+    }
+    let i16: u64 = 0
+    while i16 < doc.node_groups.len() {
+        let w = ba_commands.jv.BinWriter.new()
+        dio_w_node_tree(mut w, doc.node_groups[i16])
+        let payload: Vec<u8> = ba_commands.jv.BinWriter.into_vec(move w)
+        blocks.push(BlendBlock.new("NT", payload.len(), doc.node_groups[i16].id, 0u32, 1u32, payload))
+        i16 = i16 + 1u64
+    }
+    BlendDoc {
+        version: 503u32,
+        pointer_size: 8u8,
+        little_endian: true,
+        compressed: false,
+        blocks: blocks,
+        raw: mem
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real blend placeholder document
+// ---------------------------------------------------------------------------
+
+priv fn dio_placeholder_name(code: str, idx: u64) -> str {
+    "${code}_${idx}"
+}
+
+priv fn dio_is_placeholder_code(code: str) -> bool {
+    code == "OB" || code == "ME" || code == "MA" || code == "NT" || code == "CA" ||
+        code == "LA" || code == "WO" || code == "GR" || code == "AR" || code == "AC" ||
+        code == "IM" || code == "TX" || code == "VO" || code == "PT" || code == "CV" ||
+        code == "LI"
+}
+
+priv fn dio_doc_from_blend(raw: [u8], blend: BlendDoc) -> MemDoc {
+    let spec = ResetSpec { width: 1920i32, height: 1080i32, samples: 16i32, fps: 24i32, factory: false }
+    let doc = make_factory_doc(spec)
+    doc.raw_blend = .Some(raw.to_vec())
+    let i: u64 = 0
+    while i < blend.blocks.len() {
+        let old: u64 = blend.blocks[i].old
+        if dio_is_placeholder_code(blend.blocks[i].code) {
+            let id: u64 = if old != 0u64 { old } else { doc.next_id }
+            let nxt: u64 = std.u64.saturating_add(id, 1u64)
+            if nxt > doc.next_id {
+                doc.next_id = nxt
+            }
+            let name: str = dio_placeholder_name(blend.blocks[i].code, i)
+            if blend.blocks[i].code == "OB" {
+                doc.objects.push(ObjectData.new(id, name, "EMPTY"))
+            } else if blend.blocks[i].code == "ME" {
+                doc.meshes.push(MeshData.new(id, name))
+            } else if blend.blocks[i].code == "MA" {
+                doc.materials.push(MaterialData.new(id, name))
+            } else if blend.blocks[i].code == "NT" {
+                doc.node_groups.push(NodeTreeData.new(id, name, "ShaderNodeTree"))
+            } else if blend.blocks[i].code == "CA" {
+                doc.cameras.push(CameraData.new(id, name))
+            } else if blend.blocks[i].code == "LA" {
+                doc.lights.push(LightData.new(id, name, "POINT"))
+            } else if blend.blocks[i].code == "WO" {
+                doc.worlds.push(WorldData.new(id, name))
+            } else if blend.blocks[i].code == "GR" {
+                doc.collections.push(CollectionData.new(id, name))
+            } else if blend.blocks[i].code == "AR" {
+                doc.armatures.push(ArmatureData.new(id, name))
+            } else if blend.blocks[i].code == "AC" {
+                doc.actions.push(ActionData.new(id, name))
+            } else if blend.blocks[i].code == "IM" {
+                doc.images.push(ImageData.new(id, name, ""))
+            } else if blend.blocks[i].code == "TX" {
+                doc.texts.push(TextData.new(id, name, ""))
+            } else if blend.blocks[i].code == "VO" {
+                doc.volumes.push(VolumeData.new(id, name, ""))
+            } else if blend.blocks[i].code == "PT" {
+                doc.pointclouds.push(PointCloudData.new(id, name))
+            } else if blend.blocks[i].code == "CV" {
+                doc.curves.push(CurvesData.new(id, name))
+            } else if blend.blocks[i].code == "LI" {
+                doc.libraries.push(LibraryData.new(id, name, ""))
+            }
+        }
+        i = i + 1u64
+    }
+    doc
+}
+
+priv fn dio_io_err(what: str, path: str, e: std.sys.IoError) -> ShimError {
+    let msg: str = "${what} '${path}': ${ba_commands.jv.io_kind_str(e.kind)}"
+    ShimError.io(msg)
+}
+
+// ---------------------------------------------------------------------------
+// NativeEngine persistence and I/O
+// ---------------------------------------------------------------------------
+
+pub const RAW_BLEND_REV_KEY: str = "__baku_raw_blend_rev"
+
+pub fn NativeEngine.has_raw_blend(e: NativeEngine) -> bool {
+    e.doc.raw_blend.is_some()
+}
+
+pub fn NativeEngine.raw_blend_unmodified(e: NativeEngine) -> bool {
+    if e.doc.raw_blend is .Some(_) {
+        if e.doc.extra_props.get_view(RAW_BLEND_REV_KEY) is .Some(v) {
+            return v == std.json.Value.from_u64(e.authored_rev_val)
+        }
+    }
+    false
+}
+
+pub fn NativeEngine.check_blend_save_allowed(e: NativeEngine) -> Result<(), ShimError> {
+    if e.doc.raw_blend is .Some(_) {
+        if !e.raw_blend_unmodified() && e.backend_handle == 0u64 {
+            return .Err(ShimError.unsupported("Refusing to overwrite a modified stock .blend document without a live ba_blend SDNA writer layer; original file was left untouched."))
+        }
+    }
+    .Ok(())
+}
+
+pub fn NativeEngine.exact_save(e: NativeEngine) -> Vec<u8> {
+    if e.doc.raw_blend is .Some(raw) {
+        if e.raw_blend_unmodified() {
+            return raw.clone()
+        }
+    }
+    if e.cached_save_rev == e.authored_rev_val && !e.cached_save_bytes.is_empty() {
+        return e.cached_save_bytes.clone()
+    }
+    encode_memdoc(e.doc)
+}
+
+pub fn NativeEngine.exact_save_cached(mut e: NativeEngine) -> Vec<u8> {
+    let bytes: Vec<u8> = if e.doc.raw_blend is .Some(raw) {
+        if e.raw_blend_unmodified() {
+            raw.clone()
+        } else if e.cached_save_rev == e.authored_rev_val && !e.cached_save_bytes.is_empty() {
+            e.cached_save_bytes.clone()
+        } else {
+            encode_memdoc(e.doc)
+        }
+    } else if e.cached_save_rev == e.authored_rev_val && !e.cached_save_bytes.is_empty() {
+        e.cached_save_bytes.clone()
+    } else {
+        encode_memdoc(e.doc)
+    }
+    e.cached_save_rev = e.authored_rev_val
+    e.cached_save_bytes = bytes.clone()
+    bytes
+}
+
+pub fn NativeEngine.exact_save_eq(e: NativeEngine, cp: Checkpoint) -> bool {
+    if e.authored_rev_val == cp.authored_rev && e.doc_gen == cp.doc_generation {
+        return true
+    }
+    let a: Vec<u8> = encode_memdoc(e.doc)
+    let b: Vec<u8> = encode_memdoc(cp.doc)
+    ba_commands.jv.bytes_eq(a.view_of(), b.view_of())
+}
+
+pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
+    let e = NativeEngine.empty()
+    if is_memdoc_bytes(bytes) {
+        let dres: Result<MemDoc, str> = decode_memdoc(bytes)
+        let doc: MemDoc = match dres {
+            .Ok(d) => d,
+            .Err(msg) => return .Err(ShimError.invalid(msg))
+        }
+        e.doc = doc
+        e.doc_gen = e.doc.generation
+        if e.doc.raw_blend is .Some(_) {
+            // exact_save emits raw BLENDER bytes when unmodified; a BKMDC001
+            // carrying raw_blend therefore holds modified stock-.blend edits.
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+        }
+        return .Ok(e)
+    }
+    if is_zstd_bytes(bytes) {
+        let pres: Result<Vec<u8>, str> = dio_zstd_decode(bytes)
+        let plain: Vec<u8> = match pres {
+            .Ok(p) => p,
+            .Err(msg) => return .Err(ShimError.invalid(msg))
+        }
+        let pb = plain.view_of()
+        if is_memdoc_bytes(pb) {
+            let dres: Result<MemDoc, str> = decode_memdoc(pb)
+            let doc: MemDoc = match dres {
+                .Ok(d) => d,
+                .Err(msg) => return .Err(ShimError.invalid(msg))
+            }
+            e.doc = doc
+            e.doc_gen = e.doc.generation
+            if e.doc.raw_blend is .Some(_) {
+                e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+            }
+            return .Ok(e)
+        }
+        if ba_commands.jv.bytes_starts_with(pb, dio_BLENDER_MAGIC) {
+            let bres: Result<BlendDoc, str> = parse_blend_bytes(pb)
+            let blend: BlendDoc = match bres {
+                .Ok(b) => b,
+                .Err(msg) => return .Err(ShimError.invalid(msg))
+            }
+            let doc: MemDoc = dio_doc_from_blend(bytes, blend)
+            e.doc = doc
+            e.doc_gen = e.doc.generation
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+            return .Ok(e)
+        }
+        return .Err(ShimError.invalid("zstd payload is not a recognized document"))
+    }
+    if ba_commands.jv.bytes_starts_with(bytes, dio_BLENDER_MAGIC) {
+        let bres: Result<BlendDoc, str> = parse_blend_bytes(bytes)
+        let blend: BlendDoc = match bres {
+            .Ok(b) => b,
+            .Err(msg) => return .Err(ShimError.invalid(msg))
+        }
+        let doc: MemDoc = dio_doc_from_blend(bytes, blend)
+        e.doc = doc
+        e.doc_gen = e.doc.generation
+        e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+        return .Ok(e)
+    }
+    .Err(ShimError.invalid("unrecognized document bytes"))
+}
+pub fn NativeEngine.open(path: str) -> Result<NativeEngine, ShimError> needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes: Vec<u8> = match r {
+        .Ok(b) => b,
+        .Err(err) => return .Err(dio_io_err("cannot read", path, err))
+    }
+    let er: Result<NativeEngine, ShimError> = NativeEngine.from_bytes(bytes.view_of())
+    match er {
+        .Ok(eng) => {
+            eng.file_path_val = path.clone()
+            .Ok(eng)
+        },
+        .Err(err) => .Err(err)
+    }
+}
+
+pub fn NativeEngine.file_open(mut e: NativeEngine, path: str) -> Result<i32, ShimError> needs { std.sys.Fs } {
+    let next: NativeEngine = NativeEngine.open(path)?
+    let next_raw_unmod: bool = next.raw_blend_unmodified()
+    let count: i32 = next.doc.objects.len().to_i32()
+    e.doc = next.doc
+    e.file_path_val = next.file_path_val
+    e.file_gen = next.file_gen
+    e.doc_gen = next.doc_gen
+    e.eval_dirty = true
+    e.cached_save_rev = 0u64
+    e.cached_save_bytes = Vec.new<u8>()
+    if e.doc.raw_blend is .Some(_) {
+        if next_raw_unmod {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+        } else {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+        }
+    }
+    .Ok(count)
+}
+
+pub fn NativeEngine.file_open_exact(mut e: NativeEngine, path: str) -> Result<i32, ShimError> needs { std.sys.Fs } {
+    NativeEngine.file_open(mut e, path)
+}
+
+pub fn NativeEngine.file_open_copy_with_home(mut e: NativeEngine, path: str, document_path: Option<str>) -> Result<i32, ShimError> needs { std.sys.Fs } {
+    let prev_path: str = e.file_path_val.clone()
+    let next: NativeEngine = NativeEngine.open(path)?
+    let next_raw_unmod: bool = next.raw_blend_unmodified()
+    let count: i32 = next.doc.objects.len().to_i32()
+    let home: str = match document_path {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                p.clone()
+            } else if prev_path.len() > 0u64 {
+                prev_path
+            } else {
+                path.clone()
+            }
+        },
+        .None => {
+            if prev_path.len() > 0u64 {
+                prev_path
+            } else {
+                path.clone()
+            }
+        }
+    }
+    e.doc = next.doc
+    e.file_path_val = home
+    e.file_gen = next.file_gen
+    e.doc_gen = next.doc_gen
+    e.eval_dirty = true
+    e.cached_save_rev = 0u64
+    e.cached_save_bytes = Vec.new<u8>()
+    if e.doc.raw_blend is .Some(_) {
+        if next_raw_unmod {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+        } else {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+        }
+    }
+    .Ok(count)
+}
+
+pub fn NativeEngine.file_save(mut e: NativeEngine, path: str, copy: bool, compress: bool) -> Result<u64, ShimError> needs { std.sys.Fs } {
+    e.check_blend_save_allowed()?
+    let out: Vec<u8> = if e.doc.raw_blend is .Some(raw) {
+        if e.raw_blend_unmodified() {
+            if compress && !is_zstd_bytes(raw.view_of()) {
+                std.compress.zstd.compress(raw.view_of())
+            } else {
+                raw.clone()
+            }
+        } else {
+            let enc: Vec<u8> = encode_memdoc(e.doc)
+            if compress {
+                std.compress.zstd.compress(enc.view_of())
+            } else {
+                enc
+            }
+        }
+    } else {
+        let enc: Vec<u8> = encode_memdoc(e.doc)
+        if compress {
+            std.compress.zstd.compress(enc.view_of())
+        } else {
+            enc
+        }
+    }
+    match ba_commands.path.ensure_parent(path) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ShimError.io("cannot create parent directory for '${path}': ${err.message}"))
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, out.view_of())
+    match wr {
+        .Ok(_) => {},
+        .Err(err) => return .Err(dio_io_err("cannot write", path, err))
+    }
+    if !copy {
+        e.file_path_val = path.clone()
+        e.file_gen = std.u64.wrapping_add(e.file_gen, 1u64)
+    }
+    .Ok(out.len())
+}
+
+pub fn NativeEngine.file_save_exact(e: NativeEngine, path: str) -> Result<u64, ShimError> needs { std.sys.Fs } {
+    let raw: Vec<u8> = e.exact_save()
+    match ba_commands.path.ensure_parent(path) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ShimError.io("cannot create parent directory for '${path}': ${err.message}"))
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, raw.view_of())
+    match wr {
+        .Ok(_) => {},
+        .Err(err) => return .Err(dio_io_err("cannot write", path, err))
+    }
+    .Ok(raw.len())
+}
+
+pub fn NativeEngine.save(mut e: NativeEngine, path: str) -> Result<u64, ShimError> needs { std.sys.Fs } {
+    NativeEngine.file_save(mut e, path, false, false)
+}
+
+pub fn NativeEngine.document(e: NativeEngine) -> BlendDoc {
+    if e.doc.raw_blend is .Some(raw) {
+        if raw.len() > 0u64 {
+            let parsed: Result<BlendDoc, str> = parse_blend_bytes(raw.view_of())
+            match parsed {
+                .Ok(d) => return d,
+                .Err(_) => return dio_synthetic_blend(e.doc)
+            }
+        }
+    }
+    dio_synthetic_blend(e.doc)
+}
+
+pub fn NativeEngine.evaluated_document(e: NativeEngine) -> BlendDoc {
+    NativeEngine.document(e)
+}
+
+pub fn Checkpoint.exact_save(cp: Checkpoint) -> Vec<u8> {
+    encode_memdoc(cp.doc)
+}
+
+pub fn Checkpoint.doc_generation(cp: Checkpoint) -> u64 {
+    cp.doc_generation
+}
+
+pub fn Checkpoint.snapshot_revision(cp: Checkpoint) -> u64 {
+    cp.snapshot_rev
+}

@@ -1,0 +1,655 @@
+namespace ba_snow_gpu
+
+// Complete snow shot: resting covers, loose volumes, snowfall, wind and
+// powder. Exact pure-Blood port of crates/ba-snow-gpu/src/session.rs.
+
+priv const ses_BATCH: u64 = 2000000u64
+priv const ses_DENSE_DENSITY: f32 = 200.0f32
+
+/// World-space triangles that snow rests on or is shaped by.
+pub struct Surface {
+    pub vertices: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    pub triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    /// False: only shields what lies beneath it.
+    pub holds_snow: bool = true
+}
+
+pub fn Surface.default() -> Surface {
+    Surface {
+        vertices: Vec.new<[f32; 3]>()
+        triangles: Vec.new<[u32; 3]>()
+        holds_snow: true
+    }
+}
+
+pub struct Cover {
+    pub surfaces: Vec<Surface> = Vec.new<Surface>()
+    pub config: CoverConfig = CoverConfig.default()
+}
+
+pub fn Cover.default() -> Cover {
+    Cover {
+        surfaces: Vec.new<Surface>()
+        config: CoverConfig.default()
+    }
+}
+
+/// Loose snow placed as a solid shape.
+pub enum VolumeShape {
+    Box { min: [f32; 3], max: [f32; 3] }
+    Ball { center: [f32; 3], radius: f32 }
+    Mesh(Surface)
+}
+
+pub struct Volume {
+    pub shape: VolumeShape
+    pub velocity: [f32; 3]
+    pub material: u32
+    /// Starts still and wakes on contact instead of falling at once.
+    pub at_rest: bool
+}
+
+pub struct SnowSceneConfig {
+    pub solver: SnowConfig = SnowConfig.default()
+    pub covers: Vec<Cover> = Vec.new<Cover>()
+    pub volumes: Vec<Volume> = Vec.new<Volume>()
+    pub wind: Option<WindConfig> = .None
+    pub fall: Option<SnowfallConfig> = .None
+    pub powder: Option<PowderConfig> = .None
+}
+
+pub fn SnowSceneConfig.default() -> SnowSceneConfig {
+    SnowSceneConfig {
+        solver: SnowConfig.default()
+        covers: Vec.new<Cover>()
+        volumes: Vec.new<Volume>()
+        wind: .None
+        fall: .None
+        powder: .None
+    }
+}
+
+priv fn ses_pack_i2(a: i32, b: i32) -> u64 {
+    (a.to_u32().to_u64() << 32u64) | b.to_u32().to_u64()
+}
+
+/// Groups cover particles into vertical lattice columns keyed by their world
+/// column coordinate, recovering exact column centres from the unjittered
+/// bottom and anchored top layers so interior jitter never splits a column.
+priv fn ses_group_cover_columns(
+    particles: [SnowParticle],
+    spacing: f32,
+    jitter_tol: f32,
+) -> Map<u64, Vec<u64>> {
+    let counts: Map<u64, u32> = Map.with_capacity<u64, u32>(particles.len())
+    let pi = 0u64
+    while pi < particles.len() {
+        let xb: u64 = std.f32.to_bits(particles[pi].position[0]).to_u64()
+        let yb: u64 = std.f32.to_bits(particles[pi].position[1]).to_u64()
+        let key: u64 = (xb << 32u64) | yb
+        let prev: u32 = counts.lookup(key) ?? 0u32
+        counts.insert(key, prev + 1u32)
+        pi += 1u64
+    }
+    let centers: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(counts.len())
+    let count_keys: Vec<u64> = counts.keys_view().to_vec()
+    let ki = 0u64
+    while ki < count_keys.len() {
+        let key = count_keys[ki]
+        let count: u32 = counts.lookup(key) ?? 0u32
+        if count >= 2u32 {
+            let xb: u32 = (key >> 32u64).to_u32()
+            let yb: u32 = (key & 0xffff_ffffu64).to_u32()
+            centers.push([std.f32.from_bits(xb), std.f32.from_bits(yb)])
+        }
+        ki += 1u64
+    }
+    let buckets: Map<u64, Vec<u64>> = Map.with_capacity<u64, Vec<u64>>(centers.len())
+    let ci0 = 0u64
+    while ci0 < centers.len() {
+        let c: [f32; 2] = centers[ci0]
+        let key: u64 = ses_pack_i2(
+            std.f32.floor(c[0] / spacing).to_i32(),
+            std.f32.floor(c[1] / spacing).to_i32(),
+        )
+        let list: Vec<u64> = buckets.remove(key) ?? Vec.new<u64>()
+        list.push(ci0)
+        buckets.insert(key, move list)
+        ci0 += 1u64
+    }
+    let tol2: f32 = jitter_tol * jitter_tol
+    let columns: Map<u64, Vec<u64>> = Map.with_capacity<u64, Vec<u64>>(particles.len())
+    let i = 0u64
+    while i < particles.len() {
+        let x: f32 = particles[i].position[0]
+        let y: f32 = particles[i].position[1]
+        let bx: i32 = std.f32.floor(x / spacing).to_i32()
+        let by: i32 = std.f32.floor(y / spacing).to_i32()
+        let best: Option<u64> = .None
+        let best_d2: f32 = std.f32.INFINITY
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            let dy: i32 = -1i32
+            while dy <= 1i32 {
+                let nk: u64 = ses_pack_i2(bx + dx, by + dy)
+                if buckets.get_view(nk) is .Some(list) {
+                    let li = 0u64
+                    while li < list.len() {
+                        let ci = list[li]
+                        let c: [f32; 2] = centers[ci]
+                        let ddx: f32 = x - c[0]
+                        let ddy: f32 = y - c[1]
+                        let d2: f32 = ddx * ddx + ddy * ddy
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best = .Some(ci)
+                        }
+                        li += 1u64
+                    }
+                }
+                dy += 1i32
+            }
+            dx += 1i32
+        }
+        let cx: f32 = x
+        let cy: f32 = y
+        if best is .Some(ci) {
+            if best_d2 <= tol2 {
+                let c: [f32; 2] = centers[ci]
+                cx = c[0]
+                cy = c[1]
+            }
+        }
+        let key: u64 = ses_pack_i2(
+            std.f32.round(cx / spacing).to_i32(),
+            std.f32.round(cy / spacing).to_i32(),
+        )
+        let list: Vec<u64> = columns.remove(key) ?? Vec.new<u64>()
+        list.push(i)
+        columns.insert(key, move list)
+        i += 1u64
+    }
+    columns
+}
+
+priv struct ses_ColumnSpan {
+    pub base: f32
+    pub top: f32
+    pub particles: Vec<(u64, u64)>
+}
+
+/// Stacks later covers directly on top of earlier ones without double mass:
+/// columns sharing support are lifted to the previous top, lower layers gain
+/// the overburden of the new snow, and dense sub-layers keep resting compaction.
+priv fn ses_stack_cover_layers(
+    mut layers: Vec<Vec<SnowParticle>>,
+    spacing: f32,
+    config: SnowConfig,
+) {
+    if layers.len() <= 1u64 || !std.f32.is_finite(spacing) || spacing <= 0.0f32 {
+        return
+    }
+    let spans: Map<u64, Vec<ses_ColumnSpan>> = Map.new<u64, Vec<ses_ColumnSpan>>()
+    let jitter_tol: f32 = 0.55f32 * spacing
+    let ci = 0u64
+    while ci < layers.len() {
+        if layers[ci].is_empty() {
+            ci += 1u64
+            continue
+        }
+        let columns: Map<u64, Vec<u64>> =
+            ses_group_cover_columns(layers[ci].view_of(), spacing, jitter_tol)
+        let col_keys: Vec<u64> = columns.keys_view().to_vec()
+        let cur_keys: Vec<u64> = Vec.with_capacity<u64>(columns.len())
+        let cur_bases: Vec<f32> = Vec.with_capacity<f32>(columns.len())
+        let cur_tops: Vec<f32> = Vec.with_capacity<f32>(columns.len())
+        let cur_idxs: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(columns.len())
+        let ck = 0u64
+        while ck < col_keys.len() {
+            let key = col_keys[ck]
+            let idxs: Vec<u64> = columns.remove(key) ?? Vec.new<u64>()
+            let min_z: f32 = std.f32.INFINITY
+            let max_z: f32 = std.f32.NEG_INFINITY
+            let ii = 0u64
+            while ii < idxs.len() {
+                let z: f32 = layers[ci][idxs[ii]].position[2]
+                if z < min_z {
+                    min_z = z
+                }
+                if z > max_z {
+                    max_z = z
+                }
+                ii += 1u64
+            }
+            if std.f32.is_finite(min_z) && std.f32.is_finite(max_z) {
+                cur_keys.push(key)
+                cur_bases.push(min_z - 0.5f32 * spacing)
+                cur_tops.push(max_z + 0.5f32 * spacing)
+                cur_idxs.push(move idxs)
+            }
+            ck += 1u64
+        }
+        while !cur_keys.is_empty() {
+            let key = cur_keys.pop() catch {
+                std.NotFound => break
+            }
+            let new_base = cur_bases.pop() catch {
+                std.NotFound => break
+            }
+            let new_top = cur_tops.pop() catch {
+                std.NotFound => break
+            }
+            let idxs = cur_idxs.pop() catch {
+                std.NotFound => break
+            }
+            let span_list: Vec<ses_ColumnSpan> =
+                spans.remove(key) ?? Vec.new<ses_ColumnSpan>()
+            let matched: Option<u64> = .None
+            let best: f32 = std.f32.INFINITY
+            let si0 = 0u64
+            while si0 < span_list.len() {
+                let d: f32 = std.f32.abs(new_base - span_list[si0].base)
+                if d <= 2.5f32 * spacing && d < best {
+                    best = d
+                    matched = .Some(si0)
+                }
+                si0 += 1u64
+            }
+            if matched is .Some(si) {
+                let old_top: f32 = span_list[si].top
+                let dz: f32 = std.f32.max(old_top - new_base, 0.0f32)
+                let added: f32 = std.f32.max(new_top - new_base, 0.0f32)
+                span_list[si].top = old_top + added
+                let pk = 0u64
+                while pk < span_list[si].particles.len() {
+                    let pl_pi: (u64, u64) = span_list[si].particles[pk]
+                    let pl = pl_pi.0
+                    let pi_idx = pl_pi.1
+                    let old_ob: f32 = layers[pl][pi_idx].overburden
+                    layers[pl][pi_idx].overburden = old_ob + added
+                    let mat: u32 = layers[pl][pi_idx].material
+                    if mat.to_u64() < config.materials.len() {
+                        if config.materials[mat.to_u64()].density > ses_DENSE_DENSITY {
+                            let seed: f32 = std.f32.min(
+                                0.18f32 + 0.22f32 * std.f32.min(added / 0.25f32, 1.0f32),
+                                0.40f32,
+                            )
+                            let old_c: f32 = layers[pl][pi_idx].compaction
+                            layers[pl][pi_idx].compaction = std.f32.max(old_c, seed)
+                        }
+                    }
+                    pk += 1u64
+                }
+                let ii2 = 0u64
+                while ii2 < idxs.len() {
+                    let idx = idxs[ii2]
+                    let old_z: f32 = layers[ci][idx].position[2]
+                    layers[ci][idx].position[2] = old_z + dz
+                    ii2 += 1u64
+                }
+                span_list[si].particles.reserve(idxs.len())
+                let ii3 = 0u64
+                while ii3 < idxs.len() {
+                    span_list[si].particles.push((ci, idxs[ii3]))
+                    ii3 += 1u64
+                }
+            } else {
+                let refs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(idxs.len())
+                let ii4 = 0u64
+                while ii4 < idxs.len() {
+                    refs.push((ci, idxs[ii4]))
+                    ii4 += 1u64
+                }
+                span_list.push(ses_ColumnSpan {
+                    base: new_base
+                    top: new_top
+                    particles: move refs
+                })
+            }
+            spans.insert(key, move span_list)
+        }
+        ci += 1u64
+    }
+}
+
+priv fn ses_sample_cover(
+    cover: Cover,
+    spacing: f32,
+) -> (Vec<SnowParticle>, Option<CoverSkirt>) fails { SnowError } {
+    let receivers: Vec<Receiver> = Vec.with_capacity<Receiver>(cover.surfaces.len())
+    let si = 0u64
+    while si < cover.surfaces.len() {
+        receivers.push(Receiver {
+            vertices: cover.surfaces[si].vertices.clone()
+            triangles: cover.surfaces[si].triangles.clone()
+            holds_snow: cover.surfaces[si].holds_snow
+        })
+        si += 1u64
+    }
+    sample_cover_with_skirt(receivers.view_of(), cover.config, spacing)?
+}
+
+/// Samples one loose volume in chunks of ses_BATCH particles into the solver.
+priv fn ses_sample_volume(
+    mut solver: SnowSolver,
+    vol: Volume,
+    spacing: f32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let lo: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let hi: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    match vol.shape {
+        .Box { min, max } => {
+            lo = min
+            hi = max
+        },
+        .Ball { center, radius } => {
+            lo = [
+                center[0] - radius,
+                center[1] - radius,
+                center[2] - radius,
+            ]
+            hi = [
+                center[0] + radius,
+                center[1] + radius,
+                center[2] + radius,
+            ]
+        },
+        .Mesh(s) => {
+            let l: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+            let h: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+            let vi = 0u64
+            while vi < s.vertices.len() {
+                let v: [f32; 3] = s.vertices[vi]
+                l = v3_min(l, v)
+                h = v3_max(h, v)
+                vi += 1u64
+            }
+            lo = l
+            hi = h
+        },
+    }
+    let extent: [f32; 3] = v3_sub(hi, lo)
+    if !v3_is_finite(extent) || v3_min_elem(extent) <= 0.0f32 {
+        fail err_geom("snow volume is empty or not finite")
+    }
+    let sdf: Option<MeshSdf> = .None
+    if vol.shape is .Mesh(m) {
+        sdf = .Some(MeshSdf.build(
+            m.vertices.view_of(),
+            m.triangles.view_of(),
+            spacing,
+            2.0f32 * spacing,
+            0.0f32,
+        )?)
+    }
+    let nx: u32 = std.f32.ceil(extent[0] / spacing).to_u32()
+    let ny: u32 = std.f32.ceil(extent[1] / spacing).to_u32()
+    let nz: u32 = std.f32.ceil(extent[2] / spacing).to_u32()
+    let est_raw: u64 = nx.to_u64()
+        .saturating_mul(ny.to_u64())
+        .saturating_mul(nz.to_u64())
+    let est: u64 = std.num.min<u64>(est_raw, ses_BATCH)
+    let out: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(est)
+    let total: u64 = 0u64
+    let z = 0u32
+    while z < nz {
+        let y = 0u32
+        while y < ny {
+            let x = 0u32
+            while x < nx {
+                let p: [f32; 3] = [
+                    lo[0] + (x.to_f32() + 0.5f32) * spacing,
+                    lo[1] + (y.to_f32() + 0.5f32) * spacing,
+                    lo[2] + (z.to_f32() + 0.5f32) * spacing,
+                ]
+                let inside = false
+                match vol.shape {
+                    .Box { min: _, max } => {
+                        inside = v3_min_elem(v3_sub(max, p)) > 0.0f32
+                    },
+                    .Ball { center, radius } => {
+                        inside = v3_dist(p, center) < radius
+                    },
+                    .Mesh(_) => {
+                        if sdf is .Some(s) {
+                            inside = s.sample(p) < 0.0f32
+                        }
+                    },
+                }
+                if inside {
+                    let over: f32 = if vol.at_rest {
+                        std.f32.max(hi[2] - p[2], 0.0f32)
+                    } else {
+                        0.0f32
+                    }
+                    out.push(SnowParticle {
+                        position: p
+                        fill: 1.0f32
+                        velocity: vol.velocity
+                        material: vol.material
+                        compaction: 0.0f32
+                        damage: 0.0f32
+                        overburden: over
+                        reserved: 0u32
+                    })
+                    total += 1u64
+                    if out.len() >= ses_BATCH {
+                        solver.add(out.view_of(), vol.at_rest)?
+                        out.clear()
+                    }
+                }
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    if total == 0u64 {
+        fail err_geom("snow volume is thinner than the ${spacing} m particle pitch")
+    }
+    if !out.is_empty() {
+        solver.add(out.view_of(), vol.at_rest)?
+    }
+}
+
+priv fn ses_destroy_air(move air: Vec<AirField>) needs { graphics.gpu.Gpu } {
+    air.drain_with { move a => a.destroy() }
+}
+
+priv fn ses_step_air(mut s: SnowSession) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.air.is_empty_linear() {
+        return
+    }
+    let a = s.air.pop_linear() catch {
+        std.NotFound => fail err_gpu("snow session air field is missing")
+    }
+    let res: Result<(), SnowError> = try {
+        a.step(mut s.solver)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    s.air.push_linear(move a)
+    match res {
+        .Ok { .. } => {}
+        .Err { error } => fail error
+    }
+}
+
+pub linear struct SnowSession {
+    pub config: SnowSceneConfig
+    pub solver: SnowSolver
+    pub air: Vec<AirField>
+    pub skirts: Vec<CoverSkirt>
+    pub cling: ClingTracker
+}
+
+pub fn SnowSession.new(move config: SnowSceneConfig) -> SnowSession needs { graphics.gpu.Gpu } fails { SnowError } {
+    SnowSession.new_with_timings(move config, false)?
+}
+
+pub fn SnowSession.new_with_timings(move config: SnowSceneConfig, timings: bool) -> SnowSession needs { graphics.gpu.Gpu } fails { SnowError } {
+    let solver_cfg: SnowConfig = config.solver.clone()
+    let solver = SnowSolver.new_with_timings(move solver_cfg, timings)?
+    let spacing: f32 = config.solver.spacing()
+    let skirts: Vec<CoverSkirt> = Vec.with_capacity<CoverSkirt>(config.covers.len())
+    let cling: ClingTracker = ClingTracker.new(config.solver)
+    let air: Vec<AirField> = {
+        errdefer solver.destroy()
+        if config.wind.is_some() || config.fall.is_some() || config.powder.is_some() {
+            solver.disable_tile_paging()?
+        }
+        if config.covers.len() <= 1u64 {
+            for cover in config.covers {
+                let (particles, skirt) = ses_sample_cover(cover, spacing)?
+                solver.add(particles.view_of(), true)?
+                match skirt {
+                    .Some(sk) => { skirts.push(move sk) },
+                    .None => {},
+                }
+            }
+        } else {
+            let layers: Vec<Vec<SnowParticle>> =
+                Vec.with_capacity<Vec<SnowParticle>>(config.covers.len())
+            for cover in config.covers {
+                let (particles, skirt) = ses_sample_cover(cover, spacing)?
+                match skirt {
+                    .Some(sk) => { skirts.push(move sk) },
+                    .None => {},
+                }
+                layers.push(move particles)
+            }
+            ses_stack_cover_layers(mut layers, spacing, config.solver)
+            if skirts.len() > 1u64 {
+                let total_depth: f32 = 0.0f32
+                let si = 0u64
+                while si < skirts.len() {
+                    total_depth += skirts[si].depth_m
+                    si += 1u64
+                }
+                let sj = 0u64
+                while sj < skirts.len() {
+                    let cur: f32 = skirts[sj].depth_m
+                    skirts[sj].depth_m = std.f32.max(cur, total_depth)
+                    sj += 1u64
+                }
+            }
+            let li = 0u64
+            while li < layers.len() {
+                solver.add(layers[li].view_of(), true)?
+                li += 1u64
+            }
+        }
+        for volume in config.volumes {
+            ses_sample_volume(mut solver, volume, spacing)?
+        }
+        air_field_maybe_new(mut solver, config.wind, config.fall, config.powder)?
+    }
+    SnowSession {
+        config: move config
+        solver: move solver
+        air: move air
+        skirts: move skirts
+        cling: move cling
+    }
+}
+
+pub fn SnowSession.new_from_env(move config: SnowSceneConfig) -> SnowSession needs { graphics.gpu.Gpu, std.sys.Env } fails { SnowError } {
+    let timings: bool = false
+    if std.sys.Env.var("BA_SNOW_TIMINGS") is .Some(v) {
+        if !v.is_empty() && v != "0" {
+            timings = true
+        }
+    }
+    SnowSession.new_with_timings(move config, timings)?
+}
+
+pub fn SnowSession.destroy(move s: SnowSession) needs { graphics.gpu.Gpu } {
+    let SnowSession { config: _, solver, air, skirts: _, cling: _ } = move s
+    ses_destroy_air(move air)
+    solver.destroy()
+}
+
+/// Last completed frame; 0 before the first step.
+pub fn SnowSession.current_frame(s: SnowSession) -> u32 {
+    s.solver.current_frame()
+}
+
+/// Current GPU buffer bytes owned by the solver.
+pub fn SnowSession.vram_bytes(s: SnowSession) -> u64 {
+    s.solver.vram_bytes()
+}
+
+/// Detailed GPU/host memory breakdown of the solver.
+pub fn SnowSession.vram_stats(s: SnowSession) -> SnowVramStats {
+    s.solver.vram_stats()
+}
+
+/// Immediately destroys transient mesher and staging GPU buffers (and
+/// shrinks the active grid when all snow is asleep).
+pub fn SnowSession.release_scratch(mut s: SnowSession) needs { graphics.gpu.Gpu } {
+    s.solver.release_scratch()
+}
+
+/// Reads accumulated per-vertex snow contact feedback for collider index.
+pub fn SnowSession.vertex_contact(
+    s: SnowSession,
+    index: u64,
+) -> Vec<SolidVertexContact> needs { graphics.gpu.Gpu } fails { SnowError } {
+    s.solver.vertex_contact(index)?
+}
+
+pub fn SnowSession.step(mut s: SnowSession) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    let stats: SnowStats = s.solver.step_frame()?
+    ses_step_air(mut s)?
+    stats
+}
+
+/// Advances snow by one frame coupled with a live GPU liquid velocity/mass view.
+pub fn SnowSession.step_coupled(
+    mut s: SnowSession,
+    meta: LiquidCouplingMeta,
+    liq_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    let stats: SnowStats = s.solver.step_frame_coupled(meta, liq_bufs, cfg)?
+    ses_step_air(mut s)?
+    stats
+}
+
+/// Advances snow by one frame coupled with a live GPU liquid velocity/mass view
+/// whose buffers live in a pool.
+pub fn SnowSession.step_coupled_pool(
+    mut s: SnowSession,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    let stats: SnowStats = s.solver.step_frame_coupled_pool(meta, liq_pool, cfg)?
+    ses_step_air(mut s)?
+    stats
+}
+
+/// Everything a renderer needs for the current frame.
+pub fn SnowSession.frame(mut s: SnowSession) -> SnowFrame needs { graphics.gpu.Gpu } fails { SnowError } {
+    let mesh: SnowMesh = s.solver.mesh()?
+    for skirt in s.skirts {
+        apply_boundary_skirt(mut mesh, skirt, s.config.solver.cell)
+    }
+    let contacts: Vec<SolidContactFrame> = s.solver.all_vertex_contacts()?
+    let cling: Vec<ClingPoint> = Vec.new<ClingPoint>()
+    if !s.cling.is_empty() && !contacts.is_empty() {
+        cling = s.cling.evaluate(s.config.solver, s.solver.current_frame(), contacts.view_of())
+    }
+    let air: Vec<AirborneSnow> = Vec.new<AirborneSnow>()
+    if !s.air.is_empty_linear() {
+        air = s.air.view_linear()[0].read()?
+    }
+    SnowFrame {
+        frame: s.solver.current_frame()
+        mesh: move mesh
+        air: move air
+        contacts: move contacts
+        cling: move cling
+    }
+}

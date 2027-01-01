@@ -1,0 +1,1600 @@
+namespace ba_frames
+
+// Native Blood tests for PNG validation, decoding, encoding, statistics,
+// compress_staged and deterministic corrupt-input fuzzing.
+
+// ---------------------------------- byte / chunk helpers ----------------------------------
+
+priv fn tf2_r32_be(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24u32)
+        | (data[at + 1u64].to_u32() << 16u32)
+        | (data[at + 2u64].to_u32() << 8u32)
+        | data[at + 3u64].to_u32()
+}
+
+priv fn tf2_channels(color: u8) -> u64 {
+    if color == 0u8 {
+        1u64
+    } else if color == 2u8 {
+        3u64
+    } else if color == 4u8 {
+        2u64
+    } else if color == 6u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+priv fn tf2_bit(b: bool) -> u64 {
+    if b { 1u64 } else { 0u64 }
+}
+
+priv fn tf2_u16_to_u8(bytes: [u8], at: u64) -> u8 {
+    let v = bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32)
+    (((v + 128u32) / 257u32) & 255u32).to_u8()
+}
+
+priv fn tf2_clone_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn tf2_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf2_range_eq(a: [u8], b: [u8], start: u64, end: u64) -> bool {
+    if a.len() < end || b.len() < end {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tf2_flip_byte(data: [u8], at: u64) -> Vec<u8> {
+    let out = tf2_clone_bytes(data)
+    let b = out[at]
+    out[at] = b ^ 1u8
+    out
+}
+
+priv fn tf2_truncate(data: [u8], new_len: u64) -> Vec<u8> {
+    let out = tf2_clone_bytes(data)
+    out.truncate(new_len)
+    out
+}
+
+priv fn tf2_append_byte(data: [u8], value: u8) -> Vec<u8> {
+    let out = tf2_clone_bytes(data)
+    out.push_byte(value)
+    out
+}
+
+priv fn tf2_fix_crc(data: [u8], chunk_pos: u64) -> Vec<u8> {
+    let out = tf2_clone_bytes(data)
+    let len = tf2_r32_be(out.view_of(), chunk_pos).to_u64()
+    let crc = std.hash.crc32(out.view_of()[chunk_pos + 4u64..chunk_pos + 8u64 + len])
+    let at = chunk_pos + 8u64 + len
+    out[at] = ((crc >> 24u32) & 255u32).to_u8()
+    out[at + 1u64] = ((crc >> 16u32) & 255u32).to_u8()
+    out[at + 2u64] = ((crc >> 8u32) & 255u32).to_u8()
+    out[at + 3u64] = (crc & 255u32).to_u8()
+    out
+}
+
+priv fn tf2_bytes_hash(data: [u8]) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha.update(data)
+    std.enc.hex_32(sha.finish())
+}
+
+// ---------------------------------- PNG fixture construction ----------------------------------
+
+priv fn tf2_pattern_pixels(w: u32, h: u32, color: u8, depth: u8) -> Vec<u8> {
+    let ch = tf2_channels(color)
+    let bps: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    let stride = w.to_u64() * ch * bps
+    let total = h.to_u64() * stride
+    let out = Vec.with_capacity<u8>(total)
+    let i: u64 = 0u64
+    while i < total {
+        let y: u64 = if stride > 0u64 { i / stride } else { 0u64 }
+        let v = ((i * 37u64 + y * 13u64 + color.to_u64() * 7u64 + depth.to_u64()) % 251u64).to_u8()
+        out.push_byte(v)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tf2_abs64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+priv fn tf2_paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = tf2_abs64(p - a.to_i64())
+    let pb = tf2_abs64(p - b.to_i64())
+    let pc = tf2_abs64(p - c.to_i64())
+    if pa <= pb && pa <= pc {
+        return a
+    }
+    if pb <= pc {
+        return b
+    }
+    c
+}
+
+priv fn tf2_filter_row_into(mut out: Vec<u8>, kind: u8, raw: [u8], prev: [u8], bpp: u64) {
+    out.push_byte(kind)
+    let x: u64 = 0u64
+    while x < raw.len() {
+        let r = raw[x].to_u32()
+        let left: u32 = if x >= bpp { raw[x - bpp].to_u32() } else { 0u32 }
+        let up: u32 = if x < prev.len() { prev[x].to_u32() } else { 0u32 }
+        let diag: u32 = if x >= bpp && x < prev.len() { prev[x - bpp].to_u32() } else { 0u32 }
+        let pred: u32 = if kind == 0u8 {
+            0u32
+        } else if kind == 1u8 {
+            left
+        } else if kind == 2u8 {
+            up
+        } else if kind == 3u8 {
+            (left + up) / 2u32
+        } else {
+            tf2_paeth(left, up, diag)
+        }
+        out.push_byte(((r + 256u32 - pred) & 255u32).to_u8())
+        x = x + 1u64
+    }
+}
+
+priv fn tf2_build_pass(mut raw: Vec<u8>, pixels: [u8], w: u64, h: u64,
+    x0: u64, y0: u64, dx: u64, dy: u64, pixel_bytes: u64, filter_mode: u8)
+{
+    if w <= x0 || h <= y0 {
+        return
+    }
+    let pw = ((w - x0) + (dx - 1u64)) / dx
+    if pw == 0u64 {
+        return
+    }
+    let ph = ((h - y0) + (dy - 1u64)) / dy
+    let row_len = pw * pixel_bytes
+    let prev = Vec.filled<u8>(row_len, 0u8)
+    let cur = Vec.filled<u8>(row_len, 0u8)
+    let r: u64 = 0u64
+    while r < ph {
+        let y = y0 + r * dy
+        let col: u64 = 0u64
+        while col < pw {
+            let x = x0 + col * dx
+            let src_base = (y * w + x) * pixel_bytes
+            let dst_base = col * pixel_bytes
+            let k: u64 = 0u64
+            while k < pixel_bytes {
+                cur[dst_base + k] = pixels[src_base + k]
+                k = k + 1u64
+            }
+            col = col + 1u64
+        }
+        let kind: u8 = if filter_mode >= 5u8 { (r % 5u64).to_u8() } else { filter_mode }
+        tf2_filter_row_into(mut raw, kind, cur.view_of(), prev.view_of(), pixel_bytes)
+        let tmp = prev
+        prev = cur
+        cur = tmp
+        r = r + 1u64
+    }
+}
+
+priv fn tf2_build_raw(w: u64, h: u64, color: u8, depth: u8, interlace: u8,
+    pixels: [u8], filter_mode: u8) -> Vec<u8>
+{
+    let ch = tf2_channels(color)
+    let bps: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    let pixel_bytes = ch * bps
+    let raw = Vec.new<u8>()
+    if interlace == 0u8 {
+        tf2_build_pass(mut raw, pixels, w, h, 0u64, 0u64, 1u64, 1u64, pixel_bytes, filter_mode)
+        return raw
+    }
+    tf2_build_pass(mut raw, pixels, w, h, 0u64, 0u64, 8u64, 8u64, pixel_bytes, filter_mode)
+    tf2_build_pass(mut raw, pixels, w, h, 4u64, 0u64, 8u64, 8u64, pixel_bytes, filter_mode)
+    tf2_build_pass(mut raw, pixels, w, h, 0u64, 4u64, 4u64, 8u64, pixel_bytes, filter_mode)
+    tf2_build_pass(mut raw, pixels, w, h, 2u64, 0u64, 4u64, 4u64, pixel_bytes, filter_mode)
+    tf2_build_pass(mut raw, pixels, w, h, 0u64, 2u64, 2u64, 4u64, pixel_bytes, filter_mode)
+    tf2_build_pass(mut raw, pixels, w, h, 1u64, 0u64, 2u64, 2u64, pixel_bytes, filter_mode)
+    tf2_build_pass(mut raw, pixels, w, h, 0u64, 1u64, 1u64, 2u64, pixel_bytes, filter_mode)
+    raw
+}
+
+priv fn tf2_png_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    let buf = Vec.with_capacity<u8>(kind.len() + body.len())
+    buf.push_bytes(kind)
+    buf.push_bytes(body)
+    let crc = std.hash.crc32(buf.view_of())
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(crc)
+}
+
+priv fn tf2_chunk_bytes(kind: [u8], body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(body.len() + 12u64)
+    tf2_png_chunk(mut out, kind, body)
+    out
+}
+
+priv fn tf2_adler32(data: [u8]) -> u32 {
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    let i: u64 = 0u64
+    while i < data.len() {
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+        i = i + 1u64
+    }
+    (b << 16u32) | a
+}
+
+priv fn tf2_zlib_stored(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    let n = raw.len()
+    if n == 0u64 {
+        out.push_byte(0x01u8)
+        out.push_u16_le(0u16)
+        out.push_u16_le(65535u16)
+    } else {
+        let pos: u64 = 0u64
+        while pos < n {
+            let rem = n - pos
+            let take: u64 = if rem > 65535u64 { 65535u64 } else { rem }
+            let last = pos + take == n
+            out.push_byte(if last { 0x01u8 } else { 0x00u8 })
+            let len16 = take.to_u16()
+            out.push_u16_le(len16)
+            out.push_u16_le(65535u16 - len16)
+            out.push_bytes(raw[pos..pos + take])
+            pos = pos + take
+        }
+    }
+    out.push_u32_be(tf2_adler32(raw))
+    out
+}
+
+priv fn tf2_png_with_raw_z(w: u32, h: u32, color: u8, depth: u8, interlace: u8, z: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    out.push_bytes(sig)
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(depth)
+    ihdr.push_byte(color)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(interlace)
+    tf2_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    tf2_png_chunk(mut out, b"IDAT", z)
+    tf2_png_chunk(mut out, b"IEND", b"")
+    out
+}
+
+priv fn tf2_png_ihdr_only(w: u32, h: u32, depth: u8, color: u8, interlace: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    out.push_bytes(sig)
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(depth)
+    ihdr.push_byte(color)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(interlace)
+    tf2_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    tf2_png_chunk(mut out, b"IEND", b"")
+    out
+}
+
+priv fn tf2_png_build(w: u32, h: u32, color: u8, depth: u8, interlace: u8,
+    filter_mode: u8, pixels: [u8]) -> Vec<u8>
+{
+    let raw = tf2_build_raw(w.to_u64(), h.to_u64(), color, depth, interlace, pixels, filter_mode)
+    let z = tf2_zlib_stored(raw.view_of())
+    tf2_png_with_raw_z(w, h, color, depth, interlace, z.view_of())
+}
+
+priv fn tf2_find_chunk(data: [u8], kind: [u8]) -> Result<u64, str> {
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let len = tf2_r32_be(data, pos).to_u64()
+        if len > data.len() - pos - 12u64 {
+            return .Err("truncated PNG payload")
+        }
+        let k = data[pos + 4u64..pos + 8u64]
+        if k.len() == 4u64 && k[0u64] == kind[0u64] && k[1u64] == kind[1u64]
+            && k[2u64] == kind[2u64] && k[3u64] == kind[3u64]
+        {
+            return .Ok(pos)
+        }
+        pos = pos + len + 12u64
+    }
+    .Err("missing chunk")
+}
+
+priv fn tf2_insert_before_chunk(data: [u8], target: [u8], kind: [u8], body: [u8]) -> Result<Vec<u8>, str> {
+    let at = tf2_find_chunk(data, target)?
+    let chunk = tf2_chunk_bytes(kind, body)
+    let out = Vec.with_capacity<u8>(data.len() + chunk.len())
+    out.push_bytes(data[0u64..at])
+    out.push_bytes(chunk.view_of())
+    out.push_bytes(data[at..data.len()])
+    .Ok(out)
+}
+
+priv fn tf2_insert_before_idat(data: [u8], kind: [u8], body: [u8]) -> Result<Vec<u8>, str> {
+    tf2_insert_before_chunk(data, b"IDAT", kind, body)
+}
+
+priv fn tf2_insert_before_iend(data: [u8], kind: [u8], body: [u8]) -> Result<Vec<u8>, str> {
+    tf2_insert_before_chunk(data, b"IEND", kind, body)
+}
+
+priv fn tf2_replace_chunk_body(data: [u8], kind: [u8], body: [u8]) -> Result<Vec<u8>, str> {
+    let at = tf2_find_chunk(data, kind)?
+    let old_len = tf2_r32_be(data, at).to_u64()
+    let old_end = at + 12u64 + old_len
+    let chunk = tf2_chunk_bytes(kind, body)
+    let out = Vec.with_capacity<u8>(at + chunk.len() + (data.len() - old_end))
+    out.push_bytes(data[0u64..at])
+    out.push_bytes(chunk.view_of())
+    out.push_bytes(data[old_end..data.len()])
+    .Ok(out)
+}
+
+priv fn tf2_idat_range(data: [u8]) -> Result<(u64, u64), str> {
+    let offset: u64 = 8u64
+    let start: Option<u64> = .None
+    while offset + 12u64 <= data.len() {
+        let len = tf2_r32_be(data, offset).to_u64()
+        if len > data.len() - offset - 12u64 {
+            return .Err("truncated PNG payload")
+        }
+        let is_idat = data[offset + 4u64] == 73u8 && data[offset + 5u64] == 68u8
+            && data[offset + 6u64] == 65u8 && data[offset + 7u64] == 84u8
+        if is_idat {
+            if start is .None {
+                start = .Some(offset)
+            }
+        } else if start is .Some(s) {
+            return .Ok((s, offset))
+        }
+        offset = offset + len + 12u64
+    }
+    .Err("missing PNG raster")
+}
+
+priv fn tf2_swap_pairs(data: [u8]) -> Vec<u8> {
+    let out = tf2_clone_bytes(data)
+    let i: u64 = 0u64
+    while i + 1u64 < out.len() {
+        let a = out[i]
+        let b = out[i + 1u64]
+        out[i] = b
+        out[i + 1u64] = a
+        i = i + 2u64
+    }
+    out
+}
+
+// ---------------------------------- PNG assertions / helpers ----------------------------------
+
+priv fn tf2_check_err(data: [u8], size: [u32; 2], decode: bool, want: str) -> bool {
+    let color = Vec.new<u8>()
+    match png_check_png(data, size, decode, mut color) {
+        .Ok(_) => false
+        .Err(e) => e == want
+    }
+}
+
+priv fn tf2_decode_err(data: [u8], size: [u32; 2], want: str) -> bool {
+    match png_decode_image(data, size) {
+        .Ok(_) => false
+        .Err(e) => e == want
+    }
+}
+
+priv fn tf2_check_none(data: [u8], size: [u32; 2]) -> bool {
+    let color = Vec.new<u8>()
+    match png_check_png(data, size, true, mut color) {
+        .Ok(opt) => opt is .None
+        .Err(_) => false
+    }
+}
+
+priv fn tf2_check_ok(data: [u8], size: [u32; 2], decode: bool) -> bool {
+    let color = Vec.new<u8>()
+    match png_check_png(data, size, decode, mut color) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn tf2_verify_image(fast_expected: bool, data: [u8], size: [u32; 2],
+    want_ch: u8, want_bits: u8, want_alpha: bool, want_pixels: [u8]) -> bool
+{
+    let color = Vec.new<u8>()
+    let fast = match png_check_png(data, size, true, mut color) {
+        .Ok(v) => v
+        .Err(_) => { return false }
+    }
+    if fast_expected {
+        let .Some(fimg) = fast else { return false }
+        if fimg.width != size[0] || fimg.height != size[1] || fimg.channels != want_ch
+            || fimg.bits != want_bits || fimg.alpha != want_alpha
+        {
+            return false
+        }
+        if !tf2_slice_eq(fimg.pixels.view_of(), want_pixels) {
+            return false
+        }
+    } else {
+        if fast is .Some(_) {
+            return false
+        }
+    }
+    let img = match png_decode_image(data, size) {
+        .Ok(v) => v
+        .Err(_) => { return false }
+    }
+    if img.width != size[0] || img.height != size[1] || img.channels != want_ch
+        || img.bits != want_bits || img.alpha != want_alpha
+    {
+        return false
+    }
+    tf2_slice_eq(img.pixels.view_of(), want_pixels)
+}
+
+priv fn tf2_stats_of(img: PngImage) -> ImageStats {
+    let w = img.width
+    let h = img.height
+    let pixel_count = w.to_u64() * h.to_u64()
+    let ch = img.channels.to_u64()
+    let bps: u64 = if img.bits == 16u8 { 2u64 } else { 1u64 }
+    let in_pixel = ch * bps
+    if !img.alpha {
+        let rgb = Vec.with_capacity<u8>(pixel_count * 3u64)
+        let i: u64 = 0u64
+        while i < pixel_count {
+            let base = i * in_pixel
+            if img.bits == 8u8 {
+                if ch == 1u64 {
+                    let l = img.pixels[base]
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                } else {
+                    rgb.push_byte(img.pixels[base])
+                    rgb.push_byte(img.pixels[base + 1u64])
+                    rgb.push_byte(img.pixels[base + 2u64])
+                }
+            } else {
+                if ch == 1u64 {
+                    let l = tf2_u16_to_u8(img.pixels.view_of(), base)
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                    rgb.push_byte(l)
+                } else {
+                    rgb.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base))
+                    rgb.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base + 2u64))
+                    rgb.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base + 4u64))
+                }
+            }
+            i = i + 1u64
+        }
+        return compute_stats_rgb8(w, h, rgb.view_of())
+    }
+    let rgba = Vec.with_capacity<u8>(pixel_count * 4u64)
+    let i: u64 = 0u64
+    while i < pixel_count {
+        let base = i * in_pixel
+        if img.bits == 8u8 {
+            if ch == 2u64 {
+                let l = img.pixels[base]
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(img.pixels[base + 1u64])
+            } else {
+                rgba.push_byte(img.pixels[base])
+                rgba.push_byte(img.pixels[base + 1u64])
+                rgba.push_byte(img.pixels[base + 2u64])
+                rgba.push_byte(img.pixels[base + 3u64])
+            }
+        } else {
+            if ch == 2u64 {
+                let l = tf2_u16_to_u8(img.pixels.view_of(), base)
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(l)
+                rgba.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base + 2u64))
+            } else {
+                rgba.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base))
+                rgba.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base + 2u64))
+                rgba.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base + 4u64))
+                rgba.push_byte(tf2_u16_to_u8(img.pixels.view_of(), base + 6u64))
+            }
+        }
+        i = i + 1u64
+    }
+    compute_stats_rgba8(w, h, rgba.view_of())
+}
+
+priv fn tf2_expected_pixels_hash(color_code: u8, w: u32, h: u32, depth: u8, pixels: [u8], extra: [u8]) -> str {
+    let cbuf = Vec.with_capacity<u8>(10u64 + extra.len())
+    cbuf.push_u32_be(w)
+    cbuf.push_u32_be(h)
+    cbuf.push_byte(depth)
+    cbuf.push_byte(color_code)
+    cbuf.push_bytes(extra)
+    let sha = std.crypto.Sha256.new()
+    sha.update(std.bytes.of_str("pixels:v1"))
+    sha.update(cbuf.view_of())
+    sha.update(pixels)
+    std.enc.hex_32(sha.finish())
+}
+
+priv fn tf2_frozen(size: [u32; 2]) -> Frozen {
+    Frozen.from_digests(size, "scene:png-tests", "renderer:patterns")
+}
+
+priv fn tf2_err_is(r: Result<(), str>, want: str) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e == want
+    }
+}
+
+priv fn tf2_replace(a: str, b: str) -> Result<(), str> needs { std.sys.Fs } {
+    let res: Result<bool, str> = try {
+        std.sys.Fs.rename(a.clone(), b.clone())?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { kind, .. } => { .Err(std.sys.IoKind.message(kind)) }
+    }
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn tf2_write_mode(path: str, data: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteCreateNew, mode)?)
+    } catch {
+        std.sys.IoError { kind, .. } => { .Err(std.sys.IoKind.message(kind)) }
+    }
+    let fd = match fd_res {
+        .Ok(f) => f
+        .Err(e) => { return .Err(e) }
+    }
+    let w_res: Result<(), str> = try {
+        .Ok(std.sys.Fs.write_all(fd, data)?)
+    } catch {
+        std.sys.IoError { kind, .. } => { .Err(std.sys.IoKind.message(kind)) }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    w_res
+}
+
+// ---------------------------------- deterministic fuzz helpers ----------------------------------
+
+priv fn tf2_splitmix_next(mut state: u64) -> u64 {
+    state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let z = state
+    z = z ^ (z >> 30u64)
+    z = std.u64.wrapping_mul(z, 0xbf58476d1ce4e5b9u64)
+    z = z ^ (z >> 27u64)
+    z = std.u64.wrapping_mul(z, 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn tf2_mutate(base: [u8], seed: u64, index: u64) -> Vec<u8> {
+    let st: u64 = seed ^ std.u64.wrapping_mul(index + 1u64, 0xd1b54a32d192ed03u64)
+    let r1 = tf2_splitmix_next(mut st)
+    let r2 = tf2_splitmix_next(mut st)
+    let r3 = tf2_splitmix_next(mut st)
+    let out = tf2_clone_bytes(base)
+    let n = out.len()
+    if n == 0u64 {
+        out.push_byte(r1.to_u8())
+        return out
+    }
+    let mode = (r1 % 5u64).to_u8()
+    if mode == 0u8 {
+        let pos = r2 % n
+        let b = out[pos]
+        let bit = (1u32 << (r3 % 8u64).to_u32()).to_u8()
+        out[pos] = b ^ bit
+        return out
+    }
+    if mode == 1u8 {
+        out.truncate(r2 % (n + 1u64))
+        return out
+    }
+    if mode == 2u8 {
+        let count = 1u64 + (r2 % 4u64)
+        let k: u64 = 0u64
+        while k < count {
+            out.push_byte(r3.to_u8())
+            k = k + 1u64
+        }
+        return out
+    }
+    if mode == 3u8 {
+        let pos = r2 % n
+        out[pos] = r3.to_u8()
+        return out
+    }
+    let pos = r2 % (n + 1u64)
+    let ins = Vec.with_capacity<u8>(n + 1u64)
+    ins.push_bytes(out[0u64..pos])
+    ins.push_byte(r3.to_u8())
+    ins.push_bytes(out[pos..n])
+    ins
+}
+
+priv fn tf2_fuzz_sig(base: [u8], seed: u64, index: u64, size: [u32; 2], proof: Frozen)
+    -> str needs { FramesOs }
+{
+    let data = tf2_mutate(base, seed, index)
+    let color = Vec.new<u8>()
+    let csig = match png_check_png(data.view_of(), size, true, mut color) {
+        .Ok(.Some(img)) => "S:${img.width}x${img.height}:${img.channels}:${img.bits}:${tf2_bit(img.alpha)}:${img.pixels.len()}:${tf2_bytes_hash(img.pixels.view_of())}"
+        .Ok(.None) => "S:none"
+        .Err(e) => "E:${e}"
+    }
+    let dsig = match png_decode_image(data.view_of(), size) {
+        .Ok(img) => "D:${img.width}x${img.height}:${img.channels}:${img.bits}:${tf2_bit(img.alpha)}:${img.pixels.len()}:${tf2_bytes_hash(img.pixels.view_of())}"
+        .Err(e) => "DE:${e}"
+    }
+    let vsig = match verify_frame(proof, 3i32, data.view_of()) {
+        .Ok(r) => "V:${r.pixels}:${r.depth}:${tf2_bit(r.alpha)}:${r.bytes}:${std.f32.to_bits(r.stats.mean_luma)}:${std.f32.to_bits(r.stats.std_luma)}:${std.f32.to_bits(r.stats.clipped_pct)}:${tf2_bit(r.stats.is_blank)}"
+        .Err(e) => "VE:${e}"
+    }
+    "${csig}|${dsig}|${vsig}"
+}
+
+priv fn tf2_verify_err(proof: Frozen, frame: i32, data: [u8]) -> bool needs { FramesOs } {
+    match verify_frame(proof, frame, data) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn tf2_decode_no_trap(data: [u8], size: [u32; 2]) -> bool {
+    match png_decode_image(data, size) {
+        .Ok(_) => true
+        .Err(_) => true
+    }
+}
+
+// ---------------------------------- tests ----------------------------------
+
+test "png encodes rgb8 and rgba8 and verifies receipts" {
+    provide { std.sys.Host, FramesOs } {
+        let size: [u32; 2] = [6u32, 4u32]
+        let rgb = tf2_pattern_pixels(6u32, 4u32, 2u8, 8u8)
+        let png_rgb = match encode_png_rgb8(6u32, 4u32, rgb.view_of()) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let png_rgb2 = match encode_png_rgb8(6u32, 4u32, rgb.view_of()) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_slice_eq(png_rgb.view_of(), png_rgb2.view_of())
+        assert png_rgb.len() > 33u64
+        assert tf2_verify_image(true, png_rgb.view_of(), size, 3u8, 8u8, false, rgb.view_of())
+        let bad_rgb = match encode_png_rgb8(6u32, 4u32, rgb.view_of()[0u64..rgb.len() - 1u64]) {
+            .Ok(_) => false
+            .Err(e) => e == "RGB buffer has ${rgb.len() - 1u64} bytes for a 6x4 image"
+        }
+        assert bad_rgb
+        let empty_rgb_err = match encode_png_rgb8(4u32, 4u32, []) {
+            .Ok(_) => ""
+            .Err(e) => e
+        }
+        assert empty_rgb_err == "RGB buffer has 0 bytes for a 4x4 image"
+
+        let rgba = tf2_pattern_pixels(6u32, 4u32, 6u8, 8u8)
+        let png_rgba = match encode_png_rgba8(6u32, 4u32, rgba.view_of()) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_verify_image(true, png_rgba.view_of(), size, 4u8, 8u8, true, rgba.view_of())
+        let bad_rgba = match encode_png_rgba8(6u32, 4u32, rgba.view_of()[0u64..rgba.len() - 2u64]) {
+            .Ok(_) => false
+            .Err(e) => e == "RGBA buffer has ${rgba.len() - 2u64} bytes for a 6x4 image"
+        }
+        assert bad_rgba
+
+        let srgb_chunk = tf2_chunk_bytes(b"sRGB", [0u8])
+        let proof = tf2_frozen(size)
+        let rgb_rec_res = verify_frame(proof, 7i32, png_rgb.view_of())
+        let rgb_rec = match rgb_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let key_res = proof.frame_key(7i32)
+        let key = match key_res {
+            .Ok(k) => k
+            .Err(_) => { assert false; return }
+        }
+        assert rgb_rec.frame == 7i32
+        assert rgb_rec.key == key
+        assert rgb_rec.blob == frm_sha256_hex(png_rgb.view_of())
+        assert rgb_rec.bytes == png_rgb.len()
+        assert rgb_rec.depth == 8u8
+        assert !rgb_rec.alpha
+        assert rgb_rec.format == .Png
+        assert rgb_rec.pixels == tf2_expected_pixels_hash(2u8, 6u32, 4u32, 8u8, rgb.view_of(), srgb_chunk.view_of())
+        let rgb_img = match png_decode_image(png_rgb.view_of(), size) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ImageStats.eq(rgb_rec.stats, tf2_stats_of(rgb_img))
+
+        let rgba_rec_res = verify_frame(proof, 7i32, png_rgba.view_of())
+        let rgba_rec = match rgba_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert rgba_rec.frame == 7i32
+        assert rgba_rec.key == key
+        assert rgba_rec.blob == frm_sha256_hex(png_rgba.view_of())
+        assert rgba_rec.depth == 8u8
+        assert rgba_rec.alpha
+        assert rgba_rec.pixels != rgb_rec.pixels
+        assert rgba_rec.pixels == tf2_expected_pixels_hash(6u8, 6u32, 4u32, 8u8, rgba.view_of(), srgb_chunk.view_of())
+        let rgba_img = match png_decode_image(png_rgba.view_of(), size) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ImageStats.eq(rgba_rec.stats, tf2_stats_of(rgba_img))
+        let key_other_res = proof.frame_key(8i32)
+        let key_other = match key_other_res {
+            .Ok(k) => k
+            .Err(_) => { assert false; return }
+        }
+        assert key_other != key
+    }
+}
+
+test "png decode handles all five filter types" {
+    let size: [u32; 2] = [8u32, 6u32]
+    let pixels = tf2_pattern_pixels(8u32, 6u32, 2u8, 8u8)
+    let f: u8 = 0u8
+    while f < 5u8 {
+        let png = tf2_png_build(8u32, 6u32, 2u8, 8u8, 0u8, f, pixels.view_of())
+        assert tf2_verify_image(true, png.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+        f = f + 1u8
+    }
+    let rgba_pixels = tf2_pattern_pixels(7u32, 5u32, 6u8, 8u8)
+    let rgba_size: [u32; 2] = [7u32, 5u32]
+    let mixed = tf2_png_build(7u32, 5u32, 6u8, 8u8, 0u8, 5u8, rgba_pixels.view_of())
+    assert tf2_verify_image(true, mixed.view_of(), rgba_size, 4u8, 8u8, true, rgba_pixels.view_of())
+
+    let gray_pixels = tf2_pattern_pixels(5u32, 4u32, 0u8, 8u8)
+    let gray_size: [u32; 2] = [5u32, 4u32]
+    let gray = tf2_png_build(5u32, 4u32, 0u8, 8u8, 0u8, 4u8, gray_pixels.view_of())
+    assert tf2_check_none(gray.view_of(), gray_size)
+    assert tf2_verify_image(false, gray.view_of(), gray_size, 1u8, 8u8, false, gray_pixels.view_of())
+
+    let ga_pixels = tf2_pattern_pixels(5u32, 4u32, 4u8, 8u8)
+    let ga = tf2_png_build(5u32, 4u32, 4u8, 8u8, 0u8, 3u8, ga_pixels.view_of())
+    assert tf2_check_none(ga.view_of(), gray_size)
+    assert tf2_verify_image(false, ga.view_of(), gray_size, 2u8, 8u8, true, ga_pixels.view_of())
+}
+
+test "png decode handles gray, gray-alpha and 16-bit formats plus tRNS" {
+    let size34: [u32; 2] = [4u32, 3u32]
+    let gray8 = tf2_pattern_pixels(4u32, 3u32, 0u8, 8u8)
+    let png_gray8 = tf2_png_build(4u32, 3u32, 0u8, 8u8, 0u8, 2u8, gray8.view_of())
+    assert tf2_check_none(png_gray8.view_of(), size34)
+    assert tf2_verify_image(false, png_gray8.view_of(), size34, 1u8, 8u8, false, gray8.view_of())
+
+    let ga8 = tf2_pattern_pixels(4u32, 3u32, 4u8, 8u8)
+    let png_ga8 = tf2_png_build(4u32, 3u32, 4u8, 8u8, 0u8, 1u8, ga8.view_of())
+    assert tf2_check_none(png_ga8.view_of(), size34)
+    assert tf2_verify_image(false, png_ga8.view_of(), size34, 2u8, 8u8, true, ga8.view_of())
+
+    let gray16 = tf2_pattern_pixels(3u32, 2u32, 0u8, 16u8)
+    let png_gray16 = tf2_png_build(3u32, 2u32, 0u8, 16u8, 0u8, 3u8, gray16.view_of())
+    let exp_gray16 = tf2_swap_pairs(gray16.view_of())
+    assert tf2_check_none(png_gray16.view_of(), [3u32, 2u32])
+    assert tf2_verify_image(false, png_gray16.view_of(), [3u32, 2u32], 1u8, 16u8, false, exp_gray16.view_of())
+
+    let ga16 = tf2_pattern_pixels(3u32, 2u32, 4u8, 16u8)
+    let png_ga16 = tf2_png_build(3u32, 2u32, 4u8, 16u8, 0u8, 4u8, ga16.view_of())
+    let exp_ga16 = tf2_swap_pairs(ga16.view_of())
+    assert tf2_check_none(png_ga16.view_of(), [3u32, 2u32])
+    assert tf2_verify_image(false, png_ga16.view_of(), [3u32, 2u32], 2u8, 16u8, true, exp_ga16.view_of())
+
+    let rgb16 = tf2_pattern_pixels(3u32, 2u32, 2u8, 16u8)
+    let png_rgb16 = tf2_png_build(3u32, 2u32, 2u8, 16u8, 0u8, 0u8, rgb16.view_of())
+    let exp_rgb16 = tf2_swap_pairs(rgb16.view_of())
+    assert tf2_check_none(png_rgb16.view_of(), [3u32, 2u32])
+    assert tf2_verify_image(false, png_rgb16.view_of(), [3u32, 2u32], 3u8, 16u8, false, exp_rgb16.view_of())
+
+    let rgba16 = tf2_pattern_pixels(3u32, 2u32, 6u8, 16u8)
+    let png_rgba16 = tf2_png_build(3u32, 2u32, 6u8, 16u8, 0u8, 0u8, rgba16.view_of())
+    let exp_rgba16 = tf2_swap_pairs(rgba16.view_of())
+    assert tf2_check_none(png_rgba16.view_of(), [3u32, 2u32])
+    assert tf2_verify_image(false, png_rgba16.view_of(), [3u32, 2u32], 4u8, 16u8, true, exp_rgba16.view_of())
+
+    // tRNS colour key on RGB8 (2x1): first pixel matches key -> alpha 0, second -> 255.
+    let rgb_key_pixels: [u8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    let rgb_key_base = tf2_png_build(2u32, 1u32, 2u8, 8u8, 0u8, 0u8, rgb_key_pixels)
+    let trns_rgb_body: [u8; 6] = [0u8, 10u8, 0u8, 20u8, 0u8, 30u8]
+    let trns_rgb_res = tf2_insert_before_idat(rgb_key_base.view_of(), b"tRNS", trns_rgb_body)
+    let trns_rgb = match trns_rgb_res {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert tf2_check_none(trns_rgb.view_of(), [2u32, 1u32])
+    let want_trns_rgb: [u8] = [10u8, 20u8, 30u8, 0u8, 40u8, 50u8, 60u8, 255u8]
+    assert tf2_verify_image(false, trns_rgb.view_of(), [2u32, 1u32], 4u8, 8u8, true, want_trns_rgb)
+
+    // tRNS colour key on Gray8 (2x1).
+    let gray_key_pixels: [u8] = [128u8, 200u8]
+    let gray_key_base = tf2_png_build(2u32, 1u32, 0u8, 8u8, 0u8, 0u8, gray_key_pixels)
+    let trns_gray_body: [u8; 2] = [0u8, 128u8]
+    let trns_gray_res = tf2_insert_before_idat(gray_key_base.view_of(), b"tRNS", trns_gray_body)
+    let trns_gray = match trns_gray_res {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert tf2_check_none(trns_gray.view_of(), [2u32, 1u32])
+    let want_trns_gray: [u8] = [128u8, 0u8, 200u8, 255u8]
+    assert tf2_verify_image(false, trns_gray.view_of(), [2u32, 1u32], 2u8, 8u8, true, want_trns_gray)
+}
+
+test "png adam7 interlaced decoding across sizes and formats" {
+    provide { std.sys.Host, FramesOs } {
+        let sizes: Vec<[u32; 2]> = [[1u32, 1u32], [2u32, 3u32], [9u32, 9u32], [13u32, 11u32]]
+        let si: u64 = 0u64
+        while si < sizes.len() {
+            let w = sizes[si][0]
+            let h = sizes[si][1]
+            let size: [u32; 2] = [w, h]
+
+            let rgb = tf2_pattern_pixels(w, h, 2u8, 8u8)
+            let iz = tf2_png_build(w, h, 2u8, 8u8, 1u8, 5u8, rgb.view_of())
+            assert tf2_check_none(iz.view_of(), size)
+            assert tf2_verify_image(false, iz.view_of(), size, 3u8, 8u8, false, rgb.view_of())
+
+            let rgba = tf2_pattern_pixels(w, h, 6u8, 8u8)
+            let ia = tf2_png_build(w, h, 6u8, 8u8, 1u8, 5u8, rgba.view_of())
+            assert tf2_check_none(ia.view_of(), size)
+            assert tf2_verify_image(false, ia.view_of(), size, 4u8, 8u8, true, rgba.view_of())
+
+            let gray = tf2_pattern_pixels(w, h, 0u8, 8u8)
+            let ig = tf2_png_build(w, h, 0u8, 8u8, 1u8, 4u8, gray.view_of())
+            assert tf2_check_none(ig.view_of(), size)
+            assert tf2_verify_image(false, ig.view_of(), size, 1u8, 8u8, false, gray.view_of())
+
+            let rgba16 = tf2_pattern_pixels(w, h, 6u8, 16u8)
+            let i16 = tf2_png_build(w, h, 6u8, 16u8, 1u8, 2u8, rgba16.view_of())
+            let exp16 = tf2_swap_pairs(rgba16.view_of())
+            assert tf2_check_none(i16.view_of(), size)
+            assert tf2_verify_image(false, i16.view_of(), size, 4u8, 16u8, true, exp16.view_of())
+
+            // Stats of an interlaced frame match the same pixels stored without interlacing.
+            let proof = tf2_frozen(size)
+            let plain = tf2_png_build(w, h, 6u8, 8u8, 0u8, 0u8, rgba.view_of())
+            let rec_i_res = verify_frame(proof, 1i32, ia.view_of())
+            let rec_i = match rec_i_res {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            let rec_p_res = verify_frame(proof, 1i32, plain.view_of())
+            let rec_p = match rec_p_res {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            assert ImageStats.eq(rec_i.stats, rec_p.stats)
+            assert rec_i.pixels == rec_p.pixels
+            assert rec_i.depth == 8u8 && rec_i.alpha
+            si = si + 1u64
+        }
+    }
+}
+
+test "png ancillary chunks before and after idat" {
+    provide { std.sys.Host, FramesOs } {
+        let size: [u32; 2] = [4u32, 4u32]
+        let pixels = tf2_pattern_pixels(4u32, 4u32, 2u8, 8u8)
+        let base = tf2_png_build(4u32, 4u32, 2u8, 8u8, 0u8, 1u8, pixels.view_of())
+        assert tf2_verify_image(true, base.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+        let proof = tf2_frozen(size)
+        let base_rec_res = verify_frame(proof, 1i32, base.view_of())
+        let base_rec = match base_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert base_rec.pixels == tf2_expected_pixels_hash(2u8, 4u32, 4u32, 8u8, pixels.view_of(), [])
+
+        let pre_text_res = tf2_insert_before_idat(base.view_of(), b"tEXt", b"Comment\x00hello")
+        let pre_text = match pre_text_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_verify_image(true, pre_text.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+        let pre_text_rec_res = verify_frame(proof, 1i32, pre_text.view_of())
+        let pre_text_rec = match pre_text_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert pre_text_rec.pixels == base_rec.pixels
+        assert pre_text_rec.blob != base_rec.blob
+        assert pre_text_rec.bytes > base_rec.bytes
+
+        let post_text_res = tf2_insert_before_iend(base.view_of(), b"tEXt", b"Time\x00stamp")
+        let post_text = match post_text_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_check_none(post_text.view_of(), size)
+        assert tf2_verify_image(false, post_text.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+        let post_text_rec_res = verify_frame(proof, 1i32, post_text.view_of())
+        let post_text_rec = match post_text_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert post_text_rec.pixels == base_rec.pixels
+        assert post_text_rec.blob != base_rec.blob
+
+        let srgb_body: [u8; 1] = [0u8]
+        let pre_srgb_res = tf2_insert_before_idat(base.view_of(), b"sRGB", srgb_body)
+        let pre_srgb = match pre_srgb_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_verify_image(true, pre_srgb.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+        let pre_srgb_rec_res = verify_frame(proof, 1i32, pre_srgb.view_of())
+        let pre_srgb_rec = match pre_srgb_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert pre_srgb_rec.pixels != base_rec.pixels
+        assert ImageStats.eq(pre_srgb_rec.stats, base_rec.stats)
+
+        let gama_body: [u8; 4] = [0u8, 0u8, 0xb1u8, 0x8fu8]
+        let pre_gama_res = tf2_insert_before_idat(pre_srgb.view_of(), b"gAMA", gama_body)
+        let pre_gama = match pre_gama_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_verify_image(true, pre_gama.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+        let pre_gama_rec_res = verify_frame(proof, 1i32, pre_gama.view_of())
+        let pre_gama_rec = match pre_gama_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert pre_gama_rec.pixels != pre_srgb_rec.pixels
+        assert pre_gama_rec.pixels != base_rec.pixels
+
+        let post_srgb_res = tf2_insert_before_iend(base.view_of(), b"sRGB", srgb_body)
+        let post_srgb = match post_srgb_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_check_none(post_srgb.view_of(), size)
+        assert tf2_verify_image(false, post_srgb.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+        let post_srgb_rec_res = verify_frame(proof, 1i32, post_srgb.view_of())
+        let post_srgb_rec = match post_srgb_rec_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert post_srgb_rec.pixels != base_rec.pixels
+
+        let both_res = tf2_insert_before_iend(pre_text.view_of(), b"tEXt", b"Time\x00stamp")
+        let both = match both_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_check_none(both.view_of(), size)
+        assert tf2_verify_image(false, both.view_of(), size, 3u8, 8u8, false, pixels.view_of())
+    }
+}
+
+test "png check and decode reject malformed structures with exact errors" {
+    provide { std.sys.Host, FramesOs } {
+        let size: [u32; 2] = [4u32, 4u32]
+        let pixels = tf2_pattern_pixels(4u32, 4u32, 2u8, 8u8)
+        let base = tf2_png_build(4u32, 4u32, 2u8, 8u8, 0u8, 0u8, pixels.view_of())
+        let proof = tf2_frozen(size)
+
+        assert tf2_check_err([], size, true, "empty or invalid PNG")
+        assert tf2_decode_err([], size, "empty or invalid PNG")
+        let short_sig: [u8; 7] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8]
+        assert tf2_check_err(short_sig, size, true, "empty or invalid PNG")
+        assert tf2_decode_err(short_sig, size, "empty or invalid PNG")
+
+        let idat_pos_res = tf2_find_chunk(base.view_of(), b"IDAT")
+        let idat_pos = match idat_pos_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+
+        let bad_crc = tf2_flip_byte(base.view_of(), idat_pos + 8u64)
+        assert tf2_check_err(bad_crc.view_of(), size, true, "PNG CRC mismatch")
+        assert tf2_check_err(bad_crc.view_of(), size, false, "PNG CRC mismatch")
+        assert tf2_verify_err(proof, 1i32, bad_crc.view_of())
+        assert tf2_check_err(base.view_of(), size, true, "PNG CRC mismatch") == false
+
+        let iend_crc = tf2_flip_byte(base.view_of(), base.len() - 1u64)
+        assert tf2_check_err(iend_crc.view_of(), size, true, "PNG CRC mismatch")
+        assert tf2_verify_err(proof, 1i32, iend_crc.view_of())
+
+        let trunc4 = tf2_truncate(base.view_of(), base.len() - 4u64)
+        assert tf2_check_err(trunc4.view_of(), size, true, "truncated PNG: missing IEND")
+        assert tf2_decode_err(trunc4.view_of(), size, "failed to decode PNG: truncated chunk")
+        let no_iend = tf2_truncate(base.view_of(), base.len() - 12u64)
+        assert tf2_check_err(no_iend.view_of(), size, true, "truncated PNG: missing IEND")
+        assert tf2_decode_err(no_iend.view_of(), size, "truncated PNG: missing IEND")
+
+        let trunc_chunk = tf2_truncate(base.view_of(), idat_pos + 13u64)
+        assert tf2_check_err(trunc_chunk.view_of(), size, true, "truncated PNG chunk")
+        assert tf2_decode_err(trunc_chunk.view_of(), size, "failed to decode PNG: truncated chunk")
+
+        let size_other: [u32; 2] = [3u32, 4u32]
+        assert tf2_check_err(base.view_of(), size_other, true, "expected PNG dimensions 3x4")
+        assert tf2_decode_err(base.view_of(), size_other, "expected PNG dimensions 3x4")
+        let proof_other = tf2_frozen(size_other)
+        assert tf2_verify_err(proof_other, 1i32, base.view_of())
+
+        let ihdr_body = base.view_of()[16u64..29u64]
+        let dup_res = tf2_insert_before_idat(base.view_of(), b"IHDR", ihdr_body)
+        let dup = match dup_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_check_err(dup.view_of(), size, true, "duplicate PNG header")
+        assert tf2_decode_err(dup.view_of(), size, "failed to decode PNG: invalid IHDR placement")
+
+        let actl_body: [u8; 8] = [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+        let actl_res = tf2_insert_before_idat(base.view_of(), b"acTL", actl_body)
+        let actl = match actl_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_check_err(actl.view_of(), size, true, "animated PNG is not a single source frame")
+        assert tf2_check_err(actl.view_of(), size, false, "animated PNG is not a single source frame")
+        assert tf2_verify_err(proof, 1i32, actl.view_of())
+        let actl_img_res = png_decode_image(actl.view_of(), size)
+        let actl_img = match actl_img_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_slice_eq(actl_img.pixels.view_of(), pixels.view_of())
+
+        let raw = tf2_build_raw(4u64, 4u64, 2u8, 8u8, 0u8, pixels.view_of(), 0u8)
+        let z = tf2_zlib_stored(raw.view_of())
+        let z_trail = tf2_append_byte(z.view_of(), 0u8)
+        let trail_res = tf2_replace_chunk_body(base.view_of(), b"IDAT", z_trail.view_of())
+        let trail = match trail_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_check_err(trail.view_of(), size, true, "trailing PNG image data")
+        assert tf2_decode_err(trail.view_of(), size, "trailing PNG image data")
+        let z_stream2: [u8; 11] = [0x78u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0xffu8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        let z_both = tf2_clone_bytes(z.view_of())
+        z_both.push_bytes(z_stream2)
+        let trail2_res = tf2_replace_chunk_body(base.view_of(), b"IDAT", z_both.view_of())
+        let trail2 = match trail2_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_check_err(trail2.view_of(), size, true, "trailing PNG image data")
+        assert tf2_decode_err(trail2.view_of(), size, "trailing PNG image data")
+
+        let after_iend = tf2_append_byte(base.view_of(), 0u8)
+        assert tf2_check_err(after_iend.view_of(), size, true, "invalid PNG end")
+        assert tf2_decode_no_trap(after_iend.view_of(), size)
+
+        let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+        let no_hdr = Vec.new<u8>()
+        no_hdr.push_bytes(sig)
+        tf2_png_chunk(mut no_hdr, b"IDAT", z.view_of())
+        tf2_png_chunk(mut no_hdr, b"IEND", b"")
+        assert tf2_check_err(no_hdr.view_of(), size, true, "missing PNG header")
+        assert tf2_decode_err(no_hdr.view_of(), size, "missing PNG header")
+
+        let bad_color = tf2_png_build(2u32, 2u32, 3u8, 8u8, 0u8, 0u8, [])
+        assert tf2_check_err(bad_color.view_of(), [2u32, 2u32], true, "unsupported PNG color")
+        assert tf2_decode_err(bad_color.view_of(), [2u32, 2u32], "failed to decode PNG: unsupported IHDR")
+
+        let bad_depth_pixels = tf2_pattern_pixels(2u32, 2u32, 2u8, 8u8)
+        let bad_depth = tf2_png_build(2u32, 2u32, 2u8, 4u8, 0u8, 0u8, bad_depth_pixels.view_of())
+        assert tf2_check_err(bad_depth.view_of(), [2u32, 2u32], true, "invalid PNG raster")
+        assert tf2_decode_err(bad_depth.view_of(), [2u32, 2u32], "failed to decode PNG: unsupported IHDR")
+
+        let bad_interlace = tf2_png_build(2u32, 2u32, 2u8, 8u8, 2u8, 0u8, bad_depth_pixels.view_of())
+        assert tf2_check_err(bad_interlace.view_of(), [2u32, 2u32], true, "invalid PNG raster")
+        assert tf2_decode_err(bad_interlace.view_of(), [2u32, 2u32], "failed to decode PNG: unsupported IHDR")
+
+        let zero_dims = tf2_png_build(0u32, 2u32, 2u8, 8u8, 0u8, 0u8, [])
+        assert tf2_check_err(zero_dims.view_of(), [0u32, 2u32], true, "invalid PNG raster")
+        assert tf2_decode_err(zero_dims.view_of(), [0u32, 2u32], "invalid PNG raster")
+
+        // Invalid filter byte 5 on the first row: fast check declines, full decode rejects.
+        let raw_bad_filter = tf2_clone_bytes(raw.view_of())
+        let row_len = 1u64 + 4u64 * 3u64
+        raw_bad_filter[0u64] = 5u8
+        raw_bad_filter[row_len] = 5u8
+        let z_bad_filter = tf2_zlib_stored(raw_bad_filter.view_of())
+        let bad_filter = tf2_png_with_raw_z(4u32, 4u32, 2u8, 8u8, 0u8, z_bad_filter.view_of())
+        assert tf2_check_none(bad_filter.view_of(), size)
+        assert tf2_decode_err(bad_filter.view_of(), size, "failed to decode PNG: invalid row filter")
+        assert tf2_verify_err(proof, 1i32, bad_filter.view_of())
+
+        let short_raw = tf2_truncate(raw.view_of(), raw.len() - 1u64)
+        let z_short = tf2_zlib_stored(short_raw.view_of())
+        let short_png = tf2_png_with_raw_z(4u32, 4u32, 2u8, 8u8, 0u8, z_short.view_of())
+        assert tf2_check_err(short_png.view_of(), size, true, "wrong PNG scanline count")
+        assert tf2_decode_err(short_png.view_of(), size, "wrong PNG scanline count")
+
+        let rgba_pixels = tf2_pattern_pixels(2u32, 2u32, 6u8, 8u8)
+        let rgba_base = tf2_png_build(2u32, 2u32, 6u8, 8u8, 0u8, 0u8, rgba_pixels.view_of())
+        let trns_alpha_res = tf2_insert_before_idat(rgba_base.view_of(), b"tRNS", [0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        let trns_alpha = match trns_alpha_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert tf2_decode_err(trns_alpha.view_of(), [2u32, 2u32], "failed to decode PNG: tRNS on alpha color")
+    }
+}
+
+test "image stats exact values for uniform black clipped and silhouettes" {
+    let uniform_rgb: [u8; 12] = [10u8, 20u8, 30u8, 10u8, 20u8, 30u8, 10u8, 20u8, 30u8, 10u8, 20u8, 30u8]
+    let u = compute_stats_rgb8(2u32, 2u32, uniform_rgb)
+    assert u.width == 2u32 && u.height == 2u32
+    assert u.mean_luma == 0.0729f32
+    assert u.min_luma == 0.0729f32
+    assert u.max_luma == 0.0729f32
+    assert u.std_luma == 0.0f32
+    assert u.clipped_pct == 0.0f32
+    assert u.is_blank
+
+    let black_rgb: [u8; 12] = [0u8; 12]
+    let b = compute_stats_rgb8(2u32, 2u32, black_rgb)
+    assert b.mean_luma == 0.0f32 && b.min_luma == 0.0f32 && b.max_luma == 0.0f32
+    assert b.std_luma == 0.0f32 && b.clipped_pct == 0.0f32 && b.is_blank
+
+    let clip_rgb: [u8; 6] = [255u8, 255u8, 255u8, 0u8, 0u8, 0u8]
+    let c = compute_stats_rgb8(2u32, 1u32, clip_rgb)
+    assert c.mean_luma == 0.5f32
+    assert c.min_luma == 0.0f32
+    assert c.max_luma == 1.0f32
+    assert c.std_luma == 0.5f32
+    assert c.clipped_pct == 50.0f32
+    assert !c.is_blank
+
+    let clip3_rgb: [u8; 9] = [255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let c3 = compute_stats_rgb8(3u32, 1u32, clip3_rgb)
+    assert c3.mean_luma == 0.3333f32
+    assert c3.std_luma == 0.4714f32
+    assert c3.clipped_pct == 33.33f32
+    assert !c3.is_blank
+
+    let thresh_rgb: [u8; 6] = [254u8, 254u8, 254u8, 253u8, 253u8, 253u8]
+    let th = compute_stats_rgb8(2u32, 1u32, thresh_rgb)
+    assert th.clipped_pct == 50.0f32
+    assert th.min_luma < 0.995f32
+    assert th.max_luma > 0.995f32
+
+    let zero_rgb: [u8; 0] = []
+    let zr = compute_stats_rgb8(0u32, 0u32, zero_rgb)
+    assert zr.mean_luma == 0.0f32 && zr.std_luma == 0.0f32 && zr.clipped_pct == 0.0f32 && zr.is_blank
+    let zra = compute_stats_rgba8(4u32, 4u32, [])
+    assert zra.width == 4u32 && zra.height == 4u32
+    assert zra.mean_luma == 0.0f32 && zra.std_luma == 0.0f32 && zra.clipped_pct == 0.0f32 && zra.is_blank
+
+    // Silhouette: one opaque white pixel over three transparent pixels.
+    let sil: [u8; 16] = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let s = compute_stats_rgba8(2u32, 2u32, sil)
+    assert s.width == 2u32 && s.height == 2u32
+    assert s.mean_luma == 0.25f32
+    assert s.min_luma == 0.0f32
+    assert s.max_luma == 1.0f32
+    assert s.std_luma == 0.433f32
+    assert s.clipped_pct == 25.0f32
+    assert !s.is_blank
+
+    // Fully transparent frame with non-zero RGB is blank.
+    let clear: [u8; 16] = [200u8, 100u8, 50u8, 0u8, 200u8, 100u8, 50u8, 0u8, 200u8, 100u8, 50u8, 0u8, 200u8, 100u8, 50u8, 0u8]
+    let cl = compute_stats_rgba8(2u32, 2u32, clear)
+    assert cl.mean_luma == 0.0f32 && cl.max_luma == 0.0f32 && cl.std_luma == 0.0f32
+    assert cl.clipped_pct == 0.0f32 && cl.is_blank
+
+    // Uniform opaque RGBA color has no visible variation and is blank.
+    let flat: [u8; 16] = [40u8, 80u8, 120u8, 255u8, 40u8, 80u8, 120u8, 255u8, 40u8, 80u8, 120u8, 255u8, 40u8, 80u8, 120u8, 255u8]
+    let fl = compute_stats_rgba8(2u32, 2u32, flat)
+    assert fl.std_luma == 0.0f32 && fl.clipped_pct == 0.0f32 && fl.is_blank
+    assert fl.mean_luma > 0.0f32
+}
+
+test "verify_frame reports depth alpha stats and pixel hashes for all decodable formats" {
+    provide { std.sys.Host, FramesOs } {
+        let size43: [u32; 2] = [4u32, 3u32]
+        let proof = tf2_frozen(size43)
+
+        let gray8 = tf2_pattern_pixels(4u32, 3u32, 0u8, 8u8)
+        let png_gray8 = tf2_png_build(4u32, 3u32, 0u8, 8u8, 0u8, 2u8, gray8.view_of())
+        let rec_g8_res = verify_frame(proof, 1i32, png_gray8.view_of())
+        let rec_g8 = match rec_g8_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let img_g8 = match png_decode_image(png_gray8.view_of(), size43) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert rec_g8.depth == 8u8 && !rec_g8.alpha
+        assert rec_g8.pixels == tf2_expected_pixels_hash(0u8, 4u32, 3u32, 8u8, img_g8.pixels.view_of(), [])
+        assert ImageStats.eq(rec_g8.stats, tf2_stats_of(img_g8))
+
+        let ga8 = tf2_pattern_pixels(4u32, 3u32, 4u8, 8u8)
+        let png_ga8 = tf2_png_build(4u32, 3u32, 4u8, 8u8, 0u8, 1u8, ga8.view_of())
+        let rec_ga_res = verify_frame(proof, 2i32, png_ga8.view_of())
+        let rec_ga = match rec_ga_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let img_ga = match png_decode_image(png_ga8.view_of(), size43) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert rec_ga.depth == 8u8 && rec_ga.alpha
+        assert rec_ga.pixels == tf2_expected_pixels_hash(4u8, 4u32, 3u32, 8u8, img_ga.pixels.view_of(), [])
+        assert ImageStats.eq(rec_ga.stats, tf2_stats_of(img_ga))
+
+        let rgb16 = tf2_pattern_pixels(4u32, 3u32, 2u8, 16u8)
+        let png_rgb16 = tf2_png_build(4u32, 3u32, 2u8, 16u8, 0u8, 3u8, rgb16.view_of())
+        let rec_r16_res = verify_frame(proof, 3i32, png_rgb16.view_of())
+        let rec_r16 = match rec_r16_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let img_r16 = match png_decode_image(png_rgb16.view_of(), size43) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert rec_r16.depth == 16u8 && !rec_r16.alpha
+        assert rec_r16.pixels == tf2_expected_pixels_hash(2u8, 4u32, 3u32, 16u8, img_r16.pixels.view_of(), [])
+        assert ImageStats.eq(rec_r16.stats, tf2_stats_of(img_r16))
+
+        let rgba16 = tf2_pattern_pixels(4u32, 3u32, 6u8, 16u8)
+        let png_rgba16 = tf2_png_build(4u32, 3u32, 6u8, 16u8, 0u8, 4u8, rgba16.view_of())
+        let rec_a16_res = verify_frame(proof, 4i32, png_rgba16.view_of())
+        let rec_a16 = match rec_a16_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let img_a16 = match png_decode_image(png_rgba16.view_of(), size43) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert rec_a16.depth == 16u8 && rec_a16.alpha
+        assert rec_a16.pixels == tf2_expected_pixels_hash(6u8, 4u32, 3u32, 16u8, img_a16.pixels.view_of(), [])
+        assert ImageStats.eq(rec_a16.stats, tf2_stats_of(img_a16))
+
+        // tRNS colour key changes alpha and stats without changing the 8-bit samples.
+        let rgb_key_pixels: [u8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+        let rgb_key_base = tf2_png_build(2u32, 1u32, 2u8, 8u8, 0u8, 0u8, rgb_key_pixels)
+        let trns_body: [u8; 6] = [0u8, 10u8, 0u8, 20u8, 0u8, 30u8]
+        let trns_res = tf2_insert_before_idat(rgb_key_base.view_of(), b"tRNS", trns_body)
+        let trns = match trns_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let proof21 = tf2_frozen([2u32, 1u32])
+        let rec_trns_res = verify_frame(proof21, 5i32, trns.view_of())
+        let rec_trns = match rec_trns_res {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let img_trns = match png_decode_image(trns.view_of(), [2u32, 1u32]) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert rec_trns.alpha
+        assert rec_trns.pixels == tf2_expected_pixels_hash(2u8, 2u32, 1u32, 8u8, img_trns.pixels.view_of(), [])
+        assert ImageStats.eq(rec_trns.stats, tf2_stats_of(img_trns))
+    }
+}
+
+test "compress_staged preserves chunks and perms, shrinks png, rejects corruption" {
+    provide { std.sys.Host, FramesOs } {
+        let td = std.r#test.TempDir.with_prefix("tf2-compress")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let width: u32 = 160u32
+        let height: u32 = 90u32
+        let size: [u32; 2] = [width, height]
+
+        let colors: Vec<u8> = [3u8, 4u8]
+        let ci: u64 = 0u64
+        while ci < colors.len() {
+            let ch = colors[ci].to_u64()
+            let color: u8 = if ch == 3u64 { 2u8 } else { 6u8 }
+            let pixel: [u8; 4] = [12u8, 54u8, 82u8, 150u8]
+            let pixels = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * ch)
+            let count = width.to_u64() * height.to_u64()
+            let pi: u64 = 0u64
+            while pi < count {
+                let k: u64 = 0u64
+                while k < ch {
+                    pixels.push_byte(pixel[k])
+                    k = k + 1u64
+                }
+                pi = pi + 1u64
+            }
+            let raw = tf2_build_raw(width.to_u64(), height.to_u64(), color, 8u8, 0u8, pixels.view_of(), 0u8)
+            let z = tf2_zlib_stored(raw.view_of())
+            let uncompressed = tf2_png_with_raw_z(width, height, color, 8u8, 0u8, z.view_of())
+            let with_frame_res = tf2_insert_before_idat(uncompressed.view_of(), b"tEXt", b"Frame\x00001")
+            let with_frame = match with_frame_res {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            let with_time_res = tf2_insert_before_iend(with_frame.view_of(), b"tEXt", b"Time\x00stamp")
+            let original = match with_time_res {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            let path = std.path.join_in(std.path.host_flavor(), td.path(), "frame_000${ci}.png")
+            let wr = tf2_write_mode(path.clone(), original.view_of(), 0o640u32)
+            assert wr is .Ok(_)
+            let st_before = std.sys.Fs.stat(path.clone())?
+            let before_mode = st_before.mode
+            assert (before_mode & 0o777u16) == 0o640u16
+
+            let c1 = compress_staged(path.clone(), size, { a, b => tf2_replace(a, b) })
+            assert c1 is .Ok(_)
+            let encoded = std.sys.Fs.read(path.clone())?
+            let st_after = std.sys.Fs.stat(path.clone())?
+            assert st_after.mode == before_mode
+            assert encoded.len() < original.len()
+            let orig_range = tf2_idat_range(original.view_of())
+            let enc_range = tf2_idat_range(encoded.view_of())
+            let (oa, ob) = match orig_range {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            let (ea, eb) = match enc_range {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            assert oa == ea
+            assert ob > eb
+            assert tf2_range_eq(original.view_of(), encoded.view_of(), 0u64, oa)
+            assert tf2_slice_eq(original.view_of()[ob..original.len()], encoded.view_of()[eb..encoded.len()])
+            let decoded = match png_decode_image(encoded.view_of(), size) {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            assert tf2_slice_eq(decoded.pixels.view_of(), pixels.view_of())
+
+            // Already compressed: compress_staged is a no-op and keeps bytes identical.
+            let c2 = compress_staged(path.clone(), size, { a, b => tf2_replace(a, b) })
+            assert c2 is .Ok(_)
+            let after2 = std.sys.Fs.read(path.clone())?
+            assert tf2_slice_eq(after2.view_of(), encoded.view_of())
+
+            // Corrupted PNG (stale CRC) is rejected and the file stays untouched.
+            let bad_crc = tf2_flip_byte(original.view_of(), oa + 8u64)
+            std.sys.Fs.write(path.clone(), bad_crc.clone())?
+            let c3 = compress_staged(path.clone(), size, { a, b => tf2_replace(a, b) })
+            assert tf2_err_is(c3, "PNG CRC mismatch")
+            let still_bad = std.sys.Fs.read(path.clone())?
+            assert tf2_slice_eq(still_bad.view_of(), bad_crc.view_of())
+
+            // Corrupted zlib with a repaired CRC is rejected and leaves the file intact.
+            let bad_zlib = tf2_fix_crc(bad_crc.view_of(), oa)
+            std.sys.Fs.write(path.clone(), bad_zlib.clone())?
+            let c4 = compress_staged(path.clone(), size, { a, b => tf2_replace(a, b) })
+            assert tf2_err_is(c4, "bad PNG zlib stream")
+            let still_bad_z = std.sys.Fs.read(path.clone())?
+            assert tf2_slice_eq(still_bad_z.view_of(), bad_zlib.view_of())
+
+            // Truncated PNG is rejected and leaves the file intact.
+            let truncated = tf2_truncate(original.view_of(), original.len() - 4u64)
+            std.sys.Fs.write(path.clone(), truncated.clone())?
+            let c5 = compress_staged(path.clone(), size, { a, b => tf2_replace(a, b) })
+            assert tf2_err_is(c5, "truncated PNG: missing IEND")
+            let still_trunc = std.sys.Fs.read(path.clone())?
+            assert tf2_slice_eq(still_trunc.view_of(), truncated.view_of())
+
+            ci = ci + 1u64
+        }
+
+        // Gray8 PNG is valid but outside the recompression path: left untouched.
+        let gray_pixels = tf2_pattern_pixels(8u32, 8u32, 0u8, 8u8)
+        let gray = tf2_png_build(8u32, 8u32, 0u8, 8u8, 0u8, 0u8, gray_pixels.view_of())
+        let gray_path = std.path.join_in(std.path.host_flavor(), td.path(), "gray.png")
+        std.sys.Fs.write(gray_path.clone(), gray.clone())?
+        let cg = compress_staged(gray_path.clone(), [8u32, 8u32], { a, b => tf2_replace(a, b) })
+        assert cg is .Ok(_)
+        let gray_after = std.sys.Fs.read(gray_path.clone())?
+        assert tf2_slice_eq(gray_after.view_of(), gray.view_of())
+    }
+}
+
+test "png deterministic corrupt-input fuzzing never traps and is reproducible" {
+    provide { std.sys.Host, FramesOs } {
+        let size: [u32; 2] = [8u32, 8u32]
+        let pixels = tf2_pattern_pixels(8u32, 8u32, 6u8, 8u8)
+        let base = tf2_png_build(8u32, 8u32, 6u8, 8u8, 0u8, 5u8, pixels.view_of())
+        let with_text_res = tf2_insert_before_idat(base.view_of(), b"tEXt", b"Frame\x00001")
+        let seeded = match with_text_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let proof = tf2_frozen(size)
+        let seed: u64 = 0x5eedf00d12345678u64
+        let err_count: u64 = 0u64
+        let total: u64 = 128u64
+        let i: u64 = 0u64
+        while i < total {
+            let sig_a = tf2_fuzz_sig(seeded.view_of(), seed, i, size, proof)
+            let sig_b = tf2_fuzz_sig(seeded.view_of(), seed, i, size, proof)
+            assert sig_a == sig_b
+            assert sig_a.len() > 0u64
+            if sig_a.contains("E:") {
+                err_count = err_count + 1u64
+            }
+            i = i + 1u64
+        }
+        assert err_count > 0u64
+
+        // Exhaustive single-bit corruption of a complete PNG: structural check and
+        // receipt verification must reject every mutation, while full decode never traps.
+        let small_pixels = tf2_pattern_pixels(4u32, 4u32, 6u8, 8u8)
+        let small = tf2_png_build(4u32, 4u32, 6u8, 8u8, 0u8, 1u8, small_pixels.view_of())
+        let small_text_res = tf2_insert_before_iend(small.view_of(), b"tEXt", b"Time\x00stamp")
+        let small_text = match small_text_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let small_size: [u32; 2] = [4u32, 4u32]
+        let small_proof = tf2_frozen(small_size)
+        let off: u64 = 0u64
+        while off < small_text.len() {
+            let flipped = tf2_flip_byte(small_text.view_of(), off)
+            let color = Vec.new<u8>()
+            let check_res = png_check_png(flipped.view_of(), small_size, true, mut color)
+            assert check_res is .Err(_)
+            assert tf2_verify_err(small_proof, 2i32, flipped.view_of())
+            assert tf2_decode_no_trap(flipped.view_of(), small_size)
+            off = off + 1u64
+        }
+    }
+}
+
+test "png short ihdr and oversized raster guards reject without traps" {
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    let short0 = Vec.new<u8>()
+    short0.push_bytes(sig)
+    tf2_png_chunk(mut short0, b"IHDR", b"")
+    assert tf2_check_err(short0.view_of(), [4u32, 4u32], true, "expected PNG dimensions 4x4")
+    assert tf2_check_err(short0.view_of(), [4u32, 4u32], false, "expected PNG dimensions 4x4")
+    assert tf2_decode_err(short0.view_of(), [4u32, 4u32], "failed to decode PNG: invalid IHDR")
+
+    let short3_body: [u8; 3] = [1u8, 2u8, 3u8]
+    let short3 = Vec.new<u8>()
+    short3.push_bytes(sig)
+    tf2_png_chunk(mut short3, b"IHDR", short3_body)
+    assert tf2_check_err(short3.view_of(), [4u32, 4u32], true, "expected PNG dimensions 4x4")
+    assert tf2_check_err(short3.view_of(), [4u32, 4u32], false, "expected PNG dimensions 4x4")
+    assert tf2_decode_err(short3.view_of(), [4u32, 4u32], "failed to decode PNG: invalid IHDR")
+
+    let huge_rgb8 = tf2_png_ihdr_only(65536u32, 65536u32, 8u8, 2u8, 0u8)
+    assert tf2_check_err(huge_rgb8.view_of(), [65536u32, 65536u32], false, "incomplete PNG zlib stream")
+    assert tf2_check_err(huge_rgb8.view_of(), [65536u32, 65536u32], true, "incomplete PNG zlib stream")
+    let too_big = tf2_png_ihdr_only(1073741824u32, 1073741824u32, 16u8, 6u8, 0u8)
+    assert tf2_check_err(too_big.view_of(), [1073741824u32, 1073741824u32], false, "oversized PNG raster")
+    let max_big = tf2_png_ihdr_only(4294967295u32, 4294967295u32, 16u8, 6u8, 0u8)
+    assert tf2_check_err(max_big.view_of(), [4294967295u32, 4294967295u32], false, "oversized PNG raster")
+}
+
+test "png bounded zlib validation covers block types and corruption" {
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let size: [u32; 2] = [w, h]
+    let pixels = tf2_pattern_pixels(w, h, 6u8, 8u8)
+    let raw = tf2_build_raw(w.to_u64(), h.to_u64(), 6u8, 8u8, 0u8, pixels.view_of(), 0u8)
+    let z_stored = tf2_zlib_stored(raw.view_of())
+    let png_stored = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_stored.view_of())
+    assert tf2_check_ok(png_stored.view_of(), size, false)
+
+    let z_fixed: [u8; 138] = [
+        120u8, 1u8, 99u8, 96u8, 96u8, 100u8, 98u8, 6u8, 34u8, 22u8, 32u8, 98u8,
+        5u8, 34u8, 54u8, 32u8, 98u8, 7u8, 34u8, 14u8, 32u8, 226u8, 4u8, 34u8,
+        46u8, 32u8, 226u8, 6u8, 34u8, 30u8, 32u8, 226u8, 5u8, 34u8, 62u8, 32u8,
+        226u8, 7u8, 34u8, 1u8, 32u8, 18u8, 4u8, 34u8, 33u8, 6u8, 74u8, 52u8,
+        3u8, 145u8, 48u8, 3u8, 37u8, 154u8, 129u8, 72u8, 132u8, 129u8, 18u8, 205u8,
+        64u8, 36u8, 202u8, 64u8, 137u8, 102u8, 32u8, 18u8, 99u8, 160u8, 68u8, 51u8,
+        16u8, 137u8, 51u8, 80u8, 162u8, 25u8, 136u8, 36u8, 24u8, 40u8, 209u8, 12u8,
+        68u8, 146u8, 12u8, 148u8, 104u8, 6u8, 34u8, 41u8, 6u8, 74u8, 52u8, 3u8,
+        145u8, 52u8, 3u8, 37u8, 154u8, 129u8, 72u8, 134u8, 129u8, 18u8, 205u8, 64u8,
+        36u8, 203u8, 64u8, 137u8, 102u8, 32u8, 146u8, 99u8, 160u8, 68u8, 51u8, 16u8,
+        201u8, 51u8, 80u8, 162u8, 25u8, 136u8, 20u8, 24u8, 40u8, 209u8, 12u8, 68u8,
+        138u8, 0u8, 44u8, 145u8, 66u8, 1u8
+    ]
+    let png_fixed = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_fixed)
+    assert tf2_check_ok(png_fixed.view_of(), size, false)
+
+    let z_dynamic: [u8; 95] = [
+        120u8, 156u8, 165u8, 203u8, 91u8, 22u8, 66u8, 0u8, 0u8, 69u8, 209u8, 131u8,
+        162u8, 167u8, 146u8, 208u8, 139u8, 106u8, 254u8, 147u8, 116u8, 230u8, 112u8, 215u8,
+        218u8, 191u8, 27u8, 138u8, 178u8, 210u8, 70u8, 91u8, 213u8, 106u8, 180u8, 211u8,
+        94u8, 7u8, 29u8, 117u8, 210u8, 89u8, 173u8, 46u8, 186u8, 170u8, 211u8, 141u8,
+        36u8, 171u8, 39u8, 201u8, 186u8, 147u8, 100u8, 13u8, 36u8, 89u8, 35u8, 73u8,
+        214u8, 68u8, 146u8, 245u8, 32u8, 201u8, 122u8, 146u8, 100u8, 189u8, 72u8, 178u8,
+        222u8, 36u8, 89u8, 31u8, 146u8, 172u8, 153u8, 36u8, 107u8, 33u8, 201u8, 250u8,
+        146u8, 100u8, 253u8, 72u8, 178u8, 254u8, 43u8, 44u8, 145u8, 66u8, 1u8
+    ]
+    let png_dynamic = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_dynamic)
+    assert tf2_check_ok(png_dynamic.view_of(), size, false)
+
+    let rgba16 = tf2_pattern_pixels(3u32, 2u32, 6u8, 16u8)
+    let png_rgba16 = tf2_png_build(3u32, 2u32, 6u8, 16u8, 0u8, 0u8, rgba16.view_of())
+    assert tf2_check_ok(png_rgba16.view_of(), [3u32, 2u32], false)
+    assert tf2_check_ok(png_rgba16.view_of(), [3u32, 2u32], true)
+
+    let z_bad_adler = tf2_clone_bytes(z_stored.view_of())
+    let bad_at = z_bad_adler.len() - 1u64
+    z_bad_adler[bad_at] = z_bad_adler[bad_at] ^ 1u8
+    let png_bad_adler = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_bad_adler.view_of())
+    assert tf2_check_err(png_bad_adler.view_of(), size, false, "bad PNG zlib stream")
+
+    let z_trail = tf2_append_byte(z_stored.view_of(), 0u8)
+    let png_trail = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_trail.view_of())
+    assert tf2_check_err(png_trail.view_of(), size, false, "trailing PNG image data")
+
+    let z_short = tf2_truncate(z_stored.view_of(), z_stored.len() - 1u64)
+    let png_short = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_short.view_of())
+    assert tf2_check_err(png_short.view_of(), size, false, "incomplete PNG zlib stream")
+    let z_cut = tf2_truncate(z_stored.view_of(), 40u64)
+    let png_cut = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_cut.view_of())
+    assert tf2_check_err(png_cut.view_of(), size, false, "incomplete PNG zlib stream")
+
+    let big_pixels = tf2_pattern_pixels(4u32, 5u32, 2u8, 8u8)
+    let big_raw = tf2_build_raw(4u64, 5u64, 2u8, 8u8, 0u8, big_pixels.view_of(), 0u8)
+    let z_big = tf2_zlib_stored(big_raw.view_of())
+    let png_big = tf2_png_with_raw_z(4u32, 4u32, 2u8, 8u8, 0u8, z_big.view_of())
+    assert tf2_check_err(png_big.view_of(), [4u32, 4u32], false, "oversized PNG image data")
+}

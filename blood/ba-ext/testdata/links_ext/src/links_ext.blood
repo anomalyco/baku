@@ -1,0 +1,369 @@
+namespace links_ext
+
+// Pure-Blood ABI v3 extension fixture for LNK1 + BND1 + COL1 (CPU-only).
+// Zero C sources, zero headers, zero JSON. Hooks register through host_lookup.
+
+pub const ABI_BLOOD: u32 = 3u32
+pub const OK: i32 = 0i32
+pub const ERR_INVALID_ARG: i32 = 1i32
+pub const ERR_INVALID_HANDLE: i32 = 2i32
+pub const ERR_ENGINE: i32 = 5i32
+
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const EVAL_VERSION: u16 = 3u16
+pub const MESH_TOPOLOGY: u32 = 1u32
+pub const MESH_QUADS: u32 = 2u32
+pub const MESH_COLLIDER: u32 = 128u32
+pub const CURVES_TOPOLOGY: u32 = 1u32
+pub const EXTRA_LNK: u32 = 0x314B4E4Cu32
+pub const EXTRA_BND: u32 = 0x31444E42u32
+pub const EXTRA_COL: u32 = 0x314C4F43u32
+pub const LNK_ROD: u32 = 1u32
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_shutdown(fp: u64, reg_ctx: u64, shutdown: u64) -> i32;
+    @indirect fn reg_eval(fp: u64, reg_ctx: u64, eval_id: [u8], slot_id: [u8], flags: u32, eval: u64) -> i32;
+    @indirect fn reg_actor(fp: u64, reg_ctx: u64, eval_id: [u8], flags: u32, setup: u64) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+}
+
+pub extern service SelfSyms {
+    @c_symbol("bext_shutdown")
+    fn shutdown_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("bext_eval")
+    fn eval_sym() -> std.ffi.CFn<fn(u64, [u8], f32, [u8], u64) -> i32>;
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_write: u64
+}
+
+pub struct ExtBox {
+    pub addrs: Addrs
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn box_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, Addrs>(ctx, |b| -> Addrs { b.addrs })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn out_clear_write(addrs: Addrs, out: u64, data: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let st = HostRaw.buf_clear(addrs.buf_clear, out)
+    if st != OK {
+        return st
+    }
+    HostRaw.buf_write(addrs.buf_write, out, data)
+}
+
+priv fn push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn push_i32(mut v: Vec<u8>, x: i32) {
+    v.push_u32_le(x.to_u32())
+}
+
+priv fn pad4(mut v: Vec<u8>) {
+    while (v.len() % 4u64) != 0u64 {
+        v.push_byte(0u8)
+    }
+}
+
+priv fn push_str(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+    pad4(mut v)
+}
+
+priv fn patch_u32(mut v: Vec<u8>, at: u64, value: u32) {
+    let s = v.slice_mut(at, at + 4u64)
+    std.bytes.store_u32_le_slice(mut s, 0u64, value)
+}
+
+priv fn init_impl(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 needs { HostRaw, SelfSyms, std.Unsafe } {
+    if abi_version != ABI_BLOOD {
+        return ERR_INVALID_ARG
+    }
+    let assets = std.text.from_utf8_lossy(assets_dir)
+    let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+    let f_shutdown = lookup_addr(host_lookup, "ba_ext_reg_shutdown")
+    let f_eval = lookup_addr(host_lookup, "ba_ext_reg_eval")
+    let f_actor = lookup_addr(host_lookup, "ba_ext_reg_actor")
+    let a = Addrs {
+        buf_clear: lookup_addr(host_lookup, "ba_ext_buf_clear")
+        buf_write: lookup_addr(host_lookup, "ba_ext_buf_write")
+    }
+    if f_meta == 0u64 || f_shutdown == 0u64 || f_eval == 0u64 || f_actor == 0u64 || a.buf_clear == 0u64 || a.buf_write == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    let s = std.hot.try_box_new_shared<ExtBox>(ExtBox { addrs: a })
+    let h = 0u64
+    match move s {
+        .Ok(v) => { h = v },
+        .Err(_) => { return ERR_ENGINE }
+    }
+    if h == 0u64 {
+        return ERR_ENGINE
+    }
+    let st_meta = HostRaw.reg_meta(f_meta, reg_ctx, "baku.test_links", "1.0.0", "Test links", "", h)
+    if st_meta != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(_) {
+        }
+        return st_meta
+    }
+    let st = HostRaw.reg_shutdown(f_shutdown, reg_ctx, SelfSyms.shutdown_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_eval(f_eval, reg_ctx, "baku.test_links.eval", "", 0u32, SelfSyms.eval_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_actor(f_actor, reg_ctx, "baku.test_links.eval", 0u32, 0u64)
+    if st != OK { return st }
+    let _ = assets
+    OK
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            init_impl(abi_version, assets_dir, host_lookup, reg_ctx)
+        }
+    }
+}
+
+@export("bext_shutdown")
+pub fn bext_shutdown(ctx: u64) {
+    let got = std.hot.try_box_into_inner<ExtBox>(ctx)
+    match move got {
+        .Some(_) => (),
+        .None => ()
+    }
+}
+
+priv fn eval_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    // BEV2 version 3 header: 2 meshes, 1 curves, 0 bones, 0 metrics.
+    payload.push_u32_le(MAGIC_EVAL_V2)
+    payload.push_u16_le(EVAL_VERSION)
+    payload.push_u16_le(0u16)
+    payload.push_u64_le(0u64)
+    payload.push_u32_le(2u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+
+    // Floor mesh with COL1.
+    let floor_start = payload.len()
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(MESH_TOPOLOGY | MESH_COLLIDER)
+    payload.push_u64_le(10u64)
+    payload.push_u32_le(4u32)
+    payload.push_u32_le(2u32)
+    payload.push_u32_le(6u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_byte(100u8)
+    payload.push_byte(100u8)
+    payload.push_byte(100u8)
+    payload.push_byte(255u8)
+    push_f32(mut payload, 0.8f32)
+    push_f32(mut payload, 0.0f32)
+    push_str(mut payload, "Floor")
+    let floor_v: [f32; 12] = [
+        -0.5f32, -0.5f32, -0.10f32,
+         0.5f32, -0.5f32, -0.10f32,
+         0.5f32,  0.5f32, -0.10f32,
+        -0.5f32,  0.5f32, -0.10f32
+    ]
+    for i in 0..12u64 {
+        push_f32(mut payload, floor_v[i])
+    }
+    let floor_i: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    for i in 0..6u64 {
+        payload.push_u32_le(floor_i[i])
+    }
+    // COL1 extra.
+    payload.push_u32_le(EXTRA_COL)
+    payload.push_u32_le(24u32)
+    payload.push_u32_le(1u32)
+    push_i32(mut payload, 0i32)
+    push_f32(mut payload, 0.3f32)
+    push_f32(mut payload, 0.002f32)
+    push_f32(mut payload, 0.05f32)
+    payload.push_u32_le(0u32)
+    pad4(mut payload)
+    let floor_size = payload.len() - floor_start
+    patch_u32(mut payload, floor_start, floor_size.to_u32())
+
+    // Bead mesh with BND1 and a POINT "link_s" attribute.
+    let bead_start = payload.len()
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(MESH_TOPOLOGY)
+    payload.push_u64_le(12u64)
+    payload.push_u32_le(3u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(3u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_byte(200u8)
+    payload.push_byte(200u8)
+    payload.push_byte(200u8)
+    payload.push_byte(255u8)
+    push_f32(mut payload, 0.4f32)
+    push_f32(mut payload, 0.0f32)
+    push_str(mut payload, "Bead")
+    let bead_v: [f32; 9] = [
+        0.0f32, -0.01f32, 0.0f32,
+        0.0f32,  0.01f32, 0.0f32,
+        0.0f32,  0.0f32,  0.02f32
+    ]
+    for i in 0..9u64 {
+        push_f32(mut payload, bead_v[i])
+    }
+    let bead_i: [u32; 3] = [0u32, 1u32, 2u32]
+    for i in 0..3u64 {
+        payload.push_u32_le(bead_i[i])
+    }
+    // Attribute link_s.
+    push_str(mut payload, "link_s")
+    payload.push_byte(0u8)
+    payload.push_byte(1u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    loop (i: u64 = 0u64) {
+        if i >= 3u64 {
+            break
+        }
+        push_f32(mut payload, 0.20f32)
+        continue(i + 1u64)
+    }
+    // BND1 extra.
+    payload.push_u32_le(EXTRA_BND)
+    payload.push_u32_le(28u32)
+    payload.push_u32_le(0u32)
+    push_str(mut payload, "Chain")
+    push_str(mut payload, "link_s")
+    pad4(mut payload)
+    let bead_size = payload.len() - bead_start
+    patch_u32(mut payload, bead_start, bead_size.to_u32())
+
+    // Chain curves with LNK1 rod and one pin joint.
+    let chain_start = payload.len()
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(CURVES_TOPOLOGY)
+    payload.push_u64_le(11u64)
+    payload.push_u32_le(11u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(0u32)
+    payload.push_byte(220u8)
+    payload.push_byte(190u8)
+    payload.push_byte(90u8)
+    payload.push_byte(255u8)
+    push_f32(mut payload, 0.3f32)
+    push_str(mut payload, "Chain")
+    push_str(mut payload, "")
+    loop (i: u64 = 0u64) {
+        if i >= 11u64 {
+            break
+        }
+        let x = -0.2f32 + 0.4f32 * i.to_f32() / 10.0f32
+        push_f32(mut payload, x)
+        push_f32(mut payload, 0.0f32)
+        push_f32(mut payload, 0.0f32)
+        continue(i + 1u64)
+    }
+    loop (i: u64 = 0u64) {
+        if i >= 11u64 {
+            break
+        }
+        push_f32(mut payload, 0.002f32)
+        continue(i + 1u64)
+    }
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(11u32)
+    // LNK1 extra, payload 160 bytes.
+    payload.push_u32_le(EXTRA_LNK)
+    payload.push_u32_le(160u32)
+    payload.push_u32_le(LNK_ROD)
+    payload.push_u32_le(8u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(1u32)
+    push_f32(mut payload, 0.002f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.02f32)
+    push_f32(mut payload, 10000.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.3f32)
+    push_f32(mut payload, 0.3f32)
+    push_f32(mut payload, 0.5f32)
+    push_i32(mut payload, 0i32)
+    payload.push_u32_le(1u32)
+    // Joint: POINT, WORLD -> NODE 0.
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(1u32)
+    payload.push_u32_le(0u32)
+    push_f32(mut payload, -0.2f32)
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    for _ in 0..3u64 {
+        push_f32(mut payload, 0.0f32)
+    }
+    for _ in 0..3u64 {
+        push_f32(mut payload, 0.0f32)
+    }
+    for _ in 0..3u64 {
+        push_f32(mut payload, 0.0f32)
+    }
+    for _ in 0..2u64 {
+        push_f32(mut payload, 0.0f32)
+    }
+    push_f32(mut payload, 0.0f32)
+    push_f32(mut payload, 0.0f32)
+    push_str(mut payload, "")
+    push_str(mut payload, "")
+    pad4(mut payload)
+    let chain_size = payload.len() - chain_start
+    patch_u32(mut payload, chain_start, chain_size.to_u32())
+
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("bext_eval")
+pub fn bext_eval(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            eval_impl(ctx, out)
+        }
+    }
+}

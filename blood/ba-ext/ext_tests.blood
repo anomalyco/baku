@@ -1,0 +1,2284 @@
+namespace ba_ext
+
+// Native tests for manifest parsing, target library resolution, extension
+// discovery, guide discovery/sections, and packed binary codecs.
+
+priv fn te1_join(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a.clone(), b.clone())
+}
+
+priv fn te1_canon(p: str) -> str needs { std.sys.Fs } {
+    match ext_canonicalize(p.clone()) {
+        .Ok(v) => v
+        .Err(_) => p.clone()
+    }
+}
+
+priv fn te1_cmp_str(a: str, b: str) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn te1_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn te1_append_byte(data: [u8], b: u8) -> Vec<u8> {
+    let out = te1_bytes(data)
+    out.push_byte(b)
+    out
+}
+
+priv fn te1_set_byte(data: [u8], at: u64, b: u8) -> Vec<u8> {
+    let out = te1_bytes(data)
+    out[at] = b
+    out
+}
+
+priv fn te1_xor_byte(data: [u8], at: u64, mask: u8) -> Vec<u8> {
+    let out = te1_bytes(data)
+    out[at] = out[at] ^ mask
+    out
+}
+
+priv fn te1_strs_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn te1_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path.clone(), std.bytes.of_str(content.clone()))?
+}
+
+priv fn te1_add_file(base: str, rel: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = te1_join(base.clone(), rel.clone())
+    let flavor = std.path.host_flavor()
+    match std.path.parent_view_in(flavor, path.clone()) {
+        .Some(p) => {
+            std.sys.Fs.make_dir_all(p.to_owned())?
+        }
+        .None => {}
+    }
+    te1_write(path.clone(), content)?
+    path
+}
+
+priv fn te1_manifest_v3(id: str, lib: str) -> str {
+    "[extension]\nschema = \"baku.extension/2\"\nid = \"$id\"\nversion = \"1.0.0\"\nname = \"Demo\"\n\n[native]\nabi_version = 3\nlibrary = \"$lib\"\n"
+}
+
+priv fn te1_add_host_lib(base: str, dir_name: str, lib_name: str) -> str needs { std.sys.Fs, ExtOs } fails { std.sys.IoError } {
+    let target = host_target_triple()
+    let names = target_lib_filenames(lib_name.clone(), target.clone())
+    let fname = if names.len() > 0u64 { names[0].clone() } else { lib_name.clone() }
+    let rel = te1_join(dir_name.clone(), te1_join(te1_join("lib", target), fname))
+    te1_add_file(base, rel, "stub-lib")?
+}
+
+priv fn te1_make_ext(base: str, dir_name: str, id: str, lib: str) -> str needs { std.sys.Fs, ExtOs } fails { std.sys.IoError } {
+    let root = te1_join(base.clone(), dir_name.clone())
+    let manifest_rel = te1_join(dir_name.clone(), "extension.toml")
+    let _ = te1_add_file(base.clone(), manifest_rel, te1_manifest_v3(id.clone(), lib.clone()))?
+    let _ = te1_add_host_lib(base, dir_name, lib)?
+    root
+}
+
+priv fn te1_make_ext_text(base: str, dir_name: str, manifest: str, lib: str) -> str needs { std.sys.Fs, ExtOs } fails { std.sys.IoError } {
+    let root = te1_join(base.clone(), dir_name.clone())
+    let manifest_rel = te1_join(dir_name.clone(), "extension.toml")
+    let _ = te1_add_file(base.clone(), manifest_rel, manifest)?
+    if lib.len() > 0u64 {
+        let _ = te1_add_host_lib(base, dir_name, lib)?
+    }
+    root
+}
+
+priv fn te1_make_guide(base: str, dir_name: str, guide_file: str, guide_text: str, manifest_text: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = te1_join(base.clone(), dir_name.clone())
+    if manifest_text is .Some(mt) {
+        let manifest_rel = te1_join(dir_name.clone(), "extension.toml")
+        let _ = te1_add_file(base.clone(), manifest_rel, mt.clone())?
+    }
+    let guide_rel = te1_join(dir_name.clone(), guide_file.clone())
+    let _ = te1_add_file(base, guide_rel, guide_text)?
+    root
+}
+
+priv fn te1_guide(id: str, dir_name: str) -> ExtensionGuide {
+    ExtensionGuide {
+        id: id.clone(),
+        dir_name: dir_name.clone(),
+        summary: "",
+        root_dir: "",
+        path: "",
+        subguides: Vec.new<ExtensionSubGuide>(),
+    }
+}
+
+priv fn te1_guide_with_subs(id: str, dir_name: str, topics: [str]) -> ExtensionGuide {
+    let subs = Vec.new<ExtensionSubGuide>()
+    for i in 0u64..topics.len() {
+        subs.push(ExtensionSubGuide {
+            topic: topics[i].clone(),
+            path: "/guide/${topics[i]}.md",
+        })
+    }
+    ExtensionGuide {
+        id: id.clone(),
+        dir_name: dir_name.clone(),
+        summary: "",
+        root_dir: "",
+        path: "",
+        subguides: subs,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest parsing
+// ---------------------------------------------------------------------------
+
+test "manifest parses valid v3 fields aliases capabilities releases entry and blood package" {
+    provide { std.sys.Host, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-manifest-valid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let root = te1_join(base.clone(), "demo")
+        let toml_text = "[extension]\nschema = \"baku.extension/2\"\nid = \"baku.demo\"\nversion = \"1.2.3\"\nname = \"Demo Extension\"\nsummary = \"Demo summary\"\nlicense = \"MIT\"\nrepository = \"https://example.invalid/repo\"\nhomepage = \"https://example.invalid/home\"\nsource = \"https://example.invalid/src\"\ncommit = \"abcdef123456\"\ntags = [\"a\", \"b\"]\n\n[extension.releases]\nlinux-x86_64 = \"https://example.invalid/demo-linux-ext\"\n\n[native]\nabi_version = 3\nlibrary = \"demo\"\nentry = \"src/demo.blood\"\n\n[capabilities]\nops = [\"demo.op\", \"demo.op2\"]\nstate_slots = [\"demo.slot\"]\nevaluators = [\"demo.eval\"]\npanels = [\"demo.panel\"]\noverlays = [\"demo.overlay\"]\n\n[releases]\nwindows-x86_64 = \"https://example.invalid/demo-win\"\nlinux-x86_64 = \"https://example.invalid/demo-linux-top\"\n\n[blood]\npackage = \"demo_pkg\"\npath = \"blood\"\nversion = \"0.0.30\"\n"
+        let manifest_path = te1_add_file(base, "demo/extension.toml", toml_text)?
+        let lib_path = te1_add_host_lib(base, "demo", "demo")?
+        let _ = te1_add_file(base, "demo/blood/package.blood", "Package {\n    name: \"demo_pkg\"\n}\n")?
+        let _ = te1_add_file(base, "demo/src/demo.blood", "namespace demo\n")?
+
+        let m = match parse_manifest_toml(manifest_path.clone()) {
+            .Ok(v) => v
+            .Err(e) => {
+                assert false
+                return
+            }
+        }
+        assert m.id == "baku.demo"
+        assert m.version == "1.2.3"
+        assert m.name == "Demo Extension"
+        assert m.summary == "Demo summary"
+        assert m.abi_version == BA_EXT_BLOOD_ABI_VERSION
+        assert m.library_name == "demo"
+        assert m.entry is .Some(e) && e == "src/demo.blood"
+        assert m.repository is .Some(v) && v == "https://example.invalid/repo"
+        assert m.homepage is .Some(v) && v == "https://example.invalid/home"
+        assert m.source is .Some(v) && v == "https://example.invalid/src"
+        assert m.commit is .Some(v) && v == "abcdef123456"
+        assert m.releases.lookup("linux-x86_64") is .Some(v) && v == "https://example.invalid/demo-linux-ext"
+        assert m.releases.lookup("windows-x86_64") is .Some(v) && v == "https://example.invalid/demo-win"
+        assert m.manifest_path == te1_canon(manifest_path.clone())
+        let canon_root = te1_canon(root.clone())
+        let canon_lib = te1_canon(lib_path.clone())
+        assert m.root_dir == canon_root
+        assert m.library_path is .Some(p) && p == canon_lib
+        assert m.capabilities.ops.len() == 2u64
+        assert te1_strs_eq(m.capabilities.ops.view_of(), ["demo.op", "demo.op2"])
+        assert te1_strs_eq(m.capabilities.state_slots.view_of(), ["demo.slot"])
+        assert te1_strs_eq(m.capabilities.evaluators.view_of(), ["demo.eval"])
+        assert te1_strs_eq(m.capabilities.panels.view_of(), ["demo.panel"])
+        assert te1_strs_eq(m.capabilities.overlays.view_of(), ["demo.overlay"])
+        assert m.blood_package is .Some(bp) && bp.package_name == "demo_pkg"
+        let bp_dir = te1_join(canon_root.clone(), "blood")
+        match m.blood_package {
+            .Some(bp) => assert bp.package_dir == te1_canon(bp_dir.clone()),
+            .None => assert false,
+        }
+
+        // Defaults: name falls back to id, summary is empty, optional blanks clean to None.
+        let root2 = te1_join(base.clone(), "minimal")
+        let min_toml = "[extension]\nid = \"baku.minimal\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"minimal\"\nentry = \"   \"\nrepository = \"   \"\n"
+        let min_path = te1_add_file(base.clone(), "minimal/extension.toml", min_toml)?
+        let min_m = match parse_manifest_toml(min_path.clone()) {
+            .Ok(v) => v
+            .Err(e) => { assert false; return }
+        }
+        assert min_m.id == "baku.minimal"
+        assert min_m.name == "baku.minimal"
+        assert min_m.summary == ""
+        assert min_m.entry is .None
+        assert min_m.repository is .None
+        assert min_m.library_path is .None
+        let _ = root2
+    }
+}
+
+test "manifest accepts runtime section and abi library_name aliases" {
+    provide { std.sys.Host, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-manifest-alias")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let runtime_toml = "[extension]\nid = \"baku.runtime_demo\"\nversion = \"0.1.0\"\n\n[runtime]\nabi = 3\nlibrary_name = \"rtdemo\"\n"
+        let runtime_path = te1_add_file(base.clone(), "rt/extension.toml", runtime_toml)?
+        let _ = te1_add_host_lib(base, "rt", "rtdemo")?
+        let rm = match parse_manifest_toml(runtime_path) {
+            .Ok(v) => v
+            .Err(e) => { assert false; return }
+        }
+        assert rm.abi_version == 3u32
+        assert rm.library_name == "rtdemo"
+        assert rm.name == "baku.runtime_demo"
+        assert rm.library_path is .Some(_)
+
+        let native_toml = "[extension]\nid = \"baku.native_primary\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"  natdemo  \"\n"
+        let native_path = te1_add_file(base.clone(), "nat/extension.toml", native_toml)?
+        let _ = te1_add_host_lib(base, "nat", "natdemo")?
+        let nm = match parse_manifest_toml(native_path) {
+            .Ok(v) => v
+            .Err(e) => { assert false; return }
+        }
+        assert nm.abi_version == 3u32
+        assert nm.library_name == "natdemo"
+        assert nm.library_path is .Some(_)
+
+        let native_alias_toml = "[extension]\nid = \"baku.native_alias2\"\nversion = \"0.1.0\"\n\n[native]\nabi = 3\nlibrary_name = \"natdemo\"\n"
+        let na_path = te1_add_file(base.clone(), "nat2/extension.toml", native_alias_toml)?
+        let _ = te1_add_host_lib(base, "nat2", "natdemo")?
+        let nam = match parse_manifest_toml(na_path) {
+            .Ok(v) => v
+            .Err(e) => { assert false; return }
+        }
+        assert nam.abi_version == 3u32
+        assert nam.library_name == "natdemo"
+    }
+}
+
+test "manifest rejects duplicate alias fields" {
+    provide { std.sys.Host, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-manifest-dup-alias")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let dup_abi = "[extension]\nid = \"baku.dup_abi\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nabi = 3\nlibrary = \"dupabi\"\n"
+        let pa = te1_add_file(base.clone(), "dup_abi/extension.toml", dup_abi)?
+        let .Err(ea) = parse_manifest_toml(pa.clone()) else { assert false; return }
+        assert NativeExtError.tag(ea.clone()) == 1u8
+        assert NativeExtError.format(ea) == "TOML manifest parse error in ${pa}: duplicate field `native.abi_version`"
+
+        let dup_library = "[extension]\nid = \"baku.dup_library\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"duplib\"\nlibrary_name = \"duplib\"\n"
+        let pl = te1_add_file(base.clone(), "dup_library/extension.toml", dup_library)?
+        let .Err(el) = parse_manifest_toml(pl.clone()) else { assert false; return }
+        assert NativeExtError.tag(el.clone()) == 1u8
+        assert NativeExtError.format(el) == "TOML manifest parse error in ${pl}: duplicate field `native.library`"
+
+        let dup_package = "[extension]\nid = \"baku.dup_package\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"duppkg\"\n\n[blood]\npackage = \"dup\"\npackage_name = \"dup\"\n"
+        let pp = te1_add_file(base.clone(), "dup_package/extension.toml", dup_package)?
+        let .Err(ep) = parse_manifest_toml(pp.clone()) else { assert false; return }
+        assert NativeExtError.tag(ep.clone()) == 1u8
+        assert NativeExtError.format(ep) == "TOML manifest parse error in ${pp}: duplicate field `blood.package`"
+    }
+}
+
+test "manifest rejects missing sections library empty id abi mismatch parse errors and confinement" {
+    provide { std.sys.Host, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-manifest-err")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let no_section = "[extension]\nid = \"baku.nosection\"\nversion = \"1.0.0\"\n"
+        let p1 = te1_add_file(base.clone(), "a/extension.toml", no_section)?
+        let .Err(e1) = parse_manifest_toml(p1.clone()) else { assert false; return }
+        assert NativeExtError.tag(e1.clone()) == 2u8
+        assert NativeExtError.format(e1) == "invalid manifest ${p1}: missing [native] or [runtime] section"
+
+        let no_lib = "[extension]\nid = \"baku.nolib\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\n"
+        let p2 = te1_add_file(base.clone(), "b/extension.toml", no_lib)?
+        let .Err(e2) = parse_manifest_toml(p2.clone()) else { assert false; return }
+        assert NativeExtError.tag(e2.clone()) == 2u8
+        assert NativeExtError.format(e2) == "invalid manifest ${p2}: missing native.library / runtime.library_name"
+
+        let blank_lib = "[extension]\nid = \"baku.blanklib\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"   \"\n"
+        let p3 = te1_add_file(base.clone(), "c/extension.toml", blank_lib)?
+        let .Err(e3) = parse_manifest_toml(p3.clone()) else { assert false; return }
+        assert NativeExtError.tag(e3.clone()) == 2u8
+        assert NativeExtError.format(e3) == "invalid manifest ${p3}: missing native.library / runtime.library_name"
+
+        let empty_id = "[extension]\nid = \"   \"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"x\"\n"
+        let p4 = te1_add_file(base.clone(), "d/extension.toml", empty_id)?
+        let .Err(e4) = parse_manifest_toml(p4.clone()) else { assert false; return }
+        assert NativeExtError.tag(e4.clone()) == 2u8
+        assert NativeExtError.format(e4) == "invalid manifest ${p4}: extension.id must not be empty"
+
+        let missing_id = "[extension]\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"x\"\n"
+        let p5 = te1_add_file(base.clone(), "e/extension.toml", missing_id)?
+        let .Err(e5) = parse_manifest_toml(p5.clone()) else { assert false; return }
+        assert NativeExtError.tag(e5.clone()) == 1u8
+        assert NativeExtError.format(e5).starts_with("TOML manifest parse error in ${p5}: ")
+
+        // ABI mismatch 2 and 99 exact formatting.
+        let abi_values = [2u32, 99u32]
+        for ai in 0u64..abi_values.len() {
+            let abi = abi_values[ai]
+            let text = "[extension]\nid = \"baku.badabi${abi}\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = ${abi}\nlibrary = \"bad\"\n"
+            let pp = te1_add_file(base.clone(), "abi${abi}/extension.toml", text)?
+            let .Err(ae) = parse_manifest_toml(pp.clone()) else { assert false; return }
+            assert NativeExtError.tag(ae.clone()) == 6u8
+            match ae {
+                .AbiMismatch { path, expected, actual } => {
+                    assert path == pp
+                    assert expected == 3u32
+                    assert actual == abi
+                }
+                _ => assert false,
+            }
+            let .Err(ae2) = parse_manifest_toml(pp.clone()) else { assert false; return }
+            assert NativeExtError.format(ae2) == "ABI mismatch in ${pp}: expected abi_version=3, got ${abi}"
+        }
+
+        let bad_toml = "[extension\nid = \"broken\"\n"
+        let p6 = te1_add_file(base.clone(), "f/extension.toml", bad_toml)?
+        let .Err(e6) = parse_manifest_toml(p6.clone()) else { assert false; return }
+        assert NativeExtError.tag(e6.clone()) == 1u8
+        let f6 = NativeExtError.format(e6)
+        assert f6.starts_with("TOML manifest parse error in ${p6}: ")
+        assert f6.contains("(line ")
+
+        let missing_path = te1_join(base.clone(), "no-such/extension.toml")
+        let .Err(e_missing) = parse_manifest_toml(missing_path.clone()) else { assert false; return }
+        assert NativeExtError.tag(e_missing.clone()) == 0u8
+        assert NativeExtError.format(e_missing).starts_with("I/O error at ${missing_path}: ")
+
+        let escape_toml = "[extension]\nid = \"baku.escape\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"../escape.so\"\n"
+        let p7 = te1_add_file(base.clone(), "g/extension.toml", escape_toml)?
+        let .Err(e7) = parse_manifest_toml(p7.clone()) else { assert false; return }
+        assert NativeExtError.tag(e7.clone()) == 3u8
+        match e7 {
+            .PathConfinement { detail } => assert detail == "manifest path '../escape.so' escapes extension root",
+            _ => assert false,
+        }
+        let .Err(e7b) = parse_manifest_toml(p7) else { assert false; return }
+        assert NativeExtError.format(e7b) == "path confinement violation: manifest path '../escape.so' escapes extension root"
+
+        let nested_escape = "[extension]\nid = \"baku.escape2\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"sub/../../escape.so\"\n"
+        let p8 = te1_add_file(base.clone(), "h/extension.toml", nested_escape)?
+        let .Err(e8) = parse_manifest_toml(p8) else { assert false; return }
+        assert NativeExtError.tag(e8.clone()) == 3u8
+        match e8 {
+            .PathConfinement { detail } => assert detail == "manifest path 'sub/../../escape.so' escapes extension root",
+            _ => assert false,
+        }
+
+        let backslash_escape = "[extension]\nid = \"baku.escape3\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"..\\\\escape.so\"\n"
+        let p9 = te1_add_file(base.clone(), "i/extension.toml", backslash_escape)?
+        let .Err(e9) = parse_manifest_toml(p9) else { assert false; return }
+        assert NativeExtError.tag(e9.clone()) == 3u8
+        match e9 {
+            .PathConfinement { detail } => assert detail == "manifest path '..\\escape.so' escapes extension root",
+            _ => assert false,
+        }
+
+        if !std.os.windows() {
+            let abs_toml = "[extension]\nid = \"baku.abs\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"/tmp/escape.so\"\n"
+            let p10 = te1_add_file(base.clone(), "j/extension.toml", abs_toml)?
+            let .Err(e10) = parse_manifest_toml(p10) else { assert false; return }
+            assert NativeExtError.tag(e10.clone()) == 3u8
+            match e10 {
+                .PathConfinement { detail } => assert detail == "manifest path '/tmp/escape.so' must be relative",
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "ext_strip_verbatim and host_target_triple" {
+    provide { ExtOs } {
+        assert ext_strip_verbatim("\\\\?\\C:\\dir\\x.dll") == "C:\\dir\\x.dll"
+        assert ext_strip_verbatim("\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x"
+        assert ext_strip_verbatim("/plain/path/libx.so") == "/plain/path/libx.so"
+        let triple = host_target_triple()
+        let os_part = match ExtOs.host_os() {
+            0u8 => "linux"
+            1u8 => "macos"
+            2u8 => "windows"
+            _ => "unknown"
+        }
+        let arch_part = match ExtOs.host_arch() {
+            0u8 => "x86_64"
+            1u8 => "aarch64"
+            _ => "unknown"
+        }
+        assert triple == "${os_part}-${arch_part}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target affixes and library path resolution
+// ---------------------------------------------------------------------------
+
+test "target dll affixes and library filenames per platform" {
+    let cases = [
+        ["linux-x86_64", "lib", "so"],
+        ["linux-aarch64", "lib", "so"],
+        ["freebsd-x86_64", "lib", "so"],
+        ["android-aarch64", "lib", "so"],
+        ["macos-aarch64", "lib", "dylib"],
+        ["darwin-x86_64", "lib", "dylib"],
+        ["ios-arm64", "lib", "dylib"],
+        ["windows-x86_64", "", "dll"],
+        ["windows-aarch64", "", "dll"],
+    ]
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        match target_dll_affixes(c[0].clone()) {
+            .Some(p) => {
+                assert p.0 == c[1]
+                assert p.1 == c[2]
+            }
+            .None => assert false,
+        }
+    }
+    assert target_dll_affixes("") is .None
+    assert target_dll_affixes("plan9-x86_64") is .None
+    assert target_dll_affixes("unknown") is .None
+
+    assert te1_strs_eq(target_lib_filenames("foo", "linux-x86_64").view_of(), ["libfoo.so"])
+    assert te1_strs_eq(target_lib_filenames("libfoo", "linux-x86_64").view_of(), ["libfoo.so"])
+    assert te1_strs_eq(target_lib_filenames("libfoo.so", "linux-x86_64").view_of(), ["libfoo.so"])
+    assert te1_strs_eq(target_lib_filenames("foo.so", "linux-x86_64").view_of(), ["foo.so"])
+    assert te1_strs_eq(target_lib_filenames("lib", "linux-x86_64").view_of(), ["lib.so"])
+
+    assert te1_strs_eq(target_lib_filenames("foo", "macos-aarch64").view_of(), ["libfoo.dylib"])
+    assert te1_strs_eq(target_lib_filenames("libfoo", "darwin-x86_64").view_of(), ["libfoo.dylib"])
+    assert te1_strs_eq(target_lib_filenames("foo.dylib", "macos-aarch64").view_of(), ["foo.dylib"])
+
+    assert te1_strs_eq(target_lib_filenames("foo", "windows-x86_64").view_of(), ["foo.dll"])
+    assert te1_strs_eq(target_lib_filenames("libfoo", "windows-x86_64").view_of(), ["libfoo.dll", "foo.dll"])
+    assert te1_strs_eq(target_lib_filenames("foo.dll", "windows-x86_64").view_of(), ["foo.dll"])
+    assert te1_strs_eq(target_lib_filenames("libfoo.dll", "windows-x86_64").view_of(), ["libfoo.dll"])
+
+    assert target_lib_filenames("foo", "unknown-x").len() == 0u64
+}
+
+test "resolve library path searches target subdirs gating generic and confines paths" {
+    provide { std.sys.Host, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-resolve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let host = host_target_triple()
+
+        // Precedence lib/<target> over bin/<target>, <target>, and generic root.
+        let r1 = te1_join(base.clone(), "r1")
+        let p_lib = te1_add_file(r1.clone(), te1_join(te1_join("lib", host.clone()), "libdemo.so"), "lib")?
+        let _ = te1_add_file(r1.clone(), te1_join(te1_join("bin", host.clone()), "libdemo.so"), "bin")?
+        let _ = te1_add_file(r1.clone(), te1_join(host.clone(), "libdemo.so"), "flat")?
+        let _ = te1_add_file(r1.clone(), "libdemo.so", "root")?
+        let got1 = match resolve_library_path_for_target(r1.clone(), "demo", host.clone(), true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got1 is .Some(p) && p == te1_canon(p_lib.clone())
+        let got1_nogen = match resolve_library_path_for_target(r1.clone(), "demo", host.clone(), false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got1_nogen is .Some(_)
+
+        // Generic root is always searched for the host target, including lib/ and target/release.
+        let r2 = te1_join(base.clone(), "r2")
+        let p_root = te1_add_file(r2.clone(), "libdemo.so", "root")?
+        let got2 = match resolve_library_path_for_target(r2.clone(), "demo", host.clone(), false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got2 is .Some(p) && p == te1_canon(p_root.clone())
+        let r2b = te1_join(base.clone(), "r2b")
+        let p_root_b = te1_add_file(r2b.clone(), "demo.dll", "root")?
+        let got2b_denied = match resolve_library_path_for_target(r2b.clone(), "demo", "windows-x86_64", false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got2b_denied is .None
+        let got2b_ok = match resolve_library_path_for_target(r2b.clone(), "demo", "windows-x86_64", true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got2b_ok is .Some(p) && p == te1_canon(p_root_b.clone())
+        let r2c = te1_join(base.clone(), "r2c")
+        let p_libsub = te1_add_file(r2c.clone(), "lib/libdemo.so", "libsub")?
+        let got2c = match resolve_library_path_for_target(r2c.clone(), "demo", host.clone(), false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got2c is .Some(p) && p == te1_canon(p_libsub.clone())
+        let r2d = te1_join(base.clone(), "r2d")
+        let p_rel = te1_add_file(r2d.clone(), "target/release/libdemo.so", "rel")?
+        let got2d = match resolve_library_path_for_target(r2d.clone(), "demo", host.clone(), true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got2d is .Some(p) && p == te1_canon(p_rel.clone())
+
+        // Non-host explicit target subdirs are searched without generic gating.
+        let r3 = te1_join(base.clone(), "r3")
+        let p_win = te1_add_file(r3.clone(), "lib/windows-x86_64/demo.dll", "win")?
+        let got3 = match resolve_library_path_for_target(r3.clone(), "demo", "windows-x86_64", false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got3 is .Some(p) && p == te1_canon(p_win.clone())
+        let got3_wrong = match resolve_library_path_for_target(r3.clone(), "demo", "macos-aarch64", false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got3_wrong is .None
+        // allow_generic on a non-host target also searches generic root.
+        let r3g = te1_join(base.clone(), "r3g")
+        let _ = te1_add_file(r3g.clone(), "demo.dll", "generic")?
+        let got3g = match resolve_library_path_for_target(r3g.clone(), "demo", "windows-x86_64", true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got3g is .Some(_)
+
+        // bin/<target> and <target> fallbacks.
+        let r4 = te1_join(base.clone(), "r4")
+        let p_bin = te1_add_file(r4.clone(), te1_join(te1_join("bin", host.clone()), "libdemo.so"), "bin")?
+        let got4 = match resolve_library_path_for_target(r4.clone(), "demo", host.clone(), false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got4 is .Some(p) && p == te1_canon(p_bin.clone())
+        let r5 = te1_join(base.clone(), "r5")
+        let p_flat = te1_add_file(r5.clone(), te1_join(host.clone(), "libdemo.so"), "flat")?
+        let got5 = match resolve_library_path_for_target(r5.clone(), "demo", host.clone(), false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got5 is .Some(p) && p == te1_canon(p_flat.clone())
+
+        // Path-qualified library name with matching extension.
+        let r6 = te1_join(base.clone(), "r6")
+        let p_custom = te1_add_file(r6.clone(), "custom/plugin.so", "custom")?
+        let got6 = match resolve_library_path_for_target(r6.clone(), "custom/plugin.so", host.clone(), false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got6 is .Some(p) && p == te1_canon(p_custom.clone())
+        let got6_missing = match resolve_library_path_for_target(r6.clone(), "custom/other.so", host.clone(), true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got6_missing is .None
+        let got6_wrong_ext = match resolve_library_path_for_target(r6.clone(), "custom/plugin.so", "windows-x86_64", true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got6_wrong_ext is .None
+        let p_custom_win = te1_add_file(r6.clone(), "custom/plugin.dll", "customwin")?
+        let got6_win_denied = match resolve_library_path_for_target(r6.clone(), "custom/plugin.dll", "windows-x86_64", false) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got6_win_denied is .None
+        let got6_win_allowed = match resolve_library_path_for_target(r6.clone(), "custom/plugin.dll", "windows-x86_64", true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got6_win_allowed is .Some(p) && p == te1_canon(p_custom_win.clone())
+
+        // Unknown target triple returns Ok(None).
+        let got_unknown = match resolve_library_path_for_target(r1.clone(), "demo", "unknown-x", true) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert got_unknown is .None
+
+        // Confinement failures for relative escapes and absolute paths.
+        let _ = te1_add_file(base.clone(), "escape.so", "outside")?
+        let .Err(esc1) = resolve_library_path_for_target(r1.clone(), "../escape.so", host.clone(), true) else {
+            assert false
+            return
+        }
+        assert NativeExtError.tag(esc1.clone()) == 3u8
+        match esc1 {
+            .PathConfinement { detail } => assert detail == "manifest path '../escape.so' escapes extension root",
+            _ => assert false,
+        }
+        let .Err(esc2) = resolve_library_path_for_target(r1.clone(), "custom/../../escape.so", host.clone(), true) else {
+            assert false
+            return
+        }
+        assert NativeExtError.tag(esc2.clone()) == 3u8
+        match esc2 {
+            .PathConfinement { detail } => assert detail == "manifest path 'custom/../../escape.so' escapes extension root",
+            _ => assert false,
+        }
+        if !std.os.windows() {
+            let .Err(esc_abs) = resolve_library_path_for_target(r1.clone(), "/tmp/escape.so", host.clone(), true) else {
+                assert false
+                return
+            }
+            assert NativeExtError.tag(esc_abs.clone()) == 3u8
+            match esc_abs {
+                .PathConfinement { detail } => assert detail == "manifest path '/tmp/escape.so' must be relative",
+                _ => assert false,
+            }
+        }
+    }
+}
+
+priv fn te1_manifest_ver(id: str, ver: str, lib: str) -> str {
+    "[extension]\nschema = \"baku.extension/2\"\nid = \"$id\"\nversion = \"$ver\"\nname = \"Demo\"\n\n[native]\nabi_version = 3\nlibrary = \"$lib\"\n"
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+test "discover manifests precedence errors project dir env and direct root" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-discover")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        std.sys.Env.Test.unset(ENV_BA_EXTENSIONS_DIR)
+        std.sys.Env.Test.unset("BAKU_EXTENSIONS")
+        std.sys.Env.Test.unset("BAKU_SESSION_EXTENSIONS")
+        std.sys.Env.Test.unset("HOME")
+        let xdg_empty = te1_join(base.clone(), "xdg_empty")
+        std.sys.Fs.make_dir_all(xdg_empty.clone())?
+        std.sys.Env.Test.set("XDG_DATA_HOME", xdg_empty.clone())
+
+        let d1 = te1_join(base.clone(), "d1")
+        let d2 = te1_join(base.clone(), "d2")
+        let _ = te1_make_ext(base.clone(), "d1/a", "baku.one", "one")?
+        let _ = te1_make_ext(base.clone(), "d1/b", "baku.two", "two")?
+        let bad_toml = te1_join(base.clone(), "d1/badtoml/extension.toml")
+        let _ = te1_add_file(base.clone(), "d1/badtoml/extension.toml", "broken = [toml\n")?
+        let bad_abi_manifest = "[extension]\nid = \"baku.badabi\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 2\nlibrary = \"bad\"\n"
+        let _ = te1_make_ext_text(base.clone(), "d1/invalid_abi", bad_abi_manifest, "")?
+        let no_lib_manifest = "[extension]\nid = \"baku.missinglib\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\n"
+        let _ = te1_make_ext_text(base.clone(), "d1/missing_lib", no_lib_manifest, "")?
+        let _ = te1_make_ext_text(base.clone(), "d2/a", te1_manifest_ver("baku.one", "2.0.0", "one"), "one")?
+        let _ = te1_make_ext_text(base.clone(), "d2/c", te1_manifest_ver("baku.three", "3.0.0", "three"), "three")?
+
+        let extra = Vec.new<str>()
+        extra.push(d1.clone())
+        extra.push(d2.clone())
+        extra.push(te1_join(base.clone(), "does_not_exist"))
+        let (found, errors) = discover_manifests(extra, .None)
+        assert found.len() == 3u64
+        assert found[0].id == "baku.one"
+        assert found[0].version == "1.0.0"
+        assert found[1].id == "baku.two"
+        assert found[2].id == "baku.three"
+        assert errors.len() == 3u64
+        assert NativeExtError.tag(errors[0].clone()) == 1u8
+        let e0 = NativeExtError.format(errors[0].clone())
+        assert e0.starts_with("TOML manifest parse error in ${bad_toml}: ")
+        assert e0.contains("(line ")
+        assert NativeExtError.tag(errors[1].clone()) == 6u8
+        match errors[1].clone() {
+            .AbiMismatch { path, expected, actual } => {
+                assert path == te1_join(base.clone(), "d1/invalid_abi/extension.toml")
+                assert expected == 3u32
+                assert actual == 2u32
+            }
+            _ => assert false,
+        }
+        assert NativeExtError.tag(errors[2].clone()) == 2u8
+        let e2 = NativeExtError.format(errors[2].clone())
+        assert e2.ends_with("missing native.library / runtime.library_name")
+
+        // Project directory .baku/extensions is searched after extra dirs.
+        let proj = te1_join(base.clone(), "proj")
+        let _ = te1_make_ext(te1_join(proj.clone(), ".baku/extensions"), "p1", "baku.proj", "projlib")?
+        let proj_only: Vec<str> = Vec.new<str>()
+        let (pf, pe) = discover_manifests(proj_only, .Some(proj.clone()))
+        assert pe.len() == 0u64
+        assert pf.len() == 1u64
+        assert pf[0].id == "baku.proj"
+        let extra_proj = te1_join(base.clone(), "extra_proj")
+        let _ = te1_make_ext(base.clone(), "extra_proj/p1", "baku.proj", "projlib")?
+        // Override manifest version to prove extra dir wins over project dir.
+        let _ = te1_add_file(base.clone(), "extra_proj/p1/extension.toml", te1_manifest_ver("baku.proj", "9.0.0", "projlib"))?
+        let ep = Vec.new<str>()
+        ep.push(extra_proj.clone())
+        let (ef, ee) = discover_manifests(ep, .Some(proj.clone()))
+        assert ee.len() == 0u64
+        assert ef.len() == 1u64
+        assert ef[0].version == "9.0.0"
+
+        // Env vars: BA_EXTENSIONS_DIR path list, BAKU_EXTENSIONS, BAKU_SESSION_EXTENSIONS.
+        let _ = te1_make_ext(base.clone(), "env1/e1", "baku.env1", "e1lib")?
+        let _ = te1_make_ext(base.clone(), "env2/e2", "baku.env2", "e2lib")?
+        let _ = te1_make_ext(base.clone(), "env3/e3", "baku.env3", "e3lib")?
+        let _ = te1_make_ext(base.clone(), "env4/e4", "baku.env4", "e4lib")?
+        let sep = if std.os.windows() { ";" } else { ":" }
+        let env1 = te1_join(base.clone(), "env1")
+        let env2 = te1_join(base.clone(), "env2")
+        let env3 = te1_join(base.clone(), "env3")
+        let env4 = te1_join(base.clone(), "env4")
+        std.sys.Env.Test.set(ENV_BA_EXTENSIONS_DIR, "${env1}${sep}${env2}")
+        std.sys.Env.Test.set("BAKU_EXTENSIONS", env3.clone())
+        std.sys.Env.Test.set("BAKU_SESSION_EXTENSIONS", env4.clone())
+        let none_extra: Vec<str> = Vec.new<str>()
+        let (vf, ve) = discover_manifests(none_extra, .None)
+        assert ve.len() == 0u64
+        assert vf.len() == 4u64
+        assert vf[0].id == "baku.env1"
+        assert vf[1].id == "baku.env2"
+        assert vf[2].id == "baku.env3"
+        assert vf[3].id == "baku.env4"
+
+        // Extra dir duplicate beats env dir; empty BAKU_EXTENSIONS is ignored.
+        let _ = te1_make_ext(base.clone(), "env_extra/e1", "baku.env1", "e1lib")?
+        let _ = te1_add_file(base.clone(), "env_extra/e1/extension.toml", te1_manifest_ver("baku.env1", "5.0.0", "e1lib"))?
+        let ex = Vec.new<str>()
+        ex.push(te1_join(base.clone(), "env_extra"))
+        let (xf, xe) = discover_manifests(ex, .None)
+        assert xe.len() == 0u64
+        assert xf.len() == 4u64
+        assert xf[0].id == "baku.env1"
+        assert xf[0].version == "5.0.0"
+        std.sys.Env.Test.set("BAKU_EXTENSIONS", "")
+        let none_extra2: Vec<str> = Vec.new<str>()
+        let (zf, ze) = discover_manifests(none_extra2, .None)
+        assert ze.len() == 0u64
+        assert zf.len() == 3u64
+
+        // A search dir that itself contains extension.toml is treated as one extension root.
+        std.sys.Env.Test.unset(ENV_BA_EXTENSIONS_DIR)
+        std.sys.Env.Test.unset("BAKU_EXTENSIONS")
+        std.sys.Env.Test.unset("BAKU_SESSION_EXTENSIONS")
+        let _ = te1_make_ext(base.clone(), "direct", "baku.direct", "directlib")?
+        let _ = te1_make_ext(base.clone(), "direct/child", "baku.child", "childlib")?
+        let direct = Vec.new<str>()
+        direct.push(te1_join(base.clone(), "direct"))
+        let (df, de) = discover_manifests(direct, .None)
+        assert de.len() == 0u64
+        assert df.len() == 1u64
+        assert df[0].id == "baku.direct"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guide discovery and sections
+// ---------------------------------------------------------------------------
+
+priv fn te1_guide_toml(id: str, summary: str) -> str {
+    "[extension]\nid = \"$id\"\nsummary = \"$summary\"\n"
+}
+
+test "guide discovery summaries subguides sorting and precedence" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("te1-guides")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let scan = te1_join(base.clone(), "scan")
+
+        let zeta_text = "# Zeta Guide\n\nIntro line.\n\n## Alpha Topic\n\nalpha body\n\n## Beta Topic\n\nbeta body\n"
+        let _ = te1_make_guide(base.clone(), "scan/zeta", "GUIDE.md", zeta_text, .Some(te1_guide_toml("baku.zeta", "Manifest Zeta")))?
+        let alpha_text = "# Alpha API\n\n## Setup\n\nsetup body\n"
+        let _ = te1_make_guide(base.clone(), "scan/alpha", "GUIDE.md", alpha_text, .Some(te1_guide_toml("Baku.Alpha", "Manifest Alpha")))?
+        let _ = te1_add_file(base.clone(), "scan/alpha/guides/intro.md", "intro body\n")?
+        let _ = te1_add_file(base.clone(), "scan/alpha/guides/SETUP.md", "setup body\n")?
+        let _ = te1_add_file(base.clone(), "scan/alpha/guides/deep.topic.md", "deep body\n")?
+        let _ = te1_add_file(base.clone(), "scan/alpha/guides/notes.txt", "not markdown\n")?
+        let _ = te1_add_file(base.clone(), "scan/alpha/guides/bad name.md", "bad name\n")?
+        let _ = te1_add_file(base.clone(), "scan/alpha/guides/.hidden.md", "hidden\n")?
+
+        let nomd_text = "   \n\t\n"
+        let _ = te1_make_guide(base.clone(), "scan/nomd", "guide.md", nomd_text, .Some(te1_guide_toml("baku.nomd", "  Manifest Fallback  ")))?
+        let dup_text = "# Dup Guide\n"
+        let _ = te1_make_guide(base.clone(), "scan/dup", "GUIDE.md", dup_text, .Some(te1_guide_toml("baku.alpha", "Duplicate")))?
+        let noid_text = "# Dir Named Guide\nbody\n"
+        let _ = te1_make_guide(base.clone(), "scan/noid", "GUIDE.md", noid_text, .None)?
+
+        let guides = discover_guides_in_dirs([scan.clone()])
+        assert guides.len() == 4u64
+        assert guides[0].id == "Baku.Alpha"
+        assert guides[1].id == "baku.nomd"
+        assert guides[2].id == "baku.zeta"
+        assert guides[3].id == "noid"
+
+        let a = guides[0].clone()
+        assert a.dir_name == "alpha"
+        assert a.summary == "Alpha API"
+        assert a.root_dir == te1_canon(te1_join(base.clone(), "scan/alpha"))
+        assert a.path == te1_canon(te1_join(base.clone(), "scan/alpha/GUIDE.md"))
+        assert a.subguides.len() == 3u64
+        assert a.subguides[0].topic == "deep.topic"
+        assert a.subguides[0].path == te1_canon(te1_join(base.clone(), "scan/alpha/guides/deep.topic.md"))
+        assert a.subguides[1].topic == "intro"
+        assert a.subguides[1].path == te1_canon(te1_join(base.clone(), "scan/alpha/guides/intro.md"))
+        assert a.subguides[2].topic == "setup"
+        assert a.subguides[2].path == te1_canon(te1_join(base.clone(), "scan/alpha/guides/SETUP.md"))
+
+        assert guides[1].summary == "Manifest Fallback"
+        assert guides[1].path == te1_canon(te1_join(base.clone(), "scan/nomd/guide.md"))
+        assert guides[1].subguides.len() == 0u64
+        assert guides[2].summary == "Zeta Guide"
+        assert guides[2].subguides.len() == 0u64
+        assert guides[3].dir_name == "noid"
+        assert guides[3].summary == "Dir Named Guide"
+
+        // Case-insensitive and alias find_guide on discovered guides.
+        assert find_guide(guides.view_of(), "baku.alpha") is .Some(g) && g.id == "Baku.Alpha"
+        assert find_guide(guides.view_of(), "BAKU.ALPHA") is .Some(g) && g.id == "Baku.Alpha"
+        assert find_guide(guides.view_of(), "alpha") is .Some(g) && g.id == "Baku.Alpha"
+        assert find_guide(guides.view_of(), "baku_alpha") is .Some(g) && g.id == "Baku.Alpha"
+        assert find_guide(guides.view_of(), "baku-zeta") is .Some(g) && g.id == "baku.zeta"
+        assert find_guide(guides.view_of(), "ZETA") is .Some(g) && g.id == "baku.zeta"
+        assert find_guide(guides.view_of(), "  zeta  ") is .Some(g) && g.id == "baku.zeta"
+        assert find_guide(guides.view_of(), "missing") is .None
+        assert find_guide(guides.view_of(), "") is .None
+        assert find_guide(guides.view_of(), "   ") is .None
+
+        // Earlier directory wins for duplicate canonical ID (case-insensitive).
+        let scan2 = te1_join(base.clone(), "scan2")
+        let _ = te1_make_guide(base.clone(), "scan2/alpha2", "GUIDE.md", "# Second Alpha\nbody\n", .Some(te1_guide_toml("baku.alpha", "Second")))?
+        let both = discover_guides_in_dirs([scan.clone(), scan2.clone()])
+        assert both.len() == 4u64
+        let found = find_guide(both.view_of(), "baku.alpha") ?? {
+            assert false
+            te1_guide("", "")
+        }
+        assert found.summary == "Alpha API"
+        assert found.dir_name == "alpha"
+
+        // A search dir that directly contains guide files is treated as one root.
+        let root_direct = te1_join(base.clone(), "root_direct")
+        let _ = te1_make_guide(base.clone(), "root_direct", "GUIDE.md", "# Root Guide\nroot body\n", .Some(te1_guide_toml("baku.rootguide", "Root")))?
+        let _ = te1_make_guide(base.clone(), "root_direct/child", "GUIDE.md", "# Child\n", .Some(te1_guide_toml("baku.childguide", "Child")))?
+        let direct_found = discover_guides_in_dirs([root_direct.clone()])
+        assert direct_found.len() == 1u64
+        assert direct_found[0].id == "baku.rootguide"
+        assert direct_found[0].summary == "Root Guide"
+
+        let root_only = te1_join(base.clone(), "root_only")
+        let _ = te1_make_guide(base.clone(), "root_only", "GUIDE.md", "# Root Only\n", .None)?
+        let _ = te1_make_guide(base.clone(), "root_only/child", "GUIDE.md", "# Child Only\n", .None)?
+        let only_found = discover_guides_in_dirs([root_only.clone()])
+        assert only_found.len() == 1u64
+        assert only_found[0].id == "root_only"
+        assert only_found[0].summary == "Root Only"
+        let _ = scan
+        let _ = scan2
+        let _ = root_direct
+        let _ = root_only
+    }
+}
+
+test "guide discovery symlinked extension dir internal symlink guide escaping symlinks and subguides" {
+    provide { std.sys.Host } {
+        if std.os.windows() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("te1-guide-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        // Symlinked extension directory is allowed and canonicalized.
+        let real_root = te1_join(base.clone(), "real_ext")
+        let _ = te1_make_guide(base.clone(), "real_ext", "GUIDE.md", "# Linked Guide\n## Intro\nbody\n", .Some(te1_guide_toml("baku.linked", "Linked")))?
+        let _ = te1_add_file(base.clone(), "real_ext/guides/one.md", "one\n")?
+        let links = te1_join(base.clone(), "links")
+        std.sys.Fs.make_dir_all(links.clone())?
+        let alias = te1_join(links.clone(), "alias_ext")
+        std.sys.Fs.symlink(real_root.clone(), alias.clone())?
+        let linked = discover_guides_in_dirs([links.clone()])
+        assert linked.len() == 1u64
+        assert linked[0].id == "baku.linked"
+        assert linked[0].dir_name == "alias_ext"
+        assert linked[0].path == te1_canon(te1_join(real_root.clone(), "GUIDE.md"))
+        assert linked[0].root_dir == te1_canon(real_root.clone())
+        assert linked[0].subguides.len() == 1u64
+        assert linked[0].subguides[0].topic == "one"
+
+        // Internal GUIDE.md symlink pointing inside the extension root is allowed.
+        let int_root = te1_join(base.clone(), "int_guide")
+        let _ = te1_add_file(base.clone(), "int_guide/extension.toml", te1_guide_toml("baku.internal", "Internal"))?
+        let _ = te1_add_file(base.clone(), "int_guide/docs/body.md", "# Internal Guide\n## Topic\ninternal body\n")?
+        let int_target = te1_join(int_root.clone(), "docs/body.md")
+        let int_link = te1_join(int_root.clone(), "GUIDE.md")
+        std.sys.Fs.symlink(int_target.clone(), int_link.clone())?
+        let internal = discover_guides_in_dirs([int_root.clone()])
+        assert internal.len() == 1u64
+        assert internal[0].id == "baku.internal"
+        assert internal[0].path == te1_canon(int_target.clone())
+        assert internal[0].summary == "Internal Guide"
+
+        // Escaping GUIDE.md symlink is rejected, with fallback to guide.md.
+        let _ = te1_add_file(base.clone(), "outside.md", "# Outside\nsecret\n")?
+        let esc_root = te1_join(base.clone(), "esc_guide")
+        let _ = te1_add_file(base.clone(), "esc_guide/extension.toml", te1_guide_toml("baku.escaped", "Escaped"))?
+        let outside_abs = te1_join(base.clone(), "outside.md")
+        std.sys.Fs.symlink(outside_abs.clone(), te1_join(esc_root.clone(), "GUIDE.md"))?
+        let rejected = discover_guides_in_dirs([esc_root.clone()])
+        assert rejected.len() == 0u64
+        let _ = te1_add_file(base.clone(), "esc_guide/guide.md", "# Fallback Guide\nfallback body\n")?
+        let fallback = discover_guides_in_dirs([esc_root.clone()])
+        assert fallback.len() == 1u64
+        assert fallback[0].id == "baku.escaped"
+        assert fallback[0].summary == "Fallback Guide"
+        assert fallback[0].path == te1_canon(te1_join(esc_root.clone(), "guide.md"))
+
+        // Escaping subguides are omitted; internal symlinked subguides remain allowed.
+        let _ = te1_add_file(base.clone(), "outside_sub.md", "# Outside Sub\n")?
+        let sub_root = te1_join(base.clone(), "sub_escape")
+        let _ = te1_add_file(base.clone(), "sub_escape/extension.toml", te1_guide_toml("baku.subesc", "Sub Escape"))?
+        let _ = te1_add_file(base.clone(), "sub_escape/GUIDE.md", "# Sub Escape\n## Main\nbody\n")?
+        let _ = te1_add_file(base.clone(), "sub_escape/inside.md", "# Inside\n")?
+        let _ = te1_add_file(base.clone(), "sub_escape/guides/ok.md", "ok\n")?
+        let sub_inside = te1_join(sub_root.clone(), "inside.md")
+        std.sys.Fs.symlink(sub_inside.clone(), te1_join(sub_root.clone(), "guides/alias.md"))?
+        std.sys.Fs.symlink(te1_join(base.clone(), "outside_sub.md"), te1_join(sub_root.clone(), "guides/leak.md"))?
+        let sub_found = discover_guides_in_dirs([sub_root.clone()])
+        assert sub_found.len() == 1u64
+        assert sub_found[0].subguides.len() == 2u64
+        assert sub_found[0].subguides[0].topic == "alias"
+        assert sub_found[0].subguides[0].path == te1_canon(sub_inside.clone())
+        assert sub_found[0].subguides[1].topic == "ok"
+        assert sub_found[0].subguides[1].path == te1_canon(te1_join(sub_root.clone(), "guides/ok.md"))
+
+        // A guides/ directory symlink escaping the extension root yields no subguides.
+        let outside_guides = te1_join(base.clone(), "outside_guides")
+        let _ = te1_add_file(base.clone(), "outside_guides/secret.md", "# Secret\n")?
+        let gd_root = te1_join(base.clone(), "guides_dir_escape")
+        let _ = te1_add_file(base.clone(), "guides_dir_escape/extension.toml", te1_guide_toml("baku.gdiresc", "Gdir"))?
+        let _ = te1_add_file(base.clone(), "guides_dir_escape/GUIDE.md", "# Gdir\n## Main\nbody\n")?
+        std.sys.Fs.symlink(outside_guides.clone(), te1_join(gd_root.clone(), "guides"))?
+        let gd_found = discover_guides_in_dirs([gd_root.clone()])
+        assert gd_found.len() == 1u64
+        assert gd_found[0].subguides.len() == 0u64
+    }
+}
+
+test "guide heading slugs topic safety section extraction lookup topic names and subguides" {
+    let slug_cases = [
+        ["Hello World", "hello-world"],
+        ["  Leading & Trailing!! ", "leading-trailing"],
+        ["A/B  C_D", "a-b-c-d"],
+        ["123 Numbers", "123-numbers"],
+        ["!!!", ""],
+        ["", ""],
+        ["Unicode café", "unicode-caf"],
+        ["Already-slugged", "already-slugged"],
+        ["MiXeD_Case 99", "mixed-case-99"],
+    ]
+    for i in 0u64..slug_cases.len() {
+        assert guide_heading_slug(slug_cases[i][0].clone()) == slug_cases[i][1]
+    }
+
+    assert is_safe_guide_topic_slug("intro")
+    assert is_safe_guide_topic_slug("Intro-1")
+    assert is_safe_guide_topic_slug("foo_bar.md")
+    assert is_safe_guide_topic_slug("a.b")
+    assert is_safe_guide_topic_slug("  spaced  ")
+    assert is_safe_guide_topic_slug("a-b_c.d9")
+    assert !is_safe_guide_topic_slug("")
+    assert !is_safe_guide_topic_slug("   ")
+    assert !is_safe_guide_topic_slug(".hidden")
+    assert !is_safe_guide_topic_slug("..")
+    assert !is_safe_guide_topic_slug("a..b")
+    assert !is_safe_guide_topic_slug("a/b")
+    assert !is_safe_guide_topic_slug("a\\b")
+    assert !is_safe_guide_topic_slug("bad name")
+    assert !is_safe_guide_topic_slug("tab\there")
+    assert !is_safe_guide_topic_slug("über")
+    assert !is_safe_guide_topic_slug("a:b")
+
+    let md = "intro ignored\n## One\nline a\n\n## Two\n```\n## fake\n```\nline b\n~~~\n## fake2\n~~~\n## Three\nend\n"
+    let sections = extract_guide_sections(md)
+    assert sections.len() == 3u64
+    assert sections[0].0 == "One"
+    assert sections[0].1 == "## One\nline a\n"
+    assert sections[1].0 == "Two"
+    assert sections[1].1 == "## Two\n```\n## fake\n```\nline b\n~~~\n## fake2\n~~~\n"
+    assert sections[2].0 == "Three"
+    assert sections[2].1 == "## Three\nend\n"
+
+    let md_tab = "##\tTabbed\nx\n\n## Empty\n\n\n"
+    let tab_sections = extract_guide_sections(md_tab)
+    assert tab_sections.len() == 2u64
+    assert tab_sections[0].0 == "Tabbed"
+    assert tab_sections[0].1 == "##\tTabbed\nx\n"
+    assert tab_sections[1].0 == "Empty"
+    assert tab_sections[1].1 == "## Empty\n"
+    assert extract_guide_sections("##notheading\n## \n").len() == 0u64
+
+    assert find_guide_section(md, "one") is .Some(v) && v == "## One\nline a\n"
+    assert find_guide_section(md, "ONE") is .Some(v) && v == "## One\nline a\n"
+    assert find_guide_section(md, "  two  ") is .Some(v) && v == "## Two\n```\n## fake\n```\nline b\n~~~\n## fake2\n~~~\n"
+    assert find_guide_section(md, "three") is .Some(v) && v == "## Three\nend\n"
+    assert find_guide_section(md, "thr") is .Some(v) && v == "## Three\nend\n"
+    assert find_guide_section(md, "") is .None
+    assert find_guide_section(md, "   ") is .None
+    assert find_guide_section(md, "../one") is .None
+    assert find_guide_section(md, "one/two") is .None
+    assert find_guide_section(md, "one\\two") is .None
+    assert find_guide_section(md, "!!!") is .None
+    assert find_guide_section(md, "missing") is .None
+
+    let md3 = "## Blend Modes\nblend body\n\n## Configuration Options\nconfig body\n\n## First Section\nfirst body\n"
+    assert find_guide_section(md3, "mode") is .Some(v) && v == "## Blend Modes\nblend body\n"
+    assert find_guide_section(md3, "config") is .Some(v) && v == "## Configuration Options\nconfig body\n"
+    assert find_guide_section(md3, "CONFIG") is .Some(v) && v == "## Configuration Options\nconfig body\n"
+    assert find_guide_section(md3, "first-section") is .Some(v) && v == "## First Section\nfirst body\n"
+    assert find_guide_section(md3, "First Section?") is .Some(v) && v == "## First Section\nfirst body\n"
+    assert find_guide_section(md3, "section") is .Some(v) && v == "## First Section\nfirst body\n"
+    assert find_guide_section(md3, "zzz") is .None
+
+    let g_no_subs = te1_guide("g", "d")
+    let body = "## Beta\n\n## Alpha\n\n## !!!\n\n## BA!\n\n## Alpha\n"
+    assert te1_strs_eq(guide_topic_names(g_no_subs.clone(), body).view_of(), ["alpha", "ba", "beta"])
+    let g_subs = te1_guide_with_subs("g", "d", ["intro", "setup"])
+    assert te1_strs_eq(guide_topic_names(g_subs.clone(), body).view_of(), ["intro", "setup"])
+
+    match find_subguide(g_subs.clone(), "INTRO ") {
+        .Some(s) => {
+            assert s.topic == "intro"
+            assert s.path == "/guide/intro.md"
+        }
+        .None => assert false,
+    }
+    match find_subguide(g_subs.clone(), "setup") {
+        .Some(s) => assert s.topic == "setup",
+        .None => assert false,
+    }
+    assert find_subguide(g_subs.clone(), "../intro") is .None
+    assert find_subguide(g_subs.clone(), ".intro") is .None
+    assert find_subguide(g_subs.clone(), "a/b") is .None
+    assert find_subguide(g_subs.clone(), "a\\b") is .None
+    assert find_subguide(g_subs.clone(), "") is .None
+    assert find_subguide(g_subs.clone(), "missing") is .None
+}
+
+// ---------------------------------------------------------------------------
+// Codec round-trips and corrupt-input handling
+// ---------------------------------------------------------------------------
+
+test "BPN2 panel round-trips every control payload kind" {
+    let tabs = Vec.new<str>()
+    tabs.push("General")
+    tabs.push("Advanced")
+
+    let opts = Vec.new<(u32, str, str)>()
+    opts.push((0u32, "off", "Off"))
+    opts.push((1u32, "on", "On"))
+
+    let bits = Vec.new<(u8, str, str)>()
+    bits.push((0u8, "a", "Flag A"))
+    bits.push((1u8, "b", "Flag B"))
+
+    let regions = Vec.new<str>()
+    regions.push("r0")
+    regions.push("r1")
+    regions.push("r2")
+
+    let action_payload = te1_bytes([1u8, 2u8, 3u8, 255u8])
+
+    let controls = Vec.new<PanelControlV2>()
+    controls.push(PanelControlV2 {
+        id: "c.slider.f32",
+        label: "Width",
+        bind_kind: 1u8,
+        byte_offset: 8u32,
+        param_id: 11u32,
+        op_name: "demo.set_width",
+        payload: PanelControlPayloadV2.SliderF32 {
+            min: -1.5f32,
+            max: 4.5f32,
+            step: 0.25f32,
+            default: 1.0f32,
+            value: 2.25f32,
+            unit: "cm",
+        },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.slider.i32",
+        label: "Count",
+        bind_kind: 2u8,
+        byte_offset: 12u32,
+        param_id: 12u32,
+        op_name: "demo.set_count",
+        payload: PanelControlPayloadV2.SliderI32 {
+            min: -5i32,
+            max: 10i32,
+            step: 1i32,
+            default: 0i32,
+            value: 7i32,
+            unit: "%",
+        },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.dropdown",
+        label: "Mode",
+        bind_kind: 3u8,
+        byte_offset: 16u32,
+        param_id: 13u32,
+        op_name: "demo.set_mode",
+        payload: PanelControlPayloadV2.Dropdown {
+            value: 1u32,
+            default: 0u32,
+            options: opts,
+        },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.toggle",
+        label: "Enabled",
+        bind_kind: 4u8,
+        byte_offset: 20u32,
+        param_id: 14u32,
+        op_name: "demo.set_enabled",
+        payload: PanelControlPayloadV2.Toggle {
+            value: true,
+            default: false,
+            bit_mask: 4u32,
+        },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.bitmask",
+        label: "Flags",
+        bind_kind: 5u8,
+        byte_offset: 24u32,
+        param_id: 15u32,
+        op_name: "demo.set_flags",
+        payload: PanelControlPayloadV2.Bitmask {
+            value: 3u32,
+            default: 1u32,
+            bits: bits,
+        },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.pad2d",
+        label: "Pad",
+        bind_kind: 6u8,
+        byte_offset: 28u32,
+        param_id: 16u32,
+        op_name: "demo.set_pad",
+        payload: PanelControlPayloadV2.BlendPad2D {
+            x: 0.25f32,
+            y: -0.5f32,
+            min_x: -1.0f32,
+            max_x: 1.0f32,
+            min_y: -1.0f32,
+            max_y: 1.0f32,
+        },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.tri",
+        label: "Triangle",
+        bind_kind: 7u8,
+        byte_offset: 32u32,
+        param_id: 17u32,
+        op_name: "demo.set_tri",
+        payload: PanelControlPayloadV2.BlendTriangle3 {
+            weights: [0.25f32, 0.5f32, 0.25f32],
+            corners: ["A", "B", "C"],
+            region_idx: 2u8,
+            regions: regions,
+        },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.action",
+        label: "Apply",
+        bind_kind: 8u8,
+        byte_offset: 36u32,
+        param_id: 18u32,
+        op_name: "demo.apply",
+        payload: PanelControlPayloadV2.ActionButton { payload: action_payload },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.group",
+        label: "Group",
+        bind_kind: 9u8,
+        byte_offset: 40u32,
+        param_id: 19u32,
+        op_name: "demo.group",
+        payload: PanelControlPayloadV2.Group { collapsed: true },
+    })
+    controls.push(PanelControlV2 {
+        id: "c.readout",
+        label: "Status",
+        bind_kind: 10u8,
+        byte_offset: 44u32,
+        param_id: 20u32,
+        op_name: "demo.status",
+        payload: PanelControlPayloadV2.Readout { text: "Readout 42" },
+    })
+
+    let sections = Vec.new<PanelSectionV2>()
+    sections.push(PanelSectionV2 {
+        id: "sec.main",
+        title: "Main",
+        collapsible: true,
+        tab_index: 0u8,
+        controls: controls,
+    })
+    let empty_controls = Vec.new<PanelControlV2>()
+    sections.push(PanelSectionV2 {
+        id: "sec.empty",
+        title: "Empty",
+        collapsible: false,
+        tab_index: 1u8,
+        controls: empty_controls,
+    })
+
+    let panel = PanelV2 {
+        flags: 0x1234u16,
+        panel_id: "baku.demo.panel",
+        title: "Demo Panel",
+        slot_id: "baku.demo.slot",
+        tabs: tabs,
+        sections: sections,
+    }
+    let encoded = encode_panel_v2(panel.clone())
+    let dec = match decode_panel_v2(encoded.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert dec.flags == 0x1234u16
+    assert dec.panel_id == "baku.demo.panel"
+    assert dec.title == "Demo Panel"
+    assert dec.slot_id == "baku.demo.slot"
+    assert dec.tabs.len() == 2u64
+    assert dec.tabs[0] == "General"
+    assert dec.tabs[1] == "Advanced"
+    assert dec.sections.len() == 2u64
+    assert dec.sections[0].id == "sec.main"
+    assert dec.sections[0].title == "Main"
+    assert dec.sections[0].collapsible
+    assert dec.sections[0].tab_index == 0u8
+    assert dec.sections[0].controls.len() == 10u64
+    assert dec.sections[1].id == "sec.empty"
+    assert !dec.sections[1].collapsible
+    assert dec.sections[1].tab_index == 1u8
+    assert dec.sections[1].controls.len() == 0u64
+
+    let c0 = dec.sections[0].controls[0].clone()
+    assert c0.id == "c.slider.f32"
+    assert c0.label == "Width"
+    assert c0.bind_kind == 1u8
+    assert c0.byte_offset == 8u32
+    assert c0.param_id == 11u32
+    assert c0.op_name == "demo.set_width"
+    match c0.payload {
+        .SliderF32 { min, max, step, default, value, unit } => {
+            assert min == -1.5f32
+            assert max == 4.5f32
+            assert step == 0.25f32
+            assert default == 1.0f32
+            assert value == 2.25f32
+            assert unit == "cm"
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[1].clone().payload {
+        .SliderI32 { min, max, step, default, value, unit } => {
+            assert min == -5i32
+            assert max == 10i32
+            assert step == 1i32
+            assert default == 0i32
+            assert value == 7i32
+            assert unit == "%"
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[2].clone().payload {
+        .Dropdown { value, default, options } => {
+            assert value == 1u32
+            assert default == 0u32
+            assert options.len() == 2u64
+            assert options[0].0 == 0u32 && options[0].1 == "off" && options[0].2 == "Off"
+            assert options[1].0 == 1u32 && options[1].1 == "on" && options[1].2 == "On"
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[3].clone().payload {
+        .Toggle { value, default, bit_mask } => {
+            assert value
+            assert !default
+            assert bit_mask == 4u32
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[4].clone().payload {
+        .Bitmask { value, default, bits } => {
+            assert value == 3u32
+            assert default == 1u32
+            assert bits.len() == 2u64
+            assert bits[0].0 == 0u8 && bits[0].1 == "a" && bits[0].2 == "Flag A"
+            assert bits[1].0 == 1u8 && bits[1].1 == "b" && bits[1].2 == "Flag B"
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[5].clone().payload {
+        .BlendPad2D { x, y, min_x, max_x, min_y, max_y } => {
+            assert x == 0.25f32
+            assert y == -0.5f32
+            assert min_x == -1.0f32
+            assert max_x == 1.0f32
+            assert min_y == -1.0f32
+            assert max_y == 1.0f32
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[6].clone().payload {
+        .BlendTriangle3 { weights, corners, region_idx, regions } => {
+            assert weights[0] == 0.25f32 && weights[1] == 0.5f32 && weights[2] == 0.25f32
+            assert corners[0] == "A" && corners[1] == "B" && corners[2] == "C"
+            assert region_idx == 2u8
+            assert regions.len() == 3u64
+            assert regions[0] == "r0" && regions[1] == "r1" && regions[2] == "r2"
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[7].clone().payload {
+        .ActionButton { payload } => {
+            assert payload.len() == 4u64
+            assert payload[0] == 1u8 && payload[1] == 2u8 && payload[2] == 3u8 && payload[3] == 255u8
+        }
+        _ => assert false,
+    }
+    match dec.sections[0].controls[8].clone().payload {
+        .Group { collapsed } => assert collapsed,
+        _ => assert false,
+    }
+    match dec.sections[0].controls[9].clone().payload {
+        .Readout { text } => assert text == "Readout 42",
+        _ => assert false,
+    }
+
+    // Empty panel round-trips too.
+    let empty_panel = PanelV2 {
+        flags: 0u16,
+        panel_id: "p",
+        title: "t",
+        slot_id: "s",
+        tabs: Vec.new<str>(),
+        sections: Vec.new<PanelSectionV2>(),
+    }
+    let empty_bytes = encode_panel_v2(empty_panel)
+    let empty_dec = match decode_panel_v2(empty_bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert empty_dec.tabs.len() == 0u64
+    assert empty_dec.sections.len() == 0u64
+}
+
+priv fn te1_bad_slider_panel_nan_bits(bits: u32) -> Vec<u8> {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_PANEL_V2)
+    w.u16(2u16)
+    w.u16(0u16)
+    w.str("p")
+    w.str("t")
+    w.str("s")
+    w.u16(0u16)
+    w.u16(1u16)
+    w.str("sec")
+    w.str("Sec")
+    w.u8(0u8)
+    w.u8(0u8)
+    w.u16(1u16)
+    w.u8(0u8)
+    w.str("c")
+    w.str("C")
+    w.u8(0u8)
+    w.u32(0u32)
+    w.u32(0u32)
+    w.str("op")
+    w.u32(bits)
+    w.f32(1.0f32)
+    w.f32(1.0f32)
+    w.f32(1.0f32)
+    w.f32(1.0f32)
+    w.str("u")
+    ExtWriter.into_vec(move w)
+}
+
+test "BPN2 corrupt inputs report exact invalid binary errors and survive fuzzing" {
+    let tabs = Vec.new<str>()
+    tabs.push("Tab")
+    let controls = Vec.new<PanelControlV2>()
+    let bit = Vec.new<(u8, str, str)>()
+    bit.push((0u8, "k", "Label"))
+    controls.push(PanelControlV2 {
+        id: "c",
+        label: "C",
+        bind_kind: 0u8,
+        byte_offset: 0u32,
+        param_id: 0u32,
+        op_name: "op",
+        payload: PanelControlPayloadV2.Bitmask { value: 0u32, default: 0u32, bits: bit },
+    })
+    let sections = Vec.new<PanelSectionV2>()
+    sections.push(PanelSectionV2 { id: "sec", title: "Sec", collapsible: false, tab_index: 0u8, controls: controls })
+    let panel = PanelV2 { flags: 0u16, panel_id: "p", title: "t", slot_id: "s", tabs: tabs, sections: sections }
+    let encoded = encode_panel_v2(panel)
+
+    // Bad magic.
+    let w0 = ExtWriter.new()
+    w0.u32(0xdeadbeefu32)
+    let bad_magic = ExtWriter.into_vec(move w0)
+    let .Err(e_magic) = decode_panel_v2(bad_magic.view_of()) else { assert false; return }
+    assert NativeExtError.tag(e_magic.clone()) == 14u8
+    assert NativeExtError.format(e_magic) == "invalid binary payload (BPN2): bad magic 0xdeadbeef"
+
+    // Unsupported version.
+    let w1 = ExtWriter.new()
+    w1.u32(MAGIC_PANEL_V2)
+    w1.u16(3u16)
+    let bad_ver = ExtWriter.into_vec(move w1)
+    let .Err(e_ver) = decode_panel_v2(bad_ver.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_ver) == "invalid binary payload (BPN2): unsupported version 3"
+
+    // Trailing bytes.
+    let trailing1 = te1_append_byte(encoded.view_of(), 0u8)
+    let .Err(e_tr1) = decode_panel_v2(trailing1.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_tr1) == "invalid binary payload (BPN2): trailing 1 bytes after payload"
+    let trailing2 = te1_append_byte(trailing1.view_of(), 7u8)
+    let .Err(e_tr2) = decode_panel_v2(trailing2.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_tr2) == "invalid binary payload (BPN2): trailing 2 bytes after payload"
+
+    // Empty input EOF.
+    let empty_bytes: Vec<u8> = Vec.new<u8>()
+    let .Err(e_empty) = decode_panel_v2(empty_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_empty).starts_with("invalid binary payload (BPN2): unexpected EOF at offset ")
+
+    // Non-finite float values.
+    let nan_bytes = te1_bad_slider_panel_nan_bits(std.f32.to_bits(std.f32.NAN))
+    let .Err(e_nan) = decode_panel_v2(nan_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_nan) == "invalid binary payload (BPN2): non-finite float"
+    let inf_bytes = te1_bad_slider_panel_nan_bits(std.f32.to_bits(std.f32.INFINITY))
+    let .Err(e_inf) = decode_panel_v2(inf_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_inf) == "invalid binary payload (BPN2): non-finite float"
+    let ninf_bytes = te1_bad_slider_panel_nan_bits(std.f32.to_bits(std.f32.NEG_INFINITY))
+    let .Err(e_ninf) = decode_panel_v2(ninf_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_ninf) == "invalid binary payload (BPN2): non-finite float"
+
+    // Invalid UTF-8 in a string.
+    let w2 = ExtWriter.new()
+    w2.u32(MAGIC_PANEL_V2)
+    w2.u16(2u16)
+    w2.u16(0u16)
+    w2.u32(1u32)
+    w2.raw_byte(0xffu8)
+    let bad_utf8 = ExtWriter.into_vec(move w2)
+    let .Err(e_utf8) = decode_panel_v2(bad_utf8.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_utf8) == "invalid binary payload (BPN2): invalid UTF-8: invalid utf-8 sequence of 1 bytes from index 0"
+
+    // Unknown control kind.
+    let w3 = ExtWriter.new()
+    w3.u32(MAGIC_PANEL_V2)
+    w3.u16(2u16)
+    w3.u16(0u16)
+    w3.str("p")
+    w3.str("t")
+    w3.str("s")
+    w3.u16(0u16)
+    w3.u16(1u16)
+    w3.str("sec")
+    w3.str("Sec")
+    w3.u8(0u8)
+    w3.u8(0u8)
+    w3.u16(1u16)
+    w3.u8(10u8)
+    w3.str("c")
+    w3.str("C")
+    w3.u8(0u8)
+    w3.u32(0u32)
+    w3.u32(0u32)
+    w3.str("op")
+    let bad_kind = ExtWriter.into_vec(move w3)
+    let .Err(e_kind) = decode_panel_v2(bad_kind.view_of()) else { assert false; return }
+    assert NativeExtError.format(e_kind) == "invalid binary payload (BPN2): unknown control kind 10"
+
+    // Exhaustive truncation fuzz: every proper prefix fails.
+    for cut in 0u64..encoded.len() {
+        let prefix = encoded.view_range(0u64, cut)
+        let ok = match decode_panel_v2(prefix) {
+            .Ok(_) => true
+            .Err(_) => false,
+        }
+        assert !ok
+    }
+    // Byte mutation fuzz on non-zero bytes (avoids giant count allocation) and random junk.
+    let any_ok = false
+    let any_err = false
+    for i in 0u64..encoded.len() {
+        if encoded[i] != 0u8 {
+            let m1 = te1_xor_byte(encoded.view_of(), i, 1u8)
+            match decode_panel_v2(m1.view_of()) {
+                .Ok(_) => {
+                    any_ok = true
+                }
+                .Err(_) => {
+                    any_err = true
+                }
+            }
+            let m2 = te1_xor_byte(encoded.view_of(), i, 0x80u8)
+            match decode_panel_v2(m2.view_of()) {
+                .Ok(_) => {
+                    any_ok = true
+                }
+                .Err(_) => {
+                    any_err = true
+                }
+            }
+        }
+    }
+    assert any_ok
+    assert any_err
+    let state = 0x9e3779b97f4a7c15u64
+    for iter in 0u64..48u64 {
+        state = std.u64.wrapping_mul(state ^ (iter + 1u64), 0xbf58476d1ce4e5b9u64)
+        let len = (state % 64u64) + 1u64
+        let junk = Vec.with_capacity<u8>(len)
+        let s2 = state
+        for j in 0u64..len {
+            s2 = std.u64.wrapping_mul(s2 ^ (j + 3u64), 0x94d049bb133111ebu64)
+            junk.push_byte((s2 >> 24u64).to_u8())
+        }
+        if len >= 1u64 {
+            junk[0u64] = 0x43u8
+        }
+        let is_err = match decode_panel_v2(junk.view_of()) {
+            .Ok(_) => false
+            .Err(_) => true,
+        }
+        assert is_err
+    }
+}
+
+test "BOV1 overlay and BVE1 overlay event round-trip and reject corrupt payloads" {
+    let pts1 = Vec.new<[f32; 3]>()
+    pts1.push([0.0f32, 1.0f32, 2.0f32])
+    pts1.push([-1.5f32, 0.5f32, 3.25f32])
+    let pts_empty: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let prims = Vec.new<OverlayPrimV1>()
+    prims.push(OverlayPrimV1 {
+        kind: 1u8,
+        hit_id: 100u32,
+        color_rgba: 0xff00aa11u32,
+        size: 0.25f32,
+        label: "Marker",
+        points: pts1,
+    })
+    prims.push(OverlayPrimV1 {
+        kind: 2u8,
+        hit_id: 101u32,
+        color_rgba: 0x11223344u32,
+        size: 1.0f32,
+        label: "café — 3D",
+        points: pts_empty,
+    })
+    let ov = OverlayV1 {
+        flags: 0x00ffu16,
+        overlay_id: "baku.demo.overlay",
+        primitives: prims,
+    }
+    let encoded = encode_overlay_v1(ov.clone())
+    let dec = match decode_overlay_v1(encoded.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert dec.flags == 0x00ffu16
+    assert dec.overlay_id == "baku.demo.overlay"
+    assert dec.primitives.len() == 2u64
+    assert dec.primitives[0].kind == 1u8
+    assert dec.primitives[0].hit_id == 100u32
+    assert dec.primitives[0].color_rgba == 0xff00aa11u32
+    assert dec.primitives[0].size == 0.25f32
+    assert dec.primitives[0].label == "Marker"
+    assert dec.primitives[0].points.len() == 2u64
+    assert dec.primitives[0].points[0][0] == 0.0f32 && dec.primitives[0].points[0][1] == 1.0f32 && dec.primitives[0].points[0][2] == 2.0f32
+    assert dec.primitives[0].points[1][0] == -1.5f32 && dec.primitives[0].points[1][1] == 0.5f32 && dec.primitives[0].points[1][2] == 3.25f32
+    assert dec.primitives[1].kind == 2u8
+    assert dec.primitives[1].hit_id == 101u32
+    assert dec.primitives[1].label == "café — 3D"
+    assert dec.primitives[1].points.len() == 0u64
+
+    // Empty overlay round-trips.
+    let empty_ov = OverlayV1 { flags: 0u16, overlay_id: "o", primitives: Vec.new<OverlayPrimV1>() }
+    let empty_ov_bytes = encode_overlay_v1(empty_ov)
+    let empty_ov_dec = match decode_overlay_v1(empty_ov_bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert empty_ov_dec.primitives.len() == 0u64
+
+    // BOV1 corrupt inputs.
+    let wm = ExtWriter.new()
+    wm.u32(0x12345678u32)
+    let bad_magic = ExtWriter.into_vec(move wm)
+    let .Err(em) = decode_overlay_v1(bad_magic.view_of()) else { assert false; return }
+    assert NativeExtError.format(em) == "invalid binary payload (BOV1): bad magic 0x12345678"
+
+    let wv = ExtWriter.new()
+    wv.u32(MAGIC_OVERLAY_V1)
+    wv.u16(2u16)
+    let bad_ver = ExtWriter.into_vec(move wv)
+    let .Err(ev_err) = decode_overlay_v1(bad_ver.view_of()) else { assert false; return }
+    assert NativeExtError.format(ev_err) == "invalid binary payload (BOV1): unsupported version 2"
+
+    let trailing = te1_append_byte(encoded.view_of(), 9u8)
+    let .Err(et) = decode_overlay_v1(trailing.view_of()) else { assert false; return }
+    assert NativeExtError.format(et) == "invalid binary payload (BOV1): trailing 1 bytes after payload"
+
+    let w_nan = ExtWriter.new()
+    w_nan.u32(MAGIC_OVERLAY_V1)
+    w_nan.u16(1u16)
+    w_nan.u16(0u16)
+    w_nan.str("o")
+    w_nan.u32(1u32)
+    w_nan.u8(1u8)
+    w_nan.u32(1u32)
+    w_nan.u32(0u32)
+    w_nan.u32(std.f32.to_bits(std.f32.NAN))
+    w_nan.str("lbl")
+    w_nan.u32(1u32)
+    w_nan.u32(std.f32.to_bits(std.f32.NAN))
+    w_nan.f32(0.0f32)
+    w_nan.f32(0.0f32)
+    let nan_ov = ExtWriter.into_vec(move w_nan)
+    let .Err(en) = decode_overlay_v1(nan_ov.view_of()) else { assert false; return }
+    assert NativeExtError.format(en) == "invalid binary payload (BOV1): non-finite float"
+
+    let w_u8 = ExtWriter.new()
+    w_u8.u32(MAGIC_OVERLAY_V1)
+    w_u8.u16(1u16)
+    w_u8.u16(0u16)
+    w_u8.u32(1u32)
+    w_u8.raw_byte(0xc3u8)
+    let bad_utf8 = ExtWriter.into_vec(move w_u8)
+    let .Err(eu) = decode_overlay_v1(bad_utf8.view_of()) else { assert false; return }
+    assert NativeExtError.format(eu) == "invalid binary payload (BOV1): invalid UTF-8: incomplete utf-8 byte sequence from index 0"
+
+    // Overlay prefix truncation and safe mutation fuzz.
+    for cut in 0u64..encoded.len() {
+        let prefix = encoded.view_range(0u64, cut)
+        let ok = match decode_overlay_v1(prefix) {
+            .Ok(_) => true
+            .Err(_) => false,
+        }
+        assert !ok
+    }
+    let any_ok = false
+    let any_err = false
+    for i in 0u64..encoded.len() {
+        if encoded[i] != 0u8 {
+            let m1 = te1_xor_byte(encoded.view_of(), i, 1u8)
+            match decode_overlay_v1(m1.view_of()) {
+                .Ok(_) => {
+                    any_ok = true
+                }
+                .Err(_) => {
+                    any_err = true
+                }
+            }
+        }
+    }
+    assert any_ok
+    assert any_err
+
+    // BVE1 event round-trip.
+    let ev = OverlayEventV1 {
+        phase: 1u8,
+        flags: 2u8,
+        hit_id: 0x01020304u32,
+        pos: [1.5f32, -2.25f32, 0.0f32],
+        delta: [0.5f32, 0.0f32, -0.125f32],
+        frame: 12.5f32,
+    }
+    let ev_bytes = encode_overlay_event_v1(ev)
+    let ev_dec = match decode_overlay_event_v1(ev_bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert ev_dec.phase == 1u8
+    assert ev_dec.flags == 2u8
+    assert ev_dec.hit_id == 0x01020304u32
+    assert ev_dec.pos[0] == 1.5f32 && ev_dec.pos[1] == -2.25f32 && ev_dec.pos[2] == 0.0f32
+    assert ev_dec.delta[0] == 0.5f32 && ev_dec.delta[1] == 0.0f32 && ev_dec.delta[2] == -0.125f32
+    assert ev_dec.frame == 12.5f32
+
+    // BVE1 reserved bytes are ignored on decode.
+    let wr = ExtWriter.new()
+    wr.u32(MAGIC_OVERLAY_EVT_V1)
+    wr.u8(3u8)
+    wr.u8(4u8)
+    wr.u16(0xabcdu16)
+    wr.u32(7u32)
+    wr.f32(1.0f32)
+    wr.f32(2.0f32)
+    wr.f32(3.0f32)
+    wr.f32(4.0f32)
+    wr.f32(5.0f32)
+    wr.f32(6.0f32)
+    wr.f32(7.0f32)
+    let reserved_ok = ExtWriter.into_vec(move wr)
+    let reserved_dec = match decode_overlay_event_v1(reserved_ok.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert reserved_dec.phase == 3u8
+    assert reserved_dec.flags == 4u8
+    assert reserved_dec.hit_id == 7u32
+    assert reserved_dec.frame == 7.0f32
+
+    let ev_trail = te1_append_byte(ev_bytes.view_of(), 0u8)
+    let .Err(ev_t) = decode_overlay_event_v1(ev_trail.view_of()) else { assert false; return }
+    assert NativeExtError.format(ev_t) == "invalid binary payload (BVE1): trailing 1 bytes after payload"
+    let .Err(ev_m) = decode_overlay_event_v1(bad_magic.view_of()) else { assert false; return }
+    assert NativeExtError.format(ev_m) == "invalid binary payload (BVE1): bad magic 0x12345678"
+    let ev_nan = te1_set_byte(ev_bytes.view_of(), 15u64, 0x7fu8)
+    let ev_nan2 = te1_set_byte(ev_nan.view_of(), 14u64, 0xc0u8)
+    let .Err(ev_ne) = decode_overlay_event_v1(ev_nan2.view_of()) else { assert false; return }
+    assert NativeExtError.format(ev_ne) == "invalid binary payload (BVE1): non-finite float"
+    for cut in 0u64..ev_bytes.len() {
+        let prefix = ev_bytes.view_range(0u64, cut)
+        let ok = match decode_overlay_event_v1(prefix) {
+            .Ok(_) => true
+            .Err(_) => false,
+        }
+        assert !ok
+    }
+}
+priv fn te1_bev2_valid() -> Vec<u8> {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_EVAL_V2)
+    w.u16(2u16)
+    w.u16(0x0007u16)
+    w.u64(123456789u64)
+    w.u16(2u16)
+    w.u16(2u16)
+    w.u32(3u32)
+    w.u32(2u32)
+
+    // Mesh 1: full attributes.
+    w.str("Cube")
+    w.u32(4u32)
+    w.u32(2u32)
+    w.u8(1u8)
+    w.u8(1u8)
+    w.u8(1u8)
+    w.raw_bytes([255u8, 128u8, 64u8, 255u8])
+    w.f32(0.25f32)
+    w.f32(0.75f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    // normals
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    // uvs
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    // triangles
+    w.u32(0u32)
+    w.u32(1u32)
+    w.u32(2u32)
+    w.u32(2u32)
+    w.u32(1u32)
+    w.u32(3u32)
+    // tri mask byte for 2 triangles
+    w.raw_byte(1u8)
+
+    // Mesh 2: no normals, uvs, or tri mask.
+    w.str("NoExtras")
+    w.u32(3u32)
+    w.u32(1u32)
+    w.u8(0u8)
+    w.u8(0u8)
+    w.u8(0u8)
+    w.raw_bytes([1u8, 2u8, 3u8, 4u8])
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(2.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(2.0f32)
+    w.f32(0.0f32)
+    w.u32(0u32)
+    w.u32(2u32)
+    w.u32(1u32)
+
+    // Bone 1: head, tail, world 3x4 (3 + 3 + 12 floats).
+    w.str("Root")
+    w.i32(-1i32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    // Bone 2.
+    w.str("Child")
+    w.i32(0i32)
+    w.f32(0.0f32)
+    w.f32(1.0f32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.f32(2.0f32)
+    w.f32(0.0f32)
+    w.f32(2.0f32)
+    w.f32(0.1f32)
+    w.f32(0.2f32)
+    w.f32(0.3f32)
+    w.f32(0.4f32)
+    w.f32(0.5f32)
+    w.f32(0.6f32)
+    w.f32(0.7f32)
+    w.f32(0.8f32)
+    w.f32(0.9f32)
+    w.f32(1.0f32)
+    w.f32(1.1f32)
+
+    w.raw_bytes([9u8, 8u8, 7u8])
+    w.raw_bytes([4u8, 5u8])
+    ExtWriter.into_vec(move w)
+}
+
+priv fn te1_bev2_empty() -> Vec<u8> {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_EVAL_V2)
+    w.u16(2u16)
+    w.u16(0u16)
+    w.u64(0u64)
+    w.u16(0u16)
+    w.u16(0u16)
+    w.u32(0u32)
+    w.u32(0u32)
+    ExtWriter.into_vec(move w)
+}
+
+priv fn te1_bev2_mesh_prefix(name: str, vc: u32, tc: u32, roughness_bits: u32) -> ExtWriter {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_EVAL_V2)
+    w.u16(2u16)
+    w.u16(0u16)
+    w.u64(0u64)
+    w.u16(1u16)
+    w.u16(0u16)
+    w.u32(0u32)
+    w.u32(0u32)
+    w.str(name)
+    w.u32(vc)
+    w.u32(tc)
+    w.u8(0u8)
+    w.u8(0u8)
+    w.u8(0u8)
+    w.raw_bytes([1u8, 2u8, 3u8, 4u8])
+    w.u32(roughness_bits)
+    w.f32(0.0f32)
+    w
+}
+
+test "BEV2 evaluator output decodes meshes bones blobs and rejects corrupt payloads" {
+    let valid = te1_bev2_valid()
+    let dec = match decode_eval_v2(valid.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert dec.flags == 0x0007u16
+    assert dec.eval_ns == 123456789u64
+    assert dec.meshes.len() == 2u64
+    assert dec.bones.len() == 2u64
+    let m0 = dec.meshes[0].clone()
+    assert m0.name == "Cube"
+    assert m0.color_rgba[0] == 255u8 && m0.color_rgba[1] == 128u8 && m0.color_rgba[2] == 64u8 && m0.color_rgba[3] == 255u8
+    assert m0.roughness == 0.25f32
+    assert m0.metallic == 0.75f32
+    assert m0.positions.len() == 4u64
+    assert m0.positions[1][0] == 1.0f32 && m0.positions[1][1] == 0.0f32 && m0.positions[1][2] == 0.0f32
+    assert m0.normals is .Some(n) && n.len() == 4u64
+    match m0.normals {
+        .Some(n) => assert n[0][2] == 1.0f32,
+        .None => assert false,
+    }
+    match m0.uvs {
+        .Some(u) => {
+            assert u.len() == 4u64
+            assert u[2][0] == 1.0f32 && u[2][1] == 1.0f32
+        }
+        .None => assert false,
+    }
+    assert m0.triangles.len() == 2u64
+    assert m0.triangles[0][0] == 0u32 && m0.triangles[0][1] == 1u32 && m0.triangles[0][2] == 2u32
+    assert m0.triangles[1][0] == 2u32 && m0.triangles[1][1] == 1u32 && m0.triangles[1][2] == 3u32
+    match m0.tri_mask_bits {
+        .Some(mask) => {
+            assert mask.len() == 1u64
+            assert mask[0] == 1u8
+        }
+        .None => assert false,
+    }
+    let m1 = dec.meshes[1].clone()
+    assert m1.name == "NoExtras"
+    assert m1.color_rgba[0] == 1u8 && m1.color_rgba[1] == 2u8 && m1.color_rgba[2] == 3u8 && m1.color_rgba[3] == 4u8
+    assert m1.roughness == 0.0f32
+    assert m1.metallic == 1.0f32
+    assert m1.positions.len() == 3u64
+    assert m1.normals is .None
+    assert m1.uvs is .None
+    assert m1.tri_mask_bits is .None
+    assert m1.triangles.len() == 1u64
+    assert m1.triangles[0][0] == 0u32 && m1.triangles[0][1] == 2u32 && m1.triangles[0][2] == 1u32
+
+    let b0 = dec.bones[0].clone()
+    assert b0.name == "Root"
+    assert b0.parent_idx == -1i32
+    assert b0.head[0] == 0.0f32 && b0.head[1] == 0.0f32 && b0.head[2] == 0.0f32
+    assert b0.tail[0] == 0.0f32 && b0.tail[1] == 1.0f32 && b0.tail[2] == 0.0f32
+    assert b0.world_mat3x4.len() == 12u64
+    assert b0.world_mat3x4[0] == 1.0f32 && b0.world_mat3x4[4] == 1.0f32 && b0.world_mat3x4[8] == 1.0f32
+    let b1 = dec.bones[1].clone()
+    assert b1.name == "Child"
+    assert b1.parent_idx == 0i32
+    assert b1.head[1] == 1.0f32
+    assert b1.tail[1] == 2.0f32
+    assert b1.world_mat3x4[0] == 2.0f32 && b1.world_mat3x4[10] == 1.0f32 && b1.world_mat3x4[11] == 1.1f32
+    assert std.bytes.eq(dec.export_blob.view_of(), [9u8, 8u8, 7u8])
+    assert std.bytes.eq(dec.metrics_blob.view_of(), [4u8, 5u8])
+
+    let empty = te1_bev2_empty()
+    let edec = match decode_eval_v2(empty.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert edec.meshes.len() == 0u64
+    assert edec.bones.len() == 0u64
+    assert edec.export_blob.len() == 0u64
+    assert edec.metrics_blob.len() == 0u64
+
+    let wm = ExtWriter.new()
+    wm.u32(0x0badf00du32)
+    let bad_magic = ExtWriter.into_vec(move wm)
+    let .Err(em) = decode_eval_v2(bad_magic.view_of()) else { assert false; return }
+    assert NativeExtError.format(em) == "invalid binary payload (BEV2): bad magic 0x0badf00d"
+
+    let wv = ExtWriter.new()
+    wv.u32(MAGIC_EVAL_V2)
+    wv.u16(3u16)
+    let bad_ver = ExtWriter.into_vec(move wv)
+    let .Err(ev) = decode_eval_v2(bad_ver.view_of()) else { assert false; return }
+    assert NativeExtError.format(ev) == "invalid binary payload (BEV2): unsupported version 3"
+
+    let trailing = te1_append_byte(valid.view_of(), 0u8)
+    let .Err(et) = decode_eval_v2(trailing.view_of()) else { assert false; return }
+    assert NativeExtError.format(et) == "invalid binary payload (BEV2): trailing 1 bytes after payload"
+
+    let nan_w = te1_bev2_mesh_prefix("M", 3u32, 1u32, std.f32.to_bits(std.f32.NAN))
+    let nan_bytes = ExtWriter.into_vec(move nan_w)
+    let .Err(en) = decode_eval_v2(nan_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(en) == "invalid binary payload (BEV2): non-finite float"
+
+    // Triangle index out of bounds.
+    let oob_w = te1_bev2_mesh_prefix("M", 3u32, 1u32, std.f32.to_bits(0.0f32))
+    oob_w.f32(0.0f32)
+    oob_w.f32(0.0f32)
+    oob_w.f32(0.0f32)
+    oob_w.f32(1.0f32)
+    oob_w.f32(0.0f32)
+    oob_w.f32(0.0f32)
+    oob_w.f32(1.0f32)
+    oob_w.f32(0.0f32)
+    oob_w.f32(0.0f32)
+    oob_w.u32(0u32)
+    oob_w.u32(1u32)
+    oob_w.u32(3u32)
+    let oob_bytes = ExtWriter.into_vec(move oob_w)
+    let .Err(eo) = decode_eval_v2(oob_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(eo) == "invalid binary payload (BEV2): triangle vertex index out of bounds"
+
+    // Invalid UTF-8 mesh name.
+    let wu = ExtWriter.new()
+    wu.u32(MAGIC_EVAL_V2)
+    wu.u16(2u16)
+    wu.u16(0u16)
+    wu.u64(0u64)
+    wu.u16(1u16)
+    wu.u16(0u16)
+    wu.u32(0u32)
+    wu.u32(0u32)
+    wu.u32(1u32)
+    wu.raw_byte(0xffu8)
+    let bad_utf8 = ExtWriter.into_vec(move wu)
+    let .Err(eu) = decode_eval_v2(bad_utf8.view_of()) else { assert false; return }
+    assert NativeExtError.format(eu) == "invalid binary payload (BEV2): invalid UTF-8: invalid utf-8 sequence of 1 bytes from index 0"
+
+    let empty_bytes: Vec<u8> = Vec.new<u8>()
+    let .Err(eempty) = decode_eval_v2(empty_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(eempty).starts_with("invalid binary payload (BEV2): unexpected EOF at offset ")
+
+    for cut in 0u64..valid.len() {
+        let prefix = valid.view_range(0u64, cut)
+        let ok = match decode_eval_v2(prefix) {
+            .Ok(_) => true
+            .Err(_) => false,
+        }
+        assert !ok
+    }
+    let any_ok = false
+    let any_err = false
+    for i in 0u64..valid.len() {
+        if valid[i] != 0u8 {
+            let m1 = te1_xor_byte(valid.view_of(), i, 1u8)
+            match decode_eval_v2(m1.view_of()) {
+                .Ok(_) => {
+                    any_ok = true
+                }
+                .Err(_) => {
+                    any_err = true
+                }
+            }
+        }
+    }
+    assert any_ok
+    assert any_err
+    let state = 0x123456789abcdef0u64
+    for iter in 0u64..48u64 {
+        state = std.u64.wrapping_mul(state ^ (iter + 7u64), 0xbf58476d1ce4e5b9u64)
+        let len = (state % 64u64) + 1u64
+        let junk = Vec.with_capacity<u8>(len)
+        let s2 = state
+        for j in 0u64..len {
+            s2 = std.u64.wrapping_mul(s2 ^ (j + 11u64), 0x94d049bb133111ebu64)
+            junk.push_byte((s2 >> 24u64).to_u8())
+        }
+        junk[0u64] = 0x43u8
+        let is_err = match decode_eval_v2(junk.view_of()) {
+            .Ok(_) => false
+            .Err(_) => true,
+        }
+        assert is_err
+    }
+}
+
+test "BLV2 extension catalog round-trips ops slots evaluators panels overlays and rejects corrupt" {
+    let ops = Vec.new<NativeOpInfo>()
+    ops.push(NativeOpInfo { name: "op.a", doc: "Op A doc", req_schema_tag: 10u32, resp_schema_tag: 11u32, flags: 3u32 })
+    ops.push(NativeOpInfo { name: "op.b", doc: "", req_schema_tag: 0u32, resp_schema_tag: 0u32, flags: 0u32 })
+    let slots = Vec.new<NativeSlotInfo>()
+    slots.push(NativeSlotInfo { slot_id: "slot.a", magic: 0x11223344u32, version: 2u32, byte_size: 20u32, blendable: true })
+    let evals = Vec.new<NativeEvaluatorInfo>()
+    evals.push(NativeEvaluatorInfo { eval_id: "eval.a", slot_id: "slot.a", flags: 1u32 })
+    let panels = Vec.new<NativePanelInfo>()
+    panels.push(NativePanelInfo { panel_id: "panel.a", title: "Panel A", slot_id: "slot.a", flags: 4u32 })
+    let overlays = Vec.new<NativeOverlayInfo>()
+    overlays.push(NativeOverlayInfo { overlay_id: "overlay.a", slot_id: "slot.a", flags: 8u32 })
+    let ext1 = NativeExtInfo {
+        ext_id: "baku.one",
+        version: "1.0.0",
+        name: "One",
+        summary: "Ünicode summary",
+        library_path: "/lib/one.so",
+        ops: ops,
+        state_slots: slots,
+        evaluators: evals,
+        panels: panels,
+        overlays: overlays,
+        root_dir: "/root/one",
+        assets_dir: "/root/one/assets",
+        actors: Vec.new<NativeActorInfo>(),
+        libraries: Vec.new<NativeLibraryInfo>(),
+    }
+    let ext2 = NativeExtInfo {
+        ext_id: "baku.two",
+        version: "2.0.0",
+        name: "Two",
+        summary: "",
+        library_path: "x",
+        ops: Vec.new<NativeOpInfo>(),
+        state_slots: Vec.new<NativeSlotInfo>(),
+        evaluators: Vec.new<NativeEvaluatorInfo>(),
+        panels: Vec.new<NativePanelInfo>(),
+        overlays: Vec.new<NativeOverlayInfo>(),
+        root_dir: "",
+        assets_dir: "",
+        actors: Vec.new<NativeActorInfo>(),
+        libraries: Vec.new<NativeLibraryInfo>(),
+    }
+    let list = Vec.new<NativeExtInfo>()
+    list.push(ext1)
+    list.push(ext2)
+    let encoded = encode_ext_list_v2(list.view_of())
+    let dec = match decode_ext_list_v2(encoded.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert dec.len() == 2u64
+    let d0 = dec[0].clone()
+    assert d0.ext_id == "baku.one"
+    assert d0.version == "1.0.0"
+    assert d0.name == "One"
+    assert d0.summary == "Ünicode summary"
+    assert d0.library_path == "/lib/one.so"
+    assert d0.root_dir == ""
+    assert d0.assets_dir == ""
+    assert d0.actors.len() == 0u64
+    assert d0.libraries.len() == 0u64
+    assert d0.ops.len() == 2u64
+    assert d0.ops[0].name == "op.a"
+    assert d0.ops[0].doc == "Op A doc"
+    assert d0.ops[0].req_schema_tag == 10u32
+    assert d0.ops[0].resp_schema_tag == 11u32
+    assert d0.ops[0].flags == 3u32
+    assert d0.ops[1].name == "op.b"
+    assert d0.ops[1].doc == ""
+    assert d0.state_slots.len() == 1u64
+    assert d0.state_slots[0].slot_id == "slot.a"
+    assert d0.state_slots[0].magic == 0x11223344u32
+    assert d0.state_slots[0].version == 2u32
+    assert d0.state_slots[0].byte_size == 20u32
+    assert d0.state_slots[0].blendable
+    assert d0.evaluators.len() == 1u64
+    assert d0.evaluators[0].eval_id == "eval.a"
+    assert d0.evaluators[0].slot_id == "slot.a"
+    assert d0.evaluators[0].flags == 1u32
+    assert d0.panels.len() == 1u64
+    assert d0.panels[0].panel_id == "panel.a"
+    assert d0.panels[0].title == "Panel A"
+    assert d0.panels[0].slot_id == "slot.a"
+    assert d0.panels[0].flags == 4u32
+    assert d0.overlays.len() == 1u64
+    assert d0.overlays[0].overlay_id == "overlay.a"
+    assert d0.overlays[0].slot_id == "slot.a"
+    assert d0.overlays[0].flags == 8u32
+    let d1 = dec[1].clone()
+    assert d1.ext_id == "baku.two"
+    assert d1.ops.len() == 0u64
+    assert d1.state_slots.len() == 0u64
+    assert d1.evaluators.len() == 0u64
+    assert d1.panels.len() == 0u64
+    assert d1.overlays.len() == 0u64
+
+    let empty_list: Vec<NativeExtInfo> = Vec.new<NativeExtInfo>()
+    let empty_encoded = encode_ext_list_v2(empty_list.view_of())
+    let empty_dec = match decode_ext_list_v2(empty_encoded.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { assert false; return }
+    }
+    assert empty_dec.len() == 0u64
+
+    let wm = ExtWriter.new()
+    wm.u32(0u32)
+    let bad_magic = ExtWriter.into_vec(move wm)
+    let .Err(em) = decode_ext_list_v2(bad_magic.view_of()) else { assert false; return }
+    assert NativeExtError.format(em) == "invalid binary payload (BLV2): bad magic 0x00000000"
+
+    let wv = ExtWriter.new()
+    wv.u32(MAGIC_EXT_LIST_V2)
+    wv.u16(3u16)
+    let bad_ver = ExtWriter.into_vec(move wv)
+    let .Err(ev) = decode_ext_list_v2(bad_ver.view_of()) else { assert false; return }
+    assert NativeExtError.format(ev) == "invalid binary payload (BLV2): unsupported version 3"
+
+    let trailing = te1_append_byte(encoded.view_of(), 5u8)
+    let .Err(et) = decode_ext_list_v2(trailing.view_of()) else { assert false; return }
+    assert NativeExtError.format(et) == "invalid binary payload (BLV2): trailing 1 bytes after payload"
+
+    let wu = ExtWriter.new()
+    wu.u32(MAGIC_EXT_LIST_V2)
+    wu.u16(2u16)
+    wu.u16(1u16)
+    wu.u32(1u32)
+    wu.raw_byte(0xffu8)
+    let bad_utf8 = ExtWriter.into_vec(move wu)
+    let .Err(eu) = decode_ext_list_v2(bad_utf8.view_of()) else { assert false; return }
+    assert NativeExtError.format(eu) == "invalid binary payload (BLV2): invalid UTF-8: invalid utf-8 sequence of 1 bytes from index 0"
+
+    let empty_bytes: Vec<u8> = Vec.new<u8>()
+    let .Err(ee) = decode_ext_list_v2(empty_bytes.view_of()) else { assert false; return }
+    assert NativeExtError.format(ee).starts_with("invalid binary payload (BLV2): unexpected EOF at offset ")
+
+    for cut in 0u64..encoded.len() {
+        let prefix = encoded.view_range(0u64, cut)
+        let ok = match decode_ext_list_v2(prefix) {
+            .Ok(_) => true
+            .Err(_) => false,
+        }
+        assert !ok
+    }
+    let any_ok = false
+    let any_err = false
+    for i in 0u64..encoded.len() {
+        if encoded[i] != 0u8 {
+            let m1 = te1_xor_byte(encoded.view_of(), i, 1u8)
+            match decode_ext_list_v2(m1.view_of()) {
+                .Ok(_) => {
+                    any_ok = true
+                }
+                .Err(_) => {
+                    any_err = true
+                }
+            }
+        }
+    }
+    assert any_ok
+    assert any_err
+    let state = 0xfeedfacecafebeefu64
+    for iter in 0u64..48u64 {
+        state = std.u64.wrapping_mul(state ^ (iter + 13u64), 0xbf58476d1ce4e5b9u64)
+        let len = (state % 64u64) + 1u64
+        let junk = Vec.with_capacity<u8>(len)
+        let s2 = state
+        for j in 0u64..len {
+            s2 = std.u64.wrapping_mul(s2 ^ (j + 17u64), 0x94d049bb133111ebu64)
+            junk.push_byte((s2 >> 24u64).to_u8())
+        }
+        junk[0u64] = 0x43u8
+        let is_err = match decode_ext_list_v2(junk.view_of()) {
+            .Ok(_) => false
+            .Err(_) => true,
+        }
+        assert is_err
+    }
+}

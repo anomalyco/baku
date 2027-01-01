@@ -1,0 +1,150 @@
+namespace ba_cloth_gpu.garment
+
+// body_fence.wgsl: contacts between cloth may not push it into a body.
+// Slots (body_fence family): watch RO_U32(0), planes RO_F32(0), cover RO_F32(1),
+// carry RO_F32(2), cc_counts RO_U32(1), used RO_U32(2); x RW_F32(0),
+// origin RW_F32(1), heads RW_U32(3) non-atomic; moved RW_F32(4), lifted RW_F32(5).
+// PrParams: words 0..15 Substep.
+
+pub const PW_BODY_FENCE_FENCE: u32 = 16u32
+
+pub fn prog_body_fence_fence() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        let counts = core_counts()
+        let n = counts.x
+        let m = counts.y
+        graphics.shaders.return_if(i.ge(n))
+        let idx4 = i.mul(su(4u32))
+        let mv = rw_f_s4(4u32, idx4)
+        graphics.shaders.return_if(mv.w.eq(sf(0.0f32)))
+        let r_at = n.mul(su(4u32)).add(m).add(i.mul(su(2u32)))
+        let base = rw_u_word(3u32, r_at)
+        let count = rw_u_word(3u32, r_at.add(su(1u32)))
+        graphics.shaders.return_if(count.gt(su(kbs_HEAVY_THRESHOLD)))
+        let origin = rw_f_s3(1u32, idx4)
+        let lifted = rw_f_s3(5u32, idx4)
+        let from_ = s3_add(s3_add(origin, s4_xyz(mv)), lifted)
+        let by = kbs_fence_clear_of(i, from_, base, count)
+        kbs_fence_apply_fence(i, by)
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BODY_FENCE_FENCE_HEAVY: u32 = 16u32
+
+pub fn prog_body_fence_fence_heavy() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let wg_plane = graphics.shaders.shared_f32(1024u32)
+        let wg_dist = graphics.shaders.shared_f32(256u32)
+        let wg_pos = graphics.shaders.shared_f32(4u32)
+        let wg_meta = graphics.shaders.shared_u32(4u32)
+        let wg_done = graphics.shaders.shared_u32(1u32)
+        let slot = gid_flat()
+        let lid = graphics.shaders.local_index()
+        let counts = core_counts()
+        let n = counts.x
+        let m = counts.y
+        let mi = graphics.shaders.local_u32(su(0u32))
+        let mb = graphics.shaders.local_u32(su(0u32))
+        let mc = graphics.shaders.local_u32(su(0u32))
+        let ma = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_if(lid.eq(su(0u32)))
+        let settled = ro_u(1u32, su(kbs_CC_SETTLED))
+        let used_heavy = ro_u(2u32, su(4u32))
+        graphics.shaders.begin_if(u_ne(settled, su(0u32)).and(slot.lt(used_heavy)))
+        let head_at = n.mul(su(3u32)).add(m).add(slot)
+        let vi = rw_u_word(3u32, head_at)
+        graphics.shaders.begin_if(vi.lt(n))
+        let idx4 = vi.mul(su(4u32))
+        let mv = rw_f_s4(4u32, idx4)
+        graphics.shaders.begin_if(s_ne(mv.w, sf(0.0f32)))
+        let r_at = n.mul(su(4u32)).add(m).add(vi.mul(su(2u32)))
+        let base = rw_u_word(3u32, r_at)
+        let count = rw_u_word(3u32, r_at.add(su(1u32)))
+        let origin = rw_f_s3(1u32, idx4)
+        let from_ = s3_add(s3_add(origin, s4_xyz(mv)), rw_f_s3(5u32, idx4))
+        let still = s3_add(origin, s4_xyz(ro_s4(2u32, idx4)))
+        let q = kbs_fence_clamp_reach(vi, still, from_)
+        let tiny = sf(2e-7f32).mul(sf(1.0f32).max(s3_len(from_)))
+        wg_pos.store(su(0u32), q.x)
+        wg_pos.store(su(1u32), q.y)
+        wg_pos.store(su(2u32), q.z)
+        wg_pos.store(su(3u32), tiny)
+        mi.set(vi)
+        mb.set(base)
+        mc.set(count)
+        ma.set(su(1u32))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        wg_meta.store(su(0u32), mi.get())
+        wg_meta.store(su(1u32), mb.get())
+        wg_meta.store(su(2u32), mc.get())
+        wg_meta.store(su(3u32), ma.get())
+        wg_done.store(su(0u32), su(0u32))
+        graphics.shaders.end_if()
+        let info_i = wg_meta.workgroup_uniform_load(su(0u32))
+        let info_base = wg_meta.workgroup_uniform_load(su(1u32))
+        let info_count = wg_meta.workgroup_uniform_load(su(2u32))
+        let info_active = wg_meta.workgroup_uniform_load(su(3u32))
+        graphics.shaders.uniform_return_if(info_active.eq(su(0u32)))
+        let nslot = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_uniform_while(|| { nslot.get().lt(su(8u32)) }, 8u32)
+        let curx = wg_pos.workgroup_uniform_load(su(0u32))
+        let cury = wg_pos.workgroup_uniform_load(su(1u32))
+        let curz = wg_pos.workgroup_uniform_load(su(2u32))
+        let curw = wg_pos.workgroup_uniform_load(su(3u32))
+        let cur = s3(curx, cury, curz)
+        let c = kbs_worst_plane_wg(cur, info_base, info_count, lid, wg_plane, wg_dist)
+        graphics.shaders.begin_if(lid.eq(su(0u32)))
+        let cn = s3(c.x, c.y, c.z)
+        let d = s3_dot(cur, cn).sub(c.w)
+        graphics.shaders.begin_if(d.ge(curw.neg()))
+        wg_done.store(su(0u32), su(1u32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(d.ge(curw.neg()).not())
+        let idx4 = info_i.mul(su(4u32))
+        let still = s3_add(s4_xyz(rw_f_s4(1u32, idx4)), s4_xyz(ro_s4(2u32, idx4)))
+        let q = kbs_fence_clamp_reach(info_i, still, s3_sub(cur, s3_scale(cn, d)))
+        wg_pos.store(su(0u32), q.x)
+        wg_pos.store(su(1u32), q.y)
+        wg_pos.store(su(2u32), q.z)
+        wg_pos.store(su(3u32), curw)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let done = wg_done.workgroup_uniform_load(su(0u32))
+        graphics.shaders.uniform_break_if(u_ne(done, su(0u32)))
+        nslot.set(nslot.get().add(su(1u32)))
+        graphics.shaders.end_while()
+        graphics.shaders.begin_if(lid.eq(su(0u32)))
+        let idx4 = info_i.mul(su(4u32))
+        let origin = rw_f_s3(1u32, idx4)
+        let from_ = s3_add(s3_add(origin, s4_xyz(rw_f_s4(4u32, idx4))), rw_f_s3(5u32, idx4))
+        let wp = s3(wg_pos.load(su(0u32)), wg_pos.load(su(1u32)), wg_pos.load(su(2u32)))
+        kbs_fence_apply_fence(info_i, s3_sub(wp, from_))
+        graphics.shaders.end_if()
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BODY_FENCE_RELEASE: u32 = 16u32
+
+pub fn prog_body_fence_release() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(256u32)
+        let counts = core_counts()
+        let n = counts.x
+        let m = counts.y
+        graphics.shaders.return_if(i.ge(n))
+        let idx4 = i.mul(su(4u32))
+        let xw = rw_f(0u32, idx4.add(su(3u32)))
+        graphics.shaders.begin_if(xw.gt(sf(0.0f32)))
+        rw_f_set(0u32, idx4.add(su(3u32)), ro_f(1u32, idx4.add(su(3u32))))
+        graphics.shaders.end_if()
+        let r_at = n.mul(su(4u32)).add(m).add(i.mul(su(2u32)))
+        rw_u_word_set(3u32, r_at, su(0u32))
+        rw_u_word_set(3u32, r_at.add(su(1u32)), su(0u32))
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}

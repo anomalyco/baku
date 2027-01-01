@@ -1,0 +1,406 @@
+namespace ba_scene_graph
+
+// Non-linear MVCC scene store state with persistent history, optimistic
+// multi-writer commits, and ordered loss-free delta subscriptions. Mirrors
+// crates/ba-scene-graph/src/store.rs. History snapshots and deltas are retained
+// for every revision to provide O(1) checkout and loss-free slow subscribers.
+
+@derive(Eq, Show)
+pub enum SceneOp {
+    Put { entity: Entity },
+    Delete { id: [u8; 16] },
+}
+
+pub fn SceneOp.id(op: SceneOp) -> [u8; 16] {
+    match op {
+        .Put { entity } => entity.id,
+        .Delete { id } => id,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CommitRequest {
+    pub base_revision: u64 = 0u64,
+    pub actor_id: str = "",
+    pub ops: Vec<SceneOp> = [],
+}
+
+pub fn CommitRequest.new(base_revision: u64, actor_id: str, ops: Vec<SceneOp>) -> CommitRequest {
+    CommitRequest {
+        base_revision: base_revision,
+        actor_id: actor_id.clone(),
+        ops: ops.clone(),
+    }
+}
+
+@derive(Eq)
+pub struct CommitReceipt {
+    pub revision: u64 = 0u64,
+    pub root: [u8; 32] = [0u8; 32],
+    pub changed_slabs: Vec<[u8; 32]> = [],
+    pub bytes_written: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub enum ConflictCause {
+    StaleBase,
+    DeletedIdReuse,
+    Invalid { reason: str },
+    RevisionExhausted,
+}
+
+pub fn ConflictCause.format(c: ConflictCause) -> str {
+    match c {
+        .StaleBase => "stale base revision",
+        .DeletedIdReuse => "deleted ID reuse",
+        .Invalid { reason } => "invalid operation: ${reason}",
+        .RevisionExhausted => "revision counter exhausted",
+    }
+}
+
+@derive(Eq)
+pub struct ConflictError {
+    pub base_revision: u64 = 0u64,
+    pub head_revision: u64 = 0u64,
+    pub conflicting_entities: Vec<[u8; 16]> = [],
+    pub cause: ConflictCause = ConflictCause.StaleBase,
+}
+
+pub fn ConflictError.new(base_revision: u64, head_revision: u64, conflicting_entities: Vec<[u8; 16]>, cause: ConflictCause) -> ConflictError {
+    ConflictError {
+        base_revision: base_revision,
+        head_revision: head_revision,
+        conflicting_entities: conflicting_entities.clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn ConflictError.format(e: ConflictError) -> str {
+    let cause = ConflictCause.format(e.cause)
+    let n = e.conflicting_entities.len()
+    "${cause} (base revision ${e.base_revision}, head revision ${e.head_revision}, ${n} conflicting entities)"
+}
+
+@derive(Eq)
+pub struct RevisionDelta {
+    pub actor_role: ActorRole = ActorRole.Other,
+    pub changed_fields: Vec<([u8; 16], str)> = [],
+    pub superseded: Vec<([u8; 16], str)> = [],
+    pub revision: u64 = 0u64,
+    pub parent_revision: u64 = 0u64,
+    pub actor_id: str = "",
+    pub checkout_from: Option<u64> = .None,
+    pub root: [u8; 32] = [0u8; 32],
+    pub added_entities: Vec<[u8; 16]> = [],
+    pub modified_entities: Vec<[u8; 16]> = [],
+    pub removed_entities: Vec<[u8; 16]> = [],
+    pub changed_slabs: Vec<[u8; 32]> = [],
+}
+
+pub struct SceneStoreState {
+    pub head_rev: u64 = 0u64,
+    pub checkouts: Vec<u64> = [],
+    pub snapshots: Map<u64, Snapshot> = Map.new<u64, Snapshot>(),
+    pub deltas: Map<u64, RevisionDelta> = Map.new<u64, RevisionDelta>(),
+    pub last_modified: Map<IdKey16, u64> = Map.new<IdKey16, u64>(),
+    pub fields: Map<IdKey16, Map<str, mrg_Stamp>> = Map.new<IdKey16, Map<str, mrg_Stamp>>(),
+}
+
+pub struct Subscription {
+    pub subscriber_id: str = "",
+    pub cursor: u64 = 0u64,
+}
+
+pub fn SceneStoreState.new(initial: Snapshot) -> SceneStoreState {
+    let revision = initial.revision()
+    let snapshots: Map<u64, Snapshot> = Map.new<u64, Snapshot>()
+    snapshots.insert(revision, initial.clone())
+    SceneStoreState {
+        head_rev: revision,
+        checkouts: [],
+        snapshots: snapshots,
+        deltas: Map.new<u64, RevisionDelta>(),
+        last_modified: Map.new<IdKey16, u64>(),
+        fields: Map.new<IdKey16, Map<str, mrg_Stamp>>(),
+    }
+}
+
+priv fn sto_trap_snapshot() -> Snapshot {
+    assert false
+    Snapshot {
+        revision: 0u64,
+        root: h_null(),
+        slabs: Map.new<HashKey32, Slab>(),
+        order: [],
+    }
+}
+
+pub fn SceneStoreState.head(s: SceneStoreState) -> Snapshot {
+    match s.snapshots.lookup(s.head_rev) {
+        .Some(snap) => snap,
+        .None => sto_trap_snapshot(),
+    }
+}
+
+pub fn SceneStoreState.pin(s: SceneStoreState, revision: u64) -> Option<Snapshot> {
+    s.snapshots.lookup(revision)
+}
+
+pub fn SceneStoreState.commit(mut s: SceneStoreState, request: CommitRequest) -> Result<CommitReceipt, ConflictError> {
+    let no_fields: Vec<FieldEdit> = []
+    s.commit_as(request, ActorRole.Other, no_fields)
+}
+
+pub fn SceneStoreState.commit_as(mut s: SceneStoreState, request: CommitRequest, role: ActorRole, fields: Vec<FieldEdit>) -> Result<CommitReceipt, ConflictError> {
+    try {
+        .Ok(sto_commit_as_inner(mut s, request, role, fields)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn sto_commit_as_inner(mut s: SceneStoreState, request: CommitRequest, role: ActorRole, fields: Vec<FieldEdit>) -> CommitReceipt fails { ConflictError } {
+    let base_revision = request.base_revision
+    let actor_id = request.actor_id.clone()
+    let ops = request.ops.clone()
+    let head = s.head_rev
+    let head_opt = s.snapshots.lookup(head)
+    let .Some(head_snap) = head_opt else {
+        let ids: Vec<[u8; 16]> = []
+        let err = ConflictError {
+            base_revision: base_revision,
+            head_revision: head,
+            conflicting_entities: ids,
+            cause: ConflictCause.Invalid { reason: "head snapshot missing".clone() },
+        }
+        fail err
+    }
+    let plan = mrg_plan(s, base_revision, role, ops, fields)?
+    if head == std.u64.MAX {
+        let ids: Vec<[u8; 16]> = []
+        let err = ConflictError {
+            base_revision: base_revision,
+            head_revision: head,
+            conflicting_entities: ids,
+            cause: ConflictCause.RevisionExhausted,
+        }
+        fail err
+    }
+    let new_revision = head + 1u64
+    let (added_entities, modified_entities, removed_entities) = sto_collect_changes(plan)
+    for edit in plan.fields {
+        let is_add = match edit {
+            .AddMaterial { .. } => true,
+            _ => false,
+        }
+        if !is_add {
+            let edit_id = edit.id()
+            if head_snap.entity(edit_id).is_some() {
+                modified_entities.push(edit_id)
+            }
+        }
+    }
+    let modified_sorted = sto_sort_dedup_ids(modified_entities)
+    let stamps = mrg_stamped(s, plan, new_revision, role)
+    let applied = head_snap.apply_fields(new_revision, plan.ops, plan.fields)
+    let snapshot = match applied {
+        .Ok(pair) => {
+            let (snap, changed, bytes) = pair
+            let root = snap.root()
+            let snapshots = s.snapshots.clone()
+            snapshots.insert(new_revision, move snap)
+            let deltas = s.deltas.clone()
+            deltas.insert(new_revision, RevisionDelta {
+                actor_role: role,
+                changed_fields: plan.changes.clone(),
+                superseded: plan.superseded.clone(),
+                revision: new_revision,
+                parent_revision: head,
+                actor_id: actor_id,
+                checkout_from: Option<u64>.None,
+                root: root,
+                added_entities: added_entities,
+                modified_entities: modified_sorted,
+                removed_entities: removed_entities,
+                changed_slabs: changed.clone(),
+            })
+            let last_modified = s.last_modified.clone()
+            for op in plan.ops {
+                last_modified.insert(move id_to_key(op.id()), new_revision)
+            }
+            for edit in plan.fields {
+                let is_add = match edit {
+                    .AddMaterial { .. } => true,
+                    _ => false,
+                }
+                if !is_add {
+                    last_modified.insert(move id_to_key(edit.id()), new_revision)
+                }
+            }
+            s.head_rev = new_revision
+            s.snapshots = snapshots
+            s.deltas = deltas
+            s.last_modified = last_modified
+            s.fields = stamps
+            CommitReceipt {
+                revision: new_revision,
+                root: root,
+                changed_slabs: changed,
+                bytes_written: bytes,
+            }
+        }
+        .Err(error) => {
+            let cause = sto_cause_from_error(error)
+            let ids: Vec<[u8; 16]> = []
+            let err = ConflictError {
+                base_revision: base_revision,
+                head_revision: head,
+                conflicting_entities: ids,
+                cause: cause,
+            }
+            fail err
+        }
+    }
+    snapshot
+}
+
+pub fn SceneStoreState.checkout_revision(mut s: SceneStoreState, revision: u64) -> Result<Snapshot, BsgError> {
+    try {
+        .Ok(sto_checkout_revision_inner(mut s, revision)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn sto_checkout_revision_inner(mut s: SceneStoreState, revision: u64) -> Snapshot fails { BsgError } {
+    let head = s.head_rev
+    let target_opt = s.snapshots.lookup(revision)
+    let .Some(target) = target_opt else {
+        fail BsgError.Invalid { msg: "unknown revision".clone() }
+    }
+    if revision == head {
+        return target
+    }
+    if head == std.u64.MAX {
+        fail BsgError.Invalid { msg: "revision counter exhausted".clone() }
+    }
+    let new_revision = head + 1u64
+    let empty_ops: Vec<SceneOp> = []
+    let retag = target.apply(new_revision, empty_ops)
+    let snapshot = match retag {
+        .Ok(triple) => {
+            let (snap, _, _) = triple
+            snap
+        }
+        .Err(error) => {
+            fail error
+        }
+    }
+    let root = snapshot.root()
+    let no_changes: Vec<([u8; 16], str)> = []
+    let no_ids: Vec<[u8; 16]> = []
+    let no_slabs: Vec<[u8; 32]> = []
+    let delta = RevisionDelta {
+        actor_role: ActorRole.Other,
+        changed_fields: no_changes.clone(),
+        superseded: no_changes.clone(),
+        revision: new_revision,
+        parent_revision: head,
+        actor_id: "checkout".clone(),
+        checkout_from: Option<u64>.Some(revision),
+        root: root,
+        added_entities: no_ids.clone(),
+        modified_entities: no_ids.clone(),
+        removed_entities: no_ids.clone(),
+        changed_slabs: no_slabs,
+    }
+    let snapshots = s.snapshots.clone()
+    snapshots.insert(new_revision, snapshot.clone())
+    let deltas = s.deltas.clone()
+    deltas.insert(new_revision, delta)
+    s.head_rev = new_revision
+    s.checkouts.push(new_revision)
+    s.snapshots = snapshots
+    s.deltas = deltas
+    snapshot
+}
+
+pub fn SceneStoreState.delta_after(s: SceneStoreState, cursor: u64) -> Option<RevisionDelta> {
+    if cursor == std.u64.MAX {
+        return .None
+    }
+    let next = cursor + 1u64
+    if next > s.head_rev {
+        return .None
+    }
+    s.deltas.lookup(next)
+}
+
+pub fn SceneStoreState.subscribe(s: SceneStoreState, subscriber_id: str) -> Subscription {
+    Subscription {
+        subscriber_id: subscriber_id.clone(),
+        cursor: s.head_rev,
+    }
+}
+
+pub fn Subscription.subscriber_id(sub: Subscription) -> str {
+    sub.subscriber_id.clone()
+}
+
+pub fn Subscription.cursor(sub: Subscription) -> u64 {
+    sub.cursor
+}
+
+pub fn Subscription.try_recv(mut sub: Subscription, store: SceneStoreState) -> Option<RevisionDelta> {
+    let delta_opt = store.delta_after(sub.cursor)
+    match delta_opt {
+        .Some(delta) => {
+            sub.cursor = delta.revision
+            .Some(delta)
+        }
+        .None => .None,
+    }
+}
+
+priv fn sto_collect_changes(plan: mrg_Plan) -> (Vec<[u8; 16]>, Vec<[u8; 16]>, Vec<[u8; 16]>) {
+    let added: Vec<[u8; 16]> = []
+    let modified: Vec<[u8; 16]> = []
+    let removed: Vec<[u8; 16]> = []
+    for op in plan.ops {
+        match op {
+            .Put { entity } => {
+                if plan.created.contains(id_to_key(entity.id)) {
+                    added.push(entity.id)
+                } else {
+                    modified.push(entity.id)
+                }
+            }
+            .Delete { id } => {
+                removed.push(id)
+            }
+        }
+    }
+    (added, modified, removed)
+}
+
+priv fn sto_sort_dedup_ids(ids: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
+    let v = ids.clone()
+    v.sort_by({ a, b => if id_cmp(a, b) < 0i32 { .Less } else if id_cmp(a, b) > 0i32 { .Greater } else { .Equal } })
+    let out: Vec<[u8; 16]> = []
+    for id in v {
+        if out.is_empty() {
+            out.push(id.clone())
+        } else if !id_eq(out[out.len() - 1u64], id) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+priv fn sto_cause_from_error(error: BsgError) -> ConflictCause {
+    match error {
+        .Invalid { msg } => ConflictCause.Invalid { reason: msg.clone() },
+        .Size => ConflictCause.Invalid { reason: "snapshot size limit exceeded".clone() },
+        _ => ConflictCause.Invalid { reason: "snapshot rejected operations".clone() },
+    }
+}

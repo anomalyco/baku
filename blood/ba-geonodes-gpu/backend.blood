@@ -1,0 +1,1354 @@
+// CPU and GPU storage, dispatch list recording and Program replay.
+// Faithful to crates/ba-geonodes-gpu/src/backend.rs with 2D dispatch.
+
+namespace ba_geonodes_gpu
+
+@derive(Copy, Eq, Show)
+pub struct EngineId {
+    priv tick: u64
+    priv tid: u64
+    priv allocs: u64
+    priv dev_gen: u64
+}
+
+@derive(Eq, Show)
+pub enum BufStorage {
+    Cpu { words: Vec<u32> }
+    Gpu { engine_id: EngineId, name: str, bytes: u64, seeded: bool }
+}
+
+@derive(Eq, Show)
+pub struct Buf {
+    pub len: u64
+    pub elem_words: u32
+    pub storage: BufStorage
+}
+
+pub struct BufBind {
+    pub slot: BindSlot
+    pub buf: Buf
+}
+
+pub enum RecordedStep {
+    Compute {
+        kernel: KernelId
+        gx: u32
+        gy: u32
+        bindings: Vec<BufBind>
+        params: Vec<u32>
+    }
+    Copy {
+        src: Buf
+        dst: Buf
+        dst_offset: u64
+        size: u64
+    }
+    Fill {
+        dst: Buf
+        value: u32
+    }
+}
+
+pub struct Program {
+    pub engine_id: EngineId
+    pub steps: Vec<RecordedStep>
+    priv pinned_names: Vec<str>
+}
+
+pub linear struct Engine {
+    priv runner: Option<graphics.dispatch.gpu.Runner>
+    priv cache: KernelCache
+    priv is_gpu_flag: bool
+    priv engine_id: EngineId
+    priv prefix: str
+    priv next_buf_id: u64
+    priv adapter: str
+    priv storage_limit: u64
+    priv max_dispatch_dim: u32
+    priv metal: bool
+    priv recording: bool
+    priv recorded: Vec<RecordedStep>
+    priv pinned: Map<str, u64>
+    priv deferred_release: Set<str>
+    priv rec_deferred: Vec<str>
+    priv allocated: Set<str>
+    priv live_seeded: Set<str>
+}
+
+// ---------------------------------------------------------------------------
+// Buf accessors and CPU readers
+// ---------------------------------------------------------------------------
+
+pub fn Buf.len(b: Buf) -> u64 { b.len }
+
+pub fn Buf.is_empty(b: Buf) -> bool { b.len == 0u64 }
+
+pub fn Buf.is_gpu(b: Buf) -> bool {
+    match b.storage {
+        .Gpu { .. } => true,
+        .Cpu { .. } => false,
+    }
+}
+
+pub fn Buf.buffer_name(b: Buf) -> Option<str> {
+    match b.storage {
+        .Gpu { name, .. } => .Some(name.clone()),
+        .Cpu { .. } => .None,
+    }
+}
+
+pub fn Buf.cpu_words(b: Buf) -> Vec<u32> fails { Error } {
+    match b.storage {
+        .Cpu { words } => words.clone(),
+        .Gpu { .. } => fail err("expected CPU buffer"),
+    }
+}
+
+pub fn Buf.cpu_words_view(b: Buf) -> [u32] from { b } fails { Error } {
+    match b.storage {
+        .Cpu { words } => words.view_of(),
+        .Gpu { .. } => fail err("expected CPU buffer"),
+    }
+}
+
+pub fn Buf.cpu_u32(b: Buf) -> Vec<u32> fails { Error } {
+    if b.elem_words != 1u32 { fail err("buffer element width mismatch") }
+    b.cpu_words()?
+}
+
+pub fn Buf.cpu_f32(b: Buf) -> Vec<f32> fails { Error } {
+    let words = b.cpu_words()?
+    if b.elem_words != 1u32 { fail err("buffer element width mismatch") }
+    let out: Vec<f32> = Vec.with_capacity(words.len())
+    for w in words { out.push(unpack_f32(w)) }
+    move out
+}
+
+pub fn Buf.cpu_vec2(b: Buf) -> Vec<Vec2> fails { Error } {
+    let words = b.cpu_words()?
+    if b.elem_words != 2u32 { fail err("buffer element width mismatch") }
+    let out: Vec<Vec2> = Vec.with_capacity(b.len)
+    for i in 0..b.len {
+        let base = i * 2u64
+        out.push(unpack_vec2([words[base], words[base + 1u64]]))
+    }
+    move out
+}
+
+pub fn Buf.cpu_vec4(b: Buf) -> Vec<Vec4> fails { Error } {
+    let words = b.cpu_words()?
+    if b.elem_words != 4u32 { fail err("buffer element width mismatch") }
+    let out: Vec<Vec4> = Vec.with_capacity(b.len)
+    for i in 0..b.len {
+        let base = i * 4u64
+        out.push(unpack_vec4([words[base], words[base + 1u64], words[base + 2u64], words[base + 3u64]]))
+    }
+    move out
+}
+
+pub fn Buf.cpu_mat4(b: Buf) -> Vec<Mat4> fails { Error } {
+    let words = b.cpu_words()?
+    if b.elem_words != 16u32 { fail err("buffer element width mismatch") }
+    let out: Vec<Mat4> = Vec.with_capacity(b.len)
+    for i in 0..b.len {
+        let base = i * 16u64
+        out.push(unpack_mat4([
+            words[base], words[base + 1u64], words[base + 2u64], words[base + 3u64],
+            words[base + 4u64], words[base + 5u64], words[base + 6u64], words[base + 7u64],
+            words[base + 8u64], words[base + 9u64], words[base + 10u64], words[base + 11u64],
+            words[base + 12u64], words[base + 13u64], words[base + 14u64], words[base + 15u64],
+        ]))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// BufBind constructors
+// ---------------------------------------------------------------------------
+
+pub fn BufBind.bind(slot: BindSlot, move buf: Buf) -> BufBind {
+    BufBind { slot: slot, buf: move buf }
+}
+
+pub fn BufBind.ro_f32(s: u32, move buf: Buf) -> BufBind {
+    BufBind { slot: BindSlot.RoF32(s), buf: move buf }
+}
+
+pub fn BufBind.ro_u32(s: u32, move buf: Buf) -> BufBind {
+    BufBind { slot: BindSlot.RoU32(s), buf: move buf }
+}
+
+pub fn BufBind.rw_f32(s: u32, move buf: Buf) -> BufBind {
+    BufBind { slot: BindSlot.RwF32(s), buf: move buf }
+}
+
+pub fn BufBind.rw_f32_upd(s: u32, move buf: Buf) -> BufBind {
+    BufBind { slot: BindSlot.RwF32Upd(s), buf: move buf }
+}
+
+pub fn BufBind.rw_u32(s: u32, move buf: Buf) -> BufBind {
+    BufBind { slot: BindSlot.RwU32(s), buf: move buf }
+}
+
+pub fn BufBind.rw_u32_upd(s: u32, move buf: Buf) -> BufBind {
+    BufBind { slot: BindSlot.RwU32Upd(s), buf: move buf }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn bke_backend_label(b: graphics.gpu.BackendKind) -> str {
+    match b {
+        .Sim => "Sim",
+        .Metal => "Metal",
+        .Vulkan => "Vulkan",
+        .D3d12 => "D3D12",
+        .WebGpu => "WebGPU",
+    }
+}
+
+priv fn bke_storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    let max_buf = caps.max_buffer_size
+    let max_bind = caps.max_storage_buffer_binding_size
+    if max_bind > 0u64 && (max_buf == 0u64 || max_bind < max_buf) { max_bind } else { max_buf }
+}
+
+priv fn bke_caps_supported(caps: graphics.gpu.DeviceCapabilities) -> bool {
+    !(caps.max_buffer_size == 0u64
+        || caps.max_storage_buffers_per_stage < 8u32
+        || caps.max_compute_workgroup_invocations < GEO_WG)
+}
+
+priv fn bke_check_caps(caps: graphics.gpu.DeviceCapabilities) fails { Error } {
+    if caps.backend is .Sim { fail err_no_gpu() }
+    if !bke_caps_supported(caps) {
+        fail err("unsupported adapter ${bke_backend_label(caps.backend)}")
+    }
+}
+
+priv fn bke_mint_engine_id() -> EngineId needs { graphics.gpu.Gpu } {
+    let t0 = std.perf.now_ns()
+    let t1 = std.perf.now_ns()
+    let spins = 0u64
+    while t1 == t0 && spins < 1000000u64 {
+        t1 = std.perf.now_ns()
+        spins += 1u64
+    }
+    let tid = std.perf.thread_id()
+    let allocs = std.perf.heap_allocs()
+    let dev_gen = graphics.gpu.Gpu.device_gen()
+    EngineId { tick: t1, tid: tid, allocs: allocs, dev_gen: dev_gen }
+}
+
+priv fn bke_engine_id_eq(a: EngineId, b: EngineId) -> bool {
+    a.tick == b.tick
+        && a.tid == b.tid
+        && a.allocs == b.allocs
+        && a.dev_gen == b.dev_gen
+}
+
+priv fn bke_check_buf_live(e: Engine, name: str) fails { Error } {
+    if !e.allocated.contains(name) {
+        fail err("buffer was already released")
+    }
+}
+
+priv fn bke_seed_for(e: Engine, name: str) -> graphics.dispatch.Seed fails { Error } {
+    if e.live_seeded.contains(name) { return .Host }
+    if e.allocated.contains(name) { return .Zero }
+    fail err("buffer was already released")
+}
+
+priv fn bke_take_gpu_runner(mut e: Engine) -> graphics.dispatch.gpu.Runner fails { Error } {
+    let taken = std.mem.replace<Option<graphics.dispatch.gpu.Runner>>(mut e.runner, .None)
+    match move taken {
+        .Some(r) => r,
+        .None => fail err("GPU required"),
+    }
+}
+
+priv fn bke_put_gpu_runner(mut e: Engine, move r: graphics.dispatch.gpu.Runner) needs { graphics.gpu.Gpu } {
+    let prev = std.mem.replace<Option<graphics.dispatch.gpu.Runner>>(mut e.runner, .Some(move r))
+    match move prev {
+        .Some(old) => old.destroy(),
+        .None => (),
+    }
+}
+
+priv fn bke_new_name(mut e: Engine) -> str {
+    let id = e.next_buf_id
+    e.next_buf_id = id.wrapping_add(1u64)
+    "${e.prefix}b${id}"
+}
+
+priv fn bke_buf_bytes(e: Engine, len: u64, elem_words: u32) -> u64 fails { Error } {
+    let n = if len == 0u64 { 1u64 } else { len }
+    let words = chk_mul_u64(n, elem_words.to_u64(), "buffer size overflow")?
+    if words > 0x100000000u64 {
+        fail err("buffer exceeds u32 shader word addressing")
+    }
+    let bytes = chk_mul_u64(words, 4u64, "buffer size overflow")?
+    if e.storage_limit == 0u64 || bytes > e.storage_limit {
+        fail err("invalid storage size: ${bytes}")
+    }
+    bytes
+}
+
+priv fn bke_require_engine_buf(e: Engine, buf: Buf) fails { Error } {
+    match buf.storage {
+        .Gpu { engine_id, .. } => if !bke_engine_id_eq(engine_id, e.engine_id) {
+            fail err("buffer belongs to a different backend or device")
+        },
+        .Cpu { .. } => fail err("buffer belongs to a different backend or device"),
+    }
+}
+
+priv fn bke_runner_run(mut r: graphics.dispatch.gpu.Runner, list: graphics.dispatch.List) -> Result<(), Error> needs { graphics.gpu.Gpu } {
+    let out: Result<(), Error> = try {
+        r.run(list)?
+        .Ok(())
+    } catch {
+        graphics.dispatch.Error { kind, .. } => .Err(err("dispatch error: ${kind}")),
+        graphics.dispatch.gpu.Error { kind, .. } => .Err(err("GPU dispatch error: ${kind}")),
+    }
+    move out
+}
+
+priv fn bke_run_list_with(mut e: Engine, list: graphics.dispatch.List, mark_seeded: bool) -> Result<(), Error> needs { graphics.gpu.Gpu } {
+    let names: Vec<str> = Vec.with_capacity(list.resources.len())
+    if mark_seeded {
+        for res in list.resources {
+            names.push(res.name.clone())
+        }
+    }
+    let taken = std.mem.replace<Option<graphics.dispatch.gpu.Runner>>(mut e.runner, .None)
+    let r = match move taken {
+        .Some(r) => r,
+        .None => return .Err(err("GPU required")),
+    }
+    let outcome = bke_runner_run(mut r, list)
+    bke_put_gpu_runner(mut e, move r)
+    match outcome {
+        .Err(cause) => return .Err(cause),
+        .Ok => (),
+    }
+    if mark_seeded {
+        let ni = 0u64
+        while ni < names.len() {
+            let n = names[ni].clone()
+            if e.allocated.contains(n) {
+                let _ = e.live_seeded.insert(move n)
+            }
+            ni += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn bke_run_list(mut e: Engine, list: graphics.dispatch.List) -> Result<(), Error> needs { graphics.gpu.Gpu } {
+    bke_run_list_with(mut e, list, true)
+}
+
+priv fn bke_run_list_unseeded(mut e: Engine, list: graphics.dispatch.List) -> Result<(), Error> needs { graphics.gpu.Gpu } {
+    bke_run_list_with(mut e, list, false)
+}
+
+priv fn bke_remove_runner_buf(mut e: Engine, name: str) needs { graphics.gpu.Gpu } {
+    let taken = std.mem.replace<Option<graphics.dispatch.gpu.Runner>>(mut e.runner, .None)
+    match move taken {
+        .Some(r) => {
+            let _ = r.remove(name)
+            bke_put_gpu_runner(mut e, move r)
+        },
+        .None => (),
+    }
+    let _ = e.allocated.remove(name)
+    let _ = e.live_seeded.remove(name)
+    let _ = e.deferred_release.remove(name)
+    let _ = e.pinned.remove(name)
+}
+
+priv fn bke_gpu_write(mut e: Engine, name: str, words: [u32]) needs { graphics.gpu.Gpu } fails { Error } {
+    let r = bke_take_gpu_runner(mut e)?
+    r.write(name, words)
+    bke_put_gpu_runner(mut e, move r)
+}
+
+priv fn bke_write_range_fallback(
+    mut r: graphics.dispatch.gpu.Runner,
+    name: str,
+    words: [u32],
+    kind: graphics.dispatch.gpu.Error.Kind,
+) -> Result<(), Error> needs { graphics.gpu.Gpu } {
+    if kind is .NotStored {
+        r.write(name, words)
+        return .Ok(())
+    }
+    .Err(err("GPU buffer update failed: ${kind}"))
+}
+
+priv fn bke_list_resource(
+    mut list: graphics.dispatch.List,
+    name: str,
+    bytes: u64,
+    seed: graphics.dispatch.Seed,
+) -> graphics.dispatch.ResourceId {
+    if list.find(name) is .Some(found) { return found }
+    list.push(graphics.dispatch.Resource {
+        name: name.clone()
+        kind: .Buffer { size: bytes }
+        lifetime: .Persistent
+        seed: seed
+        usage: [.HostRead]
+    })
+}
+
+priv fn bke_add_resource(mut list: graphics.dispatch.List, buf: Buf, e: Engine) -> graphics.dispatch.ResourceId fails { Error } {
+    match buf.storage {
+        .Cpu { .. } => fail err("expected GPU buffer"),
+        .Gpu { engine_id, name, bytes, .. } => {
+            if !bke_engine_id_eq(engine_id, e.engine_id) {
+                fail err("buffer belongs to a different backend or device")
+            }
+            let seed = bke_seed_for(e, name)?
+            bke_list_resource(mut list, name, bytes, seed)
+        },
+    }
+}
+
+priv fn bke_make_binding(slot: BindSlot, rid: graphics.dispatch.ResourceId) -> graphics.dispatch.Binding {
+    let g = slot.group()
+    let b = slot.binding()
+    if slot.needs_prior() {
+        graphics.dispatch.Binding.update(g, b, rid)
+    } else if slot.is_write() {
+        graphics.dispatch.Binding.read_write(g, b, rid)
+    } else {
+        graphics.dispatch.Binding.read(g, b, rid)
+    }
+}
+
+priv fn bke_ensure_kernel(mut e: Engine, kernel: KernelId) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
+    let cached = e.cache.get(kernel)
+    if cached is .Some(sig) { return sig.clone() }
+    let program = kernel_program(kernel)
+    let module = kernel_module(kernel, e.metal)?
+    let r = bke_take_gpu_runner(mut e)?
+    let outcome: Result<graphics.dispatch.Kernel, Error> = try {
+        let registered = r.set_kernel(kernel.runner_name(), program, module)?
+        .Ok(registered)
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => .Err(err("GPU kernel setup failed: ${kind}")),
+    }
+    bke_put_gpu_runner(mut e, move r)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok(sig) => {
+            e.cache.set(kernel, sig.clone())
+            sig
+        },
+    }
+}
+
+priv fn bke_gpu_fill(mut e: Engine, dst: Buf, value: u32) needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu_flag { fail err("GPU required") }
+    bke_require_engine_buf(e, dst)?
+    match dst.storage {
+        .Gpu { name, .. } => bke_check_buf_live(e, name)?,
+        .Cpu { .. } => fail err("expected GPU buffer"),
+    }
+    let list = graphics.dispatch.List {}
+    let rid = bke_add_resource(mut list, dst, e)?
+    list.fill(graphics.dispatch.Fill {
+        resource: rid
+        offset: 0u64
+        size: .None
+        value: value
+        barrier: true
+    })
+    let outcome = bke_run_list(mut e, list)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok => (),
+    }
+    if e.recording {
+        e.recorded.push(RecordedStep.Fill { dst: dst.clone(), value: value })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine construction and queries
+// ---------------------------------------------------------------------------
+
+pub fn Engine.cpu() -> Engine {
+    Engine {
+        runner: .None
+        cache: KernelCache.new()
+        is_gpu_flag: false
+        engine_id: EngineId { tick: 0u64, tid: 0u64, allocs: 0u64, dev_gen: 0u64 }
+        prefix: "bke/cpu/"
+        next_buf_id: 0u64
+        adapter: "CPU"
+        storage_limit: 0u64
+        max_dispatch_dim: graphics.dispatch.MAX_GROUPS
+        metal: false
+        recording: false
+        recorded: Vec.new<RecordedStep>()
+        pinned: Map.new<str, u64>()
+        deferred_release: Set.new<str>()
+        rec_deferred: Vec.new<str>()
+        allocated: Set.new<str>()
+        live_seeded: Set.new<str>()
+    }
+}
+
+pub fn Engine.gpu() -> Engine needs { graphics.gpu.Gpu } fails { Error } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    bke_check_caps(caps)?
+    let id = bke_mint_engine_id()
+    let raw = caps.max_compute_workgroups_per_dim
+    let dim = if raw == 0u32 || raw > graphics.dispatch.MAX_GROUPS { graphics.dispatch.MAX_GROUPS } else { raw }
+    let scope_id = 0u64
+    let runner = graphics.dispatch.gpu.Runner.new()
+    Engine {
+        runner: .Some(move runner)
+        cache: KernelCache.new()
+        is_gpu_flag: true
+        engine_id: id
+        prefix: "bke/${scope_id}_${id.tick}_${id.tid}_${id.allocs}/"
+        next_buf_id: 0u64
+        adapter: bke_backend_label(caps.backend)
+        storage_limit: bke_storage_limit(caps)
+        max_dispatch_dim: dim
+        metal: caps.backend is .Metal
+        recording: false
+        recorded: Vec.new<RecordedStep>()
+        pinned: Map.new<str, u64>()
+        deferred_release: Set.new<str>()
+        rec_deferred: Vec.new<str>()
+        allocated: Set.new<str>()
+        live_seeded: Set.new<str>()
+    }
+}
+
+pub fn Engine.auto() -> Engine needs { graphics.gpu.Gpu } {
+    Engine.gpu() ?? Engine.cpu()
+}
+
+pub fn Engine.from_runner(
+    move runner: graphics.dispatch.gpu.Runner,
+    move cache: KernelCache,
+    scope_id: u64,
+) -> Engine needs { graphics.gpu.Gpu } fails { Error } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let checked: Result<(), Error> = try {
+        bke_check_caps(caps)?
+        .Ok(())
+    } catch {
+        Error { message } => .Err(err(message.clone())),
+    }
+    if checked is .Err(problem) {
+        runner.destroy()
+        fail problem
+    }
+    let id = bke_mint_engine_id()
+    let raw = caps.max_compute_workgroups_per_dim
+    let dim = if raw == 0u32 || raw > graphics.dispatch.MAX_GROUPS { graphics.dispatch.MAX_GROUPS } else { raw }
+    Engine {
+        runner: .Some(move runner)
+        cache: move cache
+        is_gpu_flag: true
+        engine_id: id
+        prefix: "bke/${scope_id}_${id.tick}_${id.tid}_${id.allocs}/"
+        next_buf_id: 0u64
+        adapter: bke_backend_label(caps.backend)
+        storage_limit: bke_storage_limit(caps)
+        max_dispatch_dim: dim
+        metal: caps.backend is .Metal
+        recording: false
+        recorded: Vec.new<RecordedStep>()
+        pinned: Map.new<str, u64>()
+        deferred_release: Set.new<str>()
+        rec_deferred: Vec.new<str>()
+        allocated: Set.new<str>()
+        live_seeded: Set.new<str>()
+    }
+}
+
+pub fn Engine.is_gpu(e: Engine) -> bool { e.is_gpu_flag }
+
+pub fn Engine.owns(e: Engine, buf: Buf) -> bool {
+    match buf.storage {
+        .Cpu { .. } => !e.is_gpu_flag,
+        .Gpu { engine_id, .. } => e.is_gpu_flag && bke_engine_id_eq(engine_id, e.engine_id),
+    }
+}
+
+pub fn Engine.check_owned(e: Engine, buf: Buf) fails { Error } {
+    if !e.owns(buf) {
+        fail err("buffer belongs to a different backend or device")
+    }
+}
+
+pub fn Engine.is_recording(e: Engine) -> bool { e.recording }
+
+pub fn Engine.adapter_name(e: Engine) -> str { e.adapter.clone() }
+
+pub fn Engine.storage_limit(e: Engine) -> u64 { e.storage_limit }
+
+pub fn Engine.max_dispatch_dim(e: Engine) -> u32 { e.max_dispatch_dim }
+
+pub fn Engine.wait(e: Engine) { () }
+
+// ---------------------------------------------------------------------------
+// Upload / allocation / fill / concatenate
+// ---------------------------------------------------------------------------
+
+pub fn Engine.upload_words(
+    mut e: Engine,
+    words: [u32],
+    len: u64,
+    elem_words: u32,
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if elem_words == 0u32 { fail err("buffer element word size must be nonzero") }
+    let total_words = chk_mul_u64(len, elem_words.to_u64(), "buffer length overflow")?
+    if words.len() != total_words { fail err("upload word count does not match length") }
+    let addr_words = chk_mul_u64(if len == 0u64 { 1u64 } else { len }, elem_words.to_u64(), "buffer size overflow")?
+    if addr_words > 0x100000000u64 { fail err("buffer exceeds u32 shader word addressing") }
+    if !e.is_gpu_flag {
+        return Buf {
+            len: len
+            elem_words: elem_words
+            storage: .Cpu { words: words.to_vec() }
+        }
+    }
+    let bytes = bke_buf_bytes(e, len, elem_words)?
+    let name = bke_new_name(mut e)
+    let _ = e.allocated.insert(name.clone())
+    if len == 0u64 {
+        let zeros: Vec<u32> = Vec.filled(elem_words.to_u64(), 0u32)
+        bke_gpu_write(mut e, name, zeros.view_of())?
+    } else {
+        bke_gpu_write(mut e, name, words)?
+    }
+    let _ = e.live_seeded.insert(name.clone())
+    Buf {
+        len: len
+        elem_words: elem_words
+        storage: .Gpu {
+            engine_id: e.engine_id
+            name: name
+            bytes: bytes
+            seeded: true
+        }
+    }
+}
+
+pub fn Engine.upload_u32(mut e: Engine, values: [u32]) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    e.upload_words(values, values.len(), 1u32)?
+}
+
+pub fn Engine.upload_f32(mut e: Engine, values: [f32]) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    let out: Vec<u32> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        out.push(pack_f32(values[i]))
+    }
+    e.upload_words(out.view_of(), values.len(), 1u32)?
+}
+
+pub fn Engine.upload_vec2(mut e: Engine, values: [Vec2]) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    let words = chk_mul_u64(values.len(), 2u64, "buffer size overflow")?
+    let out: Vec<u32> = Vec.with_capacity(words)
+    for i in 0..values.len() {
+        let packed = pack_vec2(values[i])
+        for w in packed { out.push(w) }
+    }
+    e.upload_words(out.view_of(), values.len(), 2u32)?
+}
+
+pub fn Engine.upload_vec4(mut e: Engine, values: [Vec4]) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    let words = chk_mul_u64(values.len(), 4u64, "buffer size overflow")?
+    let out: Vec<u32> = Vec.with_capacity(words)
+    for i in 0..values.len() {
+        let packed = pack_vec4(values[i])
+        for w in packed { out.push(w) }
+    }
+    e.upload_words(out.view_of(), values.len(), 4u32)?
+}
+
+pub fn Engine.upload_mat4(mut e: Engine, values: [Mat4]) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    let words = chk_mul_u64(values.len(), 16u64, "buffer size overflow")?
+    let out: Vec<u32> = Vec.with_capacity(words)
+    for i in 0..values.len() {
+        let packed = pack_mat4(values[i])
+        for w in packed { out.push(w) }
+    }
+    e.upload_words(out.view_of(), values.len(), 16u32)?
+}
+
+pub fn Engine.alloc(mut e: Engine, len: u64, elem_words: u32) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if elem_words == 0u32 { fail err("buffer element word size must be nonzero") }
+    if !e.is_gpu_flag {
+        if len != 0u64 { fail err("GPU required") }
+        return Buf {
+            len: 0u64
+            elem_words: elem_words
+            storage: .Cpu { words: Vec.new<u32>() }
+        }
+    }
+    let bytes = bke_buf_bytes(e, len, elem_words)?
+    let name = bke_new_name(mut e)
+    let _ = e.allocated.insert(name.clone())
+    let result = Buf {
+        len: len
+        elem_words: elem_words
+        storage: .Gpu {
+            engine_id: e.engine_id
+            name: name.clone()
+            bytes: bytes
+            seeded: true
+        }
+    }
+    if len == 0u64 {
+        let zeros: Vec<u32> = Vec.filled(elem_words.to_u64(), 0u32)
+        bke_gpu_write(mut e, name, zeros.view_of())?
+        let _ = e.live_seeded.insert(name.clone())
+    } else {
+        let list = graphics.dispatch.List {}
+        let _ = bke_add_resource(mut list, result, e)?
+        let outcome = bke_run_list_unseeded(mut e, list)
+        match outcome {
+            .Err(e2) => fail e2,
+            .Ok => (),
+        }
+    }
+    result
+}
+
+pub fn Engine.alloc_zero(mut e: Engine, len: u64, elem_words: u32) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu_flag { fail err("GPU required") }
+    let out = e.alloc(len, elem_words)?
+    bke_gpu_fill(mut e, out, 0u32)?
+    match out.storage {
+        .Gpu { name, .. } => { let _ = e.live_seeded.insert(name.clone()) },
+        .Cpu { .. } => (),
+    }
+    out
+}
+
+pub fn Engine.filled(mut e: Engine, len: u64, value: u32) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu_flag {
+        return Buf {
+            len: len
+            elem_words: 1u32
+            storage: .Cpu { words: Vec.filled(len, value) }
+        }
+    }
+    let out = e.alloc(len, 1u32)?
+    if len > 0u64 {
+        if value == 0u32 {
+            bke_gpu_fill(mut e, out, 0u32)?
+        } else {
+            let count = to_u32(len, "fill count overflow")?
+            e.dispatch(
+                KernelId.Fill,
+                len,
+                [BufBind.rw_u32(0u32, out.clone())],
+                [count, 0u32, value, 0u32],
+            )?
+        }
+    }
+    out
+}
+
+pub fn Engine.concatenate(mut e: Engine, parts: [Buf], elem_words: u32) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if elem_words == 0u32 { fail err("buffer element word size must be nonzero") }
+    let total_len: u64 = 0u64
+    for p in parts {
+        if p.elem_words != elem_words { fail err("buffer element width mismatch") }
+        total_len = chk_add_u64(total_len, p.len, "buffer length overflow")?
+    }
+    if !e.is_gpu_flag {
+        let total_words = chk_mul_u64(total_len, elem_words.to_u64(), "buffer size overflow")?
+        let out_words: Vec<u32> = Vec.with_capacity(total_words)
+        for p in parts {
+            match p.storage {
+                .Cpu { words } => for w in words { out_words.push(w) },
+                .Gpu { .. } => fail err("expected CPU buffer"),
+            }
+        }
+        return Buf {
+            len: total_len
+            elem_words: elem_words
+            storage: .Cpu { words: move out_words }
+        }
+    }
+    let addr_words = chk_mul_u64(if total_len == 0u64 { 1u64 } else { total_len }, elem_words.to_u64(), "buffer size overflow")?
+    if addr_words > 0x100000000u64 {
+        fail err("buffer exceeds u32 shader word addressing")
+    }
+    for p in parts {
+        match p.storage {
+            .Gpu { engine_id, name, .. } => {
+                if !bke_engine_id_eq(engine_id, e.engine_id) {
+                    fail err("buffer belongs to a different backend or device")
+                }
+                bke_check_buf_live(e, name)?
+            },
+            .Cpu { .. } => fail err("buffer belongs to a different backend or device"),
+        }
+    }
+    if total_len == 0u64 {
+        return e.alloc(0u64, elem_words)?
+    }
+    let out = e.alloc(total_len, elem_words)?
+    let list = graphics.dispatch.List {}
+    let dst_id = bke_add_resource(mut list, out, e)?
+    let offset: u64 = 0u64
+    for p in parts {
+        if p.len == 0u64 { continue }
+        let src_id = bke_add_resource(mut list, p, e)?
+        let p_words = chk_mul_u64(p.len, elem_words.to_u64(), "buffer size overflow")?
+        let p_bytes = chk_mul_u64(p_words, 4u64, "buffer size overflow")?
+        list.copy_range(graphics.dispatch.BufferCopy {
+            source: src_id
+            source_offset: 0u64
+            target: dst_id
+            target_offset: offset
+            size: p_bytes
+            barrier: true
+        })
+        offset = chk_add_u64(offset, p_bytes, "copy range overflow")?
+    }
+    let outcome = bke_run_list(mut e, list)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok => (),
+    }
+    if e.recording {
+        let rec_offset: u64 = 0u64
+        for p in parts {
+            if p.len == 0u64 { continue }
+            let p_words = chk_mul_u64(p.len, elem_words.to_u64(), "buffer size overflow")?
+            let p_bytes = chk_mul_u64(p_words, 4u64, "buffer size overflow")?
+            e.recorded.push(RecordedStep.Copy {
+                src: p.clone()
+                dst: out.clone()
+                dst_offset: rec_offset
+                size: p_bytes
+            })
+            rec_offset = chk_add_u64(rec_offset, p_bytes, "copy range overflow")?
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Updates and downloads
+// ---------------------------------------------------------------------------
+
+pub fn Engine.update_words(
+    mut e: Engine,
+    buf: Buf,
+    words: [u32],
+    len: u64,
+) needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu_flag { fail err("GPU required") }
+    if len != buf.len { fail err("changing input length requires a new plan") }
+    bke_require_engine_buf(e, buf)?
+    let name = match buf.storage {
+        .Gpu { name, .. } => name.clone(),
+        .Cpu { .. } => fail err("buffer belongs to a different backend or device"),
+    }
+    bke_check_buf_live(e, name)?
+    if len == 0u64 { return () }
+    let want_words = chk_mul_u64(len, buf.elem_words.to_u64(), "buffer length overflow")?
+    if words.len() != want_words { fail err("update word count does not match length") }
+    let r = bke_take_gpu_runner(mut e)?
+    let outcome: Result<(), Error> = try {
+        r.write_range(name, 0u64, words)?
+        .Ok(())
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => bke_write_range_fallback(mut r, name, words, kind),
+    }
+    bke_put_gpu_runner(mut e, move r)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok => { let _ = e.live_seeded.insert(name.clone()) },
+    }
+}
+
+pub fn Engine.update_u32(mut e: Engine, buf: Buf, values: [u32]) needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 1u32 { fail err("buffer element width mismatch") }
+    e.update_words(buf, values, values.len())?
+}
+
+pub fn Engine.update_f32(mut e: Engine, buf: Buf, values: [f32]) needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 1u32 { fail err("buffer element width mismatch") }
+    let out: Vec<u32> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { out.push(pack_f32(values[i])) }
+    e.update_words(buf, out.view_of(), values.len())?
+}
+
+pub fn Engine.update_vec2(mut e: Engine, buf: Buf, values: [Vec2]) needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 2u32 { fail err("buffer element width mismatch") }
+    let n = chk_mul_u64(values.len(), 2u64, "buffer size overflow")?
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..values.len() {
+        let packed = pack_vec2(values[i])
+        for w in packed { out.push(w) }
+    }
+    e.update_words(buf, out.view_of(), values.len())?
+}
+
+pub fn Engine.update_vec4(mut e: Engine, buf: Buf, values: [Vec4]) needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 4u32 { fail err("buffer element width mismatch") }
+    let n = chk_mul_u64(values.len(), 4u64, "buffer size overflow")?
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..values.len() {
+        let packed = pack_vec4(values[i])
+        for w in packed { out.push(w) }
+    }
+    e.update_words(buf, out.view_of(), values.len())?
+}
+
+pub fn Engine.update_mat4(mut e: Engine, buf: Buf, values: [Mat4]) needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 16u32 { fail err("buffer element width mismatch") }
+    let n = chk_mul_u64(values.len(), 16u64, "buffer size overflow")?
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..values.len() {
+        let packed = pack_mat4(values[i])
+        for w in packed { out.push(w) }
+    }
+    e.update_words(buf, out.view_of(), values.len())?
+}
+
+pub fn Engine.download_words(e: Engine, buf: Buf) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu_flag {
+        match buf.storage {
+            .Cpu { words } => return words.clone(),
+            .Gpu { .. } => fail err("expected CPU buffer"),
+        }
+    }
+    if e.recording { fail err("readback during graph recording") }
+    let name = match buf.storage {
+        .Cpu { .. } => fail err("buffer belongs to a different backend or device"),
+        .Gpu { engine_id, name, .. } => {
+            if !bke_engine_id_eq(engine_id, e.engine_id) {
+                fail err("buffer belongs to a different backend or device")
+            }
+            name.clone()
+        },
+    }
+    bke_check_buf_live(e, name)?
+    if buf.len == 0u64 { return [] }
+    let word_count = chk_mul_u64(buf.len, buf.elem_words.to_u64(), "buffer length overflow")?
+    let bytes = chk_mul_u64(word_count, 4u64, "buffer size overflow")?
+    let outcome: Result<Vec<u32>, Error> = match e.runner {
+        .Some(r) => {
+            try {
+                let words = r.read_range(name, 0u64, bytes)?
+                .Ok(words)
+            } catch {
+                graphics.dispatch.gpu.Error { kind, .. } => .Err(err("GPU readback failed: ${kind}")),
+            }
+        },
+        .None => .Err(err("GPU required")),
+    }
+    match outcome {
+        .Ok(words) => words,
+        .Err(e2) => fail e2,
+    }
+}
+
+pub fn Engine.download_u32(e: Engine, buf: Buf) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 1u32 { fail err("buffer element width mismatch") }
+    e.download_words(buf)?
+}
+
+pub fn Engine.download_f32(e: Engine, buf: Buf) -> Vec<f32> needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 1u32 { fail err("buffer element width mismatch") }
+    let words = e.download_words(buf)?
+    let out: Vec<f32> = Vec.with_capacity(words.len())
+    for w in words { out.push(unpack_f32(w)) }
+    move out
+}
+
+pub fn Engine.download_vec2(e: Engine, buf: Buf) -> Vec<Vec2> needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 2u32 { fail err("buffer element width mismatch") }
+    let words = e.download_words(buf)?
+    let out: Vec<Vec2> = Vec.with_capacity(buf.len)
+    for i in 0..buf.len {
+        let base = i * 2u64
+        out.push(unpack_vec2([words[base], words[base + 1u64]]))
+    }
+    move out
+}
+
+pub fn Engine.download_vec4(e: Engine, buf: Buf) -> Vec<Vec4> needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 4u32 { fail err("buffer element width mismatch") }
+    let words = e.download_words(buf)?
+    let out: Vec<Vec4> = Vec.with_capacity(buf.len)
+    for i in 0..buf.len {
+        let base = i * 4u64
+        out.push(unpack_vec4([words[base], words[base + 1u64], words[base + 2u64], words[base + 3u64]]))
+    }
+    move out
+}
+
+pub fn Engine.download_mat4(e: Engine, buf: Buf) -> Vec<Mat4> needs { graphics.gpu.Gpu } fails { Error } {
+    if buf.elem_words != 16u32 { fail err("buffer element width mismatch") }
+    let words = e.download_words(buf)?
+    let out: Vec<Mat4> = Vec.with_capacity(buf.len)
+    for i in 0..buf.len {
+        let base = i * 16u64
+        out.push(unpack_mat4([
+            words[base], words[base + 1u64], words[base + 2u64], words[base + 3u64],
+            words[base + 4u64], words[base + 5u64], words[base + 6u64], words[base + 7u64],
+            words[base + 8u64], words[base + 9u64], words[base + 10u64], words[base + 11u64],
+            words[base + 12u64], words[base + 13u64], words[base + 14u64], words[base + 15u64],
+        ]))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch, release, recording and replay
+// ---------------------------------------------------------------------------
+
+pub fn Engine.dispatch(
+    mut e: Engine,
+    kernel: KernelId,
+    dispatch_items: u64,
+    bindings: [BufBind],
+    params: [u32],
+) needs { graphics.gpu.Gpu } fails { Error } {
+    if dispatch_items == 0u64 { return () }
+    if !e.is_gpu_flag { fail err("GPU required") }
+    for bb in bindings {
+        match bb.buf.storage {
+            .Gpu { engine_id, name, .. } => {
+                if !bke_engine_id_eq(engine_id, e.engine_id) {
+                    fail err("buffer belongs to a different backend or device")
+                }
+                bke_check_buf_live(e, name)?
+            },
+            .Cpu { .. } => fail err("buffer belongs to a different backend or device"),
+        }
+    }
+    if params.len() != kernel.param_words().to_u64() {
+        fail err("parameter word count mismatch")
+    }
+    let (gx, gy) = extent_2d(dispatch_items, GEO_WG, e.max_dispatch_dim())?
+    let words: Vec<u32> = Vec.with_capacity(params.len())
+    for i in 0..params.len() { words.push(params[i]) }
+    if words.len() > 1u64 { words[1] = gx }
+    let sig = bke_ensure_kernel(mut e, kernel)?
+    let list = graphics.dispatch.List {}
+    list.declare(sig)
+    let d_bindings: Vec<graphics.dispatch.Binding> = Vec.with_capacity(bindings.len())
+    for bb in bindings {
+        let rid = bke_add_resource(mut list, bb.buf, e)?
+        d_bindings.push(bke_make_binding(bb.slot, rid))
+    }
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: kernel.runner_name()
+        extent: .Groups { x: gx, y: gy, z: 1u32 }
+        bindings: move d_bindings
+        params: .Some(graphics.dispatch.Params.Inline { words: move words })
+        barrier: true
+    })
+    let outcome = bke_run_list(mut e, list)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok => (),
+    }
+    if e.recording {
+        let rec_bindings: Vec<BufBind> = Vec.with_capacity(bindings.len())
+        for bb in bindings { rec_bindings.push(bb.clone()) }
+        let rec_params: Vec<u32> = Vec.with_capacity(params.len())
+        for i in 0..params.len() { rec_params.push(params[i]) }
+        // p[1] is row_groups; rec_params already carries the stamped value at [1].
+        rec_params[1] = gx
+        e.recorded.push(RecordedStep.Compute {
+            kernel: kernel
+            gx: gx
+            gy: gy
+            bindings: move rec_bindings
+            params: move rec_params
+        })
+    }
+}
+
+pub fn Engine.release(mut e: Engine, buf: Buf) needs { graphics.gpu.Gpu } {
+    if !e.is_gpu_flag { return () }
+    match buf.storage {
+        .Cpu { .. } => (),
+        .Gpu { engine_id, name, .. } => {
+            if !bke_engine_id_eq(engine_id, e.engine_id) {
+                return ()
+            }
+            if e.recording {
+                if !e.rec_deferred.contains(name) {
+                    e.rec_deferred.push(name.clone())
+                }
+                return ()
+            }
+            let is_pinned = match e.pinned.lookup(name) {
+                .Some(c) => c > 0u64,
+                .None => false,
+            }
+            if is_pinned {
+                let _ = e.deferred_release.insert(name.clone())
+                return ()
+            }
+            bke_remove_runner_buf(mut e, name)
+        },
+    }
+}
+
+pub fn Engine.begin_record(mut e: Engine) fails { Error } {
+    if !e.is_gpu_flag { fail err("GPU required") }
+    if e.recording { fail err("cannot nest prepared deformation graphs") }
+    e.recording = true
+    e.recorded.clear()
+}
+
+pub fn Engine.end_record(mut e: Engine) -> Program needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu_flag { fail err("GPU required") }
+    if !e.recording { fail err("missing recorder") }
+    e.recording = false
+    let steps = std.mem.replace<Vec<RecordedStep>>(mut e.recorded, Vec.new<RecordedStep>())
+    let pinned_names: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
+    for st in steps {
+        match st {
+            .Compute { bindings, .. } => {
+                for bb in bindings {
+                    match bb.buf.storage {
+                        .Gpu { name, .. } => {
+                            if seen.insert(name.clone()) {
+                                pinned_names.push(name.clone())
+                            }
+                        },
+                        .Cpu { .. } => (),
+                    }
+                }
+            },
+            .Copy { src, dst, .. } => {
+                match src.storage {
+                    .Gpu { name, .. } => {
+                        if seen.insert(name.clone()) {
+                            pinned_names.push(name.clone())
+                        }
+                    },
+                    .Cpu { .. } => (),
+                }
+                match dst.storage {
+                    .Gpu { name, .. } => {
+                        if seen.insert(name.clone()) {
+                            pinned_names.push(name.clone())
+                        }
+                    },
+                    .Cpu { .. } => (),
+                }
+            },
+            .Fill { dst, .. } => {
+                match dst.storage {
+                    .Gpu { name, .. } => {
+                        if seen.insert(name.clone()) {
+                            pinned_names.push(name.clone())
+                        }
+                    },
+                    .Cpu { .. } => (),
+                }
+            },
+        }
+    }
+    let pi = 0u64
+    while pi < pinned_names.len() {
+        let pname = pinned_names[pi].clone()
+        let count = match e.pinned.lookup(pname) {
+            .Some(c) => c,
+            .None => 0u64,
+        }
+        e.pinned.insert(move pname, count.wrapping_add(1u64))
+        pi += 1u64
+    }
+    let pending = std.mem.replace<Vec<str>>(mut e.rec_deferred, Vec.new<str>())
+    let di = 0u64
+    while di < pending.len() {
+        let dname = pending[di].clone()
+        let still_pinned = match e.pinned.lookup(dname) {
+            .Some(c) => c > 0u64,
+            .None => false,
+        }
+        if still_pinned {
+            let _ = e.deferred_release.insert(dname.clone())
+        } else {
+            bke_remove_runner_buf(mut e, dname)
+        }
+        di += 1u64
+    }
+    Program {
+        engine_id: e.engine_id
+        steps: move steps
+        pinned_names: move pinned_names
+    }
+}
+
+pub fn Engine.abort_record(mut e: Engine) needs { graphics.gpu.Gpu } {
+    e.recording = false
+    e.recorded.clear()
+    let pending = std.mem.replace<Vec<str>>(mut e.rec_deferred, Vec.new<str>())
+    let di = 0u64
+    while di < pending.len() {
+        let dname = pending[di].clone()
+        let still_pinned = match e.pinned.lookup(dname) {
+            .Some(c) => c > 0u64,
+            .None => false,
+        }
+        if still_pinned {
+            let _ = e.deferred_release.insert(dname.clone())
+        } else {
+            bke_remove_runner_buf(mut e, dname)
+        }
+        di += 1u64
+    }
+}
+
+pub fn Engine.into_runner(
+    move e: Engine,
+) -> (graphics.dispatch.gpu.Runner, KernelCache) needs { graphics.gpu.Gpu } fails { Error } {
+    let Engine {
+        runner,
+        cache,
+        is_gpu_flag: _,
+        engine_id: _,
+        prefix,
+        next_buf_id: _,
+        adapter: _,
+        storage_limit: _,
+        max_dispatch_dim: _,
+        metal: _,
+        recording: _,
+        recorded: _,
+        pinned: _,
+        deferred_release: _,
+        rec_deferred: _,
+        allocated: _,
+        live_seeded: _,
+    } = move e
+    let r = match move runner {
+        .Some(r) => r,
+        .None => fail err("GPU required"),
+    }
+    let _ = r.remove_prefix(prefix)
+    (move r, move cache)
+}
+
+pub fn Engine.destroy(move e: Engine) needs { graphics.gpu.Gpu } {
+    let Engine {
+        runner,
+        cache: _,
+        is_gpu_flag: _,
+        engine_id: _,
+        prefix: _,
+        next_buf_id: _,
+        adapter: _,
+        storage_limit: _,
+        max_dispatch_dim: _,
+        metal: _,
+        recording: _,
+        recorded: _,
+        pinned: _,
+        deferred_release: _,
+        rec_deferred: _,
+        allocated: _,
+        live_seeded: _,
+    } = move e
+    match move runner {
+        .Some(r) => r.destroy(),
+        .None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Program replay
+// ---------------------------------------------------------------------------
+
+pub fn Program.release(move p: Program, mut e: Engine) needs { graphics.gpu.Gpu } {
+    if !bke_engine_id_eq(p.engine_id, e.engine_id) { return () }
+    for name in p.pinned_names {
+        let cur = match e.pinned.lookup(name) {
+            .Some(c) => c,
+            .None => 0u64,
+        }
+        if cur > 1u64 {
+            e.pinned.insert(name.clone(), cur.wrapping_sub(1u64))
+        } else {
+            let _ = e.pinned.remove(name)
+            if e.deferred_release.contains(name) {
+                bke_remove_runner_buf(mut e, name)
+            }
+        }
+    }
+}
+
+pub fn Program.run(p: Program, mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu_flag { fail err("GPU required") }
+    if !bke_engine_id_eq(p.engine_id, e.engine_id) { fail err("program belongs to a different backend or device") }
+    if e.recording { fail err("cannot run a program during graph recording") }
+    if p.steps.is_empty() { return () }
+    let list = graphics.dispatch.List {}
+    for st in p.steps {
+        match st {
+            .Fill { dst, value } => {
+                let rid = bke_add_resource(mut list, dst, e)?
+                list.fill(graphics.dispatch.Fill {
+                    resource: rid
+                    offset: 0u64
+                    size: .None
+                    value: value
+                    barrier: true
+                })
+            },
+            .Copy { src, dst, dst_offset, size } => {
+                let src_id = bke_add_resource(mut list, src, e)?
+                let dst_id = bke_add_resource(mut list, dst, e)?
+                list.copy_range(graphics.dispatch.BufferCopy {
+                    source: src_id
+                    source_offset: 0u64
+                    target: dst_id
+                    target_offset: dst_offset
+                    size: size
+                    barrier: true
+                })
+            },
+            .Compute { kernel, gx, gy, bindings, params } => {
+                let sig = bke_ensure_kernel(mut e, kernel)?
+                list.declare(sig)
+                let d_bindings: Vec<graphics.dispatch.Binding> = Vec.with_capacity(bindings.len())
+                for bb in bindings {
+                    let rid = bke_add_resource(mut list, bb.buf, e)?
+                    d_bindings.push(bke_make_binding(bb.slot, rid))
+                }
+                let words: Vec<u32> = Vec.with_capacity(params.len())
+                for i in 0..params.len() { words.push(params[i]) }
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: kernel.runner_name()
+                    extent: .Groups { x: gx, y: gy, z: 1u32 }
+                    bindings: move d_bindings
+                    params: .Some(graphics.dispatch.Params.Inline { words: move words })
+                    barrier: true
+                })
+            },
+        }
+    }
+    let outcome = bke_run_list(mut e, list)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok => (),
+    }
+}

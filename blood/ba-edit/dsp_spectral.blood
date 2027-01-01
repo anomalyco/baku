@@ -1,0 +1,867 @@
+namespace ba_edit.dsp
+
+// Stereo-linked log-spectral amplitude estimator. The input clock leads the
+// presentation clock by the overlap plus the unconsumed portion of a hop.
+// Both clocks advance only in integer samples, even for non-hop-sized reads.
+
+pub const LOOKAHEAD: u64 = 2047
+
+priv const spc_N: u64 = 2048
+priv const spc_HOP: u64 = 512
+priv const spc_OVERLAP: u64 = 1536
+priv const spc_BINS: u64 = 1025
+priv const spc_GROUPS: u64 = 257
+priv const spc_EPS: f32 = 1.0e-24f32
+
+@derive(Copy, Eq)
+priv struct Minimum {
+    smoothed: [u32; 4]
+    current: [u32; 4]
+    previous: [u32; 4]
+}
+
+@derive(Copy, Eq)
+priv struct Bin {
+    first: Minimum
+    second: Minimum
+    noise: [u32; 4]
+    prior: [u32; 4]
+}
+
+@derive(Eq)
+pub struct Spectral {
+    priv input: Vec<[u32; 2]>
+    priv sum: Vec<[u32; 2]>
+    priv pending: Vec<[u32; 2]>
+    priv bins: Vec<Bin>
+    priv hops: u64
+    priv active: u64
+}
+
+priv fn spc_min_default() -> Minimum {
+    Minimum {
+        smoothed: [0u32, 0u32, 0u32, 0u32],
+        current: [0u32, 0u32, 0u32, 0u32],
+        previous: [0u32, 0u32, 0u32, 0u32],
+    }
+}
+
+priv fn spc_bin_default() -> Bin {
+    Bin {
+        first: spc_min_default(),
+        second: spc_min_default(),
+        noise: [0u32, 0u32, 0u32, 0u32],
+        prior: [0u32, 0u32, 0u32, 0u32],
+    }
+}
+
+pub fn Spectral.new() -> Spectral {
+    Spectral {
+        input: Vec.new<[u32; 2]>(),
+        sum: Vec.new<[u32; 2]>(),
+        pending: Vec.new<[u32; 2]>(),
+        bins: Vec.new<Bin>(),
+        hops: 0u64,
+        active: 0u64,
+    }
+}
+
+priv fn spc_splat(v: f32) -> [f32; 4] {
+    [v, v, v, v]
+}
+
+priv fn spc_load(bits: [u32; 4]) -> [f32; 4] {
+    [
+        std.f32.from_bits(bits[0]),
+        std.f32.from_bits(bits[1]),
+        std.f32.from_bits(bits[2]),
+        std.f32.from_bits(bits[3]),
+    ]
+}
+
+priv fn spc_bits(v: [f32; 4]) -> [u32; 4] {
+    [
+        std.f32.to_bits(v[0]),
+        std.f32.to_bits(v[1]),
+        std.f32.to_bits(v[2]),
+        std.f32.to_bits(v[3]),
+    ]
+}
+
+priv fn spc_add(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+
+priv fn spc_sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
+}
+
+priv fn spc_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
+}
+
+priv fn spc_div(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]]
+}
+
+priv fn spc_fast_min(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        if a[0] < b[0] { a[0] } else { b[0] },
+        if a[1] < b[1] { a[1] } else { b[1] },
+        if a[2] < b[2] { a[2] } else { b[2] },
+        if a[3] < b[3] { a[3] } else { b[3] },
+    ]
+}
+
+priv fn spc_fast_max(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        if a[0] < b[0] { b[0] } else { a[0] },
+        if a[1] < b[1] { b[1] } else { a[1] },
+        if a[2] < b[2] { b[2] } else { a[2] },
+        if a[3] < b[3] { b[3] } else { a[3] },
+    ]
+}
+
+priv fn spc_sqrt(a: [f32; 4]) -> [f32; 4] {
+    [
+        std.f32.sqrt(a[0]),
+        std.f32.sqrt(a[1]),
+        std.f32.sqrt(a[2]),
+        std.f32.sqrt(a[3]),
+    ]
+}
+
+priv fn spc_min_update(m: Minimum, power: [f32; 4], age: u64) -> (Minimum, [f32; 4]) {
+    let smooth: [f32; 4] = if age == 0u64 {
+        power
+    } else {
+        spc_add(
+            spc_mul(spc_splat(0.8f32), spc_load(m.smoothed)),
+            spc_mul(spc_splat(0.2f32), power),
+        )
+    }
+    let smoothed_bits = spc_bits(smooth)
+    let previous = if age % 384u64 == 0u64 {
+        if age == 0u64 { smoothed_bits } else { m.current }
+    } else {
+        m.previous
+    }
+    let cur_start = if age % 384u64 == 0u64 { smoothed_bits } else { m.current }
+    let current_lanes = spc_fast_min(spc_load(cur_start), smooth)
+    let current = spc_bits(current_lanes)
+    let denom = spc_fast_max(
+        spc_fast_min(current_lanes, spc_load(previous)),
+        spc_splat(spc_EPS),
+    )
+    let out = spc_div(smooth, denom)
+    (
+        Minimum {
+            smoothed: smoothed_bits,
+            current: current,
+            previous: previous,
+        },
+        out,
+    )
+}
+
+// exp(E1(x)/2). Factor out the singular term so the common small-x case needs
+// neither a log nor an exp. The polynomial is the Taylor expansion of
+// exp(sum (-1)^(k+1) x^k / (2 k k!)).
+priv fn spc_lsa(x: [f32; 4]) -> [f32; 4] {
+    let small = [
+        x[0] < 1.0f32,
+        x[1] < 1.0f32,
+        x[2] < 1.0f32,
+        x[3] < 1.0f32,
+    ]
+    let xc = spc_fast_min(x, spc_splat(1.0f32))
+    let tail_inner = spc_sub(
+        spc_splat(0.00004586325f32),
+        spc_mul(xc, spc_splat(0.000007071405f32)),
+    )
+    let tail = spc_add(
+        spc_splat(-1.0f32 / 4800.0f32),
+        spc_mul(
+            xc,
+            spc_add(spc_splat(-1.0f32 / 8100.0f32), spc_mul(xc, tail_inner)),
+        ),
+    )
+    let inner = spc_add(
+        spc_splat(-1.0f32 / 72.0f32),
+        spc_mul(
+            xc,
+            spc_add(spc_splat(1.0f32 / 288.0f32), spc_mul(xc, tail)),
+        ),
+    )
+    let x_sq = spc_mul(xc, xc)
+    let p_inner = spc_add(spc_splat(0.5f32), spc_mul(x_sq, inner))
+    let p = spc_add(spc_splat(1.0f32), spc_mul(xc, p_inner))
+    let small_gain = spc_div(spc_mul(spc_splat(0.749306f32), p), spc_sqrt(xc))
+    if small[0] && small[1] && small[2] && small[3] {
+        return small_gain
+    }
+    let out = small_gain
+    let i: u64 = 0
+    while i < 4u64 {
+        if !small[i] {
+            let xv = x[i]
+            if xv >= 15.0f32 {
+                out[i] = 1.0f32
+            } else if xv >= 1.0f32 {
+                let p2 = (((xv + 8.573329f32) * xv + 18.059017f32) * xv + 8.634761f32) * xv
+                    + 0.26777375f32
+                let q = (((xv + 9.573322f32) * xv + 25.632956f32) * xv + 21.099653f32) * xv
+                    + 3.958497f32
+                let arg = ((0.5f32 * std.f32.exp(-xv)) * p2) / (xv * q)
+                out[i] = std.f32.exp(arg)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn spc_bin_gain(
+    b: Bin,
+    power: [f32; 4],
+    background: [f32; 4],
+    age: u64,
+    floor: f32,
+) -> (Bin, [f32; 4]) {
+    let second_result = spc_min_update(b.second, background, age)
+    let second = second_result.0
+    let contrast = second_result.1
+    let presence = spc_fast_min(
+        spc_fast_max(
+            spc_mul(spc_sub(contrast, spc_splat(1.6f32)), spc_splat(0.5f32)),
+            spc_splat(0.0f32),
+        ),
+        spc_splat(1.0f32),
+    )
+    let noise = spc_load(b.noise)
+    if age == 0u64 {
+        noise = background
+    } else {
+        let speed = if age < 20u64 {
+            spc_splat(0.2f32)
+        } else {
+            spc_splat(0.035f32)
+        }
+        let weight = spc_mul(speed, spc_sub(spc_splat(1.0f32), presence))
+        noise = spc_add(noise, spc_mul(weight, spc_sub(power, noise)))
+    }
+    let noise_stored = spc_fast_max(noise, spc_splat(spc_EPS))
+    let denom = spc_fast_max(spc_mul(spc_splat(1.7f32), noise), spc_splat(spc_EPS))
+    let post = spc_fast_min(
+        spc_fast_max(
+            spc_div(power, denom),
+            spc_splat(1.0e-10f32),
+        ),
+        spc_splat(1.0e10f32),
+    )
+    let prior_add = spc_fast_max(
+        spc_sub(post, spc_splat(1.0f32)),
+        spc_splat(0.0f32),
+    )
+    let prior = spc_fast_max(
+        spc_add(
+            spc_mul(spc_splat(0.97f32), spc_load(b.prior)),
+            spc_mul(spc_splat(0.03f32), prior_add),
+        ),
+        spc_splat(1.0e-5f32),
+    )
+    let w = spc_div(prior, spc_add(spc_splat(1.0f32), prior))
+    let gain = spc_fast_min(
+        spc_mul(w, spc_lsa(spc_mul(w, post))),
+        spc_splat(1.0f32),
+    )
+    let prior_next = spc_bits(spc_mul(spc_mul(gain, gain), post))
+    let out = spc_fast_max(gain, spc_splat(floor))
+    (
+        Bin {
+            first: b.first,
+            second: second,
+            noise: spc_bits(noise_stored),
+            prior: prior_next,
+        },
+        out,
+    )
+}
+
+priv fn spc_four(a: [f32], k: u64) -> [f32; 4] {
+    [a[k], a[k + 1u64], a[k + 2u64], a[k + 3u64]]
+}
+
+priv fn spc_smooth_padded(padded: [f32], k: u64) -> [f32; 4] {
+    let a = spc_four(padded, k)
+    let b = spc_four(padded, k + 1u64)
+    let c = spc_four(padded, k + 2u64)
+    let inner = spc_add(spc_add(a, spc_mul(spc_splat(2.0f32), b)), c)
+    spc_mul(spc_splat(0.25f32), inner)
+}
+
+priv fn spc_window() -> Vec<f32> {
+    let win = Vec.with_capacity<f32>(spc_N)
+    let i: u64 = 0
+    while i < spc_N {
+        let x = (i.to_f32() + 0.5f32) * std.f32.PI / 2048.0f32
+        win.push(
+            std.f32.sin(x) * 0.7071067811865475f32,
+        )
+        i += 1
+    }
+    win
+}
+
+priv fn spc_scale(support: [f32]) -> f32 {
+    let sum: f32 = 0.0f32
+    let i: u64 = 0
+    while i < support.len() {
+        let w = support[i]
+        sum += w * w
+        i += 1
+    }
+    (0.5f32 * (2048.0f32 / 4.0f32)) / sum
+}
+
+pub fn Spectral.render(
+    mut s: Spectral,
+    len: u64,
+    strength: f64,
+    floor: f64,
+    read: (u64) -> [f64; 2],
+) -> Vec<[f64; 2]> fails { ba_edit.Error } {
+    let offset: u64 = if s.hops == 0u64 {
+        0u64
+    } else {
+        spc_OVERLAP + s.pending.len()
+    }
+    let output = Vec.with_capacity<[f64; 2]>(len)
+    let take = if len < s.pending.len() { len } else { s.pending.len() }
+    let i: u64 = 0
+    while i < take {
+        let p = s.pending[i]
+        output.push([
+            std.f32.from_bits(p[0]).to_f64(),
+            std.f32.from_bits(p[1]).to_f64(),
+        ])
+        i += 1
+    }
+    if take > 0u64 {
+        spc_drop_front_pairs(mut s.pending, take)
+    }
+    if output.len() == len {
+        return output
+    }
+    spc_resize_bins(mut s.bins, spc_GROUPS)
+    spc_resize_pairs(mut s.input, spc_N, [0u32, 0u32])
+    spc_resize_pairs(mut s.sum, spc_N, [0u32, 0u32])
+    let fft = ba_edit.RealFftF32.new(spc_N)?
+    let window_vec = spc_window()
+    let full_scale = spc_scale(window_vec.view_of())
+    let strength_f32 = strength.to_f32()
+    let floor_f32 = floor.to_f32()
+    while output.len() < len {
+        spc_shift_pairs(mut s.input, spc_HOP)
+        let j: u64 = 0
+        while j < spc_HOP {
+            let r = read(offset)
+            let pair = [
+                std.f32.to_bits(r[0].to_f32()),
+                std.f32.to_bits(r[1].to_f32()),
+            ]
+            s.input[spc_OVERLAP + j] = pair
+            offset += 1u64
+            j += 1u64
+        }
+        spc_transform(
+            mut s,
+            fft,
+            window_vec.view_of(),
+            full_scale,
+            strength_f32,
+            floor_f32,
+        )?
+        s.hops += 1u64
+        if s.hops > 3u64 {
+            let remain = len - output.len()
+            let take_out = if remain < spc_HOP { remain } else { spc_HOP }
+            let k: u64 = 0
+            while k < take_out {
+                let p = s.sum[k]
+                output.push([
+                    std.f32.from_bits(p[0]).to_f64(),
+                    std.f32.from_bits(p[1]).to_f64(),
+                ])
+                k += 1u64
+            }
+            let t: u64 = take_out
+            while t < spc_HOP {
+                s.pending.push(s.sum[t])
+                t += 1u64
+            }
+        }
+        spc_shift_pairs(mut s.sum, spc_HOP)
+        let z: u64 = spc_OVERLAP
+        while z < spc_N {
+            s.sum[z] = [0u32, 0u32]
+            z += 1u64
+        }
+    }
+    output
+}
+
+priv fn spc_drop_front_pairs(mut v: Vec<[u32; 2]>, n: u64) {
+    let len = v.len()
+    let i: u64 = 0
+    while i + n < len {
+        v[i] = v[i + n]
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < n {
+        let _ = v.pop() ?? [0u32, 0u32]
+        j += 1u64
+    }
+}
+
+priv fn spc_resize_pairs(mut v: Vec<[u32; 2]>, n: u64, fill: [u32; 2]) {
+    while v.len() < n {
+        v.push(fill)
+    }
+    while v.len() > n {
+        let _ = v.pop() ?? fill
+    }
+}
+
+priv fn spc_resize_bins(mut v: Vec<Bin>, n: u64) {
+    while v.len() < n {
+        v.push(spc_bin_default())
+    }
+    while v.len() > n {
+        let _ = v.pop() ?? spc_bin_default()
+    }
+}
+
+priv fn spc_shift_pairs(mut v: Vec<[u32; 2]>, hop: u64) {
+    let i: u64 = 0
+    while i + hop < v.len() {
+        v[i] = v[i + hop]
+        i += 1u64
+    }
+}
+
+priv fn spc_transform(
+    mut s: Spectral,
+    fft: ba_edit.RealFftF32,
+    window: [f32],
+    full_scale: f32,
+    strength: f32,
+    floor: f32,
+) -> () fails { ba_edit.Error } {
+    let all_zero: bool = true
+    let i: u64 = 0
+    while i < spc_N {
+        let p = s.input[i]
+        if p[0] != 0u32 || p[1] != 0u32 {
+            all_zero = false
+        }
+        i += 1u64
+    }
+    if all_zero {
+        s.active = 0u64
+        return
+    }
+    let mono: bool = true
+    let j: u64 = 0
+    while j < spc_N {
+        let p = s.input[j]
+        if p[0] != p[1] {
+            mono = false
+        }
+        j += 1u64
+    }
+    let time = Vec.filled<f32>(spc_N, 0.0f32)
+    let re0 = Vec.filled<f32>(spc_BINS, 0.0f32)
+    let im0 = Vec.filled<f32>(spc_BINS, 0.0f32)
+    let re1 = Vec.filled<f32>(spc_BINS, 0.0f32)
+    let im1 = Vec.filled<f32>(spc_BINS, 0.0f32)
+    let k: u64 = 0
+    while k < spc_N {
+        let p = s.input[k]
+        time[k] = std.f32.from_bits(p[0]) * window[k]
+        k += 1u64
+    }
+    fft.forward(time.view_of(), mut re0.view_of_mut(), mut im0.view_of_mut())?
+    if !mono {
+        let k2: u64 = 0
+        while k2 < spc_N {
+            let p = s.input[k2]
+            time[k2] = std.f32.from_bits(p[1]) * window[k2]
+            k2 += 1u64
+        }
+        fft.forward(time.view_of(), mut re1.view_of_mut(), mut im1.view_of_mut())?
+    }
+    let lead: u64 = if s.active < 3u64 {
+        let count_lead: u64 = 0
+        let stop: bool = false
+        while count_lead < spc_N && !stop {
+            let p = s.input[count_lead]
+            let a0 = std.f32.abs(std.f32.from_bits(p[0]))
+            let a1 = std.f32.abs(std.f32.from_bits(p[1]))
+            if a0 < 1.0e-15f32 && a1 < 1.0e-15f32 {
+                count_lead += 1u64
+            } else {
+                stop = true
+            }
+        }
+        count_lead
+    } else {
+        0u64
+    }
+    let scale: f32 = if lead == 0u64 {
+        full_scale
+    } else {
+        let start = if lead < spc_OVERLAP { lead } else { spc_OVERLAP }
+        spc_scale(window[start..])
+    }
+    let power = Vec.with_capacity<f32>(spc_BINS)
+    let b: u64 = 0
+    while b < spc_BINS {
+        let l_re = re0[b]
+        let l_im = im0[b]
+        let lnorm = l_re * l_re + l_im * l_im
+        let r_re = if mono { l_re } else { re1[b] }
+        let r_im = if mono { l_im } else { im1[b] }
+        let rnorm = r_re * r_re + r_im * r_im
+        power.push(scale * (lnorm + rnorm))
+        b += 1u64
+    }
+    let gains = spc_mask(mut s, power.view_of(), lead, floor)
+    let mask = Vec.filled<f32>(spc_BINS, 0.0f32)
+    let gain0 = std.f32.max(gains[0], spc_smooth_scalar(gains.view_of(), 0u64))
+    mask[0] = 1.0f32 - strength * (1.0f32 - gain0)
+    let last = spc_BINS - 1u64
+    let gainl = std.f32.max(
+        gains[last],
+        spc_smooth_scalar(gains.view_of(), last),
+    )
+    mask[last] = 1.0f32 - strength * (1.0f32 - gainl)
+    let m: u64 = 1u64
+    while m < spc_BINS - 1u64 {
+        let smoothed = 0.25f32
+            * (gains[m - 1u64] + 2.0f32 * gains[m] + gains[m + 1u64])
+        mask[m] = 1.0f32 - strength * (1.0f32 - std.f32.max(gains[m], smoothed))
+        m += 1u64
+    }
+    let mc: u64 = 0
+    while mc < spc_BINS {
+        re0[mc] = re0[mc] * mask[mc]
+        im0[mc] = im0[mc] * mask[mc]
+        mc += 1u64
+    }
+    fft.inverse(re0.view_of(), im0.view_of(), mut time.view_of_mut())?
+    spc_overlap_add(mut s.sum, time.view_of(), window, 0u64)
+    if mono {
+        spc_overlap_add(mut s.sum, time.view_of(), window, 1u64)
+    } else {
+        let mc1: u64 = 0
+        while mc1 < spc_BINS {
+            re1[mc1] = re1[mc1] * mask[mc1]
+            im1[mc1] = im1[mc1] * mask[mc1]
+            mc1 += 1u64
+        }
+        fft.inverse(re1.view_of(), im1.view_of(), mut time.view_of_mut())?
+        spc_overlap_add(mut s.sum, time.view_of(), window, 1u64)
+    }
+}
+
+priv fn spc_smooth_scalar(values: [f32], k: u64) -> f32 {
+    let prev_index = if k == 0u64 { 0u64 } else { k - 1u64 }
+    let next_index = if k + 1u64 < spc_BINS { k + 1u64 } else { spc_BINS - 1u64 }
+    0.25f32 * (values[prev_index] + 2.0f32 * values[k] + values[next_index])
+}
+
+priv fn spc_overlap_add(mut sum: Vec<[u32; 2]>, time: [f32], window: [f32], ch: u64) {
+    let i: u64 = 0
+    while i < spc_N {
+        let add = time[i] * window[i] / 2048.0f32
+        let old = sum[i]
+        let next_val = std.f32.from_bits(old[ch]) + add
+        if ch == 0u64 {
+            sum[i] = [std.f32.to_bits(next_val), old[1]]
+        } else {
+            sum[i] = [old[0], std.f32.to_bits(next_val)]
+        }
+        i += 1u64
+    }
+}
+
+priv fn spc_mask(mut s: Spectral, power: [f32], lead: u64, floor: f32) -> Vec<f32> {
+    let total: f32 = 0.0f32
+    let any_loud: bool = false
+    let n: u64 = power.len()
+    let i: u64 = 0
+    while i < n {
+        let p = power[i]
+        if p >= spc_EPS {
+            any_loud = true
+        }
+        total += p
+        i += 1u64
+    }
+    if s.active != 0u64 && any_loud {
+        total = spc_EPS
+    }
+    if total < spc_EPS {
+        s.active = 0u64
+        return Vec.filled<f32>(spc_BINS, 1.0f32)
+    }
+    if s.active == 0u64 {
+        let mean = total / 1025.0f32
+        let ln_sum: f32 = 0.0f32
+        let li: u64 = 0
+        while li < spc_BINS {
+            let p = std.f32.max(power[li], spc_EPS)
+            ln_sum += std.f32.ln(p)
+            li += 1u64
+        }
+        let flatness = std.f32.exp(ln_sum / 1025.0f32) / mean
+        let peak: f32 = 0.0f32
+        let energy: f32 = 0.0f32
+        let fi: u64 = lead
+        while fi < spc_N {
+            let pair = s.input[fi]
+            let a = std.f32.from_bits(pair[0])
+            let b = std.f32.from_bits(pair[1])
+            let p = a * a + b * b
+            peak = std.f32.max(peak, p)
+            energy += p
+            fi += 1u64
+        }
+        let n_minus = (spc_N - lead).to_f32()
+        if lead > spc_OVERLAP || flatness < 0.12f32 || peak * n_minus > 64.0f32 * energy {
+            return Vec.filled<f32>(spc_BINS, 1.0f32)
+        }
+        let bi: u64 = 0
+        while bi < s.bins.len() {
+            s.bins[bi] = spc_bin_default()
+            bi += 1u64
+        }
+    }
+    let age = s.active
+    s.active += 1u64
+    let plen: u64 = 4u64 * spc_GROUPS + 2u64
+    let padded = Vec.filled<f32>(plen, 0.0f32)
+    let pj: u64 = 0
+    while pj < spc_BINS {
+        padded[1u64 + pj] = power[pj]
+        pj += 1u64
+    }
+    padded[0] = power[0]
+    padded[spc_BINS + 1u64] = power[spc_BINS - 1u64]
+    let quiet = Vec.filled<f32>(plen, 0.0f32)
+    let counts = Vec.filled<f32>(plen, 0.0f32)
+    let gi: u64 = 0
+    while gi < spc_GROUPS {
+        let k = 4u64 * gi
+        let sm = spc_smooth_padded(padded.view_of(), k)
+        let bin = s.bins[gi]
+        let first_result = spc_min_update(bin.first, sm, age)
+        bin.first = first_result.0
+        let contrast = first_result.1
+        let cond = [
+            contrast[0] < 3.0f32,
+            contrast[1] < 3.0f32,
+            contrast[2] < 3.0f32,
+            contrast[3] < 3.0f32,
+        ]
+        let p1 = spc_four(padded.view_of(), k + 1u64)
+        let lane: u64 = 0
+        while lane < 4u64 {
+            if cond[lane] {
+                quiet[k + 1u64 + lane] = p1[lane]
+                counts[k + 1u64 + lane] = 1.0f32
+            } else {
+                quiet[k + 1u64 + lane] = 0.0f32
+                counts[k + 1u64 + lane] = 0.0f32
+            }
+            lane += 1u64
+        }
+        s.bins[gi] = bin
+        gi += 1u64
+    }
+    quiet[spc_BINS + 1u64] = 0.0f32
+    counts[spc_BINS + 1u64] = 0.0f32
+    let gains_arr = Vec.filled<f32>(4u64 * spc_GROUPS, 0.0f32)
+    let gj: u64 = 0
+    while gj < spc_GROUPS {
+        let k = 4u64 * gj
+        let qsum = spc_add(
+            spc_add(
+                spc_four(quiet.view_of(), k),
+                spc_four(quiet.view_of(), k + 1u64),
+            ),
+            spc_four(quiet.view_of(), k + 2u64),
+        )
+        let csum = spc_add(
+            spc_add(
+                spc_four(counts.view_of(), k),
+                spc_four(counts.view_of(), k + 1u64),
+            ),
+            spc_four(counts.view_of(), k + 2u64),
+        )
+        let sm = spc_smooth_padded(padded.view_of(), k)
+        let background: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let lane: u64 = 0u64
+        while lane < 4u64 {
+            if csum[lane] > 0.0f32 {
+                background[lane] = qsum[lane] / std.f32.max(csum[lane], 1.0f32)
+            } else {
+                background[lane] = sm[lane]
+            }
+            lane += 1u64
+        }
+        let p1 = spc_four(padded.view_of(), k + 1u64)
+        let bin = s.bins[gj]
+        let gain_result = spc_bin_gain(bin, p1, background, age, floor)
+        bin = gain_result.0
+        let gain = gain_result.1
+        s.bins[gj] = bin
+        let gl: u64 = 0
+        while gl < 4u64 {
+            gains_arr[k + gl] = gain[gl]
+            gl += 1u64
+        }
+        gj += 1u64
+    }
+    let out = Vec.with_capacity<f32>(spc_BINS)
+    let oi: u64 = 0
+    while oi < spc_BINS {
+        out.push(gains_arr[oi])
+        oi += 1u64
+    }
+    out
+}
+
+pub fn Spectral.to_json(s: Spectral) -> std.json.Value {
+    let bins_vals = Vec.with_capacity<std.json.Value>(s.bins.len())
+    let i: u64 = 0
+    while i < s.bins.len() {
+        bins_vals.push(spc_bin_json(s.bins[i]))
+        i += 1u64
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+    pairs.push(("input", spc_pairs2_json(s.input)))
+    pairs.push(("sum", spc_pairs2_json(s.sum)))
+    pairs.push(("pending", spc_pairs2_json(s.pending)))
+    pairs.push(("bins", ba_edit.j_arr(move bins_vals)))
+    pairs.push(("hops", ba_edit.j_u64(s.hops)))
+    pairs.push(("active", ba_edit.j_u64(s.active)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Spectral.from_json(v: std.json.Value) -> Spectral fails { ba_edit.Error } {
+    let input = spc_as_pairs2(ba_edit.j_req(v, "input")?)?
+    let sum = spc_as_pairs2(ba_edit.j_req(v, "sum")?)?
+    let pending = spc_as_pairs2(ba_edit.j_req(v, "pending")?)?
+    let bins_v = ba_edit.j_req(v, "bins")?
+    let bins_arr = ba_edit.j_as_arr(bins_v)?
+    let bins = Vec.with_capacity<Bin>(bins_arr.len())
+    let i: u64 = 0
+    while i < bins_arr.len() {
+        bins.push(spc_bin_from_json(bins_arr[i])?)
+        i += 1u64
+    }
+    let hops = ba_edit.j_req_u64(v, "hops")?
+    let active: u64 = if ba_edit.j_has(v, "active") {
+        ba_edit.j_req_u64(v, "active")?
+    } else {
+        0u64
+    }
+    Spectral {
+        input: input,
+        sum: sum,
+        pending: pending,
+        bins: bins,
+        hops: hops,
+        active: active,
+    }
+}
+
+priv fn spc_pairs2_json(list: Vec<[u32; 2]>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(list.len())
+    let i: u64 = 0
+    while i < list.len() {
+        items.push(ba_edit.j_u32_pair(list[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn spc_as_pairs2(v: std.json.Value) -> Vec<[u32; 2]> fails { ba_edit.Error } {
+    let items = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<[u32; 2]>(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(ba_edit.j_as_u32_pair(items[i])?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn spc_u32_4_json(a: [u32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(ba_edit.j_u32(a[0]))
+    items.push(ba_edit.j_u32(a[1]))
+    items.push(ba_edit.j_u32(a[2]))
+    items.push(ba_edit.j_u32(a[3]))
+    ba_edit.j_arr(move items)
+}
+
+priv fn spc_as_u32_4(v: std.json.Value) -> [u32; 4] fails { ba_edit.Error } {
+    let items = ba_edit.j_as_arr(v)?
+    if items.len() != 4u64 {
+        fail ba_edit.err("expected array of 4 u32")
+    }
+    [
+        ba_edit.j_as_u32(items[0])?,
+        ba_edit.j_as_u32(items[1])?,
+        ba_edit.j_as_u32(items[2])?,
+        ba_edit.j_as_u32(items[3])?,
+    ]
+}
+
+priv fn spc_min_json(m: Minimum) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("smoothed", spc_u32_4_json(m.smoothed)))
+    pairs.push(("current", spc_u32_4_json(m.current)))
+    pairs.push(("previous", spc_u32_4_json(m.previous)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn spc_min_from_json(v: std.json.Value) -> Minimum fails { ba_edit.Error } {
+    Minimum {
+        smoothed: spc_as_u32_4(ba_edit.j_req(v, "smoothed")?)?,
+        current: spc_as_u32_4(ba_edit.j_req(v, "current")?)?,
+        previous: spc_as_u32_4(ba_edit.j_req(v, "previous")?)?,
+    }
+}
+
+priv fn spc_bin_json(b: Bin) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("first", spc_min_json(b.first)))
+    pairs.push(("second", spc_min_json(b.second)))
+    pairs.push(("noise", spc_u32_4_json(b.noise)))
+    pairs.push(("prior", spc_u32_4_json(b.prior)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn spc_bin_from_json(v: std.json.Value) -> Bin fails { ba_edit.Error } {
+    Bin {
+        first: spc_min_from_json(ba_edit.j_req(v, "first")?)?,
+        second: spc_min_from_json(ba_edit.j_req(v, "second")?)?,
+        noise: spc_as_u32_4(ba_edit.j_req(v, "noise")?)?,
+        prior: spc_as_u32_4(ba_edit.j_req(v, "prior")?)?,
+    }
+}

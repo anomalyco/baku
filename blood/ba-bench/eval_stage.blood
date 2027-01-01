@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Self-contained Stage HTML proof sheet generator (proof/index.html).
+//
+// Copies rendered PNG artifacts into <out>/media/<model_slug>/<task_id>/t<N>/
+// and emits a clean dark-mode HTML comparison page with <script src="/_stage.js"></script>
+// and persistent data-stage-field voting/rubric/comment controls so humans
+// and judge agents can review models side-by-side and read responses via
+// stage state <slug>.
+
+priv fn stg_esc(s: str) -> str {
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+priv fn stg_vec_has_str(xs: [str], s: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn stg_ends_with_png_ci(s: str) -> bool {
+    if s.len() < 4u64 {
+        return false
+    }
+    let n = s.len()
+    if s.byte(n - 4u64) != 46u8 {
+        return false
+    }
+    let b1 = s.byte(n - 3u64) | 32u8
+    let b2 = s.byte(n - 2u64) | 32u8
+    let b3 = s.byte(n - 1u64) | 32u8
+    b1 == 112u8 && b2 == 110u8 && b3 == 103u8
+}
+
+priv fn stg_out_has_label(out: [(str, str)], fname: str) -> bool {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].0 == fname {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn stg_copy_trial_pngs(tr: TaskResult, run_dir: str, stage_dir: str, mslug: str, mut copied: u64) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let candidates = Vec.new<str>()
+    for rel in tr.rendered_pngs {
+        let p = rel.clone()
+        let full = if path_is_abs(p) { p } else { path_join(run_dir, p) }
+        if fs_is_file(full) && !stg_vec_has_str(candidates.view_of(), full) {
+            candidates.push(full)
+        }
+    }
+    for art in tr.artifacts {
+        if stg_ends_with_png_ci(art) {
+            let p = art.clone()
+            let full = if path_is_abs(p) { p } else { path_join(run_dir, p) }
+            if fs_is_file(full) && !stg_vec_has_str(candidates.view_of(), full) {
+                candidates.push(full)
+            }
+        }
+    }
+    let rel_dir = "media/${mslug}/${slugify(tr.id)}/t${tr.trial}"
+    let dst_dir = path_join(stage_dir, rel_dir)
+    let out = Vec.new<(str, str)>()
+    let idx: u64 = 0u64
+    for src in candidates {
+        let fname = match path_file_name(src) {
+            .Some(n) => n,
+            .None => "render.png",
+        }
+        let safe_name = if stg_out_has_label(out.view_of(), fname) {
+            "${idx}_${fname}"
+        } else {
+            fname.clone()
+        }
+        let _ = try {
+            fs_mkdir_all(dst_dir)?
+            true
+        } catch {
+            BenchError { .. } => false
+        }
+        let dst = path_join(dst_dir, safe_name)
+        let ok = try {
+            fs_copy(src, dst)?
+            true
+        } catch {
+            BenchError { .. } => false
+        }
+        if ok {
+            copied = copied + 1u64
+            out.push((safe_name.clone(), "${rel_dir}/${safe_name}"))
+        }
+        idx = idx + 1u64
+    }
+    out
+}
+
+priv fn stg_css() -> str {
+    r##"
+:root {
+  --bg: #0e1116; --panel: #151a22; --card: #1b222c; --border: #2a3444;
+  --fg: #e6edf3; --muted: #9aa7b8; --pass: #2ea043; --fail: #da3633; --warn: #d29922;
+  --accent: #58a6ff;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 20px; background: var(--bg); color: var(--fg);
+  font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #c9d1d9; }
+.top { margin-bottom: 18px; }
+.top h1 { margin: 0 0 6px; font-size: 22px; }
+.top h1 span { color: var(--accent); font-weight: 500; }
+.meta { margin: 0; color: var(--muted); }
+.panel {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 16px; margin-bottom: 18px;
+}
+.panel h2 { margin: 0 0 10px; font-size: 16px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 7px 9px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; }
+.controls { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
+.controls label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
+.controls label.grow { flex: 1; min-width: 260px; }
+select, input[type="text"], textarea {
+  background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 13px;
+}
+.task-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.rubric { margin: 6px 0 12px; padding-left: 18px; color: var(--muted); font-size: 13px; }
+.rubric li { margin: 2px 0; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+.card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px; display: flex; flex-direction: column; gap: 8px;
+}
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.badge { padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; }
+.badge.pass { background: var(--pass); }
+.badge.fail { background: var(--fail); }
+.badge.timeout { background: var(--warn); color: #111; }
+.imgs { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px; }
+figure { margin: 0; background: #090b0f; border-radius: 6px; overflow: hidden; border: 1px solid #222a36; }
+figure img { display: block; width: 100%; height: auto; image-rendering: auto; }
+figcaption { padding: 3px 6px; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.no-img { padding: 24px; text-align: center; color: var(--muted); background: #090b0f; border-radius: 6px; font-size: 12px; }
+.stats { margin: 0; font-size: 12px; color: var(--muted); }
+.fails, .friction { margin: 0; padding-left: 16px; font-size: 12px; }
+.fails { color: #ff7b72; }
+.friction { color: #e3b341; }
+details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.vote { display: flex; gap: 6px; margin-top: auto; }
+.vote input[type="text"] { flex: 1; min-width: 0; }
+"##
+}
+
+// Write index.html and copy rendered PNGs into stage_dir.
+// Returns the path to the generated index.html and count of copied PNGs.
+pub fn write_stage_proof(card: Scorecard, run_dir: str, stage_dir: str) -> (str, u64) needs { std.sys.Fs } fails { BenchError } {
+    try {
+        fs_mkdir_all(stage_dir)?
+    } catch {
+        BenchError { message, .. } => fail berr("create stage dir ${stage_dir}: ${message}")
+    }
+    let media_root = path_join(stage_dir, "media")
+    let _ = try {
+        fs_mkdir_all(media_root)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+
+    let copied_pngs: u64 = 0u64
+    let html = ""
+
+    html.push("<!doctype html>\n")
+    html.push("<html lang=\"en\">\n")
+    html.push("<head>\n")
+    html.push("<meta charset=\"utf-8\">\n")
+    html.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    html.push("<title>Baku Agent Eval Proof — ${stg_esc(card.label)}</title>\n")
+    html.push("<script src=\"/_stage.js\"></script>\n")
+    html.push("<style>${stg_css()}</style>\n")
+    html.push("</head>\n")
+    html.push("<body>\n")
+    html.push("<header class=\"top\">\n")
+    html.push("<h1>Baku Agent Eval Proof Sheet <span>${stg_esc(card.label)}</span></h1>\n")
+    html.push("<p class=\"meta\">Schema <code>${stg_esc(card.schema)}</code> &middot; Mode <code>${stg_esc(card.mode)}</code> &middot; Device <code>${stg_esc(card.device)}</code> &middot; <code>${stg_esc(card.ba_version.trim())}</code> &middot; <strong>${card.summary.passed}/${card.summary.total} PASS</strong> &middot; Wall ${fmt_f64(card.summary.total_wall_ms.to_f64() / 1000.0f64, 2u8)}s &middot; Total $$${fmt_f64(card.summary.total_usd, 4u8)} &middot; Leaks ${card.summary.total_leaked_daemons}/${card.summary.total_leaked_workers}/${card.summary.total_leaked_sockets}</p>\n")
+    html.push("</header>\n")
+
+    // Leaderboard
+    if card.leaderboard.len() > 0u64 {
+        html.push("<section class=\"panel\"><h2>Model Leaderboard</h2>\n")
+        html.push("<div class=\"table-wrap\"><table><thead><tr>\n")
+        let headers = Vec.new<str>()
+        headers.push("Model")
+        headers.push("Passed")
+        headers.push("Pass@1")
+        headers.push("Pass@k")
+        headers.push("Pass^k")
+        headers.push("1st-Try Compile")
+        headers.push("Pre-Render QA")
+        headers.push("Wasted Render")
+        headers.push("Mean Turns")
+        headers.push("Mean Tools")
+        headers.push("Mean Wall")
+        headers.push("Mean USD")
+        headers.push("Leaks (D/W)")
+        for h in headers {
+            html.push("<th>${h}</th>")
+        }
+        html.push("</tr></thead><tbody>\n")
+        for m in card.leaderboard {
+            let ftc = "-"
+            if m.first_try_compile_pct is .Some(p) {
+                ftc = "${fmt_f64(p, 0u8)}%"
+            }
+            html.push("<tr><td><strong>${stg_esc(m.label)}</strong><br><small><code>${stg_esc(m.model)}</code></small></td><td>${m.trials_passed}/${m.trials_total}</td><td>${fmt_f64(m.pass_at_1 * 100.0f64, 1u8)}%</td><td>${fmt_f64(m.pass_at_k * 100.0f64, 1u8)}% (k=${m.k})</td><td>${fmt_f64(m.pass_pow_k * 100.0f64, 1u8)}%</td><td>${ftc}</td><td>${fmt_f64(m.pre_render_qa_pct, 0u8)}%</td><td>${fmt_f64(m.mean_wasted_render_ratio * 100.0f64, 0u8)}%</td><td>${fmt_f64(m.mean_turns, 1u8)}</td><td>${fmt_f64(m.mean_tool_calls, 1u8)}</td><td>${fmt_f64(m.mean_wall_s, 2u8)}s</td><td>$$${fmt_f64(m.mean_usd, 4u8)}</td><td>${m.daemon_leaks}/${m.worker_leaks}</td></tr>\n")
+        }
+        html.push("</tbody></table></div></section>\n")
+    }
+
+    // Overall review box
+    html.push("<section class=\"panel\"><h2>Overall Human / Judge Sign-Off</h2>\n")
+    html.push("<div class=\"controls\"><label>Run Decision <select data-stage-field=\"overall.decision\"><option value=\"\">-- select --</option><option value=\"approve\">Approve</option><option value=\"needs-docs-fix\">Needs SKILL.md / ba guide fix</option><option value=\"needs-engine-fix\">Needs engine / CLI fix</option><option value=\"needs-eval-fix\">Needs eval fix</option></select></label><label class=\"grow\">Action Items / Notes <textarea rows=\"2\" data-stage-field=\"overall.notes\" placeholder=\"Top errors, visual defects, and concrete follow-ups...\"></textarea></label></div></section>\n")
+
+    // Side-by-side per-task comparison
+    let task_ids = card.ordered_task_ids()
+    let models = card.ordered_models()
+    for tid in task_ids {
+        let title = tid.clone()
+        let first_rubric = Vec.new<VisualRubricItem>()
+        let have_first = false
+        for t in card.tasks {
+            if t.id == tid && !have_first {
+                title = t.title.clone()
+                for item in t.visual_rubric {
+                    first_rubric.push(item.clone())
+                }
+                have_first = true
+            }
+        }
+        html.push("<section class=\"panel task\" id=\"task-${stg_esc(tid)}\">\n")
+        html.push("<div class=\"task-head\"><h2><code>${stg_esc(tid)}</code> &mdash; ${stg_esc(title)}</h2>\n")
+        if models.len() > 1u64 {
+            html.push("<label>Best Visual <select data-stage-field=\"winner.${stg_esc(tid)}\"><option value=\"\">-- pick --</option>")
+            for m in models {
+                html.push("<option value=\"${stg_esc(m.0)}\">${stg_esc(m.1)}</option>")
+            }
+            html.push("<option value=\"tie\">Tie</option><option value=\"none\">None acceptable</option></select></label>")
+        }
+        html.push("</div>\n")
+
+        // Rubric checklist (from first trial of this task)
+        if first_rubric.len() > 0u64 {
+            html.push("<ul class=\"rubric\">\n")
+            let ri: u64 = 0u64
+            for item in first_rubric {
+                html.push("<li><label><input type=\"checkbox\" data-stage-field=\"rubric.${stg_esc(tid)}.${ri}\"> ${stg_esc(item.criterion)}</label></li>\n")
+                ri = ri + 1u64
+            }
+            html.push("</ul>\n")
+        }
+
+        html.push("<div class=\"grid\">\n")
+        for m in models {
+            let mid = m.0.clone()
+            let mlabel = m.1.clone()
+            let mslug = slugify(mid)
+            let has_any = false
+            for t in card.tasks {
+                if t.id == tid && t.model == mid {
+                    has_any = true
+                }
+            }
+            if !has_any {
+                continue
+            }
+            for tr in card.tasks {
+                if !(tr.id == tid && tr.model == mid) {
+                    continue
+                }
+                let badge_cls = if tr.passed {
+                    "pass"
+                } else if tr.timed_out {
+                    "timeout"
+                } else {
+                    "fail"
+                }
+                let badge_txt = if tr.passed {
+                    "PASS"
+                } else if tr.timed_out {
+                    "TIMEOUT"
+                } else {
+                    "FAIL"
+                }
+                let ok_cnt: u64 = 0u64
+                for o in tr.oracles {
+                    if o.passed {
+                        ok_cnt = ok_cnt + 1u64
+                    }
+                }
+                html.push("<article class=\"card\">\n")
+                html.push("<div class=\"card-head\"><div><strong>${stg_esc(mlabel)}</strong> <small>t${tr.trial}</small></div><span class=\"badge ${badge_cls}\">${badge_txt} ${ok_cnt}/${tr.oracles.len()}</span></div>\n")
+
+                let rel_imgs = stg_copy_trial_pngs(tr, run_dir, stage_dir, mslug, mut copied_pngs)
+                if rel_imgs.len() == 0u64 {
+                    html.push("<div class=\"no-img\">No PNG rendered</div>\n")
+                } else {
+                    html.push("<div class=\"imgs\">\n")
+                    for pair in rel_imgs {
+                        let label = pair.0.clone()
+                        let rel = pair.1.clone()
+                        html.push("<figure><a href=\"${stg_esc(rel)}\" target=\"_blank\"><img src=\"${stg_esc(rel)}\" alt=\"${stg_esc(label)}\" loading=\"lazy\"></a><figcaption>${stg_esc(label)}</figcaption></figure>\n")
+                    }
+                    html.push("</div>\n")
+                }
+
+                let tel_s = ""
+                if tr.telemetry is .Some(tel) {
+                    tel_s = "${tel.turns} turns &middot; ${tel.tool_calls} tools &middot; $$${fmt_f64(tel.usd_cost, 4u8)}"
+                } else {
+                    tel_s = "${tr.ba_runs} ba_runs"
+                }
+                let qa = if tr.efficiency.pre_render_qa { "yes" } else { "no" }
+                html.push("<p class=\"stats\">${fmt_f64(tr.wall_ms.to_f64() / 1000.0f64, 2u8)}s &middot; ${tel_s} &middot; compile errs: ${tr.compile_errors} &middot; QA: ${qa} &middot; friction: ${tr.friction.len()}</p>\n")
+
+                let failing = tr.failing_oracles()
+                if failing.len() > 0u64 {
+                    html.push("<ul class=\"fails\">\n")
+                    for o in failing {
+                        html.push("<li><code>${stg_esc(o.name)}</code>: ${stg_esc(o.detail)}</li>\n")
+                    }
+                    html.push("</ul>\n")
+                }
+
+                if tr.friction.len() > 0u64 {
+                    html.push("<details><summary>Friction (${tr.friction.len()})</summary><ul class=\"friction\">\n")
+                    for f in tr.friction {
+                        let code_part = ""
+                        if f.error_code is .Some(c) {
+                            code_part = " [${stg_esc(c)}]"
+                        }
+                        html.push("<li><strong>t${f.turn} ${stg_esc(f.kind)}</strong>${code_part}: ${stg_esc(f.message)}</li>\n")
+                    }
+                    html.push("</ul></details>\n")
+                }
+
+                let field_key = "${tid}.${mslug}.t${tr.trial}"
+                html.push("<div class=\"vote\"><select data-stage-field=\"verdict.${stg_esc(field_key)}\"><option value=\"\">Visual verdict...</option><option value=\"great\">Great</option><option value=\"ok\">Acceptable</option><option value=\"flawed\">Visually flawed</option><option value=\"broken\">Broken</option></select><input type=\"text\" data-stage-field=\"note.${stg_esc(field_key)}\" placeholder=\"Comment / root cause...\"></div>\n")
+                html.push("</article>\n")
+            }
+        }
+        html.push("</div></section>\n")
+    }
+
+    html.push("</body></html>\n")
+
+    let index_path = path_join(stage_dir, "index.html")
+    try {
+        fs_write_text(index_path, html)?
+    } catch {
+        BenchError { message, .. } => fail berr("write ${index_path}: ${message}")
+    }
+    (index_path, copied_pngs)
+}

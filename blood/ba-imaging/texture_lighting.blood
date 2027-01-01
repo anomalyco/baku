@@ -1,0 +1,699 @@
+namespace ba_imaging.texture
+
+// Illumination separation (IRLS quadratic log-luma delighting with specular
+// suppression) and high-pass normal/height/roughness/cavity detail maps.
+// Port of crates/ba-imaging/src/texture/lighting.rs.
+
+@derive(Copy, Show)
+pub struct Lighting {
+    pub strength: f32
+    pub specular_suppress: f32
+}
+
+pub fn Lighting.default() -> Lighting {
+    Lighting { strength: 0.85f32, specular_suppress: 0.6f32 }
+}
+
+priv const TL_LUMA_R: f32 = 0.2126f32
+priv const TL_LUMA_G: f32 = 0.7152f32
+priv const TL_LUMA_B: f32 = 0.0722f32
+priv const TL_BLACK: f32 = 0.0006f32
+
+priv fn tl_log_luma(v: f32) -> f32 {
+    std.f32.ln(v + TL_BLACK) + 1.6f32
+}
+
+// ---- sRGB <-> linear transfer tables (IEC 61966-2-1, 12-bit split bounds) ----
+
+priv struct TlColorTables {
+    values: [f32; 256]
+    split: [f32; 256]
+    lower: [u8; 4097]
+}
+
+priv fn tl_linear(v: f64) -> f32 {
+    if v <= 0.04045f64 {
+        (v / 12.92f64).to_f32()
+    } else {
+        std.f64.pow((v + 0.055f64) / 1.055f64, 2.4f64).to_f32()
+    }
+}
+
+priv fn tl_color_tables() -> TlColorTables {
+    let values: [f32; 256] = [0.0f32; 256]
+    let split: [f32; 256] = [0.0f32; 256]
+    let lower: [u8; 4097] = [0u8; 4097]
+    let i: u64 = 0
+    while i < 256u64 {
+        let fi = i.to_f64()
+        values[i] = tl_linear(fi / 255.0f64)
+        split[i] = tl_linear((fi + 0.5f64) / 255.0f64)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 4097u64 {
+        let thresh = j.to_f32() / 4096.0f32
+        let cnt: u64 = 0
+        while cnt < 256u64 && split[cnt] <= thresh {
+            cnt += 1
+        }
+        lower[j] = cnt.to_u8()
+        j += 1
+    }
+    TlColorTables { values: values, split: split, lower: lower }
+}
+
+priv fn tl_rgb(t: TlColorTables, r: u8, g: u8, b: u8) -> [f32; 3] {
+    [t.values[r.to_u64()], t.values[g.to_u64()], t.values[b.to_u64()]]
+}
+
+priv fn tl_premul(t: TlColorTables, px: [u8; 4]) -> [f32; 4] {
+    let a = px[3].to_f32() / 255.0f32
+    [
+        t.values[px[0].to_u64()] * a,
+        t.values[px[1].to_u64()] * a,
+        t.values[px[2].to_u64()] * a,
+        a
+    ]
+}
+
+priv fn tl_encode_one(t: TlColorTables, x: f32) -> u8 {
+    let v = std.f32.clamp(x, 0.0f32, 1.0f32)
+    let code = t.lower[(v * 4096.0f32).to_u64()].to_u32()
+    let out = if v >= t.split[code.to_u64()] { code + 1u32 } else { code }
+    out.to_u8()
+}
+
+priv fn tl_encode(t: TlColorTables, c: [f32; 3]) -> [u8; 3] {
+    [tl_encode_one(t, c[0]), tl_encode_one(t, c[1]), tl_encode_one(t, c[2])]
+}
+
+// ---- Total f64 ordering (f64::total_cmp equivalent) ----
+
+priv fn tl_total_lt(a: f64, b: f64) -> bool {
+    let ai0 = a.to_bits().to_i64()
+    let bi0 = b.to_bits().to_i64()
+    let ai = ai0 ^ ((ai0 >> 63).to_u64() >> 1).to_i64()
+    let bi = bi0 ^ ((bi0 >> 63).to_u64() >> 1).to_i64()
+    ai < bi
+}
+
+// ---- IRLS quadratic fit helpers ----
+
+priv fn tl_solve_6x6(a: [[f64; 6]; 6], b: [f64; 6]) -> Option<[f64; 6]> {
+    let aa: [[f64; 6]; 6] = [[0.0f64; 6]; 6]
+    let bb: [f64; 6] = [0.0f64; 6]
+    let r: u64 = 0
+    while r < 6u64 {
+        let c: u64 = 0
+        while c < 6u64 {
+            aa[r][c] = a[r][c]
+            c += 1
+        }
+        bb[r] = b[r]
+        r += 1
+    }
+    let col: u64 = 0
+    while col < 6u64 {
+        let pivot: u64 = col
+        let best: f64 = std.f64.abs(aa[col][col])
+        let row: u64 = col + 1u64
+        while row < 6u64 {
+            let av = std.f64.abs(aa[row][col])
+            if av > best {
+                best = av
+                pivot = row
+            }
+            row += 1
+        }
+        if best < 1e-12f64 {
+            return Option.None
+        }
+        if pivot != col {
+            let tmp_row: [f64; 6] = [0.0f64; 6]
+            let k: u64 = 0
+            while k < 6u64 {
+                tmp_row[k] = aa[col][k]
+                k += 1
+            }
+            let k2: u64 = 0
+            while k2 < 6u64 {
+                aa[col][k2] = aa[pivot][k2]
+                k2 += 1
+            }
+            let k3: u64 = 0
+            while k3 < 6u64 {
+                aa[pivot][k3] = tmp_row[k3]
+                k3 += 1
+            }
+            let tb = bb[col]
+            bb[col] = bb[pivot]
+            bb[pivot] = tb
+        }
+        let inv = 1.0f64 / aa[col][col]
+        let rw: u64 = col + 1u64
+        while rw < 6u64 {
+            let f = aa[rw][col] * inv
+            if f != 0.0f64 {
+                let prow: [f64; 6] = [0.0f64; 6]
+                let k4: u64 = 0
+                while k4 < 6u64 {
+                    prow[k4] = aa[col][k4]
+                    k4 += 1
+                }
+                let bcol = bb[col]
+                let c5: u64 = col
+                while c5 < 6u64 {
+                    aa[rw][c5] = aa[rw][c5] - f * prow[c5]
+                    c5 += 1
+                }
+                bb[rw] = bb[rw] - f * bcol
+            }
+            rw += 1
+        }
+        col += 1
+    }
+    let x: [f64; 6] = [0.0f64; 6]
+    let back: u64 = 6u64
+    while back > 0u64 {
+        back -= 1
+        let s = bb[back]
+        let k: u64 = back + 1u64
+        while k < 6u64 {
+            s = s - aa[back][k] * x[k]
+            k += 1
+        }
+        x[back] = s / aa[back][back]
+    }
+    Option.Some(x)
+}
+
+priv fn tl_quad_basis(u: f64, v: f64) -> [f64; 6] {
+    [1.0f64, u, v, u * u, u * v, v * v]
+}
+
+priv fn tl_eval_quad(c: [f64; 6], u: f64, v: f64) -> f64 {
+    c[0] + c[1] * u + c[2] * v + c[3] * u * u + c[4] * u * v + c[5] * v * v
+}
+
+@derive(Copy)
+priv struct TlSW {
+    s: f32
+    w: f32
+}
+
+@derive(Copy)
+priv struct TlCell {
+    l: f32
+    a: f32
+}
+
+// Separable box blur over a weighted scalar field (sum, weight).
+priv fn tl_box_blur_2d(src: [TlSW], cols: u64, rows: u64, rx: u64, ry: u64) -> Vec<TlSW> {
+    let tmp = Vec.filled<TlSW>(cols * rows, TlSW { s: 0.0f32, w: 0.0f32 })
+    let y: u64 = 0
+    while y < rows {
+        let psum = Vec.with_capacity<f32>(cols + 1u64)
+        let pw = Vec.with_capacity<f32>(cols + 1u64)
+        psum.push(0.0f32)
+        pw.push(0.0f32)
+        let acc_s: f32 = 0.0f32
+        let acc_w: f32 = 0.0f32
+        let k: u64 = 0
+        while k < cols {
+            let v = src[y * cols + k]
+            acc_s = acc_s + v.s
+            acc_w = acc_w + v.w
+            psum.push(acc_s)
+            pw.push(acc_w)
+            k += 1
+        }
+        let x: u64 = 0
+        while x < cols {
+            let l = if x > rx { x - rx } else { 0u64 }
+            let r = if x + rx + 1u64 < cols { x + rx + 1u64 } else { cols }
+            tmp[y * cols + x] = TlSW { s: psum[r] - psum[l], w: pw[r] - pw[l] }
+            x += 1
+        }
+        y += 1
+    }
+    let dst = Vec.filled<TlSW>(cols * rows, TlSW { s: 0.0f32, w: 0.0f32 })
+    let x: u64 = 0
+    while x < cols {
+        let psum = Vec.with_capacity<f32>(rows + 1u64)
+        let pw = Vec.with_capacity<f32>(rows + 1u64)
+        psum.push(0.0f32)
+        pw.push(0.0f32)
+        let acc_s: f32 = 0.0f32
+        let acc_w: f32 = 0.0f32
+        let k: u64 = 0
+        while k < rows {
+            let v = tmp[k * cols + x]
+            acc_s = acc_s + v.s
+            acc_w = acc_w + v.w
+            psum.push(acc_s)
+            pw.push(acc_w)
+            k += 1
+        }
+        let y: u64 = 0
+        while y < rows {
+            let t = if y > ry { y - ry } else { 0u64 }
+            let b = if y + ry + 1u64 < rows { y + ry + 1u64 } else { rows }
+            dst[y * cols + x] = TlSW { s: psum[b] - psum[t], w: pw[b] - pw[t] }
+            y += 1
+        }
+        x += 1
+    }
+    dst
+}
+
+priv fn tl_axis(x: u64, step: u64, n: u64) -> (u64, u64, f32) {
+    let p = ((x.to_f32() + 0.5f32) / step.to_f32() - 0.5f32)
+    let lim = (n - 1u64).to_f32()
+    let pc = if p < 0.0f32 { 0.0f32 } else if p > lim { lim } else { p }
+    let a = pc.to_u64()
+    let a1 = if a + 1u64 < n - 1u64 { a + 1u64 } else { n - 1u64 }
+    (a, a1, pc - a.to_f32())
+}
+
+// Estimate a smooth, halo-free macro illumination field via robust IRLS 2D
+// quadratic regression plus a very-low-frequency residual pass, then flatten
+// shading while strictly preserving chromaticity.
+pub fn delight(mut img: ba_imaging.RgbaImage, opts: Lighting) {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    if w == 0u64 || h == 0u64 {
+        return
+    }
+    let step_x = if w / 64u64 > 1u64 { w / 64u64 } else { 1u64 }
+    let step_y = if h / 64u64 > 1u64 { h / 64u64 } else { 1u64 }
+    let cols = w / step_x + if w % step_x != 0u64 { 1u64 } else { 0u64 }
+    let rows = h / step_y + if h % step_y != 0u64 { 1u64 } else { 0u64 }
+    let cells = Vec.filled<TlCell>(cols * rows, TlCell { l: 0.0f32, a: 0.0f32 })
+    let tbl = tl_color_tables()
+    let total_alpha: f32 = 0.0f32
+    let j: u64 = 0
+    while j < rows {
+        let y0 = j * step_y
+        let y1 = if y0 + step_y < h { y0 + step_y } else { h }
+        let row_alpha: f32 = 0.0f32
+        let i: u64 = 0
+        while i < cols {
+            let x0 = i * step_x
+            let x1 = if x0 + step_x < w { x0 + step_x } else { w }
+            let cr: f32 = 0.0f32
+            let cg: f32 = 0.0f32
+            let cb: f32 = 0.0f32
+            let cw: f32 = 0.0f32
+            let y: u64 = y0
+            while y < y1 {
+                let x: u64 = x0
+                while x < x1 {
+                    let base = (y * w + x) * 4u64
+                    let px = [
+                        img.data[base],
+                        img.data[base + 1u64],
+                        img.data[base + 2u64],
+                        img.data[base + 3u64]
+                    ]
+                    let pm = tl_premul(tbl, px)
+                    cr = cr + pm[0]
+                    cg = cg + pm[1]
+                    cb = cb + pm[2]
+                    cw = cw + pm[3]
+                    x += 1
+                }
+                y += 1
+            }
+            let area = ((x1 - x0) * (y1 - y0)).to_f32()
+            if cw > 0.0f32 {
+                let l = ((cr * TL_LUMA_R + cg * TL_LUMA_G) + cb * TL_LUMA_B) / cw
+                cells[j * cols + i] = TlCell { l: tl_log_luma(l), a: cw / area }
+                row_alpha = row_alpha + cw
+            }
+            i += 1
+        }
+        total_alpha = total_alpha + row_alpha
+        j += 1
+    }
+    if total_alpha == 0.0f32 {
+        return
+    }
+
+    let u_cell = Vec.with_capacity<f64>(cols)
+    let i: u64 = 0
+    while i < cols {
+        let x0 = i * step_x
+        let x1 = if x0 + step_x < w { x0 + step_x } else { w }
+        let cx = 0.5f64 * (x0 + x1).to_f64()
+        u_cell.push(2.0f64 * (cx / w.to_f64()) - 1.0f64)
+        i += 1
+    }
+    let v_cell = Vec.with_capacity<f64>(rows)
+    let j2: u64 = 0
+    while j2 < rows {
+        let y0 = j2 * step_y
+        let y1 = if y0 + step_y < h { y0 + step_y } else { h }
+        let cy = 0.5f64 * (y0 + y1).to_f64()
+        v_cell.push(2.0f64 * (cy / h.to_f64()) - 1.0f64)
+        j2 += 1
+    }
+
+    let robust_w = Vec.with_capacity<f64>(cols * rows)
+    let idx0: u64 = 0
+    while idx0 < cols * rows {
+        robust_w.push(cells[idx0].a.to_f64())
+        idx0 += 1
+    }
+    let coeffs: [f64; 6] = [0.0f64; 6]
+    let iter: u64 = 0
+    while iter < 3u64 {
+        let ata: [[f64; 6]; 6] = [[0.0f64; 6]; 6]
+        let atb: [f64; 6] = [0.0f64; 6]
+        let jj: u64 = 0
+        while jj < rows {
+            let vv = v_cell[jj]
+            let ii: u64 = 0
+            while ii < cols {
+                let idx = jj * cols + ii
+                let wt = robust_w[idx]
+                if wt > 0.0f64 {
+                    let uu = u_cell[ii]
+                    let b = tl_quad_basis(uu, vv)
+                    let yv = cells[idx].l.to_f64()
+                    let r: u64 = 0
+                    while r < 6u64 {
+                        atb[r] = atb[r] + wt * b[r] * yv
+                        let c: u64 = 0
+                        while c < 6u64 {
+                            ata[r][c] = ata[r][c] + wt * b[r] * b[c]
+                            c += 1
+                        }
+                        r += 1
+                    }
+                }
+                ii += 1
+            }
+            jj += 1
+        }
+        let k: u64 = 1
+        while k < 6u64 {
+            ata[k][k] = ata[k][k] + 1e-4f64
+            k += 1
+        }
+        if tl_solve_6x6(ata, atb) is .Some(solved) {
+            let s: u64 = 0
+            while s < 6u64 {
+                coeffs[s] = solved[s]
+                s += 1
+            }
+        } else {
+            let sum_y: f64 = 0.0f64
+            let sum_w: f64 = 0.0f64
+            let idx: u64 = 0
+            while idx < cols * rows {
+                sum_y = sum_y + robust_w[idx] * cells[idx].l.to_f64()
+                sum_w = sum_w + robust_w[idx]
+                idx += 1
+            }
+            coeffs[0] = if sum_w > 0.0f64 { sum_y / sum_w } else { 0.0f64 }
+            coeffs[1] = 0.0f64
+            coeffs[2] = 0.0f64
+            coeffs[3] = 0.0f64
+            coeffs[4] = 0.0f64
+            coeffs[5] = 0.0f64
+            break
+        }
+        if iter < 2u64 {
+            let abs_res = Vec.with_capacity<f64>(cols * rows)
+            let jj: u64 = 0
+            while jj < rows {
+                let vv = v_cell[jj]
+                let ii: u64 = 0
+                while ii < cols {
+                    let idx = jj * cols + ii
+                    if cells[idx].a > 0.0f32 {
+                        let r = std.f64.abs(
+                            cells[idx].l.to_f64() - tl_eval_quad(coeffs, u_cell[ii], vv)
+                        )
+                        abs_res.push(r)
+                    }
+                    ii += 1
+                }
+                jj += 1
+            }
+            if abs_res.is_empty() {
+                break
+            }
+            let mid = abs_res.len() / 2u64
+            abs_res.sort_by { a, b =>
+                if tl_total_lt(a, b) {
+                    std.Ordering.Less
+                } else if tl_total_lt(b, a) {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            }
+            let sigma0 = 1.4826f64 * abs_res[mid]
+            let sigma = if sigma0 > 0.15f64 { sigma0 } else { 0.15f64 }
+            let delta = 1.345f64 * sigma
+            let jj2: u64 = 0
+            while jj2 < rows {
+                let vv = v_cell[jj2]
+                let ii: u64 = 0
+                while ii < cols {
+                    let idx = jj2 * cols + ii
+                    let aw = cells[idx].a.to_f64()
+                    if aw <= 0.0f64 {
+                        robust_w[idx] = 0.0f64
+                    } else {
+                        let r = std.f64.abs(
+                            cells[idx].l.to_f64() - tl_eval_quad(coeffs, u_cell[ii], vv)
+                        )
+                        let huber = if r <= delta { 1.0f64 } else { delta / r }
+                        robust_w[idx] = aw * huber
+                    }
+                    ii += 1
+                }
+                jj2 += 1
+            }
+        }
+        iter += 1
+    }
+
+    let res_field = Vec.filled<TlSW>(cols * rows, TlSW { s: 0.0f32, w: 0.0f32 })
+    let jj: u64 = 0
+    while jj < rows {
+        let vv = v_cell[jj]
+        let ii: u64 = 0
+        while ii < cols {
+            let idx = jj * cols + ii
+            let wt = robust_w[idx].to_f32()
+            if wt > 0.0f32 {
+                let r = (cells[idx].l.to_f64() - tl_eval_quad(coeffs, u_cell[ii], vv)).to_f32()
+                res_field[idx] = TlSW { s: r * wt, w: wt }
+            }
+            ii += 1
+        }
+        jj += 1
+    }
+    let rx = if cols / 4u64 > 1u64 { cols / 4u64 } else { 1u64 }
+    let ry = if rows / 4u64 > 1u64 { rows / 4u64 } else { 1u64 }
+    let smooth1 = tl_box_blur_2d(res_field.view_of(), cols, rows, rx, ry)
+    let smooth2 = tl_box_blur_2d(smooth1.view_of(), cols, rows, rx, ry)
+    let illum_grid = Vec.filled<f32>(cols * rows, 0.0f32)
+    let target_sum: f64 = 0.0f64
+    let target_w: f64 = 0.0f64
+    let jt: u64 = 0
+    while jt < rows {
+        let vv = v_cell[jt]
+        let it: u64 = 0
+        while it < cols {
+            let idx = jt * cols + it
+            let base = tl_eval_quad(coeffs, u_cell[it], vv).to_f32()
+            let sw = smooth2[idx]
+            let res = if sw.w > 1e-6f32 {
+                std.f32.clamp(sw.s / sw.w, -0.75f32, 0.75f32)
+            } else {
+                0.0f32
+            }
+            let val = base + res
+            illum_grid[idx] = val
+            let aw = cells[idx].a.to_f64()
+            target_sum = target_sum + aw * val.to_f64()
+            target_w = target_w + aw
+            it += 1
+        }
+        jt += 1
+    }
+    let tw = if target_w > 1e-6f64 { target_w } else { 1e-6f64 }
+    let target = (target_sum / tw).to_f32()
+
+    let xs = Vec.with_capacity<(u64, u64, f32)>(w)
+    let xp: u64 = 0
+    while xp < w {
+        xs.push(tl_axis(xp, step_x, cols))
+        xp += 1
+    }
+
+    let py: u64 = 0
+    while py < h {
+        let ax = tl_axis(py, step_y, rows)
+        let j0 = ax.0
+        let j1 = ax.1
+        let ty = ax.2
+        let px: u64 = 0
+        while px < w {
+            let base = (py * w + px) * 4u64
+            if img.data[base + 3u64] != 0u8 {
+                let xa = xs[px]
+                let i0 = xa.0
+                let i1 = xa.1
+                let tx = xa.2
+                let r00 = illum_grid[j0 * cols + i0]
+                let r01 = illum_grid[j0 * cols + i1]
+                let r10 = illum_grid[j1 * cols + i0]
+                let r11 = illum_grid[j1 * cols + i1]
+                let top = r00 + (r01 - r00) * tx
+                let bot = r10 + (r11 - r10) * tx
+                let illumination = top + (bot - top) * ty
+                let c = tl_rgb(tbl, img.data[base], img.data[base + 1u64], img.data[base + 2u64])
+                let l = ((c[0] * TL_LUMA_R + c[1] * TL_LUMA_G) + c[2] * TL_LUMA_B)
+                let log = tl_log_luma(l)
+                let log_gain: f32 = (target - illumination) * opts.strength
+                if opts.specular_suppress > 0.0f32 && l > 0.65f32 {
+                    let excess_luma = std.f32.clamp((l - 0.65f32) / 0.35f32, 0.0f32, 1.0f32)
+                    let excess_log = std.f32.clamp(
+                        (log - illumination - 0.35f32) / 0.65f32,
+                        0.0f32,
+                        1.0f32
+                    )
+                    let yz_max = if c[1] > c[2] { c[1] } else { c[2] }
+                    let max_c = if c[0] > yz_max { c[0] } else { yz_max }
+                    let yz_min = if c[1] < c[2] { c[1] } else { c[2] }
+                    let min_c = if c[0] < yz_min { c[0] } else { yz_min }
+                    let chroma = if max_c > TL_BLACK {
+                        (max_c - min_c) / max_c
+                    } else {
+                        0.0f32
+                    }
+                    let achromatic = std.f32.clamp(1.0f32 - chroma * 0.8f32, 0.15f32, 1.0f32)
+                    let spec = ((excess_luma * excess_log) * achromatic) * opts.specular_suppress
+                    log_gain = log_gain - spec * 0.65f32
+                }
+                let gain = std.f32.exp(std.f32.clamp(log_gain, -2.5f32, 2.5f32))
+                let rgb0 = c[0] * gain
+                let rgb1 = c[1] * gain
+                let rgb2 = c[2] * gain
+                let pyz = if rgb1 > rgb2 { rgb1 } else { rgb2 }
+                let peak = if rgb0 > pyz { rgb0 } else { pyz }
+                let out = if peak > 1.0f32 {
+                    [rgb0 / peak, rgb1 / peak, rgb2 / peak]
+                } else {
+                    [rgb0, rgb1, rgb2]
+                }
+                let enc = tl_encode(tbl, out)
+                img.data[base] = enc[0]
+                img.data[base + 1u64] = enc[1]
+                img.data[base + 2u64] = enc[2]
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+pub struct Maps {
+    pub normal: Vec<u8>
+    pub height: Vec<u8>
+    pub roughness: Vec<u8>
+    pub cavity: Vec<u8>
+}
+
+priv fn tl_neighbors(i: u64, n: u64, periodic: bool) -> (u64, u64) {
+    if periodic && n > 2u64 && (i == 0u64 || i == n - 1u64) {
+        (n - 2u64, 1u64)
+    } else {
+        let prev = if i > 0u64 { i - 1u64 } else { 0u64 }
+        let next = if i + 1u64 < n { i + 1u64 } else { n - 1u64 }
+        (prev, next)
+    }
+}
+
+priv fn tl_slope(x: f32, y: f32) -> f32 {
+    let d = x - y
+    let q = d / 28.0f32
+    d / (1.0f32 + q * q)
+}
+
+// Tangent +Y points up. A local high-pass approximates micro relief; local
+// slope energy broadens the specular lobe. These are priors, not measured BRDFs.
+pub fn detail(img: ba_imaging.RgbaImage, periodic: bool) -> Maps {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let normal = Vec.filled<u8>(3u64 * w * h, 0u8)
+    let height = Vec.filled<u8>(w * h, 0u8)
+    let roughness = Vec.filled<u8>(w * h, 0u8)
+    let cavity = Vec.filled<u8>(w * h, 0u8)
+    let tbl = tl_color_tables()
+    let lum = Vec.filled<f32>(w * h, 0.0f32)
+    let i: u64 = 0
+    while i < w * h {
+        let base = i * 4u64
+        let c = tl_rgb(tbl, img.data[base], img.data[base + 1u64], img.data[base + 2u64])
+        lum[i] = ((c[0] * TL_LUMA_R + c[1] * TL_LUMA_G) + c[2] * TL_LUMA_B) * 255.0f32
+        i += 1
+    }
+    let xs = Vec.with_capacity<(u64, u64)>(w)
+    let xp: u64 = 0
+    while xp < w {
+        xs.push(tl_neighbors(xp, w, periodic))
+        xp += 1
+    }
+    let y: u64 = 0
+    while y < h {
+        let nd = tl_neighbors(y, h, periodic)
+        let u = nd.0
+        let d = nd.1
+        let x: u64 = 0
+        while x < w {
+            let lr = xs[x]
+            let l = lr.0
+            let r = lr.1
+            let center = y * w + x
+            let v = lum[center]
+            let ac = img.data[4u64 * center + 3u64]
+            let ia = y * w + l
+            let ib = y * w + r
+            let ic = u * w + x
+            let id = d * w + x
+            let a = if ac == 0u8 || img.data[4u64 * ia + 3u64] == 0u8 { v } else { lum[ia] }
+            let b = if ac == 0u8 || img.data[4u64 * ib + 3u64] == 0u8 { v } else { lum[ib] }
+            let c = if ac == 0u8 || img.data[4u64 * ic + 3u64] == 0u8 { v } else { lum[ic] }
+            let e = if ac == 0u8 || img.data[4u64 * id + 3u64] == 0u8 { v } else { lum[id] }
+            let delta = v - (a + b + c + e) * 0.25f32
+            let nx = tl_slope(a, b)
+            let ny = tl_slope(e, c)
+            let nz0 = 155.0f32
+            let dot = (nx * nx + ny * ny) + nz0 * nz0
+            let len = std.f32.sqrt(dot)
+            let recip = 1.0f32 / len
+            let nnx = nx * recip
+            let nny = ny * recip
+            let nnz = nz0 * recip
+            let nb = center * 3u64
+            normal[nb] = (nnx * 127.5f32 + 128.0f32).to_u8()
+            normal[nb + 1u64] = (nny * 127.5f32 + 128.0f32).to_u8()
+            normal[nb + 2u64] = (nnz * 127.5f32 + 128.0f32).to_u8()
+            height[center] = (128.0f32 + delta * 2.0f32).to_u8()
+            cavity[center] = (255.0f32 + delta * 2.0f32).to_u8()
+            let rough_raw = (105.0f32 + (1.0f32 - nnz) * 110.0f32) + std.f32.abs(delta) * 0.8f32
+            let rough = if rough_raw < 230.0f32 { rough_raw } else { 230.0f32 }
+            roughness[center] = rough.to_u8()
+            x += 1
+        }
+        y += 1
+    }
+    Maps { normal: normal, height: height, roughness: roughness, cavity: cavity }
+}

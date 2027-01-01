@@ -1,0 +1,3543 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.animation
+
+@derive(Copy, Eq)
+pub enum AnimationMode {
+    Actions
+    NlaTracks
+    ActiveActions
+    Scene
+}
+
+pub fn AnimationMode.parse(s: str) -> Option<AnimationMode> {
+    let u = ba_commands.jv.upper(s)
+    match u {
+        "ACTIONS" => .Some(.Actions)
+        "ACTION" => .Some(.Actions)
+        "NLA_TRACKS" => .Some(.NlaTracks)
+        "NLA" => .Some(.NlaTracks)
+        "NLATRACKS" => .Some(.NlaTracks)
+        "ACTIVE_ACTIONS" => .Some(.ActiveActions)
+        "ACTIVE" => .Some(.ActiveActions)
+        "ACTIVEACTIONS" => .Some(.ActiveActions)
+        "SCENE" => .Some(.Scene)
+        _ => .None
+    }
+}
+
+pub fn AnimationMode.as_str(m: AnimationMode) -> str {
+    match m {
+        .Actions => "ACTIONS"
+        .NlaTracks => "NLA_TRACKS"
+        .ActiveActions => "ACTIVE_ACTIONS"
+        .Scene => "SCENE"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum KeyInterp {
+    Step
+    Linear
+    Cubic
+    Bake
+}
+
+@derive(Copy, Eq)
+priv enum BoneProp {
+    Translation
+    Rotation
+    Scale
+}
+
+@derive(Copy, Eq)
+priv enum Binding {
+    Node(u64)
+    Skin(u64)
+    Morph(u64)
+}
+
+@derive(Copy)
+priv struct BindingSlot {
+    priv binding: Binding
+    priv slot: i32
+}
+
+@derive(Copy)
+priv struct TrsVal {
+    priv t: ba_commands.math.Vec3
+    priv r: ba_commands.math.Quat
+    priv s: ba_commands.math.Vec3
+}
+
+@derive(Copy)
+priv struct BoneOut {
+    priv node: u64
+    priv rest_local: ba_commands.math.Mat4
+}
+
+@derive(Copy)
+priv struct NlaMap {
+    priv start: f32
+    priv end: f32
+    priv actstart: f32
+    priv actend: f32
+    priv scale: f32
+    priv reverse: bool
+}
+
+@derive(Copy)
+priv enum Timing {
+    Action {
+        range: Option<(f32, f32)>
+        origin: f32
+        fps: f64
+    }
+    Nla {
+        map: NlaMap
+        origin: f32
+        fps: f64
+    }
+    Scene {
+        span_start: i32
+        span_end: i32
+        fps: f64
+    }
+}
+
+priv struct CurveSet {
+    priv components: Vec<Option<ba_commands.dom.FCurveData>>
+}
+
+priv struct TrsChannels {
+    priv location: CurveSet
+    priv rotation_euler: CurveSet
+    priv rotation_quaternion: CurveSet
+    priv scale: CurveSet
+}
+
+priv struct ParsedSlot {
+    priv handle: i32
+    priv name: str
+    priv bones: std.BTreeMap<str, TrsChannels>
+    priv object: TrsChannels
+    priv morphs: std.BTreeMap<str, ba_commands.dom.FCurveData>
+}
+
+priv struct ParsedAction {
+    priv name: str
+    priv slots: Vec<ParsedSlot>
+    priv min_frame: f32
+}
+
+priv struct ActionEntry {
+    priv action_id: u64
+    priv action_idx: u64
+    priv parsed: ParsedAction
+}
+
+priv struct ActionGroup {
+    priv name: str
+    priv indices: Vec<u64>
+}
+
+priv struct NodeTarget {
+    priv name: str
+    priv gltf_node: u64
+    priv obj_idx: Option<u64>
+    priv is_mesh: bool
+    priv rest_t: ba_commands.math.Vec3
+    priv rest_r: ba_commands.math.Quat
+    priv rest_s: ba_commands.math.Vec3
+    priv rest_world: ba_commands.math.Mat4
+}
+
+priv struct SkinTarget {
+    priv arm_obj_idx: u64
+    priv name: str
+    priv data_name: str
+    priv bones: std.BTreeMap<str, BoneOut>
+}
+
+priv struct MorphTarget {
+    priv gltf_node: u64
+    priv obj_idx: Option<u64>
+    priv mesh_idx: u64
+    priv mesh_name: str
+    priv obj_name: str
+    priv target_names: Vec<str>
+    priv base: Vec<f32>
+}
+
+priv struct Ctx {
+    priv to_gltf: ba_commands.math.Mat4
+    priv nodes: Vec<NodeTarget>
+    priv skins: Vec<SkinTarget>
+    priv morphs: Vec<MorphTarget>
+    priv obj_by_name: std.BTreeMap<str, u64>
+    priv rest_worlds: Vec<ba_commands.math.Mat4>
+}
+
+priv struct RawAnim {
+    priv name: str
+    priv channels: Vec<std.json.Value>
+    priv samplers: Vec<std.json.Value>
+}
+
+priv struct NlaEntry {
+    priv binding: Binding
+    priv action_idx: u64
+    priv strip: ba_commands.dom.NlaStripData
+}
+
+priv struct NlaGroup {
+    priv name: str
+    priv entries: Vec<NlaEntry>
+}
+
+priv struct TrsCurves {
+    priv lx: Vec<f32>
+    priv ly: Vec<f32>
+    priv lz: Vec<f32>
+    priv qw: Vec<f32>
+    priv qx: Vec<f32>
+    priv qy: Vec<f32>
+    priv qz: Vec<f32>
+    priv sx: Vec<f32>
+    priv sy: Vec<f32>
+    priv sz: Vec<f32>
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn is_upper_ascii(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Result<u64, ba_protocol.CommandError> {
+    match ba_commands.jv.mul_u64(a, b) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_commands.jv.err_internal("glTF animation size overflow"))
+    }
+}
+
+priv fn find_sub(s: str, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 {
+        return .Some(0u64)
+    }
+    if m > n {
+        return .None
+    }
+    let i = 0u64
+    while i + m <= n {
+        let ok = true
+        let j = 0u64
+        while j < m {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn anim_num_f64(v: std.json.Value) -> Option<f64> {
+    ba_commands.jv.parse_f64_opt(ba_commands.jv.encode(v))
+}
+
+priv fn json_u64_item(v: std.json.Value) -> Option<u64> {
+    ba_commands.jv.parse_u64_opt(ba_commands.jv.encode(v))
+}
+
+priv fn node_f64_3(node: std.json.Value, key: str, fallback: [f64; 3]) -> [f64; 3] {
+    let out = fallback
+    match ba_commands.jv.get(node, key) {
+        .Some(v) => {
+            let items = ba_commands.jv.items(v)
+            let i = 0u64
+            while i < 3u64 && i < items.len() {
+                match anim_num_f64(items[i]) {
+                    .Some(x) => {
+                        out[i] = x
+                    }
+                    .None => ()
+                }
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+priv fn node_f64_4(node: std.json.Value, key: str, fallback: [f64; 4]) -> [f64; 4] {
+    let out = fallback
+    match ba_commands.jv.get(node, key) {
+        .Some(v) => {
+            let items = ba_commands.jv.items(v)
+            let i = 0u64
+            while i < 4u64 && i < items.len() {
+                match anim_num_f64(items[i]) {
+                    .Some(x) => {
+                        out[i] = x
+                    }
+                    .None => ()
+                }
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+priv fn json_str_items(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let items = ba_commands.jv.items(v)
+    let i = 0u64
+    while i < items.len() {
+        match items[i] {
+            .Str { value } => {
+                out.push(value.clone())
+            }
+            _ => ()
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn extras_target_names(v: std.json.Value) -> Vec<str> {
+    match ba_commands.jv.get(v, "extras") {
+        .Some(extras) => {
+            match ba_commands.jv.get(extras, "targetNames") {
+                .Some(list) => json_str_items(list)
+                .None => Vec.new<str>()
+            }
+        }
+        .None => Vec.new<str>()
+    }
+}
+
+priv fn push_json_array(mut root: std.json.Value, key: str, move item: std.json.Value) -> u64 {
+    let found = ba_commands.jv.get(root, key)
+    let arr = match found {
+        .Some(v) => match v {
+            .List { .. } => v
+            _ => ba_commands.jv.arr()
+        }
+        .None => ba_commands.jv.arr()
+    }
+    let idx = ba_commands.jv.items(arr).len()
+    ba_commands.jv.push(mut arr, move item)
+    ba_commands.jv.set(mut root, key, move arr)
+    idx
+}
+
+priv fn append_f32_le(mut bin: Vec<u8>, x: f32) {
+    let bits = x.to_bits()
+    bin.push((bits & 255u32).to_u8())
+    bin.push(((bits >> 8u32) & 255u32).to_u8())
+    bin.push(((bits >> 16u32) & 255u32).to_u8())
+    bin.push(((bits >> 24u32) & 255u32).to_u8())
+}
+
+priv fn align4(mut bin: Vec<u8>) {
+    while bin.len() % 4u64 != 0u64 {
+        bin.push(0u8)
+    }
+}
+
+priv fn write_accessor(
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    values: [f32],
+    kind: str,
+    width: u64,
+    bounds: bool,
+) -> Result<u64, ba_protocol.CommandError> {
+    if width == 0u64 {
+        return .Err(ba_commands.jv.err_internal("glTF accessor width is zero"))
+    }
+    align4(mut bin)
+    let offset = bin.len()
+    let i = 0u64
+    while i < values.len() {
+        append_f32_le(mut bin, values[i])
+        i += 1u64
+    }
+    let byte_length = checked_mul_u64(values.len(), 4u64)?
+    let view = ba_commands.jv.obj()
+    let buffer_v = ba_commands.jv.u64_v(0u64)
+    ba_commands.jv.set(mut view, "buffer", move buffer_v)
+    let offset_v = ba_commands.jv.u64_v(offset)
+    ba_commands.jv.set(mut view, "byteOffset", move offset_v)
+    let len_v = ba_commands.jv.u64_v(byte_length)
+    ba_commands.jv.set(mut view, "byteLength", move len_v)
+    let view_idx = push_json_array(mut root, "bufferViews", move view)
+    let count = values.len() / width
+    let accessor = ba_commands.jv.obj()
+    let bv = ba_commands.jv.u64_v(view_idx)
+    ba_commands.jv.set(mut accessor, "bufferView", move bv)
+    let comp = ba_commands.jv.u64_v(5126u64)
+    ba_commands.jv.set(mut accessor, "componentType", move comp)
+    let cnt = ba_commands.jv.u64_v(count)
+    ba_commands.jv.set(mut accessor, "count", move cnt)
+    let ty = ba_commands.jv.str_v(kind)
+    ba_commands.jv.set(mut accessor, "type", move ty)
+    if bounds && count > 0u64 {
+        let minv = Vec.new<f32>()
+        let maxv = Vec.new<f32>()
+        let w = 0u64
+        while w < width {
+            minv.push(std.f64.INFINITY.to_f32())
+            maxv.push(std.f64.NEG_INFINITY.to_f32())
+            w += 1u64
+        }
+        let row = 0u64
+        let base = 0u64
+        while row < count {
+            let j = 0u64
+            while j < width {
+                let val = values[base + j]
+                if std.f64.is_finite(val.to_f64()) {
+                    if val < minv[j] {
+                        minv[j] = val
+                    }
+                    if val > maxv[j] {
+                        maxv[j] = val
+                    }
+                }
+                j += 1u64
+            }
+            base += width
+            row += 1u64
+        }
+        let min_j = ba_commands.jv.f32_list_v(minv.view_of())
+        ba_commands.jv.set(mut accessor, "min", move min_j)
+        let max_j = ba_commands.jv.f32_list_v(maxv.view_of())
+        ba_commands.jv.set(mut accessor, "max", move max_j)
+    }
+    let acc_idx = push_json_array(mut root, "accessors", move accessor)
+    .Ok(acc_idx)
+}
+
+priv fn input_accessor(
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    times: [f32],
+) -> Result<u64, ba_protocol.CommandError> {
+    write_accessor(mut root, mut bin, times, "SCALAR", 1u64, true)
+}
+
+priv fn add_channel_general(
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut anim: RawAnim,
+    node: u64,
+    path: str,
+    times: [f32],
+    values: [f32],
+    kind: str,
+    accessor_width: u64,
+    interpolation: str,
+) -> Result<(), ba_protocol.CommandError> {
+    if times.is_empty() {
+        return .Ok(())
+    }
+    let input = input_accessor(mut root, mut bin, times)?
+    let output = write_accessor(mut root, mut bin, values, kind, accessor_width, false)?
+    let sampler_idx = anim.samplers.len()
+    let sampler = ba_commands.jv.obj()
+    let in_v = ba_commands.jv.u64_v(input)
+    ba_commands.jv.set(mut sampler, "input", move in_v)
+    let out_v = ba_commands.jv.u64_v(output)
+    ba_commands.jv.set(mut sampler, "output", move out_v)
+    let interp_v = ba_commands.jv.str_v(interpolation)
+    ba_commands.jv.set(mut sampler, "interpolation", move interp_v)
+    anim.samplers.push(sampler)
+    let target = ba_commands.jv.obj()
+    let node_v = ba_commands.jv.u64_v(node)
+    ba_commands.jv.set(mut target, "node", move node_v)
+    let path_v = ba_commands.jv.str_v(path)
+    ba_commands.jv.set(mut target, "path", move path_v)
+    let channel = ba_commands.jv.obj()
+    let samp_v = ba_commands.jv.u64_v(sampler_idx)
+    ba_commands.jv.set(mut channel, "sampler", move samp_v)
+    ba_commands.jv.set(mut channel, "target", move target)
+    anim.channels.push(channel)
+    .Ok(())
+}
+
+priv fn cubic_pack(
+    times: [f32],
+    values: [f32],
+    width: u64,
+) -> Result<Vec<f32>, ba_protocol.CommandError> {
+    let n = times.len()
+    let expect = checked_mul_u64(n, width)?
+    if values.len() != expect {
+        return .Err(ba_commands.jv.err_internal("glTF cubic channel size mismatch"))
+    }
+    let out = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let j = 0u64
+        while j < width {
+            let v = values[i * width + j]
+            let slope = 0.0f64
+            if i > 0u64 {
+                let dt = times[i].to_f64() - times[i - 1u64].to_f64()
+                if abs_f64(dt) > 1e-9f64 {
+                    slope = (v.to_f64() - values[(i - 1u64) * width + j].to_f64()) / dt
+                }
+            }
+            out.push(slope.to_f32())
+            j += 1u64
+        }
+        let jv_i = 0u64
+        while jv_i < width {
+            out.push(values[i * width + jv_i])
+            jv_i += 1u64
+        }
+        let jo = 0u64
+        while jo < width {
+            let v = values[i * width + jo]
+            let slope = 0.0f64
+            if i + 1u64 < n {
+                let dt = times[i + 1u64].to_f64() - times[i].to_f64()
+                if abs_f64(dt) > 1e-9f64 {
+                    slope = (values[(i + 1u64) * width + jo].to_f64() - v.to_f64()) / dt
+                }
+            }
+            out.push(slope.to_f32())
+            jo += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn set_buffer_length(mut root: std.json.Value, byte_len: u64) {
+    let existing = ba_commands.jv.get(root, "buffers")
+    let items = Vec.new<std.json.Value>()
+    match existing {
+        .Some(v) => {
+            items = ba_commands.jv.items(v)
+        }
+        .None => ()
+    }
+    let buf = if items.len() > 0u64 {
+        match items[0] {
+            .Object { .. } => items[0].clone()
+            _ => ba_commands.jv.obj()
+        }
+    } else {
+        ba_commands.jv.obj()
+    }
+    let len_v = ba_commands.jv.u64_v(byte_len)
+    ba_commands.jv.set(mut buf, "byteLength", move len_v)
+    let arr = ba_commands.jv.arr()
+    ba_commands.jv.push(mut arr, move buf)
+    let k = 1u64
+    while k < items.len() {
+        let extra = items[k].clone()
+        ba_commands.jv.push(mut arr, move extra)
+        k += 1u64
+    }
+    ba_commands.jv.set(mut root, "buffers", move arr)
+}
+
+priv fn finish_animations(
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    animations: Vec<std.json.Value>,
+) -> Result<u64, ba_protocol.CommandError> {
+    let count = animations.len()
+    if count == 0u64 {
+        return .Ok(0u64)
+    }
+    align4(mut bin)
+    let byte_len = bin.len()
+    let anims_v = ba_commands.jv.list_v(animations.clone())
+    ba_commands.jv.set(mut root, "animations", move anims_v)
+    set_buffer_length(mut root, byte_len)
+    .Ok(count)
+}
+
+priv fn raw_anim_new(name: str) -> RawAnim {
+    RawAnim {
+        name: name.clone()
+        channels: Vec.new<std.json.Value>()
+        samplers: Vec.new<std.json.Value>()
+    }
+}
+
+priv fn raw_anim_into_json(anim: RawAnim) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let name_v = ba_commands.jv.str_v(anim.name)
+    ba_commands.jv.set(mut o, "name", move name_v)
+    let ch = anim.channels.clone()
+    let ch_v = ba_commands.jv.list_v(move ch)
+    ba_commands.jv.set(mut o, "channels", move ch_v)
+    let sp = anim.samplers.clone()
+    let sp_v = ba_commands.jv.list_v(move sp)
+    ba_commands.jv.set(mut o, "samplers", move sp_v)
+    o
+}
+
+priv fn curve_set_new() -> CurveSet {
+    let comps = Vec.new<Option<ba_commands.dom.FCurveData>>()
+    let i = 0u64
+    while i < 4u64 {
+        comps.push(.None)
+        i += 1u64
+    }
+    CurveSet { components: comps }
+}
+
+priv fn trs_channels_new() -> TrsChannels {
+    TrsChannels {
+        location: curve_set_new()
+        rotation_euler: curve_set_new()
+        rotation_quaternion: curve_set_new()
+        scale: curve_set_new()
+    }
+}
+
+priv fn parsed_slot_new(handle: i32, name: str) -> ParsedSlot {
+    ParsedSlot {
+        handle: handle
+        name: name.clone()
+        bones: std.BTreeMap.new<str, TrsChannels>()
+        object: trs_channels_new()
+        morphs: std.BTreeMap.new<str, ba_commands.dom.FCurveData>()
+    }
+}
+
+priv fn set_component(mut set: CurveSet, index: i32, curve: ba_commands.dom.FCurveData) {
+    if index >= 0i32 && index < 4i32 {
+        set.components[index.to_u64()] = .Some(curve.clone())
+    }
+}
+
+priv fn curve_set_keyed(set: CurveSet) -> bool {
+    let i = 0u64
+    while i < 4u64 {
+        if set.components[i] is .Some(c) {
+            if !c.keyframes.is_empty() {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn curve_set_eval(set: CurveSet, comp: u64, frame: f32, def_val: f32) -> f32 {
+    if comp >= 4u64 {
+        return def_val
+    }
+    if set.components[comp] is .Some(c) {
+        if !c.keyframes.is_empty() {
+            let value = ba_commands.dom.eval_fcurve(c, frame.to_f64())
+            return value.to_f32()
+        }
+    }
+    def_val
+}
+
+priv fn curve_set_curves(set: CurveSet) -> Vec<ba_commands.dom.FCurveData> {
+    let out = Vec.new<ba_commands.dom.FCurveData>()
+    let i = 0u64
+    while i < 4u64 {
+        if set.components[i] is .Some(c) {
+            if !c.keyframes.is_empty() {
+                out.push(c.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn trs_any_keyed(ch: TrsChannels) -> bool {
+    if curve_set_keyed(ch.location) {
+        return true
+    }
+    if curve_set_keyed(ch.rotation_euler) {
+        return true
+    }
+    if curve_set_keyed(ch.rotation_quaternion) {
+        return true
+    }
+    curve_set_keyed(ch.scale)
+}
+
+priv fn trs_put_into(mut ch: TrsChannels, prop: str, index: i32, curve: ba_commands.dom.FCurveData) {
+    match prop {
+        "location" => {
+            set_component(mut ch.location, index, curve)
+        }
+        "rotation_euler" => {
+            set_component(mut ch.rotation_euler, index, curve)
+        }
+        "rotation_quaternion" => {
+            set_component(mut ch.rotation_quaternion, index, curve)
+        }
+        "scale" => {
+            set_component(mut ch.scale, index, curve)
+        }
+        _ => ()
+    }
+}
+
+priv fn anim_normalize_quat(q: ba_commands.math.Quat) -> ba_commands.math.Quat {
+    let ls = ba_commands.math.Quat.len_sq(q)
+    if ls > 0.0f64 && std.f64.is_finite(ls) {
+        ba_commands.math.Quat.norm(q)
+    } else {
+        ba_commands.math.Quat.identity()
+    }
+}
+
+priv fn parse_rot_mode(mode: str) -> i32 {
+    let m = ba_commands.jv.upper(mode)
+    match m {
+        "QUATERNION" => 0i32
+        "AXIS_ANGLE" => -1i32
+        "XZY" => 2i32
+        "YXZ" => 3i32
+        "YZX" => 4i32
+        "ZXY" => 5i32
+        "ZYX" => 6i32
+        _ => 1i32
+    }
+}
+
+priv fn euler_quat(e: [f32; 3], mode: i32) -> ba_commands.math.Quat {
+    let qx = ba_commands.math.Quat.from_axis_angle(ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64), e[0].to_f64())
+    let qy = ba_commands.math.Quat.from_axis_angle(ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64), e[1].to_f64())
+    let qz = ba_commands.math.Quat.from_axis_angle(ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64), e[2].to_f64())
+    let q = match mode {
+        2i32 => ba_commands.math.Quat.mul(ba_commands.math.Quat.mul(qy, qz), qx)
+        3i32 => ba_commands.math.Quat.mul(ba_commands.math.Quat.mul(qz, qx), qy)
+        4i32 => ba_commands.math.Quat.mul(ba_commands.math.Quat.mul(qx, qz), qy)
+        5i32 => ba_commands.math.Quat.mul(ba_commands.math.Quat.mul(qy, qx), qz)
+        6i32 => ba_commands.math.Quat.mul(ba_commands.math.Quat.mul(qx, qy), qz)
+        _ => ba_commands.math.Quat.mul(ba_commands.math.Quat.mul(qz, qy), qx)
+    }
+    anim_normalize_quat(q)
+}
+
+priv fn quat_wxyz(q: [f32; 4]) -> ba_commands.math.Quat {
+    let qq = ba_commands.math.Quat.from_xyzw(
+        q[1].to_f64()
+        q[2].to_f64()
+        q[3].to_f64()
+        q[0].to_f64()
+    )
+    anim_normalize_quat(qq)
+}
+
+priv fn axis_angle_quat(axis: [f32; 3], angle: f32) -> ba_commands.math.Quat {
+    let ax = ba_commands.math.Vec3.new(axis[0].to_f64(), axis[1].to_f64(), axis[2].to_f64())
+    let ls = ba_commands.math.Vec3.len_sq(ax)
+    if ls > 1e-20f64 && std.f64.is_finite(angle.to_f64()) {
+        let unit = ba_commands.math.Vec3.norm(ax)
+        let q = ba_commands.math.Quat.from_axis_angle(unit, angle.to_f64())
+        anim_normalize_quat(q)
+    } else {
+        ba_commands.math.Quat.identity()
+    }
+}
+
+priv fn slot_name_for(action: ba_commands.dom.ActionData, handle: i32) -> str {
+    let i = 0u64
+    while i < action.slots.len() {
+        if action.slots[i].handle == handle {
+            return action.slots[i].name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn add_fcurve_to_slot(mut slot: ParsedSlot, curve: ba_commands.dom.FCurveData) {
+    let path = curve.data_path.clone()
+    let idx = curve.array_index
+    let handled = false
+    match ba_commands.jv.strip_prefix(path, "pose.bones[\"") {
+        .Some(rest) => {
+            match find_sub(rest, "\"].") {
+                .Some(end) => {
+                    let bone = rest[0u64..end].clone()
+                    let prop = rest[(end + 3u64)..].clone()
+                    let channels = match slot.bones.get_cloned(bone) {
+                        .Some(c) => c
+                        .None => trs_channels_new()
+                    }
+                    trs_put_into(mut channels, prop, idx, curve)
+                    slot.bones.insert(move bone, move channels)
+                    handled = true
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    if !handled {
+        match ba_commands.jv.strip_prefix(path, "key_blocks[\"") {
+            .Some(rest) => {
+                match ba_commands.jv.strip_suffix(rest, r#""].value"#) {
+                    .Some(name) => {
+                        if idx == 0i32 {
+                            slot.morphs.insert(move name, curve.clone())
+                        }
+                        handled = true
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    }
+    if !handled {
+        trs_put_into(mut slot.object, path, idx, curve)
+    }
+}
+
+priv fn parse_action(action: ba_commands.dom.ActionData) -> ParsedAction {
+    let slots = std.BTreeMap.new<i32, ParsedSlot>()
+    let min_frame: Option<f32> = .None
+    let fi = 0u64
+    while fi < action.fcurves.len() {
+        let fc = action.fcurves[fi].clone()
+        let ki = 0u64
+        while ki < fc.keyframes.len() {
+            let frame = fc.keyframes[ki].frame
+            if std.f32.is_finite(frame) {
+                let next_min = match min_frame {
+                    .Some(m) => std.f32.min(m, frame)
+                    .None => frame
+                }
+                min_frame = .Some(next_min)
+            }
+            ki += 1u64
+        }
+        let handle = fc.slot
+        let slot = match slots.get_cloned(handle) {
+            .Some(s) => s
+            .None => parsed_slot_new(handle, slot_name_for(action, handle))
+        }
+        add_fcurve_to_slot(mut slot, fc)
+        slots.insert(move handle, move slot)
+        fi += 1u64
+    }
+    let out_slots = Vec.new<ParsedSlot>()
+    let keys = slots.keys_cloned()
+    let j = 0u64
+    while j < keys.len() {
+        let key = keys[j]
+        match slots.get_cloned(key) {
+            .Some(s) => out_slots.push(s)
+            .None => ()
+        }
+        j += 1u64
+    }
+    let min_f = match min_frame {
+        .Some(f) => f
+        .None => 0.0f32
+    }
+    ParsedAction {
+        name: action.name.clone()
+        slots: out_slots
+        min_frame: min_f
+    }
+}
+
+priv fn parse_all_actions(e: ba_commands.dom.NativeEngine) -> Vec<ActionEntry> {
+    let out = Vec.new<ActionEntry>()
+    let i = 0u64
+    while i < e.doc.actions.len() {
+        let parsed = parse_action(e.doc.actions[i])
+        out.push(ActionEntry {
+            action_id: e.doc.actions[i].id
+            action_idx: i
+            parsed: parsed
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn object_local_base(e: ba_commands.dom.NativeEngine, idx: u64) -> ba_commands.math.Mat4 {
+    let loc = ba_commands.math.Vec3.new(
+        e.doc.objects[idx].location[0].to_f64()
+        e.doc.objects[idx].location[1].to_f64()
+        e.doc.objects[idx].location[2].to_f64()
+    )
+    let scale = ba_commands.math.Vec3.new(
+        e.doc.objects[idx].scale[0].to_f64()
+        e.doc.objects[idx].scale[1].to_f64()
+        e.doc.objects[idx].scale[2].to_f64()
+    )
+    let mode = parse_rot_mode(e.doc.objects[idx].rotation_mode)
+    let rot = if mode == 0i32 {
+        quat_wxyz(e.doc.objects[idx].rotation_quaternion)
+    } else if mode < 0i32 {
+        let aa = e.doc.objects[idx].rotation_axis_angle
+        axis_angle_quat([aa[0], aa[1], aa[2]], aa[3])
+    } else {
+        euler_quat(e.doc.objects[idx].rotation_euler, mode)
+    }
+    ba_commands.math.Mat4.from_trs(loc, rot, scale)
+}
+
+priv fn object_local_anim(
+    e: ba_commands.dom.NativeEngine,
+    idx: u64,
+    channels: TrsChannels,
+    frame: f32,
+) -> ba_commands.math.Mat4 {
+    let lx = e.doc.objects[idx].location[0]
+    let ly = e.doc.objects[idx].location[1]
+    let lz = e.doc.objects[idx].location[2]
+    let sx = e.doc.objects[idx].scale[0]
+    let sy = e.doc.objects[idx].scale[1]
+    let sz = e.doc.objects[idx].scale[2]
+    if curve_set_keyed(channels.location) {
+        lx = curve_set_eval(channels.location, 0u64, frame, lx)
+        ly = curve_set_eval(channels.location, 1u64, frame, ly)
+        lz = curve_set_eval(channels.location, 2u64, frame, lz)
+    }
+    if curve_set_keyed(channels.scale) {
+        sx = curve_set_eval(channels.scale, 0u64, frame, sx)
+        sy = curve_set_eval(channels.scale, 1u64, frame, sy)
+        sz = curve_set_eval(channels.scale, 2u64, frame, sz)
+    }
+    let mode = parse_rot_mode(e.doc.objects[idx].rotation_mode)
+    let base_rot = if mode == 0i32 {
+        quat_wxyz(e.doc.objects[idx].rotation_quaternion)
+    } else if mode < 0i32 {
+        let aa = e.doc.objects[idx].rotation_axis_angle
+        axis_angle_quat([aa[0], aa[1], aa[2]], aa[3])
+    } else {
+        euler_quat(e.doc.objects[idx].rotation_euler, mode)
+    }
+    let euler_keyed = curve_set_keyed(channels.rotation_euler)
+    let quat_keyed = curve_set_keyed(channels.rotation_quaternion)
+    let rot = if euler_keyed {
+        let base = e.doc.objects[idx].rotation_euler
+        euler_quat(
+            [
+                curve_set_eval(channels.rotation_euler, 0u64, frame, base[0])
+                curve_set_eval(channels.rotation_euler, 1u64, frame, base[1])
+                curve_set_eval(channels.rotation_euler, 2u64, frame, base[2])
+            ]
+            mode
+        )
+    } else if quat_keyed {
+        let base = e.doc.objects[idx].rotation_quaternion
+        let w = curve_set_eval(channels.rotation_quaternion, 0u64, frame, base[0])
+        let x = curve_set_eval(channels.rotation_quaternion, 1u64, frame, base[1])
+        let y = curve_set_eval(channels.rotation_quaternion, 2u64, frame, base[2])
+        let z = curve_set_eval(channels.rotation_quaternion, 3u64, frame, base[3])
+        quat_wxyz([w, x, y, z])
+    } else {
+        base_rot
+    }
+    ba_commands.math.Mat4.from_trs(
+        ba_commands.math.Vec3.new(lx.to_f64(), ly.to_f64(), lz.to_f64())
+        rot
+        ba_commands.math.Vec3.new(sx.to_f64(), sy.to_f64(), sz.to_f64())
+    )
+}
+
+priv fn matrix_parent_inverse_of(e: ba_commands.dom.NativeEngine, idx: u64) -> ba_commands.math.Mat4 {
+    let raw = e.doc.objects[idx].matrix_parent_inverse
+    let all_zero = true
+    let i = 0u64
+    while i < 16u64 {
+        if raw[i] != 0.0f32 {
+            all_zero = false
+            break
+        }
+        i += 1u64
+    }
+    if all_zero {
+        ba_commands.math.Mat4.identity()
+    } else {
+        ba_commands.math.Mat4.from_cols_f32(raw)
+    }
+}
+
+priv fn rest_world_rec(
+    e: ba_commands.dom.NativeEngine,
+    idx: u64,
+    obj_by_name: std.BTreeMap<str, u64>,
+    visited: Vec<u64>,
+) -> Result<ba_commands.math.Mat4, ba_protocol.CommandError> {
+    if visited.contains(idx) {
+        return .Err(ba_commands.jv.err_internal("glTF animation export failed: object parent cycle in scene"))
+    }
+    if e.doc.objects[idx].matrix_world_override is .Some(ov) {
+        return .Ok(ba_commands.math.Mat4.from_cols_f32(ov))
+    }
+    let local = object_local_base(e, idx)
+    let parent = e.doc.objects[idx].parent
+    match parent {
+        .Some(pname) => {
+            match obj_by_name.get_cloned(pname) {
+                .Some(pidx) => {
+                    let next = visited.clone()
+                    next.push(idx)
+                    let parent_world = rest_world_rec(e, pidx, obj_by_name, next)?
+                    let inv = matrix_parent_inverse_of(e, idx)
+                    .Ok(ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(parent_world, inv), local))
+                }
+                .None => .Ok(local)
+            }
+        }
+        .None => .Ok(local)
+    }
+}
+
+priv fn find_mesh_idx(e: ba_commands.dom.NativeEngine, data_id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < e.doc.meshes.len() {
+        if e.doc.meshes[i].id == data_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_armature_data_idx(e: ba_commands.dom.NativeEngine, data_id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < e.doc.armatures.len() {
+        if e.doc.armatures[i].id == data_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_armature_obj_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < e.doc.objects.len() {
+        match e.doc.objects[j].data_kind {
+            .Armature => {
+                match find_armature_data_idx(e, e.doc.objects[j].data_id) {
+                    .Some(ai) => {
+                        if e.doc.armatures[ai].name == name {
+                            return .Some(j)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            _ => ()
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn find_bone_idx(arm: ba_commands.dom.ArmatureData, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < arm.bones.len() {
+        if arm.bones[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bone_rest_local(arm: ba_commands.dom.ArmatureData, bone_name: str) -> Option<ba_commands.math.Mat4> {
+    let bi = match find_bone_idx(arm, bone_name) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let raw = arm.bones[bi].matrix_local
+    let all_zero = true
+    let k = 0u64
+    while k < 16u64 {
+        if raw[k] != 0.0f32 {
+            all_zero = false
+            break
+        }
+        k += 1u64
+    }
+    let local_mat = if all_zero {
+        ba_commands.math.Mat4.identity()
+    } else {
+        ba_commands.math.Mat4.from_cols_f32(raw)
+    }
+    let parent = arm.bones[bi].parent
+    match parent {
+        .Some(pname) => {
+            match find_bone_idx(arm, pname) {
+                .Some(pi) => {
+                    let praw = arm.bones[pi].matrix_local
+                    let pmat = ba_commands.math.Mat4.from_cols_f32(praw)
+                    match ba_commands.math.Mat4.inv(pmat) {
+                        .Some(inv) => {
+                            let rel = ba_commands.math.Mat4.mul(inv, local_mat)
+                            .Some(rel)
+                        }
+                        .None => .Some(local_mat)
+                    }
+                }
+                .None => .Some(local_mat)
+            }
+        }
+        .None => .Some(local_mat)
+    }
+}
+
+priv fn build_ctx(
+    e: ba_commands.dom.NativeEngine,
+    root: std.json.Value,
+    y_up: bool,
+) -> Result<Ctx, ba_protocol.CommandError> {
+    let obj_by_name = std.BTreeMap.new<str, u64>()
+    let oi = 0u64
+    while oi < e.doc.objects.len() {
+        let nm = e.doc.objects[oi].name.clone()
+        obj_by_name.insert(move nm, oi)
+        oi += 1u64
+    }
+    let rest_worlds = Vec.new<ba_commands.math.Mat4>()
+    let ri = 0u64
+    while ri < e.doc.objects.len() {
+        let rw = rest_world_rec(e, ri, obj_by_name, Vec.new<u64>())?
+        rest_worlds.push(rw)
+        ri += 1u64
+    }
+    let to_gltf = if y_up {
+        ba_commands.math.z_up_to_y_up()
+    } else {
+        ba_commands.math.Mat4.identity()
+    }
+    let node_items = Vec.new<std.json.Value>()
+    match ba_commands.jv.get(root, "nodes") {
+        .Some(v) => {
+            node_items = ba_commands.jv.items(v)
+        }
+        .None => ()
+    }
+    let all_node_names = Vec.new<str>()
+    let ni = 0u64
+    while ni < node_items.len() {
+        match ba_commands.jv.str_at(node_items[ni], "name") {
+            .Some(name) => all_node_names.push(name)
+            .None => all_node_names.push("")
+        }
+        ni += 1u64
+    }
+    let joint_nodes = Vec.new<u64>()
+    let skins = Vec.new<SkinTarget>()
+    let skin_items = Vec.new<std.json.Value>()
+    match ba_commands.jv.get(root, "skins") {
+        .Some(v) => {
+            skin_items = ba_commands.jv.items(v)
+        }
+        .None => ()
+    }
+    let si = 0u64
+    while si < skin_items.len() {
+        let skin_obj = skin_items[si]
+        let skin_name = match ba_commands.jv.str_at(skin_obj, "name") {
+            .Some(name) => name
+            .None => "Armature${si}"
+        }
+        match find_armature_obj_by_name(e, skin_name) {
+            .Some(arm_obj) => {
+                let data_id = e.doc.objects[arm_obj].data_id
+                let data_name = match find_armature_data_idx(e, data_id) {
+                    .Some(ai) => e.doc.armatures[ai].name.clone()
+                    .None => ""
+                }
+                let bones = std.BTreeMap.new<str, BoneOut>()
+                let joints = Vec.new<std.json.Value>()
+                match ba_commands.jv.get(skin_obj, "joints") {
+                    .Some(v) => {
+                        joints = ba_commands.jv.items(v)
+                    }
+                    .None => ()
+                }
+                let ji = 0u64
+                while ji < joints.len() {
+                    match json_u64_item(joints[ji]) {
+                        .Some(node_idx) => {
+                            joint_nodes.push(node_idx)
+                            let bone_name = if node_idx < all_node_names.len() {
+                                all_node_names[node_idx].clone()
+                            } else {
+                                ""
+                            }
+                            if bone_name.len() > 0u64 {
+                                match find_armature_data_idx(e, data_id) {
+                                    .Some(ai) => {
+                                        match bone_rest_local(e.doc.armatures[ai], bone_name) {
+                                            .Some(rest_local) => {
+                                                let bn = bone_name.clone()
+                                                bones.insert(move bn, BoneOut { node: node_idx, rest_local: rest_local })
+                                            }
+                                            .None => ()
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                    ji += 1u64
+                }
+                skins.push(SkinTarget {
+                    arm_obj_idx: arm_obj
+                    name: skin_name
+                    data_name: data_name
+                    bones: bones
+                })
+            }
+            .None => ()
+        }
+        si += 1u64
+    }
+    let nodes = Vec.new<NodeTarget>()
+    let node_idx = 0u64
+    while node_idx < node_items.len() {
+        if !joint_nodes.contains(node_idx) {
+            let node = node_items[node_idx]
+            match ba_commands.jv.str_at(node, "name") {
+                .Some(name) => {
+                    match obj_by_name.get_cloned(name) {
+                        .Some(obj_idx) => {
+                            let is_mesh = ba_commands.jv.has(node, "mesh")
+                            let tarr = node_f64_3(node, "translation", [0.0f64, 0.0f64, 0.0f64])
+                            let rarr = node_f64_4(node, "rotation", [0.0f64, 0.0f64, 0.0f64, 1.0f64])
+                            let sarr = node_f64_3(node, "scale", [1.0f64, 1.0f64, 1.0f64])
+                            let rest_t = ba_commands.math.Vec3.new(tarr[0], tarr[1], tarr[2])
+                            let rest_r = anim_normalize_quat(ba_commands.math.Quat.from_xyzw(rarr[0], rarr[1], rarr[2], rarr[3]))
+                            let rest_s = ba_commands.math.Vec3.new(sarr[0], sarr[1], sarr[2])
+                            let rest_world = if obj_idx < rest_worlds.len() {
+                                rest_worlds[obj_idx]
+                            } else {
+                                ba_commands.math.Mat4.from_trs(rest_t, rest_r, rest_s)
+                            }
+                            nodes.push(NodeTarget {
+                                name: name
+                                gltf_node: node_idx
+                                obj_idx: .Some(obj_idx)
+                                is_mesh: is_mesh
+                                rest_t: rest_t
+                                rest_r: rest_r
+                                rest_s: rest_s
+                                rest_world: rest_world
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        node_idx += 1u64
+    }
+    let meshes_items = Vec.new<std.json.Value>()
+    match ba_commands.jv.get(root, "meshes") {
+        .Some(v) => {
+            meshes_items = ba_commands.jv.items(v)
+        }
+        .None => ()
+    }
+    let morphs = Vec.new<MorphTarget>()
+    let mi = 0u64
+    while mi < node_items.len() {
+        let node = node_items[mi]
+        if ba_commands.jv.has(node, "mesh") {
+            match ba_commands.jv.str_at(node, "name") {
+                .Some(obj_name) => {
+                    match obj_by_name.get_cloned(obj_name) {
+                        .Some(obj_idx) => {
+                            let data_id = e.doc.objects[obj_idx].data_id
+                            let is_mesh_obj = match e.doc.objects[obj_idx].data_kind {
+                                .Mesh => true
+                                _ => false
+                            }
+                            if is_mesh_obj {
+                                match find_mesh_idx(e, data_id) {
+                                    .Some(mesh_idx) => {
+                                        let tn = Vec.new<str>()
+                                        match ba_commands.jv.u64_at(node, "mesh") {
+                                            .Some(midx) => {
+                                                if midx < meshes_items.len() {
+                                                    tn = extras_target_names(meshes_items[midx])
+                                                }
+                                            }
+                                            .None => ()
+                                        }
+                                        if tn.len() == 0u64 {
+                                            tn = extras_target_names(node)
+                                        }
+                                        if tn.len() == 0u64 {
+                                            let sk = 0u64
+                                            while sk < e.doc.meshes[mesh_idx].shape_keys.len() {
+                                                let kn = e.doc.meshes[mesh_idx].shape_keys[sk].name.clone()
+                                                if kn != "Basis" {
+                                                    tn.push(kn)
+                                                }
+                                                sk += 1u64
+                                            }
+                                        }
+                                        if tn.len() > 0u64 {
+                                            let base = Vec.new<f32>()
+                                            let ti = 0u64
+                                            while ti < tn.len() {
+                                                let tname = tn[ti]
+                                                let val = 0.0f32
+                                                let sk = 0u64
+                                                while sk < e.doc.meshes[mesh_idx].shape_keys.len() {
+                                                    if e.doc.meshes[mesh_idx].shape_keys[sk].name == tname {
+                                                        val = e.doc.meshes[mesh_idx].shape_keys[sk].value
+                                                        break
+                                                    }
+                                                    sk += 1u64
+                                                }
+                                                base.push(val)
+                                                ti += 1u64
+                                            }
+                                            let mesh_name = e.doc.meshes[mesh_idx].name.clone()
+                                            morphs.push(MorphTarget {
+                                                gltf_node: mi
+                                                obj_idx: .Some(obj_idx)
+                                                mesh_idx: mesh_idx
+                                                mesh_name: mesh_name
+                                                obj_name: obj_name
+                                                target_names: tn
+                                                base: base
+                                            })
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        mi += 1u64
+    }
+    .Ok(Ctx {
+        to_gltf: to_gltf
+        nodes: nodes
+        skins: skins
+        morphs: morphs
+        obj_by_name: obj_by_name
+        rest_worlds: rest_worlds
+    })
+}
+
+priv fn sort_dedup_f32(mut xs: Vec<f32>) -> Vec<f32> {
+    let f64s = Vec.new<f64>()
+    let i = 0u64
+    while i < xs.len() {
+        f64s.push(xs[i].to_f64())
+        i += 1u64
+    }
+    ba_commands.jv.sort_f64(mut f64s)
+    let out = Vec.new<f32>()
+    let prev = 0.0f64
+    let has_prev = false
+    let j = 0u64
+    while j < f64s.len() {
+        let val = f64s[j]
+        if !has_prev || abs_f64(val - prev) > 1e-5f64 {
+            out.push(val.to_f32())
+            prev = val
+            has_prev = true
+        }
+        j += 1u64
+    }
+    out
+}
+
+priv fn curves_interp(curves: [ba_commands.dom.FCurveData]) -> KeyInterp {
+    let any_segment = false
+    let all_step = true
+    let all_linear = true
+    let all_cubic = true
+    let ci = 0u64
+    while ci < curves.len() {
+        let keys = curves[ci].keyframes
+        let ki = 0u64
+        while ki + 1u64 < keys.len() {
+            any_segment = true
+            let interp = ba_commands.jv.upper(keys[ki].interpolation)
+            let is_step = interp == "CONSTANT"
+            let is_linear = interp == "LINEAR"
+            let is_cubic = interp == "BEZIER"
+            if !is_step {
+                all_step = false
+            }
+            if !is_linear {
+                all_linear = false
+            }
+            if !is_cubic {
+                all_cubic = false
+            }
+            ki += 1u64
+        }
+        ci += 1u64
+    }
+    if !any_segment {
+        .Linear
+    } else if all_step {
+        .Step
+    } else if all_linear {
+        .Linear
+    } else if all_cubic {
+        .Cubic
+    } else {
+        .Bake
+    }
+}
+
+priv fn union_key_frames(curves: [ba_commands.dom.FCurveData]) -> Vec<f32> {
+    let frames = Vec.new<f32>()
+    let ci = 0u64
+    while ci < curves.len() {
+        let keys = curves[ci].keyframes
+        let ki = 0u64
+        while ki < keys.len() {
+            if std.f32.is_finite(keys[ki].frame) {
+                frames.push(keys[ki].frame)
+            }
+            ki += 1u64
+        }
+        ci += 1u64
+    }
+    sort_dedup_f32(mut frames)
+}
+
+priv fn clipped_key_frames(union: [f32], range: Option<(f32, f32)>) -> Vec<f32> {
+    match range {
+        .None => {
+            let out = Vec.new<f32>()
+            let i = 0u64
+            while i < union.len() {
+                out.push(union[i])
+                i += 1u64
+            }
+            out
+        }
+        .Some(pair) => {
+            let start = pair.0
+            let end = pair.1
+            let frames = Vec.new<f32>()
+            let i = 0u64
+            while i < union.len() {
+                let fr = union[i]
+                if fr >= start - 1e-5f32 && fr <= end + 1e-5f32 {
+                    frames.push(fr)
+                }
+                i += 1u64
+            }
+            if frames.is_empty() {
+                if abs_f32(end - start) > 1e-5f32 {
+                    frames.push(start)
+                    frames.push(end)
+                } else {
+                    frames.push(start)
+                }
+            }
+            frames
+        }
+    }
+}
+
+priv fn bake_frames(min_f: f32, max_f: f32, range: Option<(f32, f32)>) -> Vec<f32> {
+    let lo = match range {
+        .Some(p) => p.0
+        .None => min_f
+    }
+    let hi = match range {
+        .Some(p) => p.1
+        .None => max_f
+    }
+    let start = std.f32.ceil(lo)
+    let end = std.f32.floor(hi)
+    let frames = Vec.new<f32>()
+    let f = start.to_f64()
+    let e = end.to_f64()
+    while f <= e {
+        frames.push(f.to_f32())
+        f += 1.0f64
+    }
+    if frames.is_empty() {
+        frames.push(lo)
+        if abs_f32(hi - lo) > 1e-5f32 {
+            frames.push(hi)
+        }
+    } else if range is .Some(_) {
+        if std.f32.is_finite(lo) && !frames.contains(lo) {
+            frames.push(lo)
+        }
+        if std.f32.is_finite(hi) && !frames.contains(hi) {
+            frames.push(hi)
+        }
+    } else {
+        if std.f32.is_finite(min_f) && !frames.contains(min_f) {
+            frames.push(min_f)
+        }
+        if std.f32.is_finite(max_f) && !frames.contains(max_f) {
+            frames.push(max_f)
+        }
+    }
+    sort_dedup_f32(mut frames)
+}
+
+priv fn channel_frames_common(
+    curves: [ba_commands.dom.FCurveData],
+    force_bake: bool,
+    range: Option<(f32, f32)>,
+) -> (Vec<f32>, KeyInterp) {
+    let interp = curves_interp(curves)
+    let union_frames = union_key_frames(curves)
+    if union_frames.is_empty() {
+        return (Vec.new<f32>(), interp)
+    }
+    if force_bake || interp == .Bake {
+        let mn = union_frames[0]
+        let mx = union_frames[union_frames.len() - 1u64]
+        return (bake_frames(mn, mx, range), .Linear)
+    }
+    let frames = clipped_key_frames(union_frames.view_of(), range)
+    let out_interp: KeyInterp = if interp == .Step {
+        KeyInterp.Step
+    } else if interp == .Cubic {
+        KeyInterp.Cubic
+    } else {
+        KeyInterp.Linear
+    }
+    (frames, out_interp)
+}
+
+priv fn nla_map_from_strip(strip: ba_commands.dom.NlaStripData) -> NlaMap {
+    let scale = if strip.scale != 0.0f32 && std.f64.is_finite(strip.scale.to_f64()) {
+        abs_f32(strip.scale)
+    } else if strip.action_frame_end > strip.action_frame_start && strip.frame_end > strip.frame_start {
+        (strip.frame_end - strip.frame_start) / (strip.action_frame_end - strip.action_frame_start)
+    } else {
+        1.0f32
+    }
+    NlaMap {
+        start: strip.frame_start
+        end: strip.frame_end
+        actstart: strip.action_frame_start
+        actend: strip.action_frame_end
+        scale: scale
+        reverse: strip.scale < 0.0f32
+    }
+}
+
+priv fn nla_action_range(m: NlaMap) -> (f32, f32) {
+    if m.actend > m.actstart {
+        (m.actstart, m.actend)
+    } else {
+        (0.0f32, std.f32.max(m.actend, m.actstart))
+    }
+}
+
+priv fn nla_map_frame(m: NlaMap, action_frame: f32) -> f32 {
+    let span = (action_frame - m.actstart) * m.scale
+    if m.reverse {
+        m.end - span
+    } else {
+        m.start + span
+    }
+}
+
+priv fn timing_is_scene(timing: Timing) -> bool {
+    match timing {
+        .Scene { .. } => true
+        _ => false
+    }
+}
+
+priv fn timing_scene_frames(timing: Timing) -> Vec<f32> {
+    let frames = Vec.new<f32>()
+    match timing {
+        .Scene { span_start, span_end, .. } => {
+            let s = span_start.to_i64()
+            let e = span_end.to_i64()
+            if s <= e {
+                let f = s
+                while f <= e {
+                    frames.push(f.to_f32())
+                    f += 1i64
+                }
+            }
+        }
+        _ => ()
+    }
+    frames
+}
+
+priv fn timing_channel_frames(
+    timing: Timing,
+    curves: [ba_commands.dom.FCurveData],
+    force_bake: bool,
+) -> (Vec<f32>, KeyInterp) {
+    match timing {
+        .Scene { .. } => (timing_scene_frames(timing), .Linear)
+        .Action { range, .. } => channel_frames_common(curves, force_bake, range)
+        .Nla { map, .. } => channel_frames_common(curves, force_bake, .Some(nla_action_range(map)))
+    }
+}
+
+priv fn timing_seconds(timing: Timing, frames: [f32]) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    match timing {
+        .Action { origin, fps, .. } => {
+            let i = 0u64
+            while i < frames.len() {
+                let sec = ((frames[i] - origin).to_f64() / fps).to_f32()
+                out.push(sec)
+                i += 1u64
+            }
+        }
+        .Nla { map, origin, fps } => {
+            let i = 0u64
+            while i < frames.len() {
+                let mapped = nla_map_frame(map, frames[i])
+                let sec = ((mapped - origin).to_f64() / fps).to_f32()
+                out.push(sec)
+                i += 1u64
+            }
+        }
+        .Scene { span_start, fps, .. } => {
+            let origin = if span_start < 0i32 {
+                span_start.to_f32()
+            } else {
+                0.0f32
+            }
+            let i = 0u64
+            while i < frames.len() {
+                let sec = ((frames[i] - origin).to_f64() / fps).to_f32()
+                out.push(sec)
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+priv fn decompose_checked(m: ba_commands.math.Mat4) -> Option<TrsVal> {
+    let (t, r0, s) = ba_commands.math.Mat4.decompose(m)
+    let r = anim_normalize_quat(r0)
+    if !ba_commands.math.Vec3.is_finite(t) || !ba_commands.math.Vec3.is_finite(s) {
+        return .None
+    }
+    let rebuilt = ba_commands.math.Mat4.from_trs(t, r, s)
+    let ca = ba_commands.math.Mat4.to_cols(m)
+    let cb = ba_commands.math.Mat4.to_cols(rebuilt)
+    let size = 1.0f64
+    let i = 0u64
+    while i < 16u64 {
+        let av = abs_f64(ca[i])
+        if av > size {
+            size = av
+        }
+        i += 1u64
+    }
+    let tol = 1e-5f64 * size
+    let k = 0u64
+    while k < 16u64 {
+        if abs_f64(ca[k] - cb[k]) > tol {
+            return .None
+        }
+        k += 1u64
+    }
+    .Some(TrsVal { t: t, r: r, s: s })
+}
+
+priv fn decompose_basic(m: ba_commands.math.Mat4) -> TrsVal {
+    let (t0, r0, s0) = ba_commands.math.Mat4.decompose(m)
+    let t = if ba_commands.math.Vec3.is_finite(t0) {
+        t0
+    } else {
+        ba_commands.math.Vec3.zero()
+    }
+    let s = if ba_commands.math.Vec3.is_finite(s0) {
+        s0
+    } else {
+        ba_commands.math.Vec3.one()
+    }
+    let r = anim_normalize_quat(r0)
+    TrsVal { t: t, r: r, s: s }
+}
+
+priv fn object_world_anim(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    obj_idx: u64,
+    channels: TrsChannels,
+    frame: f32,
+    visited: Vec<u64>,
+) -> Result<ba_commands.math.Mat4, ba_protocol.CommandError> {
+    if visited.contains(obj_idx) {
+        return .Err(ba_commands.jv.err_internal("glTF animation export failed: object parent cycle in scene"))
+    }
+    let local = object_local_anim(e, obj_idx, channels, frame)
+    let parent = e.doc.objects[obj_idx].parent
+    match parent {
+        .Some(pname) => {
+            match ctx.obj_by_name.get_cloned(pname) {
+                .Some(pidx) => {
+                    let next = visited.clone()
+                    next.push(obj_idx)
+                    let parent_world = if pidx < ctx.rest_worlds.len() {
+                        ctx.rest_worlds[pidx]
+                    } else {
+                        object_world_anim(e, ctx, pidx, trs_channels_new(), frame, next)?
+                    }
+                    let inv = matrix_parent_inverse_of(e, obj_idx)
+                    .Ok(ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(parent_world, inv), local))
+                }
+                .None => .Ok(local)
+            }
+        }
+        .None => .Ok(local)
+    }
+}
+
+priv fn node_trs_at(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    node_index: u64,
+    channels: TrsChannels,
+    frame: f32,
+) -> Result<Option<TrsVal>, ba_protocol.CommandError> {
+    let obj_idx = match ctx.nodes[node_index].obj_idx {
+        .Some(v) => v
+        .None => return .Ok(.None)
+    }
+    let world = object_world_anim(e, ctx, obj_idx, channels, frame, Vec.new<u64>())?
+    let node = ctx.nodes[node_index]
+    let transform = if node.is_mesh {
+        let rest = ba_commands.math.Mat4.mul(ctx.to_gltf, node.rest_world)
+        match ba_commands.math.Mat4.inv(rest) {
+            .Some(inv) => {
+                ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(ctx.to_gltf, world), inv)
+            }
+            .None => return .Ok(.None)
+        }
+    } else {
+        ba_commands.math.Mat4.mul(ctx.to_gltf, world)
+    }
+    .Ok(decompose_checked(transform))
+}
+
+priv fn bone_trs_at(
+    channels: TrsChannels,
+    rest_local: ba_commands.math.Mat4,
+    frame: f32,
+) -> TrsVal {
+    let lx = curve_set_eval(channels.location, 0u64, frame, 0.0f32)
+    let ly = curve_set_eval(channels.location, 1u64, frame, 0.0f32)
+    let lz = curve_set_eval(channels.location, 2u64, frame, 0.0f32)
+    let rotation = if curve_set_keyed(channels.rotation_euler) {
+        euler_quat(
+            [
+                curve_set_eval(channels.rotation_euler, 0u64, frame, 0.0f32)
+                curve_set_eval(channels.rotation_euler, 1u64, frame, 0.0f32)
+                curve_set_eval(channels.rotation_euler, 2u64, frame, 0.0f32)
+            ]
+            1i32
+        )
+    } else {
+        let w = curve_set_eval(channels.rotation_quaternion, 0u64, frame, 1.0f32)
+        let x = curve_set_eval(channels.rotation_quaternion, 1u64, frame, 0.0f32)
+        let y = curve_set_eval(channels.rotation_quaternion, 2u64, frame, 0.0f32)
+        let z = curve_set_eval(channels.rotation_quaternion, 3u64, frame, 0.0f32)
+        quat_wxyz([w, x, y, z])
+    }
+    let sx = curve_set_eval(channels.scale, 0u64, frame, 1.0f32)
+    let sy = curve_set_eval(channels.scale, 1u64, frame, 1.0f32)
+    let sz = curve_set_eval(channels.scale, 2u64, frame, 1.0f32)
+    let basis = ba_commands.math.Mat4.from_trs(
+        ba_commands.math.Vec3.new(lx.to_f64(), ly.to_f64(), lz.to_f64())
+        rotation
+        ba_commands.math.Vec3.new(sx.to_f64(), sy.to_f64(), sz.to_f64())
+    )
+    let combined = ba_commands.math.Mat4.mul(rest_local, basis)
+    decompose_basic(combined)
+}
+
+priv fn normalize_quat_xyzw(q: [f32; 4], previous: Option<[f32; 4]>) -> ([f32; 4], Option<[f32; 4]>) {
+    let x = q[0].to_f64()
+    let y = q[1].to_f64()
+    let z = q[2].to_f64()
+    let w = q[3].to_f64()
+    let len = std.f64.sqrt(x * x + y * y + z * z + w * w)
+    let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    if len > 0.0f64 && std.f64.is_finite(len) {
+        out[0] = (x / len).to_f32()
+        out[1] = (y / len).to_f32()
+        out[2] = (z / len).to_f32()
+        out[3] = (w / len).to_f32()
+    }
+    match previous {
+        .Some(prev) => {
+            let dot = out[0] * prev[0] + out[1] * prev[1] + out[2] * prev[2] + out[3] * prev[3]
+            if dot < 0.0f32 {
+                let i = 0u64
+                while i < 4u64 {
+                    out[i] = -out[i]
+                    i += 1u64
+                }
+            }
+        }
+        .None => ()
+    }
+    (out, .Some(out))
+}
+
+priv fn quat_xyzw_of(r: ba_commands.math.Quat) -> [f32; 4] {
+    ba_commands.math.Quat.to_xyzw_f32(r)
+}
+
+priv fn emit_object_channel(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut anim: RawAnim,
+    node_index: u64,
+    channels: TrsChannels,
+    prop: u64,
+    timing: Timing,
+    force_bake: bool,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let curves = Vec.new<ba_commands.dom.FCurveData>()
+    if prop == 0u64 {
+        curves = curve_set_curves(channels.location)
+    } else if prop == 1u64 {
+        if curve_set_keyed(channels.rotation_euler) {
+            curves = curve_set_curves(channels.rotation_euler)
+        } else {
+            curves = curve_set_curves(channels.rotation_quaternion)
+        }
+    } else {
+        curves = curve_set_curves(channels.scale)
+    }
+    let (frames, interp) = timing_channel_frames(timing, curves.view_of(), force_bake || force_sampling)
+    if frames.is_empty() {
+        return .Ok(())
+    }
+    let series = Vec.new<TrsVal>()
+    let fi = 0u64
+    while fi < frames.len() {
+        let sample = node_trs_at(e, ctx, node_index, channels, frames[fi])?
+        match sample {
+            .Some(v) => series.push(v)
+            .None => return .Ok(())
+        }
+        fi += 1u64
+    }
+    if series.len() != frames.len() {
+        return .Ok(())
+    }
+    let times = timing_seconds(timing, frames.view_of())
+    let values = Vec.new<f32>()
+    if prop == 0u64 {
+        let i = 0u64
+        while i < series.len() {
+            let arr = ba_commands.math.Vec3.to_arr(series[i].t)
+            values.push(arr[0].to_f32())
+            values.push(arr[1].to_f32())
+            values.push(arr[2].to_f32())
+            i += 1u64
+        }
+    } else if prop == 1u64 {
+        let prev: Option<[f32; 4]> = .None
+        let i = 0u64
+        while i < series.len() {
+            let q = quat_xyzw_of(series[i].r)
+            let res = normalize_quat_xyzw(q, prev)
+            prev = res.1
+            values.push(res.0[0])
+            values.push(res.0[1])
+            values.push(res.0[2])
+            values.push(res.0[3])
+            i += 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < series.len() {
+            let arr = ba_commands.math.Vec3.to_arr(series[i].s)
+            values.push(arr[0].to_f32())
+            values.push(arr[1].to_f32())
+            values.push(arr[2].to_f32())
+            i += 1u64
+        }
+    }
+    let path = if prop == 0u64 {
+        "translation"
+    } else if prop == 1u64 {
+        "rotation"
+    } else {
+        "scale"
+    }
+    let kind = if prop == 1u64 {
+        "VEC4"
+    } else {
+        "VEC3"
+    }
+    let width = if prop == 1u64 {
+        4u64
+    } else {
+        3u64
+    }
+    if interp == .Cubic && !force_sampling && !force_bake && !timing_is_scene(timing) {
+        let packed = cubic_pack(times.view_of(), values.view_of(), width)?
+        add_channel_general(
+            mut root
+            mut bin
+            mut anim
+            node_index_gltf(ctx, node_index)
+            path
+            times.view_of()
+            packed.view_of()
+            kind
+            width
+            "CUBICSPLINE"
+        )?
+    } else {
+        let interpolation = if interp == .Step && !timing_is_scene(timing) {
+            "STEP"
+        } else {
+            "LINEAR"
+        }
+        add_channel_general(
+            mut root
+            mut bin
+            mut anim
+            node_index_gltf(ctx, node_index)
+            path
+            times.view_of()
+            values.view_of()
+            kind
+            width
+            interpolation
+        )?
+    }
+    .Ok(())
+}
+
+priv fn node_index_gltf(ctx: Ctx, node_index: u64) -> u64 {
+    ctx.nodes[node_index].gltf_node
+}
+
+priv fn emit_object(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut anim: RawAnim,
+    node_index: u64,
+    slot: ParsedSlot,
+    timing: Timing,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    if ctx.nodes[node_index].obj_idx is .None {
+        return .Ok(())
+    }
+    if timing_is_scene(timing) {
+        let frames = timing_scene_frames(timing)
+        if frames.is_empty() {
+            return .Ok(())
+        }
+        let times = timing_seconds(timing, frames.view_of())
+        let series = Vec.new<TrsVal>()
+        let fi = 0u64
+        while fi < frames.len() {
+            let sample = node_trs_at(e, ctx, node_index, slot.object, frames[fi])?
+            match sample {
+                .Some(v) => series.push(v)
+                .None => {
+                    return .Ok(())
+                }
+            }
+            fi += 1u64
+        }
+        let translations = Vec.new<f32>()
+        let rotations = Vec.new<f32>()
+        let scales = Vec.new<f32>()
+        let prev: Option<[f32; 4]> = .None
+        let i = 0u64
+        while i < series.len() {
+            let tr = ba_commands.math.Vec3.to_arr(series[i].t)
+            translations.push(tr[0].to_f32())
+            translations.push(tr[1].to_f32())
+            translations.push(tr[2].to_f32())
+            let q = quat_xyzw_of(series[i].r)
+            let res = normalize_quat_xyzw(q, prev)
+            prev = res.1
+            rotations.push(res.0[0])
+            rotations.push(res.0[1])
+            rotations.push(res.0[2])
+            rotations.push(res.0[3])
+            let sc = ba_commands.math.Vec3.to_arr(series[i].s)
+            scales.push(sc[0].to_f32())
+            scales.push(sc[1].to_f32())
+            scales.push(sc[2].to_f32())
+            i += 1u64
+        }
+        let node = ctx.nodes[node_index]
+        let r_t = ba_commands.math.Vec3.to_arr(node.rest_t)
+        let r_s = ba_commands.math.Vec3.to_arr(node.rest_s)
+        let moved_t = false
+        let rotated = false
+        let moved_s = false
+        let k = 0u64
+        while k < series.len() {
+            let tr = ba_commands.math.Vec3.to_arr(series[k].t)
+            if abs_f64(tr[0] - r_t[0]) > 1e-6f64 || abs_f64(tr[1] - r_t[1]) > 1e-6f64 || abs_f64(tr[2] - r_t[2]) > 1e-6f64 {
+                moved_t = true
+            }
+            let dot = ba_commands.math.Quat.dot(series[k].r, node.rest_r)
+            if abs_f64(dot) < 1.0f64 - 1e-9f64 {
+                rotated = true
+            }
+            let sc = ba_commands.math.Vec3.to_arr(series[k].s)
+            if abs_f64(sc[0] - r_s[0]) > 1e-6f64 || abs_f64(sc[1] - r_s[1]) > 1e-6f64 || abs_f64(sc[2] - r_s[2]) > 1e-6f64 {
+                moved_s = true
+            }
+            k += 1u64
+        }
+        let gltf_idx = node.gltf_node
+        if moved_t {
+            add_channel_general(
+                mut root
+                mut bin
+                mut anim
+                gltf_idx
+                "translation"
+                times.view_of()
+                translations.view_of()
+                "VEC3"
+                3u64
+                "LINEAR"
+            )?
+        }
+        if rotated {
+            add_channel_general(
+                mut root
+                mut bin
+                mut anim
+                gltf_idx
+                "rotation"
+                times.view_of()
+                rotations.view_of()
+                "VEC4"
+                4u64
+                "LINEAR"
+            )?
+        }
+        if moved_s {
+            add_channel_general(
+                mut root
+                mut bin
+                mut anim
+                gltf_idx
+                "scale"
+                times.view_of()
+                scales.view_of()
+                "VEC3"
+                3u64
+                "LINEAR"
+            )?
+        }
+        return .Ok(())
+    }
+    let location_keyed = curve_set_keyed(slot.object.location)
+    let scale_keyed = curve_set_keyed(slot.object.scale)
+    let euler_keyed = curve_set_keyed(slot.object.rotation_euler)
+    let quat_keyed = curve_set_keyed(slot.object.rotation_quaternion)
+    if !location_keyed && !scale_keyed && !euler_keyed && !quat_keyed {
+        return .Ok(())
+    }
+    if location_keyed {
+        emit_object_channel(e, ctx, mut root, mut bin, mut anim, node_index, slot.object, 0u64, timing, false, force_sampling)?
+    }
+    if euler_keyed || quat_keyed {
+        emit_object_channel(e, ctx, mut root, mut bin, mut anim, node_index, slot.object, 1u64, timing, euler_keyed, force_sampling)?
+    }
+    if scale_keyed {
+        emit_object_channel(e, ctx, mut root, mut bin, mut anim, node_index, slot.object, 2u64, timing, false, force_sampling)?
+    }
+    .Ok(())
+}
+
+priv fn emit_bone_channel(
+    node: u64,
+    channels: TrsChannels,
+    rest_local: ba_commands.math.Mat4,
+    prop: BoneProp,
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut anim: RawAnim,
+    timing: Timing,
+    force_bake: bool,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let curves = Vec.new<ba_commands.dom.FCurveData>()
+    match prop {
+        .Translation => {
+            curves = curve_set_curves(channels.location)
+        }
+        .Rotation => {
+            if curve_set_keyed(channels.rotation_euler) {
+                curves = curve_set_curves(channels.rotation_euler)
+            } else {
+                curves = curve_set_curves(channels.rotation_quaternion)
+            }
+        }
+        .Scale => {
+            curves = curve_set_curves(channels.scale)
+        }
+    }
+    let (frames, interp) = timing_channel_frames(timing, curves.view_of(), force_bake || force_sampling)
+    if frames.is_empty() {
+        return .Ok(())
+    }
+    let times = timing_seconds(timing, frames.view_of())
+    let values = Vec.new<f32>()
+    let prev: Option<[f32; 4]> = .None
+    let first: Option<[f32; 4]> = .None
+    let changed = false
+    let i = 0u64
+    while i < frames.len() {
+        let trs = bone_trs_at(channels, rest_local, frames[i])
+        match prop {
+            .Translation => {
+                let arr = ba_commands.math.Vec3.to_arr(trs.t)
+                let sample = [arr[0].to_f32(), arr[1].to_f32(), arr[2].to_f32(), 0.0f32]
+                match first {
+                    .Some(f) => {
+                        if abs_f32(sample[0] - f[0]) > 1e-5f32 || abs_f32(sample[1] - f[1]) > 1e-5f32 || abs_f32(sample[2] - f[2]) > 1e-5f32 {
+                            changed = true
+                        }
+                    }
+                    .None => first = .Some(sample)
+                }
+                values.push(sample[0])
+                values.push(sample[1])
+                values.push(sample[2])
+            }
+            .Rotation => {
+                let q = quat_xyzw_of(trs.r)
+                let res = normalize_quat_xyzw(q, prev)
+                prev = res.1
+                match first {
+                    .Some(f) => {
+                        let dot = res.0[0] * f[0] + res.0[1] * f[1] + res.0[2] * f[2] + res.0[3] * f[3]
+                        if abs_f32(dot) < 1.0f32 - 1e-7f32 {
+                            changed = true
+                        }
+                    }
+                    .None => first = .Some(res.0)
+                }
+                values.push(res.0[0])
+                values.push(res.0[1])
+                values.push(res.0[2])
+                values.push(res.0[3])
+            }
+            .Scale => {
+                let arr = ba_commands.math.Vec3.to_arr(trs.s)
+                let sample = [arr[0].to_f32(), arr[1].to_f32(), arr[2].to_f32(), 0.0f32]
+                match first {
+                    .Some(f) => {
+                        if abs_f32(sample[0] - f[0]) > 1e-5f32 || abs_f32(sample[1] - f[1]) > 1e-5f32 || abs_f32(sample[2] - f[2]) > 1e-5f32 {
+                            changed = true
+                        }
+                    }
+                    .None => first = .Some(sample)
+                }
+                values.push(sample[0])
+                values.push(sample[1])
+                values.push(sample[2])
+            }
+        }
+        i += 1u64
+    }
+    if timing_is_scene(timing) && !changed {
+        return .Ok(())
+    }
+    let path = match prop {
+        .Translation => "translation"
+        .Rotation => "rotation"
+        .Scale => "scale"
+    }
+    let kind = match prop {
+        .Rotation => "VEC4"
+        _ => "VEC3"
+    }
+    let width = match prop {
+        .Rotation => 4u64
+        _ => 3u64
+    }
+    if interp == .Cubic && !force_sampling && !force_bake && !timing_is_scene(timing) {
+        let packed = cubic_pack(times.view_of(), values.view_of(), width)?
+        add_channel_general(
+            mut root
+            mut bin
+            mut anim
+            node
+            path
+            times.view_of()
+            packed.view_of()
+            kind
+            width
+            "CUBICSPLINE"
+        )?
+    } else {
+        let interpolation = if interp == .Step && !timing_is_scene(timing) {
+            "STEP"
+        } else {
+            "LINEAR"
+        }
+        add_channel_general(
+            mut root
+            mut bin
+            mut anim
+            node
+            path
+            times.view_of()
+            values.view_of()
+            kind
+            width
+            interpolation
+        )?
+    }
+    .Ok(())
+}
+
+priv fn emit_bones(
+    ctx: Ctx,
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut anim: RawAnim,
+    skin_index: u64,
+    slot: ParsedSlot,
+    timing: Timing,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let keys = slot.bones.keys_cloned()
+    let ki = 0u64
+    while ki < keys.len() {
+        let bone_name = keys[ki]
+        let skin = ctx.skins[skin_index]
+        if skin.bones.contains(bone_name) {
+            match skin.bones.get_cloned(bone_name) {
+                .Some(bone_out) => {
+                    match slot.bones.get_cloned(bone_name) {
+                        .Some(channels) => {
+                            if trs_any_keyed(channels) {
+                                if curve_set_keyed(channels.location) {
+                                    emit_bone_channel(
+                                        bone_out.node
+                                        channels
+                                        bone_out.rest_local
+                                        .Translation
+                                        mut root
+                                        mut bin
+                                        mut anim
+                                        timing
+                                        false
+                                        force_sampling
+                                    )?
+                                }
+                                let euler_keyed = curve_set_keyed(channels.rotation_euler)
+                                let quat_keyed = curve_set_keyed(channels.rotation_quaternion)
+                                if euler_keyed {
+                                    emit_bone_channel(
+                                        bone_out.node
+                                        channels
+                                        bone_out.rest_local
+                                        .Rotation
+                                        mut root
+                                        mut bin
+                                        mut anim
+                                        timing
+                                        true
+                                        force_sampling
+                                    )?
+                                } else if quat_keyed {
+                                    emit_bone_channel(
+                                        bone_out.node
+                                        channels
+                                        bone_out.rest_local
+                                        .Rotation
+                                        mut root
+                                        mut bin
+                                        mut anim
+                                        timing
+                                        false
+                                        force_sampling
+                                    )?
+                                }
+                                if curve_set_keyed(channels.scale) {
+                                    emit_bone_channel(
+                                        bone_out.node
+                                        channels
+                                        bone_out.rest_local
+                                        .Scale
+                                        mut root
+                                        mut bin
+                                        mut anim
+                                        timing
+                                        false
+                                        force_sampling
+                                    )?
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        ki += 1u64
+    }
+    .Ok(())
+}
+
+priv fn emit_morph(
+    ctx: Ctx,
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut anim: RawAnim,
+    morph_index: u64,
+    slot: ParsedSlot,
+    timing: Timing,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let target_count = ctx.morphs[morph_index].target_names.len()
+    if target_count == 0u64 {
+        return .Ok(())
+    }
+    let matched_idx = Vec.new<u64>()
+    let matched_curves = Vec.new<ba_commands.dom.FCurveData>()
+    let ti = 0u64
+    while ti < target_count {
+        let tname = ctx.morphs[morph_index].target_names[ti]
+        match slot.morphs.get_cloned(tname) {
+            .Some(curve) => {
+                if !curve.keyframes.is_empty() {
+                    matched_idx.push(ti)
+                    matched_curves.push(curve)
+                }
+            }
+            .None => ()
+        }
+        ti += 1u64
+    }
+    if matched_idx.len() == 0u64 {
+        return .Ok(())
+    }
+    let (frames, interp) = timing_channel_frames(timing, matched_curves.view_of(), force_sampling)
+    if frames.is_empty() {
+        return .Ok(())
+    }
+    let times = timing_seconds(timing, frames.view_of())
+    let flat = Vec.new<f32>()
+    let first_weights: Option<Vec<f32>> = .None
+    let changed = false
+    let fi = 0u64
+    while fi < frames.len() {
+        let base = ctx.morphs[morph_index].base
+        let weights = Vec.new<f32>()
+        let bi = 0u64
+        while bi < base.len() {
+            weights.push(base[bi])
+            bi += 1u64
+        }
+        let mi = 0u64
+        while mi < matched_idx.len() {
+            let target_idx = matched_idx[mi]
+            let curve = matched_curves[mi]
+            let val = ba_commands.dom.eval_fcurve(curve, frames[fi].to_f64())
+            weights[target_idx] = val.to_f32()
+            mi += 1u64
+        }
+        match first_weights {
+            .Some(fw) => {
+                let wi = 0u64
+                while wi < weights.len() {
+                    if abs_f32(weights[wi] - fw[wi]) > 1e-5f32 {
+                        changed = true
+                    }
+                    wi += 1u64
+                }
+            }
+            .None => {
+                first_weights = .Some(weights.clone())
+            }
+        }
+        let wi2 = 0u64
+        while wi2 < weights.len() {
+            flat.push(weights[wi2])
+            wi2 += 1u64
+        }
+        fi += 1u64
+    }
+    if timing_is_scene(timing) && !changed {
+        return .Ok(())
+    }
+    let gltf_node = ctx.morphs[morph_index].gltf_node
+    if interp == .Cubic && !force_sampling && !timing_is_scene(timing) {
+        let packed = cubic_pack(times.view_of(), flat.view_of(), target_count)?
+        add_channel_general(
+            mut root
+            mut bin
+            mut anim
+            gltf_node
+            "weights"
+            times.view_of()
+            packed.view_of()
+            "SCALAR"
+            1u64
+            "CUBICSPLINE"
+        )?
+    } else {
+        let interpolation = if interp == .Step && !timing_is_scene(timing) {
+            "STEP"
+        } else {
+            "LINEAR"
+        }
+        add_channel_general(
+            mut root
+            mut bin
+            mut anim
+            gltf_node
+            "weights"
+            times.view_of()
+            flat.view_of()
+            "SCALAR"
+            1u64
+            interpolation
+        )?
+    }
+    .Ok(())
+}
+
+priv fn slot_owner(slot: ParsedSlot) -> str {
+    let name = slot.name
+    if name.len() > 2u64 {
+        let b0 = name.byte(0u64)
+        let b1 = name.byte(1u64)
+        if is_upper_ascii(b0) && is_upper_ascii(b1) {
+            return name[2u64..].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn bound_matches(
+    e: ba_commands.dom.NativeEngine,
+    obj_idx: u64,
+    action_id: u64,
+    slot_handle: i32,
+) -> Result<bool, ba_protocol.CommandError> {
+    match e.doc.objects[obj_idx].action {
+        .Some(b) => {
+            let same_action = b.action.id == action_id
+            let same_slot = slot_handle == 0i32 || b.slot == slot_handle
+            .Ok(same_action && same_slot)
+        }
+        .None => .Ok(false)
+    }
+}
+
+priv fn resolve_skin(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    action_id: u64,
+    action_name: str,
+    slot: ParsedSlot,
+) -> Result<Option<u64>, ba_protocol.CommandError> {
+    let owner = slot_owner(slot)
+    let best_score: Option<(i32, u64)> = .None
+    let si = 0u64
+    while si < ctx.skins.len() {
+        let keys = slot.bones.keys_cloned()
+        let any = false
+        let ki = 0u64
+        while ki < keys.len() {
+            if ctx.skins[si].bones.contains(keys[ki]) {
+                any = true
+                break
+            }
+            ki += 1u64
+        }
+        if any {
+            let score = 10i32
+            let skin = ctx.skins[si]
+            if bound_matches(e, skin.arm_obj_idx, action_id, slot.handle)? {
+                score += 100i32
+            }
+            if owner.len() > 0u64 && (owner == skin.name || owner == skin.data_name) {
+                score += 50i32
+            }
+            if action_name.len() > 0u64 && ba_commands.jv.strip_suffix(action_name, "_${skin.name}").is_some() {
+                score += 30i32
+            }
+            match best_score {
+                .Some(pair) => {
+                    if score > pair.0 {
+                        best_score = .Some((score, si))
+                    }
+                }
+                .None => best_score = .Some((score, si))
+            }
+        }
+        si += 1u64
+    }
+    match best_score {
+        .Some(pair) => .Ok(.Some(pair.1))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn resolve_node(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    action_id: u64,
+    action_name: str,
+    slot: ParsedSlot,
+) -> Result<Option<u64>, ba_protocol.CommandError> {
+    let owner = slot_owner(slot)
+    let best_score: Option<(i32, u64)> = .None
+    let ni = 0u64
+    while ni < ctx.nodes.len() {
+        match ctx.nodes[ni].obj_idx {
+            .Some(obj_idx) => {
+                let node = ctx.nodes[ni]
+                let score = 0i32
+                if bound_matches(e, obj_idx, action_id, slot.handle)? {
+                    score += 100i32
+                }
+                if owner.len() > 0u64 && owner == node.name {
+                    score += 80i32
+                }
+                if action_name.len() > 0u64 && ba_commands.jv.strip_suffix(action_name, "_${node.name}").is_some() {
+                    score += 30i32
+                }
+                if score > 0i32 {
+                    match best_score {
+                        .Some(pair) => {
+                            if score > pair.0 {
+                                best_score = .Some((score, ni))
+                            }
+                        }
+                        .None => best_score = .Some((score, ni))
+                    }
+                }
+            }
+            .None => ()
+        }
+        ni += 1u64
+    }
+    match best_score {
+        .Some(pair) => .Ok(.Some(pair.1))
+        .None => {
+            if owner.len() == 0u64 && ctx.nodes.len() == 1u64 {
+                .Ok(.Some(0u64))
+            } else {
+                .Ok(.None)
+            }
+        }
+    }
+}
+
+priv fn resolve_morph(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    action_id: u64,
+    action_name: str,
+    slot: ParsedSlot,
+) -> Result<Option<u64>, ba_protocol.CommandError> {
+    let owner = slot_owner(slot)
+    let best_score: Option<(i32, u64)> = .None
+    let mi = 0u64
+    while mi < ctx.morphs.len() {
+        let keys = slot.morphs.keys_cloned()
+        let any = false
+        let ki = 0u64
+        while ki < keys.len() {
+            if ba_commands.jv.contains_str(ctx.morphs[mi].target_names.view_of(), keys[ki]) {
+                any = true
+                break
+            }
+            ki += 1u64
+        }
+        if any {
+            let morph = ctx.morphs[mi]
+            let score = 10i32
+            match morph.obj_idx {
+                .Some(obj_idx) => {
+                    if bound_matches(e, obj_idx, action_id, slot.handle)? {
+                        score += 100i32
+                    }
+                }
+                .None => ()
+            }
+            if owner.len() > 0u64 && (owner == morph.mesh_name || owner == morph.obj_name) {
+                score += 50i32
+            }
+            if action_name.len() > 0u64 {
+                if ba_commands.jv.strip_suffix(action_name, "_Key").is_some() || ba_commands.jv.strip_suffix(action_name, "_${morph.mesh_name}").is_some() {
+                    score += 20i32
+                }
+            }
+            match best_score {
+                .Some(pair) => {
+                    if score > pair.0 {
+                        best_score = .Some((score, mi))
+                    }
+                }
+                .None => best_score = .Some((score, mi))
+            }
+        }
+        mi += 1u64
+    }
+    match best_score {
+        .Some(pair) => .Ok(.Some(pair.1))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn action_label(action_name: str, ctx: Ctx) -> str {
+    let owners = Vec.new<str>()
+    let i = 0u64
+    while i < ctx.nodes.len() {
+        owners.push(ctx.nodes[i].name.clone())
+        i += 1u64
+    }
+    i = 0u64
+    while i < ctx.skins.len() {
+        owners.push(ctx.skins[i].name.clone())
+        if ctx.skins[i].data_name.len() > 0u64 {
+            owners.push(ctx.skins[i].data_name.clone())
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < ctx.morphs.len() {
+        if ctx.morphs[i].mesh_name.len() > 0u64 {
+            owners.push(ctx.morphs[i].mesh_name.clone())
+        }
+        if ctx.morphs[i].obj_name.len() > 0u64 {
+            owners.push(ctx.morphs[i].obj_name.clone())
+        }
+        i += 1u64
+    }
+    ba_commands.jv.sort_strs(mut owners)
+    ba_commands.jv.dedup_sorted_strs(mut owners)
+    let best_suffix: Option<str> = .None
+    let best_len = 0u64
+    let oi = 0u64
+    while oi < owners.len() {
+        let owner = owners[oi]
+        if owner.len() > 0u64 {
+            let suffix = "_${owner}"
+            match ba_commands.jv.strip_suffix(action_name, suffix) {
+                .Some(prefix) => {
+                    if prefix.len() > 0u64 && suffix.len() > best_len {
+                        best_len = suffix.len()
+                        best_suffix = .Some(suffix.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+        oi += 1u64
+    }
+    let mi = 0u64
+    while mi < ctx.morphs.len() {
+        let mesh_name = ctx.morphs[mi].mesh_name
+        if mesh_name.len() > 0u64 {
+            let suffix = "_${mesh_name}_Key"
+            match ba_commands.jv.strip_suffix(action_name, suffix) {
+                .Some(prefix) => {
+                    if prefix.len() > 0u64 && suffix.len() > best_len {
+                        best_len = suffix.len()
+                        best_suffix = .Some(suffix.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+        mi += 1u64
+    }
+    match best_suffix {
+        .Some(suffix) => {
+            match ba_commands.jv.strip_suffix(action_name, suffix) {
+                .Some(prefix) => return prefix.clone()
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    let oi2 = 0u64
+    while oi2 < owners.len() {
+        let owner = owners[oi2]
+        if owner.len() > 0u64 {
+            let auto = "${owner}Action"
+            if action_name == auto {
+                return "Animation"
+            }
+            match ba_commands.jv.strip_prefix(action_name, auto) {
+                .Some(rest) => {
+                    if ba_commands.jv.strip_prefix(rest, ".").is_some() {
+                        return "Animation"
+                    }
+                }
+                .None => ()
+            }
+        }
+        oi2 += 1u64
+    }
+    if action_name.len() == 0u64 {
+        "Animation"
+    } else {
+        action_name.clone()
+    }
+}
+
+priv fn slot_index_for_handle(parsed: ParsedAction, handle: i32) -> Option<u64> {
+    let i = 0u64
+    while i < parsed.slots.len() {
+        if parsed.slots[i].handle == handle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if parsed.slots.len() == 1u64 {
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn find_action_entry(actions: [ActionEntry], action_id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < actions.len() {
+        if actions[i].action_id == action_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_action_by_name(actions: [ActionEntry], name: str) -> Option<u64> {
+    let i = 0u64
+    while i < actions.len() {
+        if actions[i].parsed.name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_bound_slot(
+    e: ba_commands.dom.NativeEngine,
+    actions: [ActionEntry],
+    obj_idx: u64,
+) -> Option<(u64, u64)> {
+    let bound = match e.doc.objects[obj_idx].action {
+        .Some(b) => b
+        .None => return .None
+    }
+    match find_action_entry(actions, bound.action.id) {
+        .Some(ei) => {
+            match slot_index_for_handle(actions[ei].parsed, bound.slot) {
+                .Some(si) => .Some((ei, si))
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn emit_action(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut anim: RawAnim,
+    action_id: u64,
+    action: ParsedAction,
+    timing: Timing,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let si = 0u64
+    while si < action.slots.len() {
+        let slot = action.slots[si]
+        if slot.bones.len() > 0u64 {
+            let idx_opt = resolve_skin(e, ctx, action_id, action.name, slot)?
+            match idx_opt {
+                .Some(idx) => {
+                    emit_bones(ctx, mut root, mut bin, mut anim, idx, slot, timing, force_sampling)?
+                }
+                .None => ()
+            }
+        }
+        if trs_any_keyed(slot.object) {
+            let idx_opt = resolve_node(e, ctx, action_id, action.name, slot)?
+            match idx_opt {
+                .Some(idx) => {
+                    emit_object(e, ctx, mut root, mut bin, mut anim, idx, slot, timing, force_sampling)?
+                }
+                .None => ()
+            }
+        }
+        if slot.morphs.len() > 0u64 {
+            let idx_opt = resolve_morph(e, ctx, action_id, action.name, slot)?
+            match idx_opt {
+                .Some(idx) => {
+                    emit_morph(ctx, mut root, mut bin, mut anim, idx, slot, timing, force_sampling)?
+                }
+                .None => ()
+            }
+        }
+        si += 1u64
+    }
+    .Ok(())
+}
+
+priv fn push_binding(
+    mut order: Vec<u64>,
+    mut bindings: std.BTreeMap<u64, Vec<BindingSlot>>,
+    action_id: u64,
+    bslot: BindingSlot,
+) {
+    let list = match bindings.get_cloned(action_id) {
+        .Some(v) => v
+        .None => {
+            order.push(action_id)
+            Vec.new<BindingSlot>()
+        }
+    }
+    list.push(bslot)
+    bindings.insert(move action_id, move list)
+}
+
+priv fn emit_active(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    actions: [ActionEntry],
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut animations: Vec<std.json.Value>,
+    explicit_range: Option<(f32, f32)>,
+    fps: f64,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let order = Vec.new<u64>()
+    let bindings = std.BTreeMap.new<u64, Vec<BindingSlot>>()
+    let ni = 0u64
+    while ni < ctx.nodes.len() {
+        match ctx.nodes[ni].obj_idx {
+            .Some(obj_idx) => {
+                match e.doc.objects[obj_idx].action {
+                    .Some(b) => {
+                        push_binding(mut order, mut bindings, b.action.id, BindingSlot { binding: .Node(ni), slot: b.slot })
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        ni += 1u64
+    }
+    let si = 0u64
+    while si < ctx.skins.len() {
+        let obj_idx = ctx.skins[si].arm_obj_idx
+        match e.doc.objects[obj_idx].action {
+            .Some(b) => {
+                push_binding(mut order, mut bindings, b.action.id, BindingSlot { binding: .Skin(si), slot: b.slot })
+            }
+            .None => ()
+        }
+        si += 1u64
+    }
+    let mi = 0u64
+    while mi < ctx.morphs.len() {
+        match ctx.morphs[mi].obj_idx {
+            .Some(obj_idx) => {
+                match e.doc.objects[obj_idx].action {
+                    .Some(b) => {
+                        push_binding(mut order, mut bindings, b.action.id, BindingSlot { binding: .Morph(mi), slot: b.slot })
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        mi += 1u64
+    }
+    let oi = 0u64
+    while oi < order.len() {
+        let action_id = order[oi]
+        match find_action_entry(actions, action_id) {
+            .Some(ei) => {
+                let entry = actions[ei]
+                let anim = raw_anim_new(entry.parsed.name)
+                let origin = match explicit_range {
+                    .Some(pair) => std.f32.min(pair.0, 0.0f32)
+                    .None => std.f32.min(entry.parsed.min_frame, 0.0f32)
+                }
+                let timing = Timing.Action {
+                    range: explicit_range
+                    origin: origin
+                    fps: fps
+                }
+                match bindings.get_cloned(action_id) {
+                    .Some(list) => {
+                        let li = 0u64
+                        while li < list.len() {
+                            let bs = list[li]
+                            match slot_index_for_handle(entry.parsed, bs.slot) {
+                                .Some(sidx) => {
+                                    let slot = entry.parsed.slots[sidx]
+                                    match bs.binding {
+                                        .Node(node_idx) => {
+                                            if trs_any_keyed(slot.object) {
+                                                emit_object(e, ctx, mut root, mut bin, mut anim, node_idx, slot, timing, force_sampling)?
+                                            }
+                                        }
+                                        .Skin(skin_idx) => {
+                                            if slot.bones.len() > 0u64 {
+                                                emit_bones(ctx, mut root, mut bin, mut anim, skin_idx, slot, timing, force_sampling)?
+                                            }
+                                        }
+                                        .Morph(morph_idx) => {
+                                            if slot.morphs.len() > 0u64 {
+                                                emit_morph(ctx, mut root, mut bin, mut anim, morph_idx, slot, timing, force_sampling)?
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => ()
+                            }
+                            li += 1u64
+                        }
+                    }
+                    .None => ()
+                }
+                if anim.channels.len() > 0u64 {
+                    let anim_v = raw_anim_into_json(anim)
+                    animations.push(anim_v)
+                }
+            }
+            .None => ()
+        }
+        oi += 1u64
+    }
+    .Ok(())
+}
+
+priv fn collect_nla_for_obj(
+    e: ba_commands.dom.NativeEngine,
+    obj_idx: u64,
+    binding: Binding,
+    actions: [ActionEntry],
+    mut groups: Vec<NlaGroup>,
+    mut names: std.BTreeMap<str, u64>,
+) {
+    let ti = 0u64
+    while ti < e.doc.objects[obj_idx].nla_tracks.len() {
+        let track = e.doc.objects[obj_idx].nla_tracks[ti]
+        if !track.mute {
+            let track_name = if track.name.len() > 0u64 {
+                track.name.clone()
+            } else {
+                "NlaTrack${ti}"
+            }
+            let si = 0u64
+            while si < track.strips.len() {
+                let strip = track.strips[si]
+                if !strip.mute && strip.action.len() > 0u64 {
+                    match find_action_by_name(actions, strip.action) {
+                        .Some(action_idx) => {
+                            let gidx = match names.get_cloned(track_name) {
+                                .Some(g) => g
+                                .None => {
+                                    let idx = groups.len()
+                                    groups.push(NlaGroup { name: track_name.clone(), entries: Vec.new<NlaEntry>() })
+                                    names.insert(move track_name.clone(), idx)
+                                    idx
+                                }
+                            }
+                            groups[gidx].entries.push(NlaEntry {
+                                binding: binding
+                                action_idx: action_idx
+                                strip: strip.clone()
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                si += 1u64
+            }
+        }
+        ti += 1u64
+    }
+}
+
+priv fn emit_nla(
+    e: ba_commands.dom.NativeEngine,
+    ctx: Ctx,
+    actions: [ActionEntry],
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mut animations: Vec<std.json.Value>,
+    fps: f64,
+    force_sampling: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let groups = Vec.new<NlaGroup>()
+    let names = std.BTreeMap.new<str, u64>()
+    let ni = 0u64
+    while ni < ctx.nodes.len() {
+        match ctx.nodes[ni].obj_idx {
+            .Some(obj_idx) => {
+                collect_nla_for_obj(e, obj_idx, .Node(ni), actions, mut groups, mut names)
+            }
+            .None => ()
+        }
+        ni += 1u64
+    }
+    let si = 0u64
+    while si < ctx.skins.len() {
+        collect_nla_for_obj(e, ctx.skins[si].arm_obj_idx, .Skin(si), actions, mut groups, mut names)
+        si += 1u64
+    }
+    let mi = 0u64
+    while mi < ctx.morphs.len() {
+        match ctx.morphs[mi].obj_idx {
+            .Some(obj_idx) => {
+                collect_nla_for_obj(e, obj_idx, .Morph(mi), actions, mut groups, mut names)
+            }
+            .None => ()
+        }
+        mi += 1u64
+    }
+    let gi = 0u64
+    while gi < groups.len() {
+        let group_name = groups[gi].name.clone()
+        let anim = raw_anim_new(group_name)
+        let origin = 0.0f32
+        let ei = 0u64
+        while ei < groups[gi].entries.len() {
+            let st = groups[gi].entries[ei].strip.frame_start
+            if st < origin {
+                origin = st
+            }
+            ei += 1u64
+        }
+        ei = 0u64
+        while ei < groups[gi].entries.len() {
+            let entry = groups[gi].entries[ei]
+            let action = actions[entry.action_idx]
+            let map = nla_map_from_strip(entry.strip)
+            let timing = Timing.Nla {
+                map: map
+                origin: origin
+                fps: fps
+            }
+            match slot_index_for_handle(action.parsed, entry.strip.slot) {
+                .Some(sidx) => {
+                    let slot = action.parsed.slots[sidx]
+                    match entry.binding {
+                        .Node(node_idx) => {
+                            if trs_any_keyed(slot.object) {
+                                emit_object(e, ctx, mut root, mut bin, mut anim, node_idx, slot, timing, force_sampling)?
+                            }
+                        }
+                        .Skin(skin_idx) => {
+                            if slot.bones.len() > 0u64 {
+                                emit_bones(ctx, mut root, mut bin, mut anim, skin_idx, slot, timing, force_sampling)?
+                            }
+                        }
+                        .Morph(morph_idx) => {
+                            if slot.morphs.len() > 0u64 {
+                                emit_morph(ctx, mut root, mut bin, mut anim, morph_idx, slot, timing, force_sampling)?
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            ei += 1u64
+        }
+        if anim.channels.len() > 0u64 {
+            let anim_v = raw_anim_into_json(anim)
+            animations.push(anim_v)
+        }
+        gi += 1u64
+    }
+    .Ok(())
+}
+
+pub fn write_gltf(
+    e: ba_commands.dom.NativeEngine,
+    mut root: std.json.Value,
+    mut bin: Vec<u8>,
+    mode: AnimationMode,
+    y_up: bool,
+    frame_start: i32,
+    frame_end: i32,
+    fps: f64,
+    force_sampling: bool,
+) -> Result<u64, ba_protocol.CommandError> {
+    let safe_fps = if std.f64.is_finite(fps) && fps > 0.0f64 {
+        fps
+    } else {
+        24.0f64
+    }
+    let ctx = build_ctx(e, root, y_up)?
+    let actions = parse_all_actions(e)
+    let explicit_range: Option<(f32, f32)> = if mode == .Scene {
+        .None
+    } else {
+        .Some((frame_start.to_f32(), frame_end.to_f32()))
+    }
+    let animations = Vec.new<std.json.Value>()
+    match mode {
+        .Actions => {
+            let groups = Vec.new<ActionGroup>()
+            let labels = std.BTreeMap.new<str, u64>()
+            let ai = 0u64
+            while ai < actions.len() {
+                let label = action_label(actions[ai].parsed.name, ctx)
+                let gidx = match labels.get_cloned(label) {
+                    .Some(g) => g
+                    .None => {
+                        let idx = groups.len()
+                        groups.push(ActionGroup { name: label.clone(), indices: Vec.new<u64>() })
+                        labels.insert(move label, idx)
+                        idx
+                    }
+                }
+                groups[gidx].indices.push(ai)
+                ai += 1u64
+            }
+            let gi = 0u64
+            while gi < groups.len() {
+                let gname = groups[gi].name.clone()
+                let anim = raw_anim_new(gname)
+                let ii = 0u64
+                while ii < groups[gi].indices.len() {
+                    let entry_idx = groups[gi].indices[ii]
+                    let entry = actions[entry_idx]
+                    let origin = match explicit_range {
+                        .Some(pair) => std.f32.min(pair.0, 0.0f32)
+                        .None => std.f32.min(entry.parsed.min_frame, 0.0f32)
+                    }
+                    let timing = Timing.Action {
+                        range: explicit_range
+                        origin: origin
+                        fps: safe_fps
+                    }
+                    emit_action(e, ctx, mut root, mut bin, mut anim, entry.action_id, entry.parsed, timing, force_sampling)?
+                    ii += 1u64
+                }
+                if anim.channels.len() > 0u64 {
+                    let anim_v = raw_anim_into_json(anim)
+                    animations.push(anim_v)
+                }
+                gi += 1u64
+            }
+        }
+        .ActiveActions => {
+            emit_active(e, ctx, actions.view_of(), mut root, mut bin, mut animations, explicit_range, safe_fps, force_sampling)?
+        }
+        .NlaTracks => {
+            emit_nla(e, ctx, actions.view_of(), mut root, mut bin, mut animations, safe_fps, force_sampling)?
+        }
+        .Scene => {
+            let anim = raw_anim_new("Animation")
+            let timing = Timing.Scene {
+                span_start: frame_start
+                span_end: frame_end
+                fps: safe_fps
+            }
+            let ni = 0u64
+            while ni < ctx.nodes.len() {
+                match ctx.nodes[ni].obj_idx {
+                    .Some(obj_idx) => {
+                        match find_bound_slot(e, actions.view_of(), obj_idx) {
+                            .Some(pair) => {
+                                let entry = actions[pair.0]
+                                let slot = entry.parsed.slots[pair.1]
+                                if trs_any_keyed(slot.object) {
+                                    emit_object(e, ctx, mut root, mut bin, mut anim, ni, slot, timing, force_sampling)?
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+                ni += 1u64
+            }
+            let si = 0u64
+            while si < ctx.skins.len() {
+                let obj_idx = ctx.skins[si].arm_obj_idx
+                match find_bound_slot(e, actions.view_of(), obj_idx) {
+                    .Some(pair) => {
+                        let entry = actions[pair.0]
+                        let slot = entry.parsed.slots[pair.1]
+                        if slot.bones.len() > 0u64 {
+                            emit_bones(ctx, mut root, mut bin, mut anim, si, slot, timing, force_sampling)?
+                        }
+                    }
+                    .None => ()
+                }
+                si += 1u64
+            }
+            let mi = 0u64
+            while mi < ctx.morphs.len() {
+                match ctx.morphs[mi].obj_idx {
+                    .Some(obj_idx) => {
+                        match find_bound_slot(e, actions.view_of(), obj_idx) {
+                            .Some(pair) => {
+                                let entry = actions[pair.0]
+                                let slot = entry.parsed.slots[pair.1]
+                                if slot.morphs.len() > 0u64 {
+                                    emit_morph(ctx, mut root, mut bin, mut anim, mi, slot, timing, force_sampling)?
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+                mi += 1u64
+            }
+            if anim.channels.len() > 0u64 {
+                let anim_v = raw_anim_into_json(anim)
+                animations.push(anim_v)
+            }
+        }
+    }
+    let wrote = finish_animations(mut root, mut bin, animations)?
+    .Ok(wrote)
+}
+
+priv fn find_object_idx_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn alloc_action_id(mut e: ba_commands.dom.NativeEngine) -> Result<u64, ba_protocol.CommandError> {
+    let id = e.doc.next_id
+    match ba_commands.jv.add_u64(id, 1u64) {
+        .Some(next) => {
+            e.doc.next_id = next
+            .Ok(id)
+        }
+        .None => .Err(ba_commands.jv.err_internal("action id overflow"))
+    }
+}
+
+priv fn frame_i64_to_f32(first_frame: i32, index: u64) -> f32 {
+    let f = first_frame.to_i64() + index.to_i64()
+    f.to_f32()
+}
+
+priv fn push_fcurve_seq(
+    mut action: ba_commands.dom.ActionData,
+    path: str,
+    index: i32,
+    first_frame: i32,
+    values: [f32],
+) {
+    let fc = ba_commands.dom.FCurveData.new(0u64, path, index)
+    fc.slot = 0i32
+    let i = 0u64
+    while i < values.len() {
+        let kf = ba_commands.dom.KeyframeData.new(frame_i64_to_f32(first_frame, i), values[i])
+        kf.interpolation = "LINEAR"
+        fc.keyframes.push(kf)
+        i += 1u64
+    }
+    action.fcurves.push(fc)
+}
+
+priv fn collect_trs_curves(transforms: [[f32; 12]]) -> TrsCurves {
+    let lx = Vec.new<f32>()
+    let ly = Vec.new<f32>()
+    let lz = Vec.new<f32>()
+    let qw = Vec.new<f32>()
+    let qx = Vec.new<f32>()
+    let qy = Vec.new<f32>()
+    let qz = Vec.new<f32>()
+    let sx = Vec.new<f32>()
+    let sy = Vec.new<f32>()
+    let sz = Vec.new<f32>()
+    let i = 0u64
+    while i < transforms.len() {
+        let mat = ba_commands.math.Mat4.from_affine(transforms[i])
+        let trs = decompose_basic(mat)
+        let tarr = ba_commands.math.Vec3.to_arr(trs.t)
+        let qarr = ba_commands.math.Quat.to_wxyz_f32(trs.r)
+        let sarr = ba_commands.math.Vec3.to_arr(trs.s)
+        lx.push(tarr[0].to_f32())
+        ly.push(tarr[1].to_f32())
+        lz.push(tarr[2].to_f32())
+        qw.push(qarr[0])
+        qx.push(qarr[1])
+        qy.push(qarr[2])
+        qz.push(qarr[3])
+        sx.push(sarr[0].to_f32())
+        sy.push(sarr[1].to_f32())
+        sz.push(sarr[2].to_f32())
+        i += 1u64
+    }
+    TrsCurves {
+        lx: lx
+        ly: ly
+        lz: lz
+        qw: qw
+        qx: qx
+        qy: qy
+        qz: qz
+        sx: sx
+        sy: sy
+        sz: sz
+    }
+}
+
+priv fn set_action_range(mut action: ba_commands.dom.ActionData, first_frame: i32, count: u64) {
+    if count > 0u64 {
+        action.frame_start = first_frame.to_f32()
+        let last = first_frame.to_i64() + (count - 1u64).to_i64()
+        action.frame_end = last.to_f32()
+        action.use_frame_range = true
+    }
+}
+
+priv fn append_trs_fcurves(
+    mut action: ba_commands.dom.ActionData,
+    transforms: [[f32; 12]],
+    first_frame: i32,
+) {
+    let curves = collect_trs_curves(transforms)
+    push_fcurve_seq(mut action, "location", 0i32, first_frame, curves.lx.view_of())
+    push_fcurve_seq(mut action, "location", 1i32, first_frame, curves.ly.view_of())
+    push_fcurve_seq(mut action, "location", 2i32, first_frame, curves.lz.view_of())
+    push_fcurve_seq(mut action, "rotation_quaternion", 0i32, first_frame, curves.qw.view_of())
+    push_fcurve_seq(mut action, "rotation_quaternion", 1i32, first_frame, curves.qx.view_of())
+    push_fcurve_seq(mut action, "rotation_quaternion", 2i32, first_frame, curves.qy.view_of())
+    push_fcurve_seq(mut action, "rotation_quaternion", 3i32, first_frame, curves.qz.view_of())
+    push_fcurve_seq(mut action, "scale", 0i32, first_frame, curves.sx.view_of())
+    push_fcurve_seq(mut action, "scale", 1i32, first_frame, curves.sy.view_of())
+    push_fcurve_seq(mut action, "scale", 2i32, first_frame, curves.sz.view_of())
+    set_action_range(mut action, first_frame, transforms.len())
+}
+
+priv fn append_bone_fcurves(
+    mut action: ba_commands.dom.ActionData,
+    bone_name: str,
+    transforms: [[f32; 12]],
+    first_frame: i32,
+) {
+    let curves = collect_trs_curves(transforms)
+    let p0 = "pose.bones[\"${bone_name}\"].location"
+    let p1 = "pose.bones[\"${bone_name}\"].rotation_quaternion"
+    let p2 = "pose.bones[\"${bone_name}\"].scale"
+    push_fcurve_seq(mut action, p0, 0i32, first_frame, curves.lx.view_of())
+    push_fcurve_seq(mut action, p0, 1i32, first_frame, curves.ly.view_of())
+    push_fcurve_seq(mut action, p0, 2i32, first_frame, curves.lz.view_of())
+    push_fcurve_seq(mut action, p1, 0i32, first_frame, curves.qw.view_of())
+    push_fcurve_seq(mut action, p1, 1i32, first_frame, curves.qx.view_of())
+    push_fcurve_seq(mut action, p1, 2i32, first_frame, curves.qy.view_of())
+    push_fcurve_seq(mut action, p1, 3i32, first_frame, curves.qz.view_of())
+    push_fcurve_seq(mut action, p2, 0i32, first_frame, curves.sx.view_of())
+    push_fcurve_seq(mut action, p2, 1i32, first_frame, curves.sy.view_of())
+    push_fcurve_seq(mut action, p2, 2i32, first_frame, curves.sz.view_of())
+    set_action_range(mut action, first_frame, transforms.len())
+}
+
+priv fn append_morph_fcurve(
+    mut action: ba_commands.dom.ActionData,
+    key_name: str,
+    weights: [f32],
+    first_frame: i32,
+) {
+    let path = "key_blocks[\"${key_name}\"].value"
+    push_fcurve_seq(mut action, path, 0i32, first_frame, weights)
+    set_action_range(mut action, first_frame, weights.len())
+}
+
+priv fn bind_action_to_object(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_idx: u64,
+    action_id: u64,
+) {
+    let handle = ba_commands.dom.Handle {
+        id: action_id
+        kind: .Action
+        generation: 0u64
+        owner_id: 0u64
+    }
+    e.doc.objects[obj_idx].action = .Some(ba_commands.dom.BoundAction.new(handle, 0i32))
+}
+
+pub fn write_model_motions(
+    mut e: ba_commands.dom.NativeEngine,
+    model: ba_commands.assets.model.Model,
+    obj_names: [str],
+    skin_names: [str],
+) -> Result<u64, ba_protocol.CommandError> {
+    let written = 0u64
+    let mi = 0u64
+    while mi < model.motions.len() {
+        let motion = model.motions[mi]
+        if obj_names.len() > 0u64 {
+            let obj_name = obj_names[mi % obj_names.len()]
+            match find_object_idx_by_name(e, obj_name) {
+                .Some(obj_idx) => {
+                    let anim_name = if motion.animation < model.animations.len() {
+                        model.animations[motion.animation].clone()
+                    } else {
+                        "Animation${motion.animation}"
+                    }
+                    let action_name = "${anim_name}_${obj_name}"
+                    let id = alloc_action_id(mut e)?
+                    let action = ba_commands.dom.ActionData.new(id, action_name)
+                    let transforms = motion.transforms
+                    append_trs_fcurves(mut action, transforms.view_of(), motion.first_frame)
+                    e.doc.actions.push(action)
+                    bind_action_to_object(mut e, obj_idx, id)
+                    written += 1u64
+                }
+                .None => ()
+            }
+        }
+        mi += 1u64
+    }
+    let bi = 0u64
+    while bi < model.bone_motions.len() {
+        let bm = model.bone_motions[bi]
+        if skin_names.len() > 0u64 && bm.skin < skin_names.len() {
+            let arm_name = skin_names[bm.skin]
+            match find_armature_obj_by_name(e, arm_name) {
+                .Some(arm_obj) => {
+                    let data_id = e.doc.objects[arm_obj].data_id
+                    match find_armature_data_idx(e, data_id) {
+                        .Some(ai) => {
+                            if bm.joint < e.doc.armatures[ai].bones.len() {
+                                let bone_name = e.doc.armatures[ai].bones[bm.joint].name.clone()
+                                let anim_name = if bm.animation < model.animations.len() {
+                                    model.animations[bm.animation].clone()
+                                } else {
+                                    "Animation${bm.animation}"
+                                }
+                                let action_name = "${anim_name}_${bone_name}"
+                                let id = alloc_action_id(mut e)?
+                                let action = ba_commands.dom.ActionData.new(id, action_name)
+                                let transforms = bm.transforms
+                                append_bone_fcurves(mut action, bone_name, transforms.view_of(), bm.first_frame)
+                                e.doc.actions.push(action)
+                                bind_action_to_object(mut e, arm_obj, id)
+                                written += 1u64
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        bi += 1u64
+    }
+    let mmi = 0u64
+    while mmi < model.morph_motions.len() {
+        let mm = model.morph_motions[mmi]
+        if obj_names.len() > 0u64 && mm.mesh < obj_names.len() {
+            let obj_name = obj_names[mm.mesh]
+            match find_object_idx_by_name(e, obj_name) {
+                .Some(obj_idx) => {
+                    let data_id = e.doc.objects[obj_idx].data_id
+                    match find_mesh_idx(e, data_id) {
+                        .Some(mesh_idx) => {
+                            if mm.target < e.doc.meshes[mesh_idx].shape_keys.len() {
+                                let key_name = e.doc.meshes[mesh_idx].shape_keys[mm.target].name.clone()
+                                let anim_name = if mm.animation < model.animations.len() {
+                                    model.animations[mm.animation].clone()
+                                } else {
+                                    "Animation${mm.animation}"
+                                }
+                                let action_name = "${anim_name}_${key_name}"
+                                let id = alloc_action_id(mut e)?
+                                let action = ba_commands.dom.ActionData.new(id, action_name)
+                                let weights = mm.weights
+                                append_morph_fcurve(mut action, key_name, weights.view_of(), mm.first_frame)
+                                e.doc.actions.push(action)
+                                bind_action_to_object(mut e, obj_idx, id)
+                                written += 1u64
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        mmi += 1u64
+    }
+    .Ok(written)
+}

@@ -1,0 +1,274 @@
+namespace ba_scene_graph
+
+/// BSG1 shader socket value types (matches the compact registry Ty set).
+@derive(Copy, Eq, Show)
+pub enum ShaderTy {
+    Bool,
+    I32,
+    U32,
+    F32,
+    F2,
+    Color,
+    Vector,
+    Closure,
+    Enum,
+    Str,
+    Affine,
+    Asset,
+    Array,
+    U64,
+}
+
+/// Linkable socket classes in the compact registry.
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    Integer,
+    Float,
+    Color,
+    Vector,
+    Closure,
+}
+
+pub struct InputSpec {
+    pub name: str
+    pub ty: ShaderTy
+    pub required: bool
+    pub linkable: bool
+    pub enums: Vec<str>
+}
+
+pub struct OutputSpec {
+    pub name: str
+    pub ty: ShaderTy
+}
+
+pub struct NodeSpec {
+    pub name: str
+    pub inputs: Vec<InputSpec>
+    pub outputs: Vec<OutputSpec>
+}
+
+pub struct ShaderRegistry {
+    pub specs: Vec<NodeSpec>
+    pub by_name: Map<str, u64>
+}
+
+/// blake3 digest of the canonical compact shader registry string.
+pub const SHADER_REGISTRY_HASH: [u8; 32] = [
+    0x29u8, 0x45u8, 0x5bu8, 0x35u8, 0x02u8, 0x88u8, 0x4du8, 0x20u8,
+    0x7eu8, 0xe8u8, 0xa7u8, 0x60u8, 0x9au8, 0x5du8, 0x27u8, 0xdeu8,
+    0x6eu8, 0x95u8, 0x88u8, 0x42u8, 0xb9u8, 0x3cu8, 0xefu8, 0x3bu8,
+    0x6cu8, 0xe1u8, 0x82u8, 0x4fu8, 0x56u8, 0x57u8, 0x35u8, 0x24u8,
+]
+
+priv const ssp_HEADER: str = "BSG1/shader/v2;cycles=5.3.0;options=0;casts=numeric-int;output(surface:closure,displacement:vector);"
+
+pub fn shader_registry_hash() -> [u8; 32] {
+    std.hash.blake3(std.bytes.of_str(SHADER_REGISTRY))
+}
+
+priv fn ssp_find_byte(s: str, from: u64, target: u8) -> u64 {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == target {
+            return i
+        }
+        i += 1u64
+    }
+    s.len()
+}
+
+priv fn ssp_ty_from_name(name: str) -> ShaderTy {
+    if name == "Bool" {
+        return .Bool
+    }
+    if name == "I32" {
+        return .I32
+    }
+    if name == "U32" {
+        return .U32
+    }
+    if name == "F32" {
+        return .F32
+    }
+    if name == "F2" {
+        return .F2
+    }
+    if name == "Color" {
+        return .Color
+    }
+    if name == "Vector" {
+        return .Vector
+    }
+    if name == "Closure" {
+        return .Closure
+    }
+    if name == "Enum" {
+        return .Enum
+    }
+    if name == "Str" {
+        return .Str
+    }
+    if name == "Affine" {
+        return .Affine
+    }
+    if name == "Asset" {
+        return .Asset
+    }
+    if name == "Array" {
+        return .Array
+    }
+    if name == "U64" {
+        return .U64
+    }
+    .F32
+}
+
+priv fn ssp_parse_input(part: str) -> InputSpec {
+    let colon: u64 = ssp_find_byte(part, 0u64, 58u8)
+    let name: str = part[0u64..colon].clone()
+    let after: u64 = colon + 1u64
+    let lb: u64 = ssp_find_byte(part, after, 91u8)
+    let eq: u64 = ssp_find_byte(part, after, 61u8)
+    let at: u64 = ssp_find_byte(part, after, 64u8)
+    let ty_end: u64 = part.len()
+    if lb < ty_end {
+        ty_end = lb
+    }
+    if eq < ty_end {
+        ty_end = eq
+    }
+    if at < ty_end {
+        ty_end = at
+    }
+    let ty: ShaderTy = ssp_ty_from_name(part[after..ty_end])
+    let enums: Vec<str> = []
+    let tail_start: u64 = ty_end
+    if lb < part.len() {
+        let rb: u64 = ssp_find_byte(part, lb + 1u64, 93u8)
+        let labels: str = part[lb + 1u64..rb].clone()
+        for lab in labels.split(",") {
+            if !lab.is_empty() {
+                enums.push(lab.clone())
+            }
+        }
+        tail_start = rb + 1u64
+    }
+    let tail: str = part[tail_start..part.len()]
+    let required: bool = tail.contains("=true")
+    let linkable: bool = !tail.contains("@false")
+    InputSpec {
+        name: name,
+        ty: ty,
+        required: required,
+        linkable: linkable,
+        enums: enums,
+    }
+}
+
+priv fn ssp_parse_output(part: str) -> OutputSpec {
+    let colon: u64 = ssp_find_byte(part, 0u64, 58u8)
+    OutputSpec {
+        name: part[0u64..colon].clone(),
+        ty: ssp_ty_from_name(part[colon + 1u64..part.len()]),
+    }
+}
+
+priv fn ssp_parse_node(chunk: str) -> NodeSpec {
+    let lp: u64 = ssp_find_byte(chunk, 0u64, 40u8)
+    let name: str = chunk[0u64..lp].clone()
+    let rp: u64 = ssp_find_byte(chunk, lp + 1u64, 41u8)
+    let inputs: Vec<InputSpec> = []
+    if rp > lp + 1u64 {
+        let ibody: str = chunk[lp + 1u64..rp].clone()
+        for p in ibody.split(";") {
+            if !p.is_empty() {
+                inputs.push(ssp_parse_input(p))
+            }
+        }
+    }
+    let outputs: Vec<OutputSpec> = []
+    let out_start: u64 = rp + 3u64
+    if out_start < chunk.len() {
+        let obody: str = chunk[out_start..chunk.len()].clone()
+        for p in obody.split(";") {
+            if !p.is_empty() {
+                outputs.push(ssp_parse_output(p))
+            }
+        }
+    }
+    NodeSpec {
+        name: name,
+        inputs: inputs,
+        outputs: outputs,
+    }
+}
+
+priv fn ssp_parse_into(mut specs: Vec<NodeSpec>, mut by_name: Map<str, u64>, raw: str) {
+    if !raw.starts_with(ssp_HEADER) {
+        return
+    }
+    let body: str = raw[ssp_HEADER.len()..raw.len()].clone()
+    for chunk in body.split(";;") {
+        if chunk.is_empty() {
+            continue
+        }
+        let spec: NodeSpec = ssp_parse_node(chunk)
+        let idx: u64 = specs.len()
+        by_name.insert(spec.name.clone(), idx)
+        specs.push(move spec)
+    }
+}
+
+/// Parse both compact and reflected registry strings into one lookup table.
+pub fn shader_build_registry() -> ShaderRegistry {
+    let specs: Vec<NodeSpec> = []
+    let by_name: Map<str, u64> = Map.new<str, u64>()
+    ssp_parse_into(mut specs, mut by_name, SHADER_REGISTRY)
+    ssp_parse_into(mut specs, mut by_name, SHADER_REFLECTED_REGISTRY)
+    ShaderRegistry {
+        specs: specs,
+        by_name: by_name,
+    }
+}
+
+pub fn shader_find_spec(reg: ShaderRegistry, name: str) -> Option<view NodeSpec> from { reg } {
+    let .Some(idx) = reg.by_name.lookup(name) else {
+        return .None
+    }
+    reg.specs.get_view(idx)
+}
+
+/// Map authoring aliases to the compact registry node name.
+pub fn shader_canonical_node_name(name: str) -> str {
+    if name == "color_ramp" {
+        return "rgb_ramp"
+    }
+    if name == "tex_coord" {
+        return "texture_coordinate"
+    }
+    if name == "mix_shader" {
+        return "mix_closure"
+    }
+    if name == "add_shader" {
+        return "add_closure"
+    }
+    if name == "bright_contrast" {
+        return "brightness_contrast"
+    }
+    if name == "volume_absorption" {
+        return "absorption_volume"
+    }
+    if name == "volume_scatter" {
+        return "scatter_volume"
+    }
+    name.clone()
+}
+
+pub fn shader_spec_lookup(name: str) -> Option<NodeSpec> {
+    let reg: ShaderRegistry = shader_build_registry()
+    if shader_find_spec(reg, name) is .Some(spec) {
+        return .Some(spec.to_owned())
+    }
+    .None
+}
